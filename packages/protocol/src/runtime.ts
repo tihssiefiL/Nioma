@@ -1,3 +1,5 @@
+import type { AgentChannel } from './agent'
+
 export const RUNTIME_PROTOCOL_VERSION = 1
 
 export type RuntimeMethod =
@@ -25,19 +27,21 @@ export interface Usage {
 
 export interface RuntimePayloadMap {
   handshake: { protocolVersion: number; clientId: string }
-  startRun: { sessionId: string; input: string; modelId: string }
+  startRun: { sessionId: string; input: string; channel: AgentChannel }
   cancelRun: { runId: string }
   respondTool: { runId: string; callId: string; approved: boolean }
   getState: { sessionId?: string }
   shutdown: Record<string, never>
 }
 
-export interface RuntimeRequest<M extends RuntimeMethod = RuntimeMethod> {
-  kind: 'request'
-  id: string
-  method: M
-  payload: RuntimePayloadMap[M]
-}
+export type RuntimeRequest = {
+  [M in RuntimeMethod]: {
+    kind: 'request'
+    id: string
+    method: M
+    payload: RuntimePayloadMap[M]
+  }
+}[RuntimeMethod]
 
 export interface RuntimeResponse {
   kind: 'response'
@@ -61,14 +65,21 @@ export type RuntimeEvent =
       delta: { type: 'text'; text: string }
     }
   | { kind: 'event'; type: 'run.tool'; runId: string; call: ToolCall; status: ToolStatus }
-  | { kind: 'event'; type: 'run.finished'; runId: string; status: TurnStatus; usage?: Usage }
+  | {
+      kind: 'event'
+      type: 'run.finished'
+      runId: string
+      status: TurnStatus
+      text?: string
+      usage?: Usage
+    }
 
 export function createRuntimeRequest<M extends RuntimeMethod>(
   id: string,
   method: M,
   payload: RuntimePayloadMap[M],
-): RuntimeRequest<M> {
-  return { kind: 'request', id, method, payload }
+): RuntimeRequest {
+  return { kind: 'request', id, method, payload } as RuntimeRequest
 }
 
 export function createRuntimeResponse(

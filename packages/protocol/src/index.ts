@@ -1,5 +1,7 @@
 export { IPC } from './channels'
 export type { IpcChannel } from './channels'
+export { AGENT_IPC } from './agent'
+export type { AgentChannel } from './agent'
 export { CHANNEL_IPC } from './channel'
 export type {
   ChannelInput,

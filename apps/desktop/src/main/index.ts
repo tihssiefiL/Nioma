@@ -1,6 +1,9 @@
+import './bootstrap'
 import { join } from 'node:path'
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { IPC } from '@nioma/protocol'
+import type { RuntimeEvent } from '@nioma/protocol'
+import { registerAgentIpc } from './ipc/agent'
 import { registerChannelIpc } from './ipc/channels'
 import { AgentRuntimeClient } from './runtime/agent-runtime-client'
 import { ChannelService } from './services/channel-service'
@@ -59,6 +62,12 @@ app.whenReady().then(() => {
   ipcMain.handle(IPC.PING, () => 'pong')
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
   registerChannelIpc(channelService)
+  const agentEvents: RuntimeEvent[] = []
+  runtime.onEvent((event) => {
+    agentEvents.push(event)
+    if (agentEvents.length > 1000) agentEvents.shift()
+  })
+  registerAgentIpc(channelService, runtime, () => agentEvents.splice(0))
 
   createWindow()
 

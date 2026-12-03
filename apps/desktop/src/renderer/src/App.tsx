@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { ChatView } from './components/ChatView'
 import { SettingsView } from './components/SettingsView'
 
 type View = 'chat' | 'settings'
@@ -72,17 +73,7 @@ export function App(): React.JSX.Element {
       </aside>
 
       <main className="content">
-        {view === 'chat' ? (
-          <section className="placeholder">
-            <h1>开始一个任务</h1>
-            <p>先在「设置 → 模型配置」添加一个渠道，然后回到这里发消息。</p>
-            <p className="muted">
-              M1 正在接入 Agent 对话，当前版本验证了主进程、Runtime 与配置链路。
-            </p>
-          </section>
-        ) : (
-          <SettingsView />
-        )}
+        {view === 'chat' ? <ChatView /> : <SettingsView />}
       </main>
     </div>
   )

@@ -6,6 +6,7 @@ import {
   createRuntimeRequest,
   isRuntimeEvent,
   isRuntimeResponse,
+  type AgentChannel,
   type RuntimeEvent,
   type RuntimeMethod,
   type RuntimePayloadMap,
@@ -26,6 +27,7 @@ export class AgentRuntimeClient {
   private readonly pending = new Map<string, PendingRequest>()
   private readonly bootId = randomUUID()
   private eventHandler: ((event: RuntimeEvent) => void) | null = null
+  private lastRunId: string | null = null
 
   onEvent(handler: (event: RuntimeEvent) => void): void {
     this.eventHandler = handler
@@ -51,6 +53,22 @@ export class AgentRuntimeClient {
       protocolVersion: 1,
       clientId: this.bootId,
     })
+  }
+
+  async startRun(input: {
+    sessionId: string
+    input: string
+    channel: AgentChannel
+  }): Promise<{ runId: string }> {
+    const result = (await this.request('startRun', input)) as { runId: string }
+    this.lastRunId = result.runId
+    return result
+  }
+
+  async cancelRun(): Promise<void> {
+    if (!this.lastRunId) return
+    await this.request('cancelRun', { runId: this.lastRunId })
+    this.lastRunId = null
   }
 
   async getState(): Promise<{ status: string; pid: number }> {
@@ -96,6 +114,7 @@ export class AgentRuntimeClient {
     }
 
     if (isRuntimeEvent(value)) {
+      if (value.type === 'run.finished') this.lastRunId = null
       this.eventHandler?.(value)
     }
   }

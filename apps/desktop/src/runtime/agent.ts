@@ -1,23 +1,124 @@
+import { randomUUID } from 'node:crypto'
 import {
   createRuntimeResponse,
   isRuntimeRequest,
+  type AgentChannel,
+  type RuntimeEvent,
   type RuntimeRequest,
   type RuntimeResponse,
 } from '@nioma/protocol'
+import type { AgentSession } from '@earendil-works/pi-coding-agent'
 
 interface BootstrapMessage {
   type: 'bootstrap'
   bootId: string
 }
 
+interface ActiveRun {
+  session: AgentSession
+  cancelled: boolean
+}
+
 let port: Electron.MessagePortMain | null = null
+let activeRun: ActiveRun | null = null
 
 function respond(response: RuntimeResponse): void {
   port?.postMessage(response)
 }
 
+function emit(event: RuntimeEvent): void {
+  port?.postMessage(event)
+}
+
 function fail(request: RuntimeRequest, code: string, message: string): void {
   respond(createRuntimeResponse(request.id, false, undefined, { code, message }))
+}
+
+async function runAgent(runId: string, input: string, channel: AgentChannel): Promise<void> {
+  let session: AgentSession | null = null
+  let unsubscribe: (() => void) | null = null
+  let seq = 0
+
+  try {
+    const { createAgentSession, ModelRuntime, SessionManager } = await import(
+      '@earendil-works/pi-coding-agent'
+    )
+
+    const modelRuntime = await ModelRuntime.create()
+    await modelRuntime.setRuntimeApiKey(channel.provider, channel.apiKey)
+
+    const builtin = modelRuntime.getModel(channel.provider, channel.modelId)
+    const api =
+      builtin?.api ??
+      (channel.provider === 'anthropic' ? 'anthropic-messages' : 'openai-completions')
+
+    const model = builtin
+      ? { ...builtin, baseUrl: channel.baseUrl }
+      : {
+          id: channel.modelId,
+          name: channel.modelId,
+          api,
+          provider: channel.provider,
+          baseUrl: channel.baseUrl,
+          input: ['text'] as Array<'text' | 'image'>,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          reasoning: false,
+          contextWindow: 128_000,
+          maxTokens: 8_192,
+        }
+
+    const created = await createAgentSession({
+      model,
+      modelRuntime,
+      sessionManager: SessionManager.inMemory(),
+      noTools: 'all',
+    })
+
+    session = created.session
+    activeRun = { session, cancelled: false }
+
+    unsubscribe = session.subscribe((event) => {
+      if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
+        emit({
+          kind: 'event',
+          type: 'run.delta',
+          runId,
+          seq: seq++,
+          delta: { type: 'text', text: event.assistantMessageEvent.delta },
+        })
+      }
+    })
+
+    await session.prompt(input)
+
+    const cancelled = activeRun?.cancelled ?? false
+    emit({
+      kind: 'event',
+      type: 'run.finished',
+      runId,
+      status: cancelled ? 'stopped' : 'done',
+      text: session.getLastAssistantText() ?? '',
+    })
+  } catch (error) {
+    const cancelled = activeRun?.cancelled ?? false
+    if (!cancelled) {
+      console.error(
+        '[AgentRuntime] run failed:',
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+
+    emit({
+      kind: 'event',
+      type: 'run.finished',
+      runId,
+      status: cancelled ? 'stopped' : 'failed',
+    })
+  } finally {
+    unsubscribe?.()
+    session?.dispose()
+    activeRun = null
+  }
 }
 
 function handleRequest(request: RuntimeRequest): void {
@@ -34,19 +135,38 @@ function handleRequest(request: RuntimeRequest): void {
     case 'getState':
       respond(
         createRuntimeResponse(request.id, true, {
-          status: 'idle',
+          status: activeRun ? 'running' : 'idle',
           pid: process.pid,
         }),
       )
       break
 
-    case 'startRun':
-      fail(request, 'NOT_IMPLEMENTED', 'startRun is not wired to Pi yet')
-      break
+    case 'startRun': {
+      if (activeRun) {
+        fail(request, 'RUN_IN_PROGRESS', '已有会话正在运行')
+        break
+      }
 
-    case 'cancelRun':
+      const runId = randomUUID()
+      respond(createRuntimeResponse(request.id, true, { runId }))
+      emit({
+        kind: 'event',
+        type: 'run.started',
+        runId,
+        sessionId: request.payload.sessionId,
+      })
+      void runAgent(runId, request.payload.input, request.payload.channel)
+      break
+    }
+
+    case 'cancelRun': {
+      if (activeRun) {
+        activeRun.cancelled = true
+        void activeRun.session.abort()
+      }
       respond(createRuntimeResponse(request.id, true, { ok: true }))
       break
+    }
 
     case 'respondTool':
       respond(createRuntimeResponse(request.id, true, { ok: true }))

@@ -1,4 +1,9 @@
-import type { ChannelInput, ChannelPublic, ChannelTestResult } from '@nioma/protocol'
+import type {
+  ChannelInput,
+  ChannelPublic,
+  ChannelTestResult,
+  RuntimeEvent,
+} from '@nioma/protocol'
 
 export {}
 
@@ -7,6 +12,11 @@ declare global {
     nioma: {
       ping(): Promise<string>
       runtimeState(): Promise<{ status: string; pid: number }>
+      agent: {
+        send(input: string): Promise<{ runId: string }>
+        stop(): Promise<void>
+        poll(): Promise<RuntimeEvent[]>
+      }
       channels: {
         list(): Promise<ChannelPublic[]>
         save(input: ChannelInput): Promise<ChannelPublic>

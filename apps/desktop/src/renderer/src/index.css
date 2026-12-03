@@ -345,3 +345,120 @@ button.danger:hover {
     flex-direction: column;
   }
 }
+
+.chat {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.chat-header {
+  padding: 22px 32px 14px;
+  border-bottom: 1px solid #1f2530;
+}
+
+.chat-header h1 {
+  margin: 0 0 4px;
+  font-size: 22px;
+  letter-spacing: -0.01em;
+}
+
+.chat-header p {
+  margin: 0;
+  font-size: 12px;
+}
+
+.messages {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 32px;
+  overflow: auto;
+}
+
+.messages .empty {
+  margin: auto;
+  max-width: 520px;
+}
+
+.message {
+  max-width: 760px;
+  padding: 12px 14px;
+  border: 1px solid #242b36;
+  border-radius: 12px;
+  background: #151922;
+}
+
+.message.user {
+  align-self: flex-end;
+  border-color: #2a3a55;
+  background: #1b2433;
+}
+
+.message.assistant {
+  align-self: flex-start;
+}
+
+.message-role {
+  margin-bottom: 6px;
+  color: #7f8a99;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.message-text {
+  color: #dfe4ea;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.message-status {
+  margin-top: 8px;
+  font-size: 11px;
+}
+
+.message-status.done {
+  color: #34d399;
+}
+
+.message-status.stopped {
+  color: #fbbf24;
+}
+
+.message-status.failed {
+  color: #fca5a5;
+}
+
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 14px 32px 22px;
+  border-top: 1px solid #1f2530;
+  background: #11151c;
+}
+
+.composer textarea {
+  flex: 1;
+  resize: none;
+  padding: 10px 12px;
+  border: 1px solid #2c333f;
+  border-radius: 10px;
+  background: #0f131a;
+  color: #e6e8eb;
+  font: inherit;
+  line-height: 1.5;
+  outline: none;
+}
+
+.composer textarea:focus {
+  border-color: #2f6fed;
+}
+
+.composer-actions {
+  display: flex;
+  gap: 8px;
+}

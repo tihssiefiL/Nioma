@@ -19,7 +19,11 @@ export class SafeStorageSecretStore implements SecretStore {
 
     try {
       return safeStorage.decryptString(Buffer.from(cipher, 'base64'))
-    } catch {
+    } catch (error) {
+      console.warn(
+        '[SecretStore] decrypt failed:',
+        error instanceof Error ? error.message : String(error),
+      )
       return null
     }
   }
