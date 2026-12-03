@@ -1,6 +1,9 @@
 import { join } from 'node:path'
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { IPC } from '@nioma/protocol'
+import { AgentRuntimeClient } from './runtime/agent-runtime-client'
+
+const runtime = new AgentRuntimeClient()
 
 function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
@@ -49,12 +52,21 @@ function createWindow(): BrowserWindow {
 
 app.whenReady().then(() => {
   ipcMain.handle(IPC.PING, () => 'pong')
+  ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
 
   createWindow()
+
+  runtime.start().catch((error: unknown) => {
+    console.error('[AgentRuntime] failed to start', error)
+  })
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
+})
+
+app.on('before-quit', () => {
+  void runtime.stop()
 })
 
 app.on('window-all-closed', () => {

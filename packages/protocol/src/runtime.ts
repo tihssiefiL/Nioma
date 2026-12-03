@@ -1,0 +1,99 @@
+export const RUNTIME_PROTOCOL_VERSION = 1
+
+export type RuntimeMethod =
+  | 'handshake'
+  | 'startRun'
+  | 'cancelRun'
+  | 'respondTool'
+  | 'getState'
+  | 'shutdown'
+
+export type TurnStatus = 'running' | 'done' | 'stopped' | 'failed'
+export type ToolStatus = 'running' | 'ok' | 'error'
+
+export interface ToolCall {
+  id: string
+  name: string
+  input: unknown
+}
+
+export interface Usage {
+  input: number
+  output: number
+  cost?: number
+}
+
+export interface RuntimePayloadMap {
+  handshake: { protocolVersion: number; clientId: string }
+  startRun: { sessionId: string; input: string; modelId: string }
+  cancelRun: { runId: string }
+  respondTool: { runId: string; callId: string; approved: boolean }
+  getState: { sessionId?: string }
+  shutdown: Record<string, never>
+}
+
+export interface RuntimeRequest<M extends RuntimeMethod = RuntimeMethod> {
+  kind: 'request'
+  id: string
+  method: M
+  payload: RuntimePayloadMap[M]
+}
+
+export interface RuntimeResponse {
+  kind: 'response'
+  id: string
+  ok: boolean
+  result?: unknown
+  error?: {
+    code: string
+    message: string
+    retryable?: boolean
+  }
+}
+
+export type RuntimeEvent =
+  | { kind: 'event'; type: 'run.started'; runId: string; sessionId: string }
+  | {
+      kind: 'event'
+      type: 'run.delta'
+      runId: string
+      seq: number
+      delta: { type: 'text'; text: string }
+    }
+  | { kind: 'event'; type: 'run.tool'; runId: string; call: ToolCall; status: ToolStatus }
+  | { kind: 'event'; type: 'run.finished'; runId: string; status: TurnStatus; usage?: Usage }
+
+export function createRuntimeRequest<M extends RuntimeMethod>(
+  id: string,
+  method: M,
+  payload: RuntimePayloadMap[M],
+): RuntimeRequest<M> {
+  return { kind: 'request', id, method, payload }
+}
+
+export function createRuntimeResponse(
+  id: string,
+  ok: boolean,
+  result?: unknown,
+  error?: RuntimeResponse['error'],
+): RuntimeResponse {
+  return { kind: 'response', id, ok, result, error }
+}
+
+export function isRuntimeRequest(value: unknown): value is RuntimeRequest {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return record.kind === 'request' && typeof record.id === 'string' && typeof record.method === 'string'
+}
+
+export function isRuntimeResponse(value: unknown): value is RuntimeResponse {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return record.kind === 'response' && typeof record.id === 'string' && typeof record.ok === 'boolean'
+}
+
+export function isRuntimeEvent(value: unknown): value is RuntimeEvent {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return record.kind === 'event' && typeof record.type === 'string' && typeof record.runId === 'string'
+}

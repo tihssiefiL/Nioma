@@ -10,11 +10,13 @@ try {
 
   const title = await page.title()
   const pong = await page.evaluate('window.nioma.ping()')
+  const runtime = (await page.evaluate('window.nioma.runtimeState()')) as { status?: string }
 
-  console.log(JSON.stringify({ title, pong }))
+  console.log(JSON.stringify({ title, pong, runtime: runtime.status }))
 
   if (title !== 'Nioma') throw new Error(`unexpected title: ${title}`)
   if (pong !== 'pong') throw new Error(`unexpected ping result: ${String(pong)}`)
+  if (runtime.status !== 'idle') throw new Error(`unexpected runtime state: ${String(runtime.status)}`)
 
   console.log('smoke: ok')
 } finally {

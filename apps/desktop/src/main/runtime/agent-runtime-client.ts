@@ -1,0 +1,135 @@
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { MessageChannelMain, utilityProcess } from 'electron'
+import type { MessagePortMain, UtilityProcess } from 'electron'
+import {
+  createRuntimeRequest,
+  isRuntimeEvent,
+  isRuntimeResponse,
+  type RuntimeEvent,
+  type RuntimeMethod,
+  type RuntimePayloadMap,
+  type RuntimeResponse,
+} from '@nioma/protocol'
+
+interface PendingRequest {
+  resolve: (value: unknown) => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+const REQUEST_TIMEOUT_MS = 10_000
+
+export class AgentRuntimeClient {
+  private child: UtilityProcess | null = null
+  private port: MessagePortMain | null = null
+  private readonly pending = new Map<string, PendingRequest>()
+  private readonly bootId = randomUUID()
+  private eventHandler: ((event: RuntimeEvent) => void) | null = null
+
+  onEvent(handler: (event: RuntimeEvent) => void): void {
+    this.eventHandler = handler
+  }
+
+  async start(): Promise<void> {
+    if (this.child) return
+
+    const entry = join(__dirname, 'agent-runtime.js')
+    const child = utilityProcess.fork(entry, [], { serviceName: 'Nioma Agent Runtime' })
+    const { port1, port2 } = new MessageChannelMain()
+
+    this.child = child
+    this.port = port1
+
+    port1.on('message', (event) => this.handleMessage(event.data))
+    port1.start()
+
+    child.on('exit', (code) => this.handleExit(code))
+    child.postMessage({ type: 'bootstrap', bootId: this.bootId }, [port2])
+
+    await this.request('handshake', {
+      protocolVersion: 1,
+      clientId: this.bootId,
+    })
+  }
+
+  async getState(): Promise<{ status: string; pid: number }> {
+    if (!this.child) await this.start()
+    return (await this.request('getState', {})) as { status: string; pid: number }
+  }
+
+  async stop(): Promise<void> {
+    try {
+      await this.request('shutdown', {})
+    } catch {
+      // Runtime may already be gone.
+    }
+    this.child?.kill()
+    this.cleanup()
+  }
+
+  private request<M extends RuntimeMethod>(
+    method: M,
+    payload: RuntimePayloadMap[M],
+  ): Promise<unknown> {
+    const port = this.port
+    if (!port) return Promise.reject(new Error('Agent Runtime is not started'))
+
+    const id = randomUUID()
+    const request = createRuntimeRequest(id, method, payload)
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`Runtime request timed out: ${method}`))
+      }, REQUEST_TIMEOUT_MS)
+
+      this.pending.set(id, { resolve, reject, timer })
+      port.postMessage(request)
+    })
+  }
+
+  private handleMessage(value: unknown): void {
+    if (isRuntimeResponse(value)) {
+      this.handleResponse(value)
+      return
+    }
+
+    if (isRuntimeEvent(value)) {
+      this.eventHandler?.(value)
+    }
+  }
+
+  private handleResponse(response: RuntimeResponse): void {
+    const pending = this.pending.get(response.id)
+    if (!pending) return
+
+    this.pending.delete(response.id)
+    clearTimeout(pending.timer)
+
+    if (response.ok) {
+      pending.resolve(response.result)
+    } else {
+      const error = new Error(response.error?.message ?? 'Runtime request failed')
+      pending.reject(error)
+    }
+  }
+
+  private handleExit(code: number): void {
+    if (code !== 0) {
+      console.error(`[AgentRuntime] exited with code ${code}`)
+    }
+    this.cleanup()
+  }
+
+  private cleanup(): void {
+    this.child = null
+    this.port = null
+
+    for (const [id, pending] of this.pending) {
+      clearTimeout(pending.timer)
+      pending.reject(new Error('Agent Runtime stopped'))
+      this.pending.delete(id)
+    }
+  }
+}

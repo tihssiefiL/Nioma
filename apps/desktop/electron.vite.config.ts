@@ -10,6 +10,14 @@ export default defineConfig({
     resolve: {
       alias: { '@nioma/protocol': protocol },
     },
+    build: {
+      rollupOptions: {
+        input: {
+          index: resolve('src/main/index.ts'),
+          'agent-runtime': resolve('src/runtime/agent.ts'),
+        },
+      },
+    },
   },
   preload: {
     plugins: [externalizeDepsPlugin({ exclude: ['@nioma/protocol'] })],

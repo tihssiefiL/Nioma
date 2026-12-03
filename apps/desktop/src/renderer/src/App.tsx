@@ -4,6 +4,7 @@ type PingState = 'checking' | 'ok' | 'failed'
 
 export function App(): React.JSX.Element {
   const [state, setState] = useState<PingState>('checking')
+  const [runtime, setRuntime] = useState('checking')
 
   useEffect(() => {
     let cancelled = false
@@ -15,6 +16,23 @@ export function App(): React.JSX.Element {
       })
       .catch(() => {
         if (!cancelled) setState('failed')
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+
+    window.nioma
+      .runtimeState()
+      .then((value) => {
+        if (!cancelled) setRuntime(value.status)
+      })
+      .catch(() => {
+        if (!cancelled) setRuntime('failed')
       })
 
     return () => {
@@ -35,6 +53,7 @@ export function App(): React.JSX.Element {
       <div className="status">
         <code>app:ping</code>
         <span>{label}</span>
+        <span>runtime: {runtime}</span>
       </div>
     </main>
   )
