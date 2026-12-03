@@ -6,9 +6,11 @@
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build",
-    "dist:mac": "electron-vite build && electron-builder --mac --arm64"
+    "dist:mac": "electron-vite build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --arm64"
   },
   "dependencies": {
     "@nioma/protocol": "workspace:*"
-  }
+  },
+  "description": "Nioma desktop agent",
+  "author": "Nioma"
 }

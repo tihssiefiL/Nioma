@@ -2,7 +2,7 @@
 
 > 本地优先的桌面 Agent。能读项目、改文件、跑命令、查资料，并且让你看得清它在干什么。
 
-**状态**：pre-M0 · 文档就绪，代码未开始
+**状态**：M0 完成 · 脚手架可运行（Electron 45 + React 19 + typed IPC）
 
 ## 为什么是 Nioma
 
@@ -92,8 +92,11 @@ bun run dev        # 启动桌面应用
 bun run typecheck  # 类型检查
 bun run test       # 单元测试
 bun run build      # 构建
+bun run smoke      # Electron 冒烟：启动 + IPC
 bun run dist:mac   # 打包 macOS DMG
 ```
+
+> 设计与实施文档在 `../Nioma-doc/`。
 
 ## License
 
