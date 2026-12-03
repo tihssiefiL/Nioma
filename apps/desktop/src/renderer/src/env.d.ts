@@ -2,7 +2,7 @@ import type {
   ChannelInput,
   ChannelPublic,
   ChannelTestResult,
-  RuntimeEvent,
+  ProjectInfo,
 } from '@nioma/protocol'
 
 export {}
@@ -16,6 +16,11 @@ declare global {
         send(input: string): Promise<{ runId: string }>
         stop(): Promise<void>
         poll(): Promise<RuntimeEvent[]>
+      }
+      projects: {
+        list(): Promise<ProjectInfo[]>
+        add(): Promise<ProjectInfo | null>
+        remove(id: string): Promise<void>
       }
       channels: {
         list(): Promise<ChannelPublic[]>

@@ -1,9 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { AGENT_IPC, CHANNEL_IPC, IPC } from '@nioma/protocol'
+import { AGENT_IPC, CHANNEL_IPC, IPC, PROJECT_IPC } from '@nioma/protocol'
 import type {
   ChannelInput,
   ChannelPublic,
   ChannelTestResult,
+  ProjectInfo,
   RuntimeEvent,
 } from '@nioma/protocol'
 
@@ -14,6 +15,11 @@ const api = {
     send: (input: string): Promise<{ runId: string }> => ipcRenderer.invoke(AGENT_IPC.SEND, input),
     stop: (): Promise<void> => ipcRenderer.invoke(AGENT_IPC.STOP),
     poll: (): Promise<RuntimeEvent[]> => ipcRenderer.invoke(AGENT_IPC.POLL),
+  },
+  projects: {
+    list: (): Promise<ProjectInfo[]> => ipcRenderer.invoke(PROJECT_IPC.LIST),
+    add: (): Promise<ProjectInfo | null> => ipcRenderer.invoke(PROJECT_IPC.ADD),
+    remove: (id: string): Promise<void> => ipcRenderer.invoke(PROJECT_IPC.REMOVE, id),
   },
   channels: {
     list: (): Promise<ChannelPublic[]> => ipcRenderer.invoke(CHANNEL_IPC.LIST),

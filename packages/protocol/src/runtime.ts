@@ -1,4 +1,4 @@
-import type { AgentChannel } from './agent'
+import type { AgentChannel, AgentGrant } from './agent'
 
 export const RUNTIME_PROTOCOL_VERSION = 1
 
@@ -27,7 +27,12 @@ export interface Usage {
 
 export interface RuntimePayloadMap {
   handshake: { protocolVersion: number; clientId: string }
-  startRun: { sessionId: string; input: string; channel: AgentChannel }
+  startRun: {
+    sessionId: string
+    input: string
+    channel: AgentChannel
+    grants: AgentGrant[]
+  }
   cancelRun: { runId: string }
   respondTool: { runId: string; callId: string; approved: boolean }
   getState: { sessionId?: string }

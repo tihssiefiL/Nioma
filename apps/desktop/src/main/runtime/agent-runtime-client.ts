@@ -7,6 +7,7 @@ import {
   isRuntimeEvent,
   isRuntimeResponse,
   type AgentChannel,
+  type AgentGrant,
   type RuntimeEvent,
   type RuntimeMethod,
   type RuntimePayloadMap,
@@ -59,6 +60,7 @@ export class AgentRuntimeClient {
     sessionId: string
     input: string
     channel: AgentChannel
+    grants: AgentGrant[]
   }): Promise<{ runId: string }> {
     const result = (await this.request('startRun', input)) as { runId: string }
     this.lastRunId = result.runId

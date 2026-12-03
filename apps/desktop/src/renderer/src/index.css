@@ -462,3 +462,90 @@ button.danger:hover {
   display: flex;
   gap: 8px;
 }
+
+.projects {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  margin-top: 14px;
+  padding: 0 4px;
+}
+
+.projects-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px;
+  color: #7f8a99;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+button.ghost {
+  padding: 2px 8px;
+  border: 0;
+  background: transparent;
+  color: #8b94a1;
+  font-size: 14px;
+}
+
+button.ghost:hover {
+  background: #1a1f29;
+  color: #e6e8eb;
+}
+
+.projects-empty {
+  margin: 4px 6px;
+  font-size: 12px;
+}
+
+.project-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: auto;
+}
+
+.project-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.project-item.active .project-name {
+  background: #1f2632;
+  color: #ffffff;
+}
+
+.project-name {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #aeb6c2;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-name:hover {
+  background: #1a1f29;
+  color: #e6e8eb;
+}
+
+.project-remove {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.project-item:hover .project-remove {
+  opacity: 1;
+}

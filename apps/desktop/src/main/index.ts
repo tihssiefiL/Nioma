@@ -4,9 +4,11 @@ import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { IPC } from '@nioma/protocol'
 import type { RuntimeEvent } from '@nioma/protocol'
 import { registerAgentIpc } from './ipc/agent'
+import { registerProjectIpc } from './ipc/projects'
 import { registerChannelIpc } from './ipc/channels'
 import { AgentRuntimeClient } from './runtime/agent-runtime-client'
 import { ChannelService } from './services/channel-service'
+import { ProjectSessionStore } from './services/project-session-store'
 import { SafeStorageSecretStore } from './storage/safe-storage-secret-store'
 
 const runtime = new AgentRuntimeClient()
@@ -58,6 +60,7 @@ function createWindow(): BrowserWindow {
 
 app.whenReady().then(() => {
   const channelService = new ChannelService(new SafeStorageSecretStore())
+  const projectStore = new ProjectSessionStore()
 
   ipcMain.handle(IPC.PING, () => 'pong')
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
@@ -67,7 +70,8 @@ app.whenReady().then(() => {
     agentEvents.push(event)
     if (agentEvents.length > 1000) agentEvents.shift()
   })
-  registerAgentIpc(channelService, runtime, () => agentEvents.splice(0))
+  registerAgentIpc(channelService, projectStore, runtime, () => agentEvents.splice(0))
+  registerProjectIpc(projectStore)
 
   createWindow()
 

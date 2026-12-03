@@ -2,10 +2,12 @@ import { ipcMain } from 'electron'
 import { AGENT_IPC } from '@nioma/protocol'
 import type { RuntimeEvent } from '@nioma/protocol'
 import type { AgentRuntimeClient } from '../runtime/agent-runtime-client'
+import { projectGrants, ProjectSessionStore } from '../services/project-session-store'
 import type { ChannelService } from '../services/channel-service'
 
 export function registerAgentIpc(
   service: ChannelService,
+  store: ProjectSessionStore,
   runtime: AgentRuntimeClient,
   drainEvents: () => RuntimeEvent[],
 ): void {
@@ -18,6 +20,15 @@ export function registerAgentIpc(
     const target = service.getTarget(first.id)
     if (!target?.apiKey) throw new Error('渠道尚未配置 API Key')
 
+    const grants = store
+      .listProjects()
+      .flatMap((project) => projectGrants(project))
+      .map((grant) => ({ root: grant.root, mode: grant.mode }))
+
+    if (grants.length === 0) {
+      throw new Error('请先在设置里导入一个项目目录，Agent 才能访问文件')
+    }
+
     return runtime.startRun({
       sessionId: 'default',
       input: input.trim(),
@@ -27,6 +38,7 @@ export function registerAgentIpc(
         modelId: target.modelId,
         apiKey: target.apiKey,
       },
+      grants,
     })
   })
 

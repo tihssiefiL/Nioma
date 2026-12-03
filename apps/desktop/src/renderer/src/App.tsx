@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { ChatView } from './components/ChatView'
+import { ProjectList } from './components/ProjectList'
 import { SettingsView } from './components/SettingsView'
 
 type View = 'chat' | 'settings'
@@ -68,6 +69,8 @@ export function App(): React.JSX.Element {
             设置
           </button>
         </nav>
+
+        <ProjectList />
 
         <div className="runtime">runtime: {runtime}</div>
       </aside>

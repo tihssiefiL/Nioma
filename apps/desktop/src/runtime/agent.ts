@@ -8,6 +8,7 @@ import {
   type RuntimeResponse,
 } from '@nioma/protocol'
 import type { AgentSession } from '@earendil-works/pi-coding-agent'
+import type { WorkspaceGrant } from '../main/services/workspace'
 
 interface BootstrapMessage {
   type: 'bootstrap'
@@ -17,6 +18,10 @@ interface BootstrapMessage {
 interface ActiveRun {
   session: AgentSession
   cancelled: boolean
+}
+
+export interface AgentRunOptions {
+  grants: Array<{ root: string; mode: 'read' | 'write' }>
 }
 
 let port: Electron.MessagePortMain | null = null
@@ -34,14 +39,29 @@ function fail(request: RuntimeRequest, code: string, message: string): void {
   respond(createRuntimeResponse(request.id, false, undefined, { code, message }))
 }
 
-async function runAgent(runId: string, input: string, channel: AgentChannel): Promise<void> {
+async function runAgent(
+  runId: string,
+  input: string,
+  channel: AgentChannel,
+  options: AgentRunOptions,
+): Promise<void> {
   let session: AgentSession | null = null
   let unsubscribe: (() => void) | null = null
   let seq = 0
 
+  const grants: WorkspaceGrant[] = options.grants.map((grant) => ({
+    root: grant.root,
+    mode: grant.mode,
+    source: 'project' as const,
+    grantedAt: Date.now(),
+  }))
+
   try {
     const { createAgentSession, ModelRuntime, SessionManager } = await import(
       '@earendil-works/pi-coding-agent'
+    )
+    const { createGrantedReadTool, createGrantedGrepTool, createGrantedFindTool } = await import(
+      '../main/services/granted-tools'
     )
 
     const modelRuntime = await ModelRuntime.create()
@@ -71,7 +91,12 @@ async function runAgent(runId: string, input: string, channel: AgentChannel): Pr
       model,
       modelRuntime,
       sessionManager: SessionManager.inMemory(),
-      noTools: 'all',
+      cwd: options.grants[0]?.root ?? '.',
+      customTools: [
+        createGrantedReadTool(grants),
+        createGrantedGrepTool(grants),
+        createGrantedFindTool(grants),
+      ],
     })
 
     session = created.session
@@ -155,7 +180,9 @@ function handleRequest(request: RuntimeRequest): void {
         runId,
         sessionId: request.payload.sessionId,
       })
-      void runAgent(runId, request.payload.input, request.payload.channel)
+      void runAgent(runId, request.payload.input, request.payload.channel, {
+        grants: request.payload.grants,
+      })
       break
     }
 

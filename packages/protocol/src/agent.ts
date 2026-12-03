@@ -1,3 +1,8 @@
+export interface AgentGrant {
+  root: string
+  mode: 'read' | 'write'
+}
+
 export interface AgentChannel {
   provider: string
   baseUrl: string
