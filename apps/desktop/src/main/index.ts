@@ -9,7 +9,9 @@ import { registerChannelIpc } from './ipc/channels'
 import { AgentRuntimeClient } from './runtime/agent-runtime-client'
 import { ChannelService } from './services/channel-service'
 import { ProjectSessionStore } from './services/project-session-store'
-import { SafeStorageSecretStore } from './storage/safe-storage-secret-store'
+import { SessionLog } from './services/session-log'
+import { registerSessionIpc } from './ipc/session'
+import { FileSecretStore } from './storage/file-secret-store'
 
 const runtime = new AgentRuntimeClient()
 
@@ -59,8 +61,9 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
-  const channelService = new ChannelService(new SafeStorageSecretStore())
+  const channelService = new ChannelService(new FileSecretStore())
   const projectStore = new ProjectSessionStore()
+  const sessionLog = new SessionLog()
 
   ipcMain.handle(IPC.PING, () => 'pong')
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
@@ -69,9 +72,19 @@ app.whenReady().then(() => {
   runtime.onEvent((event) => {
     agentEvents.push(event)
     if (agentEvents.length > 1000) agentEvents.shift()
+
+    if (event.type === 'run.finished') {
+      sessionLog.appendTurnEnd('default', {
+        id: event.runId,
+        text: event.text ?? '',
+        status: event.status === 'running' ? 'failed' : event.status,
+        changes: event.changes ?? [],
+      })
+    }
   })
-  registerAgentIpc(channelService, projectStore, runtime, () => agentEvents.splice(0))
+  registerAgentIpc(channelService, projectStore, runtime, () => agentEvents.splice(0), sessionLog)
   registerProjectIpc(projectStore)
+  registerSessionIpc(sessionLog)
 
   createWindow()
 

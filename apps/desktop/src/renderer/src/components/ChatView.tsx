@@ -5,6 +5,7 @@ import {
   chatErrorAtom,
   chatMessagesAtom,
   chatStatusAtom,
+  historyLoadedAtom,
   lastChangesAtom,
   nextMessageId,
   type ChatStatus,
@@ -29,6 +30,7 @@ export function ChatView(): React.JSX.Element {
   const [status, setStatus] = useAtom(chatStatusAtom)
   const [error, setError] = useAtom(chatErrorAtom)
   const [lastChanges, setLastChanges] = useAtom(lastChangesAtom)
+  const [historyLoaded, setHistoryLoaded] = useAtom(historyLoadedAtom)
   const [input, setInput] = useState('')
   const [channelLabel, setChannelLabel] = useState<string | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -39,6 +41,32 @@ export function ChatView(): React.JSX.Element {
       .then((list) => setChannelLabel(list[0]?.label ?? null))
       .catch(() => setChannelLabel(null))
   }, [])
+
+  useEffect(() => {
+    if (historyLoaded) return
+    setHistoryLoaded(true)
+
+    void window.nioma.session
+      .history()
+      .then((turns) => {
+        if (turns.length === 0) return
+
+        const restored = turns.flatMap((turn) => [
+          { id: `${turn.id}-user`, role: 'user' as const, text: turn.input },
+          {
+            id: `${turn.id}-assistant`,
+            role: 'assistant' as const,
+            text: turn.text,
+            status: turn.status,
+          },
+        ])
+
+        setMessages(restored)
+        setLastChanges(turns[turns.length - 1]?.changes ?? [])
+        setStatus('idle')
+      })
+      .catch(() => {})
+  }, [historyLoaded, setHistoryLoaded, setLastChanges, setMessages, setStatus])
 
   useEffect(() => {
     return subscribeAgentEvents((event: RuntimeEvent) => {

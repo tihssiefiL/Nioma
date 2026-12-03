@@ -165,7 +165,7 @@ export function SettingsView(): React.JSX.Element {
         <div>
           <h1>模型配置</h1>
           <p className="muted">
-            API Key 使用系统 Keychain 加密保存在本机，不会上传，也不会回显。
+            API Key 使用本地密钥加密保存在本机（AES-256-GCM，master.key 权限 600），不会上传，也不会回显。
           </p>
         </div>
         <button type="button" className="primary" onClick={openCreate}>

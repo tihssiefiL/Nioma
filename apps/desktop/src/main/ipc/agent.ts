@@ -4,12 +4,14 @@ import type { RuntimeEvent } from '@nioma/protocol'
 import type { AgentRuntimeClient } from '../runtime/agent-runtime-client'
 import { projectGrants, ProjectSessionStore } from '../services/project-session-store'
 import type { ChannelService } from '../services/channel-service'
+import type { SessionLog } from '../services/session-log'
 
 export function registerAgentIpc(
   service: ChannelService,
   store: ProjectSessionStore,
   runtime: AgentRuntimeClient,
   drainEvents: () => RuntimeEvent[],
+  sessionLog: SessionLog,
 ): void {
   ipcMain.handle(AGENT_IPC.SEND, async (_event, input: unknown) => {
     if (typeof input !== 'string' || !input.trim()) throw new Error('消息不能为空')
@@ -29,7 +31,7 @@ export function registerAgentIpc(
       throw new Error('请先在设置里导入一个项目目录，Agent 才能访问文件')
     }
 
-    return runtime.startRun({
+    const result = await runtime.startRun({
       sessionId: 'default',
       input: input.trim(),
       channel: {
@@ -40,6 +42,9 @@ export function registerAgentIpc(
       },
       grants,
     })
+
+    sessionLog.appendTurnStart('default', result.runId, input.trim())
+    return result
   })
 
   ipcMain.handle(AGENT_IPC.STOP, () => runtime.cancelRun())
