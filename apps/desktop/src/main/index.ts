@@ -1,7 +1,10 @@
 import { join } from 'node:path'
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { IPC } from '@nioma/protocol'
+import { registerChannelIpc } from './ipc/channels'
 import { AgentRuntimeClient } from './runtime/agent-runtime-client'
+import { ChannelService } from './services/channel-service'
+import { SafeStorageSecretStore } from './storage/safe-storage-secret-store'
 
 const runtime = new AgentRuntimeClient()
 
@@ -51,8 +54,11 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
+  const channelService = new ChannelService(new SafeStorageSecretStore())
+
   ipcMain.handle(IPC.PING, () => 'pong')
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
+  registerChannelIpc(channelService)
 
   createWindow()
 

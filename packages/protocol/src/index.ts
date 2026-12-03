@@ -1,5 +1,13 @@
 export { IPC } from './channels'
 export type { IpcChannel } from './channels'
+export { CHANNEL_IPC } from './channel'
+export type {
+  ChannelInput,
+  ChannelIpcChannel,
+  ChannelPublic,
+  ChannelTestResult,
+  ProviderType,
+} from './channel'
 export {
   createRuntimeRequest,
   createRuntimeResponse,
