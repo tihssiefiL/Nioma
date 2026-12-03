@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { ChatView } from './components/ChatView'
+import { FilePanel } from './components/FilePanel'
 import { ProjectList } from './components/ProjectList'
 import { SettingsView } from './components/SettingsView'
 
@@ -76,7 +77,14 @@ export function App(): React.JSX.Element {
       </aside>
 
       <main className="content">
-        {view === 'chat' ? <ChatView /> : <SettingsView />}
+        {view === 'chat' ? (
+          <div className="workspace">
+            <ChatView />
+            <FilePanel />
+          </div>
+        ) : (
+          <SettingsView />
+        )}
       </main>
     </div>
   )

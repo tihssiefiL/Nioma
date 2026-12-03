@@ -596,3 +596,121 @@ button.ghost:hover {
 .change-del {
   color: #fca5a5;
 }
+
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  height: 100%;
+  min-height: 0;
+}
+
+.file-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-left: 1px solid #1f2530;
+  background: #10141b;
+  overflow: hidden;
+}
+
+.file-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 14px 10px;
+  border-bottom: 1px solid #1b212b;
+  color: #c3c9d2;
+  font-size: 12px;
+}
+
+.file-panel-header .muted {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-tree {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 8px;
+  overflow: auto;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  margin: 0;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #aeb6c2;
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tree-row:hover {
+  background: #1a1f29;
+  color: #e6e8eb;
+}
+
+.tree-row.file.active {
+  background: #1f2632;
+  color: #ffffff;
+}
+
+.tree-caret {
+  width: 10px;
+  color: #6f7885;
+}
+
+.file-hint {
+  padding: 10px 14px;
+  font-size: 12px;
+}
+
+.file-preview {
+  display: flex;
+  flex: 0 0 42%;
+  flex-direction: column;
+  min-height: 150px;
+  max-height: 48%;
+  border-top: 1px solid #1b212b;
+}
+
+.file-preview-header {
+  padding: 9px 12px;
+  color: #9aa5b4;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-bottom: 1px solid #1b212b;
+}
+
+.file-preview-body {
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  color: #c8d0da;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre;
+}
+
+.file-error {
+  margin: 8px 12px;
+}
+
+@media (max-width: 1100px) {
+  .workspace {
+    grid-template-columns: minmax(0, 1fr) 300px;
+  }
+}

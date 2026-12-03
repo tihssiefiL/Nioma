@@ -11,6 +11,8 @@ import { ChannelService } from './services/channel-service'
 import { ProjectSessionStore } from './services/project-session-store'
 import { SessionLog } from './services/session-log'
 import { registerSessionIpc } from './ipc/session'
+import { registerFileIpc } from './ipc/files'
+import { FileService } from './services/file-service'
 import { FileSecretStore } from './storage/file-secret-store'
 
 const runtime = new AgentRuntimeClient()
@@ -64,6 +66,7 @@ app.whenReady().then(() => {
   const channelService = new ChannelService(new FileSecretStore())
   const projectStore = new ProjectSessionStore()
   const sessionLog = new SessionLog()
+  const fileService = new FileService()
 
   ipcMain.handle(IPC.PING, () => 'pong')
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
@@ -85,6 +88,7 @@ app.whenReady().then(() => {
   registerAgentIpc(channelService, projectStore, runtime, () => agentEvents.splice(0), sessionLog)
   registerProjectIpc(projectStore)
   registerSessionIpc(sessionLog)
+  registerFileIpc(projectStore, fileService)
 
   createWindow()
 

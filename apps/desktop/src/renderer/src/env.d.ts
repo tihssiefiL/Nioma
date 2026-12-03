@@ -2,6 +2,8 @@ import type {
   ChannelInput,
   ChannelPublic,
   ChannelTestResult,
+  FileNode,
+  FilePreview,
   ProjectInfo,
   TurnRecord,
 } from '@nioma/protocol'
@@ -17,6 +19,10 @@ declare global {
         send(input: string): Promise<{ runId: string }>
         stop(): Promise<void>
         poll(): Promise<RuntimeEvent[]>
+      }
+      files: {
+        tree(projectId: string): Promise<FileNode[]>
+        read(projectId: string, path: string): Promise<FilePreview>
       }
       session: {
         history(): Promise<TurnRecord[]>
