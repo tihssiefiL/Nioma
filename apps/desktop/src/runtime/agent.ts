@@ -57,12 +57,15 @@ async function runAgent(
   }))
 
   try {
-    const { createAgentSession, ModelRuntime, SessionManager } = await import(
-      '@earendil-works/pi-coding-agent'
-    )
+    const pi = await import('@earendil-works/pi-coding-agent')
+    const { createAgentSession, ModelRuntime, SessionManager } = pi
     const { createGrantedReadTool, createGrantedGrepTool, createGrantedFindTool } = await import(
       '../main/services/granted-tools'
     )
+    const { ChangeCollector, createGrantedWriteTool, createGrantedEditTool } = await import(
+      '../main/services/granted-write-tools'
+    )
+    const collector = new ChangeCollector()
 
     const modelRuntime = await ModelRuntime.create()
     await modelRuntime.setRuntimeApiKey(channel.provider, channel.apiKey)
@@ -93,9 +96,11 @@ async function runAgent(
       sessionManager: SessionManager.inMemory(),
       cwd: options.grants[0]?.root ?? '.',
       customTools: [
-        createGrantedReadTool(grants),
-        createGrantedGrepTool(grants),
-        createGrantedFindTool(grants),
+        createGrantedReadTool(grants, pi),
+        createGrantedGrepTool(grants, pi),
+        createGrantedFindTool(grants, pi),
+        createGrantedWriteTool(grants, collector, pi),
+        createGrantedEditTool(grants, collector, pi),
       ],
     })
 
@@ -123,6 +128,7 @@ async function runAgent(
       runId,
       status: cancelled ? 'stopped' : 'done',
       text: session.getLastAssistantText() ?? '',
+      changes: collector.finalize(),
     })
   } catch (error) {
     const cancelled = activeRun?.cancelled ?? false

@@ -1,4 +1,5 @@
 import { atom } from 'jotai'
+import type { ChangedFile } from '@nioma/protocol'
 
 export type ChatStatus = 'idle' | 'running' | 'streaming' | 'done' | 'stopped' | 'failed'
 
@@ -19,3 +20,4 @@ export function nextMessageId(): string {
 export const chatMessagesAtom = atom<ChatMessage[]>([])
 export const chatStatusAtom = atom<ChatStatus>('idle')
 export const chatErrorAtom = atom('')
+export const lastChangesAtom = atom<ChangedFile[]>([])

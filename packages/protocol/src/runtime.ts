@@ -1,4 +1,4 @@
-import type { AgentChannel, AgentGrant } from './agent'
+import type { AgentChannel, AgentGrant, ChangedFile } from './agent'
 
 export const RUNTIME_PROTOCOL_VERSION = 1
 
@@ -76,6 +76,7 @@ export type RuntimeEvent =
       runId: string
       status: TurnStatus
       text?: string
+      changes?: ChangedFile[]
       usage?: Usage
     }
 

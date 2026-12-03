@@ -3,6 +3,12 @@ export interface AgentGrant {
   mode: 'read' | 'write'
 }
 
+export interface ChangedFile {
+  path: string
+  added: number
+  removed: number
+}
+
 export interface AgentChannel {
   provider: string
   baseUrl: string

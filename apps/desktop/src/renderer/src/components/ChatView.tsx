@@ -5,6 +5,7 @@ import {
   chatErrorAtom,
   chatMessagesAtom,
   chatStatusAtom,
+  lastChangesAtom,
   nextMessageId,
   type ChatStatus,
 } from '../atoms/chat-atoms'
@@ -27,6 +28,7 @@ export function ChatView(): React.JSX.Element {
   const [messages, setMessages] = useAtom(chatMessagesAtom)
   const [status, setStatus] = useAtom(chatStatusAtom)
   const [error, setError] = useAtom(chatErrorAtom)
+  const [lastChanges, setLastChanges] = useAtom(lastChangesAtom)
   const [input, setInput] = useState('')
   const [channelLabel, setChannelLabel] = useState<string | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -64,6 +66,7 @@ export function ChatView(): React.JSX.Element {
 
       if (event.type === 'run.finished') {
         setStatus(event.status)
+        setLastChanges(event.changes ?? [])
         setMessages((previous) => {
           if (event.text) {
             const next = previous.filter(
@@ -172,6 +175,23 @@ export function ChatView(): React.JSX.Element {
           ))
         )}
       </div>
+
+      {lastChanges.length > 0 ? (
+        <div className="changes">
+          <div className="changes-header">本轮改动 · {lastChanges.length} 个文件</div>
+          <ul className="changes-list">
+            {lastChanges.map((file) => (
+              <li key={file.path} className="change-item">
+                <span className="change-path" title={file.path}>
+                  {file.path.split('/').slice(-2).join('/')}
+                </span>
+                <span className="change-add">+{file.added}</span>
+                <span className="change-del">-{file.removed}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
 
       {error ? <div className="alert error">{error}</div> : null}
 

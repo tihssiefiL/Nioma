@@ -1,11 +1,12 @@
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
 import { globSync } from 'node:fs'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { createFindTool, createGrepTool, createReadTool } from '@earendil-works/pi-coding-agent'
+
+type PiModule = typeof import('@earendil-works/pi-coding-agent')
 import { assertInsideGrant, toReal, type WorkspaceGrant } from './workspace'
 
-export function createGrantedReadTool(grants: WorkspaceGrant[]): ToolDefinition {
-  return createReadTool('.', {
+export function createGrantedReadTool(grants: WorkspaceGrant[], pi: PiModule): ToolDefinition {
+  return pi.createReadTool('.', {
     operations: {
       readFile: async (path) => {
         assertInsideGrant(path, grants)
@@ -31,8 +32,8 @@ export function createGrantedReadTool(grants: WorkspaceGrant[]): ToolDefinition 
   })
 }
 
-export function createGrantedGrepTool(grants: WorkspaceGrant[]): ToolDefinition {
-  const raw = createGrepTool('.', {
+export function createGrantedGrepTool(grants: WorkspaceGrant[], pi: PiModule): ToolDefinition {
+  const raw = pi.createGrepTool('.', {
     operations: {
       isDirectory: (path) => {
         assertInsideGrant(path, grants)
@@ -60,8 +61,8 @@ export function createGrantedGrepTool(grants: WorkspaceGrant[]): ToolDefinition 
   }
 }
 
-export function createGrantedFindTool(grants: WorkspaceGrant[]): ToolDefinition {
-  return createFindTool('.', {
+export function createGrantedFindTool(grants: WorkspaceGrant[], pi: PiModule): ToolDefinition {
+  return pi.createFindTool('.', {
     operations: {
       exists: (path) => {
         try {

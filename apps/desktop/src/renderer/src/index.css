@@ -549,3 +549,50 @@ button.ghost:hover {
 .project-item:hover .project-remove {
   opacity: 1;
 }
+
+.changes {
+  margin: 0 32px 8px;
+  padding: 10px 12px;
+  border: 1px solid #2a3140;
+  border-radius: 10px;
+  background: #141922;
+}
+
+.changes-header {
+  margin-bottom: 6px;
+  color: #9aa5b4;
+  font-size: 12px;
+}
+
+.changes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.change-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.change-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: #c3c9d2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.change-add {
+  color: #34d399;
+}
+
+.change-del {
+  color: #fca5a5;
+}
