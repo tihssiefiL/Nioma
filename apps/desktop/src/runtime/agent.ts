@@ -62,6 +62,7 @@ async function runAgent(
     const { createGrantedReadTool, createGrantedGrepTool, createGrantedFindTool } = await import(
       '../main/services/granted-tools'
     )
+    const { createGrantedBashTool } = await import('../main/services/granted-bash')
     const { ChangeCollector, createGrantedWriteTool, createGrantedEditTool } = await import(
       '../main/services/granted-write-tools'
     )
@@ -101,6 +102,7 @@ async function runAgent(
         createGrantedFindTool(grants, pi),
         createGrantedWriteTool(grants, collector, pi),
         createGrantedEditTool(grants, collector, pi),
+        createGrantedBashTool(grants, pi),
       ],
     })
 
