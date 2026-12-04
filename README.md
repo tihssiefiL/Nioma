@@ -93,6 +93,7 @@ bun run typecheck  # 类型检查
 bun run test       # 单元测试
 bun run build      # 构建
 bun run smoke      # Electron 冒烟：启动 + IPC
+bun run e2e        # 真实模型端到端：记忆/工具/撤销/web_fetch/技能（需已保存 Key）
 bun run dist:mac   # 打包 macOS DMG
 ```
 

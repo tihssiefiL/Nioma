@@ -17,7 +17,8 @@
     "dist:mac": "bun --filter @nioma/desktop dist:mac",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "smoke": "bun run scripts/smoke.ts"
+    "smoke": "bun run scripts/smoke.ts",
+    "e2e": "bun run scripts/e2e.ts"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",
