@@ -4,6 +4,7 @@ import type {
   ChannelTestResult,
   FileNode,
   FilePreview,
+  InteractionRequest,
   MemoryInput,
   MemoryItem,
   ProjectInfo,
@@ -13,6 +14,7 @@ import type {
   SessionInfo,
   ShortcutState,
   SkillInfo,
+  TodoItem,
   TurnRecord,
   UiPrefs,
 } from '@nioma/protocol'
@@ -26,9 +28,14 @@ declare global {
       runtimeState(): Promise<{ status: string; pid: number }>
       shortcutState(): Promise<ShortcutState>
       agent: {
-        send(input: string, sessionId: string): Promise<{ runId: string }>
+        send(input: string, sessionId: string, referencedPaths?: string[]): Promise<{ runId: string }>
         stop(): Promise<void>
         poll(): Promise<RuntimeEvent[]>
+        pending(): Promise<InteractionRequest[]>
+        respond(
+          interactionId: string,
+          payload: { decision?: 'once' | 'session' | 'deny'; feedback?: string; answers?: string[][] },
+        ): Promise<boolean>
       }
       files: {
         tree(projectId: string): Promise<FileNode[]>
@@ -40,11 +47,18 @@ declare global {
         remove(id: string): Promise<void>
         history(sessionId: string): Promise<TurnRecord[]>
         revert(sessionId: string, turnId: string, path: string): Promise<RevertResult>
+        todos: {
+          list(sessionId: string): Promise<TodoItem[]>
+          add(sessionId: string, text: string): Promise<TodoItem>
+          toggle(sessionId: string, id: string): Promise<TodoItem>
+          remove(sessionId: string, id: string): Promise<void>
+        }
       }
       projects: {
         list(): Promise<ProjectInfo[]>
         add(): Promise<ProjectInfo | null>
         remove(id: string): Promise<void>
+        setContextFiles(id: string, files: string[]): Promise<ProjectInfo>
       }
       channels: {
         list(): Promise<ChannelPublic[]>
@@ -57,7 +71,7 @@ declare global {
         add(input: MemoryInput): Promise<MemoryItem>
         update(
           id: string,
-          patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence'>>,
+          patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence' | 'projectId'>>,
         ): Promise<MemoryItem>
         remove(id: string): Promise<void>
       }

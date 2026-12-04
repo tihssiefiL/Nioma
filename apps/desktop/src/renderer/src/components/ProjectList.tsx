@@ -14,6 +14,14 @@ export function ProjectList(): React.JSX.Element {
       .catch(() => setProjects([]))
   }, [setProjects])
 
+  // Agent sessions are scoped to the active project, so one must always be
+  // selected: default to the first on load and fall over when the active
+  // project is removed.
+  useEffect(() => {
+    if (activeId && projects.some((project) => project.id === activeId)) return
+    setActiveId(projects[0]?.id ?? null)
+  }, [activeId, projects, setActiveId])
+
   async function add(): Promise<void> {
     try {
       const project = await window.nioma.projects.add()

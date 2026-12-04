@@ -3,12 +3,15 @@ import { useAtom, useSetAtom } from 'jotai'
 import type { ChannelPublic, ShortcutState } from '@nioma/protocol'
 import { createSessionAtom, modeAtom } from './atoms/session-atoms'
 import { themeModeAtom } from './atoms/ui-atoms'
+import { addInteraction, mergeInteractions, removeInteraction } from './atoms/interaction-atoms'
 import { ChatView } from './components/ChatView'
-import { FilePanel } from './components/FilePanel'
+import { InteractionOverlay } from './components/InteractionOverlay'
 import { OnboardingView } from './components/OnboardingView'
 import { ProjectList } from './components/ProjectList'
 import { SessionList } from './components/SessionList'
 import { SettingsView } from './components/SettingsView'
+import { SidePanel } from './components/SidePanel'
+import { subscribeAgentEvents } from './lib/agent-events'
 import { applyTheme, watchSystemTheme } from './lib/theme'
 
 type View = 'chat' | 'settings'
@@ -54,6 +57,21 @@ export function App(): React.JSX.Element {
 
   useEffect(() => {
     void refreshChannels()
+  }, [])
+
+  // Human-in-the-loop dialogs: approvals and ask-user questions are delivered
+  // as runtime events. Keep the subscription at app level (not inside chat) so
+  // the modal still shows while the user is in settings.
+  useEffect(() => {
+    const unsubscribe = subscribeAgentEvents((event) => {
+      if (event.type === 'interaction.requested') addInteraction(event.interaction)
+      else if (event.type === 'interaction.resolved') removeInteraction(event.interactionId)
+    })
+    void window.nioma.agent
+      .pending()
+      .then(mergeInteractions)
+      .catch(() => undefined)
+    return unsubscribe
   }, [])
 
   // Apply the selected theme; in system mode follow OS appearance changes.
@@ -147,7 +165,12 @@ export function App(): React.JSX.Element {
 
   // Settings is a dedicated full-window page with its own navigation.
   if (view === 'settings') {
-    return <SettingsView onBack={() => setView('chat')} />
+    return (
+      <>
+        <SettingsView onBack={() => setView('chat')} />
+        <InteractionOverlay />
+      </>
+    )
   }
 
   return (
@@ -211,10 +234,12 @@ export function App(): React.JSX.Element {
         ) : (
           <div className={mode === 'agent' ? 'workspace' : 'workspace chat-mode'}>
             <ChatView />
-            {mode === 'agent' ? <FilePanel /> : null}
+            {mode === 'agent' ? <SidePanel /> : null}
           </div>
         )}
       </main>
+
+      <InteractionOverlay />
     </div>
   )
 }

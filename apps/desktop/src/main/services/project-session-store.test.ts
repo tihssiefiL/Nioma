@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ProjectSessionStore, deriveSessionTitle } from './project-session-store'
 
 let tempDir: string | null = null
@@ -132,6 +132,66 @@ describe('ProjectSessionStore', () => {
     writeFileSync(storePath, JSON.stringify(legacy))
     const reopened = new ProjectSessionStore(storePath)
     expect(reopened.listAllSessions().every((session) => session.mode === 'agent')).toBe(true)
+  })
+
+  it('refreshes updatedAt on every update, even with an empty patch', () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_700_000_000_000)
+      const store = createStore()
+      const root = mkdtempSync(join(tmpdir(), 'nioma-proj-'))
+      const project = store.createProject({ name: 'Demo', root })
+      const session = store.createSession({
+        projectId: project.id,
+        title: '任务一',
+        channelId: '',
+        modelId: '',
+      })
+
+      vi.setSystemTime(1_700_000_000_000 + 5_000)
+      const bumped = store.updateSession(session.id, {})
+      expect(bumped.title).toBe('任务一')
+      expect(bumped.updatedAt).toBe(1_700_000_005_000)
+
+      vi.setSystemTime(1_700_000_000_000 + 6_000)
+      const retitled = store.updateSession(session.id, { title: '改名' })
+      expect(retitled).toMatchObject({ title: '改名', updatedAt: 1_700_000_006_000 })
+
+      rmSync(root, { recursive: true, force: true })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('latches the legacy migration persistently so default never resurrects', () => {
+    const store = createStore()
+    expect(store.isLegacyMigrated()).toBe(false)
+
+    store.markLegacyMigrated()
+    store.markLegacyMigrated() // idempotent
+    expect(store.isLegacyMigrated()).toBe(true)
+
+    const reopened = new ProjectSessionStore(join(tempDir as string, 'projects.json'))
+    expect(reopened.isLegacyMigrated()).toBe(true)
+  })
+
+  it('loads pre-latch projects.json as not migrated (upgrade path)', () => {
+    const store = createStore()
+    const root = mkdtempSync(join(tmpdir(), 'nioma-proj-'))
+    const project = store.createProject({ name: 'Demo', root })
+    store.createSession({ projectId: project.id, title: 'x', channelId: '', modelId: '' })
+
+    // Rewrite the store exactly like a file written before the latch existed.
+    const storePath = join(tempDir as string, 'projects.json')
+    const raw = JSON.parse(readFileSync(storePath, 'utf8')) as Record<string, unknown>
+    delete raw.legacyMigrated
+    writeFileSync(storePath, JSON.stringify(raw))
+
+    const reopened = new ProjectSessionStore(storePath)
+    expect(reopened.isLegacyMigrated()).toBe(false)
+    expect(reopened.listAllSessions()).toHaveLength(1)
+
+    rmSync(root, { recursive: true, force: true })
   })
 })
 

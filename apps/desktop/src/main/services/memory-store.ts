@@ -38,11 +38,13 @@ export class MemoryStore {
 
     const source: MemorySource = input.source ?? 'user'
     const now = Date.now()
+    const projectId = typeof input.projectId === 'string' && input.projectId ? input.projectId : undefined
     const item: MemoryItem = {
       id: randomUUID(),
       text,
       source,
       confidence: clampConfidence(input.confidence ?? (source === 'user' ? 1 : 0.6)),
+      ...(projectId ? { projectId } : {}),
       createdAt: now,
       updatedAt: now,
       version: 1,
@@ -53,12 +55,22 @@ export class MemoryStore {
     return item
   }
 
-  update(id: string, patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence'>>): MemoryItem {
+  update(
+    id: string,
+    patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence' | 'projectId'>>,
+  ): MemoryItem {
     const existing = this.data.items.find((item) => item.id === id)
     if (!existing) throw new Error('记忆条目不存在')
 
     const text = patch.text !== undefined ? patch.text.trim() : existing.text
     if (!text) throw new Error('记忆内容不能为空')
+
+    const nextProjectId =
+      patch.projectId === undefined
+        ? existing.projectId
+        : patch.projectId
+          ? patch.projectId
+          : undefined // empty string clears the project scope
 
     const next: MemoryItem = {
       ...existing,
@@ -66,6 +78,7 @@ export class MemoryStore {
       source: patch.source ?? existing.source,
       confidence:
         patch.confidence !== undefined ? clampConfidence(patch.confidence) : existing.confidence,
+      ...(nextProjectId ? { projectId: nextProjectId } : { projectId: undefined }),
       updatedAt: Date.now(),
       version: existing.version + 1,
     }
@@ -93,10 +106,16 @@ export class MemoryStore {
       const items = Array.isArray(record.items) ? record.items : []
       return {
         version: 1,
-        items: items.filter(
-          (item): item is MemoryItem =>
-            typeof item?.id === 'string' && typeof item?.text === 'string',
-        ),
+        items: items
+          .filter(
+            (item): item is MemoryItem =>
+              typeof item?.id === 'string' && typeof item?.text === 'string',
+          )
+          // Scope survives round-trips only as non-empty strings.
+          .map((item) => ({
+            ...item,
+            projectId: typeof item.projectId === 'string' && item.projectId ? item.projectId : undefined,
+          })),
       }
     } catch {
       return { version: 1, items: [] }

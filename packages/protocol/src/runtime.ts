@@ -1,4 +1,5 @@
 import type { AgentChannel, AgentContext, AgentGrant, ChangedFile } from './agent'
+import type { InteractionRequest } from './interaction'
 import type { SessionMode } from './project'
 
 export const RUNTIME_PROTOCOL_VERSION = 1
@@ -74,20 +75,39 @@ export interface RuntimeResponse {
   }
 }
 
+/** Every runtime event carries the sessionId it belongs to, so the renderer
+ * can route updates to the right conversation pane even while runs are
+ * mid-flight and the user is switching sessions/projects. */
 export type RuntimeEvent =
   | { kind: 'event'; type: 'run.started'; runId: string; sessionId: string }
   | {
       kind: 'event'
+      type: 'interaction.requested'
+      runId: string
+      sessionId: string
+      interaction: InteractionRequest
+    }
+  | {
+      kind: 'event'
+      type: 'interaction.resolved'
+      runId: string
+      sessionId: string
+      interactionId: string
+    }
+  | {
+      kind: 'event'
       type: 'run.delta'
       runId: string
+      sessionId: string
       seq: number
       delta: { type: 'text'; text: string }
     }
-  | { kind: 'event'; type: 'run.tool'; runId: string; step: ToolStep }
+  | { kind: 'event'; type: 'run.tool'; runId: string; sessionId: string; step: ToolStep }
   | {
       kind: 'event'
       type: 'run.finished'
       runId: string
+      sessionId: string
       status: TurnStatus
       text?: string
       changes?: ChangedFile[]

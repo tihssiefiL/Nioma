@@ -1,15 +1,20 @@
 /**
  * Reverse RPC: runtime (utilityProcess) → main (host).
  * Some capabilities only exist in the main process (e.g. hidden BrowserWindow
- * for web search). The runtime sends a HostRequest over the same MessagePort
- * and the host answers with a RuntimeResponse-shaped message.
+ * for web search, or dialogs that need the renderer). The runtime sends a
+ * HostRequest over the same MessagePort and the host answers with a
+ * RuntimeResponse-shaped message.
  */
 
-export const HOST_METHODS = ['webSearch'] as const
+import type { ApprovalPayload, AskUserPayload } from './interaction'
+
+export const HOST_METHODS = ['webSearch', 'approval', 'askUser'] as const
 export type HostMethod = (typeof HOST_METHODS)[number]
 
 export interface HostPayloadMap {
   webSearch: { query: string; maxResults?: number }
+  approval: ApprovalPayload
+  askUser: AskUserPayload
 }
 
 export type HostRequest = {

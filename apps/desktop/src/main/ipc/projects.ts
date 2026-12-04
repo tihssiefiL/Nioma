@@ -19,4 +19,12 @@ export function registerProjectIpc(store: ProjectSessionStore): void {
     if (typeof id !== 'string') throw new Error('参数错误')
     store.removeProject(id)
   })
+
+  ipcMain.handle(PROJECT_IPC.SET_CONTEXT_FILES, (_event, id: unknown, files: unknown) => {
+    if (typeof id !== 'string' || !id) throw new Error('参数错误')
+    if (!Array.isArray(files) || files.some((file) => typeof file !== 'string')) {
+      throw new Error('文件列表参数错误')
+    }
+    return store.setContextFiles(id, files as string[])
+  })
 }

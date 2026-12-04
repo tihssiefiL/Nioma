@@ -11,6 +11,7 @@ import { ChannelService } from './services/channel-service'
 import { ProjectSessionStore } from './services/project-session-store'
 import { SessionLog } from './services/session-log'
 import { registerSessionIpc } from './ipc/session'
+import { SessionTodoStore } from './services/session-todo-store'
 import { registerFileIpc } from './ipc/files'
 import { registerMemoryIpc } from './ipc/memory'
 import { registerSkillIpc } from './ipc/skill'
@@ -22,7 +23,9 @@ import { SkillStore } from './services/skill-store'
 import { UiPrefsStore } from './services/ui-prefs-store'
 import { FileSecretStore } from './storage/file-secret-store'
 import { webSearch } from './services/web-search'
-import { cleanSpillDirs } from './services/tool-governance'
+import { cleanSpillDirs, SPILL_MAX_AGE_MS } from './services/tool-governance'
+import { cleanProcessRegistries } from './services/process-registry'
+import { InteractionBroker } from './services/interaction-broker'
 import { getConfigDir } from './config-paths'
 
 const runtime = new AgentRuntimeClient()
@@ -44,6 +47,11 @@ function summonWindow(): void {
 
 function windowBackgroundColor(): string {
   return resolveTheme() === 'dark' ? '#0f1115' : '#f5f6f8'
+}
+
+/** Links from chat markdown open in the system browser / mail client. */
+function isExternalUrl(url: string): boolean {
+  return url.startsWith('https://') || url.startsWith('http://') || url.startsWith('mailto:')
 }
 
 function createWindow(): BrowserWindow {
@@ -68,7 +76,7 @@ function createWindow(): BrowserWindow {
   })
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('https://') || url.startsWith('http://')) {
+    if (isExternalUrl(url)) {
       void shell.openExternal(url)
     }
     return { action: 'deny' }
@@ -82,7 +90,7 @@ function createWindow(): BrowserWindow {
     if (url.startsWith('file://')) return
 
     event.preventDefault()
-    if (url.startsWith('https://') || url.startsWith('http://')) {
+    if (isExternalUrl(url)) {
       void shell.openExternal(url)
     }
   })
@@ -101,8 +109,9 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
-  // Housekeeping: drop spill directories older than 7 days.
+  // Housekeeping: drop spill directories and process ledgers older than 7 days.
   cleanSpillDirs(join(getConfigDir(), 'spill'))
+  cleanProcessRegistries(join(getConfigDir(), 'processes'), SPILL_MAX_AGE_MS)
 
   const channelService = new ChannelService(new FileSecretStore())
   const projectStore = new ProjectSessionStore()
@@ -111,6 +120,7 @@ app.whenReady().then(() => {
   const memoryStore = new MemoryStore()
   const skillStore = new SkillStore()
   const uiPrefs = new UiPrefsStore()
+  const todoStore = new SessionTodoStore()
 
   // Theme must be applied before the window exists so the first paint and
   // native dialogs match; preload also bootstraps data-theme synchronously.
@@ -127,10 +137,19 @@ app.whenReady().then(() => {
   registerChannelIpc(channelService)
   const agentEvents: RuntimeEvent[] = []
   const runSessions = new Map<string, string>()
+  const interactions = new InteractionBroker({
+    emit: (event) => {
+      agentEvents.push(event)
+      if (agentEvents.length > 1000) agentEvents.shift()
+    },
+  })
   runtime.onHostRequest(async (request) => {
     switch (request.method) {
       case 'webSearch':
         return webSearch(request.payload.query, request.payload.maxResults)
+      case 'approval':
+      case 'askUser':
+        return interactions.handleHostRequest(request)
     }
   })
   runtime.onEvent((event) => {
@@ -142,15 +161,21 @@ app.whenReady().then(() => {
     }
 
     if (event.type === 'run.finished') {
-      const sessionId = runSessions.get(event.runId) ?? 'default'
+      // Nothing may keep waiting on a dialog after its run ended.
+      interactions.cancelRun(event.runId)
+      const sessionId = runSessions.get(event.runId)
       runSessions.delete(event.runId)
-      sessionLog.appendTurnEnd(sessionId, {
-        id: event.runId,
-        text: event.text ?? '',
-        status: event.status === 'running' ? 'failed' : event.status,
-        changes: event.changes ?? [],
-        steps: event.steps ?? [],
-      })
+      // Unknown runs have no session to attribute. 'default' is deletable
+      // now, so dropping the turn-end beats writing into a phantom log.
+      if (sessionId) {
+        sessionLog.appendTurnEnd(sessionId, {
+          id: event.runId,
+          text: event.text ?? '',
+          status: event.status === 'running' ? 'failed' : event.status,
+          changes: event.changes ?? [],
+          steps: event.steps ?? [],
+        })
+      }
     }
   })
   registerAgentIpc(
@@ -161,9 +186,11 @@ app.whenReady().then(() => {
     sessionLog,
     memoryStore,
     skillStore,
+    fileService,
+    interactions,
   )
   registerProjectIpc(projectStore)
-  registerSessionIpc(sessionLog, projectStore, channelService)
+  registerSessionIpc(sessionLog, projectStore, channelService, todoStore, interactions)
   registerFileIpc(projectStore, fileService)
   registerMemoryIpc(memoryStore)
   registerSkillIpc(skillStore, projectStore)

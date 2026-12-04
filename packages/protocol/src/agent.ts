@@ -25,11 +25,24 @@ export interface AgentChannel {
   apiKey: string
 }
 
+/** A file or directory whose content is injected into the turn prompt.
+ *  Directories carry a rendered tree listing instead of file content. */
+export interface ContextFile {
+  path: string
+  kind: 'file' | 'dir'
+  content: string
+  truncated: boolean
+}
+
 /** Context assembled by the main process and injected ahead of each run. */
 export interface AgentContext {
   projectInstructions?: string
   memory?: MemoryItem[]
   skills?: SkillMeta[]
+  /** Per-turn @-mentioned files (session-level context). */
+  sessionFiles?: ContextFile[]
+  /** Project-level persistent reference files, shown on every agent turn. */
+  projectFiles?: ContextFile[]
 }
 
 export const AGENT_IPC = {
@@ -37,4 +50,8 @@ export const AGENT_IPC = {
   STOP: 'agent:stop',
   EVENT: 'agent:event',
   POLL: 'agent:poll',
+  /** Outstanding approval / ask-user interactions (renderer reload recovery). */
+  PENDING: 'agent:pending',
+  /** Answer one interaction: approval decision or ask-user answers. */
+  RESPOND: 'agent:respond',
 } as const

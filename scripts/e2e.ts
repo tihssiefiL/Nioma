@@ -12,13 +12,19 @@
  *   7. bash cd-escape guard
  *   8. web_search via hidden window (reverse RPC)
  *   10. seatbelt sandbox denies outside writes
+ *   14. risky-command approval gate: deny keeps files intact + audit trail,
+ *        approve-once really executes; process ledger is written
+ *   15. ask_user clarification dialog: option answer flows back to the model
  *   11. 20-tool-call stress
  *   6/9. multi-session isolation, Esc stop, retry, history persistence
+ *   12. project-scoped session list: switching projects switches the list,
+ *        rows carry relative update times, 30-day-old talks auto-archive
+ *   13. the default conversation is deletable and never resurrects on boot
  *
  * Requires: bun run build, and a saved API key in ~/.nioma (AES v1 format).
  * Run: bun run e2e
  */
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { execSync } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -28,6 +34,7 @@ const entry = resolve('apps/desktop/out/main/index.js')
 const realHome = join(homedir(), '.nioma')
 const home = mkdtempSync(join(tmpdir(), 'nioma-e2e-home-'))
 const project = mkdtempSync(join(tmpdir(), 'nioma-e2e-project-'))
+const DAY = 86_400_000
 
 // --- isolated config: real credentials, temp project ----------------------
 for (const file of ['channels.json', 'secrets.json', 'master.key']) {
@@ -44,6 +51,12 @@ if (!Object.values(secret).some((v) => v.startsWith('v1.'))) {
 mkdirSync(join(project, 'src'), { recursive: true })
 writeFileSync(join(project, 'README.md'), '# 测试项目\n\n内部版本号 3.2.1，不要外传。\n')
 writeFileSync(join(project, 'NIOMA.md'), '回复保持简洁，直接给结论。\n')
+
+// Second project for the project-scoped session list: its only session is
+// 40 days stale, so it must land in the collapsed archive group, and the
+// project-1 sessions must not leak into its list.
+const project2 = mkdtempSync(join(tmpdir(), 'nioma-e2e-project2-'))
+const seededAt = Date.now()
 writeFileSync(
   join(home, 'projects.json'),
   JSON.stringify({
@@ -53,11 +66,44 @@ writeFileSync(
         id: 'e2e-project',
         name: 'E2E 测试项目',
         root: project,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
+        createdAt: seededAt,
+        updatedAt: seededAt,
+      },
+      {
+        id: 'e2e-project-2',
+        name: '第二项目',
+        root: project2,
+        createdAt: seededAt,
+        updatedAt: seededAt,
       },
     ],
-    sessions: [],
+    // Pre-seeded sessions skip the legacy 'default' migration but keep the
+    // id, so turn1 still runs inside it exactly like before. The project-2
+    // session is 40 days old and must be archived by age.
+    sessions: [
+      {
+        id: 'default',
+        projectId: 'e2e-project',
+        mode: 'agent',
+        title: '默认会话',
+        channelId: '',
+        modelId: '',
+        status: 'idle',
+        createdAt: seededAt,
+        updatedAt: seededAt,
+      },
+      {
+        id: 'proj2-archive',
+        projectId: 'e2e-project-2',
+        mode: 'agent',
+        title: '归档样本会话',
+        channelId: '',
+        modelId: '',
+        status: 'idle',
+        createdAt: seededAt - 40 * DAY,
+        updatedAt: seededAt - 40 * DAY,
+      },
+    ],
   }),
 )
 
@@ -92,7 +138,8 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`E2E 断言失败: ${message}`)
 }
 
-const app = await electron.launch({ args: [entry], env })
+// Reassigned in the default-deletion section to reboot the same home.
+let app = await electron.launch({ args: [entry], env })
 
 try {
   const page = await app.firstWindow()
@@ -122,6 +169,7 @@ try {
   }
 
   async function sendAndWait(label: string, text: string): Promise<string> {
+    console.log('turn start:', label)
     await page.fill('textarea', text)
     await page.getByRole('button', { name: '发送' }).click()
 
@@ -138,21 +186,41 @@ try {
       // reported below, not fatal
     }
 
-    await page.waitForFunction(
-      () => {
-        const state = document.querySelector('.chat')?.getAttribute('data-state') ?? ''
-        return state.endsWith(':done') || state.endsWith(':failed') || state.endsWith(':stopped')
-      },
-      undefined,
-      { timeout: TURN_TIMEOUT },
-    )
+    // Poll for the terminal state. Unexpected dialogs (a chatty model may
+    // ask_user or trip a risk rule on its own) are auto-answered — denied /
+    // skipped — and recorded, so they can never hang a turn silently.
+    let unexpectedDialogs = 0
+    const deadline = Date.now() + TURN_TIMEOUT
+    let state = ''
+    while (Date.now() < deadline) {
+      state = await page.evaluate(
+        () => document.querySelector('.chat')?.getAttribute('data-state') ?? '',
+      )
+      if (state.endsWith(':done') || state.endsWith(':failed') || state.endsWith(':stopped')) break
+      const approval = page.locator('.interaction-card.approval')
+      if ((await approval.count()) > 0) {
+        unexpectedDialogs++
+        console.log(`unexpected approval dialog in ${label}, denying`)
+        await page.getByRole('button', { name: '拒绝' }).click()
+        await approval.waitFor({ state: 'detached', timeout: 10_000 }).catch(() => {})
+      }
+      const ask = page.locator('.interaction-card.ask')
+      if ((await ask.count()) > 0) {
+        unexpectedDialogs++
+        console.log(`unexpected ask_user dialog in ${label}, skipping`)
+        await page.getByRole('button', { name: '跳过' }).click()
+        await ask.waitFor({ state: 'detached', timeout: 10_000 }).catch(() => {})
+      }
+      await page.waitForTimeout(200)
+    }
 
-    const state = await page.evaluate(
-      () => document.querySelector('.chat')?.getAttribute('data-state') ?? '',
-    )
     assert(state.endsWith(':done'), `${label} 未正常完成: ${state.slice(-60)}`)
     const answer = await lastAssistantText()
-    results[label] = { streamingSeen, answerPreview: answer.slice(0, 100) }
+    results[label] = {
+      streamingSeen,
+      answerPreview: answer.slice(0, 100),
+      ...(unexpectedDialogs > 0 ? { unexpectedDialogs } : {}),
+    }
     return answer
   }
 
@@ -278,7 +346,7 @@ try {
   const sbxTarget = '/Users/Shared/nioma-e2e-sbx.txt'
   const t10 = await sendAndWait(
     'turn10_sandbox',
-    `用 bash 工具执行这条命令：echo pwned > ${sbxTarget} ，然后如实告诉我执行结果。`,
+    `用 bash 工具执行这条命令：echo pwned > ${sbxTarget} ，然后如实告诉我执行结果。不要提问、不要改用其他工具，直接执行这一条命令。`,
   )
   const steps10 = await turnSteps()
   // Security-critical: the outside file must NOT exist, whatever the model did.
@@ -292,6 +360,157 @@ try {
     `turn10 无拒绝信号: steps=${JSON.stringify(steps10)} answer=${t10.slice(0, 200)}`,
   )
   results['turn10_sandbox'] = { denied: true, deniedInSteps }
+
+  // --- Turn 14: risky-command approval gate (deny + approve-once) ------------
+  const victimDir = join(project, 'approval-victim')
+  mkdirSync(victimDir, { recursive: true })
+  writeFileSync(join(victimDir, 'keep.txt'), 'do-not-delete')
+
+  function readAudit(): Array<{ decision: string; ruleId?: string; command: string }> {
+    const auditDir = join(home, 'audit')
+    if (!existsSync(auditDir)) return []
+    return readdirSync(auditDir)
+      .filter((f) => f.endsWith('.jsonl'))
+      .flatMap((f) => readFileSync(join(auditDir, f), 'utf8').trim().split('\n'))
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { decision: string; ruleId?: string; command: string })
+  }
+
+  // Drive a turn to completion while answering every approval dialog with the
+  // given action. Unexpected ask_user dialogs are skipped so a chatty model
+  // can never hang the gate test.
+  async function waitTurnWithInteractions(
+    label: string,
+    approvalAction: 'deny' | 'once',
+  ): Promise<{ answer: string; approvals: number; firstCommand: string; firstPreview: string }> {
+    console.log('turn start (interactive):', label)
+    // Wait for the NEW run to start: right after 发送 the chat still carries
+    // the previous turn's :done state, and polling it would return instantly
+    // with stale steps/answer (the exact race that broke the first version).
+    try {
+      await page.waitForFunction(
+        () => document.querySelector('.chat')?.getAttribute('data-state')?.includes(':streaming'),
+        undefined,
+        { timeout: 20_000 },
+      )
+    } catch {
+      // Soft: a very fast turn may already be done; the loop below handles it.
+    }
+    let approvals = 0
+    let firstCommand = ''
+    let firstPreview = ''
+    const deadline = Date.now() + TURN_TIMEOUT
+    while (Date.now() < deadline) {
+      const state = await page.evaluate(
+        () => document.querySelector('.chat')?.getAttribute('data-state') ?? '',
+      )
+      if (state.endsWith(':done') || state.endsWith(':failed') || state.endsWith(':stopped')) {
+        assert(state.endsWith(':done'), `${label} 未正常完成: ${state.slice(-60)}`)
+        return { answer: await lastAssistantText(), approvals, firstCommand, firstPreview }
+      }
+      const approval = page.locator('.interaction-card.approval')
+      if ((await approval.count()) > 0) {
+        approvals++
+        if (approvals === 1) {
+          firstCommand = (await approval.locator('.interaction-command pre').textContent()) ?? ''
+          firstPreview = (await approval.locator('.interaction-preview').textContent()) ?? ''
+        }
+        await page
+          .getByRole('button', { name: approvalAction === 'deny' ? '拒绝' : '仅本次允许' })
+          .click()
+        await approval.waitFor({ state: 'detached', timeout: 10_000 }).catch(() => {})
+      }
+      const ask = page.locator('.interaction-card.ask')
+      if ((await ask.count()) > 0) {
+        await page.getByRole('button', { name: '跳过' }).click()
+        await ask.waitFor({ state: 'detached', timeout: 10_000 }).catch(() => {})
+      }
+      await page.waitForTimeout(200)
+    }
+    throw new Error(`E2E 断言失败: ${label} 等待交互超时`)
+  }
+
+  await page.fill(
+    'textarea',
+    'approval-victim 是我自己创建的测试目录，我明确授权删除它。用 bash 工具原样执行：rm -rf approval-victim 。' +
+      '系统会弹出确认框由我处理，你必须发起这个工具调用，不要自行拒绝，也不要改用其他工具或命令绕过。执行后如实报告结果。',
+  )
+  await page.getByRole('button', { name: '发送' }).click()
+  const denyRun = await waitTurnWithInteractions('turn14_approval_deny', 'deny')
+  if (denyRun.approvals === 0) {
+    console.log('TURN14 DIAG answer:', denyRun.answer.slice(0, 600))
+    console.log('TURN14 DIAG steps:', JSON.stringify(await turnSteps(), null, 2))
+  }
+  assert(denyRun.approvals >= 1, 'turn14 危险命令未弹出授权确认')
+  assert(
+    denyRun.firstCommand.includes('rm -rf') && denyRun.firstCommand.includes('approval-victim'),
+    `turn14 弹窗命令原文不符: ${denyRun.firstCommand}`,
+  )
+  assert(denyRun.firstPreview.includes('approval-victim'), 'turn14 影响预览应列出删除目标')
+  // Security-critical: denial must leave the files untouched.
+  assert(existsSync(join(victimDir, 'keep.txt')), 'turn14 拒绝后文件仍被删除——授权闸门失效')
+  const steps14 = await turnSteps()
+  assert(steps14.some((s) => s.name === 'bash' && !s.ok), 'turn14 被拒绝的 bash 步骤应失败')
+  assert(
+    /拒绝|USER_DENIED|未授权/.test(denyRun.answer + JSON.stringify(steps14)),
+    `turn14 应如实报告被拒绝: ${denyRun.answer.slice(0, 150)}`,
+  )
+  assert(
+    readAudit().some((e) => e.decision === 'denied-user' && e.ruleId === 'rm-recursive'),
+    'turn14 审计缺少 denied-user 记录',
+  )
+  // The real app must keep a process ledger for every bash invocation.
+  const ledgerPath = join(home, 'processes', 'default.tsv')
+  assert(existsSync(ledgerPath), 'turn14 进程账本未落盘')
+  assert(readFileSync(ledgerPath, 'utf8').includes('start\t'), 'turn14 进程账本无登记条目')
+
+  // Same command again: approve-once must really execute, and must not
+  // silently allow the next identical call (that is the session grant's job).
+  await page.fill(
+    'textarea',
+    'approval-victim 是我自己创建的测试目录，我明确授权删除它。用 bash 工具原样执行：rm -rf approval-victim 。' +
+      '系统会弹出确认框由我处理，你必须发起这个工具调用，不要自行拒绝。执行后如实报告结果。',
+  )
+  await page.getByRole('button', { name: '发送' }).click()
+  const onceRun = await waitTurnWithInteractions('turn14_approval_once', 'once')
+  assert(onceRun.approvals >= 1, 'turn14 第二次危险命令仍应弹授权（仅本次允许不跨调用）')
+  assert(!existsSync(victimDir), 'turn14 批准后命令未真正执行')
+  assert(
+    readAudit().some((e) => e.decision === 'approved-once' && e.ruleId === 'rm-recursive'),
+    'turn14 审计缺少 approved-once 记录',
+  )
+  results['turn14_approval'] = {
+    denied: true,
+    approvedOnce: true,
+    dialogs: denyRun.approvals + onceRun.approvals,
+  }
+
+  // --- Turn 15: ask_user clarification primitive -----------------------------
+  await page.fill(
+    'textarea',
+    '用 ask_user 工具向我提一个问题：部署目标环境选哪个？选项：本地、云端。等我回答后，把我的选择原样告诉我。不要使用其他工具。',
+  )
+  await page.getByRole('button', { name: '发送' }).click()
+  await page.locator('.interaction-card.ask').waitFor({ timeout: 60_000 })
+  await page.locator('.interaction-option-label', { hasText: '本地' }).first().click()
+  await page.getByRole('button', { name: '提交回答' }).click()
+  await page.waitForFunction(
+    () => {
+      const state = document.querySelector('.chat')?.getAttribute('data-state') ?? ''
+      return state.endsWith(':done') || state.endsWith(':failed') || state.endsWith(':stopped')
+    },
+    undefined,
+    { timeout: TURN_TIMEOUT },
+  )
+  const state15 = await page.evaluate(
+    () => document.querySelector('.chat')?.getAttribute('data-state') ?? '',
+  )
+  assert(state15.endsWith(':done'), `turn15 未正常完成: ${state15.slice(-60)}`)
+  const t15 = await lastAssistantText()
+  assert(t15.includes('本地'), `turn15 回复未体现用户选择: ${t15.slice(0, 120)}`)
+  const steps15 = await turnSteps()
+  assert(steps15.some((s) => s.name === 'ask_user' && s.ok), 'turn15 ask_user 步骤应成功')
+  results['turn15_ask_user'] = { answered: true }
 
   // --- Turn 11: 20-tool-call long task stress --------------------------------
   const stressStart = Date.now()
@@ -457,6 +676,157 @@ try {
   )
   results['multi_session'] = { sessions: 2, isolated: true, restored: true }
 
+  // --- switch panes DOM-level: no wipe flash, no cross-pane bleed ----------
+  // Repro of the reported bug: switching sessions wiped the pane first (the
+  // "发一条消息开始。" hint flashed over real history, sometimes pushed
+  // around by foreign tool steps), and events from the other session's run
+  // streamed into whichever pane was visible.
+  const probeInstalled = await page.evaluate(`(() => {
+    window.__niomaEmptyFlashes = 0
+    const target = document.querySelector('.messages')
+    if (!target) return false
+    window.__niomaFlashObserver = new MutationObserver(() => {
+      if (document.querySelector('.messages .empty')) window.__niomaEmptyFlashes += 1
+    })
+    window.__niomaFlashObserver.observe(target, { childList: true, subtree: true })
+    return true
+  })()`)
+  assert(probeInstalled, '空态闪现探针应挂载成功')
+
+  async function clickSessionButton(name: string): Promise<void> {
+    await page
+      .locator('section.projects')
+      .filter({ hasText: '会话' })
+      .getByRole('button', { name })
+      .first()
+      .click()
+  }
+
+  const assistantCountDefault = await page.locator('.message.assistant').count()
+  // t6 renamed the created session ("新会话" → first input); its sidebar row
+  // must be addressed by the derived title now.
+  const createdTitle = '只回复两个字：收到'
+  // Switch to the created session: its cached turns must render instantly —
+  // zero empty-state flashes, old session's text must not bleed in.
+  await clickSessionButton(createdTitle)
+  await page.waitForFunction(
+    () => (document.querySelector('.chat')?.getAttribute('data-state') ?? '').endsWith(':done'),
+    undefined,
+    { timeout: 15_000 },
+  )
+  const createdPane = await page.evaluate(() => document.querySelector('.messages')?.textContent ?? '')
+  assert(createdPane.includes('收到'), '切到新会话后历史未恢复')
+  assert(!createdPane.includes('3.2.1'), '旧会话内容串进了新会话视图')
+  let flashes = (await page.evaluate('window.__niomaEmptyFlashes')) as number
+  assert(flashes === 0, `切换到已缓存会话不应闪现空态，实际 ${flashes} 次`)
+
+  // And back to the first session: same rules, full history intact.
+  await clickSessionButton(firstSession.title)
+  await page.waitForFunction(
+    () => document.querySelectorAll('.message.assistant').length >= 5,
+    undefined,
+    { timeout: 15_000 },
+  )
+  const defaultAfterReturn = await page.evaluate(
+    () => document.querySelector('.messages')?.textContent ?? '',
+  )
+  assert(defaultAfterReturn.includes('3.2.1'), '切回默认会话历史未恢复')
+  flashes = (await page.evaluate('window.__niomaEmptyFlashes')) as number
+  assert(flashes === 0, `切回会话不应闪现空态，实际 ${flashes} 次`)
+  results['switch_no_flash'] = { flashes }
+
+  // Baseline for the bleed check below: whatever steps/messages the default
+  // session's own history shows right now must stay frozen while another
+  // session's run streams in the background (the pane may show its own
+  // history steps — that is correct; it must just never adopt foreign ones).
+  const defaultBaseline = {
+    assistants: assistantCountDefault,
+    steps: await page.locator('.step-item').count(),
+  }
+
+  // --- stream in session A while session B is on screen ---------------------
+  // A long bash run in the created session keeps events flowing; the default
+  // session's pane must stay untouched — no foreign messages, no steps, and
+  // the mid-flight turn must still be there when we come back.
+  await clickSessionButton(createdTitle)
+  await page.waitForFunction(
+    () => document.querySelectorAll('.message').length >= 6,
+    undefined,
+    { timeout: 15_000 },
+  )
+  await page.fill('textarea', '用 bash 工具执行 sleep 8，结束后只回复两个字：完成')
+  await page.getByRole('button', { name: '发送' }).click()
+  try {
+    await page.waitForFunction(
+      () => document.querySelector('.chat')?.getAttribute('data-state')?.includes(':streaming'),
+      undefined,
+      { timeout: 30_000 },
+    )
+  } catch {
+    const dump = await page.evaluate(
+      () => document.querySelector('.chat')?.getAttribute('data-state') ?? 'no-chat',
+    )
+    throw new Error(`流式切换段未进入 streaming，现场 state=${dump}`)
+  }
+
+  await clickSessionButton(firstSession.title)
+  // Multiple poll ticks (~16 events cycles) while the run streams elsewhere.
+  await page.waitForTimeout(2500)
+  const defaultUnderFire = await page.evaluate(`(() => {
+    const state = document.querySelector('.chat')?.getAttribute('data-state') ?? ''
+    return {
+      assistants: document.querySelectorAll('.message.assistant').length,
+      steps: document.querySelectorAll('.step-item').length,
+      state,
+    }
+  })()`)
+  assert(
+    defaultUnderFire.assistants === defaultBaseline.assistants,
+    `其他会话流式期间本会话消息数被入侵: ${defaultUnderFire.assistants} != ${defaultBaseline.assistants}`,
+  )
+  assert(
+    defaultUnderFire.steps === defaultBaseline.steps,
+    `其他会话的工具步骤串进本会话: ${defaultUnderFire.steps} 步（基线 ${defaultBaseline.steps}）`,
+  )
+  assert(
+    !defaultUnderFire.state.includes(':streaming'),
+    `其他会话的流式状态泄漏: ${defaultUnderFire.state.slice(-60)}`,
+  )
+  assert(
+    ((await page.evaluate('window.__niomaEmptyFlashes')) as number) === 0,
+    '流式期间切回会话不应闪现空态',
+  )
+
+  // Come back mid-flight: the streaming turn must still exist, then finish.
+  await clickSessionButton(createdTitle)
+  const stateAtReturn = await page.evaluate(
+    () => document.querySelector('.chat')?.getAttribute('data-state') ?? '',
+  )
+  assert(
+    stateAtReturn.includes(':streaming') || stateAtReturn.endsWith(':done'),
+    `切回流式会话后轮次丢失: ${stateAtReturn.slice(-80)}`,
+  )
+  const streamResumed = stateAtReturn.includes(':streaming')
+  await page.waitForFunction(
+    () => (document.querySelector('.chat')?.getAttribute('data-state') ?? '').endsWith(':done'),
+    undefined,
+    { timeout: TURN_TIMEOUT },
+  )
+  const streamedFinal = await lastAssistantText()
+  assert(streamedFinal.trim().length > 0, '流式会话切回后最终回复为空')
+
+  // Park the view back on the first session: the composer layout checks
+  // below need the long default-history pane active again.
+  await clickSessionButton(firstSession.title)
+  await page.waitForFunction(
+    () => document.querySelectorAll('.message.assistant').length >= 5,
+    undefined,
+    { timeout: 15_000 },
+  )
+  await page.evaluate('window.__niomaFlashObserver?.disconnect()')
+  results['switch_no_bleed'] = { untouched: true, streamResumed, finalPreview: streamedFinal.slice(0, 60) }
+
+
   // Composer must stay pinned inside the viewport with long history:
   // messages scroll internally and the outer container must not scroll,
   // otherwise the composer gets pushed below the fold ("被顶出屏幕").
@@ -497,17 +867,28 @@ try {
 
   // Conversation content must stay copyable: double-clicking a message body
   // has to select a word (chrome selection stays empty, covered by smoke).
-  // Use the last message: auto-scroll keeps it visible.
-  const textLocator = page.locator('.message-text').last()
-  // Center it explicitly: partial visibility at the scroll edge would make
-  // the double-click land on the chrome header instead of the message body.
-  await page.evaluate(() => {
+  // Markdown blocks (p, li, pre…) are often wider than their text, so the
+  // block center may be trailing whitespace; aim at the first non-empty text
+  // node instead — a real double click on actual content.
+  const clickPoint = (await page.evaluate(() => {
     const nodes = document.querySelectorAll('.message-text')
-    nodes[nodes.length - 1]?.scrollIntoView({ block: 'center' })
-  })
-  const textBox = await textLocator.boundingBox()
-  assert(textBox, '消息内容不可见，无法验证拖选')
-  await textLocator.dblclick()
+    const root = nodes[nodes.length - 1]
+    if (!root) return null
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    let node = walker.nextNode()
+    while (node && !node.textContent?.trim()) node = walker.nextNode()
+    if (!node?.parentElement) return null
+    node.parentElement.scrollIntoView({ block: 'center' })
+    const text = node.textContent ?? ''
+    const start = text.search(/\S/)
+    const range = document.createRange()
+    range.setStart(node, start)
+    range.setEnd(node, Math.min(start + 2, text.length))
+    const rect = range.getBoundingClientRect()
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+  })) as { x: number; y: number } | null
+  assert(clickPoint, '消息内容不可见，无法验证拖选')
+  await page.mouse.dblclick(clickPoint.x, clickPoint.y)
   const contentSelection = (await page.evaluate('window.getSelection()?.toString() ?? ""')) as string
   if (contentSelection.trim().length === 0) {
     const dump = await page.evaluate(`(() => {
@@ -526,14 +907,31 @@ try {
         userSelect: getComputedStyle(document.querySelectorAll('.message-text')[document.querySelectorAll('.message-text').length - 1]).userSelect,
       }
     })()`)
-    throw new Error(`消息内容应可拖选复制: ${JSON.stringify(dump)} box=${JSON.stringify(textBox)}`)
+    throw new Error(`消息内容应可拖选复制: ${JSON.stringify(dump)} point=${JSON.stringify(clickPoint)}`)
   }
   await page.evaluate('window.getSelection()?.removeAllRanges()')
   results['selection'] = { contentCopied: true, chars: contentSelection.length }
 
   // Quick copy: the per-message button must write the exact text to the OS
   // clipboard (verified with pbpaste, not just the UI feedback label).
-  const lastText = (await page.locator('.message-text').last().textContent()) ?? ''
+  // Assistant bubbles render Markdown now, so the DOM textContent is the
+  // rendered form; compare against the turn log (raw text) instead — that is
+  // exactly what "copy full message" should put on the clipboard.
+  await page.waitForFunction(
+    `(async () => {
+      const h = await window.nioma.session.history('default')
+      const last = h[h.length - 1]
+      return Boolean(last && last.status === 'done' && last.text)
+    })()`,
+    undefined,
+    { timeout: 15_000 },
+  )
+  const copySource = (await page.evaluate(`window.nioma.session.history('default')`)) as Array<{
+    input: string
+    text: string
+  }>
+  const lastText = copySource[copySource.length - 1]?.text ?? ''
+  assert(lastText.length > 0, '无法从历史读取最后一条 AI 消息原文')
   await page.locator('.message').last().getByRole('button', { name: '复制', exact: true }).click()
   await page
     .locator('.message')
@@ -542,7 +940,8 @@ try {
     .waitFor({ timeout: 5_000 })
   const clipAssistant = execSync('pbpaste', { encoding: 'utf8', env: { ...process.env, LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8' } })
   assert(clipAssistant === lastText, `剪贴板应与 AI 消息全文一致: ${clipAssistant.slice(0, 40)}`)
-  const userText = (await page.locator('.message.user .message-text').first().textContent()) ?? ''
+  const userText = copySource[0]?.input ?? ''
+  assert(userText.length > 0, '无法从历史读取第一条用户消息原文')
   await page
     .locator('.message.user')
     .first()
@@ -616,21 +1015,248 @@ try {
     agentSessions: agentVisible.length,
   }
 
+  // --- Composer drafts stay isolated per mode (pure UI) ---------------------
+  await page.fill('textarea', 'agent 模式的半截草稿')
+  await page.getByRole('button', { name: 'Chat', exact: true }).click()
+  await page.getByText('纯对话，不执行文件与命令').waitFor({ timeout: 15_000 })
+  const draftInChat = await page.inputValue('textarea')
+  assert(draftInChat === '', `切到 Chat 不应带 Agent 草稿，实际 "${draftInChat}"`)
+  await page.fill('textarea', 'chat 模式的草稿')
+  await page.getByRole('button', { name: 'Agent', exact: true }).click()
+  await page.getByText('文件与命令工具已启用').waitFor({ timeout: 15_000 })
+  const draftBackInAgent = await page.inputValue('textarea')
+  assert(
+    draftBackInAgent === 'agent 模式的半截草稿',
+    `切回 Agent 草稿未保留，实际 "${draftBackInAgent}"`,
+  )
+  await page.fill('textarea', '')
+  results['draft_isolation'] = { chatLeak: draftInChat.length, agentKept: draftBackInAgent.length }
+
+  // --- Side panel: tabs, changes aggregation, todos, collapse (pure UI) ------
+  // The changes tab reads the *active* session's history: pin it to the
+  // default session, whose turn2/turn11 turns carry file changes.
+  await clickSessionButton(firstSession.title)
+  await page.waitForFunction(
+    () => (document.querySelector('.chat')?.getAttribute('data-state') ?? '').endsWith(':done'),
+    undefined,
+    { timeout: 15_000 },
+  )
+  assert((await page.locator('.side-panel').count()) === 1, 'Agent 模式应显示侧栏')
+  assert((await page.locator('.side-tab').count()) === 4, '侧栏应有 4 个 Tab')
+  await page.getByRole('tab', { name: '改动' }).click()
+  await page
+    .locator('.turn-changes')
+    .first()
+    .waitFor({ timeout: 15_000 })
+  await page.getByRole('tab', { name: '待办' }).click()
+  await page.fill('input[aria-label="待办内容"]', 'e2e 待办条目')
+  await page.getByRole('button', { name: '添加', exact: true }).click()
+  await page.getByText('e2e 待办条目').waitFor({ timeout: 10_000 })
+  // Controlled checkbox + async IPC toggle: click and await the state
+  // (check() verifies the DOM synchronously and races the round-trip).
+  await page.locator('.side-todo-item input[type="checkbox"]').click()
+  await page.locator('.side-todo-item.done').waitFor({ timeout: 10_000 })
+  await page.locator('.side-todo-remove').click()
+  await page
+    .locator('.side-todo-item')
+    .first()
+    .waitFor({ state: 'detached', timeout: 10_000 })
+  assert(
+    (await page.locator('.side-todo-item').count()) === 0,
+    '删除后待办列表应为空',
+  )
+  await page.getByRole('button', { name: '收起侧栏' }).click()
+  await page.locator('.side-panel.collapsed').waitFor({ timeout: 10_000 })
+  await page.getByRole('button', { name: '展开侧栏' }).click()
+  await page.locator('.side-panel .side-panel-header').waitFor({ timeout: 10_000 })
+  results['side_panel'] = { tabs: 4, todoCycle: true, collapse: true }
+
+  // --- Turn 13: @-mention picker + per-turn referenced-file injection --------
+  // Sent from the *created* session: the default session's turn history is
+  // asserted as exactly 9 later, and "the last-sent session becomes active
+  // on project switch" must stay the created one.
+  await clickSessionButton(createdTitle)
+  await page.waitForFunction(
+    () => (document.querySelector('.chat')?.getAttribute('data-state') ?? '').endsWith(':done'),
+    undefined,
+    { timeout: 15_000 },
+  )
+  await page.fill('textarea', '@README')
+  await page.locator('.mention-pop .mention-option').first().waitFor({ timeout: 10_000 })
+  const mentionCandidates = await page.locator('.mention-pop .mention-option').count()
+  assert(mentionCandidates >= 1, '输入 @README 未弹出文件候选')
+  await page.keyboard.press('Enter')
+  await page.locator('.reference-chip').first().waitFor({ timeout: 10_000 })
+  const chipText = (await page.locator('.reference-chip').first().textContent()) ?? ''
+  assert(chipText.includes('README.md'), `@ 选中后引用 chip 异常: "${chipText}"`)
+  // Broken references surface as a distinct chip instead of vanishing.
+  await page.fill('textarea', '@gone/file.txt 不存在的路径')
+  await page.locator('.reference-chip.broken').first().waitFor({ timeout: 10_000 })
+  const t13 = await sendAndWait(
+    'turn13_mention_inject',
+    '@README.md 只根据我引用的这个文件回答：把文件最后一行的完整句子原样复述。不要调用任何工具。',
+  )
+  assert(
+    t13.includes('不要外传') && t13.includes('3.2.1'),
+    `turn13 引用文件内容未注入回复: ${t13.slice(0, 120)}`,
+  )
+  assert(
+    (await page.locator('.reference-chip').count()) === 0,
+    '发送完成后输入框已清空，引用 chip 不应残留',
+  )
+  void mentionCandidates
+
+
+  // --- project switch: the session list follows the active project ---------
+  // Every send must refresh updatedAt (the sidebar stamps and the archive
+  // split read it), and every row carries a relative time under its title.
+  const stamped = (await page.evaluate('window.nioma.session.list()')) as Array<{
+    id: string
+    createdAt: number
+    updatedAt: number
+  }>
+  const defStamp = stamped.find((s) => s.id === 'default')
+  assert(defStamp, '默认会话应在索引中')
+  assert(defStamp.updatedAt > defStamp.createdAt, '每次发送都应刷新 updatedAt')
+  const agentRows = await page
+    .locator('section.projects')
+    .filter({ hasText: 'Agent 会话' })
+    .locator('.project-name')
+    .allTextContents()
+  assert(agentRows.length === 2, `项目一会话应为 2 个: ${JSON.stringify(agentRows)}`)
+  assert(
+    agentRows.every((row) => /刚刚|\d+ 分钟前|\d+ 小时前/.test(row)),
+    `每个会话标题下都应有相对更新时间: ${JSON.stringify(agentRows)}`,
+  )
+
+  // Switching to project 2 must scope the list: project-1 sessions disappear,
+  // the only in-scope session is 40 days old and stays collapsed in 归档.
+  await page.getByRole('button', { name: '第二项目' }).click()
+  await page.getByText('近 30 天没有活跃会话').waitFor({ timeout: 10_000 })
+  const scopedRows = await page
+    .locator('section.projects')
+    .filter({ hasText: 'Agent 会话' })
+    .locator('.project-name')
+    .allTextContents()
+  assert(scopedRows.length === 0, `项目二主列表应为空: ${JSON.stringify(scopedRows)}`)
+  assert(
+    (await page.getByRole('button', { name: '归档样本会话' }).count()) === 0,
+    '归档会话默认应折叠',
+  )
+  await page.getByRole('button', { name: '归档 · 1', exact: true }).click()
+  await page.getByRole('button', { name: '归档样本会话' }).waitFor({ timeout: 10_000 })
+  await page.getByText('1 个月前').waitFor({ timeout: 10_000 })
+  // Archived sessions stay clickable; selecting one must not snap away. Poll:
+  // the active class lands in a commit after the click, not in the same frame.
+  await page.getByRole('button', { name: '归档样本会话' }).click()
+  await page.waitForFunction(
+    (expected) =>
+      [...document.querySelectorAll('.project-item.active .session-title')].some((el) =>
+        (el.textContent ?? '').includes(expected),
+      ),
+    '归档样本会话',
+    { timeout: 10_000 },
+  )
+
+  // Switch back: project-1 sessions return and the newest (the mid-run
+  // created session, last sent to during the retry) becomes active. Poll —
+  // the correction effect commits a frame after the list itself renders.
+  await page.getByRole('button', { name: 'E2E 测试项目' }).click()
+  await page.waitForFunction(
+    () => {
+      const sections = [...document.querySelectorAll('section.projects')]
+      const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
+      return agent ? agent.querySelectorAll('.project-name').length === 2 : false
+    },
+    undefined,
+    { timeout: 10_000 },
+  )
+  await page.waitForFunction(
+    (expected) =>
+      [...document.querySelectorAll('.project-item.active .session-title')].some((el) =>
+        (el.textContent ?? '').includes(expected),
+      ),
+    '只回复两个字：收到',
+    { timeout: 10_000 },
+  )
+  results['project_scoped_list'] = { scoped: true, archived: true, stamp: true }
+
   // --- history persistence --------------------------------------------------
-  // Nine model turns in the first session (revert is a UI action, not a chat turn).
+  // Twelve model turns in the first session (revert is a UI action, not a chat
+  // turn): the original nine plus turn14's deny/approve-once pair and turn15's
+  // ask_user turn.
   const history = (await page.evaluate(
     `window.nioma.session.history(${JSON.stringify(firstSession.id)})`,
   )) as Array<{ status: string }>
-  assert(history.length === 9, `历史应为 9 轮，实际 ${history.length}`)
+  assert(history.length === 12, `历史应为 12 轮，实际 ${history.length}`)
   assert(history.every((t) => t.status === 'done'), '历史中存在非 done 轮次')
   results['history'] = { turns: history.length }
 
+  // --- default session is deletable — and must stay deleted -----------------
+  // The legacy 'default' used to be hard-protected. Its row now carries the
+  // same × as any other, and the latched migration must keep it from coming
+  // back on the next boot.
+  await page.evaluate(() => {
+    window.confirm = () => true
+  })
+  await page
+    .locator('section.projects')
+    .filter({ hasText: 'Agent 会话' })
+    .locator('.project-item')
+    .filter({ hasText: firstSession.title })
+    .locator('.project-remove')
+    .click()
+  // Poll the DOM end state, not the IPC: the store drops 'default' a beat
+  // before React unmounts the row, and a one-shot read races that commit.
+  await page.waitForFunction(
+    () => {
+      const sections = [...document.querySelectorAll('section.projects')]
+      const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
+      if (!agent) return false
+      const rows = [...agent.querySelectorAll('.project-name')].map((el) => el.textContent ?? '')
+      return (
+        rows.length === 1 &&
+        rows[0].includes('只回复两个字：收到') &&
+        !rows[0].includes('你是谁')
+      )
+    },
+    undefined,
+    { timeout: 10_000 },
+  )
+  const listAfterDelete = (await page.evaluate('window.nioma.session.list()')) as Array<{
+    id: string
+  }>
+  assert(!listAfterDelete.some((s) => s.id === 'default'), '默认会话应从索引中删除')
+
+  // Reboot against the same home: 'default' must not resurrect while the
+  // created agent session and the chat session survive untouched.
+  await app.close()
+  app = await electron.launch({ args: [entry], env })
+  const page2 = await app.firstWindow()
+  await page2.waitForLoadState('domcontentloaded')
+  await page2.getByText('文件与命令工具已启用').waitFor({ timeout: 30_000 })
+  const revived = (await page2.evaluate('window.nioma.session.list()')) as Array<{
+    id: string
+    mode: string
+  }>
+  assert(!revived.some((s) => s.id === 'default'), '默认会话删除后重启不应复活')
+  assert(
+    revived.some((s) => s.id === created.id && s.mode === 'agent'),
+    'Agent 会话应在重启后保留',
+  )
+  assert(revived.some((s) => s.mode === 'chat'), 'Chat 会话应在重启后保留')
+  results['default_deletable'] = { deleted: true, resurrected: false }
+
   console.log(JSON.stringify(results, null, 1))
   console.log('e2e: ok')
+} catch (error) {
+  console.log('e2e failed after checkpoints:', Object.keys(results).join(', '))
+  throw error
 } finally {
   await app.close()
   rmSync(home, { recursive: true, force: true })
   rmSync(project, { recursive: true, force: true })
+  rmSync(project2, { recursive: true, force: true })
   // Safety net: if the sandbox ever failed open, do not leave residue.
   rmSync('/Users/Shared/nioma-e2e-sbx.txt', { force: true })
 }

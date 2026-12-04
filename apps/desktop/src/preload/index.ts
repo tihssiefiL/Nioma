@@ -17,6 +17,7 @@ import type {
   ChannelTestResult,
   FileNode,
   FilePreview,
+  InteractionRequest,
   MemoryInput,
   MemoryItem,
   ProjectInfo,
@@ -26,6 +27,7 @@ import type {
   SessionInfo,
   ShortcutState,
   SkillInfo,
+  TodoItem,
   TurnRecord,
   UiBootstrap,
   UiPrefs,
@@ -47,10 +49,15 @@ const api = {
   runtimeState: (): Promise<{ status: string; pid: number }> => ipcRenderer.invoke(IPC.RUNTIME_STATE),
   shortcutState: (): Promise<ShortcutState> => ipcRenderer.invoke(IPC.SHORTCUT_STATE),
   agent: {
-    send: (input: string, sessionId: string): Promise<{ runId: string }> =>
-      ipcRenderer.invoke(AGENT_IPC.SEND, input, sessionId),
+    send: (input: string, sessionId: string, referencedPaths?: string[]): Promise<{ runId: string }> =>
+      ipcRenderer.invoke(AGENT_IPC.SEND, input, sessionId, referencedPaths ?? []),
     stop: (): Promise<void> => ipcRenderer.invoke(AGENT_IPC.STOP),
     poll: (): Promise<RuntimeEvent[]> => ipcRenderer.invoke(AGENT_IPC.POLL),
+    pending: (): Promise<InteractionRequest[]> => ipcRenderer.invoke(AGENT_IPC.PENDING),
+    respond: (
+      interactionId: string,
+      payload: { decision?: 'once' | 'session' | 'deny'; feedback?: string; answers?: string[][] },
+    ): Promise<boolean> => ipcRenderer.invoke(AGENT_IPC.RESPOND, interactionId, payload),
   },
   files: {
     tree: (projectId: string): Promise<FileNode[]> => ipcRenderer.invoke(FILE_IPC.TREE, projectId),
@@ -66,11 +73,23 @@ const api = {
       ipcRenderer.invoke(SESSION_IPC.HISTORY, sessionId),
     revert: (sessionId: string, turnId: string, path: string): Promise<RevertResult> =>
       ipcRenderer.invoke(SESSION_IPC.REVERT, sessionId, turnId, path),
+    todos: {
+      list: (sessionId: string): Promise<TodoItem[]> =>
+        ipcRenderer.invoke(SESSION_IPC.TODO_LIST, sessionId),
+      add: (sessionId: string, text: string): Promise<TodoItem> =>
+        ipcRenderer.invoke(SESSION_IPC.TODO_ADD, sessionId, text),
+      toggle: (sessionId: string, id: string): Promise<TodoItem> =>
+        ipcRenderer.invoke(SESSION_IPC.TODO_TOGGLE, sessionId, id),
+      remove: (sessionId: string, id: string): Promise<void> =>
+        ipcRenderer.invoke(SESSION_IPC.TODO_REMOVE, sessionId, id),
+    },
   },
   projects: {
     list: (): Promise<ProjectInfo[]> => ipcRenderer.invoke(PROJECT_IPC.LIST),
     add: (): Promise<ProjectInfo | null> => ipcRenderer.invoke(PROJECT_IPC.ADD),
     remove: (id: string): Promise<void> => ipcRenderer.invoke(PROJECT_IPC.REMOVE, id),
+    setContextFiles: (id: string, files: string[]): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.SET_CONTEXT_FILES, id, files),
   },
   channels: {
     list: (): Promise<ChannelPublic[]> => ipcRenderer.invoke(CHANNEL_IPC.LIST),
@@ -84,7 +103,7 @@ const api = {
     add: (input: MemoryInput): Promise<MemoryItem> => ipcRenderer.invoke(MEMORY_IPC.ADD, input),
     update: (
       id: string,
-      patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence'>>,
+      patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence' | 'projectId'>>,
     ): Promise<MemoryItem> => ipcRenderer.invoke(MEMORY_IPC.UPDATE, id, patch),
     remove: (id: string): Promise<void> => ipcRenderer.invoke(MEMORY_IPC.REMOVE, id),
   },

@@ -1,21 +1,32 @@
 import { ipcMain } from 'electron'
 import { SESSION_IPC } from '@nioma/protocol'
-import type { RevertResult, SessionCreateInput, SessionInfo } from '@nioma/protocol'
+import type { RevertResult, SessionCreateInput, SessionInfo, TodoItem } from '@nioma/protocol'
 import type { SessionLog } from '../services/session-log'
+import type { SessionTodoStore } from '../services/session-todo-store'
 import { RevertService } from '../services/revert-service'
 import { projectGrants, type ProjectSessionStore } from '../services/project-session-store'
 import type { ChannelService } from '../services/channel-service'
+import type { InteractionBroker } from '../services/interaction-broker'
+
+function assertSessionId(sessionId: unknown): string {
+  if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+  return sessionId
+}
 
 export function registerSessionIpc(
   sessionLog: SessionLog,
   store: ProjectSessionStore,
   channelService: ChannelService,
+  todos?: SessionTodoStore,
+  interactions?: InteractionBroker,
 ): void {
   const revertService = new RevertService(sessionLog)
 
-  // Migrate the legacy single-session layout: keep id 'default' so existing
-  // sessions/default/events.jsonl history stays reachable.
-  if (store.listAllSessions().length === 0) {
+  // Legacy single-session layout: materialize the 'default' session ONCE so
+  // existing sessions/default/events.jsonl history stays reachable. The
+  // persisted latch keeps it from resurrecting, which is what makes the
+  // default conversation deletable like any other row.
+  if (store.listAllSessions().length === 0 && !store.isLegacyMigrated()) {
     const firstChannel = channelService.list()[0]
     store.createSession({
       id: 'default',
@@ -25,6 +36,10 @@ export function registerSessionIpc(
       modelId: firstChannel?.modelId ?? '',
     })
   }
+  // Stores upgraded from before the latch existed (sessions already present)
+  // latch here on their first boot, so a later all-empty store never
+  // resurrects a 'default' the user deliberately deleted.
+  store.markLegacyMigrated()
 
   ipcMain.handle(SESSION_IPC.LIST, (): SessionInfo[] => store.listAllSessions())
 
@@ -47,9 +62,12 @@ export function registerSessionIpc(
 
   ipcMain.handle(SESSION_IPC.REMOVE, (_event, id: unknown): void => {
     if (typeof id !== 'string' || !id) throw new Error('会话 ID 无效')
-    if (id === 'default') throw new Error('默认会话不能删除')
-    // Index only; the event log on disk is preserved.
+    // Index only; the event log on disk is preserved. The legacy migration
+    // is latched, so deleting 'default' is final — it never resurrects.
     store.removeSession(id)
+    todos?.removeSession(id)
+    // Session-scoped "allow this command" grants die with the session.
+    interactions?.clearSession(id)
   })
 
   ipcMain.handle(SESSION_IPC.HISTORY, (_event, sessionId: unknown) => {
@@ -72,4 +90,25 @@ export function registerSessionIpc(
       return revertService.revert(sessionId, turnId, path, grants)
     },
   )
+
+  if (todos) {
+    ipcMain.handle(SESSION_IPC.TODO_LIST, (_event, sessionId: unknown): TodoItem[] => {
+      return todos.list(assertSessionId(sessionId))
+    })
+
+    ipcMain.handle(SESSION_IPC.TODO_ADD, (_event, sessionId: unknown, text: unknown): TodoItem => {
+      if (typeof text !== 'string' || !text.trim()) throw new Error('待办内容不能为空')
+      return todos.add(assertSessionId(sessionId), text)
+    })
+
+    ipcMain.handle(SESSION_IPC.TODO_TOGGLE, (_event, sessionId: unknown, id: unknown): TodoItem => {
+      if (typeof id !== 'string' || !id) throw new Error('待办 ID 无效')
+      return todos.toggle(assertSessionId(sessionId), id)
+    })
+
+    ipcMain.handle(SESSION_IPC.TODO_REMOVE, (_event, sessionId: unknown, id: unknown): void => {
+      if (typeof id !== 'string' || !id) throw new Error('待办 ID 无效')
+      todos.remove(assertSessionId(sessionId), id)
+    })
+  }
 }

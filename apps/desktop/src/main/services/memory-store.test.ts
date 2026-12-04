@@ -71,6 +71,33 @@ describe('MemoryStore', () => {
     expect(() => store.update('missing', { text: 'y' })).toThrow('记忆条目不存在')
   })
 
+  it('stores an optional project scope and round-trips it', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-mem-'))
+    const path = join(tempDir, 'memory.json')
+    const store = new MemoryStore(path)
+    const scoped = store.add({ text: '本项目用 pnpm', projectId: 'p1' })
+    const global = store.add({ text: '称呼牛马' })
+
+    expect(scoped.projectId).toBe('p1')
+    expect(global.projectId).toBeUndefined()
+
+    const reloaded = new MemoryStore(path)
+    expect(reloaded.list().find((entry) => entry.id === scoped.id)?.projectId).toBe('p1')
+    expect(reloaded.list().find((entry) => entry.id === global.id)?.projectId).toBeUndefined()
+  })
+
+  it('can rewrite or clear the project scope on update', () => {
+    const store = createStore()
+    const item = store.add({ text: 'scope', projectId: 'p1' })
+
+    expect(store.update(item.id, { projectId: 'p2' }).projectId).toBe('p2')
+    // Empty string clears the scope (the panel's "move to global" action).
+    expect(store.update(item.id, { projectId: '' }).projectId).toBeUndefined()
+    // Omitting the field keeps the current scope untouched.
+    const keep = store.add({ text: 'keep', projectId: 'p3' })
+    expect(store.update(keep.id, { text: 'keep2' }).projectId).toBe('p3')
+  })
+
   it('survives a corrupt store file', () => {
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-mem-'))
     const path = join(tempDir, 'memory.json')

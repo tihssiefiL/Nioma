@@ -8,6 +8,8 @@ import {
   isRuntimeResponse,
   type AgentChannel,
   type AgentContext,
+  type ApprovalAnswer,
+  type AskUserAnswer,
   type SessionMode,
   type HostMethod,
   type HostPayloadMap,
@@ -26,6 +28,9 @@ import { buildPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
 import { createWebSearchTool } from '../main/services/granted-web-search'
+import { createAskUserTool } from '../main/services/granted-ask-user'
+import { ProcessRegistry, processRegistryPath } from '../main/services/process-registry'
+import { appendAudit } from '../main/services/audit-log'
 
 interface BootstrapMessage {
   type: 'bootstrap'
@@ -53,10 +58,27 @@ const hostPending = new Map<
   { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
 >()
 const HOST_REQUEST_TIMEOUT_MS = 45_000
+const APPROVAL_TIMEOUT_MS = 120_000
+const ASK_USER_TIMEOUT_MS = 600_000
+
+/** One ownership ledger per session; kept for app-exit cleanup. */
+const registries = new Map<string, ProcessRegistry>()
+
+function registryFor(sessionId: string): ProcessRegistry {
+  const existing = registries.get(sessionId)
+  if (existing) return existing
+
+  const registry = new ProcessRegistry(
+    processRegistryPath(join(getConfigDir(), 'processes'), sessionId),
+  )
+  registries.set(sessionId, registry)
+  return registry
+}
 
 function requestHost<M extends HostMethod>(
   method: M,
   payload: HostPayloadMap[M],
+  timeoutMs: number = HOST_REQUEST_TIMEOUT_MS,
 ): Promise<unknown> {
   const currentPort = port
   if (!currentPort) return Promise.reject(new Error('Runtime port is not ready'))
@@ -66,7 +88,7 @@ function requestHost<M extends HostMethod>(
     const timer = setTimeout(() => {
       hostPending.delete(id)
       reject(new Error(`Host request timed out: ${method}`))
-    }, HOST_REQUEST_TIMEOUT_MS)
+    }, timeoutMs)
     hostPending.set(id, { resolve, reject, timer })
     currentPort.postMessage(createHostRequest(id, method, payload))
   })
@@ -95,6 +117,7 @@ function fail(request: RuntimeRequest, code: string, message: string): void {
 
 async function runAgent(
   runId: string,
+  sessionId: string,
   input: string,
   channel: AgentChannel,
   options: AgentRunOptions,
@@ -125,6 +148,7 @@ async function runAgent(
     const collector = new ChangeCollector(join(getConfigDir(), 'backups', runId))
     const skillStore = new SkillStore().withProjects(options.grants.map((grant) => grant.root))
     const steps = new Map<string, ToolStep>()
+    const registry = registryFor(sessionId)
 
     // Context governance: oversized outputs spill to disk (readable via a
     // system read-grant), and consecutive identical calls get a reminder.
@@ -165,7 +189,43 @@ async function runAgent(
       createGrantedFindTool(grants, pi),
       createGrantedWriteTool(grants, collector, pi),
       createGrantedEditTool(grants, collector, pi),
-      createGrantedBashTool(grants, pi),
+      createGrantedBashTool(grants, pi, {
+        sessionId,
+        runId,
+        registry,
+        audit: appendAudit,
+        approve: async ({ command, cwd, assessment, preview }) => {
+          const primary = assessment.primary
+          if (!primary) return { decision: 'deny', source: 'user' }
+
+          const answer = await requestHost(
+            'approval',
+            {
+              sessionId,
+              runId,
+              toolName: 'bash',
+              command,
+              cwd,
+              signature: assessment.signature,
+              rule: primary.rule,
+              preview,
+              timeoutMs: APPROVAL_TIMEOUT_MS,
+            },
+            APPROVAL_TIMEOUT_MS + 15_000,
+          )
+          return answer as ApprovalAnswer
+        },
+      }),
+      createAskUserTool(pi, typebox, {
+        ask: async (questions) => {
+          const answer = (await requestHost(
+            'askUser',
+            { sessionId, runId, questions, timeoutMs: ASK_USER_TIMEOUT_MS },
+            ASK_USER_TIMEOUT_MS + 15_000,
+          )) as AskUserAnswer
+          return Array.isArray(answer?.answers) ? answer.answers : []
+        },
+      }),
       createSkillTool(skillStore, pi, typebox),
       createWebFetchTool(pi, typebox),
       createWebSearchTool(pi, typebox, async (query, maxResults) => {
@@ -185,7 +245,18 @@ async function runAgent(
       tools:
         options.mode === 'chat'
           ? []
-          : ['read', 'grep', 'find', 'write', 'edit', 'bash', 'skill', 'web_fetch', 'web_search'],
+          : [
+              'read',
+              'grep',
+              'find',
+              'write',
+              'edit',
+              'bash',
+              'ask_user',
+              'skill',
+              'web_fetch',
+              'web_search',
+            ],
       customTools: options.mode === 'chat' ? [] : rawTools.map((tool) => guard(withSpill(tool, spillRoot))),
     })
 
@@ -198,6 +269,7 @@ async function runAgent(
           kind: 'event',
           type: 'run.delta',
           runId,
+          sessionId,
           seq: seq++,
           delta: { type: 'text', text: event.assistantMessageEvent.delta },
         })
@@ -212,7 +284,7 @@ async function runAgent(
           status: 'running',
         }
         steps.set(step.id, step)
-        emit({ kind: 'event', type: 'run.tool', runId, step })
+        emit({ kind: 'event', type: 'run.tool', runId, sessionId, step })
         return
       }
 
@@ -227,17 +299,18 @@ async function runAgent(
           durationMs: event.durationMs,
         }
         steps.set(step.id, step)
-        emit({ kind: 'event', type: 'run.tool', runId, step })
+        emit({ kind: 'event', type: 'run.tool', runId, sessionId, step })
       }
     })
 
-    await session.prompt(buildPrompt(options.context, input))
+    await session.prompt(buildPrompt(options.context, input, options.mode))
 
     const cancelled = activeRun?.cancelled ?? false
     emit({
       kind: 'event',
       type: 'run.finished',
       runId,
+      sessionId,
       status: cancelled ? 'stopped' : 'done',
       text: session.getLastAssistantText() ?? '',
       changes: collector.finalize(),
@@ -256,6 +329,7 @@ async function runAgent(
       kind: 'event',
       type: 'run.finished',
       runId,
+      sessionId,
       status: cancelled ? 'stopped' : 'failed',
     })
   } finally {
@@ -299,7 +373,7 @@ function handleRequest(request: RuntimeRequest): void {
         runId,
         sessionId: request.payload.sessionId,
       })
-      void runAgent(runId, request.payload.input, request.payload.channel, {
+      void runAgent(runId, request.payload.sessionId, request.payload.input, request.payload.channel, {
         grants: request.payload.grants,
         context: request.payload.context,
         mode: request.payload.mode,
@@ -320,10 +394,17 @@ function handleRequest(request: RuntimeRequest): void {
       respond(createRuntimeResponse(request.id, true, { ok: true }))
       break
 
-    case 'shutdown':
-      respond(createRuntimeResponse(request.id, true, { ok: true }))
-      setTimeout(() => process.exit(0), 10)
+    case 'shutdown': {
+      // Reap only process groups recorded in our own ledgers, then exit.
+      const ledgers = [...registries.values()]
+      void Promise.all(ledgers.map((registry) => registry.shutdownAll()))
+        .catch(() => undefined)
+        .finally(() => {
+          respond(createRuntimeResponse(request.id, true, { ok: true }))
+          setTimeout(() => process.exit(0), 10)
+        })
       break
+    }
   }
 }
 

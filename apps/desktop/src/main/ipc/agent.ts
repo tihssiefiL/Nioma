@@ -5,11 +5,14 @@ import { AGENT_IPC } from '@nioma/protocol'
 import type { AgentContext, RuntimeEvent } from '@nioma/protocol'
 import type { AgentRuntimeClient } from '../runtime/agent-runtime-client'
 import { projectGrants, deriveSessionTitle, ProjectSessionStore } from '../services/project-session-store'
+import { loadContextFiles } from '../services/context-files'
+import type { FileService } from '../services/file-service'
 import type { ChannelService } from '../services/channel-service'
 import type { SessionLog } from '../services/session-log'
 import type { MemoryStore } from '../services/memory-store'
 import { inferMemories } from '../services/memory-infer'
 import type { SkillStore } from '../services/skill-store'
+import type { InteractionBroker } from '../services/interaction-broker'
 
 /** Read NIOMA.md from each project root and concatenate with a header. */
 function readProjectInstructions(roots: string[]): string {
@@ -35,10 +38,18 @@ export function registerAgentIpc(
   sessionLog: SessionLog,
   memoryStore: MemoryStore,
   skillStore: SkillStore,
+  fileService: FileService,
+  interactions: InteractionBroker,
 ): void {
-  ipcMain.handle(AGENT_IPC.SEND, async (_event, input: unknown, sessionId: unknown) => {
+  ipcMain.handle(
+    AGENT_IPC.SEND,
+    async (_event, input: unknown, sessionId: unknown, referencedPaths: unknown) => {
     if (typeof input !== 'string' || !input.trim()) throw new Error('消息不能为空')
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    const mentions =
+      Array.isArray(referencedPaths) && referencedPaths.every((path) => typeof path === 'string')
+        ? (referencedPaths as string[])
+        : []
 
     const session = store.getSession(sessionId)
     if (!session) throw new Error('会话不存在，请刷新会话列表')
@@ -69,13 +80,34 @@ export function registerAgentIpc(
       memoryStore.add({ text, source: 'inferred' })
     }
 
+    // Memory injection: global entries (no projectId) plus, in agent mode,
+    // entries scoped to the bound project. Chat sessions keep globals only.
+    const allMemory = memoryStore.list()
+    const scopedMemory = allMemory.filter(
+      (item) => !item.projectId || (session.mode === 'agent' && item.projectId === session.projectId),
+    )
+
+    // @-mentions only resolve in agent mode (no file grants in chat), and
+    // only inside the bound project root; loadContextFiles enforces both
+    // by construction (it only runs with a project, paths stay in-root).
+    const sessionFiles =
+      session.mode === 'agent' && boundProject && mentions.length > 0
+        ? loadContextFiles(boundProject.root, mentions, fileService)
+        : []
+    const projectFiles =
+      session.mode === 'agent' && boundProject && boundProject.contextFiles?.length
+        ? loadContextFiles(boundProject.root, boundProject.contextFiles, fileService)
+        : []
+
     const context: AgentContext = {
       projectInstructions: readProjectInstructions(scopeProjects.map((project) => project.root)),
-      memory: memoryStore.list(),
+      memory: scopedMemory,
       skills:
         session.mode === 'agent'
           ? skillStore.withProjects(scopeProjects.map((project) => project.root)).list()
           : [],
+      ...(sessionFiles.length > 0 ? { sessionFiles } : {}),
+      ...(projectFiles.length > 0 ? { projectFiles } : {}),
     }
 
     const result = await runtime.startRun({
@@ -95,11 +127,26 @@ export function registerAgentIpc(
     sessionLog.appendTurnStart(sessionId, result.runId, input.trim())
 
     const title = deriveSessionTitle(session.title, input)
-    if (title) store.updateSession(sessionId, { title })
+    // Every send refreshes the session: sidebar ordering, the relative
+    // "X 天前" stamp and the 30-day archive split all read updatedAt.
+    // The title patch is optional; the timestamp bump is the point.
+    store.updateSession(sessionId, title ? { title } : {})
 
     return result
   })
 
-  ipcMain.handle(AGENT_IPC.STOP, () => runtime.cancelRun())
+  ipcMain.handle(AGENT_IPC.STOP, () => {
+    // A pending approval/question belongs to the run being stopped: resolve it
+    // instead of leaving the runtime blocked on a dialog the user dismissed.
+    interactions.cancelAll()
+    return runtime.cancelRun()
+  })
+  ipcMain.handle(AGENT_IPC.PENDING, () => interactions.listPending())
+  ipcMain.handle(AGENT_IPC.RESPOND, (_event, interactionId: unknown, payload: unknown) => {
+    if (typeof interactionId !== 'string' || !interactionId) {
+      throw new Error('交互 ID 无效')
+    }
+    return interactions.respond(interactionId, payload)
+  })
   ipcMain.handle(AGENT_IPC.POLL, () => drainEvents())
 }

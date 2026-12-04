@@ -5,6 +5,8 @@ export interface ProjectInfo {
   createdAt: number
   updatedAt: number
   lastSessionId?: string
+  /** Project-level persistent reference files (relative paths within root). */
+  contextFiles?: string[]
 }
 
 /** Agent sessions are bound to a project and get file/command tools;
@@ -33,4 +35,5 @@ export const PROJECT_IPC = {
   LIST: 'projects:list',
   ADD: 'projects:add',
   REMOVE: 'projects:remove',
+  SET_CONTEXT_FILES: 'projects:setContextFiles',
 } as const

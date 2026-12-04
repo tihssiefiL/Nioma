@@ -13,6 +13,8 @@ export interface ProjectRecord {
   createdAt: number
   updatedAt: number
   lastSessionId?: string
+  /** Relative paths injected as reference context on every agent turn. */
+  contextFiles?: string[]
 }
 
 export interface SessionRecord {
@@ -29,6 +31,10 @@ export interface SessionRecord {
 
 interface StoreShape {
   version: 1
+  /** One-shot latch for the legacy 'default' session materialization.
+   *  Once set, the default conversation never auto-creates again, so the
+   *  user can delete it for good (its log file stays on disk). */
+  legacyMigrated: boolean
   projects: ProjectRecord[]
   sessions: SessionRecord[]
 }
@@ -58,6 +64,17 @@ export class ProjectSessionStore {
 
   getProject(id: string): ProjectRecord | undefined {
     return this.data.projects.find((project) => project.id === id)
+  }
+
+  isLegacyMigrated(): boolean {
+    return this.data.legacyMigrated
+  }
+
+  /** Latch the one-shot legacy migration; idempotent and persisted. */
+  markLegacyMigrated(): void {
+    if (this.data.legacyMigrated) return
+    this.data = { ...this.data, legacyMigrated: true }
+    this.flush()
   }
 
   getSession(id: string): SessionRecord | undefined {
@@ -156,18 +173,37 @@ export class ProjectSessionStore {
     return next
   }
 
+  /** Replace the project's persistent reference-file list (relative paths). */
+  setContextFiles(projectId: string, files: string[]): ProjectRecord {
+    const project = this.getProject(projectId)
+    if (!project) throw new Error('项目不存在')
+
+    // Dedup, drop empties, sort for stable diffs and prompt output.
+    const next = [...new Set(files.map((file) => file.trim()).filter(Boolean))].sort()
+    const record: ProjectRecord = { ...project, contextFiles: next, updatedAt: Date.now() }
+    this.data = {
+      ...this.data,
+      projects: this.data.projects.map((item) => (item.id === projectId ? record : item)),
+    }
+    this.flush()
+    return record
+  }
+
   load(): StoreShape {
-    if (!existsSync(this.storePath)) return { version: 1, projects: [], sessions: [] }
+    if (!existsSync(this.storePath)) return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
 
     try {
       const parsed: unknown = JSON.parse(readFileSync(this.storePath, 'utf8'))
       if (typeof parsed !== 'object' || parsed === null) {
-        return { version: 1, projects: [], sessions: [] }
+        return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
       }
 
       const record = parsed as Partial<StoreShape>
       return {
         version: 1,
+        // Files written before the latch existed upgrade to "not migrated";
+        // the boot IPC latches it as soon as the store holds sessions.
+        legacyMigrated: record.legacyMigrated === true,
         projects: Array.isArray(record.projects) ? record.projects : [],
         // Sessions written before mode switching existed default to agent.
         sessions: (Array.isArray(record.sessions) ? record.sessions : []).map((session) => ({
@@ -176,7 +212,7 @@ export class ProjectSessionStore {
         })),
       }
     } catch {
-      return { version: 1, projects: [], sessions: [] }
+      return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
     }
   }
 

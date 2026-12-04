@@ -64,6 +64,8 @@ try {
   if (agentBlocked.length !== sessionsBeforeBlock.length) {
     throw new Error('Agent mode must not create sessions without a project')
   }
+  // Zero projects: the agent session list must point at the importer.
+  await page.getByText('还没有项目：在上方「项目」区点 + 导入目录。').waitFor({ timeout: 10_000 })
   await page.getByRole('button', { name: 'Chat', exact: true }).click()
   await page.getByText('Chat 会话').waitFor({ timeout: 10_000 })
   // The mode thumb must actually slide (animated transform), not snap.

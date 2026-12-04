@@ -2,25 +2,27 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { describeError } from '@nioma/protocol'
+import type { ApprovalAnswer } from '@nioma/protocol'
 import { assertInsideGrant, toReal, type WorkspaceGrant } from './workspace'
+import {
+  assessCommand,
+  buildImpactPreview,
+  type CommandAssessment,
+} from './command-policy'
+import { processRegistrationPrelude, type ProcessRegistry } from './process-registry'
+import { appendAudit, redactSecrets, type AuditDecision, type AuditEntry } from './audit-log'
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
 
-const BLOCKED_COMMANDS: RegExp[] = [
-  /\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)+(\/|~)(\s|$)/,
-  /\bsudo\b/,
-  /\bshutdown\b/,
-  /\breboot\b/,
-  /\bmkfs(\.|\s)/,
-  /\bdd\s+if=/,
-  /\bchmod\s+-R\s+777\s+\//,
-]
-
+/** Deny-only compatibility check used by tests and callers without a broker. */
 export function assertSafeCommand(command: string): void {
-  for (const pattern of BLOCKED_COMMANDS) {
-    if (pattern.test(command)) {
-      throw new Error(describeError('BLOCKED_COMMAND'))
-    }
+  const assessment = assessCommand(command, {
+    cwd: process.cwd(),
+    listProcesses: () => [],
+    resolvePgid: () => null,
+  })
+  if (assessment.verdict === 'deny' && assessment.primary) {
+    throw new Error(describeError('BLOCKED_COMMAND', assessment.primary.rule.title))
   }
 }
 
@@ -59,7 +61,54 @@ export function wrapWithCwdGuard(command: string, roots: string[]): string {
   ].join('\n')
 }
 
-export function createGrantedBashTool(grants: WorkspaceGrant[], pi: PiModule): ToolDefinition {
+export interface BashApprovalInput {
+  command: string
+  cwd: string
+  assessment: CommandAssessment
+  preview: string[]
+}
+
+export interface BashGovernance {
+  sessionId: string
+  runId: string
+  /** Process ledger for this session (ownership validation + cleanup). */
+  registry: ProcessRegistry
+  /** Ask the host/renderer for approval; resolves with the user's decision. */
+  approve: (input: BashApprovalInput) => Promise<ApprovalAnswer>
+  audit?: (entry: AuditEntry) => void
+}
+
+function auditDecision(
+  governance: BashGovernance | undefined,
+  assessment: CommandAssessment,
+  command: string,
+  cwd: string,
+  decision: AuditDecision,
+  options: { feedback?: string; durationMs?: number } = {},
+): void {
+  if (!governance?.audit || assessment.verdict === 'allow') return
+  const primary = assessment.primary
+  governance.audit({
+    ts: Date.now(),
+    sessionId: governance.sessionId,
+    runId: governance.runId,
+    tool: 'bash',
+    command,
+    cwd,
+    verdict: assessment.verdict,
+    ruleId: primary?.rule.id,
+    ruleTitle: primary?.rule.title,
+    decision,
+    ...(options.feedback ? { feedback: options.feedback } : {}),
+    ...(options.durationMs !== undefined ? { durationMs: options.durationMs } : {}),
+  })
+}
+
+export function createGrantedBashTool(
+  grants: WorkspaceGrant[],
+  pi: PiModule,
+  governance?: BashGovernance,
+): ToolDefinition {
   const root = grants[0]?.root ?? '.'
   const local = pi.createLocalBashOperations()
   const sandboxed = isSandboxAvailable()
@@ -69,13 +118,94 @@ export function createGrantedBashTool(grants: WorkspaceGrant[], pi: PiModule): T
       exec: async (command, cwd, options) => {
         const workdir = cwd || root
         assertInsideGrant(workdir, grants)
-        assertSafeCommand(command)
+
+        const assessment = assessCommand(command, {
+          cwd: workdir,
+          workspaceRoots: grants.map((grant) => grant.root),
+          ownedPgids: governance?.registry.ownedPgids() ?? [],
+        })
+
+        if (assessment.verdict !== 'allow') {
+          const primary = assessment.primary
+          if (!primary) throw new Error(describeError('BLOCKED_COMMAND'))
+
+          if (assessment.verdict === 'deny') {
+            auditDecision(governance, assessment, command, workdir, 'denied-policy')
+            throw new Error(
+              describeError('BLOCKED_COMMAND', `${primary.rule.title}：${primary.rule.reason}`),
+            )
+          }
+
+          if (!governance) {
+            throw new Error(describeError('APPROVAL_REQUIRED', primary.rule.title))
+          }
+
+          const startedAt = Date.now()
+          let answer: ApprovalAnswer
+          try {
+            answer = await governance.approve({
+              command,
+              cwd: workdir,
+              assessment,
+              preview: buildImpactPreview(assessment, {
+                cwd: workdir,
+                workspaceRoots: grants.map((grant) => grant.root),
+                ownedPgids: governance.registry.ownedPgids(),
+              }),
+            })
+          } catch (error) {
+            auditDecision(governance, assessment, command, workdir, 'error', {
+              durationMs: Date.now() - startedAt,
+            })
+            throw error
+          }
+
+          const decision: AuditDecision =
+            answer.decision === 'deny'
+              ? answer.source === 'timeout'
+                ? 'denied-timeout'
+                : answer.source === 'cancelled'
+                  ? 'denied-cancelled'
+                  : 'denied-user'
+              : answer.decision === 'session'
+                ? 'approved-session'
+                : answer.source === 'session-allowlist'
+                  ? 'session-allowlist'
+                  : 'approved-once'
+
+          auditDecision(governance, assessment, command, workdir, decision, {
+            feedback: answer.feedback,
+            durationMs: Date.now() - startedAt,
+          })
+
+          if (answer.decision !== 'once') {
+            const code = answer.source === 'timeout' ? 'APPROVAL_TIMEOUT' : 'USER_DENIED'
+            const detail = answer.feedback
+              ? `${primary.rule.title}；用户说明：${answer.feedback}`
+              : primary.rule.title
+            throw new Error(describeError(code, detail))
+          }
+        }
+
         const roots = grants.map((grant) => toReal(grant.root))
         const guarded = wrapWithCwdGuard(command, roots)
-        const wrapped = sandboxed
-          ? wrapWithSandbox(guarded, grants.filter((g) => g.mode === 'write').map((g) => toReal(g.root)))
+        const inner = sandboxed
+          ? wrapWithSandbox(
+              guarded,
+              grants.filter((g) => g.mode === 'write').map((g) => toReal(g.root)),
+            )
           : guarded
-        return local.exec(wrapped, workdir, options)
+        // Register in the OUTER (unsandboxed) shell: seatbelt denies /bin/ps,
+        // so an inner prelude could never resolve its pgid. The outer shell is
+        // the detached group leader; sandbox-exec and every descendant share
+        // its process group, so the ledger entry covers the whole tree.
+        const registered = governance
+          ? `${processRegistrationPrelude(
+              governance.registry.path,
+              redactSecrets(assessment.normalized),
+            )}\n${inner}`
+          : inner
+        return local.exec(registered, workdir, options)
       },
     },
   })
@@ -104,7 +234,10 @@ export function shellQuote(value: string): string {
  * (system temp, /dev/null, package-manager caches). Later rules win in SBPL.
  * Reads and network stay open — this is write isolation, not full confinement.
  */
-export function buildSandboxProfile(writeRoots: string[], home = homedir()): string {
+export function buildSandboxProfile(
+  writeRoots: string[],
+  home = homedir(),
+): string {
   const subpaths = [
     ...writeRoots,
     '/private/var/folders',
@@ -134,7 +267,10 @@ function join2(base: string, tail: string): string {
 }
 
 /** Run an already-guarded command inside the seatbelt write sandbox. */
-export function wrapWithSandbox(guardedCommand: string, writeRoots: string[]): string {
-  const profile = buildSandboxProfile(writeRoots)
+export function wrapWithSandbox(
+  guardedCommand: string,
+  writeRoots: string[],
+): string {
+  const profile = buildSandboxProfile(writeRoots, homedir())
   return `${SANDBOX_EXEC} -p ${shellQuote(profile)} /bin/bash -c ${shellQuote(guardedCommand)}`
 }

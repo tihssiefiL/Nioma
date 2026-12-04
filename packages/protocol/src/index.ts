@@ -9,9 +9,9 @@ export { PROJECT_IPC } from './project'
 export { FILE_IPC } from './file'
 export type { FileNode, FilePreview } from './file'
 export { SESSION_IPC } from './session'
-export type { PersistedTurnStatus, RevertResult, TurnRecord } from './session'
+export type { PersistedTurnStatus, RevertResult, TodoItem, TurnRecord } from './session'
 export type { ProjectInfo, SessionCreateInput, SessionInfo, SessionMode } from './project'
-export type { AgentChannel, AgentContext, AgentGrant, ChangedFile } from './agent'
+export type { AgentChannel, AgentContext, AgentGrant, ChangedFile, ContextFile } from './agent'
 export { CHANNEL_IPC } from './channel'
 export { MEMORY_IPC } from './memory'
 export type { MemoryInput, MemoryItem, MemorySource } from './memory'
@@ -19,6 +19,19 @@ export { SKILL_IPC } from './skill'
 export type { Skill, SkillInfo, SkillMeta, SkillOrigin, SkillUsageInfo } from './skill'
 export { createHostRequest, isHostRequest, HOST_METHODS } from './host'
 export type { HostMethod, HostPayloadMap, HostRequest, WebSearchResult } from './host'
+export type {
+  ApprovalAnswer,
+  ApprovalDecision,
+  ApprovalPayload,
+  AskUserAnswer,
+  AskUserOption,
+  AskUserPayload,
+  AskUserQuestion,
+  InteractionRequest,
+  InteractionResponse,
+  InteractionSource,
+  RiskRuleInfo,
+} from './interaction'
 export { describeError, ERROR_CODES } from './errors'
 export type { ErrorCode } from './errors'
 export type {

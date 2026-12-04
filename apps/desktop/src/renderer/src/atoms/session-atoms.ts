@@ -1,5 +1,7 @@
 import { atom } from 'jotai'
 import type { SessionInfo, SessionMode } from '@nioma/protocol'
+import { updateSessionChat } from './chat-atoms'
+import { markLoaded } from '../lib/chat-reducer'
 import { activeProjectIdAtom } from './project-atoms'
 
 export const sessionsAtom = atom<SessionInfo[]>([])
@@ -33,6 +35,9 @@ export const createSessionAtom = atom(null, async (get, set): Promise<SessionInf
     })
     set(sessionsAtom, await window.nioma.session.list())
     set(activeSessionIdAtom, session.id)
+    // Brand-new session: nothing on disk to backfill, so the chat pane must
+    // not sit behind a misleading "loading" hint.
+    updateSessionChat(session.id, markLoaded)
     return session
   } catch (cause) {
     set(sessionHintAtom, cause instanceof Error ? cause.message : '新建会话失败')
