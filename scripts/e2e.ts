@@ -342,19 +342,35 @@ try {
   assert(t6.includes('收到'), '新会话首轮回复异常')
 
   // --- Turn 9: Esc stops a streaming run -------------------------------------
-  await page.fill('textarea', '写一篇关于秋天的 800 字散文，慢慢写。')
+  // sleep 15 guarantees a long streaming window so Esc lands mid-run
+  // deterministically (a fast prose reply could finish before the stop).
+  await page.fill('textarea', '先用 bash 工具执行 sleep 15，结束后只回复两个字：完成')
   await page.getByRole('button', { name: '发送' }).click()
-  await page.waitForFunction(
-    () => document.querySelector('.chat')?.getAttribute('data-state')?.includes(':streaming'),
-    undefined,
-    { timeout: 30_000 },
-  )
+  try {
+    await page.waitForFunction(
+      () => document.querySelector('.chat')?.getAttribute('data-state')?.includes(':streaming'),
+      undefined,
+      { timeout: 30_000 },
+    )
+  } catch {
+    const dump = await page.evaluate(
+      () => document.querySelector('.chat')?.getAttribute('data-state') ?? 'no-chat',
+    )
+    throw new Error(`turn9 未进入 streaming，现场 state=${dump}`)
+  }
   await page.keyboard.press('Escape')
-  await page.waitForFunction(
-    () => (document.querySelector('.chat')?.getAttribute('data-state') ?? '').endsWith(':stopped'),
-    undefined,
-    { timeout: 30_000 },
-  )
+  try {
+    await page.waitForFunction(
+      () => (document.querySelector('.chat')?.getAttribute('data-state') ?? '').endsWith(':stopped'),
+      undefined,
+      { timeout: 30_000 },
+    )
+  } catch {
+    const dump = await page.evaluate(
+      () => document.querySelector('.chat')?.getAttribute('data-state') ?? 'no-chat',
+    )
+    throw new Error(`turn9 Esc 后未 stopped，现场 state=${dump}`)
+  }
   results['turn9_esc_stop'] = { stopped: true }
 
   // --- Retry the stopped turn via its 重试 button -----------------------------
@@ -394,6 +410,44 @@ try {
     '新会话历史应为 done/stopped/done（含重试）',
   )
   results['multi_session'] = { sessions: 2, isolated: true, restored: true }
+
+  // Composer must stay pinned inside the viewport with long history:
+  // messages scroll internally and the outer container must not scroll,
+  // otherwise the composer gets pushed below the fold ("被顶出屏幕").
+  const layout = (await page.evaluate(`(() => {
+    const box = document.querySelector('.composer')?.getBoundingClientRect()
+    const messages = document.querySelector('.messages')
+    const content = document.querySelector('.content')
+    const geo = (sel) => {
+      const el = document.querySelector(sel)
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      const cs = getComputedStyle(el)
+      return { top: r.top, height: r.height, cssHeight: cs.height, rows: cs.gridTemplateRows }
+    }
+    return {
+      composerTop: box ? box.top : -1,
+      composerBottom: box ? box.bottom : -1,
+      viewport: window.innerHeight,
+      messagesOverflows: messages ? messages.scrollHeight > messages.clientHeight : false,
+      contentScrollTop: content ? content.scrollTop : -1,
+      chain: ['.app', '.content', '.workspace', '.chat', '.chat-header', '.messages', '.composer'].map(geo),
+    }
+  })()`)) as {
+    composerTop: number
+    composerBottom: number
+    viewport: number
+    messagesOverflows: boolean
+    contentScrollTop: number
+    chain: unknown
+  }
+  assert(
+    layout.composerTop >= 0 && layout.composerBottom <= layout.viewport,
+    `输入框被顶出屏幕: ${JSON.stringify(layout)}`,
+  )
+  assert(layout.messagesOverflows, '长历史应在消息区内部滚动')
+  assert(layout.contentScrollTop === 0, '外层容器不应滚动，否则 composer 会被顶飞')
+  results['composer_pinned'] = layout
 
   // --- history persistence --------------------------------------------------
   // Nine model turns in the first session (revert is a UI action, not a chat turn).

@@ -318,75 +318,75 @@ export function ChatView(): React.JSX.Element {
             </article>
           ))
         )}
-      </div>
 
-      {toolSteps.length > 0 ? (
-        <div className="steps">
-          <button
-            type="button"
-            className="steps-header"
-            onClick={() => setStepsOpen((open) => !open)}
-          >
-            <span className="steps-caret">{stepsOpen ? '▾' : '▸'}</span>
-            工具过程 · {toolSteps.length} 步
-            {toolSteps.some((step) => step.status === 'running') ? (
-              <span className="steps-running">执行中</span>
-            ) : null}
-          </button>
-          {stepsOpen ? (
-            <ol className="steps-list">
-              {toolSteps.map((step) => (
-                <li key={step.id} className={`step-item ${step.status}`}>
-                  <div className="step-line">
-                    <span className="step-name">{step.name}</span>
-                    <span className="step-input" title={toolInputSummary(step)}>
-                      {toolInputSummary(step)}
-                    </span>
-                    <span className={`step-status ${step.status}`}>
-                      {toolStatusLabel(step.status)}
-                    </span>
-                    {typeof step.durationMs === 'number' ? (
-                      <span className="step-duration">{step.durationMs}ms</span>
+        {toolSteps.length > 0 ? (
+          <div className="steps">
+            <button
+              type="button"
+              className="steps-header"
+              onClick={() => setStepsOpen((open) => !open)}
+            >
+              <span className="steps-caret">{stepsOpen ? '▾' : '▸'}</span>
+              工具过程 · {toolSteps.length} 步
+              {toolSteps.some((step) => step.status === 'running') ? (
+                <span className="steps-running">执行中</span>
+              ) : null}
+            </button>
+            {stepsOpen ? (
+              <ol className="steps-list">
+                {toolSteps.map((step) => (
+                  <li key={step.id} className={`step-item ${step.status}`}>
+                    <div className="step-line">
+                      <span className="step-name">{step.name}</span>
+                      <span className="step-input" title={toolInputSummary(step)}>
+                        {toolInputSummary(step)}
+                      </span>
+                      <span className={`step-status ${step.status}`}>
+                        {toolStatusLabel(step.status)}
+                      </span>
+                      {typeof step.durationMs === 'number' ? (
+                        <span className="step-duration">{step.durationMs}ms</span>
+                      ) : null}
+                    </div>
+                    {step.output ? (
+                      <pre className="step-output">{step.output}</pre>
                     ) : null}
-                  </div>
-                  {step.output ? (
-                    <pre className="step-output">{step.output}</pre>
-                  ) : null}
+                  </li>
+                ))}
+              </ol>
+            ) : null}
+          </div>
+        ) : null}
+
+        {lastChanges.length > 0 ? (
+          <div className="changes">
+            <div className="changes-header">本轮改动 · {lastChanges.length} 个文件</div>
+            <ul className="changes-list">
+              {lastChanges.map((file) => (
+                <li key={file.path} className="change-item">
+                  <span className="change-path" title={file.path}>
+                    {file.path.split('/').slice(-2).join('/')}
+                  </span>
+                  <span className="change-add">+{file.added}</span>
+                  <span className="change-del">-{file.removed}</span>
+                  {file.reverted ? (
+                    <span className="change-reverted">已撤销</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="change-revert"
+                      disabled={reverting !== null || status === 'streaming'}
+                      onClick={() => void revert(file.path)}
+                    >
+                      {reverting === file.path ? '撤销中…' : '撤销'}
+                    </button>
+                  )}
                 </li>
               ))}
-            </ol>
-          ) : null}
-        </div>
-      ) : null}
-
-      {lastChanges.length > 0 ? (
-        <div className="changes">
-          <div className="changes-header">本轮改动 · {lastChanges.length} 个文件</div>
-          <ul className="changes-list">
-            {lastChanges.map((file) => (
-              <li key={file.path} className="change-item">
-                <span className="change-path" title={file.path}>
-                  {file.path.split('/').slice(-2).join('/')}
-                </span>
-                <span className="change-add">+{file.added}</span>
-                <span className="change-del">-{file.removed}</span>
-                {file.reverted ? (
-                  <span className="change-reverted">已撤销</span>
-                ) : (
-                  <button
-                    type="button"
-                    className="change-revert"
-                    disabled={reverting !== null || status === 'streaming'}
-                    onClick={() => void revert(file.path)}
-                  >
-                    {reverting === file.path ? '撤销中…' : '撤销'}
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
+            </ul>
+          </div>
+        ) : null}
+      </div>
 
       {error ? <div className="alert error">{error}</div> : null}
 
