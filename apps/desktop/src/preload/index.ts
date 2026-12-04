@@ -8,6 +8,7 @@ import {
   PROJECT_IPC,
   SESSION_IPC,
   SKILL_IPC,
+  UI_IPC,
 } from '@nioma/protocol'
 import type {
   ChannelInput,
@@ -24,7 +25,20 @@ import type {
   ShortcutState,
   SkillInfo,
   TurnRecord,
+  UiBootstrap,
+  UiPrefs,
 } from '@nioma/protocol'
+
+// Apply the persisted theme before first paint to avoid a dark/light flash.
+// Runs in the isolated world but shares the DOM; main resolves 'system'.
+try {
+  const boot = ipcRenderer.sendSync(UI_IPC.GET_SYNC) as UiBootstrap | undefined
+  if (boot?.resolved === 'dark' || boot?.resolved === 'light') {
+    document.documentElement.dataset.theme = boot.resolved
+  }
+} catch {
+  // Fall back to the CSS default (dark).
+}
 
 const api = {
   ping: (): Promise<string> => ipcRenderer.invoke(IPC.PING),
@@ -73,6 +87,10 @@ const api = {
   },
   skills: {
     list: (): Promise<SkillInfo[]> => ipcRenderer.invoke(SKILL_IPC.LIST),
+  },
+  ui: {
+    get: (): Promise<UiPrefs> => ipcRenderer.invoke(UI_IPC.GET),
+    set: (prefs: UiPrefs): Promise<UiPrefs> => ipcRenderer.invoke(UI_IPC.SET, prefs),
   },
 }
 

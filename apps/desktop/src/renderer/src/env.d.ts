@@ -13,6 +13,7 @@ import type {
   ShortcutState,
   SkillInfo,
   TurnRecord,
+  UiPrefs,
 } from '@nioma/protocol'
 
 export {}
@@ -61,6 +62,10 @@ declare global {
       }
       skills: {
         list(): Promise<SkillInfo[]>
+      }
+      ui: {
+        get(): Promise<UiPrefs>
+        set(prefs: UiPrefs): Promise<UiPrefs>
       }
     }
   }

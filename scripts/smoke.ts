@@ -57,8 +57,26 @@ try {
   }
   await page.getByText('全局唤起: ⌥Space').waitFor({ timeout: 10_000 })
 
-  // The settings page must show the channel created during onboarding.
+  // Settings is a dedicated page opened from the sidebar gear.
   await page.getByRole('button', { name: '设置' }).click()
+  await page.getByRole('heading', { name: '设置', exact: true }).waitFor()
+
+  // Theme switching must repaint CSS variables immediately.
+  await page.getByRole('radiogroup', { name: '主题' }).waitFor()
+  await page.getByRole('radio', { name: /浅色/ }).click()
+  await page.waitForFunction(() => document.documentElement.dataset.theme === 'light')
+  const lightBg = (await page.evaluate('getComputedStyle(document.documentElement).backgroundColor')) as string
+  await page.getByRole('radio', { name: /深色/ }).click()
+  await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark')
+  const darkBg = (await page.evaluate('getComputedStyle(document.documentElement).backgroundColor')) as string
+  await page.getByRole('radio', { name: /跟随系统/ }).click()
+  await page.waitForFunction(() => ['dark', 'light'].includes(document.documentElement.dataset.theme ?? ''))
+  // Keep dark for the rest of the smoke run.
+  await page.getByRole('radio', { name: /深色/ }).click()
+  await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark')
+
+  // The channel section shows the channel created during onboarding.
+  await page.getByRole('button', { name: '模型渠道', exact: true }).click()
   await page.getByRole('heading', { name: '模型配置' }).waitFor()
   await page.getByText('Smoke Channel').waitFor()
 
@@ -82,8 +100,11 @@ try {
     stale: boolean
   }>
 
-  // The settings page must render the new panels.
+  // The settings page sections render their panels.
+  await page.getByRole('button', { name: '长期记忆', exact: true }).click()
   const memoryHeading = await page.getByRole('heading', { name: '长期记忆' }).count()
+  await page.getByRole('button', { name: '技能', exact: true }).click()
+  await page.getByRole('heading', { name: '技能' }).waitFor()
   const skillsHeading = await page.getByRole('heading', { name: '技能' }).count()
   await page.getByText('smoke-skill').waitFor()
   const skillItem = await page.getByText('smoke-skill').count()
@@ -110,6 +131,7 @@ try {
       skillsHeading,
       skillItem,
       skillUnused,
+      theme: { lightBg, darkBg },
     }),
   )
 
@@ -134,11 +156,14 @@ try {
   }
   if (memoryHeading < 1 || skillsHeading < 1) throw new Error('settings panels not rendered')
   if (skillItem < 1 || skillUnused < 1) throw new Error('skill usage not rendered in panel')
+  if (lightBg !== 'rgb(245, 246, 248)' || darkBg !== 'rgb(15, 17, 21)') {
+    throw new Error(`theme switch did not repaint: light=${lightBg} dark=${darkBg}`)
+  }
 
   // Shortcuts: Cmd+, toggles settings/chat, Cmd+N creates a session.
   const sessionsBefore = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
   await page.keyboard.press('Meta+,')
-  await page.getByRole('heading', { name: '模型配置' }).waitFor({ state: 'detached', timeout: 10_000 })
+  await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ state: 'detached', timeout: 10_000 })
   await page.keyboard.press('Meta+n')
   await page.getByRole('button', { name: '新会话' }).waitFor({ timeout: 10_000 })
   const sessionsAfter = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
@@ -146,7 +171,7 @@ try {
     throw new Error('Cmd+N did not create a session')
   }
   await page.keyboard.press('Meta+,')
-  await page.getByRole('heading', { name: '模型配置' }).waitFor({ timeout: 10_000 })
+  await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ timeout: 10_000 })
   console.log('shortcuts: ok')
 
   console.log('smoke: ok')

@@ -1,5 +1,7 @@
 export { IPC } from './channels'
 export type { IpcChannel, ShortcutState } from './channels'
+export { isThemeMode, THEME_MODES, UI_IPC } from './ui'
+export type { ThemeMode, UiBootstrap, UiPrefs } from './ui'
 export { AGENT_IPC } from './agent'
 export { PROJECT_IPC } from './project'
 export { FILE_IPC } from './file'

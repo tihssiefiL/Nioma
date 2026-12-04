@@ -1,6 +1,6 @@
 import './bootstrap'
 import { join } from 'node:path'
-import { app, BrowserWindow, globalShortcut, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, shell } from 'electron'
 import { IPC } from '@nioma/protocol'
 import type { RuntimeEvent, ShortcutState } from '@nioma/protocol'
 import { registerAgentIpc } from './ipc/agent'
@@ -14,9 +14,11 @@ import { registerSessionIpc } from './ipc/session'
 import { registerFileIpc } from './ipc/files'
 import { registerMemoryIpc } from './ipc/memory'
 import { registerSkillIpc } from './ipc/skill'
+import { applyNativeTheme, registerUiIpc, resolveTheme } from './ipc/ui'
 import { FileService } from './services/file-service'
 import { MemoryStore } from './services/memory-store'
 import { SkillStore } from './services/skill-store'
+import { UiPrefsStore } from './services/ui-prefs-store'
 import { FileSecretStore } from './storage/file-secret-store'
 import { webSearch } from './services/web-search'
 import { cleanSpillDirs } from './services/tool-governance'
@@ -39,6 +41,10 @@ function summonWindow(): void {
   mainWindow.focus()
 }
 
+function windowBackgroundColor(): string {
+  return resolveTheme() === 'dark' ? '#0f1115' : '#f5f6f8'
+}
+
 function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
     width: 1200,
@@ -46,7 +52,7 @@ function createWindow(): BrowserWindow {
     minWidth: 900,
     minHeight: 600,
     title: 'Nioma',
-    backgroundColor: '#0f1115',
+    backgroundColor: windowBackgroundColor(),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -98,6 +104,12 @@ app.whenReady().then(() => {
   const fileService = new FileService()
   const memoryStore = new MemoryStore()
   const skillStore = new SkillStore()
+  const uiPrefs = new UiPrefsStore()
+
+  // Theme must be applied before the window exists so the first paint and
+  // native dialogs match; preload also bootstraps data-theme synchronously.
+  applyNativeTheme(uiPrefs.get().theme)
+  registerUiIpc(uiPrefs)
 
   ipcMain.handle(IPC.PING, () => 'pong')
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
@@ -150,6 +162,11 @@ app.whenReady().then(() => {
   registerSkillIpc(skillStore, projectStore)
 
   mainWindow = createWindow()
+  nativeTheme.on('updated', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setBackgroundColor(windowBackgroundColor())
+    }
+  })
   summonRegistered = globalShortcut.register(SUMMON_ACCELERATOR, summonWindow)
   if (!summonRegistered) {
     console.warn(`[Shortcut] failed to register ${SUMMON_ACCELERATOR} (already taken?)`)
