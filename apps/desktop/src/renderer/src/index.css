@@ -592,6 +592,12 @@ button.danger:hover {
   color: #fca5a5;
 }
 
+.message-retry {
+  margin-left: 8px;
+  font-size: 11px;
+  padding: 1px 8px;
+}
+
 .composer {
   display: flex;
   align-items: flex-end;

@@ -281,6 +281,17 @@ try {
   )
   results['turn9_esc_stop'] = { stopped: true }
 
+  // --- Retry the stopped turn via its 重试 button -----------------------------
+  await page.getByRole('button', { name: '重试' }).click()
+  await page.waitForFunction(
+    () => (document.querySelector('.chat')?.getAttribute('data-state') ?? '').endsWith(':done'),
+    undefined,
+    { timeout: TURN_TIMEOUT },
+  )
+  const retried = await lastAssistantText()
+  assert(retried.trim().length > 0, '重试后回复为空')
+  results['turn9_retry'] = { retried: true }
+
   // Switch back via the sidebar; the old history must be restored.
   await page
     .locator('section.projects')
@@ -300,10 +311,11 @@ try {
   const newHistory = (await page.evaluate(
     `window.nioma.session.history(${JSON.stringify(created.id)})`,
   )) as Array<{ status: string }>
-  assert(newHistory.length === 2, `新会话历史应独立为 2 轮，实际 ${newHistory.length}`)
+  assert(newHistory.length === 3, `新会话历史应独立为 3 轮，实际 ${newHistory.length}`)
   assert(
-    newHistory.some((t) => t.status === 'done') && newHistory.some((t) => t.status === 'stopped'),
-    '新会话历史应含 done 与 stopped 各一轮',
+    newHistory.filter((t) => t.status === 'done').length === 2 &&
+      newHistory.some((t) => t.status === 'stopped'),
+    '新会话历史应为 done/stopped/done（含重试）',
   )
   results['multi_session'] = { sessions: 2, isolated: true, restored: true }
 

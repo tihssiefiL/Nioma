@@ -203,10 +203,15 @@ export function ChatView(): React.JSX.Element {
 
   async function send(): Promise<void> {
     const text = input.trim()
+    if (!text) return
+    setInput('')
+    await sendText(text)
+  }
+
+  async function sendText(text: string): Promise<void> {
     if (!text || status === 'streaming' || !activeSessionId) return
 
     setError('')
-    setInput('')
     setStatus('streaming')
     setMessages((previous) => [
       ...previous,
@@ -226,6 +231,16 @@ export function ChatView(): React.JSX.Element {
         return next
       })
     }
+  }
+
+  /** Resend the user input that produced a failed/stopped assistant turn. */
+  async function retry(assistantMessageId: string): Promise<void> {
+    if (status === 'streaming') return
+    const index = messages.findIndex((message) => message.id === assistantMessageId)
+    if (index < 1) return
+    const userMessage = messages[index - 1]
+    if (userMessage?.role !== 'user' || !userMessage.text) return
+    await sendText(userMessage.text)
   }
 
   async function stop(): Promise<void> {
@@ -287,6 +302,17 @@ export function ChatView(): React.JSX.Element {
               {message.role === 'assistant' && message.status && message.status !== 'streaming' ? (
                 <div className={`message-status ${message.status}`}>
                   {statusLabel(message.status)}
+                  {message.status === 'failed' || message.status === 'stopped' ? (
+                    <button
+                      type="button"
+                      className="ghost message-retry"
+                      disabled={status === 'streaming'}
+                      onClick={() => void retry(message.id)}
+                      title="重新发送这一轮的输入"
+                    >
+                      重试
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
             </article>
