@@ -162,9 +162,17 @@ select {
   flex-direction: column;
   width: 220px;
   flex: 0 0 220px;
-  padding: 18px 14px;
+  padding: 0 14px 18px;
   border-right: 1px solid var(--border-sidebar);
   background: var(--bg-sidebar);
+}
+
+/* Hidden-titlebar chrome: full-bleed drag strip parking the traffic lights;
+   double-click zooms like a native title bar. */
+.titlebar-drag {
+  height: 44px;
+  margin: 0 -14px;
+  -webkit-app-region: drag;
 }
 
 .brand-row {
@@ -744,6 +752,7 @@ button.danger:hover {
 .chat-header {
   padding: 22px 32px 14px;
   border-bottom: 1px solid var(--border-soft);
+  -webkit-app-region: drag;
 }
 
 .chat-header h1 {
@@ -1344,9 +1353,14 @@ button.ghost:hover {
   flex-direction: column;
   width: 220px;
   flex: 0 0 220px;
-  padding: 18px 14px;
+  padding: 0 14px 18px;
   border-right: 1px solid var(--border-sidebar);
   background: var(--bg-sidebar);
+  -webkit-app-region: drag;
+}
+
+.settings-nav button {
+  -webkit-app-region: no-drag;
 }
 
 .settings-nav h1 {

@@ -97,6 +97,22 @@ try {
   }
   if ((await page.locator('.file-panel').count()) !== 0) throw new Error('Chat mode must hide the file panel')
 
+  // Hidden title bar: the drag strip and chat header must be window-drag
+  // regions while interactive controls stay clickable.
+  const regions = (await page.evaluate(`(() => {
+    const region = (sel) => getComputedStyle(document.querySelector(sel)).webkitAppRegion
+    return {
+      strip: region('.titlebar-drag'),
+      header: region('.chat-header'),
+      modeButton: region('.mode-switch .mode'),
+    }
+  })()`)) as { strip: string; header: string; modeButton: string }
+  if (regions.strip !== 'drag' || regions.header !== 'drag') {
+    throw new Error(`titlebar drag regions missing: ${JSON.stringify(regions)}`)
+  }
+  if (regions.modeButton === 'drag') throw new Error('mode buttons must stay clickable (no-drag)')
+  await page.screenshot({ path: '.temp/titlebar-check.png' })
+
   // System-wide summon hotkey must be registered and hinted in the sidebar.
   const shortcut = (await page.evaluate('window.nioma.shortcutState()')) as {
     accelerator: string

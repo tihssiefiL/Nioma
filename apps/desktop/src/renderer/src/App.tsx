@@ -153,6 +153,7 @@ export function App(): React.JSX.Element {
   return (
     <div className="app">
       <aside className="sidebar">
+        <div className="titlebar-drag" aria-hidden="true" />
         <div className="brand-row">
           <div className="brand">
             <span className={`dot ${state}`} />

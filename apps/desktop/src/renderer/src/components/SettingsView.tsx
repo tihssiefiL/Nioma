@@ -24,6 +24,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
   return (
     <div className="settings-page">
       <aside className="settings-nav">
+        <div className="titlebar-drag" aria-hidden="true" />
         <button type="button" className="ghost settings-back" onClick={onBack}>
           ← 返回对话
         </button>

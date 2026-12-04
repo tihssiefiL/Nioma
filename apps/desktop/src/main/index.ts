@@ -53,6 +53,11 @@ function createWindow(): BrowserWindow {
     minWidth: 900,
     minHeight: 600,
     title: 'Nioma',
+    // macOS chrome lives inside the app: no native title bar; the traffic
+    // lights park in the sidebar's drag strip (see .titlebar-drag).
+    ...(process.platform === 'darwin'
+      ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 14, y: 16 } }
+      : {}),
     backgroundColor: windowBackgroundColor(),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
