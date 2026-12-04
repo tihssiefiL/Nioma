@@ -9,7 +9,7 @@ import type {
   ProjectInfo,
   RevertResult,
   RuntimeEvent,
-  SkillMeta,
+  SkillInfo,
   TurnRecord,
 } from '@nioma/protocol'
 
@@ -54,7 +54,7 @@ declare global {
         remove(id: string): Promise<void>
       }
       skills: {
-        list(): Promise<SkillMeta[]>
+        list(): Promise<SkillInfo[]>
       }
     }
   }

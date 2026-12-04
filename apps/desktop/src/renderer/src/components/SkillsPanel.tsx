@@ -1,12 +1,18 @@
 import { useEffect, useState } from 'react'
-import type { SkillMeta } from '@nioma/protocol'
+import type { SkillInfo } from '@nioma/protocol'
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '操作失败'
 }
 
+function formatLastUsed(at: number): string {
+  const date = new Date(at)
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
 export function SkillsPanel(): React.JSX.Element {
-  const [skills, setSkills] = useState<SkillMeta[]>([])
+  const [skills, setSkills] = useState<SkillInfo[]>([])
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -47,8 +53,16 @@ export function SkillsPanel(): React.JSX.Element {
         <ul className="skill-list">
           {skills.map((skill) => (
             <li key={skill.name} className="skill-item">
-              <div className="skill-name">{skill.name}</div>
+              <div className="skill-name">
+                {skill.name}
+                {skill.stale ? <span className="skill-stale">30 天未用</span> : null}
+              </div>
               <div className="skill-desc">{skill.description || '（无描述）'}</div>
+              <div className="skill-usage">
+                {skill.usage
+                  ? `已用 ${skill.usage.count} 次 · 最近 ${formatLastUsed(skill.usage.lastUsed)}`
+                  : '未使用'}
+              </div>
             </li>
           ))}
         </ul>

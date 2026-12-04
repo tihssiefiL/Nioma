@@ -460,16 +460,35 @@ button.danger:hover {
 }
 
 .skill-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin-bottom: 4px;
   color: #e6e8eb;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 13px;
 }
 
+.skill-stale {
+  padding: 1px 7px;
+  border: 1px solid #5a4a2a;
+  border-radius: 999px;
+  background: #2a2416;
+  color: #d8b46a;
+  font-family: inherit;
+  font-size: 10px;
+}
+
 .skill-desc {
   color: #8b94a1;
   font-size: 12px;
   line-height: 1.5;
+}
+
+.skill-usage {
+  margin-top: 6px;
+  color: #6f7885;
+  font-size: 11px;
 }
 
 @media (max-width: 860px) {

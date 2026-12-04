@@ -12,7 +12,7 @@ export { CHANNEL_IPC } from './channel'
 export { MEMORY_IPC } from './memory'
 export type { MemoryInput, MemoryItem, MemorySource } from './memory'
 export { SKILL_IPC } from './skill'
-export type { Skill, SkillMeta } from './skill'
+export type { Skill, SkillInfo, SkillMeta, SkillUsageInfo } from './skill'
 export type {
   ChannelInput,
   ChannelIpcChannel,

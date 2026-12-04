@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { parseSkillMarkdown, SkillStore } from './skill-store'
+import { parseSkillMarkdown, SKILL_STALE_MS, SkillStore, summarizeSkills } from './skill-store'
 
 let tempDir: string | null = null
 
@@ -93,5 +93,46 @@ describe('SkillStore', () => {
     const store = new SkillStore(join(tmpdir(), 'nioma-does-not-exist-xyz'), join(tmpdir(), 'u.jsonl'))
     expect(store.list()).toEqual([])
     expect(store.usageStats().size).toBe(0)
+  })
+
+  it('listInfo merges catalog with usage stats', () => {
+    const root = makeSkillsDir()
+    writeSkill(root, 'demo', 'd', 'body')
+    writeSkill(root, 'fresh', 'f', 'body')
+    const store = new SkillStore(root, join(root, 'usage.jsonl'))
+    store.recordUsage('demo')
+
+    const info = store.listInfo()
+    expect(info.map((s) => s.name)).toEqual(['demo', 'fresh'])
+    expect(info[0]?.usage?.count).toBe(1)
+    expect(info[0]?.stale).toBe(false)
+    expect(info[1]?.usage).toBeNull()
+    expect(info[1]?.stale).toBe(false)
+  })
+})
+
+describe('summarizeSkills', () => {
+  const meta = { name: 'demo', description: 'd', location: '/x/SKILL.md' }
+  const now = 1_800_000_000_000
+
+  it('never-used skills are not stale', () => {
+    const [info] = summarizeSkills([meta], new Map(), now)
+    expect(info?.usage).toBeNull()
+    expect(info?.stale).toBe(false)
+  })
+
+  it('recently used skills are not stale', () => {
+    const stats = new Map([['demo', { count: 3, lastUsed: now - 1000 }]])
+    const [info] = summarizeSkills([meta], stats, now)
+    expect(info?.usage).toEqual({ count: 3, lastUsed: now - 1000 })
+    expect(info?.stale).toBe(false)
+  })
+
+  it('marks stale only after the 30-day threshold', () => {
+    const atBoundary = new Map([['demo', { count: 1, lastUsed: now - SKILL_STALE_MS }]])
+    expect(summarizeSkills([meta], atBoundary, now)[0]?.stale).toBe(false)
+
+    const beyond = new Map([['demo', { count: 1, lastUsed: now - SKILL_STALE_MS - 1 }]])
+    expect(summarizeSkills([meta], beyond, now)[0]?.stale).toBe(true)
   })
 })

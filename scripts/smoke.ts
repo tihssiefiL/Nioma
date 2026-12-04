@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { _electron as electron } from 'playwright'
@@ -11,6 +11,14 @@ for (const [key, value] of Object.entries(process.env)) {
   if (value !== undefined) env[key] = value
 }
 env.NIOMA_HOME = home
+
+// Seed one skill so discovery and the SkillInfo contract are exercised.
+const skillDir = join(home, 'skills', 'smoke-skill')
+mkdirSync(skillDir, { recursive: true })
+writeFileSync(
+  join(skillDir, 'SKILL.md'),
+  '---\nname: smoke-skill\ndescription: smoke test skill\n---\n\n# Steps\n1. say hi\n',
+)
 
 const app = await electron.launch({ args: [entry], env })
 
@@ -44,12 +52,19 @@ try {
   await page.evaluate(`window.nioma.memory.remove(${JSON.stringify(added.id)})`)
   const afterRemove = (await page.evaluate('window.nioma.memory.list()')) as Array<{ id: string }>
 
-  // Skills catalog IPC (empty in a fresh home, must resolve to an array).
-  const skills = (await page.evaluate('window.nioma.skills.list()')) as unknown[]
+  // Skills catalog IPC: seeded skill must be discovered with usage stats shape.
+  const skills = (await page.evaluate('window.nioma.skills.list()')) as Array<{
+    name: string
+    usage: unknown
+    stale: boolean
+  }>
 
   // The settings page must render the new panels.
   const memoryHeading = await page.getByRole('heading', { name: '长期记忆' }).count()
   const skillsHeading = await page.getByRole('heading', { name: '技能' }).count()
+  await page.getByText('smoke-skill').waitFor()
+  const skillItem = await page.getByText('smoke-skill').count()
+  const skillUnused = await page.getByText('未使用').count()
 
   console.log(
     JSON.stringify({
@@ -68,6 +83,8 @@ try {
       skills: skills.length,
       memoryHeading,
       skillsHeading,
+      skillItem,
+      skillUnused,
     }),
   )
 
@@ -80,7 +97,14 @@ try {
   if (updated.version !== 2 || updated.text !== '冒烟记忆改') throw new Error('memory update failed')
   if (afterRemove.length !== 0) throw new Error('memory remove failed')
   if (!Array.isArray(skills)) throw new Error('skills list did not resolve to an array')
+  if (skills.length !== 1 || skills[0]?.name !== 'smoke-skill') {
+    throw new Error('seeded skill was not discovered')
+  }
+  if (skills[0]?.usage !== null || skills[0]?.stale !== false) {
+    throw new Error('never-used skill must have usage=null and stale=false')
+  }
   if (memoryHeading < 1 || skillsHeading < 1) throw new Error('settings panels not rendered')
+  if (skillItem < 1 || skillUnused < 1) throw new Error('skill usage not rendered in panel')
 
   console.log('smoke: ok')
 } finally {

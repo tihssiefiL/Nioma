@@ -1,11 +1,34 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { Skill, SkillMeta } from '@nioma/protocol'
+import type { Skill, SkillInfo, SkillMeta } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 
 export interface SkillUsage {
   count: number
   lastUsed: number
+}
+
+/** A skill counts as stale after 30 days without use. */
+export const SKILL_STALE_MS = 30 * 24 * 60 * 60 * 1000
+
+/**
+ * Pure merge of catalog entries and usage stats. Never-used skills get
+ * `usage: null` and are not stale; previously used skills become stale once
+ * their last use is older than SKILL_STALE_MS.
+ */
+export function summarizeSkills(
+  metas: SkillMeta[],
+  stats: Map<string, SkillUsage>,
+  now: number = Date.now(),
+): SkillInfo[] {
+  return metas.map((meta) => {
+    const usage = stats.get(meta.name) ?? null
+    return {
+      ...meta,
+      usage,
+      stale: usage !== null && now - usage.lastUsed > SKILL_STALE_MS,
+    }
+  })
 }
 
 interface UsageEvent {
@@ -74,6 +97,11 @@ export class SkillStore {
     }
 
     return metas.sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  /** Catalog plus usage stats, for the settings UI. */
+  listInfo(now: number = Date.now()): SkillInfo[] {
+    return summarizeSkills(this.list(), this.usageStats(), now)
   }
 
   load(name: string): Skill | null {

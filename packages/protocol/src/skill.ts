@@ -11,6 +11,21 @@ export interface Skill extends SkillMeta {
   body: string
 }
 
+/** Aggregated usage for one skill. */
+export interface SkillUsageInfo {
+  count: number
+  /** Epoch ms of the most recent use. */
+  lastUsed: number
+}
+
+/** Catalog entry enriched with usage stats for the settings UI. */
+export interface SkillInfo extends SkillMeta {
+  /** null when the skill has never been used. */
+  usage: SkillUsageInfo | null
+  /** Used before, but not within the last 30 days. Never-used skills are not stale. */
+  stale: boolean
+}
+
 export const SKILL_IPC = {
   LIST: 'skill:list',
 } as const

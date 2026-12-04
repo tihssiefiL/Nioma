@@ -20,7 +20,7 @@ import type {
   ProjectInfo,
   RevertResult,
   RuntimeEvent,
-  SkillMeta,
+  SkillInfo,
   TurnRecord,
 } from '@nioma/protocol'
 
@@ -64,7 +64,7 @@ const api = {
     remove: (id: string): Promise<void> => ipcRenderer.invoke(MEMORY_IPC.REMOVE, id),
   },
   skills: {
-    list: (): Promise<SkillMeta[]> => ipcRenderer.invoke(SKILL_IPC.LIST),
+    list: (): Promise<SkillInfo[]> => ipcRenderer.invoke(SKILL_IPC.LIST),
   },
 }
 
