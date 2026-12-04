@@ -1,9 +1,14 @@
+/** Where a skill was discovered: global config dir or a project's .nioma/skills. */
+export type SkillOrigin = 'global' | 'project'
+
 /** Catalog entry for a discoverable skill (frontmatter only). */
 export interface SkillMeta {
   name: string
   description: string
   /** Absolute path to the SKILL.md file. */
   location: string
+  /** Discovery origin; absent means global (legacy entries). */
+  origin?: SkillOrigin
 }
 
 /** A skill with its full markdown body, loaded on demand. */

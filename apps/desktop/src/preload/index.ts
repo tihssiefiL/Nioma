@@ -21,6 +21,7 @@ import type {
   RevertResult,
   RuntimeEvent,
   SessionInfo,
+  ShortcutState,
   SkillInfo,
   TurnRecord,
 } from '@nioma/protocol'
@@ -28,6 +29,7 @@ import type {
 const api = {
   ping: (): Promise<string> => ipcRenderer.invoke(IPC.PING),
   runtimeState: (): Promise<{ status: string; pid: number }> => ipcRenderer.invoke(IPC.RUNTIME_STATE),
+  shortcutState: (): Promise<ShortcutState> => ipcRenderer.invoke(IPC.SHORTCUT_STATE),
   agent: {
     send: (input: string, sessionId: string): Promise<{ runId: string }> =>
       ipcRenderer.invoke(AGENT_IPC.SEND, input, sessionId),

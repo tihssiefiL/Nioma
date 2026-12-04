@@ -1,60 +1,9 @@
 import { useEffect, useState } from 'react'
-import type {
-  ChannelPublic,
-  ChannelTestResult,
-  ProviderType,
-} from '@nioma/protocol'
+import type { ChannelPublic, ChannelTestResult } from '@nioma/protocol'
+import { createEmptyForm, type ChannelFormState } from '../lib/channel-presets'
+import { ChannelForm } from './ChannelForm'
 import { MemoryPanel } from './MemoryPanel'
 import { SkillsPanel } from './SkillsPanel'
-
-const PRESETS: Record<ProviderType, { label: string; baseUrl: string; modelId: string }> = {
-  deepseek: {
-    label: 'DeepSeek',
-    baseUrl: 'https://api.deepseek.com/v1',
-    modelId: 'deepseek-chat',
-  },
-  openai: {
-    label: 'OpenAI',
-    baseUrl: 'https://api.openai.com/v1',
-    modelId: 'gpt-4.1',
-  },
-  anthropic: {
-    label: 'Anthropic',
-    baseUrl: 'https://api.anthropic.com',
-    modelId: 'claude-sonnet-4-5',
-  },
-  custom: {
-    label: '自定义',
-    baseUrl: '',
-    modelId: '',
-  },
-}
-
-const PROVIDER_OPTIONS: Array<{ value: ProviderType; label: string }> = [
-  { value: 'deepseek', label: 'DeepSeek' },
-  { value: 'openai', label: 'OpenAI' },
-  { value: 'anthropic', label: 'Anthropic' },
-  { value: 'custom', label: '自定义（OpenAI 兼容）' },
-]
-
-interface FormState {
-  id?: string
-  provider: ProviderType
-  label: string
-  baseUrl: string
-  modelId: string
-  apiKey: string
-}
-
-function createEmptyForm(): FormState {
-  return {
-    provider: 'deepseek',
-    label: PRESETS.deepseek.label,
-    baseUrl: PRESETS.deepseek.baseUrl,
-    modelId: PRESETS.deepseek.modelId,
-    apiKey: '',
-  }
-}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '操作失败'
@@ -62,9 +11,8 @@ function errorMessage(error: unknown): string {
 
 export function SettingsView(): React.JSX.Element {
   const [channels, setChannels] = useState<ChannelPublic[]>([])
-  const [form, setForm] = useState<FormState | null>(null)
+  const [form, setForm] = useState<ChannelFormState | null>(null)
   const [error, setError] = useState('')
-  const [saving, setSaving] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
   const [testResults, setTestResults] = useState<Record<string, ChannelTestResult>>({})
 
@@ -95,44 +43,6 @@ export function SettingsView(): React.JSX.Element {
       modelId: channel.modelId,
       apiKey: '',
     })
-  }
-
-  function changeProvider(provider: ProviderType): void {
-    if (!form) return
-
-    const preset = PRESETS[provider]
-    const isNew = !form.id
-    setForm({
-      ...form,
-      provider,
-      label: isNew ? preset.label : form.label,
-      baseUrl: isNew ? preset.baseUrl : form.baseUrl,
-      modelId: isNew ? preset.modelId : form.modelId,
-    })
-  }
-
-  async function save(): Promise<void> {
-    if (!form) return
-
-    setSaving(true)
-    setError('')
-
-    try {
-      await window.nioma.channels.save({
-        id: form.id,
-        provider: form.provider,
-        label: form.label,
-        baseUrl: form.baseUrl,
-        modelId: form.modelId,
-        apiKey: form.apiKey.trim() || undefined,
-      })
-      setForm(null)
-      await refresh()
-    } catch (cause) {
-      setError(errorMessage(cause))
-    } finally {
-      setSaving(false)
-    }
   }
 
   async function remove(id: string): Promise<void> {
@@ -228,81 +138,16 @@ export function SettingsView(): React.JSX.Element {
       )}
 
       {form ? (
-        <form
-          className="channel-form"
-          onSubmit={(event) => {
-            event.preventDefault()
-            void save()
+        <ChannelForm
+          key={form.id ?? 'create'}
+          initial={form}
+          title={form.id ? '编辑渠道' : '添加渠道'}
+          onSaved={() => {
+            setForm(null)
+            void refresh()
           }}
-        >
-          <h2>{form.id ? '编辑渠道' : '添加渠道'}</h2>
-
-          <label>
-            <span>Provider</span>
-            <select
-              aria-label="Provider"
-              value={form.provider}
-              onChange={(event) => changeProvider(event.target.value as ProviderType)}
-            >
-              {PROVIDER_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label>
-            <span>显示名称</span>
-            <input
-              aria-label="显示名称"
-              value={form.label}
-              onChange={(event) => setForm({ ...form, label: event.target.value })}
-              placeholder="例如：DeepSeek 主力"
-            />
-          </label>
-
-          <label>
-            <span>Base URL</span>
-            <input
-              aria-label="Base URL"
-              value={form.baseUrl}
-              onChange={(event) => setForm({ ...form, baseUrl: event.target.value })}
-              placeholder="https://api.deepseek.com/v1"
-            />
-          </label>
-
-          <label>
-            <span>模型 ID</span>
-            <input
-              aria-label="模型 ID"
-              value={form.modelId}
-              onChange={(event) => setForm({ ...form, modelId: event.target.value })}
-              placeholder="deepseek-chat"
-            />
-          </label>
-
-          <label>
-            <span>API Key</span>
-            <input
-              aria-label="API Key"
-              type="password"
-              autoComplete="off"
-              value={form.apiKey}
-              onChange={(event) => setForm({ ...form, apiKey: event.target.value })}
-              placeholder={form.id ? '留空则不修改已保存的 Key' : '粘贴 API Key'}
-            />
-          </label>
-
-          <div className="form-actions">
-            <button type="button" onClick={() => setForm(null)}>
-              取消
-            </button>
-            <button type="submit" className="primary" disabled={saving}>
-              {saving ? '保存中…' : '保存'}
-            </button>
-          </div>
-        </form>
+          onCancel={() => setForm(null)}
+        />
       ) : null}
 
       <MemoryPanel />

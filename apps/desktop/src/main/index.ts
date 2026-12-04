@@ -1,8 +1,8 @@
 import './bootstrap'
 import { join } from 'node:path'
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, globalShortcut, ipcMain, shell } from 'electron'
 import { IPC } from '@nioma/protocol'
-import type { RuntimeEvent } from '@nioma/protocol'
+import type { RuntimeEvent, ShortcutState } from '@nioma/protocol'
 import { registerAgentIpc } from './ipc/agent'
 import { registerProjectIpc } from './ipc/projects'
 import { registerChannelIpc } from './ipc/channels'
@@ -23,6 +23,21 @@ import { cleanSpillDirs } from './services/tool-governance'
 import { getConfigDir } from './config-paths'
 
 const runtime = new AgentRuntimeClient()
+
+/** System-wide summon hotkey: works even when Nioma is hidden or unfocused. */
+const SUMMON_ACCELERATOR = 'Alt+Space'
+let mainWindow: BrowserWindow | null = null
+let summonRegistered = false
+
+function summonWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = createWindow()
+    return
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
 
 function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
@@ -66,6 +81,10 @@ function createWindow(): BrowserWindow {
     void win.loadFile(join(__dirname, '../renderer/index.html'))
   }
 
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null
+  })
+
   return win
 }
 
@@ -82,6 +101,10 @@ app.whenReady().then(() => {
 
   ipcMain.handle(IPC.PING, () => 'pong')
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
+  ipcMain.handle(
+    IPC.SHORTCUT_STATE,
+    (): ShortcutState => ({ accelerator: SUMMON_ACCELERATOR, registered: summonRegistered }),
+  )
   registerChannelIpc(channelService)
   const agentEvents: RuntimeEvent[] = []
   const runSessions = new Map<string, string>()
@@ -124,17 +147,25 @@ app.whenReady().then(() => {
   registerSessionIpc(sessionLog, projectStore, channelService)
   registerFileIpc(projectStore, fileService)
   registerMemoryIpc(memoryStore)
-  registerSkillIpc(skillStore)
+  registerSkillIpc(skillStore, projectStore)
 
-  createWindow()
+  mainWindow = createWindow()
+  summonRegistered = globalShortcut.register(SUMMON_ACCELERATOR, summonWindow)
+  if (!summonRegistered) {
+    console.warn(`[Shortcut] failed to register ${SUMMON_ACCELERATOR} (already taken?)`)
+  }
 
   runtime.start().catch((error: unknown) => {
     console.error('[AgentRuntime] failed to start', error)
   })
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow()
   })
+})
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll()
 })
 
 app.on('before-quit', () => {

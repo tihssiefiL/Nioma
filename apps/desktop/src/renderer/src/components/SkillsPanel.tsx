@@ -33,7 +33,8 @@ export function SkillsPanel(): React.JSX.Element {
         <div>
           <h2>技能</h2>
           <p className="muted">
-            把技能放到 <code>~/.nioma/skills/名称/SKILL.md</code>（frontmatter 含 name、description）。
+            全局技能放 <code>~/.nioma/skills/名称/SKILL.md</code>，项目技能放
+            <code>项目根/.nioma/skills/名称/SKILL.md</code>（frontmatter 含 name、description，同名时项目优先）。
             目录会注入上下文，Agent 需要时调用 skill 工具按需加载正文，并记录使用率。
           </p>
         </div>
@@ -47,7 +48,7 @@ export function SkillsPanel(): React.JSX.Element {
       {skills.length === 0 ? (
         <div className="empty">
           <p>还没有发现技能。</p>
-          <p className="muted">在 ~/.nioma/skills 下创建技能目录后点刷新。</p>
+          <p className="muted">在 ~/.nioma/skills 或项目根/.nioma/skills 下创建技能目录后点刷新。</p>
         </div>
       ) : (
         <ul className="skill-list">
@@ -55,6 +56,7 @@ export function SkillsPanel(): React.JSX.Element {
             <li key={skill.name} className="skill-item">
               <div className="skill-name">
                 {skill.name}
+                {skill.origin === 'project' ? <span className="skill-origin">项目</span> : null}
                 {skill.stale ? <span className="skill-stale">30 天未用</span> : null}
               </div>
               <div className="skill-desc">{skill.description || '（无描述）'}</div>

@@ -30,13 +30,36 @@ try {
   const pong = await page.evaluate('window.nioma.ping()')
   const runtime = (await page.evaluate('window.nioma.runtimeState()')) as { status?: string }
 
-  await page.getByRole('button', { name: '设置' }).click()
-  await page.getByRole('heading', { name: '模型配置' }).waitFor()
-  await page.getByRole('button', { name: '添加渠道' }).click()
+  // --- First-run onboarding: no channels seeded, wizard must appear ---------
+  await page.getByRole('heading', { name: '欢迎使用 Nioma' }).waitFor({ timeout: 15_000 })
+  await page.getByText('第 1 / 3 步').waitFor()
+
+  // Step 1: configure the channel through the shared form.
   await page.getByLabel('显示名称').fill('Smoke Channel')
   await page.getByLabel('Base URL').fill('https://api.deepseek.com/v1')
   await page.getByLabel('模型 ID').fill('deepseek-chat')
   await page.getByRole('button', { name: '保存' }).click()
+
+  // Step 2: project import uses a native dialog (not drivable here) -> skip.
+  await page.getByText('第 2 / 3 步').waitFor({ timeout: 15_000 })
+  await page.getByRole('button', { name: '跳过' }).click()
+
+  // Step 3: finish; the chat workspace must replace the wizard.
+  await page.getByText('第 3 / 3 步').waitFor({ timeout: 15_000 })
+  await page.getByRole('button', { name: '开始对话' }).click()
+  await page.getByText('文件与命令工具已启用').waitFor({ timeout: 15_000 })
+  const onboardingGone = (await page.getByRole('heading', { name: '欢迎使用 Nioma' }).count()) === 0
+
+  // System-wide summon hotkey must be registered and hinted in the sidebar.
+  const shortcut = (await page.evaluate('window.nioma.shortcutState()')) as {
+    accelerator: string
+    registered: boolean
+  }
+  await page.getByText('全局唤起: ⌥Space').waitFor({ timeout: 10_000 })
+
+  // The settings page must show the channel created during onboarding.
+  await page.getByRole('button', { name: '设置' }).click()
+  await page.getByRole('heading', { name: '模型配置' }).waitFor()
   await page.getByText('Smoke Channel').waitFor()
 
   const missingKey = await page.getByText('未配置 Key').count()
@@ -73,6 +96,8 @@ try {
       runtime: runtime.status,
       channel: 'Smoke Channel',
       missingKey,
+      onboarding: { steps: 3, finished: onboardingGone },
+      shortcut,
       memory: {
         addedVersion: added.version,
         confidence: added.confidence,
@@ -91,6 +116,10 @@ try {
   if (title !== 'Nioma') throw new Error(`unexpected title: ${title}`)
   if (pong !== 'pong') throw new Error(`unexpected ping result: ${String(pong)}`)
   if (runtime.status !== 'idle') throw new Error(`unexpected runtime state: ${String(runtime.status)}`)
+  if (!onboardingGone) throw new Error('onboarding wizard did not finish')
+  if (!shortcut.registered || shortcut.accelerator !== 'Alt+Space') {
+    throw new Error(`summon hotkey not registered: ${JSON.stringify(shortcut)}`)
+  }
   if (missingKey < 1) throw new Error('channel was saved without key state')
   if (added.version !== 1 || added.confidence !== 1) throw new Error('memory add defaults wrong')
   if (listed.length !== 1) throw new Error('memory list did not return the added item')

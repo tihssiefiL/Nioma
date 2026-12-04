@@ -120,7 +120,7 @@ async function runAgent(
     )
     const typebox = await import('typebox')
     const collector = new ChangeCollector(join(getConfigDir(), 'backups', runId))
-    const skillStore = new SkillStore()
+    const skillStore = new SkillStore().withProjects(options.grants.map((grant) => grant.root))
     const steps = new Map<string, ToolStep>()
 
     // Context governance: oversized outputs spill to disk (readable via a

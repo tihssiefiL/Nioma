@@ -8,6 +8,7 @@ import { projectGrants, deriveSessionTitle, ProjectSessionStore } from '../servi
 import type { ChannelService } from '../services/channel-service'
 import type { SessionLog } from '../services/session-log'
 import type { MemoryStore } from '../services/memory-store'
+import { inferMemories } from '../services/memory-infer'
 import type { SkillStore } from '../services/skill-store'
 
 /** Read NIOMA.md from each project root and concatenate with a header. */
@@ -57,10 +58,18 @@ export function registerAgentIpc(
       throw new Error('请先在设置里导入一个项目目录，Agent 才能访问文件')
     }
 
+    // Conservative auto-inference: explicit remember/preference statements
+    // become low-confidence inferred entries before the run starts, so the
+    // current turn already sees them in context.
+    const existingMemory = memoryStore.list()
+    for (const text of inferMemories(input, existingMemory.map((item) => item.text))) {
+      memoryStore.add({ text, source: 'inferred' })
+    }
+
     const context: AgentContext = {
       projectInstructions: readProjectInstructions(projects.map((project) => project.root)),
       memory: memoryStore.list(),
-      skills: skillStore.list(),
+      skills: skillStore.withProjects(projects.map((project) => project.root)).list(),
     }
 
     const result = await runtime.startRun({

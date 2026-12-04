@@ -152,6 +152,40 @@ select {
   font-size: 13px;
 }
 
+.onboarding {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 48px 32px 60px;
+}
+
+.onboarding-header {
+  margin-bottom: 20px;
+}
+
+.onboarding-header h1 {
+  margin: 0 0 6px;
+  font-size: 26px;
+  letter-spacing: -0.01em;
+}
+
+.onboarding-header p {
+  margin: 0;
+  font-size: 13px;
+}
+
+.onboarding-step > p {
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.onboarding-step .channel-form {
+  margin-top: 16px;
+}
+
+.onboarding-step .form-actions {
+  margin-top: 16px;
+}
+
 button {
   padding: 8px 12px;
   border: 1px solid #2c333f;
@@ -475,6 +509,16 @@ button.danger:hover {
   border-radius: 999px;
   background: #2a2416;
   color: #d8b46a;
+  font-family: inherit;
+  font-size: 10px;
+}
+
+.skill-origin {
+  padding: 1px 7px;
+  border: 1px solid #2a4a5a;
+  border-radius: 999px;
+  background: #16242a;
+  color: #6ab4d8;
   font-family: inherit;
   font-size: 10px;
 }

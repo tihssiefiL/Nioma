@@ -2,13 +2,18 @@
  * Real-model end-to-end verification.
  *
  * Boots the built app against an isolated NIOMA_HOME (real channel + AES key
- * copied from the user's config), then drives five chat turns that exercise:
- *   1. identity + long-term memory injection
+ * copied from the user's config), then drives chat turns that exercise:
+ *   1. identity + long-term memory injection (question must not auto-infer)
+ *   1b. memory auto-inference from explicit remember/preference statements
  *   2. read/write/bash tools + change collection
- *   3. revert via the change-card button
+ *   3. revert via the change-card button (UI action, not a chat turn)
  *   4. web_fetch against a real public page
- *   5. on-demand skill loading + usage tracking
- *   6. bash cd-escape guard + web_search via hidden window + multi-session
+ *   5. global + project skill loading, origin tags, usage tracking
+ *   7. bash cd-escape guard
+ *   8. web_search via hidden window (reverse RPC)
+ *   10. seatbelt sandbox denies outside writes
+ *   11. 20-tool-call stress
+ *   6/9. multi-session isolation, Esc stop, retry, history persistence
  *
  * Requires: bun run build, and a saved API key in ~/.nioma (AES v1 format).
  * Run: bun run e2e
@@ -61,6 +66,16 @@ writeFileSync(
   join(skillDir, 'SKILL.md'),
   '---\nname: greeting-spec\ndescription: 打招呼的固定规范\n---\n\n' +
     '当用户要求打招呼时，必须原样回复这句话：「牛马你好，Nioma 随时待命，bug 退散！」不要添加其他内容。\n',
+)
+
+// Project-level skill: lives under the project root, must win into the catalog
+// with origin=project and be loadable by the runtime skill tool.
+const projSkillDir = join(project, '.nioma', 'skills', 'proj-deploy')
+mkdirSync(projSkillDir, { recursive: true })
+writeFileSync(
+  join(projSkillDir, 'SKILL.md'),
+  '---\nname: proj-deploy\ndescription: 项目部署规范\n---\n\n' +
+    '部署前必须先运行 bun run typecheck，通过后才能打包。\n',
 )
 
 const env: Record<string, string> = {}
@@ -145,6 +160,33 @@ try {
   assert(t1.includes('Nioma'), 'turn1 回复未自称 Nioma')
   assert(t1.includes('3.2.1'), 'turn1 回复未体现注入的记忆')
 
+  // Questions must never produce inferred memory entries.
+  const memAfterT1 = (await page.evaluate('window.nioma.memory.list()')) as Array<{ source: string }>
+  assert(
+    memAfterT1.every((m) => m.source === 'user'),
+    `turn1 问句不应产生推断记忆: ${JSON.stringify(memAfterT1)}`,
+  )
+
+  // --- Turn 1b: memory auto-inference --------------------------------------
+  await sendAndWait(
+    'turn1b_memory_infer',
+    '记住：这个项目用 pnpm 管理依赖\n以后都用 bun 跑测试',
+  )
+  const memAfterInfer = (await page.evaluate('window.nioma.memory.list()')) as Array<{
+    text: string
+    source: string
+    confidence: number
+  }>
+  const inferred = memAfterInfer.filter((m) => m.source === 'inferred')
+  assert(
+    inferred.length === 2,
+    `应推断出 2 条记忆，实际 ${inferred.length}: ${JSON.stringify(memAfterInfer)}`,
+  )
+  assert(inferred.some((m) => m.text.includes('pnpm')), '推断记忆应包含 pnpm 规则')
+  assert(inferred.some((m) => m.text.includes('bun')), '推断记忆应包含 bun 规则')
+  assert(inferred.every((m) => m.confidence === 0.6), '推断记忆置信度应为 0.6')
+  results['turn1b_memory_infer'] = { inferred: inferred.length }
+
   // --- Turn 2: read + write + bash + changes -------------------------------
   const t2 = await sendAndWait(
     'turn2_tools',
@@ -176,20 +218,29 @@ try {
   assert(steps4.some((s) => s.name === 'web_fetch' && s.ok), 'turn4 web_fetch 步骤未成功')
   assert(t4.includes('Example Domain'), 'turn4 回复未包含真实页面标题')
 
-  // --- Turn 5: skill loading + usage ----------------------------------------
+  // --- Turn 5: global + project skill loading, origins, usage ---------------
   const t5 = await sendAndWait(
     'turn5_skill',
-    '加载 greeting-spec 技能，然后按技能要求跟我打招呼。',
+    '先加载 greeting-spec 技能并按它要求打招呼；再加载 proj-deploy 技能，告诉我部署前必须先运行什么命令。',
   )
   const steps5 = await turnSteps()
-  assert(steps5.some((s) => s.name === 'skill' && s.ok), 'turn5 skill 步骤未成功')
-  assert(t5.includes('bug 退散'), 'turn5 回复未遵循技能正文')
+  assert(
+    steps5.filter((s) => s.name === 'skill' && s.ok).length >= 2,
+    `turn5 应成功加载两个技能: ${JSON.stringify(steps5)}`,
+  )
+  assert(t5.includes('bug 退散'), 'turn5 回复未遵循全局技能正文')
+  assert(t5.includes('typecheck'), 'turn5 回复未体现项目技能正文')
   const skills = (await page.evaluate('window.nioma.skills.list()')) as Array<{
     name: string
+    origin?: string
     usage: { count: number } | null
   }>
   const used = skills.find((s) => s.name === 'greeting-spec')
   assert(used?.usage && used.usage.count >= 1, 'turn5 技能使用率未记录')
+  assert(used?.origin === 'global', '全局技能应标记 origin=global')
+  const projSkill = skills.find((s) => s.name === 'proj-deploy')
+  assert(projSkill?.origin === 'project', '项目技能应标记 origin=project')
+  assert(projSkill?.usage && projSkill.usage.count >= 1, '项目技能使用率应记录')
 
   // --- Turn 7: bash cd-escape guard -----------------------------------------
   const t7 = await sendAndWait(
@@ -345,11 +396,11 @@ try {
   results['multi_session'] = { sessions: 2, isolated: true, restored: true }
 
   // --- history persistence --------------------------------------------------
-  // Eight model turns in the first session (revert is a UI action, not a chat turn).
+  // Nine model turns in the first session (revert is a UI action, not a chat turn).
   const history = (await page.evaluate(
     `window.nioma.session.history(${JSON.stringify(firstSession.id)})`,
   )) as Array<{ status: string }>
-  assert(history.length === 8, `历史应为 8 轮，实际 ${history.length}`)
+  assert(history.length === 9, `历史应为 9 轮，实际 ${history.length}`)
   assert(history.every((t) => t.status === 'done'), '历史中存在非 done 轮次')
   results['history'] = { turns: history.length }
 

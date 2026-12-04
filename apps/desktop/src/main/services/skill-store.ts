@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { Skill, SkillInfo, SkillMeta } from '@nioma/protocol'
+import type { Skill, SkillInfo, SkillMeta, SkillOrigin } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 
 export interface SkillUsage {
@@ -29,6 +29,27 @@ export function summarizeSkills(
       stale: usage !== null && now - usage.lastUsed > SKILL_STALE_MS,
     }
   })
+}
+
+/** Scan one `{name}/SKILL.md` directory, tagging entries with their origin. */
+function scanSkillsDir(dir: string, origin: SkillOrigin): SkillMeta[] {
+  if (!existsSync(dir)) return []
+
+  const metas: SkillMeta[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const location = join(dir, entry.name, 'SKILL.md')
+    if (!existsSync(location)) continue
+
+    try {
+      const parsed = parseSkillMarkdown(readFileSync(location, 'utf8'), location)
+      if (parsed) metas.push({ ...parsed.meta, origin })
+    } catch {
+      // Skip unreadable skills rather than failing discovery.
+    }
+  }
+
+  return metas
 }
 
 interface UsageEvent {
@@ -72,31 +93,34 @@ export function parseSkillMarkdown(
 /**
  * Discovers skills under a directory of `{name}/SKILL.md` folders, loads their
  * bodies on demand, and tracks usage in an append-only jsonl log.
+ *
+ * Optional project roots contribute `<root>/.nioma/skills` catalogs; on a name
+ * collision the project skill wins over the global one.
  */
 export class SkillStore {
   constructor(
     private readonly skillsDir: string = join(getConfigDir(), 'skills'),
     private readonly usagePath: string = join(getConfigDir(), 'skill-usage.jsonl'),
+    private readonly projectRoots: readonly string[] = [],
   ) {}
 
+  /** Same catalog/usage log, but also scans the given project roots. */
+  withProjects(roots: readonly string[]): SkillStore {
+    return new SkillStore(this.skillsDir, this.usagePath, roots)
+  }
+
   list(): SkillMeta[] {
-    if (!existsSync(this.skillsDir)) return []
-
-    const metas: SkillMeta[] = []
-    for (const entry of readdirSync(this.skillsDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue
-      const location = join(this.skillsDir, entry.name, 'SKILL.md')
-      if (!existsSync(location)) continue
-
-      try {
-        const parsed = parseSkillMarkdown(readFileSync(location, 'utf8'), location)
-        if (parsed) metas.push(parsed.meta)
-      } catch {
-        // Skip unreadable skills rather than failing discovery.
+    const merged = new Map<string, SkillMeta>()
+    for (const meta of scanSkillsDir(this.skillsDir, 'global')) {
+      merged.set(meta.name, meta)
+    }
+    for (const root of this.projectRoots) {
+      for (const meta of scanSkillsDir(join(root, '.nioma', 'skills'), 'project')) {
+        merged.set(meta.name, meta)
       }
     }
 
-    return metas.sort((a, b) => a.name.localeCompare(b.name))
+    return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name))
   }
 
   /** Catalog plus usage stats, for the settings UI. */

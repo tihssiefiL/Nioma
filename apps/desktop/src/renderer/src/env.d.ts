@@ -10,6 +10,7 @@ import type {
   RevertResult,
   RuntimeEvent,
   SessionInfo,
+  ShortcutState,
   SkillInfo,
   TurnRecord,
 } from '@nioma/protocol'
@@ -21,6 +22,7 @@ declare global {
     nioma: {
       ping(): Promise<string>
       runtimeState(): Promise<{ status: string; pid: number }>
+      shortcutState(): Promise<ShortcutState>
       agent: {
         send(input: string, sessionId: string): Promise<{ runId: string }>
         stop(): Promise<void>

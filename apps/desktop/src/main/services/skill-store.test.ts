@@ -109,6 +109,46 @@ describe('SkillStore', () => {
     expect(info[1]?.usage).toBeNull()
     expect(info[1]?.stale).toBe(false)
   })
+
+  it('withProjects discovers project skills and tags origins', () => {
+    const root = makeSkillsDir()
+    writeSkill(root, 'global-only', 'g', 'global body')
+    const projectRoot = join(root, 'proj')
+    writeSkill(join(projectRoot, '.nioma', 'skills'), 'proj-only', 'p', 'project body')
+
+    const store = new SkillStore(root, join(root, 'usage.jsonl')).withProjects([projectRoot])
+    const list = store.list()
+    expect(list.map((s) => s.name)).toEqual(['global-only', 'proj-only'])
+    expect(list.find((s) => s.name === 'global-only')?.origin).toBe('global')
+    expect(list.find((s) => s.name === 'proj-only')?.origin).toBe('project')
+    expect(store.load('proj-only')?.body).toBe('project body\n')
+  })
+
+  it('project skill wins on name collision', () => {
+    const root = makeSkillsDir()
+    writeSkill(root, 'shared', 'global desc', 'global body')
+    const projectRoot = join(root, 'proj')
+    writeSkill(join(projectRoot, '.nioma', 'skills'), 'shared', 'project desc', 'project body')
+
+    const store = new SkillStore(root, join(root, 'usage.jsonl')).withProjects([projectRoot])
+    const list = store.list()
+    expect(list).toHaveLength(1)
+    expect(list[0]?.origin).toBe('project')
+    expect(list[0]?.description).toBe('project desc')
+    expect(store.load('shared')?.body).toBe('project body\n')
+  })
+
+  it('withProjects shares the usage log and tolerates missing roots', () => {
+    const root = makeSkillsDir()
+    writeSkill(root, 'demo', 'd', 'body')
+    const usagePath = join(root, 'usage.jsonl')
+    const base = new SkillStore(root, usagePath)
+    const merged = base.withProjects([join(root, 'does-not-exist')])
+
+    merged.recordUsage('demo')
+    expect(base.usageStats().get('demo')?.count).toBe(1)
+    expect(merged.list().map((s) => s.name)).toEqual(['demo'])
+  })
 })
 
 describe('summarizeSkills', () => {
