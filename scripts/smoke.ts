@@ -52,6 +52,9 @@ try {
 
   // Mode switch: Agent sessions require a bound project; Chat works without.
   await page.getByRole('button', { name: 'Agent', exact: true }).waitFor({ timeout: 10_000 })
+  const thumbAgent = (await page.evaluate(
+    'getComputedStyle(document.querySelector(".mode-thumb")).transform',
+  )) as string
   const sessionsBeforeBlock = (await page.evaluate('window.nioma.session.list()')) as Array<{
     id: string
   }>
@@ -63,12 +66,35 @@ try {
   }
   await page.getByRole('button', { name: 'Chat', exact: true }).click()
   await page.getByText('Chat 会话').waitFor({ timeout: 10_000 })
+  // The mode thumb must actually slide (animated transform), not snap.
+  // Wait for the travel to land: reading mid-transition can catch the start.
+  await page.waitForFunction(
+    () => {
+      const t = getComputedStyle(document.querySelector('.mode-thumb')).transform
+      const m = /matrix\(([^)]+)\)/.exec(t)
+      return m ? Number(m[1].split(',')[4]) > 0 : false
+    },
+    undefined,
+    { timeout: 5_000 },
+  )
+  const thumbChat = (await page.evaluate(
+    'getComputedStyle(document.querySelector(".mode-thumb")).transform',
+  )) as string
+  const thumbDuration = (await page.evaluate(
+    'getComputedStyle(document.querySelector(".mode-thumb")).transitionDuration',
+  )) as string
+  if (thumbChat === thumbAgent) throw new Error(`mode thumb did not move: ${thumbAgent}`)
+  if (thumbDuration === '0s') throw new Error('mode thumb must animate, transitionDuration=0s')
   await page.keyboard.press('Meta+n')
-  await page.waitForFunction(async () => (await window.nioma.session.list()).length === 1, undefined, {
-    timeout: 10_000,
-  })
+  await page.waitForFunction(
+    async () => (await window.nioma.session.list()).some((session) => session.mode === 'chat'),
+    undefined,
+    { timeout: 10_000 },
+  )
   const chatSession = (await page.evaluate('window.nioma.session.list()')) as Array<{ mode: string }>
-  if (chatSession[0]?.mode !== 'chat') throw new Error('Chat mode session must carry mode=chat')
+  if (chatSession.filter((session) => session.mode === 'chat').length !== 1) {
+    throw new Error('Chat mode must create exactly one chat session')
+  }
   if ((await page.locator('.file-panel').count()) !== 0) throw new Error('Chat mode must hide the file panel')
 
   // System-wide summon hotkey must be registered and hinted in the sidebar.
@@ -205,11 +231,32 @@ try {
   if (chromeDblclick !== '') throw new Error(`chrome dblclick selected text: ${chromeDblclick}`)
 
   // Shortcuts: Cmd+, toggles settings/chat, Cmd+N creates a session.
-  const sessionsBefore = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
+  const sessionsBefore = (await page.evaluate('window.nioma.session.list()')) as Array<{
+    id: string
+    mode: string
+  }>
+  const chatBefore = sessionsBefore.filter((session) => session.mode === 'chat').length
   await page.keyboard.press('Meta+,')
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ state: 'detached', timeout: 10_000 })
   await page.keyboard.press('Meta+n')
-  await page.getByRole('button', { name: '新会话' }).waitFor({ timeout: 10_000 })
+  // Count list items, not button names: two untitled sessions both read
+  // '新会话' and would trip strict-mode locator resolution.
+  await page.waitForFunction(
+    (expected) => {
+      const sections = [...document.querySelectorAll('section.projects')]
+      const chat = sections.find((section) => section.textContent?.includes('Chat 会话'))
+      return chat ? chat.querySelectorAll('.project-name').length === expected : false
+    },
+    chatBefore + 1,
+    { timeout: 10_000 },
+  ).catch(async () => {
+    const dump = await page.evaluate(`(async () => ({
+      list: await window.nioma.session.list(),
+      sections: [...document.querySelectorAll('section.projects')].map((s) => s.textContent),
+      view: document.querySelector('.settings-page') ? 'settings' : 'chat',
+    }))()`)
+    throw new Error(`shortcut list wait failed: ${JSON.stringify(dump)} expected=${chatBefore + 1}`)
+  })
   const sessionsAfter = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
   if (sessionsAfter.length !== sessionsBefore.length + 1) {
     throw new Error('Cmd+N did not create a session')

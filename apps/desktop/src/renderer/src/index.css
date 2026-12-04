@@ -176,6 +176,7 @@ select {
 }
 
 .mode-switch {
+  position: relative;
   display: flex;
   gap: 2px;
   padding: 2px;
@@ -184,7 +185,28 @@ select {
   background: var(--bg-chip);
 }
 
+/* Sliding indicator: equal-width segments let the thumb travel by its own
+   width plus the gap; labels fade above it instead of snapping backgrounds. */
+.mode-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: calc(50% - 3px);
+  height: calc(100% - 4px);
+  border-radius: 6px;
+  background: var(--accent);
+  pointer-events: none;
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.mode-switch[data-mode='chat'] .mode-thumb {
+  transform: translateX(calc(100% + 2px));
+}
+
 .mode-switch .mode {
+  position: relative;
+  z-index: 1;
+  flex: 1;
   border: 0;
   background: transparent;
   color: var(--text-muted);
@@ -193,11 +215,18 @@ select {
   padding: 3px 8px;
   border-radius: 6px;
   cursor: pointer;
+  transition: color 0.2s;
 }
 
 .mode-switch .mode.active {
-  background: var(--accent);
   color: var(--text-active);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mode-thumb,
+  .mode-switch .mode {
+    transition: none;
+  }
 }
 
 .brand {

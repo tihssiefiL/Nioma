@@ -158,7 +158,8 @@ export function App(): React.JSX.Element {
             <span className={`dot ${state}`} />
             <span>Nioma</span>
           </div>
-          <div className="mode-switch" role="group" aria-label="模式切换">
+          <div className="mode-switch" role="group" aria-label="模式切换" data-mode={mode}>
+            <span className="mode-thumb" aria-hidden="true" />
             <button
               type="button"
               className={mode === 'agent' ? 'mode active' : 'mode'}
