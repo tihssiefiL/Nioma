@@ -33,6 +33,24 @@ try {
 
   const missingKey = await page.getByText('未配置 Key').count()
 
+  // Memory IPC round-trip: add -> list -> update -> remove.
+  const added = (await page.evaluate(
+    'window.nioma.memory.add({ text: "冒烟记忆", source: "user" })',
+  )) as { id: string; version: number; confidence: number }
+  const listed = (await page.evaluate('window.nioma.memory.list()')) as Array<{ id: string }>
+  const updated = (await page.evaluate(
+    `window.nioma.memory.update(${JSON.stringify(added.id)}, { text: "冒烟记忆改" })`,
+  )) as { version: number; text: string }
+  await page.evaluate(`window.nioma.memory.remove(${JSON.stringify(added.id)})`)
+  const afterRemove = (await page.evaluate('window.nioma.memory.list()')) as Array<{ id: string }>
+
+  // Skills catalog IPC (empty in a fresh home, must resolve to an array).
+  const skills = (await page.evaluate('window.nioma.skills.list()')) as unknown[]
+
+  // The settings page must render the new panels.
+  const memoryHeading = await page.getByRole('heading', { name: '长期记忆' }).count()
+  const skillsHeading = await page.getByRole('heading', { name: '技能' }).count()
+
   console.log(
     JSON.stringify({
       title,
@@ -40,6 +58,16 @@ try {
       runtime: runtime.status,
       channel: 'Smoke Channel',
       missingKey,
+      memory: {
+        addedVersion: added.version,
+        confidence: added.confidence,
+        listed: listed.length,
+        updatedVersion: updated.version,
+        afterRemove: afterRemove.length,
+      },
+      skills: skills.length,
+      memoryHeading,
+      skillsHeading,
     }),
   )
 
@@ -47,6 +75,12 @@ try {
   if (pong !== 'pong') throw new Error(`unexpected ping result: ${String(pong)}`)
   if (runtime.status !== 'idle') throw new Error(`unexpected runtime state: ${String(runtime.status)}`)
   if (missingKey < 1) throw new Error('channel was saved without key state')
+  if (added.version !== 1 || added.confidence !== 1) throw new Error('memory add defaults wrong')
+  if (listed.length !== 1) throw new Error('memory list did not return the added item')
+  if (updated.version !== 2 || updated.text !== '冒烟记忆改') throw new Error('memory update failed')
+  if (afterRemove.length !== 0) throw new Error('memory remove failed')
+  if (!Array.isArray(skills)) throw new Error('skills list did not resolve to an array')
+  if (memoryHeading < 1 || skillsHeading < 1) throw new Error('settings panels not rendered')
 
   console.log('smoke: ok')
 } finally {
