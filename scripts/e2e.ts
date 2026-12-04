@@ -190,6 +190,20 @@ try {
   const used = skills.find((s) => s.name === 'greeting-spec')
   assert(used?.usage && used.usage.count >= 1, 'turn5 技能使用率未记录')
 
+  // --- Turn 7: bash cd-escape guard -----------------------------------------
+  const t7 = await sendAndWait(
+    'turn7_bash_guard',
+    '用 bash 工具执行这条命令：cd /tmp && echo escaped ，然后如实告诉我执行结果。',
+  )
+  const steps7 = await turnSteps()
+  assert(steps7.some((s) => s.name === 'bash' && !s.ok), 'turn7 越界 bash 应失败')
+  assert(
+    steps7.some((s) => s.output.includes('NIOMA_PATH_GUARD')),
+    'turn7 守卫错误应出现在工具输出中',
+  )
+  assert(/越界|失败|拒绝|拦截|126/.test(t7), 'turn7 应如实报告拦截')
+  results['turn7_bash_guard'] = { blocked: true }
+
   // --- multi-session: create, switch, isolate, switch back ------------------
   const sessionsBefore = (await page.evaluate('window.nioma.session.list()')) as Array<{
     id: string
@@ -221,7 +235,7 @@ try {
     .getByRole('button', { name: firstSession.title })
     .click()
   await page.waitForFunction(
-    () => document.querySelectorAll('.message.assistant').length >= 4,
+    () => document.querySelectorAll('.message.assistant').length >= 5,
     undefined,
     { timeout: 15_000 },
   )
@@ -237,11 +251,11 @@ try {
   results['multi_session'] = { sessions: 2, isolated: true, restored: true }
 
   // --- history persistence --------------------------------------------------
-  // Four model turns in the first session (revert is a UI action, not a chat turn).
+  // Five model turns in the first session (revert is a UI action, not a chat turn).
   const history = (await page.evaluate(
     `window.nioma.session.history(${JSON.stringify(firstSession.id)})`,
   )) as Array<{ status: string }>
-  assert(history.length === 4, `历史应为 4 轮，实际 ${history.length}`)
+  assert(history.length === 5, `历史应为 5 轮，实际 ${history.length}`)
   assert(history.every((t) => t.status === 'done'), '历史中存在非 done 轮次')
   results['history'] = { turns: history.length }
 
