@@ -317,8 +317,27 @@ export function ChatView(): React.JSX.Element {
         ) : (
           messages.map((message) => (
             <article key={message.id} className={`message ${message.role}`}>
-              <div className="message-head">
-                <div className="message-role">{message.role === 'user' ? '你' : 'Nioma'}</div>
+              <div className="message-role">{message.role === 'user' ? '你' : 'Nioma'}</div>
+              <div className="message-text">
+                {message.text || (message.status === 'streaming' ? '思考中…' : '')}
+              </div>
+              <div className="message-foot">
+                {message.role === 'assistant' && message.status && message.status !== 'streaming' ? (
+                  <div className={`message-status ${message.status}`}>
+                    {statusLabel(message.status)}
+                    {message.status === 'failed' || message.status === 'stopped' ? (
+                      <button
+                        type="button"
+                        className="ghost message-retry"
+                        disabled={status === 'streaming'}
+                        onClick={() => void retry(message.id)}
+                        title="重新发送这一轮的输入"
+                      >
+                        重试
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
                 <button
                   type="button"
                   className="ghost message-copy"
@@ -329,25 +348,6 @@ export function ChatView(): React.JSX.Element {
                   {copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制'}
                 </button>
               </div>
-              <div className="message-text">
-                {message.text || (message.status === 'streaming' ? '思考中…' : '')}
-              </div>
-              {message.role === 'assistant' && message.status && message.status !== 'streaming' ? (
-                <div className={`message-status ${message.status}`}>
-                  {statusLabel(message.status)}
-                  {message.status === 'failed' || message.status === 'stopped' ? (
-                    <button
-                      type="button"
-                      className="ghost message-retry"
-                      disabled={status === 'streaming'}
-                      onClick={() => void retry(message.id)}
-                      title="重新发送这一轮的输入"
-                    >
-                      重试
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
             </article>
           ))
         )}

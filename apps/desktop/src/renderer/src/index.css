@@ -730,22 +730,25 @@ button.danger:hover {
   align-self: flex-start;
 }
 
-.message-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
 .message-role {
+  margin-bottom: 6px;
   color: var(--text-faint);
   font-size: 11px;
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
+/* Footer row: status left, copy pinned to the bubble's bottom-right.
+   Flow layout (not absolute) so the button never overlaps message text. */
+.message-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
 .message-copy {
+  margin-left: auto;
   padding: 2px 8px;
   font-size: 11px;
   color: var(--text-faint);
@@ -763,7 +766,6 @@ button.danger:hover {
 }
 
 .message-status {
-  margin-top: 8px;
   font-size: 11px;
 }
 

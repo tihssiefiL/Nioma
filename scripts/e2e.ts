@@ -505,6 +505,21 @@ try {
   assert(clipUser === userText, `剪贴板应与用户消息全文一致: ${clipUser.slice(0, 40)}`)
   results['copy'] = { assistant: true, user: true }
 
+  // The copy button must sit at the bubble's bottom-right corner.
+  const copyGeo = (await page.evaluate(`(() => {
+    const arts = document.querySelectorAll('.message')
+    const art = arts[arts.length - 1]
+    const btn = art.querySelector('.message-copy')
+    const a = art.getBoundingClientRect()
+    const b = btn.getBoundingClientRect()
+    return { rightGap: a.right - b.right, bottomGap: a.bottom - b.bottom }
+  })()`)) as { rightGap: number; bottomGap: number }
+  assert(
+    copyGeo.rightGap >= 0 && copyGeo.rightGap <= 20 && copyGeo.bottomGap >= 0 && copyGeo.bottomGap <= 20,
+    `复制按钮应在气泡右下角: ${JSON.stringify(copyGeo)}`,
+  )
+  results['copy_position'] = copyGeo
+
   // --- history persistence --------------------------------------------------
   // Nine model turns in the first session (revert is a UI action, not a chat turn).
   const history = (await page.evaluate(
