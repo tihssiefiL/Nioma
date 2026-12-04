@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useAtom, useSetAtom } from 'jotai'
 import type { ChannelPublic, ShortcutState } from '@nioma/protocol'
-import { activeSessionIdAtom, sessionsAtom } from './atoms/session-atoms'
+import { createSessionAtom, modeAtom } from './atoms/session-atoms'
 import { themeModeAtom } from './atoms/ui-atoms'
 import { ChatView } from './components/ChatView'
 import { FilePanel } from './components/FilePanel'
@@ -41,8 +41,8 @@ export function App(): React.JSX.Element {
   // null = still loading; empty = first run, show the onboarding wizard.
   const [channels, setChannels] = useState<ChannelPublic[] | null>(null)
   const [themeMode] = useAtom(themeModeAtom)
-  const setSessions = useSetAtom(sessionsAtom)
-  const setActiveId = useSetAtom(activeSessionIdAtom)
+  const [mode, setMode] = useAtom(modeAtom)
+  const createSession = useSetAtom(createSessionAtom)
 
   async function refreshChannels(): Promise<void> {
     try {
@@ -66,14 +66,8 @@ export function App(): React.JSX.Element {
   // Global shortcuts: Cmd/Ctrl+N new session, Cmd/Ctrl+, settings, Esc stop.
   useEffect(() => {
     async function newSession(): Promise<void> {
-      try {
-        const session = await window.nioma.session.create()
-        setSessions(await window.nioma.session.list())
-        setActiveId(session.id)
-        setView('chat')
-      } catch (cause) {
-        console.error(cause)
-      }
+      await createSession()
+      setView('chat')
     }
 
     function onKeyDown(event: KeyboardEvent): void {
@@ -98,7 +92,7 @@ export function App(): React.JSX.Element {
 
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [setSessions, setActiveId, view])
+  }, [createSession, view])
 
   useEffect(() => {
     let cancelled = false
@@ -159,12 +153,34 @@ export function App(): React.JSX.Element {
   return (
     <div className="app">
       <aside className="sidebar">
-        <div className="brand">
-          <span className={`dot ${state}`} />
-          <span>Nioma</span>
+        <div className="brand-row">
+          <div className="brand">
+            <span className={`dot ${state}`} />
+            <span>Nioma</span>
+          </div>
+          <div className="mode-switch" role="group" aria-label="模式切换">
+            <button
+              type="button"
+              className={mode === 'agent' ? 'mode active' : 'mode'}
+              aria-pressed={mode === 'agent'}
+              title="Agent：绑定项目，可读写文件与执行命令"
+              onClick={() => setMode('agent')}
+            >
+              Agent
+            </button>
+            <button
+              type="button"
+              className={mode === 'chat' ? 'mode active' : 'mode'}
+              aria-pressed={mode === 'chat'}
+              title="Chat：纯对话，不执行文件与命令"
+              onClick={() => setMode('chat')}
+            >
+              Chat
+            </button>
+          </div>
         </div>
 
-        <ProjectList />
+        {mode === 'agent' ? <ProjectList /> : null}
 
         <SessionList />
 
@@ -191,9 +207,9 @@ export function App(): React.JSX.Element {
         {channels !== null && channels.length === 0 ? (
           <OnboardingView onDone={() => void refreshChannels()} />
         ) : (
-          <div className="workspace">
+          <div className={mode === 'agent' ? 'workspace' : 'workspace chat-mode'}>
             <ChatView />
-            <FilePanel />
+            {mode === 'agent' ? <FilePanel /> : null}
           </div>
         )}
       </main>

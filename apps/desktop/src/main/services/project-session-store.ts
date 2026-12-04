@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 import { toReal, type WorkspaceGrant } from './workspace'
+import type { SessionMode } from '@nioma/protocol'
 
 export interface ProjectRecord {
   id: string
@@ -17,6 +18,7 @@ export interface ProjectRecord {
 export interface SessionRecord {
   id: string
   projectId: string
+  mode: SessionMode
   title: string
   channelId: string
   modelId: string
@@ -88,6 +90,7 @@ export class ProjectSessionStore {
     title: string
     channelId: string
     modelId: string
+    mode?: SessionMode
     /** Fixed id for migrating the legacy 'default' session. */
     id?: string
   }): SessionRecord {
@@ -99,6 +102,7 @@ export class ProjectSessionStore {
     const record: SessionRecord = {
       id: input.id ?? randomUUID(),
       projectId: input.projectId,
+      mode: input.mode ?? 'agent',
       title: input.title.trim() || '新会话',
       channelId: input.channelId,
       modelId: input.modelId,
@@ -165,7 +169,11 @@ export class ProjectSessionStore {
       return {
         version: 1,
         projects: Array.isArray(record.projects) ? record.projects : [],
-        sessions: Array.isArray(record.sessions) ? record.sessions : [],
+        // Sessions written before mode switching existed default to agent.
+        sessions: (Array.isArray(record.sessions) ? record.sessions : []).map((session) => ({
+          ...session,
+          mode: session.mode === 'chat' ? 'chat' : 'agent',
+        })),
       }
     } catch {
       return { version: 1, projects: [], sessions: [] }

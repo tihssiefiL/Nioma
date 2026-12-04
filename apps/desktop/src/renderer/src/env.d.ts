@@ -9,6 +9,7 @@ import type {
   ProjectInfo,
   RevertResult,
   RuntimeEvent,
+  SessionCreateInput,
   SessionInfo,
   ShortcutState,
   SkillInfo,
@@ -35,7 +36,7 @@ declare global {
       }
       session: {
         list(): Promise<SessionInfo[]>
-        create(): Promise<SessionInfo>
+        create(input?: SessionCreateInput): Promise<SessionInfo>
         remove(id: string): Promise<void>
         history(sessionId: string): Promise<TurnRecord[]>
         revert(sessionId: string, turnId: string, path: string): Promise<RevertResult>

@@ -491,15 +491,34 @@ try {
   // has to select a word (chrome selection stays empty, covered by smoke).
   // Use the last message: auto-scroll keeps it visible.
   const textLocator = page.locator('.message-text').last()
+  // Center it explicitly: partial visibility at the scroll edge would make
+  // the double-click land on the chrome header instead of the message body.
+  await page.evaluate(() => {
+    const nodes = document.querySelectorAll('.message-text')
+    nodes[nodes.length - 1]?.scrollIntoView({ block: 'center' })
+  })
   const textBox = await textLocator.boundingBox()
   assert(textBox, '消息内容不可见，无法验证拖选')
   await textLocator.dblclick()
   const contentSelection = (await page.evaluate('window.getSelection()?.toString() ?? ""')) as string
   if (contentSelection.trim().length === 0) {
-    const us = await page.evaluate(
-      () => getComputedStyle(document.querySelectorAll('.message-text')[document.querySelectorAll('.message-text').length - 1]).userSelect,
-    )
-    throw new Error(`消息内容应可拖选复制: userSelect=${us} box=${JSON.stringify(textBox)}`)
+    const dump = await page.evaluate(`(() => {
+      const geo = (sel) => {
+        const el = document.querySelector(sel)
+        if (!el) return null
+        const r = el.getBoundingClientRect()
+        return { top: r.top, height: r.height, client: el.clientHeight, scroll: el.scrollHeight, scrollTop: el.scrollTop }
+      }
+      return {
+        messages: geo('.messages'),
+        chat: geo('.chat'),
+        workspace: geo('.workspace'),
+        content: geo('.content'),
+        composer: geo('.composer'),
+        userSelect: getComputedStyle(document.querySelectorAll('.message-text')[document.querySelectorAll('.message-text').length - 1]).userSelect,
+      }
+    })()`)
+    throw new Error(`消息内容应可拖选复制: ${JSON.stringify(dump)} box=${JSON.stringify(textBox)}`)
   }
   await page.evaluate('window.getSelection()?.removeAllRanges()')
   results['selection'] = { contentCopied: true, chars: contentSelection.length }
@@ -544,6 +563,46 @@ try {
     `复制按钮应在气泡右下角: ${JSON.stringify(copyGeo)}`,
   )
   results['copy_position'] = copyGeo
+
+  // --- chat mode: pure conversation, no tools, isolated session list -------
+  await page.getByRole('button', { name: 'Chat', exact: true }).click()
+  await page.getByText('Chat 会话').waitFor({ timeout: 15_000 })
+  await page
+    .locator('section.projects')
+    .filter({ hasText: 'Chat 会话' })
+    .getByRole('button', { name: '+' })
+    .click()
+  await page.getByText('纯对话，不执行文件与命令').waitFor({ timeout: 15_000 })
+  if ((await page.locator('.file-panel').count()) !== 0) {
+    throw new Error('Chat 模式不应显示文件面板')
+  }
+  const tChat = await sendAndWait('turn12_chat_mode', 'chat模式自检：回复 OK')
+  assert(tChat.includes('OK'), 'Chat 模式首轮回复异常')
+  const chatSteps = await turnSteps()
+  assert(chatSteps.length === 0, `Chat 模式不应产生工具步骤: ${JSON.stringify(chatSteps)}`)
+  const chatVisible = await page
+    .locator('section.projects')
+    .filter({ hasText: 'Chat 会话' })
+    .locator('.project-name')
+    .allTextContents()
+  assert(chatVisible.length === 1, `Chat 列表应只有 1 个会话: ${JSON.stringify(chatVisible)}`)
+  await page.getByRole('button', { name: 'Agent', exact: true }).click()
+  await page.getByText('Agent 会话').waitFor({ timeout: 15_000 })
+  const agentVisible = await page
+    .locator('section.projects')
+    .filter({ hasText: 'Agent 会话' })
+    .locator('.project-name')
+    .allTextContents()
+  assert(agentVisible.length === 2, `Agent 列表应保留 2 个会话: ${JSON.stringify(agentVisible)}`)
+  assert(
+    !agentVisible.some((title) => title.includes('chat模式自检')),
+    'Agent 列表不应混入 Chat 会话',
+  )
+  results['chat_mode'] = {
+    steps: chatSteps.length,
+    chatSessions: chatVisible.length,
+    agentSessions: agentVisible.length,
+  }
 
   // --- history persistence --------------------------------------------------
   // Nine model turns in the first session (revert is a UI action, not a chat turn).

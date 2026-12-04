@@ -50,6 +50,27 @@ try {
   await page.getByText('文件与命令工具已启用').waitFor({ timeout: 15_000 })
   const onboardingGone = (await page.getByRole('heading', { name: '欢迎使用 Nioma' }).count()) === 0
 
+  // Mode switch: Agent sessions require a bound project; Chat works without.
+  await page.getByRole('button', { name: 'Agent', exact: true }).waitFor({ timeout: 10_000 })
+  const sessionsBeforeBlock = (await page.evaluate('window.nioma.session.list()')) as Array<{
+    id: string
+  }>
+  await page.keyboard.press('Meta+n')
+  await page.getByText('Agent 会话必须绑定项目').waitFor({ timeout: 10_000 })
+  const agentBlocked = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
+  if (agentBlocked.length !== sessionsBeforeBlock.length) {
+    throw new Error('Agent mode must not create sessions without a project')
+  }
+  await page.getByRole('button', { name: 'Chat', exact: true }).click()
+  await page.getByText('Chat 会话').waitFor({ timeout: 10_000 })
+  await page.keyboard.press('Meta+n')
+  await page.waitForFunction(async () => (await window.nioma.session.list()).length === 1, undefined, {
+    timeout: 10_000,
+  })
+  const chatSession = (await page.evaluate('window.nioma.session.list()')) as Array<{ mode: string }>
+  if (chatSession[0]?.mode !== 'chat') throw new Error('Chat mode session must carry mode=chat')
+  if ((await page.locator('.file-panel').count()) !== 0) throw new Error('Chat mode must hide the file panel')
+
   // System-wide summon hotkey must be registered and hinted in the sidebar.
   const shortcut = (await page.evaluate('window.nioma.shortcutState()')) as {
     accelerator: string

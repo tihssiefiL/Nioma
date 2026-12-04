@@ -22,6 +22,7 @@ import type {
   ProjectInfo,
   RevertResult,
   RuntimeEvent,
+  SessionCreateInput,
   SessionInfo,
   ShortcutState,
   SkillInfo,
@@ -58,7 +59,8 @@ const api = {
   },
   session: {
     list: (): Promise<SessionInfo[]> => ipcRenderer.invoke(SESSION_IPC.LIST),
-    create: (): Promise<SessionInfo> => ipcRenderer.invoke(SESSION_IPC.CREATE),
+    create: (input?: SessionCreateInput): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.CREATE, input),
     remove: (id: string): Promise<void> => ipcRenderer.invoke(SESSION_IPC.REMOVE, id),
     history: (sessionId: string): Promise<TurnRecord[]> =>
       ipcRenderer.invoke(SESSION_IPC.HISTORY, sessionId),

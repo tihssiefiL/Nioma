@@ -12,7 +12,7 @@ import {
   type ChatMessage,
   type ChatStatus,
 } from '../atoms/chat-atoms'
-import { activeSessionIdAtom } from '../atoms/session-atoms'
+import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
 import { subscribeAgentEvents } from '../lib/agent-events'
 
 function CopyIcon(): React.JSX.Element {
@@ -96,6 +96,7 @@ export function ChatView(): React.JSX.Element {
   const [lastTurnId, setLastTurnId] = useAtom(lastTurnIdAtom)
   const [toolSteps, setToolSteps] = useAtom(toolStepsAtom)
   const activeSessionId = useAtomValue(activeSessionIdAtom)
+  const mode = useAtomValue(modeAtom)
   const [input, setInput] = useState('')
   const [channelLabel, setChannelLabel] = useState<string | null>(null)
   const [reverting, setReverting] = useState<string | null>(null)
@@ -326,7 +327,11 @@ export function ChatView(): React.JSX.Element {
         <div>
           <h1>对话</h1>
           <p className="muted">
-            {channelLabel ? `${channelLabel} · 文件与命令工具已启用` : '尚未配置模型渠道'}
+            {channelLabel
+              ? mode === 'agent'
+                ? `${channelLabel} · 文件与命令工具已启用`
+                : `${channelLabel} · 纯对话，不执行文件与命令`
+              : '尚未配置模型渠道'}
           </p>
         </div>
       </header>
@@ -339,7 +344,11 @@ export function ChatView(): React.JSX.Element {
         {messages.length === 0 ? (
           <div className="empty">
             <p>发一条消息开始。</p>
-            <p className="muted">先在左侧导入项目目录，Agent 就能读写文件、执行命令。</p>
+            <p className="muted">
+              {mode === 'agent'
+                ? '先在左侧导入项目目录，Agent 就能读写文件、执行命令。'
+                : 'Chat 模式不读写文件，适合问答与讨论。'}
+            </p>
           </div>
         ) : (
           messages.map((message) => (

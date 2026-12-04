@@ -1,4 +1,5 @@
 import type { AgentChannel, AgentContext, AgentGrant, ChangedFile } from './agent'
+import type { SessionMode } from './project'
 
 export const RUNTIME_PROTOCOL_VERSION = 1
 
@@ -43,6 +44,8 @@ export interface RuntimePayloadMap {
     channel: AgentChannel
     grants: AgentGrant[]
     context?: AgentContext
+    /** Chat runs get an empty tool allowlist; agent runs get the granted tools. */
+    mode?: SessionMode
   }
   cancelRun: { runId: string }
   respondTool: { runId: string; callId: string; approved: boolean }

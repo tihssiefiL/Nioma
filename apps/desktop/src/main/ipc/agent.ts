@@ -49,14 +49,17 @@ export function registerAgentIpc(
     const target = service.getTarget(first.id)
     if (!target?.apiKey) throw new Error('渠道尚未配置 API Key')
 
-    const projects = store.listProjects()
-    const grants = projects
+    // Agent runs are scoped to the session's bound project; chat runs get no
+    // file grants and no project instructions/skills at all.
+    const boundProject =
+      session.mode === 'agent' ? store.getProject(session.projectId) : undefined
+    if (session.mode === 'agent' && !boundProject) {
+      throw new Error('会话绑定的项目已不存在，请重新导入项目或新建会话')
+    }
+    const scopeProjects = boundProject ? [boundProject] : []
+    const grants = scopeProjects
       .flatMap((project) => projectGrants(project))
       .map((grant) => ({ root: grant.root, mode: grant.mode }))
-
-    if (grants.length === 0) {
-      throw new Error('请先在设置里导入一个项目目录，Agent 才能访问文件')
-    }
 
     // Conservative auto-inference: explicit remember/preference statements
     // become low-confidence inferred entries before the run starts, so the
@@ -67,9 +70,12 @@ export function registerAgentIpc(
     }
 
     const context: AgentContext = {
-      projectInstructions: readProjectInstructions(projects.map((project) => project.root)),
+      projectInstructions: readProjectInstructions(scopeProjects.map((project) => project.root)),
       memory: memoryStore.list(),
-      skills: skillStore.withProjects(projects.map((project) => project.root)).list(),
+      skills:
+        session.mode === 'agent'
+          ? skillStore.withProjects(scopeProjects.map((project) => project.root)).list()
+          : [],
     }
 
     const result = await runtime.startRun({
@@ -83,6 +89,7 @@ export function registerAgentIpc(
       },
       grants,
       context,
+      mode: session.mode,
     })
 
     sessionLog.appendTurnStart(sessionId, result.runId, input.trim())

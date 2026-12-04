@@ -1,6 +1,6 @@
 import { ipcMain } from 'electron'
 import { SESSION_IPC } from '@nioma/protocol'
-import type { RevertResult, SessionInfo } from '@nioma/protocol'
+import type { RevertResult, SessionCreateInput, SessionInfo } from '@nioma/protocol'
 import type { SessionLog } from '../services/session-log'
 import { RevertService } from '../services/revert-service'
 import { projectGrants, type ProjectSessionStore } from '../services/project-session-store'
@@ -28,10 +28,17 @@ export function registerSessionIpc(
 
   ipcMain.handle(SESSION_IPC.LIST, (): SessionInfo[] => store.listAllSessions())
 
-  ipcMain.handle(SESSION_IPC.CREATE, (): SessionInfo => {
+  ipcMain.handle(SESSION_IPC.CREATE, (_event, input?: SessionCreateInput): SessionInfo => {
+    const mode = input?.mode === 'chat' ? 'chat' : 'agent'
+    const projectId =
+      mode === 'agent' ? (input?.projectId ?? store.listProjects()[0]?.id ?? '') : ''
+    if (mode === 'agent' && !projectId) {
+      throw new Error('Agent 会话必须绑定项目：先在左侧「项目」区点 + 导入目录')
+    }
     const firstChannel = channelService.list()[0]
     return store.createSession({
-      projectId: store.listProjects()[0]?.id ?? '',
+      projectId,
+      mode,
       title: '新会话',
       channelId: firstChannel?.id ?? '',
       modelId: firstChannel?.modelId ?? '',
@@ -57,9 +64,10 @@ export function registerSessionIpc(
       if (typeof turnId !== 'string' || !turnId) throw new Error('轮次 ID 无效')
       if (typeof path !== 'string' || !path) throw new Error('文件路径无效')
 
-      const grants = store
-        .listProjects()
-        .flatMap((project) => projectGrants(project))
+      // Revert may only touch the project this session is bound to.
+      const session = store.getSession(sessionId)
+      const project = session ? store.getProject(session.projectId) : undefined
+      const grants = project ? projectGrants(project) : []
 
       return revertService.revert(sessionId, turnId, path, grants)
     },

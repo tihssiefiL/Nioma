@@ -8,6 +8,7 @@ import {
   isRuntimeResponse,
   type AgentChannel,
   type AgentContext,
+  type SessionMode,
   type HostMethod,
   type HostPayloadMap,
   type RuntimeEvent,
@@ -39,6 +40,8 @@ interface ActiveRun {
 export interface AgentRunOptions {
   grants: Array<{ root: string; mode: 'read' | 'write' }>
   context?: AgentContext
+  /** Chat mode runs with an empty tool allowlist (pure conversation). */
+  mode?: SessionMode
 }
 
 let port: Electron.MessagePortMain | null = null
@@ -178,9 +181,12 @@ async function runAgent(
       cwd: options.grants[0]?.root ?? '.',
       // Explicit allowlist: only the granted custom tools below may run.
       // Without this, Pi enables its own built-in read/bash/edit/write,
-      // which would bypass WorkspaceGrant checks.
-      tools: ['read', 'grep', 'find', 'write', 'edit', 'bash', 'skill', 'web_fetch', 'web_search'],
-      customTools: rawTools.map((tool) => guard(withSpill(tool, spillRoot))),
+      // which would bypass WorkspaceGrant checks. Chat mode gets none.
+      tools:
+        options.mode === 'chat'
+          ? []
+          : ['read', 'grep', 'find', 'write', 'edit', 'bash', 'skill', 'web_fetch', 'web_search'],
+      customTools: options.mode === 'chat' ? [] : rawTools.map((tool) => guard(withSpill(tool, spillRoot))),
     })
 
     session = created.session
@@ -296,6 +302,7 @@ function handleRequest(request: RuntimeRequest): void {
       void runAgent(runId, request.payload.input, request.payload.channel, {
         grants: request.payload.grants,
         context: request.payload.context,
+        mode: request.payload.mode,
       })
       break
     }

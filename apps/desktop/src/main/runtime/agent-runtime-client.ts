@@ -16,6 +16,7 @@ import {
   type RuntimeMethod,
   type RuntimePayloadMap,
   type RuntimeResponse,
+  type SessionMode,
 } from '@nioma/protocol'
 
 interface PendingRequest {
@@ -72,6 +73,7 @@ export class AgentRuntimeClient {
     channel: AgentChannel
     grants: AgentGrant[]
     context?: AgentContext
+    mode?: SessionMode
   }): Promise<{ runId: string }> {
     const result = (await this.request('startRun', input)) as { runId: string }
     this.lastRunId = result.runId

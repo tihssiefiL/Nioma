@@ -1,12 +1,22 @@
 import { useEffect } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
-import { activeSessionIdAtom, sessionsAtom } from '../atoms/session-atoms'
+import {
+  activeSessionIdAtom,
+  createSessionAtom,
+  modeAtom,
+  sessionHintAtom,
+  sessionsAtom,
+} from '../atoms/session-atoms'
 import { subscribeAgentEvents } from '../lib/agent-events'
 
 export function SessionList(): React.JSX.Element {
   const [sessions, setSessions] = useAtom(sessionsAtom)
   const activeId = useAtomValue(activeSessionIdAtom)
   const setActiveId = useSetAtom(activeSessionIdAtom)
+  const mode = useAtomValue(modeAtom)
+  const hint = useAtomValue(sessionHintAtom)
+  const createSession = useSetAtom(createSessionAtom)
+  const visible = sessions.filter((session) => session.mode === mode)
 
   async function refresh(): Promise<void> {
     try {
@@ -27,14 +37,15 @@ export function SessionList(): React.JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // The active session must always belong to the current mode's list.
+  useEffect(() => {
+    if (activeId && visible.some((session) => session.id === activeId)) return
+    setActiveId(visible[0]?.id ?? null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, sessions])
+
   async function create(): Promise<void> {
-    try {
-      const session = await window.nioma.session.create()
-      setSessions(await window.nioma.session.list())
-      setActiveId(session.id)
-    } catch (cause) {
-      console.error(cause)
-    }
+    await createSession()
   }
 
   async function remove(id: string): Promise<void> {
@@ -43,7 +54,9 @@ export function SessionList(): React.JSX.Element {
       await window.nioma.session.remove(id)
       const list = await window.nioma.session.list()
       setSessions(list)
-      if (activeId === id) setActiveId(list[0]?.id ?? null)
+      if (activeId === id) {
+        setActiveId(list.filter((session) => session.mode === mode)[0]?.id ?? null)
+      }
     } catch (cause) {
       console.error(cause)
     }
@@ -52,17 +65,19 @@ export function SessionList(): React.JSX.Element {
   return (
     <section className="projects">
       <header className="projects-header">
-        <span>会话</span>
+        <span>{mode === 'agent' ? 'Agent 会话' : 'Chat 会话'}</span>
         <button type="button" className="ghost" onClick={() => void create()} title="新建会话 (⌘N)">
           +
         </button>
       </header>
 
-      {sessions.length === 0 ? (
+      {hint ? <p className="muted projects-empty">{hint}</p> : null}
+
+      {visible.length === 0 ? (
         <p className="muted projects-empty">还没有会话。</p>
       ) : (
         <ul className="project-list">
-          {sessions.map((session) => (
+          {visible.map((session) => (
             <li
               key={session.id}
               className={session.id === activeId ? 'project-item active' : 'project-item'}

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -108,6 +108,30 @@ describe('ProjectSessionStore', () => {
       store.createSession({ projectId: 'missing', title: 'x', channelId: '', modelId: '' }),
     ).toThrow('项目不存在')
     expect(store.createSession({ projectId: '', title: 'x', channelId: '', modelId: '' }).id).toBeTruthy()
+  })
+
+  it('stores session mode and migrates mode-less legacy records to agent', () => {
+    const store = createStore()
+    const chat = store.createSession({
+      projectId: '',
+      title: '闲聊',
+      channelId: '',
+      modelId: '',
+      mode: 'chat',
+    })
+    expect(chat.mode).toBe('chat')
+    const agent = store.createSession({ projectId: '', title: '干活', channelId: '', modelId: '' })
+    expect(agent.mode).toBe('agent')
+
+    // Legacy projects.json written before mode switching existed.
+    const storePath = join(tempDir as string, 'projects.json')
+    const legacy = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      sessions: Array<Record<string, unknown>>
+    }
+    legacy.sessions = legacy.sessions.map(({ mode: _mode, ...rest }) => rest)
+    writeFileSync(storePath, JSON.stringify(legacy))
+    const reopened = new ProjectSessionStore(storePath)
+    expect(reopened.listAllSessions().every((session) => session.mode === 'agent')).toBe(true)
   })
 })
 
