@@ -400,6 +400,18 @@ try {
   )
   assert(restoredText.includes('3.2.1'), '切回后会话历史未恢复')
 
+  // History persistence is async relative to the UI state flip; poll until
+  // the expected shape lands instead of reading once and racing the flush.
+  await page.waitForFunction(
+    `(async () => {
+      const h = await window.nioma.session.history(${JSON.stringify(created.id)})
+      return h.length === 3 &&
+        h.filter((t) => t.status === 'done').length === 2 &&
+        h.some((t) => t.status === 'stopped')
+    })()`,
+    undefined,
+    { timeout: 15_000 },
+  )
   const newHistory = (await page.evaluate(
     `window.nioma.session.history(${JSON.stringify(created.id)})`,
   )) as Array<{ status: string }>
@@ -407,7 +419,7 @@ try {
   assert(
     newHistory.filter((t) => t.status === 'done').length === 2 &&
       newHistory.some((t) => t.status === 'stopped'),
-    '新会话历史应为 done/stopped/done（含重试）',
+    `新会话历史应为 done/stopped/done（含重试），实际 ${JSON.stringify(newHistory.map((t) => t.status))}`,
   )
   results['multi_session'] = { sessions: 2, isolated: true, restored: true }
 
@@ -448,6 +460,23 @@ try {
   assert(layout.messagesOverflows, '长历史应在消息区内部滚动')
   assert(layout.contentScrollTop === 0, '外层容器不应滚动，否则 composer 会被顶飞')
   results['composer_pinned'] = layout
+
+  // Conversation content must stay copyable: double-clicking a message body
+  // has to select a word (chrome selection stays empty, covered by smoke).
+  // Use the last message: auto-scroll keeps it visible.
+  const textLocator = page.locator('.message-text').last()
+  const textBox = await textLocator.boundingBox()
+  assert(textBox, '消息内容不可见，无法验证拖选')
+  await textLocator.dblclick()
+  const contentSelection = (await page.evaluate('window.getSelection()?.toString() ?? ""')) as string
+  if (contentSelection.trim().length === 0) {
+    const us = await page.evaluate(
+      () => getComputedStyle(document.querySelectorAll('.message-text')[document.querySelectorAll('.message-text').length - 1]).userSelect,
+    )
+    throw new Error(`消息内容应可拖选复制: userSelect=${us} box=${JSON.stringify(textBox)}`)
+  }
+  await page.evaluate('window.getSelection()?.removeAllRanges()')
+  results['selection'] = { contentCopied: true, chars: contentSelection.length }
 
   // --- history persistence --------------------------------------------------
   // Nine model turns in the first session (revert is a UI action, not a chat turn).

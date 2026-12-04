@@ -126,6 +126,25 @@ body {
   margin: 0;
 }
 
+/* App chrome (nav, buttons, titles, badges, status) is not drag-selectable;
+   conversation content and form fields stay copyable. */
+.app,
+.settings-page {
+  user-select: none;
+}
+
+.message-text,
+.step-input,
+.step-output,
+.change-path,
+.memory-text,
+.skill-desc,
+.alert,
+textarea,
+input {
+  user-select: text;
+}
+
 button,
 input,
 select {

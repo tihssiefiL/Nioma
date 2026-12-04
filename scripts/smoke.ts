@@ -57,6 +57,22 @@ try {
   }
   await page.getByText('全局唤起: ⌥Space').waitFor({ timeout: 10_000 })
 
+  // Chrome text must not be drag-selectable; form fields stay selectable.
+  const selectStyles = (await page.evaluate(`(() => {
+    const cs = (sel) => getComputedStyle(document.querySelector(sel)).userSelect
+    return { brand: cs('.brand'), send: cs('.composer-actions button'), textarea: cs('textarea') }
+  })()`)) as { brand: string; send: string; textarea: string }
+  const brandBox = await page.locator('.brand').boundingBox()
+  if (!brandBox) throw new Error('brand not visible for selection test')
+  await page.mouse.move(brandBox.x + 4, brandBox.y + brandBox.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(brandBox.x + brandBox.width - 4, brandBox.y + brandBox.height / 2, { steps: 8 })
+  await page.mouse.up()
+  const chromeSelection = (await page.evaluate('window.getSelection()?.toString() ?? ""')) as string
+  await page.locator('.brand span').last().dblclick()
+  const chromeDblclick = (await page.evaluate('window.getSelection()?.toString() ?? ""')) as string
+  await page.evaluate('window.getSelection()?.removeAllRanges()')
+
   // Settings is a dedicated page opened from the sidebar gear.
   await page.getByRole('button', { name: '设置' }).click()
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor()
@@ -132,6 +148,7 @@ try {
       skillItem,
       skillUnused,
       theme: { lightBg, darkBg },
+      selection: { ...selectStyles, chromeDrag: chromeSelection, chromeDblclick },
     }),
   )
 
@@ -159,6 +176,12 @@ try {
   if (lightBg !== 'rgb(245, 246, 248)' || darkBg !== 'rgb(15, 17, 21)') {
     throw new Error(`theme switch did not repaint: light=${lightBg} dark=${darkBg}`)
   }
+  if (selectStyles.brand !== 'none' || selectStyles.send !== 'none') {
+    throw new Error(`chrome text is drag-selectable: ${JSON.stringify(selectStyles)}`)
+  }
+  if (selectStyles.textarea !== 'text') throw new Error('textarea must stay selectable')
+  if (chromeSelection !== '') throw new Error(`chrome drag selected text: ${chromeSelection}`)
+  if (chromeDblclick !== '') throw new Error(`chrome dblclick selected text: ${chromeDblclick}`)
 
   // Shortcuts: Cmd+, toggles settings/chat, Cmd+N creates a session.
   const sessionsBefore = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
