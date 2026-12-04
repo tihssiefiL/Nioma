@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -9,6 +9,7 @@ import {
   REPEAT_LIMIT,
   SPILL_PREVIEW,
   SPILL_THRESHOLD,
+  cleanSpillDirs,
   createToolGuard,
   withSpill,
 } from './tool-governance'
@@ -182,5 +183,43 @@ describe('createToolGuard', () => {
     const result = await call(tool, 't3', {})
 
     expect(extractText(result.content)).toContain('[系统提醒]')
+  })
+})
+
+describe('cleanSpillDirs', () => {
+  const DAY = 24 * 60 * 60 * 1000
+
+  function seedDir(root: string, name: string, ageMs: number, now: number): string {
+    const path = join(root, name)
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, 'out.txt'), 'x')
+    const t = (now - ageMs) / 1000
+    utimesSync(path, t, t)
+    return path
+  }
+
+  it('removes only directories older than the max age', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-clean-'))
+    const now = Date.now()
+    const old = seedDir(tempDir, 'run-old', 8 * DAY, now)
+    const recent = seedDir(tempDir, 'run-recent', 1 * DAY, now)
+
+    const removed = cleanSpillDirs(tempDir, 7 * DAY, now)
+
+    expect(removed).toBe(1)
+    expect(existsSync(old)).toBe(false)
+    expect(existsSync(recent)).toBe(true)
+  })
+
+  it('ignores plain files and missing roots', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-clean-'))
+    const now = Date.now()
+    const file = join(tempDir, 'stray.txt')
+    writeFileSync(file, 'x')
+    utimesSync(file, (now - 30 * DAY) / 1000, (now - 30 * DAY) / 1000)
+
+    expect(cleanSpillDirs(tempDir, 7 * DAY, now)).toBe(0)
+    expect(existsSync(file)).toBe(true)
+    expect(cleanSpillDirs(join(tempDir, 'nope'), 7 * DAY, now)).toBe(0)
   })
 })

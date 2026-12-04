@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { extractText } from './tool-events'
@@ -9,6 +9,41 @@ export const SPILL_THRESHOLD = 8000
 export const SPILL_PREVIEW = 2000
 /** Consecutive identical calls before the guard reminds the model. */
 export const REPEAT_LIMIT = 3
+/** Spill directories older than this are removed at app startup. */
+export const SPILL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+/**
+ * Remove per-run spill directories older than maxAgeMs (by mtime).
+ * Runs at startup; recent spills stay readable for session restore.
+ * Returns the number of directories removed. Never throws.
+ */
+export function cleanSpillDirs(
+  spillRoot: string,
+  maxAgeMs: number = SPILL_MAX_AGE_MS,
+  now: number = Date.now(),
+): number {
+  let entries: string[]
+  try {
+    entries = readdirSync(spillRoot)
+  } catch {
+    return 0
+  }
+
+  let removed = 0
+  for (const entry of entries) {
+    const path = join(spillRoot, entry)
+    try {
+      const stat = statSync(path)
+      if (!stat.isDirectory()) continue
+      if (now - stat.mtimeMs < maxAgeMs) continue
+      rmSync(path, { recursive: true, force: true })
+      removed += 1
+    } catch {
+      // Best effort: skip entries we cannot stat or remove.
+    }
+  }
+  return removed
+}
 
 type Execute = ToolDefinition['execute']
 

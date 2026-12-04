@@ -19,6 +19,8 @@ import { MemoryStore } from './services/memory-store'
 import { SkillStore } from './services/skill-store'
 import { FileSecretStore } from './storage/file-secret-store'
 import { webSearch } from './services/web-search'
+import { cleanSpillDirs } from './services/tool-governance'
+import { getConfigDir } from './config-paths'
 
 const runtime = new AgentRuntimeClient()
 
@@ -68,6 +70,9 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
+  // Housekeeping: drop spill directories older than 7 days.
+  cleanSpillDirs(join(getConfigDir(), 'spill'))
+
   const channelService = new ChannelService(new FileSecretStore())
   const projectStore = new ProjectSessionStore()
   const sessionLog = new SessionLog()
