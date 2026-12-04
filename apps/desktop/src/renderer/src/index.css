@@ -713,8 +713,12 @@ button.danger:hover {
 }
 
 .message {
+  position: relative;
+  min-width: 48px;
   max-width: 760px;
-  padding: 12px 14px;
+  /* Bottom padding reserves the footer strip so the absolutely positioned
+     foot (status + copy) never overlaps text nor drives bubble width. */
+  padding: 12px 14px 28px;
   border: 1px solid var(--border-message);
   border-radius: 12px;
   background: var(--bg-card);
@@ -739,18 +743,23 @@ button.danger:hover {
 }
 
 /* Footer row: status left, copy pinned to the bubble's bottom-right.
-   Flow layout (not absolute) so the button never overlaps message text. */
+   Absolute so short bubbles size to their text only; the reserved
+   padding-bottom keeps the row clear of the message body. */
 .message-foot {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 5px;
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 8px;
 }
 
 .message-copy {
   margin-left: auto;
-  padding: 2px 8px;
-  font-size: 11px;
+  display: flex;
+  align-items: center;
+  padding: 2px 4px;
   color: var(--text-faint);
 }
 

@@ -342,6 +342,31 @@ try {
   const t6 = await sendAndWait('turn6_new_session', '只回复两个字：收到')
   assert(t6.includes('收到'), '新会话首轮回复异常')
 
+  // A two-char reply must not be widened by the copy footer: bubble width
+  // tracks the text only, and copy still sits at the bottom-right.
+  const shortBubble = (await page.evaluate(`(() => {
+    const arts = document.querySelectorAll('.message')
+    const art = arts[arts.length - 1]
+    const a = art.getBoundingClientRect()
+    const t = art.querySelector('.message-text').getBoundingClientRect()
+    const b = art.querySelector('.message-copy').getBoundingClientRect()
+    return {
+      articleW: a.width,
+      textW: t.width,
+      rightGap: a.right - b.right,
+      bottomGap: a.bottom - b.bottom,
+    }
+  })()`)) as { articleW: number; textW: number; rightGap: number; bottomGap: number }
+  assert(
+    shortBubble.articleW - shortBubble.textW <= 30,
+    `短消息气泡被复制行撑宽: ${JSON.stringify(shortBubble)}`,
+  )
+  assert(
+    shortBubble.rightGap >= 0 && shortBubble.rightGap <= 20 && shortBubble.bottomGap >= 0 && shortBubble.bottomGap <= 20,
+    `短气泡复制按钮应在右下角: ${JSON.stringify(shortBubble)}`,
+  )
+  results['short_bubble'] = shortBubble
+
   // --- Turn 9: Esc stops a streaming run -------------------------------------
   // sleep 15 guarantees a long streaming window so Esc lands mid-run
   // deterministically (a fast prose reply could finish before the stop).

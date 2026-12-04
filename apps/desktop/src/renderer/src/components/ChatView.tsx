@@ -15,6 +15,33 @@ import {
 import { activeSessionIdAtom } from '../atoms/session-atoms'
 import { subscribeAgentEvents } from '../lib/agent-events'
 
+function CopyIcon(): React.JSX.Element {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <rect x="9" y="9" width="12" height="12" rx="2" />
+      <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+    </svg>
+  )
+}
+
+function CheckIcon(): React.JSX.Element {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <path d="M4 12.5 9.5 18 20 6" />
+    </svg>
+  )
+}
+
+function AlertIcon(): React.JSX.Element {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7.5v6" />
+      <path d="M12 16.5v.5" />
+    </svg>
+  )
+}
+
 function statusLabel(status: ChatStatus): string {
   switch (status) {
     case 'done':
@@ -343,9 +370,10 @@ export function ChatView(): React.JSX.Element {
                   className="ghost message-copy"
                   disabled={message.status === 'streaming'}
                   onClick={() => void copyMessage(message)}
-                  title="复制这条消息全文"
+                  aria-label={copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制'}
+                  title={copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制这条消息全文'}
                 >
-                  {copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制'}
+                  {copied?.id === message.id ? (copied.ok ? <CheckIcon /> : <AlertIcon />) : <CopyIcon />}
                 </button>
               </div>
             </article>
