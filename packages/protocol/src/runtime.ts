@@ -1,4 +1,4 @@
-import type { AgentChannel, AgentGrant, ChangedFile } from './agent'
+import type { AgentChannel, AgentContext, AgentGrant, ChangedFile } from './agent'
 
 export const RUNTIME_PROTOCOL_VERSION = 1
 
@@ -42,6 +42,7 @@ export interface RuntimePayloadMap {
     input: string
     channel: AgentChannel
     grants: AgentGrant[]
+    context?: AgentContext
   }
   cancelRun: { runId: string }
   respondTool: { runId: string; callId: string; approved: boolean }

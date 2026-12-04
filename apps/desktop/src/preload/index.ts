@@ -1,14 +1,26 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { AGENT_IPC, CHANNEL_IPC, FILE_IPC, IPC, PROJECT_IPC, SESSION_IPC } from '@nioma/protocol'
+import {
+  AGENT_IPC,
+  CHANNEL_IPC,
+  FILE_IPC,
+  IPC,
+  MEMORY_IPC,
+  PROJECT_IPC,
+  SESSION_IPC,
+  SKILL_IPC,
+} from '@nioma/protocol'
 import type {
   ChannelInput,
   ChannelPublic,
   ChannelTestResult,
   FileNode,
   FilePreview,
+  MemoryInput,
+  MemoryItem,
   ProjectInfo,
   RevertResult,
   RuntimeEvent,
+  SkillMeta,
   TurnRecord,
 } from '@nioma/protocol'
 
@@ -41,6 +53,18 @@ const api = {
       ipcRenderer.invoke(CHANNEL_IPC.SAVE, input),
     remove: (id: string): Promise<void> => ipcRenderer.invoke(CHANNEL_IPC.DELETE, id),
     test: (id: string): Promise<ChannelTestResult> => ipcRenderer.invoke(CHANNEL_IPC.TEST, id),
+  },
+  memory: {
+    list: (): Promise<MemoryItem[]> => ipcRenderer.invoke(MEMORY_IPC.LIST),
+    add: (input: MemoryInput): Promise<MemoryItem> => ipcRenderer.invoke(MEMORY_IPC.ADD, input),
+    update: (
+      id: string,
+      patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence'>>,
+    ): Promise<MemoryItem> => ipcRenderer.invoke(MEMORY_IPC.UPDATE, id, patch),
+    remove: (id: string): Promise<void> => ipcRenderer.invoke(MEMORY_IPC.REMOVE, id),
+  },
+  skills: {
+    list: (): Promise<SkillMeta[]> => ipcRenderer.invoke(SKILL_IPC.LIST),
   },
 }
 

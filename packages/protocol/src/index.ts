@@ -7,8 +7,12 @@ export type { FileNode, FilePreview } from './file'
 export { SESSION_IPC } from './session'
 export type { PersistedTurnStatus, RevertResult, TurnRecord } from './session'
 export type { ProjectInfo, SessionInfo } from './project'
-export type { AgentChannel, AgentGrant, ChangedFile } from './agent'
+export type { AgentChannel, AgentContext, AgentGrant, ChangedFile } from './agent'
 export { CHANNEL_IPC } from './channel'
+export { MEMORY_IPC } from './memory'
+export type { MemoryInput, MemoryItem, MemorySource } from './memory'
+export { SKILL_IPC } from './skill'
+export type { Skill, SkillMeta } from './skill'
 export type {
   ChannelInput,
   ChannelIpcChannel,

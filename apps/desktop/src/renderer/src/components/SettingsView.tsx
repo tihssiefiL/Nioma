@@ -4,6 +4,8 @@ import type {
   ChannelTestResult,
   ProviderType,
 } from '@nioma/protocol'
+import { MemoryPanel } from './MemoryPanel'
+import { SkillsPanel } from './SkillsPanel'
 
 const PRESETS: Record<ProviderType, { label: string; baseUrl: string; modelId: string }> = {
   deepseek: {
@@ -302,6 +304,9 @@ export function SettingsView(): React.JSX.Element {
           </div>
         </form>
       ) : null}
+
+      <MemoryPanel />
+      <SkillsPanel />
     </section>
   )
 }

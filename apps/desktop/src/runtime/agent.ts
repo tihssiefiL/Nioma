@@ -4,6 +4,7 @@ import {
   createRuntimeResponse,
   isRuntimeRequest,
   type AgentChannel,
+  type AgentContext,
   type RuntimeEvent,
   type RuntimeRequest,
   type RuntimeResponse,
@@ -13,6 +14,9 @@ import type { AgentSession } from '@earendil-works/pi-coding-agent'
 import type { WorkspaceGrant } from '../main/services/workspace'
 import { getConfigDir } from '../main/config-paths'
 import { compactToolInput, summarizeToolResult } from '../main/services/tool-events'
+import { buildPrompt } from '../main/services/prompt-context'
+import { SkillStore } from '../main/services/skill-store'
+import { createSkillTool } from '../main/services/granted-skill'
 
 interface BootstrapMessage {
   type: 'bootstrap'
@@ -26,6 +30,7 @@ interface ActiveRun {
 
 export interface AgentRunOptions {
   grants: Array<{ root: string; mode: 'read' | 'write' }>
+  context?: AgentContext
 }
 
 let port: Electron.MessagePortMain | null = null
@@ -70,7 +75,9 @@ async function runAgent(
     const { ChangeCollector, createGrantedWriteTool, createGrantedEditTool } = await import(
       '../main/services/granted-write-tools'
     )
+    const typebox = await import('typebox')
     const collector = new ChangeCollector(join(getConfigDir(), 'backups', runId))
+    const skillStore = new SkillStore()
     const steps = new Map<string, ToolStep>()
 
     const modelRuntime = await ModelRuntime.create()
@@ -108,6 +115,7 @@ async function runAgent(
         createGrantedWriteTool(grants, collector, pi),
         createGrantedEditTool(grants, collector, pi),
         createGrantedBashTool(grants, pi),
+        createSkillTool(skillStore, pi, typebox),
       ],
     })
 
@@ -153,7 +161,7 @@ async function runAgent(
       }
     })
 
-    await session.prompt(input)
+    await session.prompt(buildPrompt(options.context, input))
 
     const cancelled = activeRun?.cancelled ?? false
     emit({
@@ -223,6 +231,7 @@ function handleRequest(request: RuntimeRequest): void {
       })
       void runAgent(runId, request.payload.input, request.payload.channel, {
         grants: request.payload.grants,
+        context: request.payload.context,
       })
       break
     }

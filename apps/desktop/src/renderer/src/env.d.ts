@@ -4,9 +4,12 @@ import type {
   ChannelTestResult,
   FileNode,
   FilePreview,
+  MemoryInput,
+  MemoryItem,
   ProjectInfo,
   RevertResult,
   RuntimeEvent,
+  SkillMeta,
   TurnRecord,
 } from '@nioma/protocol'
 
@@ -40,6 +43,18 @@ declare global {
         save(input: ChannelInput): Promise<ChannelPublic>
         remove(id: string): Promise<void>
         test(id: string): Promise<ChannelTestResult>
+      }
+      memory: {
+        list(): Promise<MemoryItem[]>
+        add(input: MemoryInput): Promise<MemoryItem>
+        update(
+          id: string,
+          patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence'>>,
+        ): Promise<MemoryItem>
+        remove(id: string): Promise<void>
+      }
+      skills: {
+        list(): Promise<SkillMeta[]>
       }
     }
   }

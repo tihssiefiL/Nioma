@@ -12,7 +12,11 @@ import { ProjectSessionStore } from './services/project-session-store'
 import { SessionLog } from './services/session-log'
 import { registerSessionIpc } from './ipc/session'
 import { registerFileIpc } from './ipc/files'
+import { registerMemoryIpc } from './ipc/memory'
+import { registerSkillIpc } from './ipc/skill'
 import { FileService } from './services/file-service'
+import { MemoryStore } from './services/memory-store'
+import { SkillStore } from './services/skill-store'
 import { FileSecretStore } from './storage/file-secret-store'
 
 const runtime = new AgentRuntimeClient()
@@ -67,6 +71,8 @@ app.whenReady().then(() => {
   const projectStore = new ProjectSessionStore()
   const sessionLog = new SessionLog()
   const fileService = new FileService()
+  const memoryStore = new MemoryStore()
+  const skillStore = new SkillStore()
 
   ipcMain.handle(IPC.PING, () => 'pong')
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
@@ -86,10 +92,20 @@ app.whenReady().then(() => {
       })
     }
   })
-  registerAgentIpc(channelService, projectStore, runtime, () => agentEvents.splice(0), sessionLog)
+  registerAgentIpc(
+    channelService,
+    projectStore,
+    runtime,
+    () => agentEvents.splice(0),
+    sessionLog,
+    memoryStore,
+    skillStore,
+  )
   registerProjectIpc(projectStore)
   registerSessionIpc(sessionLog, projectStore)
   registerFileIpc(projectStore, fileService)
+  registerMemoryIpc(memoryStore)
+  registerSkillIpc(skillStore)
 
   createWindow()
 
