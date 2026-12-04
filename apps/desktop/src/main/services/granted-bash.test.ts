@@ -1,10 +1,17 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import * as pi from '@earendil-works/pi-coding-agent'
-import { assertSafeCommand, createGrantedBashTool, wrapWithCwdGuard } from './granted-bash'
+import {
+  assertSafeCommand,
+  buildSandboxProfile,
+  createGrantedBashTool,
+  shellQuote,
+  wrapWithCwdGuard,
+  wrapWithSandbox,
+} from './granted-bash'
 import type { WorkspaceGrant } from './workspace'
 
 let tempDir: string | null = null
@@ -127,5 +134,96 @@ describe('wrapWithCwdGuard (real bash)', () => {
     const result = run(tricky, 'echo tricky-ok')
     expect(result.status).toBe(0)
     expect(result.stdout).toContain('tricky-ok')
+  })
+})
+
+describe('seatbelt write sandbox (real sandbox-exec)', () => {
+  let outsideDir: string | null = null
+
+  afterEach(() => {
+    if (outsideDir) rmSync(outsideDir, { recursive: true, force: true })
+    outsideDir = null
+  })
+
+  function sandboxRun(root: string, command: string) {
+    const wrapped = wrapWithSandbox(wrapWithCwdGuard(command, [root]), [root])
+    const result = spawnSync('/bin/bash', ['-c', wrapped], { cwd: root, encoding: 'utf8' })
+    return {
+      status: result.status ?? -1,
+      stdout: result.stdout ?? '',
+      stderr: result.stderr ?? '',
+    }
+  }
+
+  it.skipIf(process.platform !== 'darwin')('allows writes inside the granted root', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-sbx-'))
+    const root = realpathSync(tempDir)
+
+    const result = sandboxRun(root, 'echo hello > inside.txt && cat inside.txt')
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('hello')
+  })
+
+  it.skipIf(process.platform !== 'darwin')('denies absolute-path writes outside grants', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-sbx-'))
+    const root = realpathSync(tempDir)
+    // A real directory outside every allowed zone (home, not temp).
+    outsideDir = mkdtempSync(join(homedir(), '.nioma-sbx-outside-'))
+    const target = join(realpathSync(outsideDir), 'pwned.txt')
+
+    const result = sandboxRun(root, `echo pwned > ${target}`)
+    expect(result.status).not.toBe(0)
+    expect(result.stderr.toLowerCase()).toContain('not permitted')
+    expect(existsSync(target)).toBe(false)
+  })
+
+  it.skipIf(process.platform !== 'darwin')('keeps /dev/null and system temp writable', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-sbx-'))
+    const root = realpathSync(tempDir)
+
+    expect(sandboxRun(root, 'echo x > /dev/null').status).toBe(0)
+    const mktemp = sandboxRun(root, 'f=$(mktemp) && echo ok > "$f" && cat "$f"')
+    expect(mktemp.status).toBe(0)
+    expect(mktemp.stdout).toContain('ok')
+  })
+
+  it.skipIf(process.platform !== 'darwin')('still contains cd escapes inside the sandbox', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-sbx-'))
+    const root = realpathSync(tempDir)
+
+    const result = sandboxRun(root, 'cd /tmp && echo escaped')
+    expect(result.status).toBe(126)
+    expect(result.stderr).toContain('NIOMA_PATH_GUARD')
+  })
+
+  it.skipIf(process.platform !== 'darwin')('allows reads outside grants (toolchain compatibility)', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-sbx-'))
+    const root = realpathSync(tempDir)
+
+    const result = sandboxRun(root, 'head -c 20 /etc/hosts')
+    expect(result.status).toBe(0)
+    expect(result.stdout.length).toBeGreaterThan(0)
+  })
+})
+
+describe('sandbox profile helpers', () => {
+  it('builds a deny-writes profile with granted roots and temp zones', () => {
+    const profile = buildSandboxProfile(['/proj/a', '/proj/b'], '/Users/tester')
+    expect(profile).toContain('(version 1)')
+    expect(profile).toContain('(deny file-write*)')
+    expect(profile).toContain('(allow file-write* (subpath "/proj/a"))')
+    expect(profile).toContain('(allow file-write* (subpath "/proj/b"))')
+    expect(profile).toContain('(subpath "/private/var/folders")')
+    expect(profile).toContain('(subpath "/Users/tester/.npm"))')
+    expect(profile).toContain('(literal "/dev/null")')
+    // deny must come before the re-allows (later rules win in SBPL)
+    expect(profile.indexOf('(deny file-write*)')).toBeLessThan(profile.indexOf('(subpath "/proj/a")'))
+  })
+
+  it('escapes SBPL strings and shell single quotes', () => {
+    const profile = buildSandboxProfile(['/pro"j\\x'])
+    expect(profile).toContain('(subpath "/pro\\"j\\\\x")')
+    expect(shellQuote("a'b")).toBe("'a'\\''b'")
+    expect(shellQuote('plain')).toBe("'plain'")
   })
 })
