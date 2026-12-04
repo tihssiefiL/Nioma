@@ -241,6 +241,31 @@ try {
   )
   results['turn10_sandbox'] = { denied: true, deniedInSteps }
 
+  // --- Turn 11: 20-tool-call long task stress --------------------------------
+  const stressStart = Date.now()
+  await sendAndWait(
+    'turn11_stress',
+    '只用 write 工具，连续调用 20 次，逐个创建 stress/f01.txt 到 stress/f20.txt 共 20 个文件，' +
+      '每个文件的内容就是它自己的文件名（如 f01.txt 的内容是 f01.txt）。' +
+      '一次 write 调用只创建一个文件，不要用 bash，不要合并。完成后回复创建了多少个文件。',
+  )
+  const stressSeconds = Math.round((Date.now() - stressStart) / 1000)
+  const steps11 = await turnSteps()
+  assert(steps11.length >= 20, `turn11 工具步骤应 ≥20，实际 ${steps11.length}`)
+  let stressFiles = 0
+  for (let i = 1; i <= 20; i += 1) {
+    const name = `f${String(i).padStart(2, '0')}.txt`
+    const path = join(project, 'stress', name)
+    if (existsSync(path) && readFileSync(path, 'utf8').trim() === name) stressFiles += 1
+  }
+  assert(stressFiles === 20, `turn11 应创建 20 个内容正确的文件，实际 ${stressFiles}`)
+  // UI must stay usable: step timeline rendered, change cards present.
+  const renderedSteps = await page.locator('.step-item').count()
+  assert(renderedSteps >= 20, `turn11 步骤时间线应渲染 ≥20 项，实际 ${renderedSteps}`)
+  const changeCards = await page.locator('.change-item').count()
+  assert(changeCards >= 20, `turn11 改动卡应 ≥20 个文件，实际 ${changeCards}`)
+  results['turn11_stress'] = { steps: steps11.length, files: stressFiles, seconds: stressSeconds }
+
   // --- multi-session: create, switch, isolate, switch back ------------------
   const sessionsBefore = (await page.evaluate('window.nioma.session.list()')) as Array<{
     id: string
@@ -320,11 +345,11 @@ try {
   results['multi_session'] = { sessions: 2, isolated: true, restored: true }
 
   // --- history persistence --------------------------------------------------
-  // Seven model turns in the first session (revert is a UI action, not a chat turn).
+  // Eight model turns in the first session (revert is a UI action, not a chat turn).
   const history = (await page.evaluate(
     `window.nioma.session.history(${JSON.stringify(firstSession.id)})`,
   )) as Array<{ status: string }>
-  assert(history.length === 7, `历史应为 7 轮，实际 ${history.length}`)
+  assert(history.length === 8, `历史应为 8 轮，实际 ${history.length}`)
   assert(history.every((t) => t.status === 'done'), '历史中存在非 done 轮次')
   results['history'] = { turns: history.length }
 
