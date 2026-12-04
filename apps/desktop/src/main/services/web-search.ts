@@ -1,5 +1,5 @@
 import { BrowserWindow } from 'electron'
-import type { WebSearchResult } from '@nioma/protocol'
+import { describeError, type WebSearchResult } from '@nioma/protocol'
 
 const SEARCH_TIMEOUT_MS = 25_000
 const DEFAULT_MAX_RESULTS = 8
@@ -72,7 +72,7 @@ export function webSearch(query: string, maxResults = DEFAULT_MAX_RESULTS): Prom
 
 async function searchOnce(query: string, maxResults: number): Promise<WebSearchResult[]> {
   const trimmed = query.trim()
-  if (!trimmed) throw new Error('SEARCH_EMPTY_QUERY: 搜索词不能为空')
+  if (!trimmed) throw new Error(describeError('SEARCH_EMPTY_QUERY'))
 
   const win = new BrowserWindow({
     show: false,
@@ -94,7 +94,7 @@ async function searchOnce(query: string, maxResults: number): Promise<WebSearchR
     const raw: unknown = await win.webContents.executeJavaScript(EXTRACT_SCRIPT, true)
     const results = normalizeResults(raw, Math.max(1, Math.min(maxResults, 20)))
     if (results.length === 0) {
-      throw new Error('SEARCH_EMPTY: 搜索页未返回结果（可能触发验证码或页面结构变化）')
+      throw new Error(describeError('SEARCH_EMPTY'))
     }
     return results
   } finally {
@@ -106,7 +106,7 @@ function loadWithTimeout(win: BrowserWindow, url: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup()
-      reject(new Error('SEARCH_TIMEOUT: 搜索页加载超时'))
+      reject(new Error(describeError('SEARCH_TIMEOUT')))
     }, SEARCH_TIMEOUT_MS)
 
     const onFinish = () => {
@@ -123,7 +123,7 @@ function loadWithTimeout(win: BrowserWindow, url: string): Promise<void> {
       // Ignore subresource failures and aborted loads (redirect churn).
       if (!isMainFrame || code === -3) return
       cleanup()
-      reject(new Error(`SEARCH_FAILED: 搜索页加载失败（${code} ${description}）`))
+      reject(new Error(describeError('SEARCH_FAILED', `${code} ${description}`)))
     }
     const cleanup = () => {
       clearTimeout(timer)
@@ -135,7 +135,7 @@ function loadWithTimeout(win: BrowserWindow, url: string): Promise<void> {
     win.webContents.once('did-fail-load', onFail)
     void win.loadURL(url).catch((error: unknown) => {
       cleanup()
-      reject(new Error(`SEARCH_FAILED: ${error instanceof Error ? error.message : String(error)}`))
+      reject(new Error(describeError('SEARCH_FAILED', error instanceof Error ? error.message : String(error))))
     })
   })
 }

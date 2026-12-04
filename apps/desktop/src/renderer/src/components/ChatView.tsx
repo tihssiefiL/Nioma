@@ -379,7 +379,7 @@ export function ChatView(): React.JSX.Element {
         />
         <div className="composer-actions">
           {status === 'streaming' ? (
-            <button type="button" onClick={() => void stop()}>
+            <button type="button" onClick={() => void stop()} title="停止 (Esc)">
               停止
             </button>
           ) : (

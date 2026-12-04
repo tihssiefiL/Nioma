@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react'
+import { useSetAtom } from 'jotai'
+import { activeSessionIdAtom, sessionsAtom } from './atoms/session-atoms'
 import { ChatView } from './components/ChatView'
 import { FilePanel } from './components/FilePanel'
 import { ProjectList } from './components/ProjectList'
@@ -12,6 +14,45 @@ export function App(): React.JSX.Element {
   const [view, setView] = useState<View>('chat')
   const [state, setState] = useState<PingState>('checking')
   const [runtime, setRuntime] = useState('checking')
+  const setSessions = useSetAtom(sessionsAtom)
+  const setActiveId = useSetAtom(activeSessionIdAtom)
+
+  // Global shortcuts: Cmd/Ctrl+N new session, Cmd/Ctrl+, settings, Esc stop.
+  useEffect(() => {
+    async function newSession(): Promise<void> {
+      try {
+        const session = await window.nioma.session.create()
+        setSessions(await window.nioma.session.list())
+        setActiveId(session.id)
+        setView('chat')
+      } catch (cause) {
+        console.error(cause)
+      }
+    }
+
+    function onKeyDown(event: KeyboardEvent): void {
+      if (event.isComposing) return
+      const mod = event.metaKey || event.ctrlKey
+
+      if (mod && event.key.toLowerCase() === 'n') {
+        event.preventDefault()
+        void newSession()
+        return
+      }
+      if (mod && event.key === ',') {
+        event.preventDefault()
+        setView((current) => (current === 'settings' ? 'chat' : 'settings'))
+        return
+      }
+      if (event.key === 'Escape' && !mod && view === 'chat') {
+        // No-op when idle; the runtime ignores cancel without an active run.
+        void window.nioma.agent.stop().catch(() => undefined)
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [setSessions, setActiveId, view])
 
   useEffect(() => {
     let cancelled = false
@@ -67,6 +108,7 @@ export function App(): React.JSX.Element {
             type="button"
             className={view === 'settings' ? 'nav-item active' : 'nav-item'}
             onClick={() => setView('settings')}
+            title="设置 (⌘,)"
           >
             设置
           </button>

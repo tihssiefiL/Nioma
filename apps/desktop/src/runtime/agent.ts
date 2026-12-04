@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import {
   createHostRequest,
   createRuntimeResponse,
+  describeError,
   isRuntimeRequest,
   isRuntimeResponse,
   type AgentChannel,
@@ -280,7 +281,7 @@ function handleRequest(request: RuntimeRequest): void {
 
     case 'startRun': {
       if (activeRun) {
-        fail(request, 'RUN_IN_PROGRESS', '已有会话正在运行')
+        fail(request, 'RUN_IN_PROGRESS', describeError('RUN_IN_PROGRESS'))
         break
       }
 

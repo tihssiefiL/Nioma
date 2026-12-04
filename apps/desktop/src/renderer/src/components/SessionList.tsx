@@ -53,7 +53,7 @@ export function SessionList(): React.JSX.Element {
     <section className="projects">
       <header className="projects-header">
         <span>会话</span>
-        <button type="button" className="ghost" onClick={() => void create()} title="新建会话">
+        <button type="button" className="ghost" onClick={() => void create()} title="新建会话 (⌘N)">
           +
         </button>
       </header>

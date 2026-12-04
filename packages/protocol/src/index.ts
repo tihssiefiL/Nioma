@@ -15,6 +15,8 @@ export { SKILL_IPC } from './skill'
 export type { Skill, SkillInfo, SkillMeta, SkillUsageInfo } from './skill'
 export { createHostRequest, isHostRequest, HOST_METHODS } from './host'
 export type { HostMethod, HostPayloadMap, HostRequest, WebSearchResult } from './host'
+export { describeError, ERROR_CODES } from './errors'
+export type { ErrorCode } from './errors'
 export type {
   ChannelInput,
   ChannelIpcChannel,

@@ -1,5 +1,6 @@
 import { realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
+import { describeError } from '@nioma/protocol'
 
 const PATH_OUTSIDE_GRANT = 'PATH_OUTSIDE_GRANT'
 
@@ -51,7 +52,7 @@ export function assertInsideGrant(
   })
 
   if (!hit) {
-    throw new Error(PATH_OUTSIDE_GRANT)
+    throw new Error(describeError('PATH_OUTSIDE_GRANT', path))
   }
 
   const root = toReal(hit.root)
@@ -65,7 +66,7 @@ export function assertInsideGrant(
 export function assertWriteGrant(path: string, grants: WorkspaceGrant[]): void {
   const { grant } = assertInsideGrant(path, grants)
   if (grant.mode !== 'write') {
-    throw new Error('GRANT_READ_ONLY')
+    throw new Error(describeError('GRANT_READ_ONLY', path))
   }
 }
 

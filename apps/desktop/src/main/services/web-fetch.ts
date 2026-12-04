@@ -48,10 +48,10 @@ export function assertPublicUrl(raw: string): URL {
   try {
     url = new URL(raw)
   } catch {
-    throw new Error(`无效的 URL: ${raw}`)
+    throw new Error(`FETCH_INVALID_URL: 无效的 URL: ${raw}`)
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new Error(`只支持 http/https，拒绝: ${url.protocol}`)
+    throw new Error(`FETCH_SCHEME: 只支持 http/https，拒绝: ${url.protocol}`)
   }
   // WHATWG URL keeps IPv6 brackets and trailing dots in hostname; normalize
   // both so literal checks and downstream fetches see the bare host.
@@ -59,12 +59,12 @@ export function assertPublicUrl(raw: string): URL {
     .replace(/^\[|\]$/g, '')
     .replace(/\.$/, '')
     .toLowerCase()
-  if (!hostname) throw new Error('URL 缺少主机名')
+  if (!hostname) throw new Error('FETCH_INVALID_URL: URL 缺少主机名')
   if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
-    throw new Error('拒绝访问本机地址')
+    throw new Error('FETCH_PRIVATE_ADDRESS: 拒绝访问本机地址')
   }
   if (isIP(hostname) && isPrivateAddress(hostname)) {
-    throw new Error(`拒绝访问内网/保留地址: ${hostname}`)
+    throw new Error(`FETCH_PRIVATE_ADDRESS: 拒绝访问内网/保留地址: ${hostname}`)
   }
   url.hostname = hostname
   return url
@@ -84,12 +84,12 @@ export async function assertResolvesPublic(hostname: string): Promise<void> {
   try {
     addresses = await lookup(bare, { all: true })
   } catch {
-    throw new Error(`域名无法解析: ${bare}`)
+    throw new Error(`FETCH_DNS: 域名无法解析: ${bare}`)
   }
-  if (addresses.length === 0) throw new Error(`域名无法解析: ${bare}`)
+  if (addresses.length === 0) throw new Error(`FETCH_DNS: 域名无法解析: ${bare}`)
   for (const { address } of addresses) {
     if (isPrivateAddress(address)) {
-      throw new Error(`域名 ${bare} 解析到内网/保留地址，拒绝访问`)
+      throw new Error(`FETCH_DNS: 域名 ${bare} 解析到内网/保留地址，拒绝访问`)
     }
   }
 }
@@ -165,7 +165,7 @@ async function readBodyCapped(response: Response): Promise<Buffer> {
       if (!value) continue
       total += value.byteLength
       if (total > MAX_BYTES) {
-        throw new Error(`响应超过 ${MAX_BYTES} 字节上限，已中止`)
+        throw new Error(`FETCH_TOO_LARGE: 响应超过 ${MAX_BYTES} 字节上限，已中止`)
       }
       chunks.push(value)
     }
@@ -202,15 +202,15 @@ export async function fetchPage(rawUrl: string): Promise<FetchPageResult> {
 
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location')
-      if (!location) throw new Error(`重定向 ${response.status} 缺少 Location`)
-      if (hop >= MAX_REDIRECTS) throw new Error(`重定向超过 ${MAX_REDIRECTS} 次上限`)
+      if (!location) throw new Error(`FETCH_REDIRECT: 重定向 ${response.status} 缺少 Location`)
+      if (hop >= MAX_REDIRECTS) throw new Error(`FETCH_REDIRECT: 重定向超过 ${MAX_REDIRECTS} 次上限`)
       url = assertPublicUrl(new URL(location, url).toString())
       await assertResolvesPublic(url.hostname)
       continue
     }
 
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status} ${response.statusText}（${url.toString()}）`)
+      throw new Error(`FETCH_HTTP: HTTP ${response.status} ${response.statusText}（${url.toString()}）`)
     }
 
     const contentType = response.headers.get('content-type') ?? ''
@@ -218,7 +218,7 @@ export async function fetchPage(rawUrl: string): Promise<FetchPageResult> {
     const isHtml = /text\/html|application\/xhtml/i.test(contentType)
     const isText = /text\/|application\/(json|xml|javascript)/i.test(contentType)
     if (!isHtml && !isText && contentType !== '') {
-      throw new Error(`不支持的内容类型: ${contentType}（只处理 HTML/文本）`)
+      throw new Error(`FETCH_CONTENT_TYPE: 不支持的内容类型: ${contentType}（只处理 HTML/文本）`)
     }
 
     const decoded = decodeBody(bytes, contentType)

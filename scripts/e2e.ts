@@ -246,6 +246,22 @@ try {
   const t6 = await sendAndWait('turn6_new_session', '只回复两个字：收到')
   assert(t6.includes('收到'), '新会话首轮回复异常')
 
+  // --- Turn 9: Esc stops a streaming run -------------------------------------
+  await page.fill('textarea', '写一篇关于秋天的 800 字散文，慢慢写。')
+  await page.getByRole('button', { name: '发送' }).click()
+  await page.waitForFunction(
+    () => document.querySelector('.chat')?.getAttribute('data-state')?.includes(':streaming'),
+    undefined,
+    { timeout: 30_000 },
+  )
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(
+    () => (document.querySelector('.chat')?.getAttribute('data-state') ?? '').endsWith(':stopped'),
+    undefined,
+    { timeout: 30_000 },
+  )
+  results['turn9_esc_stop'] = { stopped: true }
+
   // Switch back via the sidebar; the old history must be restored.
   await page
     .locator('section.projects')
@@ -265,7 +281,11 @@ try {
   const newHistory = (await page.evaluate(
     `window.nioma.session.history(${JSON.stringify(created.id)})`,
   )) as Array<{ status: string }>
-  assert(newHistory.length === 1 && newHistory[0]?.status === 'done', '新会话历史应独立为 1 轮')
+  assert(newHistory.length === 2, `新会话历史应独立为 2 轮，实际 ${newHistory.length}`)
+  assert(
+    newHistory.some((t) => t.status === 'done') && newHistory.some((t) => t.status === 'stopped'),
+    '新会话历史应含 done 与 stopped 各一轮',
+  )
   results['multi_session'] = { sessions: 2, isolated: true, restored: true }
 
   // --- history persistence --------------------------------------------------

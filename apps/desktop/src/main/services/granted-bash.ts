@@ -1,4 +1,5 @@
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
+import { describeError } from '@nioma/protocol'
 import { assertInsideGrant, toReal, type WorkspaceGrant } from './workspace'
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
@@ -16,7 +17,7 @@ const BLOCKED_COMMANDS: RegExp[] = [
 export function assertSafeCommand(command: string): void {
   for (const pattern of BLOCKED_COMMANDS) {
     if (pattern.test(command)) {
-      throw new Error('BLOCKED_COMMAND')
+      throw new Error(describeError('BLOCKED_COMMAND'))
     }
   }
 }

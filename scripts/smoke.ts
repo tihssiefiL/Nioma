@@ -106,6 +106,20 @@ try {
   if (memoryHeading < 1 || skillsHeading < 1) throw new Error('settings panels not rendered')
   if (skillItem < 1 || skillUnused < 1) throw new Error('skill usage not rendered in panel')
 
+  // Shortcuts: Cmd+, toggles settings/chat, Cmd+N creates a session.
+  const sessionsBefore = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
+  await page.keyboard.press('Meta+,')
+  await page.getByRole('heading', { name: '模型配置' }).waitFor({ state: 'detached', timeout: 10_000 })
+  await page.keyboard.press('Meta+n')
+  await page.getByRole('button', { name: '新会话' }).waitFor({ timeout: 10_000 })
+  const sessionsAfter = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
+  if (sessionsAfter.length !== sessionsBefore.length + 1) {
+    throw new Error('Cmd+N did not create a session')
+  }
+  await page.keyboard.press('Meta+,')
+  await page.getByRole('heading', { name: '模型配置' }).waitFor({ timeout: 10_000 })
+  console.log('shortcuts: ok')
+
   console.log('smoke: ok')
 } finally {
   await app.close()
