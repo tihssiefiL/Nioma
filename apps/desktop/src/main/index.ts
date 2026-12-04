@@ -18,6 +18,7 @@ import { FileService } from './services/file-service'
 import { MemoryStore } from './services/memory-store'
 import { SkillStore } from './services/skill-store'
 import { FileSecretStore } from './storage/file-secret-store'
+import { webSearch } from './services/web-search'
 
 const runtime = new AgentRuntimeClient()
 
@@ -79,6 +80,12 @@ app.whenReady().then(() => {
   registerChannelIpc(channelService)
   const agentEvents: RuntimeEvent[] = []
   const runSessions = new Map<string, string>()
+  runtime.onHostRequest(async (request) => {
+    switch (request.method) {
+      case 'webSearch':
+        return webSearch(request.payload.query, request.payload.maxResults)
+    }
+  })
   runtime.onEvent((event) => {
     agentEvents.push(event)
     if (agentEvents.length > 1000) agentEvents.shift()

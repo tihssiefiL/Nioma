@@ -13,6 +13,8 @@ export { MEMORY_IPC } from './memory'
 export type { MemoryInput, MemoryItem, MemorySource } from './memory'
 export { SKILL_IPC } from './skill'
 export type { Skill, SkillInfo, SkillMeta, SkillUsageInfo } from './skill'
+export { createHostRequest, isHostRequest, HOST_METHODS } from './host'
+export type { HostMethod, HostPayloadMap, HostRequest, WebSearchResult } from './host'
 export type {
   ChannelInput,
   ChannelIpcChannel,

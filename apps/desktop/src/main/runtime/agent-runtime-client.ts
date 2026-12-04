@@ -4,11 +4,14 @@ import { MessageChannelMain, utilityProcess } from 'electron'
 import type { MessagePortMain, UtilityProcess } from 'electron'
 import {
   createRuntimeRequest,
+  createRuntimeResponse,
+  isHostRequest,
   isRuntimeEvent,
   isRuntimeResponse,
   type AgentChannel,
   type AgentContext,
   type AgentGrant,
+  type HostRequest,
   type RuntimeEvent,
   type RuntimeMethod,
   type RuntimePayloadMap,
@@ -29,10 +32,16 @@ export class AgentRuntimeClient {
   private readonly pending = new Map<string, PendingRequest>()
   private readonly bootId = randomUUID()
   private eventHandler: ((event: RuntimeEvent) => void) | null = null
+  private hostHandler: ((request: HostRequest) => Promise<unknown>) | null = null
   private lastRunId: string | null = null
 
   onEvent(handler: (event: RuntimeEvent) => void): void {
     this.eventHandler = handler
+  }
+
+  /** Handle reverse RPC from the runtime (e.g. webSearch via hidden window). */
+  onHostRequest(handler: (request: HostRequest) => Promise<unknown>): void {
+    this.hostHandler = handler
   }
 
   async start(): Promise<void> {
@@ -117,9 +126,32 @@ export class AgentRuntimeClient {
       return
     }
 
+    if (isHostRequest(value)) {
+      void this.handleHostRequest(value)
+      return
+    }
+
     if (isRuntimeEvent(value)) {
       if (value.type === 'run.finished') this.lastRunId = null
       this.eventHandler?.(value)
+    }
+  }
+
+  private async handleHostRequest(request: HostRequest): Promise<void> {
+    const port = this.port
+    if (!port) return
+
+    try {
+      if (!this.hostHandler) throw new Error('No host handler registered')
+      const result = await this.hostHandler(request)
+      port.postMessage(createRuntimeResponse(request.id, true, result))
+    } catch (error) {
+      port.postMessage(
+        createRuntimeResponse(request.id, false, undefined, {
+          code: 'HOST_REQUEST_FAILED',
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      )
     }
   }
 

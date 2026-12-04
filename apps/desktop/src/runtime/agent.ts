@@ -1,14 +1,19 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import {
+  createHostRequest,
   createRuntimeResponse,
   isRuntimeRequest,
+  isRuntimeResponse,
   type AgentChannel,
   type AgentContext,
+  type HostMethod,
+  type HostPayloadMap,
   type RuntimeEvent,
   type RuntimeRequest,
   type RuntimeResponse,
   type ToolStep,
+  type WebSearchResult,
 } from '@nioma/protocol'
 import type { AgentSession } from '@earendil-works/pi-coding-agent'
 import { toReal, type WorkspaceGrant } from '../main/services/workspace'
@@ -18,6 +23,7 @@ import { createToolGuard, withSpill } from '../main/services/tool-governance'
 import { buildPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
+import { createWebSearchTool } from '../main/services/granted-web-search'
 
 interface BootstrapMessage {
   type: 'bootstrap'
@@ -36,6 +42,40 @@ export interface AgentRunOptions {
 
 let port: Electron.MessagePortMain | null = null
 let activeRun: ActiveRun | null = null
+
+/** Pending reverse-RPC calls to the host (main process). */
+const hostPending = new Map<
+  string,
+  { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
+>()
+const HOST_REQUEST_TIMEOUT_MS = 45_000
+
+function requestHost<M extends HostMethod>(
+  method: M,
+  payload: HostPayloadMap[M],
+): Promise<unknown> {
+  const currentPort = port
+  if (!currentPort) return Promise.reject(new Error('Runtime port is not ready'))
+
+  const id = randomUUID()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      hostPending.delete(id)
+      reject(new Error(`Host request timed out: ${method}`))
+    }, HOST_REQUEST_TIMEOUT_MS)
+    hostPending.set(id, { resolve, reject, timer })
+    currentPort.postMessage(createHostRequest(id, method, payload))
+  })
+}
+
+function handleHostResponse(response: RuntimeResponse): void {
+  const pending = hostPending.get(response.id)
+  if (!pending) return
+  hostPending.delete(response.id)
+  clearTimeout(pending.timer)
+  if (response.ok) pending.resolve(response.result)
+  else pending.reject(new Error(response.error?.message ?? 'Host request failed'))
+}
 
 function respond(response: RuntimeResponse): void {
   port?.postMessage(response)
@@ -124,6 +164,10 @@ async function runAgent(
       createGrantedBashTool(grants, pi),
       createSkillTool(skillStore, pi, typebox),
       createWebFetchTool(pi, typebox),
+      createWebSearchTool(pi, typebox, async (query, maxResults) => {
+        const result = await requestHost('webSearch', { query, maxResults })
+        return Array.isArray(result) ? (result as WebSearchResult[]) : []
+      }),
     ]
 
     const created = await createAgentSession({
@@ -134,7 +178,7 @@ async function runAgent(
       // Explicit allowlist: only the granted custom tools below may run.
       // Without this, Pi enables its own built-in read/bash/edit/write,
       // which would bypass WorkspaceGrant checks.
-      tools: ['read', 'grep', 'find', 'write', 'edit', 'bash', 'skill', 'web_fetch'],
+      tools: ['read', 'grep', 'find', 'write', 'edit', 'bash', 'skill', 'web_fetch', 'web_search'],
       customTools: rawTools.map((tool) => guard(withSpill(tool, spillRoot))),
     })
 
@@ -286,6 +330,7 @@ process.parentPort.on('message', (event: Electron.MessageEvent) => {
   nextPort.on('message', (messageEvent: Electron.MessageEvent) => {
     const value: unknown = messageEvent.data
     if (isRuntimeRequest(value)) handleRequest(value)
+    else if (isRuntimeResponse(value)) handleHostResponse(value)
   })
   nextPort.start()
 

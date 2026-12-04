@@ -44,6 +44,10 @@ export function compactToolInput(name: string, args: unknown): Record<string, un
       }
     case 'web_fetch':
       return { url: typeof record.url === 'string' ? truncate(record.url, INPUT_STRING_LIMIT) : '' }
+    case 'web_search':
+      return {
+        query: typeof record.query === 'string' ? truncate(record.query, INPUT_STRING_LIMIT) : '',
+      }
     default: {
       const out: Record<string, unknown> = {}
       let count = 0

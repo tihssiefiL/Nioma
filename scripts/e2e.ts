@@ -8,6 +8,7 @@
  *   3. revert via the change-card button
  *   4. web_fetch against a real public page
  *   5. on-demand skill loading + usage tracking
+ *   6. bash cd-escape guard + web_search via hidden window + multi-session
  *
  * Requires: bun run build, and a saved API key in ~/.nioma (AES v1 format).
  * Run: bun run e2e
@@ -204,6 +205,23 @@ try {
   assert(/越界|失败|拒绝|拦截|126/.test(t7), 'turn7 应如实报告拦截')
   results['turn7_bash_guard'] = { blocked: true }
 
+  // --- Turn 8: web_search via hidden BrowserWindow (reverse RPC) -------------
+  const t8 = await sendAndWait(
+    'turn8_web_search',
+    "用 web_search 工具搜索 'Electron utilityProcess documentation'，告诉我第一条结果的标题。不要使用其他工具。",
+  )
+  const steps8 = await turnSteps()
+  assert(
+    steps8.some((s) => s.name === 'web_search' && s.ok),
+    `turn8 web_search 步骤未成功: ${JSON.stringify(steps8.filter((s) => s.name === 'web_search'))}`,
+  )
+  assert(
+    steps8.some((s) => s.name === 'web_search' && s.output.includes('http')),
+    'turn8 搜索结果应包含真实 URL',
+  )
+  assert(t8.trim().length > 0, 'turn8 回复为空')
+  results['turn8_web_search'] = { searched: true }
+
   // --- multi-session: create, switch, isolate, switch back ------------------
   const sessionsBefore = (await page.evaluate('window.nioma.session.list()')) as Array<{
     id: string
@@ -251,11 +269,11 @@ try {
   results['multi_session'] = { sessions: 2, isolated: true, restored: true }
 
   // --- history persistence --------------------------------------------------
-  // Five model turns in the first session (revert is a UI action, not a chat turn).
+  // Six model turns in the first session (revert is a UI action, not a chat turn).
   const history = (await page.evaluate(
     `window.nioma.session.history(${JSON.stringify(firstSession.id)})`,
   )) as Array<{ status: string }>
-  assert(history.length === 5, `历史应为 5 轮，实际 ${history.length}`)
+  assert(history.length === 6, `历史应为 6 轮，实际 ${history.length}`)
   assert(history.every((t) => t.status === 'done'), '历史中存在非 done 轮次')
   results['history'] = { turns: history.length }
 
