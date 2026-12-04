@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useAtom } from 'jotai'
-import type { RuntimeEvent } from '@nioma/protocol'
+import type { RuntimeEvent, ToolStep } from '@nioma/protocol'
 import {
   chatErrorAtom,
   chatMessagesAtom,
@@ -9,6 +9,7 @@ import {
   lastChangesAtom,
   lastTurnIdAtom,
   nextMessageId,
+  toolStepsAtom,
   type ChatStatus,
 } from '../atoms/chat-atoms'
 import { subscribeAgentEvents } from '../lib/agent-events'
@@ -26,16 +27,51 @@ function statusLabel(status: ChatStatus): string {
   }
 }
 
+function toolStatusLabel(status: ToolStep['status']): string {
+  switch (status) {
+    case 'ok':
+      return '完成'
+    case 'error':
+      return '出错'
+    default:
+      return '执行中'
+  }
+}
+
+function toolInputSummary(step: ToolStep): string {
+  const input = step.input
+  if (typeof input !== 'object' || input === null) return ''
+  const record = input as Record<string, unknown>
+  if (typeof record.command === 'string') return record.command
+  if (typeof record.path === 'string') {
+    const extra =
+      typeof record.bytes === 'number'
+        ? ` · ${record.bytes}B`
+        : typeof record.edits === 'number'
+          ? ` · ${record.edits} 处`
+          : typeof record.pattern === 'string'
+            ? ` · ${record.pattern}`
+            : ''
+    return `${record.path}${extra}`
+  }
+  if (typeof record.pattern === 'string') return record.pattern
+  return Object.entries(record)
+    .map(([key, value]) => `${key}=${String(value)}`)
+    .join(' ')
+}
+
 export function ChatView(): React.JSX.Element {
   const [messages, setMessages] = useAtom(chatMessagesAtom)
   const [status, setStatus] = useAtom(chatStatusAtom)
   const [error, setError] = useAtom(chatErrorAtom)
   const [lastChanges, setLastChanges] = useAtom(lastChangesAtom)
   const [lastTurnId, setLastTurnId] = useAtom(lastTurnIdAtom)
+  const [toolSteps, setToolSteps] = useAtom(toolStepsAtom)
   const [historyLoaded, setHistoryLoaded] = useAtom(historyLoadedAtom)
   const [input, setInput] = useState('')
   const [channelLabel, setChannelLabel] = useState<string | null>(null)
   const [reverting, setReverting] = useState<string | null>(null)
+  const [stepsOpen, setStepsOpen] = useState(true)
   const scrollRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -67,13 +103,37 @@ export function ChatView(): React.JSX.Element {
         setMessages(restored)
         setLastChanges(turns[turns.length - 1]?.changes ?? [])
         setLastTurnId(turns[turns.length - 1]?.id ?? null)
+        setToolSteps(turns[turns.length - 1]?.steps ?? [])
         setStatus('idle')
       })
       .catch(() => {})
-  }, [historyLoaded, setHistoryLoaded, setLastChanges, setLastTurnId, setMessages, setStatus])
+  }, [
+    historyLoaded,
+    setHistoryLoaded,
+    setLastChanges,
+    setLastTurnId,
+    setToolSteps,
+    setMessages,
+    setStatus,
+  ])
 
   useEffect(() => {
     return subscribeAgentEvents((event: RuntimeEvent) => {
+      if (event.type === 'run.started') {
+        setToolSteps([])
+        setStepsOpen(true)
+      }
+
+      if (event.type === 'run.tool') {
+        setToolSteps((previous) => {
+          const index = previous.findIndex((step) => step.id === event.step.id)
+          if (index === -1) return [...previous, event.step]
+          const next = [...previous]
+          next[index] = event.step
+          return next
+        })
+      }
+
       if (event.type === 'run.delta') {
         setMessages((previous) => {
           const next = [...previous]
@@ -100,6 +160,7 @@ export function ChatView(): React.JSX.Element {
         setStatus(event.status)
         setLastChanges(event.changes ?? [])
         setLastTurnId(event.runId)
+        if (event.steps) setToolSteps(event.steps)
         setMessages((previous) => {
           if (event.text) {
             const next = previous.filter(
@@ -123,7 +184,7 @@ export function ChatView(): React.JSX.Element {
         })
       }
     })
-  }, [setMessages, setStatus, setLastChanges, setLastTurnId])
+  }, [setMessages, setStatus, setLastChanges, setLastTurnId, setToolSteps])
 
   useEffect(() => {
     const element = scrollRef.current
@@ -191,7 +252,7 @@ export function ChatView(): React.JSX.Element {
         <div>
           <h1>对话</h1>
           <p className="muted">
-            {channelLabel ? `${channelLabel} · 工具已禁用，仅验证流式对话` : '尚未配置模型渠道'}
+            {channelLabel ? `${channelLabel} · 文件与命令工具已启用` : '尚未配置模型渠道'}
           </p>
         </div>
       </header>
@@ -204,7 +265,7 @@ export function ChatView(): React.JSX.Element {
         {messages.length === 0 ? (
           <div className="empty">
             <p>发一条消息开始。</p>
-            <p className="muted">当前版本只做纯对话验证，文件工具会在 M2 接入。</p>
+            <p className="muted">先在左侧导入项目目录，Agent 就能读写文件、执行命令。</p>
           </div>
         ) : (
           messages.map((message) => (
@@ -222,6 +283,45 @@ export function ChatView(): React.JSX.Element {
           ))
         )}
       </div>
+
+      {toolSteps.length > 0 ? (
+        <div className="steps">
+          <button
+            type="button"
+            className="steps-header"
+            onClick={() => setStepsOpen((open) => !open)}
+          >
+            <span className="steps-caret">{stepsOpen ? '▾' : '▸'}</span>
+            工具过程 · {toolSteps.length} 步
+            {toolSteps.some((step) => step.status === 'running') ? (
+              <span className="steps-running">执行中</span>
+            ) : null}
+          </button>
+          {stepsOpen ? (
+            <ol className="steps-list">
+              {toolSteps.map((step) => (
+                <li key={step.id} className={`step-item ${step.status}`}>
+                  <div className="step-line">
+                    <span className="step-name">{step.name}</span>
+                    <span className="step-input" title={toolInputSummary(step)}>
+                      {toolInputSummary(step)}
+                    </span>
+                    <span className={`step-status ${step.status}`}>
+                      {toolStatusLabel(step.status)}
+                    </span>
+                    {typeof step.durationMs === 'number' ? (
+                      <span className="step-duration">{step.durationMs}ms</span>
+                    ) : null}
+                  </div>
+                  {step.output ? (
+                    <pre className="step-output">{step.output}</pre>
+                  ) : null}
+                </li>
+              ))}
+            </ol>
+          ) : null}
+        </div>
+      ) : null}
 
       {lastChanges.length > 0 ? (
         <div className="changes">

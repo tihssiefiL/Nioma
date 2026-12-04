@@ -1,5 +1,5 @@
 import { atom } from 'jotai'
-import type { ChangedFile } from '@nioma/protocol'
+import type { ChangedFile, ToolStep } from '@nioma/protocol'
 
 export type ChatStatus = 'idle' | 'running' | 'streaming' | 'done' | 'stopped' | 'failed'
 
@@ -22,4 +22,5 @@ export const chatStatusAtom = atom<ChatStatus>('idle')
 export const chatErrorAtom = atom('')
 export const lastChangesAtom = atom<ChangedFile[]>([])
 export const lastTurnIdAtom = atom<string | null>(null)
+export const toolStepsAtom = atom<ToolStep[]>([])
 export const historyLoadedAtom = atom(false)

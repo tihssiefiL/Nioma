@@ -32,6 +32,7 @@ export type {
   RuntimeResponse,
   ToolCall,
   ToolStatus,
+  ToolStep,
   TurnStatus,
   Usage,
 } from './runtime'

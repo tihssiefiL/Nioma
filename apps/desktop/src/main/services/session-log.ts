@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { ChangedFile, PersistedTurnStatus, TurnRecord } from '@nioma/protocol'
+import type { ChangedFile, PersistedTurnStatus, ToolStep, TurnRecord } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 
 interface TurnStartEvent {
@@ -16,6 +16,7 @@ interface TurnEndEvent {
   text: string
   status: PersistedTurnStatus
   changes: ChangedFile[]
+  steps: ToolStep[]
   at: number
 }
 
@@ -47,6 +48,7 @@ export class SessionLog {
       text: string
       status: PersistedTurnStatus
       changes: ChangedFile[]
+      steps?: ToolStep[]
     },
   ): void {
     this.append(sessionId, {
@@ -55,6 +57,7 @@ export class SessionLog {
       text: turn.text,
       status: turn.status,
       changes: turn.changes,
+      steps: turn.steps ?? [],
       at: Date.now(),
     })
   }
@@ -97,6 +100,7 @@ export class SessionLog {
           text: event.text,
           status: event.status,
           changes: event.changes,
+          steps: event.steps,
           at: event.at,
         })
       } else if (event.type === 'turn/revert') {
@@ -121,6 +125,7 @@ export class SessionLog {
         text: end.text,
         status: end.status,
         changes,
+        steps: Array.isArray(end.steps) ? end.steps : [],
         startedAt: start?.at ?? end.at,
         finishedAt: end.at,
       })

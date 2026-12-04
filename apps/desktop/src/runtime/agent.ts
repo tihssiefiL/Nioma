@@ -7,10 +7,12 @@ import {
   type RuntimeEvent,
   type RuntimeRequest,
   type RuntimeResponse,
+  type ToolStep,
 } from '@nioma/protocol'
 import type { AgentSession } from '@earendil-works/pi-coding-agent'
 import type { WorkspaceGrant } from '../main/services/workspace'
 import { getConfigDir } from '../main/config-paths'
+import { compactToolInput, summarizeToolResult } from '../main/services/tool-events'
 
 interface BootstrapMessage {
   type: 'bootstrap'
@@ -69,6 +71,7 @@ async function runAgent(
       '../main/services/granted-write-tools'
     )
     const collector = new ChangeCollector(join(getConfigDir(), 'backups', runId))
+    const steps = new Map<string, ToolStep>()
 
     const modelRuntime = await ModelRuntime.create()
     await modelRuntime.setRuntimeApiKey(channel.provider, channel.apiKey)
@@ -120,6 +123,33 @@ async function runAgent(
           seq: seq++,
           delta: { type: 'text', text: event.assistantMessageEvent.delta },
         })
+        return
+      }
+
+      if (event.type === 'tool_execution_start') {
+        const step: ToolStep = {
+          id: event.toolCallId,
+          name: event.toolName,
+          input: compactToolInput(event.toolName, event.args),
+          status: 'running',
+        }
+        steps.set(step.id, step)
+        emit({ kind: 'event', type: 'run.tool', runId, step })
+        return
+      }
+
+      if (event.type === 'tool_execution_end') {
+        const previous = steps.get(event.toolCallId)
+        const step: ToolStep = {
+          id: event.toolCallId,
+          name: event.toolName,
+          input: previous?.input ?? compactToolInput(event.toolName, undefined),
+          status: event.isError ? 'error' : 'ok',
+          output: summarizeToolResult(event.result),
+          durationMs: event.durationMs,
+        }
+        steps.set(step.id, step)
+        emit({ kind: 'event', type: 'run.tool', runId, step })
       }
     })
 
@@ -133,6 +163,7 @@ async function runAgent(
       status: cancelled ? 'stopped' : 'done',
       text: session.getLastAssistantText() ?? '',
       changes: collector.finalize(),
+      steps: [...steps.values()],
     })
   } catch (error) {
     const cancelled = activeRun?.cancelled ?? false

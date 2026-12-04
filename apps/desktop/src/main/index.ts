@@ -82,6 +82,7 @@ app.whenReady().then(() => {
         text: event.text ?? '',
         status: event.status === 'running' ? 'failed' : event.status,
         changes: event.changes ?? [],
+        steps: event.steps ?? [],
       })
     }
   })

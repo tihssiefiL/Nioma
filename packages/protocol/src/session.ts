@@ -1,4 +1,5 @@
 import type { ChangedFile } from './agent'
+import type { ToolStep } from './runtime'
 
 export type PersistedTurnStatus = 'done' | 'stopped' | 'failed'
 
@@ -8,6 +9,7 @@ export interface TurnRecord {
   text: string
   status: PersistedTurnStatus
   changes: ChangedFile[]
+  steps: ToolStep[]
   startedAt: number
   finishedAt: number
 }

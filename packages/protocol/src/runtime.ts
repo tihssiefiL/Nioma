@@ -19,6 +19,16 @@ export interface ToolCall {
   input: unknown
 }
 
+/** A single tool invocation shown in the run's step timeline. */
+export interface ToolStep {
+  id: string
+  name: string
+  input: unknown
+  status: ToolStatus
+  output?: string
+  durationMs?: number
+}
+
 export interface Usage {
   input: number
   output: number
@@ -69,7 +79,7 @@ export type RuntimeEvent =
       seq: number
       delta: { type: 'text'; text: string }
     }
-  | { kind: 'event'; type: 'run.tool'; runId: string; call: ToolCall; status: ToolStatus }
+  | { kind: 'event'; type: 'run.tool'; runId: string; step: ToolStep }
   | {
       kind: 'event'
       type: 'run.finished'
@@ -77,6 +87,7 @@ export type RuntimeEvent =
       status: TurnStatus
       text?: string
       changes?: ChangedFile[]
+      steps?: ToolStep[]
       usage?: Usage
     }
 

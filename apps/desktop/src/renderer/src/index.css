@@ -620,6 +620,130 @@ button.ghost:hover {
   font-size: 11px;
 }
 
+.steps {
+  margin: 0 32px 8px;
+  border: 1px solid #2a3140;
+  border-radius: 10px;
+  background: #141922;
+  overflow: hidden;
+}
+
+.steps-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: #9aa5b4;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.steps-header:hover {
+  background: #1a1f29;
+}
+
+.steps-caret {
+  color: #6f7885;
+}
+
+.steps-running {
+  margin-left: auto;
+  color: #fbbf24;
+  font-size: 11px;
+}
+
+.steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 4px 12px 12px;
+  list-style: none;
+  border-top: 1px solid #1f2530;
+}
+
+.step-item {
+  padding: 7px 9px;
+  border: 1px solid #232a36;
+  border-radius: 8px;
+  background: #10141b;
+}
+
+.step-item.error {
+  border-color: #7f1d1d;
+}
+
+.step-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.step-name {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #232a36;
+  color: #c3c9d2;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.step-input {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: #8b94a1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
+.step-status {
+  flex: 0 0 auto;
+  font-size: 11px;
+}
+
+.step-status.running {
+  color: #fbbf24;
+}
+
+.step-status.ok {
+  color: #34d399;
+}
+
+.step-status.error {
+  color: #fca5a5;
+}
+
+.step-duration {
+  flex: 0 0 auto;
+  color: #6f7885;
+  font-size: 11px;
+}
+
+.step-output {
+  margin: 6px 0 0;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: #0c0f15;
+  color: #aeb6c2;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow: auto;
+}
+
 .workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 360px;
