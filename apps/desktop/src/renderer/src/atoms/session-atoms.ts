@@ -12,8 +12,9 @@ export const modeAtom = atom<SessionMode>('agent')
 export const sessionHintAtom = atom<string | null>(null)
 
 /** Single creation path for the sidebar "+" and Cmd/Ctrl+N. Agent sessions
- *  must bind a project; chat sessions never do. */
-export const createSessionAtom = atom(null, async (get, set) => {
+ *  must bind a project; chat sessions never do. Returns the new session so
+ *  callers (e.g. first-send auto-create) can address it directly. */
+export const createSessionAtom = atom(null, async (get, set): Promise<SessionInfo | null> => {
   const mode = get(modeAtom)
   let projectId = ''
   if (mode === 'agent') {
@@ -21,7 +22,7 @@ export const createSessionAtom = atom(null, async (get, set) => {
     projectId = get(activeProjectIdAtom) ?? projects[0]?.id ?? ''
     if (!projectId) {
       set(sessionHintAtom, 'Agent 会话必须绑定项目：先在左侧「项目」区点 + 导入目录')
-      return
+      return null
     }
   }
   try {
@@ -32,7 +33,9 @@ export const createSessionAtom = atom(null, async (get, set) => {
     })
     set(sessionsAtom, await window.nioma.session.list())
     set(activeSessionIdAtom, session.id)
+    return session
   } catch (cause) {
     set(sessionHintAtom, cause instanceof Error ? cause.message : '新建会话失败')
+    return null
   }
 })

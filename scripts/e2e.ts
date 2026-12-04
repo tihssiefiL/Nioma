@@ -353,13 +353,21 @@ try {
     return {
       articleW: a.width,
       textW: t.width,
+      minWidth: parseFloat(getComputedStyle(art).minWidth) || 0,
       rightGap: a.right - b.right,
       bottomGap: a.bottom - b.bottom,
     }
-  })()`)) as { articleW: number; textW: number; rightGap: number; bottomGap: number }
+  })()`)) as {
+    articleW: number
+    textW: number
+    minWidth: number
+    rightGap: number
+    bottomGap: number
+  }
   assert(
-    shortBubble.articleW - shortBubble.textW <= 30,
-    `短消息气泡被复制行撑宽: ${JSON.stringify(shortBubble)}`,
+    shortBubble.articleW >= shortBubble.minWidth &&
+      shortBubble.articleW <= Math.max(shortBubble.textW + 30, shortBubble.minWidth) + 1,
+    `短消息气泡应贴字或停在最小宽度下限: ${JSON.stringify(shortBubble)}`,
   )
   assert(
     shortBubble.rightGap >= 0 && shortBubble.rightGap <= 20 && shortBubble.bottomGap >= 0 && shortBubble.bottomGap <= 20,
@@ -567,15 +575,19 @@ try {
   // --- chat mode: pure conversation, no tools, isolated session list -------
   await page.getByRole('button', { name: 'Chat', exact: true }).click()
   await page.getByText('Chat 会话').waitFor({ timeout: 15_000 })
-  await page
-    .locator('section.projects')
-    .filter({ hasText: 'Chat 会话' })
-    .getByRole('button', { name: '+' })
-    .click()
   await page.getByText('纯对话，不执行文件与命令').waitFor({ timeout: 15_000 })
   if ((await page.locator('.file-panel').count()) !== 0) {
     throw new Error('Chat 模式不应显示文件面板')
   }
+  // Zero chat sessions: the first send must auto-create one (no "+" needed),
+  // and the optimistic messages must survive the session-switch reset.
+  const chatBeforeSend = (await page.evaluate('window.nioma.session.list()')) as Array<{
+    mode: string
+  }>
+  assert(
+    chatBeforeSend.every((s) => s.mode !== 'chat'),
+    '进入 Chat 时应尚无 Chat 会话',
+  )
   const tChat = await sendAndWait('turn12_chat_mode', 'chat模式自检：回复 OK')
   assert(tChat.includes('OK'), 'Chat 模式首轮回复异常')
   const chatSteps = await turnSteps()

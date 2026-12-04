@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { useAtom, useAtomValue } from 'jotai'
+import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { RuntimeEvent, ToolStep } from '@nioma/protocol'
 import {
   chatErrorAtom,
@@ -12,7 +12,7 @@ import {
   type ChatMessage,
   type ChatStatus,
 } from '../atoms/chat-atoms'
-import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
+import { activeSessionIdAtom, createSessionAtom, modeAtom } from '../atoms/session-atoms'
 import { subscribeAgentEvents } from '../lib/agent-events'
 
 function CopyIcon(): React.JSX.Element {
@@ -97,6 +97,10 @@ export function ChatView(): React.JSX.Element {
   const [toolSteps, setToolSteps] = useAtom(toolStepsAtom)
   const activeSessionId = useAtomValue(activeSessionIdAtom)
   const mode = useAtomValue(modeAtom)
+  const createSession = useSetAtom(createSessionAtom)
+  // Auto-created sessions have no history: skip the reset+reload cycle that
+  // would otherwise wipe the optimistically appended first messages.
+  const freshSessionRef = useRef<string | null>(null)
   const [input, setInput] = useState('')
   const [channelLabel, setChannelLabel] = useState<string | null>(null)
   const [reverting, setReverting] = useState<string | null>(null)
@@ -120,6 +124,11 @@ export function ChatView(): React.JSX.Element {
   }, [])
 
   useEffect(() => {
+    // A session auto-created by the first send has no history to restore.
+    if (freshSessionRef.current && freshSessionRef.current === activeSessionId) {
+      freshSessionRef.current = null
+      return
+    }
     // Reset the pane whenever the active session changes, then restore history.
     setMessages([])
     setToolSteps([])
@@ -259,7 +268,17 @@ export function ChatView(): React.JSX.Element {
   }
 
   async function sendText(text: string): Promise<void> {
-    if (!text || status === 'streaming' || !activeSessionId) return
+    if (!text || status === 'streaming') return
+
+    // First send in a mode with no sessions yet: create one on the fly
+    // instead of silently swallowing the message.
+    let sessionId = activeSessionId
+    if (!sessionId) {
+      const created = await createSession()
+      if (!created) return
+      freshSessionRef.current = created.id
+      sessionId = created.id
+    }
 
     setError('')
     setStatus('streaming')
@@ -270,7 +289,7 @@ export function ChatView(): React.JSX.Element {
     ])
 
     try {
-      await window.nioma.agent.send(text, activeSessionId)
+      await window.nioma.agent.send(text, sessionId)
     } catch (cause) {
       setStatus('failed')
       setError(cause instanceof Error ? cause.message : '发送失败')
@@ -483,7 +502,7 @@ export function ChatView(): React.JSX.Element {
               type="button"
               className="primary"
               onClick={() => void send()}
-              disabled={!input.trim() || channelLabel === null || !activeSessionId}
+              disabled={!input.trim() || channelLabel === null}
             >
               发送
             </button>
