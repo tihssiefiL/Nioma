@@ -9,6 +9,7 @@ import type {
   ProjectInfo,
   RevertResult,
   RuntimeEvent,
+  SessionInfo,
   SkillInfo,
   TurnRecord,
 } from '@nioma/protocol'
@@ -21,7 +22,7 @@ declare global {
       ping(): Promise<string>
       runtimeState(): Promise<{ status: string; pid: number }>
       agent: {
-        send(input: string): Promise<{ runId: string }>
+        send(input: string, sessionId: string): Promise<{ runId: string }>
         stop(): Promise<void>
         poll(): Promise<RuntimeEvent[]>
       }
@@ -30,8 +31,11 @@ declare global {
         read(projectId: string, path: string): Promise<FilePreview>
       }
       session: {
-        history(): Promise<TurnRecord[]>
-        revert(turnId: string, path: string): Promise<RevertResult>
+        list(): Promise<SessionInfo[]>
+        create(): Promise<SessionInfo>
+        remove(id: string): Promise<void>
+        history(sessionId: string): Promise<TurnRecord[]>
+        revert(sessionId: string, turnId: string, path: string): Promise<RevertResult>
       }
       projects: {
         list(): Promise<ProjectInfo[]>

@@ -71,7 +71,7 @@ env.NIOMA_HOME = home
 const TURN_TIMEOUT = 180_000
 const results: Record<string, unknown> = {}
 
-function assert(condition: unknown, message: string): void {
+function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`E2E 断言失败: ${message}`)
 }
 
@@ -94,13 +94,14 @@ try {
     })
   }
 
-  async function turnSteps(): Promise<Array<{ name: string; ok: boolean }>> {
+  async function turnSteps(): Promise<Array<{ name: string; ok: boolean; output: string }>> {
     return page.evaluate(() =>
       [...document.querySelectorAll('.step-item')].map((li) => ({
         name: li.querySelector('.step-name')?.textContent ?? '',
         ok: li.classList.contains('ok'),
+        output: (li.querySelector('.step-output')?.textContent ?? '').slice(0, 200),
       })),
-    ) as Promise<Array<{ name: string; ok: boolean }>>
+    ) as Promise<Array<{ name: string; ok: boolean; output: string }>>
   }
 
   async function sendAndWait(label: string, text: string): Promise<string> {
@@ -146,7 +147,7 @@ try {
   // --- Turn 2: read + write + bash + changes -------------------------------
   const t2 = await sendAndWait(
     'turn2_tools',
-    '读取项目里的 README.md，把内部版本号写入 src/version.txt，内容格式为 VERSION=版本号。然后用 bash 执行 echo nioma-ok。',
+    '依次使用三个工具：1) 用 read 工具读取项目里的 README.md；2) 用 write 工具创建 src/version.txt，内容为 VERSION=3.2.1；3) 用 bash 工具执行 echo nioma-ok。不要用其他方式。',
   )
   const steps2 = await turnSteps()
   for (const tool of ['read', 'write', 'bash']) {
@@ -189,9 +190,57 @@ try {
   const used = skills.find((s) => s.name === 'greeting-spec')
   assert(used?.usage && used.usage.count >= 1, 'turn5 技能使用率未记录')
 
+  // --- multi-session: create, switch, isolate, switch back ------------------
+  const sessionsBefore = (await page.evaluate('window.nioma.session.list()')) as Array<{
+    id: string
+    title: string
+  }>
+  const firstSession = sessionsBefore.find((s) => s.id === 'default')
+  assert(firstSession, '默认会话应存在（迁移）')
+  assert(firstSession.title.includes('你是谁'), '首轮后默认会话应自动改名')
+
+  // Create through the UI so the sidebar list and selection stay in sync.
+  await page
+    .locator('section.projects')
+    .filter({ hasText: '会话' })
+    .getByRole('button', { name: '+' })
+    .click()
+  await page.getByRole('button', { name: '新会话' }).waitFor({ timeout: 15_000 })
+  await page.getByText('发一条消息开始。').waitFor({ timeout: 15_000 })
+  const sessionsAfter = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
+  const created = sessionsAfter.find((s) => s.id !== 'default')
+  assert(created, '新建会话应出现在索引中')
+
+  const t6 = await sendAndWait('turn6_new_session', '只回复两个字：收到')
+  assert(t6.includes('收到'), '新会话首轮回复异常')
+
+  // Switch back via the sidebar; the old history must be restored.
+  await page
+    .locator('section.projects')
+    .filter({ hasText: '会话' })
+    .getByRole('button', { name: firstSession.title })
+    .click()
+  await page.waitForFunction(
+    () => document.querySelectorAll('.message.assistant').length >= 4,
+    undefined,
+    { timeout: 15_000 },
+  )
+  const restoredText = await page.evaluate(
+    () => document.querySelector('.messages')?.textContent ?? '',
+  )
+  assert(restoredText.includes('3.2.1'), '切回后会话历史未恢复')
+
+  const newHistory = (await page.evaluate(
+    `window.nioma.session.history(${JSON.stringify(created.id)})`,
+  )) as Array<{ status: string }>
+  assert(newHistory.length === 1 && newHistory[0]?.status === 'done', '新会话历史应独立为 1 轮')
+  results['multi_session'] = { sessions: 2, isolated: true, restored: true }
+
   // --- history persistence --------------------------------------------------
-  // Four model turns (revert is a UI action, not a chat turn).
-  const history = (await page.evaluate('window.nioma.session.history()')) as Array<{ status: string }>
+  // Four model turns in the first session (revert is a UI action, not a chat turn).
+  const history = (await page.evaluate(
+    `window.nioma.session.history(${JSON.stringify(firstSession.id)})`,
+  )) as Array<{ status: string }>
   assert(history.length === 4, `历史应为 4 轮，实际 ${history.length}`)
   assert(history.every((t) => t.status === 'done'), '历史中存在非 done 轮次')
   results['history'] = { turns: history.length }

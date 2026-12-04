@@ -4,7 +4,7 @@ import { ipcMain } from 'electron'
 import { AGENT_IPC } from '@nioma/protocol'
 import type { AgentContext, RuntimeEvent } from '@nioma/protocol'
 import type { AgentRuntimeClient } from '../runtime/agent-runtime-client'
-import { projectGrants, ProjectSessionStore } from '../services/project-session-store'
+import { projectGrants, deriveSessionTitle, ProjectSessionStore } from '../services/project-session-store'
 import type { ChannelService } from '../services/channel-service'
 import type { SessionLog } from '../services/session-log'
 import type { MemoryStore } from '../services/memory-store'
@@ -35,8 +35,12 @@ export function registerAgentIpc(
   memoryStore: MemoryStore,
   skillStore: SkillStore,
 ): void {
-  ipcMain.handle(AGENT_IPC.SEND, async (_event, input: unknown) => {
+  ipcMain.handle(AGENT_IPC.SEND, async (_event, input: unknown, sessionId: unknown) => {
     if (typeof input !== 'string' || !input.trim()) throw new Error('消息不能为空')
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+
+    const session = store.getSession(sessionId)
+    if (!session) throw new Error('会话不存在，请刷新会话列表')
 
     const first = service.list()[0]
     if (!first) throw new Error('请先在设置里添加模型渠道')
@@ -60,7 +64,7 @@ export function registerAgentIpc(
     }
 
     const result = await runtime.startRun({
-      sessionId: 'default',
+      sessionId,
       input: input.trim(),
       channel: {
         provider: target.provider,
@@ -72,7 +76,11 @@ export function registerAgentIpc(
       context,
     })
 
-    sessionLog.appendTurnStart('default', result.runId, input.trim())
+    sessionLog.appendTurnStart(sessionId, result.runId, input.trim())
+
+    const title = deriveSessionTitle(session.title, input)
+    if (title) store.updateSession(sessionId, { title })
+
     return result
   })
 

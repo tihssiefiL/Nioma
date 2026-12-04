@@ -20,6 +20,7 @@ import type {
   ProjectInfo,
   RevertResult,
   RuntimeEvent,
+  SessionInfo,
   SkillInfo,
   TurnRecord,
 } from '@nioma/protocol'
@@ -28,7 +29,8 @@ const api = {
   ping: (): Promise<string> => ipcRenderer.invoke(IPC.PING),
   runtimeState: (): Promise<{ status: string; pid: number }> => ipcRenderer.invoke(IPC.RUNTIME_STATE),
   agent: {
-    send: (input: string): Promise<{ runId: string }> => ipcRenderer.invoke(AGENT_IPC.SEND, input),
+    send: (input: string, sessionId: string): Promise<{ runId: string }> =>
+      ipcRenderer.invoke(AGENT_IPC.SEND, input, sessionId),
     stop: (): Promise<void> => ipcRenderer.invoke(AGENT_IPC.STOP),
     poll: (): Promise<RuntimeEvent[]> => ipcRenderer.invoke(AGENT_IPC.POLL),
   },
@@ -38,9 +40,13 @@ const api = {
       ipcRenderer.invoke(FILE_IPC.READ, projectId, path),
   },
   session: {
-    history: (): Promise<TurnRecord[]> => ipcRenderer.invoke(SESSION_IPC.HISTORY),
-    revert: (turnId: string, path: string): Promise<RevertResult> =>
-      ipcRenderer.invoke(SESSION_IPC.REVERT, turnId, path),
+    list: (): Promise<SessionInfo[]> => ipcRenderer.invoke(SESSION_IPC.LIST),
+    create: (): Promise<SessionInfo> => ipcRenderer.invoke(SESSION_IPC.CREATE),
+    remove: (id: string): Promise<void> => ipcRenderer.invoke(SESSION_IPC.REMOVE, id),
+    history: (sessionId: string): Promise<TurnRecord[]> =>
+      ipcRenderer.invoke(SESSION_IPC.HISTORY, sessionId),
+    revert: (sessionId: string, turnId: string, path: string): Promise<RevertResult> =>
+      ipcRenderer.invoke(SESSION_IPC.REVERT, sessionId, turnId, path),
   },
   projects: {
     list: (): Promise<ProjectInfo[]> => ipcRenderer.invoke(PROJECT_IPC.LIST),

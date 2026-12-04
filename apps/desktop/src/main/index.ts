@@ -78,12 +78,19 @@ app.whenReady().then(() => {
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
   registerChannelIpc(channelService)
   const agentEvents: RuntimeEvent[] = []
+  const runSessions = new Map<string, string>()
   runtime.onEvent((event) => {
     agentEvents.push(event)
     if (agentEvents.length > 1000) agentEvents.shift()
 
+    if (event.type === 'run.started') {
+      runSessions.set(event.runId, event.sessionId)
+    }
+
     if (event.type === 'run.finished') {
-      sessionLog.appendTurnEnd('default', {
+      const sessionId = runSessions.get(event.runId) ?? 'default'
+      runSessions.delete(event.runId)
+      sessionLog.appendTurnEnd(sessionId, {
         id: event.runId,
         text: event.text ?? '',
         status: event.status === 'running' ? 'failed' : event.status,
@@ -102,7 +109,7 @@ app.whenReady().then(() => {
     skillStore,
   )
   registerProjectIpc(projectStore)
-  registerSessionIpc(sessionLog, projectStore)
+  registerSessionIpc(sessionLog, projectStore, channelService)
   registerFileIpc(projectStore, fileService)
   registerMemoryIpc(memoryStore)
   registerSkillIpc(skillStore)

@@ -15,6 +15,9 @@ export interface TurnRecord {
 }
 
 export const SESSION_IPC = {
+  LIST: 'session:list',
+  CREATE: 'session:create',
+  REMOVE: 'session:remove',
   HISTORY: 'session:history',
   REVERT: 'session:revert',
 } as const

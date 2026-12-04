@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
-import { useAtom } from 'jotai'
+import { useAtom, useAtomValue } from 'jotai'
 import type { RuntimeEvent, ToolStep } from '@nioma/protocol'
 import {
   chatErrorAtom,
   chatMessagesAtom,
   chatStatusAtom,
-  historyLoadedAtom,
   lastChangesAtom,
   lastTurnIdAtom,
   nextMessageId,
   toolStepsAtom,
   type ChatStatus,
 } from '../atoms/chat-atoms'
+import { activeSessionIdAtom } from '../atoms/session-atoms'
 import { subscribeAgentEvents } from '../lib/agent-events'
 
 function statusLabel(status: ChatStatus): string {
@@ -67,7 +67,7 @@ export function ChatView(): React.JSX.Element {
   const [lastChanges, setLastChanges] = useAtom(lastChangesAtom)
   const [lastTurnId, setLastTurnId] = useAtom(lastTurnIdAtom)
   const [toolSteps, setToolSteps] = useAtom(toolStepsAtom)
-  const [historyLoaded, setHistoryLoaded] = useAtom(historyLoadedAtom)
+  const activeSessionId = useAtomValue(activeSessionIdAtom)
   const [input, setInput] = useState('')
   const [channelLabel, setChannelLabel] = useState<string | null>(null)
   const [reverting, setReverting] = useState<string | null>(null)
@@ -82,13 +82,20 @@ export function ChatView(): React.JSX.Element {
   }, [])
 
   useEffect(() => {
-    if (historyLoaded) return
-    setHistoryLoaded(true)
+    // Reset the pane whenever the active session changes, then restore history.
+    setMessages([])
+    setToolSteps([])
+    setLastChanges([])
+    setLastTurnId(null)
+    setError('')
+    setStatus('idle')
+    if (!activeSessionId) return
 
+    let cancelled = false
     void window.nioma.session
-      .history()
+      .history(activeSessionId)
       .then((turns) => {
-        if (turns.length === 0) return
+        if (cancelled || turns.length === 0) return
 
         const restored = turns.flatMap((turn) => [
           { id: `${turn.id}-user`, role: 'user' as const, text: turn.input },
@@ -104,16 +111,19 @@ export function ChatView(): React.JSX.Element {
         setLastChanges(turns[turns.length - 1]?.changes ?? [])
         setLastTurnId(turns[turns.length - 1]?.id ?? null)
         setToolSteps(turns[turns.length - 1]?.steps ?? [])
-        setStatus('idle')
       })
       .catch(() => {})
+
+    return () => {
+      cancelled = true
+    }
   }, [
-    historyLoaded,
-    setHistoryLoaded,
+    activeSessionId,
+    setMessages,
+    setToolSteps,
     setLastChanges,
     setLastTurnId,
-    setToolSteps,
-    setMessages,
+    setError,
     setStatus,
   ])
 
@@ -193,7 +203,7 @@ export function ChatView(): React.JSX.Element {
 
   async function send(): Promise<void> {
     const text = input.trim()
-    if (!text || status === 'streaming') return
+    if (!text || status === 'streaming' || !activeSessionId) return
 
     setError('')
     setInput('')
@@ -205,7 +215,7 @@ export function ChatView(): React.JSX.Element {
     ])
 
     try {
-      await window.nioma.agent.send(text)
+      await window.nioma.agent.send(text, activeSessionId)
     } catch (cause) {
       setStatus('failed')
       setError(cause instanceof Error ? cause.message : '发送失败')
@@ -228,11 +238,11 @@ export function ChatView(): React.JSX.Element {
   }
 
   async function revert(path: string): Promise<void> {
-    if (!lastTurnId || reverting) return
+    if (!lastTurnId || reverting || !activeSessionId) return
     setReverting(path)
     setError('')
     try {
-      const result = await window.nioma.session.revert(lastTurnId, path)
+      const result = await window.nioma.session.revert(activeSessionId, lastTurnId, path)
       setLastChanges(result.changes)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '撤销失败')
@@ -377,7 +387,7 @@ export function ChatView(): React.JSX.Element {
               type="button"
               className="primary"
               onClick={() => void send()}
-              disabled={!input.trim() || channelLabel === null}
+              disabled={!input.trim() || channelLabel === null || !activeSessionId}
             >
               发送
             </button>

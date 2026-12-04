@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { ProjectSessionStore } from './project-session-store'
+import { ProjectSessionStore, deriveSessionTitle } from './project-session-store'
 
 let tempDir: string | null = null
 
@@ -69,5 +69,56 @@ describe('ProjectSessionStore', () => {
     expect(fs.existsSync(root)).toBe(true)
 
     rmSync(root, { recursive: true, force: true })
+  })
+
+  it('lists all sessions newest-first and supports a fixed migration id', () => {
+    const store = createStore()
+    const legacy = store.createSession({
+      id: 'default',
+      projectId: '',
+      title: '默认会话',
+      channelId: '',
+      modelId: '',
+    })
+    expect(legacy.id).toBe('default')
+
+    // Idempotent: creating the same fixed id returns the existing record.
+    const again = store.createSession({
+      id: 'default',
+      projectId: '',
+      title: '别的标题',
+      channelId: '',
+      modelId: '',
+    })
+    expect(again.title).toBe('默认会话')
+
+    const newer = store.createSession({
+      projectId: '',
+      title: '新会话',
+      channelId: '',
+      modelId: '',
+    })
+    const all = store.listAllSessions()
+    expect(all.map((s) => s.id)).toEqual([newer.id, 'default'])
+  })
+
+  it('rejects unknown projects but allows project-less sessions', () => {
+    const store = createStore()
+    expect(() =>
+      store.createSession({ projectId: 'missing', title: 'x', channelId: '', modelId: '' }),
+    ).toThrow('项目不存在')
+    expect(store.createSession({ projectId: '', title: 'x', channelId: '', modelId: '' }).id).toBeTruthy()
+  })
+})
+
+describe('deriveSessionTitle', () => {
+  it('titles fresh sessions from the first input', () => {
+    expect(deriveSessionTitle('新会话', '  帮我修复   登录 bug ')).toBe('帮我修复 登录 bug')
+    expect(deriveSessionTitle('默认会话', 'x'.repeat(50))).toBe(`${'x'.repeat(30)}…`)
+  })
+
+  it('keeps custom titles and ignores empty input', () => {
+    expect(deriveSessionTitle('我的任务', '别的输入')).toBeNull()
+    expect(deriveSessionTitle('新会话', '   ')).toBeNull()
   })
 })

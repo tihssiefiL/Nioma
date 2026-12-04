@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { ChatView } from './components/ChatView'
 import { FilePanel } from './components/FilePanel'
 import { ProjectList } from './components/ProjectList'
+import { SessionList } from './components/SessionList'
 import { SettingsView } from './components/SettingsView'
 
 type View = 'chat' | 'settings'
@@ -72,6 +73,8 @@ export function App(): React.JSX.Element {
         </nav>
 
         <ProjectList />
+
+        <SessionList />
 
         <div className="runtime">runtime: {runtime}</div>
       </aside>

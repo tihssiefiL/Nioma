@@ -48,6 +48,12 @@ export class ProjectSessionStore {
     return this.data.sessions.filter((session) => session.projectId === projectId)
   }
 
+  /** All sessions across projects, most recently updated first. */
+  listAllSessions(): SessionRecord[] {
+    // Reverse first so equal timestamps (same-ms creation) keep newest-first.
+    return [...this.data.sessions].reverse().sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
   getProject(id: string): ProjectRecord | undefined {
     return this.data.projects.find((project) => project.id === id)
   }
@@ -77,13 +83,21 @@ export class ProjectSessionStore {
     return record
   }
 
-  createSession(input: { projectId: string; title: string; channelId: string; modelId: string }): SessionRecord {
+  createSession(input: {
+    projectId: string
+    title: string
+    channelId: string
+    modelId: string
+    /** Fixed id for migrating the legacy 'default' session. */
+    id?: string
+  }): SessionRecord {
     const project = this.getProject(input.projectId)
-    if (!project) throw new Error('项目不存在')
+    if (input.projectId && !project) throw new Error('项目不存在')
+    if (input.id && this.getSession(input.id)) return this.getSession(input.id) as SessionRecord
 
     const now = Date.now()
     const record: SessionRecord = {
-      id: randomUUID(),
+      id: input.id ?? randomUUID(),
       projectId: input.projectId,
       title: input.title.trim() || '新会话',
       channelId: input.channelId,
@@ -172,4 +186,12 @@ export function projectGrants(project: ProjectRecord): WorkspaceGrant[] {
       grantedAt: project.createdAt,
     },
   ]
+}
+
+/** Auto-title a fresh session from its first user input. */
+export function deriveSessionTitle(currentTitle: string, input: string): string | null {
+  if (currentTitle !== '新会话' && currentTitle !== '默认会话') return null
+  const trimmed = input.trim().replace(/\s+/g, ' ')
+  if (!trimmed) return null
+  return trimmed.length > 30 ? `${trimmed.slice(0, 30)}…` : trimmed
 }
