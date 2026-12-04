@@ -3,6 +3,7 @@ import {
   AGENT_IPC,
   CHANNEL_IPC,
   FILE_IPC,
+  CLIPBOARD_IPC,
   IPC,
   MEMORY_IPC,
   PROJECT_IPC,
@@ -91,6 +92,9 @@ const api = {
   ui: {
     get: (): Promise<UiPrefs> => ipcRenderer.invoke(UI_IPC.GET),
     set: (prefs: UiPrefs): Promise<UiPrefs> => ipcRenderer.invoke(UI_IPC.SET, prefs),
+  },
+  clipboard: {
+    write: (text: string): Promise<void> => ipcRenderer.invoke(CLIPBOARD_IPC.WRITE, text),
   },
 }
 

@@ -19,6 +19,7 @@
  * Run: bun run e2e
  */
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execSync } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { _electron as electron } from 'playwright'
@@ -477,6 +478,32 @@ try {
   }
   await page.evaluate('window.getSelection()?.removeAllRanges()')
   results['selection'] = { contentCopied: true, chars: contentSelection.length }
+
+  // Quick copy: the per-message button must write the exact text to the OS
+  // clipboard (verified with pbpaste, not just the UI feedback label).
+  const lastText = (await page.locator('.message-text').last().textContent()) ?? ''
+  await page.locator('.message').last().getByRole('button', { name: '复制', exact: true }).click()
+  await page
+    .locator('.message')
+    .last()
+    .getByRole('button', { name: '已复制' })
+    .waitFor({ timeout: 5_000 })
+  const clipAssistant = execSync('pbpaste', { encoding: 'utf8', env: { ...process.env, LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8' } })
+  assert(clipAssistant === lastText, `剪贴板应与 AI 消息全文一致: ${clipAssistant.slice(0, 40)}`)
+  const userText = (await page.locator('.message.user .message-text').first().textContent()) ?? ''
+  await page
+    .locator('.message.user')
+    .first()
+    .getByRole('button', { name: '复制', exact: true })
+    .click()
+  await page
+    .locator('.message.user')
+    .first()
+    .getByRole('button', { name: '已复制' })
+    .waitFor({ timeout: 5_000 })
+  const clipUser = execSync('pbpaste', { encoding: 'utf8', env: { ...process.env, LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8' } })
+  assert(clipUser === userText, `剪贴板应与用户消息全文一致: ${clipUser.slice(0, 40)}`)
+  results['copy'] = { assistant: true, user: true }
 
   // --- history persistence --------------------------------------------------
   // Nine model turns in the first session (revert is a UI action, not a chat turn).

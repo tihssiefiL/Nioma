@@ -9,6 +9,7 @@ import {
   lastTurnIdAtom,
   nextMessageId,
   toolStepsAtom,
+  type ChatMessage,
   type ChatStatus,
 } from '../atoms/chat-atoms'
 import { activeSessionIdAtom } from '../atoms/session-atoms'
@@ -71,8 +72,17 @@ export function ChatView(): React.JSX.Element {
   const [input, setInput] = useState('')
   const [channelLabel, setChannelLabel] = useState<string | null>(null)
   const [reverting, setReverting] = useState<string | null>(null)
+  const [copied, setCopied] = useState<{ id: string; ok: boolean } | null>(null)
+  const copyTimer = useRef<number | null>(null)
   const [stepsOpen, setStepsOpen] = useState(true)
   const scrollRef = useRef<HTMLDivElement>(null)
+
+  useEffect(
+    () => () => {
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+    },
+    [],
+  )
 
   useEffect(() => {
     void window.nioma.channels
@@ -201,6 +211,18 @@ export function ChatView(): React.JSX.Element {
     if (element) element.scrollTop = element.scrollHeight
   }, [messages])
 
+  async function copyMessage(message: ChatMessage): Promise<void> {
+    let ok = true
+    try {
+      await window.nioma.clipboard.write(message.text)
+    } catch {
+      ok = false
+    }
+    setCopied({ id: message.id, ok })
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+    copyTimer.current = window.setTimeout(() => setCopied(null), 1500)
+  }
+
   async function send(): Promise<void> {
     const text = input.trim()
     if (!text) return
@@ -295,7 +317,18 @@ export function ChatView(): React.JSX.Element {
         ) : (
           messages.map((message) => (
             <article key={message.id} className={`message ${message.role}`}>
-              <div className="message-role">{message.role === 'user' ? '你' : 'Nioma'}</div>
+              <div className="message-head">
+                <div className="message-role">{message.role === 'user' ? '你' : 'Nioma'}</div>
+                <button
+                  type="button"
+                  className="ghost message-copy"
+                  disabled={message.status === 'streaming'}
+                  onClick={() => void copyMessage(message)}
+                  title="复制这条消息全文"
+                >
+                  {copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制'}
+                </button>
+              </div>
               <div className="message-text">
                 {message.text || (message.status === 'streaming' ? '思考中…' : '')}
               </div>

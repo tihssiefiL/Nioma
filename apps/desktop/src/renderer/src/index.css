@@ -730,12 +730,29 @@ button.danger:hover {
   align-self: flex-start;
 }
 
-.message-role {
+.message-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin-bottom: 6px;
+}
+
+.message-role {
   color: var(--text-faint);
   font-size: 11px;
   letter-spacing: 0.06em;
   text-transform: uppercase;
+}
+
+.message-copy {
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.message-copy:hover {
+  color: var(--text-secondary);
 }
 
 .message-text {

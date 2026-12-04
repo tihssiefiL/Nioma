@@ -15,6 +15,7 @@ import { registerFileIpc } from './ipc/files'
 import { registerMemoryIpc } from './ipc/memory'
 import { registerSkillIpc } from './ipc/skill'
 import { applyNativeTheme, registerUiIpc, resolveTheme } from './ipc/ui'
+import { registerClipboardIpc } from './ipc/clipboard'
 import { FileService } from './services/file-service'
 import { MemoryStore } from './services/memory-store'
 import { SkillStore } from './services/skill-store'
@@ -110,6 +111,7 @@ app.whenReady().then(() => {
   // native dialogs match; preload also bootstraps data-theme synchronously.
   applyNativeTheme(uiPrefs.get().theme)
   registerUiIpc(uiPrefs)
+  registerClipboardIpc()
 
   ipcMain.handle(IPC.PING, () => 'pong')
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())

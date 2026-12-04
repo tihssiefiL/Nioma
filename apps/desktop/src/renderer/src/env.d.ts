@@ -67,6 +67,9 @@ declare global {
         get(): Promise<UiPrefs>
         set(prefs: UiPrefs): Promise<UiPrefs>
       }
+      clipboard: {
+        write(text: string): Promise<void>
+      }
     }
   }
 }
