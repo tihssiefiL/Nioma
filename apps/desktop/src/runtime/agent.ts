@@ -72,6 +72,7 @@ async function runAgent(
       '../main/services/granted-tools'
     )
     const { createGrantedBashTool } = await import('../main/services/granted-bash')
+    const { createWebFetchTool } = await import('../main/services/web-fetch')
     const { ChangeCollector, createGrantedWriteTool, createGrantedEditTool } = await import(
       '../main/services/granted-write-tools'
     )
@@ -111,7 +112,7 @@ async function runAgent(
       // Explicit allowlist: only the granted custom tools below may run.
       // Without this, Pi enables its own built-in read/bash/edit/write,
       // which would bypass WorkspaceGrant checks.
-      tools: ['read', 'grep', 'find', 'write', 'edit', 'bash', 'skill'],
+      tools: ['read', 'grep', 'find', 'write', 'edit', 'bash', 'skill', 'web_fetch'],
       customTools: [
         createGrantedReadTool(grants, pi),
         createGrantedGrepTool(grants, pi),
@@ -120,6 +121,7 @@ async function runAgent(
         createGrantedEditTool(grants, collector, pi),
         createGrantedBashTool(grants, pi),
         createSkillTool(skillStore, pi, typebox),
+        createWebFetchTool(pi, typebox),
       ],
     })
 

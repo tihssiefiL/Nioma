@@ -29,6 +29,16 @@ describe('compactToolInput', () => {
     })
   })
 
+  it('keeps web_fetch url and truncates long input', () => {
+    expect(compactToolInput('web_fetch', { url: 'https://example.com/a' })).toEqual({
+      url: 'https://example.com/a',
+    })
+    const long = `https://example.com/${'x'.repeat(500)}`
+    expect(compactToolInput('web_fetch', { url: long })).toEqual({
+      url: `${long.slice(0, 300)}…`,
+    })
+  })
+
   it('falls back to primitive fields for unknown tools', () => {
     expect(compactToolInput('custom', { a: '1', b: 2, c: true, d: { nested: 1 } })).toEqual({
       a: '1',
