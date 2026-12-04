@@ -65,7 +65,8 @@ export function summarizeToolResult(result: unknown): string {
   return truncate(text, OUTPUT_LIMIT)
 }
 
-function extractText(value: unknown): string {
+/** Extract text from a tool result content of arbitrary shape. */
+export function extractText(value: unknown): string {
   if (value == null) return ''
   if (typeof value === 'string') return value
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)

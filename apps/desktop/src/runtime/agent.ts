@@ -11,9 +11,10 @@ import {
   type ToolStep,
 } from '@nioma/protocol'
 import type { AgentSession } from '@earendil-works/pi-coding-agent'
-import type { WorkspaceGrant } from '../main/services/workspace'
+import { toReal, type WorkspaceGrant } from '../main/services/workspace'
 import { getConfigDir } from '../main/config-paths'
 import { compactToolInput, summarizeToolResult } from '../main/services/tool-events'
+import { createToolGuard, withSpill } from '../main/services/tool-governance'
 import { buildPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
@@ -81,6 +82,16 @@ async function runAgent(
     const skillStore = new SkillStore()
     const steps = new Map<string, ToolStep>()
 
+    // Context governance: oversized outputs spill to disk (readable via a
+    // system read-grant), and consecutive identical calls get a reminder.
+    // History compaction itself is handled by Pi's built-in threshold logic.
+    const spillRoot = join(getConfigDir(), 'spill', runId)
+    const guard = createToolGuard()
+    const readGrants: WorkspaceGrant[] = [
+      ...grants,
+      { root: toReal(spillRoot), mode: 'read', source: 'system', grantedAt: Date.now() },
+    ]
+
     const modelRuntime = await ModelRuntime.create()
     await modelRuntime.setRuntimeApiKey(channel.provider, channel.apiKey)
 
@@ -104,6 +115,17 @@ async function runAgent(
           maxTokens: 8_192,
         }
 
+    const rawTools = [
+      createGrantedReadTool(readGrants, pi),
+      createGrantedGrepTool(grants, pi),
+      createGrantedFindTool(grants, pi),
+      createGrantedWriteTool(grants, collector, pi),
+      createGrantedEditTool(grants, collector, pi),
+      createGrantedBashTool(grants, pi),
+      createSkillTool(skillStore, pi, typebox),
+      createWebFetchTool(pi, typebox),
+    ]
+
     const created = await createAgentSession({
       model,
       modelRuntime,
@@ -113,16 +135,7 @@ async function runAgent(
       // Without this, Pi enables its own built-in read/bash/edit/write,
       // which would bypass WorkspaceGrant checks.
       tools: ['read', 'grep', 'find', 'write', 'edit', 'bash', 'skill', 'web_fetch'],
-      customTools: [
-        createGrantedReadTool(grants, pi),
-        createGrantedGrepTool(grants, pi),
-        createGrantedFindTool(grants, pi),
-        createGrantedWriteTool(grants, collector, pi),
-        createGrantedEditTool(grants, collector, pi),
-        createGrantedBashTool(grants, pi),
-        createSkillTool(skillStore, pi, typebox),
-        createWebFetchTool(pi, typebox),
-      ],
+      customTools: rawTools.map((tool) => guard(withSpill(tool, spillRoot))),
     })
 
     session = created.session
