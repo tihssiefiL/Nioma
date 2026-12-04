@@ -18,7 +18,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "smoke": "bun run scripts/smoke.ts",
-    "e2e": "bun run scripts/e2e.ts"
+    "e2e": "bun run scripts/e2e.ts",
+    "cold-start": "bun run scripts/cold-start.ts"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",

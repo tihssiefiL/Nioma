@@ -58,7 +58,8 @@ Nioma 只做一条主链路：
 | **超长输出落盘** | 工具输出超过阈值自动存文件，返回预览 + 路径（read 工具可读），不撑爆上下文；历史压缩由 Pi 内置阈值策略处理 |
 | **重复调用提醒** | 模型连续 3 次重复同一工具调用时提醒换方法，避免空转烧 token |
 | **路径授权** | 所有文件工具只接受 `WorkspaceGrant` 内的路径，越权在类型层面就写不出来 |
-| **bash 双重防护** | 危险命令黑名单 + DEBUG-trap PWD 守卫拦截 `cd` 越界；注意：不防绝对路径直读直写，完全隔离需沙箱/VM（见已知限制） |
+| **bash 双重防护** | 危险命令黑名单 + DEBUG-trap PWD 守卫拦 `cd` 越界；macOS 上叠加 seatbelt 沙箱，绝对路径越权写也被 OS 拒绝（读仍开放，保工具链兼容） |
+| **失败重试** | 失败/已停止的轮次旁有“重试”按钮，重发该轮输入 |
 | **稳定错误码** | 所有可操作失败带 `CODE: 中文说明` 前缀，字典在 `packages/protocol/src/errors.ts`，不随意改名 |
 | **密钥加密落盘** | 渠道 Key 用 AES-256-GCM 加密后本地存储，主密钥 0600 权限；明文不进 JSON、不进日志 |
 | **本地优先** | 会话、记忆、配置都在本地；默认不上传，备份就是复制目录 |
@@ -97,19 +98,21 @@ bun run typecheck  # 类型检查
 bun run test       # 单元测试
 bun run build      # 构建
 bun run smoke      # Electron 冒烟：启动 + IPC + 快捷键
-bun run e2e        # 真实模型端到端 9 轮：记忆/工具/撤销/web_fetch/技能/bash守卫/web_search/多会话/Esc停止（需已保存 Key）
-bun run dist:mac   # 打包 macOS DMG
+bun run e2e        # 真实模型端到端 11 轮：记忆/工具/撤销/web_fetch/技能/bash守卫/web_search/沙箱/多会话/Esc停止/重试/20次工具压测（需已保存 Key）
+bun run dist:mac   # 打包 macOS arm64 DMG（未签名）
+bun run cold-start # 打包产物冷启动 + 真实模型单轮（需先 dist:mac）
 ```
 
 > 设计与实施文档在 `../Nioma-doc/`。
 
 ## 已知限制
 
-- **bash 守卫只防 `cd` 逃逸**：不拦截绝对路径直读直写（如 `cat /etc/passwd`），也不防故意关掉 trap；完全隔离需要 sandbox-exec/seatbelt 或 VM，后续评估。
+- **bash 沙箱是写隔离，不是完全 confinement**：macOS seatbelt 拒绝授权目录外的写入（含绝对路径），但读取与网络仍开放（保 node/git 等工具链可用）；非 macOS 平台回退为仅 cd 守卫。包管理器缓存（~/.npm、~/.bun 等）与系统临时目录在写白名单内。
 - **web_search 依赖 Bing 页面结构**：触发验证码或改版时返回 `SEARCH_EMPTY` 如实报错，不假装成功。
 - **web_fetch 存在 DNS rebinding TOCTOU 窗口**：校验与实际连接之间的小窗口，MVP 限制已记录在路线图。
-- **spill 落盘目录无自动清理**：`~/.nioma/spill/{runId}/` 会累积，需要手动或后续加策略清理。
+- **spill 目录启动时清理 7 天前的落盘**；近期保留供会话恢复后读取。
 - **记忆无自动推断写入**：目前仅用户/工具显式添加；Skills 只支持全局目录，无项目级 `.nioma/skills`。
+- **DMG 约 130MB（未签名）**：超出 120MB 规划目标，主因是 Pi SDK 多 provider 依赖树；已排除 sourcemap/类型文件瘦身，后续可评估裁剪未用 provider。签名/公证需 Apple 开发者证书，未做。
 
 ## License
 

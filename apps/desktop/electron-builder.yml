@@ -9,6 +9,9 @@ directories:
 files:
   - out/**/*
   - package.json
+  - "!**/*.map"
+  - "!**/*.d.ts"
+  - "!**/node_modules/**/{test,tests,__tests__,docs,examples}/**"
 
 npmRebuild: false
 
