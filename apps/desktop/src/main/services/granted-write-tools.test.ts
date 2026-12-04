@@ -27,7 +27,9 @@ describe('ChangeCollector', () => {
     collector.track('/p/a.txt', 'one\ntwo\n', 'one\ntwo\n')
     collector.track('/p/b.txt', 'hello\n', 'hello\nworld\n')
 
-    expect(collector.finalize()).toEqual([{ path: '/p/b.txt', added: 1, removed: 0 }])
+    expect(collector.finalize()).toEqual([
+      { path: '/p/b.txt', added: 1, removed: 0, isNew: false, backupPath: null },
+    ])
   })
 
   it('keeps the original before text across multiple edits', () => {
@@ -36,13 +38,37 @@ describe('ChangeCollector', () => {
     collector.track('/p/c.txt', 'b\n', 'c\n')
 
     // Net diff is from the original 'a' to final 'c'.
-    expect(collector.finalize()).toEqual([{ path: '/p/c.txt', added: 1, removed: 1 }])
+    expect(collector.finalize()).toEqual([
+      { path: '/p/c.txt', added: 1, removed: 1, isNew: false, backupPath: null },
+    ])
   })
 
   it('counts a new file as fully added', () => {
     const collector = new ChangeCollector()
     collector.track('/p/new.txt', null, 'x\ny\n')
-    expect(collector.finalize()).toEqual([{ path: '/p/new.txt', added: 2, removed: 0 }])
+    expect(collector.finalize()).toEqual([
+      { path: '/p/new.txt', added: 2, removed: 0, isNew: true, backupPath: null },
+    ])
+  })
+
+  it('persists the original content to a backup dir on first write', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-bak-'))
+    const backupDir = join(tempDir!, 'backups')
+    const collector = new ChangeCollector(backupDir)
+    collector.track('/p/a.txt', 'original\n', 'changed\n')
+    collector.track('/p/a.txt', 'changed\n', 'changed again\n')
+    collector.track('/p/new.txt', null, 'fresh\n')
+
+    const files = collector.finalize()
+    const modified = files.find((f) => f.path === '/p/a.txt')
+    const created = files.find((f) => f.path === '/p/new.txt')
+
+    expect(modified?.isNew).toBe(false)
+    expect(modified?.backupPath).toBeTruthy()
+    expect(readFileSync(modified!.backupPath!, 'utf8')).toBe('original\n')
+    // New files have no backup; revert deletes them.
+    expect(created?.isNew).toBe(true)
+    expect(created?.backupPath).toBeNull()
   })
 })
 
@@ -64,7 +90,9 @@ describe('granted write/edit tools', () => {
     })
 
     expect(readFileSync(join(tempDir!, 'out.txt'), 'utf8')).toBe('hello\n')
-    expect(collector.finalize()).toEqual([{ path: join(tempDir!, 'out.txt'), added: 1, removed: 0 }])
+    expect(collector.finalize()).toEqual([
+      { path: join(tempDir!, 'out.txt'), added: 1, removed: 0, isNew: true, backupPath: null },
+    ])
   })
 
   it('write tool rejects paths outside write grants', async () => {
@@ -111,6 +139,8 @@ describe('granted write/edit tools', () => {
 
     expect(readFileSync(path, 'utf8')).toBe('version 2.0\n')
     expect(result.details?.diff).toBeTruthy()
-    expect(collector.finalize()).toEqual([{ path, added: 1, removed: 1 }])
+    expect(collector.finalize()).toEqual([
+      { path, added: 1, removed: 1, isNew: false, backupPath: null },
+    ])
   })
 })

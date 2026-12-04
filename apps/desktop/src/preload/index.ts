@@ -7,6 +7,7 @@ import type {
   FileNode,
   FilePreview,
   ProjectInfo,
+  RevertResult,
   RuntimeEvent,
   TurnRecord,
 } from '@nioma/protocol'
@@ -26,6 +27,8 @@ const api = {
   },
   session: {
     history: (): Promise<TurnRecord[]> => ipcRenderer.invoke(SESSION_IPC.HISTORY),
+    revert: (turnId: string, path: string): Promise<RevertResult> =>
+      ipcRenderer.invoke(SESSION_IPC.REVERT, turnId, path),
   },
   projects: {
     list: (): Promise<ProjectInfo[]> => ipcRenderer.invoke(PROJECT_IPC.LIST),

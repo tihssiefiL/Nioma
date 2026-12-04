@@ -5,6 +5,8 @@ import type {
   FileNode,
   FilePreview,
   ProjectInfo,
+  RevertResult,
+  RuntimeEvent,
   TurnRecord,
 } from '@nioma/protocol'
 
@@ -26,6 +28,7 @@ declare global {
       }
       session: {
         history(): Promise<TurnRecord[]>
+        revert(turnId: string, path: string): Promise<RevertResult>
       }
       projects: {
         list(): Promise<ProjectInfo[]>

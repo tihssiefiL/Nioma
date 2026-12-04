@@ -87,7 +87,7 @@ app.whenReady().then(() => {
   })
   registerAgentIpc(channelService, projectStore, runtime, () => agentEvents.splice(0), sessionLog)
   registerProjectIpc(projectStore)
-  registerSessionIpc(sessionLog)
+  registerSessionIpc(sessionLog, projectStore)
   registerFileIpc(projectStore, fileService)
 
   createWindow()

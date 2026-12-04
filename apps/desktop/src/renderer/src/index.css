@@ -597,6 +597,29 @@ button.ghost:hover {
   color: #fca5a5;
 }
 
+.change-revert {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid #2c333f;
+  border-radius: 6px;
+  background: #171c25;
+  color: #aeb6c2;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.change-revert:hover:not(:disabled) {
+  border-color: #7f1d1d;
+  background: #2a1717;
+  color: #fca5a5;
+}
+
+.change-reverted {
+  flex: 0 0 auto;
+  color: #6f7885;
+  font-size: 11px;
+}
+
 .workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 360px;

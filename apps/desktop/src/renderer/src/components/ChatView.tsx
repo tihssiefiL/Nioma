@@ -7,6 +7,7 @@ import {
   chatStatusAtom,
   historyLoadedAtom,
   lastChangesAtom,
+  lastTurnIdAtom,
   nextMessageId,
   type ChatStatus,
 } from '../atoms/chat-atoms'
@@ -30,9 +31,11 @@ export function ChatView(): React.JSX.Element {
   const [status, setStatus] = useAtom(chatStatusAtom)
   const [error, setError] = useAtom(chatErrorAtom)
   const [lastChanges, setLastChanges] = useAtom(lastChangesAtom)
+  const [lastTurnId, setLastTurnId] = useAtom(lastTurnIdAtom)
   const [historyLoaded, setHistoryLoaded] = useAtom(historyLoadedAtom)
   const [input, setInput] = useState('')
   const [channelLabel, setChannelLabel] = useState<string | null>(null)
+  const [reverting, setReverting] = useState<string | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -63,10 +66,11 @@ export function ChatView(): React.JSX.Element {
 
         setMessages(restored)
         setLastChanges(turns[turns.length - 1]?.changes ?? [])
+        setLastTurnId(turns[turns.length - 1]?.id ?? null)
         setStatus('idle')
       })
       .catch(() => {})
-  }, [historyLoaded, setHistoryLoaded, setLastChanges, setMessages, setStatus])
+  }, [historyLoaded, setHistoryLoaded, setLastChanges, setLastTurnId, setMessages, setStatus])
 
   useEffect(() => {
     return subscribeAgentEvents((event: RuntimeEvent) => {
@@ -95,6 +99,7 @@ export function ChatView(): React.JSX.Element {
       if (event.type === 'run.finished') {
         setStatus(event.status)
         setLastChanges(event.changes ?? [])
+        setLastTurnId(event.runId)
         setMessages((previous) => {
           if (event.text) {
             const next = previous.filter(
@@ -118,7 +123,7 @@ export function ChatView(): React.JSX.Element {
         })
       }
     })
-  }, [setMessages, setStatus])
+  }, [setMessages, setStatus, setLastChanges, setLastTurnId])
 
   useEffect(() => {
     const element = scrollRef.current
@@ -158,6 +163,20 @@ export function ChatView(): React.JSX.Element {
       await window.nioma.agent.stop()
     } catch {
       // Runtime may already be idle.
+    }
+  }
+
+  async function revert(path: string): Promise<void> {
+    if (!lastTurnId || reverting) return
+    setReverting(path)
+    setError('')
+    try {
+      const result = await window.nioma.session.revert(lastTurnId, path)
+      setLastChanges(result.changes)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '撤销失败')
+    } finally {
+      setReverting(null)
     }
   }
 
@@ -215,6 +234,18 @@ export function ChatView(): React.JSX.Element {
                 </span>
                 <span className="change-add">+{file.added}</span>
                 <span className="change-del">-{file.removed}</span>
+                {file.reverted ? (
+                  <span className="change-reverted">已撤销</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="change-revert"
+                    disabled={reverting !== null || status === 'streaming'}
+                    onClick={() => void revert(file.path)}
+                  >
+                    {reverting === file.path ? '撤销中…' : '撤销'}
+                  </button>
+                )}
               </li>
             ))}
           </ul>

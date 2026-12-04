@@ -19,7 +19,14 @@ interface TurnEndEvent {
   at: number
 }
 
-type SessionEvent = TurnStartEvent | TurnEndEvent
+interface TurnRevertEvent {
+  type: 'turn/revert'
+  turnId: string
+  path: string
+  at: number
+}
+
+type SessionEvent = TurnStartEvent | TurnEndEvent | TurnRevertEvent
 
 export class SessionLog {
   constructor(private readonly sessionsDir: string = join(getConfigDir(), 'sessions')) {}
@@ -52,12 +59,26 @@ export class SessionLog {
     })
   }
 
+  appendRevert(sessionId: string, turnId: string, path: string): void {
+    this.append(sessionId, {
+      type: 'turn/revert',
+      turnId,
+      path,
+      at: Date.now(),
+    })
+  }
+
+  getTurn(sessionId: string, turnId: string): TurnRecord | undefined {
+    return this.readTurns(sessionId).find((turn) => turn.id === turnId)
+  }
+
   readTurns(sessionId: string): TurnRecord[] {
     const path = this.pathFor(sessionId)
     if (!existsSync(path)) return []
 
     const starts = new Map<string, { input: string; at: number }>()
     const ends = new Map<string, Omit<TurnEndEvent, 'type' | 'turnId'>>()
+    const reverted = new Map<string, Set<string>>()
 
     for (const line of readFileSync(path, 'utf8').split('\n')) {
       if (!line.trim()) continue
@@ -78,6 +99,10 @@ export class SessionLog {
           changes: event.changes,
           at: event.at,
         })
+      } else if (event.type === 'turn/revert') {
+        const set = reverted.get(event.turnId) ?? new Set<string>()
+        set.add(event.path)
+        reverted.set(event.turnId, set)
       }
     }
 
@@ -85,12 +110,17 @@ export class SessionLog {
 
     for (const [turnId, end] of ends) {
       const start = starts.get(turnId)
+      const revertedPaths = reverted.get(turnId) ?? new Set<string>()
+      const changes = (Array.isArray(end.changes) ? end.changes : []).map((change) => ({
+        ...change,
+        reverted: revertedPaths.has(change.path) ? true : change.reverted,
+      }))
       turns.push({
         id: turnId,
         input: start?.input ?? '',
         text: end.text,
         status: end.status,
-        changes: Array.isArray(end.changes) ? end.changes : [],
+        changes,
         startedAt: start?.at ?? end.at,
         finishedAt: end.at,
       })

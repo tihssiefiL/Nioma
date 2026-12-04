@@ -1,5 +1,6 @@
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { constants, existsSync, readFileSync } from 'node:fs'
+import { constants, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { diffLines } from 'diff'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 
@@ -10,18 +11,35 @@ import { assertWriteGrant, type WorkspaceGrant } from './workspace'
 interface ChangeEntry {
   before: string | null
   after: string
+  isNew: boolean
+  backupPath: string | null
 }
 
 export class ChangeCollector {
   private readonly entries = new Map<string, ChangeEntry>()
+  private backupSeq = 0
+
+  /**
+   * @param backupDir When set, the original content of each touched file is
+   *   persisted here on first write so the change can be reverted later.
+   */
+  constructor(private readonly backupDir: string | null = null) {}
 
   track(path: string, before: string | null, after: string): void {
     const existing = this.entries.get(path)
     if (existing) {
-      this.entries.set(path, { before: existing.before, after })
-    } else {
-      this.entries.set(path, { before, after })
+      this.entries.set(path, { ...existing, after })
+      return
     }
+
+    let backupPath: string | null = null
+    if (before !== null && this.backupDir) {
+      mkdirSync(this.backupDir, { recursive: true })
+      backupPath = join(this.backupDir, `${this.backupSeq++}.bak`)
+      writeFileSync(backupPath, before, 'utf8')
+    }
+
+    this.entries.set(path, { before, after, isNew: before === null, backupPath })
   }
 
   finalize(): ChangedFile[] {
@@ -39,7 +57,13 @@ export class ChangeCollector {
       }
 
       if (added === 0 && removed === 0) continue
-      files.push({ path, added, removed })
+      files.push({
+        path,
+        added,
+        removed,
+        isNew: entry.isNew,
+        backupPath: entry.backupPath,
+      })
     }
 
     return files

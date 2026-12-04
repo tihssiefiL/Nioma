@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
 import {
   createRuntimeResponse,
   isRuntimeRequest,
@@ -9,6 +10,7 @@ import {
 } from '@nioma/protocol'
 import type { AgentSession } from '@earendil-works/pi-coding-agent'
 import type { WorkspaceGrant } from '../main/services/workspace'
+import { getConfigDir } from '../main/config-paths'
 
 interface BootstrapMessage {
   type: 'bootstrap'
@@ -66,7 +68,7 @@ async function runAgent(
     const { ChangeCollector, createGrantedWriteTool, createGrantedEditTool } = await import(
       '../main/services/granted-write-tools'
     )
-    const collector = new ChangeCollector()
+    const collector = new ChangeCollector(join(getConfigDir(), 'backups', runId))
 
     const modelRuntime = await ModelRuntime.create()
     await modelRuntime.setRuntimeApiKey(channel.provider, channel.apiKey)

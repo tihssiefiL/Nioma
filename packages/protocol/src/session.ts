@@ -14,4 +14,10 @@ export interface TurnRecord {
 
 export const SESSION_IPC = {
   HISTORY: 'session:history',
+  REVERT: 'session:revert',
 } as const
+
+export interface RevertResult {
+  turnId: string
+  changes: ChangedFile[]
+}
