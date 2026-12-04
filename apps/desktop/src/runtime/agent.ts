@@ -108,6 +108,10 @@ async function runAgent(
       modelRuntime,
       sessionManager: SessionManager.inMemory(),
       cwd: options.grants[0]?.root ?? '.',
+      // Explicit allowlist: only the granted custom tools below may run.
+      // Without this, Pi enables its own built-in read/bash/edit/write,
+      // which would bypass WorkspaceGrant checks.
+      tools: ['read', 'grep', 'find', 'write', 'edit', 'bash', 'skill'],
       customTools: [
         createGrantedReadTool(grants, pi),
         createGrantedGrepTool(grants, pi),
