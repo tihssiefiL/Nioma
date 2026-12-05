@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, shell } from 'electron'
 import { IPC } from '@nioma/protocol'
 import type { RuntimeEvent, ShortcutState } from '@nioma/protocol'
+import { installAppMenu } from './app-menu'
 import { registerAgentIpc } from './ipc/agent'
 import { registerAttachmentIpc } from './ipc/attachments'
 import { registerProjectIpc } from './ipc/projects'
@@ -111,6 +112,10 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
+  // Menu bar identity first: the menu must exist before any window gets
+  // focus, otherwise the default "Electron" menu flashes for a frame.
+  installAppMenu()
+
   // Housekeeping: drop spill directories and process ledgers older than 7 days.
   cleanSpillDirs(join(getConfigDir(), 'spill'))
   cleanProcessRegistries(join(getConfigDir(), 'processes'), SPILL_MAX_AGE_MS)

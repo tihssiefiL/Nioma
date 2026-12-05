@@ -19,7 +19,9 @@
     "test": "vitest run",
     "smoke": "bun run scripts/smoke.ts",
     "e2e": "bun run scripts/e2e.ts",
-    "cold-start": "bun run scripts/cold-start.ts"
+    "cold-start": "bun run scripts/cold-start.ts",
+    "patch-dev-identity": "bun run scripts/patch-dev-electron-identity.ts",
+    "postinstall": "bun run scripts/patch-dev-electron-identity.ts"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",

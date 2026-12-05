@@ -19,3 +19,4 @@ mac:
   target:
     - dmg
   category: public.app-category.developer-tools
+  icon: build/icon.icns
