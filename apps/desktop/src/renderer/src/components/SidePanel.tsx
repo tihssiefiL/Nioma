@@ -1,10 +1,21 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useAtom, useAtomValue } from 'jotai'
-import type { ChangedFile, FileNode, FilePreview, MemoryItem, TodoItem, TurnRecord } from '@nioma/protocol'
+import { useAtom, useAtomValue, useSetAtom } from 'jotai'
+import type {
+  AttachmentInfo,
+  AttachmentPreview,
+  FileNode,
+  FilePreview,
+  MemoryItem,
+  TodoItem,
+  TurnRecord,
+} from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
-import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
+import { activeSessionIdAtom, createSessionAtom, modeAtom } from '../atoms/session-atoms'
 import { sidePanelCollapsedAtom, sidePanelTabAtom, type SidePanelTab } from '../atoms/ui-atoms'
 import { subscribeAgentEvents } from '../lib/agent-events'
+import { notifyAttachmentsChanged, subscribeAttachmentsChanged } from '../lib/attachments'
+import { ChangeItems } from './ChatView'
+import { FileIcon } from './FileIcon'
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '操作失败'
@@ -21,21 +32,26 @@ function formatClock(at: number): string {
 /* ------------------------------------------------------------------ */
 
 function FilesTab(): React.JSX.Element {
-  const projects = useAtomValue(projectsAtom)
+  const [projects, setProjects] = useAtom(projectsAtom)
   const activeId = useAtomValue(activeProjectIdAtom)
   const project = projects.find((item) => item.id === activeId) ?? null
+  const projectId = project?.id ?? null
 
   const [tree, setTree] = useState<FileNode[]>([])
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [preview, setPreview] = useState<FilePreview | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [createOpen, setCreateOpen] = useState(false)
+  const [newPath, setNewPath] = useState('')
+  const [fileBusy, setFileBusy] = useState(false)
+  const [dropActive, setDropActive] = useState(false)
 
   const pinned = useMemo(() => new Set(project?.contextFiles ?? []), [project])
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    if (!project) {
+    if (!projectId) {
       setTree([])
       setPreview(null)
       return
@@ -44,9 +60,12 @@ function FilesTab(): React.JSX.Element {
     let cancelled = false
     setLoading(true)
     setPreview(null)
+    setCreateOpen(false)
+    setNewPath('')
+    setDropActive(false)
 
     void window.nioma.files
-      .tree(project.id)
+      .tree(projectId)
       .then((nodes) => {
         if (cancelled) return
         setTree(nodes)
@@ -61,7 +80,7 @@ function FilesTab(): React.JSX.Element {
     return () => {
       cancelled = true
     }
-  }, [project])
+  }, [projectId])
 
   function toggle(path: string): void {
     setExpanded((previous) => {
@@ -82,6 +101,111 @@ function FilesTab(): React.JSX.Element {
     }
   }
 
+  async function createFile(event: React.FormEvent): Promise<void> {
+    event.preventDefault()
+    if (!project || fileBusy || !newPath.trim()) return
+    setFileBusy(true)
+    setError('')
+    try {
+      const created = await window.nioma.files.create(project.id, newPath)
+      setTree(await window.nioma.files.tree(project.id))
+      setPreview(created)
+      setNewPath('')
+      setCreateOpen(false)
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setFileBusy(false)
+    }
+  }
+
+  async function importFiles(): Promise<void> {
+    if (!project || fileBusy) return
+    setFileBusy(true)
+    setError('')
+    try {
+      const imported = await window.nioma.files.import(project.id)
+      if (imported.length > 0) {
+        setPreview(null)
+        setTree(await window.nioma.files.tree(project.id))
+      }
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setFileBusy(false)
+    }
+  }
+
+  async function importFolders(): Promise<void> {
+    if (!project || fileBusy) return
+    setFileBusy(true)
+    setError('')
+    try {
+      const imported = await window.nioma.files.importDir(project.id)
+      if (imported.length > 0) {
+        setPreview(null)
+        setTree(await window.nioma.files.tree(project.id))
+        setExpanded((previous) => new Set([...previous, ...imported]))
+      }
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setFileBusy(false)
+    }
+  }
+
+  /* Drag-and-drop import: files and folders straight from the desktop. */
+
+  function handleDragOver(event: React.DragEvent): void {
+    if (!project || !event.dataTransfer.types.includes('Files')) return
+    event.preventDefault()
+    event.stopPropagation()
+    setDropActive(true)
+  }
+
+  function handleDragLeave(event: React.DragEvent): void {
+    // Moving between child elements is not leaving the zone.
+    const related = event.relatedTarget as Node | null
+    if (related && event.currentTarget.contains(related)) return
+    setDropActive(false)
+  }
+
+  async function handleDrop(event: React.DragEvent): Promise<void> {
+    event.preventDefault()
+    event.stopPropagation()
+    setDropActive(false)
+    if (!project || fileBusy || !event.dataTransfer.types.includes('Files')) return
+
+    const paths: string[] = []
+    for (const file of Array.from(event.dataTransfer.files)) {
+      try {
+        const path = window.nioma.files.getPathForFile(file)
+        if (path) paths.push(path)
+      } catch {
+        // Drags without a local path (e.g. from a browser) cannot be imported.
+      }
+    }
+    if (paths.length === 0) {
+      setError('无法识别拖入的内容，请从本机拖入文件或文件夹')
+      return
+    }
+
+    setFileBusy(true)
+    setError('')
+    try {
+      const imported = await window.nioma.files.importPaths(project.id, paths)
+      if (imported.length > 0) {
+        setPreview(null)
+        setTree(await window.nioma.files.tree(project.id))
+        setExpanded((previous) => new Set([...previous, ...imported]))
+      }
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setFileBusy(false)
+    }
+  }
+
   async function togglePin(path: string): Promise<void> {
     if (!project || busy) return
     const next = new Set(pinned)
@@ -91,11 +215,29 @@ function FilesTab(): React.JSX.Element {
     setBusy(true)
     setError('')
     try {
-      await window.nioma.projects.setContextFiles(project.id, [...next])
+      const updated = await window.nioma.projects.setContextFiles(project.id, [...next])
+      setProjects((current) => current.map((item) => (item.id === updated.id ? updated : item)))
     } catch (cause) {
       setError(errorMessage(cause))
     } finally {
       setBusy(false)
+    }
+  }
+
+  async function deleteFile(path: string): Promise<void> {
+    if (!project || fileBusy) return
+    const confirmed = window.confirm(`确认删除「${path}」？此操作不可撤销。`)
+    if (!confirmed) return
+    setFileBusy(true)
+    setError('')
+    try {
+      await window.nioma.files.delete(project.id, path)
+      if (preview?.path === path) setPreview(null)
+      setTree(await window.nioma.files.tree(project.id))
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setFileBusy(false)
     }
   }
 
@@ -111,6 +253,7 @@ function FilesTab(): React.JSX.Element {
               style={{ paddingLeft: 8 + depth * 12 }}
               onClick={() => toggle(node.path)}
             >
+              <FileIcon name={node.name} isDir open={open} />
               <span className="tree-caret">{open ? '▾' : '▸'}</span>
               {node.name}
               <span
@@ -143,9 +286,10 @@ function FilesTab(): React.JSX.Element {
           key={node.path}
           type="button"
           className={preview?.path === node.path ? 'tree-row file active' : 'tree-row file'}
-          style={{ paddingLeft: 20 + depth * 12 }}
+          style={{ paddingLeft: 8 + depth * 12 }}
           onClick={() => void openFile(node.path)}
         >
+          <FileIcon name={node.name} isDir={false} />
           {node.name}
           <span
             role="button"
@@ -166,20 +310,96 @@ function FilesTab(): React.JSX.Element {
           >
             ★
           </span>
+          <span
+            role="button"
+            tabIndex={0}
+            className="tree-delete"
+            aria-label={`删除 ${node.name}`}
+            title="删除文件"
+            onClick={(event) => {
+              event.stopPropagation()
+              void deleteFile(node.path)
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.stopPropagation()
+                void deleteFile(node.path)
+              }
+            }}
+          >
+            删除
+          </span>
         </button>
       )
     })
   }
 
   return (
-    <>
+    <section
+      className={`side-file-section project-files${dropActive ? ' drag-over' : ''}`}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={(event) => void handleDrop(event)}
+    >
+      <header className="side-file-heading">
+        <span>项目文件</span>
+        <span className="muted">★ 常驻上下文</span>
+      </header>
+      {project ? (
+        <>
+          <div className="side-file-actions">
+            <button
+              type="button"
+              className="ghost"
+              disabled={fileBusy}
+              onClick={() => setCreateOpen((open) => !open)}
+            >
+              ＋ 新建文件
+            </button>
+            <button type="button" className="ghost" disabled={fileBusy} onClick={() => void importFiles()}>
+              {fileBusy ? '处理中…' : '导入文件'}
+            </button>
+            <button type="button" className="ghost" disabled={fileBusy} onClick={() => void importFolders()}>
+              {fileBusy ? '处理中…' : '导入文件夹'}
+            </button>
+          </div>
+          <p className="drag-hint">支持拖拽文件或文件夹到此处导入</p>
+        </>
+      ) : null}
+      {project && createOpen ? (
+        <form className="side-file-create" onSubmit={(event) => void createFile(event)}>
+          <input
+            aria-label="项目内文件路径"
+            placeholder="例如 docs/note.md"
+            value={newPath}
+            disabled={fileBusy}
+            onChange={(event) => setNewPath(event.target.value)}
+            autoFocus
+          />
+          <div>
+            <button type="submit" className="primary" disabled={fileBusy || !newPath.trim()}>
+              创建
+            </button>
+            <button type="button" className="ghost" disabled={fileBusy} onClick={() => setCreateOpen(false)}>
+              取消
+            </button>
+          </div>
+        </form>
+      ) : null}
       {!project ? (
         <p className="muted file-hint">左侧选择一个项目。</p>
       ) : loading ? (
         <p className="muted file-hint">加载中…</p>
       ) : (
         <div className="file-tree">
-          {tree.length === 0 ? <p className="muted file-hint">项目为空。</p> : renderNodes(tree, 0)}
+          {tree.length === 0 ? (
+            <div className="file-empty">
+              <p>项目为空</p>
+              <p className="muted">拖拽文件/文件夹到此处，或用上方按钮新建、导入。</p>
+            </div>
+          ) : (
+            renderNodes(tree, 0)
+          )}
         </div>
       )}
 
@@ -200,7 +420,339 @@ function FilesTab(): React.JSX.Element {
       )}
 
       {error ? <div className="alert error file-error">{error}</div> : null}
-    </>
+      {dropActive ? (
+        <div className="drop-overlay" aria-hidden="true">
+          <span>松开导入文件/文件夹</span>
+        </div>
+      ) : null}
+    </section>
+  )
+}
+
+/* ------------------------------------------------------------------ */
+/* Tab: conversation uploads + generated files                         */
+/* ------------------------------------------------------------------ */
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function ConversationFiles(): React.JSX.Element {
+  const activeSessionId = useAtomValue(activeSessionIdAtom)
+  const createSession = useSetAtom(createSessionAtom)
+  const [attachments, setAttachments] = useState<AttachmentInfo[]>([])
+  const [generated, setGenerated] = useState<FileNode[]>([])
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [attachmentPreview, setAttachmentPreview] = useState<AttachmentPreview | null>(null)
+  const [generatedPreview, setGeneratedPreview] = useState<FilePreview | null>(null)
+  const [refreshAt, setRefreshAt] = useState(0)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [addBusy, setAddBusy] = useState(false)
+
+  useEffect(() => {
+    const unsubscribeEvents = subscribeAgentEvents((event) => {
+      if (event.type === 'run.finished' && event.sessionId === activeSessionId) {
+        setRefreshAt(Date.now())
+      }
+    })
+    const unsubscribeAttachments = subscribeAttachmentsChanged(activeSessionId, () => {
+      setRefreshAt(Date.now())
+    })
+    return () => {
+      unsubscribeEvents()
+      unsubscribeAttachments()
+    }
+  }, [activeSessionId])
+
+  useEffect(() => {
+    setAttachmentPreview(null)
+    setGeneratedPreview(null)
+    setError('')
+    if (!activeSessionId) {
+      setAttachments([])
+      setGenerated([])
+      return
+    }
+
+    let cancelled = false
+    setLoading(true)
+    void Promise.all([
+      window.nioma.attachments.list(activeSessionId),
+      window.nioma.attachments.generatedTree(activeSessionId),
+    ])
+      .then(([items, nodes]) => {
+        if (cancelled) return
+        setAttachments(items)
+        setGenerated(nodes)
+        setLoading(false)
+      })
+      .catch((cause) => {
+        if (cancelled) return
+        setError(errorMessage(cause))
+        setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeSessionId, refreshAt])
+
+  async function addAttachments(): Promise<void> {
+    if (addBusy) return
+    setAddBusy(true)
+    setError('')
+    try {
+      const sessionId = activeSessionId ?? (await createSession())?.id
+      if (!sessionId) throw new Error('请先选择项目，或新建一个会话')
+      const items = await window.nioma.attachments.pick(sessionId)
+      if (items.length > 0) {
+        notifyAttachmentsChanged(sessionId, items)
+        setRefreshAt(Date.now())
+      }
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setAddBusy(false)
+    }
+  }
+
+  async function openAttachment(id: string): Promise<void> {
+    if (!activeSessionId) return
+    setError('')
+    try {
+      setGeneratedPreview(null)
+      setAttachmentPreview(await window.nioma.attachments.preview(activeSessionId, id))
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+
+  async function openGenerated(path: string): Promise<void> {
+    if (!activeSessionId) return
+    setError('')
+    try {
+      setAttachmentPreview(null)
+      setGeneratedPreview(await window.nioma.attachments.readGenerated(activeSessionId, path))
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+
+  async function removeAttachment(id: string): Promise<void> {
+    if (!activeSessionId || addBusy) return
+    const attachment = attachments.find((item) => item.id === id)
+    const confirmed = window.confirm(`确认删除「${attachment?.name ?? id}」？此操作不可撤销。`)
+    if (!confirmed) return
+    setAddBusy(true)
+    setError('')
+    try {
+      await window.nioma.attachments.remove(activeSessionId, id)
+      if (attachmentPreview?.attachment.id === id) setAttachmentPreview(null)
+      setRefreshAt(Date.now())
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setAddBusy(false)
+    }
+  }
+
+  async function removeGeneratedFile(path: string): Promise<void> {
+    if (!activeSessionId || addBusy) return
+    const confirmed = window.confirm(`确认删除「${path}」？此操作不可撤销。`)
+    if (!confirmed) return
+    setAddBusy(true)
+    setError('')
+    try {
+      await window.nioma.attachments.removeGenerated(activeSessionId, path)
+      if (generatedPreview?.path === path) setGeneratedPreview(null)
+      setRefreshAt(Date.now())
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setAddBusy(false)
+    }
+  }
+
+  function renderGenerated(nodes: FileNode[], depth: number): React.JSX.Element[] {
+    return nodes.map((node) => {
+      if (node.type === 'dir') {
+        const open = expanded.has(node.path)
+        return (
+          <div key={node.path}>
+            <button
+              type="button"
+              className="tree-row dir"
+              style={{ paddingLeft: 8 + depth * 12 }}
+              onClick={() =>
+                setExpanded((previous) => {
+                  const next = new Set(previous)
+                  if (next.has(node.path)) next.delete(node.path)
+                  else next.add(node.path)
+                  return next
+                })
+              }
+            >
+              <FileIcon name={node.name} isDir open={open} />
+              <span className="tree-caret">{open ? '▾' : '▸'}</span>
+              {node.name}
+            </button>
+            {open ? renderGenerated(node.children ?? [], depth + 1) : null}
+          </div>
+        )
+      }
+      return (
+        <div key={node.path} className="tree-row file generated-file-row">
+          <button
+            type="button"
+            className={
+              generatedPreview?.path === node.path ? 'tree-row file active' : 'tree-row file'
+            }
+            style={{ paddingLeft: 8 + depth * 12 }}
+            onClick={() => void openGenerated(node.path)}
+          >
+            <FileIcon name={node.name} isDir={false} />
+            {node.name}
+          </button>
+          <span
+            role="button"
+            tabIndex={0}
+            className="tree-delete"
+            aria-label={`删除 ${node.name}`}
+            title="删除文件"
+            onClick={(event) => {
+              event.stopPropagation()
+              void removeGeneratedFile(node.path)
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.stopPropagation()
+                void removeGeneratedFile(node.path)
+              }
+            }}
+          >
+            删除
+          </span>
+        </div>
+      )
+    })
+  }
+
+  return (
+    <section className="side-file-section conversation-files">
+      <header className="side-file-heading">
+        <span>对话文件</span>
+        <span className="side-file-heading-actions">
+          <span className="muted">仅当前会话</span>
+          <button type="button" className="ghost" disabled={addBusy} onClick={() => void addAttachments()}>
+            {addBusy ? '添加中…' : '＋ 添加'}
+          </button>
+        </span>
+      </header>
+      {!activeSessionId ? (
+        <p className="muted file-hint">选择或创建会话后，这里会显示附件。</p>
+      ) : (
+        <div className="conversation-files-body">
+          <h3>上传与粘贴</h3>
+          {attachments.length === 0 ? (
+            <p className="muted file-hint">暂无附件，点上方「＋ 添加」或从输入区粘贴。</p>
+          ) : (
+            <div className="conversation-file-list">
+              {attachments.map((attachment) => (
+                <div key={attachment.id} className="tree-row file conversation-attachment-row">
+                  <button
+                    type="button"
+                    className={
+                      attachmentPreview?.attachment.id === attachment.id
+                        ? 'tree-row file active'
+                        : 'tree-row file'
+                    }
+                    title={attachment.name}
+                    onClick={() => void openAttachment(attachment.id)}
+                  >
+                    <span className="conversation-file-name">
+                      {attachment.kind === 'image' ? '▧' : '·'} {attachment.name}
+                    </span>
+                    <span className="conversation-file-meta">
+                      {attachment.source === 'paste' ? '粘贴 · ' : ''}
+                      {formatBytes(attachment.size)}
+                    </span>
+                  </button>
+                  <span
+                    role="button"
+                    tabIndex={0}
+                    className="tree-delete"
+                    aria-label={`删除 ${attachment.name}`}
+                    title="删除附件"
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      void removeAttachment(attachment.id)
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.stopPropagation()
+                        void removeAttachment(attachment.id)
+                      }
+                    }}
+                  >
+                    删除
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <h3>临时生成文件</h3>
+          {loading ? (
+            <p className="muted file-hint">加载中…</p>
+          ) : generated.length === 0 ? (
+            <p className="muted file-hint">Agent 在本会话生成的文件会出现在这里。</p>
+          ) : (
+            <div className="generated-tree">{renderGenerated(generated, 0)}</div>
+          )}
+        </div>
+      )}
+
+      {attachmentPreview ? (
+        <div className="file-preview attachment-preview">
+          <div className="file-preview-header" title={attachmentPreview.attachment.name}>
+            {attachmentPreview.attachment.name}
+          </div>
+          {attachmentPreview.data ? (
+            <div className="attachment-image-wrap">
+              <img
+                className="attachment-image-preview"
+                src={`data:${attachmentPreview.attachment.mimeType};base64,${attachmentPreview.data}`}
+                alt={attachmentPreview.attachment.name}
+              />
+            </div>
+          ) : typeof attachmentPreview.text === 'string' ? (
+            <pre className="file-preview-body">{attachmentPreview.text}</pre>
+          ) : (
+            <p className="muted file-hint">该文件不可内联预览，Agent 可通过受控路径读取。</p>
+          )}
+          {attachmentPreview.truncated ? (
+            <p className="muted file-hint">内容过大，仅显示前 64KB。</p>
+          ) : null}
+        </div>
+      ) : generatedPreview ? (
+        <div className="file-preview">
+          <div className="file-preview-header" title={generatedPreview.path}>
+            {generatedPreview.path}
+          </div>
+          {generatedPreview.binary ? (
+            <p className="muted file-hint">二进制文件，暂不预览。</p>
+          ) : (
+            <pre className="file-preview-body">{generatedPreview.content}</pre>
+          )}
+          {generatedPreview.truncated ? (
+            <p className="muted file-hint">内容过大，仅显示前 1MB。</p>
+          ) : null}
+        </div>
+      ) : null}
+      {error ? <div className="alert error file-error">{error}</div> : null}
+    </section>
   )
 }
 
@@ -210,6 +762,9 @@ function FilesTab(): React.JSX.Element {
 
 function ChangesTab(): React.JSX.Element {
   const activeSessionId = useAtomValue(activeSessionIdAtom)
+  const projects = useAtomValue(projectsAtom)
+  const activeProjectId = useAtomValue(activeProjectIdAtom)
+  const projectRoot = projects.find((item) => item.id === activeProjectId)?.root
   const [turns, setTurns] = useState<TurnRecord[]>([])
   const [refreshAt, setRefreshAt] = useState(0)
   const [busy, setBusy] = useState<string | null>(null)
@@ -253,30 +808,6 @@ function ChangesTab(): React.JSX.Element {
     }
   }
 
-  function renderChange(turn: TurnRecord, file: ChangedFile): React.JSX.Element {
-    return (
-      <li key={`${turn.id}:${file.path}`} className="change-item">
-        <span className="change-path" title={file.path}>
-          {file.path.split('/').slice(-2).join('/')}
-        </span>
-        <span className="change-add">+{file.added}</span>
-        <span className="change-del">-{file.removed}</span>
-        {file.reverted ? (
-          <span className="change-reverted">已撤销</span>
-        ) : (
-          <button
-            type="button"
-            className="change-revert"
-            disabled={busy !== null}
-            onClick={() => void revert(turn.id, file.path)}
-          >
-            {busy === file.path ? '撤销中…' : '撤销'}
-          </button>
-        )}
-      </li>
-    )
-  }
-
   if (!activeSessionId) {
     return (
       <p className="muted file-hint">左侧选择或创建一个会话。</p>
@@ -306,9 +837,14 @@ function ChangesTab(): React.JSX.Element {
                   </span>
                   <span className="muted">{turn.changes.length} 个文件</span>
                 </header>
-                <ul className="changes-list">
-                  {turn.changes.map((file) => renderChange(turn, file))}
-                </ul>
+                <ChangeItems
+                  turnId={turn.id}
+                  changes={turn.changes}
+                  reverting={busy === null ? null : `${turn.id}:${busy}`}
+                  disabled={false}
+                  onRevert={(turnId, path) => void revert(turnId, path)}
+                  rootPath={projectRoot}
+                />
               </section>
             )
           })}
@@ -589,8 +1125,6 @@ export function SidePanel(): React.JSX.Element | null {
   const [collapsed, setCollapsed] = useAtom(sidePanelCollapsedAtom)
   const [tab, setTab] = useAtom(sidePanelTabAtom)
 
-  if (mode !== 'agent') return null
-
   if (collapsed) {
     return (
       <aside className="file-panel side-panel collapsed" aria-label="侧栏已收起">
@@ -635,8 +1169,13 @@ export function SidePanel(): React.JSX.Element | null {
         </button>
       </header>
 
-      <div className="side-panel-body" role="tabpanel">
-        {tab === 'files' ? <FilesTab /> : null}
+      <div className="side-panel-body" role="tabpanel" key={tab}>
+        {tab === 'files' ? (
+          <div className="side-files">
+            {mode === 'agent' ? <FilesTab /> : null}
+            <ConversationFiles />
+          </div>
+        ) : null}
         {tab === 'changes' ? <ChangesTab /> : null}
         {tab === 'memory' ? <MemoryTab /> : null}
         {tab === 'todos' ? <TodoTab /> : null}

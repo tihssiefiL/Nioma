@@ -1,4 +1,4 @@
-import type { ChangedFile, RuntimeEvent, ToolStep, TurnRecord } from '@nioma/protocol'
+import type { AttachmentInfo, ChangedFile, RuntimeEvent, ToolStep, TurnRecord } from '@nioma/protocol'
 import type { ChatMessage, ChatStatus } from '../atoms/chat-atoms'
 
 /**
@@ -43,10 +43,17 @@ export function appendUserTurn(
   state: SessionChatState,
   text: string,
   turnId: string,
+  attachments: AttachmentInfo[] = [],
 ): SessionChatState {
   const next = [...state.messages]
   next.push(
-    { id: `u-${turnId}`, role: 'user', text, turnId },
+    {
+      id: `u-${turnId}`,
+      role: 'user',
+      text,
+      turnId,
+      ...(attachments.length > 0 ? { attachments } : {}),
+    },
     { id: `a-${turnId}`, role: 'assistant', text: '', status: 'streaming', turnId },
   )
   return { ...state, messages: next, status: 'streaming', error: '' }
@@ -133,6 +140,8 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
       text: event.text,
       status,
       turnId: event.runId,
+      changes: event.changes ?? [],
+      usage: event.usage,
     })
     return { ...state1, messages }
   }
@@ -142,7 +151,12 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
   const messages = [...state1.messages]
   const last = messages[messages.length - 1]
   if (last?.role === 'assistant' && last.turnId === event.runId) {
-    messages[messages.length - 1] = { ...last, status }
+    messages[messages.length - 1] = {
+      ...last,
+      status,
+      changes: event.changes ?? [],
+      usage: event.usage,
+    }
   }
   return { ...state1, messages }
 }
@@ -157,13 +171,21 @@ export function applyHistory(state: SessionChatState, turns: TurnRecord[]): Sess
   if (state.loaded) return state
 
   const restored: ChatMessage[] = turns.flatMap((turn) => [
-    { id: `u-${turn.id}`, role: 'user' as const, text: turn.input, turnId: turn.id },
+    {
+      id: `u-${turn.id}`,
+      role: 'user' as const,
+      text: turn.input,
+      turnId: turn.id,
+      ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
+    },
     {
       id: `a-${turn.id}`,
       role: 'assistant' as const,
       text: turn.text,
       status: turn.status,
       turnId: turn.id,
+      changes: turn.changes,
+      usage: turn.usage,
     },
   ])
 
@@ -182,6 +204,24 @@ export function applyHistory(state: SessionChatState, turns: TurnRecord[]): Sess
     changes: liveOnly.length > 0 ? state.changes : (lastTurn?.changes ?? []),
     toolSteps: liveOnly.length > 0 ? state.toolSteps : (lastTurn?.steps ?? []),
     turnId: liveOnly.length > 0 ? state.turnId : (lastTurn?.id ?? null),
+  }
+}
+
+/** Apply a revert result only to the turn that produced the file. */
+export function updateTurnChanges(
+  state: SessionChatState,
+  turnId: string,
+  changes: ChangedFile[],
+): SessionChatState {
+  return {
+    ...state,
+    // Keep the legacy latest-turn snapshot coherent for non-message consumers.
+    changes: state.turnId === turnId ? changes : state.changes,
+    messages: state.messages.map((message) =>
+      message.role === 'assistant' && message.turnId === turnId
+        ? { ...message, changes }
+        : message,
+    ),
   }
 }
 

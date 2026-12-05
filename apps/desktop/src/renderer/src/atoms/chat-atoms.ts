@@ -1,5 +1,5 @@
 import { atom, getDefaultStore } from 'jotai'
-import type { RuntimeEvent } from '@nioma/protocol'
+import type { AttachmentInfo, ChangedFile, RuntimeEvent, Usage } from '@nioma/protocol'
 import { applyEvent, createSessionChat, type SessionChatState } from '../lib/chat-reducer'
 
 export type ChatStatus = 'idle' | 'running' | 'streaming' | 'done' | 'stopped' | 'failed'
@@ -11,6 +11,12 @@ export interface ChatMessage {
   status?: ChatStatus
   /** Run id this message's turn belongs to; groups a user echo and its reply. */
   turnId?: string
+  /** Explicit attachments sent with this user turn; restored with history. */
+  attachments?: AttachmentInfo[]
+  /** File changes produced by this assistant turn; restored with history. */
+  changes?: ChangedFile[]
+  /** Token/cache totals and context snapshot produced by this assistant turn. */
+  usage?: Usage
 }
 
 /**

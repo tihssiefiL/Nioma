@@ -1,0 +1,37 @@
+/**
+ * 空状态问候与随机提示（时段问候 + 小贴士形态）。
+ * 提示只描述 Nioma 真实存在的功能，按模式过滤。
+ */
+
+export type WelcomeMode = 'agent' | 'chat'
+
+const TIPS: Record<WelcomeMode, string[]> = {
+  agent: [
+    '输入 @ 可以引用项目文件，随本轮消息一起发送',
+    '给文件点亮 ★，它会作为常驻上下文每轮自动注入',
+    '「改动」页能查看每轮 diff，并支持单文件撤销',
+    '拖拽文件或文件夹到右侧「文件」面板即可导入',
+    '按 Alt+Space 可以从任何地方唤起 Nioma',
+    '按 ⌘N 快速新建会话，⌘, 打开设置',
+  ],
+  chat: [
+    '粘贴截图或文字到输入框，可以直接作为附件发送',
+    '按 Alt+Space 可以从任何地方唤起 Nioma',
+    '按 ⌘N 快速新建会话，⌘, 打开设置',
+    '切到 Agent 模式并绑定项目，就能读写文件、执行命令',
+  ],
+}
+
+/** 按小时返回时段问候 */
+export function getGreeting(hour: number): string {
+  if (hour < 6) return '夜深了'
+  if (hour < 12) return '早上好'
+  if (hour < 18) return '下午好'
+  return '晚上好'
+}
+
+/** 随机取一条当前模式的提示 */
+export function pickTip(mode: WelcomeMode): string {
+  const tips = TIPS[mode]
+  return tips[Math.floor(Math.random() * tips.length)] ?? tips[0]!
+}

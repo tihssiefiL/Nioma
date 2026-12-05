@@ -756,10 +756,46 @@ button.danger:hover {
   height: 100%;
 }
 
+.messages-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.jump-latest {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  z-index: 12;
+  transform: translateX(-50%);
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 18%);
+  font-size: 12px;
+}
+
+.jump-latest:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
 .chat-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
   padding: 22px 32px 14px;
   border-bottom: 1px solid var(--border-soft);
   -webkit-app-region: drag;
+}
+
+.chat-heading {
+  min-width: 0;
 }
 
 .chat-header h1 {
@@ -773,8 +809,43 @@ button.danger:hover {
   font-size: 12px;
 }
 
+.channel-control {
+  display: flex;
+  flex: 0 1 320px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  min-width: 180px;
+  -webkit-app-region: no-drag;
+}
+
+.channel-switch {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 28px 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11px;
+  text-overflow: ellipsis;
+}
+
+.channel-switch:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.channel-control > span {
+  color: var(--text-faint);
+  font-size: 10px;
+}
+
 .messages {
   flex: 1;
+  width: 100%;
+  box-sizing: border-box;
   /* Explicit shrink allowance: without it a long conversation can stretch
      .chat past the viewport and push the composer below the fold. */
   min-height: 0;
@@ -790,18 +861,58 @@ button.danger:hover {
   max-width: 520px;
 }
 
+/* Chat welcome empty state: greeting + tip pill . */
+.chat-empty .chat-greeting {
+  margin: 0 0 12px;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.chat-tip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 auto 10px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--bg-info-soft);
+  font-size: 12px;
+  color: var(--text-secondary);
+  text-align: left;
+}
+
+.chat-tip-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-chip);
+  font-size: 10px;
+  color: var(--text-badge);
+}
+
 .message {
   position: relative;
   /* Floor so ultra-short replies read as bubbles, not pills; width still
      tracks the text above this floor and the footer never drives it. */
   min-width: 120px;
-  max-width: 760px;
+  /* 100% is the hard ceiling: a bubble whose inner block needs more room
+     (change card, long path) must wrap or scroll inside the column instead
+     of pushing past the right padding and clipping under the side panel. */
+  max-width: min(760px, 100%);
   /* Bottom padding reserves the footer strip so the absolutely positioned
      foot (status + copy) never overlaps text nor drives bubble width. */
   padding: 12px 14px 28px;
   border: 1px solid var(--border-message);
   border-radius: 12px;
   background: var(--bg-card);
+}
+
+/* Bubbles carrying wide blocks (tables, code fences) get a higher floor so
+   the block stays readable once it no longer inflates the bubble. */
+.message:has(.md-table-wrap),
+.message:has(pre) {
+  min-width: min(480px, 100%);
 }
 
 .message.user {
@@ -812,6 +923,23 @@ button.danger:hover {
 
 .message.assistant {
   align-self: flex-start;
+}
+
+.message:has(.message-changes),
+.message:has(.message-usage) {
+  min-width: min(480px, 100%);
+}
+
+.message-changes {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 12px;
+  background: var(--bg-panel);
+  /* Same containment as pre/table: the change card fills the bubble, but its
+     rows (paths, diff chips) never add to the bubble's intrinsic width, so a
+     short reply stays narrow instead of stretching to the whole column. */
+  contain: inline-size;
+  overflow: hidden;
 }
 
 .message-role {
@@ -851,6 +979,10 @@ button.danger:hover {
   color: var(--text-body);
   line-height: 1.6;
   white-space: pre-wrap;
+  /* anywhere (unlike the legacy word-break: break-word) also applies while
+     sizing the bubble, so one pasted long token cannot force the bubble
+     to its max width. */
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -912,6 +1044,8 @@ button.danger:hover {
   vertical-align: -1px;
 }
 
+/* Inline code: allow breaking long tokens (paths, URLs, identifiers) so a
+   single token string cannot inflate the bubble's intrinsic min width. */
 .message-text.markdown :where(:not(pre) > code) {
   padding: 1px 5px;
   border: 1px solid var(--border-soft);
@@ -919,9 +1053,14 @@ button.danger:hover {
   background: var(--bg-code);
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 0.88em;
+  overflow-wrap: anywhere;
 }
 
+/* contain: inline-size removes the code fence's contribution to the
+   bubble's intrinsic width: a long line can no longer stretch the bubble
+   to its max width, it scrolls inside this box instead. */
 .message-text.markdown :where(pre) {
+  contain: inline-size;
   max-width: 100%;
   margin: 10px 0;
   padding: 10px 12px;
@@ -954,7 +1093,11 @@ button.danger:hover {
   margin-bottom: 0;
 }
 
+/* Same containment for tables: nowrap cells otherwise inflate the bubble
+   (a file list table maxed the bubble out in real use). The block keeps a
+   higher floor via .message:has() above and scrolls horizontally here. */
 .message-text.markdown :where(.md-table-wrap) {
+  contain: inline-size;
   max-width: 100%;
   margin: 10px 0;
   overflow-x: auto;
@@ -1009,6 +1152,17 @@ button.danger:hover {
 
 .message-status {
   font-size: 11px;
+}
+
+.message-usage {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft);
+  color: var(--text-faint);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
 }
 
 .message-status.done {
@@ -1241,10 +1395,141 @@ button.ghost:hover {
 }
 
 .change-item {
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.change-dir-item {
+  font-size: 12px;
+}
+
+.change-dir-line {
   display: flex;
   align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  font: inherit;
+  font-weight: 600;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.change-dir-line:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.change-dir-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.change-dir-stats {
+  display: flex;
+  flex: 0 0 auto;
   gap: 8px;
-  font-size: 12px;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+/* 子级缩进靠嵌套引导线体现层级，不再逐行叠加 paddingLeft。
+   行间距用 padding-top 而不是 margin-top：引导线可以从父行底部连续延伸下来，
+   同时父子文件夹行之间留出 6px，比同级 4px 的 gap 更松，两行底色块不会连成一片。 */
+.change-children {
+  margin: 0 0 0 10px;
+  padding: 6px 0 0 8px;
+  border-left: 1px solid var(--border-soft);
+}
+
+.change-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.change-detail-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.change-detail-toggle:hover {
+  color: var(--text);
+}
+
+.change-caret {
+  flex: 0 0 10px;
+  color: var(--text-dim);
+  font-size: 10px;
+}
+
+/* min-width: 0 is what makes the ellipsis real: without it the nowrap label
+   keeps its full intrinsic width, overflows the button, gets clipped mid-glyph
+   by the button's own overflow: hidden, and pushes the +/- chips out of reach. */
+.change-path-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.change-diff {
+  max-width: 100%;
+  max-height: 360px;
+  margin: 6px 0 4px 14px;
+  padding: 8px;
+  overflow: auto;
+  contain: inline-size;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: var(--bg-code);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre;
+}
+
+.change-diff-line {
+  display: block;
+  min-height: 1.55em;
+}
+
+.change-diff-line.add {
+  color: var(--ok);
+}
+
+.change-diff-line.del {
+  color: var(--danger-text);
+}
+
+.change-diff-line.meta {
+  color: var(--text-dim);
+}
+
+.change-diff-line.context {
+  color: var(--text-secondary);
+}
+
+.change-diff-empty {
+  margin: 6px 0 4px 14px;
+  color: var(--text-dim);
+  font-size: 11px;
 }
 
 .change-path {
@@ -1254,6 +1539,31 @@ button.ghost:hover {
   color: var(--text-secondary);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.change-status {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.change-status-new {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 15%, transparent);
+}
+
+.change-status-mod {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 15%, transparent);
+}
+
+.change-status-del {
+  color: var(--danger-text);
+  background: color-mix(in srgb, var(--danger-text) 15%, transparent);
 }
 
 .change-add {
@@ -1276,9 +1586,9 @@ button.ghost:hover {
 }
 
 .change-revert:hover:not(:disabled) {
-  border-color: var(--border-danger);
-  background: var(--bg-danger-soft);
-  color: var(--danger-text);
+  border-color: var(--border-warn-soft);
+  background: var(--bg-warn-soft);
+  color: var(--warn);
 }
 
 .change-reverted {
@@ -1419,12 +1729,11 @@ button.ghost:hover {
   grid-template-rows: minmax(0, 1fr);
   height: 100%;
   min-height: 0;
+  /* Smooth collapse/expand of the right panel column width. */
+  transition: grid-template-columns 0.25s ease;
 }
 
-/* Chat mode has no file panel: the conversation takes the full width. */
-.workspace.chat-mode {
-  grid-template-columns: minmax(0, 1fr);
-}
+/* Both modes expose conversation files; Agent additionally shows project files. */
 
 .file-panel {
   display: flex;
@@ -1492,6 +1801,12 @@ button.ghost:hover {
   color: var(--text-dim);
 }
 
+.tree-icon {
+  flex: 0 0 14px;
+  width: 14px;
+  height: 14px;
+}
+
 .file-hint {
   padding: 10px 14px;
   font-size: 12px;
@@ -1543,6 +1858,8 @@ button.ghost:hover {
   gap: 4px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--border-panel);
+  white-space: nowrap;
+  overflow: hidden;
 }
 
 .side-tabs {
@@ -1601,6 +1918,17 @@ button.ghost:hover {
   flex: 1;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
+  animation: side-panel-fade-in 0.2s ease;
+}
+
+@keyframes side-panel-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
 .tab-scroll {
@@ -1634,6 +1962,30 @@ button.ghost:hover {
   background: var(--bg-hover);
 }
 
+.tree-delete {
+  margin-left: auto;
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid var(--border-danger);
+  border-radius: 4px;
+  background: var(--bg-danger-soft);
+  color: var(--danger-text);
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.tree-row:hover .tree-delete,
+.tree-delete:focus-visible {
+  opacity: 1;
+}
+
+.tree-delete:hover {
+  background: var(--danger-text);
+  color: var(--bg);
+}
+
 .side-hint {
   padding: 10px 14px 6px;
 }
@@ -1663,7 +2015,9 @@ button.ghost:hover {
   white-space: nowrap;
 }
 
-.turn-changes .changes-list {
+/* 只作用于本轮改动的顶层列表。这里如果写成后代选择器，"margin: 0" 会连带命中
+   嵌套的 .change-children，把父子文件夹行之间的垂直间距压成 0，两行直接贴死。 */
+.turn-changes > .changes-list {
   padding: 4px 10px;
   margin: 0;
   list-style: none;
@@ -1856,6 +2210,317 @@ button.ghost:hover {
 .mention-option.active {
   background: var(--bg-active);
   color: var(--text-active);
+}
+
+/* --- Session attachments and dual file roots --- */
+.composer {
+  flex-wrap: wrap;
+}
+
+.composer textarea {
+  min-width: 0;
+}
+
+.message-attachments,
+.attachment-chips,
+.reference-chips {
+  display: flex;
+  flex: 0 0 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.message-attachments {
+  margin-top: 7px;
+}
+
+.message-attachment {
+  max-width: 100%;
+  padding: 3px 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  color: var(--text-secondary);
+  background: var(--bg-panel);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-chips {
+  padding: 0 0 2px;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 240px;
+  padding: 3px 5px 3px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.attachment-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-chip button {
+  margin: 0;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.attachment-chip button:hover {
+  color: var(--danger-text);
+}
+
+.attachment-busy {
+  align-self: center;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.composer-actions {
+  flex: 0 0 auto;
+  align-items: center;
+}
+
+.composer-actions .attachment-pick {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.attachment-error {
+  flex: 0 0 100%;
+  margin: 0;
+}
+
+.side-files {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 8px;
+  overflow: auto;
+}
+
+.side-file-section {
+  display: flex;
+  flex: 1 0 260px;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+}
+
+.side-file-section:only-child {
+  flex-basis: 100%;
+}
+
+.side-file-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.side-file-heading .muted {
+  font-size: 10px;
+}
+
+.side-file-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.side-file-heading-actions button,
+.side-file-actions button {
+  padding: 3px 7px;
+  font-size: 11px;
+}
+
+.side-file-actions {
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+/* Drag-and-drop import zone on the project-files section. */
+.project-files {
+  position: relative;
+}
+
+.project-files.drag-over {
+  border-color: var(--accent);
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 3px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  pointer-events: none;
+}
+
+.drop-overlay span {
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.drag-hint {
+  margin: 6px 8px 0;
+  padding: 2px 0 2px 8px;
+  border-left: 2px solid var(--accent);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--text-muted);
+}
+
+.file-empty {
+  padding: 18px 14px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.file-empty p {
+  margin: 0 0 6px;
+}
+
+.file-empty p:last-child {
+  margin-bottom: 0;
+}
+
+.side-file-create {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.side-file-create input {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border-form);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.side-file-create > div {
+  display: flex;
+  gap: 6px;
+}
+
+.side-file-create button {
+  padding: 4px 10px;
+  font-size: 11px;
+}
+
+.side-file-section .file-tree {
+  min-height: 70px;
+}
+
+.side-file-section .file-preview {
+  flex-basis: 180px;
+  min-height: 110px;
+}
+
+.conversation-files-body {
+  flex: 1;
+  min-height: 70px;
+  overflow: auto;
+  padding: 4px 6px 8px;
+}
+
+.conversation-files-body h3 {
+  margin: 7px 5px 4px;
+  color: var(--text-badge);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.conversation-files-body .file-hint {
+  margin: 0;
+  padding: 6px;
+}
+
+.conversation-file-list,
+.generated-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.conversation-attachment-row,
+.generated-file-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.conversation-attachment-row > button,
+.generated-file-row > button {
+  flex: 1;
+  min-width: 0;
+}
+
+.conversation-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conversation-file-meta {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--text-dim);
+  font-size: 10px;
+}
+
+.attachment-image-wrap {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  padding: 10px;
+  overflow: auto;
+}
+
+.attachment-image-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 6px;
 }
 
 @media (max-width: 1100px) {

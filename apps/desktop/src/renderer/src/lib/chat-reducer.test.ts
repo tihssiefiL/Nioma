@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { getDefaultStore } from 'jotai'
-import type { ChangedFile, RuntimeEvent, ToolStep, TurnRecord } from '@nioma/protocol'
+import type { AttachmentInfo, ChangedFile, RuntimeEvent, ToolStep, TurnRecord } from '@nioma/protocol'
 import { sessionChatsAtom } from '../atoms/chat-atoms'
+import { LARGE_PASTE_CHARACTERS, shouldCreateTextAttachment } from './attachments'
 import {
   appendUserTurn,
   applyEvent,
@@ -10,6 +11,7 @@ import {
   markLoaded,
   removeTurn,
   setSendError,
+  updateTurnChanges,
   type SessionChatState,
 } from './chat-reducer'
 
@@ -57,12 +59,40 @@ function lastText(state: SessionChatState): string {
   return last?.text ?? ''
 }
 
+function attachment(id = 'attachment-1'): AttachmentInfo {
+  return {
+    id,
+    name: 'note.md',
+    mimeType: 'text/markdown',
+    size: 20,
+    kind: 'file',
+    source: 'upload',
+    createdAt: 1,
+  }
+}
+
+describe('large paste conversion', () => {
+  it('keeps text at the threshold inline and converts only larger pastes', () => {
+    expect(shouldCreateTextAttachment('x'.repeat(LARGE_PASTE_CHARACTERS))).toBe(false)
+    expect(shouldCreateTextAttachment('x'.repeat(LARGE_PASTE_CHARACTERS + 1))).toBe(true)
+  })
+})
+
 describe('chat-reducer live events', () => {
   it('appends user echo + streaming placeholder keyed by run id', () => {
     const state = appendUserTurn(createSessionChat(), '你好', 'run-1')
     expect(state.messages.map((m) => `${m.role}:${m.turnId}`)).toEqual(['user:run-1', 'assistant:run-1'])
     expect(state.status).toBe('streaming')
     expect(state.messages[1]?.status).toBe('streaming')
+  })
+
+  it('attaches selected files only to the optimistic user message', () => {
+    const attachments = [attachment()]
+    const state = appendUserTurn(createSessionChat(), '总结附件', 'run-1', attachments)
+
+    expect(state.messages[0]).toMatchObject({ role: 'user', text: '总结附件', attachments })
+    expect(state.messages[1]?.attachments).toBeUndefined()
+    expect(appendUserTurn(createSessionChat(), '普通消息', 'run-2').messages[0]?.attachments).toBeUndefined()
   })
 
   it('accumulates deltas onto the matching streaming turn', () => {
@@ -97,6 +127,45 @@ describe('chat-reducer live events', () => {
     expect(state.status).toBe('done')
     expect(state.turnId).toBe('run-1')
     expect(state.toolSteps.map((s) => s.id)).toEqual(['s1'])
+  })
+
+  it('keeps file changes attached to their own assistant turn', () => {
+    const firstChanges: ChangedFile[] = [{ path: 'src/a.ts', added: 3, removed: 1 }]
+    const secondChanges: ChangedFile[] = [{ path: 'src/b.ts', added: 5, removed: 0 }]
+    let state = appendUserTurn(createSessionChat(), 'first', 'run-1')
+    state = applyEvent(state, finished('run-1', { text: 'first reply', changes: firstChanges }))
+    state = appendUserTurn(state, 'second', 'run-2')
+    state = applyEvent(state, finished('run-2', { text: 'second reply', changes: secondChanges }))
+
+    expect(state.messages[1]?.changes).toEqual(firstChanges)
+    expect(state.messages[3]?.changes).toEqual(secondChanges)
+
+    const reverted = updateTurnChanges(state, 'run-1', [{ ...firstChanges[0]!, reverted: true }])
+    expect(reverted.messages[1]?.changes?.[0]?.reverted).toBe(true)
+    expect(reverted.messages[3]?.changes).toEqual(secondChanges)
+    // The latest-turn compatibility snapshot still belongs to run-2.
+    expect(reverted.changes).toEqual(secondChanges)
+  })
+
+  it('attaches token, cache and context usage to the finished assistant turn', () => {
+    const usage = {
+      input: 100,
+      output: 20,
+      cacheRead: 60,
+      cacheWrite: 5,
+      total: 185,
+      cost: 0.0123,
+      context: { tokens: 185, contextWindow: 128_000, percent: 0.1445 },
+    }
+    let state = appendUserTurn(createSessionChat(), 'hi', 'run-1')
+    state = applyEvent(state, finished('run-1', { text: 'final', usage }))
+    expect(state.messages[1]?.usage).toEqual(usage)
+
+    state = appendUserTurn(state, 'again', 'run-2')
+    state = applyEvent(state, delta('run-2', 'partial'))
+    state = applyEvent(state, finished('run-2', { status: 'stopped', usage: { ...usage, output: 7 } }))
+    expect(state.messages[3]?.usage?.output).toBe(7)
+    expect(state.messages[1]?.usage).toEqual(usage)
   })
 
   it('settles the streamed fragment when a run stops without final text', () => {
@@ -159,6 +228,63 @@ describe('chat-reducer history merge', () => {
       'assistant:t-2',
     ])
     expect(state.turnId).toBe('t-2')
+  })
+
+  it('restores each persisted turn with its own change list', () => {
+    const first = {
+      ...turn('t-1'),
+      changes: [{ path: 'README.md', added: 2, removed: 0 }],
+    }
+    const second = {
+      ...turn('t-2'),
+      changes: [{ path: 'src/main.ts', added: 4, removed: 1, reverted: true }],
+    }
+    const state = applyHistory(createSessionChat(), [first, second])
+    expect(state.messages[1]?.changes?.[0]?.path).toBe('README.md')
+    expect(state.messages[3]?.changes?.[0]).toMatchObject({ path: 'src/main.ts', reverted: true })
+  })
+
+  it('restores usage independently for each persisted turn', () => {
+    const first = {
+      ...turn('t-1'),
+      usage: {
+        input: 10,
+        output: 2,
+        cacheRead: 4,
+        cacheWrite: 1,
+        total: 17,
+        context: { tokens: 17, contextWindow: 1000, percent: 1.7 },
+      },
+    }
+    const second = {
+      ...turn('t-2'),
+      usage: { input: 20, output: 3, cacheRead: 0, cacheWrite: 0, total: 23 },
+    }
+    const state = applyHistory(createSessionChat(), [first, second])
+    expect(state.messages[1]?.usage).toEqual(first.usage)
+    expect(state.messages[3]?.usage).toEqual(second.usage)
+  })
+
+  it('restores attachments independently for each persisted user turn', () => {
+    const firstAttachments = [attachment('attachment-1')]
+    const secondAttachments = [
+      {
+        ...attachment('attachment-2'),
+        name: 'pixel.png',
+        mimeType: 'image/png',
+        kind: 'image' as const,
+        source: 'paste' as const,
+      },
+    ]
+    const state = applyHistory(createSessionChat(), [
+      { ...turn('t-1'), attachments: firstAttachments },
+      { ...turn('t-2'), attachments: secondAttachments },
+    ])
+
+    expect(state.messages[0]?.attachments).toEqual(firstAttachments)
+    expect(state.messages[2]?.attachments).toEqual(secondAttachments)
+    expect(state.messages[1]?.attachments).toBeUndefined()
+    expect(state.messages[3]?.attachments).toBeUndefined()
   })
 
   it('merges a mid-flight stream behind the persisted turns', () => {

@@ -81,6 +81,18 @@ export function App(): React.JSX.Element {
     return watchSystemTheme(() => applyTheme('system'))
   }, [themeMode])
 
+  // Without this guard, dropping a file outside a handled zone would
+  // navigate the whole window to file:// and lose the app state.
+  useEffect(() => {
+    const prevent = (event: DragEvent): void => event.preventDefault()
+    window.addEventListener('dragover', prevent)
+    window.addEventListener('drop', prevent)
+    return () => {
+      window.removeEventListener('dragover', prevent)
+      window.removeEventListener('drop', prevent)
+    }
+  }, [])
+
   // Global shortcuts: Cmd/Ctrl+N new session, Cmd/Ctrl+, settings, Esc stop.
   useEffect(() => {
     async function newSession(): Promise<void> {
@@ -232,9 +244,9 @@ export function App(): React.JSX.Element {
         {channels !== null && channels.length === 0 ? (
           <OnboardingView onDone={() => void refreshChannels()} />
         ) : (
-          <div className={mode === 'agent' ? 'workspace' : 'workspace chat-mode'}>
+          <div className="workspace">
             <ChatView />
-            {mode === 'agent' ? <SidePanel /> : null}
+            <SidePanel />
           </div>
         )}
       </main>
