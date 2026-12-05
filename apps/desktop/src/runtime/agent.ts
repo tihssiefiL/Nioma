@@ -8,21 +8,25 @@ import {
   isRuntimeResponse,
   type AgentChannel,
   type AgentContext,
+  type AgentGrant,
   type ApprovalAnswer,
   type AskUserAnswer,
   type SessionMode,
   type HostMethod,
   type HostPayloadMap,
   type RuntimeEvent,
+  type RuntimeAttachment,
   type RuntimeRequest,
   type RuntimeResponse,
   type ToolStep,
+  type Usage,
   type WebSearchResult,
 } from '@nioma/protocol'
 import type { AgentSession } from '@earendil-works/pi-coding-agent'
 import { toReal, type WorkspaceGrant } from '../main/services/workspace'
 import { getConfigDir } from '../main/config-paths'
 import { compactToolInput, summarizeToolResult } from '../main/services/tool-events'
+import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { createToolGuard, withSpill } from '../main/services/tool-governance'
 import { buildPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
@@ -43,7 +47,8 @@ interface ActiveRun {
 }
 
 export interface AgentRunOptions {
-  grants: Array<{ root: string; mode: 'read' | 'write' }>
+  grants: AgentGrant[]
+  attachments?: RuntimeAttachment[]
   context?: AgentContext
   /** Chat mode runs with an empty tool allowlist (pure conversation). */
   mode?: SessionMode
@@ -111,6 +116,30 @@ function emit(event: RuntimeEvent): void {
   port?.postMessage(event)
 }
 
+/** Snapshot Pi's per-run token totals separately from the live context size. */
+function collectUsage(session: AgentSession): Usage | undefined {
+  try {
+    const stats = session.getSessionStats()
+    const context = session.getContextUsage() ?? stats.contextUsage
+    return {
+      ...stats.tokens,
+      cost: stats.cost,
+      ...(context
+        ? {
+            context: {
+              tokens: context.tokens,
+              contextWindow: context.contextWindow,
+              percent: context.percent,
+            },
+          }
+        : {}),
+    }
+  } catch {
+    // Statistics are diagnostic only; never turn a completed run into a failure.
+    return undefined
+  }
+}
+
 function fail(request: RuntimeRequest, code: string, message: string): void {
   respond(createRuntimeResponse(request.id, false, undefined, { code, message }))
 }
@@ -129,7 +158,7 @@ async function runAgent(
   const grants: WorkspaceGrant[] = options.grants.map((grant) => ({
     root: grant.root,
     mode: grant.mode,
-    source: 'project' as const,
+    source: grant.source ?? 'project',
     grantedAt: Date.now(),
   }))
 
@@ -146,7 +175,11 @@ async function runAgent(
     )
     const typebox = await import('typebox')
     const collector = new ChangeCollector(join(getConfigDir(), 'backups', runId))
-    const skillStore = new SkillStore().withProjects(options.grants.map((grant) => grant.root))
+    const skillStore = new SkillStore().withProjects(
+      options.grants
+        .filter((grant) => (grant.source ?? 'project') === 'project')
+        .map((grant) => grant.root),
+    )
     const steps = new Map<string, ToolStep>()
     const registry = registryFor(sessionId)
 
@@ -167,6 +200,13 @@ async function runAgent(
     const api =
       builtin?.api ??
       (channel.provider === 'anthropic' ? 'anthropic-messages' : 'openai-completions')
+    const promptImages = (options.attachments ?? [])
+      .filter((attachment) => attachment.kind === 'image' && attachment.data)
+      .map((attachment) => ({
+        type: 'image' as const,
+        data: attachment.data as string,
+        mimeType: attachment.mimeType,
+      }))
 
     const model = builtin
       ? { ...builtin, baseUrl: channel.baseUrl }
@@ -176,7 +216,10 @@ async function runAgent(
           api,
           provider: channel.provider,
           baseUrl: channel.baseUrl,
-          input: ['text'] as Array<'text' | 'image'>,
+          // Unknown OpenAI-compatible models have no local capability
+          // metadata. Advertise image input only when this run actually has
+          // images; the provider remains the final authority on support.
+          input: (promptImages.length > 0 ? ['text', 'image'] : ['text']) as Array<'text' | 'image'>,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           reasoning: false,
           contextWindow: 128_000,
@@ -263,15 +306,25 @@ async function runAgent(
     session = created.session
     activeRun = { session, cancelled: false }
 
+    // Chat mode registers no tools, yet the model still leaks its native
+    // tool-call markup (DSML) probabilistically on action-shaped prompts.
+    // Prompt copy manages the tendency; this filter is the hard boundary.
+    const dsmlFilter = options.mode === 'chat' ? new DsmlStreamFilter() : null
+
     unsubscribe = session.subscribe((event) => {
       if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
+        const rawDelta = event.assistantMessageEvent.delta
+        // Swallowed markup yields empty deltas; skip them instead of shipping
+        // no-op events over the wire.
+        const text = dsmlFilter ? dsmlFilter.push(rawDelta) : rawDelta
+        if (!text) return
         emit({
           kind: 'event',
           type: 'run.delta',
           runId,
           sessionId,
           seq: seq++,
-          delta: { type: 'text', text: event.assistantMessageEvent.delta },
+          delta: { type: 'text', text },
         })
         return
       }
@@ -303,18 +356,34 @@ async function runAgent(
       }
     })
 
-    await session.prompt(buildPrompt(options.context, input, options.mode))
+    await session.prompt(
+      buildPrompt(
+        options.context,
+        input,
+        options.mode,
+        options.attachments ?? [],
+        options.grants.find(
+          (grant) => grant.source === 'session-attachment' && grant.mode === 'write',
+        )?.root,
+      ),
+      { images: promptImages },
+    )
 
     const cancelled = activeRun?.cancelled ?? false
+    // Final text is the canonical record (UI restore + session log); scrub
+    // it too so a mid-stream leak never reaches persistence even when the
+    // streamed fragments were already filtered.
+    const finalText = session.getLastAssistantText() ?? ''
     emit({
       kind: 'event',
       type: 'run.finished',
       runId,
       sessionId,
       status: cancelled ? 'stopped' : 'done',
-      text: session.getLastAssistantText() ?? '',
+      text: dsmlFilter ? tidyStrippedText(stripDsmlBlocks(finalText)) : finalText,
       changes: collector.finalize(),
       steps: [...steps.values()],
+      usage: collectUsage(session),
     })
   } catch (error) {
     const cancelled = activeRun?.cancelled ?? false
@@ -331,6 +400,7 @@ async function runAgent(
       runId,
       sessionId,
       status: cancelled ? 'stopped' : 'failed',
+      usage: session ? collectUsage(session) : undefined,
     })
   } finally {
     unsubscribe?.()
@@ -375,6 +445,7 @@ function handleRequest(request: RuntimeRequest): void {
       })
       void runAgent(runId, request.payload.sessionId, request.payload.input, request.payload.channel, {
         grants: request.payload.grants,
+        attachments: request.payload.attachments,
         context: request.payload.context,
         mode: request.payload.mode,
       })

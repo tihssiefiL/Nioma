@@ -22,33 +22,58 @@ afterEach(() => {
 })
 
 describe('ChangeCollector', () => {
-  it('ignores untouched content and counts line changes', () => {
+  it('ignores untouched content and captures line changes with their diff', () => {
     const collector = new ChangeCollector()
     collector.track('/p/a.txt', 'one\ntwo\n', 'one\ntwo\n')
     collector.track('/p/b.txt', 'hello\n', 'hello\nworld\n')
 
     expect(collector.finalize()).toEqual([
-      { path: '/p/b.txt', added: 1, removed: 0, isNew: false, backupPath: null },
+      {
+        path: '/p/b.txt',
+        added: 1,
+        removed: 0,
+        diff: expect.stringContaining('+world'),
+        isNew: false,
+        backupPath: null,
+      },
     ])
   })
 
-  it('keeps the original before text across multiple edits', () => {
+  it('keeps the original before text and net diff across multiple edits', () => {
     const collector = new ChangeCollector()
     collector.track('/p/c.txt', 'a\n', 'b\n')
     collector.track('/p/c.txt', 'b\n', 'c\n')
 
     // Net diff is from the original 'a' to final 'c'.
-    expect(collector.finalize()).toEqual([
-      { path: '/p/c.txt', added: 1, removed: 1, isNew: false, backupPath: null },
-    ])
+    const [change] = collector.finalize()
+    expect(change).toMatchObject({ path: '/p/c.txt', added: 1, removed: 1, isNew: false })
+    expect(change?.diff).toContain('-a')
+    expect(change?.diff).toContain('+c')
+    expect(change?.diff).not.toContain('+b\n')
   })
 
-  it('counts a new file as fully added', () => {
+  it('counts a new file as fully added and includes its content', () => {
     const collector = new ChangeCollector()
     collector.track('/p/new.txt', null, 'x\ny\n')
     expect(collector.finalize()).toEqual([
-      { path: '/p/new.txt', added: 2, removed: 0, isNew: true, backupPath: null },
+      {
+        path: '/p/new.txt',
+        added: 2,
+        removed: 0,
+        diff: expect.stringContaining('+x\n+y'),
+        isNew: true,
+        backupPath: null,
+      },
     ])
+  })
+
+  it('caps unusually large diffs without losing the line counts', () => {
+    const collector = new ChangeCollector()
+    collector.track('/p/large.txt', null, 'x\n'.repeat(200_000))
+    const [change] = collector.finalize()
+    expect(change?.added).toBe(200_000)
+    expect(change?.diffTruncated).toBe(true)
+    expect(change?.diff?.length).toBeLessThanOrEqual(256_000)
   })
 
   it('persists the original content to a backup dir on first write', () => {
@@ -91,7 +116,14 @@ describe('granted write/edit tools', () => {
 
     expect(readFileSync(join(tempDir!, 'out.txt'), 'utf8')).toBe('hello\n')
     expect(collector.finalize()).toEqual([
-      { path: join(tempDir!, 'out.txt'), added: 1, removed: 0, isNew: true, backupPath: null },
+      {
+        path: join(tempDir!, 'out.txt'),
+        added: 1,
+        removed: 0,
+        diff: expect.stringContaining('+hello'),
+        isNew: true,
+        backupPath: null,
+      },
     ])
   })
 
@@ -140,7 +172,14 @@ describe('granted write/edit tools', () => {
     expect(readFileSync(path, 'utf8')).toBe('version 2.0\n')
     expect(result.details?.diff).toBeTruthy()
     expect(collector.finalize()).toEqual([
-      { path, added: 1, removed: 1, isNew: false, backupPath: null },
+      {
+        path,
+        added: 1,
+        removed: 1,
+        diff: expect.stringContaining('+version 2.0'),
+        isNew: false,
+        backupPath: null,
+      },
     ])
   })
 })

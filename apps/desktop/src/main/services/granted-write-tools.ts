@@ -1,12 +1,14 @@
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { constants, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { diffLines } from 'diff'
+import { createTwoFilesPatch, diffLines } from 'diff'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
 import type { ChangedFile } from '@nioma/protocol'
 import { assertWriteGrant, type WorkspaceGrant } from './workspace'
+
+const DIFF_LIMIT = 256_000
 
 interface ChangeEntry {
   before: string | null
@@ -57,10 +59,16 @@ export class ChangeCollector {
       }
 
       if (added === 0 && removed === 0) continue
+      const patch = createTwoFilesPatch(path, path, entry.before ?? '', entry.after, '', '', {
+        context: 3,
+      })
+      const diffTruncated = patch.length > DIFF_LIMIT
       files.push({
         path,
         added,
         removed,
+        diff: diffTruncated ? patch.slice(0, DIFF_LIMIT) : patch,
+        ...(diffTruncated ? { diffTruncated: true } : {}),
         isNew: entry.isNew,
         backupPath: entry.backupPath,
       })
