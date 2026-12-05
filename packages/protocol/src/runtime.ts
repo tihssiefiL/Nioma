@@ -1,4 +1,5 @@
 import type { AgentChannel, AgentContext, AgentGrant, ChangedFile } from './agent'
+import type { RuntimeAttachment } from './attachment'
 import type { InteractionRequest } from './interaction'
 import type { SessionMode } from './project'
 
@@ -31,10 +32,23 @@ export interface ToolStep {
   durationMs?: number
 }
 
+export interface ContextUsage {
+  /** Current context tokens; null immediately after compaction when unknown. */
+  tokens: number | null
+  contextWindow: number
+  /** Percentage of the model context window; null when tokens is unknown. */
+  percent: number | null
+}
+
+/** Token/cost totals for one Nioma run, plus the latest context snapshot. */
 export interface Usage {
   input: number
   output: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
   cost?: number
+  context?: ContextUsage
 }
 
 export interface RuntimePayloadMap {
@@ -44,6 +58,7 @@ export interface RuntimePayloadMap {
     input: string
     channel: AgentChannel
     grants: AgentGrant[]
+    attachments?: RuntimeAttachment[]
     context?: AgentContext
     /** Chat runs get an empty tool allowlist; agent runs get the granted tools. */
     mode?: SessionMode

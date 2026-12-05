@@ -1,15 +1,23 @@
 import type { MemoryItem } from './memory'
 import type { SkillMeta } from './skill'
 
+export type AgentGrantSource = 'project' | 'session-attachment'
+
 export interface AgentGrant {
   root: string
   mode: 'read' | 'write'
+  /** Attachment roots stay separate from project roots in the runtime sandbox. */
+  source?: AgentGrantSource
 }
 
 export interface ChangedFile {
   path: string
   added: number
   removed: number
+  /** Unified diff captured at turn completion; absent in legacy history. */
+  diff?: string
+  /** True when the persisted diff was capped to keep session logs bounded. */
+  diffTruncated?: boolean
   /** True when the file did not exist before this turn (revert = delete). */
   isNew?: boolean
   /** Absolute path of the pre-turn backup; null/undefined for new files. */

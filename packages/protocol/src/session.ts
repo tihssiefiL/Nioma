@@ -1,5 +1,6 @@
 import type { ChangedFile } from './agent'
-import type { ToolStep } from './runtime'
+import type { AttachmentInfo } from './attachment'
+import type { ToolStep, Usage } from './runtime'
 
 export type PersistedTurnStatus = 'done' | 'stopped' | 'failed'
 
@@ -9,7 +10,11 @@ export interface TurnRecord {
   text: string
   status: PersistedTurnStatus
   changes: ChangedFile[]
+  /** Explicit session attachments selected for this turn (without file data). */
+  attachments?: AttachmentInfo[]
   steps: ToolStep[]
+  /** Token/cache totals and context snapshot for this finished turn. */
+  usage?: Usage
   startedAt: number
   finishedAt: number
 }
@@ -19,6 +24,7 @@ export const SESSION_IPC = {
   CREATE: 'session:create',
   REMOVE: 'session:remove',
   HISTORY: 'session:history',
+  SET_CHANNEL: 'session:setChannel',
   REVERT: 'session:revert',
   TODO_LIST: 'session:todoList',
   TODO_ADD: 'session:todoAdd',

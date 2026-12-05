@@ -8,10 +8,18 @@ export { AGENT_IPC } from './agent'
 export { PROJECT_IPC } from './project'
 export { FILE_IPC } from './file'
 export type { FileNode, FilePreview } from './file'
+export { ATTACHMENT_IPC } from './attachment'
+export type {
+  AttachmentInfo,
+  AttachmentKind,
+  AttachmentPreview,
+  AttachmentSource,
+  RuntimeAttachment,
+} from './attachment'
 export { SESSION_IPC } from './session'
 export type { PersistedTurnStatus, RevertResult, TodoItem, TurnRecord } from './session'
 export type { ProjectInfo, SessionCreateInput, SessionInfo, SessionMode } from './project'
-export type { AgentChannel, AgentContext, AgentGrant, ChangedFile, ContextFile } from './agent'
+export type { AgentChannel, AgentContext, AgentGrant, AgentGrantSource, ChangedFile, ContextFile } from './agent'
 export { CHANNEL_IPC } from './channel'
 export { MEMORY_IPC } from './memory'
 export type { MemoryInput, MemoryItem, MemorySource } from './memory'
@@ -50,6 +58,7 @@ export {
   RUNTIME_PROTOCOL_VERSION,
 } from './runtime'
 export type {
+  ContextUsage,
   RuntimeEvent,
   RuntimeMethod,
   RuntimePayloadMap,

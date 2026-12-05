@@ -15,4 +15,9 @@ export interface FilePreview {
 export const FILE_IPC = {
   TREE: 'files:tree',
   READ: 'files:read',
+  CREATE: 'files:create',
+  DELETE: 'files:delete',
+  IMPORT: 'files:import',
+  IMPORT_DIR: 'files:import-dir',
+  IMPORT_PATHS: 'files:import-paths',
 } as const
