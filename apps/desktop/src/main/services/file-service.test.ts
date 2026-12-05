@@ -1,10 +1,11 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FileService } from './file-service'
 
 let tempDir: string | null = null
+const extraDirs: string[] = []
 
 function createProject(): string {
   tempDir = mkdtempSync(join(tmpdir(), 'nioma-files-'))
@@ -17,9 +18,18 @@ function createProject(): string {
   return tempDir
 }
 
+function createSource(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'nioma-import-src-'))
+  extraDirs.push(dir)
+  return dir
+}
+
 afterEach(() => {
   if (tempDir) rmSync(tempDir, { recursive: true, force: true })
   tempDir = null
+  while (extraDirs.length > 0) {
+    rmSync(extraDirs.pop()!, { recursive: true, force: true })
+  }
 })
 
 describe('FileService', () => {
@@ -50,5 +60,141 @@ describe('FileService', () => {
   it('rejects paths outside the project root', () => {
     const root = createProject()
     expect(() => new FileService().read(root, '../etc/passwd')).toThrow()
+  })
+
+  it('creates nested files without overwriting or escaping the project', () => {
+    const root = createProject()
+    const files = new FileService()
+    const created = files.create(root, 'docs/new/note.md')
+    expect(created.path).toBe('docs/new/note.md')
+    expect(readFileSync(join(root, 'docs/new/note.md'), 'utf8')).toBe('')
+    expect(() => files.create(root, 'docs/new/note.md')).toThrow('文件已存在')
+    expect(() => files.create(root, '../outside.txt')).toThrow()
+  })
+
+  it('imports files with unique names and never overwrites existing content', () => {
+    const root = createProject()
+    mkdirSync(join(root, 'incoming'))
+    writeFileSync(join(root, 'incoming/report.txt'), 'imported\n')
+    writeFileSync(join(root, 'report.txt'), 'original\n')
+    const files = new FileService()
+
+    expect(files.importPaths(root, [join(root, 'incoming/report.txt')])).toEqual(['report-1.txt'])
+    expect(files.importPaths(root, [join(root, 'incoming/report.txt')])).toEqual(['report-2.txt'])
+    expect(readFileSync(join(root, 'report.txt'), 'utf8')).toBe('original\n')
+    expect(readFileSync(join(root, 'report-1.txt'), 'utf8')).toBe('imported\n')
+    expect(readFileSync(join(root, 'report-2.txt'), 'utf8')).toBe('imported\n')
+  })
+
+  it('imports folders recursively and skips ignored dirs, .DS_Store and symlinks', () => {
+    const root = createProject()
+    const source = createSource()
+    const bundle = join(source, 'bundle')
+    mkdirSync(join(bundle, 'nested'), { recursive: true })
+    mkdirSync(join(bundle, 'node_modules'))
+    mkdirSync(join(bundle, '.git'))
+    writeFileSync(join(bundle, 'top.txt'), 'top\n')
+    writeFileSync(join(bundle, 'nested', 'deep.txt'), 'deep\n')
+    writeFileSync(join(bundle, 'node_modules', 'junk.js'), 'junk\n')
+    writeFileSync(join(bundle, '.git', 'config'), 'junk\n')
+    writeFileSync(join(bundle, '.DS_Store'), 'junk')
+    symlinkSync(join(root, 'README.md'), join(bundle, 'link.md'))
+    symlinkSync(join(root, 'src'), join(bundle, 'linked-dir'))
+
+    const imported = new FileService().importFolders(root, [bundle])
+    expect(imported).toEqual(['bundle'])
+    expect(readFileSync(join(root, 'bundle', 'top.txt'), 'utf8')).toBe('top\n')
+    expect(readFileSync(join(root, 'bundle', 'nested', 'deep.txt'), 'utf8')).toBe('deep\n')
+    expect(existsSync(join(root, 'bundle', 'node_modules'))).toBe(false)
+    expect(existsSync(join(root, 'bundle', '.git'))).toBe(false)
+    expect(existsSync(join(root, 'bundle', '.DS_Store'))).toBe(false)
+    expect(existsSync(join(root, 'bundle', 'link.md'))).toBe(false)
+    expect(existsSync(join(root, 'bundle', 'linked-dir'))).toBe(false)
+  })
+
+  it('numbers folder name collisions and never overwrites existing content', () => {
+    const root = createProject()
+    const source = createSource()
+    const bundle = join(source, 'bundle')
+    mkdirSync(bundle)
+    writeFileSync(join(bundle, 'data.txt'), 'imported\n')
+    mkdirSync(join(root, 'bundle'))
+    writeFileSync(join(root, 'bundle', 'data.txt'), 'original\n')
+    const files = new FileService()
+
+    expect(files.importFolders(root, [bundle])).toEqual(['bundle-1'])
+    expect(files.importFolders(root, [bundle])).toEqual(['bundle-2'])
+    expect(readFileSync(join(root, 'bundle', 'data.txt'), 'utf8')).toBe('original\n')
+    expect(readFileSync(join(root, 'bundle-1', 'data.txt'), 'utf8')).toBe('imported\n')
+    expect(readFileSync(join(root, 'bundle-2', 'data.txt'), 'utf8')).toBe('imported\n')
+  })
+
+  it('rejects non-folder selections and folders without importable files', () => {
+    const root = createProject()
+    const source = createSource()
+    writeFileSync(join(source, 'plain.txt'), 'x\n')
+    const empty = join(source, 'empty')
+    mkdirSync(join(empty, 'node_modules'), { recursive: true })
+    writeFileSync(join(empty, 'node_modules', 'junk.js'), 'junk\n')
+    const files = new FileService()
+
+    expect(() => files.importFolders(root, [join(source, 'plain.txt')])).toThrow('只能选择文件夹')
+    expect(() => files.importFolders(root, [empty])).toThrow('没有可导入的文件')
+    expect(existsSync(join(root, 'empty'))).toBe(false)
+  })
+
+  it('enforces per-file and total file-count limits for folder imports', () => {
+    const root = createProject()
+    const source = createSource()
+    const big = join(source, 'big')
+    mkdirSync(big)
+    writeFileSync(join(big, 'huge.bin'), Buffer.alloc(20 * 1024 * 1024 + 1))
+    const many = join(source, 'many')
+    mkdirSync(many)
+    for (let index = 0; index < 201; index += 1) {
+      writeFileSync(join(many, `f${index}.txt`), 'x')
+    }
+    const files = new FileService()
+
+    expect(() => files.importFolders(root, [big])).toThrow('20MB')
+    expect(() => files.importFolders(root, [many])).toThrow('200 个')
+    expect(existsSync(join(root, 'big'))).toBe(false)
+    expect(existsSync(join(root, 'many'))).toBe(false)
+  })
+
+  it('imports a mixed drop of files and folders in one call', () => {
+    const root = createProject()
+    const source = createSource()
+    const bundle = join(source, 'bundle')
+    mkdirSync(bundle)
+    writeFileSync(join(bundle, 'inner.txt'), 'inner\n')
+    writeFileSync(join(source, 'loose.txt'), 'loose\n')
+    const files = new FileService()
+
+    expect(files.importDropped(root, [])).toEqual([])
+    expect(files.importDropped(root, [join(source, 'loose.txt'), bundle])).toEqual([
+      'bundle',
+      'loose.txt',
+    ])
+    expect(readFileSync(join(root, 'bundle', 'inner.txt'), 'utf8')).toBe('inner\n')
+    expect(readFileSync(join(root, 'loose.txt'), 'utf8')).toBe('loose\n')
+  })
+
+  it('rejects oversized or invalid drops before writing anything', () => {
+    const root = createProject()
+    const source = createSource()
+    const tooMany = Array.from({ length: 21 }, (_, index) => {
+      const path = join(source, `f${index}.txt`)
+      writeFileSync(path, 'x')
+      return path
+    })
+    const files = new FileService()
+
+    expect(() => files.importDropped(root, tooMany)).toThrow('20 个文件')
+    expect(() => files.importDropped(root, [...tooMany, source, source, source, source, source])).toThrow(
+      '一次最多拖入',
+    )
+    expect(() => files.importDropped(root, [join(source, 'missing.txt')])).toThrow()
+    expect(existsSync(join(root, 'f0.txt'))).toBe(false)
   })
 })
