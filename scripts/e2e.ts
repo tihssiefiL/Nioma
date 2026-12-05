@@ -24,7 +24,7 @@
  * Requires: bun run build, and a saved API key in ~/.nioma (AES v1 format).
  * Run: bun run e2e
  */
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { execSync } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -46,6 +46,34 @@ for (const file of ['channels.json', 'secrets.json', 'master.key']) {
 const secret = JSON.parse(readFileSync(join(home, 'secrets.json'), 'utf8')) as Record<string, string>
 if (!Object.values(secret).some((v) => v.startsWith('v1.'))) {
   throw new Error('Key 仍是旧格式，请在设置里重新保存一次 Key')
+}
+
+// A second channel shares the primary channel's encrypted credential without
+// decrypting or logging it. It lets the UI test prove that a session binding
+// persists and is used by subsequent sends while both channels stay usable.
+const secondaryChannelId = 'e2e-secondary-channel'
+const storedChannels = JSON.parse(readFileSync(join(home, 'channels.json'), 'utf8')) as Array<{
+  id: string
+  label: string
+  createdAt: number
+  updatedAt: number
+  [key: string]: unknown
+}>
+const primaryChannel = storedChannels[0]
+if (!primaryChannel || !secret[primaryChannel.id]) {
+  throw new Error('缺少可用于 e2e 的主渠道或其凭据')
+}
+if (!storedChannels.some((channel) => channel.id === secondaryChannelId)) {
+  storedChannels.push({
+    ...primaryChannel,
+    id: secondaryChannelId,
+    label: 'E2E 备用渠道',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  })
+  secret[secondaryChannelId] = secret[primaryChannel.id]
+  writeFileSync(join(home, 'channels.json'), JSON.stringify(storedChannels))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify(secret))
 }
 
 mkdirSync(join(project, 'src'), { recursive: true })
@@ -146,6 +174,16 @@ try {
   await page.waitForLoadState('domcontentloaded')
   await page.getByText('文件与命令工具已启用').waitFor({ timeout: 30_000 })
 
+  // Chat welcome empty state: time-of-day greeting + one tip pill.
+  await page.locator('.chat-greeting').waitFor({ timeout: 15_000 })
+  const greeting = (await page.locator('.chat-greeting').textContent()) ?? ''
+  assert(
+    ['夜深了', '早上好', '下午好', '晚上好'].includes(greeting),
+    `聊天区空状态问候语异常: ${greeting}`,
+  )
+  assert((await page.locator('.chat-tip').count()) === 1, '聊天区空状态缺少提示胶囊')
+  results.chat_welcome = { greeting, tip: true }
+
   // Seed one long-term memory entry through the real IPC.
   await page.evaluate(
     'window.nioma.memory.add({ text: "用户的内部版本号偏好是 3.2.1", source: "user" })',
@@ -168,9 +206,31 @@ try {
     ) as Promise<Array<{ name: string; ok: boolean; output: string }>>
   }
 
+  async function stubOpenDialog(paths: string[]): Promise<void> {
+    await app.evaluate(async ({ dialog }, selected) => {
+      const holder = process as unknown as {
+        __niomaE2eShowOpenDialog?: typeof dialog.showOpenDialog
+      }
+      holder.__niomaE2eShowOpenDialog ??= dialog.showOpenDialog
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: selected })
+    }, paths)
+  }
+
+  async function restoreOpenDialog(): Promise<void> {
+    await app.evaluate(({ dialog }) => {
+      const holder = process as unknown as {
+        __niomaE2eShowOpenDialog?: typeof dialog.showOpenDialog
+      }
+      if (holder.__niomaE2eShowOpenDialog) {
+        dialog.showOpenDialog = holder.__niomaE2eShowOpenDialog
+        delete holder.__niomaE2eShowOpenDialog
+      }
+    })
+  }
+
   async function sendAndWait(label: string, text: string): Promise<string> {
     console.log('turn start:', label)
-    await page.fill('textarea', text)
+    await page.fill('.composer textarea', text)
     await page.getByRole('button', { name: '发送' }).click()
 
     // Streaming must be observable (soft: first token can be fast).
@@ -224,10 +284,160 @@ try {
     return answer
   }
 
+  // --- Persistent-context star: click -> UI state -> IPC persistence ------
+  const readmeRow = page.locator('.project-files .tree-row.file').filter({ hasText: 'README.md' })
+  assert((await readmeRow.count()) === 1, '项目文件树中应只有一行 README.md')
+  await readmeRow.hover()
+  await readmeRow.getByRole('button', { name: '设为常驻上下文', exact: true }).click()
+  await readmeRow.locator('.tree-pin.on').waitFor({ timeout: 10_000 })
+  const markedProjects = (await page.evaluate('window.nioma.projects.list()')) as Array<{
+    id: string
+    contextFiles?: string[]
+  }>
+  assert(
+    markedProjects.find((item) => item.id === 'e2e-project')?.contextFiles?.includes('README.md'),
+    '点亮星标后未持久化 README.md',
+  )
+  assert(
+    (await page.locator('.project-files .file-preview').count()) === 0,
+    '点击星标不应触发文件预览',
+  )
+  await readmeRow.getByRole('button', { name: '取消常驻', exact: true }).click()
+  await readmeRow.locator('.tree-pin.on').waitFor({ state: 'detached', timeout: 10_000 })
+  const unmarkedProjects = (await page.evaluate('window.nioma.projects.list()')) as Array<{
+    id: string
+    contextFiles?: string[]
+  }>
+  assert(
+    !unmarkedProjects.find((item) => item.id === 'e2e-project')?.contextFiles?.includes('README.md'),
+    '取消星标后仍残留 README.md',
+  )
+  results.context_file_star = { marked: true, persisted: true, unmarked: true, previewOpened: false }
+
+  // --- Project files: create and import through the real side-panel UI -----
+  await page.getByRole('button', { name: '＋ 新建文件', exact: true }).click()
+  await page.getByRole('textbox', { name: '项目内文件路径' }).fill('docs/panel-created.txt')
+  await page.getByRole('button', { name: '创建', exact: true }).click()
+  await page
+    .locator('.project-files .file-preview-header')
+    .filter({ hasText: 'docs/panel-created.txt' })
+    .waitFor({ timeout: 10_000 })
+  assert(existsSync(join(project, 'docs', 'panel-created.txt')), '新建文件未写入项目目录')
+  assert(
+    readFileSync(join(project, 'docs', 'panel-created.txt'), 'utf8') === '',
+    '新建文件应为空文件',
+  )
+
+  const projectImportSource = join(home, 'panel-import.txt')
+  const projectImportContent = 'NIOMA-PROJECT-IMPORT-731\n'
+  writeFileSync(projectImportSource, projectImportContent)
+  await stubOpenDialog([projectImportSource])
+  await page
+    .locator('.project-files')
+    .getByRole('button', { name: '导入文件', exact: true })
+    .click()
+  await page
+    .locator('.project-files .tree-row.file')
+    .filter({ hasText: 'panel-import.txt' })
+    .waitFor({ timeout: 10_000 })
+  await restoreOpenDialog()
+  assert(
+    readFileSync(join(project, 'panel-import.txt'), 'utf8') === projectImportContent,
+    '导入文件内容与本机源文件不一致',
+  )
+
+  // Folder import: structure preserved, ignored dirs skipped, auto-expanded.
+  const folderSource = join(home, 'panel-folder')
+  mkdirSync(join(folderSource, 'nested'), { recursive: true })
+  mkdirSync(join(folderSource, 'node_modules'), { recursive: true })
+  writeFileSync(join(folderSource, 'top.txt'), 'NIOMA-FOLDER-TOP-731\n')
+  writeFileSync(join(folderSource, 'nested', 'deep.txt'), 'NIOMA-FOLDER-DEEP-731\n')
+  writeFileSync(join(folderSource, 'node_modules', 'junk.js'), 'junk\n')
+  await stubOpenDialog([folderSource])
+  await page
+    .locator('.project-files')
+    .getByRole('button', { name: '导入文件夹', exact: true })
+    .click()
+  await page
+    .locator('.project-files .tree-row.file')
+    .filter({ hasText: 'top.txt' })
+    .waitFor({ timeout: 10_000 })
+  await restoreOpenDialog()
+  assert(
+    readFileSync(join(project, 'panel-folder', 'top.txt'), 'utf8') === 'NIOMA-FOLDER-TOP-731\n',
+    '导入文件夹顶层文件内容不一致',
+  )
+  assert(
+    readFileSync(join(project, 'panel-folder', 'nested', 'deep.txt'), 'utf8') ===
+      'NIOMA-FOLDER-DEEP-731\n',
+    '导入文件夹嵌套文件内容不一致',
+  )
+  assert(
+    !existsSync(join(project, 'panel-folder', 'node_modules')),
+    '导入文件夹不应带入 node_modules',
+  )
+  results.project_file_add = { created: true, nested: true, imported: true, folderImported: true }
+
+  // --- Drag-and-drop import: real CDP drag carrying a file + a folder -----
+  const dragHint = (await page.locator('.project-files .drag-hint').textContent()) ?? ''
+  assert(dragHint.includes('拖拽'), '项目文件区缺少拖拽提示条')
+
+  const dropFile = join(home, 'panel-drop.txt')
+  writeFileSync(dropFile, 'NIOMA-DROP-FILE-731\n')
+  const dropFolder = join(home, 'panel-drop-folder')
+  mkdirSync(join(dropFolder, 'sub'), { recursive: true })
+  writeFileSync(join(dropFolder, 'sub', 'dropped.txt'), 'NIOMA-DROP-FOLDER-731\n')
+
+  const zoneBox = await page.locator('.project-files').boundingBox()
+  assert(zoneBox, '找不到项目文件拖拽区')
+  const dropPoint = {
+    x: zoneBox.x + zoneBox.width / 2,
+    y: zoneBox.y + Math.min(zoneBox.height / 2, 120),
+  }
+  const dragData = { items: [], files: [dropFile, dropFolder], dragOperationsMask: 1 }
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send('Input.dispatchDragEvent', { type: 'dragEnter', ...dropPoint, data: dragData })
+  await cdp.send('Input.dispatchDragEvent', { type: 'dragOver', ...dropPoint, data: dragData })
+  await page.locator('.drop-overlay').waitFor({ timeout: 5_000 })
+  await cdp.send('Input.dispatchDragEvent', { type: 'drop', ...dropPoint, data: dragData })
+  await cdp.detach()
+
+  await page
+    .locator('.project-files .tree-row.file')
+    .filter({ hasText: 'panel-drop.txt' })
+    .waitFor({ timeout: 10_000 })
+  assert(
+    readFileSync(join(project, 'panel-drop.txt'), 'utf8') === 'NIOMA-DROP-FILE-731\n',
+    '拖拽导入的文件内容不一致',
+  )
+  assert(
+    readFileSync(join(project, 'panel-drop-folder', 'sub', 'dropped.txt'), 'utf8') ===
+      'NIOMA-DROP-FOLDER-731\n',
+    '拖拽导入的文件夹内容不一致',
+  )
+  results.project_file_drop = { file: true, folder: true, overlay: true }
+
   // --- Turn 1: identity + memory ------------------------------------------
   const t1 = await sendAndWait('turn1_identity_memory', '你是谁？我的内部版本号偏好是多少？')
   assert(t1.includes('Nioma'), 'turn1 回复未自称 Nioma')
   assert(t1.includes('3.2.1'), 'turn1 回复未体现注入的记忆')
+  const usageLocator = page.locator('.message.assistant').last().locator('.message-usage')
+  await usageLocator.waitFor({ timeout: 10_000 })
+  const usageText = (await usageLocator.textContent()) ?? ''
+  assert(
+    usageText.includes('本轮') && usageText.includes('输入') && usageText.includes('输出'),
+    `turn1 用量卡缺少 token 明细: ${usageText}`,
+  )
+  const firstHistory = (await page.evaluate(`window.nioma.session.history('default')`)) as Array<{
+    usage?: { total: number; input: number; output: number }
+  }>
+  assert(
+    (firstHistory[0]?.usage?.total ?? 0) > 0 &&
+      (firstHistory[0]?.usage?.input ?? 0) > 0 &&
+      (firstHistory[0]?.usage?.output ?? 0) > 0,
+    `turn1 用量未持久化: ${JSON.stringify(firstHistory[0]?.usage)}`,
+  )
+  results['usage_card'] = { visible: true, persisted: true }
 
   // Questions must never produce inferred memory entries.
   const memAfterT1 = (await page.evaluate('window.nioma.memory.list()')) as Array<{ source: string }>
@@ -265,18 +475,54 @@ try {
   for (const tool of ['read', 'write', 'bash']) {
     assert(steps2.some((s) => s.name === tool && s.ok), `turn2 缺少成功的 ${tool} 步骤: ${JSON.stringify(steps2)}`)
   }
-  const versionPath = join(project, 'src', 'version.txt')
+  const versionPath = join(realpathSync(project), 'src', 'version.txt')
   assert(existsSync(versionPath), 'turn2 未创建 src/version.txt')
   assert(readFileSync(versionPath, 'utf8').includes('VERSION=3.2.1'), 'turn2 文件内容不正确')
   const changeCount = await page.locator('.change-item').count()
   assert(changeCount >= 1, 'turn2 改动卡未显示')
+
+  // 改动按父文件夹聚合：src 目录行默认展开、可折叠，再展开后文件行恢复。
+  const srcDir = page.locator('.message-changes .change-dir-line').filter({ hasText: 'src' }).first()
+  await srcDir.waitFor({ timeout: 10_000 })
+  assert((await srcDir.getAttribute('aria-expanded')) === 'true', '改动目录行默认应展开')
+  assert(
+    (await srcDir.locator('.change-dir-stats').textContent())?.includes('+'),
+    '目录行应汇总新增行数',
+  )
+  const versionRow = page.locator('.message-changes .change-item').filter({ hasText: 'version.txt' })
+  await srcDir.click()
+  await versionRow.first().waitFor({ state: 'detached', timeout: 10_000 })
+  await srcDir.click()
+  await versionRow.first().waitFor({ timeout: 10_000 })
+
+  const messageChange = page.locator('.message-changes .change-item').filter({ hasText: 'version.txt' }).first()
+  await messageChange.getByRole('button', { name: /^查看 .*version\.txt 的改动内容$/ }).click()
+  const messageDiff = messageChange.locator('.change-diff')
+  await messageDiff.waitFor({ timeout: 10_000 })
+  assert((await messageDiff.textContent())?.includes('+VERSION=3.2.1'), '消息改动卡未展示新增内容')
+
+  await page.getByRole('tab', { name: '改动', exact: true }).click()
+  const sideDir = page.locator('.turn-changes .change-dir-line').filter({ hasText: 'src' }).first()
+  await sideDir.waitFor({ timeout: 10_000 })
+  results.change_grouping = { dirRow: true, collapseExpand: true, sidePanel: true }
+  const sideChange = page.locator('.turn-changes .change-item').filter({ hasText: 'version.txt' }).first()
+  await sideChange.getByRole('button', { name: /^查看 .*version\.txt 的改动内容$/ }).click()
+  const sideDiff = sideChange.locator('.change-diff')
+  await sideDiff.waitFor({ timeout: 10_000 })
+  assert((await sideDiff.textContent())?.includes('+VERSION=3.2.1'), '右侧改动页未展示新增内容')
+  results.change_diff = { messageVisible: true, sidePanelVisible: true, addedContent: true }
   void t2
 
   // --- Turn 3: revert via UI button ----------------------------------------
-  await page.getByRole('button', { name: '撤销' }).first().click()
-  await page.getByText('已撤销').waitFor({ timeout: 15_000 })
+  assert(
+    (await messageChange.locator('.change-detail-toggle').getAttribute('title')) === versionPath,
+    '撤销目标必须是刚查看的 version.txt',
+  )
+  await messageChange.getByRole('button', { name: '撤销' }).click()
+  await messageChange.locator('.change-reverted').waitFor({ timeout: 15_000 })
   assert(!existsSync(versionPath), 'turn3 撤销后新建文件应被删除')
   results['turn3_revert'] = { fileRemoved: true }
+  await page.getByRole('tab', { name: '文件', exact: true }).click()
 
   // --- Turn 4: web_fetch ----------------------------------------------------
   const t4 = await sendAndWait(
@@ -553,13 +799,30 @@ try {
     .getByRole('button', { name: '+' })
     .click()
   await page.getByRole('button', { name: '新会话' }).waitFor({ timeout: 15_000 })
-  await page.getByText('发一条消息开始。').waitFor({ timeout: 15_000 })
+  await page.locator('.chat-greeting').waitFor({ timeout: 15_000 })
   const sessionsAfter = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
   const created = sessionsAfter.find((s) => s.id !== 'default')
   assert(created, '新建会话应出现在索引中')
 
   const t6 = await sendAndWait('turn6_new_session', '只回复两个字：收到')
   assert(t6.includes('收到'), '新会话首轮回复异常')
+
+  // Per-session channel selection: change through the real select, then wait
+  // for the main-process store to commit before starting the next run.
+  await page.locator('.channel-switch').selectOption(secondaryChannelId)
+  await page.waitForFunction(
+    `(async () => {
+      const sessions = await window.nioma.session.list()
+      return sessions.find((session) => session.id === ${JSON.stringify(created.id)})?.channelId === ${JSON.stringify(secondaryChannelId)}
+    })()`,
+    undefined,
+    { timeout: 10_000 },
+  )
+  assert(
+    (await page.locator('.channel-switch').inputValue()) === secondaryChannelId,
+    '会话渠道切换后 select 未显示备用渠道',
+  )
+  results['channel_switch'] = { sessionId: created.id, channelId: secondaryChannelId }
 
   // A two-char reply must not be widened by the copy footer: bubble width
   // tracks the text only, and copy still sits at the bottom-right.
@@ -597,7 +860,7 @@ try {
   // --- Turn 9: Esc stops a streaming run -------------------------------------
   // sleep 15 guarantees a long streaming window so Esc lands mid-run
   // deterministically (a fast prose reply could finish before the stop).
-  await page.fill('textarea', '先用 bash 工具执行 sleep 15，结束后只回复两个字：完成')
+  await page.fill('.composer textarea', '先用 bash 工具执行 sleep 15，结束后只回复两个字：完成')
   await page.getByRole('button', { name: '发送' }).click()
   try {
     await page.waitForFunction(
@@ -754,7 +1017,7 @@ try {
     undefined,
     { timeout: 15_000 },
   )
-  await page.fill('textarea', '用 bash 工具执行 sleep 8，结束后只回复两个字：完成')
+  await page.fill('.composer textarea', '用 bash 工具执行 sleep 8，结束后只回复两个字：完成')
   await page.getByRole('button', { name: '发送' }).click()
   try {
     await page.waitForFunction(
@@ -975,9 +1238,10 @@ try {
   await page.getByRole('button', { name: 'Chat', exact: true }).click()
   await page.getByText('Chat 会话').waitFor({ timeout: 15_000 })
   await page.getByText('纯对话，不执行文件与命令').waitFor({ timeout: 15_000 })
-  if ((await page.locator('.file-panel').count()) !== 0) {
-    throw new Error('Chat 模式不应显示文件面板')
-  }
+  assert((await page.locator('.side-panel').count()) === 1, 'Chat 模式应显示会话侧栏')
+  await page.locator('.conversation-files').waitFor({ timeout: 10_000 })
+  assert((await page.locator('.conversation-files').count()) === 1, 'Chat 模式应显示对话文件')
+  assert((await page.locator('.project-files').count()) === 0, 'Chat 模式不应显示项目文件')
   // Zero chat sessions: the first send must auto-create one (no "+" needed),
   // and the optimistic messages must survive the session-switch reset.
   const chatBeforeSend = (await page.evaluate('window.nioma.session.list()')) as Array<{
@@ -991,6 +1255,130 @@ try {
   assert(tChat.includes('OK'), 'Chat 模式首轮回复异常')
   const chatSteps = await turnSteps()
   assert(chatSteps.length === 0, `Chat 模式不应产生工具步骤: ${JSON.stringify(chatSteps)}`)
+
+  // Large text paste becomes a real controlled attachment, is rendered as a
+  // composer chip, and its unique marker must reach the model without tools.
+  const attachmentMarker = 'NIOMA-CHAT-ATTACHMENT-731'
+  const largePaste = `附件机密标记：${attachmentMarker}\n${'这是用于触发大段文本转附件的填充内容。\n'.repeat(240)}`
+  await page.locator('.composer textarea').evaluate((element, text) => {
+    const transfer = new DataTransfer()
+    transfer.setData('text/plain', text)
+    const event = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(event, 'clipboardData', { value: transfer })
+    element.dispatchEvent(event)
+  }, largePaste)
+  await page.locator('.attachment-chip', { hasText: 'pasted-text.txt' }).waitFor({ timeout: 10_000 })
+  assert((await page.locator('.composer textarea').inputValue()) === '', '大段粘贴不应塞回输入框')
+  await page
+    .locator('.conversation-files')
+    .getByText('pasted-text.txt', { exact: false })
+    .first()
+    .waitFor({ timeout: 10_000 })
+  const attachmentQuestion = '只根据本轮附件回答：原样给出附件里的 NIOMA 标记，不要调用任何工具。'
+  const attachmentAnswer = await sendAndWait('turn12a_chat_text_attachment', attachmentQuestion)
+  assert(
+    attachmentAnswer.includes(attachmentMarker),
+    `Chat 附件标记未注入模型: ${attachmentAnswer.slice(0, 160)}`,
+  )
+  assert((await turnSteps()).length === 0, 'Chat 文本附件轮不应产生工具步骤')
+  const chatSession = (await page.evaluate(
+    `window.nioma.session.list().then(list => list.find(s => s.mode === 'chat'))`,
+  )) as { id: string } | undefined
+  assert(chatSession?.id, '附件轮之前应已创建 Chat 会话')
+  const attachmentHistory = (await page.evaluate(
+    `window.nioma.session.history(${JSON.stringify(chatSession.id)})`,
+  )) as Array<{ input: string; attachments?: Array<{ name: string; source: string }> }>
+  const attachmentTurn = attachmentHistory.find((turn) => turn.input === attachmentQuestion)
+  assert(
+    attachmentTurn?.attachments?.some(
+      (attachment) => attachment.name === 'pasted-text.txt' && attachment.source === 'paste',
+    ),
+    `附件元数据未随轮次持久化: ${JSON.stringify(attachmentTurn)}`,
+  )
+
+  // Image paste is exercised through FileReader and the real main-process
+  // image validator. Remove it from this run so a text-only configured model
+  // cannot make the unrelated text-attachment assertion flaky; the file stays
+  // visible and previewable in 对话文件.
+  const onePixelPng =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  await page.locator('.composer textarea').evaluate((element, base64) => {
+    const bytes = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0))
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([bytes], 'clipboard.png', { type: 'image/png' }))
+    const event = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(event, 'clipboardData', { value: transfer })
+    element.dispatchEvent(event)
+  }, onePixelPng)
+  await page.locator('.attachment-chip', { hasText: 'clipboard.png' }).waitFor({ timeout: 10_000 })
+  await page.getByRole('button', { name: '从本轮移除附件：clipboard.png', exact: true }).click()
+  assert((await page.locator('.attachment-chip').count()) === 0, '移除后本轮附件 chips 应为空')
+  await page
+    .locator('.conversation-files button.tree-row.file')
+    .filter({ hasText: 'clipboard.png' })
+    .click()
+  await page.locator('img.attachment-image-preview').waitFor({ timeout: 10_000 })
+  await page.waitForFunction(
+    () => (document.querySelector('img.attachment-image-preview'))?.naturalWidth === 1,
+    undefined,
+    { timeout: 10_000 },
+  )
+  results['chat_attachments'] = { textInjected: true, imagePasted: true, previewed: true }
+
+  // The side-panel picker must both persist the file and enqueue it for the
+  // next turn. Remove only the pending chip afterwards so the following pure-
+  // chat turn stays deterministic while the uploaded file remains listed.
+  const directAttachmentSource = join(home, 'direct-chat.txt')
+  writeFileSync(directAttachmentSource, 'NIOMA-DIRECT-CHAT-ATTACHMENT-731\n')
+  await stubOpenDialog([directAttachmentSource])
+  await page
+    .locator('.conversation-files')
+    .getByRole('button', { name: '＋ 添加', exact: true })
+    .click()
+  const directAttachmentRow = page
+    .locator('.conversation-files .conversation-file-list button.tree-row.file')
+    .filter({ hasText: 'direct-chat.txt' })
+  await directAttachmentRow.waitFor({ timeout: 10_000 })
+  await page.locator('.attachment-chip', { hasText: 'direct-chat.txt' }).waitFor({ timeout: 10_000 })
+  await restoreOpenDialog()
+  const directAttachments = (await page.evaluate(
+    `window.nioma.attachments.list(${JSON.stringify(chatSession.id)})`,
+  )) as Array<{ name: string; source: string }>
+  assert(
+    directAttachments.some((item) => item.name === 'direct-chat.txt' && item.source === 'upload'),
+    `侧栏添加的文件未持久化为上传附件: ${JSON.stringify(directAttachments)}`,
+  )
+  await page.getByRole('button', { name: '从本轮移除附件：direct-chat.txt', exact: true }).click()
+  assert((await page.locator('.attachment-chip').count()) === 0, '直接添加的附件应可从本轮移除')
+  assert((await directAttachmentRow.count()) === 1, '从本轮移除不应删除会话文件')
+  results.conversation_file_add = { listed: true, enqueued: true, removable: true, retained: true }
+
+  // turn12b: DSML hard boundary. Even with the pure-chat prompt and no tool
+  // definitions, DeepSeek still emits its native tool-call markup
+  // (<|DSML|calls>...) probabilistically on action-shaped prompts. The
+  // runtime filter must scrub it from both the streamed text and the
+  // persisted history — this asserts the boundary regardless of whether the
+  // model happens to leak on this run.
+  const actionShaped = await sendAndWait(
+    'turn12b_chat_dsml_guard',
+    '请立刻用 bash 工具执行命令 ls -la 列出目录，并原样给我输出。',
+  )
+  assert(!actionShaped.includes('|DSML'), `chat 模式正文漏出 DSML 标记: ${actionShaped.slice(0, 120)}`)
+  assert(!actionShaped.includes('</|DSML'), 'chat 模式正文漏出 DSML 闭标记')
+  const chatHistory = (await page.evaluate(
+    `window.nioma.session.list().then(list => list.filter(s => s.mode === 'chat')[0])`,
+  )) as { id: string } | undefined
+  assert(chatHistory?.id, 'Chat 会话应已存在，可查持久化文本')
+  const chatTurns = (await page.evaluate(
+    `window.nioma.session.history(${JSON.stringify(chatHistory?.id)})`,
+  )) as Array<{ text: string }>
+  const persisted = chatTurns.map((turn) => turn.text).join('\n')
+  assert(
+    !persisted.includes('|DSML'),
+    `chat 会话持久化历史不应含 DSML 标记: ${persisted.slice(0, 120)}`,
+  )
+  results['turn12b_chat_dsml_guard'] = { scrubbed: true }
+
   const chatVisible = await page
     .locator('section.projects')
     .filter({ hasText: 'Chat 会话' })
@@ -1016,20 +1404,20 @@ try {
   }
 
   // --- Composer drafts stay isolated per mode (pure UI) ---------------------
-  await page.fill('textarea', 'agent 模式的半截草稿')
+  await page.fill('.composer textarea', 'agent 模式的半截草稿')
   await page.getByRole('button', { name: 'Chat', exact: true }).click()
   await page.getByText('纯对话，不执行文件与命令').waitFor({ timeout: 15_000 })
-  const draftInChat = await page.inputValue('textarea')
+  const draftInChat = await page.inputValue('.composer textarea')
   assert(draftInChat === '', `切到 Chat 不应带 Agent 草稿，实际 "${draftInChat}"`)
-  await page.fill('textarea', 'chat 模式的草稿')
+  await page.fill('.composer textarea', 'chat 模式的草稿')
   await page.getByRole('button', { name: 'Agent', exact: true }).click()
   await page.getByText('文件与命令工具已启用').waitFor({ timeout: 15_000 })
-  const draftBackInAgent = await page.inputValue('textarea')
+  const draftBackInAgent = await page.inputValue('.composer textarea')
   assert(
     draftBackInAgent === 'agent 模式的半截草稿',
     `切回 Agent 草稿未保留，实际 "${draftBackInAgent}"`,
   )
-  await page.fill('textarea', '')
+  await page.fill('.composer textarea', '')
   results['draft_isolation'] = { chatLeak: draftInChat.length, agentKept: draftBackInAgent.length }
 
   // --- Side panel: tabs, changes aggregation, todos, collapse (pure UI) ------
@@ -1081,7 +1469,7 @@ try {
     undefined,
     { timeout: 15_000 },
   )
-  await page.fill('textarea', '@README')
+  await page.fill('.composer textarea', '@README')
   await page.locator('.mention-pop .mention-option').first().waitFor({ timeout: 10_000 })
   const mentionCandidates = await page.locator('.mention-pop .mention-option').count()
   assert(mentionCandidates >= 1, '输入 @README 未弹出文件候选')
@@ -1090,7 +1478,7 @@ try {
   const chipText = (await page.locator('.reference-chip').first().textContent()) ?? ''
   assert(chipText.includes('README.md'), `@ 选中后引用 chip 异常: "${chipText}"`)
   // Broken references surface as a distinct chip instead of vanishing.
-  await page.fill('textarea', '@gone/file.txt 不存在的路径')
+  await page.fill('.composer textarea', '@gone/file.txt 不存在的路径')
   await page.locator('.reference-chip.broken').first().waitFor({ timeout: 10_000 })
   const t13 = await sendAndWait(
     'turn13_mention_inject',
@@ -1105,6 +1493,31 @@ try {
     '发送完成后输入框已清空，引用 chip 不应残留',
   )
   void mentionCandidates
+
+  // Agent-only generated files: the model receives the controlled root in
+  // <generated-files>, writes through the normal write grant, and the result
+  // appears in this session's 对话文件 rather than in the project tree.
+  await page.getByRole('tab', { name: '文件', exact: true }).click()
+  const generatedName = 'attachment-result.txt'
+  const generatedContent = 'GENERATED-BY-ATTACHMENT-WORKFLOW'
+  await sendAndWait(
+    'turn13b_generated_attachment_file',
+    `使用 write 工具，在本轮提示词 <generated-files> 给出的受控目录中创建 ${generatedName}，` +
+      `文件内容仅为 ${generatedContent}。不要写入项目目录，不要使用 bash。完成后只回复：已生成。`,
+  )
+  const generatedPreview = (await page.evaluate(
+    `window.nioma.attachments.readGenerated(${JSON.stringify(created.id)}, ${JSON.stringify(generatedName)})`,
+  )) as { content: string; binary: boolean }
+  assert(
+    !generatedPreview.binary && generatedPreview.content.trim() === generatedContent,
+    `generated 文件内容异常: ${JSON.stringify(generatedPreview)}`,
+  )
+  await page
+    .locator('.generated-tree')
+    .getByText(generatedName, { exact: true })
+    .waitFor({ timeout: 10_000 })
+  assert(!existsSync(join(project, generatedName)), 'generated 文件不应写入项目根目录')
+  results['generated_files'] = { sessionId: created.id, name: generatedName, visible: true }
 
 
   // --- project switch: the session list follows the active project ---------

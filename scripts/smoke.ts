@@ -97,7 +97,11 @@ try {
   if (chatSession.filter((session) => session.mode === 'chat').length !== 1) {
     throw new Error('Chat mode must create exactly one chat session')
   }
-  if ((await page.locator('.file-panel').count()) !== 0) throw new Error('Chat mode must hide the file panel')
+  await page.locator('.side-panel:not(.collapsed)').waitFor({ timeout: 10_000 })
+  await page.locator('.conversation-files').waitFor({ timeout: 10_000 })
+  if ((await page.locator('.project-files').count()) !== 0) {
+    throw new Error('Chat mode must show conversation files without project files')
+  }
 
   // Hidden title bar: the drag strip and chat header must be window-drag
   // regions while interactive controls stay clickable.
