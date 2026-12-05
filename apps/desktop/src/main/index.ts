@@ -4,6 +4,7 @@ import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, shell } from 
 import { IPC } from '@nioma/protocol'
 import type { RuntimeEvent, ShortcutState } from '@nioma/protocol'
 import { registerAgentIpc } from './ipc/agent'
+import { registerAttachmentIpc } from './ipc/attachments'
 import { registerProjectIpc } from './ipc/projects'
 import { registerChannelIpc } from './ipc/channels'
 import { AgentRuntimeClient } from './runtime/agent-runtime-client'
@@ -26,6 +27,7 @@ import { webSearch } from './services/web-search'
 import { cleanSpillDirs, SPILL_MAX_AGE_MS } from './services/tool-governance'
 import { cleanProcessRegistries } from './services/process-registry'
 import { InteractionBroker } from './services/interaction-broker'
+import { AttachmentService } from './services/attachment-service'
 import { getConfigDir } from './config-paths'
 
 const runtime = new AgentRuntimeClient()
@@ -121,6 +123,7 @@ app.whenReady().then(() => {
   const skillStore = new SkillStore()
   const uiPrefs = new UiPrefsStore()
   const todoStore = new SessionTodoStore()
+  const attachmentService = new AttachmentService()
 
   // Theme must be applied before the window exists so the first paint and
   // native dialogs match; preload also bootstraps data-theme synchronously.
@@ -188,9 +191,18 @@ app.whenReady().then(() => {
     skillStore,
     fileService,
     interactions,
+    attachmentService,
   )
   registerProjectIpc(projectStore)
-  registerSessionIpc(sessionLog, projectStore, channelService, todoStore, interactions)
+  registerAttachmentIpc(attachmentService, projectStore)
+  registerSessionIpc(
+    sessionLog,
+    projectStore,
+    channelService,
+    todoStore,
+    interactions,
+    attachmentService,
+  )
   registerFileIpc(projectStore, fileService)
   registerMemoryIpc(memoryStore)
   registerSkillIpc(skillStore, projectStore)

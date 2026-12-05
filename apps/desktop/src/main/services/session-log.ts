@@ -1,12 +1,13 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { ChangedFile, PersistedTurnStatus, ToolStep, TurnRecord } from '@nioma/protocol'
+import type { AttachmentInfo, ChangedFile, PersistedTurnStatus, ToolStep, TurnRecord, Usage } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 
 interface TurnStartEvent {
   type: 'turn/start'
   turnId: string
   input: string
+  attachments?: AttachmentInfo[]
   at: number
 }
 
@@ -17,6 +18,7 @@ interface TurnEndEvent {
   status: PersistedTurnStatus
   changes: ChangedFile[]
   steps: ToolStep[]
+  usage?: Usage
   at: number
 }
 
@@ -32,11 +34,17 @@ type SessionEvent = TurnStartEvent | TurnEndEvent | TurnRevertEvent
 export class SessionLog {
   constructor(private readonly sessionsDir: string = join(getConfigDir(), 'sessions')) {}
 
-  appendTurnStart(sessionId: string, turnId: string, input: string): void {
+  appendTurnStart(
+    sessionId: string,
+    turnId: string,
+    input: string,
+    attachments: AttachmentInfo[] = [],
+  ): void {
     this.append(sessionId, {
       type: 'turn/start',
       turnId,
       input,
+      ...(attachments.length > 0 ? { attachments } : {}),
       at: Date.now(),
     })
   }
@@ -49,6 +57,7 @@ export class SessionLog {
       status: PersistedTurnStatus
       changes: ChangedFile[]
       steps?: ToolStep[]
+      usage?: Usage
     },
   ): void {
     this.append(sessionId, {
@@ -58,6 +67,7 @@ export class SessionLog {
       status: turn.status,
       changes: turn.changes,
       steps: turn.steps ?? [],
+      ...(turn.usage ? { usage: turn.usage } : {}),
       at: Date.now(),
     })
   }
@@ -79,7 +89,7 @@ export class SessionLog {
     const path = this.pathFor(sessionId)
     if (!existsSync(path)) return []
 
-    const starts = new Map<string, { input: string; at: number }>()
+    const starts = new Map<string, { input: string; attachments?: AttachmentInfo[]; at: number }>()
     const ends = new Map<string, Omit<TurnEndEvent, 'type' | 'turnId'>>()
     const reverted = new Map<string, Set<string>>()
 
@@ -94,13 +104,18 @@ export class SessionLog {
       }
 
       if (event.type === 'turn/start') {
-        starts.set(event.turnId, { input: event.input, at: event.at })
+        starts.set(event.turnId, {
+          input: event.input,
+          ...(event.attachments ? { attachments: event.attachments } : {}),
+          at: event.at,
+        })
       } else if (event.type === 'turn/end') {
         ends.set(event.turnId, {
           text: event.text,
           status: event.status,
           changes: event.changes,
           steps: event.steps,
+          ...(event.usage ? { usage: event.usage } : {}),
           at: event.at,
         })
       } else if (event.type === 'turn/revert') {
@@ -122,10 +137,12 @@ export class SessionLog {
       turns.push({
         id: turnId,
         input: start?.input ?? '',
+        attachments: start?.attachments ?? [],
         text: end.text,
         status: end.status,
         changes,
         steps: Array.isArray(end.steps) ? end.steps : [],
+        ...(end.usage ? { usage: end.usage } : {}),
         startedAt: start?.at ?? end.at,
         finishedAt: end.at,
       })

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ipcMain } from 'electron'
 import { AGENT_IPC } from '@nioma/protocol'
-import type { AgentContext, RuntimeEvent } from '@nioma/protocol'
+import type { AgentContext, AgentGrant, AttachmentInfo, RuntimeEvent } from '@nioma/protocol'
 import type { AgentRuntimeClient } from '../runtime/agent-runtime-client'
 import { projectGrants, deriveSessionTitle, ProjectSessionStore } from '../services/project-session-store'
 import { loadContextFiles } from '../services/context-files'
@@ -13,6 +13,7 @@ import type { MemoryStore } from '../services/memory-store'
 import { inferMemories } from '../services/memory-infer'
 import type { SkillStore } from '../services/skill-store'
 import type { InteractionBroker } from '../services/interaction-broker'
+import type { AttachmentService } from '../services/attachment-service'
 
 /** Read NIOMA.md from each project root and concatenate with a header. */
 function readProjectInstructions(roots: string[]): string {
@@ -40,25 +41,34 @@ export function registerAgentIpc(
   skillStore: SkillStore,
   fileService: FileService,
   interactions: InteractionBroker,
+  attachmentService: AttachmentService,
 ): void {
   ipcMain.handle(
     AGENT_IPC.SEND,
-    async (_event, input: unknown, sessionId: unknown, referencedPaths: unknown) => {
+    async (_event, input: unknown, sessionId: unknown, referencedPaths: unknown, attachmentIds: unknown) => {
     if (typeof input !== 'string' || !input.trim()) throw new Error('消息不能为空')
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
     const mentions =
       Array.isArray(referencedPaths) && referencedPaths.every((path) => typeof path === 'string')
         ? (referencedPaths as string[])
         : []
+    const selectedAttachmentIds =
+      Array.isArray(attachmentIds) && attachmentIds.every((id) => typeof id === 'string')
+        ? (attachmentIds as string[])
+        : []
 
     const session = store.getSession(sessionId)
     if (!session) throw new Error('会话不存在，请刷新会话列表')
 
-    const first = service.list()[0]
-    if (!first) throw new Error('请先在设置里添加模型渠道')
+    // Legacy sessions without a binding use the first configured channel;
+    // once bound, a deleted channel must be reselected explicitly instead of
+    // silently sending the conversation through an unrelated provider.
+    const channelId = session.channelId || service.list()[0]?.id
+    if (!channelId) throw new Error('请先在设置里添加模型渠道')
 
-    const target = service.getTarget(first.id)
-    if (!target?.apiKey) throw new Error('渠道尚未配置 API Key')
+    const target = service.getTarget(channelId)
+    if (!target) throw new Error('当前会话绑定的模型渠道已不存在，请在对话顶部重新选择')
+    if (!target.apiKey) throw new Error('渠道尚未配置 API Key')
 
     // Agent runs are scoped to the session's bound project; chat runs get no
     // file grants and no project instructions/skills at all.
@@ -68,9 +78,33 @@ export function registerAgentIpc(
       throw new Error('会话绑定的项目已不存在，请重新导入项目或新建会话')
     }
     const scopeProjects = boundProject ? [boundProject] : []
-    const grants = scopeProjects
+    const attachments = attachmentService.resolve(sessionId, selectedAttachmentIds)
+    const attachmentInfo: AttachmentInfo[] = attachments.map((item) => ({
+      id: item.id,
+      name: item.name,
+      mimeType: item.mimeType,
+      size: item.size,
+      kind: item.kind,
+      source: item.source,
+      createdAt: item.createdAt,
+    }))
+    const grants: AgentGrant[] = scopeProjects
       .flatMap((project) => projectGrants(project))
-      .map((grant) => ({ root: grant.root, mode: grant.mode }))
+      .map((grant) => ({ root: grant.root, mode: grant.mode, source: 'project' }))
+    if (session.mode === 'agent') {
+      grants.push(
+        {
+          root: attachmentService.uploadRoot(sessionId),
+          mode: 'read',
+          source: 'session-attachment',
+        },
+        {
+          root: attachmentService.generatedRoot(sessionId),
+          mode: 'write',
+          source: 'session-attachment',
+        },
+      )
+    }
 
     // Conservative auto-inference: explicit remember/preference statements
     // become low-confidence inferred entries before the run starts, so the
@@ -120,11 +154,12 @@ export function registerAgentIpc(
         apiKey: target.apiKey,
       },
       grants,
+      attachments,
       context,
       mode: session.mode,
     })
 
-    sessionLog.appendTurnStart(sessionId, result.runId, input.trim())
+    sessionLog.appendTurnStart(sessionId, result.runId, input.trim(), attachmentInfo)
 
     const title = deriveSessionTitle(session.title, input)
     // Every send refreshes the session: sidebar ordering, the relative

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import type { RuntimeAttachment } from '@nioma/protocol'
 import { buildContextBlock, buildPrompt } from './prompt-context'
 
 describe('buildContextBlock', () => {
@@ -112,5 +113,92 @@ describe('buildPrompt', () => {
     const prompt = buildPrompt(undefined, '中文名字', 'chat')
     expect(prompt).toContain('当前为纯对话模式')
     expect(prompt).not.toContain('执行命令；改动会被记录并支持撤销')
+  })
+
+  it('injects agent attachment content, controlled paths and the generated root', () => {
+    const attachments: RuntimeAttachment[] = [
+      {
+        id: 'text-1',
+        name: 'requirements.md',
+        mimeType: 'text/markdown',
+        size: 18,
+        kind: 'file',
+        source: 'upload',
+        createdAt: 1,
+        path: '/controlled/uploads/text-1-requirements.md',
+        text: '# 必须支持附件',
+        truncated: false,
+      },
+      {
+        id: 'binary-1',
+        name: 'payload.bin',
+        mimeType: 'application/octet-stream',
+        size: 4,
+        kind: 'file',
+        source: 'upload',
+        createdAt: 2,
+        path: '/controlled/uploads/binary-1-payload.bin',
+      },
+    ]
+
+    const prompt = buildPrompt(
+      undefined,
+      '阅读附件并生成实现说明',
+      'agent',
+      attachments,
+      '/controlled/generated',
+    )
+    expect(prompt).toContain('<session-attachments>')
+    expect(prompt).toContain('必须支持附件')
+    expect(prompt).toContain('受控路径：/controlled/uploads/text-1-requirements.md')
+    expect(prompt).toContain('payload.bin 是非文本文件。需要时可用 read 工具读取')
+    expect(prompt).toContain('<generated-files>')
+    expect(prompt).toContain('/controlled/generated')
+  })
+
+  it('gives chat only inline text and image references without controlled paths', () => {
+    const attachments: RuntimeAttachment[] = [
+      {
+        id: 'text-1',
+        name: 'note.txt',
+        mimeType: 'text/plain',
+        size: 12,
+        kind: 'file',
+        source: 'paste',
+        createdAt: 1,
+        path: '/private/uploads/text-1-note.txt',
+        text: '只读参考文本',
+      },
+      {
+        id: 'image-1',
+        name: 'pixel.png',
+        mimeType: 'image/png',
+        size: 8,
+        kind: 'image',
+        source: 'paste',
+        createdAt: 2,
+        path: '/private/uploads/image-1-pixel.png',
+        data: 'iVBORw0KGgo=',
+      },
+      {
+        id: 'binary-1',
+        name: 'payload.bin',
+        mimeType: 'application/octet-stream',
+        size: 4,
+        kind: 'file',
+        source: 'upload',
+        createdAt: 3,
+        path: '/private/uploads/binary-1-payload.bin',
+      },
+    ]
+
+    const prompt = buildPrompt(undefined, '总结这些附件', 'chat', attachments, '/private/generated')
+    expect(prompt).toContain('只读参考文本')
+    expect(prompt).toContain('图片 pixel.png（image/png）已作为图片随本轮消息提供')
+    expect(prompt).toContain('纯对话模式不能读取其内容')
+    expect(prompt).not.toContain('/private/')
+    expect(prompt).not.toContain('iVBORw0KGgo=')
+    expect(prompt).not.toContain('<generated-files>')
+    expect(prompt).toContain('你只能使用这里内联的文本和随消息提供的图片，不要尝试调用工具')
   })
 })

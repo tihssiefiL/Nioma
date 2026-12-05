@@ -1,0 +1,461 @@
+import { isUtf8 } from 'node:buffer'
+import { randomUUID } from 'node:crypto'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { basename, extname, join, resolve as resolvePath } from 'node:path'
+import type {
+  AttachmentInfo,
+  AttachmentPreview,
+  FileNode,
+  FilePreview,
+  RuntimeAttachment,
+} from '@nioma/protocol'
+import { getConfigDir } from '../config-paths'
+import { writeJsonFileAtomic } from '../storage/safe-file'
+import { FileService } from './file-service'
+
+const MAX_ATTACHMENTS = 8
+const MAX_FILE_BYTES = 20 * 1024 * 1024
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+const MAX_PASTE_BYTES = 2 * 1024 * 1024
+const MAX_INLINE_TEXT_BYTES = 64 * 1024
+const MAX_BASENAME_LENGTH = 160
+
+const IMAGE_MIME_BY_EXTENSION: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+}
+
+const TEXT_MIME_BY_EXTENSION: Record<string, string> = {
+  '.txt': 'text/plain',
+  '.text': 'text/plain',
+  '.log': 'text/plain',
+  '.md': 'text/markdown',
+  '.markdown': 'text/markdown',
+  '.csv': 'text/csv',
+  '.tsv': 'text/tab-separated-values',
+  '.html': 'text/html',
+  '.htm': 'text/html',
+  '.css': 'text/css',
+  '.js': 'text/javascript',
+  '.mjs': 'text/javascript',
+  '.cjs': 'text/javascript',
+  '.jsx': 'text/javascript',
+  '.ts': 'text/typescript',
+  '.tsx': 'text/typescript',
+  '.json': 'application/json',
+  '.jsonc': 'application/json',
+  '.xml': 'application/xml',
+  '.yaml': 'application/yaml',
+  '.yml': 'application/yaml',
+  '.sql': 'application/sql',
+  '.sh': 'application/x-sh',
+  '.py': 'text/x-python',
+  '.java': 'text/x-java-source',
+  '.c': 'text/x-c',
+  '.h': 'text/x-c',
+  '.cpp': 'text/x-c++',
+  '.hpp': 'text/x-c++',
+  '.cs': 'text/x-csharp',
+  '.go': 'text/x-go',
+  '.rs': 'text/x-rust',
+  '.rb': 'text/x-ruby',
+  '.vue': 'text/x-vue',
+  '.toml': 'text/x-toml',
+  '.ini': 'text/plain',
+  '.cfg': 'text/plain',
+  '.conf': 'text/plain',
+}
+
+const TEXTUAL_MIME_TYPES = new Set([
+  'application/json',
+  'application/xml',
+  'application/yaml',
+  'application/sql',
+  'application/x-sh',
+])
+
+interface StoreShape {
+  version: 1
+  items: AttachmentInfo[]
+}
+
+interface SourceCandidate {
+  path: string
+  name: string
+  size: number
+  imageMime?: string
+}
+
+function validateSessionId(sessionId: string): void {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sessionId)) {
+    throw new Error('无效的会话 ID')
+  }
+}
+
+function safeFileName(name: string): string {
+  const cleaned = basename(name)
+    .replace(/[\u0000-\u001f<>:"/\\|?*]/g, '_')
+    .normalize('NFC')
+    .trim()
+    .replace(/[. ]+$/g, '')
+
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'attachment'
+  if (cleaned.length <= MAX_BASENAME_LENGTH) return cleaned
+
+  const extension = extname(cleaned).slice(0, 16)
+  return `${cleaned.slice(0, MAX_BASENAME_LENGTH - extension.length)}${extension}`
+}
+
+function detectImageMime(name: string, data: Buffer): string | undefined {
+  if (
+    data.length >= 8 &&
+    data[0] === 0x89 &&
+    data[1] === 0x50 &&
+    data[2] === 0x4e &&
+    data[3] === 0x47 &&
+    data[4] === 0x0d &&
+    data[5] === 0x0a &&
+    data[6] === 0x1a &&
+    data[7] === 0x0a
+  ) {
+    return 'image/png'
+  }
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+    return 'image/jpeg'
+  }
+  if (data.length >= 6 && ['GIF87a', 'GIF89a'].includes(data.subarray(0, 6).toString('ascii'))) {
+    return 'image/gif'
+  }
+  if (
+    data.length >= 12 &&
+    data.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    data.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp'
+  }
+
+  return IMAGE_MIME_BY_EXTENSION[extname(name).toLowerCase()]
+}
+
+function decodeBase64Image(value: string): Buffer {
+  if (typeof value !== 'string' || !value) throw new Error('图片数据不能为空')
+  // Reject before allocation when the encoded payload cannot possibly fit.
+  if (value.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 4) {
+    throw new Error('图片不能超过 10MB')
+  }
+  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
+    throw new Error('图片 base64 数据无效')
+  }
+  const data = Buffer.from(value, 'base64')
+  if (data.toString('base64') !== value) throw new Error('图片 base64 数据无效')
+  return data
+}
+
+function isBinary(data: Buffer): boolean {
+  return data.includes(0) || !isUtf8(data)
+}
+
+function isTextAttachment(attachment: AttachmentInfo, data: Buffer): boolean {
+  if (attachment.kind !== 'file' || isBinary(data)) return false
+  return (
+    attachment.mimeType.startsWith('text/') ||
+    TEXTUAL_MIME_TYPES.has(attachment.mimeType) ||
+    Boolean(TEXT_MIME_BY_EXTENSION[extname(attachment.name).toLowerCase()])
+  )
+}
+
+function looksLikeMarkdown(text: string): boolean {
+  return (
+    /^#{1,6}\s+\S/m.test(text) ||
+    /^\s*(?:[-*+]|\d+\.)\s+\S/m.test(text) ||
+    /^\s*>\s+\S/m.test(text) ||
+    /```/.test(text) ||
+    /!?\[[^\]]+\]\([^)]+\)/.test(text) ||
+    /(?:\*\*[^*\n]+\*\*|__[^_\n]+__|`[^`\n]+`)/.test(text) ||
+    /^\s*\|.*\|\s*$/m.test(text) ||
+    /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/m.test(text)
+  )
+}
+
+function isAttachmentInfo(value: unknown): value is AttachmentInfo {
+  if (typeof value !== 'object' || value === null) return false
+  const item = value as Partial<AttachmentInfo>
+  return (
+    typeof item.id === 'string' &&
+    /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(item.id) &&
+    typeof item.name === 'string' &&
+    safeFileName(item.name) === item.name &&
+    typeof item.mimeType === 'string' &&
+    /^[\w.+-]+\/[\w.+-]+$/.test(item.mimeType) &&
+    typeof item.size === 'number' &&
+    Number.isInteger(item.size) &&
+    item.size >= 0 &&
+    item.size <= MAX_FILE_BYTES &&
+    (item.kind === 'file' || item.kind === 'image') &&
+    (item.kind !== 'image' || item.size <= MAX_IMAGE_BYTES) &&
+    (item.source === 'upload' || item.source === 'paste') &&
+    typeof item.createdAt === 'number' &&
+    Number.isFinite(item.createdAt) &&
+    item.createdAt >= 0
+  )
+}
+
+export class AttachmentService {
+  constructor(
+    private readonly sessionsDir: string = join(getConfigDir(), 'sessions'),
+    private readonly fileService: FileService = new FileService(),
+  ) {}
+
+  importPaths(sessionId: string, sourcePaths: string[]): AttachmentInfo[] {
+    validateSessionId(sessionId)
+    if (!Array.isArray(sourcePaths) || sourcePaths.length > MAX_ATTACHMENTS) {
+      throw new Error('每次最多导入 8 个附件')
+    }
+    if (sourcePaths.length === 0) return []
+
+    const existing = this.load(sessionId)
+    const candidates = sourcePaths.map((sourcePath): SourceCandidate => {
+      if (typeof sourcePath !== 'string' || !sourcePath) throw new Error('附件路径不能为空')
+      const stat = lstatSync(sourcePath)
+      if (!stat.isFile()) throw new Error('附件必须是已存在的普通文件')
+
+      const name = safeFileName(sourcePath)
+      const imageMime = IMAGE_MIME_BY_EXTENSION[extname(name).toLowerCase()]
+      this.assertSize(stat.size, imageMime ? 'image' : 'file')
+      return { path: sourcePath, name, size: stat.size, imageMime }
+    })
+
+    const imported: AttachmentInfo[] = []
+    for (const candidate of candidates) {
+      const data = readFileSync(candidate.path)
+      const imageMime = detectImageMime(candidate.name, data)
+      const kind = imageMime ? 'image' : 'file'
+      this.assertSize(data.length, kind)
+
+      const extension = extname(candidate.name).toLowerCase()
+      const mimeType =
+        imageMime ??
+        (isBinary(data) ? 'application/octet-stream' : (TEXT_MIME_BY_EXTENSION[extension] ?? 'text/plain'))
+      const attachment: AttachmentInfo = {
+        id: randomUUID(),
+        name: candidate.name,
+        mimeType,
+        size: data.length,
+        kind,
+        source: 'upload',
+        createdAt: Date.now(),
+      }
+
+      writeFileSync(this.uploadPath(sessionId, attachment), data, { flag: 'wx' })
+      imported.push(attachment)
+    }
+
+    this.persist(sessionId, [...existing, ...imported])
+    return imported
+  }
+
+  createText(sessionId: string, text: string): AttachmentInfo {
+    validateSessionId(sessionId)
+    if (typeof text !== 'string' || !text.trim()) throw new Error('粘贴文本不能为空')
+
+    const data = Buffer.from(text, 'utf8')
+    if (data.length > MAX_PASTE_BYTES) throw new Error('粘贴文本不能超过 2MB')
+
+    const existing = this.load(sessionId)
+    const markdown = looksLikeMarkdown(text)
+    const attachment: AttachmentInfo = {
+      id: randomUUID(),
+      name: markdown ? 'pasted-text.md' : 'pasted-text.txt',
+      mimeType: markdown ? 'text/markdown' : 'text/plain',
+      size: data.length,
+      kind: 'file',
+      source: 'paste',
+      createdAt: Date.now(),
+    }
+
+    writeFileSync(this.uploadPath(sessionId, attachment), data, { flag: 'wx' })
+    this.persist(sessionId, [...existing, attachment])
+    return attachment
+  }
+
+  createImage(sessionId: string, value: string, name?: string, mimeType?: string): AttachmentInfo {
+    validateSessionId(sessionId)
+    const data = decodeBase64Image(value)
+    this.assertSize(data.length, 'image')
+    // Pasted images must carry an actual supported image signature. An
+    // attacker-controlled filename or MIME string is never sufficient.
+    const detectedMime = detectImageMime('', data)
+    if (!detectedMime) throw new Error('仅支持 PNG、JPEG、WebP 或 GIF 图片')
+    if (mimeType !== undefined && mimeType !== detectedMime) {
+      throw new Error('图片内容与声明的 MIME 类型不一致')
+    }
+
+    const existing = this.load(sessionId)
+    const attachment: AttachmentInfo = {
+      id: randomUUID(),
+      name: safeFileName(name?.trim() || 'pasted-image'),
+      mimeType: detectedMime,
+      size: data.length,
+      kind: 'image',
+      source: 'paste',
+      createdAt: Date.now(),
+    }
+    writeFileSync(this.uploadPath(sessionId, attachment), data, { flag: 'wx' })
+    this.persist(sessionId, [...existing, attachment])
+    return attachment
+  }
+
+  list(sessionId: string): AttachmentInfo[] {
+    return this.load(sessionId)
+  }
+
+  resolve(sessionId: string, ids: string[]): RuntimeAttachment[] {
+    const records = this.load(sessionId)
+    if (!Array.isArray(ids)) throw new Error('附件 ID 列表无效')
+    const uniqueIds = [...new Set(ids)]
+    if (uniqueIds.length > MAX_ATTACHMENTS) throw new Error('每次最多解析 8 个附件')
+
+    return uniqueIds.map((id) => {
+      const attachment = records.find((item) => item.id === id)
+      if (!attachment) throw new Error('附件不存在或不属于当前会话')
+      return this.materialize(sessionId, attachment)
+    })
+  }
+
+  preview(sessionId: string, id: string): AttachmentPreview {
+    const runtime = this.resolve(sessionId, [id])[0]
+    if (!runtime) throw new Error('附件不存在或不属于当前会话')
+
+    return {
+      attachment: {
+        id: runtime.id,
+        name: runtime.name,
+        mimeType: runtime.mimeType,
+        size: runtime.size,
+        kind: runtime.kind,
+        source: runtime.source,
+        createdAt: runtime.createdAt,
+      },
+      data: runtime.data,
+      text: runtime.text,
+      truncated: runtime.truncated ?? false,
+    }
+  }
+
+  generatedRoot(sessionId: string): string {
+    return this.createRoot(sessionId, 'generated')
+  }
+
+  uploadRoot(sessionId: string): string {
+    return this.createRoot(sessionId, 'uploads')
+  }
+
+  generatedTree(sessionId: string): FileNode[] {
+    return this.fileService.list(this.generatedRoot(sessionId))
+  }
+
+  readGenerated(sessionId: string, path: string): FilePreview {
+    return this.fileService.read(this.generatedRoot(sessionId), path)
+  }
+
+  remove(sessionId: string, id: string): void {
+    validateSessionId(sessionId)
+    if (typeof id !== 'string' || !id) throw new Error('附件 ID 无效')
+    const records = this.load(sessionId)
+    const attachment = records.find((item) => item.id === id)
+    if (!attachment) throw new Error('附件不存在或不属于当前会话')
+
+    const path = this.uploadPath(sessionId, attachment)
+    if (existsSync(path)) unlinkSync(path)
+    this.persist(sessionId, records.filter((item) => item.id !== id))
+  }
+
+  removeGenerated(sessionId: string, path: string): void {
+    validateSessionId(sessionId)
+    if (typeof path !== 'string' || !path) throw new Error('文件路径无效')
+    this.fileService.delete(this.generatedRoot(sessionId), path)
+  }
+
+  private sessionDir(sessionId: string): string {
+    validateSessionId(sessionId)
+    return join(this.sessionsDir, sessionId)
+  }
+
+  private metadataPath(sessionId: string): string {
+    return join(this.sessionDir(sessionId), 'attachments.json')
+  }
+
+  private createRoot(sessionId: string, directory: 'uploads' | 'generated'): string {
+    const root = join(this.sessionDir(sessionId), directory)
+    mkdirSync(root, { recursive: true })
+    return realpathSync(root)
+  }
+
+  private uploadPath(sessionId: string, attachment: AttachmentInfo): string {
+    const storedName = `${attachment.id}-${safeFileName(attachment.name)}`
+    return resolvePath(this.uploadRoot(sessionId), storedName)
+  }
+
+  private assertSize(size: number, kind: 'file' | 'image' | 'paste'): void {
+    if (kind === 'image' && size > MAX_IMAGE_BYTES) throw new Error('图片不能超过 10MB')
+    if (kind === 'paste' && size > MAX_PASTE_BYTES) throw new Error('粘贴文本不能超过 2MB')
+    if (kind === 'file' && size > MAX_FILE_BYTES) throw new Error('文件不能超过 20MB')
+  }
+
+  private materialize(sessionId: string, attachment: AttachmentInfo): RuntimeAttachment {
+    const path = this.uploadPath(sessionId, attachment)
+    const stat = lstatSync(path)
+    if (!stat.isFile()) throw new Error('附件落盘文件不是普通文件')
+    this.assertSize(
+      stat.size,
+      attachment.kind === 'image' ? 'image' : attachment.source === 'paste' ? 'paste' : 'file',
+    )
+
+    const data = readFileSync(path)
+    this.assertSize(
+      data.length,
+      attachment.kind === 'image' ? 'image' : attachment.source === 'paste' ? 'paste' : 'file',
+    )
+    const runtime: RuntimeAttachment = { ...attachment, path }
+
+    if (attachment.kind === 'image') return { ...runtime, data: data.toString('base64') }
+    if (!isTextAttachment(attachment, data)) return runtime
+
+    const truncated = data.length > MAX_INLINE_TEXT_BYTES
+    return {
+      ...runtime,
+      text: data.subarray(0, MAX_INLINE_TEXT_BYTES).toString('utf8'),
+      truncated,
+    }
+  }
+
+  private load(sessionId: string): AttachmentInfo[] {
+    const path = this.metadataPath(sessionId)
+    if (!existsSync(path)) return []
+
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
+      if (typeof parsed !== 'object' || parsed === null) return []
+      const items = (parsed as Partial<StoreShape>).items
+      if (!Array.isArray(items)) return []
+      return items.filter(isAttachmentInfo).map((item) => ({ ...item }))
+    } catch {
+      return []
+    }
+  }
+
+  private persist(sessionId: string, items: AttachmentInfo[]): void {
+    writeJsonFileAtomic(this.metadataPath(sessionId), { version: 1, items })
+  }
+}

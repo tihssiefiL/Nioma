@@ -7,6 +7,7 @@ import { RevertService } from '../services/revert-service'
 import { projectGrants, type ProjectSessionStore } from '../services/project-session-store'
 import type { ChannelService } from '../services/channel-service'
 import type { InteractionBroker } from '../services/interaction-broker'
+import type { AttachmentService } from '../services/attachment-service'
 
 function assertSessionId(sessionId: unknown): string {
   if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
@@ -19,6 +20,7 @@ export function registerSessionIpc(
   channelService: ChannelService,
   todos?: SessionTodoStore,
   interactions?: InteractionBroker,
+  attachments?: AttachmentService,
 ): void {
   const revertService = new RevertService(sessionLog)
 
@@ -60,6 +62,19 @@ export function registerSessionIpc(
     })
   })
 
+  ipcMain.handle(
+    SESSION_IPC.SET_CHANNEL,
+    (_event, sessionId: unknown, channelId: unknown): SessionInfo => {
+      const id = assertSessionId(sessionId)
+      if (typeof channelId !== 'string' || !channelId) throw new Error('模型渠道 ID 无效')
+      const channel = channelService.list().find((item) => item.id === channelId)
+      if (!channel) throw new Error('模型渠道不存在，请刷新后重试')
+      // The runtime snapshots its channel when a run starts. Persisting the
+      // selection here therefore changes the next run, never the active one.
+      return store.updateSession(id, { channelId: channel.id, modelId: channel.modelId })
+    },
+  )
+
   ipcMain.handle(SESSION_IPC.REMOVE, (_event, id: unknown): void => {
     if (typeof id !== 'string' || !id) throw new Error('会话 ID 无效')
     // Index only; the event log on disk is preserved. The legacy migration
@@ -82,10 +97,19 @@ export function registerSessionIpc(
       if (typeof turnId !== 'string' || !turnId) throw new Error('轮次 ID 无效')
       if (typeof path !== 'string' || !path) throw new Error('文件路径无效')
 
-      // Revert may only touch the project this session is bound to.
+      // Revert may touch the bound project or this agent session's generated
+      // directory, never uploads or arbitrary source paths.
       const session = store.getSession(sessionId)
-      const project = session ? store.getProject(session.projectId) : undefined
+      const project = session?.mode === 'agent' ? store.getProject(session.projectId) : undefined
       const grants = project ? projectGrants(project) : []
+      if (session?.mode === 'agent' && attachments) {
+        grants.push({
+          root: attachments.generatedRoot(sessionId),
+          mode: 'write',
+          source: 'session-attachment',
+          grantedAt: Date.now(),
+        })
+      }
 
       return revertService.revert(sessionId, turnId, path, grants)
     },

@@ -163,6 +163,29 @@ describe('ProjectSessionStore', () => {
     }
   })
 
+  it('persists a per-session channel and model binding', () => {
+    const store = createStore()
+    const session = store.createSession({
+      projectId: '',
+      title: '闲聊',
+      channelId: 'ch-old',
+      modelId: 'old-model',
+      mode: 'chat',
+    })
+
+    const updated = store.updateSession(session.id, {
+      channelId: 'ch-new',
+      modelId: 'new-model',
+    })
+    expect(updated).toMatchObject({ channelId: 'ch-new', modelId: 'new-model' })
+
+    const reopened = new ProjectSessionStore(join(tempDir as string, 'projects.json'))
+    expect(reopened.getSession(session.id)).toMatchObject({
+      channelId: 'ch-new',
+      modelId: 'new-model',
+    })
+  })
+
   it('latches the legacy migration persistently so default never resurrects', () => {
     const store = createStore()
     expect(store.isLegacyMigrated()).toBe(false)

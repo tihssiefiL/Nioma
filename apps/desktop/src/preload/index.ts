@@ -1,6 +1,7 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import {
   AGENT_IPC,
+  ATTACHMENT_IPC,
   CHANNEL_IPC,
   FILE_IPC,
   CLIPBOARD_IPC,
@@ -15,6 +16,8 @@ import type {
   ChannelInput,
   ChannelPublic,
   ChannelTestResult,
+  AttachmentInfo,
+  AttachmentPreview,
   FileNode,
   FilePreview,
   InteractionRequest,
@@ -49,8 +52,19 @@ const api = {
   runtimeState: (): Promise<{ status: string; pid: number }> => ipcRenderer.invoke(IPC.RUNTIME_STATE),
   shortcutState: (): Promise<ShortcutState> => ipcRenderer.invoke(IPC.SHORTCUT_STATE),
   agent: {
-    send: (input: string, sessionId: string, referencedPaths?: string[]): Promise<{ runId: string }> =>
-      ipcRenderer.invoke(AGENT_IPC.SEND, input, sessionId, referencedPaths ?? []),
+    send: (
+      input: string,
+      sessionId: string,
+      referencedPaths?: string[],
+      attachmentIds?: string[],
+    ): Promise<{ runId: string }> =>
+      ipcRenderer.invoke(
+        AGENT_IPC.SEND,
+        input,
+        sessionId,
+        referencedPaths ?? [],
+        attachmentIds ?? [],
+      ),
     stop: (): Promise<void> => ipcRenderer.invoke(AGENT_IPC.STOP),
     poll: (): Promise<RuntimeEvent[]> => ipcRenderer.invoke(AGENT_IPC.POLL),
     pending: (): Promise<InteractionRequest[]> => ipcRenderer.invoke(AGENT_IPC.PENDING),
@@ -63,6 +77,43 @@ const api = {
     tree: (projectId: string): Promise<FileNode[]> => ipcRenderer.invoke(FILE_IPC.TREE, projectId),
     read: (projectId: string, path: string): Promise<FilePreview> =>
       ipcRenderer.invoke(FILE_IPC.READ, projectId, path),
+    create: (projectId: string, path: string): Promise<FilePreview> =>
+      ipcRenderer.invoke(FILE_IPC.CREATE, projectId, path),
+    delete: (projectId: string, path: string): Promise<boolean> =>
+      ipcRenderer.invoke(FILE_IPC.DELETE, projectId, path),
+    import: (projectId: string): Promise<string[]> => ipcRenderer.invoke(FILE_IPC.IMPORT, projectId),
+    importDir: (projectId: string): Promise<string[]> =>
+      ipcRenderer.invoke(FILE_IPC.IMPORT_DIR, projectId),
+    importPaths: (projectId: string, paths: string[]): Promise<string[]> =>
+      ipcRenderer.invoke(FILE_IPC.IMPORT_PATHS, projectId, paths),
+    // Electron 32+ removed File.path; webUtils is the supported way to
+    // resolve a dropped/picked File to its on-disk path.
+    getPathForFile: (file: File): string => webUtils.getPathForFile(file),
+  },
+  attachments: {
+    pick: (sessionId: string): Promise<AttachmentInfo[]> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.PICK, sessionId),
+    createText: (sessionId: string, text: string): Promise<AttachmentInfo> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.CREATE_TEXT, sessionId, text),
+    createImage: (
+      sessionId: string,
+      data: string,
+      name?: string,
+      mimeType?: string,
+    ): Promise<AttachmentInfo> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.CREATE_IMAGE, sessionId, data, name, mimeType),
+    list: (sessionId: string): Promise<AttachmentInfo[]> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.LIST, sessionId),
+    preview: (sessionId: string, attachmentId: string): Promise<AttachmentPreview> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.PREVIEW, sessionId, attachmentId),
+    remove: (sessionId: string, attachmentId: string): Promise<void> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.REMOVE, sessionId, attachmentId),
+    generatedTree: (sessionId: string): Promise<FileNode[]> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.GENERATED_TREE, sessionId),
+    readGenerated: (sessionId: string, path: string): Promise<FilePreview> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.GENERATED_READ, sessionId, path),
+    removeGenerated: (sessionId: string, path: string): Promise<void> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.REMOVE_GENERATED, sessionId, path),
   },
   session: {
     list: (): Promise<SessionInfo[]> => ipcRenderer.invoke(SESSION_IPC.LIST),
@@ -71,6 +122,8 @@ const api = {
     remove: (id: string): Promise<void> => ipcRenderer.invoke(SESSION_IPC.REMOVE, id),
     history: (sessionId: string): Promise<TurnRecord[]> =>
       ipcRenderer.invoke(SESSION_IPC.HISTORY, sessionId),
+    setChannel: (sessionId: string, channelId: string): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.SET_CHANNEL, sessionId, channelId),
     revert: (sessionId: string, turnId: string, path: string): Promise<RevertResult> =>
       ipcRenderer.invoke(SESSION_IPC.REVERT, sessionId, turnId, path),
     todos: {

@@ -1,0 +1,319 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, isAbsolute, join, relative, sep } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { ATTACHMENT_IPC } from '@nioma/protocol'
+import { AttachmentService } from './attachment-service'
+
+let tempDir: string | null = null
+
+function fixture(): { service: AttachmentService; sessionsDir: string; sourcesDir: string } {
+  tempDir = mkdtempSync(join(tmpdir(), 'nioma-attachments-'))
+  const sessionsDir = join(tempDir, 'sessions')
+  const sourcesDir = join(tempDir, 'sources')
+  mkdirSync(sourcesDir, { recursive: true })
+  return { service: new AttachmentService(sessionsDir), sessionsDir, sourcesDir }
+}
+
+function sourceFile(name: string, data: string | Buffer): string {
+  const path = join(tempDir as string, 'sources', name)
+  writeFileSync(path, data)
+  return path
+}
+
+afterEach(() => {
+  if (tempDir) rmSync(tempDir, { recursive: true, force: true })
+  tempDir = null
+})
+
+describe('AttachmentService', () => {
+  it('defines the attachment IPC channels', () => {
+    expect(ATTACHMENT_IPC).toEqual({
+      PICK: 'attachments:pick',
+      CREATE_TEXT: 'attachments:createText',
+      CREATE_IMAGE: 'attachments:createImage',
+      LIST: 'attachments:list',
+      PREVIEW: 'attachments:preview',
+      REMOVE: 'attachments:remove',
+      GENERATED_TREE: 'attachments:generatedTree',
+      GENERATED_READ: 'attachments:generatedRead',
+      REMOVE_GENERATED: 'attachments:removeGenerated',
+    })
+  })
+
+  it('imports text and images, persists metadata, and resolves controlled content', () => {
+    const { service } = fixture()
+    const textData = '# 附件标题\n\n正文\n'
+    const imageData = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const imported = service.importPaths('s1', [
+      sourceFile('note.md', textData),
+      sourceFile('pixel.png', imageData),
+    ])
+    const text = imported[0]!
+    const image = imported[1]!
+
+    expect(text).toMatchObject({
+      name: 'note.md',
+      mimeType: 'text/markdown',
+      size: Buffer.byteLength(textData),
+      kind: 'file',
+      source: 'upload',
+    })
+    expect(image).toMatchObject({
+      name: 'pixel.png',
+      mimeType: 'image/png',
+      size: imageData.length,
+      kind: 'image',
+      source: 'upload',
+    })
+    expect(service.list('s1')).toEqual(imported)
+
+    const resolved = service.resolve('s1', [text.id, image.id, text.id])
+    expect(resolved).toHaveLength(2)
+    const runtimeText = resolved[0]!
+    const runtimeImage = resolved[1]!
+    expect(runtimeText.text).toBe(textData)
+    expect(runtimeText.truncated).toBe(false)
+    expect(runtimeImage.data).toBe(imageData.toString('base64'))
+
+    const uploadRoot = service.uploadRoot('s1')
+    expect(isAbsolute(runtimeText.path)).toBe(true)
+    expect(runtimeText.path.startsWith(`${uploadRoot}${sep}`)).toBe(true)
+    expect(basename(runtimeText.path)).toBe(`${text.id}-note.md`)
+    expect(service.preview('s1', image.id)).toMatchObject({
+      attachment: image,
+      data: imageData.toString('base64'),
+      truncated: false,
+    })
+  })
+
+  it('recognizes jpeg, webp and gif images without decoding them', () => {
+    const { service } = fixture()
+    const imported = service.importPaths('s1', [
+      sourceFile('tiny.jpg', Buffer.from([0xff, 0xd8, 0xff, 0xd9])),
+      sourceFile('tiny.webp', Buffer.from('RIFF\x04\x00\x00\x00WEBP', 'binary')),
+      sourceFile('tiny.gif', Buffer.from('GIF89a', 'ascii')),
+    ])
+
+    expect(imported.map((item) => item.mimeType)).toEqual(['image/jpeg', 'image/webp', 'image/gif'])
+    expect(imported.every((item) => item.kind === 'image')).toBe(true)
+  })
+
+  it('creates markdown and long plain-text paste attachments with 64KB truncation', () => {
+    const { service } = fixture()
+    const longText = 'x'.repeat(64 * 1024 + 128)
+    const pasted = service.createText('s1', longText)
+    const markdown = service.createText('s1', '# 标题\n\n**重点**\n')
+
+    expect(pasted).toMatchObject({
+      name: 'pasted-text.txt',
+      mimeType: 'text/plain',
+      size: Buffer.byteLength(longText),
+      kind: 'file',
+      source: 'paste',
+    })
+    expect(markdown).toMatchObject({ name: 'pasted-text.md', mimeType: 'text/markdown' })
+
+    const runtime = service.resolve('s1', [pasted.id])[0]!
+    expect(runtime.truncated).toBe(true)
+    expect(runtime.text).toHaveLength(64 * 1024)
+    expect(runtime.text).toBe(longText.slice(0, 64 * 1024))
+
+    const preview = service.preview('s1', pasted.id)
+    expect(preview.truncated).toBe(true)
+    expect(preview.text).toHaveLength(64 * 1024)
+    expect(service.resolve('s1', [markdown.id])[0]?.text).toBe('# 标题\n\n**重点**\n')
+  })
+
+  it('creates pasted images from validated base64 and preserves their actual MIME type', () => {
+    const { service } = fixture()
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+    const image = service.createImage('s1', png.toString('base64'), 'clipboard.png', 'image/png')
+
+    expect(image).toMatchObject({
+      name: 'clipboard.png',
+      mimeType: 'image/png',
+      size: png.length,
+      kind: 'image',
+      source: 'paste',
+    })
+    expect(service.resolve('s1', [image.id])[0]).toMatchObject({
+      id: image.id,
+      data: png.toString('base64'),
+    })
+    expect(service.preview('s1', image.id).data).toBe(png.toString('base64'))
+  })
+
+  it('rejects malformed, non-image, oversized and MIME-mismatched pasted images', () => {
+    const { service } = fixture()
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+    expect(() => service.createImage('s1', '')).toThrow('图片数据不能为空')
+    expect(() => service.createImage('s1', 'not base64!')).toThrow('base64')
+    expect(() => service.createImage('s1', Buffer.from('plain text').toString('base64'))).toThrow(
+      '仅支持 PNG',
+    )
+    expect(() => service.createImage('s1', png.toString('base64'), 'x.png', 'image/jpeg')).toThrow(
+      'MIME 类型不一致',
+    )
+
+    const oversized = Buffer.alloc(10 * 1024 * 1024 + 1)
+    png.copy(oversized)
+    expect(() => service.createImage('s1', oversized.toString('base64'))).toThrow('10MB')
+    expect(service.list('s1')).toEqual([])
+  })
+
+  it('resolves pasted images larger than the 2MB text-paste limit', () => {
+    const { service } = fixture()
+    const data = Buffer.alloc(2 * 1024 * 1024 + 1, 7)
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(data)
+    const image = service.createImage('s1', data.toString('base64'), 'large-paste.png')
+
+    const resolved = service.resolve('s1', [image.id])[0]!
+    expect(resolved.size).toBe(data.length)
+    expect(resolved.data).toBe(data.toString('base64'))
+  })
+
+  it('rejects empty and oversized pasted text', () => {
+    const { service } = fixture()
+    expect(() => service.createText('s1', '   \n')).toThrow('粘贴文本不能为空')
+    expect(() => service.createText('s1', 'x'.repeat(2 * 1024 * 1024 + 1))).toThrow('2MB')
+    expect(service.list('s1')).toEqual([])
+  })
+
+  it('rejects ids owned by another session', () => {
+    const { service } = fixture()
+    const owned = service.createText('s1', 'session one only')
+
+    expect(service.list('s2')).toEqual([])
+    expect(() => service.resolve('s2', [owned.id])).toThrow('不属于当前会话')
+    expect(() => service.preview('s2', owned.id)).toThrow('不属于当前会话')
+    expect(service.resolve('s1', [owned.id])[0]?.text).toBe('session one only')
+  })
+
+  it('rejects path traversal and invalid session ids in every public entry point', () => {
+    const { service } = fixture()
+    const invalidIds = ['../escape', '..\\escape', 'a/b', 'a\\b', '', '.', '..', '/absolute']
+
+    for (const sessionId of invalidIds) {
+      expect(() => service.importPaths(sessionId, [])).toThrow('无效的会话 ID')
+      expect(() => service.createText(sessionId, 'x')).toThrow('无效的会话 ID')
+      expect(() => service.createImage(sessionId, 'eA==')).toThrow('无效的会话 ID')
+      expect(() => service.list(sessionId)).toThrow('无效的会话 ID')
+      expect(() => service.resolve(sessionId, ['id'])).toThrow('无效的会话 ID')
+      expect(() => service.preview(sessionId, 'id')).toThrow('无效的会话 ID')
+      expect(() => service.generatedRoot(sessionId)).toThrow('无效的会话 ID')
+      expect(() => service.uploadRoot(sessionId)).toThrow('无效的会话 ID')
+      expect(() => service.generatedTree(sessionId)).toThrow('无效的会话 ID')
+      expect(() => service.readGenerated(sessionId, 'file.txt')).toThrow('无效的会话 ID')
+    }
+  })
+
+  it('enforces source count, file size, image size and regular-file checks', () => {
+    const { service } = fixture()
+    const tooMany = Array.from({ length: 9 }, (_, index) => sourceFile(`many-${index}.txt`, 'x'))
+    expect(() => service.importPaths('s1', tooMany)).toThrow('最多导入 8 个')
+    expect(service.list('s1')).toEqual([])
+
+    const largeFile = sourceFile('large.bin', 'x')
+    truncateSync(largeFile, 20 * 1024 * 1024 + 1)
+    expect(() => service.importPaths('s1', [largeFile])).toThrow('20MB')
+
+    const largeImage = sourceFile('large.png', 'x')
+    truncateSync(largeImage, 10 * 1024 * 1024 + 1)
+    expect(() => service.importPaths('s1', [largeImage])).toThrow('10MB')
+
+    const directory = join(tempDir as string, 'sources', 'directory')
+    mkdirSync(directory)
+    expect(() => service.importPaths('s1', [directory])).toThrow('普通文件')
+    expect(() => service.importPaths('s1', [join(directory, 'missing.txt')])).toThrow()
+  })
+
+  it('limits each resolve call to eight unique ids', () => {
+    const { service } = fixture()
+    const items = Array.from({ length: 9 }, (_, index) => service.createText('s1', `text ${index}`))
+    const ids = items.map((item) => item.id)
+
+    expect(() => service.resolve('s1', ids)).toThrow('最多解析 8 个')
+    expect(service.resolve('s1', [ids[0]!, ids[0]!])).toHaveLength(1)
+  })
+
+  it('never overwrites same-named imports', () => {
+    const { service, sourcesDir } = fixture()
+    mkdirSync(join(sourcesDir, 'a'))
+    mkdirSync(join(sourcesDir, 'b'))
+    const firstPath = join(sourcesDir, 'a', 'same.txt')
+    const secondPath = join(sourcesDir, 'b', 'same.txt')
+    writeFileSync(firstPath, 'first')
+    writeFileSync(secondPath, 'second')
+
+    const first = service.importPaths('s1', [firstPath])[0]!
+    const second = service.importPaths('s1', [secondPath])[0]!
+    const firstRuntime = service.resolve('s1', [first.id])[0]!
+    const secondRuntime = service.resolve('s1', [second.id])[0]!
+
+    expect(first.name).toBe('same.txt')
+    expect(second.name).toBe('same.txt')
+    expect(firstRuntime.path).not.toBe(secondRuntime.path)
+    expect(firstRuntime.text).toBe('first')
+    expect(secondRuntime.text).toBe('second')
+    expect(readFileSync(firstPath, 'utf8')).toBe('first')
+    expect(readFileSync(secondPath, 'utf8')).toBe('second')
+  })
+
+  it('returns only a path for non-text binary files', () => {
+    const { service } = fixture()
+    const binary = service.importPaths('s1', [sourceFile('payload.bin', Buffer.from([0, 1, 2, 3]))])[0]!
+    const runtime = service.resolve('s1', [binary.id])[0]!
+
+    expect(binary).toMatchObject({ kind: 'file', mimeType: 'application/octet-stream' })
+    expect(runtime.path).toBeTruthy()
+    expect(runtime.text).toBeUndefined()
+    expect(runtime.data).toBeUndefined()
+    expect(service.preview('s1', binary.id).truncated).toBe(false)
+  })
+
+  it('ignores corrupt metadata records while retaining valid attachments', () => {
+    const { service, sessionsDir } = fixture()
+    const valid = service.createText('s1', 'valid')
+    const metadataPath = join(sessionsDir, 's1', 'attachments.json')
+    const stored = JSON.parse(readFileSync(metadataPath, 'utf8')) as { items: unknown[] }
+    stored.items.push(null, { ...valid, id: '../escape' }, { ...valid, size: 'bad' })
+    writeFileSync(metadataPath, JSON.stringify(stored))
+
+    expect(service.list('s1')).toEqual([valid])
+    writeFileSync(metadataPath, '{broken')
+    expect(service.list('s1')).toEqual([])
+  })
+
+  it('isolates generated trees and reads by session and generated root', () => {
+    const { service } = fixture()
+    const generatedOne = service.generatedRoot('s1')
+    const generatedTwo = service.generatedRoot('s2')
+    writeFileSync(join(generatedOne, 'answer.txt'), 'from s1')
+    writeFileSync(join(generatedTwo, 'other.txt'), 'from s2')
+    const upload = service.createText('s1', 'upload only')
+    const uploadPath = service.resolve('s1', [upload.id])[0]!.path
+
+    expect(generatedOne).toBe(realpathSync(generatedOne))
+    expect(generatedTwo).not.toBe(generatedOne)
+    expect(JSON.stringify(service.generatedTree('s1'))).toContain('answer.txt')
+    expect(JSON.stringify(service.generatedTree('s1'))).not.toContain('other.txt')
+    expect(service.readGenerated('s1', 'answer.txt')).toMatchObject({
+      path: 'answer.txt',
+      content: 'from s1',
+      binary: false,
+    })
+    expect(service.readGenerated('s2', 'other.txt').content).toBe('from s2')
+    expect(() => service.readGenerated('s1', relative(generatedOne, uploadPath))).toThrow()
+    expect(() => service.readGenerated('s1', '../../s2/generated/other.txt')).toThrow()
+  })
+})

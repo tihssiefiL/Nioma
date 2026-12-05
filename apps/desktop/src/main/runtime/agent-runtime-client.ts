@@ -14,6 +14,7 @@ import {
   type HostRequest,
   type RuntimeEvent,
   type RuntimeMethod,
+  type RuntimeAttachment,
   type RuntimePayloadMap,
   type RuntimeResponse,
   type SessionMode,
@@ -72,6 +73,7 @@ export class AgentRuntimeClient {
     input: string
     channel: AgentChannel
     grants: AgentGrant[]
+    attachments?: RuntimeAttachment[]
     context?: AgentContext
     mode?: SessionMode
   }): Promise<{ runId: string }> {

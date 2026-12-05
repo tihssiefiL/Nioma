@@ -160,7 +160,10 @@ export class ProjectSessionStore {
     this.flush()
   }
 
-  updateSession(id: string, patch: Partial<Pick<SessionRecord, 'title' | 'status'>>): SessionRecord {
+  updateSession(
+    id: string,
+    patch: Partial<Pick<SessionRecord, 'title' | 'status' | 'channelId' | 'modelId'>>,
+  ): SessionRecord {
     const session = this.getSession(id)
     if (!session) throw new Error('会话不存在')
 
