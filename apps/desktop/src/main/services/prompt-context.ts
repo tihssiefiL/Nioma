@@ -53,14 +53,17 @@ function renderAttachment(attachment: RuntimeAttachment, mode: SessionMode): str
 }
 
 /**
- * Assemble the structured context block injected ahead of the user's task.
- * Pure: no filesystem or Pi dependency, so it is fully unit-testable.
+ * Static framing for one session: identity, capability, safety, project
+ * instructions, memory, skill catalog and project reference files.
+ *
+ * It goes into the system prompt (not the user message) because a Nioma
+ * session now keeps its transcript: repeating this block on every user turn
+ * would push a copy of the same preamble into history each time and burn the
+ * context window the composer meter reports.
  */
-export function buildContextBlock(
+export function buildSystemPreamble(
   context: AgentContext | undefined,
   mode: SessionMode = 'agent',
-  attachments: RuntimeAttachment[] = [],
-  generatedRoot?: string,
 ): string {
   const sections: string[] = [IDENTITY, CAPABILITY[mode]]
   if (mode === 'agent') sections.push(SAFETY_RULES)
@@ -76,6 +79,41 @@ export function buildContextBlock(
     sections.push(`<memory>\n以下是关于用户与项目的长期记忆，请据此个性化回应：\n${lines.join('\n')}\n</memory>`)
   }
 
+  const todos = context?.todos ?? []
+  if (todos.length > 0) {
+    const open = todos.filter((item) => !item.done)
+    const done = todos.filter((item) => item.done)
+    const lines = [
+      `未完成 ${open.length} 条 / 共 ${todos.length} 条：`,
+      ...open.map((item) => `- [ ] ${item.text}`),
+      ...(done.length > 0
+        ? ['', `已完成 ${done.length} 条：`, ...done.map((item) => `- [x] ${item.text}`)]
+        : []),
+    ]
+    sections.push(
+      `<todos>\n以下是你所绑定的当前项目待办（与用户在侧栏「待办」里看到的同一份）：\n${lines.join('\n')}\n</todos>`,
+    )
+  }
+
+  const tasks = context?.tasks ?? []
+  if (tasks.length > 0) {
+    const completed = tasks.filter((item) => item.status === 'completed').length
+    const current = tasks.find((item) => item.status === 'in_progress')
+    const lines = [
+      `进度 ${completed}/${tasks.length}${current ? `，正在做：${current.text}` : ''}`,
+      ...tasks.map((item) => {
+        const marker =
+          item.status === 'completed' ? '[x]' : item.status === 'in_progress' ? '[>]' : '[ ]'
+        const reason = item.blockReason ? `（受阻：${item.blockReason}）` : ''
+        const manual = item.editedBy === 'user' ? '（用户手动标记）' : ''
+        return `${marker} ${item.order + 1}. ${item.text}${reason}${manual}`
+      }),
+    ]
+    sections.push(
+      `<session-tasks>\n以下是当前对话已经声明的步骤计划（用户在输入框上方看到的同一份），状态以工具为准：\n${lines.join('\n')}\n</session-tasks>`,
+    )
+  }
+
   const skills = context?.skills ?? []
   // Chat mode registers no tools, so the skill catalog (which invites the
   // model to invoke a "skill" tool) must stay out of its prompt too.
@@ -86,6 +124,27 @@ export function buildContextBlock(
     )
   }
 
+  if (mode === 'agent') {
+    sections.push(
+      '<state-tools>\n以下是本会话可直接读写的长期状态，工具返回的结果才是准确来源：\n' +
+        '- memory_list / memory_add / memory_update / memory_delete —— 长期记忆（跨会话的偏好、身份、项目事实）\n' +
+        '- todo_list / todo_add / todo_toggle / todo_delete —— 当前项目的待办清单\n' +
+        '- task_plan / task_set_status / task_list / task_clear —— 当前对话的步骤计划（进行中步骤显示在输入框上方）\n' +
+        '规则：\n' +
+        '1. 用户问「你记得什么」「我的偏好」「有什么待办」「还剩什么没做」时，必须先调用对应的 list 工具再回答，不要凭上下文、目录或文件猜测。\n' +
+        '2. 用户说「记住…」「以后都…」时用 memory_add；说「记个待办」「提醒我后面做…」时用 todo_add。\n' +
+        '3. 待办和记忆只通过上述工具写入，不要把它们写进项目目录的 md 文件冒充；这些文件用户看不到。\n' +
+        '4. 用户纠正了旧结论时用 memory_update 改写原条目，不要新增冲突条目；确实不再成立才 memory_delete。\n' +
+        '5. 需求包含 3 个及以上可独立验证的步骤时，先用 task_plan 列出步骤再动手；单步需求不要建计划。\n' +
+        '6. 开始执行某一步之前把它置为 in_progress（同一时刻只能有一项进行中）；该步产物落地且验证通过后立即置为 completed，不要批量补记。\n' +
+        '7. 无法继续（缺权限、缺依赖、被外部阻塞）时置为 blocked 并写 blockReason，不要假装完成；一轮结束时仍进行中的步骤保持原状。\n' +
+        '8. 项目待办与会话步骤计划不要互相搬运；只有用户明确说「记个待办」才写 todo_add。\n' +
+        '9. 注入的步骤里带「（用户手动标记）」的，表示用户亲自改过这一步：不要改回去，也不要重做已标完成的步骤；' +
+        '如果你认为状态不对，先用一句话说明理由并询问用户，得到确认再改。\n' +
+        '</state-tools>',
+    )
+  }
+
   const projectFiles = context?.projectFiles ?? []
   if (projectFiles.length > 0) {
     const lines = projectFiles.map(renderContextFile)
@@ -93,6 +152,22 @@ export function buildContextBlock(
       `<project-reference-files>\n以下是本项目常驻参考文件，每轮对话均可见：\n\n${lines.join('\n\n')}\n</project-reference-files>`,
     )
   }
+
+  return sections.join('\n\n')
+}
+
+/**
+ * Per-turn context that is only true for this message: @-referenced files,
+ * explicit session attachments and the controlled output directory. This is
+ * the part that legitimately belongs in the user's own turn.
+ */
+export function buildTurnContext(
+  context: AgentContext | undefined,
+  mode: SessionMode = 'agent',
+  attachments: RuntimeAttachment[] = [],
+  generatedRoot?: string,
+): string {
+  const sections: string[] = []
 
   const sessionFiles = context?.sessionFiles ?? []
   if (sessionFiles.length > 0) {
@@ -110,6 +185,18 @@ export function buildContextBlock(
     )
   }
 
+  if (mode === 'agent' && (context?.referencePaths?.length ?? 0) > 0) {
+    const lines = (context?.referencePaths ?? []).map((ref) =>
+      ref.kind === 'dir'
+        ? `- 目录 ${ref.path}/（可列目录、可读其中文件，不可写入）`
+        : `- 文件 ${ref.path}（不可写入）`,
+    )
+    sections.push(
+      `<reference-paths>\n以下是用户为本会话显式引用的外部路径，已授权只读访问。` +
+        `需要时用绝对路径直接读取或检索，不要先复制进项目目录，也不要尝试写入：\n\n${lines.join('\n')}\n</reference-paths>`,
+    )
+  }
+
   if (mode === 'agent' && generatedRoot) {
     sections.push(
       `<generated-files>\n本轮需要新生成文件时，写入以下受控目录；不要写入上传附件目录：\n${generatedRoot}\n</generated-files>`,
@@ -119,13 +206,35 @@ export function buildContextBlock(
   return sections.join('\n\n')
 }
 
-/** Prepend the context block to the raw user input for the model prompt. */
-export function buildPrompt(
+/**
+ * Full context block: preamble + this turn's dynamic context. Kept as one
+ * entry point for prompt inspection and tests; the runtime splits the two
+ * halves between the system prompt and the user turn.
+ */
+export function buildContextBlock(
+  context: AgentContext | undefined,
+  mode: SessionMode = 'agent',
+  attachments: RuntimeAttachment[] = [],
+  generatedRoot?: string,
+): string {
+  return [buildSystemPreamble(context, mode), buildTurnContext(context, mode, attachments, generatedRoot)]
+    .filter((section) => section.length > 0)
+    .join('\n\n')
+}
+
+/**
+ * The user turn actually sent to the model: only this turn's dynamic context
+ * plus the raw task. The static framing lives in the system prompt.
+ */
+export function buildTurnPrompt(
   context: AgentContext | undefined,
   userInput: string,
   mode: SessionMode = 'agent',
   attachments: RuntimeAttachment[] = [],
   generatedRoot?: string,
 ): string {
-  return `${buildContextBlock(context, mode, attachments, generatedRoot)}\n\n---\n\n用户任务：\n${userInput}`
+  const turn = buildTurnContext(context, mode, attachments, generatedRoot)
+  return turn
+    ? `${turn}\n\n---\n\n用户任务：\n${userInput}`
+    : `用户任务：\n${userInput}`
 }

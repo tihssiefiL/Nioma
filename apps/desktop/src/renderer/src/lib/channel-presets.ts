@@ -1,50 +1,73 @@
-import type { ProviderType } from '@nioma/protocol'
+import {
+  CHANNEL_VENDORS,
+  PROVIDER_TYPES,
+  type ProviderType,
+} from '@nioma/protocol'
 
-export const PRESETS: Record<ProviderType, { label: string; baseUrl: string; modelId: string }> = {
-  deepseek: {
-    label: 'DeepSeek',
-    baseUrl: 'https://api.deepseek.com/v1',
-    modelId: 'deepseek-chat',
-  },
-  openai: {
-    label: 'OpenAI',
-    baseUrl: 'https://api.openai.com/v1',
-    modelId: 'gpt-4.1',
-  },
-  anthropic: {
-    label: 'Anthropic',
-    baseUrl: 'https://api.anthropic.com',
-    modelId: 'claude-sonnet-4-5',
-  },
-  custom: {
-    label: '自定义',
-    baseUrl: '',
-    modelId: '',
-  },
+/**
+ * Picker groups: the vendors Nioma ships a usable endpoint for first, then the
+ * two compatibility modes for everything else. Order inside each group follows
+ * the protocol table, so adding a vendor there is enough to surface it here.
+ */
+export interface ProviderOption {
+  value: ProviderType
+  label: string
+  hint?: string
 }
 
-export const PROVIDER_OPTIONS: Array<{ value: ProviderType; label: string }> = [
-  { value: 'deepseek', label: 'DeepSeek' },
-  { value: 'openai', label: 'OpenAI' },
-  { value: 'anthropic', label: 'Anthropic' },
-  { value: 'custom', label: '自定义（OpenAI 兼容）' },
+export const PROVIDER_GROUPS: Array<{ label: string; options: ProviderOption[] }> = [
+  {
+    label: '内置供应商',
+    options: PROVIDER_TYPES.filter((value) => CHANNEL_VENDORS[value].kind === 'builtin').map(
+      (value) => ({
+        value,
+        label: CHANNEL_VENDORS[value].label,
+        ...(CHANNEL_VENDORS[value].hint ? { hint: CHANNEL_VENDORS[value].hint } : {}),
+      }),
+    ),
+  },
+  {
+    label: '兼容端点',
+    options: PROVIDER_TYPES.filter((value) => CHANNEL_VENDORS[value].kind === 'compatible').map(
+      (value) => ({
+        value,
+        label: CHANNEL_VENDORS[value].label,
+        ...(CHANNEL_VENDORS[value].hint ? { hint: CHANNEL_VENDORS[value].hint } : {}),
+      }),
+    ),
+  },
 ]
+
+export const DEFAULT_PROVIDER: ProviderType = 'deepseek'
 
 export interface ChannelFormState {
   id?: string
   provider: ProviderType
   label: string
   baseUrl: string
-  modelId: string
+  /** Models exposed by this channel; the first one is the default. */
+  models: string[]
   apiKey: string
 }
 
-export function createEmptyForm(): ChannelFormState {
+/** Prefill data for one vendor, straight from the shared protocol table. */
+export function presetOf(provider: ProviderType): { label: string; baseUrl: string; modelId: string; hint?: string } {
+  const vendor = CHANNEL_VENDORS[provider]
   return {
-    provider: 'deepseek',
-    label: PRESETS.deepseek.label,
-    baseUrl: PRESETS.deepseek.baseUrl,
-    modelId: PRESETS.deepseek.modelId,
+    label: vendor.label,
+    baseUrl: vendor.baseUrl,
+    modelId: vendor.modelId,
+    ...(vendor.hint ? { hint: vendor.hint } : {}),
+  }
+}
+
+export function createEmptyForm(): ChannelFormState {
+  const preset = presetOf(DEFAULT_PROVIDER)
+  return {
+    provider: DEFAULT_PROVIDER,
+    label: preset.label,
+    baseUrl: preset.baseUrl,
+    models: preset.modelId ? [preset.modelId] : [],
     apiKey: '',
   }
 }

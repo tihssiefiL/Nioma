@@ -40,12 +40,18 @@ describe('AttachmentService', () => {
       PICK: 'attachments:pick',
       CREATE_TEXT: 'attachments:createText',
       CREATE_IMAGE: 'attachments:createImage',
+      CREATE_FILE: 'attachments:createFile',
       LIST: 'attachments:list',
       PREVIEW: 'attachments:preview',
       REMOVE: 'attachments:remove',
       GENERATED_TREE: 'attachments:generatedTree',
       GENERATED_READ: 'attachments:generatedRead',
       REMOVE_GENERATED: 'attachments:removeGenerated',
+      IMPORT_PROJECT_FILE: 'attachments:importProjectFile',
+      OPEN: 'attachments:open',
+      OPEN_GENERATED: 'attachments:openGenerated',
+      OPEN_IN_FILE_MANAGER: 'attachments:openInFileManager',
+      OPEN_GENERATED_IN_FILE_MANAGER: 'attachments:openGeneratedInFileManager',
     })
   })
 
@@ -182,11 +188,66 @@ describe('AttachmentService', () => {
     expect(resolved.data).toBe(data.toString('base64'))
   })
 
-  it('rejects empty and oversized pasted text', () => {
-    const { service } = fixture()
+  it('rejects empty and oversized pasted text', () => {    const { service } = fixture()
     expect(() => service.createText('s1', '   \n')).toThrow('粘贴文本不能为空')
     expect(() => service.createText('s1', 'x'.repeat(2 * 1024 * 1024 + 1))).toThrow('2MB')
     expect(service.list('s1')).toEqual([])
+  })
+
+  it('persists dropped files from renderer bytes and keeps text readable', () => {
+    const { service } = fixture()
+    const text = '# 拖入的文件\n\n正文\n'
+    const dropped = service.createFile(
+      's1',
+      Buffer.from(text).toString('base64'),
+      '../拖入.md',
+      'text/markdown',
+    )
+
+    expect(dropped).toMatchObject({
+      name: '拖入.md',
+      mimeType: 'text/markdown',
+      size: Buffer.byteLength(text),
+      kind: 'file',
+      source: 'upload',
+    })
+    expect(service.resolve('s1', [dropped.id])[0]?.text).toBe(text)
+  })
+
+  it('detects an image dropped as bytes and rejects mime or size mismatches', () => {
+    const { service } = fixture()
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9])
+    const image = service.createFile('s1', png.toString('base64'), 'drop.png', 'image/png')
+
+    expect(image).toMatchObject({ name: 'drop.png', mimeType: 'image/png', kind: 'image' })
+    expect(service.preview('s1', image.id).data).toBe(png.toString('base64'))
+
+    expect(() => service.createFile('s1', png.toString('base64'), 'x.png', 'image/jpeg')).toThrow(
+      'MIME 类型不一致',
+    )
+    expect(() =>
+      service.createFile('s1', Buffer.from('plain text').toString('base64'), 'fake.png', 'image/png'),
+    ).toThrow('不是有效图片')
+    expect(() => service.createFile('s1', '', 'empty.txt')).toThrow('附件数据不能为空')
+    expect(() => service.createFile('s1', 'not base64!', 'x.txt')).toThrow('base64')
+
+    const oversized = Buffer.alloc(10 * 1024 * 1024 + 1)
+    png.copy(oversized)
+    expect(() => service.createFile('s1', oversized.toString('base64'), 'big.png')).toThrow('10MB')
+    expect(service.list('s1')).toHaveLength(1)
+  })
+
+  it('falls back to the extension when a dropped file declares no mime type', () => {
+    const { service } = fixture()
+    const json = service.createFile('s1', Buffer.from('{"a":1}').toString('base64'), 'data.json')
+    const binary = service.createFile(
+      's1',
+      Buffer.from([0x00, 0x01, 0x02]).toString('base64'),
+      'blob.bin',
+    )
+
+    expect(json).toMatchObject({ name: 'data.json', mimeType: 'application/json', kind: 'file' })
+    expect(binary.mimeType).toBe('application/octet-stream')
   })
 
   it('rejects ids owned by another session', () => {
@@ -207,6 +268,7 @@ describe('AttachmentService', () => {
       expect(() => service.importPaths(sessionId, [])).toThrow('无效的会话 ID')
       expect(() => service.createText(sessionId, 'x')).toThrow('无效的会话 ID')
       expect(() => service.createImage(sessionId, 'eA==')).toThrow('无效的会话 ID')
+      expect(() => service.createFile(sessionId, 'eA==')).toThrow('无效的会话 ID')
       expect(() => service.list(sessionId)).toThrow('无效的会话 ID')
       expect(() => service.resolve(sessionId, ['id'])).toThrow('无效的会话 ID')
       expect(() => service.preview(sessionId, 'id')).toThrow('无效的会话 ID')

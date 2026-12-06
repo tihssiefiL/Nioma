@@ -7,7 +7,7 @@ const PATH_OUTSIDE_GRANT = 'PATH_OUTSIDE_GRANT'
 export interface WorkspaceGrant {
   root: string
   mode: 'read' | 'write'
-  source: 'project' | 'session-attachment' | 'user-picked' | 'system'
+  source: 'project' | 'session-attachment' | 'session-reference' | 'user-picked' | 'system'
   grantedAt: number
 }
 

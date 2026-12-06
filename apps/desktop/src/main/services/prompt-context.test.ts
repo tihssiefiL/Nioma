@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { RuntimeAttachment } from '@nioma/protocol'
-import { buildContextBlock, buildPrompt } from './prompt-context'
+import { buildContextBlock, buildSystemPreamble, buildTurnContext, buildTurnPrompt } from './prompt-context'
 
 describe('buildContextBlock', () => {
   it('always includes the Nioma identity', () => {
@@ -84,6 +84,34 @@ describe('buildContextBlock', () => {
     expect(block).not.toContain('<project-instructions>')
     expect(block).not.toContain('<memory>')
     expect(block).not.toContain('<available-skills>')
+    expect(block).not.toContain('<todos>')
+  })
+
+  it('injects the project checklist with open items first', () => {
+    const block = buildContextBlock({
+      todos: [
+        { id: 't1', text: '先跑测试', done: false, createdAt: 1, updatedAt: 1 },
+        { id: 't2', text: '再写文档', done: true, createdAt: 2, updatedAt: 2 },
+      ],
+    })
+
+    expect(block).toContain('<todos>')
+    expect(block).toContain('未完成 1 条 / 共 2 条：')
+    expect(block).toContain('- [ ] 先跑测试')
+    expect(block).toContain('- [x] 再写文档')
+  })
+
+  it('tells agent mode to treat memory and todo tools as the source of truth', () => {
+    const block = buildSystemPreamble(undefined, 'agent')
+    expect(block).toContain('<state-tools>')
+    expect(block).toContain('memory_list')
+    expect(block).toContain('todo_list')
+    expect(block).toContain('必须先调用对应的 list 工具再回答')
+    expect(block).toContain('不要把它们写进项目目录的 md 文件冒充')
+  })
+
+  it('never injects state-tool rules in chat mode (no tools registered)', () => {
+    expect(buildSystemPreamble(undefined, 'chat')).not.toContain('<state-tools>')
   })
 
   it('injects process-ownership safety rules in agent mode', () => {
@@ -102,17 +130,28 @@ describe('buildContextBlock', () => {
   })
 })
 
-describe('buildPrompt', () => {
-  it('prepends context and keeps the raw user task at the end', () => {
-    const prompt = buildPrompt(undefined, '读 README 找版本号')
-    expect(prompt).toContain('你是 Nioma')
-    expect(prompt.endsWith('用户任务：\n读 README 找版本号')).toBe(true)
+describe('buildTurnPrompt', () => {
+  it('keeps the raw user task at the end and stays free of static framing', () => {
+    const prompt = buildTurnPrompt(undefined, '读 README 找版本号')
+    // The identity/capability/safety blocks live in the system prompt now:
+    // repeating them per turn would bloat the kept transcript.
+    expect(prompt).not.toContain('你是 Nioma')
+    expect(prompt).not.toContain('<safety-and-process-rules>')
+    expect(prompt).toBe('用户任务：\n读 README 找版本号')
   })
 
-  it('forwards the mode to the context block in chat mode', () => {
-    const prompt = buildPrompt(undefined, '中文名字', 'chat')
-    expect(prompt).toContain('当前为纯对话模式')
-    expect(prompt).not.toContain('执行命令；改动会被记录并支持撤销')
+  it('still carries this turn only context when it exists', () => {
+    const prompt = buildTurnPrompt(
+      {
+        sessionFiles: [{ path: 'src/a.ts', kind: 'file', content: 'export const a = 1', truncated: false }],
+        projectInstructions: '内部版本号 3.2.1',
+      },
+      '读一下 src/a.ts',
+    )
+    expect(prompt).toContain('<referenced-files>')
+    expect(prompt).toContain('export const a = 1')
+    expect(prompt).not.toContain('<project-instructions>')
+    expect(prompt.endsWith('用户任务：\n读一下 src/a.ts')).toBe(true)
   })
 
   it('injects agent attachment content, controlled paths and the generated root', () => {
@@ -141,7 +180,7 @@ describe('buildPrompt', () => {
       },
     ]
 
-    const prompt = buildPrompt(
+    const prompt = buildTurnPrompt(
       undefined,
       '阅读附件并生成实现说明',
       'agent',
@@ -192,7 +231,7 @@ describe('buildPrompt', () => {
       },
     ]
 
-    const prompt = buildPrompt(undefined, '总结这些附件', 'chat', attachments, '/private/generated')
+    const prompt = buildTurnPrompt(undefined, '总结这些附件', 'chat', attachments, '/private/generated')
     expect(prompt).toContain('只读参考文本')
     expect(prompt).toContain('图片 pixel.png（image/png）已作为图片随本轮消息提供')
     expect(prompt).toContain('纯对话模式不能读取其内容')
@@ -200,5 +239,76 @@ describe('buildPrompt', () => {
     expect(prompt).not.toContain('iVBORw0KGgo=')
     expect(prompt).not.toContain('<generated-files>')
     expect(prompt).toContain('你只能使用这里内联的文本和随消息提供的图片，不要尝试调用工具')
+  })
+
+  it('declares session references as read-only paths without inlining content', () => {
+    const prompt = buildTurnPrompt(
+      {
+        referencePaths: [
+          { path: '/Users/me/design-assets', kind: 'dir', name: 'design-assets' },
+          { path: '/Users/me/big-model.bin', kind: 'file', name: 'big-model.bin' },
+        ],
+      },
+      '看看引用的目录里有什么',
+    )
+
+    expect(prompt).toContain('<reference-paths>')
+    expect(prompt).toContain('- 目录 /Users/me/design-assets/（可列目录、可读其中文件，不可写入）')
+    expect(prompt).toContain('- 文件 /Users/me/big-model.bin（不可写入）')
+    expect(prompt).toContain('不要先复制进项目目录')
+    // 引用只声明路径，内容由工具按需读取。
+    expect(prompt).not.toContain('<session-attachments>')
+  })
+
+  it('omits the reference section in chat mode (no tools to read them)', () => {
+    const prompt = buildTurnPrompt(
+      { referencePaths: [{ path: '/Users/me/assets', kind: 'dir', name: 'assets' }] },
+      '总结一下',
+      'chat',
+    )
+
+    expect(prompt).not.toContain('<reference-paths>')
+    expect(prompt).not.toContain('/Users/me/assets')
+  })
+
+  it('adds no empty section when there are no references', () => {
+    const prompt = buildTurnPrompt({ referencePaths: [] }, '你好')
+    expect(prompt).not.toContain('<reference-paths>')
+    expect(prompt).toBe('用户任务：\n你好')
+  })
+})
+describe('buildSystemPreamble / buildTurnContext split', () => {
+  it('keeps identity, safety, memory, skills and project files in the preamble', () => {
+    const preamble = buildSystemPreamble({
+      projectInstructions: '内部版本号 3.2.1',
+      memory: [
+        { id: 'm1', text: '称呼牛马', source: 'user', confidence: 1, createdAt: 1, updatedAt: 1, version: 1 },
+      ],
+      skills: [{ name: 'demo', description: 'A demo', location: '/skills/demo/SKILL.md' }],
+      projectFiles: [{ path: 'NIOMA.md', kind: 'file', content: '项目说明', truncated: false }],
+    })
+    expect(preamble).toContain('你是 Nioma')
+    expect(preamble).toContain('<safety-and-process-rules>')
+    expect(preamble).toContain('内部版本号 3.2.1')
+    expect(preamble).toContain('- 称呼牛马')
+    expect(preamble).toContain('- demo: A demo')
+    expect(preamble).toContain('<project-reference-files>')
+  })
+
+  it('keeps per-turn references out of the preamble and inside the turn', () => {
+    const context = {
+      projectInstructions: '项目规则',
+      sessionFiles: [{ path: 'src/b.ts', kind: 'file' as const, content: 'b', truncated: false }],
+    }
+    expect(buildSystemPreamble(context)).not.toContain('<referenced-files>')
+    expect(buildTurnContext(context)).toContain('<referenced-files>')
+    expect(buildTurnContext(context)).not.toContain('项目规则')
+  })
+
+  it('joins both halves in buildContextBlock', () => {
+    const block = buildContextBlock(undefined, 'chat')
+    expect(block).toContain('你是 Nioma')
+    expect(block).toContain('当前为纯对话模式')
+    expect(block).not.toContain('<safety-and-process-rules>')
   })
 })

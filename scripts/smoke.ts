@@ -1,7 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { _electron as electron } from 'playwright'
+import type { ElectronApplication, MenuItem } from 'playwright'
 
 const entry = resolve('apps/desktop/out/main/index.js')
 const home = mkdtempSync(join(tmpdir(), 'nioma-smoke-'))
@@ -20,6 +21,31 @@ writeFileSync(
   '---\nname: smoke-skill\ndescription: smoke test skill\n---\n\n# Steps\n1. say hi\n',
 )
 
+/**
+ * 触发菜单栏里的某个命令。
+ *
+ * 快捷键现在注册成原生菜单加速键（⌘W/⌘N 这类由系统先分发），而 Playwright
+ * 合成的按键只走渲染层，到不了加速键表。所以测试直接点菜单项——和真实按键
+ * 走的是同一条链路：菜单项 → 主进程 onCommand → 渲染层执行。
+ */
+async function clickMenuItem(app: ElectronApplication, label: string): Promise<void> {
+  const clicked = await app.evaluate(({ Menu }, target) => {
+    const walk = (items: MenuItem[]): boolean => {
+      for (const item of items) {
+        if (item.label === target) {
+          item.click()
+          return true
+        }
+        if (item.submenu && walk(item.submenu.items)) return true
+      }
+      return false
+    }
+    const menu = Menu.getApplicationMenu()
+    return menu ? walk(menu.items) : false
+  }, label)
+  if (!clicked) throw new Error(`菜单项未找到：${label}`)
+}
+
 const app = await electron.launch({ args: [entry], env })
 
 try {
@@ -34,10 +60,14 @@ try {
   await page.getByRole('heading', { name: '欢迎使用 Nioma' }).waitFor({ timeout: 15_000 })
   await page.getByText('第 1 / 3 步').waitFor()
 
-  // Step 1: configure the channel through the shared form.
+  // Step 1: configure the channel through the shared form. DeepSeek is the
+  // default vendor, so the model list already holds deepseek-flash; drop it and
+  // add it back by hand to exercise the multi-model editor too.
   await page.getByLabel('显示名称').fill('Smoke Channel')
   await page.getByLabel('Base URL').fill('https://api.deepseek.com/v1')
-  await page.getByLabel('模型 ID').fill('deepseek-chat')
+  await page.getByRole('button', { name: '移除模型 deepseek-flash' }).click()
+  await page.getByLabel('手动输入模型 ID').fill('deepseek-flash')
+  await page.getByRole('button', { name: '添加', exact: true }).click()
   await page.getByRole('button', { name: '保存' }).click()
 
   // Step 2: project import uses a native dialog (not drivable here) -> skip.
@@ -58,7 +88,7 @@ try {
   const sessionsBeforeBlock = (await page.evaluate('window.nioma.session.list()')) as Array<{
     id: string
   }>
-  await page.keyboard.press('Meta+n')
+  await clickMenuItem(app, '新建会话')
   await page.getByText('Agent 会话必须绑定项目').waitFor({ timeout: 10_000 })
   const agentBlocked = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
   if (agentBlocked.length !== sessionsBeforeBlock.length) {
@@ -87,7 +117,7 @@ try {
   )) as string
   if (thumbChat === thumbAgent) throw new Error(`mode thumb did not move: ${thumbAgent}`)
   if (thumbDuration === '0s') throw new Error('mode thumb must animate, transitionDuration=0s')
-  await page.keyboard.press('Meta+n')
+  await clickMenuItem(app, '新建会话')
   await page.waitForFunction(
     async () => (await window.nioma.session.list()).some((session) => session.mode === 'chat'),
     undefined,
@@ -102,6 +132,52 @@ try {
   if ((await page.locator('.project-files').count()) !== 0) {
     throw new Error('Chat mode must show conversation files without project files')
   }
+
+  // 会话任务进度：Agent 工具写入后，输入框上方应出现 chip；展开可见步骤，
+  // 推进/清空后 chip 跟着变。用当前活跃的 chat 会话验证，不碰项目待办。
+  const sessionList = (await page.evaluate('window.nioma.session.list()')) as Array<{
+    id: string
+    mode: string
+  }>
+  const activeChatId = sessionList.find((session) => session.mode === 'chat')?.id
+  if (!activeChatId) throw new Error('冒烟环境没有活跃的 chat 会话')
+  const planned = (await page.evaluate(
+    `window.nioma.session.tasks.plan(${JSON.stringify(activeChatId)}, ["第一步", "第二步"])`,
+  )) as Array<{ id: string; status: string }>
+  if (planned.length !== 2 || planned[0]?.status !== 'in_progress') {
+    throw new Error('task plan defaults wrong')
+  }
+
+  await page.locator('.task-progress').waitFor({ timeout: 10_000 })
+  const chipCount = (await page.locator('.task-progress-count').innerText()).trim()
+  if (chipCount !== '0/2') throw new Error(`步骤 chip 初始应为 0/2，实际 ${chipCount}`)
+  const chipCurrent = (await page.locator('.task-progress-current').innerText()).trim()
+  if (!chipCurrent.includes('第一步')) throw new Error(`chip 未显示当前步骤：${chipCurrent}`)
+
+  await page.locator('.task-progress-head').click()
+  await page.locator('.task-progress-list').waitFor({ timeout: 5_000 })
+  if ((await page.locator('.task-progress-item').count()) !== 2) {
+    throw new Error('展开后的步骤数不对')
+  }
+
+  const advanced = (await page.evaluate(
+    `window.nioma.session.tasks.setStatus(${JSON.stringify(activeChatId)}, ${JSON.stringify(planned[0].id)}, "completed")`,
+  )) as { status: string }
+  if (advanced.status !== 'completed') throw new Error('task setStatus failed')
+  await page.waitForFunction(
+    () => document.querySelector('.task-progress-count')?.textContent === '1/2',
+    undefined,
+    { timeout: 5_000 },
+  )
+  await page.screenshot({ path: '.temp/session-tasks-chip.png' })
+
+  const clearedTasks = (await page.evaluate(
+    `window.nioma.session.tasks.clear(${JSON.stringify(activeChatId)})`,
+  )) as number
+  if (clearedTasks !== 2) throw new Error('task clear failed')
+  await page.waitForFunction(() => !document.querySelector('.task-progress'), undefined, {
+    timeout: 5_000,
+  })
 
   // Hidden title bar: the drag strip and chat header must be window-drag
   // regions while interactive controls stay clickable.
@@ -119,17 +195,223 @@ try {
   if (regions.modeButton === 'drag') throw new Error('mode buttons must stay clickable (no-drag)')
   await page.screenshot({ path: '.temp/titlebar-check.png' })
 
-  // System-wide summon hotkey must be registered and hinted in the sidebar.
+  // Composer controls: paperclip + model picker + send/stop button.
+  await page.locator('.tool-icon[aria-label="添加附件"]').waitFor({ timeout: 10_000 })
+  await page.locator('.composer-send:disabled').waitFor({ timeout: 10_000 })
+  const triggerName = (await page.locator('.model-trigger-name').innerText()).trim()
+  if (triggerName !== 'deepseek-flash') {
+    throw new Error(`model trigger should show the session model, got ${triggerName}`)
+  }
+  await page.locator('.model-trigger').click()
+  await page.getByRole('dialog', { name: '选择模型' }).waitFor({ timeout: 10_000 })
+  await page.locator('.model-option', { hasText: 'deepseek-flash' }).first().waitFor()
+  await page.locator('.model-search input').fill('claude')
+  await page.locator('.model-empty').waitFor({ timeout: 10_000 })
+  await page.locator('.model-search input').fill('')
+  await page.screenshot({ path: '.temp/composer-model-picker.png' })
+  await page.keyboard.press('Escape')
+  await page.getByRole('dialog', { name: '选择模型' }).waitFor({ state: 'detached', timeout: 10_000 })
+  // Sending is impossible until there is text; the send icon reflects that.
+  await page.locator('.composer textarea').fill('冒烟：草稿')
+  await page.locator('.composer-send:not(:disabled)').waitFor({ timeout: 10_000 })
+  await page.locator('.composer textarea').fill('')
+  await page.locator('.composer-send:disabled').waitFor({ timeout: 10_000 })
+
+  // Attachment paths: pasted images render thumbnails, a dropped file renders
+  // a file chip, and both live in the same strip as @ references. Everything
+  // is removed afterwards so later steps stay clean.
+  // A real (visible) PNG keeps the gallery screenshots meaningful: a 1x1
+  // fixture would render as an indistinct dot and hide layout problems.
+  const samplePng = (await page.evaluate(`(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 1200
+    canvas.height = 900
+    const ctx = canvas.getContext('2d')
+    const gradient = ctx.createLinearGradient(0, 0, 1200, 900)
+    gradient.addColorStop(0, '#2f6fed')
+    gradient.addColorStop(1, '#7a5af8')
+    ctx.fillStyle = gradient
+    ctx.fillRect(0, 0, 1200, 900)
+    ctx.fillStyle = '#ffffff'
+    ctx.font = 'bold 320px sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText('A', 600, 470)
+    return canvas.toDataURL('image/png').split(',')[1]
+  })()`)) as string
+  const pasteImage = async (name: string): Promise<void> => {
+    await page.locator('.composer textarea').evaluate(
+      (element, payload) => {
+        const bytes = Uint8Array.from(atob(payload.base64), (character) => character.charCodeAt(0))
+        const transfer = new DataTransfer()
+        transfer.items.add(new File([bytes], payload.name, { type: 'image/png' }))
+        const event = new Event('paste', { bubbles: true, cancelable: true })
+        Object.defineProperty(event, 'clipboardData', { value: transfer })
+        element.dispatchEvent(event)
+      },
+      { base64: samplePng, name },
+    )
+  }
+  await pasteImage('smoke-paste.png')
+  await page.locator('.attachment-thumb[title*="smoke-paste.png"] img').waitFor({ timeout: 10_000 })
+  await pasteImage('smoke-paste-2.png')
+  await page.locator('.attachment-thumb[title*="smoke-paste-2.png"] img').waitFor({ timeout: 10_000 })
+  await page.locator('.composer-card').evaluate((element) => {
+    const transfer = new DataTransfer()
+    transfer.items.add(
+      new File([new TextEncoder().encode('smoke drop body')], 'smoke-drop.txt', {
+        type: 'text/plain',
+      }),
+    )
+    element.dispatchEvent(
+      new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: transfer }),
+    )
+    element.dispatchEvent(
+      new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }),
+    )
+  })
+  await page.locator('.attachment-chip', { hasText: 'smoke-drop.txt' }).waitFor({ timeout: 10_000 })
+  const stripThumbs = await page.locator('.composer-chips .attachment-thumb').count()
+  const stripFiles = await page.locator('.composer-chips .attachment-chip').count()
+  if (stripThumbs !== 2 || stripFiles !== 1) {
+    throw new Error(`expected 2 thumbnails and 1 file chip in one strip, got ${stripThumbs}/${stripFiles}`)
+  }
+  await page.screenshot({ path: '.temp/composer-attachments.png' })
+
+  // Gallery: the thumbnail opens a full-screen review that pages with arrows
+  // and closes with Esc, without touching the pending attachments.
+  await page.getByRole('button', { name: '查看大图：smoke-paste.png', exact: true }).click()
+  await page.getByRole('dialog', { name: '附件大图预览' }).waitFor({ timeout: 10_000 })
+  await page.locator('.lightbox-image').waitFor({ timeout: 10_000 })
+  await page.waitForFunction(
+    () => getComputedStyle(document.querySelector('.lightbox')).opacity === '1',
+    undefined,
+    { timeout: 5_000 },
+  )
+  const firstGalleryName = (await page.locator('.lightbox-name').innerText()).trim()
+
+  // Zoom is quarter-step and pannable only while enlarged; a stray drag on a
+  // 100% image must not move it, and reset must snap back to 1x.
+  await page.getByRole('button', { name: '放大', exact: true }).click()
+  await page.waitForFunction(
+    () => document.querySelector('.lightbox-zoom-value')?.textContent?.trim() === '125%',
+    undefined,
+    { timeout: 5_000 },
+  )
+  const canvasBox = await page.locator('.lightbox-canvas').boundingBox()
+  if (!canvasBox) throw new Error('lightbox canvas missing')
+  const centerX = canvasBox.x + canvasBox.width / 2
+  const centerY = canvasBox.y + canvasBox.height / 2
+  await page.mouse.move(centerX, centerY)
+  await page.mouse.down()
+  await page.mouse.move(centerX + 48, centerY + 24, { steps: 4 })
+  await page.mouse.up()
+  const pannedTransform = (await page.evaluate(
+    "getComputedStyle(document.querySelector('.lightbox-image')).transform",
+  )) as string
+  if (!/matrix\(1\.25, 0, 0, 1\.25, (4[0-9]|5[0-9]), 2[0-9]/.test(pannedTransform)) {
+    throw new Error(`zoomed drag did not pan the image: ${pannedTransform}`)
+  }
+  await page.screenshot({ path: '.temp/composer-lightbox-zoom.png' })
+  await page.getByRole('button', { name: '还原大小', exact: true }).click()
+  await page.waitForFunction(
+    () => document.querySelector('.lightbox-zoom-value')?.textContent?.trim() === '100%',
+    undefined,
+    { timeout: 5_000 },
+  )
+
+  // 1:1 mode stops scaling the image and scrolls the canvas instead; zoom
+  // controls are disabled there because the two models would compound.
+  await page.getByRole('button', { name: '按原始尺寸显示', exact: true }).click()
+  await page.locator('.lightbox-canvas.actual').waitFor({ timeout: 5_000 })
+  // The image transform animates out of the previous zoom; sample after it settles.
+  await page.waitForTimeout(350)
+  const actualMode = (await page.evaluate(() => {
+    const canvas = document.querySelector('.lightbox-canvas')
+    if (!canvas) return null
+    const box = canvas.getBoundingClientRect()
+    const probe = document.elementFromPoint(window.innerWidth / 2, box.bottom + 12)
+    return {
+      scrollW: canvas.scrollWidth,
+      scrollH: canvas.scrollHeight,
+      clientW: canvas.clientWidth,
+      clientH: canvas.clientHeight,
+      zoomDisabled: (document.querySelector('[aria-label="放大"]') as HTMLButtonElement | null)?.disabled ?? null,
+      hitBelowCanvas: probe ? (probe as HTMLElement).className : null,
+    }
+  })) as {
+    scrollW: number
+    scrollH: number
+    clientW: number
+    clientH: number
+    zoomDisabled: boolean | null
+    hitBelowCanvas: string | null
+  } | null
+  if (!actualMode) throw new Error('actual-size canvas missing')
+  if (actualMode.scrollH <= actualMode.clientH && actualMode.scrollW <= actualMode.clientW) {
+    throw new Error(`actual size must overflow the canvas: ${JSON.stringify(actualMode)}`)
+  }
+  if (actualMode.zoomDisabled !== true) throw new Error('zoom controls must be disabled at actual size')
+  // The image may overflow its canvas scroll area, never paint over the app.
+  if (!actualMode.hitBelowCanvas?.includes('lightbox')) {
+    throw new Error(`image painted below the canvas: ${JSON.stringify(actualMode.hitBelowCanvas)}`)
+  }
+  await page.screenshot({ path: '.temp/composer-lightbox-actual.png' })
+  await page.getByRole('button', { name: '适应窗口显示', exact: true }).click()
+  await page.waitForFunction(() => !document.querySelector('.lightbox-canvas.actual'), undefined, {
+    timeout: 5_000,
+  })
+
+  await page.keyboard.press('ArrowRight')
+  await page.waitForFunction(
+    () => document.querySelector('.lightbox-name')?.textContent?.trim() === 'smoke-paste-2.png',
+    undefined,
+    { timeout: 10_000 },
+  )
+  await page.screenshot({ path: '.temp/composer-lightbox.png' })
+  await page.keyboard.press('ArrowLeft')
+  await page.waitForFunction(
+    (expected) => document.querySelector('.lightbox-name')?.textContent?.trim() === expected,
+    firstGalleryName,
+    { timeout: 10_000 },
+  )
+  await page.keyboard.press('Escape')
+  await page.getByRole('dialog', { name: '附件大图预览' }).waitFor({ state: 'detached', timeout: 10_000 })
+  if ((await page.locator('.attachment-thumb').count()) !== 2) {
+    throw new Error('closing the gallery must not change the pending attachments')
+  }
+
+  // Same strip under the light palette: thumbnails, chips and the remove
+  // affordance must stay legible without the dark theme's borders.
+  await page.evaluate("document.documentElement.dataset.theme = 'light'")
+  // Let the 150ms card transition settle before capturing the palette.
+  await page.waitForTimeout(300)
+  await page.locator('.attachment-thumb[title*="smoke-paste.png"]').hover()
+  await page.screenshot({ path: '.temp/composer-attachments-light.png' })
+  await page.evaluate("document.documentElement.dataset.theme = 'dark'")
+
+  const attachmentCount = await page.locator('.attachment-chip, .attachment-thumb').count()
+  if (attachmentCount !== 3) {
+    throw new Error(`expected three pending attachments, got ${attachmentCount}`)
+  }
+  for (const name of ['smoke-paste.png', 'smoke-paste-2.png', 'smoke-drop.txt']) {
+    await page.getByRole('button', { name: `从本轮移除附件：${name}`, exact: true }).click()
+  }
+  await page.locator('.attachment-chip, .attachment-thumb').first().waitFor({ state: 'detached', timeout: 10_000 })
+
+  // 系统级唤起热键必须注册上；提示已经搬进「设置 → 快捷键」，侧栏不该再显示。
   const shortcut = (await page.evaluate('window.nioma.shortcutState()')) as {
     accelerator: string
     registered: boolean
   }
-  await page.getByText('全局唤起: ⌥Space').waitFor({ timeout: 10_000 })
+  if ((await page.getByText(/全局唤起: /).count()) !== 0) {
+    throw new Error('侧栏不该再显示全局唤起提示')
+  }
 
   // Chrome text must not be drag-selectable; form fields stay selectable.
   const selectStyles = (await page.evaluate(`(() => {
     const cs = (sel) => getComputedStyle(document.querySelector(sel)).userSelect
-    return { brand: cs('.brand'), send: cs('.composer-actions button'), textarea: cs('textarea') }
+    return { brand: cs('.brand'), send: cs('.composer-send'), textarea: cs('textarea') }
   })()`)) as { brand: string; send: string; textarea: string }
   const brandBox = await page.locator('.brand').boundingBox()
   if (!brandBox) throw new Error('brand not visible for selection test')
@@ -162,7 +444,7 @@ try {
 
   // The channel section shows the channel created during onboarding.
   await page.getByRole('button', { name: '模型渠道', exact: true }).click()
-  await page.getByRole('heading', { name: '模型配置' }).waitFor()
+  await page.getByRole('heading', { name: '模型渠道' }).waitFor()
   await page.getByText('Smoke Channel').waitFor()
 
   const missingKey = await page.getByText('未配置 Key').count()
@@ -186,6 +468,13 @@ try {
   }>
 
   // The settings page sections render their panels.
+  // 快捷键面板：七项可改绑，其中全局唤起是系统级热键。
+  await page.getByRole('button', { name: '快捷键', exact: true }).click()
+  await page.locator('.shortcut-row').first().waitFor({ timeout: 10_000 })
+  const shortcutRows = await page.locator('.shortcut-row').count()
+  const globalRow = await page.locator('.shortcut-row').filter({ hasText: '全局唤起窗口' }).count()
+  if (shortcutRows !== 7) throw new Error(`快捷键面板应有 7 项，实际 ${shortcutRows}`)
+  if (globalRow !== 1) throw new Error('快捷键面板缺少全局唤起项')
   await page.getByRole('button', { name: '长期记忆', exact: true }).click()
   const memoryHeading = await page.getByRole('heading', { name: '长期记忆' }).count()
   await page.getByRole('button', { name: '技能', exact: true }).click()
@@ -194,6 +483,69 @@ try {
   await page.getByText('smoke-skill').waitFor()
   const skillItem = await page.getByText('smoke-skill').count()
   const skillUnused = await page.getByText('未使用').count()
+
+  // --- MCP servers: settings CRUD, config file, chat-mode guard ------------
+  await page.getByRole('button', { name: 'MCP 服务器', exact: true }).click()
+  await page.getByRole('heading', { name: 'MCP 服务器' }).waitFor({ timeout: 10_000 })
+  await page.getByText('还没有配置 MCP 服务器。').waitFor({ timeout: 10_000 })
+
+  await page.getByRole('button', { name: '添加服务器' }).click()
+  await page.getByLabel('名称').fill('smoke-mcp')
+  await page.getByLabel('启动命令').fill('node')
+  // 参数与环境变量是结构化的行编辑：逐行添加，而不是一段多行文本。
+  await page.getByRole('button', { name: '添加参数' }).click()
+  await page.getByLabel('参数 第 1 项').fill('--version')
+  await page.getByRole('button', { name: '添加变量' }).click()
+  await page.getByLabel('环境变量第 1 行名称').fill('SMOKE_TOKEN')
+  await page.getByLabel('环境变量第 1 行取值').fill('${SMOKE_TOKEN}')
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await page.locator('.channel-card', { hasText: 'smoke-mcp' }).waitFor({ timeout: 10_000 })
+
+  const mcpSnapshot = (await page.evaluate('window.nioma.mcp.list()')) as {
+    servers: Array<{ name: string; transport: string; command?: string; args?: string[] }>
+    errors: string[]
+  }
+  const mcpFile = JSON.parse(readFileSync(join(home, 'mcp.json'), 'utf8')) as {
+    mcpServers: Record<string, { command?: string }>
+  }
+  // A chat session has no tools at all, so MCP must be refused there.
+  const mcpSessions = (await page.evaluate('window.nioma.session.list()')) as Array<{
+    id: string
+    mode: string
+  }>
+  const mcpChatSession = mcpSessions.find((session) => session.mode === 'chat')
+  const chatMcpError = mcpChatSession
+    ? await page
+        .evaluate(
+          `window.nioma.session.setMcp(${JSON.stringify(mcpChatSession.id)}, { mode: 'auto' }).then(() => '')`,
+        )
+        .then(
+          (value) => value as string,
+          (error: Error) => error.message,
+        )
+    : 'no chat session'
+
+  if (mcpSnapshot.servers.length !== 1 || mcpSnapshot.errors.length !== 0) {
+    throw new Error(`mcp list should hold one clean server: ${JSON.stringify(mcpSnapshot)}`)
+  }
+  const savedMcp = mcpSnapshot.servers[0]
+  if (savedMcp?.name !== 'smoke-mcp' || savedMcp.transport !== 'stdio') {
+    throw new Error(`mcp server saved wrong: ${JSON.stringify(savedMcp)}`)
+  }
+  if (savedMcp.args?.join(' ') !== '--version') {
+    throw new Error(`mcp args not persisted: ${JSON.stringify(savedMcp.args)}`)
+  }
+  const savedEnv = (savedMcp as { env?: Record<string, string> }).env
+  if (savedEnv?.SMOKE_TOKEN !== '${SMOKE_TOKEN}') {
+    throw new Error(`mcp env not persisted: ${JSON.stringify(savedEnv)}`)
+  }
+  if (mcpFile.mcpServers['smoke-mcp']?.command !== 'node') {
+    throw new Error(`mcp.json not written in the portable shape: ${JSON.stringify(mcpFile)}`)
+  }
+  if (!chatMcpError.includes('纯对话模式')) {
+    throw new Error(`chat session must refuse MCP, got: ${chatMcpError}`)
+  }
+  console.log('mcp: ok')
 
   console.log(
     JSON.stringify({
@@ -252,15 +604,174 @@ try {
   if (chromeSelection !== '') throw new Error(`chrome drag selected text: ${chromeSelection}`)
   if (chromeDblclick !== '') throw new Error(`chrome dblclick selected text: ${chromeDblclick}`)
 
-  // Shortcuts: Cmd+, toggles settings/chat, Cmd+N creates a session.
+  // --- 会话归档：手动归档 → 归档组 → 打开 → 取消归档 ----------------------
+  // 侧栏把会话分成「最近」和「归档」两组；归档是行尾按钮触发的可逆动作，
+  // 归档后的对话仍要能打开、能读历史，取消归档后回到最近列表。
+  await clickMenuItem(app, '设置…')
+  await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ state: 'detached', timeout: 10_000 })
+
+  const chatSection = page.locator('section.projects').filter({ hasText: 'Chat 会话' })
+  // 不靠 Cmd+N（快捷键本身是另一条测试用例的断言）：直接用分区标题里的 +。
+  await chatSection.waitFor({ timeout: 10_000 })
+  if ((await chatSection.locator('.project-item').count()) === 0) {
+    await chatSection.getByRole('button', { name: '+', exact: true }).click()
+  }
+  await chatSection.locator('.project-item').first().waitFor({ timeout: 10_000 })
+  const recentRows = () => chatSection.locator('.session-groups > ul.project-list > .project-item')
+  const chatRowsBefore = await recentRows().count()
+  const archiveSourceRow = recentRows().first()
+  await archiveSourceRow.locator('.project-name').click()
+  await archiveSourceRow.hover()
+  await page.waitForTimeout(300) // 等 opacity 过渡走完再读
+
+  // 行尾按钮平时透明：悬停整行才出现，命中区不小于 26px。
+  const archiveOpacity = await archiveSourceRow
+    .locator('.session-archive')
+    .evaluate((el) => getComputedStyle(el).opacity)
+  const removeBox = await archiveSourceRow.locator('.project-remove').boundingBox()
+  if (archiveOpacity !== '1') throw new Error(`archive button stays hidden: ${archiveOpacity}`)
+  if (!removeBox || removeBox.width < 25.5 || removeBox.height < 25.5) {
+    throw new Error(`remove hit area too small: ${JSON.stringify(removeBox)}`)
+  }
+
+  await archiveSourceRow.locator('.session-archive').click()
+  await page.waitForFunction(() => Boolean(document.querySelector('.archive-toggle')), undefined, {
+    timeout: 10_000,
+  })
+  // 归档的是当前会话：归档组自动展开，行保持选中，用户看得见它搬去了哪里。
+  const archivedRow = chatSection.locator('.archive-group .project-item').first()
+  if (!(await archivedRow.evaluate((el) => el.classList.contains('active')))) {
+    throw new Error('archived active session lost its highlight')
+  }
+  const archivedInStore = (await page.evaluate(
+    '(async () => (await window.nioma.session.list()).filter((s) => s.mode === "chat" && s.archived === true))()',
+  )) as Array<{ id: string }>
+  if (archivedInStore.length !== 1) throw new Error('manual archive did not persist')
+  const archivedId = archivedInStore[0]?.id ?? ''
+
+  // 打开归档会话：历史回填走同一条 IPC，不应该因为归档而失败。
+  await archivedRow.locator('.project-name').click()
+  const archivedTurns = await page.evaluate(
+    `window.nioma.session.history(${JSON.stringify(archivedId)})`,
+  )
+  if (!Array.isArray(archivedTurns)) throw new Error('archived session history did not load')
+
+  // 取消归档：回到最近列表，并且写成显式 false，避免 30 天规则下一秒又弹回去。
+  await archivedRow.hover()
+  await archivedRow.locator('.session-archive').click()
+  await page.waitForFunction(() => !document.querySelector('.archive-toggle'), undefined, {
+    timeout: 10_000,
+  })
+  const restoredRows = await recentRows().count()
+  if (restoredRows !== chatRowsBefore) {
+    throw new Error(`unarchive did not return the row: ${restoredRows} != ${chatRowsBefore}`)
+  }
+  const restoredSession = (await page.evaluate(
+    `(async () => (await window.nioma.session.list()).find((s) => s.id === ${JSON.stringify(archivedId)}))()`,
+  )) as { archived?: boolean }
+  if (restoredSession.archived !== false) throw new Error('unarchive must persist an explicit false')
+  console.log('archive: ok')
+
+  // --- 分叉通道：没有对话记录的会话必须被如实拒绝 ----------------------
+  // 冒烟没有可用的模型 Key，跑不出 Pi transcript，所以这里验证的是反面：
+  // 通道真实注册、参数校验生效，且不会悄悄建出一个空副本。
+  const emptyForkSession = (await page.evaluate(
+    '(async () => (await window.nioma.session.list()).find((s) => s.mode === "chat"))()',
+  )) as { id: string } | undefined
+  if (!emptyForkSession) throw new Error('fork check needs a chat session')
+  const forkFailure = (await page.evaluate(
+    `(async () => {
+       try {
+         await window.nioma.session.fork({ sessionId: ${JSON.stringify(emptyForkSession.id)} })
+         return 'unexpected-success'
+       } catch (error) {
+         return String(error && error.message ? error.message : error)
+       }
+     })()`,
+  )) as string
+  if (!forkFailure.includes('FORK_NO_TRANSCRIPT')) {
+    throw new Error(`fork without a transcript must be refused, got: ${forkFailure}`)
+  }
+  console.log('fork: ok')
+
+  // --- 回退通道：空会话没有可回退的轮次，必须报“找不到轮次”而不是静默成功 --
+  const rewindFailure = (await page.evaluate(
+    `(async () => {
+       try {
+         await window.nioma.session.rewind({ sessionId: ${JSON.stringify(emptyForkSession.id)}, turnId: 'nope' })
+         return 'unexpected-success'
+       } catch (error) {
+         return String(error && error.message ? error.message : error)
+       }
+     })()`,
+  )) as string
+  if (!rewindFailure.includes('REWIND_TARGET_MISSING')) {
+    throw new Error(`rewind of an unknown turn must be refused, got: ${rewindFailure}`)
+  }
+  console.log('rewind: ok')
+
+  // --- 会话星标：纯标记，不改变位置 --------------------------------------
+  // 列表顺序只有一种（最近活动在前）；星标只是第二行的一个记号，不动顺序也不动归档。
+  if ((await recentRows().count()) < 2) {
+    await chatSection.getByRole('button', { name: '+', exact: true }).click()
+    await page.waitForFunction(
+      () => {
+        const section = [...document.querySelectorAll('section.projects')].find((item) =>
+          item.textContent?.includes('Chat 会话'),
+        )
+        const rows = section?.querySelectorAll(
+          '.session-groups > ul.project-list > .project-item',
+        )
+        return (rows?.length ?? 0) >= 2
+      },
+      undefined,
+      { timeout: 10_000 },
+    )
+  }
+
+  const rowTitles = () =>
+    recentRows().evaluateAll((rows) =>
+      rows.map((row) => row.querySelector('.session-title')?.textContent ?? ''),
+    )
+
+  const titlesBeforeStar = await rowTitles()
+  const starRow = recentRows().first()
+  await starRow.hover()
+  await starRow.locator('.session-star').click()
+  // 标记出现在第二行（时间前面），行的位置与标题顺序都不变。
+  await page.waitForFunction(() => Boolean(document.querySelector('.session-star-mark')), undefined, {
+    timeout: 10_000,
+  })
+  const titlesAfterStar = await rowTitles()
+  if (titlesAfterStar.join('\u0000') !== titlesBeforeStar.join('\u0000')) {
+    throw new Error(`star must not move the row: ${titlesAfterStar.join(',')}`)
+  }
+  const starredInStore = (await page.evaluate(
+    '(async () => (await window.nioma.session.list()).filter((s) => s.mode === "chat" && s.starred === true).map((s) => s.id))()',
+  )) as string[]
+  if (starredInStore.length !== 1) throw new Error('star did not persist')
+
+  // 侧栏不再提供拖动排序：行里没有手柄，也没有「按时间」入口。
+  if ((await chatSection.locator('.session-handle').count()) !== 0) {
+    throw new Error('manual sorting was removed: no drag handle expected')
+  }
+  if ((await chatSection.locator('.ui-sortable').count()) !== 0) {
+    throw new Error('manual sorting was removed: no sortable list expected')
+  }
+  console.log('star: ok')
+
+  // 菜单命令：设置项在对话/设置之间切换，新建会话真的多出一个会话。
   const sessionsBefore = (await page.evaluate('window.nioma.session.list()')) as Array<{
     id: string
     mode: string
   }>
   const chatBefore = sessionsBefore.filter((session) => session.mode === 'chat').length
-  await page.keyboard.press('Meta+,')
+  // 设置项是开关：两个方向各断言一次，不依赖进入这一段时停在哪个视图。
+  await clickMenuItem(app, '设置…')
+  await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ timeout: 10_000 })
+  await clickMenuItem(app, '设置…')
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ state: 'detached', timeout: 10_000 })
-  await page.keyboard.press('Meta+n')
+  await clickMenuItem(app, '新建会话')
   // Count list items, not button names: two untitled sessions both read
   // '新会话' and would trip strict-mode locator resolution.
   await page.waitForFunction(
@@ -281,14 +792,91 @@ try {
   })
   const sessionsAfter = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
   if (sessionsAfter.length !== sessionsBefore.length + 1) {
-    throw new Error('Cmd+N did not create a session')
+    throw new Error('新建会话命令没有创建会话')
   }
-  await page.keyboard.press('Meta+,')
-  await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ timeout: 10_000 })
   console.log('shortcuts: ok')
+
+  // --- ⌘W 归属：先关预览，窗口的关闭键退到 ⇧⌘W --------------------------
+  // 拦截点必须在菜单里：默认菜单的 close 角色才是“⌘W 直接关掉整个窗口”的来源。
+  const accelerators = await app.evaluate(({ Menu }) => {
+    const found: Record<string, string | undefined> = {}
+    const walk = (items: MenuItem[]): void => {
+      for (const item of items) {
+        if (item.label === '关闭预览标签') found['close-preview'] = item.accelerator
+        if (item.label === '关闭窗口') found['close-window'] = item.accelerator
+        if (item.label === '退出 Nioma') found['quit'] = item.accelerator
+        if (item.submenu) walk(item.submenu.items)
+      }
+    }
+    const menu = Menu.getApplicationMenu()
+    if (menu) walk(menu.items)
+    return found
+  })
+  if (accelerators['close-preview'] !== 'CmdOrCtrl+W') {
+    throw new Error(`⌘W 没有挂到关闭预览：${JSON.stringify(accelerators)}`)
+  }
+  if (accelerators['close-window'] !== 'CmdOrCtrl+Shift+W') {
+    throw new Error(`关窗口没有退到 ⇧⌘W：${JSON.stringify(accelerators)}`)
+  }
+  console.log('close-preview shortcut: ok')
+
+  // --- ⌘Q 二次确认：退出项不能挂 accelerator ----------------------------
+  // macOS 会把菜单加速键交给 NSMenu 先行处理，registerAccelerator 在 darwin 上也
+  // 不生效（类型标注 @platform linux,win32）。退出项一旦带 ⌘Q，按键就被系统吃掉、
+  // 渲染层收不到 keydown，二次确认必然失效。所以断言“没有 accelerator”。
+  if (accelerators['quit']) {
+    throw new Error(`退出项仍挂了 ${accelerators['quit']}，会抢在二次确认前面：${JSON.stringify(accelerators)}`)
+  }
+  console.log('quit accelerator: ok')
+
+  // --- 退出方式与长按时长可配置，并真的落到主进程偏好 --------------------
+  const quitPrefs = await page.evaluate(async () => {
+    const before = await window.nioma.ui.get()
+    await window.nioma.ui.set({ quitMode: 'hold', quitHoldMs: 1500 })
+    const after = await window.nioma.ui.get()
+    // 复位成默认的连按确认，后面的断言按默认方式跑。
+    await window.nioma.ui.set({ quitMode: 'confirm' })
+    return { beforeMode: before.quitMode ?? null, afterMode: after.quitMode, afterHold: after.quitHoldMs }
+  })
+  if (quitPrefs.afterMode !== 'hold' || quitPrefs.afterHold !== 1500) {
+    throw new Error(`退出方式没有持久化：${JSON.stringify(quitPrefs)}`)
+  }
+  console.log('quit prefs: ok')
+
+  // --- 第一次按 ⌘Q 只提示，不退出 ---------------------------------------
+  const prompted = await page.evaluate(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'q', metaKey: true }))
+    const deadline = performance.now() + 400
+    while (performance.now() < deadline && !document.querySelector('.quit-exit')) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    return Boolean(document.querySelector('.quit-exit'))
+  })
+  if (!prompted) throw new Error('第一次按 ⌘Q 没有出现二次确认提示')
+  if (app.process().exitCode !== null) throw new Error('第一次按 ⌘Q 就退出了，二次确认没有生效')
+  console.log('quit confirm prompt: ok')
+
+  // --- 窗口内再按一次：真的退出（最后一步，退出之后不再断言应用）---------
+  const exitHandled = new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), 8000)
+    app.process().once('exit', () => {
+      clearTimeout(timer)
+      resolve(true)
+    })
+  })
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'q', metaKey: true }))
+  })
+  if (!(await exitHandled)) throw new Error('第二次按 ⌘Q 没有退出应用')
+  console.log('quit confirm exit: ok')
 
   console.log('smoke: ok')
 } finally {
-  await app.close()
+  // 二次确认的用例会让应用真的退出，此时 close() 已经没有窗口可关。
+  try {
+    await app.close()
+  } catch {
+    /* 已退出 */
+  }
   rmSync(home, { recursive: true, force: true })
 }

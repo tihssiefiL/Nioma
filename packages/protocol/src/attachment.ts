@@ -1,3 +1,5 @@
+import type { FileMedia } from './media'
+
 export type AttachmentKind = 'file' | 'image'
 export type AttachmentSource = 'upload' | 'paste'
 
@@ -23,16 +25,29 @@ export interface AttachmentPreview {
   data?: string
   text?: string
   truncated: boolean
+  /** 视频/音频不内联，由 `nioma-media://` 协议流式读取。 */
+  media?: FileMedia
 }
 
 export const ATTACHMENT_IPC = {
   PICK: 'attachments:pick',
   CREATE_TEXT: 'attachments:createText',
   CREATE_IMAGE: 'attachments:createImage',
+  CREATE_FILE: 'attachments:createFile',
   LIST: 'attachments:list',
   PREVIEW: 'attachments:preview',
   REMOVE: 'attachments:remove',
   GENERATED_TREE: 'attachments:generatedTree',
   GENERATED_READ: 'attachments:generatedRead',
   REMOVE_GENERATED: 'attachments:removeGenerated',
+  /** 把项目里的一个文件拷进会话附件（「添加到对话」）。 */
+  IMPORT_PROJECT_FILE: 'attachments:importProjectFile',
+  /** 用系统默认程序打开已上传的附件。 */
+  OPEN: 'attachments:open',
+  /** 用系统默认程序打开 Agent 生成的临时文件。 */
+  OPEN_GENERATED: 'attachments:openGenerated',
+  /** 在系统文件管理器里定位已上传的附件。 */
+  OPEN_IN_FILE_MANAGER: 'attachments:openInFileManager',
+  /** 在系统文件管理器里定位 Agent 生成的临时文件；目录则直接打开。 */
+  OPEN_GENERATED_IN_FILE_MANAGER: 'attachments:openGeneratedInFileManager',
 } as const

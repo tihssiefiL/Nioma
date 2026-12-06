@@ -27,3 +27,8 @@ export const MEMORY_IPC = {
   UPDATE: 'memory:update',
   REMOVE: 'memory:remove',
 } as const
+
+/** main → renderer push: the Agent changed memory through its own tools. */
+export const MEMORY_PUSH = {
+  CHANGED: 'memory:changed',
+} as const

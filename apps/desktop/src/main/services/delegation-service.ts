@@ -1,0 +1,439 @@
+import { randomUUID } from 'node:crypto'
+import {
+  describeError,
+  providerRequiresKey,
+  type AgentChannel,
+  type AgentContext,
+  type AgentGrant,
+  type DelegationOutcome,
+  type DelegationTask,
+  type RuntimePayloadMap,
+} from '@nioma/protocol'
+import type { AttachmentService } from './attachment-service'
+import type { ChannelService } from './channel-service'
+import type { MemoryStore } from './memory-store'
+import type { ProjectSessionStore } from './project-session-store'
+import { projectGrants } from './project-session-store'
+import { readProjectInstructions } from './project-instructions'
+import type { SessionLog } from './session-log'
+import type { SessionTaskStore } from './session-task-store'
+import type { SkillStore } from './skill-store'
+import type { ProjectTodoStore } from './project-todo-store'
+
+/** The slice of the runtime a delegation needs; tests substitute a fake. */
+export interface DelegationRuntime {
+  startRun(input: RuntimePayloadMap['startRun']): Promise<{ runId: string }>
+  cancelRun(runId: string): Promise<void>
+}
+
+export interface DelegationDeps {
+  store: ProjectSessionStore
+  sessionLog: SessionLog
+  runtime: DelegationRuntime
+  channels: ChannelService
+  memory: MemoryStore
+  skills: SkillStore
+  todos?: ProjectTodoStore
+  tasks?: SessionTaskStore
+  attachments?: AttachmentService
+  /** Injectable for tests; production uses UUIDs and the wall clock. */
+  newId?: () => string
+  now?: () => number
+}
+
+/** How many children one parent may run at once. */
+export const MAX_CHILDREN_PER_PARENT = 4
+/** Whole-batch deadline. A child beyond this is stopped and reported as timeout. */
+export const DELEGATION_TIMEOUT_MS = 10 * 60_000
+/** The parent only ever sees this much of a child's answer. */
+const SUMMARY_CHAR_LIMIT = 4000
+/** Sidebar title budget, matching the auto-title rule for fresh sessions. */
+const TITLE_CHAR_LIMIT = 30
+
+type ChildStatus = 'starting' | 'running' | 'done' | 'failed' | 'stopped' | 'timeout'
+
+interface ChildRun {
+  childSessionId: string
+  parentSessionId: string
+  /** Run that asked for this child; stopping it stops the child. */
+  parentRunId: string
+  title: string
+  startedAt: number
+  status: ChildStatus
+  runId?: string
+  summary?: string
+  error?: string
+  finishedAt?: number
+  resolve: (outcome: DelegationOutcome) => void
+}
+
+/**
+ * Delegated child sessions: the machinery behind `delegate_agent`.
+ *
+ * A child is a **real session** — its own record, its own Pi transcript, its own
+ * `events.jsonl` — so the user can open it later and see exactly what ran. The
+ * parent never receives that transcript: it gets a bounded summary, which is the
+ * whole point of delegating (keep the parent's context clean).
+ *
+ * Children run concurrently with the parent (the runtime supports several runs
+ * now), so `delegateAgents` is a barrier: spawn N, wait for all, hand back one
+ * result per child.
+ */
+export class DelegationService {
+  private readonly children = new Map<string, ChildRun>()
+  private readonly byRunId = new Map<string, string>()
+  private readonly byParentRun = new Map<string, Set<string>>()
+
+  constructor(private readonly deps: DelegationDeps) {}
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)()
+  }
+
+  private newId(): string {
+    return (this.deps.newId ?? randomUUID)()
+  }
+
+  /**
+   * Spawn one child per task and wait until every one of them settles.
+   *
+   * Throws only for problems the model can act on (no project, depth exceeded,
+   * too many running children); per-child failures come back as outcomes.
+   */
+  async delegate(input: {
+    sessionId: string
+    runId: string
+    items: DelegationTask[]
+    timeoutMs?: number
+  }): Promise<DelegationOutcome[]> {
+    const parent = this.deps.store.getSession(input.sessionId)
+    if (!parent) throw new Error(describeError('DELEGATION_UNAVAILABLE', '会话不存在'))
+    // One level only: a child delegating again would fan out without bound and
+    // make the parent's wait impossible to reason about.
+    if (parent.origin === 'child') throw new Error(describeError('DELEGATION_DEPTH'))
+    if (parent.mode !== 'agent') {
+      throw new Error(describeError('DELEGATION_UNAVAILABLE', '纯对话模式没有工具'))
+    }
+
+    const project = this.deps.store.getProject(parent.projectId)
+    if (!project) throw new Error(describeError('DELEGATION_UNAVAILABLE', '会话没有绑定项目'))
+
+    const tasks = input.items.slice(0, MAX_CHILDREN_PER_PARENT)
+    if (tasks.length === 0) throw new Error(describeError('DELEGATION_UNAVAILABLE', '没有可派发的任务'))
+
+    const running = this.runningCount(parent.id)
+    if (running + tasks.length > MAX_CHILDREN_PER_PARENT) {
+      throw new Error(
+        describeError(
+          'DELEGATION_LIMIT',
+          `已有 ${running} 个子会话在运行，最多 ${MAX_CHILDREN_PER_PARENT} 个`,
+        ),
+      )
+    }
+
+    const channel = this.resolveChannel(parent.channelId, parent.modelId)
+
+    const outcomes = tasks.map((task, index) =>
+      this.startChild({ parent, projectRoot: project.root, projectId: project.id, channel, task, index, parentRunId: input.runId }),
+    )
+
+    const deadline = input.timeoutMs ?? DELEGATION_TIMEOUT_MS
+    return this.awaitAll(outcomes, deadline)
+  }
+
+  /** Called for every `run.finished`; ignores runs that are not children. */
+  handleRunFinished(event: {
+    runId: string
+    sessionId: string
+    status: string
+    text?: string
+  }): void {
+    const childId = this.byRunId.get(event.runId)
+    if (!childId) return
+    this.byRunId.delete(event.runId)
+    const child = this.children.get(childId)
+    if (!child || child.status !== 'running') return
+
+    const status: ChildStatus =
+      event.status === 'done' ? 'done' : event.status === 'stopped' ? 'stopped' : 'failed'
+    const summary = (event.text ?? '').trim()
+    this.settle(child, status, {
+      summary: summary ? truncate(summary, SUMMARY_CHAR_LIMIT) : this.fallbackSummary(child),
+      ...(status === 'failed' && summary ? { error: truncate(summary, 500) } : {}),
+    })
+  }
+
+  /** Stop every child still running for this parent run. */
+  async cancelForRun(parentRunId: string): Promise<void> {
+    const ids = this.byParentRun.get(parentRunId)
+    if (!ids) return
+    for (const childId of ids) {
+      const child = this.children.get(childId)
+      if (!child || child.status !== 'running' || !child.runId) continue
+      try {
+        await this.deps.runtime.cancelRun(child.runId)
+      } catch {
+        // The child may have finished between the check and the call.
+      }
+    }
+  }
+
+  // --- internals ---------------------------------------------------------
+
+  private runningCount(parentSessionId: string): number {
+    let count = 0
+    for (const child of this.children.values()) {
+      if (child.parentSessionId === parentSessionId && child.status === 'running') count += 1
+    }
+    return count
+  }
+
+  private resolveChannel(channelId: string, modelId: string): AgentChannel {
+    const target = this.deps.channels.getTarget(channelId)
+    if (!target) throw new Error(describeError('DELEGATION_UNAVAILABLE', '模型渠道不可用'))
+    if (!target.apiKey && providerRequiresKey(target.provider)) {
+      throw new Error(describeError('DELEGATION_UNAVAILABLE', '模型渠道缺少 API Key'))
+    }
+    return {
+      provider: target.provider,
+      baseUrl: target.baseUrl,
+      modelId,
+      apiKey: target.apiKey ?? '',
+    }
+  }
+
+  private startChild(args: {
+    parent: { id: string; projectId: string; title: string }
+    projectId: string
+    projectRoot: string
+    channel: AgentChannel
+    task: DelegationTask
+    index: number
+    parentRunId: string
+  }): Promise<DelegationOutcome> {
+    const { parent, task, channel, parentRunId } = args
+    const taskText = task.task.trim()
+    const title = childTitle(task, args.index)
+
+    let resolve: (outcome: DelegationOutcome) => void = () => {}
+    const done = new Promise<DelegationOutcome>((settle) => {
+      resolve = settle
+    })
+
+    let childId = ''
+    try {
+      const record = this.deps.store.createSession({
+        projectId: args.projectId,
+        mode: 'agent',
+        title,
+        channelId: this.deps.store.getSession(parent.id)?.channelId ?? '',
+        modelId: channel.modelId,
+        parentSessionId: parent.id,
+        origin: 'child',
+      })
+      childId = record.id
+    } catch (error) {
+      resolve({
+        childSessionId: '',
+        title,
+        status: 'failed',
+        summary: '',
+        durationMs: 0,
+        error: describeError(
+          'DELEGATION_UNAVAILABLE',
+          error instanceof Error ? error.message : String(error),
+        ),
+      })
+      return done
+    }
+
+    const child: ChildRun = {
+      childSessionId: childId,
+      parentSessionId: parent.id,
+      parentRunId,
+      title,
+      startedAt: this.now(),
+      status: 'starting',
+      resolve,
+    }
+    this.children.set(childId, child)
+    const siblings = this.byParentRun.get(parentRunId) ?? new Set<string>()
+    siblings.add(childId)
+    this.byParentRun.set(parentRunId, siblings)
+
+    void this.launch(child, {
+      prompt: buildChildPrompt(task, taskText),
+      channel,
+      projectRoot: args.projectRoot,
+      projectId: args.projectId,
+      parentSessionId: parent.id,
+    })
+    return done
+  }
+
+  private async launch(
+    child: ChildRun,
+    args: {
+      prompt: string
+      channel: AgentChannel
+      projectRoot: string
+      projectId: string
+      parentSessionId: string
+    },
+  ): Promise<void> {
+    try {
+      const { runId } = await this.deps.runtime.startRun({
+        sessionId: child.childSessionId,
+        input: args.prompt,
+        channel: args.channel,
+        grants: this.childGrants(child.childSessionId, args.projectRoot),
+        context: this.childContext(args.projectId, args.parentSessionId, child.childSessionId),
+        mode: 'agent',
+      })
+      child.runId = runId
+      child.status = 'running'
+      this.byRunId.set(runId, child.childSessionId)
+      // Same bookkeeping as a user-sent turn, so opening the child later shows
+      // its input, steps, duration and changes instead of an empty pane.
+      this.deps.sessionLog.appendTurnStart(child.childSessionId, runId, args.prompt)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.settle(child, 'failed', { summary: message, error: message })
+    }
+  }
+
+  private childGrants(childSessionId: string, projectRoot: string): AgentGrant[] {
+    const grants: AgentGrant[] = [
+      {
+        root: projectRoot,
+        mode: 'write',
+        source: 'project',
+      },
+    ]
+    // Its own generated directory: the turn prompt points the model here, and
+    // the path is derived from the child's id, so it must be granted explicitly.
+    if (this.deps.attachments) {
+      grants.push({
+        root: this.deps.attachments.generatedRoot(childSessionId),
+        mode: 'write',
+        source: 'session-attachment',
+      })
+    }
+    return grants
+  }
+
+  private childContext(
+    projectId: string,
+    parentSessionId: string,
+    childSessionId: string,
+  ): AgentContext {
+    const project = this.deps.store.getProject(projectId)
+    const memory = this.deps.memory
+      .list()
+      .filter((item) => !item.projectId || item.projectId === projectId)
+
+    return {
+      projectInstructions: project ? readProjectInstructions([project.root]) : '',
+      memory,
+      todos: this.deps.todos?.list(projectId) ?? [],
+      tasks: this.deps.tasks?.list(childSessionId) ?? [],
+      skills: project ? this.deps.skills.withProjects([project.root]).list() : [],
+    }
+  }
+
+  private settle(
+    child: ChildRun,
+    status: ChildStatus,
+    fields: { summary?: string; error?: string } = {},
+  ): void {
+    if (child.status === 'done' || child.status === 'failed' || child.status === 'stopped') return
+    if (child.status === 'timeout') return
+    child.status = status
+    child.finishedAt = this.now()
+    if (fields.summary !== undefined) child.summary = fields.summary
+    if (fields.error !== undefined) child.error = fields.error
+    child.resolve({
+      childSessionId: child.childSessionId,
+      title: child.title,
+      status: status === 'starting' || status === 'running' ? 'failed' : status,
+      summary: child.summary ?? '',
+      durationMs: Math.max(0, child.finishedAt - child.startedAt),
+      ...(child.error ? { error: child.error } : {}),
+    })
+  }
+
+  private async awaitAll(
+    pending: Promise<DelegationOutcome>[],
+    timeoutMs: number,
+  ): Promise<DelegationOutcome[]> {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), timeoutMs)
+    })
+
+    try {
+      const raced = await Promise.race([Promise.all(pending), timeout])
+      if (raced !== 'timeout') return raced
+
+      // Deadline hit: stop whatever is still running and report honestly
+      // instead of pretending the whole batch finished.
+      for (const child of this.children.values()) {
+        if (child.status !== 'running' && child.status !== 'starting') continue
+        if (child.runId) void this.deps.runtime.cancelRun(child.runId).catch(() => undefined)
+        this.settle(child, 'timeout', {
+          summary: describeError('DELEGATION_TIMEOUT', `${Math.round(timeoutMs / 1000)} 秒内未完成`),
+        })
+      }
+      return await Promise.all(pending)
+    } finally {
+      if (timer !== null) clearTimeout(timer)
+    }
+  }
+
+  /** A finished child that produced no text still owes the parent an answer. */
+  private fallbackSummary(child: ChildRun): string {
+    const turns = this.deps.sessionLog.readTurns(child.childSessionId)
+    const last = [...turns].reverse().find((turn) => turn.text.trim())
+    if (last) return truncate(last.text.trim(), SUMMARY_CHAR_LIMIT)
+    return `子会话「${child.title}」已结束，但没有产出可用的文字结论。打开它可以查看完整过程。`
+  }
+}
+
+/** `协作：<任务前 30 字>` unless the model named it. */
+function childTitle(task: DelegationTask, index: number): string {
+  const explicit = task.title?.trim()
+  if (explicit) return truncate(explicit, TITLE_CHAR_LIMIT)
+  const text = task.task.trim().replace(/\s+/g, ' ')
+  if (!text) return `子任务 ${index + 1}`
+  return truncate(text, TITLE_CHAR_LIMIT)
+}
+
+function truncate(text: string, limit: number): string {
+  return text.length > limit ? `${text.slice(0, limit)}…` : text
+}
+
+/**
+ * What the child actually sees as its user message.
+ *
+ * It must be self-contained: the child has no access to the parent's
+ * conversation, so anything omitted here is simply unknown to it.
+ */
+function buildChildPrompt(task: DelegationTask, taskText: string): string {
+  const lines = [
+    '你被主会话派发了一个子任务，在独立上下文里完成它。',
+    '',
+    '要求：',
+    '- 只处理下面这一件事，不要扩展到无关改动。',
+    '- 不要向用户提问：信息不足时按最合理的假设推进，并在结论里写明假设。',
+    '- 不要派发新的子会话。',
+    '- 结束时给出可直接使用的结论：先结论，再给关键证据（文件路径、命令输出摘要）。',
+    '',
+    '【任务】',
+    taskText,
+  ]
+  const expected = task.expectedOutput?.trim()
+  if (expected) {
+    lines.push('', '【期望产出】', expected)
+  }
+  return lines.join('\n')
+}

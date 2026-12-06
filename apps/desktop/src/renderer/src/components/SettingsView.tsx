@@ -1,16 +1,24 @@
 import { useState } from 'react'
 import { AppearancePanel } from './AppearancePanel'
 import { ChannelsPanel } from './ChannelsPanel'
+import { McpPanel } from './McpPanel'
 import { MemoryPanel } from './MemoryPanel'
+import { ShortcutsPanel } from './ShortcutsPanel'
 import { SkillsPanel } from './SkillsPanel'
+import { TaskSoundSettings } from './TaskSoundSettings'
+import { UiKitPreview } from './UiKitPreview'
 
-type Section = 'appearance' | 'channels' | 'memory' | 'skills'
+type Section = 'appearance' | 'shortcuts' | 'sound' | 'channels' | 'mcp' | 'memory' | 'skills' | 'ui'
 
 const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: 'appearance', label: '外观' },
+  { id: 'shortcuts', label: '快捷键' },
+  { id: 'sound', label: '声音' },
   { id: 'channels', label: '模型渠道' },
+  { id: 'mcp', label: 'MCP 服务器' },
   { id: 'memory', label: '长期记忆' },
   { id: 'skills', label: '技能' },
+  { id: 'ui', label: '界面组件' },
 ]
 
 interface SettingsViewProps {
@@ -45,9 +53,13 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
 
       <div className="settings-content">
         {section === 'appearance' ? <AppearancePanel /> : null}
+        {section === 'shortcuts' ? <ShortcutsPanel /> : null}
+        {section === 'sound' ? <TaskSoundSettings /> : null}
         {section === 'channels' ? <ChannelsPanel /> : null}
+        {section === 'mcp' ? <McpPanel /> : null}
         {section === 'memory' ? <MemoryPanel /> : null}
         {section === 'skills' ? <SkillsPanel /> : null}
+        {section === 'ui' ? <UiKitPreview /> : null}
       </div>
     </div>
   )

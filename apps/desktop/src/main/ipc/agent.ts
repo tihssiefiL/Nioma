@@ -1,8 +1,18 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { ipcMain } from 'electron'
-import { AGENT_IPC } from '@nioma/protocol'
-import type { AgentContext, AgentGrant, AttachmentInfo, RuntimeEvent } from '@nioma/protocol'
+import {
+  AGENT_IPC,
+  normalizeMcpSessionChoice,
+  pickChannelModel,
+  providerRequiresKey,
+} from '@nioma/protocol'
+import type {
+  AgentChannel,
+  AgentContext,
+  AgentGrant,
+  AttachmentInfo,
+  McpRunPlan,
+  RuntimeEvent,
+} from '@nioma/protocol'
 import type { AgentRuntimeClient } from '../runtime/agent-runtime-client'
 import { projectGrants, deriveSessionTitle, ProjectSessionStore } from '../services/project-session-store'
 import { loadContextFiles } from '../services/context-files'
@@ -14,21 +24,53 @@ import { inferMemories } from '../services/memory-infer'
 import type { SkillStore } from '../services/skill-store'
 import type { InteractionBroker } from '../services/interaction-broker'
 import type { AttachmentService } from '../services/attachment-service'
+import type { ReferenceService } from '../services/reference-service'
+import type { ProjectTodoStore } from '../services/project-todo-store'
+import type { SessionTaskStore } from '../services/session-task-store'
+import type { McpStore } from '../services/mcp-store'
+import type { SessionRecord } from '../services/project-session-store'
+import { readProjectInstructions } from '../services/project-instructions'
 
-/** Read NIOMA.md from each project root and concatenate with a header. */
-function readProjectInstructions(roots: string[]): string {
-  const blocks: string[] = []
-  for (const root of roots) {
-    const path = join(root, 'NIOMA.md')
-    if (!existsSync(path)) continue
-    try {
-      const text = readFileSync(path, 'utf8').trim()
-      if (text) blocks.push(text)
-    } catch {
-      // Skip unreadable instruction files.
-    }
+/**
+ * Channel + model + working directory for a session's model calls. Shared by
+ * send, context reads and compaction so a rebind applies to all of them. The
+ * session's own modelId wins, with the channel's first model as fallback when
+ * that model was removed from the channel.
+ */
+function resolveSessionTarget(
+  service: ChannelService,
+  store: ProjectSessionStore,
+  sessionId: unknown,
+): { sessionId: string; channel: AgentChannel; projectRoot?: string } {
+  if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+  const session = store.getSession(sessionId)
+  if (!session) throw new Error('会话不存在，请刷新会话列表')
+
+  const channelId = session.channelId || service.list()[0]?.id
+  if (!channelId) throw new Error('请先在设置里添加模型渠道')
+  const target = service.getTarget(channelId)
+  if (!target) throw new Error('当前会话绑定的模型渠道已不存在，请在对话顶部重新选择')
+  // Local servers (Ollama, self-hosted gateways) legitimately need no key;
+  // cloud vendors still refuse to run half-configured.
+  if (!target.apiKey && providerRequiresKey(target.provider)) {
+    throw new Error('渠道尚未配置 API Key')
   }
-  return blocks.join('\n\n')
+
+  const modelId = pickChannelModel(target.models, session.modelId)
+  if (!modelId) throw new Error('该渠道还没有添加模型，请先在设置里补充')
+
+  const project = session.mode === 'agent' ? store.getProject(session.projectId) : undefined
+
+  return {
+    sessionId,
+    channel: {
+      provider: target.provider,
+      baseUrl: target.baseUrl,
+      modelId,
+      apiKey: target.apiKey ?? '',
+    },
+    ...(project ? { projectRoot: project.root } : {}),
+  }
 }
 
 export function registerAgentIpc(
@@ -42,7 +84,44 @@ export function registerAgentIpc(
   fileService: FileService,
   interactions: InteractionBroker,
   attachmentService: AttachmentService,
+  referenceService: ReferenceService,
+  todoStore?: ProjectTodoStore,
+  mcpStore?: McpStore,
+  taskStore?: SessionTaskStore,
+  /** Called with each stopped run id so delegated children can be stopped too. */
+  onRunStopped?: (runId: string) => Promise<void> | void,
 ): void {
+  /**
+   * Snapshot the session's MCP choice into the run plan. `off`, chat mode and a
+   * catalog with no enabled server all collapse to「注册零个服务器」, so the
+   * runtime never opens a connection the user did not ask for.
+   */
+  const resolveMcpPlan = (session: SessionRecord): McpRunPlan => {
+    const servers = mcpStore?.list() ?? []
+    const choice = normalizeMcpSessionChoice(
+      session.mcp,
+      servers.map((server) => server.name),
+    )
+    if (session.mode === 'chat' || choice.mode === 'off') return { mode: 'off', servers: [] }
+
+    const enabled = servers.filter((server) => server.enabled !== false)
+    if (choice.mode === 'auto') return { mode: 'auto', servers: enabled }
+
+    return {
+      mode: 'picked',
+      servers: enabled.filter((server) => choice.servers.includes(server.name)),
+    }
+  }
+
+  /**
+   * Todos are project-scoped, so every session of the project sees the same
+   * list. Drain a legacy per-session list first so an upgrade never loses it.
+   */
+  const projectTodos = (projectId: string, sessionId: string): AgentContext['todos'] => {
+    if (!todoStore) return []
+    todoStore.migrateSession(sessionId, projectId)
+    return todoStore.list(projectId)
+  }
   ipcMain.handle(
     AGENT_IPC.SEND,
     async (_event, input: unknown, sessionId: unknown, referencedPaths: unknown, attachmentIds: unknown) => {
@@ -68,7 +147,9 @@ export function registerAgentIpc(
 
     const target = service.getTarget(channelId)
     if (!target) throw new Error('当前会话绑定的模型渠道已不存在，请在对话顶部重新选择')
-    if (!target.apiKey) throw new Error('渠道尚未配置 API Key')
+    if (!target.apiKey && providerRequiresKey(target.provider)) {
+      throw new Error('渠道尚未配置 API Key')
+    }
 
     // Agent runs are scoped to the session's bound project; chat runs get no
     // file grants and no project instructions/skills at all.
@@ -106,6 +187,14 @@ export function registerAgentIpc(
       )
     }
 
+    // 会话级外部路径引用只给只读授权：Agent 能读、能检索，不能写入、不能在
+    // 这些目录里执行命令（bash 不拿引用 grant，见 runtime/agent.ts）。
+    if (session.mode === 'agent') {
+      for (const ref of referenceService.grantRoots(sessionId)) {
+        grants.push({ root: ref.root, mode: 'read', source: 'session-reference' })
+      }
+    }
+
     // Conservative auto-inference: explicit remember/preference statements
     // become low-confidence inferred entries before the run starts, so the
     // current turn already sees them in context.
@@ -133,16 +222,38 @@ export function registerAgentIpc(
         ? loadContextFiles(boundProject.root, boundProject.contextFiles, fileService)
         : []
 
+    // 引用声明只给 agent 模式：chat 模式没有任何工具，声明「可读」只会诱导模型
+    // 尝试调用不存在的 read。不可读的引用也不声明，避免模型反复重试必然失败的路径。
+    const referencePaths = session.mode === 'agent' ? referenceService.readablePaths(sessionId) : []
+
     const context: AgentContext = {
       projectInstructions: readProjectInstructions(scopeProjects.map((project) => project.root)),
       memory: scopedMemory,
+      todos: boundProject ? projectTodos(boundProject.id, sessionId) : [],
+      // 会话步骤计划只对当前会话成立，不进项目桶，也不跨会话继承。
+      tasks: taskStore ? taskStore.list(sessionId) : [],
       skills:
         session.mode === 'agent'
           ? skillStore.withProjects(scopeProjects.map((project) => project.root)).list()
           : [],
       ...(sessionFiles.length > 0 ? { sessionFiles } : {}),
       ...(projectFiles.length > 0 ? { projectFiles } : {}),
+      ...(referencePaths.length > 0 ? { referencePaths } : {}),
     }
+
+    const selectedModel = pickChannelModel(target.models, session.modelId)
+    if (!selectedModel) throw new Error('该渠道还没有添加模型，请先在设置里补充')
+
+    // 回退过的会话要从分支点继续：把当前分支末轮的 Pi leaf id 交给 runtime，
+    // 由它在 append 之前把 leaf 移回去。旧记录没有 leaf id 时用「第 N 条用户
+    // 消息之前」兜底（Pi 每轮一条）。没回退过的会话不干预，保持原行为。
+    const branch = sessionLog.readSession(sessionId)
+    const lastVisible = branch.turns[branch.turns.length - 1]
+    const startPoint = !branch.branched
+      ? {}
+      : lastVisible?.piLeafId
+        ? { piStartLeafId: lastVisible.piLeafId }
+        : { piStartBeforeIndex: branch.turns.length }
 
     const result = await runtime.startRun({
       sessionId,
@@ -150,13 +261,15 @@ export function registerAgentIpc(
       channel: {
         provider: target.provider,
         baseUrl: target.baseUrl,
-        modelId: target.modelId,
-        apiKey: target.apiKey,
+        modelId: selectedModel,
+        apiKey: target.apiKey ?? '',
       },
       grants,
       attachments,
       context,
       mode: session.mode,
+      mcp: resolveMcpPlan(session),
+      ...startPoint,
     })
 
     sessionLog.appendTurnStart(sessionId, result.runId, input.trim(), attachmentInfo)
@@ -170,11 +283,24 @@ export function registerAgentIpc(
     return result
   })
 
-  ipcMain.handle(AGENT_IPC.STOP, () => {
+  ipcMain.handle(AGENT_IPC.STOP, async (_event, sessionId?: unknown) => {
     // A pending approval/question belongs to the run being stopped: resolve it
     // instead of leaving the runtime blocked on a dialog the user dismissed.
-    interactions.cancelAll()
-    return runtime.cancelRun()
+    const target = typeof sessionId === 'string' && sessionId ? sessionId : undefined
+
+    if (!target) {
+      // Esc with no session in hand: stop everything, children included.
+      interactions.cancelAll()
+      const runIds = await runtime.cancelAllRuns()
+      for (const runId of runIds) await onRunStopped?.(runId)
+      return
+    }
+
+    const runId = await runtime.cancelSession(target)
+    if (!runId) return
+    // Only this run's dialogs, not a child's unrelated question.
+    interactions.cancelRun(runId)
+    await onRunStopped?.(runId)
   })
   ipcMain.handle(AGENT_IPC.PENDING, () => interactions.listPending())
   ipcMain.handle(AGENT_IPC.RESPOND, (_event, interactionId: unknown, payload: unknown) => {
@@ -184,4 +310,25 @@ export function registerAgentIpc(
     return interactions.respond(interactionId, payload)
   })
   ipcMain.handle(AGENT_IPC.POLL, () => drainEvents())
+
+  // Context ring under the composer: read-only, no model call.
+  ipcMain.handle(AGENT_IPC.CONTEXT, (_event, sessionId: unknown) => {
+    const target = resolveSessionTarget(service, store, sessionId)
+    return runtime.getContext({
+      sessionId: target.sessionId,
+      channel: target.channel,
+      ...(target.projectRoot ? { cwd: target.projectRoot } : {}),
+    })
+  })
+
+  // Manual compaction: the runtime answers immediately and reports the
+  // summary outcome through a context.compacted event.
+  ipcMain.handle(AGENT_IPC.COMPACT, (_event, sessionId: unknown) => {
+    const target = resolveSessionTarget(service, store, sessionId)
+    return runtime.compactContext({
+      sessionId: target.sessionId,
+      channel: target.channel,
+      ...(target.projectRoot ? { cwd: target.projectRoot } : {}),
+    })
+  })
 }

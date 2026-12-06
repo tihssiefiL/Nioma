@@ -1,14 +1,12 @@
-import { dialog, ipcMain } from 'electron'
+import { join } from 'node:path'
+import { dialog, ipcMain, shell } from 'electron'
 import { ATTACHMENT_IPC } from '@nioma/protocol'
 import type { AttachmentInfo, AttachmentPreview, FileNode, FilePreview } from '@nioma/protocol'
 import type { AttachmentService } from '../services/attachment-service'
+import { openInFileManager } from '../services/file-manager'
 import type { ProjectSessionStore } from '../services/project-session-store'
-
-function assertSession(store: ProjectSessionStore, value: unknown): string {
-  if (typeof value !== 'string' || !value) throw new Error('会话 ID 无效')
-  if (!store.getSession(value)) throw new Error('会话不存在，请刷新会话列表')
-  return value
-}
+import { assertSession } from './session-guard'
+import { assertInsideGrant } from '../services/workspace'
 
 function assertText(value: unknown, message: string): string {
   if (typeof value !== 'string' || !value) throw new Error(message)
@@ -61,6 +59,20 @@ export function registerAttachmentIpc(
     },
   )
 
+  ipcMain.handle(
+    ATTACHMENT_IPC.CREATE_FILE,
+    (_event, sessionId: unknown, data: unknown, name: unknown, mimeType: unknown): AttachmentInfo => {
+      const id = assertSession(store, sessionId)
+      if (typeof data !== 'string') throw new Error('附件数据必须是 base64 字符串')
+      return service.createFile(
+        id,
+        data,
+        typeof name === 'string' ? name : undefined,
+        typeof mimeType === 'string' && mimeType ? mimeType : undefined,
+      )
+    },
+  )
+
   ipcMain.handle(ATTACHMENT_IPC.LIST, (_event, sessionId: unknown): AttachmentInfo[] => {
     return service.list(assertSession(store, sessionId))
   })
@@ -98,6 +110,68 @@ export function registerAttachmentIpc(
     (_event, sessionId: unknown, path: unknown): void => {
       const id = assertSession(store, sessionId)
       service.removeGenerated(id, assertText(path, '文件路径无效'))
+    },
+  )
+
+  // 「添加到对话」：渲染层只给项目 id 与项目内相对路径，绝对路径在这里解析，
+  // 否则附件导入会变成任意文件读取入口。
+  ipcMain.handle(
+    ATTACHMENT_IPC.IMPORT_PROJECT_FILE,
+    (_event, sessionId: unknown, projectId: unknown, path: unknown): AttachmentInfo[] => {
+      const id = assertSession(store, sessionId)
+      if (typeof projectId !== 'string' || !projectId) throw new Error('项目 ID 无效')
+      const project = store.getProject(projectId)
+      if (!project) throw new Error('项目不存在')
+
+      const grant = {
+        root: project.root,
+        mode: 'read' as const,
+        source: 'project' as const,
+        grantedAt: project.createdAt,
+      }
+      const absolute = assertInsideGrant(
+        join(project.root, assertText(path, '文件路径无效')),
+        [grant],
+      ).absolute
+      return service.importPaths(id, [absolute])
+    },
+  )
+
+  ipcMain.handle(
+    ATTACHMENT_IPC.OPEN,
+    async (_event, sessionId: unknown, attachmentId: unknown): Promise<void> => {
+      const id = assertSession(store, sessionId)
+      const path = service.filePathFor(id, assertText(attachmentId, '附件 ID 无效'))
+      const message = await shell.openPath(path)
+      if (message) throw new Error(message)
+    },
+  )
+
+  ipcMain.handle(
+    ATTACHMENT_IPC.OPEN_GENERATED,
+    async (_event, sessionId: unknown, path: unknown): Promise<void> => {
+      const id = assertSession(store, sessionId)
+      const absolute = service.generatedFilePath(id, assertText(path, '文件路径无效'))
+      const message = await shell.openPath(absolute)
+      if (message) throw new Error(message)
+    },
+  )
+
+  ipcMain.handle(
+    ATTACHMENT_IPC.OPEN_IN_FILE_MANAGER,
+    async (_event, sessionId: unknown, attachmentId: unknown): Promise<void> => {
+      const id = assertSession(store, sessionId)
+      const path = service.filePathFor(id, assertText(attachmentId, '附件 ID 无效'))
+      await openInFileManager(path)
+    },
+  )
+
+  ipcMain.handle(
+    ATTACHMENT_IPC.OPEN_GENERATED_IN_FILE_MANAGER,
+    async (_event, sessionId: unknown, path: unknown): Promise<void> => {
+      const id = assertSession(store, sessionId)
+      const absolute = service.generatedFilePath(id, assertText(path, '文件路径无效'))
+      await openInFileManager(absolute)
     },
   )
 }

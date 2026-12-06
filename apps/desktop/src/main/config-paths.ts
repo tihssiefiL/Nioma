@@ -16,3 +16,17 @@ export function getChannelsPath(): string {
 export function getSecretsPath(): string {
   return join(getConfigDir(), 'secrets.json')
 }
+
+/** MCP servers Nioma manages, in the portable `mcpServers` shape. */
+export function getMcpPath(): string {
+  return join(getConfigDir(), 'mcp.json')
+}
+
+/**
+ * Pi's runtime home inside Nioma's config dir. The Agent process points
+ * `PI_CODING_AGENT_DIR` here so the Pi CLI's own `~/.pi/agent` (mcp.json,
+ * settings, skills, crash log) can never leak into or be written by Nioma.
+ */
+export function getPiAgentDir(): string {
+  return join(getConfigDir(), 'pi')
+}

@@ -62,6 +62,23 @@ describe('FileService', () => {
     expect(() => new FileService().read(root, '../etc/passwd')).toThrow()
   })
 
+  it('reports a missing file plainly instead of a raw lstat error', () => {
+    const root = createProject()
+    const files = new FileService()
+    writeFileSync(join(root, 'gone.txt'), 'bye')
+    const removed = join(root, 'gone.txt')
+    rmSync(removed)
+
+    // The list can be stale (revert/agent delete), so the read must not surface
+    // "ENOENT: no such file or directory, lstat …".
+    expect(() => files.read(root, 'gone.txt')).toThrow('文件不存在，可能已被删除或撤销')
+    try {
+      files.read(root, 'gone.txt')
+    } catch (error) {
+      expect((error as Error).message).not.toContain('ENOENT')
+    }
+  })
+
   it('creates nested files without overwriting or escaping the project', () => {
     const root = createProject()
     const files = new FileService()
@@ -196,5 +213,54 @@ describe('FileService', () => {
     )
     expect(() => files.importDropped(root, [join(source, 'missing.txt')])).toThrow()
     expect(existsSync(join(root, 'f0.txt'))).toBe(false)
+  })
+})
+
+describe('FileService.move', () => {
+  it('renames in place and returns the new relative path', () => {
+    const root = createProject()
+    const files = new FileService()
+
+    const next = files.move(root, 'README.md', 'GUIDE.md')
+
+    expect(next).toBe('GUIDE.md')
+    expect(existsSync(join(root, 'README.md'))).toBe(false)
+    expect(readFileSync(join(root, 'GUIDE.md'), 'utf8')).toBe('# hello\n')
+  })
+
+  it('moves into an existing folder', () => {
+    const root = createProject()
+    const files = new FileService()
+
+    const next = files.move(root, 'README.md', 'src/README.md')
+
+    expect(next).toBe('src/README.md')
+    expect(readFileSync(join(root, 'src', 'README.md'), 'utf8')).toBe('# hello\n')
+  })
+
+  it('refuses to overwrite an existing file at the target', () => {
+    const root = createProject()
+    const files = new FileService()
+
+    expect(() => files.move(root, 'README.md', 'src/a.ts')).toThrow('同名文件')
+    expect(existsSync(join(root, 'README.md'))).toBe(true)
+  })
+
+  it('refuses a target folder that does not exist', () => {
+    const root = createProject()
+    const files = new FileService()
+
+    expect(() => files.move(root, 'README.md', 'nope/README.md')).toThrow('目标文件夹不存在')
+    expect(existsSync(join(root, 'README.md'))).toBe(true)
+  })
+
+  it('rejects escaping the project root and moving directories', () => {
+    const root = createProject()
+    const files = new FileService()
+
+    expect(() => files.move(root, 'README.md', '../escape.md')).toThrow()
+    expect(() => files.move(root, 'README.md', '/tmp/escape.md')).toThrow('相对文件路径')
+    expect(() => files.move(root, 'src', 'src2')).toThrow('不能对目录操作')
+    expect(existsSync(join(root, 'README.md'))).toBe(true)
   })
 })

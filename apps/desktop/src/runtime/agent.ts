@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   createHostRequest,
   createRuntimeResponse,
+  DELEGATION_DEFAULT_TIMEOUT_MS,
   describeError,
   isRuntimeRequest,
   isRuntimeResponse,
@@ -11,9 +13,12 @@ import {
   type AgentGrant,
   type ApprovalAnswer,
   type AskUserAnswer,
+  type DelegationOutcome,
   type SessionMode,
   type HostMethod,
   type HostPayloadMap,
+  type HostResultMap,
+  type McpRunPlan,
   type RuntimeEvent,
   type RuntimeAttachment,
   type RuntimeRequest,
@@ -22,19 +27,48 @@ import {
   type Usage,
   type WebSearchResult,
 } from '@nioma/protocol'
-import type { AgentSession } from '@earendil-works/pi-coding-agent'
+import { CHANNEL_VENDORS, isProviderType } from '@nioma/protocol'
+import {
+  buildChannelRunModel,
+  buildProviderRegistration,
+  registrationApiKey,
+} from '../main/services/channel-model'
+import type { AgentSession, ExtensionFactory } from '@earendil-works/pi-coding-agent'
 import { toReal, type WorkspaceGrant } from '../main/services/workspace'
-import { getConfigDir } from '../main/config-paths'
+import { getConfigDir, getPiAgentDir } from '../main/config-paths'
+import { buildMcpRuntimePlan, type McpRuntimePlan } from '../main/services/mcp-plan'
 import { compactToolInput, summarizeToolResult } from '../main/services/tool-events'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { createToolGuard, withSpill } from '../main/services/tool-governance'
-import { buildPrompt } from '../main/services/prompt-context'
+import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
 import { createWebSearchTool } from '../main/services/granted-web-search'
 import { createAskUserTool } from '../main/services/granted-ask-user'
+import { createMemoryTools } from '../main/services/memory-tools'
+import { createTodoTools } from '../main/services/todo-tools'
+import { createTaskTools } from '../main/services/task-tools'
+import { createDelegationTools } from '../main/services/granted-delegation'
 import { ProcessRegistry, processRegistryPath } from '../main/services/process-registry'
 import { appendAudit } from '../main/services/audit-log'
+import {
+  openPiSessionManager,
+  piSessionDir,
+  piSessionRoot,
+  recordedPiSession,
+  recordPiSession,
+} from '../main/services/pi-session-store'
+
+/**
+ * Nioma owns its Pi runtime home. Pi's own `~/.pi/agent` holds the CLI's
+ * settings, skills, crash log and `mcp.json`; letting the Agent process read it
+ * would run servers the settings panel never showed and cannot switch off.
+ * Set before Pi is loaded, so `getAgentDir()` (and therefore the MCP extension's
+ * `mcp.json` lookup) resolves inside Nioma's config dir.
+ */
+if (!process.env.PI_CODING_AGENT_DIR) {
+  process.env.PI_CODING_AGENT_DIR = getPiAgentDir()
+}
 
 interface BootstrapMessage {
   type: 'bootstrap'
@@ -44,6 +78,8 @@ interface BootstrapMessage {
 interface ActiveRun {
   session: AgentSession
   cancelled: boolean
+  /** Owning conversation; a session may only have one run in flight. */
+  sessionId: string
 }
 
 export interface AgentRunOptions {
@@ -52,10 +88,31 @@ export interface AgentRunOptions {
   context?: AgentContext
   /** Chat mode runs with an empty tool allowlist (pure conversation). */
   mode?: SessionMode
+  /** MCP servers this run may use; absent means none. */
+  mcp?: McpRunPlan
+  /** Branch position this turn continues from (see `startRun.piStartLeafId`). */
+  piStartLeafId?: string | null
+  /** Legacy branch position by user-message index. */
+  piStartBeforeIndex?: number
 }
 
 let port: Electron.MessagePortMain | null = null
-let activeRun: ActiveRun | null = null
+/**
+ * Runs currently executing, keyed by runId.
+ *
+ * More than one can be alive: a delegated child session runs in this same
+ * process while its parent sits inside a tool call waiting for it. Everything
+ * else that used to be global per run (spill dir, backups, process ledger) is
+ * already keyed by runId/sessionId, so only the bookkeeping lived here.
+ */
+const runs = new Map<string, ActiveRun>()
+/** Sessions whose transcript is being rewritten by a manual compaction. */
+const compacting = new Set<string>()
+/**
+ * Hard ceiling on concurrent runs. A desktop app has one foreground task plus a
+ * handful of children; anything beyond this is a runaway loop, not throughput.
+ */
+const MAX_CONCURRENT_RUNS = 6
 
 /** Pending reverse-RPC calls to the host (main process). */
 const hostPending = new Map<
@@ -78,6 +135,144 @@ function registryFor(sessionId: string): ProcessRegistry {
   )
   registries.set(sessionId, registry)
   return registry
+}
+
+type PiModule = typeof import('@earendil-works/pi-coding-agent')
+
+/** Pi session API bound to Nioma's own per-session transcript directory. */
+function piSessions(pi: PiModule) {
+  return {
+    open: (path: string, dir: string, cwd: string) => pi.SessionManager.open(path, dir, cwd),
+    create: (cwd: string, dir: string) => pi.SessionManager.create(cwd, dir),
+  }
+}
+
+/** Provider id Nioma registers for the current channel inside Pi's runtime. */
+const NIOMA_PROVIDER_ID = 'nioma'
+
+/**
+ * Headers a gateway needs on every request. OpenCode Go routes a conversation
+ * by the `x-opencode-session` header, which Pi's own provider would have added;
+ * Nioma registers its own provider, so it adds the header itself. The header
+ * name comes from the vendor table so other gateways stay correct.
+ */
+function gatewayHeaders(channel: AgentChannel, sessionId: string): Record<string, string> {
+  const header = isProviderType(channel.provider)
+    ? CHANNEL_VENDORS[channel.provider].sessionHeader
+    : undefined
+  return header ? { [header]: sessionId } : {}
+}
+
+/**
+ * Turn one saved channel into a model Pi can run.
+ *
+ * The channel owns the endpoint and transport: Nioma registers it as its own
+ * provider so any OpenAI/Anthropic-compatible URL works, including the ones Pi
+ * has no catalog entry for. Pi's built-in catalog still contributes the real
+ * context window, cost, modality and per-model quirk flags when the
+ * vendor+model happens to be known, which keeps the composer's context ring
+ * honest and serves catalogued models the way Pi itself would.
+ */
+async function resolveModel(
+  channel: AgentChannel,
+  pi: PiModule,
+  hasImages: boolean,
+  sessionId: string,
+) {
+  const modelRuntime = await pi.ModelRuntime.create()
+  // Metadata (window/cost/modality) comes from Pi's catalog. Some vendors use a
+  // different catalog id than Nioma's vendor id, hence catalogProvider.
+  const catalogProvider = isProviderType(channel.provider)
+    ? (CHANNEL_VENDORS[channel.provider].catalogProvider ?? channel.provider)
+    : undefined
+  const known = catalogProvider
+    ? modelRuntime.getModel(catalogProvider, channel.modelId)
+    : undefined
+
+  const model = buildChannelRunModel({
+    channel,
+    providerId: NIOMA_PROVIDER_ID,
+    ...(known ? { known } : {}),
+    hasImages,
+  })
+
+  // The registration mirrors Pi's provider config; the catalog passthrough
+  // fields are validated by Pi itself, so only the call site needs the cast.
+  modelRuntime.registerProvider(
+    NIOMA_PROVIDER_ID,
+    buildProviderRegistration(model, registrationApiKey(channel) || undefined, {
+      headers: gatewayHeaders(channel, sessionId),
+      ...(known ? { known } : {}),
+    }) as unknown as Parameters<typeof modelRuntime.registerProvider>[1],
+  )
+
+  return { model, modelRuntime }
+}
+
+/**
+ * Register this run's MCP servers with the MCP extension.
+ *
+ * Servers are registered (not written to `mcp.json`) so the exposure and the
+ * server set can change per run: the session's choice decides both, and a
+ * disabled server never gets a connection attempt. A rejected registration only
+ * costs that one server — the extension loader would otherwise abort the whole
+ * session.
+ */
+function createMcpRegistrar(plan: McpRuntimePlan): ExtensionFactory {
+  return (extensionPi) => {
+    for (const registration of plan.registrations) {
+      try {
+        extensionPi.registerMcpServer(
+          registration.name,
+          // Our shape mirrors Pi's `McpServerConfig`; the stdio/http union is
+          // re-validated by Pi on registration.
+          registration.config as unknown as Parameters<typeof extensionPi.registerMcpServer>[1],
+        )
+      } catch (error) {
+        console.warn(
+          `[AgentRuntime] MCP server "${registration.name}" was not registered:`,
+          error instanceof Error ? error.message : String(error),
+        )
+      }
+    }
+  }
+}
+
+/**
+ * Pi's resource loader owns the system prompt. Static Nioma framing goes in
+ * as an appended section, so the kept transcript holds only real turns.
+ *
+ * It also owns the extensions, which is where MCP enters: the built-in MCP
+ * extension connects the servers the registrar above announces, and nothing is
+ * loaded at all when a run uses no MCP server.
+ */
+async function createContextLoader(
+  pi: PiModule,
+  cwd: string,
+  preamble: string,
+  mcp: McpRuntimePlan,
+) {
+  const agentDir = pi.getAgentDir()
+  const settingsManager = pi.SettingsManager.create(cwd, agentDir)
+
+  const extensionFactories: ExtensionFactory[] = []
+  if (mcp.registrations.length > 0) {
+    extensionFactories.push(pi.createMcpExtension(), createMcpRegistrar(mcp))
+    // Auto mode registers servers deferred: their tools stay out of the prompt
+    // and become reachable only through `tool_search`, so the extension that
+    // registers that tool has to be part of the run as well.
+    if (mcp.needsToolSearch) extensionFactories.push(pi.createToolSearchExtension())
+  }
+
+  const resourceLoader = new pi.DefaultResourceLoader({
+    cwd,
+    agentDir,
+    settingsManager,
+    appendSystemPrompt: [preamble],
+    ...(extensionFactories.length > 0 ? { extensionFactories } : {}),
+  })
+  await resourceLoader.reload()
+  return { resourceLoader, settingsManager }
 }
 
 function requestHost<M extends HostMethod>(
@@ -106,6 +301,34 @@ function handleHostResponse(response: RuntimeResponse): void {
   clearTimeout(pending.timer)
   if (response.ok) pending.resolve(response.result)
   else pending.reject(new Error(response.error?.message ?? 'Host request failed'))
+}
+
+/** Host methods whose scope is decided by the running session, not the model. */
+type SessionBoundHostMethod =
+  | 'memoryList'
+  | 'memoryAdd'
+  | 'memoryUpdate'
+  | 'memoryRemove'
+  | 'todoList'
+  | 'todoAdd'
+  | 'todoToggle'
+  | 'todoRemove'
+  | 'taskList'
+  | 'taskPlan'
+  | 'taskSetStatus'
+  | 'taskClear'
+
+/**
+ * Session-bound host call: memory and todo tools never see a session id, so it
+ * is injected here exactly once for every call.
+ */
+function callSessionHost<M extends SessionBoundHostMethod>(
+  sessionId: string,
+  method: M,
+  payload: Omit<HostPayloadMap[M], 'sessionId'>,
+): Promise<HostResultMap[M]> {
+  const full = { sessionId, ...payload } as HostPayloadMap[M]
+  return requestHost(method, full) as Promise<HostResultMap[M]>
 }
 
 function respond(response: RuntimeResponse): void {
@@ -140,6 +363,72 @@ function collectUsage(session: AgentSession): Usage | undefined {
   }
 }
 
+/**
+ * Pi prefixes its compaction failures with an English reason
+ * (`Auto-compaction failed: …`). The toast already carries the code and the
+ * Chinese message, so the prefix is dropped and only the cause is kept.
+ */
+function stripCompactionPrefix(message: string): string {
+  return message.replace(
+    /^(?:Auto-compaction failed|Context overflow recovery failed|Compaction failed):\s*/,
+    '',
+  )
+}
+
+/** Structural view of Pi's thinking blocks; nothing else is needed here. */
+interface ThinkingBlockLike {
+  type?: string
+  thinking?: string
+  redacted?: boolean
+}
+
+/**
+ * Join this turn's reasoning into one block.
+ *
+ * The transcript wins over the delta stream: it also holds segments produced
+ * before the renderer reconnected, and it is what gets persisted. The streamed
+ * buffer is the fallback for a run whose blocks never reached `messages` (a
+ * failed turn can dispose the session early).
+ *
+ * Redacted reasoning keeps an opaque payload in `thinkingSignature`, so only
+ * the fact of filtering is reported, never the payload.
+ */
+function collectThinking(
+  messages: readonly unknown[],
+  fromIndex: number,
+  streamed: string,
+): { thinking: string; redacted: boolean } {
+  const parts: string[] = []
+  let sawRedacted = false
+
+  for (const raw of messages.slice(fromIndex)) {
+    const message = raw as { role?: string; content?: unknown }
+    if (message.role !== 'assistant' || !Array.isArray(message.content)) continue
+    for (const block of message.content as ThinkingBlockLike[]) {
+      if (block?.type !== 'thinking') continue
+      if (block.redacted) {
+        sawRedacted = true
+        continue
+      }
+      const text = typeof block.thinking === 'string' ? block.thinking.trim() : ''
+      if (text) parts.push(text)
+    }
+  }
+
+  const thinking = parts.join('\n\n') || streamed.trim()
+  // A provider may mix filtered and visible blocks: showing the visible ones is
+  // correct, so only call it redacted when nothing readable survived.
+  return { thinking, redacted: sawRedacted && !thinking }
+}
+
+/** True when this session already owns a run in flight (its transcript is live). */
+function hasRunForSession(sessionId: string): boolean {
+  for (const run of runs.values()) {
+    if (run.sessionId === sessionId) return true
+  }
+  return false
+}
+
 function fail(request: RuntimeRequest, code: string, message: string): void {
   respond(createRuntimeResponse(request.id, false, undefined, { code, message }))
 }
@@ -150,10 +439,24 @@ async function runAgent(
   input: string,
   channel: AgentChannel,
   options: AgentRunOptions,
+  startedAt: number,
 ): Promise<void> {
   let session: AgentSession | null = null
   let unsubscribe: (() => void) | null = null
+  let sessionFile: string | undefined
   let seq = 0
+  let thinkingBuffer = ''
+  // Pi leaf ids bracketing this turn. The end id is what a fork anchors on:
+  // "copy up to turn N" is the transcript path ending at this entry.
+  let piLeafIdBefore: string | undefined
+  let piLeafId: string | undefined
+
+  // One measurement point for both the success and failure paths, so a failed
+  // turn still reports how long it ran instead of showing an empty footer.
+  const timing = (): { startedAt: number; finishedAt: number; durationMs: number } => {
+    const finishedAt = Date.now()
+    return { startedAt, finishedAt, durationMs: Math.max(0, finishedAt - startedAt) }
+  }
 
   const grants: WorkspaceGrant[] = options.grants.map((grant) => ({
     root: grant.root,
@@ -164,7 +467,7 @@ async function runAgent(
 
   try {
     const pi = await import('@earendil-works/pi-coding-agent')
-    const { createAgentSession, ModelRuntime, SessionManager } = pi
+    const { createAgentSession } = pi
     const { createGrantedReadTool, createGrantedGrepTool, createGrantedFindTool } = await import(
       '../main/services/granted-tools'
     )
@@ -193,13 +496,6 @@ async function runAgent(
       { root: toReal(spillRoot), mode: 'read', source: 'system', grantedAt: Date.now() },
     ]
 
-    const modelRuntime = await ModelRuntime.create()
-    await modelRuntime.setRuntimeApiKey(channel.provider, channel.apiKey)
-
-    const builtin = modelRuntime.getModel(channel.provider, channel.modelId)
-    const api =
-      builtin?.api ??
-      (channel.provider === 'anthropic' ? 'anthropic-messages' : 'openai-completions')
     const promptImages = (options.attachments ?? [])
       .filter((attachment) => attachment.kind === 'image' && attachment.data)
       .map((attachment) => ({
@@ -208,28 +504,20 @@ async function runAgent(
         mimeType: attachment.mimeType,
       }))
 
-    const model = builtin
-      ? { ...builtin, baseUrl: channel.baseUrl }
-      : {
-          id: channel.modelId,
-          name: channel.modelId,
-          api,
-          provider: channel.provider,
-          baseUrl: channel.baseUrl,
-          // Unknown OpenAI-compatible models have no local capability
-          // metadata. Advertise image input only when this run actually has
-          // images; the provider remains the final authority on support.
-          input: (promptImages.length > 0 ? ['text', 'image'] : ['text']) as Array<'text' | 'image'>,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          reasoning: false,
-          contextWindow: 128_000,
-          maxTokens: 8_192,
-        }
+    const { model, modelRuntime } = await resolveModel(
+      channel,
+      pi,
+      promptImages.length > 0,
+      sessionId,
+    )
 
+    // 读类工具（read / grep / find）可以进引用目录；写类与 bash 不行：
+    // `assertInsideGrant` 只看前缀不看 mode，把只读引用交给 bash 等于允许
+    // 在外部目录里 rm / git checkout，只读语义就失效了。
     const rawTools = [
       createGrantedReadTool(readGrants, pi),
-      createGrantedGrepTool(grants, pi),
-      createGrantedFindTool(grants, pi),
+      createGrantedGrepTool(readGrants, pi),
+      createGrantedFindTool(readGrants, pi),
       createGrantedWriteTool(grants, collector, pi),
       createGrantedEditTool(grants, collector, pi),
       createGrantedBashTool(grants, pi, {
@@ -237,7 +525,34 @@ async function runAgent(
         runId,
         registry,
         audit: appendAudit,
-        approve: async ({ command, cwd, assessment, preview }) => {
+        approve: async ({ command, cwd, assessment, preview, writeScope }) => {
+          // A write-scope request is a directory grant, not a command-risk
+          // verdict, so it carries its own signature (the path) and lets the
+          // session allowlist remember "this path was approved before".
+          if (writeScope) {
+            const answer = await requestHost(
+              'approval',
+              {
+                sessionId,
+                runId,
+                toolName: 'bash',
+                command,
+                cwd,
+                signature: `write-scope:${writeScope.root}`,
+                rule: {
+                  id: 'sandbox-write-scope',
+                  title: '写入授权目录之外',
+                  reason: `命令需要写入 ${writeScope.root}，该目录不在当前授权范围内。`,
+                },
+                preview,
+                timeoutMs: APPROVAL_TIMEOUT_MS,
+              },
+              APPROVAL_TIMEOUT_MS + 15_000,
+            )
+            return answer as ApprovalAnswer
+          }
+
+          if (!assessment) return { decision: 'deny', source: 'user' }
           const primary = assessment.primary
           if (!primary) return { decision: 'deny', source: 'user' }
 
@@ -275,13 +590,83 @@ async function runAgent(
         const result = await requestHost('webSearch', { query, maxResults })
         return Array.isArray(result) ? (result as WebSearchResult[]) : []
       }),
+      // Long-term memory and the project checklist live in the host, exactly
+      // like the panel does; these tools are the Agent's only honest way in.
+      ...createMemoryTools(pi, typebox, {
+        call: <M extends SessionBoundHostMethod>(
+          method: M,
+          payload: Omit<HostPayloadMap[M], 'sessionId'>,
+        ) => callSessionHost(sessionId, method, payload),
+      }),
+      ...createTodoTools(pi, typebox, {
+        call: <M extends SessionBoundHostMethod>(
+          method: M,
+          payload: Omit<HostPayloadMap[M], 'sessionId'>,
+        ) => callSessionHost(sessionId, method, payload),
+      }),
+      // 会话任务进度：与输入框上方的步骤 chip 是同一份数据，作用域是本会话。
+      ...createTaskTools(pi, typebox, {
+        call: <M extends SessionBoundHostMethod>(
+          method: M,
+          payload: Omit<HostPayloadMap[M], 'sessionId'>,
+        ) => callSessionHost(sessionId, method, payload),
+      }),
+      // 子会话派发：真正的子会话由宿主创建并运行，这里只阻塞等结果。
+      // 多等一分钟，让宿主的超时先到、能如实报"超时并已中止"而不是丢一个
+      // RPC 超时给模型。
+      ...createDelegationTools(pi, typebox, {
+        delegate: async (items) => {
+          const result = (await requestHost(
+            'delegateAgents',
+            { sessionId, runId, items },
+            DELEGATION_DEFAULT_TIMEOUT_MS + 60_000,
+          )) as { results?: DelegationOutcome[] }
+          return Array.isArray(result?.results) ? result.results : []
+        },
+      }),
     ]
+
+    // Resume this conversation's Pi transcript so earlier turns stay in
+    // context; the static Nioma framing rides the system prompt instead of
+    // being re-sent inside every user turn.
+    const cwd = options.grants[0]?.root ?? '.'
+    const opened = openPiSessionManager(piSessions(pi), {
+      root: piSessionRoot(),
+      sessionId,
+      cwd,
+    })
+    const sessionManager = opened.manager
+    sessionFile = opened.file
+    // A rewound conversation continues from the recorded branch point instead of
+    // the transcript's last entry; a normal turn leaves the leaf alone.
+    if (options.piStartBeforeIndex !== undefined) {
+      applyContinueLeaf(
+        sessionManager as unknown as PiSessionTree,
+        resolveContinueLeaf(sessionManager as unknown as PiSessionTree, {
+          beforeIndex: options.piStartBeforeIndex,
+        }),
+      )
+    } else if (options.piStartLeafId !== undefined) {
+      applyContinueLeaf(sessionManager as unknown as PiSessionTree, options.piStartLeafId)
+    }
+    piLeafIdBefore = sessionManager.getLeafId() ?? undefined
+    // Chat mode registers nothing at all, so a stale choice can never leak a
+    // tool into a conversation that promises to have none.
+    const mcp = buildMcpRuntimePlan(options.mode === 'chat' ? undefined : options.mcp)
+    const { resourceLoader, settingsManager } = await createContextLoader(
+      pi,
+      cwd,
+      buildSystemPreamble(options.context, options.mode),
+      mcp,
+    )
 
     const created = await createAgentSession({
       model,
       modelRuntime,
-      sessionManager: SessionManager.inMemory(),
-      cwd: options.grants[0]?.root ?? '.',
+      sessionManager,
+      resourceLoader,
+      settingsManager,
+      cwd,
       // Explicit allowlist: only the granted custom tools below may run.
       // Without this, Pi enables its own built-in read/bash/edit/write,
       // which would bypass WorkspaceGrant checks. Chat mode gets none.
@@ -299,12 +684,49 @@ async function runAgent(
               'skill',
               'web_fetch',
               'web_search',
+              'memory_list',
+              'memory_add',
+              'memory_update',
+              'memory_delete',
+              'todo_list',
+              'todo_add',
+              'todo_toggle',
+              'todo_delete',
+              // 会话步骤计划：customTools 里注册了，但还得出现在这份白名单里，
+              // 否则 Pi 会把它们过滤掉（模型只能看到列表里有的工具）。
+              'task_plan',
+              'task_set_status',
+              'task_list',
+              'task_clear',
+              // 子会话派发。同样必须出现在白名单里，否则 Pi 会把它们过滤掉。
+              'delegate_agent',
+              'delegate_agents',
+              // `mcp__` entries make Pi filter MCP tools by this allowlist, so
+              // only the chosen servers' tools are reachable (auto mode adds
+              // `tool_search`, which loads deferred tools on demand).
+              ...mcp.toolEntries,
             ],
       customTools: options.mode === 'chat' ? [] : rawTools.map((tool) => guard(withSpill(tool, spillRoot))),
     })
 
     session = created.session
-    activeRun = { session, cancelled: false }
+    runs.set(runId, { session, cancelled: false, sessionId })
+
+    // The host owns the extension lifecycle: `session_start` — the event that
+    // makes the MCP extension read its registry and connect this run's servers —
+    // only fires when the host binds the extensions. Runs without extensions
+    // stay unbound, so nothing about a plain agent/chat turn changes.
+    if (mcp.registrations.length > 0) {
+      await created.session.bindExtensions({
+        mode: 'print',
+        onError: (failure) => {
+          console.warn(
+            `[AgentRuntime] extension ${failure.extensionPath} failed on ${failure.event}:`,
+            failure.error,
+          )
+        },
+      })
+    }
 
     // Chat mode registers no tools, yet the model still leaks its native
     // tool-call markup (DSML) probabilistically on action-shaped prompts.
@@ -312,6 +734,37 @@ async function runAgent(
     const dsmlFilter = options.mode === 'chat' ? new DsmlStreamFilter() : null
 
     unsubscribe = session.subscribe((event) => {
+      // Automatic compaction only: the manual button runs through
+      // compactSession(), which has its own session and reports its own
+      // `context.compacted`. Pi pauses the run here to summarize, so the
+      // renderer needs both edges to show (and lock) the compaction state.
+      if (event.type === 'compaction_start') {
+        emit({ kind: 'event', type: 'context.compacting', runId, sessionId, reason: event.reason })
+        return
+      }
+
+      if (event.type === 'compaction_end') {
+        const result = event.result
+        emit({
+          kind: 'event',
+          type: 'context.compacted',
+          runId,
+          sessionId,
+          ok: result !== undefined && !event.aborted && !event.errorMessage,
+          auto: true,
+          reason: event.reason,
+          ...(event.aborted ? { aborted: true } : {}),
+          ...(event.errorMessage
+            ? { error: describeError('COMPACT_FAILED', stripCompactionPrefix(event.errorMessage)) }
+            : {}),
+          ...(result
+            ? { tokensBefore: result.tokensBefore, tokensAfter: result.estimatedTokensAfter }
+            : {}),
+          ...(model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
+        })
+        return
+      }
+
       if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
         const rawDelta = event.assistantMessageEvent.delta
         // Swallowed markup yields empty deltas; skip them instead of shipping
@@ -325,6 +778,25 @@ async function runAgent(
           sessionId,
           seq: seq++,
           delta: { type: 'text', text },
+        })
+        return
+      }
+
+      // Reasoning arrives ahead of (and between) answer segments. It rides the
+      // same sequence counter as text so the renderer can keep arrival order,
+      // and is buffered here so a run that never exposes its blocks in the
+      // transcript still reports what the user actually saw streaming.
+      if (event.type === 'message_update' && event.assistantMessageEvent.type === 'thinking_delta') {
+        const text = event.assistantMessageEvent.delta
+        if (!text) return
+        thinkingBuffer += text
+        emit({
+          kind: 'event',
+          type: 'run.delta',
+          runId,
+          sessionId,
+          seq: seq++,
+          delta: { type: 'thinking', text },
         })
         return
       }
@@ -356,8 +828,11 @@ async function runAgent(
       }
     })
 
+    // Remember where this turn's messages begin: reasoning may be split across
+    // several assistant messages (one per tool-call segment).
+    const baseline = session.messages.length
     await session.prompt(
-      buildPrompt(
+      buildTurnPrompt(
         options.context,
         input,
         options.mode,
@@ -369,11 +844,13 @@ async function runAgent(
       { images: promptImages },
     )
 
-    const cancelled = activeRun?.cancelled ?? false
+    const cancelled = runs.get(runId)?.cancelled ?? false
     // Final text is the canonical record (UI restore + session log); scrub
     // it too so a mid-stream leak never reaches persistence even when the
     // streamed fragments were already filtered.
     const finalText = session.getLastAssistantText() ?? ''
+    const reasoning = collectThinking(session.messages, baseline, thinkingBuffer)
+    piLeafId = sessionManager.getLeafId() ?? undefined
     emit({
       kind: 'event',
       type: 'run.finished',
@@ -384,15 +861,26 @@ async function runAgent(
       changes: collector.finalize(),
       steps: [...steps.values()],
       usage: collectUsage(session),
+      ...(reasoning.thinking ? { thinking: reasoning.thinking } : {}),
+      ...(reasoning.redacted ? { thinkingRedacted: true } : {}),
+      ...(piLeafId ? { piLeafId } : {}),
+      ...(piLeafIdBefore ? { piLeafIdBefore } : {}),
+      ...timing(),
     })
   } catch (error) {
-    const cancelled = activeRun?.cancelled ?? false
+    const cancelled = runs.get(runId)?.cancelled ?? false
+    const message = error instanceof Error ? error.message : String(error)
     if (!cancelled) {
-      console.error(
-        '[AgentRuntime] run failed:',
-        error instanceof Error ? error.message : String(error),
-      )
+      console.error('[AgentRuntime] run failed:', message)
     }
+
+    // A failure with no output used to leave an empty bubble labelled "失败",
+    // which hides the reason (bad channel, unknown gateway model, no key…).
+    // Surface it in the turn itself; streamed partial text already shown by
+    // the renderer wins over it.
+    const partial = cancelled ? '' : (session?.getLastAssistantText() ?? '')
+    const failureText =
+      cancelled || partial.trim() ? undefined : describeError('RUN_FAILED', message)
 
     emit({
       kind: 'event',
@@ -400,13 +888,261 @@ async function runAgent(
       runId,
       sessionId,
       status: cancelled ? 'stopped' : 'failed',
+      ...(failureText ? { text: failureText } : {}),
+      ...(thinkingBuffer.trim() ? { thinking: thinkingBuffer.trim() } : {}),
       usage: session ? collectUsage(session) : undefined,
+      ...(session ? { piLeafId: session.sessionManager.getLeafId() ?? undefined } : {}),
+      ...(piLeafIdBefore ? { piLeafIdBefore } : {}),
+      ...timing(),
     })
   } finally {
     unsubscribe?.()
     session?.dispose()
-    activeRun = null
+    // Keep the pointer only once the transcript actually hit disk; a run that
+    // failed before the first message leaves no file to resume.
+    if (sessionFile && existsSync(sessionFile)) {
+      recordPiSession(piSessionRoot(), sessionId, sessionFile)
+    }
+    runs.delete(runId)
   }
+}
+
+/**
+ * Read the session's current context occupancy from its persisted transcript.
+ * No model call: Pi estimates from the last assistant usage plus trailing
+ * messages, so this is safe to hit on every session switch. The system prompt
+ * is irrelevant here (only the model's window and the message list matter),
+ * so this opens the transcript without building a resource loader.
+ */
+async function readContext(payload: {
+  sessionId: string
+  channel: AgentChannel
+  cwd?: string
+}): Promise<{ context?: Usage['context'] }> {
+  const file = recordedPiSession(piSessionRoot(), payload.sessionId)
+  if (!file) return {}
+
+  const pi = await import('@earendil-works/pi-coding-agent')
+  const { createAgentSession } = pi
+  const { model, modelRuntime } = await resolveModel(payload.channel, pi, false, payload.sessionId)
+  const cwd = payload.cwd ?? '.'
+  const sessionManager = pi.SessionManager.open(
+    file,
+    piSessionDir(piSessionRoot(), payload.sessionId),
+    cwd,
+  )
+  const created = await createAgentSession({
+    model,
+    modelRuntime,
+    sessionManager,
+    cwd,
+    tools: [],
+    customTools: [],
+  })
+
+  try {
+    const usage = created.session.getContextUsage()
+    return usage
+      ? {
+          context: {
+            tokens: usage.tokens,
+            contextWindow: usage.contextWindow,
+            percent: usage.percent,
+          },
+        }
+      : {}
+  } finally {
+    created.session.dispose()
+  }
+}
+
+/**
+ * Manual compaction: summarize older turns into one entry Pi keeps in the
+ * append-only transcript. Original messages stay on disk (nothing is deleted),
+ * they are just no longer projected into the next prompt.
+ *
+ * The summary is an LLM call, so this reports through `context.compacted`
+ * instead of holding the request open.
+ */
+async function compactSession(payload: {
+  sessionId: string
+  channel: AgentChannel
+  cwd?: string
+}): Promise<void> {
+  const { sessionId, channel } = payload
+  const runId = randomUUID()
+  let session: AgentSession | null = null
+  compacting.add(sessionId)
+
+  try {
+    const file = recordedPiSession(piSessionRoot(), sessionId)
+    if (!file) {
+      // No transcript yet: nothing has been said that could be summarized.
+      emit({
+        kind: 'event',
+        type: 'context.compacted',
+        runId,
+        sessionId,
+        ok: false,
+        error: describeError('COMPACT_NOTHING'),
+      })
+      return
+    }
+
+    const pi = await import('@earendil-works/pi-coding-agent')
+    const { createAgentSession } = pi
+    const { model, modelRuntime } = await resolveModel(channel, pi, false, sessionId)
+    const cwd = payload.cwd ?? '.'
+    // The summary call runs on Pi's own summarization prompt, not ours, so
+    // this session needs neither tools nor the Nioma preamble.
+    const sessionManager = pi.SessionManager.open(
+      file,
+      piSessionDir(piSessionRoot(), sessionId),
+      cwd,
+    )
+    const created = await createAgentSession({
+      model,
+      modelRuntime,
+      sessionManager,
+      cwd,
+      tools: [],
+      customTools: [],
+    })
+    session = created.session
+
+    const result = await session.compact()
+    const usage = collectUsage(session)
+    emit({
+      kind: 'event',
+      type: 'context.compacted',
+      runId,
+      sessionId,
+      ok: true,
+      tokensBefore: result.tokensBefore,
+      tokensAfter: result.estimatedTokensAfter,
+      contextWindow: usage?.context?.contextWindow,
+      usage,
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.error('[AgentRuntime] compaction failed:', message)
+    // Pi refuses when the transcript is still shorter than its keep window;
+    // that is a normal early-conversation case, not a failure worth alarming.
+    const failure = /nothing to compact/i.test(message)
+      ? describeError('COMPACT_NOTHING')
+      : describeError('COMPACT_FAILED', message)
+    emit({
+      kind: 'event',
+      type: 'context.compacted',
+      runId,
+      sessionId,
+      ok: false,
+      error: failure,
+    })
+  } finally {
+    session?.dispose()
+    compacting.delete(sessionId)
+  }
+}
+
+/**
+ * Split one conversation's transcript at a leaf into a new session directory.
+ *
+ * Pi's SessionManager lives in this process — the main process never loads the
+ * package — so the copy happens here. `open` points the manager at the target
+ * directory, which is where `createBranchedSession` writes the new file, and the
+ * new header records the source transcript as `parentSession`.
+ *
+ * Returns `{}` when there is nothing to copy (no transcript yet, or no leaf), so
+ * the caller decides whether that is an error.
+ */
+/**
+ * Which Pi entry a branch continues from.
+ *
+ * - `beforeIndex`: structural fallback for turns logged before leaf ids existed
+ *   (Pi keeps one user message per turn) → the parent of that message;
+ * - `leafId`: an explicit entry, or `null` for "before the first entry";
+ * - neither: the transcript's current leaf.
+ */
+function resolveContinueLeaf(
+  manager: PiSessionTree,
+  target: { leafId?: string | null; beforeIndex?: number },
+): string | null {
+  if (target.beforeIndex !== undefined) {
+    const users = manager
+      .getEntries()
+      .filter(
+        (entry) =>
+          entry.type === 'message' &&
+          (entry as { message?: { role?: string } }).message?.role === 'user',
+      )
+    const owner = users[target.beforeIndex]
+    // No such message → the branch point is the end of the transcript.
+    return owner ? owner.parentId : manager.getLeafId()
+  }
+  if (target.leafId !== undefined) return target.leafId
+  return manager.getLeafId()
+}
+
+/** The slice of Pi's SessionManager this module needs to walk a transcript. */
+interface PiSessionTree {
+  getEntries(): Array<{ id: string; parentId: string | null; type: string }>
+  getLeafId(): string | null
+  getEntry(id: string): { id: string } | undefined
+  branch(entryId: string): void
+  resetLeaf(): void
+}
+
+/**
+ * Point the session at a branch position before appending this turn.
+ *
+ * A missing entry means the transcript was replaced or trimmed by hand; the run
+ * then continues at the current leaf instead of failing a whole turn over it.
+ */
+function applyContinueLeaf(manager: PiSessionTree, leaf: string | null): void {
+  if (leaf === null) {
+    manager.resetLeaf()
+    return
+  }
+  if (manager.getEntry(leaf)) manager.branch(leaf)
+}
+
+async function forkSessionTranscript(payload: {
+  sessionId: string
+  targetSessionId: string
+  leafId?: string
+  beforeIndex?: number
+  cwd?: string
+}): Promise<{ file?: string }> {
+  const root = piSessionRoot()
+  const source = recordedPiSession(root, payload.sessionId)
+  if (!source) return {}
+
+  const pi = await import('@earendil-works/pi-coding-agent')
+  const dir = piSessionDir(root, payload.targetSessionId)
+  mkdirSync(dir, { recursive: true })
+
+  // The cwd argument only overrides the header's cwd; the tree still loads
+  // from `source`, so a project that moved on disk cannot break the copy. Chat
+  // sessions pass none and keep whatever the source recorded.
+  const manager = payload.cwd
+    ? pi.SessionManager.open(source, dir, payload.cwd)
+    : pi.SessionManager.open(source, dir)
+
+  const leaf = resolveContinueLeaf(manager as unknown as PiSessionTree, {
+    ...(payload.leafId ? { leafId: payload.leafId } : {}),
+    ...(payload.beforeIndex !== undefined ? { beforeIndex: payload.beforeIndex } : {}),
+  })
+
+  // A null parent means "before the first message": a session with no history.
+  if (leaf === null) return {}
+  if (!leaf) return {}
+
+  const file = manager.createBranchedSession(leaf)
+  if (!file) return {}
+
+  recordPiSession(root, payload.targetSessionId, file)
+  return { file }
 }
 
 function handleRequest(request: RuntimeRequest): void {
@@ -423,39 +1159,95 @@ function handleRequest(request: RuntimeRequest): void {
     case 'getState':
       respond(
         createRuntimeResponse(request.id, true, {
-          status: activeRun ? 'running' : 'idle',
+          status: runs.size > 0 ? 'running' : 'idle',
           pid: process.pid,
         }),
       )
       break
 
-    case 'startRun': {
-      if (activeRun) {
+    case 'getContext':
+      void readContext(request.payload).then(
+        (result) => respond(createRuntimeResponse(request.id, true, result)),
+        (error: unknown) =>
+          fail(
+            request,
+            'CONTEXT_UNAVAILABLE',
+            describeError(
+              'CONTEXT_UNAVAILABLE',
+              error instanceof Error ? error.message : String(error),
+            ),
+          ),
+      )
+      break
+
+    case 'compactContext': {
+      // Compaction summarizes through the model: never race a run on the same
+      // transcript (a different session's run is unrelated).
+      if (hasRunForSession(request.payload.sessionId)) {
         fail(request, 'RUN_IN_PROGRESS', describeError('RUN_IN_PROGRESS'))
+        break
+      }
+      if (compacting.has(request.payload.sessionId)) {
+        fail(request, 'COMPACT_IN_PROGRESS', describeError('COMPACT_IN_PROGRESS'))
+        break
+      }
+      respond(createRuntimeResponse(request.id, true, { accepted: true }))
+      void compactSession(request.payload)
+      break
+    }
+
+    case 'startRun': {
+      // Concurrency is allowed (a parent waiting on children must not block
+      // them), but a runaway fan-out is not.
+      if (runs.size >= MAX_CONCURRENT_RUNS) {
+        fail(request, 'RUN_LIMIT_REACHED', describeError('RUN_LIMIT_REACHED'))
+        break
+      }
+      // The same session cannot have two runs appending to one transcript, and
+      // a compaction rewrites it.
+      if (hasRunForSession(request.payload.sessionId)) {
+        fail(request, 'RUN_IN_PROGRESS', describeError('RUN_IN_PROGRESS'))
+        break
+      }
+      if (compacting.has(request.payload.sessionId)) {
+        fail(request, 'COMPACT_IN_PROGRESS', describeError('COMPACT_IN_PROGRESS'))
         break
       }
 
       const runId = randomUUID()
+      const startedAt = Date.now()
       respond(createRuntimeResponse(request.id, true, { runId }))
       emit({
         kind: 'event',
         type: 'run.started',
         runId,
         sessionId: request.payload.sessionId,
+        startedAt,
       })
-      void runAgent(runId, request.payload.sessionId, request.payload.input, request.payload.channel, {
-        grants: request.payload.grants,
-        attachments: request.payload.attachments,
-        context: request.payload.context,
-        mode: request.payload.mode,
-      })
+      void runAgent(
+        runId,
+        request.payload.sessionId,
+        request.payload.input,
+        request.payload.channel,
+        {
+          grants: request.payload.grants,
+          attachments: request.payload.attachments,
+          context: request.payload.context,
+          mode: request.payload.mode,
+          mcp: request.payload.mcp,
+          piStartLeafId: request.payload.piStartLeafId,
+          piStartBeforeIndex: request.payload.piStartBeforeIndex,
+        },
+        startedAt,
+      )
       break
     }
 
     case 'cancelRun': {
-      if (activeRun) {
-        activeRun.cancelled = true
-        void activeRun.session.abort()
+      const run = runs.get(request.payload.runId)
+      if (run) {
+        run.cancelled = true
+        void run.session.abort()
       }
       respond(createRuntimeResponse(request.id, true, { ok: true }))
       break
@@ -464,6 +1256,32 @@ function handleRequest(request: RuntimeRequest): void {
     case 'respondTool':
       respond(createRuntimeResponse(request.id, true, { ok: true }))
       break
+
+    case 'forkSession': {
+      // The copy reads one transcript: a run appending to it, or a compaction
+      // rewriting it, would produce a torn file.
+      if (hasRunForSession(request.payload.sessionId)) {
+        fail(request, 'RUN_IN_PROGRESS', describeError('RUN_IN_PROGRESS'))
+        break
+      }
+      if (compacting.has(request.payload.sessionId)) {
+        fail(request, 'COMPACT_IN_PROGRESS', describeError('COMPACT_IN_PROGRESS'))
+        break
+      }
+      void forkSessionTranscript(request.payload).then(
+        (result) => respond(createRuntimeResponse(request.id, true, result)),
+        (error: unknown) =>
+          fail(
+            request,
+            'FORK_COPY_FAILED',
+            describeError(
+              'FORK_COPY_FAILED',
+              error instanceof Error ? error.message : String(error),
+            ),
+          ),
+      )
+      break
+    }
 
     case 'shutdown': {
       // Reap only process groups recorded in our own ledgers, then exit.

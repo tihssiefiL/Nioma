@@ -5,6 +5,10 @@
  * copied from the user's config), then drives chat turns that exercise:
  *   1. identity + long-term memory injection (question must not auto-infer)
  *   1b. memory auto-inference from explicit remember/preference statements
+ *   1c. project checklist: agent reads an empty list, writes one todo that lands
+ *        project-scoped (not session-scoped) and shows up in the side panel
+ *   1d. memory tool write (`memory_add`) through the host RPC
+ *   1e. the same todo is visible to a second session of the same project
  *   2. read/write/bash tools + change collection
  *   3. revert via the change-card button (UI action, not a chat turn)
  *   4. web_fetch against a real public page
@@ -299,7 +303,7 @@ try {
     '点亮星标后未持久化 README.md',
   )
   assert(
-    (await page.locator('.project-files .file-preview').count()) === 0,
+    (await page.locator('.side-preview-tab').count()) === 0,
     '点击星标不应触发文件预览',
   )
   await readmeRow.getByRole('button', { name: '取消常驻', exact: true }).click()
@@ -318,15 +322,70 @@ try {
   await page.getByRole('button', { name: '＋ 新建文件', exact: true }).click()
   await page.getByRole('textbox', { name: '项目内文件路径' }).fill('docs/panel-created.txt')
   await page.getByRole('button', { name: '创建', exact: true }).click()
+  // 点开文件不再在目录树下方挤出一块内联预览，而是在侧栏顶栏开一个可关闭标签。
   await page
-    .locator('.project-files .file-preview-header')
+    .locator('.side-preview-tab')
+    .filter({ hasText: 'panel-created.txt' })
+    .waitFor({ timeout: 10_000 })
+  await page
+    .locator('.side-panel .file-preview-header')
     .filter({ hasText: 'docs/panel-created.txt' })
     .waitFor({ timeout: 10_000 })
+  assert(
+    (await page.locator('.side-preview-tab').count()) === 1,
+    '新建文件应只开一个预览标签',
+  )
   assert(existsSync(join(project, 'docs', 'panel-created.txt')), '新建文件未写入项目目录')
   assert(
     readFileSync(join(project, 'docs', 'panel-created.txt'), 'utf8') === '',
     '新建文件应为空文件',
   )
+
+  // 预览占据正文时目录树隐藏：切回「文件」Tab 才能继续操作。
+  await page.getByRole('tab', { name: '文件', exact: true }).click()
+  const createdFileRow = page
+    .locator('.project-files .tree-row.file')
+    .filter({ hasText: 'panel-created.txt' })
+  await createdFileRow.waitFor({ timeout: 10_000 })
+  await createdFileRow.click()
+  assert(
+    (await page.locator('.side-preview-tab').count()) === 1,
+    '重复点开同一文件不应再开一个标签',
+  )
+  await page
+    .locator('.side-preview-tab')
+    .filter({ hasText: 'panel-created.txt' })
+    .getByRole('button', { name: '关闭预览：panel-created.txt', exact: true })
+    .click()
+  await page.locator('.side-preview-tab').waitFor({ state: 'detached', timeout: 10_000 })
+  await page.locator('.project-files .file-tree').waitFor({ timeout: 10_000 })
+
+  // 删除文件必须连带关掉它的预览标签，而不是留下一个点开就报错的死标签。
+  await page.getByRole('button', { name: '＋ 新建文件', exact: true }).click()
+  await page.getByRole('textbox', { name: '项目内文件路径' }).fill('docs/preview-delete.txt')
+  await page.getByRole('button', { name: '创建', exact: true }).click()
+  await page
+    .locator('.side-preview-tab')
+    .filter({ hasText: 'preview-delete.txt' })
+    .waitFor({ timeout: 10_000 })
+  await page.getByRole('tab', { name: '文件', exact: true }).click()
+  // 删除确认可能是应用内弹窗，也可能是原生 confirm：两者都接受。
+  page.once('dialog', (dialog) => void dialog.accept())
+  await page
+    .locator('.project-files .tree-row.file')
+    .filter({ hasText: 'preview-delete.txt' })
+    .getByRole('button', { name: '删除 preview-delete.txt', exact: true })
+    .click()
+  const deleteConfirm = page
+    .getByRole('dialog')
+    .filter({ hasText: '此操作不可撤销' })
+    .getByRole('button', { name: '删除', exact: true })
+  if (await deleteConfirm.waitFor({ timeout: 2_000 }).then(() => true).catch(() => false)) {
+    await deleteConfirm.click()
+  }
+  await page.locator('.side-preview-tab').waitFor({ state: 'detached', timeout: 10_000 })
+  assert(!existsSync(join(project, 'docs', 'preview-delete.txt')), '删除后文件仍留在磁盘')
+  results['preview_tabs'] = { opened: true, deduped: true, closed: true, deletedClosesTab: true }
 
   const projectImportSource = join(home, 'panel-import.txt')
   const projectImportContent = 'NIOMA-PROJECT-IMPORT-731\n'
@@ -421,13 +480,34 @@ try {
   const t1 = await sendAndWait('turn1_identity_memory', '你是谁？我的内部版本号偏好是多少？')
   assert(t1.includes('Nioma'), 'turn1 回复未自称 Nioma')
   assert(t1.includes('3.2.1'), 'turn1 回复未体现注入的记忆')
-  const usageLocator = page.locator('.message.assistant').last().locator('.message-usage')
-  await usageLocator.waitFor({ timeout: 10_000 })
-  const usageText = (await usageLocator.textContent()) ?? ''
+  // Context/cache usage now lives under the composer as a ring; the per-turn
+  // breakdown opens on hover instead of sitting under every assistant reply.
+  const meter = page.locator('.composer .context-meter')
+  await meter.waitFor({ timeout: 10_000 })
+  await meter.locator('.context-meter-label').waitFor({ timeout: 10_000 })
+  const meterLabel = (await meter.locator('.context-meter-label').textContent()) ?? ''
+  assert(meterLabel.includes('上下文'), `上下文环缺少标签: ${meterLabel}`)
+  await meter.locator('.context-meter-main').hover()
+  const pop = meter.locator('.context-pop')
+  await pop.waitFor({ state: 'visible', timeout: 5_000 })
+  const usageText = (await pop.textContent()) ?? ''
   assert(
-    usageText.includes('本轮') && usageText.includes('输入') && usageText.includes('输出'),
-    `turn1 用量卡缺少 token 明细: ${usageText}`,
+    usageText.includes('本轮输入') &&
+      usageText.includes('本轮输出') &&
+      usageText.includes('缓存命中') &&
+      usageText.includes('上下文窗口'),
+    `上下文悬浮明细缺少 token/缓存字段: ${usageText}`,
   )
+
+  // 面板不能一离开就消失：鼠标移开有宽限，点击圆环可以固定，点面板外恢复。
+  await meter.locator('.context-meter-trigger').click()
+  await page.mouse.move(0, 0)
+  await page.waitForTimeout(500)
+  assert(await pop.isVisible(), '固定后面板不应因鼠标移开而消失')
+  await page.locator('.composer-card').click({ position: { x: 12, y: 12 } })
+  await page.waitForTimeout(400)
+  assert(!(await pop.isVisible()), '点击面板外应收起固定的面板')
+  results.context_panel = { hover: true, pinned: true, dismissed: true }
   const firstHistory = (await page.evaluate(`window.nioma.session.history('default')`)) as Array<{
     usage?: { total: number; input: number; output: number }
   }>
@@ -437,7 +517,32 @@ try {
       (firstHistory[0]?.usage?.output ?? 0) > 0,
     `turn1 用量未持久化: ${JSON.stringify(firstHistory[0]?.usage)}`,
   )
-  results['usage_card'] = { visible: true, persisted: true }
+
+  // Manual compaction on a one-turn conversation must fail *politely*: this
+  // walks the whole chain (IPC → runtime → context.compacted → reducer → UI)
+  // without needing a transcript long enough to actually summarize. The
+  // action lives in the hover panel now, so the pointer has to go there first.
+  await page.mouse.move(0, 0)
+  await meter.locator('.context-meter-main').hover()
+  const compactButton = meter.locator('.context-compact')
+  await compactButton.waitFor({ state: 'visible', timeout: 5_000 })
+  await compactButton.click()
+  // Repeats now stack instead of refreshing one card, so this locator can match
+  // more than one toast; assert on the first (stacking itself is covered by
+  // message-atoms.test.ts, where the capped, self-expiring stack is not flaky).
+  const compactError = page.locator('.toast-card').filter({ hasText: '没有可压缩的历史' }).first()
+  await compactError.waitFor({ timeout: 15_000 })
+  const compactErrorText = (await compactError.textContent()) ?? ''
+  assert(
+    compactErrorText.includes('没有可压缩的历史'),
+    `过早压缩未给出友好提示: ${compactErrorText}`,
+  )
+  const labelAfterCompact = (await meter.locator('.context-meter-label').textContent()) ?? ''
+  assert(
+    labelAfterCompact.includes('上下文') && !labelAfterCompact.includes('NaN'),
+    `压缩失败后上下文标签异常: ${labelAfterCompact}`,
+  )
+  results['context_meter'] = { visible: true, hover_breakdown: true, persisted_usage: true, early_compact: true }
 
   // Questions must never produce inferred memory entries.
   const memAfterT1 = (await page.evaluate('window.nioma.memory.list()')) as Array<{ source: string }>
@@ -465,6 +570,76 @@ try {
   assert(inferred.some((m) => m.text.includes('bun')), '推断记忆应包含 bun 规则')
   assert(inferred.every((m) => m.confidence === 0.6), '推断记忆置信度应为 0.6')
   results['turn1b_memory_infer'] = { inferred: inferred.length }
+
+  // --- Turn 1c/1d: the Agent drives the project checklist ------------------
+  const t1c = await sendAndWait('turn1c_todo_empty', '我有什么待办？')
+  const steps1c = await turnSteps()
+  assert(
+    steps1c.some((s) => s.name === 'todo_list'),
+    `turn1c 应先调 todo_list 再回答: ${JSON.stringify(steps1c)}`,
+  )
+  const todosAfterEmpty = (await page.evaluate(
+    `window.nioma.session.todos.list('default')`,
+  )) as Array<{ text: string; done: boolean; projectId?: string }>
+  assert(
+    todosAfterEmpty.length === 0,
+    `turn1c 不应凭空造出待办: ${JSON.stringify(todosAfterEmpty)}`,
+  )
+  assert(!t1c.includes('周报'), `turn1c 空清单却报出了内容: ${t1c.slice(0, 120)}`)
+  results['turn1c_todo_empty'] = { listed: true, empty: true }
+
+  await sendAndWait('turn1d_todo_add', '记个待办：明天交周报')
+  const steps1d = await turnSteps()
+  assert(
+    steps1d.some((s) => s.name === 'todo_add' && s.ok),
+    `turn1d 应用 todo_add 写入而不是生成文件: ${JSON.stringify(steps1d)}`,
+  )
+  const todosAfterAdd = (await page.evaluate(
+    `window.nioma.session.todos.list('default')`,
+  )) as Array<{ id: string; text: string; done: boolean; projectId?: string }>
+  assert(todosAfterAdd.length === 1, `turn1d 应新增 1 条待办: ${JSON.stringify(todosAfterAdd)}`)
+  assert(todosAfterAdd[0]!.text.includes('周报'), `turn1d 待办内容不符: ${todosAfterAdd[0]!.text}`)
+  assert(
+    todosAfterAdd[0]!.projectId === 'e2e-project',
+    `待办应绑定项目而非会话: ${JSON.stringify(todosAfterAdd[0])}`,
+  )
+  assert(
+    !existsSync(join(project, 'todo.md')) && !existsSync(join(project, 'TODO.md')),
+    '待办不应写成项目目录里的 md 文件',
+  )
+  // The side panel reads the same store: the Agent's write must show up there.
+  await page.getByRole('tab', { name: '待办', exact: true }).click()
+  await page.locator('.side-todo-item').filter({ hasText: '周报' }).waitFor({ timeout: 10_000 })
+  assert(
+    (await page.locator('.side-todo-item').count()) === 1,
+    '侧栏待办条数与存储不一致',
+  )
+  await page.getByRole('tab', { name: '文件', exact: true }).click()
+  results['turn1d_todo_add'] = { added: true, projectScoped: true, visibleInPanel: true }
+
+  // --- Turn 1e: the Agent writes long-term memory through its tool ---------
+  await sendAndWait(
+    'turn1e_memory_tool',
+    '用 memory_add 工具记录一条记忆：我更喜欢深色主题。不要写任何文件。',
+  )
+  const steps1e = await turnSteps()
+  assert(
+    steps1e.some((s) => s.name === 'memory_add' && s.ok),
+    `turn1e 应用 memory_add 写入: ${JSON.stringify(steps1e)}`,
+  )
+  const memAfterTool = (await page.evaluate('window.nioma.memory.list()')) as Array<{
+    text: string
+    source: string
+  }>
+  assert(
+    memAfterTool.some((item) => item.text.includes('深色主题')),
+    `turn1e 工具写入的记忆未落库: ${JSON.stringify(memAfterTool)}`,
+  )
+  assert(
+    memAfterTool.filter((item) => item.text.includes('深色主题')).length === 1,
+    '同一条记忆不应因推断与工具双写而重复',
+  )
+  results['turn1e_memory_tool'] = { written: true, deduped: true }
 
   // --- Turn 2: read + write + bash + changes -------------------------------
   const t2 = await sendAndWait(
@@ -807,22 +982,36 @@ try {
   const t6 = await sendAndWait('turn6_new_session', '只回复两个字：收到')
   assert(t6.includes('收到'), '新会话首轮回复异常')
 
-  // Per-session channel selection: change through the real select, then wait
-  // for the main-process store to commit before starting the next run.
-  await page.locator('.channel-switch').selectOption(secondaryChannelId)
+  // Per-session channel selection: pick through the composer model panel, then
+  // wait for the main-process store to commit before starting the next run.
+  await page.locator('.model-trigger').click()
+  // A channel exposes several models, so the row is (channel × model); the
+  // cloned backup channel carries the primary channel's list.
+  const backupRow = page.locator('.model-option', { hasText: 'E2E 备用渠道' }).first()
+  const backupModelId = (
+    await backupRow.locator('.model-option-name').innerText()
+  ).trim()
+  await backupRow.click()
   await page.waitForFunction(
     `(async () => {
       const sessions = await window.nioma.session.list()
-      return sessions.find((session) => session.id === ${JSON.stringify(created.id)})?.channelId === ${JSON.stringify(secondaryChannelId)}
+      const session = sessions.find((item) => item.id === ${JSON.stringify(created.id)})
+      return session?.channelId === ${JSON.stringify(secondaryChannelId)} && !!session?.modelId
     })()`,
     undefined,
     { timeout: 10_000 },
   )
+  await page.locator('.model-trigger').click()
   assert(
-    (await page.locator('.channel-switch').inputValue()) === secondaryChannelId,
-    '会话渠道切换后 select 未显示备用渠道',
+    (await page.locator('.model-option[aria-selected="true"]').innerText()).includes('E2E 备用渠道'),
+    '会话渠道切换后模型选择器未标记备用渠道',
   )
-  results['channel_switch'] = { sessionId: created.id, channelId: secondaryChannelId }
+  await page.keyboard.press('Escape')
+  results['channel_switch'] = {
+    sessionId: created.id,
+    channelId: secondaryChannelId,
+    modelId: backupModelId,
+  }
 
   // A two-char reply must not be widened by the copy footer: bubble width
   // tracks the text only, and copy still sits at the bottom-right.
@@ -997,6 +1186,31 @@ try {
   flashes = (await page.evaluate('window.__niomaEmptyFlashes')) as number
   assert(flashes === 0, `切回会话不应闪现空态，实际 ${flashes} 次`)
   results['switch_no_flash'] = { flashes }
+
+  // --- Project checklist survives a session switch -------------------------
+  // Same project, different session: the list must be shared, and the model
+  // must read it through the tool instead of guessing from the transcript.
+  const createdTodoList = (await page.evaluate(
+    `window.nioma.session.todos.list(${JSON.stringify(created.id)})`,
+  )) as Array<{ text: string; done: boolean }>
+  assert(
+    createdTodoList.some((item) => item.text.includes('周报')),
+    `同一项目的新会话应看到同一条待办: ${JSON.stringify(createdTodoList)}`,
+  )
+
+  await clickSessionButton(createdTitle)
+  const tTodoOther = await sendAndWait('turn_todo_other_session', '我有什么待办？')
+  const stepsTodoOther = await turnSteps()
+  assert(
+    stepsTodoOther.some((s) => s.name === 'todo_list'),
+    `跨会话向待办时应先调 todo_list: ${JSON.stringify(stepsTodoOther)}`,
+  )
+  assert(
+    tTodoOther.includes('周报'),
+    `跨会话待办未被模型看到: ${tTodoOther.slice(0, 150)}`,
+  )
+  await clickSessionButton(firstSession.title)
+  results['project_todo_scope'] = { shared: true, answered: true }
 
   // Baseline for the bleed check below: whatever steps/messages the default
   // session's own history shows right now must stay frozen while another
@@ -1310,9 +1524,12 @@ try {
     Object.defineProperty(event, 'clipboardData', { value: transfer })
     element.dispatchEvent(event)
   }, onePixelPng)
-  await page.locator('.attachment-chip', { hasText: 'clipboard.png' }).waitFor({ timeout: 10_000 })
+  await page.locator('.attachment-thumb[title*="clipboard.png"]').waitFor({ timeout: 10_000 })
   await page.getByRole('button', { name: '从本轮移除附件：clipboard.png', exact: true }).click()
-  assert((await page.locator('.attachment-chip').count()) === 0, '移除后本轮附件 chips 应为空')
+  assert(
+    (await page.locator('.attachment-chip, .attachment-thumb').count()) === 0,
+    '移除后本轮附件 chips 应为空',
+  )
   await page
     .locator('.conversation-files button.tree-row.file')
     .filter({ hasText: 'clipboard.png' })
@@ -1323,6 +1540,13 @@ try {
     undefined,
     { timeout: 10_000 },
   )
+  assert(
+    (await page.locator('.side-preview-tab').count()) === 1,
+    '点击附件应在侧栏标签里预览',
+  )
+  // 预览占据正文，后续还要操作对话文件列表：先回到「文件」Tab。
+  await page.getByRole('tab', { name: '文件', exact: true }).click()
+  await page.locator('.conversation-files').waitFor({ timeout: 10_000 })
   results['chat_attachments'] = { textInjected: true, imagePasted: true, previewed: true }
 
   // The side-panel picker must both persist the file and enqueue it for the
@@ -1545,7 +1769,17 @@ try {
   // Switching to project 2 must scope the list: project-1 sessions disappear,
   // the only in-scope session is 40 days old and stays collapsed in 归档.
   await page.getByRole('button', { name: '第二项目' }).click()
-  await page.getByText('近 30 天没有活跃会话').waitFor({ timeout: 10_000 })
+  // 轮询 DOM 而不是等某句具体文案：空态文案属于产品文案，改一次就会让这条
+  // 用例卡在一个和它实际意图无关的字符串上（这正是它之前失效的原因）。
+  await page.waitForFunction(
+    () => {
+      const sections = [...document.querySelectorAll('section.projects')]
+      const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
+      return agent ? agent.querySelectorAll('.session-title').length === 0 : false
+    },
+    undefined,
+    { timeout: 10_000 },
+  )
   const scopedRows = await page
     .locator('section.projects')
     .filter({ hasText: 'Agent 会话' })
@@ -1594,6 +1828,76 @@ try {
   )
   results['project_scoped_list'] = { scoped: true, archived: true, stamp: true }
 
+  // --- 项目归档：手动归档 → 分组 → 仍可选中 → 取消归档 --------------------
+  // 项目列表也是「最近 + 归档」两组：归档只把行收起来，目录授权、目录监听
+  // 和会话历史都不变，归档的项目仍然可以选中并继续用。
+  const projectSection = page.locator('section.projects').first()
+  const recentProjects = () =>
+    projectSection.locator('.list-groups > ul.project-list > .project-item')
+  const project2Row = recentProjects().filter({ hasText: '第二项目' })
+  await project2Row.hover()
+  await project2Row.locator('.project-archive').click()
+  await projectSection.locator('.archive-group').waitFor({ timeout: 10_000 })
+
+  const archivedProjects = (await page.evaluate('window.nioma.projects.list()')) as Array<{
+    id: string
+    archived?: boolean
+  }>
+  assert(
+    archivedProjects.find((item) => item.id === 'e2e-project-2')?.archived === true,
+    '手动归档项目未持久化',
+  )
+  assert(
+    (await recentProjects().filter({ hasText: '第二项目' }).count()) === 0,
+    '归档的项目不应留在最近列表',
+  )
+
+  // 归档的项目仍可选中：会话列表跟着切到项目二，历史照常可读。
+  const archivedProject2 = projectSection
+    .locator('.archive-group .project-item')
+    .filter({ hasText: '第二项目' })
+  await archivedProject2.locator('.project-name').click()
+  // 会话列表跟着切换、且项目二的唯一会话仍在折叠的归档组里：两点都按 DOM 结构断言。
+  await page.waitForFunction(
+    () => {
+      const sections = [...document.querySelectorAll('section.projects')]
+      const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
+      if (!agent) return false
+      const archivedOpen = agent.querySelectorAll('.archive-group .session-title').length > 0
+      return agent.querySelectorAll('.session-title').length === 0 && !archivedOpen
+    },
+    undefined,
+    { timeout: 10_000 },
+  )
+  await page.waitForFunction(
+    () =>
+      [...document.querySelectorAll('.project-item.active .project-name')].some((el) =>
+        (el.textContent ?? '').includes('第二项目'),
+      ),
+    undefined,
+    { timeout: 10_000 },
+  )
+
+  // 取消归档：回到最近列表，并写成显式 false。
+  await archivedProject2.hover()
+  await archivedProject2.locator('.project-archive').click()
+  await projectSection.locator('.archive-group').waitFor({ state: 'detached', timeout: 10_000 })
+  const restoredProjects = (await page.evaluate('window.nioma.projects.list()')) as Array<{
+    id: string
+    archived?: boolean
+  }>
+  assert(
+    restoredProjects.find((item) => item.id === 'e2e-project-2')?.archived === false,
+    '取消归档应写成显式 false',
+  )
+  assert(
+    (await recentProjects().filter({ hasText: '第二项目' }).count()) === 1,
+    '取消归档后项目应回到最近列表',
+  )
+  // 复原视图：后续用例按项目一的会话断言。
+  await recentProjects().filter({ hasText: 'E2E 测试项目' }).locator('.project-name').click()
+  results['project_archive'] = { archived: true, selectable: true, restored: true }
+
   // --- history persistence --------------------------------------------------
   // Twelve model turns in the first session (revert is a UI action, not a chat
   // turn): the original nine plus turn14's deny/approve-once pair and turn15's
@@ -1607,8 +1911,8 @@ try {
 
   // --- default session is deletable — and must stay deleted -----------------
   // The legacy 'default' used to be hard-protected. Its row now carries the
-  // same × as any other, and the latched migration must keep it from coming
-  // back on the next boot.
+  // same remove icon as any other, and the latched migration must keep it from
+  // coming back on the next boot.
   await page.evaluate(() => {
     window.confirm = () => true
   })

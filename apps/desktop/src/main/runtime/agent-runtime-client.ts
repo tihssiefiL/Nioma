@@ -9,15 +9,12 @@ import {
   isRuntimeEvent,
   isRuntimeResponse,
   type AgentChannel,
-  type AgentContext,
-  type AgentGrant,
+  type ContextUsage,
   type HostRequest,
   type RuntimeEvent,
   type RuntimeMethod,
-  type RuntimeAttachment,
   type RuntimePayloadMap,
   type RuntimeResponse,
-  type SessionMode,
 } from '@nioma/protocol'
 
 interface PendingRequest {
@@ -35,7 +32,9 @@ export class AgentRuntimeClient {
   private readonly bootId = randomUUID()
   private eventHandler: ((event: RuntimeEvent) => void) | null = null
   private hostHandler: ((request: HostRequest) => Promise<unknown>) | null = null
-  private lastRunId: string | null = null
+  /** Runs in flight, so a stop can target one conversation instead of "last". */
+  private readonly runSessions = new Map<string, string>()
+  private readonly sessionRuns = new Map<string, string>()
 
   onEvent(handler: (event: RuntimeEvent) => void): void {
     this.eventHandler = handler
@@ -68,29 +67,94 @@ export class AgentRuntimeClient {
     })
   }
 
-  async startRun(input: {
-    sessionId: string
-    input: string
-    channel: AgentChannel
-    grants: AgentGrant[]
-    attachments?: RuntimeAttachment[]
-    context?: AgentContext
-    mode?: SessionMode
-  }): Promise<{ runId: string }> {
+  /** The whole payload type comes from the protocol, so it cannot drift. */
+  async startRun(input: RuntimePayloadMap['startRun']): Promise<{ runId: string }> {
     const result = (await this.request('startRun', input)) as { runId: string }
-    this.lastRunId = result.runId
+    this.runSessions.set(result.runId, input.sessionId)
+    this.sessionRuns.set(input.sessionId, result.runId)
     return result
   }
 
-  async cancelRun(): Promise<void> {
-    if (!this.lastRunId) return
-    await this.request('cancelRun', { runId: this.lastRunId })
-    this.lastRunId = null
+  /** Cancel one run by id (children are cancelled by their own owners). */
+  async cancelRun(runId: string): Promise<void> {
+    const sessionId = this.runSessions.get(runId)
+    if (sessionId) this.forget(sessionId, runId)
+    await this.request('cancelRun', { runId })
+  }
+
+  /**
+   * Cancel whatever this conversation is running right now.
+   * Returns the run id so the caller can also stop that run's children.
+   */
+  async cancelSession(sessionId: string): Promise<string | null> {
+    const runId = this.sessionRuns.get(sessionId)
+    if (!runId) return null
+    await this.cancelRun(runId)
+    return runId
+  }
+
+  /** Whether this conversation currently owns a run in flight. */
+  isSessionRunning(sessionId: string): boolean {
+    return this.sessionRuns.has(sessionId)
+  }
+
+  /** Cancel every run this process knows about (Esc = stop everything). */
+  async cancelAllRuns(): Promise<string[]> {
+    const runIds = [...this.runSessions.keys()]
+    await Promise.all(runIds.map((runId) => this.cancelRun(runId).catch(() => undefined)))
+    return runIds
+  }
+
+  private forget(sessionId: string, runId: string): void {
+    this.runSessions.delete(runId)
+    // Only clear the session pointer when it still points at this run; a newer
+    // run for the same session must keep its own mapping.
+    if (this.sessionRuns.get(sessionId) === runId) this.sessionRuns.delete(sessionId)
+  }
+
+  /** Live context occupancy of one session (no model call). */
+  async getContext(input: {
+    sessionId: string
+    channel: AgentChannel
+    cwd?: string
+  }): Promise<{ context?: ContextUsage }> {
+    if (!this.child) await this.start()
+    return (await this.request('getContext', input)) as { context?: ContextUsage }
+  }
+
+  /**
+   * Start a manual compaction. Resolves once the runtime accepted it; the
+   * summary itself arrives later as a `context.compacted` event because it is
+   * an LLM call of unbounded length.
+   */
+  async compactContext(input: {
+    sessionId: string
+    channel: AgentChannel
+    cwd?: string
+  }): Promise<{ accepted: boolean }> {
+    if (!this.child) await this.start()
+    return (await this.request('compactContext', input)) as { accepted: boolean }
   }
 
   async getState(): Promise<{ status: string; pid: number }> {
     if (!this.child) await this.start()
     return (await this.request('getState', {})) as { status: string; pid: number }
+  }
+
+  /**
+   * Copy one session's transcript up to a leaf into another session directory.
+   * Longer timeout than the control requests: the runtime rewrites the whole
+   * retained path into a fresh file, which grows with the conversation.
+   */
+  async forkSession(input: {
+    sessionId: string
+    targetSessionId: string
+    leafId?: string
+    beforeIndex?: number
+    cwd?: string
+  }): Promise<{ file?: string }> {
+    if (!this.child) await this.start()
+    return (await this.request('forkSession', input, 30_000)) as { file?: string }
   }
 
   async stop(): Promise<void> {
@@ -106,6 +170,7 @@ export class AgentRuntimeClient {
   private request<M extends RuntimeMethod>(
     method: M,
     payload: RuntimePayloadMap[M],
+    timeoutMs: number = REQUEST_TIMEOUT_MS,
   ): Promise<unknown> {
     const port = this.port
     if (!port) return Promise.reject(new Error('Agent Runtime is not started'))
@@ -117,7 +182,7 @@ export class AgentRuntimeClient {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(new Error(`Runtime request timed out: ${method}`))
-      }, REQUEST_TIMEOUT_MS)
+      }, timeoutMs)
 
       this.pending.set(id, { resolve, reject, timer })
       port.postMessage(request)
@@ -136,7 +201,7 @@ export class AgentRuntimeClient {
     }
 
     if (isRuntimeEvent(value)) {
-      if (value.type === 'run.finished') this.lastRunId = null
+      if (value.type === 'run.finished') this.forget(value.sessionId, value.runId)
       this.eventHandler?.(value)
     }
   }

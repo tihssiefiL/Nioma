@@ -1,11 +1,23 @@
 import './bootstrap'
 import { join } from 'node:path'
-import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, shell } from 'electron'
+import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, shell } from 'electron'
 import { IPC } from '@nioma/protocol'
-import type { RuntimeEvent, ShortcutState } from '@nioma/protocol'
+import {
+  DEFAULT_SHORTCUTS,
+  DEFAULT_UI_SCALE,
+  FILE_PUSH,
+  formatAccelerator,
+  MEMORY_PUSH,
+  SESSION_PUSH,
+  UI_IPC,
+  UI_SCALE_STEP,
+  resolveShortcuts,
+} from '@nioma/protocol'
+import type { HostRequest, MemoryItem, RuntimeEvent, ShortcutState } from '@nioma/protocol'
 import { installAppMenu } from './app-menu'
 import { registerAgentIpc } from './ipc/agent'
 import { registerAttachmentIpc } from './ipc/attachments'
+import { registerReferenceIpc } from './ipc/references'
 import { registerProjectIpc } from './ipc/projects'
 import { registerChannelIpc } from './ipc/channels'
 import { AgentRuntimeClient } from './runtime/agent-runtime-client'
@@ -13,13 +25,18 @@ import { ChannelService } from './services/channel-service'
 import { ProjectSessionStore } from './services/project-session-store'
 import { SessionLog } from './services/session-log'
 import { registerSessionIpc } from './ipc/session'
-import { SessionTodoStore } from './services/session-todo-store'
+import { ProjectTodoStore } from './services/project-todo-store'
+import { SessionTaskStore } from './services/session-task-store'
+import { DelegationService } from './services/delegation-service'
 import { registerFileIpc } from './ipc/files'
 import { registerMemoryIpc } from './ipc/memory'
 import { registerSkillIpc } from './ipc/skill'
-import { applyNativeTheme, registerUiIpc, resolveTheme } from './ipc/ui'
+import { registerMcpIpc } from './ipc/mcp'
+import { McpStore } from './services/mcp-store'
+import { applyNativeTheme, currentUiScale, registerUiIpc, resolveTheme, setUiScale, stepUiScale } from './ipc/ui'
 import { registerClipboardIpc } from './ipc/clipboard'
 import { FileService } from './services/file-service'
+import { ProjectWatcher } from './services/project-watcher'
 import { MemoryStore } from './services/memory-store'
 import { SkillStore } from './services/skill-store'
 import { UiPrefsStore } from './services/ui-prefs-store'
@@ -29,14 +46,32 @@ import { cleanSpillDirs, SPILL_MAX_AGE_MS } from './services/tool-governance'
 import { cleanProcessRegistries } from './services/process-registry'
 import { InteractionBroker } from './services/interaction-broker'
 import { AttachmentService } from './services/attachment-service'
+import { ReferenceService } from './services/reference-service'
+import { registerMediaProtocol, registerMediaScheme, type MediaResolver } from './media-protocol'
+import { assertInsideGrant } from './services/workspace'
+import { mediaKindFromPath } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
 
 const runtime = new AgentRuntimeClient()
 
-/** System-wide summon hotkey: works even when Nioma is hidden or unfocused. */
-const SUMMON_ACCELERATOR = 'Alt+Space'
+/** Fan out a main → renderer push to every open window. */
+function pushToRenderers(channel: string, payload: unknown): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send(channel, payload)
+  }
+}
+
+// 必须在 app ready 之前声明自定义协议为标准/安全协议，否则 <video> 会拒绝加载。
+registerMediaScheme()
+
 let mainWindow: BrowserWindow | null = null
-let summonRegistered = false
+/**
+ * 系统级唤起热键：当前真正注册成功的那一组，null 表示没注册上。
+ * 键值本身来自偏好（`shortcuts.summon`），这里只记“实际生效的是什么”。
+ */
+let registeredSummon: string | null = null
+/** 偏好存储；菜单栏的缩放动作没有 IPC 事件可拿，只能从这里读。 */
+let uiPrefs: UiPrefsStore | null = null
 
 function summonWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -46,6 +81,33 @@ function summonWindow(): void {
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.show()
   mainWindow.focus()
+}
+
+/** 偏好里生效的唤起热键；偏好还没就绪时回落到出厂键。 */
+function summonAccelerator(): string {
+  return uiPrefs ? resolveShortcuts(uiPrefs.get().shortcuts).summon : DEFAULT_SHORTCUTS.summon
+}
+
+/**
+ * 切换全局唤起热键。
+ *
+ * 先注册新的、成功后再注销旧的：新组合被别的应用占用时旧键仍然可用，
+ * 调用方拿到 false 就不落盘——用户不会掉进“设置改了、按了没反应”的状态。
+ */
+function switchSummon(accelerator: string): boolean {
+  if (registeredSummon === accelerator) return true
+  const registered = globalShortcut.register(accelerator, summonWindow)
+  if (!registered) return false
+  if (registeredSummon) globalShortcut.unregister(registeredSummon)
+  registeredSummon = accelerator
+  return true
+}
+
+/** 放手全局热键：录制快捷键时用，避免想录的组合被系统先吃掉。 */
+function releaseSummon(): void {
+  if (!registeredSummon) return
+  globalShortcut.unregister(registeredSummon)
+  registeredSummon = null
 }
 
 function windowBackgroundColor(): string {
@@ -58,9 +120,12 @@ function isExternalUrl(url: string): boolean {
 }
 
 function createWindow(): BrowserWindow {
+  // 上次的窗口尺寸在创建时就恢复，而不是等渲染层挂载后再 resize——
+  // 那样会先按出厂尺寸画一帧再跳一次。
+  const storedBounds = uiPrefs?.get().windowBounds
   const win = new BrowserWindow({
-    width: 1200,
-    height: 800,
+    width: storedBounds?.width ?? 1200,
+    height: storedBounds?.height ?? 800,
     minWidth: 900,
     minHeight: 600,
     title: 'Nioma',
@@ -85,6 +150,14 @@ function createWindow(): BrowserWindow {
     return { action: 'deny' }
   })
 
+  // 缩放先设好再加载页面：首帧就是用户选的尺寸，不会先按 100% 画一帧。
+  // 导航后 Chromium 偶尔会把缩放收回 100%，dom-ready 时再对一次（同值不产生跳动）。
+  const applyStoredScale = (): void => {
+    if (uiPrefs) win.webContents.setZoomFactor(currentUiScale(uiPrefs) / 100)
+  }
+  applyStoredScale()
+  win.webContents.on('dom-ready', applyStoredScale)
+
   win.webContents.on('will-navigate', (event, url) => {
     if (url === win.webContents.getURL()) return
 
@@ -104,6 +177,29 @@ function createWindow(): BrowserWindow {
     void win.loadFile(join(__dirname, '../renderer/index.html'))
   }
 
+  // 窗口尺寸记忆：resize 拖动期间连续触发，防抖 500ms 落盘；close 时兜底
+  // 存一次，崩溃也不至于丢掉最后一次调整。用 getNormalBounds 而不是
+  // getBounds：最大化/全屏时拿到的是退出最大化后的正常尺寸，不会把最大化
+  // 状态存成下次启动的窗口大小。存不上（脏尺寸被校验拒掉）不算致命，跳过。
+  let saveBoundsTimer: NodeJS.Timeout | null = null
+  const saveWindowBounds = (): void => {
+    if (!uiPrefs || win.isDestroyed()) return
+    try {
+      const { width, height } = win.getNormalBounds()
+      uiPrefs.set({ windowBounds: { width, height } })
+    } catch {
+      /* 尺寸落盘失败不影响窗口生命周期 */
+    }
+  }
+  win.on('resize', () => {
+    if (saveBoundsTimer) clearTimeout(saveBoundsTimer)
+    saveBoundsTimer = setTimeout(saveWindowBounds, 500)
+  })
+  win.on('close', () => {
+    if (saveBoundsTimer) clearTimeout(saveBoundsTimer)
+    saveWindowBounds()
+  })
+
   win.on('closed', () => {
     if (mainWindow === win) mainWindow = null
   })
@@ -112,9 +208,37 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
-  // Menu bar identity first: the menu must exist before any window gets
-  // focus, otherwise the default "Electron" menu flashes for a frame.
-  installAppMenu()
+  const uiPrefsStore = new UiPrefsStore()
+  uiPrefs = uiPrefsStore
+
+  /**
+   * 菜单栏身份优先：菜单必须在任何窗口获得焦点之前存在，否则默认的
+   * "Electron" 菜单会闪一帧。
+   *
+   * 菜单同时是快捷键的唯一注册点：加速键取自偏好里的覆盖表，
+   * 改绑后重建一份就能立刻生效（见 registerUiIpc 的 onShortcutsChanged）。
+   * 命令由渲染层执行，主进程不认识预览标签/侧栏/输入焦点这些状态。
+   */
+  // 设置页录制快捷键期间置真：那一份菜单不挂加速键（见 app-menu.ts）。
+  let recordingShortcuts = false
+
+  const rebuildMenu = (): void => {
+    installAppMenu({
+      zoomIn: () => {
+        stepUiScale(uiPrefsStore, UI_SCALE_STEP)
+      },
+      zoomOut: () => {
+        stepUiScale(uiPrefsStore, -UI_SCALE_STEP)
+      },
+      zoomReset: () => {
+        setUiScale(uiPrefsStore, DEFAULT_UI_SCALE)
+      },
+      shortcuts: resolveShortcuts(uiPrefsStore.get().shortcuts),
+      onCommand: (id) => pushToRenderers(UI_IPC.COMMAND, id),
+      suspendAccelerators: recordingShortcuts,
+    })
+  }
+  rebuildMenu()
 
   // Housekeeping: drop spill directories and process ledgers older than 7 days.
   cleanSpillDirs(join(getConfigDir(), 'spill'))
@@ -126,25 +250,254 @@ app.whenReady().then(() => {
   const fileService = new FileService()
   const memoryStore = new MemoryStore()
   const skillStore = new SkillStore()
-  const uiPrefs = new UiPrefsStore()
-  const todoStore = new SessionTodoStore()
+  const todoStore = new ProjectTodoStore()
+  // 会话任务进度：跟会话目录走，删会话就一起没了；与项目待办刻意分开。
+  const taskStore = new SessionTaskStore()
   const attachmentService = new AttachmentService()
+  const referenceService = new ReferenceService()
+  const mcpStore = new McpStore()
+  // 子会话派发：子会话是真实会话（自己的记录与 transcript），主会话只拿摘要。
+  const delegation = new DelegationService({
+    store: projectStore,
+    sessionLog,
+    runtime,
+    channels: channelService,
+    memory: memoryStore,
+    skills: skillStore,
+    todos: todoStore,
+    tasks: taskStore,
+    attachments: attachmentService,
+  })
+
+  // Memory and todo tools are scoped by the running session: an agent session
+  // writes into its project bucket, a chat session stays global. The model
+  // never chooses a scope, so it cannot write into the wrong project.
+  const sessionScope = (sessionId: string): string | undefined => {
+    const session = projectStore.getSession(sessionId)
+    return session?.mode === 'agent' ? session.projectId || undefined : undefined
+  }
+
+  const handleMemoryTool = (
+    request: Extract<
+      HostRequest,
+      { method: 'memoryList' | 'memoryAdd' | 'memoryUpdate' | 'memoryRemove' }
+    >,
+  ): unknown => {
+    const scope = sessionScope(request.payload.sessionId)
+    // Read scope mirrors the prompt injection exactly: global entries plus the
+    // entries scoped to the current project.
+    const visible = (): MemoryItem[] =>
+      memoryStore.list().filter((item) => !item.projectId || item.projectId === scope)
+
+    switch (request.method) {
+      case 'memoryList':
+        return { items: visible() }
+      case 'memoryAdd': {
+        const text = request.payload.text.trim()
+        if (!text) throw new Error('记忆内容不能为空')
+        // Explicit "记住…" phrasing is also caught by the inference pass, so a
+        // second identical write would create a duplicate entry.
+        const normalized = text.replace(/\s+/g, ' ').toLowerCase()
+        const existing = visible().find(
+          (item) => item.text.replace(/\s+/g, ' ').toLowerCase() === normalized,
+        )
+        if (existing) return { item: existing, duplicated: true }
+        const item = memoryStore.add({
+          text,
+          source: 'inferred',
+          ...(scope ? { projectId: scope } : {}),
+        })
+        pushToRenderers(MEMORY_PUSH.CHANGED, { id: item.id })
+        return { item }
+      }
+      case 'memoryUpdate': {
+        const text = request.payload.text.trim()
+        if (!text) throw new Error('记忆内容不能为空')
+        if (!visible().some((item) => item.id === request.payload.id)) {
+          throw new Error('记忆条目不存在')
+        }
+        const item = memoryStore.update(request.payload.id, { text })
+        pushToRenderers(MEMORY_PUSH.CHANGED, { id: item.id })
+        return { item }
+      }
+      case 'memoryRemove': {
+        if (!visible().some((item) => item.id === request.payload.id)) {
+          return { removed: false }
+        }
+        memoryStore.remove(request.payload.id)
+        pushToRenderers(MEMORY_PUSH.CHANGED, { id: request.payload.id })
+        return { removed: true }
+      }
+    }
+  }
+
+  const handleTodoTool = (
+    request: Extract<
+      HostRequest,
+      { method: 'todoList' | 'todoAdd' | 'todoToggle' | 'todoRemove' }
+    >,
+  ): unknown => {
+    const { sessionId } = request.payload
+    const scope = sessionScope(sessionId)
+    const changed = (): void => pushToRenderers(SESSION_PUSH.TODOS_CHANGED, { sessionId })
+
+    switch (request.method) {
+      case 'todoList':
+        // Drain a pre-existing per-session list before answering.
+        todoStore.migrateSession(sessionId, scope)
+        return { items: todoStore.list(scope) }
+      case 'todoAdd': {
+        const text = request.payload.text.trim()
+        if (!text) throw new Error('待办内容不能为空')
+        const item = todoStore.add(scope, text)
+        changed()
+        return { item }
+      }
+      case 'todoToggle': {
+        const item = todoStore.toggle(scope, request.payload.id)
+        changed()
+        return { item }
+      }
+      case 'todoRemove': {
+        todoStore.remove(scope, request.payload.id)
+        changed()
+        return { removed: true }
+      }
+    }
+  }
+
+  const handleTaskTool = (
+    request: Extract<
+      HostRequest,
+      { method: 'taskList' | 'taskPlan' | 'taskSetStatus' | 'taskClear' }
+    >,
+  ): unknown => {
+    const { sessionId } = request.payload
+    // 推聚合值而不是整张表：chip 只需要 N/M 和当前步骤，展开时再拉全量。
+    const changed = (): void =>
+      pushToRenderers(SESSION_PUSH.TASK_PROGRESS, taskStore.progress(sessionId))
+
+    switch (request.method) {
+      case 'taskList':
+        return { items: taskStore.list(sessionId) }
+      case 'taskPlan': {
+        const items = taskStore.plan(sessionId, request.payload.steps)
+        changed()
+        return { items }
+      }
+      case 'taskSetStatus': {
+        const item = taskStore.setStatus(sessionId, request.payload.id, request.payload.status, {
+          ...(request.payload.blockReason ? { blockReason: request.payload.blockReason } : {}),
+          ...(request.payload.turnId ? { turnId: request.payload.turnId } : {}),
+        })
+        changed()
+        return { item }
+      }
+      case 'taskClear': {
+        const removed = taskStore.clear(sessionId)
+        changed()
+        return { removed }
+      }
+    }
+  }
+
+  // 项目目录在磁盘上变了就推给渲染层：文件管理器里删掉的文件必须从目录树里消失。
+  const projectWatcher = new ProjectWatcher((notice) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(FILE_PUSH.CHANGED, notice)
+    }
+  })
+  app.on('will-quit', () => projectWatcher.dispose())
 
   // Theme must be applied before the window exists so the first paint and
   // native dialogs match; preload also bootstraps data-theme synchronously.
-  applyNativeTheme(uiPrefs.get().theme)
-  registerUiIpc(uiPrefs)
+  applyNativeTheme(uiPrefsStore.get().theme)
+  registerUiIpc(uiPrefsStore, {
+    onShortcutsChanged: rebuildMenu,
+    onRecordingChanged: (recording) => {
+      if (recordingShortcuts === recording) return
+      recordingShortcuts = recording
+      // 录制期间也放掉全局热键：否则想录回默认的 ⌥Space 时会被系统先抢走。
+      if (recording) releaseSummon()
+      else if (!switchSummon(summonAccelerator())) {
+        console.warn('[Shortcut] failed to restore the summon hotkey after recording')
+      }
+      rebuildMenu()
+    },
+    beforeShortcutsChange: (shortcuts) => {
+      const wanted = resolveShortcuts(shortcuts).summon
+      if (registeredSummon === wanted) return
+      if (!switchSummon(wanted)) {
+        throw new Error(
+          `${formatAccelerator(wanted, process.platform)} 已被系统或其他应用占用，换一组键`,
+        )
+      }
+    },
+  })
   registerClipboardIpc()
 
   ipcMain.handle(IPC.PING, () => 'pong')
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
-  ipcMain.handle(
-    IPC.SHORTCUT_STATE,
-    (): ShortcutState => ({ accelerator: SUMMON_ACCELERATOR, registered: summonRegistered }),
-  )
+  ipcMain.handle(IPC.SHORTCUT_STATE, (): ShortcutState => {
+    const accelerator = summonAccelerator()
+    return { accelerator, registered: registeredSummon === accelerator }
+  })
+  ipcMain.handle(IPC.TASK_NOTIFICATION, async (event, status: unknown, preview: unknown) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      return { ok: false, message: '通知窗口不可用' }
+    }
+    if (!Notification.isSupported()) return { ok: false, message: '当前系统不支持通知' }
+    const bodies: Record<string, string> = {
+      done: '任务已完成',
+      waiting: '任务正在等待你的回复',
+      failed: '任务执行失败',
+      stopped: '任务已停止',
+    }
+    const testing = preview === true
+    if (
+      !testing &&
+      (typeof status !== 'string' ||
+        !(status in bodies) ||
+        mainWindow.isFocused() ||
+        mainWindow.webContents.isFocused())
+    ) {
+      return { ok: false, message: '已跳过' }
+    }
+    // macOS hides banners from the frontmost app. Step aside so a test is visible.
+    const restore = testing && mainWindow.isFocused()
+    if (restore) mainWindow.hide()
+    const body = testing ? '这是一条测试通知' : bodies[String(status)]
+    const shown = await new Promise<boolean>((resolve) => {
+      // Avoid doubling the renderer's synthesized cue with macOS's default
+      // notification sound; task state cues are the app's single sound source.
+      const notice = new Notification({ title: 'Nioma', body, silent: true })
+      const timer = setTimeout(() => resolve(true), 600)
+      notice.once('failed', () => {
+        clearTimeout(timer)
+        resolve(false)
+      })
+      notice.show()
+    })
+    if (restore) {
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.show()
+          mainWindow.focus()
+        }
+      }, 1400)
+    }
+    return shown
+      ? { ok: true, message: '已发送测试通知' }
+      : { ok: false, message: '系统拒绝了通知，请在系统设置里允许 Nioma 或 Electron' }
+  })
   registerChannelIpc(channelService)
   const agentEvents: RuntimeEvent[] = []
   const runSessions = new Map<string, string>()
+  /** 会话是否有 run 在跑：渲染层改步骤时需要这道主进程校验，不只靠前端禁用。 */
+  const sessionRunning = (sessionId: string): boolean => {
+    for (const value of runSessions.values()) if (value === sessionId) return true
+    return false
+  }
   const interactions = new InteractionBroker({
     emit: (event) => {
       agentEvents.push(event)
@@ -158,6 +511,23 @@ app.whenReady().then(() => {
       case 'approval':
       case 'askUser':
         return interactions.handleHostRequest(request)
+      case 'memoryList':
+      case 'memoryAdd':
+      case 'memoryUpdate':
+      case 'memoryRemove':
+        return handleMemoryTool(request)
+      case 'todoList':
+      case 'todoAdd':
+      case 'todoToggle':
+      case 'todoRemove':
+        return handleTodoTool(request)
+      case 'taskList':
+      case 'taskPlan':
+      case 'taskSetStatus':
+      case 'taskClear':
+        return handleTaskTool(request)
+      case 'delegateAgents':
+        return delegation.delegate(request.payload)
     }
   })
   runtime.onEvent((event) => {
@@ -171,6 +541,8 @@ app.whenReady().then(() => {
     if (event.type === 'run.finished') {
       // Nothing may keep waiting on a dialog after its run ended.
       interactions.cancelRun(event.runId)
+      // 子会话的完成要先把结果交给等待中的父会话，再落盘这一轮。
+      delegation.handleRunFinished(event)
       const sessionId = runSessions.get(event.runId)
       runSessions.delete(event.runId)
       // Unknown runs have no session to attribute. 'default' is deletable
@@ -183,6 +555,12 @@ app.whenReady().then(() => {
           changes: event.changes ?? [],
           steps: event.steps ?? [],
           usage: event.usage,
+          ...(event.startedAt !== undefined ? { startedAt: event.startedAt } : {}),
+          ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+          ...(event.thinking ? { thinking: event.thinking } : {}),
+          ...(event.thinkingRedacted ? { thinkingRedacted: true } : {}),
+          ...(event.piLeafId ? { piLeafId: event.piLeafId } : {}),
+          ...(event.piLeafIdBefore ? { piLeafIdBefore: event.piLeafIdBefore } : {}),
         })
       }
     }
@@ -198,9 +576,15 @@ app.whenReady().then(() => {
     fileService,
     interactions,
     attachmentService,
+    referenceService,
+    todoStore,
+    mcpStore,
+    taskStore,
+    (runId) => delegation.cancelForRun(runId),
   )
-  registerProjectIpc(projectStore)
+  registerProjectIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()))
   registerAttachmentIpc(attachmentService, projectStore)
+  registerReferenceIpc(referenceService, projectStore)
   registerSessionIpc(
     sessionLog,
     projectStore,
@@ -208,10 +592,63 @@ app.whenReady().then(() => {
     todoStore,
     interactions,
     attachmentService,
+    mcpStore,
+    taskStore,
+    runtime,
+    sessionRunning,
   )
   registerFileIpc(projectStore, fileService)
+
+  const mediaResolver: MediaResolver = (reference) => {
+    const [ownerId, ...rest] = reference.segments
+    if (!ownerId) return null
+
+    try {
+      if (reference.scope === 'project') {
+        const project = projectStore.listProjects().find((item) => item.id === ownerId)
+        if (!project) return null
+        const relPath = rest.join('/')
+        if (!relPath) return null
+        // 关键校验：路径必须仍在项目根目录内（防止 ../ 穿越到任意位置）。
+        const grant = {
+          root: project.root,
+          mode: 'read' as const,
+          source: 'project' as const,
+          grantedAt: Date.now(),
+        }
+        const absolute = assertInsideGrant(join(project.root, relPath), [grant]).absolute
+        const media = mediaKindFromPath(relPath)
+        if (!media) return null
+        return { path: absolute, mimeType: media.mimeType }
+      }
+
+      if (reference.scope === 'generated') {
+        const relPath = rest.join('/')
+        if (!relPath) return null
+        const absolute = attachmentService.generatedFilePath(ownerId, relPath)
+        const media = mediaKindFromPath(relPath)
+        if (!media) return null
+        return { path: absolute, mimeType: media.mimeType }
+      }
+
+      // scope === 'attachment'：segments 已被解析成 [sessionId, attachmentId]
+      const attachmentId = rest[0]
+      if (!attachmentId) return null
+      const absolute = attachmentService.filePathFor(ownerId, attachmentId)
+      const media = mediaKindFromPath(absolute) ?? { mimeType: 'application/octet-stream' }
+      return { path: absolute, mimeType: media.mimeType }
+    } catch {
+      // 校验失败（穿越/文件已删/附件不属于该会话）统一按 404 处理。
+      return null
+    }
+  }
+
+  registerMediaProtocol(mediaResolver)
   registerMemoryIpc(memoryStore)
   registerSkillIpc(skillStore, projectStore)
+  registerMcpIpc(mcpStore)
+
+  projectWatcher.sync(projectStore.listProjects())
 
   mainWindow = createWindow()
   nativeTheme.on('updated', () => {
@@ -219,9 +656,9 @@ app.whenReady().then(() => {
       mainWindow.setBackgroundColor(windowBackgroundColor())
     }
   })
-  summonRegistered = globalShortcut.register(SUMMON_ACCELERATOR, summonWindow)
-  if (!summonRegistered) {
-    console.warn(`[Shortcut] failed to register ${SUMMON_ACCELERATOR} (already taken?)`)
+  const summon = summonAccelerator()
+  if (!switchSummon(summon)) {
+    console.warn(`[Shortcut] failed to register ${summon} (already taken?)`)
   }
 
   runtime.start().catch((error: unknown) => {

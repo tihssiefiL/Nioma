@@ -1,7 +1,9 @@
 import type { MemoryItem } from './memory'
+import type { ReferencePathInfo } from './reference'
 import type { SkillMeta } from './skill'
+import type { SessionTaskItem, TodoItem } from './session'
 
-export type AgentGrantSource = 'project' | 'session-attachment'
+export type AgentGrantSource = 'project' | 'session-attachment' | 'session-reference'
 
 export interface AgentGrant {
   root: string
@@ -47,10 +49,22 @@ export interface AgentContext {
   projectInstructions?: string
   memory?: MemoryItem[]
   skills?: SkillMeta[]
+  /**
+   * The bound project's checklist. Injected so the model can answer "what is
+   * left" without a tool round-trip; the tools stay authoritative for writes.
+   */
+  todos?: TodoItem[]
+  /**
+   * 本会话的步骤计划。注入后模型不用先调 task_list 就知道自己做到哪一步，
+   * 但写入仍以工具为准。
+   */
+  tasks?: SessionTaskItem[]
   /** Per-turn @-mentioned files (session-level context). */
   sessionFiles?: ContextFile[]
   /** Project-level persistent reference files, shown on every agent turn. */
   projectFiles?: ContextFile[]
+  /** 本会话显式引用的外部路径；仅声明路径，不内联内容。 */
+  referencePaths?: ReferencePathInfo[]
 }
 
 export const AGENT_IPC = {
@@ -62,4 +76,41 @@ export const AGENT_IPC = {
   PENDING: 'agent:pending',
   /** Answer one interaction: approval decision or ask-user answers. */
   RESPOND: 'agent:respond',
+  /** Current context occupancy of one session (ring under the composer). */
+  CONTEXT: 'agent:context',
+  /** Manually compact one session's history; the result arrives as an event. */
+  COMPACT: 'agent:compact',
 } as const
+
+/**
+ * One sub-task handed to a delegated child session.
+ *
+ * The child gets a fresh transcript and only this text as its task, so the task
+ * must be self-contained: goal, scope, prohibitions and expected output.
+ */
+export interface DelegationTask {
+  task: string
+  /** Sidebar title for the child; derived from `task` when absent. */
+  title?: string
+  /** What the parent needs back; appended to the child's prompt. */
+  expectedOutput?: string
+}
+
+export type DelegationStatus = 'done' | 'failed' | 'stopped' | 'timeout'
+
+/**
+ * Default whole-batch deadline. Shared so the runtime's host-call timeout and
+ * the host's own cancellation deadline cannot drift apart.
+ */
+export const DELEGATION_DEFAULT_TIMEOUT_MS = 10 * 60_000
+
+/** What the parent's tool call receives for one child. */
+export interface DelegationOutcome {
+  childSessionId: string
+  title: string
+  status: DelegationStatus
+  /** The child's final answer, truncated. Never the child's whole transcript. */
+  summary: string
+  durationMs: number
+  error?: string
+}

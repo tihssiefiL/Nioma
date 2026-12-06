@@ -7,10 +7,15 @@ import * as pi from '@earendil-works/pi-coding-agent'
 import {
   assertSafeCommand,
   buildSandboxProfile,
+  commandWritesTo,
   createGrantedBashTool,
+  extractAbsoluteCandidates,
+  findBlockedWriteScopes,
+  primaryCommandWord,
   shellQuote,
   wrapWithCwdGuard,
   wrapWithSandbox,
+  writeProbeTarget,
 } from './granted-bash'
 import type { WorkspaceGrant } from './workspace'
 
@@ -226,4 +231,73 @@ describe('sandbox profile helpers', () => {
     expect(shellQuote("a'b")).toBe("'a'\\''b'")
     expect(shellQuote('plain')).toBe("'plain'")
   })
+})
+
+describe('write-scope detection', () => {
+  it('extracts absolute paths, expands ~, and ignores relative paths', () => {
+    expect(extractAbsoluteCandidates('rm /project/a.png', '/project')).toEqual(['/project/a.png'])
+    expect(extractAbsoluteCandidates('touch ~/Downloads/x.png', '/project')).toEqual([
+      join(homedir(), 'Downloads/x.png'),
+    ])
+    expect(extractAbsoluteCandidates('node s.js --out=/tmp/r.json', '/project')).toEqual([
+      '/tmp/r.json',
+    ])
+    expect(extractAbsoluteCandidates('cat relative/file && echo done', '/project')).toEqual([])
+  })
+
+  it('separates write intent from read-only use', () => {
+    expect(commandWritesTo('rm /a/b.png', '/a/b.png')).toBe(true)
+    expect(commandWritesTo('echo x > /a/b.txt', '/a/b.txt')).toBe(true)
+    expect(commandWritesTo('echo x >> /a/b.txt', '/a/b.txt')).toBe(true)
+    expect(commandWritesTo('ls /a', '/a')).toBe(false)
+    expect(commandWritesTo('cat /a/b.txt', '/a/b.txt')).toBe(false)
+    expect(commandWritesTo('grep needle /a/b.txt', '/a/b.txt')).toBe(false)
+  })
+
+  it('skips wrappers, flags and assignments when reading the command word', () => {
+    expect(primaryCommandWord('rm -f /a')).toBe('rm')
+    expect(primaryCommandWord('sudo rm -f /a')).toBe('rm')
+    expect(primaryCommandWord('env FOO=1 rm /a')).toBe('rm')
+    expect(primaryCommandWord('/bin/rm /a')).toBe('rm')
+  })
+
+  it('probes the containing directory for a file target', () => {
+    const dir = mkdtempSync(join(process.cwd(), '.nioma-probe-'))
+    try {
+      const file = join(dir, 'file.txt')
+      mkdirSync(join(dir, 'nested'))
+      expect(writeProbeTarget(dir)).toBe(dir)
+      expect(writeProbeTarget(join(dir, 'nested'))).toBe(join(dir, 'nested'))
+      expect(writeProbeTarget(file)).toBe(dir)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(process.platform !== 'darwin')(
+    'flags writes outside the granted root under real seatbelt',
+    () => {
+      // Not tmpdir(): the profile always allows /private/var/folders, which
+      // would make every temp path look writable and hide the denial.
+      const granted = mkdtempSync(join(process.cwd(), '.nioma-grant-'))
+      const outside = mkdtempSync(join(process.cwd(), '.nioma-outside-'))
+      try {
+        const command = `rm ${join(outside, 'target.png')}`
+        const blocked = findBlockedWriteScopes(command, granted, [granted], [granted])
+        expect(blocked).toHaveLength(1)
+        expect(blocked[0]?.root).toBe(outside)
+        expect(blocked[0]?.blocked).toEqual([join(outside, 'target.png')])
+
+        // A command that only reads the same path needs no grant.
+        expect(findBlockedWriteScopes(`ls ${outside}`, granted, [granted], [granted])).toEqual([])
+        // A write inside the granted root needs no grant either.
+        expect(
+          findBlockedWriteScopes(`rm ${join(granted, 'a.png')}`, granted, [granted], [granted]),
+        ).toEqual([])
+      } finally {
+        rmSync(granted, { recursive: true, force: true })
+        rmSync(outside, { recursive: true, force: true })
+      }
+    },
+  )
 })

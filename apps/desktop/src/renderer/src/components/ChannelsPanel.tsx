@@ -1,13 +1,18 @@
 import { useEffect, useState } from 'react'
+import { CHANNEL_VENDORS, providerLabel, providerRequiresKey } from '@nioma/protocol'
 import type { ChannelPublic, ChannelTestResult } from '@nioma/protocol'
 import { createEmptyForm, type ChannelFormState } from '../lib/channel-presets'
 import { ChannelForm } from './ChannelForm'
+import { confirm } from '../ui'
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '操作失败'
 }
 
-/** Model channel management: list, create/edit, test, delete. */
+/**
+ * Model channel management. The list is one page; adding/editing opens its own
+ * page (with a back link) instead of unfolding a form under the list.
+ */
 export function ChannelsPanel(): React.JSX.Element {
   const [channels, setChannels] = useState<ChannelPublic[]>([])
   const [form, setForm] = useState<ChannelFormState | null>(null)
@@ -39,13 +44,19 @@ export function ChannelsPanel(): React.JSX.Element {
       provider: channel.provider,
       label: channel.label,
       baseUrl: channel.baseUrl,
-      modelId: channel.modelId,
+      models: [...channel.models],
       apiKey: '',
     })
   }
 
   async function remove(id: string): Promise<void> {
-    if (!window.confirm('删除这个渠道？已保存的 API Key 也会一并删除。')) return
+    const ok = await confirm({
+      title: '删除这个渠道？',
+      content: '已保存的 API Key 也会一并删除，之后需要重新填写。',
+      tone: 'danger',
+      okText: '删除',
+    })
+    if (!ok) return
 
     try {
       await window.nioma.channels.remove(id)
@@ -70,11 +81,45 @@ export function ChannelsPanel(): React.JSX.Element {
     }
   }
 
+  if (form) {
+    return (
+      <section className="settings">
+        <header className="settings-header settings-subpage">
+          <div>
+            <button
+              type="button"
+              className="ghost settings-back-link"
+              onClick={() => setForm(null)}
+            >
+              ← 模型渠道
+            </button>
+            <h1>{form.id ? '编辑渠道' : '添加渠道'}</h1>
+            <p className="muted">
+              一个渠道是一套凭据加一个端点，可以暴露多个模型；对话里选的是「渠道 × 模型」。
+            </p>
+          </div>
+        </header>
+
+        {error ? <div className="alert error">{error}</div> : null}
+
+        <ChannelForm
+          key={form.id ?? 'create'}
+          initial={form}
+          onSaved={() => {
+            setForm(null)
+            void refresh()
+          }}
+          onCancel={() => setForm(null)}
+        />
+      </section>
+    )
+  }
+
   return (
     <section className="settings">
       <header className="settings-header">
         <div>
-          <h1>模型配置</h1>
+          <h1>模型渠道</h1>
           <p className="muted">
             API Key 使用本地密钥加密保存在本机（AES-256-GCM，master.key 权限 600），不会上传，也不会回显。
           </p>
@@ -89,7 +134,9 @@ export function ChannelsPanel(): React.JSX.Element {
       {channels.length === 0 ? (
         <div className="empty">
           <p>还没有配置渠道。</p>
-          <p className="muted">添加一个 DeepSeek、OpenAI 或自定义 OpenAI 兼容端点即可开始。</p>
+          <p className="muted">
+            选一个内置供应商填入 Key 即可开始；其他端点用「OpenAI 兼容 / Anthropic 兼容」接入。
+          </p>
         </div>
       ) : (
         <div className="channel-list">
@@ -100,13 +147,29 @@ export function ChannelsPanel(): React.JSX.Element {
                 <div className="channel-main">
                   <div className="channel-title">
                     <strong>{channel.label}</strong>
-                    <span className="badge">{channel.provider}</span>
-                    <span className={channel.hasApiKey ? 'key-ok' : 'key-warn'}>
-                      {channel.hasApiKey ? 'Key 已保存' : '未配置 Key'}
+                    <span className="badge">{providerLabel(channel.provider)}</span>
+                    <span
+                      className={
+                        channel.hasApiKey || !providerRequiresKey(channel.provider)
+                          ? 'key-ok'
+                          : 'key-warn'
+                      }
+                    >
+                      {channel.hasApiKey
+                        ? 'Key 已保存'
+                        : providerRequiresKey(channel.provider)
+                          ? '未配置 Key'
+                          : '无需 Key'}
                     </span>
                   </div>
                   <div className="muted">
-                    {channel.modelId} · {channel.baseUrl}
+                    {channel.models.length > 0
+                      ? `${channel.models.length} 个模型 · ${channel.models.slice(0, 3).join('、')}${
+                          channel.models.length > 3 ? '…' : ''
+                        }`
+                      : '还没有模型'}
+                    {' · '}
+                    {channel.baseUrl}
                   </div>
                   {result ? (
                     <div className={result.ok ? 'test-ok' : 'test-fail'}>
@@ -116,13 +179,17 @@ export function ChannelsPanel(): React.JSX.Element {
                   ) : null}
                 </div>
                 <div className="channel-actions">
-                  <button
-                    type="button"
-                    onClick={() => void test(channel.id)}
-                    disabled={testingId === channel.id}
-                  >
-                    {testingId === channel.id ? '测试中…' : '测试'}
-                  </button>
+                  {/* A gateway picks the endpoint per model, so a single
+                      /models probe cannot say anything useful about it. */}
+                  {CHANNEL_VENDORS[channel.provider]?.gateway ? null : (
+                    <button
+                      type="button"
+                      onClick={() => void test(channel.id)}
+                      disabled={testingId === channel.id}
+                    >
+                      {testingId === channel.id ? '测试中…' : '测试'}
+                    </button>
+                  )}
                   <button type="button" onClick={() => openEdit(channel)}>
                     编辑
                   </button>
@@ -135,19 +202,6 @@ export function ChannelsPanel(): React.JSX.Element {
           })}
         </div>
       )}
-
-      {form ? (
-        <ChannelForm
-          key={form.id ?? 'create'}
-          initial={form}
-          title={form.id ? '编辑渠道' : '添加渠道'}
-          onSaved={() => {
-            setForm(null)
-            void refresh()
-          }}
-          onCancel={() => setForm(null)}
-        />
-      ) : null}
     </section>
   )
 }

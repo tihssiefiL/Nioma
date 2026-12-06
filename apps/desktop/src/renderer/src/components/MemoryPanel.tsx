@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { MemoryItem, MemorySource } from '@nioma/protocol'
+import { Select, Textarea, confirm } from '../ui'
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '操作失败'
@@ -19,6 +20,10 @@ export function MemoryPanel(): React.JSX.Element {
 
   useEffect(() => {
     void refresh()
+    // Agent 的 memory_* 工具写的是同一份存储：收到推送后重新拉取。
+    return window.nioma.memory.onChanged(() => {
+      void refresh()
+    })
   }, [])
 
   async function refresh(): Promise<void> {
@@ -64,7 +69,13 @@ export function MemoryPanel(): React.JSX.Element {
   }
 
   async function remove(id: string): Promise<void> {
-    if (!window.confirm('删除这条记忆？')) return
+    const ok = await confirm({
+      title: '删除这条记忆？',
+      content: '删除后不会再参与后续对话，且无法恢复。',
+      tone: 'danger',
+      okText: '删除',
+    })
+    if (!ok) return
     try {
       await window.nioma.memory.remove(id)
       if (editingId === id) resetForm()
@@ -94,22 +105,23 @@ export function MemoryPanel(): React.JSX.Element {
           void submit()
         }}
       >
-        <textarea
+        <Textarea
           aria-label="记忆内容"
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          onChange={setText}
           placeholder="例如：用户称呼牛马，沟通风格戏谑，要求真实环境验证。"
           rows={2}
         />
         <div className="memory-form-actions">
-          <select
+          <Select
             aria-label="记忆来源"
             value={source}
-            onChange={(event) => setSource(event.target.value as MemorySource)}
-          >
-            <option value="user">用户指定</option>
-            <option value="inferred">系统推断</option>
-          </select>
+            onChange={(value) => setSource(value as MemorySource)}
+            options={[
+              { value: 'user', label: '用户指定' },
+              { value: 'inferred', label: '系统推断' },
+            ]}
+          />
           {editingId ? (
             <button type="button" onClick={resetForm}>
               取消编辑

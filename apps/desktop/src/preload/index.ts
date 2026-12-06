@@ -1,47 +1,74 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { IpcRendererEvent } from 'electron'
 import {
   AGENT_IPC,
   ATTACHMENT_IPC,
   CHANNEL_IPC,
   FILE_IPC,
+  FILE_PUSH,
   CLIPBOARD_IPC,
   IPC,
+  MCP_IPC,
   MEMORY_IPC,
+  MEMORY_PUSH,
   PROJECT_IPC,
+  REFERENCE_IPC,
   SESSION_IPC,
+  SESSION_PUSH,
   SKILL_IPC,
   UI_IPC,
 } from '@nioma/protocol'
 import type {
   ChannelInput,
+  ChannelModelsRequest,
+  ChannelModelsResult,
   ChannelPublic,
   ChannelTestResult,
+  ContextUsage,
   AttachmentInfo,
   AttachmentPreview,
+  FileChangeNotice,
   FileNode,
   FilePreview,
   InteractionRequest,
+  McpProbeResult,
+  McpServerConfig,
+  McpServersSnapshot,
+  McpSessionChoice,
   MemoryInput,
   MemoryItem,
   ProjectInfo,
+  ReferenceTreeEntry,
   RevertResult,
+  SessionTaskItem,
+  SessionTaskProgress,
+  SessionTaskStatus,
   RuntimeEvent,
   SessionCreateInput,
+  SessionForkInput,
   SessionInfo,
+  SessionRewindInput,
+  SessionRewindResult,
+  SessionReference,
+  ShortcutId,
   ShortcutState,
   SkillInfo,
   TodoItem,
   TurnRecord,
+  TurnThinking,
   UiBootstrap,
   UiPrefs,
 } from '@nioma/protocol'
 
 // Apply the persisted theme before first paint to avoid a dark/light flash.
 // Runs in the isolated world but shares the DOM; main resolves 'system'.
+// The same payload carries the persisted column widths so the renderer does
+// not paint its default layout for one frame after a restart.
+let bootstrap: UiBootstrap | undefined
 try {
-  const boot = ipcRenderer.sendSync(UI_IPC.GET_SYNC) as UiBootstrap | undefined
-  if (boot?.resolved === 'dark' || boot?.resolved === 'light') {
-    document.documentElement.dataset.theme = boot.resolved
+  bootstrap = ipcRenderer.sendSync(UI_IPC.GET_SYNC) as UiBootstrap | undefined
+  if (bootstrap?.resolved === 'dark' || bootstrap?.resolved === 'light') {
+    document.documentElement.dataset.theme = bootstrap.resolved
   }
 } catch {
   // Fall back to the CSS default (dark).
@@ -49,6 +76,8 @@ try {
 
 const api = {
   ping: (): Promise<string> => ipcRenderer.invoke(IPC.PING),
+  /** 渲染层按平台决定文案（各平台叫法不同），不自行判断系统。 */
+  platform: process.platform,
   runtimeState: (): Promise<{ status: string; pid: number }> => ipcRenderer.invoke(IPC.RUNTIME_STATE),
   shortcutState: (): Promise<ShortcutState> => ipcRenderer.invoke(IPC.SHORTCUT_STATE),
   agent: {
@@ -65,7 +94,11 @@ const api = {
         referencedPaths ?? [],
         attachmentIds ?? [],
       ),
-    stop: (): Promise<void> => ipcRenderer.invoke(AGENT_IPC.STOP),
+    stop: (sessionId?: string): Promise<void> => ipcRenderer.invoke(AGENT_IPC.STOP, sessionId),
+    context: (sessionId: string): Promise<{ context?: ContextUsage }> =>
+      ipcRenderer.invoke(AGENT_IPC.CONTEXT, sessionId),
+    compact: (sessionId: string): Promise<{ accepted: boolean }> =>
+      ipcRenderer.invoke(AGENT_IPC.COMPACT, sessionId),
     poll: (): Promise<RuntimeEvent[]> => ipcRenderer.invoke(AGENT_IPC.POLL),
     pending: (): Promise<InteractionRequest[]> => ipcRenderer.invoke(AGENT_IPC.PENDING),
     respond: (
@@ -86,6 +119,23 @@ const api = {
       ipcRenderer.invoke(FILE_IPC.IMPORT_DIR, projectId),
     importPaths: (projectId: string, paths: string[]): Promise<string[]> =>
       ipcRenderer.invoke(FILE_IPC.IMPORT_PATHS, projectId, paths),
+    /** 改相对路径：末段变即重命名，目录变即移动。返回新的相对路径。 */
+    move: (projectId: string, from: string, to: string): Promise<string> =>
+      ipcRenderer.invoke(FILE_IPC.MOVE, projectId, from, to),
+    /** 用系统默认程序打开项目内的文件。 */
+    open: (projectId: string, path: string): Promise<{ ok: boolean; message: string }> =>
+      ipcRenderer.invoke(FILE_IPC.OPEN, projectId, path),
+    /** 在系统文件管理器中定位文件；目录直接打开。 */
+    openInFileManager: (projectId: string, path: string): Promise<void> =>
+      ipcRenderer.invoke(FILE_IPC.OPEN_IN_FILE_MANAGER, projectId, path),
+    /** main → renderer：项目目录在磁盘上变了（含文件管理器里的外部增删）。 */
+    onChanged: (listener: (notice: FileChangeNotice) => void): (() => void) => {
+      const handler = (_event: unknown, notice: FileChangeNotice): void => listener(notice)
+      ipcRenderer.on(FILE_PUSH.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(FILE_PUSH.CHANGED, handler)
+      }
+    },
     // Electron 32+ removed File.path; webUtils is the supported way to
     // resolve a dropped/picked File to its on-disk path.
     getPathForFile: (file: File): string => webUtils.getPathForFile(file),
@@ -102,6 +152,13 @@ const api = {
       mimeType?: string,
     ): Promise<AttachmentInfo> =>
       ipcRenderer.invoke(ATTACHMENT_IPC.CREATE_IMAGE, sessionId, data, name, mimeType),
+    createFile: (
+      sessionId: string,
+      data: string,
+      name?: string,
+      mimeType?: string,
+    ): Promise<AttachmentInfo> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.CREATE_FILE, sessionId, data, name, mimeType),
     list: (sessionId: string): Promise<AttachmentInfo[]> =>
       ipcRenderer.invoke(ATTACHMENT_IPC.LIST, sessionId),
     preview: (sessionId: string, attachmentId: string): Promise<AttachmentPreview> =>
@@ -114,6 +171,44 @@ const api = {
       ipcRenderer.invoke(ATTACHMENT_IPC.GENERATED_READ, sessionId, path),
     removeGenerated: (sessionId: string, path: string): Promise<void> =>
       ipcRenderer.invoke(ATTACHMENT_IPC.REMOVE_GENERATED, sessionId, path),
+    /** 把项目里的一个文件拷进会话附件（「添加到对话」）。 */
+    importProjectFile: (
+      sessionId: string,
+      projectId: string,
+      path: string,
+    ): Promise<AttachmentInfo[]> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.IMPORT_PROJECT_FILE, sessionId, projectId, path),
+    /** 用系统默认程序打开附件 / 生成文件。 */
+    open: (sessionId: string, attachmentId: string): Promise<void> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.OPEN, sessionId, attachmentId),
+    openGenerated: (sessionId: string, path: string): Promise<void> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.OPEN_GENERATED, sessionId, path),
+    /** 在系统文件管理器中定位附件 / 生成文件；目录直接打开。 */
+    openInFileManager: (sessionId: string, attachmentId: string): Promise<void> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.OPEN_IN_FILE_MANAGER, sessionId, attachmentId),
+    openGeneratedInFileManager: (sessionId: string, path: string): Promise<void> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.OPEN_GENERATED_IN_FILE_MANAGER, sessionId, path),
+  },
+  references: {
+    list: (sessionId: string): Promise<SessionReference[]> =>
+      ipcRenderer.invoke(REFERENCE_IPC.LIST, sessionId),
+    pick: (sessionId: string): Promise<SessionReference[]> =>
+      ipcRenderer.invoke(REFERENCE_IPC.PICK, sessionId),
+    addPaths: (sessionId: string, paths: string[]): Promise<SessionReference[]> =>
+      ipcRenderer.invoke(REFERENCE_IPC.ADD_PATHS, sessionId, paths),
+    remove: (sessionId: string, referenceId: string): Promise<SessionReference[]> =>
+      ipcRenderer.invoke(REFERENCE_IPC.REMOVE, sessionId, referenceId),
+    tree: (sessionId: string, referenceId: string, subPath?: string): Promise<ReferenceTreeEntry[]> =>
+      ipcRenderer.invoke(REFERENCE_IPC.TREE, sessionId, referenceId, subPath ?? ''),
+    preview: (sessionId: string, referenceId: string, subPath?: string): Promise<FilePreview> =>
+      ipcRenderer.invoke(REFERENCE_IPC.PREVIEW, sessionId, referenceId, subPath ?? ''),
+    /** 在系统文件管理器中定位引用路径；目录直接打开。 */
+    openInFileManager: (
+      sessionId: string,
+      referenceId: string,
+      subPath?: string,
+    ): Promise<void> =>
+      ipcRenderer.invoke(REFERENCE_IPC.OPEN_IN_FILE_MANAGER, sessionId, referenceId, subPath ?? ''),
   },
   session: {
     list: (): Promise<SessionInfo[]> => ipcRenderer.invoke(SESSION_IPC.LIST),
@@ -122,8 +217,25 @@ const api = {
     remove: (id: string): Promise<void> => ipcRenderer.invoke(SESSION_IPC.REMOVE, id),
     history: (sessionId: string): Promise<TurnRecord[]> =>
       ipcRenderer.invoke(SESSION_IPC.HISTORY, sessionId),
-    setChannel: (sessionId: string, channelId: string): Promise<SessionInfo> =>
-      ipcRenderer.invoke(SESSION_IPC.SET_CHANNEL, sessionId, channelId),
+    /** 从某一轮把对话复制成新会话；源会话保持不变。 */
+    fork: (input: SessionForkInput): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.FORK, input),
+    /** 回退到某一轮之前：后续轮次进隐藏分支，下一轮输入从此处开新分支。 */
+    rewind: (input: SessionRewindInput): Promise<SessionRewindResult> =>
+      ipcRenderer.invoke(SESSION_IPC.REWIND, input),
+    thinking: (sessionId: string, turnId: string): Promise<TurnThinking | null> =>
+      ipcRenderer.invoke(SESSION_IPC.THINKING, sessionId, turnId),
+    setChannel: (sessionId: string, channelId: string, modelId?: string): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.SET_CHANNEL, sessionId, channelId, modelId),
+    /** 绑定会话的 MCP 用法（关闭 / 自动 / 指定服务器），下一轮生效。 */
+    setMcp: (sessionId: string, choice: McpSessionChoice): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.SET_MCP, sessionId, choice),
+    /** 手动归档 / 取消归档会话；不改变最后一次活动时间。 */
+    setArchived: (sessionId: string, archived: boolean): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.SET_ARCHIVED, sessionId, archived),
+    /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */
+    setStarred: (sessionId: string, starred: boolean): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.SET_STARRED, sessionId, starred),
     revert: (sessionId: string, turnId: string, path: string): Promise<RevertResult> =>
       ipcRenderer.invoke(SESSION_IPC.REVERT, sessionId, turnId, path),
     todos: {
@@ -135,6 +247,39 @@ const api = {
         ipcRenderer.invoke(SESSION_IPC.TODO_TOGGLE, sessionId, id),
       remove: (sessionId: string, id: string): Promise<void> =>
         ipcRenderer.invoke(SESSION_IPC.TODO_REMOVE, sessionId, id),
+      /** main → renderer：Agent 工具改动了待办（面板需要重新拉取）。 */
+      onChanged: (listener: (notice: { sessionId: string }) => void): (() => void) => {
+        const handler = (_event: IpcRendererEvent, notice: { sessionId: string }): void =>
+          listener(notice)
+        ipcRenderer.on(SESSION_PUSH.TODOS_CHANGED, handler)
+        return () => {
+          ipcRenderer.off(SESSION_PUSH.TODOS_CHANGED, handler)
+        }
+      },
+    },
+    tasks: {
+      list: (sessionId: string): Promise<SessionTaskItem[]> =>
+        ipcRenderer.invoke(SESSION_IPC.TASK_LIST, sessionId),
+      plan: (sessionId: string, steps: string[]): Promise<SessionTaskItem[]> =>
+        ipcRenderer.invoke(SESSION_IPC.TASK_PLAN, sessionId, steps),
+      setStatus: (
+        sessionId: string,
+        id: string,
+        status: SessionTaskStatus,
+        blockReason?: string,
+      ): Promise<SessionTaskItem> =>
+        ipcRenderer.invoke(SESSION_IPC.TASK_SET_STATUS, sessionId, id, status, blockReason),
+      clear: (sessionId: string): Promise<number> =>
+        ipcRenderer.invoke(SESSION_IPC.TASK_CLEAR, sessionId),
+      /** main → renderer：本会话步骤进度变了（Agent 工具或另一个窗口）。 */
+      onProgress: (listener: (progress: SessionTaskProgress) => void): (() => void) => {
+        const handler = (_event: IpcRendererEvent, progress: SessionTaskProgress): void =>
+          listener(progress)
+        ipcRenderer.on(SESSION_PUSH.TASK_PROGRESS, handler)
+        return () => {
+          ipcRenderer.off(SESSION_PUSH.TASK_PROGRESS, handler)
+        }
+      },
     },
   },
   projects: {
@@ -143,6 +288,8 @@ const api = {
     remove: (id: string): Promise<void> => ipcRenderer.invoke(PROJECT_IPC.REMOVE, id),
     setContextFiles: (id: string, files: string[]): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.SET_CONTEXT_FILES, id, files),
+    setArchived: (id: string, archived: boolean): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.SET_ARCHIVED, id, archived),
   },
   channels: {
     list: (): Promise<ChannelPublic[]> => ipcRenderer.invoke(CHANNEL_IPC.LIST),
@@ -150,6 +297,8 @@ const api = {
       ipcRenderer.invoke(CHANNEL_IPC.SAVE, input),
     remove: (id: string): Promise<void> => ipcRenderer.invoke(CHANNEL_IPC.DELETE, id),
     test: (id: string): Promise<ChannelTestResult> => ipcRenderer.invoke(CHANNEL_IPC.TEST, id),
+    models: (input: ChannelModelsRequest): Promise<ChannelModelsResult> =>
+      ipcRenderer.invoke(CHANNEL_IPC.MODELS, input),
   },
   memory: {
     list: (): Promise<MemoryItem[]> => ipcRenderer.invoke(MEMORY_IPC.LIST),
@@ -159,13 +308,65 @@ const api = {
       patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence' | 'projectId'>>,
     ): Promise<MemoryItem> => ipcRenderer.invoke(MEMORY_IPC.UPDATE, id, patch),
     remove: (id: string): Promise<void> => ipcRenderer.invoke(MEMORY_IPC.REMOVE, id),
+    /** main → renderer：Agent 工具改动了记忆（面板需要重新拉取）。 */
+    onChanged: (listener: () => void): (() => void) => {
+      const handler = (): void => listener()
+      ipcRenderer.on(MEMORY_PUSH.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(MEMORY_PUSH.CHANGED, handler)
+      }
+    },
   },
   skills: {
     list: (): Promise<SkillInfo[]> => ipcRenderer.invoke(SKILL_IPC.LIST),
   },
+  mcp: {
+    list: (): Promise<McpServersSnapshot> => ipcRenderer.invoke(MCP_IPC.LIST),
+    save: (config: McpServerConfig): Promise<McpServersSnapshot> =>
+      ipcRenderer.invoke(MCP_IPC.SAVE, config),
+    remove: (name: string): Promise<McpServersSnapshot> =>
+      ipcRenderer.invoke(MCP_IPC.REMOVE, name),
+    /** 真实连接一次并列出工具；表单未保存也能测。 */
+    test: (config: McpServerConfig): Promise<McpProbeResult> =>
+      ipcRenderer.invoke(MCP_IPC.TEST, config),
+  },
   ui: {
+    /** 首帧之前解析好的偏好（主题 + 缩放 + 列宽 + 输入框草稿），只读。 */
+    bootstrap: (): UiBootstrap | undefined => bootstrap,
     get: (): Promise<UiPrefs> => ipcRenderer.invoke(UI_IPC.GET),
     set: (prefs: UiPrefs): Promise<UiPrefs> => ipcRenderer.invoke(UI_IPC.SET, prefs),
+    /** 单个输入框草稿落盘；空文本删除这个桶。 */
+    setDraft: (draftKey: string, text: string): Promise<void> =>
+      ipcRenderer.invoke(UI_IPC.SET_DRAFT, draftKey, text),
+    /** 主进程改了偏好（菜单栏 ⌘+ / ⌘-）后推送；返回取消订阅。 */
+    onChanged: (listener: (prefs: UiPrefs) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, prefs: UiPrefs): void => listener(prefs)
+      ipcRenderer.on(UI_IPC.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(UI_IPC.CHANGED, handler)
+      }
+    },
+    /** 菜单栏/快捷键触发的命令；返回取消订阅。 */
+    onCommand: (listener: (id: ShortcutId) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, id: ShortcutId): void => listener(id)
+      ipcRenderer.on(UI_IPC.COMMAND, handler)
+      return () => {
+        ipcRenderer.off(UI_IPC.COMMAND, handler)
+      }
+    },
+    /** 关闭窗口：⇧⌘W 等显式关闭动作。 */
+    closeWindow: (): Promise<void> => ipcRenderer.invoke(UI_IPC.CLOSE_WINDOW),
+    /** ⌘Q 二次确认通过后请求退出应用。 */
+    quit: (): Promise<void> => ipcRenderer.invoke(UI_IPC.QUIT),
+    /** 录制快捷键期间临时摘掉菜单加速键，避免按键被别的命令抢走。 */
+    setRecording: (active: boolean): Promise<void> =>
+      ipcRenderer.invoke(UI_IPC.RECORDING, active),
+  },
+  notifications: {
+    taskFinished: (status: 'done' | 'waiting' | 'failed' | 'stopped'): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke(IPC.TASK_NOTIFICATION, status),
+    test: (): Promise<{ ok: boolean; message: string }> =>
+      ipcRenderer.invoke(IPC.TASK_NOTIFICATION, 'done', true),
   },
   clipboard: {
     write: (text: string): Promise<void> => ipcRenderer.invoke(CLIPBOARD_IPC.WRITE, text),

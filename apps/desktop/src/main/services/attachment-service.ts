@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { basename, extname, join, resolve as resolvePath } from 'node:path'
+import { mediaKindFromMime } from '@nioma/protocol'
 import type {
   AttachmentInfo,
   AttachmentPreview,
@@ -20,6 +21,7 @@ import type {
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 import { FileService } from './file-service'
+import { assertInsideGrant } from './workspace'
 
 const MAX_ATTACHMENTS = 8
 const MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -117,7 +119,7 @@ function safeFileName(name: string): string {
   return `${cleaned.slice(0, MAX_BASENAME_LENGTH - extension.length)}${extension}`
 }
 
-function detectImageMime(name: string, data: Buffer): string | undefined {
+function detectImageSignature(data: Buffer): string | undefined {
   if (
     data.length >= 8 &&
     data[0] === 0x89 &&
@@ -145,7 +147,12 @@ function detectImageMime(name: string, data: Buffer): string | undefined {
     return 'image/webp'
   }
 
-  return IMAGE_MIME_BY_EXTENSION[extname(name).toLowerCase()]
+  return undefined
+}
+
+/** Signature first; the extension is only a hint for files we did not create. */
+function detectImageMime(name: string, data: Buffer): string | undefined {
+  return detectImageSignature(data) ?? IMAGE_MIME_BY_EXTENSION[extname(name).toLowerCase()]
 }
 
 function decodeBase64Image(value: string): Buffer {
@@ -161,6 +168,22 @@ function decodeBase64Image(value: string): Buffer {
   if (data.toString('base64') !== value) throw new Error('图片 base64 数据无效')
   return data
 }
+
+function decodeBase64File(value: string): Buffer {
+  if (typeof value !== 'string' || !value) throw new Error('附件数据不能为空')
+  // Reject before allocation when the encoded payload cannot possibly fit.
+  if (value.length > Math.ceil(MAX_FILE_BYTES / 3) * 4 + 4) {
+    throw new Error('文件不能超过 20MB')
+  }
+  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
+    throw new Error('附件 base64 数据无效')
+  }
+  const data = Buffer.from(value, 'base64')
+  if (data.toString('base64') !== value) throw new Error('附件 base64 数据无效')
+  return data
+}
+
+const MIME_PATTERN = /^[\w.+-]+\/[\w.+-]+$/
 
 function isBinary(data: Buffer): boolean {
   return data.includes(0) || !isUtf8(data)
@@ -316,6 +339,59 @@ export class AttachmentService {
     return attachment
   }
 
+  /**
+   * Persist a renderer-supplied file (drag/drop or pasted from the clipboard).
+   * The renderer sends bytes only, never a path: importing paths from the
+   * renderer would turn this endpoint into an arbitrary file-read primitive.
+   */
+  createFile(
+    sessionId: string,
+    value: string,
+    name?: string,
+    mimeType?: string,
+  ): AttachmentInfo {
+    validateSessionId(sessionId)
+    const data = decodeBase64File(value)
+    if (data.length === 0) throw new Error('附件内容为空')
+
+    const safeName = safeFileName(name?.trim() || 'dropped-file')
+    // Renderer bytes are untrusted: only an actual signature proves this is an
+    // image, an image-looking filename must not upgrade arbitrary bytes.
+    const imageMime = detectImageSignature(data)
+    const declared = typeof mimeType === 'string' && MIME_PATTERN.test(mimeType) ? mimeType : undefined
+
+    if (imageMime) {
+      if (declared && declared !== imageMime) {
+        throw new Error('图片内容与声明的 MIME 类型不一致')
+      }
+      this.assertSize(data.length, 'image')
+    } else {
+      if (declared?.startsWith('image/')) throw new Error('文件内容不是有效图片')
+      this.assertSize(data.length, 'file')
+    }
+
+    const extension = extname(safeName).toLowerCase()
+    const resolvedMime =
+      imageMime ??
+      declared ??
+      (isBinary(data) ? 'application/octet-stream' : (TEXT_MIME_BY_EXTENSION[extension] ?? 'text/plain'))
+
+    const attachment: AttachmentInfo = {
+      id: randomUUID(),
+      name: safeName,
+      mimeType: resolvedMime,
+      size: data.length,
+      kind: imageMime ? 'image' : 'file',
+      source: 'upload',
+      createdAt: Date.now(),
+    }
+
+    const existing = this.load(sessionId)
+    writeFileSync(this.uploadPath(sessionId, attachment), data, { flag: 'wx' })
+    this.persist(sessionId, [...existing, attachment])
+    return attachment
+  }
+
   list(sessionId: string): AttachmentInfo[] {
     return this.load(sessionId)
   }
@@ -334,23 +410,53 @@ export class AttachmentService {
   }
 
   preview(sessionId: string, id: string): AttachmentPreview {
-    const runtime = this.resolve(sessionId, [id])[0]
-    if (!runtime) throw new Error('附件不存在或不属于当前会话')
+    validateSessionId(sessionId)
+    const attachment = this.load(sessionId).find((item) => item.id === id)
+    if (!attachment) throw new Error('附件不存在或不属于当前会话')
 
+    const info: AttachmentInfo = {
+      id: attachment.id,
+      name: attachment.name,
+      mimeType: attachment.mimeType,
+      size: attachment.size,
+      kind: attachment.kind,
+      source: attachment.source,
+      createdAt: attachment.createdAt,
+    }
+
+    // 视频/音频不内联：几十 MB 的 base64 会卡住渲染层，而且没有 Range 就不能拖动进度。
+    const media = mediaKindFromMime(attachment.mimeType)
+    if (media && media.kind !== 'image') {
+      return { attachment: info, truncated: false, media }
+    }
+
+    const runtime = this.materialize(sessionId, attachment)
     return {
-      attachment: {
-        id: runtime.id,
-        name: runtime.name,
-        mimeType: runtime.mimeType,
-        size: runtime.size,
-        kind: runtime.kind,
-        source: runtime.source,
-        createdAt: runtime.createdAt,
-      },
+      attachment: info,
       data: runtime.data,
       text: runtime.text,
       truncated: runtime.truncated ?? false,
     }
+  }
+
+  /** 媒体协议用的落盘路径；同时校验附件确实属于该会话。 */
+  filePathFor(sessionId: string, id: string): string {
+    validateSessionId(sessionId)
+    const attachment = this.load(sessionId).find((item) => item.id === id)
+    if (!attachment) throw new Error('附件不存在或不属于当前会话')
+    const path = this.uploadPath(sessionId, attachment)
+    if (!existsSync(path)) throw new Error('附件文件不存在')
+    return path
+  }
+
+  /**
+   * 媒体协议用的生成文件路径。
+   * 用 assertInsideGrant 校验：会话 ID 与相对路径都来自 URL，不能只做 join。
+   */
+  generatedFilePath(sessionId: string, path: string): string {
+    const root = this.generatedRoot(sessionId)
+    const grant = { root, mode: 'read' as const, source: 'project' as const, grantedAt: Date.now() }
+    return assertInsideGrant(resolvePath(root, path), [grant]).absolute
   }
 
   generatedRoot(sessionId: string): string {

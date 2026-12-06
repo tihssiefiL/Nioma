@@ -1,24 +1,44 @@
 import type {
   ChannelInput,
+  ChannelModelsRequest,
+  ChannelModelsResult,
   ChannelPublic,
   ChannelTestResult,
+  ContextUsage,
   AttachmentInfo,
   AttachmentPreview,
+  FileChangeNotice,
   FileNode,
   FilePreview,
   InteractionRequest,
+  McpProbeResult,
+  McpServerConfig,
+  McpServersSnapshot,
+  McpSessionChoice,
   MemoryInput,
   MemoryItem,
   ProjectInfo,
+  ReferenceTreeEntry,
   RevertResult,
   RuntimeEvent,
   SessionCreateInput,
+  SessionForkInput,
   SessionInfo,
+  SessionRewindInput,
+  SessionRewindResult,
+  SessionReference,
+  SessionTaskItem,
+  SessionTaskProgress,
+  SessionTaskStatus,
+  ShortcutId,
   ShortcutState,
   SkillInfo,
   TodoItem,
   TurnRecord,
+  TurnThinking,
+  UiBootstrap,
   UiPrefs,
+  UiPrefsPatch,
 } from '@nioma/protocol'
 
 export {}
@@ -27,6 +47,8 @@ declare global {
   interface Window {
     nioma: {
       ping(): Promise<string>
+      /** 运行平台（`process.platform`），渲染层据此选择文件管理器文案。 */
+      platform: string
       runtimeState(): Promise<{ status: string; pid: number }>
       shortcutState(): Promise<ShortcutState>
       agent: {
@@ -36,7 +58,12 @@ declare global {
           referencedPaths?: string[],
           attachmentIds?: string[],
         ): Promise<{ runId: string }>
-        stop(): Promise<void>
+        /** 停止一个会话的运行（连带它的子会话）；不传则停全部。 */
+        stop(sessionId?: string): Promise<void>
+        /** Current context tokens/window for one session; no model call. */
+        context(sessionId: string): Promise<{ context?: ContextUsage }>
+        /** Ask the runtime to compact this session's history now. */
+        compact(sessionId: string): Promise<{ accepted: boolean }>
         poll(): Promise<RuntimeEvent[]>
         pending(): Promise<InteractionRequest[]>
         respond(
@@ -52,12 +79,26 @@ declare global {
         import(projectId: string): Promise<string[]>
         importDir(projectId: string): Promise<string[]>
         importPaths(projectId: string, paths: string[]): Promise<string[]>
+        /** 改相对路径：末段变即重命名，目录变即移动。 */
+        move(projectId: string, from: string, to: string): Promise<string>
+        /** 用系统默认程序打开项目内的文件。 */
+        open(projectId: string, path: string): Promise<{ ok: boolean; message: string }>
+        /** 在系统文件管理器中定位文件；目录直接打开。 */
+        openInFileManager(projectId: string, path: string): Promise<void>
         getPathForFile(file: File): string
+        /** 订阅项目目录的磁盘变更（返回取消订阅函数）。 */
+        onChanged(listener: (notice: FileChangeNotice) => void): () => void
       }
       attachments: {
         pick(sessionId: string): Promise<AttachmentInfo[]>
         createText(sessionId: string, text: string): Promise<AttachmentInfo>
         createImage(
+          sessionId: string,
+          data: string,
+          name?: string,
+          mimeType?: string,
+        ): Promise<AttachmentInfo>
+        createFile(
           sessionId: string,
           data: string,
           name?: string,
@@ -69,19 +110,69 @@ declare global {
         generatedTree(sessionId: string): Promise<FileNode[]>
         readGenerated(sessionId: string, path: string): Promise<FilePreview>
         removeGenerated(sessionId: string, path: string): Promise<void>
+        /** 把项目文件拷进会话附件（「添加到对话」）。 */
+        importProjectFile(
+          sessionId: string,
+          projectId: string,
+          path: string,
+        ): Promise<AttachmentInfo[]>
+        /** 用系统默认程序打开附件 / Agent 生成的临时文件。 */
+        open(sessionId: string, attachmentId: string): Promise<void>
+        openGenerated(sessionId: string, path: string): Promise<void>
+        /** 在系统文件管理器中定位附件 / 生成文件；目录直接打开。 */
+        openInFileManager(sessionId: string, attachmentId: string): Promise<void>
+        openGeneratedInFileManager(sessionId: string, path: string): Promise<void>
+      }
+      references: {
+        list(sessionId: string): Promise<SessionReference[]>
+        pick(sessionId: string): Promise<SessionReference[]>
+        addPaths(sessionId: string, paths: string[]): Promise<SessionReference[]>
+        remove(sessionId: string, referenceId: string): Promise<SessionReference[]>
+        tree(sessionId: string, referenceId: string, subPath?: string): Promise<ReferenceTreeEntry[]>
+        preview(sessionId: string, referenceId: string, subPath?: string): Promise<FilePreview>
+        /** 在系统文件管理器中定位引用路径；目录直接打开。 */
+        openInFileManager(
+          sessionId: string,
+          referenceId: string,
+          subPath?: string,
+        ): Promise<void>
       }
       session: {
         list(): Promise<SessionInfo[]>
         create(input?: SessionCreateInput): Promise<SessionInfo>
         remove(id: string): Promise<void>
         history(sessionId: string): Promise<TurnRecord[]>
-        setChannel(sessionId: string, channelId: string): Promise<SessionInfo>
+        /** 从某一轮把对话复制成新会话；源会话保持不变。 */
+        fork(input: SessionForkInput): Promise<SessionInfo>
+        /** 回退到某一轮之前：后续轮次进隐藏分支，下一轮输入从此处开新分支。 */
+        rewind(input: SessionRewindInput): Promise<SessionRewindResult>
+        thinking(sessionId: string, turnId: string): Promise<TurnThinking | null>
+        setChannel(sessionId: string, channelId: string, modelId?: string): Promise<SessionInfo>
+        /** 会话的 MCP 用法（关闭 / 自动 / 指定服务器）；下一轮生效。 */
+        setMcp(sessionId: string, choice: McpSessionChoice): Promise<SessionInfo>
+        /** 手动归档 / 取消归档会话；不改变最后一次活动时间。 */
+        setArchived(sessionId: string, archived: boolean): Promise<SessionInfo>
+        /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */
+        setStarred(sessionId: string, starred: boolean): Promise<SessionInfo>
         revert(sessionId: string, turnId: string, path: string): Promise<RevertResult>
         todos: {
           list(sessionId: string): Promise<TodoItem[]>
           add(sessionId: string, text: string): Promise<TodoItem>
           toggle(sessionId: string, id: string): Promise<TodoItem>
           remove(sessionId: string, id: string): Promise<void>
+          onChanged(listener: (notice: { sessionId: string }) => void): () => void
+        }
+        tasks: {
+          list(sessionId: string): Promise<SessionTaskItem[]>
+          plan(sessionId: string, steps: string[]): Promise<SessionTaskItem[]>
+          setStatus(
+            sessionId: string,
+            id: string,
+            status: SessionTaskStatus,
+            blockReason?: string,
+          ): Promise<SessionTaskItem>
+          clear(sessionId: string): Promise<number>
+          onProgress(listener: (progress: SessionTaskProgress) => void): () => void
         }
       }
       projects: {
@@ -89,12 +180,15 @@ declare global {
         add(): Promise<ProjectInfo | null>
         remove(id: string): Promise<void>
         setContextFiles(id: string, files: string[]): Promise<ProjectInfo>
+        setArchived(id: string, archived: boolean): Promise<ProjectInfo>
       }
       channels: {
         list(): Promise<ChannelPublic[]>
         save(input: ChannelInput): Promise<ChannelPublic>
         remove(id: string): Promise<void>
         test(id: string): Promise<ChannelTestResult>
+        /** Ask the endpoint for its model list (falls back to presets). */
+        models(input: ChannelModelsRequest): Promise<ChannelModelsResult>
       }
       memory: {
         list(): Promise<MemoryItem[]>
@@ -104,13 +198,39 @@ declare global {
           patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence' | 'projectId'>>,
         ): Promise<MemoryItem>
         remove(id: string): Promise<void>
+        onChanged(listener: () => void): () => void
       }
       skills: {
         list(): Promise<SkillInfo[]>
       }
+      mcp: {
+        list(): Promise<McpServersSnapshot>
+        save(config: McpServerConfig): Promise<McpServersSnapshot>
+        remove(name: string): Promise<McpServersSnapshot>
+        /** 真实连接一次并列出工具；表单未保存也能测。 */
+        test(config: McpServerConfig): Promise<McpProbeResult>
+      }
       ui: {
+        /** 首帧之前解析好的偏好（主题 + 缩放 + 列宽 + 输入框草稿），只读。 */
+        bootstrap(): UiBootstrap | undefined
         get(): Promise<UiPrefs>
-        set(prefs: UiPrefs): Promise<UiPrefs>
+        set(patch: UiPrefsPatch): Promise<UiPrefs>
+        /** 单个输入框草稿落盘；空文本删除这个桶。 */
+        setDraft(draftKey: string, text: string): Promise<void>
+        /** 主进程改了偏好（菜单栏 ⌘+ / ⌘-）后推送；返回取消订阅。 */
+        onChanged(listener: (prefs: UiPrefs) => void): () => void
+        /** 菜单栏/快捷键触发的命令；返回取消订阅。 */
+        onCommand(listener: (id: ShortcutId) => void): () => void
+        /** 关掉自己的窗口：⇧⌘W 等显式关闭动作。 */
+        closeWindow(): Promise<void>
+        /** ⌘Q 二次确认通过后退出应用。 */
+        quit(): Promise<void>
+        /** 录制快捷键期间临时摘掉菜单加速键。 */
+        setRecording(active: boolean): Promise<void>
+      }
+      notifications: {
+        taskFinished(status: 'done' | 'waiting' | 'failed' | 'stopped'): Promise<{ ok: boolean }>
+        test(): Promise<{ ok: boolean; message: string }>
       }
       clipboard: {
         write(text: string): Promise<void>

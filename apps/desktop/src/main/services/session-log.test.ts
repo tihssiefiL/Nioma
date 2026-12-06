@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { AttachmentInfo } from '@nioma/protocol'
+import { THINKING_CHAR_LIMIT, type AttachmentInfo } from '@nioma/protocol'
 import { SessionLog } from './session-log'
 
 let tempDir: string | null = null
@@ -122,4 +122,197 @@ describe('SessionLog', () => {
     const log = createLog()
     expect(log.readTurns('missing')).toEqual([])
   })
+  it('persists runtime timing and falls back to the stamps for legacy turns', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 'timed', 'hello')
+    log.appendTurnEnd('default', {
+      id: 'timed',
+      text: 'hi',
+      status: 'done',
+      changes: [],
+      startedAt: 1_700_000_000_000,
+      durationMs: 12_345,
+    })
+    log.appendTurnStart('default', 'legacy', 'old')
+    log.appendTurnEnd('default', { id: 'legacy', text: 'old reply', status: 'done', changes: [] })
+
+    const turns = log.readTurns('default')
+    const timed = turns.find((turn) => turn.id === 'timed')
+    expect(timed?.startedAt).toBe(1_700_000_000_000)
+    expect(timed?.durationMs).toBe(12_345)
+
+    const legacy = turns.find((turn) => turn.id === 'legacy')
+    // Legacy turns still resolve a start stamp from turn/start, so the log
+    // derives an approximate duration instead of showing nothing.
+    expect(typeof legacy?.startedAt).toBe('number')
+    expect(legacy?.durationMs).toBeGreaterThanOrEqual(0)
+    expect(legacy!.finishedAt).toBeGreaterThanOrEqual(legacy!.startedAt)
+  })
+
+  it('reports no duration for a turn that never logged a start event', () => {
+    const log = createLog()
+    // A log truncated before turn/start: only the end event survives.
+    log.appendTurnEnd('default', { id: 'orphan', text: 'hi', status: 'done', changes: [] })
+
+    const orphan = log.readTurns('default').find((turn) => turn.id === 'orphan')
+    expect(orphan?.startedAt).toBe(orphan?.finishedAt)
+    expect(orphan?.durationMs).toBeUndefined()
+  })
+  it('stores reasoning in a sidecar and keeps only its size in the log', () => {
+    const log = createLog()
+    const reasoning = '先看目录结构，再决定改哪个文件。'
+    log.appendTurnStart('default', 'with-thinking', 'hi')
+    log.appendTurnEnd('default', {
+      id: 'with-thinking',
+      text: 'ok',
+      status: 'done',
+      changes: [],
+      thinking: reasoning,
+    })
+
+    const turn = log.readTurns('default')[0]
+    expect(turn?.thinkingChars).toBe(reasoning.length)
+    // The body must not ride the event log: that is what keeps session open cheap.
+    expect(turn && 'thinking' in turn).toBe(false)
+    expect(log.readThinking('default', 'with-thinking')).toEqual({ text: reasoning })
+  })
+
+  it('returns null for a turn that never stored reasoning', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 'plain', 'hi')
+    log.appendTurnEnd('default', { id: 'plain', text: 'ok', status: 'done', changes: [] })
+
+    expect(log.readTurns('default')[0]?.thinkingChars).toBeUndefined()
+    expect(log.readThinking('default', 'plain')).toBeNull()
+  })
+
+  it('marks redacted reasoning without writing an empty sidecar', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 'redacted', 'hi')
+    log.appendTurnEnd('default', {
+      id: 'redacted',
+      text: 'ok',
+      status: 'done',
+      changes: [],
+      thinkingRedacted: true,
+    })
+
+    const turn = log.readTurns('default')[0]
+    expect(turn?.thinkingRedacted).toBe(true)
+    expect(turn?.thinkingChars).toBeUndefined()
+    expect(log.readThinking('default', 'redacted')).toBeNull()
+  })
+
+  it('cuts the sidecar at the protocol limit and flags it', () => {
+    const log = createLog()
+    const huge = 'x'.repeat(THINKING_CHAR_LIMIT + 500)
+    log.appendTurnStart('default', 'huge', 'hi')
+    log.appendTurnEnd('default', {
+      id: 'huge',
+      text: 'ok',
+      status: 'done',
+      changes: [],
+      thinking: huge,
+    })
+
+    const turn = log.readTurns('default')[0]
+    expect(turn?.thinkingChars).toBe(THINKING_CHAR_LIMIT)
+    expect(turn?.thinkingTruncated).toBe(true)
+    expect(log.readThinking('default', 'huge')?.text.length).toBe(THINKING_CHAR_LIMIT)
+  })
+
+  it('records the Pi leaf ids that bracket a turn', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hi')
+    log.appendTurnEnd('default', {
+      id: 't1',
+      text: 'ok',
+      status: 'done',
+      changes: [],
+      piLeafId: 'leaf-b',
+      piLeafIdBefore: 'leaf-a',
+    })
+
+    expect(log.readTurns('default')[0]).toMatchObject({
+      piLeafId: 'leaf-b',
+      piLeafIdBefore: 'leaf-a',
+    })
+  })
+
+  it('reads turns logged before leaf ids existed without inventing them', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 'legacy', 'hi')
+    log.appendTurnEnd('default', { id: 'legacy', text: 'ok', status: 'done', changes: [] })
+
+    const turn = log.readTurns('default')[0]
+    expect(turn?.piLeafId).toBeUndefined()
+    expect(turn?.piLeafIdBefore).toBeUndefined()
+  })
+it('hides turns after a branch point without deleting them', () => {
+    const log = createLog()
+    for (const id of ['t1', 't2', 't3']) {
+      log.appendTurnStart('default', id, `问题 ${id}`)
+      log.appendTurnEnd('default', { id, text: `回答 ${id}`, status: 'done', changes: [] })
+    }
+
+    // 回退到 t1 之后：t2 / t3 离开当前分支。
+    log.appendBranch('default', 't1', 't3')
+
+    expect(log.readTurns('default').map((turn) => turn.id)).toEqual(['t1'])
+    expect(log.readSession('default').branched).toBe(true)
+
+    // 回退后新发的一轮属于新分支，必须出现在列表里。
+    log.appendTurnStart('default', 't4', '新的问题')
+    log.appendTurnEnd('default', { id: 't4', text: '新的回答', status: 'done', changes: [] })
+    expect(log.readTurns('default').map((turn) => turn.id)).toEqual(['t1', 't4'])
+  })
+
+  it('clears the branch when rewinding before the first turn', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', '问题')
+    log.appendTurnEnd('default', { id: 't1', text: '回答', status: 'done', changes: [] })
+
+    log.appendBranch('default', null, 't1')
+
+    expect(log.readTurns('default')).toHaveLength(0)
+    expect(log.readSession('default').branched).toBe(true)
+  })
+
+  it('stacks rewinds and ignores a branch point that is not on the branch', () => {
+    const log = createLog()
+    for (const id of ['t1', 't2', 't3']) {
+      log.appendTurnStart('default', id, `问题 ${id}`)
+      log.appendTurnEnd('default', { id, text: `回答 ${id}`, status: 'done', changes: [] })
+    }
+
+    log.appendBranch('default', 't2', 't3')
+    expect(log.readTurns('default').map((turn) => turn.id)).toEqual(['t1', 't2'])
+
+    // t3 已不在当前分支上：这条分支记录应被忽略，而不是把可见对话清空。
+    log.appendBranch('default', 't3', 't2')
+    expect(log.readTurns('default').map((turn) => turn.id)).toEqual(['t1', 't2'])
+
+    // 再回退到 t1 之后，仍然是在当前分支上做截断。
+    log.appendBranch('default', 't1', 't2')
+    expect(log.readTurns('default').map((turn) => turn.id)).toEqual(['t1'])
+  })
+
+  it('keeps revert facts for the turns that stay on the branch', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', '问题一')
+    log.appendTurnEnd('default', {
+      id: 't1',
+      text: '回答一',
+      status: 'done',
+      changes: [{ path: '/p/a.txt', added: 1, removed: 0 }],
+    })
+    log.appendRevert('default', 't1', '/p/a.txt')
+    log.appendTurnStart('default', 't2', '问题二')
+    log.appendTurnEnd('default', { id: 't2', text: '回答二', status: 'done', changes: [] })
+
+    log.appendBranch('default', 't1', 't2')
+
+    expect(log.readTurns('default')[0]?.changes[0]?.reverted).toBe(true)
+  })
 })
+

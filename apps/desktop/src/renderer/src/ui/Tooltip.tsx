@@ -1,0 +1,128 @@
+import { useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
+import { Portal } from './Portal'
+
+export interface TooltipProps {
+  /** One short line naming the action; rendered only while hovering/focused. */
+  label: ReactNode
+  children: React.ReactElement
+  /** Preferred side; flips to the other one when there is no room. */
+  placement?: 'top' | 'bottom'
+  /** Hover delay in ms so sweeping the mouse across rows stays quiet. */
+  delay?: number
+}
+
+interface BubblePosition {
+  top: number
+  left: number
+  side: 'top' | 'bottom'
+}
+
+const GAP = 6
+const EDGE = 4
+
+/**
+ * Hover/focus tooltip for icon-only controls. The bubble lives in a portal and
+ * is positioned against the trigger rect, so a clipped sidebar or an
+ * `overflow: hidden` row cannot cut it off. It is decorative on purpose: the
+ * control already carries its own `aria-label`, so screen readers must not hear
+ * the same sentence twice.
+ */
+export function Tooltip({
+  label,
+  children,
+  placement = 'top',
+  delay = 120,
+}: TooltipProps): React.JSX.Element {
+  const anchorRef = useRef<HTMLSpanElement>(null)
+  const timerRef = useRef<number | null>(null)
+  const [open, setOpen] = useState(false)
+  // The bubble rides in a portal whose host element is created in an effect, so
+  // the node arrives one commit later than `open`. Holding it in state lets the
+  // measuring effect re-run exactly when it mounts.
+  const [bubble, setBubble] = useState<HTMLDivElement | null>(null)
+  const [position, setPosition] = useState<BubblePosition | null>(null)
+
+  function clearTimer(): void {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+  }
+
+  function show(): void {
+    clearTimer()
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null
+      setOpen(true)
+    }, delay)
+  }
+
+  function hide(): void {
+    clearTimer()
+    setOpen(false)
+    setPosition(null)
+  }
+
+  useEffect(() => clearTimer, [])
+
+  // Measure after paint: the bubble has to exist in the DOM to know its size.
+  useEffect(() => {
+    if (!open || !bubble) return
+    const anchor = anchorRef.current?.firstElementChild
+    if (!(anchor instanceof HTMLElement)) return
+
+    const target = anchor.getBoundingClientRect()
+    const box = bubble.getBoundingClientRect()
+    const roomAbove = target.top - box.height - GAP >= EDGE
+    const roomBelow = target.bottom + box.height + GAP <= window.innerHeight - EDGE
+    const side: 'top' | 'bottom' =
+      placement === 'top' ? (roomAbove || !roomBelow ? 'top' : 'bottom') : roomBelow || !roomAbove ? 'bottom' : 'top'
+    const top = side === 'top' ? target.top - box.height - GAP : target.bottom + GAP
+    const left = Math.min(
+      Math.max(EDGE, target.left + target.width / 2 - box.width / 2),
+      window.innerWidth - box.width - EDGE,
+    )
+    setPosition({ top, left, side })
+  }, [open, bubble, label, placement])
+
+  // Escape dismisses without moving focus, matching the app's other overlays.
+  useEffect(() => {
+    if (!open) return
+    function onKeyDown(event: KeyboardEvent): void {
+      if (event.key === 'Escape') hide()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open])
+
+  return (
+    <>
+      <span
+        ref={anchorRef}
+        className="ui-tooltip-anchor"
+        onMouseEnter={show}
+        onMouseLeave={hide}
+        onFocusCapture={show}
+        onBlurCapture={hide}
+        onPointerDown={hide}
+      >
+        {children}
+      </span>
+      {open ? (
+        <Portal>
+          <div
+            ref={setBubble}
+            role="tooltip"
+            aria-hidden="true"
+            className={`ui-tooltip${position ? ` is-${position.side}` : ' is-measuring'}`}
+            style={position ? { top: position.top, left: position.left } : undefined}
+          >
+            {label}
+          </div>
+        </Portal>
+      ) : null}
+    </>
+  )
+}

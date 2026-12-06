@@ -1,5 +1,7 @@
-import { existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { dirname, resolve } from 'node:path'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { describeError } from '@nioma/protocol'
 import type { ApprovalAnswer } from '@nioma/protocol'
@@ -61,11 +63,24 @@ export function wrapWithCwdGuard(command: string, roots: string[]): string {
   ].join('\n')
 }
 
+export interface WriteScope {
+  /** Directory that gains write access when the user approves. */
+  root: string
+  /** Concrete paths from the command that land in that directory. */
+  blocked: string[]
+}
+
 export interface BashApprovalInput {
   command: string
   cwd: string
-  assessment: CommandAssessment
   preview: string[]
+  /** Command-risk assessment; absent when this is a write-scope request. */
+  assessment?: CommandAssessment
+  /**
+   * Set when seatbelt would deny a write outside the granted roots. The host
+   * renders this as a directory grant, not as a dangerous-command prompt.
+   */
+  writeScope?: WriteScope
 }
 
 export interface BashGovernance {
@@ -187,25 +202,73 @@ export function createGrantedBashTool(
           }
         }
 
-        const roots = grants.map((grant) => toReal(grant.root))
-        const guarded = wrapWithCwdGuard(command, roots)
-        const inner = sandboxed
-          ? wrapWithSandbox(
-              guarded,
-              grants.filter((g) => g.mode === 'write').map((g) => toReal(g.root)),
+        const grantedRoots = grants.map((grant) => toReal(grant.root))
+        const baseWriteRoots = grants
+          .filter((grant) => grant.mode === 'write')
+          .map((grant) => toReal(grant.root))
+
+        const run = (writeRoots: string[]) => {
+          const guarded = wrapWithCwdGuard(command, grantedRoots)
+          const inner = sandboxed ? wrapWithSandbox(guarded, writeRoots) : guarded
+          // Register in the OUTER (unsandboxed) shell: seatbelt denies /bin/ps,
+          // so an inner prelude could never resolve its pgid. The outer shell is
+          // the detached group leader; sandbox-exec and every descendant share
+          // its process group, so the ledger entry covers the whole tree.
+          const registered = governance
+            ? `${processRegistrationPrelude(
+                governance.registry.path,
+                redactSecrets(assessment.normalized),
+              )}\n${inner}`
+            : inner
+          return local.exec(registered, workdir, options)
+        }
+
+        if (!sandboxed) return run(baseWriteRoots)
+
+        // Seatbelt answers a denied write with a bare EPERM, so a command that
+        // touches an ungranted directory would otherwise fail halfway with no
+        // usable signal. Probe the paths the command names, ask once per
+        // blocked directory, then run with the extended write scope. Probing
+        // first (instead of retrying after a failure) keeps the command from
+        // being applied twice.
+        const extraWriteRoots = new Set<string>()
+        const currentWriteRoots = (): string[] => [...baseWriteRoots, ...extraWriteRoots]
+
+        for (let round = 0; round < MAX_WRITE_SCOPE_ROUNDS; round += 1) {
+          const scope = findBlockedWriteScopes(
+            command,
+            workdir,
+            currentWriteRoots(),
+            grantedRoots,
+          )[0]
+          if (!scope) break
+
+          if (!governance) {
+            throw new Error(describeError('SANDBOX_WRITE_DENIED', scope.root))
+          }
+
+          const answer = await governance.approve({
+            command,
+            cwd: workdir,
+            preview: buildWriteScopePreview(scope),
+            writeScope: scope,
+          })
+
+          if (answer.decision !== 'once') {
+            const detail = scope.root
+            const code = answer.source === 'timeout' ? 'APPROVAL_TIMEOUT' : 'USER_DENIED'
+            throw new Error(
+              describeError(
+                code,
+                answer.feedback ? `${detail}；用户说明：${answer.feedback}` : detail,
+              ),
             )
-          : guarded
-        // Register in the OUTER (unsandboxed) shell: seatbelt denies /bin/ps,
-        // so an inner prelude could never resolve its pgid. The outer shell is
-        // the detached group leader; sandbox-exec and every descendant share
-        // its process group, so the ledger entry covers the whole tree.
-        const registered = governance
-          ? `${processRegistrationPrelude(
-              governance.registry.path,
-              redactSecrets(assessment.normalized),
-            )}\n${inner}`
-          : inner
-        return local.exec(registered, workdir, options)
+          }
+
+          extraWriteRoots.add(scope.root)
+        }
+
+        return run(currentWriteRoots())
       },
     },
   })
@@ -273,4 +336,194 @@ export function wrapWithSandbox(
 ): string {
   const profile = buildSandboxProfile(writeRoots, homedir())
   return `${SANDBOX_EXEC} -p ${shellQuote(profile)} /bin/bash -c ${shellQuote(guardedCommand)}`
+}
+
+/** How many distinct directories we ask about before giving up. */
+const MAX_WRITE_SCOPE_ROUNDS = 3
+
+function isInsideAny(path: string, roots: string[]): boolean {
+  const absolute = toReal(path)
+  return roots.some((root) => {
+    const real = toReal(root)
+    return absolute === real || absolute.startsWith(`${real}/`)
+  })
+}
+
+function absolutePathCandidate(token: string, cwd: string): string | null {
+  // `--out=/path` style flags carry the path after the first `=`.
+  const raw = token.includes('=') ? token.slice(token.indexOf('=') + 1) : token
+  if (!raw) return null
+  if (raw === '~') return homedir()
+  if (raw.startsWith('~/')) return resolve(homedir(), raw.slice(2))
+  if (raw.startsWith('/')) return resolve(cwd, raw)
+  return null
+}
+
+interface PathToken {
+  /** The token exactly as it appears in the command (without quotes). */
+  raw: string
+  /** Resolved absolute path. */
+  absolute: string
+}
+
+function absolutePathTokens(command: string, cwd: string): PathToken[] {
+  const tokens =
+    command.match(/(?:[^\s'"\\|&;<>()]+|"(?:[^"\\]|\\.)*"|'[^']*')+/g) ?? []
+  const found = new Map<string, string>()
+
+  for (const token of tokens) {
+    const stripped = token.replace(/^["']|["']$/g, '').replace(/[,;:]+$/, '')
+    const absolute = absolutePathCandidate(stripped, cwd)
+    if (absolute) found.set(absolute, stripped)
+  }
+
+  return [...found].map(([absolute, raw]) => ({ absolute, raw }))
+}
+
+/**
+ * Absolute paths a shell command names. Relative paths are deliberately left
+ * out: resolving them safely needs a real shell parser, and a missed path only
+ * costs a later EPERM, never a wrong grant.
+ */
+export function extractAbsoluteCandidates(command: string, cwd: string): string[] {
+  return absolutePathTokens(command, cwd).map((token) => token.absolute)
+}
+
+/** The directory whose write permission decides whether `path` can be written. */
+export function writeProbeTarget(path: string): string {
+  try {
+    return statSync(path).isDirectory() ? path : dirname(path)
+  } catch {
+    // The write would create an entry inside the deepest existing ancestor.
+    let current = dirname(path)
+    for (;;) {
+      try {
+        return statSync(current).isDirectory() ? current : dirname(current)
+      } catch {
+        const parent = dirname(current)
+        if (parent === current) return current
+        current = parent
+      }
+    }
+  }
+}
+
+/**
+ * Check `test -w` for each target inside the same seatbelt profile the command
+ * would run under. `test -w` goes through access(2), which seatbelt evaluates
+ * against the `file-write*` rules, so this is an accurate pre-flight rather
+ * than a guess from error text.
+ */
+export function probeWritableInSandbox(
+  targets: string[],
+  writeRoots: string[],
+): Set<string> {
+  const writable = new Set<string>()
+  if (targets.length === 0) return writable
+
+  const profile = buildSandboxProfile(writeRoots, homedir())
+  const script = 'for p in "$@"; do if test -w "$p"; then printf "1\n"; else printf "0\n"; fi; done'
+
+  let output = ''
+  try {
+    output = execFileSync(
+      SANDBOX_EXEC,
+      ['-p', profile, '/bin/bash', '-c', script, 'nioma-probe', ...targets],
+      { encoding: 'utf8', timeout: 10_000 },
+    )
+  } catch {
+    // Probe failure is not proof of a denial: leave the caller to run and let
+    // the real command report its own error.
+    return writable
+  }
+
+  output
+    .trim()
+    .split('\n')
+    .forEach((flag, index) => {
+      const target = targets[index]
+      if (flag === '1' && target) writable.add(target)
+    })
+
+  return writable
+}
+
+/** Commands whose positional paths are write targets. */
+const WRITE_COMMANDS = new Set([
+  'rm', 'rmdir', 'unlink', 'mv', 'cp', 'touch', 'mkdir', 'ln', 'tee', 'dd',
+  'truncate', 'chmod', 'chown', 'chgrp', 'install', 'rsync', 'sed', 'patch',
+  'ditto', 'open', 'sips', 'plutil', 'defaults',
+])
+
+/** Wrappers that only pass the real command through. */
+const COMMAND_PREFIXES = new Set(['sudo', 'command', 'env', 'nohup', 'exec', 'time', 'doas'])
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** First real command word, skipping wrappers, flags and VAR=value prefixes. */
+export function primaryCommandWord(command: string): string {
+  for (const raw of command.trim().split(/\s+/)) {
+    const token = raw.replace(/^["']|["']$/g, '')
+    if (!token || token.startsWith('-')) continue
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) continue
+    if (COMMAND_PREFIXES.has(token)) continue
+    return token.split('/').pop() ?? token
+  }
+  return ''
+}
+
+/**
+ * Whether the command actually intends to write `rawPath` (the token as it
+ * appears in the command). Read-only uses of an ungranted path must not
+ * trigger a grant prompt: `ls ~/Downloads` works fine inside seatbelt because
+ * the profile only denies `file-write*`.
+ */
+export function commandWritesTo(command: string, rawPath: string): boolean {
+  // `> path`, `>>path`, `>| "path"` — the path follows the redirect operator.
+  const redirect = new RegExp(`>\\|?\\s*(["']?)${escapeRegExp(rawPath)}\\1`)
+  if (redirect.test(command)) return true
+
+  // Explicit write command: its path arguments are write targets.
+  if (WRITE_COMMANDS.has(primaryCommandWord(command))) return true
+
+  return false
+}
+
+/** Directories the command writes to that seatbelt would deny. */
+export function findBlockedWriteScopes(
+  command: string,
+  cwd: string,
+  writeRoots: string[],
+  grantedRoots: string[],
+): WriteScope[] {
+  const byTarget = new Map<string, string[]>()
+
+  for (const { absolute, raw } of absolutePathTokens(command, cwd)) {
+    if (isInsideAny(absolute, grantedRoots)) continue
+    if (!commandWritesTo(command, raw)) continue
+    const target = writeProbeTarget(absolute)
+    if (isInsideAny(target, writeRoots)) continue
+    const list = byTarget.get(target) ?? []
+    list.push(absolute)
+    byTarget.set(target, list)
+  }
+
+  if (byTarget.size === 0) return []
+
+  const targets = [...byTarget.keys()]
+  const writable = probeWritableInSandbox(targets, writeRoots)
+
+  return targets
+    .filter((target) => !writable.has(target))
+    .map((target) => ({ root: target, blocked: byTarget.get(target) ?? [] }))
+}
+
+function buildWriteScopePreview(scope: WriteScope): string[] {
+  return [
+    `授权后临时允许写入：${scope.root}`,
+    ...scope.blocked.map((path) => `命令涉及：${path}`),
+    '「仅本次」只影响这一轮；「本会话」记住该路径，相同路径不再询问',
+  ]
 }

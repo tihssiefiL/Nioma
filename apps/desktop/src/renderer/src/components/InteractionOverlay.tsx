@@ -2,6 +2,20 @@ import { useEffect, useMemo, useState } from 'react'
 import { useAtomValue } from 'jotai'
 import type { ApprovalPayload, AskUserPayload, AskUserQuestion } from '@nioma/protocol'
 import { pendingInteractionsAtom, removeInteraction } from '../atoms/interaction-atoms'
+import { sessionsAtom } from '../atoms/session-atoms'
+
+/**
+ * 交互来自哪个会话。
+ *
+ * 子会话的审批和提问会占用同一个弹层：不标出来，用户会以为主会话在问，
+ * 而主会话其实正卡在等子会话。只在子会话时标注，主会话不增噪音。
+ */
+function InteractionSource({ sessionId }: { sessionId: string }): React.JSX.Element | null {
+  const sessions = useAtomValue(sessionsAtom)
+  const session = sessions.find((item) => item.id === sessionId)
+  if (!session || session.origin !== 'child') return null
+  return <p className="interaction-source">来自子会话「{session.title}」</p>
+}
 
 function WarningIcon(): React.JSX.Element {
   return (
@@ -81,23 +95,29 @@ function ApprovalDialog({
     return () => window.removeEventListener('keydown', onKeyDown)
   })
 
+  // A write-scope request grants a directory, not a dangerous command, so the
+  // wording must not imply the command itself is risky.
+  const isWriteScope = payload.rule.id === 'sandbox-write-scope'
+
   return (
     <div className="interaction-backdrop" role="presentation">
       <section
         className="interaction-card approval"
         role="dialog"
         aria-modal="true"
-        aria-label="危险操作授权"
+        aria-label={isWriteScope ? '目录写入授权' : '危险操作授权'}
       >
         <header className="interaction-head">
           <span className="interaction-icon danger">
             <WarningIcon />
           </span>
           <div>
-            <h2>需要你的确认</h2>
+            <h2>{isWriteScope ? '需要写入授权' : '需要你的确认'}</h2>
             <p className="interaction-rule">
-              {payload.rule.title} · 高风险操作
+              {payload.rule.title}
+              {isWriteScope ? ' · 目录授权' : ' · 高风险操作'}
             </p>
+            <InteractionSource sessionId={payload.sessionId} />
           </div>
           {remaining !== null ? (
             <span className={`interaction-countdown${remaining <= 10 ? ' urgent' : ''}`}>
@@ -134,7 +154,11 @@ function ApprovalDialog({
           <input
             type="text"
             value={feedback}
-            placeholder="例如：不要杀其他进程，改用 PID"
+            placeholder={
+              isWriteScope
+                ? '例如：只允许写入这个目录，不要改其他路径'
+                : '例如：不要杀其他进程，改用 PID'
+            }
             onChange={(event) => setFeedback(event.target.value)}
             disabled={busy}
           />
@@ -149,9 +173,13 @@ function ApprovalDialog({
             className="ghost"
             onClick={() => void answer('session')}
             disabled={busy}
-            title="本次运行期间，相同命令 + 相同目录不再询问"
+            title={
+              isWriteScope
+                ? '本会话期间，写入该目录不再询问'
+                : '本次运行期间，相同命令 + 相同目录不再询问'
+            }
           >
-            本会话允许相同命令
+            {isWriteScope ? '本会话允许该目录' : '本会话允许相同命令'}
           </button>
           <button type="button" className="primary" onClick={() => void answer('once')} disabled={busy}>
             仅本次允许
@@ -216,6 +244,7 @@ function AskUserDialog({
           <div>
             <h2>Nioma 想确认几件事</h2>
             <p className="interaction-rule">回答会直接进入模型的下一轮思考</p>
+            <InteractionSource sessionId={payload.sessionId} />
           </div>
           {remaining !== null ? (
             <span className={`interaction-countdown${remaining <= 10 ? ' urgent' : ''}`}>

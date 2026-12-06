@@ -1,5 +1,5 @@
 import { atom, getDefaultStore } from 'jotai'
-import type { AttachmentInfo, ChangedFile, RuntimeEvent, Usage } from '@nioma/protocol'
+import type { AttachmentInfo, ChangedFile, RuntimeEvent, ToolStep, Usage } from '@nioma/protocol'
 import { applyEvent, createSessionChat, type SessionChatState } from '../lib/chat-reducer'
 
 export type ChatStatus = 'idle' | 'running' | 'streaming' | 'done' | 'stopped' | 'failed'
@@ -17,6 +17,20 @@ export interface ChatMessage {
   changes?: ChangedFile[]
   /** Token/cache totals and context snapshot produced by this assistant turn. */
   usage?: Usage
+  /** Epoch ms this turn began; drives the live clock while streaming. */
+  startedAt?: number
+  /** Runtime-measured duration; absent while streaming or for pre-timing turns. */
+  durationMs?: number
+  /** Live reasoning text; restored turns carry only `thinkingChars` until expanded. */
+  thinking?: string
+  /** Persisted reasoning length, shown in the collapsed header. */
+  thinkingChars?: number
+  /** True when the sidecar hit its size bound. */
+  thinkingTruncated?: boolean
+  /** True when the provider returned redacted reasoning and no text existed. */
+  thinkingRedacted?: boolean
+  /** Tool calls this turn made; restored with history so old turns stay inspectable. */
+  steps?: ToolStep[]
 }
 
 /**

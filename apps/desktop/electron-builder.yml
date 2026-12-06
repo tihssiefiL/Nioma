@@ -20,3 +20,10 @@ mac:
     - dmg
   category: public.app-category.developer-tools
   icon: build/icon.icns
+  # macOS protects these folders with TCC. Without a usage description the
+  # system denies access silently instead of prompting, so a tool that touches
+  # a file there fails with a bare EPERM and no way for the user to grant it.
+  extendInfo:
+    NSDownloadsFolderUsageDescription: Nioma 需要访问「下载」文件夹，以读取和整理你在其中提到的文件。
+    NSDesktopFolderUsageDescription: Nioma 需要访问「桌面」文件夹，以读取和整理你在其中提到的文件。
+    NSDocumentsFolderUsageDescription: Nioma 需要访问「文稿」文件夹，以读取和整理你在其中提到的文件。

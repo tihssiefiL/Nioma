@@ -4,9 +4,670 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Nioma</title>
+    <style>
+      :root { color-scheme: dark; background: #07090e; }
+      * { box-sizing: border-box; }
+      html, body, #root { width: 100%; height: 100%; margin: 0; }
+      body { overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; }
+      #boot-screen {
+        position: fixed; inset: 0; z-index: 9999; display: grid; place-items: center;
+        overflow: hidden; color: #f0f4ff;
+        background: #07090e;
+        transition: opacity 480ms cubic-bezier(0.4, 0, 0.2, 1), transform 480ms cubic-bezier(0.4, 0, 0.2, 1), visibility 480ms ease;
+      }
+      #boot-screen.is-leaving {
+        opacity: 0;
+        transform: scale(1.06);
+        visibility: hidden;
+        pointer-events: none;
+      }
+      #boot-canvas {
+        position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
+      }
+      .boot-aurora {
+        position: absolute; border-radius: 50%; filter: blur(100px); pointer-events: none;
+      }
+      .boot-aurora-1 {
+        width: 600px; height: 600px; background: radial-gradient(circle, rgba(47, 111, 237, 0.35) 0%, rgba(47, 111, 237, 0) 70%);
+        top: -150px; left: 10%; animation: aurora-float-1 10s ease-in-out infinite alternate;
+      }
+      .boot-aurora-2 {
+        width: 550px; height: 550px; background: radial-gradient(circle, rgba(139, 92, 246, 0.3) 0%, rgba(139, 92, 246, 0) 70%);
+        bottom: -120px; right: 12%; animation: aurora-float-2 12s ease-in-out infinite alternate;
+      }
+      .boot-aurora-3 {
+        width: 450px; height: 450px; background: radial-gradient(circle, rgba(56, 189, 248, 0.2) 0%, rgba(56, 189, 248, 0) 70%);
+        top: 30%; left: 40%; animation: aurora-float-3 9s ease-in-out infinite alternate;
+      }
+      .boot-grid {
+        position: absolute; inset: 0; opacity: 0.2; pointer-events: none;
+        background-image:
+          linear-gradient(rgba(112, 160, 255, 0.12) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(112, 160, 255, 0.12) 1px, transparent 1px);
+        background-size: 48px 48px;
+        mask-image: radial-gradient(ellipse 65% 65% at 50% 50%, #000 20%, transparent 100%);
+        -webkit-mask-image: radial-gradient(ellipse 65% 65% at 50% 50%, #000 20%, transparent 100%);
+      }
+      /* Fine CRT scanline texture, barely visible */
+      .boot-scanlines {
+        position: absolute; inset: 0; pointer-events: none; opacity: 0.05;
+        background: repeating-linear-gradient(0deg, rgba(180, 210, 255, 0.5) 0 1px, transparent 1px 3px);
+      }
+      /* Vertical sweep line crossing the screen every few seconds */
+      .boot-sweep {
+        position: absolute; left: 0; right: 0; top: 0; height: 160px; pointer-events: none;
+        background: linear-gradient(180deg, transparent, rgba(125, 180, 255, 0.12) 55%, rgba(190, 220, 255, 0.30) 82%, transparent);
+        animation: sweep-down 4.6s cubic-bezier(0.6, 0.05, 0.35, 1) infinite;
+      }
+
+      /* ---- HUD chrome ---- */
+      .boot-hud { position: absolute; inset: 0; pointer-events: none; z-index: 6; }
+      .hud-corner {
+        position: absolute; width: 34px; height: 34px;
+        border-color: rgba(140, 180, 255, 0.5); border-style: solid; border-width: 0;
+        animation: hud-breathe 3.2s ease-in-out infinite alternate;
+      }
+      .hud-corner-tl { top: 20px; left: 20px; border-top-width: 1.5px; border-left-width: 1.5px; }
+      .hud-corner-tr { top: 20px; right: 20px; border-top-width: 1.5px; border-right-width: 1.5px; }
+      .hud-corner-bl { bottom: 20px; left: 20px; border-bottom-width: 1.5px; border-left-width: 1.5px; }
+      .hud-corner-br { bottom: 20px; right: 20px; border-bottom-width: 1.5px; border-right-width: 1.5px; }
+      .hud-label {
+        position: absolute; font-size: 10px; letter-spacing: 0.22em; font-weight: 600;
+        color: rgba(147, 197, 253, 0.66); font-family: "SF Mono", ui-monospace, Menlo, monospace;
+        text-shadow: 0 0 8px rgba(96, 165, 250, 0.4);
+      }
+      .hud-label-tl { top: 26px; left: 64px; }
+      .hud-label-tr { top: 26px; right: 64px; display: flex; align-items: center; gap: 8px; }
+      .hud-signal { display: inline-flex; align-items: flex-end; gap: 2px; height: 10px; }
+      .hud-signal i {
+        width: 3px; background: rgba(125, 190, 255, 0.8); border-radius: 1px;
+        animation: signal-bounce 1.1s ease-in-out infinite alternate;
+      }
+      .hud-signal i:nth-child(1) { height: 4px; animation-delay: 0s; }
+      .hud-signal i:nth-child(2) { height: 6px; animation-delay: 0.15s; }
+      .hud-signal i:nth-child(3) { height: 8px; animation-delay: 0.3s; }
+      .hud-signal i:nth-child(4) { height: 10px; animation-delay: 0.45s; }
+      /* Rolling boot log, bottom-left */
+      .hud-log {
+        position: absolute; left: 64px; bottom: 30px; width: 360px;
+        font-family: "SF Mono", ui-monospace, Menlo, monospace;
+        font-size: 10.5px; line-height: 1.75; letter-spacing: 0.04em;
+        color: rgba(148, 190, 255, 0.6);
+        mask-image: linear-gradient(180deg, transparent 0%, #000 45%);
+        -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 45%);
+      }
+      .hud-log div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .hud-log .log-ok { color: rgba(110, 231, 183, 0.75); }
+      .hud-log .log-dim { color: rgba(148, 190, 255, 0.38); }
+
+      .boot-content {
+        position: absolute; z-index: 10; inset: 0; margin: auto; width: max-content; height: max-content;
+        display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; padding: 24px;
+        animation: boot-appear 600ms cubic-bezier(0.16, 1, 0.3, 1) both;
+      }
+      .boot-emblem-wrap {
+        position: relative; width: 130px; height: 130px; display: grid; place-items: center; flex-shrink: 0;
+      }
+      .boot-halo {
+        position: absolute; inset: -12px; border-radius: 50%;
+        background: radial-gradient(circle, rgba(66, 133, 244, 0.35) 0%, rgba(120, 80, 255, 0.18) 50%, transparent 75%);
+        animation: halo-pulse 3.2s ease-in-out infinite alternate;
+      }
+      .boot-ring-outer {
+        position: absolute; inset: 2px; border-radius: 50%;
+        border: 1.5px dashed rgba(120, 165, 255, 0.55);
+        box-shadow: 0 0 20px rgba(47, 111, 237, 0.3), inset 0 0 20px rgba(47, 111, 237, 0.2);
+        animation: ring-rotate 16s linear infinite;
+      }
+      .boot-ring-inner {
+        position: absolute; inset: 16px; border-radius: 50%;
+        border: 1px solid rgba(168, 120, 255, 0.6);
+        border-top-color: #60a5fa;
+        border-bottom-color: #c084fc;
+        box-shadow: 0 0 16px rgba(168, 120, 255, 0.3);
+        animation: ring-rotate-rev 10s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+      }
+      .boot-core {
+        position: relative; width: 78px; height: 78px; display: grid; place-items: center;
+        border-radius: 22px; overflow: hidden;
+        background: linear-gradient(135deg, rgba(255, 255, 255, 0.18) 0%, rgba(30, 41, 65, 0.7) 100%);
+        backdrop-filter: blur(16px);
+        -webkit-backdrop-filter: blur(16px);
+        border: 1.5px solid rgba(255, 255, 255, 0.35);
+        box-shadow:
+          0 12px 32px rgba(0, 0, 0, 0.5),
+          0 0 40px rgba(47, 111, 237, 0.5),
+          inset 0 1px 1px rgba(255, 255, 255, 0.4),
+          inset 0 0 20px rgba(66, 133, 244, 0.3);
+        transform: rotate(45deg);
+        animation: core-float 4s ease-in-out infinite;
+      }
+      .boot-core::before {
+        content: ""; position: absolute; inset: -2px; border-radius: 24px;
+        background: linear-gradient(135deg, rgba(96, 165, 250, 0.85), transparent 45%, rgba(192, 132, 252, 0.85));
+        z-index: -1; opacity: 0.75;
+        filter: blur(2px);
+      }
+      /* Diagonal specular sweep across the glass core */
+      .boot-core::after {
+        content: ""; position: absolute; top: -60%; bottom: -60%; width: 34%; left: -50%;
+        background: linear-gradient(105deg, transparent, rgba(255, 255, 255, 0.5), transparent);
+        transform: skewX(-18deg);
+        animation: core-sheen 2.8s cubic-bezier(0.5, 0, 0.3, 1) infinite;
+      }
+      .boot-glyph {
+        color: #ffffff; font-size: 42px; font-weight: 700;
+        transform: rotate(-45deg);
+        letter-spacing: -2px;
+        text-shadow:
+          0 0 20px rgba(96, 165, 250, 0.9),
+          0 0 40px rgba(147, 197, 253, 0.6),
+          0 2px 4px rgba(0, 0, 0, 0.5);
+        display: inline-block;
+        user-select: none;
+      }
+      .boot-text-group {
+        display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center;
+        width: 100%;
+      }
+      .boot-kicker {
+        font-size: 11px; font-weight: 600; letter-spacing: 0.32em;
+        text-transform: uppercase; color: #93c5fd;
+        text-shadow: 0 0 14px rgba(122, 162, 247, 0.6);
+        display: flex; align-items: center; gap: 10px;
+        margin-bottom: 2px;
+      }
+      .boot-kicker::before, .boot-kicker::after {
+        content: ""; width: 28px; height: 1px;
+        background: linear-gradient(90deg, transparent, rgba(147, 197, 253, 0.7));
+      }
+      .boot-kicker::after {
+        background: linear-gradient(90deg, rgba(147, 197, 253, 0.7), transparent);
+      }
+      .boot-title {
+        position: relative;
+        font-size: 38px; font-weight: 800; letter-spacing: 0.24em; padding-left: 0.24em;
+        margin: 0; line-height: 1.1;
+        color: transparent;
+        background: linear-gradient(105deg, #dbeafe 20%, #ffffff 38%, #60a5fa 50%, #ffffff 62%, #bfdbfe 80%);
+        background-size: 240% 100%;
+        -webkit-background-clip: text;
+        background-clip: text;
+        -webkit-text-fill-color: transparent;
+        filter: drop-shadow(0 0 22px rgba(96, 165, 250, 0.55));
+        animation: title-shine 3.4s ease-in-out infinite, title-glitch 5.2s steps(1) infinite;
+      }
+      .boot-caption {
+        font-size: 13px; color: #cbd5e1; letter-spacing: 0.08em; margin: 4px 0 0;
+        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+        min-height: 1.4em;
+      }
+      .boot-progress-row {
+        display: flex; align-items: center; gap: 10px; margin-top: 6px;
+      }
+      .boot-progress-shell {
+        position: relative; width: 220px; height: 5px; border-radius: 5px;
+        background: rgba(255, 255, 255, 0.16);
+        overflow: hidden;
+        box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.6), 0 0 16px rgba(47, 111, 237, 0.35);
+      }
+      .boot-progress-fill {
+        position: absolute; top: 0; left: 0; height: 100%; width: 0%;
+        border-radius: 5px;
+        background: linear-gradient(90deg, #2563eb, #38bdf8);
+        box-shadow: 0 0 10px rgba(56, 189, 248, 0.7);
+        transition: width 300ms cubic-bezier(0.3, 0.8, 0.4, 1);
+      }
+      .boot-progress-bar {
+        position: absolute; top: 0; left: 0; height: 100%; width: 55%; border-radius: 5px;
+        background: linear-gradient(90deg, transparent, #38bdf8, #818cf8, #ffffff);
+        box-shadow: 0 0 14px #38bdf8, 0 0 24px #818cf8;
+        animation: progress-flow 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+        mix-blend-mode: screen;
+      }
+      .boot-progress-pct {
+        font-family: "SF Mono", ui-monospace, Menlo, monospace;
+        font-size: 10.5px; font-weight: 600; letter-spacing: 0.1em;
+        color: rgba(147, 197, 253, 0.85); min-width: 3.2em;
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Light mode elegance.
+         根背景要和 index.css 的 --bg 一致：这条规则的特异性高于 :root，
+         写死别的色值会一直压住主题变量（smoke 的换肤断言就是在这里对不上）。 */
+      :root[data-theme='light'] { color-scheme: light; background: #f5f6f8; }
+      :root[data-theme='light'] #boot-screen {
+        color: #0f172a;
+        background: #f4f6fa;
+      }
+      :root[data-theme='light'] .boot-aurora-1 {
+        background: radial-gradient(circle, rgba(96, 165, 250, 0.3) 0%, transparent 70%);
+      }
+      :root[data-theme='light'] .boot-aurora-2 {
+        background: radial-gradient(circle, rgba(192, 132, 252, 0.25) 0%, transparent 70%);
+      }
+      :root[data-theme='light'] .boot-grid {
+        opacity: 0.25;
+        background-image:
+          linear-gradient(rgba(71, 105, 180, 0.1) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(71, 105, 180, 0.1) 1px, transparent 1px);
+      }
+      :root[data-theme='light'] .boot-scanlines { opacity: 0.04; }
+      :root[data-theme='light'] .boot-sweep {
+        background: linear-gradient(180deg, transparent, rgba(59, 130, 246, 0.06) 55%, rgba(37, 99, 235, 0.14) 82%, transparent);
+      }
+      :root[data-theme='light'] .hud-corner { border-color: rgba(37, 99, 235, 0.4); }
+      :root[data-theme='light'] .hud-label { color: rgba(37, 99, 235, 0.62); text-shadow: none; }
+      :root[data-theme='light'] .hud-signal i { background: rgba(37, 99, 235, 0.7); }
+      :root[data-theme='light'] .hud-log { color: rgba(51, 65, 120, 0.66); }
+      :root[data-theme='light'] .hud-log .log-ok { color: rgba(5, 122, 85, 0.8); }
+      :root[data-theme='light'] .hud-log .log-dim { color: rgba(51, 65, 120, 0.4); }
+      :root[data-theme='light'] .boot-core {
+        background: linear-gradient(135deg, rgba(255, 255, 255, 0.85) 0%, rgba(226, 232, 240, 0.6) 100%);
+        border: 1px solid rgba(255, 255, 255, 0.8);
+        box-shadow:
+          0 16px 36px rgba(71, 85, 105, 0.15),
+          0 0 40px rgba(59, 130, 246, 0.25),
+          inset 0 1px 1px #ffffff;
+      }
+      :root[data-theme='light'] .boot-glyph {
+        color: #1e3a8a;
+        text-shadow: 0 0 24px rgba(59, 130, 246, 0.4);
+      }
+      :root[data-theme='light'] .boot-title {
+        background: linear-gradient(105deg, #1e293b 20%, #0f172a 38%, #2563eb 50%, #0f172a 62%, #334155 80%);
+        background-size: 240% 100%;
+        -webkit-background-clip: text;
+        background-clip: text;
+        -webkit-text-fill-color: transparent;
+        filter: drop-shadow(0 2px 10px rgba(59, 130, 246, 0.25));
+      }
+      :root[data-theme='light'] .boot-kicker { color: #2563eb; }
+      :root[data-theme='light'] .boot-caption { color: #64748b; text-shadow: none; }
+      :root[data-theme='light'] .boot-progress-shell { background: rgba(0, 0, 0, 0.06); }
+      :root[data-theme='light'] .boot-progress-pct { color: rgba(37, 99, 235, 0.85); }
+
+      /* Animations */
+      @keyframes boot-appear {
+        from { opacity: 0; transform: scale(0.92) translateY(12px); }
+        to { opacity: 1; transform: scale(1) translateY(0); }
+      }
+      @keyframes halo-pulse {
+        0% { transform: scale(0.92); opacity: 0.45; }
+        100% { transform: scale(1.18); opacity: 0.85; }
+      }
+      @keyframes ring-rotate {
+        to { transform: rotate(360deg); }
+      }
+      @keyframes ring-rotate-rev {
+        0% { transform: rotate(0deg); }
+        50% { transform: rotate(-190deg); }
+        100% { transform: rotate(-360deg); }
+      }
+      @keyframes core-float {
+        0%, 100% { transform: rotate(45deg) translate(0, 0); }
+        50% { transform: rotate(45deg) translate(-6px, -6px); }
+      }
+      @keyframes core-sheen {
+        0% { left: -50%; opacity: 0; }
+        18% { opacity: 1; }
+        46%, 100% { left: 125%; opacity: 0; }
+      }
+      @keyframes aurora-float-1 {
+        0% { transform: translate(0, 0) scale(1); }
+        100% { transform: translate(60px, 40px) scale(1.15); }
+      }
+      @keyframes aurora-float-2 {
+        0% { transform: translate(0, 0) scale(1); }
+        100% { transform: translate(-50px, -30px) scale(1.1); }
+      }
+      @keyframes aurora-float-3 {
+        0% { transform: translate(0, 0) scale(0.9); }
+        100% { transform: translate(40px, -40px) scale(1.2); }
+      }
+      @keyframes progress-flow {
+        0% { transform: translateX(-120%); }
+        100% { transform: translateX(300%); }
+      }
+      @keyframes title-shine {
+        0%, 100% { background-position: 110% 0; }
+        55% { background-position: -30% 0; }
+      }
+      /* Rare RGB-split glitch: idle ~94% of the cycle */
+      @keyframes title-glitch {
+        0%, 91%, 100% { transform: translate(0, 0); text-shadow: none; }
+        92% { transform: translate(-1.5px, 0.5px); text-shadow: -2px 0 rgba(244, 114, 182, 0.8), 2px 0 rgba(56, 189, 248, 0.8); }
+        93.5% { transform: translate(1.5px, -0.5px); text-shadow: 2px 0 rgba(244, 114, 182, 0.8), -2px 0 rgba(56, 189, 248, 0.8); }
+        95% { transform: translate(0, 0); text-shadow: none; }
+      }
+      @keyframes sweep-down {
+        0% { transform: translateY(-140px); opacity: 0; }
+        12% { opacity: 1; }
+        62% { transform: translateY(105vh); opacity: 1; }
+        72%, 100% { transform: translateY(112vh); opacity: 0; }
+      }
+      @keyframes hud-breathe {
+        0% { opacity: 0.55; }
+        100% { opacity: 1; }
+      }
+      @keyframes signal-bounce {
+        0% { transform: scaleY(0.4); }
+        100% { transform: scaleY(1); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+        }
+      }
+
+</style>
   </head>
   <body>
     <div id="root"></div>
+    <div id="boot-screen" role="status" aria-label="Nioma 正在启动">
+      <div class="boot-aurora boot-aurora-1" aria-hidden="true"></div>
+      <div class="boot-aurora boot-aurora-2" aria-hidden="true"></div>
+      <div class="boot-aurora boot-aurora-3" aria-hidden="true"></div>
+      <div class="boot-grid" aria-hidden="true"></div>
+      <div class="boot-scanlines" aria-hidden="true"></div>
+      <div class="boot-sweep" aria-hidden="true"></div>
+      <canvas id="boot-canvas" aria-hidden="true"></canvas>
+
+      <div class="boot-hud" aria-hidden="true">
+        <span class="hud-corner hud-corner-tl"></span>
+        <span class="hud-corner hud-corner-tr"></span>
+        <span class="hud-corner hud-corner-bl"></span>
+        <span class="hud-corner hud-corner-br"></span>
+        <span class="hud-label hud-label-tl">NIOMA // BOOT.SEQUENCE</span>
+        <span class="hud-label hud-label-tr">
+          <span class="hud-signal"><i></i><i></i><i></i><i></i></span>
+          LINK.STABLE
+        </span>
+        <div class="hud-log" id="hud-log"></div>
+      </div>
+
+      <div class="boot-content">
+        <div class="boot-emblem-wrap" aria-hidden="true">
+          <div class="boot-halo"></div>
+          <div class="boot-ring-outer"></div>
+          <div class="boot-ring-inner"></div>
+          <div class="boot-core">
+            <span class="boot-glyph">N</span>
+          </div>
+        </div>
+
+        <div class="boot-text-group">
+          <div class="boot-kicker">Workspace &amp; Intelligence</div>
+          <h1 class="boot-title">NIOMA</h1>
+          <div class="boot-caption" id="boot-caption">正在唤醒模型与工作空间环境...</div>
+        </div>
+
+        <div class="boot-progress-row">
+          <div class="boot-progress-shell" aria-hidden="true">
+            <div class="boot-progress-fill" id="boot-progress-fill"></div>
+            <div class="boot-progress-bar"></div>
+          </div>
+          <span class="boot-progress-pct" id="boot-progress-pct" aria-hidden="true">00%</span>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      window.__niomaBootStartedAt = performance.now();
+
+      /* ===== 3D tunnel starfield + converging orbital particles ===== */
+      (function() {
+        const canvas = document.getElementById('boot-canvas');
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        let width = 0, height = 0, dpr = 1;
+        function resize() {
+          dpr = Math.min(window.devicePixelRatio || 1, 2);
+          width = window.innerWidth;
+          height = window.innerHeight;
+          canvas.width = Math.round(width * dpr);
+          canvas.height = Math.round(height * dpr);
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+        resize();
+        window.addEventListener('resize', resize);
+
+        // Mouse parallax: shifts the projection center slightly.
+        let mouseX = 0, mouseY = 0, viewX = 0, viewY = 0;
+        window.addEventListener('pointermove', function(e) {
+          mouseX = (e.clientX / width - 0.5) * 2;
+          mouseY = (e.clientY / height - 0.5) * 2;
+        });
+
+        const FOCAL = 320;         // tunnel projection focal length
+        const TUNNEL_N = 210;      // stars flying outward (warp feel)
+        const ORBIT_N = 160;       // particles spiralling into the emblem
+        const TILT = 0.42;         // orbital plane tilt (radians-ish factor)
+        const CORE_R = 46;         // absorption radius under the emblem
+
+        const stars = [];
+        for (let i = 0; i < TUNNEL_N; i++) {
+          stars.push({
+            x: (Math.random() - 0.5) * 1600,
+            y: (Math.random() - 0.5) * 1600,
+            z: Math.random() * 900 + 40,
+            px: 0, py: 0, has: false
+          });
+        }
+
+        const orbiters = [];
+        const maxOrbitR = function() { return Math.hypot(width, height) * 0.5 + 80; };
+        for (let i = 0; i < ORBIT_N; i++) {
+          orbiters.push({
+            angle: Math.random() * Math.PI * 2,
+            radius: 0,                                  // ignition: burst outward first
+            target: 0,                                  // assigned on first frame
+            speed: 0.010 + Math.random() * 0.016,       // angular velocity
+            fall: 0,                                    // radial fall speed (set after ignition)
+            size: 0.7 + Math.random() * 1.7,
+            hueMix: Math.random(),                      // 0 = blue, 1 = violet
+            tw: Math.random() * Math.PI * 2             // twinkle phase
+          });
+        }
+
+        let ignited = false;
+        let exitBoost = 1;
+
+        function lerp(a, b, t) { return a + (b - a) * t; }
+
+        let last = performance.now();
+        function loop(now) {
+          const screen = document.getElementById('boot-screen');
+          if (!screen) return;
+          const leaving = screen.classList.contains('is-leaving');
+          const dt = Math.min((now - last) / 16.7, 3); // frame-time normalised to 60fps units
+          last = now;
+
+          const isLight = document.documentElement.dataset.theme === 'light';
+          ctx.clearRect(0, 0, width, height);
+
+          viewX = lerp(viewX, mouseX * 22, 0.05);
+          viewY = lerp(viewY, mouseY * 16, 0.05);
+          const cx = width / 2 + viewX;
+          const cy = height / 2 + viewY;
+
+          // Ignition burst: orbiters explode outward from the core, then settle.
+          const t = now - (window.__niomaBootStartedAt || now);
+          if (!ignited && t > 120) {
+            ignited = true;
+            const mr = maxOrbitR();
+            for (const o of orbiters) {
+              o.target = CORE_R + 90 + Math.random() * (mr - 90);
+              o.radius = Math.max(8, o.target * (0.12 + Math.random() * 0.2));
+              o.fall = (0.9 + Math.random() * 1.6);
+            }
+          }
+          exitBoost = leaving ? exitBoost * 1.09 : 1;
+
+          /* Center energy glow breathing behind the emblem */
+          const breathe = 0.5 + 0.5 * Math.sin(now / 900);
+          const glowR = 150 + breathe * 34;
+          const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, glowR);
+          if (isLight) {
+            glow.addColorStop(0, 'rgba(59, 130, 246, ' + (0.16 + breathe * 0.07) + ')');
+            glow.addColorStop(0.55, 'rgba(139, 92, 246, ' + (0.07 + breathe * 0.03) + ')');
+            glow.addColorStop(1, 'rgba(139, 92, 246, 0)');
+          } else {
+            glow.addColorStop(0, 'rgba(80, 140, 255, ' + (0.22 + breathe * 0.1) + ')');
+            glow.addColorStop(0.55, 'rgba(139, 92, 246, ' + (0.10 + breathe * 0.05) + ')');
+            glow.addColorStop(1, 'rgba(139, 92, 246, 0)');
+          }
+          ctx.fillStyle = glow;
+          ctx.fillRect(cx - glowR, cy - glowR, glowR * 2, glowR * 2);
+
+          /* Warp tunnel: stars fly toward the viewer, drawn as streaks. */
+          const starAlpha = isLight ? 0.7 : 0.85;
+          for (const s of stars) {
+            s.z -= (3.4 * exitBoost) * dt;
+            if (s.z < 30) {
+              s.x = (Math.random() - 0.5) * 1600;
+              s.y = (Math.random() - 0.5) * 1600;
+              s.z = 940;
+              s.has = false;
+              continue;
+            }
+            const sx = cx + (s.x / s.z) * FOCAL;
+            const sy = cy + (s.y / s.z) * FOCAL;
+            if (sx < -60 || sx > width + 60 || sy < -60 || sy > height + 60) { s.has = false; continue; }
+            if (s.has) {
+              const depth = 1 - s.z / 980;
+              const a = Math.min(1, depth * 1.4) * starAlpha;
+              ctx.beginPath();
+              ctx.moveTo(s.px, s.py);
+              ctx.lineTo(sx, sy);
+              ctx.strokeStyle = isLight
+                ? 'rgba(37, 99, 235, ' + (a * 0.55) + ')'
+                : 'rgba(160, 200, 255, ' + (a * 0.75) + ')';
+              ctx.lineWidth = Math.max(0.6, depth * 2.2);
+              ctx.stroke();
+            }
+            s.px = sx; s.py = sy; s.has = true;
+          }
+
+          /* Orbital inflow: logarithmic-spiral accretion into the emblem.
+             Radial speed is proportional to radius, so particles bunch up
+             near the core like a real accretion disk. */
+          for (const o of orbiters) {
+            if (!ignited) break;
+            o.angle += o.speed * dt * (leaving ? 2.2 : 1);
+            // Ease toward target radius during ignition, then keep falling inward.
+            if (o.radius < o.target * 0.97) {
+              o.radius = lerp(o.radius, o.target, 0.04 * dt);
+            } else {
+              o.radius -= (o.radius * 0.0075 + 0.25) * o.fall * dt;
+            }
+            if (o.radius < CORE_R) {
+              o.radius = 280 + Math.random() * 260;
+              o.target = o.radius;
+              o.angle = Math.random() * Math.PI * 2;
+              o.fall = 0.9 + Math.random() * 1.6;
+              continue;
+            }
+            const ox = Math.cos(o.angle) * o.radius;
+            const oy = Math.sin(o.angle) * o.radius * TILT;
+            const sx = cx + ox;
+            const sy = cy + oy;
+            o.tw += 0.08 * dt;
+            const twinkle = 0.55 + 0.45 * Math.sin(o.tw);
+            const nearCore = Math.max(0, 1 - (o.radius - CORE_R) / 240); // brighten near the core
+            const a = (0.25 + nearCore * 0.75) * twinkle * (isLight ? 0.9 : 1);
+            const rC = Math.round(lerp(96, 168, o.hueMix));
+            const gC = Math.round(lerp(165, 120, o.hueMix));
+            const bC = Math.round(lerp(250, 255, o.hueMix));
+            // Motion streak along the tangent
+            const tx = -Math.sin(o.angle) * 14;
+            const ty = Math.cos(o.angle) * 14 * TILT;
+            ctx.beginPath();
+            ctx.moveTo(sx - tx, sy - ty);
+            ctx.lineTo(sx, sy);
+            ctx.strokeStyle = 'rgba(' + rC + ',' + gC + ',' + bC + ',' + (a * 0.5) + ')';
+            ctx.lineWidth = o.size * 0.8;
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(sx, sy, o.size * (1 + nearCore * 0.6), 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(' + rC + ',' + gC + ',' + bC + ',' + a + ')';
+            ctx.fill();
+          }
+
+          if (!leaving || exitBoost < 60) requestAnimationFrame(loop);
+        }
+        requestAnimationFrame(loop);
+      })();
+
+      /* ===== Boot stage text + fake progress ===== */
+      (function() {
+        const caption = document.getElementById('boot-caption');
+        const fill = document.getElementById('boot-progress-fill');
+        const pct = document.getElementById('boot-progress-pct');
+        const stages = [
+          '引导核心运行时...',
+          '挂载工作空间环境...',
+          '唤醒模型渠道...',
+          '校准 Agent 上下文...',
+          '即将就绪'
+        ];
+        const t0 = window.__niomaBootStartedAt || performance.now();
+        let stageIdx = -1;
+        function tick() {
+          const screen = document.getElementById('boot-screen');
+          if (!screen || screen.classList.contains('is-leaving')) return;
+          const t = performance.now() - t0;
+          // Ease toward 96% and hold; the renderer removes us when actually ready.
+          const p = Math.min(96, Math.round(96 * (1 - Math.exp(-t / 900))));
+          if (fill) fill.style.width = p + '%';
+          if (pct) pct.textContent = String(p).padStart(2, '0') + '%';
+          // Instant HUD-style swap inside the rAF tick; no timer dependency.
+          const idx = Math.min(stages.length - 1, Math.floor(t / 420));
+          if (caption && idx !== stageIdx) {
+            stageIdx = idx;
+            caption.textContent = stages[idx];
+          }
+          requestAnimationFrame(tick);
+        }
+        requestAnimationFrame(tick);
+      })();
+
+      /* ===== Rolling boot log (HUD, bottom-left) ===== */
+      (function() {
+        const log = document.getElementById('hud-log');
+        if (!log) return;
+        const lines = [
+          ['runtime.spawn', 'utilityProcess fork', 'ok'],
+          ['workspace.mount', 'grants verified', 'ok'],
+          ['channels.probe', '3 endpoints online', 'ok'],
+          ['memory.index', '1.2k entries cached', 'ok'],
+          ['mcp.handshake', 'tools registered', 'ok'],
+          ['agent.warmup', 'context primed', 'ok'],
+          ['ipc.bridge', 'protocol v1 linked', 'ok'],
+          ['theme.sync', 'tokens applied', 'ok']
+        ];
+        let i = 0;
+        function push() {
+          const screen = document.getElementById('boot-screen');
+          if (!screen || screen.classList.contains('is-leaving')) return;
+          const entry = lines[i % lines.length];
+          i++;
+          const t = ((performance.now() - (window.__niomaBootStartedAt || 0)) / 1000).toFixed(3);
+          const div = document.createElement('div');
+          div.innerHTML = '<span class="log-dim">[' + t + 's]</span> &gt; ' + entry[0] +
+            ' <span class="log-dim">— ' + entry[1] + '</span> <span class="log-ok">ok</span>';
+          log.appendChild(div);
+          while (log.children.length > 5) log.removeChild(log.firstChild);
+          setTimeout(push, 520 + Math.random() * 380);
+        }
+        push();
+      })();
+
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

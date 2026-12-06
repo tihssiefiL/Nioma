@@ -1,7 +1,10 @@
 import { atom } from 'jotai'
-import type { SessionInfo, SessionMode } from '@nioma/protocol'
+import type { McpSessionChoice, SessionInfo, SessionMode } from '@nioma/protocol'
 import { updateSessionChat } from './chat-atoms'
+import { draftsAtom } from './ui-atoms'
+import { newDraftKey, persistDraft } from '../lib/composer-drafts'
 import { markLoaded } from '../lib/chat-reducer'
+import { pickActiveProject } from '../lib/project-groups'
 import { activeProjectIdAtom } from './project-atoms'
 
 export const sessionsAtom = atom<SessionInfo[]>([])
@@ -13,6 +16,24 @@ export const modeAtom = atom<SessionMode>('agent')
 /** Inline hint shown under the session header (e.g. agent without a project). */
 export const sessionHintAtom = atom<string | null>(null)
 
+/**
+ * Channel picked before a session exists (composer model picker). A session is
+ * only created on the first send, so the choice has to live outside it; it is
+ * consumed when the session is created and never leaks into existing sessions.
+ */
+export interface DraftSelection {
+  channelId: string
+  modelId?: string
+}
+
+export const draftChannelAtom = atom<Partial<Record<SessionMode, DraftSelection>>>({})
+
+/**
+ * MCP choice picked before a session exists, mirroring the channel draft: the
+ * composer shows it, and the first send creates the session with it.
+ */
+export const draftMcpAtom = atom<Partial<Record<SessionMode, McpSessionChoice>>>({})
+
 /** Single creation path for the sidebar "+" and Cmd/Ctrl+N. Agent sessions
  *  must bind a project; chat sessions never do. Returns the new session so
  *  callers (e.g. first-send auto-create) can address it directly. */
@@ -21,7 +42,8 @@ export const createSessionAtom = atom(null, async (get, set): Promise<SessionInf
   let projectId = ''
   if (mode === 'agent') {
     const projects = await window.nioma.projects.list()
-    projectId = get(activeProjectIdAtom) ?? projects[0]?.id ?? ''
+    // 归档项目不在侧栏最近列表，新会话不该默默落到里面去。
+    projectId = get(activeProjectIdAtom) ?? pickActiveProject(projects)?.id ?? ''
     if (!projectId) {
       set(sessionHintAtom, 'Agent 会话必须绑定项目：先在左侧「项目」区点 + 导入目录')
       return null
@@ -29,15 +51,34 @@ export const createSessionAtom = atom(null, async (get, set): Promise<SessionInf
   }
   try {
     set(sessionHintAtom, null)
+    const draft = get(draftChannelAtom)[mode]
+    const draftMcp = get(draftMcpAtom)[mode]
     const session = await window.nioma.session.create({
       mode,
       projectId: projectId || undefined,
+      channelId: draft?.channelId,
+      modelId: draft?.modelId,
+      ...(draftMcp ? { mcp: draftMcp } : {}),
     })
     set(sessionsAtom, await window.nioma.session.list())
     set(activeSessionIdAtom, session.id)
     // Brand-new session: nothing on disk to backfill, so the chat pane must
     // not sit behind a misleading "loading" hint.
     updateSessionChat(session.id, markLoaded)
+    // 「新对话」里已经写好的草稿跟着用户走进这个会话：侧栏 + 和首次发送都经过
+    // 这里，否则它会留在那个已经不再显示的桶里，重启后再以一种没人预期的
+    // 方式冒出来。
+    const pendingKey = newDraftKey(mode)
+    const pendingDraft = get(draftsAtom)[pendingKey] ?? ''
+    if (pendingDraft) {
+      set(draftsAtom, (previous) => ({
+        ...previous,
+        [pendingKey]: '',
+        [session.id]: pendingDraft,
+      }))
+      persistDraft(session.id, pendingDraft)
+      persistDraft(pendingKey, '')
+    }
     return session
   } catch (cause) {
     set(sessionHintAtom, cause instanceof Error ? cause.message : '新建会话失败')

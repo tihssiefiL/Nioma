@@ -7,6 +7,7 @@ export const ERROR_CODES = {
   // workspace & granted tools
   PATH_OUTSIDE_GRANT: '路径超出授权目录，拒绝访问',
   GRANT_READ_ONLY: '授权目录为只读，拒绝写入',
+  SANDBOX_WRITE_DENIED: '写入超出授权目录，需要授权后才能执行',
   BLOCKED_COMMAND: '危险命令已被拦截',
   APPROVAL_REQUIRED: '该命令需要用户确认后才能执行',
   USER_DENIED: '用户拒绝执行该命令',
@@ -14,9 +15,35 @@ export const ERROR_CODES = {
   USER_NO_ANSWER: '用户未回答问题',
   INTERACTION_INVALID: '确认请求不存在或应答无效',
   NIOMA_PATH_GUARD: '命令试图离开授权目录，已被守卫终止',
+  // session references（会话路径引用）
+  REFERENCE_NOT_FOUND: '引用的路径不存在',
+  REFERENCE_INVALID_TYPE: '只能引用普通文件或文件夹',
+  REFERENCE_ROOT_FORBIDDEN: '不能引用文件系统根目录或用户主目录本身',
+  REFERENCE_LIMIT: '每个会话最多引用 20 个路径',
+  REFERENCE_NO_LOCAL_PATH: '无法获取拖入内容的本地路径',
+  // reveal in OS file manager（在系统文件管理器中打开）
+  REVEAL_TARGET_MISSING: '目标已不存在，可能已被删除或移动',
+  REVEAL_FAILED: '系统文件管理器没能打开该路径',
   // runtime & host RPC
+  RUN_FAILED: '本轮运行失败',
   RUN_IN_PROGRESS: '已有会话正在运行，请等待完成或先停止',
+  /** 同时运行的会话数已达上限（一个父会话 + 若干子会话）。 */
+  RUN_LIMIT_REACHED: '同时运行的会话数已达上限',
   HOST_REQUEST_FAILED: '宿主能力调用失败',
+  // context meter & compaction
+  CONTEXT_UNAVAILABLE: '读取上下文用量失败',
+  COMPACT_FAILED: '上下文压缩失败',
+  /** Pi refuses to compact a transcript that is still shorter than its keep window. */
+  COMPACT_NOTHING: '对话还太短，没有可压缩的历史',
+  COMPACT_IN_PROGRESS: '正在压缩上下文，请稍候',
+  // session forking
+  FORK_SESSION_RUNNING: '当前会话正在运行，结束后再分叉',
+  /** 指定轮次不存在，或它没有留下可定位的对话记录。 */
+  FORK_TARGET_MISSING: '找不到要分叉的轮次，可能已被清理',
+  /** 会话还没有任何可复制的对话（或 Pi transcript 已丢失）。 */
+  FORK_NO_TRANSCRIPT: '这段对话还没有可复制的记录',
+  /** 分叉拷贝失败；已经写入的目录会被清理。 */
+  FORK_COPY_FAILED: '分叉失败，已回滚',
   // web search (hidden window)
   SEARCH_EMPTY_QUERY: '搜索词不能为空',
   SEARCH_TIMEOUT: '搜索页加载超时',
@@ -31,6 +58,17 @@ export const ERROR_CODES = {
   FETCH_REDIRECT: '重定向异常',
   FETCH_HTTP: 'HTTP 请求失败',
   FETCH_CONTENT_TYPE: '不支持的内容类型',
+  // delegated child sessions
+  DELEGATION_DEPTH: '子会话不能再派发子会话',
+  DELEGATION_LIMIT: '运行中的子会话已达上限',
+  /** 子会话还没跑完就到了截止时间；已中止并汇总已知结果。 */
+  DELEGATION_TIMEOUT: '子会话执行超时',
+  /** 当前环境不支持派发（纯对话模式 / 未绑定项目 / 渠道不可用）。 */
+  DELEGATION_UNAVAILABLE: '当前会话不能派发子会话',
+  // in-session rewind
+  REWIND_SESSION_RUNNING: '当前会话正在运行，结束后再回退',
+  /** 要回退的轮次不在当前分支上（可能已被回退或被删）。 */
+  REWIND_TARGET_MISSING: '找不到要回退的轮次',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

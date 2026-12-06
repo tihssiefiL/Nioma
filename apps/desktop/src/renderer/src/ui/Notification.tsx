@@ -1,0 +1,228 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
+import { atom, getDefaultStore, useAtom } from 'jotai'
+import { CloseIcon, ErrorIcon, InfoIcon, SuccessIcon, WarnIcon } from './icons'
+
+export type NotificationTone = 'info' | 'success' | 'warn' | 'error'
+export type NotificationPlacement = 'top-right' | 'bottom-right' | 'top-left' | 'bottom-left'
+
+export interface NotificationAction {
+  label: string
+  onClick?: () => void
+  /** Keep the card open after the action runs. Defaults to closing. */
+  closeOnClick?: boolean
+}
+
+export interface NotificationInput {
+  title: ReactNode
+  description?: ReactNode
+  tone?: NotificationTone
+  /** 0 keeps the card until it is dismissed. */
+  durationMs?: number
+  placement?: NotificationPlacement
+  action?: NotificationAction
+}
+
+export interface AppNotification extends NotificationInput {
+  id: string
+  tone: NotificationTone
+  placement: NotificationPlacement
+  durationMs: number
+  /** Bumped on re-emit so the countdown restarts. */
+  createdAt: number
+}
+
+const DEFAULT_DURATION: Record<NotificationTone, number> = {
+  info: 5000,
+  success: 4000,
+  warn: 6500,
+  error: 0,
+}
+
+const MAX_VISIBLE = 6
+
+export const notificationsAtom = atom<AppNotification[]>([])
+
+function store() {
+  return getDefaultStore()
+}
+
+function nextId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
+export function openNotification(input: NotificationInput): string {
+  const tone = input.tone ?? 'info'
+  const current = store().get(notificationsAtom)
+  const id = nextId()
+  const item: AppNotification = {
+    ...input,
+    id,
+    tone,
+    placement: input.placement ?? 'top-right',
+    durationMs: input.durationMs ?? DEFAULT_DURATION[tone],
+    createdAt: Date.now(),
+  }
+  store().set(notificationsAtom, [...current, item].slice(-MAX_VISIBLE))
+  return id
+}
+
+export function closeNotification(id: string): void {
+  const current = store().get(notificationsAtom)
+  if (!current.some((item) => item.id === id)) return
+  store().set(
+    notificationsAtom,
+    current.filter((item) => item.id !== id),
+  )
+}
+
+export function destroyNotifications(): void {
+  store().set(notificationsAtom, [])
+}
+
+/**
+ * Imperative notification API. Unlike the top-center toast stack (single-line
+ * operation feedback), a notification carries a title, a body and an optional
+ * action, and can stay open until dismissed.
+ */
+export const notify = {
+  open: openNotification,
+  close: closeNotification,
+  destroyAll: destroyNotifications,
+  info(input: Omit<NotificationInput, 'tone'>): string {
+    return openNotification({ ...input, tone: 'info' })
+  },
+  success(input: Omit<NotificationInput, 'tone'>): string {
+    return openNotification({ ...input, tone: 'success' })
+  },
+  warn(input: Omit<NotificationInput, 'tone'>): string {
+    return openNotification({ ...input, tone: 'warn' })
+  },
+  error(input: Omit<NotificationInput, 'tone'>): string {
+    return openNotification({ ...input, tone: 'error' })
+  },
+}
+
+/** Countdown that banks elapsed time while hovered, then resumes. */
+function useAutoDismiss(
+  durationMs: number,
+  paused: boolean,
+  resetKey: number,
+  onElapsed: () => void,
+): void {
+  const remaining = useRef(durationMs)
+  const startedAt = useRef<number | null>(null)
+  const callback = useRef(onElapsed)
+  callback.current = onElapsed
+
+  useEffect(() => {
+    remaining.current = durationMs
+    startedAt.current = null
+  }, [durationMs, resetKey])
+
+  useEffect(() => {
+    if (durationMs <= 0) return undefined
+    if (paused) {
+      if (startedAt.current !== null) {
+        remaining.current = Math.max(0, remaining.current - (Date.now() - startedAt.current))
+        startedAt.current = null
+      }
+      return undefined
+    }
+    startedAt.current = Date.now()
+    const timer = window.setTimeout(() => callback.current(), remaining.current)
+    return () => window.clearTimeout(timer)
+  }, [paused, durationMs, resetKey])
+}
+
+function toneIcon(tone: NotificationTone): ReactNode {
+  if (tone === 'success') return <SuccessIcon />
+  if (tone === 'warn') return <WarnIcon />
+  if (tone === 'error') return <ErrorIcon />
+  return <InfoIcon />
+}
+
+const EXIT_MS = 180
+
+function NotificationCard({ item }: { item: AppNotification }): React.JSX.Element {
+  const [paused, setPaused] = useState(false)
+  const [leaving, setLeaving] = useState(false)
+
+  const close = useCallback(() => setLeaving(true), [])
+  useAutoDismiss(item.durationMs, paused, item.createdAt, close)
+
+  useEffect(() => {
+    if (!leaving) return
+    const timer = window.setTimeout(() => closeNotification(item.id), EXIT_MS)
+    return () => window.clearTimeout(timer)
+  }, [leaving, item.id])
+
+  return (
+    <div
+      className={`ui-notify tone-${item.tone}${leaving ? ' is-leaving' : ''}`}
+      role={item.tone === 'error' ? 'alert' : 'status'}
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocusCapture={() => setPaused(true)}
+      onBlurCapture={() => setPaused(false)}
+    >
+      <span className="ui-notify-icon" aria-hidden="true">
+        {toneIcon(item.tone)}
+      </span>
+      <div className="ui-notify-body">
+        <div className="ui-notify-title">{item.title}</div>
+        {item.description !== undefined ? <div className="ui-notify-desc">{item.description}</div> : null}
+        {item.action ? (
+          <button
+            type="button"
+            className="ui-notify-action"
+            onClick={() => {
+              item.action?.onClick?.()
+              if (item.action?.closeOnClick !== false) close()
+            }}
+          >
+            {item.action.label}
+          </button>
+        ) : null}
+      </div>
+      <button type="button" className="ui-notify-close" aria-label="关闭通知" title="关闭" onClick={close}>
+        <CloseIcon />
+      </button>
+      {item.durationMs > 0 ? (
+        <span
+          key={item.createdAt}
+          className="ui-notify-progress"
+          style={{ animationDuration: `${item.durationMs}ms` }}
+          aria-hidden="true"
+        />
+      ) : null}
+    </div>
+  )
+}
+
+const PLACEMENTS: NotificationPlacement[] = ['top-right', 'top-left', 'bottom-right', 'bottom-left']
+
+/** Single mount point for corner notifications, above every view. */
+export function NotificationHost(): React.JSX.Element {
+  const [items] = useAtom(notificationsAtom)
+  return (
+    <>
+      {PLACEMENTS.map((placement) => {
+        const stack = items.filter((item) => item.placement === placement)
+        if (stack.length === 0) return null
+        return (
+          <div
+            key={placement}
+            className={`ui-notify-stack placement-${placement}`}
+            aria-label="通知"
+            aria-live="polite"
+          >
+            {stack.map((item) => (
+              <NotificationCard key={item.id} item={item} />
+            ))}
+          </div>
+        )
+      })}
+    </>
+  )
+}

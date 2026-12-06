@@ -21,7 +21,8 @@
     "e2e": "bun run scripts/e2e.ts",
     "cold-start": "bun run scripts/cold-start.ts",
     "patch-dev-identity": "bun run scripts/patch-dev-electron-identity.ts",
-    "postinstall": "bun run scripts/patch-dev-electron-identity.ts"
+    "postinstall": "bun run scripts/patch-dev-electron-identity.ts",
+    "e2e:tasks": "bun run scripts/task-progress-e2e.ts"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",

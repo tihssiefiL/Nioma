@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -134,6 +134,53 @@ describe('ProjectSessionStore', () => {
     expect(reopened.listAllSessions().every((session) => session.mode === 'agent')).toBe(true)
   })
 
+  it('keeps fork lineage, and reads records without it as ordinary sessions', () => {
+    const store = createStore()
+    const parent = store.createSession({
+      projectId: '',
+      title: '原对话',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+      mode: 'chat',
+    })
+    const fork = store.createSession({
+      id: 'copy-1',
+      projectId: '',
+      title: '原对话 · 分支',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+      mode: 'chat',
+      parentSessionId: parent.id,
+      origin: 'fork',
+      forkedFromTurnId: 't2',
+    })
+    expect(fork).toMatchObject({
+      parentSessionId: parent.id,
+      origin: 'fork',
+      forkedFromTurnId: 't2',
+    })
+
+    // Records written before forking existed carry no lineage fields; a dirty
+    // value must not turn into a phantom branch in the sidebar.
+    const storePath = join(tempDir as string, 'projects.json')
+    const raw = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      sessions: Array<Record<string, unknown>>
+    }
+    raw.sessions = raw.sessions.map((session) => ({
+      ...session,
+      mode: 'chat',
+      origin: 'something-else',
+      parentSessionId: 42,
+    }))
+    writeFileSync(storePath, JSON.stringify(raw))
+
+    const reopened = new ProjectSessionStore(storePath)
+    for (const session of reopened.listAllSessions()) {
+      expect(session.origin).toBeUndefined()
+      expect(session.parentSessionId).toBeUndefined()
+    }
+  })
+
   it('refreshes updatedAt on every update, even with an empty patch', () => {
     vi.useFakeTimers()
     try {
@@ -163,6 +210,40 @@ describe('ProjectSessionStore', () => {
     }
   })
 
+  it('archives by hand without touching the last-activity stamp', () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_700_000_000_000)
+      const store = createStore()
+      const session = store.createSession({
+        projectId: '',
+        title: '闲聊',
+        channelId: '',
+        modelId: '',
+        mode: 'chat',
+      })
+
+      // 归档是用户操作，不是对话活动：updatedAt 必须停在最后一轮。
+      vi.setSystemTime(1_700_000_000_000 + 60_000)
+      const archived = store.setSessionArchived(session.id, true)
+      expect(archived.archived).toBe(true)
+      expect(archived.updatedAt).toBe(1_700_000_000_000)
+
+      const reopened = new ProjectSessionStore(join(tempDir as string, 'projects.json'))
+      expect(reopened.getSession(session.id)?.archived).toBe(true)
+
+      // 取消归档写成显式 false（而不是删字段），否则旧会话会被 30 天规则
+      // 在下一帧重新收回去。
+      const restored = reopened.setSessionArchived(session.id, false)
+      expect(restored.archived).toBe(false)
+      expect(new ProjectSessionStore(join(tempDir as string, 'projects.json')).getSession(session.id)?.archived).toBe(
+        false,
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('persists a per-session channel and model binding', () => {
     const store = createStore()
     const session = store.createSession({
@@ -184,6 +265,37 @@ describe('ProjectSessionStore', () => {
       channelId: 'ch-new',
       modelId: 'new-model',
     })
+  })
+
+  it('archives a project by hand without touching its updatedAt', () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_700_000_000_000)
+      const store = createStore()
+      const root = mkdtempSync(join(tmpdir(), 'nioma-proj-'))
+      const project = store.createProject({ name: 'Demo', root })
+
+      // 归档是用户操作，不是项目活动：updatedAt 必须停在上一次真实活动。
+      vi.setSystemTime(1_700_000_000_000 + 60_000)
+      const archived = store.setProjectArchived(project.id, true)
+      expect(archived.archived).toBe(true)
+      expect(archived.updatedAt).toBe(1_700_000_000_000)
+
+      const reopened = new ProjectSessionStore(join(tempDir as string, 'projects.json'))
+      expect(reopened.getProject(project.id)?.archived).toBe(true)
+      // 归档不解除绑定：项目仍在列表里，目录也还在。
+      expect(reopened.listProjects()).toHaveLength(1)
+      expect(existsSync(root)).toBe(true)
+
+      const restored = reopened.setProjectArchived(project.id, false)
+      expect(restored.archived).toBe(false)
+
+      expect(() => reopened.setProjectArchived('missing', true)).toThrow('项目不存在')
+
+      rmSync(root, { recursive: true, force: true })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('latches the legacy migration persistently so default never resurrects', () => {
@@ -215,6 +327,87 @@ describe('ProjectSessionStore', () => {
     expect(reopened.listAllSessions()).toHaveLength(1)
 
     rmSync(root, { recursive: true, force: true })
+  })
+})
+
+describe('星标标记', () => {
+  function setupChatSession(store: ProjectSessionStore, title: string): string {
+    return store.createSession({
+      projectId: '',
+      title,
+      channelId: '',
+      modelId: '',
+      mode: 'chat',
+    }).id
+  }
+
+  it('星标只翻标记：不碰 updatedAt、不动归档', () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_700_000_000_000)
+      const store = createStore()
+      const id = setupChatSession(store, '一')
+
+      vi.setSystemTime(1_700_000_000_000 + 5_000)
+      const starred = store.setSessionStarred(id, true)
+      expect(starred.starred).toBe(true)
+      expect(starred.archived).toBeUndefined()
+      // 点标记不算对话活动，时间戳必须停在创建时刻。
+      expect(starred.updatedAt).toBe(1_700_000_000_000)
+
+      const unstarred = store.setSessionStarred(id, false)
+      expect(unstarred.starred).toBe(false)
+      expect(unstarred.updatedAt).toBe(1_700_000_000_000)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('归档保留星标标记，列表顺序仍由 updatedAt 决定', () => {
+    const store = createStore()
+    const id = setupChatSession(store, '一')
+    store.setSessionStarred(id, true)
+
+    const archived = store.setSessionArchived(id, true)
+    expect(archived).toMatchObject({ archived: true, starred: true })
+    // 归档不刷时间：侧栏时间记的是最后一轮对话，不是最后一次点按钮。
+    expect(archived.updatedAt).toBe(store.getSession(id)?.updatedAt)
+  })
+
+  it('星标不会把会话顶到列表最前', () => {
+    const store = createStore()
+    const older = setupChatSession(store, 'older')
+    const newer = setupChatSession(store, 'newer')
+    store.setSessionStarred(older, true)
+
+    // 主进程顺序（决定默认选中）永远是最近活动在前，与星标无关。
+    expect(store.listAllSessions().map((item) => item.id)).toEqual([newer, older])
+  })
+
+  it('旧记录的脏值被收口，早期版本的 order 键被丢弃', () => {
+    const store = createStore()
+    const id = setupChatSession(store, 'a')
+    const storePath = join(tempDir as string, 'projects.json')
+    const raw = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      sessions: Array<Record<string, unknown>>
+    }
+    const target = raw.sessions[0]
+    if (!target) throw new Error('missing session')
+    target.starred = 'yes'
+    // 手动排序已移除：旧文件里的 order 不该继续存在。
+    target.order = -1
+    writeFileSync(storePath, JSON.stringify(raw))
+
+    const reopened = new ProjectSessionStore(storePath)
+    const session = reopened.getSession(id)
+    expect(session?.starred).toBeUndefined()
+
+    // 再写一次盘，order 键就从文件里消失了。
+    reopened.setSessionStarred(id, true)
+    const after = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      sessions: Array<Record<string, unknown>>
+    }
+    expect(after.sessions[0]).not.toHaveProperty('order')
   })
 })
 

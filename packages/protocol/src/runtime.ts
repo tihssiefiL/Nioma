@@ -1,6 +1,7 @@
 import type { AgentChannel, AgentContext, AgentGrant, ChangedFile } from './agent'
 import type { RuntimeAttachment } from './attachment'
 import type { InteractionRequest } from './interaction'
+import type { McpRunPlan } from './mcp'
 import type { SessionMode } from './project'
 
 export const RUNTIME_PROTOCOL_VERSION = 1
@@ -11,6 +12,16 @@ export type RuntimeMethod =
   | 'cancelRun'
   | 'respondTool'
   | 'getState'
+  /** Live context occupancy of a session, restored from its persisted Pi transcript. */
+  | 'getContext'
+  /** Summarize older turns into one compaction entry (Pi's own `/compact` path). */
+  | 'compactContext'
+  /**
+   * Split this session's transcript at a leaf into a new session's transcript.
+   * Lives in the runtime because Pi's SessionManager is not loaded by the main
+   * process; the main process only does the surrounding bookkeeping.
+   */
+  | 'forkSession'
   | 'shutdown'
 
 export type TurnStatus = 'running' | 'done' | 'stopped' | 'failed'
@@ -62,10 +73,47 @@ export interface RuntimePayloadMap {
     context?: AgentContext
     /** Chat runs get an empty tool allowlist; agent runs get the granted tools. */
     mode?: SessionMode
+    /** MCP servers this run may use; absent or `off` means none. */
+    mcp?: McpRunPlan
+    /**
+     * Where this run continues from, when the conversation is on a rewound
+     * branch:
+     * - a string: continue after that Pi entry;
+     * - `null`: start from an empty transcript (`resetLeaf`);
+     * - absent: continue at the transcript's current leaf (the normal case).
+     */
+    piStartLeafId?: string | null
+    /**
+     * Legacy fallback for turns logged before leaf ids existed: continue before
+     * the user message at this 0-based index (Pi keeps one per turn).
+     */
+    piStartBeforeIndex?: number
   }
   cancelRun: { runId: string }
   respondTool: { runId: string; callId: string; approved: boolean }
   getState: { sessionId?: string }
+  /**
+   * Reading context occupancy needs the model (context window) but never
+   * calls it; compaction does summarize, so it is reported back as an event
+   * instead of blocking the request for the length of an LLM call.
+   */
+  getContext: { sessionId: string; channel: AgentChannel; cwd?: string }
+  compactContext: { sessionId: string; channel: AgentChannel; cwd?: string }
+  /**
+   * `leafId` is the Pi entry the copy ends at (a fork point taken from a logged
+   * turn). Omitted means "the transcript's current leaf", i.e. a clone.
+   * `beforeIndex` is the legacy fallback for turns logged before leaf ids
+   * existed: copy everything before the user message at that 0-based index
+   * (one user message per turn). `targetSessionId` decides which session
+   * directory receives the new file.
+   */
+  forkSession: {
+    sessionId: string
+    targetSessionId: string
+    leafId?: string
+    beforeIndex?: number
+    cwd?: string
+  }
   shutdown: Record<string, never>
 }
 
@@ -94,7 +142,14 @@ export interface RuntimeResponse {
  * can route updates to the right conversation pane even while runs are
  * mid-flight and the user is switching sessions/projects. */
 export type RuntimeEvent =
-  | { kind: 'event'; type: 'run.started'; runId: string; sessionId: string }
+  | {
+      kind: 'event'
+      type: 'run.started'
+      runId: string
+      sessionId: string
+      /** Epoch ms the runtime accepted the turn; basis for the live clock. */
+      startedAt: number
+    }
   | {
       kind: 'event'
       type: 'interaction.requested'
@@ -115,9 +170,48 @@ export type RuntimeEvent =
       runId: string
       sessionId: string
       seq: number
-      delta: { type: 'text'; text: string }
+      /** Assistant text and reasoning share one sequence, so the renderer can
+       *  order them even though only text is rendered inline today. */
+      delta: { type: 'text'; text: string } | { type: 'thinking'; text: string }
     }
   | { kind: 'event'; type: 'run.tool'; runId: string; sessionId: string; step: ToolStep }
+  | {
+      kind: 'event'
+      type: 'context.compacting'
+      runId: string
+      sessionId: string
+      /**
+       * Pi's trigger: `threshold`/`overflow` are automatic (they happen inside
+       * a run, between turns), `manual` is the composer button. The renderer
+       * uses it to tell the user a run is paused for summarization.
+       */
+      reason: 'manual' | 'threshold' | 'overflow'
+    }
+  | {
+      kind: 'event'
+      type: 'context.compacted'
+      runId: string
+      sessionId: string
+      ok: boolean
+      /** Why compaction failed; only present when ok is false. */
+      error?: string
+      /** Context tokens before summarization, as counted by Pi. */
+      tokensBefore?: number
+      /** Pi's estimate of the context size after summarization. */
+      tokensAfter?: number
+      contextWindow?: number
+      /** Usage snapshot taken right after compaction (totals for the summary call). */
+      usage?: Usage
+      /**
+       * Automatic compaction (Pi's threshold/overflow windows) rather than the
+       * composer button. Automatic ones happen mid-run, so the UI reports them
+       * as "已自动压缩上下文" instead of the manual notice.
+       */
+      auto?: boolean
+      reason?: 'manual' | 'threshold' | 'overflow'
+      /** Cancelled (the run was stopped) rather than failed: no error to show. */
+      aborted?: boolean
+    }
   | {
       kind: 'event'
       type: 'run.finished'
@@ -128,6 +222,30 @@ export type RuntimeEvent =
       changes?: ChangedFile[]
       steps?: ToolStep[]
       usage?: Usage
+      /**
+       * Turn timing, measured by the runtime. Optional so events persisted or
+       * produced before this field existed still parse, and so a renderer can
+       * fall back to `finishedAt - startedAt` when only the stamps are known.
+       */
+      startedAt?: number
+      finishedAt?: number
+      durationMs?: number
+      /**
+       * The turn's reasoning, joined across tool-call segments. Present only
+       * when the model actually produced visible thinking; `thinkingRedacted`
+       * says the provider returned filtered reasoning instead, so the UI can
+       * explain the empty block rather than hide it.
+       */
+      thinking?: string
+      thinkingRedacted?: boolean
+      /**
+       * Pi's leaf entry id when the turn ended, and the one it started from.
+       * A fork anchors on the former: copying "up to turn N" is exactly the
+       * transcript path that ends at this entry. Absent when nothing was
+       * persisted (a run that failed before its first message).
+       */
+      piLeafId?: string
+      piLeafIdBefore?: string
     }
 
 export function createRuntimeRequest<M extends RuntimeMethod>(

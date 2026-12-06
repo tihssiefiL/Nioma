@@ -3,8 +3,11 @@ import {
   activeMentionQuery,
   filterMentionCandidates,
   flattenTree,
+  mentionSpans,
   removeMention,
   resolveMentions,
+  splitEntryPath,
+  stripDanglingMention,
 } from './mentions'
 import type { FileNode } from '@nioma/protocol'
 
@@ -77,6 +80,34 @@ describe('filterMentionCandidates', () => {
   })
 })
 
+describe('mentionSpans', () => {
+  it('locates every token with exact offsets and resolution state', () => {
+    const { byPath } = flattenTree(tree)
+    const text = '看 @src/main.ts 还有 @src/lib/util.ts。'
+    const spans = mentionSpans(text, byPath)
+
+    expect(spans.map((span) => span.path)).toEqual(['src/main.ts', 'src/lib/util.ts'])
+    expect(spans.every((span) => span.known)).toBe(true)
+    // 高亮范围必须正好盖住 `@path`，不能把前导空白算进去。
+    for (const span of spans) {
+      expect(text.slice(span.start, span.end)).toBe(`@${span.path}`)
+    }
+  })
+
+  it('marks unknown paths as unresolved', () => {
+    const { byPath } = flattenTree(tree)
+    const spans = mentionSpans('@gone/file.ts', byPath)
+    expect(spans).toHaveLength(1)
+    expect(spans[0]).toMatchObject({ path: 'gone/file.ts', known: false })
+  })
+
+  it('ignores email-like text and CJK-adjacent prose', () => {
+    const { byPath } = flattenTree(tree)
+    expect(mentionSpans('someone@example.com', byPath)).toHaveLength(0)
+    expect(mentionSpans('参考@src/main.ts', byPath)).toHaveLength(0)
+  })
+})
+
 describe('resolveMentions', () => {
   it('resolves known paths and flags stale path-like tokens', () => {
     const { byPath } = flattenTree(tree)
@@ -107,5 +138,50 @@ describe('removeMention', () => {
     expect(removeMention('看 @src/main.ts 这段', 'src/main.ts')).toBe('看 这段')
     expect(removeMention('@package.json', 'package.json')).toBe('')
     expect(removeMention('看 @src/main.ts 这段', 'src/lib/util.ts')).toBe('看 @src/main.ts 这段')
+  })
+})
+
+describe('splitEntryPath', () => {
+  it('separates the folder chain from the final name', () => {
+    expect(splitEntryPath('src/lib/util.ts')).toEqual({ dir: 'src/lib', name: 'util.ts' })
+    expect(splitEntryPath('README.md')).toEqual({ dir: '', name: 'README.md' })
+    expect(splitEntryPath('src')).toEqual({ dir: '', name: 'src' })
+  })
+})
+
+describe('stripDanglingMention', () => {
+  it('removes only a trailing bare @ token', () => {
+    expect(stripDanglingMention('看下 @')).toBe('看下 ')
+    expect(stripDanglingMention('@')).toBe('')
+    expect(stripDanglingMention('@src/main.ts ')).toBe('@src/main.ts ')
+    expect(stripDanglingMention('mail me@')).toBe('mail me@')
+    expect(stripDanglingMention('a @ b@')).toBe('a @ b@')
+  })
+})
+
+describe('directory-scoped mention queries', () => {
+  const { list } = flattenTree(tree)
+
+  it('lists only direct children for a trailing slash', () => {
+    expect(filterMentionCandidates(list, 'src/').map((entry) => entry.path)).toEqual([
+      'src/lib',
+      'src/main.ts',
+    ])
+    expect(filterMentionCandidates(list, 'src/lib/').map((entry) => entry.path)).toEqual([
+      'src/lib/util.ts',
+    ])
+  })
+
+  it('returns nothing for a folder with no children', () => {
+    expect(filterMentionCandidates(list, 'nope/')).toEqual([])
+  })
+
+  it('still favors prefix matches without the slash', () => {
+    expect(filterMentionCandidates(list, 'src').map((entry) => entry.path)).toEqual([
+      'src',
+      'src/main.ts',
+      'src/lib',
+      'src/lib/util.ts',
+    ])
   })
 })

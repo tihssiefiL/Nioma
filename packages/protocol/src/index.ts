@@ -1,13 +1,65 @@
 export { IPC } from './channels'
 export type { IpcChannel, ShortcutState } from './channels'
-export { isThemeMode, THEME_MODES, UI_IPC } from './ui'
-export type { ThemeMode, UiBootstrap, UiPrefs } from './ui'
+export {
+  clampUiScale,
+  DEFAULT_UI_SCALE,
+  isComposerDraftKey,
+  isLayoutWidth,
+  isThemeMode,
+  isUiScale,
+  isWindowBounds,
+  isQuitHoldMs,
+  isQuitMode,
+  MAX_DRAFT_BUCKETS,
+  MAX_DRAFT_CHARS,
+  MAX_LAYOUT_WIDTH,
+  MAX_UI_SCALE,
+  MAX_QUIT_HOLD_MS,
+  MAX_WINDOW_SIZE,
+  MIN_LAYOUT_WIDTH,
+  MIN_UI_SCALE,
+  MIN_QUIT_HOLD_MS,
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+  DEFAULT_QUIT_HOLD_MS,
+  QUIT_CONFIRM_MS,
+  QUIT_MODES,
+  sanitizeComposerDrafts,
+  THEME_MODES,
+  UI_IPC,
+  UI_SCALE_STEP,
+} from './ui'
+export {
+  MEDIA_SCHEME,
+  mediaKindFromMime,
+  mediaKindFromPath,
+  mediaUrlForAttachment,
+  mediaUrlForGenerated,
+  mediaUrlForProject,
+  parseMediaUrl,
+} from './media'
+export type { FileMedia, MediaKind, MediaReference } from './media'
+export type { QuitMode, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds } from './ui'
+export {
+  DEFAULT_SHORTCUTS,
+  findShortcutConflict,
+  formatAccelerator,
+  isShortcutId,
+  normalizeAccelerator,
+  resolveShortcuts,
+  sanitizeShortcuts,
+  SHORTCUTS,
+  SHORTCUT_IDS,
+  shortcutIdsOfScope,
+} from './shortcuts'
+export type { ShortcutDefinition, ShortcutId, ShortcutScope } from './shortcuts'
 export { CLIPBOARD_IPC } from './clipboard'
 export type { ClipboardIpcChannel } from './clipboard'
 export { AGENT_IPC } from './agent'
+export { DELEGATION_DEFAULT_TIMEOUT_MS } from './agent'
 export { PROJECT_IPC } from './project'
-export { FILE_IPC } from './file'
-export type { FileNode, FilePreview } from './file'
+export { FILE_IPC, FILE_PUSH } from './file'
+export type { FileChangeNotice, FileNode, FilePreview } from './file'
 export { ATTACHMENT_IPC } from './attachment'
 export type {
   AttachmentInfo,
@@ -16,17 +68,78 @@ export type {
   AttachmentSource,
   RuntimeAttachment,
 } from './attachment'
-export { SESSION_IPC } from './session'
-export type { PersistedTurnStatus, RevertResult, TodoItem, TurnRecord } from './session'
-export type { ProjectInfo, SessionCreateInput, SessionInfo, SessionMode } from './project'
-export type { AgentChannel, AgentContext, AgentGrant, AgentGrantSource, ChangedFile, ContextFile } from './agent'
+export { isSessionTaskStatus, SESSION_IPC, SESSION_PUSH, SESSION_TASK_STATUSES, THINKING_CHAR_LIMIT } from './session'
+export type {
+  PersistedTurnStatus,
+  RevertResult,
+  SessionForkInput,
+  SessionRewindInput,
+  SessionRewindResult,
+  SessionTaskItem,
+  SessionTaskProgress,
+  SessionTaskStatus,
+  TodoItem,
+  TurnRecord,
+  TurnThinking,
+} from './session'
+export type { ProjectInfo, SessionCreateInput, SessionInfo, SessionMode, SessionOrigin } from './project'
+export type {
+  AgentChannel,
+  AgentContext,
+  AgentGrant,
+  AgentGrantSource,
+  ChangedFile,
+  ContextFile,
+  DelegationOutcome,
+  DelegationStatus,
+  DelegationTask,
+} from './agent'
+export { MAX_REFERENCES, REFERENCE_IPC } from './reference'
+export type {
+  FsAccess,
+  ReferenceIpcChannel,
+  ReferenceKind,
+  ReferencePathInfo,
+  ReferenceTreeEntry,
+  SessionReference,
+} from './reference'
 export { CHANNEL_IPC } from './channel'
-export { MEMORY_IPC } from './memory'
+export { MEMORY_IPC, MEMORY_PUSH } from './memory'
 export type { MemoryInput, MemoryItem, MemorySource } from './memory'
 export { SKILL_IPC } from './skill'
 export type { Skill, SkillInfo, SkillMeta, SkillOrigin, SkillUsageInfo } from './skill'
+export {
+  assertMcpServerName,
+  DEFAULT_MCP_TIMEOUT_SECONDS,
+  describeMcpServer,
+  isMcpSessionChoice,
+  MCP_IPC,
+  MCP_TRANSPORTS,
+  mcpToolNamespace,
+  mcpToolPattern,
+  normalizeMcpSessionChoice,
+  parseStoredMcpServer,
+  sharesMcpToolNamespace,
+  toStoredMcpServer,
+  validateMcpServerConfig,
+} from './mcp'
+export type {
+  McpProbeResult,
+  McpRunPlan,
+  McpServerConfig,
+  McpServersSnapshot,
+  McpSessionChoice,
+  McpToolInfo,
+  McpTransportKind,
+} from './mcp'
 export { createHostRequest, isHostRequest, HOST_METHODS } from './host'
-export type { HostMethod, HostPayloadMap, HostRequest, WebSearchResult } from './host'
+export type {
+  HostMethod,
+  HostPayloadMap,
+  HostRequest,
+  HostResultMap,
+  WebSearchResult,
+} from './host'
 export type {
   ApprovalAnswer,
   ApprovalDecision,
@@ -45,9 +158,24 @@ export type { ErrorCode } from './errors'
 export type {
   ChannelInput,
   ChannelIpcChannel,
+  ChannelModelsRequest,
+  ChannelModelsResult,
   ChannelPublic,
   ChannelTestResult,
+  ChannelVendor,
+  ProviderApi,
   ProviderType,
+} from './channel'
+export {
+  CHANNEL_VENDORS,
+  isProviderApi,
+  isProviderType,
+  pickChannelModel,
+  PROVIDER_APIS,
+  PROVIDER_TYPES,
+  providerApi,
+  providerLabel,
+  providerRequiresKey,
 } from './channel'
 export {
   createRuntimeRequest,

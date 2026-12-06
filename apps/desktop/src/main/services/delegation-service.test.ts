@@ -1,0 +1,292 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { AttachmentService } from './attachment-service'
+import type { ChannelService } from './channel-service'
+import { DelegationService, MAX_CHILDREN_PER_PARENT } from './delegation-service'
+import type { DelegationRuntime } from './delegation-service'
+import type { MemoryStore } from './memory-store'
+import { ProjectSessionStore } from './project-session-store'
+import type { ProjectTodoStore } from './project-todo-store'
+import { SessionLog } from './session-log'
+import type { SessionTaskStore } from './session-task-store'
+import type { SkillStore } from './skill-store'
+
+let tempRoot: string | null = null
+
+afterEach(() => {
+  if (tempRoot) rmSync(tempRoot, { recursive: true, force: true })
+  tempRoot = null
+})
+
+interface Harness {
+  store: ProjectSessionStore
+  log: SessionLog
+  runtime: FakeRuntime
+  service: DelegationService
+  parentId: string
+  chatId: string
+  childId?: string
+}
+
+interface StartCall {
+  sessionId: string
+  input: string
+}
+
+interface FakeRuntime extends DelegationRuntime {
+  starts: StartCall[]
+  cancelled: string[]
+  /** Make the next startRun reject (simulates a runtime refusal). */
+  failNext?: string
+}
+
+function fakeRuntime(): FakeRuntime {
+  const runtime: FakeRuntime = {
+    starts: [],
+    cancelled: [],
+    startRun: async (input) => {
+      if (runtime.failNext) {
+        const message = runtime.failNext
+        runtime.failNext = undefined
+        throw new Error(message)
+      }
+      runtime.starts.push({ sessionId: input.sessionId, input: input.input })
+      return { runId: `run-${input.sessionId}` }
+    },
+    cancelRun: async (runId) => {
+      runtime.cancelled.push(runId)
+    },
+  }
+  return runtime
+}
+
+function harness(): Harness {
+  tempRoot = mkdtempSync(join(tmpdir(), 'nioma-delegation-'))
+  const projectRoot = join(tempRoot, 'project')
+  mkdirSync(projectRoot, { recursive: true })
+  const store = new ProjectSessionStore(join(tempRoot, 'projects.json'))
+  const project = store.createProject({ name: 'Demo', root: projectRoot })
+  const parent = store.createSession({
+    projectId: project.id,
+    title: '主会话',
+    channelId: 'ch-1',
+    modelId: 'm-1',
+    mode: 'agent',
+  })
+  const chat = store.createSession({
+    projectId: '',
+    title: '闲聊',
+    channelId: 'ch-1',
+    modelId: 'm-1',
+    mode: 'chat',
+  })
+
+  const runtime = fakeRuntime()
+  let seq = 0
+  const service = new DelegationService({
+    store,
+    sessionLog: new SessionLog(join(tempRoot, 'sessions')),
+    runtime,
+    channels: {
+      getTarget: () => ({ provider: 'openai', baseUrl: 'https://x', models: ['m-1'], apiKey: 'k' }),
+    } as unknown as ChannelService,
+    memory: { list: () => [] } as unknown as MemoryStore,
+    skills: { withProjects: () => ({ list: () => [] }) } as unknown as SkillStore,
+    todos: { list: () => [] } as unknown as ProjectTodoStore,
+    tasks: { list: () => [] } as unknown as SessionTaskStore,
+    attachments: { generatedRoot: (id: string) => join(tempRoot as string, 'gen', id) } as unknown as AttachmentService,
+    newId: () => `child-${++seq}`,
+  })
+
+  return { store, log: new SessionLog(join(tempRoot, 'sessions')), runtime, service, parentId: parent.id, chatId: chat.id }
+}
+
+/** Let the fire-and-forget launch settle (startRun resolves in a microtask). */
+async function settle(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+describe('DelegationService', () => {
+  it('creates a real child session and returns its summary when the run ends', async () => {
+    const h = harness()
+    const pending = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '统计 src 下的文件数', title: '文件统计' }],
+    })
+    await settle()
+
+    expect(h.runtime.starts).toHaveLength(1)
+    const childId = h.runtime.starts[0]?.sessionId ?? ''
+    const child = h.store.getSession(childId)
+    expect(child).toMatchObject({ origin: 'child', parentSessionId: h.parentId })
+    // The child must not inherit the parent's transcript: it gets a task prompt.
+    expect(h.runtime.starts[0]?.input).toContain('统计 src 下的文件数')
+    expect(h.runtime.starts[0]?.input).toContain('不要派发新的子会话')
+    // Turn bookkeeping matches a user-sent turn, so opening the child works.
+    expect(h.log.readTurns(childId)).toHaveLength(0)
+
+    h.service.handleRunFinished({
+      runId: `run-${childId}`,
+      sessionId: childId,
+      status: 'done',
+      text: '共 42 个文件。',
+    })
+
+    const outcomes = await pending
+    expect(outcomes).toHaveLength(1)
+    expect(outcomes[0]).toMatchObject({
+      childSessionId: childId,
+      title: '文件统计',
+      status: 'done',
+      summary: '共 42 个文件。',
+    })
+  })
+
+  it('runs a batch concurrently and reports each child separately', async () => {
+    const h = harness()
+    const pending = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '任务 A' }, { task: '任务 B' }],
+    })
+    await settle()
+
+    // Both children were started before either finished: real parallelism.
+    expect(h.runtime.starts).toHaveLength(2)
+    const [first, second] = h.runtime.starts.map((call) => call.sessionId)
+
+    h.service.handleRunFinished({ runId: `run-${first}`, sessionId: first ?? '', status: 'done', text: 'A ok' })
+    h.service.handleRunFinished({ runId: `run-${second}`, sessionId: second ?? '', status: 'done', text: 'B ok' })
+
+    const outcomes = await pending
+    expect(outcomes.map((item) => item.status)).toEqual(['done', 'done'])
+    expect(outcomes.map((item) => item.summary)).toEqual(['A ok', 'B ok'])
+  })
+
+  it('reports a failed child without failing the batch', async () => {
+    const h = harness()
+    const pending = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: 'A' }, { task: 'B' }],
+    })
+    await settle()
+    const [first, second] = h.runtime.starts.map((call) => call.sessionId)
+
+    h.service.handleRunFinished({ runId: `run-${first}`, sessionId: first ?? '', status: 'done', text: 'A ok' })
+    h.service.handleRunFinished({
+      runId: `run-${second}`,
+      sessionId: second ?? '',
+      status: 'failed',
+      text: 'RUN_FAILED: 本轮运行失败（接口 500）',
+    })
+
+    const outcomes = await pending
+    expect(outcomes.map((item) => item.status)).toEqual(['done', 'failed'])
+    expect(outcomes[1]?.error).toContain('接口 500')
+  })
+
+  it('stops the batch at the deadline and says so', async () => {
+    const h = harness()
+    const outcomes = await h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '慢任务' }],
+      timeoutMs: 5,
+    })
+
+    expect(outcomes[0]?.status).toBe('timeout')
+    expect(h.runtime.cancelled).toHaveLength(1)
+  })
+
+  it('refuses a child session creating grandchildren', async () => {
+    const h = harness()
+    const pending = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: 'A' }],
+    })
+    await settle()
+    const childId = h.runtime.starts[0]?.sessionId ?? ''
+    h.service.handleRunFinished({ runId: `run-${childId}`, sessionId: childId, status: 'done', text: 'ok' })
+    await pending
+
+    await expect(
+      h.service.delegate({ sessionId: childId, runId: 'child-run', items: [{ task: 'B' }] }),
+    ).rejects.toThrow(/^DELEGATION_DEPTH: /)
+  })
+
+  it('refuses chat sessions and unbound projects', async () => {
+    const h = harness()
+    await expect(
+      h.service.delegate({ sessionId: h.chatId, runId: 'r', items: [{ task: 'A' }] }),
+    ).rejects.toThrow(/^DELEGATION_UNAVAILABLE: /)
+
+    const orphan = h.store.createSession({
+      projectId: '',
+      title: '无项目',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+      mode: 'agent',
+    })
+    await expect(
+      h.service.delegate({ sessionId: orphan.id, runId: 'r', items: [{ task: 'A' }] }),
+    ).rejects.toThrow(/^DELEGATION_UNAVAILABLE: /)
+  })
+
+  it('enforces the per-parent concurrency cap', async () => {
+    const h = harness()
+    const first = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: Array.from({ length: MAX_CHILDREN_PER_PARENT }, (_, index) => ({ task: `任务 ${index}` })),
+    })
+    await settle()
+
+    await expect(
+      h.service.delegate({ sessionId: h.parentId, runId: 'parent-run-2', items: [{ task: '多余' }] }),
+    ).rejects.toThrow(/^DELEGATION_LIMIT: /)
+
+    // Close the first batch so the test does not leave dangling promises.
+    for (const call of h.runtime.starts) {
+      h.service.handleRunFinished({ runId: `run-${call.sessionId}`, sessionId: call.sessionId, status: 'done', text: 'ok' })
+    }
+    await first
+  })
+
+  it('cancels the children of a stopped parent run', async () => {
+    const h = harness()
+    const pending = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: 'A' }, { task: 'B' }],
+    })
+    await settle()
+
+    await h.service.cancelForRun('parent-run')
+    expect(h.runtime.cancelled).toHaveLength(2)
+
+    // The runtime reports the stopped runs; both children settle as stopped.
+    for (const call of h.runtime.starts) {
+      h.service.handleRunFinished({ runId: `run-${call.sessionId}`, sessionId: call.sessionId, status: 'stopped' })
+    }
+    const outcomes = await pending
+    expect(outcomes.map((item) => item.status)).toEqual(['stopped', 'stopped'])
+  })
+
+  it('reports a runtime refusal as a failed child instead of hanging', async () => {
+    const h = harness()
+    h.runtime.failNext = 'RUN_LIMIT_REACHED: 同时运行的会话数已达上限'
+
+    const outcomes = await h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: 'A' }],
+    })
+    expect(outcomes[0]?.status).toBe('failed')
+    expect(outcomes[0]?.error).toContain('RUN_LIMIT_REACHED')
+  })
+})

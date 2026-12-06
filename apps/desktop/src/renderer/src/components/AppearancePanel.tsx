@@ -1,8 +1,23 @@
 import { useEffect, useState } from 'react'
 import { useAtom } from 'jotai'
-import { THEME_MODES, type ThemeMode } from '@nioma/protocol'
-import { themeModeAtom } from '../atoms/ui-atoms'
+import {
+  clampUiScale,
+  DEFAULT_UI_SCALE,
+  MAX_UI_SCALE,
+  MIN_UI_SCALE,
+  THEME_MODES,
+  UI_SCALE_STEP,
+  type ThemeMode,
+} from '@nioma/protocol'
+import { themeModeAtom, uiScaleAtom } from '../atoms/ui-atoms'
+import { sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import { applyTheme } from '../lib/theme'
+import {
+  SESSION_STATUS_HINTS,
+  SESSION_STATUS_LABELS,
+  type SessionIndicatorStatus,
+  type SessionStatusStyle,
+} from '../lib/session-status'
 
 const MODE_LABELS: Record<ThemeMode, string> = {
   dark: '深色',
@@ -16,18 +31,46 @@ const MODE_HINTS: Record<ThemeMode, string> = {
   system: '随 macOS 外观自动切换',
 }
 
+const STATUS_STYLE_OPTIONS: ReadonlyArray<{
+  value: SessionStatusStyle
+  label: string
+  hint: string
+}> = [
+  { value: 'bar', label: '左侧色条', hint: '会话行左边一条竖线，不占文字空间' },
+  { value: 'tag', label: '行末标签', hint: '标题行末尾显示文字，不依赖颜色' },
+  { value: 'off', label: '不显示', hint: '只保留相对时间，最安静' },
+]
+
+/** Legend order matches the priority order used by the indicator. */
+const LEGEND: ReadonlyArray<SessionIndicatorStatus> = [
+  'running',
+  'blocked',
+  'failed',
+  'completed',
+]
+
 export function AppearancePanel(): React.JSX.Element {
   const [themeMode, setThemeMode] = useAtom(themeModeAtom)
+  const [scale, setScale] = useAtom(uiScaleAtom)
+  const [statusStyle, setStatusStyle] = useAtom(sessionStatusStyleAtom)
   const [error, setError] = useState('')
 
   useEffect(() => {
     window.nioma.ui
       .get()
-      .then((prefs) => setThemeMode(prefs.theme))
-      .catch((cause: unknown) => {
-        setError(cause instanceof Error ? cause.message : '读取主题设置失败')
+      .then((prefs) => {
+        setThemeMode(prefs.theme)
+        setScale(prefs.scale ?? DEFAULT_UI_SCALE)
       })
-  }, [setThemeMode])
+      .catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : '读取界面设置失败')
+      })
+  }, [setThemeMode, setScale])
+
+  // 菜单栏的 ⌘+ / ⌘- 也在改同一个值，这里跟着更新才不会两边显示不一致。
+  useEffect(() => {
+    return window.nioma.ui.onChanged((prefs) => setScale(prefs.scale ?? DEFAULT_UI_SCALE))
+  }, [setScale])
 
   async function choose(mode: ThemeMode): Promise<void> {
     // Apply immediately; persist in the background.
@@ -41,32 +84,131 @@ export function AppearancePanel(): React.JSX.Element {
     }
   }
 
+  async function changeScale(next: number): Promise<void> {
+    const target = clampUiScale(next)
+    if (target === scale) return
+    // 先改显示值；主进程拿到后会立刻给窗口设 zoomFactor。
+    setScale(target)
+    setError('')
+    try {
+      const prefs = await window.nioma.ui.set({ scale: target })
+      setScale(prefs.scale ?? DEFAULT_UI_SCALE)
+    } catch (cause) {
+      setScale(scale)
+      setError(cause instanceof Error ? cause.message : '保存界面缩放失败')
+    }
+  }
+
   return (
-    <section className="settings-block">
-      <header className="settings-block-header">
-        <div>
-          <h2>外观</h2>
-          <p className="muted">主题即时生效并保存在本机（~/.nioma/ui.json），窗口背景与系统对话框同步跟随。</p>
+    <>
+      <section className="settings-block">
+        <header className="settings-block-header">
+          <div>
+            <h2>外观</h2>
+            <p className="muted">
+              主题与界面缩放即时生效并保存在本机（~/.nioma/ui.json），窗口背景与系统对话框同步跟随。
+            </p>
+          </div>
+        </header>
+
+        {error ? <div className="alert error">{error}</div> : null}
+
+        <div className="theme-options" role="radiogroup" aria-label="主题">
+          {THEME_MODES.map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              role="radio"
+              aria-checked={themeMode === mode}
+              className={themeMode === mode ? 'theme-option active' : 'theme-option'}
+              onClick={() => void choose(mode)}
+            >
+              <span className="theme-option-label">{MODE_LABELS[mode]}</span>
+              <span className="theme-option-hint">{MODE_HINTS[mode]}</span>
+            </button>
+          ))}
         </div>
-      </header>
 
-      {error ? <div className="alert error">{error}</div> : null}
+        <div className="setting-rows">
+          <div className="setting-row">
+            <div className="setting-row-text">
+              <div className="setting-row-title">界面缩放</div>
+              <div className="setting-row-hint">
+                整页等比放大，文字和间距一起变；⌘+ / ⌘- 同步调整，默认 {DEFAULT_UI_SCALE}%
+              </div>
+            </div>
+            <div className="setting-row-actions">
+              <div className="scale-stepper" role="group" aria-label="界面缩放">
+                <button
+                  type="button"
+                  className="scale-step"
+                  aria-label={`缩小到 ${Math.max(scale - UI_SCALE_STEP, MIN_UI_SCALE)}%`}
+                  disabled={scale <= MIN_UI_SCALE}
+                  onClick={() => void changeScale(scale - UI_SCALE_STEP)}
+                >
+                  −
+                </button>
+                <span className="scale-value" aria-live="polite">
+                  {scale}%
+                </span>
+                <button
+                  type="button"
+                  className="scale-step"
+                  aria-label={`放大到 ${Math.min(scale + UI_SCALE_STEP, MAX_UI_SCALE)}%`}
+                  disabled={scale >= MAX_UI_SCALE}
+                  onClick={() => void changeScale(scale + UI_SCALE_STEP)}
+                >
+                  +
+                </button>
+              </div>
+              <button
+                type="button"
+                className="scale-reset"
+                disabled={scale === DEFAULT_UI_SCALE}
+                onClick={() => void changeScale(DEFAULT_UI_SCALE)}
+              >
+                恢复默认
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
 
-      <div className="theme-options" role="radiogroup" aria-label="主题">
-        {THEME_MODES.map((mode) => (
-          <button
-            key={mode}
-            type="button"
-            role="radio"
-            aria-checked={themeMode === mode}
-            className={themeMode === mode ? 'theme-option active' : 'theme-option'}
-            onClick={() => void choose(mode)}
-          >
-            <span className="theme-option-label">{MODE_LABELS[mode]}</span>
-            <span className="theme-option-hint">{MODE_HINTS[mode]}</span>
-          </button>
-        ))}
-      </div>
-    </section>
+      <section className="settings-block">
+        <header className="settings-block-header">
+          <div>
+            <h2>会话状态</h2>
+            <p className="muted">
+              侧栏每个会话显示当前状态：执行中、等你回复、失败、已完成未读。打开会话并让窗口处于前台后，未读标记自动清除。
+            </p>
+          </div>
+        </header>
+
+        <div className="theme-options" role="radiogroup" aria-label="会话状态显示方式">
+          {STATUS_STYLE_OPTIONS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              role="radio"
+              aria-checked={statusStyle === option.value}
+              className={statusStyle === option.value ? 'theme-option active' : 'theme-option'}
+              onClick={() => setStatusStyle(option.value)}
+            >
+              <span className="theme-option-label">{option.label}</span>
+              <span className="theme-option-hint">{option.hint}</span>
+            </button>
+          ))}
+        </div>
+
+        <p className="muted session-status-legend">
+          {LEGEND.map((status) => (
+            <span key={status} className={`legend-item is-${status}`} title={SESSION_STATUS_HINTS[status]}>
+              <span className={`legend-dot is-${status}`} aria-hidden="true" />
+              {SESSION_STATUS_LABELS[status]}
+            </span>
+          ))}
+        </p>
+      </section>
+    </>
   )
 }

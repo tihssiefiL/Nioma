@@ -60,10 +60,33 @@ export function spanningMention(
   return { at: caret - query.length - 1, query }
 }
 
-/** Candidate entries for a query: folders matching as path prefixes rank first. */
+/**
+ * Candidate entries for a query.
+ *
+ * A query ending in `/` is a directory scope: only direct children are listed,
+ * so `src/` behaves like opening a folder instead of dumping every descendant.
+ * Otherwise prefix matches rank before substring matches.
+ */
 export function filterMentionCandidates(entries: FlatEntry[], query: string, limit = 50): FlatEntry[] {
   const normalized = query.trim().replace(/^\/+/, '')
   if (!normalized) return entries.slice(0, limit)
+
+  if (normalized.endsWith('/')) {
+    const scope = normalized.toLowerCase()
+    const direct = entries.filter((entry) => {
+      if (!entry.path.toLowerCase().startsWith(scope)) return false
+      const rest = entry.path.slice(normalized.length)
+      return rest.length > 0 && !rest.includes('/')
+    })
+    // Folders first, then names, so drilling reads like an opened directory.
+    return direct
+      .slice()
+      .sort((a, b) => {
+        if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
+        return a.name.localeCompare(b.name)
+      })
+      .slice(0, limit)
+  }
 
   const lower = normalized.toLowerCase()
   const starts: FlatEntry[] = []
@@ -74,6 +97,14 @@ export function filterMentionCandidates(entries: FlatEntry[], query: string, lim
     else if (path.includes(lower)) contains.push(entry)
   }
   return [...starts, ...contains].slice(0, limit)
+}
+
+/**
+ * 一个 token 看起来像「选过的文件却已失效」（带目录或扩展名），而不是普通文字。
+ * 引用高亮与 resolveMentions 共用同一判断，否则两边对失效引用的看法会不一致。
+ */
+export function looksLikeStaleSelection(token: string): boolean {
+  return token.includes('/') || /\.[A-Za-z0-9]{1,8}$/.test(token)
 }
 
 /**
@@ -100,7 +131,7 @@ export function resolveMentions(
     } else if (!entry && !seen.has(token) && token.length > 0) {
       // Only surface tokens that clearly look like a selection gone stale
       // (contain a slash or an extension); bare words stay prose.
-      if (token.includes('/') || /\.[A-Za-z0-9]{1,8}$/.test(token)) {
+      if (looksLikeStaleSelection(token)) {
         seen.add(token)
         unknown.push(token)
       }
@@ -110,8 +141,52 @@ export function resolveMentions(
   return { resolved, unknown }
 }
 
+export interface MentionSpan {
+  /** `@` 所在下标（不含前导空白）。 */
+  start: number
+  /** token 结束后的下标（不含）。 */
+  end: number
+  path: string
+  /** 该路径在当前项目中是否存在。 */
+  known: boolean
+}
+
+/**
+ * 把文本里的 `@token` 全部定位出来，供输入框内联高亮使用。
+ * 与 resolveMentions 共用同一套 token 规则，否则高亮与真正发出去的引用会不一致。
+ */
+export function mentionSpans(text: string, byPath: Map<string, FlatEntry>): MentionSpan[] {
+  const spans: MentionSpan[] = []
+
+  for (const match of text.matchAll(ALL_MENTIONS)) {
+    const token = match[1]
+    if (!token || match.index === undefined) continue
+    // match[0] = 前导空白 + '@' + token，所以 @ 的下标是总长减去 token 长度再减 1。
+    const start = match.index + match[0].length - token.length - 1
+    spans.push({ start, end: start + 1 + token.length, path: token, known: byPath.has(token) })
+  }
+
+  return spans
+}
+
 /** Remove one `@path` mention (and its trailing space) from the text. */
 export function removeMention(text: string, path: string): string {
   const pattern = new RegExp(`(^|\\s)@${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\s|$)`, 'g')
   return text.replace(pattern, ' ').replace(/ {2,}/g, ' ').trim()
+}
+
+/** Split a project-relative path into its folder part and final name. */
+export function splitEntryPath(path: string): { dir: string; name: string } {
+  const at = path.lastIndexOf('/')
+  if (at < 0) return { dir: '', name: path }
+  return { dir: path.slice(0, at), name: path.slice(at + 1) }
+}
+
+/**
+ * A trailing bare `@` is an editor artifact: Tab-continue seeds a new token so
+ * the next pick needs no retyping. Dropping it keeps prose clean when the user
+ * stops after one selection, Escapes, or sends without finishing the token.
+ */
+export function stripDanglingMention(text: string): string {
+  return text.replace(/(^|\s)@$/, '$1')
 }

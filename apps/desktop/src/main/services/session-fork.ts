@@ -1,0 +1,245 @@
+import { randomUUID } from 'node:crypto'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { describeError, type AttachmentInfo, type SessionForkInput, type SessionInfo, type TurnRecord } from '@nioma/protocol'
+import type { ProjectSessionStore } from './project-session-store'
+import type { SessionLog } from './session-log'
+
+/**
+ * The slice of the runtime a fork needs. Kept as an interface so tests can fork
+ * without booting Electron's utility process.
+ */
+export interface ForkRuntime {
+  getState(): Promise<{ status: string }>
+  forkSession(input: {
+    sessionId: string
+    targetSessionId: string
+    leafId?: string
+    beforeIndex?: number
+    cwd?: string
+  }): Promise<{ file?: string }>
+}
+
+export interface ForkDeps {
+  store: ProjectSessionStore
+  sessionLog: SessionLog
+  runtime: ForkRuntime
+  /** Injectable id generator; tests pin it, production uses a UUID. */
+  newId?: () => string
+}
+
+/** Event rows a fork carries over; anything else stays with the source. */
+const FORKABLE_EVENTS = new Set(['turn/start', 'turn/end', 'turn/revert'])
+
+/**
+ * Copy one conversation up to a turn into a brand-new session.
+ *
+ * Two stores move together and neither is optional:
+ *
+ * - **Pi's transcript** is split in the runtime process (the main process does
+ *   not load Pi), and lands in the new session's own `pi/` directory;
+ * - **Nioma's turn log** plus its sidecars (reasoning, uploads, generated files,
+ *   attachment metadata) are copied here, because the UI, the change list and
+ *   revert all read from them.
+ *
+ * The source session is never touched. Files on disk are *not* forked: both
+ * sessions keep pointing at the same project root, so this is a conversation
+ * fork, not a workspace fork.
+ */
+export async function forkSession(
+  deps: ForkDeps,
+  input: SessionForkInput,
+): Promise<SessionInfo> {
+  const { store, sessionLog, runtime } = deps
+  const parent = store.getSession(input.sessionId)
+  if (!parent) throw new Error('会话不存在，请刷新会话列表')
+
+  const turns = sessionLog.readTurns(parent.id)
+  if (turns.length === 0) throw new Error(describeError('FORK_NO_TRANSCRIPT'))
+
+  const forkIndex = input.fromTurnId
+    ? turns.findIndex((turn) => turn.id === input.fromTurnId)
+    : turns.length - 1
+  if (forkIndex < 0) throw new Error(describeError('FORK_TARGET_MISSING', '该轮次不在会话记录里'))
+
+  const kept = turns.slice(0, forkIndex + 1)
+  // Only a named turn needs an explicit anchor: a clone follows the transcript's
+  // current leaf, so a compaction that happened after the last turn stays part
+  // of "the conversation as it is now".
+  const leafId = input.fromTurnId ? kept[kept.length - 1]?.piLeafId : undefined
+
+  // A running turn is appending to the very transcript being read; a compaction
+  // is rewriting it. Either would produce a torn copy.
+  const state = await runtime.getState()
+  if (state.status !== 'idle') throw new Error(describeError('FORK_SESSION_RUNNING'))
+
+  const newId = (deps.newId ?? randomUUID)()
+  const sourceDir = sessionLog.dirFor(parent.id)
+  const targetDir = sessionLog.dirFor(newId)
+  const project = parent.mode === 'agent' ? store.getProject(parent.projectId) : undefined
+
+  try {
+    const { file } = await runtime.forkSession({
+      sessionId: parent.id,
+      targetSessionId: newId,
+      ...(leafId
+        ? { leafId }
+        : input.fromTurnId
+          ? // 旧日志没有 leaf id：按“第 N 条用户消息之前”定位（Pi 每轮一条）。
+            { beforeIndex: kept.length }
+          : {}),
+      ...(project ? { cwd: project.root } : {}),
+    })
+    // Turns without a transcript mean the Pi file was deleted by hand. Copying
+    // the visible history anyway would produce a session whose model context is
+    // empty — say so instead.
+    if (!file) throw new Error(describeError('FORK_NO_TRANSCRIPT', '对话记录文件已丢失'))
+
+    copySessionFiles({ sourceDir, targetDir, kept })
+
+    return store.createSession({
+      id: newId,
+      projectId: parent.projectId,
+      mode: parent.mode,
+      title: forkTitle(parent.title),
+      channelId: parent.channelId,
+      modelId: parent.modelId,
+      ...(parent.mcp ? { mcp: parent.mcp } : {}),
+      parentSessionId: parent.id,
+      origin: 'fork',
+      ...(input.fromTurnId ? { forkedFromTurnId: input.fromTurnId } : {}),
+    })
+  } catch (error) {
+    // Half a session on disk is worse than no fork: the record was not written
+    // yet, so removing the directory makes the failure invisible to the list.
+    rmSync(targetDir, { recursive: true, force: true })
+    if (isCodedError(error)) throw error
+    throw new Error(
+      describeError('FORK_COPY_FAILED', error instanceof Error ? error.message : String(error)),
+    )
+  }
+}
+
+/** `标题 · 分支` — the sidebar needs to read as a branch without a rename. */
+function forkTitle(title: string): string {
+  const base = title.trim() || '会话'
+  return `${base} · 分支`
+}
+
+/** Already carries a stable `CODE:` prefix; wrapping it again would nest codes. */
+function isCodedError(error: unknown): boolean {
+  return error instanceof Error && /^[A-Z_]+: /.test(error.message)
+}
+
+/**
+ * Copy the parts of a session directory that the UI and revert depend on.
+ *
+ * Everything here is addressed by session id somewhere else in the app (tool
+ * grants point at `sessions/<id>/generated`, previews at `uploads/<id>-name`),
+ * so the fork has to own its own copies instead of referencing the parent's.
+ */
+function copySessionFiles(args: {
+  sourceDir: string
+  targetDir: string
+  kept: TurnRecord[]
+}): void {
+  const { sourceDir, targetDir, kept } = args
+  const keptIds = new Set(kept.map((turn) => turn.id))
+  // The runtime already created `pi/` here; this keeps the copy independent of
+  // that detail (and covers an in-memory transcript).
+  mkdirSync(targetDir, { recursive: true })
+  mkdirSync(join(targetDir, 'thinking'), { recursive: true })
+
+  copyEventLog(sourceDir, targetDir, keptIds)
+  copyThinking(sourceDir, targetDir, keptIds)
+  copyGenerated(sourceDir, targetDir)
+  copyAttachments(sourceDir, targetDir, kept)
+}
+
+/** The append-only turn log, filtered to the kept turns. */
+function copyEventLog(sourceDir: string, targetDir: string, keptIds: Set<string>): void {
+  const path = join(sourceDir, 'events.jsonl')
+  if (!existsSync(path)) return
+
+  const lines = readFileSync(path, 'utf8').split('\n')
+  const kept: string[] = []
+  for (const line of lines) {
+    if (!line.trim()) continue
+    let event: { type?: unknown; turnId?: unknown }
+    try {
+      event = JSON.parse(line) as { type?: unknown; turnId?: unknown }
+    } catch {
+      // A corrupt row is not worth carrying into a fresh session.
+      continue
+    }
+    if (typeof event.type !== 'string' || !FORKABLE_EVENTS.has(event.type)) continue
+    if (typeof event.turnId !== 'string' || !keptIds.has(event.turnId)) continue
+    kept.push(line)
+  }
+
+  writeFileSync(join(targetDir, 'events.jsonl'), kept.map((line) => `${line}\n`).join(''), 'utf8')
+}
+
+/** Reasoning sidecars: one file per turn, only for the turns that travelled. */
+function copyThinking(sourceDir: string, targetDir: string, keptIds: Set<string>): void {
+  for (const turnId of keptIds) {
+    const from = join(sourceDir, 'thinking', `${turnId}.md`)
+    if (!existsSync(from)) continue
+    cpSync(from, join(targetDir, 'thinking', `${turnId}.md`))
+  }
+}
+
+/** Files the agent wrote into the session directory (previews and revert need them). */
+function copyGenerated(sourceDir: string, targetDir: string): void {
+  const from = join(sourceDir, 'generated')
+  if (!existsSync(from)) return
+  cpSync(from, join(targetDir, 'generated'), { recursive: true })
+}
+
+/**
+ * Uploaded files and their metadata. Only attachments the kept turns actually
+ * referenced travel: later uploads belong to the branch that made them, and the
+ * metadata drives the「对话文件」panel.
+ */
+function copyAttachments(sourceDir: string, targetDir: string, kept: TurnRecord[]): void {
+  const usedIds = new Set<string>()
+  for (const turn of kept) {
+    for (const attachment of turn.attachments ?? []) usedIds.add(attachment.id)
+  }
+
+  const metaPath = join(sourceDir, 'attachments.json')
+  if (!existsSync(metaPath) || usedIds.size === 0) return
+
+  let items: AttachmentInfo[] = []
+  try {
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as { items?: unknown }
+    if (Array.isArray(parsed.items)) {
+      items = (parsed.items as AttachmentInfo[]).filter(
+        (item) => typeof item?.id === 'string' && usedIds.has(item.id),
+      )
+    }
+  } catch {
+    // Unreadable metadata: keep the transcript, drop the attachment list.
+    return
+  }
+  if (items.length === 0) return
+
+  const uploadsFrom = join(sourceDir, 'uploads')
+  const uploadsTo = join(targetDir, 'uploads')
+  mkdirSync(uploadsTo, { recursive: true })
+  for (const item of items) {
+    const name = uploadFileName(uploadsFrom, item.id)
+    if (!name) continue
+    cpSync(join(uploadsFrom, name), join(uploadsTo, name))
+  }
+  writeFileSync(join(targetDir, 'attachments.json'), JSON.stringify({ version: 1, items }), 'utf8')
+}
+
+/**
+ * Stored uploads are named `<id>-<safe original name>`; the id is the only
+ * stable part, so match on the prefix instead of re-deriving the safe name.
+ */
+function uploadFileName(uploadsDir: string, id: string): string | undefined {
+  if (!existsSync(uploadsDir)) return undefined
+  return readdirSync(uploadsDir).find((name) => name.startsWith(`${id}-`))
+}

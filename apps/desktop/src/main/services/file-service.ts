@@ -1,9 +1,11 @@
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path'
+import { mediaKindFromPath } from '@nioma/protocol'
 import type { FileNode, FilePreview } from '@nioma/protocol'
 import { assertInsideGrant, toReal } from './workspace'
 
-const IGNORED_DIRS = new Set([
+/** 目录树与目录监听共用同一份忽略表：两边口径不一致会让“变了但树没变”重现。 */
+export const IGNORED_DIRS = new Set([
   'node_modules',
   '.git',
   'dist',
@@ -26,6 +28,15 @@ const MAX_FOLDER_BYTES = 200 * 1024 * 1024
 
 function toPosix(path: string): string {
   return path.split(sep).join('/')
+}
+
+/** 项目内相对路径的入口校验：拒绝绝对路径、盘符与空字节。 */
+function relativeRequest(relPath: string): string {
+  const requested = relPath.trim().replaceAll('\\', '/')
+  if (!requested || isAbsolute(requested) || /^[a-zA-Z]:\//.test(requested) || requested.includes('\0')) {
+    throw new Error('请输入项目内的相对文件路径')
+  }
+  return requested
 }
 
 function isBinary(buffer: Buffer): boolean {
@@ -76,10 +87,7 @@ export class FileService {
   }
 
   create(projectRoot: string, relPath: string): FilePreview {
-    const requested = relPath.trim().replaceAll('\\', '/')
-    if (!requested || isAbsolute(requested) || /^[a-zA-Z]:\//.test(requested) || requested.includes('\0')) {
-      throw new Error('请输入项目内的相对文件路径')
-    }
+    const requested = relativeRequest(relPath)
 
     const root = toReal(projectRoot)
     const absolute = join(root, requested)
@@ -94,10 +102,7 @@ export class FileService {
   }
 
   delete(projectRoot: string, relPath: string): void {
-    const requested = relPath.trim().replaceAll('\\', '/')
-    if (!requested || isAbsolute(requested) || /^[a-zA-Z]:\//.test(requested) || requested.includes('\0')) {
-      throw new Error('请输入项目内的相对文件路径')
-    }
+    const requested = relativeRequest(relPath)
 
     const root = toReal(projectRoot)
     const absolute = join(root, requested)
@@ -107,6 +112,40 @@ export class FileService {
     if (!lstatSync(absolute).isFile()) throw new Error('只能删除文件，不能删除目录')
 
     unlinkSync(absolute)
+  }
+
+  /**
+   * 改相对路径：末段变了就是重命名，目录变了就是移动。两者是同一个动作，
+   * 所以菜单里合成一个「重命名 / 移动」入口。返回新的相对路径。
+   */
+  move(projectRoot: string, fromRel: string, toRel: string): string {
+    const from = relativeRequest(fromRel)
+    const to = relativeRequest(toRel)
+    if (from === to) return to
+    if (to.split('/').includes('..')) throw new Error('目标路径不能包含 ..')
+
+    const root = toReal(projectRoot)
+    const grant = { root, mode: 'write' as const, source: 'project' as const, grantedAt: Date.now() }
+    const fromAbs = join(root, from)
+    const toAbs = join(root, to)
+    assertInsideGrant(fromAbs, [grant])
+    assertInsideGrant(toAbs, [grant])
+
+    if (!existsSync(fromAbs)) throw new Error('文件不存在，可能已被删除或撤销')
+    if (!lstatSync(fromAbs).isFile()) throw new Error('只能移动或重命名文件，不能对目录操作')
+
+    // 大小写不敏感的文件系统上，只改大小写也会命中 existsSync：同一文件允许。
+    if (existsSync(toAbs) && toReal(fromAbs) !== toReal(toAbs)) {
+      throw new Error('目标位置已有同名文件')
+    }
+
+    const parent = dirname(toAbs)
+    if (!existsSync(parent) || !lstatSync(parent).isDirectory()) {
+      throw new Error('目标文件夹不存在')
+    }
+
+    renameSync(fromAbs, toAbs)
+    return toPosix(relative(root, toAbs))
   }
 
   importPaths(projectRoot: string, sourcePaths: string[]): string[] {
@@ -245,8 +284,18 @@ export class FileService {
     const grant = { root, mode: 'read' as const, source: 'project' as const, grantedAt: Date.now() }
     assertInsideGrant(absolute, [grant])
 
+    // A listed file can disappear before it is opened: the agent may delete it,
+    // or a revert may drop it. Report that plainly instead of a raw ENOENT.
+    if (!existsSync(absolute)) throw new Error('文件不存在，可能已被删除或撤销')
+
     const stat = lstatSync(absolute)
     if (!stat.isFile()) throw new Error('不是文件')
+
+    // 图片/视频/音频一律走媒体协议：内容不内联，交给 <img>/<video>/<audio> 流式读取。
+    const media = mediaKindFromPath(relPath)
+    if (media) {
+      return { path: relPath, content: '', truncated: false, binary: true, media }
+    }
 
     const truncated = stat.size > MAX_PREVIEW_BYTES
     const buffer = readFileSync(absolute)

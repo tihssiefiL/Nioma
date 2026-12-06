@@ -1,0 +1,150 @@
+import { watch, type FSWatcher } from 'node:fs'
+import type { FileChangeNotice } from '@nioma/protocol'
+import { IGNORED_DIRS } from './file-service'
+
+/**
+ * 监听项目根目录，把磁盘上的变化（文件管理器删除/新增/改名、外部编辑器保存、切换分支）
+ * 去抖后交给上层推给渲染层。
+ *
+ * 为什么需要它：目录树只在切换项目、应用内新建/导入/删除、Agent 一轮跑完时重拉，
+ * 外部改动没有任何触发点，删掉的文件会一直留在树里。
+ */
+
+/** 一次拖入多个文件或 git 操作会连抛大量事件，合并成一次刷新就够。 */
+const DEFAULT_DEBOUNCE_MS = 250
+/**
+ * 挂载后静默窗口：macOS 的 FSEvents 会在 watch 启动瞬间重放历史事件
+ * （实测启动后 10ms 内就会送来根目录名和已有子目录的 rename），
+ * 不丢掉就会在刚打开项目时刷出一次假变更。这期间目录树刚拉过，丢掉不会造成可见陈旧。
+ */
+const DEFAULT_ARMING_MS = 400
+/** 通知里只带前若干条路径：渲染层要的是“该刷新了”，不是完整事件流水。 */
+const MAX_PATHS = 40
+/** 与目录树保持一致的忽略项（git 元数据、系统元数据如 .DS_Store 不构成可见变化）。 */
+const IGNORED_NAMES = new Set(['.DS_Store'])
+
+export interface WatchedProject {
+  id: string
+  root: string
+}
+
+interface WatchEntry {
+  root: string
+  watcher: FSWatcher
+  /** 静默窗口结束时间：早于它的回调是重放事件，直接丢弃。 */
+  armedAt: number
+  /** 去抖窗口内累积的相对路径。 */
+  pending: Set<string>
+  /** 收到过拿不到路径的事件（filename 为空）：此时仍要刷新，只是不带路径。 */
+  unknown: boolean
+  timer: ReturnType<typeof setTimeout> | null
+}
+
+function toRelative(filename: string): string | null {
+  const rel = filename.split('\\').join('/').replace(/^\.\//, '')
+  if (!rel) return null
+
+  for (const segment of rel.split('/')) {
+    if (!segment) continue
+    if (IGNORED_DIRS.has(segment) || IGNORED_NAMES.has(segment)) return null
+  }
+
+  return rel
+}
+
+export class ProjectWatcher {
+  private readonly entries = new Map<string, WatchEntry>()
+
+  constructor(
+    private readonly emit: (notice: FileChangeNotice) => void,
+    private readonly debounceMs: number = DEFAULT_DEBOUNCE_MS,
+    private readonly armingMs: number = DEFAULT_ARMING_MS,
+  ) {}
+
+  /** 让监听集合与项目列表一致：新项目开始监听，已删除或换了根目录的项目释放。 */
+  sync(projects: WatchedProject[]): void {
+    const wanted = new Map(projects.map((project) => [project.id, project.root]))
+
+    for (const [id, entry] of this.entries) {
+      if (wanted.get(id) !== entry.root) this.close(id)
+    }
+
+    for (const [id, root] of wanted) {
+      if (!this.entries.has(id)) this.open(id, root)
+    }
+  }
+
+  dispose(): void {
+    for (const id of [...this.entries.keys()]) this.close(id)
+  }
+
+  private open(id: string, root: string): void {
+    let watcher: FSWatcher
+    try {
+      watcher = watch(root, { recursive: true, persistent: false }, (_event, filename) => {
+        this.record(id, filename === null ? null : String(filename))
+      })
+    } catch {
+      // 根目录不可读（外置盘被拔掉、权限不足）：跳过监听比抛错到 UI 更有用。
+      return
+    }
+
+    // 目录被删除或移动后 watcher 会报错并失效；等下次 sync 再重新挂上。
+    watcher.on('error', () => this.close(id))
+    this.entries.set(id, {
+      root,
+      watcher,
+      armedAt: Date.now() + this.armingMs,
+      pending: new Set(),
+      unknown: false,
+      timer: null,
+    })
+  }
+
+  private record(id: string, filename: string | null): void {
+    const entry = this.entries.get(id)
+    if (!entry) return
+    if (Date.now() < entry.armedAt) return
+
+    if (filename === null) {
+      entry.unknown = true
+    } else {
+      const rel = toRelative(filename)
+      if (rel === null) return
+      if (entry.pending.size < MAX_PATHS) entry.pending.add(rel)
+    }
+
+    if (entry.timer !== null) return
+    entry.timer = setTimeout(() => {
+      entry.timer = null
+      this.flush(id)
+    }, this.debounceMs)
+  }
+
+  private flush(id: string): void {
+    const entry = this.entries.get(id)
+    if (!entry) return
+
+    const paths = [...entry.pending].slice(0, MAX_PATHS)
+    const unknown = entry.unknown
+    entry.pending.clear()
+    entry.unknown = false
+
+    // 只变在被忽略的目录里（node_modules、.git）：目录树不会因此改变，不打扰渲染层。
+    if (paths.length === 0 && !unknown) return
+    this.emit({ projectId: id, paths })
+  }
+
+  private close(id: string): void {
+    const entry = this.entries.get(id)
+    if (!entry) return
+
+    this.entries.delete(id)
+    if (entry.timer !== null) clearTimeout(entry.timer)
+    try {
+      entry.watcher.close()
+    } catch {
+      // 已经关闭或句柄失效：无需处理。
+    }
+  }
+}

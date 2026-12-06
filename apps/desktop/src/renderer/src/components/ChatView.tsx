@@ -6,7 +6,6 @@ import type {
   ChannelPublic,
   FileNode,
   ToolStep,
-  Usage,
 } from '@nioma/protocol'
 import {
   getSessionChat,
@@ -20,22 +19,37 @@ import {
   appendUserTurn,
   applyHistory,
   markLoaded,
+  replaceWithHistory,
   setSendError,
   updateTurnChanges,
 } from '../lib/chat-reducer'
+import { Tooltip, confirm } from '../ui'
+import { pickChannelModel } from '@nioma/protocol'
+import type { McpSessionChoice } from '@nioma/protocol'
+import { isImeConfirmationKey } from '../lib/ime'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import {
   activeSessionIdAtom,
   createSessionAtom,
+  draftChannelAtom,
+  draftMcpAtom,
   modeAtom,
   sessionsAtom,
 } from '../atoms/session-atoms'
-import { draftsAtom } from '../atoms/ui-atoms'
+import { draftsAtom, fileRevealAtom, composerReferenceAtom } from '../atoms/ui-atoms'
+import { mcpSnapshotAtom, refreshMcpAtom } from '../atoms/mcp-atoms'
+import { defaultMcpChoiceFor } from '../lib/mcp-choice'
+import { McpSelector } from './McpSelector'
+import { SessionTaskPanel } from './SessionTaskPanel'
+import { composerDraftKey, persistDraft } from '../lib/composer-drafts'
 import { subscribeAgentEvents } from '../lib/agent-events'
+import { formatIpcError } from '../lib/ipc-error'
+import { pushMessage } from '../atoms/message-atoms'
 import {
+  MAX_ATTACHMENT_BYTES,
   MAX_RUN_ATTACHMENTS,
   notifyAttachmentsChanged,
-  readImageAsBase64,
+  readFileAsBase64,
   shouldCreateTextAttachment,
   subscribeAttachmentsChanged,
 } from '../lib/attachments'
@@ -43,14 +57,23 @@ import {
   activeMentionQuery,
   filterMentionCandidates,
   flattenTree,
+  looksLikeStaleSelection,
+  mentionSpans,
   removeMention,
   resolveMentions,
   spanningMention,
+  stripDanglingMention,
   type FlatEntry,
 } from '../lib/mentions'
 import { Markdown } from './Markdown'
+import { ModelSelector } from './ModelSelector'
+import { AttachmentChip } from './AttachmentChip'
+import { AttachmentLightbox } from './AttachmentLightbox'
+import { MentionPicker, type MentionPickMode } from './MentionPicker'
+import { ContextMeter } from './ContextMeter'
 import { getGreeting, pickTip, type WelcomeMode } from '../lib/welcome'
 import { buildChangeTree, changeStats, type ChangeTreeNode } from '../lib/change-tree'
+import { formatClockTime, formatDurationMs, formatRunDuration } from '../lib/relative-time'
 import { FileIcon } from './FileIcon'
 
 /** 空状态引导：时段问候 + 随机小贴士 + 模式说明。 */
@@ -90,12 +113,97 @@ function CheckIcon(): React.JSX.Element {
   )
 }
 
+/** 分叉：主干在下、上下两条叉路。与侧栏的 BranchIcon 同一个语意。 */
+function ForkIcon(): React.JSX.Element {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M12 20v-7" />
+      <path d="M12 13 6.4 4.8" />
+      <path d="M12 13 17.6 4.8" />
+    </svg>
+  )
+}
+
+/** 回退：左折箭头，语意是「把对话拨回这里」。 */
+function RewindIcon(): React.JSX.Element {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4 10h9a5 5 0 0 1 0 10h-3" />
+      <path d="M8 5.5 3.5 10 8 14.5" />
+    </svg>
+  )
+}
+
 function AlertIcon(): React.JSX.Element {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
       <circle cx="12" cy="12" r="9" />
       <path d="M12 7.5v6" />
       <path d="M12 16.5v.5" />
+    </svg>
+  )
+}
+
+function AttachIcon(): React.JSX.Element {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M20 11.5 12 19.5a4.5 4.5 0 0 1-6.4-6.4l8.4-8.4a3 3 0 0 1 4.3 4.3l-8.4 8.4a1.5 1.5 0 0 1-2.2-2.2l7.7-7.7" />
+    </svg>
+  )
+}
+
+function SendIcon(): React.JSX.Element {
+  return (
+    <svg
+      width="15"
+      height="15"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 19V5" />
+      <path d="m5.5 11.5 6.5-6.5 6.5 6.5" />
+    </svg>
+  )
+}
+
+function StopIcon(): React.JSX.Element {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <rect x="5" y="5" width="14" height="14" rx="2.5" />
     </svg>
   )
 }
@@ -111,6 +219,155 @@ function statusLabel(status: ChatStatus): string {
     default:
       return ''
   }
+}
+
+/**
+ * Live clock on a streaming reply. `tick` is the pane's once-per-second
+ * counter: it exists to force a re-render (a running turn must look alive),
+ * while the elapsed value comes from the runtime's own start stamp so the
+ * number stays right when this pane was opened mid-run.
+ */
+function TurnClock({ startedAt, tick }: { startedAt: number; tick: number }): React.JSX.Element {
+  void tick
+  const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000))
+  return (
+    <span className="message-meta">
+      执行中 <span className="message-meta-time">{formatRunDuration(seconds)}</span>
+    </span>
+  )
+}
+
+/**
+ * Tool calls for one turn.
+ *
+ * Live turns read the session's in-flight step list; finished and restored
+ * turns carry their own copy, so scrolling back shows what actually ran instead
+ * of only the latest turn in the conversation.
+ */
+function ToolStepsBlock({
+  steps,
+  streaming,
+}: {
+  steps: ToolStep[]
+  streaming: boolean
+}): React.JSX.Element | null {
+  const [pinned, setPinned] = useState<boolean | null>(null)
+  const open = pinned ?? streaming
+  if (steps.length === 0) return null
+  const running = steps.some((step) => step.status === 'running')
+
+  return (
+    <div className="steps">
+      <button
+        type="button"
+        className="steps-header"
+        onClick={() => setPinned(!open)}
+        aria-expanded={open}
+      >
+        <span className="steps-caret" aria-hidden="true">
+          {open ? '▾' : '▸'}
+        </span>
+        工具过程 · {steps.length} 步
+        {running ? <span className="steps-running">执行中</span> : null}
+      </button>
+      {open ? (
+        <ol className="steps-list">
+          {steps.map((step) => (
+            <li key={step.id} className={`step-item ${step.status}`}>
+              <div className="step-line">
+                <span className="step-name">{step.name}</span>
+                <span className="step-input" title={toolInputSummary(step)}>
+                  {toolInputSummary(step)}
+                </span>
+                <span className={`step-status ${step.status}`}>
+                  {toolStatusLabel(step.status)}
+                </span>
+                {typeof step.durationMs === 'number' ? (
+                  <span className="step-duration">{step.durationMs}ms</span>
+                ) : null}
+              </div>
+              {step.output ? <pre className="step-output">{step.output}</pre> : null}
+            </li>
+          ))}
+        </ol>
+      ) : null}
+    </div>
+  )
+}
+
+/** Compact size label for the reasoning header: 8,432 → 8.4 千字. */
+function formatCharCount(chars: number): string {
+  const value = Math.max(0, Math.round(chars))
+  if (value < 1000) return `${value} 字`
+  if (value < 10_000) return `${(value / 1000).toFixed(1)} 千字`
+  return `${(value / 10_000).toFixed(1)} 万字`
+}
+
+/**
+ * Reasoning block above the answer.
+ *
+ * Live turns stream their text and start expanded; restored turns carry only a
+ * character count and load the body on first expand, so reopening a session
+ * never pays for reasoning nobody asked to read.
+ */
+function ThinkingBlock({
+  message,
+  streaming,
+  busy,
+  onLoad,
+}: {
+  message: ChatMessage
+  streaming: boolean
+  busy: boolean
+  onLoad: (message: ChatMessage) => void
+}): React.JSX.Element {
+  // 'auto' follows the stream; a click pins the state so the user's choice
+  // survives the turn finishing.
+  const [pinned, setPinned] = useState<boolean | null>(null)
+  const open = pinned ?? streaming
+  const text = message.thinking
+  const chars = message.thinkingChars ?? text?.length ?? 0
+
+  function toggle(): void {
+    if (open) {
+      setPinned(false)
+      return
+    }
+    setPinned(true)
+    // History only knows the size until the body is fetched.
+    if (text === undefined && chars > 0) onLoad(message)
+  }
+
+  return (
+    <div className={`thinking${open ? ' open' : ''}`}>
+      <button type="button" className="thinking-head" onClick={toggle} aria-expanded={open}>
+        <span className="thinking-caret" aria-hidden="true">
+          {open ? '▾' : '▸'}
+        </span>
+        <span className="thinking-title">思考过程</span>
+        {chars > 0 ? <span className="thinking-chars">{formatCharCount(chars)}</span> : null}
+        {busy ? <span className="thinking-busy">读取中…</span> : null}
+      </button>
+      {open ? (
+        <div className="thinking-body">
+          {text ? (
+            <>
+              <div className="thinking-text">{text}</div>
+              {message.thinkingTruncated ? (
+                <p className="thinking-note">内容过长，只保存了前 {formatCharCount(chars)}。</p>
+              ) : null}
+            </>
+          ) : busy ? (
+            <p className="thinking-note">正在读取思考内容…</p>
+          ) : message.thinkingRedacted ? (
+            <p className="thinking-note">该模型返回的思考内容已被安全过滤，无法显示。</p>
+          ) : (
+            <p className="thinking-note">这条思考内容没有保存下来。</p>
+          )}
+        </div>
+      ) : null}
+    </div>
+  )
 }
 
 function toolStatusLabel(status: ToolStep['status']): string {
@@ -331,33 +588,6 @@ function TurnChanges({
   )
 }
 
-const tokenFormatter = new Intl.NumberFormat('zh-CN')
-
-function MessageUsage({ usage }: { usage?: Usage }): React.JSX.Element | null {
-  if (!usage) return null
-  const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite
-  const cacheHitRate = promptTokens > 0 ? (usage.cacheRead / promptTokens) * 100 : null
-  const context = usage.context
-  return (
-    <div className="message-usage" aria-label="本轮模型用量">
-      <div>
-        本轮 {tokenFormatter.format(usage.total)} tokens · 输入 {tokenFormatter.format(usage.input)} · 输出{' '}
-        {tokenFormatter.format(usage.output)} · 缓存命中 {tokenFormatter.format(usage.cacheRead)}
-        {cacheHitRate === null ? '' : ` (${cacheHitRate.toFixed(1)}%)`} · 缓存写{' '}
-        {tokenFormatter.format(usage.cacheWrite)}
-        {usage.cost ? ` · $${usage.cost.toFixed(4)}` : ''}
-      </div>
-      {context ? (
-        <div>
-          上下文 {context.tokens === null ? '未知' : tokenFormatter.format(context.tokens)} /{' '}
-          {tokenFormatter.format(context.contextWindow)} · 占比{' '}
-          {context.percent === null ? '未知' : `${context.percent.toFixed(1)}%`}
-        </div>
-      ) : null}
-    </div>
-  )
-}
-
 function MessageAttachments({
   attachments,
 }: {
@@ -385,9 +615,13 @@ export function ChatView(): React.JSX.Element {
   const chat = useAtomValue(activeChatAtom)
   const messages = chat?.messages ?? EMPTY_MESSAGES
   const status = chat?.status ?? 'idle'
+  /** Manual or automatic summarization: the model is busy rewriting history,
+   * so the composer is locked even when the run itself is idle. */
+  const compacting = chat?.compacting ?? false
   const error = chat?.error ?? ''
   const toolSteps = chat?.toolSteps ?? EMPTY_STEPS
   const activeSessionId = useAtomValue(activeSessionIdAtom)
+  const setActiveSessionId = useSetAtom(activeSessionIdAtom)
   const sessions = useAtomValue(sessionsAtom)
   const setSessions = useSetAtom(sessionsAtom)
   const activeSession = sessions.find((session) => session.id === activeSessionId)
@@ -396,12 +630,32 @@ export function ChatView(): React.JSX.Element {
   // Blocks a second send while the start-run IPC is still in flight and the
   // session status has not flipped to 'streaming' yet.
   const sendingRef = useRef(false)
-  // Composer draft is kept per mode, so Agent/Chat never share half-written
-  // input when the user flips the top-left switch.
+  // Composer draft follows the conversation: the text shares its bucket key
+  // with the attachment chips below, so switching panes never carries a
+  // half-written prompt — or an @reference that only exists in the previous
+  // project — into the next conversation. A session that does not exist yet
+  // drafts under `new:<mode>`, which keeps Agent and Chat apart.
   const [drafts, setDrafts] = useAtom(draftsAtom)
-  const input = drafts[mode] ?? ''
+  // The active session lags one frame behind a mode flip (SessionList re-selects
+  // the visible session in an effect), so only a session that actually belongs
+  // to this mode may own the composer — otherwise the Agent/Chat switch would
+  // briefly paint the other mode's draft into the box.
+  const draftSessionId = activeSession?.mode === mode ? activeSession.id : null
+  const draftKey = composerDraftKey(draftSessionId, mode)
+  // The atom is the single source: it is hydrated from the main-process
+  // bootstrap once at module load, so a restart shows the unsent text in the
+  // very first frame and no render ever touches the disk.
+  const input = drafts[draftKey] ?? ''
+  /** Write one bucket explicitly: callers that clear after an await must not
+   *  depend on whichever conversation is active by then. Every bucket persists,
+   *  including `new:<mode>` — a prompt typed before any session exists has to
+   *  come back after a restart too. */
+  function writeDraft(key: string, value: string): void {
+    setDrafts((previous) => ({ ...previous, [key]: value }))
+    persistDraft(key, value)
+  }
   function updateInput(value: string): void {
-    setDrafts((previous) => ({ ...previous, [mode]: value }))
+    writeDraft(draftKey, value)
   }
 
   // Selected attachments are composer drafts too, keyed by session so a
@@ -411,8 +665,18 @@ export function ChatView(): React.JSX.Element {
   >({})
   const [attachmentBusy, setAttachmentBusy] = useState(false)
   const [attachmentError, setAttachmentError] = useState('')
+  const [dragging, setDragging] = useState(false)
+  // Images reviewed in the lightbox; the snapshot keeps the strip that was
+  // visible when it opened, so later removals cannot shift the paging index.
+  const [gallery, setGallery] = useState<{ items: AttachmentInfo[]; index: number } | null>(null)
+  const [elapsedSeconds, setElapsedSeconds] = useState(0)
+  const runStartedAt = useRef<number | null>(null)
   const attachmentDraftKey = activeSessionId ?? `new:${mode}`
   const pendingAttachments = attachmentDrafts[attachmentDraftKey] ?? []
+  const pendingImages = useMemo(
+    () => pendingAttachments.filter((attachment) => attachment.kind === 'image'),
+    [pendingAttachments],
+  )
 
   /* --- @-mention picker state (agent mode with a bound project) --- */
   const projects = useAtomValue(projectsAtom)
@@ -420,9 +684,71 @@ export function ChatView(): React.JSX.Element {
   const activeProject = projects.find((item) => item.id === activeProjectId) ?? null
   const mentionEnabled = mode === 'agent' && activeProject !== null
   const [fileTree, setFileTree] = useState<FileNode[]>([])
-  const [mention, setMention] = useState<{ query: string; index: number } | null>(null)
+  // `at`/`end` bound the token being composed: resolving it as a selection
+  // would paint a broken chip while the user is still typing the path.
+  const [mention, setMention] = useState<{
+    query: string
+    index: number
+    at: number
+    end: number
+  } | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const mirrorRef = useRef<HTMLDivElement>(null)
+  const compositionActiveRef = useRef(false)
+  const compositionEndedAtRef = useRef<number | null>(null)
   const escapedTokenRef = useRef<string | null>(null)
+
+  // 侧栏「引用到输入框」：追加 `@相对路径` 并聚焦。只有 Agent 模式（有绑定项目）才有意义，
+  // Chat 模式不读文件，请求直接丢弃。
+  const [referenceRequest, setReferenceRequest] = useAtom(composerReferenceAtom)
+  useEffect(() => {
+    if (!referenceRequest) return
+    if (!mentionEnabled) {
+      setReferenceRequest(null)
+      return
+    }
+
+    const token = `@${referenceRequest.path} `
+    const next = input === '' || input.endsWith(' ') ? `${input}${token}` : `${input} ${token}`
+    updateInput(next)
+    setReferenceRequest(null)
+
+    requestAnimationFrame(() => {
+      const node = textareaRef.current
+      if (!node) return
+      node.focus()
+      node.setSelectionRange(next.length, next.length)
+    })
+    // 只在请求变化时追加一次：input 变化不应重复触发。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [referenceRequest, mentionEnabled])
+
+  // A running turn gets a visible clock next to the stop button: a long silent
+  // stream is the main reason people wonder whether anything is happening.
+  useEffect(() => {
+    if (status !== 'streaming' && status !== 'running') {
+      runStartedAt.current = null
+      setElapsedSeconds(0)
+      return
+    }
+    if (runStartedAt.current === null) runStartedAt.current = Date.now()
+    const tick = (): void => {
+      const started = runStartedAt.current
+      if (started !== null) setElapsedSeconds(Math.floor((Date.now() - started) / 1000))
+    }
+    tick()
+    const timer = window.setInterval(tick, 1000)
+    return () => window.clearInterval(timer)
+  }, [status])
+
+  // Grow with the draft up to a ceiling, so long prompts stay readable
+  // without letting the composer swallow the conversation.
+  useEffect(() => {
+    const element = textareaRef.current
+    if (!element) return
+    element.style.height = 'auto'
+    element.style.height = `${Math.min(element.scrollHeight, 200)}px`
+  }, [input])
 
   useEffect(() => {
     if (!mentionEnabled || !activeProject) {
@@ -447,10 +773,45 @@ export function ChatView(): React.JSX.Element {
     () => (mention ? filterMentionCandidates(flatEntries, mention.query) : []),
     [mention, flatEntries],
   )
-  const { resolved: referenced, unknown: brokenReferences } = useMemo(
-    () => resolveMentions(input, byPath),
-    [input, byPath],
-  )
+  const { resolved: referenced } = useMemo(() => {
+    if (!mention) return resolveMentions(input, byPath)
+    const settled = `${input.slice(0, mention.at)}${input.slice(mention.end)}`
+    return resolveMentions(settled, byPath)
+  }, [input, mention, byPath])
+
+  /**
+   * 输入框内联高亮：已确定的 @引用画成药丸（嵌在文字流里），
+   * 不再在输入框上方重复一排 chip。textarea 自己不能局部着色，所以用一层
+   * 同步滚动、只画背景的镜像层垫在后面。
+   */
+  const mirrorSegments = useMemo(() => {
+    const spans = mentionEnabled ? mentionSpans(input, byPath) : []
+    if (spans.length === 0) return [{ text: input, kind: 'text' as const }]
+
+    const parts: Array<{ text: string; kind: 'text' | 'ref' | 'broken' }> = []
+    let cursor = 0
+
+    for (const span of spans) {
+      // 正在输入的这个 token 不画：每敲一个字符都变药丸会很吵，选完自然出现。
+      if (mention && span.start === mention.at && span.end === mention.end) continue
+      if (span.start < cursor) continue
+      if (span.start > cursor) parts.push({ text: input.slice(cursor, span.start), kind: 'text' })
+      const kind = span.known ? 'ref' : looksLikeStaleSelection(span.path) ? 'broken' : 'text'
+      parts.push({ text: input.slice(span.start, span.end), kind })
+      cursor = span.end
+    }
+
+    if (cursor < input.length) parts.push({ text: input.slice(cursor), kind: 'text' })
+    return parts
+  }, [input, byPath, mention, mentionEnabled])
+
+  /** 镜像层不参与布局，靠 textarea 的滚动位置手动对齐。 */
+  function syncMirrorScroll(node: HTMLTextAreaElement): void {
+    const mirror = mirrorRef.current
+    if (!mirror) return
+    mirror.scrollTop = node.scrollTop
+    mirror.scrollLeft = node.scrollLeft
+  }
 
   /** Re-evaluate the mention popup from raw text + caret position. */
   function updateFromText(text: string, caret: number): void {
@@ -463,20 +824,32 @@ export function ChatView(): React.JSX.Element {
     }
     // A token dismissed with Escape stays closed until its text changes.
     if (escapedTokenRef.current === query && query !== '') return
-    setMention({ query, index: 0 })
+    const span = spanningMention(text, caret)
+    if (!span) return
+    setMention({ query, index: 0, at: span.at, end: caret })
   }
 
-  function selectMention(entry: FlatEntry): void {
+  /**
+   * Insert one picked entry. `continue` seeds a fresh bare `@` after the
+   * inserted path so several files can be attached without retyping; Enter and
+   * clicks close the picker, Tab keeps it open for the next pick.
+   */
+  function selectMention(entry: FlatEntry, mode: MentionPickMode = 'close'): void {
     const element = textareaRef.current
     const caret = element?.selectionStart ?? input.length
     const span = spanningMention(input, caret)
     if (!span) return
 
     const at = span.at
-    const next = `${input.slice(0, at)}@${entry.path} ${input.slice(caret)}`
-    const nextCaret = at + entry.path.length + 2
+    const head = `${input.slice(0, at)}@${entry.path} `
+    const next = mode === 'continue' ? `${head}@${input.slice(caret)}` : `${head}${input.slice(caret)}`
+    const nextCaret = head.length + (mode === 'continue' ? 1 : 0)
     updateInput(next)
-    setMention(null)
+    setMention(
+      mode === 'continue'
+        ? { query: '', index: 0, at: next.length - 1, end: next.length }
+        : null,
+    )
     escapedTokenRef.current = null
 
     requestAnimationFrame(() => {
@@ -488,19 +861,111 @@ export function ChatView(): React.JSX.Element {
     })
   }
 
-  function dropReference(path: string): void {
-    updateFromText(removeMention(input, path), 0)
+  /** Replace the active token with `@<dir>/`, turning the picker into a folder view. */
+  function drillIntoDir(entry: FlatEntry): void {
+    const element = textareaRef.current
+    const caret = element?.selectionStart ?? input.length
+    const span = spanningMention(input, caret)
+    if (!span) return
+
+    const scoped = `${entry.path}/`
+    const head = `${input.slice(0, span.at)}@${scoped}`
+    updateInput(`${head}${input.slice(caret)}`)
+    setMention({ query: scoped, index: 0, at: span.at, end: head.length })
+    escapedTokenRef.current = null
+
+    requestAnimationFrame(() => {
+      const node = textareaRef.current
+      if (node) {
+        node.focus()
+        node.setSelectionRange(head.length, head.length)
+      }
+    })
   }
 
   const [channels, setChannels] = useState<ChannelPublic[] | null>(null)
   const [channelSaving, setChannelSaving] = useState(false)
-  const selectedChannel = activeSession?.channelId
-    ? channels?.find((channel) => channel.id === activeSession.channelId)
-    : channels?.[0]
+  // A session is created lazily on the first send, so the picker keeps the
+  // draft choice per mode and hands it to session.create.
+  const [draftChannels, setDraftChannels] = useAtom(draftChannelAtom)
+  const selectedChannel = useMemo(() => {
+    if (!channels?.length) return null
+    if (activeSession?.channelId) {
+      return channels.find((channel) => channel.id === activeSession.channelId) ?? null
+    }
+    const preferred = draftChannels[mode]?.channelId
+    if (preferred) {
+      const match = channels.find((channel) => channel.id === preferred)
+      if (match) return match
+    }
+    return channels[0] ?? null
+  }, [activeSession?.channelId, channels, draftChannels, mode])
+  // The model belongs to the channel's list; a stale id falls back to its first
+  // model so the composer never shows a model the channel cannot run.
+  const selectedModelId = useMemo(() => {
+    if (!selectedChannel) return ''
+    const bound = activeSession?.channelId === selectedChannel.id ? activeSession.modelId : ''
+    const draft = draftChannels[mode]
+    const preferred =
+      bound || (draft?.channelId === selectedChannel.id ? (draft.modelId ?? '') : '')
+    return pickChannelModel(selectedChannel.models, preferred)
+  }, [selectedChannel, activeSession?.channelId, activeSession?.modelId, draftChannels, mode])
+  // MCP servers come from the shared snapshot the settings page also writes, so
+  // a server added there shows up here without a reload. The composer only needs
+  // names/enabled to render the picker, never a connection.
+  const mcpServers = useAtomValue(mcpSnapshotAtom).servers
+  const refreshMcp = useSetAtom(refreshMcpAtom)
+  const [draftMcp, setDraftMcp] = useAtom(draftMcpAtom)
+  const mcpChoice = useMemo<McpSessionChoice>(() => {
+    if (mode === 'chat') return { mode: 'off' }
+    if (activeSession?.mode === mode && activeSession.mcp) return activeSession.mcp
+    return draftMcp[mode] ?? defaultMcpChoiceFor(mode)
+  }, [activeSession?.mcp, activeSession?.mode, draftMcp, mode])
+  const [mcpSaving, setMcpSaving] = useState(false)
+
+  /**
+   * MCP switches belong to a session, so the picker writes through immediately
+   * and the runtime picks it up on the next turn; before the first send there is
+   * no session yet, so the choice is remembered as a draft and handed to
+   * `session.create`.
+   */
+  async function changeMcp(next: McpSessionChoice): Promise<void> {
+    if (mode === 'chat' || mcpSaving) return
+    if (!activeSession || activeSession.mode !== mode) {
+      setDraftMcp((previous) => ({ ...previous, [mode]: next }))
+      return
+    }
+    setMcpSaving(true)
+    try {
+      const updated = await window.nioma.session.setMcp(activeSession.id, next)
+      setSessions((current) =>
+        current.some((session) => session.id === updated.id)
+          ? current.map((session) => (session.id === updated.id ? updated : session))
+          : [updated, ...current],
+      )
+    } catch (cause) {
+      updateSessionChat(activeSession.id, (state) => ({
+        ...state,
+        error: cause instanceof Error ? cause.message : '切换 MCP 设置失败',
+      }))
+    } finally {
+      setMcpSaving(false)
+    }
+  }
+
   const [reverting, setReverting] = useState<string | null>(null)
   const [copied, setCopied] = useState<{ id: string; ok: boolean } | null>(null)
+  // 分叉中的消息 id：按钮要禁用，避免双击掉下两条一模一样的会话。
+  const [forking, setForking] = useState<string | null>(null)
+  const [rewinding, setRewinding] = useState<string | null>(null)
+  // Reasoning body currently being fetched (message id), so the block can show
+  // progress instead of an empty panel while the sidecar file is read.
+  const [thinkingBusyId, setThinkingBusyId] = useState<string | null>(null)
   const copyTimer = useRef<number | null>(null)
-  const stepsOpen = chat?.stepsOpen ?? true
+  // The composer meter shows this conversation's context plus the cache/token
+  // split of the last finished turn; the ring restores from the persisted
+  // transcript, so it stays right across restarts and compactions.
+  const latestUsage = [...messages].reverse().find((message) => message.usage)?.usage
   const scrollRef = useRef<HTMLDivElement>(null)
   const followOutputRef = useRef(true)
   const [showJump, setShowJump] = useState(false)
@@ -526,6 +991,11 @@ export function ChatView(): React.JSX.Element {
       cancelled = true
     }
   }, [activeSessionId])
+
+  // Load the MCP snapshot once; later changes arrive through the shared atom.
+  useEffect(() => {
+    void refreshMcp().catch(() => undefined)
+  }, [refreshMcp])
 
   // History backfill: only for sessions whose cache is not yet the full
   // picture (first open after launch). applyHistory merges persisted turns
@@ -594,11 +1064,193 @@ export function ChatView(): React.JSX.Element {
     copyTimer.current = window.setTimeout(() => setCopied(null), 1500)
   }
 
-  async function changeChannel(channelId: string): Promise<void> {
-    if (!activeSessionId || channelSaving || channelId === selectedChannel?.id) return
+  /**
+   * 从这一轮分叉：源会话原样保留，新会话带走这一轮（含）之前的对话。
+   *
+   * 分叉出来的是一个独立会话，所以顺手把被分叉的那句用户输入预填进新会话的
+   * 输入框：用户改一句话就能换方向继续，这正是 Pi `/fork` 的语义。文件改动
+   * 不跟着走——两条分支共享同一个项目目录。
+   */
+  /**
+   * 气泡底部的操作条。
+   *
+   * 复制两条消息都有；分叉与重做只挂在 assistant 气泡上——它们处置的是「这一轮
+   * 的结果」，放在回复下方才不会读成「从这轮之前开始」。淡色常显、hover 加深，
+   * 与侧栏的行内动作保持一致。
+   */
+  function renderMessageActions(message: ChatMessage): React.JSX.Element {
+    const busy = status === 'streaming'
+    const copyLabel =
+      copied?.id === message.id
+        ? copied.ok
+          ? '已复制'
+          : '复制失败'
+        : '复制这条消息全文'
+
+    return (
+      <div className="message-actions">
+        <Tooltip label={copyLabel}>
+          <button
+            type="button"
+            className="ghost message-copy"
+            disabled={message.status === 'streaming'}
+            onClick={() => void copyMessage(message)}
+            aria-label={copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制'}
+          >
+            {copied?.id === message.id ? (copied.ok ? <CheckIcon /> : <AlertIcon />) : <CopyIcon />}
+          </button>
+        </Tooltip>
+        {message.role === 'assistant' && message.turnId ? (
+          <>
+            <Tooltip label="从这轮分叉 · 复制成一条新会话，换方向继续">
+              <button
+                type="button"
+                className="ghost message-fork"
+                disabled={busy || forking !== null}
+                onClick={() => void forkFrom(message)}
+                aria-label="从这轮分叉"
+              >
+                <ForkIcon />
+              </button>
+            </Tooltip>
+            <Tooltip label="重做这一轮 · 这轮及之后的对话移出当前分支，提问放回输入框">
+              <button
+                type="button"
+                className="ghost message-rewind"
+                disabled={busy || rewinding !== null}
+                onClick={() => void rewindFrom(message)}
+                aria-label="重做这一轮"
+              >
+                <RewindIcon />
+              </button>
+            </Tooltip>
+          </>
+        ) : null}
+      </div>
+    )
+  }
+
+  /**
+   * 这一轮的用户输入。
+   *
+   * 操作按钮挂在 assistant 气泡下方（处置的是这一轮的结果），所以回填输入框时
+   * 不能直接用 `message.text`——那是回复正文。按 turnId 找回提问。
+   */
+  function promptOfTurn(turnId: string): string {
+    return messages.find((item) => item.role === 'user' && item.turnId === turnId)?.text ?? ''
+  }
+
+  /** 这一轮及之后还剩几轮（用于回退确认文案）。 */
+  function turnsFrom(turnId: string): number {
+    const start = messages.findIndex((item) => item.role === 'user' && item.turnId === turnId)
+    if (start < 0) return 1
+    return messages.slice(start).filter((item) => item.role === 'user').length
+  }
+
+  async function forkFrom(message: ChatMessage): Promise<void> {
+    if (!activeSessionId || forking || status === 'streaming') return
+    const turnId = message.turnId
+    if (!turnId) return
+
+    setForking(message.id)
+    try {
+      const created = await window.nioma.session.fork({
+        sessionId: activeSessionId,
+        fromTurnId: turnId,
+      })
+      setSessions(await window.nioma.session.list())
+      writeDraft(composerDraftKey(created.id, created.mode), promptOfTurn(turnId))
+      setActiveSessionId(created.id)
+      pushMessage({ tone: 'success', text: `已分叉为「${created.title}」` })
+    } catch (cause) {
+      pushMessage({ tone: 'error', text: formatIpcError(cause, '分叉失败') })
+    } finally {
+      setForking(null)
+    }
+  }
+
+  /**
+   * 回退到这一轮之前：同一会话内把分支点移回去，这轮及之后的轮次进入隐藏分支
+   * （记录仍在磁盘上），输入框预填这轮的原文，改完重发就开出新分支。
+   *
+   * 回退的是对话，不是工作区：已经发生的文件改动不会自动撤销，确认框里写清楚。
+   */
+  async function rewindFrom(message: ChatMessage): Promise<void> {
+    if (!activeSessionId || rewinding || status === 'streaming') return
+    const turnId = message.turnId
+    if (!turnId) return
+
+    const dropped = turnsFrom(turnId)
+    const ok = await confirm({
+      title: '重做这一轮？',
+      content:
+        `这轮及之后的 ${dropped} 轮对话会从当前分支移出（记录仍保留在磁盘上），` +
+        '这轮的提问会放回输入框，改完重发就从这里开出新分支。' +
+        '已经发生的文件改动不会自动撤销，需要的话在改动列表里逐个撤销。',
+      okText: '重做这一轮',
+    })
+    if (!ok) return
+
+    setRewinding(message.id)
+    try {
+      const result = await window.nioma.session.rewind({ sessionId: activeSessionId, turnId })
+      updateSessionChat(activeSessionId, (state) => replaceWithHistory(state, result.turns))
+      writeDraft(draftKey, promptOfTurn(turnId))
+      pushMessage({
+        tone: 'success',
+        text:
+          result.dropped > 0
+            ? `已回退 ${result.dropped} 轮，改完重发就会开出新分支`
+            : '已经在分支点上了',
+      })
+    } catch (cause) {
+      pushMessage({ tone: 'error', text: formatIpcError(cause, '回退失败') })
+    } finally {
+      setRewinding(null)
+    }
+  }
+
+  /**
+   * Fetch a restored turn's reasoning. History ships only the character count;
+   * the body lives in a sidecar file and is read when the block is expanded.
+   */
+  async function loadThinking(message: ChatMessage): Promise<void> {
+    const sessionId = activeSessionId
+    const turnId = message.turnId
+    if (!sessionId || !turnId || thinkingBusyId) return
+
+    setThinkingBusyId(message.id)
+    try {
+      const result = await window.nioma.session.thinking(sessionId, turnId)
+      updateSessionChat(sessionId, (state) => ({
+        ...state,
+        messages: state.messages.map((item) =>
+          item.id === message.id ? { ...item, thinking: result?.text ?? '' } : item,
+        ),
+      }))
+    } catch (cause) {
+      pushMessage({
+        tone: 'error',
+        text: formatIpcError(cause, '读取思考内容失败'),
+        ...(message.turnId ? { detail: `轮次 ${message.turnId}` } : {}),
+      })
+    } finally {
+      setThinkingBusyId(null)
+    }
+  }
+
+  async function changeChannel(channelId: string, modelId: string): Promise<void> {
+    if (channelSaving) return
+    if (!activeSessionId) {
+      // No session yet: remember the choice and let the first send create the
+      // session with it, instead of forcing a throwaway session to switch.
+      setDraftChannels((previous) => ({ ...previous, [mode]: { channelId, modelId } }))
+      return
+    }
+    if (channelId === selectedChannel?.id && modelId === selectedModelId) return
     setChannelSaving(true)
     try {
-      const updated = await window.nioma.session.setChannel(activeSessionId, channelId)
+      const updated = await window.nioma.session.setChannel(activeSessionId, channelId, modelId)
       setSessions((current) =>
         current.some((session) => session.id === updated.id)
           ? current.map((session) => (session.id === updated.id ? updated : session))
@@ -615,7 +1267,10 @@ export function ChatView(): React.JSX.Element {
   }
 
   async function ensureSession(): Promise<string | null> {
-    if (activeSessionId) return activeSessionId
+    // Reuse the active conversation only when it belongs to the current mode: a
+    // mode flip leaves the previous mode's session selected for a frame, and a
+    // `new:<mode>` draft must never be sent into the wrong pane.
+    if (activeSessionId && (!activeSession || activeSession.mode === mode)) return activeSessionId
     const created = await createSession()
     return created?.id ?? null
   }
@@ -649,8 +1304,18 @@ export function ChatView(): React.JSX.Element {
     [attachmentDrafts],
   )
 
+  function removeDraftAttachment(attachmentId: string): void {
+    setAttachmentDrafts((previous) => ({
+      ...previous,
+      [attachmentDraftKey]: (previous[attachmentDraftKey] ?? []).filter(
+        (item) => item.id !== attachmentId,
+      ),
+    }))
+  }
+
+
   async function pickAttachments(): Promise<void> {
-    if (attachmentBusy || status === 'streaming') return
+    if (attachmentBusy || status === 'streaming' || compacting) return
     setAttachmentBusy(true)
     setAttachmentError('')
     try {
@@ -665,7 +1330,7 @@ export function ChatView(): React.JSX.Element {
   }
 
   async function pasteTextAttachment(text: string): Promise<void> {
-    if (attachmentBusy || status === 'streaming') return
+    if (attachmentBusy || status === 'streaming' || compacting) return
     setAttachmentBusy(true)
     setAttachmentError('')
     try {
@@ -680,11 +1345,17 @@ export function ChatView(): React.JSX.Element {
     }
   }
 
-  async function pasteImageAttachments(files: File[]): Promise<void> {
-    if (attachmentBusy || status === 'streaming' || files.length === 0) return
+  /**
+   * Import files the user dropped or pasted. Only bytes travel over IPC; the
+   * renderer never hands the main process a filesystem path, so a crafted
+   * drop cannot become an arbitrary file read.
+   */
+  async function importFiles(files: File[], origin: 'drop' | 'paste'): Promise<void> {
+    if (attachmentBusy || status === 'streaming' || compacting || files.length === 0) return
     setAttachmentBusy(true)
     setAttachmentError('')
     const created: AttachmentInfo[] = []
+    const skipped: string[] = []
     let targetSessionId: string | null = null
     try {
       const sessionId = await ensureSession()
@@ -693,33 +1364,53 @@ export function ChatView(): React.JSX.Element {
       // Sequential writes keep attachments.json read-modify-write atomic at
       // the service level; parallel IPC calls could otherwise lose metadata.
       for (const file of files) {
-        const data = await readImageAsBase64(file)
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          skipped.push(file.name || '未命名文件')
+          continue
+        }
+        const data = await readFileAsBase64(file)
+        const isImage = (file.type || '').startsWith('image/')
+        if (origin === 'paste' && isImage) {
+          created.push(
+            await window.nioma.attachments.createImage(
+              sessionId,
+              data,
+              file.name || 'pasted-image',
+              file.type || undefined,
+            ),
+          )
+          continue
+        }
         created.push(
-          await window.nioma.attachments.createImage(
+          await window.nioma.attachments.createFile(
             sessionId,
             data,
-            file.name || 'pasted-image',
+            file.name || (isImage ? 'pasted-image' : 'dropped-file'),
             file.type || undefined,
           ),
         )
       }
       recordAttachments(sessionId, created)
-    } catch (cause) {
-      // Preserve any images already imported before a later file failed.
-      if (created.length > 0 && targetSessionId) {
-        recordAttachments(targetSessionId, created)
+      if (skipped.length > 0) {
+        setAttachmentError(`已跳过超过 20MB 的文件：${skipped.join('、')}`)
       }
-      setAttachmentError(cause instanceof Error ? cause.message : '保存粘贴图片失败')
+    } catch (cause) {
+      // Preserve any files already imported before a later one failed.
+      if (created.length > 0 && targetSessionId) recordAttachments(targetSessionId, created)
+      setAttachmentError(cause instanceof Error ? cause.message : '添加附件失败')
     } finally {
       setAttachmentBusy(false)
     }
   }
 
   async function send(): Promise<void> {
-    const text = input.trim()
-    if (!text || attachmentBusy) return
+    // A seeded-but-unfinished `@` from Tab-continue must never reach the model.
+    const text = stripDanglingMention(input).trim()
+    if (!text || attachmentBusy || compacting) return
     const references = referenced.map((entry) => entry.path)
-    updateInput('')
+    // Clear the bucket the user actually submitted, captured before the await
+    // below auto-creates a session and moves the active key.
+    writeDraft(draftKey, '')
     setMention(null)
     escapedTokenRef.current = null
     await sendText(text, references, pendingAttachments)
@@ -730,7 +1421,7 @@ export function ChatView(): React.JSX.Element {
     referencedPaths: string[] = [],
     attachments: AttachmentInfo[] = [],
   ): Promise<void> {
-    if (!text || status === 'streaming' || sendingRef.current || attachmentBusy) return
+    if (!text || status === 'streaming' || compacting || sendingRef.current || attachmentBusy) return
 
     const sessionId = await ensureSession()
     if (!sessionId) return
@@ -790,7 +1481,9 @@ export function ChatView(): React.JSX.Element {
   async function stop(): Promise<void> {
     if (status !== 'streaming') return
     try {
-      await window.nioma.agent.stop()
+      // 带上会话 id：多 run 之后“最后一个 run”不再等于“我看的这个会话”，
+      // 停止必须精确到当前会话（并连带它的子会话）。
+      await window.nioma.agent.stop(activeSessionId ?? undefined)
     } catch {
       // Runtime may already be idle.
     }
@@ -803,10 +1496,13 @@ export function ChatView(): React.JSX.Element {
     try {
       const result = await window.nioma.session.revert(activeSessionId, turnId, path)
       updateSessionChat(activeSessionId, (state) => updateTurnChanges(state, turnId, result.changes))
+      // Reverting a generated file deletes it on disk. The side panel keeps its
+      // own cached tree, so tell it the session files changed.
+      notifyAttachmentsChanged(activeSessionId)
     } catch (cause) {
       updateSessionChat(activeSessionId, (state) => ({
         ...state,
-        error: cause instanceof Error ? cause.message : '撤销失败',
+        error: formatIpcError(cause, '撤销失败'),
       }))
     } finally {
       setReverting(null)
@@ -827,31 +1523,13 @@ export function ChatView(): React.JSX.Element {
             {channels === null
               ? '正在加载模型渠道…'
               : selectedChannel
-                ? `${selectedChannel.label} · ${selectedChannel.modelId} · ${
+                ? `${selectedChannel.label} · ${selectedModelId || '未选择模型'} · ${
                     mode === 'agent' ? '文件与命令工具已启用' : '纯对话，不执行文件与命令'
                   }`
                 : activeSession?.channelId
-                  ? '原模型渠道已不可用，请重新选择'
+                  ? '原模型渠道已不可用，请在输入框左侧重新选择'
                   : '尚未配置模型渠道'}
           </p>
-        </div>
-        <div className="channel-control">
-          <select
-            className="channel-switch"
-            aria-label="当前会话模型渠道"
-            value={selectedChannel?.id ?? ''}
-            disabled={!activeSessionId || channelSaving || !channels?.length}
-            onChange={(event) => void changeChannel(event.target.value)}
-            title={activeSessionId ? '切换后从下一轮消息生效' : '发送首条消息创建会话后可切换渠道'}
-          >
-            {!selectedChannel ? <option value="">请选择模型渠道</option> : null}
-            {channels?.map((channel) => (
-              <option key={channel.id} value={channel.id}>
-                {channel.label} · {channel.modelId}
-              </option>
-            ))}
-          </select>
-          <span>切换后从下一轮生效</span>
         </div>
       </header>
 
@@ -859,7 +1537,7 @@ export function ChatView(): React.JSX.Element {
         <div className="alert error">
           {activeSession?.channelId
             ? '当前会话绑定的渠道已被删除，请在对话顶部重新选择。'
-            : '请先在「设置 → 模型配置」添加渠道并填入 API Key。'}
+            : '请先在「设置 → 模型渠道」添加渠道并填入 API Key。'}
         </div>
       ) : null}
 
@@ -880,12 +1558,31 @@ export function ChatView(): React.JSX.Element {
           messages.map((message) => (
             <article key={message.id} className={`message ${message.role}`}>
               <div className="message-role">{message.role === 'user' ? '你' : 'Nioma'}</div>
+              {message.role === 'assistant' &&
+              (message.thinking !== undefined ||
+                (message.thinkingChars ?? 0) > 0 ||
+                message.thinkingRedacted) ? (
+                <ThinkingBlock
+                  message={message}
+                  streaming={message.status === 'streaming'}
+                  busy={thinkingBusyId === message.id}
+                  onLoad={(item) => void loadThinking(item)}
+                />
+              ) : null}
+              {message.role === 'assistant' ? (
+                <ToolStepsBlock
+                  steps={message.status === 'streaming' ? toolSteps : (message.steps ?? EMPTY_STEPS)}
+                  streaming={message.status === 'streaming'}
+                />
+              ) : null}
               <div className={`message-text${message.role === 'assistant' ? ' markdown' : ''}`}>
                 {message.role === 'assistant' ? (
                   message.text ? (
                     <Markdown text={message.text} />
                   ) : message.status === 'streaming' ? (
-                    '思考中…'
+                    // With a reasoning block already visible, "思考中…" would say
+                    // the same thing twice.
+                    message.thinking ? '' : '思考中…'
                   ) : (
                     ''
                   )
@@ -902,86 +1599,44 @@ export function ChatView(): React.JSX.Element {
                 onRevert={(turnId, path) => void revert(turnId, path)}
                 rootPath={activeProject?.root}
               />
-              {message.role === 'assistant' ? <MessageUsage usage={message.usage} /> : null}
               <div className="message-foot">
                 {message.role === 'assistant' && message.status && message.status !== 'streaming' ? (
                   <div className={`message-status ${message.status}`}>
                     {statusLabel(message.status)}
                     {message.status === 'failed' || message.status === 'stopped' ? (
-                      <button
-                        type="button"
-                        className="ghost message-retry"
-                        disabled={status === 'streaming'}
-                        onClick={() => void retry(message.id)}
-                        title="重新发送这一轮的输入"
-                      >
-                        重试
-                      </button>
+                      <Tooltip label="重新发送这一轮的输入">
+                        <button
+                          type="button"
+                          className="ghost message-retry"
+                          disabled={status === 'streaming'}
+                          onClick={() => void retry(message.id)}
+                        >
+                          重试
+                        </button>
+                      </Tooltip>
                     ) : null}
                   </div>
                 ) : null}
-                <button
-                  type="button"
-                  className="ghost message-copy"
-                  disabled={message.status === 'streaming'}
-                  onClick={() => void copyMessage(message)}
-                  aria-label={copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制'}
-                  title={copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制这条消息全文'}
-                >
-                  {copied?.id === message.id ? (copied.ok ? <CheckIcon /> : <AlertIcon />) : <CopyIcon />}
-                </button>
+                {message.role === 'assistant' && message.status === 'streaming' && message.startedAt ? (
+                  <TurnClock startedAt={message.startedAt} tick={elapsedSeconds} />
+                ) : null}
+                {message.role === 'assistant' &&
+                message.status !== 'streaming' &&
+                typeof message.durationMs === 'number' ? (
+                  <span className="message-meta">
+                    耗时 {formatDurationMs(message.durationMs)}
+                    {message.startedAt !== undefined ? (
+                      <span className="message-meta-clock">{formatClockTime(message.startedAt)}</span>
+                    ) : null}
+                  </span>
+                ) : null}
+                {renderMessageActions(message)}
               </div>
             </article>
           ))
         )}
-
-        {toolSteps.length > 0 ? (
-          <div className="steps">
-            <button
-              type="button"
-              className="steps-header"
-              onClick={() => {
-                if (!activeSessionId) return
-                updateSessionChat(activeSessionId, (state) => ({
-                  ...state,
-                  stepsOpen: !state.stepsOpen,
-                })
-              )
-              }}
-            >
-              <span className="steps-caret">{stepsOpen ? '▾' : '▸'}</span>
-              工具过程 · {toolSteps.length} 步
-              {toolSteps.some((step) => step.status === 'running') ? (
-                <span className="steps-running">执行中</span>
-              ) : null}
-            </button>
-            {stepsOpen ? (
-              <ol className="steps-list">
-                {toolSteps.map((step) => (
-                  <li key={step.id} className={`step-item ${step.status}`}>
-                    <div className="step-line">
-                      <span className="step-name">{step.name}</span>
-                      <span className="step-input" title={toolInputSummary(step)}>
-                        {toolInputSummary(step)}
-                      </span>
-                      <span className={`step-status ${step.status}`}>
-                        {toolStatusLabel(step.status)}
-                      </span>
-                      {typeof step.durationMs === 'number' ? (
-                        <span className="step-duration">{step.durationMs}ms</span>
-                      ) : null}
-                    </div>
-                    {step.output ? (
-                      <pre className="step-output">{step.output}</pre>
-                    ) : null}
-                  </li>
-                ))}
-              </ol>
-            ) : null}
-          </div>
-        ) : null}
-
         </div>
+
         {showJump ? (
           <button type="button" className="jump-latest" onClick={scrollToLatest}>
             ↓ 回到最新
@@ -991,170 +1646,289 @@ export function ChatView(): React.JSX.Element {
 
       {error ? <div className="alert error">{error}</div> : null}
 
+      <SessionTaskPanel
+        sessionId={draftSessionId}
+        busy={status === 'running' || status === 'streaming'}
+      />
+
       <div className="composer">
-        {pendingAttachments.length > 0 || attachmentBusy ? (
-          <div className="attachment-chips" aria-label="本轮待发送附件">
-            {pendingAttachments.map((attachment) => (
-              <span key={attachment.id} className="attachment-chip" title={attachment.name}>
-                <span>
-                  {attachment.kind === 'image' ? '图片' : '附件'} · {attachment.name}
-                </span>
-                <button
-                  type="button"
-                  aria-label={`从本轮移除附件：${attachment.name}`}
-                  title="仅从本轮移除，不删除对话文件"
-                  onClick={() =>
-                    setAttachmentDrafts((previous) => ({
-                      ...previous,
-                      [attachmentDraftKey]: (previous[attachmentDraftKey] ?? []).filter(
-                        (item) => item.id !== attachment.id,
-                      ),
-                    }))
+        <div
+          className={`composer-card${dragging ? ' drop-active' : ''}`}
+          onDragOver={(event) => {
+            if (!event.dataTransfer.types.includes('Files')) return
+            event.preventDefault()
+            event.dataTransfer.dropEffect = 'copy'
+            if (!dragging) setDragging(true)
+          }}
+          onDragLeave={(event) => {
+            const next = event.relatedTarget
+            if (next instanceof Node && event.currentTarget.contains(next)) return
+            setDragging(false)
+          }}
+          onDrop={(event) => {
+            event.preventDefault()
+            setDragging(false)
+            const files = Array.from(event.dataTransfer.files)
+            if (files.length > 0) void importFiles(files, 'drop')
+          }}
+        >
+          {pendingAttachments.length > 0 || attachmentBusy ? (
+            <div className="composer-chips" aria-label="本轮已选内容">
+              {pendingAttachments.map((attachment) => (
+                <AttachmentChip
+                  key={attachment.id}
+                  sessionId={activeSessionId ?? ''}
+                  attachment={attachment}
+                  onRemove={() => removeDraftAttachment(attachment.id)}
+                  onOpen={
+                    attachment.kind === 'image'
+                      ? () =>
+                          setGallery({
+                            items: pendingImages,
+                            index: Math.max(
+                              0,
+                              pendingImages.findIndex((item) => item.id === attachment.id),
+                            ),
+                          })
+                      : undefined
                   }
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-            {attachmentBusy ? <span className="attachment-busy">正在保存附件…</span> : null}
-          </div>
-        ) : null}
+                />
+              ))}
+              {attachmentBusy ? <span className="attachment-busy">正在保存附件…</span> : null}
+            </div>
+          ) : null}
 
-        {mentionEnabled && (referenced.length > 0 || brokenReferences.length > 0) ? (
-          <div className="reference-chips" aria-label="本轮引用的文件">
-            {referenced.map((entry) => (
-              <button
-                key={entry.path}
-                type="button"
-                className={`reference-chip${entry.type === 'dir' ? ' dir' : ''}`}
-                title="从本轮引用中移除"
-                onClick={() => dropReference(entry.path)}
-              >
-                @{entry.path} ×
-              </button>
-            ))}
-            {brokenReferences.map((path) => (
-              <button
-                key={path}
-                type="button"
-                className="reference-chip broken"
-                title="该路径在当前项目中不存在，点击移除"
-                onClick={() => dropReference(path)}
-              >
-                @{path} ×
-              </button>
-            ))}
-          </div>
-        ) : null}
-
-        {mention && mentionCandidates.length > 0 ? (
-          <div className="mention-pop" role="listbox" aria-label="引用项目文件">
-            {mentionCandidates.map((entry, index) => (
-              <button
-                key={`${entry.type}:${entry.path}`}
-                type="button"
-                role="option"
-                aria-selected={index === mention.index}
-                className={`mention-option${index === mention.index ? ' active' : ''}`}
-                onMouseDown={(event) => {
-                  event.preventDefault()
-                  selectMention(entry)
-                }}
-                onMouseEnter={() => setMention({ ...mention, index })}
-              >
-                <span className="mention-icon">{entry.type === 'dir' ? '▸' : '·'}</span>
-                {entry.path}
-              </button>
-            ))}
-          </div>
-        ) : null}
-
-        <textarea
-          ref={textareaRef}
-          value={input}
-          onChange={(event) => updateFromText(event.target.value, event.target.selectionStart ?? 0)}
-          onKeyDown={(event) => {
-            if (mention && mentionCandidates.length > 0) {
-              const count = mentionCandidates.length
-              if (event.key === 'ArrowDown') {
-                event.preventDefault()
-                setMention({ ...mention, index: (mention.index + 1) % count })
-                return
+          {mention ? (
+            <MentionPicker
+              query={mention.query}
+              candidates={mentionCandidates}
+              activeIndex={mention.index}
+              canDrill={mentionCandidates[mention.index]?.type === 'dir'}
+              onPick={selectMention}
+              onHover={(index) =>
+                setMention((current) => (current ? { ...current, index } : current))
               }
-              if (event.key === 'ArrowUp') {
-                event.preventDefault()
-                setMention({ ...mention, index: (mention.index - 1 + count) % count })
-                return
-              }
-              if (event.key === 'Enter' || event.key === 'Tab') {
-                event.preventDefault()
-                selectMention(mentionCandidates[mention.index] as FlatEntry)
-                return
-              }
-              if (event.key === 'Escape') {
-                event.preventDefault()
+              onEscape={() => {
                 escapedTokenRef.current = mention.query
                 setMention(null)
-                return
-              }
-            }
+                updateInput(stripDanglingMention(input))
+              }}
+            />
+          ) : null}
 
-            if (event.key === 'Enter' && !event.shiftKey) {
-              event.preventDefault()
-              void send()
-            }
-          }}
-          onBlur={() => setMention(null)}
-          onPaste={(event) => {
-            const images = Array.from(event.clipboardData.files).filter((file) =>
-              file.type.startsWith('image/'),
-            )
-            if (images.length > 0) {
-              event.preventDefault()
-              void pasteImageAttachments(images)
-              return
-            }
-            const text = event.clipboardData.getData('text/plain')
-            if (shouldCreateTextAttachment(text)) {
-              event.preventDefault()
-              void pasteTextAttachment(text)
-            }
-          }}
-          onClick={(event) => updateFromText(input, event.currentTarget.selectionStart ?? 0)}
-          placeholder={
-            mentionEnabled
-              ? '输入任务，Enter 发送，Shift+Enter 换行，@ 引用项目文件'
-              : '输入任务，Enter 发送，Shift+Enter 换行'
-          }
-          rows={3}
-        />
-        <div className="composer-actions">
-          <button
-            type="button"
-            className="ghost attachment-pick"
-            disabled={status === 'streaming' || attachmentBusy}
-            onClick={() => void pickAttachments()}
-            title="选择文件作为本轮附件；也可直接粘贴图片或大段文本"
-          >
-            {attachmentBusy ? '处理中…' : '添加附件'}
-          </button>
-          {status === 'streaming' ? (
-            <button type="button" onClick={() => void stop()} title="停止 (Esc)">
-              停止
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="primary"
-              onClick={() => void send()}
-              disabled={!input.trim() || !selectedChannel || attachmentBusy}
-            >
-              发送
-            </button>
-          )}
+          <div className="composer-input">
+            {mentionEnabled ? (
+              <div className="composer-mirror" ref={mirrorRef} aria-hidden="true">
+                {mirrorSegments.map((part, index) =>
+                  part.kind === 'text' ? (
+                    <span key={index}>{part.text}</span>
+                  ) : (
+                    <span
+                      key={index}
+                      className={part.kind === 'ref' ? 'mention-pill' : 'mention-pill is-broken'}
+                    >
+                      {part.text}
+                    </span>
+                  ),
+                )}
+                {'\n'}
+              </div>
+            ) : null}
+            <textarea
+              ref={textareaRef}
+              data-composer-input="true"
+              value={input}
+              disabled={compacting}
+              onChange={(event) => updateFromText(event.target.value, event.target.selectionStart ?? 0)}
+              onScroll={(event) => syncMirrorScroll(event.currentTarget)}
+              onCompositionStart={() => {
+                compositionActiveRef.current = true
+                compositionEndedAtRef.current = null
+              }}
+              onCompositionEnd={() => {
+                compositionActiveRef.current = false
+                compositionEndedAtRef.current = performance.now()
+              }}
+              onKeyDown={(event) => {
+                if (
+                  event.key === 'Enter' &&
+                  isImeConfirmationKey({
+                    isComposing: event.nativeEvent.isComposing,
+                    keyCode: event.nativeEvent.keyCode,
+                    compositionActive: compositionActiveRef.current,
+                    compositionEndedAt: compositionEndedAtRef.current,
+                    now: performance.now(),
+                  })
+                )
+                  return
+
+                if (mention && mentionCandidates.length > 0) {
+                  const count = mentionCandidates.length
+                  if (event.key === 'ArrowDown') {
+                    event.preventDefault()
+                    setMention({ ...mention, index: (mention.index + 1) % count })
+                    return
+                  }
+                  if (event.key === 'ArrowUp') {
+                    event.preventDefault()
+                    setMention({ ...mention, index: (mention.index - 1 + count) % count })
+                    return
+                  }
+                  if (event.key === 'ArrowRight') {
+                    const entry = mentionCandidates[mention.index]
+                    if (entry && entry.type === 'dir') {
+                      event.preventDefault()
+                      drillIntoDir(entry)
+                    }
+                    return
+                  }
+                  if (event.key === 'Enter' || event.key === 'Tab') {
+                    const picked = mentionCandidates[mention.index]
+                    if (!picked) return
+                    event.preventDefault()
+                    selectMention(picked, event.key === 'Tab' ? 'continue' : 'close')
+                    return
+                  }
+                  if (event.key === 'Escape') {
+                    event.preventDefault()
+                    escapedTokenRef.current = mention.query
+                    setMention(null)
+                    updateInput(stripDanglingMention(input))
+                    return
+                  }
+                }
+
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  send()
+                }
+              }}
+              onBlur={() => setMention(null)}
+              onPaste={(event) => {
+                const files = Array.from(event.clipboardData.files)
+                if (files.length > 0) {
+                  event.preventDefault()
+                  void importFiles(files, 'paste')
+                  return
+                }
+                const text = event.clipboardData.getData('text/plain')
+                if (shouldCreateTextAttachment(text)) {
+                  event.preventDefault()
+                  void pasteTextAttachment(text)
+                }
+              }}
+              onClick={(event) => updateFromText(input, event.currentTarget.selectionStart ?? 0)}
+              placeholder={
+                compacting
+                  ? '正在压缩上下文，完成后可继续输入'
+                  : mentionEnabled
+                    ? '输入任务，@ 引用项目文件'
+                    : '输入任务'
+              }
+              rows={1}
+            />
+          </div>
+
+          <div className="composer-toolbar">
+            <Tooltip label="添加附件 · 也可拖拽文件到输入框或直接粘贴">
+              <button
+                type="button"
+                className="tool-icon"
+                disabled={status === 'streaming' || attachmentBusy || compacting}
+                onClick={() => void pickAttachments()}
+                aria-label="添加附件"
+              >
+                <AttachIcon />
+              </button>
+            </Tooltip>
+            {compacting ? (
+              <span className="composer-status" aria-live="polite">
+                <span className="composer-status-dot" aria-hidden="true" />
+                压缩中
+              </span>
+            ) : status === 'streaming' || status === 'running' ? (
+              <span className="composer-status" aria-live="polite">
+                <span className="composer-status-dot" aria-hidden="true" />
+                执行中
+                {toolSteps.length > 0 ? ` · 工具 ${toolSteps.length} 步` : ''}
+              </span>
+            ) : (
+              <span className="composer-hint">Enter 发送 · Shift+Enter 换行</span>
+            )}
+            {/* Right-hand cluster: usage ring, model, then the send/stop action,
+                so the ring never pushes the primary button away from the edge. */}
+            <div className="composer-meta">
+              <ContextMeter
+                sessionId={activeSessionId}
+                context={chat?.context}
+                usage={latestUsage}
+                compacting={chat?.compacting ?? false}
+                notice={chat?.contextNotice ?? ''}
+                error={chat?.contextError ?? ''}
+                disabled={status === 'streaming' || status === 'running'}
+                canCompact={Boolean(activeSessionId) && messages.length > 0}
+              />
+              <McpSelector
+                servers={mcpServers}
+                choice={mcpChoice}
+                disabled={mode === 'chat'}
+                busy={mcpSaving}
+                onSelect={(next) => void changeMcp(next)}
+              />
+              <ModelSelector
+                channels={channels}
+                selectedChannelId={selectedChannel?.id ?? null}
+                selectedModelId={selectedModelId || null}
+                disabled={channelSaving}
+                onSelect={(channelId, modelId) => void changeChannel(channelId, modelId)}
+              />
+              {status === 'streaming' || status === 'running' ? (
+                <Tooltip label="停止当前运行 · Esc">
+                  <button
+                    type="button"
+                    className="composer-stop"
+                    onClick={() => void stop()}
+                    aria-label="停止"
+                  >
+                    <StopIcon />
+                    <span className="composer-stop-time">{formatRunDuration(elapsedSeconds)}</span>
+                  </button>
+                </Tooltip>
+              ) : (
+                <Tooltip label={selectedChannel ? '发送 · Enter' : '先配置模型渠道'}>
+                  <button
+                    type="button"
+                    className="composer-send"
+                    onClick={() => void send()}
+                    disabled={!input.trim() || !selectedChannel || attachmentBusy || compacting}
+                    aria-label="发送"
+                  >
+                    <SendIcon />
+                  </button>
+                </Tooltip>
+              )}
+            </div>
+          </div>
+
+          {dragging ? <p className="composer-drop-hint">松开即可把文件加入本轮附件</p> : null}
         </div>
-        {attachmentError ? <div className="alert error attachment-error">{attachmentError}</div> : null}
+
+        {attachmentError ? (
+          <div className="alert error attachment-error">{attachmentError}</div>
+        ) : null}
       </div>
+
+      {gallery && activeSessionId ? (
+        <AttachmentLightbox
+          sessionId={activeSessionId}
+          items={gallery.items}
+          index={gallery.index}
+          onIndexChange={(index) =>
+            setGallery((current) => (current ? { ...current, index } : current))
+          }
+          onClose={() => setGallery(null)}
+        />
+      ) : null}
     </section>
   )
 }

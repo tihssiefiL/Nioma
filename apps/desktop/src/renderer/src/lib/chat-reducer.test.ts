@@ -7,9 +7,12 @@ import {
   appendUserTurn,
   applyEvent,
   applyHistory,
+  replaceWithHistory,
   createSessionChat,
   markLoaded,
   removeTurn,
+  setCompacting,
+  setContext,
   setSendError,
   updateTurnChanges,
   type SessionChatState,
@@ -19,8 +22,8 @@ function delta(runId: string, text: string, sessionId = 'sess-a'): RuntimeEvent 
   return { kind: 'event', type: 'run.delta', runId, sessionId, seq: 0, delta: { type: 'text', text } }
 }
 
-function started(runId: string, sessionId = 'sess-a'): RuntimeEvent {
-  return { kind: 'event', type: 'run.started', runId, sessionId }
+function started(runId: string, sessionId = 'sess-a', startedAt = 1_000): RuntimeEvent {
+  return { kind: 'event', type: 'run.started', runId, sessionId, startedAt }
 }
 
 function finished(
@@ -440,5 +443,320 @@ describe('chat-reducer interaction events', () => {
     expect(applyEvent(state, resolved('run-1'))).toBe(state)
     expect(state.status).toBe('idle')
     expect(state.messages).toHaveLength(0)
+  })
+})
+
+describe('context meter and manual compaction', () => {
+  function compacted(
+    extra: Partial<Extract<RuntimeEvent, { type: 'context.compacted' }>> = {},
+  ): RuntimeEvent {
+    return {
+      kind: 'event',
+      type: 'context.compacted',
+      runId: 'compact-1',
+      sessionId: 'sess-a',
+      ok: true,
+      ...extra,
+    }
+  }
+
+  it('starts with no context and no compaction in flight', () => {
+    const state = createSessionChat()
+    expect(state.context).toBeUndefined()
+    expect(state.compacting).toBe(false)
+    expect(state.contextNotice).toBe('')
+    expect(state.contextError).toBe('')
+  })
+
+  it('takes the context snapshot from the finished turn', () => {
+    const context = { tokens: 4096, contextWindow: 128_000, percent: 3.2 }
+    let state = appendUserTurn(createSessionChat(), 'hi', 'run-1')
+    state = applyEvent(
+      state,
+      finished('run-1', {
+        text: 'ok',
+        usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, total: 12, context },
+      }),
+    )
+    expect(state.context).toEqual(context)
+  })
+
+  it('applies a successful compaction with the estimated size after summarization', () => {
+    let state = setCompacting(createSessionChat(), true)
+    expect(state.compacting).toBe(true)
+
+    state = applyEvent(state, compacted({ tokensBefore: 90_000, tokensAfter: 12_000, contextWindow: 128_000 }))
+    expect(state.compacting).toBe(false)
+    expect(state.contextError).toBe('')
+    expect(state.contextNotice).toContain('上下文已压缩')
+    expect(state.context).toEqual({
+      tokens: 12_000,
+      contextWindow: 128_000,
+      percent: (12_000 / 128_000) * 100,
+    })
+  })
+
+  it('turns a compaction_start into the locked composer state', () => {
+    const withError = { ...createSessionChat(), contextError: 'COMPACT_FAILED: 旧错误', contextNotice: '旧提示' }
+    const state = applyEvent(withError, {
+      kind: 'event',
+      type: 'context.compacting',
+      runId: 'run-1',
+      sessionId: 'sess-a',
+      reason: 'threshold',
+    })
+    expect(state.compacting).toBe(true)
+    expect(state.contextError).toBe('')
+    expect(state.contextNotice).toBe('')
+  })
+
+  it('labels an automatic compaction differently from the manual button', () => {
+    const automatic = applyEvent(
+      applyEvent(createSessionChat(), {
+        kind: 'event',
+        type: 'context.compacting',
+        runId: 'run-1',
+        sessionId: 'sess-a',
+        reason: 'threshold',
+      }),
+      compacted({ auto: true, reason: 'threshold', tokensBefore: 190_000, tokensAfter: 20_000, contextWindow: 200_000 }),
+    )
+    expect(automatic.compacting).toBe(false)
+    expect(automatic.contextNotice).toBe('已自动压缩上下文')
+    expect(automatic.context).toEqual({
+      tokens: 20_000,
+      contextWindow: 200_000,
+      percent: 10,
+    })
+  })
+
+  it('clears the lock on an aborted compaction without reporting an error', () => {
+    const state = applyEvent(
+      setCompacting(createSessionChat(), true),
+      compacted({ ok: false, aborted: true }),
+    )
+    expect(state.compacting).toBe(false)
+    expect(state.contextError).toBe('')
+    expect(state.contextNotice).toBe('')
+  })
+
+  it('keeps the percent unknown when Pi only knows the window after compaction', () => {
+    const state = applyEvent(
+      createSessionChat(),
+      compacted({ tokensAfter: undefined, contextWindow: 128_000 }),
+    )
+    expect(state.context).toEqual({ tokens: null, contextWindow: 128_000, percent: null })
+  })
+
+  it('reports a failed compaction without losing the previous snapshot', () => {    const before = setContext(createSessionChat(), { tokens: 1000, contextWindow: 128_000, percent: 0.78 })
+    const state = applyEvent(
+      setCompacting(before, true),
+      compacted({ ok: false, error: 'COMPACT_FAILED: 上下文压缩失败' }),
+    )
+    expect(state.compacting).toBe(false)
+    expect(state.contextError).toContain('COMPACT_FAILED')
+    expect(state.context).toEqual(before.context)
+    expect(state.contextNotice).toBe('')
+  })
+
+  it('clears the compaction note when the next turn starts', () => {
+    let state = applyEvent(createSessionChat(), compacted({ tokensAfter: 100, contextWindow: 1000 }))
+    expect(state.contextNotice).not.toBe('')
+    state = applyEvent(state, started('run-2'))
+    expect(state.contextNotice).toBe('')
+    expect(state.context).toEqual({ tokens: 100, contextWindow: 1000, percent: 10 })
+  })
+
+  it('seeds the ring from the last persisted turn when history loads', () => {
+    const context = { tokens: 2048, contextWindow: 128_000, percent: 1.6 }
+    const turns: TurnRecord[] = [
+      {
+        id: 't1',
+        input: 'hi',
+        text: 'hello',
+        status: 'done',
+        changes: [],
+        steps: [],
+        usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, total: 12, context },
+        startedAt: 1,
+        finishedAt: 2,
+      },
+    ]
+    const state = applyHistory(createSessionChat(), turns)
+    expect(state.context).toEqual(context)
+    // A live reading that already landed must win over the persisted snapshot.
+    const live = setContext(state, { tokens: 3000, contextWindow: 128_000, percent: 2.34 })
+    const replayed = applyHistory(live, turns)
+    expect(replayed.context).toEqual({ tokens: 3000, contextWindow: 128_000, percent: 2.34 })
+  })
+
+  it('ignores a context read without a payload instead of wiping the ring', () => {
+    const before = setContext(createSessionChat(), { tokens: 5, contextWindow: 10, percent: 50 })
+    expect(setContext(before, undefined)).toBe(before)
+  })
+})
+
+describe('turn timing', () => {
+  function assistantOf(state: SessionChatState) {
+    return state.messages.filter((message) => message.role === 'assistant')
+  }
+
+  it('carries the runtime start stamp onto the streaming message', () => {
+    const state = applyEvent(
+      applyEvent(createSessionChat(), started('run-1', 'sess-a', 1_700_000_000_000)),
+      delta('run-1', 'hi'),
+    )
+    expect(assistantOf(state)[0]?.startedAt).toBe(1_700_000_000_000)
+    expect(assistantOf(state)[0]?.durationMs).toBeUndefined()
+  })
+
+  it('records the measured duration when the turn finishes', () => {
+    const state = applyEvent(
+      applyEvent(
+        applyEvent(createSessionChat(), started('run-1', 'sess-a', 1_700_000_000_000)),
+        delta('run-1', 'hi'),
+      ),
+      finished('run-1', { text: 'hi', startedAt: 1_700_000_000_000, finishedAt: 1_700_000_012_400, durationMs: 12_400 }),
+    )
+    expect(assistantOf(state)[0]).toMatchObject({
+      startedAt: 1_700_000_000_000,
+      durationMs: 12_400,
+      status: 'done',
+    })
+  })
+
+  it('derives the duration from the stamps when only they are reported', () => {
+    const state = applyEvent(
+      applyEvent(createSessionChat(), started('run-1', 'sess-a', 1_000)),
+      finished('run-1', { text: 'hi', startedAt: 1_000, finishedAt: 4_500 }),
+    )
+    expect(assistantOf(state)[0]?.durationMs).toBe(3_500)
+  })
+
+  it('keeps a stopped turn’s elapsed time instead of hiding it', () => {
+    const state = applyEvent(
+      applyEvent(
+        applyEvent(createSessionChat(), started('run-1', 'sess-a', 1_000)),
+        delta('run-1', 'partial'),
+      ),
+      finished('run-1', { status: 'stopped', startedAt: 1_000, finishedAt: 8_000, durationMs: 7_000 }),
+    )
+    expect(assistantOf(state)[0]).toMatchObject({ status: 'stopped', durationMs: 7_000 })
+  })
+
+  it('restores duration from history, approximating legacy turns from the stamps', () => {
+    const pending = applyEvent(createSessionChat(), started('run-live', 'sess-a', 9_000))
+    const state = applyHistory(pending, [turn('t1'), { ...turn('t2'), durationMs: 4_200 }])
+    const [first, second] = assistantOf(state)
+    expect(first).toMatchObject({ turnId: 't1', durationMs: 1 })
+    expect(second).toMatchObject({ turnId: 't2', durationMs: 4_200 })
+  })
+})
+
+describe('turn reasoning and tool steps', () => {
+  function thinkingDelta(runId: string, text: string): RuntimeEvent {
+    return {
+      kind: 'event',
+      type: 'run.delta',
+      runId,
+      sessionId: 'sess-a',
+      seq: 0,
+      delta: { type: 'thinking', text },
+    }
+  }
+
+  function assistant(state: SessionChatState) {
+    return state.messages.filter((message) => message.role === 'assistant').at(-1)
+  }
+
+  it('accumulates reasoning on the same message that will hold the answer', () => {
+    const state = [thinkingDelta('run-1', '先看'), thinkingDelta('run-1', '目录'), delta('run-1', '答案')].reduce(
+      (acc, event) => applyEvent(acc, event),
+      applyEvent(createSessionChat(), started('run-1')),
+    )
+
+    expect(state.messages).toHaveLength(1)
+    expect(assistant(state)).toMatchObject({ text: '答案', thinking: '先看目录' })
+  })
+
+  it('reports the character count once the turn finishes', () => {
+    const state = applyEvent(
+      applyEvent(createSessionChat(), started('run-1')),
+      finished('run-1', { text: '答案', thinking: '一段思考' }),
+    )
+
+    expect(assistant(state)).toMatchObject({
+      thinking: '一段思考',
+      thinkingChars: 4,
+    })
+  })
+
+  it('keeps streamed reasoning when the runtime reports none', () => {
+    const streamed = applyEvent(
+      applyEvent(applyEvent(createSessionChat(), started('run-1')), thinkingDelta('run-1', '想到了')),
+      delta('run-1', '答案'),
+    )
+    const state = applyEvent(streamed, finished('run-1', { text: '答案' }))
+
+    expect(assistant(state)?.thinking).toBe('想到了')
+    expect(assistant(state)?.thinkingChars).toBe(3)
+  })
+
+  it('restores only the size from history, never the body', () => {
+    const state = applyHistory(createSessionChat(), [
+      { ...turn('t1'), thinkingChars: 120, thinkingTruncated: true },
+    ])
+
+    expect(assistant(state)).toMatchObject({ thinkingChars: 120, thinkingTruncated: true })
+    expect(assistant(state)?.thinking).toBeUndefined()
+  })
+
+  it('marks redacted reasoning so the UI can explain the empty block', () => {
+    const state = applyEvent(
+      applyEvent(createSessionChat(), started('run-1')),
+      finished('run-1', { text: '答案', thinkingRedacted: true }),
+    )
+
+    expect(assistant(state)?.thinkingRedacted).toBe(true)
+    expect(assistant(state)?.thinking).toBeUndefined()
+  })
+
+  it('attaches this turn’s tool steps to its own message', () => {
+    const steps = [toolStep('s1', 'ok'), toolStep('s2', 'error')]
+    const state = applyEvent(
+      applyEvent(createSessionChat(), started('run-1')),
+      finished('run-1', { text: '答案', steps }),
+    )
+
+    expect(assistant(state)?.steps).toEqual(steps)
+  })
+
+  it('restores per-message steps with history so old turns stay inspectable', () => {
+    const steps = [toolStep('s1', 'ok')]
+    const state = applyHistory(createSessionChat(), [{ ...turn('t1'), steps }])
+
+    expect(assistant(state)?.steps).toEqual(steps)
+  })
+it('replaces the pane wholesale after a rewind', () => {
+    const state = applyHistory(createSessionChat(), [turn('t1'), turn('t2'), turn('t3')])
+    expect(state.messages).toHaveLength(6)
+
+    // 回退到 t2 之前：t2 / t3 必须真的从界面上消失，不能像 applyHistory 那样合并。
+    const rewound = replaceWithHistory(state, [turn('t1')])
+
+    expect(rewound.messages.map((item) => item.turnId)).toEqual(['t1', 't1'])
+    expect(rewound.turnId).toBe('t1')
+    expect(rewound.loaded).toBe(true)
+    expect(rewound.error).toBe('')
+  })
+
+  it('drops every message when the rewind clears the branch', () => {
+    const state = applyHistory(createSessionChat(), [turn('t1'), turn('t2')])
+    const cleared = replaceWithHistory(state, [])
+
+    expect(cleared.messages).toHaveLength(0)
+    expect(cleared.turnId).toBeNull()
+    expect(cleared.toolSteps).toHaveLength(0)
+    expect(cleared.changes).toHaveLength(0)
   })
 })

@@ -1,28 +1,90 @@
-import { ipcMain } from 'electron'
-import { SESSION_IPC } from '@nioma/protocol'
-import type { RevertResult, SessionCreateInput, SessionInfo, TodoItem } from '@nioma/protocol'
+import { BrowserWindow, ipcMain } from 'electron'
+import {
+  describeError,
+  isSessionTaskStatus,
+  normalizeMcpSessionChoice,
+  pickChannelModel,
+  SESSION_IPC,
+  SESSION_PUSH,
+} from '@nioma/protocol'
+import type {
+  RevertResult,
+  SessionCreateInput,
+  SessionForkInput,
+  SessionInfo,
+  SessionRewindInput,
+  SessionRewindResult,
+  SessionTaskItem,
+  SessionTaskProgress,
+  SessionTaskStatus,
+  TodoItem,
+} from '@nioma/protocol'
 import type { SessionLog } from '../services/session-log'
-import type { SessionTodoStore } from '../services/session-todo-store'
+import type { ProjectTodoStore } from '../services/project-todo-store'
+import type { SessionTaskStore } from '../services/session-task-store'
 import { RevertService } from '../services/revert-service'
 import { projectGrants, type ProjectSessionStore } from '../services/project-session-store'
 import type { ChannelService } from '../services/channel-service'
 import type { InteractionBroker } from '../services/interaction-broker'
 import type { AttachmentService } from '../services/attachment-service'
+import type { McpStore } from '../services/mcp-store'
+import { forkSession, type ForkRuntime } from '../services/session-fork'
 
 function assertSessionId(sessionId: unknown): string {
   if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
   return sessionId
 }
 
+/** Fork requests arrive from the renderer, so every field is re-checked here. */
+function assertForkInput(input: unknown): SessionForkInput {
+  if (typeof input !== 'object' || input === null) throw new Error('分叉参数无效')
+  const raw = input as Partial<SessionForkInput>
+  const sessionId = assertSessionId(raw.sessionId)
+  if (raw.fromTurnId !== undefined && typeof raw.fromTurnId !== 'string') {
+    throw new Error('轮次 ID 无效')
+  }
+  return {
+    sessionId,
+    ...(typeof raw.fromTurnId === 'string' && raw.fromTurnId ? { fromTurnId: raw.fromTurnId } : {}),
+  }
+}
+
+/** 回退参数：会话 id + 要退回的轮次 id。 */
+function assertRewindInput(input: unknown): SessionRewindInput {
+  if (typeof input !== 'object' || input === null) throw new Error('回退参数无效')
+  const raw = input as { sessionId?: unknown; turnId?: unknown }
+  const sessionId = assertSessionId(raw.sessionId)
+  if (typeof raw.turnId !== 'string' || !raw.turnId) throw new Error('轮次 ID 无效')
+  return { sessionId, turnId: raw.turnId }
+}
+
+/** 进度是会话自己的状态，任何窗口都在看同一份，所以直接广播聚合值。 */
+function pushTaskProgress(progress: SessionTaskProgress): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send(SESSION_PUSH.TASK_PROGRESS, progress)
+  }
+}
+
 export function registerSessionIpc(
   sessionLog: SessionLog,
   store: ProjectSessionStore,
   channelService: ChannelService,
-  todos?: SessionTodoStore,
+  todos?: ProjectTodoStore,
   interactions?: InteractionBroker,
   attachments?: AttachmentService,
+  mcpStore?: McpStore,
+  tasks?: SessionTaskStore,
+  runtime?: ForkRuntime,
+  /** 会话是否有 run 在跑；有则拒绝绕过界面改步骤，不只靠前端禁用。 */
+  isRunning?: (sessionId: string) => boolean,
 ): void {
+  /** Server names a session choice may point at, for pruning removed servers. */
+  const knownMcpServers = (): string[] => mcpStore?.list().map((server) => server.name) ?? []
   const revertService = new RevertService(sessionLog)
+
+  // Todos belong to the bound project, so the session only decides the bucket.
+  const todoScope = (sessionId: string): string | undefined =>
+    store.getSession(sessionId)?.projectId || undefined
 
   // Legacy single-session layout: materialize the 'default' session ONCE so
   // existing sessions/default/events.jsonl history stays reachable. The
@@ -35,7 +97,7 @@ export function registerSessionIpc(
       projectId: store.listProjects()[0]?.id ?? '',
       title: '默认会话',
       channelId: firstChannel?.id ?? '',
-      modelId: firstChannel?.modelId ?? '',
+      modelId: pickChannelModel(firstChannel?.models ?? []),
     })
   }
   // Stores upgraded from before the latch existed (sessions already present)
@@ -52,26 +114,74 @@ export function registerSessionIpc(
     if (mode === 'agent' && !projectId) {
       throw new Error('Agent 会话必须绑定项目：先在左侧「项目」区点 + 导入目录')
     }
-    const firstChannel = channelService.list()[0]
+    const channels = channelService.list()
+    const requested = input?.channelId
+      ? channels.find((item) => item.id === input.channelId)
+      : undefined
+    const channel = requested ?? channels[0]
     return store.createSession({
       projectId,
       mode,
       title: '新会话',
-      channelId: firstChannel?.id ?? '',
-      modelId: firstChannel?.modelId ?? '',
+      channelId: channel?.id ?? '',
+      modelId: pickChannelModel(channel?.models ?? [], input?.modelId),
+      // Chat sessions never register tools, so a chat record always starts off.
+      ...(mode === 'chat'
+        ? { mcp: { mode: 'off' as const } }
+        : { mcp: normalizeMcpSessionChoice(input?.mcp, knownMcpServers()) }),
     })
   })
 
   ipcMain.handle(
     SESSION_IPC.SET_CHANNEL,
-    (_event, sessionId: unknown, channelId: unknown): SessionInfo => {
+    (_event, sessionId: unknown, channelId: unknown, modelId?: unknown): SessionInfo => {
       const id = assertSessionId(sessionId)
       if (typeof channelId !== 'string' || !channelId) throw new Error('模型渠道 ID 无效')
       const channel = channelService.list().find((item) => item.id === channelId)
       if (!channel) throw new Error('模型渠道不存在，请刷新后重试')
+      if (channel.models.length === 0) throw new Error('该渠道还没有添加模型，请先在设置里补充')
+      // A model that is no longer part of the channel falls back to its first
+      // one instead of leaving the session pointing at something unrunnable.
+      const nextModel = pickChannelModel(channel.models, typeof modelId === 'string' ? modelId : undefined)
       // The runtime snapshots its channel when a run starts. Persisting the
       // selection here therefore changes the next run, never the active one.
-      return store.updateSession(id, { channelId: channel.id, modelId: channel.modelId })
+      return store.updateSession(id, { channelId: channel.id, modelId: nextModel })
+    },
+  )
+
+  ipcMain.handle(
+    SESSION_IPC.SET_MCP,
+    (_event, sessionId: unknown, choice: unknown): SessionInfo => {
+      const id = assertSessionId(sessionId)
+      const session = store.getSession(id)
+      if (!session) throw new Error('会话不存在，请刷新会话列表')
+      if (session.mode === 'chat') throw new Error('纯对话模式不使用 MCP 工具')
+      // The runtime snapshots this when a run starts, so the change applies to
+      // the next turn, exactly like switching the model.
+      return store.updateSession(id, {
+        mcp: normalizeMcpSessionChoice(choice, knownMcpServers()),
+      })
+    },
+  )
+
+  ipcMain.handle(
+    SESSION_IPC.SET_ARCHIVED,
+    (_event, sessionId: unknown, archived: unknown): SessionInfo => {
+      const id = assertSessionId(sessionId)
+      if (typeof archived !== 'boolean') throw new Error('归档状态无效')
+      // Reversible and cheap: no confirmation, and the row only moves between
+      // the recent list and the archive group. 星标是纯标记，归档不动它。
+      return store.setSessionArchived(id, archived)
+    },
+  )
+
+  ipcMain.handle(
+    SESSION_IPC.SET_STARRED,
+    (_event, sessionId: unknown, starred: unknown): SessionInfo => {
+      const id = assertSessionId(sessionId)
+      if (typeof starred !== 'boolean') throw new Error('星标状态无效')
+      // 纯标记：不影响顺序，也不影响归档。
+      return store.setSessionStarred(id, starred)
     },
   )
 
@@ -79,8 +189,8 @@ export function registerSessionIpc(
     if (typeof id !== 'string' || !id) throw new Error('会话 ID 无效')
     // Index only; the event log on disk is preserved. The legacy migration
     // is latched, so deleting 'default' is final — it never resurrects.
+    // Project todos deliberately outlive the session that created them.
     store.removeSession(id)
-    todos?.removeSession(id)
     // Session-scoped "allow this command" grants die with the session.
     interactions?.clearSession(id)
   })
@@ -88,6 +198,50 @@ export function registerSessionIpc(
   ipcMain.handle(SESSION_IPC.HISTORY, (_event, sessionId: unknown) => {
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
     return sessionLog.readTurns(sessionId)
+  })
+
+  // Copy a conversation up to a turn into a new session. The source is left
+  // untouched; every step lives in the fork service so a failure can undo the
+  // half-written directory before the record ever appears in the list.
+  ipcMain.handle(
+    SESSION_IPC.FORK,
+    async (_event, input: unknown): Promise<SessionInfo> => {
+      const request = assertForkInput(input)
+      if (!runtime) throw new Error('会话分叉未启用')
+      return forkSession({ store, sessionLog, runtime }, request)
+    },
+  )
+
+  // 会话内回退：把当前分支的端点移回某一轮之前。只追加一条分支记录，Pi 侧的
+  // 定位留到下一次发送（runtime 在 append 之前把 leaf 移过去），所以这里不需要
+  // 改动 transcript 文件。
+  ipcMain.handle(
+    SESSION_IPC.REWIND,
+    (_event, input: unknown): SessionRewindResult => {
+      const request = assertRewindInput(input)
+      if (!runtime) throw new Error('会话回退未启用')
+      if (!store.getSession(request.sessionId)) throw new Error('会话不存在，请刷新会话列表')
+      if (isRunning?.(request.sessionId)) {
+        throw new Error(describeError('REWIND_SESSION_RUNNING'))
+      }
+
+      const view = sessionLog.readSession(request.sessionId)
+      const index = view.turns.findIndex((turn) => turn.id === request.turnId)
+      if (index < 0) throw new Error(describeError('REWIND_TARGET_MISSING'))
+
+      const droppedFromTurnId = view.turns[view.turns.length - 1]?.id ?? null
+      const fromTurnId = index > 0 ? (view.turns[index - 1]?.id ?? null) : null
+      sessionLog.appendBranch(request.sessionId, fromTurnId, droppedFromTurnId)
+
+      const next = sessionLog.readSession(request.sessionId)
+      return { turns: next.turns, dropped: view.turns.length - next.turns.length }
+    },
+  )
+
+  // Reasoning bodies are bulky: fetched per turn, only when a block is opened.
+  ipcMain.handle(SESSION_IPC.THINKING, (_event, sessionId: unknown, turnId: unknown) => {
+    if (typeof turnId !== 'string' || !turnId) throw new Error('轮次 ID 无效')
+    return sessionLog.readThinking(assertSessionId(sessionId), turnId)
   })
 
   ipcMain.handle(
@@ -111,28 +265,100 @@ export function registerSessionIpc(
         })
       }
 
-      return revertService.revert(sessionId, turnId, path, grants)
+      const reverted = revertService.revert(sessionId, turnId, path, grants)
+      // 撤销该轮时，它标记完成的步骤要退回未开始；否则进度会永久偏大，
+      // 而用户看到的文件已经回到改之前。
+      if (tasks && tasks.rollbackTurn(sessionId, turnId) > 0) {
+        pushTaskProgress(tasks.progress(sessionId))
+      }
+      return reverted
     },
   )
 
   if (todos) {
     ipcMain.handle(SESSION_IPC.TODO_LIST, (_event, sessionId: unknown): TodoItem[] => {
-      return todos.list(assertSessionId(sessionId))
+      const id = assertSessionId(sessionId)
+      const scope = todoScope(id)
+      // Sessions from before the project-scoped store still have their list
+      // in sessions/<id>/todo.json; drain it on first read.
+      todos.migrateSession(id, scope)
+      return todos.list(scope)
     })
 
     ipcMain.handle(SESSION_IPC.TODO_ADD, (_event, sessionId: unknown, text: unknown): TodoItem => {
       if (typeof text !== 'string' || !text.trim()) throw new Error('待办内容不能为空')
-      return todos.add(assertSessionId(sessionId), text)
+      const id = assertSessionId(sessionId)
+      return todos.add(todoScope(id), text)
     })
 
     ipcMain.handle(SESSION_IPC.TODO_TOGGLE, (_event, sessionId: unknown, id: unknown): TodoItem => {
       if (typeof id !== 'string' || !id) throw new Error('待办 ID 无效')
-      return todos.toggle(assertSessionId(sessionId), id)
+      return todos.toggle(todoScope(assertSessionId(sessionId)), id)
     })
 
     ipcMain.handle(SESSION_IPC.TODO_REMOVE, (_event, sessionId: unknown, id: unknown): void => {
       if (typeof id !== 'string' || !id) throw new Error('待办 ID 无效')
-      todos.remove(assertSessionId(sessionId), id)
+      todos.remove(todoScope(assertSessionId(sessionId)), id)
+    })
+  }
+
+  if (tasks) {
+    // 用户改步骤只在空闲时成立：正在跑的 turn 已经按旧计划在动作，这时改结构
+    // 会直接和它抢状态（模型手里的步骤 id 会失效）。Agent 自己的工具路径不走这里。
+    const assertIdle = (sessionId: string): void => {
+      if (isRunning?.(sessionId)) throw new Error('这一轮还在运行，等它结束再改步骤')
+    }
+
+    ipcMain.handle(SESSION_IPC.TASK_LIST, (_event, sessionId: unknown): SessionTaskItem[] =>
+      tasks.list(assertSessionId(sessionId)),
+    )
+
+    ipcMain.handle(
+      SESSION_IPC.TASK_PLAN,
+      (_event, sessionId: unknown, steps: unknown): SessionTaskItem[] => {
+        const id = assertSessionId(sessionId)
+        assertIdle(id)
+        if (!Array.isArray(steps) || !steps.every((step) => typeof step === 'string')) {
+          throw new Error('步骤列表无效')
+        }
+        const items = tasks.plan(id, steps as string[])
+        pushTaskProgress(tasks.progress(id))
+        return items
+      },
+    )
+
+    ipcMain.handle(
+      SESSION_IPC.TASK_SET_STATUS,
+      (
+        _event,
+        sessionId: unknown,
+        taskId: unknown,
+        status: unknown,
+        blockReason?: unknown,
+      ): SessionTaskItem => {
+        const id = assertSessionId(sessionId)
+        assertIdle(id)
+        if (typeof taskId !== 'string' || !taskId) throw new Error('任务 ID 无效')
+        if (!isSessionTaskStatus(status)) throw new Error('任务状态无效')
+        const item = tasks.setStatus(id, taskId, status, {
+          ...(typeof blockReason === 'string' && blockReason.trim()
+            ? { blockReason: blockReason.trim() }
+            : {}),
+          // 这条通道是用户在 chip 上手改的，必须留痕：下一轮注入要告诉模型
+          // 「这是用户定的」，否则它会默默改回去。
+          editedBy: 'user',
+        })
+        pushTaskProgress(tasks.progress(id))
+        return item
+      },
+    )
+
+    ipcMain.handle(SESSION_IPC.TASK_CLEAR, (_event, sessionId: unknown): number => {
+      const id = assertSessionId(sessionId)
+      assertIdle(id)
+      const removed = tasks.clear(id)
+      pushTaskProgress(tasks.progress(id))
+      return removed
     })
   }
 }
