@@ -65,7 +65,7 @@ import { Checkbox, Input, Menu, Modal, Select, Textarea, confirm, notify } from 
 /* Tab: files（目录树 + 常驻上下文；预览在顶栏的独立标签里打开）        */
 /* ------------------------------------------------------------------ */
 
-function FilesTab(): React.JSX.Element {
+export function FilesTab(): React.JSX.Element {
   const [projects, setProjects] = useAtom(projectsAtom)
   const activeId = useAtomValue(activeProjectIdAtom)
   const project = projects.find((item) => item.id === activeId) ?? null
@@ -716,7 +716,7 @@ function FilesTab(): React.JSX.Element {
 /* Tab: conversation uploads + generated files                         */
 /* ------------------------------------------------------------------ */
 
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
@@ -727,7 +727,7 @@ function formatBytes(bytes: number): string {
  * 直接交给 FileIcon 会落成通用文件图标。这里只给图标补一个扩展名提示，
  * 展示用的名字仍然是 attachment.name。
  */
-function attachmentIconName(attachment: AttachmentInfo): string {
+export function attachmentIconName(attachment: AttachmentInfo): string {
   if (attachment.kind !== 'image') return attachment.name
   if (/\.[A-Za-z0-9]{1,5}$/.test(attachment.name)) return attachment.name
   const extension = attachment.mimeType.split('/')[1]?.replace('jpeg', 'jpg')
@@ -750,7 +750,7 @@ function ReferenceAccess({ reference }: { reference: SessionReference }): React.
   )
 }
 
-function ConversationFiles(): React.JSX.Element {
+export function ConversationFiles(): React.JSX.Element {
   const activeSessionId = useAtomValue(activeSessionIdAtom)
   const createSession = useSetAtom(createSessionAtom)
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([])
