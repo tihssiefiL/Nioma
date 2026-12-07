@@ -78,6 +78,7 @@ import { Markdown } from './Markdown'
 import { MessageAttachments, TurnDeliverables, TurnInteractions, statusLabel } from './TurnMeta'
 import { ChangeItems, TurnChanges } from './ChangeItems'
 import { ThinkingBlock, ToolStepsBlock, TurnClock } from './ToolActivity'
+import { ComposerToolbar } from './ComposerToolbar'
 import {
   AlertIcon,
   AttachIcon,
@@ -1421,86 +1422,34 @@ export function ChatView(): React.JSX.Element {
             />
           </div>
 
-          <div className="composer-toolbar">
-            <Tooltip label="添加附件 · 也可拖拽文件到输入框或直接粘贴">
-              <button
-                type="button"
-                className="tool-icon"
-                disabled={status === 'streaming' || attachmentBusy || compacting}
-                onClick={() => void pickAttachments()}
-                aria-label="添加附件"
-              >
-                <AttachIcon />
-              </button>
-            </Tooltip>
-            {compacting ? (
-              <span className="composer-status" aria-live="polite">
-                <span className="composer-status-dot" aria-hidden="true" />
-                压缩中
-              </span>
-            ) : status === 'streaming' || status === 'running' ? (
-              <span className="composer-status" aria-live="polite">
-                <span className="composer-status-dot" aria-hidden="true" />
-                执行中
-                {toolSteps.length > 0 ? ` · 工具 ${toolSteps.length} 步` : ''}
-              </span>
-            ) : (
-              <span className="composer-hint">Enter 发送 · Shift+Enter 换行</span>
-            )}
-            {/* Right-hand cluster: usage ring, model, then the send/stop action,
-                so the ring never pushes the primary button away from the edge. */}
-            <div className="composer-meta">
-              <ContextMeter
-                sessionId={activeSessionId}
-                context={chat?.context}
-                usage={latestUsage}
-                compacting={chat?.compacting ?? false}
-                notice={chat?.contextNotice ?? ''}
-                error={chat?.contextError ?? ''}
-                disabled={status === 'streaming' || status === 'running'}
-                canCompact={Boolean(activeSessionId) && messages.length > 0}
-              />
-              <McpSelector
-                servers={mcpServers}
-                choice={mcpChoice}
-                disabled={mode === 'chat'}
-                busy={mcpSaving}
-                onSelect={(next) => void changeMcp(next)}
-              />
-              <ModelSelector
-                channels={channels}
-                selectedChannelId={selectedChannel?.id ?? null}
-                selectedModelId={selectedModelId || null}
-                disabled={channelSaving}
-                onSelect={(channelId, modelId) => void changeChannel(channelId, modelId)}
-              />
-              {status === 'streaming' || status === 'running' ? (
-                <Tooltip label="停止当前运行 · Esc">
-                  <button
-                    type="button"
-                    className="composer-stop"
-                    onClick={() => void stop()}
-                    aria-label="停止"
-                  >
-                    <StopIcon />
-                    <span className="composer-stop-time">{formatRunDuration(elapsedSeconds)}</span>
-                  </button>
-                </Tooltip>
-              ) : (
-                <Tooltip label={selectedChannel ? '发送 · Enter' : '先配置模型渠道'}>
-                  <button
-                    type="button"
-                    className="composer-send"
-                    onClick={() => void send()}
-                    disabled={!input.trim() || !selectedChannel || attachmentBusy || compacting}
-                    aria-label="发送"
-                  >
-                    <SendIcon />
-                  </button>
-                </Tooltip>
-              )}
-            </div>
-          </div>
+          <ComposerToolbar
+            status={status}
+            compacting={compacting}
+            attachmentBusy={attachmentBusy}
+            toolSteps={toolSteps}
+            elapsedSeconds={elapsedSeconds}
+            canSend={input.trim().length > 0}
+            modelReady={Boolean(selectedChannel)}
+            mcpDisabled={mode === 'chat'}
+            mcpBusy={mcpSaving}
+            channels={channels}
+            selectedChannelId={selectedChannel?.id ?? null}
+            selectedModelId={selectedModelId || null}
+            channelSaving={channelSaving}
+            mcpServers={mcpServers}
+            mcpChoice={mcpChoice}
+            sessionId={activeSessionId}
+            context={chat?.context}
+            usage={latestUsage}
+            contextNotice={chat?.contextNotice ?? ''}
+            contextError={chat?.contextError ?? ''}
+            canCompact={Boolean(activeSessionId) && messages.length > 0}
+            onPickAttachments={() => void pickAttachments()}
+            onSend={() => void send()}
+            onStop={() => void stop()}
+            onSelectMcp={(next) => void changeMcp(next)}
+            onSelectModel={(channelId, modelId) => void changeChannel(channelId, modelId)}
+          />
 
           {dragging ? <p className="composer-drop-hint">松开即可把文件加入本轮附件</p> : null}
         </div>
