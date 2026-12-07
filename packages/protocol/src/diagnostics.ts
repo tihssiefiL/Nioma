@@ -40,6 +40,15 @@ export interface DiagnosticsReport {
     enabledSchedules: number
   }
   runtime: string
+  /**
+   * 运行时进程内的资源。取不到时整块省略（例如运行时未启动），
+   * 而不是写 0 —— “不知道”和“没有”是两件事。
+   */
+  resources?: {
+    backgroundJobsRunning: number
+    backgroundJobsTotal: number
+    shells: number
+  }
   errorCodes: DiagnosticsErrorCode[]
   recentFailures: DiagnosticsFailure[]
 }

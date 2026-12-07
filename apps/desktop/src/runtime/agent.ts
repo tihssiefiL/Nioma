@@ -1317,6 +1317,18 @@ function handleRequest(request: RuntimeRequest): void {
       )
       break
 
+    case 'getResources': {
+      // 只报数字，不报命令与输出：诊断摘要不该携带用户内容。
+      const jobs = backgroundJobs.stats()
+      respond(
+        createRuntimeResponse(request.id, true, {
+          backgroundJobs: jobs,
+          shells: shells.size,
+        }),
+      )
+      return
+    }
+
     case 'getContext':
       void readContext(request.payload).then(
         (result) => respond(createRuntimeResponse(request.id, true, result)),

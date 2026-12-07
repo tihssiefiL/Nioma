@@ -114,6 +114,15 @@ export function DiagnosticsPanel(): React.JSX.Element {
                 {report.counts.sessions}（运行中 {report.counts.runningSessions}）
               </dd>
             </div>
+            {report.resources ? (
+              <div>
+                <dt>后台作业 / shell</dt>
+                <dd>
+                  运行中 {report.resources.backgroundJobsRunning} / 共{' '}
+                  {report.resources.backgroundJobsTotal} · {report.resources.shells}
+                </dd>
+              </div>
+            ) : null}
             <div>
               <dt>渠道 / 定时任务</dt>
               <dd>

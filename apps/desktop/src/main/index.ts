@@ -654,6 +654,7 @@ app.whenReady().then(() => {
   // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。
   registerDiagnosticsIpc(async () => {
     const state = await runtime.getState().catch(() => ({ status: 'unknown' }))
+    const resources = await runtime.getResources().catch(() => undefined)
     return collectDiagnostics({
       appVersion: app.getVersion(),
       platform: process.platform,
@@ -662,6 +663,15 @@ app.whenReady().then(() => {
       node: process.versions.node,
       startedAt: Date.now() - Math.round(process.uptime() * 1000),
       runtime: state.status,
+      ...(resources
+        ? {
+            resources: {
+              backgroundJobsRunning: resources.backgroundJobs.running,
+              backgroundJobsTotal: resources.backgroundJobs.total,
+              shells: resources.shells,
+            },
+          }
+        : {}),
       channels: channelService.list().length,
       schedules: {
         total: scheduleStore.list().length,

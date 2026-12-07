@@ -15,6 +15,8 @@ export interface DiagnosticsDeps {
   node: string
   startedAt: number
   runtime: string
+  /** 运行时进程内的资源；运行时不可用时省略。 */
+  resources?: { backgroundJobsRunning: number; backgroundJobsTotal: number; shells: number }
   channels: number
   schedules: { total: number; enabled: number }
   sections: {
@@ -98,6 +100,7 @@ export function collectDiagnostics(deps: DiagnosticsDeps): DiagnosticsReport {
       enabledSchedules: deps.schedules.enabled,
     },
     runtime: deps.runtime,
+    ...(deps.resources ? { resources: deps.resources } : {}),
     errorCodes: [...codes.entries()]
       .map(([code, value]) => ({ code, count: value.count, lastAt: value.lastAt }))
       .sort((a, b) => b.count - a.count || b.lastAt - a.lastAt),
@@ -125,6 +128,11 @@ export function formatDiagnostics(report: DiagnosticsReport): string {
     `- 会话：${counts.sessions}（Agent ${counts.agentSessions} / Chat ${counts.chatSessions}，运行中 ${counts.runningSessions}）`,
     `- 模型渠道：${counts.channels}`,
     `- 定时任务：${counts.schedules}（启用 ${counts.enabledSchedules}）`,
+    ...(report.resources
+      ? [
+          `- 后台作业：运行中 ${report.resources.backgroundJobsRunning} / 共 ${report.resources.backgroundJobsTotal}；持久 shell：${report.resources.shells}`,
+        ]
+      : []),
     '',
     '## 错误码',
     '',

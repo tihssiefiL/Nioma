@@ -152,6 +152,19 @@ describe('BackgroundJobs', () => {
     expect(jobs.list('s1').every((job) => job.status === 'cancelled')).toBe(true)
   })
 
+  it('reports aggregate counts for diagnostics', () => {
+    const { jobs } = setup()
+    const finished = deferredRun()
+    jobs.start({ id: 'j1', sessionId: 's1', command: 'a', run: finished.run })
+    jobs.start({ id: 'j2', sessionId: 's1', command: 'b', run: deferredRun().run })
+
+    finished.done()
+
+    return Promise.resolve().then(() => {
+      expect(jobs.stats()).toEqual({ total: 2, running: 1 })
+    })
+  })
+
   it('rejects an unknown job id', () => {
     const { jobs } = setup()
     expect(jobs.get('missing')).toBeUndefined()

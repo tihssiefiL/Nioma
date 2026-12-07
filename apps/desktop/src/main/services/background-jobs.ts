@@ -150,6 +150,15 @@ export class BackgroundJobs {
     return entry ? { ...entry.snapshot } : undefined
   }
 
+  /** 进程内作业的聚合计数，供诊断使用。 */
+  stats(): { total: number; running: number } {
+    let running = 0
+    for (const entry of this.jobs.values()) {
+      if (entry.snapshot.status === 'running') running += 1
+    }
+    return { total: this.jobs.size, running }
+  }
+
   /** All jobs of a session, newest first (the sidebar has no job list yet). */
   list(sessionId: string): JobSnapshot[] {
     return [...this.jobs.values()]

@@ -136,6 +136,14 @@ export class AgentRuntimeClient {
     return (await this.request('compactContext', input)) as { accepted: boolean }
   }
 
+  /** 运行时进程内的资源计数；诊断用，不含命令或输出内容。 */
+  async getResources(): Promise<{ backgroundJobs: { total: number; running: number }; shells: number }> {
+    return (await this.request('getResources', {} as never)) as {
+      backgroundJobs: { total: number; running: number }
+      shells: number
+    }
+  }
+
   async getState(): Promise<{ status: string; pid: number }> {
     if (!this.child) await this.start()
     return (await this.request('getState', {})) as { status: string; pid: number }

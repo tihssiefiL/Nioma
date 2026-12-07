@@ -124,3 +124,38 @@ describe('diagnostics', () => {
     expect(text).toContain('没有提示词、文件内容、命令参数或密钥')
   })
 })
+
+describe('diagnostics resources', () => {
+  it('includes runtime counters when available and omits them when not', () => {
+    const h = harness()
+    const base = {
+      appVersion: '0.1.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      electron: '45.0.0',
+      node: '24.23.0',
+      startedAt: 0,
+      runtime: 'idle',
+      channels: 1,
+      schedules: { total: 0, enabled: 0 },
+      sections: { store: h.store, log: h.log },
+      now: () => 60_000,
+    }
+
+    const withResources = collectDiagnostics({
+      ...base,
+      resources: { backgroundJobsRunning: 1, backgroundJobsTotal: 2, shells: 1 },
+    })
+    expect(withResources.resources).toEqual({
+      backgroundJobsRunning: 1,
+      backgroundJobsTotal: 2,
+      shells: 1,
+    })
+    expect(formatDiagnostics(withResources)).toContain('后台作业：运行中 1 / 共 2；持久 shell：1')
+
+    const without = collectDiagnostics(base)
+    expect(without.resources).toBeUndefined()
+    // “不知道”不能写成 0。
+    expect(formatDiagnostics(without)).not.toContain('后台作业：')
+  })
+})
