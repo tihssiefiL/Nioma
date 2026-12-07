@@ -42,7 +42,7 @@ import { getConfigDir, getPiAgentDir } from '../main/config-paths'
 import { buildMcpRuntimePlan, type McpRuntimePlan } from '../main/services/mcp-plan'
 import { compactToolInput, extractText, summarizeToolResult } from '../main/services/tool-events'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
-import { createToolGuard, timeoutForTool, withPlanGate, withSpill, withTimeout } from '../main/services/tool-governance'
+import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
 import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
@@ -544,11 +544,6 @@ async function runAgent(
     const deliverables: TurnDeliverable[] = []
     // 只有宿主要求方案时才拦：用户选了“本会话不用再问”后，宿主以
     // planApproval=false 起跑，这里就不加包装，避免永远拦住写入。
-    const planGate =
-      options.planApproval === true
-        ? (tool: ToolDefinition) => withPlanGate(tool, { approvedPlan: () => approvedPlanId })
-        : (tool: ToolDefinition) => tool
-
     const rawTools = [
       createGrantedReadTool(readGrants, pi),
       createGrantedGrepTool(readGrants, pi),
@@ -855,9 +850,12 @@ async function runAgent(
       customTools:
         options.mode === 'chat'
           ? []
-          : rawTools.map((tool) =>
-              guard(planGate(withTimeout(withSpill(tool, spillRoot), timeoutForTool(tool.name)))),
-            ),
+          : applyToolPipeline(rawTools, {
+              spillRoot,
+              planApproval: options.planApproval === true,
+              approvedPlan: () => approvedPlanId,
+              guard,
+            }),
     })
 
     session = created.session

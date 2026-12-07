@@ -14,6 +14,7 @@ import {
   createToolGuard,
   spillPreview,
   PLAN_GATED_TOOLS,
+  applyToolPipeline,
   timeoutForTool,
   withPlanGate,
   withSpill,
@@ -413,5 +414,75 @@ describe('withPlanGate', () => {
     )
     expect(result.isError).toBeUndefined()
     expect(extractText(result.content)).toBe('ran read')
+  })
+})
+
+describe('applyToolPipeline', () => {
+  function tool(name: string, run = async (): Promise<string> => 'ok'): ToolDefinition {
+    return {
+      name,
+      label: name,
+      description: '',
+      parameters: Type.Object({}),
+      async execute() {
+        return { content: [{ type: 'text' as const, text: await run() }], details: {} }
+      },
+    } as unknown as ToolDefinition
+  }
+
+  function call(target: ToolDefinition) {
+    return target.execute('call-1', {}, undefined as never, undefined as never, undefined as never)
+  }
+
+  it('gates write behind an approved plan and leaves read alone', async () => {
+    let plan: string | undefined
+    const [write, read] = applyToolPipeline([tool('write'), tool('read')], {
+      spillRoot: '/tmp/nioma-pipeline',
+      planApproval: true,
+      approvedPlan: () => plan,
+      guard: (item) => item,
+    })
+
+    const blocked = await call(write!)
+    expect(blocked.isError).toBe(true)
+    expect(extractText(blocked.content)).toContain('PLAN_REQUIRED')
+
+    expect(extractText((await call(read!)).content)).toBe('ok')
+
+    plan = 'plan-1'
+    expect(extractText((await call(write!)).content)).toBe('ok')
+  })
+
+  it('does not gate anything when the session does not require a plan', async () => {
+    const [write] = applyToolPipeline([tool('write')], {
+      spillRoot: '/tmp/nioma-pipeline',
+      planApproval: false,
+      approvedPlan: () => undefined,
+      guard: (item) => item,
+    })
+
+    expect(extractText((await call(write!)).content)).toBe('ok')
+  })
+
+  it('keeps the guard outermost so it still sees gated results', async () => {
+    const seen: string[] = []
+    const [write] = applyToolPipeline([tool('write')], {
+      spillRoot: '/tmp/nioma-pipeline',
+      planApproval: true,
+      approvedPlan: () => undefined,
+      guard: (item) => ({
+        ...item,
+        execute: async (...args: Parameters<ToolDefinition['execute']>) => {
+          const result = await item.execute(...args)
+          seen.push(extractText(result.content))
+          return result
+        },
+      }),
+    })
+
+    await call(write!)
+    // 门禁返回的错误也要经过 guard，否则“模型连续被拦”不会被识别为空转。
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toContain('PLAN_REQUIRED')
   })
 })

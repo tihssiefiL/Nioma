@@ -292,3 +292,44 @@ export function withPlanGate(tool: ToolDefinition, options: PlanGateOptions): To
   }
   return { ...tool, execute }
 }
+
+export interface ToolPipelineOptions {
+  /** 超长输出落盘目录（每个 run 一个）。 */
+  spillRoot: string
+  /** 本轮是否要求先交方案；false 时不加写入门禁。 */
+  planApproval: boolean
+  /** 本轮已批准的计划 id；门禁据此放行。 */
+  approvedPlan: () => string | undefined
+  /** 重复调用守卫。必须复用同一个实例：它按调用序列计数。 */
+  guard: (tool: ToolDefinition) => ToolDefinition
+}
+
+/**
+ * 一条工具调用的完整包装链，顺序固定：
+ *
+ * ```text
+ * guard( planGate( timeout( spill( tool ) ) ) )
+ * ```
+ *
+ * 顺序是有原因的：
+ * - `planGate` 在最外层（guard 内）：方案没批时直接返回可读错误，不必先付
+ *   超时与 spill 的开销；
+ * - `guard` 最外层：它要看见真实结果，包括门禁返回的错误，才能判断“模型在空转”；
+ * - `timeout` 包住 `spill`：落盘是工具执行的一部分，不该逃出预算。
+ *
+ * 抽成纯函数是为了可测：这里一旦顺序错了，症状是“超时不再生效”或“spill 悄悄
+ * 消失”，都不容易被普通冒烟测试发现。
+ */
+export function applyToolPipeline(
+  tools: ToolDefinition[],
+  options: ToolPipelineOptions,
+): ToolDefinition[] {
+  return tools.map((tool) => {
+    const timed = withTimeout(withSpill(tool, options.spillRoot), timeoutForTool(tool.name))
+    const gated =
+      options.planApproval === true
+        ? withPlanGate(timed, { approvedPlan: options.approvedPlan })
+        : timed
+    return options.guard(gated)
+  })
+}
