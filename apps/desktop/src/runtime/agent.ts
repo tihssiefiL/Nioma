@@ -43,6 +43,7 @@ import { buildMcpRuntimePlan, type McpRuntimePlan } from '../main/services/mcp-p
 import { compactToolInput, extractText, summarizeToolResult } from '../main/services/tool-events'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
+import { assertToolCoverage, buildToolAllowlist } from '../main/services/tool-catalog'
 import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
@@ -798,55 +799,26 @@ async function runAgent(
       resourceLoader,
       settingsManager,
       cwd,
-      // Explicit allowlist: only the granted custom tools below may run.
-      // Without this, Pi enables its own built-in read/bash/edit/write,
-      // which would bypass WorkspaceGrant checks. Chat mode gets none.
+      // 显式白名单：只有下面注册的自定义工具可以运行。没有这一条，Pi 会启用
+      // 它自己的 read/bash/edit/write，绕过 WorkspaceGrant 检查。纯对话模式为空。
+      //
+      // 白名单由 rawTools 派生，不再手写第二份清单：漏项的症状是「模型完全
+      // 看不到某个工具」且没有任何报错，靠人记很容易出错。
       tools:
         options.mode === 'chat'
           ? []
-          : [
-              'read',
-              'grep',
-              'find',
-              'write',
-              'edit',
-              'bash',
-              'ask_user',
-              'skill',
-              'web_fetch',
-              'web_search',
-              'memory_list',
-              'memory_add',
-              'memory_update',
-              'memory_delete',
-              'todo_list',
-              'todo_add',
-              'todo_toggle',
-              'todo_delete',
-              // 会话步骤计划：customTools 里注册了，但还得出现在这份白名单里，
-              // 否则 Pi 会把它们过滤掉（模型只能看到列表里有的工具）。
-              'task_plan',
-              'task_set_status',
-              'task_list',
-              'task_clear',
-              // 子会话派发。同样必须出现在白名单里，否则 Pi 会把它们过滤掉。
-              'delegate_agent',
-              'delegate_agents',
-              // 方案审批：门禁依赖它被模型看到，不能只在 customTools 里注册。
-              'propose_plan',
-              'present',
-              // 后台作业：启动 / 读输出 / 停止。
-              'bash_background',
-              'job_output',
-              'job_cancel',
-              // 持久 shell：cd/env 跨轮保留。
-              'shell_run',
-              'shell_reset',
+          : buildToolAllowlist(
+              (() => {
+                const names = rawTools.map((tool) => tool.name)
+                // 注册列表少一个工具，模型就静默失去它；启动时当场报错。
+                assertToolCoverage(names)
+                return names
+              })(),
               // `mcp__` entries make Pi filter MCP tools by this allowlist, so
               // only the chosen servers' tools are reachable (auto mode adds
               // `tool_search`, which loads deferred tools on demand).
-              ...mcp.toolEntries,
-            ],
+              mcp.toolEntries,
+            ),
       customTools:
         options.mode === 'chat'
           ? []
