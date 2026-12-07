@@ -69,6 +69,7 @@ export function createShellTools(
           `cwd ${outcome.cwd}`,
           ...(outcome.timedOut ? [`超时（${seconds}s），shell 已重建`] : []),
           ...(outcome.cwdReset ? ['工作目录曾越出授权范围，已切回项目根'] : []),
+          ...(outcome.cancelled ? ['shell 被重建，命令提前结束（输出只是部分）'] : []),
         ].join(' · ')
         const body = outcome.output.trim() ? `\n\n${outcome.output}` : '\n\n（没有输出）'
         return result(`${header}${body}`, {

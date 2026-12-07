@@ -66,6 +66,13 @@ export const DEFAULT_JOB_MAX_CHARS = 256_000
 export const DEFAULT_MAX_RUNNING_JOBS = 3
 /** 一次读取返回的字符上限；完整内容可以按 offset 分段取。 */
 export const JOB_READ_LIMIT = 8_000
+/**
+ * 保留多少个已结束的作业。
+ *
+ * 作业表只增不减会让长时间运行的会话慢慢吃内存；但立刻删掉又会让“刚才那个
+ * 跑完了吗”无从查起。所以只保留最近 N 个已结束的，运行中的永不回收。
+ */
+export const MAX_RETAINED_JOBS = 20
 
 interface JobEntry {
   snapshot: JobSnapshot
@@ -175,8 +182,8 @@ export class BackgroundJobs {
    * At most {@link JOB_READ_LIMIT} characters come back; a larger remainder has
    * to be fetched with the returned `nextOffset`.
    */
-  output(id: string, offset = 0): JobOutput | undefined {
-    const entry = this.jobs.get(id)
+  output(id: string, offset = 0, sessionId?: string): JobOutput | undefined {
+    const entry = this.owned(id, sessionId)
     if (!entry) return undefined
 
     const text = entry.chunks.join('')
@@ -198,8 +205,8 @@ export class BackgroundJobs {
    * Cancel a job: abort its signal (the bash tool kills the process tree) and
    * mark it cancelled right away, so a slow teardown cannot look like success.
    */
-  cancel(id: string): JobSnapshot | undefined {
-    const entry = this.jobs.get(id)
+  cancel(id: string, sessionId?: string): JobSnapshot | undefined {
+    const entry = this.owned(id, sessionId)
     if (!entry) return undefined
     if (!entry.settled) {
       entry.controller.abort()
@@ -216,6 +223,19 @@ export class BackgroundJobs {
         this.settle(entry, 'cancelled')
       }
     }
+  }
+
+  /**
+   * 取作业并校验归属。
+   *
+   * 作业 id 是随机串，但“猜不到”不是权限边界：子会话与主会话共享同一个运行时
+   * 进程，不校验归属的话，一个子会话能读到另一个会话的命令输出。
+   */
+  private owned(id: string, sessionId?: string): JobEntry | undefined {
+    const entry = this.jobs.get(id)
+    if (!entry) return undefined
+    if (sessionId !== undefined && entry.snapshot.sessionId !== sessionId) return undefined
+    return entry
   }
 
   private runningCount(sessionId: string): number {
@@ -235,6 +255,20 @@ export class BackgroundJobs {
       status,
       finishedAt: this.now(),
       ...(error ? { error } : {}),
+    }
+    this.pruneFinished()
+  }
+
+  /** 只回收已结束的作业，按结束时间从旧到新，直到回到上限以内。 */
+  private pruneFinished(): void {
+    const finished = [...this.jobs.values()]
+      .filter((entry) => entry.settled)
+      .sort((a, b) => (a.snapshot.finishedAt ?? 0) - (b.snapshot.finishedAt ?? 0))
+    let excess = finished.length - MAX_RETAINED_JOBS
+    for (const entry of finished) {
+      if (excess <= 0) break
+      this.jobs.delete(entry.snapshot.id)
+      excess -= 1
     }
   }
 

@@ -148,7 +148,7 @@ export class ScheduleStore {
           createdAt: item.createdAt ?? Date.now(),
           updatedAt: item.updatedAt ?? item.createdAt ?? Date.now(),
           nextRunAt: item.nextRunAt ?? nextRunAt(item, Date.now()),
-          history: Array.isArray(item.history) ? item.history.slice(0, SCHEDULE_HISTORY_LIMIT) : [],
+          history: settleStaleRuns(item.history),
         }))
     } catch {
       // 损坏的文件不覆盖：先当作空列表，用户仍然能看到任务丢失以外的信息。
@@ -163,6 +163,28 @@ export class ScheduleStore {
     writeFileSync(temp, JSON.stringify(payload, null, 2), 'utf8')
     renameSync(temp, this.file)
   }
+}
+
+/**
+ * 启动时把上次遗留的 running 记录标成中断。
+ *
+ * 应用退出或崩溃时，那一轮不可能还在跑；留着 `running` 会让人以为任务卡住了，
+ * 也会让“最近一次运行结果”永远显示成进行中。
+ */
+function settleStaleRuns(history: unknown): Schedule['history'] {
+  if (!Array.isArray(history)) return []
+  return (history as Schedule['history'])
+    .slice(0, SCHEDULE_HISTORY_LIMIT)
+    .map((run) =>
+      run?.status === 'running'
+        ? {
+            ...run,
+            status: 'failed' as const,
+            finishedAt: run.finishedAt ?? run.startedAt,
+            note: '应用重启，本次运行中断',
+          }
+        : run,
+    )
 }
 
 /** 只保留已知字段，避免把 UI 状态或任意键写进存储。 */

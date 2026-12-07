@@ -194,3 +194,35 @@ describe('PersistentShell', () => {
     expect(result.output).toContain('shell 已退出')
   })
 })
+
+describe('PersistentShell lifecycle', () => {
+  it('settles a waiting run when the shell is reset instead of hanging', async () => {
+    const cwd = projectRoot()
+    const fake = fakeSpawn()
+    const shell = shellFor(fake, [cwd])
+
+    const pending = shell.run('sleep 100', 60_000)
+    await tick()
+    fake.stream('half done\n')
+
+    // reset() 会 kill 子进程：等待中的 run 必须立刻结算，而不是挂到工具超时。
+    shell.reset()
+    const result = await pending
+
+    expect(result.cancelled).toBe(true)
+    expect(result.output).toContain('half done')
+    expect(shell.alive).toBe(false)
+  })
+
+  it('settles a waiting run when the shell is disposed', async () => {
+    const cwd = projectRoot()
+    const fake = fakeSpawn()
+    const shell = shellFor(fake, [cwd])
+
+    const pending = shell.run('long job', 60_000)
+    await tick()
+    shell.dispose()
+
+    await expect(pending).resolves.toMatchObject({ cancelled: true })
+  })
+})

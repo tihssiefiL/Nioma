@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { BackgroundJobs, JOB_READ_LIMIT } from './background-jobs'
+import { BackgroundJobs, JOB_READ_LIMIT, MAX_RETAINED_JOBS } from './background-jobs'
 
 /** A job whose completion the test controls by hand. */
 function deferredRun() {
@@ -163,6 +163,35 @@ describe('BackgroundJobs', () => {
     return Promise.resolve().then(() => {
       expect(jobs.stats()).toEqual({ total: 2, running: 1 })
     })
+  })
+
+  it('retains only the newest finished jobs so the map cannot grow forever', async () => {
+    const { jobs } = setup()
+    // 逐个启动并立刻结束：同时只会有 1 个 running，不会撞到并发上限。
+    for (let index = 0; index < MAX_RETAINED_JOBS + 5; index += 1) {
+      const control = deferredRun()
+      jobs.start({ id: `j${index}`, sessionId: 's1', command: `cmd ${index}`, run: control.run })
+      control.done()
+      await Promise.resolve()
+    }
+
+    expect(jobs.stats()).toMatchObject({ running: 0, total: MAX_RETAINED_JOBS })
+    // 最新的留下，最旧的被回收。
+    expect(jobs.get(`j${MAX_RETAINED_JOBS + 4}`)).toBeDefined()
+    expect(jobs.get('j0')).toBeUndefined()
+  })
+
+  it('refuses to read or cancel another session’s job', () => {
+    const { jobs } = setup()
+    const control = deferredRun()
+    jobs.start({ id: 'j1', sessionId: 's1', command: 'secret build', run: control.run })
+    control.chunk('secret output')
+
+    expect(jobs.output('j1', 0, 's2')).toBeUndefined()
+    expect(jobs.cancel('j1', 's2')).toBeUndefined()
+    // 归属正确时照常可用。
+    expect(jobs.output('j1', 0, 's1')?.output).toContain('secret output')
+    expect(jobs.get('j1')?.status).toBe('running')
   })
 
   it('rejects an unknown job id', () => {

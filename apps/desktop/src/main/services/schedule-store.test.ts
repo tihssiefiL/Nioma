@@ -106,3 +106,20 @@ describe('ScheduleStore', () => {
     expect(new ScheduleStore(file).list()).toEqual([])
   })
 })
+
+describe('ScheduleStore startup hygiene', () => {
+  it('marks runs left over from a previous process as interrupted', () => {
+    const { store: scheduleStore, file } = store()
+    const created = scheduleStore.create(input, 1_000)
+    // 模拟“触发后应用直接退出”：磁盘上留下的是一条 running 记录。
+    scheduleStore.pushRun(created.id, { startedAt: 5_000, status: 'running', runId: 'r1' })
+
+    const reloaded = new ScheduleStore(file).get(created.id)
+
+    expect(reloaded?.history[0]).toMatchObject({
+      status: 'failed',
+      note: '应用重启，本次运行中断',
+      finishedAt: 5_000,
+    })
+  })
+})

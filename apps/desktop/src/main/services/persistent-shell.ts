@@ -25,6 +25,8 @@ export interface ShellRunResult {
   timedOut?: boolean
   /** cwd 跑到授权目录之外，已重置回项目根。 */
   cwdReset?: boolean
+  /** shell 被重建（reset / dispose）而提前结束，输出只是部分。 */
+  cancelled?: boolean
 }
 
 export interface PersistentShellOptions {
@@ -48,7 +50,12 @@ const MARKER_PREFIX = '__NIOMA_DONE_'
 export class PersistentShell {
   private child: ChildProcessWithoutNullStreams | null = null
   private buffer = ''
-  private pending: { token: string; resolve: (value: ShellRunResult) => void; timer: NodeJS.Timeout } | null = null
+  private pending: {
+    token: string
+    resolve: (value: ShellRunResult) => void
+    reject: (error: Error) => void
+    timer: NodeJS.Timeout
+  } | null = null
   private queue: Promise<unknown> = Promise.resolve()
   private counter = 0
   private dead = false
@@ -100,17 +107,16 @@ export class PersistentShell {
       const timer = setTimeout(() => {
         // 没有 PTY，Ctrl-C 不可靠；直接重建 shell，并如实说明是超时。
         const partial = this.consumeBuffer()
-        this.pending = null
+        this.settlePending({
+          output: partial,
+          exitCode: null,
+          cwd: this.options.root,
+          timedOut: true,
+        })
         this.kill()
-        resolve({ output: partial, exitCode: null, cwd: this.options.root, timedOut: true })
       }, timeoutMs)
 
-      this.pending = { token, resolve, timer }
-      child.once('error', (error) => {
-        clearTimeout(timer)
-        this.pending = null
-        reject(new Error(describeError('SHELL_UNAVAILABLE', error.message)))
-      })
+      this.pending = { token, resolve, reject, timer }
       child.stdin.write(`${trimmed}\nprintf '\\n%s%s|%s\\n' "${token}" "$?" "$PWD"\n`, () => undefined)
     })
 
@@ -157,22 +163,29 @@ export class PersistentShell {
       },
     })
 
+    // spawn 失败（shell 不存在、权限不足）只在创建时可能发生一次；放在这里
+    // 注册一次即可，不能每条命令都 once 一次，否则监听器会无限叠加。
+    child.once('error', (error) => {
+      this.dead = true
+      this.child = null
+      const pending = this.pending
+      this.pending = null
+      if (!pending) return
+      clearTimeout(pending.timer)
+      pending.reject(new Error(describeError('SHELL_UNAVAILABLE', error.message)))
+    })
+
     child.stdout.on('data', (chunk: Buffer) => this.onData(chunk.toString()))
     child.stderr.on('data', (chunk: Buffer) => this.onData(chunk.toString()))
     child.on('exit', () => {
       this.dead = true
       this.child = null
-      const pending = this.pending
-      if (pending) {
-        clearTimeout(pending.timer)
-        this.pending = null
-        // shell 自己退出（例如命令里写了 exit）：把已知输出交回去，不当作超时。
-        pending.resolve({
-          output: `${this.consumeBuffer()}\n[shell 已退出，下一条命令会重新启动。]`,
-          exitCode: null,
-          cwd: this.options.root,
-        })
-      }
+      // shell 自己退出（例如命令里写了 exit）：把已知输出交回去，不当作超时。
+      this.settlePending({
+        output: `${this.consumeBuffer()}\n[shell 已退出，下一条命令会重新启动。]`,
+        exitCode: null,
+        cwd: this.options.root,
+      })
     })
 
     this.child = child
@@ -207,6 +220,15 @@ export class PersistentShell {
     })
   }
 
+  /** 结算当前等待，保证 run() 的 Promise 一定会落地。 */
+  private settlePending(result: ShellRunResult): void {
+    const pending = this.pending
+    if (!pending) return
+    clearTimeout(pending.timer)
+    this.pending = null
+    pending.resolve(result)
+  }
+
   private consumeBuffer(): string {
     const text = boundOutput(this.buffer)
     this.buffer = ''
@@ -231,8 +253,14 @@ export class PersistentShell {
     const child = this.child
     this.child = null
     this.dead = true
-    this.pending = null
-    this.buffer = ''
+    // 关键：正在等的命令必须被结算，否则 reset / dispose / 超时会让调用方
+    // 一直挂到工具层自己的超时预算（最长 660s）。
+    this.settlePending({
+      output: this.consumeBuffer(),
+      exitCode: null,
+      cwd: this.options.root,
+      cancelled: true,
+    })
     if (!child) return
     try {
       child.kill('SIGTERM')

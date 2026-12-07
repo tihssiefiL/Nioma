@@ -108,7 +108,8 @@ export function createBackgroundJobTools(
       const record = (params ?? {}) as { jobId?: unknown; offset?: unknown }
       const jobId = typeof record.jobId === 'string' ? record.jobId : ''
       const offset = typeof record.offset === 'number' ? record.offset : 0
-      const read = options.store.output(jobId, offset)
+      // 只允许读本会话的作业：会话之间不共享后台输出。
+      const read = options.store.output(jobId, offset, options.sessionId)
       if (!read) {
         return result(describeError('JOB_NOT_FOUND', jobId || '未提供 jobId'), { found: false }, true)
       }
@@ -156,7 +157,7 @@ export function createBackgroundJobTools(
       const jobId = typeof (params as { jobId?: unknown }).jobId === 'string'
         ? ((params as { jobId: string }).jobId as string)
         : ''
-      const job = options.store.cancel(jobId)
+      const job = options.store.cancel(jobId, options.sessionId)
       if (!job) {
         return result(describeError('JOB_NOT_FOUND', jobId || '未提供 jobId'), { cancelled: false }, true)
       }
