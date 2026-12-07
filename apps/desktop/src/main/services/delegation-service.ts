@@ -317,6 +317,9 @@ export class DelegationService {
         grants: this.childGrants(child.childSessionId, args.projectRoot),
         context: this.childContext(args.projectId, args.parentSessionId, child.childSessionId),
         mode: 'agent',
+        // 子会话同样能写文件，不能成为绕过方案审批的通道：它的写入也要
+        // 先提交方案（弹层会标注「来自子会话」）。只读子任务不受影响。
+        planApproval: true,
       })
       child.runId = runId
       child.status = 'running'

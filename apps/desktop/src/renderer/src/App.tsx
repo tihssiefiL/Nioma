@@ -17,6 +17,7 @@ import { addInteraction, mergeInteractions, removeInteraction } from './atoms/in
 import { markSessionUnviewed, markSessionViewed } from './atoms/session-status-atoms'
 import { ChatView } from './components/ChatView'
 import { InteractionOverlay } from './components/InteractionOverlay'
+import { SearchDialog } from './components/SearchDialog'
 import { MessageHost } from './components/MessageHost'
 import { OnboardingView } from './components/OnboardingView'
 import { ProjectList } from './components/ProjectList'
@@ -389,6 +390,7 @@ export function App(): React.JSX.Element {
       </main>
 
       <InteractionOverlay />
+      <SearchDialog />
       <MessageHost />
       <NotificationHost />
       <ConfirmHost />

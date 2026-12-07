@@ -68,11 +68,12 @@ export type {
   AttachmentSource,
   RuntimeAttachment,
 } from './attachment'
-export { isSessionTaskStatus, SESSION_IPC, SESSION_PUSH, SESSION_TASK_STATUSES, THINKING_CHAR_LIMIT } from './session'
+export { isSessionTaskStatus, SESSION_FORMAT_VERSION, SESSION_IPC, SESSION_PUSH, SESSION_TASK_STATUSES, THINKING_CHAR_LIMIT } from './session'
 export type {
   PersistedTurnStatus,
   RevertResult,
   SessionForkInput,
+  SessionLogHeader,
   SessionRewindInput,
   SessionRewindResult,
   SessionTaskItem,
@@ -80,11 +81,25 @@ export type {
   SessionTaskStatus,
   TodoItem,
   InteractionVerdict,
+  SearchField,
+  SessionExportFormat,
+  SessionExportResult,
+  SessionSearchHit,
+  SessionSearchQuery,
+  SessionSearchResult,
   TurnInteraction,
+  TurnPlan,
   TurnRecord,
   TurnThinking,
 } from './session'
 export type { ProjectInfo, SessionCreateInput, SessionInfo, SessionMode, SessionOrigin } from './project'
+export { checkDeliverables, MAX_DELIVERABLES, normalizeDeliverablePath } from './deliverable'
+export type {
+  DeliverableCheck,
+  DeliverableReport,
+  DeliverableStatus,
+  TurnDeliverable,
+} from './deliverable'
 export type {
   AgentChannel,
   AgentContext,
@@ -107,6 +122,28 @@ export type {
   ReferenceTreeEntry,
   SessionReference,
 } from './reference'
+export {
+  MIN_SCHEDULE_INTERVAL_MINUTES,
+  nextRunAt,
+  parseTimeOfDay,
+  SCHEDULE_HISTORY_LIMIT,
+  SCHEDULE_IPC,
+  SCHEDULE_PUSH,
+  validateScheduleInput,
+} from './schedule'
+export type {
+  Schedule,
+  ScheduleInput,
+  ScheduleKind,
+  ScheduleRun,
+  ScheduleRunStatus,
+} from './schedule'
+export { DIAGNOSTICS_IPC, DIAGNOSTICS_RECENT_LIMIT, DIAGNOSTICS_SESSION_LIMIT } from './diagnostics'
+export type {
+  DiagnosticsErrorCode,
+  DiagnosticsFailure,
+  DiagnosticsReport,
+} from './diagnostics'
 export { CHANNEL_IPC } from './channel'
 export { MEMORY_IPC, MEMORY_PUSH } from './memory'
 export type { MemoryInput, MemoryItem, MemorySource } from './memory'
@@ -155,6 +192,9 @@ export type {
   InteractionRequest,
   InteractionResponse,
   InteractionSource,
+  PlanAnswer,
+  PlanDecision,
+  PlanPayload,
   RiskRuleInfo,
 } from './interaction'
 export { describeError, ERROR_CODES } from './errors'

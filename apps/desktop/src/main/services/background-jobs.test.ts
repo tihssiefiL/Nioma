@@ -1,0 +1,161 @@
+import { describe, expect, it } from 'vitest'
+import { BackgroundJobs, JOB_READ_LIMIT } from './background-jobs'
+
+/** A job whose completion the test controls by hand. */
+function deferredRun() {
+  let chunks: (text: string) => void = () => undefined
+  let finish: () => void = () => undefined
+  let fail: (error: Error) => void = () => undefined
+  const run = (
+    _signal: AbortSignal,
+    onChunk: (text: string) => void,
+  ): Promise<void> => {
+    chunks = onChunk
+    return new Promise<void>((resolve, reject) => {
+      finish = resolve
+      fail = reject
+    })
+  }
+  return {
+    run,
+    chunk: (text: string) => chunks(text),
+    done: () => finish(),
+    error: (message: string) => fail(new Error(message)),
+  }
+}
+
+function setup(maxChars?: number) {
+  let clock = 1_000
+  const jobs = new BackgroundJobs({ ...(maxChars ? { maxChars } : {}), now: () => clock })
+  return { jobs, tick: (ms: number) => { clock += ms } }
+}
+
+describe('BackgroundJobs', () => {
+  it('starts immediately and settles as done when the command ends', async () => {
+    const { jobs, tick } = setup()
+    const control = deferredRun()
+
+    const snapshot = jobs.start({
+      id: 'j1',
+      sessionId: 's1',
+      command: 'bun run build',
+      run: control.run,
+    })
+    expect(snapshot).toMatchObject({ id: 'j1', status: 'running', droppedChars: 0, size: 0 })
+
+    control.chunk('building\n')
+    control.chunk('done\n')
+    expect(jobs.get('j1')?.size).toBe(14)
+
+    tick(5_000)
+    control.done()
+    await Promise.resolve()
+
+    expect(jobs.get('j1')).toMatchObject({ status: 'done', finishedAt: 6_000 })
+    expect(jobs.output('j1')?.output).toBe('building\ndone\n')
+  })
+
+  it('records a failure reason', async () => {
+    const { jobs } = setup()
+    const control = deferredRun()
+    jobs.start({ id: 'j1', sessionId: 's1', command: 'false', run: control.run })
+
+    control.error('退出码 1')
+    await Promise.resolve()
+
+    expect(jobs.get('j1')).toMatchObject({ status: 'failed', error: '退出码 1' })
+  })
+
+  it('cancels by aborting the signal and keeps the first verdict', async () => {
+    const { jobs } = setup()
+    let signal: AbortSignal | undefined
+    const control = deferredRun()
+    jobs.start({
+      id: 'j1',
+      sessionId: 's1',
+      command: 'sleep 100',
+      run: (given, onChunk) => {
+        signal = given
+        return control.run(given, onChunk)
+      },
+    })
+
+    const cancelled = jobs.cancel('j1')
+    expect(cancelled?.status).toBe('cancelled')
+    expect(signal?.aborted).toBe(true)
+
+    // The aborted command rejects afterwards; it must not be re-labelled failed.
+    control.error('aborted')
+    await Promise.resolve()
+    expect(jobs.get('j1')?.status).toBe('cancelled')
+    expect(jobs.get('j1')?.error).toBeUndefined()
+  })
+
+  it('reads from an offset and reports what fell out of the window', () => {
+    const { jobs } = setup(10)
+    const control = deferredRun()
+    jobs.start({ id: 'j1', sessionId: 's1', command: 'x', run: control.run })
+
+    control.chunk('0123456789abc')
+    const job = jobs.get('j1')
+    expect(job).toMatchObject({ droppedChars: 3, size: 10 })
+
+    const first = jobs.output('j1', 0)
+    expect(first?.output).toBe('3456789abc')
+    expect(first?.skipped).toBe(3)
+
+    const rest = jobs.output('j1', first!.nextOffset)
+    expect(rest?.output).toBe('')
+    expect(rest?.nextOffset).toBe(13)
+  })
+
+  it('returns at most the read limit and points at the next offset', () => {
+    const { jobs } = setup(50_000)
+    const control = deferredRun()
+    jobs.start({ id: 'j1', sessionId: 's1', command: 'x', run: control.run })
+    control.chunk('a'.repeat(JOB_READ_LIMIT + 500))
+
+    const read = jobs.output('j1', 0)
+    expect(read?.output.length).toBe(JOB_READ_LIMIT)
+    expect(read?.nextOffset).toBe(JOB_READ_LIMIT)
+
+    const tail = jobs.output('j1', read!.nextOffset)
+    expect(tail?.output.length).toBe(500)
+  })
+
+  it('caps concurrent jobs per session', () => {
+    const { jobs } = setup()
+    for (const id of ['j1', 'j2', 'j3']) {
+      jobs.start({ id, sessionId: 's1', command: 'sleep 1', run: deferredRun().run })
+    }
+
+    expect(() =>
+      jobs.start({ id: 'j4', sessionId: 's1', command: 'sleep 1', run: deferredRun().run }),
+    ).toThrow(/JOB_LIMIT_REACHED/)
+    // Another session has its own budget.
+    expect(() =>
+      jobs.start({ id: 'j5', sessionId: 's2', command: 'sleep 1', run: deferredRun().run }),
+    ).not.toThrow()
+  })
+
+  it('lists a session’s jobs newest first and cancels all on shutdown', () => {
+    const { jobs, tick } = setup()
+    const a = deferredRun()
+    const b = deferredRun()
+    jobs.start({ id: 'j1', sessionId: 's1', command: 'a', run: a.run })
+    tick(10)
+    jobs.start({ id: 'j2', sessionId: 's1', command: 'b', run: b.run })
+
+    expect(jobs.list('s1').map((job) => job.id)).toEqual(['j2', 'j1'])
+
+    jobs.cancelAll()
+    expect(jobs.list('s1').every((job) => job.status === 'cancelled')).toBe(true)
+  })
+
+  it('rejects an unknown job id', () => {
+    const { jobs } = setup()
+    expect(jobs.get('missing')).toBeUndefined()
+    expect(jobs.output('missing')).toBeUndefined()
+    expect(jobs.cancel('missing')).toBeUndefined()
+  })
+})

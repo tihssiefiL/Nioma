@@ -6,7 +6,7 @@
  * RuntimeResponse-shaped message.
  */
 
-import type { ApprovalPayload, AskUserPayload } from './interaction'
+import type { ApprovalPayload, AskUserPayload, PlanPayload } from './interaction'
 import type { MemoryItem } from './memory'
 import type { SessionTaskItem, TodoItem } from './session'
 import type { DelegationOutcome, DelegationTask } from './agent'
@@ -15,6 +15,7 @@ export const HOST_METHODS = [
   'webSearch',
   'approval',
   'askUser',
+  'planApproval',
   'memoryList',
   'memoryAdd',
   'memoryUpdate',
@@ -35,6 +36,8 @@ export interface HostPayloadMap {
   webSearch: { query: string; maxResults?: number }
   approval: ApprovalPayload
   askUser: AskUserPayload
+  /** 执行方案审批：与 approval 共用弹层，但面向“整件事怎么做”。 */
+  planApproval: PlanPayload
   /**
    * Memory and todo tools carry the session id instead of a project id: the
    * host resolves the scope from the session, so an agent session writes into

@@ -71,6 +71,20 @@ export const ERROR_CODES = {
   REWIND_SESSION_RUNNING: '当前会话正在运行，结束后再回退',
   /** 要回退的轮次不在当前分支上（可能已被回退或被删）。 */
   REWIND_TARGET_MISSING: '找不到要回退的轮次',
+  // session log format
+  /** 日志由更新版的 Nioma 写入；降级打开时必须拒绝，不能当成空会话。 */
+  SESSION_FORMAT_UNSUPPORTED: '会话记录版本过新，请升级 Nioma 后再打开',
+  // persistent shell
+  /** 持久 shell 启动失败（沙箱不可用、spawn 失败等）。 */
+  SHELL_UNAVAILABLE: '持久 shell 启动失败',
+  // background jobs
+  /** 一个会话同时运行的后台作业已达上限。 */
+  JOB_LIMIT_REACHED: '同时运行的后台作业已达上限',
+  /** 作业 id 不存在，或作业已随应用退出而消失。 */
+  JOB_NOT_FOUND: '找不到这个后台作业，可能已随应用退出',
+  // plan approval
+  /** 会话要求先出方案：写入类工具在方案获批前不可用。 */
+  PLAN_REQUIRED: '本会话要求先提交执行方案并获得批准，才能改文件',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

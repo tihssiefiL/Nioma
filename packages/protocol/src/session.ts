@@ -1,7 +1,30 @@
 import type { ChangedFile } from './agent'
+import type { TurnDeliverable } from './deliverable'
 import type { AttachmentInfo } from './attachment'
 import type { InteractionSource } from './interaction'
+import type { SessionMode } from './project'
 import type { ToolStep, Usage } from './runtime'
+
+/**
+ * 会话日志（`events.jsonl`）的当前格式版本。
+ *
+ * 每条新会话的第一行是 `session/header`，声明它按哪一版写入。没有 header 的
+ * 老日志按 v0 读取，由读取侧迁移链升级，磁盘上不回溯改写。
+ * 新增或改变持久化事件形状时递增此常量，并在 `session-log.ts` 补一步迁移。
+ */
+export const SESSION_FORMAT_VERSION = 1
+
+/**
+ * 会话日志第一行的版本声明。
+ *
+ * 只允许出现在文件开头：中段出现的 header 被视为损坏行，不能据此改变读取
+ * 所采用的版本，否则一条拼接进来的行就能伪装成另一种格式。
+ */
+export interface SessionLogHeader {
+  type: 'session/header'
+  formatVersion: number
+  createdAt: number
+}
 
 /**
  * How a persisted turn ended.
@@ -30,6 +53,11 @@ export interface TurnRecord {
   /** Explicit session attachments selected for this turn (without file data). */
   attachments?: AttachmentInfo[]
   steps: ToolStep[]
+  /**
+   * 模型用 `present` 声明的交付物。与 `changes` 分开：声明是意图，改动是事实，
+   * 两者对账交给 `checkDeliverables`，不在写入时强行合并。
+   */
+  deliverables?: TurnDeliverable[]
   /** Token/cache totals and context snapshot for this finished turn. */
   usage?: Usage
   startedAt: number
@@ -67,6 +95,15 @@ export interface TurnRecord {
 /** How one human-in-the-loop interaction ended. */
 export type InteractionVerdict = 'approved' | 'denied' | 'answered' | 'unanswered'
 
+/** 已批准/已拒绝的那份方案，跟着交互事实一起入库，供事后回答“按什么方案做的”。 */
+export interface TurnPlan {
+  goal: string
+  steps: string[]
+  scope?: string[]
+  verification?: string[]
+  risks?: string[]
+}
+
 /**
  * One settled interaction, as observed from the conversation.
  *
@@ -76,7 +113,7 @@ export type InteractionVerdict = 'approved' | 'denied' | 'answered' | 'unanswere
  */
 export interface TurnInteraction {
   id: string
-  kind: 'approval' | 'ask_user'
+  kind: 'approval' | 'ask_user' | 'plan'
   verdict: InteractionVerdict
   source: InteractionSource
   /** Tool the approval gated (`approval` only). */
@@ -86,6 +123,8 @@ export interface TurnInteraction {
   ruleTitle?: string
   /** How long the dialog was open before it settled. */
   waitedMs?: number
+  /** 方案事实（`kind: 'plan'`）：留住用户当时看到的版本，而不只是“批准了一次”。 */
+  plan?: TurnPlan
   at: number
 }
 
@@ -124,6 +163,10 @@ export const SESSION_IPC = {
   TASK_PLAN: 'session:taskPlan',
   TASK_SET_STATUS: 'session:taskSetStatus',
   TASK_CLEAR: 'session:taskClear',
+  /** 在当前分支里检索会话（不搜思维链与 diff 正文）。 */
+  SEARCH: 'session:search',
+  /** 导出会话为 Markdown / JSON（本地生成，走系统保存对话框）。 */
+  EXPORT: 'session:export',
 } as const
 
 /** main → renderer pushes for session-adjacent state the Agent can also change. */
@@ -220,4 +263,48 @@ export interface SessionTaskProgress {
   completed: number
   currentId?: string
   currentText?: string
+}
+
+/** 命中来自哪一段：用户输入、最终回答，还是某一步工具输出。 */
+export type SearchField = 'user' | 'assistant' | 'tool'
+
+export interface SessionSearchHit {
+  sessionId: string
+  sessionTitle: string
+  projectId: string
+  turnId: string
+  field: SearchField
+  /** 前后各留一段上下文的片段，换行已折叠成空格。 */
+  snippet: string
+  /** 片段内匹配起点，供界面高亮。 */
+  matchStart: number
+  matchLength: number
+  /** 该轮在会话里的序号（从 1 开始）。 */
+  turnNumber: number
+}
+
+export interface SessionSearchResult {
+  hits: SessionSearchHit[]
+  /** 实际扫过的会话数。 */
+  scanned: number
+  /** 读不动的会话数（格式不支持、目录损坏）。 */
+  skipped: number
+  /** 命中超过上限被截断。 */
+  truncated: boolean
+}
+
+export interface SessionSearchQuery {
+  query: string
+  /** 只搜这个项目；省略表示全部。 */
+  projectId?: string
+  mode?: SessionMode
+  limit?: number
+}
+
+export type SessionExportFormat = 'markdown' | 'json'
+
+export interface SessionExportResult {
+  /** false 表示用户在保存对话框里取消了。 */
+  saved: boolean
+  path?: string
 }

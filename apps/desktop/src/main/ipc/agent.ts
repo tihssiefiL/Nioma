@@ -276,6 +276,9 @@ export function registerAgentIpc(
       context,
       mode: session.mode,
       mcp: resolveMcpPlan(session),
+      // 方案审批：Agent 会话默认要求；用户在本会话里选过“不用再问”后放行。
+      // 只影响写入工具门禁，不替代 WorkspaceGrant 与命令风险审批。
+      planApproval: session.mode === 'agent' && !interactions.isPlanBypassed(sessionId),
       ...startPoint,
     })
 

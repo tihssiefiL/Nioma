@@ -6,6 +6,7 @@ import type {
   ChannelPublic,
   FileNode,
   ToolStep,
+  TurnDeliverable,
   TurnInteraction,
 } from '@nioma/protocol'
 import {
@@ -24,8 +25,8 @@ import {
   setSendError,
   updateTurnChanges,
 } from '../lib/chat-reducer'
-import { Tooltip, confirm } from '../ui'
-import { pickChannelModel } from '@nioma/protocol'
+import { Tooltip, confirm, notify } from '../ui'
+import { checkDeliverables, pickChannelModel } from '@nioma/protocol'
 import type { McpSessionChoice } from '@nioma/protocol'
 import { isImeConfirmationKey } from '../lib/ime'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
@@ -37,7 +38,13 @@ import {
   modeAtom,
   sessionsAtom,
 } from '../atoms/session-atoms'
-import { draftsAtom, fileRevealAtom, composerReferenceAtom } from '../atoms/ui-atoms'
+import {
+  draftsAtom,
+  fileRevealAtom,
+  composerReferenceAtom,
+  focusTurnAtom,
+  searchOpenAtom,
+} from '../atoms/ui-atoms'
 import { mcpSnapshotAtom, refreshMcpAtom } from '../atoms/mcp-atoms'
 import { defaultMcpChoiceFor } from '../lib/mcp-choice'
 import { McpSelector } from './McpSelector'
@@ -68,6 +75,7 @@ import {
   type FlatEntry,
 } from '../lib/mentions'
 import { Markdown } from './Markdown'
+import { MessageAttachments, TurnDeliverables, TurnInteractions, statusLabel } from './TurnMeta'
 import { ModelSelector } from './ModelSelector'
 import { AttachmentChip } from './AttachmentChip'
 import { AttachmentLightbox } from './AttachmentLightbox'
@@ -208,21 +216,6 @@ function StopIcon(): React.JSX.Element {
       <rect x="5" y="5" width="14" height="14" rx="2.5" />
     </svg>
   )
-}
-
-function statusLabel(status: ChatStatus): string {
-  switch (status) {
-    case 'done':
-      return '完成'
-    case 'stopped':
-      return '已停止'
-    case 'failed':
-      return '失败'
-    case 'interrupted':
-      return '已中断'
-    default:
-      return ''
-  }
 }
 
 /**
@@ -592,77 +585,6 @@ function TurnChanges({
   )
 }
 
-/**
- * How the human-in-the-loop moments of this turn ended.
- *
- * Restored from the session log, so a rewind or a reload does not lose the
- * answer to "why was that command rejected". Kept to one compact chip: the
- * detail belongs in the tooltip, not in the reading path.
- */
-function TurnInteractions({
-  interactions,
-}: {
-  interactions?: TurnInteraction[]
-}): React.JSX.Element | null {
-  if (!interactions?.length) return null
-
-  const counts = { approved: 0, denied: 0, answered: 0, unanswered: 0 }
-  for (const item of interactions) counts[item.verdict] += 1
-
-  const parts: string[] = []
-  if (counts.approved > 0) parts.push(`批准 ${counts.approved}`)
-  if (counts.denied > 0) parts.push(`拒绝 ${counts.denied}`)
-  if (counts.answered > 0) parts.push(`已答 ${counts.answered}`)
-  if (counts.unanswered > 0) parts.push(`未答 ${counts.unanswered}`)
-
-  const detail = interactions
-    .map((item) => {
-      const what =
-        item.kind === 'approval'
-          ? `${item.verdict === 'approved' ? '批准' : '拒绝'} · ${item.ruleTitle ?? item.tool ?? '命令'}`
-          : item.verdict === 'answered'
-            ? '回答问题'
-            : '问题未答'
-      const who =
-        item.source === 'session-allowlist'
-          ? '（本会话已允许）'
-          : item.source === 'timeout'
-            ? '（超时）'
-            : item.source === 'cancelled'
-              ? '（已中断）'
-              : ''
-      return `${what}${who}`
-    })
-    .join('\n')
-
-  return (
-    <div className="message-interactions">
-      <Tooltip label={detail}>
-        <span className="interaction-chip">
-          交互 · {parts.join(' / ')}
-        </span>
-      </Tooltip>
-    </div>
-  )
-}
-
-function MessageAttachments({
-  attachments,
-}: {
-  attachments?: AttachmentInfo[]
-}): React.JSX.Element | null {
-  if (!attachments?.length) return null
-  return (
-    <div className="message-attachments" aria-label="本轮发送的附件">
-      {attachments.map((attachment) => (
-        <span key={attachment.id} className="message-attachment" title={attachment.name}>
-          {attachment.kind === 'image' ? '图片' : '附件'} · {attachment.name}
-        </span>
-      ))}
-    </div>
-  )
-}
-
 const EMPTY_MESSAGES: ChatMessage[] = []
 const EMPTY_STEPS: ToolStep[] = []
 
@@ -969,6 +891,9 @@ export function ChatView(): React.JSX.Element {
     })
   }
 
+  const setSearchOpen = useSetAtom(searchOpenAtom)
+  const [focusTurn, setFocusTurn] = useAtom(focusTurnAtom)
+  const [exporting, setExporting] = useState(false)
   const [channels, setChannels] = useState<ChannelPublic[] | null>(null)
   const [channelSaving, setChannelSaving] = useState(false)
   // A session is created lazily on the first send, so the picker keeps the
@@ -1078,6 +1003,38 @@ export function ChatView(): React.JSX.Element {
     }
   }, [activeSessionId])
 
+  async function exportSession(format: 'markdown' | 'json'): Promise<void> {
+    if (!activeSessionId || exporting) return
+    setExporting(true)
+    try {
+      const result = await window.nioma.session.export(activeSessionId, format)
+      if (result.saved && result.path) {
+        notify.success({ title: '已导出对话', description: result.path })
+      }
+    } catch (cause) {
+      notify.error({ title: '导出失败', description: formatIpcError(cause) })
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  // 检索结果跳转：滚到目标轮次并短暂高亮。只消费一次，读不到就放弃并清空，
+  // 避免切回会话时又莫名跳一次。
+  useEffect(() => {
+    if (!focusTurn) return
+    const target = focusTurn
+    const timer = window.setTimeout(() => {
+      const element = document.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(target)}"]`)
+      if (element) {
+        element.scrollIntoView({ block: 'center', behavior: 'smooth' })
+        element.classList.add('turn-focus')
+        window.setTimeout(() => element.classList.remove('turn-focus'), 1600)
+      }
+      setFocusTurn(null)
+    }, 80)
+    return () => window.clearTimeout(timer)
+  }, [focusTurn, setFocusTurn, messages.length])
+
   // Load the MCP snapshot once; later changes arrive through the shared atom.
   useEffect(() => {
     void refreshMcp().catch(() => undefined)
@@ -1094,9 +1051,14 @@ export function ChatView(): React.JSX.Element {
       .then((turns) => {
         updateSessionChat(activeSessionId, (state) => applyHistory(state, turns))
       })
-      .catch(() => {
-        // Unreachable log: unlock the pane so it doesn't hang on "loading".
+      .catch((cause) => {
+        // A log from a newer version (or an unreadable one) must not look like an
+        // empty conversation: say why the pane has no history, then unlock it.
         updateSessionChat(activeSessionId, markLoaded)
+        notify.error({
+          title: '会话记录读取失败',
+          description: formatIpcError(cause, '无法读取这段对话的历史'),
+        })
       })
   }, [activeSessionId])
 
@@ -1617,6 +1579,28 @@ export function ChatView(): React.JSX.Element {
                   : '尚未配置模型渠道'}
           </p>
         </div>
+        <div className="chat-header-actions">
+          <Tooltip label="搜索对话 (⌘F)">
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => setSearchOpen(true)}
+              aria-label="搜索对话"
+            >
+              搜索
+            </button>
+          </Tooltip>
+          <Tooltip label="把当前对话导出为 Markdown（本地生成，不上传）">
+            <button
+              type="button"
+              className="ghost"
+              disabled={!activeSessionId}
+              onClick={() => void exportSession('markdown')}
+            >
+              导出
+            </button>
+          </Tooltip>
+        </div>
       </header>
 
       {channels !== null && !selectedChannel ? (
@@ -1642,7 +1626,11 @@ export function ChatView(): React.JSX.Element {
           )
         ) : (
           messages.map((message) => (
-            <article key={message.id} className={`message ${message.role}`}>
+            <article
+              key={message.id}
+              className={`message ${message.role}`}
+              {...(message.turnId ? { 'data-turn-id': message.turnId } : {})}
+            >
               <div className="message-role">{message.role === 'user' ? '你' : 'Nioma'}</div>
               {message.role === 'assistant' &&
               (message.thinking !== undefined ||
@@ -1685,6 +1673,7 @@ export function ChatView(): React.JSX.Element {
                 onRevert={(turnId, path) => void revert(turnId, path)}
                 rootPath={activeProject?.root}
               />
+              <TurnDeliverables deliverables={message.deliverables} changes={message.changes ?? []} />
               <TurnInteractions interactions={message.interactions} />
               <div className="message-foot">
                 {message.role === 'assistant' && message.status && message.status !== 'streaming' ? (

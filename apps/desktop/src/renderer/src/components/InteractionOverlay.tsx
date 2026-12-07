@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useAtomValue } from 'jotai'
-import type { ApprovalPayload, AskUserPayload, AskUserQuestion } from '@nioma/protocol'
+import type { ApprovalPayload, AskUserPayload, AskUserQuestion, PlanPayload } from '@nioma/protocol'
 import { pendingInteractionsAtom, removeInteraction } from '../atoms/interaction-atoms'
 import { sessionsAtom } from '../atoms/session-atoms'
 
@@ -315,6 +315,148 @@ function AskUserDialog({
 }
 
 /**
+ * 执行方案弹层。
+ *
+ * 与审批弹层共用外壳，但问题不同：审批问“这条命令能不能跑”，方案问“这件事这么做
+ * 行不行”。所以这里展示的是目标、步骤、范围与验收，而不是命令与影响预览。
+ */
+function PlanDialog({
+  interactionId,
+  payload,
+}: {
+  interactionId: string
+  payload: PlanPayload
+}): React.JSX.Element {
+  const [feedback, setFeedback] = useState('')
+  const [busy, setBusy] = useState(false)
+  const remaining = useCountdown(payload.expiresAt)
+
+  async function answer(decision: 'approve' | 'reject' | 'skip-session'): Promise<void> {
+    if (busy) return
+    setBusy(true)
+    try {
+      const ok = await window.nioma.agent.respond(interactionId, {
+        decision,
+        feedback: feedback.trim() || undefined,
+      })
+      if (ok) removeInteraction(interactionId)
+    } catch {
+      // 保留弹层：broker 可能还在等这一条答复。
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent): void {
+      if (event.key === 'Escape' && !busy) {
+        event.preventDefault()
+        void answer('reject')
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  })
+
+  return (
+    <div className="interaction-backdrop" role="presentation">
+      <section
+        className="interaction-card plan"
+        role="dialog"
+        aria-modal="true"
+        aria-label="执行方案"
+      >
+        <header className="interaction-head">
+          <div>
+            <h2>先确认执行方案</h2>
+            <p className="interaction-rule">批准后本轮才允许改文件 · 一次性批准</p>
+            <InteractionSource sessionId={payload.sessionId} />
+          </div>
+          {remaining !== null ? (
+            <span className={`interaction-countdown${remaining <= 30 ? ' urgent' : ''}`}>
+              {formatRemaining(remaining)} 后自动不批准
+            </span>
+          ) : null}
+        </header>
+
+        <p className="interaction-reason">{payload.goal}</p>
+
+        <div className="interaction-preview">
+          <div className="interaction-preview-title">步骤</div>
+          <ol>
+            {payload.steps.map((step, index) => (
+              <li key={index}>{step}</li>
+            ))}
+          </ol>
+        </div>
+
+        {payload.scope.length > 0 ? (
+          <div className="interaction-preview">
+            <div className="interaction-preview-title">涉及范围</div>
+            <ul>
+              {payload.scope.map((item, index) => (
+                <li key={index}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        {payload.verification.length > 0 ? (
+          <div className="interaction-preview">
+            <div className="interaction-preview-title">验收方式</div>
+            <ul>
+              {payload.verification.map((item, index) => (
+                <li key={index}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        {payload.risks && payload.risks.length > 0 ? (
+          <div className="interaction-preview">
+            <div className="interaction-preview-title">风险与回滚</div>
+            <ul>
+              {payload.risks.map((item, index) => (
+                <li key={index}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        <label className="interaction-feedback">
+          <span>调整意见（可选）</span>
+          <input
+            type="text"
+            value={feedback}
+            placeholder="例如：不要动配置文件，先只改这一个页面"
+            onChange={(event) => setFeedback(event.target.value)}
+            disabled={busy}
+          />
+        </label>
+
+        <div className="interaction-actions">
+          <button type="button" className="danger" onClick={() => void answer('reject')} disabled={busy}>
+            调整后重来
+          </button>
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => void answer('skip-session')}
+            disabled={busy}
+            title="本会话期间不再要求方案，直接改文件；危险命令仍会单独询问"
+          >
+            本会话不用再问
+          </button>
+          <button type="button" className="primary" onClick={() => void answer('approve')} disabled={busy}>
+            批准执行
+          </button>
+        </div>
+      </section>
+    </div>
+  )
+}
+
+/**
  * Global modal for human-in-the-loop requests. Rendered at the app root so a
  * pending approval is visible from any view (chat, settings, side panels).
  */
@@ -322,6 +464,16 @@ export function InteractionOverlay(): React.JSX.Element | null {
   const pending = useAtomValue(pendingInteractionsAtom)
   const current = pending[0]
   if (!current) return null
+
+  if (current.kind === 'plan') {
+    return (
+      <PlanDialog
+        key={current.interactionId}
+        interactionId={current.interactionId}
+        payload={current.plan}
+      />
+    )
+  }
 
   return current.kind === 'approval' ? (
     <ApprovalDialog

@@ -26,6 +26,8 @@ const SAFETY_RULES =
   '- 系统会对高风险命令（按名称杀进程、递归删除、破坏性 git、远程脚本执行等）弹出授权确认，由用户决定。' +
   '如果被拒绝或超时，换更安全的方案或询问用户，禁止拆分/改写命令来绕过确认。\n' +
   '- 删除、重置、覆盖等不可逆操作前先说明影响范围；缺少关键信息时用 ask_user 提问，不要猜测后直接执行。\n' +
+  '- 构建、测试、dev server 这类可能跑很久的命令，用 bash_background 放后台再用 job_output 读结果，不要卡住整轮；启动的作业要自己用 job_cancel 收尾。\n' +
+  '- 需要连续多条命令、且依赖 `cd` 或环境变量的工作，用 shell_run 在持久 shell 里做（状态跨轮保留）；它不是 TTY，不要在里面跑 vim、top 这类全屏程序。\n' +
   '</safety-and-process-rules>'
 
 /** Render one context file with a fenced block; dirs already carry a tree. */
@@ -61,12 +63,42 @@ function renderAttachment(attachment: RuntimeAttachment, mode: SessionMode): str
  * would push a copy of the same preamble into history each time and burn the
  * context window the composer meter reports.
  */
+/**
+ * Delivery-declaration rules. Always on for agent runs: a declaration the host
+ * can cross-check against the change list is the only part of "验收" that does
+ * not depend on the model grading its own work.
+ */
+const DELIVERY_RULES =
+  '<deliverables>\n' +
+  '- 完成有文件产出的任务后，用 present 逐项声明这次交付了什么：每个文件一项，一句话说明它交付了什么。\n' +
+  '- 只声明真正改过或新建的文件；宿主会把声明与实际改动对照，对不上的会被标成「仅声明」或「未声明」。\n' +
+  '- 纯问答、只读调查、只跑测试不改文件时，不需要调用 present。\n' +
+  '</deliverables>'
+
+/**
+ * Plan-approval rules.
+ *
+ * States the contract the write gate enforces; the gate is the hard boundary,
+ * this text is what makes the model cooperate in the first place instead of
+ * learning by hitting the error.
+ */
+const PLAN_RULES =
+  '<plan-approval>\n' +
+  '本会话启用了计划审批：改动文件（write / edit）之前，必须先调用 propose_plan 并得到用户批准。\n' +
+  '- 方案只写四件事：一句话目标、按顺序的步骤、预计涉及的范围、怎么验收；不要写成实现代码。\n' +
+  '- 只读调查（read / grep / find、查看类命令）不需要方案，可以先把情况查清再提方案。\n' +
+  '- 被拒绝时按用户的意见调整后再次提交；不要绕过门禁去改写其他工具。\n' +
+  '- 批准只对当前这一轮有效：用户下一条新消息可能带来新目标。\n' +
+  '</plan-approval>'
+
 export function buildSystemPreamble(
   context: AgentContext | undefined,
   mode: SessionMode = 'agent',
+  planApproval = false,
 ): string {
   const sections: string[] = [IDENTITY, CAPABILITY[mode]]
-  if (mode === 'agent') sections.push(SAFETY_RULES)
+  if (mode === 'agent') sections.push(SAFETY_RULES, DELIVERY_RULES)
+  if (mode === 'agent' && planApproval) sections.push(PLAN_RULES)
 
   const instructions = context?.projectInstructions?.trim()
   if (instructions) {

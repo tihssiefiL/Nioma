@@ -1,0 +1,221 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { SESSION_FORMAT_VERSION } from '@nioma/protocol'
+import { ProjectSessionStore } from './project-session-store'
+import { SessionLog } from './session-log'
+import { exportSessionJson, exportSessionMarkdown, makeSnippet, searchSessions } from './session-search'
+
+let tempRoot: string | null = null
+
+afterEach(() => {
+  if (tempRoot) rmSync(tempRoot, { recursive: true, force: true })
+  tempRoot = null
+})
+
+function harness() {
+  tempRoot = mkdtempSync(join(tmpdir(), 'nioma-search-'))
+  const projectRoot = join(tempRoot, 'project')
+  mkdirSync(projectRoot, { recursive: true })
+  const store = new ProjectSessionStore(join(tempRoot, 'projects.json'))
+  const project = store.createProject({ name: 'Demo', root: projectRoot })
+  const log = new SessionLog(join(tempRoot, 'sessions'))
+  const session = store.createSession({
+    projectId: project.id,
+    title: '修复启动问题',
+    channelId: 'ch-1',
+    modelId: 'm-1',
+  })
+  return { store, log, project, session, dir: join(tempRoot, 'sessions', session.id) }
+}
+
+function seed(
+  log: SessionLog,
+  sessionId: string,
+  turns: Array<{ id: string; input: string; text: string; steps?: unknown[] }>,
+) {
+  for (const turn of turns) {
+    log.appendTurnStart(sessionId, turn.id, turn.input)
+    log.appendTurnEnd(sessionId, {
+      id: turn.id,
+      text: turn.text,
+      status: 'done',
+      changes: [],
+      steps: (turn.steps ?? []) as never,
+    })
+  }
+}
+
+describe('searchSessions', () => {
+  it('matches user input, replies and tool output, case-insensitively', () => {
+    const h = harness()
+    seed(h.log, h.session.id, [
+      { id: 't1', input: '为什么启动这么慢', text: '先看 Vite 配置' },
+      {
+        id: 't2',
+        input: '跑一下测试',
+        text: '全部通过',
+        steps: [
+          {
+            id: 's1',
+            name: 'bash',
+            input: {},
+            status: 'ok',
+            output: 'FAIL src/launch.test.ts > startup timeout',
+          },
+        ],
+      },
+    ])
+
+    const result = searchSessions({ store: h.store, log: h.log }, 'STARTUP')
+
+    expect(result.scanned).toBe(1)
+    expect(result.hits.map((hit) => `${hit.field}:${hit.turnId}`)).toEqual(['tool:t2'])
+    expect(result.hits[0]?.turnNumber).toBe(2)
+  })
+
+  it('ignores turns that were rewound off the current branch', () => {
+    const h = harness()
+    seed(h.log, h.session.id, [
+      { id: 't1', input: '旧方案：删掉缓存目录', text: '好的' },
+      { id: 't2', input: '换个思路', text: '好' },
+    ])
+    // 回退到 t1 之后：t2 离开当前分支。
+    h.log.appendBranch(h.session.id, 't1', 't2')
+    h.log.appendTurnStart(h.session.id, 't1', '旧方案：删掉缓存目录')
+    h.log.appendTurnEnd(h.session.id, { id: 't1', text: '好的', status: 'done', changes: [] })
+
+    expect(searchSessions({ store: h.store, log: h.log }, '缓存').hits).toHaveLength(1)
+
+    // 回退掉第一轮之后，旧方案不再出现在结果里。
+    h.log.appendBranch(h.session.id, null, 't1')
+    expect(searchSessions({ store: h.store, log: h.log }, '缓存').hits).toHaveLength(0)
+  })
+
+  it('counts an unreadable log as skipped instead of failing the search', () => {
+    const h = harness()
+    seed(h.log, h.session.id, [{ id: 't1', input: '正常会话', text: 'ok' }])
+
+    const brokenDir = join(tempRoot!, 'sessions', 'broken')
+    mkdirSync(brokenDir, { recursive: true })
+    writeFileSync(
+      join(brokenDir, 'events.jsonl'),
+      `${JSON.stringify({ type: 'session/header', formatVersion: SESSION_FORMAT_VERSION + 1, createdAt: 1 })}\n`,
+      'utf8',
+    )
+    h.store.createSession({
+      id: 'broken',
+      projectId: h.project.id,
+      title: '未来版本',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+    })
+
+    const result = searchSessions({ store: h.store, log: h.log }, '正常')
+
+    expect(result.skipped).toBe(1)
+    expect(result.hits).toHaveLength(1)
+  })
+
+  it('caps hits and reports truncation', () => {
+    const h = harness()
+    seed(
+      h.log,
+      h.session.id,
+      Array.from({ length: 12 }, (_, index) => ({
+        id: `t${index}`,
+        input: `第 ${index} 次提到缓存`,
+        text: 'ok',
+      })),
+    )
+
+    const result = searchSessions({ store: h.store, log: h.log }, '缓存', { limit: 3 })
+
+    expect(result.hits).toHaveLength(3)
+    expect(result.truncated).toBe(true)
+  })
+
+  it('filters by project and mode, and returns nothing for an empty query', () => {
+    const h = harness()
+    seed(h.log, h.session.id, [{ id: 't1', input: '项目里的关键词', text: 'ok' }])
+    const chat = h.store.createSession({
+      mode: 'chat',
+      projectId: h.project.id,
+      title: '闲聊',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+    })
+
+    expect(searchSessions({ store: h.store, log: h.log }, '关键词', { mode: 'chat' }).hits).toHaveLength(0)
+    expect(searchSessions({ store: h.store, log: h.log }, '关键词', { projectId: 'other' }).hits).toHaveLength(0)
+    expect(searchSessions({ store: h.store, log: h.log }, '   ')).toEqual({
+      hits: [],
+      scanned: 0,
+      skipped: 0,
+      truncated: false,
+    })
+    void chat
+  })
+})
+
+describe('makeSnippet', () => {
+  it('folds whitespace and reports the highlight offset inside the snippet', () => {
+    const text = '第一行\n\n第二行 里有   关键词 还有后文'
+    const index = text.indexOf('关键词')
+    const { snippet, matchStart } = makeSnippet(text, index, '关键词'.length, 6)
+
+    expect(snippet).not.toContain('\n')
+    expect(snippet.slice(matchStart, matchStart + 3)).toBe('关键词')
+  })
+
+  it('marks truncation on both sides', () => {
+    const text = `${'a'.repeat(100)}needle${'b'.repeat(100)}`
+    const { snippet, matchStart } = makeSnippet(text, 100, 6, 10)
+
+    expect(snippet.startsWith('…')).toBe(true)
+    expect(snippet.endsWith('…')).toBe(true)
+    expect(snippet.slice(matchStart, matchStart + 6)).toBe('needle')
+  })
+})
+
+describe('export', () => {
+  it('writes a readable markdown with turns, changes and the scope note', () => {
+    const h = harness()
+    h.log.appendTurnStart(h.session.id, 't1', '修一下启动')
+    h.log.appendTurnEnd(h.session.id, {
+      id: 't1',
+      text: '改好了',
+      status: 'done',
+      changes: [{ path: '/p/src/app.ts', added: 3, removed: 1 }],
+      deliverables: [{ path: 'src/app.ts', note: '修好了启动' }],
+    })
+
+    const markdown = exportSessionMarkdown({ store: h.store, log: h.log }, h.session.id)
+
+    expect(markdown).toContain('# 修复启动问题')
+    expect(markdown).toContain('## 第 1 轮')
+    expect(markdown).toContain('> 修一下启动')
+    expect(markdown).toContain('src/app.ts` +3/-1')
+    expect(markdown).toContain('修好了启动')
+    expect(markdown).toContain('不含思维链、diff 全文、附件内容')
+  })
+
+  it('exports JSON with a format version and the full turns', () => {
+    const h = harness()
+    seed(h.log, h.session.id, [{ id: 't1', input: '问', text: '答' }])
+
+    const parsed = JSON.parse(exportSessionJson({ store: h.store, log: h.log }, h.session.id)) as {
+      formatVersion: number
+      turns: Array<{ id: string }>
+    }
+
+    expect(parsed.formatVersion).toBe(1)
+    expect(parsed.turns.map((turn) => turn.id)).toEqual(['t1'])
+  })
+
+  it('rejects an unknown session', () => {
+    const h = harness()
+    expect(() => exportSessionMarkdown({ store: h.store, log: h.log }, 'missing')).toThrow('会话不存在')
+  })
+})

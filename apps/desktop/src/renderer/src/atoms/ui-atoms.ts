@@ -165,3 +165,14 @@ export const quitModeAtom = atom<QuitMode>(preloadedPrefs()?.quitMode ?? 'confir
 
 /** 长按退出的按住时长（ms）；只有 quitMode 为 hold 时生效。 */
 export const quitHoldMsAtom = atom<number>(preloadedPrefs()?.quitHoldMs ?? DEFAULT_QUIT_HOLD_MS)
+
+/** 会话检索弹层是否打开（⌘F 或对话头部的搜索按钮）。 */
+export const searchOpenAtom = atom<boolean>(false)
+
+/**
+ * 检索结果要跳到的那一轮。
+ *
+ * 单独用一个 atom 而不是塞进消息状态：跳转是一次性意图，ChatView 滚过去之后
+ * 就该清空；留在消息里会让“重新打开会话”又莫名其妙跳一次。
+ */
+export const focusTurnAtom = atom<string | null>(null)

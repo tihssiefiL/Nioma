@@ -1,0 +1,126 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { ProjectSessionStore } from './project-session-store'
+import { SessionLog } from './session-log'
+import { collectDiagnostics, extractErrorCode, formatDiagnostics } from './diagnostics'
+
+let dir: string | null = null
+
+afterEach(() => {
+  if (dir) rmSync(dir, { recursive: true, force: true })
+  dir = null
+})
+
+function harness() {
+  dir = mkdtempSync(join(tmpdir(), 'nioma-diag-'))
+  const store = new ProjectSessionStore(join(dir, 'projects.json'))
+  const root = join(dir, 'project')
+  mkdirSync(root, { recursive: true })
+  const project = store.createProject({ name: 'Demo', root })
+  const log = new SessionLog(join(dir, 'sessions'))
+  const session = store.createSession({
+    projectId: project.id,
+    title: '启动问题',
+    channelId: 'ch-1',
+    modelId: 'm-1',
+  })
+  return { store, log, session, project }
+}
+
+function collect(store: ProjectSessionStore, log: SessionLog) {
+  return collectDiagnostics({
+    appVersion: '0.1.0',
+    platform: 'darwin',
+    arch: 'arm64',
+    electron: '45.0.0',
+    node: '24.23.0',
+    startedAt: 0,
+    runtime: 'idle',
+    channels: 2,
+    schedules: { total: 3, enabled: 1 },
+    sections: { store, log },
+    now: () => 600_000,
+  })
+}
+
+describe('diagnostics', () => {
+  it('extracts stable codes and ignores prose', () => {
+    expect(extractErrorCode('TOOL_TIMEOUT: 工具调用超时，已中止（15s）')).toBe('TOOL_TIMEOUT')
+    expect(extractErrorCode('模型回复了普通文字，没有错误码')).toBeUndefined()
+    expect(extractErrorCode('vite: 构建失败')).toBeUndefined()
+  })
+
+  it('counts failures, orders codes by frequency and keeps the newest failures', () => {
+    const h = harness()
+    h.log.appendTurnStart(h.session.id, 't1', '跑测试')
+    h.log.appendTurnEnd(h.session.id, {
+      id: 't1',
+      text: 'RUN_FAILED: 本轮运行失败（网关 502）',
+      status: 'failed',
+      changes: [],
+    })
+    h.log.appendTurnStart(h.session.id, 't2', '再跑一次')
+    h.log.appendTurnEnd(h.session.id, {
+      id: 't2',
+      text: 'RUN_FAILED: 本轮运行失败（超时）',
+      status: 'failed',
+      changes: [],
+    })
+    h.log.appendTurnStart(h.session.id, 't3', '改个文件')
+    h.log.appendTurnEnd(h.session.id, {
+      id: 't3',
+      text: 'TOOL_TIMEOUT: 工具调用超时',
+      status: 'failed',
+      changes: [],
+    })
+
+    const report = collect(h.store, h.log)
+
+    expect(report.errorCodes.map((item) => `${item.code}:${item.count}`)).toEqual([
+      'RUN_FAILED:2',
+      'TOOL_TIMEOUT:1',
+    ])
+    expect(report.recentFailures).toHaveLength(3)
+    expect(report.counts).toMatchObject({ sessions: 1, agentSessions: 1, chatSessions: 0, channels: 2 })
+    expect(report.environment.uptimeMinutes).toBe(10)
+  })
+
+  it('ignores a session whose log cannot be read', () => {
+    const h = harness()
+    h.store.createSession({
+      id: 'broken',
+      projectId: h.project.id,
+      title: '坏掉的会话',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+    })
+
+    const report = collect(h.store, h.log)
+
+    expect(report.counts.sessions).toBe(2)
+    expect(report.recentFailures).toHaveLength(0)
+  })
+
+  it('formats a summary that carries no conversation content', () => {
+    const h = harness()
+    h.log.appendTurnStart(h.session.id, 't1', '这是我的私密提问')
+    h.log.appendTurnEnd(h.session.id, {
+      id: 't1',
+      text: 'RUN_FAILED: 本轮运行失败（细节不宜外传）',
+      status: 'failed',
+      changes: [],
+    })
+
+    const text = formatDiagnostics(collect(h.store, h.log))
+
+    expect(text).toContain('Nioma 诊断摘要')
+    expect(text).toContain('`RUN_FAILED` × 1')
+    expect(text).toContain('「启动问题」')
+    // 提示词与失败细节都不该出现在摘要里。
+    expect(text).not.toContain('私密提问')
+    expect(text).not.toContain('细节不宜外传')
+    expect(text).toContain('没有提示词、文件内容、命令参数或密钥')
+  })
+})

@@ -148,6 +148,16 @@ export const DEFAULT_TOOL_TIMEOUT_MS = 120_000
 
 const TOOL_TIMEOUT_MS: Record<string, number> = {
   bash: 600_000,
+  /**
+   * 启动器只负责把命令交出去，几毫秒就返回；真正的时长由作业自己承担，
+   * 所以不套用调用预算（0 = 不限制）。
+   */
+  bash_background: 0,
+  /**
+   * 持久 shell 的单条命令允许最长 600s（工具自己按 1–600s 截断），
+   * 外层预算必须比它大，否则会在命令结束前先被砍掉。
+   */
+  shell_run: 660_000,
   ask_user: 660_000,
   delegate_agent: 660_000,
   delegate_agents: 660_000,
@@ -231,5 +241,54 @@ export function withTimeout(tool: ToolDefinition, timeoutMs: number): ToolDefini
     }
   }
 
+  return { ...tool, execute }
+}
+
+/**
+ * Tools that must not run until the plan for this run is approved.
+ *
+ * `write` / `edit` only: they mutate the workspace unconditionally. `bash`
+ * is deliberately not gated — most invocations are inspection (`ls`, `git
+ * status`, `bun run test`), and forcing a plan before those would tax every
+ * read-only task. Commands with real side effects already stop at the command
+ * policy and approval gate, which is a per-command decision and strictly
+ * narrower than a per-task plan.
+ */
+export const PLAN_GATED_TOOLS = new Set(['write', 'edit'])
+
+export interface PlanGateOptions {
+  /** The approved plan id for this run, or undefined while none is approved. */
+  approvedPlan: () => string | undefined
+}
+
+/**
+ * Block plan-gated tools until `propose_plan` has been approved.
+ *
+ * Returns a readable error result rather than throwing: the model needs to read
+ * why the write did not happen so it can call `propose_plan` and continue in
+ * the same turn. The result is not counted as a tool failure by the UI because
+ * nothing was executed.
+ */
+export function withPlanGate(tool: ToolDefinition, options: PlanGateOptions): ToolDefinition {
+  if (!PLAN_GATED_TOOLS.has(tool.name)) return tool
+
+  const execute: Execute = async (toolCallId, args, signal, onUpdate, ctx) => {
+    if (options.approvedPlan()) {
+      return tool.execute(toolCallId, args, signal, onUpdate, ctx)
+    }
+    return {
+      content: [
+        {
+          type: 'text' as const,
+          text:
+            `${describeError('PLAN_REQUIRED')}。\n\n` +
+            '先调用 propose_plan 提交目标、步骤、涉及范围与验收方式；用户批准后再执行本次写入。' +
+            '只读调查（read / grep / find）与查询类命令不受限制。',
+        },
+      ],
+      details: undefined,
+      isError: true,
+    }
+  }
   return { ...tool, execute }
 }

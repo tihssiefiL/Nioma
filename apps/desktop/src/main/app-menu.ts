@@ -109,6 +109,7 @@ export function installAppMenu(options: AppMenuOptions): void {
         { label: '粘贴', role: 'paste' },
         { label: '全选', role: 'selectAll' },
         { type: 'separator' },
+        { label: '搜索对话…', ...acceleratorOf('search-sessions'), click: command('search-sessions') },
         { label: '聚焦输入框', ...acceleratorOf('focus-composer'), click: command('focus-composer') },
       ],
     },

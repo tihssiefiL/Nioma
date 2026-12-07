@@ -1,13 +1,17 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
+  SESSION_FORMAT_VERSION,
   THINKING_CHAR_LIMIT,
+  describeError,
   type AttachmentInfo,
   type ChangedFile,
   type InteractionSource,
   type InteractionVerdict,
   type PersistedTurnStatus,
+  type SessionLogHeader,
   type ToolStep,
+  type TurnDeliverable,
   type TurnInteraction,
   type TurnRecord,
   type TurnThinking,
@@ -30,6 +34,8 @@ interface TurnEndEvent {
   status: PersistedTurnStatus
   changes: ChangedFile[]
   steps: ToolStep[]
+  /** `present` 声明的交付物；缺省表示模型没有声明（不是“没有交付”）。 */
+  deliverables?: TurnDeliverable[]
   usage?: Usage
   /** Runtime-measured turn timing; absent in events written before it existed. */
   startedAt?: number
@@ -101,6 +107,113 @@ export interface SessionLogView {
   turns: TurnRecord[]
   /** 日志里出现过分支点（会话被回退过）。 */
   branched: boolean
+  /**
+   * 这份日志按哪一版格式读取（读不到 header 的老日志按 v0 处理）。
+   * 回退、分叉、导出等需要判断“这条历史是怎么写的”时用它，而不是猜字段。
+   */
+  formatVersion: number
+  /**
+   * 无法解析、被跳过的行数。大于 0 说明文件被截断或手改过，
+   * 其余可读轮次仍照常返回 —— 局部损坏不吞掉整份历史，但也不假装完整。
+   */
+  damagedLines: number
+}
+
+/** 引入 header 之前写下的日志：没有版本行，按 v0 读取再由迁移链升级。 */
+const LEGACY_SESSION_FORMAT_VERSION = 0
+
+interface ParsedSessionLog {
+  formatVersion: number
+  damagedLines: number
+  events: SessionEvent[]
+}
+
+/**
+ * 事件迁移链：每一步只把旧形状升到下一版，读取逻辑本身不背历史兼容。
+ *
+ * v0 → v1 是恒等变换：v0 只是缺 header，事件字段与 v1 相同，新增字段在读取侧
+ * 本来就允许缺省。以后改事件形状时在这里插一步，并补一条旧样本测试。
+ */
+const SESSION_EVENT_MIGRATIONS: Record<number, (events: SessionEvent[]) => SessionEvent[]> = {
+  0: (events) => events,
+}
+
+/**
+ * 逐行解析成事件，同时确认格式版本与损坏行数。
+ *
+ * 版本高于当前程序时直接拒绝：静默忽略未知事件会让“没读到”伪装成“没有”，
+ * 那比打不开更危险。低版本交给迁移链，缺 header 的老文件按 v0 处理。
+ */
+function parseSessionLog(text: string): ParsedSessionLog {
+  const events: SessionEvent[] = []
+  let formatVersion = LEGACY_SESSION_FORMAT_VERSION
+  let damagedLines = 0
+  let sawContent = false
+
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+
+    let raw: unknown
+    try {
+      raw = JSON.parse(line)
+    } catch {
+      damagedLines += 1
+      continue
+    }
+    if (typeof raw !== 'object' || raw === null) {
+      damagedLines += 1
+      continue
+    }
+
+    const event = raw as { type?: unknown; formatVersion?: unknown }
+    if (typeof event.type !== 'string') {
+      damagedLines += 1
+      continue
+    }
+
+    if (event.type === 'session/header') {
+      // 只认第一行。中段出现的 header 说明文件被拼接或手改过：不能据此改版本，
+      // 也不该把整份历史判死，按损坏行计数后继续读后面的事件。
+      if (sawContent) {
+        damagedLines += 1
+        continue
+      }
+      const version = event.formatVersion
+      if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) {
+        damagedLines += 1
+        continue
+      }
+      if (version > SESSION_FORMAT_VERSION) {
+        throw new Error(
+          describeError(
+            'SESSION_FORMAT_UNSUPPORTED',
+            `日志版本 v${version}，当前最高支持 v${SESSION_FORMAT_VERSION}`,
+          ),
+        )
+      }
+      formatVersion = version
+      sawContent = true
+      continue
+    }
+
+    sawContent = true
+    events.push(event as SessionEvent)
+  }
+
+  return { formatVersion, damagedLines, events }
+}
+
+/** 把解析到的事件升到当前版本；缺少某一步迁移属于程序缺陷，不静默跳过。 */
+function migrateSessionEvents(parsed: ParsedSessionLog): SessionEvent[] {
+  let events = parsed.events
+  for (let version = parsed.formatVersion; version < SESSION_FORMAT_VERSION; version += 1) {
+    const migrate = SESSION_EVENT_MIGRATIONS[version]
+    if (!migrate) {
+      throw new Error(`会话记录迁移缺失：v${version} → v${version + 1}`)
+    }
+    events = migrate(events)
+  }
+  return events
 }
 
 /** 读日志时需要外部告知的事实。 */
@@ -138,6 +251,7 @@ export class SessionLog {
       status: PersistedTurnStatus
       changes: ChangedFile[]
       steps?: ToolStep[]
+      deliverables?: TurnDeliverable[]
       usage?: Usage
       startedAt?: number
       durationMs?: number
@@ -159,6 +273,9 @@ export class SessionLog {
       status: turn.status,
       changes: turn.changes,
       steps: turn.steps ?? [],
+      ...(turn.deliverables && turn.deliverables.length > 0
+        ? { deliverables: turn.deliverables }
+        : {}),
       ...(turn.usage ? { usage: turn.usage } : {}),
       ...(turn.startedAt !== undefined ? { startedAt: turn.startedAt } : {}),
       ...(turn.durationMs !== undefined ? { durationMs: turn.durationMs } : {}),
@@ -257,7 +374,26 @@ export class SessionLog {
   }
 
   /**
-   * 解析日志为“当前分支 + 分支标记”。
+   * 解析日志为“当前分支 + 分支标记 + 格式事实”。
+   *
+   * 读取分三步：先逐行解析并确认版本（见 {@link parseSessionLog}），再把旧版本
+   * 事件升到当前版本，最后折叠成轮次。版本不支持时抛 `SESSION_FORMAT_UNSUPPORTED`
+   * 而不是返回空列表：空列表会让“读不了”看起来像“没有对话”。
+   */
+  readSession(sessionId: string, options: ReadSessionOptions = {}): SessionLogView {
+    const path = this.pathFor(sessionId)
+    if (!existsSync(path)) {
+      return { turns: [], branched: false, formatVersion: SESSION_FORMAT_VERSION, damagedLines: 0 }
+    }
+
+    const parsed = parseSessionLog(readFileSync(path, 'utf8'))
+    const events = migrateSessionEvents(parsed)
+    const { turns, branched } = this.foldEvents(events, options)
+    return { turns, branched, formatVersion: parsed.formatVersion, damagedLines: parsed.damagedLines }
+  }
+
+  /**
+   * 把当前版本的事件折叠成轮次。
    *
    * 遍历时维护一个 `visible` 序列：普通事件追加，`turn/branch` 把尾部截掉。
    * 这样多次回退、回退后再发新消息都能自然叠加，不需要递归回溯。
@@ -268,10 +404,10 @@ export class SessionLog {
    * 和“这轮已经死了”，只有调用方知道，所以是否当成中断由 `activeSession`
    * 决定。
    */
-  readSession(sessionId: string, options: ReadSessionOptions = {}): SessionLogView {
-    const path = this.pathFor(sessionId)
-    if (!existsSync(path)) return { turns: [], branched: false }
-
+  private foldEvents(
+    events: SessionEvent[],
+    options: ReadSessionOptions,
+  ): { turns: TurnRecord[]; branched: boolean } {
     const starts = new Map<string, { input: string; attachments?: AttachmentInfo[]; at: number }>()
     const ends = new Map<string, Omit<TurnEndEvent, 'type' | 'turnId'>>()
     const reverted = new Map<string, Set<string>>()
@@ -282,16 +418,7 @@ export class SessionLog {
     const seen = new Set<string>()
     let branched = false
 
-    for (const line of readFileSync(path, 'utf8').split('\n')) {
-      if (!line.trim()) continue
-
-      let event: SessionEvent
-      try {
-        event = JSON.parse(line) as SessionEvent
-      } catch {
-        continue
-      }
-
+    for (const event of events) {
       if (event.type === 'turn/start') {
         starts.set(event.turnId, {
           input: event.input,
@@ -310,6 +437,9 @@ export class SessionLog {
           status: event.status,
           changes: event.changes,
           steps: event.steps,
+          ...(Array.isArray(event.deliverables) && event.deliverables.length > 0
+            ? { deliverables: event.deliverables }
+            : {}),
           ...(event.usage ? { usage: event.usage } : {}),
           ...(typeof event.startedAt === 'number' ? { startedAt: event.startedAt } : {}),
           ...(typeof event.durationMs === 'number' ? { durationMs: event.durationMs } : {}),
@@ -410,6 +540,7 @@ export class SessionLog {
         status: end.status,
         changes,
         steps: Array.isArray(end.steps) ? end.steps : [],
+        ...(end.deliverables ? { deliverables: end.deliverables } : {}),
         ...(end.usage ? { usage: end.usage } : {}),
         startedAt: startedAt ?? end.at,
         finishedAt: end.at,
@@ -426,10 +557,28 @@ export class SessionLog {
     return { turns, branched }
   }
 
+  /**
+   * 追加一条事件。
+   *
+   * 新会话先写入 header，让磁盘上第一行就是格式版本；老会话不回溯补写，
+   * 否则要么在末尾插一条中段 header（读取侧会当损坏行忽略），要么重写整份大文件。
+   */
   private append(sessionId: string, event: SessionEvent): void {
     const path = this.pathFor(sessionId)
     mkdirSync(dirname(path), { recursive: true })
+    this.ensureHeader(path)
     appendFileSync(path, `${JSON.stringify(event)}\n`, 'utf8')
+  }
+
+  /** 文件不存在或为空时写入当前格式版本，已有内容一律不动。 */
+  private ensureHeader(path: string): void {
+    if (existsSync(path) && statSync(path).size > 0) return
+    const header: SessionLogHeader = {
+      type: 'session/header',
+      formatVersion: SESSION_FORMAT_VERSION,
+      createdAt: Date.now(),
+    }
+    writeFileSync(path, `${JSON.stringify(header)}\n`, 'utf8')
   }
 
   private pathFor(sessionId: string): string {

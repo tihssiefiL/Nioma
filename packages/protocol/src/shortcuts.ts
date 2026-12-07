@@ -16,6 +16,7 @@ export type ShortcutId =
   | 'open-settings'
   | 'toggle-side-panel'
   | 'focus-composer'
+  | 'search-sessions'
   | 'summon'
 
 /**
@@ -85,6 +86,13 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
     label: '聚焦输入框',
     description: '把光标放到对话输入框，不用再点一下',
     defaultAccelerator: 'CmdOrCtrl+L',
+    scope: 'menu',
+  },
+  {
+    id: 'search-sessions',
+    label: '搜索对话',
+    description: '在当前分支的历史对话里搜关键词，回车跳到对应轮次',
+    defaultAccelerator: 'CmdOrCtrl+F',
     scope: 'menu',
   },
   {

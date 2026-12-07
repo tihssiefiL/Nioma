@@ -5,6 +5,8 @@ import {
   type AskUserAnswer,
   type ApprovalPayload,
   type AskUserPayload,
+  type PlanAnswer,
+  type PlanPayload,
   type RuntimeEvent,
 } from '@nioma/protocol'
 import { InteractionBroker, type SettledInteraction } from './interaction-broker'
@@ -41,7 +43,9 @@ function askPayload(overrides: Partial<AskUserPayload> = {}): AskUserPayload {
   }
 }
 
-function setup(overrides: { approvalTimeoutMs?: number; askUserTimeoutMs?: number } = {}) {
+function setup(
+  overrides: { approvalTimeoutMs?: number; askUserTimeoutMs?: number; planTimeoutMs?: number } = {},
+) {
   const events: RuntimeEvent[] = []
   const settled: SettledInteraction[] = []
   const broker = new InteractionBroker({
@@ -320,5 +324,95 @@ describe('settled records', () => {
     const pending = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))
     expect(broker.respond('a1', { decision: 'once' })).toBe(true)
     await expect(pending).resolves.toMatchObject({ decision: 'once' })
+  })
+})
+
+function planPayload(overrides: Partial<PlanPayload> = {}): PlanPayload {
+  return {
+    sessionId: 'session-1',
+    runId: 'run-1',
+    goal: '给设置页加一个开关',
+    steps: ['读现有设置结构', '加开关并持久化'],
+    scope: ['src/components/SettingsView.tsx'],
+    verification: ['bun run test'],
+    timeoutMs: 5000,
+    ...overrides,
+  }
+}
+
+describe('plan approval', () => {
+  it('shows the plan and resolves an approval with a plan id', async () => {
+    const { broker, events, settled } = setup()
+    const pending = broker.handleHostRequest(
+      createHostRequest('p1', 'planApproval', planPayload()),
+    )
+
+    const requested = events.find((event) => event.type === 'interaction.requested')
+    if (requested?.type === 'interaction.requested') {
+      expect(requested.interaction.kind).toBe('plan')
+    }
+    expect(broker.isPlanBypassed('session-1')).toBe(false)
+
+    expect(broker.respond('p1', { decision: 'approve' })).toBe(true)
+    const answer = (await pending) as PlanAnswer
+
+    expect(answer).toEqual({ decision: 'approve', source: 'user', planId: 'p1' })
+    expect(settled.at(-1)).toMatchObject({
+      kind: 'plan',
+      verdict: 'approved',
+      plan: { goal: '给设置页加一个开关', steps: ['读现有设置结构', '加开关并持久化'] },
+    })
+    // Approving one plan must not silently disable the gate for the session.
+    expect(broker.isPlanBypassed('session-1')).toBe(false)
+  })
+
+  it('returns the user feedback on rejection and keeps the gate closed', async () => {
+    const { broker, settled } = setup()
+    const pending = broker.handleHostRequest(
+      createHostRequest('p1', 'planApproval', planPayload()),
+    )
+
+    expect(broker.respond('p1', { decision: 'reject', feedback: '别动配置文件' })).toBe(true)
+    const answer = (await pending) as PlanAnswer
+
+    expect(answer).toEqual({ decision: 'reject', source: 'user', feedback: '别动配置文件' })
+    expect(answer.planId).toBeUndefined()
+    expect(settled.at(-1)).toMatchObject({ kind: 'plan', verdict: 'denied' })
+    expect(broker.isPlanBypassed('session-1')).toBe(false)
+  })
+
+  it('remembers "本会话不用再问" and forgets it when the session is deleted', async () => {
+    const { broker, settled } = setup()
+    const pending = broker.handleHostRequest(
+      createHostRequest('p1', 'planApproval', planPayload()),
+    )
+
+    broker.respond('p1', { decision: 'skip-session' })
+    const answer = (await pending) as PlanAnswer
+
+    expect(answer).toMatchObject({ decision: 'skip-session', source: 'session-allowlist' })
+    expect(broker.isPlanBypassed('session-1')).toBe(true)
+    expect(settled.at(-1)).toMatchObject({ kind: 'plan', verdict: 'approved' })
+
+    broker.clearSession('session-1')
+    expect(broker.isPlanBypassed('session-1')).toBe(false)
+  })
+
+  it('treats a timeout as "not approved" instead of consent', async () => {
+    const { broker } = setup({ planTimeoutMs: 20 })
+    const answer = (await broker.handleHostRequest(
+      createHostRequest('p1', 'planApproval', planPayload({ timeoutMs: 20 })),
+    )) as PlanAnswer
+
+    expect(answer).toEqual({ decision: 'reject', source: 'timeout' })
+    expect(broker.isPlanBypassed('session-1')).toBe(false)
+  })
+
+  it('rejects a verdict that does not belong to a plan dialog', () => {
+    const { broker } = setup()
+    void broker.handleHostRequest(createHostRequest('p1', 'planApproval', planPayload()))
+
+    expect(broker.respond('p1', { decision: 'once' })).toBe(false)
+    expect(broker.listPending()).toHaveLength(1)
   })
 })

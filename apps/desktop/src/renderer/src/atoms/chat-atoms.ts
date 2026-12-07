@@ -4,6 +4,7 @@ import type {
   ChangedFile,
   RuntimeEvent,
   ToolStep,
+  TurnDeliverable,
   TurnInteraction,
   Usage,
 } from '@nioma/protocol'
@@ -22,6 +23,8 @@ export interface ChatMessage {
   attachments?: AttachmentInfo[]
   /** File changes produced by this assistant turn; restored with history. */
   changes?: ChangedFile[]
+  /** 模型用 present 声明的交付物；与 changes 对账后展示，不在这里合并。 */
+  deliverables?: TurnDeliverable[]
   /** Token/cache totals and context snapshot produced by this assistant turn. */
   usage?: Usage
   /** Epoch ms this turn began; drives the live clock while streaming. */

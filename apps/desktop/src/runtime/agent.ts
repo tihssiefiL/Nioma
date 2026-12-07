@@ -6,6 +6,7 @@ import {
   createRuntimeResponse,
   DELEGATION_DEFAULT_TIMEOUT_MS,
   describeError,
+  MAX_DELIVERABLES,
   isRuntimeRequest,
   isRuntimeResponse,
   type AgentChannel,
@@ -19,11 +20,13 @@ import {
   type HostPayloadMap,
   type HostResultMap,
   type McpRunPlan,
+  type PlanAnswer,
   type RuntimeEvent,
   type RuntimeAttachment,
   type RuntimeRequest,
   type RuntimeResponse,
   type ToolStep,
+  type TurnDeliverable,
   type Usage,
   type WebSearchResult,
 } from '@nioma/protocol'
@@ -33,13 +36,13 @@ import {
   buildProviderRegistration,
   registrationApiKey,
 } from '../main/services/channel-model'
-import type { AgentSession, ExtensionFactory } from '@earendil-works/pi-coding-agent'
+import type { AgentSession, ExtensionFactory, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { toReal, type WorkspaceGrant } from '../main/services/workspace'
 import { getConfigDir, getPiAgentDir } from '../main/config-paths'
 import { buildMcpRuntimePlan, type McpRuntimePlan } from '../main/services/mcp-plan'
-import { compactToolInput, summarizeToolResult } from '../main/services/tool-events'
+import { compactToolInput, extractText, summarizeToolResult } from '../main/services/tool-events'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
-import { createToolGuard, timeoutForTool, withSpill, withTimeout } from '../main/services/tool-governance'
+import { createToolGuard, timeoutForTool, withPlanGate, withSpill, withTimeout } from '../main/services/tool-governance'
 import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
@@ -48,6 +51,12 @@ import { createAskUserTool } from '../main/services/granted-ask-user'
 import { createMemoryTools } from '../main/services/memory-tools'
 import { createTodoTools } from '../main/services/todo-tools'
 import { createTaskTools } from '../main/services/task-tools'
+import { createPlanTool, type ProposedPlan } from '../main/services/plan-tools'
+import { createPresentTool } from '../main/services/present-tools'
+import { BackgroundJobs } from '../main/services/background-jobs'
+import { createBackgroundJobTools } from '../main/services/background-job-tools'
+import { PersistentShell } from '../main/services/persistent-shell'
+import { createShellTools } from '../main/services/persistent-shell-tools'
 import { createDelegationTools } from '../main/services/granted-delegation'
 import { ProcessRegistry, processRegistryPath } from '../main/services/process-registry'
 import { appendAudit } from '../main/services/audit-log'
@@ -88,6 +97,8 @@ export interface AgentRunOptions {
   context?: AgentContext
   /** Chat mode runs with an empty tool allowlist (pure conversation). */
   mode?: SessionMode
+  /** 会话要求先交方案：write/edit 在 propose_plan 获批前不可用。 */
+  planApproval?: boolean
   /** MCP servers this run may use; absent means none. */
   mcp?: McpRunPlan
   /** Branch position this turn continues from (see `startRun.piStartLeafId`). */
@@ -106,6 +117,16 @@ let port: Electron.MessagePortMain | null = null
  * already keyed by runId/sessionId, so only the bookkeeping lived here.
  */
 const runs = new Map<string, ActiveRun>()
+/**
+ * 后台作业：进程内存储，跨轮存活。应用退出（shutdown）时统一中止，
+ * 不承诺重启后恢复——那需要独立守护进程与输出日志，不在首版范围内。
+ */
+const backgroundJobs = new BackgroundJobs()
+/**
+ * 持久 shell：一个会话一条，跨轮存活。应用退出时统一 dispose；
+ * 与后台作业一样不跨重启恢复。
+ */
+const shells = new Map<string, PersistentShell>()
 /** Sessions whose transcript is being rewritten by a manual compaction. */
 const compacting = new Set<string>()
 /**
@@ -121,6 +142,8 @@ const hostPending = new Map<
 >()
 const HOST_REQUEST_TIMEOUT_MS = 45_000
 const APPROVAL_TIMEOUT_MS = 120_000
+/** 方案审批与 ask_user 同量级：读一遍计划需要时间，但不能无限等。 */
+const PLAN_TIMEOUT_MS = 900_000
 const ASK_USER_TIMEOUT_MS = 600_000
 
 /** One ownership ledger per session; kept for app-exit cleanup. */
@@ -514,6 +537,18 @@ async function runAgent(
     // 读类工具（read / grep / find）可以进引用目录；写类与 bash 不行：
     // `assertInsideGrant` 只看前缀不看 mode，把只读引用交给 bash 等于允许
     // 在外部目录里 rm / git checkout，只读语义就失效了。
+    // 方案门禁：本轮已批准的计划 id。空值表示还没有任何方案获批，
+    // 此时 write/edit 会被 `withPlanGate` 拦下并提示先提交方案。
+    let approvedPlanId: string | undefined
+    // 本轮模型声明的交付物：只记账，不参与工具执行。宿主负责与改动对账。
+    const deliverables: TurnDeliverable[] = []
+    // 只有宿主要求方案时才拦：用户选了“本会话不用再问”后，宿主以
+    // planApproval=false 起跑，这里就不加包装，避免永远拦住写入。
+    const planGate =
+      options.planApproval === true
+        ? (tool: ToolDefinition) => withPlanGate(tool, { approvedPlan: () => approvedPlanId })
+        : (tool: ToolDefinition) => tool
+
     const rawTools = [
       createGrantedReadTool(readGrants, pi),
       createGrantedGrepTool(readGrants, pi),
@@ -632,7 +667,100 @@ async function runAgent(
           return Array.isArray(result?.results) ? result.results : []
         },
       }),
+      // 方案审批：改文件前先把“要做什么”交给用户点头。批准结果只影响本轮，
+      // 用户下一次发消息时重新征询（除非选了“本会话不用再问”）。
+      createPlanTool(pi, typebox, {
+        required: () => options.planApproval === true,
+        request: async (plan: ProposedPlan) => {
+          const answer = (await requestHost(
+            'planApproval',
+            { sessionId, runId, ...plan, timeoutMs: PLAN_TIMEOUT_MS },
+            PLAN_TIMEOUT_MS + 15_000,
+          )) as PlanAnswer
+          return answer ?? { decision: 'reject', source: 'cancelled' }
+        },
+        onApproved: (planId) => {
+          approvedPlanId = planId
+        },
+      }),
+      // 交付声明：不写文件，只把“这次交付了什么”记进本轮记录。
+      createPresentTool(pi, typebox, {
+        onPresent: (items) => {
+          for (const item of items) {
+            const existing = deliverables.find((entry) => entry.path === item.path)
+            if (existing) {
+              existing.note = item.note
+              continue
+            }
+            if (deliverables.length >= MAX_DELIVERABLES) break
+            deliverables.push(item)
+          }
+          return deliverables.map((item) => ({ ...item }))
+        },
+      }),
     ]
+
+    // 后台作业复用同一个 bash 工具：授权、危险命令确认、沙箱与进程记账都走
+    // 既有那条路，这里只把输出转进作业缓冲，并让工具立刻返回。
+    const bashTool = rawTools.find((tool) => tool.name === 'bash')
+    if (bashTool) {
+      rawTools.push(
+        ...createBackgroundJobTools(pi, typebox, {
+          store: backgroundJobs,
+          sessionId,
+          newId: () => `job-${randomUUID().slice(0, 8)}`,
+          run: async (command, signal, onChunk) => {
+            // Pi 的 bash 以“累计快照 + 节流”回调输出，所以只追加新增的后缀；
+            // 快照变短（截断/重排）时重置游标，避免把旧内容重复写进作业。
+            let seen = 0
+            const outcome = await bashTool.execute(
+              `bg-${randomUUID().slice(0, 8)}`,
+              { command } as never,
+              signal,
+              (update) => {
+                const text = extractText(update?.content)
+                if (!text) return
+                if (text.length > seen) {
+                  onChunk(text.slice(seen))
+                  seen = text.length
+                } else if (text.length < seen) {
+                  seen = text.length
+                }
+              },
+              undefined as never,
+            )
+            if (outcome.isError) {
+              throw new Error(extractText(outcome.content) || '命令执行失败')
+            }
+            // The settled snapshot may hold a wider window than the last
+            // throttled update; append whatever the stream had not delivered.
+            const finalText = extractText(outcome.content)
+            if (finalText.length > seen) onChunk(finalText.slice(seen))
+          },
+        }),
+      )
+    }
+
+    // 持久 shell：cd / 环境变量跨轮保留。复用与前台 bash 同一套授权与沙箱，
+    // 只是把 shell 本身留在内存里；不引入 PTY，因此全屏 TUI 程序不支持。
+    rawTools.push(
+      ...createShellTools(pi, typebox, {
+        root: () => options.grants[0]?.root ?? '.',
+        shell: () => {
+          const existing = shells.get(sessionId)
+          if (existing) return existing
+          const shell = new PersistentShell({
+            root: options.grants[0]?.root ?? '.',
+            writeRoots: options.grants
+              .filter((grant) => grant.mode === 'write')
+              .map((grant) => toReal(grant.root)),
+            allowedRoots: options.grants.map((grant) => toReal(grant.root)),
+          })
+          shells.set(sessionId, shell)
+          return shell
+        },
+      }),
+    )
 
     // Resume this conversation's Pi transcript so earlier turns stay in
     // context; the static Nioma framing rides the system prompt instead of
@@ -664,7 +792,7 @@ async function runAgent(
     const { resourceLoader, settingsManager } = await createContextLoader(
       pi,
       cwd,
-      buildSystemPreamble(options.context, options.mode),
+      buildSystemPreamble(options.context, options.mode, options.planApproval === true),
       mcp,
     )
 
@@ -709,6 +837,16 @@ async function runAgent(
               // 子会话派发。同样必须出现在白名单里，否则 Pi 会把它们过滤掉。
               'delegate_agent',
               'delegate_agents',
+              // 方案审批：门禁依赖它被模型看到，不能只在 customTools 里注册。
+              'propose_plan',
+              'present',
+              // 后台作业：启动 / 读输出 / 停止。
+              'bash_background',
+              'job_output',
+              'job_cancel',
+              // 持久 shell：cd/env 跨轮保留。
+              'shell_run',
+              'shell_reset',
               // `mcp__` entries make Pi filter MCP tools by this allowlist, so
               // only the chosen servers' tools are reachable (auto mode adds
               // `tool_search`, which loads deferred tools on demand).
@@ -718,7 +856,7 @@ async function runAgent(
         options.mode === 'chat'
           ? []
           : rawTools.map((tool) =>
-              guard(withTimeout(withSpill(tool, spillRoot), timeoutForTool(tool.name))),
+              guard(planGate(withTimeout(withSpill(tool, spillRoot), timeoutForTool(tool.name)))),
             ),
     })
 
@@ -873,6 +1011,7 @@ async function runAgent(
       text: dsmlFilter ? tidyStrippedText(stripDsmlBlocks(finalText)) : finalText,
       changes: collector.finalize(),
       steps: [...steps.values()],
+      ...(deliverables.length > 0 ? { deliverables: deliverables.map((item) => ({ ...item })) } : {}),
       usage: collectUsage(session),
       ...(reasoning.thinking ? { thinking: reasoning.thinking } : {}),
       ...(reasoning.redacted ? { thinkingRedacted: true } : {}),
@@ -1297,6 +1436,10 @@ function handleRequest(request: RuntimeRequest): void {
     }
 
     case 'shutdown': {
+      // 后台作业的进程组也要收干净：它们不属于任何一轮，不能靠 run 结束回收。
+      backgroundJobs.cancelAll()
+      for (const shell of shells.values()) shell.dispose()
+      shells.clear()
       // Reap only process groups recorded in our own ledgers, then exit.
       const ledgers = [...registries.values()]
       void Promise.all(ledgers.map((registry) => registry.shutdownAll()))

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { AttachmentInfo } from '@nioma/protocol'
+import { SESSION_FORMAT_VERSION, type AttachmentInfo } from '@nioma/protocol'
 import { ProjectSessionStore } from './project-session-store'
 import { SessionLog } from './session-log'
 import { forkSession, type ForkRuntime } from './session-fork'
@@ -132,9 +132,9 @@ describe('forkSession', () => {
     // a file the user already rolled back.
     expect(copied.some((event) => event.type === 'turn/revert')).toBe(true)
 
-    // Source untouched: still three turns and its own revert.
+    // Source untouched: still three turns and its own revert, plus the header.
     expect(h.log.readTurns(h.parentId)).toHaveLength(3)
-    expect(readLogLines(h, h.parentId)).toHaveLength(7)
+    expect(readLogLines(h, h.parentId)).toHaveLength(8)
   })
 
   it('copies reasoning sidecars only for the kept turns', async () => {
@@ -343,5 +343,22 @@ describe('forkSession', () => {
 
     expect(existsSync(h.log.dirFor('copy-1'))).toBe(false)
     expect(h.store.getSession('copy-1')).toBeUndefined()
+  })
+})
+
+describe('fork log format', () => {
+  it('writes its own format header instead of inheriting the source log', async () => {
+    const h = harness()
+    seedTurns(h)
+
+    await forkSession(
+      { store: h.store, sessionLog: h.log, runtime: fakeRuntime(), newId: () => 'copy-h' },
+      { sessionId: h.parentId },
+    )
+
+    const copied = readLogLines(h, 'copy-h')
+    expect(copied[0]).toMatchObject({ type: 'session/header' })
+    expect(copied.filter((event) => event.type === 'session/header')).toHaveLength(1)
+    expect(h.log.readSession('copy-h').formatVersion).toBe(SESSION_FORMAT_VERSION)
   })
 })

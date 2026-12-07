@@ -1,0 +1,187 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import {
+  SCHEDULE_HISTORY_LIMIT,
+  nextRunAt,
+  validateScheduleInput,
+  type Schedule,
+  type ScheduleInput,
+  type ScheduleRun,
+} from '@nioma/protocol'
+import { getConfigDir } from '../config-paths'
+
+interface ScheduleFile {
+  version: 1
+  items: Schedule[]
+}
+
+/**
+ * 定时任务存储：一个 JSON 文件，没有数据库。
+ *
+ * 与记忆、待办一致：文件只是投影，读进内存后所有改动整体原子写回。任务量是
+ * 个位数，不值得引入增量写与并发控制。
+ */
+export class ScheduleStore {
+  private items: Schedule[] = []
+
+  constructor(private readonly file: string = join(getConfigDir(), 'schedules.json')) {
+    this.load()
+  }
+
+  list(): Schedule[] {
+    return this.items.map((item) => ({ ...item, history: [...item.history] }))
+  }
+
+  get(id: string): Schedule | undefined {
+    const found = this.items.find((item) => item.id === id)
+    return found ? { ...found, history: [...found.history] } : undefined
+  }
+
+  create(input: ScheduleInput, now = Date.now()): Schedule {
+    const error = validateScheduleInput(input)
+    if (error) throw new Error(error)
+
+    const schedule: Schedule = {
+      ...normalize(input),
+      id: `sch-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      enabled: true,
+      createdAt: now,
+      updatedAt: now,
+      nextRunAt: nextRunAt(input, now),
+      history: [],
+    }
+    this.items.push(schedule)
+    this.save()
+    return { ...schedule, history: [] }
+  }
+
+  update(id: string, patch: Partial<ScheduleInput> & { enabled?: boolean }, now = Date.now()): Schedule {
+    const current = this.items.find((item) => item.id === id)
+    if (!current) throw new Error('定时任务不存在，请刷新列表')
+
+    const merged: ScheduleInput = { ...current, ...patch }
+    const error = validateScheduleInput(merged)
+    if (error) throw new Error(error)
+
+    const enabled = patch.enabled ?? current.enabled
+    const next: Schedule = {
+      ...current,
+      ...normalize(merged),
+      enabled,
+      updatedAt: now,
+      // 改排期或重新启用都要从“现在”重算，否则可能立刻补跑一次旧时间点。
+      nextRunAt:
+        patch.enabled !== undefined && patch.enabled !== current.enabled
+          ? nextRunAt(merged, now)
+          : sameTiming(current, merged)
+            ? current.nextRunAt
+            : nextRunAt(merged, now),
+    }
+    this.items = this.items.map((item) => (item.id === id ? next : item))
+    this.save()
+    return { ...next, history: [...next.history] }
+  }
+
+  remove(id: string): void {
+    this.items = this.items.filter((item) => item.id !== id)
+    this.save()
+  }
+
+  /** 触发后推进下一次时间；顺带记住目标会话。 */
+  advance(id: string, next: number, sessionId?: string, now = Date.now()): void {
+    this.patch(id, (item) => ({
+      ...item,
+      nextRunAt: next,
+      lastRunAt: now,
+      updatedAt: now,
+      ...(sessionId ? { sessionId } : {}),
+    }))
+  }
+
+  /** 追加一条运行记录，并把仍在 running 的记录按 id 结算。 */
+  pushRun(id: string, run: ScheduleRun): void {
+    this.patch(id, (item) => ({
+      ...item,
+      history: [run, ...item.history].slice(0, SCHEDULE_HISTORY_LIMIT),
+    }))
+  }
+
+  settleRun(runId: string, status: 'done' | 'failed', note?: string, now = Date.now()): void {
+    let touched = false
+    this.items = this.items.map((item) => {
+      const index = item.history.findIndex((run) => run.runId === runId && run.status === 'running')
+      if (index < 0) return item
+      touched = true
+      const history = [...item.history]
+      history[index] = {
+        ...history[index]!,
+        status,
+        finishedAt: now,
+        ...(note ? { note } : {}),
+      }
+      return { ...item, history }
+    })
+    if (touched) this.save()
+  }
+
+  private patch(id: string, update: (item: Schedule) => Schedule): void {
+    let touched = false
+    this.items = this.items.map((item) => {
+      if (item.id !== id) return item
+      touched = true
+      return update(item)
+    })
+    if (touched) this.save()
+  }
+
+  private load(): void {
+    if (!existsSync(this.file)) return
+    try {
+      const parsed = JSON.parse(readFileSync(this.file, 'utf8')) as Partial<ScheduleFile>
+      const items = Array.isArray(parsed.items) ? parsed.items : []
+      this.items = items
+        .filter((item): item is Schedule => typeof item?.id === 'string')
+        .map((item) => ({
+          ...normalize(item),
+          id: item.id,
+          enabled: item.enabled !== false,
+          createdAt: item.createdAt ?? Date.now(),
+          updatedAt: item.updatedAt ?? item.createdAt ?? Date.now(),
+          nextRunAt: item.nextRunAt ?? nextRunAt(item, Date.now()),
+          history: Array.isArray(item.history) ? item.history.slice(0, SCHEDULE_HISTORY_LIMIT) : [],
+        }))
+    } catch {
+      // 损坏的文件不覆盖：先当作空列表，用户仍然能看到任务丢失以外的信息。
+      this.items = []
+    }
+  }
+
+  private save(): void {
+    mkdirSync(dirname(this.file), { recursive: true })
+    const payload: ScheduleFile = { version: 1, items: this.items }
+    const temp = `${this.file}.tmp`
+    writeFileSync(temp, JSON.stringify(payload, null, 2), 'utf8')
+    renameSync(temp, this.file)
+  }
+}
+
+/** 只保留已知字段，避免把 UI 状态或任意键写进存储。 */
+function normalize(input: ScheduleInput): ScheduleInput {
+  return {
+    title: input.title.trim().slice(0, 80),
+    projectId: input.projectId,
+    prompt: input.prompt.trim().slice(0, 4000),
+    kind: input.kind === 'daily' ? 'daily' : 'interval',
+    ...(input.kind === 'daily'
+      ? { timeOfDay: input.timeOfDay }
+      : { intervalMinutes: Math.round(input.intervalMinutes ?? 60) }),
+    ...(input.channelId ? { channelId: input.channelId } : {}),
+    ...(input.modelId ? { modelId: input.modelId } : {}),
+    ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+  }
+}
+
+/** 排期是否完全相同：只看影响触发时间的字段。 */
+function sameTiming(a: ScheduleInput, b: ScheduleInput): boolean {
+  return a.kind === b.kind && a.intervalMinutes === b.intervalMinutes && a.timeOfDay === b.timeOfDay
+}

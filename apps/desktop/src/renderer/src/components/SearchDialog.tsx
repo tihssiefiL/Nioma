@@ -1,0 +1,156 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useAtom, useSetAtom } from 'jotai'
+import type { SessionSearchHit, SessionSearchResult } from '@nioma/protocol'
+import { activeSessionIdAtom } from '../atoms/session-atoms'
+import { focusTurnAtom, searchOpenAtom } from '../atoms/ui-atoms'
+import { Input, Modal } from '../ui'
+
+const FIELD_LABEL: Record<SessionSearchHit['field'], string> = {
+  user: '你的提问',
+  assistant: '回复',
+  tool: '工具输出',
+}
+
+/** 输入停顿后再查：每次按键都扫一遍全部会话没有必要。 */
+const SEARCH_DEBOUNCE_MS = 180
+
+/**
+ * 会话检索弹层。
+ *
+ * 只展示有界片段，点开才读完整轮次：搜索结果的作用是“找到并跳过去”，不是把
+ * 历史整段搬进当前上下文。检索范围（当前分支、不含思维链与 diff）写在页脚，
+ * 免得用户以为“搜不到就是没说过”。
+ */
+export function SearchDialog(): React.JSX.Element | null {
+  const [open, setOpen] = useAtom(searchOpenAtom)
+  const setActiveId = useSetAtom(activeSessionIdAtom)
+  const setFocusTurn = useSetAtom(focusTurnAtom)
+  const [query, setQuery] = useState('')
+  const [result, setResult] = useState<SessionSearchResult | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [active, setActive] = useState(0)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    setQuery('')
+    setResult(null)
+    setActive(0)
+    // 弹层出现后直接可输入，不用再点一下输入框。
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 30)
+    return () => window.clearTimeout(timer)
+  }, [open])
+
+  useEffect(() => {
+    const needle = query.trim()
+    if (!needle) {
+      setResult(null)
+      return
+    }
+
+    let cancelled = false
+    setBusy(true)
+    const timer = window.setTimeout(() => {
+      void window.nioma.session
+        .search({ query: needle })
+        .then((found) => {
+          if (cancelled) return
+          setResult(found)
+          setActive(0)
+        })
+        .catch(() => {
+          if (!cancelled) setResult({ hits: [], scanned: 0, skipped: 0, truncated: false })
+        })
+        .finally(() => {
+          if (!cancelled) setBusy(false)
+        })
+    }, SEARCH_DEBOUNCE_MS)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+      setBusy(false)
+    }
+  }, [query])
+
+  const hits = result?.hits ?? []
+
+  function pick(hit: SessionSearchHit): void {
+    setActiveId(hit.sessionId)
+    setFocusTurn(hit.turnId)
+    setOpen(false)
+  }
+
+  const footer = useMemo(() => {
+    if (!result) return '输入关键词开始搜索：范围是当前分支的提问、回复与工具输出。'
+    const parts = [`命中 ${hits.length} 条`, `扫描 ${result.scanned} 个会话`]
+    if (result.skipped > 0) parts.push(`${result.skipped} 个会话读不动已跳过`)
+    if (result.truncated) parts.push('结果已截断，请补充关键词')
+    return parts.join(' · ')
+  }, [hits.length, result])
+
+  return (
+    <Modal
+      open={open}
+      onClose={() => setOpen(false)}
+      title="搜索对话"
+      description="只搜当前分支；不含思维链、diff 全文与附件内容。"
+      size="lg"
+      footer={<span className="muted">{footer}</span>}
+    >
+      <div className="search-dialog">
+        <Input
+          ref={inputRef}
+          value={query}
+          placeholder="搜点什么：报错信息、文件名、某次结论…"
+          aria-label="搜索关键词"
+          onChange={(value) => setQuery(value)}
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowDown' && hits.length > 0) {
+              event.preventDefault()
+              setActive((current) => Math.min(hits.length - 1, current + 1))
+            } else if (event.key === 'ArrowUp' && hits.length > 0) {
+              event.preventDefault()
+              setActive((current) => Math.max(0, current - 1))
+            } else if (event.key === 'Enter' && hits[active]) {
+              event.preventDefault()
+              pick(hits[active]!)
+            }
+          }}
+        />
+
+        {busy && hits.length === 0 ? <p className="muted">正在搜索…</p> : null}
+        {!busy && query.trim() && hits.length === 0 ? (
+          <p className="muted">没有匹配。可以换个说法，或确认那段内容没有被回退掉。</p>
+        ) : null}
+
+        {hits.length > 0 ? (
+          <ul className="search-results">
+            {hits.map((hit, index) => (
+              <li key={`${hit.sessionId}-${hit.turnId}-${hit.field}-${index}`}>
+                <button
+                  type="button"
+                  className={`search-hit${index === active ? ' active' : ''}`}
+                  onClick={() => pick(hit)}
+                  onMouseEnter={() => setActive(index)}
+                >
+                  <span className="search-hit-head">
+                    <span className="search-hit-title">{hit.sessionTitle || '未命名会话'}</span>
+                    <span className="muted">
+                      第 {hit.turnNumber} 轮 · {FIELD_LABEL[hit.field]}
+                    </span>
+                  </span>
+                  <span className="search-hit-snippet">
+                    {hit.snippet.slice(0, hit.matchStart)}
+                    <mark>{hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength)}</mark>
+                    {hit.snippet.slice(hit.matchStart + hit.matchLength)}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+    </Modal>
+  )
+}

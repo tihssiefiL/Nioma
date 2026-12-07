@@ -5,10 +5,22 @@ import { McpPanel } from './McpPanel'
 import { MemoryPanel } from './MemoryPanel'
 import { ShortcutsPanel } from './ShortcutsPanel'
 import { SkillsPanel } from './SkillsPanel'
+import { SchedulePanel } from './SchedulePanel'
+import { DiagnosticsPanel } from './DiagnosticsPanel'
 import { TaskSoundSettings } from './TaskSoundSettings'
 import { UiKitPreview } from './UiKitPreview'
 
-type Section = 'appearance' | 'shortcuts' | 'sound' | 'channels' | 'mcp' | 'memory' | 'skills' | 'ui'
+type Section =
+  | 'appearance'
+  | 'shortcuts'
+  | 'sound'
+  | 'channels'
+  | 'mcp'
+  | 'memory'
+  | 'skills'
+  | 'schedule'
+  | 'diagnostics'
+  | 'ui'
 
 const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: 'appearance', label: '外观' },
@@ -18,6 +30,8 @@ const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: 'mcp', label: 'MCP 服务器' },
   { id: 'memory', label: '长期记忆' },
   { id: 'skills', label: '技能' },
+  { id: 'schedule', label: '定时任务' },
+  { id: 'diagnostics', label: '诊断' },
   { id: 'ui', label: '界面组件' },
 ]
 
@@ -59,6 +73,8 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
         {section === 'mcp' ? <McpPanel /> : null}
         {section === 'memory' ? <MemoryPanel /> : null}
         {section === 'skills' ? <SkillsPanel /> : null}
+        {section === 'schedule' ? <SchedulePanel /> : null}
+        {section === 'diagnostics' ? <DiagnosticsPanel /> : null}
         {section === 'ui' ? <UiKitPreview /> : null}
       </div>
     </div>

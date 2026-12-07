@@ -1,4 +1,6 @@
-import { BrowserWindow, ipcMain } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain } from 'electron'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   describeError,
   isSessionTaskStatus,
@@ -9,6 +11,10 @@ import {
 } from '@nioma/protocol'
 import type {
   RevertResult,
+  SessionExportFormat,
+  SessionExportResult,
+  SessionSearchQuery,
+  SessionSearchResult,
   SessionCreateInput,
   SessionForkInput,
   SessionInfo,
@@ -20,6 +26,7 @@ import type {
   TodoItem,
 } from '@nioma/protocol'
 import type { SessionLog } from '../services/session-log'
+import { exportSessionJson, exportSessionMarkdown, searchSessions } from '../services/session-search'
 import type { ProjectTodoStore } from '../services/project-todo-store'
 import type { SessionTaskStore } from '../services/session-task-store'
 import { RevertService } from '../services/revert-service'
@@ -182,6 +189,53 @@ export function registerSessionIpc(
       if (typeof starred !== 'boolean') throw new Error('星标状态无效')
       // 纯标记：不影响顺序，也不影响归档。
       return store.setSessionStarred(id, starred)
+    },
+  )
+
+  // 检索：只搜当前分支，命中带上轮次与片段，界面负责跳转与高亮。
+  ipcMain.handle(SESSION_IPC.SEARCH, (_event, input: unknown): SessionSearchResult => {
+    const record = (input ?? {}) as Partial<SessionSearchQuery>
+    const query = typeof record.query === 'string' ? record.query.slice(0, 200) : ''
+    return searchSessions({ store, log: sessionLog }, query, {
+      ...(typeof record.projectId === 'string' && record.projectId
+        ? { projectId: record.projectId }
+        : {}),
+      ...(record.mode === 'agent' || record.mode === 'chat' ? { mode: record.mode } : {}),
+      ...(typeof record.limit === 'number'
+        ? { limit: Math.max(1, Math.min(200, Math.trunc(record.limit))) }
+        : {}),
+    })
+  })
+
+  // 导出：内容在本地生成，落盘走系统保存对话框；取消不算错误。
+  ipcMain.handle(
+    SESSION_IPC.EXPORT,
+    async (
+      _event,
+      sessionId: unknown,
+      format: unknown,
+    ): Promise<SessionExportResult> => {
+      const id = assertSessionId(sessionId)
+      const session = store.getSession(id)
+      if (!session) throw new Error('会话不存在，请刷新会话列表')
+      const kind: SessionExportFormat = format === 'json' ? 'json' : 'markdown'
+      const content =
+        kind === 'json'
+          ? exportSessionJson({ store, log: sessionLog }, id)
+          : exportSessionMarkdown({ store, log: sessionLog }, id)
+
+      const name = (session.title || '会话').replace(/[\\/:*?"<>|]/g, '-').slice(0, 60)
+      const { canceled, filePath } = await dialog.showSaveDialog({
+        title: '导出对话',
+        defaultPath: join(app.getPath('documents'), `${name}.${kind === 'json' ? 'json' : 'md'}`),
+        filters:
+          kind === 'json'
+            ? [{ name: 'JSON', extensions: ['json'] }]
+            : [{ name: 'Markdown', extensions: ['md'] }],
+      })
+      if (canceled || !filePath) return { saved: false }
+      writeFileSync(filePath, content, 'utf8')
+      return { saved: true, path: filePath }
     },
   )
 

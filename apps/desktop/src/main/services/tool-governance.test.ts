@@ -13,7 +13,9 @@ import {
   cleanSpillDirs,
   createToolGuard,
   spillPreview,
+  PLAN_GATED_TOOLS,
   timeoutForTool,
+  withPlanGate,
   withSpill,
   withTimeout,
 } from './tool-governance'
@@ -356,5 +358,60 @@ describe('withTimeout', () => {
     // Must exceed the 600s whole-batch deadline in delegation-service.
     expect(timeoutForTool('delegate_agents')).toBeGreaterThan(600_000)
     expect(timeoutForTool('some_mcp_tool')).toBe(DEFAULT_TOOL_TIMEOUT_MS)
+  })
+})
+
+describe('withPlanGate', () => {
+  function tool(name: string): ToolDefinition {
+    return {
+      name,
+      label: name,
+      description: '',
+      parameters: Type.Object({}),
+      async execute() {
+        return { content: [{ type: 'text' as const, text: `ran ${name}` }], details: {} }
+      },
+    } as unknown as ToolDefinition
+  }
+
+  it('blocks write until a plan is approved, then lets it through', async () => {
+    let plan: string | undefined
+    const gated = withPlanGate(tool('write'), { approvedPlan: () => plan })
+
+    const blocked = await gated.execute(
+      'call-1',
+      {},
+      undefined as never,
+      undefined as never,
+      undefined as never,
+    )
+    expect(blocked.isError).toBe(true)
+    expect(extractText(blocked.content)).toContain('PLAN_REQUIRED')
+
+    plan = 'plan-1'
+    const allowed = await gated.execute(
+      'call-2',
+      {},
+      undefined as never,
+      undefined as never,
+      undefined as never,
+    )
+    expect(allowed.isError).toBeUndefined()
+    expect(extractText(allowed.content)).toBe('ran write')
+  })
+
+  it('covers edit and leaves read-only tools untouched', async () => {
+    expect([...PLAN_GATED_TOOLS].sort()).toEqual(['edit', 'write'])
+
+    const read = withPlanGate(tool('read'), { approvedPlan: () => undefined })
+    const result = await read.execute(
+      'call-3',
+      {},
+      undefined as never,
+      undefined as never,
+      undefined as never,
+    )
+    expect(result.isError).toBeUndefined()
+    expect(extractText(result.content)).toBe('ran read')
   })
 })

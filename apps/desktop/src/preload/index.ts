@@ -13,6 +13,9 @@ import {
   MEMORY_PUSH,
   PROJECT_IPC,
   REFERENCE_IPC,
+  DIAGNOSTICS_IPC,
+  SCHEDULE_IPC,
+  SCHEDULE_PUSH,
   SESSION_IPC,
   SESSION_PUSH,
   SKILL_IPC,
@@ -37,7 +40,10 @@ import type {
   McpSessionChoice,
   MemoryInput,
   MemoryItem,
+  DiagnosticsReport,
   ProjectInfo,
+  Schedule,
+  ScheduleInput,
   ReferenceTreeEntry,
   RevertResult,
   SessionTaskItem,
@@ -45,7 +51,9 @@ import type {
   SessionTaskStatus,
   RuntimeEvent,
   SessionCreateInput,
+  SessionExportResult,
   SessionForkInput,
+  SessionSearchResult,
   SessionInfo,
   SessionRewindInput,
   SessionRewindResult,
@@ -103,8 +111,35 @@ const api = {
     pending: (): Promise<InteractionRequest[]> => ipcRenderer.invoke(AGENT_IPC.PENDING),
     respond: (
       interactionId: string,
-      payload: { decision?: 'once' | 'session' | 'deny'; feedback?: string; answers?: string[][] },
+      payload: {
+        decision?: 'once' | 'session' | 'deny' | 'approve' | 'reject' | 'skip-session'
+        feedback?: string
+        answers?: string[][]
+      },
     ): Promise<boolean> => ipcRenderer.invoke(AGENT_IPC.RESPOND, interactionId, payload),
+  },
+  schedule: {
+    list: (): Promise<Schedule[]> => ipcRenderer.invoke(SCHEDULE_IPC.LIST),
+    create: (input: ScheduleInput): Promise<Schedule> =>
+      ipcRenderer.invoke(SCHEDULE_IPC.CREATE, input),
+    update: (id: string, patch: Partial<ScheduleInput> & { enabled?: boolean }): Promise<Schedule> =>
+      ipcRenderer.invoke(SCHEDULE_IPC.UPDATE, id, patch),
+    remove: (id: string): Promise<void> => ipcRenderer.invoke(SCHEDULE_IPC.REMOVE, id),
+    runNow: (id: string): Promise<Schedule> => ipcRenderer.invoke(SCHEDULE_IPC.RUN_NOW, id),
+    /** 定时触发不经过渲染层，列表靠这条推送刷新。 */
+    onChanged: (listener: () => void): (() => void) => {
+      const handler = (): void => listener()
+      ipcRenderer.on(SCHEDULE_PUSH.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(SCHEDULE_PUSH.CHANGED, handler)
+      }
+    },
+  },
+  diagnostics: {
+    get: (): Promise<DiagnosticsReport> => ipcRenderer.invoke(DIAGNOSTICS_IPC.GET),
+    copy: (): Promise<boolean> => ipcRenderer.invoke(DIAGNOSTICS_IPC.COPY),
+    export: (): Promise<{ saved: boolean; path?: string }> =>
+      ipcRenderer.invoke(DIAGNOSTICS_IPC.EXPORT),
   },
   files: {
     tree: (projectId: string): Promise<FileNode[]> => ipcRenderer.invoke(FILE_IPC.TREE, projectId),
@@ -214,6 +249,16 @@ const api = {
     list: (): Promise<SessionInfo[]> => ipcRenderer.invoke(SESSION_IPC.LIST),
     create: (input?: SessionCreateInput): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.CREATE, input),
+    /** 在当前分支里检索会话（不搜思维链与 diff 正文）。 */
+    search: (input: {
+      query: string
+      projectId?: string
+      mode?: 'agent' | 'chat'
+      limit?: number
+    }): Promise<SessionSearchResult> => ipcRenderer.invoke(SESSION_IPC.SEARCH, input),
+    /** 导出为 Markdown / JSON，走系统保存对话框。 */
+    export: (sessionId: string, format: 'markdown' | 'json'): Promise<SessionExportResult> =>
+      ipcRenderer.invoke(SESSION_IPC.EXPORT, sessionId, format),
     remove: (id: string): Promise<void> => ipcRenderer.invoke(SESSION_IPC.REMOVE, id),
     history: (sessionId: string): Promise<TurnRecord[]> =>
       ipcRenderer.invoke(SESSION_IPC.HISTORY, sessionId),

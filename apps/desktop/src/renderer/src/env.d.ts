@@ -17,12 +17,17 @@ import type {
   McpSessionChoice,
   MemoryInput,
   MemoryItem,
+  DiagnosticsReport,
   ProjectInfo,
+  Schedule,
+  ScheduleInput,
   ReferenceTreeEntry,
   RevertResult,
   RuntimeEvent,
   SessionCreateInput,
+  SessionExportResult,
   SessionForkInput,
+  SessionSearchResult,
   SessionInfo,
   SessionRewindInput,
   SessionRewindResult,
@@ -68,7 +73,11 @@ declare global {
         pending(): Promise<InteractionRequest[]>
         respond(
           interactionId: string,
-          payload: { decision?: 'once' | 'session' | 'deny'; feedback?: string; answers?: string[][] },
+          payload: {
+            decision?: 'once' | 'session' | 'deny' | 'approve' | 'reject' | 'skip-session'
+            feedback?: string
+            answers?: string[][]
+          },
         ): Promise<boolean>
       }
       files: {
@@ -137,9 +146,32 @@ declare global {
           subPath?: string,
         ): Promise<void>
       }
+      diagnostics: {
+        get(): Promise<DiagnosticsReport>
+        copy(): Promise<boolean>
+        export(): Promise<{ saved: boolean; path?: string }>
+      }
+      schedule: {
+        list(): Promise<Schedule[]>
+        create(input: ScheduleInput): Promise<Schedule>
+        update(id: string, patch: Partial<ScheduleInput> & { enabled?: boolean }): Promise<Schedule>
+        remove(id: string): Promise<void>
+        runNow(id: string): Promise<Schedule>
+        /** 定时触发不经过渲染层，列表靠这条推送刷新。 */
+        onChanged(listener: () => void): () => void
+      }
       session: {
         list(): Promise<SessionInfo[]>
         create(input?: SessionCreateInput): Promise<SessionInfo>
+        /** 在当前分支里检索：不搜思维链、diff 全文与附件内容。 */
+        search(input: {
+          query: string
+          projectId?: string
+          mode?: 'agent' | 'chat'
+          limit?: number
+        }): Promise<SessionSearchResult>
+        /** 导出为 Markdown / JSON，走系统保存对话框；取消时 saved=false。 */
+        export(sessionId: string, format: 'markdown' | 'json'): Promise<SessionExportResult>
         remove(id: string): Promise<void>
         history(sessionId: string): Promise<TurnRecord[]>
         /** 从某一轮把对话复制成新会话；源会话保持不变。 */

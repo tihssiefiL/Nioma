@@ -3,7 +3,7 @@ import { useAtomValue, useSetAtom } from 'jotai'
 import type { ShortcutId } from '@nioma/protocol'
 import { activePreviewIdAtom, closePreviewTabAtom } from '../atoms/preview-atoms'
 import { createSessionAtom } from '../atoms/session-atoms'
-import { sidePanelCollapsedAtom } from '../atoms/ui-atoms'
+import { searchOpenAtom, sidePanelCollapsedAtom } from '../atoms/ui-atoms'
 
 export type AppView = 'chat' | 'settings'
 
@@ -28,6 +28,7 @@ export function useAppCommands({
   const collapsed = useAtomValue(sidePanelCollapsedAtom)
   const setCollapsed = useSetAtom(sidePanelCollapsedAtom)
   const createSession = useSetAtom(createSessionAtom)
+  const setSearchOpen = useSetAtom(searchOpenAtom)
 
   const dispatch = useRef<(id: ShortcutId) => void>(() => {})
   dispatch.current = (id: ShortcutId): void => {
@@ -46,6 +47,10 @@ export function useAppCommands({
         if (activePreviewId) {
           closePreviewTab(activePreviewId)
         }
+        return
+      case 'search-sessions':
+        setView('chat')
+        setSearchOpen(true)
         return
       case 'close-window':
         void window.nioma.ui.closeWindow()

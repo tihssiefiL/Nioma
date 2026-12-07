@@ -468,12 +468,12 @@ try {
   }>
 
   // The settings page sections render their panels.
-  // 快捷键面板：七项可改绑，其中全局唤起是系统级热键。
+  // 快捷键面板：八项可改绑，其中全局唤起是系统级热键。
   await page.getByRole('button', { name: '快捷键', exact: true }).click()
   await page.locator('.shortcut-row').first().waitFor({ timeout: 10_000 })
   const shortcutRows = await page.locator('.shortcut-row').count()
   const globalRow = await page.locator('.shortcut-row').filter({ hasText: '全局唤起窗口' }).count()
-  if (shortcutRows !== 7) throw new Error(`快捷键面板应有 7 项，实际 ${shortcutRows}`)
+  if (shortcutRows !== 8) throw new Error(`快捷键面板应有 8 项，实际 ${shortcutRows}`)
   if (globalRow !== 1) throw new Error('快捷键面板缺少全局唤起项')
   await page.getByRole('button', { name: '长期记忆', exact: true }).click()
   const memoryHeading = await page.getByRole('heading', { name: '长期记忆' }).count()

@@ -1,7 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describeError, type AttachmentInfo, type SessionForkInput, type SessionInfo, type TurnRecord } from '@nioma/protocol'
+import {
+  SESSION_FORMAT_VERSION,
+  describeError,
+  type AttachmentInfo,
+  type SessionForkInput,
+  type SessionInfo,
+  type SessionLogHeader,
+  type TurnRecord,
+} from '@nioma/protocol'
 import type { ProjectSessionStore } from './project-session-store'
 import type { SessionLog } from './session-log'
 
@@ -177,7 +185,18 @@ function copyEventLog(sourceDir: string, targetDir: string, keptIds: Set<string>
     kept.push(line)
   }
 
-  writeFileSync(join(targetDir, 'events.jsonl'), kept.map((line) => `${line}\n`).join(''), 'utf8')
+  // The copy is a new log written by this version, so it gets its own header
+  // instead of inheriting the source's (which may be an unversioned legacy log).
+  const header: SessionLogHeader = {
+    type: 'session/header',
+    formatVersion: SESSION_FORMAT_VERSION,
+    createdAt: Date.now(),
+  }
+  writeFileSync(
+    join(targetDir, 'events.jsonl'),
+    `${JSON.stringify(header)}\n${kept.map((line) => `${line}\n`).join('')}`,
+    'utf8',
+  )
 }
 
 /** Reasoning sidecars: one file per turn, only for the turns that travelled. */

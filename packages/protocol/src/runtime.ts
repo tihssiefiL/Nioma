@@ -24,6 +24,8 @@ export type RuntimeMethod =
   | 'forkSession'
   | 'shutdown'
 
+import type { TurnDeliverable } from './deliverable'
+
 export type TurnStatus = 'running' | 'done' | 'stopped' | 'failed'
 export type ToolStatus = 'running' | 'ok' | 'error'
 
@@ -75,6 +77,11 @@ export interface RuntimePayloadMap {
     mode?: SessionMode
     /** MCP servers this run may use; absent or `off` means none. */
     mcp?: McpRunPlan
+    /**
+     * 本轮是否要求先提交执行方案：为 true 时 write/edit 在 propose_plan
+     * 获批前不可用。用户选择“本会话不用再问”后由宿主传 false。
+     */
+    planApproval?: boolean
     /**
      * Where this run continues from, when the conversation is on a rewound
      * branch:
@@ -221,6 +228,8 @@ export type RuntimeEvent =
       text?: string
       changes?: ChangedFile[]
       steps?: ToolStep[]
+      /** 本轮模型声明的交付物；对账由宿主/界面完成。 */
+      deliverables?: TurnDeliverable[]
       usage?: Usage
       /**
        * Turn timing, measured by the runtime. Optional so events persisted or

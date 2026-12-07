@@ -1560,7 +1560,10 @@ function ChangesTab(): React.JSX.Element {
       .then((records) => {
         if (!cancelled) setTurns(records)
       })
-      .catch(() => {})
+      .catch((cause) => {
+        // 读不动就明说：留空列表会让“版本不支持/文件损坏”看起来像“没有改动”。
+        if (!cancelled) setError(errorMessage(cause))
+      })
     return () => {
       cancelled = true
     }

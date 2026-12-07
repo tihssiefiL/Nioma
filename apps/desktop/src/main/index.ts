@@ -25,6 +25,12 @@ import { ChannelService } from './services/channel-service'
 import { ProjectSessionStore } from './services/project-session-store'
 import { SessionLog } from './services/session-log'
 import { registerSessionIpc } from './ipc/session'
+import { registerScheduleIpc, broadcastSchedules } from './ipc/schedule'
+import { registerDiagnosticsIpc } from './ipc/diagnostics'
+import { collectDiagnostics } from './services/diagnostics'
+import { ScheduleStore } from './services/schedule-store'
+import { Scheduler } from './services/scheduler'
+import { startScheduledRun } from './services/schedule-runner'
 import { ProjectTodoStore } from './services/project-todo-store'
 import { SessionTaskStore } from './services/session-task-store'
 import { DelegationService } from './services/delegation-service'
@@ -247,6 +253,7 @@ app.whenReady().then(() => {
   const channelService = new ChannelService(new FileSecretStore())
   const projectStore = new ProjectSessionStore()
   const sessionLog = new SessionLog()
+  const scheduleStore = new ScheduleStore()
   const fileService = new FileService()
   const memoryStore = new MemoryStore()
   const skillStore = new SkillStore()
@@ -515,6 +522,7 @@ app.whenReady().then(() => {
         ...(record.tool ? { tool: record.tool } : {}),
         ...(record.ruleId ? { ruleId: record.ruleId } : {}),
         ...(record.ruleTitle ? { ruleTitle: record.ruleTitle } : {}),
+        ...(record.plan ? { plan: record.plan } : {}),
         ...(typeof record.waitedMs === 'number' ? { waitedMs: record.waitedMs } : {}),
         at: record.at,
       })
@@ -526,6 +534,7 @@ app.whenReady().then(() => {
         return webSearch(request.payload.query, request.payload.maxResults)
       case 'approval':
       case 'askUser':
+      case 'planApproval':
         return interactions.handleHostRequest(request)
       case 'memoryList':
       case 'memoryAdd':
@@ -563,6 +572,9 @@ app.whenReady().then(() => {
       runSessions.delete(event.runId)
       // Unknown runs have no session to attribute. 'default' is deletable
       // now, so dropping the turn-end beats writing into a phantom log.
+      // 定时任务的那一轮也要结算，否则记录会永远停在“运行中”。
+      scheduler.settle(event.runId, event.status === 'done')
+
       if (sessionId) {
         sessionLog.appendTurnEnd(sessionId, {
           id: event.runId,
@@ -570,6 +582,9 @@ app.whenReady().then(() => {
           status: event.status === 'running' ? 'failed' : event.status,
           changes: event.changes ?? [],
           steps: event.steps ?? [],
+          ...(event.deliverables && event.deliverables.length > 0
+            ? { deliverables: event.deliverables }
+            : {}),
           usage: event.usage,
           ...(event.startedAt !== undefined ? { startedAt: event.startedAt } : {}),
           ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
@@ -613,6 +628,49 @@ app.whenReady().then(() => {
     runtime,
     sessionRunning,
   )
+  // 定时任务：只在应用运行时触发，触发的是普通 Agent 轮次（授权仍来自项目）。
+  const scheduler = new Scheduler({
+    store: scheduleStore,
+    run: (schedule) => startScheduledRun({
+      store: projectStore,
+      channelService,
+      sessionLog,
+      memoryStore,
+      skillStore,
+      runtime,
+      todoStore,
+      taskStore,
+      isPlanBypassed: (id) => interactions.isPlanBypassed(id),
+    }, schedule),
+    // 首次触发还没确定会话时，只要有任何一轮在跑就跳过：忙时不排队，排队
+    // 只会让任务积压到用户不在场时集中爆发。
+    isBusy: (sessionId) => (sessionId ? sessionRunning(sessionId) : runSessions.size > 0),
+    onChanged: () => broadcastSchedules(),
+  })
+  registerScheduleIpc(scheduleStore, scheduler)
+  scheduler.start()
+  app.on('will-quit', () => scheduler.stop())
+
+  // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。
+  registerDiagnosticsIpc(async () => {
+    const state = await runtime.getState().catch(() => ({ status: 'unknown' }))
+    return collectDiagnostics({
+      appVersion: app.getVersion(),
+      platform: process.platform,
+      arch: process.arch,
+      electron: process.versions.electron ?? 'unknown',
+      node: process.versions.node,
+      startedAt: Date.now() - Math.round(process.uptime() * 1000),
+      runtime: state.status,
+      channels: channelService.list().length,
+      schedules: {
+        total: scheduleStore.list().length,
+        enabled: scheduleStore.list().filter((item) => item.enabled).length,
+      },
+      sections: { store: projectStore, log: sessionLog },
+    })
+  })
+
   registerFileIpc(projectStore, fileService)
 
   const mediaResolver: MediaResolver = (reference) => {

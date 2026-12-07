@@ -40,7 +40,9 @@ export interface SessionIndicatorInput {
 
 /** The session a pending interaction belongs to. */
 export function interactionSessionId(request: InteractionRequest): string {
-  return request.kind === 'approval' ? request.approval.sessionId : request.askUser.sessionId
+  if (request.kind === 'approval') return request.approval.sessionId
+  if (request.kind === 'plan') return request.plan.sessionId
+  return request.askUser.sessionId
 }
 
 /**

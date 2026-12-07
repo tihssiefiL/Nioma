@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { THINKING_CHAR_LIMIT, type AttachmentInfo } from '@nioma/protocol'
+import { SESSION_FORMAT_VERSION, THINKING_CHAR_LIMIT, type AttachmentInfo } from '@nioma/protocol'
 import { SessionLog } from './session-log'
 
 let tempDir: string | null = null
@@ -422,5 +422,157 @@ describe('interaction records', () => {
     log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
 
     expect(log.readTurns('default')[0]?.interactions).toBeUndefined()
+  })
+})
+
+describe('session log format version', () => {
+  function logPath(sessionId: string): string {
+    return join(tempDir!, sessionId, 'events.jsonl')
+  }
+
+  function lines(sessionId: string): string[] {
+    return readFileSync(logPath(sessionId), 'utf8').split('\n').filter((line) => line.trim())
+  }
+
+  /** A log written before headers existed: same event shapes, no version line. */
+  function writeLegacyLog(sessionId: string): void {
+    mkdirSync(join(tempDir!, sessionId), { recursive: true })
+    writeFileSync(
+      logPath(sessionId),
+      [
+        JSON.stringify({ type: 'turn/start', turnId: 't1', input: '旧问题', at: 1 }),
+        JSON.stringify({
+          type: 'turn/end',
+          turnId: 't1',
+          text: '旧回答',
+          status: 'done',
+          changes: [],
+          steps: [],
+          at: 2,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+  }
+
+  it('writes the current format version as the first line of a new log', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello')
+    log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
+
+    expect(JSON.parse(lines('default')[0]!)).toMatchObject({
+      type: 'session/header',
+      formatVersion: SESSION_FORMAT_VERSION,
+    })
+    expect(log.readSession('default')).toMatchObject({
+      formatVersion: SESSION_FORMAT_VERSION,
+      damagedLines: 0,
+    })
+  })
+
+  it('writes the header once however many turns follow', () => {
+    const log = createLog()
+    for (const id of ['t1', 't2', 't3']) {
+      log.appendTurnStart('default', id, `问题 ${id}`)
+      log.appendTurnEnd('default', { id, text: `回答 ${id}`, status: 'done', changes: [] })
+    }
+
+    const headers = lines('default').filter((line) => JSON.parse(line).type === 'session/header')
+    expect(headers).toHaveLength(1)
+    expect(log.readTurns('default')).toHaveLength(3)
+  })
+
+  it('reads a headerless legacy log as v0 and migrates it in memory', () => {
+    const log = createLog()
+    writeLegacyLog('legacy')
+
+    const view = log.readSession('legacy')
+
+    expect(view.formatVersion).toBe(0)
+    expect(view.damagedLines).toBe(0)
+    expect(view.turns).toMatchObject([{ id: 't1', input: '旧问题', text: '旧回答', status: 'done' }])
+  })
+
+  it('keeps appending to a legacy log without rewriting its history', () => {
+    const log = createLog()
+    writeLegacyLog('legacy')
+    const before = lines('legacy')
+
+    log.appendTurnStart('legacy', 't2', '新问题')
+    log.appendTurnEnd('legacy', { id: 't2', text: '新回答', status: 'done', changes: [] })
+
+    const after = lines('legacy')
+    // 老文件保持原样：不插入中段 header，也不重写已有行。
+    expect(after.slice(0, before.length)).toEqual(before)
+    expect(JSON.parse(after[0]!).type).toBe('turn/start')
+    expect(log.readSession('legacy').turns.map((turn) => turn.id)).toEqual(['t1', 't2'])
+  })
+
+  it('refuses a log written by a newer version instead of showing it empty', () => {
+    const log = createLog()
+    mkdirSync(join(tempDir!, 'future'), { recursive: true })
+    writeFileSync(
+      logPath('future'),
+      `${JSON.stringify({ type: 'session/header', formatVersion: SESSION_FORMAT_VERSION + 1, createdAt: 1 })}\n`,
+      'utf8',
+    )
+
+    expect(() => log.readTurns('future')).toThrow(/^SESSION_FORMAT_UNSUPPORTED: /)
+    expect(() => log.readTurns('future')).toThrow('请升级 Nioma')
+  })
+
+  it('counts unreadable rows instead of dropping them silently', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello')
+    log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
+    writeFileSync(logPath('default'), ['not-json', '{"no":"type"}', ''].join('\n'), { flag: 'a' })
+
+    const view = log.readSession('default')
+
+    expect(view.damagedLines).toBe(2)
+    expect(view.turns.map((turn) => turn.id)).toEqual(['t1'])
+  })
+
+  it('ignores a header that appears mid-file', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello')
+    log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
+    writeFileSync(
+      logPath('default'),
+      `${JSON.stringify({ type: 'session/header', formatVersion: SESSION_FORMAT_VERSION + 1, createdAt: 1 })}\n`,
+      { flag: 'a' },
+    )
+
+    const view = log.readSession('default')
+
+    expect(view.formatVersion).toBe(SESSION_FORMAT_VERSION)
+    expect(view.damagedLines).toBe(1)
+    expect(view.turns.map((turn) => turn.id)).toEqual(['t1'])
+  })
+})
+
+describe('deliverables', () => {
+  it('round-trips declared deliverables with the turn', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', '改一下启动')
+    log.appendTurnEnd('default', {
+      id: 't1',
+      text: '改好了',
+      status: 'done',
+      changes: [{ path: '/p/src/app.ts', added: 2, removed: 1 }],
+      deliverables: [{ path: 'src/app.ts', note: '修好了启动' }],
+    })
+
+    expect(log.readTurns('default')[0]?.deliverables).toEqual([
+      { path: 'src/app.ts', note: '修好了启动' },
+    ])
+  })
+
+  it('leaves turns without a declaration undefined instead of empty', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', '看看代码')
+    log.appendTurnEnd('default', { id: 't1', text: '看完了', status: 'done', changes: [] })
+
+    expect(log.readTurns('default')[0]?.deliverables).toBeUndefined()
   })
 })

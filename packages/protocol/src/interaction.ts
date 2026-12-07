@@ -70,6 +70,47 @@ export interface AskUserAnswer {
   source?: InteractionSource
 }
 
+/**
+ * 一次任务的执行方案：动手改文件之前，先让用户看清要做什么、改哪里、怎么验收。
+ *
+ * 这是 `approval` 之外的第三种交互，不是 "每个工具问一次"。它与审批共用弹层与
+ * 审计，但语义不同：审批问的是“这条命令能不能跑”，方案问的是“这件事这么做行不行”。
+ */
+export interface PlanPayload {
+  sessionId: string
+  runId: string
+  /** 一句话目标：这次要把什么事做成。 */
+  goal: string
+  /** 计划步骤，按执行顺序；不要写成实现细节的长篇。 */
+  steps: string[]
+  /** 预计涉及的文件 / 目录 / 模块。 */
+  scope: string[]
+  /** 怎么验证做完且没改坏（命令或检查项）。 */
+  verification: string[]
+  /** 主要风险与回滚方式；没有就省略。 */
+  risks?: string[]
+  /** How long the dialog waits before auto-rejecting. */
+  timeoutMs: number
+  /** Broker-filled absolute deadline (epoch ms) for UI countdowns. */
+  expiresAt?: number
+}
+
+/**
+ * 用户的裁决：
+ * - `approve` 批准本次方案，当次运行内允许改文件；
+ * - `reject` 要求调整，`feedback` 会原样回给模型；
+ * - `skip-session` 本会话不再要求方案，直接执行（仍受命令风险审批约束）。
+ */
+export type PlanDecision = 'approve' | 'reject' | 'skip-session'
+
+export interface PlanAnswer {
+  decision: PlanDecision
+  /** 批准后的方案 id（等于交互 id），用于溯源；拒绝时没有。 */
+  planId?: string
+  feedback?: string
+  source?: InteractionSource
+}
+
 /** One outstanding interaction, as delivered to the renderer. */
 export type InteractionRequest =
   | {
@@ -82,7 +123,13 @@ export type InteractionRequest =
       kind: 'ask_user'
       askUser: AskUserPayload
     }
+  | {
+      interactionId: string
+      kind: 'plan'
+      plan: PlanPayload
+    }
 
 export type InteractionResponse =
   | { kind: 'approval'; approval: ApprovalAnswer }
   | { kind: 'ask_user'; askUser: AskUserAnswer }
+  | { kind: 'plan'; plan: PlanAnswer }
