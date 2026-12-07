@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { ChangedFile } from '@nioma/protocol'
-import { ChangeItems } from './ChatView'
+import { ChangeItems } from './ChangeItems'
 
 const changes: ChangedFile[] = [
   { path: '/proj/src/main.ts', added: 5, removed: 2 },

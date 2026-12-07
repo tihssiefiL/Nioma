@@ -54,7 +54,6 @@ import { notifyAttachmentsChanged, MAX_ATTACHMENT_BYTES, readFileAsBase64, subsc
 import { planDrop, type DropCandidate } from '../lib/reference-drop'
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
-import { ChangeItems } from './ChatView'
 import { ChangesTab } from './ChangesTab'
 import { TodoTab } from './TodoTab'
 import { MemoryTab } from './MemoryTab'

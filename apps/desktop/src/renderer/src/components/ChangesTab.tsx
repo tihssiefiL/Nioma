@@ -6,7 +6,7 @@ import { activeSessionIdAtom } from '../atoms/session-atoms'
 import { subscribeAgentEvents } from '../lib/agent-events'
 import { notifyAttachmentsChanged } from '../lib/attachments'
 import { formatIpcError } from '../lib/ipc-error'
-import { ChangeItems } from './ChatView'
+import { ChangeItems } from './ChangeItems'
 import { useRevalidatePreviews } from './PreviewTabs'
 
 /** 时钟戳：只显示时分，改动列表里不需要日期。 */
