@@ -24,6 +24,14 @@ const DEFAULT_TICK_MS = 30_000
 export class Scheduler {
   private timer: ReturnType<typeof setInterval> | null = null
   private ticking = false
+  /**
+   * 正在启动中的任务。
+   *
+   * `isBusy` 依赖运行时的 `run.started` 事件，而事件到达前有一个窗口：定时扫描
+   * 与「立即运行」在这段时间里都可能各触发一次。用本地集合把窗口闭上，比让
+   * 一个任务在同一秒跑两遍便宜得多。
+   */
+  private readonly starting = new Set<string>()
   private readonly now: () => number
 
   constructor(private readonly deps: SchedulerDeps) {
@@ -72,6 +80,11 @@ export class Scheduler {
     await this.execute(schedule, null, this.now())
   }
 
+  /** 这个任务此刻是否正在启动或运行（含运行时事件尚未到达的窗口）。 */
+  isStarting(scheduleId: string): boolean {
+    return this.starting.has(scheduleId)
+  }
+
   private async fire(schedule: Schedule, now: number): Promise<void> {
     // 先把下一次排期推进，再执行：即使执行失败或进程中途退出，也不会在同一
     // 个时间点上反复触发。
@@ -79,6 +92,22 @@ export class Scheduler {
   }
 
   private async execute(schedule: Schedule, next: number | null, now: number): Promise<void> {
+    // 同一个任务不允许有两个启动中的请求：定时扫描与「立即运行」会撞在一起。
+    if (this.starting.has(schedule.id)) {
+      if (next !== null) this.deps.store.advance(schedule.id, next, undefined, now)
+      this.deps.store.pushRun(schedule.id, skipped('上一次触发还在启动，本次跳过', now))
+      this.deps.onChanged?.()
+      return
+    }
+    this.starting.add(schedule.id)
+    try {
+      await this.runOnce(schedule, next, now)
+    } finally {
+      this.starting.delete(schedule.id)
+    }
+  }
+
+  private async runOnce(schedule: Schedule, next: number | null, now: number): Promise<void> {
     if (next !== null) this.deps.store.advance(schedule.id, next, undefined, now)
 
     if (this.deps.isBusy(schedule.sessionId)) {

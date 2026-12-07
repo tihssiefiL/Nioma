@@ -4,7 +4,12 @@ import { getDefaultStore } from 'jotai'
 import type { ProjectInfo } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { activeSessionIdAtom } from '../atoms/session-atoms'
-import { ConversationFiles, FilesTab, attachmentIconName, formatBytes } from './SidePanel'
+import {
+  ConversationFiles,
+  attachmentIconName,
+  formatBytes,
+} from './ConversationFiles'
+import { FilesTab } from './FilesTab'
 
 /**
  * FilesTab / ConversationFiles 的渲染级基线。

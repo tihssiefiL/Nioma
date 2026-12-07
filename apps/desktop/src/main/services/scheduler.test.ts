@@ -105,6 +105,38 @@ describe('Scheduler', () => {
     expect(store.get(created.id)?.history[0]).toMatchObject({ status: 'running' })
   })
 
+  it('does not start the same task twice while the runtime has not reported yet', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'nioma-sched-'))
+    const store = new ScheduleStore(join(dir, 'schedules.json'))
+    let release: (() => void) | undefined
+    const runs: string[] = []
+    const scheduler = new Scheduler({
+      store,
+      run: async (schedule) => {
+        runs.push(schedule.id)
+        // 模拟 run.started 还没到：启动调用本身是慢的。
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+        return { sessionId: 's1', runId: `r${runs.length}` }
+      },
+      isBusy: () => false,
+      now: () => 10_000,
+    })
+    const created = store.create(input, 1_000)
+    store.advance(created.id, 5_000, undefined, 1_000)
+
+    const first = scheduler.runNow(created.id)
+    // 定时扫描在启动窗口内又到期一次：必须跳过，而不是并发起第二轮。
+    await scheduler.tick()
+    expect(runs).toEqual([created.id])
+    expect(scheduler.isStarting(created.id)).toBe(true)
+
+    release?.()
+    await first
+    expect(scheduler.isStarting(created.id)).toBe(false)
+  })
+
   it('settles a run when the turn finishes', async () => {
     const { store, scheduler } = setup()
     const created = store.create(input, 1_000)
