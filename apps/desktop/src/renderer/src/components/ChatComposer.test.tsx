@@ -42,6 +42,7 @@ function channel(): ChannelPublic {
 
 function installBridge(options: { channels: ChannelPublic[] } = { channels: [channel()] }) {
   const send = vi.fn(async () => ({ runId: 'r1' }))
+  const stop = vi.fn(async () => undefined)
   Object.defineProperty(window, 'nioma', {
     configurable: true,
     writable: true,
@@ -72,13 +73,20 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
       },
       agent: {
         send,
-        stop: vi.fn(async () => undefined),
+        stop,
+        run: vi.fn(async () => ({ runId: 'r1' })),
         pending: vi.fn(async () => []),
         poll: vi.fn(async () => []),
         context: vi.fn(async () => ({})),
       },
       mcp: { list: vi.fn(async () => ({ servers: [], sessionChoices: [] })) },
-      files: { tree: vi.fn(async () => []), onChanged: vi.fn(() => () => undefined) },
+      files: {
+        // @ 引用需要项目文件树；不绑定项目时 picker 不会打开。
+        tree: vi.fn(async () => [
+          { name: 'main.ts', path: 'src/main.ts', type: 'file' },
+        ]),
+        onChanged: vi.fn(() => () => undefined),
+      },
       attachments: {
         generatedTree: vi.fn(async () => []),
         list: vi.fn(async () => []),
@@ -93,10 +101,13 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
       schedule: { onChanged: vi.fn(() => () => undefined) },
     },
   })
-  return { send }
+  return { send, stop }
 }
 
 beforeEach(() => {
+  // jsdom 未实现 scrollIntoView；引用列表用它保持选中项可见。这是环境缺口，
+  // 不是产品行为，补个空实现即可。
+  Element.prototype.scrollIntoView = () => undefined
   const store = getDefaultStore()
   // jotai 的默认 store 在同一文件内跨用例共享：不清空会话缓存，上一轮用例
   // 发送后留下的 streaming 状态会串到下一条用例里。
@@ -161,5 +172,79 @@ describe('ChatView composer', () => {
 
     fireEvent.change(input, { target: { value: 'x' } })
     await waitFor(() => expect(button.disabled).toBe(false))
+  })
+})
+
+describe('ChatView composer failure and run states', () => {
+  it('surfaces a send failure and does not keep the text as pending input', async () => {
+    const { send } = installBridge()
+    send.mockRejectedValueOnce(new Error('网关 502'))
+    render(<ChatView />)
+
+    const input = (await screen.findByPlaceholderText(/输入任务/)) as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: '发不出去的任务' } })
+    fireEvent.click(await screen.findByLabelText('发送'))
+
+    // 失败原因必须留在对话区，而不是静默消失。
+    expect(await screen.findByText('网关 502')).toBeTruthy()
+    // 输入框在提交时就清空了：这是既有行为，测试要如实锁住，
+    // 以免以后误以为「失败保留草稿」才是对的。
+    await waitFor(() => expect(input.value).toBe(''))
+  })
+
+  it('swaps send for stop while running, and refuses a second send', async () => {
+    const { send, stop } = installBridge()
+    render(<ChatView />)
+
+    const input = await screen.findByPlaceholderText(/输入任务/)
+    fireEvent.change(input, { target: { value: '长任务' } })
+    fireEvent.click(await screen.findByLabelText('发送'))
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+
+    // 运行中：停止按钮出现，发送按钮消失。
+    const stopButton = await screen.findByLabelText('停止')
+    expect(screen.queryByLabelText('发送')).toBeNull()
+
+    fireEvent.click(stopButton)
+    await waitFor(() => expect(stop).toHaveBeenCalled())
+  })
+
+  it('does not send an empty input', async () => {
+    const { send } = installBridge()
+    const { container } = render(<ChatView />)
+
+    await screen.findByPlaceholderText(/输入任务/)
+    const button = (await waitFor(() => {
+      const found = container.querySelector('.composer-send')
+      expect(found).not.toBeNull()
+      return found as HTMLButtonElement
+    }))
+    expect(button.disabled).toBe(true)
+    fireEvent.click(button)
+    expect(send).not.toHaveBeenCalled()
+  })
+})
+
+describe('ChatView @ mentions', () => {
+  it('opens the picker on @ and lists project files', async () => {
+    installBridge()
+    // @ 引用只在绑定了项目的 Agent 会话里可用。
+    const store = getDefaultStore()
+    store.set(projectsAtom, [
+      { id: 'p1', name: 'Demo', root: '/tmp/demo', createdAt: 1, updatedAt: 1 },
+    ])
+    store.set(activeProjectIdAtom, 'p1')
+    render(<ChatView />)
+
+    const input = (await screen.findByPlaceholderText(/输入任务/)) as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: '@' } })
+
+    // picker 出现且列出项目文件。
+    expect(await screen.findByLabelText('引用文件')).toBeTruthy()
+    expect(await screen.findByText('main.ts')).toBeTruthy()
+
+    // 关闭按钮能收起 picker（插入本身依赖真实光标位置，这里不硬测）。
+    fireEvent.click(screen.getByLabelText('关闭引用列表'))
+    await waitFor(() => expect(screen.queryByLabelText('引用文件')).toBeNull())
   })
 })
