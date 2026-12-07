@@ -57,12 +57,9 @@ import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
 import { ChangeItems } from './ChatView'
 import { ChangesTab } from './ChangesTab'
 import { TodoTab } from './TodoTab'
+import { MemoryTab } from './MemoryTab'
 import { FileIcon } from './FileIcon'
 import { Checkbox, Input, Menu, Modal, Select, Textarea, confirm, notify } from '../ui'
-
-function errorMessage(error: unknown): string {
-  return formatIpcError(error)
-}
 
 /* ------------------------------------------------------------------ */
 /* Tab: files（目录树 + 常驻上下文；预览在顶栏的独立标签里打开）        */
@@ -173,7 +170,7 @@ function FilesTab(): React.JSX.Element {
       })
       .catch((cause) => {
         if (cancelled) return
-        setError(errorMessage(cause))
+        setError(formatIpcError(cause))
         setLoading(false)
       })
 
@@ -226,7 +223,7 @@ function FilesTab(): React.JSX.Element {
       setCreateOpen(false)
       setRefreshAt(Date.now())
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setFileBusy(false)
     }
@@ -240,7 +237,7 @@ function FilesTab(): React.JSX.Element {
       const imported = await window.nioma.files.import(project.id)
       if (imported.length > 0) setRefreshAt(Date.now())
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setFileBusy(false)
     }
@@ -257,7 +254,7 @@ function FilesTab(): React.JSX.Element {
         setRefreshAt(Date.now())
       }
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setFileBusy(false)
     }
@@ -308,7 +305,7 @@ function FilesTab(): React.JSX.Element {
         setRefreshAt(Date.now())
       }
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setFileBusy(false)
     }
@@ -326,7 +323,7 @@ function FilesTab(): React.JSX.Element {
       const updated = await window.nioma.projects.setContextFiles(project.id, [...next])
       setProjects((current) => current.map((item) => (item.id === updated.id ? updated : item)))
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setBusy(false)
     }
@@ -352,7 +349,7 @@ function FilesTab(): React.JSX.Element {
       )
       setRefreshAt(Date.now())
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setFileBusy(false)
     }
@@ -366,7 +363,7 @@ function FilesTab(): React.JSX.Element {
       const result = await window.nioma.files.open(project.id, path)
       if (!result.ok) setError(result.message || '系统无法打开这个文件')
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -377,7 +374,7 @@ function FilesTab(): React.JSX.Element {
     try {
       await window.nioma.files.openInFileManager(project.id, path)
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -395,7 +392,7 @@ function FilesTab(): React.JSX.Element {
       notifyAttachmentsChanged(activeSessionId, imported)
       setRefreshAt(Date.now())
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setFileBusy(false)
     }
@@ -445,7 +442,7 @@ function FilesTab(): React.JSX.Element {
       setRefreshAt(Date.now())
       if (movedTo !== next) setMoveValue(movedTo)
     } catch (cause) {
-      setMoveError(errorMessage(cause))
+      setMoveError(formatIpcError(cause))
     } finally {
       setMoveBusy(false)
     }
@@ -868,7 +865,7 @@ function ConversationFiles(): React.JSX.Element {
       })
       .catch((cause) => {
         if (cancelled) return
-        setError(errorMessage(cause))
+        setError(formatIpcError(cause))
         setLoading(false)
       })
     return () => {
@@ -889,7 +886,7 @@ function ConversationFiles(): React.JSX.Element {
         setRefreshAt(Date.now())
       }
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setAddBusy(false)
     }
@@ -905,7 +902,7 @@ function ConversationFiles(): React.JSX.Element {
       setReferences(await window.nioma.references.pick(sessionId))
       setRefreshAt(Date.now())
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setAddBusy(false)
     }
@@ -1008,7 +1005,7 @@ function ConversationFiles(): React.JSX.Element {
         })
       }
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setAddBusy(false)
     }
@@ -1039,7 +1036,7 @@ function ConversationFiles(): React.JSX.Element {
       )
       setRefreshAt(Date.now())
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setAddBusy(false)
     }
@@ -1061,7 +1058,7 @@ function ConversationFiles(): React.JSX.Element {
       const entries = await window.nioma.references.tree(activeSessionId, reference.id, subPath)
       setRefTrees((current) => ({ ...current, [key]: entries }))
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -1091,7 +1088,7 @@ function ConversationFiles(): React.JSX.Element {
     try {
       await window.nioma.attachments.open(activeSessionId, id)
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -1101,7 +1098,7 @@ function ConversationFiles(): React.JSX.Element {
     try {
       await window.nioma.attachments.openGenerated(activeSessionId, path)
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -1112,7 +1109,7 @@ function ConversationFiles(): React.JSX.Element {
     try {
       await window.nioma.attachments.openInFileManager(activeSessionId, id)
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -1122,7 +1119,7 @@ function ConversationFiles(): React.JSX.Element {
     try {
       await window.nioma.attachments.openGeneratedInFileManager(activeSessionId, path)
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -1135,7 +1132,7 @@ function ConversationFiles(): React.JSX.Element {
     try {
       await window.nioma.references.openInFileManager(activeSessionId, reference.id, subPath)
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -1162,7 +1159,7 @@ function ConversationFiles(): React.JSX.Element {
       )
       setRefreshAt(Date.now())
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setAddBusy(false)
     }
@@ -1187,7 +1184,7 @@ function ConversationFiles(): React.JSX.Element {
       )
       setRefreshAt(Date.now())
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setAddBusy(false)
     }
@@ -1530,143 +1527,6 @@ function ConversationFiles(): React.JSX.Element {
 /* ------------------------------------------------------------------ */
 /* Tab: project-scoped + global memory                                 */
 /* ------------------------------------------------------------------ */
-
-function MemoryTab(): React.JSX.Element {
-  const projects = useAtomValue(projectsAtom)
-  const activeId = useAtomValue(activeProjectIdAtom)
-  const project = projects.find((item) => item.id === activeId) ?? null
-
-  const [items, setItems] = useState<MemoryItem[]>([])
-  const [text, setText] = useState('')
-  const [scope, setScope] = useState<'project' | 'global'>(project ? 'project' : 'global')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-
-  useEffect(() => {
-    setText('')
-    setScope(project ? 'project' : 'global')
-  }, [project])
-
-  useEffect(() => {
-    void refresh()
-  }, [])
-
-  async function refresh(): Promise<void> {
-    try {
-      setItems(await window.nioma.memory.list())
-    } catch (cause) {
-      setError(errorMessage(cause))
-    }
-  }
-
-  async function submit(): Promise<void> {
-    const value = text.trim()
-    if (!value || busy) return
-
-    setBusy(true)
-    setError('')
-    try {
-      await window.nioma.memory.add({
-        text: value,
-        source: 'user',
-        ...(scope === 'project' && project ? { projectId: project.id } : {}),
-      })
-      setText('')
-      await refresh()
-    } catch (cause) {
-      setError(errorMessage(cause))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function remove(id: string): Promise<void> {
-    try {
-      await window.nioma.memory.remove(id)
-      await refresh()
-    } catch (cause) {
-      setError(errorMessage(cause))
-    }
-  }
-
-  const projectItems = items.filter((item) => project && item.projectId === project.id)
-  const globalItems = items.filter((item) => !item.projectId)
-
-  function renderItem(item: MemoryItem): React.JSX.Element {
-    return (
-      <li key={item.id} className="memory-item">
-        <div className="memory-main">
-          <div className="memory-text">{item.text}</div>
-          <div className="memory-meta">
-            <span className="badge">{item.source === 'user' ? '用户指定' : '系统推断'}</span>
-            <span>置信度 {item.confidence.toFixed(2)}</span>
-          </div>
-        </div>
-        <div className="memory-actions">
-          <button type="button" onClick={() => void remove(item.id)}>
-            删除
-          </button>
-        </div>
-      </li>
-    )
-  }
-
-  return (
-    <>
-      {error ? <div className="alert error file-error">{error}</div> : null}
-
-      <form
-        className="side-memory-form"
-        onSubmit={(event) => {
-          event.preventDefault()
-          void submit()
-        }}
-      >
-        <Textarea
-          aria-label="记忆内容"
-          size="sm"
-          value={text}
-          onChange={setText}
-          placeholder={project ? `记到「${project.name}」或全局…` : '记一条全局记忆…'}
-          rows={2}
-        />
-        <div className="memory-form-actions">
-          <Select
-            aria-label="记忆范围"
-            value={scope}
-            onChange={(value) => setScope(value as 'project' | 'global')}
-            disabled={!project}
-            options={[
-              { value: 'project', label: '本项目' },
-              { value: 'global', label: '全局' },
-            ]}
-          />
-          <button type="submit" className="primary" disabled={!text.trim() || busy}>
-            {busy ? '保存中…' : '添加'}
-          </button>
-        </div>
-      </form>
-
-      <div className="tab-scroll">
-        {projectItems.length > 0 ? (
-          <section className="memory-group">
-            <header className="memory-group-header">{project?.name} · 本项目</header>
-            <ul className="memory-list">{projectItems.map(renderItem)}</ul>
-          </section>
-        ) : null}
-
-        <section className="memory-group">
-          <header className="memory-group-header">全局记忆（所有会话可见）</header>
-          {globalItems.length === 0 ? (
-            <p className="muted file-hint">暂无全局记忆。</p>
-          ) : (
-            <ul className="memory-list">{globalItems.map(renderItem)}</ul>
-          )}
-        </section>
-      </div>
-    </>
-  )
-}
 
 /* ------------------------------------------------------------------ */
 /* Tab: project todos                                                  */
