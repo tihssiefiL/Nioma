@@ -1,0 +1,127 @@
+import { useEffect, useState } from 'react'
+import { useAtomValue } from 'jotai'
+import type { TurnRecord } from '@nioma/protocol'
+import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
+import { activeSessionIdAtom } from '../atoms/session-atoms'
+import { subscribeAgentEvents } from '../lib/agent-events'
+import { notifyAttachmentsChanged } from '../lib/attachments'
+import { formatIpcError } from '../lib/ipc-error'
+import { ChangeItems } from './ChatView'
+import { useRevalidatePreviews } from './PreviewTabs'
+
+/** 时钟戳：只显示时分，改动列表里不需要日期。 */
+function formatClock(at: number): string {
+  const date = new Date(at)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+/**
+ * 改动 Tab：按轮次汇总这一会话的文件改动。
+ *
+ * 从 SidePanel 拆出的第一个 Tab：它自带状态（拉历史、撤销、刷新），与其它 Tab
+ * 没有共享变量，搬出来是纯移位。
+ */
+export function ChangesTab(): React.JSX.Element {
+  const activeSessionId = useAtomValue(activeSessionIdAtom)
+  const projects = useAtomValue(projectsAtom)
+  const activeProjectId = useAtomValue(activeProjectIdAtom)
+  const projectRoot = projects.find((item) => item.id === activeProjectId)?.root
+  const [turns, setTurns] = useState<TurnRecord[]>([])
+  const [refreshAt, setRefreshAt] = useState(0)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const revalidatePreviews = useRevalidatePreviews()
+
+  useEffect(() => {
+    return subscribeAgentEvents((event) => {
+      if (event.type === 'run.finished') setRefreshAt(Date.now())
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!activeSessionId) {
+      setTurns([])
+      return
+    }
+
+    let cancelled = false
+    void window.nioma.session
+      .history(activeSessionId)
+      .then((records) => {
+        if (!cancelled) setTurns(records)
+      })
+      .catch((cause) => {
+        // 读不动就明说：留空列表会让“版本不支持/文件损坏”看起来像“没有改动”。
+        if (!cancelled) setError(formatIpcError(cause))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeSessionId, refreshAt])
+
+  async function revert(turnId: string, path: string): Promise<void> {
+    if (!activeSessionId || busy) return
+    setBusy(path)
+    setError('')
+    try {
+      await window.nioma.session.revert(activeSessionId, turnId, path)
+      // Reverting a generated file deletes it on disk; the conversation file
+      // tree listens for this event so it does not keep showing a dead row.
+      notifyAttachmentsChanged(activeSessionId)
+      // 撤销可能直接删除新建文件（或被还原成另一个内容），预读不到的标签立即关掉，
+      // 避免用户点回预览时只看到一句报错。
+      void revalidatePreviews()
+      setRefreshAt(Date.now())
+    } catch (cause) {
+      setError(formatIpcError(cause))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  if (!activeSessionId) {
+    return (
+      <p className="muted file-hint">左侧选择或创建一个会话。</p>
+    )
+  }
+
+  const withChanges = turns.filter((turn) => turn.changes.length > 0)
+
+  if (withChanges.length === 0) {
+    return <p className="muted file-hint">还没有文件改动。Agent 修改文件后会出现在这里。</p>
+  }
+
+  return (
+    <>
+      {error ? <div className="alert error file-error">{error}</div> : null}
+      <div className="tab-scroll">
+        {withChanges
+          .slice()
+          .reverse()
+          .map((turn, index) => {
+            const number = withChanges.length - index
+            return (
+              <section key={turn.id} className="turn-changes">
+                <header className="turn-changes-header">
+                  <span className="turn-changes-title" title={turn.input}>
+                    第 {number} 轮 · {formatClock(turn.finishedAt)}
+                  </span>
+                  <span className="muted">{turn.changes.length} 个文件</span>
+                </header>
+                <ChangeItems
+                  turnId={turn.id}
+                  changes={turn.changes}
+                  reverting={busy === null ? null : `${turn.id}:${busy}`}
+                  disabled={false}
+                  onRevert={(turnId, path) => void revert(turnId, path)}
+                  rootPath={projectRoot}
+                />
+              </section>
+            )
+          })}
+      </div>
+    </>
+  )
+}
+

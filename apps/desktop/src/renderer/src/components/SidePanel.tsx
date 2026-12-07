@@ -55,17 +55,13 @@ import { planDrop, type DropCandidate } from '../lib/reference-drop'
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
 import { ChangeItems } from './ChatView'
+import { ChangesTab } from './ChangesTab'
+import { TodoTab } from './TodoTab'
 import { FileIcon } from './FileIcon'
 import { Checkbox, Input, Menu, Modal, Select, Textarea, confirm, notify } from '../ui'
 
 function errorMessage(error: unknown): string {
   return formatIpcError(error)
-}
-
-function formatClock(at: number): string {
-  const date = new Date(at)
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 /* ------------------------------------------------------------------ */
@@ -1531,109 +1527,6 @@ function ConversationFiles(): React.JSX.Element {
 /* Tab: changes across all turns, with per-file revert                 */
 /* ------------------------------------------------------------------ */
 
-function ChangesTab(): React.JSX.Element {
-  const activeSessionId = useAtomValue(activeSessionIdAtom)
-  const projects = useAtomValue(projectsAtom)
-  const activeProjectId = useAtomValue(activeProjectIdAtom)
-  const projectRoot = projects.find((item) => item.id === activeProjectId)?.root
-  const [turns, setTurns] = useState<TurnRecord[]>([])
-  const [refreshAt, setRefreshAt] = useState(0)
-  const [busy, setBusy] = useState<string | null>(null)
-  const [error, setError] = useState('')
-  const revalidatePreviews = useRevalidatePreviews()
-
-  useEffect(() => {
-    return subscribeAgentEvents((event) => {
-      if (event.type === 'run.finished') setRefreshAt(Date.now())
-    })
-  }, [])
-
-  useEffect(() => {
-    if (!activeSessionId) {
-      setTurns([])
-      return
-    }
-
-    let cancelled = false
-    void window.nioma.session
-      .history(activeSessionId)
-      .then((records) => {
-        if (!cancelled) setTurns(records)
-      })
-      .catch((cause) => {
-        // 读不动就明说：留空列表会让“版本不支持/文件损坏”看起来像“没有改动”。
-        if (!cancelled) setError(errorMessage(cause))
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [activeSessionId, refreshAt])
-
-  async function revert(turnId: string, path: string): Promise<void> {
-    if (!activeSessionId || busy) return
-    setBusy(path)
-    setError('')
-    try {
-      await window.nioma.session.revert(activeSessionId, turnId, path)
-      // Reverting a generated file deletes it on disk; the conversation file
-      // tree listens for this event so it does not keep showing a dead row.
-      notifyAttachmentsChanged(activeSessionId)
-      // 撤销可能直接删除新建文件（或被还原成另一个内容），预读不到的标签立即关掉，
-      // 避免用户点回预览时只看到一句报错。
-      void revalidatePreviews()
-      setRefreshAt(Date.now())
-    } catch (cause) {
-      setError(errorMessage(cause))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  if (!activeSessionId) {
-    return (
-      <p className="muted file-hint">左侧选择或创建一个会话。</p>
-    )
-  }
-
-  const withChanges = turns.filter((turn) => turn.changes.length > 0)
-
-  if (withChanges.length === 0) {
-    return <p className="muted file-hint">还没有文件改动。Agent 修改文件后会出现在这里。</p>
-  }
-
-  return (
-    <>
-      {error ? <div className="alert error file-error">{error}</div> : null}
-      <div className="tab-scroll">
-        {withChanges
-          .slice()
-          .reverse()
-          .map((turn, index) => {
-            const number = withChanges.length - index
-            return (
-              <section key={turn.id} className="turn-changes">
-                <header className="turn-changes-header">
-                  <span className="turn-changes-title" title={turn.input}>
-                    第 {number} 轮 · {formatClock(turn.finishedAt)}
-                  </span>
-                  <span className="muted">{turn.changes.length} 个文件</span>
-                </header>
-                <ChangeItems
-                  turnId={turn.id}
-                  changes={turn.changes}
-                  reverting={busy === null ? null : `${turn.id}:${busy}`}
-                  disabled={false}
-                  onRevert={(turnId, path) => void revert(turnId, path)}
-                  rootPath={projectRoot}
-                />
-              </section>
-            )
-          })}
-      </div>
-    </>
-  )
-}
-
 /* ------------------------------------------------------------------ */
 /* Tab: project-scoped + global memory                                 */
 /* ------------------------------------------------------------------ */
@@ -1778,126 +1671,6 @@ function MemoryTab(): React.JSX.Element {
 /* ------------------------------------------------------------------ */
 /* Tab: project todos                                                  */
 /* ------------------------------------------------------------------ */
-
-function TodoTab(): React.JSX.Element {
-  const activeSessionId = useAtomValue(activeSessionIdAtom)
-  const [items, setItems] = useState<TodoItem[]>([])
-  const [text, setText] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-
-  useEffect(() => {
-    if (!activeSessionId) {
-      setItems([])
-      return
-    }
-
-    let cancelled = false
-    const load = (): void => {
-      void window.nioma.session.todos
-        .list(activeSessionId)
-        .then((todos) => {
-          if (!cancelled) setItems(todos)
-        })
-        .catch(() => {})
-    }
-    load()
-    // 待办属于项目，Agent 工具也会写入同一份清单：主进程推送后重新拉取。
-    const off = window.nioma.session.todos.onChanged((notice) => {
-      if (notice.sessionId === activeSessionId) load()
-    })
-    return () => {
-      cancelled = true
-      off()
-    }
-  }, [activeSessionId])
-
-  async function add(): Promise<void> {
-    const value = text.trim()
-    if (!value || !activeSessionId || busy) return
-    setBusy(true)
-    setError('')
-    try {
-      await window.nioma.session.todos.add(activeSessionId, value)
-      setText('')
-      setItems(await window.nioma.session.todos.list(activeSessionId))
-    } catch (cause) {
-      setError(errorMessage(cause))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function toggle(id: string): Promise<void> {
-    if (!activeSessionId) return
-    try {
-      await window.nioma.session.todos.toggle(activeSessionId, id)
-      setItems(await window.nioma.session.todos.list(activeSessionId))
-    } catch (cause) {
-      setError(errorMessage(cause))
-    }
-  }
-
-  async function remove(id: string): Promise<void> {
-    if (!activeSessionId) return
-    try {
-      await window.nioma.session.todos.remove(activeSessionId, id)
-      setItems(await window.nioma.session.todos.list(activeSessionId))
-    } catch (cause) {
-      setError(errorMessage(cause))
-    }
-  }
-
-  if (!activeSessionId) {
-    return <p className="muted file-hint">左侧选择或创建一个会话后，可以在这里维护当前项目的待办。</p>
-  }
-
-  return (
-    <>
-      {error ? <div className="alert error file-error">{error}</div> : null}
-
-      <form
-        className="side-todo-form"
-        onSubmit={(event) => {
-          event.preventDefault()
-          void add()
-        }}
-      >
-        <Input
-          aria-label="待办内容"
-          size="sm"
-          value={text}
-          onChange={setText}
-          placeholder="添加待办…"
-        />
-        <button type="submit" className="primary" disabled={!text.trim() || busy}>
-          添加
-        </button>
-      </form>
-
-      {items.length === 0 ? (
-        <p className="muted file-hint">当前项目还没有待办。</p>
-      ) : (
-        <ul className="side-todo-list">
-          {items.map((item) => (
-            <li key={item.id} className={`side-todo-item${item.done ? ' done' : ''}`}>
-              <Checkbox
-                checked={item.done}
-                onChange={() => void toggle(item.id)}
-                aria-label={item.done ? `已完成：${item.text}` : `未完成：${item.text}`}
-              >
-                {item.text}
-              </Checkbox>
-              <button type="button" className="side-todo-remove" title="删除这条待办" onClick={() => void remove(item.id)} aria-label={`删除待办：${item.text}`}>
-                ×
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </>
-  )
-}
 
 /* ------------------------------------------------------------------ */
 /* Panel shell: tabs + collapse                                        */
