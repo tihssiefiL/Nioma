@@ -1,0 +1,98 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { getDefaultStore } from 'jotai'
+import type { FileNode, ProjectInfo } from '@nioma/protocol'
+import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
+import { activeSessionIdAtom } from '../atoms/session-atoms'
+import { FilesTab } from './FilesTab'
+
+/**
+ * FilesTab 的交互基线：目录展开/折叠。
+ *
+ * 这正是 SSR 测不到的部分——初始渲染只证明「树容器在」，点开才证明「展开逻辑在」。
+ */
+
+const project: ProjectInfo = {
+  id: 'p1',
+  name: 'Demo',
+  root: '/tmp/demo',
+  createdAt: 1,
+  updatedAt: 1,
+}
+
+function tree(): FileNode[] {
+  return [
+    {
+      name: 'src',
+      path: 'src',
+      type: 'dir',
+      children: [
+        { name: 'main.ts', path: 'src/main.ts', type: 'file' },
+        { name: 'app.ts', path: 'src/app.ts', type: 'file' },
+      ],
+    },
+    { name: 'README.md', path: 'README.md', type: 'file' },
+  ] as FileNode[]
+}
+
+function installBridge() {
+  const bridge = {
+    tree: vi.fn(async () => tree()),
+    onChanged: vi.fn(() => () => undefined),
+    getPathForFile: vi.fn(() => ''),
+  }
+  // 只替换被测部分：真实 bridge 有十几个方法，测试不该为它们造桩。
+  Object.defineProperty(window, 'nioma', {
+    configurable: true,
+    writable: true,
+    value: {
+      files: bridge,
+      projects: { setContextFiles: vi.fn(async () => project) },
+      attachments: { importProjectFile: vi.fn(async () => []) },
+      agent: { send: vi.fn(async () => ({ runId: 'r1' })) },
+    },
+  })
+  return bridge
+}
+
+beforeEach(() => {
+  const store = getDefaultStore()
+  store.set(projectsAtom, [project])
+  store.set(activeProjectIdAtom, 'p1')
+  store.set(activeSessionIdAtom, 's1')
+})
+
+afterEach(() => {
+  cleanup()
+  delete (window as { nioma?: unknown }).nioma
+})
+
+describe('FilesTab interactions', () => {
+  it('renders the tree root and expands a directory on click', async () => {
+    installBridge()
+    render(<FilesTab />)
+
+    // 顶层条目先出现，子节点此时不在 DOM 里。
+    expect(await screen.findByText('README.md')).toBeTruthy()
+    expect(screen.getByText('src')).toBeTruthy()
+    expect(screen.queryByText('main.ts')).toBeNull()
+
+    fireEvent.click(screen.getByText('src'))
+
+    expect(await screen.findByText('main.ts')).toBeTruthy()
+    expect(screen.getByText('app.ts')).toBeTruthy()
+
+    // 再点一次收起：折叠必须真的生效，否则长目录没法用。
+    fireEvent.click(screen.getByText('src'))
+    await vi.waitFor(() => expect(screen.queryByText('main.ts')).toBeNull())
+  })
+
+  it('shows the empty state when the project has no files', async () => {
+    const bridge = installBridge()
+    bridge.tree.mockResolvedValueOnce([])
+    render(<FilesTab />)
+
+    expect(await screen.findByText('项目为空')).toBeTruthy()
+  })
+})
