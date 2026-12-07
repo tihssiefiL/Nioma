@@ -68,6 +68,18 @@ export interface WriteScope {
   root: string
   /** Concrete paths from the command that land in that directory. */
   blocked: string[]
+  /**
+   * Grant `blocked` as exact files instead of `root` as a directory. Set when
+   * the directory is a protected location (device tree, home, system tree),
+   * where a directory-wide grant would hand over far more than the command
+   * named.
+   */
+  literalsOnly?: boolean
+  /**
+   * Set when no approval can grant this write at all (a device node): the
+   * command must fail instead of offering a prompt nobody should accept.
+   */
+  unapprovable?: string
 }
 
 export interface BashApprovalInput {
@@ -206,10 +218,15 @@ export function createGrantedBashTool(
         const baseWriteRoots = grants
           .filter((grant) => grant.mode === 'write')
           .map((grant) => toReal(grant.root))
+        // The device sinks the profile always allows. Detection reads the same
+        // list, so `2>/dev/null` can never be mistaken for a write to `/dev`.
+        const baseWriteLiterals: string[] = [...SANDBOX_LITERAL_WRITE_SINKS]
 
-        const run = (writeRoots: string[]) => {
+        const run = (writeRoots: string[], writeLiterals: string[]) => {
           const guarded = wrapWithCwdGuard(command, grantedRoots)
-          const inner = sandboxed ? wrapWithSandbox(guarded, writeRoots) : guarded
+          const inner = sandboxed
+            ? wrapWithSandbox(guarded, writeRoots, writeLiterals)
+            : guarded
           // Register in the OUTER (unsandboxed) shell: seatbelt denies /bin/ps,
           // so an inner prelude could never resolve its pgid. The outer shell is
           // the detached group leader; sandbox-exec and every descendant share
@@ -223,16 +240,21 @@ export function createGrantedBashTool(
           return local.exec(registered, workdir, options)
         }
 
-        if (!sandboxed) return run(baseWriteRoots)
+        if (!sandboxed) return run(baseWriteRoots, baseWriteLiterals)
 
         // Seatbelt answers a denied write with a bare EPERM, so a command that
-        // touches an ungranted directory would otherwise fail halfway with no
-        // usable signal. Probe the paths the command names, ask once per
-        // blocked directory, then run with the extended write scope. Probing
-        // first (instead of retrying after a failure) keeps the command from
-        // being applied twice.
+        // touches an ungranted path would otherwise fail halfway with no usable
+        // signal. Probe the paths the command names, ask once per blocked
+        // scope, then run with the extended write allowance. Probing first
+        // (instead of retrying after a failure) keeps the command from being
+        // applied twice.
         const extraWriteRoots = new Set<string>()
+        const extraWriteLiterals = new Set<string>()
         const currentWriteRoots = (): string[] => [...baseWriteRoots, ...extraWriteRoots]
+        const currentWriteLiterals = (): string[] => [
+          ...baseWriteLiterals,
+          ...extraWriteLiterals,
+        ]
 
         for (let round = 0; round < MAX_WRITE_SCOPE_ROUNDS; round += 1) {
           const scope = findBlockedWriteScopes(
@@ -240,11 +262,24 @@ export function createGrantedBashTool(
             workdir,
             currentWriteRoots(),
             grantedRoots,
+            currentWriteLiterals(),
           )[0]
           if (!scope) break
 
+          // A device node is not a file we can hand over: approving it would
+          // give the command the disk or the terminal. Answer once, clearly,
+          // instead of offering a prompt nobody should accept.
+          if (scope.unapprovable) {
+            throw new Error(describeError('BLOCKED_COMMAND', scope.unapprovable))
+          }
+
+          // A protected root (device tree, home, system directory) is granted
+          // per named file, never as a directory: "write /dev/tty" must not
+          // become "write everything under /dev".
+          const granted = scope.literalsOnly ? scope.blocked.join('、') : scope.root
+
           if (!governance) {
-            throw new Error(describeError('SANDBOX_WRITE_DENIED', scope.root))
+            throw new Error(describeError('SANDBOX_WRITE_DENIED', granted))
           }
 
           const answer = await governance.approve({
@@ -255,26 +290,81 @@ export function createGrantedBashTool(
           })
 
           if (answer.decision !== 'once') {
-            const detail = scope.root
             const code = answer.source === 'timeout' ? 'APPROVAL_TIMEOUT' : 'USER_DENIED'
             throw new Error(
               describeError(
                 code,
-                answer.feedback ? `${detail}；用户说明：${answer.feedback}` : detail,
+                answer.feedback ? `${granted}；用户说明：${answer.feedback}` : granted,
               ),
             )
           }
 
-          extraWriteRoots.add(scope.root)
+          if (scope.literalsOnly) {
+            for (const path of scope.blocked) extraWriteLiterals.add(path)
+          } else {
+            extraWriteRoots.add(scope.root)
+          }
         }
 
-        return run(currentWriteRoots())
+        return run(currentWriteRoots(), currentWriteLiterals())
       },
     },
   })
 }
 
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec'
+
+/**
+ * Device sinks the profile always allows as exact-file literals. The list is
+ * the one place both the profile builder and write-scope detection read, so a
+ * shell redirect into a sink (`2>/dev/null`) never looks like a write to the
+ * `/dev` directory.
+ */
+export const SANDBOX_LITERAL_WRITE_SINKS: readonly string[] = [
+  '/dev/null',
+  '/dev/zero',
+  '/dev/random',
+  '/dev/urandom',
+]
+
+/**
+ * Locations where a directory-wide write grant is unacceptable: the device
+ * tree, the top-level system trees, and (checked at runtime) the home
+ * directory itself. A command that genuinely needs one of these paths still
+ * gets what it asked for — but as the exact files it named.
+ */
+const PROTECTED_WRITE_ROOTS: ReadonlySet<string> = new Set([
+  '/',
+  '/dev',
+  '/System',
+  '/Library',
+  '/Applications',
+  '/bin',
+  '/sbin',
+  '/usr/bin',
+  '/usr/sbin',
+  '/etc',
+  '/private/etc',
+  '/cores',
+  '/var',
+  '/private/var',
+])
+
+/** Whether granting `path` as a write root would widen the sandbox too far. */
+export function isProtectedWriteRoot(path: string): boolean {
+  const real = toReal(path)
+  return PROTECTED_WRITE_ROOTS.has(real) || real === toReal(homedir())
+}
+
+/** Whether `path` is a character or block device node rather than a file. */
+export function isDeviceNode(path: string): boolean {
+  try {
+    const stat = statSync(path)
+    return stat.isCharacterDevice() || stat.isBlockDevice()
+  } catch {
+    return false
+  }
+}
 
 /** macOS only; deprecated but still functional. Falls back to guard-only. */
 export function isSandboxAvailable(): boolean {
@@ -294,12 +384,14 @@ export function shellQuote(value: string): string {
 /**
  * Seatbelt profile: allow everything, then deny all writes, then re-allow
  * writes under granted roots plus the pragmatic zones a toolchain needs
- * (system temp, /dev/null, package-manager caches). Later rules win in SBPL.
- * Reads and network stay open — this is write isolation, not full confinement.
+ * (system temp, package-manager caches) and the device sinks a shell needs.
+ * Later rules win in SBPL. Reads and network stay open — this is write
+ * isolation, not full confinement.
  */
 export function buildSandboxProfile(
   writeRoots: string[],
   home = homedir(),
+  literals: readonly string[] = SANDBOX_LITERAL_WRITE_SINKS,
 ): string {
   const subpaths = [
     ...writeRoots,
@@ -317,10 +409,7 @@ export function buildSandboxProfile(
     '(allow default)',
     '(deny file-write*)',
     ...subpaths.map((path) => `(allow file-write* (subpath "${escapeSbpl(path)}"))`),
-    '(allow file-write* (literal "/dev/null"))',
-    '(allow file-write* (literal "/dev/zero"))',
-    '(allow file-write* (literal "/dev/random"))',
-    '(allow file-write* (literal "/dev/urandom"))',
+    ...literals.map((path) => `(allow file-write* (literal "${escapeSbpl(path)}"))`),
   ]
   return lines.join('\n')
 }
@@ -333,15 +422,16 @@ function join2(base: string, tail: string): string {
 export function wrapWithSandbox(
   guardedCommand: string,
   writeRoots: string[],
+  literals: readonly string[] = SANDBOX_LITERAL_WRITE_SINKS,
 ): string {
-  const profile = buildSandboxProfile(writeRoots, homedir())
+  const profile = buildSandboxProfile(writeRoots, homedir(), literals)
   return `${SANDBOX_EXEC} -p ${shellQuote(profile)} /bin/bash -c ${shellQuote(guardedCommand)}`
 }
 
-/** How many distinct directories we ask about before giving up. */
+/** How many distinct write scopes we ask about before giving up. */
 const MAX_WRITE_SCOPE_ROUNDS = 3
 
-function isInsideAny(path: string, roots: string[]): boolean {
+function isInsideAny(path: string, roots: readonly string[]): boolean {
   const absolute = toReal(path)
   return roots.some((root) => {
     const real = toReal(root)
@@ -409,6 +499,23 @@ export function writeProbeTarget(path: string): string {
 }
 
 /**
+ * Paths whose write permission decides whether `path` can be written, most
+ * specific first. An existing file is probed itself first: a redirect
+ * truncating it needs no directory entry, and the profile may allow that one
+ * literal (`/dev/null`) while denying its directory. The owning directory
+ * comes second, because creating, replacing or unlinking an entry does need
+ * it. A missing path only has the directory form.
+ */
+export function writeProbeCandidates(path: string): string[] {
+  const directory = writeProbeTarget(path)
+  try {
+    return statSync(path).isDirectory() ? [directory] : [path, directory]
+  } catch {
+    return [directory]
+  }
+}
+
+/**
  * Check `test -w` for each target inside the same seatbelt profile the command
  * would run under. `test -w` goes through access(2), which seatbelt evaluates
  * against the `file-write*` rules, so this is an accurate pre-flight rather
@@ -417,11 +524,12 @@ export function writeProbeTarget(path: string): string {
 export function probeWritableInSandbox(
   targets: string[],
   writeRoots: string[],
+  literals: readonly string[] = SANDBOX_LITERAL_WRITE_SINKS,
 ): Set<string> {
   const writable = new Set<string>()
   if (targets.length === 0) return writable
 
-  const profile = buildSandboxProfile(writeRoots, homedir())
+  const profile = buildSandboxProfile(writeRoots, homedir(), literals)
   const script = 'for p in "$@"; do if test -w "$p"; then printf "1\n"; else printf "0\n"; fi; done'
 
   let output = ''
@@ -497,33 +605,52 @@ export function findBlockedWriteScopes(
   cwd: string,
   writeRoots: string[],
   grantedRoots: string[],
+  literals: readonly string[] = SANDBOX_LITERAL_WRITE_SINKS,
 ): WriteScope[] {
-  const byTarget = new Map<string, string[]>()
+  const candidatesByPath = new Map<string, string[]>()
 
   for (const { absolute, raw } of absolutePathTokens(command, cwd)) {
     if (isInsideAny(absolute, grantedRoots)) continue
+    // A sink the profile allows as a literal is never a blocked write, so it
+    // must not even reach the probe: `2>/dev/null` is not a write to /dev.
+    if (isInsideAny(absolute, literals)) continue
     if (!commandWritesTo(command, raw)) continue
-    const target = writeProbeTarget(absolute)
+    candidatesByPath.set(absolute, writeProbeCandidates(absolute))
+  }
+
+  if (candidatesByPath.size === 0) return []
+
+  const writable = probeWritableInSandbox(
+    [...new Set([...candidatesByPath.values()].flat())],
+    writeRoots,
+    literals,
+  )
+
+  const byTarget = new Map<string, string[]>()
+  for (const [absolute, candidates] of candidatesByPath) {
+    // Any candidate already writable means the command will not hit EPERM.
+    if (candidates.some((candidate) => writable.has(candidate))) continue
+    const target = candidates[candidates.length - 1] ?? absolute
     if (isInsideAny(target, writeRoots)) continue
     const list = byTarget.get(target) ?? []
     list.push(absolute)
     byTarget.set(target, list)
   }
 
-  if (byTarget.size === 0) return []
-
-  const targets = [...byTarget.keys()]
-  const writable = probeWritableInSandbox(targets, writeRoots)
-
-  return targets
-    .filter((target) => !writable.has(target))
-    .map((target) => ({ root: target, blocked: byTarget.get(target) ?? [] }))
+  return [...byTarget].map(([root, blocked]) => {
+    const device = blocked.find(isDeviceNode)
+    if (device) return { root, blocked, unapprovable: `设备节点不能授权写入：${device}` }
+    return isProtectedWriteRoot(root) ? { root, blocked, literalsOnly: true } : { root, blocked }
+  })
 }
 
 function buildWriteScopePreview(scope: WriteScope): string[] {
-  return [
-    `授权后临时允许写入：${scope.root}`,
-    ...scope.blocked.map((path) => `命令涉及：${path}`),
-    '「仅本次」只影响这一轮；「本会话」记住该路径，相同路径不再询问',
-  ]
+  const lines = scope.literalsOnly
+    ? [`授权后临时允许写入：${scope.blocked.join('、')}（只放开这些文件，不放开所在目录）`]
+    : [
+        `授权后临时允许写入：${scope.root}`,
+        ...scope.blocked.map((path) => `命令涉及：${path}`),
+      ]
+  lines.push('「仅本次」只影响这一轮；「本会话」记住该路径，相同路径不再询问')
+  return lines
 }

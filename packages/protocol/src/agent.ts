@@ -104,13 +104,36 @@ export type DelegationStatus = 'done' | 'failed' | 'stopped' | 'timeout'
  */
 export const DELEGATION_DEFAULT_TIMEOUT_MS = 10 * 60_000
 
-/** What the parent's tool call receives for one child. */
+/**
+ * What the parent's tool call receives for one child.
+ *
+ * The contract is deliberately narrow: a *conclusion*, an optional host-side
+ * *reason* it did not finish, and which of the four stop states it ended in
+ * (`status`). The child's transcript never crosses this boundary — that is what
+ * makes delegation cheaper than doing the work inline.
+ */
 export interface DelegationOutcome {
   childSessionId: string
   title: string
+  /** How the child ended. This is the stop reason; there is no second field for it. */
   status: DelegationStatus
-  /** The child's final answer, truncated. Never the child's whole transcript. */
-  summary: string
+  /**
+   * The child's conclusion: what it decided or produced, truncated.
+   * Empty when it ended without saying anything.
+   */
+  output: string
+  /**
+   * Why the host gave up on this child (start failure, runtime error, deadline).
+   * Bounded and stripped of absolute paths, because it is usually a raw error
+   * string and the parent should not inherit local filesystem details.
+   * Absent when the child finished on its own, with or without output.
+   */
+  diagnostic?: string
   durationMs: number
-  error?: string
 }
+
+/** Diagnostic detail is a hint for the parent, never a transcript. */
+export const DELEGATION_DIAGNOSTIC_CHAR_LIMIT = 4096
+
+/** The parent only ever sees this much of a child's answer. */
+export const DELEGATION_OUTPUT_CHAR_LIMIT = 4000

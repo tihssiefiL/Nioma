@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -11,10 +11,14 @@ import {
   createGrantedBashTool,
   extractAbsoluteCandidates,
   findBlockedWriteScopes,
+  isDeviceNode,
+  isProtectedWriteRoot,
   primaryCommandWord,
+  probeWritableInSandbox,
   shellQuote,
   wrapWithCwdGuard,
   wrapWithSandbox,
+  writeProbeCandidates,
   writeProbeTarget,
 } from './granted-bash'
 import type { WorkspaceGrant } from './workspace'
@@ -76,6 +80,40 @@ describe('granted bash tool', () => {
       undefined as never,
     )
     expect(JSON.stringify(result.content)).toContain('NIOMA_PATH_GUARD')
+  })
+
+  // Without governance any detected write scope throws instead of asking, so
+  // this passing is proof that `2>/dev/null` reaches no approval at all.
+  it.skipIf(process.platform !== 'darwin')(
+    'runs a diagnostic that redirects to /dev/null without asking',
+    async () => {
+      tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+      const tool = createGrantedBashTool(grants(tempDir!), pi)
+
+      const result = await tool.execute(
+        't1',
+        { command: 'sysctl -n hw.ncpu 2>/dev/null; echo done 2>/dev/null' },
+        undefined,
+        undefined,
+        undefined as never,
+      )
+      expect(JSON.stringify(result.content)).toContain('done')
+    },
+  )
+
+  it.skipIf(process.platform !== 'darwin')('refuses a device write instead of prompting', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+    const tool = createGrantedBashTool(grants(tempDir!), pi)
+
+    await expect(
+      tool.execute(
+        't1',
+        { command: 'printf x > /dev/tty' },
+        undefined,
+        undefined,
+        undefined as never,
+      ),
+    ).rejects.toThrow('设备节点')
   })
 })
 
@@ -225,6 +263,16 @@ describe('sandbox profile helpers', () => {
     expect(profile.indexOf('(deny file-write*)')).toBeLessThan(profile.indexOf('(subpath "/proj/a")'))
   })
 
+  it('grants device sinks as literal-only writes', () => {
+    const profile = buildSandboxProfile(['/proj/a'], '/Users/tester')
+    expect(profile).toContain('(literal "/dev/null")')
+
+    const narrowed = buildSandboxProfile(['/proj/a'], '/Users/tester', ['/dev/tty'])
+    expect(narrowed).toContain('(literal "/dev/tty")')
+    expect(narrowed).not.toContain('(literal "/dev/null")')
+    expect(narrowed).not.toContain('(subpath "/dev")')
+  })
+
   it('escapes SBPL strings and shell single quotes', () => {
     const profile = buildSandboxProfile(['/pro"j\\x'])
     expect(profile).toContain('(subpath "/pro\\"j\\\\x")')
@@ -274,6 +322,33 @@ describe('write-scope detection', () => {
     }
   })
 
+  it('probes an existing file itself before its directory', () => {
+    const dir = mkdtempSync(join(process.cwd(), '.nioma-probe-'))
+    try {
+      const file = join(dir, 'file.txt')
+      mkdirSync(join(dir, 'nested'))
+      writeFileSync(file, 'x')
+      expect(writeProbeCandidates(file)).toEqual([file, dir])
+      expect(writeProbeCandidates(join(dir, 'nested'))).toEqual([join(dir, 'nested')])
+      expect(writeProbeCandidates(join(dir, 'missing.txt'))).toEqual([dir])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('treats the device tree, home and system trees as protected write roots', () => {
+    expect(isProtectedWriteRoot('/dev')).toBe(true)
+    expect(isProtectedWriteRoot('/etc')).toBe(true)
+    expect(isProtectedWriteRoot('/private/var')).toBe(true)
+    expect(isProtectedWriteRoot(homedir())).toBe(true)
+    expect(isProtectedWriteRoot(join(homedir(), 'Downloads'))).toBe(false)
+  })
+
+  it('recognizes device nodes', () => {
+    expect(isDeviceNode('/dev/null')).toBe(true)
+    expect(isDeviceNode(process.execPath)).toBe(false)
+  })
+
   it.skipIf(process.platform !== 'darwin')(
     'flags writes outside the granted root under real seatbelt',
     () => {
@@ -297,6 +372,88 @@ describe('write-scope detection', () => {
       } finally {
         rmSync(granted, { recursive: true, force: true })
         rmSync(outside, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(process.platform !== 'darwin')(
+    'never asks about a device sink a redirect names',
+    () => {
+      // The report that started this: a read-only diagnostic writing 2>/dev/null
+      // was read as "wants to write the /dev directory".
+      const granted = mkdtempSync(join(process.cwd(), '.nioma-grant-'))
+      try {
+        const diagnostic =
+          'sysctl -n hw.ncpu hw.memsize 2>/dev/null; echo "---"; sw_vers 2>/dev/null | head -3'
+        expect(findBlockedWriteScopes(diagnostic, granted, [granted], [granted])).toEqual([])
+        expect(findBlockedWriteScopes('echo x > /dev/null', granted, [granted], [granted])).toEqual(
+          [],
+        )
+        expect(findBlockedWriteScopes('echo x > /dev/null 2>&1', granted, [granted], [granted])).toEqual(
+          [],
+        )
+      } finally {
+        rmSync(granted, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(process.platform !== 'darwin')(
+    'narrows a protected write root to the exact files it names',
+    () => {
+      const granted = mkdtempSync(join(process.cwd(), '.nioma-grant-'))
+      const outside = mkdtempSync(join(process.cwd(), '.nioma-outside-'))
+      try {
+        // Writing one file straight into $HOME must not grant the whole home.
+        const target = join(homedir(), '.nioma-protected-scope')
+        const scope = findBlockedWriteScopes(`echo x > ${target}`, granted, [granted], [granted])[0]
+        expect(scope?.root).toBe(homedir())
+        expect(scope?.literalsOnly).toBe(true)
+        expect(scope?.blocked).toEqual([target])
+
+        // A directory deep in the tree is still granted as a directory.
+        const dirScope = findBlockedWriteScopes(
+          `rm ${join(outside, 'x.png')}`,
+          granted,
+          [granted],
+          [granted],
+        )[0]
+        expect(dirScope?.root).toBe(outside)
+        expect(dirScope?.literalsOnly).toBeUndefined()
+      } finally {
+        rmSync(granted, { recursive: true, force: true })
+        rmSync(outside, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(process.platform !== 'darwin')(
+    'refuses to make a device node an approvable write scope',
+    () => {
+      const granted = mkdtempSync(join(process.cwd(), '.nioma-grant-'))
+      try {
+        const scope = findBlockedWriteScopes('printf x > /dev/tty', granted, [granted], [granted])[0]
+        expect(scope?.unapprovable).toBe('设备节点不能授权写入：/dev/tty')
+        expect(scope?.literalsOnly).toBeUndefined()
+      } finally {
+        rmSync(granted, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(process.platform !== 'darwin')(
+    'sees an approved literal file as writable on the next probe',
+    () => {
+      const granted = mkdtempSync(join(process.cwd(), '.nioma-grant-'))
+      try {
+        // This is what lets the escalation loop finish after one approval
+        // instead of re-asking for the same /dev path every round.
+        expect(probeWritableInSandbox(['/dev/tty'], [granted], ['/dev/tty']).has('/dev/tty')).toBe(
+          true,
+        )
+        expect(probeWritableInSandbox(['/dev/tty'], [granted], []).has('/dev/tty')).toBe(false)
+      } finally {
+        rmSync(granted, { recursive: true, force: true })
       }
     },
   )

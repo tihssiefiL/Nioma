@@ -344,6 +344,7 @@ function turnsToMessages(turns: readonly TurnRecord[]): ChatMessage[] {
       changes: turn.changes,
       usage: turn.usage,
       steps: turn.steps,
+      ...(turn.interactions?.length ? { interactions: turn.interactions } : {}),
       ...historyTiming(turn),
       // Only the size travels with history: the body is fetched when expanded.
       ...(typeof turn.thinkingChars === 'number'

@@ -197,7 +197,9 @@ export function registerSessionIpc(
 
   ipcMain.handle(SESSION_IPC.HISTORY, (_event, sessionId: unknown) => {
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
-    return sessionLog.readTurns(sessionId)
+    // A dangling `turn/start` means either "still running" or "died mid-turn";
+    // only this layer knows which, so the log cannot decide on its own.
+    return sessionLog.readTurns(sessionId, { activeSession: isRunning?.(sessionId) === true })
   })
 
   // Copy a conversation up to a turn into a new session. The source is left

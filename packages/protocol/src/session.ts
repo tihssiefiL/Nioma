@@ -1,8 +1,17 @@
 import type { ChangedFile } from './agent'
 import type { AttachmentInfo } from './attachment'
+import type { InteractionSource } from './interaction'
 import type { ToolStep, Usage } from './runtime'
 
-export type PersistedTurnStatus = 'done' | 'stopped' | 'failed'
+/**
+ * How a persisted turn ended.
+ *
+ * `interrupted` is never written by a finished run: it is synthesized when the
+ * log holds a `turn/start` with no matching `turn/end`, which only happens when
+ * the process died mid-turn. It exists so a crash does not silently erase the
+ * user's message from history.
+ */
+export type PersistedTurnStatus = 'done' | 'stopped' | 'failed' | 'interrupted'
 
 /**
  * Reasoning is stored beside the event log, not inside it: one heavy turn can
@@ -45,6 +54,39 @@ export interface TurnRecord {
   piLeafId?: string
   /** Pi's leaf entry id before this turn was sent; used to rewind into a turn. */
   piLeafIdBefore?: string
+  /**
+   * Interactions settled during this turn: approvals and `ask_user` questions.
+   *
+   * Recorded because "why was this rejected" must be answerable from the
+   * conversation itself, not from a per-day side file that a fork, an export or
+   * a rewind would not carry.
+   */
+  interactions?: TurnInteraction[]
+}
+
+/** How one human-in-the-loop interaction ended. */
+export type InteractionVerdict = 'approved' | 'denied' | 'answered' | 'unanswered'
+
+/**
+ * One settled interaction, as observed from the conversation.
+ *
+ * `source` says who decided: the user, a session allowlist, the clock, or a
+ * cancellation. It is the difference between "the user said no" and "nobody was
+ * there", which is exactly what an audit trail has to preserve.
+ */
+export interface TurnInteraction {
+  id: string
+  kind: 'approval' | 'ask_user'
+  verdict: InteractionVerdict
+  source: InteractionSource
+  /** Tool the approval gated (`approval` only). */
+  tool?: string
+  /** Risk rule that raised the prompt (`approval` only). */
+  ruleId?: string
+  ruleTitle?: string
+  /** How long the dialog was open before it settled. */
+  waitedMs?: number
+  at: number
 }
 
 /** One restored reasoning body, fetched on demand when a block is expanded. */

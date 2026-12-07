@@ -503,6 +503,22 @@ app.whenReady().then(() => {
       agentEvents.push(event)
       if (agentEvents.length > 1000) agentEvents.shift()
     },
+    // 交互裁决同时进会话日志：导出/分叉/回退都能带走"这轮为什么被拒"，
+    // 而按天分文件的审计日志做不到这一点。fail-safe 由 SessionLog 自己兜。
+    onSettled: (record) => {
+      sessionLog.appendInteraction(record.sessionId, {
+        id: record.interactionId,
+        turnId: record.runId,
+        kind: record.kind,
+        verdict: record.verdict,
+        source: record.source,
+        ...(record.tool ? { tool: record.tool } : {}),
+        ...(record.ruleId ? { ruleId: record.ruleId } : {}),
+        ...(record.ruleTitle ? { ruleTitle: record.ruleTitle } : {}),
+        ...(typeof record.waitedMs === 'number' ? { waitedMs: record.waitedMs } : {}),
+        at: record.at,
+      })
+    },
   })
   runtime.onHostRequest(async (request) => {
     switch (request.method) {

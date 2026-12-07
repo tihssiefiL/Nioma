@@ -40,7 +40,7 @@ describe('SessionLog', () => {
     })
   })
 
-  it('skips malformed lines instead of failing the whole session', () => {
+  it('skips malformed lines and surfaces a dangling start as interrupted', () => {
     const log = createLog()
     log.appendTurnStart('default', 't1', 'hello')
     log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
@@ -51,8 +51,32 @@ describe('SessionLog', () => {
     })
 
     const turns = log.readTurns('default')
-    expect(turns).toHaveLength(1)
+    // The malformed line is dropped; t2 has no end event, so it is reported as
+    // interrupted instead of vanishing (its input is the user's own message).
+    expect(turns).toHaveLength(2)
     expect(turns[0]?.id).toBe('t1')
+    expect(turns[1]).toMatchObject({ id: 't2', input: 'x', text: '', status: 'interrupted' })
+  })
+
+  it('keeps a live turn out of history when the caller says the session is running', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello')
+
+    expect(log.readTurns('default', { activeSession: true })).toHaveLength(0)
+    expect(log.readTurns('default')).toHaveLength(1)
+  })
+
+  it('reports an interrupted turn with a zero span, not an invented duration', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello')
+
+    const [turn] = log.readTurns('default')
+
+    expect(turn?.status).toBe('interrupted')
+    expect(turn?.durationMs).toBeUndefined()
+    expect(turn?.finishedAt).toBe(turn?.startedAt)
+    expect(turn?.steps).toEqual([])
+    expect(turn?.changes).toEqual([])
   })
 
   it('round-trips token, cache and context usage without changing legacy turns', () => {
@@ -316,3 +340,87 @@ it('hides turns after a branch point without deleting them', () => {
   })
 })
 
+
+describe('interaction records', () => {
+  it('attaches settled interactions to the turn they happened in', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello')
+    log.appendInteraction('default', {
+      id: 'i1',
+      turnId: 't1',
+      kind: 'approval',
+      verdict: 'denied',
+      source: 'user',
+      tool: 'bash',
+      ruleId: 'kill-by-name',
+      ruleTitle: '按名称杀进程',
+      waitedMs: 1200,
+      at: 1,
+    })
+    log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
+
+    const [turn] = log.readTurns('default')
+
+    expect(turn?.interactions).toEqual([
+      {
+        id: 'i1',
+        kind: 'approval',
+        verdict: 'denied',
+        source: 'user',
+        tool: 'bash',
+        ruleId: 'kill-by-name',
+        ruleTitle: '按名称杀进程',
+        waitedMs: 1200,
+        at: 1,
+      },
+    ])
+  })
+
+  it('keeps a crash from erasing the decisions made before it', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello')
+    log.appendInteraction('default', {
+      id: 'i1',
+      turnId: 't1',
+      kind: 'ask_user',
+      verdict: 'unanswered',
+      source: 'timeout',
+      at: 2,
+    })
+    // No turn/end: the process died here.
+
+    const [turn] = log.readTurns('default')
+
+    expect(turn?.status).toBe('interrupted')
+    expect(turn?.interactions?.map((item) => item.verdict)).toEqual(['unanswered'])
+  })
+
+  it('does not leak one turn\'s interactions into another', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'a')
+    log.appendInteraction('default', {
+      id: 'i1',
+      turnId: 't1',
+      kind: 'approval',
+      verdict: 'approved',
+      source: 'session-allowlist',
+      at: 1,
+    })
+    log.appendTurnEnd('default', { id: 't1', text: 'ok', status: 'done', changes: [] })
+    log.appendTurnStart('default', 't2', 'b')
+    log.appendTurnEnd('default', { id: 't2', text: 'ok', status: 'done', changes: [] })
+
+    const [first, second] = log.readTurns('default')
+
+    expect(first?.interactions).toHaveLength(1)
+    expect(second?.interactions).toBeUndefined()
+  })
+
+  it('leaves turns without interactions untouched', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello')
+    log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
+
+    expect(log.readTurns('default')[0]?.interactions).toBeUndefined()
+  })
+})

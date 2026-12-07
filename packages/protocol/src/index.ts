@@ -56,7 +56,7 @@ export type { ShortcutDefinition, ShortcutId, ShortcutScope } from './shortcuts'
 export { CLIPBOARD_IPC } from './clipboard'
 export type { ClipboardIpcChannel } from './clipboard'
 export { AGENT_IPC } from './agent'
-export { DELEGATION_DEFAULT_TIMEOUT_MS } from './agent'
+export { DELEGATION_DEFAULT_TIMEOUT_MS, DELEGATION_DIAGNOSTIC_CHAR_LIMIT, DELEGATION_OUTPUT_CHAR_LIMIT } from './agent'
 export { PROJECT_IPC } from './project'
 export { FILE_IPC, FILE_PUSH } from './file'
 export type { FileChangeNotice, FileNode, FilePreview } from './file'
@@ -79,6 +79,8 @@ export type {
   SessionTaskProgress,
   SessionTaskStatus,
   TodoItem,
+  InteractionVerdict,
+  TurnInteraction,
   TurnRecord,
   TurnThinking,
 } from './session'
@@ -94,6 +96,8 @@ export type {
   DelegationStatus,
   DelegationTask,
 } from './agent'
+export { GENERATED_MENTION_PREFIX, mentionToken, parseMention } from './mention'
+export type { MentionSource, ParsedMention } from './mention'
 export { MAX_REFERENCES, REFERENCE_IPC } from './reference'
 export type {
   FsAccess,

@@ -25,7 +25,7 @@ export const SESSION_STATUS_LABELS: Record<SessionIndicatorStatus, string> = {
 export const SESSION_STATUS_HINTS: Record<SessionIndicatorStatus, string> = {
   blocked: '等待你确认或回答',
   running: '正在执行',
-  failed: '上一轮失败，可以重试',
+  failed: '上一轮失败或中断，可以重试',
   completed: '已完成但你还没看',
 }
 
@@ -63,7 +63,7 @@ export function deriveSessionIndicators(input: SessionIndicatorInput): Map<strin
     if (map.has(sessionId)) continue
     if (chat.status === 'streaming' || chat.status === 'running') {
       map.set(sessionId, 'running')
-    } else if (chat.status === 'failed') {
+    } else if (chat.status === 'failed' || chat.status === 'interrupted') {
       map.set(sessionId, 'failed')
     } else if (input.unviewed.has(sessionId)) {
       map.set(sessionId, 'completed')

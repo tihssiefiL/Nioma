@@ -4,9 +4,9 @@ import type { FlatEntry } from '../lib/mentions'
 import { MentionPicker } from './MentionPicker'
 
 const candidates: FlatEntry[] = [
-  { name: 'main.ts', path: 'src/main.ts', type: 'file' },
-  { name: 'lib', path: 'src/lib', type: 'dir' },
-  { name: 'README.md', path: 'README.md', type: 'file' },
+  { name: 'main.ts', path: 'src/main.ts', type: 'file', source: 'project', token: 'src/main.ts' },
+  { name: 'lib', path: 'src/lib', type: 'dir', source: 'project', token: 'src/lib' },
+  { name: 'README.md', path: 'README.md', type: 'file', source: 'project', token: 'README.md' },
 ]
 
 function render(props: Partial<Parameters<typeof MentionPicker>[0]> = {}): string {
@@ -27,9 +27,26 @@ describe('MentionPicker', () => {
   it('renders a header with count and query instead of a bare path list', () => {
     const html = render()
     expect(html).toContain('class="mention-pop"')
-    expect(html).toContain('class="mention-title">引用项目文件</span>')
+    expect(html).toContain('class="mention-title">引用文件</span>')
     expect(html).toContain('class="mention-count">3</span>')
     expect(html).toContain('class="mention-query">@ma</span>')
+  })
+
+  it('tags generated files so they are not read as project paths', () => {
+    const html = render({
+      candidates: [
+        ...candidates,
+        {
+          name: 'report.md',
+          path: 'report.md',
+          type: 'file',
+          source: 'generated',
+          token: 'gen:report.md',
+        },
+      ],
+    })
+    expect(html).toContain('class="mention-scope"')
+    expect(html).toContain('会话生成')
   })
 
   it('splits each row into file name and folder chain', () => {

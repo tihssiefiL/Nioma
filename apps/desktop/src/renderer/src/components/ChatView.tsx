@@ -6,6 +6,7 @@ import type {
   ChannelPublic,
   FileNode,
   ToolStep,
+  TurnInteraction,
 } from '@nioma/protocol'
 import {
   getSessionChat,
@@ -58,6 +59,7 @@ import {
   filterMentionCandidates,
   flattenTree,
   looksLikeStaleSelection,
+  mergeMentionTrees,
   mentionSpans,
   removeMention,
   resolveMentions,
@@ -216,6 +218,8 @@ function statusLabel(status: ChatStatus): string {
       return '已停止'
     case 'failed':
       return '失败'
+    case 'interrupted':
+      return '已中断'
     default:
       return ''
   }
@@ -588,6 +592,60 @@ function TurnChanges({
   )
 }
 
+/**
+ * How the human-in-the-loop moments of this turn ended.
+ *
+ * Restored from the session log, so a rewind or a reload does not lose the
+ * answer to "why was that command rejected". Kept to one compact chip: the
+ * detail belongs in the tooltip, not in the reading path.
+ */
+function TurnInteractions({
+  interactions,
+}: {
+  interactions?: TurnInteraction[]
+}): React.JSX.Element | null {
+  if (!interactions?.length) return null
+
+  const counts = { approved: 0, denied: 0, answered: 0, unanswered: 0 }
+  for (const item of interactions) counts[item.verdict] += 1
+
+  const parts: string[] = []
+  if (counts.approved > 0) parts.push(`批准 ${counts.approved}`)
+  if (counts.denied > 0) parts.push(`拒绝 ${counts.denied}`)
+  if (counts.answered > 0) parts.push(`已答 ${counts.answered}`)
+  if (counts.unanswered > 0) parts.push(`未答 ${counts.unanswered}`)
+
+  const detail = interactions
+    .map((item) => {
+      const what =
+        item.kind === 'approval'
+          ? `${item.verdict === 'approved' ? '批准' : '拒绝'} · ${item.ruleTitle ?? item.tool ?? '命令'}`
+          : item.verdict === 'answered'
+            ? '回答问题'
+            : '问题未答'
+      const who =
+        item.source === 'session-allowlist'
+          ? '（本会话已允许）'
+          : item.source === 'timeout'
+            ? '（超时）'
+            : item.source === 'cancelled'
+              ? '（已中断）'
+              : ''
+      return `${what}${who}`
+    })
+    .join('\n')
+
+  return (
+    <div className="message-interactions">
+      <Tooltip label={detail}>
+        <span className="interaction-chip">
+          交互 · {parts.join(' / ')}
+        </span>
+      </Tooltip>
+    </div>
+  )
+}
+
 function MessageAttachments({
   attachments,
 }: {
@@ -684,6 +742,8 @@ export function ChatView(): React.JSX.Element {
   const activeProject = projects.find((item) => item.id === activeProjectId) ?? null
   const mentionEnabled = mode === 'agent' && activeProject !== null
   const [fileTree, setFileTree] = useState<FileNode[]>([])
+  // 会话生成目录（~/.nioma/sessions/<id>/generated）：与项目根不同源，但同样要能 @。
+  const [generatedTree, setGeneratedTree] = useState<FileNode[]>([])
   // `at`/`end` bound the token being composed: resolving it as a selection
   // would paint a broken chip while the user is still typing the path.
   const [mention, setMention] = useState<{
@@ -768,7 +828,33 @@ export function ChatView(): React.JSX.Element {
     }
   }, [mentionEnabled, activeProject])
 
-  const { list: flatEntries, byPath } = useMemo(() => flattenTree(fileTree), [fileTree])
+  // 生成目录没有 FILE_PUSH 通道，轮次结束后主动重拉；树很小，代价可忽略。
+  useEffect(() => {
+    if (!mentionEnabled || !activeSessionId) {
+      setGeneratedTree([])
+      return
+    }
+
+    let cancelled = false
+    void window.nioma.attachments
+      .generatedTree(activeSessionId)
+      .then((nodes) => {
+        if (!cancelled) setGeneratedTree(nodes)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [mentionEnabled, activeSessionId, status])
+
+  const { list: flatEntries, byPath } = useMemo(
+    () =>
+      mergeMentionTrees([
+        flattenTree(fileTree, 'project'),
+        flattenTree(generatedTree, 'generated'),
+      ]),
+    [fileTree, generatedTree],
+  )
   const mentionCandidates = useMemo(
     () => (mention ? filterMentionCandidates(flatEntries, mention.query) : []),
     [mention, flatEntries],
@@ -841,7 +927,7 @@ export function ChatView(): React.JSX.Element {
     if (!span) return
 
     const at = span.at
-    const head = `${input.slice(0, at)}@${entry.path} `
+    const head = `${input.slice(0, at)}@${entry.token} `
     const next = mode === 'continue' ? `${head}@${input.slice(caret)}` : `${head}${input.slice(caret)}`
     const nextCaret = head.length + (mode === 'continue' ? 1 : 0)
     updateInput(next)
@@ -868,7 +954,7 @@ export function ChatView(): React.JSX.Element {
     const span = spanningMention(input, caret)
     if (!span) return
 
-    const scoped = `${entry.path}/`
+    const scoped = `${entry.token}/`
     const head = `${input.slice(0, span.at)}@${scoped}`
     updateInput(`${head}${input.slice(caret)}`)
     setMention({ query: scoped, index: 0, at: span.at, end: head.length })
@@ -1407,7 +1493,7 @@ export function ChatView(): React.JSX.Element {
     // A seeded-but-unfinished `@` from Tab-continue must never reach the model.
     const text = stripDanglingMention(input).trim()
     if (!text || attachmentBusy || compacting) return
-    const references = referenced.map((entry) => entry.path)
+    const references = referenced.map((entry) => entry.token)
     // Clear the bucket the user actually submitted, captured before the await
     // below auto-creates a session and moves the active key.
     writeDraft(draftKey, '')
@@ -1473,7 +1559,7 @@ export function ChatView(): React.JSX.Element {
     const { resolved } = resolveMentions(userMessage.text, byPath)
     await sendText(
       userMessage.text,
-      resolved.map((entry) => entry.path),
+      resolved.map((entry) => entry.token),
       userMessage.attachments ?? [],
     )
   }
@@ -1599,11 +1685,14 @@ export function ChatView(): React.JSX.Element {
                 onRevert={(turnId, path) => void revert(turnId, path)}
                 rootPath={activeProject?.root}
               />
+              <TurnInteractions interactions={message.interactions} />
               <div className="message-foot">
                 {message.role === 'assistant' && message.status && message.status !== 'streaming' ? (
                   <div className={`message-status ${message.status}`}>
                     {statusLabel(message.status)}
-                    {message.status === 'failed' || message.status === 'stopped' ? (
+                    {message.status === 'failed' ||
+                    message.status === 'stopped' ||
+                    message.status === 'interrupted' ? (
                       <Tooltip label="重新发送这一轮的输入">
                         <button
                           type="button"

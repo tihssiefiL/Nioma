@@ -53,9 +53,9 @@ export function MentionPicker({
   }, [activeIndex])
 
   return (
-    <div className="mention-pop" role="listbox" aria-label="引用项目文件">
+    <div className="mention-pop" role="listbox" aria-label="引用文件">
       <div className="mention-head">
-        <span className="mention-title">引用项目文件</span>
+        <span className="mention-title">引用文件</span>
         <span className="mention-count">{candidates.length}</span>
         {query ? <span className="mention-query">@{query}</span> : null}
         <button
@@ -81,7 +81,7 @@ export function MentionPicker({
             const active = index === activeIndex
             return (
               <button
-                key={`${entry.type}:${entry.path}`}
+                key={`${entry.source}:${entry.path}`}
                 ref={(node) => {
                   if (node) rowRefs.current.set(index, node)
                   else rowRefs.current.delete(index)
@@ -106,6 +106,11 @@ export function MentionPicker({
                 <span className="mention-text">
                   <span className="mention-name">{name}</span>
                   {dir ? <span className="mention-dir">{dir}</span> : null}
+                  {entry.source === 'generated' ? (
+                    <span className="mention-scope" title="本会话生成的文件，不属于项目">
+                      会话生成
+                    </span>
+                  ) : null}
                 </span>
                 {entry.type === 'dir' ? (
                   <span className="mention-kind" aria-hidden="true">

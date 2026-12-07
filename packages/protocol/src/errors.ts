@@ -12,6 +12,8 @@ export const ERROR_CODES = {
   APPROVAL_REQUIRED: '该命令需要用户确认后才能执行',
   USER_DENIED: '用户拒绝执行该命令',
   APPROVAL_TIMEOUT: '等待用户确认超时，命令未执行',
+  /** 单次工具调用的执行预算用完，调用已被中止。 */
+  TOOL_TIMEOUT: '工具调用超时，已中止',
   USER_NO_ANSWER: '用户未回答问题',
   INTERACTION_INVALID: '确认请求不存在或应答无效',
   NIOMA_PATH_GUARD: '命令试图离开授权目录，已被守卫终止',

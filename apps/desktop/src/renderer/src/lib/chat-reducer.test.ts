@@ -651,6 +651,24 @@ describe('turn timing', () => {
     expect(first).toMatchObject({ turnId: 't1', durationMs: 1 })
     expect(second).toMatchObject({ turnId: 't2', durationMs: 4_200 })
   })
+
+  it('restores an interrupted turn as such, with no invented duration', () => {
+    const state = applyHistory(createSessionChat(), [
+      {
+        ...turn('t1'),
+        text: '',
+        status: 'interrupted',
+        startedAt: 5_000,
+        finishedAt: 5_000,
+      },
+    ])
+
+    const [assistant] = assistantOf(state)
+    expect(assistant).toMatchObject({ turnId: 't1', status: 'interrupted', text: '' })
+    expect(assistant?.durationMs).toBeUndefined()
+    // The user's own message survives the crash, which is the whole point.
+    expect(state.messages[0]).toMatchObject({ role: 'user' })
+  })
 })
 
 describe('turn reasoning and tool steps', () => {
@@ -758,5 +776,36 @@ it('replaces the pane wholesale after a rewind', () => {
     expect(cleared.turnId).toBeNull()
     expect(cleared.toolSteps).toHaveLength(0)
     expect(cleared.changes).toHaveLength(0)
+  })
+})
+
+describe('interaction records in history', () => {
+  const assistants = (state: SessionChatState) =>
+    state.messages.filter((message) => message.role === 'assistant')
+
+  it('restores settled approvals and questions onto the assistant message', () => {
+    const interactions = [
+      {
+        id: 'i1',
+        kind: 'approval' as const,
+        verdict: 'denied' as const,
+        source: 'user' as const,
+        tool: 'bash',
+        ruleId: 'kill-by-name',
+        ruleTitle: '按名称杀进程',
+        waitedMs: 900,
+        at: 1,
+      },
+    ]
+
+    const state = applyHistory(createSessionChat(), [{ ...turn('t1'), interactions }])
+
+    expect(assistants(state)[0]?.interactions).toEqual(interactions)
+  })
+
+  it('leaves turns without interactions free of the field', () => {
+    const state = applyHistory(createSessionChat(), [turn('t1')])
+
+    expect(assistants(state)[0]?.interactions).toBeUndefined()
   })
 })

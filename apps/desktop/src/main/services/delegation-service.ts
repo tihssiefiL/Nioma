@@ -8,6 +8,8 @@ import {
   type DelegationOutcome,
   type DelegationTask,
   type RuntimePayloadMap,
+  DELEGATION_DIAGNOSTIC_CHAR_LIMIT,
+  DELEGATION_OUTPUT_CHAR_LIMIT,
 } from '@nioma/protocol'
 import type { AttachmentService } from './attachment-service'
 import type { ChannelService } from './channel-service'
@@ -45,8 +47,6 @@ export interface DelegationDeps {
 export const MAX_CHILDREN_PER_PARENT = 4
 /** Whole-batch deadline. A child beyond this is stopped and reported as timeout. */
 export const DELEGATION_TIMEOUT_MS = 10 * 60_000
-/** The parent only ever sees this much of a child's answer. */
-const SUMMARY_CHAR_LIMIT = 4000
 /** Sidebar title budget, matching the auto-title rule for fresh sessions. */
 const TITLE_CHAR_LIMIT = 30
 
@@ -61,10 +61,34 @@ interface ChildRun {
   startedAt: number
   status: ChildStatus
   runId?: string
-  summary?: string
-  error?: string
+  output?: string
+  diagnostic?: string
   finishedAt?: number
   resolve: (outcome: DelegationOutcome) => void
+}
+
+/**
+ * Replace absolute paths in a host-side failure reason with their last segment.
+ *
+ * Diagnostics are raw error strings, so they leak `~/.nioma` layout, project
+ * roots and temp directories into the parent's context. The parent cannot act on
+ * an absolute path — the child's own session already holds it — so keeping only
+ * the file name preserves the meaning and drops the leak.
+ */
+function stripAbsolutePaths(text: string): string {
+  return text
+    .replace(/\/(?:[^\s/]+\/)+([^\s/]+)/g, '$1')
+    .replace(/[A-Za-z]:\\[^\s]*(\\|$)/g, (match) => match.split(/[\\/]/).filter(Boolean).pop() ?? match)
+}
+
+/** Bound and redact a host-side reason before it reaches the parent. */
+export function sanitizeDiagnostic(
+  text: string,
+  limit: number = DELEGATION_DIAGNOSTIC_CHAR_LIMIT,
+): string {
+  const flat = stripAbsolutePaths(text).replace(/\s+/g, ' ').trim()
+  if (flat.length <= limit) return flat
+  return `${flat.slice(0, limit)}…`
 }
 
 /**
@@ -156,10 +180,12 @@ export class DelegationService {
 
     const status: ChildStatus =
       event.status === 'done' ? 'done' : event.status === 'stopped' ? 'stopped' : 'failed'
-    const summary = (event.text ?? '').trim()
+    const output = (event.text ?? '').trim()
+    // A child that ended without text still owes the parent an answer, but the
+    // fallback is read from its session log — never the failing run's error text,
+    // which would hand the parent a stack trace instead of a conclusion.
     this.settle(child, status, {
-      summary: summary ? truncate(summary, SUMMARY_CHAR_LIMIT) : this.fallbackSummary(child),
-      ...(status === 'failed' && summary ? { error: truncate(summary, 500) } : {}),
+      output: output ? truncate(output, DELEGATION_OUTPUT_CHAR_LIMIT) : this.fallbackSummary(child),
     })
   }
 
@@ -237,11 +263,13 @@ export class DelegationService {
         childSessionId: '',
         title,
         status: 'failed',
-        summary: '',
+        output: '',
         durationMs: 0,
-        error: describeError(
-          'DELEGATION_UNAVAILABLE',
-          error instanceof Error ? error.message : String(error),
+        diagnostic: sanitizeDiagnostic(
+          describeError(
+            'DELEGATION_UNAVAILABLE',
+            error instanceof Error ? error.message : String(error),
+          ),
         ),
       })
       return done
@@ -298,7 +326,7 @@ export class DelegationService {
       this.deps.sessionLog.appendTurnStart(child.childSessionId, runId, args.prompt)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      this.settle(child, 'failed', { summary: message, error: message })
+      this.settle(child, 'failed', { diagnostic: sanitizeDiagnostic(message) })
     }
   }
 
@@ -344,21 +372,21 @@ export class DelegationService {
   private settle(
     child: ChildRun,
     status: ChildStatus,
-    fields: { summary?: string; error?: string } = {},
+    fields: { output?: string; diagnostic?: string } = {},
   ): void {
     if (child.status === 'done' || child.status === 'failed' || child.status === 'stopped') return
     if (child.status === 'timeout') return
     child.status = status
     child.finishedAt = this.now()
-    if (fields.summary !== undefined) child.summary = fields.summary
-    if (fields.error !== undefined) child.error = fields.error
+    if (fields.output !== undefined) child.output = fields.output
+    if (fields.diagnostic !== undefined) child.diagnostic = fields.diagnostic
     child.resolve({
       childSessionId: child.childSessionId,
       title: child.title,
       status: status === 'starting' || status === 'running' ? 'failed' : status,
-      summary: child.summary ?? '',
+      output: child.output ?? '',
       durationMs: Math.max(0, child.finishedAt - child.startedAt),
-      ...(child.error ? { error: child.error } : {}),
+      ...(child.diagnostic ? { diagnostic: child.diagnostic } : {}),
     })
   }
 
@@ -381,7 +409,9 @@ export class DelegationService {
         if (child.status !== 'running' && child.status !== 'starting') continue
         if (child.runId) void this.deps.runtime.cancelRun(child.runId).catch(() => undefined)
         this.settle(child, 'timeout', {
-          summary: describeError('DELEGATION_TIMEOUT', `${Math.round(timeoutMs / 1000)} 秒内未完成`),
+          diagnostic: sanitizeDiagnostic(
+            describeError('DELEGATION_TIMEOUT', `${Math.round(timeoutMs / 1000)} 秒内未完成`),
+          ),
         })
       }
       return await Promise.all(pending)
@@ -394,7 +424,7 @@ export class DelegationService {
   private fallbackSummary(child: ChildRun): string {
     const turns = this.deps.sessionLog.readTurns(child.childSessionId)
     const last = [...turns].reverse().find((turn) => turn.text.trim())
-    if (last) return truncate(last.text.trim(), SUMMARY_CHAR_LIMIT)
+    if (last) return truncate(last.text.trim(), DELEGATION_OUTPUT_CHAR_LIMIT)
     return `子会话「${child.title}」已结束，但没有产出可用的文字结论。打开它可以查看完整过程。`
   }
 }

@@ -1950,6 +1950,24 @@ button.ghost:hover {
   font-size: 12px;
 }
 
+/* A turn's settled approvals/questions: one chip, detail on hover. */
+.message-interactions {
+  margin-top: 6px;
+}
+
+.interaction-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-form);
+  border-radius: 999px;
+  color: var(--text-badge);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: default;
+}
+
 .changes-list {
   display: flex;
   flex-direction: column;
@@ -3331,6 +3349,18 @@ body.is-resizing .workspace {
   display: inline-flex;
   flex: 0 0 auto;
   color: var(--text-dim);
+}
+
+/* 会话生成文件与项目文件同列展示，靠这个小标签说明它不在项目里。 */
+.mention-scope {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  color: var(--text-faint);
+  font-size: 10px;
+  line-height: 1.5;
+  white-space: nowrap;
 }
 
 .mention-option:hover {

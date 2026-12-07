@@ -39,7 +39,7 @@ import { getConfigDir, getPiAgentDir } from '../main/config-paths'
 import { buildMcpRuntimePlan, type McpRuntimePlan } from '../main/services/mcp-plan'
 import { compactToolInput, summarizeToolResult } from '../main/services/tool-events'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
-import { createToolGuard, withSpill } from '../main/services/tool-governance'
+import { createToolGuard, timeoutForTool, withSpill, withTimeout } from '../main/services/tool-governance'
 import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
@@ -526,9 +526,10 @@ async function runAgent(
         registry,
         audit: appendAudit,
         approve: async ({ command, cwd, assessment, preview, writeScope }) => {
-          // A write-scope request is a directory grant, not a command-risk
-          // verdict, so it carries its own signature (the path) and lets the
-          // session allowlist remember "this path was approved before".
+          // A write-scope request is a write grant, not a command-risk verdict,
+          // so it carries its own signature (the directory, or the exact files
+          // when the directory is a protected one) and lets the session
+          // allowlist remember "this path was approved before".
           if (writeScope) {
             const answer = await requestHost(
               'approval',
@@ -538,11 +539,13 @@ async function runAgent(
                 toolName: 'bash',
                 command,
                 cwd,
-                signature: `write-scope:${writeScope.root}`,
+                signature: `write-scope:${writeScope.literalsOnly ? writeScope.blocked.join(',') : writeScope.root}`,
                 rule: {
                   id: 'sandbox-write-scope',
                   title: '写入授权目录之外',
-                  reason: `命令需要写入 ${writeScope.root}，该目录不在当前授权范围内。`,
+                  reason: writeScope.literalsOnly
+                    ? `命令需要写入 ${writeScope.blocked.join('、')}，该位置属于系统目录，只授权这几个文件。`
+                    : `命令需要写入 ${writeScope.root}，该目录不在当前授权范围内。`,
                 },
                 preview,
                 timeoutMs: APPROVAL_TIMEOUT_MS,
@@ -581,7 +584,12 @@ async function runAgent(
             { sessionId, runId, questions, timeoutMs: ASK_USER_TIMEOUT_MS },
             ASK_USER_TIMEOUT_MS + 15_000,
           )) as AskUserAnswer
-          return Array.isArray(answer?.answers) ? answer.answers : []
+          // Pass the source through: the tool has to tell "user answered",
+          // "user skipped" and "user was away" apart.
+          return {
+            answers: Array.isArray(answer?.answers) ? answer.answers : [],
+            ...(answer?.source ? { source: answer.source } : {}),
+          }
         },
       }),
       createSkillTool(skillStore, pi, typebox),
@@ -706,7 +714,12 @@ async function runAgent(
               // `tool_search`, which loads deferred tools on demand).
               ...mcp.toolEntries,
             ],
-      customTools: options.mode === 'chat' ? [] : rawTools.map((tool) => guard(withSpill(tool, spillRoot))),
+      customTools:
+        options.mode === 'chat'
+          ? []
+          : rawTools.map((tool) =>
+              guard(withTimeout(withSpill(tool, spillRoot), timeoutForTool(tool.name))),
+            ),
     })
 
     session = created.session

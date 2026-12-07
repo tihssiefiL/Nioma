@@ -58,10 +58,14 @@ export function createDelegationTools(
               : '失败'
       const seconds = (outcome.durationMs / 1000).toFixed(1)
       const head = `【${index + 1}】${outcome.title}（${statusLabel}，耗时 ${seconds} 秒，子会话 ${outcome.childSessionId || '未创建'}）`
-      const body = outcome.summary.trim() || '（没有产出文字结论）'
-      const error =
-        outcome.error && outcome.error !== outcome.summary ? `\n错误：${outcome.error}` : ''
-      return `${head}\n${body}${error}`
+      const body = outcome.output.trim() || '（没有产出文字结论）'
+      // The diagnostic explains a stop the child could not explain itself. It is
+      // kept apart from the output so the parent does not mistake a host-side
+      // reason for something the child concluded.
+      const diagnostic = outcome.diagnostic?.trim()
+        ? `\n[宿主中止原因] ${outcome.diagnostic.trim()}`
+        : ''
+      return `${head}\n${body}${diagnostic}`
     })
 
     const allFailed = outcomes.length > 0 && outcomes.every((item) => item.status !== 'done')

@@ -5,6 +5,7 @@ import type {
   AskUserPayload,
   HostRequest,
   InteractionRequest,
+  InteractionSource,
 } from '@nioma/protocol'
 import type { RuntimeEvent } from '@nioma/protocol'
 
@@ -22,6 +23,29 @@ export interface InteractionBrokerOptions {
   approvalTimeoutMs?: number
   askUserTimeoutMs?: number
   now?: () => number
+  /**
+   * Fired once per interaction when it settles, whatever the outcome.
+   *
+   * The broker knows the fact (who decided, after how long); persisting it is
+   * the host's job, so the broker stays storage-agnostic.
+   */
+  onSettled?: (record: SettledInteraction) => void
+}
+
+/** One interaction's outcome, as handed to the persistence hook. */
+export interface SettledInteraction {
+  sessionId: string
+  runId: string
+  interactionId: string
+  kind: 'approval' | 'ask_user'
+  verdict: 'approved' | 'denied' | 'answered' | 'unanswered'
+  source: InteractionSource
+  tool?: string
+  ruleId?: string
+  ruleTitle?: string
+  /** Time the dialog was open before it settled. */
+  waitedMs?: number
+  at: number
 }
 
 interface PendingInteraction {
@@ -30,6 +54,8 @@ interface PendingInteraction {
   runId: string
   timer: ReturnType<typeof setTimeout>
   resolve: (value: unknown) => void
+  /** When the dialog was raised; basis for `waitedMs`. */
+  openedAt: number
 }
 
 const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000
@@ -43,12 +69,14 @@ export class InteractionBroker {
   private readonly approvalTimeoutMs: number
   private readonly askUserTimeoutMs: number
   private readonly now: () => number
+  private readonly onSettled: ((record: SettledInteraction) => void) | undefined
 
   constructor(options: InteractionBrokerOptions) {
     this.emit = options.emit
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS
     this.askUserTimeoutMs = options.askUserTimeoutMs ?? DEFAULT_ASK_USER_TIMEOUT_MS
     this.now = options.now ?? Date.now
+    this.onSettled = options.onSettled
   }
 
   async handleHostRequest(request: HostRequest): Promise<unknown> {
@@ -145,6 +173,9 @@ export class InteractionBroker {
 
   private requestApproval(id: string, payload: ApprovalPayload): Promise<ApprovalAnswer> {
     if (this.isAllowed(payload.sessionId, payload.signature)) {
+      // No dialog was raised, but the decision still happened: record it, or the
+      // audit trail would show a command running with no recorded authorization.
+      this.reportAllowlisted(id, payload)
       return Promise.resolve({ decision: 'once', source: 'session-allowlist' })
     }
 
@@ -163,7 +194,9 @@ export class InteractionBroker {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         this.emitResolved(request)
-        resolveAnswer({ decision: 'deny', source: 'timeout' })
+        const answer: ApprovalAnswer = { decision: 'deny', source: 'timeout' }
+        this.reportSettled(request, answer, this.now())
+        resolveAnswer(answer)
       }, timeoutMs)
 
       this.pending.set(id, {
@@ -171,6 +204,7 @@ export class InteractionBroker {
         sessionId: payload.sessionId,
         runId: payload.runId,
         timer,
+        openedAt: this.now(),
         resolve: (value) => resolveAnswer(value as ApprovalAnswer),
       })
       this.emitRequested(request)
@@ -193,7 +227,9 @@ export class InteractionBroker {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         this.emitResolved(request)
-        resolveAnswer({ answers: [], source: 'timeout' })
+        const answer: AskUserAnswer = { answers: [], source: 'timeout' }
+        this.reportSettled(request, answer, this.now())
+        resolveAnswer(answer)
       }, timeoutMs)
 
       this.pending.set(id, {
@@ -201,10 +237,33 @@ export class InteractionBroker {
         sessionId: payload.sessionId,
         runId: payload.runId,
         timer,
+        openedAt: this.now(),
         resolve: (value) => resolveAnswer(value as AskUserAnswer),
       })
       this.emitRequested(request)
     })
+  }
+
+  /** The allowlist answered instead of the user: same fact, different source. */
+  private reportAllowlisted(interactionId: string, payload: ApprovalPayload): void {
+    if (!this.onSettled) return
+    try {
+      this.onSettled({
+        sessionId: payload.sessionId,
+        runId: payload.runId,
+        interactionId,
+        kind: 'approval',
+        verdict: 'approved',
+        source: 'session-allowlist',
+        tool: payload.toolName,
+        ruleId: payload.rule.id,
+        ruleTitle: payload.rule.title,
+        waitedMs: 0,
+        at: this.now(),
+      })
+    } catch {
+      // Best effort only.
+    }
   }
 
   private finish(pending: PendingInteraction, answer: ApprovalAnswer | AskUserAnswer): void {
@@ -212,7 +271,59 @@ export class InteractionBroker {
     clearTimeout(pending.timer)
     this.pending.delete(pending.request.interactionId)
     this.emitResolved(pending.request)
+    this.reportSettled(pending.request, answer, pending.openedAt)
     pending.resolve(answer)
+  }
+
+  /**
+   * Tell the host how this interaction ended. Never throws: an audit failure
+   * must not turn into a failed tool call.
+   */  private reportSettled(
+    request: InteractionRequest,
+    answer: ApprovalAnswer | AskUserAnswer,
+    openedAt: number,
+  ): void {
+    if (!this.onSettled) return
+    const at = this.now()
+    const source: InteractionSource = answer.source ?? 'user'
+
+    if (request.kind === 'approval') {
+      const decision = (answer as ApprovalAnswer).decision
+      try {
+        this.onSettled({
+          sessionId: request.approval.sessionId,
+          runId: request.approval.runId,
+          interactionId: request.interactionId,
+          kind: 'approval',
+          verdict: decision === 'deny' ? 'denied' : 'approved',
+          source,
+          tool: request.approval.toolName,
+          ruleId: request.approval.rule.id,
+          ruleTitle: request.approval.rule.title,
+          waitedMs: Math.max(0, at - openedAt),
+          at,
+        })
+      } catch {
+        // Best effort only.
+      }
+      return
+    }
+
+    const answered = ((answer as AskUserAnswer).answers ?? []).some((row) => row.length > 0)
+    try {
+      this.onSettled({
+        sessionId: request.askUser.sessionId,
+        runId: request.askUser.runId,
+        interactionId: request.interactionId,
+        kind: 'ask_user',
+        verdict: answered ? 'answered' : 'unanswered',
+        source,
+        waitedMs: Math.max(0, at - openedAt),
+        at,
+      })
+    } catch {
+      // Best effort only.
+    }
   }
 
   private cancelledAnswer(pending: PendingInteraction): ApprovalAnswer | AskUserAnswer {

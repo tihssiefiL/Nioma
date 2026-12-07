@@ -1,8 +1,15 @@
 import { atom, getDefaultStore } from 'jotai'
-import type { AttachmentInfo, ChangedFile, RuntimeEvent, ToolStep, Usage } from '@nioma/protocol'
+import type {
+  AttachmentInfo,
+  ChangedFile,
+  RuntimeEvent,
+  ToolStep,
+  TurnInteraction,
+  Usage,
+} from '@nioma/protocol'
 import { applyEvent, createSessionChat, type SessionChatState } from '../lib/chat-reducer'
 
-export type ChatStatus = 'idle' | 'running' | 'streaming' | 'done' | 'stopped' | 'failed'
+export type ChatStatus = 'idle' | 'running' | 'streaming' | 'done' | 'stopped' | 'failed' | 'interrupted'
 
 export interface ChatMessage {
   id: string
@@ -31,6 +38,12 @@ export interface ChatMessage {
   thinkingRedacted?: boolean
   /** Tool calls this turn made; restored with history so old turns stay inspectable. */
   steps?: ToolStep[]
+  /**
+   * Approvals and questions settled during this turn, restored with history.
+   * Kept on the message so "why was this rejected" is answerable without
+   * opening an audit file.
+   */
+  interactions?: TurnInteraction[]
 }
 
 /**

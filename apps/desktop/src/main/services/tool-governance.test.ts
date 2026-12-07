@@ -6,12 +6,16 @@ import * as pi from '@earendil-works/pi-coding-agent'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import * as Type from 'typebox'
 import {
+  DEFAULT_TOOL_TIMEOUT_MS,
   REPEAT_LIMIT,
   SPILL_PREVIEW,
   SPILL_THRESHOLD,
   cleanSpillDirs,
   createToolGuard,
+  spillPreview,
+  timeoutForTool,
   withSpill,
+  withTimeout,
 } from './tool-governance'
 import { extractText } from './tool-events'
 
@@ -80,11 +84,53 @@ describe('withSpill', () => {
     const result = await call(tool, 'call-42')
     const inline = extractText(result.content)
 
-    expect(inline.startsWith('y'.repeat(SPILL_PREVIEW))).toBe(true)
+    const edge = SPILL_PREVIEW / 2
+    expect(inline.startsWith('y'.repeat(edge))).toBe(true)
     expect(inline).toContain(`完整内容已落盘：${join(dir, 'call-42.txt')}`)
     expect(inline).toContain(String(text.length))
+    expect(inline).toContain('offset/limit')
     expect(inline.length).toBeLessThan(text.length)
     expect(readFileSync(join(dir, 'call-42.txt'), 'utf8')).toBe(text)
+  })
+
+  it('keeps the tail of the output, not just the head', async () => {
+    const dir = spillDir()
+    // Distinct head and tail so a head-only preview would miss the conclusion.
+    const text = `HEAD:${'a'.repeat(SPILL_THRESHOLD)}:TAIL:the failing test is here`
+    const tool = withSpill(fakeTool('bash', text), dir)
+
+    const inline = extractText((await call(tool, 't1')).content)
+
+    expect(inline).toContain('HEAD:')
+    expect(inline).toContain('the failing test is here')
+    expect(inline).toContain('中间省略')
+  })
+
+  it('keeps the original result when the spill file cannot be written', async () => {
+    // A path whose parent is a regular file cannot be a directory, so the
+    // spill write fails; the successful call must still return its output.
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-spill-blocked-'))
+    const blocker = join(tempDir, 'blocker')
+    writeFileSync(blocker, 'not a directory')
+    const text = 'w'.repeat(SPILL_THRESHOLD + 1)
+    const tool = withSpill(fakeTool('read', text), join(blocker, 'spill'))
+
+    const result = await call(tool, 't1')
+
+    expect(extractText(result.content)).toBe(text)
+    expect(result.isError).toBeUndefined()
+  })
+
+  it('renders a preview with both ends and the omitted count', () => {
+    const edge = SPILL_PREVIEW / 2
+    const text = `${'h'.repeat(edge)}${'m'.repeat(500)}${'t'.repeat(edge)}`
+
+    const preview = spillPreview(text, '/tmp/x.txt')
+
+    expect(preview.startsWith('h'.repeat(edge))).toBe(true)
+    expect(preview).toContain('t'.repeat(edge))
+    expect(preview).toContain('中间省略 500 字符')
+    expect(preview).toContain(`共 ${text.length} 字符`)
   })
 
   it('preserves details and isError on spill', async () => {
@@ -221,5 +267,94 @@ describe('cleanSpillDirs', () => {
     expect(cleanSpillDirs(tempDir, 7 * DAY, now)).toBe(0)
     expect(existsSync(file)).toBe(true)
     expect(cleanSpillDirs(join(tempDir, 'nope'), 7 * DAY, now)).toBe(0)
+  })
+})
+describe('withTimeout', () => {
+  /** Tool that never settles on its own; records the signal it received. */
+  function hangingTool(name = 'web_fetch', seen?: { signal?: AbortSignal }) {
+    return {
+      ...fakeTool(name, ''),
+      execute: async (
+        _id: string,
+        _args: unknown,
+        signal?: AbortSignal,
+        onUpdate?: (update: { content: { type: 'text'; text: string }[] }) => void,
+      ) => {
+        if (seen) seen.signal = signal
+        onUpdate?.({ content: [{ type: 'text' as const, text: 'partial-progress' }] })
+        return new Promise<never>(() => undefined)
+      },
+    } as unknown as ToolDefinition
+  }
+
+  it('passes a fast result through untouched', async () => {
+    const tool = withTimeout(fakeTool('read', 'ok'), 1_000)
+
+    const result = await call(tool, 't1')
+
+    expect(extractText(result.content)).toBe('ok')
+    expect(result.isError).toBeUndefined()
+  })
+
+  it('reports a readable timeout error instead of throwing', async () => {
+    const tool = withTimeout(hangingTool(), 20)
+
+    const result = await call(tool, 't1')
+
+    expect(result.isError).toBe(true)
+    const text = extractText(result.content)
+    expect(text).toContain('TOOL_TIMEOUT')
+    expect(text).toContain('已中止')
+    expect(text).toContain('换一种做法')
+  })
+
+  it('includes the output already streamed before the timeout', async () => {
+    const tool = withTimeout(hangingTool(), 20)
+
+    const text = extractText((await call(tool, 't1')).content)
+
+    expect(text).toContain('partial-progress')
+  })
+
+  it('aborts the underlying call so it stops working', async () => {
+    const seen: { signal?: AbortSignal } = {}
+    const tool = withTimeout(hangingTool('web_fetch', seen), 20)
+
+    await call(tool, 't1')
+
+    expect(seen.signal?.aborted).toBe(true)
+  })
+
+  it('propagates an outer abort as a rejection, not as a timeout', async () => {
+    const controller = new AbortController()
+    const tool = withTimeout(
+      {
+        ...fakeTool('read', ''),
+        execute: async () => {
+          controller.abort()
+          throw new Error('cancelled by run')
+        },
+      } as unknown as ToolDefinition,
+      5_000,
+    )
+
+    await expect(
+      tool.execute('t1', {} as never, controller.signal, undefined, undefined as never),
+    ).rejects.toThrow('cancelled by run')
+  })
+
+  it('treats a non-positive budget as "no wrapper"', () => {
+    const tool = fakeTool('read', 'ok')
+
+    expect(withTimeout(tool, 0)).toBe(tool)
+  })
+
+  it('gives long-running and interactive tools more room than the default', () => {
+    expect(timeoutForTool('bash')).toBeGreaterThan(DEFAULT_TOOL_TIMEOUT_MS)
+    // Must exceed the 600s answer window the broker enforces.
+    expect(timeoutForTool('ask_user')).toBeGreaterThan(600_000)
+    // Must exceed the 600s whole-batch deadline in delegation-service.
+    expect(timeoutForTool('delegate_agents')).toBeGreaterThan(600_000)
+    expect(timeoutForTool('some_mcp_tool')).toBe(DEFAULT_TOOL_TIMEOUT_MS)
   })
 })

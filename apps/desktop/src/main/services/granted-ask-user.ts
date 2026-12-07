@@ -1,12 +1,18 @@
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import type { AskUserQuestion } from '@nioma/protocol'
+import type { AskUserAnswer, AskUserQuestion } from '@nioma/protocol'
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
 type TypeBoxModule = typeof import('typebox')
 
 export interface AskUserToolOptions {
-  /** Ask the renderer and resolve with one answer array per question. */
-  ask: (questions: AskUserQuestion[]) => Promise<string[][]>
+  /**
+   * Ask the renderer and resolve with the answer **and its source**.
+   *
+   * The source is not decoration: "the user declined to answer" and "the user
+   * was away when the deadline passed" need opposite instructions to the model.
+   * Collapsing both into an empty answer teaches it to treat silence as consent.
+   */
+  ask: (questions: AskUserQuestion[]) => Promise<AskUserAnswer>
 }
 
 /**
@@ -80,9 +86,9 @@ export function createAskUserTool(
         }
       })
 
-      let answers: string[][]
+      let answer: AskUserAnswer
       try {
-        answers = await options.ask(questions)
+        answer = await options.ask(questions)
       } catch (error) {
         return {
           content: [
@@ -96,13 +102,44 @@ export function createAskUserTool(
         }
       }
 
+      const answers = Array.isArray(answer?.answers) ? answer.answers : []
       const answered = answers.some((row) => row.length > 0)
+
+      // Timeout is not an answer. The user is probably away, and the model must
+      // not read "no reply" as "no preference" — that is how an agent ships an
+      // assumption the user never agreed to. Give it the questions back so it can
+      // restate them and stop, and the user's reply re-enters as a normal turn.
+      if (!answered && answer?.source === 'timeout') {
+        const restated = questions
+          .map((question) =>
+            question.options?.length
+              ? `【${question.header}】${question.question}（可选：${question.options.map((option) => option.label).join(' / ')}）`
+              : `【${question.header}】${question.question}`,
+          )
+          .join('\n')
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text:
+                '用户在时限内没有回应（用户可能暂时不在，不代表"没意见"）。\n' +
+                '不要把沉默当成同意，也不要假设任何默认值。\n' +
+                `需要用户决定的问题：\n${restated}\n` +
+                '如果这些问题会影响结果或会改动文件，请停下来，把上面这段原样复述给用户并说明你在等什么，这一轮就结束。' +
+                '只有在完全不依赖答案的部分仍然可做时，才先做那部分，并明确标注哪部分还缺依据。',
+            },
+          ],
+          details: { answered: false },
+          isError: true,
+        }
+      }
+
       if (!answered) {
         return {
           content: [
             {
               type: 'text' as const,
-              text: '用户没有回答问题（已跳过或超时）。请基于已有信息继续；不要重复追问同一问题。',
+              text: '用户没有回答问题（已跳过或被停止）。请基于已有信息继续；不要重复追问同一问题。',
             },
           ],
           details: { answered: false },

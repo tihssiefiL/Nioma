@@ -4,8 +4,11 @@ import {
   THINKING_CHAR_LIMIT,
   type AttachmentInfo,
   type ChangedFile,
+  type InteractionSource,
+  type InteractionVerdict,
   type PersistedTurnStatus,
   type ToolStep,
+  type TurnInteraction,
   type TurnRecord,
   type TurnThinking,
   type Usage,
@@ -63,7 +66,34 @@ interface TurnBranchEvent {
   at: number
 }
 
-type SessionEvent = TurnStartEvent | TurnEndEvent | TurnRevertEvent | TurnBranchEvent
+type SessionEvent =
+  | TurnStartEvent
+  | TurnEndEvent
+  | TurnRevertEvent
+  | TurnBranchEvent
+  | InteractionSettledEvent
+
+/**
+ * 一次人工交互的裁决事实，按轮次归档。
+ *
+ * 它是 log-only：进会话日志、不进模型上下文。记在会话里而不是只进按天分文件的
+ * 审计日志，是因为"这轮为什么被拒"必须能从对话本身回答 —— 导出、分叉、回退
+ * 都会带走它，而改不了审计文件。
+ */
+interface InteractionSettledEvent {
+  type: 'interaction/settled'
+  /** 发生在这条轮次里（就是 runId）。 */
+  turnId: string
+  interactionId: string
+  kind: TurnInteraction['kind']
+  verdict: InteractionVerdict
+  source: InteractionSource
+  tool?: string
+  ruleId?: string
+  ruleTitle?: string
+  waitedMs?: number
+  at: number
+}
 
 /** 一段会话日志的解析结果。 */
 export interface SessionLogView {
@@ -71,6 +101,15 @@ export interface SessionLogView {
   turns: TurnRecord[]
   /** 日志里出现过分支点（会话被回退过）。 */
   branched: boolean
+}
+
+/** 读日志时需要外部告知的事实。 */
+export interface ReadSessionOptions {
+  /**
+   * 这个会话此刻有 run 在跑。运行中的轮会正常缺少 `turn/end`，不能当成中断。
+   * 由调用方（知道 run 状态的一层）传入，日志层不自己猜。
+   */
+  activeSession?: boolean
 }
 
 export class SessionLog {
@@ -173,6 +212,34 @@ export class SessionLog {
     })
   }
 
+  /**
+   * Record how one approval / question ended.
+   *
+   * Best effort by design: a failed audit write must never abort a run or a
+   * tool call. The daily audit file still gets its own line; this one makes the
+   * conversation self-describing.
+   */
+  appendInteraction(sessionId: string, record: TurnInteraction & { turnId: string }): void {
+    const { turnId, ...rest } = record
+    try {
+      this.append(sessionId, {
+        type: 'interaction/settled',
+        turnId,
+        interactionId: rest.id,
+        kind: rest.kind,
+        verdict: rest.verdict,
+        source: rest.source,
+        ...(rest.tool ? { tool: rest.tool } : {}),
+        ...(rest.ruleId ? { ruleId: rest.ruleId } : {}),
+        ...(rest.ruleTitle ? { ruleTitle: rest.ruleTitle } : {}),
+        ...(typeof rest.waitedMs === 'number' ? { waitedMs: rest.waitedMs } : {}),
+        at: rest.at,
+      })
+    } catch {
+      // Audit is not worth failing a turn over.
+    }
+  }
+
   getTurn(sessionId: string, turnId: string): TurnRecord | undefined {
     return this.readTurns(sessionId).find((turn) => turn.id === turnId)
   }
@@ -185,8 +252,8 @@ export class SessionLog {
     this.append(sessionId, { type: 'turn/branch', fromTurnId, droppedFromTurnId, at: Date.now() })
   }
 
-  readTurns(sessionId: string): TurnRecord[] {
-    return this.readSession(sessionId).turns
+  readTurns(sessionId: string, options?: ReadSessionOptions): TurnRecord[] {
+    return this.readSession(sessionId, options).turns
   }
 
   /**
@@ -194,14 +261,22 @@ export class SessionLog {
    *
    * 遍历时维护一个 `visible` 序列：普通事件追加，`turn/branch` 把尾部截掉。
    * 这样多次回退、回退后再发新消息都能自然叠加，不需要递归回溯。
+   *
+   * 只有 `turn/start` 没有 `turn/end` 的轮次（进程在运行中死了）会被补成
+   * `interrupted` 而非丢弃：丢掉它等于让用户发过的那句话在重启后消失。
+   * 补的是**读模型**，不往日志里写任何事件：日志层无法区分“这轮还在跑”
+   * 和“这轮已经死了”，只有调用方知道，所以是否当成中断由 `activeSession`
+   * 决定。
    */
-  readSession(sessionId: string): SessionLogView {
+  readSession(sessionId: string, options: ReadSessionOptions = {}): SessionLogView {
     const path = this.pathFor(sessionId)
     if (!existsSync(path)) return { turns: [], branched: false }
 
     const starts = new Map<string, { input: string; attachments?: AttachmentInfo[]; at: number }>()
     const ends = new Map<string, Omit<TurnEndEvent, 'type' | 'turnId'>>()
     const reverted = new Map<string, Set<string>>()
+    /** turnId → 这轮里结算过的交互（审批 / 提问）。 */
+    const interactions = new Map<string, TurnInteraction[]>()
     /** 当前分支上的轮次（按发生顺序）。 */
     const visible: string[] = []
     const seen = new Set<string>()
@@ -251,6 +326,20 @@ export class SessionLog {
         const set = reverted.get(event.turnId) ?? new Set<string>()
         set.add(event.path)
         reverted.set(event.turnId, set)
+      } else if (event.type === 'interaction/settled') {
+        const list = interactions.get(event.turnId) ?? []
+        list.push({
+          id: event.interactionId,
+          kind: event.kind,
+          verdict: event.verdict,
+          source: event.source,
+          ...(event.tool ? { tool: event.tool } : {}),
+          ...(event.ruleId ? { ruleId: event.ruleId } : {}),
+          ...(event.ruleTitle ? { ruleTitle: event.ruleTitle } : {}),
+          ...(typeof event.waitedMs === 'number' ? { waitedMs: event.waitedMs } : {}),
+          at: event.at,
+        })
+        interactions.set(event.turnId, list)
       } else if (event.type === 'turn/branch') {
         branched = true
         if (event.fromTurnId === null) {
@@ -266,11 +355,37 @@ export class SessionLog {
 
     const turns: TurnRecord[] = []
 
+    /** Interactions survive an unfinished turn too: a crash does not undo a decision. */
+    const withInteractions = (turnId: string): { interactions?: TurnInteraction[] } => {
+      const list = interactions.get(turnId)
+      return list && list.length > 0 ? { interactions: list } : {}
+    }
+
     for (const turnId of visible) {
       const end = ends.get(turnId)
-      // A turn that never ended (crash mid-run) has nothing to render yet.
-      if (!end) continue
       const start = starts.get(turnId)
+      // A turn with no end event either is still running or died with the
+      // process. Report the latter as interrupted instead of hiding the user's
+      // own message; a session with a live run keeps its turn out of history
+      // because the live event stream is already rendering it.
+      if (!end) {
+        if (options.activeSession || !start) continue
+        turns.push({
+          id: turnId,
+          input: start.input,
+          attachments: start.attachments ?? [],
+          text: '',
+          status: 'interrupted',
+          changes: [],
+          steps: [],
+          startedAt: start.at,
+          // When it died is unknowable; reusing the start keeps the span at zero
+          // instead of inventing a duration.
+          finishedAt: start.at,
+          ...withInteractions(turnId),
+        })
+        continue
+      }
       const revertedPaths = reverted.get(turnId) ?? new Set<string>()
       const changes = (Array.isArray(end.changes) ? end.changes : []).map((change) => ({
         ...change,
@@ -304,6 +419,7 @@ export class SessionLog {
         ...(end.thinkingRedacted ? { thinkingRedacted: true } : {}),
         ...(end.piLeafId ? { piLeafId: end.piLeafId } : {}),
         ...(end.piLeafIdBefore ? { piLeafIdBefore: end.piLeafIdBefore } : {}),
+        ...withInteractions(turnId),
       })
     }
 

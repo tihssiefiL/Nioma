@@ -15,7 +15,7 @@ import type {
 } from '@nioma/protocol'
 import type { AgentRuntimeClient } from '../runtime/agent-runtime-client'
 import { projectGrants, deriveSessionTitle, ProjectSessionStore } from '../services/project-session-store'
-import { loadContextFiles } from '../services/context-files'
+import { loadContextFiles, loadMentionFiles } from '../services/context-files'
 import type { FileService } from '../services/file-service'
 import type { ChannelService } from '../services/channel-service'
 import type { SessionLog } from '../services/session-log'
@@ -210,12 +210,19 @@ export function registerAgentIpc(
       (item) => !item.projectId || (session.mode === 'agent' && item.projectId === session.projectId),
     )
 
-    // @-mentions only resolve in agent mode (no file grants in chat), and
-    // only inside the bound project root; loadContextFiles enforces both
-    // by construction (it only runs with a project, paths stay in-root).
+    // @-mentions only resolve in agent mode (no file grants in chat). Bare
+    // tokens address the bound project root, `gen:` tokens address this
+    // session's generated directory — the two roots the composer can offer.
     const sessionFiles =
       session.mode === 'agent' && boundProject && mentions.length > 0
-        ? loadContextFiles(boundProject.root, mentions, fileService)
+        ? loadMentionFiles(
+            {
+              projectRoot: boundProject.root,
+              generatedRoot: attachmentService.generatedRoot(sessionId),
+            },
+            mentions,
+            fileService,
+          )
         : []
     const projectFiles =
       session.mode === 'agent' && boundProject && boundProject.contextFiles?.length

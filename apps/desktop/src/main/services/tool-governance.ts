@@ -1,11 +1,16 @@
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
+import { describeError } from '@nioma/protocol'
 import { extractText } from './tool-events'
 
 /** Tool outputs above this many characters are spilled to disk. */
 export const SPILL_THRESHOLD = 8000
-/** Characters kept inline when a spill happens. */
+/**
+ * Characters kept inline when a spill happens, split between head and tail.
+ * The tail matters: grep hit lists, test failure summaries and `git log` all
+ * put their conclusion at the end, so a head-only preview reads as noise.
+ */
 export const SPILL_PREVIEW = 2000
 /** Consecutive identical calls before the guard reminds the model. */
 export const REPEAT_LIMIT = 3
@@ -47,10 +52,32 @@ export function cleanSpillDirs(
 
 type Execute = ToolDefinition['execute']
 
+/** Characters kept from each end of an oversized output. */
+const SPILL_EDGE = Math.floor(SPILL_PREVIEW / 2)
+
+/**
+ * Build the inline replacement for an oversized tool output: the first and
+ * last SPILL_EDGE characters, a marker naming how much was omitted, and a
+ * locator plus the retrieval hint the model needs to read the rest itself.
+ */
+export function spillPreview(text: string, path: string): string {
+  const omitted = text.length - SPILL_EDGE * 2
+  const head = text.slice(0, SPILL_EDGE)
+  const tail = text.slice(text.length - SPILL_EDGE)
+  return (
+    `${head}\n\n…（中间省略 ${omitted} 字符）…\n\n${tail}\n\n` +
+    `[输出过长（共 ${text.length} 字符），完整内容已落盘：${path}。` +
+    '需要全文时用 read 工具读取该路径；只关心某一段时用 read 的 offset/limit 分段读取。]'
+  )
+}
+
 /**
  * Spill oversized tool outputs to disk and return a preview + locator,
  * keeping the model context small (DSH-style spill). Pure fs + types only,
  * so the runtime can import this statically.
+ *
+ * A failed write keeps the original inline result: losing the spill is an
+ * acceptable degradation, turning a successful call into a failed one is not.
  */
 export function withSpill(tool: ToolDefinition, spillDir: string): ToolDefinition {
   const execute: Execute = async (toolCallId, args, signal, onUpdate, ctx) => {
@@ -58,21 +85,18 @@ export function withSpill(tool: ToolDefinition, spillDir: string): ToolDefinitio
     const text = extractText(result.content)
     if (text.length <= SPILL_THRESHOLD) return result
 
-    mkdirSync(spillDir, { recursive: true })
     const safeId = toolCallId.replace(/[^A-Za-z0-9_-]/g, '_')
     const path = join(spillDir, `${safeId}.txt`)
-    writeFileSync(path, text, 'utf8')
+    try {
+      mkdirSync(spillDir, { recursive: true })
+      writeFileSync(path, text, 'utf8')
+    } catch {
+      return result
+    }
 
     return {
       ...result,
-      content: [
-        {
-          type: 'text' as const,
-          text:
-            `${text.slice(0, SPILL_PREVIEW)}\n\n` +
-            `[输出过长（${text.length} 字符），完整内容已落盘：${path}。需要全文时用 read 工具读取该路径。]`,
-        },
-      ],
+      content: [{ type: 'text' as const, text: spillPreview(text, path) }],
     }
   }
   return { ...tool, execute }
@@ -110,4 +134,102 @@ export function createToolGuard(): (tool: ToolDefinition) => ToolDefinition {
     }
     return { ...tool, execute }
   }
+}
+/**
+ * Per-tool execution budgets, in milliseconds.
+ *
+ * Budgets must sit above the deadlines the tool itself enforces, otherwise the
+ * outer wrapper would cut a legitimate wait short: `ask_user` owns a 600s
+ * answer window, `delegate_agents` a 600s whole-batch deadline, so both need
+ * headroom. `bash` gets the longest budget because builds and test suites are
+ * the reason a caller waits at all.
+ */
+export const DEFAULT_TOOL_TIMEOUT_MS = 120_000
+
+const TOOL_TIMEOUT_MS: Record<string, number> = {
+  bash: 600_000,
+  ask_user: 660_000,
+  delegate_agent: 660_000,
+  delegate_agents: 660_000,
+  web_fetch: 60_000,
+  web_search: 90_000,
+}
+
+/** Resolve the execution budget for one tool name. */
+export function timeoutForTool(name: string): number {
+  return TOOL_TIMEOUT_MS[name] ?? DEFAULT_TOOL_TIMEOUT_MS
+}
+
+/**
+ * Cap one tool call's wall-clock time.
+ *
+ * On timeout the call is aborted and reported to the model as a readable error
+ * result that carries whatever output had already streamed in, so it can change
+ * approach instead of retrying blind. A readable result is used rather than a
+ * thrown error because the model needs to read the reason to recover.
+ *
+ * This is a per-call budget; it is unrelated to the whole-batch deadline that
+ * `delegation-service` enforces across every child session.
+ */
+export function withTimeout(tool: ToolDefinition, timeoutMs: number): ToolDefinition {
+  if (timeoutMs <= 0) return tool
+
+  const execute: Execute = async (toolCallId, args, signal, onUpdate, ctx) => {
+    const controller = new AbortController()
+    const forward = () => controller.abort(signal?.reason)
+    if (signal?.aborted) forward()
+    else signal?.addEventListener('abort', forward, { once: true })
+
+    let partial = ''
+    const capture = (update: Parameters<NonNullable<typeof onUpdate>>[0]) => {
+      const text = extractText(update?.content)
+      if (text) partial = text
+      onUpdate?.(update)
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
+    const TIMEOUT = Symbol('timeout')
+    const deadline = new Promise<typeof TIMEOUT>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+        resolve(TIMEOUT)
+      }, timeoutMs)
+    })
+
+    const run = tool
+      .execute(toolCallId, args, controller.signal, capture, ctx)
+      .then((result) => ({ kind: 'result' as const, result }))
+    // The call keeps running after a timeout; make sure its eventual rejection
+    // cannot surface as an unhandled rejection.
+    run.catch(() => undefined)
+
+    try {
+      const settled = await Promise.race([run, deadline])
+      if (settled !== TIMEOUT) return settled.result
+
+      const detail = `超过 ${Math.round(timeoutMs / 1000)}s 未返回，已中止`
+      const preview = partial.trim()
+        ? `\n\n[中止前已输出的内容]\n${partial.trim().slice(-SPILL_EDGE * 2)}`
+        : ''
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: `${describeError('TOOL_TIMEOUT', detail)}${preview}\n\n` +
+              '这个调用不会自己恢复。请换一种做法：缩小范围、换工具，或先把已知结果用起来。',
+          },
+        ],
+        details: undefined,
+        isError: true,
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+      signal?.removeEventListener('abort', forward)
+      if (!timedOut) controller.abort()
+    }
+  }
+
+  return { ...tool, execute }
 }

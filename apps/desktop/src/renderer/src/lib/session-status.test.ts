@@ -79,6 +79,15 @@ describe('deriveSessionIndicators', () => {
     expect(map.get('s1')).toBe('failed')
   })
 
+  it('treats an interrupted turn like a failure, because it needs a retry', () => {
+    const map = deriveSessionIndicators({
+      chats: chats([['s1', 'interrupted']]),
+      pending: [],
+      unviewed: new Set(),
+    })
+    expect(map.get('s1')).toBe('failed')
+  })
+
   it('keeps unread marks for sessions absent from the cache', () => {
     const map = deriveSessionIndicators({ chats: new Map(), pending: [], unviewed: new Set(['s3']) })
     expect(map.get('s3')).toBe('completed')

@@ -7,7 +7,7 @@ import {
   type AskUserPayload,
   type RuntimeEvent,
 } from '@nioma/protocol'
-import { InteractionBroker } from './interaction-broker'
+import { InteractionBroker, type SettledInteraction } from './interaction-broker'
 
 function approvalPayload(overrides: Partial<ApprovalPayload> = {}): ApprovalPayload {
   return {
@@ -43,13 +43,15 @@ function askPayload(overrides: Partial<AskUserPayload> = {}): AskUserPayload {
 
 function setup(overrides: { approvalTimeoutMs?: number; askUserTimeoutMs?: number } = {}) {
   const events: RuntimeEvent[] = []
+  const settled: SettledInteraction[] = []
   const broker = new InteractionBroker({
     emit: (event) => events.push(event),
     approvalTimeoutMs: 1000,
     askUserTimeoutMs: 1000,
+    onSettled: (record) => settled.push(record),
     ...overrides,
   })
-  return { broker, events }
+  return { broker, events, settled }
 }
 
 describe('approval flow', () => {
@@ -188,5 +190,135 @@ describe('pending list', () => {
 
     broker.cancelAll()
     expect(broker.listPending()).toEqual([])
+  })
+})
+describe('settled records', () => {
+  it('records an approved command with its rule and wait time', async () => {
+    let clock = 1_000
+    const events: RuntimeEvent[] = []
+    const settled: SettledInteraction[] = []
+    const broker = new InteractionBroker({
+      emit: (event) => events.push(event),
+      now: () => clock,
+      onSettled: (record) => settled.push(record),
+    })
+
+    const pending = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))
+    clock = 4_500
+    broker.respond('a1', { decision: 'session' })
+    await pending
+
+    expect(settled).toEqual([
+      expect.objectContaining({
+        sessionId: 'session-1',
+        runId: 'run-1',
+        kind: 'approval',
+        verdict: 'approved',
+        source: 'user',
+        tool: 'bash',
+        ruleId: 'kill-by-name',
+        ruleTitle: '按名称杀进程',
+        waitedMs: 3_500,
+      }),
+    ])
+  })
+
+  it('distinguishes a denial from a timeout by source', async () => {
+    let clock = 10
+    const settled: SettledInteraction[] = []
+    const broker = new InteractionBroker({
+      emit: () => undefined,
+      approvalTimeoutMs: 20,
+      now: () => clock,
+      onSettled: (record) => settled.push(record),
+    })
+
+    const pending = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))
+    broker.respond('a1', { decision: 'deny' })
+    await pending
+
+    const timedOut = broker.handleHostRequest(createHostRequest('a2', 'approval', approvalPayload()))
+    clock = 200
+    await timedOut
+
+    expect(settled.map((record) => [record.verdict, record.source])).toEqual([
+      ['denied', 'user'],
+      ['denied', 'timeout'],
+    ])
+  })
+
+  it('records a session-allowlisted approval as such', async () => {
+    const settled: SettledInteraction[] = []
+    const broker = new InteractionBroker({
+      emit: () => undefined,
+      onSettled: (record) => settled.push(record),
+    })
+
+    const first = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))
+    broker.respond('a1', { decision: 'session' })
+    await first
+    await broker.handleHostRequest(createHostRequest('a2', 'approval', approvalPayload()))
+
+    expect(settled.map((record) => record.source)).toEqual(['user', 'session-allowlist'])
+  })
+
+  it('records an unanswered question so the gap stays visible', async () => {
+    const settled: SettledInteraction[] = []
+    const broker = new InteractionBroker({
+      emit: () => undefined,
+      askUserTimeoutMs: 10,
+      onSettled: (record) => settled.push(record),
+    })
+
+    await broker.handleHostRequest(createHostRequest('q1', 'askUser', askPayload()))
+
+    expect(settled).toEqual([
+      expect.objectContaining({ kind: 'ask_user', verdict: 'unanswered', source: 'timeout' }),
+    ])
+  })
+
+  it('records an answered question as answered', async () => {
+    const settled: SettledInteraction[] = []
+    const broker = new InteractionBroker({
+      emit: () => undefined,
+      onSettled: (record) => settled.push(record),
+    })
+
+    const pending = broker.handleHostRequest(createHostRequest('q1', 'askUser', askPayload()))
+    broker.respond('q1', { answers: [['Vue']] })
+    await pending
+
+    expect(settled).toEqual([
+      expect.objectContaining({ kind: 'ask_user', verdict: 'answered', source: 'user' }),
+    ])
+  })
+
+  it('records a cancellation as denied/cancelled', async () => {
+    const settled: SettledInteraction[] = []
+    const broker = new InteractionBroker({
+      emit: () => undefined,
+      onSettled: (record) => settled.push(record),
+    })
+
+    const pending = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))
+    broker.cancelRun('run-1')
+    await pending
+
+    expect(settled).toEqual([
+      expect.objectContaining({ verdict: 'denied', source: 'cancelled' }),
+    ])
+  })
+
+  it('keeps working when the persistence hook throws', async () => {
+    const broker = new InteractionBroker({
+      emit: () => undefined,
+      onSettled: () => {
+        throw new Error('disk full')
+      },
+    })
+
+    const pending = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))
+    expect(broker.respond('a1', { decision: 'once' })).toBe(true)
+    await expect(pending).resolves.toMatchObject({ decision: 'once' })
   })
 })

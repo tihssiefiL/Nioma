@@ -4,6 +4,7 @@ import {
   filterMentionCandidates,
   flattenTree,
   mentionSpans,
+  mergeMentionTrees,
   removeMention,
   resolveMentions,
   splitEntryPath,
@@ -182,6 +183,74 @@ describe('directory-scoped mention queries', () => {
       'src/main.ts',
       'src/lib',
       'src/lib/util.ts',
+    ])
+  })
+})
+
+describe('generated mentions', () => {
+  const generated: FileNode[] = [
+    {
+      name: 'reports',
+      path: 'reports',
+      type: 'dir',
+      children: [{ name: 'out.md', path: 'reports/out.md', type: 'file' }],
+    },
+  ]
+
+  it('prefixes generated tokens so they never read as project paths', () => {
+    const { list, byPath } = flattenTree(generated, 'generated')
+    expect(list.map((entry) => entry.token)).toEqual(['gen:reports', 'gen:reports/out.md'])
+    expect(byPath.get('gen:reports/out.md')).toMatchObject({
+      source: 'generated',
+      path: 'reports/out.md',
+    })
+    expect(byPath.has('reports/out.md')).toBe(false)
+  })
+
+  it('merges both roots and keeps the project entry on a token collision', () => {
+    const project = flattenTree([{ name: 'gen:out.md', path: 'gen:out.md', type: 'file' }])
+    const session = flattenTree([{ name: 'out.md', path: 'out.md', type: 'file' }], 'generated')
+    const merged = mergeMentionTrees([project, session])
+    expect(merged.list).toHaveLength(1)
+    expect(merged.byPath.get('gen:out.md')?.source).toBe('project')
+  })
+
+  it('resolves a gen token back to the generated entry', () => {
+    const { byPath } = flattenTree(generated, 'generated')
+    const { resolved } = resolveMentions('看 @gen:reports/out.md', byPath)
+    expect(resolved.map((entry) => [entry.source, entry.path])).toEqual([
+      ['generated', 'reports/out.md'],
+    ])
+  })
+
+  it('keeps a slot for generated files when a big project fills the limit', () => {
+    const files = Array.from({ length: 80 }, (_, index) => ({
+      name: `f${index}.ts`,
+      path: `f${index}.ts`,
+      type: 'file' as const,
+    }))
+    const merged = mergeMentionTrees([flattenTree(files), flattenTree(generated, 'generated')])
+    const candidates = filterMentionCandidates(merged.list, '', 10)
+    expect(candidates).toHaveLength(10)
+    expect(candidates.some((entry) => entry.source === 'generated')).toBe(true)
+  })
+
+  it('ranks a generated name-prefix match by its path, not its token', () => {
+    const project = flattenTree([{ name: 'my-report.ts', path: 'my-report.ts', type: 'file' }])
+    const merged = mergeMentionTrees([project, flattenTree(generated, 'generated')])
+    expect(filterMentionCandidates(merged.list, 'rep')[0]?.token).toBe('gen:reports')
+  })
+
+  it('never exceeds the limit when only one slot is available', () => {
+    const project = flattenTree([{ name: 'a.ts', path: 'a.ts', type: 'file' }])
+    const merged = mergeMentionTrees([project, flattenTree(generated, 'generated')])
+    expect(filterMentionCandidates(merged.list, '', 1)).toHaveLength(1)
+  })
+
+  it('drills into a generated folder by its token scope', () => {
+    const { list } = flattenTree(generated, 'generated')
+    expect(filterMentionCandidates(list, 'gen:reports/').map((entry) => entry.token)).toEqual([
+      'gen:reports/out.md',
     ])
   })
 })

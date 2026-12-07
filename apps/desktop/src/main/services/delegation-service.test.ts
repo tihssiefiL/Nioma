@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AttachmentService } from './attachment-service'
 import type { ChannelService } from './channel-service'
-import { DelegationService, MAX_CHILDREN_PER_PARENT } from './delegation-service'
+import { DelegationService, MAX_CHILDREN_PER_PARENT, sanitizeDiagnostic } from './delegation-service'
 import type { DelegationRuntime } from './delegation-service'
 import type { MemoryStore } from './memory-store'
 import { ProjectSessionStore } from './project-session-store'
@@ -109,7 +109,7 @@ async function settle(): Promise<void> {
 }
 
 describe('DelegationService', () => {
-  it('creates a real child session and returns its summary when the run ends', async () => {
+  it('creates a real child session and returns its conclusion when the run ends', async () => {
     const h = harness()
     const pending = h.service.delegate({
       sessionId: h.parentId,
@@ -126,7 +126,11 @@ describe('DelegationService', () => {
     expect(h.runtime.starts[0]?.input).toContain('统计 src 下的文件数')
     expect(h.runtime.starts[0]?.input).toContain('不要派发新的子会话')
     // Turn bookkeeping matches a user-sent turn, so opening the child works.
-    expect(h.log.readTurns(childId)).toHaveLength(0)
+    // The start event is on disk with no end yet, which reads as interrupted
+    // until the child finishes.
+    const pendingTurns = h.log.readTurns(childId)
+    expect(pendingTurns).toHaveLength(1)
+    expect(pendingTurns[0]?.input).toContain('统计 src 下的文件数')
 
     h.service.handleRunFinished({
       runId: `run-${childId}`,
@@ -141,8 +145,10 @@ describe('DelegationService', () => {
       childSessionId: childId,
       title: '文件统计',
       status: 'done',
-      summary: '共 42 个文件。',
+      output: '共 42 个文件。',
     })
+    // A child that finished on its own owes no host-side explanation.
+    expect(outcomes[0]?.diagnostic).toBeUndefined()
   })
 
   it('runs a batch concurrently and reports each child separately', async () => {
@@ -163,7 +169,7 @@ describe('DelegationService', () => {
 
     const outcomes = await pending
     expect(outcomes.map((item) => item.status)).toEqual(['done', 'done'])
-    expect(outcomes.map((item) => item.summary)).toEqual(['A ok', 'B ok'])
+    expect(outcomes.map((item) => item.output)).toEqual(['A ok', 'B ok'])
   })
 
   it('reports a failed child without failing the batch', async () => {
@@ -186,7 +192,10 @@ describe('DelegationService', () => {
 
     const outcomes = await pending
     expect(outcomes.map((item) => item.status)).toEqual(['done', 'failed'])
-    expect(outcomes[1]?.error).toContain('接口 500')
+    // The child's own last words stay in `output`; the failure label comes from
+    // `status`. Duplicating the text as an error made the parent read it twice.
+    expect(outcomes[1]?.output).toContain('接口 500')
+    expect(outcomes[1]?.diagnostic).toBeUndefined()
   })
 
   it('stops the batch at the deadline and says so', async () => {
@@ -199,6 +208,9 @@ describe('DelegationService', () => {
     })
 
     expect(outcomes[0]?.status).toBe('timeout')
+    expect(outcomes[0]?.diagnostic).toContain('DELEGATION_TIMEOUT')
+    // The deadline reason must not masquerade as the child's conclusion.
+    expect(outcomes[0]?.output).toBe('')
     expect(h.runtime.cancelled).toHaveLength(1)
   })
 
@@ -287,6 +299,33 @@ describe('DelegationService', () => {
       items: [{ task: 'A' }],
     })
     expect(outcomes[0]?.status).toBe('failed')
-    expect(outcomes[0]?.error).toContain('RUN_LIMIT_REACHED')
+    expect(outcomes[0]?.output).toBe('')
+    expect(outcomes[0]?.diagnostic).toContain('RUN_LIMIT_REACHED')
+  })
+})
+
+describe('sanitizeDiagnostic', () => {
+  it('keeps the file name but drops the absolute path', () => {
+    const text = 'ENOENT: no such file or directory, open /Users/someone/project/src/index.ts'
+
+    const diagnostic = sanitizeDiagnostic(text)
+
+    expect(diagnostic).toContain('index.ts')
+    expect(diagnostic).not.toContain('/Users/someone')
+    expect(diagnostic).not.toContain('project/src')
+  })
+
+  it('bounds the length and flattens whitespace', () => {
+    const diagnostic = sanitizeDiagnostic(`boom\n\n  ${'x'.repeat(9000)}`, 100)
+
+    expect(diagnostic.length).toBeLessThanOrEqual(101)
+    expect(diagnostic).not.toContain('\n')
+    expect(diagnostic.endsWith('…')).toBe(true)
+  })
+
+  it('leaves a short plain reason untouched', () => {
+    expect(sanitizeDiagnostic('RUN_LIMIT_REACHED: 同时运行的会话数已达上限')).toBe(
+      'RUN_LIMIT_REACHED: 同时运行的会话数已达上限',
+    )
   })
 })
