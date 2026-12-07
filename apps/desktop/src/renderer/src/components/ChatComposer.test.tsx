@@ -27,6 +27,12 @@ const session: SessionInfo = {
   updatedAt: 1,
 }
 
+const second: SessionInfo = {
+  ...session,
+  id: 's2',
+  title: '另一个会话',
+}
+
 function channel(): ChannelPublic {
   return {
     id: 'ch-1',
@@ -49,7 +55,7 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
     value: {
       channels: { list: vi.fn(async () => options.channels) },
       session: {
-        list: vi.fn(async () => [session]),
+        list: vi.fn(async () => [session, second]),
         history: vi.fn(async () => []),
         setChannel: vi.fn(async () => session),
         setMcp: vi.fn(async () => session),
@@ -91,6 +97,17 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
         generatedTree: vi.fn(async () => []),
         list: vi.fn(async () => []),
         onChanged: vi.fn(() => () => undefined),
+        pick: vi.fn(async () => [
+          {
+            id: 'a1',
+            name: 'note.md',
+            mimeType: 'text/markdown',
+            size: 12,
+            kind: 'file',
+            source: 'upload',
+            createdAt: 1,
+          },
+        ]),
       },
       references: {
         list: vi.fn(async () => []),
@@ -246,5 +263,48 @@ describe('ChatView @ mentions', () => {
     // 关闭按钮能收起 picker（插入本身依赖真实光标位置，这里不硬测）。
     fireEvent.click(screen.getByLabelText('关闭引用列表'))
     await waitFor(() => expect(screen.queryByLabelText('引用文件')).toBeNull())
+  })
+})
+
+describe('ChatView drafts', () => {
+  it('keeps a draft per session instead of carrying it across switches', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(sessionsAtom, [session, second])
+    store.set(activeSessionIdAtom, 's1')
+    render(<ChatView />)
+
+    const input = (await screen.findByPlaceholderText(/输入任务/)) as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: '会话一的草稿' } })
+    await waitFor(() => expect(input.value).toBe('会话一的草稿'))
+
+    // 切到另一个会话：输入框必须是空的，而不是带着上一段话过去。
+    store.set(activeSessionIdAtom, 's2')
+    await waitFor(() => expect(input.value).toBe(''))
+
+    fireEvent.change(input, { target: { value: '会话二的草稿' } })
+    await waitFor(() => expect(input.value).toBe('会话二的草稿'))
+
+    // 切回来：会话一自己的草稿还在。
+    store.set(activeSessionIdAtom, 's1')
+    await waitFor(() => expect(input.value).toBe('会话一的草稿'))
+  })
+})
+
+describe('ChatView attachments', () => {
+  it('adds a picked attachment to this turn and removes it again', async () => {
+    installBridge()
+    render(<ChatView />)
+
+    await screen.findByPlaceholderText(/输入任务/)
+    fireEvent.click(await screen.findByLabelText('添加附件'))
+
+    // 选中的附件进入本轮清单。
+    expect(await screen.findByText(/note\.md/)).toBeTruthy()
+
+    fireEvent.click(screen.getByLabelText('从本轮移除附件：note.md'))
+
+    // 移除后不再出现在清单里，也不该把空壳留在输入区。
+    await waitFor(() => expect(screen.queryByText(/note\.md/)).toBeNull())
   })
 })
