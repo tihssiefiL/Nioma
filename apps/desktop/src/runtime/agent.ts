@@ -44,6 +44,7 @@ import { compactToolInput, extractText, summarizeToolResult } from '../main/serv
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
 import { assertToolCoverage, buildToolAllowlist } from '../main/services/tool-catalog'
+import { collectThinking, toUsage } from '../main/services/turn-summary'
 import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
@@ -368,21 +369,9 @@ function collectUsage(session: AgentSession): Usage | undefined {
   try {
     const stats = session.getSessionStats()
     const context = session.getContextUsage() ?? stats.contextUsage
-    return {
-      ...stats.tokens,
-      cost: stats.cost,
-      ...(context
-        ? {
-            context: {
-              tokens: context.tokens,
-              contextWindow: context.contextWindow,
-              percent: context.percent,
-            },
-          }
-        : {}),
-    }
+    return toUsage(stats, context)
   } catch {
-    // Statistics are diagnostic only; never turn a completed run into a failure.
+    // 统计只用于诊断：绝不因为读不到数字就把一轮成功变成失败。
     return undefined
   }
 }
@@ -397,52 +386,6 @@ function stripCompactionPrefix(message: string): string {
     /^(?:Auto-compaction failed|Context overflow recovery failed|Compaction failed):\s*/,
     '',
   )
-}
-
-/** Structural view of Pi's thinking blocks; nothing else is needed here. */
-interface ThinkingBlockLike {
-  type?: string
-  thinking?: string
-  redacted?: boolean
-}
-
-/**
- * Join this turn's reasoning into one block.
- *
- * The transcript wins over the delta stream: it also holds segments produced
- * before the renderer reconnected, and it is what gets persisted. The streamed
- * buffer is the fallback for a run whose blocks never reached `messages` (a
- * failed turn can dispose the session early).
- *
- * Redacted reasoning keeps an opaque payload in `thinkingSignature`, so only
- * the fact of filtering is reported, never the payload.
- */
-function collectThinking(
-  messages: readonly unknown[],
-  fromIndex: number,
-  streamed: string,
-): { thinking: string; redacted: boolean } {
-  const parts: string[] = []
-  let sawRedacted = false
-
-  for (const raw of messages.slice(fromIndex)) {
-    const message = raw as { role?: string; content?: unknown }
-    if (message.role !== 'assistant' || !Array.isArray(message.content)) continue
-    for (const block of message.content as ThinkingBlockLike[]) {
-      if (block?.type !== 'thinking') continue
-      if (block.redacted) {
-        sawRedacted = true
-        continue
-      }
-      const text = typeof block.thinking === 'string' ? block.thinking.trim() : ''
-      if (text) parts.push(text)
-    }
-  }
-
-  const thinking = parts.join('\n\n') || streamed.trim()
-  // A provider may mix filtered and visible blocks: showing the visible ones is
-  // correct, so only call it redacted when nothing readable survived.
-  return { thinking, redacted: sawRedacted && !thinking }
 }
 
 /** True when this session already owns a run in flight (its transcript is live). */
