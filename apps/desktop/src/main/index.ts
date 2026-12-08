@@ -547,6 +547,7 @@ app.whenReady().then(() => {
         ...(record.ruleId ? { ruleId: record.ruleId } : {}),
         ...(record.ruleTitle ? { ruleTitle: record.ruleTitle } : {}),
         ...(record.plan ? { plan: record.plan } : {}),
+        ...(record.answers ? { answers: record.answers } : {}),
         ...(typeof record.waitedMs === 'number' ? { waitedMs: record.waitedMs } : {}),
         at: record.at,
       })

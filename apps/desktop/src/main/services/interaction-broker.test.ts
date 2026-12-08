@@ -301,6 +301,69 @@ describe('settled records', () => {
     ])
   })
 
+  it('keeps what was asked and picked, not just the verdict', async () => {
+    const settled: SettledInteraction[] = []
+    const broker = new InteractionBroker({
+      emit: () => undefined,
+      onSettled: (record) => settled.push(record),
+    })
+
+    const pending = broker.handleHostRequest(
+      createHostRequest(
+        'q1',
+        'askUser',
+        askPayload({
+          questions: [
+            {
+              id: 'q1',
+              header: '怎么继续',
+              question: '执行和写文件都被拦住了，你希望怎么处理？',
+              options: [{ label: '我去修授权，然后你再装' }],
+            },
+            {
+              id: 'q2',
+              header: '作用范围',
+              question: '装成项目级还是全局？',
+              options: [{ label: '全局（所有项目生效）' }],
+            },
+          ],
+        }),
+      ),
+    )
+    broker.respond('q1', {
+      answers: [['我去修授权，然后你再装'], ['全局（所有项目生效）', '自定义说明']],
+    })
+    await pending
+
+    expect(settled[0]?.answers).toEqual([
+      {
+        header: '怎么继续',
+        question: '执行和写文件都被拦住了，你希望怎么处理？',
+        picks: ['我去修授权，然后你再装'],
+      },
+      {
+        header: '作用范围',
+        question: '装成项目级还是全局？',
+        picks: ['全局（所有项目生效）', '自定义说明'],
+      },
+    ])
+  })
+
+  it('records the questions even when nobody answered', async () => {
+    const settled: SettledInteraction[] = []
+    const broker = new InteractionBroker({
+      emit: () => undefined,
+      askUserTimeoutMs: 10,
+      onSettled: (record) => settled.push(record),
+    })
+
+    await broker.handleHostRequest(createHostRequest('q1', 'askUser', askPayload()))
+
+    expect(settled[0]?.answers).toEqual([
+      { header: '框架', question: '用哪个框架？', picks: [] },
+    ])
+  })
+
   it('records a cancellation as denied/cancelled', async () => {
     const settled: SettledInteraction[] = []
     const broker = new InteractionBroker({

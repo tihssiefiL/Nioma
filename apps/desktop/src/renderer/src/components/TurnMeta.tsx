@@ -77,7 +77,14 @@ export function TurnInteractions({
             : item.source === 'cancelled'
               ? '（已中断）'
               : ''
-      return `${what}${who}`
+      // 问答内容跟着交互事实一起回放：用户想复查的往往是“我到底选了哪个”。
+      const asked = (item.answers ?? [])
+        .map((answer) => {
+          const picked = answer.picks.length > 0 ? answer.picks.join('、') : '未选择'
+          return `\n  ${answer.header || answer.question}：${picked}`
+        })
+        .join('')
+      return `${what}${who}${asked}`
     })
     .join('\n')
 

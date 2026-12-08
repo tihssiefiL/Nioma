@@ -376,6 +376,39 @@ describe('interaction records', () => {
     ])
   })
 
+  it('keeps the questions, answers and plan snapshot in the log', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'install')
+    log.appendInteraction('default', {
+      id: 'q1',
+      turnId: 't1',
+      kind: 'ask_user',
+      verdict: 'answered',
+      source: 'user',
+      answers: [
+        { header: '怎么继续', question: '你希望怎么处理？', picks: ['我去修授权，然后你再装'] },
+      ],
+      at: 3,
+    })
+    log.appendInteraction('default', {
+      id: 'p1',
+      turnId: 't1',
+      kind: 'plan',
+      verdict: 'approved',
+      source: 'user',
+      plan: { goal: '装技能', steps: ['clone', 'copy'] },
+      at: 4,
+    })
+    log.appendTurnEnd('default', { id: 't1', text: 'ok', status: 'done', changes: [] })
+
+    const [turn] = log.readTurns('default')
+
+    expect(turn?.interactions?.[0]?.answers).toEqual([
+      { header: '怎么继续', question: '你希望怎么处理？', picks: ['我去修授权，然后你再装'] },
+    ])
+    expect(turn?.interactions?.[1]?.plan).toEqual({ goal: '装技能', steps: ['clone', 'copy'] })
+  })
+
   it('keeps a crash from erasing the decisions made before it', () => {
     const log = createLog()
     log.appendTurnStart('default', 't1', 'hello')

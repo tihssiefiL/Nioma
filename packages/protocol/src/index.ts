@@ -95,6 +95,7 @@ export type {
   SessionSearchHit,
   SessionSearchQuery,
   SessionSearchResult,
+  TurnAskAnswer,
   TurnInteraction,
   TurnPlan,
   TurnRecord,

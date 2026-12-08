@@ -12,7 +12,9 @@ import {
   type SessionLogHeader,
   type ToolStep,
   type TurnDeliverable,
+  type TurnAskAnswer,
   type TurnInteraction,
+  type TurnPlan,
   type TurnRecord,
   type TurnThinking,
   type Usage,
@@ -97,6 +99,10 @@ interface InteractionSettledEvent {
   tool?: string
   ruleId?: string
   ruleTitle?: string
+  /** 方案事实（`kind: 'plan'`）：用户当时看到的版本。 */
+  plan?: TurnPlan
+  /** 提问事实（`kind: 'ask_user'`）：问题与用户的选择。 */
+  answers?: TurnAskAnswer[]
   waitedMs?: number
   at: number
 }
@@ -349,6 +355,8 @@ export class SessionLog {
         ...(rest.tool ? { tool: rest.tool } : {}),
         ...(rest.ruleId ? { ruleId: rest.ruleId } : {}),
         ...(rest.ruleTitle ? { ruleTitle: rest.ruleTitle } : {}),
+        ...(rest.plan ? { plan: rest.plan } : {}),
+        ...(rest.answers && rest.answers.length > 0 ? { answers: rest.answers } : {}),
         ...(typeof rest.waitedMs === 'number' ? { waitedMs: rest.waitedMs } : {}),
         at: rest.at,
       })
@@ -466,6 +474,8 @@ export class SessionLog {
           ...(event.tool ? { tool: event.tool } : {}),
           ...(event.ruleId ? { ruleId: event.ruleId } : {}),
           ...(event.ruleTitle ? { ruleTitle: event.ruleTitle } : {}),
+          ...(event.plan ? { plan: event.plan } : {}),
+          ...(event.answers && event.answers.length > 0 ? { answers: event.answers } : {}),
           ...(typeof event.waitedMs === 'number' ? { waitedMs: event.waitedMs } : {}),
           at: event.at,
         })

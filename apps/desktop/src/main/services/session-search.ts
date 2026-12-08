@@ -225,6 +225,12 @@ export function exportSessionMarkdown(deps: SessionSearchDeps, sessionId: string
                 ? '回答问题'
                 : '问题未答'
         lines.push(`- ${what}`)
+        // 提问要把“问了什么、答了什么”一起带出去：只写“已回答”，导出里就
+        // 看不到用户的选择，而复盘时恰恰要读这个。
+        for (const answer of item.answers ?? []) {
+          const picked = answer.picks.length > 0 ? answer.picks.join('、') : '（未选择）'
+          lines.push(`  - 问：${answer.header || answer.question} → 答：${picked}`)
+        }
       }
       lines.push('')
     }

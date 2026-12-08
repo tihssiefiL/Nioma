@@ -3,12 +3,14 @@ import type {
   ApprovalPayload,
   AskUserAnswer,
   AskUserPayload,
+  AskUserQuestion,
   HostRequest,
   InteractionRequest,
   InteractionSource,
   PlanAnswer,
   PlanPayload,
   SessionGrant,
+  TurnAskAnswer,
 } from '@nioma/protocol'
 import type { TurnPlan } from '@nioma/protocol'
 import type { RuntimeEvent } from '@nioma/protocol'
@@ -54,6 +56,8 @@ export interface SettledInteraction {
   ruleTitle?: string
   /** 方案事实（`kind: 'plan'`）：用户当时审阅的那一版，不只是“批过”。 */
   plan?: TurnPlan
+  /** 提问事实（`kind: 'ask_user'`）：问题与用户的选择配对保存。 */
+  answers?: TurnAskAnswer[]
   /** Time the dialog was open before it settled. */
   waitedMs?: number
   at: number
@@ -473,6 +477,10 @@ export class InteractionBroker {
         kind: 'ask_user',
         verdict: answered ? 'answered' : 'unanswered',
         source,
+        answers: toTurnAskAnswers(
+          request.askUser.questions,
+          (answer as AskUserAnswer).answers ?? [],
+        ),
         waitedMs: Math.max(0, at - openedAt),
         at,
       })
@@ -566,6 +574,27 @@ function grantFromApproval(payload: ApprovalPayload, grantedAt: number): Session
  * a hand-written host request could otherwise write an unbounded blob into
  * `events.jsonl`, which is read whole on every session open.
  */
+/**
+ * Pair each question with what the user picked, bounded like the plan snapshot.
+ *
+ * The answers array is indexed by question position (the dialog submits one row
+ * per question), so a row without a matching question is dropped rather than
+ * silently attached to the wrong one.
+ */
+function toTurnAskAnswers(
+  questions: AskUserQuestion[],
+  answers: string[][],
+): TurnAskAnswer[] {
+  return questions.map((question, index) => ({
+    header: String(question.header ?? '').slice(0, 200),
+    question: String(question.question ?? '').slice(0, 500),
+    picks: (answers[index] ?? [])
+      .map((pick) => String(pick).slice(0, 300))
+      .filter((pick) => pick.length > 0)
+      .slice(0, 10),
+  }))
+}
+
 function toTurnPlan(payload: PlanPayload): TurnPlan {
   const lines = (value: string[] | undefined, limit: number, maxChars: number): string[] | undefined => {
     if (!Array.isArray(value) || value.length === 0) return undefined

@@ -105,6 +105,20 @@ export interface TurnPlan {
 }
 
 /**
+ * 一次提问里“问了什么、答了什么”的配对事实（`kind: 'ask_user'`）。
+ *
+ * 只存问题原文与用户选中的标签/自定义文本：导出和事后复盘要能读出
+ * 「用户到底选了哪个」，而不只是一句“已回答”。
+ */
+export interface TurnAskAnswer {
+  /** 问题上方的短标签，用户看到的第一行。 */
+  header: string
+  question: string
+  /** 用户的选择：选项标签与自定义文本，按用户提交顺序。 */
+  picks: string[]
+}
+
+/**
  * One settled interaction, as observed from the conversation.
  *
  * `source` says who decided: the user, a session allowlist, the clock, or a
@@ -125,6 +139,8 @@ export interface TurnInteraction {
   waitedMs?: number
   /** 方案事实（`kind: 'plan'`）：留住用户当时看到的版本，而不只是“批准了一次”。 */
   plan?: TurnPlan
+  /** 提问事实（`kind: 'ask_user'`）：留住问题与用户的选择。 */
+  answers?: TurnAskAnswer[]
   at: number
 }
 

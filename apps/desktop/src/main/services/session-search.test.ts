@@ -201,6 +201,30 @@ describe('export', () => {
     expect(markdown).toContain('不含思维链、diff 全文、附件内容')
   })
 
+  it('exports the questions and the picks, not just “已回答”', () => {
+    const h = harness()
+    h.log.appendTurnStart(h.session.id, 't1', '装技能')
+    h.log.appendInteraction(h.session.id, {
+      id: 'q1',
+      turnId: 't1',
+      kind: 'ask_user',
+      verdict: 'answered',
+      source: 'user',
+      answers: [
+        { header: '怎么继续', question: '执行和写文件都被拦住了，你希望怎么处理？', picks: ['我去修授权，然后你再装'] },
+        { header: '作用范围', question: '装成项目级还是全局？', picks: ['全局（所有项目生效）'] },
+      ],
+      at: 1,
+    })
+    h.log.appendTurnEnd(h.session.id, { id: 't1', text: '好', status: 'done', changes: [] })
+
+    const markdown = exportSessionMarkdown({ store: h.store, log: h.log }, h.session.id)
+
+    expect(markdown).toContain('- 回答问题')
+    expect(markdown).toContain('问：怎么继续 → 答：我去修授权，然后你再装')
+    expect(markdown).toContain('问：作用范围 → 答：全局（所有项目生效）')
+  })
+
   it('exports JSON with a format version and the full turns', () => {
     const h = harness()
     seed(h.log, h.session.id, [{ id: 't1', input: '问', text: '答' }])
