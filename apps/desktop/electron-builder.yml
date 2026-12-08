@@ -20,6 +20,20 @@ extraResources:
 
 npmRebuild: false
 
+win:
+  target:
+    - nsis
+  # electron-builder 会把 1024×1024 的 PNG 自动转成 ICO，不需要单独维护 .ico。
+  icon: build/icon.png
+
+nsis:
+  # 辅助式安装器：可选目录、能看到进度，便于在验证机上反复装卸。
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  shortcutName: Nioma
+
 mac:
   target:
     - dmg
