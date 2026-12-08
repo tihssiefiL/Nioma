@@ -131,6 +131,39 @@ function auditDecision(
   })
 }
 
+/**
+ * Audit one write-scope decision.
+ *
+ * A write outside the granted roots is a scope change, not a risky command, so
+ * it carries its own rule id instead of a `command-policy` verdict. Without
+ * this line the one class of grant that widens file access would leave no
+ * trace at all.
+ */
+function auditWriteScope(
+  governance: BashGovernance | undefined,
+  command: string,
+  cwd: string,
+  scope: WriteScope,
+  decision: AuditDecision,
+  feedback?: string,
+): void {
+  if (!governance?.audit) return
+  const granted = scope.literalsOnly ? scope.blocked.join('、') : scope.root
+  governance.audit({
+    ts: Date.now(),
+    sessionId: governance.sessionId,
+    runId: governance.runId,
+    tool: 'bash',
+    command,
+    cwd,
+    verdict: 'ask',
+    ruleId: 'sandbox-write-scope',
+    ruleTitle: `写入授权：${granted}`,
+    decision,
+    ...(feedback ? { feedback } : {}),
+  })
+}
+
 export function createGrantedBashTool(
   grants: WorkspaceGrant[],
   pi: PiModule,
@@ -205,7 +238,10 @@ export function createGrantedBashTool(
             durationMs: Date.now() - startedAt,
           })
 
-          if (answer.decision !== 'once') {
+          // 「本会话」对当前这一轮同样是放行：签名已被 broker 记住，差别只在
+          // 下一次是否还弹窗。把 session 当成拒绝，会让用户点完按钮后命令反而
+          // 失败，却已经悄悄获得了后续授权。
+          if (answer.decision === 'deny') {
             const code = answer.source === 'timeout' ? 'APPROVAL_TIMEOUT' : 'USER_DENIED'
             const detail = answer.feedback
               ? `${primary.rule.title}；用户说明：${answer.feedback}`
@@ -289,8 +325,17 @@ export function createGrantedBashTool(
             writeScope: scope,
           })
 
-          if (answer.decision !== 'once') {
-            const code = answer.source === 'timeout' ? 'APPROVAL_TIMEOUT' : 'USER_DENIED'
+          if (answer.decision === 'deny') {
+            const timedOut = answer.source === 'timeout'
+            auditWriteScope(
+              governance,
+              command,
+              workdir,
+              scope,
+              timedOut ? 'denied-timeout' : 'denied-user',
+              answer.feedback,
+            )
+            const code = timedOut ? 'APPROVAL_TIMEOUT' : 'USER_DENIED'
             throw new Error(
               describeError(
                 code,
@@ -298,6 +343,17 @@ export function createGrantedBashTool(
               ),
             )
           }
+
+          // 「本会话」在这里和「仅本次」一样，只对当前这一轮放行：broker
+          // 已经记住签名，下一次相同路径不再弹窗，两者的区别在后续轮次。
+          auditWriteScope(
+            governance,
+            command,
+            workdir,
+            scope,
+            answer.decision === 'session' ? 'approved-session' : 'approved-once',
+            answer.feedback,
+          )
 
           if (scope.literalsOnly) {
             for (const path of scope.blocked) extraWriteLiterals.add(path)

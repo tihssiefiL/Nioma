@@ -21,6 +21,7 @@ import {
   writeProbeCandidates,
   writeProbeTarget,
 } from './granted-bash'
+import { ProcessRegistry } from './process-registry'
 import type { WorkspaceGrant } from './workspace'
 
 let tempDir: string | null = null
@@ -454,6 +455,90 @@ describe('write-scope detection', () => {
         expect(probeWritableInSandbox(['/dev/tty'], [granted], []).has('/dev/tty')).toBe(false)
       } finally {
         rmSync(granted, { recursive: true, force: true })
+      }
+    },
+  )
+})
+
+describe('write-scope approval', () => {
+  // 沙箱外写入只在 macOS 生效；其他平台走 PWD guard，不会触发写入授权。
+  function outsideDir(): string {
+    // 刻意放在仓库目录下：`/var/folders` 是 profile 默认放行的临时区，
+    // 放在那里的话“需要授权”这个前提根本不成立。
+    return mkdtempSync(join(process.cwd(), '.nioma-outside-'))
+  }
+
+  function governanceFor(
+    outside: string,
+    answer: 'session' | 'deny',
+    audit: string[],
+  ): Parameters<typeof createGrantedBashTool>[2] {
+    return {
+      sessionId: 's1',
+      runId: 'r1',
+      registry: new ProcessRegistry(join(outside, 'registry', 's1.tsv')),
+      approve: async () => ({ decision: answer, source: 'user' }),
+      audit: (entry) => audit.push(entry.decision),
+    }
+  }
+
+  it.skipIf(process.platform !== 'darwin')(
+    'runs the command when the user grants the directory for this session',
+    async () => {
+      tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+      const outside = outsideDir()
+      const decisions: string[] = []
+      try {
+        const tool = createGrantedBashTool(
+          grants(tempDir),
+          pi,
+          governanceFor(outside, 'session', decisions),
+        )
+
+        await tool.execute(
+          't1',
+          { command: `touch ${outside}/made.txt` },
+          undefined,
+          undefined,
+          undefined as never,
+        )
+
+        expect(existsSync(join(outside, 'made.txt'))).toBe(true)
+        // 授权本身也要留痕，否则放宽文件访问范围会完全没有记录。
+        expect(decisions).toContain('approved-session')
+      } finally {
+        rmSync(outside, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(process.platform !== 'darwin')(
+    'keeps the command blocked and reports the denial when the user declines',
+    async () => {
+      tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+      const outside = outsideDir()
+      const decisions: string[] = []
+      try {
+        const tool = createGrantedBashTool(
+          grants(tempDir),
+          pi,
+          governanceFor(outside, 'deny', decisions),
+        )
+
+        await expect(
+          tool.execute(
+            't1',
+            { command: `touch ${outside}/made.txt` },
+            undefined,
+            undefined,
+            undefined as never,
+          ),
+        ).rejects.toThrow('USER_DENIED')
+
+        expect(existsSync(join(outside, 'made.txt'))).toBe(false)
+        expect(decisions).toContain('denied-user')
+      } finally {
+        rmSync(outside, { recursive: true, force: true })
       }
     },
   )
