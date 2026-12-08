@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import { useAtom, useAtomValue, useSetAtom } from 'jotai'
-import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
+import { useAtomValue, useSetAtom } from 'jotai'
+import { activeProjectIdAtom, addProjectAtom, projectsAtom, refreshProjectsAtom } from '../atoms/project-atoms'
 import { sessionsAtom } from '../atoms/session-atoms'
 import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import type { ProjectInfo } from '@nioma/protocol'
@@ -11,9 +11,11 @@ import { deriveProjectIndicators, mergeProjectIndicators } from '../lib/project-
 import { SESSION_STATUS_HINTS, SESSION_STATUS_LABELS } from '../lib/session-status'
 
 export function ProjectList(): React.JSX.Element {
-  const [projects, setProjects] = useAtom(projectsAtom)
+  const projects = useAtomValue(projectsAtom)
   const activeId = useAtomValue(activeProjectIdAtom)
   const setActiveId = useSetAtom(activeProjectIdAtom)
+  const refreshProjects = useSetAtom(refreshProjectsAtom)
+  const importProject = useSetAtom(addProjectAtom)
   const [archiveOpen, setArchiveOpen] = useState(false)
   // 会话指示器本来就是全局派生的（后台会话的缓存持续更新），这里只是把同一份
   // 状态按项目汇总一层：切走项目后「执行中 / 待回复」依然在项目行上可见。
@@ -23,11 +25,8 @@ export function ProjectList(): React.JSX.Element {
   const projectIndicators = deriveProjectIndicators(sessions, indicators)
 
   useEffect(() => {
-    void window.nioma.projects
-      .list()
-      .then((list) => setProjects(list))
-      .catch(() => setProjects([]))
-  }, [setProjects])
+    void refreshProjects()
+  }, [refreshProjects])
 
   const { recent, archived: archivedList } = splitProjects(projects)
   const activeIsArchived =
@@ -58,11 +57,7 @@ export function ProjectList(): React.JSX.Element {
 
   async function add(): Promise<void> {
     try {
-      const project = await window.nioma.projects.add()
-      if (project) {
-        setProjects(await window.nioma.projects.list())
-        setActiveId(project.id)
-      }
+      await importProject()
     } catch (cause) {
       console.error(cause)
     }
@@ -73,7 +68,7 @@ export function ProjectList(): React.JSX.Element {
   async function toggleArchive(project: ProjectInfo, archived: boolean): Promise<void> {
     try {
       await window.nioma.projects.setArchived(project.id, archived)
-      setProjects(await window.nioma.projects.list())
+      await refreshProjects()
       if (archived) setArchiveOpen(true)
     } catch (cause) {
       console.error(cause)
@@ -90,7 +85,7 @@ export function ProjectList(): React.JSX.Element {
     if (!ok) return
     try {
       await window.nioma.projects.remove(project.id)
-      setProjects(await window.nioma.projects.list())
+      await refreshProjects()
       if (activeId === project.id) setActiveId(null)
     } catch (cause) {
       console.error(cause)

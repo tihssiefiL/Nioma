@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
+import { useAtomValue, useSetAtom } from 'jotai'
 import { createEmptyForm } from '../lib/channel-presets'
+import { addProjectAtom, projectsAtom, refreshProjectsAtom } from '../atoms/project-atoms'
 import { ChannelForm } from './ChannelForm'
 
 interface OnboardingViewProps {
@@ -15,26 +17,26 @@ const STEP_TITLES = ['配置模型渠道', '导入项目目录', '准备就绪']
  */
 export function OnboardingView({ onDone }: OnboardingViewProps): React.JSX.Element {
   const [step, setStep] = useState<1 | 2 | 3>(1)
-  const [projectCount, setProjectCount] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  // 计数直接读共用原子：引导界面上导入的项目要同时出现在左侧边栏，
+  // 两处各存一份状态就会再次出现“引导里导入完、侧栏还是空”的分叉。
+  const projects = useAtomValue(projectsAtom)
+  const refreshProjects = useSetAtom(refreshProjectsAtom)
+  const importProject = useSetAtom(addProjectAtom)
+  const projectCount = projects.length
 
   useEffect(() => {
-    window.nioma.projects
-      .list()
-      .then((list) => setProjectCount(list.length))
-      .catch(() => undefined)
-  }, [])
+    void refreshProjects()
+  }, [refreshProjects])
 
   async function addProject(): Promise<void> {
     setBusy(true)
     setError('')
     try {
-      const added = await window.nioma.projects.add()
-      const list = await window.nioma.projects.list()
-      setProjectCount(list.length)
+      const added = await importProject()
       // A cancelled native dialog keeps the user on this step.
-      if (added || list.length > 0) setStep(3)
+      if (added || projectCount > 0) setStep(3)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '导入失败')
     } finally {
