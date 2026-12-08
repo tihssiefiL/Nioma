@@ -18,13 +18,17 @@ interface FakeChild {
 }
 
 let root: string | null = null
+/** 额外目录：用于「授予根之外」的场景，跨平台可用而不用写死 /etc。 */
+let extraDir: string | null = null
 
 /** Let queued microtasks run: `run()` schedules its spawn/写入 on the next tick. */
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
 afterEach(() => {
   if (root) rmSync(root, { recursive: true, force: true })
+  if (extraDir) rmSync(extraDir, { recursive: true, force: true })
   root = null
+  extraDir = null
 })
 
 function projectRoot(): string {
@@ -115,9 +119,10 @@ describe('PersistentShell', () => {
     const cwd = projectRoot()
     const fake = fakeSpawn()
     const shell = shellFor(fake, [cwd])
-    const outside = realpathSync('/etc')
+    extraDir = mkdtempSync(join(tmpdir(), 'nioma-shell-outside-'))
+    const outside = realpathSync(extraDir)
 
-    const pending = shell.run('cd /etc')
+    const pending = shell.run(`cd ${outside}`)
     await tick()
     fake.finish('', 0, outside)
     const result = await pending

@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { canCreateSymlink } from '../../testing/symlink'
 import { MAX_REFERENCES, REFERENCE_IPC } from '@nioma/protocol'
 import { ReferenceService, probeAccess } from './reference-service'
 
@@ -64,7 +65,8 @@ describe('ReferenceService.addPaths', () => {
     expect(added.every((item) => item.permissions !== undefined)).toBe(true)
   })
 
-  it('normalizes a symlink to its target and dedupes repeats', () => {
+  // Windows 创建 symlink 需要开发者模式/管理员权限，拿不到权限时跳过。
+  it.skipIf(!canCreateSymlink())('normalizes a symlink to its target and dedupes repeats', () => {
     const { service } = fixture()
     const target = sourceDir('real')
     const link = join(tempDir as string, 'link')

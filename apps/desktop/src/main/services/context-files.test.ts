@@ -1,6 +1,6 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FileService } from './file-service'
 import { loadContextFiles, loadMentionFiles } from './context-files'
@@ -89,7 +89,7 @@ describe('loadMentionFiles', () => {
     )
     // 绝对路径是刻意的：agent cwd 是项目根，相对路径会被误读成项目文件。
     expect(file?.path.endsWith('report.md')).toBe(true)
-    expect(file?.path.startsWith('/')).toBe(true)
+    expect(isAbsolute(file?.path ?? '')).toBe(true)
     expect(file?.content).toContain('# generated')
   })
 

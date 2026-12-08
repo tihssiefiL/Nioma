@@ -43,7 +43,17 @@ describe('hard deny rules', () => {
   })
 
   it('refuses removing root, home or system directories', () => {
-    for (const command of ['rm -rf /', 'rm -rf ~', 'rm -rf /System', 'rm -rf /*']) {
+    // `rm -rf /` 在每个平台都解析到文件系统根（Windows 上是当前盘符根），
+    // 而 `~` 恒为家目录：这两条与平台无关。
+    for (const command of ['rm -rf /', 'rm -rf ~', 'rm -rf /*']) {
+      expect(assess(command).verdict, command).toBe('deny')
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('refuses removing macOS system trees', () => {
+    // /System、/Library 一类路径只在 POSIX 上指向系统目录；Windows 上
+    // resolve 会得到盘符下的普通路径，不该按系统目录拒绝。
+    for (const command of ['rm -rf /System', 'rm -rf /usr', 'rm -rf /Library']) {
       expect(assess(command).verdict, command).toBe('deny')
     }
   })

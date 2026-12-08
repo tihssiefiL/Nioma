@@ -1,5 +1,5 @@
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { McpServerConfig } from '@nioma/protocol'
 import { buildProbeTransport, expandEnvRefs } from './mcp-probe'
@@ -42,7 +42,7 @@ describe('buildProbeTransport', () => {
       kind: 'stdio',
       command: 'npx',
       args: ['-y', 'server'],
-      cwd: join('/work', 'sub/dir'),
+      cwd: resolve('/work', 'sub/dir'),
       env: { TOKEN: 't' },
     })
     expect(plan.warnings).toEqual([])

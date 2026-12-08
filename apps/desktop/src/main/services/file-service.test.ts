@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { canCreateSymlink } from '../../testing/symlink'
 import { FileService } from './file-service'
 
 let tempDir: string | null = null
@@ -103,7 +104,7 @@ describe('FileService', () => {
     expect(readFileSync(join(root, 'report-2.txt'), 'utf8')).toBe('imported\n')
   })
 
-  it('imports folders recursively and skips ignored dirs, .DS_Store and symlinks', () => {
+  it('imports folders recursively and skips ignored dirs and .DS_Store', () => {
     const root = createProject()
     const source = createSource()
     const bundle = join(source, 'bundle')
@@ -115,8 +116,6 @@ describe('FileService', () => {
     writeFileSync(join(bundle, 'node_modules', 'junk.js'), 'junk\n')
     writeFileSync(join(bundle, '.git', 'config'), 'junk\n')
     writeFileSync(join(bundle, '.DS_Store'), 'junk')
-    symlinkSync(join(root, 'README.md'), join(bundle, 'link.md'))
-    symlinkSync(join(root, 'src'), join(bundle, 'linked-dir'))
 
     const imported = new FileService().importFolders(root, [bundle])
     expect(imported).toEqual(['bundle'])
@@ -125,6 +124,21 @@ describe('FileService', () => {
     expect(existsSync(join(root, 'bundle', 'node_modules'))).toBe(false)
     expect(existsSync(join(root, 'bundle', '.git'))).toBe(false)
     expect(existsSync(join(root, 'bundle', '.DS_Store'))).toBe(false)
+  })
+
+  // Windows 创建 symlink 需要开发者模式/管理员权限，拿不到权限时跳过。
+  it.skipIf(!canCreateSymlink())('skips symlinked files and directories when importing', () => {
+    const root = createProject()
+    const source = createSource()
+    const bundle = join(source, 'bundle')
+    mkdirSync(bundle, { recursive: true })
+    writeFileSync(join(bundle, 'top.txt'), 'top\n')
+    symlinkSync(join(root, 'README.md'), join(bundle, 'link.md'))
+    symlinkSync(join(root, 'src'), join(bundle, 'linked-dir'))
+
+    const imported = new FileService().importFolders(root, [bundle])
+    expect(imported).toEqual(['bundle'])
+    expect(readFileSync(join(root, 'bundle', 'top.txt'), 'utf8')).toBe('top\n')
     expect(existsSync(join(root, 'bundle', 'link.md'))).toBe(false)
     expect(existsSync(join(root, 'bundle', 'linked-dir'))).toBe(false)
   })
