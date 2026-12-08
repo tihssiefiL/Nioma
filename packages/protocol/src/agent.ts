@@ -72,6 +72,11 @@ export const AGENT_IPC = {
   STOP: 'agent:stop',
   EVENT: 'agent:event',
   POLL: 'agent:poll',
+  /**
+   * 渲染层刷新后的进行中轮次恢复：主进程把该会话当前 run 的累计快照作为
+   * `run.snapshot` 事件推进轮询队列；没有进行中的 run 则什么都不发。
+   */
+  RECOVER: 'agent:recover',
   /** Outstanding approval / ask-user interactions (renderer reload recovery). */
   PENDING: 'agent:pending',
   /** Answer one interaction: approval decision or ask-user answers. */

@@ -35,6 +35,14 @@ export function registerProjectIpc(
     return store.setContextFiles(id, files as string[])
   })
 
+  ipcMain.handle(PROJECT_IPC.SET_SKILL_REFS, (_event, id: unknown, names: unknown) => {
+    if (typeof id !== 'string' || !id) throw new Error('参数错误')
+    if (!Array.isArray(names) || names.some((name) => typeof name !== 'string')) {
+      throw new Error('技能列表参数错误')
+    }
+    return store.setSkillRefs(id, names as string[])
+  })
+
   // 归档只改侧栏分组，不动 root：目录监听与文件授权都保持原样，所以这里
   // 不触发 onProjectsChanged。
   ipcMain.handle(PROJECT_IPC.SET_ARCHIVED, (_event, id: unknown, archived: unknown) => {

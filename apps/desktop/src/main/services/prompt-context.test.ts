@@ -43,7 +43,7 @@ describe('buildContextBlock', () => {
       {
         projectInstructions: '内部版本号 3.2.1，不要外传',
         memory: [],
-        skills: [{ name: 'demo', description: 'A demo', location: '/skills/demo/SKILL.md' }],
+        skills: [{ name: 'demo', description: 'A demo', location: '/skills/demo/SKILL.md', source: 'user' }],
       },
       'chat',
     )
@@ -68,7 +68,7 @@ describe('buildContextBlock', () => {
           version: 1,
         },
       ],
-      skills: [{ name: 'demo', description: 'A demo', location: '/skills/demo/SKILL.md' }],
+      skills: [{ name: 'demo', description: 'A demo', location: '/skills/demo/SKILL.md', source: 'user' }],
     })
 
     expect(block).toContain('<project-instructions>')
@@ -77,6 +77,29 @@ describe('buildContextBlock', () => {
     expect(block).toContain('- 称呼牛马')
     expect(block).toContain('<available-skills>')
     expect(block).toContain('- demo: A demo')
+  })
+
+  it('groups pinned skills first with a prefer-user-choice hint', () => {
+    const block = buildContextBlock({
+      skills: [
+        { name: 'pinned-one', description: 'p', location: '/x/SKILL.md', source: 'user', pinned: true },
+        { name: 'auto-one', description: 'a', location: '/y/SKILL.md', source: 'user' },
+      ],
+    })
+    expect(block).toContain('用户已指定技能（多个技能匹配时优先采用）')
+    expect(block).toContain('其他可用技能')
+    const pinnedAt = block.indexOf('- pinned-one:')
+    const autoAt = block.indexOf('- auto-one:')
+    expect(pinnedAt).toBeGreaterThan(-1)
+    expect(pinnedAt).toBeLessThan(autoAt)
+  })
+
+  it('keeps the single-group format when nothing is pinned', () => {
+    const block = buildContextBlock({
+      skills: [{ name: 'demo', description: 'A demo', location: '/x/SKILL.md', source: 'user' }],
+    })
+    expect(block).not.toContain('用户已指定技能')
+    expect(block).not.toContain('其他可用技能')
   })
 
   it('omits empty sections', () => {
@@ -284,7 +307,7 @@ describe('buildSystemPreamble / buildTurnContext split', () => {
       memory: [
         { id: 'm1', text: '称呼牛马', source: 'user', confidence: 1, createdAt: 1, updatedAt: 1, version: 1 },
       ],
-      skills: [{ name: 'demo', description: 'A demo', location: '/skills/demo/SKILL.md' }],
+      skills: [{ name: 'demo', description: 'A demo', location: '/skills/demo/SKILL.md', source: 'user' }],
       projectFiles: [{ path: 'NIOMA.md', kind: 'file', content: '项目说明', truncated: false }],
     })
     expect(preamble).toContain('你是 Nioma')

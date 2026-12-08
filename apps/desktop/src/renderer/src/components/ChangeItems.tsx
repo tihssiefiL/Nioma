@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import type { ChangedFile } from '@nioma/protocol'
 import { buildChangeTree, changeStats, type ChangeTreeNode } from '../lib/change-tree'
 import { formatRelativeTime } from '../lib/relative-time'
-import { Tooltip } from '../ui'
+import { Menu, Tooltip, type MenuItem } from '../ui'
 import { FileIcon } from './FileIcon'
 
 function ChangeDiff({ file }: { file: ChangedFile }): React.JSX.Element {
@@ -54,6 +54,8 @@ export function ChangeItems({
   disabled,
   onRevert,
   rootPath,
+  onOpenFile,
+  onFileMenu,
 }: {
   turnId: string
   changes: ChangedFile[]
@@ -62,6 +64,10 @@ export function ChangeItems({
   onRevert: (turnId: string, path: string) => void
   /** 项目根目录，用于把绝对改动路径相对化后按父文件夹聚合。 */
   rootPath?: string
+  /** 点文件名在侧栏打开预览；返回 false（无法归类）时回退到内联 diff。 */
+  onOpenFile?: (file: ChangedFile) => boolean
+  /** 行尾「更多操作」菜单项（系统打开 / 定位等）；返回空数组时不渲染菜单。 */
+  onFileMenu?: (file: ChangedFile) => MenuItem[]
 }): React.JSX.Element {
   const [expandedPath, setExpandedPath] = useState<string | null>(null)
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set())
@@ -119,6 +125,7 @@ export function ChangeItems({
       const revertKey = `${turnId}:${file.path}`
       const expanded = expandedPath === file.path
       const status = statusOf(file)
+      const menuItems = onFileMenu?.(file) ?? []
       return (
         <li
           key={file.path}
@@ -127,8 +134,7 @@ export function ChangeItems({
           <div className="change-line">
             <button
               type="button"
-              className="change-path change-detail-toggle"
-              title={file.path}
+              className="change-detail-toggle change-caret-toggle"
               aria-label={`${expanded ? '收起' : '查看'} ${file.path} 的改动内容`}
               aria-expanded={expanded}
               onClick={() => setExpandedPath(expanded ? null : file.path)}
@@ -136,12 +142,42 @@ export function ChangeItems({
               <span className="change-caret" aria-hidden="true">
                 {expanded ? '▾' : '▸'}
               </span>
+            </button>
+            <button
+              type="button"
+              className="change-path change-open-file"
+              title={file.path}
+              aria-label={
+                onOpenFile ? `在面板打开 ${file.path}` : `${expanded ? '收起' : '查看'} ${file.path} 的改动内容`
+              }
+              onClick={() => {
+                if (onOpenFile?.(file)) return
+                setExpandedPath(expanded ? null : file.path)
+              }}
+            >
               <FileIcon name={node.name} isDir={false} />
               <span className="change-path-label">{node.name}</span>
             </button>
-            <span className="change-add">+{file.added}</span>
-            <span className="change-del">-{file.removed}</span>
+            <button
+              type="button"
+              className="change-stats-toggle"
+              title={file.path}
+              aria-label={`${expanded ? '收起' : '查看'}改动内容（+${file.added} -${file.removed}）`}
+              aria-expanded={expanded}
+              onClick={() => setExpandedPath(expanded ? null : file.path)}
+            >
+              <span className="change-add">+{file.added}</span>
+              <span className="change-del">-{file.removed}</span>
+            </button>
             <span className={`change-status ${status.cls}`}>{status.label}</span>
+            {menuItems.length > 0 ? (
+              <Menu
+                label={`${node.name} 的更多操作`}
+                triggerClassName="tree-menu"
+                triggerTitle="更多操作：系统打开、定位"
+                items={menuItems}
+              />
+            ) : null}
             {file.reverted ? (
               <span className="change-reverted">已撤销</span>
             ) : (
@@ -171,6 +207,8 @@ export function TurnChanges({
   disabled,
   onRevert,
   rootPath,
+  onOpenFile,
+  onFileMenu,
 }: {
   turnId?: string
   changes?: ChangedFile[]
@@ -178,6 +216,8 @@ export function TurnChanges({
   disabled: boolean
   onRevert: (turnId: string, path: string) => void
   rootPath?: string
+  onOpenFile?: (file: ChangedFile) => boolean
+  onFileMenu?: (file: ChangedFile) => MenuItem[]
 }): React.JSX.Element | null {
   if (!turnId || !changes?.length) return null
   return (
@@ -190,6 +230,8 @@ export function TurnChanges({
         disabled={disabled}
         onRevert={onRevert}
         rootPath={rootPath}
+        onOpenFile={onOpenFile}
+        onFileMenu={onFileMenu}
       />
     </div>
   )

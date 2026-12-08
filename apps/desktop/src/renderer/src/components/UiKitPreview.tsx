@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Cascader, Checkbox, CheckboxGroup, Drawer, Input, KeyValueList, Menu, Modal, RadioGroup, Select, ShortcutInput, SortableList, StringList, Textarea, Tooltip, TreeSelect, alert, confirm, notify } from '../ui'
+import { Cascader, Checkbox, CheckboxGroup, Drawer, Input, KeyValueList, Menu, Modal, RadioGroup, Select, ShortcutInput, SortableList, StringList, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
 import type { CascaderOption, TreeNode } from '../ui'
 
 const FRUITS = [
@@ -420,6 +420,56 @@ export function UiKitPreview(): React.JSX.Element {
       </section>
 
       <section className="ui-kit-section">
+        <h2>文件选择（Upload）</h2>
+        <div className="ui-kit-split">
+          <div className="ui-kit-field">
+            <span className="ui-kit-label">按钮模式</span>
+            <div className="ui-kit-row">
+              <Upload
+                accept=".md"
+                onFiles={(files) =>
+                  notify.info({ title: `已选择 ${files.length} 个文件`, description: files.map((item) => item.name).join('、') })
+                }
+              >
+                导入技能（.md）
+              </Upload>
+              <Upload
+                multiple
+                accept="image/*"
+                onFiles={(files) =>
+                  notify.info({ title: `已选择 ${files.length} 张图片`, description: files.map((item) => item.name).join('、') })
+                }
+              >
+                选择图片（多选）
+              </Upload>
+              <Upload disabled onFiles={() => undefined}>禁用</Upload>
+            </div>
+            <span className="ui-kit-note">
+              只负责选文件，不读取内容；选择后会清空 input，重复选同一文件仍会回调。
+            </span>
+          </div>
+          <div className="ui-kit-field">
+            <span className="ui-kit-label">落区模式（拖入或点击）</span>
+            <Upload
+              dropzone
+              accept=".md"
+              hint="支持 .md 文件，可拖入多个"
+              aria-label="导入技能文件"
+              onFiles={(files) =>
+                notify.info({ title: `落区收到 ${files.length} 个文件`, description: files.map((item) => item.name).join('、') })
+              }
+            >
+              拖入技能文件，或点击选择
+            </Upload>
+            <Upload dropzone disabled hint="禁用状态不可拖入" onFiles={() => undefined}>
+              禁用落区
+            </Upload>
+            <span className="ui-kit-note">落区可聚焦，Enter / Space 打开文件选择；拖拽悬停时高亮。</span>
+          </div>
+        </div>
+      </section>
+
+      <section className="ui-kit-section">
         <h2>悬浮提示</h2>
         <div className="ui-kit-row">
           <Tooltip label="归档会话（可在归档组取消）">
@@ -437,7 +487,15 @@ export function UiKitPreview(): React.JSX.Element {
               下方
             </button>
           </Tooltip>
+          <Tooltip label="不该出现的气泡" disabled>
+            <button type="button" className="ui-button" aria-label="禁用提示">
+              禁用
+            </button>
+          </Tooltip>
         </div>
+        <span className="ui-kit-note">
+          鼠标点击不会让气泡在焦点上复活；弹层打开时用 disabled 压住气泡，避免遮挡弹层文字。
+        </span>
       </section>
 
       <section className="ui-kit-section">

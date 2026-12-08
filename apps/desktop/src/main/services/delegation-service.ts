@@ -359,6 +359,7 @@ export class DelegationService {
     childSessionId: string,
   ): AgentContext {
     const project = this.deps.store.getProject(projectId)
+    const child = this.deps.store.getSession(childSessionId)
     const memory = this.deps.memory
       .list()
       .filter((item) => !item.projectId || item.projectId === projectId)
@@ -368,7 +369,13 @@ export class DelegationService {
       memory,
       todos: this.deps.todos?.list(projectId) ?? [],
       tasks: this.deps.tasks?.list(childSessionId) ?? [],
-      skills: project ? this.deps.skills.withProjects([project.root]).list() : [],
+      skills: project
+        ? this.deps.skills.catalogForSession({
+            projectRoot: project.root,
+            skillRefs: project.skillRefs,
+            skillPins: child?.skillPins,
+          })
+        : [],
     }
   }
 

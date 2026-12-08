@@ -10,6 +10,11 @@ export interface ProjectInfo {
   /** Project-level persistent reference files (relative paths within root). */
   contextFiles?: string[]
   /**
+   * 项目引用的库技能名（激活层，不复制实体）。进入该项目所有 Agent 会话的
+   * 技能目录；悬空名（技能已删/改名）运行时跳过、UI 标缺失。
+   */
+  skillRefs?: string[]
+  /**
    * Manual archive flag: `true` means the row lives in the sidebar's collapsed
    * archive group. There is deliberately no automatic rule and no third state
    * (`false`) — unlike sessions, a project has no reliable "last activity"
@@ -46,6 +51,8 @@ export interface SessionCreateInput {
   /** MCP usage chosen before the first message; defaults to `auto` for agent
    *  sessions and `off` for chat sessions. */
   mcp?: McpSessionChoice
+  /** 首轮前在输入框指定的技能；仅 agent 会话有意义，chat 忽略。 */
+  skillPins?: string[]
 }
 
 export interface SessionInfo {
@@ -76,6 +83,12 @@ export interface SessionInfo {
   /** How this session uses MCP; absent means the mode default. */
   mcp?: McpSessionChoice
   /**
+   * 对话显式指定的库技能名（强信号）：注入目录时排前并提示模型优先采纳，
+   * 不是白名单。指定未全局启用/未被项目引用的技能等于本会话临时激活。
+   * 仅 Agent 会话；缺省无指定。
+   */
+  skillPins?: string[]
+  /**
    * Session this one was forked from. Absent on ordinary conversations and on
    * records written before forking existed, which readers must treat the same
    * way (a root session).
@@ -92,6 +105,8 @@ export const PROJECT_IPC = {
   ADD: 'projects:add',
   REMOVE: 'projects:remove',
   SET_CONTEXT_FILES: 'projects:setContextFiles',
+  /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
+  SET_SKILL_REFS: 'projects:setSkillRefs',
   /** 手动归档 / 取消归档；不碰 updatedAt，侧栏顺序不是用户操作顺序。 */
   SET_ARCHIVED: 'projects:setArchived',
 } as const

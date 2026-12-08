@@ -50,8 +50,6 @@ function ChevronIcon({ open }: { open: boolean }): React.JSX.Element {
 interface McpSelectorProps {
   servers: McpServerConfig[]
   choice: McpSessionChoice
-  /** Chat mode has no tools at all, so the control is inert there. */
-  disabled?: boolean
   busy?: boolean
   onSelect: (choice: McpSessionChoice) => void
 }
@@ -67,7 +65,6 @@ interface McpSelectorProps {
 export function McpSelector({
   servers,
   choice,
-  disabled = false,
   busy = false,
   onSelect,
 }: McpSelectorProps): React.JSX.Element {
@@ -133,12 +130,11 @@ export function McpSelector({
   return (
     <div className="mcp-picker" ref={rootRef}>
       <Tooltip
+        disabled={open}
         label={
-          disabled
-            ? '纯对话模式不使用工具，因此不加载 MCP'
-            : servers.length === 0
-              ? '还没有配置 MCP 服务器：设置 → MCP 服务器'
-              : `MCP：${label}（切换后从下一轮消息生效）`
+          servers.length === 0
+            ? '还没有配置 MCP 服务器：设置 → MCP 服务器'
+            : `MCP：${label}（切换后从下一轮消息生效）`
         }
       >
         <button
@@ -148,7 +144,7 @@ export function McpSelector({
           }`}
           aria-haspopup="dialog"
           aria-expanded={open}
-          disabled={disabled || busy}
+          disabled={busy}
           onClick={() => setOpen((previous) => !previous)}
         >
           <PlugIcon />
@@ -157,7 +153,7 @@ export function McpSelector({
         </button>
       </Tooltip>
 
-      {open && !disabled ? (
+      {open ? (
         <Portal>
           <div
             className="mcp-popover"

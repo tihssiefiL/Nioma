@@ -38,6 +38,13 @@ export interface PersistentShellOptions {
   allowedRoots: string[]
   /** 单条命令默认预算。 */
   defaultTimeoutMs?: number
+  /**
+   * 增量输出回调（仅用于展示）。
+   *
+   * 只发送「已完整的行」，因为结束标记行可能被拆到两次 chunk 里；半行先留住，
+   * 避免把 `__NIOMA_DONE_` 片段露出给用户。标记行本身会被剥掉。
+   */
+  onOutput?: (chunk: string) => void
   /** 测试注入：替换真实 spawn。 */
   spawnShell?: (file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => ChildProcessWithoutNullStreams
 }
@@ -59,8 +66,23 @@ export class PersistentShell {
   private queue: Promise<unknown> = Promise.resolve()
   private counter = 0
   private dead = false
+  /** 展示用：已收到但尚未发出的尾部（可能是不完整的一行）。 */
+  private displayPending = ''
+  private outputListener: ((chunk: string) => void) | undefined
 
-  constructor(private readonly options: PersistentShellOptions) {}
+  constructor(private readonly options: PersistentShellOptions) {
+    this.outputListener = options.onOutput
+  }
+
+  /**
+   * 重置展示监听器。
+   *
+   * shell 按会话缓存、跨轮复用，而每轮的事件需要一个当轮的 runId；因此调用方
+   * 在拿到 shell 后重新绑定，而不是只在构造时给一次。
+   */
+  setOutputListener(listener: ((chunk: string) => void) | undefined): void {
+    this.outputListener = listener
+  }
 
   /** 启动（或复用）shell，返回当前 cwd。 */
   async start(): Promise<string> {
@@ -103,6 +125,9 @@ export class PersistentShell {
     const trimmed = command.trim()
     if (!trimmed) return { output: '', exitCode: 0, cwd: this.options.root }
 
+    // 面板里要先看到「跑的是什么」：否则多轮输出会连成一片，分不清哪段是哪条命令。
+    this.emitDisplay(`$ ${trimmed}\n`)
+
     const result = await new Promise<ShellRunResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         // 没有 PTY，Ctrl-C 不可靠；直接重建 shell，并如实说明是超时。
@@ -140,6 +165,7 @@ export class PersistentShell {
     if (this.child && !this.dead) return
     this.dead = false
     this.buffer = ''
+    this.displayPending = ''
 
     const spawnShell =
       this.options.spawnShell ??
@@ -194,6 +220,8 @@ export class PersistentShell {
   /** 拼接输出并尝试匹配当前命令的结束标记。 */
   private onData(text: string): void {
     this.buffer += text
+    // 展示先走：即使当前没有命令在等，输出也应该出现在面板里。
+    this.pushDisplay(text)
     const pending = this.pending
     if (!pending) return
 
@@ -213,6 +241,7 @@ export class PersistentShell {
 
     clearTimeout(pending.timer)
     this.pending = null
+    this.flushDisplay()
     pending.resolve({
       output: boundOutput(output),
       exitCode: code !== undefined && code !== '' ? Number.parseInt(code, 10) : null,
@@ -223,6 +252,7 @@ export class PersistentShell {
   /** 结算当前等待，保证 run() 的 Promise 一定会落地。 */
   private settlePending(result: ShellRunResult): void {
     const pending = this.pending
+    this.flushDisplay()
     if (!pending) return
     clearTimeout(pending.timer)
     this.pending = null
@@ -233,6 +263,37 @@ export class PersistentShell {
     const text = boundOutput(this.buffer)
     this.buffer = ''
     return text
+  }
+
+  /**
+   * 只发出完整的行。
+   *
+   * 结束标记由 shell 自己打印，位置在一条完整行上；如果按 chunk 直接发，碰到
+   * chunk 边界正好切在标记中间，就会把 `__NIOMA_DONE_1__` 这种半截露给人看。
+   * 按最后一个换行切分，能保证任何被发出的行都已经是完整的。
+   */
+  private pushDisplay(text: string): void {
+    this.displayPending += text
+    const cut = this.displayPending.lastIndexOf('\n')
+    if (cut < 0) return
+    const ready = this.displayPending.slice(0, cut + 1)
+    this.displayPending = this.displayPending.slice(cut + 1)
+    this.emitDisplay(ready)
+  }
+
+  /** 命令结束/中断时，把没有换行结尾的残留一并发出。 */
+  private flushDisplay(): void {
+    if (!this.displayPending) return
+    const pending = this.displayPending
+    this.displayPending = ''
+    this.emitDisplay(pending)
+  }
+
+  private emitDisplay(text: string): void {
+    const listener = this.outputListener
+    if (!listener) return
+    const cleaned = stripMarkerLines(text)
+    if (cleaned) listener(cleaned)
   }
 
   private inside(path: string): boolean {
@@ -275,4 +336,23 @@ function boundOutput(text: string): string {
   if (text.length <= SHELL_OUTPUT_LIMIT) return text
   const omitted = text.length - SHELL_OUTPUT_LIMIT
   return `…（前面 ${omitted} 字符已省略）\n${text.slice(text.length - SHELL_OUTPUT_LIMIT)}`
+}
+
+/**
+ * 剥掉结束标记行（`__NIOMA_DONE_<n>__<exit>|<pwd>`）。
+ *
+ * 标记前面那个换行也是 printf 自己加的，不是命令输出，一并去掉，否则每条命令
+ * 结束都会在面板里留下一个空行。
+ */
+function stripMarkerLines(text: string): string {
+  const lines = text.split('\n')
+  const kept: string[] = []
+  for (const line of lines) {
+    if (line.startsWith(MARKER_PREFIX)) {
+      if (kept.length > 0 && kept[kept.length - 1] === '') kept.pop()
+      continue
+    }
+    kept.push(line)
+  }
+  return kept.join('\n')
 }

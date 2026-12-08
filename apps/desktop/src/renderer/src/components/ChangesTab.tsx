@@ -1,8 +1,16 @@
 import { useEffect, useState } from 'react'
-import { useAtomValue } from 'jotai'
-import type { TurnRecord } from '@nioma/protocol'
+import { useAtomValue, useSetAtom } from 'jotai'
+import type { ChangedFile, TurnRecord } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
+import { openPreviewTabAtom } from '../atoms/preview-atoms'
 import { activeSessionIdAtom } from '../atoms/session-atoms'
+import { changedFilePreviewTab } from '../lib/change-preview'
+import {
+  openPreviewTabWithSystem,
+  revealPreviewTabInFileManager,
+} from '../lib/preview-actions'
+import { useGeneratedRoot } from '../lib/use-generated-root'
+import type { MenuItem } from '../ui'
 import { subscribeAgentEvents } from '../lib/agent-events'
 import { notifyAttachmentsChanged } from '../lib/attachments'
 import { formatIpcError } from '../lib/ipc-error'
@@ -27,6 +35,8 @@ export function ChangesTab(): React.JSX.Element {
   const projects = useAtomValue(projectsAtom)
   const activeProjectId = useAtomValue(activeProjectIdAtom)
   const projectRoot = projects.find((item) => item.id === activeProjectId)?.root
+  const generatedRoot = useGeneratedRoot(activeSessionId)
+  const openPreview = useSetAtom(openPreviewTabAtom)
   const [turns, setTurns] = useState<TurnRecord[]>([])
   const [refreshAt, setRefreshAt] = useState(0)
   const [busy, setBusy] = useState<string | null>(null)
@@ -59,6 +69,38 @@ export function ChangesTab(): React.JSX.Element {
       cancelled = true
     }
   }, [activeSessionId, refreshAt])
+
+  /** 点文件名在侧栏开预览；改动 Tab 本身就在面板里，无需再展开侧栏。 */
+  function openChangedFile(file: ChangedFile): boolean {
+    const tab = changedFilePreviewTab(file, {
+      projectId: activeProjectId,
+      projectRoot,
+      sessionId: activeSessionId,
+      generatedRoot,
+    })
+    if (!tab) return false
+    openPreview(tab)
+    return true
+  }
+
+  /** 行尾菜单：归类不出来的路径没有可操作的目标，返回空数组即不渲染菜单。 */
+  function changedFileMenu(file: ChangedFile): MenuItem[] {
+    const tab = changedFilePreviewTab(file, {
+      projectId: activeProjectId,
+      projectRoot,
+      sessionId: activeSessionId,
+      generatedRoot,
+    })
+    if (!tab) return []
+    return [
+      { id: 'open', label: '用系统程序打开', onSelect: () => void openPreviewTabWithSystem(tab) },
+      {
+        id: 'reveal',
+        label: '在文件管理器中显示',
+        onSelect: () => void revealPreviewTabInFileManager(tab),
+      },
+    ]
+  }
 
   async function revert(turnId: string, path: string): Promise<void> {
     if (!activeSessionId || busy) return
@@ -116,6 +158,8 @@ export function ChangesTab(): React.JSX.Element {
                   disabled={false}
                   onRevert={(turnId, path) => void revert(turnId, path)}
                   rootPath={projectRoot}
+                  onOpenFile={openChangedFile}
+                  onFileMenu={changedFileMenu}
                 />
               </section>
             )

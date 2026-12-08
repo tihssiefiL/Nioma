@@ -36,7 +36,7 @@ const STATUS_STYLE_OPTIONS: ReadonlyArray<{
   label: string
   hint: string
 }> = [
-  { value: 'bar', label: '左侧色条', hint: '会话行左边一条竖线，不占文字空间' },
+  { value: 'bar', label: '左侧色条', hint: '会话与项目行左边一条竖线，不占文字空间' },
   { value: 'tag', label: '行末标签', hint: '标题行末尾显示文字，不依赖颜色' },
   { value: 'off', label: '不显示', hint: '只保留相对时间，最安静' },
 ]
@@ -179,7 +179,7 @@ export function AppearancePanel(): React.JSX.Element {
           <div>
             <h2>会话状态</h2>
             <p className="muted">
-              侧栏每个会话显示当前状态：执行中、等你回复、失败、已完成未读。打开会话并让窗口处于前台后，未读标记自动清除。
+              侧栏每个会话显示当前状态：执行中、等你回复、失败、已完成未读。项目行汇总该项目下会话的最高优先级状态，切走项目也能看到哪里在运行、哪里等你回复。打开会话并让窗口处于前台后，未读标记自动清除。
             </p>
           </div>
         </header>

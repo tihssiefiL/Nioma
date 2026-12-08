@@ -150,9 +150,19 @@ export function buildSystemPreamble(
   // Chat mode registers no tools, so the skill catalog (which invites the
   // model to invoke a "skill" tool) must stay out of its prompt too.
   if (mode === 'agent' && skills.length > 0) {
-    const lines = skills.map((skill) => `- ${skill.name}: ${skill.description || '（无描述）'}`)
+    const render = (skill: (typeof skills)[number]): string =>
+      `- ${skill.name}: ${skill.description || '（无描述）'}`
+    const pinned = skills.filter((skill) => skill.pinned)
+    const rest = skills.filter((skill) => !skill.pinned)
+    // 显式指定是强信号不是白名单：指定组排前并提示优先采纳，其余技能仍可
+    // 被模型自动发现。无指定时保持单组格式。
+    const body =
+      pinned.length > 0
+        ? `用户已指定技能（多个技能匹配时优先采用）：\n${pinned.map(render).join('\n')}` +
+          (rest.length > 0 ? `\n其他可用技能：\n${rest.map(render).join('\n')}` : '')
+        : skills.map(render).join('\n')
     sections.push(
-      `<available-skills>\n需要某项专门能力时，调用 skill 工具并传入名称加载完整说明：\n${lines.join('\n')}\n</available-skills>`,
+      `<available-skills>\n需要某项专门能力时，调用 skill 工具并传入名称加载完整说明：\n${body}\n</available-skills>`,
     )
   }
 

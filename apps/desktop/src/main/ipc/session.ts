@@ -136,6 +136,9 @@ export function registerSessionIpc(
       ...(mode === 'chat'
         ? { mcp: { mode: 'off' as const } }
         : { mcp: normalizeMcpSessionChoice(input?.mcp, knownMcpServers()) }),
+      ...(mode === 'agent' && Array.isArray(input?.skillPins)
+        ? { skillPins: input.skillPins.filter((n): n is string => typeof n === 'string') }
+        : {}),
     })
   })
 
@@ -168,6 +171,22 @@ export function registerSessionIpc(
       return store.updateSession(id, {
         mcp: normalizeMcpSessionChoice(choice, knownMcpServers()),
       })
+    },
+  )
+
+  ipcMain.handle(
+    SESSION_IPC.SET_SKILL_PINS,
+    (_event, sessionId: unknown, names: unknown): SessionInfo => {
+      const id = assertSessionId(sessionId)
+      const session = store.getSession(id)
+      if (!session) throw new Error('会话不存在，请刷新会话列表')
+      if (session.mode === 'chat') throw new Error('纯对话模式不使用技能')
+      if (!Array.isArray(names) || names.some((name) => typeof name !== 'string')) {
+        throw new Error('技能列表参数错误')
+      }
+      // 与 MCP 一样：运行时快照目录，改动下一轮生效。悬空名不拒绝（UI 标缺失），
+      // 解析时跳过。
+      return store.updateSession(id, { skillPins: names as string[] })
     },
   )
 

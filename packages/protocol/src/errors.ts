@@ -85,6 +85,26 @@ export const ERROR_CODES = {
   // plan approval
   /** 会话要求先出方案：写入类工具在方案获批前不可用。 */
   PLAN_REQUIRED: '本会话要求先提交执行方案并获得批准，才能改文件',
+  // skill library & import（技能库与导入）
+  /** frontmatter 缺失或缺 name/description，文件不是合法技能。 */
+  SKILL_IMPORT_PARSE: '技能文件解析失败：需要 frontmatter 且含 name 与 description',
+  /** name 是目录键与工具查找键，必须文件系统安全。 */
+  SKILL_NAME_INVALID: '技能名称不合法：仅限字母数字与 -_，以字母数字开头，长度 1-64',
+  SKILL_NAME_CONFLICT: '技能库已存在同名技能，请改名或确认覆盖',
+  SKILL_BUILTIN_RESERVED: '内置技能只读：不可覆盖、占用同名或删除',
+  SKILL_TOO_LARGE: '技能文件超过大小上限（1 MB）',
+  SKILL_NOT_FOUND: '技能不存在或已被删除',
+  SKILL_IMPORT_READ: '技能文件读取失败',
+  /** zip 结构不合法：解压失败、根目录缺 SKILL.md 或多于一个。 */
+  SKILL_ZIP_INVALID: 'zip 解析失败：根目录必须恰含一个 SKILL.md',
+  /** 条目数 / 解压总量 / 单文件任一超限（防 zip 炸弹）。 */
+  SKILL_ZIP_TOO_LARGE: 'zip 超过上限：条目 ≤ 200、解压总量 ≤ 10 MB、单文件 ≤ 1 MB',
+  /** 绝对路径、.. 穿越或反斜杠等不安全条目路径（zip-slip）。 */
+  SKILL_ZIP_UNSAFE: 'zip 含不安全路径：禁止绝对路径与 .. 穿越',
+  SKILL_RESOURCE_NOT_FOUND: '技能资源不存在',
+  SKILL_RESOURCE_TOO_LARGE: '技能资源超过大小上限（1 MB）',
+  /** 路径越出技能目录，或内容不是文本。 */
+  SKILL_RESOURCE_INVALID: '技能资源路径不合法或不是文本文件',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

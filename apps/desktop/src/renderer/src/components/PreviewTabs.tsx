@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
 import {
   mediaUrlForAttachment,
@@ -14,9 +14,12 @@ import {
   type PreviewTab,
 } from '../atoms/preview-atoms'
 import { subscribeAgentEvents } from '../lib/agent-events'
-import { detectLanguage, highlightSyntax } from '../lib/syntax-highlight'
+import { detectLanguage } from '../lib/syntax-highlight'
+import { CodeBlock, MarkdownPreview } from './FilePreview'
 import { subscribeAttachmentsChanged } from '../lib/attachments'
 import { formatIpcError } from '../lib/ipc-error'
+import { openPreviewTabWithSystem, revealPreviewTabInFileManager } from '../lib/preview-actions'
+import { Tooltip, notify } from '../ui'
 
 /* ------------------------------------------------------------------ */
 /* 标签条：固定 Tab 之后追加的、可关闭的预览标签                        */
@@ -131,38 +134,6 @@ export async function previewTargetExists(tab: PreviewTab): Promise<boolean> {
 
 function isFilePreview(tab: PreviewTab, content: PreviewContent): content is FilePreview {
   return tab.kind !== 'attachment'
-}
-
-/**
- * 预览正文的代码块：按文件扩展名着色，未知语言与超大文件自动退回纯文本。
- *
- * 每个片段都用 span 包一层；`plain` 片段直接输出文本，避免为了高亮给整页
- * 每个字符都塞 DOM 节点。
- */
-function CodeBlock({
-  content,
-  name,
-}: {
-  content: string
-  /** 文件名或路径，用来推断语言。 */
-  name: string
-}): React.JSX.Element {
-  const language = detectLanguage(name)
-  const tokens = useMemo(() => highlightSyntax(content, language), [content, language])
-
-  return (
-    <pre className="file-preview-body" data-language={language ?? undefined}>
-      {tokens.map((token, index) =>
-        token.kind === 'plain' ? (
-          <Fragment key={index}>{token.text}</Fragment>
-        ) : (
-          <span key={index} className={`tok tok-${token.kind}`}>
-            {token.text}
-          </span>
-        ),
-      )}
-    </pre>
-  )
 }
 
 /**
@@ -290,11 +261,78 @@ export function PreviewPane({
     }
   }, [tab, reloadAt])
 
+  // 把预览目标交给系统：与改动行共用同一套按来源分流的 IPC（lib/preview-actions）。
+
+  // 复制当前加载的文本内容；图片/二进制没有可复制的正文，菜单项禁用并说明。
+  function loadedText(): string | null {
+    if (state.status !== 'ready') return null
+    const content = state.content
+    if (isFilePreview(tab, content)) {
+      return content.binary || content.media ? null : content.content
+    }
+    return typeof content.text === 'string' ? content.text : null
+  }
+
+  async function copyContent(): Promise<void> {
+    const text = loadedText()
+    if (!text) return
+    try {
+      await window.nioma.clipboard.write(text)
+      notify.success({ title: '已复制内容' })
+    } catch (cause) {
+      notify.error({ title: '复制失败', description: formatIpcError(cause) })
+    }
+  }
+
+  const canOpenWithSystem =
+    (tab.kind === 'project' && Boolean(tab.projectId && tab.path)) ||
+    (tab.kind === 'generated' && Boolean(tab.sessionId && tab.path)) ||
+    (tab.kind === 'attachment' && Boolean(tab.sessionId && tab.attachmentId))
+  const copyText = loadedText()
+
   return (
     <section className="preview-pane" data-kind={tab.kind}>
       <header className="file-preview-header" title={tab.label}>
         <span className="preview-pane-label">{tab.label}</span>
         <span className="preview-pane-actions">
+          {canOpenWithSystem ? (
+            <Tooltip label="用系统默认程序打开这个文件">
+              <button
+                type="button"
+                className="ghost preview-pane-action"
+                onClick={() => void openPreviewTabWithSystem(tab)}
+              >
+                系统打开
+              </button>
+            </Tooltip>
+          ) : null}
+          <Tooltip label="在系统文件管理器里定位这个文件">
+            <button
+              type="button"
+              className="ghost preview-pane-action"
+              onClick={() => void revealPreviewTabInFileManager(tab)}
+            >
+              定位
+            </button>
+          </Tooltip>
+          <Tooltip
+            label={
+              copyText
+                ? '复制这个文件的全部文本内容'
+                : state.status === 'ready'
+                  ? '该文件没有可复制的文本内容'
+                  : '内容还没加载完成'
+            }
+          >
+            <button
+              type="button"
+              className="ghost preview-pane-action"
+              disabled={!copyText}
+              onClick={() => void copyContent()}
+            >
+              复制
+            </button>
+          </Tooltip>
           <button
             type="button"
             className="ghost preview-pane-action"
@@ -334,6 +372,8 @@ export function PreviewPane({
             })()
           ) : state.content.binary ? (
             <p className="muted file-hint">二进制文件，暂不预览。</p>
+          ) : detectLanguage(tab.path ?? tab.label) === 'markdown' ? (
+            <MarkdownPreview content={state.content.content} name={tab.path ?? tab.label} />
           ) : (
             <CodeBlock content={state.content.content} name={tab.path ?? tab.label} />
           )}
@@ -365,7 +405,11 @@ export function PreviewPane({
               />
             </div>
           ) : typeof state.content.text === 'string' ? (
-            <CodeBlock content={state.content.text} name={tab.label} />
+            detectLanguage(tab.label) === 'markdown' ? (
+              <MarkdownPreview content={state.content.text} name={tab.label} />
+            ) : (
+              <CodeBlock content={state.content.text} name={tab.label} />
+            )
           ) : (
             <p className="muted file-hint">该文件不可内联预览，Agent 可通过受控路径读取。</p>
           )}

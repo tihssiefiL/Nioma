@@ -1,7 +1,27 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import type { Skill, SkillInfo, SkillMeta, SkillOrigin } from '@nioma/protocol'
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { dirname, join, sep } from 'node:path'
+import type {
+  Skill,
+  SkillDetail,
+  SkillInfo,
+  SkillMeta,
+  SkillMetaInput,
+  SkillSource,
+} from '@nioma/protocol'
+import { describeError } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
+import { writeJsonFileAtomic } from '../storage/safe-file'
 
 export interface SkillUsage {
   count: number
@@ -12,27 +32,97 @@ export interface SkillUsage {
 export const SKILL_STALE_MS = 30 * 24 * 60 * 60 * 1000
 
 /**
+ * 库索引条目。持久化用户与内置技能的激活态：内置默认不全局启用，
+ * 与用户技能走同一条激活并集（全局 ∪ 项目引用 ∪ 对话指定）；
+ * 遗留项目技能不进索引。索引与 SKILL.md 本体分离——分类/启用态不改文件，
+ * 为市场更新留干净本体。
+ */
+export interface SkillIndexEntry {
+  name: string
+  source: 'user' | 'builtin'
+  global: boolean
+  category?: string
+  tags?: string[]
+  installedAt: number
+  /** 预留：市场版本号。 */
+  skillVersion?: string | null
+}
+
+interface IndexShape {
+  version: 1
+  entries: SkillIndexEntry[]
+}
+
+/** Usage stats key: source + name（同名不同来源不混账）。 */
+export function usageKey(source: SkillSource, name: string): string {
+  return `${source}:${name}`
+}
+
+/** 技能资源单文件上限（与单 md 导入一致）。 */
+export const SKILL_RESOURCE_MAX_BYTES = 1024 * 1024
+const RESOURCE_PATH_MAX = 512
+const RESOURCE_LIST_MAX = 50
+
+/**
+ * 资源相对路径校验：禁止绝对路径、.. 穿越、反斜杠与控制字符。
+ * 导入落盘与宿主读取共用同一规则（zip-slip 防护）。
+ */
+export function validateResourcePath(rel: string): boolean {
+  if (!rel || rel.length > RESOURCE_PATH_MAX) return false
+  if (rel.includes('\\') || /[\u0000-\u001f]/.test(rel)) return false
+  if (rel.startsWith('/') || /^[A-Za-z]:/.test(rel)) return false
+  return rel.split('/').every((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
+}
+
+/** 递归列出技能目录内除根 SKILL.md 外的文件（相对路径，排序，截断 50）。 */
+function listSkillResources(skillDir: string): string[] {
+  const out: string[] = []
+  const walk = (dir: string, prefix: string): void => {
+    if (out.length >= RESOURCE_LIST_MAX) return
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (out.length >= RESOURCE_LIST_MAX) return
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        walk(join(dir, entry.name), rel)
+      } else if (entry.isFile() && !(prefix === '' && entry.name === 'SKILL.md')) {
+        out.push(rel)
+      }
+    }
+  }
+  walk(skillDir, '')
+  return out.sort()
+}
+
+/**
  * Pure merge of catalog entries and usage stats. Never-used skills get
  * `usage: null` and are not stale; previously used skills become stale once
- * their last use is older than SKILL_STALE_MS.
+ * their last use is older than SKILL_STALE_MS. Stats are keyed by source+name.
  */
 export function summarizeSkills(
   metas: SkillMeta[],
   stats: Map<string, SkillUsage>,
+  isGlobal: (meta: SkillMeta) => boolean,
   now: number = Date.now(),
 ): SkillInfo[] {
   return metas.map((meta) => {
-    const usage = stats.get(meta.name) ?? null
+    const usage = stats.get(usageKey(meta.source, meta.name)) ?? null
     return {
       ...meta,
       usage,
       stale: usage !== null && now - usage.lastUsed > SKILL_STALE_MS,
+      global: isGlobal(meta),
     }
   })
 }
 
-/** Scan one `{name}/SKILL.md` directory, tagging entries with their origin. */
-function scanSkillsDir(dir: string, origin: SkillOrigin): SkillMeta[] {
+/** Scan one `{name}/SKILL.md` directory, tagging entries with their source. */
+function scanSkillsDir(dir: string, source: SkillSource): SkillMeta[] {
   if (!existsSync(dir)) return []
 
   const metas: SkillMeta[] = []
@@ -43,7 +133,14 @@ function scanSkillsDir(dir: string, origin: SkillOrigin): SkillMeta[] {
 
     try {
       const parsed = parseSkillMarkdown(readFileSync(location, 'utf8'), location)
-      if (parsed) metas.push({ ...parsed.meta, origin })
+      if (parsed) {
+        const resources = listSkillResources(join(dir, entry.name))
+        metas.push({
+          ...parsed.meta,
+          source,
+          ...(resources.length > 0 ? { resources } : {}),
+        })
+      }
     } catch {
       // Skip unreadable skills rather than failing discovery.
     }
@@ -53,6 +150,7 @@ function scanSkillsDir(dir: string, origin: SkillOrigin): SkillMeta[] {
 }
 
 interface UsageEvent {
+  source?: SkillSource
   name: string
   at: number
 }
@@ -61,7 +159,7 @@ interface UsageEvent {
 export function parseSkillMarkdown(
   content: string,
   location: string,
-): { meta: SkillMeta; body: string } | null {
+): { meta: Omit<SkillMeta, 'source'>; body: string } | null {
   const normalized = content.replace(/\r\n/g, '\n')
   if (!normalized.startsWith('---\n')) return null
 
@@ -84,72 +182,415 @@ export function parseSkillMarkdown(
   const name = fields.name
   if (!name) return null
 
+  const tags = fields.tags
+    ? fields.tags.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean)
+    : undefined
+
   return {
-    meta: { name, description: fields.description ?? '', location },
+    meta: {
+      name,
+      description: fields.description ?? '',
+      location,
+      ...(fields.category ? { category: fields.category } : {}),
+      ...(tags && tags.length > 0 ? { tags } : {}),
+    },
     body,
   }
 }
 
+export interface SkillStoreOptions {
+  /** 用户技能库目录（唯一可写实体层）。 */
+  skillsDir?: string
+  usagePath?: string
+  indexPath?: string
+  /** 内置技能目录（应用 resources，只读）；缺省无内置。 */
+  builtinDir?: string
+  /** 遗留 `项目根/.nioma/skills` 扫描根（过渡期只读展示）。 */
+  projectRoots?: readonly string[]
+}
+
 /**
- * Discovers skills under a directory of `{name}/SKILL.md` folders, loads their
- * bodies on demand, and tracks usage in an append-only jsonl log.
+ * 技能库：实体只存一份（内置 + 用户上传），全局 / 项目 / 对话三级都是引用与
+ * 激活范围。库内 name 唯一（导入时强制），同名覆盖链不存在；优先级体现为
+ * 激活信号：对话指定 > 项目引用 > 全局默认。
  *
- * Optional project roots contribute `<root>/.nioma/skills` catalogs; on a name
- * collision the project skill wins over the global one.
+ * 遗留项目目录技能过渡期继续扫描（source `project-legacy`），会话目录里自动
+ * 可见以保持旧行为，库管理页提供一键迁库。
  */
 export class SkillStore {
-  constructor(
-    private readonly skillsDir: string = join(getConfigDir(), 'skills'),
-    private readonly usagePath: string = join(getConfigDir(), 'skill-usage.jsonl'),
-    private readonly projectRoots: readonly string[] = [],
-  ) {}
+  private readonly options: SkillStoreOptions
+  private readonly skillsDir: string
+  private readonly usagePath: string
+  private readonly indexPath: string
+  private readonly builtinDir: string | undefined
+  private readonly projectRoots: readonly string[]
 
-  /** Same catalog/usage log, but also scans the given project roots. */
+  constructor(options: SkillStoreOptions = {}) {
+    this.options = options
+    this.skillsDir = options.skillsDir ?? join(getConfigDir(), 'skills')
+    this.usagePath = options.usagePath ?? join(getConfigDir(), 'skill-usage.jsonl')
+    this.indexPath = options.indexPath ?? join(getConfigDir(), 'skills-index.json')
+    this.builtinDir = options.builtinDir
+    this.projectRoots = options.projectRoots ?? []
+  }
+
+  /** Same library, but also scans the given project roots for legacy skills. */
   withProjects(roots: readonly string[]): SkillStore {
-    return new SkillStore(this.skillsDir, this.usagePath, roots)
+    return new SkillStore({ ...this.options, projectRoots: roots })
   }
 
+  /**
+   * 库目录（管理页）：用户 + 内置 + 遗留，全部展示不做去重——同名冲突在导入
+   * 时已被拦截，遗留同名是迁移边缘态，管理页需要看见它才能迁。分类/标签以
+   * 索引为准（用户归类），frontmatter 值兜底。
+   */
   list(): SkillMeta[] {
-    const merged = new Map<string, SkillMeta>()
-    for (const meta of scanSkillsDir(this.skillsDir, 'global')) {
-      merged.set(meta.name, meta)
-    }
-    for (const root of this.projectRoots) {
-      for (const meta of scanSkillsDir(join(root, '.nioma', 'skills'), 'project')) {
-        merged.set(meta.name, meta)
-      }
-    }
+    this.ensureIndex()
+    const index = this.readIndex()
+    const metas = [
+      ...scanSkillsDir(this.skillsDir, 'user'),
+      ...(this.builtinDir ? scanSkillsDir(this.builtinDir, 'builtin') : []),
+      ...this.projectRoots.flatMap((root) =>
+        scanSkillsDir(join(root, '.nioma', 'skills'), 'project-legacy'),
+      ),
+    ]
 
-    return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name))
+    return metas
+      .map((meta) => {
+        const entry = index.entries.find(
+          (item) => item.name === meta.name && item.source === meta.source,
+        )
+        if (!entry) return meta
+        return {
+          ...meta,
+          category: entry.category ?? meta.category,
+          tags: entry.tags ?? meta.tags,
+        }
+      })
+      .sort((a, b) => a.name.localeCompare(b.name))
   }
 
-  /** Catalog plus usage stats, for the settings UI. */
+  /** Catalog plus usage stats and global flag, for the settings UI. */
   listInfo(now: number = Date.now()): SkillInfo[] {
-    return summarizeSkills(this.list(), this.usageStats(), now)
+    const metas = this.list()
+    const index = this.readIndex()
+    const stats = this.usageStats(metas)
+    return summarizeSkills(
+      metas,
+      stats,
+      (meta) =>
+        index.entries.some(
+          (entry) => entry.name === meta.name && entry.source === meta.source && entry.global,
+        ),
+      now,
+    )
   }
 
+  /**
+   * 会话技能目录 = 全局启用 ∪ 项目引用 ∪ 对话指定（+ 绑定项目的遗留技能，
+   * 过渡期自动可见）。内置与用户技能同一激活规则，默认不启用。
+   * 指定项带 `pinned` 标记并排前；悬空名静默跳过。
+   * 同名去重优先级：user > builtin > project-legacy。
+   */
+  catalogForSession(input: {
+    projectRoot?: string
+    skillRefs?: readonly string[]
+    skillPins?: readonly string[]
+  }): SkillMeta[] {
+    this.ensureIndex()
+    const index = this.readIndex()
+    const legacy = input.projectRoot
+      ? scanSkillsDir(join(input.projectRoot, '.nioma', 'skills'), 'project-legacy')
+      : []
+    const byName = new Map<string, SkillMeta>()
+    // 后写覆盖：legacy 先、builtin 次、user 最后。
+    for (const meta of [
+      ...legacy,
+      ...(this.builtinDir ? scanSkillsDir(this.builtinDir, 'builtin') : []),
+      ...scanSkillsDir(this.skillsDir, 'user'),
+    ]) {
+      byName.set(meta.name, meta)
+    }
+
+    const globalEnabled = new Set(
+      index.entries.filter((entry) => entry.global).map((entry) => entry.name),
+    )
+    const refs = new Set(input.skillRefs ?? [])
+    const pins = new Set(input.skillPins ?? [])
+
+    const selected: SkillMeta[] = []
+    for (const meta of byName.values()) {
+      const activated =
+        meta.source === 'project-legacy' ||
+        globalEnabled.has(meta.name) ||
+        refs.has(meta.name) ||
+        pins.has(meta.name)
+      if (!activated) continue
+      selected.push(pins.has(meta.name) ? { ...meta, pinned: true } : meta)
+    }
+
+    return selected.sort(
+      (a, b) =>
+        Number(b.pinned ?? false) - Number(a.pinned ?? false) || a.name.localeCompare(b.name),
+    )
+  }
+
+  /** Load one skill's body by name; user wins over builtin wins over legacy. */
   load(name: string): Skill | null {
-    const meta = this.list().find((item) => item.name === name)
+    const candidates = this.list().filter((item) => item.name === name)
+    const meta =
+      candidates.find((item) => item.source === 'user') ??
+      candidates.find((item) => item.source === 'builtin') ??
+      candidates[0]
     if (!meta) return null
 
     try {
       const parsed = parseSkillMarkdown(readFileSync(meta.location, 'utf8'), meta.location)
       if (!parsed) return null
-      return { ...parsed.meta, body: parsed.body }
+      return { ...meta, body: parsed.body }
     } catch {
       return null
     }
   }
 
-  recordUsage(name: string): void {
+  /** 只读详情：全文原文（含 frontmatter）+ 资源大小 + SkillInfo；同名 user > builtin > legacy。 */
+  detail(name: string): SkillDetail {
+    const candidates = this.listInfo().filter((item) => item.name === name)
+    const info =
+      candidates.find((item) => item.source === 'user') ??
+      candidates.find((item) => item.source === 'builtin') ??
+      candidates[0]
+    if (!info) throw new Error(describeError('SKILL_NOT_FOUND', name))
+
+    let content: string
+    try {
+      content = readFileSync(info.location, 'utf8')
+    } catch {
+      throw new Error(describeError('SKILL_IMPORT_READ', info.location))
+    }
+    const dir = dirname(info.location)
+    const resources = listSkillResources(dir).map((path) => {
+      let size = 0
+      try {
+        size = statSync(join(dir, path)).size
+      } catch {
+        // 文件在读取瞬间消失时记 0，不阻断详情。
+      }
+      return { path, size }
+    })
+    const body = parseSkillMarkdown(content, info.location)?.body ?? content
+    return { info, content, body, resources }
+  }
+
+  /** 全局启用开关。用户与内置技能均可开关；遗留技能不进索引。 */
+  setGlobal(name: string, global: boolean): void {
+    this.ensureIndex()
+    const meta = this.list().find((item) => item.name === name)
+    if (!meta) throw new Error(describeError('SKILL_NOT_FOUND', name))
+    if (meta.source !== 'user' && meta.source !== 'builtin') {
+      throw new Error(describeError('SKILL_NOT_FOUND', '遗留项目技能请先迁入库'))
+    }
+
+    const index = this.readIndex()
+    const entry = index.entries.find((item) => item.name === name && item.source === meta.source)
+    if (!entry) throw new Error(describeError('SKILL_NOT_FOUND', name))
+    entry.global = global
+    this.writeIndex(index)
+  }
+
+  /**
+   * 安装用户技能：写 `{name}/SKILL.md` 并建/更新索引条目。同名覆盖由导入管线
+   * 在调用前裁决（内置名不可占用）。返回安装后的 SkillInfo。
+   *
+   * `resources` 缺省 = 单 md 安装：只替换 SKILL.md，保留目录内已有资源；
+   * `resources` 给出（含空数组）= 整目录安装（zip）：暂存目录写全量后原子替换。
+   */
+  installUserSkill(
+    name: string,
+    content: string,
+    opts: { global?: boolean; category?: string; tags?: string[] } = {},
+    resources?: Array<{ path: string; data: Uint8Array }>,
+  ): SkillInfo {
+    const dir = join(this.skillsDir, name)
+    if (resources === undefined) {
+      mkdirSync(dir, { recursive: true })
+      // 原子性够用：先写临时文件再改名，避免半截 SKILL.md 被扫描到。
+      const tmp = join(dir, 'SKILL.md.tmp')
+      const target = join(dir, 'SKILL.md')
+      writeFileSync(tmp, content, 'utf8')
+      renameSync(tmp, target)
+    } else {
+      for (const resource of resources) {
+        if (!validateResourcePath(resource.path)) {
+          throw new Error(describeError('SKILL_ZIP_UNSAFE', resource.path))
+        }
+        if (resource.data.length > SKILL_RESOURCE_MAX_BYTES) {
+          throw new Error(describeError('SKILL_ZIP_TOO_LARGE', resource.path))
+        }
+      }
+      mkdirSync(this.skillsDir, { recursive: true })
+      const staging = join(this.skillsDir, `.tmp-${name}-${process.pid}-${Date.now()}`)
+      rmSync(staging, { recursive: true, force: true })
+      mkdirSync(staging, { recursive: true })
+      try {
+        writeFileSync(join(staging, 'SKILL.md'), content, 'utf8')
+        for (const resource of resources) {
+          const target = join(staging, resource.path)
+          mkdirSync(dirname(target), { recursive: true })
+          writeFileSync(target, resource.data)
+        }
+        rmSync(dir, { recursive: true, force: true })
+        renameSync(staging, dir)
+      } catch (cause) {
+        rmSync(staging, { recursive: true, force: true })
+        throw cause
+      }
+    }
+
+    const index = this.readIndex()
+    const existing = index.entries.find((item) => item.name === name && item.source === 'user')
+    const entry: SkillIndexEntry = {
+      name,
+      source: 'user',
+      global: opts.global ?? true,
+      installedAt: existing?.installedAt ?? Date.now(),
+      ...(opts.category ? { category: opts.category } : {}),
+      ...(opts.tags && opts.tags.length > 0 ? { tags: opts.tags } : {}),
+    }
+    index.entries = [
+      ...index.entries.filter((item) => !(item.name === name && item.source === 'user')),
+      entry,
+    ]
+    this.writeIndex(index)
+
+    const info = this.listInfo().find((item) => item.name === name && item.source === 'user')
+    if (!info) throw new Error(describeError('SKILL_NOT_FOUND', '安装后未能发现技能'))
+    return info
+  }
+
+  /** 删除用户技能（目录 + 索引）。内置只读；遗留技能不归库管。 */
+  remove(name: string): void {
+    const meta = this.list().find((item) => item.name === name)
+    if (!meta) throw new Error(describeError('SKILL_NOT_FOUND', name))
+    if (meta.source === 'builtin') throw new Error(describeError('SKILL_BUILTIN_RESERVED'))
+    if (meta.source !== 'user') {
+      throw new Error(describeError('SKILL_NOT_FOUND', '遗留项目技能请在项目内管理或先迁入库'))
+    }
+
+    rmSync(join(this.skillsDir, name), { recursive: true, force: true })
+    const index = this.readIndex()
+    index.entries = index.entries.filter((item) => !(item.name === name && item.source === 'user'))
+    this.writeIndex(index)
+  }
+
+  /**
+   * 宿主 mediated 资源读取：只在技能目录内解析相对路径，realpath containment
+   * 防符号链接逃逸；仅文本、单文件限大小。不开放任意文件访问。
+   */
+  loadResource(name: string, resource: string): string {
+    const candidates = this.list().filter((item) => item.name === name)
+    const meta =
+      candidates.find((item) => item.source === 'user') ??
+      candidates.find((item) => item.source === 'builtin') ??
+      candidates[0]
+    if (!meta) throw new Error(describeError('SKILL_NOT_FOUND', name))
+    if (!validateResourcePath(resource)) {
+      throw new Error(describeError('SKILL_RESOURCE_INVALID', resource))
+    }
+
+    const dir = dirname(meta.location)
+    let realDir: string
+    let realTarget: string
+    try {
+      realDir = realpathSync(dir)
+      realTarget = realpathSync(join(dir, resource))
+    } catch {
+      throw new Error(describeError('SKILL_RESOURCE_NOT_FOUND', resource))
+    }
+    if (!realTarget.startsWith(realDir + sep)) {
+      throw new Error(describeError('SKILL_RESOURCE_INVALID', '路径越出技能目录'))
+    }
+
+    let size: number
+    try {
+      const stat = statSync(realTarget)
+      if (!stat.isFile()) throw new Error('not a file')
+      size = stat.size
+    } catch {
+      throw new Error(describeError('SKILL_RESOURCE_NOT_FOUND', resource))
+    }
+    if (size > SKILL_RESOURCE_MAX_BYTES) {
+      throw new Error(describeError('SKILL_RESOURCE_TOO_LARGE', `${size} 字节`))
+    }
+
+    let text: string
+    try {
+      text = readFileSync(realTarget, 'utf8')
+    } catch {
+      throw new Error(describeError('SKILL_RESOURCE_NOT_FOUND', resource))
+    }
+    if (text.includes('\u0000')) {
+      throw new Error(describeError('SKILL_RESOURCE_INVALID', '不是文本文件'))
+    }
+    return text
+  }
+
+  /** 编辑用户技能的分类/标签：只改库索引，不改 SKILL.md 本体。 */
+  setMeta(name: string, input: SkillMetaInput): SkillInfo {
+    const meta = this.list().find((item) => item.name === name)
+    if (!meta) throw new Error(describeError('SKILL_NOT_FOUND', name))
+    if (meta.source === 'builtin') throw new Error(describeError('SKILL_BUILTIN_RESERVED'))
+    if (meta.source !== 'user') {
+      throw new Error(describeError('SKILL_NOT_FOUND', '遗留项目技能请先迁入库'))
+    }
+
+    const category = (input.category ?? '').trim()
+    const tags = [...new Set((input.tags ?? []).map((tag) => tag.trim()).filter(Boolean))]
+    if (category.length > 64) throw new Error('分类过长（最多 64 字符）')
+    if (tags.length > 20 || tags.some((tag) => tag.length > 32)) {
+      throw new Error('标签不合法：最多 20 个，每个最长 32 字符')
+    }
+
+    const index = this.readIndex()
+    const entry = index.entries.find((item) => item.name === name && item.source === 'user')
+    if (!entry) throw new Error(describeError('SKILL_NOT_FOUND', name))
+    if (category) entry.category = category
+    else delete entry.category
+    if (tags.length > 0) entry.tags = tags
+    else delete entry.tags
+    this.writeIndex(index)
+
+    const info = this.listInfo().find((item) => item.name === name && item.source === 'user')
+    if (!info) throw new Error(describeError('SKILL_NOT_FOUND', '编辑后未能发现技能'))
+    return info
+  }
+
+  recordUsage(source: SkillSource, name: string): void {
     mkdirSync(dirname(this.usagePath), { recursive: true })
-    const event: UsageEvent = { name, at: Date.now() }
+    const event: UsageEvent = { source, name, at: Date.now() }
     appendFileSync(this.usagePath, `${JSON.stringify(event)}\n`, 'utf8')
   }
 
-  usageStats(): Map<string, SkillUsage> {
+  /**
+   * 聚合使用统计，键为 source+name。旧事件只有 name：按当前库回填来源
+   * （user > builtin > legacy），库里查不到的归 user。无需重写日志文件。
+   */
+  usageStats(library?: SkillMeta[]): Map<string, SkillUsage> {
     const stats = new Map<string, SkillUsage>()
     if (!existsSync(this.usagePath)) return stats
+
+    const metas = library ?? this.list()
+    const sourceByName = new Map<string, SkillSource>()
+    for (const meta of metas) {
+      const current = sourceByName.get(meta.name)
+      if (
+        current === undefined ||
+        (current === 'project-legacy' && meta.source !== 'project-legacy') ||
+        (current === 'builtin' && meta.source === 'user')
+      ) {
+        sourceByName.set(meta.name, meta.source)
+      }
+    }
 
     for (const line of readFileSync(this.usagePath, 'utf8').split('\n')) {
       if (!line.trim()) continue
@@ -160,16 +601,82 @@ export class SkillStore {
         continue
       }
       if (typeof event.name !== 'string' || typeof event.at !== 'number') continue
-
-      const existing = stats.get(event.name)
+      const source: SkillSource =
+        event.source === 'builtin' || event.source === 'user' || event.source === 'project-legacy'
+          ? event.source
+          : sourceByName.get(event.name) ?? 'user'
+      const key = usageKey(source, event.name)
+      const existing = stats.get(key)
       if (existing) {
         existing.count += 1
         existing.lastUsed = Math.max(existing.lastUsed, event.at)
       } else {
-        stats.set(event.name, { count: 1, lastUsed: event.at })
+        stats.set(key, { count: 1, lastUsed: event.at })
       }
     }
 
     return stats
+  }
+
+  /**
+   * 补索引：发现的用户技能没有索引条目时补建（global: true 保持旧全局目录
+   * 行为）；内置技能补建为 global: false（默认不启用，由用户显式开启）。
+   * 文件已消失的条目按来源清掉。幂等；无变化不落盘。
+   */
+  ensureIndex(): void {
+    const index = this.readIndex()
+    const discovered = [
+      ...scanSkillsDir(this.skillsDir, 'user'),
+      ...(this.builtinDir ? scanSkillsDir(this.builtinDir, 'builtin') : []),
+    ]
+    const discoveredKeys = new Set(discovered.map((meta) => `${meta.source}:${meta.name}`))
+    const known = new Set(index.entries.map((entry) => `${entry.source}:${entry.name}`))
+
+    let changed = false
+    const entries = index.entries.filter((entry) => {
+      const keep = discoveredKeys.has(`${entry.source}:${entry.name}`)
+      if (!keep) changed = true
+      return keep
+    })
+    for (const meta of discovered) {
+      if (known.has(`${meta.source}:${meta.name}`)) continue
+      entries.push({
+        name: meta.name,
+        source: meta.source === 'builtin' ? 'builtin' : 'user',
+        global: meta.source !== 'builtin',
+        installedAt: Date.now(),
+        ...(meta.category ? { category: meta.category } : {}),
+        ...(meta.tags ? { tags: meta.tags } : {}),
+      })
+      changed = true
+    }
+
+    if (changed) this.writeIndex({ version: 1, entries })
+  }
+
+  private readIndex(): IndexShape {
+    if (!existsSync(this.indexPath)) return { version: 1, entries: [] }
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(this.indexPath, 'utf8'))
+      if (typeof parsed !== 'object' || parsed === null) return { version: 1, entries: [] }
+      const record = parsed as Partial<IndexShape>
+      const entries = Array.isArray(record.entries)
+        ? record.entries.filter(
+            (entry): entry is SkillIndexEntry =>
+              typeof entry === 'object' &&
+              entry !== null &&
+              typeof entry.name === 'string' &&
+              (entry.source === 'user' || entry.source === 'builtin') &&
+              typeof entry.global === 'boolean',
+          )
+        : []
+      return { version: 1, entries }
+    } catch {
+      return { version: 1, entries: [] }
+    }
+  }
+
+  private writeIndex(index: IndexShape): void {
+    writeJsonFileAtomic(this.indexPath, index)
   }
 }

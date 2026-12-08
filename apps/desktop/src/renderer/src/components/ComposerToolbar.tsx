@@ -3,6 +3,7 @@ import type {
   ContextUsage,
   McpServerConfig,
   McpSessionChoice,
+  SkillInfo,
   ToolStep,
   Usage,
 } from '@nioma/protocol'
@@ -12,6 +13,7 @@ import { Tooltip } from '../ui'
 import { ContextMeter } from './ContextMeter'
 import { McpSelector } from './McpSelector'
 import { ModelSelector } from './ModelSelector'
+import { SkillPinSelector } from './SkillPinSelector'
 import { AttachIcon, SendIcon, StopIcon } from './ChatChrome'
 
 export interface ComposerToolbarProps {
@@ -22,7 +24,8 @@ export interface ComposerToolbarProps {
   elapsedSeconds: number
   canSend: boolean
   modelReady: boolean
-  mcpDisabled: boolean
+  /** Agent 会话才渲染 MCP 指定器；Chat 无工具，不显示（与技能一致）。 */
+  showMcp: boolean
   mcpBusy: boolean
   channels: ChannelPublic[] | null
   selectedChannelId: string | null
@@ -30,6 +33,12 @@ export interface ComposerToolbarProps {
   channelSaving: boolean
   mcpServers: McpServerConfig[]
   mcpChoice: McpSessionChoice
+  /** Agent 会话才渲染技能指定器；Chat 无工具，不显示。 */
+  showSkills?: boolean
+  skills?: SkillInfo[]
+  skillPins?: string[]
+  skillsBusy?: boolean
+  onSelectSkillPins?: (names: string[]) => void
   sessionId: string | null
   context: ContextUsage | undefined
   usage: Usage | undefined
@@ -94,13 +103,22 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
           disabled={running || props.attachmentBusy}
           canCompact={props.canCompact}
         />
-        <McpSelector
-          servers={props.mcpServers}
-          choice={props.mcpChoice}
-          disabled={props.mcpDisabled}
-          busy={props.mcpBusy}
-          onSelect={props.onSelectMcp}
-        />
+        {props.showMcp ? (
+          <McpSelector
+            servers={props.mcpServers}
+            choice={props.mcpChoice}
+            busy={props.mcpBusy}
+            onSelect={props.onSelectMcp}
+          />
+        ) : null}
+        {props.showSkills && props.onSelectSkillPins ? (
+          <SkillPinSelector
+            skills={props.skills ?? []}
+            pins={props.skillPins ?? []}
+            busy={props.skillsBusy}
+            onSelect={props.onSelectSkillPins}
+          />
+        ) : null}
         <ModelSelector
           channels={props.channels}
           selectedChannelId={props.selectedChannelId}

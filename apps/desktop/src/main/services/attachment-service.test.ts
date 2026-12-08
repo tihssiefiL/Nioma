@@ -46,6 +46,7 @@ describe('AttachmentService', () => {
       REMOVE: 'attachments:remove',
       GENERATED_TREE: 'attachments:generatedTree',
       GENERATED_READ: 'attachments:generatedRead',
+      GENERATED_ROOT: 'attachments:generatedRoot',
       REMOVE_GENERATED: 'attachments:removeGenerated',
       IMPORT_PROJECT_FILE: 'attachments:importProjectFile',
       OPEN: 'attachments:open',

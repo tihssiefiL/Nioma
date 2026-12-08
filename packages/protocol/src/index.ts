@@ -55,6 +55,14 @@ export {
 export type { ShortcutDefinition, ShortcutId, ShortcutScope } from './shortcuts'
 export { CLIPBOARD_IPC } from './clipboard'
 export type { ClipboardIpcChannel } from './clipboard'
+export {
+  appendShellTranscript,
+  emptyShellTranscript,
+  SHELL_IPC,
+  SHELL_PUSH,
+  SHELL_TRANSCRIPT_LIMIT,
+} from './shell'
+export type { ShellIpcChannel, ShellOutputPush, ShellTranscript } from './shell'
 export { AGENT_IPC } from './agent'
 export { DELEGATION_DEFAULT_TIMEOUT_MS, DELEGATION_DIAGNOSTIC_CHAR_LIMIT, DELEGATION_OUTPUT_CHAR_LIMIT } from './agent'
 export { PROJECT_IPC } from './project'
@@ -148,7 +156,18 @@ export { CHANNEL_IPC } from './channel'
 export { MEMORY_IPC, MEMORY_PUSH } from './memory'
 export type { MemoryInput, MemoryItem, MemorySource } from './memory'
 export { SKILL_IPC } from './skill'
-export type { Skill, SkillInfo, SkillMeta, SkillOrigin, SkillUsageInfo } from './skill'
+export type {
+  Skill,
+  SkillDetail,
+  SkillImportInstallInput,
+  SkillImportPreview,
+  SkillInfo,
+  SkillMeta,
+  SkillMetaInput,
+  SkillOrigin,
+  SkillSource,
+  SkillUsageInfo,
+} from './skill'
 export {
   assertMcpServerName,
   DEFAULT_MCP_TIMEOUT_SECONDS,

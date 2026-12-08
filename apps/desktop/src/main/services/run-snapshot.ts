@@ -1,0 +1,84 @@
+import { THINKING_CHAR_LIMIT, type RuntimeEvent, type ToolStep } from '@nioma/protocol'
+
+/**
+ * 一个进行中 run 的累计视图，只服务于「渲染层刷新后恢复」。
+ *
+ * 轮询队列是一次性消费的：渲染层 Cmd+R 后，刷新前已拖走的事件无法重放，
+ * 而会话日志对进行中的轮次只落了 turn/start。这份快照补上中间那段：
+ * 已流式输出的回答/思考、工具步骤与开始时间，随事件实时累积。
+ */
+export interface LiveRunSnapshot {
+  runId: string
+  sessionId: string
+  startedAt: number
+  text: string
+  thinking: string
+  steps: ToolStep[]
+  /** 该轮正处于上下文压缩中（自动或手动），恢复后 composer 仍要锁定。 */
+  compacting: boolean
+}
+
+/**
+ * 按 run 累积事件、run 结束即释放。只在主进程内存里存活，不落盘：
+ * run 结束后权威记录在会话日志里，快照没有存在的必要。
+ */
+export class RunSnapshotStore {
+  private readonly runs = new Map<string, LiveRunSnapshot>()
+
+  /** 喂入每一条运行时事件（shell.output 除外，它有自己的快照通道）。 */
+  observe(event: RuntimeEvent): void {
+    if (event.type === 'run.started') {
+      this.runs.set(event.runId, {
+        runId: event.runId,
+        sessionId: event.sessionId,
+        startedAt: event.startedAt,
+        text: '',
+        thinking: '',
+        steps: [],
+        compacting: false,
+      })
+      return
+    }
+
+    if (event.type === 'run.finished') {
+      this.runs.delete(event.runId)
+      return
+    }
+
+    const run = this.runs.get(event.runId)
+    if (!run) return
+
+    if (event.type === 'run.delta') {
+      if (event.delta.type === 'text') {
+        run.text += event.delta.text
+      } else if (run.thinking.length < THINKING_CHAR_LIMIT) {
+        // 思考正文有协议上限（与日志 sidecar 一致），防止超长推理撑爆内存。
+        run.thinking = (run.thinking + event.delta.text).slice(0, THINKING_CHAR_LIMIT)
+      }
+      return
+    }
+
+    if (event.type === 'run.tool') {
+      const index = run.steps.findIndex((step) => step.id === event.step.id)
+      if (index === -1) run.steps.push(event.step)
+      else run.steps[index] = event.step
+      return
+    }
+
+    if (event.type === 'context.compacting') {
+      run.compacting = true
+      return
+    }
+    if (event.type === 'context.compacted') {
+      run.compacting = false
+    }
+  }
+
+  /** 该会话当前进行中的 run；没有则 undefined。 */
+  forSession(sessionId: string): LiveRunSnapshot | undefined {
+    for (const run of this.runs.values()) {
+      if (run.sessionId === sessionId) return run
+    }
+    return undefined
+  }
+}

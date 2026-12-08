@@ -97,6 +97,11 @@ export function registerAttachmentIpc(
     return service.generatedTree(assertSession(store, sessionId))
   })
 
+  // 只暴露根目录本身（会话已校验）；读文件仍走 GENERATED_READ 的授权检查。
+  ipcMain.handle(ATTACHMENT_IPC.GENERATED_ROOT, (_event, sessionId: unknown): string => {
+    return service.generatedRoot(assertSession(store, sessionId))
+  })
+
   ipcMain.handle(
     ATTACHMENT_IPC.GENERATED_READ,
     (_event, sessionId: unknown, path: unknown): FilePreview => {

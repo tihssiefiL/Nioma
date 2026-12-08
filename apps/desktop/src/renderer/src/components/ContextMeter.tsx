@@ -1,7 +1,6 @@
 import { useEffect, useId, useReducer, useRef } from 'react'
 import type { ContextUsage, Usage } from '@nioma/protocol'
 import { message } from '../atoms/message-atoms'
-import { Tooltip } from '../ui'
 import { updateSessionChat } from '../atoms/chat-atoms'
 import { setCompacting, setContext } from '../lib/chat-reducer'
 import {
@@ -206,13 +205,9 @@ export function ContextMeter({
           dispatchPanel({ type: 'focus', value: false })
         }}
       >
-        <Tooltip
-          label={
-            panel.pinned
-              ? '上下文用量 · 面板已固定，点击取消'
-              : '上下文用量 · 点击固定面板，随后可手动压缩'
-          }
-        >
+        {/* No tooltip here: hover/focus opens the panel immediately, so a
+            bubble would only overlap it. The panel foot carries the same
+            pin/unpin hint, and the button keeps its own aria-label. */}
         <button
           type="button"
           className="context-meter-trigger"
@@ -239,7 +234,6 @@ export function ContextMeter({
             <span className="context-progress" role="progressbar" aria-label="正在压缩上下文" />
           ) : null}
         </button>
-        </Tooltip>
         <div
           className="context-pop"
           id={panelId}

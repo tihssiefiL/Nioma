@@ -36,9 +36,15 @@ import type {
   SessionTaskItem,
   SessionTaskProgress,
   SessionTaskStatus,
+  ShellOutputPush,
+  ShellTranscript,
   ShortcutId,
   ShortcutState,
+  SkillDetail,
+  SkillImportInstallInput,
+  SkillImportPreview,
   SkillInfo,
+  SkillMetaInput,
   TodoItem,
   TurnRecord,
   TurnThinking,
@@ -71,6 +77,8 @@ declare global {
         /** Ask the runtime to compact this session's history now. */
         compact(sessionId: string): Promise<{ accepted: boolean }>
         poll(): Promise<RuntimeEvent[]>
+        /** 刷新后恢复进行中轮次：快照经轮询队列以 run.snapshot 事件到达。 */
+        recover(sessionId: string): Promise<void>
         pending(): Promise<InteractionRequest[]>
         /** 本会话仍然有效的“本会话”授权，供撤回列表读取。 */
         grants(sessionId: string): Promise<SessionGrant[]>
@@ -122,6 +130,8 @@ declare global {
         preview(sessionId: string, attachmentId: string): Promise<AttachmentPreview>
         remove(sessionId: string, attachmentId: string): Promise<void>
         generatedTree(sessionId: string): Promise<FileNode[]>
+        /** 会话生成目录的绝对根路径；用于把改动绝对路径归类成生成文件预览。 */
+        generatedRoot(sessionId: string): Promise<string>
         readGenerated(sessionId: string, path: string): Promise<FilePreview>
         removeGenerated(sessionId: string, path: string): Promise<void>
         /** 把项目文件拷进会话附件（「添加到对话」）。 */
@@ -187,6 +197,8 @@ declare global {
         setChannel(sessionId: string, channelId: string, modelId?: string): Promise<SessionInfo>
         /** 会话的 MCP 用法（关闭 / 自动 / 指定服务器）；下一轮生效。 */
         setMcp(sessionId: string, choice: McpSessionChoice): Promise<SessionInfo>
+        /** 对话显式指定的技能（强信号，非白名单）；仅 Agent 会话，下一轮生效。 */
+        setSkillPins(sessionId: string, names: string[]): Promise<SessionInfo>
         /** 手动归档 / 取消归档会话；不改变最后一次活动时间。 */
         setArchived(sessionId: string, archived: boolean): Promise<SessionInfo>
         /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */
@@ -217,6 +229,8 @@ declare global {
         add(): Promise<ProjectInfo | null>
         remove(id: string): Promise<void>
         setContextFiles(id: string, files: string[]): Promise<ProjectInfo>
+        /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
+        setSkillRefs(id: string, names: string[]): Promise<ProjectInfo>
         setArchived(id: string, archived: boolean): Promise<ProjectInfo>
       }
       channels: {
@@ -239,6 +253,20 @@ declare global {
       }
       skills: {
         list(): Promise<SkillInfo[]>
+        /** 读文件 + 校验 + 冲突检查，返回预览；不落盘。 */
+        importParse(path: string): Promise<SkillImportPreview>
+        /** 确认后安装：宿主重新读取校验 → 落盘建索引 → 可选全局启用与项目引用。 */
+        importInstall(input: SkillImportInstallInput): Promise<SkillInfo>
+        /** 只读详情：全文原文（含 frontmatter）+ 渲染正文 + 元信息 + 资源清单。 */
+        detail(name: string): Promise<SkillDetail>
+        /** 只读资源内容：宿主在技能目录内读取（containment + 仅文本 + 限大小）。 */
+        readResource(name: string, resource: string): Promise<string>
+        /** 全局启用开关（用户与内置技能均可开关；内置默认不启用）。 */
+        setGlobal(name: string, global: boolean): Promise<void>
+        /** 删除用户技能；清理索引与项目/会话引用。二次确认在渲染层。 */
+        remove(name: string): Promise<void>
+        /** 编辑用户技能的分类/标签（只改库索引，不改 SKILL.md 本体）。 */
+        setMeta(name: string, meta: SkillMetaInput): Promise<SkillInfo>
       }
       mcp: {
         list(): Promise<McpServersSnapshot>
@@ -271,6 +299,12 @@ declare global {
       }
       clipboard: {
         write(text: string): Promise<void>
+      }
+      shell: {
+        /** 某会话 shell 已累计的输出（打开面板时补历史）。 */
+        transcript(sessionId: string): Promise<ShellTranscript>
+        /** main → renderer：shell 产生了新的输出片段；返回取消订阅。 */
+        onOutput(listener: (push: ShellOutputPush) => void): () => void
       }
     }
   }

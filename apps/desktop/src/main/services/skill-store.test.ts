@@ -1,12 +1,19 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { parseSkillMarkdown, SKILL_STALE_MS, SkillStore, summarizeSkills } from './skill-store'
+import type { SkillMeta } from '@nioma/protocol'
+import {
+  parseSkillMarkdown,
+  SKILL_STALE_MS,
+  SkillStore,
+  summarizeSkills,
+  usageKey,
+} from './skill-store'
 
 let tempDir: string | null = null
 
-function makeSkillsDir(): string {
+function makeRoot(): string {
   tempDir = mkdtempSync(join(tmpdir(), 'nioma-skill-'))
   return tempDir
 }
@@ -18,6 +25,15 @@ function writeSkill(root: string, name: string, description: string, body: strin
     join(dir, 'SKILL.md'),
     `---\nname: ${name}\ndescription: ${description}\n---\n\n${body}\n`,
   )
+}
+
+function makeStore(root: string, extra: ConstructorParameters<typeof SkillStore>[0] = {}): SkillStore {
+  return new SkillStore({
+    skillsDir: root,
+    usagePath: join(root, 'usage.jsonl'),
+    indexPath: join(root, 'index.json'),
+    ...extra,
+  })
 }
 
 afterEach(() => {
@@ -48,59 +64,298 @@ describe('parseSkillMarkdown', () => {
     expect(parsed?.meta.description).toBe('desc')
   })
 
+  it('parses category and comma-separated tags', () => {
+    const parsed = parseSkillMarkdown(
+      '---\nname: demo\ndescription: d\ncategory: 文档处理\ntags: pdf, ocr\n---\nbody\n',
+      '/x/SKILL.md',
+    )
+    expect(parsed?.meta.category).toBe('文档处理')
+    expect(parsed?.meta.tags).toEqual(['pdf', 'ocr'])
+  })
+
   it('returns null without frontmatter or name', () => {
     expect(parseSkillMarkdown('# no frontmatter', '/x')).toBeNull()
     expect(parseSkillMarkdown('---\ndescription: x\n---\nbody', '/x')).toBeNull()
   })
 })
 
-describe('SkillStore', () => {
-  it('discovers skills sorted by name', () => {
-    const root = makeSkillsDir()
+describe('SkillStore library', () => {
+  it('discovers user skills sorted by name with source tag', () => {
+    const root = makeRoot()
     writeSkill(root, 'zeta', 'last', 'z body')
     writeSkill(root, 'alpha', 'first', 'a body')
 
-    const store = new SkillStore(root, join(root, 'usage.jsonl'))
-    expect(store.list().map((s) => s.name)).toEqual(['alpha', 'zeta'])
+    const store = makeStore(root)
+    const list = store.list()
+    expect(list.map((s) => s.name)).toEqual(['alpha', 'zeta'])
+    expect(list.every((s) => s.source === 'user')).toBe(true)
   })
 
   it('loads a skill body on demand and returns null for unknown', () => {
-    const root = makeSkillsDir()
+    const root = makeRoot()
     writeSkill(root, 'demo', 'd', '# Hello\nworld')
 
-    const store = new SkillStore(root, join(root, 'usage.jsonl'))
+    const store = makeStore(root)
     expect(store.load('demo')?.body).toBe('# Hello\nworld\n')
     expect(store.load('missing')).toBeNull()
   })
 
-  it('records usage and aggregates count + lastUsed', () => {
-    const root = makeSkillsDir()
-    writeSkill(root, 'demo', 'd', 'body')
-    const usagePath = join(root, 'usage.jsonl')
-    const store = new SkillStore(root, usagePath)
-
-    store.recordUsage('demo')
-    store.recordUsage('demo')
-    store.recordUsage('other')
-
-    const stats = store.usageStats()
-    expect(stats.get('demo')?.count).toBe(2)
-    expect(stats.get('other')?.count).toBe(1)
-    expect(stats.get('demo')?.lastUsed).toBeGreaterThan(0)
-  })
-
   it('returns empty catalog when the skills dir is missing', () => {
-    const store = new SkillStore(join(tmpdir(), 'nioma-does-not-exist-xyz'), join(tmpdir(), 'u.jsonl'))
+    const root = makeRoot()
+    const store = makeStore(join(root, 'does-not-exist'))
     expect(store.list()).toEqual([])
     expect(store.usageStats().size).toBe(0)
   })
 
-  it('listInfo merges catalog with usage stats', () => {
-    const root = makeSkillsDir()
+  it('scans builtin dir read-only; builtin defaults to off and is toggleable', () => {
+    const root = makeRoot()
+    const builtinDir = join(root, 'builtin')
+    writeSkill(builtinDir, 'built-in', 'b', 'builtin body')
+    writeSkill(root, 'user-skill', 'u', 'user body')
+
+    const store = makeStore(root, { builtinDir })
+    const list = store.list()
+    expect(list.find((s) => s.name === 'built-in')?.source).toBe('builtin')
+    // 内置默认不全局启用，但可开关；实体仍只读（不可删/改分类）。
+    expect(store.listInfo().find((s) => s.name === 'built-in')?.global).toBe(false)
+    expect(() => store.remove('built-in')).toThrow(/SKILL_BUILTIN_RESERVED/)
+    store.setGlobal('built-in', true)
+    expect(store.listInfo().find((s) => s.name === 'built-in')?.global).toBe(true)
+    store.setGlobal('built-in', false)
+    expect(store.listInfo().find((s) => s.name === 'built-in')?.global).toBe(false)
+  })
+
+  it('withProjects scans legacy project dirs and tags project-legacy', () => {
+    const root = makeRoot()
+    writeSkill(root, 'global-only', 'g', 'global body')
+    const projectRoot = join(root, 'proj')
+    writeSkill(join(projectRoot, '.nioma', 'skills'), 'proj-only', 'p', 'project body')
+
+    const store = makeStore(root).withProjects([projectRoot])
+    const list = store.list()
+    expect(list.map((s) => s.name)).toEqual(['global-only', 'proj-only'])
+    expect(list.find((s) => s.name === 'proj-only')?.source).toBe('project-legacy')
+    expect(store.load('proj-only')?.body).toBe('project body\n')
+  })
+})
+
+describe('SkillStore index', () => {
+  it('backfills discovered user skills as global-enabled (legacy behavior)', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const store = makeStore(root)
+
+    const info = store.listInfo()
+    expect(info[0]?.global).toBe(true)
+    const index = JSON.parse(readFileSync(join(root, 'index.json'), 'utf8')) as {
+      entries: Array<{ name: string; global: boolean }>
+    }
+    expect(index.entries[0]?.name).toBe('demo')
+    expect(index.entries[0]?.global).toBe(true)
+  })
+
+  it('ensureIndex is idempotent and prunes vanished skills', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const store = makeStore(root)
+    store.ensureIndex()
+    const first = readFileSync(join(root, 'index.json'), 'utf8')
+    store.ensureIndex()
+    expect(readFileSync(join(root, 'index.json'), 'utf8')).toBe(first)
+
+    rmSync(join(root, 'demo'), { recursive: true, force: true })
+    store.ensureIndex()
+    const index = JSON.parse(readFileSync(join(root, 'index.json'), 'utf8')) as {
+      entries: unknown[]
+    }
+    expect(index.entries).toHaveLength(0)
+  })
+
+  it('setGlobal toggles activation; unknown skill throws', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const store = makeStore(root)
+    store.listInfo() // 触发补索引
+
+    store.setGlobal('demo', false)
+    expect(store.listInfo()[0]?.global).toBe(false)
+    store.setGlobal('demo', true)
+    expect(store.listInfo()[0]?.global).toBe(true)
+    expect(() => store.setGlobal('missing', true)).toThrow(/SKILL_NOT_FOUND/)
+  })
+
+  it('remove deletes dir + index entry; legacy skills are not library-managed', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const projectRoot = join(root, 'proj')
+    writeSkill(join(projectRoot, '.nioma', 'skills'), 'legacy', 'l', 'body')
+    const store = makeStore(root).withProjects([projectRoot])
+    store.listInfo()
+
+    store.remove('demo')
+    expect(existsSync(join(root, 'demo'))).toBe(false)
+    expect(store.list().map((s) => s.name)).toEqual(['legacy'])
+    expect(() => store.remove('legacy')).toThrow(/SKILL_NOT_FOUND/)
+  })
+
+  it('installUserSkill writes atomically and keeps installedAt on overwrite', () => {
+    const root = makeRoot()
+    const store = makeStore(root)
+    const first = store.installUserSkill('demo', '---\nname: demo\ndescription: d\n---\nbody\n', {
+      global: false,
+      category: '文档',
+    })
+    expect(first.global).toBe(false)
+    expect(first.category).toBe('文档')
+    expect(existsSync(join(root, 'demo', 'SKILL.md'))).toBe(true)
+    const readInstalledAt = (): number =>
+      (JSON.parse(readFileSync(join(root, 'index.json'), 'utf8')) as {
+        entries: Array<{ installedAt: number }>
+      }).entries[0]?.installedAt ?? 0
+    const firstInstalledAt = readInstalledAt()
+
+    const second = store.installUserSkill('demo', '---\nname: demo\ndescription: d2\n---\nnew\n')
+    expect(second.description).toBe('d2')
+    const index = JSON.parse(readFileSync(join(root, 'index.json'), 'utf8')) as {
+      entries: Array<{ name: string; installedAt: number }>
+    }
+    expect(index.entries).toHaveLength(1)
+    expect(index.entries[0]?.installedAt).toBe(firstInstalledAt)
+  })
+})
+
+describe('catalogForSession', () => {
+  it('unions global-enabled, project refs and pins; pins first and marked', () => {
+    const root = makeRoot()
+    writeSkill(root, 'global-on', 'g', 'body')
+    writeSkill(root, 'global-off', 'g', 'body')
+    writeSkill(root, 'proj-ref', 'p', 'body')
+    writeSkill(root, 'pinned', 's', 'body')
+    writeSkill(root, 'hidden', 'h', 'body')
+    const store = makeStore(root)
+    store.listInfo()
+    store.setGlobal('global-off', false)
+    store.setGlobal('hidden', false)
+
+    const catalog = store.catalogForSession({
+      skillRefs: ['proj-ref'],
+      skillPins: ['pinned'],
+    })
+    expect(catalog.map((s) => s.name)).toEqual(['pinned', 'global-on', 'proj-ref'])
+    expect(catalog[0]?.pinned).toBe(true)
+    expect(catalog.slice(1).every((s) => !s.pinned)).toBe(true)
+  })
+
+  it('pinning a non-activated skill temp-activates it for the session', () => {
+    const root = makeRoot()
+    writeSkill(root, 'solo', 's', 'body')
+    const store = makeStore(root)
+    store.listInfo()
+    store.setGlobal('solo', false)
+
+    expect(store.catalogForSession({})).toEqual([])
+    const catalog = store.catalogForSession({ skillPins: ['solo'] })
+    expect(catalog.map((s) => s.name)).toEqual(['solo'])
+    expect(catalog[0]?.pinned).toBe(true)
+  })
+
+  it('skips dangling refs and pins silently', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const store = makeStore(root)
+    const catalog = store.catalogForSession({
+      skillRefs: ['gone'],
+      skillPins: ['also-gone', 'demo'],
+    })
+    expect(catalog.map((s) => s.name)).toEqual(['demo'])
+  })
+
+  it('legacy project skills stay auto-visible during transition', () => {
+    const root = makeRoot()
+    const projectRoot = join(root, 'proj')
+    writeSkill(join(projectRoot, '.nioma', 'skills'), 'legacy', 'l', 'body')
+    const store = makeStore(root)
+
+    const catalog = store.catalogForSession({ projectRoot })
+    expect(catalog.map((s) => s.name)).toEqual(['legacy'])
+    expect(catalog[0]?.source).toBe('project-legacy')
+  })
+
+  it('user skill wins over same-name legacy skill', () => {
+    const root = makeRoot()
+    writeSkill(root, 'shared', 'user desc', 'user body')
+    const projectRoot = join(root, 'proj')
+    writeSkill(join(projectRoot, '.nioma', 'skills'), 'shared', 'legacy desc', 'legacy body')
+    const store = makeStore(root)
+
+    const catalog = store.catalogForSession({ projectRoot })
+    expect(catalog).toHaveLength(1)
+    expect(catalog[0]?.source).toBe('user')
+    expect(catalog[0]?.description).toBe('user desc')
+  })
+
+  it('builtin follows the same activation union: off by default, on via global/ref/pin', () => {
+    const root = makeRoot()
+    const builtinDir = join(root, 'builtin')
+    writeSkill(builtinDir, 'built-in', 'b', 'body')
+    const store = makeStore(root, { builtinDir })
+
+    // 默认不进会话目录。
+    expect(store.catalogForSession({})).toEqual([])
+    // 对话指定临时激活。
+    expect(store.catalogForSession({ skillPins: ['built-in'] }).map((s) => s.name)).toEqual([
+      'built-in',
+    ])
+    // 项目引用激活。
+    expect(store.catalogForSession({ skillRefs: ['built-in'] }).map((s) => s.name)).toEqual([
+      'built-in',
+    ])
+    // 全局开关激活，且选择持久化（重建 store 后仍在）。
+    store.setGlobal('built-in', true)
+    expect(makeStore(root, { builtinDir }).catalogForSession({}).map((s) => s.name)).toEqual([
+      'built-in',
+    ])
+  })
+})
+
+describe('usage stats (source + name)', () => {
+  it('records and aggregates by composite key', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const store = makeStore(root)
+
+    store.recordUsage('user', 'demo')
+    store.recordUsage('user', 'demo')
+    store.recordUsage('builtin', 'demo')
+
+    const stats = store.usageStats()
+    expect(stats.get(usageKey('user', 'demo'))?.count).toBe(2)
+    expect(stats.get(usageKey('builtin', 'demo'))?.count).toBe(1)
+    expect(stats.get(usageKey('user', 'demo'))?.lastUsed).toBeGreaterThan(0)
+  })
+
+  it('backfills legacy name-only events from the library', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const usagePath = join(root, 'usage.jsonl')
+    writeFileSync(
+      usagePath,
+      `${JSON.stringify({ name: 'demo', at: 1000 })}\n${JSON.stringify({ name: 'ghost', at: 2000 })}\n`,
+    )
+    const store = makeStore(root)
+
+    const stats = store.usageStats()
+    expect(stats.get(usageKey('user', 'demo'))?.count).toBe(1)
+    // 库里查不到的旧名字归 user。
+    expect(stats.get(usageKey('user', 'ghost'))?.count).toBe(1)
+  })
+
+  it('listInfo merges usage and staleness by composite key', () => {
+    const root = makeRoot()
     writeSkill(root, 'demo', 'd', 'body')
     writeSkill(root, 'fresh', 'f', 'body')
-    const store = new SkillStore(root, join(root, 'usage.jsonl'))
-    store.recordUsage('demo')
+    const store = makeStore(root)
+    store.recordUsage('user', 'demo')
 
     const info = store.listInfo()
     expect(info.map((s) => s.name)).toEqual(['demo', 'fresh'])
@@ -109,70 +364,210 @@ describe('SkillStore', () => {
     expect(info[1]?.usage).toBeNull()
     expect(info[1]?.stale).toBe(false)
   })
-
-  it('withProjects discovers project skills and tags origins', () => {
-    const root = makeSkillsDir()
-    writeSkill(root, 'global-only', 'g', 'global body')
-    const projectRoot = join(root, 'proj')
-    writeSkill(join(projectRoot, '.nioma', 'skills'), 'proj-only', 'p', 'project body')
-
-    const store = new SkillStore(root, join(root, 'usage.jsonl')).withProjects([projectRoot])
-    const list = store.list()
-    expect(list.map((s) => s.name)).toEqual(['global-only', 'proj-only'])
-    expect(list.find((s) => s.name === 'global-only')?.origin).toBe('global')
-    expect(list.find((s) => s.name === 'proj-only')?.origin).toBe('project')
-    expect(store.load('proj-only')?.body).toBe('project body\n')
-  })
-
-  it('project skill wins on name collision', () => {
-    const root = makeSkillsDir()
-    writeSkill(root, 'shared', 'global desc', 'global body')
-    const projectRoot = join(root, 'proj')
-    writeSkill(join(projectRoot, '.nioma', 'skills'), 'shared', 'project desc', 'project body')
-
-    const store = new SkillStore(root, join(root, 'usage.jsonl')).withProjects([projectRoot])
-    const list = store.list()
-    expect(list).toHaveLength(1)
-    expect(list[0]?.origin).toBe('project')
-    expect(list[0]?.description).toBe('project desc')
-    expect(store.load('shared')?.body).toBe('project body\n')
-  })
-
-  it('withProjects shares the usage log and tolerates missing roots', () => {
-    const root = makeSkillsDir()
-    writeSkill(root, 'demo', 'd', 'body')
-    const usagePath = join(root, 'usage.jsonl')
-    const base = new SkillStore(root, usagePath)
-    const merged = base.withProjects([join(root, 'does-not-exist')])
-
-    merged.recordUsage('demo')
-    expect(base.usageStats().get('demo')?.count).toBe(1)
-    expect(merged.list().map((s) => s.name)).toEqual(['demo'])
-  })
 })
 
 describe('summarizeSkills', () => {
-  const meta = { name: 'demo', description: 'd', location: '/x/SKILL.md' }
+  const meta: SkillMeta = {
+    name: 'demo',
+    description: 'd',
+    location: '/x/SKILL.md',
+    source: 'user',
+  }
   const now = 1_800_000_000_000
+  const isGlobal = (): boolean => true
 
   it('never-used skills are not stale', () => {
-    const [info] = summarizeSkills([meta], new Map(), now)
+    const [info] = summarizeSkills([meta], new Map(), isGlobal, now)
     expect(info?.usage).toBeNull()
     expect(info?.stale).toBe(false)
+    expect(info?.global).toBe(true)
   })
 
   it('recently used skills are not stale', () => {
-    const stats = new Map([['demo', { count: 3, lastUsed: now - 1000 }]])
-    const [info] = summarizeSkills([meta], stats, now)
+    const stats = new Map([[usageKey('user', 'demo'), { count: 3, lastUsed: now - 1000 }]])
+    const [info] = summarizeSkills([meta], stats, isGlobal, now)
     expect(info?.usage).toEqual({ count: 3, lastUsed: now - 1000 })
     expect(info?.stale).toBe(false)
   })
 
   it('marks stale only after the 30-day threshold', () => {
-    const atBoundary = new Map([['demo', { count: 1, lastUsed: now - SKILL_STALE_MS }]])
-    expect(summarizeSkills([meta], atBoundary, now)[0]?.stale).toBe(false)
+    const atBoundary = new Map([
+      [usageKey('user', 'demo'), { count: 1, lastUsed: now - SKILL_STALE_MS }],
+    ])
+    expect(summarizeSkills([meta], atBoundary, isGlobal, now)[0]?.stale).toBe(false)
 
-    const beyond = new Map([['demo', { count: 1, lastUsed: now - SKILL_STALE_MS - 1 }]])
-    expect(summarizeSkills([meta], beyond, now)[0]?.stale).toBe(true)
+    const beyond = new Map([
+      [usageKey('user', 'demo'), { count: 1, lastUsed: now - SKILL_STALE_MS - 1 }],
+    ])
+    expect(summarizeSkills([meta], beyond, isGlobal, now)[0]?.stale).toBe(true)
+  })
+})
+/* ------------------------------------------------------------------ */
+/* P2: 资源读取边界与分类编辑                                          */
+/* ------------------------------------------------------------------ */
+
+import { symlinkSync } from 'node:fs'
+import { validateResourcePath } from './skill-store'
+
+describe('validateResourcePath', () => {
+  it('accepts safe relative paths and rejects traversal', () => {
+    expect(validateResourcePath('refs/a.md')).toBe(true)
+    expect(validateResourcePath('a.txt')).toBe(true)
+    expect(validateResourcePath('../evil')).toBe(false)
+    expect(validateResourcePath('a/../../b')).toBe(false)
+    expect(validateResourcePath('/etc/passwd')).toBe(false)
+    expect(validateResourcePath('C:\\x')).toBe(false)
+    expect(validateResourcePath('a\\b')).toBe(false)
+    expect(validateResourcePath('')).toBe(false)
+    expect(validateResourcePath('./a')).toBe(false)
+  })
+})
+
+describe('skill resources', () => {
+  it('scan lists accompanying files but not the root SKILL.md', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    mkdirSync(join(root, 'demo', 'refs'), { recursive: true })
+    writeFileSync(join(root, 'demo', 'refs', 'a.md'), 'a')
+    writeFileSync(join(root, 'demo', 'data.csv'), 'x,y')
+
+    const meta = makeStore(root).list()[0]
+    expect(meta?.resources).toEqual(['data.csv', 'refs/a.md'])
+  })
+
+  it('loadResource reads text inside the skill directory', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    writeFileSync(join(root, 'demo', 'note.txt'), '你好')
+    const store = makeStore(root)
+    expect(store.loadResource('demo', 'note.txt')).toBe('你好')
+  })
+
+  it('loadResource rejects traversal, absolute paths and missing files', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const outside = join(root, 'outside.txt')
+    writeFileSync(outside, 'secret')
+    const store = makeStore(root)
+
+    expect(() => store.loadResource('demo', '../outside.txt')).toThrow(/SKILL_RESOURCE_INVALID/)
+    expect(() => store.loadResource('demo', outside)).toThrow(/SKILL_RESOURCE_INVALID/)
+    expect(() => store.loadResource('demo', 'missing.txt')).toThrow(/SKILL_RESOURCE_NOT_FOUND/)
+    expect(() => store.loadResource('ghost', 'note.txt')).toThrow(/SKILL_NOT_FOUND/)
+  })
+
+  it('loadResource rejects symlink escape, binary content and oversized files', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const outside = join(root, 'outside.txt')
+    writeFileSync(outside, 'secret')
+    symlinkSync(outside, join(root, 'demo', 'link.txt'))
+    writeFileSync(join(root, 'demo', 'bin.dat'), Buffer.from([0x41, 0x00, 0x42]))
+    writeFileSync(join(root, 'demo', 'big.txt'), 'x'.repeat(1024 * 1024 + 1))
+    const store = makeStore(root)
+
+    expect(() => store.loadResource('demo', 'link.txt')).toThrow(/SKILL_RESOURCE_INVALID/)
+    expect(() => store.loadResource('demo', 'bin.dat')).toThrow(/SKILL_RESOURCE_INVALID/)
+    expect(() => store.loadResource('demo', 'big.txt')).toThrow(/SKILL_RESOURCE_TOO_LARGE/)
+  })
+
+  it('multi-file install replaces the whole directory; md-only keeps resources', () => {
+    const root = makeRoot()
+    const store = makeStore(root)
+    store.installUserSkill('demo', '---\nname: demo\ndescription: d\n---\nbody\n', {}, [
+      { path: 'refs/a.md', data: Buffer.from('a') },
+    ])
+    expect(existsSync(join(root, 'demo', 'refs', 'a.md'))).toBe(true)
+
+    store.installUserSkill('demo', '---\nname: demo\ndescription: d2\n---\nnew\n')
+    expect(existsSync(join(root, 'demo', 'refs', 'a.md'))).toBe(true)
+
+    store.installUserSkill('demo', '---\nname: demo\ndescription: d3\n---\nzip\n', {}, [])
+    expect(existsSync(join(root, 'demo', 'refs', 'a.md'))).toBe(false)
+    expect(store.list()[0]?.resources).toBeUndefined()
+  })
+
+  it('install rejects unsafe resource paths and oversized resource data', () => {
+    const root = makeRoot()
+    const store = makeStore(root)
+    expect(() =>
+      store.installUserSkill('demo', '---\nname: demo\ndescription: d\n---\nb\n', {}, [
+        { path: '../evil', data: Buffer.from('x') },
+      ]),
+    ).toThrow(/SKILL_ZIP_UNSAFE/)
+    expect(() =>
+      store.installUserSkill('demo', '---\nname: demo\ndescription: d\n---\nb\n', {}, [
+        { path: 'big.txt', data: Buffer.alloc(1024 * 1024 + 1) },
+      ]),
+    ).toThrow(/SKILL_ZIP_TOO_LARGE/)
+  })
+})
+
+describe('setMeta', () => {
+  it('sets and clears category/tags in the index only', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const store = makeStore(root)
+    store.listInfo()
+
+    const updated = store.setMeta('demo', { category: '文档', tags: ['pdf', 'ocr'] })
+    expect(updated.category).toBe('文档')
+    expect(updated.tags).toEqual(['pdf', 'ocr'])
+    // SKILL.md 本体不被修改。
+    expect(readFileSync(join(root, 'demo', 'SKILL.md'), 'utf8')).not.toContain('category')
+
+    const cleared = store.setMeta('demo', { category: '', tags: [] })
+    expect(cleared.category).toBeUndefined()
+    expect(cleared.tags).toBeUndefined()
+  })
+
+  it('validates limits and guards builtin/legacy', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const builtinDir = join(root, 'builtin')
+    writeSkill(builtinDir, 'built-in', 'b', 'body')
+    const projectRoot = join(root, 'proj')
+    writeSkill(join(projectRoot, '.nioma', 'skills'), 'legacy', 'l', 'body')
+    const store = makeStore(root, { builtinDir }).withProjects([projectRoot])
+    store.listInfo()
+
+    expect(() => store.setMeta('demo', { category: 'x'.repeat(65) })).toThrow(/分类过长/)
+    expect(() =>
+      store.setMeta('demo', { tags: Array.from({ length: 21 }, (_, i) => `t${i}`) }),
+    ).toThrow(/标签不合法/)
+    expect(() => store.setMeta('built-in', { category: 'x' })).toThrow(/SKILL_BUILTIN_RESERVED/)
+    expect(() => store.setMeta('legacy', { category: 'x' })).toThrow(/SKILL_NOT_FOUND/)
+    expect(() => store.setMeta('ghost', { category: 'x' })).toThrow(/SKILL_NOT_FOUND/)
+  })
+})
+
+describe('detail (read-only audit view)', () => {
+  it('returns raw content with frontmatter, resource sizes and info', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body text')
+    writeFileSync(join(root, 'demo', 'note.txt'), '你好')
+    const store = makeStore(root)
+
+    const detail = store.detail('demo')
+    expect(detail.info.name).toBe('demo')
+    expect(detail.content).toContain('name: demo')
+    expect(detail.content).toContain('body text')
+    // body 为去 frontmatter 的渲染正文。
+    expect(detail.body).not.toContain('name: demo')
+    expect(detail.body).toContain('body text')
+    expect(detail.resources).toEqual([{ path: 'note.txt', size: 6 }])
+  })
+
+  it('missing skill throws; user wins over same-name legacy', () => {
+    const root = makeRoot()
+    writeSkill(root, 'shared', 'user desc', 'user body')
+    const projectRoot = join(root, 'proj')
+    writeSkill(join(projectRoot, '.nioma', 'skills'), 'shared', 'legacy desc', 'legacy body')
+    const store = makeStore(root).withProjects([projectRoot])
+
+    expect(() => store.detail('ghost')).toThrow(/SKILL_NOT_FOUND/)
+    const detail = store.detail('shared')
+    expect(detail.info.source).toBe('user')
+    expect(detail.content).toContain('user body')
   })
 })

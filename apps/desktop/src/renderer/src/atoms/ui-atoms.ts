@@ -16,7 +16,7 @@ export const themeModeAtom = atom<ThemeMode>('dark')
 export const uiScaleAtom = atom<number>(preloadedPrefs()?.scale ?? DEFAULT_UI_SCALE)
 
 /** Right side panel: active tab (agent mode only). */
-export type SidePanelTab = 'files' | 'changes' | 'memory' | 'todos'
+export type SidePanelTab = 'files' | 'changes' | 'memory' | 'todos' | 'skills' | 'shell'
 
 export const sidePanelTabAtom = atomWithStorage<SidePanelTab>('nioma.sidePanelTab', 'files')
 

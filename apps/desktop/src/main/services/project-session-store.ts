@@ -16,6 +16,8 @@ export interface ProjectRecord {
   lastSessionId?: string
   /** Relative paths injected as reference context on every agent turn. */
   contextFiles?: string[]
+  /** 引用的库技能名（激活层，不复制实体）；悬空名运行时跳过、UI 标缺失。 */
+  skillRefs?: string[]
   /** 手动归档标记；缺省等同未归档（项目不走自动归档规则）。 */
   archived?: boolean
 }
@@ -36,6 +38,8 @@ export interface SessionRecord {
   starred?: boolean
   /** How this session uses MCP; absent on records written before MCP existed. */
   mcp?: McpSessionChoice
+  /** 对话显式指定的库技能名（强信号，非白名单）；仅 Agent 会话。 */
+  skillPins?: string[]
   /** 分叉来源：父会话 id；缺省表示顶层会话。 */
   parentSessionId?: string
   /** root = 普通新建；fork = 从某会话某一轮复制而来。 */
@@ -128,6 +132,8 @@ export class ProjectSessionStore {
     id?: string
     /** MCP usage chosen in the composer before the first message. */
     mcp?: McpSessionChoice
+    /** 首轮前指定的技能；chat 会话不存。 */
+    skillPins?: string[]
     /** 分叉出来的会话指向它的来源；普通新建不传。 */
     parentSessionId?: string
     origin?: SessionOrigin
@@ -151,6 +157,9 @@ export class ProjectSessionStore {
       updatedAt: now,
       // Chat sessions have no tools at all, so MCP starts off there.
       mcp: input.mcp ?? defaultMcpChoice(mode),
+      ...(mode === 'agent' && input.skillPins?.length
+        ? { skillPins: sanitizeNameList(input.skillPins) }
+        : {}),
       ...(input.origin ? { origin: input.origin } : {}),
       ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
       ...(input.forkedFromTurnId ? { forkedFromTurnId: input.forkedFromTurnId } : {}),
@@ -206,7 +215,7 @@ export class ProjectSessionStore {
 
   updateSession(
     id: string,
-    patch: Partial<Pick<SessionRecord, 'title' | 'status' | 'channelId' | 'modelId' | 'mcp'>>,
+    patch: Partial<Pick<SessionRecord, 'title' | 'status' | 'channelId' | 'modelId' | 'mcp' | 'skillPins'>>,
   ): SessionRecord {
     const session = this.getSession(id)
     if (!session) throw new Error('会话不存在')
@@ -268,6 +277,21 @@ export class ProjectSessionStore {
     return record
   }
 
+  /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
+  setSkillRefs(projectId: string, names: string[]): ProjectRecord {
+    const project = this.getProject(projectId)
+    if (!project) throw new Error('项目不存在')
+
+    const next = [...new Set(names.map((name) => name.trim()).filter(Boolean))].sort()
+    const record: ProjectRecord = { ...project, skillRefs: next, updatedAt: Date.now() }
+    this.data = {
+      ...this.data,
+      projects: this.data.projects.map((item) => (item.id === projectId ? record : item)),
+    }
+    this.flush()
+    return record
+  }
+
   load(): StoreShape {
     if (!existsSync(this.storePath)) return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
 
@@ -283,7 +307,13 @@ export class ProjectSessionStore {
         // Files written before the latch existed upgrade to "not migrated";
         // the boot IPC latches it as soon as the store holds sessions.
         legacyMigrated: record.legacyMigrated === true,
-        projects: Array.isArray(record.projects) ? record.projects : [],
+        projects: Array.isArray(record.projects)
+          ? record.projects.map((project) => ({
+              ...project,
+              // 增量字段：旧记录没有引用列表；脏值（非字符串数组）一律当没写过。
+              skillRefs: sanitizeNameList((project as ProjectRecord).skillRefs),
+            }))
+          : [],
         // Sessions written before mode switching existed default to agent.
         sessions: (Array.isArray(record.sessions) ? record.sessions : []).map((session) => {
           const mode: SessionMode = session.mode === 'chat' ? 'chat' : 'agent'
@@ -320,6 +350,8 @@ export class ProjectSessionStore {
               session.mcp === undefined
                 ? defaultMcpChoice(mode)
                 : normalizeMcpSessionChoice(session.mcp),
+            // 对话指定技能是增量字段；脏值清洗同项目引用。
+            skillPins: sanitizeNameList(session.skillPins),
           }
         }),
       }
@@ -336,6 +368,13 @@ export class ProjectSessionStore {
 /** MCP default for a session that never chose one. */
 export function defaultMcpChoice(mode: SessionMode): McpSessionChoice {
   return mode === 'chat' ? { mode: 'off' } : { mode: 'auto' }
+}
+
+/** 技能引用/指定列表的读取清洗：只留非空字符串，去重；非法输入当没写过。 */
+function sanitizeNameList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const names = [...new Set(value.filter((item): item is string => typeof item === 'string' && item.trim() !== ''))]
+  return names.length > 0 ? names : undefined
 }
 
 export function projectGrants(project: ProjectRecord): WorkspaceGrant[] {

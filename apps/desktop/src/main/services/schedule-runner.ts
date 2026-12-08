@@ -68,7 +68,11 @@ export async function startScheduledRun(
       .filter((item) => !item.projectId || item.projectId === project.id),
     todos: deps.todoStore?.list(project.id) ?? [],
     tasks: deps.taskStore ? deps.taskStore.list(session.id) : [],
-    skills: deps.skillStore.withProjects([project.root]).list(),
+    skills: deps.skillStore.catalogForSession({
+      projectRoot: project.root,
+      skillRefs: project.skillRefs,
+      skillPins: session.skillPins,
+    }),
   }
 
   const { runId } = await deps.runtime.startRun({

@@ -18,6 +18,8 @@ import {
   SCHEDULE_PUSH,
   SESSION_IPC,
   SESSION_PUSH,
+  SHELL_IPC,
+  SHELL_PUSH,
   SKILL_IPC,
   UI_IPC,
 } from '@nioma/protocol'
@@ -49,6 +51,8 @@ import type {
   SessionTaskItem,
   SessionTaskProgress,
   SessionTaskStatus,
+  ShellOutputPush,
+  ShellTranscript,
   RuntimeEvent,
   SessionCreateInput,
   SessionExportResult,
@@ -61,7 +65,11 @@ import type {
   SessionGrant,
   ShortcutId,
   ShortcutState,
+  SkillDetail,
+  SkillImportInstallInput,
+  SkillImportPreview,
   SkillInfo,
+  SkillMetaInput,
   TodoItem,
   TurnRecord,
   TurnThinking,
@@ -109,6 +117,8 @@ const api = {
     compact: (sessionId: string): Promise<{ accepted: boolean }> =>
       ipcRenderer.invoke(AGENT_IPC.COMPACT, sessionId),
     poll: (): Promise<RuntimeEvent[]> => ipcRenderer.invoke(AGENT_IPC.POLL),
+    /** 刷新后恢复进行中轮次：快照经轮询队列以 run.snapshot 事件到达。 */
+    recover: (sessionId: string): Promise<void> => ipcRenderer.invoke(AGENT_IPC.RECOVER, sessionId),
     pending: (): Promise<InteractionRequest[]> => ipcRenderer.invoke(AGENT_IPC.PENDING),
     /** 本会话仍然有效的“本会话”授权，供撤回列表读取。 */
     grants: (sessionId: string): Promise<SessionGrant[]> =>
@@ -209,6 +219,8 @@ const api = {
       ipcRenderer.invoke(ATTACHMENT_IPC.REMOVE, sessionId, attachmentId),
     generatedTree: (sessionId: string): Promise<FileNode[]> =>
       ipcRenderer.invoke(ATTACHMENT_IPC.GENERATED_TREE, sessionId),
+    generatedRoot: (sessionId: string): Promise<string> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.GENERATED_ROOT, sessionId),
     readGenerated: (sessionId: string, path: string): Promise<FilePreview> =>
       ipcRenderer.invoke(ATTACHMENT_IPC.GENERATED_READ, sessionId, path),
     removeGenerated: (sessionId: string, path: string): Promise<void> =>
@@ -282,6 +294,9 @@ const api = {
     /** 绑定会话的 MCP 用法（关闭 / 自动 / 指定服务器），下一轮生效。 */
     setMcp: (sessionId: string, choice: McpSessionChoice): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.SET_MCP, sessionId, choice),
+    /** 对话显式指定的技能（强信号，非白名单）；仅 Agent 会话，下一轮生效。 */
+    setSkillPins: (sessionId: string, names: string[]): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.SET_SKILL_PINS, sessionId, names),
     /** 手动归档 / 取消归档会话；不改变最后一次活动时间。 */
     setArchived: (sessionId: string, archived: boolean): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.SET_ARCHIVED, sessionId, archived),
@@ -340,6 +355,9 @@ const api = {
     remove: (id: string): Promise<void> => ipcRenderer.invoke(PROJECT_IPC.REMOVE, id),
     setContextFiles: (id: string, files: string[]): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.SET_CONTEXT_FILES, id, files),
+    /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
+    setSkillRefs: (id: string, names: string[]): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.SET_SKILL_REFS, id, names),
     setArchived: (id: string, archived: boolean): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.SET_ARCHIVED, id, archived),
   },
@@ -371,6 +389,25 @@ const api = {
   },
   skills: {
     list: (): Promise<SkillInfo[]> => ipcRenderer.invoke(SKILL_IPC.LIST),
+    /** 读文件 + 校验 + 冲突检查，返回预览；不落盘。 */
+    importParse: (path: string): Promise<SkillImportPreview> =>
+      ipcRenderer.invoke(SKILL_IPC.IMPORT_PARSE, path),
+    /** 确认后安装：宿主重新读取校验 → 落盘建索引 → 可选全局启用与项目引用。 */
+    importInstall: (input: SkillImportInstallInput): Promise<SkillInfo> =>
+      ipcRenderer.invoke(SKILL_IPC.IMPORT_INSTALL, input),
+    /** 只读详情：全文原文 + 元信息 + 资源清单（安装后审计）。 */
+    detail: (name: string): Promise<SkillDetail> => ipcRenderer.invoke(SKILL_IPC.DETAIL, name),
+    /** 只读资源内容：宿主在技能目录内读取（containment + 仅文本 + 限大小）。 */
+    readResource: (name: string, resource: string): Promise<string> =>
+      ipcRenderer.invoke(SKILL_IPC.READ_RESOURCE, name, resource),
+    /** 全局启用开关（用户与内置技能均可开关；内置默认不启用）。 */
+    setGlobal: (name: string, global: boolean): Promise<void> =>
+      ipcRenderer.invoke(SKILL_IPC.SET_GLOBAL, name, global),
+    /** 删除用户技能；清理索引与项目/会话引用。二次确认在渲染层。 */
+    remove: (name: string): Promise<void> => ipcRenderer.invoke(SKILL_IPC.REMOVE, name),
+    /** 编辑用户技能的分类/标签（只改库索引）。 */
+    setMeta: (name: string, meta: SkillMetaInput): Promise<SkillInfo> =>
+      ipcRenderer.invoke(SKILL_IPC.SET_META, name, meta),
   },
   mcp: {
     list: (): Promise<McpServersSnapshot> => ipcRenderer.invoke(MCP_IPC.LIST),
@@ -419,6 +456,19 @@ const api = {
       ipcRenderer.invoke(IPC.TASK_NOTIFICATION, status),
     test: (): Promise<{ ok: boolean; message: string }> =>
       ipcRenderer.invoke(IPC.TASK_NOTIFICATION, 'done', true),
+  },
+  shell: {
+    /** 某会话 shell 已累计的输出（打开面板时补历史）。 */
+    transcript: (sessionId: string): Promise<ShellTranscript> =>
+      ipcRenderer.invoke(SHELL_IPC.TRANSCRIPT, sessionId),
+    /** main → renderer：shell 产生了新的输出片段；返回取消订阅。 */
+    onOutput: (listener: (push: ShellOutputPush) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, push: ShellOutputPush): void => listener(push)
+      ipcRenderer.on(SHELL_PUSH.OUTPUT, handler)
+      return () => {
+        ipcRenderer.off(SHELL_PUSH.OUTPUT, handler)
+      }
+    },
   },
   clipboard: {
     write: (text: string): Promise<void> => ipcRenderer.invoke(CLIPBOARD_IPC.WRITE, text),

@@ -103,6 +103,15 @@ export interface BashGovernance {
   /** Ask the host/renderer for approval; resolves with the user's decision. */
   approve: (input: BashApprovalInput) => Promise<ApprovalAnswer>
   audit?: (entry: AuditEntry) => void
+  /**
+   * 展示用：命令即将执行（面板据此打一行命令头）。
+   *
+   * 与 `audit` 不同，它在 allow 的命令上也会调用 —— 面板要看到的是“跑了什么”，
+   * 而不是“哪些被拦了”。
+   */
+  onCommandStart?: (command: string) => void
+  /** 展示用：输出片段。与模型拿到的 onData 同源，不另做一份采集。 */
+  onCommandOutput?: (chunk: string) => void
 }
 
 function auditDecision(
@@ -178,6 +187,19 @@ export function createGrantedBashTool(
       exec: async (command, cwd, options) => {
         const workdir = cwd || root
         assertInsideGrant(workdir, grants)
+
+        // 展示用旁挂：命令头在这里打，输出挂在同一条 onData 上，所以人看到的
+        // 和模型拿到的是同一份数据，不会各自漂移。没有监听者时零开销。
+        governance?.onCommandStart?.(command)
+        const displayOptions = governance?.onCommandOutput
+          ? {
+              ...options,
+              onData: (data: Buffer): void => {
+                options.onData(data)
+                governance.onCommandOutput?.(data.toString())
+              },
+            }
+          : options
 
         const assessment = assessCommand(command, {
           cwd: workdir,
@@ -273,7 +295,7 @@ export function createGrantedBashTool(
                 redactSecrets(assessment.normalized),
               )}\n${inner}`
             : inner
-          return local.exec(registered, workdir, options)
+          return local.exec(registered, workdir, displayOptions)
         }
 
         if (!sandboxed) return run(baseWriteRoots, baseWriteLiterals)

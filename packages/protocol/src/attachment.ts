@@ -39,6 +39,8 @@ export const ATTACHMENT_IPC = {
   REMOVE: 'attachments:remove',
   GENERATED_TREE: 'attachments:generatedTree',
   GENERATED_READ: 'attachments:generatedRead',
+  /** 会话生成目录的绝对根路径；渲染层用它把改动的绝对路径归类成生成文件预览。 */
+  GENERATED_ROOT: 'attachments:generatedRoot',
   REMOVE_GENERATED: 'attachments:removeGenerated',
   /** 把项目里的一个文件拷进会话附件（「添加到对话」）。 */
   IMPORT_PROJECT_FILE: 'attachments:importProjectFile',

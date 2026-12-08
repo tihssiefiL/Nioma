@@ -13,6 +13,11 @@ files:
   - "!**/*.d.ts"
   - "!**/node_modules/**/{test,tests,__tests__,docs,examples}/**"
 
+# 内置技能（只读）随包分发到 resources/skills；首批内容 P2 定，机制先就位。
+extraResources:
+  - from: resources/skills
+    to: skills
+
 npmRebuild: false
 
 mac:

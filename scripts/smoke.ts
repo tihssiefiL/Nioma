@@ -547,6 +547,19 @@ try {
   }
   console.log('mcp: ok')
 
+  // 生成目录根：渲染层用它把改动的绝对路径归类成生成文件预览，
+  // 必须指向该会话自己的 generated 目录（配置目录可被 NIOMA_HOME 覆盖）。
+  const rootSession = mcpSessions[0]
+  if (rootSession) {
+    const generatedRoot = (await page.evaluate(
+      `window.nioma.attachments.generatedRoot(${JSON.stringify(rootSession.id)})`,
+    )) as string
+    if (!generatedRoot.endsWith(join('sessions', rootSession.id, 'generated'))) {
+      throw new Error(`generatedRoot should point at the session generated dir: ${generatedRoot}`)
+    }
+    console.log('attachments.generatedRoot: ok')
+  }
+
   console.log(
     JSON.stringify({
       title,
@@ -709,6 +722,25 @@ try {
     throw new Error(`rewind of an unknown turn must be refused, got: ${rewindFailure}`)
   }
   console.log('rewind: ok')
+
+  // --- 刷新恢复通道：空闲会话无 run 可恢复，必须安静返回；非法 id 拒绝 ----
+  await page.evaluate(
+    `window.nioma.agent.recover(${JSON.stringify(emptyForkSession.id)})`,
+  )
+  const recoverFailure = (await page.evaluate(
+    `(async () => {
+       try {
+         await window.nioma.agent.recover('')
+         return 'unexpected-success'
+       } catch (error) {
+         return String(error && error.message ? error.message : error)
+       }
+     })()`,
+  )) as string
+  if (!recoverFailure.includes('会话 ID 无效')) {
+    throw new Error(`recover with an empty id must be refused, got: ${recoverFailure}`)
+  }
+  console.log('recover: ok')
 
   // --- 会话星标：纯标记，不改变位置 --------------------------------------
   // 列表顺序只有一种（最近活动在前）；星标只是第二行的一个记号，不动顺序也不动归档。

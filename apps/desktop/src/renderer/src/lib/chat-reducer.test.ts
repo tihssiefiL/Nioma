@@ -220,6 +220,83 @@ describe('chat-reducer live events', () => {
   })
 })
 
+describe('chat-reducer reload recovery (run.snapshot)', () => {
+  function snapshot(
+    runId: string,
+    extra: Partial<Extract<RuntimeEvent, { type: 'run.snapshot' }>> = {},
+  ): RuntimeEvent {
+    return {
+      kind: 'event',
+      type: 'run.snapshot',
+      runId,
+      sessionId: 'sess-a',
+      input: '帮我修复这个 bug',
+      attachments: [],
+      startedAt: 1_000,
+      text: '已定位到问题，',
+      steps: [toolStep('s1', 'ok')],
+      ...extra,
+    }
+  }
+
+  it('rebuilds the live turn from a snapshot after a renderer reload', () => {
+    const state = applyEvent(createSessionChat(), snapshot('run-1', { thinking: '先看日志' }))
+    expect(state.messages.map((m) => `${m.role}:${m.turnId}`)).toEqual(['user:run-1', 'assistant:run-1'])
+    expect(state.messages[0]).toMatchObject({ role: 'user', text: '帮我修复这个 bug' })
+    expect(state.messages[1]).toMatchObject({
+      role: 'assistant',
+      text: '已定位到问题，',
+      status: 'streaming',
+      thinking: '先看日志',
+      startedAt: 1_000,
+    })
+    expect(state.status).toBe('streaming')
+    expect(state.toolSteps.map((step) => step.id)).toEqual(['s1'])
+    expect(state.startedAt).toBe(1_000)
+  })
+
+  it('is idempotent: applying the same snapshot twice never duplicates the turn', () => {
+    let state = applyEvent(createSessionChat(), snapshot('run-1'))
+    state = applyEvent(state, snapshot('run-1'))
+    expect(state.messages).toHaveLength(2)
+    expect(lastText(state)).toBe('已定位到问题，')
+  })
+
+  it('replaces post-reload partial deltas instead of duplicating text', () => {
+    // 刷新后先到的增量只能拼出尾巴；快照是累计视图，必须整轮替换。
+    let state = applyEvent(createSessionChat(), delta('run-1', '问题，'))
+    state = applyEvent(state, snapshot('run-1'))
+    expect(state.messages).toHaveLength(2)
+    expect(lastText(state)).toBe('已定位到问题，')
+  })
+
+  it('lets later deltas append and run.finished settle the recovered turn', () => {
+    let state = applyEvent(createSessionChat(), snapshot('run-1'))
+    state = applyEvent(state, delta('run-1', '正在修复。'))
+    expect(lastText(state)).toBe('已定位到问题，正在修复。')
+    state = applyEvent(state, finished('run-1', { text: '已定位到问题，正在修复。完成。' }))
+    expect(state.status).toBe('done')
+    expect(state.messages.map((m) => m.role)).toEqual(['user', 'assistant'])
+    expect(lastText(state)).toBe('已定位到问题，正在修复。完成。')
+  })
+
+  it('applyHistory keeps the recovered turn as live-only alongside persisted turns', () => {
+    // 日志对运行中的轮次只有 turn/start，历史接口跳过它；快照重建的轮次
+    // 必须作为 live-only 保留，而不是被历史合并丢弃。
+    let state = applyEvent(createSessionChat(), snapshot('run-2'))
+    state = applyHistory(state, [turn('t-1')])
+    expect(state.loaded).toBe(true)
+    expect(state.messages.map((m) => m.turnId)).toEqual(['t-1', 't-1', 'run-2', 'run-2'])
+    expect(state.status).toBe('streaming')
+    expect(state.toolSteps.map((step) => step.id)).toEqual(['s1'])
+  })
+
+  it('carries the compaction lock so the composer stays locked after recovery', () => {
+    const state = applyEvent(createSessionChat(), snapshot('run-1', { compacting: true }))
+    expect(state.compacting).toBe(true)
+  })
+})
+
 describe('chat-reducer history merge', () => {
   it('restores persisted turns into an empty cache', () => {
     const state = applyHistory(createSessionChat(), [turn('t-1'), turn('t-2')])

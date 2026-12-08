@@ -58,6 +58,8 @@ import { ChangesTab } from './ChangesTab'
 import { TodoTab } from './TodoTab'
 import { MemoryTab } from './MemoryTab'
 import { FilesTab } from './FilesTab'
+import { ProjectSkills } from './ProjectSkills'
+import { ShellPanel } from './ShellPanel'
 import { ConversationFiles } from './ConversationFiles'
 import { FileIcon } from './FileIcon'
 import { Checkbox, Input, Menu, Modal, Select, Textarea, confirm, notify } from '../ui'
@@ -85,10 +87,26 @@ const TABS: Array<{ id: SidePanelTab; label: string }> = [
   { id: 'todos', label: '待办' },
 ]
 
+/**
+ * 只在 Agent 模式出现的 Tab。
+ *
+ * 技能：Chat 不注入技能目录，项目技能配置只对 Agent 会话有意义。
+ * Shell：只读观察窗，不接受输入、不换行重整画面，
+ * 叫成终端会让人以为能跑 vim。
+ */
+const AGENT_TABS: Array<{ id: SidePanelTab; label: string }> = [
+  { id: 'skills', label: '技能' },
+  { id: 'shell', label: 'Shell' },
+]
+
 export function SidePanel(): React.JSX.Element | null {
   const mode = useAtomValue(modeAtom)
   const [collapsed, setCollapsed] = useAtom(sidePanelCollapsedAtom)
   const [tab, setTab] = useAtom(sidePanelTabAtom)
+  // Chat 会话没有 shell 与技能 Tab；切回 Chat 时不要停在空 Tab 上。
+  const activeTab: SidePanelTab =
+    mode === 'chat' && (tab === 'shell' || tab === 'skills') ? 'files' : tab
+  const tabs = mode === 'agent' ? [...TABS, ...AGENT_TABS] : TABS
   const [width, setWidth] = useAtom(sidePanelWidthAtom)
   const reveal = useAtomValue(fileRevealAtom)
 
@@ -142,6 +160,7 @@ export function SidePanel(): React.JSX.Element | null {
   // 项目或会话被删除后，它那些标签不会再有作用域显示出来，随列表清理掉。
   const projects = useAtomValue(projectsAtom)
   const sessions = useAtomValue(sessionsAtom)
+  const activeProject = projects.find((item) => item.id === projectId) ?? null
   useEffect(() => {
     const projectIds = new Set(projects.map((item) => item.id))
     const sessionIds = new Set(sessions.map((item) => item.id))
@@ -207,13 +226,13 @@ export function SidePanel(): React.JSX.Element | null {
             窄宽度或标签多时整行可以滚过去，而不是只剩一小条能滚。 */}
         <div className="side-tabbar" ref={tabStripRef}>
           <div className="side-tabs" role="tablist" aria-label="侧栏面板">
-            {TABS.map((entry) => (
+            {tabs.map((entry) => (
               <button
                 key={entry.id}
                 type="button"
                 role="tab"
-                aria-selected={!activePreview && tab === entry.id}
-                className={`side-tab${!activePreview && tab === entry.id ? ' active' : ''}`}
+                aria-selected={!activePreview && activeTab === entry.id}
+                className={`side-tab${!activePreview && activeTab === entry.id ? ' active' : ''}`}
                 onClick={() => {
                   setTab(entry.id)
                   // 切回固定 Tab 时正文让给目录/改动/记忆/待办，预览标签仍留在顶栏。
@@ -259,7 +278,7 @@ export function SidePanel(): React.JSX.Element | null {
             刷新订阅继续生效，从而能收掉被删除或被撤销的预览标签。 */}
         <div
           className="side-pane files-pane"
-          hidden={activePreview !== null || tab !== 'files'}
+          hidden={activePreview !== null || activeTab !== 'files'}
         >
           <div className="side-files">
             {mode === 'agent' ? <FilesTab /> : null}
@@ -267,19 +286,33 @@ export function SidePanel(): React.JSX.Element | null {
           </div>
         </div>
 
-        {!activePreview && tab === 'changes' ? (
+        {!activePreview && activeTab === 'changes' ? (
           <div className="side-pane">
             <ChangesTab />
           </div>
         ) : null}
-        {!activePreview && tab === 'memory' ? (
+        {!activePreview && activeTab === 'memory' ? (
           <div className="side-pane">
             <MemoryTab />
           </div>
         ) : null}
-        {!activePreview && tab === 'todos' ? (
+        {!activePreview && activeTab === 'todos' ? (
           <div className="side-pane">
             <TodoTab />
+          </div>
+        ) : null}
+        {!activePreview && activeTab === 'skills' ? (
+          <div className="side-pane">
+            {activeProject ? (
+              <ProjectSkills project={activeProject} />
+            ) : (
+              <p className="muted skills-empty">未选择项目</p>
+            )}
+          </div>
+        ) : null}
+        {!activePreview && activeTab === 'shell' ? (
+          <div className="side-pane">
+            <ShellPanel />
           </div>
         ) : null}
       </div>

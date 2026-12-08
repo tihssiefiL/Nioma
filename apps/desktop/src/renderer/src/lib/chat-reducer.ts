@@ -202,6 +202,40 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     return { ...state, toolSteps }
   }
 
+  // 刷新后的恢复快照：重建而不是追加。快照是累计视图，它之前的增量已被
+  // 覆盖（刷新前已消费的部分 + 刷新后先到的一部分），之后的增量照常追加。
+  // 按 turnId 整轮替换保证幂等：重复应用（如 StrictMode 双次恢复）不产生重复消息。
+  if (event.type === 'run.snapshot') {
+    const messages = state.messages.filter((message) => message.turnId !== event.runId)
+    messages.push(
+      {
+        id: `u-${event.runId}`,
+        role: 'user',
+        text: event.input,
+        turnId: event.runId,
+        ...(event.attachments.length > 0 ? { attachments: event.attachments } : {}),
+      },
+      {
+        id: `a-${event.runId}`,
+        role: 'assistant',
+        text: event.text,
+        status: 'streaming',
+        turnId: event.runId,
+        startedAt: event.startedAt,
+        ...(event.thinking ? { thinking: event.thinking } : {}),
+      },
+    )
+    return {
+      ...state,
+      messages,
+      status: 'streaming',
+      error: '',
+      toolSteps: event.steps,
+      startedAt: event.startedAt,
+      ...(event.compacting ? { compacting: true } : {}),
+    }
+  }
+
   if (event.type === 'run.delta') {
     const messages = [...state.messages]
     const last = messages[messages.length - 1]
@@ -251,6 +285,10 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     }
     return { ...state, messages }
   }
+
+  // shell 输出只走独立的推送通道，不进会话状态机；主进程已经把它从轮询队列里
+  // 摘掉，这里显式返回，避免它被当成 run.finished 去结算一轮对话。
+  if (event.type === 'shell.output') return state
 
   // run.finished
   const status: ChatStatus = event.status === 'running' ? 'failed' : event.status

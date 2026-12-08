@@ -10,6 +10,8 @@ export interface TooltipProps {
   placement?: 'top' | 'bottom'
   /** Hover delay in ms so sweeping the mouse across rows stays quiet. */
   delay?: number
+  /** Suppress the bubble entirely, e.g. while the trigger's own popover is open. */
+  disabled?: boolean
 }
 
 interface BubblePosition {
@@ -33,9 +35,14 @@ export function Tooltip({
   children,
   placement = 'top',
   delay = 120,
+  disabled = false,
 }: TooltipProps): React.JSX.Element {
   const anchorRef = useRef<HTMLSpanElement>(null)
   const timerRef = useRef<number | null>(null)
+  // A mouse click focuses the button right after pointerdown dismissed the
+  // bubble. Without this flag the focus handler would re-show it 120ms later,
+  // on top of whatever popover the click just opened.
+  const pointerFocusRef = useRef(false)
   const [open, setOpen] = useState(false)
   // The bubble rides in a portal whose host element is created in an effect, so
   // the node arrives one commit later than `open`. Holding it in state lets the
@@ -51,6 +58,7 @@ export function Tooltip({
   }
 
   function show(): void {
+    if (disabled) return
     clearTimer()
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null
@@ -65,6 +73,16 @@ export function Tooltip({
   }
 
   useEffect(() => clearTimer, [])
+
+  // Turning disabled on (the trigger's popover opened) drops a pending or
+  // already-visible bubble so it cannot cover the popover's own text.
+  useEffect(() => {
+    if (!disabled) return
+    clearTimer()
+    setOpen(false)
+    setPosition(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [disabled])
 
   // Measure after paint: the bubble has to exist in the DOM to know its size.
   useEffect(() => {
@@ -103,10 +121,23 @@ export function Tooltip({
         ref={anchorRef}
         className="ui-tooltip-anchor"
         onMouseEnter={show}
-        onMouseLeave={hide}
-        onFocusCapture={show}
-        onBlurCapture={hide}
-        onPointerDown={hide}
+        onMouseLeave={() => {
+          pointerFocusRef.current = false
+          hide()
+        }}
+        onFocusCapture={() => {
+          // Pointer-driven focus stays quiet; keyboard focus still shows.
+          if (pointerFocusRef.current) return
+          show()
+        }}
+        onBlurCapture={() => {
+          pointerFocusRef.current = false
+          hide()
+        }}
+        onPointerDown={() => {
+          hide()
+          pointerFocusRef.current = true
+        }}
       >
         {children}
       </span>

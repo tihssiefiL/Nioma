@@ -9,11 +9,15 @@ import {
   formatAccelerator,
   MEMORY_PUSH,
   SESSION_PUSH,
+  SHELL_IPC,
+  SHELL_PUSH,
   UI_IPC,
   UI_SCALE_STEP,
+  appendShellTranscript,
+  emptyShellTranscript,
   resolveShortcuts,
 } from '@nioma/protocol'
-import type { HostRequest, MemoryItem, RuntimeEvent, ShortcutState } from '@nioma/protocol'
+import type { HostRequest, MemoryItem, RuntimeEvent, ShellTranscript, ShortcutState } from '@nioma/protocol'
 import { installAppMenu } from './app-menu'
 import { registerAgentIpc } from './ipc/agent'
 import { registerAttachmentIpc } from './ipc/attachments'
@@ -51,6 +55,7 @@ import { webSearch } from './services/web-search'
 import { cleanSpillDirs, SPILL_MAX_AGE_MS } from './services/tool-governance'
 import { cleanProcessRegistries } from './services/process-registry'
 import { InteractionBroker } from './services/interaction-broker'
+import { RunSnapshotStore } from './services/run-snapshot'
 import { AttachmentService } from './services/attachment-service'
 import { ReferenceService } from './services/reference-service'
 import { registerMediaProtocol, registerMediaScheme, type MediaResolver } from './media-protocol'
@@ -256,7 +261,12 @@ app.whenReady().then(() => {
   const scheduleStore = new ScheduleStore()
   const fileService = new FileService()
   const memoryStore = new MemoryStore()
-  const skillStore = new SkillStore()
+  // 内置技能随应用分发：打包后在 resources/skills，开发时在仓库 resources/skills。
+  // 目录只读；首批内置内容 P2 定，机制先就位。
+  const builtinSkillsDir = app.isPackaged
+    ? join(process.resourcesPath, 'skills')
+    : join(app.getAppPath(), 'resources', 'skills')
+  const skillStore = new SkillStore({ builtinDir: builtinSkillsDir })
   const todoStore = new ProjectTodoStore()
   // 会话任务进度：跟会话目录走，删会话就一起没了；与项目待办刻意分开。
   const taskStore = new SessionTaskStore()
@@ -499,6 +509,23 @@ app.whenReady().then(() => {
   })
   registerChannelIpc(channelService)
   const agentEvents: RuntimeEvent[] = []
+  /** 统一的入队口：运行时事件、宿主交互事件与恢复快照共用同一条有序队列。 */
+  const queueEvent = (event: RuntimeEvent): void => {
+    agentEvents.push(event)
+    if (agentEvents.length > 1000) agentEvents.shift()
+  }
+  // 进行中轮次的累计快照：渲染层刷新后靠它重建 live 轮次（agent:recover）。
+  const runSnapshots = new RunSnapshotStore()
+  /**
+   * 每会话的 shell 输出快照，只给面板看。
+   *
+   * 刻意不进 `agentEvents`：那份队列由渲染层 150ms 轮询拖走，把逐行输出塞进去
+   * 会让轮询变成拉日志。这里直接推送 + 另存一份有界快照，打开面板时能补历史。
+   */
+  const shellTranscripts = new Map<string, ShellTranscript>()
+  ipcMain.handle(SHELL_IPC.TRANSCRIPT, (_event, sessionId: string): ShellTranscript => {
+    return shellTranscripts.get(sessionId) ?? emptyShellTranscript(sessionId)
+  })
   const runSessions = new Map<string, string>()
   /** 会话是否有 run 在跑：渲染层改步骤时需要这道主进程校验，不只靠前端禁用。 */
   const sessionRunning = (sessionId: string): boolean => {
@@ -506,10 +533,7 @@ app.whenReady().then(() => {
     return false
   }
   const interactions = new InteractionBroker({
-    emit: (event) => {
-      agentEvents.push(event)
-      if (agentEvents.length > 1000) agentEvents.shift()
-    },
+    emit: queueEvent,
     // 交互裁决同时进会话日志：导出/分叉/回退都能带走"这轮为什么被拒"，
     // 而按天分文件的审计日志做不到这一点。fail-safe 由 SessionLog 自己兜。
     onSettled: (record) => {
@@ -556,8 +580,21 @@ app.whenReady().then(() => {
     }
   })
   runtime.onEvent((event) => {
-    agentEvents.push(event)
-    if (agentEvents.length > 1000) agentEvents.shift()
+    // shell 输出只用于展示：不进轮询队列，直接推给渲染层并累积成只读快照。
+    if (event.type === 'shell.output') {
+      shellTranscripts.set(
+        event.sessionId,
+        appendShellTranscript(
+          shellTranscripts.get(event.sessionId) ?? emptyShellTranscript(event.sessionId),
+          event.chunk,
+        ),
+      )
+      pushToRenderers(SHELL_PUSH.OUTPUT, { sessionId: event.sessionId, chunk: event.chunk })
+      return
+    }
+
+    runSnapshots.observe(event)
+    queueEvent(event)
 
     if (event.type === 'run.started') {
       runSessions.set(event.runId, event.sessionId)
@@ -612,6 +649,8 @@ app.whenReady().then(() => {
     mcpStore,
     taskStore,
     (runId) => delegation.cancelForRun(runId),
+    runSnapshots,
+    queueEvent,
   )
   registerProjectIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()))
   registerAttachmentIpc(attachmentService, projectStore)

@@ -29,6 +29,10 @@ describe('runtime protocol', () => {
     expect(
       isRuntimeEvent({ kind: 'event', type: 'run.started', runId: 'run-1', sessionId: 's-1' }),
     ).toBe(true)
+    // 宿主生成的恢复快照也走同一条事件队列，守卫同样认它。
+    expect(
+      isRuntimeEvent({ kind: 'event', type: 'run.snapshot', runId: 'run-1', sessionId: 's-1' }),
+    ).toBe(true)
 
     expect(isRuntimeRequest({ kind: 'response' })).toBe(false)
     expect(isRuntimeResponse({ kind: 'request' })).toBe(false)

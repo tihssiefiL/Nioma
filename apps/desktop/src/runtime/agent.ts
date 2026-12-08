@@ -445,11 +445,10 @@ async function runAgent(
     )
     const typebox = await import('typebox')
     const collector = new ChangeCollector(join(getConfigDir(), 'backups', runId))
-    const skillStore = new SkillStore().withProjects(
-      options.grants
-        .filter((grant) => (grant.source ?? 'project') === 'project')
-        .map((grant) => grant.root),
-    )
+    // 技能目录由宿主按会话解析（全局启用 ∪ 项目引用 ∪ 对话指定）随 context 传入；
+    // 运行时只按名读取宿主给定的 location，不再自行扫描磁盘。这里留一个
+    // SkillStore 实例仅用于使用统计记账（source+name）。
+    const skillUsage = new SkillStore()
     const steps = new Map<string, ToolStep>()
     const registry = registryFor(sessionId)
 
@@ -499,6 +498,14 @@ async function runAgent(
         runId,
         registry,
         audit: appendAudit,
+        // 面板镜像：命令头 + 输出。前台 bash 与后台作业共用同一个 bash 工具，
+        // 所以两条路径都会出现在同一个 Shell 面板里，不需要各接一次。
+        onCommandStart: (command) => {
+          emit({ kind: 'event', type: 'shell.output', runId, sessionId, chunk: `$ ${command}\n` })
+        },
+        onCommandOutput: (chunk) => {
+          emit({ kind: 'event', type: 'shell.output', runId, sessionId, chunk })
+        },
         approve: async ({ command, cwd, assessment, preview, writeScope }) => {
           // A write-scope request is a write grant, not a command-risk verdict,
           // so it carries its own signature (the directory, or the exact files
@@ -566,7 +573,13 @@ async function runAgent(
           }
         },
       }),
-      createSkillTool(skillStore, pi, typebox),
+      createSkillTool(
+        options.context?.skills ?? [],
+        (source, name) => skillUsage.recordUsage(source, name),
+        pi,
+        typebox,
+        (name, resource) => skillUsage.loadResource(name, resource),
+      ),
       createWebFetchTool(pi, typebox),
       createWebSearchTool(pi, typebox, async (query, maxResults) => {
         const result = await requestHost('webSearch', { query, maxResults })
@@ -686,8 +699,15 @@ async function runAgent(
       ...createShellTools(pi, typebox, {
         root: () => options.grants[0]?.root ?? '.',
         shell: () => {
+          // 每轮绑定一次：shell 实例跨轮复用，但展示事件要带当轮的 runId。
+          const listener = (chunk: string): void => {
+            emit({ kind: 'event', type: 'shell.output', runId, sessionId, chunk })
+          }
           const existing = shells.get(sessionId)
-          if (existing) return existing
+          if (existing) {
+            existing.setOutputListener(listener)
+            return existing
+          }
           const shell = new PersistentShell({
             root: options.grants[0]?.root ?? '.',
             writeRoots: options.grants
@@ -695,6 +715,7 @@ async function runAgent(
               .map((grant) => toReal(grant.root)),
             allowedRoots: options.grants.map((grant) => toReal(grant.root)),
           })
+          shell.setOutputListener(listener)
           shells.set(sessionId, shell)
           return shell
         },

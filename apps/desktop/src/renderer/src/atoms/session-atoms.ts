@@ -34,6 +34,10 @@ export const draftChannelAtom = atom<Partial<Record<SessionMode, DraftSelection>
  */
 export const draftMcpAtom = atom<Partial<Record<SessionMode, McpSessionChoice>>>({})
 
+/** 技能指定是 Agent 专属能力，首轮前暂存在这里，首次发送随 session.create 落盘。
+ *  与 draftMcp 不同：chat 模式没有技能，所以不需要按 mode 分桶。 */
+export const draftSkillPinsAtom = atom<string[]>([])
+
 /** Single creation path for the sidebar "+" and Cmd/Ctrl+N. Agent sessions
  *  must bind a project; chat sessions never do. Returns the new session so
  *  callers (e.g. first-send auto-create) can address it directly. */
@@ -53,13 +57,17 @@ export const createSessionAtom = atom(null, async (get, set): Promise<SessionInf
     set(sessionHintAtom, null)
     const draft = get(draftChannelAtom)[mode]
     const draftMcp = get(draftMcpAtom)[mode]
+    const draftPins = get(draftSkillPinsAtom)
     const session = await window.nioma.session.create({
       mode,
       projectId: projectId || undefined,
       channelId: draft?.channelId,
       modelId: draft?.modelId,
       ...(draftMcp ? { mcp: draftMcp } : {}),
+      ...(mode === 'agent' && draftPins.length > 0 ? { skillPins: draftPins } : {}),
     })
+    // 草稿已随会话落盘，清空避免带进下一个新会话。
+    if (draftPins.length > 0) set(draftSkillPinsAtom, [])
     set(sessionsAtom, await window.nioma.session.list())
     set(activeSessionIdAtom, session.id)
     // Brand-new session: nothing on disk to backfill, so the chat pane must

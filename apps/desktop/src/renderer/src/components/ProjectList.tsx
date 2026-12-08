@@ -1,16 +1,26 @@
 import { useEffect, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
+import { sessionsAtom } from '../atoms/session-atoms'
+import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import type { ProjectInfo } from '@nioma/protocol'
 import { Tooltip, confirm } from '../ui'
 import { ArchiveIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
 import { pickActiveProject, splitProjects } from '../lib/project-groups'
+import { deriveProjectIndicators, mergeProjectIndicators } from '../lib/project-status'
+import { SESSION_STATUS_HINTS, SESSION_STATUS_LABELS } from '../lib/session-status'
 
 export function ProjectList(): React.JSX.Element {
   const [projects, setProjects] = useAtom(projectsAtom)
   const activeId = useAtomValue(activeProjectIdAtom)
   const setActiveId = useSetAtom(activeProjectIdAtom)
   const [archiveOpen, setArchiveOpen] = useState(false)
+  // 会话指示器本来就是全局派生的（后台会话的缓存持续更新），这里只是把同一份
+  // 状态按项目汇总一层：切走项目后「执行中 / 待回复」依然在项目行上可见。
+  const sessions = useAtomValue(sessionsAtom)
+  const indicators = useAtomValue(sessionIndicatorAtom)
+  const statusStyle = useAtomValue(sessionStatusStyleAtom)
+  const projectIndicators = deriveProjectIndicators(sessions, indicators)
 
   useEffect(() => {
     void window.nioma.projects
@@ -22,6 +32,14 @@ export function ProjectList(): React.JSX.Element {
   const { recent, archived: archivedList } = splitProjects(projects)
   const activeIsArchived =
     activeId !== null && archivedList.some((project) => project.id === activeId)
+  // 归档组折叠时，组内项目的最高优先级状态要在组头留一个点：归档只是收起行，
+  // 不能把「执行中 / 待回复」一起藏进折叠里。展开后各行自带状态，点就撤掉。
+  const archivedIndicator = mergeProjectIndicators(
+    archivedList.flatMap((project) => {
+      const indicator = projectIndicators.get(project.id)
+      return indicator ? [indicator] : []
+    }),
+  )
 
   // Agent sessions are scoped to the active project, so one must always be
   // selected: default to the first non-archived project on load, and fall over
@@ -81,13 +99,36 @@ export function ProjectList(): React.JSX.Element {
 
   function renderRow(project: ProjectInfo): React.JSX.Element {
     const archived = project.archived === true
+    const indicator = projectIndicators.get(project.id)
+    const status = indicator?.status
+    const blockedCount = indicator?.blockedCount ?? 0
+    // 与会话行同一套视觉语言：左侧色条或行尾标签，跟随同一个外观偏好；
+    // blocked 行加底色，颜色之外多一层「需要你」的语义。
+    const classes = ['project-item']
+    if (project.id === activeId) classes.push('active')
+    if (status === 'blocked' && statusStyle !== 'off') classes.push('needs-attention')
+    const statusText = status
+      ? `${SESSION_STATUS_LABELS[status]}${status === 'blocked' && blockedCount > 1 ? ` ·${blockedCount}` : ''}`
+      : null
     return (
-      <li
-        key={project.id}
-        className={project.id === activeId ? 'project-item active' : 'project-item'}
-      >
-        <button type="button" className="project-name" onClick={() => setActiveId(project.id)}>
-          {project.name}
+      <li key={project.id} className={classes.join(' ')}>
+        {status && statusStyle === 'bar' ? (
+          <span className={`session-accent is-${status}`} aria-hidden="true" />
+        ) : null}
+        <button
+          type="button"
+          className="project-name"
+          onClick={() => setActiveId(project.id)}
+          title={status && statusText ? `${project.name} · ${statusText} · ${SESSION_STATUS_HINTS[status]}` : undefined}
+        >
+          {status && statusStyle === 'tag' ? (
+            <span className="session-head">
+              <span className="session-title">{project.name}</span>
+              <span className={`session-tag is-${status}`}>{statusText}</span>
+            </span>
+          ) : (
+            project.name
+          )}
         </button>
         <Tooltip label={archived ? '取消归档 · 放回最近列表' : '归档 · 收进下方归档组'}>
           <button
@@ -146,6 +187,16 @@ export function ProjectList(): React.JSX.Element {
                   {archiveOpen ? '▾' : '▸'}
                 </span>
                 归档 · {archivedList.length}
+                {!archiveOpen && archivedIndicator && statusStyle !== 'off' ? (
+                  <span
+                    className={`legend-dot is-${archivedIndicator.status} archive-status-dot`}
+                    title={`归档组内有会话${SESSION_STATUS_LABELS[archivedIndicator.status]}${
+                      archivedIndicator.status === 'blocked' && archivedIndicator.blockedCount > 1
+                        ? ` ·${archivedIndicator.blockedCount}`
+                        : ''
+                    }`}
+                  />
+                ) : null}
               </button>
               {archiveOpen ? <ul className="project-list">{archivedList.map(renderRow)}</ul> : null}
             </div>

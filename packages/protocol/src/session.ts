@@ -150,6 +150,8 @@ export const SESSION_IPC = {
   SET_CHANNEL: 'session:setChannel',
   /** Bind this session's MCP usage (off / auto / picked servers). */
   SET_MCP: 'session:setMcp',
+  /** 绑定对话显式指定的技能（强信号，非白名单）；仅 Agent 会话，下一轮生效。 */
+  SET_SKILL_PINS: 'session:setSkillPins',
   /** 手动归档 / 取消归档；不碰 updatedAt，活跃时间不是用户操作时间。 */
   SET_ARCHIVED: 'session:setArchived',
   /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */

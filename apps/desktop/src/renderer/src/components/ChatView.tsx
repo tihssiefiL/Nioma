@@ -25,7 +25,7 @@ import {
   setSendError,
   updateTurnChanges,
 } from '../lib/chat-reducer'
-import { Tooltip, confirm, notify } from '../ui'
+import { Tooltip, confirm, notify, type MenuItem } from '../ui'
 import { checkDeliverables, pickChannelModel } from '@nioma/protocol'
 import type { McpSessionChoice } from '@nioma/protocol'
 import { isImeConfirmationKey } from '../lib/ime'
@@ -35,6 +35,7 @@ import {
   createSessionAtom,
   draftChannelAtom,
   draftMcpAtom,
+  draftSkillPinsAtom,
   modeAtom,
   sessionsAtom,
 } from '../atoms/session-atoms'
@@ -44,10 +45,18 @@ import {
   composerReferenceAtom,
   focusTurnAtom,
   searchOpenAtom,
+  sidePanelCollapsedAtom,
 } from '../atoms/ui-atoms'
+import { openPreviewTabAtom } from '../atoms/preview-atoms'
+import { changedFilePreviewTab } from '../lib/change-preview'
+import {
+  openPreviewTabWithSystem,
+  revealPreviewTabInFileManager,
+} from '../lib/preview-actions'
+import { useGeneratedRoot } from '../lib/use-generated-root'
 import { mcpSnapshotAtom, refreshMcpAtom } from '../atoms/mcp-atoms'
+import { refreshSkillsAtom, skillsSnapshotAtom } from '../atoms/skill-atoms'
 import { defaultMcpChoiceFor } from '../lib/mcp-choice'
-import { McpSelector } from './McpSelector'
 import { SessionTaskPanel } from './SessionTaskPanel'
 import { composerDraftKey, persistDraft } from '../lib/composer-drafts'
 import { subscribeAgentEvents } from '../lib/agent-events'
@@ -179,6 +188,44 @@ export function ChatView(): React.JSX.Element {
   const activeProjectId = useAtomValue(activeProjectIdAtom)
   const activeProject = projects.find((item) => item.id === activeProjectId) ?? null
   const mentionEnabled = mode === 'agent' && activeProject !== null
+
+  // 改动文件点击直接在侧栏开预览：项目内走项目通道，生成目录走会话通道；
+  // 归类不出来（返回 false）时 ChangeItems 回退到内联 diff。
+  const generatedRoot = useGeneratedRoot(activeSessionId)
+  const openPreview = useSetAtom(openPreviewTabAtom)
+  const setSidePanelCollapsed = useSetAtom(sidePanelCollapsedAtom)
+  function openChangedFile(file: ChangedFile): boolean {
+    const tab = changedFilePreviewTab(file, {
+      projectId: activeProject?.id ?? null,
+      projectRoot: activeProject?.root,
+      sessionId: activeSessionId,
+      generatedRoot,
+    })
+    if (!tab) return false
+    openPreview(tab)
+    // 从对话区开预览时侧栏可能收着，不展开就看不到新标签。
+    setSidePanelCollapsed(false)
+    return true
+  }
+
+  /** 行尾菜单：归类不出来的路径没有可操作的目标，返回空数组即不渲染菜单。 */
+  function changedFileMenu(file: ChangedFile): MenuItem[] {
+    const tab = changedFilePreviewTab(file, {
+      projectId: activeProject?.id ?? null,
+      projectRoot: activeProject?.root,
+      sessionId: activeSessionId,
+      generatedRoot,
+    })
+    if (!tab) return []
+    return [
+      { id: 'open', label: '用系统程序打开', onSelect: () => void openPreviewTabWithSystem(tab) },
+      {
+        id: 'reveal',
+        label: '在文件管理器中显示',
+        onSelect: () => void revealPreviewTabInFileManager(tab),
+      },
+    ]
+  }
   const [fileTree, setFileTree] = useState<FileNode[]>([])
   // 会话生成目录（~/.nioma/sessions/<id>/generated）：与项目根不同源，但同样要能 @。
   const [generatedTree, setGeneratedTree] = useState<FileNode[]>([])
@@ -480,6 +527,52 @@ export function ChatView(): React.JSX.Element {
     }
   }
 
+  // 技能库与 MCP 一样走共享快照：技能页导入/删除后，输入框指定器无需重载即可看到。
+  const skills = useAtomValue(skillsSnapshotAtom).skills
+  const refreshSkills = useSetAtom(refreshSkillsAtom)
+  const [draftSkillPins, setDraftSkillPins] = useAtom(draftSkillPinsAtom)
+  const skillPins = useMemo<string[]>(() => {
+    if (mode !== 'agent') return []
+    if (activeSession?.mode === 'agent') return activeSession.skillPins ?? []
+    return draftSkillPins
+  }, [activeSession?.skillPins, activeSession?.mode, draftSkillPins, mode])
+  const [skillsSaving, setSkillsSaving] = useState(false)
+
+  /** 技能指定属于会话：有会话就写穿（下一轮生效），首轮前暂存草稿随 create 落盘。 */
+  async function changeSkillPins(next: string[]): Promise<void> {
+    if (mode !== 'agent' || skillsSaving) return
+    if (!activeSession || activeSession.mode !== 'agent') {
+      setDraftSkillPins(next)
+      return
+    }
+    setSkillsSaving(true)
+    // 乐观更新：指定态立即反映，避免受控 Checkbox 在 IPC 往返间回跳闪烁；失败回滚。
+    const previous = activeSession
+    setSessions((current) =>
+      current.map((session) =>
+        session.id === activeSession.id ? { ...session, skillPins: next } : session,
+      ),
+    )
+    try {
+      const updated = await window.nioma.session.setSkillPins(activeSession.id, next)
+      setSessions((current) =>
+        current.some((session) => session.id === updated.id)
+          ? current.map((session) => (session.id === updated.id ? updated : session))
+          : [updated, ...current],
+      )
+    } catch (cause) {
+      setSessions((current) =>
+        current.map((session) => (session.id === previous.id ? previous : session)),
+      )
+      updateSessionChat(activeSession.id, (state) => ({
+        ...state,
+        error: cause instanceof Error ? cause.message : '切换技能指定失败',
+      }))
+    } finally {
+      setSkillsSaving(false)
+    }
+  }
+
   const [reverting, setReverting] = useState<string | null>(null)
   const [copied, setCopied] = useState<{ id: string; ok: boolean } | null>(null)
   // 分叉中的消息 id：按钮要禁用，避免双击掉下两条一模一样的会话。
@@ -556,26 +649,41 @@ export function ChatView(): React.JSX.Element {
     void refreshMcp().catch(() => undefined)
   }, [refreshMcp])
 
+  // 技能库快照同理：挂载时读一次，变更经共享 atom 到达。
+  useEffect(() => {
+    void refreshSkills().catch(() => undefined)
+  }, [refreshSkills])
+
   // History backfill: only for sessions whose cache is not yet the full
   // picture (first open after launch). applyHistory merges persisted turns
   // with whatever live state already accumulated; it never wipes live turns.
+  // 刷新恢复：先请求主进程把进行中轮次的快照推进轮询队列，再读历史。
+  // 日志对运行中的轮次只有 turn/start，历史接口会跳过它；快照事件经同一条
+  // 有序队列到达，重建 live 轮次后后续增量自然衔接。两种到达顺序都成立：
+  // 快照先到则 applyHistory 把它当 live-only 轮次保留；历史先到则快照随后重建。
   useEffect(() => {
     if (!activeSessionId) return
     if (getSessionChat(activeSessionId)?.loaded) return
-    void window.nioma.session
-      .history(activeSessionId)
-      .then((turns) => {
-        updateSessionChat(activeSessionId, (state) => applyHistory(state, turns))
-      })
-      .catch((cause) => {
+    const sessionId = activeSessionId
+    void (async () => {
+      try {
+        await window.nioma.agent.recover(sessionId)
+      } catch {
+        // 恢复失败不阻断历史回填；最坏情况退回旧行为（等 run 结束后补全）。
+      }
+      try {
+        const turns = await window.nioma.session.history(sessionId)
+        updateSessionChat(sessionId, (state) => applyHistory(state, turns))
+      } catch (cause) {
         // A log from a newer version (or an unreadable one) must not look like an
         // empty conversation: say why the pane has no history, then unlock it.
-        updateSessionChat(activeSessionId, markLoaded)
+        updateSessionChat(sessionId, markLoaded)
         notify.error({
           title: '会话记录读取失败',
           description: formatIpcError(cause, '无法读取这段对话的历史'),
         })
-      })
+      }
+    })()
   }, [activeSessionId])
 
   // Every runtime event carries its sessionId now; route each one into the
@@ -1190,6 +1298,8 @@ export function ChatView(): React.JSX.Element {
                 disabled={status === 'streaming'}
                 onRevert={(turnId, path) => void revert(turnId, path)}
                 rootPath={activeProject?.root}
+                onOpenFile={openChangedFile}
+                onFileMenu={changedFileMenu}
               />
               <TurnDeliverables deliverables={message.deliverables} changes={message.changes ?? []} />
               <TurnInteractions interactions={message.interactions} />
@@ -1433,7 +1543,7 @@ export function ChatView(): React.JSX.Element {
             elapsedSeconds={elapsedSeconds}
             canSend={input.trim().length > 0}
             modelReady={Boolean(selectedChannel)}
-            mcpDisabled={mode === 'chat'}
+            showMcp={mode === 'agent'}
             mcpBusy={mcpSaving}
             channels={channels}
             selectedChannelId={selectedChannel?.id ?? null}
@@ -1441,6 +1551,11 @@ export function ChatView(): React.JSX.Element {
             channelSaving={channelSaving}
             mcpServers={mcpServers}
             mcpChoice={mcpChoice}
+            showSkills={mode === 'agent'}
+            skills={skills}
+            skillPins={skillPins}
+            skillsBusy={skillsSaving}
+            onSelectSkillPins={(next) => void changeSkillPins(next)}
             sessionId={activeSessionId}
             context={chat?.context}
             usage={latestUsage}

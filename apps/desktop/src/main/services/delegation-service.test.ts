@@ -93,7 +93,7 @@ function harness(): Harness {
       getTarget: () => ({ provider: 'openai', baseUrl: 'https://x', models: ['m-1'], apiKey: 'k' }),
     } as unknown as ChannelService,
     memory: { list: () => [] } as unknown as MemoryStore,
-    skills: { withProjects: () => ({ list: () => [] }) } as unknown as SkillStore,
+    skills: { catalogForSession: () => [] } as unknown as SkillStore,
     todos: { list: () => [] } as unknown as ProjectTodoStore,
     tasks: { list: () => [] } as unknown as SessionTaskStore,
     attachments: { generatedRoot: (id: string) => join(tempRoot as string, 'gen', id) } as unknown as AttachmentService,

@@ -28,6 +28,7 @@ import type { ReferenceService } from '../services/reference-service'
 import type { ProjectTodoStore } from '../services/project-todo-store'
 import type { SessionTaskStore } from '../services/session-task-store'
 import type { McpStore } from '../services/mcp-store'
+import type { RunSnapshotStore } from '../services/run-snapshot'
 import type { SessionRecord } from '../services/project-session-store'
 import { readProjectInstructions } from '../services/project-instructions'
 
@@ -90,6 +91,10 @@ export function registerAgentIpc(
   taskStore?: SessionTaskStore,
   /** Called with each stopped run id so delegated children can be stopped too. */
   onRunStopped?: (runId: string) => Promise<void> | void,
+  /** 进行中轮次的累计快照，服务于渲染层刷新后的恢复。 */
+  runSnapshots?: RunSnapshotStore,
+  /** 把恢复快照推进轮询队列，与增量事件保持同一条有序通道。 */
+  queueEvent?: (event: RuntimeEvent) => void,
 ): void {
   /**
    * Snapshot the session's MCP choice into the run plan. `off`, chat mode and a
@@ -240,8 +245,12 @@ export function registerAgentIpc(
       // 会话步骤计划只对当前会话成立，不进项目桶，也不跨会话继承。
       tasks: taskStore ? taskStore.list(sessionId) : [],
       skills:
-        session.mode === 'agent'
-          ? skillStore.withProjects(scopeProjects.map((project) => project.root)).list()
+        session.mode === 'agent' && boundProject
+          ? skillStore.catalogForSession({
+              projectRoot: boundProject.root,
+              skillRefs: boundProject.skillRefs,
+              skillPins: session.skillPins,
+            })
           : [],
       ...(sessionFiles.length > 0 ? { sessionFiles } : {}),
       ...(projectFiles.length > 0 ? { projectFiles } : {}),
@@ -333,6 +342,35 @@ export function registerAgentIpc(
     return interactions.respond(interactionId, payload)
   })
   ipcMain.handle(AGENT_IPC.POLL, () => drainEvents())
+
+  // 渲染层刷新后的恢复：轮询队列是一次性消费的，刷新前已拖走的事件无法
+  // 重放；而会话日志对进行中的轮次只有 turn/start。这里把累计快照作为
+  // run.snapshot 事件推进同一条队列：快照之前的增量已被它覆盖，之后的增量
+  // 照常追加，顺序由队列保证，不会重复或丢字。没有进行中的 run 则不发。
+  ipcMain.handle(AGENT_IPC.RECOVER, (_event, sessionId: unknown): void => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    if (!runSnapshots || !queueEvent) return
+    const live = runSnapshots.forSession(sessionId)
+    if (!live) return
+    // 输入与附件以日志的 turn/start 为准（定时任务、委派子会话同样适用）。
+    // 读不到说明 turn/start 尚未落盘：那是刚发送的轮次，渲染层自己的
+    // 乐观回显还在，不能用空输入覆盖它。
+    const start = sessionLog.getTurn(sessionId, live.runId)
+    if (!start) return
+    queueEvent({
+      kind: 'event',
+      type: 'run.snapshot',
+      runId: live.runId,
+      sessionId,
+      input: start.input,
+      attachments: start.attachments ?? [],
+      startedAt: live.startedAt,
+      text: live.text,
+      ...(live.thinking ? { thinking: live.thinking } : {}),
+      steps: live.steps,
+      ...(live.compacting ? { compacting: true } : {}),
+    })
+  })
 
   // Context ring under the composer: read-only, no model call.
   ipcMain.handle(AGENT_IPC.CONTEXT, (_event, sessionId: unknown) => {

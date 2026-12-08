@@ -5,7 +5,7 @@ import { getDefaultStore } from 'jotai'
 import type { ChannelPublic, SessionInfo } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { sessionChatsAtom } from '../atoms/chat-atoms'
-import { activeSessionIdAtom, sessionsAtom } from '../atoms/session-atoms'
+import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
 import { ChatView } from './ChatView'
 
 /**
@@ -59,6 +59,7 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
         history: vi.fn(async () => []),
         setChannel: vi.fn(async () => session),
         setMcp: vi.fn(async () => session),
+        setSkillPins: vi.fn(async () => session),
         revert: vi.fn(async () => ({ turnId: 't1', changes: [] })),
         fork: vi.fn(async () => session),
         rewind: vi.fn(async () => ({ turns: [], dropped: 0 })),
@@ -89,6 +90,7 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
         revokeGrant: vi.fn(async () => true),
       },
       mcp: { list: vi.fn(async () => ({ servers: [], sessionChoices: [] })) },
+      skills: { list: vi.fn(async () => []) },
       files: {
         // @ 引用需要项目文件树；不绑定项目时 picker 不会打开。
         tree: vi.fn(async () => [
@@ -97,6 +99,8 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
         onChanged: vi.fn(() => () => undefined),
       },
       attachments: {
+        // 改动文件点击开预览需要生成目录根；测试里给一个固定路径即可。
+        generatedRoot: vi.fn(async () => '/tmp/generated'),
         generatedTree: vi.fn(async () => []),
         list: vi.fn(async () => []),
         onChanged: vi.fn(() => () => undefined),
@@ -136,6 +140,7 @@ beforeEach(() => {
   store.set(activeSessionIdAtom, 's1')
   store.set(projectsAtom, [])
   store.set(activeProjectIdAtom, null)
+  store.set(modeAtom, 'agent')
 })
 
 afterEach(() => {
@@ -242,6 +247,29 @@ describe('ChatView composer failure and run states', () => {
     expect(button.disabled).toBe(true)
     fireEvent.click(button)
     expect(send).not.toHaveBeenCalled()
+  })
+})
+
+describe('ChatView composer tool pickers', () => {
+  it('shows the MCP picker in agent mode', async () => {
+    installBridge()
+    const { container } = render(<ChatView />)
+
+    await screen.findByPlaceholderText(/输入任务/)
+    await waitFor(() => expect(container.querySelector('.mcp-picker')).not.toBeNull())
+  })
+
+  it('hides the MCP and skill pickers in chat mode', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(modeAtom, 'chat')
+    store.set(sessionsAtom, [{ ...session, mode: 'chat' }])
+    const { container } = render(<ChatView />)
+
+    await screen.findByPlaceholderText(/输入任务/)
+    // Chat 无工具：MCP 与技能指定器都不渲染，而不是渲染成禁用态。
+    expect(container.querySelector('.mcp-picker')).toBeNull()
+    expect(container.querySelector('.skill-picker')).toBeNull()
   })
 })
 

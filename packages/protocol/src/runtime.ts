@@ -1,5 +1,5 @@
 import type { AgentChannel, AgentContext, AgentGrant, ChangedFile } from './agent'
-import type { RuntimeAttachment } from './attachment'
+import type { AttachmentInfo, RuntimeAttachment } from './attachment'
 import type { InteractionRequest } from './interaction'
 import type { McpRunPlan } from './mcp'
 import type { SessionMode } from './project'
@@ -190,6 +190,39 @@ export type RuntimeEvent =
       delta: { type: 'text'; text: string } | { type: 'thinking'; text: string }
     }
   | { kind: 'event'; type: 'run.tool'; runId: string; sessionId: string; step: ToolStep }
+  | {
+      kind: 'event'
+      /**
+       * 宿主生成的恢复事件（运行时进程不发）：渲染层刷新后请求恢复时，主进程
+       * 把进行中轮次的累计快照推进同一条轮询队列。走同一队列保证它与前后
+       * 增量事件的顺序一致：快照之前的增量已被它覆盖，之后的增量照常追加。
+       * 状态机据此重建 live 轮次，而不是追加——重复应用必须幂等。
+       */
+      type: 'run.snapshot'
+      runId: string
+      sessionId: string
+      /** 本轮用户输入与附件，来自会话日志的 turn/start。 */
+      input: string
+      attachments: AttachmentInfo[]
+      startedAt: number
+      /** 截至快照时刻已流式输出的回答与思考全文。 */
+      text: string
+      thinking?: string
+      steps: ToolStep[]
+      /** 快照时该轮正处于上下文压缩中，composer 需要继续锁定。 */
+      compacting?: boolean
+    }
+  | {
+      kind: 'event'
+      /**
+       * 持久 shell 的增量输出。只用于展示：主进程据 sessionId 累积成只读快照，
+       * 不进会话日志、不参与模型上下文。
+       */
+      type: 'shell.output'
+      runId: string
+      sessionId: string
+      chunk: string
+    }
   | {
       kind: 'event'
       type: 'context.compacting'

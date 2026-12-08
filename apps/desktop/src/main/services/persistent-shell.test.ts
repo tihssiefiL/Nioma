@@ -226,3 +226,108 @@ describe('PersistentShell lifecycle', () => {
     await expect(pending).resolves.toMatchObject({ cancelled: true })
   })
 })
+
+/**
+ * 展示用输出：面板只该看到命令真正打印的内容，不该看到结束标记，
+ * 也不该在标记还没收完的时候先把半截推出去。
+ */
+describe('PersistentShell output listener', () => {
+  function shellWithListener(cwd: string, fake: FakeChild, chunks: string[]): PersistentShell {
+    return new PersistentShell({
+      root: cwd,
+      allowedRoots: [cwd],
+      writeRoots: [cwd],
+      spawnShell: () => fake.child,
+      onOutput: (chunk) => chunks.push(chunk),
+    })
+  }
+
+  it('streams whole lines immediately and drops the completion marker', async () => {
+    const cwd = projectRoot()
+    const fake = fakeSpawn()
+    const chunks: string[] = []
+    const shell = shellWithListener(cwd, fake, chunks)
+
+    const pending = shell.run('ls')
+    await tick()
+    fake.stream('a.txt\nb.t')
+    // 先看到跑的是什么；只有收完整的一行才发出，末尾半行留在缓冲里。
+    expect(chunks.join('')).toBe('$ ls\na.txt\n')
+
+    fake.finish('xt', 0, cwd)
+    await pending
+
+    const shown = chunks.join('')
+    expect(shown).toBe('$ ls\na.txt\nb.txt\n')
+    expect(shown).not.toContain('__NIOMA_DONE_')
+  })
+
+  it('holds back a marker line that arrives split across chunks', async () => {
+    const cwd = projectRoot()
+    const fake = fakeSpawn()
+    const chunks: string[] = []
+    const shell = shellWithListener(cwd, fake, chunks)
+
+    const pending = shell.run('echo hi')
+    await tick()
+    const token = fake.writes.at(-1)?.match(/__NIOMA_DONE_(\d+)__/)?.[1]
+    expect(token).toBeTruthy()
+
+    fake.stream('hi\n')
+    fake.stream(`__NIOMA_DONE_${token}__0|`)
+    // 标记行还没收到换行，不能当成命令输出露出去。
+    expect(chunks.join('')).toBe('$ echo hi\nhi\n')
+
+    fake.stream(`${cwd}\n`)
+    await pending
+    expect(chunks.join('')).toBe('$ echo hi\nhi\n')
+  })
+
+  it('flushes a trailing line without a newline when the command ends', async () => {
+    const cwd = projectRoot()
+    const fake = fakeSpawn()
+    const chunks: string[] = []
+    const shell = shellWithListener(cwd, fake, chunks)
+
+    const pending = shell.run('printf x')
+    await tick()
+    fake.stream('no-newline')
+    expect(chunks.join('')).toBe('$ printf x\n')
+
+    fake.finish('', 0, cwd)
+    await pending
+    expect(chunks.join('')).toBe('$ printf x\nno-newline\n')
+  })
+
+  it('flushes partial output when the shell is reset mid-command', async () => {
+    const cwd = projectRoot()
+    const fake = fakeSpawn()
+    const chunks: string[] = []
+    const shell = shellWithListener(cwd, fake, chunks)
+
+    const pending = shell.run('sleep 100', 60_000)
+    await tick()
+    fake.stream('partial')
+    shell.reset()
+    const result = await pending
+
+    expect(result.cancelled).toBe(true)
+    expect(chunks.join('')).toBe('$ sleep 100\npartial')
+  })
+
+  it('stops emitting once the listener is cleared', async () => {
+    const cwd = projectRoot()
+    const fake = fakeSpawn()
+    const chunks: string[] = []
+    const shell = shellWithListener(cwd, fake, chunks)
+
+    const pending = shell.run('ls')
+    await tick()
+    shell.setOutputListener(undefined)
+    fake.finish('b.txt', 0, cwd)
+    await pending
+
+    // 命令头在解绑之前就已经发出去了，之后的输出不再追加。
+    expect(chunks.join('')).toBe('$ ls\n')
+  })
+})

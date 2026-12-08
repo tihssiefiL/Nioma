@@ -543,3 +543,54 @@ describe('write-scope approval', () => {
     },
   )
 })
+
+/**
+ * 面板镜像：命令头与输出都从真实执行链路旁挂出来，
+ * 保证人看到的与模型拿到的是同一份数据。
+ */
+describe('granted bash display mirror', () => {
+  it('reports the command before running and streams its output', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+    const commands: string[] = []
+    const chunks: string[] = []
+    const tool = createGrantedBashTool(grants(tempDir), pi, {
+      sessionId: 's1',
+      runId: 'r1',
+      registry: new ProcessRegistry(join(tempDir, 'registry.tsv')),
+      approve: async () => ({ decision: 'deny', source: 'user' }),
+      onCommandStart: (command) => commands.push(command),
+      onCommandOutput: (chunk) => chunks.push(chunk),
+    })
+
+    await tool.execute(
+      't1',
+      { command: 'echo hello-mirror' },
+      undefined,
+      undefined,
+      undefined as never,
+    )
+
+    expect(commands).toEqual(['echo hello-mirror'])
+    expect(chunks.join('')).toContain('hello-mirror')
+  })
+
+  it('keeps working when no mirror listener is attached', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+    const tool = createGrantedBashTool(grants(tempDir), pi, {
+      sessionId: 's1',
+      runId: 'r1',
+      registry: new ProcessRegistry(join(tempDir, 'registry.tsv')),
+      approve: async () => ({ decision: 'deny', source: 'user' }),
+    })
+
+    const result = await tool.execute(
+      't1',
+      { command: 'echo no-mirror' },
+      undefined,
+      undefined,
+      undefined as never,
+    )
+
+    expect(JSON.stringify(result.content)).toContain('no-mirror')
+  })
+})

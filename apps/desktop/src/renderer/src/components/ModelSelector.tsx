@@ -176,6 +176,7 @@ export function ModelSelector({
   return (
     <div className="model-picker" ref={rootRef}>
       <Tooltip
+        disabled={open}
         label={
           triggerDisabled
             ? options.length === 0
