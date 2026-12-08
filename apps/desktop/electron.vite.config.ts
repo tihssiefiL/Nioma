@@ -30,5 +30,9 @@ export default defineConfig({
     resolve: {
       alias: { '@nioma/protocol': protocol },
     },
+    // 避开 Vite 默认的 5173：它是最容易被其他前端项目占用的端口。开发期
+    // 端口被占时 Vite 会自行顺延，并把实际端口回写给配置，所以没有 strictPort
+    // 也不会把窗口指向错误的地址；固定一个不常用的号只是让两边的日志更好认。
+    server: { port: 5273 },
   },
 })
