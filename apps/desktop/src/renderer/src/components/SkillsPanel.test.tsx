@@ -94,11 +94,38 @@ describe('SkillsPanel library', () => {
 
     expect(await screen.findByText('demo')).toBeTruthy()
     expect(screen.getByText('built-in')).toBeTruthy()
-    expect(screen.getByText('用户')).toBeTruthy()
-    expect(screen.getByText('内置')).toBeTruthy()
+    // 来源由分组表达：自己的技能与内置技能各成一节。
+    const userGroup = screen.getByRole('region', { name: '我的技能' })
+    const builtinGroup = screen.getByRole('region', { name: '内置技能' })
+    expect(within(userGroup).getByText('demo')).toBeTruthy()
+    expect(within(builtinGroup).getByText('built-in')).toBeTruthy()
+    expect(within(userGroup).queryByText('built-in')).toBeNull()
+    expect(within(builtinGroup).queryByText('demo')).toBeNull()
     // 内置与用户技能都有全局开关；只有用户技能有删除按钮。
     expect(screen.getByLabelText('全局启用 built-in')).toBeTruthy()
     expect(screen.getAllByRole('button', { name: '删除' })).toHaveLength(1)
+    expect(within(userGroup).getByRole('button', { name: '删除' })).toBeTruthy()
+    expect(within(builtinGroup).queryByRole('button', { name: '删除' })).toBeNull()
+  })
+
+  it('keeps an empty user section with import guidance and no delete', async () => {
+    installBridge({ list: vi.fn(async () => [builtin]) })
+    render(<SkillsPanel />)
+
+    const userGroup = await screen.findByRole('region', { name: '我的技能' })
+    expect(within(userGroup).getByText(/还没有自己的技能/)).toBeTruthy()
+    expect(within(userGroup).queryByRole('button', { name: '删除' })).toBeNull()
+    expect(screen.getByRole('region', { name: '内置技能' })).toBeTruthy()
+  })
+
+  it('drops the empty-section hint while filtering', async () => {
+    installBridge({ list: vi.fn(async () => [builtin]) })
+    render(<SkillsPanel />)
+    await screen.findByRole('region', { name: '我的技能' })
+
+    fireEvent.change(screen.getByLabelText('搜索技能'), { target: { value: 'built' } })
+    expect(screen.queryByText(/还没有自己的技能/)).toBeNull()
+    expect(screen.getByText(/没有匹配的自己的技能/)).toBeTruthy()
   })
 
   it('toggles global activation through the host', async () => {

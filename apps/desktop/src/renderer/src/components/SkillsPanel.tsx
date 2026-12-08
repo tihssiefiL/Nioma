@@ -113,6 +113,20 @@ export function SkillsPanel(): React.JSX.Element {
     })
   }, [skills, query, category])
 
+  // 当前是否处于筛选态：筛选时不渲染空组的提示文案，否则每次搜索都会
+  // 在旁边冒出一段“还没有自己的技能”。
+  const filtering = query.trim() !== '' || category !== ''
+
+  /** 按来源分组：内置只读、用户可管理、遗留待迁移。 */
+  const groups = useMemo(
+    () => ({
+      user: filtered.filter((skill) => skill.source === 'user'),
+      builtin: filtered.filter((skill) => skill.source === 'builtin'),
+      legacy: filtered.filter((skill) => skill.source === 'project-legacy'),
+    }),
+    [filtered],
+  )
+
   async function startImport(file: File): Promise<void> {
     const path = window.nioma.files.getPathForFile(file)
     if (!path) {
@@ -316,6 +330,91 @@ export function SkillsPanel(): React.JSX.Element {
     void refreshSkills().catch(() => undefined)
   }
 
+  /** 单行技能：来源由所在分组表达，行内不再重复徽标。 */
+  function skillRow(skill: SkillInfo): React.JSX.Element {
+    return (
+      <li key={`${skill.source}:${skill.name}`} className="skill-item">
+        <div className="skill-item-main">
+          <div className="skill-name">
+            {skill.name}
+            {skill.category ? <span className="skill-category">{skill.category}</span> : null}
+            {skill.stale ? <span className="skill-stale">30 天未用</span> : null}
+          </div>
+          <div className="skill-desc">{skill.description || '（无描述）'}</div>
+          <div className="skill-usage">
+            {skill.usage
+              ? `已用 ${skill.usage.count} 次 · 最近 ${formatLastUsed(skill.usage.lastUsed)}`
+              : '未使用'}
+            {skill.resources && skill.resources.length > 0
+              ? ` · ${skill.resources.length} 个资源`
+              : ''}
+          </div>
+        </div>
+        <div className="skill-item-actions">
+          <button type="button" className="ghost" onClick={() => void openDetail(skill)}>
+            详情
+          </button>
+          {skill.source === 'user' ? (
+            <>
+              <Checkbox
+                checked={skill.global}
+                disabled={busyName === skill.name}
+                onChange={(checked) => void toggleGlobal(skill, checked)}
+                aria-label={`全局启用 ${skill.name}`}
+              >
+                全局启用
+              </Checkbox>
+              <button
+                type="button"
+                className="ghost"
+                disabled={busyName === skill.name}
+                onClick={() =>
+                  setEditDraft({
+                    name: skill.name,
+                    category: skill.category ?? '',
+                    tags: (skill.tags ?? []).join(', '),
+                    busy: false,
+                  })
+                }
+              >
+                分类
+              </button>
+              <button
+                type="button"
+                className="ghost danger"
+                disabled={busyName === skill.name}
+                onClick={() => void removeSkill(skill)}
+              >
+                删除
+              </button>
+            </>
+          ) : skill.source === 'builtin' ? (
+            <Checkbox
+              checked={skill.global}
+              disabled={busyName === skill.name}
+              onChange={(checked) => void toggleGlobal(skill, checked)}
+              aria-label={`全局启用 ${skill.name}`}
+            >
+              全局启用
+            </Checkbox>
+          ) : (
+            <>
+              <span className="muted skill-fixed-note">随项目自动可见</span>
+              <button
+                type="button"
+                className="ghost"
+                disabled={busyName === skill.name}
+                onClick={() => void migrateLegacy(skill)}
+              >
+                迁入库
+              </button>
+            </>
+          )}
+        </div>
+      </li>
+    )
+  }
+
   const conflict = draft?.preview.conflict ?? 'none'
 
   return (
@@ -381,90 +480,54 @@ export function SkillsPanel(): React.JSX.Element {
           <p className="muted">换个关键词，或清除分类筛选。</p>
         </div>
       ) : (
-        <ul className="skill-list">
-          {filtered.map((skill) => (
-            <li key={`${skill.source}:${skill.name}`} className="skill-item">
-              <div className="skill-item-main">
-                <div className="skill-name">
-                  {skill.name}
-                  <span className="skill-origin">{SOURCE_LABEL[skill.source]}</span>
-                  {skill.category ? <span className="skill-category">{skill.category}</span> : null}
-                  {skill.stale ? <span className="skill-stale">30 天未用</span> : null}
-                </div>
-                <div className="skill-desc">{skill.description || '（无描述）'}</div>
-                <div className="skill-usage">
-                  {skill.usage
-                    ? `已用 ${skill.usage.count} 次 · 最近 ${formatLastUsed(skill.usage.lastUsed)}`
-                    : '未使用'}
-                  {skill.resources && skill.resources.length > 0
-                    ? ` · ${skill.resources.length} 个资源`
-                    : ''}
-                </div>
+        <div className="skill-groups">
+          {/* 用户组始终存在：即使一个技能都没有，这里也是“怎么放进来、怎么删”
+              的地方，而不是让整页看起来只有内置技能。 */}
+          <section className="skill-group" aria-labelledby="skill-group-user">
+            <div className="skill-group-head">
+              <h3 id="skill-group-user">我的技能</h3>
+              <span className="muted">
+                {groups.user.length} 个 · 可删除、可改分类、可全局启用
+              </span>
+            </div>
+            {groups.user.length > 0 ? (
+              <ul className="skill-list">{groups.user.map((skill) => skillRow(skill))}</ul>
+            ) : filtering ? (
+              <p className="muted skill-group-empty">没有匹配的自己的技能。</p>
+            ) : (
+              <p className="muted skill-group-empty">
+                还没有自己的技能：点右上角「导入 SKILL.md / zip」，或把技能目录放到
+                <code>~/.nioma/skills</code> 后刷新。导入的技能可以随时删除。
+              </p>
+            )}
+          </section>
+
+          {groups.builtin.length > 0 ? (
+            <section className="skill-group" aria-labelledby="skill-group-builtin">
+              <div className="skill-group-head">
+                <h3 id="skill-group-builtin">内置技能</h3>
+                <span className="muted">{groups.builtin.length} 个 · 随应用分发，只读</span>
               </div>
-              <div className="skill-item-actions">
-                <button type="button" className="ghost" onClick={() => void openDetail(skill)}>
-                  详情
-                </button>
-                {skill.source === 'user' ? (
-                  <>
-                    <Checkbox
-                      checked={skill.global}
-                      disabled={busyName === skill.name}
-                      onChange={(checked) => void toggleGlobal(skill, checked)}
-                      aria-label={`全局启用 ${skill.name}`}
-                    >
-                      全局启用
-                    </Checkbox>
-                    <button
-                      type="button"
-                      className="ghost"
-                      disabled={busyName === skill.name}
-                      onClick={() =>
-                        setEditDraft({
-                          name: skill.name,
-                          category: skill.category ?? '',
-                          tags: (skill.tags ?? []).join(', '),
-                          busy: false,
-                        })
-                      }
-                    >
-                      分类
-                    </button>
-                    <button
-                      type="button"
-                      className="ghost danger"
-                      disabled={busyName === skill.name}
-                      onClick={() => void removeSkill(skill)}
-                    >
-                      删除
-                    </button>
-                  </>
-                ) : skill.source === 'builtin' ? (
-                  <Checkbox
-                    checked={skill.global}
-                    disabled={busyName === skill.name}
-                    onChange={(checked) => void toggleGlobal(skill, checked)}
-                    aria-label={`全局启用 ${skill.name}`}
-                  >
-                    全局启用
-                  </Checkbox>
-                ) : (
-                  <>
-                    <span className="muted skill-fixed-note">随项目自动可见</span>
-                    <button
-                      type="button"
-                      className="ghost"
-                      disabled={busyName === skill.name}
-                      onClick={() => void migrateLegacy(skill)}
-                    >
-                      迁入库
-                    </button>
-                  </>
-                )}
+              <ul className="skill-list">
+                {groups.builtin.map((skill) => skillRow(skill))}
+              </ul>
+            </section>
+          ) : null}
+
+          {groups.legacy.length > 0 ? (
+            <section className="skill-group" aria-labelledby="skill-group-legacy">
+              <div className="skill-group-head">
+                <h3 id="skill-group-legacy">项目遗留技能</h3>
+                <span className="muted">
+                  {groups.legacy.length} 个 · 旧目录只读，迁入库后可统一管理
+                </span>
               </div>
-            </li>
-          ))}
-        </ul>
+              <ul className="skill-list">
+                {groups.legacy.map((skill) => skillRow(skill))}
+              </ul>
+            </section>
+          ) : null}
+        </div>
       )}
 
       <Modal

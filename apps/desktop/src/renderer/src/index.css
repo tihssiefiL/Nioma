@@ -927,6 +927,46 @@ button.danger:hover {
   list-style: none;
 }
 
+/* 技能库按来源分组：内置只读、用户可管理、遗留待迁移，三组各自成段。 */
+.skill-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.skill-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.skill-group-head h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.skill-group-head .muted {
+  font-size: 11px;
+}
+
+.skill-group-empty {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.skill-group-empty code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
 .memory-item {
   display: flex;
   align-items: flex-start;
