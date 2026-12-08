@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { describeError } from '@nioma/protocol'
 
 const PATH_OUTSIDE_GRANT = 'PATH_OUTSIDE_GRANT'
@@ -40,27 +40,32 @@ export function toReal(path: string): string {
   }
 }
 
+/**
+ * Relative path from `root` to `target`, or null when `target` sits outside
+ * `root`. Uses `relative` instead of a string prefix so the separator follows
+ * the platform (`\` on Windows) and the root comparison stays case-insensitive
+ * there, where `realpathSync` preserves the on-disk casing.
+ */
+function relativeInside(root: string, target: string): string | null {
+  const rel = relative(root, target)
+  if (rel === '') return ''
+  if (isAbsolute(rel)) return null
+  return rel.split(sep)[0] === '..' ? null : rel
+}
+
 export function assertInsideGrant(
   path: string,
   grants: WorkspaceGrant[],
 ): { grant: WorkspaceGrant; absolute: string; rel: string } {
   const absolute = toReal(path)
-  const hit = grants.find((grant) => {
-    const root = toReal(grant.root)
-    if (absolute === root) return true
-    return absolute.startsWith(root + '/')
-  })
 
-  if (!hit) {
-    throw new Error(describeError('PATH_OUTSIDE_GRANT', path))
+  for (const grant of grants) {
+    const rel = relativeInside(toReal(grant.root), absolute)
+    if (rel === null) continue
+    return { grant, absolute, rel }
   }
 
-  const root = toReal(hit.root)
-  return {
-    grant: hit,
-    absolute,
-    rel: absolute === root ? '' : absolute.slice(root.length + 1),
-  }
+  throw new Error(describeError('PATH_OUTSIDE_GRANT', path))
 }
 
 export function assertWriteGrant(path: string, grants: WorkspaceGrant[]): void {

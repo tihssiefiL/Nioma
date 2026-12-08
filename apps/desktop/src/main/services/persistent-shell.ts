@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { isAbsolute, relative, sep } from 'node:path'
 import { describeError } from '@nioma/protocol'
 import { toReal } from './workspace'
 import { isSandboxAvailable, shellQuote, wrapWithSandbox } from './granted-bash'
@@ -302,7 +303,9 @@ export class PersistentShell {
       const root = real === '/' ? '/' : `${real.replace(/\/+$/, '')}`
       return this.options.allowedRoots.some((allowed) => {
         const base = toReal(allowed)
-        return root === base || root.startsWith(`${base}/`)
+        const rel = relative(base, root)
+        // 目录分隔符随平台变化，用 relative 而不是字符串前缀比较。
+        return rel === '' || (rel.split(sep)[0] !== '..' && !isAbsolute(rel))
       })
     } catch {
       // 路径已不存在（例如命令把它删了）：当作越界处理，切回项目根更安全。
