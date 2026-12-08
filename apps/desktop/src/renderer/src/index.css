@@ -5062,6 +5062,13 @@ body.is-resizing .workspace {
   font-size: 13px;
 }
 
+.interaction-hint {
+  margin: 10px 0 0;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .interaction-feedback input:focus,
 .interaction-custom:focus {
   outline: none;
@@ -6004,6 +6011,93 @@ body.is-resizing .workspace {
   gap: 6px;
   flex-shrink: 0;
   -webkit-app-region: no-drag;
+}
+
+/* 本会话授权：头部入口带计数；弹层里逐条列出，并允许撤回。 */
+.session-grants-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-grants-count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-chip);
+  color: var(--text-badge);
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.session-grant-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.session-grant-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-card);
+  border-radius: 8px;
+  background: var(--bg-card);
+}
+
+.session-grant-kind {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-chip);
+  color: var(--text-badge);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.session-grant-kind.tone-danger {
+  color: var(--danger-text);
+}
+
+.session-grant-kind.tone-warn {
+  color: var(--warn-soft-text);
+}
+
+.session-grant-kind.tone-calm {
+  color: var(--info-soft-text);
+}
+
+.session-grant-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-grant-detail {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--text-body);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-grant-meta {
+  margin: 3px 0 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-grant-revoke {
+  flex: none;
 }
 
 .search-dialog {

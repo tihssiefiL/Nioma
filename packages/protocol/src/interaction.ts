@@ -33,6 +33,29 @@ export interface ApprovalPayload {
 
 export type ApprovalDecision = 'once' | 'session' | 'deny'
 
+/**
+ * 一条会话级授权：用户在审批里选了“本会话”之后留下的记录。
+ *
+ * 授权只活在主进程内存里，随会话删除或应用退出消失。把列表交回给用户，
+ * 是因为“允许过一次、以后都不问”必须是可见且能撤回的，不能只留在弹窗那一瞬。
+ */
+export type SessionGrantKind = 'command' | 'write-scope' | 'plan-bypass'
+
+export interface SessionGrant {
+  sessionId: string
+  /** 允许列表键：命令签名、`write-scope:<路径>` 或 `plan-bypass`。 */
+  signature: string
+  kind: SessionGrantKind
+  /** 展示用：已脱敏的命令片段，或获准写入的路径。 */
+  detail: string
+  /** 命令授权时的执行目录。 */
+  cwd?: string
+  /** 触发这条授权的人话规则名。 */
+  ruleTitle: string
+  /** 授权时刻（epoch ms），列表按它倒序。 */
+  grantedAt: number
+}
+
 export type InteractionSource = 'user' | 'session-allowlist' | 'timeout' | 'cancelled'
 
 export interface ApprovalAnswer {

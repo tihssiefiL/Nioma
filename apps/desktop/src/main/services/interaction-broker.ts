@@ -8,9 +8,14 @@ import type {
   InteractionSource,
   PlanAnswer,
   PlanPayload,
+  SessionGrant,
 } from '@nioma/protocol'
 import type { TurnPlan } from '@nioma/protocol'
 import type { RuntimeEvent } from '@nioma/protocol'
+import { redactSecrets } from './audit-log'
+
+/** 方案跳过的签名：它不是命令签名，只在列表里占一行。 */
+export const PLAN_BYPASS_SIGNATURE = 'plan-bypass'
 
 /**
  * Main-process broker between the runtime's human-in-the-loop host calls and
@@ -71,10 +76,13 @@ const DEFAULT_PLAN_TIMEOUT_MS = 900_000
 
 export class InteractionBroker {
   private readonly pending = new Map<string, PendingInteraction>()
-  /** sessionId → signatures the user allowed for the rest of this session. */
-  private readonly allowed = new Map<string, Set<string>>()
-  /** sessionId → 用户说过“本会话不用再提交方案”。仅内存，随会话关闭消失。 */
-  private readonly planBypassed = new Set<string>()
+  /**
+   * sessionId → signature → 授权记录。值带上人话信息（规则、命令、时刻），
+   * 而不是只存签名：用户要能在事后看见、并逐条撤回自己给过什么。
+   */
+  private readonly allowed = new Map<string, Map<string, SessionGrant>>()
+  /** sessionId → 用户说过“本会话不用再提交方案”的时刻。仅内存，随会话关闭消失。 */
+  private readonly planBypassed = new Map<string, number>()
   private readonly emit: (event: RuntimeEvent) => void
   private readonly approvalTimeoutMs: number
   private readonly askUserTimeoutMs: number
@@ -113,6 +121,41 @@ export class InteractionBroker {
     return this.planBypassed.has(sessionId)
   }
 
+  /**
+   * 本会话现存的授权，新的在前。方案跳过占一条（`plan-bypass`）。
+   *
+   * 只读快照：调用方拿到的是副本，改它不会影响允许列表。
+   */
+  listGrants(sessionId: string): SessionGrant[] {
+    const grants = [...(this.allowed.get(sessionId)?.values() ?? [])].map((grant) => ({ ...grant }))
+    const bypassedAt = this.planBypassed.get(sessionId)
+    if (bypassedAt !== undefined) {
+      grants.push({
+        sessionId,
+        signature: PLAN_BYPASS_SIGNATURE,
+        kind: 'plan-bypass',
+        detail: '本会话不再要求先提交执行方案',
+        ruleTitle: '执行方案门禁',
+        grantedAt: bypassedAt,
+      })
+    }
+    return grants.sort((a, b) => b.grantedAt - a.grantedAt)
+  }
+
+  /**
+   * 撤回一条会话授权。返回是否真的删掉了。
+   *
+   * 只改变“下一次还问不问”：已经跑完的命令和已批准的方案不会因此回滚，
+   * 正在等待回答的弹窗也不受影响。
+   */
+  revokeGrant(sessionId: string, signature: string): boolean {
+    if (signature === PLAN_BYPASS_SIGNATURE) return this.planBypassed.delete(sessionId)
+    const grants = this.allowed.get(sessionId)
+    if (!grants?.delete(signature)) return false
+    if (grants.size === 0) this.allowed.delete(sessionId)
+    return true
+  }
+
   listPending(): InteractionRequest[] {
     return [...this.pending.values()]
       .sort((a, b) => (a.request.kind === 'approval' ? 0 : 1) - (b.request.kind === 'approval' ? 0 : 1))
@@ -143,7 +186,10 @@ export class InteractionBroker {
       if (!decision) return false
 
       if (decision === 'session') {
-        this.allowForSession(pending.sessionId, pending.request.approval.signature)
+        this.allowForSession(
+          pending.sessionId,
+          grantFromApproval(pending.request.approval, this.now()),
+        )
       }
 
       const answer: ApprovalAnswer = {
@@ -168,7 +214,7 @@ export class InteractionBroker {
       if (!decision) return false
 
       // “本会话不用再问”只需记住事实，不用改配置：重启后重新征询一次。
-      if (decision === 'skip-session') this.planBypassed.add(pending.sessionId)
+      if (decision === 'skip-session') this.planBypassed.set(pending.sessionId, this.now())
 
       const answer: PlanAnswer = {
         decision,
@@ -471,10 +517,10 @@ export class InteractionBroker {
     return Number.isFinite(requested) && requested > 0 ? Math.min(requested, fallback) : fallback
   }
 
-  private allowForSession(sessionId: string, signature: string): void {
-    const set = this.allowed.get(sessionId) ?? new Set<string>()
-    set.add(signature)
-    this.allowed.set(sessionId, set)
+  private allowForSession(sessionId: string, grant: SessionGrant): void {
+    const grants = this.allowed.get(sessionId) ?? new Map<string, SessionGrant>()
+    grants.set(grant.signature, grant)
+    this.allowed.set(sessionId, grants)
   }
 
   private isAllowed(sessionId: string, signature: string): boolean {
@@ -490,6 +536,27 @@ function interactionScope(request: InteractionRequest): { sessionId: string; run
     return { sessionId: request.plan.sessionId, runId: request.plan.runId }
   }
   return { sessionId: request.askUser.sessionId, runId: request.askUser.runId }
+}
+
+/**
+ * Turn an approval payload into the record the grant list shows.
+ *
+ * The signature stays the allowlist key; `detail` is only for humans, so it is
+ * redacted and bounded here instead of trusting the command text downstream.
+ */
+function grantFromApproval(payload: ApprovalPayload, grantedAt: number): SessionGrant {
+  const writeScope = payload.rule.id === 'sandbox-write-scope'
+  return {
+    sessionId: payload.sessionId,
+    signature: payload.signature,
+    kind: writeScope ? 'write-scope' : 'command',
+    detail: writeScope
+      ? payload.signature.replace(/^write-scope:/, '')
+      : redactSecrets(payload.command).slice(0, 200),
+    ...(payload.cwd ? { cwd: payload.cwd } : {}),
+    ruleTitle: payload.rule.title,
+    grantedAt,
+  }
 }
 
 /**

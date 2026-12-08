@@ -185,6 +185,12 @@ function ApprovalDialog({
             仅本次允许
           </button>
         </div>
+
+        {/* 会话级授权是一个可以忘记的承诺：告诉用户在哪里能收回它。 */}
+        <p className="interaction-hint">
+          选「本会话」后，可在对话顶部的「授权」里随时撤回。撤回只影响后续是否再询问，
+          已经执行的命令不会回滚。
+        </p>
       </section>
     </div>
   )

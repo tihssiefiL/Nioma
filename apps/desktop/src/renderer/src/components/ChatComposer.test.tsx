@@ -84,6 +84,9 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
         pending: vi.fn(async () => []),
         poll: vi.fn(async () => []),
         context: vi.fn(async () => ({})),
+        // 头部授权入口会按会话拉一次列表；测试里没有授权。
+        grants: vi.fn(async () => []),
+        revokeGrant: vi.fn(async () => true),
       },
       mcp: { list: vi.fn(async () => ({ servers: [], sessionChoices: [] })) },
       files: {

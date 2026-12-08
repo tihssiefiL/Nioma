@@ -313,6 +313,19 @@ export function registerAgentIpc(
     await onRunStopped?.(runId)
   })
   ipcMain.handle(AGENT_IPC.PENDING, () => interactions.listPending())
+  // 本会话授权列表：用户事后要能看见“还默认允许了什么”，并逐条撤回。
+  ipcMain.handle(AGENT_IPC.GRANTS, (_event, sessionId: unknown) => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    return interactions.listGrants(sessionId)
+  })
+  ipcMain.handle(
+    AGENT_IPC.REVOKE_GRANT,
+    (_event, sessionId: unknown, signature: unknown): boolean => {
+      if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+      if (typeof signature !== 'string' || !signature) throw new Error('授权标识无效')
+      return interactions.revokeGrant(sessionId, signature)
+    },
+  )
   ipcMain.handle(AGENT_IPC.RESPOND, (_event, interactionId: unknown, payload: unknown) => {
     if (typeof interactionId !== 'string' || !interactionId) {
       throw new Error('交互 ID 无效')

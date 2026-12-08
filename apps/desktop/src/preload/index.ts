@@ -58,6 +58,7 @@ import type {
   SessionRewindInput,
   SessionRewindResult,
   SessionReference,
+  SessionGrant,
   ShortcutId,
   ShortcutState,
   SkillInfo,
@@ -109,6 +110,12 @@ const api = {
       ipcRenderer.invoke(AGENT_IPC.COMPACT, sessionId),
     poll: (): Promise<RuntimeEvent[]> => ipcRenderer.invoke(AGENT_IPC.POLL),
     pending: (): Promise<InteractionRequest[]> => ipcRenderer.invoke(AGENT_IPC.PENDING),
+    /** 本会话仍然有效的“本会话”授权，供撤回列表读取。 */
+    grants: (sessionId: string): Promise<SessionGrant[]> =>
+      ipcRenderer.invoke(AGENT_IPC.GRANTS, sessionId),
+    /** 撤回一条授权；只影响后续询问，不回滚已执行的操作。 */
+    revokeGrant: (sessionId: string, signature: string): Promise<boolean> =>
+      ipcRenderer.invoke(AGENT_IPC.REVOKE_GRANT, sessionId, signature),
     respond: (
       interactionId: string,
       payload: {

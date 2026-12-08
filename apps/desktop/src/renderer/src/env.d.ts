@@ -32,6 +32,7 @@ import type {
   SessionRewindInput,
   SessionRewindResult,
   SessionReference,
+  SessionGrant,
   SessionTaskItem,
   SessionTaskProgress,
   SessionTaskStatus,
@@ -71,6 +72,10 @@ declare global {
         compact(sessionId: string): Promise<{ accepted: boolean }>
         poll(): Promise<RuntimeEvent[]>
         pending(): Promise<InteractionRequest[]>
+        /** 本会话仍然有效的“本会话”授权，供撤回列表读取。 */
+        grants(sessionId: string): Promise<SessionGrant[]>
+        /** 撤回一条授权；只影响后续询问，不回滚已执行的操作。 */
+        revokeGrant(sessionId: string, signature: string): Promise<boolean>
         respond(
           interactionId: string,
           payload: {

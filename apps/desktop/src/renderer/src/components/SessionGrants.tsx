@@ -1,0 +1,176 @@
+import { useEffect, useState } from 'react'
+import { useAtomValue } from 'jotai'
+import type { SessionGrant, SessionGrantKind } from '@nioma/protocol'
+import { grantsRevisionAtom } from '../atoms/interaction-atoms'
+import { formatIpcError } from '../lib/ipc-error'
+import { formatRelativeTime } from '../lib/relative-time'
+import { Modal, Tooltip, notify } from '../ui'
+
+/**
+ * 本会话的授权清单。
+ *
+ * 审批弹层里的「本会话」是一次可以被遗忘的承诺：弹窗关掉之后，用户只剩
+ * “我刚才是不是放行了什么”的印象。这个入口把还在生效的条目摆出来，并允许
+ * 逐条撤回——撤回只决定“下一次还问不问”，不会回滚已经执行过的命令。
+ */
+
+const KIND_LABEL: Record<SessionGrantKind, string> = {
+  command: '命令',
+  'write-scope': '写入',
+  'plan-bypass': '方案',
+}
+
+function kindTone(kind: SessionGrantKind): string {
+  return kind === 'plan-bypass' ? 'calm' : kind === 'write-scope' ? 'warn' : 'danger'
+}
+
+export function SessionGrants({ sessionId }: { sessionId: string | null }): React.JSX.Element | null {
+  const revision = useAtomValue(grantsRevisionAtom)
+  const [grants, setGrants] = useState<SessionGrant[]>([])
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!sessionId) {
+      setGrants([])
+      setOpen(false)
+      return
+    }
+    let cancelled = false
+    void window.nioma.agent
+      .grants(sessionId)
+      .then((list) => {
+        if (!cancelled) setGrants(list)
+      })
+      .catch(() => {
+        // 列表读不到不影响对话；用户下次打开弹层会再试一次。
+        if (!cancelled) setGrants([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [sessionId, revision])
+
+  // 弹层讲的是“这一个会话”的授权，切换会话时不能悄悄换成另一份清单。
+  useEffect(() => {
+    setOpen(false)
+  }, [sessionId])
+
+  // 没有会话时没有任何可授权的对象。有会话但清单为空时仍继续渲染：撤掉最后
+  // 一条授权正好会把组件里的弹层一起卸载，用户就看不到刚发生的变化。
+  if (!sessionId) return null
+
+  async function revoke(grant: SessionGrant): Promise<void> {
+    if (!sessionId || busy) return
+    setBusy(grant.signature)
+    setError('')
+    try {
+      const removed = await window.nioma.agent.revokeGrant(sessionId, grant.signature)
+      if (removed) {
+        setGrants((current) => current.filter((item) => item.signature !== grant.signature))
+        return
+      }
+      // 主进程已经不认这条（会话被删、应用重开过）：以主进程的清单为准。
+      setGrants(await window.nioma.agent.grants(sessionId))
+    } catch (cause) {
+      setError(formatIpcError(cause))
+      // 失败时以主进程为准，避免界面和真实允许列表分叉。
+      setGrants(await window.nioma.agent.grants(sessionId).catch(() => []))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function revokeAll(): Promise<void> {
+    if (!sessionId || busy) return
+    setBusy('*')
+    setError('')
+    try {
+      for (const grant of grants) {
+        await window.nioma.agent.revokeGrant(sessionId, grant.signature)
+      }
+      setGrants([])
+      notify.success({ title: '已撤回本会话的全部授权' })
+    } catch (cause) {
+      setError(formatIpcError(cause))
+      setGrants(await window.nioma.agent.grants(sessionId).catch(() => []))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <>
+      {/* 触发按钮只在真有授权时出现：没有承诺需要收回时，头部不必多一个空入口。 */}
+      {grants.length > 0 ? (
+        <Tooltip label="本会话已经记住的授权，可随时撤回">
+          <button
+            type="button"
+            className="ghost session-grants-trigger"
+            onClick={() => setOpen(true)}
+            aria-label={`查看本会话授权（${grants.length} 条）`}
+          >
+            授权
+            <span className="session-grants-count">{grants.length}</span>
+          </button>
+        </Tooltip>
+      ) : null}
+
+      <Modal
+        open={open}
+        onClose={() => setOpen(false)}
+        title="本会话授权"
+        description="这些是你在审批里选择「本会话」后记住的条目。撤回只影响下一次是否再询问，已经执行的命令不会回滚。"
+        size="md"
+        footer={
+          <>
+            <button
+              type="button"
+              className="ghost danger"
+              onClick={() => void revokeAll()}
+              disabled={busy !== null || grants.length === 0}
+            >
+              {busy === '*' ? '撤回中…' : '全部撤回'}
+            </button>
+            <button type="button" className="primary" onClick={() => setOpen(false)}>
+              关闭
+            </button>
+          </>
+        }
+      >
+        {error ? <div className="alert error">{error}</div> : null}
+        {grants.length === 0 ? (
+          <p className="muted">没有仍然生效的授权。之后的审批会重新询问。</p>
+        ) : (
+          <ul className="session-grant-list">
+            {grants.map((grant) => (
+              <li className="session-grant-row" key={grant.signature}>
+                <span className={`session-grant-kind tone-${kindTone(grant.kind)}`}>
+                  {KIND_LABEL[grant.kind]}
+                </span>
+                <div className="session-grant-body">
+                  <p className="session-grant-detail" title={grant.detail}>
+                    {grant.detail}
+                  </p>
+                  <p className="session-grant-meta">
+                    {grant.ruleTitle}
+                    {grant.cwd ? ` · ${grant.cwd}` : ''} · {formatRelativeTime(grant.grantedAt)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="ghost session-grant-revoke"
+                  onClick={() => void revoke(grant)}
+                  disabled={busy !== null}
+                >
+                  {busy === grant.signature ? '撤回中…' : '撤回'}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Modal>
+    </>
+  )
+}

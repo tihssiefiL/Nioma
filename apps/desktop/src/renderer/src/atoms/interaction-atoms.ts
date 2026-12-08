@@ -31,3 +31,14 @@ export function mergeInteractions(requests: InteractionRequest[]): void {
   }
   store().set(pendingInteractionsAtom, merged)
 }
+/**
+ * 会话授权列表的版本号。
+ *
+ * 审批结案后列表可能多一条（用户点了「本会话」），而列表本身按会话懒加载。
+ * 用一次 +1 通知已挂载的列表重新拉取，比在 App 里按会话分发事件简单。
+ */
+export const grantsRevisionAtom = atom(0)
+
+export function bumpGrantsRevision(): void {
+  store().set(grantsRevisionAtom, store().get(grantsRevisionAtom) + 1)
+}

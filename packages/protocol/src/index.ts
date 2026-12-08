@@ -196,6 +196,8 @@ export type {
   PlanDecision,
   PlanPayload,
   RiskRuleInfo,
+  SessionGrant,
+  SessionGrantKind,
 } from './interaction'
 export { describeError, ERROR_CODES } from './errors'
 export type { ErrorCode } from './errors'

@@ -13,7 +13,12 @@ import {
   themeModeAtom,
 } from './atoms/ui-atoms'
 import { isTaskCueEnabled, taskAlertsMutedAtom, taskSoundSettingsAtom } from './atoms/task-sound-atoms'
-import { addInteraction, mergeInteractions, removeInteraction } from './atoms/interaction-atoms'
+import {
+  addInteraction,
+  bumpGrantsRevision,
+  mergeInteractions,
+  removeInteraction,
+} from './atoms/interaction-atoms'
 import { markSessionUnviewed, markSessionViewed } from './atoms/session-status-atoms'
 import { ChatView } from './components/ChatView'
 import { InteractionOverlay } from './components/InteractionOverlay'
@@ -169,6 +174,8 @@ export function App(): React.JSX.Element {
       }
       if (event.type === 'interaction.resolved') {
         removeInteraction(event.interactionId)
+        // 一次审批结案可能新增一条“本会话”授权，已挂载的授权列表要重拉。
+        bumpGrantsRevision()
         return
       }
       if (event.type === 'run.started') {

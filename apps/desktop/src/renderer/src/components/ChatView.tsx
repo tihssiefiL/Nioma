@@ -95,6 +95,7 @@ import { AttachmentChip } from './AttachmentChip'
 import { AttachmentLightbox } from './AttachmentLightbox'
 import { MentionPicker, type MentionPickMode } from './MentionPicker'
 import { ContextMeter } from './ContextMeter'
+import { SessionGrants } from './SessionGrants'
 import { getGreeting, pickTip, type WelcomeMode } from '../lib/welcome'
 import { buildChangeTree, changeStats, type ChangeTreeNode } from '../lib/change-tree'
 import { formatClockTime, formatDurationMs, formatRunDuration } from '../lib/relative-time'
@@ -1095,6 +1096,8 @@ export function ChatView(): React.JSX.Element {
           </p>
         </div>
         <div className="chat-header-actions">
+          {/* 授权清单只在真有“本会话”授权时自渲染，没有时头部不添空入口。 */}
+          <SessionGrants sessionId={activeSessionId} />
           <Tooltip label="搜索对话 (⌘F)">
             <button
               type="button"

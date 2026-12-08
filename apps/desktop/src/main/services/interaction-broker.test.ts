@@ -9,7 +9,11 @@ import {
   type PlanPayload,
   type RuntimeEvent,
 } from '@nioma/protocol'
-import { InteractionBroker, type SettledInteraction } from './interaction-broker'
+import {
+  InteractionBroker,
+  PLAN_BYPASS_SIGNATURE,
+  type SettledInteraction,
+} from './interaction-broker'
 
 function approvalPayload(overrides: Partial<ApprovalPayload> = {}): ApprovalPayload {
   return {
@@ -414,5 +418,102 @@ describe('plan approval', () => {
 
     expect(broker.respond('p1', { decision: 'once' })).toBe(false)
     expect(broker.listPending()).toHaveLength(1)
+  })
+})
+
+describe('session grants', () => {
+  it('lists a "本会话" approval with the facts a human needs', async () => {
+    const { broker } = setup()
+    const pending = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))
+    broker.respond('a1', { decision: 'session' })
+    await pending
+
+    expect(broker.listGrants('session-1')).toEqual([
+      {
+        sessionId: 'session-1',
+        signature: '["/work/project","pkill -f vite"]',
+        kind: 'command',
+        detail: 'pkill -f vite',
+        cwd: '/work/project',
+        ruleTitle: '按名称杀进程',
+        grantedAt: expect.any(Number),
+      },
+    ])
+  })
+
+  it('records a write-scope grant as a path instead of a command', async () => {
+    const { broker } = setup()
+    const payload = approvalPayload({
+      signature: 'write-scope:/Users/me/Downloads',
+      rule: { id: 'sandbox-write-scope', title: '写入授权目录之外', reason: '该目录不在授权范围内。' },
+    })
+    const pending = broker.handleHostRequest(createHostRequest('a1', 'approval', payload))
+    broker.respond('a1', { decision: 'session' })
+    await pending
+
+    expect(broker.listGrants('session-1')[0]).toMatchObject({
+      kind: 'write-scope',
+      detail: '/Users/me/Downloads',
+      ruleTitle: '写入授权目录之外',
+    })
+  })
+
+  it('redacts credentials before a command reaches the grant list', async () => {
+    const { broker } = setup()
+    const payload = approvalPayload({
+      command: 'curl -H "Authorization: Bearer abc123" https://example.com',
+    })
+    const pending = broker.handleHostRequest(createHostRequest('a1', 'approval', payload))
+    broker.respond('a1', { decision: 'session' })
+    await pending
+
+    const detail = broker.listGrants('session-1')[0]?.detail ?? ''
+    expect(detail).toContain('Authorization: ***')
+    expect(detail).not.toContain('abc123')
+  })
+
+  it('asks again after the grant is revoked', async () => {
+    const { broker } = setup()
+    const signature = '["/work/project","pkill -f vite"]'
+    const first = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))
+    broker.respond('a1', { decision: 'session' })
+    await first
+
+    expect(broker.revokeGrant('session-1', signature)).toBe(true)
+    expect(broker.listGrants('session-1')).toEqual([])
+
+    const again = broker.handleHostRequest(createHostRequest('a2', 'approval', approvalPayload()))
+    expect(broker.listPending()).toHaveLength(1)
+    broker.respond('a2', { decision: 'deny' })
+    expect(await again).toMatchObject({ decision: 'deny', source: 'user' })
+  })
+
+  it('lists the plan bypass as a grant and revokes it', async () => {
+    const { broker } = setup()
+    const pending = broker.handleHostRequest(createHostRequest('p1', 'planApproval', planPayload()))
+    broker.respond('p1', { decision: 'skip-session' })
+    await pending
+
+    expect(broker.listGrants('session-1')).toEqual([
+      expect.objectContaining({ signature: PLAN_BYPASS_SIGNATURE, kind: 'plan-bypass' }),
+    ])
+
+    expect(broker.revokeGrant('session-1', PLAN_BYPASS_SIGNATURE)).toBe(true)
+    expect(broker.isPlanBypassed('session-1')).toBe(false)
+    expect(broker.listGrants('session-1')).toEqual([])
+  })
+
+  it('reports nothing for an unknown signature and drops grants with the session', async () => {
+    const { broker } = setup()
+    const pending = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))
+    broker.respond('a1', { decision: 'session' })
+    await pending
+
+    expect(broker.revokeGrant('session-1', 'nope')).toBe(false)
+    expect(broker.revokeGrant('other-session', '["/work/project","pkill -f vite"]')).toBe(false)
+    expect(broker.listGrants('other-session')).toEqual([])
+
+    broker.clearSession('session-1')
+    expect(broker.listGrants('session-1')).toEqual([])
   })
 })

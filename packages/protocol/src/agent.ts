@@ -80,6 +80,10 @@ export const AGENT_IPC = {
   CONTEXT: 'agent:context',
   /** Manually compact one session's history; the result arrives as an event. */
   COMPACT: 'agent:compact',
+  /** 本会话仍然有效的授权（“本会话”审批与方案跳过），供撤回列表读取。 */
+  GRANTS: 'agent:grants',
+  /** 撤回一条会话授权：只影响后续询问，已执行的命令不会回滚。 */
+  REVOKE_GRANT: 'agent:revoke-grant',
 } as const
 
 /**
