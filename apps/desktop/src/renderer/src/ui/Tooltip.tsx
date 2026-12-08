@@ -12,6 +12,11 @@ export interface TooltipProps {
   delay?: number
   /** Suppress the bubble entirely, e.g. while the trigger's own popover is open. */
   disabled?: boolean
+  /**
+   * `label` 是短语（动作说明）时用默认气泡；`detail` 用于多行明细，卡片更宽、
+   * 左对齐——260px 的窄气泡会把长路径拆成一堆碎片。
+   */
+  variant?: 'label' | 'detail'
 }
 
 interface BubblePosition {
@@ -36,6 +41,7 @@ export function Tooltip({
   placement = 'top',
   delay = 120,
   disabled = false,
+  variant = 'label',
 }: TooltipProps): React.JSX.Element {
   const anchorRef = useRef<HTMLSpanElement>(null)
   const timerRef = useRef<number | null>(null)
@@ -147,7 +153,7 @@ export function Tooltip({
             ref={setBubble}
             role="tooltip"
             aria-hidden="true"
-            className={`ui-tooltip${position ? ` is-${position.side}` : ' is-measuring'}`}
+            className={`ui-tooltip${variant === 'detail' ? ' is-detail' : ''}${position ? ` is-${position.side}` : ' is-measuring'}`}
             style={position ? { top: position.top, left: position.left } : undefined}
           >
             {label}

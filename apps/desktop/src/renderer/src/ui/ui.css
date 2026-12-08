@@ -1743,6 +1743,144 @@
   visibility: hidden;
 }
 
+/* 明细变体：多行列表（交付对账、交互回放）。窄气泡会把长路径拦腰拆成碎片，
+   所以这里放宽上限、左对齐，行内用列排。 */
+.ui-tooltip.is-detail {
+  max-width: min(460px, calc(100vw - 24px));
+  padding: 8px 10px 9px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.tooltip-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 240px;
+}
+
+.tooltip-detail-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* 分组之间拉一条极淡的分隔线：路径本身就是视觉噪音，不靠线分开会读成一片。 */
+.tooltip-detail-group + .tooltip-detail-group {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.tooltip-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-badge);
+  font-size: 10.5px;
+}
+
+.tooltip-detail-count {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+}
+
+.tooltip-detail-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.tooltip-detail-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* 路径用等宽字体；断行机会只留在目录分隔符后（见 PathText 的 <wbr>），
+   anywhere 仅作为超长单段的兜底。 */
+.tooltip-detail-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.tooltip-detail-dir {
+  color: var(--text-dim);
+}
+
+.tooltip-detail-name {
+  color: var(--text-body);
+}
+
+.tooltip-detail-name.is-nowrap {
+  white-space: nowrap;
+}
+
+.tooltip-detail-stat {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 4px;
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+}
+
+.tooltip-detail-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tooltip-detail-verdict {
+  flex: 0 0 auto;
+  font-weight: 600;
+}
+
+.tooltip-detail-verdict.is-ok {
+  color: var(--ok);
+}
+
+.tooltip-detail-verdict.is-deny {
+  color: var(--danger-text);
+}
+
+.tooltip-detail-target {
+  color: var(--text-body);
+}
+
+/* 说明最多两行：模型写的交付理由长短不一，不封顶会把卡片拉成一面墙。 */
+.tooltip-detail-note {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-dim);
+  font-size: 10.5px;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.tooltip-detail-answer {
+  display: flex;
+  gap: 6px;
+  padding-left: 8px;
+}
+
+.tooltip-detail-picked {
+  color: var(--text-secondary);
+}
+
+.tooltip-detail-more {
+  color: var(--text-dim);
+  font-size: 10.5px;
+}
+
 @keyframes ui-tooltip-in {
   from {
     opacity: 0;

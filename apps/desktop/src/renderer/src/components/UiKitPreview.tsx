@@ -492,9 +492,15 @@ export function UiKitPreview(): React.JSX.Element {
               禁用
             </button>
           </Tooltip>
+          <Tooltip variant="detail" label={<TooltipDetailSample />}>
+            <button type="button" className="ui-button" aria-label="明细提示">
+              明细
+            </button>
+          </Tooltip>
         </div>
         <span className="ui-kit-note">
           鼠标点击不会让气泡在焦点上复活；弹层打开时用 disabled 压住气泡，避免遮挡弹层文字。
+          variant="detail" 用于多行明细：卡片更宽、左对齐，路径只在分隔符后断行。
         </span>
       </section>
 
@@ -590,6 +596,51 @@ export function UiKitPreview(): React.JSX.Element {
         </div>
         <p className="ui-kit-note">抽屉内的下拉依然会浮在抽屉之上，不会被裁切。</p>
       </Drawer>
+    </div>
+  )
+}
+
+/** 明细气泡的示例内容：与交付对账、交互回放用的是同一套排版类。 */
+function TooltipDetailSample(): React.JSX.Element {
+  return (
+    <div className="tooltip-detail">
+      <div className="tooltip-detail-group">
+        <div className="tooltip-detail-title">
+          一致
+          <span className="tooltip-detail-count">1</span>
+        </div>
+        <div className="tooltip-detail-row">
+          <div className="tooltip-detail-main">
+            <span className="tooltip-detail-path">
+              <span className="tooltip-detail-dir">
+                apps/desktop/src/renderer/src/{<wbr />}
+              </span>
+              <span className="tooltip-detail-name">index.css</span>
+            </span>
+          </div>
+          <span className="tooltip-detail-stat">
+            <span className="change-add">+61</span>
+            <span className="change-del">−4</span>
+          </span>
+        </div>
+      </div>
+      <div className="tooltip-detail-group">
+        <div className="tooltip-detail-title">
+          声明了但没改动
+          <span className="tooltip-detail-count">1</span>
+        </div>
+        <div className="tooltip-detail-row">
+          <div className="tooltip-detail-main">
+            <span className="tooltip-detail-path">
+              <span className="tooltip-detail-dir">
+                C:/Users/yangz/.nioma-dev/sessions/2a03655e-dac2-4935-996c-a14232b4287b/generated/{<wbr />}
+              </span>
+              <span className="tooltip-detail-name">vue-skills-install.md</span>
+            </span>
+            <span className="tooltip-detail-note">只写进了说明文档，文件本身没有落盘</span>
+          </div>
+        </div>
+      </div>
     </div>
   )
 }
