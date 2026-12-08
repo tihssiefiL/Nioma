@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { basename, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import type { RiskRuleInfo } from '@nioma/protocol'
+import { isInsideBase } from './workspace'
 
 /**
  * Deterministic shell-command risk classifier.
@@ -684,10 +685,7 @@ function describeProcess(process: ProcessInfo, owned: Set<number>): string {
 }
 
 function isInsideRoots(path: string, roots: string[]): boolean {
-  return roots.some((root) => {
-    const absoluteRoot = resolve(root)
-    return path === absoluteRoot || path.startsWith(`${absoluteRoot}/`)
-  })
+  return roots.some((root) => isInsideBase(path, resolve(root)))
 }
 
 function matchPattern(pattern: string, processes: ProcessInfo[]): ProcessInfo[] {

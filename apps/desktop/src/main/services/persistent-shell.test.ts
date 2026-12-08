@@ -72,12 +72,20 @@ function fakeSpawn(): FakeChild {
   }
 }
 
-function shellFor(fake: FakeChild, allowedRoots: string[], writeRoots = allowedRoots) {
+function shellFor(
+  fake: FakeChild,
+  allowedRoots: string[],
+  writeRoots = allowedRoots,
+  platform?: NodeJS.Platform,
+  resolveShell: () => string = () => '/bin/bash',
+) {
   return new PersistentShell({
     root: allowedRoots[0]!,
     allowedRoots,
     writeRoots,
     spawnShell: () => fake.child,
+    resolveShell,
+    ...(platform ? { platform } : {}),
   })
 }
 
@@ -329,5 +337,113 @@ describe('PersistentShell output listener', () => {
 
     // 命令头在解绑之前就已经发出去了，之后的输出不再追加。
     expect(chunks.join('')).toBe('$ ls\n')
+  })
+})
+
+/**
+ * Windows: `$PWD` comes back in MSYS form (`/c/code/demo`) while grants are
+ * Windows paths, so a literal prefix comparison would reset the shell after
+ * every single command. Kept as a platform-injected case so it runs on macOS.
+ */
+describe('PersistentShell (windows)', () => {
+  const root = 'C:\\code\\demo'
+
+  it('accepts the MSYS form of the granted root', async () => {
+    const fake = fakeSpawn()
+    const shell = shellFor(fake, [root], undefined, 'win32')
+
+    const pending = shell.run('ls')
+    await tick()
+    fake.finish('a.txt', 0, '/c/code/demo')
+    const result = await pending
+
+    expect(result.cwdReset).toBeUndefined()
+    // 展示回本地形态，而不是把 `/c/...` 塞给用户。
+    expect(result.cwd).toBe(root)
+  })
+
+  it('ignores case, as the Windows filesystem does', async () => {
+    const fake = fakeSpawn()
+    const shell = shellFor(fake, [root], undefined, 'win32')
+
+    const pending = shell.run('ls')
+    await tick()
+    fake.finish('', 0, '/c/CODE/Demo')
+    const result = await pending
+
+    expect(result.cwdReset).toBeUndefined()
+  })
+
+  it('pulls the shell back to the root when it leaves the grant', async () => {
+    const fake = fakeSpawn()
+    const shell = shellFor(fake, [root], undefined, 'win32')
+
+    const pending = shell.run('cd /d/other')
+    await tick()
+    fake.finish('', 0, '/d/other')
+    const result = await pending
+
+    expect(result.cwdReset).toBe(true)
+    expect(result.cwd).toBe(root)
+    // 回项目根要 `cd /c/code/demo`：Git Bash 只认 POSIX 形态。
+    expect(fake.writes.at(-1)).toContain(`cd '/c/code/demo'`)
+  })
+
+  it('starts the shell reading commands from stdin, using the injected resolver', async () => {
+    const cwd = projectRoot()
+    const fake = fakeSpawn()
+    const calls: Array<{ file: string; args: string[] }> = []
+    const shell = new PersistentShell({
+      root: cwd,
+      allowedRoots: [cwd],
+      writeRoots: [cwd],
+      platform: 'win32',
+      // Windows 上由运行时注入 Git Bash 的真实路径（pi 的 getShellConfig）。
+      resolveShell: () => 'C:\\Program Files\\Git\\bin\\bash.exe',
+      spawnShell: ((file: string, args: string[]) => {
+        calls.push({ file, args })
+        return fake.child
+      }) as never,
+    })
+
+    const pending = shell.run('ls')
+    await tick()
+    fake.finish('', 0, cwd)
+    await pending
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.file).toBe('C:\\Program Files\\Git\\bin\\bash.exe')
+    // stdin 驱动，而不是把它当 `-c` 命令跑。
+    expect(calls[0]?.args).toEqual(['-s'])
+  })
+
+  it('explains how to get a bash instead of spawning /bin/bash on windows', async () => {
+    const cwd = projectRoot()
+    const fake = fakeSpawn()
+    const shell = new PersistentShell({
+      root: cwd,
+      allowedRoots: [cwd],
+      writeRoots: [cwd],
+      platform: 'win32',
+      spawnShell: () => fake.child,
+    })
+
+    await expect(shell.run('ls')).rejects.toThrow('Git for Windows')
+  })
+})
+
+describe('PersistentShell (windows, local-form cwd)', () => {
+  it('does not report a reset when the shell reports the local root itself', async () => {
+    const fake = fakeSpawn()
+    const shell = shellFor(fake, ['C:\\code\\demo'], undefined, 'win32')
+
+    const pending = shell.run('ls')
+    await tick()
+    // 中断/退出路径结算时传的是本地形态（配置里的项目根），不是 `$PWD`。
+    fake.finish('', 0, 'C:\\code\\demo')
+    const result = await pending
+
+    expect(result.cwdReset).toBeUndefined()
+    expect(result.cwd).toBe('C:\\code\\demo')
   })
 })

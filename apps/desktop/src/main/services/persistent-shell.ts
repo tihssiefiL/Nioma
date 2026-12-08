@@ -1,7 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { posix } from 'node:path'
 import { describeError } from '@nioma/protocol'
-import { toReal } from './workspace'
-import { isSandboxAvailable, shellQuote, wrapWithSandbox } from './granted-bash'
+import { isInsideBase, toReal } from './workspace'
+import { fromShellPath, isSandboxAvailable, shellQuote, toShellPaths, wrapWithSandbox } from './granted-bash'
 
 /**
  * 持久 shell：一个会话一条长寿命 shell，`cd`、环境变量与输出续读都能保留。
@@ -45,12 +46,28 @@ export interface PersistentShellOptions {
    * 避免把 `__NIOMA_DONE_` 片段露出给用户。标记行本身会被剥掉。
    */
   onOutput?: (chunk: string) => void
+  /**
+   * 平台（默认 `process.platform`）。只影响本类自己的判断：路径形态、是否套沙箱、
+   * 是否按 Windows 规则比较 cwd。pi 的 shell 探测仍看真实平台。测试用它把
+   * Windows 分支在 macOS 上跑起来。
+   */
+  platform?: NodeJS.Platform
+  /**
+   * 解析当前平台的 bash 可执行文件，由运行时注入（pi 的 `getShellConfig()`）。
+   *
+   * 这里不能直接 `import { getShellConfig } from '@earendil-works/pi-coding-agent'`：
+   * 仓库里对 pi 一律是类型导入或动态 `import()`，在 utilityProcess 模块初始化阶段
+   * 静态加载 pi 的入口会让 Agent Runtime 直接起不来。
+   */
+  resolveShell?: () => string
   /** 测试注入：替换真实 spawn。 */
   spawnShell?: (file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => ChildProcessWithoutNullStreams
 }
 
 /** 单条命令返回的字符上限；超出只保留尾部并注明。 */
 export const SHELL_OUTPUT_LIMIT = 20_000
+/** shell 形态的路径永远是 POSIX 写法，与宿主平台无关。 */
+const POSIX_PATH = { relative: posix.relative, isAbsolute: posix.isAbsolute }
 const DEFAULT_TIMEOUT_MS = 120_000
 const MARKER_PREFIX = '__NIOMA_DONE_'
 
@@ -150,7 +167,7 @@ export class PersistentShell {
     // cwd 越界：沙箱已经挡住越界写入，但站在外面继续跑只会让下一条命令更迷惑，
     // 所以拉回项目根并明确告知。
     if (!this.inside(result.cwd)) {
-      this.child?.stdin.write(`cd ${shellQuote(this.options.root)}\n`)
+      this.child?.stdin.write(`cd ${shellQuote(this.rootInShellForm())}\n`)
       return {
         ...result,
         cwd: this.options.root,
@@ -158,7 +175,48 @@ export class PersistentShell {
         output: `${result.output}\n[工作目录已离开授权范围（${result.cwd}），已切回项目根。]`,
       }
     }
-    return result
+    // 面板与工具结果给人看：把 shell 形态换回本地形态。
+    return { ...result, cwd: this.toLocal(result.cwd) }
+  }
+
+  /**
+   * 启动命令。
+   *
+   * macOS 用 seatbelt 包一层读 stdin 的 bash；其它平台用运行时解析出的 shell。
+   * 不能写死 `/bin/bash`：Windows 上它不存在（Node 也不做 MSYS 路径解析），
+   * 而 pi 会依次找 Git for Windows 的 `bash.exe`、`git var GIT_SHELL_PATH`、
+   * PATH 上的 bash。
+   */
+  private shellCommand(): { file: string; args: string[] } {
+    const platform = this.options.platform ?? process.platform
+    if (platform === 'darwin' && isSandboxAvailable()) {
+      return {
+        file: '/bin/bash',
+        args: ['-c', wrapWithSandbox('/bin/bash -s', this.options.writeRoots)],
+      }
+    }
+
+    let file: string
+    try {
+      file = this.options.resolveShell?.() ?? ''
+    } catch (error) {
+      throw new Error(
+        describeError('SHELL_UNAVAILABLE', error instanceof Error ? error.message : String(error)),
+      )
+    }
+    if (!file) {
+      if (platform === 'win32') {
+        throw new Error(
+          describeError(
+            'SHELL_UNAVAILABLE',
+            '需要 Git for Windows 提供的 bash：安装 Git for Windows，或把 bash 加入 PATH。',
+          ),
+        )
+      }
+      file = '/bin/bash'
+    }
+    // `-s` 让 shell 从 stdin 读命令；这也正是本类分发命令的方式。
+    return { file, args: ['-s'] }
   }
 
   private ensureChild(): void {
@@ -173,12 +231,9 @@ export class PersistentShell {
         spawn(file, args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] }) as ChildProcessWithoutNullStreams)
 
     // 与前台 bash 同一层写隔离；读与网络保持开放（工具链需要）。
-    const inner = '/bin/bash -s'
-    const wrapped = isSandboxAvailable()
-      ? wrapWithSandbox(inner, this.options.writeRoots)
-      : inner
+    const { file, args } = this.shellCommand()
 
-    const child = spawnShell('/bin/bash', ['-c', wrapped], {
+    const child = spawnShell(file, args, {
       cwd: this.options.root,
       env: {
         ...process.env,
@@ -297,17 +352,42 @@ export class PersistentShell {
   }
 
   private inside(path: string): boolean {
+    const platform = this.options.platform ?? process.platform
+
+    if (platform === 'win32') {
+      // `$PWD` 是 MSYS 形态（`/c/code/demo`），而重启结算时传进来的是本地形态
+      // （`C:\code\demo`）；两种都要能认，所以统一转成候选形态再比较。
+      // 不调 toReal：在 Windows 上用 POSIX 形态去 realpath 会解析成当前盘符下
+      // 的另一个路径。
+      const norm = (value: string): string =>
+        value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+      const candidates = toShellPaths(path, platform).map(norm)
+      return this.options.allowedRoots.some((allowed) =>
+        toShellPaths(allowed, platform).some((form) =>
+          candidates.some((candidate) => isInsideBase(candidate, norm(form), POSIX_PATH)),
+        ),
+      )
+    }
+
     try {
       const real = toReal(path)
-      const root = real === '/' ? '/' : `${real.replace(/\/+$/, '')}`
-      return this.options.allowedRoots.some((allowed) => {
-        const base = toReal(allowed)
-        return root === base || root.startsWith(`${base}/`)
-      })
+      return this.options.allowedRoots.some((allowed) => isInsideBase(real, toReal(allowed)))
     } catch {
       // 路径已不存在（例如命令把它删了）：当作越界处理，切回项目根更安全。
       return false
     }
+  }
+
+  /** shell 形态的路径转回本地形态（仅 Windows 有区别）。 */
+  private toLocal(path: string): string {
+    return fromShellPath(path, this.options.platform ?? process.platform)
+  }
+
+  /** 回归项目根时要 `cd` 的路径：Windows 上用 `/c/...` 形态，Git Bash 才认得。 */
+  private rootInShellForm(): string {
+    const platform = this.options.platform ?? process.platform
+    if (platform !== 'win32') return this.options.root
+    return toShellPaths(this.options.root, platform)[0] ?? this.options.root
   }
 
   private kill(): void {

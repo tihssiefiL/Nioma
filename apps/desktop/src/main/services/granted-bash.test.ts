@@ -16,6 +16,7 @@ import {
   primaryCommandWord,
   probeWritableInSandbox,
   shellQuote,
+  toShellPaths,
   wrapWithCwdGuard,
   wrapWithSandbox,
   writeProbeCandidates,
@@ -115,6 +116,51 @@ describe('granted bash tool', () => {
         undefined as never,
       ),
     ).rejects.toThrow('设备节点')
+  })
+})
+
+describe('toShellPaths (windows path forms)', () => {
+  it('spells a drive path the way MSYS and Cygwin do', () => {
+    expect(toShellPaths('C:\\code\\demo', 'win32')).toEqual([
+      '/c/code/demo',
+      '/cygdrive/c/code/demo',
+    ])
+  })
+
+  it('keeps a bare drive root usable', () => {
+    expect(toShellPaths('C:\\', 'win32')).toEqual(['/c', '/cygdrive/c'])
+    expect(toShellPaths('c:', 'win32')).toEqual(['/c', '/cygdrive/c'])
+  })
+
+  it('maps a UNC share to its double-slash form', () => {
+    expect(toShellPaths('\\\\server\\share\\dir', 'win32')).toEqual(['//server/share/dir'])
+  })
+
+  it('leaves POSIX paths alone', () => {
+    expect(toShellPaths('/Users/me/work', 'win32')).toEqual(['/Users/me/work'])
+    expect(toShellPaths('C:\\code\\demo', 'darwin')).toEqual(['C:\\code\\demo'])
+  })
+})
+
+describe('wrapWithCwdGuard (windows roots)', () => {
+  const script = wrapWithCwdGuard('pwd', ['C:\\code\\demo'], 'win32')
+
+  it('matches the POSIX spelling the shell actually reports', () => {
+    expect(script).toContain('"/c/code/demo/"*)')
+    expect(script).toContain('"/cygdrive/c/code/demo/"*)')
+  })
+
+  it('matches case-insensitively and restores the setting afterwards', () => {
+    expect(script).toContain('shopt -s nocasematch')
+    expect(script).toContain('shopt -u nocasematch')
+    expect(script.indexOf('shopt -u nocasematch')).toBeLessThan(
+      script.indexOf('trap __nioma_guard DEBUG'),
+    )
+  })
+
+  it('rejects a directory outside the root', () => {
+    expect(script).toContain('exit 126')
+    expect(script).not.toContain('"C:\\code\\demo/"*)')
   })
 })
 

@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { describeError } from '@nioma/protocol'
 import type { ApprovalAnswer } from '@nioma/protocol'
-import { assertInsideGrant, toReal, type WorkspaceGrant } from './workspace'
+import { assertInsideGrant, isInsideBase, toReal, type WorkspaceGrant } from './workspace'
 import {
   assessCommand,
   buildImpactPreview,
@@ -33,28 +33,111 @@ function escapeCaseLiteral(root: string): string {
 }
 
 /**
+ * POSIX spellings a Git Bash / MSYS shell may report for one Windows path.
+ *
+ * `$PWD` inside Git Bash is `/c/code/demo` while the grant root arrives as
+ * `C:\code\demo`, so a guard built from the raw root can never match and every
+ * command is rejected as an escape. Both drive forms are emitted because MSYS
+ * uses `/c/…` and Cygwin uses `/cygdrive/c/…`.
+ */
+export function toShellPaths(path: string, platform: NodeJS.Platform = process.platform): string[] {
+  if (platform !== 'win32') return [path]
+
+  const drive = /^([A-Za-z]):(?:[\\/](.*))?$/.exec(path)
+  if (drive) {
+    const letter = (drive[1] ?? '').toLowerCase()
+    const rest = (drive[2] ?? '').replace(/\\/g, '/').replace(/\/+$/, '')
+    const tail = rest ? `/${rest}` : ''
+    return [`/${letter}${tail}`, `/cygdrive/${letter}${tail}`]
+  }
+
+  // UNC share: `\\server\share\dir` becomes `//server/share/dir`.
+  if (path.startsWith('\\\\')) {
+    return [`//${path.slice(2).replace(/\\/g, '/')}`.replace(/\/+$/, '')]
+  }
+
+  return [path]
+}
+
+/**
+ * 把 shell 报回来的路径转回本地形态。Git Bash 的 `$PWD` 是 `/c/code/demo`，
+ * 而面板与工具结果里该显示 `C:\code\demo`。非 Windows 或本就已是本地
+ * 形态的路径原样返回。
+ */
+export function fromShellPath(path: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== 'win32') return path
+
+  const normalized = path.replace(/\\/g, '/')
+  const drive = /^\/(?:cygdrive\/)?([A-Za-z])(\/.*)?$/.exec(normalized)
+  if (drive) {
+    const letter = (drive[1] ?? '').toUpperCase()
+    const rest = (drive[2] ?? '').replace(/\//g, '\\')
+    return `${letter}:${rest || '\\'}`
+  }
+
+  // `//server/share` 是 UNC 路径的双斜杠形式。
+  if (normalized.startsWith('//')) {
+    return normalized.replace(/\//g, '\\')
+  }
+
+  return path
+}
+
+function guardPattern(path: string): string {
+  return `${escapeCaseLiteral(path.replace(/[\\/]+$/, ''))}/`
+}
+
+/**
  * Wrap a command with a DEBUG-trap PWD guard: before every simple command
  * (including inside functions, subshells and command substitutions, via
  * `set -T`), the working directory must stay under a granted root, otherwise
  * the shell exits 126 with a clear error. This contains `cd` escapes.
  *
+ * On Windows the roots are rewritten to their POSIX spellings (see
+ * {@link toShellPaths}) and matching becomes case-insensitive for the duration
+ * of the check, because Windows paths are case-insensitive. The `nocasematch`
+ * setting is restored before returning, so the user's own `case` statements
+ * keep their normal semantics.
+ *
  * On macOS this is additionally wrapped in a seatbelt sandbox (see
  * wrapWithSandbox) that denies writes outside granted roots. Reads outside
  * grants remain allowed so toolchains (node, git, compilers) keep working.
  */
-export function wrapWithCwdGuard(command: string, roots: string[]): string {
-  const arms = roots.map((root) => `    "${escapeCaseLiteral(root)}/"*) return ;;`).join('\n')
+export function wrapWithCwdGuard(
+  command: string,
+  roots: string[],
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const patterns = new Set<string>()
+  for (const root of roots) {
+    for (const form of platform === 'win32' ? toShellPaths(root, platform) : [root]) {
+      patterns.add(guardPattern(form))
+    }
+  }
+  const arms = (indent: string): string =>
+    [...patterns].map((pattern) => `${indent}"${pattern}"*) __nioma_in=1 ;;`).join('\n')
+  const caseInsensitive = platform === 'win32'
   return [
     'set -T',
     '__nioma_guard() {',
+    '  local __nioma_in=0 __nioma_nc=0',
+    // Windows: match like the filesystem does, then restore the setting so the
+    // command that follows keeps case-sensitive `case` semantics.
+    ...(caseInsensitive
+      ? ['  if ! shopt -q nocasematch; then shopt -s nocasematch; __nioma_nc=1; fi']
+      : []),
     '  case "$PWD/" in',
-    arms,
+    arms('    '),
     '  esac',
     // Logical PWD may use symlink aliases (e.g. /var vs /private/var on
     // macOS); fall back to the physical path before rejecting.
-    '  case "$(pwd -P)/" in',
-    arms,
-    '  esac',
+    '  if [ "$__nioma_in" = 0 ]; then',
+    '    case "$(pwd -P)/" in',
+    arms('      '),
+    '    esac',
+    '  fi',
+    ...(caseInsensitive ? ['  [ "$__nioma_nc" = 1 ] && shopt -u nocasematch'] : []),
+    '  [ "$__nioma_in" = 1 ] && return 0',
     "  printf 'NIOMA_PATH_GUARD: 工作目录越界: %s\\n' \"$PWD\" >&2",
     '  exit 126',
     '}',
@@ -511,10 +594,7 @@ const MAX_WRITE_SCOPE_ROUNDS = 3
 
 function isInsideAny(path: string, roots: readonly string[]): boolean {
   const absolute = toReal(path)
-  return roots.some((root) => {
-    const real = toReal(root)
-    return absolute === real || absolute.startsWith(`${real}/`)
-  })
+  return roots.some((root) => isInsideBase(absolute, toReal(root)))
 }
 
 function absolutePathCandidate(token: string, cwd: string): string | null {

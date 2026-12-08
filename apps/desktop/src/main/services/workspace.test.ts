@@ -1,8 +1,14 @@
 import { mkdtempSync, rmSync, symlinkSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { assertInsideGrant, assertWriteGrant, PATH_OUTSIDE_GRANT, type WorkspaceGrant } from './workspace'
+import {
+  assertInsideGrant,
+  assertWriteGrant,
+  isInsideBase,
+  PATH_OUTSIDE_GRANT,
+  type WorkspaceGrant,
+} from './workspace'
 
 let tempDir: string | null = null
 
@@ -53,5 +59,42 @@ describe('workspace grants', () => {
     const inside = join(tempDir, 'file.txt')
     expect(() => assertWriteGrant(inside, grant(tempDir, 'read'))).toThrow('GRANT_READ_ONLY')
     expect(() => assertWriteGrant(inside, grant(tempDir, 'write'))).not.toThrow()
+  })
+})
+
+/**
+ * Windows containment rules, kept as pure-path cases so they can run on macOS.
+ * The `root + '/'` prefix this replaced matched nothing on `C:\…`, which made
+ * every path under a Windows grant look like an escape.
+ */
+describe('windows containment', () => {
+  const flavour = { relative: win32.relative, isAbsolute: win32.isAbsolute }
+
+  it('accepts a child of the grant root', () => {
+    expect(isInsideBase('C:\\code\\demo\\src\\app.ts', 'C:\\code\\demo', flavour)).toBe(true)
+  })
+
+  it('accepts the root itself', () => {
+    expect(isInsideBase('C:\\code\\demo', 'C:\\code\\demo', flavour)).toBe(true)
+  })
+
+  it('ignores case and separator style, as Windows itself does', () => {
+    expect(isInsideBase('c:/CODE/demo/a.txt', 'C:\\code\\Demo', flavour)).toBe(true)
+  })
+
+  it('rejects a sibling with the same prefix', () => {
+    expect(isInsideBase('C:\\code\\demo-2\\a.txt', 'C:\\code\\demo', flavour)).toBe(false)
+  })
+
+  it('rejects a parent step and another drive', () => {
+    expect(isInsideBase('C:\\code\\other\\a.txt', 'C:\\code\\demo', flavour)).toBe(false)
+    expect(isInsideBase('D:\\code\\demo\\a.txt', 'C:\\code\\demo', flavour)).toBe(false)
+  })
+})
+
+describe('posix containment', () => {
+  it('rejects a sibling whose name starts with two dots', () => {
+    expect(isInsideBase('/work/project-2/a.txt', '/work/project')).toBe(false)
+    expect(isInsideBase('/work/project/..foo/a.txt', '/work/project')).toBe(true)
   })
 })

@@ -714,6 +714,9 @@ async function runAgent(
               .filter((grant) => grant.mode === 'write')
               .map((grant) => toReal(grant.root)),
             allowedRoots: options.grants.map((grant) => toReal(grant.root)),
+            // pi 已经在这里加载好了；由它解析 shell 路径，persistent-shell
+            // 自己不去静态加载 pi。
+            resolveShell: () => pi.getShellConfig().shell,
           })
           shell.setOutputListener(listener)
           shells.set(sessionId, shell)
