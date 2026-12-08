@@ -1,6 +1,6 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FileSecretStore } from './file-secret-store'
 
@@ -43,6 +43,14 @@ describe('FileSecretStore', () => {
     const second = new FileSecretStore(tempDir!)
     expect(second.get('ch-1')).toBeNull()
     expect(second.get('missing')).toBeNull()
+  })
+
+  it('creates the config directory when it is missing', () => {
+    const dir = join(mkdtempSync(join(tmpdir(), 'nioma-secret-')), 'nested', 'config')
+    tempDir = dirname(dir)
+    const store = new FileSecretStore(dir)
+    store.set('ch-1', 'sk-test-123')
+    expect(store.get('ch-1')).toBe('sk-test-123')
   })
 
   it('deletes a secret', () => {

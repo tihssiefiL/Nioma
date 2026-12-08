@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from './safe-file'
@@ -51,6 +51,8 @@ export class FileSecretStore implements SecretStore {
       return key
     }
 
+    // 首次启动时配置目录还不存在，必须先建目录再写 key。
+    mkdirSync(this.dir, { recursive: true })
     const key = randomBytes(KEY_BYTES)
     try {
       writeFileSync(path, key, { mode: 0o600, flag: 'wx' })
