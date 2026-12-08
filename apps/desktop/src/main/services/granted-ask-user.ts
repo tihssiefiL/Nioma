@@ -4,6 +4,16 @@ import type { AskUserAnswer, AskUserQuestion } from '@nioma/protocol'
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
 type TypeBoxModule = typeof import('typebox')
 
+/**
+ * 未形成任何答案时的 details。
+ *
+ * 四个返回分支必须给同一组字段：Pi 的工具类型按**第一处** return 推断 details，
+ * 后面的分支少一个字段就会编译不过，多一个字段又会把前一处挤成 undefined。
+ */
+function noAnswerDetails(questionCount: number, unanswered: string[]) {
+  return { answered: false, answeredCount: 0, questionCount, unanswered }
+}
+
 export interface AskUserToolOptions {
   /**
    * Ask the renderer and resolve with the answer **and its source**.
@@ -58,7 +68,7 @@ export function createAskUserTool(
       if (raw.length === 0) {
         return {
           content: [{ type: 'text' as const, text: 'ask_user 至少需要一个问题。' }],
-          details: { answered: false },
+          details: noAnswerDetails(0, []),
           isError: true,
         }
       }
@@ -97,13 +107,19 @@ export function createAskUserTool(
               text: `用户未能回答（${error instanceof Error ? error.message : String(error)}）。请基于已有信息继续，或说明需要用户补充什么。`,
             },
           ],
-          details: { answered: false },
+          details: noAnswerDetails(
+            questions.length,
+            questions.map((question) => question.header),
+          ),
           isError: true,
         }
       }
 
       const answers = Array.isArray(answer?.answers) ? answer.answers : []
-      const answered = answers.some((row) => row.length > 0)
+      const rows = questions.map((_question, index) => answers[index] ?? [])
+      const answered = rows.some((row) => row.length > 0)
+      const answeredCount = rows.filter((row) => row.length > 0).length
+      const unanswered = questions.filter((_question, index) => (rows[index] ?? []).length === 0)
 
       // Timeout is not an answer. The user is probably away, and the model must
       // not read "no reply" as "no preference" — that is how an agent ships an
@@ -129,7 +145,10 @@ export function createAskUserTool(
                 '只有在完全不依赖答案的部分仍然可做时，才先做那部分，并明确标注哪部分还缺依据。',
             },
           ],
-          details: { answered: false },
+          details: noAnswerDetails(
+            questions.length,
+            questions.map((question) => question.header),
+          ),
           isError: true,
         }
       }
@@ -142,23 +161,42 @@ export function createAskUserTool(
               text: '用户没有回答问题（已跳过或被停止）。请基于已有信息继续；不要重复追问同一问题。',
             },
           ],
-          details: { answered: false },
+          details: noAnswerDetails(
+            questions.length,
+            questions.map((question) => question.header),
+          ),
           isError: true,
         }
       }
 
+      // 部分回答是常态：用户可能只答了想答的几题。模型必须拿到每题的确切
+      // 状态，否则会把“没答”读成“同意”或者反过来把已答的再问一遍。
+      const summary =
+        unanswered.length === 0
+          ? `共 ${questions.length} 题，全部已回答`
+          : `共 ${questions.length} 题，${answeredCount} 题已回答，${unanswered.length} 题未回答`
       const rendered = questions
         .map((question, index) => {
-          const row = answers[index] ?? []
+          const row = rows[index] ?? []
           const body =
             row.length > 0 ? row.map((answer) => `- ${answer}`).join('\n') : '- （未回答）'
           return `【${question.header}】${question.question}\n${body}`
         })
         .join('\n\n')
+      const gap =
+        unanswered.length === 0
+          ? ''
+          : `\n\n未回答的问题：${unanswered.map((question) => question.header).join('、')}\n` +
+            '未回答不等于“没意见”：这些部分不要替用户假设，也不要重复追问同一问题。'
 
       return {
-        content: [{ type: 'text' as const, text: `用户回答：\n${rendered}` }],
-        details: { answered: true },
+        content: [{ type: 'text' as const, text: `用户回答（${summary}）：\n${rendered}${gap}` }],
+        details: {
+          answered: true,
+          answeredCount,
+          questionCount: questions.length,
+          unanswered: unanswered.map((question) => question.header),
+        },
       }
     },
   })

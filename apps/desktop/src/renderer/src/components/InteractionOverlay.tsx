@@ -206,35 +206,54 @@ function AskUserDialog({
   const [selected, setSelected] = useState<Record<string, string[]>>({})
   const [custom, setCustom] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
+  /** 一次只显示一题：题多了堆在一个滚动区里，用户很难看出自己答了哪几题。 */
+  const [step, setStep] = useState(0)
+  /**
+   * ask：逐题作答；review：提交前复核；skip：全部跳过的确认。
+   *
+   * 跳过与提交都是“交卷”，都先过一道确认。确认放在卡片内部而不是弹 ui 的
+   * confirm：那个弹层的 z-index 低于本弹层的遮罩，会被盖住点不到。
+   */
+  const [mode, setMode] = useState<'ask' | 'review' | 'skip'>('ask')
+  const reviewing = mode === 'review'
   const remaining = useCountdown(payload.expiresAt)
 
+  const questions = payload.questions
+  const total = questions.length
+  const index = Math.min(step, Math.max(0, total - 1))
+  const currentQuestion = questions[index]
+
+  /** 某一题的最终答案：选中的选项 + 自定义输入（去重后）。 */
+  function answerFor(question: AskUserQuestion): string[] {
+    const row = [...(selected[question.id] ?? [])]
+    const extra = (custom[question.id] ?? '').trim()
+    if (extra && !row.includes(extra)) row.push(extra)
+    return row
+  }
+
+  const answers = questions.map(answerFor)
+  const unanswered = questions.filter((_question, position) => (answers[position] ?? []).length === 0)
+
   function toggle(question: AskUserQuestion, label: string): void {
-    setSelected((current) => {
-      const row = current[question.id] ?? []
-      if (question.multiple) {
-        return {
-          ...current,
-          [question.id]: row.includes(label) ? row.filter((item) => item !== label) : [...row, label],
-        }
-      }
-      return { ...current, [question.id]: row.includes(label) ? [] : [label] }
-    })
+    const row = selected[question.id] ?? []
+    const next = question.multiple
+      ? row.includes(label)
+        ? row.filter((item) => item !== label)
+        : [...row, label]
+      : row.includes(label)
+        ? []
+        : [label]
+    setSelected((current) => ({ ...current, [question.id]: next }))
+    // 单选题点完就没有别的要填了，直接进下一题；多选要等用户自己点完，
+    // 自定义输入也不能被抢跑。取消选择（next 为空）不前进。
+    if (!question.multiple && next.length > 0 && index < total - 1) setStep(index + 1)
   }
 
-  function buildAnswers(): string[][] {
-    return payload.questions.map((question) => {
-      const row = [...(selected[question.id] ?? [])]
-      const extra = (custom[question.id] ?? '').trim()
-      if (extra && !row.includes(extra)) row.push(extra)
-      return row
-    })
-  }
-
-  async function submit(answers: string[][]): Promise<void> {
+  async function submit(rows: string[][]): Promise<void> {
     if (busy) return
     setBusy(true)
     try {
-      const ok = await window.nioma.agent.respond(interactionId, { answers })
+      const ok = await window.nioma.agent.respond(interactionId, { answers: rows })
       if (ok) removeInteraction(interactionId)
     } catch {
       // Keep the form visible on transport errors.
@@ -243,13 +262,30 @@ function AskUserDialog({
     }
   }
 
+  /** 全部跳过也是一次提交，同样先确认：跳过的含义是“一题都不答”。 */
+  function skipAll(): void {
+    setMode('skip')
+  }
+
   return (
     <div className="interaction-backdrop" role="presentation">
       <section className="interaction-card ask" role="dialog" aria-modal="true" aria-label="补充信息">
         <header className="interaction-head">
           <div>
-            <h2>Nioma 想确认几件事</h2>
-            <p className="interaction-rule">回答会直接进入模型的下一轮思考</p>
+            <h2>
+              {mode === 'review'
+                ? '确认提交回答'
+                : mode === 'skip'
+                  ? '跳过这些提问？'
+                  : 'Nioma 想确认几件事'}
+            </h2>
+            <p className="interaction-rule">
+              {mode === 'review'
+                ? '确认前可以返回修改；未回答的题会明确标记给模型'
+                : mode === 'skip'
+                  ? '跳过等于一题都不答，模型不会替你假设'
+                  : '回答会直接进入模型的下一轮思考'}
+            </p>
             <InteractionSource sessionId={payload.sessionId} />
           </div>
           {remaining !== null ? (
@@ -259,61 +295,184 @@ function AskUserDialog({
           ) : null}
         </header>
 
-        <div className="interaction-questions">
-          {payload.questions.map((question) => (
-            <fieldset key={question.id} className="interaction-question">
-              <legend>{question.header}</legend>
-              <p>{question.question}</p>
-              {question.options && question.options.length > 0 ? (
-                <div className="interaction-options" role="group" aria-label={question.header}>
-                  {question.options.map((option) => {
-                    const active = (selected[question.id] ?? []).includes(option.label)
-                    return (
-                      <button
-                        key={option.label}
-                        type="button"
-                        className={`interaction-option${active ? ' active' : ''}`}
-                        aria-pressed={active}
-                        onClick={() => toggle(question, option.label)}
-                        disabled={busy}
-                      >
-                        <span className="interaction-option-label">{option.label}</span>
-                        {option.description ? (
-                          <span className="interaction-option-desc">{option.description}</span>
-                        ) : null}
-                      </button>
-                    )
-                  })}
-                </div>
-              ) : null}
-              {question.allowCustom !== false ? (
-                <input
-                  className="interaction-custom"
-                  type="text"
-                  value={custom[question.id] ?? ''}
-                  placeholder={question.options?.length ? '或输入自定义答案' : '输入你的回答'}
-                  onChange={(event) =>
-                    setCustom((current) => ({ ...current, [question.id]: event.target.value }))
-                  }
-                  disabled={busy}
-                />
-              ) : null}
-            </fieldset>
-          ))}
-        </div>
+        {total > 1 ? (
+          <nav className="interaction-steps" aria-label="问题进度">
+            <ol>
+              {questions.map((question, position) => {
+                const done = (answers[position] ?? []).length > 0
+                const active = position === index && mode === 'ask'
+                return (
+                  <li key={question.id}>
+                    <button
+                      type="button"
+                      className={`interaction-step${active ? ' active' : ''}${done ? ' done' : ''}`}
+                      aria-current={active ? 'step' : undefined}
+                      aria-label={`第 ${position + 1} 题：${question.header}${done ? '（已回答）' : '（未回答）'}`}
+                      onClick={() => {
+                        setMode('ask')
+                        setStep(position)
+                      }}
+                      disabled={busy}
+                    >
+                      {position + 1}
+                    </button>
+                  </li>
+                )
+              })}
+            </ol>
+            <span className="interaction-step-count">
+              第 {index + 1} / {total} 题
+            </span>
+          </nav>
+        ) : null}
+
+        {mode === 'skip' ? (
+          <div className="interaction-review">
+            <p className="interaction-review-warning">
+              将不提交任何回答：{total} 个问题都会标记为未回答，模型会收到「用户跳过」。
+            </p>
+            <ul className="interaction-review-list">
+              {questions.map((question) => (
+                <li key={question.id}>
+                  <span className="interaction-review-head">{question.header}</span>
+                  <span className="interaction-review-missing">未回答</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : reviewing ? (
+          <div className="interaction-review">
+            {unanswered.length > 0 ? (
+              <p className="interaction-review-warning">
+                还有 {unanswered.length} 个问题没有回答：
+                {unanswered.map((item) => item.header).join('、')}。提交后这些题会以「未回答」
+                进入模型，模型不会替你假设。
+              </p>
+            ) : (
+              <p className="interaction-review-ok">全部 {total} 个问题都已回答。</p>
+            )}
+            <ul className="interaction-review-list">
+              {questions.map((question, position) => {
+                const row = answers[position] ?? []
+                return (
+                  <li key={question.id}>
+                    <span className="interaction-review-head">{question.header}</span>
+                    {row.length > 0 ? (
+                      <span className="interaction-review-values">{row.join('、')}</span>
+                    ) : (
+                      <span className="interaction-review-missing">未回答</span>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
+        ) : currentQuestion ? (
+          <fieldset className="interaction-question">
+            <legend>{currentQuestion.header}</legend>
+            <p>{currentQuestion.question}</p>
+            {currentQuestion.options && currentQuestion.options.length > 0 ? (
+              <div className="interaction-options" role="group" aria-label={currentQuestion.header}>
+                {currentQuestion.options.map((option) => {
+                  const active = (selected[currentQuestion.id] ?? []).includes(option.label)
+                  return (
+                    <button
+                      key={option.label}
+                      type="button"
+                      className={`interaction-option${active ? ' active' : ''}`}
+                      aria-pressed={active}
+                      onClick={() => toggle(currentQuestion, option.label)}
+                      disabled={busy}
+                    >
+                      <span className="interaction-option-label">{option.label}</span>
+                      {option.description ? (
+                        <span className="interaction-option-desc">{option.description}</span>
+                      ) : null}
+                    </button>
+                  )
+                })}
+              </div>
+            ) : null}
+            {currentQuestion.allowCustom !== false ? (
+              <input
+                className="interaction-custom"
+                type="text"
+                value={custom[currentQuestion.id] ?? ''}
+                placeholder={currentQuestion.options?.length ? '或输入自定义答案' : '输入你的回答'}
+                onChange={(event) =>
+                  setCustom((current) => ({ ...current, [currentQuestion.id]: event.target.value }))
+                }
+                disabled={busy}
+              />
+            ) : null}
+          </fieldset>
+        ) : null}
 
         <div className="interaction-actions">
-          <button type="button" className="ghost" onClick={() => void submit([])} disabled={busy}>
-            跳过
-          </button>
-          <button
-            type="button"
-            className="primary"
-            onClick={() => void submit(buildAnswers())}
-            disabled={busy}
-          >
-            提交回答
-          </button>
+          {mode === 'review' ? (
+            <>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setMode('ask')}
+                disabled={busy}
+              >
+                返回修改
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void submit(answers)}
+                disabled={busy}
+              >
+                确认提交
+              </button>
+            </>
+          ) : mode === 'skip' ? (
+            <>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setMode('ask')}
+                disabled={busy}
+              >
+                返回修改
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void submit(questions.map(() => []))}
+                disabled={busy}
+              >
+                确认跳过
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" className="ghost" onClick={() => skipAll()} disabled={busy}>
+                全部跳过
+              </button>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setStep(index - 1)}
+                disabled={busy || index === 0}
+              >
+                上一题
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  if (index < total - 1) setStep(index + 1)
+                  else setMode('review')
+                }}
+                disabled={busy}
+              >
+                {index < total - 1 ? '下一题' : '提交回答'}
+              </button>
+            </>
+          )}
         </div>
       </section>
     </div>

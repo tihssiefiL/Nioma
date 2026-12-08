@@ -5720,14 +5720,108 @@ body.is-resizing .workspace {
   padding: 8px 14px;
 }
 
-.interaction-questions {
+/* 一次只显示一题：题一多，堆在一个滚动区里就看不出自己答了哪几题。 */
+.interaction-steps {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.interaction-steps ol {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.interaction-step {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-button);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.interaction-step.done {
+  color: var(--text);
+}
+
+.interaction-step.active {
+  border-color: var(--accent);
+  background: var(--bg-active);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+
+.interaction-step-count {
+  color: var(--text-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.interaction-steps + .interaction-question {
+  margin-top: 14px;
+}
+
+/* 提交前的复核：把每题答案和未回答项摆在一起再确认。 */
+.interaction-review {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  background: var(--bg-card);
+}
+
+.interaction-review-warning {
+  margin: 0 0 10px;
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.interaction-review-ok {
+  margin: 0 0 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.interaction-review-list {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  max-height: 52vh;
-  overflow: auto;
-  padding-right: 4px;
-  margin-top: 16px;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.interaction-review-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.interaction-review-head {
+  flex: none;
+  min-width: 5em;
+  color: var(--text-faint);
+}
+
+.interaction-review-values {
+  color: var(--text);
+  word-break: break-word;
+}
+
+.interaction-review-missing {
+  color: var(--warn);
 }
 
 .interaction-question {

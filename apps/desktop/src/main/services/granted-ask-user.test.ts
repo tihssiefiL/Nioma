@@ -73,10 +73,29 @@ describe('ask_user tool', () => {
     expect(asked[1]?.allowCustom).toBe(false)
 
     const text = result.content[0]?.text ?? ''
-    expect(text).toContain('用户回答：')
+    expect(text).toContain('用户回答（共 2 题，全部已回答）：')
     expect(text).toContain('- 本地优先')
     expect(text).toContain('- 方案 A')
     expect(text).toContain('- 方案 B')
+    // 全部答完就不该出现“未回答”的提示。
+    expect(text).not.toContain('未回答的问题：')
+  })
+
+  it('tells the model which questions were answered and which were not', async () => {
+    const { tool } = setup(() => answered([['本地'], []]))
+    const result = await execute(tool, {
+      questions: [
+        { header: '部署方式', question: '选哪种部署？' },
+        { header: '是否迁移', question: '要迁移旧数据吗？' },
+      ],
+    })
+
+    expect(result.isError).toBeUndefined()
+    const text = result.content[0]?.text ?? ''
+    expect(text).toContain('用户回答（共 2 题，1 题已回答，1 题未回答）：')
+    expect(text).toContain('【是否迁移】要迁移旧数据吗？\n- （未回答）')
+    expect(text).toContain('未回答的问题：是否迁移')
+    expect(text).toContain('不要替用户假设')
   })
 
   it('caps the question list at six', async () => {
