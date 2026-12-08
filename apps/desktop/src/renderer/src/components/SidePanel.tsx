@@ -53,6 +53,7 @@ import { subscribeAgentEvents } from '../lib/agent-events'
 import { notifyAttachmentsChanged, MAX_ATTACHMENT_BYTES, readFileAsBase64, subscribeAttachmentsChanged } from '../lib/attachments'
 import { planDrop, type DropCandidate } from '../lib/reference-drop'
 import { formatIpcError } from '../lib/ipc-error'
+import { centerTabInStrip } from '../lib/tab-strip'
 import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
 import { ChangesTab } from './ChangesTab'
 import { TodoTab } from './TodoTab'
@@ -233,10 +234,13 @@ export function SidePanel(): React.JSX.Element | null {
                 role="tab"
                 aria-selected={!activePreview && activeTab === entry.id}
                 className={`side-tab${!activePreview && activeTab === entry.id ? ' active' : ''}`}
-                onClick={() => {
+                onClick={(event) => {
                   setTab(entry.id)
                   // 切回固定 Tab 时正文让给目录/改动/记忆/待办，预览标签仍留在顶栏。
                   clearActivePreview()
+                  // 点击就把它滚到标签条中间：窄面板或标签很多时，
+                  // 只「滚进视野」会贴在边缘，看不出当前在整条里的位置。
+                  centerTabInStrip(tabStripRef.current, event.currentTarget)
                 }}
               >
                 {entry.label}
@@ -250,6 +254,7 @@ export function SidePanel(): React.JSX.Element | null {
                 activeId={activePreview?.id ?? null}
                 onActivate={activatePreview}
                 onClose={closePreview}
+                stripRef={tabStripRef}
               />
             </div>
           ) : null}

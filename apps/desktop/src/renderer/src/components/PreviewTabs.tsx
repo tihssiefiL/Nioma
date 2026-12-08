@@ -18,6 +18,7 @@ import { detectLanguage } from '../lib/syntax-highlight'
 import { CodeBlock, MarkdownPreview } from './FilePreview'
 import { subscribeAttachmentsChanged } from '../lib/attachments'
 import { formatIpcError } from '../lib/ipc-error'
+import { centerTabInStrip } from '../lib/tab-strip'
 import { openPreviewTabWithSystem, revealPreviewTabInFileManager } from '../lib/preview-actions'
 import { Tooltip, notify } from '../ui'
 
@@ -30,20 +31,22 @@ export function PreviewTabStrip({
   activeId,
   onActivate,
   onClose,
+  stripRef,
 }: {
   tabs: PreviewTab[]
   activeId: string | null
   onActivate: (id: string) => void
   onClose: (id: string) => void
+  /** 标签条滚动容器（固定 Tab 与预览标签共用）。 */
+  stripRef?: React.RefObject<HTMLElement | null>
 }): React.JSX.Element {
   const activeRef = useRef<HTMLDivElement | null>(null)
 
-  // 标签多了以后条会横向滚动：激活项必须自动滚进视野，否则切换后看不到当前标签。
+  // 标签多了以后条会横向滚动：激活项要滚到条的水平中间，否则切换后
+  // 标签贴在边缘，看不出当前在整条里的位置。
   useEffect(() => {
-    const element = activeRef.current
-    if (!element) return
-    element.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [activeId, tabs.length])
+    centerTabInStrip(stripRef?.current, activeRef.current)
+  }, [activeId, stripRef])
 
   return (
     <>
@@ -57,7 +60,11 @@ export function PreviewTabStrip({
           data-preview-kind={tab.kind}
           className={`side-preview-tab${activeId === tab.id ? ' active' : ''}`}
           title={tab.label}
-          onClick={() => onActivate(tab.id)}
+          onClick={(event) => {
+            // 点击已激活的标签不会触发上面的 effect，这里也要把它带回中间。
+            centerTabInStrip(stripRef?.current, event.currentTarget)
+            onActivate(tab.id)
+          }}
           onKeyDown={(event) => {
             if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault()
