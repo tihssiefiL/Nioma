@@ -27,7 +27,8 @@
 
 ```bash
 bun install
-bun run dev        # 启动桌面应用
+bun run dev        # 启动桌面应用（开发态数据在 ~/.nioma-dev）
+bun run dev:reset  # 模拟首次安装：备份并清空开发数据目录后启动 dev
 bun run typecheck  # tsc --noEmit
 bun run test       # vitest run
 bun run build      # electron-vite build
@@ -35,6 +36,8 @@ bun run smoke      # Electron 冒烟：启动 + IPC + 引导 + 快捷键 + 主�
 bun run e2e        # 真实模型端到端（需已保存 Key）
 bun run dist:mac   # 打包 macOS arm64 DMG（未签名）
 ```
+
+开发态读写 `~/.nioma-dev`（`NIOMA_DEV=1`），正式安装读写 `~/.nioma`，两者互不影响。`bun run dev:reset` 默认把开发目录改名备份而非删除，加 `--purge` 才不留备份，目标是正式目录时必须加 `--force`。
 
 ## 验证
 

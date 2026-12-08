@@ -13,6 +13,7 @@
   ],
   "scripts": {
     "dev": "bun --filter @nioma/desktop dev",
+    "dev:reset": "bun run scripts/dev-reset.ts",
     "build": "bun --filter @nioma/desktop build",
     "dist:mac": "bun --filter @nioma/desktop dist:mac",
     "dist:win": "bun --filter @nioma/desktop dist:win",

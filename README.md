@@ -134,7 +134,8 @@ Nioma 只做一条主链路：
 
 ```bash
 bun install
-bun run dev        # 启动桌面应用
+bun run dev        # 启动桌面应用（开发态数据在 ~/.nioma-dev，不碰正式配置）
+bun run dev:reset  # 模拟首次安装：备份并清空开发数据目录，然后重启 dev
 bun run typecheck  # 类型检查
 bun run test       # 单元测试
 bun run build      # 构建
@@ -145,6 +146,8 @@ bun run cold-start # 打包产物冷启动 + 真实模型单轮（需先 dist:ma
 ```
 
 > 设计与实施文档在 `../Nioma-doc/`。
+
+`bun run dev` 读写 `~/.nioma-dev`，正式安装用的 `~/.nioma` 不会被动到。`bun run dev:reset` 默认把开发目录改名备份成 `~/.nioma-dev.bak-<时间戳>` 再重启 dev，启动后没有渠道、项目、会话与偏好，走的就是全新安装的引导流程；加 `--purge` 不留备份，加 `--no-dev` 只清理不启动，`--force` 才允许动正式目录。
 
 ## 已知限制
 
