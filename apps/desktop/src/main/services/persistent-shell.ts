@@ -67,7 +67,7 @@ export interface PersistentShellOptions {
 /** 单条命令返回的字符上限；超出只保留尾部并注明。 */
 export const SHELL_OUTPUT_LIMIT = 20_000
 /** shell 形态的路径永远是 POSIX 写法，与宿主平台无关。 */
-const POSIX_PATH = { relative: posix.relative, isAbsolute: posix.isAbsolute }
+const POSIX_PATH = { relative: posix.relative, isAbsolute: posix.isAbsolute, sep: posix.sep }
 const DEFAULT_TIMEOUT_MS = 120_000
 const MARKER_PREFIX = '__NIOMA_DONE_'
 

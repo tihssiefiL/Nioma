@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, symlinkSync, mkdirSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join, win32 } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { canCreateSymlink } from '../../testing/symlink'
 import {
   assertInsideGrant,
   assertWriteGrant,
@@ -41,7 +42,8 @@ describe('workspace grants', () => {
     expect(() => assertInsideGrant('/etc/passwd', grant(tempDir!))).toThrow(PATH_OUTSIDE_GRANT)
   })
 
-  it('rejects a symlink that escapes the root', () => {
+  // Windows 创建 symlink 需要开发者模式/管理员权限，拿不到权限时跳过。
+  it.skipIf(!canCreateSymlink())('rejects a symlink that escapes the root', () => {
     const outer = mkdtempSync(join(tmpdir(), 'nioma-outer-'))
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-g-'))
     writeFileSync(join(outer, 'secret.txt'), 'x')
@@ -68,7 +70,7 @@ describe('workspace grants', () => {
  * every path under a Windows grant look like an escape.
  */
 describe('windows containment', () => {
-  const flavour = { relative: win32.relative, isAbsolute: win32.isAbsolute }
+  const flavour = { relative: win32.relative, isAbsolute: win32.isAbsolute, sep: win32.sep }
 
   it('accepts a child of the grant root', () => {
     expect(isInsideBase('C:\\code\\demo\\src\\app.ts', 'C:\\code\\demo', flavour)).toBe(true)

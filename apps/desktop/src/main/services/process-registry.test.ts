@@ -40,7 +40,9 @@ function appendStart(registry: ProcessRegistry, pid: number, pgid: number, label
 }
 
 describe('ProcessRegistry', () => {
-  it('tracks only live groups and resolves labels', async () => {
+  // README 已声明当前仅支持 macOS：该用例需要真实 bash 与 POSIX 进程组，
+  // Windows 上跳过而不是伪装通过。
+  it.skipIf(process.platform === 'win32')('tracks only live groups and resolves labels', async () => {
     const registry = makeRegistry()
     const child = spawn('bash', ['-c', 'sleep 30'], {
       detached: true,
@@ -103,7 +105,7 @@ describe('process registry housekeeping', () => {
 })
 
 describe('processRegistrationPrelude', () => {
-  it('records the shell pid and process group', async () => {
+  it.skipIf(process.platform === 'win32')('records the shell pid and process group', async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-procreg-prelude-'))
     const registryPath = join(tempDir, 'pid.tsv')
     const script = `${processRegistrationPrelude(registryPath, 'echo hi')}\necho ok`

@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, resolve } from 'node:path'
+import { basename, parse, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import type { RiskRuleInfo } from '@nioma/protocol'
 import { isInsideBase } from './workspace'
@@ -431,6 +431,9 @@ function criticalTarget(target: string, cwd: string): boolean {
   }
   const absolute = resolve(cwd, expanded)
   if (CRITICAL_ROOTS.includes(absolute)) return true
+  // 任何文件系统根都是毁灭性的删除目标，包括 Windows 的 `C:\`：POSIX 根
+  // 已被 CRITICAL_ROOTS 覆盖，这里补上「没有父目录」这一平台无关的判定。
+  if (parse(absolute).root === absolute) return true
   if (absolute === homedir()) return true
   return false
 }

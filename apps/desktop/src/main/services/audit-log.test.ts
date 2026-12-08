@@ -26,7 +26,7 @@ describe('redactSecrets', () => {
 describe('auditFilePath', () => {
   it('stamps the local date as YYYY-MM-DD.jsonl', () => {
     const ts = new Date(2026, 11, 4, 18, 0, 0).getTime()
-    expect(auditFilePath(ts, '/cfg/audit')).toBe('/cfg/audit/2026-12-04.jsonl')
+    expect(auditFilePath(ts, '/cfg/audit')).toBe(join('/cfg/audit', '2026-12-04.jsonl'))
   })
 })
 

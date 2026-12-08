@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { SkillMeta } from '@nioma/protocol'
+import { canCreateSymlink } from '../../testing/symlink'
 import {
   parseSkillMarkdown,
   SKILL_STALE_MS,
@@ -456,19 +457,27 @@ describe('skill resources', () => {
     expect(() => store.loadResource('ghost', 'note.txt')).toThrow(/SKILL_NOT_FOUND/)
   })
 
-  it('loadResource rejects symlink escape, binary content and oversized files', () => {
+  it('loadResource rejects binary content and oversized files', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    writeFileSync(join(root, 'demo', 'bin.dat'), Buffer.from([0x41, 0x00, 0x42]))
+    writeFileSync(join(root, 'demo', 'big.txt'), 'x'.repeat(1024 * 1024 + 1))
+    const store = makeStore(root)
+
+    expect(() => store.loadResource('demo', 'bin.dat')).toThrow(/SKILL_RESOURCE_INVALID/)
+    expect(() => store.loadResource('demo', 'big.txt')).toThrow(/SKILL_RESOURCE_TOO_LARGE/)
+  })
+
+  // Windows 创建 symlink 需要开发者模式/管理员权限，拿不到权限时跳过。
+  it.skipIf(!canCreateSymlink())('loadResource rejects a symlink escaping the skill root', () => {
     const root = makeRoot()
     writeSkill(root, 'demo', 'd', 'body')
     const outside = join(root, 'outside.txt')
     writeFileSync(outside, 'secret')
     symlinkSync(outside, join(root, 'demo', 'link.txt'))
-    writeFileSync(join(root, 'demo', 'bin.dat'), Buffer.from([0x41, 0x00, 0x42]))
-    writeFileSync(join(root, 'demo', 'big.txt'), 'x'.repeat(1024 * 1024 + 1))
     const store = makeStore(root)
 
     expect(() => store.loadResource('demo', 'link.txt')).toThrow(/SKILL_RESOURCE_INVALID/)
-    expect(() => store.loadResource('demo', 'bin.dat')).toThrow(/SKILL_RESOURCE_INVALID/)
-    expect(() => store.loadResource('demo', 'big.txt')).toThrow(/SKILL_RESOURCE_TOO_LARGE/)
   })
 
   it('multi-file install replaces the whole directory; md-only keeps resources', () => {

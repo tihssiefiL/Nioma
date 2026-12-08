@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { describeError } from '@nioma/protocol'
 
 const PATH_OUTSIDE_GRANT = 'PATH_OUTSIDE_GRANT'
@@ -15,18 +15,20 @@ export interface WorkspaceGrant {
 export interface PathFlavour {
   relative: (from: string, to: string) => string
   isAbsolute: (path: string) => boolean
+  sep: string
 }
 
-const PLATFORM_PATH: PathFlavour = { relative, isAbsolute }
+const PLATFORM_PATH: PathFlavour = { relative, isAbsolute, sep }
 
 /**
  * Whether `target` is `base` itself or lives under it.
  *
- * Compared through `relative()` instead of string prefixes: a prefix such as
- * `root + '/'` never matches on Windows, where the separator is `\`, and it
- * would also accept a sibling like `/work/project-2` for the root
- * `/work/project`. `path.win32` additionally compares case-insensitively,
- * which matches how Windows itself resolves paths.
+ * Compared through `relative()` instead of a string prefix: a hardcoded `'/'`
+ * separator never matches on Windows, where paths use `\`, and `realpathSync`
+ * there preserves the on-disk casing while `relative` compares
+ * case-insensitively — which is how Windows itself resolves paths. A prefix
+ * check would also accept a sibling such as `/work/project-2` for the root
+ * `/work/project`; here only a real parent step (`..`) counts as outside.
  */
 export function isInsideBase(
   target: string,
@@ -38,7 +40,7 @@ export function isInsideBase(
   // A different drive (win32) yields an absolute path back.
   if (flavour.isAbsolute(rel)) return false
   // `..foo` is a legitimate child name; only a real parent step is outside.
-  return rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\')
+  return rel !== '..' && !rel.startsWith(`..${flavour.sep}`)
 }
 
 export function toReal(path: string): string {
@@ -75,18 +77,14 @@ export function assertInsideGrant(
   grants: WorkspaceGrant[],
 ): { grant: WorkspaceGrant; absolute: string; rel: string } {
   const absolute = toReal(path)
-  const hit = grants.find((grant) => isInsideBase(absolute, toReal(grant.root)))
 
-  if (!hit) {
-    throw new Error(describeError('PATH_OUTSIDE_GRANT', path))
+  for (const grant of grants) {
+    const root = toReal(grant.root)
+    if (!isInsideBase(absolute, root)) continue
+    return { grant, absolute, rel: relative(root, absolute) }
   }
 
-  const root = toReal(hit.root)
-  return {
-    grant: hit,
-    absolute,
-    rel: relative(root, absolute),
-  }
+  throw new Error(describeError('PATH_OUTSIDE_GRANT', path))
 }
 
 export function assertWriteGrant(path: string, grants: WorkspaceGrant[]): void {

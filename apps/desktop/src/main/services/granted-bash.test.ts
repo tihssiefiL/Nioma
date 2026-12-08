@@ -36,8 +36,14 @@ afterEach(() => {
   tempDir = null
 })
 
+/**
+ * README 已声明当前仅支持 macOS：这些用例依赖 POSIX 路径语义与真实 bash
+ * （`/bin/bash`、`/dev`、`/etc`），Windows 上跳过而不是伪装通过。
+ */
+const itPosix = it.skipIf(process.platform === 'win32')
+
 describe('assertSafeCommand', () => {
-  it('blocks destructive root commands', () => {
+  itPosix('blocks destructive root commands', () => {
     expect(() => assertSafeCommand('rm -rf /')).toThrow('BLOCKED_COMMAND')
     expect(() => assertSafeCommand('sudo rm -rf /')).toThrow('BLOCKED_COMMAND')
     expect(() => assertSafeCommand('mkfs.ext4 /dev/sda1')).toThrow('BLOCKED_COMMAND')
@@ -51,7 +57,7 @@ describe('assertSafeCommand', () => {
 })
 
 describe('granted bash tool', () => {
-  it('runs a command in the granted root', async () => {
+  itPosix('runs a command in the granted root', async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
     const tool = createGrantedBashTool(grants(tempDir!), pi)
 
@@ -175,7 +181,7 @@ describe('wrapWithCwdGuard (real bash)', () => {
     }
   }
 
-  it('allows commands and cd inside the granted root', () => {
+  itPosix('allows commands and cd inside the granted root', () => {
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-guard-'))
     const root = realpathSync(tempDir)
     mkdirSync(join(root, 'sub'))
@@ -184,7 +190,7 @@ describe('wrapWithCwdGuard (real bash)', () => {
     expect(run(root, 'cd sub && pwd').stdout).toContain('sub')
   })
 
-  it('blocks cd escapes including subshells and command substitution', () => {
+  itPosix('blocks cd escapes including subshells and command substitution', () => {
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-guard-'))
     const root = realpathSync(tempDir)
 
@@ -206,7 +212,7 @@ describe('wrapWithCwdGuard (real bash)', () => {
     expect(substitution.stdout.trim()).toBe('')
   })
 
-  it('accepts symlink aliases via the physical-path fallback', () => {
+  itPosix('accepts symlink aliases via the physical-path fallback', () => {
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-guard-'))
     const logical = tempDir // /var/folders/... on macOS
     const physical = realpathSync(tempDir) // /private/var/folders/...
@@ -216,7 +222,7 @@ describe('wrapWithCwdGuard (real bash)', () => {
     expect(result.status).toBe(0)
   })
 
-  it('handles roots with spaces and dollar signs', () => {
+  itPosix('handles roots with spaces and dollar signs', () => {
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-guard-'))
     mkdirSync(join(tempDir, 'a b$c'))
     const tricky = realpathSync(join(tempDir, 'a b$c'))
@@ -329,7 +335,7 @@ describe('sandbox profile helpers', () => {
 })
 
 describe('write-scope detection', () => {
-  it('extracts absolute paths, expands ~, and ignores relative paths', () => {
+  itPosix('extracts absolute paths, expands ~, and ignores relative paths', () => {
     expect(extractAbsoluteCandidates('rm /project/a.png', '/project')).toEqual(['/project/a.png'])
     expect(extractAbsoluteCandidates('touch ~/Downloads/x.png', '/project')).toEqual([
       join(homedir(), 'Downloads/x.png'),
@@ -383,7 +389,7 @@ describe('write-scope detection', () => {
     }
   })
 
-  it('treats the device tree, home and system trees as protected write roots', () => {
+  itPosix('treats the device tree, home and system trees as protected write roots', () => {
     expect(isProtectedWriteRoot('/dev')).toBe(true)
     expect(isProtectedWriteRoot('/etc')).toBe(true)
     expect(isProtectedWriteRoot('/private/var')).toBe(true)
@@ -391,7 +397,7 @@ describe('write-scope detection', () => {
     expect(isProtectedWriteRoot(join(homedir(), 'Downloads'))).toBe(false)
   })
 
-  it('recognizes device nodes', () => {
+  itPosix('recognizes device nodes', () => {
     expect(isDeviceNode('/dev/null')).toBe(true)
     expect(isDeviceNode(process.execPath)).toBe(false)
   })
@@ -595,7 +601,7 @@ describe('write-scope approval', () => {
  * 保证人看到的与模型拿到的是同一份数据。
  */
 describe('granted bash display mirror', () => {
-  it('reports the command before running and streams its output', async () => {
+  itPosix('reports the command before running and streams its output', async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
     const commands: string[] = []
     const chunks: string[] = []
@@ -620,7 +626,7 @@ describe('granted bash display mirror', () => {
     expect(chunks.join('')).toContain('hello-mirror')
   })
 
-  it('keeps working when no mirror listener is attached', async () => {
+  itPosix('keeps working when no mirror listener is attached', async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
     const tool = createGrantedBashTool(grants(tempDir), pi, {
       sessionId: 's1',

@@ -63,6 +63,12 @@ function run(tool: ReturnType<typeof createGrantedBashTool>, command: string) {
   return tool.execute('t1', { command }, undefined, undefined, undefined as never)
 }
 
+/**
+ * README 已声明当前仅支持 macOS：这些用例要求真实 bash 跑完命令并回报
+ * POSIX 进程组，Windows 上跳过而不是伪装通过。
+ */
+const itPosix = it.skipIf(process.platform === 'win32')
+
 describe('bash governance', () => {
   it('blocks a user-denied command and keeps the files intact', async () => {
     const { tool, approvals, audits, projectDir } = setup('deny')
@@ -78,7 +84,7 @@ describe('bash governance', () => {
     expect(audits.at(-1)?.ruleId).toBe('rm-recursive')
   })
 
-  it('runs the command after a one-time approval', async () => {
+  itPosix('runs the command after a one-time approval', async () => {
     const { tool, audits, projectDir } = setup('once')
     mkdirSync(join(projectDir as string, 'victim'))
 
@@ -96,7 +102,7 @@ describe('bash governance', () => {
     expect(audits.at(-1)?.decision).toBe('denied-policy')
   })
 
-  it('records every shell invocation in the process ledger', async () => {
+  itPosix('records every shell invocation in the process ledger', async () => {
     const { tool, registry, projectDir } = setup('once')
 
     await run(tool, 'echo hello-ledger')
@@ -109,7 +115,7 @@ describe('bash governance', () => {
     void projectDir
   })
 
-  it('keeps ownership of background processes after the shell exits', async () => {
+  itPosix('keeps ownership of background processes after the shell exits', async () => {
     const { tool, registry } = setup('once')
 
     await run(tool, 'sleep 30 & echo started')
@@ -214,7 +220,7 @@ describe('session grant lifecycle', () => {
     expect(broker.listGrants('session-gov')).toHaveLength(1)
   })
 
-  it('asks again after the grant is revoked instead of denying from memory', async () => {
+  itPosix('asks again after the grant is revoked instead of denying from memory', async () => {
     const root = prepareProject()
     const { tool, prompts, broker } = harness(['session', 'deny'])
 
