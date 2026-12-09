@@ -3626,35 +3626,47 @@ body.is-resizing .workspace {
 
 /* --- 会话任务进度：输入框上方的步骤 chip --- */
 .task-progress {
-  /* 侧边栏/对话区是 flex 列，子元素默认拉伸；chip 只占内容宽度、靠左，
-     否则一行就撑满整个输入区，尖角会跑到最右边。 */
-  align-self: flex-start;
-  width: fit-content;
-  /* 步骤文字很长时也不让它变成整行，超过这个宽度就换行/截断。 */
-  max-width: min(100%, 560px);
+  /* 这层是浮层的坐标参考，刻意撑满整行：浮层要按“对话列宽”而
+     不是“chip 宽度”来限制宽度，chip 可能只有 180px 宽、浮层要 560px，
+     按 chip 算就会横向溢出对话列（.content 是 overflow:auto，会冒滚动条）。 */
+  position: relative;
+  z-index: 20;
+  width: 100%;
   margin: 0 0 8px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg-card);
-  overflow: hidden;
+  /* 整行只当锚点、不接收悬停，否则鼠标划过输入框上方的空白也会弹层；
+     chip 和浮层各自把 pointer-events 打开。 */
+  pointer-events: none;
 }
 
 .task-progress-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  width: 100%;
+  /* chip 只占内容宽度并在列内居中，既不撑满输入区（尖角会跑到最右边），
+     也不贴着窗口左边缘而和输入框错位。 */
+  width: fit-content;
+  max-width: min(100%, 560px);
+  margin: 0 auto;
   padding: 6px 10px;
-  border: 0;
-  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-card);
   color: var(--text);
   font: inherit;
   text-align: left;
   cursor: pointer;
+  pointer-events: auto;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease;
 }
 
 .task-progress-head:hover {
   background: var(--bg-hover);
+}
+
+.task-progress-head[aria-expanded='true'] {
+  border-color: var(--border-hover);
 }
 
 .task-progress-head:focus-visible {
@@ -3684,14 +3696,60 @@ body.is-resizing .workspace {
   color: var(--text-dim);
 }
 
+/* 浮层向上盖住消息区，绝对定位所以不参与布局：展开/收起都不会把对话挤上去，
+   也不会因为收起来而让阅读位置回弹。 */
+.task-progress-pop {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  z-index: 30;
+  /* max-width 的百分比按这层撑满整行的锚点算，等于对话列宽：
+     浮层永远不会横向越过对话列。 */
+  width: max-content;
+  max-width: min(560px, calc(100% - 32px));
+  /* 这段内边距是悬停的过桥：鼠标从 chip 移到卡片上时不会经过“外面”，
+     否则指针一穿过 8px 缝隙就会把浮层判成移出而闪一下。 */
+  padding-bottom: 8px;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate(-50%, 6px);
+  /* 收起时让 visibility 等淡出结束再切，否则元素会立刻消失、没有动画。 */
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease,
+    visibility 0s linear 0.16s;
+}
+
+.task-progress-pop[data-open='true'] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease,
+    visibility 0s linear 0s;
+}
+
+.task-progress-card {
+  /* 步骤多时在卡片内滚动，而不是把浮层顶到窗口外。 */
+  max-height: min(52vh, 420px);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-card);
+  box-shadow: 0 16px 36px rgb(0 0 0 / 35%);
+}
+
 .task-progress-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
   margin: 0;
-  padding: 2px 10px 4px;
+  padding: 4px 10px;
   list-style: none;
-  /* 展开后跟 chip 同宽；步骤很长时换行，而不是把 chip 拉成整屏。 */
+  /* 展开后跟 chip 同宽；步骤很长时换行，而不是把卡片拉成整屏。 */
   min-width: 0;
 }
 
@@ -3725,19 +3783,19 @@ body.is-resizing .workspace {
 .task-progress-foot {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
   gap: 8px;
   padding: 0 10px 6px;
 }
 
 .task-progress-hint {
-  margin-right: auto;
   font-size: 11px;
   color: var(--text-dim);
 }
 
-.task-progress-clear {
-  font-size: 11px;
+@media (prefers-reduced-motion: reduce) {
+  .task-progress-pop {
+    transition: none;
+  }
 }
 
 /* --- Composer: @ mention picker + inline reference pills --- */
@@ -6467,20 +6525,6 @@ body.is-resizing .workspace {
 .attachment-thumb-open:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
-}
-
-/* A running turn may sit silently for a while; the clock is the only honest
-   signal that the stream is still alive. */
-.composer-stop {
-  width: auto;
-  padding: 0 9px;
-  gap: 6px;
-}
-
-.composer-stop-time {
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.02em;
 }
 
 .lightbox {

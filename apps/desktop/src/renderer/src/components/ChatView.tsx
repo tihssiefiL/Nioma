@@ -107,7 +107,7 @@ import { ContextMeter } from './ContextMeter'
 import { SessionGrants } from './SessionGrants'
 import { getGreeting, pickTip, type WelcomeMode } from '../lib/welcome'
 import { buildChangeTree, changeStats, type ChangeTreeNode } from '../lib/change-tree'
-import { formatClockTime, formatDurationMs, formatRunDuration } from '../lib/relative-time'
+import { formatClockTime, formatDurationMs } from '../lib/relative-time'
 import { FileIcon } from './FileIcon'
 
 const EMPTY_MESSAGES: ChatMessage[] = []
@@ -275,8 +275,9 @@ export function ChatView(): React.JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [referenceRequest, mentionEnabled])
 
-  // A running turn gets a visible clock next to the stop button: a long silent
-  // stream is the main reason people wonder whether anything is happening.
+  // A running turn gets a visible clock on its card: a long silent stream is the
+  // main reason people wonder whether anything is happening. The composer only
+  // needs the tick, so it no longer prints its own copy next to the stop button.
   useEffect(() => {
     if (status !== 'streaming' && status !== 'running') {
       runStartedAt.current = null
@@ -1549,7 +1550,6 @@ export function ChatView(): React.JSX.Element {
             compacting={compacting}
             attachmentBusy={attachmentBusy}
             toolSteps={toolSteps}
-            elapsedSeconds={elapsedSeconds}
             canSend={input.trim().length > 0}
             modelReady={Boolean(selectedChannel)}
             showMcp={mode === 'agent'}

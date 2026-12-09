@@ -7,7 +7,6 @@ import type {
   ToolStep,
   Usage,
 } from '@nioma/protocol'
-import { formatRunDuration } from '../lib/relative-time'
 import type { ChatStatus } from '../atoms/chat-atoms'
 import { Tooltip } from '../ui'
 import { ContextMeter } from './ContextMeter'
@@ -21,7 +20,6 @@ export interface ComposerToolbarProps {
   compacting: boolean
   attachmentBusy: boolean
   toolSteps: ToolStep[]
-  elapsedSeconds: number
   canSend: boolean
   modelReady: boolean
   /** Agent 会话才渲染 MCP 指定器；Chat 无工具，不显示（与技能一致）。 */
@@ -128,6 +126,8 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
         />
         {running ? (
           <Tooltip label="停止当前运行 · Esc">
+            {/* 停止按钮保持纯图标、与发送按钮同尺寸：运行时长由消息卡片的
+                「执行中 m:ss」承担，输入区不再重复一份计时。 */}
             <button
               type="button"
               className="composer-stop"
@@ -135,7 +135,6 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
               aria-label="停止"
             >
               <StopIcon />
-              <span className="composer-stop-time">{formatRunDuration(props.elapsedSeconds)}</span>
             </button>
           </Tooltip>
         ) : (
