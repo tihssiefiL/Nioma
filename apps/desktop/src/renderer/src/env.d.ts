@@ -10,6 +10,20 @@ import type {
   FileChangeNotice,
   FileNode,
   FilePreview,
+  GitBranches,
+  GitCheckoutInput,
+  GitCommandResult,
+  GitCommitDetail,
+  GitCommitInput,
+  GitFileDiff,
+  GitGenerateMessageInput,
+  GitLogEntry,
+  GitMessageSuggestion,
+  GitPreferences,
+  GitPullInput,
+  GitPushInput,
+  GitRemote,
+  GitStatus,
   InteractionRequest,
   McpProbeResult,
   McpServerConfig,
@@ -114,6 +128,34 @@ declare global {
         getPathForFile(file: File): string
         /** 订阅项目目录的磁盘变更（返回取消订阅函数）。 */
         onChanged(listener: (notice: FileChangeNotice) => void): () => void
+      }
+      git: {
+        status(projectId: string): Promise<GitStatus>
+        /** staged=true 看暂存区，否则看工作区。 */
+        diff(projectId: string, path: string, staged: boolean): Promise<GitFileDiff>
+        stage(projectId: string, paths: string[]): Promise<GitCommandResult>
+        unstage(projectId: string, paths: string[]): Promise<GitCommandResult>
+        stageAll(projectId: string): Promise<GitCommandResult>
+        unstageAll(projectId: string): Promise<GitCommandResult>
+        /** 丢弃工作区改动；未跟踪文件会被删除。 */
+        discard(projectId: string, path: string): Promise<GitCommandResult>
+        commit(projectId: string, input: GitCommitInput): Promise<GitCommandResult>
+        log(projectId: string, limit?: number): Promise<GitLogEntry[]>
+        commitDetail(projectId: string, hash: string): Promise<GitCommitDetail>
+        branches(projectId: string): Promise<GitBranches>
+        checkout(projectId: string, input: GitCheckoutInput): Promise<GitCommandResult>
+        remotes(projectId: string): Promise<GitRemote[]>
+        fetch(projectId: string): Promise<GitCommandResult>
+        pull(projectId: string, input?: GitPullInput): Promise<GitCommandResult>
+        push(projectId: string, input?: GitPushInput): Promise<GitCommandResult>
+        init(projectId: string): Promise<GitStatus>
+        /** 模型生成提交信息；不可用时回落本地模板并带 note。 */
+        generateMessage(
+          projectId: string,
+          input?: GitGenerateMessageInput,
+        ): Promise<GitMessageSuggestion>
+        prefs(): Promise<GitPreferences>
+        setPrefs(patch: Partial<GitPreferences>): Promise<GitPreferences>
       }
       attachments: {
         pick(sessionId: string): Promise<AttachmentInfo[]>

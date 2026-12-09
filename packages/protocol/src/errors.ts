@@ -131,6 +131,21 @@ export const ERROR_CODES = {
   SKILL_RESOURCE_TOO_LARGE: '技能资源超过大小上限（1 MB）',
   /** 路径越出技能目录，或内容不是文本。 */
   SKILL_RESOURCE_INVALID: '技能资源路径不合法或不是文本文件',
+  // git panel（项目 Git 面板）
+  /** 本机没有可执行的 git，或不在 PATH 里。 */
+  GIT_NOT_INSTALLED: '未找到 git，请先安装 Git 并确保它在 PATH 中',
+  /** 项目根不在 Git 仓库里；面板需要先初始化。 */
+  GIT_NOT_REPO: '当前项目不是 Git 仓库，可以先初始化',
+  /** git 返回非零退出码；具体输出附在消息里。 */
+  GIT_COMMAND_FAILED: 'Git 命令执行失败',
+  /** 暂存区没有可提交内容。 */
+  GIT_NOTHING_TO_COMMIT: '没有可提交的改动，先暂存文件',
+  /** 提交信息为空或只有空白。 */
+  GIT_EMPTY_MESSAGE: '提交信息不能为空',
+  /** 存在未解决的冲突，需要先处理。 */
+  GIT_CONFLICT: '仓库有未解决的冲突，先处理后再继续',
+  /** 拉取 / 推送 / 获取时与远端通信失败（网络或凭据）。 */
+  GIT_NETWORK: '与远端通信失败，检查网络或在终端完成一次登录',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

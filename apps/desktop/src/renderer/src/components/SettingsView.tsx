@@ -7,6 +7,7 @@ import { ShortcutsPanel } from './ShortcutsPanel'
 import { SkillsPanel } from './SkillsPanel'
 import { SchedulePanel } from './SchedulePanel'
 import { DiagnosticsPanel } from './DiagnosticsPanel'
+import { GitPreferencesPanel } from './GitPreferencesPanel'
 import { TaskSoundSettings } from './TaskSoundSettings'
 import { UiKitPreview } from './UiKitPreview'
 
@@ -15,6 +16,7 @@ type Section =
   | 'shortcuts'
   | 'sound'
   | 'channels'
+  | 'git'
   | 'mcp'
   | 'memory'
   | 'skills'
@@ -27,6 +29,7 @@ const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: 'shortcuts', label: '快捷键' },
   { id: 'sound', label: '声音' },
   { id: 'channels', label: '模型渠道' },
+  { id: 'git', label: 'Git' },
   { id: 'mcp', label: 'MCP 服务器' },
   { id: 'memory', label: '长期记忆' },
   { id: 'skills', label: '技能' },
@@ -70,6 +73,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
         {section === 'shortcuts' ? <ShortcutsPanel /> : null}
         {section === 'sound' ? <TaskSoundSettings /> : null}
         {section === 'channels' ? <ChannelsPanel /> : null}
+        {section === 'git' ? <GitPreferencesPanel /> : null}
         {section === 'mcp' ? <McpPanel /> : null}
         {section === 'memory' ? <MemoryPanel /> : null}
         {section === 'skills' ? <SkillsPanel /> : null}

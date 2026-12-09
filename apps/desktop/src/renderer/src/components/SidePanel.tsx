@@ -57,6 +57,7 @@ import { formatIpcError } from '../lib/ipc-error'
 import { centerTabInStrip } from '../lib/tab-strip'
 import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
 import { ChangesTab } from './ChangesTab'
+import { GitTab } from './GitTab'
 import { TodoTab } from './TodoTab'
 import { MemoryTab } from './MemoryTab'
 import { FilesTab } from './FilesTab'
@@ -86,6 +87,7 @@ import { Checkbox, Input, Menu, Modal, Select, Textarea, confirm, notify } from 
 const TABS: Array<{ id: SidePanelTab; label: string }> = [
   { id: 'files', label: '文件' },
   { id: 'changes', label: '改动' },
+  { id: 'git', label: 'Git' },
   { id: 'memory', label: '记忆' },
   { id: 'todos', label: '待办' },
 ]
@@ -230,7 +232,7 @@ export function SidePanel(): React.JSX.Element | null {
           type="button"
           className="side-expand"
           aria-label="展开侧栏"
-          title="展开侧栏（文件 / 改动 / 记忆 / 待办）"
+          title="展开侧栏（文件 / 改动 / Git / 记忆 / 待办）"
           onClick={() => setCollapsed(false)}
         >
           ‹
@@ -323,6 +325,11 @@ export function SidePanel(): React.JSX.Element | null {
         {!activePreview && activeTab === 'changes' ? (
           <div className="side-pane">
             <ChangesTab />
+          </div>
+        ) : null}
+        {!activePreview && activeTab === 'git' ? (
+          <div className="side-pane">
+            <GitTab />
           </div>
         ) : null}
         {!activePreview && activeTab === 'memory' ? (

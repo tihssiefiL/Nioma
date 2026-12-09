@@ -48,6 +48,7 @@ import { ProjectTodoStore } from './services/project-todo-store'
 import { SessionTaskStore } from './services/session-task-store'
 import { DelegationService } from './services/delegation-service'
 import { registerFileIpc } from './ipc/files'
+import { registerGitIpc } from './ipc/git'
 import { registerMemoryIpc } from './ipc/memory'
 import { registerSkillIpc } from './ipc/skill'
 import { registerMcpIpc } from './ipc/mcp'
@@ -55,6 +56,9 @@ import { McpStore } from './services/mcp-store'
 import { applyNativeTheme, currentUiScale, registerUiIpc, resolveTheme, setUiScale, stepUiScale } from './ipc/ui'
 import { registerClipboardIpc } from './ipc/clipboard'
 import { FileService } from './services/file-service'
+import { GitPrefsStore } from './services/git-prefs-store'
+import { GitService } from './services/git-service'
+import { GitMessageService } from './services/git-message'
 import { ProjectWatcher } from './services/project-watcher'
 import { MemoryStore } from './services/memory-store'
 import { SkillStore } from './services/skill-store'
@@ -299,6 +303,10 @@ app.whenReady().then(() => {
   const sessionLog = new SessionLog()
   const scheduleStore = new ScheduleStore()
   const fileService = new FileService()
+  // Git 面板：服务只碰项目根，偏好独立落在 git.json，提交信息生成复用已有渠道。
+  const gitPrefs = new GitPrefsStore()
+  const gitService = new GitService()
+  const gitMessages = new GitMessageService(gitService, channelService)
   const memoryStore = new MemoryStore()
   // 内置技能随应用分发：打包后在 resources/skills，开发时在仓库 resources/skills。
   // 目录只读；首批内置内容 P2 定，机制先就位。
@@ -799,6 +807,7 @@ app.whenReady().then(() => {
   })
 
   registerFileIpc(projectStore, fileService)
+  registerGitIpc(projectStore, gitService, gitMessages, gitPrefs)
 
   const mediaResolver: MediaResolver = (reference) => {
     const [ownerId, ...rest] = reference.segments

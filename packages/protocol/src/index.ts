@@ -66,6 +66,47 @@ export type { ShellIpcChannel, ShellOutputPush, ShellTranscript } from './shell'
 export { AGENT_IPC } from './agent'
 export { DELEGATION_DEFAULT_TIMEOUT_MS, DELEGATION_DIAGNOSTIC_CHAR_LIMIT, DELEGATION_OUTPUT_CHAR_LIMIT } from './agent'
 export { PROJECT_IPC } from './project'
+export {
+  assertGitPreferences,
+  DEFAULT_GIT_PREFERENCES,
+  GIT_CUSTOM_INSTRUCTIONS_LIMIT,
+  GIT_IPC,
+  GIT_MESSAGE_LANGUAGES,
+  GIT_PULL_STRATEGIES,
+  GIT_SUBJECT_LIMIT_MAX,
+  GIT_SUBJECT_LIMIT_MIN,
+  isGitMessageLanguage,
+  isGitPullStrategy,
+  sanitizeGitPreferences,
+} from './git'
+export type {
+  GitBranch,
+  GitBranches,
+  GitChangeCode,
+  GitChangeCounts,
+  GitCheckoutInput,
+  GitCommandResult,
+  GitCommitDetail,
+  GitCommitFile,
+  GitCommitInput,
+  GitFileChange,
+  GitFileDiff,
+  GitFileState,
+  GitGenerateMessageInput,
+  GitIpcChannel,
+  GitLogEntry,
+  GitMessageLanguage,
+  GitMessageScope,
+  GitMessageSuggestion,
+  GitOperation,
+  GitPreferences,
+  GitPullInput,
+  GitPullStrategy,
+  GitPushInput,
+  GitRemote,
+  GitRepoState,
+  GitStatus,
+} from './git'
 export { FILE_IPC, FILE_PUSH } from './file'
 export type { FileChangeNotice, FileNode, FilePreview } from './file'
 export { ATTACHMENT_IPC } from './attachment'

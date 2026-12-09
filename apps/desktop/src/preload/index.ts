@@ -6,6 +6,7 @@ import {
   CHANNEL_IPC,
   FILE_IPC,
   FILE_PUSH,
+  GIT_IPC,
   CLIPBOARD_IPC,
   IPC,
   MCP_IPC,
@@ -36,6 +37,20 @@ import type {
   FileChangeNotice,
   FileNode,
   FilePreview,
+  GitBranches,
+  GitCheckoutInput,
+  GitCommandResult,
+  GitCommitDetail,
+  GitCommitInput,
+  GitFileDiff,
+  GitGenerateMessageInput,
+  GitLogEntry,
+  GitMessageSuggestion,
+  GitPreferences,
+  GitPullInput,
+  GitPushInput,
+  GitRemote,
+  GitStatus,
   InteractionRequest,
   McpProbeResult,
   McpServerConfig,
@@ -197,6 +212,54 @@ const api = {
     // Electron 32+ removed File.path; webUtils is the supported way to
     // resolve a dropped/picked File to its on-disk path.
     getPathForFile: (file: File): string => webUtils.getPathForFile(file),
+  },
+  git: {
+    /** 仓库状态 + 改动列表。 */
+    status: (projectId: string): Promise<GitStatus> => ipcRenderer.invoke(GIT_IPC.STATUS, projectId),
+    /** 单个文件的 diff：staged=true 看暂存区，否则看工作区。 */
+    diff: (projectId: string, path: string, staged: boolean): Promise<GitFileDiff> =>
+      ipcRenderer.invoke(GIT_IPC.DIFF, projectId, path, staged),
+    stage: (projectId: string, paths: string[]): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.STAGE, projectId, paths),
+    unstage: (projectId: string, paths: string[]): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.UNSTAGE, projectId, paths),
+    stageAll: (projectId: string): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.STAGE_ALL, projectId),
+    unstageAll: (projectId: string): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.UNSTAGE_ALL, projectId),
+    /** 丢弃工作区改动；未跟踪文件会被删除，渲染层先二次确认。 */
+    discard: (projectId: string, path: string): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.DISCARD, projectId, path),
+    commit: (projectId: string, input: GitCommitInput): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.COMMIT, projectId, input),
+    log: (projectId: string, limit?: number): Promise<GitLogEntry[]> =>
+      ipcRenderer.invoke(GIT_IPC.LOG, projectId, limit),
+    commitDetail: (projectId: string, hash: string): Promise<GitCommitDetail> =>
+      ipcRenderer.invoke(GIT_IPC.COMMIT_DETAIL, projectId, hash),
+    branches: (projectId: string): Promise<GitBranches> =>
+      ipcRenderer.invoke(GIT_IPC.BRANCHES, projectId),
+    /** 切分支，或 `{ create, from? }` 新建分支。 */
+    checkout: (projectId: string, input: GitCheckoutInput): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.CHECKOUT, projectId, input),
+    remotes: (projectId: string): Promise<GitRemote[]> =>
+      ipcRenderer.invoke(GIT_IPC.REMOTES, projectId),
+    fetch: (projectId: string): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.FETCH, projectId),
+    pull: (projectId: string, input?: GitPullInput): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.PULL, projectId, input ?? {}),
+    push: (projectId: string, input?: GitPushInput): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.PUSH, projectId, input ?? {}),
+    /** 在项目根 `git init`，返回初始化后的状态。 */
+    init: (projectId: string): Promise<GitStatus> => ipcRenderer.invoke(GIT_IPC.INIT, projectId),
+    /** 生成提交信息；模型不可用时返回本地模板，并带 note 说明原因。 */
+    generateMessage: (
+      projectId: string,
+      input?: GitGenerateMessageInput,
+    ): Promise<GitMessageSuggestion> =>
+      ipcRenderer.invoke(GIT_IPC.GENERATE_MESSAGE, projectId, input ?? {}),
+    prefs: (): Promise<GitPreferences> => ipcRenderer.invoke(GIT_IPC.PREFS_GET),
+    setPrefs: (patch: Partial<GitPreferences>): Promise<GitPreferences> =>
+      ipcRenderer.invoke(GIT_IPC.PREFS_SET, patch),
   },
   attachments: {
     pick: (sessionId: string): Promise<AttachmentInfo[]> =>

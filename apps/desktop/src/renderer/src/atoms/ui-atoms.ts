@@ -16,12 +16,23 @@ export const themeModeAtom = atom<ThemeMode>('dark')
 export const uiScaleAtom = atom<number>(preloadedPrefs()?.scale ?? DEFAULT_UI_SCALE)
 
 /** Right side panel: active tab (agent mode only). */
-export type SidePanelTab = 'files' | 'changes' | 'memory' | 'todos' | 'skills' | 'shell' | 'page'
+export type SidePanelTab =
+  | 'files'
+  | 'changes'
+  | 'git'
+  | 'memory'
+  | 'todos'
+  | 'skills'
+  | 'shell'
+  | 'page'
 
 export const sidePanelTabAtom = atomWithStorage<SidePanelTab>('nioma.sidePanelTab', 'files')
 
 /** Right side panel: collapsed state persists across launches. */
 export const sidePanelCollapsedAtom = atomWithStorage<boolean>('nioma.sidePanelCollapsed', false)
+
+/** Git 改动列表的显示方式：平铺列表或按目录树。 */
+export const gitChangeViewAtom = atomWithStorage<'list' | 'tree'>('nioma.gitChangeView', 'list')
 
 /** 右侧栏默认宽度（px）；也是双击分隔条时的复位值。 */
 export const DEFAULT_SIDE_PANEL_WIDTH = 360
