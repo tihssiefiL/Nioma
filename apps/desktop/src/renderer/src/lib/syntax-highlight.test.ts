@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   MAX_HIGHLIGHT_CHARS,
+  MAX_HIGHLIGHT_TOKENS,
   detectLanguage,
   highlightSyntax,
   supportedLanguages,
@@ -28,6 +29,15 @@ describe('detectLanguage', () => {
     expect(detectLanguage('.gitignore')).toBeNull()
     expect(detectLanguage('Makefile')).toBeNull()
     expect(detectLanguage('trailingdot.')).toBeNull()
+  })
+
+  it('识得没有扩展名的锁文件', () => {
+    // `bun.lock` 的最后一个 dot 后面是 lock，按扩展名走只会得到 null。
+    expect(detectLanguage('bun.lock')).toBe('json')
+    expect(detectLanguage('Cargo.lock')).toBe('toml')
+    expect(detectLanguage('/tmp/demo/bun.lock')).toBe('json')
+    // 二进制锁文件靠内容判定二进制，不应该被当成 JSON 去着色。
+    expect(detectLanguage('bun.lockb')).toBeNull()
   })
 
   it('covers every advertised language with a real sample', () => {
@@ -67,6 +77,53 @@ describe('highlightSyntax', () => {
     expect(tokens).toHaveLength(1)
     expect(tokens[0]!.kind).toBe('plain')
     expect(tokens[0]!.text).toHaveLength(huge.length)
+  })
+
+  it('falls back to plain text when the span count would be too high', () => {
+    // 字符数远没到上限，但 JSON 的短字符串切得很密：span 一多，DOM 就贵。
+    const dense = Array.from({ length: MAX_HIGHLIGHT_TOKENS }, () => '"a": "b"').join(', ')
+    expect(dense.length).toBeLessThan(MAX_HIGHLIGHT_CHARS)
+
+    const tokens = highlightSyntax(dense, 'json')
+    expect(tokens).toHaveLength(1)
+    expect(tokens[0]!.kind).toBe('plain')
+    expect(tokens[0]!.text).toBe(dense)
+  })
+
+  it('still highlights a lock file sized payload', () => {
+    // 锁文件动辄几百 KB，按旧的 80k 字符门槛会整体变成纯文本。
+    // 它们字符串虽短但行数有限，span 数在上限内，应当正常着色。
+    const entries = Array.from(
+      { length: 900 },
+      (_, i) => `    "pkg-${i}": ["pkg-${i}@1.0.${i}", "", {}, "sha512-${'a'.repeat(40)}"],`,
+    ).join('\n')
+    const lock = `{\n  "lockfileVersion": 1,\n  "packages": {\n${entries}\n  }\n}`
+    expect(lock.length).toBeGreaterThan(80_000)
+
+    const tokens = highlightSyntax(lock, 'json')
+    expect(tokens.length).toBeGreaterThan(100)
+    expect(tokens.map((token) => token.text).join('')).toBe(lock)
+  })
+
+  it('colors JSON keys and values differently', () => {
+    // 锁文件基本就是一堆「包名 → 版本」，键值同色等于没高亮。
+    const code = [
+      '{',
+      '  "name": "nioma",',
+      '  "deps": ["react", "jotai"],',
+      '  "count": 3',
+      '}',
+    ].join('\n')
+    expectLossless(code, 'json')
+
+    const tokens = highlightSyntax(code, 'json')
+    const kindOf = (text: string): string | undefined =>
+      tokens.find((token) => token.text === text)?.kind
+    expect(kindOf('"name"')).toBe('attr')
+    expect(kindOf('"nioma"')).toBe('string')
+    // 数组元素后面没有冒号，不能被当成键。
+    expect(kindOf('"react"')).toBe('string')
+    expect(kindOf('3')).toBe('number')
   })
 
   it('marks comments, strings, numbers and keywords in TypeScript', () => {

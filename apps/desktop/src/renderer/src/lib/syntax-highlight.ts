@@ -31,10 +31,18 @@ export interface SyntaxToken {
 }
 
 /**
- * 超过这个长度就不着色：1MB 的日志拆成几万个 span 会让面板明显卡顿，
- * 而那种文件本来也不适合读。
+ * 扫描前的粗筛：几 MB 的日志切出几十万个 token 也只能白扫一遍再丢掉，
+ * 而且那种文件本来也不适合读。锁文件（几百 KB）要能进来，所以不能卡得太低。
  */
-export const MAX_HIGHLIGHT_CHARS = 80_000
+export const MAX_HIGHLIGHT_CHARS = 2_000_000
+
+/**
+ * 决定打开耗时的是 DOM 节点数，不是字符数：JSON 里短字符串密集，
+ * 200KB 就能切出一万多个 span。实测在 Chromium 里插入并布局：
+ * 12.5k span ≈ 30ms、20k ≈ 58ms、40k 已经到 200ms，所以卡在 2 万。
+ * 超过就回退纯文本，宁可不着色也不让面板卡一下。
+ */
+export const MAX_HIGHLIGHT_TOKENS = 20_000
 
 /** 扩展名 → 语言。多个扩展名共用同一套词法。 */
 const EXTENSION_LANGUAGE: Record<string, string> = {
@@ -71,9 +79,22 @@ const EXTENSION_LANGUAGE: Record<string, string> = {
   toml: 'toml',
 }
 
+/**
+ * 没有扩展名、但内容语言确定的文件名（小写比较）。
+ *
+ * lock 文件是这类里最常见的：`bun.lock` 是 JSONC（bun 的文本锁文件），
+ * `Cargo.lock` 是 TOML。它们的最后一个 dot 后面是 `lock`，按扩展名走只会得到 null。
+ */
+const FILE_LANGUAGE: Record<string, string> = {
+  'bun.lock': 'json',
+  'cargo.lock': 'toml',
+}
+
 /** 按文件名或路径推断语言；未知扩展名与无扩展名（如 .gitignore）返回 null。 */
 export function detectLanguage(nameOrPath: string): string | null {
   const base = nameOrPath.split(/[\\/]/).filter(Boolean).pop() ?? nameOrPath
+  const byName = FILE_LANGUAGE[base.toLowerCase()]
+  if (byName) return byName
   const dot = base.lastIndexOf('.')
   if (dot <= 0 || dot === base.length - 1) return null
   return EXTENSION_LANGUAGE[base.slice(dot + 1).toLowerCase()] ?? null
@@ -90,6 +111,13 @@ interface LanguageSpec {
   blockComment?: [string, string]
   /** 成对引号；反引号允许跨行。 */
   quotes: string[]
+  /**
+   * 在字符串规则之前匹配的「键」规则（JSON 属性名这类）。
+   *
+   * 必须排在引号前面：`"name":` 整段会被字符串规则吃掉，键值同色，
+   * 读锁文件时就看不出哪个是包名、哪个是版本号。
+   */
+  keys?: string
   /** 额外的具名规则（比如 CSS 的 @media、TOML 的 [section]）。 */
   extra?: Array<[TokenKind, string]>
 }
@@ -155,6 +183,8 @@ const SPECS: Record<string, LanguageSpec> = {
     keywords: [...KEYWORDS.json],
     lineComments: ['//'],
     quotes: ['"'],
+    // 后面紧跟冒号的字符串才是键；数组元素、值不受影响。
+    keys: '"(?:\\\\[\\s\\S]|[^"\\\\\\n])*"(?=\\s*:)',
   },
   css: {
     keywords: [...KEYWORDS.css],
@@ -251,6 +281,8 @@ function compile(language: string, spec: LanguageSpec): CompiledLanguage {
   if (spec.lineComments.length > 0) {
     entries.push(['comment', `(?:${spec.lineComments.map(escapeRegExp).join('|')})[^\\n]*`])
   }
+  // 键必须排到引号规则之前：否则 JSON 的键会被整段当成字符串。
+  if (spec.keys) entries.push(['attr', spec.keys])
   // 长的引号（""" 与 '''、三引号）必须排在短的前面，否则会被拆成空串对。
   for (const quote of [...spec.quotes].sort((a, b) => b.length - a.length)) {
     entries.push(['string', stringPattern(quote)])
@@ -395,24 +427,29 @@ function scanMarkdown(code: string): SyntaxToken[] {
 /* 入口                                                                */
 /* ------------------------------------------------------------------ */
 
+/** token 太密就整体回退：宁可不着色，也不让面板在打开的一瞬间卡一下。 */
+function capped(content: string, tokens: SyntaxToken[]): SyntaxToken[] {
+  return tokens.length > MAX_HIGHLIGHT_TOKENS ? [{ text: content, kind: 'plain' }] : tokens
+}
+
 /**
  * 把源码切成带类型的片段。
  *
- * 未知语言或超出长度上限时返回单个 plain 片段，调用方无需分支判断。
+ * 未知语言、超出长度或 token 数上限时返回单个 plain 片段，调用方无需分支判断。
  */
 export function highlightSyntax(content: string, language: string | null): SyntaxToken[] {
   if (!content) return []
   if (!language) return [{ text: content, kind: 'plain' }]
   if (content.length > MAX_HIGHLIGHT_CHARS) return [{ text: content, kind: 'plain' }]
 
-  if (language === 'html') return scanHtml(content)
-  if (language === 'markdown') return scanMarkdown(content)
+  if (language === 'html') return capped(content, scanHtml(content))
+  if (language === 'markdown') return capped(content, scanMarkdown(content))
 
   const spec = SPECS[language]
   if (!spec) return [{ text: content, kind: 'plain' }]
 
   const compiled = compiledCache.get(language) ?? compile(language, spec)
-  return scan(content, compiled)
+  return capped(content, scan(content, compiled))
 }
 
 /** 供测试与调试：当前支持高亮的语言列表。 */
