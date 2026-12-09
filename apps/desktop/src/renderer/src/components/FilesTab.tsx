@@ -56,7 +56,8 @@ export function FilesTab(): React.JSX.Element {
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [reveal, setReveal] = useAtom(fileRevealAtom)
   const [refreshAt, setRefreshAt] = useState(0)
-  const [error, setError] = useState('')
+  /** 目录树自身加载失败：面板无内容时用它做内联错误态；操作类失败走 notify。 */
+  const [loadError, setLoadError] = useState('')
   const [loading, setLoading] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
   const [newPath, setNewPath] = useState('')
@@ -106,7 +107,7 @@ export function FilesTab(): React.JSX.Element {
     setCreateOpen(false)
     setNewPath('')
     setDropActive(false)
-    setError('')
+    setLoadError('')
   }, [projectId])
 
   // Agent 跑完可能新增、改写或删除了文件：刷新目录，顺带收掉指向已删除文件的预览标签。
@@ -136,6 +137,7 @@ export function FilesTab(): React.JSX.Element {
 
     let cancelled = false
     setLoading(true)
+    setLoadError('')
     void window.nioma.files
       .tree(projectId)
       .then((nodes) => {
@@ -151,7 +153,7 @@ export function FilesTab(): React.JSX.Element {
       })
       .catch((cause) => {
         if (cancelled) return
-        setError(formatIpcError(cause))
+        setLoadError(formatIpcError(cause))
         setLoading(false)
       })
 
@@ -171,7 +173,6 @@ export function FilesTab(): React.JSX.Element {
 
   function openFile(path: string): void {
     if (!project) return
-    setError('')
     // 预览不再挤在目录树下方，而是在侧栏顶栏开一个可关闭的标签。
     openPreview(projectPreviewTab(project.id, path))
   }
@@ -196,7 +197,6 @@ export function FilesTab(): React.JSX.Element {
     event.preventDefault()
     if (!project || fileBusy || !newPath.trim()) return
     setFileBusy(true)
-    setError('')
     try {
       const created = await window.nioma.files.create(project.id, newPath)
       openPreview(projectPreviewTab(project.id, created.path))
@@ -204,7 +204,7 @@ export function FilesTab(): React.JSX.Element {
       setCreateOpen(false)
       setRefreshAt(Date.now())
     } catch (cause) {
-      setError(formatIpcError(cause))
+      notify.error({ title: '新建文件失败', description: formatIpcError(cause) })
     } finally {
       setFileBusy(false)
     }
@@ -213,12 +213,11 @@ export function FilesTab(): React.JSX.Element {
   async function importFiles(): Promise<void> {
     if (!project || fileBusy) return
     setFileBusy(true)
-    setError('')
     try {
       const imported = await window.nioma.files.import(project.id)
       if (imported.length > 0) setRefreshAt(Date.now())
     } catch (cause) {
-      setError(formatIpcError(cause))
+      notify.error({ title: '导入文件失败', description: formatIpcError(cause) })
     } finally {
       setFileBusy(false)
     }
@@ -227,7 +226,6 @@ export function FilesTab(): React.JSX.Element {
   async function importFolders(): Promise<void> {
     if (!project || fileBusy) return
     setFileBusy(true)
-    setError('')
     try {
       const imported = await window.nioma.files.importDir(project.id)
       if (imported.length > 0) {
@@ -235,7 +233,7 @@ export function FilesTab(): React.JSX.Element {
         setRefreshAt(Date.now())
       }
     } catch (cause) {
-      setError(formatIpcError(cause))
+      notify.error({ title: '导入文件夹失败', description: formatIpcError(cause) })
     } finally {
       setFileBusy(false)
     }
@@ -273,12 +271,14 @@ export function FilesTab(): React.JSX.Element {
       }
     }
     if (paths.length === 0) {
-      setError('无法识别拖入的内容，请从本机拖入文件或文件夹')
+      notify.warn({
+        title: '无法识别拖入的内容',
+        description: '请从本机拖入文件或文件夹，不要从浏览器拖拽。',
+      })
       return
     }
 
     setFileBusy(true)
-    setError('')
     try {
       const imported = await window.nioma.files.importPaths(project.id, paths)
       if (imported.length > 0) {
@@ -286,7 +286,7 @@ export function FilesTab(): React.JSX.Element {
         setRefreshAt(Date.now())
       }
     } catch (cause) {
-      setError(formatIpcError(cause))
+      notify.error({ title: '导入失败', description: formatIpcError(cause) })
     } finally {
       setFileBusy(false)
     }
@@ -299,12 +299,11 @@ export function FilesTab(): React.JSX.Element {
     else next.add(path)
 
     setBusy(true)
-    setError('')
     try {
       const updated = await window.nioma.projects.setContextFiles(project.id, [...next])
       setProjects((current) => current.map((item) => (item.id === updated.id ? updated : item)))
     } catch (cause) {
-      setError(formatIpcError(cause))
+      notify.error({ title: '更新常驻上下文失败', description: formatIpcError(cause) })
     } finally {
       setBusy(false)
     }
@@ -320,7 +319,6 @@ export function FilesTab(): React.JSX.Element {
     })
     if (!confirmed) return
     setFileBusy(true)
-    setError('')
     try {
       await window.nioma.files.delete(project.id, path)
       // 文件没了，指向它的预览标签也必须立刻消失。
@@ -330,7 +328,7 @@ export function FilesTab(): React.JSX.Element {
       )
       setRefreshAt(Date.now())
     } catch (cause) {
-      setError(formatIpcError(cause))
+      notify.error({ title: '删除文件失败', description: formatIpcError(cause) })
     } finally {
       setFileBusy(false)
     }
@@ -339,23 +337,26 @@ export function FilesTab(): React.JSX.Element {
   /** 用系统默认程序打开（Finder 里双击的效果）。 */
   async function openWithSystem(path: string): Promise<void> {
     if (!project) return
-    setError('')
     try {
       const result = await window.nioma.files.open(project.id, path)
-      if (!result.ok) setError(result.message || '系统无法打开这个文件')
+      if (!result.ok) {
+        notify.error({ title: '系统无法打开这个文件', description: result.message || undefined })
+      }
     } catch (cause) {
-      setError(formatIpcError(cause))
+      notify.error({ title: '系统无法打开这个文件', description: formatIpcError(cause) })
     }
   }
 
   /** 在系统文件管理器里定位：文件选中它，文件夹直接进去。 */
   async function openInFileManager(path: string): Promise<void> {
     if (!project) return
-    setError('')
     try {
       await window.nioma.files.openInFileManager(project.id, path)
     } catch (cause) {
-      setError(formatIpcError(cause))
+      notify.error({
+        title: `无法在${fileManagerName()}中定位`,
+        description: formatIpcError(cause),
+      })
     }
   }
 
@@ -363,7 +364,6 @@ export function FilesTab(): React.JSX.Element {
   async function addToConversation(path: string): Promise<void> {
     if (!project || !activeSessionId || fileBusy) return
     setFileBusy(true)
-    setError('')
     try {
       const imported = await window.nioma.attachments.importProjectFile(
         activeSessionId,
@@ -373,7 +373,7 @@ export function FilesTab(): React.JSX.Element {
       notifyAttachmentsChanged(activeSessionId, imported)
       setRefreshAt(Date.now())
     } catch (cause) {
-      setError(formatIpcError(cause))
+      notify.error({ title: '添加到对话失败', description: formatIpcError(cause) })
     } finally {
       setFileBusy(false)
     }
@@ -615,24 +615,40 @@ export function FilesTab(): React.JSX.Element {
         <p className="muted file-hint">左侧选择一个项目。</p>
       ) : loading && tree.length === 0 ? (
         <p className="muted file-hint">加载中…</p>
+      ) : tree.length > 0 ? (
+        <div className="file-tree">
+          {loadError ? (
+            <div className="file-tree-error" role="alert">
+              <span>{loadError}</span>
+              <button type="button" className="ghost" onClick={() => setRefreshAt(Date.now())}>
+                重试
+              </button>
+            </div>
+          ) : null}
+          {renderNodes(tree, 0)}
+        </div>
+      ) : loadError ? (
+        <div className="file-tree">
+          <div className="file-empty file-empty-error">
+            <p>目录加载失败</p>
+            <p className="muted">{loadError}</p>
+            <button type="button" className="ghost" onClick={() => setRefreshAt(Date.now())}>
+              重试
+            </button>
+          </div>
+        </div>
       ) : (
         <div className="file-tree">
-          {tree.length === 0 ? (
-            <div className="file-empty">
-              <p>项目为空</p>
-              <p className="muted">拖拽文件/文件夹到此处，或用上方按钮新建、导入。</p>
-            </div>
-          ) : (
-            renderNodes(tree, 0)
-          )}
+          <div className="file-empty">
+            <p>项目为空</p>
+            <p className="muted">拖拽文件/文件夹到此处，或用上方按钮新建、导入。</p>
+          </div>
         </div>
       )}
 
       <p className="muted file-hint side-hint">
         ★ 标记的文件/目录会作为项目常驻上下文，每轮随提示注入。
       </p>
-
-      {error ? <div className="alert error file-error">{error}</div> : null}
       {dropActive ? (
         <div className="drop-overlay" aria-hidden="true">
           <span>松开导入文件/文件夹</span>
