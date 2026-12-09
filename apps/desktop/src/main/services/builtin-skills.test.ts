@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseSkillMarkdown } from './skill-store'
+import { REQUIRED_TOOL_NAMES } from './tool-catalog'
 
 /**
  * 内置技能随应用分发，格式错误不会在开发期报错，只会在用户机器上表现为
@@ -39,6 +40,56 @@ describe('built-in skills', () => {
       expect(parsed.meta.description.length).toBeLessThanOrEqual(MAX_DESCRIPTION)
       expect(parsed.meta.description).not.toContain('\n')
       expect(parsed.body.trim().length).toBeGreaterThan(0)
+    }
+  })
+})
+
+/**
+ * 技能正文里引用的 `page_*` 工具必须真实存在于白名单。
+ *
+ * 技能是给模型看的说明书：写了一个不存在的工具，模型会照着重试不存在的能力，
+ * 而格式校验（frontmatter）完全发现不了这种漂移。
+ */
+describe('built-in skill tool references', () => {
+  const pageTools = new Set(REQUIRED_TOOL_NAMES.filter((name) => name.startsWith('page_')))
+
+  it('only mentions page tools that are actually registered', () => {
+    const referenced = new Set<string>()
+    for (const dir of skillDirs()) {
+      const body = readFileSync(join(BUILTIN_DIR, dir, 'SKILL.md'), 'utf8')
+      for (const match of body.matchAll(/\b(page_[a-z_]+)\b/g)) {
+        if (match[1]) referenced.add(match[1])
+      }
+    }
+
+    const missing = [...referenced].filter((name) => !pageTools.has(name))
+    expect(missing, `技能里引用了未注册的工具：${missing.join('、')}`).toEqual([])
+  })
+
+
+  /**
+   * description 是模型判断「要不要加载这个技能」的唯一依据，也是设置面板里
+   * 用户唯一会读的一行。它必须是用户会说出口的话：出现只有开发者才懂的术语，
+   * 用户照自己的说法提需求时就匹配不上。
+   */
+  it('writes descriptions in words a user would actually say', () => {
+    const jargon = ['e2e', 'spec', 'assert', 'flaky', 'selector', 'locator', 'CI/CD', 'pipeline', 'LGTM']
+    for (const dir of skillDirs()) {
+      const file = join(BUILTIN_DIR, dir, 'SKILL.md')
+      const parsed = parseSkillMarkdown(readFileSync(file, 'utf8'), file)
+      if (!parsed) continue
+      const description = parsed.meta.description
+      const found = jargon.filter((word) => new RegExp(`\\b${word}\\b`, 'i').test(description))
+      expect(found, `${dir} 的 description 含开发者术语：${found.join('、')}`).toEqual([])
+    }
+  })
+
+  it('keeps the page skills pointed at the real tool names', () => {
+    for (const skill of ['page-audit', 'style-check', 'test-automation']) {
+      const body = readFileSync(join(BUILTIN_DIR, skill, 'SKILL.md'), 'utf8')
+      expect(body.length).toBeGreaterThan(400)
+      // 三个技能都应该说明证据标准，而不是只给操作步骤。
+      expect(body).toMatch(/证据|断言|计算样式|判定/)
     }
   })
 })

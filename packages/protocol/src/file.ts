@@ -33,6 +33,12 @@ export const FILE_IPC = {
   OPEN: 'files:open',
   /** 在系统文件管理器里定位文件（选中它）；目录则直接打开。 */
   OPEN_IN_FILE_MANAGER: 'files:open-in-file-manager',
+  /**
+   * HTML 页面的预览地址。走 `nioma-page://` 协议，返回带一次性 token 的 URL，
+   * 渲染层放进 sandbox iframe 就能看到渲染结果，相对 CSS/JS 也正常解析。
+   * token 1 小时过期，重读时重新取一次即可。
+   */
+  PAGE_URL: 'files:page-url',
 } as const
 
 /**

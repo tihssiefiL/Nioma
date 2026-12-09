@@ -4,6 +4,11 @@ import { ATTACHMENT_IPC } from '@nioma/protocol'
 import type { AttachmentInfo, AttachmentPreview, FileNode, FilePreview } from '@nioma/protocol'
 import type { AttachmentService } from '../services/attachment-service'
 import { openInFileManager } from '../services/file-manager'
+import {
+  buildPageFileUrl,
+  registerPageDirectory,
+  resolveLocalPageFile,
+} from '../services/page-local'
 import type { ProjectSessionStore } from '../services/project-session-store'
 import { assertSession } from './session-guard'
 import { assertInsideGrant } from '../services/workspace'
@@ -159,6 +164,18 @@ export function registerAttachmentIpc(
       const absolute = service.generatedFilePath(id, assertText(path, '文件路径无效'))
       const message = await shell.openPath(absolute)
       if (message) throw new Error(message)
+    },
+  )
+
+  ipcMain.handle(
+    ATTACHMENT_IPC.PAGE_URL,
+    (_event, sessionId: unknown, path: unknown): string => {
+      const id = assertSession(store, sessionId)
+      // 生成文件已由 generatedFilePath 限定在会话生成目录内；再交给同一套
+      // 页面解析（扩展名校验 + token 化目录授权），相对 CSS/JS 才能加载。
+      const absolute = service.generatedFilePath(id, assertText(path, '文件路径无效'))
+      const { htmlPath, directory } = resolveLocalPageFile(absolute)
+      return buildPageFileUrl(registerPageDirectory(directory), htmlPath)
     },
   )
 

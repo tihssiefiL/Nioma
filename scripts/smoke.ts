@@ -478,8 +478,10 @@ try {
   await page.getByRole('button', { name: '长期记忆', exact: true }).click()
   const memoryHeading = await page.getByRole('heading', { name: '长期记忆' }).count()
   await page.getByRole('button', { name: '技能', exact: true }).click()
-  await page.getByRole('heading', { name: '技能' }).waitFor()
-  const skillsHeading = await page.getByRole('heading', { name: '技能' }).count()
+  // 面板主标题是「技能库」；分组小标题（我的技能/内置技能…）也是 heading，
+  // 用主标题定位，避免子串匹配在分组 UI 下产生 strict-mode 歧义。
+  await page.getByRole('heading', { name: '技能库' }).waitFor()
+  const skillsHeading = await page.getByRole('heading', { name: '技能库' }).count()
   await page.getByText('smoke-skill').waitFor()
   const skillItem = await page.getByText('smoke-skill').count()
   const skillUnused = await page.getByText('未使用').count()
@@ -599,10 +601,12 @@ try {
   if (updated.version !== 2 || updated.text !== '冒烟记忆改') throw new Error('memory update failed')
   if (afterRemove.length !== 0) throw new Error('memory remove failed')
   if (!Array.isArray(skills)) throw new Error('skills list did not resolve to an array')
-  if (skills.length !== 1 || skills[0]?.name !== 'smoke-skill') {
+  // 内置技能现在也会被发现，所以不能假设列表只有一个元素；按名字定位 seeded 技能。
+  const seededSkill = skills.find((skill) => skill.name === 'smoke-skill')
+  if (!seededSkill) {
     throw new Error('seeded skill was not discovered')
   }
-  if (skills[0]?.usage !== null || skills[0]?.stale !== false) {
+  if (seededSkill.usage !== null || seededSkill.stale !== false) {
     throw new Error('never-used skill must have usage=null and stale=false')
   }
   if (memoryHeading < 1 || skillsHeading < 1) throw new Error('settings panels not rendered')

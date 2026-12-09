@@ -34,6 +34,8 @@ bun run test       # vitest run
 bun run build      # electron-vite build
 bun run smoke      # Electron 冒烟：启动 + IPC + 引导 + 快捷键 + 主题
 bun run e2e        # 真实模型端到端（需已保存 Key）
+bun run scripts/e2e-page.ts     # 页面能力五轮验收（工具/本地页/测试层/技能/触发）
+bun run scripts/e2e-trigger.ts  # 技能触发词验收（用户原话是否命中技能）
 bun run dist:mac   # 打包 macOS arm64 DMG（未签名）
 ```
 
@@ -42,6 +44,15 @@ bun run dist:mac   # 打包 macOS arm64 DMG（未签名）
 ## 验证
 
 改完代码至少跑 `typecheck` + `test` + `build`。改 Electron 主进程、preload 或 IPC 时补跑 `smoke`；涉及真实模型链路再考虑 `e2e`。
+
+真实模型脚本的一次性准备（装过一次就够，浏览器缓存在 `~/Library/Caches/ms-playwright`）：
+
+```bash
+bunx playwright install chromium   # 页面测试用；headless 会复用已缓存的 shell
+```
+
+凭据取自 `~/.nioma-dev`（回退 `~/.nioma`），脚本自己建隔离 home 与临时项目，不碰真实数据。
+所有验收脚本共用 `scripts/lib/e2e-harness.ts`，不要把启动/等待逻辑抄进新脚本。
 
 ## 边界
 

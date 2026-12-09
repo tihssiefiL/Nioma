@@ -7,6 +7,18 @@
  */
 
 import type { ApprovalPayload, AskUserPayload, PlanPayload } from './interaction'
+import type {
+  PageActInput,
+  PageExtractInput,
+  PageExtractResult,
+  PageFindQuery,
+  PageObservation,
+  PageOpenInput,
+  PageScreenshotResult,
+  PageState,
+  PageWaitCondition,
+  PageWaitResult,
+} from './page'
 import type { MemoryItem } from './memory'
 import type { SessionTaskItem, TodoItem } from './session'
 import type { DelegationOutcome, DelegationTask } from './agent'
@@ -29,6 +41,19 @@ export const HOST_METHODS = [
   'taskSetStatus',
   'taskClear',
   'delegateAgents',
+  /**
+   * 页面能力：需要 BrowserWindow/WebContents，只能在主进程实现。
+   * 判据是「是否需要窗口」——`web_fetch` 不需要，所以它跑在 runtime 而不在这里。
+   */
+  'pageOpen',
+  'pageObserve',
+  'pageAct',
+  'pageExtract',
+  'pageScreenshot',
+  'pageFind',
+  'pageWait',
+  'pageEvaluate',
+  'pageClose',
 ] as const
 export type HostMethod = (typeof HOST_METHODS)[number]
 
@@ -80,6 +105,15 @@ export interface HostPayloadMap {
     /** Whole-batch deadline; children still running are cancelled on expiry. */
     timeoutMs?: number
   }
+  pageOpen: { sessionId: string } & PageOpenInput
+  pageObserve: { sessionId: string; maxElements?: number }
+  pageAct: { sessionId: string } & PageActInput
+  pageExtract: { sessionId: string } & PageExtractInput
+  pageScreenshot: { sessionId: string; fullPage?: boolean }
+  pageFind: { sessionId: string } & PageFindQuery
+  pageWait: { sessionId: string; condition: PageWaitCondition; timeoutMs?: number }
+  pageEvaluate: { sessionId: string; script: string }
+  pageClose: { sessionId: string }
 }
 
 /** Return shapes for the host-only tools, kept next to their payloads. */
@@ -97,6 +131,15 @@ export interface HostResultMap {
   taskSetStatus: { item: SessionTaskItem }
   taskClear: { removed: number }
   delegateAgents: { results: DelegationOutcome[] }
+  pageOpen: PageState
+  pageObserve: PageObservation
+  pageAct: PageState
+  pageExtract: PageExtractResult
+  pageScreenshot: PageScreenshotResult
+  pageFind: PageObservation
+  pageWait: PageWaitResult
+  pageEvaluate: { pageId: string; url: string; result: unknown }
+  pageClose: { closed: boolean }
 }
 
 

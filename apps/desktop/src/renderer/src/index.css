@@ -2625,6 +2625,29 @@ button.ghost:hover {
   overflow: auto;
 }
 
+/* 工具产出的截图缩略图：点开进侧栏预览，不把 base64 塞进对话正文。 */
+.step-thumb {
+  display: block;
+  margin-top: 8px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-code);
+  cursor: zoom-in;
+  overflow: hidden;
+  max-width: 320px;
+}
+
+.step-thumb:hover {
+  border-color: var(--border-hover);
+}
+
+.step-thumb img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
 .workspace {
   display: grid;
   /* 侧栏宽度由拖拽分隔条设定（App 写入 --side-panel-width）。 */
@@ -2784,6 +2807,16 @@ body.is-resizing .workspace {
   color: var(--text-secondary);
 }
 
+/* HTML 页面预览：占满面板剩余高度。
+   页面通常不写背景色，统一给白底——否则应用的深色底会把黑字吃掉。 */
+.preview-page-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  background: #ffffff;
+}
+
 .file-preview-header {
   display: flex;
   align-items: center;
@@ -2818,14 +2851,22 @@ body.is-resizing .workspace {
   min-height: 0;
 }
 
-.md-view-toggle {
+.md-view-toggle,
+.pane-view-toggle {
   display: flex;
   flex: 0 0 auto;
   gap: 4px;
   padding: 6px 12px 0;
 }
 
-.md-view-option {
+/* 页面预览的切换条自己有分隔线：下面就是整块 iframe，不隔开会和正文粘在一起。 */
+.pane-view-toggle {
+  padding: 6px 12px 8px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.md-view-option,
+.pane-view-option {
   padding: 2px 10px;
   border: 1px solid var(--border-soft);
   border-radius: 5px;
@@ -2835,11 +2876,13 @@ body.is-resizing .workspace {
   cursor: pointer;
 }
 
-.md-view-option:hover {
+.md-view-option:hover,
+.pane-view-option:hover {
   background: var(--bg-hover);
 }
 
-.md-view-option.active {
+.md-view-option.active,
+.pane-view-option.active {
   background: var(--bg-active);
   color: var(--text-active);
 }
@@ -7043,4 +7086,67 @@ body.is-resizing .workspace {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+/* 页面面板：原生 WebContentsView 贴在 .page-panel-slot 的矩形上。
+   槽位不能有边框、内边距或背景 —— 否则会露出一圈应用底色。 */
+.page-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.page-panel-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px 2px;
+  min-width: 0;
+}
+
+.page-panel-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok, #3fb950);
+  flex-shrink: 0;
+}
+
+/* 加载中给一点呼吸感：用户能看出 Agent 正在等页面。 */
+.page-panel-dot.loading {
+  animation: page-panel-pulse 1s ease-in-out infinite;
+}
+
+@keyframes page-panel-pulse {
+  50% { opacity: 0.25; }
+}
+
+.page-panel-title {
+  font-size: 12px;
+  color: var(--fg, #e6edf3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.page-panel-url {
+  padding: 0 10px 6px;
+  font-size: 11px;
+  color: var(--muted, #8b949e);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.page-panel-slot {
+  flex: 1;
+  min-height: 0;
+  /* 故意留空：这一块是原生视图的位置。 */
+}
+
+.page-panel-empty {
+  padding: 16px 12px;
+  font-size: 12px;
+  line-height: 1.6;
 }

@@ -3,6 +3,11 @@ import { dialog, ipcMain, shell } from 'electron'
 import { FILE_IPC } from '@nioma/protocol'
 import type { FileService } from '../services/file-service'
 import { openInFileManager } from '../services/file-manager'
+import {
+  buildPageFileUrl,
+  registerPageDirectory,
+  resolveLocalPageFile,
+} from '../services/page-local'
 import type { ProjectSessionStore } from '../services/project-session-store'
 import { assertInsideGrant } from '../services/workspace'
 
@@ -67,6 +72,13 @@ export function registerFileIpc(store: ProjectSessionStore, files: FileService):
     const absolute = resolveInProject(projectId, path)
     const message = await shell.openPath(absolute)
     return { ok: message === '', message }
+  })
+
+  // HTML 页面预览：把项目里的 .html/.htm 交给 `nioma-page://` 协议，
+  // 相对 CSS/JS 才能正常解析。token 是一次性的、1 小时过期，重读时再取。
+  ipcMain.handle(FILE_IPC.PAGE_URL, (_event, projectId: unknown, path: unknown) => {
+    const { htmlPath, directory } = resolveLocalPageFile(resolveInProject(projectId, path))
+    return buildPageFileUrl(registerPageDirectory(directory), htmlPath)
   })
 
   // 在文件管理器里定位：文件选中它，文件夹直接打开（与 OPEN 的分工见 README）。

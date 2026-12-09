@@ -44,6 +44,7 @@ import {
   fileRevealAtom,
   sidePanelCollapsedAtom,
   sidePanelTabAtom,
+  pageViewStateAtom,
   sidePanelWidthAtom,
   type SidePanelTab,
 } from '../atoms/ui-atoms'
@@ -61,6 +62,7 @@ import { MemoryTab } from './MemoryTab'
 import { FilesTab } from './FilesTab'
 import { ProjectSkills } from './ProjectSkills'
 import { ShellPanel } from './ShellPanel'
+import { PagePanel } from './PagePanel'
 import { ConversationFiles } from './ConversationFiles'
 import { FileIcon } from './FileIcon'
 import { Checkbox, Input, Menu, Modal, Select, Textarea, confirm, notify } from '../ui'
@@ -98,6 +100,8 @@ const TABS: Array<{ id: SidePanelTab; label: string }> = [
 const AGENT_TABS: Array<{ id: SidePanelTab; label: string }> = [
   { id: 'skills', label: '技能' },
   { id: 'shell', label: 'Shell' },
+  /** 页面：看 Agent 正在操作什么。原生视图在 DOM 之上，这里只挖洞。 */
+  { id: 'page', label: '页面' },
 ]
 
 export function SidePanel(): React.JSX.Element | null {
@@ -106,7 +110,7 @@ export function SidePanel(): React.JSX.Element | null {
   const [tab, setTab] = useAtom(sidePanelTabAtom)
   // Chat 会话没有 shell 与技能 Tab；切回 Chat 时不要停在空 Tab 上。
   const activeTab: SidePanelTab =
-    mode === 'chat' && (tab === 'shell' || tab === 'skills') ? 'files' : tab
+    mode === 'chat' && (tab === 'shell' || tab === 'skills' || tab === 'page') ? 'files' : tab
   const tabs = mode === 'agent' ? [...TABS, ...AGENT_TABS] : TABS
   const [width, setWidth] = useAtom(sidePanelWidthAtom)
   const reveal = useAtomValue(fileRevealAtom)
@@ -129,6 +133,31 @@ export function SidePanel(): React.JSX.Element | null {
   // 只显示当前项目 + 当前会话的标签；其它作用域的标签保留但不显示。
   const visibleTabs = useMemo(() => visiblePreviewTabs(previewTabs, scope), [previewTabs, scope])
   const activePreview = visibleTabs.find((entry) => entry.id === activePreviewId) ?? null
+
+  const [pageState, setPageState] = useAtom(pageViewStateAtom)
+
+  // 主进程推送页面状态；同时把「打开即切过去」做掉 —— 用户不该自己去找标签。
+  useEffect(() => {
+    const subscribe = window.nioma?.page?.onState
+    if (typeof subscribe !== 'function') return
+    const unsubscribe = subscribe((next) => {
+      setPageState(next)
+      if (next.open && next.sessionId === sessionId) {
+        setCollapsed(false)
+        setTab('page')
+        // 自动切换也要把标签滚进视野：窄面板里「页面」在最右，不滚过去
+        // 用户只能看到前几个 Tab，会以为没切成功。
+        requestAnimationFrame(() => {
+          const strip = tabStripRef.current
+          const target = [...(strip?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [])].find(
+            (element) => element.textContent?.trim() === '页面',
+          )
+          if (strip && target) centerTabInStrip(strip, target)
+        })
+      }
+    })
+    return unsubscribe
+  }, [sessionId, setPageState, setCollapsed, setTab])
 
   // Opening a referenced file from the composer must be visible: unfold the
   // panel and land on the files tab before FilesTab consumes the request.
@@ -318,6 +347,12 @@ export function SidePanel(): React.JSX.Element | null {
         {!activePreview && activeTab === 'shell' ? (
           <div className="side-pane">
             <ShellPanel />
+          </div>
+        ) : null}
+        {/* 只在激活时挂载：原生视图不认 CSS，切走必须卸载才能隐藏。 */}
+        {!activePreview && activeTab === 'page' ? (
+          <div className="side-pane">
+            <PagePanel />
           </div>
         ) : null}
       </div>

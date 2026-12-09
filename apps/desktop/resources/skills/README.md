@@ -14,6 +14,12 @@
 | --- | --- |
 | `skill-authoring` | 把可复用流程写成 SKILL.md 并引导导入（自举技能，也是后续 AI 生成技能的基础） |
 | `session-distill` | 长会话沉淀成交接/决策文档，并与长期记忆、待办分工 |
+| `file-batch-ops` | 批量文件作业：重命名/移动/删除、内容替换、结构化整理 |
+| `subagent-delegation` | 用 `delegate_agent` 把独立子任务派给真实子会话 |
+| `automation-design` | 设计定时/周期性/无人值守任务的执行计划 |
+| `page-audit` | 用页面工具验收一个网页：结构 + 内容 + 视觉，输出带证据的问题清单 |
+| `style-check` | 读计算样式与预期值/设计令牌逐项比对，输出偏差表（不靠截图猜数值） |
+| `test-automation` | 把用户反复手动点的流程做成自动测试（面向用户叫「自动化测试」，不叫 e2e） |
 
 新增内置技能时：目录名与 frontmatter `name` 必须一致且为 ASCII slug；必须有
 非空单行 `description`；单文件 ≤ 1 MB。`builtin-skills.test.ts` 会逐个校验，

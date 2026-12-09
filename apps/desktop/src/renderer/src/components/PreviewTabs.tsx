@@ -227,6 +227,88 @@ function MediaPreview({
   )
 }
 
+/**
+ * 只有 .html/.htm 能进页面预览。
+ *
+ * 不用 `detectLanguage`：它把 .xml/.svg/.vue/.svelte 也归成 html 词法，
+ * 那些文件按页面渲染会得到一片空白，源码视图反而才是有用的。
+ */
+function isHtmlPage(path: string | undefined): boolean {
+  return path !== undefined && /\.html?$/i.test(path)
+}
+
+type PageState =
+  | { status: 'loading' }
+  | { status: 'ready'; url: string }
+  | { status: 'error'; message: string }
+
+/**
+ * HTML 页面预览。
+ *
+ * 页面由 `nioma-page://` 协议提供（主进程把文件所在目录换成一次性 token），
+ * 所以相对 CSS/JS 能正常解析，而不是把它当字符串塞进 srcDoc。
+ *
+ * iframe 是 sandbox 的：里面的脚本与主页不同源，拿不到 `window.nioma`，
+ * 也拿不到父窗口 DOM；保留 `allow-same-origin` 只为让页面内的相对请求
+ * （fetch 同目录 JSON、读 localStorage）仍可用，这是本地页面最常见的依赖。
+ */
+function HtmlPageFrame({
+  tab,
+  reloadAt,
+}: {
+  tab: PreviewTab
+  reloadAt: number
+}): React.JSX.Element {
+  const [state, setState] = useState<PageState>({ status: 'loading' })
+
+  useEffect(() => {
+    let cancelled = false
+    // 每次切换文件、点「重读」都重新取地址：token 一次性且 1 小时过期，
+    // 沿用旧 URL 会在过期后变成 404。
+    setState({ status: 'loading' })
+    const request =
+      tab.kind === 'project' && tab.projectId && tab.path
+        ? window.nioma.files.pageUrl(tab.projectId, tab.path)
+        : tab.kind === 'generated' && tab.sessionId && tab.path
+          ? window.nioma.attachments.pageUrl(tab.sessionId, tab.path)
+          : Promise.reject(new Error('缺少页面路径'))
+    request
+      .then((url) => {
+        if (!cancelled) setState({ status: 'ready', url })
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) {
+          setState({ status: 'error', message: formatIpcError(cause, '无法生成预览地址') })
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [tab, reloadAt])
+
+  if (state.status === 'error') {
+    return (
+      <div className="preview-pane-missing">
+        <p className="preview-pane-missing-title">页面打不开</p>
+        <p className="muted">{state.message}</p>
+      </div>
+    )
+  }
+  if (state.status === 'loading') return <p className="muted file-hint">准备页面…</p>
+
+  return (
+    <iframe
+      // 换地址时重建：只改 src 不一定会重新加载，也不该把上一版页面的滚动位置带过来。
+      key={state.url}
+      className="preview-page-frame"
+      title={tab.label}
+      src={state.url}
+      sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
+      referrerPolicy="no-referrer"
+    />
+  )
+}
+
 export function PreviewPane({
   tab,
   onClose,
@@ -236,6 +318,8 @@ export function PreviewPane({
 }): React.JSX.Element {
   const [state, setState] = useState<LoadState>({ status: 'loading' })
   const [reloadAt, setReloadAt] = useState(0)
+  // 页面视图只在用户主动切过去时才加载：大多数时候点开 .html 是为了读源码。
+  const [pageView, setPageView] = useState(false)
 
   // 文件在磁盘上可能被 Agent 改写或删除：运行结束、附件变化时重读当前预览，
   // 这样编辑器里看到的始终是最新内容，而不是点开那一刻的快照。
@@ -296,6 +380,9 @@ export function PreviewPane({
     (tab.kind === 'generated' && Boolean(tab.sessionId && tab.path)) ||
     (tab.kind === 'attachment' && Boolean(tab.sessionId && tab.attachmentId))
   const copyText = loadedText()
+  // 页面预览只对项目文件与生成文件开放：附件是上传的副本，没有可供相对路径解析的目录。
+  const htmlPage =
+    (tab.kind === 'project' || tab.kind === 'generated') && isHtmlPage(tab.path)
 
   return (
     <section className="preview-pane" data-kind={tab.kind}>
@@ -379,6 +466,32 @@ export function PreviewPane({
             })()
           ) : state.content.binary ? (
             <p className="muted file-hint">二进制文件，暂不预览。</p>
+          ) : htmlPage ? (
+            <>
+              <div className="pane-view-toggle" role="group" aria-label="HTML 查看方式">
+                <button
+                  type="button"
+                  className={`pane-view-option${pageView ? '' : ' active'}`}
+                  aria-pressed={!pageView}
+                  onClick={() => setPageView(false)}
+                >
+                  源码
+                </button>
+                <button
+                  type="button"
+                  className={`pane-view-option${pageView ? ' active' : ''}`}
+                  aria-pressed={pageView}
+                  onClick={() => setPageView(true)}
+                >
+                  页面
+                </button>
+              </div>
+              {pageView ? (
+                <HtmlPageFrame tab={tab} reloadAt={reloadAt} />
+              ) : (
+                <CodeBlock content={state.content.content} name={tab.path ?? tab.label} />
+              )}
+            </>
           ) : detectLanguage(tab.path ?? tab.label) === 'markdown' ? (
             <MarkdownPreview content={state.content.content} name={tab.path ?? tab.label} />
           ) : (

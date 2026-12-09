@@ -60,6 +60,32 @@ export const ERROR_CODES = {
   FETCH_REDIRECT: '重定向异常',
   FETCH_HTTP: 'HTTP 请求失败',
   FETCH_CONTENT_TYPE: '不支持的内容类型',
+  // page（Agent 浏览器 / 页面验证）
+  /** URL 不是 http/https，或形态无法解析。 */
+  PAGE_INVALID_URL: '页面地址无效，只支持 http/https',
+  /** 页面在超时时间内没有响应（加载、观察或截图）。 */
+  PAGE_TIMEOUT: '页面未在超时时间内响应，可重试或重新打开',
+  PAGE_LOAD_FAILED: '页面加载失败',
+  /** 没有打开的页面，或页面已被关闭／随会话销毁。 */
+  PAGE_NOT_OPEN: '当前会话还没有打开的页面，请先调用 page_open',
+  /** 引用的代际已过期（导航、重渲染或再次观察过）。 */
+  PAGE_REF_STALE: '元素引用已失效，请先重新调用 page_observe',
+  /** 目标元素存在但当前不可点击（被遮挡、尺寸为 0、不可见）。 */
+  PAGE_TARGET_UNCLICKABLE: '目标元素当前不可点击，请重新观察页面',
+  /** ref 指向的元素不接受输入。 */
+  PAGE_TARGET_NOT_EDITABLE: '目标元素不是可编辑字段，请重新观察后选择输入框或编辑区',
+  /** 定位不到元素（selector 不命中或 ref 不存在）。 */
+  PAGE_TARGET_MISSING: '页面上找不到目标元素',
+  /** 截图数据为空或尺寸无效（页面未完成布局）。 */
+  PAGE_SCREENSHOT_EMPTY: '截图内容无效：页面尚未完成布局，可稍后重试或改用 page_extract',
+  /** 截图或正文超过上限，需要模型收窄目标。 */
+  PAGE_OUTPUT_TOO_LARGE: '结果超过体积上限，请缩小范围（更小的 selector 或改用 text 模式）',
+  /** 同一会话的页面操作排队超时。 */
+  PAGE_BUSY: '页面正忙，当前操作排队超时，请稍后重试',
+  /** 本地页面不存在或不可读。 */
+  PAGE_FILE_MISSING: '本地页面不存在或不可读',
+  /** 本地预览只接受 HTML 文件或含 index.html 的目录。 */
+  PAGE_FILE_UNSUPPORTED: '本地预览只支持 HTML 文件或包含 index.html 的目录',
   // delegated child sessions
   DELEGATION_DEPTH: '子会话不能再派发子会话',
   DELEGATION_LIMIT: '运行中的子会话已达上限',

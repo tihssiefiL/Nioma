@@ -1,7 +1,7 @@
 import { atom } from 'jotai'
 import { atomWithStorage } from 'jotai/utils'
 import { DEFAULT_QUIT_HOLD_MS, DEFAULT_UI_SCALE } from '@nioma/protocol'
-import type { QuitMode, ThemeMode, UiBootstrap } from '@nioma/protocol'
+import type { PageViewState, QuitMode, ThemeMode, UiBootstrap } from '@nioma/protocol'
 import { initialDrafts, persistDraft } from '../lib/composer-drafts'
 
 /** Selected theme mode; App applies it and watches system changes. */
@@ -16,7 +16,7 @@ export const themeModeAtom = atom<ThemeMode>('dark')
 export const uiScaleAtom = atom<number>(preloadedPrefs()?.scale ?? DEFAULT_UI_SCALE)
 
 /** Right side panel: active tab (agent mode only). */
-export type SidePanelTab = 'files' | 'changes' | 'memory' | 'todos' | 'skills' | 'shell'
+export type SidePanelTab = 'files' | 'changes' | 'memory' | 'todos' | 'skills' | 'shell' | 'page'
 
 export const sidePanelTabAtom = atomWithStorage<SidePanelTab>('nioma.sidePanelTab', 'files')
 
@@ -176,3 +176,18 @@ export const searchOpenAtom = atom<boolean>(false)
  * 就该清空；留在消息里会让“重新打开会话”又莫名其妙跳一次。
  */
 export const focusTurnAtom = atom<string | null>(null)
+
+/**
+ * 当前会话的页面状态（地址、标题、加载中）。
+ *
+ * 由主进程推送（PAGE_IPC.STATE），渲染层只读：它驱动「页面」Tab 的标签、
+ * 地址栏文案，以及面板要不要出现。
+ */
+export const pageViewStateAtom = atom<PageViewState | null>(null)
+
+/** 布局 revision：渲染层全局单调递增，主进程据此丢弃晚到的旧布局。 */
+let pageLayoutRevision = 0
+export function nextPageLayoutRevision(): number {
+  pageLayoutRevision += 1
+  return pageLayoutRevision
+}

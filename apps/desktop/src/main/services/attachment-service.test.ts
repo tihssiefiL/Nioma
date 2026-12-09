@@ -53,6 +53,7 @@ describe('AttachmentService', () => {
       OPEN_GENERATED: 'attachments:openGenerated',
       OPEN_IN_FILE_MANAGER: 'attachments:openInFileManager',
       OPEN_GENERATED_IN_FILE_MANAGER: 'attachments:openGeneratedInFileManager',
+      PAGE_URL: 'attachments:pageUrl',
     })
   })
 

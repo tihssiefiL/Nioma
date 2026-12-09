@@ -17,6 +17,8 @@ import type {
   McpSessionChoice,
   MemoryInput,
   MemoryItem,
+  PageViewLayout,
+  PageViewState,
   DiagnosticsReport,
   ProjectInfo,
   Schedule,
@@ -107,6 +109,8 @@ declare global {
         open(projectId: string, path: string): Promise<{ ok: boolean; message: string }>
         /** 在系统文件管理器中定位文件；目录直接打开。 */
         openInFileManager(projectId: string, path: string): Promise<void>
+        /** HTML 文件的页面预览地址（`nioma-page://`，一次性 token）。 */
+        pageUrl(projectId: string, path: string): Promise<string>
         getPathForFile(file: File): string
         /** 订阅项目目录的磁盘变更（返回取消订阅函数）。 */
         onChanged(listener: (notice: FileChangeNotice) => void): () => void
@@ -146,6 +150,8 @@ declare global {
         /** 在系统文件管理器中定位附件 / 生成文件；目录直接打开。 */
         openInFileManager(sessionId: string, attachmentId: string): Promise<void>
         openGeneratedInFileManager(sessionId: string, path: string): Promise<void>
+        /** 生成文件里的 HTML：页面预览地址（`nioma-page://`，一次性 token）。 */
+        pageUrl(sessionId: string, path: string): Promise<string>
       }
       references: {
         list(sessionId: string): Promise<SessionReference[]>
@@ -296,6 +302,12 @@ declare global {
       notifications: {
         taskFinished(status: 'done' | 'waiting' | 'failed' | 'stopped'): Promise<{ ok: boolean }>
         test(): Promise<{ ok: boolean; message: string }>
+      }
+      page: {
+        /** 上报页面视图布局：原生视图贴到这个矩形上（或隐藏）。 */
+        setLayout(layout: PageViewLayout): Promise<void>
+        /** main → renderer：页面地址/标题/加载状态变化；返回取消订阅。 */
+        onState(listener: (state: PageViewState) => void): () => void
       }
       clipboard: {
         write(text: string): Promise<void>

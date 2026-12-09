@@ -84,6 +84,8 @@ export function registerSessionIpc(
   runtime?: ForkRuntime,
   /** 会话是否有 run 在跑；有则拒绝绕过界面改步骤，不只靠前端禁用。 */
   isRunning?: (sessionId: string) => boolean,
+  /** 页面能力：会话删除时关闭它名下的隐藏窗口。 */
+  pages?: { close(sessionId: string): Promise<{ closed: boolean }> },
 ): void {
   /** Server names a session choice may point at, for pruning removed servers. */
   const knownMcpServers = (): string[] => mcpStore?.list().map((server) => server.name) ?? []
@@ -266,6 +268,8 @@ export function registerSessionIpc(
     store.removeSession(id)
     // Session-scoped "allow this command" grants die with the session.
     interactions?.clearSession(id)
+    // 会话名下的隐藏页面同样随之销毁，不能留到空闲回收才发现主语已删。
+    void pages?.close(id).catch(() => undefined)
   })
 
   ipcMain.handle(SESSION_IPC.HISTORY, (_event, sessionId: unknown) => {

@@ -126,3 +126,89 @@ describe('PreviewPane markdown rendering', () => {
     await waitFor(() => expect(write).toHaveBeenCalledWith('# 交接标题\n\n正文'))
   })
 })
+
+describe('PreviewPane html page preview', () => {
+  function mockProject(pageUrl: (projectId: string, path: string) => Promise<string>): void {
+    Object.defineProperty(window, 'nioma', {
+      configurable: true,
+      writable: true,
+      value: {
+        agent: { poll: vi.fn(async () => []) },
+        files: {
+          read: vi.fn(async (_projectId: string, path: string) => ({
+            path,
+            content: '<h1>页面</h1>',
+            truncated: false,
+            binary: false,
+          })),
+          pageUrl,
+        },
+      },
+    })
+  }
+
+  afterEach(() => {
+    cleanup()
+    delete (window as { nioma?: unknown }).nioma
+  })
+
+  it('starts on source and mounts a sandboxed iframe only after choosing 页面', async () => {
+    const pageUrl = vi.fn(async () => 'nioma-page://token/demo.html')
+    mockProject(pageUrl)
+    renderDom(<PreviewPane tab={projectPreviewTab('p1', 'demo/index.html')} onClose={() => {}} />)
+
+    await waitFor(() => expect(document.querySelector('.file-preview-body')).not.toBeNull())
+    // 默认仍是源码：点开 .html 多数时候是为了读代码，页面视图按需加载。
+    expect(document.querySelector('.preview-page-frame')).toBeNull()
+    expect(pageUrl).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: '页面' }))
+    await waitFor(() => expect(document.querySelector('.preview-page-frame')).not.toBeNull())
+
+    const frame = document.querySelector('.preview-page-frame')
+    expect(pageUrl).toHaveBeenCalledWith('p1', 'demo/index.html')
+    expect(frame?.getAttribute('src')).toBe('nioma-page://token/demo.html')
+    // 页面与应用不同源：脚本可跑，但拿不到 window.nioma，也不能弹窗。
+    expect(frame?.getAttribute('sandbox')).toBe(
+      'allow-scripts allow-same-origin allow-forms allow-modals',
+    )
+    expect(frame?.getAttribute('sandbox')).not.toContain('allow-popups')
+
+    fireEvent.click(screen.getByRole('button', { name: '源码' }))
+    expect(document.querySelector('.preview-page-frame')).toBeNull()
+    expect(document.querySelector('.file-preview-body')).not.toBeNull()
+  })
+
+  it('refetches the page url when 重读 is pressed in page view', async () => {
+    const pageUrl = vi
+      .fn<(_projectId: string, path: string) => Promise<string>>()
+      .mockResolvedValueOnce('nioma-page://first/index.html')
+      .mockResolvedValueOnce('nioma-page://second/index.html')
+    mockProject(pageUrl)
+    renderDom(<PreviewPane tab={projectPreviewTab('p1', 'index.html')} onClose={() => {}} />)
+
+    await waitFor(() => expect(document.querySelector('.file-preview-body')).not.toBeNull())
+    fireEvent.click(screen.getByRole('button', { name: '页面' }))
+    await waitFor(() =>
+      expect(document.querySelector('.preview-page-frame')?.getAttribute('src')).toBe(
+        'nioma-page://first/index.html',
+      ),
+    )
+
+    // token 会过期：重读必须换一个新地址，而不是复用旧 iframe。
+    fireEvent.click(screen.getByRole('button', { name: '重读' }))
+    await waitFor(() =>
+      expect(document.querySelector('.preview-page-frame')?.getAttribute('src')).toBe(
+        'nioma-page://second/index.html',
+      ),
+    )
+  })
+
+  it('keeps svg and xml in the source view without a page toggle', async () => {
+    mockProject(vi.fn(async () => 'nioma-page://token/x.svg'))
+    renderDom(<PreviewPane tab={projectPreviewTab('p1', 'assets/logo.svg')} onClose={() => {}} />)
+
+    await waitFor(() => expect(document.querySelector('.file-preview-body')).not.toBeNull())
+    expect(screen.queryByRole('button', { name: '页面' })).toBeNull()
+  })
+})

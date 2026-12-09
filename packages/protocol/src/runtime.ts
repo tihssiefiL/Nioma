@@ -50,6 +50,12 @@ export interface ToolStep {
   status: ToolStatus
   output?: string
   durationMs?: number
+  /**
+   * 该步骤产出的会话生成文件（相对生成目录）。
+   * 目前由 `page_screenshot` 提供；渲染层用 `nioma-media://` 直接显示，
+   * 避免把 base64 写进对话正文（那会永久占上下文并每轮重发）。
+   */
+  file?: string
 }
 
 export interface ContextUsage {

@@ -36,6 +36,8 @@ describe('allowlist covers every tool the model must see', () => {
   /**
    * 原本手写的白名单（改造前的那份）。保留成断言，是因为「派生」只有在
    * 每个工具都确实注册进 rawTools 时才等价：少注册一个，模型就静默失去它。
+   * 2026-12-09 追加页面能力 9 件（page_open…page_close），
+   * 随之同步更新：两侧不一致仍然意味着有人只改了一半。
    */
   const PREVIOUS_MANUAL_ALLOWLIST = [
     'read',
@@ -48,6 +50,15 @@ describe('allowlist covers every tool the model must see', () => {
     'skill',
     'web_fetch',
     'web_search',
+    'page_open',
+    'page_observe',
+    'page_find',
+    'page_act',
+    'page_extract',
+    'page_screenshot',
+    'page_wait',
+    'page_evaluate',
+    'page_close',
     'memory_list',
     'memory_add',
     'memory_update',

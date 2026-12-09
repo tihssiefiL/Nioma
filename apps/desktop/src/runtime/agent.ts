@@ -37,7 +37,7 @@ import {
   registrationApiKey,
 } from '../main/services/channel-model'
 import type { AgentSession, ExtensionFactory, ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { toReal, type WorkspaceGrant } from '../main/services/workspace'
+import { assertInsideGrant, toReal, type WorkspaceGrant } from '../main/services/workspace'
 import { getConfigDir, getPiAgentDir } from '../main/config-paths'
 import { buildMcpRuntimePlan, type McpRuntimePlan } from '../main/services/mcp-plan'
 import { compactToolInput, extractText, summarizeToolResult } from '../main/services/tool-events'
@@ -49,6 +49,7 @@ import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-co
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
 import { createWebSearchTool } from '../main/services/granted-web-search'
+import { createPageTools, type PageCaller } from '../main/services/granted-page-tools'
 import { createAskUserTool } from '../main/services/granted-ask-user'
 import { createMemoryTools } from '../main/services/memory-tools'
 import { createTodoTools } from '../main/services/todo-tools'
@@ -342,6 +343,15 @@ type SessionBoundHostMethod =
   | 'taskPlan'
   | 'taskSetStatus'
   | 'taskClear'
+  | 'pageOpen'
+  | 'pageObserve'
+  | 'pageAct'
+  | 'pageExtract'
+  | 'pageScreenshot'
+  | 'pageFind'
+  | 'pageWait'
+  | 'pageEvaluate'
+  | 'pageClose'
 
 /**
  * Session-bound host call: memory and todo tools never see a session id, so it
@@ -354,6 +364,45 @@ function callSessionHost<M extends SessionBoundHostMethod>(
 ): Promise<HostResultMap[M]> {
   const full = { sessionId, ...payload } as HostPayloadMap[M]
   return requestHost(method, full) as Promise<HostResultMap[M]>
+}
+
+/**
+ * 页面工具的宿主调用器：每会话单例注入，模型无法指定会话。
+ * 本地路径在 runtime 侧过 WorkspaceGrant（与 read 同一套授权，含 realpath），
+ * 主进程只负责解析与注册目录 token —— 授权判定不留在 main。
+ */
+function buildPageCaller(sessionId: string, grants: WorkspaceGrant[]): PageCaller {
+  return {
+    open: (input) => {
+      if (input.path) {
+        const grantedPath = assertInsideGrant(input.path, grants).absolute
+        return callSessionHost(sessionId, 'pageOpen', { path: grantedPath })
+      }
+      return callSessionHost(sessionId, 'pageOpen', { url: input.url, viewport: input.viewport })
+    },
+    observe: (maxElements) => callSessionHost(sessionId, 'pageObserve', { maxElements }),
+    act: (input) => callSessionHost(sessionId, 'pageAct', input),
+    extract: (input) => callSessionHost(sessionId, 'pageExtract', input),
+    screenshot: () => callSessionHost(sessionId, 'pageScreenshot', {}),
+    find: (query) => callSessionHost(sessionId, 'pageFind', query),
+    waitFor: (condition, timeoutMs) => callSessionHost(sessionId, 'pageWait', { condition, timeoutMs }),
+    evaluate: (script) => callSessionHost(sessionId, 'pageEvaluate', { script }),
+    close: () => callSessionHost(sessionId, 'pageClose', {}),
+  }
+}
+
+/** 从工具结果里取产出文件名；只接受单段相对路径，防止越权与路径穿越。 */
+function readProducedFile(result: unknown): string | undefined {
+  if (typeof result !== 'object' || result === null) return undefined
+  const details = (result as { details?: unknown }).details
+  if (typeof details !== 'object' || details === null) return undefined
+  const file = (details as { file?: unknown }).file
+  if (typeof file !== 'string' || !file.trim()) return undefined
+  const normalized = file.trim()
+  if (normalized.includes('..') || normalized.startsWith('/') || normalized.includes('\\')) {
+    return undefined
+  }
+  return normalized
 }
 
 function respond(response: RuntimeResponse): void {
@@ -585,6 +634,9 @@ async function runAgent(
         const result = await requestHost('webSearch', { query, maxResults })
         return Array.isArray(result) ? (result as WebSearchResult[]) : []
       }),
+      // 页面能力：浏览器只能在主进程，工具这里只做校验与格式化，
+      // 会话归属由 callSessionHost 注入，模型拿不到 sessionId。
+      ...createPageTools(pi, typebox, buildPageCaller(sessionId, readGrants)) as ToolDefinition[],
       // Long-term memory and the project checklist live in the host, exactly
       // like the panel does; these tools are the Agent's only honest way in.
       ...createMemoryTools(pi, typebox, {
@@ -903,6 +955,9 @@ async function runAgent(
 
       if (event.type === 'tool_execution_end') {
         const previous = steps.get(event.toolCallId)
+        // 工具可在 details.file 里声明产出文件（目前是 page_screenshot）；
+        // 只认字符串，其他形状一律忽略，不让渲染层拿到不可信路径。
+        const producedFile = readProducedFile(event.result)
         const step: ToolStep = {
           id: event.toolCallId,
           name: event.toolName,
@@ -910,6 +965,7 @@ async function runAgent(
           status: event.isError ? 'error' : 'ok',
           output: summarizeToolResult(event.result),
           durationMs: event.durationMs,
+          ...(producedFile ? { file: producedFile } : {}),
         }
         steps.set(step.id, step)
         emit({ kind: 'event', type: 'run.tool', runId, sessionId, step })

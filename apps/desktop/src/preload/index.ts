@@ -18,6 +18,7 @@ import {
   SCHEDULE_PUSH,
   SESSION_IPC,
   SESSION_PUSH,
+  PAGE_IPC,
   SHELL_IPC,
   SHELL_PUSH,
   SKILL_IPC,
@@ -51,6 +52,8 @@ import type {
   SessionTaskItem,
   SessionTaskProgress,
   SessionTaskStatus,
+  PageViewLayout,
+  PageViewState,
   ShellOutputPush,
   ShellTranscript,
   RuntimeEvent,
@@ -180,6 +183,9 @@ const api = {
     /** 在系统文件管理器中定位文件；目录直接打开。 */
     openInFileManager: (projectId: string, path: string): Promise<void> =>
       ipcRenderer.invoke(FILE_IPC.OPEN_IN_FILE_MANAGER, projectId, path),
+    /** HTML 文件的页面预览地址（`nioma-page://`，一次性 token）。 */
+    pageUrl: (projectId: string, path: string): Promise<string> =>
+      ipcRenderer.invoke(FILE_IPC.PAGE_URL, projectId, path),
     /** main → renderer：项目目录在磁盘上变了（含文件管理器里的外部增删）。 */
     onChanged: (listener: (notice: FileChangeNotice) => void): (() => void) => {
       const handler = (_event: unknown, notice: FileChangeNotice): void => listener(notice)
@@ -242,6 +248,9 @@ const api = {
       ipcRenderer.invoke(ATTACHMENT_IPC.OPEN_IN_FILE_MANAGER, sessionId, attachmentId),
     openGeneratedInFileManager: (sessionId: string, path: string): Promise<void> =>
       ipcRenderer.invoke(ATTACHMENT_IPC.OPEN_GENERATED_IN_FILE_MANAGER, sessionId, path),
+    /** 生成文件里的 HTML：页面预览地址（`nioma-page://`，一次性 token）。 */
+    pageUrl: (sessionId: string, path: string): Promise<string> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.PAGE_URL, sessionId, path),
   },
   references: {
     list: (sessionId: string): Promise<SessionReference[]> =>
@@ -467,6 +476,18 @@ const api = {
       ipcRenderer.on(SHELL_PUSH.OUTPUT, handler)
       return () => {
         ipcRenderer.off(SHELL_PUSH.OUTPUT, handler)
+      }
+    },
+  },
+  page: {
+    /** 上报页面视图布局：原生视图贴到这个矩形上（或隐藏）。 */
+    setLayout: (layout: PageViewLayout): Promise<void> => ipcRenderer.invoke(PAGE_IPC.SET_LAYOUT, layout),
+    /** main → renderer：页面地址/标题/加载状态变化；返回取消订阅。 */
+    onState: (listener: (state: PageViewState) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, state: PageViewState): void => listener(state)
+      ipcRenderer.on(PAGE_IPC.STATE, handler)
+      return () => {
+        ipcRenderer.off(PAGE_IPC.STATE, handler)
       }
     },
   },

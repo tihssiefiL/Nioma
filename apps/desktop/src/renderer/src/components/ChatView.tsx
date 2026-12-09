@@ -47,7 +47,7 @@ import {
   searchOpenAtom,
   sidePanelCollapsedAtom,
 } from '../atoms/ui-atoms'
-import { openPreviewTabAtom } from '../atoms/preview-atoms'
+import { generatedPreviewTab, openPreviewTabAtom } from '../atoms/preview-atoms'
 import { changedFilePreviewTab } from '../lib/change-preview'
 import {
   openPreviewTabWithSystem,
@@ -206,6 +206,13 @@ export function ChatView(): React.JSX.Element {
     // 从对话区开预览时侧栏可能收着，不展开就看不到新标签。
     setSidePanelCollapsed(false)
     return true
+  }
+
+  /** 工具产出的生成文件（如页面截图）：点缩略图在侧栏打开。 */
+  function openGeneratedFile(file: string): void {
+    if (!activeSessionId) return
+    openPreview(generatedPreviewTab(activeSessionId, file))
+    setSidePanelCollapsed(false)
   }
 
   /** 行尾菜单：归类不出来的路径没有可操作的目标，返回空数组即不渲染菜单。 */
@@ -1273,6 +1280,8 @@ export function ChatView(): React.JSX.Element {
                 <ToolStepsBlock
                   steps={message.status === 'streaming' ? toolSteps : (message.steps ?? EMPTY_STEPS)}
                   streaming={message.status === 'streaming'}
+                  sessionId={activeSessionId ?? undefined}
+                  onOpenFile={openGeneratedFile}
                 />
               ) : null}
               <div className={`message-text${message.role === 'assistant' ? ' markdown' : ''}`}>

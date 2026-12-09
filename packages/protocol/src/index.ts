@@ -221,6 +221,30 @@ export type {
 } from './interaction'
 export { describeError, ERROR_CODES } from './errors'
 export type { ErrorCode } from './errors'
+export { PAGE_DEFAULT_VIEWPORT, PAGE_IPC, PAGE_LIMITS } from './page'
+export type {
+  PageActAction,
+  PageIpcChannel,
+  PageViewLayout,
+  PageViewState,
+  PageActInput,
+  PageBox,
+  PageElement,
+  PageExtractInput,
+  PageExtractMode,
+  PageExtractResult,
+  PageFindQuery,
+  PageObservation,
+  PageObservationCounts,
+  PageOpenInput,
+  PageScreenshotResult,
+  PageSelectOption,
+  PageState,
+  PageViewport,
+  PageWaitCondition,
+  PageWaitKind,
+  PageWaitResult,
+} from './page'
 export type {
   ChannelInput,
   ChannelIpcChannel,

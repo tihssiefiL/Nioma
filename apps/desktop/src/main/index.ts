@@ -1,4 +1,5 @@
 import './bootstrap'
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, shell } from 'electron'
 import { IPC } from '@nioma/protocol'
@@ -9,6 +10,7 @@ import {
   formatAccelerator,
   MEMORY_PUSH,
   SESSION_PUSH,
+  PAGE_IPC,
   SHELL_IPC,
   SHELL_PUSH,
   UI_IPC,
@@ -17,7 +19,14 @@ import {
   emptyShellTranscript,
   resolveShortcuts,
 } from '@nioma/protocol'
-import type { HostRequest, MemoryItem, RuntimeEvent, ShellTranscript, ShortcutState } from '@nioma/protocol'
+import type {
+  HostRequest,
+  MemoryItem,
+  PageViewLayout,
+  RuntimeEvent,
+  ShellTranscript,
+  ShortcutState,
+} from '@nioma/protocol'
 import { installAppMenu } from './app-menu'
 import { registerAgentIpc } from './ipc/agent'
 import { registerAttachmentIpc } from './ipc/attachments'
@@ -52,6 +61,9 @@ import { SkillStore } from './services/skill-store'
 import { UiPrefsStore } from './services/ui-prefs-store'
 import { FileSecretStore } from './storage/file-secret-store'
 import { webSearch } from './services/web-search'
+import { PageSessionService } from './services/page-session'
+import { installPageProtocol, registerPageScheme } from './services/page-protocol'
+import { resolveBuiltinSkillsDir } from './services/builtin-skills-path'
 import { cleanSpillDirs, SPILL_MAX_AGE_MS } from './services/tool-governance'
 import { cleanProcessRegistries } from './services/process-registry'
 import { InteractionBroker } from './services/interaction-broker'
@@ -64,6 +76,20 @@ import { mediaKindFromPath } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
 
 const runtime = new AgentRuntimeClient()
+/** 页面能力后端：顶层持有，退出钩子与宿主分发共用同一实例。 */
+const pageService = new PageSessionService()
+
+/** 截图写入会话生成目录；返回相对路径（生成文件面板按它展示）。 */
+function savePageScreenshot(
+  attachments: AttachmentService,
+  sessionId: string,
+  png: Buffer,
+): string {
+  const fileName = `page-screenshot-${Date.now()}.png`
+  const target = attachments.generatedFilePath(sessionId, fileName)
+  writeFileSync(target, png)
+  return fileName
+}
 
 /** Fan out a main → renderer push to every open window. */
 function pushToRenderers(channel: string, payload: unknown): void {
@@ -74,6 +100,8 @@ function pushToRenderers(channel: string, payload: unknown): void {
 
 // 必须在 app ready 之前声明自定义协议为标准/安全协议，否则 <video> 会拒绝加载。
 registerMediaScheme()
+// 本地页面加载协议（page_open path）：同样是 ready 前注册的标准协议。
+registerPageScheme()
 
 let mainWindow: BrowserWindow | null = null
 /**
@@ -153,6 +181,17 @@ function createWindow(): BrowserWindow {
       sandbox: true,
     },
   })
+
+  // 侧栏的 HTML 预览用同一套 `nioma-page://`：主窗口的会话也要装 handler，
+  // 否则 iframe 里的相对 CSS/JS 全是 404。installPageProtocol 自带去重。
+  installPageProtocol(win.webContents.session)
+  // 预览的是不受信的项目内容：子框架一律拒绝权限请求（相机、麦克风、剪贴板、
+  // 通知、外链打开），主框架保持装 handler 前的放行行为。
+  win.webContents.session.setPermissionRequestHandler(
+    (_contents, _permission, callback, details) => {
+      callback(details.isMainFrame)
+    },
+  )
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isExternalUrl(url)) {
@@ -263,14 +302,17 @@ app.whenReady().then(() => {
   const memoryStore = new MemoryStore()
   // 内置技能随应用分发：打包后在 resources/skills，开发时在仓库 resources/skills。
   // 目录只读；首批内置内容 P2 定，机制先就位。
-  const builtinSkillsDir = app.isPackaged
-    ? join(process.resourcesPath, 'skills')
-    : join(app.getAppPath(), 'resources', 'skills')
+  const builtinSkillsDir = resolveBuiltinSkillsDir(app.getAppPath(), app.isPackaged, process.resourcesPath)
   const skillStore = new SkillStore({ builtinDir: builtinSkillsDir })
   const todoStore = new ProjectTodoStore()
   // 会话任务进度：跟会话目录走，删会话就一起没了；与项目待办刻意分开。
   const taskStore = new SessionTaskStore()
   const attachmentService = new AttachmentService()
+  // 页面截图落盘：与生成文件同一目录、同一预览/删除链路。
+  // pageService 是模块级实例，attachmentService 在 ready 后才建，所以后置注入。
+  pageService.setScreenshotSaver((sessionId, png) =>
+    savePageScreenshot(attachmentService, sessionId, png),
+  )
   const referenceService = new ReferenceService()
   const mcpStore = new McpStore()
   // 子会话派发：子会话是真实会话（自己的记录与 transcript），主会话只拿摘要。
@@ -523,6 +565,18 @@ app.whenReady().then(() => {
    * 会让轮询变成拉日志。这里直接推送 + 另存一份有界快照，打开面板时能补历史。
    */
   const shellTranscripts = new Map<string, ShellTranscript>()
+  /**
+   * 可见页面：渲染层挖洞报矩形，主进程把原生 WebContentsView 贴上去。
+   *
+   * owner 用回调而不是直接传 window：主窗口会在退出/重开时重建，闭包持有旧引用
+   * 会让页面永久贴在已销毁的窗口上。
+   */
+  pageService.setOwnerWindowAccessor(() => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null))
+  pageService.setStateListener((state) => pushToRenderers(PAGE_IPC.STATE, state))
+  ipcMain.handle(PAGE_IPC.SET_LAYOUT, (_event, layout: PageViewLayout): void => {
+    pageService.applyLayout(layout)
+  })
+
   ipcMain.handle(SHELL_IPC.TRANSCRIPT, (_event, sessionId: string): ShellTranscript => {
     return shellTranscripts.get(sessionId) ?? emptyShellTranscript(sessionId)
   })
@@ -557,6 +611,28 @@ app.whenReady().then(() => {
     switch (request.method) {
       case 'webSearch':
         return webSearch(request.payload.query, request.payload.maxResults)
+      case 'pageOpen':
+        return pageService.open(request.payload.sessionId, request.payload)
+      case 'pageObserve':
+        return pageService.observe(request.payload.sessionId, request.payload.maxElements)
+      case 'pageAct':
+        return pageService.act(request.payload.sessionId, request.payload)
+      case 'pageExtract':
+        return pageService.extract(request.payload.sessionId, request.payload)
+      case 'pageScreenshot':
+        return pageService.screenshot(request.payload.sessionId)
+      case 'pageFind':
+        return pageService.find(request.payload.sessionId, request.payload)
+      case 'pageWait':
+        return pageService.waitFor(
+          request.payload.sessionId,
+          request.payload.condition,
+          request.payload.timeoutMs,
+        )
+      case 'pageEvaluate':
+        return pageService.evaluateScript(request.payload.sessionId, request.payload.script)
+      case 'pageClose':
+        return pageService.close(request.payload.sessionId)
       case 'approval':
       case 'askUser':
       case 'planApproval':
@@ -667,6 +743,7 @@ app.whenReady().then(() => {
     taskStore,
     runtime,
     sessionRunning,
+    pageService,
   )
   // 定时任务：只在应用运行时触发，触发的是普通 Agent 轮次（授权仍来自项目）。
   const scheduler = new Scheduler({
@@ -800,6 +877,8 @@ app.on('will-quit', () => {
 
 app.on('before-quit', () => {
   void runtime.stop()
+  // 页面窗口属于应用生命周期，退出时统一回收，不能等 GC。
+  pageService.disposeAll()
 })
 
 app.on('window-all-closed', () => {

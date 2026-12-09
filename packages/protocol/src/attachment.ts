@@ -52,4 +52,6 @@ export const ATTACHMENT_IPC = {
   OPEN_IN_FILE_MANAGER: 'attachments:openInFileManager',
   /** 在系统文件管理器里定位 Agent 生成的临时文件；目录则直接打开。 */
   OPEN_GENERATED_IN_FILE_MANAGER: 'attachments:openGeneratedInFileManager',
+  /** 生成文件里的 HTML：与 `files:page-url` 同一套 `nioma-page://` 预览地址。 */
+  PAGE_URL: 'attachments:pageUrl',
 } as const

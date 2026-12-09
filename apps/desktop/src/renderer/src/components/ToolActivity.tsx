@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { ToolStep } from '@nioma/protocol'
+import { mediaUrlForGenerated, type ToolStep } from '@nioma/protocol'
 import type { ChatMessage } from '../atoms/chat-atoms'
 import { formatRunDuration } from '../lib/relative-time'
 
@@ -31,9 +31,14 @@ export function TurnClock({ startedAt, tick }: { startedAt: number; tick: number
 export function ToolStepsBlock({
   steps,
   streaming,
+  sessionId,
+  onOpenFile,
 }: {
   steps: ToolStep[]
   streaming: boolean
+  /** 生成文件预览需要它拼 nioma-media:// 地址；缺省时不渲染缩略图。 */
+  sessionId?: string
+  onOpenFile?: (file: string) => void
 }): React.JSX.Element | null {
   const [pinned, setPinned] = useState<boolean | null>(null)
   const open = pinned ?? streaming
@@ -71,6 +76,24 @@ export function ToolStepsBlock({
                 ) : null}
               </div>
               {step.output ? <pre className="step-output">{step.output}</pre> : null}
+              {/*
+                截图缩略图：走 nioma-media:// 从会话生成目录加载，
+                不把 base64 写进对话正文（那会永久占上下文并每轮重发）。
+              */}
+              {step.file && sessionId ? (
+                <button
+                  type="button"
+                  className="step-thumb"
+                  onClick={() => onOpenFile?.(step.file as string)}
+                  title="在预览面板中打开"
+                >
+                  <img
+                    src={mediaUrlForGenerated(sessionId, step.file)}
+                    alt={`${step.name} 产出 ${step.file}`}
+                    loading="lazy"
+                  />
+                </button>
+              ) : null}
             </li>
           ))}
         </ol>
