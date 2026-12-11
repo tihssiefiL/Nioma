@@ -2,7 +2,11 @@ name: release
 
 # 推 v* tag 自动构建桌面安装包并发 GitHub Release。
 # 需要在仓库 Settings → Secrets 里配置 GH_TOKEN（fine-grained PAT，
-# 勾选 Contents: read and write）。electron-builder 需要，GITHUB_TOKEN 权限不够。
+# 勾选 Contents: read and write），创建 Release 的 publish job 需要它。
+#
+# 结构：两个平台的 job 只构建并上传 artifact，互相不碰 Release；
+# 最后 publish job 一次性汇总产物建 Release，避免 electron-builder 在
+# 并行 matrix 下各自建 draft 的竞态（会出现两个同名草稿）。
 on:
   push:
     tags:
@@ -18,10 +22,10 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            publishScript: dist:mac:publish
+            buildScript: dist:mac
             artifact: apps/desktop/release/*.dmg
           - os: windows-latest
-            publishScript: dist:win:publish
+            buildScript: dist:win
             artifact: apps/desktop/release/*.exe
     runs-on: ${{ matrix.os }}
     steps:
@@ -42,13 +46,12 @@ jobs:
           bun run typecheck
           bun run test
 
-      - name: Build and publish (${{ matrix.os }})
+      # 只构建不发布：产物由 publish job 统一上传。
+      - name: Build (${{ matrix.os }})
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
           # 无代码签名：显式关闭证书自动发现，避免 CI 卡在找钥匙串证书。
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-          # electron-builder 在 Windows 上发布需要 pull_requests 权限声明，缺省即可。
-        run: bun --filter @nioma/desktop ${{ matrix.publishScript }}
+        run: bun --filter @nioma/desktop ${{ matrix.buildScript }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -56,3 +59,22 @@ jobs:
           name: nioma-${{ matrix.os }}
           path: ${{ matrix.artifact }}
           if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create release with installers
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            $(find artifacts -type f \( -name '*.dmg' -o -name '*.exe' \) | sed 's/^/-- /')
