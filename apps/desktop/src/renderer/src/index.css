@@ -1374,7 +1374,7 @@ button.danger:hover {
   max-width: 520px;
 }
 
-/* Chat welcome empty state: greeting + tip pill . */
+/* Chat welcome empty state: greeting + tip pill. */
 .chat-empty .chat-greeting {
   margin: 0 0 12px;
   font-size: 22px;
