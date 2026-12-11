@@ -250,6 +250,10 @@ describe('PersistentShell output listener', () => {
       root: cwd,
       allowedRoots: [cwd],
       writeRoots: [cwd],
+      // Windows CI 上没有 Git Bash 可找：与其他用例一样注入解析器，
+      // 让 ensureChild 拿到可用的 shell 路径而不去报 SHELL_UNAVAILABLE。
+      // macOS/Linux 上 spawnShell 是假的，这个值只在无 sandbox 分支被读取。
+      resolveShell: () => '/bin/bash',
       spawnShell: () => fake.child,
       onOutput: (chunk) => chunks.push(chunk),
     })
