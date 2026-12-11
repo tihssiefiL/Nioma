@@ -49,8 +49,6 @@ jobs:
       # 只构建不发布：产物由 publish job 统一上传。
       - name: Build (${{ matrix.os }})
         env:
-          # 无代码签名：显式关闭证书自动发现，避免 CI 卡在找钥匙串证书。
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: bun --filter @nioma/desktop ${{ matrix.buildScript }}
 
       - name: Upload artifact

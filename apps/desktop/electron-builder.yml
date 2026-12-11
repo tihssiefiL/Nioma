@@ -38,6 +38,10 @@ mac:
   target:
     - dmg
   category: public.app-category.developer-tools
+  # Ad-hoc 签名（identity: "-"）：不花钱买证书，但 Apple Silicon 上完全未签名的
+  # 应用会被 Gatekeeper 直接报「已损坏」，ad-hoc 只报「无法验证开发者」，
+  # 右键打开即可。真签名（Developer ID + 公证）留到买了证书之后。
+  identity: "-"
   icon: build/icon.icns
   # macOS protects these folders with TCC. Without a usage description the
   # system denies access silently instead of prompting, so a tool that touches
