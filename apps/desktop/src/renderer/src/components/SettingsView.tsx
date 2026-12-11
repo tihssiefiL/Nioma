@@ -10,6 +10,7 @@ import { DiagnosticsPanel } from './DiagnosticsPanel'
 import { GitPreferencesPanel } from './GitPreferencesPanel'
 import { TaskSoundSettings } from './TaskSoundSettings'
 import { UiKitPreview } from './UiKitPreview'
+import { AboutPanel } from './AboutPanel'
 
 type Section =
   | 'appearance'
@@ -21,6 +22,7 @@ type Section =
   | 'memory'
   | 'skills'
   | 'schedule'
+  | 'about'
   | 'diagnostics'
   | 'ui'
 
@@ -34,6 +36,7 @@ const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: 'memory', label: '长期记忆' },
   { id: 'skills', label: '技能' },
   { id: 'schedule', label: '定时任务' },
+  { id: 'about', label: '关于' },
   { id: 'diagnostics', label: '诊断' },
   { id: 'ui', label: '界面组件' },
 ]
@@ -78,6 +81,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
         {section === 'memory' ? <MemoryPanel /> : null}
         {section === 'skills' ? <SkillsPanel /> : null}
         {section === 'schedule' ? <SchedulePanel /> : null}
+        {section === 'about' ? <AboutPanel /> : null}
         {section === 'diagnostics' ? <DiagnosticsPanel /> : null}
         {section === 'ui' ? <UiKitPreview /> : null}
       </div>

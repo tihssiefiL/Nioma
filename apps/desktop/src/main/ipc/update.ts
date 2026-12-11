@@ -1,15 +1,27 @@
-import { app, ipcMain, shell } from 'electron'
-import { UPDATE_IPC, RELEASES_URL, type UpdateCheckResult } from '@nioma/protocol'
+import { BrowserWindow, app, ipcMain, shell } from 'electron'
+import {
+  UPDATE_IPC,
+  RELEASES_URL,
+  type UpdateCheckResult,
+  type UpdateDownloadPush,
+} from '@nioma/protocol'
 import { checkForUpdate } from '../services/update-check'
+import { activeDownload, startDownload } from '../services/update-download'
 
 /**
  * 检查更新 IPC。
  *
- * 主进程统一做两件事：拉 GitHub latest release 做比较；用系统浏览器打开
- * Release 页。渲染层不直接发网络请求，避免把 GitHub 的返回体暴露给渲染层。
- * 打开的地址只放行 https（GitHub 返回的 html_url 一定是 https），
- * 渲染层传来的任意字符串不进 openExternal。
+ * 主进程统一做四件事：拉 GitHub latest release 做比较；下载匹配平台的安装包到
+ * Downloads；把下载进度推给渲染层；用系统浏览器打开 https 链接。渲染层不直接发
+ * 网络请求，避免把 GitHub 的返回体暴露给渲染层。打开的地址只放行 https。
  */
+/** 下载进度推给所有窗口；窗口重载后由渲染层重新拉状态，不重放历史。 */
+function broadcastPush(push: UpdateDownloadPush): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send(UPDATE_IPC.PUSH, push)
+  }
+}
+
 export function registerUpdateIpc(): void {
   ipcMain.handle(UPDATE_IPC.CHECK, async (): Promise<UpdateCheckResult> =>
     checkForUpdate({ currentVersion: app.getVersion() }),
@@ -22,9 +34,27 @@ export function registerUpdateIpc(): void {
     }
     return false
   })
+
+  ipcMain.handle(
+    UPDATE_IPC.DOWNLOAD,
+    async (_event, input: { url?: unknown; assetName?: unknown }): Promise<string | null> => {
+      if (typeof input?.url !== 'string' || !input.url.startsWith('https://')) return null
+      if (typeof input?.assetName !== 'string') return null
+      const handle = startDownload({
+        url: input.url,
+        assetName: input.assetName,
+        push: broadcastPush,
+      })
+      return handle?.downloadId ?? null
+    },
+  )
 }
 
-/** 渲染层「去 Release 页」按钮的默认地址；没有具体 release 时退回列表页。 */
+/** 「去 Release 页」按钮的默认地址；没有具体 release 时退回列表页。 */
 export function defaultReleasesUrl(): string {
   return RELEASES_URL.page
+}
+
+export function isDownloadActive(): boolean {
+  return activeDownload() !== null
 }

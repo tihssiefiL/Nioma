@@ -44,6 +44,7 @@ import type {
   PageViewState,
   DiagnosticsReport,
   UpdateCheckResult,
+  UpdateDownloadPush,
   ProjectCreateInput,
   ProjectInfo,
   ProjectParentPick,
@@ -232,6 +233,8 @@ declare global {
       update: {
         check(): Promise<UpdateCheckResult>
         open(url: string): Promise<boolean>
+        download(url: string, assetName: string): Promise<string | null>
+        onPush(listener: (push: UpdateDownloadPush) => void): () => void
       }
       schedule: {
         list(): Promise<Schedule[]>

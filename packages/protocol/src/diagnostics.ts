@@ -74,6 +74,8 @@ export interface UpdateCheckResult {
   latestVersion?: string
   /** Release 页地址：跳转用；`no-release` 时退回 releases 列表页。 */
   releasesUrl: string
+  /** 有新版且 assets 里找到了本机平台的安装包时才有；找不到就退回打开 Release 页。 */
+  installer?: UpdateInstallerAsset
 }
 
 export const RELEASES_URL = {
@@ -81,13 +83,45 @@ export const RELEASES_URL = {
   latest: 'https://api.github.com/repos/tihssiefiL/Nioma/releases/latest',
   /** Releases 列表页。 */
   page: 'https://github.com/tihssiefiL/Nioma/releases',
+  /** 仓库首页。 */
+  repo: 'https://github.com/tihssiefiL/Nioma',
+  /** 反馈 Issues 页。 */
+  issues: 'https://github.com/tihssiefiL/Nioma/issues',
 } as const
+
+/** latest release 里与本机平台匹配的安装包。 */
+export interface UpdateInstallerAsset {
+  /** 资产文件名，如 `Nioma-0.1.0-arm64.dmg`。 */
+  name: string
+  /** 浏览器下载地址（GitHub asset 的 browser_download_url）。 */
+  url: string
+  /** 文件大小（字节）；下载进度按它算百分比。 */
+  size: number
+}
+
+/** 下载推送。进度按字节计，完成时带落盘路径。 */
+export interface UpdateDownloadPush {
+  /** `progress`：传输中；`done`：已写入 Downloads；`failed`：失败并带原因。 */
+  type: 'progress' | 'done' | 'failed'
+  /** 本轮下载的会话标识；每次 START 新建，防串台。 */
+  downloadId: string
+  received: number
+  total: number
+  /** 仅 done：文件绝对路径。 */
+  path?: string
+  /** 仅 failed：给用户看的原因。 */
+  reason?: string
+}
 
 export const UPDATE_IPC = {
   /** 检查一次更新（结果不缓存，点一次查一次）。 */
   CHECK: 'update:check',
-  /** 用系统浏览器打开 Release 页。 */
+  /** 用系统浏览器打开一个 https 链接（Release 页 / 仓库 / Issues）。 */
   OPEN: 'update:open',
+  /** 下载本机平台对应的安装包到 ~/Downloads；返回 downloadId。 */
+  DOWNLOAD: 'update:download',
+  /** 下载进度推送（progress / done / failed）。 */
+  PUSH: 'update:push',
 } as const
 /** 扫描会话数上限：诊断不该变成一次全量历史读取。 */
 export const DIAGNOSTICS_SESSION_LIMIT = 50

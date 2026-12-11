@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkForUpdate, compareVersions } from './update-check'
+import { checkForUpdate, compareVersions, pickInstallerAsset } from './update-check'
 
 /**
  * 检查更新的纯逻辑。
@@ -28,6 +28,42 @@ describe('compareVersions', () => {
   it('falls back to text comparison for non-numeric segments', () => {
     expect(compareVersions('0.1.0-beta', '0.1.0')).not.toBe(0)
     expect(compareVersions('0.1.0-beta', '0.1.0-beta')).toBe(0)
+  })
+})
+
+describe('pickInstallerAsset', () => {
+  const assets = [
+    { name: 'Nioma-0.1.0-arm64.dmg', url: 'https://x/Nioma-0.1.0-arm64.dmg', size: 100 },
+    { name: 'Nioma-0.1.0-arm64.dmg.blockmap', url: 'https://x/bm1', size: 1 },
+    { name: 'Nioma Setup 0.1.0.exe', url: 'https://x/setup.exe', size: 200 },
+    { name: 'Nioma Setup 0.1.0.exe.blockmap', url: 'https://x/bm2', size: 2 },
+  ]
+
+  it('picks the dmg on mac arm64 and skips blockmaps', () => {
+    const picked = pickInstallerAsset(assets, 'darwin', 'arm64')
+    expect(picked?.name).toBe('Nioma-0.1.0-arm64.dmg')
+  })
+
+  it('picks the nsis installer on windows x64 and never the mac asset', () => {
+    const picked = pickInstallerAsset(assets, 'win32', 'x64')
+    expect(picked?.name).toBe('Nioma Setup 0.1.0.exe')
+  })
+
+  it('returns null on unsupported platforms', () => {
+    expect(pickInstallerAsset(assets, 'linux', 'x64')).toBeNull()
+  })
+
+  it('prefers a matching-arch asset and falls back to the biggest unmarked one', () => {
+    // arm64 机器：候选里 arm64 标记的优先，没标记的不排除。
+    const mixed = [
+      { name: 'Nioma Setup 0.1.0.exe', url: 'https://x/setup.exe', size: 200 },
+      { name: 'Nioma Setup 0.1.0-arm64.exe', url: 'https://x/arm64.exe', size: 180 },
+    ]
+    expect(pickInstallerAsset(mixed, 'win32', 'arm64')?.name).toBe('Nioma Setup 0.1.0-arm64.exe')
+    // x64 机器：明确 arm64 的排除，剩下两个都算 x64/未标记，取体积最大的。
+    expect(pickInstallerAsset(mixed, 'win32', 'x64')?.name).toBe('Nioma Setup 0.1.0.exe')
+    // darwin 没有可用安装包时如实返回 null。
+    expect(pickInstallerAsset(mixed, 'darwin', 'arm64')).toBeNull()
   })
 })
 

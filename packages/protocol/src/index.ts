@@ -255,6 +255,8 @@ export type {
   DiagnosticsFailure,
   DiagnosticsReport,
   UpdateCheckResult,
+  UpdateInstallerAsset,
+  UpdateDownloadPush,
 } from './diagnostics'
 export { CHANNEL_IPC } from './channel'
 export { MEMORY_IPC, MEMORY_PUSH } from './memory'

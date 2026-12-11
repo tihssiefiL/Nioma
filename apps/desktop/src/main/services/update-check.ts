@@ -1,11 +1,11 @@
-import { RELEASES_URL, type UpdateCheckResult } from '@nioma/protocol'
+import { RELEASES_URL, type UpdateCheckResult, type UpdateInstallerAsset } from '@nioma/protocol'
 
 /**
  * 检查更新。
  *
  * 只做「有没有新版」一件事：拉 GitHub Releases 的 latest，按 semver 比较，
  * 给出结论和 Release 页地址。不下载、不安装 —— 未签名的应用没有静默更新的
- * 通路，把用户带到 Release 页自己挑产物比假装能自动升级诚实。
+ * 通路，把用户带到 Release 页或直接下安装包，比假装能自动升级诚实。
  *
  * 版本比较不引第三方库：这个应用的版本号就是 `0.1.0` 形态，按数字逐段比
  * 即可；对非数字段（如 `beta`）只判相等。GitHub 没有 latest release 时
@@ -33,16 +33,71 @@ export function compareVersions(a: string, b: string): number {
   return 0
 }
 
+/**
+ * 从 release assets 里挑本机平台对应的安装包。
+ *
+ * 按扩展名 + 架构匹配，不写死文件名：发版产物改名也能工作。
+ * mac 认 `.dmg`（arm64 包优先，本机是 x64 时认 `x64`/`intel` 标记），
+ * win 认 `.exe`（挑 x64；electron-builder 的 NSIS x64 产物通常不带
+ * 架构后缀，arm64 单独命名）。
+ */
+export function pickInstallerAsset(
+  assets: Array<{ name: string; url: string; size: number }>,
+  platform: NodeJS.Platform,
+  arch: string,
+): UpdateInstallerAsset | null {
+  const isMac = platform === 'darwin'
+  const isWin = platform === 'win32'
+  if (!isMac && !isWin) return null
+  const ext = isMac ? '.dmg' : '.exe'
+  const arm64 = arch === 'arm64'
+
+  const candidates = assets.filter(
+    (a) => a.name.toLowerCase().endsWith(ext) && !a.name.toLowerCase().endsWith('.blockmap'),
+  )
+  if (candidates.length === 0) return null
+  const archMark = (name: string): 'arm64' | 'x64' | 'unknown' => {
+    const n = name.toLowerCase()
+    if (n.includes('arm64')) return 'arm64'
+    if (n.includes('x64') || n.includes('x86') || n.includes('intel')) return 'x64'
+    return 'unknown'
+  }
+  // 三级回退：明确匹配架构 → 未标记架构 → 排除对方架构后的全部候选。
+  // 同级多个候选按体积取最大的：NSIS web 安装器明显更小，不该被选中。
+  const exact = candidates.filter((a) => archMark(a.name) === (arm64 ? 'arm64' : 'x64'))
+  const unmarked = candidates.filter((a) => archMark(a.name) === 'unknown')
+  const notOtherArch = candidates.filter((a) => archMark(a.name) !== (arm64 ? 'x64' : 'arm64'))
+  const pool = exact.length > 0 ? exact : unmarked.length > 0 ? unmarked : notOtherArch
+  const chosen = [...pool].sort((a, b) => b.size - a.size)[0]
+  if (!chosen) return null
+  return { name: chosen.name, url: chosen.url, size: chosen.size }
+}
+
 export interface UpdateCheckDeps {
   /** 当前应用版本（`app.getVersion()`）。 */
   currentVersion: string
   fetchImpl?: typeof fetch
   /** 覆盖 latest release 接口地址；测试注入。 */
   latestUrl?: string
+  platform?: NodeJS.Platform
+  arch?: string
+}
+
+interface ReleaseBody {
+  tag_name?: unknown
+  html_url?: unknown
+  draft?: unknown
+  assets?: unknown
 }
 
 export async function checkForUpdate(deps: UpdateCheckDeps): Promise<UpdateCheckResult> {
-  const { currentVersion, fetchImpl = fetch, latestUrl = RELEASES_URL.latest } = deps
+  const {
+    currentVersion,
+    fetchImpl = fetch,
+    latestUrl = RELEASES_URL.latest,
+    platform = process.platform,
+    arch = process.arch,
+  } = deps
   let response: Response
   try {
     response = await fetchImpl(latestUrl, {
@@ -59,20 +114,32 @@ export async function checkForUpdate(deps: UpdateCheckDeps): Promise<UpdateCheck
   if (!response.ok) {
     throw new Error(`UPDATE_HTTP_${response.status}: GitHub 返回了非预期状态`)
   }
-  const body = (await response.json()) as {
-    tag_name?: unknown
-    html_url?: unknown
-    draft?: unknown
-  }
+  const body = (await response.json()) as ReleaseBody
   const tag = typeof body.tag_name === 'string' ? body.tag_name : ''
   const latest = tag.replace(/^v/, '')
   if (!latest) throw new Error('UPDATE_PARSE: 返回数据里没有版本号')
   const releasesUrl = typeof body.html_url === 'string' ? body.html_url : RELEASES_URL.page
+
   const comparison = compareVersions(latest, currentVersion)
+  if (comparison <= 0) {
+    return { status: 'up-to-date', currentVersion, latestVersion: latest, releasesUrl }
+  }
+
+  // 有新版才找安装包；assets 缺失/没匹配上时 installer 省略，UI 退回「打开 Release 页」。
+  const assets = Array.isArray(body.assets) ? body.assets : []
+  const parsed = assets
+    .map((a) => {
+      const asset = a as { name?: unknown; browser_download_url?: unknown; size?: unknown }
+      if (typeof asset.name !== 'string' || typeof asset.browser_download_url !== 'string') return null
+      const size = typeof asset.size === 'number' ? asset.size : 0
+      return { name: asset.name, url: asset.browser_download_url, size }
+    })
+    .filter((a): a is { name: string; url: string; size: number } => a !== null)
   return {
-    status: comparison > 0 ? 'available' : 'up-to-date',
+    status: 'available',
     currentVersion,
     latestVersion: latest,
     releasesUrl,
+    installer: pickInstallerAsset(parsed, platform, arch) ?? undefined,
   }
 }

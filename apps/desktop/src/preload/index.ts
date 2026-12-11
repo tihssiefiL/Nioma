@@ -74,6 +74,7 @@ import type {
   MemoryItem,
   DiagnosticsReport,
   UpdateCheckResult,
+  UpdateDownloadPush,
   ProjectCreateInput,
   ProjectInfo,
   ProjectParentPick,
@@ -219,6 +220,15 @@ const api = {
   update: {
     check: (): Promise<UpdateCheckResult> => ipcRenderer.invoke(UPDATE_IPC.CHECK),
     open: (url: string): Promise<boolean> => ipcRenderer.invoke(UPDATE_IPC.OPEN, url),
+    download: (url: string, assetName: string): Promise<string | null> =>
+      ipcRenderer.invoke(UPDATE_IPC.DOWNLOAD, { url, assetName }),
+    onPush: (listener: (push: UpdateDownloadPush) => void): (() => void) => {
+      const handler = (_event: unknown, push: UpdateDownloadPush): void => listener(push)
+      ipcRenderer.on(UPDATE_IPC.PUSH, handler)
+      return () => {
+        ipcRenderer.off(UPDATE_IPC.PUSH, handler)
+      }
+    },
   },
   files: {
     tree: (projectId: string): Promise<FileNode[]> => ipcRenderer.invoke(FILE_IPC.TREE, projectId),
