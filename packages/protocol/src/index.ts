@@ -247,11 +247,12 @@ export type {
   ScheduleRun,
   ScheduleRunStatus,
 } from './schedule'
-export { DIAGNOSTICS_IPC, DIAGNOSTICS_RECENT_LIMIT, DIAGNOSTICS_SESSION_LIMIT } from './diagnostics'
+export { DIAGNOSTICS_IPC, DIAGNOSTICS_RECENT_LIMIT, DIAGNOSTICS_SESSION_LIMIT, UPDATE_IPC, RELEASES_URL } from './diagnostics'
 export type {
   DiagnosticsErrorCode,
   DiagnosticsFailure,
   DiagnosticsReport,
+  UpdateCheckResult,
 } from './diagnostics'
 export { CHANNEL_IPC } from './channel'
 export { MEMORY_IPC, MEMORY_PUSH } from './memory'

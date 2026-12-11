@@ -43,6 +43,7 @@ import type {
   PageViewLayout,
   PageViewState,
   DiagnosticsReport,
+  UpdateCheckResult,
   ProjectInfo,
   Schedule,
   ScheduleInput,
@@ -225,6 +226,10 @@ declare global {
         get(): Promise<DiagnosticsReport>
         copy(): Promise<boolean>
         export(): Promise<{ saved: boolean; path?: string }>
+      }
+      update: {
+        check(): Promise<UpdateCheckResult>
+        open(url: string): Promise<boolean>
       }
       schedule: {
         list(): Promise<Schedule[]>

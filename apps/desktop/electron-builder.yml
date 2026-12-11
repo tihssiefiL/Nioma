@@ -46,3 +46,10 @@ mac:
     NSDownloadsFolderUsageDescription: Nioma 需要访问「下载」文件夹，以读取和整理你在其中提到的文件。
     NSDesktopFolderUsageDescription: Nioma 需要访问「桌面」文件夹，以读取和整理你在其中提到的文件。
     NSDocumentsFolderUsageDescription: Nioma 需要访问「文稿」文件夹，以读取和整理你在其中提到的文件。
+
+# GitHub Releases 发版：electron-builder --publish 时按 tag 上传产物。
+# 未签名构建：mac 显式关闭证书发现（脚本里已有），win 由 Actions 环境变量控制。
+publish:
+  provider: github
+  owner: tihssiefiL
+  repo: Nioma

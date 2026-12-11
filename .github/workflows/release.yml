@@ -1,0 +1,58 @@
+name: release
+
+# 推 v* tag 自动构建桌面安装包并发 GitHub Release。
+# 需要在仓库 Settings → Secrets 里配置 GH_TOKEN（fine-grained PAT，
+# 勾选 Contents: read and write）。electron-builder 需要，GITHUB_TOKEN 权限不够。
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            script: dist:mac
+            artifact: apps/desktop/release/*.dmg
+          - os: windows-latest
+            script: dist:win
+            artifact: apps/desktop/release/*.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      # Electron 运行时固定内置 Node 24，但工具链按根 package.json 要求 Node 26。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck and test
+        run: |
+          bun run typecheck
+          bun run test
+
+      - name: Build and publish (${{ matrix.os }})
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          # 无代码签名：显式关闭证书自动发现，避免 CI 卡在找钥匙串证书。
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          # electron-builder 在 Windows 上发布需要 pull_requests 权限声明，缺省即可。
+        run: bun --filter @nioma/desktop run ${{ matrix.script }} -- --publish always
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nioma-${{ matrix.os }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error

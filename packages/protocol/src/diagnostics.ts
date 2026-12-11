@@ -64,5 +64,30 @@ export const DIAGNOSTICS_IPC = {
 
 /** 最近失败保留条数。 */
 export const DIAGNOSTICS_RECENT_LIMIT = 10
+
+/** 检查更新。只判断「有没有新版」并把用户带到 Release 页，不下载不安装。 */
+export interface UpdateCheckResult {
+  /** `available`：有新版；`up-to-date`：已是最新；`no-release`：仓库还没有正式发布。 */
+  status: 'available' | 'up-to-date' | 'no-release'
+  currentVersion: string
+  /** 仅 `available` / `up-to-date` 时有值；来自 tag，去掉前缀 `v`。 */
+  latestVersion?: string
+  /** Release 页地址：跳转用；`no-release` 时退回 releases 列表页。 */
+  releasesUrl: string
+}
+
+export const RELEASES_URL = {
+  /** GitHub latest release API；公开仓库免认证。 */
+  latest: 'https://api.github.com/repos/tihssiefiL/Nioma/releases/latest',
+  /** Releases 列表页。 */
+  page: 'https://github.com/tihssiefiL/Nioma/releases',
+} as const
+
+export const UPDATE_IPC = {
+  /** 检查一次更新（结果不缓存，点一次查一次）。 */
+  CHECK: 'update:check',
+  /** 用系统浏览器打开 Release 页。 */
+  OPEN: 'update:open',
+} as const
 /** 扫描会话数上限：诊断不该变成一次全量历史读取。 */
 export const DIAGNOSTICS_SESSION_LIMIT = 50

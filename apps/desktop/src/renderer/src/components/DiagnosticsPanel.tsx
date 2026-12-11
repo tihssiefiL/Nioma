@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { DiagnosticsReport } from '@nioma/protocol'
+import type { DiagnosticsReport, UpdateCheckResult } from '@nioma/protocol'
 import { notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
 
@@ -14,6 +14,29 @@ export function DiagnosticsPanel(): React.JSX.Element {
   const [report, setReport] = useState<DiagnosticsReport | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [update, setUpdate] = useState<UpdateCheckResult | null>(null)
+  const [updateError, setUpdateError] = useState('')
+  const [checking, setChecking] = useState(false)
+
+  async function checkUpdate(): Promise<void> {
+    if (checking) return
+    setChecking(true)
+    setUpdateError('')
+    try {
+      setUpdate(await window.nioma.update.check())
+    } catch (cause) {
+      setUpdateError(formatIpcError(cause))
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  async function openReleases(): Promise<void> {
+    const url = update?.releasesUrl
+    if (!url) return
+    const opened = await window.nioma.update.open(url)
+    if (!opened) notify.error({ title: '打开失败', description: '地址校验未通过，请手动访问 GitHub Releases。' })
+  }
 
   async function refresh(): Promise<void> {
     try {
@@ -80,6 +103,32 @@ export function DiagnosticsPanel(): React.JSX.Element {
       </header>
 
       {error ? <div className="alert error">{error}</div> : null}
+
+      <section className="update-check">
+        <div className="settings-actions" style={{ marginBottom: 12 }}>
+          <button type="button" className="ghost" onClick={() => void checkUpdate()} disabled={checking}>
+            {checking ? '检查中…' : '检查更新'}
+          </button>
+          {update && update.status !== 'no-release' ? (
+            <button type="button" className="primary" onClick={() => void openReleases()}>
+              去 GitHub Releases 下载
+            </button>
+          ) : null}
+        </div>
+        {updateError ? <div className="alert error">{updateError}</div> : null}
+        {update?.status === 'available' ? (
+          <p>
+            有新版本：<strong>{update.latestVersion}</strong>（当前 {update.currentVersion}）。
+            应用未签名，不支持静默自动更新，请在 Release 页下载对应平台安装包覆盖安装。
+          </p>
+        ) : null}
+        {update?.status === 'up-to-date' ? (
+          <p className="muted">已是最新版本（{update.currentVersion}）。</p>
+        ) : null}
+        {update?.status === 'no-release' ? (
+          <p className="muted">仓库还没有正式发布，可以先去 Releases 页关注。</p>
+        ) : null}
+      </section>
 
       {report ? (
         <div className="diagnostics">

@@ -18,6 +18,7 @@ import {
   PROJECT_IPC,
   REFERENCE_IPC,
   DIAGNOSTICS_IPC,
+  UPDATE_IPC,
   SCHEDULE_IPC,
   SCHEDULE_PUSH,
   SESSION_IPC,
@@ -72,6 +73,7 @@ import type {
   MemoryInput,
   MemoryItem,
   DiagnosticsReport,
+  UpdateCheckResult,
   ProjectInfo,
   Schedule,
   ScheduleInput,
@@ -211,6 +213,10 @@ const api = {
     copy: (): Promise<boolean> => ipcRenderer.invoke(DIAGNOSTICS_IPC.COPY),
     export: (): Promise<{ saved: boolean; path?: string }> =>
       ipcRenderer.invoke(DIAGNOSTICS_IPC.EXPORT),
+  },
+  update: {
+    check: (): Promise<UpdateCheckResult> => ipcRenderer.invoke(UPDATE_IPC.CHECK),
+    open: (url: string): Promise<boolean> => ipcRenderer.invoke(UPDATE_IPC.OPEN, url),
   },
   files: {
     tree: (projectId: string): Promise<FileNode[]> => ipcRenderer.invoke(FILE_IPC.TREE, projectId),

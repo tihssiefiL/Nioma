@@ -43,6 +43,7 @@ import { SessionLog } from './services/session-log'
 import { registerSessionIpc } from './ipc/session'
 import { registerScheduleIpc, broadcastSchedules } from './ipc/schedule'
 import { registerDiagnosticsIpc } from './ipc/diagnostics'
+import { registerUpdateIpc } from './ipc/update'
 import { collectDiagnostics } from './services/diagnostics'
 import { ScheduleStore } from './services/schedule-store'
 import { Scheduler } from './services/scheduler'
@@ -917,6 +918,7 @@ app.whenReady().then(() => {
   app.on('will-quit', () => scheduler.stop())
 
   // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。
+  registerUpdateIpc()
   registerDiagnosticsIpc(async () => {
     const state = await runtime.getState().catch(() => ({ status: 'unknown' }))
     const resources = await runtime.getResources().catch(() => undefined)
