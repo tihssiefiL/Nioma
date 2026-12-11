@@ -26,19 +26,39 @@ type Section =
   | 'diagnostics'
   | 'ui'
 
-const SECTIONS: Array<{ id: Section; label: string }> = [
-  { id: 'appearance', label: '外观' },
-  { id: 'shortcuts', label: '快捷键' },
-  { id: 'sound', label: '声音' },
-  { id: 'channels', label: '模型渠道' },
-  { id: 'git', label: 'Git' },
-  { id: 'mcp', label: 'MCP 服务器' },
-  { id: 'memory', label: '长期记忆' },
-  { id: 'skills', label: '技能' },
-  { id: 'schedule', label: '定时任务' },
-  { id: 'about', label: '关于' },
-  { id: 'diagnostics', label: '诊断' },
-  { id: 'ui', label: '界面组件' },
+const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: string }> }> = [
+  {
+    label: '通用',
+    items: [
+      { id: 'appearance', label: '外观' },
+      { id: 'shortcuts', label: '快捷键' },
+      { id: 'sound', label: '声音' },
+    ],
+  },
+  {
+    label: '连接',
+    items: [
+      { id: 'channels', label: '模型渠道' },
+      { id: 'git', label: 'Git' },
+      { id: 'mcp', label: 'MCP 服务器' },
+    ],
+  },
+  {
+    label: '记忆与任务',
+    items: [
+      { id: 'memory', label: '长期记忆' },
+      { id: 'skills', label: '技能' },
+      { id: 'schedule', label: '定时任务' },
+    ],
+  },
+  {
+    label: '系统',
+    items: [
+      { id: 'about', label: '关于' },
+      { id: 'diagnostics', label: '诊断' },
+      { id: 'ui', label: '界面组件' },
+    ],
+  },
 ]
 
 interface SettingsViewProps {
@@ -57,16 +77,23 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
           ← 返回对话
         </button>
         <h1>设置</h1>
-        <nav className="nav">
-          {SECTIONS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={section === item.id ? 'nav-item active' : 'nav-item'}
-              onClick={() => setSection(item.id)}
-            >
-              {item.label}
-            </button>
+        <nav className="nav settings-nav-groups">
+          {SECTION_GROUPS.map((group) => (
+            <div key={group.label} className="nav-group">
+              <div className="nav-group-label" aria-hidden="true">
+                {group.label}
+              </div>
+              {group.items.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={section === item.id ? 'nav-item active' : 'nav-item'}
+                  onClick={() => setSection(item.id)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
       </aside>

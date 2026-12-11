@@ -5883,10 +5883,42 @@ body.is-resizing .workspace {
   padding: 28px 36px 60px;
 }
 
+.settings-nav-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-group-label {
+  padding: 0 10px;
+  margin-bottom: 2px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.settings-nav .nav-item {
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
 .settings-nav .nav-item.active {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--text-active);
-  box-shadow: inset 2px 0 0 var(--accent);
+  font-weight: 600;
+}
+
+.settings-nav .nav-item.active:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .settings-back {
