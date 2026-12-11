@@ -17,7 +17,7 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "bun --filter @nioma/desktop dev",
+    "dev": "bun run scripts/ensure-electron.ts && bun --filter @nioma/desktop dev",
     "dev:reset": "bun run scripts/dev-reset.ts",
     "build": "bun --filter @nioma/desktop build",
     "dist:mac": "bun --filter @nioma/desktop dist:mac",
@@ -29,7 +29,7 @@
     "e2e": "bun run scripts/e2e.ts",
     "cold-start": "bun run scripts/cold-start.ts",
     "patch-dev-identity": "bun run scripts/patch-dev-electron-identity.ts",
-    "postinstall": "bun run scripts/patch-dev-electron-identity.ts",
+    "postinstall": "bun run scripts/ensure-electron.ts && bun run scripts/patch-dev-electron-identity.ts",
     "e2e:tasks": "bun run scripts/task-progress-e2e.ts"
   },
   "devDependencies": {
