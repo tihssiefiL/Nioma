@@ -22,10 +22,10 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            buildScript: dist:mac
+            buildScript: dist:mac:ci
             artifact: apps/desktop/release/*.dmg
           - os: windows-latest
-            buildScript: dist:win
+            buildScript: dist:win:ci
             artifact: apps/desktop/release/*.exe
     runs-on: ${{ matrix.os }}
     steps:

@@ -8,8 +8,10 @@
     "dev": "NIOMA_DEV=1 electron-vite dev",
     "build": "electron-vite build",
     "dist:mac": "electron-vite build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --arm64",
+    "dist:mac:ci": "electron-vite build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --arm64 --publish never",
     "dist:mac:publish": "electron-vite build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --arm64 --publish always",
     "dist:win": "electron-vite build && electron-builder --win --x64",
+    "dist:win:ci": "electron-vite build && electron-builder --win --x64 --publish never",
     "dist:win:publish": "electron-vite build && electron-builder --win --x64 --publish always",
     "dist:win:arm64": "electron-vite build && electron-builder --win --arm64"
   },
