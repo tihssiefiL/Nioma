@@ -133,23 +133,30 @@ export interface ProjectParentPick {
 }
 
 /**
- * 创建空白项目的请求：名称由用户填写，位置来自 `PROJECT_IPC.PICK_PARENT`。
+ * 创建空白项目的请求：名称必填；位置可选。
+ *
+ * 带 `token` 时建在用户选中的位置；不带时落在默认位置（应用配置目录下的
+ * `projects`），用户不必为了开一个空项目先去选文件夹。
  * token 一次性、有有效期，失败后保留以便换个名称重试。
  */
 export interface ProjectCreateInput {
   name: string
-  token: string
+  token?: string
 }
 
 export const PROJECT_IPC = {
   LIST: 'projects:list',
   /** 选择已有文件夹作为项目根（原生目录选择框）。 */
   ADD: 'projects:add',
+  /** 不选位置时的默认父目录（只读展示）。 */
+  DEFAULT_PARENT: 'projects:defaultParent',
   /** 「创建空白项目」第一步：选择新项目的父目录，回传展示用路径与一次性 token。 */
   PICK_PARENT: 'projects:pickParent',
   /** 「创建空白项目」第二步：在已选位置下建目录并登记项目。 */
   CREATE: 'projects:create',
   REMOVE: 'projects:remove',
+  /** 在系统文件管理器里打开项目根目录（托管项目默认位置的入口）。 */
+  OPEN_IN_FILE_MANAGER: 'projects:openInFileManager',
   SET_CONTEXT_FILES: 'projects:setContextFiles',
   /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
   SET_SKILL_REFS: 'projects:setSkillRefs',

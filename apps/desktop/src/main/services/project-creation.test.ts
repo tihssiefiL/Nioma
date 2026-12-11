@@ -2,9 +2,11 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, parse } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { getConfigDir } from '../config-paths'
 import {
   MAX_PROJECT_NAME_LENGTH,
   createProjectFolder,
+  defaultProjectsRoot,
   validateProjectName,
 } from './project-creation'
 
@@ -73,6 +75,23 @@ describe('createProjectFolder', () => {
     rmSync(parent, { recursive: true, force: true })
 
     expect(() => createProjectFolder(parent, 'demo')).toThrow('选择的位置不存在')
+  })
+
+  it('creates the default parent on demand instead of failing', () => {
+    // 默认位置是应用自己的目录：首次创建时 `projects` 还不存在，应当按需建出来。
+    const parent = join(createParent(), 'projects')
+
+    const created = createProjectFolder(parent, 'demo', { createParent: true })
+
+    expect(created.root).toBe(join(parent, 'demo'))
+    expect(existsSync(created.root)).toBe(true)
+  })
+
+  it('points the default projects root inside the config directory', () => {
+    // 开发态与正式安装各有一份配置目录，默认位置跟着它走。
+    const root = defaultProjectsRoot()
+    expect(root.endsWith('projects')).toBe(true)
+    expect(root).toContain(getConfigDir())
   })
 
   it('never creates the filesystem root itself as a project folder', () => {

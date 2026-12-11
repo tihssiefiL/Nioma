@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { getConfigDir } from '../config-paths'
 
 /** 名称长度上限：够放「nioma-desktop-实验分支」这类名字，又不至于把侧栏撑坏。 */
 export const MAX_PROJECT_NAME_LENGTH = 64
@@ -33,13 +34,35 @@ export function validateProjectName(raw: unknown): string {
 }
 
 /**
+ * 不选位置时的默认父目录：`<配置目录>/projects`（开发态是 `~/.nioma-dev/projects`）。
+ *
+ * 放在应用自己的目录下而不是主目录根部：项目是应用建的，用户没指定位置时就不该
+ * 往主目录里随手扔文件夹。
+ */
+export function defaultProjectsRoot(): string {
+  return join(getConfigDir(), 'projects')
+}
+
+/**
  * 在 `parent` 下创建以 `name` 命名的空目录，返回新目录的绝对路径。
  *
- * 不递归建父目录：父目录是用户刚刚在原生选择框里挑的，这里只负责“这里多一个
- * 新项目文件夹”，父目录消失就应当报错而不是顺手造出一串目录。
+ * 默认不递归建父目录：用户选的位置应当已经存在，它消失就应当报错而不是顺手造出
+ * 一串目录。`createParent` 供默认位置使用——那是应用自己的目录，可以按需创建。
  */
-export function createProjectFolder(parent: string, rawName: unknown): { name: string; root: string } {
+export function createProjectFolder(
+  parent: string,
+  rawName: unknown,
+  options: { createParent?: boolean } = {},
+): { name: string; root: string } {
   const name = validateProjectName(rawName)
+
+  if (!existsSync(parent) && options.createParent) {
+    try {
+      mkdirSync(parent, { recursive: true })
+    } catch {
+      throw new Error(`无法创建项目目录，请检查访问权限：${parent}`)
+    }
+  }
 
   if (!existsSync(parent) || !lstatSync(parent).isDirectory()) {
     throw new Error('选择的位置不存在，请重新选择')

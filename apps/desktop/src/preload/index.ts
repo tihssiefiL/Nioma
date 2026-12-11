@@ -468,13 +468,19 @@ const api = {
   projects: {
     list: (): Promise<ProjectInfo[]> => ipcRenderer.invoke(PROJECT_IPC.LIST),
     add: (): Promise<ProjectInfo | null> => ipcRenderer.invoke(PROJECT_IPC.ADD),
+    /** 不选位置时的默认父目录（只读展示）。 */
+    defaultParent: (): Promise<string> =>
+      ipcRenderer.invoke(PROJECT_IPC.DEFAULT_PARENT),
     /** 「创建空白项目」第一步：选位置（原生目录选择框），取消返回 null。 */
     pickParent: (): Promise<ProjectParentPick | null> =>
       ipcRenderer.invoke(PROJECT_IPC.PICK_PARENT),
-    /** 「创建空白项目」第二步：在已选位置下建目录并登记项目。 */
+    /** 「创建空白项目」第二步：建目录并登记项目；不带 token 时用默认位置。 */
     create: (input: ProjectCreateInput): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.CREATE, input),
     remove: (id: string): Promise<void> => ipcRenderer.invoke(PROJECT_IPC.REMOVE, id),
+    /** 在系统文件管理器里打开项目根目录。 */
+    openInFileManager: (id: string): Promise<boolean> =>
+      ipcRenderer.invoke(PROJECT_IPC.OPEN_IN_FILE_MANAGER, id),
     setContextFiles: (id: string, files: string[]): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.SET_CONTEXT_FILES, id, files),
     /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */

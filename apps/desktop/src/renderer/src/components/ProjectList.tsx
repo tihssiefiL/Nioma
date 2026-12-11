@@ -5,8 +5,9 @@ import { sessionsAtom } from '../atoms/session-atoms'
 import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import type { ProjectInfo } from '@nioma/protocol'
 import { Tooltip, Menu, confirm, notify } from '../ui'
-import { ArchiveIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
+import { ArchiveIcon, FolderIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
 import { formatIpcError } from '../lib/ipc-error'
+import { fileManagerLabel } from '../lib/file-manager'
 import { ProjectCreateDialog } from './ProjectCreateDialog'
 import { pickActiveProject, splitProjects } from '../lib/project-groups'
 import { deriveProjectIndicators, mergeProjectIndicators } from '../lib/project-status'
@@ -75,6 +76,15 @@ export function ProjectList(): React.JSX.Element {
     setActiveId(project.id)
   }
 
+  /** 打开项目目录：托管项目默认建在 `~/.nioma/projects`，不给入口用户找不到文件。 */
+  async function revealInFileManager(project: ProjectInfo): Promise<void> {
+    try {
+      await window.nioma.projects.openInFileManager(project.id)
+    } catch (cause) {
+      notify.error({ title: '打开项目文件夹失败', description: formatIpcError(cause) })
+    }
+  }
+
   /** 归档 / 取消归档：可逆、无二次确认，只把行在最近列表与归档组之间搬家。
    *  目录授权、目录监听和会话历史都不受影响。 */
   async function toggleArchive(project: ProjectInfo, archived: boolean): Promise<void> {
@@ -137,6 +147,16 @@ export function ProjectList(): React.JSX.Element {
             project.name
           )}
         </button>
+        <Tooltip label={fileManagerLabel('dir')}>
+          <button
+            type="button"
+            className="row-action project-reveal"
+            aria-label={`${fileManagerLabel('dir')}项目文件夹：${project.name}`}
+            onClick={() => void revealInFileManager(project)}
+          >
+            <FolderIcon />
+          </button>
+        </Tooltip>
         <Tooltip label={archived ? '取消归档 · 放回最近列表' : '归档 · 收进下方归档组'}>
           <button
             type="button"

@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { ipcMain, dialog } from 'electron'
 import { PROJECT_IPC } from '@nioma/protocol'
 import type { ProjectParentPick } from '@nioma/protocol'
-import { createProjectFolder } from '../services/project-creation'
+import { createProjectFolder, defaultProjectsRoot } from '../services/project-creation'
+import { openInFileManager } from '../services/file-manager'
 import type { ProjectSessionStore } from '../services/project-session-store'
 
 /** 选中的父目录一次有效 15 分钟：够用户慢慢想名字，又不至于长期留着一个可写位置。 */
@@ -42,6 +43,9 @@ export function registerProjectIpc(
     return project
   })
 
+  // 默认位置的展示值：不选位置时项目就建在这里，对话框要如实告诉用户。
+  ipcMain.handle(PROJECT_IPC.DEFAULT_PARENT, () => defaultProjectsRoot())
+
   // 「创建空白项目」第一步：只挑位置，不建任何东西，用户取消就什么都不发生。
   ipcMain.handle(PROJECT_IPC.PICK_PARENT, async (): Promise<ProjectParentPick | null> => {
     const result = await dialog.showOpenDialog({
@@ -58,19 +62,23 @@ export function registerProjectIpc(
     return { token, path: parent }
   })
 
-  // 第二步：建目录并登记。建目录失败（同名已存在、位置被删）时 token 保留，
-  // 用户改个名称就能重试，不必重新选位置。
+  // 第二步：建目录并登记。位置可选：带 token 建在选中的位置，不带就建在默认位置。
+  // 建目录失败（同名已存在、位置被删）时 token 保留，用户改个名称就能重试。
   ipcMain.handle(PROJECT_IPC.CREATE, (_event, input: unknown) => {
     if (typeof input !== 'object' || input === null) throw new Error('参数错误')
     const { name, token } = input as { name?: unknown; token?: unknown }
-    if (typeof token !== 'string' || !token) throw new Error('参数错误')
+    if (token !== undefined && (typeof token !== 'string' || !token)) throw new Error('参数错误')
 
-    const pick = pickedParents.get(token)
-    if (!pick) throw new Error('选择的位置已失效，请重新选择位置')
+    // 先清过期 token：否则超过 15 分钟的一次性句柄仍能建项目，与声明的有效期不一致。
+    prunePickedParents()
+    const pick = typeof token === 'string' ? pickedParents.get(token) : undefined
+    if (typeof token === 'string' && !pick) throw new Error('选择的位置已失效，请重新选择位置')
 
-    const created = createProjectFolder(pick.path, name)
+    const created = pick
+      ? createProjectFolder(pick.path, name)
+      : createProjectFolder(defaultProjectsRoot(), name, { createParent: true })
     const project = store.createProject({ name: created.name, root: created.root })
-    pickedParents.delete(token)
+    if (typeof token === 'string') pickedParents.delete(token)
     onProjectsChanged?.()
     return project
   })
@@ -79,6 +87,15 @@ export function registerProjectIpc(
     if (typeof id !== 'string') throw new Error('参数错误')
     store.removeProject(id)
     onProjectsChanged?.()
+  })
+
+  // 项目根目录直接打开：不来文件 IPC，那边要相对路径与授权解析；这里路径就是项目根。
+  ipcMain.handle(PROJECT_IPC.OPEN_IN_FILE_MANAGER, async (_event, id: unknown) => {
+    if (typeof id !== 'string') throw new Error('参数错误')
+    const project = store.getProject(id)
+    if (!project) throw new Error('项目不存在')
+    await openInFileManager(project.root)
+    return true
   })
 
   ipcMain.handle(PROJECT_IPC.SET_CONTEXT_FILES, (_event, id: unknown, files: unknown) => {

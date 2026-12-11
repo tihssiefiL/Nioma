@@ -7,12 +7,15 @@ import { ProjectCreateDialog } from './ProjectCreateDialog'
 const project: ProjectInfo = {
   id: 'p1',
   name: 'nioma-demo',
-  root: 'C:\\work\\nioma-demo',
+  root: 'C:\\Users\\demo\\.nioma\\projects\\nioma-demo',
   createdAt: 1,
   updatedAt: 1,
 }
 
+const DEFAULT_PARENT = 'C:\\Users\\demo\\.nioma\\projects'
+
 function installBridge(overrides: Partial<Record<'pickParent' | 'create', unknown>> = {}) {
+  const defaultParent = vi.fn(async () => DEFAULT_PARENT)
   const pickParent = vi.fn(async () => ({ token: 't1', path: 'C:\\work' }))
   const create = vi.fn(async () => project)
   Object.defineProperty(window, 'nioma', {
@@ -20,12 +23,17 @@ function installBridge(overrides: Partial<Record<'pickParent' | 'create', unknow
     writable: true,
     value: {
       projects: {
+        defaultParent,
         pickParent: overrides.pickParent ?? pickParent,
         create: overrides.create ?? create,
       },
     },
   })
-  return { pickParent, create }
+  return { defaultParent, pickParent, create }
+}
+
+function typeName(value: string): void {
+  fireEvent.change(screen.getByLabelText('项目名称'), { target: { value } })
 }
 
 afterEach(() => {
@@ -33,34 +41,66 @@ afterEach(() => {
 })
 
 describe('ProjectCreateDialog', () => {
-  it('keeps 创建 disabled until both a name and a location exist', () => {
+  it('creates in the default location when only a name is given', async () => {
+    const { create } = installBridge()
+    const onCreated = vi.fn()
+    render(<ProjectCreateDialog open onClose={() => undefined} onCreated={onCreated} />)
+
+    // 默认位置在打开时取回来：用户能看到项目会建在哪。
+    await waitFor(() => expect(screen.getByText(DEFAULT_PARENT)).toBeDefined())
+    expect(screen.getByText('位置（默认）')).toBeDefined()
+
+    typeName('nioma-demo')
+    fireEvent.click(screen.getByRole('button', { name: '创建' }))
+
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(project))
+    // 没有位置就没有 token：主进程据此落到默认目录。
+    expect(create).toHaveBeenCalledWith({ name: 'nioma-demo' })
+  })
+
+  it('keeps 创建 disabled until a name exists', () => {
     installBridge()
     render(<ProjectCreateDialog open onClose={() => undefined} onCreated={() => undefined} />)
 
     const submit = screen.getByRole('button', { name: '创建' }) as HTMLButtonElement
     expect(submit.disabled).toBe(true)
 
-    fireEvent.change(screen.getByLabelText('项目名称'), { target: { value: 'nioma-demo' } })
-    // 只有名称还不够：目录是在所选位置下建的。
+    typeName('   ')
     expect(submit.disabled).toBe(true)
+
+    typeName('nioma-demo')
+    expect(submit.disabled).toBe(false)
   })
 
-  it('creates the project with the picked token and reports it back', async () => {
+  it('passes the picked token when a location is chosen', async () => {
     const { create } = installBridge()
-    const onCreated = vi.fn()
-    const onClose = vi.fn()
-    render(<ProjectCreateDialog open onClose={onClose} onCreated={onCreated} />)
+    render(<ProjectCreateDialog open onClose={() => undefined} onCreated={() => undefined} />)
 
-    fireEvent.change(screen.getByLabelText('项目名称'), { target: { value: ' nioma-demo ' } })
+    typeName('nioma-demo')
     fireEvent.click(screen.getByRole('button', { name: '选择位置' }))
     await waitFor(() => expect(screen.getByText('C:\\work')).toBeDefined())
+    expect(screen.getByText('位置')).toBeDefined()
 
     fireEvent.click(screen.getByRole('button', { name: '创建' }))
 
-    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(project))
-    // 名称由主进程 trim 前原样传递，位置只传 token。
-    expect(create).toHaveBeenCalledWith({ name: ' nioma-demo ', token: 't1' })
-    expect(onClose).toHaveBeenCalled()
+    await waitFor(() => expect(create).toHaveBeenCalledWith({ name: 'nioma-demo', token: 't1' }))
+  })
+
+  it('can fall back to the default location after picking one', async () => {
+    const { create } = installBridge()
+    render(<ProjectCreateDialog open onClose={() => undefined} onCreated={() => undefined} />)
+
+    typeName('nioma-demo')
+    fireEvent.click(screen.getByRole('button', { name: '选择位置' }))
+    await waitFor(() => expect(screen.getByText('C:\\work')).toBeDefined())
+
+    // 改主意：用回默认位置，token 不再带上。
+    fireEvent.click(screen.getByRole('button', { name: '用默认' }))
+    await waitFor(() => expect(screen.getByText('位置（默认）')).toBeDefined())
+
+    fireEvent.click(screen.getByRole('button', { name: '创建' }))
+
+    await waitFor(() => expect(create).toHaveBeenCalledWith({ name: 'nioma-demo' }))
   })
 
   it('shows the handler message without the IPC wrapper when creation fails', async () => {
@@ -71,9 +111,7 @@ describe('ProjectCreateDialog', () => {
     })
     render(<ProjectCreateDialog open onClose={() => undefined} onCreated={() => undefined} />)
 
-    fireEvent.change(screen.getByLabelText('项目名称'), { target: { value: 'nioma-demo' } })
-    fireEvent.click(screen.getByRole('button', { name: '选择位置' }))
-    await waitFor(() => expect(screen.getByText('C:\\work')).toBeDefined())
+    typeName('nioma-demo')
     fireEvent.click(screen.getByRole('button', { name: '创建' }))
 
     const alert = await screen.findByRole('alert')

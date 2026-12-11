@@ -297,9 +297,13 @@ declare global {
         add(): Promise<ProjectInfo | null>
         /** 「创建空白项目」第一步：选新项目的位置，只回传展示路径与一次性 token。 */
         pickParent(): Promise<ProjectParentPick | null>
-        /** 「创建空白项目」第二步：在已选位置下建目录并登记项目。 */
+        /** 不选位置时的默认父目录（只读展示）。 */
+        defaultParent(): Promise<string>
+        /** 「创建空白项目」第二步：建目录并登记项目；不带 token 时用默认位置。 */
         create(input: ProjectCreateInput): Promise<ProjectInfo>
         remove(id: string): Promise<void>
+        /** 在系统文件管理器里打开项目根目录。 */
+        openInFileManager(id: string): Promise<boolean>
         setContextFiles(id: string, files: string[]): Promise<ProjectInfo>
         /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
         setSkillRefs(id: string, names: string[]): Promise<ProjectInfo>
