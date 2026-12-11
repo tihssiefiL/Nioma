@@ -116,10 +116,10 @@ export function ChannelsPanel(): React.JSX.Element {
   }
 
   return (
-    <section className="settings">
-      <header className="settings-header">
+    <section className="settings-block">
+      <header className="settings-block-header">
         <div>
-          <h1>模型渠道</h1>
+          <h2>模型渠道</h2>
           <p className="muted">
             API Key 使用本地密钥加密保存在本机（AES-256-GCM，master.key 权限 600），不会上传，也不会回显。
           </p>

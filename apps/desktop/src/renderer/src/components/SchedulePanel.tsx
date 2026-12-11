@@ -91,8 +91,8 @@ export function SchedulePanel(): React.JSX.Element {
   }
 
   return (
-    <section className="settings-panel">
-      <header className="settings-head">
+    <section className="settings-block">
+      <header className="settings-block-header">
         <div>
           <h2>定时任务</h2>
           <p className="muted">

@@ -121,10 +121,10 @@ export function McpPanel(): React.JSX.Element {
   }
 
   return (
-    <section className="settings">
-      <header className="settings-header">
+    <section className="settings-block">
+      <header className="settings-block-header">
         <div>
-          <h1>MCP 服务器</h1>
+          <h2>MCP 服务器</h2>
           <p className="muted">
             配置保存在 <code>~/.nioma/mcp.json</code>（标准 mcpServers 结构，可从其他客户端复制）。
             对话里「自动」会按需检索工具，「指定」只加载勾选的服务器，「关闭」则完全不加载。

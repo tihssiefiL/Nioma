@@ -80,8 +80,8 @@ export function DiagnosticsPanel(): React.JSX.Element {
   }
 
   return (
-    <section className="settings-panel">
-      <header className="settings-head">
+    <section className="settings-block">
+      <header className="settings-block-header">
         <div>
           <h2>诊断</h2>
           <p className="muted">
