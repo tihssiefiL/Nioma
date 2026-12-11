@@ -21,8 +21,7 @@ npm version 0.1.2
 npm version 0.1.2 --prefix apps/desktop
 
 # 2. 推送两个远端（tag 必须推上去，CI 靠 tag 触发）
-git push origin main --follow-tags
-git push github main --follow-tags
+git push main --follow-tags   # upstream 已设为 github
 ```
 
 或者一步到位的小脚本（可直接存成 `scripts/release.sh`）：
@@ -30,7 +29,7 @@ git push github main --follow-tags
 ```bash
 VERSION=0.1.2
 npm version $VERSION && npm version $VERSION --prefix apps/desktop
-git push origin main --follow-tags && git push github main --follow-tags
+git push main --follow-tags
 ```
 
 ## CI 会做什么
