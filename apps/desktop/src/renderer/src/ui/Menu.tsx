@@ -26,6 +26,11 @@ export interface MenuProps {
   /** 触发按钮的额外类名（例如控制 hover 显示）。 */
   triggerClassName?: string
   triggerTitle?: string
+  /**
+   * 触发器内容。缺省是行尾的三点图标；标题栏这类入口传自己的图标/文字，
+   * 免得为了一个 `+` 再写一遍菜单交互。
+   */
+  triggerContent?: ReactNode
   disabled?: boolean
 }
 
@@ -69,6 +74,7 @@ export function Menu({
   align = 'end',
   triggerClassName,
   triggerTitle,
+  triggerContent,
   disabled = false,
 }: MenuProps): React.JSX.Element {
   const [open, setOpen] = useState(false)
@@ -190,7 +196,7 @@ export function Menu({
           }
         }}
       >
-        <MoreIcon />
+        {triggerContent ?? <MoreIcon />}
       </button>
 
       {open ? (

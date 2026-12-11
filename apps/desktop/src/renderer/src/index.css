@@ -1950,6 +1950,64 @@ button.danger:hover {
   text-transform: uppercase;
 }
 
+/* 侧栏「项目」右侧的新建入口：复用菜单触发器的键盘交互，外观保持原来的 ghost 按钮。 */
+.projects-header .projects-add {
+  width: auto;
+  height: auto;
+  padding: 2px 8px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+/* 新建项目对话框：名称与位置两行；位置行展示完整路径，过长省略。 */
+.project-create-form {
+  display: grid;
+  gap: 14px;
+}
+
+.project-create-field {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.project-create-location {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.project-create-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  padding: 6px 8px;
+  border: 1px solid var(--border-form);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-dim);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.project-create-location button.ghost {
+  flex: 0 0 auto;
+  border: 1px solid var(--border-form);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.project-create-error {
+  margin: 0;
+}
+
 button.ghost {
   padding: 2px 8px;
   border: 0;

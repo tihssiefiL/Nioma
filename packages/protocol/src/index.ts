@@ -158,7 +158,9 @@ export type {
   TurnThinking,
 } from './session'
 export type {
+  ProjectCreateInput,
   ProjectInfo,
+  ProjectParentPick,
   SessionCreateInput,
   SessionFlow,
   SessionInfo,

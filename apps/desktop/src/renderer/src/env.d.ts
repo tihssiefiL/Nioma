@@ -44,7 +44,9 @@ import type {
   PageViewState,
   DiagnosticsReport,
   UpdateCheckResult,
+  ProjectCreateInput,
   ProjectInfo,
+  ProjectParentPick,
   Schedule,
   ScheduleInput,
   ReferenceTreeEntry,
@@ -291,7 +293,12 @@ declare global {
       }
       projects: {
         list(): Promise<ProjectInfo[]>
+        /** 从已有文件夹创建：原生目录选择框，取消返回 null。 */
         add(): Promise<ProjectInfo | null>
+        /** 「创建空白项目」第一步：选新项目的位置，只回传展示路径与一次性 token。 */
+        pickParent(): Promise<ProjectParentPick | null>
+        /** 「创建空白项目」第二步：在已选位置下建目录并登记项目。 */
+        create(input: ProjectCreateInput): Promise<ProjectInfo>
         remove(id: string): Promise<void>
         setContextFiles(id: string, files: string[]): Promise<ProjectInfo>
         /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */

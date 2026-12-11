@@ -4,8 +4,10 @@ import { activeProjectIdAtom, addProjectAtom, projectsAtom, refreshProjectsAtom 
 import { sessionsAtom } from '../atoms/session-atoms'
 import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import type { ProjectInfo } from '@nioma/protocol'
-import { Tooltip, confirm } from '../ui'
+import { Tooltip, Menu, confirm, notify } from '../ui'
 import { ArchiveIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
+import { formatIpcError } from '../lib/ipc-error'
+import { ProjectCreateDialog } from './ProjectCreateDialog'
 import { pickActiveProject, splitProjects } from '../lib/project-groups'
 import { deriveProjectIndicators, mergeProjectIndicators } from '../lib/project-status'
 import { SESSION_STATUS_HINTS, SESSION_STATUS_LABELS } from '../lib/session-status'
@@ -17,6 +19,8 @@ export function ProjectList(): React.JSX.Element {
   const refreshProjects = useSetAtom(refreshProjectsAtom)
   const importProject = useSetAtom(addProjectAtom)
   const [archiveOpen, setArchiveOpen] = useState(false)
+  /** 「创建空白项目」对话框：与「从已有文件夹创建」并列的另一个新建入口。 */
+  const [createOpen, setCreateOpen] = useState(false)
   // 会话指示器本来就是全局派生的（后台会话的缓存持续更新），这里只是把同一份
   // 状态按项目汇总一层：切走项目后「执行中 / 待回复」依然在项目行上可见。
   const sessions = useAtomValue(sessionsAtom)
@@ -55,12 +59,20 @@ export function ProjectList(): React.JSX.Element {
     if (activeIsArchived) setArchiveOpen(true)
   }, [activeIsArchived])
 
-  async function add(): Promise<void> {
+  async function addFromFolder(): Promise<void> {
     try {
       await importProject()
     } catch (cause) {
-      console.error(cause)
+      // 选择框里挑了不能当项目根的路径（盘符根等）：必须当场说清楚，
+      // 只进 console 的话界面看起来就是“点了没反应”。
+      notify.error({ title: '导入项目失败', description: formatIpcError(cause) })
     }
+  }
+
+  /** 空白项目建好后：刷新列表并选中它，用户看到的直接是可用的新项目。 */
+  async function handleCreated(project: ProjectInfo): Promise<void> {
+    await refreshProjects()
+    setActiveId(project.id)
   }
 
   /** 归档 / 取消归档：可逆、无二次确认，只把行在最近列表与归档组之间搬家。
@@ -153,13 +165,30 @@ export function ProjectList(): React.JSX.Element {
     <section className="projects">
       <header className="projects-header">
         <span>项目</span>
-        <button type="button" className="ghost" onClick={() => void add()}>
-          +
-        </button>
+        <Menu
+          label="新建项目"
+          align="start"
+          triggerClassName="projects-add"
+          triggerContent={<span aria-hidden="true">＋</span>}
+          items={[
+            {
+              id: 'blank',
+              label: '创建空白项目',
+              onSelect: () => setCreateOpen(true),
+            },
+            {
+              id: 'folder',
+              label: '从已有文件夹创建',
+              onSelect: () => void addFromFolder(),
+            },
+          ]}
+        />
       </header>
 
       {projects.length === 0 ? (
-        <p className="muted projects-empty">还没有项目，点 + 导入一个目录。</p>
+        <p className="muted projects-empty">
+          还没有项目，点 ＋ 创建空白项目或从已有文件夹创建。
+        </p>
       ) : (
         <div className="list-groups">
           {recent.length === 0 ? (
@@ -198,6 +227,12 @@ export function ProjectList(): React.JSX.Element {
           ) : null}
         </div>
       )}
+
+      <ProjectCreateDialog
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        onCreated={(project) => void handleCreated(project)}
+      />
     </section>
   )
 }

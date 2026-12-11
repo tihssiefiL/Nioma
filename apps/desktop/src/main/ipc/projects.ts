@@ -1,22 +1,76 @@
+import { randomUUID } from 'node:crypto'
 import { ipcMain, dialog } from 'electron'
 import { PROJECT_IPC } from '@nioma/protocol'
+import type { ProjectParentPick } from '@nioma/protocol'
+import { createProjectFolder } from '../services/project-creation'
 import type { ProjectSessionStore } from '../services/project-session-store'
+
+/** 选中的父目录一次有效 15 分钟：够用户慢慢想名字，又不至于长期留着一个可写位置。 */
+const PARENT_PICK_TTL_MS = 15 * 60 * 1000
 
 export function registerProjectIpc(
   store: ProjectSessionStore,
   /** 项目列表变化后通知上层（目录监听要跟着挂上/释放）。 */
   onProjectsChanged?: () => void,
 ): void {
+  /**
+   * 「创建空白项目」中选择的父目录。
+   *
+   * 渲染层拿到的只有展示用路径与 token，建目录时只认 token：文件与命令 IPC 都不接受
+   * 渲染层传来的绝对路径，新建项目这一条也保持同一口径。
+   */
+  const pickedParents = new Map<string, { path: string; pickedAt: number }>()
+
+  function prunePickedParents(): void {
+    const deadline = Date.now() - PARENT_PICK_TTL_MS
+    for (const [token, pick] of pickedParents) {
+      if (pick.pickedAt < deadline) pickedParents.delete(token)
+    }
+  }
+
   ipcMain.handle(PROJECT_IPC.LIST, () => store.listProjects())
 
   ipcMain.handle(PROJECT_IPC.ADD, async () => {
     const result = await dialog.showOpenDialog({
       properties: ['openDirectory', 'createDirectory'],
-      title: '选择项目目录',
+      title: '选择已有项目文件夹',
     })
 
     if (result.canceled || !result.filePaths[0]) return null
     const project = store.createProject({ name: '', root: result.filePaths[0] })
+    onProjectsChanged?.()
+    return project
+  })
+
+  // 「创建空白项目」第一步：只挑位置，不建任何东西，用户取消就什么都不发生。
+  ipcMain.handle(PROJECT_IPC.PICK_PARENT, async (): Promise<ProjectParentPick | null> => {
+    const result = await dialog.showOpenDialog({
+      properties: ['openDirectory', 'createDirectory'],
+      title: '选择新项目的位置',
+      buttonLabel: '选择此位置',
+    })
+    const parent = result.filePaths[0]
+    if (result.canceled || !parent) return null
+
+    prunePickedParents()
+    const token = randomUUID()
+    pickedParents.set(token, { path: parent, pickedAt: Date.now() })
+    return { token, path: parent }
+  })
+
+  // 第二步：建目录并登记。建目录失败（同名已存在、位置被删）时 token 保留，
+  // 用户改个名称就能重试，不必重新选位置。
+  ipcMain.handle(PROJECT_IPC.CREATE, (_event, input: unknown) => {
+    if (typeof input !== 'object' || input === null) throw new Error('参数错误')
+    const { name, token } = input as { name?: unknown; token?: unknown }
+    if (typeof token !== 'string' || !token) throw new Error('参数错误')
+
+    const pick = pickedParents.get(token)
+    if (!pick) throw new Error('选择的位置已失效，请重新选择位置')
+
+    const created = createProjectFolder(pick.path, name)
+    const project = store.createProject({ name: created.name, root: created.root })
+    pickedParents.delete(token)
     onProjectsChanged?.()
     return project
   })

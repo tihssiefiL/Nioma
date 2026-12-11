@@ -121,9 +121,34 @@ export interface SessionInfo {
   flow?: SessionFlow
 }
 
+/**
+ * 「创建空白项目」选中的父目录。
+ *
+ * 绝对路径只用于渲染层展示；真正建目录时只认 `token`（主进程内存句柄），
+ * 与文件 IPC 不接受渲染层绝对路径的约定保持一致。
+ */
+export interface ProjectParentPick {
+  token: string
+  path: string
+}
+
+/**
+ * 创建空白项目的请求：名称由用户填写，位置来自 `PROJECT_IPC.PICK_PARENT`。
+ * token 一次性、有有效期，失败后保留以便换个名称重试。
+ */
+export interface ProjectCreateInput {
+  name: string
+  token: string
+}
+
 export const PROJECT_IPC = {
   LIST: 'projects:list',
+  /** 选择已有文件夹作为项目根（原生目录选择框）。 */
   ADD: 'projects:add',
+  /** 「创建空白项目」第一步：选择新项目的父目录，回传展示用路径与一次性 token。 */
+  PICK_PARENT: 'projects:pickParent',
+  /** 「创建空白项目」第二步：在已选位置下建目录并登记项目。 */
+  CREATE: 'projects:create',
   REMOVE: 'projects:remove',
   SET_CONTEXT_FILES: 'projects:setContextFiles',
   /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
