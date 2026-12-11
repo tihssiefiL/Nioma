@@ -11,13 +11,26 @@
 
 ## 发一个版本
 
+版本号存在两处：根 `package.json`（仓库元信息）和 `apps/desktop/package.json`（electron-builder
+读它命名产物，应用内「检查更新」也用它比较）。两处必须一起升，否则 Release tag 和
+安装包文件名对不上。
+
 ```bash
-# 1. 在仓库根目录升版本号（会改 package.json 并打 tag）
-npm version 0.1.0        # 换成目标版本号
+# 1. 同时升两个版本号（换成目标版本号）
+npm version 0.1.2
+npm version 0.1.2 --prefix apps/desktop
 
 # 2. 推送两个远端（tag 必须推上去，CI 靠 tag 触发）
 git push origin main --follow-tags
 git push github main --follow-tags
+```
+
+或者一步到位的小脚本（可直接存成 `scripts/release.sh`）：
+
+```bash
+VERSION=0.1.2
+npm version $VERSION && npm version $VERSION --prefix apps/desktop
+git push origin main --follow-tags && git push github main --follow-tags
 ```
 
 ## CI 会做什么
