@@ -1,13 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
   activeMentionQuery,
-  filterMentionCandidates,
   flattenTree,
+  mentionCaretStep,
   mentionSpans,
   mergeMentionTrees,
   removeMention,
   resolveMentions,
-  splitEntryPath,
   stripDanglingMention,
 } from './mentions'
 import type { FileNode } from '@nioma/protocol'
@@ -70,16 +69,6 @@ describe('activeMentionQuery', () => {
   })
 })
 
-describe('filterMentionCandidates', () => {
-  it('ranks path-prefix matches first and limits results', () => {
-    const { list } = flattenTree(tree)
-    const candidates = filterMentionCandidates(list, 'src')
-    expect(candidates[0]?.path).toBe('src')
-    expect(candidates.map((entry) => entry.path)).toContain('src/main.ts')
-
-    expect(filterMentionCandidates(list, '', 2)).toHaveLength(2)
-  })
-})
 
 describe('mentionSpans', () => {
   it('locates every token with exact offsets and resolution state', () => {
@@ -142,13 +131,6 @@ describe('removeMention', () => {
   })
 })
 
-describe('splitEntryPath', () => {
-  it('separates the folder chain from the final name', () => {
-    expect(splitEntryPath('src/lib/util.ts')).toEqual({ dir: 'src/lib', name: 'util.ts' })
-    expect(splitEntryPath('README.md')).toEqual({ dir: '', name: 'README.md' })
-    expect(splitEntryPath('src')).toEqual({ dir: '', name: 'src' })
-  })
-})
 
 describe('stripDanglingMention', () => {
   it('removes only a trailing bare @ token', () => {
@@ -160,30 +142,36 @@ describe('stripDanglingMention', () => {
   })
 })
 
-describe('directory-scoped mention queries', () => {
-  const { list } = flattenTree(tree)
+describe('mentionCaretStep', () => {
+  const byPath = flattenTree(tree).byPath
+  const spans = mentionSpans('@src/main.ts @package.json x', byPath)
+  // spans: [0,12) src/main.ts, [13,26) package.json；文本长度 27
 
-  it('lists only direct children for a trailing slash', () => {
-    expect(filterMentionCandidates(list, 'src/').map((entry) => entry.path)).toEqual([
-      'src/lib',
-      'src/main.ts',
-    ])
-    expect(filterMentionCandidates(list, 'src/lib/').map((entry) => entry.path)).toEqual([
-      'src/lib/util.ts',
-    ])
+  it('jumps the whole pill instead of walking through it', () => {
+    expect(mentionCaretStep(spans, 26, -1)).toBe(13)
+    expect(mentionCaretStep(spans, 6, -1)).toBe(0)
+    expect(mentionCaretStep(spans, 6, 1)).toBe(12)
+    expect(mentionCaretStep(spans, 0, 1)).toBe(12)
   })
 
-  it('returns nothing for a folder with no children', () => {
-    expect(filterMentionCandidates(list, 'nope/')).toEqual([])
+  it('treats the pill end as a boundary, not the middle', () => {
+    expect(mentionCaretStep(spans, 12, 1)).toBeNull()
+    expect(mentionCaretStep(spans, 13, -1)).toBeNull()
   })
 
-  it('still favors prefix matches without the slash', () => {
-    expect(filterMentionCandidates(list, 'src').map((entry) => entry.path)).toEqual([
-      'src',
-      'src/main.ts',
-      'src/lib',
-      'src/lib/util.ts',
-    ])
+  it('ignores tokens that are not pills', () => {
+    const bare = mentionSpans('@word @src/main.ts', byPath)
+    // `@word` 不像路径也不在树里：不是药丸，左右键不该把它当整块跳。
+    expect(mentionCaretStep(bare, 3, 1)).toBeNull()
+    // `@word` 末尾（5）向左也不该接管，普通地退一格。
+    expect(mentionCaretStep(bare, 5, -1)).toBeNull()
+    // 紧随其后的真药丸仍然接管：从 6（药丸开头）向右跳过整枚。
+    expect(mentionCaretStep(bare, 6, 1)).toBe(18)
+    expect(mentionCaretStep(bare, 7, -1)).toBe(6)
+  })
+
+  it('returns null when no pill is adjacent', () => {
+    expect(mentionCaretStep(spans, 26, 1)).toBeNull()
   })
 })
 
@@ -220,37 +208,6 @@ describe('generated mentions', () => {
     const { resolved } = resolveMentions('看 @gen:reports/out.md', byPath)
     expect(resolved.map((entry) => [entry.source, entry.path])).toEqual([
       ['generated', 'reports/out.md'],
-    ])
-  })
-
-  it('keeps a slot for generated files when a big project fills the limit', () => {
-    const files = Array.from({ length: 80 }, (_, index) => ({
-      name: `f${index}.ts`,
-      path: `f${index}.ts`,
-      type: 'file' as const,
-    }))
-    const merged = mergeMentionTrees([flattenTree(files), flattenTree(generated, 'generated')])
-    const candidates = filterMentionCandidates(merged.list, '', 10)
-    expect(candidates).toHaveLength(10)
-    expect(candidates.some((entry) => entry.source === 'generated')).toBe(true)
-  })
-
-  it('ranks a generated name-prefix match by its path, not its token', () => {
-    const project = flattenTree([{ name: 'my-report.ts', path: 'my-report.ts', type: 'file' }])
-    const merged = mergeMentionTrees([project, flattenTree(generated, 'generated')])
-    expect(filterMentionCandidates(merged.list, 'rep')[0]?.token).toBe('gen:reports')
-  })
-
-  it('never exceeds the limit when only one slot is available', () => {
-    const project = flattenTree([{ name: 'a.ts', path: 'a.ts', type: 'file' }])
-    const merged = mergeMentionTrees([project, flattenTree(generated, 'generated')])
-    expect(filterMentionCandidates(merged.list, '', 1)).toHaveLength(1)
-  })
-
-  it('drills into a generated folder by its token scope', () => {
-    const { list } = flattenTree(generated, 'generated')
-    expect(filterMentionCandidates(list, 'gen:reports/').map((entry) => entry.token)).toEqual([
-      'gen:reports/out.md',
     ])
   })
 })

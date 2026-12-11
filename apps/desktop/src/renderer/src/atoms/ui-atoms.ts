@@ -1,11 +1,9 @@
 import { atom } from 'jotai'
+import { activeSessionIdAtom } from './session-atoms'
 import { atomWithStorage } from 'jotai/utils'
 import { DEFAULT_QUIT_HOLD_MS, DEFAULT_UI_SCALE } from '@nioma/protocol'
-import type { PageViewState, QuitMode, ThemeMode, UiBootstrap } from '@nioma/protocol'
+import type { PickedElement, PageViewState, QuitMode, ThemeMode, UiBootstrap } from '@nioma/protocol'
 import { initialDrafts, persistDraft } from '../lib/composer-drafts'
-
-/** Selected theme mode; App applies it and watches system changes. */
-export const themeModeAtom = atom<ThemeMode>('dark')
 
 /**
  * 界面缩放百分比（100 = 原始大小）。
@@ -34,6 +32,31 @@ export const sidePanelCollapsedAtom = atomWithStorage<boolean>('nioma.sidePanelC
 /** Git 改动列表的显示方式：平铺列表或按目录树。 */
 export const gitChangeViewAtom = atomWithStorage<'list' | 'tree'>('nioma.gitChangeView', 'list')
 
+/**
+ * 对话右上角的消息导航。
+ *
+ * 短对话里导航比内容还长，所以默认要超过 10 条消息才出现；阈值可在外观设置里改。
+ * 开关与阈值都只是本地显示偏好，不需要经过主进程，atomWithStorage 足够。
+ */
+export const messageNavEnabledAtom = atomWithStorage<boolean>('nioma.messageNavEnabled', true)
+
+/** 消息数超过它才出现导航（首帧由默认值兜底，不合法值不影响渲染）。 */
+export const DEFAULT_MESSAGE_NAV_MIN_COUNT = 10
+
+/** 阈值上限：再大的对话已经很难靠列表找，改由搜索承担。 */
+export const MAX_MESSAGE_NAV_MIN_COUNT = 200
+
+export const messageNavMinCountAtom = atomWithStorage<number>(
+  'nioma.messageNavMinCount',
+  DEFAULT_MESSAGE_NAV_MIN_COUNT,
+)
+
+/** 存进 localStorage 的值可能来自旧版本或被改坏：夹到合法区间，别让导航默默消失。 */
+export function clampMessageNavMinCount(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_MESSAGE_NAV_MIN_COUNT
+  return Math.min(Math.max(Math.round(value), 0), MAX_MESSAGE_NAV_MIN_COUNT)
+}
+
 /** 右侧栏默认宽度（px）；也是双击分隔条时的复位值。 */
 export const DEFAULT_SIDE_PANEL_WIDTH = 360
 /** 再窄就放不下文件树与预览标签条。 */
@@ -55,6 +78,16 @@ function preloadedPrefs(): UiBootstrap | undefined {
 }
 
 const prefs = preloadedPrefs()
+
+/**
+ * 当前主题模式；App 负责应用它并跟随系统外观变化。
+ *
+ * 初值必须来自 preload 首帧带下来的偏好：写成固定的 `atom('dark')` 时，渲染层
+ * 一挂载就会用默认深色盖掉 preload 按 ui.json 画好的 data-theme，用户上次选的
+ * 浅色要等打开设置页（异步 ui.get）才被纠正回来——也就是“每次启动都是深色，
+ * 点一下设置才变亮”。缩放、列宽、草稿都走同一条 bootstrap 路径，这里也不例外。
+ */
+export const themeModeAtom = atom<ThemeMode>(prefs?.theme ?? 'dark')
 
 function initialViewportWidth(): number {
   return typeof window === 'undefined' ? 1440 : window.innerWidth
@@ -194,11 +227,56 @@ export const focusTurnAtom = atom<string | null>(null)
  * 由主进程推送（PAGE_IPC.STATE），渲染层只读：它驱动「页面」Tab 的标签、
  * 地址栏文案，以及面板要不要出现。
  */
-export const pageViewStateAtom = atom<PageViewState | null>(null)
+export const pageViewStatesAtom = atom<Map<string, PageViewState>>(new Map())
 
-/** 布局 revision：渲染层全局单调递增，主进程据此丢弃晚到的旧布局。 */
-let pageLayoutRevision = 0
+/**
+ * 当前会话的页面状态。
+ *
+ * 页面是**会话级**的：不同会话各有各的标签，切会话必须换一份状态，
+ * 否则会出现「点不同会话页面都是同一个」。
+ */
+export const pageViewStateAtom = atom<PageViewState | null>((get) => {
+  const states = get(pageViewStatesAtom)
+  const sessionId = get(activeSessionIdAtom)
+  return sessionId ? (states.get(sessionId) ?? null) : null
+})
+
+/** 写入某个会话的页面状态（主进程推送 / 本地导航后同步）。 */
+export const setPageViewStateAtom = atom(null, (get, set, state: PageViewState) => {
+  const next = new Map(get(pageViewStatesAtom))
+  next.set(state.sessionId, state)
+  set(pageViewStatesAtom, next)
+})
+
+/**
+ * 布局 revision：渲染层全局单调递增，主进程据此丢弃晚到的旧布局。
+ *
+ * 基数用当前时间戳而不是 0：主进程把 lastRevision 记在**每个标签的记录上**，
+ * 渲染层刷新（重载/热更新）后计数器归零会让所有旧标签的布局发布永远小于
+ * lastRevision，视图再也贴不上（表现为切回旧标签永久空白，刷新页面也无效，
+ * 只有新建标签正常）。基数从时间戳起步，新会话的 revision 天然大于旧值。
+ */
+let pageLayoutRevision = Date.now()
 export function nextPageLayoutRevision(): number {
   pageLayoutRevision += 1
   return pageLayoutRevision
 }
+
+/**
+ * 用户点选的页面元素。
+ *
+ * 它是「用户指的就是这个」的强信号：随下一轮注入提示词，让模型不必靠
+ * 「那个红色的价格」去猜。发送后清空，避免悄悄带到之后的每一轮。
+ */
+/** 待发送的点选元素草稿：每条带自己的需求，最后一次性发出去。 */
+export interface PickedElementDraft {
+  id: string
+  element: PickedElement
+  note: string
+}
+
+/**
+ * 点选草稿按会话存放：切换会话时各自的草稿互不干扰，切回来还在。
+ * 读写都走 `picked-drafts.ts` 里绑定 activeSessionId 的会话派生原子。
+ */
+export const pickedDraftsStoreAtom = atom<Record<string, PickedElementDraft[]>>({})

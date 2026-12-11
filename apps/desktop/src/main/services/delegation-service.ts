@@ -5,6 +5,9 @@ import {
   type AgentChannel,
   type AgentContext,
   type AgentGrant,
+  type AgentToolPolicy,
+  type ChildRunPolicy,
+  type ChildWriteScope,
   type DelegationOutcome,
   type DelegationTask,
   type RuntimePayloadMap,
@@ -21,6 +24,7 @@ import type { SessionLog } from './session-log'
 import type { SessionTaskStore } from './session-task-store'
 import type { SkillStore } from './skill-store'
 import type { ProjectTodoStore } from './project-todo-store'
+import { readonlyChildToolPolicy } from './child-session-policy'
 
 /** The slice of the runtime a delegation needs; tests substitute a fake. */
 export interface DelegationRuntime {
@@ -123,12 +127,38 @@ export class DelegationService {
    *
    * Throws only for problems the model can act on (no project, depth exceeded,
    * too many running children); per-child failures come back as outcomes.
+   *
+   * This is the model-driven path (`delegate_agent`): children may write the
+   * project, which is the behaviour it has always had. Host-side orchestrators
+   * that need read-only children or a role prompt must call {@link delegateWith}.
    */
   async delegate(input: {
     sessionId: string
     runId: string
     items: DelegationTask[]
     timeoutMs?: number
+  }): Promise<DelegationOutcome[]> {
+    return this.delegateWith({ ...input, policy: { writeScope: 'project-write' } })
+  }
+
+  /**
+   * Same as {@link delegate}, but with an explicit execution policy.
+   *
+   * `policy` is required on purpose: a caller that forgets it would silently
+   * hand a child write access to the project, and "analyse only" flows cannot
+   * afford that. The model never chooses this — it is not a tool argument.
+   */
+  async delegateWith(input: {
+    sessionId: string
+    runId: string
+    items: DelegationTask[]
+    timeoutMs?: number
+    /**
+     * 执行策略。传一份表示整批一样；传数组则按 `items` 下标对齐，
+     * 用于「每位专家有自己的角色提示词与工具集」这类场景。
+     * 数组长度必须与 `items` 一致——错位会把一个专家的权限发给另一个专家。
+     */
+    policy: ChildRunPolicy | ChildRunPolicy[]
   }): Promise<DelegationOutcome[]> {
     const parent = this.deps.store.getSession(input.sessionId)
     if (!parent) throw new Error(describeError('DELEGATION_UNAVAILABLE', '会话不存在'))
@@ -157,8 +187,28 @@ export class DelegationService {
 
     const channel = this.resolveChannel(parent.channelId, parent.modelId)
 
+    const policies = Array.isArray(input.policy) ? input.policy : null
+    if (policies && policies.length !== tasks.length) {
+      throw new Error(
+        describeError(
+          'DELEGATION_UNAVAILABLE',
+          `执行策略数量(${policies.length})与任务数量(${tasks.length})不一致`,
+        ),
+      )
+    }
+    const policyFor = (index: number): ChildRunPolicy => policies?.[index] ?? (input.policy as ChildRunPolicy)
+
     const outcomes = tasks.map((task, index) =>
-      this.startChild({ parent, projectRoot: project.root, projectId: project.id, channel, task, index, parentRunId: input.runId }),
+      this.startChild({
+        parent,
+        projectRoot: project.root,
+        projectId: project.id,
+        channel,
+        task,
+        index,
+        parentRunId: input.runId,
+        policy: policyFor(index),
+      }),
     )
 
     const deadline = input.timeoutMs ?? DELEGATION_TIMEOUT_MS
@@ -236,6 +286,7 @@ export class DelegationService {
     task: DelegationTask
     index: number
     parentRunId: string
+    policy: ChildRunPolicy
   }): Promise<DelegationOutcome> {
     const { parent, task, channel, parentRunId } = args
     const taskText = task.task.trim()
@@ -256,6 +307,8 @@ export class DelegationService {
         modelId: channel.modelId,
         parentSessionId: parent.id,
         origin: 'child',
+        // 档位写进会话：用户之后在子会话里发言时，授权也要按它算。
+        childWriteScope: args.policy.writeScope,
       })
       childId = record.id
     } catch (error) {
@@ -295,6 +348,7 @@ export class DelegationService {
       projectRoot: args.projectRoot,
       projectId: args.projectId,
       parentSessionId: parent.id,
+      policy: args.policy,
     })
     return done
   }
@@ -307,19 +361,26 @@ export class DelegationService {
       projectRoot: string
       projectId: string
       parentSessionId: string
+      policy: ChildRunPolicy
     },
   ): Promise<void> {
+    const readonly = args.policy.writeScope === 'readonly'
+    // 只读档位总是带策略（即使调用方没给，也要拿掉写类工具）。
+    const toolPolicy = readonly
+      ? readonlyChildToolPolicy(args.policy.toolPolicy)
+      : args.policy.toolPolicy
     try {
       const { runId } = await this.deps.runtime.startRun({
         sessionId: child.childSessionId,
         input: args.prompt,
         channel: args.channel,
-        grants: this.childGrants(child.childSessionId, args.projectRoot),
+        grants: this.childGrants(child.childSessionId, args.projectRoot, args.policy.writeScope),
         context: this.childContext(args.projectId, args.parentSessionId, child.childSessionId),
         mode: 'agent',
-        // 子会话同样能写文件，不能成为绕过方案审批的通道：它的写入也要
-        // 先提交方案（弹层会标注「来自子会话」）。只读子任务不受影响。
-        planApproval: true,
+        // 只读子会话没有写入可拦截，再要求交方案只是多一轮无效弹层。
+        planApproval: !readonly,
+        ...(args.policy.rolePrompt ? { rolePrompt: args.policy.rolePrompt } : {}),
+        ...(toolPolicy ? { toolPolicy } : {}),
       })
       child.runId = runId
       child.status = 'running'
@@ -333,11 +394,17 @@ export class DelegationService {
     }
   }
 
-  private childGrants(childSessionId: string, projectRoot: string): AgentGrant[] {
+  private childGrants(
+    childSessionId: string,
+    projectRoot: string,
+    writeScope: ChildWriteScope,
+  ): AgentGrant[] {
     const grants: AgentGrant[] = [
       {
         root: projectRoot,
-        mode: 'write',
+        // 只读档位给读授权：即使写类工具因策略被筛掉，grant 也不该先给出
+        // 一个自己不需要的写权限——上层一旦加回工具，就成了静默提权。
+        mode: writeScope === 'readonly' ? 'read' : 'write',
         source: 'project',
       },
     ]

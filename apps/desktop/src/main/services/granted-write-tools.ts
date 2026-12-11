@@ -15,6 +15,8 @@ interface ChangeEntry {
   after: string
   isNew: boolean
   backupPath: string | null
+  /** 增量推送是否已经报过这个版本；写入后置脏，推送后清掉。 */
+  dirty: boolean
 }
 
 export class ChangeCollector {
@@ -30,7 +32,7 @@ export class ChangeCollector {
   track(path: string, before: string | null, after: string): void {
     const existing = this.entries.get(path)
     if (existing) {
-      this.entries.set(path, { ...existing, after })
+      this.entries.set(path, { ...existing, after, dirty: true })
       return
     }
 
@@ -41,40 +43,66 @@ export class ChangeCollector {
       writeFileSync(backupPath, before, 'utf8')
     }
 
-    this.entries.set(path, { before, after, isNew: before === null, backupPath })
+    this.entries.set(path, { before, after, isNew: before === null, backupPath, dirty: true })
+  }
+
+  /**
+   * 自上次调用以来发生变化的文件，供流式阶段增量推送。
+   *
+   * `finalize` 是这一轮的权威总账，只在轮次结束时调用；流式界面要的是「刚刚
+   * 这一步改了什么」，所以这里按脏标记取增量：写入置脏、取走即清。内容没有
+   * 实际变化（写回同一份文本）的文件不推送，也不在总账里出现。
+   */
+  takeDelta(): ChangedFile[] {
+    const files: ChangedFile[] = []
+
+    for (const [path, entry] of this.entries) {
+      if (!entry.dirty) continue
+      entry.dirty = false
+      const change = describeChange(path, entry)
+      if (change) files.push(change)
+    }
+
+    return files
   }
 
   finalize(): ChangedFile[] {
     const files: ChangedFile[] = []
 
     for (const [path, entry] of this.entries) {
-      const parts = diffLines(entry.before ?? '', entry.after)
-      let added = 0
-      let removed = 0
-
-      for (const part of parts) {
-        const count = part.count ?? 0
-        if (part.added) added += count
-        if (part.removed) removed += count
-      }
-
-      if (added === 0 && removed === 0) continue
-      const patch = createTwoFilesPatch(path, path, entry.before ?? '', entry.after, '', '', {
-        context: 3,
-      })
-      const diffTruncated = patch.length > DIFF_LIMIT
-      files.push({
-        path,
-        added,
-        removed,
-        diff: diffTruncated ? patch.slice(0, DIFF_LIMIT) : patch,
-        ...(diffTruncated ? { diffTruncated: true } : {}),
-        isNew: entry.isNew,
-        backupPath: entry.backupPath,
-      })
+      const change = describeChange(path, entry)
+      if (change) files.push(change)
     }
 
     return files
+  }
+}
+
+/** 单文件改动视图；内容没有实际增删时返回 null（写回同一份文本不算改动）。 */
+function describeChange(path: string, entry: ChangeEntry): ChangedFile | null {
+  const parts = diffLines(entry.before ?? '', entry.after)
+  let added = 0
+  let removed = 0
+
+  for (const part of parts) {
+    const count = part.count ?? 0
+    if (part.added) added += count
+    if (part.removed) removed += count
+  }
+
+  if (added === 0 && removed === 0) return null
+  const patch = createTwoFilesPatch(path, path, entry.before ?? '', entry.after, '', '', {
+    context: 3,
+  })
+  const diffTruncated = patch.length > DIFF_LIMIT
+  return {
+    path,
+    added,
+    removed,
+    diff: diffTruncated ? patch.slice(0, DIFF_LIMIT) : patch,
+    isNew: entry.isNew,
+    backupPath: entry.backupPath,
+    ...(diffTruncated ? { diffTruncated: true } : {}),
   }
 }
 

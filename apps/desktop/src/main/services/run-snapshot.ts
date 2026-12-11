@@ -1,4 +1,4 @@
-import { THINKING_CHAR_LIMIT, type RuntimeEvent, type ToolStep } from '@nioma/protocol'
+import { THINKING_CHAR_LIMIT, type ChangedFile, type RuntimeEvent, type ToolStep } from '@nioma/protocol'
 
 /**
  * 一个进行中 run 的累计视图，只服务于「渲染层刷新后恢复」。
@@ -14,6 +14,8 @@ export interface LiveRunSnapshot {
   text: string
   thinking: string
   steps: ToolStep[]
+  /** 已发生的改动（按路径去重，后来的快照覆盖前面的）；刷新后重建流式改动列表。 */
+  changes: Map<string, ChangedFile>
   /** 该轮正处于上下文压缩中（自动或手动），恢复后 composer 仍要锁定。 */
   compacting: boolean
 }
@@ -35,6 +37,7 @@ export class RunSnapshotStore {
         text: '',
         thinking: '',
         steps: [],
+        changes: new Map(),
         compacting: false,
       })
       return
@@ -62,6 +65,11 @@ export class RunSnapshotStore {
       const index = run.steps.findIndex((step) => step.id === event.step.id)
       if (index === -1) run.steps.push(event.step)
       else run.steps[index] = event.step
+      return
+    }
+
+    if (event.type === 'run.change') {
+      for (const change of event.changes) run.changes.set(change.path, change)
       return
     }
 

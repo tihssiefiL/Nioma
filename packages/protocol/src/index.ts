@@ -56,13 +56,28 @@ export type { ShortcutDefinition, ShortcutId, ShortcutScope } from './shortcuts'
 export { CLIPBOARD_IPC } from './clipboard'
 export type { ClipboardIpcChannel } from './clipboard'
 export {
-  appendShellTranscript,
-  emptyShellTranscript,
+  appendShellOutput,
+  beginShellCommand,
+  emptyShellHistory,
+  endShellCommand,
+  SHELL_COMMAND_LIMIT,
+  SHELL_COMMAND_OUTPUT_LIMIT,
+  SHELL_HISTORY_CHAR_LIMIT,
   SHELL_IPC,
   SHELL_PUSH,
-  SHELL_TRANSCRIPT_LIMIT,
+  totalChars,
 } from './shell'
-export type { ShellIpcChannel, ShellOutputPush, ShellTranscript } from './shell'
+export type {
+  ShellCommandEndInput,
+  ShellCommandEndStatus,
+  ShellCommandEntry,
+  ShellCommandPush,
+  ShellCommandSource,
+  ShellCommandStartInput,
+  ShellCommandStatus,
+  ShellHistory,
+  ShellIpcChannel,
+} from './shell'
 export { AGENT_IPC } from './agent'
 export { DELEGATION_DEFAULT_TIMEOUT_MS, DELEGATION_DIAGNOSTIC_CHAR_LIMIT, DELEGATION_OUTPUT_CHAR_LIMIT } from './agent'
 export { PROJECT_IPC } from './project'
@@ -142,7 +157,14 @@ export type {
   TurnRecord,
   TurnThinking,
 } from './session'
-export type { ProjectInfo, SessionCreateInput, SessionInfo, SessionMode, SessionOrigin } from './project'
+export type {
+  ProjectInfo,
+  SessionCreateInput,
+  SessionFlow,
+  SessionInfo,
+  SessionMode,
+  SessionOrigin,
+} from './project'
 export { checkDeliverables, MAX_DELIVERABLES, normalizeDeliverablePath } from './deliverable'
 export type {
   DeliverableCheck,
@@ -155,12 +177,49 @@ export type {
   AgentContext,
   AgentGrant,
   AgentGrantSource,
+  AgentToolPolicy,
   ChangedFile,
+  ChildRunPolicy,
+  ChildWriteScope,
   ContextFile,
   DelegationOutcome,
   DelegationStatus,
   DelegationTask,
 } from './agent'
+export {
+  ANALYSIS_IPC,
+  ANALYSIS_PUSH,
+  ANALYSIS_REQUIREMENT_LIMIT,
+  ANALYSIS_QUESTION_LIMIT,
+  ANALYSIS_STAGES,
+  IMPLEMENTATION_TASK_STATUSES,
+  MAX_ANALYSIS_ROUNDS,
+  isImplementationTaskStatus,
+} from './analysis'
+export type {
+  AnalysisApproval,
+  AnalysisAskInput,
+  AnalysisChangedPush,
+  AnalysisCreateInput,
+  AnalysisCreateResult,
+  AnalysisProposal,
+  AnalysisStage,
+  AnalysisState,
+  ImplementationPlan,
+  ImplementationTask,
+  ImplementationTaskStatus,
+  ImplementationWriteScope,
+  PlanVersion,
+  ProposalFitness,
+} from './analysis'
+export {
+  BUILTIN_EXPERT_PREFIX,
+  EXPERT_DESCRIPTION_LIMIT,
+  EXPERT_IPC,
+  EXPERT_NAME_LIMIT,
+  MAX_EXPERTS_PER_ANALYSIS,
+} from './expert'
+export type { ExpertInput, ExpertProfile, ExpertWriteScope } from './expert'
 export { GENERATED_MENTION_PREFIX, mentionToken, parseMention } from './mention'
 export type { MentionSource, ParsedMention } from './mention'
 export { MAX_REFERENCES, REFERENCE_IPC } from './reference'
@@ -260,12 +319,17 @@ export type {
   SessionGrant,
   SessionGrantKind,
 } from './interaction'
+export { AUTO_ALL_SIGNATURE } from './interaction'
 export { describeError, ERROR_CODES } from './errors'
 export type { ErrorCode } from './errors'
-export { PAGE_DEFAULT_VIEWPORT, PAGE_IPC, PAGE_LIMITS } from './page'
+export { PAGE_DEFAULT_VIEWPORT, PAGE_IPC, PAGE_LIMITS, PAGE_NAV_IPC, PAGE_PICK_IPC } from './page'
 export type {
   PageActAction,
   PageIpcChannel,
+  PagePickIpcChannel,
+  PickedElement,
+  PickedElementRef,
+  SelectedElementRequest,
   PageViewLayout,
   PageViewState,
   PageActInput,

@@ -1,6 +1,7 @@
 import type { ChangedFile } from './agent'
 import type { TurnDeliverable } from './deliverable'
 import type { AttachmentInfo } from './attachment'
+import type { PickedElementRef } from './page'
 import type { InteractionSource } from './interaction'
 import type { SessionMode } from './project'
 import type { ToolStep, Usage } from './runtime'
@@ -52,6 +53,8 @@ export interface TurnRecord {
   changes: ChangedFile[]
   /** Explicit session attachments selected for this turn (without file data). */
   attachments?: AttachmentInfo[]
+  /** 用户点选的页面元素（含批注）；随 turn/start 落盘，刷新后历史仍可回答「当时指的是哪个元素」。 */
+  pickedElements?: PickedElementRef[]
   steps: ToolStep[]
   /**
    * 模型用 `present` 声明的交付物。与 `changes` 分开：声明是意图，改动是事实，

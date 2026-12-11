@@ -91,3 +91,46 @@ export function nestChildren(list: readonly SessionInfo[]): SessionInfo[] {
   }
   return ordered
 }
+
+/**
+ * 计算侧栏真正要显示的行：先按「默认收起」算折叠，再保留正在查看的子会话。
+ *
+ * `expandedParents` 记的是**用户主动展开过**的父会话，不是收起的那些。默认收起
+ * 与默认展开只差一次取反，但语义必须定死在一边：存「收起」集合时，新增的父会话
+ * 会默认展开，用户永远得到一份越来越长的列表。
+ *
+ * 三条规则：
+ * - 只折叠 `origin === 'child'` 且有父会话的行；分叉（fork）是平级，不跟着收；
+ * - 正在查看的子会话永不被隐藏，否则用户点着它、列表却把它藏了；
+ * - 父会话不在当前列表时子会话保留原位，与 {@link nestChildren} 的兜底一致。
+ */
+export function visibleSessionRows(
+  list: readonly SessionInfo[],
+  expandedParents: ReadonlySet<string>,
+  activeSessionId?: string | null,
+): SessionInfo[] {
+  const parentsWithChildren = new Set<string>()
+  for (const session of list) {
+    if (session.origin === 'child' && session.parentSessionId) {
+      parentsWithChildren.add(session.parentSessionId)
+    }
+  }
+
+  return list.filter((session) => {
+    if (session.origin !== 'child' || !session.parentSessionId) return true
+    if (session.id === activeSessionId) return true
+    // 父会话本身不在列表里时无从收起它，子会话保持原位。
+    if (!parentsWithChildren.has(session.parentSessionId)) return true
+    return expandedParents.has(session.parentSessionId)
+  })
+}
+
+/** 收起的含义只有展示层关心：这里只回答「这个父会话有几个直接子会话」。 */
+export function countChildrenByParent(list: readonly SessionInfo[]): Map<string, number> {
+  const counts = new Map<string, number>()
+  for (const session of list) {
+    if (session.origin !== 'child' || !session.parentSessionId) continue
+    counts.set(session.parentSessionId, (counts.get(session.parentSessionId) ?? 0) + 1)
+  }
+  return counts
+}

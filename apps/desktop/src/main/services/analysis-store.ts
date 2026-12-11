@@ -1,0 +1,80 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { AnalysisProposal, AnalysisState } from '@nioma/protocol'
+import { getConfigDir } from '../config-paths'
+import { writeJsonFileAtomic } from '../storage/safe-file'
+
+function assertSessionId(sessionId: string): string {
+  const trimmed = sessionId.trim()
+  // The id becomes a directory name: refuse anything that could escape it.
+  if (!trimmed || trimmed.includes('/') || trimmed.includes('\\') || trimmed === '.' || trimmed === '..') {
+    throw new Error('会话 ID 无效')
+  }
+  return trimmed
+}
+
+/**
+ * 需求分析的持久化状态。
+ *
+ * 存在会话自己的目录里（`sessions/<id>/analysis.json`），与 `tasks.json`、
+ * `events.jsonl` 同级：删会话就一起清掉，不需要另写级联删除逻辑。
+ *
+ * 与 `SessionTaskStore` 刻意分开：那边是「这次对话做到第几步」的线性清单，
+ * 这边是带版本、审批、提案与派发关系的编排状态，两者语义和生命周期都不同。
+ */
+export class AnalysisStore {
+  private readonly sessionsDir: string
+
+  constructor(sessionsDir: string = join(getConfigDir(), 'sessions')) {
+    this.sessionsDir = sessionsDir
+  }
+
+  private pathFor(sessionId: string): string {
+    return join(this.sessionsDir, assertSessionId(sessionId), 'analysis.json')
+  }
+
+  get(sessionId: string): AnalysisState | undefined {
+    const file = this.pathFor(sessionId)
+    if (!existsSync(file)) return undefined
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<AnalysisState>
+      if (typeof parsed.sessionId !== 'string' || typeof parsed.stage !== 'string') return undefined
+      return normalize(parsed as AnalysisState)
+    } catch {
+      // 损坏时当作「没有记录」：界面会提示重新开始，而不是抛一个看不懂的错。
+      return undefined
+    }
+  }
+
+  save(state: AnalysisState): AnalysisState {
+    writeJsonFileAtomic(this.pathFor(state.sessionId), state)
+    return state
+  }
+}
+
+/**
+ * 读取时把字段形状补齐。
+ *
+ * `scope` 从「一句话」改成了「短条目列表」，磁盘上的旧记录还是字符串。渲染层按
+ * 数组处理，不做归一化就会在 `.map` 上直接抛错——数据只在用户机器上，没有
+ * 迁移脚本可以跑，只能在读取侧兼容。
+ */
+function normalize(state: AnalysisState): AnalysisState {
+  const proposals = Array.isArray(state.proposals) ? state.proposals : []
+  return {
+    ...state,
+    proposals: proposals.map((proposal) => ({
+      ...proposal,
+      scope: toItemList((proposal as { scope?: unknown }).scope),
+    })),
+  }
+}
+
+function toItemList(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.filter((item): item is string => typeof item === 'string')
+  }
+  if (typeof value !== 'string') return []
+  const text = value.trim()
+  return text ? text.split(/\n+/).map((item) => item.trim()).filter(Boolean) : []
+}

@@ -44,6 +44,10 @@ function toolStep(id: string, status: ToolStep['status'] = 'running'): ToolStep 
   return { id, name: 'read', input: { path: `/tmp/${id}` }, status }
 }
 
+function changeEvent(changes: ChangedFile[], runId = 'run-1'): RuntimeEvent {
+  return { kind: 'event', type: 'run.change', runId, sessionId: 'sess-a', changes }
+}
+
 function turn(id: string, text = `reply-${id}`): TurnRecord {
   return {
     id,
@@ -78,6 +82,39 @@ describe('large paste conversion', () => {
   it('keeps text at the threshold inline and converts only larger pastes', () => {
     expect(shouldCreateTextAttachment('x'.repeat(LARGE_PASTE_CHARACTERS))).toBe(false)
     expect(shouldCreateTextAttachment('x'.repeat(LARGE_PASTE_CHARACTERS + 1))).toBe(true)
+  })
+})
+
+
+describe('appendUserTurn · picked element', () => {
+  it('keeps the picked element on the user message so history is self-explanatory', () => {
+    // 用户只打了「这是啥」时，回头看必须知道当时指的是哪个元素；
+    // 只放在输入框的临时状态里，历史就只剩一句没头没尾的话。
+    const state = appendUserTurn(createSessionChat(), '这是啥', 'run-9', [], [
+      {
+        selector: '#root > main > span.price',
+        label: 'App',
+        source: { path: '/src/App.tsx', line: 8 },
+        text: '¥NaN',
+        note: '字号改成 14px',
+      },
+    ])
+    const userMessage = state.messages.find((message) => message.role === 'user')
+    expect(userMessage?.pickedElements).toEqual([
+      {
+        selector: '#root > main > span.price',
+        label: 'App',
+        source: { path: '/src/App.tsx', line: 8 },
+        text: '¥NaN',
+        note: '字号改成 14px',
+      },
+    ])
+  })
+
+  it('omits the field when nothing was picked', () => {
+    const state = appendUserTurn(createSessionChat(), '你好', 'run-10')
+    const userMessage = state.messages.find((message) => message.role === 'user')
+    expect(userMessage?.pickedElements).toBeUndefined()
   })
 })
 
@@ -202,6 +239,57 @@ describe('chat-reducer live events', () => {
     })
     expect(state.toolSteps).toHaveLength(1)
     expect(state.toolSteps[0]?.status).toBe('ok')
+  })
+
+  it('accumulates live changes by path and clears them when the run settles', () => {
+    let state = appendUserTurn(createSessionChat(), 'hi', 'run-1')
+    expect(state.liveChanges).toEqual([])
+
+    state = applyEvent(
+      state,
+      changeEvent([{ path: 'src/a.ts', added: 3, removed: 1, diff: '@@ -1 +1 @@' }]),
+    )
+    state = applyEvent(state, changeEvent([{ path: 'src/b.ts', added: 5, removed: 0 }]))
+    expect(state.liveChanges.map((item) => item.path)).toEqual(['src/a.ts', 'src/b.ts'])
+
+    // 同一文件再写一次只留最新一版，且保留原位置。
+    state = applyEvent(
+      state,
+      changeEvent([{ path: 'src/a.ts', added: 9, removed: 2, diff: '@@ -9 +9 @@' }]),
+    )
+    expect(state.liveChanges).toHaveLength(2)
+    expect(state.liveChanges[0]).toMatchObject({ path: 'src/a.ts', added: 9, removed: 2 })
+
+    // 轮次结束后实时列表让位给总账，两套不能并存。
+    state = applyEvent(state, finished('run-1', { text: 'done', changes: state.liveChanges }))
+    expect(state.liveChanges).toEqual([])
+    expect(state.changes.map((item) => item.path)).toEqual(['src/a.ts', 'src/b.ts'])
+  })
+
+  it('resets live changes when the next run starts', () => {
+    let state = appendUserTurn(createSessionChat(), 'hi', 'run-1')
+    state = applyEvent(state, changeEvent([{ path: 'src/a.ts', added: 3, removed: 1 }]))
+    state = applyEvent(state, started('run-2'))
+    expect(state.liveChanges).toEqual([])
+  })
+
+  it('rebuilds live changes from the recovery snapshot', () => {
+    let state = applyEvent(createSessionChat(), started('run-1'))
+    state = applyEvent(state, changeEvent([{ path: 'src/a.ts', added: 3, removed: 1 }]))
+    const changes: ChangedFile[] = [{ path: 'src/b.ts', added: 1, removed: 0, isNew: true }]
+    state = applyEvent(state, {
+      kind: 'event',
+      type: 'run.snapshot',
+      runId: 'run-1',
+      sessionId: 'sess-a',
+      input: 'hi',
+      attachments: [],
+      startedAt: 1_000,
+      text: '',
+      steps: [],
+      changes,
+    })
+    expect(state.liveChanges).toEqual(changes)
   })
 
   it('drops a failed turn and records the error', () => {

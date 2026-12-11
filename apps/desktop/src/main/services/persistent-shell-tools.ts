@@ -21,6 +21,21 @@ export interface ShellToolOptions {
   shell: () => PersistentShell
   /** 项目根，用于展示“现在在哪”。 */
   root: () => string
+  /** 展示用：命令开始执行（执行记录据此开一条新记录）。 */
+  onCommandStart?: (command: string) => void
+  /**
+   * 展示用：命令结束。
+   *
+   * 只报事实（退出码 / 超时 / 被重建），不参与工具结果：模型拿到的文本仍由
+   * `shell_run` 自己拼，两者同源，不会各自漂移。
+   */
+  onCommandEnd?: (info: {
+    exitCode: number | null
+    timedOut?: boolean
+    cancelled?: boolean
+    failed?: boolean
+    cwd?: string
+  }) => void
 }
 
 const MAX_TIMEOUT_SECONDS = 600
@@ -61,9 +76,16 @@ export function createShellTools(
           ? Math.min(MAX_TIMEOUT_SECONDS, Math.max(1, Math.trunc(record.timeoutSeconds)))
           : 120
 
+      options.onCommandStart?.(command)
       try {
         const shell = options.shell()
         const outcome = await shell.run(command, seconds * 1000)
+        options.onCommandEnd?.({
+          exitCode: outcome.exitCode,
+          ...(outcome.timedOut ? { timedOut: true } : {}),
+          ...(outcome.cancelled ? { cancelled: true } : {}),
+          cwd: outcome.cwd,
+        })
         const header = [
           `退出码 ${outcome.exitCode ?? '未知'}`,
           `cwd ${outcome.cwd}`,
@@ -78,6 +100,7 @@ export function createShellTools(
           cwd: outcome.cwd,
         }, outcome.timedOut === true)
       } catch (error) {
+        options.onCommandEnd?.({ exitCode: null, failed: true })
         return result(
           error instanceof Error
             ? error.message

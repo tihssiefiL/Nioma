@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { atom, getDefaultStore, useAtom } from 'jotai'
 import { Portal } from './Portal'
-import { useDismissLayer, useFocusTrap, usePresence, useScrollLock } from './hooks'
+import { useBlockingOverlay, useDismissLayer, useFocusTrap, usePresence, useScrollLock } from './hooks'
 import { CloseIcon } from './icons'
 
 export interface ModalProps {
@@ -41,6 +41,8 @@ export function Modal({
   'aria-label': ariaLabel,
 }: ModalProps): React.JSX.Element | null {
   const { mounted, closing } = usePresence(open, EXIT_MS)
+  // 模态层会盖住整块界面：让原生页面视图先让位，否则它压在对话框上面。
+  useBlockingOverlay(open)
   const surfaceRef = useRef<HTMLDivElement>(null)
   const titleId = useId()
 

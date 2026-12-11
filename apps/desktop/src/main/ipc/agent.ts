@@ -11,10 +11,16 @@ import type {
   AgentGrant,
   AttachmentInfo,
   McpRunPlan,
+  SelectedElementRequest,
   RuntimeEvent,
 } from '@nioma/protocol'
 import type { AgentRuntimeClient } from '../runtime/agent-runtime-client'
 import { projectGrants, deriveSessionTitle, ProjectSessionStore } from '../services/project-session-store'
+import {
+  childScopeToolPolicy,
+  childSendBlockReason,
+  restrictGrantsToRead,
+} from '../services/child-session-policy'
 import { loadContextFiles, loadMentionFiles } from '../services/context-files'
 import type { FileService } from '../services/file-service'
 import type { ChannelService } from '../services/channel-service'
@@ -129,8 +135,15 @@ export function registerAgentIpc(
   }
   ipcMain.handle(
     AGENT_IPC.SEND,
-    async (_event, input: unknown, sessionId: unknown, referencedPaths: unknown, attachmentIds: unknown) => {
-    if (typeof input !== 'string' || !input.trim()) throw new Error('消息不能为空')
+    async (
+      _event,
+      input: unknown,
+      sessionId: unknown,
+      referencedPaths: unknown,
+      attachmentIds: unknown,
+      selectedElement?: unknown,
+    ) => {
+    if (typeof input !== 'string') throw new Error('消息不能为空')
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
     const mentions =
       Array.isArray(referencedPaths) && referencedPaths.every((path) => typeof path === 'string')
@@ -140,9 +153,25 @@ export function registerAgentIpc(
       Array.isArray(attachmentIds) && attachmentIds.every((id) => typeof id === 'string')
         ? (attachmentIds as string[])
         : []
+    // 渲染层传上来的点选元素（可多条）：只做形状校验，内容原样注入提示词。
+    const selectedElements = Array.isArray(selectedElement)
+      ? (selectedElement as unknown[]).filter(
+          (entry): entry is SelectedElementRequest =>
+            typeof entry === 'object' &&
+            entry !== null &&
+            typeof (entry as { element?: { selector?: unknown } }).element?.selector === 'string',
+        )
+      : []
+    // 空文字但带了点选元素是合法的一轮：「就这些元素」本身就是诉求。
+    if (!input.trim() && selectedElements.length === 0) throw new Error('消息不能为空')
 
     const session = store.getSession(sessionId)
     if (!session) throw new Error('会话不存在，请刷新会话列表')
+
+    // 执行子会话不接受追加指令：那等于在已审阅的计划之外改代码。
+    // 只读子会话（专家评估）可以追问，但授权仍按它的档位降级（见下）。
+    const blocked = childSendBlockReason(session)
+    if (blocked) throw new Error(blocked)
 
     // Legacy sessions without a binding use the first configured channel;
     // once bound, a deleted channel must be reselected explicitly instead of
@@ -174,9 +203,14 @@ export function registerAgentIpc(
       source: item.source,
       createdAt: item.createdAt,
     }))
-    const grants: AgentGrant[] = scopeProjects
+    // 子会话的档位跟着会话走：只读子会话即使用户插话，项目授权也只能是读。
+    const projectScopeGrants: AgentGrant[] = scopeProjects
       .flatMap((project) => projectGrants(project))
       .map((grant) => ({ root: grant.root, mode: grant.mode, source: 'project' }))
+    const grants: AgentGrant[] =
+      session.childWriteScope === 'readonly'
+        ? restrictGrantsToRead(projectScopeGrants)
+        : projectScopeGrants
     if (session.mode === 'agent') {
       grants.push(
         {
@@ -255,6 +289,8 @@ export function registerAgentIpc(
       ...(sessionFiles.length > 0 ? { sessionFiles } : {}),
       ...(projectFiles.length > 0 ? { projectFiles } : {}),
       ...(referencePaths.length > 0 ? { referencePaths } : {}),
+      // 点选的元素只对这一轮成立：它是「我说的就是这个」的强信号。
+      ...(selectedElements.length > 0 ? { selectedElements } : {}),
     }
 
     const selectedModel = pickChannelModel(target.models, session.modelId)
@@ -287,11 +323,34 @@ export function registerAgentIpc(
       mcp: resolveMcpPlan(session),
       // 方案审批：Agent 会话默认要求；用户在本会话里选过“不用再问”后放行。
       // 只影响写入工具门禁，不替代 WorkspaceGrant 与命令风险审批。
-      planApproval: session.mode === 'agent' && !interactions.isPlanBypassed(sessionId),
+      // 只读子会话没有可拦的写入，再要求交方案只是多一轮无效弹层。
+      planApproval:
+        session.mode === 'agent' &&
+        session.childWriteScope !== 'readonly' &&
+        !interactions.isPlanBypassed(sessionId) &&
+        !interactions.isAutoMode(sessionId),
+      ...(childScopeToolPolicy(session.childWriteScope)
+        ? { toolPolicy: childScopeToolPolicy(session.childWriteScope) }
+        : {}),
       ...startPoint,
     })
 
-    sessionLog.appendTurnStart(sessionId, result.runId, input.trim(), attachmentInfo)
+    sessionLog.appendTurnStart(
+      sessionId,
+      result.runId,
+      input.trim(),
+      attachmentInfo,
+      // 点选元素随轮次落盘：刷新后的历史要能回答「当时指的是哪个元素」。
+      selectedElements.map((entry) => ({
+        selector: entry.element.selector,
+        label: entry.element.componentChain?.[0] ?? entry.element.tag,
+        source: entry.element.source
+          ? { path: entry.element.source.path, line: entry.element.source.line }
+          : null,
+        text: entry.element.text,
+        note: entry.note.trim(),
+      })),
+    )
 
     const title = deriveSessionTitle(session.title, input)
     // Every send refreshes the session: sidebar ordering, the relative
@@ -335,6 +394,16 @@ export function registerAgentIpc(
       return interactions.revokeGrant(sessionId, signature)
     },
   )
+  // 完全自动模式：只影响“问不问”，不扩大 WorkspaceGrant。返回开关后的状态，
+  // 渲染层据此直接更新输入框上的标记，不用再回来读一次授权清单。
+  ipcMain.handle(
+    AGENT_IPC.SET_AUTO_MODE,
+    (_event, sessionId: unknown, enabled: unknown): boolean => {
+      if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+      if (typeof enabled !== 'boolean') throw new Error('开关状态无效')
+      return interactions.setAutoMode(sessionId, enabled)
+    },
+  )
   ipcMain.handle(AGENT_IPC.RESPOND, (_event, interactionId: unknown, payload: unknown) => {
     if (typeof interactionId !== 'string' || !interactionId) {
       throw new Error('交互 ID 无效')
@@ -364,10 +433,12 @@ export function registerAgentIpc(
       sessionId,
       input: start.input,
       attachments: start.attachments ?? [],
+      ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
       startedAt: live.startedAt,
       text: live.text,
       ...(live.thinking ? { thinking: live.thinking } : {}),
       steps: live.steps,
+      ...(live.changes.size > 0 ? { changes: [...live.changes.values()] } : {}),
       ...(live.compacting ? { compacting: true } : {}),
     })
   })

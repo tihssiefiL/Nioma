@@ -92,6 +92,13 @@ export function SessionTaskPanel({ sessionId, busy = false }: SessionTaskPanelPr
   const completed = items.filter((item) => item.status === 'completed').length
   const current = items.find((item) => item.status === 'in_progress')
 
+  // 全部做完、且没有在跑的时候收起。
+  //
+  // 否则会出现「任务早就完成了，输入框上方还挂着 5/5 没有进行中的步骤」——
+  // 那条东西的价值是显示进度，进度完了它只是噪音。未完成/受阻时保留，
+  // 因为那正是需要用户看见的部分。
+  if (!busy && completed === items.length) return null
+
   return (
     <div
       className="task-progress"

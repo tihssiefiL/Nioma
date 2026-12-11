@@ -198,20 +198,45 @@ export interface PageOpenInput {
  */
 export interface PageViewLayout {
   sessionId: string
+  /** 要贴上去的标签；省略时用会话的激活标签。 */
+  pageId?: string
   revision: number
   visible: boolean
   bounds: { x: number; y: number; width: number; height: number }
 }
 
-/** 页面当前对外状态；渲染层的地址栏与 Tab 标签都读它。 */
+/** 一个标签的摘要（面板顶部标签条用）。 */
+export interface PageTabInfo {
+  pageId: string
+  title: string
+  url: string
+  loading: boolean
+  active: boolean
+}
+
+/**
+ * 页面当前对外状态；渲染层的地址栏与 Tab 标签都读它。
+ *
+ * 状态按**会话**归属：切会话时面板必须换到那个会话自己的页面，
+ * 否则会出现「点不同会话都是同一个页面」。
+ */
 export interface PageViewState {
   sessionId: string
-  pageId: string
+  /** 当前激活标签；没有标签时为 null。 */
+  activePageId: string | null
+  /** 该会话的所有标签（按打开顺序）。 */
+  tabs: PageTabInfo[]
+  /** 激活标签的地址/标题/加载态（方便渲染层直接用）。 */
   url: string
   title: string
   loading: boolean
   /** 该会话是否打开了页面；关闭后渲染层收起「页面」Tab。 */
   open: boolean
+  /** 最近一次加载失败的原因；地址栏重试成功后清空。 */
+  error?: string | null
+  /** 工具栏按钮的可用性（来自 WebContents 的历史栈）。 */
+  canGoBack?: boolean
+  canGoForward?: boolean
 }
 
 export const PAGE_IPC = {
@@ -222,3 +247,84 @@ export const PAGE_IPC = {
 } as const
 
 export type PageIpcChannel = (typeof PAGE_IPC)[keyof typeof PAGE_IPC]
+
+/**
+ * 用户点选到的元素。
+ *
+ * 三档信息可靠度不同，UI 必须如实展示：`source` 只在开发模式成立（React 的
+ * `_debugStack` 带 jsxDEV 调用栈），生产构建里组件名还会被压成单字母。
+ */
+export interface PickedElement {
+  /** 稳定选择器：同名元素多的时候这是唯一可靠的身份。 */
+  selector: string
+  tag: string
+  id: string | null
+  classes: string[]
+  role: string | null
+  ariaLabel: string | null
+  /** 文本预览（截断），用于让人确认点对了。 */
+  text: string
+  box: { x: number; y: number; width: number; height: number }
+  /** React 组件链（由内向外，最多 5 层）；非 React 页面为空。 */
+  componentChain: string[]
+  /** 源码位置；拿不到就是 null，不猜。 */
+  source: { path: string; line: number; column: number } | null
+  /** 样式来源；开发态能指到具体 css 文件与行。 */
+  styleSource: { path: string; line: number | null } | null
+  pageUrl: string
+  pageTitle: string
+}
+
+/** 地址栏、刷新与标签切换：用户直接在面板里操作，不经过 Agent 工具。 */
+export const PAGE_NAV_IPC = {
+  NAVIGATE: 'page:navigate',
+  RELOAD: 'page:reload',
+  SELECT_TAB: 'page:selectTab',
+  CLOSE_TAB: 'page:closeTab',
+  /** 拉取某会话的当前状态：切会话时渲染层要主动问一次。 */
+  STATE: 'page:state',
+  BACK: 'page:back',
+  FORWARD: 'page:forward',
+  NEW_TAB: 'page:newTab',
+} as const
+
+export const PAGE_PICK_IPC = {
+  /** 渲染层 → 主进程：进入拾取模式，等用户点选后返回结果（取消返回 null）。 */
+  PICK: 'page:pick',
+  /** 渲染层 → 主进程：退出拾取模式。 */
+  CANCEL: 'page:cancelPick',
+  /** 渲染层 → 主进程：按草稿列表重绘页面标注（空数组即清除）。 */
+  SET_ANNOTATIONS: 'page:setAnnotations',
+} as const
+
+export type PagePickIpcChannel = (typeof PAGE_PICK_IPC)[keyof typeof PAGE_PICK_IPC]
+
+/**
+ * 消息里保留的元素引用（紧凑版）。
+ *
+ * 只存展示与追溯需要的最小信息：整份 PickedElement 里的盒模型、样式来源
+ * 对历史记录没有意义，存了只会让会话文件变大。
+ */
+export interface PickedElementRef {
+  selector: string
+  /** 用户对这一处的要求；历史记录里要能看出当时想改什么。 */
+  note?: string
+  /** 展示用标签：组件名优先，没有就用标签名。 */
+  label: string
+  /** 源码位置；行号为 0 表示只有文件级定位（Vue 拿不到行号）。 */
+  source: { path: string; line: number } | null
+  text: string
+}
+
+/**
+ * 一条「元素 + 需求」。
+ *
+ * 批量点选的场景是：页面上多处要改，用户逐个点元素、各写一句要改成什么，
+ * 最后一次性发出去。所以需求必须**跟着元素走**，不能只发一串元素让模型猜
+ * 哪条需求对应哪个元素。
+ */
+export interface SelectedElementRequest {
+  element: PickedElement
+  /** 用户对这一处的要求；为空表示「就看看这个元素」。 */
+  note: string
+}

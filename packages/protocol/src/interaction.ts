@@ -39,7 +39,13 @@ export type ApprovalDecision = 'once' | 'session' | 'deny'
  * 授权只活在主进程内存里，随会话删除或应用退出消失。把列表交回给用户，
  * 是因为“允许过一次、以后都不问”必须是可见且能撤回的，不能只留在弹窗那一瞬。
  */
-export type SessionGrantKind = 'command' | 'write-scope' | 'plan-bypass'
+export type SessionGrantKind = 'command' | 'write-scope' | 'plan-bypass' | 'auto-all'
+
+/**
+ * “完全自动模式”在授权清单里的签名。它不是命令签名，只占一行：
+ * 用户要能从同一个清单里撤销它，而不是只能想起来「我好像开过」。
+ */
+export const AUTO_ALL_SIGNATURE = 'auto-all'
 
 export interface SessionGrant {
   sessionId: string
@@ -56,7 +62,7 @@ export interface SessionGrant {
   grantedAt: number
 }
 
-export type InteractionSource = 'user' | 'session-allowlist' | 'timeout' | 'cancelled'
+export type InteractionSource = 'user' | 'session-allowlist' | 'timeout' | 'cancelled' | 'auto'
 
 export interface ApprovalAnswer {
   decision: ApprovalDecision

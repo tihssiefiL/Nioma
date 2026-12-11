@@ -1,3 +1,4 @@
+import type { ChildWriteScope } from './agent'
 import type { McpSessionChoice } from './mcp'
 
 export interface ProjectInfo {
@@ -28,6 +29,11 @@ export interface ProjectInfo {
 /** Agent sessions are bound to a project and get file/command tools;
  *  Chat sessions are pure conversation with no tools and no project binding. */
 export type SessionMode = 'agent' | 'chat'
+
+/**
+ * 会话的业务流程。与 `SessionMode` 正交：一个分析会话仍然是 Agent 会话。
+ */
+export type SessionFlow = 'analysis'
 
 /**
  * Where a conversation came from.
@@ -98,6 +104,21 @@ export interface SessionInfo {
   origin?: SessionOrigin
   /** Fork point: history was copied up to and including this turn. */
   forkedFromTurnId?: string
+  /**
+   * 子会话的授权档位（派发时决定，之后跟着会话走）。
+   *
+   * 存在会话上而不是只存在那一轮里，是因为用户可以在子会话里继续发言：那条
+   * 路径会重新计算授权，只靠「派发时传 readonly」挡不住提权。
+   */
+  childWriteScope?: ChildWriteScope
+  /**
+   * 本会话走的业务流程；缺省是普通对话。
+   *
+   * 刻意不做成 `SessionMode` 的第三个值：模式回答的是「有没有工具、绑不绑项目」，
+   * 而需求分析本质上就是一个 Agent 会话（有项目、有工具）。流程是另一层语义，
+   * 侧栏排序、草稿、MCP 默认值等 12 处按 mode 分支的代码都不该被迫变三分支。
+   */
+  flow?: SessionFlow
 }
 
 export const PROJECT_IPC = {

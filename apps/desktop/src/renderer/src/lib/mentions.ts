@@ -97,73 +97,6 @@ export function spanningMention(
   return { at: caret - query.length - 1, query }
 }
 
-/**
- * Trim to `limit` while keeping room for both sources: a big project tree must
- * never push every session-generated file out of the picker. Quotas follow the
- * hit ratio and every non-empty source keeps at least one slot.
- */
-function quotaBySource(entries: FlatEntry[], limit: number): FlatEntry[] {
-  if (entries.length <= limit) return entries
-  const project = entries.filter((entry) => entry.source === 'project')
-  const generated = entries.filter((entry) => entry.source === 'generated')
-  // 只剩一个名额时无法两边都保底，按排名取第一个。
-  if (limit < 2 || project.length === 0 || generated.length === 0) {
-    return entries.slice(0, limit)
-  }
-
-  const generatedQuota = Math.max(1, Math.round((limit * generated.length) / entries.length))
-  const projectQuota = Math.max(1, limit - generatedQuota)
-  return [...project.slice(0, projectQuota), ...generated.slice(0, generatedQuota)]
-}
-
-/**
- * Candidate entries for a query.
- *
- * A query ending in `/` is a directory scope: only direct children are listed,
- * so `src/` behaves like opening a folder instead of dumping every descendant.
- * Otherwise prefix matches rank before substring matches. Matching runs on the
- * token, which is also what the composer text contains — a `gen:` token and a
- * project path can therefore never be confused.
- */
-export function filterMentionCandidates(entries: FlatEntry[], query: string, limit = 50): FlatEntry[] {
-  const normalized = query.trim().replace(/^\/+/, '')
-  if (!normalized) return quotaBySource(entries, limit)
-
-  if (normalized.endsWith('/')) {
-    const scope = normalized.toLowerCase()
-    const direct = entries.filter((entry) => {
-      if (!entry.token.toLowerCase().startsWith(scope)) return false
-      const rest = entry.token.slice(normalized.length)
-      return rest.length > 0 && !rest.includes('/')
-    })
-    // Folders first, then names, so drilling reads like an opened directory.
-    return quotaBySource(
-      direct.slice().sort((a, b) => {
-        if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
-        return a.name.localeCompare(b.name)
-      }),
-      limit,
-    )
-  }
-
-  const lower = normalized.toLowerCase()
-  const starts: FlatEntry[] = []
-  const contains: FlatEntry[] = []
-  for (const entry of entries) {
-    const token = entry.token.toLowerCase()
-    const path = entry.path.toLowerCase()
-    // 前缀判断同时看 token 与 path：生成文件的 token 带 `gen:` 前缀，只看 token
-    // 会让「按名字开头匹配」永远落空，只能降级成子串命中。
-    if (token.startsWith(lower) || path.startsWith(lower)) starts.push(entry)
-    else if (token.includes(lower) || path.includes(lower)) contains.push(entry)
-  }
-  return quotaBySource([...starts, ...contains], limit)
-}
-
-/**
- * 一个 token 看起来像「选过的文件却已失效」（带目录或扩展名），而不是普通文字。
- * 引用高亮与 resolveMentions 共用同一判断，否则两边对失效引用的看法会不一致。
- */
 export function looksLikeStaleSelection(token: string): boolean {
   return token.includes('/') || /\.[A-Za-z0-9]{1,8}$/.test(token)
 }
@@ -230,17 +163,36 @@ export function mentionSpans(text: string, byPath: Map<string, FlatEntry>): Ment
   return spans
 }
 
+/**
+ * 把一枚引用当成一个整体来移动光标：在药丸内部或末尾按方向键，直接跳到它
+ * 的边界，而不是一个字符一个字符地穿过 `HelloWorld.vue`。返回 null 表示这里
+ * 不该接管，交给浏览器正常移动。
+ *
+ * 只接管真正画成药丸的 token（已知引用，或看起来是引用却已失效的路径），
+ * 普通文字里的 `@词` 不是药丸，不该被当成一块跳过去。
+ */
+export function mentionCaretStep(
+  spans: MentionSpan[],
+  caret: number,
+  direction: -1 | 1,
+): number | null {
+  for (const span of spans) {
+    if (!span.known && !looksLikeStaleSelection(span.path)) continue
+    if (direction === -1) {
+      // 在药丸内部或末尾：退到它的开头（`@` 之前）。
+      if (caret > span.start && caret <= span.end) return span.start
+      continue
+    }
+    // 在药丸内部或开头：进到它的末尾（最后一个字符之后）。
+    if (caret >= span.start && caret < span.end) return span.end
+  }
+  return null
+}
+
 /** Remove one `@path` mention (and its trailing space) from the text. */
 export function removeMention(text: string, path: string): string {
   const pattern = new RegExp(`(^|\\s)@${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\s|$)`, 'g')
   return text.replace(pattern, ' ').replace(/ {2,}/g, ' ').trim()
-}
-
-/** Split a project-relative path into its folder part and final name. */
-export function splitEntryPath(path: string): { dir: string; name: string } {
-  const at = path.lastIndexOf('/')
-  if (at < 0) return { dir: '', name: path }
-  return { dir: path.slice(0, at), name: path.slice(at + 1) }
 }
 
 /**

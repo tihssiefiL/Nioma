@@ -1,8 +1,10 @@
-import type { AgentChannel, AgentContext, AgentGrant, ChangedFile } from './agent'
+import type { AgentChannel, AgentContext, AgentGrant, AgentToolPolicy, ChangedFile } from './agent'
 import type { AttachmentInfo, RuntimeAttachment } from './attachment'
 import type { InteractionRequest } from './interaction'
 import type { McpRunPlan } from './mcp'
+import type { PickedElementRef } from './page'
 import type { SessionMode } from './project'
+import type { ShellCommandEndStatus, ShellCommandSource } from './shell'
 
 export const RUNTIME_PROTOCOL_VERSION = 1
 
@@ -90,6 +92,17 @@ export interface RuntimePayloadMap {
     mode?: SessionMode
     /** MCP servers this run may use; absent or `off` means none. */
     mcp?: McpRunPlan
+    /**
+     * 本轮的额外角色指令，追加进系统提示；用于专家数字员工等角色化会话。
+     *
+     * 必须走系统提示而不是拼进用户消息：用户消息里的措辞会盖掉角色约束，
+     * 而角色边界（尤其是「不要做什么」）不该被一轮提问改写。
+     */
+    rolePrompt?: string
+    /**
+     * 本轮工具策略。只做收窄，不能扩权：与 mode 派生的默认集合取交集。
+     */
+    toolPolicy?: AgentToolPolicy
     /**
      * 本轮是否要求先提交执行方案：为 true 时 write/edit 在 propose_plan
      * 获批前不可用。用户选择“本会话不用再问”后由宿主传 false。
@@ -199,6 +212,21 @@ export type RuntimeEvent =
   | {
       kind: 'event'
       /**
+       * 进行中轮次的改动增量：一次写入/编辑工具调用结束后，刚刚变化的文件
+       * （含真实增删行数与 diff）。流式阶段的改动面板靠它显示实际内容，
+       * 不必等 `run.finished` 才有一份总账。
+       *
+       * 只走事件，不进会话日志：轮次结束的权威记录仍在 `turn/end` 的
+       * `changes` 里，两边重复落盘只会让日志成倍膨胀。
+       */
+      type: 'run.change'
+      runId: string
+      sessionId: string
+      changes: ChangedFile[]
+    }
+  | {
+      kind: 'event'
+      /**
        * 宿主生成的恢复事件（运行时进程不发）：渲染层刷新后请求恢复时，主进程
        * 把进行中轮次的累计快照推进同一条轮询队列。走同一队列保证它与前后
        * 增量事件的顺序一致：快照之前的增量已被它覆盖，之后的增量照常追加。
@@ -210,24 +238,54 @@ export type RuntimeEvent =
       /** 本轮用户输入与附件，来自会话日志的 turn/start。 */
       input: string
       attachments: AttachmentInfo[]
+      /** 用户点选的页面元素（含批注）；来自 turn/start，刷新后重建用户消息用。 */
+      pickedElements?: PickedElementRef[]
       startedAt: number
       /** 截至快照时刻已流式输出的回答与思考全文。 */
       text: string
       thinking?: string
       steps: ToolStep[]
+      /** 截止快照时刻已发生的改动（流式阶段的实时列表）；没有则为空。 */
+      changes?: ChangedFile[]
       /** 快照时该轮正处于上下文压缩中，composer 需要继续锁定。 */
       compacting?: boolean
     }
   | {
       kind: 'event'
       /**
-       * 持久 shell 的增量输出。只用于展示：主进程据 sessionId 累积成只读快照，
-       * 不进会话日志、不参与模型上下文。
+       * 一条命令开始执行（前台 bash 或持久 shell）。
+       *
+       * 主进程据此开一条执行记录并分配序号；`commandId` 把随后的输出与结束
+       * 事件归到同一条记录上。只用于展示，不进会话日志、不参与模型上下文。
        */
+      type: 'shell.command.start'
+      runId: string
+      sessionId: string
+      commandId: string
+      command: string
+      source: ShellCommandSource
+      startedAt: number
+    }
+  | {
+      kind: 'event'
+      /** 命令输出增量；`commandId` 缺省表示没有正在执行的命令能归属。 */
       type: 'shell.output'
       runId: string
       sessionId: string
       chunk: string
+      commandId?: string
+    }
+  | {
+      kind: 'event'
+      /** 一条命令结束：主进程结算记录的状态、退出码、结束时间与工作目录。 */
+      type: 'shell.command.end'
+      runId: string
+      sessionId: string
+      commandId: string
+      exitCode: number | null
+      status: ShellCommandEndStatus
+      endedAt: number
+      cwd?: string
     }
   | {
       kind: 'event'

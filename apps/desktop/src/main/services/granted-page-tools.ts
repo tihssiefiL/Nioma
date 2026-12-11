@@ -21,6 +21,7 @@ import {
   type PageOpenInput,
   type PageScreenshotResult,
   type PageState,
+  type PageViewState,
   type PageWaitCondition,
   type PageWaitResult,
 } from '@nioma/protocol'
@@ -39,13 +40,19 @@ export interface PageCaller {
   waitFor(condition: PageWaitCondition, timeoutMs?: number): Promise<PageWaitResult>
   evaluate(script: string): Promise<{ pageId: string; url: string; result: unknown }>
   close(): Promise<{ closed: boolean }>
+  /** 标签列表与切换（多标签后 Agent 需要能回去）。 */
+  tabs(): Promise<PageViewState | null>
+  selectTab(pageId: string): Promise<PageViewState | null>
+  closeTab(pageId: string): Promise<PageViewState | null>
 }
 
-function stateText(state: PageState): string {
+function stateText(state: PageState | PageViewState): string {
   const lines = [
     `当前页面：${state.url}`,
     state.title ? `标题：${state.title}` : null,
-    `文档代际：${state.generation}（导航或重渲染后旧引用失效，需重新观察）`,
+    'generation' in state
+      ? `文档代际：${state.generation}（导航或重渲染后旧引用失效，需重新观察）`
+      : null,
     state.loading ? '状态：仍在加载子资源' : '状态：加载完成',
   ]
   return lines.filter(Boolean).join('\n')
@@ -452,6 +459,60 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
         details.result = outcome.result
         return {
           content: [{ type: 'text' as const, text: resultText(outcome.result) }],
+          details,
+        }
+      },
+    }),
+
+    pi.defineTool({
+      name: 'page_tabs',
+      label: '页面标签',
+      description:
+        '管理当前会话的页面标签：list 列出、select 切换、close 关闭。' +
+        'page_open 会新开标签（同一地址已开会切过去），需要回到之前的页面时用本工具。',
+      promptSnippet: 'page_tabs(action, pageId?) — 列出 / 切换 / 关闭页面标签',
+      parameters: Type.Object({
+        action: Type.Union([Type.Literal('list'), Type.Literal('select'), Type.Literal('close')], {
+          description: '操作类型',
+        }),
+        pageId: Type.Optional(Type.String({ description: 'select / close 的目标标签' })),
+      }),
+      async execute(_toolCallId, params) {
+        const action = params.action as 'list' | 'select' | 'close'
+        const details: {
+          action: 'list' | 'select' | 'close'
+          pageId: string | null
+          tabs: PageViewState['tabs']
+        } = { action, pageId: null, tabs: [] }
+
+        if (action === 'list') {
+          const state = await call.tabs()
+          details.tabs = state?.tabs ?? []
+          const lines = (state?.tabs ?? []).map(
+            (tab) => `${tab.active ? '●' : '○'} ${tab.pageId} ${tab.title || tab.url}`,
+          )
+          return {
+            content: [{ type: 'text' as const, text: lines.join('\n') || '当前没有打开的标签。' }],
+            details,
+          }
+        }
+
+        const pageId = typeof params.pageId === 'string' ? params.pageId.trim() : ''
+        if (!pageId) {
+          return {
+            content: [{ type: 'text' as const, text: `page_tabs(${action}) 需要 pageId。先 list 看有哪些。` }],
+            details,
+            isError: true,
+          }
+        }
+        details.pageId = pageId
+        const next = action === 'select' ? await call.selectTab(pageId) : await call.closeTab(pageId)
+        details.tabs = next?.tabs ?? []
+        const summary = action === 'select' ? `已切到 ${pageId}` : `已关闭 ${pageId}`
+        return {
+          content: [
+            { type: 'text' as const, text: `${summary}。\n${next ? stateText(next) : '当前会话没有打开的页面了。'}` },
+          ],
           details,
         }
       },

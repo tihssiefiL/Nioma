@@ -30,6 +30,8 @@
   --bg-chip: #232a36;
   --bg-warn-soft: #2a2416;
   --bg-info-soft: #16242a;
+  /* 选中/高亮底纹：accent 的低饱和铺底，浅色下不能压过文字。 */
+  --bg-accent-soft: #16233c;
   --bg-danger-soft: #2a1717;
   --border-sidebar: #232833;
   --border: #2c333f;
@@ -45,6 +47,8 @@
   --border-info-soft: #2a4a5a;
   --accent: #2f6fed;
   --accent-hover: #3b7bff;
+  /* 品牌绿：取自应用图标的牛头，只用于消息头像这类品牌标识，不参与状态语义。 */
+  --brand: #4cae6a;
   /* Text sitting on the accent fill (mode-switch thumb, primary buttons).
      White in both themes: light mode's near-black --text-active is for light
      fills and must never ride the blue. */
@@ -111,6 +115,8 @@
   --bg-chip: #e9ecf1;
   --bg-warn-soft: #fdf3d7;
   --bg-info-soft: #e0f0fa;
+  /* 选中/高亮底纹：accent 的低饱和铺底，浅色下不能压过文字。 */
+  --bg-accent-soft: #e7eefc;
   --bg-danger-soft: #fde8e8;
   --border-sidebar: #d5d9e0;
   --border: #c9cfd8;
@@ -126,6 +132,8 @@
   --border-info-soft: #a8cfe5;
   --accent: #2f6fed;
   --accent-hover: #1d5fd6;
+  /* 浅色下同一枚绿调深一点，白底上的浅绿犄角才不会糊成一片。 */
+  --brand: #3c9a58;
   --text-on-accent: #ffffff;
   --text: #1a1d23;
   --text-active: #0b0d12;
@@ -362,12 +370,6 @@ select {
 .nav-item.active {
   background: var(--bg-active);
   color: var(--text-active);
-}
-
-.runtime {
-  padding: 0 8px;
-  color: var(--text-dim);
-  font-size: 12px;
 }
 
 .content {
@@ -1402,18 +1404,74 @@ button.danger:hover {
   color: var(--text-badge);
 }
 
+/* 一行 = 头像 + 气泡。助手头像在左、用户头像在右，所以用户行用 row-reverse：
+   不用绝对定位，是因为带改动卡的气泡有 overflow: hidden，会把贴在外面的头像裁掉。 */
 .message {
-  position: relative;
-  /* Keep each bubble's content height intact when the conversation overflows;
+  display: flex;
+  /* 头像与气泡顶部对齐；气泡再高也不把头像拉成一条 */
+  align-items: flex-start;
+  gap: 10px;
+  /* Keep each row's content height intact when the conversation overflows;
      the scroll container, not its children, must absorb the height pressure. */
   flex-shrink: 0;
-  /* Floor so ultra-short replies read as bubbles, not pills; width still
-     tracks the text above this floor and the footer never drives it. */
-  min-width: 120px;
-  /* 100% is the hard ceiling: a bubble whose inner block needs more room
-     (change card, long path) must wrap or scroll inside the column instead
-     of pushing past the right padding and clipping under the side panel. */
-  max-width: min(760px, 100%);
+  /* 整行（头像 + 气泡）固定占满对话列宽：宽度只由滚动容器和 .messages 的左右
+     内边距决定，不再按内容收缩，也不再套 760px 上限。所以内部宽块（表格、代码、
+     改动卡、长路径）必须在列内换行或自己横向滚动，不能把气泡撑出右内边距。 */
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+}
+
+.message.user {
+  flex-direction: row-reverse;
+}
+
+/* 头像本身：固定 26px，不参与气泡的宽度计算。 */
+.message-avatar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  /* 与气泡首行文字（11px 角色行）的视觉中线对齐，不用负边距硬拉。 */
+  margin-top: 2px;
+  /* 圆角方形 = 品牌标识；圆形 = 人。形状本身就在区分说话人。
+     底色用品牌绿薄涂 + 内描边：纯透明底时牛头里的深绿会沉进深色背景，
+     浅色主题下浅绿犄角又会糊进白底，描边把角标的轮廓固定下来。 */
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--brand) 30%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 45%, transparent);
+}
+
+.message-avatar.is-user {
+  border-radius: 999px;
+  background: var(--bg-chip);
+  box-shadow: none;
+  color: var(--text-muted);
+}
+
+/* 浅色主题把绿底调更淡：浓一点的绿底会和牛头自己的浅绿抱在一起，轮廓反而模糊。 */
+:root[data-theme='light'] .message-avatar:not(.is-user) {
+  background: color-mix(in srgb, var(--brand) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 26%, transparent);
+}
+
+.message-avatar img {
+  /* 牛头图自带一圈透明边距，再留 3px 内边，26px 下轮廓不贴边也不发糊。 */
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 3px;
+  object-fit: contain;
+}
+
+/* 气泡本体：边框、底色、内边距都在这一层，行只剩布局。 */
+.message-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
   /* The foot sits in normal flow (see .message-foot), so the bottom padding
      only shapes the bubble: no reserved strip to keep in sync with it. */
   padding: 12px 14px 8px;
@@ -1422,41 +1480,30 @@ button.danger:hover {
   background: var(--bg-card);
 }
 
-/* A status row with a retry button is taller and wider than status + copy:
-   give that bubble the floor the row needs so it stays on one line instead
-   of wrapping under the reply. */
-.message:has(.message-retry) {
-  min-width: 140px;
-}
-
-/* Bubbles carrying wide blocks (tables, code fences) get a higher floor so
-   the block stays readable once it no longer inflates the bubble. */
-.message:has(.md-table-wrap),
-.message:has(pre) {
-  min-width: min(480px, 100%);
-}
-
-.message.user {
-  align-self: flex-end;
+.message.user .message-body {
   border-color: var(--border-user-message);
   background: var(--bg-user-message);
 }
 
-.message.assistant {
-  align-self: flex-start;
+/* 带改动卡的气泡：间距放在行上，气泡本身仍然贴着行顶（否则头像会错位）。 */
+.message:has(.message-changes) {
+  margin-top: 12px;
 }
 
-.message:has(.message-changes),
+.message-body:has(.message-changes),
 .message-changes {
   box-sizing: border-box;
   width: 100%;
-  margin-top: 12px;
   background: var(--bg-panel);
   /* Same containment as pre/table: the change card fills the bubble, but its
      rows (paths, diff chips) never add to the bubble's intrinsic width, so a
-     short reply stays narrow instead of stretching to the whole column. */
+     long path cannot force the column to scroll sideways. */
   contain: inline-size;
   overflow: hidden;
+}
+
+.message-changes {
+  margin-top: 12px;
 }
 
 .message-role {
@@ -1470,8 +1517,8 @@ button.danger:hover {
 /* Footer row: status left, copy pinned to the bubble's bottom-right.
    In flow, not absolute: a footer taller than the reserved strip (the
    failed/stopped row used to wrap to two lines) painted over the role label
-   and the reply. In flow the bubble simply grows instead. Its content is
-   narrower than the bubble floor, so it still never drives the width. */
+   and the reply. In flow the bubble simply grows instead; width comes from
+   the column, so the footer never drives it. */
 .message-foot {
   display: flex;
   align-items: center;
@@ -1624,8 +1671,8 @@ button.danger:hover {
 }
 
 /* Same containment for tables: nowrap cells otherwise inflate the bubble
-   (a file list table maxed the bubble out in real use). The block keeps a
-   higher floor via .message:has() above and scrolls horizontally here. */
+   (a file list table maxed the bubble out in real use). The block keeps its
+   own width and scrolls horizontally here. */
 .message-text.markdown :where(.md-table-wrap) {
   contain: inline-size;
   max-width: 100%;
@@ -1683,8 +1730,8 @@ button.danger:hover {
 .message-status {
   font-size: 11px;
   line-height: 1.5;
-  /* Labels are the fixed 完成/已停止/失败 strings; keep the row one line and
-     let the bubble floor (.message:has(.message-retry)) absorb the width. */
+  /* Labels are the fixed 完成/已停止/失败 strings; the bubble is full width,
+     so this row never needs to wrap. */
   white-space: nowrap;
 }
 
@@ -1717,6 +1764,55 @@ button.danger:hover {
   color: var(--text-badge);
 }
 
+/* 运行中的计时：气泡左下角 11px 的淡灰文字很容易被当成注释。
+   它并不是“元信息”，而是“此刻仍在发生”的状态，所以做成一个胶囊：
+   淡底 + 同色边框把它从气泡里“成形”，字色向正文深色混一档保证 11px 也过 AA，
+   再加一个呼吸点。颜色取 --state-running（与侧栏运行中标记同一套语义色）。 */
+.message-meta.is-running {
+  align-items: center;
+  gap: 5px;
+  /* 淡底与气泡色只差 1.09:1，真正撑起形状的是边框（相对底色 3.2:1）。 */
+  padding: 2px 8px 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--state-running) 80%, transparent);
+  border-radius: 999px;
+  background: var(--bg-state-running);
+  color: color-mix(in srgb, var(--state-running) 88%, var(--text));
+  font-weight: 600;
+}
+
+.message-meta.is-running .message-meta-time {
+  color: inherit;
+  /* 计时每秒跳一次，等宽数字让文字不会左右抳。 */
+  font-variant-numeric: tabular-nums;
+}
+
+.message-meta-dot {
+  /* 7px 而不是 6px：胶囊里那个 6px 的点在淡底上几乎缩成一个像素噪声。 */
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: currentColor;
+  animation: message-meta-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes message-meta-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-meta-dot {
+    opacity: 1;
+    animation: none;
+  }
+}
+
 .message-meta-clock::before {
   content: '·';
   margin-right: 6px;
@@ -1733,6 +1829,25 @@ button.danger:hover {
   border-radius: 8px;
   background: var(--bg-panel);
   overflow: hidden;
+}
+
+/* 交错布局（思考→工具→思考）：块之间用分割线分开。
+   分割线由组件插入（.thinking-flow-sep），块自身边距清零避免双倍间隙。 */
+.thinking-flow {
+  display: flex;
+  flex-direction: column;
+  margin: 0 0 10px;
+}
+
+.thinking-flow > .thinking,
+.thinking-flow > .steps {
+  margin: 0;
+}
+
+.thinking-flow-sep {
+  border: none;
+  border-top: 1px dashed var(--border-soft, #30363d);
+  margin: 6px 0;
 }
 
 .thinking-head {
@@ -1904,7 +2019,10 @@ button.ghost:hover {
   white-space: nowrap;
 }
 
+/* 悬停只提亮文字、不铺底色：这一行自己的 :hover / .active 已经给整行上过色，
+   再叠一层按钮底色会在行内糊出第二块灰（浅色模式尤其明显）。 */
 .project-name:hover {
+  background: transparent;
   color: var(--text);
 }
 
@@ -3326,7 +3444,7 @@ body.is-resizing .workspace {
 }
 
 /* ------------------------------------------------------------------ */
-/* Shell 面板：会话持久 shell 的只读输出                                */
+/* 执行记录：会话跑过的命令，按执行顺序分条展示                          */
 /* ------------------------------------------------------------------ */
 
 .shell-view {
@@ -3371,21 +3489,211 @@ body.is-resizing .workspace {
   cursor: default;
 }
 
-.shell-output {
+/* 记录列表：一条命令一张卡片，序号一眼可数。 */
+.shell-records {
+  display: flex;
   flex: 1;
+  flex-direction: column;
+  gap: 8px;
   min-height: 0;
-  margin: 0;
-  padding: 10px;
   overflow: auto;
+  padding-right: 2px;
+}
+
+.shell-record {
+  flex: none;
+  padding: 8px 10px;
   border: 1px solid var(--border-panel);
+  border-left: 3px solid var(--border-soft);
   border-radius: 8px;
   background: var(--bg-input);
+}
+
+.shell-record.is-running {
+  border-left-color: var(--state-running);
+}
+
+.shell-record.is-ok {
+  border-left-color: var(--ok);
+}
+
+.shell-record.is-failed,
+.shell-record.is-timeout {
+  border-left-color: var(--dot-failed);
+}
+
+.shell-record.is-cancelled {
+  border-left-color: var(--warn);
+}
+
+.shell-record-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* 序号徽标：按执行顺序编号，丢了旧记录也不重排。 */
+.shell-seq {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--bg-chip);
+  color: var(--text-badge);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.shell-source {
+  flex: none;
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-soft);
+  color: var(--text-faint);
+  text-transform: lowercase;
+}
+
+.shell-source.is-shell {
+  border-color: var(--border-info-soft);
+  color: var(--info-soft-text);
+}
+
+/* 命令本体：高亮成一条独立命令行，而不是混在输出里。 */
+.shell-command {
+  flex: 1 1 160px;
+  min-width: 0;
+  display: flex;
+  gap: 5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-accent-soft);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.shell-prompt {
+  flex: none;
+  color: var(--accent);
+  user-select: none;
+}
+
+.shell-command-text {
+  min-width: 0;
+  white-space: pre-wrap;
+}
+
+.shell-status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.shell-status.is-ok {
+  color: var(--ok);
+}
+
+.shell-status.is-failed,
+.shell-status.is-timeout {
+  color: var(--danger-text);
+}
+
+.shell-status.is-cancelled {
+  color: var(--warn-soft-text);
+}
+
+.shell-status.is-running {
+  color: var(--state-running);
+}
+
+@keyframes shell-running-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.shell-running-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--state-running);
+  animation: shell-running-pulse 1.1s ease-in-out infinite;
+}
+
+.shell-record-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.shell-action {
+  margin: 0;
+  padding: 1px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.shell-action:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.shell-cwd {
+  margin-left: auto;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+}
+
+.shell-record-note {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.shell-output {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--border-panel);
+  border-radius: 6px;
+  background: var(--bg-code);
   color: var(--text-body);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* 输出里的错误行：淡红底纹 + 偏红文字，扫一眼就能定位失败现场。 */
+.shell-line-error {
+  background: var(--bg-danger-soft);
+  color: var(--danger-text);
 }
 
 .shell-empty,
@@ -3888,6 +4196,7 @@ body.is-resizing .workspace {
   border-radius: 8px;
   background: transparent;
   color: var(--text-secondary);
+  cursor: pointer;
   text-align: left;
 }
 
@@ -3899,17 +4208,8 @@ body.is-resizing .workspace {
   width: 16px;
 }
 
-.mention-text {
-  display: flex;
-  flex: 1;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-  min-width: 0;
-}
-
 .mention-name {
-  flex: 0 1 auto;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   color: var(--text-body);
@@ -3918,26 +4218,60 @@ body.is-resizing .workspace {
   white-space: nowrap;
 }
 
-.mention-dir {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text-faint);
-  font-size: 10px;
-  text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.mention-kind {
+/* 折叠箭头：目录行独占一格，文件行留同样的空隙，图标才能对齐。
+   箭头是唯一能展开的点击目标（点名字是选择），所以给足可点面积。 */
+.mention-twisty {
   display: inline-flex;
   flex: 0 0 auto;
-  color: var(--text-dim);
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-left: -7px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  transition: transform 120ms ease;
 }
 
-/* 会话生成文件与项目文件同列展示，靠这个小标签说明它不在项目里。 */
+.mention-twisty.is-open {
+  transform: rotate(90deg);
+}
+
+.mention-twisty:hover {
+  background: var(--bg-active);
+  color: var(--text);
+}
+
+/* 命中片段：告诉用户这一行为什么被留下，而不是只剩一个陌生文件名。 */
+.mention-hit {
+  border-radius: 3px;
+  background: var(--bg-accent-soft);
+  color: var(--text-active);
+}
+
+/* 只为保留层级而出现的祖先行，压低一档，避免和真命中抢注意力。 */
+.mention-option.is-context .mention-name {
+  color: var(--text-muted);
+}
+
+.mention-sep {
+  padding: 6px 8px 4px;
+  border-top: 1px solid var(--border-soft);
+  margin-top: 4px;
+  color: var(--text-faint);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+.mention-cut {
+  margin-left: auto;
+  color: var(--text-faint);
+}
+
+/* 分组标题之外再用小标签兜底：命中搜索时会话生成文件可能出现在中间。 */
 .mention-scope {
   flex: 0 0 auto;
+  margin-left: auto;
   padding: 1px 6px;
   border: 1px solid var(--border-soft);
   border-radius: 999px;
@@ -4060,16 +4394,33 @@ body.is-resizing .workspace {
   user-select: none;
 }
 
-/* box-shadow 拓边而不占布局宽度：内边距会把后续文字推偏，这里不能用 padding。 */
+/* 药丸底色用渐变停靠点画，左右各内缩 2px：
+   - 不能用 padding/margin，它们会推动后续文字，和 textarea 的排版错开；
+   - 不能用外扩 box-shadow，2px 的扩散会把两枚引用之间的空格吃光，
+     两枚药丸糊成一整条；
+   - 不能用绝对定位的伪元素，长路径换行时它只算一个盒子，
+     会横跨两行画出一大块；
+   - 不能用 background-size 收窄，行内元素的百分比高度不按行盒解析，
+     底色会被压成一条细带。
+   渐变停靠点跟着行片段走：换行时每行各画一段，文字位置不变，两枚引用
+   之间还留出可见的缝。 */
 .composer-mirror .mention-pill {
   border-radius: 6px;
-  background: color-mix(in srgb, var(--accent) 20%, transparent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
+  background-image: linear-gradient(
+    to right,
+    transparent 0 2px,
+    color-mix(in srgb, var(--accent) 34%, transparent) 2px calc(100% - 2px),
+    transparent calc(100% - 2px)
+  );
 }
 
 .composer-mirror .mention-pill.is-broken {
-  background: color-mix(in srgb, var(--danger-text) 22%, transparent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger-text) 22%, transparent);
+  background-image: linear-gradient(
+    to right,
+    transparent 0 2px,
+    color-mix(in srgb, var(--danger-text) 42%, transparent) 2px calc(100% - 2px),
+    transparent calc(100% - 2px)
+  );
 }
 
 /* Locked while a compaction is running: the draft stays visible but cannot be
@@ -4114,6 +4465,63 @@ body.is-resizing .workspace {
 .tool-icon:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text);
+}
+
+/* 完全自动模式的入口。
+   它是一个“陌生人可以替你做主”的状态，所以开启后不能只是淡淡变色：
+   实底 + 警示色，扫一眼就知道当前会话不再逐项问人。关闭时保持中性卡片色，
+   不把自己和模型选择那类普通选项混在一起。 */
+.auto-mode-chip {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.auto-mode-chip:hover:not(:disabled) {
+  /* 悬停不铺底色：按钮自身带边框与透明底，铺色会顶掉“开/关”的视觉分界。 */
+  background: transparent;
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.auto-mode-chip:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+
+.auto-mode-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dot-idle);
+  flex: 0 0 auto;
+}
+
+.auto-mode-chip.is-on {
+  border-color: var(--border-warn-soft);
+  background: var(--bg-warn-soft);
+  color: var(--warn-soft-text);
+}
+
+.auto-mode-chip.is-on .auto-mode-dot {
+  background: var(--state-blocked);
+  /* 呼吸感：一个持续开放的高危状态，静止的圆点会被当成装饰。 */
+  animation: auto-mode-pulse 2.4s ease-in-out infinite;
+}
+
+@keyframes auto-mode-pulse {
+  50% {
+    opacity: 0.35;
+  }
 }
 
 .tool-icon:disabled {
@@ -4549,6 +4957,7 @@ body.is-resizing .workspace {
   border-radius: 8px;
   background: transparent;
   color: var(--text-secondary);
+  cursor: pointer;
   text-align: left;
 }
 
@@ -4685,6 +5094,7 @@ body.is-resizing .workspace {
   border-radius: 8px;
   background: transparent;
   color: var(--text-secondary);
+  cursor: pointer;
   text-align: left;
 }
 
@@ -5289,21 +5699,15 @@ body.is-resizing .workspace {
   }
 }
 
-/* --- Sidebar footer: gear at bottom-left + status --- */
+/* --- Sidebar footer: gear / theme / bell at bottom-left --- */
 .sidebar-footer {
   margin-top: auto;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 12px 4px 0;
-  border-top: 1px solid var(--border-soft);
-}
-
-.sidebar-status {
-  display: flex;
-  flex-direction: column;
+  /* 三个图标按钮归成一组：间距比原来的“图标 + 状态文字”小，读起来是一条工具条。 */
   gap: 2px;
-  min-width: 0;
+  padding: 10px 4px 0;
+  border-top: 1px solid var(--border-soft);
 }
 
 .icon-button {
@@ -6908,6 +7312,108 @@ body.is-resizing .workspace {
   -webkit-app-region: no-drag;
 }
 
+/* 消息导航：右上角入口悬停展开消息列表。浮层绝对定位、不参与布局，
+   展开时对话位置不动，读者不会跟丢当前这一句。 */
+.message-nav {
+  position: relative;
+  display: flex;
+}
+
+.message-nav-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.message-nav-glyph {
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text-faint);
+}
+
+.message-nav-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 40;
+  /* 宽度跟着触发按钮右对齐；窗口很窄时按视口占比收，不越过对话区。 */
+  width: min(340px, 46vw);
+  max-height: min(60vh, 520px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 28%);
+  animation: message-nav-in 0.14s ease-out;
+}
+
+@keyframes message-nav-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.message-nav-list {
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+
+.message-nav-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-body);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.message-nav-item:hover,
+.message-nav-item:focus-visible {
+  background: var(--bg-hover);
+}
+
+.message-nav-index {
+  flex: 0 0 auto;
+  min-width: 18px;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.message-nav-role {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.message-nav-item.is-user .message-nav-role {
+  color: var(--accent);
+}
+
+.message-nav-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 本会话授权：头部入口带计数；弹层里逐条列出，并允许撤回。 */
 .session-grants-trigger {
   display: inline-flex;
@@ -7062,7 +7568,7 @@ body.is-resizing .workspace {
 }
 
 /* 检索跳转后短暂高亮目标轮次，用户能确认“跳到了这里”。 */
-.message.turn-focus {
+.message.turn-focus .message-body {
   animation: turn-focus 1.6s ease-out;
 }
 
@@ -7194,7 +7700,7 @@ body.is-resizing .workspace {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--ok, #3fb950);
+  background: var(--ok);
   flex-shrink: 0;
 }
 
@@ -7209,7 +7715,7 @@ body.is-resizing .workspace {
 
 .page-panel-title {
   font-size: 12px;
-  color: var(--fg, #e6edf3);
+  color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -7218,7 +7724,7 @@ body.is-resizing .workspace {
 .page-panel-url {
   padding: 0 10px 6px;
   font-size: 11px;
-  color: var(--muted, #8b949e);
+  color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -7905,4 +8411,510 @@ body.is-resizing .workspace {
   display: flex;
   justify-content: flex-end;
   margin-top: 12px;
+}
+
+/* 选元素：面板头部的小按钮 + 点选结果卡片。 */
+.page-panel-pick {
+  margin-left: auto;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.page-panel-pick:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+  border-color: var(--text);
+}
+
+.page-panel-pick.active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.page-panel-pick:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.page-panel-error {
+  margin: 0;
+  padding: 4px 10px 0;
+  font-size: 11px;
+  color: var(--danger-text);
+}
+
+
+
+
+
+
+
+
+
+
+/* 源码位置：可点击跳到预览。 */
+
+
+
+/* 输入框里的「已选元素」chip：必须可见，否则用户以为选中没生效。 */
+.picked-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--bg-accent-soft);
+  font-size: 11px;
+  color: var(--text);
+}
+
+.picked-chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.picked-chip-label {
+  flex-shrink: 0;
+}
+
+.picked-chip-selector {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.picked-chip-source {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--accent);
+}
+
+.picked-chip-remove {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+/* 页面工具栏：后退 / 前进 / 刷新 / 地址 / 新建 / 关闭。
+   图标是内联 SVG，按钮用 flex 居中 —— 之前用 `⟳` 字形，基线在不同字体下
+   不一致，放进固定尺寸按钮里会被裁掉一角。 */
+.page-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 10px 6px;
+}
+
+.page-toolbar-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.page-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  line-height: 0;
+  cursor: pointer;
+}
+
+.page-tool:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--hover, rgba(255, 255, 255, 0.06));
+}
+
+.page-tool:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.page-toolbar-input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  font-family: var(--mono, ui-monospace, monospace);
+}
+
+.page-toolbar-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* 页面标签条：多标签时才出现（单标签显示它只是噪音）。 */
+.page-panel-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 0 10px 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.page-panel-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.page-panel-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  max-width: 160px;
+  padding: 2px 4px 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+.page-panel-tab.active {
+  border-color: var(--accent);
+  background: var(--bg-accent-soft);
+}
+
+.page-panel-tab-label {
+  min-width: 0;
+  max-width: 120px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+/* 标签内文字按钮只换色：底色交给 .page-panel-tab，悬停再铺一层会在标签里
+   多出一块和标签底色不一致的灰。 */
+.page-panel-tab-label:hover {
+  background: transparent;
+  color: var(--text);
+}
+
+.page-panel-tab.active .page-panel-tab-label {
+  color: var(--text);
+}
+
+.page-panel-tab-close {
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.page-panel-tab-close:hover {
+  background: transparent;
+  color: var(--text);
+}
+
+/* 专家提案用 tab 而不是网格：一份提案本身就是长文，四列并排既读不了也压窄正文。 */
+.analysis-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.analysis-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  max-width: 220px;
+}
+
+.analysis-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.analysis-tab.is-active {
+  background: var(--bg-card);
+  border-color: var(--border-card);
+  border-bottom-color: var(--accent);
+  color: var(--text);
+}
+
+.analysis-tab-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.analysis-tab-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-dim);
+}
+
+.analysis-tab-dot.is-running {
+  background: var(--state-running);
+}
+
+.analysis-tab-dot.is-done {
+  background: var(--state-completed);
+}
+
+.analysis-tab-dot.is-failed {
+  background: var(--dot-failed);
+}
+
+.analysis-tab-panel {
+  padding-top: 10px;
+}
+
+.analysis-proposal.is-wide {
+  width: 100%;
+  max-width: none;
+}
+
+/* 父会话的「收起子会话」按钮。尺寸与 .session-fork 一致，好让父子标题左缘对齐：
+   父行是三角、子行是分支图标，同一列，读起来是一棵树而不是两列缩进。 */
+.session-caret {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.session-caret:hover {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.project-item.active .session-caret {
+  color: var(--text-nav);
+}
+
+/* 执行子会话的输入锁定说明：贴着输入区，说明「为什么发不出去」。 */
+.composer-lock-hint {
+  margin: 0 0 6px;
+  padding: 7px 10px;
+  border: 1px solid var(--border-warn-soft);
+  border-radius: 7px;
+  background: var(--bg-warn-soft);
+  color: var(--warn-soft-text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+/* 批量点选草稿：一行一个元素 + 它自己的需求。 */
+.picked-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.picked-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.picked-row-body {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.picked-note-input {
+  flex: 1;
+  min-width: 80px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+}
+
+.picked-note-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.picked-row-index {
+  flex-shrink: 0;
+  width: 14px;
+  text-align: center;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.picked-row-note {
+  flex: 1;
+  min-width: 80px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+}
+
+.picked-row-note:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.picked-row .picked-chip {
+  max-width: 45%;
+}
+
+/* 用户消息里的点选元素：一条一张小卡片，和发送框里的草稿同语言。 */
+.message-picked {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  border-radius: 8px;
+  background: var(--bg-accent-soft);
+  font-size: 11px;
+}
+
+.message-picked-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.message-picked-label {
+  color: var(--text);
+  flex-shrink: 0;
+}
+
+.message-picked-selector {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.message-picked-source {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--accent);
+}
+
+/* 用户消息里的需求文本。 */
+.message-picked-note {
+  flex-shrink: 0;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+  color: var(--text);
+}
+
+/* 提案正文：模型输出里常有换行，默认的 white-space 会把它们折掉，长段就糊成一块。
+   这里保留换行、放宽行距，并把清单渲染成真正的项目符号。 */
+.analysis-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.68;
+}
+
+.analysis-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  line-height: 1.6;
+}
+
+.analysis-list li {
+  overflow-wrap: anywhere;
+}
+
+/* 提案卡里 dt/dd 都是长文，给一点垂直间距，别让相邻两条贴在一起。 */
+.analysis-proposal .analysis-kv {
+  gap: 6px 12px;
+}
+
+.analysis-proposal .analysis-kv dt {
+  padding-top: 1px;
+}
+
+/* 收起状态下标题行末尾的子会话数量。位置与状态标签一致，不额外占一行。 */
+.session-child-count {
+  flex: none;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--bg-chip);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.project-item.active .session-child-count {
+  color: var(--text-nav);
 }

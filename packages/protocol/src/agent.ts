@@ -1,4 +1,5 @@
 import type { MemoryItem } from './memory'
+import type { SelectedElementRequest } from './page'
 import type { ReferencePathInfo } from './reference'
 import type { SkillMeta } from './skill'
 import type { SessionTaskItem, TodoItem } from './session'
@@ -10,6 +11,19 @@ export interface AgentGrant {
   mode: 'read' | 'write'
   /** Attachment roots stay separate from project roots in the runtime sandbox. */
   source?: AgentGrantSource
+}
+
+/**
+ * 一轮运行的工具策略。
+ *
+ * 只做收窄：从该 run 的默认集合里减掉，不能凭空加出默认集合以外的工具。
+ * 与 `WorkspaceGrant` 叠加生效——白名单放了行，授权仍然会拒。
+ */
+export interface AgentToolPolicy {
+  /** 只保留这些工具；缺省表示不按名字过滤。 */
+  allow?: string[]
+  /** 去掉这些工具；与 `allow` 同时存在时先 allow 后 deny。 */
+  deny?: string[]
 }
 
 export interface ChangedFile {
@@ -65,6 +79,13 @@ export interface AgentContext {
   projectFiles?: ContextFile[]
   /** 本会话显式引用的外部路径；仅声明路径，不内联内容。 */
   referencePaths?: ReferencePathInfo[]
+  /**
+   * 用户在本轮点选的页面元素（可多条，各带一条需求）。
+   *
+   * 只对这一轮成立：它是「我说的就是这个元素」的强信号，用来替代
+   * 「那个红色的价格」这类没法唯一定位的描述。
+   */
+  selectedElements?: SelectedElementRequest[]
 }
 
 export const AGENT_IPC = {
@@ -89,6 +110,11 @@ export const AGENT_IPC = {
   GRANTS: 'agent:grants',
   /** 撤回一条会话授权：只影响后续询问，已执行的命令不会回滚。 */
   REVOKE_GRANT: 'agent:revoke-grant',
+  /**
+   * 开启/关闭完全自动模式：本轮会话里的审批、方案门禁与 Agent 提问全部自动通过。
+   * 只存内存，随会话删除或应用退出消失；撤销走 REVOKE_GRANT（auto-all）。
+   */
+  SET_AUTO_MODE: 'agent:set-auto-mode',
 } as const
 
 /**
@@ -139,6 +165,28 @@ export interface DelegationOutcome {
    */
   diagnostic?: string
   durationMs: number
+}
+
+/**
+ * 子会话的写入档位。
+ *
+ * 刻意不由模型选择：`delegate_agent` 的工具参数里没有这个字段，档位只能由宿主
+ * 在派发时决定。只读档位同时禁用写类工具，否则「分析阶段不改代码」只是提示词
+ * 里的承诺——`bash` 不检查 grant 的 mode，能直接删文件。
+ */
+export type ChildWriteScope = 'readonly' | 'project-write'
+
+/**
+ * 一批子会话的执行策略。
+ *
+ * `writeScope` 必填：没有默认值，新增调用点必须显式表态，避免静默拿到写权限。
+ */
+export interface ChildRunPolicy {
+  writeScope: ChildWriteScope
+  /** 角色指令，追加进子会话的系统提示；专家数字员工等角色化会话用它。 */
+  rolePrompt?: string
+  /** 工具策略；只读档位会自动排除写类工具，这里列出的也会叠加收窄。 */
+  toolPolicy?: AgentToolPolicy
 }
 
 /** Diagnostic detail is a hint for the parent, never a transcript. */

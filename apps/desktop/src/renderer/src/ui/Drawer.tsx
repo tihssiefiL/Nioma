@@ -1,7 +1,7 @@
 import { useId, useRef } from 'react'
 import type { ReactNode } from 'react'
 import { Portal } from './Portal'
-import { useDismissLayer, useFocusTrap, usePresence, useScrollLock } from './hooks'
+import { useBlockingOverlay, useDismissLayer, useFocusTrap, usePresence, useScrollLock } from './hooks'
 import { CloseIcon } from './icons'
 
 export interface DrawerProps {
@@ -44,6 +44,8 @@ export function Drawer({
   'aria-label': ariaLabel,
 }: DrawerProps): React.JSX.Element | null {
   const { mounted, closing } = usePresence(open, EXIT_MS)
+  // 模态层会盖住整块界面：让原生页面视图先让位，否则它压在对话框上面。
+  useBlockingOverlay(open)
   const panelRef = useRef<HTMLDivElement>(null)
   const titleId = useId()
   const labelledBy = title !== undefined ? titleId : undefined

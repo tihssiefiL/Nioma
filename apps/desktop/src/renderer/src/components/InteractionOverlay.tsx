@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useAtomValue } from 'jotai'
+import { useBlockingOverlay } from '../ui/hooks'
 import type { ApprovalPayload, AskUserPayload, AskUserQuestion, PlanPayload } from '@nioma/protocol'
 import { pendingInteractionsAtom, removeInteraction } from '../atoms/interaction-atoms'
 import { sessionsAtom } from '../atoms/session-atoms'
@@ -628,6 +629,8 @@ function PlanDialog({
 export function InteractionOverlay(): React.JSX.Element | null {
   const pending = useAtomValue(pendingInteractionsAtom)
   const current = pending[0]
+  // 审批/提问弹窗是全屏模态：原生页面视图必须让位（它永远绘制在 DOM 之上）。
+  useBlockingOverlay(current !== undefined)
   if (!current) return null
 
   if (current.kind === 'plan') {

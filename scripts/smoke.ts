@@ -442,6 +442,32 @@ try {
   await page.getByRole('radio', { name: /深色/ }).click()
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark')
 
+  // 主题持久化回归：浅色要先落盘，并且“下次打开”不能回落到深色。重载渲染层
+  // 会重新走一遍 preload bootstrap + 渲染层挂载，正是用户重启时的那条路径：
+  // 主题状态一旦忽略落盘偏好，这里就会变回 dark，只有打开设置页才被纠正。
+  await page.getByRole('radio', { name: /浅色/ }).click()
+  await page.waitForFunction(() => document.documentElement.dataset.theme === 'light')
+  const persistedTheme = (JSON.parse(readFileSync(join(home, 'ui.json'), 'utf8')) as { theme?: string })
+    .theme
+  if (persistedTheme !== 'light') throw new Error(`theme was not persisted: ${String(persistedTheme)}`)
+  await page.reload()
+  await page.waitForLoadState('domcontentloaded')
+  await page.waitForFunction(() => document.documentElement.dataset.theme === 'light', undefined, {
+    timeout: 10_000,
+  })
+  // 重载会把模式（只存内存）恢复成默认的 agent，而后续用例依赖 Chat 分区。
+  await page.getByRole('button', { name: 'Chat', exact: true }).click()
+  await page.getByText('Chat 会话').waitFor({ timeout: 10_000 })
+  // 回设置页把主题恢复成深色，后面的渠道/记忆/技能步骤继续在这页跑。
+  await page.getByRole('button', { name: '设置' }).click()
+  await page.getByRole('heading', { name: '设置', exact: true }).waitFor()
+  await page.getByRole('radiogroup', { name: '主题' }).waitFor()
+  if (!(await page.getByRole('radio', { name: /浅色/ }).isChecked())) {
+    throw new Error('settings page does not show the persisted light theme')
+  }
+  await page.getByRole('radio', { name: /深色/ }).click()
+  await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark')
+
   // The channel section shows the channel created during onboarding.
   await page.getByRole('button', { name: '模型渠道', exact: true }).click()
   await page.getByRole('heading', { name: '模型渠道' }).waitFor()

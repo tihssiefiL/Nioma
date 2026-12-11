@@ -7,6 +7,7 @@ import { dropComposerDraftAtom, draftsAtom } from '../atoms/ui-atoms'
 import {
   activeSessionIdAtom,
   createSessionAtom,
+  expandedSessionParentsAtom,
   modeAtom,
   sessionHintAtom,
   sessionsAtom,
@@ -14,11 +15,21 @@ import {
 import { subscribeAgentEvents } from '../lib/agent-events'
 import { newDraftKey } from '../lib/composer-drafts'
 import { formatRelativeTime, isArchivedSession } from '../lib/relative-time'
-import { groupSessions } from '../lib/session-order'
+import { countChildrenByParent, groupSessions, visibleSessionRows } from '../lib/session-order'
 import { SESSION_STATUS_LABELS } from '../lib/session-status'
 import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import { Tooltip, confirm, notify } from '../ui'
-import { ArchiveIcon, BranchIcon, ChildSessionIcon, StarIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
+import {
+  ArchiveIcon,
+  BranchIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  ChildSessionIcon,
+  StarIcon,
+  TrashIcon,
+  UnarchiveIcon,
+} from '../ui/icons'
+import { AnalysisStartModal } from './AnalysisStartModal'
 
 export function SessionList(): React.JSX.Element {
   const [sessions, setSessions] = useAtom(sessionsAtom)
@@ -31,6 +42,10 @@ export function SessionList(): React.JSX.Element {
   const activeProjectId = useAtomValue(activeProjectIdAtom)
   const projects = useAtomValue(projectsAtom)
   const [archiveOpen, setArchiveOpen] = useState(false)
+  const [analysisOpen, setAnalysisOpen] = useState(false)
+  // 子会话默认收起，这里记的是用户主动展开过的父会话（持久化到 localStorage）。
+  const [expandedParents, setExpandedParents] = useAtom(expandedSessionParentsAtom)
+  const expandedParentSet = new Set(expandedParents)
   // 启动时如果「新对话」里还留有没发出去的草稿，就停在这个空状态：那份输入
   // 必须出现在用户能看见的输入框里，而不是被自动选中的最新会话盖住。只在挂载
   // 时算一次；之后用户点什么会话就听用户的。草稿在模块初始化时就由主进程的
@@ -181,6 +196,21 @@ export function SessionList(): React.JSX.Element {
     return classes.join(' ')
   }
 
+  /** 父会话 → 子会话数量（只在同一组内统计，跨组不嵌套）。 */
+  const childCounts = countChildrenByParent([...recent, ...archivedList])
+
+  function toggleChildren(parentId: string): void {
+    setExpandedParents((current) =>
+      current.includes(parentId)
+        ? current.filter((id) => id !== parentId)
+        : [...current, parentId],
+    )
+  }
+
+  function visibleRows(list: SessionInfo[]): SessionInfo[] {
+    return visibleSessionRows(list, expandedParentSet, activeId)
+  }
+
   /** 一行里除 `<li>` 外的内容。 */
   function renderRowContent(session: SessionInfo): React.JSX.Element {
     const status = indicators.get(session.id)
@@ -196,10 +226,29 @@ export function SessionList(): React.JSX.Element {
     // row exactly as it was — relative time only.
     const showBar = statusStyle === 'bar' && status !== undefined
     const showTag = statusStyle === 'tag' && status !== undefined
+    const childCount = childCounts.get(session.id) ?? 0
+    const collapsed = !expandedParentSet.has(session.id)
 
     return (
       <>
         {showBar ? <span className={`session-accent is-${status}`} aria-hidden="true" /> : null}
+        {childCount > 0 ? (
+          <Tooltip label={collapsed ? `展开 ${childCount} 个子会话` : `收起 ${childCount} 个子会话`}>
+            <button
+              type="button"
+              className="session-caret"
+              aria-expanded={!collapsed}
+              aria-label={
+                collapsed
+                  ? `展开子会话：${session.title}（${childCount} 个）`
+                  : `收起子会话：${session.title}（${childCount} 个）`
+              }
+              onClick={() => toggleChildren(session.id)}
+            >
+              {collapsed ? <ChevronRightIcon /> : <ChevronDownIcon />}
+            </button>
+          </Tooltip>
+        ) : null}
         {parent ? (
           <Tooltip
             label={
@@ -230,6 +279,12 @@ export function SessionList(): React.JSX.Element {
         >
           <span className="session-head">
             <span className="session-title">{session.title}</span>
+            {collapsed && childCount > 0 ? (
+              // 收起时把数量摆在这里：子会话被藏起来了，得让用户知道它们存在。
+              <span className="session-child-count" title={`${childCount} 个子会话已收起`}>
+                {childCount}
+              </span>
+            ) : null}
             {showTag ? (
               <span className={`session-tag is-${status}`}>{SESSION_STATUS_LABELS[status]}</span>
             ) : null}
@@ -286,10 +341,26 @@ export function SessionList(): React.JSX.Element {
     <section className="projects">
       <header className="projects-header">
         <span>{mode === 'agent' ? 'Agent 会话' : 'Chat 会话'}</span>
-        <button type="button" className="ghost" onClick={() => void create()} title="新建会话 (⌘N)">
-          +
-        </button>
+        <div className="projects-header-actions">
+          {mode === 'agent' ? (
+            <Tooltip label="需求分析：多位专家评估后汇总成实施计划">
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setAnalysisOpen(true)}
+                aria-label="新建需求分析"
+                title="新建需求分析"
+              >
+                <ChildSessionIcon />
+              </button>
+            </Tooltip>
+          ) : null}
+          <button type="button" className="ghost" onClick={() => void create()} title="新建会话 (⌘N)">
+            +
+          </button>
+        </div>
       </header>
+      <AnalysisStartModal open={analysisOpen} onClose={() => setAnalysisOpen(false)} />
 
       {hint ? <p className="muted projects-empty">{hint}</p> : null}
 
@@ -305,7 +376,7 @@ export function SessionList(): React.JSX.Element {
             </p>
           ) : (
             <ul className="project-list">
-              {recent.map((session) => (
+              {visibleRows(recent).map((session) => (
                 <li key={session.id} className={rowClassName(session)}>
                   {renderRowContent(session)}
                 </li>
@@ -328,7 +399,7 @@ export function SessionList(): React.JSX.Element {
               </button>
               {archiveOpen ? (
                 <ul className="project-list">
-                  {archivedList.map((session) => (
+                  {visibleRows(archivedList).map((session) => (
                     <li key={session.id} className={rowClassName(session)}>
                       {renderRowContent(session)}
                     </li>

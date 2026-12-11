@@ -12,6 +12,7 @@ import {
   type AgentChannel,
   type AgentContext,
   type AgentGrant,
+  type AgentToolPolicy,
   type ApprovalAnswer,
   type AskUserAnswer,
   type DelegationOutcome,
@@ -31,6 +32,7 @@ import {
   type WebSearchResult,
 } from '@nioma/protocol'
 import { CHANNEL_VENDORS, isProviderType } from '@nioma/protocol'
+import { buildRunOptions } from './run-options'
 import {
   buildChannelRunModel,
   buildProviderRegistration,
@@ -102,6 +104,10 @@ export interface AgentRunOptions {
   mode?: SessionMode
   /** 会话要求先交方案：write/edit 在 propose_plan 获批前不可用。 */
   planApproval?: boolean
+  /** 本轮额外角色指令，追加进系统提示；缺省不注入。 */
+  rolePrompt?: string
+  /** 本轮工具策略；只做收窄，不扩权。 */
+  toolPolicy?: AgentToolPolicy
   /** MCP servers this run may use; absent means none. */
   mcp?: McpRunPlan
   /** Branch position this turn continues from (see `startRun.piStartLeafId`). */
@@ -352,6 +358,27 @@ type SessionBoundHostMethod =
   | 'pageWait'
   | 'pageEvaluate'
   | 'pageClose'
+  | 'pageTabs'
+
+/**
+ * 按本轮工具策略收窄工具集合。
+ *
+ * 只减不加：策略是「从默认集合里去掉」，不是「另开一份白名单」。反过来做的话，
+ * 一次错误的策略就能给会话发一个它本来不该有的工具，而调用方无从得知
+ * 默认集合里本来就有什么。
+ *
+ * 与 Pi 的 tools 白名单是两个不同的层：这里筛的是**注册到 Pi 的**自定义工具，
+ * 白名单是 Pi 侧能不能调用，两者叠加生效。
+ */
+function selectTools(
+  tools: ToolDefinition[],
+  policy: AgentToolPolicy | undefined,
+): ToolDefinition[] {
+  if (!policy) return tools
+  const allow = policy.allow ? new Set(policy.allow) : null
+  const deny = new Set(policy.deny ?? [])
+  return tools.filter((tool) => (allow === null || allow.has(tool.name)) && !deny.has(tool.name))
+}
 
 /**
  * Session-bound host call: memory and todo tools never see a session id, so it
@@ -388,6 +415,10 @@ function buildPageCaller(sessionId: string, grants: WorkspaceGrant[]): PageCalle
     waitFor: (condition, timeoutMs) => callSessionHost(sessionId, 'pageWait', { condition, timeoutMs }),
     evaluate: (script) => callSessionHost(sessionId, 'pageEvaluate', { script }),
     close: () => callSessionHost(sessionId, 'pageClose', {}),
+    // 标签管理：多标签后 Agent 需要能列出来、切回去。
+    tabs: () => callSessionHost(sessionId, 'pageTabs', { action: 'list' }),
+    selectTab: (pageId) => callSessionHost(sessionId, 'pageTabs', { action: 'select', pageId }),
+    closeTab: (pageId) => callSessionHost(sessionId, 'pageTabs', { action: 'close', pageId }),
   }
 }
 
@@ -536,6 +567,10 @@ async function runAgent(
     const deliverables: TurnDeliverable[] = []
     // 只有宿主要求方案时才拦：用户选了“本会话不用再问”后，宿主以
     // planApproval=false 起跑，这里就不加包装，避免永远拦住写入。
+    // 正在执行的 bash 命令 id：命令结束后清空，避免迟到的输出被归到上一条。
+    let bashCommandId: string | undefined
+    // 持久 shell 同理；它整轮共享一个 shell 实例，命令 id 每轮重建。
+    let shellCommandId: string | undefined
     const rawTools = [
       createGrantedReadTool(readGrants, pi),
       createGrantedGrepTool(readGrants, pi),
@@ -547,13 +582,51 @@ async function runAgent(
         runId,
         registry,
         audit: appendAudit,
-        // 面板镜像：命令头 + 输出。前台 bash 与后台作业共用同一个 bash 工具，
-        // 所以两条路径都会出现在同一个 Shell 面板里，不需要各接一次。
+        // 执行记录镜像：命令开始 / 输出 / 结束。前台 bash 与后台作业共用同一个
+        // bash 工具，所以两条路径都会出现在同一份执行记录里，不需要各接一次。
         onCommandStart: (command) => {
-          emit({ kind: 'event', type: 'shell.output', runId, sessionId, chunk: `$ ${command}\n` })
+          bashCommandId = `cmd-${randomUUID().slice(0, 12)}`
+          emit({
+            kind: 'event',
+            type: 'shell.command.start',
+            runId,
+            sessionId,
+            commandId: bashCommandId,
+            command,
+            source: 'bash',
+            startedAt: Date.now(),
+          })
         },
         onCommandOutput: (chunk) => {
-          emit({ kind: 'event', type: 'shell.output', runId, sessionId, chunk })
+          emit({
+            kind: 'event',
+            type: 'shell.output',
+            runId,
+            sessionId,
+            chunk,
+            ...(bashCommandId ? { commandId: bashCommandId } : {}),
+          })
+        },
+        onCommandEnd: (info) => {
+          const commandId = bashCommandId
+          bashCommandId = undefined
+          if (!commandId) return
+          emit({
+            kind: 'event',
+            type: 'shell.command.end',
+            runId,
+            sessionId,
+            commandId,
+            exitCode: info.exitCode,
+            status: info.failed
+              ? 'failed'
+              : info.cancelled
+                ? 'cancelled'
+                : info.exitCode === 0
+                  ? 'ok'
+                  : 'failed',
+            endedAt: Date.now(),
+          })
         },
         approve: async ({ command, cwd, assessment, preview, writeScope }) => {
           // A write-scope request is a write grant, not a command-risk verdict,
@@ -750,10 +823,55 @@ async function runAgent(
     rawTools.push(
       ...createShellTools(pi, typebox, {
         root: () => options.grants[0]?.root ?? '.',
+        // 命令边界由工具自己报：shell 实例跨轮复用，不能把监听器存在实例上。
+        onCommandStart: (command) => {
+          shellCommandId = `cmd-${randomUUID().slice(0, 12)}`
+          emit({
+            kind: 'event',
+            type: 'shell.command.start',
+            runId,
+            sessionId,
+            commandId: shellCommandId,
+            command,
+            source: 'shell',
+            startedAt: Date.now(),
+          })
+        },
+        onCommandEnd: (info) => {
+          const commandId = shellCommandId
+          shellCommandId = undefined
+          if (!commandId) return
+          emit({
+            kind: 'event',
+            type: 'shell.command.end',
+            runId,
+            sessionId,
+            commandId,
+            exitCode: info.exitCode,
+            status: info.failed
+              ? 'failed'
+              : info.timedOut
+                ? 'timeout'
+                : info.cancelled
+                  ? 'cancelled'
+                  : info.exitCode === 0
+                    ? 'ok'
+                    : 'failed',
+            endedAt: Date.now(),
+            ...(info.cwd ? { cwd: info.cwd } : {}),
+          })
+        },
         shell: () => {
           // 每轮绑定一次：shell 实例跨轮复用，但展示事件要带当轮的 runId。
           const listener = (chunk: string): void => {
-            emit({ kind: 'event', type: 'shell.output', runId, sessionId, chunk })
+            emit({
+              kind: 'event',
+              type: 'shell.output',
+              runId,
+              sessionId,
+              chunk,
+              ...(shellCommandId ? { commandId: shellCommandId } : {}),
+            })
           }
           const existing = shells.get(sessionId)
           if (existing) {
@@ -802,12 +920,20 @@ async function runAgent(
     }
     piLeafIdBefore = sessionManager.getLeafId() ?? undefined
     // Chat mode registers nothing at all, so a stale choice can never leak a
-    // tool into a conversation that promises to have none.
+    // tool into a conversation that promises to have none. The tool policy
+    // narrows what an agent run may reach; it never widens it.
+    const effectiveTools =
+      options.mode === 'chat' ? [] : selectTools(rawTools, options.toolPolicy)
     const mcp = buildMcpRuntimePlan(options.mode === 'chat' ? undefined : options.mcp)
     const { resourceLoader, settingsManager } = await createContextLoader(
       pi,
       cwd,
-      buildSystemPreamble(options.context, options.mode, options.planApproval === true),
+      buildSystemPreamble(
+        options.context,
+        options.mode,
+        options.planApproval === true,
+        options.rolePrompt,
+      ),
       mcp,
     )
 
@@ -828,10 +954,10 @@ async function runAgent(
           ? []
           : buildToolAllowlist(
               (() => {
-                const names = rawTools.map((tool) => tool.name)
-                // 注册列表少一个工具，模型就静默失去它；启动时当场报错。
-                assertToolCoverage(names)
-                return names
+                // 覆盖校验看的是**注册**集合，不是过滤后的集合：白名单收窄
+                // 不应该把「某个工具没注册」这个错误掩盖成「本轮不需要」。
+                assertToolCoverage(rawTools.map((tool) => tool.name))
+                return effectiveTools.map((tool) => tool.name)
               })(),
               // `mcp__` entries make Pi filter MCP tools by this allowlist, so
               // only the chosen servers' tools are reachable (auto mode adds
@@ -841,7 +967,7 @@ async function runAgent(
       customTools:
         options.mode === 'chat'
           ? []
-          : applyToolPipeline(rawTools, {
+          : applyToolPipeline(effectiveTools, {
               spillRoot,
               planApproval: options.planApproval === true,
               approvedPlan: () => approvedPlanId,
@@ -969,6 +1095,14 @@ async function runAgent(
         }
         steps.set(step.id, step)
         emit({ kind: 'event', type: 'run.tool', runId, sessionId, step })
+
+        // 改动增量随步骤一起出：写/编辑工具刚落的文件带真实增删行数与 diff，
+        // 流式阶段的面板不必等到轮次结束才有内容。没有实际变化时为空数组，
+        // 于是非写类工具（bash/read/grep…）不会产生多余事件。
+        const delta = collector.takeDelta()
+        if (delta.length > 0) {
+          emit({ kind: 'event', type: 'run.change', runId, sessionId, changes: delta })
+        }
       }
     })
 
@@ -1386,15 +1520,7 @@ function handleRequest(request: RuntimeRequest): void {
         request.payload.sessionId,
         request.payload.input,
         request.payload.channel,
-        {
-          grants: request.payload.grants,
-          attachments: request.payload.attachments,
-          context: request.payload.context,
-          mode: request.payload.mode,
-          mcp: request.payload.mcp,
-          piStartLeafId: request.payload.piStartLeafId,
-          piStartBeforeIndex: request.payload.piStartBeforeIndex,
-        },
+        buildRunOptions(request.payload),
         startedAt,
       )
       break

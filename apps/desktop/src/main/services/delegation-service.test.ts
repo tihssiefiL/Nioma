@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { AgentGrant, AgentToolPolicy } from '@nioma/protocol'
 import type { AttachmentService } from './attachment-service'
 import type { ChannelService } from './channel-service'
 import { DelegationService, MAX_CHILDREN_PER_PARENT, sanitizeDiagnostic } from './delegation-service'
@@ -33,6 +34,11 @@ interface Harness {
 interface StartCall {
   sessionId: string
   input: string
+  /** Full payload, so policy assertions read what the runtime would actually get. */
+  grants?: AgentGrant[]
+  planApproval?: boolean
+  rolePrompt?: string
+  toolPolicy?: AgentToolPolicy
 }
 
 interface FakeRuntime extends DelegationRuntime {
@@ -52,7 +58,14 @@ function fakeRuntime(): FakeRuntime {
         runtime.failNext = undefined
         throw new Error(message)
       }
-      runtime.starts.push({ sessionId: input.sessionId, input: input.input })
+      runtime.starts.push({
+        sessionId: input.sessionId,
+        input: input.input,
+        grants: input.grants,
+        planApproval: input.planApproval,
+        rolePrompt: input.rolePrompt,
+        toolPolicy: input.toolPolicy,
+      })
       return { runId: `run-${input.sessionId}` }
     },
     cancelRun: async (runId) => {
@@ -301,6 +314,146 @@ describe('DelegationService', () => {
     expect(outcomes[0]?.status).toBe('failed')
     expect(outcomes[0]?.output).toBe('')
     expect(outcomes[0]?.diagnostic).toContain('RUN_LIMIT_REACHED')
+  })
+})
+
+describe('DelegationService child policy', () => {
+  it('keeps the model-driven delegate path able to write the project', async () => {
+    const h = harness()
+    const pending = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '把标题改短' }],
+    })
+    await settle()
+
+    const start = h.runtime.starts[0]
+    // 老路径不传 policy，但落到运行时必须是项目可写，行为与以前一致。
+    expect(start?.grants?.some((grant) => grant.mode === 'write' && grant.source === 'project')).toBe(true)
+    expect(start?.planApproval).toBe(true)
+
+    h.service.handleRunFinished({
+      runId: `run-${start?.sessionId}`,
+      sessionId: start?.sessionId ?? '',
+      status: 'done',
+      text: '改完了',
+    })
+    await pending
+  })
+
+  it('gives a read-only batch read grants and strips the tools that can still write', async () => {
+    const h = harness()
+    const pending = h.service.delegateWith({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '评估这个需求的工作量' }],
+      policy: { writeScope: 'readonly' },
+    })
+    await settle()
+
+    const start = h.runtime.starts[0]
+    const projectGrant = start?.grants?.find((grant) => grant.source === 'project')
+    expect(projectGrant?.mode).toBe('read')
+    // 只读子会话没有写入可拦，不该再弹方案审批。
+    expect(start?.planApproval).toBe(false)
+    // grant 只读还不够：bash 不检查 grant 的 mode，必须同时拿掉写类工具。
+    expect(start?.toolPolicy?.deny).toEqual(
+      expect.arrayContaining(['write', 'edit', 'bash', 'shell_run']),
+    )
+
+    h.service.handleRunFinished({
+      runId: `run-${start?.sessionId}`,
+      sessionId: start?.sessionId ?? '',
+      status: 'done',
+      text: '约两天',
+    })
+    await pending
+  })
+
+  it('cannot be talked out of the read-only deny list by the caller', async () => {
+    const h = harness()
+    const pending = h.service.delegateWith({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '评估' }],
+      // 调用方只能追加禁用项，不能把自己需要的写类工具从默认禁列表里划掉。
+      policy: { writeScope: 'readonly', toolPolicy: { allow: ['read', 'bash'] } },
+    })
+    await settle()
+
+    const start = h.runtime.starts[0]
+    expect(start?.toolPolicy?.allow).toEqual(['read', 'bash'])
+    expect(start?.toolPolicy?.deny).toContain('bash')
+
+    h.service.handleRunFinished({
+      runId: `run-${start?.sessionId}`,
+      sessionId: start?.sessionId ?? '',
+      status: 'done',
+      text: '完成',
+    })
+    await pending
+  })
+
+  it('records the write scope on the child session so later turns keep it', async () => {
+    const h = harness()
+    const readonly = h.service.delegateWith({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '评估' }],
+      policy: { writeScope: 'readonly' },
+    })
+    await settle()
+    const readonlyChild = h.store.getSession(h.runtime.starts[0]?.sessionId ?? '')
+    // 档位要跟着会话走：用户之后在子会话里发言时，授权按它算，不能回头提权。
+    expect(readonlyChild?.childWriteScope).toBe('readonly')
+    h.service.handleRunFinished({
+      runId: `run-${readonlyChild?.id}`,
+      sessionId: readonlyChild?.id ?? '',
+      status: 'done',
+      text: '好的',
+    })
+    await readonly
+
+    const writing = h.service.delegateWith({
+      sessionId: h.parentId,
+      runId: 'parent-run-2',
+      items: [{ task: '改代码' }],
+      policy: { writeScope: 'project-write' },
+    })
+    await settle()
+    const writingChild = h.store.getSession(h.runtime.starts[1]?.sessionId ?? '')
+    expect(writingChild?.childWriteScope).toBe('project-write')
+    h.service.handleRunFinished({
+      runId: `run-${writingChild?.id}`,
+      sessionId: writingChild?.id ?? '',
+      status: 'done',
+      text: '改完了',
+    })
+    await writing
+  })
+
+  it('passes the role prompt to the child run instead of the task text', async () => {
+    const h = harness()
+    const pending = h.service.delegateWith({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '看看前端改动面' }],
+      policy: { writeScope: 'readonly', rolePrompt: '你是 Vue 3 前端专家。' },
+    })
+    await settle()
+
+    const start = h.runtime.starts[0]
+    expect(start?.rolePrompt).toBe('你是 Vue 3 前端专家。')
+    // 角色走系统提示，不跟任务混成一条用户消息。
+    expect(start?.input).not.toContain('你是 Vue 3 前端专家。')
+
+    h.service.handleRunFinished({
+      runId: `run-${start?.sessionId}`,
+      sessionId: start?.sessionId ?? '',
+      status: 'done',
+      text: '三个文件',
+    })
+    await pending
   })
 })
 

@@ -67,6 +67,33 @@ describe('ChangeCollector', () => {
     ])
   })
 
+  it('reports only the files changed since the last delta', () => {
+    const collector = new ChangeCollector()
+    collector.track('/p/a.txt', null, 'one\n')
+    // 写回同一份文本不算改动：既不进增量，也不进总账。
+    collector.track('/p/same.txt', 'same\n', 'same\n')
+
+    expect(collector.takeDelta()).toEqual([
+      {
+        path: '/p/a.txt',
+        added: 1,
+        removed: 0,
+        diff: expect.stringContaining('+one'),
+        isNew: true,
+        backupPath: null,
+      },
+    ])
+    // 取走后不重复报；文件再次被写才重新出现，且带真实净变化。
+    expect(collector.takeDelta()).toEqual([])
+    collector.track('/p/a.txt', 'one\n', 'one\ntwo\n')
+    const [again] = collector.takeDelta()
+    // 增量同样从本次轮次的原始内容算：null → “one\ntwo\n” 是 2 行新增。
+    expect(again).toMatchObject({ path: '/p/a.txt', added: 2, removed: 0, isNew: true })
+    expect(again?.diff).toContain('+two')
+    // 增量不影响总账：最终记录仍从原始内容算。
+    expect(collector.finalize()).toHaveLength(1)
+  })
+
   it('caps unusually large diffs without losing the line counts', () => {
     const collector = new ChangeCollector()
     collector.track('/p/large.txt', null, 'x\n'.repeat(200_000))

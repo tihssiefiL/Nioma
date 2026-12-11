@@ -1,0 +1,282 @@
+import { describe, expect, it } from 'vitest'
+import type { AnalysisState, ExpertProfile } from '@nioma/protocol'
+import {
+  buildPlanTask,
+  buildProposalTask,
+  extractJsonObject,
+  parsePlan,
+  parseProposal,
+  planSummary,
+  renderPlanMarkdown,
+} from './analysis-text'
+
+const expert: ExpertProfile = {
+  id: 'e-1',
+  name: '前端专家',
+  description: '评估前端改动面',
+  systemPrompt: '你是前端专家',
+  capabilities: ['vue3'],
+  limitations: ['不做后端'],
+  allowedTools: ['read'],
+  writeScope: 'readonly',
+  enabled: true,
+  createdAt: 1,
+  updatedAt: 1,
+}
+
+describe('extractJsonObject', () => {
+  it('reads a fenced json block surrounded by prose', () => {
+    const raw = '我的判断如下。\n\n```json\n{"goal":"做一件事"}\n```\n\n以上。'
+    expect(extractJsonObject(raw)).toEqual({ goal: '做一件事' })
+  })
+
+  it('falls back to the outermost braces when there is no fence', () => {
+    expect(extractJsonObject('前言 {"a":1} 后记')).toEqual({ a: 1 })
+  })
+
+  it('throws on output that holds no JSON at all', () => {
+    expect(() => extractJsonObject('只有一段中文结论')).toThrow('没有找到可解析的 JSON')
+    expect(() => extractJsonObject('   ')).toThrow('输出为空')
+  })
+})
+
+describe('parseProposal', () => {
+  it('keeps the fields the model returned and drops the unknown ones', () => {
+    const raw = [
+      '可以承担前端部分。',
+      '```json',
+      JSON.stringify({
+        understanding: '加一个筛选面板',
+        fitness: 'suitable',
+        scope: '组件与状态',
+        expectedOutput: '两个组件',
+        assumptions: ['接口先不动'],
+        risks: ['状态可能与现有筛选冲突'],
+        dependencies: ['后端接口'],
+        verification: ['单测 + 手动点一遍'],
+        somethingElse: 'ignored',
+      }),
+      '```',
+    ].join('\n')
+
+    const proposal = parseProposal(raw, expert)
+    expect(proposal).toMatchObject({
+      expertId: 'e-1',
+      expertName: '前端专家',
+      fitness: 'suitable',
+      understanding: '加一个筛选面板',
+      status: 'ok',
+    })
+    expect(proposal.risks).toHaveLength(1)
+    expect(proposal.raw).toBe(raw)
+  })
+
+  it('defaults an unknown fitness instead of failing the whole proposal', () => {
+    const raw = '```json\n{"understanding":"x","fitness":"maybe"}\n```'
+    expect(parseProposal(raw, expert).fitness).toBe('collaborative')
+  })
+
+  it('splits a single-line scope into items but keeps array items as they are', () => {
+    const fromArray = parseProposal(
+      '```json\n{"understanding":"x","scope":["路由","状态"]}\n```',
+      expert,
+    )
+    expect(fromArray.scope).toEqual(['路由', '状态'])
+
+    // 老输出把清单写成一个字符串：按换行拆，至少能在界面上分条显示。
+    const fromText = parseProposal(
+      '```json\n{"understanding":"x","scope":"路由\\n状态\\n样式"}\n```',
+      expert,
+    )
+    expect(fromText.scope).toEqual(['路由', '状态', '样式'])
+
+    // 单行字符串保持一条，不硬造结构。
+    const oneLine = parseProposal('```json\n{"understanding":"x","scope":"只做前端"}\n```', expert)
+    expect(oneLine.scope).toEqual(['只做前端'])
+  })
+
+  it('treats an empty object as a failure so the UI shows no blank card', () => {
+    expect(() => parseProposal('```json\n{}\n```', expert)).toThrow('提案没有任何字段')
+  })
+})
+
+describe('parsePlan', () => {
+  it('assigns task ids, the plan version and a pending status', () => {
+    const raw = JSON.stringify({
+      goal: '支持导出',
+      tasks: [
+        { title: '加导出按钮', objective: '按钮触发导出' },
+        { title: '写导出逻辑', objective: '生成 CSV', dependencies: ['t1'] },
+      ],
+    })
+
+    const plan = parsePlan(raw, 3, 1000)
+    expect(plan.tasks.map((task) => task.id)).toEqual(['t1', 't2'])
+    expect(plan.tasks[0]).toMatchObject({ planVersion: 3, status: 'pending', writeScope: 'readonly' })
+    expect(plan.tasks[1]?.dependencies).toEqual(['t1'])
+  })
+
+  it('drops dangling dependencies and self-references', () => {
+    const raw = JSON.stringify({
+      goal: 'x',
+      tasks: [
+        { title: 'A', dependencies: ['t9', 't1'] },
+        { title: 'B', dependencies: ['t1'] },
+      ],
+    })
+
+    const plan = parsePlan(raw, 1, 1)
+    // t9 不存在；t1 指向自己 —— both must go, or the scheduler waits forever.
+    expect(plan.tasks[0]?.dependencies).toEqual([])
+    expect(plan.tasks[1]?.dependencies).toEqual(['t1'])
+  })
+
+  it('requires a goal', () => {
+    expect(() => parsePlan(JSON.stringify({ tasks: [] }), 1, 1)).toThrow('计划缺少目标')
+  })
+
+  it('honours an explicit project write scope and skips empty tasks', () => {
+    const raw = JSON.stringify({
+      goal: 'x',
+      tasks: [{ title: '改代码', writeScope: 'project' }, { objective: '' }, 'garbage'],
+    })
+
+    const plan = parsePlan(raw, 1, 1)
+    expect(plan.tasks).toHaveLength(1)
+    expect(plan.tasks[0]?.writeScope).toBe('project')
+  })
+})
+
+describe('prompts', () => {
+  it('asks the expert for JSON and states the read-only constraint', () => {
+    const task = buildProposalTask('加一个筛选面板', expert)
+    expect(task.task).toContain('不要修改任何文件')
+    expect(task.task).toContain('```json')
+    expect(task.task).toContain('vue3')
+    expect(task.title).toBe('评估：前端专家')
+  })
+
+  it('carries the user note into a redraft', () => {
+    const task = buildPlanTask('需求', [], { version: 2, note: '任务太粗' })
+    expect(task.task).toContain('v2')
+    expect(task.task).toContain('任务太粗')
+  })
+
+  it('asks for short list items instead of one ①②③ paragraph', () => {
+    const task = buildProposalTask('需求', expert)
+    // 提示词里必须写清格式，否则模型会把一整套清单串成一段，界面读不出层次。
+    expect(task.task).toContain('一条一件事')
+    expect(task.task).toContain('不要用 ①②③')
+    expect(task.task).toContain('"scope"')
+  })
+
+  it('tells the coordinator not to claim tests passed', () => {
+    expect(buildPlanTask('需求', []).task).toContain('不要声称任何测试已经通过')
+  })
+})
+
+describe('planSummary', () => {
+  it('pairs the goal with the task count so an edit changes the string', () => {
+    const summary = planSummary({
+      goal: '支持导出',
+      scope: [],
+      outOfScope: [],
+      currentState: [],
+      approach: '',
+      alternatives: [],
+      assumptions: [],
+      risks: [],
+      roles: [],
+      tasks: [],
+      verification: [],
+      strategy: '',
+      budget: '',
+    })
+    expect(summary).toBe('支持导出（0 项任务）')
+  })
+})
+
+describe('renderPlanMarkdown', () => {
+  const state: AnalysisState = {
+    sessionId: 's-1',
+    stage: 'awaiting_approval',
+    requirement: '加一个筛选面板',
+    expertIds: ['e-1'],
+    proposals: [
+      {
+        expertId: 'e-1',
+        expertName: '前端专家',
+        understanding: '加面板',
+        fitness: 'suitable',
+        scope: ['组件'],
+        expectedOutput: '两个组件',
+        assumptions: [],
+        risks: ['与现有筛选冲突'],
+        dependencies: [],
+        verification: [],
+        raw: '',
+        status: 'ok',
+      },
+    ],
+    plan: {
+      version: 2,
+      createdAt: 1,
+      rounds: 1,
+      plan: {
+        goal: '支持筛选',
+        scope: ['新增面板'],
+        outOfScope: ['不改接口'],
+        currentState: [],
+        approach: '复用现有表格',
+        alternatives: [],
+        assumptions: [],
+        risks: [],
+        roles: [],
+        tasks: [
+          {
+            id: 't1',
+            planVersion: 2,
+            title: '加面板',
+            objective: '用户能筛',
+            prompt: '',
+            ownerAgentId: '前端专家',
+            dependencies: [],
+            expectedOutputs: [],
+            acceptanceCriteria: ['能筛出结果'],
+            allowedTools: [],
+            writeScope: 'readonly',
+            status: 'pending',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        verification: ['单测'],
+        strategy: '串行',
+        budget: '2 位专家',
+      },
+    },
+    versions: [],
+    rounds: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  }
+
+  it('renders the sections a reviewer needs, including the version', () => {
+    const markdown = renderPlanMarkdown(state)
+    expect(markdown).toContain('## 1. 目标与范围')
+    expect(markdown).toContain('计划版本：v2')
+    expect(markdown).toContain('**不做**')
+    expect(markdown).toContain('### t1 加面板')
+    expect(markdown).toContain('验收条件：能筛出结果')
+    expect(markdown).toContain('## 专家提案')
+    expect(markdown).toContain('前端专家（适合）')
+    // 可承担范围按条目渲染，不再压成一行。
+    expect(markdown).toContain('- 可承担范围：')
+  })
+
+  it('says so when there is no plan yet instead of rendering empty sections', () => {
+    const markdown = renderPlanMarkdown({ ...state, plan: undefined, stage: 'analyzing' })
+    expect(markdown).toContain('还没有生成计划草案')
+    expect(markdown).not.toContain('## 1. 目标与范围')
+  })
+})

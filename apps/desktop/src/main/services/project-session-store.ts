@@ -5,7 +5,13 @@ import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 import { toReal, type WorkspaceGrant } from './workspace'
 import { normalizeMcpSessionChoice } from '@nioma/protocol'
-import type { McpSessionChoice, SessionMode, SessionOrigin } from '@nioma/protocol'
+import type {
+  ChildWriteScope,
+  McpSessionChoice,
+  SessionFlow,
+  SessionMode,
+  SessionOrigin,
+} from '@nioma/protocol'
 
 export interface ProjectRecord {
   id: string
@@ -46,6 +52,10 @@ export interface SessionRecord {
   origin?: SessionOrigin
   /** 分叉点：历史复制到这一轮（含）为止。 */
   forkedFromTurnId?: string
+  /** 本会话的业务流程；缺省是普通对话（见 `SessionFlow`）。 */
+  flow?: SessionFlow
+  /** 子会话的授权档位；派发时写入，之后所有轮次沿用。 */
+  childWriteScope?: ChildWriteScope
 }
 
 interface StoreShape {
@@ -138,6 +148,10 @@ export class ProjectSessionStore {
     parentSessionId?: string
     origin?: SessionOrigin
     forkedFromTurnId?: string
+    /** 业务流程标记；普通会话不传。 */
+    flow?: SessionFlow
+    /** 子会话的授权档位；只有派发出来的会话才带。 */
+    childWriteScope?: ChildWriteScope
   }): SessionRecord {
     const project = this.getProject(input.projectId)
     if (input.projectId && !project) throw new Error('项目不存在')
@@ -163,6 +177,8 @@ export class ProjectSessionStore {
       ...(input.origin ? { origin: input.origin } : {}),
       ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
       ...(input.forkedFromTurnId ? { forkedFromTurnId: input.forkedFromTurnId } : {}),
+      ...(input.flow ? { flow: input.flow } : {}),
+      ...(input.childWriteScope ? { childWriteScope: input.childWriteScope } : {}),
     }
 
     this.data = {
@@ -352,6 +368,12 @@ export class ProjectSessionStore {
                 : normalizeMcpSessionChoice(session.mcp),
             // 对话指定技能是增量字段；脏值清洗同项目引用。
             skillPins: sanitizeNameList(session.skillPins),
+            // 子会话档位是增量字段：只认两个合法值，其它一律当没写过（按
+            // 「普通会话」处理），不让磁盘手误变成一条奇怪的授权规则。
+            childWriteScope:
+              session.childWriteScope === 'readonly' || session.childWriteScope === 'project-write'
+                ? session.childWriteScope
+                : undefined,
           }
         }),
       }

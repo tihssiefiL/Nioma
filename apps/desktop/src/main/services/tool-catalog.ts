@@ -77,6 +77,7 @@ export const REQUIRED_TOOL_NAMES: readonly string[] = [
   'page_screenshot',
   'page_wait',
   'page_evaluate',
+  'page_tabs',
   'page_close',
   'memory_list',
   'memory_add',

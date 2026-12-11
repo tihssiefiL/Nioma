@@ -1,4 +1,5 @@
 import { atom } from 'jotai'
+import { atomWithStorage } from 'jotai/utils'
 import type { McpSessionChoice, SessionInfo, SessionMode } from '@nioma/protocol'
 import { updateSessionChat } from './chat-atoms'
 import { draftsAtom } from './ui-atoms'
@@ -8,6 +9,21 @@ import { pickActiveProject } from '../lib/project-groups'
 import { activeProjectIdAtom } from './project-atoms'
 
 export const sessionsAtom = atom<SessionInfo[]>([])
+
+/**
+ * 用户主动**展开**过子会话的父会话 id。
+ *
+ * 存展开而不是收起：子会话默认收起，所以「新出现的父会话」应当在收起状态。
+ * 存收起集合的话，每新增一个父会话都会默认展开，列表只会越来越长。
+ *
+ * 放 localStorage 而不是 ui.json：只有渲染层读它，主进程不需要知道，也就省了
+ * 一次 IPC 与磁盘往返（与侧栏状态样式同一取舍）。删除会话后留下的陈旧 id 只是
+ * 永不命中，不影响显示。
+ */
+export const expandedSessionParentsAtom = atomWithStorage<string[]>(
+  'nioma.sessionParentsExpanded',
+  [],
+)
 export const activeSessionIdAtom = atom<string | null>(null)
 
 /** Sidebar top-left switch: Agent (project-bound, tools) vs Chat (pure talk). */

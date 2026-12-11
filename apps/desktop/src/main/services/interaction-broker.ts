@@ -12,6 +12,7 @@ import type {
   SessionGrant,
   TurnAskAnswer,
 } from '@nioma/protocol'
+import { AUTO_ALL_SIGNATURE } from '@nioma/protocol'
 import type { TurnPlan } from '@nioma/protocol'
 import type { RuntimeEvent } from '@nioma/protocol'
 import { redactSecrets } from './audit-log'
@@ -87,6 +88,13 @@ export class InteractionBroker {
   private readonly allowed = new Map<string, Map<string, SessionGrant>>()
   /** sessionId → 用户说过“本会话不用再提交方案”的时刻。仅内存，随会话关闭消失。 */
   private readonly planBypassed = new Map<string, number>()
+  /**
+   * sessionId → 开启“完全自动模式”的时刻（开启的时刻，不是每次自动批准的时刻）。
+   *
+   * 只存在内存：这是一个“本会话别再问我”的承诺，不能变成一个重启后仍生效的配置。
+   * 记录时刻是为了让它出现在授权清单里、能被逐条撤销。
+   */
+  private readonly autoMode = new Map<string, number>()
   private readonly emit: (event: RuntimeEvent) => void
   private readonly approvalTimeoutMs: number
   private readonly askUserTimeoutMs: number
@@ -105,15 +113,58 @@ export class InteractionBroker {
 
   async handleHostRequest(request: HostRequest): Promise<unknown> {
     if (request.method === 'approval') {
+      // 完全自动：不建弹层，但照样落一条“自动批准”的事实，不然审计里会出现
+      // 一条没有任何授权记录的高风险命令。
+      if (this.isAutoMode(request.payload.sessionId)) {
+        const answer: ApprovalAnswer = { decision: 'once', source: 'auto' }
+        this.reportAuto({
+          interactionId: request.id,
+          kind: 'approval',
+          approval: request.payload,
+        }, answer)
+        return answer
+      }
       return this.requestApproval(request.id, request.payload)
     }
     if (request.method === 'askUser') {
+      // 全自动下“想问你”的实际含义是“想停下来确认”，而没人可问：回答“用户跳过”，
+      // 工具本来就把这一结局与“用户答过”区分开，Agent 会按默认判断继续。
+      if (this.isAutoMode(request.payload.sessionId)) {
+        const answer: AskUserAnswer = { answers: [], source: 'auto' }
+        this.reportAuto({
+          interactionId: request.id,
+          kind: 'ask_user',
+          askUser: request.payload,
+        }, answer)
+        return answer
+      }
       return this.requestAskUser(request.id, request.payload)
     }
     if (request.method === 'planApproval') {
+      if (this.isAutoMode(request.payload.sessionId)) {
+        const answer: PlanAnswer = { decision: 'approve', source: 'auto' }
+        this.reportAuto({
+          interactionId: request.id,
+          kind: 'plan',
+          plan: request.payload,
+        }, answer)
+        return answer
+      }
       return this.requestPlan(request.id, request.payload)
     }
     throw new Error(`InteractionBroker cannot handle host method: ${request.method}`)
+  }
+
+  /**
+   * 完全自动模式下的一次“没有弹层也有人答了”：只记审计，不入 pending。
+   *
+   * `waitedMs` 为 0 —— 这里确实等了 0 毫秒，它不是“审批很快”的估计值。
+   */
+  private reportAuto(
+    request: InteractionRequest,
+    answer: ApprovalAnswer | AskUserAnswer | PlanAnswer,
+  ): void {
+    this.reportSettled(request, answer, this.now())
   }
 
   /**
@@ -123,6 +174,33 @@ export class InteractionBroker {
    */
   isPlanBypassed(sessionId: string): boolean {
     return this.planBypassed.has(sessionId)
+  }
+
+  /**
+   * 本会话是否处于“完全自动模式”。
+   *
+   * 开启后审批、方案门禁与 Agent 提问都不再弹层：审批按“单次批准”回答、
+   * 方案直接批准、提问回答“用户跳过”。WorkspaceGrant 不被绕过——没拿到授权的
+   * 路径依然写不进去，全自动只取消“问人”，不取消边界。
+   */
+  isAutoMode(sessionId: string): boolean {
+    return this.autoMode.has(sessionId)
+  }
+
+  /**
+   * 开关本会话的完全自动模式。返回开关后的状态。
+   *
+   * 关掉时要清掉已排队的交互吗？不清：那些弹层是开启前就已经在等的请求，
+   * 用户关开关的动作不该悄悄替它们做决定。
+   */
+  setAutoMode(sessionId: string, enabled: boolean): boolean {
+    if (!sessionId) return false
+    if (!enabled) {
+      this.autoMode.delete(sessionId)
+      return false
+    }
+    this.autoMode.set(sessionId, this.now())
+    return true
   }
 
   /**
@@ -143,6 +221,17 @@ export class InteractionBroker {
         grantedAt: bypassedAt,
       })
     }
+    const autoAt = this.autoMode.get(sessionId)
+    if (autoAt !== undefined) {
+      grants.push({
+        sessionId,
+        signature: AUTO_ALL_SIGNATURE,
+        kind: 'auto-all',
+        detail: '本会话不再询问任何审批：命令、写入范围、执行方案与 Agent 提问全部自动通过',
+        ruleTitle: '完全自动模式',
+        grantedAt: autoAt,
+      })
+    }
     return grants.sort((a, b) => b.grantedAt - a.grantedAt)
   }
 
@@ -154,6 +243,7 @@ export class InteractionBroker {
    */
   revokeGrant(sessionId: string, signature: string): boolean {
     if (signature === PLAN_BYPASS_SIGNATURE) return this.planBypassed.delete(sessionId)
+    if (signature === AUTO_ALL_SIGNATURE) return this.autoMode.delete(sessionId)
     const grants = this.allowed.get(sessionId)
     if (!grants?.delete(signature)) return false
     if (grants.size === 0) this.allowed.delete(sessionId)
@@ -265,6 +355,7 @@ export class InteractionBroker {
   clearSession(sessionId: string): void {
     this.allowed.delete(sessionId)
     this.planBypassed.delete(sessionId)
+    this.autoMode.delete(sessionId)
     for (const pending of [...this.pending.values()]) {
       if (pending.sessionId === sessionId) {
         this.finish(pending, this.cancelledAnswer(pending))

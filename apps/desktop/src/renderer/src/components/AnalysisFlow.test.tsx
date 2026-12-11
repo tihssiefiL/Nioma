@@ -1,0 +1,295 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import type { AnalysisState } from '@nioma/protocol'
+import { ConfirmHost } from '../ui'
+import { AnalysisFlow } from './AnalysisFlow'
+
+function state(overrides: Partial<AnalysisState> = {}): AnalysisState {
+  return {
+    sessionId: 's1',
+    stage: 'awaiting_approval',
+    requirement: '给列表加一个筛选面板',
+    expertIds: ['e1', 'e2'],
+    proposals: [
+      {
+        expertId: 'e1',
+        expertName: '前端专家',
+        understanding: '加面板',
+        fitness: 'suitable',
+        scope: ['组件与状态', '状态管理'],
+        expectedOutput: '两个组件',
+        assumptions: [],
+        risks: ['与现有筛选冲突'],
+        dependencies: [],
+        verification: [],
+        raw: '',
+        status: 'ok',
+      },
+      {
+        expertId: 'e2',
+        expertName: '测试专家',
+        understanding: '',
+        fitness: 'collaborative',
+        scope: [],
+        expectedOutput: '',
+        assumptions: [],
+        risks: [],
+        dependencies: [],
+        verification: [],
+        raw: '',
+        status: 'failed',
+        reason: '模型超时',
+      },
+    ],
+    plan: {
+      version: 3,
+      createdAt: 1,
+      rounds: 1,
+      plan: {
+        goal: '支持筛选',
+        scope: ['新增面板'],
+        outOfScope: ['不改接口'],
+        currentState: [],
+        approach: '复用现有表格',
+        alternatives: [],
+        assumptions: [],
+        risks: ['筛选条件与分页的交互'],
+        roles: [{ name: '前端专家', responsibility: '组件与状态' }],
+        tasks: [
+          {
+            id: 't1',
+            planVersion: 3,
+            title: '加面板',
+            objective: '用户能筛',
+            prompt: '',
+            ownerAgentId: '前端专家',
+            dependencies: [],
+            expectedOutputs: [],
+            acceptanceCriteria: ['能筛出结果'],
+            allowedTools: [],
+            writeScope: 'readonly',
+            status: 'pending',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        verification: ['单测'],
+        strategy: '串行',
+        budget: '2 位专家',
+      },
+    },
+    versions: [],
+    rounds: 1,
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  }
+}
+
+interface Bridge {
+  state: ReturnType<typeof vi.fn>
+  ask: ReturnType<typeof vi.fn>
+  draftPlan: ReturnType<typeof vi.fn>
+  approve: ReturnType<typeof vi.fn>
+  requestChanges: ReturnType<typeof vi.fn>
+  cancel: ReturnType<typeof vi.fn>
+  startExecution: ReturnType<typeof vi.fn>
+  retryTasks: ReturnType<typeof vi.fn>
+  exportMarkdown: ReturnType<typeof vi.fn>
+  onChanged: ReturnType<typeof vi.fn>
+}
+
+function installBridge(seed: AnalysisState): Bridge {
+  const bridge: Bridge = {
+    state: vi.fn(async () => seed),
+    ask: vi.fn(async () => seed),
+    draftPlan: vi.fn(async () => seed),
+    approve: vi.fn(async () => seed),
+    requestChanges: vi.fn(async () => seed),
+    cancel: vi.fn(async () => seed),
+    startExecution: vi.fn(async () => seed),
+    retryTasks: vi.fn(async () => seed),
+    exportMarkdown: vi.fn(async () => ({ saved: false })),
+    onChanged: vi.fn(() => () => undefined),
+  }
+  Object.defineProperty(window, 'nioma', {
+    configurable: true,
+    writable: true,
+    value: { analysis: { ...bridge, experts: { list: vi.fn(async () => []) } } },
+  })
+  return bridge
+}
+
+const session = {
+  id: 's1',
+  projectId: 'p1',
+  mode: 'agent' as const,
+  flow: 'analysis' as const,
+  title: '给列表加一个筛选面板',
+  channelId: 'ch',
+  modelId: 'm',
+  status: 'idle' as const,
+  createdAt: 1,
+  updatedAt: 1,
+}
+
+afterEach(cleanup)
+
+describe('AnalysisFlow', () => {
+  it('renders proposals, the plan version and the task list', async () => {
+    installBridge(state())
+    render(<AnalysisFlow session={session} />)
+
+    await waitFor(() => expect(screen.getByText('等待确认')).toBeTruthy())
+    // 专家名同时出现在提案卡与分工里，两处都该有。
+    expect(screen.getAllByText('前端专家').length).toBeGreaterThanOrEqual(2)
+    // 提案以 tab 呈现：每位专家一个 tab，点开才展开正文。
+    expect(screen.getAllByRole('tab')).toHaveLength(2)
+    // 未完成的专家在 tab 上带失败色圆点，正文区不显示空白卡。
+    expect(screen.getByRole('tab', { name: /测试专家/ })).toBeTruthy()
+    expect(screen.getByText('实施计划 v3')).toBeTruthy()
+    expect(screen.getByText('t1')).toBeTruthy()
+    expect(screen.getByText('能筛出结果')).toBeTruthy()
+  })
+
+  it('reloads when the main process signals a stage change for this session', async () => {
+    const bridge = installBridge(state())
+    let push: ((payload: { sessionId: string; stage: 'planning' }) => void) | undefined
+    bridge.onChanged.mockImplementation((listener: typeof push) => {
+      push = listener
+      return () => undefined
+    })
+
+    render(<AnalysisFlow session={session} />)
+    await waitFor(() => expect(bridge.state).toHaveBeenCalledTimes(1))
+
+    push?.({ sessionId: 's1', stage: 'planning' })
+    await waitFor(() => expect(bridge.state).toHaveBeenCalledTimes(2))
+  })
+
+  it('shows which experts are still working instead of an empty panel', async () => {
+    installBridge(state({ stage: 'analyzing', plan: undefined, proposals: [] }))
+    render(<AnalysisFlow session={session} />)
+
+    await waitFor(() => expect(screen.getByText('2 位专家正在评估需求')).toBeTruthy())
+    // 每位专家各占一个 tab，标题里说明正文区在等什么。
+    expect(screen.getAllByRole('tab')).toHaveLength(2)
+    // 标题与正文各提一次「正在评估需求」。
+    expect(screen.getAllByText(/正在评估需求/).length).toBeGreaterThanOrEqual(2)
+    // 分析阶段只读这件事要在界面上说清楚。
+    expect(screen.getByText(/分析阶段只读/)).toBeTruthy()
+    // 计数如实反映「0 份可用提案」。
+    expect(screen.getByText('专家提案（0/2）')).toBeTruthy()
+  })
+
+  it('shows the coordinator at work once proposals are in', async () => {
+    installBridge(state({ stage: 'planning', plan: undefined }))
+    render(<AnalysisFlow session={session} />)
+
+    await waitFor(() => expect(screen.getByText('协调者正在汇总实施计划')).toBeTruthy())
+    expect(screen.getByText('专家提案（1/2）')).toBeTruthy()
+    // 默认停在第一份可用提案上：打开就能读到结论，不用先点一遍。
+    expect(screen.getByRole('tab', { name: /前端专家/ }).getAttribute('aria-selected')).toBe('true')
+    expect(screen.getByText('加面板')).toBeTruthy()
+  })
+
+  it('stops claiming to be evaluating once every expert has answered', async () => {
+    // 阶段仍是 analyzing（还没点生成计划），但所有人都回话了：不能说「正在评估」。
+    installBridge(state({ stage: 'analyzing', plan: undefined }))
+    render(<AnalysisFlow session={session} />)
+
+    await waitFor(() => expect(screen.getByText('2 位专家已完成评估')).toBeTruthy())
+    expect(screen.queryByText(/位专家正在评估需求/)).toBeNull()
+    // 下一步提示要指向用户真正能做的那件事（文案与按钮都提到它）。
+    expect(screen.getAllByText(/生成实施计划/).length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('sends the question and clears the input', async () => {
+    const bridge = installBridge(state({ stage: 'analyzing', plan: undefined }))
+    render(<AnalysisFlow session={session} />)
+    await waitFor(() => expect(screen.getByText('专家评估')).toBeTruthy())
+
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: '接口改动面多大？' } })
+    fireEvent.click(screen.getByRole('button', { name: '追问' }))
+
+    await waitFor(() => expect(bridge.ask).toHaveBeenCalledWith({ sessionId: 's1', question: '接口改动面多大？' }))
+    expect(box.value).toBe('')
+  })
+
+  it('drafts a plan and disables the button when there is no usable proposal', async () => {
+    const bridge = installBridge(
+      state({ stage: 'analyzing', plan: undefined, proposals: [state().proposals[1]!] }),
+    )
+    render(<AnalysisFlow session={session} />)
+    await waitFor(() => expect(screen.getByText('专家评估')).toBeTruthy())
+
+    const button = screen.getByRole('button', { name: '生成实施计划' }) as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    expect(bridge.draftPlan).not.toHaveBeenCalled()
+  })
+
+  it('passes the current plan version when approving', async () => {
+    const bridge = installBridge(state())
+    // ConfirmHost 在真实应用里由 App 挂载；审批必须过一道二次确认。
+    render(
+      <>
+        <ConfirmHost />
+        <AnalysisFlow session={session} />
+      </>,
+    )
+    await waitFor(() => expect(screen.getByText('等待确认')).toBeTruthy())
+
+    fireEvent.click(screen.getByRole('button', { name: '确认计划' }))
+    const dialogButtons = await screen.findAllByRole('button', { name: '确认计划' })
+    fireEvent.click(dialogButtons[dialogButtons.length - 1]!)
+
+    await waitFor(() => expect(bridge.approve).toHaveBeenCalledWith('s1', 3))
+  })
+
+  it('shows the execution report and offers an explicit retry', async () => {
+    const seed = state({
+      stage: 'failed',
+      error: '有任务失败或阻塞，详见执行报告',
+      report: '执行结果：成功 0 / 失败 1 / 阻塞 0',
+      plan: {
+        ...state().plan!,
+        plan: {
+          ...state().plan!.plan,
+          tasks: [
+            { ...state().plan!.plan.tasks[0]!, status: 'failed', reason: '类型检查不通过' },
+          ],
+        },
+      },
+    })
+    const bridge = installBridge(seed)
+    render(<AnalysisFlow session={session} />)
+
+    await waitFor(() => expect(screen.getByText('执行报告')).toBeTruthy())
+    // 阶段徽标与任务标签都写「失败」，两处都该有。
+    expect(screen.getAllByText('失败').length).toBeGreaterThanOrEqual(2)
+    // 失败原因在任务卡上可见，不只藏在报告里。
+    expect(screen.getByText('类型检查不通过')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: /重试失败任务/ }))
+    await waitFor(() => expect(bridge.retryTasks).toHaveBeenCalledWith('s1'))
+  })
+
+  it('starts execution only after an explicit confirmation', async () => {
+    const bridge = installBridge(state({ stage: 'approved', approval: { version: 3, summary: '支持筛选（1 项任务）', at: 1 } }))
+    render(
+      <>
+        <ConfirmHost />
+        <AnalysisFlow session={session} />
+      </>,
+    )
+    await waitFor(() => expect(screen.getByText('计划已确认')).toBeTruthy())
+
+    fireEvent.click(screen.getByRole('button', { name: '开始实施' }))
+    const dialogButtons = await screen.findAllByRole('button', { name: '开始实施' })
+    fireEvent.click(dialogButtons[dialogButtons.length - 1]!)
+
+    await waitFor(() => expect(bridge.startExecution).toHaveBeenCalledWith('s1'))
+  })
+})

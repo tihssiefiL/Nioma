@@ -1,10 +1,17 @@
 import type {
+  AnalysisAskInput,
+  AnalysisChangedPush,
+  AnalysisCreateInput,
+  AnalysisCreateResult,
+  AnalysisState,
   ChannelInput,
   ChannelModelsRequest,
   ChannelModelsResult,
   ChannelPublic,
   ChannelTestResult,
   ContextUsage,
+  ExpertInput,
+  ExpertProfile,
   AttachmentInfo,
   AttachmentPreview,
   FileChangeNotice,
@@ -31,6 +38,8 @@ import type {
   McpSessionChoice,
   MemoryInput,
   MemoryItem,
+  PickedElement,
+  SelectedElementRequest,
   PageViewLayout,
   PageViewState,
   DiagnosticsReport,
@@ -52,8 +61,8 @@ import type {
   SessionTaskItem,
   SessionTaskProgress,
   SessionTaskStatus,
-  ShellOutputPush,
-  ShellTranscript,
+  ShellCommandPush,
+  ShellHistory,
   ShortcutId,
   ShortcutState,
   SkillDetail,
@@ -85,6 +94,7 @@ declare global {
           sessionId: string,
           referencedPaths?: string[],
           attachmentIds?: string[],
+          selectedElements?: SelectedElementRequest[] | null,
         ): Promise<{ runId: string }>
         /** 停止一个会话的运行（连带它的子会话）；不传则停全部。 */
         stop(sessionId?: string): Promise<void>
@@ -100,6 +110,8 @@ declare global {
         grants(sessionId: string): Promise<SessionGrant[]>
         /** 撤回一条授权；只影响后续询问，不回滚已执行的操作。 */
         revokeGrant(sessionId: string, signature: string): Promise<boolean>
+        /** 开关完全自动模式；返回开关后的状态。 */
+        setAutoMode(sessionId: string, enabled: boolean): Promise<boolean>
         respond(
           interactionId: string,
           payload: {
@@ -299,6 +311,29 @@ declare global {
         remove(id: string): Promise<void>
         onChanged(listener: () => void): () => void
       }
+      analysis: {
+        experts: {
+          list(): Promise<ExpertProfile[]>
+          save(input: ExpertInput): Promise<ExpertProfile>
+          remove(id: string): Promise<void>
+        }
+        /** 创建一次分析：立即返回初始状态，专家评估在后台跑。 */
+        create(input: AnalysisCreateInput): Promise<AnalysisCreateResult>
+        state(sessionId: string): Promise<AnalysisState>
+        ask(input: AnalysisAskInput): Promise<AnalysisState>
+        draftPlan(sessionId: string): Promise<AnalysisState>
+        /** 确认计划：必须与当前版本号一致，模型调不到这个入口。 */
+        approve(sessionId: string, version: number): Promise<AnalysisState>
+        requestChanges(sessionId: string, note: string): Promise<AnalysisState>
+        cancel(sessionId: string): Promise<AnalysisState>
+        /** 开始实施：仅已确认的计划可用。 */
+        startExecution(sessionId: string): Promise<AnalysisState>
+        /** 重试失败/阻塞任务；不传表示全部可重试项。 */
+        retryTasks(sessionId: string, taskIds?: string[]): Promise<AnalysisState>
+        exportMarkdown(sessionId: string): Promise<SessionExportResult>
+        /** 阶段变化（含后台评估完成）；只推信号，界面重拉 state。 */
+        onChanged(listener: (push: AnalysisChangedPush) => void): () => void
+      }
       skills: {
         list(): Promise<SkillInfo[]>
         /** 读文件 + 校验 + 冲突检查，返回预览；不落盘。 */
@@ -348,6 +383,29 @@ declare global {
       page: {
         /** 上报页面视图布局：原生视图贴到这个矩形上（或隐藏）。 */
         setLayout(layout: PageViewLayout): Promise<void>
+        /** 地址栏导航：URL 校验与 page_open 一致。 */
+        navigate(sessionId: string, url: string): Promise<PageViewState | null>
+        /** 刷新当前页面。 */
+        reload(sessionId: string): Promise<PageViewState | null>
+        /** 后退 / 前进 / 新建标签。 */
+        back(sessionId: string): Promise<PageViewState | null>
+        forward(sessionId: string): Promise<PageViewState | null>
+        newTab(sessionId: string): Promise<PageViewState>
+        /** 拉取某会话的当前页面状态（切会话时用）。 */
+        state(sessionId: string): Promise<PageViewState | null>
+        /** 切换到某个标签。 */
+        selectTab(sessionId: string, pageId: string): Promise<PageViewState | null>
+        /** 关闭某个标签。 */
+        closeTab(sessionId: string, pageId: string): Promise<PageViewState | null>
+        /** 进入拾取模式：等用户点选一个元素；取消或超时返回 null。 */
+        pick(sessionId: string): Promise<PickedElement | null>
+        /** 按草稿列表重绘页面标注（空数组即清除）。 */
+        setAnnotations(
+          sessionId: string,
+          items: Array<{ selector: string; label: string; note?: string }>,
+        ): Promise<number>
+        /** 退出拾取模式。 */
+        cancelPick(sessionId: string): Promise<boolean>
         /** main → renderer：页面地址/标题/加载状态变化；返回取消订阅。 */
         onState(listener: (state: PageViewState) => void): () => void
       }
@@ -355,10 +413,10 @@ declare global {
         write(text: string): Promise<void>
       }
       shell: {
-        /** 某会话 shell 已累计的输出（打开面板时补历史）。 */
-        transcript(sessionId: string): Promise<ShellTranscript>
-        /** main → renderer：shell 产生了新的输出片段；返回取消订阅。 */
-        onOutput(listener: (push: ShellOutputPush) => void): () => void
+        /** 某会话的执行记录（打开面板时补历史）。 */
+        history(sessionId: string): Promise<ShellHistory>
+        /** main → renderer：某条记录开始 / 追加输出 / 结束；返回取消订阅。 */
+        onCommand(listener: (push: ShellCommandPush) => void): () => void
       }
     }
   }

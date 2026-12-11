@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
-import { useAtomValue, useSetAtom } from 'jotai'
+import { atom, useAtomValue, useSetAtom } from 'jotai'
 import type { ChangedFile, TurnRecord } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
+import { sessionChatsAtom } from '../atoms/chat-atoms'
 import { openPreviewTabAtom } from '../atoms/preview-atoms'
 import { activeSessionIdAtom } from '../atoms/session-atoms'
 import { changedFilePreviewTab } from '../lib/change-preview'
@@ -16,6 +17,21 @@ import { notifyAttachmentsChanged } from '../lib/attachments'
 import { formatIpcError } from '../lib/ipc-error'
 import { ChangeItems } from './ChangeItems'
 import { useRevalidatePreviews } from './PreviewTabs'
+
+/**
+ * 进行中轮次的实时改动：流式期间 ChangesTab 的唯一实时来源。
+ *
+ * 主进程在每次写入/编辑工具结束后推送 `run.change`（带真实增删行数与 diff），
+ * 这里只负责把该会话缓存里的列表取出来；轮次一结束就为空，面板自然切回
+ * 「第 N 轮」的正式记录。
+ */
+const liveChangesAtom = atom<ChangedFile[]>((get) => {
+  const sessionId = get(activeSessionIdAtom)
+  if (!sessionId) return []
+  const chat = get(sessionChatsAtom).get(sessionId)
+  if (!chat || chat.status !== 'streaming') return []
+  return chat.liveChanges
+})
 
 /** 时钟戳：只显示时分，改动列表里不需要日期。 */
 function formatClock(at: number): string {
@@ -37,6 +53,7 @@ export function ChangesTab(): React.JSX.Element {
   const projectRoot = projects.find((item) => item.id === activeProjectId)?.root
   const generatedRoot = useGeneratedRoot(activeSessionId)
   const openPreview = useSetAtom(openPreviewTabAtom)
+  const liveChanges = useAtomValue(liveChangesAtom)
   const [turns, setTurns] = useState<TurnRecord[]>([])
   const [refreshAt, setRefreshAt] = useState(0)
   const [busy, setBusy] = useState<string | null>(null)
@@ -130,7 +147,7 @@ export function ChangesTab(): React.JSX.Element {
 
   const withChanges = turns.filter((turn) => turn.changes.length > 0)
 
-  if (withChanges.length === 0) {
+  if (withChanges.length === 0 && liveChanges.length === 0) {
     return <p className="muted file-hint">还没有文件改动。Agent 修改文件后会出现在这里。</p>
   }
 
@@ -138,6 +155,24 @@ export function ChangesTab(): React.JSX.Element {
     <>
       {error ? <div className="alert error file-error">{error}</div> : null}
       <div className="tab-scroll">
+        {liveChanges.length > 0 ? (
+          <section className="turn-changes">
+            <header className="turn-changes-header">
+              <span className="turn-changes-title">进行中 · {liveChanges.length} 个文件</span>
+              <span className="muted">任务完成后进入正式改动记录</span>
+            </header>
+            <ChangeItems
+              turnId="__live__"
+              changes={liveChanges}
+              reverting={null}
+              disabled={true}
+              onRevert={() => undefined}
+              rootPath={projectRoot}
+              onOpenFile={openChangedFile}
+              onFileMenu={changedFileMenu}
+            />
+          </section>
+        ) : null}
         {withChanges
           .slice()
           .reverse()

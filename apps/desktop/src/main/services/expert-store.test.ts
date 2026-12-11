@@ -1,0 +1,147 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { BUILTIN_EXPERT_PREFIX } from '@nioma/protocol'
+import { ExpertStore } from './expert-store'
+
+let tempRoot: string | null = null
+
+function storePath(): string {
+  tempRoot = mkdtempSync(join(tmpdir(), 'nioma-experts-'))
+  return join(tempRoot, 'experts.json')
+}
+
+afterEach(() => {
+  if (tempRoot) rmSync(tempRoot, { recursive: true, force: true })
+  tempRoot = null
+})
+
+describe('ExpertStore', () => {
+  it('seeds the builtin templates on first run', () => {
+    const store = new ExpertStore(storePath())
+    const experts = store.list()
+
+    expect(experts.length).toBeGreaterThanOrEqual(5)
+    expect(experts.every((expert) => expert.builtin === true)).toBe(true)
+    expect(experts.every((expert) => expert.id.startsWith(BUILTIN_EXPERT_PREFIX))).toBe(true)
+    // 分析阶段可用的角色不应该带着写类工具出厂。
+    expect(experts[0]?.allowedTools).not.toContain('write')
+    expect(experts[0]?.allowedTools).not.toContain('bash')
+  })
+
+  it('writes the seed to disk so a second boot does not duplicate it', () => {
+    const path = storePath()
+    const first = new ExpertStore(path)
+    const second = new ExpertStore(path)
+
+    expect(second.list().map((expert) => expert.id)).toEqual(first.list().map((expert) => expert.id))
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as { experts: unknown[] }
+    expect(raw.experts).toHaveLength(first.list().length)
+  })
+
+  it('keeps a user-edited builtin instead of overwriting it on the next boot', () => {
+    const path = storePath()
+    const store = new ExpertStore(path)
+    const builtin = store.list()[0]!
+
+    store.save({ ...builtin, description: '我改过的说明' })
+
+    const reopened = new ExpertStore(path)
+    expect(reopened.get(builtin.id)?.description).toBe('我改过的说明')
+  })
+
+  it('re-adds a builtin that was deleted from the file by hand', () => {
+    const path = storePath()
+    const store = new ExpertStore(path)
+    const ids = store.list().map((expert) => expert.id)
+
+    // 模拟旧版本写入的配置：缺少一个新模板。
+    writeFileSync(
+      path,
+      JSON.stringify({ version: 1, experts: store.list().slice(1) }, null, 2),
+      'utf8',
+    )
+
+    const reopened = new ExpertStore(path)
+    expect(reopened.list().map((expert) => expert.id).sort()).toEqual([...ids].sort())
+  })
+
+  it('refuses to delete a builtin but can disable it', () => {
+    const path = storePath()
+    const store = new ExpertStore(path)
+    const builtin = store.list()[0]!
+
+    expect(() => store.remove(builtin.id)).toThrow('内置专家不能删除，只能停用')
+    const disabled = store.save({ ...builtin, enabled: false })
+    expect(disabled.enabled).toBe(false)
+    expect(store.listEnabled().some((expert) => expert.id === builtin.id)).toBe(false)
+  })
+
+  it('creates and deletes a user expert', () => {
+    const store = new ExpertStore(storePath())
+    const created = store.save({
+      name: '自定义专家',
+      description: '做一件专门的事',
+      systemPrompt: '你只做那件事',
+      capabilities: ['demo'],
+      limitations: [],
+      allowedTools: ['read'],
+      writeScope: 'readonly',
+    })
+
+    expect(created.builtin).toBeUndefined()
+    expect(store.list().at(-1)?.id).toBe(created.id)
+
+    store.remove(created.id)
+    expect(store.get(created.id)).toBeUndefined()
+  })
+
+  it('does not let a builtin template change its tool set through save', () => {
+    const store = new ExpertStore(storePath())
+    const builtin = store.list()[0]!
+
+    const saved = store.save({ ...builtin, allowedTools: ['write', 'bash'], writeScope: 'project' })
+    // 模板的工具集/写档位不可编辑：改了就等于换了一个角色。
+    expect(saved.allowedTools).toEqual(builtin.allowedTools)
+    expect(saved.writeScope).toBe(builtin.writeScope)
+    // 但名称与说明是用户可改的。
+    expect(saved.name).toBe(builtin.name)
+  })
+
+  it('rejects a nameless expert and trims its input', () => {
+    const store = new ExpertStore(storePath())
+    expect(() =>
+      store.save({
+        name: '   ',
+        description: 'x',
+        systemPrompt: 'y',
+        capabilities: [],
+        limitations: [],
+        allowedTools: [],
+        writeScope: 'readonly',
+      }),
+    ).toThrow('专家名称不能为空')
+
+    const created = store.save({
+      name: '  留白专家  ',
+      description: '  说明  ',
+      systemPrompt: '  指令  ',
+      capabilities: [' a ', 'a', 'b'],
+      limitations: [],
+      allowedTools: [],
+      writeScope: 'readonly',
+    })
+    expect(created.name).toBe('留白专家')
+    expect(created.description).toBe('说明')
+    expect(created.capabilities).toEqual(['a', 'b'])
+  })
+
+  it('survives a corrupted file by re-seeding instead of failing to boot', () => {
+    const path = storePath()
+    writeFileSync(path, '{ not json', 'utf8')
+
+    const store = new ExpertStore(path)
+    expect(store.list().length).toBeGreaterThan(0)
+  })
+})

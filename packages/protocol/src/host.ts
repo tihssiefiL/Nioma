@@ -16,6 +16,7 @@ import type {
   PageOpenInput,
   PageScreenshotResult,
   PageState,
+  PageViewState,
   PageWaitCondition,
   PageWaitResult,
 } from './page'
@@ -54,6 +55,7 @@ export const HOST_METHODS = [
   'pageWait',
   'pageEvaluate',
   'pageClose',
+  'pageTabs',
 ] as const
 export type HostMethod = (typeof HOST_METHODS)[number]
 
@@ -114,6 +116,8 @@ export interface HostPayloadMap {
   pageWait: { sessionId: string; condition: PageWaitCondition; timeoutMs?: number }
   pageEvaluate: { sessionId: string; script: string }
   pageClose: { sessionId: string }
+  /** 标签管理：list / select / close。 */
+  pageTabs: { sessionId: string; action: 'list' | 'select' | 'close'; pageId?: string }
 }
 
 /** Return shapes for the host-only tools, kept next to their payloads. */
@@ -140,6 +144,7 @@ export interface HostResultMap {
   pageWait: PageWaitResult
   pageEvaluate: { pageId: string; url: string; result: unknown }
   pageClose: { closed: boolean }
+  pageTabs: PageViewState | null
 }
 
 

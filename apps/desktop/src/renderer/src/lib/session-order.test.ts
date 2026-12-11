@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { SessionInfo } from '@nioma/protocol'
-import { compareByUpdatedAt, groupSessions, nestChildren } from './session-order'
+import {
+  compareByUpdatedAt,
+  countChildrenByParent,
+  groupSessions,
+  nestChildren,
+  visibleSessionRows,
+} from './session-order'
 
 const DAY = 24 * 60 * 60 * 1000
 const NOW = Date.UTC(2026, 11, 6, 12, 0, 0)
@@ -162,5 +168,55 @@ describe('nestChildren', () => {
     })
 
     expect(nestChildren([orphan]).map((item) => item.id)).toEqual(['c'])
+  })
+})
+
+describe('visibleSessionRows', () => {
+  const parent = session({ id: 'p' })
+  const parent2 = session({ id: 'q' })
+  const childA = session({ id: 'a', parentSessionId: 'p', origin: 'child' })
+  const childB = session({ id: 'b', parentSessionId: 'p', origin: 'child' })
+  const childC = session({ id: 'qc', parentSessionId: 'q', origin: 'child' })
+
+  it('默认收起子会话：没人展开过就只留父行', () => {
+    const rows = visibleSessionRows([parent, childA, childB], new Set())
+    expect(rows.map((item) => item.id)).toEqual(['p'])
+  })
+
+  it('展开某个父会话后它的子会话出现，其它父会话不受影响', () => {
+    const rows = visibleSessionRows([parent, childA, childB, parent2, childC], new Set(['p']))
+    expect(rows.map((item) => item.id)).toEqual(['p', 'a', 'b', 'q'])
+  })
+
+  it('正在查看的子会话不会被收起藏掉', () => {
+    // 否则用户点着它、列表却把它藏了，看起来像会话丢了。
+    const rows = visibleSessionRows([parent, childA, childB], new Set(), 'b')
+    expect(rows.map((item) => item.id)).toEqual(['p', 'b'])
+  })
+
+  it('分叉不跟着收起：它是平级会话，不是子会话', () => {
+    const fork = session({ id: 'f', parentSessionId: 'p', origin: 'fork' })
+    expect(visibleSessionRows([parent, fork, childA], new Set()).map((item) => item.id)).toEqual([
+      'p',
+      'f',
+    ])
+  })
+
+  it('没有子会话的会话不受折叠影响', () => {
+    const lonely = session({ id: 'x' })
+    expect(visibleSessionRows([lonely], new Set()).map((item) => item.id)).toEqual(['x'])
+  })
+})
+
+describe('countChildrenByParent', () => {
+  it('只数直接子会话，分叉不计入', () => {
+    const list = [
+      session({ id: 'p' }),
+      session({ id: 'a', parentSessionId: 'p', origin: 'child' }),
+      session({ id: 'b', parentSessionId: 'p', origin: 'child' }),
+      session({ id: 'f', parentSessionId: 'p', origin: 'fork' }),
+    ]
+    expect(countChildrenByParent(list).get('p')).toBe(2)
+    expect(countChildrenByParent(list).has('a')).toBe(false)
   })
 })

@@ -38,6 +38,11 @@ export interface ComposerToolbarProps {
   skillsBusy?: boolean
   onSelectSkillPins?: (names: string[]) => void
   sessionId: string | null
+  /** Agent 会话才渲染完全自动开关：Chat 没有工具，没有可授权的对象。 */
+  showAutoMode?: boolean
+  autoMode?: boolean
+  autoModeBusy?: boolean
+  onToggleAutoMode?: () => void
   context: ContextUsage | undefined
   usage: Usage | undefined
   contextNotice: string
@@ -49,7 +54,6 @@ export interface ComposerToolbarProps {
   onSelectMcp: (next: McpSessionChoice) => void
   onSelectModel: (channelId: string, modelId: string) => void
 }
-
 /**
  * 输入区工具栏：附件、上下文用量、MCP/模型选择、发送与停止。
  *
@@ -72,6 +76,45 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
           <AttachIcon />
         </button>
       </Tooltip>
+
+      {props.showAutoMode ? (
+        <Tooltip
+          variant="detail"
+          label={
+            props.autoMode ? (
+              <>
+                <strong>完全自动模式开着</strong>
+                <br />
+                本会话不再弹任何审批：命令、写入范围、执行方案与 Agent 提问都直接通过。
+                <br />
+                文件授权（WorkspaceGrant）不受影响——没授权的路径依旧写不进去。
+                <br />
+                关掉它，或到「授权」清单里撤回这一条。
+              </>
+            ) : (
+              <>
+                <strong>开启完全自动模式</strong>
+                <br />
+                本会话不再弹任何审批：命令、写入范围、执行方案与 Agent 提问都直接通过。
+                <br />
+                只对当前会话生效，重启后自动关闭。
+              </>
+            )
+          }
+        >
+          <button
+            type="button"
+            className={`auto-mode-chip${props.autoMode ? ' is-on' : ''}`}
+            onClick={props.onToggleAutoMode}
+            disabled={props.autoModeBusy}
+            aria-pressed={props.autoMode === true}
+            aria-label={props.autoMode ? '关闭完全自动模式' : '开启完全自动模式'}
+          >
+            <span className="auto-mode-dot" aria-hidden="true" />
+            {props.autoMode ? '全自动 · 免问' : '全自动'}
+          </button>
+        </Tooltip>
+      ) : null}
 
       {props.compacting ? (
         <span className="composer-status" aria-live="polite">

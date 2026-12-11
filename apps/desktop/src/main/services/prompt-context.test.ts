@@ -334,4 +334,22 @@ describe('buildSystemPreamble / buildTurnContext split', () => {
     expect(block).toContain('当前为纯对话模式')
     expect(block).not.toContain('<safety-and-process-rules>')
   })
+
+  it('injects a role section ahead of project context when a role prompt is given', () => {
+    const preamble = buildSystemPreamble(
+      { projectInstructions: '项目规则' },
+      'agent',
+      false,
+      '你是 Vue 3 前端专家，只评审不修改代码。',
+    )
+    expect(preamble).toContain('<role>')
+    expect(preamble).toContain('只评审不修改代码')
+    // 角色要框住项目上下文，而不是被它浸没：必须排在项目约定之前。
+    expect(preamble.indexOf('<role>')).toBeLessThan(preamble.indexOf('项目规则'))
+  })
+
+  it('adds no role section when the role prompt is absent or blank', () => {
+    expect(buildSystemPreamble(undefined, 'agent')).not.toContain('<role>')
+    expect(buildSystemPreamble(undefined, 'agent', false, '   ')).not.toContain('<role>')
+  })
 })

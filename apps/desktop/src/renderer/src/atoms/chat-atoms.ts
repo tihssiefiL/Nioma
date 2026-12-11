@@ -1,6 +1,7 @@
 import { atom, getDefaultStore } from 'jotai'
 import type {
   AttachmentInfo,
+  PickedElementRef,
   ChangedFile,
   RuntimeEvent,
   ToolStep,
@@ -21,6 +22,13 @@ export interface ChatMessage {
   turnId?: string
   /** Explicit attachments sent with this user turn; restored with history. */
   attachments?: AttachmentInfo[]
+  /**
+   * 这一轮用户点选的页面元素。
+   *
+   * 必须跟着消息走：只放在输入框的临时状态里，历史记录就只剩一句「这是啥」，
+   * 用户自己回头看也不知道当时指的是哪个元素。
+   */
+  pickedElements?: PickedElementRef[]
   /** File changes produced by this assistant turn; restored with history. */
   changes?: ChangedFile[]
   /** 模型用 present 声明的交付物；与 changes 对账后展示，不在这里合并。 */
@@ -39,6 +47,15 @@ export interface ChatMessage {
   thinkingTruncated?: boolean
   /** True when the provider returned redacted reasoning and no text existed. */
   thinkingRedacted?: boolean
+  /**
+   * 思考分段点：把整轮的 thinking 串切成多段，与工具步骤交错显示。
+   *
+   * 运行时把多段思考拼成一条 canonical 全文，边界信息只在流式事件序里存在：
+   * 每当工具步骤事件在思考之后到达，就记下当前 thinking 长度与已见步骤数。
+   * 渲染层据此把「思考→工具→思考→工具」还原成交错布局；快照恢复、
+   * canonical 不一致或历史轮次没有分段点，退回单个思考块。
+   */
+  thinkingBreaks?: ThinkingBreak[]
   /** Tool calls this turn made; restored with history so old turns stay inspectable. */
   steps?: ToolStep[]
   /**
@@ -47,6 +64,12 @@ export interface ChatMessage {
    * opening an audit file.
    */
   interactions?: TurnInteraction[]
+}
+
+/** 思考分段点：thinking 串内偏移 + 该段思考出现在第几个工具步骤之前。 */
+export interface ThinkingBreak {
+  offset: number
+  afterSteps: number
 }
 
 /**

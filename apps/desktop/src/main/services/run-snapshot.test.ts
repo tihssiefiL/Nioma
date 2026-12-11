@@ -29,6 +29,16 @@ function finished(runId = 'run-1', sessionId = 'sess-a'): RuntimeEvent {
   return { kind: 'event', type: 'run.finished', runId, sessionId, status: 'done' }
 }
 
+function change(path: string, added: number, removed = 0): RuntimeEvent {
+  return {
+    kind: 'event',
+    type: 'run.change',
+    runId: 'run-1',
+    sessionId: 'sess-a',
+    changes: [{ path, added, removed }],
+  }
+}
+
 describe('RunSnapshotStore', () => {
   it('accumulates streamed text, thinking and tool steps for a live run', () => {
     const store = new RunSnapshotStore()
@@ -87,6 +97,20 @@ describe('RunSnapshotStore', () => {
     expect(store.forSession('sess-a')?.compacting).toBe(true)
     store.observe({ kind: 'event', type: 'context.compacted', runId: 'run-1', sessionId: 'sess-a', ok: true })
     expect(store.forSession('sess-a')?.compacting).toBe(false)
+  })
+
+  it('accumulates live changes by path for a recovered pane', () => {
+    const store = new RunSnapshotStore()
+    store.observe(started())
+    store.observe(change('src/a.ts', 3, 1))
+    store.observe(change('src/b.ts', 0, 4))
+    // 同一文件再次写入：快照里只留最新一版，不会长成两行。
+    store.observe(change('src/a.ts', 7, 2))
+
+    expect([...store.forSession('sess-a')!.changes.values()]).toEqual([
+      { path: 'src/a.ts', added: 7, removed: 2 },
+      { path: 'src/b.ts', added: 0, removed: 4 },
+    ])
   })
 
   it('caps accumulated thinking at the protocol limit', () => {

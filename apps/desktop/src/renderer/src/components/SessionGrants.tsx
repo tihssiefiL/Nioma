@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useAtomValue } from 'jotai'
 import type { SessionGrant, SessionGrantKind } from '@nioma/protocol'
-import { grantsRevisionAtom } from '../atoms/interaction-atoms'
+import { bumpGrantsRevision, grantsRevisionAtom } from '../atoms/interaction-atoms'
 import { formatIpcError } from '../lib/ipc-error'
 import { formatRelativeTime } from '../lib/relative-time'
 import { Modal, Tooltip, notify } from '../ui'
@@ -18,10 +18,13 @@ const KIND_LABEL: Record<SessionGrantKind, string> = {
   command: '命令',
   'write-scope': '写入',
   'plan-bypass': '方案',
+  'auto-all': '完全自动',
 }
 
 function kindTone(kind: SessionGrantKind): string {
-  return kind === 'plan-bypass' ? 'calm' : kind === 'write-scope' ? 'warn' : 'danger'
+  if (kind === 'plan-bypass') return 'calm'
+  if (kind === 'auto-all') return 'danger'
+  return kind === 'write-scope' ? 'warn' : 'danger'
 }
 
 export function SessionGrants({ sessionId }: { sessionId: string | null }): React.JSX.Element | null {
@@ -69,6 +72,8 @@ export function SessionGrants({ sessionId }: { sessionId: string | null }): Reac
       const removed = await window.nioma.agent.revokeGrant(sessionId, grant.signature)
       if (removed) {
         setGrants((current) => current.filter((item) => item.signature !== grant.signature))
+        // 撤回全自动后，输入框上的标记要跟着灭：同一个事实只能有一个开关。
+        bumpGrantsRevision()
         return
       }
       // 主进程已经不认这条（会话被删、应用重开过）：以主进程的清单为准。
@@ -91,6 +96,7 @@ export function SessionGrants({ sessionId }: { sessionId: string | null }): Reac
         await window.nioma.agent.revokeGrant(sessionId, grant.signature)
       }
       setGrants([])
+      bumpGrantsRevision()
       notify.success({ title: '已撤回本会话的全部授权' })
     } catch (cause) {
       setError(formatIpcError(cause))

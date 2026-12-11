@@ -1,7 +1,10 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { IpcRendererEvent } from 'electron'
+import { applyBootTheme } from './boot-theme'
 import {
   AGENT_IPC,
+  ANALYSIS_IPC,
+  ANALYSIS_PUSH,
   ATTACHMENT_IPC,
   CHANNEL_IPC,
   FILE_IPC,
@@ -20,18 +23,28 @@ import {
   SESSION_IPC,
   SESSION_PUSH,
   PAGE_IPC,
+  PAGE_NAV_IPC,
+  PAGE_PICK_IPC,
   SHELL_IPC,
   SHELL_PUSH,
+  EXPERT_IPC,
   SKILL_IPC,
   UI_IPC,
 } from '@nioma/protocol'
 import type {
+  AnalysisAskInput,
+  AnalysisChangedPush,
+  AnalysisCreateInput,
+  AnalysisCreateResult,
+  AnalysisState,
   ChannelInput,
   ChannelModelsRequest,
   ChannelModelsResult,
   ChannelPublic,
   ChannelTestResult,
   ContextUsage,
+  ExpertInput,
+  ExpertProfile,
   AttachmentInfo,
   AttachmentPreview,
   FileChangeNotice,
@@ -67,10 +80,12 @@ import type {
   SessionTaskItem,
   SessionTaskProgress,
   SessionTaskStatus,
+  PickedElement,
+  SelectedElementRequest,
   PageViewLayout,
   PageViewState,
-  ShellOutputPush,
-  ShellTranscript,
+  ShellCommandPush,
+  ShellHistory,
   RuntimeEvent,
   SessionCreateInput,
   SessionExportResult,
@@ -102,12 +117,25 @@ import type {
 let bootstrap: UiBootstrap | undefined
 try {
   bootstrap = ipcRenderer.sendSync(UI_IPC.GET_SYNC) as UiBootstrap | undefined
-  if (bootstrap?.resolved === 'dark' || bootstrap?.resolved === 'light') {
-    document.documentElement.dataset.theme = bootstrap.resolved
-  }
 } catch {
-  // Fall back to the CSS default (dark).
+  // 取不到偏好就按 CSS 默认（深色）画；渲染层挂载后还会异步读一次。
 }
+// 新文档的 <html> 可能还没生成，applyBootTheme 会等它出现再写，避免首帧闪黑。
+applyBootTheme(
+  {
+    documentElement: () => document.documentElement,
+    whenDocumentElementReady: (callback) => {
+      const observer = new MutationObserver(() => {
+        if (!document.documentElement) return
+        observer.disconnect()
+        callback()
+      })
+      // document 本身已经存在，观察它的子节点就能在 <html> 插入的同一轮微任务里拿到回调。
+      observer.observe(document, { childList: true })
+    },
+  },
+  bootstrap?.resolved,
+)
 
 const api = {
   ping: (): Promise<string> => ipcRenderer.invoke(IPC.PING),
@@ -121,14 +149,19 @@ const api = {
       sessionId: string,
       referencedPaths?: string[],
       attachmentIds?: string[],
+      selectedElements?: SelectedElementRequest[],
     ): Promise<{ runId: string }> =>
-      ipcRenderer.invoke(
-        AGENT_IPC.SEND,
-        input,
-        sessionId,
-        referencedPaths ?? [],
-        attachmentIds ?? [],
-      ),
+      // 没有点选元素时保持 4 个参数：调用形状不变，现有调用方与测试都不受影响。
+      selectedElements && selectedElements.length > 0
+        ? ipcRenderer.invoke(
+            AGENT_IPC.SEND,
+            input,
+            sessionId,
+            referencedPaths ?? [],
+            attachmentIds ?? [],
+            selectedElements,
+          )
+        : ipcRenderer.invoke(AGENT_IPC.SEND, input, sessionId, referencedPaths ?? [], attachmentIds ?? []),
     stop: (sessionId?: string): Promise<void> => ipcRenderer.invoke(AGENT_IPC.STOP, sessionId),
     context: (sessionId: string): Promise<{ context?: ContextUsage }> =>
       ipcRenderer.invoke(AGENT_IPC.CONTEXT, sessionId),
@@ -144,6 +177,9 @@ const api = {
     /** 撤回一条授权；只影响后续询问，不回滚已执行的操作。 */
     revokeGrant: (sessionId: string, signature: string): Promise<boolean> =>
       ipcRenderer.invoke(AGENT_IPC.REVOKE_GRANT, sessionId, signature),
+    /** 开关完全自动模式；返回开关后的状态。 */
+    setAutoMode: (sessionId: string, enabled: boolean): Promise<boolean> =>
+      ipcRenderer.invoke(AGENT_IPC.SET_AUTO_MODE, sessionId, enabled),
     respond: (
       interactionId: string,
       payload: {
@@ -459,6 +495,45 @@ const api = {
       }
     },
   },
+  analysis: {
+    experts: {
+      list: (): Promise<ExpertProfile[]> => ipcRenderer.invoke(EXPERT_IPC.LIST),
+      save: (input: ExpertInput): Promise<ExpertProfile> =>
+        ipcRenderer.invoke(EXPERT_IPC.SAVE, input),
+      remove: (id: string): Promise<void> => ipcRenderer.invoke(EXPERT_IPC.REMOVE, id),
+    },
+    /** 创建一次分析：立即返回初始状态，专家评估在后台跑。 */
+    create: (input: AnalysisCreateInput): Promise<AnalysisCreateResult> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.CREATE, input),
+    state: (sessionId: string): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.STATE, sessionId),
+    ask: (input: AnalysisAskInput): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.ASK, input),
+    draftPlan: (sessionId: string): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.DRAFT_PLAN, sessionId),
+    approve: (sessionId: string, version: number): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.APPROVE, sessionId, version),
+    requestChanges: (sessionId: string, note: string): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.REQUEST_CHANGES, sessionId, note),
+    cancel: (sessionId: string): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.CANCEL, sessionId),
+    /** 开始实施：仅已确认的计划可用，派发执行子会话。 */
+    startExecution: (sessionId: string): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.START_EXECUTION, sessionId),
+    /** 重试失败/阻塞任务；不传表示全部可重试项。 */
+    retryTasks: (sessionId: string, taskIds?: string[]): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.RETRY_TASKS, sessionId, taskIds),
+    /** 导出实施计划：走系统保存对话框，本地生成。 */
+    exportMarkdown: (sessionId: string): Promise<SessionExportResult> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.EXPORT, sessionId),
+    onChanged: (listener: (push: AnalysisChangedPush) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, push: AnalysisChangedPush): void => listener(push)
+      ipcRenderer.on(ANALYSIS_PUSH.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(ANALYSIS_PUSH.CHANGED, handler)
+      }
+    },
+  },
   skills: {
     list: (): Promise<SkillInfo[]> => ipcRenderer.invoke(SKILL_IPC.LIST),
     /** 读文件 + 校验 + 冲突检查，返回预览；不落盘。 */
@@ -530,21 +605,52 @@ const api = {
       ipcRenderer.invoke(IPC.TASK_NOTIFICATION, 'done', true),
   },
   shell: {
-    /** 某会话 shell 已累计的输出（打开面板时补历史）。 */
-    transcript: (sessionId: string): Promise<ShellTranscript> =>
-      ipcRenderer.invoke(SHELL_IPC.TRANSCRIPT, sessionId),
-    /** main → renderer：shell 产生了新的输出片段；返回取消订阅。 */
-    onOutput: (listener: (push: ShellOutputPush) => void): (() => void) => {
-      const handler = (_event: IpcRendererEvent, push: ShellOutputPush): void => listener(push)
-      ipcRenderer.on(SHELL_PUSH.OUTPUT, handler)
+    /** 某会话的执行记录（打开面板时补历史）。 */
+    history: (sessionId: string): Promise<ShellHistory> =>
+      ipcRenderer.invoke(SHELL_IPC.HISTORY, sessionId),
+    /** main → renderer：某条记录开始 / 追加输出 / 结束；返回取消订阅。 */
+    onCommand: (listener: (push: ShellCommandPush) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, push: ShellCommandPush): void => listener(push)
+      ipcRenderer.on(SHELL_PUSH.COMMAND, handler)
       return () => {
-        ipcRenderer.off(SHELL_PUSH.OUTPUT, handler)
+        ipcRenderer.off(SHELL_PUSH.COMMAND, handler)
       }
     },
   },
   page: {
     /** 上报页面视图布局：原生视图贴到这个矩形上（或隐藏）。 */
     setLayout: (layout: PageViewLayout): Promise<void> => ipcRenderer.invoke(PAGE_IPC.SET_LAYOUT, layout),
+    /** 地址栏导航：URL 校验与 page_open 一致。 */
+    navigate: (sessionId: string, url: string): Promise<PageViewState | null> =>
+      ipcRenderer.invoke(PAGE_NAV_IPC.NAVIGATE, sessionId, url),
+    /** 刷新当前页面。 */
+    reload: (sessionId: string): Promise<PageViewState | null> =>
+      ipcRenderer.invoke(PAGE_NAV_IPC.RELOAD, sessionId),
+    /** 后退 / 前进 / 新建标签。 */
+    back: (sessionId: string): Promise<PageViewState | null> =>
+      ipcRenderer.invoke(PAGE_NAV_IPC.BACK, sessionId),
+    forward: (sessionId: string): Promise<PageViewState | null> =>
+      ipcRenderer.invoke(PAGE_NAV_IPC.FORWARD, sessionId),
+    newTab: (sessionId: string): Promise<PageViewState> =>
+      ipcRenderer.invoke(PAGE_NAV_IPC.NEW_TAB, sessionId),
+    /** 拉取某会话的当前页面状态（切会话时用）。 */
+    state: (sessionId: string): Promise<PageViewState | null> =>
+      ipcRenderer.invoke(PAGE_NAV_IPC.STATE, sessionId),
+    /** 切换到某个标签。 */
+    selectTab: (sessionId: string, pageId: string): Promise<PageViewState | null> =>
+      ipcRenderer.invoke(PAGE_NAV_IPC.SELECT_TAB, sessionId, pageId),
+    /** 关闭某个标签；返回该会话的新状态（全关则 null）。 */
+    closeTab: (sessionId: string, pageId: string): Promise<PageViewState | null> =>
+      ipcRenderer.invoke(PAGE_NAV_IPC.CLOSE_TAB, sessionId, pageId),
+    /** 进入拾取模式：等用户点选一个元素；取消或超时返回 null。 */
+    pick: (sessionId: string): Promise<PickedElement | null> => ipcRenderer.invoke(PAGE_PICK_IPC.PICK, sessionId),
+    /** 按草稿列表重绘页面标注（空数组即清除）。 */
+    setAnnotations: (
+      sessionId: string,
+      items: Array<{ selector: string; label: string; note?: string }>,
+    ): Promise<number> => ipcRenderer.invoke(PAGE_PICK_IPC.SET_ANNOTATIONS, sessionId, items),
+    /** 退出拾取模式。 */
+    cancelPick: (sessionId: string): Promise<boolean> => ipcRenderer.invoke(PAGE_PICK_IPC.CANCEL, sessionId),
     /** main → renderer：页面地址/标题/加载状态变化；返回取消订阅。 */
     onState: (listener: (state: PageViewState) => void): (() => void) => {
       const handler = (_event: IpcRendererEvent, state: PageViewState): void => listener(state)

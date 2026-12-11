@@ -349,3 +349,53 @@ export function useFocusTrap(active: boolean, containerRef: RefObject<HTMLElemen
     }
   }, [active, containerRef])
 }
+
+/* ------------------------------------------------------------------ */
+/* Blocking overlays                                                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 全局计数：当前有多少「会盖住整块界面」的浮层（模态框 / 抽屉 / 审批弹窗）。
+ *
+ * 存在的唯一理由是右侧页面用的是原生 `WebContentsView` —— 它永远绘制在 DOM
+ * 之上，CSS 的 z-index 管不了它。不隐藏就会出现「模态框被页面压住半边」。
+ *
+ * 刻意不统计 tooltip / 下拉菜单：它们由同一个 Portal 渲染，但把页面藏起来
+ * 再显示会闪，而且它们很少压在页面区域上。取舍见设计文档第 23 节。
+ */
+let blockingOverlayCount = 0
+const blockingOverlayListeners = new Set<(count: number) => void>()
+
+export function getBlockingOverlayCount(): number {
+  return blockingOverlayCount
+}
+
+export function subscribeBlockingOverlays(listener: (count: number) => void): () => void {
+  blockingOverlayListeners.add(listener)
+  return () => {
+    blockingOverlayListeners.delete(listener)
+  }
+}
+
+function setBlockingOverlayCount(next: number): void {
+  blockingOverlayCount = Math.max(0, next)
+  // 诊断用：E2E 需要在渲染层读到这个值。Node 环境（单测/主进程）没有 window。
+  if (typeof window !== 'undefined') {
+    ;(window as unknown as { __niomaOverlayCount?: number }).__niomaOverlayCount = blockingOverlayCount
+  }
+  for (const listener of blockingOverlayListeners) listener(blockingOverlayCount)
+}
+
+/** 浮层打开期间占用一个计数；关闭或卸载时归还。 */
+export function useBlockingOverlay(active: boolean): void {
+  useEffect(() => {
+    if (!active) return
+    setBlockingOverlayCount(blockingOverlayCount + 1)
+    return () => setBlockingOverlayCount(blockingOverlayCount - 1)
+  }, [active])
+}
+
+/** 仅测试用：把计数归零，避免用例之间互相污染。 */
+export function resetBlockingOverlaysForTest(): void {
+  setBlockingOverlayCount(0)
+}

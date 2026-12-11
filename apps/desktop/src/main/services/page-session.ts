@@ -32,6 +32,7 @@ import {
   type PageScreenshotResult,
   type PageState,
   type PageViewport,
+  type PickedElement,
   type PageViewLayout,
   type PageViewState,
   type PageWaitCondition,
@@ -52,6 +53,14 @@ import {
 } from './page-policy'
 import { buildPageFileUrl, registerPageDirectory, resolveLocalPageFile } from './page-local'
 import { installPageProtocol } from './page-protocol'
+import {
+  CLEAR_ANNOTATION_SCRIPT,
+  PICKER_CANCEL_SCRIPT,
+  PICKER_SCRIPT,
+  buildAnnotationsScript,
+  normalizePickedElement,
+  pickTimeoutError,
+} from './page-picker'
 
 const CDP_TIMEOUT_MS = 8_000
 const OBSERVE_TIMEOUT_MS = 5_000
@@ -59,6 +68,8 @@ const LOAD_TIMEOUT_MS = 20_000
 const SCREENSHOT_TIMEOUT_MS = 10_000
 const IDLE_TTL_MS = 30 * 60 * 1000
 const MAX_PAGES = 4
+/** 单会话最多几个标签；超出回收最久未用的。 */
+const MAX_TABS_PER_SESSION = 5
 
 /** 平台差异：macOS 用 Meta 做全选，其余用 Ctrl。 */
 const SELECT_ALL_MODIFIER = process.platform === 'darwin' ? 4 : 2
@@ -82,6 +93,15 @@ interface PageRecord {
   attachedTo: BrowserWindow | null
   /** 最近接受的布局 revision；旧布局晚到时直接丢弃。 */
   lastRevision: number
+  /** 最近一次加载失败的原因；地址栏重试成功后清空。 */
+  lastError: string | null
+  /**
+   * 最近一次接受的布局。
+   *
+   * 重建视图（加载失败后换干净的 WebContents）会把视图摘掉，而渲染层只在
+   * 尺寸/浮层变化时才会再发布 —— 不记住这份布局，面板就会一直黑着。
+   */
+  lastLayout: PageViewLayout | null
   /** 最近一次有效布局（含 zoom 换算后的坐标），重新挂载时复用它。 */
   lastBounds: { x: number; y: number; width: number; height: number } | null
   generation: number
@@ -130,6 +150,17 @@ function withTimeout<T>(task: () => Promise<T>, label: string, timeoutMs: number
  */
 export function isNewLayoutRevision(revision: number, previous: number): boolean {
   return Number.isSafeInteger(revision) && revision > previous
+}
+
+/** 从 PNG 的 IHDR 读尺寸；CDP 截图只回 base64，没有尺寸字段。 */
+export function pngSize(buffer: Buffer): { width: number; height: number } | null {
+  if (buffer.length < 24) return null
+  // 8 字节签名 + 4 字节长度 + "IHDR"
+  if (buffer.readUInt32BE(12) !== 0x49484452) return null
+  const width = buffer.readUInt32BE(16)
+  const height = buffer.readUInt32BE(20)
+  if (width <= 0 || height <= 0) return null
+  return { width, height }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -182,8 +213,22 @@ const KEY_TABLE: Record<string, { code: string; windowsVirtualKeyCode: number }>
   Space: { code: 'Space', windowsVirtualKeyCode: 32 },
 }
 
+/**
+ * 一个会话的页面集合。
+ *
+ * 标签是会话内的：切到别的会话就看不到这里的页面（用户报过「点不同会话
+ * 页面都是同一个」）。队列也放在会话级 —— 同一会话的不同标签之间同样不能
+ * 让 CDP 命令交错。
+ */
+interface SessionPages {
+  sessionId: string
+  tabs: Map<string, PageRecord>
+  activePageId: string
+  queue: Promise<unknown>
+}
+
 export class PageSessionService {
-  private readonly pages = new Map<string, PageRecord>()
+  private readonly sessions = new Map<string, SessionPages>()
   private disposed = false
 
   /**
@@ -214,7 +259,21 @@ export class PageSessionService {
     this.stateListener = listener
   }
 
-  /** 打开页面；同一会话重复打开即替换旧页面（单页模型）。 */
+  /** 会话的标签集合（可能不存在）。 */
+  private sessionOf(sessionId: string): SessionPages | undefined {
+    return this.sessions.get(sessionId)
+  }
+
+  /** 会话的激活标签记录；不存在或已销毁返回 null。 */
+  private activeOf(sessionId: string): PageRecord | null {
+    const session = this.sessions.get(sessionId)
+    if (!session) return null
+    const record = session.tabs.get(session.activePageId)
+    if (!record || record.view.webContents.isDestroyed()) return null
+    return record
+  }
+
+  /** 打开页面：同一会话里每次打开是一个新标签；地址已开则切过去。 */
   async open(sessionId: string, input: PageOpenInput): Promise<PageState> {
     this.assertAlive()
     if (Boolean(input.url) === Boolean(input.path)) {
@@ -227,17 +286,44 @@ export class PageSessionService {
       : assertPageUrl(input.url ?? '')
     const viewport = resolveViewport(input.viewport)
 
-    this.destroyExisting(sessionId)
-    this.pruneIdle()
+    // 同一地址已经开着就切过去，不重复开标签（用户和 Agent 都会重复 page_open）。
+    const session = this.sessions.get(sessionId)
+    const existingTab = session
+      ? [...session.tabs.values()].find((tab) => tab.url === url && !tab.view.webContents.isDestroyed())
+      : undefined
+    if (session && existingTab) {
+      session.activePageId = existingTab.pageId
+      this.emitState(sessionId)
+      return this.state(existingTab)
+    }
 
     const record = this.createRecord(sessionId, viewport)
-    this.pages.set(sessionId, record)
+    if (!session) {
+      this.sessions.set(sessionId, {
+        sessionId,
+        tabs: new Map([[record.pageId, record]]),
+        activePageId: record.pageId,
+        queue: Promise.resolve(),
+      })
+    } else {
+      session.tabs.set(record.pageId, record)
+      session.activePageId = record.pageId
+      this.pruneTabs(session)
+    }
     try {
       await this.load(record, url)
     } catch (error) {
-      this.destroyExisting(sessionId)
+      // 加载失败**不销毁页面**：开发服务器可能还没起来，用户只要在地址栏回车
+      // 就能重试。早先直接销毁，表现为「浏览器打开又自己关了」，且没有入口重开。
+      record.lastError = error instanceof Error ? error.message : String(error)
+      // 换一个干净的 WebContents：失败导航的 did-fail-load 会晚到，
+      // 被下一次重试的监听器收到，导致「明明成功了却报连接被拒」。
+      this.recreateView(record)
+      this.emitState(sessionId)
       throw error
     }
+    record.lastError = null
+    this.emitState(sessionId)
     return this.state(record)
   }
 
@@ -437,15 +523,10 @@ export class PageSessionService {
   async screenshot(sessionId: string): Promise<PageScreenshotResult> {
     const record = this.require(sessionId)
     return this.run(record, async () => {
-      const image = await withTimeout(
-        () => record.view.webContents.capturePage(),
-        'Page.captureScreenshot',
-        SCREENSHOT_TIMEOUT_MS,
-      )
-      if (image.isEmpty()) throw new Error(describeError('PAGE_SCREENSHOT_EMPTY'))
-      const { width, height } = image.getSize()
-      if (width <= 0 || height <= 0) throw new Error(describeError('PAGE_SCREENSHOT_EMPTY'))
-      const buffer = image.toPNG()
+      const buffer = await this.capturePng(record)
+      const size = pngSize(buffer)
+      if (!size) throw new Error(describeError('PAGE_SCREENSHOT_EMPTY'))
+      const { width, height } = size
       if (buffer.byteLength > PAGE_LIMITS.screenshotBytes) {
         throw new Error(
           describeError(
@@ -507,10 +588,29 @@ export class PageSessionService {
    * 因为原生视图用的是设备像素，而渲染层量的是 CSS 像素。
    */
   applyLayout(layout: PageViewLayout): void {
-    const record = this.pages.get(layout.sessionId)
+    const session = this.sessions.get(layout.sessionId)
+    if (!session) return
+    // 布局带 pageId 时贴那个标签；否则贴激活标签。同一时刻只允许一个标签可见。
+    const targetId = layout.pageId ?? session.activePageId
+    const record = session.tabs.get(targetId)
     if (!record) return
+    // revision 守卫必须先于「摘掉其他视图」：stale 布局（晚到的旧发布）不该
+    // 触发任何副作用，否则会出现「先全部摘掉再丢弃，页面区域空白」。
     if (!isNewLayoutRevision(layout.revision, record.lastRevision)) return
     record.lastRevision = layout.revision
+    record.lastLayout = layout
+
+    if (layout.visible) {
+      // 同一时刻只允许一个原生视图：先把**所有**会话的所有标签摘掉，再贴目标。
+      // 只摘同会话的其他标签不够 —— 快速切 Tab / 切会话时，另一个会话的视图
+      // 可能还挂在窗口上，表现为「页面盖住了别的面板」。
+      for (const other of this.sessions.values()) {
+        for (const tab of other.tabs.values()) {
+          if (other.sessionId === session.sessionId && tab.pageId === targetId) continue
+          this.detachView(tab)
+        }
+      }
+    }
 
     if (!layout.visible) {
       this.detachView(record)
@@ -556,39 +656,225 @@ export class PageSessionService {
 
   /** 当前页面状态；渲染层挂载面板时先拉一次，避免空白到第一帧之间没有信息。 */
   currentState(sessionId: string): PageViewState | null {
-    const record = this.pages.get(sessionId)
-    if (!record || record.view.webContents.isDestroyed()) return null
+    const record = this.activeOf(sessionId)
+    if (!record) return null
     this.syncState(record)
+    return this.buildState(sessionId, record)
+  }
+
+  /** 组装对外状态：激活标签的摘要 + 全部标签列表。 */
+  private buildState(sessionId: string, record: PageRecord): PageViewState {
+    const session = this.sessions.get(sessionId)
+    const tabs = session
+      ? [...session.tabs.values()].map((tab) => ({
+          pageId: tab.pageId,
+          title: tab.title || tab.url || '新标签页',
+          url: tab.url,
+          loading: tab.loading,
+          active: tab.pageId === record.pageId,
+        }))
+      : []
+    const history = record.view.webContents.navigationHistory
     return {
       sessionId,
-      pageId: record.pageId,
+      activePageId: record.pageId,
+      tabs,
+      canGoBack: history.canGoBack(),
+      canGoForward: history.canGoForward(),
       url: record.url,
       title: record.title,
       loading: record.loading,
       open: true,
+      error: record.lastError,
     }
   }
 
-  async close(sessionId: string): Promise<{ closed: boolean }> {
-    const existed = this.pages.has(sessionId)
-    this.destroyExisting(sessionId)
-    return { closed: existed }
+  /**
+   * 用户在地址栏里导航。
+   *
+   * 与 `page_open` 的区别只是入口：地址栏由用户操作，因此不需要 Agent 工具链；
+   * 但 URL 校验必须一模一样（复用 `assertPageUrl`），不能因为「是用户输入的」
+   * 就放宽到 file:// 或 javascript:。
+   *
+   * 没有打开页面时按「新建」处理 —— 否则用户清空面板后就没法再打开任何东西。
+   */
+  async navigate(sessionId: string, input: string): Promise<PageState> {
+    const url = assertPageUrl(input)
+    const existing = this.activeOf(sessionId)
+    if (!existing) {
+      return this.open(sessionId, { url })
+    }
+    return this.run(existing, async () => {
+      try {
+        await this.load(existing, url)
+        // 成功就把上一次的失败原因清掉，否则面板会一直挂着旧错误。
+        existing.lastError = null
+      } catch (error) {
+        existing.lastError = error instanceof Error ? error.message : String(error)
+        this.recreateView(existing)
+        this.emitState(sessionId)
+        throw error
+      }
+      // load() 不推状态（它也被 open 内部使用），这里补一次：地址栏导航后
+      // 渲染层的标题/加载态要跟着变，否则用户看到的是旧地址。
+      this.emitState(sessionId)
+      return this.state(existing)
+    })
+  }
+
+  /** 后退 / 前进：走 WebContents 自己的历史栈。 */
+  async goBack(sessionId: string): Promise<PageState> {
+    const record = this.require(sessionId)
+    return this.run(record, async () => {
+      if (record.view.webContents.navigationHistory.canGoBack()) record.view.webContents.navigationHistory.goBack()
+      return this.state(record)
+    })
+  }
+
+  async goForward(sessionId: string): Promise<PageState> {
+    const record = this.require(sessionId)
+    return this.run(record, async () => {
+      if (record.view.webContents.navigationHistory.canGoForward()) record.view.webContents.navigationHistory.goForward()
+      return this.state(record)
+    })
+  }
+
+  /**
+   * 新建空白标签（工具栏的「+」）。
+   *
+   * 不导航到任何地址：用户接着在地址栏里输入。`about:blank` 是唯一允许的
+   * 非 http(s) 地址，这里只作为内部空白页使用，不经过 assertPageUrl。
+   */
+  async newTab(sessionId: string): Promise<PageViewState> {
+    this.assertAlive()
+    const record = this.createRecord(sessionId, resolveViewport())
+    const session = this.sessions.get(sessionId)
+    if (!session) {
+      this.sessions.set(sessionId, {
+        sessionId,
+        tabs: new Map([[record.pageId, record]]),
+        activePageId: record.pageId,
+        queue: Promise.resolve(),
+      })
+    } else {
+      session.tabs.set(record.pageId, record)
+      session.activePageId = record.pageId
+      this.pruneTabs(session)
+    }
+    await this.load(record, 'about:blank').catch(() => undefined)
+    this.emitState(sessionId)
+    const state = this.currentState(sessionId)
+    if (!state) throw new Error(describeError('PAGE_NOT_OPEN'))
+    return state
+  }
+
+  /** 刷新当前页面（地址栏右侧的刷新按钮）。 */
+  async reload(sessionId: string): Promise<PageState> {
+    const record = this.require(sessionId)
+    return this.run(record, async () => {
+      record.view.webContents.reload()
+      return this.state(record)
+    })
+  }
+
+  /**
+   * 进入拾取模式，等用户在页面上点一个元素。
+   *
+   * 页面里注入覆盖层（`pointer-events: none`，否则选不到底下的元素），
+   * 点选后把元素事实回传；Esc 或 `cancelPick` 返回 null。
+   *
+   * 为什么不用 CDP 的 elementFromPoint：拾取需要"用户点哪就是哪"的语义，
+   * 而且要用到页面内的 React fiber 与样式表，只能在页面上下文里跑。
+   */
+  async pick(sessionId: string, timeoutMs = 120_000): Promise<PickedElement | null> {
+    const record = this.require(sessionId)
+    return this.run(record, async () => {
+      const contents = record.view.webContents
+      if (contents.isDestroyed()) throw new Error(describeError('PAGE_NOT_OPEN'))
+      // 页面卡死或用户始终不点时，不能把 IPC 永久挂住。
+      const raw = await Promise.race([
+        contents.executeJavaScript(PICKER_SCRIPT, true) as Promise<unknown>,
+        new Promise<never>((_resolve, reject) => {
+          setTimeout(() => reject(pickTimeoutError()), timeoutMs)
+        }),
+      ])
+      if (raw === null || raw === undefined) return null
+      return normalizePickedElement(raw)
+    })
+  }
+
+  /**
+   * 按渲染层的草稿列表整体重绘标注。
+   *
+   * 标注集合 = 草稿列表，所以删除某一条时序号自动重排；传空数组即清除。
+   */
+  async setAnnotations(
+    sessionId: string,
+    items: ReadonlyArray<{ selector: string; label: string; note?: string }>,
+  ): Promise<number> {
+    const record = this.activeOf(sessionId)
+    if (!record) return 0
+    try {
+      const count = await record.view.webContents.executeJavaScript(
+        buildAnnotationsScript(items),
+        true,
+      )
+      return typeof count === 'number' ? count : 0
+    } catch {
+      return 0
+    }
+  }
+
+  /** 清除页面上的元素标注。 */
+  async clearAnnotation(sessionId: string): Promise<boolean> {
+    return (await this.setAnnotations(sessionId, [])) === 0
+  }
+
+  /** 退出拾取模式（用户切 Tab、关面板或按 Esc）。 */
+  async cancelPick(sessionId: string): Promise<boolean> {
+    const record = this.activeOf(sessionId)
+    if (!record) return false
+    try {
+      await record.view.webContents.executeJavaScript(PICKER_CANCEL_SCRIPT, true)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** 关闭指定标签（默认激活标签）；关掉最后一个标签时会话条目一并清掉。 */
+  async close(sessionId: string, pageId?: string): Promise<{ closed: boolean }> {
+    const session = this.sessions.get(sessionId)
+    if (!session) return { closed: false }
+    const targetId = pageId ?? session.activePageId
+    const record = session.tabs.get(targetId)
+    if (!record) return { closed: false }
+    this.destroyTab(session, targetId)
+    this.emitState(sessionId)
+    return { closed: true }
   }
 
   /** 应用退出与会话删除时调用；不抛错，销毁路径不能反过来打断退出流程。 */
   disposeAll(): void {
     this.disposed = true
-    for (const sessionId of [...this.pages.keys()]) this.destroyExisting(sessionId)
+    for (const sessionId of [...this.sessions.keys()]) this.destroyExisting(sessionId)
   }
 
   private assertAlive(): void {
     if (this.disposed) throw new Error('页面服务已停止。')
   }
 
-  private createRecord(sessionId: string, viewport: PageViewport): PageRecord {
+  /**
+   * 建一个新的页面视图并绑定事件。
+   *
+   * 单独抽出来是因为「加载失败后要换一个干净的 WebContents」：失败导航的
+   * `did-fail-load` 会晚到，被下一次尝试的监听器收到，表现为「明明加载成功了
+   * 却报 ERR_CONNECTION_REFUSED」。换新视图比在同一视图上做事件去重可靠。
+   */
+  private buildView(record: PageRecord): WebContentsView {
     const view = new WebContentsView({
       webPreferences: {
-        partition: `persist:page-${sessionId}`,
+        partition: `persist:page-${record.sessionId}`,
         sandbox: true,
         nodeIntegration: false,
         contextIsolation: true,
@@ -607,14 +893,48 @@ export class PageSessionService {
       callback(false)
     })
     // 视图本身不承载窗口语义：未挂载时给一个默认尺寸，挂载后由布局覆盖。
-    view.setBounds({ x: 0, y: 0, width: viewport.width, height: viewport.height })
+    view.setBounds({ x: 0, y: 0, width: record.viewport.width, height: record.viewport.height })
+    this.wireContents(record, contents)
+    return view
+  }
 
+  /** 加载失败后换一个干净的视图：旧的 WebContents 可能还在派发失败的导航事件。 */
+  private recreateView(record: PageRecord): void {
+    const previous = record.view
+    this.detachView(record)
+    record.attachedTo = null
+    record.lastBounds = null
+    record.lastRevision = 0
+    try {
+      if (!previous.webContents.isDestroyed()) {
+        if (previous.webContents.debugger.isAttached()) previous.webContents.debugger.detach()
+        previous.webContents.close()
+      }
+    } catch {
+      // 旧视图已在销毁流程里，忽略。
+    }
+    record.view = this.buildView(record)
+    record.generation += 1
+    record.refs.clear()
+
+    // 立刻按上次布局重新挂上：否则面板会一直黑着，直到用户碰巧改窗口大小。
+    const layout = record.lastLayout
+    if (layout?.visible) {
+      record.lastRevision = 0
+      this.applyLayout({ ...layout, revision: record.lastRevision + 1 })
+    }
+  }
+
+  private createRecord(sessionId: string, viewport: PageViewport): PageRecord {
     const record: PageRecord = {
       pageId: `page-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       sessionId,
-      view,
+      // 先占位，随后 buildView 覆盖；类型上不留可空字段，避免到处判空。
+      view: null as unknown as WebContentsView,
       attachedTo: null,
       lastRevision: 0,
+      lastError: null,
+      lastLayout: null,
       lastBounds: null,
       generation: 0,
       refs: new Map(),
@@ -627,6 +947,13 @@ export class PageSessionService {
       lastUsedAt: Date.now(),
     }
 
+    record.view = this.buildView(record)
+
+    return record
+  }
+
+  /** 把页面事件接到记录上；换视图时会重新绑一次。 */
+  private wireContents(record: PageRecord, contents: WebContents): void {
     contents.on('will-navigate', (event, url) => {
       // 校验前先让旧 ref 失效：跨文档跳转后坐标一定变了。
       this.invalidate(record)
@@ -664,8 +991,6 @@ export class PageSessionService {
       this.syncState(record)
       this.emitState(sessionIdOf())
     })
-
-    return record
   }
 
   private load(record: PageRecord, url: string): Promise<void> {
@@ -680,6 +1005,10 @@ export class PageSessionService {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        if (graceTimer) {
+          clearTimeout(graceTimer)
+          graceTimer = null
+        }
         contents.removeListener('did-finish-load', onLoad)
         contents.removeListener('did-fail-load', onFail)
         record.loading = false
@@ -693,7 +1022,42 @@ export class PageSessionService {
       const timer = setTimeout(() => {
         finish(new Error(describeError('PAGE_TIMEOUT', `加载 ${url}`)))
       }, LOAD_TIMEOUT_MS)
-      const onLoad = (): void => finish()
+      const onLoad = (): void => {
+        // Chromium 加载失败时会渲染自己的错误页，并且**照样**触发 did-finish-load，
+        // `getURL()` 还返回目标地址（不是 chrome-error://）。不识别这一层，
+        // 就会把「连接被拒」当成加载成功：用户看到一个错误页，面板却没有任何提示。
+        //
+        // 判别依据是页面自己的导航响应：真实加载有 status（200/404…），
+        // 错误页是 0。不能用 getURL() 判断，也不能只看 did-fail-load ——
+        // 后者在 IPv6→IPv4 回退时也会触发（那次是真成功）。
+        if (!failureDetail) {
+          finish()
+          return
+        }
+        void contents
+          .executeJavaScript(
+            '(() => { const e = performance.getEntriesByType("navigation")[0]; return e ? (e.responseStatus || 0) : 0 })()',
+            true,
+          )
+          .then((status: unknown) => {
+            if (typeof status === 'number' && status > 0) {
+              // 有响应状态：回退后的真实加载成功了。
+              finish()
+              return
+            }
+            finish(new Error(describeError('PAGE_LOAD_FAILED', failureDetail ?? '页面无法加载')))
+          })
+          .catch(() => finish(new Error(describeError('PAGE_LOAD_FAILED', failureDetail ?? '页面无法加载'))))
+      }
+      /**
+       * 主框架失败**不要立刻判死**。
+       *
+       * Chromium 会做地址回退（例如 `localhost` 先试 ::1 被拒、再试 127.0.0.1 成功），
+       * 中间会派发一次 `did-fail-load`。立刻 reject 就会出现「页面明明打开了，
+       * 却报 ERR_CONNECTION_REFUSED」。这里给一个短暂的宽限窗口等成功事件。
+       */
+      let graceTimer: NodeJS.Timeout | null = null
+      let failureDetail: string | null = null
       const onFail = (
         _event: unknown,
         code: number,
@@ -703,7 +1067,12 @@ export class PageSessionService {
       ): void => {
         // -3 是「用户或脚本中止加载」，子资源失败与主文档无关。
         if (!isMainFrame || code === -3) return
-        finish(new Error(describeError('PAGE_LOAD_FAILED', `${code} ${description}`)))
+        failureDetail = `${code} ${description}`
+        if (graceTimer) return
+        graceTimer = setTimeout(() => {
+          graceTimer = null
+          finish(new Error(describeError('PAGE_LOAD_FAILED', `${code} ${description}`)))
+        }, 600)
       }
 
       contents.once('did-finish-load', onLoad)
@@ -720,9 +1089,8 @@ export class PageSessionService {
 
   private require(sessionId: string): PageRecord {
     this.assertAlive()
-    const record = this.pages.get(sessionId)
-    if (!record || record.view.webContents.isDestroyed()) {
-      this.destroyExisting(sessionId)
+    const record = this.activeOf(sessionId)
+    if (!record) {
       throw new Error(describeError('PAGE_NOT_OPEN'))
     }
     record.lastUsedAt = Date.now()
@@ -768,6 +1136,36 @@ export class PageSessionService {
     }
     const result = asRecord(response.result)
     return (result ? result.value : undefined) as T
+  }
+
+  /**
+   * 取一张 PNG。
+   *
+   * 必须优先走 CDP：`WebContentsView` 没挂到窗口时没有显示表面，
+   * `capturePage()` 会直接报 "Current display surface not available for capture" ——
+   * 而 Agent 常常在页面还没显示（面板没打开）时就要截图。
+   */
+  private async capturePng(record: PageRecord): Promise<Buffer> {
+    try {
+      const response = await this.cdp<{ data?: string }>(
+        record,
+        'Page.captureScreenshot',
+        { format: 'png' },
+        SCREENSHOT_TIMEOUT_MS,
+      )
+      if (typeof response.data === 'string' && response.data.length > 0) {
+        return Buffer.from(response.data, 'base64')
+      }
+    } catch {
+      // CDP 失败再退回 capturePage：已挂载的视图这条路是好的。
+    }
+    const image = await withTimeout(
+      () => record.view.webContents.capturePage(),
+      'Page.captureScreenshot',
+      SCREENSHOT_TIMEOUT_MS,
+    )
+    if (image.isEmpty()) throw new Error(describeError('PAGE_SCREENSHOT_EMPTY'))
+    return image.toPNG()
   }
 
   private invalidate(record: PageRecord): void {
@@ -958,10 +1356,19 @@ export class PageSessionService {
     return value
   }
 
+  /** 销毁会话的全部标签（会话删除、退出、闲置回收）。 */
   private destroyExisting(sessionId: string): void {
-    const record = this.pages.get(sessionId)
+    const session = this.sessions.get(sessionId)
+    if (!session) return
+    for (const pageId of [...session.tabs.keys()]) this.destroyTab(session, pageId, true)
+    this.emitState(sessionId)
+  }
+
+  /** 销毁单个标签；`keepSession` 为真时不删会话条目（由调用方统一删）。 */
+  private destroyTab(session: SessionPages, pageId: string, keepSession = false): void {
+    const record = session.tabs.get(pageId)
     if (!record) return
-    this.pages.delete(sessionId)
+    session.tabs.delete(pageId)
     this.detachView(record)
     try {
       const contents = record.view.webContents
@@ -974,7 +1381,14 @@ export class PageSessionService {
     } catch {
       // close 在应用退出阶段可能抛错；页面已经不再被引用，忽略即可。
     }
-    this.emitState(sessionId)
+    if (!keepSession) {
+      // 关掉激活标签后，激活位置落到剩下的第一个。
+      if (session.activePageId === pageId) {
+        const next = session.tabs.keys().next()
+        session.activePageId = next.done ? '' : next.value
+      }
+      if (session.tabs.size === 0) this.sessions.delete(session.sessionId)
+    }
   }
 
   /** 从宿主窗口摘除视图；重复调用安全。 */
@@ -997,31 +1411,59 @@ export class PageSessionService {
   private emitState(sessionId: string): void {
     const listener = this.stateListener
     if (!listener) return
-    const record = this.pages.get(sessionId)
+    const record = this.activeOf(sessionId)
     if (!record) {
-      listener({ sessionId, pageId: '', url: '', title: '', loading: false, open: false })
+      listener({
+        sessionId,
+        activePageId: null,
+        tabs: [],
+        url: '',
+        title: '',
+        loading: false,
+        open: false,
+      })
       return
     }
-    if (record.view.webContents.isDestroyed()) return
     this.syncState(record)
-    listener({
-      sessionId,
-      pageId: record.pageId,
-      url: record.url,
-      title: record.title,
-      loading: record.loading,
-      open: true,
-    })
+    listener(this.buildState(sessionId, record))
   }
 
-  /** 兜底回收：闲置太久的页面不该一直占着 Chromium 进程。 */
-  private pruneIdle(): void {
-    if (this.pages.size < MAX_PAGES) return
-    const now = Date.now()
-    for (const [sessionId, record] of this.pages) {
-      if (this.pages.size < MAX_PAGES) break
-      if (now - record.lastUsedAt > IDLE_TTL_MS) this.destroyExisting(sessionId)
+  /** 标签数超限时回收最久未用的（不回收激活标签）。 */
+  private pruneTabs(session: SessionPages): void {
+    while (session.tabs.size > MAX_TABS_PER_SESSION) {
+      let oldestId: string | null = null
+      let oldestAt = Number.POSITIVE_INFINITY
+      for (const [pageId, tab] of session.tabs) {
+        if (pageId === session.activePageId) continue
+        if (tab.lastUsedAt < oldestAt) {
+          oldestAt = tab.lastUsedAt
+          oldestId = pageId
+        }
+      }
+      if (!oldestId) break
+      this.destroyTab(session, oldestId, true)
     }
+  }
+
+  /** 兜底回收：闲置太久的会话页面不该一直占着 Chromium 进程。 */
+  private pruneIdle(): void {
+    if (this.sessions.size < MAX_PAGES) return
+    const now = Date.now()
+    for (const [sessionId, session] of this.sessions) {
+      if (this.sessions.size < MAX_PAGES) break
+      const idle = [...session.tabs.values()].every((tab) => now - tab.lastUsedAt > IDLE_TTL_MS)
+      if (idle) this.destroyExisting(sessionId)
+    }
+  }
+
+  /** 用户切换标签。 */
+  async selectTab(sessionId: string, pageId: string): Promise<PageViewState | null> {
+    const session = this.sessions.get(sessionId)
+    if (!session) return null
+    if (!session.tabs.has(pageId)) return null
+    session.activePageId = pageId
+    this.emitState(sessionId)
+    return this.currentState(sessionId)
   }
 }
 

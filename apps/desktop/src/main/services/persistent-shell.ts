@@ -142,8 +142,8 @@ export class PersistentShell {
     const trimmed = command.trim()
     if (!trimmed) return { output: '', exitCode: 0, cwd: this.options.root }
 
-    // 面板里要先看到「跑的是什么」：否则多轮输出会连成一片，分不清哪段是哪条命令。
-    this.emitDisplay(`$ ${trimmed}\n`)
+    // 命令头不再拼进输出流：执行记录按命令分条展示，命令与输出各占一栏，
+    // 混在字符流里会让「复制这条输出」多带一行不是输出的内容。
 
     const result = await new Promise<ShellRunResult>((resolve, reject) => {
       const timer = setTimeout(() => {

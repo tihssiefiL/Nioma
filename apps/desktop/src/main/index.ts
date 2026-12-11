@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, shell } from 'electron'
 import { IPC } from '@nioma/protocol'
 import {
+  ANALYSIS_PUSH,
   DEFAULT_SHORTCUTS,
   DEFAULT_UI_SCALE,
   FILE_PUSH,
@@ -11,20 +12,22 @@ import {
   MEMORY_PUSH,
   SESSION_PUSH,
   PAGE_IPC,
+  PAGE_NAV_IPC,
+  PAGE_PICK_IPC,
   SHELL_IPC,
   SHELL_PUSH,
   UI_IPC,
   UI_SCALE_STEP,
-  appendShellTranscript,
-  emptyShellTranscript,
   resolveShortcuts,
 } from '@nioma/protocol'
 import type {
   HostRequest,
   MemoryItem,
+  PickedElement,
   PageViewLayout,
+  PageViewState,
   RuntimeEvent,
-  ShellTranscript,
+  ShellHistory,
   ShortcutState,
 } from '@nioma/protocol'
 import { installAppMenu } from './app-menu'
@@ -47,10 +50,15 @@ import { startScheduledRun } from './services/schedule-runner'
 import { ProjectTodoStore } from './services/project-todo-store'
 import { SessionTaskStore } from './services/session-task-store'
 import { DelegationService } from './services/delegation-service'
+import { AnalysisService } from './services/analysis-service'
+import { AnalysisStore } from './services/analysis-store'
+import { ShellHistoryStore } from './services/shell-history-store'
+import { ExpertStore } from './services/expert-store'
 import { registerFileIpc } from './ipc/files'
 import { registerGitIpc } from './ipc/git'
 import { registerMemoryIpc } from './ipc/memory'
 import { registerSkillIpc } from './ipc/skill'
+import { registerAnalysisIpc } from './ipc/analysis'
 import { registerMcpIpc } from './ipc/mcp'
 import { McpStore } from './services/mcp-store'
 import { applyNativeTheme, currentUiScale, registerUiIpc, resolveTheme, setUiScale, stepUiScale } from './ipc/ui'
@@ -336,6 +344,18 @@ app.whenReady().then(() => {
     attachments: attachmentService,
   })
 
+  // 需求分析：专家与协调者都是真实子会话，派发复用上面的 delegation；
+  // 阶段、版本与审批由主进程判定，模型调不到审批入口。
+  const expertStore = new ExpertStore()
+  const analysisService = new AnalysisService({
+    store: projectStore,
+    analysis: new AnalysisStore(),
+    experts: expertStore,
+    delegation,
+    channels: channelService,
+    onChanged: (push) => pushToRenderers(ANALYSIS_PUSH.CHANGED, push),
+  })
+
   // Memory and todo tools are scoped by the running session: an agent session
   // writes into its project bucket, a chat session stays global. The model
   // never chooses a scope, so it cannot write into the wrong project.
@@ -567,12 +587,14 @@ app.whenReady().then(() => {
   // 进行中轮次的累计快照：渲染层刷新后靠它重建 live 轮次（agent:recover）。
   const runSnapshots = new RunSnapshotStore()
   /**
-   * 每会话的 shell 输出快照，只给面板看。
+   * 每会话的执行记录（按命令分条、落盘）。
    *
    * 刻意不进 `agentEvents`：那份队列由渲染层 150ms 轮询拖走，把逐行输出塞进去
-   * 会让轮询变成拉日志。这里直接推送 + 另存一份有界快照，打开面板时能补历史。
+   * 会让轮询变成拉日志。这里直接推送 + 单独存一份有界快照，打开面板时能补历史。
    */
-  const shellTranscripts = new Map<string, ShellTranscript>()
+  const shellHistory = new ShellHistoryStore()
+  // 退出前把防抖中的输出刷出去：最后几百毫秒的日志不该丢。
+  app.on('will-quit', () => shellHistory.dispose())
   /**
    * 可见页面：渲染层挖洞报矩形，主进程把原生 WebContentsView 贴上去。
    *
@@ -584,9 +606,83 @@ app.whenReady().then(() => {
   ipcMain.handle(PAGE_IPC.SET_LAYOUT, (_event, layout: PageViewLayout): void => {
     pageService.applyLayout(layout)
   })
+  ipcMain.handle(PAGE_NAV_IPC.NAVIGATE, async (_event, sessionId: unknown, url: unknown): Promise<PageViewState | null> => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    if (typeof url !== 'string') throw new Error('地址无效')
+    await pageService.navigate(sessionId, url)
+    return pageService.currentState(sessionId)
+  })
+  ipcMain.handle(PAGE_NAV_IPC.RELOAD, async (_event, sessionId: unknown): Promise<PageViewState | null> => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    await pageService.reload(sessionId)
+    return pageService.currentState(sessionId)
+  })
+  ipcMain.handle(PAGE_NAV_IPC.BACK, async (_event, sessionId: unknown): Promise<PageViewState | null> => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    await pageService.goBack(sessionId)
+    return pageService.currentState(sessionId)
+  })
+  ipcMain.handle(PAGE_NAV_IPC.FORWARD, async (_event, sessionId: unknown): Promise<PageViewState | null> => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    await pageService.goForward(sessionId)
+    return pageService.currentState(sessionId)
+  })
+  ipcMain.handle(PAGE_NAV_IPC.NEW_TAB, async (_event, sessionId: unknown): Promise<PageViewState> => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    return pageService.newTab(sessionId)
+  })
+  ipcMain.handle(PAGE_NAV_IPC.STATE, (_event, sessionId: unknown): PageViewState | null => {
+    if (typeof sessionId !== 'string' || !sessionId) return null
+    return pageService.currentState(sessionId)
+  })
+  ipcMain.handle(
+    PAGE_NAV_IPC.SELECT_TAB,
+    async (_event, sessionId: unknown, pageId: unknown): Promise<PageViewState | null> => {
+      if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+      if (typeof pageId !== 'string' || !pageId) throw new Error('标签 ID 无效')
+      return pageService.selectTab(sessionId, pageId)
+    },
+  )
+  ipcMain.handle(
+    PAGE_NAV_IPC.CLOSE_TAB,
+    async (_event, sessionId: unknown, pageId: unknown): Promise<PageViewState | null> => {
+      if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+      if (typeof pageId !== 'string' || !pageId) throw new Error('标签 ID 无效')
+      await pageService.close(sessionId, pageId)
+      return pageService.currentState(sessionId)
+    },
+  )
+  ipcMain.handle(PAGE_PICK_IPC.PICK, async (_event, sessionId: unknown): Promise<PickedElement | null> => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    return pageService.pick(sessionId)
+  })
+  ipcMain.handle(
+    PAGE_PICK_IPC.SET_ANNOTATIONS,
+    async (
+      _event,
+      sessionId: unknown,
+      items: unknown,
+    ): Promise<number> => {
+      if (typeof sessionId !== 'string' || !sessionId) return 0
+      const list = Array.isArray(items)
+        ? items.filter(
+            (item): item is { selector: string; label: string } =>
+              typeof item === 'object' &&
+              item !== null &&
+              typeof (item as { selector?: unknown }).selector === 'string',
+          )
+        : []
+      return pageService.setAnnotations(sessionId, list)
+    },
+  )
+  ipcMain.handle(PAGE_PICK_IPC.CANCEL, async (_event, sessionId: unknown): Promise<boolean> => {
+    if (typeof sessionId !== 'string' || !sessionId) return false
+    return pageService.cancelPick(sessionId)
+  })
 
-  ipcMain.handle(SHELL_IPC.TRANSCRIPT, (_event, sessionId: string): ShellTranscript => {
-    return shellTranscripts.get(sessionId) ?? emptyShellTranscript(sessionId)
+  ipcMain.handle(SHELL_IPC.HISTORY, (_event, sessionId: unknown): ShellHistory => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    return shellHistory.get(sessionId)
   })
   const runSessions = new Map<string, string>()
   /** 会话是否有 run 在跑：渲染层改步骤时需要这道主进程校验，不只靠前端禁用。 */
@@ -641,6 +737,17 @@ app.whenReady().then(() => {
         return pageService.evaluateScript(request.payload.sessionId, request.payload.script)
       case 'pageClose':
         return pageService.close(request.payload.sessionId)
+      case 'pageTabs': {
+        const { sessionId, action, pageId } = request.payload
+        if (action === 'list') return pageService.currentState(sessionId)
+        if (action === 'select') {
+          if (!pageId) return null
+          return pageService.selectTab(sessionId, pageId)
+        }
+        if (!pageId) return null
+        await pageService.close(sessionId, pageId)
+        return pageService.currentState(sessionId)
+      }
       case 'approval':
       case 'askUser':
       case 'planApproval':
@@ -665,16 +772,49 @@ app.whenReady().then(() => {
     }
   })
   runtime.onEvent((event) => {
-    // shell 输出只用于展示：不进轮询队列，直接推给渲染层并累积成只读快照。
+    // 执行记录只用于展示：不进轮询队列，直接推给渲染层并写入本会话的落盘记录。
+    if (event.type === 'shell.command.start') {
+      const started = shellHistory.begin(event.sessionId, {
+        id: event.commandId,
+        command: event.command,
+        source: event.source,
+        startedAt: event.startedAt,
+      })
+      pushToRenderers(SHELL_PUSH.COMMAND, {
+        sessionId: event.sessionId,
+        kind: 'start',
+        entry: started.entry,
+        dropped: started.dropped,
+      })
+      return
+    }
+
     if (event.type === 'shell.output') {
-      shellTranscripts.set(
-        event.sessionId,
-        appendShellTranscript(
-          shellTranscripts.get(event.sessionId) ?? emptyShellTranscript(event.sessionId),
-          event.chunk,
-        ),
-      )
-      pushToRenderers(SHELL_PUSH.OUTPUT, { sessionId: event.sessionId, chunk: event.chunk })
+      const appended = shellHistory.append(event.sessionId, event.commandId, event.chunk)
+      if (!appended) return
+      pushToRenderers(SHELL_PUSH.COMMAND, {
+        sessionId: event.sessionId,
+        kind: 'chunk',
+        id: appended.entry.id,
+        chunk: event.chunk,
+        outputTruncated: appended.entry.outputTruncated,
+      })
+      return
+    }
+
+    if (event.type === 'shell.command.end') {
+      const ended = shellHistory.end(event.sessionId, event.commandId, {
+        status: event.status,
+        exitCode: event.exitCode,
+        endedAt: event.endedAt,
+        ...(event.cwd ? { cwd: event.cwd } : {}),
+      })
+      if (!ended) return
+      pushToRenderers(SHELL_PUSH.COMMAND, {
+        sessionId: event.sessionId,
+        kind: 'end',
+        entry: ended,
+      })
       return
     }
 
@@ -856,6 +996,10 @@ app.whenReady().then(() => {
   registerMediaProtocol(mediaResolver)
   registerMemoryIpc(memoryStore)
   registerSkillIpc(skillStore, projectStore)
+  registerAnalysisIpc(analysisService, expertStore)
+  // 启动对账：主进程重启意味着所有子会话都已结束，把「运行中」的任务标成阻塞，
+  // 绝不自动重派写任务。
+  analysisService.reconcileAll()
   registerMcpIpc(mcpStore)
 
   projectWatcher.sync(projectStore.listProjects())

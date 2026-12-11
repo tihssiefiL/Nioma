@@ -264,14 +264,14 @@ describe('PersistentShell output listener', () => {
     const pending = shell.run('ls')
     await tick()
     fake.stream('a.txt\nb.t')
-    // 先看到跑的是什么；只有收完整的一行才发出，末尾半行留在缓冲里。
-    expect(chunks.join('')).toBe('$ ls\na.txt\n')
+    // 命令头由执行记录单独展示；这里只发命令真正打印的整行，末尾半行留在缓冲里。
+    expect(chunks.join('')).toBe('a.txt\n')
 
     fake.finish('xt', 0, cwd)
     await pending
 
     const shown = chunks.join('')
-    expect(shown).toBe('$ ls\na.txt\nb.txt\n')
+    expect(shown).toBe('a.txt\nb.txt\n')
     expect(shown).not.toContain('__NIOMA_DONE_')
   })
 
@@ -289,11 +289,11 @@ describe('PersistentShell output listener', () => {
     fake.stream('hi\n')
     fake.stream(`__NIOMA_DONE_${token}__0|`)
     // 标记行还没收到换行，不能当成命令输出露出去。
-    expect(chunks.join('')).toBe('$ echo hi\nhi\n')
+    expect(chunks.join('')).toBe('hi\n')
 
     fake.stream(`${cwd}\n`)
     await pending
-    expect(chunks.join('')).toBe('$ echo hi\nhi\n')
+    expect(chunks.join('')).toBe('hi\n')
   })
 
   it('flushes a trailing line without a newline when the command ends', async () => {
@@ -305,11 +305,11 @@ describe('PersistentShell output listener', () => {
     const pending = shell.run('printf x')
     await tick()
     fake.stream('no-newline')
-    expect(chunks.join('')).toBe('$ printf x\n')
+    expect(chunks.join('')).toBe('')
 
     fake.finish('', 0, cwd)
     await pending
-    expect(chunks.join('')).toBe('$ printf x\nno-newline\n')
+    expect(chunks.join('')).toBe('no-newline\n')
   })
 
   it('flushes partial output when the shell is reset mid-command', async () => {
@@ -325,7 +325,7 @@ describe('PersistentShell output listener', () => {
     const result = await pending
 
     expect(result.cancelled).toBe(true)
-    expect(chunks.join('')).toBe('$ sleep 100\npartial')
+    expect(chunks.join('')).toBe('partial')
   })
 
   it('stops emitting once the listener is cleared', async () => {
@@ -340,8 +340,8 @@ describe('PersistentShell output listener', () => {
     fake.finish('b.txt', 0, cwd)
     await pending
 
-    // 命令头在解绑之前就已经发出去了，之后的输出不再追加。
-    expect(chunks.join('')).toBe('$ ls\n')
+    // 解绑之后到达的输出不再追加。
+    expect(chunks.join('')).toBe('')
   })
 })
 

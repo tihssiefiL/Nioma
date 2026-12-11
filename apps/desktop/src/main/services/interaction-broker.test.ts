@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  AUTO_ALL_SIGNATURE,
   createHostRequest,
   type ApprovalAnswer,
   type AskUserAnswer,
@@ -577,6 +578,111 @@ describe('session grants', () => {
     expect(broker.listGrants('other-session')).toEqual([])
 
     broker.clearSession('session-1')
+    expect(broker.listGrants('session-1')).toEqual([])
+  })
+})
+
+describe('完全自动模式', () => {
+  it('自动批准命令审批，不建待处理项，但留下审计事实', async () => {
+    const { broker, events, settled } = setup()
+    expect(broker.setAutoMode('session-1', true)).toBe(true)
+    expect(broker.isAutoMode('session-1')).toBe(true)
+
+    const answer = (await broker.handleHostRequest(
+      createHostRequest('a1', 'approval', approvalPayload()),
+    )) as ApprovalAnswer
+
+    expect(answer).toEqual({ decision: 'once', source: 'auto' })
+    // 没有弹层：渲染层不会收到任何请求，用户也就没有可点的东西。
+    expect(events.filter((event) => event.type === 'interaction.requested')).toHaveLength(0)
+    expect(broker.hasPending()).toBe(false)
+    // 审计仍然完整：这条命令确实被批准过，只是批准人不是用户。
+    expect(settled).toHaveLength(1)
+    expect(settled[0]).toMatchObject({
+      kind: 'approval',
+      verdict: 'approved',
+      source: 'auto',
+      tool: 'bash',
+      waitedMs: 0,
+    })
+  })
+
+  it('Agent 提问回答“用户跳过”，让工具按默认判断继续', async () => {
+    const { broker, events, settled } = setup()
+    broker.setAutoMode('session-1', true)
+
+    const answer = (await broker.handleHostRequest(
+      createHostRequest('q1', 'askUser', askPayload()),
+    )) as AskUserAnswer
+
+    expect(answer).toEqual({ answers: [], source: 'auto' })
+    expect(events.filter((event) => event.type === 'interaction.requested')).toHaveLength(0)
+    expect(settled[0]).toMatchObject({ kind: 'ask_user', verdict: 'unanswered', source: 'auto' })
+  })
+
+  it('执行方案直接通过，不进入方案门禁', async () => {
+    const { broker, events, settled } = setup()
+    broker.setAutoMode('session-1', true)
+
+    const answer = (await broker.handleHostRequest(
+      createHostRequest('p1', 'planApproval', planPayload()),
+    )) as PlanAnswer
+
+    expect(answer).toEqual({ decision: 'approve', source: 'auto' })
+    expect(events.filter((event) => event.type === 'interaction.requested')).toHaveLength(0)
+    expect(settled[0]).toMatchObject({ kind: 'plan', verdict: 'approved', source: 'auto' })
+  })
+
+  it('只影响本会话：另一个会话照旧弹审批', async () => {
+    const { broker, events } = setup()
+    broker.setAutoMode('session-1', true)
+
+    void broker.handleHostRequest(
+      createHostRequest('a2', 'approval', approvalPayload({ sessionId: 'session-2' })),
+    )
+    const requested = events.filter((event) => event.type === 'interaction.requested')
+    expect(requested).toHaveLength(1)
+    expect(broker.listPending()).toHaveLength(1)
+  })
+
+  it('作为一条可撤回的授权出现在清单里', async () => {
+    const { broker } = setup()
+    broker.setAutoMode('session-1', true)
+
+    const grant = broker.listGrants('session-1').find((item) => item.kind === 'auto-all')
+    expect(grant).toMatchObject({
+      signature: AUTO_ALL_SIGNATURE,
+      kind: 'auto-all',
+      ruleTitle: '完全自动模式',
+    })
+
+    // 与其它授权同一条撤回路径：撤回后立刻恢复逐项询问。
+    expect(broker.revokeGrant('session-1', AUTO_ALL_SIGNATURE)).toBe(true)
+    expect(broker.isAutoMode('session-1')).toBe(false)
+    expect(broker.listGrants('session-1')).toEqual([])
+  })
+
+  it('关掉开关不会替已经在等的弹层做决定', async () => {
+    const { broker } = setup()
+    const pending = broker.handleHostRequest(
+      createHostRequest('a1', 'approval', approvalPayload()),
+    )
+    expect(broker.hasPending()).toBe(true)
+
+    // 开关是在弹层出现之后才关掉的：那个请求仍然等用户自己回答。
+    broker.setAutoMode('session-1', true)
+    broker.setAutoMode('session-1', false)
+    expect(broker.hasPending()).toBe(true)
+
+    broker.respond('a1', { decision: 'deny' })
+    expect(await pending).toEqual({ decision: 'deny', source: 'user' })
+  })
+
+  it('会话删除时一并清除', async () => {
+    const { broker } = setup()
+    broker.setAutoMode('session-1', true)
+    broker.clearSession('session-1')
+    expect(broker.isAutoMode('session-1')).toBe(false)
     expect(broker.listGrants('session-1')).toEqual([])
   })
 })

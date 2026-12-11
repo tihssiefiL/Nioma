@@ -2,11 +2,22 @@ import type {
   AttachmentInfo,
   ChangedFile,
   ContextUsage,
+  PickedElementRef,
   RuntimeEvent,
   ToolStep,
   TurnRecord,
 } from '@nioma/protocol'
-import type { ChatMessage, ChatStatus } from '../atoms/chat-atoms'
+import type { ChatMessage, ChatStatus, ThinkingBreak } from '../atoms/chat-atoms'
+
+/**
+ * 在消息上记一个思考分段点；相同偏移不重复记，段与段之间必须有实际思考文本，
+ * 否则连续的工具事件会把思考切成空段。
+ */
+function upsertThinkingBreak(message: ChatMessage, offset: number, afterSteps: number): ThinkingBreak[] {
+  const breaks = message.thinkingBreaks ?? []
+  if (breaks.some((entry) => entry.offset === offset)) return breaks
+  return [...breaks, { offset, afterSteps }]
+}
 
 /**
  * Per-session chat state machine. The renderer keeps one state per session so
@@ -21,6 +32,12 @@ export interface SessionChatState {
   error: string
   toolSteps: ToolStep[]
   changes: ChangedFile[]
+  /**
+   * 进行中轮次的实时改动，来自 `run.change`。与 `changes` 分开：
+   * 后者是上一轮结束后的权威总账（也是撤销的锚点），前者只在本轮运行时存在，
+   * 轮次一结束就清空，避免两套数据在界面上并存。
+   */
+  liveChanges: ChangedFile[]
   /** Latest finished turn id — the revert anchor for this session. */
   turnId: string | null
   /** When the current (or last) run began; seeds the streaming message's clock. */
@@ -51,6 +68,7 @@ export function createSessionChat(): SessionChatState {
     error: '',
     toolSteps: [],
     changes: [],
+    liveChanges: [],
     turnId: null,
     startedAt: null,
     compacting: false,
@@ -66,6 +84,7 @@ export function appendUserTurn(
   text: string,
   turnId: string,
   attachments: AttachmentInfo[] = [],
+  pickedElements?: PickedElementRef[],
 ): SessionChatState {
   const next = [...state.messages]
   next.push(
@@ -75,6 +94,8 @@ export function appendUserTurn(
       text,
       turnId,
       ...(attachments.length > 0 ? { attachments } : {}),
+      // 元素跟消息一起存：历史记录要能回答「当时指的是哪个元素」。
+      ...(pickedElements && pickedElements.length > 0 ? { pickedElements } : {}),
     },
     {
       id: `a-${turnId}`,
@@ -148,6 +169,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     return {
       ...state,
       toolSteps: [],
+      liveChanges: [],
       status: 'streaming',
       startedAt: event.startedAt,
       contextNotice: '',
@@ -195,11 +217,36 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
   if (event.type === 'run.tool') {
     const index = state.toolSteps.findIndex((step) => step.id === event.step.id)
     if (index === -1) {
-      return { ...state, toolSteps: [...state.toolSteps, event.step] }
+      const toolSteps = [...state.toolSteps, event.step]
+      // 新步骤出现在已有思考之后：在 thinking 串上记一个分段点，渲染层把
+      // 「思考→工具→思考」交错排列。重复的步骤更新（status/output 变化）
+      // 不产生新分段点，否则思考会被同一工具切成好几段。
+      const last = state.messages[state.messages.length - 1]
+      const breaks =
+        last?.role === 'assistant' && last.thinking
+          ? upsertThinkingBreak(last, last.thinking.length, state.toolSteps.length)
+          : undefined
+      const messages =
+        last && breaks && breaks !== last.thinkingBreaks
+          ? [...state.messages.slice(0, -1), { ...last, thinkingBreaks: breaks }]
+          : state.messages
+      return { ...state, toolSteps, messages }
     }
     const toolSteps = [...state.toolSteps]
     toolSteps[index] = event.step
     return { ...state, toolSteps }
+  }
+
+  // 流式改动增量：按路径合并，同一文件多次写入只留最新一版（与轮次结束时
+  // 的总账一致，界面上不会出现同一文件两行）。
+  if (event.type === 'run.change') {
+    const liveChanges = [...state.liveChanges]
+    for (const change of event.changes) {
+      const index = liveChanges.findIndex((item) => item.path === change.path)
+      if (index === -1) liveChanges.push(change)
+      else liveChanges[index] = change
+    }
+    return { ...state, liveChanges }
   }
 
   // 刷新后的恢复快照：重建而不是追加。快照是累计视图，它之前的增量已被
@@ -214,6 +261,9 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
         text: event.input,
         turnId: event.runId,
         ...(event.attachments.length > 0 ? { attachments: event.attachments } : {}),
+        ...(event.pickedElements && event.pickedElements.length > 0
+          ? { pickedElements: event.pickedElements }
+          : {}),
       },
       {
         id: `a-${event.runId}`,
@@ -231,6 +281,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
       status: 'streaming',
       error: '',
       toolSteps: event.steps,
+      liveChanges: event.changes ?? [],
       startedAt: event.startedAt,
       ...(event.compacting ? { compacting: true } : {}),
     }
@@ -286,25 +337,39 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     return { ...state, messages }
   }
 
-  // shell 输出只走独立的推送通道，不进会话状态机；主进程已经把它从轮询队列里
+  // 执行记录只走独立的推送通道，不进会话状态机；主进程已经把它从轮询队列里
   // 摘掉，这里显式返回，避免它被当成 run.finished 去结算一轮对话。
-  if (event.type === 'shell.output') return state
+  if (
+    event.type === 'shell.output' ||
+    event.type === 'shell.command.start' ||
+    event.type === 'shell.command.end'
+  ) {
+    return state
+  }
 
   // run.finished
   const status: ChatStatus = event.status === 'running' ? 'failed' : event.status
   // Reasoning: the runtime's canonical text wins; otherwise keep what streamed.
   // A turn that failed before its transcript was readable may report none, and
   // dropping the visible reasoning then would be a lie about what was shown.
-  const streamedThinking = state.messages.find(
+  const streamedMessage = state.messages.find(
     (message) => message.role === 'assistant' && message.turnId === event.runId,
-  )?.thinking
+  )
+  const streamedThinking = streamedMessage?.thinking
   const thinking = (event.thinking ?? streamedThinking ?? '').trim()
+  // 分段点只在流式思考与 canonical 全文一致时有效：恢复快照等路径拼出的
+  // canonical 与流式不同，偏移就对不上位置，宁可退回单块也不能乱插分段。
+  const breaks =
+    streamedMessage?.thinkingBreaks && streamedThinking !== undefined && thinking === streamedThinking.trim()
+      ? streamedMessage.thinkingBreaks
+      : undefined
   const reasoning: Pick<
     ChatMessage,
     'thinking' | 'thinkingChars' | 'thinkingRedacted'
-  > = {
+  > & { thinkingBreaks?: ThinkingBreak[] } = {
     ...(thinking ? { thinking, thinkingChars: thinking.length } : {}),
     ...(event.thinkingRedacted ? { thinkingRedacted: true } : {}),
+    ...(breaks ? { thinkingBreaks: breaks } : {}),
   }
   const state1: SessionChatState = {
     ...state,
@@ -312,6 +377,9 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     changes: event.changes ?? [],
     turnId: event.runId,
     toolSteps: event.steps ?? state.toolSteps,
+    // 轮次一结束，实时列表就让位给 `changes` 的总账；两套并存只会让人
+    // 分不清哪一份是最终结果（也影响撤销锚点的判断）。
+    liveChanges: [],
     // Safety net: an automatic compaction can never outlive its run (a manual
     // one never emits run.finished), so a finished run always releases the
     // composer even if Pi dropped a compaction_end on the way out.
@@ -374,6 +442,7 @@ function turnsToMessages(turns: readonly TurnRecord[]): ChatMessage[] {
       text: turn.input,
       turnId: turn.id,
       ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
+      ...(turn.pickedElements?.length ? { pickedElements: turn.pickedElements } : {}),
     },
     {
       id: `a-${turn.id}`,
@@ -418,6 +487,7 @@ export function applyHistory(state: SessionChatState, turns: TurnRecord[]): Sess
     messages: [...restored, ...liveOnly],
     changes: liveOnly.length > 0 ? state.changes : (lastTurn?.changes ?? []),
     toolSteps: liveOnly.length > 0 ? state.toolSteps : (lastTurn?.steps ?? []),
+    liveChanges: liveOnly.length > 0 ? state.liveChanges : [],
     turnId: liveOnly.length > 0 ? state.turnId : (lastTurn?.id ?? null),
     ...(restoredContext && !state.context ? { context: restoredContext } : {}),
   }
@@ -442,6 +512,7 @@ export function replaceWithHistory(
     messages: turnsToMessages(turns),
     changes: lastTurn?.changes ?? [],
     toolSteps: lastTurn?.steps ?? [],
+    liveChanges: [],
     turnId: lastTurn?.id ?? null,
     error: '',
     ...(restoredContext ? { context: restoredContext } : {}),

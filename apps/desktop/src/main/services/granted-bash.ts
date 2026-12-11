@@ -187,14 +187,22 @@ export interface BashGovernance {
   approve: (input: BashApprovalInput) => Promise<ApprovalAnswer>
   audit?: (entry: AuditEntry) => void
   /**
-   * 展示用：命令即将执行（面板据此打一行命令头）。
+   * 展示用：命令开始真正执行（面板据此开一条执行记录）。
    *
    * 与 `audit` 不同，它在 allow 的命令上也会调用 —— 面板要看到的是“跑了什么”，
-   * 而不是“哪些被拦了”。
+   * 而不是“哪些被拦了”。放在执行前而不是函数入口：被策略拒绝、或用户拒绝的
+   * 命令并没有真的跑，不该在记录里留下一条空命令。
    */
   onCommandStart?: (command: string) => void
   /** 展示用：输出片段。与模型拿到的 onData 同源，不另做一份采集。 */
   onCommandOutput?: (chunk: string) => void
+  /**
+   * 展示用：命令结束。
+   *
+   * `failed` 表示执行链路自己抛了错（被拒、spawn 失败等），此时没有可信的
+   * 退出码；`cancelled` 表示被取消信号打断。二者只影响记录的状态与颜色。
+   */
+  onCommandEnd?: (info: { exitCode: number | null; failed?: boolean; cancelled?: boolean }) => void
 }
 
 function auditDecision(
@@ -271,9 +279,6 @@ export function createGrantedBashTool(
         const workdir = cwd || root
         assertInsideGrant(workdir, grants)
 
-        // 展示用旁挂：命令头在这里打，输出挂在同一条 onData 上，所以人看到的
-        // 和模型拿到的是同一份数据，不会各自漂移。没有监听者时零开销。
-        governance?.onCommandStart?.(command)
         const displayOptions = governance?.onCommandOutput
           ? {
               ...options,
@@ -378,7 +383,22 @@ export function createGrantedBashTool(
                 redactSecrets(assessment.normalized),
               )}\n${inner}`
             : inner
-          return local.exec(registered, workdir, displayOptions)
+          // 展示用旁挂：命令开始 + 输出 + 结束都从这一条真实执行链路旁挂出去，
+          // 人看到的和模型拿到的是同一份数据，不会各自漂移。没有监听者时零开销。
+          governance?.onCommandStart?.(command)
+          return local.exec(registered, workdir, displayOptions).then(
+            (result) => {
+              governance?.onCommandEnd?.({
+                exitCode: result.exitCode,
+                ...(result.exitCode === null ? { cancelled: true } : {}),
+              })
+              return result
+            },
+            (error: unknown) => {
+              governance?.onCommandEnd?.({ exitCode: null, failed: true })
+              throw error
+            },
+          )
         }
 
         if (!sandboxed) return run(baseWriteRoots, baseWriteLiterals)

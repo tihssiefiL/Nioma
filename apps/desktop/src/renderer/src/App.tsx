@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { ChannelPublic } from '@nioma/protocol'
-import { activeSessionIdAtom, modeAtom } from './atoms/session-atoms'
+import { activeSessionIdAtom, modeAtom, sessionsAtom } from './atoms/session-atoms'
 import {
   DEFAULT_SIDEBAR_WIDTH,
   MAX_SIDEBAR_WIDTH,
@@ -21,6 +21,8 @@ import {
 } from './atoms/interaction-atoms'
 import { markSessionUnviewed, markSessionViewed } from './atoms/session-status-atoms'
 import { ChatView } from './components/ChatView'
+import { AnalysisFlow } from './components/AnalysisFlow'
+import { pushRuntimeEvent } from './atoms/chat-atoms'
 import { InteractionOverlay } from './components/InteractionOverlay'
 import { SearchDialog } from './components/SearchDialog'
 import { MessageHost } from './components/MessageHost'
@@ -33,8 +35,8 @@ import { SidePanel } from './components/SidePanel'
 import { ResizeHandle } from './components/ResizeHandle'
 import { useAppCommands } from './lib/app-commands'
 import { subscribeAgentEvents } from './lib/agent-events'
-import { applyTheme, watchSystemTheme } from './lib/theme'
-import { ConfirmHost, NotificationHost } from './ui'
+import { applyTheme, resolveTheme, systemPrefersDark, watchSystemTheme } from './lib/theme'
+import { ConfirmHost, NotificationHost, Tooltip } from './ui'
 import { playTaskCue, type TaskCue } from './lib/task-sound'
 
 type View = 'chat' | 'settings'
@@ -69,17 +71,59 @@ function GearIcon(): React.JSX.Element {
   )
 }
 
+function SunIcon(): React.JSX.Element {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+    </svg>
+  )
+}
+
+function MoonIcon(): React.JSX.Element {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" />
+    </svg>
+  )
+}
+
 export function App(): React.JSX.Element {
   const [view, setView] = useState<View>('chat')
   const [state, setState] = useState<PingState>('checking')
-  const [runtime, setRuntime] = useState('checking')
   // null = still loading; empty = first run, show the onboarding wizard.
   const [channels, setChannels] = useState<ChannelPublic[] | null>(null)
-  const [themeMode] = useAtom(themeModeAtom)
+  const [themeMode, setThemeMode] = useAtom(themeModeAtom)
+  // system 模式下图标要跟着系统外观走：media query 变化不触发 React 重绘，
+  // 所以把“系统当前是不是深色”提成 state，在下面的监听里同步。
+  const [systemDark, setSystemDark] = useState(() => systemPrefersDark())
   const [sidePanelWidth, setSidePanelWidth] = useAtom(sidePanelWidthAtom)
   const [sidebarWidth, setSidebarWidth] = useAtom(sidebarWidthAtom)
   const [mode, setMode] = useAtom(modeAtom)
   const activeSessionId = useAtomValue(activeSessionIdAtom)
+  const sessions = useAtomValue(sessionsAtom)
+  // 需求分析会话走专用面板：它的「消息」是提案与计划版本，不是普通对话。
+  const activeSession = sessions.find((item) => item.id === activeSessionId) ?? null
   const taskSoundSettings = useAtomValue(taskSoundSettingsAtom)
   const [taskAlertsMuted, setTaskAlertsMuted] = useAtom(taskAlertsMutedAtom)
   // Event subscriptions live outside React's render cycle; refs keep the
@@ -167,6 +211,11 @@ export function App(): React.JSX.Element {
     }
 
     const unsubscribe = subscribeAgentEvents((event) => {
+      // 聊天缓存是应用级状态：路由必须挂在常驻的 App 上，而不是某个视图里。
+      // 放在 ChatView 时，一旦打开的是需求分析面板（ChatView 未挂载），子会话
+      // 的 run.finished 就没人消费，侧栏会永远显示「执行中」。
+      pushRuntimeEvent(event)
+
       if (event.type === 'interaction.requested') {
         addInteraction(event.interaction)
         notifyTaskCue('waiting')
@@ -227,8 +276,23 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     applyTheme(themeMode)
     if (themeMode !== 'system') return
-    return watchSystemTheme(() => applyTheme('system'))
+    return watchSystemTheme(() => {
+      setSystemDark(systemPrefersDark())
+      applyTheme('system')
+    })
   }, [themeMode])
+
+  // 侧栏底部的主题按钮：一按就在深/浅之间切，system 模式下先落到“与当前观感相反”的
+  // 显式主题——三档（深色/浅色/跟随系统）的完整选择仍在设置里。
+  const resolvedTheme = resolveTheme(themeMode, systemDark)
+  const nextTheme = resolvedTheme === 'dark' ? 'light' : 'dark'
+  function toggleTheme(): void {
+    setThemeMode(nextTheme)
+    // 立刻生效，不等 effect：切主题是即时观感动作，不能慢一帧。
+    applyTheme(nextTheme)
+    setSystemDark(systemPrefersDark())
+    void window.nioma.ui.set({ theme: nextTheme }).catch(() => undefined)
+  }
 
   // Without this guard, dropping a file outside a handled zone would
   // navigate the whole window to file:// and lose the app state.
@@ -269,23 +333,6 @@ export function App(): React.JSX.Element {
       })
       .catch(() => {
         if (!cancelled) setState('failed')
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [])
-
-  useEffect(() => {
-    let cancelled = false
-
-    window.nioma
-      .runtimeState()
-      .then((value) => {
-        if (!cancelled) setRuntime(value.status)
-      })
-      .catch(() => {
-        if (!cancelled) setRuntime('failed')
       })
 
     return () => {
@@ -357,28 +404,38 @@ export function App(): React.JSX.Element {
         <SessionList />
 
         <div className="sidebar-footer">
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="设置"
-            title="设置 (⌘,)"
-            onClick={() => setView('settings')}
-          >
-            <GearIcon />
-          </button>
-          <button
-            type="button"
-            className={`icon-button task-alert-bell${taskAlertsMuted ? ' is-muted' : ''}`}
-            aria-label={taskAlertsMuted ? '恢复任务提醒' : '静音任务提醒'}
-            aria-pressed={taskAlertsMuted}
-            title={taskAlertsMuted ? '任务提醒已静音，点击恢复' : '点击静音任务提醒'}
-            onClick={() => setTaskAlertsMuted((muted) => !muted)}
-          >
-            <BellIcon muted={taskAlertsMuted} />
-          </button>
-          <div className="sidebar-status">
-            <div className="runtime">runtime: {runtime}</div>
-          </div>
+          <Tooltip label="设置 (⌘,)">
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="设置"
+              onClick={() => setView('settings')}
+            >
+              <GearIcon />
+            </button>
+          </Tooltip>
+          <Tooltip label={nextTheme === 'light' ? '切换到浅色模式' : '切换到深色模式'}>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={nextTheme === 'light' ? '切换到浅色模式' : '切换到深色模式'}
+              onClick={toggleTheme}
+            >
+              {/* 图标画的是“当前生效的主题”，点击去另一半：月亮=现在是深色。 */}
+              {resolvedTheme === 'dark' ? <MoonIcon /> : <SunIcon />}
+            </button>
+          </Tooltip>
+          <Tooltip label={taskAlertsMuted ? '任务提醒已静音，点击恢复' : '点击静音任务提醒'}>
+            <button
+              type="button"
+              className={`icon-button task-alert-bell${taskAlertsMuted ? ' is-muted' : ''}`}
+              aria-label={taskAlertsMuted ? '恢复任务提醒' : '静音任务提醒'}
+              aria-pressed={taskAlertsMuted}
+              onClick={() => setTaskAlertsMuted((muted) => !muted)}
+            >
+              <BellIcon muted={taskAlertsMuted} />
+            </button>
+          </Tooltip>
         </div>
       </aside>
 
@@ -390,7 +447,11 @@ export function App(): React.JSX.Element {
             className="workspace"
             style={{ '--side-panel-width': `${sidePanelWidth}px` } as React.CSSProperties}
           >
-            <ChatView />
+            {activeSession?.flow === 'analysis' ? (
+              <AnalysisFlow session={activeSession} />
+            ) : (
+              <ChatView />
+            )}
             <SidePanel />
           </div>
         )}

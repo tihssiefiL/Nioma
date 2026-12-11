@@ -9,7 +9,13 @@ import {
   UI_SCALE_STEP,
   type ThemeMode,
 } from '@nioma/protocol'
-import { themeModeAtom, uiScaleAtom } from '../atoms/ui-atoms'
+import {
+  DEFAULT_MESSAGE_NAV_MIN_COUNT,
+  messageNavEnabledAtom,
+  messageNavMinCountAtom,
+  themeModeAtom,
+  uiScaleAtom,
+} from '../atoms/ui-atoms'
 import { sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import { applyTheme } from '../lib/theme'
 import {
@@ -18,6 +24,7 @@ import {
   type SessionIndicatorStatus,
   type SessionStatusStyle,
 } from '../lib/session-status'
+import { Checkbox, Select } from '../ui'
 
 const MODE_LABELS: Record<ThemeMode, string> = {
   dark: '深色',
@@ -41,6 +48,9 @@ const STATUS_STYLE_OPTIONS: ReadonlyArray<{
   { value: 'off', label: '不显示', hint: '只保留相对时间，最安静' },
 ]
 
+/** 消息导航的阈值档位：够用且不给人无限细调的负担。 */
+const NAV_COUNT_PRESETS: ReadonlyArray<number> = [3, 5, 10, 15, 20, 30, 50]
+
 /** Legend order matches the priority order used by the indicator. */
 const LEGEND: ReadonlyArray<SessionIndicatorStatus> = [
   'running',
@@ -53,6 +63,12 @@ export function AppearancePanel(): React.JSX.Element {
   const [themeMode, setThemeMode] = useAtom(themeModeAtom)
   const [scale, setScale] = useAtom(uiScaleAtom)
   const [statusStyle, setStatusStyle] = useAtom(sessionStatusStyleAtom)
+  const [navEnabled, setNavEnabled] = useAtom(messageNavEnabledAtom)
+  const [navMinCount, setNavMinCount] = useAtom(messageNavMinCountAtom)
+  // 旧值可能来自被删掉的档位（比如以后改动预设），仍然列出来，避免选择器显示空白。
+  const navCountOptions = NAV_COUNT_PRESETS.includes(navMinCount)
+    ? NAV_COUNT_PRESETS
+    : [...NAV_COUNT_PRESETS, navMinCount].sort((a, b) => a - b)
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -208,6 +224,48 @@ export function AppearancePanel(): React.JSX.Element {
             </span>
           ))}
         </p>
+      </section>
+
+      <section className="settings-block">
+        <header className="settings-block-header">
+          <div>
+            <h2>对话</h2>
+            <p className="muted">
+              右上角的「导航」悬停展开全部消息，点一条直接滚到那条并短暂高亮。消息少时它只是一排比正文还长的列表，所以默认超过 {DEFAULT_MESSAGE_NAV_MIN_COUNT} 条才出现。
+            </p>
+          </div>
+        </header>
+
+        <div className="setting-rows">
+          <div className="setting-row">
+            <div className="setting-row-text">
+              <div className="setting-row-title">显示消息导航</div>
+              <div className="setting-row-hint">关闭后对话右上角不再出现「导航」入口</div>
+            </div>
+            <div className="setting-row-actions">
+              <Checkbox checked={navEnabled} onChange={setNavEnabled}>
+                启用
+              </Checkbox>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-text">
+              <div className="setting-row-title">出现条件</div>
+              <div className="setting-row-hint">
+                消息数超过下面这个值时才显示，当前阈值 {navMinCount} 条
+              </div>
+            </div>
+            <div className="setting-row-actions">
+              <Select
+                aria-label="消息导航出现阈值"
+                value={String(navMinCount)}
+                options={navCountOptions.map((value) => ({ value: String(value), label: `${value} 条` }))}
+                onChange={(value) => setNavMinCount(Number(value))}
+              />
+            </div>
+          </div>
+        </div>
       </section>
     </>
   )

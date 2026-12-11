@@ -1,0 +1,844 @@
+import {
+  MAX_ANALYSIS_ROUNDS,
+  MAX_EXPERTS_PER_ANALYSIS,
+  ANALYSIS_QUESTION_LIMIT,
+  ANALYSIS_REQUIREMENT_LIMIT,
+  pickChannelModel,
+  type AnalysisApproval,
+  type AnalysisAskInput,
+  type AnalysisChangedPush,
+  type AnalysisCreateInput,
+  type AnalysisCreateResult,
+  type AnalysisProposal,
+  type AnalysisStage,
+  type AnalysisState,
+  type ChildRunPolicy,
+  type DelegationOutcome,
+  type DelegationTask,
+  type ExpertProfile,
+  type ImplementationTask,
+  type PlanVersion,
+} from '@nioma/protocol'
+import type { AnalysisStore } from './analysis-store'
+import type { ChannelService } from './channel-service'
+import type { ExpertStore } from './expert-store'
+import type { ProjectSessionStore } from './project-session-store'
+import {
+  buildExecutionTask,
+  buildPlanTask,
+  buildProposalTask,
+  parsePlan,
+  parseProposal,
+  planSummary,
+  renderExecutionReport,
+  toPlanVersion,
+} from './analysis-text'
+
+/**
+ * 派发能力的最小接口。`DelegationService` 结构上满足它，测试则替换成假实现——
+ * 让服务依赖一个窄接口，而不是整个委派实现。
+ */
+export interface AnalysisDispatcher {
+  delegateWith(input: {
+    sessionId: string
+    runId: string
+    items: DelegationTask[]
+    timeoutMs?: number
+    policy: ChildRunPolicy | ChildRunPolicy[]
+  }): Promise<DelegationOutcome[]>
+  cancelForRun(runId: string): Promise<void>
+}
+
+export interface AnalysisServiceDeps {
+  store: ProjectSessionStore
+  analysis: AnalysisStore
+  experts: ExpertStore
+  delegation: AnalysisDispatcher
+  channels: ChannelService
+  /** 阶段变化时通知渲染层重拉状态；渲染层不拼装增量。 */
+  onChanged?: (push: AnalysisChangedPush) => void
+  now?: () => number
+  maxExperts?: number
+  maxRounds?: number
+}
+
+/** 专家提案可用的工具（分析阶段一律只读）。 */
+const ANALYSIS_TOOL_ALLOW = ['read', 'grep', 'find', 'web_search', 'web_fetch', 'skill']
+
+/** 协调者只做汇总，不需要任何写能力；读工具留给它核对项目事实。 */
+const COORDINATOR_ROLE = [
+  '你是这次需求分析的协调者，负责把专家提案汇总成一份可审阅的实施计划。',
+  '你只做计划，不修改任何文件，也不派发子会话。',
+  '任务必须能被单独验收；无法判断的事情写进 assumptions 或 risks。',
+  '不要声称任何测试已经通过：分析阶段没有执行过命令。',
+].join('\n')
+
+/** 分析阶段的会话标题预算，与自动标题一致。 */
+const TITLE_CHAR_LIMIT = 30
+
+/**
+ * 需求分析流程的主进程状态机。
+ *
+ * 职责边界（设计文档 3.2 / 6.2）：
+ * - **模型管语言**：措辞、汇总、计划正文都由子会话产出。
+ * - **主进程管状态**：阶段转换、版本号、审批绑定、派发与上限。审批入口只存在于
+ *   IPC，模型即使被提示词说服，也调不到它。
+ *
+ * 派发复用 `DelegationService.delegateWith`：专家与协调者都是真实子会话，可以点开
+ * 看完整过程。这里用它的「派发→等待→决策」语义，因为分析与讨论天然是这个形状，
+ * 与执行阶段需要的 DAG 异步调度不是一回事。
+ */
+export class AnalysisService {
+  /** 每个会话串行执行：并行的两次「生成计划」会各写一版，版本号必然撞车。 */
+  private readonly chains = new Map<string, Promise<unknown>>()
+  /** 当前派发批次，取消时按它传播到子会话。 */
+  private readonly activeRuns = new Map<string, string>()
+  private seq = 0
+
+  constructor(private readonly deps: AnalysisServiceDeps) {}
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)()
+  }
+
+  private maxExperts(): number {
+    return this.deps.maxExperts ?? MAX_EXPERTS_PER_ANALYSIS
+  }
+
+  private maxRounds(): number {
+    return this.deps.maxRounds ?? MAX_ANALYSIS_ROUNDS
+  }
+
+  /**
+   * 等待该会话当前排队的操作结束。
+   *
+   * 派发是后台跑的（一轮评估要几次模型调用，IPC 不能一直挂着），所以调用方
+   * 需要一个确定的「本轮结束」信号：测试靠它断言结果，退出前靠它排空。
+   */
+  async whenIdle(sessionId: string): Promise<void> {
+    await this.chains.get(sessionId)
+  }
+
+  getState(sessionId: string): AnalysisState {
+    const state = this.deps.analysis.get(sessionId)
+    if (!state) throw new Error('这次需求分析不存在，可能已被删除')
+    return state
+  }
+
+  /**
+   * 创建一次需求分析。
+   *
+   * 立即返回初始状态，专家评估在后台跑：一轮评估是几次模型调用，让 IPC 一直挂着
+   * 会让界面误以为卡死，也会挡住用户点「取消」。
+   */
+  create(input: AnalysisCreateInput): AnalysisCreateResult {
+    const requirement = (input.requirement ?? '').trim()
+    if (!requirement) throw new Error('需求不能为空')
+    if (requirement.length > ANALYSIS_REQUIREMENT_LIMIT) {
+      throw new Error(`需求太长，最多 ${ANALYSIS_REQUIREMENT_LIMIT} 字`)
+    }
+
+    const project = this.deps.store.getProject(input.projectId)
+    if (!project) throw new Error('项目不存在，请先导入项目')
+
+    const experts = this.resolveExperts(input.expertIds)
+    const channels = this.deps.channels.list()
+    const channel = input.channelId
+      ? channels.find((item) => item.id === input.channelId)
+      : undefined
+    const target = channel ?? channels[0]
+    if (!target) throw new Error('还没有可用的模型渠道，请先在设置里添加')
+
+    const session = this.deps.store.createSession({
+      projectId: project.id,
+      mode: 'agent',
+      title: input.title?.trim() || truncate(requirement.replace(/\s+/g, ' '), TITLE_CHAR_LIMIT),
+      channelId: target.id,
+      modelId: pickChannelModel(target.models, input.modelId),
+      flow: 'analysis',
+    })
+
+    const now = this.now()
+    const state: AnalysisState = {
+      sessionId: session.id,
+      stage: 'analyzing',
+      requirement,
+      expertIds: experts.map((expert) => expert.id),
+      proposals: [],
+      versions: [],
+      rounds: 0,
+      createdAt: now,
+      updatedAt: now,
+    }
+    this.save(state)
+    this.run(session.id, () => this.collectProposals(session.id, experts, requirement))
+    return { sessionId: session.id, state }
+  }
+
+  /**
+   * 用户追问，或要求专家就某个问题讨论。
+   *
+   * 允许在计划待确认时提问：那时当前草案会失效（版本号已用掉的不回退），
+   * 因为基于新信息的计划必须重新生成，不能让旧审批悄悄作废。
+   */
+  ask(input: AnalysisAskInput): Promise<AnalysisState> {
+    // 也允许从 failed 重来：一次渠道抖动不该让整次分析只能放弃。
+    const state = this.requireStage(input.sessionId, ['analyzing', 'awaiting_approval', 'failed'])
+    const question = (input.question ?? '').trim()
+    if (!question) throw new Error('追问内容不能为空')
+    if (question.length > ANALYSIS_QUESTION_LIMIT) {
+      throw new Error(`追问太长，最多 ${ANALYSIS_QUESTION_LIMIT} 字`)
+    }
+    if (state.rounds >= this.maxRounds()) {
+      throw new Error(`讨论已用完 ${this.maxRounds()} 轮，请直接生成计划或结束本次分析`)
+    }
+
+    const asked = input.expertIds?.length
+      ? this.resolveExperts(input.expertIds)
+      : this.resolveExperts(state.expertIds)
+
+    const next: AnalysisState = {
+      ...state,
+      stage: 'analyzing',
+      // 草案失效：新信息进来后，旧计划不再是「用户确认的那一版」的基础。
+      plan: undefined,
+      rounds: state.rounds + 1,
+      updatedAt: this.now(),
+    }
+    this.save(next)
+
+    return this.enqueue(input.sessionId, async () => {
+      await this.collectProposals(input.sessionId, asked, state.requirement, question)
+      return this.getState(input.sessionId)
+    })
+  }
+
+  /** 协调者生成计划草案；每次生成都是新版本。 */
+  draftPlan(sessionId: string, note?: string): Promise<AnalysisState> {
+    const state = this.requireStage(sessionId, ['analyzing', 'awaiting_approval', 'failed'])
+    if (state.proposals.filter((proposal) => proposal.status === 'ok').length === 0) {
+      throw new Error('还没有可用的专家提案，先让专家评估需求')
+    }
+    return this.enqueue(sessionId, () => this.writePlan(sessionId, note))
+  }
+
+  /** 用户要求修改：退回并生成新版本，旧版本保留在历史里。 */
+  requestChanges(sessionId: string, note: string): Promise<AnalysisState> {
+    const state = this.requireStage(sessionId, ['awaiting_approval'])
+    const trimmed = (note ?? '').trim()
+    this.save({ ...state, stage: 'planning', updatedAt: this.now() })
+    return this.enqueue(sessionId, () => this.writePlan(sessionId, trimmed || undefined))
+  }
+
+  /**
+   * 用户确认计划。
+   *
+   * 只接受渲染层调用，且必须与当前版本号一致：模型改写不了 `stage`，也拿不到
+   * 这条 IPC。P0 到此为止——「已确认」不等于派发执行，执行属于 P1。
+   */
+  approve(sessionId: string, version: number): AnalysisState {
+    const state = this.requireStage(sessionId, ['awaiting_approval'])
+    if (!state.plan) throw new Error('还没有可确认的计划')
+    if (state.plan.version !== version) {
+      throw new Error(`计划已更新到 v${state.plan.version}，请重新审阅后再确认`)
+    }
+
+    const approval: AnalysisApproval = {
+      version: state.plan.version,
+      summary: planSummary(state.plan.plan),
+      at: this.now(),
+    }
+    const next: AnalysisState = {
+      ...state,
+      stage: 'approved',
+      approval,
+      updatedAt: this.now(),
+    }
+    this.save(next)
+    return next
+  }
+
+  /** 取消：保留已产生的记录，不假装撤销。 */
+  cancel(sessionId: string): AnalysisState {
+    const state = this.getState(sessionId)
+    if (state.stage === 'cancelled') return state
+    const runId = this.activeRuns.get(sessionId)
+    if (runId) void this.deps.delegation.cancelForRun(runId)
+    // 尚未开始、排队与运行中的任务一律记成已取消：文档 7.3 明确要求停止未开始
+    // 的任务；不标记的话，报告里会留下永远「未完成」的条目，看起来像还在跑。
+    const tasks = patchTasks(state, (task) =>
+      task.status === 'pending' || task.status === 'queued' || task.status === 'running'
+        ? {
+            ...task,
+            status: 'cancelled',
+            reason: '用户取消本次需求分析',
+            updatedAt: this.now(),
+          }
+        : task,
+    )
+    const next: AnalysisState = {
+      ...withTasks(state, tasks),
+      stage: 'cancelled',
+      updatedAt: this.now(),
+    }
+    this.save(next)
+    return next
+  }
+
+  /**
+   * 开始实施：把已确认的计划按 DAG 波次派发给执行子会话。
+   *
+   * **波次而不是事件驱动**是刻意的：共享工作区没有 worktree 隔离，写任务并发会
+   * 互相踩文件；按波分派让「一波内最多一个写任务」成为结构性保证，而不是靠
+   * 调度时刻的竞态检查。代价是任务状态在波结束时才更新，不是逐条实时。
+   */
+  startExecution(sessionId: string): AnalysisState {
+    const state = this.requireStage(sessionId, ['approved'])
+    if (!state.plan) throw new Error('还没有可执行的计划')
+    if (!state.approval || state.approval.version !== state.plan.version) {
+      throw new Error('确认记录与当前计划版本不一致，请重新确认计划')
+    }
+    if (state.plan.plan.tasks.length === 0) throw new Error('计划里没有任务')
+
+    const started: AnalysisState = {
+      ...state,
+      stage: 'executing',
+      error: undefined,
+      report: undefined,
+      updatedAt: this.now(),
+    }
+    this.save(started)
+    this.run(sessionId, () => this.dispatchWaves(sessionId))
+    return started
+  }
+
+  /** 重试失败/阻塞的任务；不传 taskIds 表示全部可重试项。 */
+  retryTasks(sessionId: string, taskIds?: string[]): AnalysisState {
+    const state = this.getState(sessionId)
+    if (state.stage !== 'failed' && state.stage !== 'completed') {
+      throw new Error(`当前阶段（${state.stage}）不能重试任务`)
+    }
+    const wanted = taskIds?.length ? new Set(taskIds) : null
+    const retryable = state.plan?.plan.tasks.filter(
+      (task) =>
+        (task.status === 'failed' || task.status === 'blocked') && (!wanted || wanted.has(task.id)),
+    )
+    if (!retryable || retryable.length === 0) throw new Error('没有可重试的任务')
+
+    const ids = new Set(retryable.map((task) => task.id))
+    const tasks = patchTasks(state, (task) =>
+      ids.has(task.id)
+        ? {
+            ...task,
+            status: 'pending',
+            reason: undefined,
+            childSessionId: undefined,
+            promptSnapshot: undefined,
+            updatedAt: this.now(),
+          }
+        : task,
+    )
+
+    const next: AnalysisState = {
+      ...withTasks(state, tasks),
+      stage: 'executing',
+      error: undefined,
+      report: undefined,
+      updatedAt: this.now(),
+    }
+    this.save(next)
+    this.run(sessionId, () => this.dispatchWaves(sessionId))
+    return next
+  }
+
+  /**
+   * 启动时的对账。
+   *
+   * 运行时是应用自己的子进程：主进程重启意味着所有子会话已经死了，任何
+   * `running` 都是假状态。这里把它们标成阻塞并要求人工核对，**绝不自动重派**
+   * ——重派一次写任务就可能把已经落地的改动再做一遍。
+   */
+  reconcileAll(): void {
+    for (const session of this.deps.store.listAllSessions()) {
+      if (session.flow !== 'analysis') continue
+      const state = this.deps.analysis.get(session.id)
+      if (!state || state.stage !== 'executing') continue
+
+      const interrupted = state.plan?.plan.tasks.some(
+        (task) => task.status === 'running' || task.status === 'queued',
+      )
+      if (!interrupted) continue
+
+      const tasks = patchTasks(state, (task) =>
+        task.status === 'running' || task.status === 'queued'
+          ? {
+              ...task,
+              status: 'blocked',
+              reason: '应用重启，执行已中断；状态不确定，请核对后再决定是否重试',
+              updatedAt: this.now(),
+            }
+          : task,
+      )
+      this.save({
+        ...withTasks(state, tasks),
+        stage: 'failed',
+        error: '应用重启导致执行中断：已完成的部分保留在任务状态里，未开始的任务需要重试。',
+      })
+    }
+  }
+
+  // --- internals ---------------------------------------------------------
+
+  private resolveExperts(ids: string[]): ExpertProfile[] {
+    const unique = [...new Set((ids ?? []).filter((id): id is string => typeof id === 'string' && Boolean(id)))]
+    if (unique.length === 0) throw new Error('至少选择一位专家')
+    if (unique.length > this.maxExperts()) {
+      throw new Error(`一次最多选择 ${this.maxExperts()} 位专家`)
+    }
+    return unique.map((id) => {
+      const expert = this.deps.experts.get(id)
+      if (!expert) throw new Error('专家不存在，可能已被删除')
+      if (!expert.enabled) throw new Error(`专家「${expert.name}」已停用`)
+      return expert
+    })
+  }
+
+  private requireStage(sessionId: string, allowed: AnalysisStage[]): AnalysisState {
+    const state = this.getState(sessionId)
+    if (!allowed.includes(state.stage)) {
+      throw new Error(`当前阶段（${state.stage}）不能执行这个操作`)
+    }
+    return state
+  }
+
+  /** 串行化：同一会话的操作排队，避免版本号与提案互相覆盖。 */
+  private enqueue<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.chains.get(sessionId) ?? Promise.resolve()
+    const next = previous.then(task, task)
+    // 链上只保留「已完成」信号，不保留异常：一次失败不该堵死后续操作。
+    this.chains.set(
+      sessionId,
+      next.then(
+        () => undefined,
+        () => undefined,
+      ),
+    )
+    return next
+  }
+
+  private run(sessionId: string, task: () => Promise<unknown>): void {
+    void this.enqueue(sessionId, task).catch(() => undefined)
+  }
+
+  private save(state: AnalysisState): AnalysisState {
+    const next = { ...state, updatedAt: this.now() }
+    this.deps.analysis.save(next)
+    this.deps.onChanged?.({ sessionId: next.sessionId, stage: next.stage })
+    return next
+  }
+
+  /** 派发一批专家评估，把结果合并进提案列表。 */
+  private async collectProposals(
+    sessionId: string,
+    experts: ExpertProfile[],
+    requirement: string,
+    question?: string,
+  ): Promise<void> {
+    const state = this.getState(sessionId)
+    // 已被取消就不再开工：这一批的结果对用户已经没意义了。
+    if (state.stage === 'cancelled') return
+    const runId = this.beginRun(sessionId)
+    this.save({ ...state, stage: 'analyzing' })
+
+    const requirementText = question
+      ? `${requirement}\n\n【用户追问】\n${question}`
+      : requirement
+
+    const policies: ChildRunPolicy[] = experts.map((expert) => ({
+      // 分析阶段一律只读：专家可以读代码，但不能改。任务级授权由宿主决定，
+      // 模型拿不到这个字段。
+      writeScope: 'readonly',
+      rolePrompt: expert.systemPrompt,
+      toolPolicy: {
+        allow: intersectTools(expert.allowedTools, ANALYSIS_TOOL_ALLOW),
+      },
+    }))
+
+    let outcomes: DelegationOutcome[]
+    try {
+      outcomes = await this.deps.delegation.delegateWith({
+        sessionId,
+        runId,
+        items: experts.map((expert) => buildProposalTask(requirementText, expert)),
+        policy: policies,
+      })
+    } catch (error) {
+      this.activeRuns.delete(sessionId)
+      this.save({
+        ...this.getState(sessionId),
+        stage: 'failed',
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return
+    }
+    this.activeRuns.delete(sessionId)
+
+    const collected = experts.map((expert, index) => toProposal(expert, outcomes[index]))
+    const current = this.getState(sessionId)
+    // 被取消时不把结果写回去：用户已经合上这件事了。
+    if (current.stage === 'cancelled') return
+
+    // 同一专家重新评估时替换旧提案，不追加：界面上一个人只能有一份观点。
+    const replaced = new Set(collected.map((proposal) => proposal.expertId))
+    const proposals = [
+      ...current.proposals.filter((proposal) => !replaced.has(proposal.expertId)),
+      ...collected,
+    ]
+    const anyOk = proposals.some((proposal) => proposal.status === 'ok')
+
+    this.save({
+      ...current,
+      proposals,
+      stage: anyOk ? 'analyzing' : 'failed',
+      ...(anyOk ? {} : { error: '所有专家都没有给出可解析的提案' }),
+    })
+  }
+
+  /** 让协调者汇总出计划草案，并登记为一个新版本。 */
+  private async writePlan(sessionId: string, note?: string): Promise<AnalysisState> {
+    const state = this.getState(sessionId)
+    const runId = this.beginRun(sessionId)
+    this.save({ ...state, stage: 'planning', error: undefined })
+
+    const previous = state.plan ?? state.versions[state.versions.length - 1]
+    const task = buildPlanTask(
+      state.requirement,
+      state.proposals,
+      previous ? { version: previous.version, ...(note ? { note } : {}) } : undefined,
+    )
+
+    let outcome: DelegationOutcome | undefined
+    try {
+      const outcomes = await this.deps.delegation.delegateWith({
+        sessionId,
+        runId,
+        items: [task],
+        policy: { writeScope: 'readonly', rolePrompt: COORDINATOR_ROLE },
+      })
+      outcome = outcomes[0]
+    } catch (error) {
+      this.activeRuns.delete(sessionId)
+      this.save({
+        ...this.getState(sessionId),
+        stage: 'failed',
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return this.getState(sessionId)
+    }
+    this.activeRuns.delete(sessionId)
+
+    const current = this.getState(sessionId)
+    if (current.stage === 'cancelled') return current
+
+    if (!outcome || outcome.status !== 'done') {
+      this.save({
+        ...current,
+        stage: 'failed',
+        error: outcome?.diagnostic || '协调者没有给出计划',
+      })
+      return this.getState(sessionId)
+    }
+
+    const version = (current.versions[current.versions.length - 1]?.version ?? 0) + 1
+    let planVersion: PlanVersion
+    try {
+      const parsed = parsePlan(outcome.output, version, this.now())
+      planVersion = toPlanVersion(parsed, version, current.rounds, this.now())
+    } catch (error) {
+      // 解析失败保留原文：与其显示一份空计划，不如让用户看到协调者到底说了什么。
+      this.save({
+        ...current,
+        stage: 'failed',
+        error: `计划解析失败：${error instanceof Error ? error.message : String(error)}\n\n${outcome.output}`,
+      })
+      return this.getState(sessionId)
+    }
+
+    this.save({
+      ...current,
+      stage: 'awaiting_approval',
+      plan: planVersion,
+      versions: [...current.versions, planVersion],
+      approval: undefined,
+    })
+    return this.getState(sessionId)
+  }
+
+  /**
+   * 按 DAG 波次推进执行，直到没有可启动的任务。
+   *
+   * 每一波结束后：完成的任务记为成功/失败，依赖它们而无法继续的任务记为阻塞，
+   * 再从剩下的 `pending` 里挑下一波。整个过程在后台跑，界面靠推送重拉状态。
+   */
+  private async dispatchWaves(sessionId: string): Promise<void> {
+    /** 一波最多派发几个子会话；与委派上限一致。 */
+    const MAX_WAVE = 4
+
+    for (;;) {
+      const state = this.getState(sessionId)
+      if (state.stage !== 'executing') return
+      const plan = state.plan
+      if (!plan) return
+
+      // 依赖失败/阻塞/取消的任务永远起不来：先标阻塞，别让它们悬着。
+      const settled = new Set(
+        plan.plan.tasks
+          .filter((task) => isTerminal(task.status))
+          .map((task) => task.id),
+      )
+      const blockedNow = new Set<string>()
+      for (const task of plan.plan.tasks) {
+        if (task.status !== 'pending' || task.dependencies.length === 0) continue
+        const allDepSettled = task.dependencies.every((dep) => settled.has(dep))
+        if (!allDepSettled) continue
+        const allDepOk = task.dependencies.every((dep) => depSucceeded(plan.plan.tasks, dep))
+        if (!allDepOk) blockedNow.add(task.id)
+      }
+      if (blockedNow.size > 0) {
+        const tasks = patchTasks(state, (task) =>
+          blockedNow.has(task.id)
+            ? {
+                ...task,
+                status: 'blocked',
+                reason: '依赖的任务未成功，本任务无法开始',
+                updatedAt: this.now(),
+              }
+            : task,
+        )
+        this.save({ ...withTasks(state, tasks) })
+        continue
+      }
+
+      const done = new Set(
+        plan.plan.tasks.filter((task) => task.status === 'succeeded').map((task) => task.id),
+      )
+      const ready = plan.plan.tasks.filter(
+        (task) =>
+          task.status === 'pending' && task.dependencies.every((dep) => done.has(dep)),
+      )
+      if (ready.length === 0) break
+
+      const wave = pickWave(ready, MAX_WAVE)
+      await this.runWave(sessionId, wave)
+    }
+
+    this.finalize(sessionId)
+  }
+
+  /** 派发一波并等它全部结束。 */
+  private async runWave(sessionId: string, wave: ImplementationTask[]): Promise<void> {
+    const state = this.getState(sessionId)
+    if (state.stage !== 'executing') return
+
+    const runId = this.beginRun(sessionId)
+    const experts = this.deps.experts.list()
+    const items = wave.map((task) => buildExecutionTask(task, state.requirement))
+    const policies: ChildRunPolicy[] = wave.map((task) => {
+      const expert = experts.find((item) => item.name === task.ownerAgentId)
+      return {
+        writeScope: task.writeScope === 'project' ? 'project-write' : 'readonly',
+        ...(expert ? { rolePrompt: expert.systemPrompt } : {}),
+        ...(task.allowedTools.length > 0 ? { toolPolicy: { allow: task.allowedTools } } : {}),
+      }
+    })
+
+    // 先落 running 与提示词快照：崩溃或重启后能看出这一波派发过什么。
+    const dispatchedAt = this.now()
+    const running = patchTasks(state, (task) => {
+      const index = wave.findIndex((item) => item.id === task.id)
+      if (index < 0) return task
+      return {
+        ...task,
+        status: 'running',
+        promptSnapshot: items[index]?.task ?? task.prompt,
+        updatedAt: dispatchedAt,
+      }
+    })
+    this.save({ ...withTasks(state, running) })
+
+    let outcomes: DelegationOutcome[] = []
+    let dispatchError: string | undefined
+    try {
+      outcomes = await this.deps.delegation.delegateWith({
+        sessionId,
+        runId,
+        items,
+        policy: policies,
+      })
+    } catch (error) {
+      dispatchError = error instanceof Error ? error.message : String(error)
+    }
+    this.activeRuns.delete(sessionId)
+
+    const current = this.getState(sessionId)
+    if (current.stage !== 'executing') return
+
+    const settledAt = this.now()
+    const applied = patchTasks(current, (task) => {
+      const index = wave.findIndex((item) => item.id === task.id)
+      if (index < 0) return task
+      if (dispatchError) {
+        return { ...task, status: 'failed', reason: dispatchError, updatedAt: settledAt }
+      }
+      const outcome = outcomes[index]
+      if (!outcome) {
+        return { ...task, status: 'failed', reason: '没有拿到这个任务的执行结果', updatedAt: settledAt }
+      }
+      const reason = outcome.status === 'done' ? outcome.output : outcome.diagnostic || outcome.output
+      return {
+        ...task,
+        status: outcome.status === 'done' ? 'succeeded' : 'failed',
+        childSessionId: outcome.childSessionId || task.childSessionId,
+        ...(reason ? { reason: trimReason(reason) } : {}),
+        updatedAt: settledAt,
+      }
+    })
+    this.save({ ...withTasks(current, applied) })
+  }
+
+  /** 全部任务到终态后写报告并收尾。 */
+  private finalize(sessionId: string): void {
+    const state = this.getState(sessionId)
+    if (state.stage !== 'executing') return
+    const tasks = state.plan?.plan.tasks ?? []
+    const unfinished = tasks.filter((task) => !isTerminal(task.status))
+    // 还有未到终态的任务说明调度没能推进（例如依赖成环），如实暴露而不是当成完成。
+    if (unfinished.length > 0) {
+      this.save({
+        ...state,
+        stage: 'failed',
+        error: `有 ${unfinished.length} 项任务无法推进（可能是依赖成环或缺失），请检查计划后重试`,
+      })
+      return
+    }
+
+    const report = renderExecutionReport(state)
+    const anyFailed = tasks.some((task) => task.status === 'failed' || task.status === 'blocked')
+    this.save({
+      ...state,
+      stage: anyFailed ? 'failed' : 'completed',
+      report,
+      ...(anyFailed ? { error: '有任务失败或阻塞，详见执行报告' } : {}),
+    })
+  }
+
+  private beginRun(sessionId: string): string {
+    const runId = `analysis-${sessionId}-${++this.seq}`
+    this.activeRuns.set(sessionId, runId)
+    return runId
+  }
+}
+
+/** 专家声明的工具 ∩ 分析阶段允许的工具：谁的名单都不能单方面放行。 */
+function intersectTools(declared: string[], allowed: string[]): string[] {
+  const allowedSet = new Set(allowed)
+  const result = declared.filter((name) => allowedSet.has(name))
+  // 专家没声明任何可用工具时给最小读集，而不是空集：空集会让它连需求都不看。
+  return result.length > 0 ? result : allowed
+}
+
+function toProposal(expert: ExpertProfile, outcome: DelegationOutcome | undefined): AnalysisProposal {
+  if (!outcome) {
+    return failedProposal(expert, 'failed', '没有拿到这位专家的回应')
+  }
+  if (outcome.status !== 'done') {
+    return failedProposal(
+      expert,
+      outcome.status === 'timeout' ? 'timeout' : 'failed',
+      outcome.diagnostic || `子会话${outcome.status === 'stopped' ? '被停止' : '失败'}`,
+    )
+  }
+  try {
+    return parseProposal(outcome.output, expert)
+  } catch (error) {
+    return failedProposal(
+      expert,
+      'failed',
+      `${error instanceof Error ? error.message : String(error)}\n\n${outcome.output}`,
+    )
+  }
+}
+
+function failedProposal(
+  expert: ExpertProfile,
+  status: 'failed' | 'timeout',
+  reason: string,
+): AnalysisProposal {
+  return {
+    expertId: expert.id,
+    expertName: expert.name,
+    understanding: '',
+    fitness: 'collaborative',
+    scope: [],
+    expectedOutput: '',
+    assumptions: [],
+    risks: [],
+    dependencies: [],
+    verification: [],
+    raw: reason,
+    status,
+    reason,
+  }
+}
+
+function truncate(text: string, limit: number): string {
+  return text.length > limit ? `${text.slice(0, limit)}…` : text
+}
+
+/** 已经不会再变的状态。 */
+function isTerminal(status: ImplementationTask['status']): boolean {
+  return status === 'succeeded' || status === 'failed' || status === 'blocked' || status === 'cancelled'
+}
+
+function depSucceeded(tasks: ImplementationTask[], id: string): boolean {
+  return tasks.find((task) => task.id === id)?.status === 'succeeded'
+}
+
+/**
+ * 从就绪任务里挑一波。
+ *
+ * **写任务一波最多一个**：项目工作区没有隔离，两个写会话并发会互相覆盖文件、
+ * 抢锁文件、彼此把测试改成不通过。只读任务可以并行，受同一批的并发上限约束。
+ */
+function pickWave(ready: ImplementationTask[], maxWave: number): ImplementationTask[] {
+  const write = ready.filter((task) => task.writeScope === 'project')
+  const readonly = ready.filter((task) => task.writeScope !== 'project')
+  const picked: ImplementationTask[] = []
+  // 就绪的写任务按顺序来，一次一个；剩下的名额给只读任务。
+  if (write.length > 0) picked.push(write[0]!)
+  for (const task of readonly) {
+    if (picked.length >= maxWave) break
+    picked.push(task)
+  }
+  return picked
+}
+
+/** 按 id 批量改写任务，返回新数组（计划是持久化对象，不就地改）。 */
+function patchTasks(
+  state: AnalysisState,
+  update: (task: ImplementationTask) => ImplementationTask,
+): ImplementationTask[] {
+  return (state.plan?.plan.tasks ?? []).map(update)
+}
+
+/** 把任务数组放回计划里，得到新的 state。 */
+function withTasks(state: AnalysisState, tasks: ImplementationTask[]): AnalysisState {
+  if (!state.plan) return state
+  return { ...state, plan: { ...state.plan, plan: { ...state.plan.plan, tasks } } }
+}
+
+/** 子会话摘要可能很长；报告里只留前 300 字，全文在子会话里。 */
+function trimReason(text: string): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length > 300 ? `${flat.slice(0, 300)}…` : flat
+}

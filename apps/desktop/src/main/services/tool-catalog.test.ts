@@ -58,6 +58,7 @@ describe('allowlist covers every tool the model must see', () => {
     'page_screenshot',
     'page_wait',
     'page_evaluate',
+    'page_tabs',
     'page_close',
     'memory_list',
     'memory_add',

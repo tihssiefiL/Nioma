@@ -45,6 +45,7 @@ import {
   sidePanelCollapsedAtom,
   sidePanelTabAtom,
   pageViewStateAtom,
+  setPageViewStateAtom,
   sidePanelWidthAtom,
   type SidePanelTab,
 } from '../atoms/ui-atoms'
@@ -96,12 +97,12 @@ const TABS: Array<{ id: SidePanelTab; label: string }> = [
  * 只在 Agent 模式出现的 Tab。
  *
  * 技能：Chat 不注入技能目录，项目技能配置只对 Agent 会话有意义。
- * Shell：只读观察窗，不接受输入、不换行重整画面，
- * 叫成终端会让人以为能跑 vim。
+ * 执行记录：按命令分条展示 Agent 跑过什么（只读，不接受输入，
+ * 叫成终端会让人以为能跑 vim）。
  */
 const AGENT_TABS: Array<{ id: SidePanelTab; label: string }> = [
   { id: 'skills', label: '技能' },
-  { id: 'shell', label: 'Shell' },
+  { id: 'shell', label: '执行记录' },
   /** 页面：看 Agent 正在操作什么。原生视图在 DOM 之上，这里只挖洞。 */
   { id: 'page', label: '页面' },
 ]
@@ -136,7 +137,33 @@ export function SidePanel(): React.JSX.Element | null {
   const visibleTabs = useMemo(() => visiblePreviewTabs(previewTabs, scope), [previewTabs, scope])
   const activePreview = visibleTabs.find((entry) => entry.id === activePreviewId) ?? null
 
-  const [pageState, setPageState] = useAtom(pageViewStateAtom)
+  const pageState = useAtomValue(pageViewStateAtom)
+  const setPageState = useSetAtom(setPageViewStateAtom)
+  /**
+   * 已经为哪个页面自动切过 Tab。
+   *
+   * 自动切换只在「新页面打开」时做一次。之前是每收到一次状态推送就切，
+   * 结果用户切到 Shell 之后，页面只要刷新/加载完推一次状态就被强行拽回
+   * 「页面」Tab —— 看起来就是「切换 tab 被覆盖」。
+   */
+  const autoSwitchedPageRef = useRef<string | null>(null)
+
+  // 切会话时主动拉一次：主进程只在页面变化时推送，不会替我们推新会话的状态。
+  // 少了这一步，从「有页面的会话」切到「也有页面的会话」会看不到后者。
+  useEffect(() => {
+    const api = window.nioma?.page
+    if (!api || typeof api.state !== 'function' || !sessionId) return
+    let cancelled = false
+    void api
+      .state(sessionId)
+      .then((next) => {
+        if (!cancelled && next) setPageState(next)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [sessionId, setPageState])
 
   // 主进程推送页面状态；同时把「打开即切过去」做掉 —— 用户不该自己去找标签。
   useEffect(() => {
@@ -144,7 +171,11 @@ export function SidePanel(): React.JSX.Element | null {
     if (typeof subscribe !== 'function') return
     const unsubscribe = subscribe((next) => {
       setPageState(next)
-      if (next.open && next.sessionId === sessionId) {
+      // 只在新页面出现时自动切过去；同一个页面后续的状态更新不再抢焦点。
+      const isNewPage = next.open && next.activePageId !== autoSwitchedPageRef.current
+      if (!next.open) autoSwitchedPageRef.current = null
+      if (next.open && next.sessionId === sessionId && isNewPage) {
+        autoSwitchedPageRef.current = next.activePageId
         setCollapsed(false)
         setTab('page')
         // 自动切换也要把标签滚进视野：窄面板里「页面」在最右，不滚过去
