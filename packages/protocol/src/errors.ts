@@ -37,6 +37,8 @@ export const ERROR_CODES = {
   COMPACT_FAILED: '上下文压缩失败',
   /** Pi refuses to compact a transcript that is still shorter than its keep window. */
   COMPACT_NOTHING: '对话还太短，没有可压缩的历史',
+  /** Pi refuses a second compaction when the newest transcript entry is already a summary. */
+  COMPACT_ALREADY: '刚刚已经压缩过，继续对话后再压缩才有新的历史',
   COMPACT_IN_PROGRESS: '正在压缩上下文，请稍候',
   // session forking
   FORK_SESSION_RUNNING: '当前会话正在运行，结束后再分叉',

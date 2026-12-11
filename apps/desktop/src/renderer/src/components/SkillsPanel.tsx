@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
 import type {
   ProjectInfo,
-  SkillDetail,
   SkillImportPreview,
   SkillInfo,
   SkillSource,
@@ -10,8 +9,7 @@ import type {
 import { Checkbox, Input, Modal, Select, Upload, confirm, notify } from '../ui'
 import { refreshSkillsAtom, skillsSnapshotAtom } from '../atoms/skill-atoms'
 import { formatIpcError } from '../lib/ipc-error'
-import { detectLanguage } from '../lib/syntax-highlight'
-import { CodeBlock, MarkdownPreview } from './FilePreview'
+import { SkillDetailDrawer } from './SkillDetailDrawer'
 
 const SOURCE_LABEL: Record<SkillSource, string> = {
   builtin: '内置',
@@ -47,24 +45,6 @@ function formatBytes(size: number): string {
   return size >= 1024 ? `${(size / 1024).toFixed(1)} KB` : `${size} B`
 }
 
-/** 详情元信息行（label/value 布局）。 */
-function DetailRow({
-  label,
-  value,
-  mono,
-}: {
-  label: string
-  value: string
-  mono?: boolean
-}): React.JSX.Element {
-  return (
-    <div className="skill-detail-row">
-      <span className="skill-detail-label">{label}</span>
-      <span className={`skill-detail-value${mono ? ' mono' : ''}`}>{value}</span>
-    </div>
-  )
-}
-
 /**
  * 技能库管理页：唯一实体层（内置 + 用户），项目/对话只做引用。
  *
@@ -80,10 +60,7 @@ export function SkillsPanel(): React.JSX.Element {
   const [category, setCategory] = useState('')
   const [draft, setDraft] = useState<ImportDraft | null>(null)
   const [editDraft, setEditDraft] = useState<EditDraft | null>(null)
-  const [detail, setDetail] = useState<{ name: string; data: SkillDetail | null } | null>(null)
-  const [detailTab, setDetailTab] = useState<'body' | 'files'>('body')
-  const [resourceView, setResourceView] = useState<{ path: string; content: string } | null>(null)
-  const [resourceBusy, setResourceBusy] = useState(false)
+  const [detailName, setDetailName] = useState<string | null>(null)
   const [migrating, setMigrating] = useState(false)
   const [busyName, setBusyName] = useState<string | null>(null)
 
@@ -282,31 +259,8 @@ export function SkillsPanel(): React.JSX.Element {
   }
 
   /** 只读详情：安装后随时复查全文（注入审计），含资源清单。 */
-  async function openDetail(skill: SkillInfo): Promise<void> {
-    setDetail({ name: skill.name, data: null })
-    setDetailTab('body')
-    setResourceView(null)
-    try {
-      const data = await window.nioma.skills.detail(skill.name)
-      setDetail((current) => (current?.name === skill.name ? { name: skill.name, data } : current))
-    } catch (cause) {
-      notify.error({ title: '读取详情失败', description: formatIpcError(cause) })
-      setDetail(null)
-    }
-  }
-
-  /** 资源内容预览：宿主 mediated 只读，与 Agent 运行时同一条读取链路。 */
-  async function openResource(path: string): Promise<void> {
-    if (!detail || resourceBusy) return
-    setResourceBusy(true)
-    try {
-      const content = await window.nioma.skills.readResource(detail.name, path)
-      setResourceView({ path, content })
-    } catch (cause) {
-      notify.error({ title: '读取资源失败', description: formatIpcError(cause) })
-    } finally {
-      setResourceBusy(false)
-    }
+  function openDetail(skill: SkillInfo): void {
+    setDetailName(skill.name)
   }
 
   async function saveMeta(): Promise<void> {
@@ -400,6 +354,9 @@ export function SkillsPanel(): React.JSX.Element {
           ) : (
             <>
               <span className="muted skill-fixed-note">随项目自动可见</span>
+              <button type="button" className="ghost" onClick={() => void openDetail(skill)}>
+                详情
+              </button>
               <button
                 type="button"
                 className="ghost"
@@ -698,108 +655,8 @@ export function SkillsPanel(): React.JSX.Element {
         ) : null}
       </Modal>
 
-      <Modal
-        open={detail !== null}
-        onClose={() => setDetail(null)}
-        title={detail ? `技能详情：${detail.name}` : '技能详情'}
-        description={detail?.data?.info.description || undefined}
-        size="lg"
-        footer={
-          <button type="button" className="ui-button ui-button-ghost" onClick={() => setDetail(null)}>
-            关闭
-          </button>
-        }
-      >
-        {detail?.data ? (
-          <div className="skill-detail">
-            <div className="skill-detail-rows">
-              <DetailRow label="来源" value={SOURCE_LABEL[detail.data.info.source]} />
-              <DetailRow label="全局启用" value={detail.data.info.global ? '是' : '否'} />
-              {detail.data.info.category ? (
-                <DetailRow label="分类" value={detail.data.info.category} />
-              ) : null}
-              {detail.data.info.tags && detail.data.info.tags.length > 0 ? (
-                <DetailRow label="标签" value={detail.data.info.tags.join('、')} />
-              ) : null}
-              {detail.data.info.skillVersion ? (
-                <DetailRow label="版本" value={detail.data.info.skillVersion} />
-              ) : null}
-              <DetailRow
-                label="使用"
-                value={
-                  detail.data.info.usage
-                    ? `${detail.data.info.usage.count} 次 · 最近 ${formatLastUsed(detail.data.info.usage.lastUsed)}`
-                    : '未使用'
-                }
-              />
-              <DetailRow label="位置" value={detail.data.info.location} mono />
-            </div>
-
-            <div className="skill-detail-tabs" role="group" aria-label="详情视图">
-              <button
-                type="button"
-                className={`md-view-option${detailTab === 'body' ? ' active' : ''}`}
-                aria-pressed={detailTab === 'body'}
-                onClick={() => setDetailTab('body')}
-              >
-                说明
-              </button>
-              <button
-                type="button"
-                className={`md-view-option${detailTab === 'files' ? ' active' : ''}`}
-                aria-pressed={detailTab === 'files'}
-                onClick={() => setDetailTab('files')}
-              >
-                资源文件{detail.data.resources.length > 0 ? `（${detail.data.resources.length}）` : ''}
-              </button>
-            </div>
-
-            {detailTab === 'body' ? (
-              /* 渲染去 frontmatter 的正文；源码视图展示含 frontmatter 的完整原文（审计）。 */
-              <MarkdownPreview
-                content={detail.data.body}
-                sourceContent={detail.data.content}
-                name="SKILL.md"
-              />
-            ) : resourceView ? (
-              <div className="skill-resource-view">
-                <button type="button" className="ghost" onClick={() => setResourceView(null)}>
-                  ← 返回资源列表
-                </button>
-                <div className="skill-resource-path">
-                  <code>{resourceView.path}</code>
-                </div>
-                {detectLanguage(resourceView.path) === 'markdown' ? (
-                  <MarkdownPreview content={resourceView.content} name={resourceView.path} />
-                ) : (
-                  <CodeBlock content={resourceView.content} name={resourceView.path} />
-                )}
-              </div>
-            ) : detail.data.resources.length === 0 ? (
-              <p className="muted">无伴随资源。</p>
-            ) : (
-              <ul className="skill-resource-list">
-                {detail.data.resources.map((resource) => (
-                  <li key={resource.path}>
-                    <code>{resource.path}</code>
-                    <span className="muted">{formatBytes(resource.size)}</span>
-                    <button
-                      type="button"
-                      className="ghost"
-                      disabled={resourceBusy}
-                      onClick={() => void openResource(resource.path)}
-                    >
-                      查看
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        ) : (
-          <p className="muted">加载中…</p>
-        )}
-      </Modal>
+      {/* 详情抽屉（共享组件）：正文与资源文件需要宽幅阅读区，抽屉保主列表可见。 */}
+      <SkillDetailDrawer name={detailName} onClose={() => setDetailName(null)} />
     </section>
   )
 }

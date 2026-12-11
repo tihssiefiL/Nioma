@@ -88,6 +88,26 @@ export function registerAnalysisIpc(service: AnalysisService, experts: ExpertSto
   )
 
   ipcMain.handle(
+    ANALYSIS_IPC.SET_EXPERTS,
+    (_event, sessionId: unknown, expertIds: unknown): AnalysisState => {
+      return service.setExperts(
+        assertString(sessionId, '会话 ID 无效'),
+        asStringList(Array.isArray(expertIds) ? expertIds : []),
+      )
+    },
+  )
+
+  ipcMain.handle(
+    ANALYSIS_IPC.CONTINUE_PLAN,
+    async (_event, sessionId: unknown, note: unknown): Promise<AnalysisState> => {
+      return service.continuePlan(
+        assertString(sessionId, '会话 ID 无效'),
+        typeof note === 'string' ? note : '',
+      )
+    },
+  )
+
+  ipcMain.handle(
     ANALYSIS_IPC.APPROVE,
     (_event, sessionId: unknown, version: unknown): AnalysisState => {
       const id = assertString(sessionId, '会话 ID 无效')

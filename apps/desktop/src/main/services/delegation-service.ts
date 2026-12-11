@@ -65,6 +65,8 @@ interface ChildRun {
   startedAt: number
   status: ChildStatus
   runId?: string
+  /** 任务指定的输出上限；未指定时用全局 4000 字。 */
+  outputLimit?: number
   output?: string
   diagnostic?: string
   finishedAt?: number
@@ -235,7 +237,9 @@ export class DelegationService {
     // fallback is read from its session log — never the failing run's error text,
     // which would hand the parent a stack trace instead of a conclusion.
     this.settle(child, status, {
-      output: output ? truncate(output, DELEGATION_OUTPUT_CHAR_LIMIT) : this.fallbackSummary(child),
+      output: output
+        ? truncate(output, child.outputLimit ?? DELEGATION_OUTPUT_CHAR_LIMIT)
+        : this.fallbackSummary(child),
     })
   }
 
@@ -335,6 +339,11 @@ export class DelegationService {
       title,
       startedAt: this.now(),
       status: 'starting',
+      // 任务可以放宽自己的输出上限（如协调者的计划 JSON）；不填就用全局 4000 字。
+      outputLimit:
+        task.outputLimit !== undefined && task.outputLimit > 0 && task.outputLimit <= 64_000
+          ? task.outputLimit
+          : undefined,
       resolve,
     }
     this.children.set(childId, child)

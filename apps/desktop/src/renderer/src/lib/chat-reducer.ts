@@ -10,6 +10,43 @@ import type {
 import type { ChatMessage, ChatStatus, ThinkingBreak } from '../atoms/chat-atoms'
 
 /**
+ * 一次成功压缩的前后规模。
+ *
+ * 压缩只改写提示里用的历史（Pi 的 append-only transcript 里原消息都还在），
+ * 对话界面因此看上去毫无变化；这两个数字是用户唯一能确认「确实省了」的证据。
+ */
+export interface CompactionSummary {
+  tokensBefore: number
+  /** Pi 对压缩后规模的估算；它没给出时为空。 */
+  tokensAfter: number | null
+  contextWindow?: number
+  /** 自动压缩（Pi 阈值/溢出窗口）而不是面板里的手动按钮。 */
+  auto: boolean
+  /** 压缩完成时刻（毫秒时间戳）。 */
+  at: number
+}
+
+const numberFormatter = new Intl.NumberFormat('zh-CN')
+
+/** 压缩结果文案：带上前后数字，否则「已压缩」这句话没有任何可验证的信息。 */
+function compactionNotice(summary: CompactionSummary | undefined, auto: boolean): string {
+  if (!summary) {
+    return auto ? '已自动压缩上下文' : '上下文已压缩，原始历史仍保留在会话日志中'
+  }
+  const before = numberFormatter.format(summary.tokensBefore)
+  if (summary.tokensAfter === null) {
+    return auto ? `已自动压缩上下文（压缩前 ${before} tokens）` : `上下文已压缩：${before} tokens 起`
+  }
+  const after = numberFormatter.format(summary.tokensAfter)
+  const saved =
+    summary.tokensBefore > 0
+      ? Math.round((1 - summary.tokensAfter / summary.tokensBefore) * 100)
+      : null
+  const range = `${before} → ${after} tokens${saved === null ? '' : `（省 ${saved}%）`}`
+  return auto ? `已自动压缩上下文：${range}` : `上下文已压缩：${range}，原始历史仍保留在会话日志中`
+}
+
+/**
  * 在消息上记一个思考分段点；相同偏移不重复记，段与段之间必须有实际思考文本，
  * 否则连续的工具事件会把思考切成空段。
  */
@@ -49,6 +86,13 @@ export interface SessionChatState {
   context?: ContextUsage
   /** A compaction is running: the manual button or Pi's automatic threshold. */
   compacting: boolean
+  /**
+   * Before/after sizes of the most recent successful compaction.
+   *
+   * 压缩不改动会话里的消息，界面看上去「什么都没变」；这两个数字是唯一能说明
+   * 到底省了多少的证据，所以单独存着，直到下一次压缩覆盖它。
+   */
+  lastCompaction?: CompactionSummary
   /** Last successful compaction note, cleared when the next turn starts. */
   contextNotice: string
   /** Why the last compaction or context read failed. */
@@ -195,7 +239,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     }
     const contextWindow = event.contextWindow ?? state.context?.contextWindow
     const tokens = event.tokensAfter ?? null
-    const context: ContextUsage | undefined =
+    const raw: ContextUsage | undefined =
       contextWindow && contextWindow > 0
         ? {
             tokens,
@@ -203,13 +247,24 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
             percent: tokens === null ? null : (tokens / contextWindow) * 100,
           }
         : (event.usage?.context ?? state.context)
+    // 压缩后 Pi 的 usage.context 可能带 tokens:null；保留压缩估算而不是清空。
+    const context = raw ? keepKnownTokens(state.context, raw) : undefined
+    const lastCompaction: CompactionSummary | undefined =
+      event.tokensBefore !== undefined
+        ? {
+            tokensBefore: event.tokensBefore,
+            tokensAfter: event.tokensAfter ?? null,
+            ...(contextWindow && contextWindow > 0 ? { contextWindow } : {}),
+            auto: event.auto === true,
+            at: Date.now(),
+          }
+        : undefined
     return {
       ...state,
       compacting: false,
       contextError: '',
-      contextNotice: event.auto
-        ? '已自动压缩上下文'
-        : '上下文已压缩，原始历史仍保留在会话日志中',
+      contextNotice: compactionNotice(lastCompaction, event.auto === true),
+      ...(lastCompaction ? { lastCompaction } : {}),
       ...(context ? { context } : {}),
     }
   }
@@ -384,7 +439,13 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     // one never emits run.finished), so a finished run always releases the
     // composer even if Pi dropped a compaction_end on the way out.
     compacting: false,
-    ...(event.usage?.context ? { context: event.usage.context } : {}),
+    // 轮次结束带上 Pi 的 usage 快照；压缩过后该快照可能是 tokens:null，
+    // 不能把已知数字抹掉（否则圆环凭空变成「—」）。
+    ...(event.usage?.context && state.context
+      ? { context: keepKnownTokens(state.context, event.usage.context) }
+      : event.usage?.context
+        ? { context: event.usage.context }
+        : {}),
   }
 
   if (event.text) {
@@ -481,6 +542,8 @@ export function applyHistory(state: SessionChatState, turns: TurnRecord[]): Sess
   // Seed the ring from the last persisted turn; the live context read that
   // runs on pane open overrides it with Pi's own measurement.
   const restoredContext = lastTurn?.usage?.context
+    ? keepKnownTokens(state.context, lastTurn.usage.context)
+    : undefined
   return {
     ...state,
     loaded: true,
@@ -506,6 +569,8 @@ export function replaceWithHistory(
 ): SessionChatState {
   const lastTurn = turns[turns.length - 1]
   const restoredContext = lastTurn?.usage?.context
+    ? keepKnownTokens(state.context, lastTurn.usage.context)
+    : undefined
   return {
     ...state,
     loaded: true,
@@ -524,7 +589,30 @@ export function setContext(
   state: SessionChatState,
   context: ContextUsage | undefined,
 ): SessionChatState {
-  return context ? { ...state, context } : state
+  return context ? { ...state, context: keepKnownTokens(state.context, context) } : state
+}
+
+/**
+ * 上下文快照合并：不让「未知」覆盖已知数字。
+ *
+ * 压缩刚结束时 Pi 的 getContextUsage() 故意返回 tokens:null（最新一条记录是摘要，
+ * 其后还没有助手轮次可读 usage）。直接采纳会让圆环和百分比凭空消失，
+ * 直到用户再聊一轮或切换会话；而压缩本身已经给出压缩后的估算值，那份估算
+ * 比空值更有用。所以：新快照 tokens 为 null 且已有数字时，保留已有数字，
+ * 只跟随窗口大小变化；数字到来时则原样采纳。
+ */
+function keepKnownTokens(
+  previous: ContextUsage | undefined,
+  next: ContextUsage,
+): ContextUsage {
+  if (next.tokens !== null || previous?.tokens == null) return next
+  const contextWindow = next.contextWindow > 0 ? next.contextWindow : previous.contextWindow
+  if (!(contextWindow > 0)) return previous
+  return {
+    tokens: previous.tokens,
+    contextWindow,
+    percent: (previous.tokens / contextWindow) * 100,
+  }
 }
 
 /** Mark a manual compaction as started, or record why it could not start. */

@@ -1865,6 +1865,7 @@ export function ChatView(): React.JSX.Element {
             usage={latestUsage}
             contextNotice={chat?.contextNotice ?? ''}
             contextError={chat?.contextError ?? ''}
+            lastCompaction={chat?.lastCompaction}
             canCompact={Boolean(activeSessionId) && messages.length > 0}
             onPickAttachments={() => void pickAttachments()}
             onSend={() => void send()}

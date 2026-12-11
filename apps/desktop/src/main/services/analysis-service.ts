@@ -24,6 +24,7 @@ import type { ChannelService } from './channel-service'
 import type { ExpertStore } from './expert-store'
 import type { ProjectSessionStore } from './project-session-store'
 import {
+  buildContinuationTask,
   buildExecutionTask,
   buildPlanTask,
   buildProposalTask,
@@ -183,7 +184,14 @@ export class AnalysisService {
    */
   ask(input: AnalysisAskInput): Promise<AnalysisState> {
     // 也允许从 failed 重来：一次渠道抖动不该让整次分析只能放弃。
-    const state = this.requireStage(input.sessionId, ['analyzing', 'awaiting_approval', 'failed'])
+    // completed 也允许：执行完成后带着结果继续讨论（如验收中发现问题），
+    // 新信息进来同样意味着旧计划失效，回 analyzing 重新评估。
+    const state = this.requireStage(input.sessionId, [
+      'analyzing',
+      'awaiting_approval',
+      'failed',
+      'completed',
+    ])
     const question = (input.question ?? '').trim()
     if (!question) throw new Error('追问内容不能为空')
     if (question.length > ANALYSIS_QUESTION_LIMIT) {
@@ -193,12 +201,22 @@ export class AnalysisService {
       throw new Error(`讨论已用完 ${this.maxRounds()} 轮，请直接生成计划或结束本次分析`)
     }
 
+    // 阵容调整：追加的专家并入并参与本轮；移除的从阵容里去掉（已有提案保留）。
+    // 输入里同一专家既加又删时按删除处理，避免一次点击产生矛盾指令。
+    const removed = new Set(input.removeExpertIds ?? [])
+    const added = (input.addExpertIds ?? []).filter((id) => !removed.has(id))
+    const roster = state.expertIds.filter((id) => !removed.has(id))
+    for (const id of added) {
+      if (!roster.includes(id)) roster.push(id)
+    }
+    const resolvedRoster = this.resolveExperts(roster)
     const asked = input.expertIds?.length
       ? this.resolveExperts(input.expertIds)
-      : this.resolveExperts(state.expertIds)
+      : resolvedRoster
 
     const next: AnalysisState = {
       ...state,
+      expertIds: resolvedRoster.map((expert) => expert.id),
       stage: 'analyzing',
       // 草案失效：新信息进来后，旧计划不再是「用户确认的那一版」的基础。
       plan: undefined,
@@ -228,6 +246,124 @@ export class AnalysisService {
     const trimmed = (note ?? '').trim()
     this.save({ ...state, stage: 'planning', updatedAt: this.now() })
     return this.enqueue(sessionId, () => this.writePlan(sessionId, trimmed || undefined))
+  }
+
+  /**
+   * 调整参与阵容：只改 `expertIds`，不触发评估。
+   *
+   * 与 `ask` 里顺手带阵容调整不同：用户可能只是想换个人选，没有新问题要问。
+   * 已经产生的提案保留，新阵容在下一次追问或重新生成计划时生效。
+   */
+  setExperts(sessionId: string, expertIds: string[]): AnalysisState {
+    const state = this.getState(sessionId)
+    if (state.stage === 'planning' || state.stage === 'executing' || state.stage === 'verifying') {
+      throw new Error(`当前阶段（${state.stage}）不能调整专家，等这一轮结束再试`)
+    }
+    const resolved = this.resolveExperts(expertIds)
+    return this.save({ ...state, expertIds: resolved.map((expert) => expert.id) })
+  }
+
+  /**
+   * 续期：一期执行完成后，基于当前计划追加下一期任务。
+   *
+   * 与 `ask`（重新讨论）不同：方案与一期成果是既定输入，协调者只补新增任务；
+   * 新版本计划里旧任务原样保留（状态不动），调度器天然只派发 pending 的任务，
+   * 所以确认后 `startExecution` 会接着跑二期而不是重做一期。
+   */
+  continuePlan(sessionId: string, note?: string): Promise<AnalysisState> {
+    const state = this.requireStage(sessionId, ['completed', 'failed'])
+    if (!state.plan) throw new Error('没有可续期的计划')
+
+    const previousVersion = state.plan.version
+    this.save({ ...state, stage: 'planning', error: undefined })
+
+    return this.enqueue(sessionId, async () => {
+      const current = this.getState(sessionId)
+      if (current.stage !== 'planning') return current
+      const runId = this.beginRun(sessionId)
+
+      // current.plan 在方法入口已校验存在；闭包里的窄化对 async 回调失效，显式取。
+      const previousPlan = state.plan
+      if (!previousPlan) throw new Error('没有可续期的计划')
+      const task = buildContinuationTask(current.requirement, {
+        version: previousVersion,
+        plan: previousPlan.plan,
+        ...(note ? { note } : {}),
+      })
+
+      let outcome: DelegationOutcome | undefined
+      try {
+        const outcomes = await this.deps.delegation.delegateWith({
+          sessionId,
+          runId,
+          items: [task],
+          policy: { writeScope: 'readonly', rolePrompt: COORDINATOR_ROLE },
+        })
+        outcome = outcomes[0]
+      } catch (error) {
+        this.activeRuns.delete(sessionId)
+        this.save({
+          ...this.getState(sessionId),
+          stage: 'completed',
+          error: error instanceof Error ? error.message : String(error),
+        })
+        return this.getState(sessionId)
+      }
+      this.activeRuns.delete(sessionId)
+
+      const latest = this.getState(sessionId)
+      if (latest.stage !== 'planning') return latest
+
+      if (!outcome || outcome.status !== 'done') {
+        this.save({
+          ...latest,
+          stage: 'completed',
+          error: outcome?.diagnostic || '协调者没有给出续期计划',
+        })
+        return this.getState(sessionId)
+      }
+
+      // 解析出的是「只含新增任务」的增量计划；合并时旧任务按原状态保留，
+      // 新任务重排编号避免与旧编号冲突，悬空依赖照常剔除。
+      try {
+        const incoming = parsePlan(outcome.output, 1, this.now())
+        const previous = previousPlan.plan
+        const offset = previous.tasks.length
+        const renumbered = incoming.tasks.map((added, index) => ({
+          ...added,
+          id: `t${offset + index + 1}`,
+        }))
+        const merged = [...previous.tasks.map((item) => ({ ...item })), ...renumbered]
+        const ids = new Set(merged.map((item) => item.id))
+        for (const item of merged) {
+          item.dependencies = item.dependencies.filter((dep) => ids.has(dep) && dep !== item.id)
+        }
+
+        const version = (current.versions[current.versions.length - 1]?.version ?? 0) + 1
+        const planVersion: PlanVersion = {
+          version,
+          createdAt: this.now(),
+          plan: { ...incoming, tasks: merged },
+          rounds: current.rounds,
+        }
+        this.save({
+          ...latest,
+          stage: 'awaiting_approval',
+          plan: planVersion,
+          versions: [...current.versions, planVersion],
+          approval: undefined,
+          error: undefined,
+        })
+      } catch (error) {
+        // 解析失败落到 failed：让用户带着原文重试，而不是静默回到 completed。
+        this.save({
+          ...this.getState(sessionId),
+          stage: 'failed',
+          error: `续期计划解析失败：${error instanceof Error ? error.message : String(error)}\n\n${outcome.output}`,
+        })
+      }
+      return this.getState(sessionId)
+    })
   }
 
   /**
@@ -437,6 +573,24 @@ export class AnalysisService {
     return next
   }
 
+  /**
+   * 归档被新一轮取代的专家子会话。
+   *
+   * 追问后旧结论已被替换，继续留在「最近」列表里只会让人以为它们还有效，
+   * 点进去看到的是过期判断。归档而非删除：过程是用户的证据，误删不可逆。
+   */
+  private archiveSupersededProposals(superseded: AnalysisProposal[]): void {
+    for (const proposal of superseded) {
+      const id = proposal.childSessionId
+      if (!id || id === '') continue
+      try {
+        this.deps.store.setSessionArchived(id, true)
+      } catch {
+        // 子会话可能已被用户删除：归档是清理动作，失败不该影响本轮结果。
+      }
+    }
+  }
+
   /** 派发一批专家评估，把结果合并进提案列表。 */
   private async collectProposals(
     sessionId: string,
@@ -464,12 +618,20 @@ export class AnalysisService {
       },
     }))
 
+    // 追问时把该专家上一轮的提案一并给它：子会话每次都是新上下文，
+    // 不带的话它会对着同一需求重新推理，容易与上一轮自相矛盾。
+    const previousByExpert = new Map(
+      state.proposals.map((proposal) => [proposal.expertId, proposal]),
+    )
+
     let outcomes: DelegationOutcome[]
     try {
       outcomes = await this.deps.delegation.delegateWith({
         sessionId,
         runId,
-        items: experts.map((expert) => buildProposalTask(requirementText, expert)),
+        items: experts.map((expert) =>
+          buildProposalTask(requirementText, expert, previousByExpert.get(expert.id)),
+        ),
         policy: policies,
       })
     } catch (error) {
@@ -483,17 +645,23 @@ export class AnalysisService {
     }
     this.activeRuns.delete(sessionId)
 
-    const collected = experts.map((expert, index) => toProposal(expert, outcomes[index]))
+    const collected = experts.map((expert, index) => {
+      const proposal = toProposal(expert, outcomes[index])
+      const childSessionId = outcomes[index]?.childSessionId
+      return childSessionId ? { ...proposal, childSessionId } : proposal
+    })
     const current = this.getState(sessionId)
     // 被取消时不把结果写回去：用户已经合上这件事了。
     if (current.stage === 'cancelled') return
 
     // 同一专家重新评估时替换旧提案，不追加：界面上一个人只能有一份观点。
     const replaced = new Set(collected.map((proposal) => proposal.expertId))
+    const superseded = current.proposals.filter((proposal) => replaced.has(proposal.expertId))
     const proposals = [
       ...current.proposals.filter((proposal) => !replaced.has(proposal.expertId)),
       ...collected,
     ]
+    this.archiveSupersededProposals(superseded)
     const anyOk = proposals.some((proposal) => proposal.status === 'ok')
 
     this.save({
@@ -837,8 +1005,16 @@ function withTasks(state: AnalysisState, tasks: ImplementationTask[]): AnalysisS
   return { ...state, plan: { ...state.plan, plan: { ...state.plan.plan, tasks } } }
 }
 
-/** 子会话摘要可能很长；报告里只留前 300 字，全文在子会话里。 */
+/**
+ * 任务 reason 存的是子会话的结论原文，渲染端按 Markdown 展示。
+ *
+ * 不截断：这个字段就是任务的最终交付说明，经常带表格与代码块，任何上限都会
+ * 把 Markdown 从中间切断，渲染出半张表。全文渲染在折叠区里，本身就有滚动边界。
+ */
 function trimReason(text: string): string {
-  const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length > 300 ? `${flat.slice(0, 300)}…` : flat
+  return text
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trimEnd())
+    .join('\n')
+    .trim()
 }

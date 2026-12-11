@@ -3,8 +3,9 @@ import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { ProjectInfo, SkillInfo, SkillSource } from '@nioma/protocol'
 import { projectsAtom } from '../atoms/project-atoms'
 import { refreshSkillsAtom, skillsSnapshotAtom } from '../atoms/skill-atoms'
-import { Checkbox, Input, notify } from '../ui'
+import { Checkbox, Input, Select, Tooltip, notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
+import { SkillDetailDrawer } from './SkillDetailDrawer'
 
 const SOURCE_LABEL: Partial<Record<SkillSource, string>> = {
   builtin: '内置',
@@ -25,6 +26,9 @@ export function ProjectSkills({ project }: { project: ProjectInfo }): React.JSX.
   const [projects, setProjects] = useAtom(projectsAtom)
   const [busy, setBusy] = useState(false)
   const [query, setQuery] = useState('')
+  const [detailName, setDetailName] = useState<string | null>(null)
+  /** 来源筛选：all / user（我的技能）/ builtin（内置技能）。 */
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'user' | 'builtin'>('all')
 
   useEffect(() => {
     void refreshSkills().catch(() => undefined)
@@ -42,16 +46,18 @@ export function ProjectSkills({ project }: { project: ProjectInfo }): React.JSX.
   ).length
 
   const q = query.trim().toLowerCase()
-  const visible = useMemo(
-    () =>
-      library.filter(
-        (skill) =>
-          !q ||
+  const visible = useMemo(() => {
+    const matched = library.filter(
+      (skill) =>
+        (sourceFilter === 'all' || skill.source === sourceFilter) &&
+        (!q ||
           skill.name.toLowerCase().includes(q) ||
-          skill.description.toLowerCase().includes(q),
-      ),
-    [library, q],
-  )
+          skill.description.toLowerCase().includes(q)),
+    )
+    // 全部视图下我的技能排在内置技能前面（与设置页技能库的分组顺序一致）。
+    const rank = (source: SkillSource): number => (source === 'user' ? 0 : 1)
+    return [...matched].sort((a, b) => rank(a.source) - rank(b.source))
+  }, [library, q, sourceFilter])
 
   async function update(next: string[]): Promise<void> {
     if (busy) return
@@ -90,17 +96,53 @@ export function ProjectSkills({ project }: { project: ProjectInfo }): React.JSX.
   return (
     <section className="side-file-section project-skills">
       <header className="side-file-heading">
-        <span>项目技能</span>
+        {/* 标题和问号包成一组：heading 是 space-between，问号单独立项会被居中推开。 */}
+        <span className="side-heading-lead">
+          <span>项目技能</span>
+          {/* hover 即可看到说明：比点开 popover 少一步，且不会抢焦点。 */}
+          <Tooltip
+            label={
+              <span className="side-help-text">
+                引用的技能在本项目的 Agent 会话中可见；全局启用的无需引用。导入/管理：设置 → 技能。
+              </span>
+            }
+            placement="bottom"
+            variant="detail"
+            delay={80}
+          >
+            <button
+              type="button"
+              className="ui-icon-button side-heading-help"
+              aria-label="项目技能说明"
+            >
+              <span aria-hidden="true">?</span>
+            </button>
+          </Tooltip>
+        </span>
         <span className="muted">引用激活 · 不复制文件</span>
       </header>
       <div className="project-skills-body">
-        <Input
-          size="sm"
-          placeholder="搜索技能"
-          value={query}
-          onChange={setQuery}
-          aria-label="搜索项目技能"
-        />
+        <div className="project-skills-toolbar">
+          <Input
+            size="sm"
+            placeholder="搜索技能"
+            value={query}
+            onChange={setQuery}
+            aria-label="搜索项目技能"
+          />
+          <Select
+            size="sm"
+            className="project-skills-source-filter"
+            value={sourceFilter}
+            onChange={(value) => setSourceFilter(value === 'user' ? 'user' : value === 'builtin' ? 'builtin' : 'all')}
+            options={[
+              { value: 'all', label: '全部' },
+              { value: 'user', label: '我的技能' },
+              { value: 'builtin', label: '内置技能' },
+            ]}
+            aria-label="按来源筛选技能"
+          />
+        </div>
         {missing.length > 0 ? (
           <p className="project-skills-missing">
             {missing.length} 个引用已失效（{missing.join('、')}）。
@@ -123,6 +165,13 @@ export function ProjectSkills({ project }: { project: ProjectInfo }): React.JSX.
                   <span className="skill-origin">{SOURCE_LABEL[skill.source] ?? skill.source}</span>
                 </div>
                 <p className="pskill-desc">{skill.description}</p>
+                <button
+                  type="button"
+                  className="ghost pskill-detail"
+                  onClick={() => setDetailName(skill.name)}
+                >
+                  详情
+                </button>
               </div>
               {skill.global ? (
                 <span className="muted pskill-state">全局已启用</span>
@@ -143,10 +192,9 @@ export function ProjectSkills({ project }: { project: ProjectInfo }): React.JSX.
             {legacyCount} 个遗留技能随项目自动可见，可在技能库迁入库。
           </p>
         ) : null}
-        <p className="muted file-hint">
-          引用的技能在本项目的 Agent 会话中可见；全局启用的无需引用。导入/管理：设置 → 技能。
-        </p>
       </div>
+
+      <SkillDetailDrawer name={detailName} onClose={() => setDetailName(null)} />
     </section>
   )
 }

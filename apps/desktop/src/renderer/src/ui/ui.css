@@ -685,6 +685,17 @@
 
 /* --- Popover surface ------------------------------------------- */
 
+.ui-popover-anchor {
+  display: inline-flex;
+}
+
+/* 自由内容型 Popover（帮助说明等）：去掉 Menu 式的滚动约束，交给内容自撑。 */
+.ui-popover-plain {
+  max-height: none;
+  padding: 12px 14px;
+  line-height: 1.6;
+}
+
 .ui-popover {
   z-index: 76;
   display: flex;

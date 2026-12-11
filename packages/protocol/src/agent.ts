@@ -129,6 +129,14 @@ export interface DelegationTask {
   title?: string
   /** What the parent needs back; appended to the child's prompt. */
   expectedOutput?: string
+  /**
+   * Output truncation limit for this task, overriding the global 4000-char cap.
+   *
+   * 结论型子任务只需要片段；但消费程序化输出（如协调者汇总的计划 JSON）时，
+   * 4000 字会把截断的 JSON 交给解析器，谁也救不回来。给这类任务放宽，
+   * 上限仍由宿主控制：不超过它就不会有不受限的回传。
+   */
+  outputLimit?: number
 }
 
 export type DelegationStatus = 'done' | 'failed' | 'stopped' | 'timeout'
@@ -194,3 +202,6 @@ export const DELEGATION_DIAGNOSTIC_CHAR_LIMIT = 4096
 
 /** The parent only ever sees this much of a child's answer. */
 export const DELEGATION_OUTPUT_CHAR_LIMIT = 4000
+
+/** 协调者等结构化输出任务的放宽上限：一份十项任务的紧凑 JSON 在这个量级。 */
+export const DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT = 16_000

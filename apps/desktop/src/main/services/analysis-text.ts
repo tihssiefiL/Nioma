@@ -8,6 +8,7 @@ import type {
   PlanVersion,
   ProposalFitness,
 } from '@nioma/protocol'
+import { DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT } from '@nioma/protocol'
 
 /**
  * 专家提案与计划草案的文本协议。
@@ -78,22 +79,88 @@ export function extractJsonObject(raw: string): unknown {
   if (!text) throw new Error('输出为空')
 
   const fenced = /```(?:json)?\s*\n?([\s\S]*?)```/i.exec(text)
+  // 被截断的输出没有收尾围栏，按「开头到结尾」取整段。
+  const openFence = /```(?:json)?\s*\n?([\s\S]*)$/i.exec(text)
   const candidates = [
     ...(fenced?.[1] ? [fenced[1]] : []),
+    ...(openFence?.[1] && openFence[1] !== fenced?.[1] ? [openFence[1]] : []),
     text,
   ]
 
   for (const candidate of candidates) {
     const start = candidate.indexOf('{')
     const end = candidate.lastIndexOf('}')
-    if (start < 0 || end <= start) continue
+    if (start < 0) continue
+    if (end > start) {
+      try {
+        return JSON.parse(candidate.slice(start, end + 1))
+      } catch {
+        // 落到下面的截断修复
+      }
+    }
+    const salvaged = salvageTruncatedJson(candidate.slice(start))
+    if (salvaged !== undefined) return salvaged
+  }
+  throw new Error('没有找到可解析的 JSON')
+}
+
+/**
+ * 抢救被截断的 JSON。
+ *
+ * 模型的输出被输出上限切断时，JSON 往往只差一个结尾：字符串停在半句，
+ * 数组或对象没有闭合。那时前面的内容（一整个 tasks 列表）已经完整，直接用
+ * 「没有找到可解析的 JSON」整份作废太浪费，也会让用户看到一堆原始文本。
+ *
+ * 做法：扫一遍记录逗号处（值已完整且不在字符串里）的位置与当时的未闭合结构，
+ * 从最后一处往回试，把残缺的尾巴丢弃、补上缺少的 `}`/`]`，能解出对象就用。
+ * 胜过部分可用胜过完全不可用；丢掉的只是最后半截。
+ */
+function salvageTruncatedJson(body: string): unknown {
+  const stack: string[] = []
+  const safe: Array<{ at: number; closers: string[] }> = []
+  let inString = false
+  let escaped = false
+
+  for (let index = 0; index < body.length; index += 1) {
+    const char = body[index]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') {
+      inString = true
+      continue
+    }
+    if (char === '{') {
+      stack.push('}')
+      continue
+    }
+    if (char === '[') {
+      stack.push(']')
+      continue
+    }
+    if (char === '}' || char === ']') {
+      stack.pop()
+      continue
+    }
+    // 逗号处保存一个安全点：它之前的值都完整，只需补上当时未闭合的括号。
+    if (char === ',') safe.push({ at: index, closers: [...stack] })
+  }
+
+  // 最近的几十个安全点足够：越靠后保留的内容越多，先试它们。
+  for (let cursor = safe.length - 1; cursor >= 0 && cursor >= safe.length - 40; cursor -= 1) {
+    const point = safe[cursor]
+    if (!point) continue
+    const tail = [...point.closers].reverse().join('')
     try {
-      return JSON.parse(candidate.slice(start, end + 1))
+      return JSON.parse(body.slice(0, point.at) + tail) as unknown
     } catch {
       continue
     }
   }
-  throw new Error('没有找到可解析的 JSON')
+  return undefined
 }
 
 /** 解析一份专家提案。解析失败时抛错，调用方保留 raw 并标为 failed。 */
@@ -171,6 +238,10 @@ export function parsePlan(raw: string, planVersion: number, now: number): Implem
   for (const task of tasks) {
     task.dependencies = task.dependencies.filter((dep) => ids.has(dep) && dep !== task.id)
   }
+
+  // 任务为空就等于没有可审阅、可派发的东西：截断修复能救回 goal/scope，
+  // 但若一个完整任务都没留下，就应该失败让用户重试，而不是呈现一份空计划。
+  if (tasks.length === 0) throw new Error('计划里没有可用的任务，可能是输出被截断，请重新生成')
 
   const roles = Array.isArray(record.roles)
     ? record.roles
@@ -299,7 +370,11 @@ export function renderPlanMarkdown(state: AnalysisState): string {
 }
 
 /** 派发给一位专家的任务文本。 */
-export function buildProposalTask(requirement: string, expert: ExpertProfile): DelegationTask {
+export function buildProposalTask(
+  requirement: string,
+  expert: ExpertProfile,
+  previous?: AnalysisProposal,
+): DelegationTask {
   const lines = [
     '请评估下面这个需求，给出你是否适合承担、能承担什么。',
     '',
@@ -311,6 +386,31 @@ export function buildProposalTask(requirement: string, expert: ExpertProfile): D
     '【你的能力标签】',
     expert.capabilities.join('、') || '（未声明）',
   ]
+
+  // 追问时带上自己上一轮的结论：子会话每次都是全新上下文，看不到之前的判断。
+  // 不给的话，专家会对着同一需求重新推理一遍，容易与上一轮矛盾或重复复述。
+  if (previous) {
+    lines.push('', '【你上一轮的结论】')
+    if (previous.understanding) lines.push(`- 需求理解：${previous.understanding}`)
+    if (previous.scope.length > 0) {
+      lines.push('- 你认为可承担：', ...previous.scope.map((item) => `  - ${item}`))
+    }
+    if (previous.expectedOutput) lines.push(`- 预期产出：${previous.expectedOutput}`)
+    if (previous.assumptions.length > 0) {
+      lines.push('- 当时的前提假设：', ...previous.assumptions.map((item) => `  - ${item}`))
+    }
+    if (previous.risks.length > 0) {
+      lines.push('- 当时识别的风险：', ...previous.risks.map((item) => `  - ${item}`))
+    }
+    if (previous.dependencies.length > 0) {
+      lines.push(`- 当时声明的依赖：${previous.dependencies.join('；')}`)
+    }
+    lines.push(
+      '',
+      '请基于这个结论评估新信息：需要调整的部分直接改写，仍然成立的部分可以沿用并说明理由，',
+      '不要因为重新开始就推翻没有理由改变的判断。',
+    )
+  }
   if (expert.limitations.length > 0) {
     lines.push('', '【已知不擅长】', ...expert.limitations.map((item) => `- ${item}`))
   }
@@ -345,6 +445,96 @@ export function buildProposalTask(requirement: string, expert: ExpertProfile): D
     task: lines.join('\n'),
     title: `评估：${expert.name}`,
     expectedOutput: '需求理解、适配度、可承担范围、风险与验证方式',
+  }
+}
+
+/**
+ * 续期任务：在一期执行完成后追加下一期。
+ *
+ * 与重新生成计划不同——方案已经验证过，用户要的是「接着做」，不是重来。
+ * 协调者拿到：已确认的方案要点、一期任务的执行状态、用户新要求；
+ * 只输出**新增**任务的 JSON，dependencies 可以引用一期已完成任务的编号，
+ * 调度器按 DAG 波次接着跑。
+ */
+export function buildContinuationTask(
+  requirement: string,
+  previous: {
+    version: number
+    plan: ImplementationPlan
+    note?: string
+  },
+): DelegationTask {
+  const statusLabel: Record<string, string> = {
+    succeeded: '成功',
+    failed: '失败',
+    blocked: '阻塞',
+    cancelled: '已取消',
+    pending: '未开始',
+  }
+  const taskLines = previous.plan.tasks.map((task) => {
+    const label = statusLabel[task.status] ?? task.status
+    const reason = task.reason ? `（${task.reason.replace(/\s+/g, ' ').slice(0, 80)}）` : ''
+    return `- ${task.id} ${task.title}：${label}${reason}`
+  })
+
+  const lines = [
+    '你是这次需求分析的协调者。一期实施已经完成，用户要继续做下一期。',
+    '现有方案与一期结论是经过验证的，不要重新评估需求，也不要推翻已确认的技术路线；',
+    '你的工作是在既有计划上**追加**下一期的任务。',
+    '',
+    '硬性要求：',
+    '- 只做计划，不要修改任何文件，也不要派发子会话。',
+    '- 只输出**新增**的任务；已完成/已失败的一期任务不要重复输出。',
+    '- 新任务可以通过 dependencies 引用上面列出的已有任务编号（它们已在结果里，调度器只派发 pending 的任务）。',
+    '- 每个任务必须能被单独验收；无法判断的事情写进 assumptions 或 risks。',
+    '- 不要声称任何测试已经通过：引用一期结果时按上面标注的状态来。',
+    '',
+    '【需求】',
+    requirement.trim(),
+    '',
+    `【一期计划 v${previous.version} 的执行状态】`,
+    ...taskLines,
+    '',
+    ...(previous.note ? [`【用户新要求】`, previous.note.trim(), ''] : []),
+    '【输出格式】',
+    '只输出一个 ```json 代码块，前后不要任何说明、总结或标题：你的整段回复会被程序直接解析。',
+    '字段与生成计划的格式相同，但 tasks 只写新增任务；goal/scope 等字段写**下一期**的内容。',
+    '```json',
+    JSON.stringify({
+      goal: '下一期要解决的问题与预期结果',
+      scope: ['要做的事'],
+      outOfScope: ['明确不做的事'],
+      currentState: ['一期交付后已确认的事实（如一期产物路径）'],
+      approach: '下一期的推进方式',
+      alternatives: ['被否决的替代方案及原因'],
+      assumptions: ['待确认的前提'],
+      risks: ['风险与安全边界'],
+      roles: [{ name: '专家名', responsibility: '责任边界' }],
+      tasks: [
+        {
+          title: '任务标题',
+          objective: '这项任务要达成什么',
+          owner: '负责人专家名',
+          dependencies: ['一期已完成任务的编号，如 t3'],
+          expectedOutputs: ['预期产物'],
+          acceptanceCriteria: ['怎么算通过'],
+          verificationCommands: ['建议执行的命令'],
+          allowedTools: ['read', 'grep'],
+          writeScope: 'project',
+        },
+      ],
+      verification: ['整体测试与回归计划'],
+      strategy: '串行或并行、冲突与失败处理',
+      budget: '专家数、轮次、并发与超时',
+    }),
+    '```',
+  ]
+
+  return {
+    task: lines.join('\n'),
+    title: `追加二期计划（基于 v${previous.version}）`,
+    expectedOutput: '只含新增任务的下一期实施计划',
+    outputLimit: DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT,
   }
 }
 
@@ -399,39 +589,39 @@ export function buildPlanTask(
   lines.push(
     '',
     '【输出格式】',
-    '先一句话概述，然后输出一个 ```json 代码块：',
+    '只输出一个 ```json 代码块，前后不要任何说明、总结或标题：你的整段回复会被程序直接解析，多余的正文只会挤占输出额度。',
+    '写法约束：',
+    '- 字段值一句话说完，不要写成段落；数组里每项不超过 40 字。',
+    '- tasks 控制在 6 到 10 项，每项只写必要字段；预期产物与验收各 1 到 2 条。',
+    '- 输出紧凑 JSON（不要缩进美化），也不要注释。',
     '```json',
-    JSON.stringify(
-      {
-        goal: '要解决的问题与预期结果',
-        scope: ['要做的事'],
-        outOfScope: ['明确不做的事'],
-        currentState: ['已确认的项目事实（没有就留空）'],
-        approach: '推荐方案与理由',
-        alternatives: ['被否决的替代方案及原因'],
-        assumptions: ['待确认或执行中需验证的前提'],
-        risks: ['风险与安全边界'],
-        roles: [{ name: '专家名', responsibility: '责任边界' }],
-        tasks: [
-          {
-            title: '任务标题',
-            objective: '这项任务要达成什么',
-            owner: '负责人（专家名）',
-            dependencies: [],
-            expectedOutputs: ['预期产物'],
-            acceptanceCriteria: ['怎么算通过'],
-            verificationCommands: ['建议执行的命令'],
-            allowedTools: ['read', 'grep'],
-            writeScope: 'readonly',
-          },
-        ],
-        verification: ['整体测试与回归计划'],
-        strategy: '串行或并行、冲突与失败处理',
-        budget: '专家数、轮次、并发与超时',
-      },
-      null,
-      2,
-    ),
+    JSON.stringify({
+      goal: '要解决的问题与预期结果',
+      scope: ['要做的事'],
+      outOfScope: ['明确不做的事'],
+      currentState: ['已确认的项目事实（没有就留空）'],
+      approach: '推荐方案与理由',
+      alternatives: ['被否决的替代方案及原因'],
+      assumptions: ['待确认的前提'],
+      risks: ['风险与安全边界'],
+      roles: [{ name: '专家名', responsibility: '责任边界' }],
+      tasks: [
+        {
+          title: '任务标题',
+          objective: '这项任务要达成什么',
+          owner: '负责人专家名',
+          dependencies: [],
+          expectedOutputs: ['预期产物'],
+          acceptanceCriteria: ['怎么算通过'],
+          verificationCommands: ['建议执行的命令'],
+          allowedTools: ['read', 'grep'],
+          writeScope: 'readonly',
+        },
+      ],
+      verification: ['整体测试与回归计划'],
+      strategy: '串行或并行、冲突与失败处理',
+      budget: '专家数、轮次、并发与超时',
+    }),
     '```',
   )
 
@@ -439,6 +629,9 @@ export function buildPlanTask(
     task: lines.join('\n'),
     title: '汇总实施计划',
     expectedOutput: '一份可直接审阅的实施计划（目标、方案、分工、任务、验收、风险）',
+    // 协调者的产物是程序要解析的 JSON，不是给人看的结论：默认 4000 字截断
+    // 会把未闭合的 JSON 交给解析器，是前几次计划生成失败的根本原因。
+    outputLimit: DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT,
   }
 }
 
@@ -542,7 +735,8 @@ export function renderExecutionReport(state: AnalysisState): string {
             : task.status === 'cancelled'
               ? '已取消'
               : '未完成'
-    const session = task.childSessionId ? `（子会话 ${task.childSessionId}）` : ''
+    // UUID 全长会把报告行撑得极宽且难以扫读；展示前 8 位足够对上任务详情。
+    const session = task.childSessionId ? `（子会话 ${task.childSessionId.slice(0, 8)}）` : ''
     lines.push(`- ${task.id} ${task.title}：${label}${session}`)
     if (task.reason) lines.push(`  - 原因：${task.reason.replace(/\s+/g, ' ')}`)
   }

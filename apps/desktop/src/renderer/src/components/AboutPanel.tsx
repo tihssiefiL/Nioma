@@ -100,8 +100,8 @@ export function AboutPanel(): React.JSX.Element {
         }`
 
   return (
-    <section className="settings-panel">
-      <header className="settings-head">
+    <section className="settings-block">
+      <header className="settings-block-header">
         <div>
           <h2>关于</h2>
           <p className="muted">
@@ -127,7 +127,7 @@ export function AboutPanel(): React.JSX.Element {
       </dl>
 
       <h3>更新</h3>
-      <div className="settings-actions" style={{ marginBottom: 12 }}>
+      <div className="settings-actions about-update-actions">
         <button type="button" className="ghost" onClick={() => void checkUpdate()} disabled={checking}>
           {checking ? '检查中…' : '检查更新'}
         </button>
@@ -167,8 +167,8 @@ export function AboutPanel(): React.JSX.Element {
       ) : null}
 
       {pct !== null ? (
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+        <div className="update-progress-wrap">
+          <div className="update-progress-meta">
             <span className="muted">{sizeText}</span>
             <span className="muted">{pct}%</span>
           </div>
@@ -178,21 +178,9 @@ export function AboutPanel(): React.JSX.Element {
             aria-valuenow={pct}
             aria-valuemin={0}
             aria-valuemax={100}
-            style={{
-              height: 6,
-              borderRadius: 3,
-              background: 'var(--border-color, rgba(128,128,128,.3))',
-              overflow: 'hidden',
-            }}
+            className="update-progress"
           >
-            <div
-              style={{
-                width: `${pct}%`,
-                height: '100%',
-                background: 'var(--accent-color, #4c8dff)',
-                transition: 'width .2s linear',
-              }}
-            />
+            <div className="update-progress-fill" style={{ width: `${pct}%` }} />
           </div>
         </div>
       ) : null}
@@ -209,7 +197,7 @@ export function AboutPanel(): React.JSX.Element {
           全部 Release
         </button>
       </div>
-      <p className="muted" style={{ marginTop: 8 }}>
+      <p className="muted about-license-note">
         以 MIT 协议开源。Electron {report?.electron}；运行时 Pi SDK。
       </p>
     </section>

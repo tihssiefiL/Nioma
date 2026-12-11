@@ -8,6 +8,7 @@ import type {
   Usage,
 } from '@nioma/protocol'
 import type { ChatStatus } from '../atoms/chat-atoms'
+import type { CompactionSummary } from '../lib/chat-reducer'
 import { Tooltip } from '../ui'
 import { ContextMeter } from './ContextMeter'
 import { McpSelector } from './McpSelector'
@@ -47,6 +48,8 @@ export interface ComposerToolbarProps {
   usage: Usage | undefined
   contextNotice: string
   contextError: string
+  /** 最近一次成功压缩的前后规模；面板里用它说明「压了多少」。 */
+  lastCompaction?: CompactionSummary
   canCompact: boolean
   onPickAttachments: () => void
   onSend: () => void
@@ -116,12 +119,10 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
         </Tooltip>
       ) : null}
 
-      {props.compacting ? (
-        <span className="composer-status" aria-live="polite">
-          <span className="composer-status-dot" aria-hidden="true" />
-          压缩中
-        </span>
-      ) : running ? (
+      {/* 压缩中不在这一行再报一次：圆环自己在转、旁边标签写着「压缩中…」，
+          再摆一个蓝色状态只会让这一行在 10px 提示与 11px 状态之间来回换高，
+          输入框跟着上下抽一下。 */}
+      {running && !props.compacting ? (
         <span className="composer-status" aria-live="polite">
           <span className="composer-status-dot" aria-hidden="true" />
           执行中
@@ -141,6 +142,7 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
           compacting={props.compacting}
           notice={props.contextNotice}
           error={props.contextError}
+          lastCompaction={props.lastCompaction}
           disabled={running || props.attachmentBusy}
           canCompact={props.canCompact}
         />

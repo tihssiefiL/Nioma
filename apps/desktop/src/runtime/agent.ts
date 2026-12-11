@@ -1305,11 +1305,15 @@ async function compactSession(payload: {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     console.error('[AgentRuntime] compaction failed:', message)
-    // Pi refuses when the transcript is still shorter than its keep window;
-    // that is a normal early-conversation case, not a failure worth alarming.
-    const failure = /nothing to compact/i.test(message)
-      ? describeError('COMPACT_NOTHING')
-      : describeError('COMPACT_FAILED', message)
+    // Pi refuses two ways, both normal early/again cases rather than failures:
+    // "Nothing to compact (session too small)" and "Already compacted" (the
+    // newest entry is already a summary). Give each its own friendly code
+    // instead of leaking the English reason through COMPACT_FAILED.
+    const failure = /already compacted/i.test(message)
+      ? describeError('COMPACT_ALREADY')
+      : /nothing to compact/i.test(message)
+        ? describeError('COMPACT_NOTHING')
+        : describeError('COMPACT_FAILED', message)
     emit({
       kind: 'event',
       type: 'context.compacted',

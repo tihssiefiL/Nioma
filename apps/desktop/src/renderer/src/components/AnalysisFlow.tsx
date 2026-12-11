@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useSetAtom } from 'jotai'
+import { activeSessionIdAtom } from '../atoms/session-atoms'
 import type {
   AnalysisProposal,
   AnalysisStage,
@@ -8,9 +10,12 @@ import type {
   PlanVersion,
   SessionInfo,
 } from '@nioma/protocol'
-import { MAX_ANALYSIS_ROUNDS } from '@nioma/protocol'
-import { Textarea, confirm, notify } from '../ui'
+import { MAX_ANALYSIS_ROUNDS, MAX_EXPERTS_PER_ANALYSIS } from '@nioma/protocol'
+import { Modal, Textarea, confirm, notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
+import { MarkdownPreview } from './FilePreview'
+import { Markdown } from './Markdown'
+import { ExpertPicker } from './ExpertPicker'
 
 const STAGE_LABEL: Record<AnalysisStage, string> = {
   analyzing: '专家评估',
@@ -63,6 +68,59 @@ function useElapsed(since: number | null): number {
     return () => clearInterval(timer)
   }, [since])
   return since === null ? 0 : Math.max(0, Math.round((now - since) / 1000))
+}
+
+/** 执行进度计数条：待开始 / 进行中 / 成功 / 失败 / 阻塞。 */
+function TaskStatusSummary({ tasks }: { tasks: ImplementationTask[] }): React.JSX.Element {
+  const count = (status: ImplementationTask['status']): number =>
+    tasks.filter((task) => task.status === status).length
+  const pending = tasks.filter(
+    (task) => task.status === 'pending' || task.status === 'queued',
+  ).length
+  const running = count('running') + count('verifying')
+  const ok = count('succeeded')
+  const failed = count('failed') + count('blocked')
+  const cancelled = count('cancelled')
+
+  const cells: Array<{ label: string; value: number; tone: string }> = [
+    { label: '待开始', value: pending, tone: 'muted' },
+    { label: '进行中', value: running, tone: 'active' },
+    { label: '成功', value: ok, tone: 'ok' },
+    { label: '失败/阻塞', value: failed, tone: 'danger' },
+    ...(cancelled > 0 ? [{ label: '已取消', value: cancelled, tone: 'muted' }] : []),
+  ]
+
+  return (
+    <div className="analysis-status-summary" role="status">
+      {cells.map((cell) => (
+        <span key={cell.label} className={`analysis-status-cell ${cell.tone}`}>
+          <strong>{cell.value}</strong>
+          {cell.label}
+        </span>
+      ))}
+    </div>
+  )
+}
+
+/**
+ * 拆分分析失败信息。
+ *
+ * 主进程把「计划解析失败：原因」和「模型原文」用空行拼在一起（见
+ * analysis-service），这里按第一个空行切开：结论留在一行里先读，
+ * 原文动辄上千字、还带 JSON 围栏，塞进可展开区更合适。
+ */
+function splitAnalysisError(message: string): { summary: string; raw: string } {
+  const text = message.trim()
+  if (!text) return { summary: '', raw: '' }
+  const cut = text.indexOf('\n\n')
+  if (cut < 0) {
+    // 没有空行时，只有单行结论就直接当结论；多行就取首行，其余算原文。
+    const [first, ...rest] = text.split('\n')
+    return rest.length === 0
+      ? { summary: text, raw: '' }
+      : { summary: (first ?? '').trim(), raw: rest.join('\n').trim() }
+  }
+  return { summary: text.slice(0, cut).trim(), raw: text.slice(cut + 2).trim() }
 }
 
 function stageTone(stage: AnalysisStage): string {
@@ -164,8 +222,17 @@ function ProposalCard({
             ) : null}
           </dl>
         </>
+      ) : proposal.reason ? (
+        /* 失败/超时的原文动辄几百字且带 Markdown 标记，裸铺会把卡片摊开；
+            结论（状态标签）已经在头部，原文收进折叠区按需展开。 */
+        <details className="analysis-raw-details">
+          <summary>查看回应原文</summary>
+          <div className="message-text markdown analysis-md">
+            <Markdown text={proposal.reason} />
+          </div>
+        </details>
       ) : (
-        <pre className="analysis-raw">{proposal.reason ?? '没有可用的回应'}</pre>
+        <p className="muted">没有可用的回应。</p>
       )}
     </article>
   )
@@ -246,7 +313,24 @@ function PlanBody({ version }: { version: PlanVersion }): React.JSX.Element {
                   <WriteScopeLabel task={task} />
                 </div>
                 <p className="muted">{task.objective}</p>
-                {task.reason ? <pre className="analysis-raw">{task.reason}</pre> : null}
+                {/* 预期产出与验收分条列出：join('；') 会把四五条挤成一坨，
+                    扫读时找不到边界。reason 是子会话的排障原文，可能带
+                    Markdown 标记，默认收起在 details 里，需要排查再展开。 */}
+                {task.expectedOutputs.length > 0 ? (
+                  <ul className="analysis-list">
+                    {task.expectedOutputs.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                ) : null}
+                {task.reason ? (
+                  <details className="analysis-raw-details">
+                    <summary>原因说明</summary>
+                    <div className="message-text markdown analysis-md">
+                      <Markdown text={task.reason} />
+                    </div>
+                  </details>
+                ) : null}
                 <dl className="analysis-kv">
                   <dt>负责人</dt>
                   <dd>{task.ownerAgentId || '未指定'}</dd>
@@ -255,7 +339,13 @@ function PlanBody({ version }: { version: PlanVersion }): React.JSX.Element {
                   {task.acceptanceCriteria.length > 0 ? (
                     <>
                       <dt>验收</dt>
-                      <dd>{task.acceptanceCriteria.join('；')}</dd>
+                      <dd>
+                        <ul className="analysis-list">
+                          {task.acceptanceCriteria.map((item) => (
+                            <li key={item}>{item}</li>
+                          ))}
+                        </ul>
+                      </dd>
                     </>
                   ) : null}
                 </dl>
@@ -320,9 +410,13 @@ export interface AnalysisFlowProps {
  */
 export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element {
   const [state, setState] = useState<AnalysisState | null>(null)
+  /** 任务行点击 → 切到该任务的执行子会话。 */
+  const openChildSession = useSetAtom(activeSessionIdAtom)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [question, setQuestion] = useState('')
+  /** 专家调整弹窗里勾选的阵容；null 表示未打开。 */
+  const [rosterDraft, setRosterDraft] = useState<string[] | null>(null)
   const [note, setNote] = useState('')
   const [showNote, setShowNote] = useState(false)
   const [experts, setExperts] = useState<Record<string, ExpertProfile>>({})
@@ -384,9 +478,14 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
   )
 
   const stage = state?.stage ?? 'analyzing'
+  /** 失败原因拆成「结论」和「模型原文」两段，原文默认收起。 */
+  const failure = splitAnalysisError(state?.error ?? '')
   const working = busy || stage === 'planning'
   const rounds = state?.rounds ?? 0
-  const canAsk = stage === 'analyzing' || stage === 'awaiting_approval' || stage === 'failed'
+  // completed 也能继续讨论：执行完带着结果回炉（发现验收问题、要追加二期），
+  // 否则完成后的面板只剩导出与一个没有意义的「取消」，没有下一步可走。
+  const canAsk =
+    stage === 'analyzing' || stage === 'awaiting_approval' || stage === 'failed' || stage === 'completed'
   const evidence = useMemo(
     () => (state?.proposals ?? []).filter((proposal) => proposal.status === 'ok').length,
     [state],
@@ -445,6 +544,26 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
     if (!trimmed) return
     await act(() => window.nioma.analysis.ask({ sessionId: session.id, question: trimmed }))
     setQuestion('')
+  }
+
+  async function continuePlan(): Promise<void> {
+    const trimmed = note.trim()
+    setShowNote(false)
+    const ok = await confirm({
+      title: '生成下一期计划？',
+      content:
+        '协调者会基于已确认的方案与一期执行结果追加新任务；一期任务及其状态原样保留，新计划生成后需要重新确认才会派发执行。',
+      okText: '生成',
+    })
+    if (!ok) return
+    await act(() => window.nioma.analysis.continuePlan(session.id, trimmed))
+    setNote('')
+  }
+
+  async function applyRoster(): Promise<void> {
+    if (!rosterDraft) return
+    await act(() => window.nioma.analysis.setExperts(session.id, rosterDraft))
+    setRosterDraft(null)
   }
 
   async function requestChanges(): Promise<void> {
@@ -520,7 +639,18 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
             {state.stage === 'failed' && state.error ? (
               <section className="analysis-section">
                 <h4>出错了</h4>
-                <pre className="analysis-raw">{state.error}</pre>
+                {/* 错误里前半段是结论（「计划解析失败：…」），后半段是模型原文。
+                    原文动辄上千字并带 JSON 围栏，直接铺开会把整页占满；
+                    结论先给出来，原文收进可展开区，需要排查时再打开。 */}
+                <p className="analysis-error">{failure.summary}</p>
+                {failure.raw ? (
+                  <details className="analysis-raw-details">
+                    <summary>查看模型原始输出</summary>
+                    <div className="message-text markdown analysis-md">
+                      <Markdown text={failure.raw} />
+                    </div>
+                  </details>
+                ) : null}
               </section>
             ) : null}
 
@@ -549,6 +679,37 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                 </p>
                 <p className="muted analysis-live-foot">
                   分析阶段只读：专家可以读代码，但不会修改项目文件，也不会派发执行任务。
+                </p>
+              </section>
+            ) : null}
+
+            {state.stage === 'executing' || state.stage === 'verifying' ? (
+              <section className="analysis-section">
+                <h4>执行进度（{state.plan?.plan.tasks.length ?? 0} 项任务）</h4>
+                <TaskStatusSummary tasks={state.plan?.plan.tasks ?? []} />
+                <ul className="analysis-tasks analysis-tasks-live">
+                  {(state.plan?.plan.tasks ?? []).map((task) => (
+                    <li key={task.id}>
+                      <button
+                        type="button"
+                        className={`analysis-task-row${task.childSessionId ? ' clickable' : ''}`}
+                        onClick={() => {
+                          if (task.childSessionId) openChildSession(task.childSessionId)
+                        }}
+                        title={task.childSessionId ? '打开该任务的执行子会话' : undefined}
+                        disabled={!task.childSessionId}
+                      >
+                        <span className="analysis-task-id">{task.id}</span>
+                        <span className="analysis-task-title">{task.title}</span>
+                        <span className={`analysis-tag ${taskTone(task.status)}`}>
+                          {TASK_STATUS_LABEL[task.status]}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                <p className="muted analysis-live-foot">
+                  点击任务行可以打开对应的执行子会话查看过程与产物。
                 </p>
               </section>
             ) : null}
@@ -625,7 +786,9 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
             {state.report ? (
               <section className="analysis-section">
                 <h4>执行报告</h4>
-                <pre className="analysis-raw">{state.report}</pre>
+                {/* 报告是结构化 Markdown（标题/列表/未执行验证项），按 Markdown 渲染；
+                    analysis-raw 只留给真正的模型原文。 */}
+                <MarkdownPreview content={state.report} name="执行报告" />
               </section>
             ) : null}
 
@@ -648,6 +811,47 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
       </div>
 
       <footer className="analysis-actions">
+        {/* 退回意见是多行输入，必须与按钮行分开：塞进 action-row 会挤成一坨。 */}
+        {stage === 'awaiting_approval' && showNote ? (
+          <div className="analysis-ask analysis-note-ask">
+            <Textarea
+              value={note}
+              onChange={setNote}
+              placeholder="说明要改什么（会作为退回意见交给协调者，重新生成一版计划）"
+              rows={2}
+              size="sm"
+              resize="none"
+              disabled={working}
+            />
+            <button type="button" className="ghost" onClick={() => void requestChanges()} disabled={working}>
+              提交修改
+            </button>
+            <button type="button" className="ghost" onClick={() => setShowNote(false)} disabled={working}>
+              收起
+            </button>
+          </div>
+        ) : null}
+
+        {stage === 'completed' && showNote ? (
+          <div className="analysis-ask analysis-note-ask">
+            <Textarea
+              value={note}
+              onChange={setNote}
+              placeholder="下一期要做什么（留空则由协调者按既定方案推进）"
+              rows={2}
+              size="sm"
+              resize="none"
+              disabled={working}
+            />
+            <button type="button" className="ghost" onClick={() => void continuePlan()} disabled={working}>
+              生成下一期计划
+            </button>
+            <button type="button" className="ghost" onClick={() => setShowNote(false)} disabled={working}>
+              收起
+            </button>
+          </div>
+        ) : null}
+
         {canAsk ? (
           <div className="analysis-ask">
             <Textarea
@@ -656,13 +860,24 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
               placeholder={
                 rounds >= MAX_ANALYSIS_ROUNDS
                   ? '讨论轮次已用完，请生成计划或结束分析'
-                  : '追问某个问题，或要求专家重新评估（会作废当前草案）'
+                  : stage === 'completed'
+                    ? '基于执行结果继续讨论：提出问题或追加需求（旧计划会作废，重新评估后生成新版本）'
+                    : '追问某个问题，或要求专家重新评估（会作废当前草案）'
               }
               rows={2}
               size="sm"
               resize="none"
               disabled={working || rounds >= MAX_ANALYSIS_ROUNDS}
             />
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => setRosterDraft([...(state?.expertIds ?? [])])}
+              disabled={working}
+              title="调整参与评估的专家阵容"
+            >
+              专家（{state?.expertIds.length ?? 0}）
+            </button>
             <button
               type="button"
               className="ghost"
@@ -691,25 +906,7 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
 
           {stage === 'awaiting_approval' ? (
             <>
-              {showNote ? (
-                <div className="analysis-ask">
-                  <Textarea
-                    value={note}
-                    onChange={setNote}
-                    placeholder="说明要改什么（会作为退回意见交给协调者）"
-                    rows={2}
-                    size="sm"
-                    resize="none"
-                    disabled={working}
-                  />
-                  <button type="button" className="ghost" onClick={() => void requestChanges()} disabled={working}>
-                    提交修改
-                  </button>
-                  <button type="button" className="ghost" onClick={() => setShowNote(false)} disabled={working}>
-                    收起
-                  </button>
-                </div>
-              ) : (
+              {showNote ? null : (
                 <button type="button" className="ghost" onClick={() => setShowNote(true)} disabled={working}>
                   要求修改
                 </button>
@@ -743,9 +940,16 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
           {stage === 'executing' ? <span className="muted">正在按计划派发执行任务…</span> : null}
 
           {stage === 'failed' || stage === 'completed' ? (
-            <button type="button" className="ghost" onClick={() => void exportPlan()}>
-              导出计划
-            </button>
+            <>
+              {stage === 'completed' && !showNote ? (
+                <button type="button" className="ghost" onClick={() => setShowNote(true)} disabled={working}>
+                  继续下一期…
+                </button>
+              ) : null}
+              <button type="button" className="ghost" onClick={() => void exportPlan()}>
+                导出计划
+              </button>
+            </>
           ) : null}
 
           {retryable > 0 ? (
@@ -760,13 +964,57 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
             </button>
           ) : null}
 
-          {stage !== 'cancelled' && stage !== 'approved' ? (
+          {stage !== 'cancelled' && stage !== 'approved' && stage !== 'completed' ? (
             <button type="button" className="ghost danger" onClick={() => void cancel()} disabled={busy}>
-              取消分析
+              {stage === 'executing' || stage === 'verifying' ? '终止执行' : '取消分析'}
             </button>
           ) : null}
         </div>
       </footer>
+
+      <Modal
+        open={rosterDraft !== null}
+        onClose={() => setRosterDraft(null)}
+        title="调整参与专家"
+        description="改动只影响之后的讨论与计划生成；已有提案会保留，分析阶段始终只读。"
+        size="lg"
+        footer={
+          <>
+            <button
+              type="button"
+              className="ui-button ui-button-ghost"
+              onClick={() => setRosterDraft(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="ui-button ui-button-primary"
+              disabled={busy || !rosterDraft || rosterDraft.length === 0}
+              onClick={() => void applyRoster()}
+            >
+              保存阵容
+            </button>
+          </>
+        }
+      >
+        {rosterDraft ? (
+          <div className="roster-editor">
+            <div className="analysis-field-row">
+              <span className="muted">
+                已选 {rosterDraft.length} / {MAX_EXPERTS_PER_ANALYSIS}
+              </span>
+            </div>
+            <ExpertPicker
+              experts={Object.values(experts)}
+              selected={rosterDraft}
+              onChange={setRosterDraft}
+              rosterIds={state?.expertIds ?? []}
+              disabled={busy}
+            />
+          </div>
+        ) : null}
+      </Modal>
     </div>
   )
 }

@@ -151,7 +151,7 @@ export function useOutsideClick(
 /* Anchored popover position                                           */
 /* ------------------------------------------------------------------ */
 
-export type PopoverPlacement = 'bottom-start' | 'bottom-end'
+export type PopoverPlacement = 'bottom-start' | 'bottom-center' | 'bottom-end'
 
 export interface AnchoredPositionOptions {
   open: boolean
@@ -220,7 +220,12 @@ export function useAnchoredPosition(options: AnchoredPositionOptions): CSSProper
         ? rect.width
         : Math.max(minWidth, popup?.offsetWidth || rect.width)
 
-      let left = placement === 'bottom-end' ? rect.right - width : rect.left
+      let left =
+        placement === 'bottom-end'
+          ? rect.right - width
+          : placement === 'bottom-center'
+            ? rect.left + rect.width / 2 - width / 2
+            : rect.left
       const maxLeft = window.innerWidth - width - viewportPadding
       left = Math.min(Math.max(viewportPadding, left), Math.max(viewportPadding, maxLeft))
 

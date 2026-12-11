@@ -341,6 +341,10 @@ declare global {
         state(sessionId: string): Promise<AnalysisState>
         ask(input: AnalysisAskInput): Promise<AnalysisState>
         draftPlan(sessionId: string): Promise<AnalysisState>
+        /** 续期：一期完成后追加下一期任务，生成新版本计划待确认。 */
+        continuePlan(sessionId: string, note: string): Promise<AnalysisState>
+        /** 调整参与阵容（不触发新一轮评估）。 */
+        setExperts(sessionId: string, expertIds: string[]): Promise<AnalysisState>
         /** 确认计划：必须与当前版本号一致，模型调不到这个入口。 */
         approve(sessionId: string, version: number): Promise<AnalysisState>
         requestChanges(sessionId: string, note: string): Promise<AnalysisState>

@@ -287,6 +287,34 @@ describe('AnalysisService', () => {
     expect(h.dispatcher.calls.at(-1)?.items[0]?.task).toContain('接口改动面多大')
   })
 
+  // 追问后旧的专家子会话结论已被替换，继续挂在「最近」列表里会误导用户。
+  it('archives the superseded expert sessions when a new round replaces them', async () => {
+    const h = harness()
+    const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
+    await h.service.whenIdle(created.sessionId)
+    const before = h.service.getState(created.sessionId)
+    const oldChild = before.proposals[0]?.childSessionId
+    const archived: string[] = []
+    const original = h.store.setSessionArchived.bind(h.store)
+    h.store.setSessionArchived = (id: string, value: boolean) => {
+      if (value) archived.push(id)
+      return original(id, value)
+    }
+    expect(oldChild).toBeTruthy()
+
+    const asking = h.service.ask({ sessionId: created.sessionId, question: '再补充一点' })
+    await h.service.whenIdle(created.sessionId)
+    const after = await asking
+
+    // 旧子会话被归档而不是删除：过程仍在，但不再占「最近」列表。
+    // 这里的 delegation 是假对象，不会真的建会话；归档走的是同一入口，
+    // 用一个不存在的 id 也能验证调用发生（真实链路里会话一定存在）。
+    expect(archived).toContain(oldChild)
+    // 新一轮确实换了提案（假 dispatcher 每次都返回同一个 id，所以只验证归档与轮次）。
+    expect(after.rounds).toBe(1)
+    expect(h.dispatcher.calls.at(-1)?.items[0]?.task).toContain('你上一轮的结论')
+  })
+
   it('stops accepting discussion past the round budget', async () => {
     const h = harness()
     const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })

@@ -137,6 +137,13 @@ export interface AnalysisProposal {
   status: 'ok' | 'failed' | 'timeout'
   /** 宿主中止原因或解析失败原因，供界面标注。 */
   reason?: string
+  /**
+   * 承载这份提案的专家子会话。
+   *
+   * 追问会重新派发一批子会话，旧的那批随即过期；记录 id 是为了在替换时把
+   * 它归档——过程记录仍在，但不再占着会话列表的「最近」位置。
+   */
+  childSessionId?: string
 }
 
 /** 结构化实施计划。字段与设计文档 6.1 的十段一一对应。 */
@@ -234,6 +241,10 @@ export interface AnalysisAskInput {
   question: string
   /** 指定回应的专家；缺省向全部已选专家提问。 */
   expertIds?: string[]
+  /** 追加进本会话阵容的专家：他们本轮就参与评估，之后的轮次默认参与。 */
+  addExpertIds?: string[]
+  /** 从阵容移除的专家：已有提案保留展示，但本轮与之后的轮次不参与。 */
+  removeExpertIds?: string[]
 }
 
 export const ANALYSIS_IPC = {
@@ -241,6 +252,10 @@ export const ANALYSIS_IPC = {
   STATE: 'analysis:state',
   ASK: 'analysis:ask',
   DRAFT_PLAN: 'analysis:draftPlan',
+  /** 续期：一期完成后基于当前计划追加下一期任务。 */
+  CONTINUE_PLAN: 'analysis:continuePlan',
+  /** 调整参与阵容（不触发新一轮评估；下一轮讨论与重新生成计划时生效）。 */
+  SET_EXPERTS: 'analysis:setExperts',
   APPROVE: 'analysis:approve',
   REQUEST_CHANGES: 'analysis:requestChanges',
   /** 开始派发执行：仅 `approved` 阶段，且与已确认的版本一致。 */

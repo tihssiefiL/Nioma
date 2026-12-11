@@ -1,8 +1,11 @@
 import { useEffect, useId, useReducer, useRef } from 'react'
 import type { ContextUsage, Usage } from '@nioma/protocol'
+import { Portal } from '../ui'
+import { useAnchoredPosition } from '../ui/hooks'
 import { message } from '../atoms/message-atoms'
 import { updateSessionChat } from '../atoms/chat-atoms'
 import { setCompacting, setContext } from '../lib/chat-reducer'
+import type { CompactionSummary } from '../lib/chat-reducer'
 import {
   CLOSED_CONTEXT_PANEL,
   contextPanelReducer,
@@ -51,6 +54,22 @@ function ContextRing({ percent }: { percent: number | null }): React.JSX.Element
   )
 }
 
+/** 压缩前后对比文案；面板里让它单独占一行，数字右对齐。 */
+function describeCompaction(summary: CompactionSummary): {
+  before: string
+  after: string
+  saved: string
+} {
+  const formatter = new Intl.NumberFormat('zh-CN')
+  const before = formatter.format(summary.tokensBefore)
+  const after = summary.tokensAfter === null ? '未知' : formatter.format(summary.tokensAfter)
+  const saved =
+    summary.tokensAfter !== null && summary.tokensBefore > 0
+      ? `省 ${Math.round((1 - summary.tokensAfter / summary.tokensBefore) * 100)}%`
+      : ''
+  return { before, after, saved }
+}
+
 export function ContextMeter({
   sessionId,
   context,
@@ -58,6 +77,7 @@ export function ContextMeter({
   compacting,
   notice,
   error,
+  lastCompaction,
   disabled,
   canCompact,
 }: {
@@ -68,6 +88,8 @@ export function ContextMeter({
   compacting: boolean
   notice: string
   error: string
+  /** 最近一次成功压缩的前后规模（面板与提示共用）。 */
+  lastCompaction?: CompactionSummary
   /** A run is in flight: compaction must not race it. */
   disabled: boolean
   canCompact: boolean
@@ -82,7 +104,24 @@ export function ContextMeter({
   const panelOpen = isContextPanelOpen(panel)
   const panelId = useId()
   const mainRef = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
   const closeTimer = useRef<number | null>(null)
+
+  // 面板 portal 到 body、fixed 定位：绝对定位版本会被输入框引用行等
+  // 后出现的同层浮层（不同 stacking context）盖住，z-index 提不上去。
+  //
+  // 以圆环按钮为中心水平居中；靠近窗口边缘时 hook 会夹紧回可视区。
+  const panelPosition = useAnchoredPosition({
+    open: panelOpen,
+    triggerRef: mainRef,
+    popupRef: panelRef,
+    placement: 'bottom-center',
+    gap: 8,
+    minWidth: 268,
+    maxWidth: 280,
+    maxHeight: 360,
+    viewportPadding: 12,
+  })
 
   const cancelClose = (): void => {
     if (closeTimer.current !== null) {
@@ -92,19 +131,6 @@ export function ContextMeter({
   }
 
   useEffect(() => cancelClose, [])
-
-  // A pinned panel closes on anything outside it.
-  useEffect(() => {
-    if (!panel.pinned) return
-
-    const handlePointerDown = (event: PointerEvent): void => {
-      if (mainRef.current?.contains(event.target as Node)) return
-      dispatchPanel({ type: 'unpin' })
-    }
-
-    document.addEventListener('pointerdown', handlePointerDown, true)
-    return () => document.removeEventListener('pointerdown', handlePointerDown, true)
-  }, [panel.pinned])
 
   // Escape dismisses the panel outright. Focus is released as well: a focused
   // trigger would otherwise hold the panel right back open.
@@ -122,7 +148,7 @@ export function ContextMeter({
     return () => document.removeEventListener('keydown', handleKeyDown)
   }, [panelOpen])
 
-  // Switching sessions hides a pinned panel: it would describe the wrong chat.
+  // Switching sessions hides the panel: it would describe the wrong chat.
   useEffect(() => {
     cancelClose()
     dispatchPanel({ type: 'reset' })
@@ -178,12 +204,13 @@ export function ContextMeter({
   const tokensLabel =
     context && context.tokens !== null ? tokenFormatter.format(context.tokens) : '未知'
 
+  const compactionText = lastCompaction ? describeCompaction(lastCompaction) : null
+
   return (
     <div className="context-meter" data-tone={tone} data-compacting={compacting ? 'true' : 'false'}>
       <div
         className="context-meter-main"
         ref={mainRef}
-        data-pinned={panel.pinned ? 'true' : 'false'}
         onMouseEnter={() => {
           cancelClose()
           dispatchPanel({ type: 'hover', value: true })
@@ -206,8 +233,7 @@ export function ContextMeter({
         }}
       >
         {/* No tooltip here: hover/focus opens the panel immediately, so a
-            bubble would only overlap it. The panel foot carries the same
-            pin/unpin hint, and the button keeps its own aria-label. */}
+            bubble would only overlap it. The button keeps its own aria-label. */}
         <button
           type="button"
           className="context-meter-trigger"
@@ -219,31 +245,41 @@ export function ContextMeter({
               ? '正在压缩上下文'
               : `上下文用量：${percent === null ? '未知' : `${percent.toFixed(1)}%`}`
           }
-          onClick={() => dispatchPanel({ type: 'togglePin' })}
         >
           <ContextRing percent={percent} />
           {/* The compact action lives inside the panel, so the row itself has
-              to carry the in-flight state: swap the label and add a bar that
-              stays visible once the pointer leaves the panel. */}
+              to carry the in-flight state. The ring doubles as the spinner:
+              a horizontal bar here would change the row width mid-compaction
+              and the panel above it would jitter left and right. */}
           <span className="context-meter-label">
             {compacting
               ? '压缩中…'
               : `上下文 ${percent === null ? '—' : `${percent.toFixed(percent >= 10 ? 0 : 1)}%`}`}
           </span>
-          {compacting ? (
-            <span className="context-progress" role="progressbar" aria-label="正在压缩上下文" />
-          ) : null}
         </button>
-        <div
-          className="context-pop"
-          id={panelId}
-          role="dialog"
-          aria-label="上下文用量"
-          data-open={panelOpen ? 'true' : 'false'}
-        >
+        <Portal>
+          <div
+            className="context-pop"
+            id={panelId}
+            role="dialog"
+            aria-label="上下文用量"
+            ref={panelRef}
+            data-open={panelOpen ? 'true' : 'false'}
+            style={panelPosition}
+            onMouseEnter={() => {
+              cancelClose()
+              dispatchPanel({ type: 'hover', value: true })
+            }}
+            onMouseLeave={() => {
+              cancelClose()
+              closeTimer.current = window.setTimeout(() => {
+                closeTimer.current = null
+                dispatchPanel({ type: 'hover', value: false })
+              }, CLOSE_DELAY)
+            }}
+          >
           <div className="context-pop-row context-pop-head">
-            <span>上下文窗口</span>
-            <span>
+            <span>上下文窗口</span>            <span>
               {tokensLabel}
               {context ? ` / ${tokenFormatter.format(context.contextWindow)}` : ''}
               {percent === null ? '' : ` · ${percent.toFixed(1)}%`}
@@ -252,6 +288,15 @@ export function ContextMeter({
           {context && context.tokens === null ? (
             <div className="context-pop-row muted">
               <span>压缩后需下一轮回复才能精确计数</span>
+            </div>
+          ) : null}
+          {compactionText && lastCompaction ? (
+            <div className="context-pop-row context-pop-compaction">
+              <span>{lastCompaction.auto ? '自动压缩' : '上次压缩'}</span>
+              <span>
+                {compactionText.before} → {compactionText.after}
+                {compactionText.saved ? ` · ${compactionText.saved}` : ''}
+              </span>
             </div>
           ) : null}
           {usage ? (
@@ -307,11 +352,9 @@ export function ContextMeter({
           </div>
           <div className="context-pop-foot">
             压缩只是把较早的对话摘要成一条记录，原始历史仍留在会话日志里。
-            <span className="context-pop-pin-hint">
-              {panel.pinned ? '面板已固定，点击圆环或按 Esc 关闭' : '点击圆环可固定面板，鼠标移开也不会关闭'}
-            </span>
           </div>
-        </div>
+          </div>
+        </Portal>
       </div>
     </div>
   )

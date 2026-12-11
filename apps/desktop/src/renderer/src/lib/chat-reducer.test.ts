@@ -661,6 +661,43 @@ describe('context meter and manual compaction', () => {
     })
   })
 
+  // 压缩不改动会话消息，界面上看不出变化；前后数字是唯一证据。
+  it('records the before/after sizes and states them in the notice', () => {
+    const state = applyEvent(
+      setCompacting(createSessionChat(), true),
+      compacted({ tokensBefore: 90_000, tokensAfter: 12_000, contextWindow: 128_000 }),
+    )
+    expect(state.lastCompaction).toEqual({
+      tokensBefore: 90_000,
+      tokensAfter: 12_000,
+      contextWindow: 128_000,
+      auto: false,
+      at: expect.any(Number),
+    })
+    expect(state.contextNotice).toBe(
+      '上下文已压缩：90,000 → 12,000 tokens（省 87%），原始历史仍保留在会话日志中',
+    )
+  })
+
+  it('keeps the summary of the latest compaction only', () => {
+    let state = applyEvent(createSessionChat(), compacted({ tokensBefore: 9000, tokensAfter: 1000 }))
+    state = applyEvent(
+      { ...state, compacting: true },
+      compacted({ tokensBefore: 2000, tokensAfter: 800 }),
+    )
+    expect(state.lastCompaction?.tokensBefore).toBe(2000)
+    expect(state.lastCompaction?.tokensAfter).toBe(800)
+  })
+
+  it('still records a compaction when Pi omits the estimate', () => {
+    const state = applyEvent(
+      createSessionChat(),
+      compacted({ tokensBefore: 5000, contextWindow: 128_000 }),
+    )
+    expect(state.lastCompaction).toMatchObject({ tokensBefore: 5000, tokensAfter: null })
+    expect(state.contextNotice).toContain('5,000 tokens')
+  })
+
   it('turns a compaction_start into the locked composer state', () => {
     const withError = { ...createSessionChat(), contextError: 'COMPACT_FAILED: 旧错误', contextNotice: '旧提示' }
     const state = applyEvent(withError, {
@@ -687,7 +724,7 @@ describe('context meter and manual compaction', () => {
       compacted({ auto: true, reason: 'threshold', tokensBefore: 190_000, tokensAfter: 20_000, contextWindow: 200_000 }),
     )
     expect(automatic.compacting).toBe(false)
-    expect(automatic.contextNotice).toBe('已自动压缩上下文')
+    expect(automatic.contextNotice).toBe('已自动压缩上下文：190,000 → 20,000 tokens（省 89%）')
     expect(automatic.context).toEqual({
       tokens: 20_000,
       contextWindow: 200_000,
@@ -713,7 +750,8 @@ describe('context meter and manual compaction', () => {
     expect(state.context).toEqual({ tokens: null, contextWindow: 128_000, percent: null })
   })
 
-  it('reports a failed compaction without losing the previous snapshot', () => {    const before = setContext(createSessionChat(), { tokens: 1000, contextWindow: 128_000, percent: 0.78 })
+  it('reports a failed compaction without losing the previous snapshot', () => {
+    const before = setContext(createSessionChat(), { tokens: 1000, contextWindow: 128_000, percent: 0.78 })
     const state = applyEvent(
       setCompacting(before, true),
       compacted({ ok: false, error: 'COMPACT_FAILED: 上下文压缩失败' }),
@@ -758,6 +796,40 @@ describe('context meter and manual compaction', () => {
   it('ignores a context read without a payload instead of wiping the ring', () => {
     const before = setContext(createSessionChat(), { tokens: 5, contextWindow: 10, percent: 50 })
     expect(setContext(before, undefined)).toBe(before)
+  })
+
+  // Pi 在「最新一条记录就是压缩摘要」时故意返回 tokens:null；直接采纳会让
+  // 圆环与百分比凭空消失（用户看到的「压缩后统计没了」）。
+  it('keeps the known token count when Pi reports an unknown size after compaction', () => {
+    const after = setContext(createSessionChat(), { tokens: 1000, contextWindow: 128_000, percent: 0.78 })
+    const merged = setContext(after, { tokens: null, contextWindow: 128_000, percent: null })
+    expect(merged.context).toEqual({ tokens: 1000, contextWindow: 128_000, percent: (1000 / 128_000) * 100 })
+  })
+
+  it('accepts a genuinely unknown size when nothing was measured yet', () => {
+    const state = setContext(createSessionChat(), { tokens: null, contextWindow: 128_000, percent: null })
+    expect(state.context).toEqual({ tokens: null, contextWindow: 128_000, percent: null })
+  })
+
+  it('does not clear the compaction estimate when a finished turn reports unknown size', () => {
+    let state = applyEvent(createSessionChat(), compacted({ tokensAfter: 900, contextWindow: 10_000 }))
+    expect(state.context?.tokens).toBe(900)
+    state = appendUserTurn(state, 'hi', 'run-3')
+    state = applyEvent(
+      state,
+      finished('run-3', {
+        text: 'ok',
+        usage: {
+          input: 10,
+          output: 2,
+          cacheRead: 0,
+          cacheWrite: 0,
+          total: 12,
+          context: { tokens: null, contextWindow: 10_000, percent: null },
+        },
+      }),
+    )
+    expect(state.context).toEqual({ tokens: 900, contextWindow: 10_000, percent: 9 })
   })
 })
 

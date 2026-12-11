@@ -31,8 +31,80 @@ import {
 } from '../ui/icons'
 import { AnalysisStartModal } from './AnalysisStartModal'
 
+/** 单个分析会话的任务进度与最新时间；由 SessionList 顶层统一拉取。 */
+interface AnalysisSessionMeta {
+  running: number
+  total: number
+  updatedAt: number
+}
+
+/**
+ * 拉取并订阅一批分析会话的状态。
+ *
+ * 会话列表只需要两个数（进行中/总数、最新时间），不值得每个行挂一个 IPC 订阅；
+ * 这里一次拉全部 analysis 会话，阶段推送来了只重拉变化的那一个。
+ */
+function useAnalysisMeta(
+  sessions: SessionInfo[],
+): Map<string, AnalysisSessionMeta> {
+  const [meta, setMeta] = useState<Map<string, AnalysisSessionMeta>>(new Map())
+  const analysisIds = sessions
+    .filter((item) => item.flow === 'analysis')
+    .map((item) => item.id)
+    .join(',')
+
+  useEffect(() => {
+    let cancelled = false
+    const ids = analysisIds.split(',').filter(Boolean)
+    const patch = (id: string, next: AnalysisSessionMeta): void => {
+      if (cancelled) return
+      setMeta((current) => {
+        const merged = new Map(current)
+        merged.set(id, next)
+        return merged
+      })
+    }
+    for (const id of ids) {
+      void window.nioma.analysis
+        .state(id)
+        .then((state) => {
+          const tasks = state.plan?.plan.tasks ?? []
+          const running = tasks.filter(
+            (task) =>
+              task.status === 'running' || task.status === 'verifying' || task.status === 'queued',
+          ).length
+          patch(id, { running, total: tasks.length, updatedAt: state.updatedAt })
+        })
+        .catch(() => undefined)
+    }
+    const unsubscribe = window.nioma.analysis.onChanged((push) => {
+      if (!ids.includes(push.sessionId)) return
+      void window.nioma.analysis
+        .state(push.sessionId)
+        .then((state) => {
+          const tasks = state.plan?.plan.tasks ?? []
+          const running = tasks.filter(
+            (task) =>
+              task.status === 'running' || task.status === 'verifying' || task.status === 'queued',
+          ).length
+          patch(push.sessionId, { running, total: tasks.length, updatedAt: state.updatedAt })
+        })
+        .catch(() => undefined)
+    })
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
+    // ids 由 analysisIds 派生，字符串化后作为依赖即可。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [analysisIds])
+
+  return meta
+}
+
 export function SessionList(): React.JSX.Element {
   const [sessions, setSessions] = useAtom(sessionsAtom)
+  const analysisMeta = useAnalysisMeta(sessions)
   const activeId = useAtomValue(activeSessionIdAtom)
   const setActiveId = useSetAtom(activeSessionIdAtom)
   const mode = useAtomValue(modeAtom)
@@ -285,6 +357,18 @@ export function SessionList(): React.JSX.Element {
                 {childCount}
               </span>
             ) : null}
+            {(() => {
+              const meta = session.flow === 'analysis' ? analysisMeta.get(session.id) : undefined
+              if (!meta || meta.total === 0) return null
+              return (
+                <span
+                  className="session-child-count analysis-progress-badge"
+                  title={`需求分析：${meta.running} 项进行中 / 共 ${meta.total} 项任务`}
+                >
+                  {meta.running}/{meta.total}
+                </span>
+              )
+            })()}
             {showTag ? (
               <span className={`session-tag is-${status}`}>{SESSION_STATUS_LABELS[status]}</span>
             ) : null}
@@ -292,7 +376,10 @@ export function SessionList(): React.JSX.Element {
           {/* 星标画在第二行：它不占标题宽度，也不需要一直显示在行尾。 */}
           <span className="session-time">
             {isStarred ? <StarIcon filled className="session-star-mark" /> : null}
-            {formatRelativeTime(session.updatedAt, now)}
+            {formatRelativeTime(
+              session.flow === 'analysis' ? (analysisMeta.get(session.id)?.updatedAt ?? session.updatedAt) : session.updatedAt,
+              now,
+            )}
           </span>
         </button>
         <Tooltip label={isStarred ? '取消星标 · 只是标记，不影响顺序' : '星标 · 只是标记，不影响顺序'}>

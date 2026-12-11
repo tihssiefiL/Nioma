@@ -234,6 +234,9 @@ select {
    double-click zooms like a native title bar. */
 .titlebar-drag {
   height: 44px;
+  /* 顶部红绿灯让位条不许被压缩：窗口高度不足时若允许收缩，
+     侧栏/设置页第一行控件会顶到 macOS 红绿灯下面。 */
+  flex-shrink: 0;
   margin: 0 -14px;
   -webkit-app-region: drag;
 }
@@ -872,6 +875,29 @@ button.danger:hover {
   justify-content: space-between;
   gap: 20px;
   margin-bottom: 16px;
+  /* 与 chat-header 同一套隐藏标题栏约定：面板头部空白区可拖动窗口，
+     内部按钮等控件保持可点击。 */
+  -webkit-app-region: drag;
+}
+
+.settings-block-header button,
+.settings-block-header input,
+.settings-block-header select,
+.settings-block-header a,
+.settings-block-header .skill-header-actions {
+  -webkit-app-region: no-drag;
+}
+
+/* 子页头部（如 MCP/渠道表单）同样可拖动，返回链接保持可点击。 */
+.settings-content .settings-header {
+  -webkit-app-region: drag;
+}
+
+.settings-content .settings-header button,
+.settings-content .settings-header input,
+.settings-content .settings-header select,
+.settings-content .settings-header a {
+  -webkit-app-region: no-drag;
 }
 
 .settings-block-header h2 {
@@ -4633,6 +4659,10 @@ body.is-resizing .workspace {
   color: var(--text-faint);
   font-size: 10px;
   white-space: nowrap;
+  /* 与 .composer-status 共享固定行高：两者互换时行高不变，
+     输入框（及其上方锚定的浮层）不会上下抽动。 */
+  line-height: 16px;
+  min-height: 16px;
 }
 
 .composer-drop-hint {
@@ -5430,6 +5460,35 @@ body.is-resizing .workspace {
   min-height: 0;
 }
 
+.project-skills-toolbar {
+  display: flex;
+  gap: 6px;
+}
+
+.project-skills-toolbar > *:first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 来源筛选：窄侧栏里不能被压到「内置技能」出省略号。 */
+.project-skills-source-filter {
+  flex: none;
+  min-width: 92px;
+}
+
+.pskill-detail {
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: none;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.pskill-detail:hover {
+  color: var(--text);
+}
+
 .project-skills-list {
   display: flex;
   flex-direction: column;
@@ -5501,6 +5560,28 @@ body.is-resizing .workspace {
 
 .side-file-heading .muted {
   font-size: 10px;
+}
+
+/* 标题行前导组：标题 + 问号说明贴在一起，右侧说明仍靠边。 */
+.side-heading-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 标题行问号帮助入口：小尺寸但可点击，颜色随主题。 */
+.side-heading-help {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.side-heading-help:hover {
+  border-color: var(--border-hover);
 }
 
 .side-file-heading-actions {
@@ -5858,6 +5939,16 @@ body.is-resizing .workspace {
   -webkit-app-region: drag;
 }
 
+/* 窗口过矮时导航列表内部滚动，而不是压缩顶部留白/红绿灯条。
+   滚动容器不能同时是 app-region: drag（drag 区会吞掉滚轮事件），
+   所以滚动只放在这个 no-drag 的内层包裹上。 */
+.settings-nav-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-app-region: no-drag;
+}
+
 .settings-nav button {
   -webkit-app-region: no-drag;
 }
@@ -5874,6 +5965,7 @@ body.is-resizing .workspace {
 }
 
 .settings-content {
+  position: relative;
   flex: 1;
   min-width: 0;
   overflow: auto;
@@ -5881,6 +5973,41 @@ body.is-resizing .workspace {
   flex-direction: column;
   gap: 14px;
   padding: 28px 36px 60px;
+}
+
+/* 内容列顶部空白带（面板卡片上方的内边距区域）可拖动窗口。
+   随内容滚动：滚下去后这块拖拽区一起上移，不会挡住滚到顶部的按钮。 */
+.settings-content::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 44px;
+  -webkit-app-region: drag;
+  z-index: 1;
+}
+
+/* 切换设置分区时的过渡：轻微上浮淡入。
+   SettingsView 用 key={section} 让内容容器重挂载，动画随切换重放。 */
+@keyframes settings-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.settings-content > * {
+  animation: settings-panel-in 0.18s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-content > * {
+    animation: none;
+  }
 }
 
 .settings-nav-groups {
@@ -6621,8 +6748,7 @@ body.is-resizing .workspace {
 }
 
 .context-meter-main:hover,
-.context-meter-main:focus-within,
-.context-meter-main[data-pinned='true'] {
+.context-meter-main:focus-within {
   background: var(--bg-hover);
   color: var(--text-secondary);
 }
@@ -6676,64 +6802,44 @@ body.is-resizing .workspace {
   stroke: var(--danger-text);
 }
 
-/* Compaction runs with the panel closed, so the ring itself shows the work. */
+/* Compaction runs with the panel closed, so the ring itself shows the work:
+   it spins like a loader. The old horizontal sweep bar widened the row while
+   compacting, which shoved the hovering panel left and right. */
+@keyframes context-compacting-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.context-meter[data-compacting='true'] .context-ring {
+  animation: context-compacting-spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .context-meter[data-compacting='true'] .context-ring {
+    animation: context-compacting-pulse 1.1s ease-in-out infinite;
+  }
+}
+
+/* Reduced-motion fallback: pulse instead of spin, so the state stays visible. */
 @keyframes context-compacting-pulse {
   0%,
   100% {
     opacity: 1;
   }
+
   50% {
     opacity: 0.3;
   }
 }
 
-.context-meter[data-compacting='true'] .context-ring-value {
-  animation: context-compacting-pulse 1.1s ease-in-out infinite;
-}
-
 .context-meter-label {
   white-space: nowrap;
-}
-
-/* In-flight compression is indeterminate: one summary call with no sub-steps
-   to count. The bar lives in the always-visible row so leaving the hover
-   panel never hides the fact that work is still running. */
-.context-progress {
-  position: relative;
-  flex: none;
-  width: 40px;
-  height: 3px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: var(--bg-active);
-}
-
-.context-progress::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 45%;
-  border-radius: inherit;
-  background: var(--accent);
-  animation: context-progress-sweep 1.1s ease-in-out infinite;
-}
-
-@keyframes context-progress-sweep {
-  from {
-    transform: translateX(-110%);
-  }
-
-  to {
-    transform: translateX(240%);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .context-progress::before {
-    width: 100%;
-    animation: none;
-  }
+  /* 标签在「上下文 5.8%」与「上下文 —」之间切换时宽度会变，
+     而它和输入框共用一行：宽度跳动会让多行草稿重新换行，
+     看起来就是输入框在闪。给一个稳定下限，数字用等宽字形。 */
+  min-width: 76px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Compact action sits in the hover panel, not in the always-visible row.
@@ -6777,12 +6883,12 @@ body.is-resizing .workspace {
 /* The trigger now sits at the right edge of the toolbar, so the panel grows
    leftwards instead of running off the window. */
 .context-pop {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 8px);
-  left: auto;
-  z-index: 40;
-  display: none;
+  /* portal 到 body、fixed 定位（useAnchoredPosition 给 top/left），
+     与 mcp/skill 浮层同一套：绝对定位版本会被输入框引用行等
+     其它 stacking context 的浮层盖住，z-index 提不上去。 */
+  position: fixed;
+  z-index: 76;
+  display: flex;
   flex-direction: column;
   gap: 4px;
   width: 268px;
@@ -6794,23 +6900,7 @@ body.is-resizing .workspace {
   color: var(--text-secondary);
   font-size: 11px;
   line-height: 1.5;
-}
-
-/* Open state is owned by React (hover with a grace delay, plus an explicit
-   pin), so the panel is driven by data-open instead of :hover. */
-.context-pop[data-open='true'] {
-  display: flex;
-}
-
-/* The panel floats 8px above the trigger and now holds a button, so the gap
-   must stay hoverable: without this bridge the panel closes mid-travel. */
-.context-pop::after {
-  content: '';
-  position: absolute;
-  right: 0;
-  bottom: -10px;
-  left: 0;
-  height: 10px;
+  pointer-events: auto;
 }
 
 .context-pop-row {
@@ -6832,6 +6922,11 @@ body.is-resizing .workspace {
   color: var(--text-badge);
 }
 
+/* 上次压缩的前后对比：说明「压了多少」，与窗口用量行区分开。 */
+.context-pop-compaction {
+  color: var(--text-badge);
+}
+
 .context-pop-row.muted {
   color: var(--text-faint);
 }
@@ -6843,14 +6938,6 @@ body.is-resizing .workspace {
   color: var(--text-faint);
   font-size: 10px;
   line-height: 1.6;
-}
-
-/* Discoverability for the pin: the panel closing on pointer-leave is the one
-   thing users complained about, and clicking the ring is not obvious. */
-.context-pop-pin-hint {
-  display: block;
-  margin-top: 3px;
-  color: var(--text-dim);
 }
 
 /* ------------------------------------------------------------------ */
@@ -7300,6 +7387,9 @@ body.is-resizing .workspace {
   color: var(--accent);
   font-size: 11px;
   white-space: nowrap;
+  /* 与 .composer-hint 一致的行高，见上方说明。 */
+  line-height: 16px;
+  min-height: 16px;
 }
 
 .composer-status-dot {
@@ -7794,6 +7884,39 @@ body.is-resizing .workspace {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+/* 关于页：更新区块与下载进度条，样式与诊断/外观等面板同一套主题变量。 */
+.about-update-actions {
+  margin-bottom: 12px;
+}
+
+.about-license-note {
+  margin-top: 8px;
+}
+
+.update-progress-wrap {
+  max-width: 420px;
+}
+
+.update-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+
+.update-progress {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent);
+  transition: width 0.2s linear;
 }
 
 /* 页面面板：原生 WebContentsView 贴在 .page-panel-slot 的矩形上。
@@ -9034,4 +9157,742 @@ body.is-resizing .workspace {
 
 .project-item.active .session-child-count {
   color: var(--text-nav);
+}
+/* --- 需求分析面板 ---------------------------------------------------------
+   AnalysisFlow 的容器与排版。此前只写了提案 tab/正文这些局部类，
+   `.analysis-flow`、`.analysis-section`、`.analysis-raw` 等壳体类一直缺失，
+   面板因此是裸 <p>/<pre>：标题挤在一起、原始输出（含 ``` 围栏与 ** 标记）
+   直接铺满整屏。这里按设置页卡片的同一套主题变量补齐。 */
+
+.analysis-flow {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg);
+}
+
+.analysis-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 28px 14px;
+  border-bottom: 1px solid var(--border-soft);
+  /* 与对话页一致：标题行可以拖动窗口。 */
+  -webkit-app-region: drag;
+}
+
+.analysis-header button,
+.analysis-header a,
+.analysis-header select,
+.analysis-header input {
+  -webkit-app-region: no-drag;
+}
+
+.analysis-header-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.analysis-header-main h3 {
+  margin: 0;
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.analysis-header-meta {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+/* 阶段徽标：与提案卡的 tag 同一形状，颜色跟随阶段语义。 */
+.analysis-stage,
+.analysis-tag {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--border-card);
+  border-radius: 999px;
+  background: var(--bg-chip);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.analysis-stage.active,
+.analysis-tag.ok {
+  border-color: var(--border-info-soft);
+  background: var(--bg-info-soft);
+  color: var(--info-soft-text);
+}
+
+.analysis-stage.ok {
+  border-color: var(--border-info-soft);
+  background: var(--bg-state-completed);
+  color: var(--state-completed);
+}
+
+.analysis-stage.danger,
+.analysis-tag.danger {
+  border-color: var(--border-danger);
+  background: var(--bg-danger-soft);
+  color: var(--danger-text);
+}
+
+.analysis-tag.warn {
+  border-color: var(--border-warn-soft);
+  background: var(--bg-warn-soft);
+  color: var(--warn-soft-text);
+}
+
+.analysis-stage.muted,
+.analysis-tag.muted {
+  color: var(--text-faint);
+}
+
+.analysis-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 28px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+/* 每个区块内边距一致：标题、正文、列表靠 gap 分开，而不是靠 <p> 的默认 margin。 */
+.analysis-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  background: var(--bg-panel);
+}
+
+.analysis-section h4 {
+  margin: 0;
+  color: var(--text-badge);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.analysis-section > p,
+.analysis-section > ul,
+.analysis-section > ol,
+.analysis-section > dl,
+.analysis-section > div,
+.analysis-section > article {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.analysis-section ul,
+.analysis-section ol {
+  padding-left: 18px;
+}
+
+/* 需求原文：用户自己写的多行文本，保留换行，标点不粘成一坨。 */
+.analysis-requirement {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-body);
+}
+
+/* 模型原始输出（提案失败原文、协调者报错、执行报告）：可读但不要压过版面。
+   等宽字体 + 浅底 + 高度上限滚动，长 JSON 不再把整页撑开。 */
+.analysis-raw {
+  margin: 0;
+  max-height: 280px;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg-code);
+  color: var(--text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.analysis-error {
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+/* 进行中的整体状态条：一个点 + 一行说明，粘在正文上方。 */
+.analysis-live {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-info-soft);
+  border-radius: 12px;
+  background: var(--bg-info-soft);
+}
+
+.analysis-live-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.analysis-live-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--state-running);
+  animation: analysis-live-pulse 1.4s ease-in-out infinite;
+}
+
+.analysis-live-dot.is-done {
+  background: var(--state-completed);
+  animation: none;
+}
+
+@keyframes analysis-live-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .analysis-live-dot {
+    animation: none;
+  }
+}
+
+.analysis-live-clock {
+  margin-left: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.analysis-live-note,
+.analysis-live-foot {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.analysis-live-foot {
+  color: var(--text-faint);
+}
+
+/* 提案卡：头部一行（专家名 + 适配度 tag），正文用 dl 分行。 */
+.analysis-proposal {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.analysis-proposal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.analysis-proposal-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.analysis-proposal.is-incomplete {
+  color: var(--text-muted);
+}
+
+.analysis-kv {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 14px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.analysis-kv dt {
+  color: var(--text-badge);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.analysis-kv dd {
+  margin: 0;
+  min-width: 0;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+/* 实施计划：版本头 + 任务列表。 */
+.analysis-plan {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.analysis-plan-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.analysis-plan-head strong {
+  font-size: 14px;
+}
+
+.analysis-tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.analysis-tasks > li {
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--bg-card);
+}
+
+.analysis-task-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.analysis-task-id {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--bg-chip);
+  color: var(--text-badge);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  line-height: 16px;
+}
+
+.analysis-tasks .analysis-kv {
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.analysis-versions {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+/* 底部动作区：追问输入与按钮一起靠右，和对话页输入框的收尾对齐。 */
+.analysis-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 28px 18px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--bg-composer);
+}
+
+.analysis-ask {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.analysis-ask > *:first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.analysis-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* 新建需求分析的弹窗内容。 */
+.analysis-start {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.analysis-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.analysis-field-label {
+  color: var(--text-badge);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.analysis-field-hint {
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.analysis-expert-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+/* 专家列表滚动条常显：macOS 默认 overlay 滚动条平时看不见，这里强制画一条。 */
+.analysis-expert-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.analysis-expert-list::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-dim) 55%, transparent);
+}
+
+.analysis-expert-list::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--text-muted) 75%, transparent);
+}
+
+.analysis-expert-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.analysis-expert-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.analysis-expert-desc {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.analysis-expert-authz {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.analysis-start-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* 失败原文的折叠区：默认收起，标签本身就是入口。 */
+.analysis-raw-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.analysis-raw-details > summary {
+  align-self: flex-start;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.analysis-raw-details > summary:hover {
+  color: var(--text);
+}
+
+/* 折叠区内的 Markdown 正文（任务原因说明 / 提案回应 / 失败原文）：
+   不带 MarkdownPreview 的工具条，字号贴正文，别用文档级的大标题排版。 */
+.analysis-md {
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+.analysis-md h1,
+.analysis-md h2,
+.analysis-md h3 {
+  font-size: 13.5px;
+}
+
+/* 执行进度计数条：executing/verifying 时的总览。 */
+.analysis-status-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.analysis-status-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border: 1px solid var(--border-card);
+  border-radius: 999px;
+  background: var(--bg-chip);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.analysis-status-cell strong {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.analysis-status-cell.active {
+  border-color: var(--border-info-soft);
+  background: var(--bg-info-soft);
+  color: var(--info-soft-text);
+}
+
+.analysis-status-cell.active strong {
+  color: inherit;
+}
+
+.analysis-status-cell.ok {
+  border-color: var(--border-info-soft);
+  background: var(--bg-state-completed);
+  color: var(--state-completed);
+}
+
+.analysis-status-cell.ok strong {
+  color: inherit;
+}
+
+.analysis-status-cell.danger {
+  border-color: var(--border-danger);
+  background: var(--bg-danger-soft);
+  color: var(--danger-text);
+}
+
+.analysis-status-cell.danger strong {
+  color: inherit;
+}
+
+/* 执行中的紧凑任务行（与实施计划的任务卡分开）：一行一项，可点击打开子会话。 */
+.analysis-tasks-live {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.analysis-task-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-body);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: default;
+}
+
+.analysis-task-row.clickable {
+  cursor: pointer;
+}
+
+.analysis-task-row.clickable:hover {
+  background: var(--bg-hover);
+}
+
+.analysis-task-row:disabled {
+  cursor: default;
+}
+
+.analysis-task-row .analysis-task-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.analysis-task-row .analysis-tag {
+  margin-inline-start: auto;
+}
+
+/* 会话列表里分析父会话的任务进度徽标：进行中/总数。 */
+.analysis-progress-badge {
+  color: var(--info-soft-text);
+  background: var(--bg-info-soft);
+}
+
+/* --- 专家选择卡片 ---------------------------------------------------------
+   一列 Checkbox 加三行小字的写法选不清也看不出「能做什么」，改成卡片：
+   名字与勾选态一行、描述一行、能力与工具各一行。 */
+.expert-picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 8px;
+}
+
+.expert-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  background: var(--bg-card);
+  color: var(--text-body);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.expert-card:hover:not(:disabled) {
+  border-color: var(--border-hover);
+  background: var(--bg-button-hover);
+}
+
+.expert-card.is-picked {
+  border-color: var(--accent);
+  background: var(--bg-accent-soft);
+}
+
+.expert-card:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.expert-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.expert-card-name {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.expert-card-tag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-chip);
+  color: var(--text-badge);
+  font-size: 10px;
+  line-height: 16px;
+}
+
+/* 勾选圈画在右上：卡片本身可点，不需要真的 input。 */
+.expert-card-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-left: auto;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  color: var(--text-on-accent);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.expert-card-check.is-on {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.expert-card-desc {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.expert-card-caps,
+.expert-card-hint {
+  color: var(--text-faint);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.expert-card-caps {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.expert-picker-empty {
+  margin: 0;
+  font-size: 12px;
+}
+
+/* 字段标签行：左侧名称、右侧计数，比把计数塞进括号里好读。 */
+.analysis-field-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.roster-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* 退回意见 / 下一期说明：与普通追问区分开，左边一条强调线，避免两块输入挤在一起时分不清。 */
+.analysis-note-ask {
+  padding-left: 10px;
+  border-left: 2px solid var(--accent);
+}
+
+.analysis-actions {
+  /* 输入块与按钮行分两层：输入在上、动作靠右在下。 */
+  align-items: stretch;
 }

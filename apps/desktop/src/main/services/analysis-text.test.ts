@@ -34,6 +34,33 @@ describe('extractJsonObject', () => {
     expect(extractJsonObject('前言 {"a":1} 后记')).toEqual({ a: 1 })
   })
 
+  // 输出被 token 上限截断是常态：JSON 只差一个结尾时，前面的内容不该整份作废。
+  it('salvages a JSON object that was cut off mid-string', () => {
+    const raw = [
+      '先说明一下思路。',
+      '```json',
+      '{"goal":"做一个博客","scope":["列表","详情"],"tasks":[{"title":"建路由","objective":"加页面"},{"title":"接数据","objective":"读本',
+    ].join('\n')
+    const parsed = extractJsonObject(raw) as {
+      goal: string
+      scope: string[]
+      tasks: Array<{ title: string; objective?: string }>
+    }
+    expect(parsed.goal).toBe('做一个博客')
+    expect(parsed.scope).toEqual(['列表', '详情'])
+    // 截断点落在最后一个任务的 objective 里：标题保留，残缺的字符串被丢弃，
+    // 不会把半句话当成内容塞进计划。
+    expect(parsed.tasks.map((task) => task.title)).toEqual(['建路由', '接数据'])
+    expect(parsed.tasks[1]?.objective).toBeUndefined()
+  })
+
+  it('salvages when the truncation lands inside an array', () => {
+    const raw = '{"goal":"做一件事","scope":["先做 A","再做'
+    const parsed = extractJsonObject(raw) as { goal: string; scope: string[] }
+    expect(parsed.goal).toBe('做一件事')
+    expect(parsed.scope).toEqual(['先做 A'])
+  })
+
   it('throws on output that holds no JSON at all', () => {
     expect(() => extractJsonObject('只有一段中文结论')).toThrow('没有找到可解析的 JSON')
     expect(() => extractJsonObject('   ')).toThrow('输出为空')
@@ -154,6 +181,34 @@ describe('prompts', () => {
     expect(task.task).toContain('```json')
     expect(task.task).toContain('vue3')
     expect(task.title).toBe('评估：前端专家')
+  })
+
+  // 追问时专家是全新子会话，不给上一轮结论就会重新推理、甚至自相矛盾。
+  it('replays the expert previous conclusion on a follow-up', () => {
+    const previous = {
+      expertId: expert.id,
+      expertName: expert.name,
+      status: 'ok' as const,
+      understanding: '加一个筛选面板',
+      fitness: 'suitable' as const,
+      scope: ['筛选组件', '状态管理'],
+      expectedOutput: '两个组件',
+      assumptions: ['接口先不动'],
+      risks: ['与现有筛选冲突'],
+      dependencies: ['后端接口'],
+      verification: ['单测'],
+      raw: '',
+    }
+    const task = buildProposalTask('需求\n\n【用户追问】\n再加上排序', expert, previous)
+    expect(task.task).toContain('你上一轮的结论')
+    expect(task.task).toContain('加一个筛选面板')
+    expect(task.task).toContain('筛选组件')
+    expect(task.task).toContain('与现有筛选冲突')
+    expect(task.task).toContain('不要因为重新开始就推翻没有理由改变的判断')
+  })
+
+  it('omits the replay section on the first round', () => {
+    expect(buildProposalTask('需求', expert).task).not.toContain('你上一轮的结论')
   })
 
   it('carries the user note into a redraft', () => {

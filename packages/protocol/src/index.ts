@@ -79,7 +79,12 @@ export type {
   ShellIpcChannel,
 } from './shell'
 export { AGENT_IPC } from './agent'
-export { DELEGATION_DEFAULT_TIMEOUT_MS, DELEGATION_DIAGNOSTIC_CHAR_LIMIT, DELEGATION_OUTPUT_CHAR_LIMIT } from './agent'
+export {
+  DELEGATION_DEFAULT_TIMEOUT_MS,
+  DELEGATION_DIAGNOSTIC_CHAR_LIMIT,
+  DELEGATION_OUTPUT_CHAR_LIMIT,
+  DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT,
+} from './agent'
 export { PROJECT_IPC } from './project'
 export {
   assertGitPreferences,

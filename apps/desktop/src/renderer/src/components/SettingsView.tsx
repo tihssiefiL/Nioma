@@ -77,28 +77,30 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
           ← 返回对话
         </button>
         <h1>设置</h1>
-        <nav className="nav settings-nav-groups">
-          {SECTION_GROUPS.map((group) => (
-            <div key={group.label} className="nav-group">
-              <div className="nav-group-label" aria-hidden="true">
-                {group.label}
+        <div className="settings-nav-scroll">
+          <nav className="nav settings-nav-groups">
+            {SECTION_GROUPS.map((group) => (
+              <div key={group.label} className="nav-group">
+                <div className="nav-group-label" aria-hidden="true">
+                  {group.label}
+                </div>
+                {group.items.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={section === item.id ? 'nav-item active' : 'nav-item'}
+                    onClick={() => setSection(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
               </div>
-              {group.items.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={section === item.id ? 'nav-item active' : 'nav-item'}
-                  onClick={() => setSection(item.id)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          ))}
-        </nav>
+            ))}
+          </nav>
+        </div>
       </aside>
 
-      <div className="settings-content">
+      <div className="settings-content" key={section}>
         {section === 'appearance' ? <AppearancePanel /> : null}
         {section === 'shortcuts' ? <ShortcutsPanel /> : null}
         {section === 'sound' ? <TaskSoundSettings /> : null}

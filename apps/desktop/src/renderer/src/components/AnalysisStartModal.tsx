@@ -2,17 +2,11 @@ import { useEffect, useMemo, useState } from 'react'
 import { useSetAtom, useAtomValue } from 'jotai'
 import type { ExpertProfile, ProjectInfo } from '@nioma/protocol'
 import { MAX_EXPERTS_PER_ANALYSIS, ANALYSIS_REQUIREMENT_LIMIT } from '@nioma/protocol'
-import { Checkbox, Modal, Select, Textarea, notify } from '../ui'
+import { Modal, Select, Textarea, notify } from '../ui'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
 import { formatIpcError } from '../lib/ipc-error'
 import { activeProjectIdAtom } from '../atoms/project-atoms'
-
-/** 一位专家的授权摘要：用户要能一眼看出「它能做什么」。 */
-function authorizationSummary(expert: ExpertProfile): string {
-  const tools = expert.allowedTools.length > 0 ? expert.allowedTools.join('、') : '未声明'
-  // 分析阶段一律只读，所以这里把「声明」与「本阶段实际」分开写，避免误导。
-  return `本阶段只读 · 可用工具：${tools}`
-}
+import { ExpertPicker } from './ExpertPicker'
 
 export interface AnalysisStartModalProps {
   open: boolean
@@ -141,40 +135,31 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
         </label>
 
         <div className="analysis-field">
-          <span className="analysis-field-label">
-            参与专家 <span className="muted">（最多 {MAX_EXPERTS_PER_ANALYSIS} 位）</span>
+          <span className="analysis-field-label analysis-field-row">
+            <span>参与专家</span>
+            <span className="muted">
+              已选 {selected.length} / {MAX_EXPERTS_PER_ANALYSIS}
+            </span>
           </span>
           {experts === null ? (
             <p className="muted">正在读取专家配置…</p>
-          ) : experts.length === 0 ? (
-            <p className="muted">还没有启用的专家：先在设置里启用或新建一位。</p>
           ) : (
-            <div className="analysis-expert-list">
-              {experts.map((expert) => (
-                <Checkbox
-                  key={expert.id}
-                  checked={selected.includes(expert.id)}
-                  disabled={submitting || (!selected.includes(expert.id) && selected.length >= MAX_EXPERTS_PER_ANALYSIS)}
-                  onChange={(checked) => toggleExpert(expert.id, checked)}
-                  description={
-                    <span className="analysis-expert-desc">
-                      <span>{expert.description}</span>
-                      <span className="analysis-expert-meta">
-                        {expert.capabilities.join(' · ') || '未声明能力'}
-                      </span>
-                      <span className="analysis-expert-authz">{authorizationSummary(expert)}</span>
-                    </span>
-                  }
-                >
-                  {expert.name}
-                </Checkbox>
-              ))}
-            </div>
+            <ExpertPicker
+              experts={experts}
+              selected={selected}
+              onChange={setSelected}
+              disabled={submitting}
+            />
           )}
         </div>
 
         <label className="analysis-field">
-          <span className="analysis-field-label">需求</span>
+          <span className="analysis-field-label analysis-field-row">
+            <span>需求</span>
+            <span className="muted">
+              {requirement.trim().length}/{ANALYSIS_REQUIREMENT_LIMIT}
+            </span>
+          </span>
           <Textarea
             value={requirement}
             onChange={(value) => setRequirement(value)}
@@ -184,7 +169,7 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
             disabled={submitting}
           />
           <span className="analysis-field-hint muted">
-            {requirement.trim().length}/{ANALYSIS_REQUIREMENT_LIMIT}
+            专家会各自独立评估，再由协调者汇总成实施计划；分析阶段不改动项目文件。
           </span>
         </label>
 
