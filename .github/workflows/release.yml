@@ -18,10 +18,10 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            script: dist:mac
+            publishScript: dist:mac:publish
             artifact: apps/desktop/release/*.dmg
           - os: windows-latest
-            script: dist:win
+            publishScript: dist:win:publish
             artifact: apps/desktop/release/*.exe
     runs-on: ${{ matrix.os }}
     steps:
@@ -48,7 +48,7 @@ jobs:
           # 无代码签名：显式关闭证书自动发现，避免 CI 卡在找钥匙串证书。
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           # electron-builder 在 Windows 上发布需要 pull_requests 权限声明，缺省即可。
-        run: bun --filter @nioma/desktop run ${{ matrix.script }} -- --publish always
+        run: bun --filter @nioma/desktop ${{ matrix.publishScript }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
