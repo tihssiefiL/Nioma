@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
-import { toReal, type WorkspaceGrant } from './workspace'
+import { toReal, isFilesystemRoot, type WorkspaceGrant } from './workspace'
 import { normalizeMcpSessionChoice } from '@nioma/protocol'
 import type {
   ChildWriteScope,
@@ -113,6 +113,11 @@ export class ProjectSessionStore {
 
   createProject(input: { name: string; root: string }): ProjectRecord {
     const name = input.name.trim() || input.root.split('/').pop() || '未命名项目'
+    // 盘符根/文件系统根不是项目：整盘扫描会撞上读不了的系统目录，整盘写授权也超出
+    // 项目边界。与会话引用（REFERENCE_ROOT_FORBIDDEN）保持同一口径。
+    if (isFilesystemRoot(input.root)) {
+      throw new Error('不能把盘符根或文件系统根直接作为项目，请选择里面的文件夹')
+    }
     if (!existsSync(input.root)) throw new Error('项目目录不存在')
 
     const existing = this.data.projects.find((project) => project.root === input.root)

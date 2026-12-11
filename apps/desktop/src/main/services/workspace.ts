@@ -43,6 +43,16 @@ export function isInsideBase(
   return rel !== '..' && !rel.startsWith(`..${flavour.sep}`)
 }
 
+/**
+ * 盘符根 / 文件系统根（`C:\`、`/`）：`dirname` 返回自身。
+ *
+ * 这两类路径能当项目根但没有任何意义：整盘扫描、整盘写授权、整卷递归监听都超出项目边界。
+ * 文件系统判定的入口只留这一处，项目创建与目录监听用同一套口径。
+ */
+export function isFilesystemRoot(path: string): boolean {
+  return dirname(path) === path
+}
+
 export function toReal(path: string): string {
   // Resolve the deepest existing ancestor so symlinks are normalized;
   // a missing tail stays literal but keeps the resolved ancestor prefix.

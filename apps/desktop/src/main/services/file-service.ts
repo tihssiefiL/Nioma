@@ -1,4 +1,5 @@
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import type { Dirent } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path'
 import { mediaKindFromPath } from '@nioma/protocol'
 import type { FileNode, FilePreview } from '@nioma/protocol'
@@ -15,6 +16,10 @@ export const IGNORED_DIRS = new Set([
   '.next',
   '.cache',
   '.turbo',
+  // Windows 系统目录：盘符根下必然出现，普通用户读不到，列进树里只会多一个空节点。
+  '$Recycle.Bin',
+  'System Volume Information',
+  '$WinREAgent',
 ])
 
 const MAX_ENTRIES = 2000
@@ -28,6 +33,20 @@ const MAX_FOLDER_BYTES = 200 * 1024 * 1024
 
 function toPosix(path: string): string {
   return path.split(sep).join('/')
+}
+
+/**
+ * 读目录内容；读不到（Windows 系统目录、权限不足的目录、已被移除的外置盘）返回 null。
+ *
+ * 目录树是整棵一次性拉下来的：一个子目录 EPERM 不能让整棵树失败。
+ * 把 `C:\$Recycle.Bin\S-1-5-18` 这类目录如实显示成空目录，比“目录加载失败”有用。
+ */
+export function readDirEntries(dir: string): Dirent[] | null {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return null
+  }
 }
 
 /** 项目内相对路径的入口校验：拒绝绝对路径、盘符与空字节。 */
@@ -47,17 +66,19 @@ function isBinary(buffer: Buffer): boolean {
 export class FileService {
   list(projectRoot: string): FileNode[] {
     const root = toReal(projectRoot)
+    const rootEntries = readDirEntries(root)
+    // 根目录本身读不到才是真失败（盘符被拔、权限不足）：空树会被渲染层当成“项目为空”。
+    if (rootEntries === null) throw new Error(`无法读取项目目录，请检查访问权限：${root}`)
     let count = 0
 
-    const walk = (dir: string, depth: number): FileNode[] => {
-      if (depth > MAX_DEPTH || count >= MAX_ENTRIES) return []
-
-      const entries = readdirSync(dir, { withFileTypes: true })
+    const walk = (dir: string, entries: Dirent[], depth: number): FileNode[] => {
       const nodes: FileNode[] = []
 
       for (const entry of entries) {
         if (count >= MAX_ENTRIES) break
         if (entry.name === '.DS_Store') continue
+        // 符号链接与 Windows 目录联接（junction）指向项目外或绕回上层，不跟进。
+        if (entry.isSymbolicLink()) continue
 
         const absolute = join(dir, entry.name)
         const rel = toPosix(relative(root, absolute))
@@ -69,7 +90,10 @@ export class FileService {
             name: entry.name,
             path: rel,
             type: 'dir',
-            children: walk(absolute, depth + 1),
+            children:
+              depth + 1 > MAX_DEPTH || count >= MAX_ENTRIES
+                ? []
+                : walk(absolute, readDirEntries(absolute) ?? [], depth + 1),
           })
         } else if (entry.isFile()) {
           count += 1
@@ -83,7 +107,7 @@ export class FileService {
       })
     }
 
-    return walk(root, 0)
+    return walk(root, rootEntries, 0)
   }
 
   create(projectRoot: string, relPath: string): FilePreview {
@@ -210,7 +234,12 @@ export class FileService {
       // Snapshot the source tree before any copy so an in-project source
       // cannot feed itself. Symlinks are skipped to avoid cycles/escapes.
       const walk = (dir: string, rel: string): void => {
-        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const entries = readDirEntries(dir)
+        // 选中的文件夹读不了（系统目录、权限不足）：说清楚是哪一层，
+        // 不要把 EPERM 原文报给渲染层。
+        if (entries === null) throw new Error(`无法读取文件夹，请检查访问权限：${rel || name}`)
+
+        for (const entry of entries) {
           if (entry.name === '.DS_Store' || entry.isSymbolicLink()) continue
           const absolute = join(dir, entry.name)
           const childRel = rel ? `${rel}/${entry.name}` : entry.name

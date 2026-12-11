@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
+import { accessSync, constants, existsSync, lstatSync, readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -13,7 +13,7 @@ import type {
 } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
-import { FileService } from './file-service'
+import { FileService, readDirEntries } from './file-service'
 import { assertInsideGrant, toReal } from './workspace'
 
 interface StoreShape {
@@ -167,7 +167,12 @@ export class ReferenceService {
     }
 
     const prefix = subPath ? `${subPath.replace(/\/+$/, '')}/` : ''
-    const entries = readdirSync(target, { withFileTypes: true })
+    const entries = readDirEntries(target)
+    // 目录能 stat 却列不出来（Windows 系统目录、权限不足）：直接说清楚，
+    // 不要把 EPERM 原文抛给渲染层。
+    if (entries === null) throw new Error(`无法读取目录（权限不足或已被占用）：${target}`)
+
+    return entries
       .filter((entry) => entry.name !== '.DS_Store')
       .map((entry): ReferenceTreeEntry | null => {
         const absolute = join(target, entry.name)
@@ -185,11 +190,10 @@ export class ReferenceService {
         }
       })
       .filter((entry): entry is ReferenceTreeEntry => entry !== null)
-
-    return entries.sort((a, b) => {
-      if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
-      return a.name.localeCompare(b.name)
-    })
+      .sort((a, b) => {
+        if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
+        return a.name.localeCompare(b.name)
+      })
   }
 
   preview(sessionId: string, referenceId: string, subPath = ''): FilePreview {

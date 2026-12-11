@@ -1,6 +1,7 @@
 import { watch, type FSWatcher } from 'node:fs'
 import type { FileChangeNotice } from '@nioma/protocol'
 import { IGNORED_DIRS } from './file-service'
+import { isFilesystemRoot } from './workspace'
 
 /**
  * 监听项目根目录，把磁盘上的变化（文件管理器删除/新增/改名、外部编辑器保存、切换分支）
@@ -79,6 +80,10 @@ export class ProjectWatcher {
   }
 
   private open(id: string, root: string): void {
+    // 整个卷的递归监听不挂：项目根是盘符根时（用户直接把 C:\ 当项目打开），
+    // 全盘事件会不停触发刷新，而每次刷新都要重新遍历一次目录树。
+    if (isFilesystemRoot(root)) return
+
     let watcher: FSWatcher
     try {
       watcher = watch(root, { recursive: true, persistent: false }, (_event, filename) => {

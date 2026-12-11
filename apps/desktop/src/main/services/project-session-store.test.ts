@@ -1,6 +1,6 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, parse } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ProjectSessionStore, deriveSessionTitle } from './project-session-store'
 
@@ -29,6 +29,15 @@ describe('ProjectSessionStore', () => {
     expect(store.listProjects()).toHaveLength(1)
 
     rmSync(root, { recursive: true, force: true })
+  })
+
+  it('refuses a filesystem root as the project root', () => {
+    const store = createStore()
+    // 盘符根/文件系统根当项目：整盘扫描会撞上读不了的系统目录，整盘写授权也超出项目边界。
+    expect(() => store.createProject({ name: 'Root', root: parse(tmpdir()).root })).toThrow(
+      '不能把盘符根或文件系统根直接作为项目',
+    )
+    expect(store.listProjects()).toHaveLength(0)
   })
 
   it('creates sessions under a project and keeps the last session pointer', () => {

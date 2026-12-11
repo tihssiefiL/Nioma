@@ -1,9 +1,10 @@
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { parse, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { FileChangeNotice } from '@nioma/protocol'
 import { ProjectWatcher } from './project-watcher'
+import { isFilesystemRoot } from './workspace'
 
 let projectRoot: string | null = null
 const watchers: ProjectWatcher[] = []
@@ -50,6 +51,18 @@ afterEach(() => {
 })
 
 describe('ProjectWatcher', () => {
+  it('does not mount a recursive watch on a filesystem root', () => {
+    // 盘符根（C:\）或文件系统根递归监听一整个卷：事件量与刷新代价不可控，直接跳过。
+    // 这里只验证判定函数；跳过监听那一段是它唯一的调用点。
+    expect(isFilesystemRoot(parse(tmpdir()).root)).toBe(true)
+    expect(isFilesystemRoot(tmpdir())).toBe(false)
+
+    if (process.platform === 'win32') {
+      expect(isFilesystemRoot('C:\\')).toBe(true)
+      expect(isFilesystemRoot('C:\\Users')).toBe(false)
+    }
+  })
+
   it('ignores the replay of past events when the watcher mounts', async () => {
     const root = createProject()
     const { notices } = startWatcher(root)
