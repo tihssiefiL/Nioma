@@ -48,7 +48,6 @@ jobs:
 
       # 只构建不发布：产物由 publish job 统一上传。
       - name: Build (${{ matrix.os }})
-        env:
         run: bun --filter @nioma/desktop ${{ matrix.buildScript }}
 
       - name: Upload artifact
