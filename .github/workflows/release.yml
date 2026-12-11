@@ -69,6 +69,8 @@ jobs:
         with:
           path: artifacts
 
+      # 先建 Release 再传产物：文件名带空格（Nioma Setup 0.1.0.exe），
+      # 不能用 $(find) 直接拼命令行，改用 -print0 逐个上传。
       - name: Create release with installers
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
@@ -76,5 +78,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
-            --generate-notes \
-            $(find artifacts -type f \( -name '*.dmg' -o -name '*.exe' \) | sed 's/^/-- /')
+            --generate-notes
+          find artifacts -type f \( -name '*.dmg' -o -name '*.exe' \) -print0 \
+            | xargs -0 -I{} gh release upload "$GITHUB_REF_NAME" "{}" --repo "$GITHUB_REPOSITORY" --clobber
