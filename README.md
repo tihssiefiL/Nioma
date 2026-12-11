@@ -157,11 +157,9 @@ bun run dist:mac   # 打包 macOS arm64 DMG（未签名）
 bun run cold-start # 打包产物冷启动 + 真实模型单轮（需先 dist:mac）
 ```
 
-### 发版与更新
+### 更新
 
-发版由 GitHub Actions 自动完成：推一个 `v*` tag（如 `v0.1.0`），CI 在 macOS 和 Windows 上构建安装包并发到 [Releases](https://github.com/tihssiefiL/Nioma/releases)。需要在仓库的 Settings → Secrets and variables → Actions 里配一个 `GH_TOKEN`（fine-grained PAT，勾选 Contents: read and write），electron-builder 用它创建 Release 和上传产物。
-
-应用内「设置 → 诊断 → 检查更新」会对比 GitHub 的 latest release 与当前版本，有新版时一键跳到 Releases 页下载对应安装包。未签名应用不做静默自动更新：macOS 首次打开需右键「打开」绕过 Gatekeeper，Windows 可能触发 SmartScreen 警告，选择「仍要运行」即可。
+应用内「设置 → 诊断 → 检查更新」会对比 [GitHub Releases](https://github.com/tihssiefiL/Nioma/releases) 的最新版本与当前版本，有新版时一键跳到 Releases 页下载对应安装包覆盖安装。未签名应用不做静默自动更新：macOS 首次打开需右键「打开」绕过 Gatekeeper，Windows 可能触发 SmartScreen 警告，选择「仍要运行」即可。维护者发版流程见 [.github/RELEASING.md](./.github/RELEASING.md)。
 ```
 
 > 设计与实施文档在 `../Nioma-doc/`。
