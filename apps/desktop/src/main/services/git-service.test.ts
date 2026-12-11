@@ -37,6 +37,9 @@ function initRepo(): string {
   run(dir, 'config', 'user.email', 'nioma@example.com')
   run(dir, 'config', 'user.name', 'Nioma Test')
   run(dir, 'config', 'commit.gpgsign', 'false')
+  // 测试用例按 LF 写断言：Windows CI 的全局 autocrlf 会在 discard/checkout
+  // 时把 LF 转成 CRLF，这里钉死换行行为，不随环境变。
+  run(dir, 'config', 'core.autocrlf', 'false')
   writeFileSync(join(dir, 'app.txt'), 'one\n')
   run(dir, 'add', '-A')
   run(dir, 'commit', '-q', '-m', 'chore: init')

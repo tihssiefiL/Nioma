@@ -18,8 +18,11 @@ function tempRoot(): string {
 
 describe('resolveBuiltinSkillsDir', () => {
   it('uses process resources when packaged', () => {
-    expect(resolveBuiltinSkillsDir('/app.asar/app', true, '/Applications/Nioma.app/Contents/Resources')).toBe(
-      '/Applications/Nioma.app/Contents/Resources/skills',
+    // 用 path.join 构造期望值：packaged 分支直接 join(resourcesPath, 'skills')，
+    // 分隔符随平台（Windows 是 \），断言不能用写死的 POSIX 字符串。
+    const resources = join('Applications', 'Nioma.app', 'Contents', 'Resources')
+    expect(resolveBuiltinSkillsDir(join('app.asar', 'app'), true, resources)).toBe(
+      join(resources, 'skills'),
     )
   })
 
