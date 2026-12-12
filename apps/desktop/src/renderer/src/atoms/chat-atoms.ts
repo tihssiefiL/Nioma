@@ -20,6 +20,13 @@ export interface ChatMessage {
   status?: ChatStatus
   /** Run id this message's turn belongs to; groups a user echo and its reply. */
   turnId?: string
+  /**
+   * 这一轮回答实际使用的模型 id。
+   *
+   * 会话中途可以换模型，所以模型挂在每条回答上而不是会话上：标题区只写一个
+   * “当前模型”会与历史里其它轮次的回答对不上。缺省表示这轮没有记录（旧日志）。
+   */
+  modelId?: string
   /** Explicit attachments sent with this user turn; restored with history. */
   attachments?: AttachmentInfo[]
   /**

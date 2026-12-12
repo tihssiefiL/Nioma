@@ -91,7 +91,7 @@ export async function startScheduledRun(
     planApproval: deps.isPlanBypassed?.(session.id) !== true,
   })
 
-  deps.sessionLog.appendTurnStart(session.id, runId, schedule.prompt)
+  deps.sessionLog.appendTurnStart(session.id, runId, schedule.prompt, [], [], { modelId })
   deps.store.updateSession(session.id, { title: session.title })
   return { sessionId: session.id, runId }
 }

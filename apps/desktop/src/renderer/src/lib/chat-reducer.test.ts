@@ -22,8 +22,20 @@ function delta(runId: string, text: string, sessionId = 'sess-a'): RuntimeEvent 
   return { kind: 'event', type: 'run.delta', runId, sessionId, seq: 0, delta: { type: 'text', text } }
 }
 
-function started(runId: string, sessionId = 'sess-a', startedAt = 1_000): RuntimeEvent {
-  return { kind: 'event', type: 'run.started', runId, sessionId, startedAt }
+function started(
+  runId: string,
+  sessionId = 'sess-a',
+  startedAt = 1_000,
+  modelId?: string,
+): RuntimeEvent {
+  return {
+    kind: 'event',
+    type: 'run.started',
+    runId,
+    sessionId,
+    startedAt,
+    ...(modelId ? { modelId } : {}),
+  }
 }
 
 function finished(
@@ -1044,5 +1056,70 @@ describe('interaction records in history', () => {
     const state = applyHistory(createSessionChat(), [turn('t1')])
 
     expect(assistants(state)[0]?.interactions).toBeUndefined()
+  })
+})
+
+describe('per-turn model labelling', () => {
+  it('puts the send-time model on the assistant placeholder only', () => {
+    const state = appendUserTurn(
+      createSessionChat(),
+      'hi',
+      'run-1',
+      [],
+      undefined,
+      'deepseek-flash',
+    )
+
+    expect(state.messages[1]?.modelId).toBe('deepseek-flash')
+    // The user's own message is not "produced by" a model.
+    expect(state.messages[0]?.modelId).toBeUndefined()
+  })
+
+  it('takes the runtime model on run.started, overriding the send-time guess', () => {
+    let state = appendUserTurn(createSessionChat(), 'hi', 'run-1', [], undefined, 'guessed')
+    state = applyEvent(state, started('run-1', 'sess-a', 5_000, 'claude-sonnet-4-6'))
+
+    expect(state.messages[1]?.modelId).toBe('claude-sonnet-4-6')
+    expect(state.runModelId).toBe('claude-sonnet-4-6')
+  })
+
+  it('keeps the model when the final canonical reply replaces the streamed one', () => {
+    let state = appendUserTurn(createSessionChat(), 'hi', 'run-1')
+    state = applyEvent(state, started('run-1', 'sess-a', 1_000, 'glm-5.3'))
+    state = applyEvent(state, delta('run-1', 'partial'))
+    state = applyEvent(state, finished('run-1', { text: 'final' }))
+
+    expect(state.messages[1]?.modelId).toBe('glm-5.3')
+  })
+
+  it('carries the model through a mid-run snapshot after a reload', () => {
+    const snapshot: RuntimeEvent = {
+      kind: 'event',
+      type: 'run.snapshot',
+      runId: 'run-1',
+      sessionId: 'sess-a',
+      input: 'hi',
+      attachments: [],
+      startedAt: 1_000,
+      text: 'partial',
+      steps: [],
+      modelId: 'qwen4-max',
+    }
+    const state = applyEvent(createSessionChat(), snapshot)
+
+    expect(state.messages[1]?.modelId).toBe('qwen4-max')
+    expect(state.runModelId).toBe('qwen4-max')
+  })
+
+  it('restores the model from persisted history', () => {
+    const state = applyHistory(createSessionChat(), [{ ...turn('t1'), modelId: 'kimi-k3.1-pro' }])
+
+    expect(state.messages[1]?.modelId).toBe('kimi-k3.1-pro')
+  })
+
+  it('leaves the field absent when the turn never recorded a model', () => {
+    const state = applyHistory(createSessionChat(), [turn('t1')])
+
+    expect(state.messages[1]?.modelId).toBeUndefined()
   })
 })

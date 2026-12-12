@@ -183,6 +183,13 @@ export type RuntimeEvent =
       sessionId: string
       /** Epoch ms the runtime accepted the turn; basis for the live clock. */
       startedAt: number
+      /**
+       * 本轮实际使用的模型 id。
+       *
+       * 会话中途可以换模型，界面要按轮次标注而不是按会话标注；这里从 runtime
+       * 实际传入的 channel 回显，避免渲染层另存一份可能已过期的“当前模型”。
+       */
+      modelId?: string
     }
   | {
       kind: 'event'
@@ -241,6 +248,8 @@ export type RuntimeEvent =
       /** 用户点选的页面元素（含批注）；来自 turn/start，刷新后重建用户消息用。 */
       pickedElements?: PickedElementRef[]
       startedAt: number
+      /** 本轮实际使用的模型 id；同样取自 turn/start，刷新后气泡仍能标注。 */
+      modelId?: string
       /** 截至快照时刻已流式输出的回答与思考全文。 */
       text: string
       thinking?: string

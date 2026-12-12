@@ -80,6 +80,13 @@ export interface SessionChatState {
   /** When the current (or last) run began; seeds the streaming message's clock. */
   startedAt: number | null
   /**
+   * 当前（或上一次）run 使用的模型 id，来自 run.started / run.snapshot。
+   *
+   * 流式消息在事件到达前可能还不存在，留一份当轮模型以便 delta 落出路创建
+   * 消息时也能带上；每轮 run.started 覆盖。
+   */
+  runModelId?: string
+  /**
    * Context occupancy of this conversation, as measured by the runtime from
    * the persisted transcript. Drives the ring under the composer.
    */
@@ -129,6 +136,8 @@ export function appendUserTurn(
   turnId: string,
   attachments: AttachmentInfo[] = [],
   pickedElements?: PickedElementRef[],
+  /** 发送时选中的模型；`run.started` 到达后会用 runtime 回报的权威值覆盖。 */
+  modelId?: string,
 ): SessionChatState {
   const next = [...state.messages]
   next.push(
@@ -147,12 +156,19 @@ export function appendUserTurn(
       text: '',
       status: 'streaming',
       turnId,
+      ...(modelId ? { modelId } : {}),
       // Provisional: `run.started` replaces it with the runtime's own stamp a
       // few milliseconds later, and the final message keeps the authoritative one.
       startedAt: Date.now(),
     },
   )
-  return { ...state, messages: next, status: 'streaming', error: '' }
+  return {
+    ...state,
+    messages: next,
+    status: 'streaming',
+    error: '',
+    ...(modelId ? { runModelId: modelId } : {}),
+  }
 }
 
 /** Drop a turn (user + assistant messages) — used when a send fails outright. */
@@ -199,6 +215,32 @@ function historyTiming(turn: TurnRecord): { startedAt?: number; durationMs?: num
   }
 }
 
+/**
+ * 给本轮的回答消息补上模型 id。
+ *
+ * 只改模型不一致的消息，未命中就返回原数组：`run.started` 每轮都到，没必要为
+ * 一次赋值重建整个消息列表。
+ */
+function stampRunModel(
+  messages: ChatMessage[],
+  runId: string,
+  modelId: string,
+): ChatMessage[] {
+  let changed = false
+  const next = messages.map((message) => {
+    if (
+      message.role !== 'assistant' ||
+      message.turnId !== runId ||
+      message.modelId === modelId
+    ) {
+      return message
+    }
+    changed = true
+    return { ...message, modelId }
+  })
+  return changed ? next : messages
+}
+
 /** Apply one runtime event to this session's state. Pure. */
 export function applyEvent(state: SessionChatState, event: RuntimeEvent): SessionChatState {
   // Interaction requests are handled by their own UI subscription; the chat
@@ -210,13 +252,19 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
 
   if (event.type === 'run.started') {
     // A new turn begins: fresh step list, open the steps panel, mark streaming.
+    // 模型取自 runtime 实际传入的 channel：既覆盖乐观回显里的发送时选择，
+    // 也让本窗口没有发出、只收到事件的轮次同样能带上模型。
     return {
       ...state,
+      ...(event.modelId ? { runModelId: event.modelId } : {}),
       toolSteps: [],
       liveChanges: [],
       status: 'streaming',
       startedAt: event.startedAt,
       contextNotice: '',
+      ...(event.modelId
+        ? { messages: stampRunModel(state.messages, event.runId, event.modelId) }
+        : {}),
     }
   }
 
@@ -326,6 +374,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
         text: event.text,
         status: 'streaming',
         turnId: event.runId,
+        ...(event.modelId ? { modelId: event.modelId } : {}),
         startedAt: event.startedAt,
         ...(event.thinking ? { thinking: event.thinking } : {}),
       },
@@ -333,6 +382,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     return {
       ...state,
       messages,
+      ...(event.modelId ? { runModelId: event.modelId } : {}),
       status: 'streaming',
       error: '',
       toolSteps: event.steps,
@@ -365,6 +415,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
           status: 'streaming',
           turnId: event.runId,
           thinking: event.delta.text,
+          ...(state.runModelId ? { modelId: state.runModelId } : {}),
           ...(state.startedAt !== null ? { startedAt: state.startedAt } : {}),
         })
       }
@@ -386,6 +437,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
         text: event.delta.text,
         status: 'streaming',
         turnId: event.runId,
+        ...(state.runModelId ? { modelId: state.runModelId } : {}),
         ...(state.startedAt !== null ? { startedAt: state.startedAt } : {}),
       })
     }
@@ -411,6 +463,9 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     (message) => message.role === 'assistant' && message.turnId === event.runId,
   )
   const streamedThinking = streamedMessage?.thinking
+  // 模型同样以流式消息上已记下为准（来自 run.started / run.snapshot），
+  // 没赶上事件时用当轮记住的模型兑底。
+  const runModelId = streamedMessage?.modelId ?? state.runModelId
   const thinking = (event.thinking ?? streamedThinking ?? '').trim()
   // 分段点只在流式思考与 canonical 全文一致时有效：恢复快照等路径拼出的
   // canonical 与流式不同，偏移就对不上位置，宁可退回单块也不能乱插分段。
@@ -459,6 +514,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
       text: event.text,
       status,
       turnId: event.runId,
+      ...(runModelId ? { modelId: runModelId } : {}),
       changes: event.changes ?? [],
       ...(event.deliverables?.length ? { deliverables: event.deliverables } : {}),
       usage: event.usage,
@@ -476,6 +532,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
   if (last?.role === 'assistant' && last.turnId === event.runId) {
     messages[messages.length - 1] = {
       ...last,
+      ...(runModelId ? { modelId: runModelId } : {}),
       status,
       changes: event.changes ?? [],
       ...(event.deliverables?.length ? { deliverables: event.deliverables } : {}),
@@ -511,6 +568,7 @@ function turnsToMessages(turns: readonly TurnRecord[]): ChatMessage[] {
       text: turn.text,
       status: turn.status,
       turnId: turn.id,
+      ...(turn.modelId ? { modelId: turn.modelId } : {}),
       changes: turn.changes,
       ...(turn.deliverables?.length ? { deliverables: turn.deliverables } : {}),
       usage: turn.usage,

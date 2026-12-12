@@ -29,6 +29,14 @@ interface TurnStartEvent {
   attachments?: AttachmentInfo[]
   /** 用户点选的页面元素（含批注）；随轮次落盘，刷新后历史里仍能看到。 */
   pickedElements?: PickedElementRef[]
+  /**
+   * 这一轮实际使用的模型 id。
+   *
+   * 会话中途可以换模型，模型因此属于轮次；缺省表示旧日志或调用方没有传入。
+   * 可选新增字段，读取侧容忍缺省，不需要抬 SESSION_FORMAT_VERSION（与
+   * pickedElements / interactions 等后续增字段的处理一致）。
+   */
+  modelId?: string
   at: number
 }
 
@@ -243,6 +251,7 @@ export class SessionLog {
     input: string,
     attachments: AttachmentInfo[] = [],
     pickedElements: PickedElementRef[] = [],
+    meta: { modelId?: string } = {},
   ): void {
     this.append(sessionId, {
       type: 'turn/start',
@@ -250,6 +259,7 @@ export class SessionLog {
       input,
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(pickedElements.length > 0 ? { pickedElements } : {}),
+      ...(meta.modelId ? { modelId: meta.modelId } : {}),
       at: Date.now(),
     })
   }
@@ -423,7 +433,13 @@ export class SessionLog {
   ): { turns: TurnRecord[]; branched: boolean } {
     const starts = new Map<
       string,
-      { input: string; attachments?: AttachmentInfo[]; pickedElements?: PickedElementRef[]; at: number }
+      {
+        input: string
+        attachments?: AttachmentInfo[]
+        pickedElements?: PickedElementRef[]
+        modelId?: string
+        at: number
+      }
     >()
     const ends = new Map<string, Omit<TurnEndEvent, 'type' | 'turnId'>>()
     const reverted = new Map<string, Set<string>>()
@@ -440,6 +456,7 @@ export class SessionLog {
           input: event.input,
           ...(event.attachments ? { attachments: event.attachments } : {}),
           ...(event.pickedElements ? { pickedElements: event.pickedElements } : {}),
+          ...(event.modelId ? { modelId: event.modelId } : {}),
           at: event.at,
         })
         // A turn appears on the branch when it starts, even if its end event is
@@ -524,6 +541,7 @@ export class SessionLog {
           input: start.input,
           attachments: start.attachments ?? [],
           ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
+          ...(start.modelId ? { modelId: start.modelId } : {}),
           text: '',
           status: 'interrupted',
           changes: [],
@@ -557,6 +575,7 @@ export class SessionLog {
         input: start?.input ?? '',
         attachments: start?.attachments ?? [],
         ...(start?.pickedElements ? { pickedElements: start.pickedElements } : {}),
+        ...(start?.modelId ? { modelId: start.modelId } : {}),
         text: end.text,
         status: end.status,
         changes,

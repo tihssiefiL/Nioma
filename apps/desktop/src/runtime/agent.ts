@@ -1518,6 +1518,10 @@ function handleRequest(request: RuntimeRequest): void {
         runId,
         sessionId: request.payload.sessionId,
         startedAt,
+        // 模型随轮次回显：会话中途换模型时，渲染层按每条回答标注而不是按会话。
+        ...(request.payload.channel.modelId
+          ? { modelId: request.payload.channel.modelId }
+          : {}),
       })
       void runAgent(
         runId,

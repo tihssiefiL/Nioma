@@ -350,6 +350,9 @@ export function registerAgentIpc(
         text: entry.element.text,
         note: entry.note.trim(),
       })),
+      // 本轮实际使用的模型随 turn/start 落盘：会话中途换模型后，历史里每条回答
+      // 仍能标出自己那次用的是哪个模型。
+      { modelId: selectedModel },
     )
 
     const title = deriveSessionTitle(session.title, input)
@@ -434,6 +437,7 @@ export function registerAgentIpc(
       input: start.input,
       attachments: start.attachments ?? [],
       ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
+      ...(start.modelId ? { modelId: start.modelId } : {}),
       startedAt: live.startedAt,
       text: live.text,
       ...(live.thinking ? { thinking: live.thinking } : {}),

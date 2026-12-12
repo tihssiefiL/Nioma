@@ -609,3 +609,21 @@ describe('deliverables', () => {
     expect(log.readTurns('default')[0]?.deliverables).toBeUndefined()
   })
 })
+
+describe('SessionLog · per-turn model', () => {
+  it('persists the model passed with turn/start and reads it back', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello', [], [], { modelId: 'deepseek-flash' })
+    log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
+
+    expect(log.readTurns('default')[0]?.modelId).toBe('deepseek-flash')
+  })
+
+  it('omits the field for turns logged without a model', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello')
+    log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
+
+    expect(log.readTurns('default')[0]?.modelId).toBeUndefined()
+  })
+})

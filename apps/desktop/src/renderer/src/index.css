@@ -1790,6 +1790,20 @@ button.danger:hover {
   color: var(--text-badge);
 }
 
+/* 本轮模型标注：与耗时同属一行元信息，但模型 id 是实例名而非正文，
+   允许在长 id（如 openrouter/anthropic/...）超出时省略，不把整行撑宽。 */
+.message-model {
+  /* 覆盖 .message-meta 的 inline-flex：flex 容器里的裸文本会变成匿名 flex item，
+     对容器设 text-overflow 不会生效；换成块盒才能真的截断长模型 id。 */
+  display: block;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  /* 模型 id 是技术标识，保留原大小写：大写化会把 deepseek-flash 变成
+     另一个看起来不像它的字符串。 */
+  letter-spacing: 0;
+}
+
 /* 运行中的计时：气泡左下角 11px 的淡灰文字很容易被当成注释。
    它并不是“元信息”，而是“此刻仍在发生”的状态，所以做成一个胶囊：
    淡底 + 同色边框把它从气泡里“成形”，字色向正文深色混一档保证 11px 也过 AA，

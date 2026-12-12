@@ -50,6 +50,14 @@ export interface TurnRecord {
   input: string
   text: string
   status: PersistedTurnStatus
+  /**
+   * 这一轮实际使用的模型 id。
+   *
+   * 一个会话可以在中途换模型，所以模型属于轮次而不是会话：会话级的单一模型
+   * 标注迟早会和历史里某条回答对不上。缺省表示该轮写入时还没记录（旧日志），
+   * 界面据此不显示，而不是猜一个当前模型填上。
+   */
+  modelId?: string
   changes: ChangedFile[]
   /** Explicit session attachments selected for this turn (without file data). */
   attachments?: AttachmentInfo[]

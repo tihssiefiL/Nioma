@@ -1323,7 +1323,9 @@ export function ChatView(): React.JSX.Element {
         }
       }
       updateSessionChat(sessionId, (state) =>
-        appendUserTurn(state, text, runId, attachments, elementRefs),
+        // 发送时选中的模型先挂在乐观回显上；run.started 会用 runtime 回报的
+        // 权威 modelId 覆盖它。
+        appendUserTurn(state, text, runId, attachments, elementRefs, selectedModelId || undefined),
       )
       if (attachments.length > 0) {
         const sent = new Set(attachments.map((attachment) => attachment.id))
@@ -1408,9 +1410,9 @@ export function ChatView(): React.JSX.Element {
             {channels === null
               ? '正在加载模型渠道…'
               : selectedChannel
-                ? `${selectedChannel.label} · ${selectedModelId || '未选择模型'} · ${
-                    mode === 'agent' ? '文件与命令工具已启用' : '纯对话，不执行文件与命令'
-                  }`
+                ? mode === 'agent'
+                  ? '文件与命令工具已启用'
+                  : '纯对话，不执行文件与命令'
                 : activeSession?.channelId
                   ? '原模型渠道已不可用，请在输入框左侧重新选择'
                   : '尚未配置模型渠道'}
@@ -1539,6 +1541,13 @@ export function ChatView(): React.JSX.Element {
                 <TurnDeliverables deliverables={message.deliverables} changes={message.changes ?? []} />
                 <TurnInteractions interactions={message.interactions} />
                 <div className="message-foot">
+                  {/* 每轮标注自己用的模型：会话可以中途换模型，标题区只写一个
+                      “当前模型”会跟历史里其它轮次对不上。 */}
+                  {message.role === 'assistant' && message.modelId ? (
+                    <span className="message-meta message-model" title={`本轮使用的模型：${message.modelId}`}>
+                      {message.modelId}
+                    </span>
+                  ) : null}
                   {message.role === 'assistant' && message.status && message.status !== 'streaming' ? (
                     <div className={`message-status ${message.status}`}>
                       {statusLabel(message.status)}

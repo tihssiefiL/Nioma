@@ -396,7 +396,9 @@ export class DelegationService {
       this.byRunId.set(runId, child.childSessionId)
       // Same bookkeeping as a user-sent turn, so opening the child later shows
       // its input, steps, duration and changes instead of an empty pane.
-      this.deps.sessionLog.appendTurnStart(child.childSessionId, runId, args.prompt)
+      this.deps.sessionLog.appendTurnStart(child.childSessionId, runId, args.prompt, [], [], {
+        ...(args.channel.modelId ? { modelId: args.channel.modelId } : {}),
+      })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.settle(child, 'failed', { diagnostic: sanitizeDiagnostic(message) })
