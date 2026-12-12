@@ -48,7 +48,7 @@ function installBridge() {
     writable: true,
     value: {
       files: bridge,
-      projects: { setContextFiles: vi.fn(async () => project) },
+      projects: { setContextFiles: vi.fn(async () => project), openInFileManager: vi.fn(async () => true) },
       skills: { list: vi.fn(async () => []) },
       attachments: { importProjectFile: vi.fn(async () => []) },
       agent: { send: vi.fn(async () => ({ runId: 'r1' })) },
@@ -95,5 +95,18 @@ describe('FilesTab interactions', () => {
     render(<FilesTab />)
 
     expect(await screen.findByText('项目为空')).toBeTruthy()
+  })
+
+  it('opens the project root in the system file manager from the header', async () => {
+    installBridge()
+    render(<FilesTab />)
+
+    // 入口在「项目文件」标题行：目录树里能定位文件，但项目根目录本身没有行可点。
+    const button = await screen.findByRole('button', { name: /项目文件夹：Demo/ })
+    fireEvent.click(button)
+
+    await vi.waitFor(() =>
+      expect(vi.mocked(window.nioma.projects.openInFileManager)).toHaveBeenCalledWith('p1'),
+    )
   })
 })

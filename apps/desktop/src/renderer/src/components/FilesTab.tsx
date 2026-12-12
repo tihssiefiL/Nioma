@@ -34,7 +34,8 @@ import { planDrop, type DropCandidate } from '../lib/reference-drop'
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
 import { FileIcon } from './FileIcon'
-import { Checkbox, Input, Menu, Modal, Select, Textarea, confirm, notify } from '../ui'
+import { FolderIcon } from '../ui/icons'
+import { Checkbox, Input, Menu, Modal, Select, Textarea, Tooltip, confirm, notify } from '../ui'
 
 /* ------------------------------------------------------------------ */
 /* Tab: files（目录树 + 常驻上下文；预览在顶栏的独立标签里打开）        */
@@ -360,6 +361,16 @@ export function FilesTab(): React.JSX.Element {
     }
   }
 
+  /** 打开项目根目录：与项目列表里的文件夹按钮同一入口，托管项目默认建在 `~/.nioma/projects`。 */
+  async function revealProjectRoot(): Promise<void> {
+    if (!project) return
+    try {
+      await window.nioma.projects.openInFileManager(project.id)
+    } catch (cause) {
+      notify.error({ title: '打开项目文件夹失败', description: formatIpcError(cause) })
+    }
+  }
+
   /** 把项目文件拷进当前会话的附件（「添加到对话」）。 */
   async function addToConversation(path: string): Promise<void> {
     if (!project || !activeSessionId || fileBusy) return
@@ -567,7 +578,21 @@ export function FilesTab(): React.JSX.Element {
     >
       <header className="side-file-heading">
         <span>项目文件</span>
-        <span className="muted">★ 常驻上下文</span>
+        <span className="side-file-heading-actions">
+          <span className="muted">★ 常驻上下文</span>
+          {project ? (
+            <Tooltip label={`${fileManagerLabel('dir')}项目文件夹`}>
+              <button
+                type="button"
+                className="side-heading-reveal"
+                aria-label={`${fileManagerLabel('dir')}项目文件夹：${project.name}`}
+                onClick={() => void revealProjectRoot()}
+              >
+                <FolderIcon />
+              </button>
+            </Tooltip>
+          ) : null}
+        </span>
       </header>
       {project ? (
         <>

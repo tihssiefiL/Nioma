@@ -5753,6 +5753,29 @@ body.is-resizing .workspace {
   font-size: 11px;
 }
 
+/* 标题行图标按钮（如「在文件管理器中打开项目」）：与 11px 标题同高，
+   不把标题栏撑高；上面的通用按钮内钩子会给 icon-only 控件招来 3px 内边距，
+   所以这里用两级选择器把尺寸拨回来。 */
+.side-file-heading-actions .side-heading-reveal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.side-file-heading-actions .side-heading-reveal:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
 .side-file-actions {
   display: flex;
   gap: 6px;
