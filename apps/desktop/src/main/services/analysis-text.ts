@@ -195,14 +195,68 @@ export function parseProposal(raw: string, expert: ExpertProfile, round = 0): An
   return proposal
 }
 
-/** 解析协调者给出的计划草案，补齐任务 id、版本号与初始状态。 */
-export function parsePlan(raw: string, planVersion: number, now: number): ImplementationPlan {
+/**
+ * 找出任务依赖里的环。
+ *
+ * 成环的依赖永远等不到完成，而调度器要到执行最后一步才会报「无法推进」。
+ * 提前在生成计划版本时拒绝，用户审阅前就能发现，而不是执行到一半才发现。
+ * 返回环上的 id 顺序（首尾相同），无环返回 undefined。
+ */
+export function findDependencyCycle(
+  tasks: ReadonlyArray<{ id: string; dependencies: readonly string[] }>,
+): string[] | undefined {
+  const byId = new Map(tasks.map((task) => [task.id, task]))
+  const state = new Map<string, 'visiting' | 'done'>()
+  const stack: string[] = []
+
+  const visit = (id: string): string[] | undefined => {
+    const current = state.get(id)
+    if (current === 'done') return undefined
+    if (current === 'visiting') {
+      const start = stack.indexOf(id)
+      return [...stack.slice(start === -1 ? 0 : start), id]
+    }
+    state.set(id, 'visiting')
+    stack.push(id)
+    for (const dep of byId.get(id)?.dependencies ?? []) {
+      if (!byId.has(dep)) continue
+      const cycle = visit(dep)
+      if (cycle) return cycle
+    }
+    stack.pop()
+    state.set(id, 'done')
+    return undefined
+  }
+
+  for (const task of tasks) {
+    const cycle = visit(task.id)
+    if (cycle) return cycle
+  }
+  return undefined
+}
+
+/**
+ * 解析协调者给出的计划草案，补齐任务 id、版本号与初始状态。
+ *
+ * 任务编号由系统按数组顺序分配，不读模型自创的 id：模型只负责写 dependencies，
+ * 而依赖必须能对应到真实任务。续期时（`idOffset`）新任务接在一期编号之后，
+ * `externalIds` 允许引用一期已完成的任务——否则跨期依赖会被误当成悬空删掉。
+ */
+export function parsePlan(
+  raw: string,
+  planVersion: number,
+  now: number,
+  options: { idOffset?: number; externalIds?: readonly string[] } = {},
+): ImplementationPlan {
   const parsed = extractJsonObject(raw)
   if (!parsed || typeof parsed !== 'object') throw new Error('计划不是对象')
   const record = parsed as Record<string, unknown>
 
   const goal = asText(record.goal)
   if (!goal) throw new Error('计划缺少目标')
+
+  const idOffset = options.idOffset ?? 0
+  const externalIds = new Set(options.externalIds ?? [])
 
   const rawTasks = Array.isArray(record.tasks) ? record.tasks : []
   const tasks: ImplementationTask[] = []
@@ -212,7 +266,7 @@ export function parsePlan(raw: string, planVersion: number, now: number): Implem
     const title = asText(task.title)
     const objective = asText(task.objective)
     if (!title && !objective) return
-    const id = `t${index + 1}`
+    const id = `t${idOffset + index + 1}`
     tasks.push({
       id,
       planVersion,
@@ -234,11 +288,18 @@ export function parsePlan(raw: string, planVersion: number, now: number): Implem
     })
   })
 
-  // 依赖只允许指向本计划里真实存在的任务：一个悬空依赖会让调度器永远等下去。
+  // 依赖只允许指向本计划里真实存在的任务（或续期时的一期任务）：一个悬空依赖
+  // 会让调度器永远等下去。
   const ids = new Set(tasks.map((task) => task.id))
   for (const task of tasks) {
-    task.dependencies = task.dependencies.filter((dep) => ids.has(dep) && dep !== task.id)
+    task.dependencies = task.dependencies.filter(
+      (dep) => (ids.has(dep) || externalIds.has(dep)) && dep !== task.id,
+    )
   }
+
+  // 成环的依赖永远等不到。
+  const cycle = findDependencyCycle(tasks)
+  if (cycle) throw new Error(`任务依赖成环：${cycle.join(' → ')}，请重新生成计划`)
 
   // 任务为空就等于没有可审阅、可派发的东西：截断修复能救回 goal/scope，
   // 但若一个完整任务都没留下，就应该失败让用户重试，而不是呈现一份空计划。
@@ -446,6 +507,9 @@ export function buildProposalTask(
     task: lines.join('\n'),
     title: `评估：${expert.name}`,
     expectedOutput: '需求理解、适配度、可承担范围、风险与验证方式',
+    // 与协调者的结构化任务一致：默认 4000 字会把提案 JSON 从中间截断，
+    // 专家先读项目事实再展开论证时尤甚，最后整份提案只能落进 failedProposal。
+    outputLimit: DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT,
   }
 }
 
@@ -464,6 +528,7 @@ export function buildContinuationTask(
     plan: ImplementationPlan
     note?: string
   },
+  idOffset: number,
 ): DelegationTask {
   const statusLabel: Record<string, string> = {
     succeeded: '成功',
@@ -486,7 +551,9 @@ export function buildContinuationTask(
     '硬性要求：',
     '- 只做计划，不要修改任何文件，也不要派发子会话。',
     '- 只输出**新增**的任务；已完成/已失败的一期任务不要重复输出。',
-    '- 新任务可以通过 dependencies 引用上面列出的已有任务编号（它们已在结果里，调度器只派发 pending 的任务）。',
+    `- 新增任务按 tasks 数组顺序编号为 t${idOffset + 1}、t${idOffset + 2}……（系统自动分配）。`,
+    '- dependencies 里引用一期任务时用上面的已有编号（如 t3），引用本次新增任务时用它对应的编号（如 t4）。',
+    '- 不要引用不存在的编号；成环的依赖会被直接拒绝。',
     '- 每个任务必须能被单独验收；无法判断的事情写进 assumptions 或 risks。',
     '- 不要声称任何测试已经通过：引用一期结果时按上面标注的状态来。',
     '',
@@ -550,6 +617,8 @@ function renderProposalBlock(proposal: AnalysisProposal): string {
     proposal.understanding ? `- 理解：${proposal.understanding}` : '',
     proposal.scope.length > 0 ? `- 可承担：${proposal.scope.join('；')}` : '',
     proposal.expectedOutput ? `- 预期产出：${proposal.expectedOutput}` : '',
+    // 专家自己声明的假设是最天然的提问素材；不传给协调者，问题清单只能凭需求猜。
+    proposal.assumptions.length > 0 ? `- 假设：${proposal.assumptions.join('；')}` : '',
     proposal.risks.length > 0 ? `- 风险：${proposal.risks.join('；')}` : '',
     proposal.dependencies.length > 0 ? `- 依赖：${proposal.dependencies.join('；')}` : '',
     proposal.verification.length > 0 ? `- 验证：${proposal.verification.join('；')}` : '',
@@ -603,16 +672,38 @@ export function buildQuestionsTask(
 /**
  * 解析待确认问题。
  *
- * 只认 `questions` 数组：模型偶尔会输出 `{"question": "..."}` 或一段 Markdown
- * 清单，那说明它没按协议走，按失败处理让用户重试，比悄悄展示一份猜出来的清单好。
+ * 主路径只认 `questions` 数组；同时容忍两种常见的格式违规——单数键 `question`、
+ * 以及用 markdown 列出条目。提案与计划都有宽容解析，问题清单结构最简单，
+ * 没理由因为多了一层壳就整份作废。
  */
 export function parseQuestions(raw: string): string[] {
-  const parsed = extractJsonObject(raw)
-  if (!parsed || typeof parsed !== 'object') throw new Error('问题清单不是对象')
-  const record = parsed as Record<string, unknown>
-  const listed = record.questions
-  if (!Array.isArray(listed)) throw new Error('没有找到 questions 数组')
-  return [...new Set(asList(listed))].slice(0, MAX_ANALYSIS_QUESTIONS)
+  let parsed: unknown
+  try {
+    parsed = extractJsonObject(raw)
+  } catch {
+    parsed = undefined
+  }
+  if (parsed && typeof parsed === 'object') {
+    const record = parsed as Record<string, unknown>
+    if (Array.isArray(record.questions)) {
+      return [...new Set(asList(record.questions))].slice(0, MAX_ANALYSIS_QUESTIONS)
+    }
+    const single = asText(record.question)
+    if (single) return [single].slice(0, MAX_ANALYSIS_QUESTIONS)
+  }
+
+  // 退一步：把 markdown 列表行当成问题。只收带列表标记的行，避免把正文
+  // 当成问题展示。
+  const bulletLines = raw
+    .split(/\n+/)
+    .filter((line) => /^\s*(?:[-*•·]|\d+[.、)])\s+/.test(line))
+  if (bulletLines.length > 0) {
+    const items = bulletLines
+      .map((line) => line.replace(/^\s*(?:[-*•·]|\d+[.、)])\s*/, '').trim())
+      .filter(Boolean)
+    return [...new Set(items)].slice(0, MAX_ANALYSIS_QUESTIONS)
+  }
+  throw new Error('没有找到 questions 数组')
 }
 
 /**
@@ -638,7 +729,11 @@ export function buildPlanTask(
     '硬性要求：',
     '- 只做计划，不要修改任何文件，也不要派发子会话。',
     '- 每个任务必须能被单独验收；一项任务只解决一件可验证的事。',
-    '- 任务之间用 dependencies 表达依赖，编号在下面 JSON 里自己给（不要引用不存在的编号）。',
+    '- 专家识别的风险必须逐条写进 risks，不要概括或弱化。',
+    '- 专家意见冲突时，在 approach 说明取舍理由，并把被否决方写进 alternatives。',
+    '- fitness 为 unsuitable 的专家不要分配任务。',
+    '- 任务之间用 dependencies 表达依赖。编号由系统按 tasks 数组顺序自动分配（第 1 项是 t1、第 2 项是 t2……），',
+    '  dependencies 里只能写这种 tN 编号，不要写自创的 id。',
     '- 无法判断的事情写进 assumptions 或 risks，不要编造代码事实。',
     '- 不要声称任何测试已经通过：这里还没有执行任何命令。',
     '',

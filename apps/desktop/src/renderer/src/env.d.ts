@@ -350,13 +350,27 @@ declare global {
         /** 手动编辑一个计划任务：生成新版本，原审批失效。 */
         editTask(input: AnalysisTaskEditInput): Promise<AnalysisState>
         /** 确认计划：必须与当前版本号一致，模型调不到这个入口。 */
-        approve(sessionId: string, version: number): Promise<AnalysisState>
+        approve(
+          sessionId: string,
+          version: number,
+          skippedTaskIds?: string[],
+        ): Promise<AnalysisState>
+        /** 撤销确认：回到待审批，计划与任务不变。 */
+        revokeApproval(sessionId: string): Promise<AnalysisState>
         requestChanges(sessionId: string, note: string): Promise<AnalysisState>
         cancel(sessionId: string): Promise<AnalysisState>
+        /** 暂停：当前波次跑完后停下。 */
+        pause(sessionId: string): Promise<AnalysisState>
+        /** 继续：从暂停处接着派发剩余任务。 */
+        resume(sessionId: string): Promise<AnalysisState>
+        /** 确认验收：verifying → completed。 */
+        acceptVerification(sessionId: string): Promise<AnalysisState>
         /** 开始实施：仅已确认的计划可用。 */
         startExecution(sessionId: string): Promise<AnalysisState>
         /** 重试失败/阻塞任务；不传表示全部可重试项。 */
         retryTasks(sessionId: string, taskIds?: string[]): Promise<AnalysisState>
+        /** 重派一位失败/超时的专家，不消耗讨论轮次。 */
+        retryProposal(sessionId: string, expertId: string): Promise<AnalysisState>
         exportMarkdown(sessionId: string): Promise<SessionExportResult>
         /** 阶段变化（含后台评估完成）；只推信号，界面重拉 state。 */
         onChanged(listener: (push: AnalysisChangedPush) => void): () => void

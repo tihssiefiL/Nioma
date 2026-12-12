@@ -79,6 +79,13 @@ export function registerAnalysisIpc(service: AnalysisService, experts: ExpertSto
       sessionId: assertString(record.sessionId, '会话 ID 无效'),
       question: assertString(record.question, '追问内容不能为空'),
       ...(Array.isArray(record.expertIds) ? { expertIds: asStringList(record.expertIds) } : {}),
+      // 协议里带的阵容调整字段要和追问一起转发；丢弃会让调用方以为生效了。
+      ...(Array.isArray(record.addExpertIds)
+        ? { addExpertIds: asStringList(record.addExpertIds) }
+        : {}),
+      ...(Array.isArray(record.removeExpertIds)
+        ? { removeExpertIds: asStringList(record.removeExpertIds) }
+        : {}),
     })
   })
 
@@ -127,14 +134,22 @@ export function registerAnalysisIpc(service: AnalysisService, experts: ExpertSto
 
   ipcMain.handle(
     ANALYSIS_IPC.APPROVE,
-    (_event, sessionId: unknown, version: unknown): AnalysisState => {
+    (_event, sessionId: unknown, version: unknown, skippedTaskIds: unknown): AnalysisState => {
       const id = assertString(sessionId, '会话 ID 无效')
       if (typeof version !== 'number' || !Number.isInteger(version)) {
         throw new Error('计划版本无效')
       }
-      return service.approve(id, version)
+      return service.approve(
+        id,
+        version,
+        Array.isArray(skippedTaskIds) ? asStringList(skippedTaskIds) : [],
+      )
     },
   )
+
+  ipcMain.handle(ANALYSIS_IPC.REVOKE_APPROVAL, (_event, sessionId: unknown): AnalysisState => {
+    return service.revokeApproval(assertString(sessionId, '会话 ID 无效'))
+  })
 
   ipcMain.handle(
     ANALYSIS_IPC.REQUEST_CHANGES,
@@ -158,8 +173,30 @@ export function registerAnalysisIpc(service: AnalysisService, experts: ExpertSto
     },
   )
 
+  ipcMain.handle(
+    ANALYSIS_IPC.RETRY_PROPOSAL,
+    (_event, sessionId: unknown, expertId: unknown): Promise<AnalysisState> => {
+      return service.retryProposal(
+        assertString(sessionId, '会话 ID 无效'),
+        assertString(expertId, '专家 ID 无效'),
+      )
+    },
+  )
+
   ipcMain.handle(ANALYSIS_IPC.CANCEL, (_event, sessionId: unknown): AnalysisState => {
     return service.cancel(assertString(sessionId, '会话 ID 无效'))
+  })
+
+  ipcMain.handle(ANALYSIS_IPC.PAUSE, (_event, sessionId: unknown): AnalysisState => {
+    return service.pause(assertString(sessionId, '会话 ID 无效'))
+  })
+
+  ipcMain.handle(ANALYSIS_IPC.RESUME, (_event, sessionId: unknown): AnalysisState => {
+    return service.resume(assertString(sessionId, '会话 ID 无效'))
+  })
+
+  ipcMain.handle(ANALYSIS_IPC.ACCEPT_VERIFICATION, (_event, sessionId: unknown): AnalysisState => {
+    return service.acceptVerification(assertString(sessionId, '会话 ID 无效'))
   })
 
   // 导出与手动保存走同一套系统对话框：本地生成，不上传。

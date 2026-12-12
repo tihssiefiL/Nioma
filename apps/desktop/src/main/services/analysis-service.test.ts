@@ -102,7 +102,7 @@ function fakeDispatcher(): FakeDispatcher {
         items: input.items,
         policy: input.policy,
       })
-      return input.items.map((item, index): DelegationOutcome => {
+      const outcomes = input.items.map((item, index): DelegationOutcome => {
         const isProposal = item.title?.startsWith('评估：') === true
         const isExecution = item.title?.startsWith('实施：') === true
         const isQuestions = item.title === '列出待确认问题'
@@ -124,6 +124,9 @@ function fakeDispatcher(): FakeDispatcher {
           durationMs: 1,
         }
       })
+      // 与服务层一致：每个子会话落定就回调一次，供逐位落库。
+      outcomes.forEach((outcome, index) => input.onSettled?.(index, outcome))
+      return outcomes
     },
     cancelForRun: async (runId) => {
       dispatcher.cancelled.push(runId)
@@ -253,6 +256,70 @@ describe('AnalysisService', () => {
     expect(approved.approval?.summary).toContain('1 项任务')
   })
 
+  // 审批粒度：用户可以取消勾选部分任务，它们不参与派发。
+  it('skips unchecked tasks on approval and records them', async () => {
+    const h = harness()
+    h.dispatcher.planFactory = () =>
+      JSON.stringify({
+        goal: '支持筛选',
+        tasks: [
+          { title: 'A', objective: 'A' },
+          { title: 'B', objective: 'B' },
+          { title: 'C', objective: 'C' },
+        ],
+      })
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+    const drafting = h.service.draftPlan(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    await drafting
+
+    const approved = h.service.approve(created.sessionId, 1, ['t2', 't3'])
+    expect(approved.stage).toBe('approved')
+    expect(approved.approval?.skippedTaskIds).toEqual(['t2', 't3'])
+    expect(approved.approval?.summary).toContain('跳过 2 项')
+    expect(approved.plan?.plan.tasks.map((task) => task.status)).toEqual([
+      'pending',
+      'cancelled',
+      'cancelled',
+    ])
+    // 版本历史里的同一版也要同步，否则对比与导出看到的还是旧的。
+    expect(
+      approved.versions.find((version) => version.version === 1)?.plan.tasks[1]?.status,
+    ).toBe('cancelled')
+  })
+
+  it('refuses to approve when every pending task is skipped', async () => {
+    const h = harness()
+    h.dispatcher.planFactory = () =>
+      JSON.stringify({
+        goal: '支持筛选',
+        tasks: [
+          { title: 'A', objective: 'A' },
+          { title: 'B', objective: 'B' },
+        ],
+      })
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+    const drafting = h.service.draftPlan(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    await drafting
+
+    expect(() => h.service.approve(created.sessionId, 1, ['t1', 't2'])).toThrow(
+      '至少要保留一项',
+    )
+    // 被拒绝的审批不能留下痕迹。
+    expect(h.service.getState(created.sessionId).stage).toBe('awaiting_approval')
+  })
+
   it('regenerates a new version on request-changes', async () => {
     const h = harness()
     const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
@@ -284,6 +351,64 @@ describe('AnalysisService', () => {
 
     // 已确认后不能再退回：那等于让已审批的版本悄悄失效。
     expect(() => h.service.requestChanges(created.sessionId, '再细一点')).toThrow('当前阶段')
+  })
+
+  // 生成计划同步落 planning：否则排队期间还能追问，会生成一版基于旧信息的计划。
+  it('marks planning synchronously so a follow-up cannot race the draft', async () => {
+    const h = harness()
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+
+    const drafting = h.service.draftPlan(created.sessionId)
+    expect(h.service.getState(created.sessionId).stage).toBe('planning')
+    expect(() => h.service.ask({ sessionId: created.sessionId, question: '补充' })).toThrow(
+      '当前阶段',
+    )
+
+    await h.service.whenIdle(created.sessionId)
+    await drafting
+  })
+
+  // 定向专家全不在阵容：报错，而不是静默改成问全员。
+  it('refuses when every targeted expert is no longer in the roster', async () => {
+    const h = harness()
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+
+    expect(() =>
+      h.service.ask({
+        sessionId: created.sessionId,
+        question: '追问',
+        expertIds: ['no-such-expert'],
+      }),
+    ).toThrow('已不在本次分析阵容')
+  })
+
+  // 续期失败要回到进入前的阶段：硬编码 completed 会让失败看起来像「已完成」。
+  it('restores the failed stage when a continuation cannot be produced', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [{ title: 'A', objective: 'A' }])
+    const base = h.service.getState(sessionId)
+    ;(
+      h.service as unknown as { deps: { analysis: { save: (state: unknown) => void } } }
+    ).deps.analysis.save({ ...base, stage: 'failed', error: '执行失败' })
+
+    h.dispatcher.failNext = '渠道不可用'
+    const continuing = h.service.continuePlan(sessionId)
+    await h.service.whenIdle(sessionId)
+    await continuing
+
+    const state = h.service.getState(sessionId)
+    expect(state.stage).toBe('failed')
+    expect(state.error).toContain('渠道不可用')
   })
 
   it('invalidates the draft when the user asks again', async () => {
@@ -483,6 +608,86 @@ describe('AnalysisService', () => {
     expect(task).not.toContain(removedName)
   })
 
+  // 渠道抖动让某位专家失败，不该只能编一个追问烧掉一轮讨论预算。
+  it('retries a single failed expert without spending a discussion round', async () => {
+    const h = harness()
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+
+    // 模拟第二位专家失败。
+    const seeded = h.service.getState(created.sessionId)
+    ;(
+      h.service as unknown as { deps: { analysis: { save: (state: unknown) => void } } }
+    ).deps.analysis.save({
+      ...seeded,
+      proposals: seeded.proposals.map((proposal, index) =>
+        index === 1 ? { ...proposal, status: 'failed' as const, reason: '超时' } : proposal,
+      ),
+    })
+
+    const callsBefore = h.dispatcher.calls.length
+    const retrying = h.service.retryProposal(created.sessionId, h.expertIds[1]!)
+    await h.service.whenIdle(created.sessionId)
+    const after = await retrying
+
+    // 只派发了一位专家，而不是全员重评。
+    expect(h.dispatcher.calls.length).toBe(callsBefore + 1)
+    expect(h.dispatcher.calls.at(-1)?.items).toHaveLength(1)
+    // 不消耗讨论轮次。
+    expect(after.rounds).toBe(0)
+    // 提案恢复为可用。
+    expect(after.proposals.find((proposal) => proposal.expertId === h.expertIds[1])?.status).toBe(
+      'ok',
+    )
+
+    // 已有可用结论时拒绝重试，避免白烧一次调用。
+    expect(() => h.service.retryProposal(created.sessionId, h.expertIds[1]!)).toThrow('无需重试')
+  })
+
+  // 逐位落库：专家回话就写入，不等最慢的一位。
+  it('stores each proposal as soon as its expert reports', async () => {
+    const h = harness()
+    const original = h.dispatcher.delegateWith
+    let releaseSecond: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+    h.dispatcher.delegateWith = async (input) => {
+      const isProposalBatch = input.items.every((item) => item.title?.startsWith('评估：'))
+      if (!isProposalBatch) return original(input)
+      const make = (index: number): DelegationOutcome => ({
+        childSessionId: `child-${index}`,
+        title: input.items[index]?.title ?? '',
+        status: 'done',
+        output: proposalJson(`提案${index}`),
+        durationMs: 1,
+      })
+      // 第一位立即回调，第二位等 gate。
+      input.onSettled?.(0, make(0))
+      await gate
+      input.onSettled?.(1, make(1))
+      return [make(0), make(1)]
+    }
+
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    // 第二位还没回话，但第一位已经在状态里。
+    expect(h.service.getState(created.sessionId).proposals).toHaveLength(1)
+
+    releaseSecond()
+    await h.service.whenIdle(created.sessionId)
+    expect(h.service.getState(created.sessionId).proposals).toHaveLength(2)
+  })
+
   it('lists questions automatically once after the first evaluation', async () => {
     const h = harness()
     const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
@@ -511,6 +716,12 @@ describe('AnalysisService', () => {
     expect(state.questions).toEqual(['筛选状态要保留到刷新后吗？', '空结果时显示什么？'])
     // 协调者那一批只有一条任务，不带专家角色。
     expect(h.dispatcher.calls.at(-1)?.items).toHaveLength(1)
+    // 提问用的角色说明不能是「汇总计划」那一份：它会诱导模型输出计划 JSON，
+    // 而问题解析器只认 questions 数组。
+    const policy = h.dispatcher.calls.at(-1)?.policy
+    const rolePrompt = Array.isArray(policy) ? policy[0]?.rolePrompt : policy?.rolePrompt
+    expect(rolePrompt).toContain('只提问题')
+    expect(rolePrompt).not.toContain('汇总成一份可审阅的实施计划')
   })
 
   it('keeps an empty question list as a real answer', async () => {
@@ -564,6 +775,102 @@ describe('AnalysisService', () => {
     expect(cancelled.stage).toBe('cancelled')
     expect(cancelled.proposals).toHaveLength(2)
     expect(() => h.service.draftPlan(created.sessionId)).toThrow('当前阶段')
+  })
+
+  it('revokes an approval back to awaiting without touching the plan', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [{ title: 'A', objective: 'A' }])
+    const planBefore = h.service.getState(sessionId).plan
+
+    const revoked = h.service.revokeApproval(sessionId)
+    expect(revoked.stage).toBe('awaiting_approval')
+    expect(revoked.approval).toBeUndefined()
+    expect(revoked.plan).toEqual(planBefore)
+  })
+
+  // 撤销确认要把「跳过」一并撤销：否则跳过项在确认弹窗里看不到，也永远无法重新纳入。
+  it('restores approval-skipped tasks when the approval is revoked', async () => {
+    const h = harness()
+    h.dispatcher.planFactory = () =>
+      JSON.stringify({
+        goal: 'g',
+        tasks: [
+          { title: 'A', objective: 'A' },
+          { title: 'B', objective: 'B' },
+        ],
+      })
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+    const drafting = h.service.draftPlan(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    await drafting
+
+    h.service.approve(created.sessionId, 1, ['t2'])
+    expect(h.service.getState(created.sessionId).plan?.plan.tasks[1]?.status).toBe('cancelled')
+
+    const revoked = h.service.revokeApproval(created.sessionId)
+    expect(revoked.plan?.plan.tasks.map((task) => task.status)).toEqual(['pending', 'pending'])
+    expect(revoked.approval).toBeUndefined()
+  })
+
+  // 取消后可以继续执行，但审批时主动跳过的任务不因一次重试而复活。
+  it('resumes a cancelled analysis but keeps approval-skipped tasks skipped', async () => {
+    const h = harness()
+    h.dispatcher.planFactory = () =>
+      JSON.stringify({
+        goal: 'g',
+        tasks: [
+          { title: 'A', objective: 'A' },
+          { title: 'B', objective: 'B' },
+        ],
+      })
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+    const drafting = h.service.draftPlan(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    await drafting
+
+    h.service.approve(created.sessionId, 1, ['t2']) // 审批时跳过 B
+    h.service.cancel(created.sessionId) // 取消：A 从未开始就取消，B 保持跳过状态
+
+    const beforeResume = h.service.getState(created.sessionId)
+    expect(beforeResume.plan?.plan.tasks.map((task) => task.status)).toEqual([
+      'cancelled',
+      'cancelled',
+    ])
+
+    const resumed = h.service.retryTasks(created.sessionId)
+    expect(resumed.stage).toBe('executing')
+    await settleExecution(h, created.sessionId)
+
+    const state = h.service.getState(created.sessionId)
+    expect(state.plan?.plan.tasks[0]?.status).toBe('succeeded')
+    // 跳过的任务仍是 cancelled，不被恢复成待执行。
+    expect(state.plan?.plan.tasks[1]?.status).toBe('cancelled')
+  })
+
+  // 已经排在串行链上的生成计划，轮到执行时用户已经取消：不能再写回状态,
+  // 否则「取消」会被一个后到的后台操作静默撤销。
+  it('does not revive a cancelled analysis when a queued draft runs', async () => {
+    const h = harness()
+    const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
+    await h.service.whenIdle(created.sessionId)
+
+    const drafting = h.service.draftPlan(created.sessionId)
+    h.service.cancel(created.sessionId)
+    await drafting
+
+    const state = h.service.getState(created.sessionId)
+    expect(state.stage).toBe('cancelled')
+    expect(state.plan).toBeUndefined()
   })
 
   it('fails the whole flow when a batch cannot be dispatched', async () => {
@@ -650,13 +957,17 @@ describe('AnalysisService execution', () => {
     await settleExecution(h, sessionId)
     const state = h.service.getState(sessionId)
 
-    expect(state.stage).toBe('completed')
+    // 全部任务跑完先停在 verifying：跑完不等于验收通过。
+    expect(state.stage).toBe('verifying')
     expect(state.plan?.plan.tasks[0]).toMatchObject({ status: 'succeeded' })
     expect(state.plan?.plan.tasks[0]?.childSessionId).toBe('child-0')
     expect(state.plan?.plan.tasks[0]?.promptSnapshot).toContain('用户能筛')
     // 没跑的验证不能被写成通过。
     expect(state.report).toContain('未执行')
     expect(state.report).toContain('执行结果：成功 1')
+
+    // 用户确认验收后才算完成。
+    expect(h.service.acceptVerification(sessionId).stage).toBe('completed')
   })
 
   it('sends the task objective, acceptance and write scope to the child', async () => {
@@ -730,7 +1041,7 @@ describe('AnalysisService execution', () => {
     expect(waves[1]?.items).toHaveLength(1)
 
     const state = h.service.getState(sessionId)
-    expect(state.stage).toBe('completed')
+    expect(state.stage).toBe('verifying')
     expect(state.plan?.plan.tasks.map((task) => task.status)).toEqual(['succeeded', 'succeeded'])
   })
 
@@ -822,6 +1133,154 @@ describe('AnalysisService execution', () => {
     expect(state.error).toContain('执行中断')
   })
 
+  // 评估途中退出：子会话不会回来了，停在 analyzing 会让界面永远显示「正在评估」。
+  it('fails an interrupted evaluation on restart instead of leaving it analyzing', () => {
+    const h = harness()
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    // 抹掉提案并停回 analyzing，模拟上次进程在专家回话前就挂了。
+    ;(
+      h.service as unknown as { deps: { analysis: { save: (state: unknown) => void } } }
+    ).deps.analysis.save({ ...created.state, stage: 'analyzing', proposals: [] })
+
+    h.service.reconcileAll()
+
+    const state = h.service.getState(created.sessionId)
+    expect(state.stage).toBe('failed')
+    expect(state.error).toContain('专家评估时退出')
+  })
+
+  // 汇总途中退出：planning 不在任何操作的白名单里，不转 failed 就只能整单取消。
+  it('fails an interrupted plan draft on restart', async () => {
+    const h = harness()
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+    ;(
+      h.service as unknown as { deps: { analysis: { save: (state: unknown) => void } } }
+    ).deps.analysis.save({ ...h.service.getState(created.sessionId), stage: 'planning' })
+
+    h.service.reconcileAll()
+
+    const state = h.service.getState(created.sessionId)
+    expect(state.stage).toBe('failed')
+    expect(state.error).toContain('汇总计划时退出')
+  })
+
+  // 专家都已回话、等用户点「生成计划」的 analyzing 是稳定态，重启不该判失败。
+  it('leaves a stable analyzing state untouched on restart', async () => {
+    const h = harness()
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+
+    h.service.reconcileAll()
+
+    expect(h.service.getState(created.sessionId).stage).toBe('analyzing')
+  })
+
+  // 暂停：当前波次跑完后停下，不中断在飞子会话；等它结束才能继续。
+  it('pauses at the wave boundary and resumes the remaining tasks', async () => {
+    const h = harness()
+    h.dispatcher.planFactory = () =>
+      JSON.stringify({
+        goal: 'g',
+        tasks: [
+          { title: 'A', objective: 'A', writeScope: 'project' },
+          { title: 'B', objective: 'B', dependencies: ['t1'] },
+        ],
+      })
+    // 执行波次门控：手动放行，模拟一波正在跑。
+    const original = h.dispatcher.delegateWith
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    h.dispatcher.delegateWith = async (input) => {
+      const isExecution = input.items.some((item) => item.title?.startsWith('实施：'))
+      if (!isExecution) return original(input)
+      await gate
+      return input.items.map((item, index) => ({
+        childSessionId: `exec-${index}`,
+        title: item.title ?? '',
+        status: 'done' as const,
+        output: '完成',
+        durationMs: 1,
+      }))
+    }
+
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+    const drafting = h.service.draftPlan(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    await drafting
+    h.service.approve(created.sessionId, 1)
+    h.service.startExecution(created.sessionId)
+    // 等第一波真的进入执行子会话（任务标成 running）。
+    for (let i = 0; i < 50 && !h.service.getState(created.sessionId).plan?.plan.tasks[0]?.status.includes('running'); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+
+    expect(h.service.pause(created.sessionId).stage).toBe('paused')
+    // 在飞时不能继续，否则两个写任务会并发。
+    expect(() => h.service.resume(created.sessionId)).toThrow('当前波次还在执行')
+
+    release()
+    await h.service.whenIdle(created.sessionId)
+
+    const afterWave = h.service.getState(created.sessionId)
+    // 结果落了回去，但调度循环没有开下一波。
+    expect(afterWave.stage).toBe('paused')
+    expect(afterWave.plan?.plan.tasks[0]?.status).toBe('succeeded')
+    expect(afterWave.plan?.plan.tasks[1]?.status).toBe('pending')
+
+    h.service.resume(created.sessionId)
+    await settleExecution(h, created.sessionId)
+    expect(h.service.getState(created.sessionId).stage).toBe('verifying')
+  })
+
+  // 暂停态重启：波次已死，running 不能继续当成在跑，但暂停态要保留可续。
+  it('keeps a paused analysis paused on restart and blocks the interrupted wave', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [
+      { title: 'A', objective: 'A', writeScope: 'project' },
+    ])
+    const base = h.service.getState(sessionId)
+    ;(
+      h.service as unknown as { deps: { analysis: { save: (state: unknown) => void } } }
+    ).deps.analysis.save({
+      ...base,
+      stage: 'paused',
+      plan: {
+        ...base.plan!,
+        plan: {
+          ...base.plan!.plan,
+          tasks: base.plan!.plan.tasks.map((task) => ({ ...task, status: 'running' as const })),
+        },
+      },
+    })
+
+    h.service.reconcileAll()
+
+    const state = h.service.getState(sessionId)
+    expect(state.stage).toBe('paused')
+    expect(state.plan?.plan.tasks[0]?.status).toBe('blocked')
+    expect(state.plan?.plan.tasks[0]?.reason).toContain('应用重启')
+  })
+
   it('retries failed tasks explicitly and can finish successfully', async () => {
     const h = harness()
     h.dispatcher.failTitles.add('第一步')
@@ -837,23 +1296,59 @@ describe('AnalysisService execution', () => {
 
     const state = h.service.getState(sessionId)
     expect(state.plan?.plan.tasks[0]?.status).toBe('succeeded')
-    expect(state.stage).toBe('completed')
+    expect(state.stage).toBe('verifying')
     expect(state.report).toContain('成功 1')
+    expect(h.service.acceptVerification(sessionId).stage).toBe('completed')
   })
 
-  it('blocks scheduling instead of pretending success when dependencies cannot resolve', async () => {
+  // 验收只认 verifying：其它阶段不能跳过执行直接「完成」。
+  it('refuses to accept verification outside the verifying stage', async () => {
     const h = harness()
-    // 依赖成环：两个任务互相等。parsePlan 只删悬空与自引用，环会留住。
-    const sessionId = await approvedSession(h, [
-      { title: 'A', objective: 'A', dependencies: ['t2'] },
-      { title: 'B', objective: 'B', dependencies: ['t1'] },
-    ])
+    const sessionId = await approvedSession(h, [{ title: 'A', objective: 'A' }])
+    expect(() => h.service.acceptVerification(sessionId)).toThrow('当前阶段')
+  })
 
+  // 验收发现问题：带着执行报告回到讨论，旧计划作废、重新评估。
+  it('lets the user reopen the discussion from the verifying stage', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [{ title: 'A', objective: 'A' }])
     h.service.startExecution(sessionId)
     await settleExecution(h, sessionId)
+    expect(h.service.getState(sessionId).stage).toBe('verifying')
 
-    const state = h.service.getState(sessionId)
+    const asking = h.service.ask({ sessionId, question: '验收发现按钮位置不对' })
+    await h.service.whenIdle(sessionId)
+    const state = await asking
+
+    expect(state.stage).toBe('analyzing')
+    expect(state.plan).toBeUndefined()
+    expect(state.rounds).toBe(1)
+  })
+
+  // 成环的依赖永远等不到：在生成计划版本时就拒绝，而不是执行到最后才报「无法推进」。
+  it('rejects a plan whose dependencies form a cycle at generation time', async () => {
+    const h = harness()
+    h.dispatcher.planFactory = () =>
+      JSON.stringify({
+        goal: '支持筛选',
+        tasks: [
+          { title: 'A', objective: 'A', dependencies: ['t2'] },
+          { title: 'B', objective: 'B', dependencies: ['t1'] },
+        ],
+      })
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+
+    const drafting = h.service.draftPlan(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    await drafting
+
+    const state = h.service.getState(created.sessionId)
     expect(state.stage).toBe('failed')
-    expect(state.error).toContain('无法推进')
+    expect(state.error).toContain('成环')
   })
 })

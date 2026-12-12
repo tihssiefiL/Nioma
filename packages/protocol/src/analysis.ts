@@ -114,7 +114,13 @@ export interface AnalysisTaskEditInput {
   patch: AnalysisTaskPatch
 }
 
-/** 分析阶段。与设计文档 3.1 对齐，另加 `approved` 作为 P0 终点。 */
+/**
+ * 分析阶段。与设计文档 3.1 对齐，另加 `approved` 作为 P0 终点。
+ *
+ * `verifying` 目前**尚无入口**：主进程没有任何路径会把阶段设成它（执行完的任务
+ * 直接记成功）。保留在类型里是为了与设计文档对齐。`paused` 已可用：执行中
+ * 可以在波次边界暂停，并从暂停处继续。
+ */
 export type AnalysisStage =
   | 'analyzing'
   | 'planning'
@@ -230,6 +236,13 @@ export interface AnalysisApproval {
   /** 计划摘要（目标 + 任务数），与版本号一起显示，防止「确认后又改了」。 */
   summary: string
   at: number
+  /**
+   * 用户在确认时主动跳过的任务。
+   *
+   * 这些任务在同一版本里被标成 `cancelled`，不参与派发：审批粒度从「整版通过」
+   * 放宽到「选择要执行哪些」。没跳过时省略，旧数据读取不受影响。
+   */
+  skippedTaskIds?: string[]
 }
 
 export interface AnalysisState {
@@ -310,12 +323,22 @@ export const ANALYSIS_IPC = {
   /** 手动编辑一个计划任务：生成新版本，原审批失效。 */
   EDIT_TASK: 'analysis:editTask',
   APPROVE: 'analysis:approve',
+  /** 撤销确认：回到待审批，计划与任务不变（供确认后反悔用）。 */
+  REVOKE_APPROVAL: 'analysis:revokeApproval',
   REQUEST_CHANGES: 'analysis:requestChanges',
   /** 开始派发执行：仅 `approved` 阶段，且与已确认的版本一致。 */
   START_EXECUTION: 'analysis:startExecution',
-  /** 重试失败/阻塞的任务（不会自动重试，必须显式触发）。 */
+  /** 重试失败/阻塞的任务，或恢复被取消的执行（不会自动重试，必须显式触发）。 */
   RETRY_TASKS: 'analysis:retryTasks',
+  /** 重派一位失败/超时的专家，不消耗讨论轮次。 */
+  RETRY_PROPOSAL: 'analysis:retryProposal',
   CANCEL: 'analysis:cancel',
+  /** 暂停：在当前波次跑完后停下，不中断正在跑的子会话。 */
+  PAUSE: 'analysis:pause',
+  /** 继续：从暂停处接着派发剩余待执行任务。 */
+  RESUME: 'analysis:resume',
+  /** 确认验收：全部任务执行完且无失败时，从 `verifying` 进入 `completed`。 */
+  ACCEPT_VERIFICATION: 'analysis:acceptVerification',
   EXPORT: 'analysis:export',
 } as const
 
@@ -339,6 +362,15 @@ export const MAX_ANALYSIS_ROUNDS = 4
 
 /** 需求文本上限：再长就不是需求，而是一份文档。 */
 export const ANALYSIS_REQUIREMENT_LIMIT = 4000
+
+/**
+ * 任务被取消的两种来源。
+ *
+ * 两者都表现为 `cancelled`，但恢复语义相反：「整次分析被取消」的任务可以在
+ * 取消后继续执行，而「审批时被用户跳过」的任务不应因一次重试而静静复活。
+ */
+export const TASK_CANCELLED_BY_ANALYSIS = '用户取消本次需求分析'
+export const TASK_SKIPPED_ON_APPROVAL = '用户确认计划时未批准这项任务'
 
 /** 单次追问长度上限。 */
 export const ANALYSIS_QUESTION_LIMIT = 2000

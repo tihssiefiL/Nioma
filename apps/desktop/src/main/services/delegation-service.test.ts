@@ -227,6 +227,72 @@ describe('DelegationService', () => {
     expect(h.runtime.cancelled).toHaveLength(1)
   })
 
+  // 超时只属于本批次：children 是全局 Map，不分批就会把一个慢批次的
+  // 超时传掤给其他会话正在跑的写任务。
+  it('times out only its own batch and leaves other sessions running', async () => {
+    const h = harness()
+    // A 批次一直跑着，不回应也不设超时。
+    const slow = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'run-a',
+      items: [{ task: 'A 慢任务' }],
+    })
+    await settle()
+    const slowChild = h.runtime.starts[0]?.sessionId ?? ''
+
+    // B 批次属于另一个会话，立即超时。
+    const other = h.store.createSession({
+      projectId: h.store.getSession(h.parentId)?.projectId ?? '',
+      title: '另一个会话',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+      mode: 'agent',
+    })
+    const outcomes = await h.service.delegate({
+      sessionId: other.id,
+      runId: 'run-b',
+      items: [{ task: 'B 快超时' }],
+      timeoutMs: 5,
+    })
+    expect(outcomes[0]?.status).toBe('timeout')
+    // 只有 B 自己的子会话被取消，A 的没被波及。
+    expect(h.runtime.cancelled).toEqual([`run-${h.runtime.starts[1]?.sessionId}`])
+
+    h.service.handleRunFinished({ runId: `run-${slowChild}`, sessionId: slowChild, status: 'done', text: 'A ok' })
+    expect((await slow)[0]?.status).toBe('done')
+  })
+
+  // 启动慢时期间被取消：startRun 返回后不能把已停的子会话改回 running，
+  // 否则父流程已拿到 stopped，它却在后台真实跑完（写任务会改项目）。
+  it('does not resurrect a child cancelled while its startRun was in flight', async () => {
+    const h = harness()
+    let releaseStart: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      releaseStart = resolve
+    })
+    const original = h.runtime.startRun
+    h.runtime.startRun = async (input) => {
+      await gate
+      return original(input)
+    }
+
+    const pending = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'run-slow',
+      items: [{ task: 'A' }],
+    })
+    await settle()
+    // 此刻 child 还是 starting，没有 runId；取消应该先把它标成 stopped。
+    await h.service.cancelForRun('run-slow')
+    releaseStart()
+
+    const [outcome] = await pending
+    expect(outcome?.status).toBe('stopped')
+    // launch 看到已停，会直接把刚拿到的 run 取消掉。
+    expect(h.runtime.cancelled).toHaveLength(1)
+    expect(h.runtime.starts).toHaveLength(1)
+  })
+
   it('refuses a child session creating grandchildren', async () => {
     const h = harness()
     const pending = h.service.delegate({

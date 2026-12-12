@@ -202,6 +202,8 @@ export {
   IMPLEMENTATION_TASK_STATUSES,
   MAX_ANALYSIS_QUESTIONS,
   MAX_ANALYSIS_ROUNDS,
+  TASK_CANCELLED_BY_ANALYSIS,
+  TASK_SKIPPED_ON_APPROVAL,
   isImplementationTaskStatus,
   resolveTaskOwnerId,
 } from './analysis'

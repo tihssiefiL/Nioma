@@ -11,6 +11,7 @@
 /** 设置页顺序 = 菜单里的分组顺序。 */
 export type ShortcutId =
   | 'new-session'
+  | 'new-analysis'
   | 'close-preview'
   | 'close-window'
   | 'open-settings'
@@ -51,6 +52,13 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
     label: '新建会话',
     description: '在当前模式下新建一个空会话并进入对话',
     defaultAccelerator: 'CmdOrCtrl+N',
+    scope: 'menu',
+  },
+  {
+    id: 'new-analysis',
+    label: '新建需求分析',
+    description: '打开需求分析弹窗：多位专家评估后汇总成实施计划',
+    defaultAccelerator: 'CmdOrCtrl+Shift+N',
     scope: 'menu',
   },
   {

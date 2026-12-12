@@ -4,6 +4,8 @@ import {
   MAX_EXPERTS_PER_ANALYSIS,
   ANALYSIS_QUESTION_LIMIT,
   ANALYSIS_REQUIREMENT_LIMIT,
+  TASK_CANCELLED_BY_ANALYSIS,
+  TASK_SKIPPED_ON_APPROVAL,
   pickChannelModel,
   resolveTaskOwnerId,
   type AnalysisApproval,
@@ -33,6 +35,7 @@ import {
   buildPlanTask,
   buildProposalTask,
   buildQuestionsTask,
+  findDependencyCycle,
   parsePlan,
   parseProposal,
   parseQuestions,
@@ -52,6 +55,8 @@ export interface AnalysisDispatcher {
     items: DelegationTask[]
     timeoutMs?: number
     policy: ChildRunPolicy | ChildRunPolicy[]
+    /** 单个子会话落定时回调（下标与 `items` 对齐），用于逐位落库。 */
+    onSettled?: (index: number, outcome: DelegationOutcome) => void
   }): Promise<DelegationOutcome[]>
   cancelForRun(runId: string): Promise<void>
 }
@@ -80,8 +85,38 @@ const COORDINATOR_ROLE = [
   '不要声称任何测试已经通过：分析阶段没有执行过命令。',
 ].join('\n')
 
+/**
+ * 提问场景的协调者角色。
+ *
+ * 不能复用 {@link COORDINATOR_ROLE}：那份角色说明写的是「负责汇总计划」，
+ * 与提问任务要求模型「只提问、不生成计划」直接相反。职责跟着角色走时，
+ * 模型会输出计划 JSON，而问题解析器只认 `questions` 数组，一点就报错。
+ */
+const COORDINATOR_QUESTIONS_ROLE = [
+  '你是这次需求分析的协调者，负责向用户澄清会影响实施的关键未知项。',
+  '你只提问题：不生成计划，不修改任何文件，也不派发子会话。',
+  '只问答案会改变范围、架构、权限或验收标准的问题；能从需求与提案推断的不要问。',
+].join('\n')
+
 /** 分析阶段的会话标题预算，与自动标题一致。 */
 const TITLE_CHAR_LIMIT = 30
+
+/** 执行波次的等待上限：要容得下写任务跑测试，也要容得下它等一次方案审批。 */
+const EXECUTION_WAVE_TIMEOUT_MS = 20 * 60_000
+
+/** 阶段被拒绝时告诉用户此刻能做什么：只说「不能」让人无处下手。 */
+const STAGE_ACTION_HINT: Partial<Record<AnalysisStage, string>> = {
+  analyzing: '继续追问，或生成实施计划',
+  planning: '等汇总完成',
+  awaiting_approval: '确认计划或要求修改',
+  approved: '开始实施或撤销确认',
+  executing: '暂停或终止执行',
+  paused: '继续执行或终止',
+  verifying: '确认验收，或带着报告追问',
+  completed: '继续下一期，或追问',
+  cancelled: '继续执行已停止的任务',
+  failed: '重试任务，或重新生成计划',
+}
 
 /**
  * 需求分析流程的主进程状态机。
@@ -192,11 +227,13 @@ export class AnalysisService {
     // 也允许从 failed 重来：一次渠道抖动不该让整次分析只能放弃。
     // completed 也允许：执行完成后带着结果继续讨论（如验收中发现问题），
     // 新信息进来同样意味着旧计划失效，回 analyzing 重新评估。
+    // verifying 同理：验收发现问题时，带着执行报告重新讨论。
     const state = this.requireStage(input.sessionId, [
       'analyzing',
       'awaiting_approval',
       'failed',
       'completed',
+      'verifying',
     ])
     const question = (input.question ?? '').trim()
     if (!question) throw new Error('追问内容不能为空')
@@ -222,6 +259,11 @@ export class AnalysisService {
     const askedInRoster = wanted
       ? resolvedRoster.filter((expert) => wanted.has(expert.id))
       : resolvedRoster
+    // 定向的专家一个都不在阵容里：报错，而不是静默改成问全员——
+    // 用户只想问一位，实际派发全部会让成本直接乘专家数。
+    if (wanted && askedInRoster.length === 0) {
+      throw new Error('所选专家已不在本次分析阵容中，请重新选择')
+    }
     const asked = askedInRoster.length > 0 ? askedInRoster : resolvedRoster
 
     const next: AnalysisState = {
@@ -231,6 +273,8 @@ export class AnalysisService {
       // 草案失效：新信息进来后，旧计划不再是「用户确认的那一版」的基础。
       plan: undefined,
       rounds: state.rounds + 1,
+      // 上一轮的失败原因也失效：新信息进来后该按本轮结果重新判断。
+      error: undefined,
       updatedAt: this.now(),
     }
     // 问题清单同样基于旧信息，用户已经补充过后不该继续显示。
@@ -252,6 +296,28 @@ export class AnalysisService {
   askQuestions(sessionId: string): Promise<AnalysisState> {
     this.requireStage(sessionId, ['analyzing', 'awaiting_approval', 'failed'])
     return this.enqueue(sessionId, () => this.collectQuestions(sessionId))
+  }
+
+  /**
+   * 重派一位失败/超时的专家。
+   *
+   * 不消耗讨论轮次：轮次是为了防讨论发散，不该为渠道抖动买单。只在评估阶段
+   * 开放（analyzing / failed）：审批阶段重新评专家会让当前计划的基础变化，
+   * 那时应该走追问，让旧草案按既定语义失效。
+   */
+  retryProposal(sessionId: string, expertId: string): Promise<AnalysisState> {
+    const state = this.requireStage(sessionId, ['analyzing', 'failed'])
+    if (!state.expertIds.includes(expertId)) throw new Error('这位专家不在当前阵容里')
+    const existing = state.proposals.find((proposal) => proposal.expertId === expertId)
+    if (existing && existing.status === 'ok') throw new Error('这位专家已有可用结论，无需重试')
+    const expert = this.deps.experts.get(expertId)
+    if (!expert) throw new Error('专家不存在，可能已被删除')
+    if (!expert.enabled) throw new Error(`专家「${expert.name}」已停用`)
+
+    return this.enqueue(sessionId, async () => {
+      await this.collectProposals(sessionId, [expert], state.requirement)
+      return this.getState(sessionId)
+    })
   }
 
   /**
@@ -277,7 +343,7 @@ export class AnalysisService {
         sessionId,
         runId,
         items: [buildQuestionsTask(state.requirement, usable)],
-        policy: { writeScope: 'readonly', rolePrompt: COORDINATOR_ROLE },
+        policy: { writeScope: 'readonly', rolePrompt: COORDINATOR_QUESTIONS_ROLE },
       })
       const outcome = outcomes[0]
       if (!outcome || outcome.status !== 'done') {
@@ -303,6 +369,9 @@ export class AnalysisService {
     if (usable.length === 0) {
       throw new Error('还没有可用的专家提案，先让专家评估需求')
     }
+    // 同步落 planning：否则排队期间阶段仍是 awaiting_approval，用户还能发起追问，
+    // 生成出一版基于旧信息、随即被作废的计划。
+    this.save({ ...state, stage: 'planning', error: undefined })
     return this.enqueue(sessionId, () => this.writePlan(sessionId, note))
   }
 
@@ -341,6 +410,9 @@ export class AnalysisService {
     if (!state.plan) throw new Error('没有可续期的计划')
 
     const previousVersion = state.plan.version
+    // 续期失败要回到进入前的阶段：硬编码 completed 会让一次失败的续期看起来像
+    // 「已完成」，导出与历史记录都会误导。
+    const entryStage = state.stage
     this.save({ ...state, stage: 'planning', error: undefined })
 
     return this.enqueue(sessionId, async () => {
@@ -351,11 +423,15 @@ export class AnalysisService {
       // current.plan 在方法入口已校验存在；闭包里的窄化对 async 回调失效，显式取。
       const previousPlan = state.plan
       if (!previousPlan) throw new Error('没有可续期的计划')
-      const task = buildContinuationTask(current.requirement, {
-        version: previousVersion,
-        plan: previousPlan.plan,
-        ...(note ? { note } : {}),
-      })
+      const task = buildContinuationTask(
+        current.requirement,
+        {
+          version: previousVersion,
+          plan: previousPlan.plan,
+          ...(note ? { note } : {}),
+        },
+        previousPlan.plan.tasks.length,
+      )
 
       let outcome: DelegationOutcome | undefined
       try {
@@ -370,7 +446,7 @@ export class AnalysisService {
         this.activeRuns.delete(sessionId)
         this.save({
           ...this.getState(sessionId),
-          stage: 'completed',
+          stage: entryStage,
           error: error instanceof Error ? error.message : String(error),
         })
         return this.getState(sessionId)
@@ -383,26 +459,29 @@ export class AnalysisService {
       if (!outcome || outcome.status !== 'done') {
         this.save({
           ...latest,
-          stage: 'completed',
+          stage: entryStage,
           error: outcome?.diagnostic || '协调者没有给出续期计划',
         })
         return this.getState(sessionId)
       }
 
-      // 解析出的是「只含新增任务」的增量计划；合并时旧任务按原状态保留，
-      // 新任务重排编号避免与旧编号冲突，悬空依赖照常剔除。
+      // 解析出的是「只含新增任务」的增量计划；合并时旧任务按原状态保留。
+      // 新任务接在一期编号之后编号（idOffset），并允许依赖引用一期已完成的任务
+      // （externalIds），否则跨期依赖会被当成悬空删掉。
       try {
-        const incoming = parsePlan(outcome.output, 1, this.now())
         const previous = previousPlan.plan
         const offset = previous.tasks.length
-        const renumbered = incoming.tasks.map((added, index) => ({
-          ...added,
-          id: `t${offset + index + 1}`,
-        }))
-        const merged = [...previous.tasks.map((item) => ({ ...item })), ...renumbered]
+        const incoming = parsePlan(outcome.output, 1, this.now(), {
+          idOffset: offset,
+          externalIds: previous.tasks.map((item) => item.id),
+        })
+        const merged = [...previous.tasks.map((item) => ({ ...item })), ...incoming.tasks]
+        // 一期任务自身的依赖已在旧计划里校验过，这里只重校新增任务引用是否悬空。
         const ids = new Set(merged.map((item) => item.id))
         for (const item of merged) {
-          item.dependencies = item.dependencies.filter((dep) => ids.has(dep) && dep !== item.id)
+          item.dependencies = item.dependencies.filter(
+            (dep) => ids.has(dep) && dep !== item.id,
+          )
         }
 
         const version = (current.versions[current.versions.length - 1]?.version ?? 0) + 1
@@ -485,12 +564,16 @@ export class AnalysisService {
     }
 
     const version = (state.versions[state.versions.length - 1]?.version ?? current.version) + 1
+    const nextTasks = current.plan.tasks.map((task) => (task.id === target.id ? updated : task))
+    // 手动改依赖也能编出环：成环的任务永远等不到，在这里就拦下。
+    const cycle = findDependencyCycle(nextTasks)
+    if (cycle) throw new Error(`任务依赖成环：${cycle.join(' → ')}，请调整依赖`)
     const planVersion: PlanVersion = {
       version,
       createdAt: this.now(),
       plan: {
         ...current.plan,
-        tasks: current.plan.tasks.map((task) => (task.id === target.id ? updated : task)),
+        tasks: nextTasks,
       },
       rounds: current.rounds,
       note: `手动编辑 ${target.id} ${title}`,
@@ -513,26 +596,142 @@ export class AnalysisService {
    * 只接受渲染层调用，且必须与当前版本号一致：模型改写不了 `stage`，也拿不到
    * 这条 IPC。P0 到此为止——「已确认」不等于派发执行，执行属于 P1。
    */
-  approve(sessionId: string, version: number): AnalysisState {
+  /**
+   * 用户确认计划。
+   *
+   * `skippedTaskIds` 是用户在确认时主动取消的任务：它们在同一版本里被标成
+   * `cancelled`，不参与派发。审批依然绑定版本号（计划正文没变，变的是执行范围）。
+   * 不能全部跳过——那等于确认了一份什么都不做的计划。
+   *
+   * 只接受渲染层调用，且必须与当前版本号一致：模型改写不了 `stage`，也拿不到
+   * 这条 IPC。P0 到此为止——「已确认」不等于派发执行，执行属于 P1。
+   */
+  approve(sessionId: string, version: number, skippedTaskIds: string[] = []): AnalysisState {
     const state = this.requireStage(sessionId, ['awaiting_approval'])
     if (!state.plan) throw new Error('还没有可确认的计划')
     if (state.plan.version !== version) {
       throw new Error(`计划已更新到 v${state.plan.version}，请重新审阅后再确认`)
     }
 
+    const tasks = state.plan.plan.tasks
+    const pending = tasks.filter((task) => task.status === 'pending')
+    const requested = new Set(skippedTaskIds.filter((id) => typeof id === 'string' && id.length > 0))
+    // 只能跳过尚未派发、仍待执行的任务；已成功/已失败的任务不受影响。
+    const skipped = pending.filter((task) => requested.has(task.id))
+    if (skipped.length > 0 && skipped.length >= pending.length) {
+      throw new Error('至少要保留一项待执行任务，否则确认后没有可派发的内容')
+    }
+
+    const patchedTasks =
+      skipped.length === 0
+        ? tasks
+        : tasks.map((task) =>
+            requested.has(task.id) && task.status === 'pending'
+              ? {
+                  ...task,
+                  status: 'cancelled' as const,
+                  reason: TASK_SKIPPED_ON_APPROVAL,
+                  updatedAt: this.now(),
+                }
+              : task,
+          )
+    const plan: PlanVersion =
+      skipped.length === 0
+        ? state.plan
+        : { ...state.plan, plan: { ...state.plan.plan, tasks: patchedTasks } }
+
     const approval: AnalysisApproval = {
-      version: state.plan.version,
-      summary: planSummary(state.plan.plan),
+      version: plan.version,
+      summary:
+        planSummary(plan.plan) + (skipped.length > 0 ? `（跳过 ${skipped.length} 项）` : ''),
       at: this.now(),
+      ...(skipped.length > 0 ? { skippedTaskIds: skipped.map((task) => task.id) } : {}),
     }
     const next: AnalysisState = {
       ...state,
       stage: 'approved',
+      plan,
+      // 版本历史里的同一版也要换成新任务状态，否则对比与导出看到的还是旧的。
+      versions:
+        skipped.length === 0
+          ? state.versions
+          : state.versions.map((item) => (item.version === plan.version ? plan : item)),
       approval,
       updatedAt: this.now(),
     }
     this.save(next)
     return next
+  }
+
+  /**
+   * 撤销确认：回到待审批，并撤销「审批时跳过」的决定。
+   *
+   * 确认是一个不可逆的心智门槛：用户误点后应该有回头路，而不是只能“逐项编辑”
+   * 或“开始实施”。审批记录清空，阶段回到 `awaiting_approval`；因跳过而停下的
+   * 任务恢复为 `pending`，否则确认弹窗里根本看不到它们，等于永久抹掉。
+   */
+  revokeApproval(sessionId: string): AnalysisState {
+    const state = this.requireStage(sessionId, ['approved'])
+    const restored = patchTasks(state, (task) =>
+      task.status === 'cancelled' && task.reason === TASK_SKIPPED_ON_APPROVAL
+        ? { ...task, status: 'pending', reason: undefined, updatedAt: this.now() }
+        : task,
+    )
+    const plan =
+      state.plan && restored.some((task, index) => task !== state.plan?.plan.tasks[index])
+        ? { ...state.plan, plan: { ...state.plan.plan, tasks: restored } }
+        : state.plan
+    return this.save({
+      ...state,
+      stage: 'awaiting_approval',
+      ...(plan ? { plan } : {}),
+      versions:
+        plan && state.plan
+          ? state.versions.map((item) => (item.version === plan.version ? plan : item))
+          : state.versions,
+      approval: undefined,
+      updatedAt: this.now(),
+    })
+  }
+
+  /**
+   * 暂停执行。
+   *
+   * 不会中断已经在跑的子会话：调度循环在下一波开始前看到 `paused` 就停下，
+   * 所以「暂停」的语义是「当前波次跑完后不再开新波」。UI 要如实这么说，
+   * 不能让用户以为按下去就立即停。
+   */
+  pause(sessionId: string): AnalysisState {
+    const state = this.requireStage(sessionId, ['executing'])
+    return this.save({ ...state, stage: 'paused', updatedAt: this.now() })
+  }
+
+  /**
+   * 从暂停处继续。
+   *
+   * 只在该批子会话全部结束后允许：否则重新派发会和还在跑的那一波并发，
+   * 两个写任务同时改项目就失去了「一波一个写任务」的结构保证。
+   */
+  resume(sessionId: string): AnalysisState {
+    const state = this.requireStage(sessionId, ['paused'])
+    const inFlight = state.plan?.plan.tasks.some(
+      (task) => task.status === 'running' || task.status === 'queued',
+    )
+    if (inFlight) throw new Error('当前波次还在执行，等它结束后再继续')
+    const next = this.save({ ...state, stage: 'executing', updatedAt: this.now() })
+    this.run(sessionId, () => this.dispatchWaves(sessionId))
+    return next
+  }
+
+  /**
+   * 确认验收：`verifying` → `completed`。
+   *
+   * 只接受渲染层调用。验收本身不改动项目，只是用户对执行报告的确认；
+   * 发现问题的走追问（重新讨论）或重试，而不是悄悄把阶段改回执行。
+   */
+  acceptVerification(sessionId: string): AnalysisState {
+    const state = this.requireStage(sessionId, ['verifying'])
+    return this.save({ ...state, stage: 'completed', updatedAt: this.now() })
   }
 
   /** 取消：保留已产生的记录，不假装撤销。 */
@@ -548,7 +747,7 @@ export class AnalysisService {
         ? {
             ...task,
             status: 'cancelled',
-            reason: '用户取消本次需求分析',
+            reason: TASK_CANCELLED_BY_ANALYSIS,
             updatedAt: this.now(),
           }
         : task,
@@ -589,20 +788,32 @@ export class AnalysisService {
     return started
   }
 
-  /** 重试失败/阻塞的任务；不传 taskIds 表示全部可重试项。 */
+  /**
+   * 重试失败/阻塞的任务，或恢复被取消的执行；不传 taskIds 表示全部可重试项。
+   *
+   * 从 `cancelled` 阶段进来时只恢复「因整次分析被取消」而停下的任务：审批时
+   * 被用户主动跳过的任务不因一次重试而复活。
+   */
   retryTasks(sessionId: string, taskIds?: string[]): AnalysisState {
     const state = this.getState(sessionId)
-    if (state.stage !== 'failed' && state.stage !== 'completed') {
+    if (state.stage !== 'failed' && state.stage !== 'completed' && state.stage !== 'cancelled') {
       throw new Error(`当前阶段（${state.stage}）不能重试任务`)
     }
+    const recoverable = (task: ImplementationTask): boolean =>
+      task.status === 'failed' ||
+      task.status === 'blocked' ||
+      (task.status === 'cancelled' && task.reason === TASK_CANCELLED_BY_ANALYSIS)
     const wanted = taskIds?.length ? new Set(taskIds) : null
     const retryable = state.plan?.plan.tasks.filter(
-      (task) =>
-        (task.status === 'failed' || task.status === 'blocked') && (!wanted || wanted.has(task.id)),
+      (task) => recoverable(task) && (!wanted || wanted.has(task.id)),
     )
     if (!retryable || retryable.length === 0) throw new Error('没有可重试的任务')
 
     const ids = new Set(retryable.map((task) => task.id))
+    // 重新派发会给这些任务建新的子会话；旧的执行会话归档，别让它们占着「最近」列表。
+    this.archiveChildSessions(
+      retryable.map((task) => task.childSessionId),
+    )
     const tasks = patchTasks(state, (task) =>
       ids.has(task.id)
         ? {
@@ -634,12 +845,64 @@ export class AnalysisService {
    * 运行时是应用自己的子进程：主进程重启意味着所有子会话已经死了，任何
    * `running` 都是假状态。这里把它们标成阻塞并要求人工核对，**绝不自动重派**
    * ——重派一次写任务就可能把已经落地的改动再做一遍。
+   *
+   * 评估与汇总阶段同样会卡死：子会话不会回来了，停在原阶段会让界面永远显示
+   * 「正在评估/正在汇总」，与真的在跑无法区分。这两种阶段一律转 `failed`，
+   * 让用户可以重试；只有「专家都已回话、等用户操作」的稳定态不动。
    */
   reconcileAll(): void {
     for (const session of this.deps.store.listAllSessions()) {
       if (session.flow !== 'analysis') continue
       const state = this.deps.analysis.get(session.id)
-      if (!state || state.stage !== 'executing') continue
+      if (!state) continue
+
+      if (state.stage === 'planning') {
+        this.save({
+          ...state,
+          stage: 'failed',
+          error: '应用在汇总计划时退出，这次生成已经中断，可以重新生成计划。',
+        })
+        continue
+      }
+
+      if (state.stage === 'analyzing') {
+        // 阵容内还有专家没有提案，说明评估真被打断了；全部回话后停在 analyzing
+        // 是等待用户点「生成计划」的稳定态，重启不该把它也判失败。
+        const pending = state.expertIds.some(
+          (id) => !state.proposals.some((proposal) => proposal.expertId === id),
+        )
+        if (pending) {
+          this.save({
+            ...state,
+            stage: 'failed',
+            error: '应用在专家评估时退出，这次评估已经中断；可以重新追问补充，或重新生成计划。',
+          })
+        }
+        continue
+      }
+
+      if (state.stage === 'paused') {
+        // 暂停态本身要保留（用户随时可以继续）；但重启前正在跑的子会话已经死了，
+        // 不能还算 running，否则那一波永远不会再结算。
+        const interrupted = state.plan?.plan.tasks.some(
+          (task) => task.status === 'running' || task.status === 'queued',
+        )
+        if (!interrupted) continue
+        const tasks = patchTasks(state, (task) =>
+          task.status === 'running' || task.status === 'queued'
+            ? {
+                ...task,
+                status: 'blocked',
+                reason: '应用重启，这一波执行已中断；需确认产物后重试该任务',
+                updatedAt: this.now(),
+              }
+            : task,
+        )
+        this.save({ ...withTasks(state, tasks) })
+        continue
+      }
+
+      if (state.stage !== 'executing') continue
 
       const interrupted = state.plan?.plan.tasks.some(
         (task) => task.status === 'running' || task.status === 'queued',
@@ -683,7 +946,10 @@ export class AnalysisService {
   private requireStage(sessionId: string, allowed: AnalysisStage[]): AnalysisState {
     const state = this.getState(sessionId)
     if (!allowed.includes(state.stage)) {
-      throw new Error(`当前阶段（${state.stage}）不能执行这个操作`)
+      const hint = STAGE_ACTION_HINT[state.stage]
+      throw new Error(
+        `当前阶段（${state.stage}）不能执行这个操作${hint ? `，可以${hint}` : ''}`,
+      )
     }
     return state
   }
@@ -693,13 +959,15 @@ export class AnalysisService {
     const previous = this.chains.get(sessionId) ?? Promise.resolve()
     const next = previous.then(task, task)
     // 链上只保留「已完成」信号，不保留异常：一次失败不该堵死后续操作。
-    this.chains.set(
-      sessionId,
-      next.then(
-        () => undefined,
-        () => undefined,
-      ),
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
     )
+    this.chains.set(sessionId, settled)
+    // 链是空的就把它从 Map 里删掉：只增不删会让长跑的进程攒下每个会话的 Promise。
+    void settled.then(() => {
+      if (this.chains.get(sessionId) === settled) this.chains.delete(sessionId)
+    })
     return next
   }
 
@@ -721,8 +989,12 @@ export class AnalysisService {
    * 点进去看到的是过期判断。归档而非删除：过程是用户的证据，误删不可逆。
    */
   private archiveSupersededProposals(superseded: AnalysisProposal[]): void {
-    for (const proposal of superseded) {
-      const id = proposal.childSessionId
+    this.archiveChildSessions(superseded.map((proposal) => proposal.childSessionId))
+  }
+
+  /** 归档一批执行/评估子会话；失败不影响主流程（会话可能已被用户删了）。 */
+  private archiveChildSessions(ids: Array<string | undefined>): void {
+    for (const id of ids) {
       if (!id || id === '') continue
       try {
         this.deps.store.setSessionArchived(id, true)
@@ -730,6 +1002,48 @@ export class AnalysisService {
         // 子会话可能已被用户删除：归档是清理动作，失败不该影响本轮结果。
       }
     }
+  }
+
+  /**
+   * 把一位专家的新结果合入提案列表并推送。
+   *
+   * 同一专家重新评估时替换旧提案，不追加：界面上一个人只能有一份观点。
+   * 但新结果失败/超时时保留上一轮的完好结论：一次渠道抖动不该抹掉已经拿到的
+   * 判断，也不该把它归档。旧提案的 round 小于当前轮次，界面会标「沿用」。
+   */
+  private mergeProposal(
+    sessionId: string,
+    incoming: AnalysisProposal,
+    childSessionId?: string,
+  ): void {
+    const current = this.getState(sessionId)
+    // 被取消时不把结果写回去：用户已经合上这件事了。
+    if (current.stage === 'cancelled') return
+
+    const withChild = childSessionId ? { ...incoming, childSessionId } : incoming
+    const previous = current.proposals.find((proposal) => proposal.expertId === incoming.expertId)
+
+    if (withChild.status === 'ok') {
+      if (previous) this.archiveSupersededProposals([previous])
+      this.save({
+        ...current,
+        proposals: [
+          ...current.proposals.filter((proposal) => proposal.expertId !== incoming.expertId),
+          withChild,
+        ],
+      })
+      return
+    }
+
+    // 新结果不可用：旧结论仍可用就保留，否则记下这次失败（让用户知道并重试）。
+    if (previous && previous.status === 'ok') return
+    this.save({
+      ...current,
+      proposals: [
+        ...current.proposals.filter((proposal) => proposal.expertId !== incoming.expertId),
+        withChild,
+      ],
+    })
   }
 
   /** 派发一批专家评估，把结果合并进提案列表。 */
@@ -776,6 +1090,13 @@ export class AnalysisService {
           buildProposalTask(requirementText, expert, previousByExpert.get(expert.id)),
         ),
         policy: policies,
+        // 逐位落库：某位专家回话就写入并推送，界面可以陆续看到结论，
+        // 而不必等最慢的一位（可能慢到超时）才算完。
+        onSettled: (index, outcome) => {
+          const expert = experts[index]
+          if (!expert) return
+          this.mergeProposal(sessionId, toProposal(expert, outcome, round), outcome.childSessionId)
+        },
       })
     } catch (error) {
       this.activeRuns.delete(sessionId)
@@ -788,30 +1109,31 @@ export class AnalysisService {
     }
     this.activeRuns.delete(sessionId)
 
-    const collected = experts.map((expert, index) => {
-      const proposal = toProposal(expert, outcomes[index], round)
-      const childSessionId = outcomes[index]?.childSessionId
-      return childSessionId ? { ...proposal, childSessionId } : proposal
-    })
     const current = this.getState(sessionId)
     // 被取消时不把结果写回去：用户已经合上这件事了。
     if (current.stage === 'cancelled') return
 
-    // 同一专家重新评估时替换旧提案，不追加：界面上一个人只能有一份观点。
-    const replaced = new Set(collected.map((proposal) => proposal.expertId))
-    const superseded = current.proposals.filter((proposal) => replaced.has(proposal.expertId))
-    const proposals = [
-      ...current.proposals.filter((proposal) => !replaced.has(proposal.expertId)),
-      ...collected,
+    // 提案已由逐位回调合入；这里只根据最终结果定格阶段。
+    // 如果用户已经点了「生成计划」（stage 已置 planning），不要改回 analyzing：
+    // 那会让刚开的汇总失去输入状态，也让界面阶段倒退。
+    const anyOk = current.proposals.some((proposal) => proposal.status === 'ok')
+    if (current.stage === 'planning') return
+    const failed = current.proposals.filter((proposal) => proposal.status === 'failed').length
+    const timedOut = current.proposals.filter((proposal) => proposal.status === 'timeout').length
+    const reason = [
+      timedOut > 0 ? `${timedOut} 位超时` : '',
+      failed > 0 ? `${failed} 位未给出可解析结论` : '',
     ]
-    this.archiveSupersededProposals(superseded)
-    const anyOk = proposals.some((proposal) => proposal.status === 'ok')
-
+      .filter(Boolean)
+      .join('、')
     this.save({
       ...current,
-      proposals,
       stage: anyOk ? 'analyzing' : 'failed',
-      ...(anyOk ? {} : { error: '所有专家都没有给出可解析的提案' }),
+      ...(anyOk
+        ? {}
+        : {
+            error: `所有专家都没有可用结论${reason ? `（${reason}）` : ''}；可以点「重新评估这位专家」重试，或检查模型渠道。`,
+          }),
     })
 
     // 首次评估完成就自动列一次待确认问题：澄清是分析的必经一步，不该靠用户
@@ -836,6 +1158,9 @@ export class AnalysisService {
   /** 让协调者汇总出计划草案，并登记为一个新版本。 */
   private async writePlan(sessionId: string, note?: string): Promise<AnalysisState> {
     const state = this.getState(sessionId)
+    // 已取消就不再开跑：生成计划可能排在串行链上，等它轮到执行时用户已经合上了
+    // 这件事，再写回去等于把取消操作撤销掉。
+    if (state.stage === 'cancelled') return state
     const runId = this.beginRun(sessionId)
     this.save({ ...state, stage: 'planning', error: undefined })
 
@@ -1011,6 +1336,9 @@ export class AnalysisService {
         runId,
         items,
         policy: policies,
+        // 写任务要跑命令、还可能等一次方案审批；默认 10 分钟会把「在等审批」
+        // 误判成「执行超时」，所以执行波次单独给更长的期限。
+        timeoutMs: EXECUTION_WAVE_TIMEOUT_MS,
       })
     } catch (error) {
       dispatchError = error instanceof Error ? error.message : String(error)
@@ -1018,7 +1346,9 @@ export class AnalysisService {
     this.activeRuns.delete(sessionId)
 
     const current = this.getState(sessionId)
-    if (current.stage !== 'executing') return
+    // 波次进行中被暂停：结果仍要落回去，否则任务永远停在 running、资料也丢了。
+    // 只排除取消：用户已经合上这件事了。
+    if (current.stage !== 'executing' && current.stage !== 'paused') return
 
     const settledAt = this.now()
     const applied = patchTasks(current, (task) => {
@@ -1063,7 +1393,9 @@ export class AnalysisService {
     const anyFailed = tasks.some((task) => task.status === 'failed' || task.status === 'blocked')
     this.save({
       ...state,
-      stage: anyFailed ? 'failed' : 'completed',
+      // 子会话报完成不等于验收通过：全部任务终态且无失败时，停在 `verifying` 等用户
+      // 确认。这是执行与「已完成」之间唯一的人工关口，也是报告里「验证未执行」的答案。
+      stage: anyFailed ? 'failed' : 'verifying',
       report,
       ...(anyFailed ? { error: '有任务失败或阻塞，详见执行报告' } : {}),
     })

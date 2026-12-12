@@ -89,6 +89,7 @@ export function installAppMenu(options: AppMenuOptions): void {
       label: '文件',
       submenu: [
         { label: '新建会话', ...acceleratorOf('new-session'), click: command('new-session') },
+        { label: '新建需求分析', ...acceleratorOf('new-analysis'), click: command('new-analysis') },
         { type: 'separator' },
         {
           // ⌘W 只关“正在看的预览”；没预览可关时什么都不做（不再关窗口）。

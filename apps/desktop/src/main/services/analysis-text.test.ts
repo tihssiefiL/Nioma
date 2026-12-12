@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest'
+import { DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT } from '@nioma/protocol'
 import type { AnalysisState, ExpertProfile } from '@nioma/protocol'
 import {
   buildPlanTask,
   buildProposalTask,
+  buildQuestionsTask,
   extractJsonObject,
   parsePlan,
   parseProposal,
+  parseQuestions,
   planSummary,
   renderPlanMarkdown,
 } from './analysis-text'
@@ -158,6 +161,35 @@ describe('parsePlan', () => {
     expect(plan.tasks[1]?.dependencies).toEqual(['t1'])
   })
 
+  // 续期时新增任务接在一期编号之后，并且要能引用一期已完成的任务。
+  it('offsets new task ids and keeps references to earlier-phase tasks', () => {
+    const raw = JSON.stringify({
+      goal: '下一期',
+      tasks: [
+        { title: 'C', objective: 'C', dependencies: ['t1'] },
+        { title: 'D', objective: 'D', dependencies: ['t3'] },
+      ],
+    })
+
+    const plan = parsePlan(raw, 2, 1000, { idOffset: 2, externalIds: ['t1', 't2'] })
+    expect(plan.tasks.map((task) => task.id)).toEqual(['t3', 't4'])
+    // 一期 t1 保留；本次新增的第一项是 t3，第二项引用它。
+    expect(plan.tasks[0]?.dependencies).toEqual(['t1'])
+    expect(plan.tasks[1]?.dependencies).toEqual(['t3'])
+  })
+
+  // 成环的任务永远等不到：生成计划版本时就拒绝。
+  it('rejects a plan with a dependency cycle', () => {
+    const raw = JSON.stringify({
+      goal: 'x',
+      tasks: [
+        { title: 'A', dependencies: ['t2'] },
+        { title: 'B', dependencies: ['t1'] },
+      ],
+    })
+    expect(() => parsePlan(raw, 1, 1)).toThrow('成环')
+  })
+
   it('requires a goal', () => {
     expect(() => parsePlan(JSON.stringify({ tasks: [] }), 1, 1)).toThrow('计划缺少目标')
   })
@@ -181,6 +213,11 @@ describe('prompts', () => {
     expect(task.task).toContain('```json')
     expect(task.task).toContain('vue3')
     expect(task.title).toBe('评估：前端专家')
+  })
+
+  // 默认 4000 字会把提案 JSON 从中间截断，整份提案只能落进 failedProposal。
+  it('gives the proposal task the same large output budget as the coordinator', () => {
+    expect(buildProposalTask('需求', expert).outputLimit).toBe(DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT)
   })
 
   // 追问时专家是全新子会话，不给上一轮结论就会重新推理、甚至自相矛盾。
@@ -348,5 +385,54 @@ describe('renderPlanMarkdown', () => {
     const markdown = renderPlanMarkdown({ ...state, plan: undefined, stage: 'analyzing' })
     expect(markdown).toContain('还没有生成计划草案')
     expect(markdown).not.toContain('## 1. 目标与范围')
+  })
+})
+
+describe('parseQuestions', () => {
+  it('reads the questions array', () => {
+    expect(parseQuestions('```json\n{"questions":["a","b"]}\n```')).toEqual(['a', 'b'])
+  })
+
+  // 模型偶尔写成单数键：结构最简单的一步，不该因一层壳就整份作废。
+  it('accepts a singular question key', () => {
+    expect(parseQuestions('```json\n{"question":"要不要支持导出？"}\n```')).toEqual([
+      '要不要支持导出？',
+    ])
+  })
+
+  // 输出 markdown 清单时也不丢：只收带列表标记的行，避免把正文当问题。
+  it('falls back to markdown list items', () => {
+    expect(parseQuestions('我认为需要确认：\n- 导出格式是什么？\n2. 要不要权限校验？')).toEqual([
+      '导出格式是什么？',
+      '要不要权限校验？',
+    ])
+  })
+
+  it('still throws when there is nothing list-shaped', () => {
+    expect(() => parseQuestions('我建议先确认一下需求。')).toThrow('questions')
+  })
+})
+
+describe('buildQuestionsTask', () => {
+  // 专家声明的假设是提问的最好素材；不渲染给协调者，清单只能凭需求猜。
+  it('passes expert assumptions to the coordinator', () => {
+    const task = buildQuestionsTask('需求', [
+      {
+        expertId: 'e-1',
+        expertName: '前端专家',
+        understanding: '加面板',
+        fitness: 'suitable',
+        scope: ['组件'],
+        expectedOutput: '组件',
+        assumptions: ['接口先不动'],
+        risks: [],
+        dependencies: [],
+        verification: [],
+        raw: '',
+        round: 0,
+        status: 'ok',
+      },
+    ])
+    expect(task.task).toContain('假设：接口先不动')
   })
 })

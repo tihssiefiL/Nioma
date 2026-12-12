@@ -554,18 +554,33 @@ const api = {
     /** 手动编辑一个计划任务：生成新版本，原审批失效。 */
     editTask: (input: AnalysisTaskEditInput): Promise<AnalysisState> =>
       ipcRenderer.invoke(ANALYSIS_IPC.EDIT_TASK, input),
-    approve: (sessionId: string, version: number): Promise<AnalysisState> =>
-      ipcRenderer.invoke(ANALYSIS_IPC.APPROVE, sessionId, version),
+    approve: (sessionId: string, version: number, skippedTaskIds?: string[]): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.APPROVE, sessionId, version, skippedTaskIds ?? []),
+    /** 撤销确认：回到待审批，计划与任务不变。 */
+    revokeApproval: (sessionId: string): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.REVOKE_APPROVAL, sessionId),
     requestChanges: (sessionId: string, note: string): Promise<AnalysisState> =>
       ipcRenderer.invoke(ANALYSIS_IPC.REQUEST_CHANGES, sessionId, note),
     cancel: (sessionId: string): Promise<AnalysisState> =>
       ipcRenderer.invoke(ANALYSIS_IPC.CANCEL, sessionId),
+    /** 暂停：当前波次跑完后停下。 */
+    pause: (sessionId: string): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.PAUSE, sessionId),
+    /** 继续：从暂停处接着派发剩余任务。 */
+    resume: (sessionId: string): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.RESUME, sessionId),
+    /** 确认验收：verifying → completed。 */
+    acceptVerification: (sessionId: string): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.ACCEPT_VERIFICATION, sessionId),
     /** 开始实施：仅已确认的计划可用，派发执行子会话。 */
     startExecution: (sessionId: string): Promise<AnalysisState> =>
       ipcRenderer.invoke(ANALYSIS_IPC.START_EXECUTION, sessionId),
     /** 重试失败/阻塞任务；不传表示全部可重试项。 */
     retryTasks: (sessionId: string, taskIds?: string[]): Promise<AnalysisState> =>
       ipcRenderer.invoke(ANALYSIS_IPC.RETRY_TASKS, sessionId, taskIds),
+    /** 重派一位失败/超时的专家，不消耗讨论轮次。 */
+    retryProposal: (sessionId: string, expertId: string): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.RETRY_PROPOSAL, sessionId, expertId),
     /** 导出实施计划：走系统保存对话框，本地生成。 */
     exportMarkdown: (sessionId: string): Promise<SessionExportResult> =>
       ipcRenderer.invoke(ANALYSIS_IPC.EXPORT, sessionId),

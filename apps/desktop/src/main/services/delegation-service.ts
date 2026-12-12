@@ -161,6 +161,13 @@ export class DelegationService {
      * 数组长度必须与 `items` 一致——错位会把一个专家的权限发给另一个专家。
      */
     policy: ChildRunPolicy | ChildRunPolicy[]
+    /**
+     * 单个子会话落定时回调（下标与 `items` 对齐）。
+     *
+     * 需求分析靠它逐位落库：专家陆续回话时界面就能看到结论，而不是等最后
+     * 一位（可能慢到超时）才算完。回调抛错不能影响批次结果。
+     */
+    onSettled?: (index: number, outcome: DelegationOutcome) => void
   }): Promise<DelegationOutcome[]> {
     const parent = this.deps.store.getSession(input.sessionId)
     if (!parent) throw new Error(describeError('DELEGATION_UNAVAILABLE', '会话不存在'))
@@ -200,8 +207,8 @@ export class DelegationService {
     }
     const policyFor = (index: number): ChildRunPolicy => policies?.[index] ?? (input.policy as ChildRunPolicy)
 
-    const outcomes = tasks.map((task, index) =>
-      this.startChild({
+    const outcomes = tasks.map((task, index) => {
+      const pending = this.startChild({
         parent,
         projectRoot: project.root,
         projectId: project.id,
@@ -210,11 +217,20 @@ export class DelegationService {
         index,
         parentRunId: input.runId,
         policy: policyFor(index),
-      }),
-    )
+      })
+      if (!input.onSettled) return pending
+      return pending.then((outcome) => {
+        try {
+          input.onSettled?.(index, outcome)
+        } catch {
+          // 回调是通知性质的；它出错不能让整个批次失败。
+        }
+        return outcome
+      })
+    })
 
     const deadline = input.timeoutMs ?? DELEGATION_TIMEOUT_MS
-    return this.awaitAll(outcomes, deadline)
+    return this.awaitAll(outcomes, deadline, input.runId)
   }
 
   /** Called for every `run.finished`; ignores runs that are not children. */
@@ -249,7 +265,13 @@ export class DelegationService {
     if (!ids) return
     for (const childId of ids) {
       const child = this.children.get(childId)
-      if (!child || child.status !== 'running' || !child.runId) continue
+      if (!child) continue
+      if (child.status === 'starting') {
+        // 还没拿到 runId 也要先标记：startRun 返回后 launch 会看到已停而收手。
+        this.settle(child, 'stopped', { diagnostic: '批次被取消' })
+        continue
+      }
+      if (child.status !== 'running' || !child.runId) continue
       try {
         await this.deps.runtime.cancelRun(child.runId)
       } catch {
@@ -392,6 +414,13 @@ export class DelegationService {
         ...(toolPolicy ? { toolPolicy } : {}),
       })
       child.runId = runId
+      // 等待期间批次可能已超时或已被取消：不要再把状态改回 running，
+      // 否则父流程已拿到 timeout，这个子会话却在后台真实跑完（写任务会在
+      // 无人等待的情况下改项目）。
+      if (child.status !== 'starting') {
+        void this.deps.runtime.cancelRun(runId).catch(() => undefined)
+        return
+      }
       child.status = 'running'
       this.byRunId.set(runId, child.childSessionId)
       // Same bookkeeping as a user-sent turn, so opening the child later shows
@@ -481,6 +510,7 @@ export class DelegationService {
   private async awaitAll(
     pending: Promise<DelegationOutcome>[],
     timeoutMs: number,
+    parentRunId: string,
   ): Promise<DelegationOutcome[]> {
     let timer: ReturnType<typeof setTimeout> | null = null
     const timeout = new Promise<'timeout'>((resolve) => {
@@ -493,7 +523,13 @@ export class DelegationService {
 
       // Deadline hit: stop whatever is still running and report honestly
       // instead of pretending the whole batch finished.
-      for (const child of this.children.values()) {
+      //
+      // 只处理本批次的子会话：children 是全局 Map，不分批就会把一个慢批次
+      // 的超时传掤给其他会话正在跑的写任务。
+      const ids = this.byParentRun.get(parentRunId)
+      for (const childId of ids ?? []) {
+        const child = this.children.get(childId)
+        if (!child) continue
         if (child.status !== 'running' && child.status !== 'starting') continue
         if (child.runId) void this.deps.runtime.cancelRun(child.runId).catch(() => undefined)
         this.settle(child, 'timeout', {
