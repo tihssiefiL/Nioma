@@ -678,11 +678,17 @@ try {
   }
 
   await archiveSourceRow.locator('.session-archive').click()
-  await page.waitForFunction(() => Boolean(document.querySelector('.archive-toggle')), undefined, {
-    timeout: 10_000,
-  })
-  // 归档的是当前会话：归档组自动展开，行保持选中，用户看得见它搬去了哪里。
-  const archivedRow = chatSection.locator('.archive-group .project-item').first()
+  // 归档后行离开最近列表，面板底部出现吸底的归档入口。
+  await chatSection.locator('.archive-entry').waitFor({ timeout: 10_000 })
+  if ((await recentRows().count()) !== chatRowsBefore - 1) {
+    throw new Error('archived row did not leave the recent list')
+  }
+
+  // 归档列表是独立视图：点底部入口进去，行保持选中，用户看得见它搬去了哪里。
+  await chatSection.locator('.archive-entry').click()
+  await chatSection.locator('.archive-view-head').waitFor({ timeout: 10_000 })
+  const archivedRows = () => chatSection.locator('.session-groups > ul.project-list > .project-item')
+  const archivedRow = archivedRows().first()
   if (!(await archivedRow.evaluate((el) => el.classList.contains('active')))) {
     throw new Error('archived active session lost its highlight')
   }
@@ -701,10 +707,12 @@ try {
 
   // 取消归档：回到最近列表，并且写成显式 false，避免 30 天规则下一秒又弹回去。
   await archivedRow.hover()
+  await page.waitForTimeout(300) // 行尾按钮同样是悬停才现行
   await archivedRow.locator('.session-archive').click()
-  await page.waitForFunction(() => !document.querySelector('.archive-toggle'), undefined, {
-    timeout: 10_000,
-  })
+  // 归档视图里已经没有它了，点「返回」回到最近列表。
+  await archivedRows().first().waitFor({ state: 'detached', timeout: 10_000 })
+  await chatSection.locator('.archive-view-back').click()
+  await chatSection.locator('.archive-view-head').waitFor({ state: 'detached', timeout: 10_000 })
   const restoredRows = await recentRows().count()
   if (restoredRows !== chatRowsBefore) {
     throw new Error(`unarchive did not return the row: ${restoredRows} != ${chatRowsBefore}`)

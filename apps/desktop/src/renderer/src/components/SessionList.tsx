@@ -14,7 +14,7 @@ import {
 } from '../atoms/session-atoms'
 import { subscribeAgentEvents } from '../lib/agent-events'
 import { newDraftKey } from '../lib/composer-drafts'
-import { formatRelativeTime, isArchivedSession } from '../lib/relative-time'
+import { formatRelativeTime } from '../lib/relative-time'
 import { countChildrenByParent, groupSessions, visibleSessionRows } from '../lib/session-order'
 import { SESSION_STATUS_LABELS } from '../lib/session-status'
 import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-status-atoms'
@@ -30,6 +30,8 @@ import {
   UnarchiveIcon,
 } from '../ui/icons'
 import { AnalysisStartModal } from './AnalysisStartModal'
+import { ArchiveNotice, type ArchiveNoticeData } from './ArchiveNotice'
+import { useDismissLayer } from '../ui/hooks'
 
 /** 单个分析会话的任务进度与最新时间；由 SessionList 顶层统一拉取。 */
 interface AnalysisSessionMeta {
@@ -113,8 +115,18 @@ export function SessionList(): React.JSX.Element {
   const dropComposerDraft = useSetAtom(dropComposerDraftAtom)
   const activeProjectId = useAtomValue(activeProjectIdAtom)
   const projects = useAtomValue(projectsAtom)
-  const [archiveOpen, setArchiveOpen] = useState(false)
+  /** 是否在“归档视图”：归档列表铺满整个会话区，带返回入口。 */
+  const [archiveView, setArchiveView] = useState(false)
   const [analysisOpen, setAnalysisOpen] = useState(false)
+  /**
+   * 刚刚发生的归档操作，在列表顶部留一条说明。
+   *
+   * 归档会把行从最近组挪进归档组、并收起它的子会话，行会“消失”一下；不告知去向
+   * 的话，用户很容易以为会话被删了。带撤销把这一步变成可逆的顺手操作。
+   *
+   * `at` 只用于 `key`：重复归档时让元素重挂一次，入场动画与倒计时从头开始。
+   */
+  const [archiveNotice, setArchiveNotice] = useState<ArchiveNoticeData | null>(null)
   // 子会话默认收起，这里记的是用户主动展开过的父会话（持久化到 localStorage）。
   const [expandedParents, setExpandedParents] = useAtom(expandedSessionParentsAtom)
   const expandedParentSet = new Set(expandedParents)
@@ -149,7 +161,6 @@ export function SessionList(): React.JSX.Element {
     { mode, projectId: activeProjectId },
     now,
   )
-  const activeIsArchived = activeId !== null && archivedList.some((item) => item.id === activeId)
 
   async function refresh(): Promise<void> {
     try {
@@ -184,23 +195,47 @@ export function SessionList(): React.JSX.Element {
     await createSession()
   }
 
-  // 归档组默认折叠；当前会话一旦落进归档（手动归档、或打开了一个旧对话），
-  // 就把它展开，否则高亮的那一行会藏在折起来的组里。
+  // 归档列表现在是一个独立视图（铺满会话区），不再在最近列表尾巴上展开——
+  // 那样一展开就得往下翻很久。这效果只负责“当前会话换了”时切到正确的视图：
+  // 打开一条归档会话就切进去，否则高亮的那一行在最近列表里根本不存在；
+  // 反之，归档当前会话本身不会把用户从最近列表拽走（activeId 没变）。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (activeIsArchived) setArchiveOpen(true)
-  }, [activeIsArchived])
+    setArchiveView(activeId !== null && archivedList.some((item) => item.id === activeId))
+  }, [activeId, mode, activeProjectId])
+
+  // 切项目 / 切模式后提示里的「下方『归档』」不再成立，直接收回。
+  // （自己退场由 ArchiveNotice 负责，它手里有准确的剩余时长。）
+  useEffect(() => {
+    setArchiveNotice(null)
+  }, [mode, activeProjectId])
+
+  // 归档视图可以用 Esc 返回。走共用的层级栈：弹窗 / 菜单开着时它们在上面，
+  // Esc 先关它们；只有在归档视图本身是最上层时才会退回去。
+  useDismissLayer(archiveView, () => setArchiveView(false))
 
   /** 归档 / 取消归档：可逆、无二次确认，只把行在列表与归档组之间搬家。 */
-  async function toggleArchive(session: SessionInfo, archived: boolean): Promise<void> {
+  async function toggleArchive(
+    session: Pick<SessionInfo, 'id' | 'title'>,
+    archived: boolean,
+  ): Promise<void> {
     try {
       await window.nioma.session.setArchived(session.id, archived)
       const list = await window.nioma.session.list()
       setSessions(list)
-      // 归档就是把行收起来，不是关掉对话：当前会话保持选中，归档组同时展开。
-      if (archived) setArchiveOpen(true)
+      // 归档和取消归档都收起这个父会话的子会话：子会话会跟着父会话换组（归档时进
+      // 归档组、取消时回最近组），展开状态一路带着走，列表就被拽成一长串，
+      // “收起来 / 放回来”这个动作本身也就看不出来了。
+      setExpandedParents((current) => current.filter((id) => id !== session.id))
+      setArchiveNotice({ id: session.id, title: session.title, archived, at: Date.now() })
     } catch (cause) {
       console.error(cause)
     }
+  }
+
+  /** 提示里的「撤销」：把刚归档的会话放回最近列表。 */
+  async function undoArchive(target: ArchiveNoticeData): Promise<void> {
+    await toggleArchive({ id: target.id, title: target.title }, false)
   }
 
   /**
@@ -283,10 +318,14 @@ export function SessionList(): React.JSX.Element {
     return visibleSessionRows(list, expandedParentSet, activeId)
   }
 
-  /** 一行里除 `<li>` 外的内容。 */
-  function renderRowContent(session: SessionInfo): React.JSX.Element {
+  /** 一行里除 `<li>` 外的内容。
+   *
+   * `inArchive` 由外层列表传入，而不是再按自己的标记算一遍：子会话没有明确标记
+   * 时会跟着父会话进归档组，这时行内按钮必须与它所在的组一致，否则会显示成
+   * 「归档」（实际已经在归档组里）。 */
+  function renderRowContent(session: SessionInfo, inArchive: boolean): React.JSX.Element {
     const status = indicators.get(session.id)
-    const archived = isArchivedSession(session, now)
+    const archived = inArchive
     const isStarred = session.starred === true
     // 来源会话可能已被移除（只删索引），那就只剩标题后缀这一条线索。
     const parent = session.parentSessionId
@@ -449,9 +488,43 @@ export function SessionList(): React.JSX.Element {
       </header>
       <AnalysisStartModal open={analysisOpen} onClose={() => setAnalysisOpen(false)} />
 
+      <ArchiveNotice
+        notice={archiveNotice}
+        onDismiss={() => setArchiveNotice(null)}
+        onUndo={(target) => void undoArchive(target)}
+      />
+
       {hint ? <p className="muted projects-empty">{hint}</p> : null}
 
-      {visible.length === 0 ? (
+      {archiveView ? (
+        <>
+          {/* 归档视图：头部一行返回 + 计数，下面铺满整个会话区。 */}
+          <div className="archive-view-head">
+            <button
+              type="button"
+              className="ghost archive-view-back"
+              title="返回最近列表 (Esc)"
+              onClick={() => setArchiveView(false)}
+            >
+              ← 返回
+            </button>
+            <span className="muted archive-view-count">归档 · {archivedList.length}</span>
+          </div>
+          <div className="session-groups">
+            {archivedList.length === 0 ? (
+              <p className="muted projects-empty">归档里还没有会话。</p>
+            ) : (
+              <ul className="project-list">
+                {visibleRows(archivedList).map((session) => (
+                  <li key={session.id} className={rowClassName(session)}>
+                    {renderRowContent(session, true)}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </>
+      ) : visible.length === 0 ? (
         <p className="muted projects-empty">{emptyText}</p>
       ) : (
         <div className="session-groups">
@@ -465,38 +538,21 @@ export function SessionList(): React.JSX.Element {
             <ul className="project-list">
               {visibleRows(recent).map((session) => (
                 <li key={session.id} className={rowClassName(session)}>
-                  {renderRowContent(session)}
+                  {renderRowContent(session, false)}
                 </li>
               ))}
             </ul>
           )}
-
-          {archivedList.length > 0 ? (
-            <div className="archive-group">
-              <button
-                type="button"
-                className="archive-toggle"
-                aria-expanded={archiveOpen}
-                onClick={() => setArchiveOpen((open) => !open)}
-              >
-                <span className="archive-caret" aria-hidden="true">
-                  {archiveOpen ? '▾' : '▸'}
-                </span>
-                归档 · {archivedList.length}
-              </button>
-              {archiveOpen ? (
-                <ul className="project-list">
-                  {visibleRows(archivedList).map((session) => (
-                    <li key={session.id} className={rowClassName(session)}>
-                      {renderRowContent(session)}
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-            </div>
-          ) : null}
         </div>
       )}
+
+      {/* 归档入口吸底：最近列表再长也不用往下翻去找它。有归档才显示。 */}
+      {!archiveView && archivedList.length > 0 ? (
+        <button type="button" className="archive-entry" onClick={() => setArchiveView(true)}>
+          <ChevronRightIcon />
+          <span>归档 · {archivedList.length}</span>
+        </button>
+      ) : null}
     </section>
   )
 }

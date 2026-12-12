@@ -2073,6 +2073,106 @@ button.ghost:hover {
   font-size: 12px;
 }
 
+/* 归档操作提示：贴着列表顶部的一条说明 + 撤销。
+   归档会把行从最近组挪进归档组（并收起子会话），行会“消失”一下；这条提示
+   把去向说清楚，也给一条后悔的路。
+
+   配色走 accent 强调：底色用 --bg-accent-soft、边框与倒计时条用 --accent，
+   正文提到 --text。归档是用户主动发起的动作，提示应该被看见，而不是像
+   “最近列表是空的”那种背景说明一样淡到可以忽略。 */
+.archive-notice {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 6px 6px;
+  /* 底部多留 3px 给倒计时条，免得它压在文字上。 */
+  padding: 6px 8px 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: 8px;
+  background: var(--bg-accent-soft);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  animation: archive-notice-in 180ms ease-out;
+}
+
+.archive-notice-text {
+  /* 标题可能很长：一行内省略，不把侧栏撑宽。 */
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* `.archive-notice` 参与选择器是为了盖过 `button.ghost`（0,1,1）的透明底。 */
+.archive-notice .archive-notice-action {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.archive-notice .archive-notice-action:hover {
+  background: var(--accent-hover);
+  color: #fff;
+}
+
+/* 倒计时条：宽度从满到零，提示退场的节奏看得见。
+   用 scaleX 而不是 width，缩放只走合成层，不会每一帧触发布局。 */
+.archive-notice-countdown {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: var(--accent);
+  transform: scaleX(1);
+  transform-origin: left center;
+  animation-name: archive-notice-countdown;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+  pointer-events: none;
+}
+
+@keyframes archive-notice-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes archive-notice-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+/* 无动画环境下去掉入场动画，并藏起倒计时条：一条不会动的进度条只会骗人。 */
+@media (prefers-reduced-motion: reduce) {
+  .archive-notice {
+    animation: none;
+  }
+
+  .archive-notice-countdown {
+    display: none;
+  }
+}
+
 .project-list {
   display: flex;
   flex-direction: column;
@@ -2226,6 +2326,23 @@ button.ghost:hover {
   flex: 1;
   min-height: 0;
   overflow: auto;
+}
+
+/* 侧栏列表区只保留这一层滚动，里面的 `.project-list` 不再各自成为滚动容器。
+ *
+ * `overflow: auto` 会让列表作为 flex 子项的自动最小高度变成 0：一旦同级出现
+ * 更高的兄弟（之前的展开式归档组），flex 收缩只能压缩「可以压到 0」的子项，
+ * 于是最近列表被挤成 0 高度、连同滚动条一起消失。改成内容撞高（不在内部滚动）
+ * 后，内容超出就交给外层滚动，列表本身永远不会被压扁。
+ */
+.session-groups > .project-list,
+.list-groups > .project-list {
+  flex-shrink: 0;
+}
+
+.session-groups .project-list,
+.list-groups .project-list {
+  overflow: visible;
 }
 
 .session-name {
@@ -2413,20 +2530,23 @@ button.ghost:hover {
   background: var(--state-failed);
 }
 
-/* 归档组：会话按 30 天规则自动进来，项目靠手动归档进来，组样式共用。 */
-.archive-group {
-  display: flex;
-  flex-direction: column;
-  margin-top: 6px;
-}
-
-.archive-toggle {
+/* 会话面板与项目面板共用的“归档入口（吸底） + 归档视图”样式。
+ *
+ * 归档列表不再在最近列表尾巴上展开：那样最近列表一长，入口就被推到很下面，
+ * 每次都得翻半天才能找到。现在它固定贴在面板底部，点击后归档列表铺满整个面板，
+ * 头部带返回。
+ */
+.archive-entry {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 6px 9px;
+  flex: 0 0 auto;
+  width: 100%;
+  margin-top: 6px;
+  padding: 8px 9px;
   border: 0;
-  border-radius: 7px;
+  border-top: 1px solid var(--border-soft);
+  border-radius: 0 0 7px 7px;
   background: transparent;
   color: var(--text-badge);
   font-size: 11px;
@@ -2434,14 +2554,37 @@ button.ghost:hover {
   text-align: left;
 }
 
-.archive-toggle:hover {
+.archive-entry:hover {
   background: var(--bg-hover);
   color: var(--text-nav);
 }
 
-.archive-caret {
-  font-size: 10px;
-  line-height: 1;
+/* 归档视图的头部：返回按钮在左，计数在右。 */
+.archive-view-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 2px 4px 6px;
+}
+
+.archive-view-back {
+  /* 参与 .archive-view-head 的排版，不与其它 ghost 按钮的默认内边距打架。 */
+  margin-left: -4px;
+  padding: 2px 6px;
+  color: var(--text-nav);
+  font-size: 12px;
+}
+
+.archive-view-back:hover {
+  color: var(--text);
+}
+
+.archive-view-count {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
 }
 
 /* 归档组头的状态点：折叠时组内项目的最高优先级状态在这里露头，颜色复用

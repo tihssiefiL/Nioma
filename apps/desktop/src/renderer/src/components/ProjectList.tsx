@@ -5,10 +5,12 @@ import { sessionsAtom } from '../atoms/session-atoms'
 import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import type { ProjectInfo } from '@nioma/protocol'
 import { Tooltip, Menu, confirm, notify } from '../ui'
-import { ArchiveIcon, FolderIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
+import { useDismissLayer } from '../ui/hooks'
+import { ArchiveIcon, ChevronRightIcon, FolderIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel } from '../lib/file-manager'
 import { ProjectCreateDialog } from './ProjectCreateDialog'
+import { ArchiveNotice, type ArchiveNoticeData } from './ArchiveNotice'
 import { pickActiveProject, splitProjects } from '../lib/project-groups'
 import { deriveProjectIndicators, mergeProjectIndicators } from '../lib/project-status'
 import { SESSION_STATUS_HINTS, SESSION_STATUS_LABELS } from '../lib/session-status'
@@ -19,7 +21,9 @@ export function ProjectList(): React.JSX.Element {
   const setActiveId = useSetAtom(activeProjectIdAtom)
   const refreshProjects = useSetAtom(refreshProjectsAtom)
   const importProject = useSetAtom(addProjectAtom)
-  const [archiveOpen, setArchiveOpen] = useState(false)
+  const [archiveView, setArchiveView] = useState(false)
+  /** 刚发生的归档操作，在列表顶部留一条说明（与会话面板同一套）。 */
+  const [archiveNotice, setArchiveNotice] = useState<ArchiveNoticeData | null>(null)
   /** 「创建空白项目」对话框：与「从已有文件夹创建」并列的另一个新建入口。 */
   const [createOpen, setCreateOpen] = useState(false)
   // 会话指示器本来就是全局派生的（后台会话的缓存持续更新），这里只是把同一份
@@ -34,10 +38,8 @@ export function ProjectList(): React.JSX.Element {
   }, [refreshProjects])
 
   const { recent, archived: archivedList } = splitProjects(projects)
-  const activeIsArchived =
-    activeId !== null && archivedList.some((project) => project.id === activeId)
-  // 归档组折叠时，组内项目的最高优先级状态要在组头留一个点：归档只是收起行，
-  // 不能把「执行中 / 待回复」一起藏进折叠里。展开后各行自带状态，点就撤掉。
+  // 归档入口在底部常驻，所以组内项目的最高优先级状态就标在那个入口上：归档只是
+  // 收起来，不能把「执行中 / 待回复」一起藏进看不见的视图里。
   const archivedIndicator = mergeProjectIndicators(
     archivedList.flatMap((project) => {
       const indicator = projectIndicators.get(project.id)
@@ -54,11 +56,17 @@ export function ProjectList(): React.JSX.Element {
     setActiveId(pickActiveProject(projects)?.id ?? null)
   }, [activeId, projects, setActiveId])
 
-  // 归档组默认折叠；当前项目一旦落进归档，就把它展开，否则高亮的那一行会藏
-  // 在折起来的组里。
+  // 归档列表是一个独立视图（铺满整个项目区），不再在最近列表尾巴上展开。
+  // 只在“当前项目换了”时同步：打开一个归档项目就切进去，否则高亮的那一行在
+  // 最近列表里根本不存在；反之，归档当前项目本身不会把人从最近列表拽走。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (activeIsArchived) setArchiveOpen(true)
-  }, [activeIsArchived])
+    setArchiveView(activeId !== null && archivedList.some((project) => project.id === activeId))
+  }, [activeId])
+
+  // 归档视图可以用 Esc 返回。走共用的层级栈：弹窗 / 菜单开着时它们在上面，
+  // Esc 先关它们；只有在归档视图本身是最上层时才会退回去。
+  useDismissLayer(archiveView, () => setArchiveView(false))
 
   async function addFromFolder(): Promise<void> {
     try {
@@ -85,16 +93,24 @@ export function ProjectList(): React.JSX.Element {
     }
   }
 
-  /** 归档 / 取消归档：可逆、无二次确认，只把行在最近列表与归档组之间搬家。
+  /** 归档 / 取消归档：可逆、无二次确认，只把行在最近列表与归档视图之间搬家。
    *  目录授权、目录监听和会话历史都不受影响。 */
   async function toggleArchive(project: ProjectInfo, archived: boolean): Promise<void> {
     try {
       await window.nioma.projects.setArchived(project.id, archived)
       await refreshProjects()
-      if (archived) setArchiveOpen(true)
+      // 归档只是把行收起来，不是关掉项目：留在原视图，靠顶部提示告知去向。
+      setArchiveNotice({ id: project.id, title: project.name, archived, at: Date.now() })
     } catch (cause) {
       console.error(cause)
     }
+  }
+
+  /** 提示里的「撤销」：把刚归档的项目放回最近列表。 */
+  async function undoArchive(target: ArchiveNoticeData): Promise<void> {
+    const project = projects.find((item) => item.id === target.id)
+    if (!project) return
+    await toggleArchive(project, false)
   }
 
   async function remove(project: ProjectInfo): Promise<void> {
@@ -205,7 +221,35 @@ export function ProjectList(): React.JSX.Element {
         />
       </header>
 
-      {projects.length === 0 ? (
+      <ArchiveNotice
+        notice={archiveNotice}
+        onDismiss={() => setArchiveNotice(null)}
+        onUndo={(target) => void undoArchive(target)}
+      />
+
+      {archiveView ? (
+        <>
+          {/* 归档视图：头部一行返回 + 计数，下面铺满整个项目区。 */}
+          <div className="archive-view-head">
+            <button
+              type="button"
+              className="ghost archive-view-back"
+              title="返回最近列表 (Esc)"
+              onClick={() => setArchiveView(false)}
+            >
+              ← 返回
+            </button>
+            <span className="muted archive-view-count">归档 · {archivedList.length}</span>
+          </div>
+          <div className="list-groups">
+            {archivedList.length === 0 ? (
+              <p className="muted projects-empty">归档里还没有项目。</p>
+            ) : (
+              <ul className="project-list">{archivedList.map(renderRow)}</ul>
+            )}
+          </div>
+        </>
+      ) : projects.length === 0 ? (
         <p className="muted projects-empty">
           还没有项目，点 ＋ 创建空白项目或从已有文件夹创建。
         </p>
@@ -218,35 +262,26 @@ export function ProjectList(): React.JSX.Element {
           ) : (
             <ul className="project-list">{recent.map(renderRow)}</ul>
           )}
-
-          {archivedList.length > 0 ? (
-            <div className="archive-group">
-              <button
-                type="button"
-                className="archive-toggle"
-                aria-expanded={archiveOpen}
-                onClick={() => setArchiveOpen((open) => !open)}
-              >
-                <span className="archive-caret" aria-hidden="true">
-                  {archiveOpen ? '▾' : '▸'}
-                </span>
-                归档 · {archivedList.length}
-                {!archiveOpen && archivedIndicator && statusStyle !== 'off' ? (
-                  <span
-                    className={`legend-dot is-${archivedIndicator.status} archive-status-dot`}
-                    title={`归档组内有会话${SESSION_STATUS_LABELS[archivedIndicator.status]}${
-                      archivedIndicator.status === 'blocked' && archivedIndicator.blockedCount > 1
-                        ? ` ·${archivedIndicator.blockedCount}`
-                        : ''
-                    }`}
-                  />
-                ) : null}
-              </button>
-              {archiveOpen ? <ul className="project-list">{archivedList.map(renderRow)}</ul> : null}
-            </div>
-          ) : null}
         </div>
       )}
+
+      {/* 归档入口吸底：项目再多也不用往下翻去找它。有归档才显示。 */}
+      {!archiveView && archivedList.length > 0 ? (
+        <button type="button" className="archive-entry" onClick={() => setArchiveView(true)}>
+          <ChevronRightIcon />
+          <span>归档 · {archivedList.length}</span>
+          {archivedIndicator && statusStyle !== 'off' ? (
+            <span
+              className={`legend-dot is-${archivedIndicator.status} archive-status-dot`}
+              title={`归档组内有会话${SESSION_STATUS_LABELS[archivedIndicator.status]}${
+                archivedIndicator.status === 'blocked' && archivedIndicator.blockedCount > 1
+                  ? ` ·${archivedIndicator.blockedCount}`
+                  : ''
+              }`}
+            />
+          ) : null}
+        </button>
+      ) : null}
 
       <ProjectCreateDialog
         open={createOpen}

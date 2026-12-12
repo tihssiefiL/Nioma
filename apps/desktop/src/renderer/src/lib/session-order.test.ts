@@ -116,6 +116,95 @@ describe('groupSessions', () => {
     expect(groups.recent.map((item) => item.id)).toEqual(['kept'])
     expect(groups.archived).toHaveLength(0)
   })
+
+  describe('子会话跟随父会话归档', () => {
+    const child = (patch: Partial<SessionInfo> & { id: string }) =>
+      session({ origin: 'child', parentSessionId: 'p', ...patch })
+
+    it('父会话手动归档时，没有自己标记的子会话一起进归档组', () => {
+      const groups = groupSessions(
+        [
+          session({ id: 'p', archived: true, updatedAt: NOW }),
+          // 子会话更新时间更晚，按时间为判会留在最近组；跟随父会话才正确。
+          child({ id: 'c', updatedAt: NOW }),
+        ],
+        { mode: 'agent', projectId: 'p1' },
+        NOW,
+      )
+
+      expect(groups.recent).toHaveLength(0)
+      expect(groups.archived.map((item) => item.id)).toEqual(['p', 'c'])
+    })
+
+    it('取消归档父会话后子会话跟着回到最近组', () => {
+      const groups = groupSessions(
+        [
+          session({ id: 'p', archived: false, updatedAt: NOW - 40 * DAY }),
+          child({ id: 'c', updatedAt: NOW - 40 * DAY }),
+        ],
+        { mode: 'agent', projectId: 'p1' },
+        NOW,
+      )
+
+      // 子会话自己已超过 30 天，但父会话被明确取消归档，于是一起回来。
+      expect(groups.recent.map((item) => item.id)).toEqual(['p', 'c'])
+      expect(groups.archived).toHaveLength(0)
+    })
+
+    it('明确归档过的子会话不被父会话的取消归档带走', () => {
+      const groups = groupSessions(
+        [session({ id: 'p', archived: false }), child({ id: 'c', archived: true })],
+        { mode: 'agent', projectId: 'p1' },
+        NOW,
+      )
+
+      expect(groups.recent.map((item) => item.id)).toEqual(['p'])
+      expect(groups.archived.map((item) => item.id)).toEqual(['c'])
+    })
+
+    it('父会话按 30 天规则自动归档时子会话也跟随', () => {
+      const groups = groupSessions(
+        [
+          session({ id: 'p', updatedAt: NOW - 40 * DAY }),
+          // 子会话刚跑完、时间很新，但父会话已归入归档组，它不该单独漂在最近列表。
+          child({ id: 'c', updatedAt: NOW }),
+        ],
+        { mode: 'agent', projectId: 'p1' },
+        NOW,
+      )
+
+      expect(groups.recent).toHaveLength(0)
+      expect(groups.archived.map((item) => item.id)).toEqual(['p', 'c'])
+    })
+
+    it('分叉是平级会话，不跟随父会话的归档', () => {
+      const groups = groupSessions(
+        [
+          session({ id: 'p', archived: true }),
+          session({ id: 'f', origin: 'fork', parentSessionId: 'p', updatedAt: NOW }),
+        ],
+        { mode: 'agent', projectId: 'p1' },
+        NOW,
+      )
+
+      expect(groups.recent.map((item) => item.id)).toEqual(['f'])
+      expect(groups.archived.map((item) => item.id)).toEqual(['p'])
+    })
+
+    it('父会话不在当前可见范围时子会话按自己的时间判断', () => {
+      const groups = groupSessions(
+        [
+          // 父会话属于另一个项目：不在本次列表里，无从跟随。
+          session({ id: 'p', projectId: 'p2', archived: true }),
+          child({ id: 'c', updatedAt: NOW }),
+        ],
+        { mode: 'agent', projectId: 'p1' },
+        NOW,
+      )
+
+      expect(groups.recent.map((item) => item.id)).toEqual(['c'])
+    })
+  })
 })
 
 describe('compareByUpdatedAt', () => {

@@ -79,3 +79,89 @@ describe('ProjectList', () => {
     )
   })
 })
+
+describe('ProjectList · 归档视图', () => {
+  const archivedProject: ProjectInfo = {
+    ...project,
+    id: 'p2',
+    name: 'Old',
+    archived: true,
+  }
+
+  function installArchiveBridge() {
+    Object.defineProperty(window, 'nioma', {
+      configurable: true,
+      writable: true,
+      value: {
+        platform: 'win32',
+        projects: {
+          list: vi.fn(async () => [project, archivedProject]),
+        },
+      },
+    })
+  }
+
+  beforeEach(() => {
+    const store = getDefaultStore()
+    store.set(projectsAtom, [project, archivedProject])
+    store.set(activeProjectIdAtom, 'p1')
+    store.set(sessionsAtom, [])
+    store.set(notificationsAtom, [])
+    installArchiveBridge()
+  })
+
+  it('底部入口进入归档视图，Esc 返回最近列表', async () => {
+    render(<ProjectList />)
+
+    // 归档项目默认不可见：它收在独立视图里。
+    expect(screen.queryByText('Old')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: /归档 · 1/ }))
+    expect(screen.getByText('Old')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /返回/ })).toBeTruthy()
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+
+    await waitFor(() => expect(screen.queryByText('Old')).toBeNull())
+    expect(screen.getByText('Demo')).toBeTruthy()
+  })
+})
+
+describe('ProjectList · 归档动作', () => {
+  it('归档最近项目：行离开列表，顶部出现可撤销的提示', async () => {
+    let listed: ProjectInfo[] = [project]
+    const setArchived = vi.fn(async (id: string, archived: boolean) => {
+      listed = listed.map((item) => (item.id === id ? { ...item, archived } : item))
+    })
+    Object.defineProperty(window, 'nioma', {
+      configurable: true,
+      writable: true,
+      value: {
+        platform: 'win32',
+        projects: {
+          list: vi.fn(async () => listed),
+          setArchived,
+        },
+      },
+    })
+
+    const store = getDefaultStore()
+    store.set(projectsAtom, [project])
+    store.set(activeProjectIdAtom, 'p1')
+    store.set(sessionsAtom, [])
+    store.set(notificationsAtom, [])
+
+    render(<ProjectList />)
+
+    const row = screen.getByText('Demo').closest('.project-item')
+    if (!row) throw new Error('project row not found')
+    fireEvent.click(row.querySelector('.project-archive') as HTMLElement)
+
+    await waitFor(() => expect(setArchived).toHaveBeenCalledWith('p1', true))
+    // 行离开最近列表，底部入口出现，顶部提示告知去向并提供撤销。
+    await waitFor(() => expect(screen.queryByText('Demo')).toBeNull())
+    expect(screen.getByRole('button', { name: /归档 · 1/ })).toBeTruthy()
+    expect(screen.getByRole('status').textContent).toContain('已归档「Demo」')
+    expect(screen.getByRole('button', { name: '撤销' })).toBeTruthy()
+  })
+})

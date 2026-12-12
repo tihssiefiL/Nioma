@@ -45,8 +45,9 @@ export function groupSessions(
   const recent: SessionInfo[] = []
   const archived: SessionInfo[] = []
 
+  const byId = new Map(visible.map((session) => [session.id, session]))
   for (const session of visible) {
-    if (isArchivedSession(session, now)) archived.push(session)
+    if (isArchivedInTree(session, byId, now)) archived.push(session)
     else recent.push(session)
   }
 
@@ -58,6 +59,36 @@ export function groupSessions(
     recent: nestChildren(recent),
     archived: nestChildren(archived),
   }
+}
+
+/**
+ * 一个会话最终的归档归属：子会话跟随父会话。
+ *
+ * 派发出来的子会话只是父会话的一次拆解，它自己的活动时间也常常比父会话新（子会话
+ * 跑完不再回写父会话）。如果两边各自按时间判，就会出现「父会话在归档组、子会话却在
+ * 最近列表顶端」的错位：读起来像两条无关的对话，而子会话脱离了父会话本就无从理解。
+ * 所以子会话自己没有明确决定（`archived` 缺省）时，直接采用父会话的结果——包括父会话
+ * 按 30 天规则自动归档的情况；取消归档后也跟着回来。
+ *
+ * 明确设过归档 / 取消归档的子会话保留自己的判断：那是用户或流程对「这一条」的决定
+ * （例如被新一轮结论取代的专家子会话会被主动归档），不该被父会话覆盖。分叉不参与
+ * 跟随，它是平级的另一条对话。
+ */
+function isArchivedInTree(
+  session: SessionInfo,
+  byId: ReadonlyMap<string, SessionInfo>,
+  now: number,
+  seen: ReadonlySet<string> = new Set(),
+): boolean {
+  if (session.archived === true) return true
+  if (session.archived === false) return false
+  const parent =
+    session.origin === 'child' && session.parentSessionId
+      ? byId.get(session.parentSessionId)
+      : undefined
+  // 父会话不在本次可见范围（别的项目 / 已删除）或链条成环时，回到自己的规则。
+  if (!parent || seen.has(parent.id)) return isArchivedSession(session, now)
+  return isArchivedInTree(parent, byId, now, new Set(seen).add(session.id))
 }
 
 /**

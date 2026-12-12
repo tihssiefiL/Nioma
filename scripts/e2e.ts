@@ -1837,7 +1837,12 @@ try {
   const project2Row = recentProjects().filter({ hasText: '第二项目' })
   await project2Row.hover()
   await project2Row.locator('.project-archive').click()
-  await projectSection.locator('.archive-group').waitFor({ timeout: 10_000 })
+  // 归档后项目离开最近列表，面板底部出现吸底的归档入口。
+  await projectSection.locator('.archive-entry').waitFor({ timeout: 10_000 })
+  assert(
+    (await recentProjects().filter({ hasText: '第二项目' }).count()) === 0,
+    '归档的项目不应留在最近列表',
+  )
 
   const archivedProjects = (await page.evaluate('window.nioma.projects.list()')) as Array<{
     id: string
@@ -1847,24 +1852,24 @@ try {
     archivedProjects.find((item) => item.id === 'e2e-project-2')?.archived === true,
     '手动归档项目未持久化',
   )
-  assert(
-    (await recentProjects().filter({ hasText: '第二项目' }).count()) === 0,
-    '归档的项目不应留在最近列表',
-  )
 
-  // 归档的项目仍可选中：会话列表跟着切到项目二，历史照常可读。
+  // 归档列表是独立视图：点底部入口进去，项目仍可选中。
+  await projectSection.locator('.archive-entry').click()
+  await projectSection.locator('.archive-view-head').waitFor({ timeout: 10_000 })
   const archivedProject2 = projectSection
-    .locator('.archive-group .project-item')
+    .locator('.list-groups > ul.project-list > .project-item')
     .filter({ hasText: '第二项目' })
   await archivedProject2.locator('.project-name').click()
-  // 会话列表跟着切换、且项目二的唯一会话仍在折叠的归档组里：两点都按 DOM 结构断言。
+  // 项目二的唯一会话也在归档里：会话面板应切到归档视图并把它显示出来。
   await page.waitForFunction(
     () => {
       const sections = [...document.querySelectorAll('section.projects')]
       const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
       if (!agent) return false
-      const archivedOpen = agent.querySelectorAll('.archive-group .session-title').length > 0
-      return agent.querySelectorAll('.session-title').length === 0 && !archivedOpen
+      return (
+        Boolean(agent.querySelector('.archive-view-head')) &&
+        agent.querySelectorAll('.session-title').length === 1
+      )
     },
     undefined,
     { timeout: 10_000 },
@@ -1881,7 +1886,13 @@ try {
   // 取消归档：回到最近列表，并写成显式 false。
   await archivedProject2.hover()
   await archivedProject2.locator('.project-archive').click()
-  await projectSection.locator('.archive-group').waitFor({ state: 'detached', timeout: 10_000 })
+  await projectSection
+    .locator('.list-groups > ul.project-list > .project-item')
+    .first()
+    .waitFor({ state: 'detached', timeout: 10_000 })
+  // 从归档视图返回，后面的用例要在最近列表里继续点。
+  await projectSection.locator('.archive-view-back').click()
+  await projectSection.locator('.archive-view-head').waitFor({ state: 'detached', timeout: 10_000 })
   const restoredProjects = (await page.evaluate('window.nioma.projects.list()')) as Array<{
     id: string
     archived?: boolean
