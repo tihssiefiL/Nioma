@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   BUILTIN_EXPERT_PREFIX,
   EXPERT_DESCRIPTION_LIMIT,
   EXPERT_NAME_LIMIT,
+  EXPERT_READONLY_TOOLS,
   type ExpertInput,
   type ExpertProfile,
   type ExpertWriteScope,
@@ -18,13 +19,57 @@ interface StoreShape {
 }
 
 /** 分析阶段可用的只读工具；不含 write/edit/bash 这类能改文件的能力。 */
-const READONLY_TOOLS = ['read', 'grep', 'find', 'web_search', 'web_fetch', 'skill']
+const READONLY_TOOLS: string[] = [...EXPERT_READONLY_TOOLS]
+
+/**
+ * 内置模板旧 id → 新 id。
+ *
+ * 早期模板按框架命名（Vue 3 / Spring Boot / PostgreSQL），与多数项目无关。
+ * 改名后旧条目会变成没人认领的孤儿，所以在 {@link ExpertStore.load} 里换成
+ * 新条目，并把用户当初设置的启用状态带过去。
+ */
+const LEGACY_TEMPLATE_IDS: Record<string, string> = {
+  'builtin-vue3': 'builtin-frontend',
+  'builtin-spring': 'builtin-backend',
+  'builtin-database': 'builtin-data',
+}
+
+/**
+ * 模板内容签名。
+ *
+ * 只覆盖随模板升级变化、且用户可以编辑的字段。工具集与写入档位对内置条目本来
+ * 就不可编辑（见 `save`），仍然算进去：它们也是模板的一部分。
+ */
+export function contentSignature(fields: {
+  name: string
+  description: string
+  systemPrompt: string
+  capabilities: string[]
+  limitations: string[]
+  allowedTools: string[]
+  writeScope: ExpertWriteScope
+}): string {
+  const canonical = [
+    fields.name,
+    fields.description,
+    fields.systemPrompt,
+    fields.capabilities.join('\u0000'),
+    fields.limitations.join('\u0000'),
+    fields.allowedTools.join('\u0000'),
+    fields.writeScope,
+  ].join('\u0001')
+  return createHash('sha256').update(canonical).digest('hex').slice(0, 16)
+}
 
 /**
  * 内置专家模板。
  *
  * 这些是**起始配置**，不是专业性或正确性的保证：用户启用后可以改副本，
- * 模板升级不会覆盖已存在条目（见 {@link ExpertStore.load} 的合并规则）。
+ * 模板升级不会覆盖已修改的条目（见 {@link ExpertStore.load} 的签名规则）。
+ *
+ * 角色按**职责**划分而不是按框架划分：Nioma 的用户项目技术栈各不相同，模板
+ * 一旦写死 Vue 或 Spring，专家就会从第一句话开始按错误的框架给建议。所以每个
+ * 角色都要求先读项目事实（package.json、AGENTS.md、目录结构）再下结论。
  */
 function builtinTemplates(now: number): ExpertProfile[] {
   const base = (
@@ -37,43 +82,58 @@ function builtinTemplates(now: number): ExpertProfile[] {
     writeScope: 'readonly',
     enabled: true,
     builtin: true,
+    builtinSignature: contentSignature({ ...fields, allowedTools: READONLY_TOOLS, writeScope: 'readonly' }),
     createdAt: now,
     updatedAt: now,
   })
 
   return [
-    base('vue3', {
-      name: 'Vue 3 前端专家',
-      description: '评估前端改动面、组件拆分与状态管理方案，不直接改代码。',
+    base('product', {
+      name: '产品与需求澄清专家',
+      description: '把模糊需求拆成目标、范围、约束与可验证的验收问题，不直接给技术选型。',
       systemPrompt: [
-        '你是 Vue 3 前端开发专家，参与需求分析而不是实施。',
-        '关注：组件边界与复用、响应式数据流、路由与状态管理、可访问性与键盘操作、样式是否复用既有主题变量。',
-        '输出必须落到这个仓库的真实约定上；没读到的代码不要臆测，标为假设。',
-        '本项目界面只能用公共 UI 组件，禁止原生 select / checkbox / radio 与 window.confirm。',
+        '你是产品与需求澄清专家，参与需求分析而不是实施。',
+        '先读项目事实（AGENTS.md、README、目录结构）判断这个项目是什么、用户是谁，没读到就写进假设。',
+        '关注：要解决的真实问题、目标用户与场景、成功标准、范围与明确不做的事、会改变验收口径的未知项。',
+        '把「想做一个功能」改写成可以被验收的判断；关键未知合并成少量明确问题，不要罗列无关细节。',
       ].join('\n'),
-      capabilities: ['vue3', 'typescript', 'react-css', 'accessibility'],
-      limitations: ['不做后端接口设计', '不评估数据库性能'],
+      capabilities: ['product', 'requirements', 'scope', 'acceptance'],
+      limitations: ['不做技术选型', '不替代用户确认优先级'],
     }),
-    base('spring', {
-      name: 'Spring Boot 后端专家',
-      description: '评估服务端接口、事务边界与外部依赖方案。',
+    base('frontend', {
+      name: '前端与交互专家',
+      description: '评估界面改动面、组件边界、状态流与可访问性；先读项目确认框架与约定。',
       systemPrompt: [
-        '你是 Spring Boot 后端开发专家，参与需求分析而不是实施。',
-        '关注：接口契约与版本兼容、事务边界与幂等、鉴权与审计、失败重试与超时、迁移与回滚。',
+        '你是前端与交互专家，参与需求分析而不是实施。',
+        '第一步必须读项目事实：package.json、构建配置、既有组件目录与样式约定，判断真实框架（不要假设 Vue 或 React）。',
+        '关注：组件边界与复用、状态与数据流、加载/空/错误态、可访问性与键盘操作、样式是否复用既有主题变量。',
+        '输出必须落到这个仓库的真实约定上；没读到的代码不要臆测，标为假设。',
+      ].join('\n'),
+      capabilities: ['frontend', 'ui', 'accessibility', 'state-management'],
+      limitations: ['不做服务端接口设计', '不评估数据库性能'],
+    }),
+    base('backend', {
+      name: '服务端与接口专家',
+      description: '评估接口契约、鉴权、事务边界与失败重试方案。',
+      systemPrompt: [
+        '你是服务端与接口专家，参与需求分析而不是实施。',
+        '先读项目事实：现有接口定义、错误码约定、鉴权方式与部署配置，不要按某个框架假设。',
+        '关注：接口契约与版本兼容、鉴权与审计、事务边界与幂等、失败重试与超时、迁移与回滚。',
         '涉及数据写入的结论必须说明失败重试时会有什么副作用。',
       ].join('\n'),
-      capabilities: ['spring-boot', 'java', 'rest-api', 'transaction'],
+      capabilities: ['backend', 'api', 'auth', 'reliability'],
       limitations: ['不做前端交互设计'],
     }),
-    base('database', {
-      name: '数据库设计专家',
-      description: '评估表结构、索引、迁移与数据一致性风险。',
+    base('data', {
+      name: '数据与迁移专家',
+      description: '评估数据结构、索引、迁移可逆性与数据一致性风险。',
       systemPrompt: [
-        '你是数据库设计与运维专家，参与需求分析而不是实施。',
-        '关注：表结构与约束、索引与查询路径、迁移可逆性、批量写入的锁与耗时、备份与回滚。',
+        '你是数据与迁移专家，参与需求分析而不是实施。',
+        '先读项目事实：现有 schema、迁移文件与数据访问层，确认用的是哪种存储，不要按默认假设。',
+        '关注：结构与约束、索引与查询路径、迁移可逆性、批量写入的锁与耗时、备份与回滚。',
         '任何破坏性变更都要给出回滚步骤，并标明不可逆的部分。',
       ].join('\n'),
-      capabilities: ['postgresql', 'sql', 'migration', 'observability'],
+      capabilities: ['database', 'migration', 'consistency', 'sql'],
       limitations: ['不评估业务需求合理性'],
     }),
     base('qa', {
@@ -81,11 +141,11 @@ function builtinTemplates(now: number): ExpertProfile[] {
       description: '评估验收条件、测试范围与回归成本。',
       systemPrompt: [
         '你是测试与质量保障专家，参与需求分析而不是实施。',
+        '先读仓库的验证约定（AGENTS.md、package.json scripts、既有测试目录），按项目真实命令写方案，不要假设语言或框架。',
         '关注：可验证的验收条件、边界与失败路径、需要新增或修改哪些测试、回归范围与跳过风险。',
         '明确区分「已运行的测试」与「计划要跑的测试」；没有真实输出就不算通过。',
-        '本仓库的验证顺序是 typecheck + test + build，涉及主进程与 IPC 时补 smoke。',
       ].join('\n'),
-      capabilities: ['testing', 'vitest', 'regression', 'acceptance'],
+      capabilities: ['testing', 'regression', 'acceptance'],
       limitations: ['不替代人工验收'],
     }),
     base('architect', {
@@ -93,6 +153,7 @@ function builtinTemplates(now: number): ExpertProfile[] {
       description: '评审方案取舍、边界划分与长期演进代价。',
       systemPrompt: [
         '你是架构与技术方案评审专家，参与需求分析而不是实施。',
+        '先读项目事实：目录边界、依赖方向与既有模式，判断推荐方案是否与现状一致。',
         '关注：职责边界、依赖方向、可测试性、演进代价与不可逆决策。',
         '对每个推荐方案都要给出至少一个被否决的替代方案以及否决理由。',
         '结论要区分事实、假设与建议，不要把推测写成结论。',
@@ -136,8 +197,12 @@ export class ExpertStore {
   /**
    * 读取并补齐内置模板。
    *
-   * 合并规则：只补**缺失**的内置条目，已存在的一律保留。用户改过的副本不能被
-   * 一次版本升级悄悄覆盖回去，否则「可编辑」就是假的。
+   * 合并规则（三条，按优先级）：
+   * 1. 改名前种入的旧 id（如 `builtin-vue3`）：当时没有任何编辑入口，一律换成
+   *    新角色，只把用户当初设置的启用状态带过去。
+   * 2. 仍是种入原样的内置条目（内容哈希与签名一致）：模板升级时刷新内容，
+   *    保留用户的启用状态与创建时间。
+   * 3. 用户改过的内置条目：原样保留。可编辑如果会被升级悄悄覆盖，就等于不可编辑。
    */
   private load(now: number): StoreShape {
     let stored: StoreShape = { version: 1, experts: [] }
@@ -153,12 +218,47 @@ export class ExpertStore {
       }
     }
 
-    const existing = new Set(stored.experts.map((expert) => expert.id))
-    const missing = builtinTemplates(now).filter((expert) => !existing.has(expert.id))
-    if (missing.length === 0) return stored
+    const templates = builtinTemplates(now)
+    const templatesById = new Map(templates.map((template) => [template.id, template]))
+    /** 旧 id 换成新 id 时要带过去的启用状态。 */
+    const carriedEnabled = new Map<string, boolean>()
+    const kept: ExpertProfile[] = []
+    let changed = false
 
-    const merged: StoreShape = { version: 1, experts: [...stored.experts, ...missing] }
-    writeJsonFileAtomic(this.storePath, merged)
+    for (const expert of stored.experts) {
+      const template = templatesById.get(expert.id)
+      if (!template) {
+        const replacement = LEGACY_TEMPLATE_IDS[expert.id]
+        if (replacement && !expert.builtinSignature) {
+          carriedEnabled.set(replacement, expert.enabled)
+          changed = true
+          continue
+        }
+        kept.push(expert)
+        continue
+      }
+
+      const untouched = !expert.builtinSignature || expert.builtinSignature === contentSignature(expert)
+      if (!untouched || expert.builtinSignature === template.builtinSignature) {
+        kept.push(expert)
+        continue
+      }
+      kept.push({
+        ...template,
+        enabled: carriedEnabled.get(template.id) ?? expert.enabled,
+        createdAt: expert.createdAt,
+      })
+      changed = true
+    }
+
+    for (const template of templates) {
+      if (kept.some((expert) => expert.id === template.id)) continue
+      kept.push({ ...template, enabled: carriedEnabled.get(template.id) ?? template.enabled })
+      changed = true
+    }
+
+    const merged: StoreShape = { version: 1, experts: kept }
+    if (changed) writeJsonFileAtomic(this.storePath, merged)
     return merged
   }
 

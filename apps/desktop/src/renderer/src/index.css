@@ -9896,3 +9896,217 @@ body.is-resizing .workspace {
   /* 输入块与按钮行分两层：输入在上、动作靠右在下。 */
   align-items: stretch;
 }
+
+/* --- 专家管理（设置 → 专家） ---------------------------------------------
+   卡片式列表：一位专家一行，左侧角色信息、右侧操作。与渠道列表同构，但少了
+   连接状态，多了「内置/已停用」这类角色标签。 */
+.expert-admin-group {
+  margin-top: 18px;
+}
+
+.expert-admin-group-head h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-badge);
+}
+
+.expert-admin-group-head p {
+  margin: 0 0 10px;
+  font-size: 12px;
+}
+
+.expert-admin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.expert-admin-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  background: var(--bg-card);
+}
+
+.expert-admin-card.is-disabled {
+  opacity: 0.62;
+}
+
+.expert-admin-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.expert-admin-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.expert-admin-desc {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.expert-admin-meta {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.expert-admin-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.expert-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* 内联文字按钮：放在提示句里，不改行高、不带按钮外观。 */
+.link-button {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-size: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.link-button:disabled {
+  color: var(--text-faint);
+  cursor: default;
+}
+
+.analysis-start-roster {
+  margin: 0;
+  font-size: 11.5px;
+}
+
+/* 沿用旧结论的标记：比正文弱，但必须能看见，否则用户以为所有人都答了新问题。 */
+.analysis-tab-stale,
+.analysis-stale-tag {
+  color: var(--text-faint);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+/* 历史版本的退回意见：跟版本号同一行，读版本列表时能直接看到「为什么重做」。 */
+.analysis-version-note {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+/* 追问区的两层结构：上层选「问谁」，下层输入与按钮。
+   只问部分专家时必须先选人，把人选塞进按钮行会挤掉输入框的宽度。 */
+.analysis-ask-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.analysis-ask-target {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.analysis-ask-target > :first-child {
+  flex: none;
+  width: 200px;
+}
+
+.analysis-ask-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.analysis-ask-row > *:first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 待确认问题：一条一行 + 一个「带入追问」按钮。
+   问题本身可能很长，按钮不能抢宽度，所以用 flex 并让文本先换行。 */
+.analysis-questions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.analysis-questions > li {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-card);
+  border-radius: 8px;
+  background: var(--bg-card);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.analysis-questions > li > span {
+  min-width: 0;
+}
+
+.analysis-questions > li > button {
+  flex: none;
+}
+
+/* 版本列表：版本信息、差异摘要、查看按钮同一行；退回意见单独一行。 */
+.analysis-version-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.analysis-version-diff {
+  font-size: 11.5px;
+}
+
+.analysis-version-view {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* 任务编辑：靠右的小按钮，不参与任务头的换行节奏。 */
+.analysis-task-edit {
+  margin-left: auto;
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
+.analysis-task-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}

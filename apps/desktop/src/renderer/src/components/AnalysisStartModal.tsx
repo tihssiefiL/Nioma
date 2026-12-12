@@ -4,8 +4,10 @@ import type { ExpertProfile, ProjectInfo } from '@nioma/protocol'
 import { MAX_EXPERTS_PER_ANALYSIS, ANALYSIS_REQUIREMENT_LIMIT } from '@nioma/protocol'
 import { Modal, Select, Textarea, notify } from '../ui'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
+import { appViewAtom, settingsSectionAtom } from '../atoms/app-view-atoms'
 import { formatIpcError } from '../lib/ipc-error'
 import { activeProjectIdAtom } from '../atoms/project-atoms'
+import { recommendExpertIds } from '../lib/expert-match'
 import { ExpertPicker } from './ExpertPicker'
 
 export interface AnalysisStartModalProps {
@@ -14,7 +16,10 @@ export interface AnalysisStartModalProps {
 }
 
 /**
- * 需求分析入口：选专家 + 写需求。
+ * 需求分析入口：先写需求，再看建议阵容。
+ *
+ * 顺序是有意的：用户不该在还没说清要做什么之前先决定「该找哪位专家」。需求
+ * 写完后按能力标签推荐一个默认阵容，用户可改；专家选人不再挡在需求前面。
  *
  * 提交后立即创建会话并跳到那只会话，专家评估在后台跑——一轮评估是几次模型
  * 调用，不能让用户对着一个转圈的表单等。
@@ -23,12 +28,15 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
   const setMode = useSetAtom(modeAtom)
   const setSessions = useSetAtom(sessionsAtom)
   const setActiveSessionId = useSetAtom(activeSessionIdAtom)
+  const setAppView = useSetAtom(appViewAtom)
+  const setSettingsSection = useSetAtom(settingsSectionAtom)
   const activeProjectId = useAtomValue(activeProjectIdAtom)
 
   const [experts, setExperts] = useState<ExpertProfile[] | null>(null)
   const [projects, setProjects] = useState<ProjectInfo[]>([])
   const [projectId, setProjectId] = useState<string>('')
-  const [selected, setSelected] = useState<string[]>([])
+  /** null 表示跟随推荐；用户手动增删后变为固定选择。 */
+  const [manualSelection, setManualSelection] = useState<string[] | null>(null)
   const [requirement, setRequirement] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -57,19 +65,35 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
     }
   }, [open, activeProjectId])
 
-  const canSubmit = useMemo(
-    () => Boolean(projectId) && selected.length > 0 && requirement.trim().length > 0 && !submitting,
-    [projectId, selected, requirement, submitting],
+  const enabledExperts = useMemo(() => experts ?? [], [experts])
+  const recommended = useMemo(
+    () => recommendExpertIds(requirement, enabledExperts),
+    [requirement, enabledExperts],
+  )
+  const selected = manualSelection ?? recommended
+  const selectedExperts = useMemo(
+    () => enabledExperts.filter((expert) => selected.includes(expert.id)),
+    [enabledExperts, selected],
   )
 
+  /** 提交按钮为什么不能点：一次说清缺什么，而不是给一个没有理由的置灰按钮。 */
+  const blocker = useMemo(() => {
+    if (projects.length === 0) return '先导入项目'
+    if (!projectId) return '先选择项目'
+    if (!requirement.trim()) return '先写需求'
+    if (selected.length === 0) return enabledExperts.length === 0 ? '先启用专家' : '至少选择一位专家'
+    return null
+  }, [projects.length, projectId, requirement, selected.length, enabledExperts.length])
+
+  const canSubmit = !blocker && !submitting
+
   function toggleExpert(id: string, checked: boolean): void {
-    setSelected((current) => {
-      if (checked) {
-        if (current.includes(id) || current.length >= MAX_EXPERTS_PER_ANALYSIS) return current
-        return [...current, id]
-      }
-      return current.filter((item) => item !== id)
-    })
+    const next = checked
+      ? selected.includes(id) || selected.length >= MAX_EXPERTS_PER_ANALYSIS
+        ? selected
+        : [...selected, id]
+      : selected.filter((item) => item !== id)
+    setManualSelection(next)
   }
 
   async function submit(): Promise<void> {
@@ -87,7 +111,7 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
       setMode('agent')
       setActiveSessionId(created.sessionId)
       setRequirement('')
-      setSelected([])
+      setManualSelection(null)
       onClose()
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure))
@@ -97,15 +121,22 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
     }
   }
 
+  function openExpertSettings(): void {
+    onClose()
+    setSettingsSection('experts')
+    setAppView('settings')
+  }
+
   return (
     <Modal
       open={open}
       onClose={onClose}
       title="需求分析"
-      description="选择专家并描述需求。专家会各自评估，再由协调者汇总成一份可审阅的实施计划；分析阶段不会修改项目文件。"
+      description="先写清要解决什么，再选谁来评。专家会各自评估，再由协调者汇总成一份可审阅的实施计划；分析阶段不会修改项目文件。"
       size="lg"
       footer={
         <div className="analysis-start-footer">
+          {blocker ? <span className="muted">{blocker}</span> : null}
           <button type="button" className="ghost" onClick={onClose} disabled={submitting}>
             取消
           </button>
@@ -114,7 +145,7 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
             className="primary"
             onClick={() => void submit()}
             disabled={!canSubmit}
-            title={selected.length === 0 ? '至少选择一位专家' : undefined}
+            title={blocker ?? undefined}
           >
             {submitting ? '正在开始…' : '开始分析'}
           </button>
@@ -122,6 +153,26 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
       }
     >
       <div className="analysis-start">
+        <label className="analysis-field">
+          <span className="analysis-field-label analysis-field-row">
+            <span>需求</span>
+            <span className="muted">
+              {requirement.trim().length}/{ANALYSIS_REQUIREMENT_LIMIT}
+            </span>
+          </span>
+          <Textarea
+            value={requirement}
+            onChange={(value) => setRequirement(value)}
+            placeholder="描述要解决的问题、预期结果和不做的事。写得具体一点，专家才能给出可用的分工建议。"
+            rows={6}
+            maxLength={ANALYSIS_REQUIREMENT_LIMIT}
+            disabled={submitting}
+          />
+          <span className="analysis-field-hint muted">
+            专家会各自独立评估，再由协调者汇总成实施计划；分析阶段不改动项目文件。
+          </span>
+        </label>
+
         <label className="analysis-field">
           <span className="analysis-field-label">项目</span>
           <Select
@@ -144,34 +195,43 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
           {experts === null ? (
             <p className="muted">正在读取专家配置…</p>
           ) : (
-            <ExpertPicker
-              experts={experts}
-              selected={selected}
-              onChange={setSelected}
-              disabled={submitting}
-            />
+            <>
+              <ExpertPicker
+                experts={experts}
+                selected={selected}
+                recommendedIds={recommended}
+                onChange={(next) => setManualSelection(next)}
+                onManage={openExpertSettings}
+                disabled={submitting}
+              />
+              <span className="analysis-field-hint muted">
+                {manualSelection !== null
+                  ? '已按你的选择固定阵容；清空需求或点「恢复推荐」可回到建议阵容。'
+                  : recommended.length > 0
+                    ? '根据需求里的关键词建议了这几位，可以改。'
+                    : '还没有可推荐的阵容：勾选你想让谁参与。'}
+                {manualSelection !== null && recommended.length > 0 ? (
+                  <>
+                    {' '}
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => setManualSelection(null)}
+                      disabled={submitting}
+                    >
+                      恢复推荐
+                    </button>
+                  </>
+                ) : null}
+              </span>
+              {selectedExperts.length > 0 ? (
+                <p className="muted analysis-start-roster">
+                  参与：{selectedExperts.map((expert) => expert.name).join('、')}
+                </p>
+              ) : null}
+            </>
           )}
         </div>
-
-        <label className="analysis-field">
-          <span className="analysis-field-label analysis-field-row">
-            <span>需求</span>
-            <span className="muted">
-              {requirement.trim().length}/{ANALYSIS_REQUIREMENT_LIMIT}
-            </span>
-          </span>
-          <Textarea
-            value={requirement}
-            onChange={(value) => setRequirement(value)}
-            placeholder="描述要解决的问题、预期结果和不做的事。写得具体一点，专家才能给出可用的分工建议。"
-            rows={6}
-            maxLength={ANALYSIS_REQUIREMENT_LIMIT}
-            disabled={submitting}
-          />
-          <span className="analysis-field-hint muted">
-            专家会各自独立评估，再由协调者汇总成实施计划；分析阶段不改动项目文件。
-          </span>
-        </label>
 
         {error ? <p className="analysis-error">{error}</p> : null}
       </div>

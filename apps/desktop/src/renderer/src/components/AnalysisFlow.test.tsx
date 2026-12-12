@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { AnalysisState } from '@nioma/protocol'
 import { ConfirmHost } from '../ui'
 import { AnalysisFlow } from './AnalysisFlow'
@@ -24,6 +24,7 @@ function state(overrides: Partial<AnalysisState> = {}): AnalysisState {
         dependencies: [],
         verification: [],
         raw: '',
+        round: 0,
         status: 'ok',
       },
       {
@@ -38,6 +39,7 @@ function state(overrides: Partial<AnalysisState> = {}): AnalysisState {
         dependencies: [],
         verification: [],
         raw: '',
+        round: 0,
         status: 'failed',
         reason: '模型超时',
       },
@@ -91,6 +93,8 @@ interface Bridge {
   state: ReturnType<typeof vi.fn>
   ask: ReturnType<typeof vi.fn>
   draftPlan: ReturnType<typeof vi.fn>
+  questions: ReturnType<typeof vi.fn>
+  editTask: ReturnType<typeof vi.fn>
   approve: ReturnType<typeof vi.fn>
   requestChanges: ReturnType<typeof vi.fn>
   cancel: ReturnType<typeof vi.fn>
@@ -105,6 +109,8 @@ function installBridge(seed: AnalysisState): Bridge {
     state: vi.fn(async () => seed),
     ask: vi.fn(async () => seed),
     draftPlan: vi.fn(async () => seed),
+    questions: vi.fn(async () => seed),
+    editTask: vi.fn(async () => seed),
     approve: vi.fn(async () => seed),
     requestChanges: vi.fn(async () => seed),
     cancel: vi.fn(async () => seed),
@@ -291,5 +297,75 @@ describe('AnalysisFlow', () => {
     fireEvent.click(dialogButtons[dialogButtons.length - 1]!)
 
     await waitFor(() => expect(bridge.startExecution).toHaveBeenCalledWith('s1'))
+  })
+
+  it('shows the coordinator question list and drops a question into the follow-up box', async () => {
+    installBridge(
+      state({
+        stage: 'analyzing',
+        plan: undefined,
+        questions: ['筛选状态要保留到刷新后吗？', '空结果时显示什么？'],
+      }),
+    )
+    render(<AnalysisFlow session={session} />)
+
+    expect(await screen.findByText('待确认问题（2）')).toBeTruthy()
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement
+    fireEvent.click(screen.getAllByRole('button', { name: '带入追问' })[1]!)
+    // 只填入输入框，不直接发送：用户还要确认措辞。
+    expect(box.value).toBe('空结果时显示什么？')
+  })
+
+  it('compares a historical version with the previous one', async () => {
+    const base = state()
+    const plan = base.plan!
+    const older = {
+      ...plan,
+      version: 1,
+      plan: {
+        ...plan.plan,
+        tasks: [{ ...plan.plan.tasks[0]!, title: '补测试' }],
+      },
+    }
+    installBridge(state({ versions: [older, plan], plan }))
+    render(<AnalysisFlow session={session} />)
+
+    // 两版各有一个「查看」，点当前这一版（v2）看它相对 v1 的差异。
+    const views = await screen.findAllByRole('button', { name: '查看' })
+    fireEvent.click(views[views.length - 1]!)
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('新增：加面板')).toBeTruthy()
+    expect(within(dialog).getByText('删除：补测试')).toBeTruthy()
+  })
+
+  it('edits a single pending task and asks before creating a new version', async () => {
+    const bridge = installBridge(state())
+    render(
+      <>
+        <AnalysisFlow session={session} />
+        <ConfirmHost />
+      </>,
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: '编辑' }))
+    // 编辑弹窗与随后的确认框会同时存在，按标题定位第一个。
+    const dialogs = await screen.findAllByRole('dialog')
+    const editDialog = dialogs.at(-1)!
+    fireEvent.change(within(editDialog).getByLabelText('标题'), {
+      target: { value: '加筛选面板' },
+    })
+    fireEvent.click(within(editDialog).getByRole('button', { name: '保存' }))
+
+    // 保存前还要过一次确认：编辑会生成新版本并让原确认失效。
+    const confirmTitle = await screen.findByText('保存这项修改？')
+    const confirmDialog = confirmTitle.closest('[role="dialog"]') as HTMLElement
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(bridge.editTask).toHaveBeenCalledTimes(1))
+    expect(bridge.editTask.mock.calls[0]?.[0]).toMatchObject({
+      sessionId: 's1',
+      taskId: 't1',
+      patch: { title: '加筛选面板' },
+    })
   })
 })

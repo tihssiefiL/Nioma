@@ -37,6 +37,7 @@ import type {
   AnalysisChangedPush,
   AnalysisCreateInput,
   AnalysisCreateResult,
+  AnalysisTaskEditInput,
   AnalysisState,
   ChannelInput,
   ChannelModelsRequest,
@@ -541,12 +542,18 @@ const api = {
       ipcRenderer.invoke(ANALYSIS_IPC.ASK, input),
     draftPlan: (sessionId: string): Promise<AnalysisState> =>
       ipcRenderer.invoke(ANALYSIS_IPC.DRAFT_PLAN, sessionId),
+    /** 让协调者列出待确认问题；只产问题、不生成计划。 */
+    questions: (sessionId: string): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.QUESTIONS, sessionId),
     /** 续期：一期完成后追加下一期任务，生成新版本计划待确认。 */
     continuePlan: (sessionId: string, note: string): Promise<AnalysisState> =>
       ipcRenderer.invoke(ANALYSIS_IPC.CONTINUE_PLAN, sessionId, note),
     /** 调整参与阵容（不触发新一轮评估）。 */
     setExperts: (sessionId: string, expertIds: string[]): Promise<AnalysisState> =>
       ipcRenderer.invoke(ANALYSIS_IPC.SET_EXPERTS, sessionId, expertIds),
+    /** 手动编辑一个计划任务：生成新版本，原审批失效。 */
+    editTask: (input: AnalysisTaskEditInput): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.EDIT_TASK, input),
     approve: (sessionId: string, version: number): Promise<AnalysisState> =>
       ipcRenderer.invoke(ANALYSIS_IPC.APPROVE, sessionId, version),
     requestChanges: (sessionId: string, note: string): Promise<AnalysisState> =>

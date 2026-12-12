@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { MAX_ANALYSIS_ROUNDS } from '@nioma/protocol'
 import type { ChildRunPolicy, DelegationOutcome, DelegationTask } from '@nioma/protocol'
 import { AnalysisStore } from './analysis-store'
 import { AnalysisService, type AnalysisDispatcher } from './analysis-service'
@@ -30,6 +31,8 @@ interface FakeDispatcher extends AnalysisDispatcher {
   failNext?: string
   /** 协调者返回的计划 JSON；默认一份单任务计划。 */
   planFactory: () => string
+  /** 「列出待确认问题」任务的返回值；默认两条问题。 */
+  questionsFactory: () => string
   /** 标题里包含这些字样的执行任务返回失败。 */
   failTitles: Set<string>
 }
@@ -48,6 +51,14 @@ function proposalJson(understanding: string): string {
       dependencies: [],
       verification: ['单测'],
     }),
+    '```',
+  ].join('\n')
+}
+
+function questionsJson(): string {
+  return [
+    '```json',
+    JSON.stringify({ questions: ['筛选状态要保留到刷新后吗？', '空结果时显示什么？'] }),
     '```',
   ].join('\n')
 }
@@ -77,6 +88,7 @@ function fakeDispatcher(): FakeDispatcher {
     calls: [],
     cancelled: [],
     planFactory: planJson,
+    questionsFactory: questionsJson,
     failTitles: new Set<string>(),
     delegateWith: async (input) => {
       if (dispatcher.failNext) {
@@ -93,6 +105,7 @@ function fakeDispatcher(): FakeDispatcher {
       return input.items.map((item, index): DelegationOutcome => {
         const isProposal = item.title?.startsWith('评估：') === true
         const isExecution = item.title?.startsWith('实施：') === true
+        const isQuestions = item.title === '列出待确认问题'
         const shouldFail =
           isExecution &&
           [...dispatcher.failTitles].some((marker) => (item.title ?? '').includes(marker))
@@ -100,7 +113,13 @@ function fakeDispatcher(): FakeDispatcher {
           childSessionId: `child-${index}`,
           title: item.title ?? '子任务',
           status: shouldFail ? 'failed' : 'done',
-          output: isProposal ? proposalJson(item.title ?? '') : shouldFail ? '' : dispatcher.planFactory(),
+          output: isProposal
+            ? proposalJson(item.title ?? '')
+            : isQuestions
+              ? dispatcher.questionsFactory()
+              : shouldFail
+                ? ''
+                : dispatcher.planFactory(),
           ...(shouldFail ? { diagnostic: '命令执行失败：类型检查不通过' } : {}),
           durationMs: 1,
         }
@@ -315,18 +334,225 @@ describe('AnalysisService', () => {
     expect(h.dispatcher.calls.at(-1)?.items[0]?.task).toContain('你上一轮的结论')
   })
 
+  it('editing a task produces a new version and invalidates the approval', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [
+      { title: '改代码', objective: '实现筛选', writeScope: 'project' },
+    ])
+    expect(h.service.getState(sessionId).stage).toBe('approved')
+
+    const edited = h.service.editTask({
+      sessionId,
+      taskId: 't1',
+      patch: { title: '加筛选面板', acceptanceCriteria: ['能按状态筛选'] },
+    })
+
+    // 编辑是对「已确认内容」的实质修改：必须退回待确认，并清掉旧审批。
+    expect(edited.stage).toBe('awaiting_approval')
+    expect(edited.approval).toBeUndefined()
+    expect(edited.plan?.version).toBe(2)
+    expect(edited.plan?.note).toContain('手动编辑 t1')
+    expect(edited.plan?.plan.tasks[0]).toMatchObject({
+      title: '加筛选面板',
+      acceptanceCriteria: ['能按状态筛选'],
+      status: 'pending',
+    })
+    expect(edited.versions.map((version) => version.version)).toEqual([1, 2])
+  })
+
+  it('drops dependencies that point at itself or unknown tasks when editing', async () => {
+    const h = harness()
+    h.dispatcher.planFactory = () =>
+      JSON.stringify({
+        goal: '目标',
+        tasks: [
+          { title: 'A', objective: 'A' },
+          { title: 'B', objective: 'B' },
+        ],
+        verification: [],
+      })
+    const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
+    await h.service.whenIdle(created.sessionId)
+    const drafting = h.service.draftPlan(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    await drafting
+
+    const edited = h.service.editTask({
+      sessionId: created.sessionId,
+      taskId: 't1',
+      patch: { dependencies: ['t1', 't9', 't2'] },
+    })
+
+    // 自依赖与不存在的编号会让调度器永远等下去，编辑入口必须负责净掉。
+    expect(edited.plan?.plan.tasks[0]?.dependencies).toEqual(['t2'])
+  })
+
+  it('refuses to edit a task once execution started', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [
+      { title: '改代码', objective: '实现筛选', writeScope: 'project' },
+    ])
+    h.service.startExecution(sessionId)
+    await settleExecution(h, sessionId)
+
+    expect(() => h.service.editTask({ sessionId, taskId: 't1', patch: { title: 'x' } })).toThrow()
+  })
+
   it('stops accepting discussion past the round budget', async () => {
     const h = harness()
     const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
     await h.service.whenIdle(created.sessionId)
 
-    for (let round = 0; round < 2; round += 1) {
+    // 跟着常量走：轮次上限会调整，断言不该把旧数字写死。
+    for (let round = 0; round < MAX_ANALYSIS_ROUNDS; round += 1) {
       const asking = h.service.ask({ sessionId: created.sessionId, question: `第 ${round + 1} 轮` })
       await h.service.whenIdle(created.sessionId)
       await asking
     }
 
-    expect(() => h.service.ask({ sessionId: created.sessionId, question: '还想问' })).toThrow('讨论已用完 2 轮')
+    expect(() => h.service.ask({ sessionId: created.sessionId, question: '还想问' })).toThrow(
+      `讨论已用完 ${MAX_ANALYSIS_ROUNDS} 轮`,
+    )
+  })
+
+  it('marks experts who were not asked as carrying an earlier round', async () => {
+    const h = harness()
+    const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
+    await h.service.whenIdle(created.sessionId)
+
+    const [asked, other] = h.expertIds
+    const asking = h.service.ask({
+      sessionId: created.sessionId,
+      question: '只补充前端这一点',
+      expertIds: [asked!],
+    })
+    await h.service.whenIdle(created.sessionId)
+    await asking
+
+    const state = h.service.getState(created.sessionId)
+    // 只问了一位：他的结论进入新一轮，另一位保留第一轮，界面据此标「沿用」。
+    expect(state.rounds).toBe(1)
+    expect(state.proposals.find((item) => item.expertId === asked)?.round).toBe(1)
+    expect(state.proposals.find((item) => item.expertId === other)?.round).toBe(0)
+    // 只派发了一位专家的子会话，而不是全员重评。
+    expect(h.dispatcher.calls.at(-1)?.items).toHaveLength(1)
+  })
+
+  it('hands carried proposals to the coordinator as reference, not as current conclusions', async () => {
+    const h = harness()
+    const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
+    await h.service.whenIdle(created.sessionId)
+
+    const [asked, other] = h.expertIds
+    const otherName = h.experts.get(other!)?.name ?? ''
+    const asking = h.service.ask({
+      sessionId: created.sessionId,
+      question: '只补充前端这一点',
+      expertIds: [asked!],
+    })
+    await h.service.whenIdle(created.sessionId)
+    await asking
+
+    const drafted = h.service.draftPlan(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    await drafted
+
+    const task = h.dispatcher.calls.at(-1)?.items[0]?.task ?? ''
+    expect(task).toContain('【更早一轮、未回应最新问题的提案】')
+    // 旧结论必须出现在「仅供参考」那一段，且明确不得据此定负责人与验收。
+    const carriedStart = task.indexOf('【更早一轮、未回应最新问题的提案】')
+    expect(task.slice(carriedStart)).toContain(otherName)
+    expect(task).toContain('不得据此单独指定负责人')
+  })
+
+  it('drops a removed expert from the plan prompt and from usable proposals', async () => {
+    const h = harness()
+    const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
+    await h.service.whenIdle(created.sessionId)
+
+    const [kept, removed] = h.expertIds
+    const removedName = h.experts.get(removed!)?.name ?? ''
+    h.service.setExperts(created.sessionId, [kept!])
+
+    const drafted = h.service.draftPlan(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    await drafted
+
+    const task = h.dispatcher.calls.at(-1)?.items[0]?.task ?? ''
+    // 移除的专家不在阵容里，他的旧意见连参考区都不该出现。
+    expect(task).not.toContain(removedName)
+  })
+
+  it('lists questions automatically once after the first evaluation', async () => {
+    const h = harness()
+    const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
+    await h.service.whenIdle(created.sessionId)
+
+    const state = h.service.getState(created.sessionId)
+    // 用户不用记得点按钮：评估一完成，关键未知就应该出现。
+    expect(state.questions).toEqual(['筛选状态要保留到刷新后吗？', '空结果时显示什么？'])
+    // 只在首轮自动跑一次；之后的动作不再触发。
+    const questionCalls = h.dispatcher.calls.filter((call) =>
+      call.items.some((item) => item.title === '列出待确认问题'),
+    )
+    expect(questionCalls).toHaveLength(1)
+  })
+
+  it('lists clarifying questions without changing the stage', async () => {
+    const h = harness()
+    const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
+    await h.service.whenIdle(created.sessionId)
+
+    const asked = h.service.askQuestions(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    const state = await asked
+
+    expect(state.stage).toBe('analyzing')
+    expect(state.questions).toEqual(['筛选状态要保留到刷新后吗？', '空结果时显示什么？'])
+    // 协调者那一批只有一条任务，不带专家角色。
+    expect(h.dispatcher.calls.at(-1)?.items).toHaveLength(1)
+  })
+
+  it('keeps an empty question list as a real answer', async () => {
+    const h = harness()
+    const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
+    await h.service.whenIdle(created.sessionId)
+    h.dispatcher.questionsFactory = () => '```json\n{"questions": []}\n```'
+
+    const asked = h.service.askQuestions(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    const state = await asked
+
+    // 空数组表示「列过了，没有关键未知」，与 undefined（还没列过）不同。
+    expect(state.questions).toEqual([])
+  })
+
+  it('fails the question request without pushing the analysis into failed', async () => {
+    const h = harness()
+    // 自动整理排在首次评估之后：让它一并失败，验证「失败不推进 failed、也不写半份结果」。
+    h.dispatcher.questionsFactory = () => '我建议先确认一下需求。'
+    const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
+    await h.service.whenIdle(created.sessionId)
+
+    await expect(h.service.askQuestions(created.sessionId)).rejects.toThrow()
+    expect(h.service.getState(created.sessionId).stage).toBe('analyzing')
+    expect(h.service.getState(created.sessionId).questions).toBeUndefined()
+  })
+
+  it('drops a stale question list once the user adds new information', async () => {
+    const h = harness()
+    const created = h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds })
+    await h.service.whenIdle(created.sessionId)
+
+    const asked = h.service.askQuestions(created.sessionId)
+    await h.service.whenIdle(created.sessionId)
+    await asked
+
+    const asking = h.service.ask({ sessionId: created.sessionId, question: '补充：保留筛选状态' })
+    await h.service.whenIdle(created.sessionId)
+    await asking
+
+    expect(h.service.getState(created.sessionId).questions).toBeUndefined()
   })
 
   it('marks the flow cancelled and keeps what already happened', async () => {
@@ -455,6 +681,34 @@ describe('AnalysisService execution', () => {
     // 写任务拿到的是项目写档位。
     const policies = call.policy as ChildRunPolicy[]
     expect(policies[0]?.writeScope).toBe('project-write')
+  })
+
+  it('binds a shortened owner name to the expert role instead of dropping it', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [
+      // 协调者常把「前端与交互专家」简称成「前端专家」。
+      { title: '改代码', objective: '实现筛选', owner: '前端专家', writeScope: 'project' },
+    ])
+    h.service.startExecution(sessionId)
+    await settleExecution(h, sessionId)
+
+    const policies = h.dispatcher.calls.at(-1)?.policy as ChildRunPolicy[]
+    expect(policies[0]?.rolePrompt).toBe(h.experts.get('builtin-frontend')?.systemPrompt)
+  })
+
+  it('runs without a role prompt when the owner matches no expert', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [
+      { title: '改代码', objective: '实现筛选', owner: '运维专家', writeScope: 'project' },
+    ])
+    h.service.startExecution(sessionId)
+    await settleExecution(h, sessionId)
+
+    const policies = h.dispatcher.calls.at(-1)?.policy as ChildRunPolicy[]
+    // 解析不出来就不挂角色：宁可没有角色提示，也不要把任务挂到错误的人身上。
+    expect(policies[0]?.rolePrompt).toBeUndefined()
+    // 任务本身仍然要跑完，不能因为对不上专家就卡住。
+    expect(h.service.getState(sessionId).plan?.plan.tasks[0]?.status).toBe('succeeded')
   })
 
   it('waits for dependencies instead of starting a dependent task in the same wave', async () => {

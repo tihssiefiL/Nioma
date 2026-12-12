@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { ChannelPublic } from '@nioma/protocol'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from './atoms/session-atoms'
+import { appViewAtom } from './atoms/app-view-atoms'
 import {
   DEFAULT_SIDEBAR_WIDTH,
   MAX_SIDEBAR_WIDTH,
@@ -39,7 +40,6 @@ import { applyTheme, resolveTheme, systemPrefersDark, watchSystemTheme } from '.
 import { ConfirmHost, NotificationHost, Tooltip } from './ui'
 import { playTaskCue, type TaskCue } from './lib/task-sound'
 
-type View = 'chat' | 'settings'
 type PingState = 'checking' | 'ok' | 'failed'
 
 function BellIcon({ muted }: { muted: boolean }): React.JSX.Element {
@@ -109,7 +109,7 @@ function MoonIcon(): React.JSX.Element {
 }
 
 export function App(): React.JSX.Element {
-  const [view, setView] = useState<View>('chat')
+  const [view, setView] = useAtom(appViewAtom)
   const [state, setState] = useState<PingState>('checking')
   // null = still loading; empty = first run, show the onboarding wizard.
   const [channels, setChannels] = useState<ChannelPublic[] | null>(null)

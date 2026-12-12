@@ -56,6 +56,13 @@ export interface ImplementationTask {
   objective: string
   /** 由结构化字段渲染出的完整提示词，直接作为子会话的用户消息。 */
   prompt: string
+  /**
+   * 负责人的**显示名**（协调者写出的专家名）。
+   *
+   * 不保证等于任何配置里的专家名：模型可能简称成「前端专家」。真正的绑定在
+   * 消费时用 {@link resolveTaskOwnerId} 解析，解析不出来就按「未指定角色」执行，
+   * 界面会如实标注，而不是静默丢掉角色提示。
+   */
   ownerAgentId: string
   collaboratorAgentIds?: string[]
   /** 依赖的任务 id；只有它们全部 succeeded 才允许启动本任务。 */
@@ -81,6 +88,30 @@ export interface ImplementationTask {
   reason?: string
   createdAt: number
   updatedAt: number
+}
+
+/**
+ * 手动编辑计划任务时允许修改的字段。
+ *
+ * 状态、`prompt`、派发关系与提示词快照不在其中：它们由宿主维护，允许用户改会
+ * 让「执行记录」和「计划」对不上。编辑会生成新的计划版本并让原审批失效。
+ */
+export interface AnalysisTaskPatch {
+  title?: string
+  objective?: string
+  ownerAgentId?: string
+  dependencies?: string[]
+  expectedOutputs?: string[]
+  acceptanceCriteria?: string[]
+  verificationCommands?: string[]
+  allowedTools?: string[]
+  writeScope?: ImplementationWriteScope
+}
+
+export interface AnalysisTaskEditInput {
+  sessionId: string
+  taskId: string
+  patch: AnalysisTaskPatch
 }
 
 /** 分析阶段。与设计文档 3.1 对齐，另加 `approved` 作为 P0 终点。 */
@@ -133,6 +164,14 @@ export interface AnalysisProposal {
   verification: string[]
   /** 模型原始输出，始终保留：解析失败时它是唯一可读的证据。 */
   raw: string
+  /**
+   * 产出这份结论时的讨论轮次。
+   *
+   * 追问只定向给部分专家时，其余专家不会重新评估，这里的值会小于当前
+   * `AnalysisState.rounds`——界面据此标注「沿用第 N 轮」，计划生成也据此把
+   * 未回应最新问题的判断降为参考，不当作本轮结论。旧数据没有这个字段，读取时补 0。
+   */
+  round: number
   /** `failed` 表示这位专家没有给出可解析的提案；`timeout` 是宿主中止。 */
   status: 'ok' | 'failed' | 'timeout'
   /** 宿主中止原因或解析失败原因，供界面标注。 */
@@ -181,6 +220,8 @@ export interface PlanVersion {
   plan: ImplementationPlan
   /** 生成这一版时使用的讨论轮次，便于判断「这一版基于多少信息」。 */
   rounds: number
+  /** 生成这一版时的退回意见或说明；首版与普通重生成没有值。 */
+  note?: string
 }
 
 /** 审批记录：绑定版本号与生成时刻的摘要。 */
@@ -205,6 +246,14 @@ export interface AnalysisState {
   approval?: AnalysisApproval
   /** 已用掉的讨论轮次（用户追问 / 要求专家互评都算一轮）。 */
   rounds: number
+  /**
+   * 协调者列出的待确认问题。
+   *
+   * `undefined` 表示还没让协调者列过；空数组表示列过但没有关键未知。两者要分开：
+   * 前者界面上没有入口，后者要明确告诉用户「可以直接生成计划」。
+   * 用户追问后再列，旧清单由新结果整体替换。
+   */
+  questions?: string[]
   /** 失败原因；`stage === 'failed'` 时有值。 */
   error?: string
   /**
@@ -252,10 +301,14 @@ export const ANALYSIS_IPC = {
   STATE: 'analysis:state',
   ASK: 'analysis:ask',
   DRAFT_PLAN: 'analysis:draftPlan',
+  /** 让协调者列出会影响范围/验收的待确认问题（不生成计划）。 */
+  QUESTIONS: 'analysis:questions',
   /** 续期：一期完成后基于当前计划追加下一期任务。 */
   CONTINUE_PLAN: 'analysis:continuePlan',
   /** 调整参与阵容（不触发新一轮评估；下一轮讨论与重新生成计划时生效）。 */
   SET_EXPERTS: 'analysis:setExperts',
+  /** 手动编辑一个计划任务：生成新版本，原审批失效。 */
+  EDIT_TASK: 'analysis:editTask',
   APPROVE: 'analysis:approve',
   REQUEST_CHANGES: 'analysis:requestChanges',
   /** 开始派发执行：仅 `approved` 阶段，且与已确认的版本一致。 */
@@ -276,11 +329,60 @@ export interface AnalysisChangedPush {
   stage: AnalysisStage
 }
 
-/** 讨论轮次上限：首版最多两轮主动讨论（设计文档 5.2）。 */
-export const MAX_ANALYSIS_ROUNDS = 2
+/**
+ * 讨论轮次上限。
+ *
+ * 设计文档 5.2 的初值是 2，但实际使用中两轮往往还没把范围问清就用完；追问已
+ * 可定向到具体专家，成本低于早期「每次全员重评」，因此放宽到 4。
+ */
+export const MAX_ANALYSIS_ROUNDS = 4
 
 /** 需求文本上限：再长就不是需求，而是一份文档。 */
 export const ANALYSIS_REQUIREMENT_LIMIT = 4000
 
 /** 单次追问长度上限。 */
 export const ANALYSIS_QUESTION_LIMIT = 2000
+
+/** 协调者一次最多列出几个待确认问题：再多用户也答不完。 */
+export const MAX_ANALYSIS_QUESTIONS = 5
+
+/** 负责人名字的归一化：忽略空白、大小写与常见分隔符。 */
+function normalizeOwnerName(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[\s·・/\\|（）()【】\[\]]/g, '')
+}
+
+/** 去掉角色后缀，让「前端专家」与「前端与交互专家」能有共同的比较基准。 */
+function stripRoleSuffix(text: string): string {
+  return text.replace(/(专家|顾问|工程师|负责人|同学)$/u, '')
+}
+
+/**
+ * 把任务里的负责人名字解析成专家 id。
+ *
+ * 协调者拿到的是专家名，写回任务时经常简称或加后缀（「前端专家」对应配置里的
+ * 「前端与交互专家」）。严格相等会大量落空，于是分两步：先归一化后精确匹配，
+ * 再退到去后缀的包含匹配，且**只有唯一候选**才认——两个人模糊命中时宁可不绑定，
+ * 也不要把任务挂到错误角色上。
+ */
+export function resolveTaskOwnerId(
+  owner: string,
+  experts: ReadonlyArray<{ id: string; name: string }>,
+): string | undefined {
+  const target = normalizeOwnerName(owner)
+  if (!target) return undefined
+
+  const exact = experts.filter((expert) => normalizeOwnerName(expert.name) === target)
+  if (exact.length === 1) return exact[0]?.id
+
+  const core = stripRoleSuffix(target)
+  if (core.length < 2) return undefined
+  const fuzzy = experts.filter((expert) => {
+    const other = stripRoleSuffix(normalizeOwnerName(expert.name))
+    if (other.length < 2) return false
+    return other.includes(core) || core.includes(other)
+  })
+  return fuzzy.length === 1 ? fuzzy[0]?.id : undefined
+}

@@ -198,6 +198,7 @@ describe('prompts', () => {
       dependencies: ['后端接口'],
       verification: ['单测'],
       raw: '',
+      round: 0,
     }
     const task = buildProposalTask('需求\n\n【用户追问】\n再加上排序', expert, previous)
     expect(task.task).toContain('你上一轮的结论')
@@ -223,6 +224,19 @@ describe('prompts', () => {
     expect(task.task).toContain('一条一件事')
     expect(task.task).toContain('不要用 ①②③')
     expect(task.task).toContain('"scope"')
+  })
+
+  it('asks for write scope and write tools on tasks that change code', () => {
+    const task = buildPlanTask('需求', []).task
+    // 样例里必须给出可写的任务，否则模型照抄 readonly，确认后一件代码也改不了。
+    expect(task).toContain('writeScope: "project"')
+    expect(task).toContain('"writeScope":"project"')
+    expect(task).toContain('全部写 readonly 的计划确认后一件代码也改不了')
+  })
+
+  it('requires the owner to reuse an expert name verbatim', () => {
+    const task = buildPlanTask('需求', []).task
+    expect(task).toContain('owner 必须原样使用【专家提案】里出现的专家名')
   })
 
   it('tells the coordinator not to claim tests passed', () => {
@@ -270,6 +284,7 @@ describe('renderPlanMarkdown', () => {
         dependencies: [],
         verification: [],
         raw: '',
+        round: 0,
         status: 'ok',
       },
     ],

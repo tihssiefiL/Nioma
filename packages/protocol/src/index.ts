@@ -200,8 +200,10 @@ export {
   ANALYSIS_QUESTION_LIMIT,
   ANALYSIS_STAGES,
   IMPLEMENTATION_TASK_STATUSES,
+  MAX_ANALYSIS_QUESTIONS,
   MAX_ANALYSIS_ROUNDS,
   isImplementationTaskStatus,
+  resolveTaskOwnerId,
 } from './analysis'
 export type {
   AnalysisApproval,
@@ -212,6 +214,8 @@ export type {
   AnalysisProposal,
   AnalysisStage,
   AnalysisState,
+  AnalysisTaskEditInput,
+  AnalysisTaskPatch,
   ImplementationPlan,
   ImplementationTask,
   ImplementationTaskStatus,
@@ -224,6 +228,7 @@ export {
   EXPERT_DESCRIPTION_LIMIT,
   EXPERT_IPC,
   EXPERT_NAME_LIMIT,
+  EXPERT_READONLY_TOOLS,
   MAX_EXPERTS_PER_ANALYSIS,
 } from './expert'
 export type { ExpertInput, ExpertProfile, ExpertWriteScope } from './expert'

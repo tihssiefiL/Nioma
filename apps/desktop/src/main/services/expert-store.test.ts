@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BUILTIN_EXPERT_PREFIX } from '@nioma/protocol'
-import { ExpertStore } from './expert-store'
+import { ExpertStore, contentSignature } from './expert-store'
 
 let tempRoot: string | null = null
 
@@ -65,6 +65,68 @@ describe('ExpertStore', () => {
 
     const reopened = new ExpertStore(path)
     expect(reopened.list().map((expert) => expert.id).sort()).toEqual([...ids].sort())
+  })
+
+  it('replaces the renamed legacy templates and keeps their enabled state', () => {
+    const path = storePath()
+    // 旧版本种入的条目：按框架命名、没有签名（当时也没有编辑入口）。
+    writeFileSync(
+      path,
+      JSON.stringify(
+        {
+          version: 1,
+          experts: [
+            {
+              id: 'builtin-vue3',
+              name: 'Vue 3 前端专家',
+              description: '旧模板',
+              systemPrompt: '你是 Vue 3 前端开发专家。',
+              capabilities: ['vue3'],
+              limitations: [],
+              allowedTools: ['read'],
+              writeScope: 'readonly',
+              enabled: false,
+              builtin: true,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+
+    const store = new ExpertStore(path)
+    const ids = store.list().map((expert) => expert.id)
+    expect(ids).not.toContain('builtin-vue3')
+    // 新角色接住旧条目的启用状态：用户当初停用前端专家，换名后仍然停用。
+    expect(store.get('builtin-frontend')?.enabled).toBe(false)
+  })
+
+  it('refreshes an untouched builtin whose content no longer matches its signature', () => {
+    const path = storePath()
+    const store = new ExpertStore(path)
+    const builtin = store.list()[0]!
+    // 模拟一次模板升级：磁盘上是旧模板内容，签名对应这份旧内容（说明用户没改过）。
+    const stale = { ...builtin, systemPrompt: '旧的模板指令' }
+    writeFileSync(
+      path,
+      JSON.stringify(
+        {
+          version: 1,
+          experts: [{ ...stale, builtinSignature: contentSignature(stale) }],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+
+    const reopened = new ExpertStore(path)
+    // 内容哈希与签名一致 → 用户没动过 → 按当前模板刷新。
+    expect(reopened.get(builtin.id)?.systemPrompt).toBe(builtin.systemPrompt)
   })
 
   it('refuses to delete a builtin but can disable it', () => {

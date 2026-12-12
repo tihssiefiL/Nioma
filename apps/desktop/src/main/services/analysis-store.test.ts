@@ -37,6 +37,7 @@ function legacyState(scope: unknown): AnalysisState {
         dependencies: [],
         verification: [],
         raw: '',
+        round: 0,
         status: 'ok',
       },
     ],

@@ -1,6 +1,8 @@
-import { useState } from 'react'
+import { useAtom } from 'jotai'
+import { settingsSectionAtom, type SettingsSection } from '../atoms/app-view-atoms'
 import { AppearancePanel } from './AppearancePanel'
 import { ChannelsPanel } from './ChannelsPanel'
+import { ExpertPanel } from './ExpertPanel'
 import { McpPanel } from './McpPanel'
 import { MemoryPanel } from './MemoryPanel'
 import { ShortcutsPanel } from './ShortcutsPanel'
@@ -12,19 +14,7 @@ import { TaskSoundSettings } from './TaskSoundSettings'
 import { UiKitPreview } from './UiKitPreview'
 import { AboutPanel } from './AboutPanel'
 
-type Section =
-  | 'appearance'
-  | 'shortcuts'
-  | 'sound'
-  | 'channels'
-  | 'git'
-  | 'mcp'
-  | 'memory'
-  | 'skills'
-  | 'schedule'
-  | 'about'
-  | 'diagnostics'
-  | 'ui'
+type Section = SettingsSection
 
 const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: string }> }> = [
   {
@@ -48,6 +38,7 @@ const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: 
     items: [
       { id: 'memory', label: '长期记忆' },
       { id: 'skills', label: '技能' },
+      { id: 'experts', label: '专家' },
       { id: 'schedule', label: '定时任务' },
     ],
   },
@@ -67,7 +58,8 @@ interface SettingsViewProps {
 
 /** Dedicated full-window settings page with its own section navigation. */
 export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
-  const [section, setSection] = useState<Section>('appearance')
+  // 分区放 atom：需求分析入口在「没有可用专家」时直接跳到这里并选中「专家」。
+  const [section, setSection] = useAtom(settingsSectionAtom)
 
   return (
     <div className="settings-page">
@@ -108,6 +100,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
         {section === 'git' ? <GitPreferencesPanel /> : null}
         {section === 'mcp' ? <McpPanel /> : null}
         {section === 'memory' ? <MemoryPanel /> : null}
+        {section === 'experts' ? <ExpertPanel /> : null}
         {section === 'skills' ? <SkillsPanel /> : null}
         {section === 'schedule' ? <SchedulePanel /> : null}
         {section === 'about' ? <AboutPanel /> : null}

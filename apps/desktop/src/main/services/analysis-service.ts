@@ -1,15 +1,19 @@
 import {
+  EXPERT_READONLY_TOOLS,
   MAX_ANALYSIS_ROUNDS,
   MAX_EXPERTS_PER_ANALYSIS,
   ANALYSIS_QUESTION_LIMIT,
   ANALYSIS_REQUIREMENT_LIMIT,
   pickChannelModel,
+  resolveTaskOwnerId,
   type AnalysisApproval,
   type AnalysisAskInput,
   type AnalysisChangedPush,
   type AnalysisCreateInput,
   type AnalysisCreateResult,
   type AnalysisProposal,
+  type AnalysisTaskEditInput,
+  type AnalysisTaskPatch,
   type AnalysisStage,
   type AnalysisState,
   type ChildRunPolicy,
@@ -28,8 +32,10 @@ import {
   buildExecutionTask,
   buildPlanTask,
   buildProposalTask,
+  buildQuestionsTask,
   parsePlan,
   parseProposal,
+  parseQuestions,
   planSummary,
   renderExecutionReport,
   toPlanVersion,
@@ -64,7 +70,7 @@ export interface AnalysisServiceDeps {
 }
 
 /** 专家提案可用的工具（分析阶段一律只读）。 */
-const ANALYSIS_TOOL_ALLOW = ['read', 'grep', 'find', 'web_search', 'web_fetch', 'skill']
+const ANALYSIS_TOOL_ALLOW: string[] = [...EXPERT_READONLY_TOOLS]
 
 /** 协调者只做汇总，不需要任何写能力；读工具留给它核对项目事实。 */
 const COORDINATOR_ROLE = [
@@ -210,9 +216,13 @@ export class AnalysisService {
       if (!roster.includes(id)) roster.push(id)
     }
     const resolvedRoster = this.resolveExperts(roster)
-    const asked = input.expertIds?.length
-      ? this.resolveExperts(input.expertIds)
+    // 追问只能定向到阵容内的专家：指向已被移除的人会让「谁参与了这一轮」和
+    // 阵容记录对不上，而计划只认阵容内的意见，那份提案等于白生成。
+    const wanted = input.expertIds?.length ? new Set(input.expertIds) : null
+    const askedInRoster = wanted
+      ? resolvedRoster.filter((expert) => wanted.has(expert.id))
       : resolvedRoster
+    const asked = askedInRoster.length > 0 ? askedInRoster : resolvedRoster
 
     const next: AnalysisState = {
       ...state,
@@ -223,6 +233,8 @@ export class AnalysisService {
       rounds: state.rounds + 1,
       updatedAt: this.now(),
     }
+    // 问题清单同样基于旧信息，用户已经补充过后不该继续显示。
+    delete next.questions
     this.save(next)
 
     return this.enqueue(input.sessionId, async () => {
@@ -231,10 +243,64 @@ export class AnalysisService {
     })
   }
 
+  /**
+   * 让协调者列出待确认问题（用户手动触发）。
+   *
+   * 只产出问题，不改阶段、不生成计划：用户回答后仍走 `ask()`。失败时抛错给
+   * 调用方，而不是把整个分析推进 `failed`——问不出问题不等于需求分析失败。
+   */
+  askQuestions(sessionId: string): Promise<AnalysisState> {
+    this.requireStage(sessionId, ['analyzing', 'awaiting_approval', 'failed'])
+    return this.enqueue(sessionId, () => this.collectQuestions(sessionId))
+  }
+
+  /**
+   * 派发一次「列出待确认问题」。
+   *
+   * 手动入口通过 `enqueue` 调到这里；首次评估结束后的自动调用也直接调它——
+   * 那时已经在本会话的操作链里，再次 enqueue 会等自己，直接死锁。
+   */
+  private async collectQuestions(sessionId: string): Promise<AnalysisState> {
+    const state = this.getState(sessionId)
+    if (state.stage === 'cancelled') return state
+    const roster = new Set(state.expertIds)
+    const usable = state.proposals.filter(
+      (proposal) => proposal.status === 'ok' && roster.has(proposal.expertId),
+    )
+    if (usable.length === 0) {
+      throw new Error('还没有可用的专家提案，先让专家评估需求')
+    }
+
+    const runId = this.beginRun(sessionId)
+    try {
+      const outcomes = await this.deps.delegation.delegateWith({
+        sessionId,
+        runId,
+        items: [buildQuestionsTask(state.requirement, usable)],
+        policy: { writeScope: 'readonly', rolePrompt: COORDINATOR_ROLE },
+      })
+      const outcome = outcomes[0]
+      if (!outcome || outcome.status !== 'done') {
+        throw new Error(outcome?.diagnostic || '协调者没有给出待确认问题')
+      }
+      const questions = parseQuestions(outcome.output)
+      const current = this.getState(sessionId)
+      // 空数组也要存：它表示「列过了，没有关键未知」，与「还没列过」是两件事。
+      return this.save({ ...current, questions })
+    } finally {
+      this.activeRuns.delete(sessionId)
+    }
+  }
+
   /** 协调者生成计划草案；每次生成都是新版本。 */
   draftPlan(sessionId: string, note?: string): Promise<AnalysisState> {
     const state = this.requireStage(sessionId, ['analyzing', 'awaiting_approval', 'failed'])
-    if (state.proposals.filter((proposal) => proposal.status === 'ok').length === 0) {
+    // 已从阵容移除的专家意见不参与计划：界面看不到它，计划里也不该用到它。
+    const roster = new Set(state.expertIds)
+    const usable = state.proposals.filter(
+      (proposal) => proposal.status === 'ok' && roster.has(proposal.expertId),
+    )
+    if (usable.length === 0) {
       throw new Error('还没有可用的专家提案，先让专家评估需求')
     }
     return this.enqueue(sessionId, () => this.writePlan(sessionId, note))
@@ -363,6 +429,81 @@ export class AnalysisService {
         })
       }
       return this.getState(sessionId)
+    })
+  }
+
+  /**
+   * 手动编辑一个计划任务。
+   *
+   * 为什么不是「就地改」：计划是审批对象，任何字段变化都必须对应一个新版本，
+   * 否则用户确认过的那份内容会被悄悄替换。所以这里克隆任务、递增版本、清空
+   * 审批记录，并把阶段退回 `awaiting_approval`，让用户重新确认。
+   *
+   * 只允许改尚未派发的任务：已经跑过或正在跑的任务属于执行记录，改它会让报告
+   * 与事实不符。执行中不允许编辑，先终止或等这一轮结束。
+   */
+  editTask(input: AnalysisTaskEditInput): AnalysisState {
+    const state = this.requireStage(input.sessionId, ['awaiting_approval', 'approved'])
+    const current = state.plan
+    if (!current) throw new Error('还没有可编辑的计划')
+
+    const target = current.plan.tasks.find((task) => task.id === input.taskId)
+    if (!target) throw new Error('任务不存在，可能计划已更新')
+    if (target.status !== 'pending') {
+      throw new Error('这个任务已经派发过，不能再编辑；需要调整请生成新版本计划')
+    }
+
+    const patch: AnalysisTaskPatch = input.patch ?? {}
+    const title = patch.title === undefined ? target.title : patch.title.trim()
+    const objective = patch.objective === undefined ? target.objective : patch.objective.trim()
+    if (!title) throw new Error('任务标题不能为空')
+    if (!objective) throw new Error('任务目标不能为空')
+
+    const ids = new Set(current.plan.tasks.map((task) => task.id))
+    const dependencies: string[] = (patch.dependencies ?? target.dependencies)
+      .map((dep: string) => dep.trim())
+      .filter((dep: string) => dep.length > 0 && dep !== target.id && ids.has(dep))
+    const allowedTools: string[] = [
+      ...new Set((patch.allowedTools ?? target.allowedTools).map((tool: string) => tool.trim())),
+    ].filter(Boolean)
+    const writeScope = patch.writeScope === 'project' ? 'project' : patch.writeScope === 'readonly' ? 'readonly' : target.writeScope
+
+    const updated: ImplementationTask = {
+      ...target,
+      title,
+      objective,
+      // prompt 是「由结构化字段渲染的提示词」：字段变了，它跟着变；执行时仍写快照。
+      prompt: objective,
+      ownerAgentId: patch.ownerAgentId === undefined ? target.ownerAgentId : patch.ownerAgentId.trim(),
+      dependencies,
+      expectedOutputs: patch.expectedOutputs ?? target.expectedOutputs,
+      acceptanceCriteria: patch.acceptanceCriteria ?? target.acceptanceCriteria,
+      verificationCommands: patch.verificationCommands ?? target.verificationCommands,
+      allowedTools,
+      writeScope,
+      updatedAt: this.now(),
+    }
+
+    const version = (state.versions[state.versions.length - 1]?.version ?? current.version) + 1
+    const planVersion: PlanVersion = {
+      version,
+      createdAt: this.now(),
+      plan: {
+        ...current.plan,
+        tasks: current.plan.tasks.map((task) => (task.id === target.id ? updated : task)),
+      },
+      rounds: current.rounds,
+      note: `手动编辑 ${target.id} ${title}`,
+    }
+
+    return this.save({
+      ...state,
+      stage: 'awaiting_approval',
+      plan: planVersion,
+      versions: [...state.versions, planVersion],
+      // 审批绑定的是旧版本，编辑后必须重新确认。
+      approval: undefined,
+      error: undefined,
     })
   }
 
@@ -603,6 +744,8 @@ export class AnalysisService {
     if (state.stage === 'cancelled') return
     const runId = this.beginRun(sessionId)
     this.save({ ...state, stage: 'analyzing' })
+    /** 这一批结论对应的轮次：未被追问的专家会保留更小的值，界面据此标「沿用」。 */
+    const round = state.rounds
 
     const requirementText = question
       ? `${requirement}\n\n【用户追问】\n${question}`
@@ -646,7 +789,7 @@ export class AnalysisService {
     this.activeRuns.delete(sessionId)
 
     const collected = experts.map((expert, index) => {
-      const proposal = toProposal(expert, outcomes[index])
+      const proposal = toProposal(expert, outcomes[index], round)
       const childSessionId = outcomes[index]?.childSessionId
       return childSessionId ? { ...proposal, childSessionId } : proposal
     })
@@ -670,6 +813,24 @@ export class AnalysisService {
       stage: anyOk ? 'analyzing' : 'failed',
       ...(anyOk ? {} : { error: '所有专家都没有给出可解析的提案' }),
     })
+
+    // 首次评估完成就自动列一次待确认问题：澄清是分析的必经一步，不该靠用户
+    // 记得去点按钮。只做一次（问题已有结果或已有计划时跳过），失败保持安静——
+    // 手动按钮始终在，静默失败不该打断分析流程。
+    if (anyOk && round === 0 && !question) {
+      const latest = this.getState(sessionId)
+      if (
+        latest.stage === 'analyzing' &&
+        latest.questions === undefined &&
+        !latest.plan
+      ) {
+        try {
+          await this.collectQuestions(sessionId)
+        } catch {
+          // 自动整理失败不影响评估结果；界面保留手动入口。
+        }
+      }
+    }
   }
 
   /** 让协调者汇总出计划草案，并登记为一个新版本。 */
@@ -679,10 +840,12 @@ export class AnalysisService {
     this.save({ ...state, stage: 'planning', error: undefined })
 
     const previous = state.plan ?? state.versions[state.versions.length - 1]
+    const { fresh, carried } = splitByFreshness(state)
     const task = buildPlanTask(
       state.requirement,
-      state.proposals,
+      fresh,
       previous ? { version: previous.version, ...(note ? { note } : {}) } : undefined,
+      carried,
     )
 
     let outcome: DelegationOutcome | undefined
@@ -721,7 +884,10 @@ export class AnalysisService {
     let planVersion: PlanVersion
     try {
       const parsed = parsePlan(outcome.output, version, this.now())
-      planVersion = toPlanVersion(parsed, version, current.rounds, this.now())
+      planVersion = {
+        ...toPlanVersion(parsed, version, current.rounds, this.now()),
+        ...(note ? { note } : {}),
+      }
     } catch (error) {
       // 解析失败保留原文：与其显示一份空计划，不如让用户看到协调者到底说了什么。
       this.save({
@@ -812,7 +978,10 @@ export class AnalysisService {
     const experts = this.deps.experts.list()
     const items = wave.map((task) => buildExecutionTask(task, state.requirement))
     const policies: ChildRunPolicy[] = wave.map((task) => {
-      const expert = experts.find((item) => item.name === task.ownerAgentId)
+      // 按名称精确相等会大量落空（协调者会简称负责人），用共享解析器：唯一命中才绑定，
+      // 解析不出来就当作「没有角色」执行，而不是把任务挂到错误的人身上。
+      const ownerId = resolveTaskOwnerId(task.ownerAgentId, experts)
+      const expert = ownerId ? experts.find((item) => item.id === ownerId) : undefined
       return {
         writeScope: task.writeScope === 'project' ? 'project-write' : 'readonly',
         ...(expert ? { rolePrompt: expert.systemPrompt } : {}),
@@ -915,24 +1084,30 @@ function intersectTools(declared: string[], allowed: string[]): string[] {
   return result.length > 0 ? result : allowed
 }
 
-function toProposal(expert: ExpertProfile, outcome: DelegationOutcome | undefined): AnalysisProposal {
+function toProposal(
+  expert: ExpertProfile,
+  outcome: DelegationOutcome | undefined,
+  round: number,
+): AnalysisProposal {
   if (!outcome) {
-    return failedProposal(expert, 'failed', '没有拿到这位专家的回应')
+    return failedProposal(expert, 'failed', '没有拿到这位专家的回应', round)
   }
   if (outcome.status !== 'done') {
     return failedProposal(
       expert,
       outcome.status === 'timeout' ? 'timeout' : 'failed',
       outcome.diagnostic || `子会话${outcome.status === 'stopped' ? '被停止' : '失败'}`,
+      round,
     )
   }
   try {
-    return parseProposal(outcome.output, expert)
+    return parseProposal(outcome.output, expert, round)
   } catch (error) {
     return failedProposal(
       expert,
       'failed',
       `${error instanceof Error ? error.message : String(error)}\n\n${outcome.output}`,
+      round,
     )
   }
 }
@@ -941,6 +1116,7 @@ function failedProposal(
   expert: ExpertProfile,
   status: 'failed' | 'timeout',
   reason: string,
+  round: number,
 ): AnalysisProposal {
   return {
     expertId: expert.id,
@@ -954,9 +1130,28 @@ function failedProposal(
     dependencies: [],
     verification: [],
     raw: reason,
+    round,
     status,
     reason,
   }
+}
+
+/**
+ * 把提案分成「回应了最新一轮」与「沿用旧结论」两组。
+ *
+ * 阵容外的提案先剔除：用户移除了那位专家，计划就不该再用他的意见。
+ * 旧数据里的提案没有 `round`（归一化后是 0），如果当前轮次更大就会全部被当成旧
+ * 结论；第一版计划不能因此失去输入，所以「一份新结论都没有」时退回全量。
+ */
+function splitByFreshness(state: AnalysisState): {
+  fresh: AnalysisProposal[]
+  carried: AnalysisProposal[]
+} {
+  const roster = new Set(state.expertIds)
+  const active = state.proposals.filter((proposal) => roster.has(proposal.expertId))
+  const fresh = active.filter((proposal) => proposal.round >= state.rounds)
+  if (fresh.length === 0) return { fresh: active, carried: [] }
+  return { fresh, carried: active.filter((proposal) => proposal.round < state.rounds) }
 }
 
 function truncate(text: string, limit: number): string {

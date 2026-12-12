@@ -8,7 +8,7 @@ import type {
   PlanVersion,
   ProposalFitness,
 } from '@nioma/protocol'
-import { DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT } from '@nioma/protocol'
+import { DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT, MAX_ANALYSIS_QUESTIONS } from '@nioma/protocol'
 
 /**
  * 专家提案与计划草案的文本协议。
@@ -164,7 +164,7 @@ function salvageTruncatedJson(body: string): unknown {
 }
 
 /** 解析一份专家提案。解析失败时抛错，调用方保留 raw 并标为 failed。 */
-export function parseProposal(raw: string, expert: ExpertProfile): AnalysisProposal {
+export function parseProposal(raw: string, expert: ExpertProfile, round = 0): AnalysisProposal {
   const parsed = extractJsonObject(raw)
   if (!parsed || typeof parsed !== 'object') throw new Error('提案不是对象')
   const record = parsed as Record<string, unknown>
@@ -181,6 +181,7 @@ export function parseProposal(raw: string, expert: ExpertProfile): AnalysisPropo
     dependencies: asList(record.dependencies),
     verification: asList(record.verification),
     raw,
+    round,
     status: 'ok',
   }
 
@@ -519,7 +520,7 @@ export function buildContinuationTask(
           expectedOutputs: ['预期产物'],
           acceptanceCriteria: ['怎么算通过'],
           verificationCommands: ['建议执行的命令'],
-          allowedTools: ['read', 'grep'],
+          allowedTools: ['read', 'grep', 'edit', 'bash'],
           writeScope: 'project',
         },
       ],
@@ -528,6 +529,8 @@ export function buildContinuationTask(
       budget: '专家数、轮次、并发与超时',
     }),
     '```',
+    '授权按任务真实需要写：要改文件的任务用 project 并把 write/edit/bash 放进 allowedTools；',
+    '只做调查或评审的任务才用 readonly，否则确认后一件代码也改不了。',
   ]
 
   return {
@@ -538,28 +541,96 @@ export function buildContinuationTask(
   }
 }
 
-/** 派发给协调者的任务文本：把提案汇总成一份可审阅的计划。 */
+/** 把一份提案渲染成提示词里的一段；fresh 与 carried 共用同一种字段顺序。 */
+function renderProposalBlock(proposal: AnalysisProposal): string {
+  const fitness =
+    proposal.fitness === 'suitable' ? '适合' : proposal.fitness === 'collaborative' ? '可协作' : '不适合'
+  return [
+    `### ${proposal.expertName}（${fitness}${proposal.status === 'ok' ? '' : `，${proposal.status}`}）`,
+    proposal.understanding ? `- 理解：${proposal.understanding}` : '',
+    proposal.scope.length > 0 ? `- 可承担：${proposal.scope.join('；')}` : '',
+    proposal.expectedOutput ? `- 预期产出：${proposal.expectedOutput}` : '',
+    proposal.risks.length > 0 ? `- 风险：${proposal.risks.join('；')}` : '',
+    proposal.dependencies.length > 0 ? `- 依赖：${proposal.dependencies.join('；')}` : '',
+    proposal.verification.length > 0 ? `- 验证：${proposal.verification.join('；')}` : '',
+    proposal.reason ? `- 未完成原因：${proposal.reason}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
+/**
+ * 派发给协调者的「提问」任务。
+ *
+ * 只产问题、不产计划：用户回答后仍然走 `ask()` 重新评估，状态机不多一条分支。
+ * 提示词反复强调「只问会改变计划的」——模型很容易列出一串泛泛的确认项，那种
+ * 清单对用户是负担，不是帮助。
+ */
+export function buildQuestionsTask(
+  requirement: string,
+  proposals: AnalysisProposal[],
+): DelegationTask {
+  const blocks = proposals.map(renderProposalBlock)
+  const lines = [
+    '你是这次需求分析的协调者。用户还没确认计划，请先帮他把会影响实施的未知项问清楚。',
+    '',
+    '硬性要求：',
+    '- 只提问：不修改文件，不派发子会话，不生成计划。',
+    '- 最多 5 条，只问「答案会改变范围、架构、权限或验收标准」的问题；能从前面的需求与提案推断的不要问。',
+    '- 每条一句话、具体到可以被直接回答；不要问「还有什么补充」「是否同意」这类空问题。',
+    '- 按重要性排序，最影响计划的一条放最前。',
+    '',
+    '【需求】',
+    requirement.trim(),
+    '',
+    '【专家提案】',
+    blocks.join('\n\n') || '（没有可用提案）',
+    '',
+    '【输出格式】',
+    '只输出一个 ```json 代码块，前后不要任何说明：',
+    '{"questions": ["问题一", "问题二"]}',
+    '没有关键未知时输出 {"questions": []}，不要为了凑数编问题。',
+  ]
+
+  return {
+    task: lines.join('\n'),
+    title: '列出待确认问题',
+    expectedOutput: '会影响范围、权限或验收的待确认问题清单',
+    outputLimit: DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT,
+  }
+}
+
+/**
+ * 解析待确认问题。
+ *
+ * 只认 `questions` 数组：模型偶尔会输出 `{"question": "..."}` 或一段 Markdown
+ * 清单，那说明它没按协议走，按失败处理让用户重试，比悄悄展示一份猜出来的清单好。
+ */
+export function parseQuestions(raw: string): string[] {
+  const parsed = extractJsonObject(raw)
+  if (!parsed || typeof parsed !== 'object') throw new Error('问题清单不是对象')
+  const record = parsed as Record<string, unknown>
+  const listed = record.questions
+  if (!Array.isArray(listed)) throw new Error('没有找到 questions 数组')
+  return [...new Set(asList(listed))].slice(0, MAX_ANALYSIS_QUESTIONS)
+}
+
+/**
+ * 派发给协调者的任务文本：把提案汇总成一份可审阅的计划。
+ *
+ * `carried` 是「形成于更早一轮、没有回应最新问题」的提案：它们仍然是背景事实，
+ * 但不能直接当作本轮结论去指定负责人与验收标准，所以分开放并写清约束。
+ */
 export function buildPlanTask(
   requirement: string,
   proposals: AnalysisProposal[],
   previous?: { version: number; note?: string },
+  carried: AnalysisProposal[] = [],
 ): DelegationTask {
-  const blocks = proposals.map((proposal) => {
-    const fitness =
-      proposal.fitness === 'suitable' ? '适合' : proposal.fitness === 'collaborative' ? '可协作' : '不适合'
-    return [
-      `### ${proposal.expertName}（${fitness}${proposal.status === 'ok' ? '' : `，${proposal.status}`}）`,
-      proposal.understanding ? `- 理解：${proposal.understanding}` : '',
-      proposal.scope.length > 0 ? `- 可承担：${proposal.scope.join('；')}` : '',
-      proposal.expectedOutput ? `- 预期产出：${proposal.expectedOutput}` : '',
-      proposal.risks.length > 0 ? `- 风险：${proposal.risks.join('；')}` : '',
-      proposal.dependencies.length > 0 ? `- 依赖：${proposal.dependencies.join('；')}` : '',
-      proposal.verification.length > 0 ? `- 验证：${proposal.verification.join('；')}` : '',
-      proposal.reason ? `- 未完成原因：${proposal.reason}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n')
-  })
+  const blocks = proposals.map(renderProposalBlock)
+  const carriedBlocks = carried.map(
+    (proposal) => `### ${proposal.expertName}（第 ${proposal.round + 1} 轮结论）\n${renderProposalBlock(proposal)}`,
+  )
 
   const lines = [
     '你是这次需求分析的协调者。把下面的需求与专家提案汇总成一份可审阅的实施计划。',
@@ -578,6 +649,17 @@ export function buildPlanTask(
     blocks.join('\n\n') || '（没有可用提案）',
   ]
 
+  if (carriedBlocks.length > 0) {
+    lines.push(
+      '',
+      '【更早一轮、未回应最新问题的提案】',
+      '下面的结论形成于更早的讨论轮次，用户的新问题没有得到它们的回应。',
+      '可以当作背景参考，但不得据此单独指定负责人、验收标准或任务范围；与本轮提案冲突时以本轮为准。',
+      '',
+      carriedBlocks.join('\n\n'),
+    )
+  }
+
   if (previous) {
     lines.push(
       '',
@@ -594,6 +676,11 @@ export function buildPlanTask(
     '- 字段值一句话说完，不要写成段落；数组里每项不超过 40 字。',
     '- tasks 控制在 6 到 10 项，每项只写必要字段；预期产物与验收各 1 到 2 条。',
     '- 输出紧凑 JSON（不要缩进美化），也不要注释。',
+    '- **授权按任务真实需要写**：要改项目文件的写 `writeScope: "project"`，其 `allowedTools`',
+    '  至少包含 `read`、`grep` 以及 `write`/`edit`/`bash` 中真正会用到的那些；只做调查、评审、',
+    '  验证方案的任务才写 `readonly`。全部写 readonly 的计划确认后一件代码也改不了。',
+    '- **owner 必须原样使用【专家提案】里出现的专家名**（不要自创角色、不要改写名称）；',
+    '  确实没有合适专家时留空字符串，系统会标注「未指定」而不是猜一个人。',
     '```json',
     JSON.stringify({
       goal: '要解决的问题与预期结果',
@@ -607,13 +694,24 @@ export function buildPlanTask(
       roles: [{ name: '专家名', responsibility: '责任边界' }],
       tasks: [
         {
-          title: '任务标题',
+          title: '改代码的任务标题',
           objective: '这项任务要达成什么',
-          owner: '负责人专家名',
+          owner: '专家提案里的专家名',
           dependencies: [],
           expectedOutputs: ['预期产物'],
           acceptanceCriteria: ['怎么算通过'],
           verificationCommands: ['建议执行的命令'],
+          allowedTools: ['read', 'grep', 'edit', 'bash'],
+          writeScope: 'project',
+        },
+        {
+          title: '只调查/评审的任务标题',
+          objective: '这项任务要确认什么',
+          owner: '专家提案里的专家名',
+          dependencies: ['t1'],
+          expectedOutputs: ['结论与证据'],
+          acceptanceCriteria: ['怎么算确认清楚'],
+          verificationCommands: [],
           allowedTools: ['read', 'grep'],
           writeScope: 'readonly',
         },

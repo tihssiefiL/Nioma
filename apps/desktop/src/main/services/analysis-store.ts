@@ -66,6 +66,11 @@ function normalize(state: AnalysisState): AnalysisState {
     proposals: proposals.map((proposal) => ({
       ...proposal,
       scope: toItemList((proposal as { scope?: unknown }).scope),
+      // 旧记录没有轮次：当作第一轮（0），否则界面会把全部历史提案都标成「沿用」。
+      round:
+        typeof (proposal as { round?: unknown }).round === 'number'
+          ? (proposal as { round: number }).round
+          : 0,
     })),
   }
 }

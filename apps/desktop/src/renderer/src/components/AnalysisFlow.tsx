@@ -10,9 +10,10 @@ import type {
   PlanVersion,
   SessionInfo,
 } from '@nioma/protocol'
-import { MAX_ANALYSIS_ROUNDS, MAX_EXPERTS_PER_ANALYSIS } from '@nioma/protocol'
-import { Modal, Textarea, confirm, notify } from '../ui'
+import { MAX_ANALYSIS_ROUNDS, MAX_EXPERTS_PER_ANALYSIS, resolveTaskOwnerId } from '@nioma/protocol'
+import { CheckboxGroup, Input, Modal, Select, StringList, Textarea, confirm, notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
+import { diffPlanTasks } from '../lib/plan-diff'
 import { MarkdownPreview } from './FilePreview'
 import { Markdown } from './Markdown'
 import { ExpertPicker } from './ExpertPicker'
@@ -47,6 +48,30 @@ function taskTone(status: ImplementationTask['status']): string {
   if (status === 'running' || status === 'queued' || status === 'verifying') return 'active'
   return 'muted'
 }
+
+/** 任务编辑草稿：只包含用户可以改的字段。 */
+interface TaskDraft {
+  title: string
+  objective: string
+  ownerAgentId: string
+  writeScope: ImplementationTask['writeScope']
+  allowedTools: string[]
+  expectedOutputs: string[]
+  acceptanceCriteria: string[]
+}
+
+/** 执行阶段常见工具；计划编辑只列这些，避免写出运行时没有的名字。 */
+const EXECUTION_TOOLS = [
+  'read',
+  'grep',
+  'find',
+  'write',
+  'edit',
+  'bash',
+  'web_search',
+  'web_fetch',
+  'skill',
+]
 
 const FITNESS_LABEL: Record<AnalysisProposal['fitness'], string> = {
   suitable: '适合',
@@ -141,9 +166,12 @@ function WriteScopeLabel({ task }: { task: ImplementationTask }): React.JSX.Elem
 function ProposalCard({
   proposal,
   wide = false,
+  stale = false,
 }: {
   proposal: AnalysisProposal
   wide?: boolean
+  /** 这份结论形成于更早一轮，没有回应最新问题。 */
+  stale?: boolean
 }): React.JSX.Element {
   const isOk = proposal.status === 'ok'
   return (
@@ -159,6 +187,9 @@ function ProposalCard({
             {proposal.status === 'timeout' ? '超时' : '未完成'}
           </span>
         )}
+        {stale ? (
+          <span className="analysis-stale-tag">沿用第 {proposal.round + 1} 轮</span>
+        ) : null}
       </header>
       {isOk ? (
         <>
@@ -238,8 +269,19 @@ function ProposalCard({
   )
 }
 
-function PlanBody({ version }: { version: PlanVersion }): React.JSX.Element {
+function PlanBody({
+  version,
+  experts,
+  onEditTask,
+}: {
+  version: PlanVersion
+  /** 专家配置：用来判断任务负责人是否真的对应到一位角色。 */
+  experts: Record<string, ExpertProfile>
+  /** 提供时每个待派发任务显示「编辑」；只读查看历史版本时不传。 */
+  onEditTask?: (task: ImplementationTask) => void
+}): React.JSX.Element {
   const plan = version.plan
+  const expertList = Object.values(experts)
   return (
     <div className="analysis-plan">
       <div className="analysis-plan-head">
@@ -311,6 +353,16 @@ function PlanBody({ version }: { version: PlanVersion }): React.JSX.Element {
                     {TASK_STATUS_LABEL[task.status]}
                   </span>
                   <WriteScopeLabel task={task} />
+                  {onEditTask && task.status === 'pending' ? (
+                    <button
+                      type="button"
+                      className="ghost analysis-task-edit"
+                      onClick={() => onEditTask(task)}
+                      title="改这一项会生成新的计划版本，需要重新确认"
+                    >
+                      编辑
+                    </button>
+                  ) : null}
                 </div>
                 <p className="muted">{task.objective}</p>
                 {/* 预期产出与验收分条列出：join('；') 会把四五条挤成一坨，
@@ -333,7 +385,16 @@ function PlanBody({ version }: { version: PlanVersion }): React.JSX.Element {
                 ) : null}
                 <dl className="analysis-kv">
                   <dt>负责人</dt>
-                  <dd>{task.ownerAgentId || '未指定'}</dd>
+                  <dd>
+                    {task.ownerAgentId || '未指定'}
+                    {/* 名字对不上专家配置时如实标出来：执行仍会跑，但不会带角色指令，
+                        用户需要知道这一点，而不是以为「前端专家」在负责。 */}
+                    {task.ownerAgentId &&
+                    expertList.length > 0 &&
+                    !resolveTaskOwnerId(task.ownerAgentId, expertList) ? (
+                      <span className="analysis-tag warn">未匹配专家</span>
+                    ) : null}
+                  </dd>
                   <dt>依赖</dt>
                   <dd>{task.dependencies.length > 0 ? task.dependencies.join('、') : '无'}</dd>
                   {task.acceptanceCriteria.length > 0 ? (
@@ -415,12 +476,18 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [question, setQuestion] = useState('')
+  /** 本轮追问定向的专家；空数组表示问全部参与专家。 */
+  const [askedIds, setAskedIds] = useState<string[]>([])
   /** 专家调整弹窗里勾选的阵容；null 表示未打开。 */
   const [rosterDraft, setRosterDraft] = useState<string[] | null>(null)
   const [note, setNote] = useState('')
   const [showNote, setShowNote] = useState(false)
   const [experts, setExperts] = useState<Record<string, ExpertProfile>>({})
   const [activeExpertId, setActiveExpertId] = useState<string | null>(null)
+  /** 历史版本对比弹窗里查看的版本号；null 表示关闭。 */
+  const [versionView, setVersionView] = useState<number | null>(null)
+  /** 正在编辑的任务草稿；null 表示关闭。 */
+  const [taskEdit, setTaskEdit] = useState<{ taskId: string; draft: TaskDraft } | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -486,10 +553,13 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
   // 否则完成后的面板只剩导出与一个没有意义的「取消」，没有下一步可走。
   const canAsk =
     stage === 'analyzing' || stage === 'awaiting_approval' || stage === 'failed' || stage === 'completed'
-  const evidence = useMemo(
-    () => (state?.proposals ?? []).filter((proposal) => proposal.status === 'ok').length,
-    [state],
-  )
+  // 只数阵容内的可用提案：移除的专家提案仍保留作证据，但不是这一轮的评估结果。
+  const evidence = useMemo(() => {
+    const roster = new Set(state?.expertIds ?? [])
+    return (state?.proposals ?? []).filter(
+      (proposal) => proposal.status === 'ok' && roster.has(proposal.expertId),
+    ).length
+  }, [state])
   const proposalsById = useMemo(() => {
     const map = new Map<string, AnalysisProposal>()
     for (const proposal of state?.proposals ?? []) map.set(proposal.expertId, proposal)
@@ -525,13 +595,37 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
       ).length,
     [state],
   )
+  /** 版本对比弹窗：查看哪一版、与上一版的差异。 */
+  const viewedIndex =
+    versionView === null
+      ? -1
+      : (state?.versions ?? []).findIndex((item) => item.version === versionView)
+  const viewedVersion = viewedIndex >= 0 ? (state?.versions ?? [])[viewedIndex] : undefined
+  // 按数组里的前一条比，而不是按「版本号减一」：版本号可能不连续（v1 之后直接 v3）。
+  const viewedPrevious = viewedIndex > 0 ? (state?.versions ?? [])[viewedIndex - 1] : undefined
+  const viewedDiff = viewedVersion ? diffPlanTasks(viewedPrevious?.plan, viewedVersion.plan) : undefined
+
+  /** 没回应最新一轮的专家：他们的提案仍然是旧的，界面必须说出来。 */
+  const staleIds = useMemo(() => {
+    const rounds = state?.rounds ?? 0
+    const set = new Set<string>()
+    for (const proposal of state?.proposals ?? []) {
+      if (proposal.status === 'ok' && proposal.round < rounds) set.add(proposal.expertId)
+    }
+    return set
+  }, [state])
+  /** 已从阵容移除的专家：提案保留作历史证据，但不占主 tab、不参与计划。 */
+  const retiredProposals = useMemo(() => {
+    const roster = new Set(state?.expertIds ?? [])
+    return (state?.proposals ?? []).filter((proposal) => !roster.has(proposal.expertId))
+  }, [state])
 
   async function approve(): Promise<void> {
     if (!state?.plan) return
     const ok = await confirm({
       title: `确认实施计划 v${state.plan.version}？`,
       content:
-        '确认后这一版会被锁定，之后的修改必须生成新版本并重新确认。本版只记录确认，不会派发执行任务，也不会改动项目文件。',
+        '确认后这一版会被锁定，之后的修改必须生成新版本并重新确认。确认本身不改动项目文件；下一步点「开始实施」才会按任务授权派发执行。',
       okText: '确认计划',
       tone: 'warn',
     })
@@ -542,8 +636,15 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
   async function ask(): Promise<void> {
     const trimmed = question.trim()
     if (!trimmed) return
-    await act(() => window.nioma.analysis.ask({ sessionId: session.id, question: trimmed }))
+    await act(() =>
+      window.nioma.analysis.ask({
+        sessionId: session.id,
+        question: trimmed,
+        ...(askedIds.length > 0 ? { expertIds: askedIds } : {}),
+      }),
+    )
     setQuestion('')
+    setAskedIds([])
   }
 
   async function continuePlan(): Promise<void> {
@@ -564,6 +665,50 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
     if (!rosterDraft) return
     await act(() => window.nioma.analysis.setExperts(session.id, rosterDraft))
     setRosterDraft(null)
+    // 阵容变了，之前勾选的「问谁」可能已不在阵容里：清空回到「问全部」。
+    setAskedIds([])
+  }
+
+  function startTaskEdit(task: ImplementationTask): void {
+    setTaskEdit({
+      taskId: task.id,
+      draft: {
+        title: task.title,
+        objective: task.objective,
+        ownerAgentId: task.ownerAgentId,
+        writeScope: task.writeScope,
+        allowedTools: [...task.allowedTools],
+        expectedOutputs: [...task.expectedOutputs],
+        acceptanceCriteria: [...task.acceptanceCriteria],
+      },
+    })
+  }
+
+  async function saveTaskEdit(): Promise<void> {
+    if (!taskEdit) return
+    const { taskId, draft } = taskEdit
+    const ok = await confirm({
+      title: '保存这项修改？',
+      content: '会生成新的计划版本，原确认记录随之失效，需要重新确认后才能开始实施。',
+      okText: '保存',
+    })
+    if (!ok) return
+    await act(() =>
+      window.nioma.analysis.editTask({
+        sessionId: session.id,
+        taskId,
+        patch: {
+          title: draft.title.trim(),
+          objective: draft.objective.trim(),
+          ownerAgentId: draft.ownerAgentId.trim(),
+          writeScope: draft.writeScope,
+          allowedTools: draft.allowedTools,
+          expectedOutputs: draft.expectedOutputs,
+          acceptanceCriteria: draft.acceptanceCriteria,
+        },
+      }),
+    )
+    setTaskEdit(null)
   }
 
   async function requestChanges(): Promise<void> {
@@ -715,7 +860,7 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
             ) : null}
 
             <section className="analysis-section">
-              <h4>专家提案（{state.proposals.filter((item) => item.status === 'ok').length}/{state.expertIds.length}）</h4>
+              <h4>专家提案（{evidence}/{state.expertIds.length}）</h4>
               <div className="analysis-tabs" role="tablist" aria-label="专家提案">
                 {state.expertIds.map((id) => {
                   const proposal = proposalsById.get(id)
@@ -738,7 +883,9 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                       title={
                         proposal
                           ? proposal.status === 'ok'
-                            ? '已完成'
+                            ? staleIds.has(id)
+                              ? `沿用第 ${proposal.round + 1} 轮结论，未回应最新问题`
+                              : '已完成'
                             : proposal.status === 'timeout'
                               ? '超时'
                               : '未完成'
@@ -747,13 +894,20 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                     >
                       <span className={`analysis-tab-dot${tone}`} aria-hidden="true" />
                       <span className="analysis-tab-label">{label}</span>
+                      {staleIds.has(id) ? (
+                        <span className="analysis-tab-stale">沿用</span>
+                      ) : null}
                     </button>
                   )
                 })}
               </div>
               <div role="tabpanel" className="analysis-tab-panel">
                 {selectedProposal ? (
-                  <ProposalCard proposal={selectedProposal} wide />
+                  <ProposalCard
+                    proposal={selectedProposal}
+                    stale={staleIds.has(selectedProposal.expertId)}
+                    wide
+                  />
                 ) : (
                   <p className="muted">
                     {live
@@ -764,9 +918,60 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
               </div>
             </section>
 
+            {state.questions !== undefined ? (
+              <section className="analysis-section">
+                <h4>待确认问题（{state.questions.length}）</h4>
+                {state.questions.length === 0 ? (
+                  <p className="muted">
+                    协调者认为没有需要先确认的关键问题，可以直接生成计划。
+                  </p>
+                ) : (
+                  <>
+                    <p className="muted">
+                      这些答案会改变范围或验收口径。点「带入追问」把它们发出去，或直接改用下面的追问框。
+                    </p>
+                    <ul className="analysis-questions">
+                      {state.questions.map((item) => (
+                        <li key={item}>
+                          <span>{item}</span>
+                          <button
+                            type="button"
+                            className="ghost"
+                            disabled={!canAsk}
+                            onClick={() => setQuestion(item)}
+                            title="填入追问框，确认后发送"
+                          >
+                            带入追问
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </section>
+            ) : null}
+
+            {retiredProposals.length > 0 ? (
+              <details className="analysis-raw-details">
+                <summary>已移除专家的历史提案（{retiredProposals.length}）</summary>
+                <p className="muted">
+                  这些专家已不在当前阵容，提案仅作追溯；重新生成计划时不会使用它们的意见。
+                </p>
+                {retiredProposals.map((proposal) => (
+                  <ProposalCard key={proposal.expertId} proposal={proposal} wide />
+                ))}
+              </details>
+            ) : null}
+
             {state.plan ? (
               <section className="analysis-section">
-                <PlanBody version={state.plan} />
+                <PlanBody
+                  version={state.plan}
+                  experts={experts}
+                  {...(stage === 'awaiting_approval' || stage === 'approved'
+                    ? { onEditTask: startTaskEdit }
+                    : {})}
+                />
               </section>
             ) : null}
 
@@ -777,7 +982,8 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                   已确认 <strong>v{state.approval.version}</strong>：{state.approval.summary}
                   <br />
                   <span className="muted">
-                    确认时间 {new Date(state.approval.at).toLocaleString()}。本版只记录确认，尚未派发执行。
+                    确认时间 {new Date(state.approval.at).toLocaleString()}。确认本身不改动文件，
+                    点「开始实施」后才会按任务授权派发。
                   </span>
                 </p>
               </section>
@@ -796,13 +1002,37 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
               <section className="analysis-section">
                 <h4>历史版本</h4>
                 <ul className="analysis-versions">
-                  {state.versions.map((version) => (
-                    <li key={version.version}>
-                      v{version.version} · {version.plan.tasks.length} 项任务 ·{' '}
-                      {new Date(version.createdAt).toLocaleString()}
-                      {state.plan?.version === version.version ? '（当前）' : ''}
-                    </li>
-                  ))}
+                  {state.versions.map((version, index) => {
+                    const previous = index > 0 ? state.versions[index - 1] : undefined
+                    const diff = diffPlanTasks(previous?.plan, version.plan)
+                    return (
+                      <li key={version.version}>
+                        <div className="analysis-version-row">
+                          <span>
+                            v{version.version} · {version.plan.tasks.length} 项任务 ·{' '}
+                            {new Date(version.createdAt).toLocaleString()}
+                            {state.plan?.version === version.version ? '（当前）' : ''}
+                          </span>
+                          {previous ? (
+                            <span className="muted analysis-version-diff">
+                              较 v{version.version - 1}：新增 {diff.added.length} · 删除{' '}
+                              {diff.removed.length}
+                            </span>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="ghost"
+                            onClick={() => setVersionView(version.version)}
+                          >
+                            查看
+                          </button>
+                        </div>
+                        {version.note ? (
+                          <span className="analysis-version-note">退回意见：{version.note}</span>
+                        ) : null}
+                      </li>
+                    )
+                  })}
                 </ul>
               </section>
             ) : null}
@@ -853,53 +1083,89 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
         ) : null}
 
         {canAsk ? (
-          <div className="analysis-ask">
-            <Textarea
-              value={question}
-              onChange={setQuestion}
-              placeholder={
-                rounds >= MAX_ANALYSIS_ROUNDS
-                  ? '讨论轮次已用完，请生成计划或结束分析'
-                  : stage === 'completed'
-                    ? '基于执行结果继续讨论：提出问题或追加需求（旧计划会作废，重新评估后生成新版本）'
-                    : '追问某个问题，或要求专家重新评估（会作废当前草案）'
-              }
-              rows={2}
-              size="sm"
-              resize="none"
-              disabled={working || rounds >= MAX_ANALYSIS_ROUNDS}
-            />
-            <button
-              type="button"
-              className="ghost"
-              onClick={() => setRosterDraft([...(state?.expertIds ?? [])])}
-              disabled={working}
-              title="调整参与评估的专家阵容"
-            >
-              专家（{state?.expertIds.length ?? 0}）
-            </button>
-            <button
-              type="button"
-              className="ghost"
-              onClick={() => void ask()}
-              disabled={working || !question.trim() || rounds >= MAX_ANALYSIS_ROUNDS}
-            >
-              追问
-            </button>
+          <div className="analysis-ask analysis-ask-stack">
+            <div className="analysis-ask-target">
+              <Select
+                multiple
+                searchable
+                size="sm"
+                options={(state?.expertIds ?? []).map((id) => ({
+                  value: id,
+                  label: proposalsById.get(id)?.expertName ?? experts[id]?.name ?? id,
+                }))}
+                value={askedIds}
+                onChange={(next) => setAskedIds(next)}
+                placeholder="问全部参与专家"
+                disabled={working || rounds >= MAX_ANALYSIS_ROUNDS}
+                aria-label="指定回答的专家"
+              />
+              <span className="muted">
+                留空表示问全部；只问部分时，其余专家会标「沿用」且不计入新一轮结论。
+              </span>
+            </div>
+            <div className="analysis-ask-row">
+              <Textarea
+                value={question}
+                onChange={setQuestion}
+                placeholder={
+                  rounds >= MAX_ANALYSIS_ROUNDS
+                    ? '讨论轮次已用完，请生成计划或结束分析'
+                    : stage === 'completed'
+                      ? '基于执行结果继续讨论：提出问题或追加需求（旧计划会作废，重新评估后生成新版本）'
+                      : '追问某个问题，或要求专家重新评估（会作废当前草案）'
+                }
+                rows={2}
+                size="sm"
+                resize="none"
+                disabled={working || rounds >= MAX_ANALYSIS_ROUNDS}
+              />
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setRosterDraft([...(state?.expertIds ?? [])])}
+                disabled={working}
+                title="调整参与评估的专家阵容"
+              >
+                专家（{state?.expertIds.length ?? 0}）
+              </button>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => void ask()}
+                disabled={working || !question.trim() || rounds >= MAX_ANALYSIS_ROUNDS}
+              >
+                追问
+              </button>
+            </div>
           </div>
         ) : null}
 
         <div className="analysis-action-row">
           {stage === 'analyzing' || stage === 'failed' ? (
-            <button
-              type="button"
-              className="primary"
-              onClick={() => void act(() => window.nioma.analysis.draftPlan(session.id))}
-              disabled={working || evidence === 0}
-              title={evidence === 0 ? '还没有可用提案' : undefined}
-            >
-              {stage === 'failed' ? '重新生成计划' : '生成实施计划'}
-            </button>
+            <>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => void act(() => window.nioma.analysis.questions(session.id))}
+                disabled={working || evidence === 0}
+                title={
+                  evidence === 0
+                    ? '还没有可用提案'
+                    : '让协调者列出会影响范围或验收的待确认问题'
+                }
+              >
+                列出待确认问题
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void act(() => window.nioma.analysis.draftPlan(session.id))}
+                disabled={working || evidence === 0}
+                title={evidence === 0 ? '还没有可用提案' : undefined}
+              >
+                {stage === 'failed' ? '重新生成计划' : '生成实施计划'}
+              </button>
+            </>
           ) : null}
 
           {stage === 'planning' ? <span className="muted">协调者正在汇总计划…</span> : null}
@@ -971,6 +1237,180 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
           ) : null}
         </div>
       </footer>
+
+      <Modal
+        open={taskEdit !== null}
+        onClose={() => setTaskEdit(null)}
+        title={taskEdit ? `编辑任务 ${taskEdit.taskId}` : '编辑任务'}
+        description="只改这一项。保存后生成新的计划版本，原确认记录失效，需要重新确认。"
+        size="lg"
+        footer={
+          <>
+            <button
+              type="button"
+              className="ui-button ui-button-ghost"
+              onClick={() => setTaskEdit(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="ui-button ui-button-primary"
+              disabled={busy || !taskEdit?.draft.title.trim() || !taskEdit?.draft.objective.trim()}
+              onClick={() => void saveTaskEdit()}
+            >
+              保存
+            </button>
+          </>
+        }
+      >
+        {taskEdit ? (
+          <div className="analysis-task-form">
+            <label className="analysis-field">
+              <span className="analysis-field-label">标题</span>
+              <Input
+                value={taskEdit.draft.title}
+                onChange={(value) =>
+                  setTaskEdit({ ...taskEdit, draft: { ...taskEdit.draft, title: value } })
+                }
+                disabled={busy}
+              />
+            </label>
+            <label className="analysis-field">
+              <span className="analysis-field-label">目标</span>
+              <Textarea
+                value={taskEdit.draft.objective}
+                onChange={(value) =>
+                  setTaskEdit({ ...taskEdit, draft: { ...taskEdit.draft, objective: value } })
+                }
+                rows={3}
+                disabled={busy}
+              />
+            </label>
+            <label className="analysis-field">
+              <span className="analysis-field-label">负责人</span>
+              <Select
+                options={Object.values(experts).map((expert) => ({
+                  value: expert.name,
+                  label: expert.name,
+                }))}
+                value={taskEdit.draft.ownerAgentId}
+                onChange={(value) =>
+                  setTaskEdit({ ...taskEdit, draft: { ...taskEdit.draft, ownerAgentId: value } })
+                }
+                placeholder="未指定"
+                clearable
+                disabled={busy}
+                aria-label="负责人"
+              />
+            </label>
+            <label className="analysis-field">
+              <span className="analysis-field-label">授权</span>
+              <Select
+                options={[
+                  { value: 'readonly', label: '只读：不改项目文件' },
+                  { value: 'project', label: '可写项目：允许改文件' },
+                ]}
+                value={taskEdit.draft.writeScope}
+                onChange={(value) =>
+                  setTaskEdit({
+                    ...taskEdit,
+                    draft: {
+                      ...taskEdit.draft,
+                      writeScope: value === 'project' ? 'project' : 'readonly',
+                    },
+                  })
+                }
+                aria-label="授权"
+                disabled={busy}
+              />
+            </label>
+            <div className="analysis-field">
+              <span className="analysis-field-label">可用工具</span>
+              <CheckboxGroup
+                options={EXECUTION_TOOLS.map((tool) => ({ value: tool, label: tool }))}
+                value={taskEdit.draft.allowedTools}
+                onChange={(allowedTools) =>
+                  setTaskEdit({ ...taskEdit, draft: { ...taskEdit.draft, allowedTools } })
+                }
+                direction="horizontal"
+                disabled={busy}
+                aria-label="可用工具"
+              />
+              <span className="analysis-field-hint muted">
+                写任务需要 write / edit / bash 才有能力改文件；留空表示按运行时默认集合。
+              </span>
+            </div>
+            <div className="analysis-field">
+              <span className="analysis-field-label">验收条件</span>
+              <StringList
+                value={taskEdit.draft.acceptanceCriteria}
+                onChange={(acceptanceCriteria) =>
+                  setTaskEdit({ ...taskEdit, draft: { ...taskEdit.draft, acceptanceCriteria } })
+                }
+                placeholder="怎么算通过"
+                addLabel="添加一条"
+                disabled={busy}
+              />
+            </div>
+            <div className="analysis-field">
+              <span className="analysis-field-label">预期产物</span>
+              <StringList
+                value={taskEdit.draft.expectedOutputs}
+                onChange={(expectedOutputs) =>
+                  setTaskEdit({ ...taskEdit, draft: { ...taskEdit.draft, expectedOutputs } })
+                }
+                placeholder="这项任务要交付什么"
+                addLabel="添加一条"
+                disabled={busy}
+              />
+            </div>
+          </div>
+        ) : null}
+      </Modal>
+
+      <Modal
+        open={versionView !== null}
+        onClose={() => setVersionView(null)}
+        title={viewedVersion ? `实施计划 v${viewedVersion.version}` : '实施计划'}
+        description={
+          viewedVersion
+            ? state?.plan?.version === viewedVersion.version
+              ? '当前草案；历史版本只读，用于对比改了什么。'
+              : '历史版本，只读。任务按标题对比，改名会显示为一条新增与一条删除。'
+            : undefined
+        }
+        size="lg"
+        footer={
+          <button
+            type="button"
+            className="ui-button ui-button-ghost"
+            onClick={() => setVersionView(null)}
+          >
+            关闭
+          </button>
+        }
+      >
+        {viewedVersion ? (
+          <div className="analysis-version-view">
+            {viewedDiff ? (
+              <section className="analysis-section">
+                <h4>与上一版的差异</h4>
+                <ul className="analysis-list">
+                  <li>保留 {viewedDiff.kept} 项</li>
+                  {viewedDiff.added.map((title) => (
+                    <li key={`add-${title}`}>新增：{title}</li>
+                  ))}
+                  {viewedDiff.removed.map((title) => (
+                    <li key={`remove-${title}`}>删除：{title}</li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+            <PlanBody version={viewedVersion} experts={experts} />
+          </div>
+        ) : null}
+      </Modal>
 
       <Modal
         open={rosterDraft !== null}

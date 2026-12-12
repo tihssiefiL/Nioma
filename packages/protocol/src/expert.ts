@@ -20,7 +20,7 @@ export interface ExpertProfile {
   description: string
   /** 角色指令，派发时作为子会话的角色提示词注入系统提示。 */
   systemPrompt: string
-  /** 结构化能力标签，如 `vue3`、`spring-boot`、`postgresql`。 */
+  /** 结构化能力标签，如 `frontend`、`api`、`database`。用于输入需求后推荐阵容。 */
   capabilities: string[]
   /** 已知不擅长或需要人工复核的事项；会一并发给专家，避免过度承诺。 */
   limitations: string[]
@@ -37,6 +37,14 @@ export interface ExpertProfile {
   enabled: boolean
   /** 内置模板标记：不可删除，只能停用；模板升级不覆盖用户修改。 */
   builtin?: boolean
+  /**
+   * 种入或刷新内置模板时的内容签名。
+   *
+   * 只有「当前内容哈希 === 签名」才说明用户没动过这份模板，模板升级可以安全
+   * 覆盖；不等则说明用户编辑过，必须保留用户版本。旧版本写入的内置条目没有
+   * 这个字段（当时也没有任何编辑入口），按未修改处理。
+   */
+  builtinSignature?: string
   createdAt: number
   updatedAt: number
 }
@@ -62,6 +70,21 @@ export const EXPERT_IPC = {
 
 /** 内置专家模板的稳定 id 前缀；用户配置不使用该前缀。 */
 export const BUILTIN_EXPERT_PREFIX = 'builtin-'
+
+/**
+ * 分析阶段专家可用的只读工具。
+ *
+ * 界面与主进程读同一份：用户能勾选的工具，就是派发时真正可能生效的工具，
+ * 不会在设置里配出一个「看起来能用、实际被宿主剔掉」的名单。
+ */
+export const EXPERT_READONLY_TOOLS = [
+  'read',
+  'grep',
+  'find',
+  'web_search',
+  'web_fetch',
+  'skill',
+] as const
 
 /** 一次分析最多选几位专家。与 `MAX_CHILDREN_PER_PARENT` 对齐，超过会被派发拒绝。 */
 export const MAX_EXPERTS_PER_ANALYSIS = 4

@@ -7,6 +7,8 @@ import {
   type AnalysisAskInput,
   type AnalysisCreateInput,
   type AnalysisCreateResult,
+  type AnalysisTaskEditInput,
+  type AnalysisTaskPatch,
   type AnalysisState,
   type ExpertInput,
   type ExpertProfile,
@@ -86,6 +88,22 @@ export function registerAnalysisIpc(service: AnalysisService, experts: ExpertSto
       return service.draftPlan(assertString(sessionId, '会话 ID 无效'))
     },
   )
+
+  ipcMain.handle(
+    ANALYSIS_IPC.QUESTIONS,
+    async (_event, sessionId: unknown): Promise<AnalysisState> => {
+      return service.askQuestions(assertString(sessionId, '会话 ID 无效'))
+    },
+  )
+
+  ipcMain.handle(ANALYSIS_IPC.EDIT_TASK, (_event, input: unknown): AnalysisState => {
+    const record = (input ?? {}) as Partial<AnalysisTaskEditInput>
+    return service.editTask({
+      sessionId: assertString(record.sessionId, '会话 ID 无效'),
+      taskId: assertString(record.taskId, '任务 ID 无效'),
+      patch: (record.patch ?? {}) as AnalysisTaskPatch,
+    })
+  })
 
   ipcMain.handle(
     ANALYSIS_IPC.SET_EXPERTS,
