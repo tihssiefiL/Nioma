@@ -4,6 +4,7 @@ import type { ShortcutId } from '@nioma/protocol'
 import { activePreviewIdAtom, closePreviewTabAtom } from '../atoms/preview-atoms'
 import { createSessionAtom } from '../atoms/session-atoms'
 import { searchOpenAtom, sidePanelCollapsedAtom } from '../atoms/ui-atoms'
+import { analysisStartOpenAtom } from '../atoms/app-view-atoms'
 
 export type AppView = 'chat' | 'settings'
 
@@ -29,6 +30,7 @@ export function useAppCommands({
   const setCollapsed = useSetAtom(sidePanelCollapsedAtom)
   const createSession = useSetAtom(createSessionAtom)
   const setSearchOpen = useSetAtom(searchOpenAtom)
+  const setAnalysisStartOpen = useSetAtom(analysisStartOpenAtom)
 
   const dispatch = useRef<(id: ShortcutId) => void>(() => {})
   dispatch.current = (id: ShortcutId): void => {
@@ -36,6 +38,10 @@ export function useAppCommands({
       case 'new-session':
         void createSession()
         setView('chat')
+        return
+      case 'new-analysis':
+        setView('chat')
+        setAnalysisStartOpen(true)
         return
       case 'close-preview':
         // 逐层退出：设置页开着就先回对话，再关预览。没有可关的东西时

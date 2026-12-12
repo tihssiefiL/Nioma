@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { SessionInfo } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
+import { analysisStartOpenAtom } from '../atoms/app-view-atoms'
 import { evictSessionChat } from '../atoms/chat-atoms'
 import { dropComposerDraftAtom, draftsAtom } from '../atoms/ui-atoms'
 import {
@@ -25,6 +26,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   ChildSessionIcon,
+  ExpertsIcon,
   StarIcon,
   TrashIcon,
   UnarchiveIcon,
@@ -117,7 +119,7 @@ export function SessionList(): React.JSX.Element {
   const projects = useAtomValue(projectsAtom)
   /** 是否在“归档视图”：归档列表铺满整个会话区，带返回入口。 */
   const [archiveView, setArchiveView] = useState(false)
-  const [analysisOpen, setAnalysisOpen] = useState(false)
+  const [analysisOpen, setAnalysisOpen] = useAtom(analysisStartOpenAtom)
   /**
    * 刚刚发生的归档操作，在列表顶部留一条说明。
    *
@@ -472,12 +474,13 @@ export function SessionList(): React.JSX.Element {
             <Tooltip label="需求分析：多位专家评估后汇总成实施计划">
               <button
                 type="button"
-                className="ghost"
+                className="ghost analysis-entry"
                 onClick={() => setAnalysisOpen(true)}
                 aria-label="新建需求分析"
                 title="新建需求分析"
               >
-                <ChildSessionIcon />
+                <ExpertsIcon />
+                <span>需求分析</span>
               </button>
             </Tooltip>
           ) : null}
@@ -525,7 +528,15 @@ export function SessionList(): React.JSX.Element {
           </div>
         </>
       ) : visible.length === 0 ? (
-        <p className="muted projects-empty">{emptyText}</p>
+        <div className="projects-empty">
+          <p className="muted">{emptyText}</p>
+          {/* 空项目是发现功能的最好时机：直接给一个发起入口。 */}
+          {mode === 'agent' && projects.length > 0 ? (
+            <button type="button" className="link-button" onClick={() => setAnalysisOpen(true)}>
+              或者，发起一次需求分析
+            </button>
+          ) : null}
+        </div>
       ) : (
         <div className="session-groups">
           {recent.length === 0 ? (

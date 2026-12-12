@@ -138,6 +138,17 @@ export function UnarchiveIcon({ className }: { className?: string }): React.JSX.
   )
 }
 
+/** 需求分析：两点微光汇向一张计划卡片，区别于「子会话」的嵌套方框。 */
+export function ExpertsIcon({ className }: { className?: string }): React.JSX.Element {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" strokeWidth="1.8" {...base} className={className} aria-hidden="true">
+      <path d="M12 3.2l1.5 3.8 3.8 1.5-3.8 1.5L12 13.8l-1.5-3.8L6.7 8.5l3.8-1.5z" />
+      <path d="M6 17.5h12" />
+      <path d="M8.5 17.5v2.2M15.5 17.5v2.2" />
+    </svg>
+  )
+}
+
 /** 子会话：两个嵌套的方框，表示“在主会话里派生出的独立会话”。 */
 export function ChildSessionIcon({ className }: { className?: string }): React.JSX.Element {
   return (

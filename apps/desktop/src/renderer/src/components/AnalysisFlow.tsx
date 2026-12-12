@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useSetAtom } from 'jotai'
 import { activeSessionIdAtom } from '../atoms/session-atoms'
+import { setAnalysisAttention } from '../atoms/session-status-atoms'
 import type {
   AnalysisProposal,
   AnalysisStage,
@@ -10,8 +11,13 @@ import type {
   PlanVersion,
   SessionInfo,
 } from '@nioma/protocol'
-import { MAX_ANALYSIS_ROUNDS, MAX_EXPERTS_PER_ANALYSIS, resolveTaskOwnerId } from '@nioma/protocol'
-import { CheckboxGroup, Input, Modal, Select, StringList, Textarea, confirm, notify } from '../ui'
+import {
+  MAX_ANALYSIS_ROUNDS,
+  MAX_EXPERTS_PER_ANALYSIS,
+  TASK_CANCELLED_BY_ANALYSIS,
+  resolveTaskOwnerId,
+} from '@nioma/protocol'
+import { Checkbox, CheckboxGroup, Input, Modal, Select, StringList, Textarea, confirm, notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
 import { diffPlanTasks } from '../lib/plan-diff'
 import { MarkdownPreview } from './FilePreview'
@@ -282,6 +288,8 @@ function PlanBody({
 }): React.JSX.Element {
   const plan = version.plan
   const expertList = Object.values(experts)
+  // 长计划默认展开会把页面拉得很长；给一个「只看标题」开关，便于快速扫任务清单。
+  const [compact, setCompact] = useState(false)
   return (
     <div className="analysis-plan">
       <div className="analysis-plan-head">
@@ -339,7 +347,18 @@ function PlanBody({
       ) : null}
 
       <section className="analysis-section">
-        <h4>实施任务（{plan.tasks.length}）</h4>
+        <h4>
+          实施任务（{plan.tasks.length}）
+          {plan.tasks.length > 3 ? (
+            <button
+              type="button"
+              className="link-button analysis-task-toggle"
+              onClick={() => setCompact((value) => !value)}
+            >
+              {compact ? '展开详情' : '只看标题'}
+            </button>
+          ) : null}
+        </h4>
         {plan.tasks.length === 0 ? (
           <p className="muted">计划里没有任务，可能需要重新生成。</p>
         ) : (
@@ -364,7 +383,9 @@ function PlanBody({
                     </button>
                   ) : null}
                 </div>
-                <p className="muted">{task.objective}</p>
+                {compact ? null : (
+                  <>
+                    <p className="muted">{task.objective}</p>
                 {/* 预期产出与验收分条列出：join('；') 会把四五条挤成一坨，
                     扫读时找不到边界。reason 是子会话的排障原文，可能带
                     Markdown 标记，默认收起在 details 里，需要排查再展开。 */}
@@ -410,6 +431,8 @@ function PlanBody({
                     </>
                   ) : null}
                 </dl>
+                  </>
+                )}
               </li>
             ))}
           </ol>
@@ -488,11 +511,24 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
   const [versionView, setVersionView] = useState<number | null>(null)
   /** 正在编辑的任务草稿；null 表示关闭。 */
   const [taskEdit, setTaskEdit] = useState<{ taskId: string; draft: TaskDraft } | null>(null)
+  /** 确认计划时勾选要执行的任务 id；null 表示未打开确认弹窗。 */
+  const [approveDraft, setApproveDraft] = useState<string[] | null>(null)
 
   const load = useCallback(async () => {
     try {
-      setState(await window.nioma.analysis.state(session.id))
+      const next = await window.nioma.analysis.state(session.id)
+      setState(next)
       setError(null)
+      // 打开会话时也登记一次注意力阶段：重启后还没有推送，靠这里补上。
+      setAnalysisAttention(
+        session.id,
+        next.stage === 'awaiting_approval' ||
+          next.stage === 'verifying' ||
+          next.stage === 'failed' ||
+          next.stage === 'completed'
+          ? next.stage
+          : null,
+      )
     } catch (failure) {
       setError(formatIpcError(failure, '读取分析状态失败'))
     }
@@ -528,14 +564,18 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
     [session.id, load],
   )
 
+  // `act` 返回是否成功：失败时调用方不能把用户写的内容清空——
+  // 一次分钟级操作已经失败，再丢掉刚写的追问/意见会直接劝退用户。
   const act = useCallback(
-    async (run: () => Promise<AnalysisState>) => {
+    async (run: () => Promise<AnalysisState>): Promise<boolean> => {
       setBusy(true)
       setError(null)
       try {
         setState(await run())
+        return true
       } catch (failure) {
         setError(formatIpcError(failure))
+        return false
       } finally {
         setBusy(false)
         void load()
@@ -588,10 +628,24 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
    */
   const inProgress = state?.stage === 'planning' || pendingExpertIds.length > 0
   const elapsed = useElapsed(live && inProgress && state ? state.updatedAt : null)
-  const retryable = useMemo(
+  // 可恢复的任务：失败/阻塞，以及因整次分析被取消而停下（不是审批时跳过的）。
+  // 可恢复的任务：失败/阻塞，以及因整次分析被取消而停下（不是审批时跳过的）。
+  const retryableTasks = useMemo(
     () =>
       (state?.plan?.plan.tasks ?? []).filter(
-        (task) => task.status === 'failed' || task.status === 'blocked',
+        (task) =>
+          task.status === 'failed' ||
+          task.status === 'blocked' ||
+          (task.status === 'cancelled' && task.reason === TASK_CANCELLED_BY_ANALYSIS),
+      ),
+    [state],
+  )
+  const retryable = retryableTasks.length
+  // 暂停时还有任务在跑：继续要先等这一波结束。
+  const inFlightTasks = useMemo(
+    () =>
+      (state?.plan?.plan.tasks ?? []).filter(
+        (task) => task.status === 'running' || task.status === 'queued',
       ).length,
     [state],
   )
@@ -622,34 +676,51 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
 
   async function approve(): Promise<void> {
     if (!state?.plan) return
+    // 默认全选待执行任务；用户取消勾选的就作为「跳过」提交。
+    setApproveDraft(
+      state.plan.plan.tasks.filter((task) => task.status === 'pending').map((task) => task.id),
+    )
+  }
+
+  async function confirmApprove(): Promise<void> {
+    if (!state?.plan || approveDraft === null) return
+    const pendingIds = state.plan.plan.tasks
+      .filter((task) => task.status === 'pending')
+      .map((task) => task.id)
+    const skipped = pendingIds.filter((id) => !approveDraft.includes(id))
+    const done = await act(() =>
+      window.nioma.analysis.approve(session.id, state.plan!.version, skipped),
+    )
+    if (done) setApproveDraft(null)
+  }
+
+  async function revokeApproval(): Promise<void> {
     const ok = await confirm({
-      title: `确认实施计划 v${state.plan.version}？`,
-      content:
-        '确认后这一版会被锁定，之后的修改必须生成新版本并重新确认。确认本身不改动项目文件；下一步点「开始实施」才会按任务授权派发执行。',
-      okText: '确认计划',
-      tone: 'warn',
+      title: '撤销这次确认？',
+      content: '计划与任务保持不变，回到待确认；重新确认后才可开始实施。',
+      okText: '撤销确认',
     })
     if (!ok) return
-    await act(() => window.nioma.analysis.approve(session.id, state.plan!.version))
+    await act(() => window.nioma.analysis.revokeApproval(session.id))
   }
 
   async function ask(): Promise<void> {
     const trimmed = question.trim()
     if (!trimmed) return
-    await act(() =>
+    const done = await act(() =>
       window.nioma.analysis.ask({
         sessionId: session.id,
         question: trimmed,
         ...(askedIds.length > 0 ? { expertIds: askedIds } : {}),
       }),
     )
+    if (!done) return
     setQuestion('')
     setAskedIds([])
   }
 
   async function continuePlan(): Promise<void> {
     const trimmed = note.trim()
-    setShowNote(false)
     const ok = await confirm({
       title: '生成下一期计划？',
       content:
@@ -657,8 +728,10 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
       okText: '生成',
     })
     if (!ok) return
-    await act(() => window.nioma.analysis.continuePlan(session.id, trimmed))
-    setNote('')
+    setShowNote(false)
+    const done = await act(() => window.nioma.analysis.continuePlan(session.id, trimmed))
+    if (done) setNote('')
+    else setShowNote(true)
   }
 
   async function applyRoster(): Promise<void> {
@@ -693,7 +766,7 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
       okText: '保存',
     })
     if (!ok) return
-    await act(() =>
+    const done = await act(() =>
       window.nioma.analysis.editTask({
         sessionId: session.id,
         taskId,
@@ -708,26 +781,50 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
         },
       }),
     )
-    setTaskEdit(null)
+    // 保存失败时保住草稿：重新打开表单比让用户重填整张表便宜得多。
+    if (done) setTaskEdit(null)
   }
 
   async function requestChanges(): Promise<void> {
     const trimmed = note.trim()
+    if (!trimmed) return
     setShowNote(false)
-    await act(() => window.nioma.analysis.requestChanges(session.id, trimmed))
-    setNote('')
+    const done = await act(() => window.nioma.analysis.requestChanges(session.id, trimmed))
+    if (done) setNote('')
+    else setShowNote(true)
   }
 
   async function cancel(): Promise<void> {
+    const running = stage === 'executing' || stage === 'verifying'
     const ok = await confirm({
-      title: '取消这次需求分析？',
-      content: '已产生的专家提案与计划版本会保留，不会自动删除。',
-      okText: '取消分析',
+      title: running ? '终止这次执行？' : '取消这次需求分析？',
+      content: running
+        ? '正在运行的任务会被中断，已经写入的项目文件不会回滚。已产生的提案与计划版本会保留；之后可以用「继续执行」接着做。'
+        : '已产生的专家提案与计划版本会保留，不会自动删除；之后可以用「继续执行」接着做。',
+      okText: running ? '终止执行' : '取消分析',
       cancelText: '继续',
       tone: 'danger',
     })
     if (!ok) return
     await act(() => window.nioma.analysis.cancel(session.id))
+  }
+
+  async function pauseExecution(): Promise<void> {
+    await act(() => window.nioma.analysis.pause(session.id))
+  }
+
+  async function resumeExecution(): Promise<void> {
+    await act(() => window.nioma.analysis.resume(session.id))
+  }
+
+  async function acceptVerification(): Promise<void> {
+    const ok = await confirm({
+      title: '确认验收？',
+      content: '确认后这次分析标记为已完成。验收只改变分析状态，不改动项目文件。',
+      okText: '确认验收',
+    })
+    if (!ok) return
+    await act(() => window.nioma.analysis.acceptVerification(session.id))
   }
 
   async function startExecution(): Promise<void> {
@@ -743,6 +840,24 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
   }
 
   async function retryTasks(): Promise<void> {
+    const titles = retryableTasks.map((task) => task.title)
+    const listed =
+      titles.length > 5
+        ? `${titles.slice(0, 5).join('、')} 等 ${titles.length} 项`
+        : titles.join('、')
+    // 重跑不幂等：已执行过的任务可能已经把文件改了一半。这里不替你判断工作区，
+    // 而是把「重跑哪些、哪几项跑过」摆出来，把判断交给你。
+    const ranBefore = retryableTasks.filter((task) => task.childSessionId).length
+    const ok = await confirm({
+      title: stage === 'cancelled' ? '继续执行？' : '重试这些任务？',
+      content:
+        stage === 'cancelled'
+          ? `会恢复这些任务并继续执行：${listed}。审批时跳过的任务不会恢复。`
+          : `会重新派发：${listed}。${ranBefore > 0 ? `其中 ${ranBefore} 项此前已经执行过，产物可能已部分落地；` : ''}重试可能重复修改文件，建议先取消、点开任务行核对上一次的执行结果。旧执行会话会收进「归档」。`,
+      okText: stage === 'cancelled' ? '继续执行' : '重试',
+      tone: 'warn',
+    })
+    if (!ok) return
     await act(() => window.nioma.analysis.retryTasks(session.id))
   }
 
@@ -854,7 +969,8 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                   ))}
                 </ul>
                 <p className="muted analysis-live-foot">
-                  点击任务行可以打开对应的执行子会话查看过程与产物。
+                  点击任务行可以打开对应的执行子会话查看过程与产物。任务按依赖分波派发：
+                  同一波内只允许一个写任务，状态在每波结束时统一更新。
                 </p>
               </section>
             ) : null}
@@ -903,11 +1019,32 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
               </div>
               <div role="tabpanel" className="analysis-tab-panel">
                 {selectedProposal ? (
-                  <ProposalCard
-                    proposal={selectedProposal}
-                    stale={staleIds.has(selectedProposal.expertId)}
-                    wide
-                  />
+                  <>
+                    <ProposalCard
+                      proposal={selectedProposal}
+                      stale={staleIds.has(selectedProposal.expertId)}
+                      wide
+                    />
+                    {selectedProposal.status !== 'ok' &&
+                    (stage === 'analyzing' || stage === 'failed') ? (
+                      <button
+                        type="button"
+                        className="ghost"
+                        onClick={() =>
+                          void act(() =>
+                            window.nioma.analysis.retryProposal(
+                              session.id,
+                              selectedProposal.expertId,
+                            ),
+                          )
+                        }
+                        disabled={busy}
+                        title="只重派这位专家，不消耗讨论轮次"
+                      >
+                        重新评估这位专家
+                      </button>
+                    ) : null}
+                  </>
                 ) : (
                   <p className="muted">
                     {live
@@ -992,6 +1129,11 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
             {state.report ? (
               <section className="analysis-section">
                 <h4>执行报告</h4>
+                {stage === 'verifying' ? (
+                  <p className="muted">
+                    子会话都已报完成，但「跑完」不等于「验收通过」：请按下面的报告核对结果，确认无误后点「确认验收」。
+                  </p>
+                ) : null}
                 {/* 报告是结构化 Markdown（标题/列表/未执行验证项），按 Markdown 渲染；
                     analysis-raw 只留给真正的模型原文。 */}
                 <MarkdownPreview content={state.report} name="执行报告" />
@@ -1015,8 +1157,11 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                           </span>
                           {previous ? (
                             <span className="muted analysis-version-diff">
-                              较 v{version.version - 1}：新增 {diff.added.length} · 删除{' '}
+                              较 v{previous.version}：新增 {diff.added.length} · 删除{' '}
                               {diff.removed.length}
+                              {diff.modified.length > 0
+                                ? ` · 内容变化 ${diff.modified.length}`
+                                : ''}
                             </span>
                           ) : null}
                           <button
@@ -1053,7 +1198,7 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
               resize="none"
               disabled={working}
             />
-            <button type="button" className="ghost" onClick={() => void requestChanges()} disabled={working}>
+            <button type="button" className="ghost" onClick={() => void requestChanges()} disabled={working || !note.trim()}>
               提交修改
             </button>
             <button type="button" className="ghost" onClick={() => setShowNote(false)} disabled={working}>
@@ -1191,6 +1336,9 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
               <button type="button" className="ghost" onClick={() => void exportPlan()}>
                 导出计划
               </button>
+              <button type="button" className="ghost" onClick={() => void revokeApproval()} disabled={busy}>
+                撤销确认
+              </button>
               <button
                 type="button"
                 className="primary"
@@ -1203,9 +1351,66 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
             </>
           ) : null}
 
-          {stage === 'executing' ? <span className="muted">正在按计划派发执行任务…</span> : null}
+          {stage === 'executing' ? (
+            <>
+              <span className="muted">正在按计划派发执行任务…</span>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => void pauseExecution()}
+                disabled={busy}
+                title="当前波次跑完后暂停，不中断正在跑的子会话"
+              >
+                暂停
+              </button>
+            </>
+          ) : null}
 
-          {stage === 'failed' || stage === 'completed' ? (
+          {stage === 'paused' ? (
+            <>
+              <span className="muted">
+                {inFlightTasks > 0 ? '当前波次还在执行，结束后才能继续…' : '已暂停，可以继续或取消。'}
+              </span>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => void exportPlan()}
+              >
+                导出计划
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void resumeExecution()}
+                disabled={busy || inFlightTasks > 0}
+                title={
+                  inFlightTasks > 0 ? '等当前波次结束后再继续' : '接着派发剩余待执行任务'
+                }
+              >
+                继续执行
+              </button>
+            </>
+          ) : null}
+
+          {stage === 'verifying' ? (
+            <>
+              <span className="muted">任务已全部跑完，核对执行报告后确认验收。</span>
+              <button type="button" className="ghost" onClick={() => void exportPlan()}>
+                导出计划
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void acceptVerification()}
+                disabled={busy}
+                title="确认执行结果，把这次分析标记为已完成"
+              >
+                确认验收
+              </button>
+            </>
+          ) : null}
+
+          {stage === 'failed' || stage === 'completed' || stage === 'cancelled' ? (
             <>
               {stage === 'completed' && !showNote ? (
                 <button type="button" className="ghost" onClick={() => setShowNote(true)} disabled={working}>
@@ -1218,20 +1423,24 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
             </>
           ) : null}
 
-          {retryable > 0 ? (
+          {retryable > 0 && (stage === 'failed' || stage === 'completed' || stage === 'cancelled') ? (
             <button
               type="button"
               className="ghost"
               onClick={() => void retryTasks()}
               disabled={busy}
-              title="重试失败或阻塞的任务；不会自动重试"
+              title={
+                stage === 'cancelled'
+                  ? '恢复因取消而停下的任务并继续执行；审批时跳过的任务不会恢复'
+                  : '重试失败或阻塞的任务；不会自动重试'
+              }
             >
-              重试失败任务（{retryable}）
+              {stage === 'cancelled' ? `继续执行（${retryable}）` : `重试失败任务（${retryable}）`}
             </button>
           ) : null}
 
           {stage !== 'cancelled' && stage !== 'approved' && stage !== 'completed' ? (
-            <button type="button" className="ghost danger" onClick={() => void cancel()} disabled={busy}>
+            <button type="button" className="ghost danger" onClick={() => void cancel()}>
               {stage === 'executing' || stage === 'verifying' ? '终止执行' : '取消分析'}
             </button>
           ) : null}
@@ -1370,6 +1579,65 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
       </Modal>
 
       <Modal
+        open={approveDraft !== null}
+        onClose={() => setApproveDraft(null)}
+        title={state?.plan ? `确认实施计划 v${state.plan.version}` : '确认实施计划'}
+        description="勾选要执行的任务；取消勾选的任务会被标记为跳过，不参与派发。确认本身不改动项目文件，下一步点「开始实施」才会派发执行。"
+        size="lg"
+        footer={
+          <>
+            <button
+              type="button"
+              className="ui-button ui-button-ghost"
+              onClick={() => setApproveDraft(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="ui-button ui-button-primary"
+              disabled={busy || approveDraft === null || approveDraft.length === 0}
+              onClick={() => void confirmApprove()}
+            >
+              确认计划
+            </button>
+          </>
+        }
+      >
+        {state?.plan ? (
+          <div className="analysis-approve">
+            {state.plan.plan.tasks
+              .filter((task) => task.status === 'pending')
+              .map((task) => (
+                <Checkbox
+                  key={task.id}
+                  checked={approveDraft?.includes(task.id) ?? false}
+                  onChange={(next) =>
+                    setApproveDraft((prev) => {
+                      const base = (prev ?? []).filter((id) => id !== task.id)
+                      return next ? [...base, task.id] : base
+                    })
+                  }
+                  description={`${task.writeScope === 'project' ? '可写项目' : '只读'} · ${task.objective}`}
+                >
+                  {task.id} {task.title}
+                </Checkbox>
+              ))}
+            <p className="muted">
+              {state.plan.plan.tasks.filter((task) => task.status === 'pending').length -
+                (approveDraft?.length ?? 0) >
+              0
+                ? `将跳过 ${
+                    state.plan.plan.tasks.filter((task) => task.status === 'pending').length -
+                    (approveDraft?.length ?? 0)
+                  } 项任务。跳过被依赖的任务会连带阻塞后续任务。`
+                : '将执行全部待执行任务。'}
+            </p>
+          </div>
+        ) : null}
+      </Modal>
+
+      <Modal
         open={versionView !== null}
         onClose={() => setVersionView(null)}
         title={viewedVersion ? `实施计划 v${viewedVersion.version}` : '实施计划'}
@@ -1403,6 +1671,11 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                   ))}
                   {viewedDiff.removed.map((title) => (
                     <li key={`remove-${title}`}>删除：{title}</li>
+                  ))}
+                  {viewedDiff.modified.map((item) => (
+                    <li key={`mod-${item.title}`}>
+                      变更：{item.title}（{item.fields.join('、')}）
+                    </li>
                   ))}
                 </ul>
               </section>

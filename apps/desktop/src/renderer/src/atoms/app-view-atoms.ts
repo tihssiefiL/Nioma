@@ -10,6 +10,14 @@ import type { AppView } from '../lib/app-commands'
  */
 export const appViewAtom = atom<AppView>('chat')
 
+/**
+ * 需求分析弹窗是否打开。
+ *
+ * 从 `SessionList` 的局部 state 提出来：菜单/快捷键命令在 `useAppCommands`
+ * 里分发，和侧栏不在同一棵子树，没有 atom 就只能靠 prop 一路透传。
+ */
+export const analysisStartOpenAtom = atom<boolean>(false)
+
 /** 设置页分区；支持从别处（如专家空状态）直达某个分区。 */
 export type SettingsSection =
   | 'appearance'

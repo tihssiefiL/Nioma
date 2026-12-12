@@ -29,14 +29,44 @@ export const sessionStatusStyleAtom = atomWithStorage<SessionStatusStyle>(
  */
 export const unviewedSessionsAtom = atom<Set<string>>(new Set<string>())
 
+/**
+ * 需要用户注意的需求分析会话阶段。
+ *
+ * 与 unviewed 一样只在内存：它表达的是「主进程推送的最新阶段」，重启后
+ * 逢会话被打开时重新登记（`AnalysisFlow` 加载时会写入）。
+ */
+export const analysisAttentionAtom = atom<
+  Map<string, 'awaiting_approval' | 'verifying' | 'failed' | 'completed'>
+>(new Map())
+
 /** Every session that needs a sidebar indicator; idle sessions are absent. */
 export const sessionIndicatorAtom = atom<Map<string, SessionIndicatorStatus>>((get) =>
   deriveSessionIndicators({
     chats: get(sessionChatsAtom),
     pending: get(pendingInteractionsAtom),
     unviewed: get(unviewedSessionsAtom),
+    analysis: get(analysisAttentionAtom),
   }),
 )
+
+/** 更新一个分析会话的注意力阶段；传 null 表示它不再需要提醒。 */
+export function setAnalysisAttention(
+  sessionId: string,
+  stage: 'awaiting_approval' | 'verifying' | 'failed' | 'completed' | null,
+): void {
+  const current = store().get(analysisAttentionAtom)
+  if (stage === null) {
+    if (!current.has(sessionId)) return
+    const next = new Map(current)
+    next.delete(sessionId)
+    store().set(analysisAttentionAtom, next)
+    return
+  }
+  if (current.get(sessionId) === stage) return
+  const next = new Map(current)
+  next.set(sessionId, stage)
+  store().set(analysisAttentionAtom, next)
+}
 
 function store() {
   return getDefaultStore()

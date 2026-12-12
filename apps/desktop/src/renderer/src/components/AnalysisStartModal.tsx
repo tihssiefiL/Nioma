@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useSetAtom, useAtomValue } from 'jotai'
-import type { ExpertProfile, ProjectInfo } from '@nioma/protocol'
+import type { ChannelPublic, ExpertProfile, ProjectInfo } from '@nioma/protocol'
 import { MAX_EXPERTS_PER_ANALYSIS, ANALYSIS_REQUIREMENT_LIMIT } from '@nioma/protocol'
 import { Modal, Select, Textarea, notify } from '../ui'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
@@ -9,6 +9,7 @@ import { formatIpcError } from '../lib/ipc-error'
 import { activeProjectIdAtom } from '../atoms/project-atoms'
 import { recommendExpertIds } from '../lib/expert-match'
 import { ExpertPicker } from './ExpertPicker'
+import { ModelSelector } from './ModelSelector'
 
 export interface AnalysisStartModalProps {
   open: boolean
@@ -35,6 +36,10 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
   const [experts, setExperts] = useState<ExpertProfile[] | null>(null)
   const [projects, setProjects] = useState<ProjectInfo[]>([])
   const [projectId, setProjectId] = useState<string>('')
+  const [channels, setChannels] = useState<ChannelPublic[] | null>(null)
+  /** null 表示跟随默认渠道（渠道列表第一个）；用户选过之后固定。 */
+  const [channelId, setChannelId] = useState<string | null>(null)
+  const [modelId, setModelId] = useState<string | null>(null)
   /** null 表示跟随推荐；用户手动增删后变为固定选择。 */
   const [manualSelection, setManualSelection] = useState<string[] | null>(null)
   const [requirement, setRequirement] = useState('')
@@ -65,6 +70,23 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
     }
   }, [open, activeProjectId])
 
+  // 渠道列表单独加载：模型选择是可选增强，拉取失败不该阻塞创建。
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    void window.nioma.channels
+      .list()
+      .then((list) => {
+        if (!cancelled) setChannels(list)
+      })
+      .catch(() => {
+        if (!cancelled) setChannels([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open])
+
   const enabledExperts = useMemo(() => experts ?? [], [experts])
   const recommended = useMemo(
     () => recommendExpertIds(requirement, enabledExperts),
@@ -87,6 +109,13 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
 
   const canSubmit = !blocker && !submitting
 
+  // 没选时跟随默认渠道，与服务端的缺省规则一致；选过就固定。
+  const effectiveChannelId = channelId ?? channels?.[0]?.id ?? null
+  const effectiveChannel = channels?.find((channel) => channel.id === effectiveChannelId)
+  const effectiveModelId =
+    modelId ??
+    (channelId && effectiveChannel ? (effectiveChannel.models[0] ?? null) : null)
+
   function toggleExpert(id: string, checked: boolean): void {
     const next = checked
       ? selected.includes(id) || selected.length >= MAX_EXPERTS_PER_ANALYSIS
@@ -105,6 +134,10 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
         projectId,
         requirement: requirement.trim(),
         expertIds: selected,
+        // 未选时交给服务端缺省（渠道列表第一个）；选了就锁定到这次分析。
+        ...(channelId && effectiveChannelId
+          ? { channelId: effectiveChannelId, ...(effectiveModelId ? { modelId: effectiveModelId } : {}) }
+          : {}),
       })
       // 侧栏与主区都按会话记录走：先把新会话拉进来，再切过去。
       setSessions(await window.nioma.session.list())
@@ -184,6 +217,23 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
             aria-label="项目"
           />
         </label>
+
+        <div className="analysis-field">
+          <span className="analysis-field-label">模型</span>
+          <ModelSelector
+            channels={channels}
+            selectedChannelId={effectiveChannelId}
+            selectedModelId={effectiveModelId}
+            disabled={submitting}
+            onSelect={(nextChannelId, nextModelId) => {
+              setChannelId(nextChannelId)
+              setModelId(nextModelId)
+            }}
+          />
+          <span className="analysis-field-hint muted">
+            专家评估与计划汇总都用这个模型；一次分析会有多次调用，模型质量直接影响结论。
+          </span>
+        </div>
 
         <div className="analysis-field">
           <span className="analysis-field-label analysis-field-row">

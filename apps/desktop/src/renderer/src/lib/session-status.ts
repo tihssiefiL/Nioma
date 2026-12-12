@@ -36,6 +36,16 @@ export interface SessionIndicatorInput {
   pending: readonly InteractionRequest[]
   /** Sessions whose last finished turn the user has not looked at. */
   unviewed: ReadonlySet<string>
+  /**
+   * 需求分析会话里需要用户注意的阶段。
+   *
+   * 报四种：等你确认计划或验收（映射为 blocked、「待回复」）、失败、已完成。
+   * 评估与执行中不报：那些有自己在跑的过程，少一个噪声信号。
+   */
+  analysis?: ReadonlyMap<
+    string,
+    'awaiting_approval' | 'verifying' | 'failed' | 'completed'
+  >
 }
 
 /** The session a pending interaction belongs to. */
@@ -59,6 +69,18 @@ export function deriveSessionIndicators(input: SessionIndicatorInput): Map<strin
   for (const request of input.pending) {
     const sessionId = interactionSessionId(request)
     if (sessionId) map.set(sessionId, 'blocked')
+  }
+
+  // 需求分析：计划等你确认、执行完等你验收，是最该被看见的两刻，
+  // 复用 blocked「待回复」的语义与样式。
+  for (const [sessionId, stage] of input.analysis ?? []) {
+    if (stage === 'awaiting_approval' || stage === 'verifying') {
+      if (!map.has(sessionId)) map.set(sessionId, 'blocked')
+    } else if (stage === 'failed') {
+      if (!map.has(sessionId)) map.set(sessionId, 'failed')
+    } else if (stage === 'completed') {
+      if (!map.has(sessionId)) map.set(sessionId, 'completed')
+    }
   }
 
   for (const [sessionId, chat] of input.chats) {

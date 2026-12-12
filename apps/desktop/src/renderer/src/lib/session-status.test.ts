@@ -110,4 +110,44 @@ describe('deriveSessionIndicators', () => {
     })
     expect(map.has('s1')).toBe(false)
   })
+
+  // 需求分析不走 run.finished，要靠自己的阶段上报才会亮。
+  it('shows a blocked badge while an analysis plan waits for approval', () => {
+    const map = deriveSessionIndicators({
+      chats: new Map(),
+      pending: [],
+      unviewed: new Set(),
+      analysis: new Map([
+        ['a1', 'awaiting_approval' as const],
+        // 验收同样是「等你」：执行完了但还没确认不能算完成。
+        ['a2', 'verifying' as const],
+      ]),
+    })
+    expect(map.get('a1')).toBe('blocked')
+    expect(map.get('a2')).toBe('blocked')
+  })
+
+  it('reports failed and completed analysis sessions', () => {
+    const map = deriveSessionIndicators({
+      chats: new Map(),
+      pending: [],
+      unviewed: new Set(),
+      analysis: new Map([
+        ['a1', 'failed' as const],
+        ['a2', 'completed' as const],
+      ]),
+    })
+    expect(map.get('a1')).toBe('failed')
+    expect(map.get('a2')).toBe('completed')
+  })
+
+  it('lets a pending interaction outrank an analysis badge', () => {
+    const map = deriveSessionIndicators({
+      chats: new Map(),
+      pending: [approval('a1')],
+      unviewed: new Set(),
+      analysis: new Map([['a1', 'completed' as const]]),
+    })
+    expect(map.get('a1')).toBe('blocked')
+  })
 })

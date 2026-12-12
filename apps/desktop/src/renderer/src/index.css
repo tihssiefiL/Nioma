@@ -2002,12 +2002,32 @@ button.danger:hover {
   cursor: pointer;
 }
 
+/* 需求分析入口：带文字，免得用户把图标误认成「子会话」。
+   头部默认是大写小字，这里要抵消掉。 */
+.projects-header .analysis-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: auto;
+  height: auto;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+  letter-spacing: 0;
+  text-transform: none;
+  cursor: pointer;
+}
+
+.projects-header .analysis-entry:hover {
+  color: var(--text);
+}
+
 /* 新建项目对话框：名称与位置两行；位置行展示完整路径，过长省略。 */
 .project-create-form {
   display: grid;
   gap: 14px;
 }
-
 .project-create-field {
   display: grid;
   gap: 6px;
@@ -2070,6 +2090,14 @@ button.ghost:hover {
 
 .projects-empty {
   margin: 4px 6px;
+  font-size: 12px;
+}
+
+.projects-empty p {
+  margin: 0 0 6px;
+}
+
+.projects-empty .link-button {
   font-size: 12px;
 }
 
@@ -10285,8 +10313,26 @@ body.is-resizing .workspace {
   font-size: 11.5px;
 }
 
+/* 任务列表的紧凑开关：贴在标题行右侧，不占单独一行。 */
+.analysis-task-toggle {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 400;
+}
+
 .analysis-task-form {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+/* 确认计划的勾选列表：任务之间留出间距，底部提示单独一行。 */
+.analysis-approve {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.analysis-approve .muted {
+  margin: 0;
 }

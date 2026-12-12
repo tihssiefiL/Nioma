@@ -238,20 +238,34 @@ describe('AnalysisFlow', () => {
 
   it('passes the current plan version when approving', async () => {
     const bridge = installBridge(state())
-    // ConfirmHost 在真实应用里由 App 挂载；审批必须过一道二次确认。
-    render(
-      <>
-        <ConfirmHost />
-        <AnalysisFlow session={session} />
-      </>,
-    )
+    render(<AnalysisFlow session={session} />)
+    await waitFor(() => expect(screen.getByText('等待确认')).toBeTruthy())
+
+    // 「确认计划」先打开勾选弹窗（默认全选），再在弹窗里确认。
+    fireEvent.click(screen.getByRole('button', { name: '确认计划' }))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认计划' }))
+
+    // 没有取消勾选任何任务 → 跳过列表为空。
+    await waitFor(() => expect(bridge.approve).toHaveBeenCalledWith('s1', 3, []))
+  })
+
+  it('reports unchecked tasks as skipped when approving', async () => {
+    const bridge = installBridge(state())
+    render(<AnalysisFlow session={session} />)
     await waitFor(() => expect(screen.getByText('等待确认')).toBeTruthy())
 
     fireEvent.click(screen.getByRole('button', { name: '确认计划' }))
-    const dialogButtons = await screen.findAllByRole('button', { name: '确认计划' })
-    fireEvent.click(dialogButtons[dialogButtons.length - 1]!)
+    const dialog = await screen.findByRole('dialog')
+    // 取消勾选唯一的任务会让确认按钮禁用：先验证这个保护。
+    fireEvent.click(within(dialog).getByRole('checkbox'))
+    expect(within(dialog).getByRole('button', { name: '确认计划' }).hasAttribute('disabled')).toBe(
+      true,
+    )
+    fireEvent.click(within(dialog).getByRole('checkbox'))
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认计划' }))
 
-    await waitFor(() => expect(bridge.approve).toHaveBeenCalledWith('s1', 3))
+    await waitFor(() => expect(bridge.approve).toHaveBeenCalledWith('s1', 3, []))
   })
 
   it('shows the execution report and offers an explicit retry', async () => {
@@ -270,7 +284,12 @@ describe('AnalysisFlow', () => {
       },
     })
     const bridge = installBridge(seed)
-    render(<AnalysisFlow session={session} />)
+    render(
+      <>
+        <ConfirmHost />
+        <AnalysisFlow session={session} />
+      </>,
+    )
 
     await waitFor(() => expect(screen.getByText('执行报告')).toBeTruthy())
     // 阶段徽标与任务标签都写「失败」，两处都该有。
@@ -279,6 +298,10 @@ describe('AnalysisFlow', () => {
     expect(screen.getByText('类型检查不通过')).toBeTruthy()
 
     fireEvent.click(screen.getByRole('button', { name: /重试失败任务/ }))
+    // 重试会二次确认，并把要重跑的任务列出来（判断交给用户）。
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText(/重新派发：加面板/)).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole('button', { name: '重试' }))
     await waitFor(() => expect(bridge.retryTasks).toHaveBeenCalledWith('s1'))
   })
 

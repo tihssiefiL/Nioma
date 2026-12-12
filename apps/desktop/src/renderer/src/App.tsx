@@ -20,7 +20,11 @@ import {
   mergeInteractions,
   removeInteraction,
 } from './atoms/interaction-atoms'
-import { markSessionUnviewed, markSessionViewed } from './atoms/session-status-atoms'
+import {
+  markSessionUnviewed,
+  markSessionViewed,
+  setAnalysisAttention,
+} from './atoms/session-status-atoms'
 import { ChatView } from './components/ChatView'
 import { AnalysisFlow } from './components/AnalysisFlow'
 import { pushRuntimeEvent } from './atoms/chat-atoms'
@@ -197,6 +201,21 @@ export function App(): React.JSX.Element {
     }, 250)
     return () => window.clearTimeout(timer)
   }, [sidebarWidth, sidePanelWidth])
+
+  // 需求分析进入「等你看」的阶段时，侧栏要亮起来：它不走 run.finished，
+  // 不注册就完全没有注意力信号。只登记三种需要用户动作/检查的阶段。
+  useEffect(() => {
+    return window.nioma.analysis.onChanged((push) => {
+      const attention =
+        push.stage === 'awaiting_approval' ||
+        push.stage === 'verifying' ||
+        push.stage === 'failed' ||
+        push.stage === 'completed'
+          ? push.stage
+          : null
+      setAnalysisAttention(push.sessionId, attention)
+    })
+  }, [])
 
   // Human-in-the-loop dialogs: approvals and ask-user questions are delivered
   // as runtime events. Keep the subscription at app level (not inside chat) so
