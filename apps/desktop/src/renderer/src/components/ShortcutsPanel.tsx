@@ -9,14 +9,19 @@ import {
   type ShortcutId,
   type ShortcutState,
 } from '@nioma/protocol'
-import { notify, Select, ShortcutInput } from '../ui'
+import { Select, ShortcutInput } from '../ui'
 import { quitHoldMsAtom, quitModeAtom, shortcutRecordingAtom } from '../atoms/ui-atoms'
+import { quitKeyLabel } from '../lib/quit-exit'
+import { formatIpcError } from '../lib/ipc-error'
+import { notifySettingsSaved } from '../lib/settings-feedback'
 
-/** 退出方式：默认连按两次，长按更适合习惯按住不放的人。 */
-const QUIT_MODE_OPTIONS: ReadonlyArray<{ value: QuitMode; label: string; hint: string }> = [
-  { value: 'confirm', label: '连按两次 ⌘Q', hint: '第一次只提示，3 秒内再按一次才退出' },
-  { value: 'hold', label: '长按 ⌘Q', hint: '按住到设定时长才退出，松手即取消' },
-]
+/** 退出方式：默认连按两次，长按更适合习惯按住不放的人。键位随平台变（见 quitKeyLabel）。 */
+function quitModeOptions(quitKey: string): ReadonlyArray<{ value: QuitMode; label: string; hint: string }> {
+  return [
+    { value: 'confirm', label: `连按两次 ${quitKey}`, hint: '第一次只提示，3 秒内再按一次才退出' },
+    { value: 'hold', label: `长按 ${quitKey}`, hint: '按住到设定时长才退出，松手即取消' },
+  ]
+}
 
 /** 长按时长档位：用固定档位而不是自由输入，避免存进奇怪的数值。 */
 const QUIT_HOLD_OPTIONS = [
@@ -48,6 +53,7 @@ export function ShortcutsPanel(): React.JSX.Element {
   const [quitMode, setQuitMode] = useAtom(quitModeAtom)
   const [quitHoldMs, setQuitHoldMs] = useAtom(quitHoldMsAtom)
   const platform = window.nioma.platform
+  const quitKey = quitKeyLabel(platform)
 
   async function refreshSummon(): Promise<void> {
     setSummon(await window.nioma.shortcutState().catch(() => null))
@@ -57,7 +63,7 @@ export function ShortcutsPanel(): React.JSX.Element {
     void window.nioma.ui
       .get()
       .then((prefs) => setOverrides(prefs.shortcuts ?? {}))
-      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : '读取快捷键设置失败'))
+      .catch((cause: unknown) => setError(formatIpcError(cause, '读取快捷键设置失败')))
     void refreshSummon()
   }, [])
 
@@ -77,8 +83,9 @@ export function ShortcutsPanel(): React.JSX.Element {
       // 主进程会再清洗一遍（去重、回退撞车项），以它返回的结果为准。
       setOverrides(prefs.shortcuts ?? {})
       await refreshSummon()
+      notifySettingsSaved('快捷键已保存')
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '保存快捷键失败')
+      setError(formatIpcError(cause, '保存快捷键失败'))
     } finally {
       setBusy(false)
     }
@@ -111,7 +118,9 @@ export function ShortcutsPanel(): React.JSX.Element {
 
   async function resetAll(): Promise<void> {
     await persist({})
-    notify.success({ title: '已恢复默认快捷键' })
+    // 复用同一条防抖轻提示，但把文案换成更具体的「已恢复默认」：
+    // 后一次调用会顶掉 persist 排的待弹提示，仍然只弹一条。
+    notifySettingsSaved('已恢复默认快捷键')
   }
 
   /** 退出方式写回主进程；失败时把开关拨回原值，界面不撒谎。 */
@@ -123,9 +132,10 @@ export function ShortcutsPanel(): React.JSX.Element {
     try {
       const prefs = await window.nioma.ui.set({ quitMode: next })
       setQuitMode(prefs.quitMode ?? 'confirm')
+      notifySettingsSaved()
     } catch (cause) {
       setQuitMode(previous)
-      setError(cause instanceof Error ? cause.message : '保存退出方式失败')
+      setError(formatIpcError(cause, '保存退出方式失败'))
     }
   }
 
@@ -138,9 +148,10 @@ export function ShortcutsPanel(): React.JSX.Element {
     try {
       const prefs = await window.nioma.ui.set({ quitHoldMs: next })
       setQuitHoldMs(prefs.quitHoldMs ?? previous)
+      notifySettingsSaved()
     } catch (cause) {
       setQuitHoldMs(previous)
-      setError(cause instanceof Error ? cause.message : '保存长按时长失败')
+      setError(formatIpcError(cause, '保存长按时长失败'))
     }
   }
 
@@ -209,7 +220,8 @@ export function ShortcutsPanel(): React.JSX.Element {
 
       <div className="shortcut-footer">
         <p className="muted">
-          ⌘W 只关正在预览的文件，没有预览时什么都不做；关窗口用 ⇧⌘W。
+          {formatAccelerator(effective['close-preview'], platform)} 只关正在预览的文件，
+          没有预览时什么都不做；关窗口用 {formatAccelerator(effective['close-window'], platform)}。
           退出程序要确认一次（连按两次或长按，可在下方「退出程序」里切换）。
           菜单栏「文件 / 编辑 / 视图 / 窗口」里能看到同样的按键；全局唤起不进菜单，
           它由系统注册，任何应用前面都能用。
@@ -230,14 +242,15 @@ export function ShortcutsPanel(): React.JSX.Element {
         <div>
           <h2>退出程序</h2>
           <p className="muted">
-            macOS 把 ⌘Q 交给了系统菜单，所以退出行为由 Nioma 自己接管，改成需要确认的方式，
-            避免误按就丢掉正在跑的会话。两种方式都随改随生效；菜单里的「退出 Nioma」仍然可以点一下直接退出。
+            退出快捷键不挂在菜单上，而是由 Nioma 自己接管，这样能改成需要确认的方式，
+            避免误按就丢掉正在跑的会话。两种方式都随改随生效；菜单里的「退出 Nioma」
+            仍然可以点一下直接退出。
           </p>
         </div>
       </header>
 
       <div className="theme-options" role="radiogroup" aria-label="退出方式">
-        {QUIT_MODE_OPTIONS.map((option) => (
+        {quitModeOptions(quitKey).map((option) => (
           <button
             key={option.value}
             type="button"
@@ -257,7 +270,7 @@ export function ShortcutsPanel(): React.JSX.Element {
           <div className="setting-row">
             <div className="setting-row-text">
               <div className="setting-row-title">长按时长</div>
-              <div className="setting-row-hint">按住 ⌘Q 多久才退出；松手或窗口失焦都会取消</div>
+              <div className="setting-row-hint">按住 {quitKey} 多久才退出；松手或窗口失焦都会取消</div>
             </div>
             <div className="setting-row-actions">
               <Select

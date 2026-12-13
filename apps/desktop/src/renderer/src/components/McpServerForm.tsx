@@ -1,16 +1,15 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { McpProbeResult } from '@nioma/protocol'
 import { Checkbox, Input, KeyValueList, Select, StringList } from '../ui'
 import { buildMcpConfig, type McpFormState } from '../lib/mcp-form'
+import { formatIpcError } from '../lib/ipc-error'
 
 interface McpServerFormProps {
   initial: McpFormState
   onSaved: () => void
   onCancel: () => void
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : '操作失败'
+  /** 未保存修改上报：设置页据此在切分区/返回前拦截确认。 */
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 /**
@@ -18,12 +17,19 @@ function errorMessage(error: unknown): string {
  * is also the `mcp__<name>__<tool>` namespace; 「测试连接」 works on the form's
  * current values, so a definition can be checked before it is stored.
  */
-export function McpServerForm({ initial, onSaved, onCancel }: McpServerFormProps): React.JSX.Element {
+export function McpServerForm({ initial, onSaved, onCancel, onDirtyChange }: McpServerFormProps): React.JSX.Element {
   const [form, setForm] = useState<McpFormState>(initial)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [error, setError] = useState('')
   const [probe, setProbe] = useState<McpProbeResult | null>(null)
+
+  // 与打开时的快照逐字段比：没动过就不算脏，空表单切走不该拦人。
+  const dirty = JSON.stringify(form) !== JSON.stringify(initial)
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+    return () => onDirtyChange?.(false)
+  }, [dirty, onDirtyChange])
 
   const editing = Boolean(form.original)
 
@@ -41,7 +47,7 @@ export function McpServerForm({ initial, onSaved, onCancel }: McpServerFormProps
     try {
       setProbe(await window.nioma.mcp.test(buildMcpConfig(form)))
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setTesting(false)
     }
@@ -54,7 +60,7 @@ export function McpServerForm({ initial, onSaved, onCancel }: McpServerFormProps
       await window.nioma.mcp.save(buildMcpConfig(form))
       onSaved()
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setSaving(false)
     }

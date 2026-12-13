@@ -32,6 +32,7 @@ import {
   projectPreviewTab,
   prunePreviewTabsAtom,
   referencePreviewTab,
+  serializePreviewTabs,
   visiblePreviewTabs,
   type PreviewScope,
 } from '../atoms/preview-atoms'
@@ -67,6 +68,7 @@ import { ShellPanel } from './ShellPanel'
 import { PagePanel } from './PagePanel'
 import { ConversationFiles } from './ConversationFiles'
 import { FileIcon } from './FileIcon'
+import { usePrefsSync } from '../lib/use-prefs-sync'
 import { Checkbox, Input, Menu, Modal, Select, Textarea, confirm, notify } from '../ui'
 
 /* ------------------------------------------------------------------ */
@@ -111,6 +113,13 @@ export function SidePanel(): React.JSX.Element | null {
   const mode = useAtomValue(modeAtom)
   const [collapsed, setCollapsed] = useAtom(sidePanelCollapsedAtom)
   const [tab, setTab] = useAtom(sidePanelTabAtom)
+  // 标签 / 折叠 / 打开的预览标签都写回 ui.json；首帧跳过（值刚读回来）。
+  usePrefsSync(tab, (value) => {
+    void window.nioma.ui.set({ sidePanelTab: value }).catch(() => undefined)
+  })
+  usePrefsSync(collapsed, (value) => {
+    void window.nioma.ui.set({ sidePanelCollapsed: value }).catch(() => undefined)
+  })
   // Chat 会话没有 shell 与技能 Tab；切回 Chat 时不要停在空 Tab 上。
   const activeTab: SidePanelTab =
     mode === 'chat' && (tab === 'shell' || tab === 'skills' || tab === 'page') ? 'files' : tab
@@ -120,6 +129,13 @@ export function SidePanel(): React.JSX.Element | null {
 
   const previewTabs = useAtomValue(previewTabsAtom)
   const activePreviewId = useAtomValue(activePreviewIdAtom)
+  // 打开着的文件预览标签写回 ui.json：重启后回到同一排标签。只存文件型标签，
+  // 附件/引用标签的 id 是会话内瞬时句柄（恢复出来只会是死标签）。
+  // 恢复后仍然走下面的存活剪枝，项目文件找不到、项目/会话被删都会自动消失。
+  const persistedPreviewRecords = useMemo(() => serializePreviewTabs(previewTabs), [previewTabs])
+  usePrefsSync(persistedPreviewRecords, (records) => {
+    void window.nioma.ui.set({ previewTabs: records }).catch(() => undefined)
+  })
   const activatePreview = useSetAtom(activatePreviewTabAtom)
   const closePreview = useSetAtom(closePreviewTabAtom)
   const clearActivePreview = useSetAtom(clearActivePreviewAtom)

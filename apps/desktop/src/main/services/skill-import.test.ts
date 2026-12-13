@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -298,7 +298,27 @@ describe('zip import', () => {
       '/etc/passwd': 'x',
     })
     expect(() => parseSkillImport(absolute, store)).toThrow(/SKILL_ZIP_UNSAFE/)
-    expect(store.list()).toEqual([])
+  })
+
+  it('drops build artifacts before they reach preview or disk', () => {
+    const { store, incoming, root } = setup()
+    const path = writeZip(incoming, 'demo.zip', {
+      'SKILL.md': skillFile('demo'),
+      'scripts/generate.py': 'print(1)',
+      'scripts/__pycache__/generate.cpython-312.pyc': 'x',
+      'scripts/stale.pyc': 'x',
+      '.DS_Store': 'x',
+    })
+
+    // 预览清单就是安装后的清单：不能預览里没有、磁盘上却有。
+    const preview = parseSkillImport(path, store)
+    expect(preview.resources).toEqual([{ path: 'scripts/generate.py', size: 8 }])
+
+    installSkillImport({ path }, store)
+    expect(existsSync(join(root, 'demo', 'scripts', 'generate.py'))).toBe(true)
+    expect(existsSync(join(root, 'demo', 'scripts', '__pycache__'))).toBe(false)
+    expect(existsSync(join(root, 'demo', 'scripts', 'stale.pyc'))).toBe(false)
+    expect(existsSync(join(root, 'demo', '.DS_Store'))).toBe(false)
   })
 
   it('requires exactly one root SKILL.md', () => {

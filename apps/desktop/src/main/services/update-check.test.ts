@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkForUpdate, compareVersions, pickInstallerAsset } from './update-check'
+import { checkForUpdate, compareVersions, pickInstallerAsset, updateCheckDisabled } from './update-check'
 
 /**
  * 检查更新的纯逻辑。
@@ -111,5 +111,14 @@ describe('checkForUpdate', () => {
       throw new Error('offline')
     }) as typeof fetch
     await expect(checkForUpdate({ ...base, fetchImpl: failing })).rejects.toThrow('UPDATE_NETWORK')
+  })
+})
+
+describe('updateCheckDisabled', () => {
+  it('only switches off when the automation flag is exactly 1', () => {
+    expect(updateCheckDisabled({ NIOMA_DISABLE_UPDATE_CHECK: '1' })).toBe(true)
+    expect(updateCheckDisabled({ NIOMA_DISABLE_UPDATE_CHECK: '0' })).toBe(false)
+    expect(updateCheckDisabled({})).toBe(false)
+    expect(updateCheckDisabled({ NIOMA_DISABLE_UPDATE_CHECK: 'true' })).toBe(false)
   })
 })

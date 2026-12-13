@@ -106,6 +106,24 @@ export function buildSystemPreamble(
   const role = rolePrompt?.trim()
   if (role) sections.push(`<role>\n${role}\n</role>`)
 
+  // 顾问建议：本轮由 `#专家` 触发的只读咨询结果。明确写清「你仍是实施者」，
+  // 否则模型会代入专家口吻、拒绝动手。而后半句是刻意加的：不要求说明取舍时，
+  // 主回答与建议各说一套，用户看不出建议到底起没起作用。
+  const advisor = context?.advisorAdvice
+  const advice = advisor?.advice.trim()
+  if (advisor && advice) {
+    sections.push(
+      [
+        `<advisor-advice expert="${advisor.expertName}">`,
+        '下面是一位顾问针对本轮需求给出的建议，仅供参考。你仍是负责实施的 Agent：按用户意图动手，采纳其中合理的部分。',
+        '如果建议的结论与你打算给用户的回答不一致，用一句话点明你舍弃了哪一部分、为什么；没有分歧时不必刻意提及。',
+        '',
+        advice,
+        '</advisor-advice>',
+      ].join('\n'),
+    )
+  }
+
   const instructions = context?.projectInstructions?.trim()
   if (instructions) {
     sections.push(`<project-instructions>\n${instructions}\n</project-instructions>`)

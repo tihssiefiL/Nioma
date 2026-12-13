@@ -66,9 +66,9 @@ export function MoreIcon({ className }: { className?: string }): React.JSX.Eleme
   )
 }
 
-export function InfoIcon(): React.JSX.Element {
+export function InfoIcon({ className }: { className?: string } = {}): React.JSX.Element {
   return (
-    <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth="2" {...base} aria-hidden="true">
+    <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth="2" {...base} className={className} aria-hidden="true">
       <circle cx="12" cy="12" r="9" />
       <path d="M12 11v5.2" />
       <path d="M12 7.8v.1" />

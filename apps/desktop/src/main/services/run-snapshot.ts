@@ -48,6 +48,9 @@ export class RunSnapshotStore {
       return
     }
 
+    // 咨询事件发生在 run 之前，没有 runId；它不是 run 快照的一部分。
+    if (event.type === 'expert.consulting') return
+
     const run = this.runs.get(event.runId)
     if (!run) return
 

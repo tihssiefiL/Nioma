@@ -18,6 +18,8 @@ import {
 } from '../atoms/ui-atoms'
 import { sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import { applyTheme } from '../lib/theme'
+import { formatIpcError } from '../lib/ipc-error'
+import { notifySettingsSaved } from '../lib/settings-feedback'
 import {
   SESSION_STATUS_HINTS,
   SESSION_STATUS_LABELS,
@@ -79,7 +81,7 @@ export function AppearancePanel(): React.JSX.Element {
         setScale(prefs.scale ?? DEFAULT_UI_SCALE)
       })
       .catch((cause: unknown) => {
-        setError(cause instanceof Error ? cause.message : '读取界面设置失败')
+        setError(formatIpcError(cause, '读取界面设置失败'))
       })
   }, [setThemeMode, setScale])
 
@@ -95,8 +97,9 @@ export function AppearancePanel(): React.JSX.Element {
     setError('')
     try {
       await window.nioma.ui.set({ theme: mode })
+      notifySettingsSaved(`主题：${MODE_LABELS[mode]}`)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '保存主题设置失败')
+      setError(formatIpcError(cause, '保存主题设置失败'))
     }
   }
 
@@ -109,9 +112,10 @@ export function AppearancePanel(): React.JSX.Element {
     try {
       const prefs = await window.nioma.ui.set({ scale: target })
       setScale(prefs.scale ?? DEFAULT_UI_SCALE)
+      notifySettingsSaved(`界面缩放 ${target}%`)
     } catch (cause) {
       setScale(scale)
-      setError(cause instanceof Error ? cause.message : '保存界面缩放失败')
+      setError(formatIpcError(cause, '保存界面缩放失败'))
     }
   }
 
@@ -208,7 +212,10 @@ export function AppearancePanel(): React.JSX.Element {
               role="radio"
               aria-checked={statusStyle === option.value}
               className={statusStyle === option.value ? 'theme-option active' : 'theme-option'}
-              onClick={() => setStatusStyle(option.value)}
+              onClick={() => {
+                setStatusStyle(option.value)
+                notifySettingsSaved()
+              }}
             >
               <span className="theme-option-label">{option.label}</span>
               <span className="theme-option-hint">{option.hint}</span>
@@ -243,7 +250,13 @@ export function AppearancePanel(): React.JSX.Element {
               <div className="setting-row-hint">关闭后对话右上角不再出现「导航」入口</div>
             </div>
             <div className="setting-row-actions">
-              <Checkbox checked={navEnabled} onChange={setNavEnabled}>
+              <Checkbox
+                checked={navEnabled}
+                onChange={(checked) => {
+                  setNavEnabled(checked)
+                  notifySettingsSaved()
+                }}
+              >
                 启用
               </Checkbox>
             </div>
@@ -261,7 +274,10 @@ export function AppearancePanel(): React.JSX.Element {
                 aria-label="消息导航出现阈值"
                 value={String(navMinCount)}
                 options={navCountOptions.map((value) => ({ value: String(value), label: `${value} 条` }))}
-                onChange={(value) => setNavMinCount(Number(value))}
+                onChange={(value) => {
+                  setNavMinCount(Number(value))
+                  notifySettingsSaved()
+                }}
               />
             </div>
           </div>

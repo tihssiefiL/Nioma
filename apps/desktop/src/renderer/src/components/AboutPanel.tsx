@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
+import { useAtomValue } from 'jotai'
 import { RELEASES_URL, type UpdateCheckResult, type UpdateDownloadPush } from '@nioma/protocol'
+import { startupUpdateAtom } from '../atoms/update-atoms'
 import { notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
 
@@ -9,6 +11,9 @@ import { formatIpcError } from '../lib/ipc-error'
  * 版本、更新检查与安装包下载放在一起：这三件事都是「这个应用是什么、够不够新」，
  * 拆到两个页面反而要来回跳。诊断只留排障内容，不再挂检查更新入口。
  *
+ * 启动时那次检查的结论由 App 写进 startupUpdateAtom（发现有新版时应用会直接跳到
+ * 这一页），面板拿它作为初始结论，首帧就能显示「有新版本」；因此这里不自动重查。
+ *
  * 下载进度来自主进程推送（update:push）：面板可能开着也可能没开，订阅是
  * 组件级的，卸载即退订；下载本身在主进程，关掉面板不中断。
  */
@@ -16,7 +21,8 @@ export function AboutPanel(): React.JSX.Element {
   const [report, setReport] = useState<{ version: string; platform: string; electron: string } | null>(
     null,
   )
-  const [update, setUpdate] = useState<UpdateCheckResult | null>(null)
+  const startupUpdate = useAtomValue(startupUpdateAtom)
+  const [update, setUpdate] = useState<UpdateCheckResult | null>(startupUpdate)
   const [updateError, setUpdateError] = useState('')
   const [checking, setChecking] = useState(false)
   const [downloading, setDownloading] = useState<{ received: number; total: number } | null>(null)
@@ -41,6 +47,13 @@ export function AboutPanel(): React.JSX.Element {
       cancelled = true
     }
   }, [])
+
+  // 启动那次检查可能比面板晚到（网络慢时用户先自己打开了设置）：面板还没有结论
+  // 就补上，已经有（用户点过检查）就以面板为准，不把用户刚看到的结果冲掉。
+  useEffect(() => {
+    if (!startupUpdate) return
+    setUpdate((current) => current ?? startupUpdate)
+  }, [startupUpdate])
 
   useEffect(() => {
     const unsubscribe = window.nioma.update.onPush((push: UpdateDownloadPush) => {
@@ -106,7 +119,8 @@ export function AboutPanel(): React.JSX.Element {
           <h2>关于</h2>
           <p className="muted">
             本地优先的桌面 Agent：项目 → 会话 → 对话 → 工具 → 改动 → 验收。
-            检查更新只对比 GitHub Releases；未签名应用不做静默自动更新。
+            每次打开应用会自动检查一次更新，有新版就停在这一页。
+            检查只对比 GitHub Releases；未签名应用不做静默自动更新。
           </p>
         </div>
       </header>

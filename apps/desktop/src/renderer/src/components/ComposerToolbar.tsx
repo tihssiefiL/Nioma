@@ -13,11 +13,19 @@ import { Tooltip } from '../ui'
 import { ContextMeter } from './ContextMeter'
 import { McpSelector } from './McpSelector'
 import { ModelSelector } from './ModelSelector'
+import { ExpertSelector } from './ExpertSelector'
 import { SkillPinSelector } from './SkillPinSelector'
 import { AttachIcon, SendIcon, StopIcon } from './ChatChrome'
 
 export interface ComposerToolbarProps {
   status: ChatStatus
+  /**
+   * 本轮在等顾问建议（`#专家` 或会话顾问）。
+   *
+   * 咨询阶段没有 run、没有流式输出，不把它当一回事的话，输入区只会写
+   * 「执行中」——用户没法知道到底在跑什么。
+   */
+  consulting?: { expertName: string } | null
   compacting: boolean
   attachmentBusy: boolean
   toolSteps: ToolStep[]
@@ -38,6 +46,11 @@ export interface ComposerToolbarProps {
   skillPins?: string[]
   skillsBusy?: boolean
   onSelectSkillPins?: (names: string[]) => void
+  /** Agent 会话才渲染「会话顾问」：每轮先由这位专家给建议。 */
+  showExpert?: boolean
+  experts?: Array<{ id: string; name: string }>
+  expertId?: string | null
+  onSelectExpert?: (expertId: string | null) => void
   sessionId: string | null
   /** Agent 会话才渲染完全自动开关：Chat 没有工具，没有可授权的对象。 */
   showAutoMode?: boolean
@@ -125,7 +138,7 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
       {running && !props.compacting ? (
         <span className="composer-status" aria-live="polite">
           <span className="composer-status-dot" aria-hidden="true" />
-          执行中
+          {props.consulting ? `顾问咨询中 · ${props.consulting.expertName}` : '执行中'}
           {props.toolSteps.length > 0 ? ` · 工具 ${props.toolSteps.length} 步` : ''}
         </span>
       ) : (
@@ -160,6 +173,13 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
             pins={props.skillPins ?? []}
             busy={props.skillsBusy}
             onSelect={props.onSelectSkillPins}
+          />
+        ) : null}
+        {props.showExpert ? (
+          <ExpertSelector
+            experts={props.experts ?? []}
+            expertId={props.expertId ?? null}
+            onSelect={(expertId) => props.onSelectExpert?.(expertId)}
           />
         ) : null}
         <ModelSelector

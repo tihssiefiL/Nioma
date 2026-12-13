@@ -58,6 +58,28 @@ export interface SkillInfo extends SkillMeta {
 }
 
 /**
+ * 伴随资源清单项：相对路径 + 字节数。
+ *
+ * `binary` 缺省视为文本；为 true 时按二进制处理（xlsx、pyc 等），
+ * 详情里不提供文本预览，避免用户点到必定失败的「查看」。
+ */
+export interface SkillResourceEntry {
+  path: string
+  size: number
+  binary?: boolean
+}
+
+/**
+ * 「用系统程序打开」的结果：不抛错，好让界面把
+ * 「系统里没有能打开它的程序」当作可告知的事实而不是异常。
+ */
+export interface SkillOpenResourceResult {
+  ok: boolean
+  /** 失败时系统/Electron 给出的原因；成功为空字符串。 */
+  message: string
+}
+
+/**
  * 技能详情（只读审计视图）：安装后随时复查完整原文，与导入预览同为
  * prompt 注入审查手段；原文含 frontmatter，最忠实。
  */
@@ -68,7 +90,7 @@ export interface SkillDetail {
   /** 去掉 frontmatter 的正文（渲染视图用）；解析失败时回退为原文。 */
   body: string
   /** 伴随资源清单（相对路径 + 字节数）；无资源为空数组。 */
-  resources: Array<{ path: string; size: number }>
+  resources: SkillResourceEntry[]
 }
 
 /**
@@ -84,7 +106,7 @@ export interface SkillImportPreview {
   /** 同名冲突：none 无冲突；user 与用户技能同名（可改名/覆盖）；builtin 与内置同名（必须改名）。 */
   conflict: 'none' | 'user' | 'builtin'
   /** zip 导入时的伴随资源清单（相对路径 + 解压后字节数）；单 md 导入缺省。 */
-  resources?: Array<{ path: string; size: number }>
+  resources?: SkillResourceEntry[]
 }
 
 /** 分类/标签编辑输入；category 传空串清除，tags 整体替换。 */
@@ -120,6 +142,11 @@ export const SKILL_IPC = {
   DETAIL: 'skill:detail',
   /** 只读资源内容：宿主在技能目录内 mediated 读取（containment + 仅文本 + 限大小）。 */
   READ_RESOURCE: 'skill:read-resource',
+  /**
+   * 用系统默认程序打开资源（二进制模板、脚本等）。
+   * 路径同样由宿主在技能目录内解析，渲染层拿不到绝对路径。
+   */
+  OPEN_RESOURCE: 'skill:open-resource',
   /** 删除用户技能（二次确认在渲染层）；清理索引与项目/会话引用。 */
   REMOVE: 'skill:remove',
   /** 编辑用户技能的分类/标签（只改库索引，不改 SKILL.md 本体）。 */

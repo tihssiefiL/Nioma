@@ -42,6 +42,15 @@ export interface ChangedFile {
   reverted?: boolean
 }
 
+/**
+ * `agent.send` 的结果。
+ *
+ * 咨询发生在主 run 之前，可能是整轮里最久的一段等待。用户在这段时间按停止时，
+ * 这一轮根本不会起跑，所以用 `cancelled` 明确区分「停下来了」与「失败了」：
+ * 调用方要恢复草稿、撤掉乐观回显，而不是弹一条红色错误。
+ */
+export type AgentSendResult = { runId: string } | { cancelled: true }
+
 export interface AgentChannel {
   provider: string
   baseUrl: string
@@ -79,6 +88,11 @@ export interface AgentContext {
   projectFiles?: ContextFile[]
   /** 本会话显式引用的外部路径；仅声明路径，不内联内容。 */
   referencePaths?: ReferencePathInfo[]
+  /**
+   * 本轮由 `#专家` 触发的顾问建议（只读子会话产出）。
+   * 注入为参考意见：专家只给判断，实施仍由主 Agent 完成。
+   */
+  advisorAdvice?: { expertName: string; advice: string }
   /**
    * 用户在本轮点选的页面元素（可多条，各带一条需求）。
    *

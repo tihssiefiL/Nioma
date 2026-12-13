@@ -1,5 +1,10 @@
-import { useAtom } from 'jotai'
-import { settingsSectionAtom, type SettingsSection } from '../atoms/app-view-atoms'
+import { useAtom, useAtomValue, useSetAtom } from 'jotai'
+import {
+  settingsFormDirtyAtom,
+  settingsSectionAtom,
+  type SettingsSection,
+} from '../atoms/app-view-atoms'
+import { confirmDiscardUnsaved } from '../lib/settings-feedback'
 import { AppearancePanel } from './AppearancePanel'
 import { ChannelsPanel } from './ChannelsPanel'
 import { ExpertPanel } from './ExpertPanel'
@@ -20,7 +25,7 @@ const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: 
   {
     label: '通用',
     items: [
-      { id: 'appearance', label: '外观' },
+      { id: 'appearance', label: '外观与对话' },
       { id: 'shortcuts', label: '快捷键' },
       { id: 'sound', label: '声音' },
     ],
@@ -56,22 +61,51 @@ interface SettingsViewProps {
   onBack: () => void
 }
 
+/**
+ * 「界面组件」是开发期的组件预览（UiKitPreview），不进正式设置页。
+ * 抽成纯函数便于单测两种构建态的导航结构。
+ */
+export function buildSectionGroups(isDev: boolean): typeof SECTION_GROUPS {
+  if (isDev) return SECTION_GROUPS
+  return SECTION_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => item.id !== 'ui'),
+  })).filter((group) => group.items.length > 0)
+}
+
 /** Dedicated full-window settings page with its own section navigation. */
 export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
   // 分区放 atom：需求分析入口在「没有可用专家」时直接跳到这里并选中「专家」。
   const [section, setSection] = useAtom(settingsSectionAtom)
+  // 子页表单（渠道/MCP）有未保存修改时，切分区与返回都要先确认，不能静默丢草稿。
+  const formDirty = useAtomValue(settingsFormDirtyAtom)
+  const setFormDirty = useSetAtom(settingsFormDirtyAtom)
+  const groups = buildSectionGroups(import.meta.env.DEV)
+
+  async function guardedLeave(leave: () => void): Promise<void> {
+    if (formDirty) {
+      const ok = await confirmDiscardUnsaved()
+      if (!ok) return
+      setFormDirty(false)
+    }
+    leave()
+  }
 
   return (
     <div className="settings-page">
       <aside className="settings-nav">
         <div className="titlebar-drag" aria-hidden="true" />
-        <button type="button" className="ghost settings-back" onClick={onBack}>
+        <button
+          type="button"
+          className="ghost settings-back"
+          onClick={() => void guardedLeave(onBack)}
+        >
           ← 返回对话
         </button>
         <h1>设置</h1>
         <div className="settings-nav-scroll">
           <nav className="nav settings-nav-groups">
-            {SECTION_GROUPS.map((group) => (
+            {groups.map((group) => (
               <div key={group.label} className="nav-group">
                 <div className="nav-group-label" aria-hidden="true">
                   {group.label}
@@ -81,7 +115,9 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
                     key={item.id}
                     type="button"
                     className={section === item.id ? 'nav-item active' : 'nav-item'}
-                    onClick={() => setSection(item.id)}
+                    onClick={() => {
+                      if (section !== item.id) void guardedLeave(() => setSection(item.id))
+                    }}
                   >
                     {item.label}
                   </button>
@@ -105,7 +141,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
         {section === 'schedule' ? <SchedulePanel /> : null}
         {section === 'about' ? <AboutPanel /> : null}
         {section === 'diagnostics' ? <DiagnosticsPanel /> : null}
-        {section === 'ui' ? <UiKitPreview /> : null}
+        {section === 'ui' && import.meta.env.DEV ? <UiKitPreview /> : null}
       </div>
     </div>
   )

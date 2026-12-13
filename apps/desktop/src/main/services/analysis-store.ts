@@ -1,6 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { AnalysisProposal, AnalysisState } from '@nioma/protocol'
+import type {
+  AnalysisProposal,
+  AnalysisState,
+  ExpertBrief,
+  RetiredExpert,
+} from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 
@@ -17,7 +22,10 @@ function assertSessionId(sessionId: string): string {
  * 需求分析的持久化状态。
  *
  * 存在会话自己的目录里（`sessions/<id>/analysis.json`），与 `tasks.json`、
- * `events.jsonl` 同级：删会话就一起清掉，不需要另写级联删除逻辑。
+ * `events.jsonl` 同级。删会话只摘索引、目录留在磁盘（与日志同一口径），所以父会话
+ * 和它的子会话被级联删掉后这里也不会跟着消失；id 不复用，残留的 `analysis.json`
+ * 既不会被新的会话读到，也不会出现在会话列表里。需要清整棵树的文件就另外做一次
+ * 按目录的清理，不要指望会话删除顺手带走它。
  *
  * 与 `SessionTaskStore` 刻意分开：那边是「这次对话做到第几步」的线性清单，
  * 这边是带版本、审批、提案与派发关系的编排状态，两者语义和生命周期都不同。
@@ -61,6 +69,8 @@ export class AnalysisStore {
  */
 function normalize(state: AnalysisState): AnalysisState {
   const proposals = Array.isArray(state.proposals) ? state.proposals : []
+  const snapshot = toBriefs((state as { expertsSnapshot?: unknown }).expertsSnapshot)
+  const retired = toRetired((state as { retiredExperts?: unknown }).retiredExperts)
   return {
     ...state,
     proposals: proposals.map((proposal) => ({
@@ -72,7 +82,43 @@ function normalize(state: AnalysisState): AnalysisState {
           ? (proposal as { round: number }).round
           : 0,
     })),
+    ...(snapshot ? { expertsSnapshot: snapshot } : {}),
+    ...(retired ? { retiredExperts: retired } : {}),
   }
+}
+
+/** 快照字段的宽容读取：旧数据没有它，字段不全的记录当作没有。 */
+function toBriefs(value: unknown): ExpertBrief[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const items = value
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+    .filter((item) => typeof item.id === 'string' && typeof item.name === 'string')
+    .map((item) => ({
+      id: item.id as string,
+      name: item.name as string,
+      systemPrompt: typeof item.systemPrompt === 'string' ? item.systemPrompt : '',
+      capabilities: toItemList(item.capabilities),
+      limitations: toItemList(item.limitations),
+      allowedTools: toItemList(item.allowedTools),
+      writeScope: item.writeScope === 'project' ? ('project' as const) : ('readonly' as const),
+    }))
+  return items.length > 0 ? items : undefined
+}
+
+function toRetired(value: unknown): RetiredExpert[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const items = value
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+    .filter((item) => typeof item.id === 'string' && typeof item.name === 'string')
+    .map((item) => ({
+      id: item.id as string,
+      name: item.name as string,
+      reason:
+        item.reason === 'legacy' || item.reason === 'disabled'
+          ? (item.reason as 'legacy' | 'disabled')
+          : ('deleted' as const),
+    }))
+  return items.length > 0 ? items : undefined
 }
 
 function toItemList(value: unknown): string[] {

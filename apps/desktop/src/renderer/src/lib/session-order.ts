@@ -165,3 +165,22 @@ export function countChildrenByParent(list: readonly SessionInfo[]): Map<string,
   }
   return counts
 }
+
+/**
+ * 名下还有在跑的子会话的父会话。
+ *
+ * 侧栏用它回答一个具体问题：用户正看着的父会话，此刻是不是「看起来什么都没发生」。
+ * 咨询与派发都跑在子会话里，父会话那阵子甚至还没有 run；子会话默认收起，不自动
+ * 展开这一层，用户就只能看到一个安静的空会话。
+ */
+export function parentsWithBusyChildren(
+  list: readonly SessionInfo[],
+  isBusy: (sessionId: string) => boolean,
+): Set<string> {
+  const parents = new Set<string>()
+  for (const session of list) {
+    if (session.origin !== 'child' || !session.parentSessionId) continue
+    if (isBusy(session.id)) parents.add(session.parentSessionId)
+  }
+  return parents
+}

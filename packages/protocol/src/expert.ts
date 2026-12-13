@@ -13,11 +13,45 @@
 /** 角色在分析阶段的默认写入档位。分析阶段一律只读，`project` 留给执行阶段。 */
 export type ExpertWriteScope = 'readonly' | 'project'
 
+/**
+ * 专家分类。
+ *
+ * 与 `capabilities` 是两件东西：能力标签是自由文本、一条可以有多个，用来说明
+ * 「这个人懂什么」并参与推荐打分；分类是唯一、稳定、可翻译的枚举，只用于界面
+ * 分组展示。混用会让推荐规则被展示需求绑死。
+ *
+ * `general` 放最后，作为用户自建角色的默认值——把自建角色硬塞进「研发」，会让人
+ * 以为它属于那一类，而实际它可能什么都不专。
+ */
+export type ExpertCategory = 'product' | 'engineering' | 'infrastructure' | 'general'
+
+/** 界面分组与下拉的固定顺序。 */
+export const EXPERT_CATEGORIES = ['product', 'engineering', 'infrastructure', 'general'] as const
+
+export const EXPERT_CATEGORY_LABELS: Record<ExpertCategory, string> = {
+  product: '产品与需求',
+  engineering: '研发与工程',
+  infrastructure: '基础设施与运维',
+  general: '通用',
+}
+
+export function isExpertCategory(value: unknown): value is ExpertCategory {
+  return typeof value === 'string' && (EXPERT_CATEGORIES as readonly string[]).includes(value)
+}
+
 export interface ExpertProfile {
   id: string
   name: string
   /** 面向用户的一句话角色说明。 */
   description: string
+  /**
+   * 展示分类。
+   *
+   * 对内置模板它是模板的一部分，随模板升级而变；对用户自建角色可编辑。旧版本
+   * 写入的配置没有这个字段，读取时由 `ExpertStore` 补齐（内置取模板值、自建回落
+   * `general`），因此渲染层拿到的数据一定合法。
+   */
+  category: ExpertCategory
   /** 角色指令，派发时作为子会话的角色提示词注入系统提示。 */
   systemPrompt: string
   /** 结构化能力标签，如 `frontend`、`api`、`database`。用于输入需求后推荐阵容。 */
@@ -54,6 +88,7 @@ export interface ExpertInput {
   id?: string
   name: string
   description: string
+  category: ExpertCategory
   systemPrompt: string
   capabilities: string[]
   limitations: string[]

@@ -12,7 +12,7 @@
  *   2. read/write/bash tools + change collection
  *   3. revert via the change-card button (UI action, not a chat turn)
  *   4. web_fetch against a real public page
- *   5. global + project skill loading, origin tags, usage tracking
+ *   5. user + project-legacy skill loading, source tags, usage tracking
  *   7. bash cd-escape guard
  *   8. web_search via hidden window (reverse RPC)
  *   10. seatbelt sandbox denies outside writes
@@ -25,7 +25,8 @@
  *        rows carry relative update times, 30-day-old talks auto-archive
  *   13. the default conversation is deletable and never resurrects on boot
  *
- * Requires: bun run build, and a saved API key in ~/.nioma (AES v1 format).
+ * Requires: bun run build, and a saved API key (AES v1 format) in ~/.nioma or
+ *        ~/.nioma-dev; override the source with NIOMA_E2E_HOME.
  * Run: bun run e2e
  */
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -35,7 +36,17 @@ import { join, resolve } from 'node:path'
 import { _electron as electron } from 'playwright'
 
 const entry = resolve('apps/desktop/out/main/index.js')
-const realHome = join(homedir(), '.nioma')
+// 凭据来源：默认正式安装的 ~/.nioma，只在 dev 模式里填过 Key 时退回 ~/.nioma-dev，
+// 也可用 NIOMA_E2E_HOME 显式指定。源目录只读，所有写入都落在临时 home 里。
+const credentialHomes = [
+  process.env.NIOMA_E2E_HOME,
+  join(homedir(), '.nioma'),
+  join(homedir(), '.nioma-dev'),
+].filter((value): value is string => Boolean(value))
+const realHome = credentialHomes.find((dir) => existsSync(join(dir, 'channels.json')))
+if (!realHome) {
+  throw new Error(`缺少渠道配置，请先在应用里保存渠道与 Key（已找过：${credentialHomes.join('、')}）`)
+}
 const home = mkdtempSync(join(tmpdir(), 'nioma-e2e-home-'))
 const project = mkdtempSync(join(tmpdir(), 'nioma-e2e-project-'))
 const DAY = 86_400_000
@@ -148,7 +159,7 @@ writeFileSync(
 )
 
 // Project-level skill: lives under the project root, must win into the catalog
-// with origin=project and be loadable by the runtime skill tool.
+// with source=project-legacy and be loadable by the runtime skill tool.
 const projSkillDir = join(project, '.nioma', 'skills', 'proj-deploy')
 mkdirSync(projSkillDir, { recursive: true })
 writeFileSync(
@@ -162,6 +173,8 @@ for (const [key, value] of Object.entries(process.env)) {
   if (value !== undefined) env[key] = value
 }
 env.NIOMA_HOME = home
+// 同 smoke：启动自动查新会跳走界面，e2e 的断言都从对话页出发。
+env.NIOMA_DISABLE_UPDATE_CHECK = '1'
 
 const TURN_TIMEOUT = 180_000
 const results: Record<string, unknown> = {}
@@ -200,14 +213,31 @@ try {
     })
   }
 
+  /** 最新一轮的「工具过程」块。 */
+  function latestStepsBlock() {
+    return page.locator('.steps').last()
+  }
+
+  /** 轮次结束后步骤块默认收起（只留标题），数步骤前必须先展开，
+   * 否则收起态恒为 0，隔离/渲染类断言会假通过。 */
+  async function expandLatestSteps(): Promise<void> {
+    const header = latestStepsBlock().locator('.steps-header')
+    if ((await header.count()) === 0) return
+    if ((await header.getAttribute('aria-expanded')) === 'false') await header.click()
+  }
+
   async function turnSteps(): Promise<Array<{ name: string; ok: boolean; output: string }>> {
-    return page.evaluate(() =>
-      [...document.querySelectorAll('.step-item')].map((li) => ({
+    const block = latestStepsBlock()
+    if ((await block.count()) === 0) return []
+    await expandLatestSteps()
+    // 只读最后一轮：历史轮次可能仍被上一次调用展开着，全文档读会串轮。
+    return block.locator('.step-item').evaluateAll((items) =>
+      items.map((li) => ({
         name: li.querySelector('.step-name')?.textContent ?? '',
         ok: li.classList.contains('ok'),
         output: (li.querySelector('.step-output')?.textContent ?? '').slice(0, 200),
       })),
-    ) as Promise<Array<{ name: string; ok: boolean; output: string }>>
+    )
   }
 
   async function stubOpenDialog(paths: string[]): Promise<void> {
@@ -232,6 +262,9 @@ try {
     })
   }
 
+  /** 方案审批闸门（Agent 会话默认开）累计批准次数，供断言闸门真的出现过。 */
+  let planApprovals = 0
+
   async function sendAndWait(label: string, text: string): Promise<string> {
     console.log('turn start:', label)
     await page.fill('.composer textarea', text)
@@ -254,6 +287,7 @@ try {
     // ask_user or trip a risk rule on its own) are auto-answered — denied /
     // skipped — and recorded, so they can never hang a turn silently.
     let unexpectedDialogs = 0
+    let turnPlanApprovals = 0
     const deadline = Date.now() + TURN_TIMEOUT
     let state = ''
     while (Date.now() < deadline) {
@@ -261,6 +295,16 @@ try {
         () => document.querySelector('.chat')?.getAttribute('data-state') ?? '',
       )
       if (state.endsWith(':done') || state.endsWith(':failed') || state.endsWith(':stopped')) break
+      // 方案审批是预期内的闸门：write/edit 必须先获批，不批准就会等到工具超时。
+      // 像真人一样点「批准执行」；只处理 .plan，不碰命令风险审批（turn14 要测拒绝）。
+      const plan = page.locator('.interaction-card.plan')
+      if ((await plan.count()) > 0) {
+        turnPlanApprovals++
+        planApprovals++
+        console.log(`plan approval in ${label}, approving`)
+        await page.getByRole('button', { name: '批准执行', exact: true }).click()
+        await plan.waitFor({ state: 'detached', timeout: 10_000 }).catch(() => {})
+      }
       const approval = page.locator('.interaction-card.approval')
       if ((await approval.count()) > 0) {
         unexpectedDialogs++
@@ -272,7 +316,9 @@ try {
       if ((await ask.count()) > 0) {
         unexpectedDialogs++
         console.log(`unexpected ask_user dialog in ${label}, skipping`)
-        await page.getByRole('button', { name: '跳过' }).click()
+        // 跳过是两步：全部跳过 → 确认跳过。少一步卡片会停在确认态等倒计时。
+        await page.getByRole('button', { name: '全部跳过', exact: true }).click()
+        await page.getByRole('button', { name: '确认跳过', exact: true }).click()
         await ask.waitFor({ state: 'detached', timeout: 10_000 }).catch(() => {})
       }
       await page.waitForTimeout(200)
@@ -284,6 +330,7 @@ try {
       streamingSeen,
       answerPreview: answer.slice(0, 100),
       ...(unexpectedDialogs > 0 ? { unexpectedDialogs } : {}),
+      ...(turnPlanApprovals > 0 ? { planApprovals: turnPlanApprovals } : {}),
     }
     return answer
   }
@@ -369,20 +416,20 @@ try {
     .filter({ hasText: 'preview-delete.txt' })
     .waitFor({ timeout: 10_000 })
   await page.getByRole('tab', { name: '文件', exact: true }).click()
-  // 删除确认可能是应用内弹窗，也可能是原生 confirm：两者都接受。
-  page.once('dialog', (dialog) => void dialog.accept())
-  await page
+  // 删除入口是行尾「更多操作」菜单（悬停才显形）里的「删除文件」，确认走应用内弹窗。
+  const deleteRow = page
     .locator('.project-files .tree-row.file')
     .filter({ hasText: 'preview-delete.txt' })
-    .getByRole('button', { name: '删除 preview-delete.txt', exact: true })
+  await deleteRow.hover()
+  await deleteRow
+    .getByRole('button', { name: 'preview-delete.txt 的更多操作', exact: true })
     .click()
-  const deleteConfirm = page
+  await page.getByRole('menuitem', { name: '删除文件', exact: true }).click()
+  await page
     .getByRole('dialog')
-    .filter({ hasText: '此操作不可撤销' })
-    .getByRole('button', { name: '删除', exact: true })
-  if (await deleteConfirm.waitFor({ timeout: 2_000 }).then(() => true).catch(() => false)) {
-    await deleteConfirm.click()
-  }
+    .filter({ hasText: '删除后无法恢复' })
+    .getByRole('button', { name: '删除文件', exact: true })
+    .click()
   await page.locator('.side-preview-tab').waitFor({ state: 'detached', timeout: 10_000 })
   assert(!existsSync(join(project, 'docs', 'preview-delete.txt')), '删除后文件仍留在磁盘')
   results['preview_tabs'] = { opened: true, deduped: true, closed: true, deletedClosesTab: true }
@@ -488,7 +535,9 @@ try {
   const meterLabel = (await meter.locator('.context-meter-label').textContent()) ?? ''
   assert(meterLabel.includes('上下文'), `上下文环缺少标签: ${meterLabel}`)
   await meter.locator('.context-meter-main').hover()
-  const pop = meter.locator('.context-pop')
+  // 浮层 portal 到 body 做 fixed 定位（避免被其它 stacking context 盖住），
+  // 不再是 meter 的后代，只能在页面级找。
+  const pop = page.locator('.context-pop')
   await pop.waitFor({ state: 'visible', timeout: 5_000 })
   const usageText = (await pop.textContent()) ?? ''
   assert(
@@ -499,15 +548,24 @@ try {
     `上下文悬浮明细缺少 token/缓存字段: ${usageText}`,
   )
 
-  // 面板不能一离开就消失：鼠标移开有宽限，点击圆环可以固定，点面板外恢复。
+  // 面板不能一离开就消失：鼠标移开有宽限，键盘焦点留在圆环上同样撑住它。
+  // 产品已去掉「固定」态，开合只由 hover + focus 两个来源决定。
   await meter.locator('.context-meter-trigger').click()
   await page.mouse.move(0, 0)
   await page.waitForTimeout(500)
-  assert(await pop.isVisible(), '固定后面板不应因鼠标移开而消失')
-  await page.locator('.composer-card').click({ position: { x: 12, y: 12 } })
+  assert(await pop.isVisible(), '焦点在圆环上时面板不应因鼠标移开而消失')
+  // 点正文空白处让焦点离开圆环。浮层会夹紧回可视区、可能盖住输入框卡片，
+  // 所以落点取消息区左上角，不能点 composer-card。
+  await page.locator('.messages').click({ position: { x: 20, y: 20 } })
   await page.waitForTimeout(400)
-  assert(!(await pop.isVisible()), '点击面板外应收起固定的面板')
-  results.context_panel = { hover: true, pinned: true, dismissed: true }
+  assert(!(await pop.isVisible()), '焦点离开后面板应收起')
+  // Escape 直接收起，并顺手 blur，免得焦点又把面板撑开。
+  await meter.locator('.context-meter-main').hover()
+  await pop.waitFor({ state: 'visible', timeout: 5_000 })
+  await page.keyboard.press('Escape')
+  await page.waitForTimeout(400)
+  assert(!(await pop.isVisible()), 'Escape 应收起面板')
+  results.context_panel = { hover: true, focused: true, dismissed: true, escape: true }
   const firstHistory = (await page.evaluate(`window.nioma.session.history('default')`)) as Array<{
     usage?: { total: number; input: number; output: number }
   }>
@@ -524,7 +582,7 @@ try {
   // action lives in the hover panel now, so the pointer has to go there first.
   await page.mouse.move(0, 0)
   await meter.locator('.context-meter-main').hover()
-  const compactButton = meter.locator('.context-compact')
+  const compactButton = pop.locator('.context-compact')
   await compactButton.waitFor({ state: 'visible', timeout: 5_000 })
   await compactButton.click()
   // Repeats now stack instead of refreshing one card, so this locator can match
@@ -641,11 +699,14 @@ try {
   )
   results['turn1e_memory_tool'] = { written: true, deduped: true }
 
-  // --- Turn 2: read + write + bash + changes -------------------------------
+  // --- Turn 2: 方案审批闸门 + read + write + bash + changes -----------------
+  // Agent 会话默认要求先交方案：write 前必须弹审批并获批，不批就会等到工具超时。
+  const planBeforeTurn2 = planApprovals
   const t2 = await sendAndWait(
     'turn2_tools',
     '依次使用三个工具：1) 用 read 工具读取项目里的 README.md；2) 用 write 工具创建 src/version.txt，内容为 VERSION=3.2.1；3) 用 bash 工具执行 echo nioma-ok。不要用其他方式。',
   )
+  assert(planApprovals > planBeforeTurn2, 'turn2 改文件前应弹出方案审批闸门')
   const steps2 = await turnSteps()
   for (const tool of ['read', 'write', 'bash']) {
     assert(steps2.some((s) => s.name === tool && s.ok), `turn2 缺少成功的 ${tool} 步骤: ${JSON.stringify(steps2)}`)
@@ -690,7 +751,7 @@ try {
 
   // --- Turn 3: revert via UI button ----------------------------------------
   assert(
-    (await messageChange.locator('.change-detail-toggle').getAttribute('title')) === versionPath,
+    (await messageChange.locator('.change-path').getAttribute('title')) === versionPath,
     '撤销目标必须是刚查看的 version.txt',
   )
   await messageChange.getByRole('button', { name: '撤销' }).click()
@@ -708,7 +769,7 @@ try {
   assert(steps4.some((s) => s.name === 'web_fetch' && s.ok), 'turn4 web_fetch 步骤未成功')
   assert(t4.includes('Example Domain'), 'turn4 回复未包含真实页面标题')
 
-  // --- Turn 5: global + project skill loading, origins, usage ---------------
+  // --- Turn 5: user + project-legacy skill loading, source tags, usage ------
   const t5 = await sendAndWait(
     'turn5_skill',
     '先加载 greeting-spec 技能并按它要求打招呼；再加载 proj-deploy 技能，告诉我部署前必须先运行什么命令。',
@@ -722,14 +783,18 @@ try {
   assert(t5.includes('typecheck'), 'turn5 回复未体现项目技能正文')
   const skills = (await page.evaluate('window.nioma.skills.list()')) as Array<{
     name: string
-    origin?: string
+    source?: string
     usage: { count: number } | null
   }>
   const used = skills.find((s) => s.name === 'greeting-spec')
   assert(used?.usage && used.usage.count >= 1, 'turn5 技能使用率未记录')
-  assert(used?.origin === 'global', '全局技能应标记 origin=global')
+  // origin 已废弃：技能库是唯一实体层，用户库记 user，旧项目目录记 project-legacy。
+  assert(used?.source === 'user', `用户库技能应标记 source=user: ${JSON.stringify(used)}`)
   const projSkill = skills.find((s) => s.name === 'proj-deploy')
-  assert(projSkill?.origin === 'project', '项目技能应标记 origin=project')
+  assert(
+    projSkill?.source === 'project-legacy',
+    `旧项目目录技能应标记 source=project-legacy: ${JSON.stringify(projSkill)}`,
+  )
   assert(projSkill?.usage && projSkill.usage.count >= 1, '项目技能使用率应记录')
 
   // --- Turn 7: bash cd-escape guard -----------------------------------------
@@ -843,7 +908,8 @@ try {
       }
       const ask = page.locator('.interaction-card.ask')
       if ((await ask.count()) > 0) {
-        await page.getByRole('button', { name: '跳过' }).click()
+        await page.getByRole('button', { name: '全部跳过', exact: true }).click()
+        await page.getByRole('button', { name: '确认跳过', exact: true }).click()
         await ask.waitFor({ state: 'detached', timeout: 10_000 }).catch(() => {})
       }
       await page.waitForTimeout(200)
@@ -915,17 +981,44 @@ try {
   await page.locator('.interaction-card.ask').waitFor({ timeout: 60_000 })
   await page.locator('.interaction-option-label', { hasText: '本地' }).first().click()
   await page.getByRole('button', { name: '提交回答' }).click()
-  await page.waitForFunction(
-    () => {
-      const state = document.querySelector('.chat')?.getAttribute('data-state') ?? ''
-      return state.endsWith(':done') || state.endsWith(':failed') || state.endsWith(':stopped')
-    },
-    undefined,
-    { timeout: TURN_TIMEOUT },
-  )
-  const state15 = await page.evaluate(
-    () => document.querySelector('.chat')?.getAttribute('data-state') ?? '',
-  )
+  // 「提交回答」只进复核态，还要「确认提交」才真正交卷；少这步卡片会停在
+  // 复核态直到倒计时自动跳过，模型收到「用户跳过」后就会追问。
+  await page.getByRole('button', { name: '确认提交', exact: true }).click()
+  await page.locator('.interaction-card.ask').waitFor({ state: 'detached', timeout: 10_000 })
+  // 回答后模型可能追问或触到方案闸门：和 sendAndWait 一样继续应答，
+  // 否则本轮会一直挂到超时。超限时把现场 dump 出来，不靠猜。
+  const deadline15 = Date.now() + TURN_TIMEOUT
+  let state15 = ''
+  while (Date.now() < deadline15) {
+    state15 = await page.evaluate(
+      () => document.querySelector('.chat')?.getAttribute('data-state') ?? '',
+    )
+    if (state15.endsWith(':done') || state15.endsWith(':failed') || state15.endsWith(':stopped')) break
+    const plan15 = page.locator('.interaction-card.plan')
+    if ((await plan15.count()) > 0) {
+      console.log('turn15 触发方案闸门，批准')
+      await page.getByRole('button', { name: '批准执行', exact: true }).click()
+      await plan15.waitFor({ state: 'detached', timeout: 10_000 }).catch(() => {})
+    }
+    const ask15 = page.locator('.interaction-card.ask')
+    if ((await ask15.count()) > 0) {
+      // 追问可能是自由文本（没有选项），一律走「全部跳过 → 确认跳过」：
+      // 语义是用户不再补充，模型收到「用户跳过」后继续收尾。
+      console.log('turn15 模型追问，全部跳过')
+      await page.getByRole('button', { name: '全部跳过', exact: true }).click()
+      await page.getByRole('button', { name: '确认跳过', exact: true }).click()
+      await ask15.waitFor({ state: 'detached', timeout: 10_000 }).catch(() => {})
+    }
+    await page.waitForTimeout(200)
+  }
+  if (!state15.endsWith(':done')) {
+    const dump = await page.evaluate(() => ({
+      state: document.querySelector('.chat')?.getAttribute('data-state') ?? '',
+      cards: [...document.querySelectorAll('.interaction-card')].map((el) => el.className),
+      last: [...document.querySelectorAll('.message.assistant')].pop()?.textContent?.slice(0, 200) ?? '',
+    }))
+    throw new Error(`turn15 未在限时内完成，现场：${JSON.stringify(dump)}`)
+  }
   assert(state15.endsWith(':done'), `turn15 未正常完成: ${state15.slice(-60)}`)
   const t15 = await lastAssistantText()
   assert(t15.includes('本地'), `turn15 回复未体现用户选择: ${t15.slice(0, 120)}`)
@@ -973,7 +1066,13 @@ try {
     .filter({ hasText: '会话' })
     .getByRole('button', { name: '+' })
     .click()
-  await page.getByRole('button', { name: '新会话' }).waitFor({ timeout: 15_000 })
+  // 行尾星标/归档/移除按钮的 aria-label 也含会话名，按角色+名字会命中多个；
+  // 只认行内的名字按钮。
+  await page
+    .locator('section.projects .project-name')
+    .filter({ hasText: '新会话' })
+    .first()
+    .waitFor({ timeout: 15_000 })
   await page.locator('.chat-greeting').waitFor({ timeout: 15_000 })
   const sessionsAfter = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
   const created = sessionsAfter.find((s) => s.id !== 'default')
@@ -1013,36 +1112,43 @@ try {
     modelId: backupModelId,
   }
 
-  // A two-char reply must not be widened by the copy footer: bubble width
-  // tracks the text only, and copy still sits at the bottom-right.
+  // 消息现在是全宽卡片：.message 是整行（头像+气泡）、.message-body 占满列宽，
+  // 不再按字数收缩。仍要守住两件事：短回复不把对话列撑出横向滚动；
+  // 行尾动作组（回退/分叉/复制）贴在卡片右下角。复制是组里第一个按钮，
+  // 所以量组的右边缘，再单独确认复制按钮确实在组内。
   const shortBubble = (await page.evaluate(`(() => {
     const arts = document.querySelectorAll('.message')
     const art = arts[arts.length - 1]
-    const a = art.getBoundingClientRect()
-    const t = art.querySelector('.message-text').getBoundingClientRect()
-    const b = art.querySelector('.message-copy').getBoundingClientRect()
+    const body = art.querySelector('.message-body')
+    const scroll = document.querySelector('.messages')
+    const b = body.getBoundingClientRect()
+    const g = art.querySelector('.message-actions').getBoundingClientRect()
+    const c = art.querySelector('.message-copy').getBoundingClientRect()
     return {
-      articleW: a.width,
-      textW: t.width,
-      minWidth: parseFloat(getComputedStyle(art).minWidth) || 0,
-      rightGap: a.right - b.right,
-      bottomGap: a.bottom - b.bottom,
+      bodyW: b.width,
+      columnW: scroll.clientWidth,
+      overflowX: scroll.scrollWidth - scroll.clientWidth,
+      rightGap: b.right - g.right,
+      bottomGap: b.bottom - g.bottom,
+      copyInGroup: c.left >= g.left - 1 && c.right <= g.right + 1,
     }
   })()`)) as {
-    articleW: number
-    textW: number
-    minWidth: number
+    bodyW: number
+    columnW: number
+    overflowX: number
     rightGap: number
     bottomGap: number
+    copyInGroup: boolean
   }
   assert(
-    shortBubble.articleW >= shortBubble.minWidth &&
-      shortBubble.articleW <= Math.max(shortBubble.textW + 30, shortBubble.minWidth) + 1,
-    `短消息气泡应贴字或停在最小宽度下限: ${JSON.stringify(shortBubble)}`,
+    shortBubble.bodyW <= shortBubble.columnW + 1 && shortBubble.overflowX <= 1,
+    `短消息不应把对话列撑出横向滚动: ${JSON.stringify(shortBubble)}`,
   )
   assert(
-    shortBubble.rightGap >= 0 && shortBubble.rightGap <= 20 && shortBubble.bottomGap >= 0 && shortBubble.bottomGap <= 20,
-    `短气泡复制按钮应在右下角: ${JSON.stringify(shortBubble)}`,
+    shortBubble.copyInGroup &&
+      shortBubble.rightGap >= 0 && shortBubble.rightGap <= 20 &&
+      shortBubble.bottomGap >= 0 && shortBubble.bottomGap <= 20,
+    `短消息动作组（含复制）应在卡片右下角: ${JSON.stringify(shortBubble)}`,
   )
   results['short_bubble'] = shortBubble
 
@@ -1090,11 +1196,7 @@ try {
   results['turn9_retry'] = { retried: true }
 
   // Switch back via the sidebar; the old history must be restored.
-  await page
-    .locator('section.projects')
-    .filter({ hasText: '会话' })
-    .getByRole('button', { name: firstSession.title })
-    .click()
+  await clickSessionButton(firstSession.title)
   await page.waitForFunction(
     () => document.querySelectorAll('.message.assistant').length >= 5,
     undefined,
@@ -1146,12 +1248,42 @@ try {
   assert(probeInstalled, '空态闪现探针应挂载成功')
 
   async function clickSessionButton(name: string): Promise<void> {
+    // 同样只认名字按钮：行尾动作按钮的 aria-label 也带会话名，
+    // 按角色匹配会点到星标/归档上去。
     await page
       .locator('section.projects')
       .filter({ hasText: '会话' })
-      .getByRole('button', { name })
+      .locator('.project-name')
+      .filter({ hasText: name })
       .first()
       .click()
+  }
+
+  /**
+   * DOM 轮询带标签与现场 dump：裸 waitForFunction 超时只给一句
+   * 「Timeout 10000ms exceeded」，看不出卡在哪一步、当时列表长什么样。
+   */
+  async function waitDom(
+    label: string,
+    fn: (arg: never) => boolean,
+    arg?: unknown,
+    timeout = 10_000,
+  ): Promise<void> {
+    try {
+      await page.waitForFunction(fn, arg as never, { timeout })
+    } catch {
+      const dump = await page.evaluate(() =>
+        [...document.querySelectorAll('section.projects')].map((section) => ({
+          head: section.querySelector('.projects-header span')?.textContent ?? '(项目列表)',
+          archiveView: Boolean(section.querySelector('.archive-view-head')),
+          rows: [...section.querySelectorAll('.project-name')].map((el) => el.textContent ?? ''),
+          active: [...section.querySelectorAll('.project-item.active .project-name')].map(
+            (el) => el.textContent ?? '',
+          ),
+        })),
+      )
+      throw new Error(`${label} 超时，现场：${JSON.stringify(dump)}`)
+    }
   }
 
   const assistantCountDefault = await page.locator('.message.assistant').count()
@@ -1216,6 +1348,7 @@ try {
   // session's own history shows right now must stay frozen while another
   // session's run streams in the background (the pane may show its own
   // history steps — that is correct; it must just never adopt foreign ones).
+  await expandLatestSteps()
   const defaultBaseline = {
     assistants: assistantCountDefault,
     steps: await page.locator('.step-item').count(),
@@ -1249,6 +1382,8 @@ try {
   await clickSessionButton(firstSession.title)
   // Multiple poll ticks (~16 events cycles) while the run streams elsewhere.
   await page.waitForTimeout(2500)
+  // 切回会话会重挂载步骤块（收起态），同样先展开再数，两边口径才一致。
+  await expandLatestSteps()
   const defaultUnderFire = await page.evaluate(`(() => {
     const state = document.querySelector('.chat')?.getAttribute('data-state') ?? ''
     return {
@@ -1318,10 +1453,15 @@ try {
       const cs = getComputedStyle(el)
       return { top: r.top, height: r.height, cssHeight: cs.height, rows: cs.gridTemplateRows }
     }
+    // window.innerHeight 是整数：UI 缩放默认 110%（DEFAULT_UI_SCALE）下真实
+    // 布局视口是小数（800 / 1.1 = 727.27），拿整数比小数会凭空多出 0.27px
+    // 的“溢出”。视口精确值取 html 的布局高度（html/body/#root 都是 height:100%）。
+    const exact = document.documentElement.getBoundingClientRect().height
     return {
       composerTop: box ? box.top : -1,
       composerBottom: box ? box.bottom : -1,
       viewport: window.innerHeight,
+      viewportExact: exact,
       messagesOverflows: messages ? messages.scrollHeight > messages.clientHeight : false,
       contentScrollTop: content ? content.scrollTop : -1,
       chain: ['.app', '.content', '.workspace', '.chat', '.chat-header', '.messages', '.composer'].map(geo),
@@ -1330,12 +1470,13 @@ try {
     composerTop: number
     composerBottom: number
     viewport: number
+    viewportExact: number
     messagesOverflows: boolean
     contentScrollTop: number
     chain: unknown
   }
   assert(
-    layout.composerTop >= 0 && layout.composerBottom <= layout.viewport,
+    layout.composerTop >= 0 && layout.composerBottom <= layout.viewportExact + 0.5,
     `输入框被顶出屏幕: ${JSON.stringify(layout)}`,
   )
   assert(layout.messagesOverflows, '长历史应在消息区内部滚动')
@@ -1433,18 +1574,27 @@ try {
   assert(clipUser === userText, `剪贴板应与用户消息全文一致: ${clipUser.slice(0, 40)}`)
   results['copy'] = { assistant: true, user: true }
 
-  // The copy button must sit at the bubble's bottom-right corner.
+  // The action group (copy / fork / rewind) must sit at the card's bottom-right
+  // corner. 复制是组里第一个按钮，单量它会偏左两个按钮宽——量组，再确认它在组内。
   const copyGeo = (await page.evaluate(`(() => {
     const arts = document.querySelectorAll('.message')
     const art = arts[arts.length - 1]
+    const group = art.querySelector('.message-actions')
     const btn = art.querySelector('.message-copy')
     const a = art.getBoundingClientRect()
+    const g = group.getBoundingClientRect()
     const b = btn.getBoundingClientRect()
-    return { rightGap: a.right - b.right, bottomGap: a.bottom - b.bottom }
-  })()`)) as { rightGap: number; bottomGap: number }
+    return {
+      rightGap: a.right - g.right,
+      bottomGap: a.bottom - g.bottom,
+      copyInGroup: b.left >= g.left - 1 && b.right <= g.right + 1,
+    }
+  })()`)) as { rightGap: number; bottomGap: number; copyInGroup: boolean }
   assert(
-    copyGeo.rightGap >= 0 && copyGeo.rightGap <= 20 && copyGeo.bottomGap >= 0 && copyGeo.bottomGap <= 20,
-    `复制按钮应在气泡右下角: ${JSON.stringify(copyGeo)}`,
+    copyGeo.copyInGroup &&
+      copyGeo.rightGap >= 0 && copyGeo.rightGap <= 20 &&
+      copyGeo.bottomGap >= 0 && copyGeo.bottomGap <= 20,
+    `动作组（含复制）应在卡片右下角: ${JSON.stringify(copyGeo)}`,
   )
   results['copy_position'] = copyGeo
 
@@ -1530,9 +1680,12 @@ try {
     (await page.locator('.attachment-chip, .attachment-thumb').count()) === 0,
     '移除后本轮附件 chips 应为空',
   )
+  // 对话文件行是 div.tree-row.file + 内层 button.tree-row-hit（项目树才是
+  // button.tree-row.file），点名字命中区才会打开预览。
   await page
-    .locator('.conversation-files button.tree-row.file')
+    .locator('.conversation-files .tree-row.file')
     .filter({ hasText: 'clipboard.png' })
+    .locator('.tree-row-hit')
     .click()
   await page.locator('img.attachment-image-preview').waitFor({ timeout: 10_000 })
   await page.waitForFunction(
@@ -1557,10 +1710,10 @@ try {
   await stubOpenDialog([directAttachmentSource])
   await page
     .locator('.conversation-files')
-    .getByRole('button', { name: '＋ 添加', exact: true })
+    .getByRole('button', { name: '＋ 文件', exact: true })
     .click()
   const directAttachmentRow = page
-    .locator('.conversation-files .conversation-file-list button.tree-row.file')
+    .locator('.conversation-files .conversation-file-list .tree-row.file')
     .filter({ hasText: 'direct-chat.txt' })
   await directAttachmentRow.waitFor({ timeout: 10_000 })
   await page.locator('.attachment-chip', { hasText: 'direct-chat.txt' }).waitFor({ timeout: 10_000 })
@@ -1654,7 +1807,12 @@ try {
     { timeout: 15_000 },
   )
   assert((await page.locator('.side-panel').count()) === 1, 'Agent 模式应显示侧栏')
-  assert((await page.locator('.side-tab').count()) === 4, '侧栏应有 4 个 Tab')
+  // 固定 Tab（文件/改动/Git/记忆/待办）+ Agent 专属（技能/执行记录/页面）。
+  // 写死总数会在产品加 Tab 时误报，改为逐个点名，实际数量进 results。
+  const sideTabNames = await page.locator('.side-tabs .side-tab').allTextContents()
+  for (const label of ['文件', '改动', 'Git', '记忆', '待办', '技能', '执行记录', '页面']) {
+    assert(sideTabNames.includes(label), `侧栏缺少 Tab「${label}」: ${JSON.stringify(sideTabNames)}`)
+  }
   await page.getByRole('tab', { name: '改动' }).click()
   await page
     .locator('.turn-changes')
@@ -1664,28 +1822,35 @@ try {
   await page.fill('input[aria-label="待办内容"]', 'e2e 待办条目')
   await page.getByRole('button', { name: '添加', exact: true }).click()
   await page.getByText('e2e 待办条目').waitFor({ timeout: 10_000 })
-  // Controlled checkbox + async IPC toggle: click and await the state
-  // (check() verifies the DOM synchronously and races the round-trip).
-  await page.locator('.side-todo-item input[type="checkbox"]').click()
-  await page.locator('.side-todo-item.done').waitFor({ timeout: 10_000 })
-  await page.locator('.side-todo-remove').click()
+  // 真 input 是 1×1 / opacity:0 / pointer-events:none 的视觉隐藏元素（ui.css
+  // .ui-choice-input），用户点的是 label 里那颗可见的方框；直接点 input 会
+  // 卡在「element is outside of the viewport」。受控 checkbox + 异步 IPC：
+  // 点完等状态落地，不用 check()（它同步校验 DOM，会和往返赛跑）。
+  // 待办是项目级的：turn1d 已让模型记过一条，列表里不止 e2e 这条，
+  // 所以按文本锁定自己加的那条，删完只应少一条（不是清空）。
+  const todoItems = page.locator('.side-todo-item')
+  const todoBefore = await todoItems.count()
+  const e2eTodo = todoItems.filter({ hasText: 'e2e 待办条目' })
+  await e2eTodo.locator('.ui-checkbox-box').click()
   await page
-    .locator('.side-todo-item')
-    .first()
-    .waitFor({ state: 'detached', timeout: 10_000 })
+    .locator('.side-todo-item.done')
+    .filter({ hasText: 'e2e 待办条目' })
+    .waitFor({ timeout: 10_000 })
+  await e2eTodo.locator('.side-todo-remove').click()
+  await e2eTodo.waitFor({ state: 'detached', timeout: 10_000 })
   assert(
-    (await page.locator('.side-todo-item').count()) === 0,
-    '删除后待办列表应为空',
+    (await todoItems.count()) === todoBefore - 1,
+    `删除待办应只移除自己那一条: 删前 ${todoBefore}，删后 ${await todoItems.count()}`,
   )
   await page.getByRole('button', { name: '收起侧栏' }).click()
   await page.locator('.side-panel.collapsed').waitFor({ timeout: 10_000 })
   await page.getByRole('button', { name: '展开侧栏' }).click()
   await page.locator('.side-panel .side-panel-header').waitFor({ timeout: 10_000 })
-  results['side_panel'] = { tabs: 4, todoCycle: true, collapse: true }
+  results['side_panel'] = { tabs: sideTabNames.length, todoCycle: true, collapse: true }
 
   // --- Turn 13: @-mention picker + per-turn referenced-file injection --------
   // Sent from the *created* session: the default session's turn history is
-  // asserted as exactly 9 later, and "the last-sent session becomes active
+  // asserted as exactly 15 later, and "the last-sent session becomes active
   // on project switch" must stay the created one.
   await clickSessionButton(createdTitle)
   await page.waitForFunction(
@@ -1698,12 +1863,12 @@ try {
   const mentionCandidates = await page.locator('.mention-pop .mention-option').count()
   assert(mentionCandidates >= 1, '输入 @README 未弹出文件候选')
   await page.keyboard.press('Enter')
-  await page.locator('.reference-chip').first().waitFor({ timeout: 10_000 })
-  const chipText = (await page.locator('.reference-chip').first().textContent()) ?? ''
+  await page.locator('.mention-pill').first().waitFor({ timeout: 10_000 })
+  const chipText = (await page.locator('.mention-pill').first().textContent()) ?? ''
   assert(chipText.includes('README.md'), `@ 选中后引用 chip 异常: "${chipText}"`)
   // Broken references surface as a distinct chip instead of vanishing.
   await page.fill('.composer textarea', '@gone/file.txt 不存在的路径')
-  await page.locator('.reference-chip.broken').first().waitFor({ timeout: 10_000 })
+  await page.locator('.mention-pill.is-broken').first().waitFor({ timeout: 10_000 })
   const t13 = await sendAndWait(
     'turn13_mention_inject',
     '@README.md 只根据我引用的这个文件回答：把文件最后一行的完整句子原样复述。不要调用任何工具。',
@@ -1713,7 +1878,7 @@ try {
     `turn13 引用文件内容未注入回复: ${t13.slice(0, 120)}`,
   )
   assert(
-    (await page.locator('.reference-chip').count()) === 0,
+    (await page.locator('.mention-pill').count()) === 0,
     '发送完成后输入框已清空，引用 chip 不应残留',
   )
   void mentionCandidates
@@ -1766,65 +1931,82 @@ try {
     `每个会话标题下都应有相对更新时间: ${JSON.stringify(agentRows)}`,
   )
 
-  // Switching to project 2 must scope the list: project-1 sessions disappear,
-  // the only in-scope session is 40 days old and stays collapsed in 归档.
-  await page.getByRole('button', { name: '第二项目' }).click()
+  // Switching to project 2 must scope the list: project-1 sessions disappear.
+  // 项目二只有一条 40 天前的会话，按 30 天规则进归档；它又是作用域内唯一一条，
+  // 回落选中后归档视图会自动展开（SessionList 的 archiveView 跟随 activeId），
+  // 所以这里断言「只剩归档样本会话」，而不是旧的「主列表为空 + 归档折叠」。
+  // 项目行尾的揭示/归档/移除按钮 aria-label 也带项目名，按角色+名字会命中多个；
+  // 只认行内的名字按钮（第一个 section.projects 是项目列表，第二个是会话列表）。
+  await page
+    .locator('section.projects')
+    .first()
+    .locator('.project-name')
+    .filter({ hasText: '第二项目' })
+    .click()
   // 轮询 DOM 而不是等某句具体文案：空态文案属于产品文案，改一次就会让这条
   // 用例卡在一个和它实际意图无关的字符串上（这正是它之前失效的原因）。
-  await page.waitForFunction(
-    () => {
-      const sections = [...document.querySelectorAll('section.projects')]
-      const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
-      return agent ? agent.querySelectorAll('.session-title').length === 0 : false
-    },
-    undefined,
-    { timeout: 10_000 },
-  )
+  await waitDom('切到项目二后只应剩归档样本会话', () => {
+    const sections = [...document.querySelectorAll('section.projects')]
+    const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
+    if (!agent) return false
+    const titles = [...agent.querySelectorAll('.session-title')].map((el) => el.textContent ?? '')
+    return titles.length === 1 && titles[0].includes('归档样本会话')
+  })
   const scopedRows = await page
     .locator('section.projects')
     .filter({ hasText: 'Agent 会话' })
     .locator('.project-name')
     .allTextContents()
-  assert(scopedRows.length === 0, `项目二主列表应为空: ${JSON.stringify(scopedRows)}`)
   assert(
-    (await page.getByRole('button', { name: '归档样本会话' }).count()) === 0,
-    '归档会话默认应折叠',
+    scopedRows.length === 1 && scopedRows[0].includes('归档样本会话'),
+    `项目二只应有归档样本会话: ${JSON.stringify(scopedRows)}`,
   )
-  await page.getByRole('button', { name: '归档 · 1', exact: true }).click()
-  await page.getByRole('button', { name: '归档样本会话' }).waitFor({ timeout: 10_000 })
+  assert(
+    !scopedRows.some((row) => row.includes('你是谁') || row.includes('只回复两个字')),
+    `项目一的会话不应漏进项目二: ${JSON.stringify(scopedRows)}`,
+  )
+  // 行尾星标/归档/移除按钮的 aria-label 也带会话名，按角色+名字会命中多个；
+  // 只认行内的名字按钮（与 clickSessionButton 同一口径）。
+  const agentSessionSection = page.locator('section.projects').filter({ hasText: 'Agent 会话' })
+  const archivedSessionRow = agentSessionSection
+    .locator('.project-name')
+    .filter({ hasText: '归档样本会话' })
+  await agentSessionSection.locator('.archive-view-head').waitFor({ timeout: 10_000 })
+  await archivedSessionRow.waitFor({ timeout: 10_000 })
   await page.getByText('1 个月前').waitFor({ timeout: 10_000 })
   // Archived sessions stay clickable; selecting one must not snap away. Poll:
   // the active class lands in a commit after the click, not in the same frame.
-  await page.getByRole('button', { name: '归档样本会话' }).click()
-  await page.waitForFunction(
+  await archivedSessionRow.click()
+  await waitDom(
+    '归档会话应可选中',
     (expected) =>
       [...document.querySelectorAll('.project-item.active .session-title')].some((el) =>
         (el.textContent ?? '').includes(expected),
       ),
     '归档样本会话',
-    { timeout: 10_000 },
   )
 
   // Switch back: project-1 sessions return and the newest (the mid-run
   // created session, last sent to during the retry) becomes active. Poll —
   // the correction effect commits a frame after the list itself renders.
-  await page.getByRole('button', { name: 'E2E 测试项目' }).click()
-  await page.waitForFunction(
-    () => {
-      const sections = [...document.querySelectorAll('section.projects')]
-      const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
-      return agent ? agent.querySelectorAll('.project-name').length === 2 : false
-    },
-    undefined,
-    { timeout: 10_000 },
-  )
-  await page.waitForFunction(
+  await page
+    .locator('section.projects')
+    .first()
+    .locator('.project-name')
+    .filter({ hasText: 'E2E 测试项目' })
+    .click()
+  await waitDom('切回项目一后应恢复 2 个会话', () => {
+    const sections = [...document.querySelectorAll('section.projects')]
+    const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
+    return agent ? agent.querySelectorAll('.project-name').length === 2 : false
+  })
+  await waitDom(
+    '切回项目一后应选中最近发送的会话',
     (expected) =>
       [...document.querySelectorAll('.project-item.active .session-title')].some((el) =>
         (el.textContent ?? '').includes(expected),
       ),
     '只回复两个字：收到',
-    { timeout: 10_000 },
   )
   results['project_scoped_list'] = { scoped: true, archived: true, stamp: true }
 
@@ -1861,26 +2043,19 @@ try {
     .filter({ hasText: '第二项目' })
   await archivedProject2.locator('.project-name').click()
   // 项目二的唯一会话也在归档里：会话面板应切到归档视图并把它显示出来。
-  await page.waitForFunction(
-    () => {
-      const sections = [...document.querySelectorAll('section.projects')]
-      const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
-      if (!agent) return false
-      return (
-        Boolean(agent.querySelector('.archive-view-head')) &&
-        agent.querySelectorAll('.session-title').length === 1
-      )
-    },
-    undefined,
-    { timeout: 10_000 },
-  )
-  await page.waitForFunction(
-    () =>
-      [...document.querySelectorAll('.project-item.active .project-name')].some((el) =>
-        (el.textContent ?? '').includes('第二项目'),
-      ),
-    undefined,
-    { timeout: 10_000 },
+  await waitDom('选中归档项目后会话面板应切到归档视图', () => {
+    const sections = [...document.querySelectorAll('section.projects')]
+    const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
+    if (!agent) return false
+    return (
+      Boolean(agent.querySelector('.archive-view-head')) &&
+      agent.querySelectorAll('.session-title').length === 1
+    )
+  })
+  await waitDom('归档视图里项目仍应可选中', () =>
+    [...document.querySelectorAll('.project-item.active .project-name')].some((el) =>
+      (el.textContent ?? '').includes('第二项目'),
+    ),
   )
 
   // 取消归档：回到最近列表，并写成显式 false。
@@ -1910,23 +2085,24 @@ try {
   results['project_archive'] = { archived: true, selectable: true, restored: true }
 
   // --- history persistence --------------------------------------------------
-  // Twelve model turns in the first session (revert is a UI action, not a chat
-  // turn): the original nine plus turn14's deny/approve-once pair and turn15's
-  // ask_user turn.
+  // 默认会话累计 15 个模型轮次（revert 是 UI 动作，不算轮次）：
+  // turn1 / 1b / 1c / 1d / 1e / 2 / 4 / 5 / 7 / 8 / 10（11 轮）
+  // + turn14 拒绝与单次批准（2 轮）+ turn15 ask_user（1 轮）+ turn11 压力（1 轮）。
+  // turn6 之后的轮次都在新建会话 / Chat 会话里，不计入这里。
   const history = (await page.evaluate(
     `window.nioma.session.history(${JSON.stringify(firstSession.id)})`,
-  )) as Array<{ status: string }>
-  assert(history.length === 12, `历史应为 12 轮，实际 ${history.length}`)
+  )) as Array<{ status: string; input: string }>
+  assert(
+    history.length === 15,
+    `历史应为 15 轮，实际 ${history.length}: ${JSON.stringify(history.map((t) => t.input?.slice(0, 24)))}`,
+  )
   assert(history.every((t) => t.status === 'done'), '历史中存在非 done 轮次')
   results['history'] = { turns: history.length }
 
   // --- default session is deletable — and must stay deleted -----------------
   // The legacy 'default' used to be hard-protected. Its row now carries the
   // same remove icon as any other, and the latched migration must keep it from
-  // coming back on the next boot.
-  await page.evaluate(() => {
-    window.confirm = () => true
-  })
+  // coming back on the next boot. 确认走应用内弹窗（ConfirmHost），不是 window.confirm。
   await page
     .locator('section.projects')
     .filter({ hasText: 'Agent 会话' })
@@ -1934,6 +2110,12 @@ try {
     .filter({ hasText: firstSession.title })
     .locator('.project-remove')
     .click()
+  await page
+    .getByRole('dialog')
+    .filter({ hasText: '会从会话列表移除' })
+    .getByRole('button', { name: /^移除/ })
+    .click()
+  await page.locator('.ui-modal-backdrop').waitFor({ state: 'detached', timeout: 5_000 })
   // Poll the DOM end state, not the IPC: the store drops 'default' a beat
   // before React unmounts the row, and a one-shot read races that commit.
   await page.waitForFunction(

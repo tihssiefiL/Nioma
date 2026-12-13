@@ -115,11 +115,36 @@ export interface AnalysisTaskEditInput {
 }
 
 /**
+ * 分析用的专家摘要。
+ *
+ * 与 `ExpertProfile` 的区别：这是「会话当时用的角色定义」，只含参与分析与派发
+ * 所需的最小字段。会话里存一份快照，专家之后被删除或改名也不会让旧对话跑出不同结果。
+ */
+export interface ExpertBrief {
+  id: string
+  name: string
+  systemPrompt: string
+  capabilities: string[]
+  limitations: string[]
+  allowedTools: string[]
+  writeScope: ImplementationWriteScope
+}
+
+/** 一位专家不再可用的原因。 */
+export type RetiredExpertReason = 'deleted' | 'disabled' | 'legacy'
+
+/** 已失效的专家：只留名字与原因，供界面解释「少了谁」。 */
+export interface RetiredExpert {
+  id: string
+  name: string
+  reason: RetiredExpertReason
+}
+
+/**
  * 分析阶段。与设计文档 3.1 对齐，另加 `approved` 作为 P0 终点。
  *
- * `verifying` 目前**尚无入口**：主进程没有任何路径会把阶段设成它（执行完的任务
- * 直接记成功）。保留在类型里是为了与设计文档对齐。`paused` 已可用：执行中
- * 可以在波次边界暂停，并从暂停处继续。
+ * `paused` 与 `verifying` 都已可用：前者在执行中按波次边界暂停，后者是执行完成后、
+ * 用户确认验收前的人工关口。
  */
 export type AnalysisStage =
   | 'analyzing'
@@ -251,6 +276,15 @@ export interface AnalysisState {
   /** 用户提交的原始需求。 */
   requirement: string
   expertIds: string[]
+  /**
+   * 创建时或最近一次手动调整阵容时的专家快照。
+   *
+   * 会话以它为真相：专家被删除、改名或重新编辑后，旧对话仍按当时的角色定义
+   * 运行与展示。缺省（历史数据）时按当前配置解释，并在读取时回填一次。
+   */
+  expertsSnapshot?: ExpertBrief[]
+  /** 已从配置里消失的专家：保留名字，让界面能解释阵容为什么少了人。 */
+  retiredExperts?: RetiredExpert[]
   proposals: AnalysisProposal[]
   /** 当前草案；`awaiting_approval` 时它就是等待确认的那一版。 */
   plan?: PlanVersion

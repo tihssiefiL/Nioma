@@ -4,6 +4,7 @@ import { app, dialog, ipcMain } from 'electron'
 import {
   ANALYSIS_IPC,
   EXPERT_IPC,
+  isExpertCategory,
   type AnalysisAskInput,
   type AnalysisCreateInput,
   type AnalysisCreateResult,
@@ -44,6 +45,9 @@ export function registerAnalysisIpc(service: AnalysisService, experts: ExpertSto
       ...(typeof record.id === 'string' ? { id: record.id } : {}),
       name: assertString(record.name, '专家名称不能为空'),
       description: assertString(record.description, '角色说明不能为空'),
+      // 分类非法或缺失时回落「通用」：旧渲染层或旧配置不该让保存直接失败。
+      // 内置条目的分类在后面被存储层强制换成模板值。
+      category: isExpertCategory(record.category) ? record.category : 'general',
       systemPrompt: assertString(record.systemPrompt, '角色指令不能为空'),
       capabilities: asStringList(record.capabilities),
       limitations: asStringList(record.limitations),

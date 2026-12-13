@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { FileNode } from '@nioma/protocol'
+import { MAX_PREVIEW_TABS, type FileNode } from '@nioma/protocol'
 import {
   attachmentPreviewTab,
   closePreviewTab,
@@ -12,7 +12,10 @@ import {
   nextActivePreviewId,
   openPreviewTab,
   projectPreviewTab,
+  referencePreviewTab,
   removePreviewTabs,
+  restorePreviewTabs,
+  serializePreviewTabs,
 } from './preview-atoms'
 
 describe('preview tab identity', () => {
@@ -183,5 +186,51 @@ describe('collectFilePaths', () => {
   it('flattens only file paths so directory rows never keep a preview alive', () => {
     const paths = collectFilePaths(tree)
     expect([...paths].sort()).toEqual(['README.md', 'docs/a.md'])
+  })
+})
+
+describe('preview tabs on disk', () => {
+  it('keeps only file-backed tabs and rebuilds their ids on restore', () => {
+    const tabs = [
+      projectPreviewTab('p1', 'src/index.ts'),
+      attachmentPreviewTab('s1', 'att-1', 'logo.png'),
+      generatedPreviewTab('s1', 'shots/a.png'),
+      referencePreviewTab('s1', 'ref-1', 'lib/b.ts', 'b.ts'),
+    ]
+
+    const records = serializePreviewTabs(tabs)
+    // 附件/引用的 id 是会话内的瞬时句柄，写入磁盘只会变成死标签。
+    expect(records).toEqual([
+      { kind: 'project', projectId: 'p1', path: 'src/index.ts' },
+      { kind: 'generated', sessionId: 's1', path: 'shots/a.png' },
+    ])
+
+    // 还原出来的标签与直接打开时完全一致：id、标题、标签名都重新推出。
+    expect(restorePreviewTabs(records)).toEqual([
+      projectPreviewTab('p1', 'src/index.ts'),
+      generatedPreviewTab('s1', 'shots/a.png'),
+    ])
+  })
+
+  it('drops junk instead of throwing when the file was hand-edited', () => {
+    expect(restorePreviewTabs(null)).toEqual([])
+    expect(restorePreviewTabs('nope')).toEqual([])
+    expect(
+      restorePreviewTabs([
+        { kind: 'project', projectId: 'p1', path: '/etc/passwd' },
+        { kind: 'project', projectId: 'p1', path: 'ok.ts' },
+        { kind: 'project', path: 'ownerless.ts' },
+      ]),
+    ).toEqual([projectPreviewTab('p1', 'ok.ts')])
+  })
+
+  it('caps how many tabs are remembered', () => {
+    const many = Array.from({ length: MAX_PREVIEW_TABS + 5 }, (_, index) =>
+      projectPreviewTab('p1', `file-${index}.ts`),
+    )
+    const records = serializePreviewTabs(many)
+    expect(records).toHaveLength(MAX_PREVIEW_TABS)
+    // 列表按打开顺序，留的是最近打开的那一批。
+    expect(records.at(-1)?.path).toBe(`file-${MAX_PREVIEW_TABS + 4}.ts`)
   })
 })

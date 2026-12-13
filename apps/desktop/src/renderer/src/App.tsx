@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
-import type { ChannelPublic } from '@nioma/protocol'
+import type { ChannelPublic, SelectionRestore } from '@nioma/protocol'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from './atoms/session-atoms'
-import { appViewAtom } from './atoms/app-view-atoms'
+import { activeProjectIdAtom } from './atoms/project-atoms'
+import { selectionMemoryAtom } from './atoms/selection-atoms'
+import { appViewAtom, settingsSectionAtom } from './atoms/app-view-atoms'
+import { startupUpdateAtom } from './atoms/update-atoms'
 import {
   DEFAULT_SIDEBAR_WIDTH,
   MAX_SIDEBAR_WIDTH,
@@ -39,6 +42,7 @@ import { SettingsView } from './components/SettingsView'
 import { SidePanel } from './components/SidePanel'
 import { ResizeHandle } from './components/ResizeHandle'
 import { useAppCommands } from './lib/app-commands'
+import { startupUpdateTarget, useStartupUpdateCheck } from './lib/startup-update'
 import { subscribeAgentEvents } from './lib/agent-events'
 import { applyTheme, resolveTheme, systemPrefersDark, watchSystemTheme } from './lib/theme'
 import { ConfirmHost, NotificationHost, Tooltip } from './ui'
@@ -125,6 +129,7 @@ export function App(): React.JSX.Element {
   const [sidebarWidth, setSidebarWidth] = useAtom(sidebarWidthAtom)
   const [mode, setMode] = useAtom(modeAtom)
   const activeSessionId = useAtomValue(activeSessionIdAtom)
+  const activeProjectId = useAtomValue(activeProjectIdAtom)
   const sessions = useAtomValue(sessionsAtom)
   // 需求分析会话走专用面板：它的「消息」是提案与计划版本，不是普通对话。
   const activeSession = sessions.find((item) => item.id === activeSessionId) ?? null
@@ -135,6 +140,7 @@ export function App(): React.JSX.Element {
   // captured when the subscription was created.
   const activeSessionRef = useRef(activeSessionId)
   activeSessionRef.current = activeSessionId
+  const [selectionMemory, setSelectionMemory] = useAtom(selectionMemoryAtom)
   const viewRef = useRef(view)
   viewRef.current = view
   const taskSoundSettingsRef = useRef(taskSoundSettings)
@@ -153,6 +159,21 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     void refreshChannels()
   }, [])
+
+  // 每次打开应用查一次新版本；有的话直接带到「设置 → 关于」——安装包就在那一页，
+  // 让用户自己找到「关于」反而多两步。结论另存进 atom，关于面板不用再发一次请求。
+  // 首次安装（还没配渠道、正停在引导页）不跳：那时该先配 Key，不是先升级。
+  const setSettingsSection = useSetAtom(settingsSectionAtom)
+  const setStartupUpdate = useSetAtom(startupUpdateAtom)
+  useStartupUpdateCheck({
+    channels,
+    onResult: (result) => {
+      setStartupUpdate(result)
+      if (startupUpdateTarget(result) !== 'about') return
+      setSettingsSection('about')
+      setView('settings')
+    },
+  })
 
   // Keep the static HTML boot screen above the renderer until the first
   // workspace view is ready, then fade it away without a blank frame.
@@ -201,6 +222,29 @@ export function App(): React.JSX.Element {
     }, 250)
     return () => window.clearTimeout(timer)
   }, [sidebarWidth, sidePanelWidth])
+
+  // 视图记忆：模式、当前项目、当前会话变了就写回主进程，下次启动据此恢复。
+  useEffect(() => {
+    const previous = selectionMemory
+    // 空值不覆盖已有记忆：「新对话」空状态、Chat 模式（没有项目）都只是“这次没看它”，
+    // 并不意味着用户把上次的目标忘了；写成 null 会让下次启动再也回不去。
+    const next: SelectionRestore = {
+      mode,
+      projectId: activeProjectId ?? previous?.projectId ?? null,
+      sessionId: activeSessionId ?? previous?.sessionId ?? null,
+    }
+    if (
+      previous &&
+      previous.mode === next.mode &&
+      previous.projectId === next.projectId &&
+      previous.sessionId === next.sessionId
+    ) {
+      return
+    }
+    setSelectionMemory(next)
+    // 写盘只是尽力而为：失败只影响下次启动能否恢复，不该打断切会话。
+    void window.nioma.ui.set({ selection: next }).catch(() => undefined)
+  }, [mode, activeProjectId, activeSessionId, selectionMemory, setSelectionMemory])
 
   // 需求分析进入「等你看」的阶段时，侧栏要亮起来：它不走 run.finished，
   // 不注册就完全没有注意力信号。只登记三种需要用户动作/检查的阶段。

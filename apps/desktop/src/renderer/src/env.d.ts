@@ -1,4 +1,7 @@
+/// <reference types="vite/client" />
+
 import type {
+  AgentSendResult,
   AnalysisAskInput,
   AnalysisChangedPush,
   AnalysisCreateInput,
@@ -58,6 +61,7 @@ import type {
   SessionForkInput,
   SessionSearchResult,
   SessionInfo,
+  SessionRemoveResult,
   SessionRewindInput,
   SessionRewindResult,
   SessionReference,
@@ -74,6 +78,7 @@ import type {
   SkillImportPreview,
   SkillInfo,
   SkillMetaInput,
+  SkillOpenResourceResult,
   TodoItem,
   TurnRecord,
   TurnThinking,
@@ -99,7 +104,9 @@ declare global {
           referencedPaths?: string[],
           attachmentIds?: string[],
           selectedElements?: SelectedElementRequest[] | null,
-        ): Promise<{ runId: string }>
+          /** `#专家` 单轮引用：先咨询这位专家，再由主 Agent 实施。 */
+          expertId?: string,
+        ): Promise<AgentSendResult>
         /** 停止一个会话的运行（连带它的子会话）；不传则停全部。 */
         stop(sessionId?: string): Promise<void>
         /** Current context tokens/window for one session; no model call. */
@@ -257,7 +264,8 @@ declare global {
         }): Promise<SessionSearchResult>
         /** 导出为 Markdown / JSON，走系统保存对话框；取消时 saved=false。 */
         export(sessionId: string, format: 'markdown' | 'json'): Promise<SessionExportResult>
-        remove(id: string): Promise<void>
+        /** 移除会话；需求分析的主会话会连同名下子会话一起移除。 */
+        remove(id: string): Promise<SessionRemoveResult>
         history(sessionId: string): Promise<TurnRecord[]>
         /** 从某一轮把对话复制成新会话；源会话保持不变。 */
         fork(input: SessionForkInput): Promise<SessionInfo>
@@ -269,6 +277,8 @@ declare global {
         setMcp(sessionId: string, choice: McpSessionChoice): Promise<SessionInfo>
         /** 对话显式指定的技能（强信号，非白名单）；仅 Agent 会话，下一轮生效。 */
         setSkillPins(sessionId: string, names: string[]): Promise<SessionInfo>
+        /** 会话级顾问：null 清除。 */
+        setExpert(sessionId: string, expertId: string | null): Promise<SessionInfo>
         /** 手动归档 / 取消归档会话；不改变最后一次活动时间。 */
         setArchived(sessionId: string, archived: boolean): Promise<SessionInfo>
         /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */
@@ -385,6 +395,8 @@ declare global {
         detail(name: string): Promise<SkillDetail>
         /** 只读资源内容：宿主在技能目录内读取（containment + 仅文本 + 限大小）。 */
         readResource(name: string, resource: string): Promise<string>
+        /** 用系统默认程序打开资源；路径由宿主解析，失败返回原因而不抛错。 */
+        openResource(name: string, resource: string): Promise<SkillOpenResourceResult>
         /** 全局启用开关（用户与内置技能均可开关；内置默认不启用）。 */
         setGlobal(name: string, global: boolean): Promise<void>
         /** 删除用户技能；清理索引与项目/会话引用。二次确认在渲染层。 */
@@ -406,6 +418,8 @@ declare global {
         set(patch: UiPrefsPatch): Promise<UiPrefs>
         /** 单个输入框草稿落盘；空文本删除这个桶。 */
         setDraft(draftKey: string, text: string): Promise<void>
+        /** 某个会话的阅读位置落盘；`null` 删除这条记录。 */
+        setScroll(sessionId: string, top: number | null): Promise<void>
         /** 主进程改了偏好（菜单栏 ⌘+ / ⌘-）后推送；返回取消订阅。 */
         onChanged(listener: (prefs: UiPrefs) => void): () => void
         /** 菜单栏/快捷键触发的命令；返回取消订阅。 */

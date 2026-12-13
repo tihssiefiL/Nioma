@@ -37,6 +37,8 @@ interface TurnStartEvent {
    * pickedElements / interactions 等后续增字段的处理一致）。
    */
   modelId?: string
+  /** `#专家` 单轮引用：本轮采用过的顾问建议。 */
+  advisor?: { expertName: string; advice: string }
   at: number
 }
 
@@ -251,7 +253,7 @@ export class SessionLog {
     input: string,
     attachments: AttachmentInfo[] = [],
     pickedElements: PickedElementRef[] = [],
-    meta: { modelId?: string } = {},
+    meta: { modelId?: string; advisor?: { expertName: string; advice: string } } = {},
   ): void {
     this.append(sessionId, {
       type: 'turn/start',
@@ -260,6 +262,7 @@ export class SessionLog {
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(pickedElements.length > 0 ? { pickedElements } : {}),
       ...(meta.modelId ? { modelId: meta.modelId } : {}),
+      ...(meta.advisor ? { advisor: meta.advisor } : {}),
       at: Date.now(),
     })
   }
@@ -438,6 +441,7 @@ export class SessionLog {
         attachments?: AttachmentInfo[]
         pickedElements?: PickedElementRef[]
         modelId?: string
+        advisor?: { expertName: string; advice: string }
         at: number
       }
     >()
@@ -457,6 +461,7 @@ export class SessionLog {
           ...(event.attachments ? { attachments: event.attachments } : {}),
           ...(event.pickedElements ? { pickedElements: event.pickedElements } : {}),
           ...(event.modelId ? { modelId: event.modelId } : {}),
+          ...(event.advisor ? { advisor: event.advisor } : {}),
           at: event.at,
         })
         // A turn appears on the branch when it starts, even if its end event is
@@ -542,6 +547,7 @@ export class SessionLog {
           attachments: start.attachments ?? [],
           ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
           ...(start.modelId ? { modelId: start.modelId } : {}),
+          ...(start.advisor ? { advisor: start.advisor } : {}),
           text: '',
           status: 'interrupted',
           changes: [],
@@ -576,6 +582,7 @@ export class SessionLog {
         attachments: start?.attachments ?? [],
         ...(start?.pickedElements ? { pickedElements: start.pickedElements } : {}),
         ...(start?.modelId ? { modelId: start.modelId } : {}),
+        ...(start?.advisor ? { advisor: start.advisor } : {}),
         text: end.text,
         status: end.status,
         changes,

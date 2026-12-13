@@ -101,6 +101,19 @@ export function registerAgentIpc(
   runSnapshots?: RunSnapshotStore,
   /** 把恢复快照推进轮询队列，与增量事件保持同一条有序通道。 */
   queueEvent?: (event: RuntimeEvent) => void,
+  /**
+   * `#专家` 单轮引用：让专家以只读子会话给出一条建议。
+   * 返回 null 表示这位专家已不存在或没给出结论，本轮按普通对话继续。
+   *
+   * 咨询是主 run 之前的一段真实等待（可能十几秒），所以带 `signal`：用户按停止时
+   * 能立刻取消它，而不是让界面拿着一个停不下来的“执行中”。
+   */
+  consultExpert?: (input: {
+    sessionId: string
+    expertId: string
+    question: string
+    signal?: AbortSignal
+  }) => Promise<{ expertName: string; advice: string } | null>,
 ): void {
   /**
    * Snapshot the session's MCP choice into the run plan. `off`, chat mode and a
@@ -125,6 +138,14 @@ export function registerAgentIpc(
   }
 
   /**
+   * 本轮正在等顾问建议的会话。
+   *
+   * 咨询阶段没有 run，`runtime.cancelSession` 找不到可停的东西；停止要落到这份
+   * 登记上的 AbortController，否则用户在等待里按 Esc 什么也不会发生。
+   */
+  const consulting = new Map<string, AbortController>()
+
+  /**
    * Todos are project-scoped, so every session of the project sees the same
    * list. Drain a legacy per-session list first so an upgrade never loses it.
    */
@@ -142,6 +163,7 @@ export function registerAgentIpc(
       referencedPaths: unknown,
       attachmentIds: unknown,
       selectedElement?: unknown,
+      expertId?: unknown,
     ) => {
     if (typeof input !== 'string') throw new Error('消息不能为空')
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
@@ -293,6 +315,49 @@ export function registerAgentIpc(
       ...(selectedElements.length > 0 ? { selectedElements } : {}),
     }
 
+    // `#专家` 单轮引用：先让专家以只读子会话给出建议，再把建议作为顾问意见注入本轮。
+    // 实施仍由主 Agent 完成——写权限、方案审批都不经过专家。
+    // 单轮 `#专家` 优先，其次用会话绑定的顾问。
+    const sessionExpertId =
+      typeof session.expertId === 'string' && session.expertId ? session.expertId : undefined
+    const effectiveExpertId =
+      typeof expertId === 'string' && expertId ? expertId : sessionExpertId
+    let advisorAdvice: { expertName: string; advice: string } | null = null
+    // 只有 Agent 会话能派子会话：Chat 模式没有任何工具，咨询必然失败，
+    // 提前拦下也就不会推一条空的「咨询中」。
+    if (session.mode === 'agent' && effectiveExpertId && consultExpert) {
+      const controller = new AbortController()
+      consulting.set(sessionId, controller)
+      try {
+        const advice = await consultExpert({
+          sessionId,
+          expertId: effectiveExpertId,
+          // 顾问只拿到一句原话时，只能围着那句话自说自话；给出项目与会话，
+          // 它才知道自己是在什么上下文里提建议。
+          question: [
+            '【本次对话】',
+            ...(boundProject ? [`- 项目：${boundProject.name}（${boundProject.root}）`] : []),
+            `- 会话：${session.title}`,
+            '',
+            '【用户这一轮的原话】',
+            input.trim(),
+          ].join('\n'),
+          signal: controller.signal,
+        })
+        // 用户在等待里停了：这一轮不要起跑，把"停下"如实回给渲染层。
+        if (controller.signal.aborted) return { cancelled: true }
+        if (advice) {
+          advisorAdvice = advice
+          context.advisorAdvice = advice
+        }
+      } catch {
+        // 咨询失败不阻断本轮：退化成普通对话，而不是让用户的消息发不出去。
+        if (controller.signal.aborted) return { cancelled: true }
+      } finally {
+        consulting.delete(sessionId)
+      }
+    }
+
     const selectedModel = pickChannelModel(target.models, session.modelId)
     if (!selectedModel) throw new Error('该渠道还没有添加模型，请先在设置里补充')
 
@@ -335,6 +400,18 @@ export function registerAgentIpc(
       ...startPoint,
     })
 
+    // 建议在发送后才产出：推一条事件给渲染层补到本轮消息上。
+    if (advisorAdvice) {
+      queueEvent?.({
+        kind: 'event',
+        type: 'expert.advice',
+        runId: result.runId,
+        sessionId,
+        expertName: advisorAdvice.expertName,
+        advice: advisorAdvice.advice,
+      })
+    }
+
     sessionLog.appendTurnStart(
       sessionId,
       result.runId,
@@ -352,7 +429,11 @@ export function registerAgentIpc(
       })),
       // 本轮实际使用的模型随 turn/start 落盘：会话中途换模型后，历史里每条回答
       // 仍能标出自己那次用的是哪个模型。
-      { modelId: selectedModel },
+      {
+        modelId: selectedModel,
+        // 建议随轮次落盘：刷新后仍能看到这一轮参考了谁的意见。
+        ...(advisorAdvice ? { advisor: advisorAdvice } : {}),
+      },
     )
 
     const title = deriveSessionTitle(session.title, input)
@@ -372,13 +453,21 @@ export function registerAgentIpc(
     if (!target) {
       // Esc with no session in hand: stop everything, children included.
       interactions.cancelAll()
+      // 还在顾问咨询里的轮次没有 run，cancelAllRuns 摸不到它；它们靠 abort 停下。
+      for (const controller of consulting.values()) controller.abort()
       const runIds = await runtime.cancelAllRuns()
       for (const runId of runIds) await onRunStopped?.(runId)
       return
     }
 
     const runId = await runtime.cancelSession(target)
-    if (!runId) return
+    if (!runId) {
+      // 这一轮可能还停在顾问咨询里（run 尚未起跑）：停它，让 send 以
+      // `cancelled` 收尾，而不是留一个按了也没反应的“执行中”。
+      consulting.get(target)?.abort()
+      return
+    }
+    consulting.delete(target)
     // Only this run's dialogs, not a child's unrelated question.
     interactions.cancelRun(runId)
     await onRunStopped?.(runId)

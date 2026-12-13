@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
-import type { SessionInfo } from '@nioma/protocol'
+import { collectChildSessionIds, type SessionInfo } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { analysisStartOpenAtom } from '../atoms/app-view-atoms'
 import { evictSessionChat } from '../atoms/chat-atoms'
@@ -16,7 +16,14 @@ import {
 import { subscribeAgentEvents } from '../lib/agent-events'
 import { newDraftKey } from '../lib/composer-drafts'
 import { formatRelativeTime } from '../lib/relative-time'
-import { countChildrenByParent, groupSessions, visibleSessionRows } from '../lib/session-order'
+import {
+  countChildrenByParent,
+  groupSessions,
+  parentsWithBusyChildren,
+  visibleSessionRows,
+} from '../lib/session-order'
+import { resolveRestoredSession } from '../lib/startup-restore'
+import { selectionMemoryAtom } from '../atoms/selection-atoms'
 import { SESSION_STATUS_LABELS } from '../lib/session-status'
 import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import { Tooltip, confirm, notify } from '../ui'
@@ -111,6 +118,7 @@ export function SessionList(): React.JSX.Element {
   const analysisMeta = useAnalysisMeta(sessions)
   const activeId = useAtomValue(activeSessionIdAtom)
   const setActiveId = useSetAtom(activeSessionIdAtom)
+  const selectionMemory = useAtomValue(selectionMemoryAtom)
   const mode = useAtomValue(modeAtom)
   const hint = useAtomValue(sessionHintAtom)
   const createSession = useSetAtom(createSessionAtom)
@@ -189,9 +197,22 @@ export function SessionList(): React.JSX.Element {
     if (activeId && visible.some((session) => session.id === activeId)) return
     // 启动草稿待发：保持空的新对话，不自动选会话（用户自己点会话时 activeId 已非空）。
     if (!activeId && startupNewDraft && mode === 'agent') return
-    setActiveId(visible[0]?.id ?? null)
+    // 启动时优先恢复上次看的会话；记忆失效（会话被删/不属当前作用域）时
+    // 回落到最新一条，与之前的行为一致。
+    const project = activeProjectId
+      ? (projects.find((item) => item.id === activeProjectId) ?? undefined)
+      : undefined
+    const restored = resolveRestoredSession({
+      selection: selectionMemory,
+      sessions: visible,
+      scope: { mode, projectId: activeProjectId },
+      // `lastSessionId` 只在有项目时存在，它记的是该项目最后一次新建的会话。
+      lastSessionId: mode === 'agent' ? project?.lastSessionId : undefined,
+    })
+    setActiveId(restored ?? visible[0]?.id ?? null)
+    // `projects` 只用于 lastSessionId 兜底：项目列表比会话列表晚到时也需要再算一次。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, activeProjectId, sessions])
+  }, [mode, activeProjectId, sessions, projects, selectionMemory])
 
   async function create(): Promise<void> {
     await createSession()
@@ -211,6 +232,21 @@ export function SessionList(): React.JSX.Element {
   useEffect(() => {
     setArchiveNotice(null)
   }, [mode, activeProjectId])
+
+  // 子会话默认收起，但正在看的父会话名下有一个在跑的子会话时（`#专家` 咨询、
+  // 需求分析派发、Agent 自己 delegate），这一层必须展开：否则父会话那边还没
+  // 起跑、子会话被藏在箭头后面，屏幕上看起来像什么都没发生。
+  useEffect(() => {
+    if (!activeId) return
+    const busy = parentsWithBusyChildren(recent, (sessionId) => {
+      const status = indicators.get(sessionId)
+      return status === 'running' || status === 'blocked'
+    })
+    if (!busy.has(activeId)) return
+    setExpandedParents((current) =>
+      current.includes(activeId) ? current : [...current, activeId],
+    )
+  }, [activeId, recent, indicators, setExpandedParents])
 
   // 归档视图可以用 Esc 返回。走共用的层级栈：弹窗 / 菜单开着时它们在上面，
   // Esc 先关它们；只有在归档视图本身是最上层时才会退回去。
@@ -263,24 +299,34 @@ export function SessionList(): React.JSX.Element {
 
   async function remove(id: string): Promise<void> {
     const target = sessions.find((session) => session.id === id)
+    const title = target?.title ?? '该会话'
+    // 级联范围与主进程同一套判定（`collectChildSessionIds`）：弹窗说的数量必须
+    // 就是实际会删掉的数量。
+    const children = collectChildSessionIds(sessions, id)
     const ok = await confirm({
-      title: '移除会话？',
-      content: `「${target?.title ?? '该会话'}」会从会话列表移除；对话记录文件仍保留在磁盘上，附件也不会被删除。`,
-      okText: '移除',
+      title: children.length > 0 ? `移除会话和它的 ${children.length} 个子会话？` : '移除会话？',
+      content:
+        children.length > 0
+          ? `「${title}」会从会话列表移除，它名下的 ${children.length} 个子会话（专家评估与任务执行记录）也一并移除；子会话不能单独留下，它们脱离了主会话就只是看不出归属的孤儿行。对话记录文件仍保留在磁盘上，附件和已经改过的项目文件不会被删除，也不会被撤销。`
+          : `「${title}」会从会话列表移除；对话记录文件仍保留在磁盘上，附件也不会被删除。`,
+      okText: children.length > 0 ? `移除 ${children.length + 1} 个会话` : '移除',
       tone: 'danger',
     })
     if (!ok) return
     try {
-      await window.nioma.session.remove(id)
-      // Drop the cached per-session chat state too — the id is gone for good,
-      // and a stale cache would resurrect ghost messages if it ever returns.
-      evictSessionChat(id)
-      // Same for the composer draft: a removed conversation must not restore
-      // its half-written prompt on the next launch.
-      dropComposerDraft(id)
+      const { removed } = await window.nioma.session.remove(id)
+      // Drop the cached per-session chat state too — those ids are gone for good,
+      // and a stale cache would resurrect ghost messages if one ever returns.
+      for (const removedId of removed) {
+        evictSessionChat(removedId)
+        // Same for the composer draft: a removed conversation must not restore
+        // its half-written prompt on the next launch.
+        dropComposerDraft(removedId)
+      }
       const list = await window.nioma.session.list()
       setSessions(list)
-      if (activeId === id) {
+      // 主会话被删时，当前打开的可能正是它的某个子会话：一并挑下一条会话。
+      if (activeId && removed.includes(activeId)) {
         const next = list.filter(
           (session) =>
             session.mode === mode && (mode === 'chat' || session.projectId === activeProjectId),
@@ -288,7 +334,12 @@ export function SessionList(): React.JSX.Element {
         setActiveId(next?.id ?? null)
       }
     } catch (cause) {
-      console.error(cause)
+      // 主进程会拒绝正在运行/还在生成计划的级联删除，理由要说给用户看见，
+      // 否则点了「移除」什么都不发生。
+      notify.error({
+        title: '会话没有移除',
+        description: cause instanceof Error ? cause.message : undefined,
+      })
     }
   }
 

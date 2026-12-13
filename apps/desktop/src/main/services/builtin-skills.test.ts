@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseSkillMarkdown } from './skill-store'
 import { REQUIRED_TOOL_NAMES } from './tool-catalog'
@@ -91,5 +91,38 @@ describe('built-in skill tool references', () => {
       // 三个技能都应该说明证据标准，而不是只给操作步骤。
       expect(body).toMatch(/证据|断言|计算样式|判定/)
     }
+  })
+})
+
+/**
+ * 运维类技能的价值在「先查再答」，所以资源文件必须真实存在：
+ * 正文里写了 refs 路径却没有文件，模型读到的是空内容，反而会继续凭记忆回答。
+ */
+describe('infra skill resources', () => {
+  const pairs: Array<[skill: string, resource: string, keyword: string]> = [
+    ['server-distro-commands', 'refs/distro-matrix.md', '发行版'],
+    ['middleware-version-config', 'refs/service-defaults.md', '版本'],
+  ]
+
+  it('ships every reference file its body points at', () => {
+    for (const [skill, resource, keyword] of pairs) {
+      const body = readFileSync(join(BUILTIN_DIR, skill, 'SKILL.md'), 'utf8')
+      // 正文必须告诉模型怎么读资源，否则资源写了也没人读。
+      expect(body, `${skill} 没有提到 ${resource}`).toContain(resource)
+
+      const file = join(BUILTIN_DIR, skill, resource)
+      expect(existsSync(file), `${skill}/${resource} 不存在`).toBe(true)
+      const text = readFileSync(file, 'utf8')
+      expect(text.length).toBeGreaterThan(500)
+      expect(text).toContain(keyword)
+    }
+  })
+
+  it('writes the version skill as a check procedure, not as a version matrix', () => {
+    const body = readFileSync(join(BUILTIN_DIR, 'middleware-version-config', 'SKILL.md'), 'utf8')
+    // 版本差异必须现查官方文档：技能里写死版本行为，过期后比没有更危险。
+    expect(body).toContain('web_fetch')
+    expect(body).toMatch(/官方/)
+    expect(body).toMatch(/未确认/)
   })
 })

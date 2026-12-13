@@ -30,6 +30,8 @@ function formatAt(at: number): string {
 export function SchedulePanel(): React.JSX.Element {
   const projects = useAtomValue(projectsAtom)
   const [items, setItems] = useState<Schedule[]>([])
+  // 首次读取完成前不画空态：避免「还没有定时任务」闪一下再跳成列表。
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState<string | null>(null)
   const [editing, setEditing] = useState<Schedule | null>(null)
@@ -41,6 +43,8 @@ export function SchedulePanel(): React.JSX.Element {
       setError('')
     } catch (cause) {
       setError(formatIpcError(cause))
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -106,7 +110,9 @@ export function SchedulePanel(): React.JSX.Element {
       </header>
 
       {error ? <div className="alert error">{error}</div> : null}
-      {items.length === 0 ? (
+      {loading ? (
+        <p className="muted">正在读取定时任务…</p>
+      ) : items.length === 0 ? (
         <p className="muted">还没有定时任务。适合放“每天跑一遍测试”“每周整理一次变更”这类例行工作。</p>
       ) : (
         <ul className="schedule-list">

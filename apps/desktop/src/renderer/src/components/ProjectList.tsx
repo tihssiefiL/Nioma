@@ -12,6 +12,8 @@ import { fileManagerLabel } from '../lib/file-manager'
 import { ProjectCreateDialog } from './ProjectCreateDialog'
 import { ArchiveNotice, type ArchiveNoticeData } from './ArchiveNotice'
 import { pickActiveProject, splitProjects } from '../lib/project-groups'
+import { resolveRestoredProject } from '../lib/startup-restore'
+import { selectionMemoryAtom } from '../atoms/selection-atoms'
 import { deriveProjectIndicators, mergeProjectIndicators } from '../lib/project-status'
 import { SESSION_STATUS_HINTS, SESSION_STATUS_LABELS } from '../lib/session-status'
 
@@ -21,6 +23,7 @@ export function ProjectList(): React.JSX.Element {
   const setActiveId = useSetAtom(activeProjectIdAtom)
   const refreshProjects = useSetAtom(refreshProjectsAtom)
   const importProject = useSetAtom(addProjectAtom)
+  const selectionMemory = useAtomValue(selectionMemoryAtom)
   const [archiveView, setArchiveView] = useState(false)
   /** 刚发生的归档操作，在列表顶部留一条说明（与会话面板同一套）。 */
   const [archiveNotice, setArchiveNotice] = useState<ArchiveNoticeData | null>(null)
@@ -51,10 +54,14 @@ export function ProjectList(): React.JSX.Element {
   // selected: default to the first non-archived project on load, and fall over
   // when the active project is removed. An archived project that is still
   // selected stays selected —归档只是把行收起来，不是把用户正在看的东西关掉。
+  // 优先恢复上次看的项目（见 lib/startup-restore）：只有“当前没有有效项目”时才
+  // 走这条回落路径，用户自己点过的选择不会被记忆抢回去。
   useEffect(() => {
     if (activeId && projects.some((project) => project.id === activeId)) return
-    setActiveId(pickActiveProject(projects)?.id ?? null)
-  }, [activeId, projects, setActiveId])
+    setActiveId(
+      resolveRestoredProject(selectionMemory, projects) ?? pickActiveProject(projects)?.id ?? null,
+    )
+  }, [activeId, projects, selectionMemory, setActiveId])
 
   // 归档列表是一个独立视图（铺满整个项目区），不再在最近列表尾巴上展开。
   // 只在“当前项目换了”时同步：打开一个归档项目就切进去，否则高亮的那一行在

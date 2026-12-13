@@ -71,7 +71,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
   {
     id: 'close-window',
     label: '关闭窗口',
-    description: '关闭 Nioma 窗口（应用仍在菜单栏，可再唤起）',
+    description: '关闭 Nioma 窗口（macOS 关掉后仍在菜单栏，Windows 下即退出应用）',
     defaultAccelerator: 'CmdOrCtrl+Shift+W',
     scope: 'menu',
   },

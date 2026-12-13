@@ -13,6 +13,7 @@ import type {
   RevertResult,
   SessionExportFormat,
   SessionExportResult,
+  SessionRemoveResult,
   SessionSearchQuery,
   SessionSearchResult,
   SessionCreateInput,
@@ -36,6 +37,7 @@ import type { InteractionBroker } from '../services/interaction-broker'
 import type { AttachmentService } from '../services/attachment-service'
 import type { McpStore } from '../services/mcp-store'
 import { forkSession, type ForkRuntime } from '../services/session-fork'
+import { removeSessionWithChildren } from '../services/session-removal'
 
 function assertSessionId(sessionId: unknown): string {
   if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
@@ -86,6 +88,8 @@ export function registerSessionIpc(
   isRunning?: (sessionId: string) => boolean,
   /** 页面能力：会话删除时关闭它名下的隐藏窗口。 */
   pages?: { close(sessionId: string): Promise<{ closed: boolean }> },
+  /** 这次需求分析是否还在生成/派发；在跑时拒绝级联删除。 */
+  analysisBusy?: (sessionId: string) => boolean,
 ): void {
   /** Server names a session choice may point at, for pruning removed servers. */
   const knownMcpServers = (): string[] => mcpStore?.list().map((server) => server.name) ?? []
@@ -141,6 +145,10 @@ export function registerSessionIpc(
       ...(mode === 'agent' && Array.isArray(input?.skillPins)
         ? { skillPins: input.skillPins.filter((n): n is string => typeof n === 'string') }
         : {}),
+      // 首轮前就选了顾问：随会话一并落盘，第一轮就能按它咨询。
+      ...(mode === 'agent' && typeof input?.expertId === 'string' && input.expertId
+        ? { expertId: input.expertId }
+        : {}),
     })
   })
 
@@ -189,6 +197,19 @@ export function registerSessionIpc(
       // 与 MCP 一样：运行时快照目录，改动下一轮生效。悬空名不拒绝（UI 标缺失），
       // 解析时跳过。
       return store.updateSession(id, { skillPins: names as string[] })
+    },
+  )
+
+  ipcMain.handle(
+    SESSION_IPC.SET_EXPERT,
+    (_event, sessionId: unknown, expertId: unknown): SessionInfo => {
+      const id = assertSessionId(sessionId)
+      const session = store.getSession(id)
+      if (!session) throw new Error('会话不存在，请刷新会话列表')
+      if (session.mode === 'chat') throw new Error('纯对话模式不使用专家')
+      if (expertId !== null && typeof expertId !== 'string') throw new Error('专家参数错误')
+      const next = typeof expertId === 'string' && expertId ? expertId : undefined
+      return store.updateSession(id, { expertId: next })
     },
   )
 
@@ -260,16 +281,25 @@ export function registerSessionIpc(
     },
   )
 
-  ipcMain.handle(SESSION_IPC.REMOVE, (_event, id: unknown): void => {
+  ipcMain.handle(SESSION_IPC.REMOVE, (_event, id: unknown): SessionRemoveResult => {
     if (typeof id !== 'string' || !id) throw new Error('会话 ID 无效')
-    // Index only; the event log on disk is preserved. The legacy migration
-    // is latched, so deleting 'default' is final — it never resurrects.
-    // Project todos deliberately outlive the session that created them.
-    store.removeSession(id)
-    // Session-scoped "allow this command" grants die with the session.
-    interactions?.clearSession(id)
-    // 会话名下的隐藏页面同样随之销毁，不能留到空闲回收才发现主语已删。
-    void pages?.close(id).catch(() => undefined)
+    // 只删索引，磁盘上的事件日志保留；需求分析的主会话会把名下子会话一起移除，
+    // 否则只剩一批看不出归属的孤儿行。附件与项目改动不在这里处理——删对话
+    // 记录不能假装撤销已经发生的写入。
+    return removeSessionWithChildren(
+      {
+        store,
+        ...(isRunning ? { isRunning } : {}),
+        ...(analysisBusy ? { analysisBusy } : {}),
+        cleanup: (removedId) => {
+          // Session-scoped "allow this command" grants die with the session.
+          interactions?.clearSession(removedId)
+          // 会话名下的隐藏页面同样随之销毁，不能留到空闲回收才发现主语已删。
+          void pages?.close(removedId).catch(() => undefined)
+        },
+      },
+      id,
+    )
   })
 
   ipcMain.handle(SESSION_IPC.HISTORY, (_event, sessionId: unknown) => {

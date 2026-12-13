@@ -6,9 +6,11 @@ import type {
   SkillInfo,
   SkillSource,
 } from '@nioma/protocol'
-import { Checkbox, Input, Modal, Select, Upload, confirm, notify } from '../ui'
+import { Checkbox, Input, Modal, Popover, Select, Upload, confirm, notify } from '../ui'
+import { InfoIcon } from '../ui/icons'
 import { refreshSkillsAtom, skillsSnapshotAtom } from '../atoms/skill-atoms'
 import { formatIpcError } from '../lib/ipc-error'
+import { MarkdownPreview } from './FilePreview'
 import { SkillDetailDrawer } from './SkillDetailDrawer'
 
 const SOURCE_LABEL: Record<SkillSource, string> = {
@@ -298,7 +300,34 @@ export function SkillsPanel(): React.JSX.Element {
           <div className="skill-usage">
             {skill.usage
               ? `已用 ${skill.usage.count} 次 · 最近 ${formatLastUsed(skill.usage.lastUsed)}`
-              : '未使用'}
+              : (
+                  <>
+                    未使用
+                    <Popover
+                      label="「未使用」是怎么算的"
+                      maxWidth={280}
+                      trigger={
+                        <button
+                          type="button"
+                          className="skill-usage-tip"
+                          aria-label="「未使用」是怎么算的"
+                        >
+                          <InfoIcon />
+                        </button>
+                      }
+                    >
+                      <p className="skill-usage-tip-title">「未使用」是怎么算的</p>
+                      <p className="skill-usage-tip-body">
+                        只有你让 Agent 用 skill 工具加载这个技能的说明时，才计一次。
+                        技能出现在可用清单、打开详情、读取技能里的资源文件都不算。
+                      </p>
+                      <p className="skill-usage-tip-body">
+                        次数记在本机，只反映「加载过几次」，不代表它真的被照着做了。
+                        用过但超过 30 天没再用，会另标「30 天未用」。
+                      </p>
+                    </Popover>
+                  </>
+                )}
             {skill.resources && skill.resources.length > 0
               ? ` · ${skill.resources.length} 个资源`
               : ''}
@@ -535,7 +564,12 @@ export function SkillsPanel(): React.JSX.Element {
               </div>
             ) : null}
 
-            <pre className="skill-import-body">{draft.preview.body}</pre>
+            {/* 正文是 markdown，与技能详情共用预览组件：渲染视图读得下去，
+                「源码」视图逐字核对将被注入的原文。裸 <pre> 会把 `**` 和管道
+                表格原样铺开，审查长技能时基本没法看。 */}
+            <div className="skill-import-body">
+              <MarkdownPreview content={draft.preview.body} name="SKILL.md" />
+            </div>
 
             {draft.preview.resources && draft.preview.resources.length > 0 ? (
               <div className="skill-import-resources">

@@ -5,6 +5,7 @@ import {
   countChildrenByParent,
   groupSessions,
   nestChildren,
+  parentsWithBusyChildren,
   visibleSessionRows,
 } from './session-order'
 
@@ -307,5 +308,29 @@ describe('countChildrenByParent', () => {
     ]
     expect(countChildrenByParent(list).get('p')).toBe(2)
     expect(countChildrenByParent(list).has('a')).toBe(false)
+  })
+})
+
+describe('parentsWithBusyChildren', () => {
+  // 咨询 / 派发都跑在子会话里，父会话那阵子甚至还没有 run；侧栏据此自动展开，
+  // 否则父会话看起来什么都没发生。
+  it('只在子会话忙时报出它的父会话', () => {
+    const list = [
+      session({ id: 'p' }),
+      session({ id: 'busy', parentSessionId: 'p', origin: 'child' }),
+      session({ id: 'idle', parentSessionId: 'p', origin: 'child' }),
+      session({ id: 'q' }),
+      session({ id: 'fork', parentSessionId: 'q', origin: 'fork' }),
+    ]
+    const parents = parentsWithBusyChildren(list, (id) => id === 'busy' || id === 'fork')
+    expect([...parents]).toEqual(['p'])
+  })
+
+  it('没有在跑的子会话时什么都不报', () => {
+    const list = [
+      session({ id: 'p' }),
+      session({ id: 'c', parentSessionId: 'p', origin: 'child' }),
+    ]
+    expect(parentsWithBusyChildren(list, () => false).size).toBe(0)
   })
 })

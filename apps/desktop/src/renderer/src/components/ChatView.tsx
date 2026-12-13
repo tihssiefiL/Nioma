@@ -18,8 +18,11 @@ import {
 } from '../atoms/chat-atoms'
 import { activeChatAtom } from '../atoms/active-chat'
 import {
+  adoptPendingTurn,
   appendUserTurn,
   applyHistory,
+  cancelPendingTurn,
+  markConsulting,
   markLoaded,
   replaceWithHistory,
   setSendError,
@@ -34,6 +37,7 @@ import {
   activeSessionIdAtom,
   createSessionAtom,
   draftChannelAtom,
+  draftExpertAtom,
   draftMcpAtom,
   draftSkillPinsAtom,
   modeAtom,
@@ -48,6 +52,7 @@ import {
   focusTurnAtom,
   messageNavEnabledAtom,
   messageNavMinCountAtom,
+  restoreComposerDraftAtom,
   type PickedElementDraft,
   searchOpenAtom,
   sidePanelCollapsedAtom,
@@ -71,6 +76,7 @@ import { SessionTaskPanel } from './SessionTaskPanel'
 import { MessageNav } from './MessageNav'
 import { MessageAvatar } from './MessageAvatar'
 import { composerDraftKey, persistDraft } from '../lib/composer-drafts'
+import { clampScrollTop, flushScroll, isNearBottom, rememberScrollPosition, scrollPositionFor } from '../lib/session-scroll'
 import { formatIpcError } from '../lib/ipc-error'
 import { pushMessage } from '../atoms/message-atoms'
 import {
@@ -122,6 +128,7 @@ import { ModelSelector } from './ModelSelector'
 import { AttachmentChip } from './AttachmentChip'
 import { AttachmentLightbox } from './AttachmentLightbox'
 import { MentionPicker, type MentionPickMode } from './MentionPicker'
+import { activeExpertQuery, resolveExpertMention } from '../lib/expert-mention'
 import { ContextMeter } from './ContextMeter'
 import { SessionGrants } from './SessionGrants'
 import { getGreeting, pickTip, type WelcomeMode } from '../lib/welcome'
@@ -133,6 +140,13 @@ const EMPTY_MESSAGES: ChatMessage[] = []
 const EMPTY_STEPS: ToolStep[] = []
 /** 没展开任何目录时的展开集：共用一份空集，避免每次重置都新建 Set。 */
 const EMPTY_EXPANDED: ReadonlySet<string> = new Set<string>()
+/**
+ * 乐观回显的临时轮次号序号。
+ *
+ * 只在发送结果回来前存在：发送结果带回真实 runId 后由 adoptPendingTurn 换掉，
+ * 所以只需要在同一个窗口里不重复（序号足够）。
+ */
+let pendingTurnSeq = 0
 
 export function ChatView(): React.JSX.Element {
   // Per-session chat state: switching sessions renders the cached
@@ -145,6 +159,8 @@ export function ChatView(): React.JSX.Element {
    * so the composer is locked even when the run itself is idle. */
   const compacting = chat?.compacting ?? false
   const error = chat?.error ?? ''
+  /** 本轮正等顾问建议：咨询阶段没有 run，这是唯一能说明在等什么的信号。 */
+  const consulting = chat?.consulting ?? null
   const toolSteps = chat?.toolSteps ?? EMPTY_STEPS
   const activeSessionId = useAtomValue(activeSessionIdAtom)
   const setActiveSessionId = useSetAtom(activeSessionIdAtom)
@@ -176,6 +192,8 @@ export function ChatView(): React.JSX.Element {
   // project — into the next conversation. A session that does not exist yet
   // drafts under `new:<mode>`, which keeps Agent and Chat apart.
   const [drafts, setDrafts] = useAtom(draftsAtom)
+  /** 把没发出去的文本放回草稿桶（目标桶已有内容时不覆盖）。 */
+  const restoreDraft = useSetAtom(restoreComposerDraftAtom)
   // The active session lags one frame behind a mode flip (SessionList re-selects
   // the visible session in an effect), so only a session that actually belongs
   // to this mode may own the composer — otherwise the Agent/Chat switch would
@@ -232,6 +250,62 @@ export function ChatView(): React.JSX.Element {
   const activeProjectId = useAtomValue(activeProjectIdAtom)
   const activeProject = projects.find((item) => item.id === activeProjectId) ?? null
   const mentionEnabled = mode === 'agent' && activeProject !== null
+
+  /** 会话级顾问：绑定后每轮先由这位专家给建议，单轮 `#专家` 仍然可以覆盖。 */
+  const activeSessionInfo = sessions.find((item) => item.id === activeSessionId) ?? null
+  // 还没有会话时（新项目刚导入）选择只能先存在草稿里：显示与落盘都以草稿为准，
+  // 首次发送的 `session.create` 才会把它写进会话。
+  const [draftExpertId, setDraftExpertId] = useAtom(draftExpertAtom)
+  const sessionExpertId = activeSessionInfo ? (activeSessionInfo.expertId ?? null) : draftExpertId
+  async function selectSessionExpert(expertId: string | null): Promise<void> {
+    // 还没会话：先暂存，首次发送随创建请求一并落盘。相当于材料先备好。
+    if (!activeSessionId) {
+      setDraftExpertId(expertId)
+      return
+    }
+    try {
+      await window.nioma.session.setExpert(activeSessionId, expertId)
+      // 已会话内明确选过：草稿上的旧意图不再成立，否则下一次新建会带上它。
+      setDraftExpertId(null)
+      setSessions(await window.nioma.session.list())
+    } catch (failure) {
+      // 绑定失败不阻塞输入：下一轮仍按原状态执行，但要告诉用户没生效。
+      notify.error({
+        title: '顾问设置未生效',
+        description: failure instanceof Error ? failure.message : String(failure),
+      })
+    }
+  }
+
+  /* --- `#专家` 单轮引用：候选来自全局专家配置，发送时解析第一个 #名字 --- */
+  const [expertOptions, setExpertOptions] = useState<Array<{ id: string; name: string }>>([])
+  useEffect(() => {
+    if (mode !== 'agent') return
+    // 测试与旧宿主可能没有 analysis 命名空间：取不到就当没有候选，不影响发送。
+    const listExperts = window.nioma.analysis?.experts?.list
+    if (!listExperts) return
+    let cancelled = false
+    void listExperts()
+      .then((list) => {
+        if (!cancelled) setExpertOptions(list.map((item) => ({ id: item.id, name: item.name })))
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [mode])
+
+  /** `#` 弹层：光标正停在一个 `#` token 上时打开；与 `@` 文件引用各自独立。 */
+  const [hashMention, setHashMention] = useState<{ query: string; at: number; index: number } | null>(
+    null,
+  )
+  const hashRows = useMemo(() => {
+    if (!hashMention) return []
+    const query = hashMention.query.trim().toLowerCase()
+    return expertOptions
+      .filter((expert) => !query || expert.name.toLowerCase().includes(query))
+      .slice(0, 8)
+  }, [hashMention, expertOptions])
 
   // 改动文件点击直接在侧栏开预览：项目内走项目通道，生成目录走会话通道；
   // 归类不出来（返回 false）时 ChangeItems 回退到内联 diff。
@@ -552,6 +626,9 @@ export function ChatView(): React.JSX.Element {
   /** Re-evaluate the mention popup from raw text + caret position. */
   function updateFromText(text: string, caret: number): void {
     updateInput(text)
+    // `#专家` 与 `@` 文件引用共用输入框，但状态各自维护，互不接管。
+    const expertQuery = mode === 'agent' ? activeExpertQuery(text, caret) : null
+    setHashMention(expertQuery ? { query: expertQuery.query, at: expertQuery.at, index: 0 } : null)
     const query = activeMentionQuery(text, caret)
     if (query === null || !mentionEnabled) {
       setMention(null)
@@ -570,6 +647,23 @@ export function ChatView(): React.JSX.Element {
    * inserted path so several files can be attached without retyping; Enter and
    * clicks close the picker, Tab keeps it open for the next pick.
    */
+  /** 选中一位专家：把 `#查询` 换成 `#名字 `，光标停在其后。 */
+  function pickExpertHash(expert: { id: string; name: string }): void {
+    if (!hashMention) return
+    const node = textareaRef.current
+    const value = node?.value ?? input
+    const caret = node?.selectionStart ?? value.length
+    const inserted = `#${expert.name} `
+    const next = value.slice(0, hashMention.at) + inserted + value.slice(caret)
+    const nextCaret = hashMention.at + inserted.length
+    setHashMention(null)
+    updateFromText(next, nextCaret)
+    requestAnimationFrame(() => {
+      node?.focus()
+      node?.setSelectionRange(nextCaret, nextCaret)
+    })
+  }
+
   function selectMention(entry: FlatEntry, mode: MentionPickMode = 'close'): void {
     const element = textareaRef.current
     const caret = element?.selectionStart ?? input.length
@@ -747,11 +841,15 @@ export function ChatView(): React.JSX.Element {
   const messageNavMinCount = clampMessageNavMinCount(useAtomValue(messageNavMinCountAtom))
   const scrollRef = useRef<HTMLDivElement>(null)
   const followOutputRef = useRef(true)
+  /** 已经按记忆定位过的会话：历史是异步到的，定位只能在 loaded 之后做一次。 */
+  const restoredSessionRef = useRef<string | null>(null)
   const [showJump, setShowJump] = useState(false)
 
   useEffect(
     () => () => {
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+      // 关掉对话区（切视图、退出）时把最后一段滚动位置落盘。
+      flushScroll()
     },
     [],
   )
@@ -849,7 +947,10 @@ export function ChatView(): React.JSX.Element {
     followOutputRef.current = true
     setShowJump(false)
     const element = scrollRef.current
-    if (element) element.scrollTop = element.scrollHeight
+    if (!element) return
+    element.scrollTop = element.scrollHeight
+    // 贴底不需要记位置：下次打开就该在底部。
+    if (activeSessionId) rememberScrollPosition(activeSessionId, null)
   }
 
   /**
@@ -873,20 +974,77 @@ export function ChatView(): React.JSX.Element {
   function handleScroll(): void {
     const element = scrollRef.current
     if (!element) return
-    const nearBottom = element.scrollHeight - element.scrollTop - element.clientHeight <= 80
+    const nearBottom = isNearBottom(element.scrollTop, element.scrollHeight, element.clientHeight)
     followOutputRef.current = nearBottom
     setShowJump(!nearBottom)
+    // 贴着底部时不记位置（下次启动自然回到底部）；只有用户往回翻了才记。
+    if (activeSessionId) {
+      rememberScrollPosition(activeSessionId, nearBottom ? null : element.scrollTop)
+    }
   }
 
+  /**
+   * 切会话：离开前把上一个会话的阅读位置刷盘，再按记下的位置恢复。
+   *
+   * 没记过（新会话、或从未滚动过）就贴到底，与之前的行为一致。
+   */
   useEffect(() => {
-    followOutputRef.current = true
+    const sessionId = activeSessionId
+    const remembered = sessionId ? scrollPositionFor(sessionId) : undefined
+    // 历史是异步到的，真正的定位在 loaded 之后那一步；这里先把跟随状态摆对，
+    // 避免历史回填时又贴到底。
+    restoredSessionRef.current = null
+    followOutputRef.current = remembered === undefined
     setShowJump(false)
     const frame = requestAnimationFrame(() => {
       const element = scrollRef.current
-      if (element) element.scrollTop = element.scrollHeight
+      if (!element) return
+      if (remembered === undefined) {
+        element.scrollTop = element.scrollHeight
+        return
+      }
+      element.scrollTop = clampScrollTop(remembered, element.scrollHeight, element.clientHeight)
+      const nearBottom = isNearBottom(element.scrollTop, element.scrollHeight, element.clientHeight)
+      followOutputRef.current = nearBottom
+      setShowJump(!nearBottom)
     })
-    return () => cancelAnimationFrame(frame)
+    return () => {
+      cancelAnimationFrame(frame)
+      // 跳走前把待写的位置落盘：靠防抖的话这次切换就丢了。
+      flushScroll()
+    }
   }, [activeSessionId])
+
+  /**
+   * 历史到齐后按记忆定位。
+   *
+   * 切会话那一刻消息列表还是空的（历史在异步读），scrollHeight 撑不起来，
+   * 位置会被夹成 0；所以等 `loaded` 之后再来一次，并且等两帧让消息完成布局。
+   */
+  useEffect(() => {
+    const sessionId = activeSessionId
+    if (!sessionId || !chat?.loaded) return
+    if (restoredSessionRef.current === sessionId) return
+    restoredSessionRef.current = sessionId
+    const remembered = scrollPositionFor(sessionId)
+    if (remembered === undefined) return
+
+    let inner = 0
+    const outer = requestAnimationFrame(() => {
+      inner = requestAnimationFrame(() => {
+        const element = scrollRef.current
+        if (!element) return
+        element.scrollTop = clampScrollTop(remembered, element.scrollHeight, element.clientHeight)
+        const nearBottom = isNearBottom(element.scrollTop, element.scrollHeight, element.clientHeight)
+        followOutputRef.current = nearBottom
+        setShowJump(!nearBottom)
+      })
+    })
+    return () => {
+      cancelAnimationFrame(outer)
+      cancelAnimationFrame(inner)
+    }
+  }, [activeSessionId, chat?.loaded])
 
   useEffect(() => {
     const element = scrollRef.current
@@ -1282,10 +1440,13 @@ export function ChatView(): React.JSX.Element {
     sendingRef.current = true
     followOutputRef.current = true
     setShowJump(false)
+    // 临时轮次号：乐观回显先落地，真实 runId 回来再换（见 adoptPendingTurn）。
+    // 与 `catch` 共用一个名字，所以声明放在 try 之前。
+    const pendingId = `pending-${++pendingTurnSeq}`
     try {
-      // The runId arrives before any event can reference it, so the user
-      // echo and streaming placeholder can share the turn identity from the
-      // start and later events (delta/finished) latch onto it precisely.
+      // 用户气泡先落地，不等发送结果：主进程要先跑完顾问咨询才起跑，等它回来
+      // 意味着十几秒的空白界面。真实 runId 回来后再用 adoptPendingTurn 把临时
+      // 轮次号换掉，后续事件（delta/finished）就能按 runId 精确挂上。
       // 没有点选元素时不传第 5 个参数：调用形状保持原样。
       // 只选了元素没打字时，给模型一句最小说明；气泡里显示的是元素 chip，
       // 不需要用户看到这句自动补的话。
@@ -1303,15 +1464,65 @@ export function ChatView(): React.JSX.Element {
         text: draft.element.text,
         note: draft.note.trim(),
       }))
-      const { runId } = await window.nioma.agent.send(
-        outgoing,
-        sessionId,
-        referencedPaths,
-        attachments.map((attachment) => attachment.id),
-        ...(drafts.length > 0
-          ? [drafts.map((draft) => ({ element: draft.element, note: draft.note.trim() }))]
-          : []),
+      // `#专家` 只对这条消息生效：解析到就带上，让主进程先咨询再实施。
+      // 没有引用时保持原来的 4/5 参数形状，现有调用方与断言不受影响。
+      const advisor = resolveExpertMention(outgoing, expertOptions)
+      const elementPayload =
+        drafts.length > 0
+          ? drafts.map((draft) => ({ element: draft.element, note: draft.note.trim() }))
+          : undefined
+      // 顾问咨询跑在主 run 之前，发送要等它结束（可能十几秒）。气泡不能等到那时候
+      // 才出现，否则用户看到的是「发了没反应」。所以先用临时轮次号落地。
+      const consultantName =
+        advisor?.name ??
+        (sessionExpertId
+          ? (expertOptions.find((expert) => expert.id === sessionExpertId)?.name ?? null)
+          : null)
+      updateSessionChat(sessionId, (state) =>
+        markConsulting(
+          appendUserTurn(
+            state,
+            text,
+            pendingId,
+            attachments,
+            elementRefs,
+            selectedModelId || undefined,
+          ),
+          consultantName,
+        ),
       )
+      const result = advisor
+        ? await window.nioma.agent.send(
+            outgoing,
+            sessionId,
+            referencedPaths,
+            attachments.map((attachment) => attachment.id),
+            elementPayload,
+            advisor.id,
+          )
+        : elementPayload
+          ? await window.nioma.agent.send(
+              outgoing,
+              sessionId,
+              referencedPaths,
+              attachments.map((attachment) => attachment.id),
+              elementPayload,
+            )
+          : await window.nioma.agent.send(
+              outgoing,
+              sessionId,
+              referencedPaths,
+              attachments.map((attachment) => attachment.id),
+            )
+      if ('cancelled' in result) {
+        // 用户在咨询阶段按了停止：这一轮没起跑，撤掉回显，把话放回输入框。
+        updateSessionChat(sessionId, (state) => cancelPendingTurn(state, pendingId))
+        // 落回这个会话自己的草稿桶（不是发送前那个 `new:<mode>`）：发送已经把两条
+        // 会话并成一条了，放回旧桶用户就看不见。
+        if (!onlyDrafts) restoreDraft({ key: composerDraftKey(sessionId, mode), value: text })
+        return
+      }
+      const runId = result.runId
       if (drafts.length > 0) {
         if (onlyDrafts) {
           // 单独发送：只移除发出去的那几条，其余保留继续改。
@@ -1325,7 +1536,7 @@ export function ChatView(): React.JSX.Element {
       updateSessionChat(sessionId, (state) =>
         // 发送时选中的模型先挂在乐观回显上；run.started 会用 runtime 回报的
         // 权威 modelId 覆盖它。
-        appendUserTurn(state, text, runId, attachments, elementRefs, selectedModelId || undefined),
+        adoptPendingTurn(state, pendingId, runId, selectedModelId || undefined),
       )
       if (attachments.length > 0) {
         const sent = new Set(attachments.map((attachment) => attachment.id))
@@ -1341,7 +1552,11 @@ export function ChatView(): React.JSX.Element {
       }
     } catch (cause) {
       updateSessionChat(sessionId, (state) =>
-        setSendError(state, '', cause instanceof Error ? cause.message : '发送失败'),
+        setSendError(
+          state,
+          pendingId,
+          cause instanceof Error ? cause.message : '发送失败',
+        ),
       )
     } finally {
       sendingRef.current = false
@@ -1493,6 +1708,17 @@ export function ChatView(): React.JSX.Element {
                     onOpenFile={openGeneratedFile}
                   />
                 ) : null}
+                {message.role === 'user' && message.advisor ? (
+                  <div className="message-advisor">
+                    <div className="message-advisor-head">
+                      <span className="message-advisor-tag">顾问建议</span>
+                      <span className="message-advisor-name">{message.advisor.expertName}</span>
+                    </div>
+                    <div className="message-text markdown">
+                      <Markdown text={message.advisor.advice} />
+                    </div>
+                  </div>
+                ) : null}
                 <div className={`message-text${message.role === 'assistant' ? ' markdown' : ''}`}>
                   {message.role === 'assistant' ? (
                     message.text ? (
@@ -1500,7 +1726,15 @@ export function ChatView(): React.JSX.Element {
                     ) : message.status === 'streaming' ? (
                       // With a reasoning block already visible, "思考中…" would say
                       // the same thing twice.
-                      message.thinking ? '' : '思考中…'
+                      message.thinking ? (
+                        ''
+                      ) : consulting ? (
+                        // 咨询跑在主 run 之前：这时模型还没开始答，写「思考中」
+                        // 会让人以为它在回答；写清在等谁，等待就有了确切原因。
+                        `正在征求 ${consulting.expertName} 的意见…`
+                      ) : (
+                        '思考中…'
+                      )
                     ) : (
                       ''
                     )
@@ -1667,6 +1901,29 @@ export function ChatView(): React.JSX.Element {
             </div>
           ) : null}
 
+          {hashMention && hashRows.length > 0 ? (
+            <div className="mention-pop expert-mention-pop" role="listbox" aria-label="引用专家">
+              {hashRows.map((expert, index) => (
+                <button
+                  key={expert.id}
+                  type="button"
+                  role="option"
+                  aria-selected={index === Math.min(hashMention.index, hashRows.length - 1)}
+                  className={`expert-mention-row${
+                    index === Math.min(hashMention.index, hashRows.length - 1) ? ' is-active' : ''
+                  }`}
+                  onMouseDown={(event) => {
+                    event.preventDefault()
+                    pickExpertHash(expert)
+                  }}
+                >
+                  <span className="expert-mention-name">#{expert.name}</span>
+                  <span className="expert-mention-tag">只读</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+
           {mention ? (
             <MentionPicker
               query={mention.query}
@@ -1731,6 +1988,31 @@ export function ChatView(): React.JSX.Element {
                   })
                 )
                   return
+
+                if (hashMention && hashRows.length > 0) {
+                  const count = hashRows.length
+                  const index = Math.min(hashMention.index, count - 1)
+                  if (event.key === 'ArrowDown') {
+                    event.preventDefault()
+                    setHashMention({ ...hashMention, index: (index + 1) % count })
+                    return
+                  }
+                  if (event.key === 'ArrowUp') {
+                    event.preventDefault()
+                    setHashMention({ ...hashMention, index: (index - 1 + count) % count })
+                    return
+                  }
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    pickExpertHash(hashRows[index] ?? hashRows[0]!)
+                    return
+                  }
+                  if (event.key === 'Escape') {
+                    event.preventDefault()
+                    setHashMention(null)
+                    return
+                  }
+                }
 
                 if (mention && mentionRowList.length > 0) {
                   const count = mentionRowList.length
@@ -1837,8 +2119,10 @@ export function ChatView(): React.JSX.Element {
               placeholder={
                 compacting
                   ? '正在压缩上下文，完成后可继续输入'
-                  : mentionEnabled
-                    ? '输入任务，@ 引用项目文件'
+                  : mode === 'agent'
+                    ? mentionEnabled
+                      ? '输入任务，@ 引用项目文件，# 引用专家'
+                      : '输入任务，# 引用专家'
                     : '输入任务'
               }
               rows={1}
@@ -1847,10 +2131,15 @@ export function ChatView(): React.JSX.Element {
 
           <ComposerToolbar
             status={status}
+            consulting={chat?.consulting ?? null}
             compacting={compacting}
             attachmentBusy={attachmentBusy}
             toolSteps={toolSteps}
             canSend={!childLocked && (input.trim().length > 0 || pickedDrafts.length > 0)}
+            showExpert={mode === 'agent'}
+            experts={expertOptions}
+            expertId={sessionExpertId}
+            onSelectExpert={(expertId) => void selectSessionExpert(expertId)}
             modelReady={Boolean(selectedChannel)}
             showMcp={mode === 'agent'}
             mcpBusy={mcpSaving}

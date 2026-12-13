@@ -2,14 +2,23 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   isComposerDraftKey,
+  isGitChangeView,
   isLayoutWidth,
   isQuitHoldMs,
   isQuitMode,
+  isScrollTop,
+  isSelectionRestore,
+  isSidePanelTab,
   isThemeMode,
   isUiScale,
   isWindowBounds,
+  isWindowSize,
+  isWindowState,
   MAX_DRAFT_CHARS,
+  MAX_SCROLL_BUCKETS,
   sanitizeComposerDrafts,
+  sanitizePreviewTabs,
+  sanitizeScrollPositions,
   sanitizeShortcuts,
   type UiPrefs,
   type UiPrefsPatch,
@@ -20,13 +29,13 @@ import { writeJsonFileAtomic } from '../storage/safe-file'
 const DEFAULT_PREFS: UiPrefs = { theme: 'dark' }
 
 /**
- * Local UI preferences: theme, whole-page zoom, the two draggable column widths
- * and the composer drafts.
+ * Local UI preferences: theme, whole-page zoom, the two draggable column widths,
+ * the composer drafts and the last view (mode + project + session).
  *
  * 列宽和草稿都放在这里而不是 renderer 的 localStorage：主进程写入是同步落盘的
  * JSON，且 GET_SYNC 能在首帧之前把值交给渲染层，重启后不会先画一帧默认宽度或
  * 空输入框。缩放同理：主进程按它给 webContents 设 zoomFactor，首帧就是用户要的
- * 大小。
+ * 大小。视图记忆第 1 帧就要用（否则会先选中默认项目/会话再跳一次），走同一条路。
  * Pure file storage, no electron imports, so it is unit-testable and usable
  * before app.whenReady.
  */
@@ -51,8 +60,15 @@ export class UiPrefsStore {
       if (isUiScale(stored.scale)) prefs.scale = stored.scale
       if (isLayoutWidth(stored.sidebarWidth)) prefs.sidebarWidth = stored.sidebarWidth
       if (isLayoutWidth(stored.sidePanelWidth)) prefs.sidePanelWidth = stored.sidePanelWidth
-      if (isWindowBounds(stored.windowBounds)) prefs.windowBounds = stored.windowBounds
+      // 窗口尺寸/位置：坐标坏了就只留尺寸（`unknown` 局部变量，避免类型守卫
+      // 在否定分支里把值收窄成 never）。
+      const storedBounds: unknown = stored.windowBounds
+      if (isWindowBounds(storedBounds)) prefs.windowBounds = storedBounds
+      else if (isWindowSize(storedBounds)) {
+        prefs.windowBounds = { width: storedBounds.width, height: storedBounds.height }
+      }
       if (isQuitMode(stored.quitMode)) prefs.quitMode = stored.quitMode
+      if (isWindowState(stored.windowState)) prefs.windowState = stored.windowState
       if (isQuitHoldMs(stored.quitHoldMs)) prefs.quitHoldMs = stored.quitHoldMs
       // 草稿是整表读出来的：脏键、空文本、超长内容在读取时就被丢掉，
       // 渲染层不需要再防一遍。
@@ -62,6 +78,18 @@ export class UiPrefsStore {
       // 菜单和设置页看到的永远是同一份可用配置。
       const shortcuts = sanitizeShortcuts(stored.shortcuts)
       if (Object.keys(shortcuts).length > 0) prefs.shortcuts = shortcuts
+      // 视图记忆只做形状校验：项目/会话是否还存在得等渲染层拿到列表才知道，
+      // 这里拦的是“把 ui.json 当任意键值库用”的脏数据。
+      if (isSelectionRestore(stored.selection)) prefs.selection = stored.selection
+      if (isSidePanelTab(stored.sidePanelTab)) prefs.sidePanelTab = stored.sidePanelTab
+      if (typeof stored.sidePanelCollapsed === 'boolean') {
+        prefs.sidePanelCollapsed = stored.sidePanelCollapsed
+      }
+      if (isGitChangeView(stored.gitChangeView)) prefs.gitChangeView = stored.gitChangeView
+      const previewTabs = sanitizePreviewTabs(stored.previewTabs)
+      if (previewTabs.length > 0) prefs.previewTabs = previewTabs
+      const scrollPositions = sanitizeScrollPositions(stored.scrollPositions)
+      if (Object.keys(scrollPositions).length > 0) prefs.scrollPositions = scrollPositions
       return prefs
     } catch {
       return { ...DEFAULT_PREFS }
@@ -91,14 +119,22 @@ export class UiPrefsStore {
     }
     if (patch.windowBounds !== undefined) {
       if (!isWindowBounds(patch.windowBounds)) throw new Error('无效的窗口尺寸')
+      // 校验已保证坐标要么都在要么都不在。
       next.windowBounds = {
         width: Math.round(patch.windowBounds.width),
         height: Math.round(patch.windowBounds.height),
+        ...(patch.windowBounds.x !== undefined && patch.windowBounds.y !== undefined
+          ? { x: Math.round(patch.windowBounds.x), y: Math.round(patch.windowBounds.y) }
+          : {}),
       }
     }
     if (patch.quitMode !== undefined) {
       if (!isQuitMode(patch.quitMode)) throw new Error('无效的退出方式')
       next.quitMode = patch.quitMode
+    }
+    if (patch.windowState !== undefined) {
+      if (!isWindowState(patch.windowState)) throw new Error('无效的窗口状态')
+      next.windowState = patch.windowState
     }
     if (patch.quitHoldMs !== undefined) {
       if (!isQuitHoldMs(patch.quitHoldMs)) throw new Error('无效的长按时长')
@@ -115,6 +151,40 @@ export class UiPrefsStore {
       if (Object.keys(drafts).length > 0) next.composerDrafts = drafts
       else delete next.composerDrafts
     }
+    if (patch.selection !== undefined) {
+      if (patch.selection === null) delete next.selection
+      else if (!isSelectionRestore(patch.selection)) throw new Error('无效的视图记忆')
+      else next.selection = patch.selection
+    }
+    if (patch.sidePanelTab !== undefined) {
+      if (!isSidePanelTab(patch.sidePanelTab)) throw new Error('无效的侧栏标签')
+      next.sidePanelTab = patch.sidePanelTab
+    }
+    if (patch.sidePanelCollapsed !== undefined) {
+      if (typeof patch.sidePanelCollapsed !== 'boolean') throw new Error('无效的侧栏折叠状态')
+      next.sidePanelCollapsed = patch.sidePanelCollapsed
+    }
+    if (patch.gitChangeView !== undefined) {
+      if (!isGitChangeView(patch.gitChangeView)) throw new Error('无效的改动视图')
+      next.gitChangeView = patch.gitChangeView
+    }
+    if (patch.previewTabs !== undefined) {
+      if (patch.previewTabs === null) delete next.previewTabs
+      else {
+        const previewTabs = sanitizePreviewTabs(patch.previewTabs)
+        // 一个标签都不剩时删字段，别在 ui.json 里留空数组。
+        if (previewTabs.length > 0) next.previewTabs = previewTabs
+        else delete next.previewTabs
+      }
+    }
+    if (patch.scrollPositions !== undefined) {
+      if (patch.scrollPositions === null) delete next.scrollPositions
+      else {
+        const positions = sanitizeScrollPositions(patch.scrollPositions)
+        if (Object.keys(positions).length > 0) next.scrollPositions = positions
+        else delete next.scrollPositions
+      }
+    }
 
     writeJsonFileAtomic(this.storePath, next)
     return next
@@ -130,5 +200,33 @@ export class UiPrefsStore {
     if (text) drafts[key] = text.slice(0, MAX_DRAFT_CHARS)
     else delete drafts[key]
     this.set({ composerDrafts: drafts })
+  }
+
+  /**
+   * 单个会话的阅读位置；`null` 表示删除这条记录（用户就停在底部）。
+   *
+   * 先删后插，让“最近写过的会话”排在最后：桶数超出上限时丢的是最早那批，
+   * 也就是再也不打开的老会话。非法偏移直接忽略而不是报错——滚动位置丢了
+   * 只会让下次从顶部开始读，不值得打断用户。
+   */
+  setScrollPosition(sessionId: string, top: number | null): void {
+    if (!isComposerDraftKey(sessionId) || sessionId.startsWith('new:')) {
+      throw new Error('无效的会话 id')
+    }
+
+    const positions = { ...(this.get().scrollPositions ?? {}) }
+    if (top === null) {
+      if (!(sessionId in positions)) return
+      delete positions[sessionId]
+    } else {
+      if (!isScrollTop(top)) return
+      delete positions[sessionId]
+      positions[sessionId] = Math.round(top)
+      const ids = Object.keys(positions)
+      for (const stale of ids.slice(0, Math.max(0, ids.length - MAX_SCROLL_BUCKETS))) {
+        delete positions[stale]
+      }
+    }
+    this.set({ scrollPositions: positions })
   }
 }

@@ -1,8 +1,11 @@
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -88,6 +91,7 @@ function listSkillResources(skillDir: string): string[] {
     for (const entry of entries) {
       if (out.length >= RESOURCE_LIST_MAX) return
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (isSkippedSkillResource(rel)) continue
       if (entry.isDirectory()) {
         walk(join(dir, entry.name), rel)
       } else if (entry.isFile() && !(prefix === '' && entry.name === 'SKILL.md')) {
@@ -97,6 +101,46 @@ function listSkillResources(skillDir: string): string[] {
   }
   walk(skillDir, '')
   return out.sort()
+}
+
+/**
+ * 资源清单要跳过的东西：都是构建/系统派生物。留着只会让用户点到
+ * 一个自己并不需要看的文件，也会把噪音写进给模型的资源提示。
+ *
+ * 导入（zip 解压与落盘）复用同一张表：清单里看不到的东西，也不应该
+ * 被安静地写进技能目录——否则磁盘上留着一堆没入口的垃圾。
+ */
+const RESOURCE_SKIP_DIRS = new Set(['__pycache__', '.git', 'node_modules'])
+const RESOURCE_SKIP_FILES = new Set(['.DS_Store', 'Thumbs.db'])
+const RESOURCE_SKIP_SUFFIXES = ['.pyc', '.pyo']
+
+/** 相对路径是否属于构建/系统派生物（任一目录段命中、或文件名命中）。 */
+export function isSkippedSkillResource(rel: string): boolean {
+  const segments = rel.split('/')
+  const name = segments[segments.length - 1] ?? ''
+  if (segments.some((segment) => RESOURCE_SKIP_DIRS.has(segment))) return true
+  return RESOURCE_SKIP_FILES.has(name) || RESOURCE_SKIP_SUFFIXES.some((suffix) => name.endsWith(suffix))
+}
+
+/** 判二进制时只看头部：完整读一遍大文件只为判类型不值。 */
+const RESOURCE_SNIFF_BYTES = 4096
+
+/**
+ * 资源能否当文本预览。与 `loadResource` 同一判据（含 NUL 即二进制），
+ * 只是只读头部：清单里标出来，UI 就不会给一个铁定失败的「查看」。
+ */
+function isTextResource(absolutePath: string): boolean {
+  let fd: number | undefined
+  try {
+    fd = openSync(absolutePath, 'r')
+    const buffer = Buffer.alloc(RESOURCE_SNIFF_BYTES)
+    const read = readSync(fd, buffer, 0, RESOURCE_SNIFF_BYTES, 0)
+    return !buffer.subarray(0, read).includes(0)
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
 }
 
 /**
@@ -370,13 +414,16 @@ export class SkillStore {
     }
     const dir = dirname(info.location)
     const resources = listSkillResources(dir).map((path) => {
+      const absolute = join(dir, path)
       let size = 0
       try {
-        size = statSync(join(dir, path)).size
+        size = statSync(absolute).size
       } catch {
         // 文件在读取瞬间消失时记 0，不阻断详情。
       }
-      return { path, size }
+      // 二进制资源仍然列出（它是技能的一部分，用户需要知道它有），
+      // 但不能给一个铁定报错的「查看」。
+      return { path, size, binary: !isTextResource(absolute) }
     })
     const body = parseSkillMarkdown(content, info.location)?.body ?? content
     return { info, content, body, resources }
@@ -435,6 +482,9 @@ export class SkillStore {
       try {
         writeFileSync(join(staging, 'SKILL.md'), content, 'utf8')
         for (const resource of resources) {
+          // 构造产物（__pycache__、.pyc、.DS_Store 等）不落盘：清单里不列它们，
+          // 磁盘上也不该留，否则用户看不出它们从哪来、也删不到。
+          if (isSkippedSkillResource(resource.path)) continue
           const target = join(staging, resource.path)
           mkdirSync(dirname(target), { recursive: true })
           writeFileSync(target, resource.data)
@@ -484,10 +534,12 @@ export class SkillStore {
   }
 
   /**
-   * 宿主 mediated 资源读取：只在技能目录内解析相对路径，realpath containment
-   * 防符号链接逃逸；仅文本、单文件限大小。不开放任意文件访问。
+   * 把资源相对路径解析为技能目录内的绝对路径（不读内容）。
+   *
+   * 两个入口共用一套校验：文本预览（`loadResource`）与「用系统程序打开」。
+   * 后者要的是二进制文件，所以这里只管路径与 containment，不管是否文本。
    */
-  loadResource(name: string, resource: string): string {
+  resolveResourcePath(name: string, resource: string): string {
     const candidates = this.list().filter((item) => item.name === name)
     const meta =
       candidates.find((item) => item.source === 'user') ??
@@ -511,14 +563,21 @@ export class SkillStore {
       throw new Error(describeError('SKILL_RESOURCE_INVALID', '路径越出技能目录'))
     }
 
-    let size: number
     try {
-      const stat = statSync(realTarget)
-      if (!stat.isFile()) throw new Error('not a file')
-      size = stat.size
+      if (!statSync(realTarget).isFile()) throw new Error('not a file')
     } catch {
       throw new Error(describeError('SKILL_RESOURCE_NOT_FOUND', resource))
     }
+    return realTarget
+  }
+
+  /**
+   * 宿主 mediated 资源读取：只在技能目录内解析相对路径，realpath containment
+   * 防符号链接逃逸；仅文本、单文件限大小。不开放任意文件访问。
+   */
+  loadResource(name: string, resource: string): string {
+    const realTarget = this.resolveResourcePath(name, resource)
+    const size = statSync(realTarget).size
     if (size > SKILL_RESOURCE_MAX_BYTES) {
       throw new Error(describeError('SKILL_RESOURCE_TOO_LARGE', `${size} 字节`))
     }

@@ -5,7 +5,7 @@ import {
   type UpdateCheckResult,
   type UpdateDownloadPush,
 } from '@nioma/protocol'
-import { checkForUpdate } from '../services/update-check'
+import { checkForUpdate, updateCheckDisabled } from '../services/update-check'
 import { activeDownload, startDownload } from '../services/update-download'
 
 /**
@@ -23,9 +23,15 @@ function broadcastPush(push: UpdateDownloadPush): void {
 }
 
 export function registerUpdateIpc(): void {
-  ipcMain.handle(UPDATE_IPC.CHECK, async (): Promise<UpdateCheckResult> =>
-    checkForUpdate({ currentVersion: app.getVersion() }),
-  )
+  ipcMain.handle(UPDATE_IPC.CHECK, async (): Promise<UpdateCheckResult> => {
+    const currentVersion = app.getVersion()
+    // 自动化脚本（smoke / e2e）走这条分支：不联网，也不会因为真发了新版把
+    // 界面顶到「设置 → 关于」。见 update-check.ts 的 updateCheckDisabled。
+    if (updateCheckDisabled()) {
+      return { status: 'up-to-date', currentVersion, latestVersion: currentVersion, releasesUrl: RELEASES_URL.page }
+    }
+    return checkForUpdate({ currentVersion })
+  })
 
   ipcMain.handle(UPDATE_IPC.OPEN, (_event, url: unknown): boolean => {
     if (typeof url === 'string' && url.startsWith('https://')) {

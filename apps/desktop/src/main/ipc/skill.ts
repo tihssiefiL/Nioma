@@ -1,4 +1,4 @@
-import { ipcMain } from 'electron'
+import { ipcMain, shell } from 'electron'
 import { SKILL_IPC } from '@nioma/protocol'
 import type {
   SkillDetail,
@@ -6,6 +6,7 @@ import type {
   SkillImportPreview,
   SkillInfo,
   SkillMetaInput,
+  SkillOpenResourceResult,
 } from '@nioma/protocol'
 import type { SkillStore } from '../services/skill-store'
 import { installSkillImport, parseSkillImport } from '../services/skill-import'
@@ -64,6 +65,19 @@ export function registerSkillIpc(store: SkillStore, projects: ProjectSessionStor
     if (typeof resource !== 'string' || !resource) throw new Error('资源路径无效')
     return store.loadResource(name, resource)
   })
+
+  // 用系统默认程序打开资源：路径同样由宿主在技能目录内解析，渲染层不碰绝对路径。
+  // 不抛错而返回结果：系统里没有能打开该类型的程序是常见情况，应当告知而不是报错。
+  ipcMain.handle(
+    SKILL_IPC.OPEN_RESOURCE,
+    async (_event, name: unknown, resource: unknown): Promise<SkillOpenResourceResult> => {
+      if (typeof name !== 'string' || !name) throw new Error('技能名称无效')
+      if (typeof resource !== 'string' || !resource) throw new Error('资源路径无效')
+      const absolute = store.resolveResourcePath(name, resource)
+      const message = await shell.openPath(absolute)
+      return { ok: message === '', message }
+    },
+  )
 
   ipcMain.handle(SKILL_IPC.SET_GLOBAL, (_event, name: unknown, global: unknown): void => {
     if (typeof name !== 'string' || !name) throw new Error('技能名称无效')

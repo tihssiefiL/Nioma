@@ -57,6 +57,7 @@ writeFileSync(
 const env: Record<string, string> = {}
 for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value
 env.NIOMA_HOME = home
+env.NIOMA_DISABLE_UPDATE_CHECK = '1'
 
 const TURN_TIMEOUT = 240_000
 const summary: Record<string, unknown> = {}

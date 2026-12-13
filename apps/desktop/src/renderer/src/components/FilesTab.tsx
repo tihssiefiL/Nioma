@@ -47,6 +47,17 @@ import { Checkbox, Input, Menu, Modal, Select, Textarea, Tooltip, confirm, notif
  * 从 SidePanel 整块搬出：它自带全部状态（展开、拖拽、新建、重命名/移动），
  * 与其它 Tab 不共享变量。搬移前先补了初始渲染测试兜底。
  */
+
+/** 一个路径的全部祖先目录（由浅到深）：`a/b/c.txt` → `['a', 'a/b']`。 */
+function ancestorsOf(path: string): string[] {
+  const parts = path.split('/')
+  const ancestors: string[] = []
+  for (let index = 1; index < parts.length; index += 1) {
+    ancestors.push(parts.slice(0, index).join('/'))
+  }
+  return ancestors
+}
+
 export function FilesTab(): React.JSX.Element {
   const [projects, setProjects] = useAtom(projectsAtom)
   const activeId = useAtomValue(activeProjectIdAtom)
@@ -183,13 +194,8 @@ export function FilesTab(): React.JSX.Element {
   useEffect(() => {
     if (!reveal) return
     if (!project || reveal.projectId !== project.id) return
-    const parts = reveal.path.split('/')
-    const ancestors: string[] = []
-    for (let index = 1; index < parts.length; index += 1) {
-      ancestors.push(parts.slice(0, index).join('/'))
-    }
-    setExpanded((previous) => new Set([...previous, ...ancestors]))
-    if (project) openPreview(projectPreviewTab(project.id, reveal.path))
+    setExpanded((previous) => new Set([...previous, ...ancestorsOf(reveal.path)]))
+    openPreview(projectPreviewTab(project.id, reveal.path))
     setReveal(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- openPreview closes over atoms only
   }, [reveal, project])
@@ -201,6 +207,9 @@ export function FilesTab(): React.JSX.Element {
     try {
       const created = await window.nioma.files.create(project.id, newPath)
       openPreview(projectPreviewTab(project.id, created.path))
+      // 新建可能是在多层目录里：只刷新树不够，祖先目录仍折叠的话，
+      // 文件建好了却在树里看不见（预览标签是唯一线索）。和上面 reveal 同一套展开规则。
+      setExpanded((previous) => new Set([...previous, ...ancestorsOf(created.path)]))
       setNewPath('')
       setCreateOpen(false)
       setRefreshAt(Date.now())

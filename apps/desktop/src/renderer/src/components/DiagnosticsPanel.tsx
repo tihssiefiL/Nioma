@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
+import { useSetAtom } from 'jotai'
 import type { DiagnosticsReport } from '@nioma/protocol'
 import { notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
+import { settingsSectionAtom } from '../atoms/app-view-atoms'
 
 /**
  * 诊断面板。
@@ -14,6 +16,7 @@ export function DiagnosticsPanel(): React.JSX.Element {
   const [report, setReport] = useState<DiagnosticsReport | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const setSettingsSection = useSetAtom(settingsSectionAtom)
 
   async function refresh(): Promise<void> {
     try {
@@ -81,7 +84,13 @@ export function DiagnosticsPanel(): React.JSX.Element {
 
       {error ? <div className="alert error">{error}</div> : null}
 
-      <p className="muted">检查更新与安装包下载在「设置 → 关于」。</p>
+      <p className="muted">
+        检查更新与安装包下载在
+        <button type="button" className="link-button" onClick={() => setSettingsSection('about')}>
+          设置 → 关于
+        </button>
+        。
+      </p>
 
       {report ? (
         <div className="diagnostics">

@@ -19,6 +19,8 @@ import {
   type AnalysisStage,
   type AnalysisState,
   type ChildRunPolicy,
+  type ExpertBrief,
+  type RetiredExpert,
   type DelegationOutcome,
   type DelegationTask,
   type ExpertProfile,
@@ -27,7 +29,7 @@ import {
 } from '@nioma/protocol'
 import type { AnalysisStore } from './analysis-store'
 import type { ChannelService } from './channel-service'
-import type { ExpertStore } from './expert-store'
+import { LEGACY_TEMPLATE_IDS, type ExpertStore } from './expert-store'
 import type { ProjectSessionStore } from './project-session-store'
 import {
   buildContinuationTask,
@@ -161,10 +163,22 @@ export class AnalysisService {
     await this.chains.get(sessionId)
   }
 
+  /**
+   * 这次需求分析是否有排队或进行中的后台任务。
+   *
+   * 与 `whenIdle` 同一个信号（串行链），只是给的是一次性判断：删除会话时
+   * 用它挡住「记录已经删了、评估/派发还在跑」的中间态。
+   */
+  isRunning(sessionId: string): boolean {
+    return this.chains.has(sessionId)
+  }
+
   getState(sessionId: string): AnalysisState {
     const state = this.deps.analysis.get(sessionId)
     if (!state) throw new Error('这次需求分析不存在，可能已被删除')
-    return state
+    // 历史会话可能引用已被删除的专家，或迁移前的内置 id：读的时候顺手修一次，
+    // 写完不再推送（调用方拿到的已经是修好的状态），下次读到就是干净的。
+    return this.repairExpertRefs(state)
   }
 
   /**
@@ -206,6 +220,8 @@ export class AnalysisService {
       stage: 'analyzing',
       requirement,
       expertIds: experts.map((expert) => expert.id),
+      // 快照锁定当时的角色定义：专家之后被改名或删除，这次分析仍按原样运行。
+      expertsSnapshot: experts.map((expert) => this.toBrief(expert)),
       proposals: [],
       versions: [],
       rounds: 0,
@@ -252,23 +268,37 @@ export class AnalysisService {
     for (const id of added) {
       if (!roster.includes(id)) roster.push(id)
     }
-    const resolvedRoster = this.resolveExperts(roster)
+
+    // 旧会话可能引用已删除的专家：按快照/当前配置解析，找不到的剔除，而不是让
+    // 整次追问因为一条陈旧引用失败。
+    const available = new Map<string, ExpertBrief>()
+    for (const brief of this.expertsFor(state)) available.set(brief.id, brief)
+    for (const id of added) {
+      const expert = this.deps.experts.get(id)
+      if (expert && expert.enabled) available.set(id, this.toBrief(expert))
+    }
+    const rosterBriefs = roster
+      .map((id) => available.get(id))
+      .filter((item): item is ExpertBrief => Boolean(item))
+    if (rosterBriefs.length === 0) throw new Error('至少选择一位专家')
+
     // 追问只能定向到阵容内的专家：指向已被移除的人会让「谁参与了这一轮」和
     // 阵容记录对不上，而计划只认阵容内的意见，那份提案等于白生成。
     const wanted = input.expertIds?.length ? new Set(input.expertIds) : null
-    const askedInRoster = wanted
-      ? resolvedRoster.filter((expert) => wanted.has(expert.id))
-      : resolvedRoster
+    const askedBriefs = wanted
+      ? rosterBriefs.filter((expert) => wanted.has(expert.id))
+      : rosterBriefs
     // 定向的专家一个都不在阵容里：报错，而不是静默改成问全员——
     // 用户只想问一位，实际派发全部会让成本直接乘专家数。
-    if (wanted && askedInRoster.length === 0) {
+    if (wanted && askedBriefs.length === 0) {
       throw new Error('所选专家已不在本次分析阵容中，请重新选择')
     }
-    const asked = askedInRoster.length > 0 ? askedInRoster : resolvedRoster
 
     const next: AnalysisState = {
       ...state,
-      expertIds: resolvedRoster.map((expert) => expert.id),
+      expertIds: rosterBriefs.map((expert) => expert.id),
+      // 阵容确定后同步快照：新加入的专家按当前配置锁定。
+      expertsSnapshot: rosterBriefs.map((expert) => expert),
       stage: 'analyzing',
       // 草案失效：新信息进来后，旧计划不再是「用户确认的那一版」的基础。
       plan: undefined,
@@ -282,7 +312,7 @@ export class AnalysisService {
     this.save(next)
 
     return this.enqueue(input.sessionId, async () => {
-      await this.collectProposals(input.sessionId, asked, state.requirement, question)
+      await this.collectProposals(input.sessionId, askedBriefs, state.requirement, question)
       return this.getState(input.sessionId)
     })
   }
@@ -310,9 +340,9 @@ export class AnalysisService {
     if (!state.expertIds.includes(expertId)) throw new Error('这位专家不在当前阵容里')
     const existing = state.proposals.find((proposal) => proposal.expertId === expertId)
     if (existing && existing.status === 'ok') throw new Error('这位专家已有可用结论，无需重试')
-    const expert = this.deps.experts.get(expertId)
-    if (!expert) throw new Error('专家不存在，可能已被删除')
-    if (!expert.enabled) throw new Error(`专家「${expert.name}」已停用`)
+    // 快照优先：即使专家之后被删除或停用，旧会话仍能重派这一位。
+    const expert = this.expertsFor(state).find((item) => item.id === expertId)
+    if (!expert) throw new Error('这位专家已不在当前阵容里')
 
     return this.enqueue(sessionId, async () => {
       await this.collectProposals(sessionId, [expert], state.requirement)
@@ -394,8 +424,20 @@ export class AnalysisService {
     if (state.stage === 'planning' || state.stage === 'executing' || state.stage === 'verifying') {
       throw new Error(`当前阶段（${state.stage}）不能调整专家，等这一轮结束再试`)
     }
-    const resolved = this.resolveExperts(expertIds)
-    return this.save({ ...state, expertIds: resolved.map((expert) => expert.id) })
+    const live = new Map(this.deps.experts.list().map((expert) => [expert.id, expert]))
+    // 容忍失效引用：界面可能带着已删除专家的 id 进来，剔除而不是整体报错。
+    const unique = [...new Set(expertIds)].filter((id) => live.has(id))
+    if (unique.length === 0) throw new Error('至少保留一位专家')
+    if (unique.length > this.maxExperts()) {
+      throw new Error(`一次最多选择 ${this.maxExperts()} 位专家`)
+    }
+    // 用户手动确认阵容 = 认可当前配置：快照一并刷新，失效记录随之清掉。
+    return this.save({
+      ...state,
+      expertIds: unique,
+      expertsSnapshot: unique.map((id) => this.toBrief(live.get(id)!)),
+      retiredExperts: (state.retiredExperts ?? []).filter((item) => !unique.includes(item.id)),
+    })
   }
 
   /**
@@ -853,8 +895,10 @@ export class AnalysisService {
   reconcileAll(): void {
     for (const session of this.deps.store.listAllSessions()) {
       if (session.flow !== 'analysis') continue
-      const state = this.deps.analysis.get(session.id)
-      if (!state) continue
+      const stored = this.deps.analysis.get(session.id)
+      if (!stored) continue
+      // 历史会话可能引用已删除的专家：启动时统一修一遍。
+      const state = this.repairExpertRefs(stored)
 
       if (state.stage === 'planning') {
         this.save({
@@ -941,6 +985,103 @@ export class AnalysisService {
       if (!expert.enabled) throw new Error(`专家「${expert.name}」已停用`)
       return expert
     })
+  }
+
+  /** 把当前配置里的专家压成快照字段。 */
+  private toBrief(expert: ExpertProfile): ExpertBrief {
+    return {
+      id: expert.id,
+      name: expert.name,
+      systemPrompt: expert.systemPrompt,
+      capabilities: expert.capabilities,
+      limitations: expert.limitations,
+      allowedTools: expert.allowedTools,
+      writeScope: expert.writeScope,
+    }
+  }
+
+  /**
+   * 本会话可用的专家：快照优先。
+   *
+   * 专家被改名、删除或重新编辑后，旧会话仍按创建时的角色定义运行，不会因为一次
+   * 设置改动而悄悄换人。快照缺失的历史会话退回当前配置。
+   */
+  private expertsFor(state: AnalysisState): ExpertBrief[] {
+    const snapshot = new Map((state.expertsSnapshot ?? []).map((item) => [item.id, item]))
+    const live = new Map(this.deps.experts.list().map((item) => [item.id, this.toBrief(item)]))
+    const result: ExpertBrief[] = []
+    for (const id of state.expertIds) {
+      const brief = snapshot.get(id) ?? live.get(id)
+      if (brief) result.push(brief)
+    }
+    return result
+  }
+
+  /**
+   * 修复失效的专家引用（旧会话兼容）。
+   *
+   * 三种情况：早期内置 id（`builtin-vue3` 等）能映射就换掉；被删除的专家移出阵容
+   * 并记入 `retiredExperts`；没有快照的历史会话用当前配置回填一次，从此稳定。
+   */
+  private repairExpertRefs(state: AnalysisState): AnalysisState {
+    const live = new Map(this.deps.experts.list().map((expert) => [expert.id, expert]))
+    const snapshot = new Map((state.expertsSnapshot ?? []).map((item) => [item.id, item]))
+    const proposalName = new Map(state.proposals.map((item) => [item.expertId, item.expertName]))
+    const nameOf = (id: string): string =>
+      snapshot.get(id)?.name ?? proposalName.get(id) ?? live.get(id)?.name ?? id
+
+    const kept: string[] = []
+    const retired: RetiredExpert[] = [...(state.retiredExperts ?? [])]
+    const alias = new Map<string, string>()
+    let changed = false
+
+    for (const id of state.expertIds) {
+      if (snapshot.has(id) || live.has(id)) {
+        if (!kept.includes(id)) kept.push(id)
+        continue
+      }
+      const replacement = LEGACY_TEMPLATE_IDS[id]
+      if (replacement && live.has(replacement)) {
+        alias.set(id, replacement)
+        if (!kept.includes(replacement)) kept.push(replacement)
+        changed = true
+        continue
+      }
+      if (!retired.some((item) => item.id === id)) {
+        retired.push({ id, name: nameOf(id), reason: replacement ? 'legacy' : 'deleted' })
+      }
+      changed = true
+    }
+
+    const proposals =
+      alias.size === 0
+        ? state.proposals
+        : state.proposals.map((item) => {
+            const next = alias.get(item.expertId)
+            return next ? { ...item, expertId: next } : item
+          })
+
+    // 缺快照（历史数据）时回填一次；有别名替换时也要重建快照。
+    let expertsSnapshot = state.expertsSnapshot
+    if (!expertsSnapshot || alias.size > 0) {
+      expertsSnapshot = kept
+        .map((id) => snapshot.get(id) ?? (live.get(id) ? this.toBrief(live.get(id)!) : undefined))
+        .filter((item): item is ExpertBrief => Boolean(item))
+      changed = true
+    }
+
+    if (!changed && proposals === state.proposals) return state
+
+    const repaired: AnalysisState = {
+      ...state,
+      expertIds: kept,
+      proposals,
+      ...(expertsSnapshot ? { expertsSnapshot } : {}),
+      ...(retired.length > 0 ? { retiredExperts: retired } : {}),
+    }
+    // 静默写回：这里在读取路径上，推送会让渲染层再拉一次，形成无意义的往返。
+    this.deps.analysis.save(repaired)
+    return repaired
   }
 
   private requireStage(sessionId: string, allowed: AnalysisStage[]): AnalysisState {
@@ -1049,7 +1190,7 @@ export class AnalysisService {
   /** 派发一批专家评估，把结果合并进提案列表。 */
   private async collectProposals(
     sessionId: string,
-    experts: ExpertProfile[],
+    experts: ExpertBrief[],
     requirement: string,
     question?: string,
   ): Promise<void> {
@@ -1300,7 +1441,12 @@ export class AnalysisService {
     if (state.stage !== 'executing') return
 
     const runId = this.beginRun(sessionId)
-    const experts = this.deps.experts.list()
+    // 负责人解析优先用会话快照：专家在设置里改名后，旧计划仍应绑定当时的角色。
+    const briefs = new Map<string, ExpertBrief>(
+      this.deps.experts.list().map((expert) => [expert.id, this.toBrief(expert)]),
+    )
+    for (const brief of this.expertsFor(state)) briefs.set(brief.id, brief)
+    const experts = [...briefs.values()]
     const items = wave.map((task) => buildExecutionTask(task, state.requirement))
     const policies: ChildRunPolicy[] = wave.map((task) => {
       // 按名称精确相等会大量落空（协调者会简称负责人），用共享解析器：唯一命中才绑定，
@@ -1417,7 +1563,7 @@ function intersectTools(declared: string[], allowed: string[]): string[] {
 }
 
 function toProposal(
-  expert: ExpertProfile,
+  expert: ExpertBrief,
   outcome: DelegationOutcome | undefined,
   round: number,
 ): AnalysisProposal {
@@ -1445,7 +1591,7 @@ function toProposal(
 }
 
 function failedProposal(
-  expert: ExpertProfile,
+  expert: ExpertBrief,
   status: 'failed' | 'timeout',
   reason: string,
   round: number,

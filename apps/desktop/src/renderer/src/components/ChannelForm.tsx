@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { CHANNEL_VENDORS, type ChannelModelsResult, type ProviderType } from '@nioma/protocol'
 import { CheckboxGroup, Input, Select } from '../ui'
 import { presetOf, PROVIDER_GROUPS, type ChannelFormState } from '../lib/channel-presets'
+import { formatIpcError } from '../lib/ipc-error'
 
 interface ChannelFormProps {
   initial: ChannelFormState
@@ -10,6 +11,8 @@ interface ChannelFormProps {
   onSaved: () => void
   /** When omitted the cancel button is hidden (e.g. mandatory onboarding step). */
   onCancel?: () => void
+  /** 未保存修改上报：设置页据此在切分区/返回前拦截确认；onboarding 不传。 */
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 /**
@@ -18,13 +21,20 @@ interface ChannelFormProps {
  * be pulled from the endpoint (`GET /models`), picked from the built-in
  * suggestions, or typed in by hand.
  */
-export function ChannelForm({ initial, title, onSaved, onCancel }: ChannelFormProps): React.JSX.Element {
+export function ChannelForm({ initial, title, onSaved, onCancel, onDirtyChange }: ChannelFormProps): React.JSX.Element {
   const [form, setForm] = useState<ChannelFormState>(initial)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [manualId, setManualId] = useState('')
   const [fetching, setFetching] = useState(false)
   const [fetched, setFetched] = useState<ChannelModelsResult | null>(null)
+
+  // 与打开时的快照逐字段比：没动过就不算脏，空表单切走不该拦人。
+  const dirty = JSON.stringify(form) !== JSON.stringify(initial)
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+    return () => onDirtyChange?.(false)
+  }, [dirty, onDirtyChange])
 
   const vendor = CHANNEL_VENDORS[form.provider]
 
@@ -76,7 +86,7 @@ export function ChannelForm({ initial, title, onSaved, onCancel }: ChannelFormPr
       setFetched(result)
     } catch (cause) {
       setFetched(null)
-      setError(cause instanceof Error ? cause.message : '获取模型列表失败')
+      setError(formatIpcError(cause, '获取模型列表失败'))
     } finally {
       setFetching(false)
     }
@@ -101,7 +111,7 @@ export function ChannelForm({ initial, title, onSaved, onCancel }: ChannelFormPr
       })
       onSaved()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '操作失败')
+      setError(formatIpcError(cause))
     } finally {
       setSaving(false)
     }

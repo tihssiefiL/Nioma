@@ -1,5 +1,11 @@
 import { atom } from 'jotai'
-import type { FileNode, SessionMode } from '@nioma/protocol'
+import {
+  MAX_PREVIEW_TABS,
+  sanitizePreviewTabs,
+  type FileNode,
+  type PreviewTabRecord,
+  type SessionMode,
+} from '@nioma/protocol'
 
 /**
  * 右侧栏文件预览标签状态。
@@ -177,14 +183,57 @@ export function collectFilePaths(nodes: FileNode[], into: Set<string> = new Set(
   return into
 }
 
-/** 当前打开的预览标签（内存态）。 */
-export const previewTabsAtom = atom<PreviewTab[]>([])
+/** 首帧恢复的预览标签：模块加载时只算一次，两个 atom 共用同一份。 */
+const restoredPreview = restoredPreviewTabs()
 
-/** 当前激活的预览标签；null 表示正文显示固定 Tab 的内容。 */
-export const activePreviewIdAtom = atom<string | null>(null)
+/** 当前打开的预览标签（内存态，初值来自 ui.json 里存的文件型标签）。 */
+export const previewTabsAtom = atom<PreviewTab[]>(restoredPreview)
 
 /**
- * 每个作用域上次激活的标签：切走再切回来时，标签条与正文都回到原位。
+ * 当前激活的预览标签；null 表示正文显示固定 Tab 的内容。
+ *
+ * 启动时先停在最后打开的那个标签上：它通常就属于恢复出来的项目/会话，
+ * 若不在当前作用域，面板会自然回落到固定 Tab，不会显示别的项目的文件。
+ */
+export const activePreviewIdAtom = atom<string | null>(restoredPreview.at(-1)?.id ?? null)
+
+/**
+ * 存盘形式与运行时标签的互转。
+ *
+ * 写盘只保留文件型标签（项目文件/生成文件）的关键字段，读盘时重新推出 id、标题与
+ * 标签名；附件与引用标签的 id 是会话内瞬时句柄，不参与恢复。
+ */
+export function serializePreviewTabs(tabs: readonly PreviewTab[]): PreviewTabRecord[] {
+  const records: PreviewTabRecord[] = []
+  for (const tab of tabs) {
+    if (tab.kind === 'project' && tab.projectId && tab.path) {
+      records.push({ kind: 'project', projectId: tab.projectId, path: tab.path })
+      continue
+    }
+    if (tab.kind === 'generated' && tab.sessionId && tab.path) {
+      records.push({ kind: 'generated', sessionId: tab.sessionId, path: tab.path })
+    }
+  }
+  // 超出上限时留最近打开的那一批（列表按打开顺序）。
+  return records.slice(-MAX_PREVIEW_TABS)
+}
+
+/** 把存盘的记录还原成标签；脏数据交给协议的清洗函数拦。 */
+export function restorePreviewTabs(records: unknown): PreviewTab[] {
+  return sanitizePreviewTabs(records).map((record) =>
+    record.kind === 'project'
+      ? projectPreviewTab(record.projectId ?? '', record.path)
+      : generatedPreviewTab(record.sessionId ?? '', record.path),
+  )
+}
+
+/** 首帧之前由 preload 带下来的界面偏好；测试环境（无 window）下为 undefined。 */
+function restoredPreviewTabs(): PreviewTab[] {
+  if (typeof window === 'undefined') return []
+  return restorePreviewTabs(window.nioma?.ui?.bootstrap?.()?.previewTabs)
+}
+
+/** 每个作用域上次激活的标签：切走再切回来时，标签条与正文都回到原位。
  * 只在内存里（会话本身会失效），不写盘。
  */
 export const previewActiveByContextAtom = atom<Map<string, string | null>>(new Map())

@@ -1,3 +1,5 @@
+import type { SessionMode } from './project'
+
 /** Theme preference: fixed dark/light or follow the OS appearance. */
 export type ThemeMode = 'dark' | 'light' | 'system'
 
@@ -35,6 +37,37 @@ export function isQuitHoldMs(value: unknown): value is number {
   )
 }
 
+/**
+ * 上次退出时正在看的视图：Agent/Chat、当前项目、当前会话。
+ *
+ * 只用于**恢复显示**，不参与任何权限判断：值再脏也只是选错一行，
+ * 文件与命令的边界仍然由 WorkspaceGrant 决定。
+ */
+export interface SelectionRestore {
+  mode: SessionMode
+  /** 当前项目；Chat 模式没有项目，或者还没选过项目时为 null。 */
+  projectId: string | null
+  /** 当前会话；停在「新对话」空状态时为 null。 */
+  sessionId: string | null
+}
+
+/** 与项目/会话 id 同一形状（UUID 或测试里的短标识），不接受任意长文本。 */
+const ID_SHAPE_PATTERN = /^[A-Za-z0-9-]{1,64}$/
+
+function isOptionalId(value: unknown): value is string | null {
+  return value === null || (typeof value === 'string' && ID_SHAPE_PATTERN.test(value))
+}
+
+export function isSelectionRestore(value: unknown): value is SelectionRestore {
+  if (typeof value !== 'object' || value === null) return false
+  const selection = value as Partial<SelectionRestore>
+  return (
+    (selection.mode === 'agent' || selection.mode === 'chat') &&
+    isOptionalId(selection.projectId) &&
+    isOptionalId(selection.sessionId)
+  )
+}
+
 export interface UiPrefs {
   theme: ThemeMode
   /** 整页缩放百分比（100 = 原始大小）；缺省时按 DEFAULT_UI_SCALE 处理。 */
@@ -45,6 +78,8 @@ export interface UiPrefs {
   sidePanelWidth?: number
   /** 主窗口尺寸记忆（px）；缺省时用出厂的 1200×800。 */
   windowBounds?: WindowBounds
+  /** 上次关闭时的窗口状态；缺省时按普通窗口打开。 */
+  windowState?: WindowState
   /** ⌘Q 退出方式；缺省时按连按两次确认。 */
   quitMode?: QuitMode
   /** 长按退出的按住时长（ms）；缺省时按 DEFAULT_QUIT_HOLD_MS。 */
@@ -53,6 +88,28 @@ export interface UiPrefs {
   composerDrafts?: Record<string, string>
   /** 快捷键覆盖表：动作 id → accelerator；缺省或缺失的动作走默认键。 */
   shortcuts?: Record<string, string>
+  /** 启动恢复用的视图记忆；缺省时按侧栏默认规则挑一个。 */
+  selection?: SelectionRestore
+  /** 右侧栏当前标签；缺省时停在「文件」。 */
+  sidePanelTab?: SidePanelTab
+  /** 右侧栏是否收起；缺省时展开。 */
+  sidePanelCollapsed?: boolean
+  /** Git 改动列表的显示方式；缺省时展平列表。 */
+  gitChangeView?: GitChangeView
+  /**
+   * 右侧栏打开着的文件预览标签（按打开顺序）。
+   *
+   * 只恢复文件型标签，恢复后仍然走原来的存活剪枝：项目文件找不到就清掉，
+   * 项目/会话被删了也一并清掉，不会在标签条里留下一排点开就报错的死标签。
+   */
+  previewTabs?: PreviewTabRecord[]
+  /**
+   * 每个会话的阅读位置（滚动容器的 scrollTop）。
+   *
+   * 会话 id → scrollTop；写入时重新插入到末尾，超出 MAX_SCROLL_BUCKETS 就丢掉
+   * 最早的条目（近似“最近读过的会话留下”）。
+   */
+  scrollPositions?: Record<string, number>
 }
 
 /** 局部更新：只带需要改的字段，其余保持存储里的值。 */
@@ -62,10 +119,20 @@ export interface UiPrefsPatch {
   sidebarWidth?: number
   sidePanelWidth?: number
   windowBounds?: WindowBounds
+  windowState?: WindowState
   quitMode?: QuitMode
   quitHoldMs?: number
   composerDrafts?: Record<string, string>
   shortcuts?: Record<string, string>
+  /** `null` 表示清掉已有的视图记忆（例如用户清空了所有项目）。 */
+  selection?: SelectionRestore | null
+  sidePanelTab?: SidePanelTab
+  sidePanelCollapsed?: boolean
+  gitChangeView?: GitChangeView
+  /** `null` 表示关掉所有预览标签。 */
+  previewTabs?: PreviewTabRecord[] | null
+  /** `null` 表示清掉所有会话的阅读位置。 */
+  scrollPositions?: Record<string, number> | null
 }
 
 /** Resolved payload for the synchronous pre-paint bootstrap in preload. */
@@ -84,6 +151,21 @@ export interface UiBootstrap {
   composerDrafts?: Record<string, string>
   /** 首帧就要用的快捷键覆盖表，避免设置页先画一遍默认键再跳。 */
   shortcuts?: Record<string, string>
+  /**
+   * 上次退出时正在看的视图，首帧就要用。
+   *
+   * 放 bootstrap 而不是等异步 ui.get：否则首帧会先按默认规则选中一个项目/会话，
+   * 等记忆读回来再跳一次，用户看到的是“打开应用后界面自己跳了一下”。
+   */
+  selection?: SelectionRestore
+  /** 首帧就要用的右侧栏标签：晚一帧会先画「文件」再跳。 */
+  sidePanelTab?: SidePanelTab
+  /** 首帧就要用的侧栏折叠/Git 视图/预览标签。 */
+  sidePanelCollapsed?: boolean
+  gitChangeView?: GitChangeView
+  previewTabs?: PreviewTabRecord[]
+  /** 各会话的阅读位置，直接带下去避免挂载后异步读一次。 */
+  scrollPositions?: Record<string, number>
 }
 
 /**
@@ -129,12 +211,32 @@ export function isLayoutWidth(value: unknown): value is number {
 }
 
 /**
- * 主窗口尺寸记忆。只记宽高、不记位置：拔掉外接屏或改显示器排列后，
- * 记住的 (x, y) 可能把窗口落到可见区域外，而尺寸永远是安全的。
+ * 主窗口的窗口状态。
+ *
+ * 尺寸与位置只管“还原后的正常窗口”，最大化/全屏是另一层状态：macOS 上双击标题栏
+ * 做的是 Zoom（`maximize`），绿色按钮进的是独立空间的 native fullscreen。两者都要
+ * 跟着重启还原，否则用户每次重开都要再双击一次。
+ */
+export type WindowState = 'normal' | 'maximized' | 'fullscreen'
+
+export function isWindowState(value: unknown): value is WindowState {
+  return value === 'normal' || value === 'maximized' || value === 'fullscreen'
+}
+
+/**
+ * 主窗口尺寸与位置记忆。
+ *
+ * 位置是可选字段：拔掉外接屏、改了显示器排列之后，记住的 (x, y) 可能落在可见
+ * 区域之外。主进程创建窗口时会拿它和各显示器的可用区域比对，看不到就当作没存
+ * （见 services/window-placement）。所以存下来的坐标只代表“上次确实在这里”，
+ * 能不能用由那一步决定。
  */
 export interface WindowBounds {
   width: number
   height: number
+  /** 窗口左上角屏幕坐标；缺省表示只记尺寸。 */
+  x?: number
+  y?: number
 }
 
 /** 与 createWindow 的 minWidth/minHeight 对齐：存更小的值窗口也撑不出来。 */
@@ -142,8 +244,15 @@ export const MIN_WINDOW_WIDTH = 900
 export const MIN_WINDOW_HEIGHT = 600
 /** 宽容上限：窗口可以横跨多块 4K/5K 屏，16384 已是 Chromium 的纹理上限。 */
 export const MAX_WINDOW_SIZE = 16384
+/** 多屏排列可能出现负坐标（副屏在主屏左边），但不会是无穷大。 */
+export const MAX_WINDOW_COORD = 32768
 
-export function isWindowBounds(value: unknown): value is WindowBounds {
+function isWindowCoord(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= MAX_WINDOW_COORD
+}
+
+/** 尺寸本身是否合法（不管坐标）；读盘时用它做兜底。 */
+export function isWindowSize(value: unknown): value is { width: number; height: number } {
   if (typeof value !== 'object' || value === null) return false
   const bounds = value as Partial<WindowBounds>
   return (
@@ -158,11 +267,21 @@ export function isWindowBounds(value: unknown): value is WindowBounds {
   )
 }
 
+export function isWindowBounds(value: unknown): value is WindowBounds {
+  if (!isWindowSize(value)) return false
+  const bounds = value as Partial<WindowBounds>
+  // 坐标可以整体缺省（旧版本只存了尺寸），但不能只存一半。
+  if (bounds.x === undefined && bounds.y === undefined) return true
+  return isWindowCoord(bounds.x) && isWindowCoord(bounds.y)
+}
+
 export const UI_IPC = {
   GET: 'ui:get',
   SET: 'ui:set',
   /** 单个输入框草稿的写入；空文本表示删除这个桶。 */
   SET_DRAFT: 'ui:setDraft',
+  /** 单个会话的阅读位置写入；主进程自己合并，渲染层不必回传整张表。 */
+  SET_SCROLL: 'ui:setScroll',
   /** ipcRenderer.sendSync channel used before first paint to avoid a flash. */
   GET_SYNC: 'ui:getSync',
   /** 主进程改了偏好（例如菜单栏 ⌘+）后推给渲染层，让设置页保持同步。 */
@@ -181,6 +300,152 @@ export const UI_IPC = {
 } as const
 
 export const THEME_MODES: readonly ThemeMode[] = ['dark', 'light', 'system']
+
+/* --- 右侧栏标签 ------------------------------------------------------- */
+
+/** 右侧栏的标签页：文件/改动/Git 对 Chat 也有意义，其余是 Agent 专属的。 */
+export type SidePanelTab =
+  | 'files'
+  | 'changes'
+  | 'git'
+  | 'memory'
+  | 'todos'
+  | 'skills'
+  | 'shell'
+  | 'page'
+
+export const SIDE_PANEL_TABS: readonly SidePanelTab[] = [
+  'files',
+  'changes',
+  'git',
+  'memory',
+  'todos',
+  'skills',
+  'shell',
+  'page',
+]
+
+export function isSidePanelTab(value: unknown): value is SidePanelTab {
+  return SIDE_PANEL_TABS.includes(value as SidePanelTab)
+}
+
+/* --- Git 改动列表的显示方式 ------------------------------------------ */
+
+/** 改动列表展平显示，还是按目录树显示。 */
+export type GitChangeView = 'list' | 'tree'
+
+export function isGitChangeView(value: unknown): value is GitChangeView {
+  return value === 'list' || value === 'tree'
+}
+
+/* --- 预览标签 --------------------------------------------------------- */
+
+/**
+ * 右侧栏预览标签的持久化形态。
+ *
+ * 只存**文件型**标签（项目文件、会话生成文件）：它们的 id、标题、标签名都可以
+ * 从这三个字段重新推出，不必把带分隔符的运行时 id 写进磁盘。附件与引用标签的
+ * id 是会话内的瞬时句柄（附件被删、引用被撤销后就不再有效），不存。
+ */
+export interface PreviewTabRecord {
+  kind: 'project' | 'generated'
+  /** kind=project 时的所属项目。 */
+  projectId?: string
+  /** kind=generated 时的所属会话。 */
+  sessionId?: string
+  /** 项目内 / 生成目录下的相对路径。 */
+  path: string
+}
+
+/** 最多记住多少条：够还原一排标签，又不至于让 ui.json 无界增长。 */
+export const MAX_PREVIEW_TABS = 20
+/** 相对路径长度上限；再长也不像项目里的真实文件。 */
+export const MAX_PREVIEW_PATH_CHARS = 1024
+
+/**
+ * 相对路径的合法性：不能是绝对路径、不能带 `..` 段、不能有控制字符。
+ *
+ * 这条校验只为拦住“把 ui.json 当任意路径表用”的脏数据；真正的读文件仍然要过
+ * 主进程的 WorkspaceGrant，恢复标签不会凭空扩大权限。
+ */
+function isRelativePreviewPath(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  if (!value || value.length > MAX_PREVIEW_PATH_CHARS) return false
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f]/.test(value)) return false
+  if (value.startsWith('/') || value.startsWith('\\') || /^[A-Za-z]:/.test(value)) return false
+  return !value.split(/[\\/]/).some((segment) => segment === '..' || segment === '')
+}
+
+/** 清洗存储里的预览标签：形状不对、所有者不匹配、重复的一律丢掉。 */
+export function sanitizePreviewTabs(value: unknown): PreviewTabRecord[] {
+  if (!Array.isArray(value)) return []
+  const tabs: PreviewTabRecord[] = []
+  const seen = new Set<string>()
+
+  for (const entry of value) {
+    if (tabs.length >= MAX_PREVIEW_TABS) break
+    if (typeof entry !== 'object' || entry === null) continue
+    const record = entry as Partial<PreviewTabRecord>
+    if (!isRelativePreviewPath(record.path)) continue
+
+    if (record.kind === 'project') {
+      const projectId = record.projectId
+      if (typeof projectId !== 'string' || !ID_SHAPE_PATTERN.test(projectId)) continue
+      const key = `project\u0000${projectId}\u0000${record.path}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      tabs.push({ kind: 'project', projectId, path: record.path })
+      continue
+    }
+
+    if (record.kind === 'generated') {
+      const sessionId = record.sessionId
+      if (typeof sessionId !== 'string' || !ID_SHAPE_PATTERN.test(sessionId)) continue
+      const key = `generated\u0000${sessionId}\u0000${record.path}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      tabs.push({ kind: 'generated', sessionId, path: record.path })
+    }
+  }
+
+  return tabs
+}
+
+/* --- 会话阅读位置 ----------------------------------------------------- */
+
+/** 一个会话只记一个位置，这里限制的是“记住多少个会话”，防 ui.json 无界增长。 */
+export const MAX_SCROLL_BUCKETS = 100
+/** 再长的对话也滚不到这么远（像素）；超出就当脏数据丢掉。 */
+export const MAX_SCROLL_TOP = 5_000_000
+
+export function isScrollTop(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= MAX_SCROLL_TOP
+  )
+}
+
+/**
+ * 把存储里的阅读位置清洗成可用形态：键不是 id 形状、值不是合法偏移的一律丢掉。
+ * 脏数据只会让那个会话从头开始读，不会影响其他会话。
+ */
+export function sanitizeScrollPositions(value: unknown): Record<string, number> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  const positions: Record<string, number> = {}
+  let buckets = 0
+
+  for (const [sessionId, top] of Object.entries(value as Record<string, unknown>)) {
+    if (buckets >= MAX_SCROLL_BUCKETS) break
+    if (!ID_SHAPE_PATTERN.test(sessionId) || !isScrollTop(top)) continue
+    positions[sessionId] = Math.round(top)
+    buckets += 1
+  }
+
+  return positions
+}
 
 export function isThemeMode(value: unknown): value is ThemeMode {
   return value === 'dark' || value === 'light' || value === 'system'

@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs'
 import type { SkillImportInstallInput, SkillImportPreview, SkillInfo } from '@nioma/protocol'
 import { describeError } from '@nioma/protocol'
 import { unzipSync } from 'fflate'
-import { parseSkillMarkdown, SkillStore, validateResourcePath } from './skill-store'
+import { parseSkillMarkdown, isSkippedSkillResource, SkillStore, validateResourcePath } from './skill-store'
 
 /** name 是目录键与 skill 工具的查找键，必须文件系统安全。 */
 export const SKILL_NAME_MAX = 64
@@ -84,6 +84,8 @@ export function readZipImport(path: string): SkillZipContent {
         if (!validateResourcePath(file.name)) {
           throw new Error(describeError('SKILL_ZIP_UNSAFE', file.name))
         }
+        // 构建产物连解压都不做：既不落盘，也不进预览清单，还不占解压额度。
+        if (isSkippedSkillResource(file.name)) return false
         fileCount += 1
         if (fileCount > SKILL_ZIP_MAX_ENTRIES) {
           throw new Error(describeError('SKILL_ZIP_TOO_LARGE', `条目超过 ${SKILL_ZIP_MAX_ENTRIES}`))

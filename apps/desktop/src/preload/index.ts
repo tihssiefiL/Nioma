@@ -88,6 +88,7 @@ import type {
   SessionTaskStatus,
   PickedElement,
   SelectedElementRequest,
+  AgentSendResult,
   PageViewLayout,
   PageViewState,
   ShellCommandPush,
@@ -98,6 +99,7 @@ import type {
   SessionForkInput,
   SessionSearchResult,
   SessionInfo,
+  SessionRemoveResult,
   SessionRewindInput,
   SessionRewindResult,
   SessionReference,
@@ -109,6 +111,7 @@ import type {
   SkillImportPreview,
   SkillInfo,
   SkillMetaInput,
+  SkillOpenResourceResult,
   TodoItem,
   TurnRecord,
   TurnThinking,
@@ -156,18 +159,22 @@ const api = {
       referencedPaths?: string[],
       attachmentIds?: string[],
       selectedElements?: SelectedElementRequest[],
-    ): Promise<{ runId: string }> =>
-      // 没有点选元素时保持 4 个参数：调用形状不变，现有调用方与测试都不受影响。
-      selectedElements && selectedElements.length > 0
-        ? ipcRenderer.invoke(
-            AGENT_IPC.SEND,
-            input,
-            sessionId,
-            referencedPaths ?? [],
-            attachmentIds ?? [],
-            selectedElements,
-          )
-        : ipcRenderer.invoke(AGENT_IPC.SEND, input, sessionId, referencedPaths ?? [], attachmentIds ?? []),
+      expertId?: string,
+    ): Promise<AgentSendResult> => {
+      // 尾部参数按需追加：老调用方仍然只传 4 个，形状不变。
+      const elements =
+        selectedElements && selectedElements.length > 0 ? selectedElements : undefined
+      const args: unknown[] = [
+        AGENT_IPC.SEND,
+        input,
+        sessionId,
+        referencedPaths ?? [],
+        attachmentIds ?? [],
+      ]
+      if (elements || expertId) args.push(elements ?? [])
+      if (expertId) args.push(expertId)
+      return ipcRenderer.invoke(...(args as [string, ...unknown[]]))
+    },
     stop: (sessionId?: string): Promise<void> => ipcRenderer.invoke(AGENT_IPC.STOP, sessionId),
     context: (sessionId: string): Promise<{ context?: ContextUsage }> =>
       ipcRenderer.invoke(AGENT_IPC.CONTEXT, sessionId),
@@ -405,7 +412,9 @@ const api = {
     /** 导出为 Markdown / JSON，走系统保存对话框。 */
     export: (sessionId: string, format: 'markdown' | 'json'): Promise<SessionExportResult> =>
       ipcRenderer.invoke(SESSION_IPC.EXPORT, sessionId, format),
-    remove: (id: string): Promise<void> => ipcRenderer.invoke(SESSION_IPC.REMOVE, id),
+    /** 移除会话；需求分析的主会话连同名下子会话一并移除，返回真实移除的 id。 */
+    remove: (id: string): Promise<SessionRemoveResult> =>
+      ipcRenderer.invoke(SESSION_IPC.REMOVE, id),
     history: (sessionId: string): Promise<TurnRecord[]> =>
       ipcRenderer.invoke(SESSION_IPC.HISTORY, sessionId),
     /** 从某一轮把对话复制成新会话；源会话保持不变。 */
@@ -424,6 +433,9 @@ const api = {
     /** 对话显式指定的技能（强信号，非白名单）；仅 Agent 会话，下一轮生效。 */
     setSkillPins: (sessionId: string, names: string[]): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.SET_SKILL_PINS, sessionId, names),
+    /** 会话级顾问：null 清除。 */
+    setExpert: (sessionId: string, expertId: string | null): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.SET_EXPERT, sessionId, expertId),
     /** 手动归档 / 取消归档会话；不改变最后一次活动时间。 */
     setArchived: (sessionId: string, archived: boolean): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.SET_ARCHIVED, sessionId, archived),
@@ -605,6 +617,9 @@ const api = {
     /** 只读资源内容：宿主在技能目录内读取（containment + 仅文本 + 限大小）。 */
     readResource: (name: string, resource: string): Promise<string> =>
       ipcRenderer.invoke(SKILL_IPC.READ_RESOURCE, name, resource),
+    /** 用系统默认程序打开资源；路径由宿主解析，返回失败原因而非抛错。 */
+    openResource: (name: string, resource: string): Promise<SkillOpenResourceResult> =>
+      ipcRenderer.invoke(SKILL_IPC.OPEN_RESOURCE, name, resource),
     /** 全局启用开关（用户与内置技能均可开关；内置默认不启用）。 */
     setGlobal: (name: string, global: boolean): Promise<void> =>
       ipcRenderer.invoke(SKILL_IPC.SET_GLOBAL, name, global),
@@ -625,13 +640,16 @@ const api = {
       ipcRenderer.invoke(MCP_IPC.TEST, config),
   },
   ui: {
-    /** 首帧之前解析好的偏好（主题 + 缩放 + 列宽 + 输入框草稿），只读。 */
+    /** 首帧之前解析好的偏好（主题 + 缩放 + 列宽 + 草稿 + 视图记忆），只读。 */
     bootstrap: (): UiBootstrap | undefined => bootstrap,
     get: (): Promise<UiPrefs> => ipcRenderer.invoke(UI_IPC.GET),
     set: (prefs: UiPrefs): Promise<UiPrefs> => ipcRenderer.invoke(UI_IPC.SET, prefs),
     /** 单个输入框草稿落盘；空文本删除这个桶。 */
     setDraft: (draftKey: string, text: string): Promise<void> =>
       ipcRenderer.invoke(UI_IPC.SET_DRAFT, draftKey, text),
+    /** 某个会话的阅读位置落盘；`null` 删除这条记录。 */
+    setScroll: (sessionId: string, top: number | null): Promise<void> =>
+      ipcRenderer.invoke(UI_IPC.SET_SCROLL, sessionId, top),
     /** 主进程改了偏好（菜单栏 ⌘+ / ⌘-）后推送；返回取消订阅。 */
     onChanged: (listener: (prefs: UiPrefs) => void): (() => void) => {
       const handler = (_event: IpcRendererEvent, prefs: UiPrefs): void => listener(prefs)

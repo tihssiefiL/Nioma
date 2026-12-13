@@ -102,6 +102,29 @@ export function SkillDetailDrawer({ name, onClose }: SkillDetailDrawerProps): Re
     }
   }
 
+  /**
+   * 二进制资源交给系统默认程序：技能里的 xlsx 模板、压缩包这类东西，
+   * 在应用里看不了，但用户往往就是想把它打开。
+   */
+  async function openResourceExternally(path: string): Promise<void> {
+    if (!detail || resourceBusy) return
+    setResourceBusy(true)
+    try {
+      const result = await window.nioma.skills.openResource(detail.name, path)
+      if (!result.ok) {
+        // 系统里没有能打开它的程序：说清楚，别让它看起来像是我们的 bug。
+        notify.warn({
+          title: '没有可用的打开方式',
+          description: result.message || '系统里没有能打开该类型文件的程序。',
+        })
+      }
+    } catch (cause) {
+      notify.error({ title: '打开资源失败', description: formatIpcError(cause) })
+    } finally {
+      setResourceBusy(false)
+    }
+  }
+
   return (
     <Drawer
       open={detail !== null}
@@ -184,14 +207,26 @@ export function SkillDetailDrawer({ name, onClose }: SkillDetailDrawerProps): Re
                 <li key={resource.path}>
                   <code>{resource.path}</code>
                   <span className="muted">{formatBytes(resource.size)}</span>
-                  <button
-                    type="button"
-                    className="ghost"
-                    disabled={resourceBusy}
-                    onClick={() => void openResource(resource.path)}
-                  >
-                    查看
-                  </button>
+                  {/* 二进制资源不能当文本预览，但系统往往有程序能打开它（xlsx 模板等）。 */}
+                  {resource.binary ? (
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={resourceBusy}
+                      onClick={() => void openResourceExternally(resource.path)}
+                    >
+                      在应用程序中打开
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={resourceBusy}
+                      onClick={() => void openResource(resource.path)}
+                    >
+                      查看
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>

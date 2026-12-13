@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
+import { useAtomValue, useSetAtom } from 'jotai'
 import { CHANNEL_VENDORS, providerLabel, providerRequiresKey } from '@nioma/protocol'
 import type { ChannelPublic, ChannelTestResult } from '@nioma/protocol'
 import { createEmptyForm, type ChannelFormState } from '../lib/channel-presets'
 import { ChannelForm } from './ChannelForm'
 import { confirm } from '../ui'
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : '操作失败'
-}
+import { settingsFormDirtyAtom } from '../atoms/app-view-atoms'
+import { formatIpcError } from '../lib/ipc-error'
+import { confirmDiscardUnsaved } from '../lib/settings-feedback'
 
 /**
  * Model channel management. The list is one page; adding/editing opens its own
@@ -15,10 +15,14 @@ function errorMessage(error: unknown): string {
  */
 export function ChannelsPanel(): React.JSX.Element {
   const [channels, setChannels] = useState<ChannelPublic[]>([])
+  // 首次读取完成前不画空态：避免「还没有配置渠道」闪一下再跳成列表。
+  const [loading, setLoading] = useState(true)
   const [form, setForm] = useState<ChannelFormState | null>(null)
   const [error, setError] = useState('')
   const [testingId, setTestingId] = useState<string | null>(null)
   const [testResults, setTestResults] = useState<Record<string, ChannelTestResult>>({})
+  const formDirty = useAtomValue(settingsFormDirtyAtom)
+  const setFormDirty = useSetAtom(settingsFormDirtyAtom)
 
   useEffect(() => {
     void refresh()
@@ -27,9 +31,22 @@ export function ChannelsPanel(): React.JSX.Element {
   async function refresh(): Promise<void> {
     try {
       setChannels(await window.nioma.channels.list())
+      setError('')
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
+    } finally {
+      setLoading(false)
     }
+  }
+
+  /** 子页返回/取消：脏表单先确认，不能静默丢草稿。 */
+  async function closeForm(): Promise<void> {
+    if (formDirty) {
+      const ok = await confirmDiscardUnsaved()
+      if (!ok) return
+      setFormDirty(false)
+    }
+    setForm(null)
   }
 
   function openCreate(): void {
@@ -62,7 +79,7 @@ export function ChannelsPanel(): React.JSX.Element {
       await window.nioma.channels.remove(id)
       await refresh()
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -74,7 +91,7 @@ export function ChannelsPanel(): React.JSX.Element {
     } catch (cause) {
       setTestResults((previous) => ({
         ...previous,
-        [id]: { ok: false, message: errorMessage(cause) },
+        [id]: { ok: false, message: formatIpcError(cause) },
       }))
     } finally {
       setTestingId(null)
@@ -89,7 +106,7 @@ export function ChannelsPanel(): React.JSX.Element {
             <button
               type="button"
               className="ghost settings-back-link"
-              onClick={() => setForm(null)}
+              onClick={() => void closeForm()}
             >
               ← 模型渠道
             </button>
@@ -109,7 +126,8 @@ export function ChannelsPanel(): React.JSX.Element {
             setForm(null)
             void refresh()
           }}
-          onCancel={() => setForm(null)}
+          onCancel={() => void closeForm()}
+          onDirtyChange={setFormDirty}
         />
       </section>
     )
@@ -131,7 +149,9 @@ export function ChannelsPanel(): React.JSX.Element {
 
       {error ? <div className="alert error">{error}</div> : null}
 
-      {channels.length === 0 ? (
+      {loading ? (
+        <p className="muted">正在读取渠道…</p>
+      ) : channels.length === 0 ? (
         <div className="empty">
           <p>还没有配置渠道。</p>
           <p className="muted">

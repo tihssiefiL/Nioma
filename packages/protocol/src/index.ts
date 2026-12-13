@@ -4,17 +4,28 @@ export {
   clampUiScale,
   DEFAULT_UI_SCALE,
   isComposerDraftKey,
+  isGitChangeView,
   isLayoutWidth,
+  isScrollTop,
+  isSelectionRestore,
+  isSidePanelTab,
   isThemeMode,
   isUiScale,
   isWindowBounds,
+  isWindowSize,
+  isWindowState,
   isQuitHoldMs,
   isQuitMode,
   MAX_DRAFT_BUCKETS,
   MAX_DRAFT_CHARS,
   MAX_LAYOUT_WIDTH,
+  MAX_PREVIEW_TABS,
+  MAX_PREVIEW_PATH_CHARS,
+  MAX_SCROLL_BUCKETS,
+  MAX_SCROLL_TOP,
   MAX_UI_SCALE,
   MAX_QUIT_HOLD_MS,
+  MAX_WINDOW_COORD,
   MAX_WINDOW_SIZE,
   MIN_LAYOUT_WIDTH,
   MIN_UI_SCALE,
@@ -25,6 +36,9 @@ export {
   QUIT_CONFIRM_MS,
   QUIT_MODES,
   sanitizeComposerDrafts,
+  sanitizePreviewTabs,
+  sanitizeScrollPositions,
+  SIDE_PANEL_TABS,
   THEME_MODES,
   UI_IPC,
   UI_SCALE_STEP,
@@ -39,7 +53,7 @@ export {
   parseMediaUrl,
 } from './media'
 export type { FileMedia, MediaKind, MediaReference } from './media'
-export type { QuitMode, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds } from './ui'
+export type { GitChangeView, PreviewTabRecord, QuitMode, SelectionRestore, SidePanelTab, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds, WindowState } from './ui'
 export {
   DEFAULT_SHORTCUTS,
   findShortcutConflict,
@@ -86,6 +100,7 @@ export {
   DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT,
 } from './agent'
 export { PROJECT_IPC } from './project'
+export { collectChildSessionIds } from './project'
 export {
   assertGitPreferences,
   DEFAULT_GIT_PREFERENCES,
@@ -143,6 +158,7 @@ export type {
   RevertResult,
   SessionForkInput,
   SessionLogHeader,
+  SessionRemoveResult,
   SessionRewindInput,
   SessionRewindResult,
   SessionTaskItem,
@@ -184,6 +200,7 @@ export type {
   AgentContext,
   AgentGrant,
   AgentGrantSource,
+  AgentSendResult,
   AgentToolPolicy,
   ChangedFile,
   ChildRunPolicy,
@@ -209,6 +226,9 @@ export {
 } from './analysis'
 export type {
   AnalysisApproval,
+  ExpertBrief,
+  RetiredExpert,
+  RetiredExpertReason,
   AnalysisAskInput,
   AnalysisChangedPush,
   AnalysisCreateInput,
@@ -227,13 +247,16 @@ export type {
 } from './analysis'
 export {
   BUILTIN_EXPERT_PREFIX,
+  EXPERT_CATEGORIES,
+  EXPERT_CATEGORY_LABELS,
   EXPERT_DESCRIPTION_LIMIT,
   EXPERT_IPC,
   EXPERT_NAME_LIMIT,
   EXPERT_READONLY_TOOLS,
+  isExpertCategory,
   MAX_EXPERTS_PER_ANALYSIS,
 } from './expert'
-export type { ExpertInput, ExpertProfile, ExpertWriteScope } from './expert'
+export type { ExpertCategory, ExpertInput, ExpertProfile, ExpertWriteScope } from './expert'
 export { GENERATED_MENTION_PREFIX, mentionToken, parseMention } from './mention'
 export type { MentionSource, ParsedMention } from './mention'
 export { MAX_REFERENCES, REFERENCE_IPC } from './reference'
@@ -283,6 +306,8 @@ export type {
   SkillMeta,
   SkillMetaInput,
   SkillOrigin,
+  SkillOpenResourceResult,
+  SkillResourceEntry,
   SkillSource,
   SkillUsageInfo,
 } from './skill'

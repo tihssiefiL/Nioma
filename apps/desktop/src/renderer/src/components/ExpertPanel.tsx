@@ -1,20 +1,24 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
+  EXPERT_CATEGORY_LABELS,
   EXPERT_DESCRIPTION_LIMIT,
   EXPERT_NAME_LIMIT,
   EXPERT_READONLY_TOOLS,
+  type ExpertCategory,
   type ExpertInput,
   type ExpertProfile,
   type ExpertWriteScope,
 } from '@nioma/protocol'
-import { Checkbox, CheckboxGroup, Input, Modal, StringList, Textarea, confirm, notify } from '../ui'
+import { Checkbox, CheckboxGroup, Input, Modal, Select, StringList, Textarea, confirm, notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
+import { EXPERT_CATEGORY_OPTIONS, categoryRank, groupExpertsByCategory } from '../lib/expert-groups'
 
 /** 表单草稿：与 ExpertInput 同形，但允许在编辑过程中是空串。 */
 interface Draft {
   id?: string
   name: string
   description: string
+  category: ExpertCategory
   systemPrompt: string
   capabilities: string[]
   limitations: string[]
@@ -45,6 +49,7 @@ function toDraft(expert?: ExpertProfile): Draft {
     return {
       name: '',
       description: '',
+      category: 'general',
       systemPrompt: '',
       capabilities: [],
       limitations: [],
@@ -58,6 +63,7 @@ function toDraft(expert?: ExpertProfile): Draft {
     id: expert.id,
     name: expert.name,
     description: expert.description,
+    category: expert.category,
     systemPrompt: expert.systemPrompt,
     capabilities: [...expert.capabilities],
     limitations: [...expert.limitations],
@@ -73,6 +79,7 @@ function toInput(draft: Draft): ExpertInput {
     ...(draft.id ? { id: draft.id } : {}),
     name: draft.name.trim(),
     description: draft.description.trim(),
+    category: draft.category,
     systemPrompt: draft.systemPrompt.trim(),
     capabilities: draft.capabilities.map((item) => item.trim()).filter(Boolean),
     limitations: draft.limitations.map((item) => item.trim()).filter(Boolean),
@@ -144,15 +151,26 @@ export function ExpertPanel(): React.JSX.Element {
     }
   }
 
+  // 组内按分类排序：内置/自定义是「谁维护的」，分类是「它属于哪一类」，两个维度分开看。
   const groups = useMemo(() => {
-    const list = experts ?? []
+    const sorted = [...(experts ?? [])].sort(
+      (a, b) => categoryRank(a.category) - categoryRank(b.category),
+    )
     return {
-      builtin: list.filter((expert) => expert.builtin),
-      custom: list.filter((expert) => !expert.builtin),
+      builtin: sorted.filter((expert) => expert.builtin),
+      custom: sorted.filter((expert) => !expert.builtin),
     }
   }, [experts])
 
-  const enabledCount = (experts ?? []).filter((expert) => expert.enabled).length
+  /** 顶部只说一个总数看不出「哪一类缺人」，按分类给启用/总数更容易判断该启用谁。 */
+  const categorySummary = useMemo(() => {
+    const list = experts ?? []
+    const enabled = list.filter((expert) => expert.enabled).length
+    const parts = groupExpertsByCategory(list).map(
+      (group) => `${group.label} ${group.experts.filter((expert) => expert.enabled).length}/${group.experts.length}`,
+    )
+    return `当前启用 ${enabled}/${list.length}${parts.length > 0 ? ` · ${parts.join(' · ')}` : ''}`
+  }, [experts])
 
   return (
     <section className="settings-block">
@@ -161,7 +179,7 @@ export function ExpertPanel(): React.JSX.Element {
           <h2>专家</h2>
           <p className="muted">
             需求分析里参与评估的角色。分析阶段一律只读：可以读代码与搜索，不会修改项目文件。
-            {experts ? ` 当前启用 ${enabledCount}/${experts.length} 位。` : ''}
+            {experts ? ` ${categorySummary}。` : ''}
           </p>
         </div>
         <button type="button" className="primary" onClick={() => setDraft(toDraft())}>
@@ -250,6 +268,24 @@ export function ExpertPanel(): React.JSX.Element {
                 placeholder="一句话说清它负责什么、不负责什么"
                 disabled={saving}
               />
+            </label>
+
+            <label className="analysis-field">
+              <span className="analysis-field-label">分类</span>
+              <Select
+                options={EXPERT_CATEGORY_OPTIONS}
+                value={draft.category}
+                onChange={(value) => {
+                  if (value) setDraft({ ...draft, category: value as ExpertCategory })
+                }}
+                disabled={saving || draft.builtin}
+                aria-label="分类"
+              />
+              <span className="analysis-field-hint muted">
+                {draft.builtin
+                  ? '内置模板的分类随模板定义，不单独修改。'
+                  : '只影响选择列表与设置页的分组，不参与推荐打分。'}
+              </span>
             </label>
 
             <label className="analysis-field">
@@ -350,6 +386,9 @@ function ExpertGroup({
             <div className="expert-admin-main">
               <div className="expert-admin-title">
                 <strong>{expert.name}</strong>
+                <span className="badge expert-admin-category">
+                  {EXPERT_CATEGORY_LABELS[expert.category] ?? '通用'}
+                </span>
                 {expert.builtin ? <span className="badge">内置</span> : null}
                 {expert.enabled ? null : <span className="badge">已停用</span>}
               </div>

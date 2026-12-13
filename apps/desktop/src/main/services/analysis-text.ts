@@ -2,7 +2,7 @@ import type {
   AnalysisProposal,
   AnalysisState,
   DelegationTask,
-  ExpertProfile,
+  ExpertBrief,
   ImplementationPlan,
   ImplementationTask,
   PlanVersion,
@@ -164,7 +164,7 @@ function salvageTruncatedJson(body: string): unknown {
 }
 
 /** 解析一份专家提案。解析失败时抛错，调用方保留 raw 并标为 failed。 */
-export function parseProposal(raw: string, expert: ExpertProfile, round = 0): AnalysisProposal {
+export function parseProposal(raw: string, expert: ExpertBrief, round = 0): AnalysisProposal {
   const parsed = extractJsonObject(raw)
   if (!parsed || typeof parsed !== 'object') throw new Error('提案不是对象')
   const record = parsed as Record<string, unknown>
@@ -434,7 +434,7 @@ export function renderPlanMarkdown(state: AnalysisState): string {
 /** 派发给一位专家的任务文本。 */
 export function buildProposalTask(
   requirement: string,
-  expert: ExpertProfile,
+  expert: ExpertBrief,
   previous?: AnalysisProposal,
 ): DelegationTask {
   const lines = [

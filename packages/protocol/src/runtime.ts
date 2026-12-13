@@ -192,6 +192,27 @@ export type RuntimeEvent =
       modelId?: string
     }
   | {
+      /**
+       * 顾问开始给出建议。
+       *
+       * 建议要在主 run 起跑前进系统提示词，所以咨询发生在 run 之前：这一刻还没有
+       * runId，也没有任何流式输出。事件是不带 runId 的，渲染层按会话挂一条「正在
+       * 咨询」的状态，否则这一段等待在界面上就是彻底的空白。
+       */
+      kind: 'event'
+      type: 'expert.consulting'
+      sessionId: string
+      expertName: string
+    }
+  | {
+      kind: 'event'
+      type: 'expert.advice'
+      runId: string
+      sessionId: string
+      expertName: string
+      advice: string
+    }
+  | {
       kind: 'event'
       type: 'interaction.requested'
       runId: string

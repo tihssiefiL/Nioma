@@ -83,6 +83,18 @@ export interface UpdateCheckDeps {
   arch?: string
 }
 
+/**
+ * 自动化脚本要不要跳过联网检查。
+ *
+ * smoke / e2e 要的是确定性，而「GitHub 上有没有新版」会随仓库发版变化：一旦
+ * 真有新版，打开应用就会跳到「设置 → 关于」，从对话页出发的断言全部失配。
+ * 这些脚本用隔离的 NIOMA_HOME 启动，同样可以在这里关掉联网：设了
+ * `NIOMA_DISABLE_UPDATE_CHECK=1` 就按「已是最新」回报，不联网也不跳转。
+ */
+export function updateCheckDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NIOMA_DISABLE_UPDATE_CHECK === '1'
+}
+
 interface ReleaseBody {
   tag_name?: unknown
   html_url?: unknown

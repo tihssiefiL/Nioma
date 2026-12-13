@@ -24,6 +24,7 @@ import {
 import { splitPatchByFile } from '../lib/git-patch'
 import { formatIpcError } from '../lib/ipc-error'
 import { formatRelativeTime } from '../lib/relative-time'
+import { usePrefsSync } from '../lib/use-prefs-sync'
 import { Checkbox, Input, Menu, Modal, Textarea, confirm, notify } from '../ui'
 import type { MenuItem } from '../ui'
 
@@ -183,6 +184,10 @@ export function GitTab(): React.JSX.Element {
   const [branchOpen, setBranchOpen] = useState(false)
   const [newBranch, setNewBranch] = useState('')
   const [view, setView] = useAtom(gitChangeViewAtom)
+  // 改动列表的显示方式也存盘：重启后不用再点一次。
+  usePrefsSync(view, (value) => {
+    void window.nioma.ui.set({ gitChangeView: value }).catch(() => undefined)
+  })
   /** 折叠状态按「分组:目录路径」记，切分组不会互相影响。 */
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set())
   const detailSections = useMemo(() => (detail ? splitPatchByFile(detail.patch) : []), [detail])

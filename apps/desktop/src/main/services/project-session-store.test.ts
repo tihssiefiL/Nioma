@@ -119,6 +119,32 @@ describe('ProjectSessionStore', () => {
     expect(store.createSession({ projectId: '', title: 'x', channelId: '', modelId: '' }).id).toBeTruthy()
   })
 
+  // 新项目还没有会话时，输入框里就能选顾问：选择必须随创建请求落盘，
+  // 否则那一下点击没有归处，用户发出去才会发现专家没生效。
+  it('keeps the expert picked before the first message', () => {
+    const store = createStore()
+    const agent = store.createSession({
+      projectId: '',
+      title: '新会话',
+      channelId: 'ch-1',
+      modelId: 'm',
+      expertId: 'expert-linux',
+    })
+    expect(agent.expertId).toBe('expert-linux')
+    expect(store.getSession(agent.id)?.expertId).toBe('expert-linux')
+
+    // Chat 会话没有工具，顾问无从工作：传了也不存。
+    const chat = store.createSession({
+      projectId: '',
+      title: '闲聊',
+      channelId: '',
+      modelId: '',
+      mode: 'chat',
+      expertId: 'expert-linux',
+    })
+    expect(chat.expertId).toBeUndefined()
+  })
+
   it('stores session mode and migrates mode-less legacy records to agent', () => {
     const store = createStore()
     const chat = store.createSession({
@@ -212,6 +238,47 @@ describe('ProjectSessionStore', () => {
       vi.setSystemTime(1_700_000_000_000 + 6_000)
       const retitled = store.updateSession(session.id, { title: '改名' })
       expect(retitled).toMatchObject({ title: '改名', updatedAt: 1_700_000_006_000 })
+
+      rmSync(root, { recursive: true, force: true })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('bumps the owning project when a session changes', () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_700_000_000_000)
+      const store = createStore()
+      const root = mkdtempSync(join(tmpdir(), 'nioma-proj-'))
+      const project = store.createProject({ name: 'Demo', root })
+      const session = store.createSession({
+        projectId: project.id,
+        title: '任务一',
+        channelId: '',
+        modelId: '',
+      })
+
+      // 项目侧的时间要跟着会话活动走：默认选中哪个项目靠它（见 pickActiveProject）。
+      vi.setSystemTime(1_700_000_000_000 + 30_000)
+      store.updateSession(session.id, { title: '改名' })
+      expect(store.getProject(project.id)?.updatedAt).toBe(1_700_000_030_000)
+
+      // chat 会话不绑项目，谁的时间都不该被动到。
+      const chat = store.createSession({
+        projectId: '',
+        title: '闲聊',
+        channelId: '',
+        modelId: '',
+        mode: 'chat',
+      })
+      vi.setSystemTime(1_700_000_060_000)
+      store.updateSession(chat.id, { title: '闲聊二' })
+      expect(store.getProject(project.id)?.updatedAt).toBe(1_700_000_030_000)
+
+      // 重开后能读到同一个时间（否则重启后默认项目会跳回最早那个）。
+      const reopened = new ProjectSessionStore(join(tempDir as string, 'projects.json'))
+      expect(reopened.getProject(project.id)?.updatedAt).toBe(1_700_000_030_000)
 
       rmSync(root, { recursive: true, force: true })
     } finally {

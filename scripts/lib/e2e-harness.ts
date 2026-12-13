@@ -125,6 +125,8 @@ export function prepareHarness(options: HarnessOptions): Harness {
     if (value !== undefined) env[key] = value
   }
   env.NIOMA_HOME = home
+  // 启动自动查新发现新版会把界面带到「设置 → 关于」，脚本都从对话页出发，这里关掉。
+  env.NIOMA_DISABLE_UPDATE_CHECK = '1'
 
   return {
     home,

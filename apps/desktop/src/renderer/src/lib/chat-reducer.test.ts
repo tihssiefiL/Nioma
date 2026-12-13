@@ -4,11 +4,14 @@ import type { AttachmentInfo, ChangedFile, RuntimeEvent, ToolStep, TurnRecord } 
 import { sessionChatsAtom } from '../atoms/chat-atoms'
 import { LARGE_PASTE_CHARACTERS, shouldCreateTextAttachment } from './attachments'
 import {
+  adoptPendingTurn,
   appendUserTurn,
   applyEvent,
   applyHistory,
+  cancelPendingTurn,
   replaceWithHistory,
   createSessionChat,
+  markConsulting,
   markLoaded,
   removeTurn,
   setCompacting,
@@ -1121,5 +1124,151 @@ describe('per-turn model labelling', () => {
     const state = applyHistory(createSessionChat(), [turn('t1')])
 
     expect(state.messages[1]?.modelId).toBeUndefined()
+  })
+})
+
+describe('expert advice on a turn', () => {
+  // `#专家` 的建议在发送后才产出：事件到达时应补到本轮 user 消息上。
+  it('attaches advisor advice to the user message of the same turn', () => {
+    let state = createSessionChat()
+    state = appendUserTurn(state, '#前端与交互专家 加个筛选', 'run-1')
+    state = applyEvent(state, {
+      kind: 'event',
+      type: 'expert.advice',
+      runId: 'run-1',
+      sessionId: 'sess-a',
+      expertName: '前端与交互专家',
+      advice: '先确认列表有没有虚拟滚动',
+    })
+
+    const user = state.messages.find((message) => message.role === 'user')
+    expect(user?.advisor).toEqual({
+      expertName: '前端与交互专家',
+      advice: '先确认列表有没有虚拟滚动',
+    })
+  })
+})
+
+describe('顾问咨询阶段', () => {
+  const consulting = (expertName = 'Linux 系统与发行版专家'): RuntimeEvent => ({
+    kind: 'event',
+    type: 'expert.consulting',
+    sessionId: 'sess-a',
+    expertName,
+  })
+
+  // 咨询发生在主 run 之前：没有 runId、没有流式输出，只有这一段等待。
+  it('marks the session as consulting before any run exists', () => {
+    const state = applyEvent(createSessionChat(), consulting())
+    expect(state.consulting).toEqual({ expertName: 'Linux 系统与发行版专家' })
+  })
+
+  it('clears the consulting mark once the run starts', () => {
+    let state = applyEvent(createSessionChat(), consulting())
+    state = applyEvent(state, started('run-1'))
+    expect(state.consulting).toBeNull()
+  })
+
+  it('clears the consulting mark when advice lands', () => {
+    let state = applyEvent(createSessionChat(), consulting())
+    state = appendUserTurn(state, '你可以干什么', 'pending-1')
+    state = applyEvent(state, {
+      kind: 'event',
+      type: 'expert.advice',
+      runId: 'run-1',
+      sessionId: 'sess-a',
+      expertName: 'Linux 系统与发行版专家',
+      advice: '主会话应该给完整版',
+    })
+    expect(state.consulting).toBeNull()
+  })
+
+  // 事件走 150ms 轮询，发送结果走 IPC 回复：建议先到时没有 runId 可对，也不能丢。
+  it('keeps advice that arrives before the optimistic echo', () => {
+    let state = applyEvent(createSessionChat(), {
+      kind: 'event',
+      type: 'expert.advice',
+      runId: 'run-1',
+      sessionId: 'sess-a',
+      expertName: 'Linux 系统与发行版专家',
+      advice: '先确认发行版',
+    })
+    expect(state.pendingAdvisor?.advice).toBe('先确认发行版')
+
+    state = adoptPendingTurn(
+      appendUserTurn(state, '装个 nginx', 'pending-1'),
+      'pending-1',
+      'run-1',
+    )
+    const user = state.messages.find((message) => message.role === 'user')
+    expect(user?.turnId).toBe('run-1')
+    expect(user?.advisor?.expertName).toBe('Linux 系统与发行版专家')
+    expect(state.pendingAdvisor).toBeUndefined()
+  })
+
+  it('falls back to the latest user message when the echo still has a pending id', () => {
+    let state = appendUserTurn(createSessionChat(), '装个 nginx', 'pending-1')
+    state = applyEvent(state, {
+      kind: 'event',
+      type: 'expert.advice',
+      runId: 'run-1',
+      sessionId: 'sess-a',
+      expertName: 'Linux 系统与发行版专家',
+      advice: '先确认发行版',
+    })
+    const user = state.messages.find((message) => message.role === 'user')
+    expect(user?.advisor?.advice).toBe('先确认发行版')
+  })
+})
+
+describe('adoptPendingTurn', () => {
+  it('re-keys the optimistic echo and placeholder to the real run id', () => {
+    const state = adoptPendingTurn(
+      appendUserTurn(createSessionChat(), '你好', 'pending-7'),
+      'pending-7',
+      'run-9',
+      'deepseek-v4.1-flash',
+    )
+
+    expect(state.messages.map((message) => `${message.role}:${message.turnId}`)).toEqual([
+      'user:run-9',
+      'assistant:run-9',
+    ])
+    expect(state.messages.map((message) => message.id)).toEqual(['u-run-9', 'a-run-9'])
+    expect(state.runModelId).toBe('deepseek-v4.1-flash')
+  })
+
+  // 极少数情况：delta 比发送结果先到，它已按真实 runId 建了流式回答，
+  // 这时占位必须让位，否则同一轮会出现两条回答。
+  it('keeps the streamed reply when a delta arrived before the send resolved', () => {
+    let state = appendUserTurn(createSessionChat(), '你好', 'pending-3')
+    state = applyEvent(state, delta('run-4', '已经开'))
+    state = adoptPendingTurn(state, 'pending-3', 'run-4')
+
+    expect(state.messages.map((message) => `${message.role}:${message.turnId}`)).toEqual([
+      'user:run-4',
+      'assistant:run-4',
+    ])
+    expect(state.messages[1]?.text).toBe('已经开')
+  })
+
+  it('does nothing when the pending id already is the run id', () => {
+    const state = appendUserTurn(createSessionChat(), '你好', 'run-1')
+    expect(adoptPendingTurn(state, 'run-1', 'run-1')).toBe(state)
+  })
+})
+
+describe('cancelPendingTurn', () => {
+  // 用户在咨询阶段按停止：这一轮没有起跑，不是失败，也不该留下「咨询中」。
+  it('drops the pending turn and returns to idle without an error', () => {
+    const state = cancelPendingTurn(
+      markConsulting(appendUserTurn(createSessionChat(), '你好', 'pending-2'), '专家'),
+      'pending-2',
+    )
+
+    expect(state.messages).toHaveLength(0)
+    expect(state.status).toBe('idle')
+    expect(state.error).toBe('')
+    expect(state.consulting).toBeNull()
   })
 })

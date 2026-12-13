@@ -1010,7 +1010,7 @@ describe('AnalysisService execution', () => {
   it('runs without a role prompt when the owner matches no expert', async () => {
     const h = harness()
     const sessionId = await approvedSession(h, [
-      { title: '改代码', objective: '实现筛选', owner: '运维专家', writeScope: 'project' },
+      { title: '改代码', objective: '实现筛选', owner: '法务合规专家', writeScope: 'project' },
     ])
     h.service.startExecution(sessionId)
     await settleExecution(h, sessionId)
@@ -1350,5 +1350,97 @@ describe('AnalysisService execution', () => {
     const state = h.service.getState(created.sessionId)
     expect(state.stage).toBe('failed')
     expect(state.error).toContain('成环')
+  })
+
+  // 旧会话引用迁移前的内置 id：读的时候换成新 id，不让整场分析因为一条旧引用失效。
+  it('maps legacy builtin expert ids when reading an old session', async () => {
+    const h = harness()
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    const base = h.service.getState(created.sessionId)
+    ;(
+      h.service as unknown as { deps: { analysis: { save: (state: unknown) => void } } }
+    ).deps.analysis.save({
+      ...base,
+      expertIds: ['builtin-vue3', 'builtin-frontend'],
+      expertsSnapshot: undefined,
+      proposals: [],
+    })
+
+    const state = h.service.getState(created.sessionId)
+    expect(state.expertIds).toEqual(['builtin-frontend'])
+    // 缺快照的历史会话按新 id 回填一次，从此稳定。
+    expect(state.expertsSnapshot?.map((item) => item.id)).toEqual(['builtin-frontend'])
+  })
+
+  // 专家被删除后，旧会话不再用它，但要记下「少了谁」，并存盘不报错。
+  it('retires experts that no longer exist and still saves the roster', async () => {
+    const h = harness()
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    const base = h.service.getState(created.sessionId)
+    ;(
+      h.service as unknown as { deps: { analysis: { save: (state: unknown) => void } } }
+    ).deps.analysis.save({
+      ...base,
+      expertIds: [...base.expertIds, 'ghost-expert'],
+      proposals: [
+        ...base.proposals,
+        {
+          expertId: 'ghost-expert',
+          expertName: '幽灵专家',
+          understanding: '',
+          fitness: 'collaborative',
+          scope: [],
+          expectedOutput: '',
+          assumptions: [],
+          risks: [],
+          dependencies: [],
+          verification: [],
+          raw: '',
+          round: 0,
+          status: 'failed',
+        },
+      ],
+    })
+
+    const state = h.service.getState(created.sessionId)
+    expect(state.expertIds).not.toContain('ghost-expert')
+    expect(state.retiredExperts).toEqual([
+      { id: 'ghost-expert', name: '幽灵专家', reason: 'deleted' },
+    ])
+    // 失效 id 混进保存请求也不会再让整体失败。
+    expect(() =>
+      h.service.setExperts(created.sessionId, [...state.expertIds, 'ghost-expert']),
+    ).not.toThrow()
+  })
+
+  // 快照优先：专家配置被改后，旧计划仍按当时的角色提示词执行。
+  it('keeps using the snapshot role prompt after the expert config changes', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [
+      { title: '改代码', objective: 'A', owner: '前端专家' },
+    ])
+    const base = h.service.getState(sessionId)
+    ;(
+      h.service as unknown as { deps: { analysis: { save: (state: unknown) => void } } }
+    ).deps.analysis.save({
+      ...base,
+      expertsSnapshot: (base.expertsSnapshot ?? []).map((item) =>
+        item.id === 'builtin-frontend' ? { ...item, systemPrompt: 'SNAPSHOT-ROLE' } : item,
+      ),
+    })
+
+    h.service.startExecution(sessionId)
+    await settleExecution(h, sessionId)
+
+    const policies = h.dispatcher.calls.at(-1)?.policy as ChildRunPolicy[]
+    expect(policies[0]?.rolePrompt).toBe('SNAPSHOT-ROLE')
   })
 })

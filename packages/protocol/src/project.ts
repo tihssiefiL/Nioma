@@ -59,9 +59,18 @@ export interface SessionCreateInput {
   mcp?: McpSessionChoice
   /** 首轮前在输入框指定的技能；仅 agent 会话有意义，chat 忽略。 */
   skillPins?: string[]
+  /**
+   * 首轮前在输入框选中的顾问；仅 agent 会话有意义，chat 忽略。
+   *
+   * 新项目还没有会话时，输入框就已经能选顾问了；选择必须能带进创建请求，
+   * 否则那一下点击只能石沉大海，用户发送后才发现专家没生效。
+   */
+  expertId?: string
 }
 
 export interface SessionInfo {
+  /** 会话级顾问：`#专家` 之外的默认身份，每轮先由它给建议。 */
+  expertId?: string
   id: string
   projectId: string
   mode: SessionMode
@@ -119,6 +128,46 @@ export interface SessionInfo {
    * 侧栏排序、草稿、MCP 默认值等 12 处按 mode 分支的代码都不该被迫变三分支。
    */
   flow?: SessionFlow
+}
+
+/**
+ * 一个会话名下的全部子会话 id（逐层展开，不含它自己）。
+ *
+ * 只认 `origin === 'child'`：分叉（`fork`）同样记着 `parentSessionId`，但它是
+ * 一份独立对话，删掉来源不能把它一起带走。
+ *
+ * 主进程用它决定级联删除的范围，渲染层用它提前把「会一并删掉几个会话」写进
+ * 确认文案——两边必须是同一套判定，否则弹窗说删 3 个、实际删了 5 个。
+ *
+ * 返回顺序沿用传入列表的相对顺序（会话列表是最新在前），调用方不应把它当
+ * 稳定排序。
+ */
+export function collectChildSessionIds(
+  sessions: ReadonlyArray<Pick<SessionInfo, 'id' | 'parentSessionId' | 'origin'>>,
+  rootId: string,
+): string[] {
+  const childrenOf = new Map<string, string[]>()
+  for (const session of sessions) {
+    if (session.origin !== 'child' || !session.parentSessionId) continue
+    const bucket = childrenOf.get(session.parentSessionId)
+    if (bucket) bucket.push(session.id)
+    else childrenOf.set(session.parentSessionId, [session.id])
+  }
+
+  const collected: string[] = []
+  // `seen` 同时挡住脏数据里的环（两个会话互相当父），不让一次删除无限展开。
+  const seen = new Set<string>([rootId])
+  const queue = [rootId]
+  while (queue.length > 0) {
+    const current = queue.shift() as string
+    for (const childId of childrenOf.get(current) ?? []) {
+      if (seen.has(childId)) continue
+      seen.add(childId)
+      collected.push(childId)
+      queue.push(childId)
+    }
+  }
+  return collected
 }
 
 /**

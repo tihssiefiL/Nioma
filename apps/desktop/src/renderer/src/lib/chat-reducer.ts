@@ -105,6 +105,20 @@ export interface SessionChatState {
   /** Why the last compaction or context read failed. */
   contextError: string
   /**
+   * 本轮正在等顾问给建议（`#专家` 或会话绑定的顾问）。
+   *
+   * 咨询发生在主 run 开始之前：那一刻没有 runId、没有流式输出。不单独记一份，
+   * 这一段（可能十几秒）在会话里就只是一片空白。
+   */
+  consulting?: { expertName: string } | null
+  /**
+   * 建议比乐观回显先到时的暂存。
+   *
+   * 事件走 150ms 轮询、发送结果走 IPC 回复，两者没有顺序保证；建议先到又没有
+   * 可挂的消息时丢掉，就等于用户永远看不到这一轮参考了谁的意见。
+   */
+  pendingAdvisor?: { expertName: string; advice: string }
+  /**
    * true = this cache is the full picture (history merged or session is new).
    * false = history backfill still in flight; the pane shows a loading hint
    * instead of a misleading "send a message" empty state.
@@ -125,8 +139,22 @@ export function createSessionChat(): SessionChatState {
     compacting: false,
     contextNotice: '',
     contextError: '',
+    consulting: null,
     loaded: false,
   }
+}
+
+/**
+ * 标记本会话正在等顾问：界面把「执行中」换成「顾问咨询中」，气泡里的「思考中」
+ * 也跟着换成正在征求谁的意见。只影响展示，不参与事件路由。
+ */
+export function markConsulting(
+  state: SessionChatState,
+  expertName: string | null,
+): SessionChatState {
+  const consulting = expertName ? { expertName } : null
+  if (state.consulting?.expertName === (consulting?.expertName ?? null)) return state
+  return { ...state, consulting }
 }
 
 /** Optimistic user echo + streaming placeholder for the turn just started. */
@@ -179,9 +207,77 @@ export function removeTurn(state: SessionChatState, turnId: string): SessionChat
   }
 }
 
+/**
+ * 咨询阶段被用户停下：这一轮根本没起跑，撤掉乐观回显并把界面还给空闲态。
+ *
+ * 不用 `setSendError`：用户主动停止不是失败，弹红色错误只会误导。
+ */
+export function cancelPendingTurn(state: SessionChatState, turnId: string): SessionChatState {
+  return { ...removeTurn(state, turnId), status: 'idle', error: '', consulting: null }
+}
+
 export function setSendError(state: SessionChatState, turnId: string, message: string): SessionChatState {
   const withoutTurn = removeTurn(state, turnId)
-  return { ...withoutTurn, status: 'failed', error: message }
+  // 这一轮没起来，咨询标志也必须一起撤，否则「咨询中」会永远挂在那里。
+  return { ...withoutTurn, status: 'failed', error: message, consulting: null }
+}
+
+/**
+ * 发送结果回来：把乐观回显的临时轮次换成真实 runId。
+ *
+ * 发送要等顾问咨询完（可能十几秒），用户气泡不能等到那时候才出现，所以先用一个
+ * 临时 id 落地。事件按真实 runId 路由，这里把两者接上；同时补齐建议——它可能
+ * 在回显之前就到了（见 `pendingAdvisor`）。
+ */
+export function adoptPendingTurn(
+  state: SessionChatState,
+  pendingId: string,
+  runId: string,
+  modelId?: string,
+): SessionChatState {
+  if (!pendingId || pendingId === runId) return state
+  const rekeyed = state.messages.map((message) => {
+    if (message.turnId !== pendingId) return message
+    const advisor =
+      message.role === 'user' && !message.advisor && state.pendingAdvisor
+        ? { advisor: state.pendingAdvisor }
+        : {}
+    return {
+      ...message,
+      turnId: runId,
+      id: `${message.role === 'user' ? 'u' : 'a'}-${runId}`,
+      ...advisor,
+    }
+  })
+  // 极少见：`delta` 比发送结果先到，它已按真实 runId 建了一条流式回答。
+  // 同一轮只能留一条消息，保留有内容的那条（空占位让位）。
+  const index = new Map<string, number>()
+  const messages: typeof rekeyed = []
+  for (const message of rekeyed) {
+    const key = `${message.role}:${message.turnId ?? ''}`
+    const existing = index.get(key)
+    if (existing === undefined) {
+      index.set(key, messages.length)
+      messages.push(message)
+      continue
+    }
+    const previous = messages[existing]!
+    if (message.text.length > previous.text.length) {
+      messages[existing] = {
+        ...previous,
+        ...message,
+        id: previous.id,
+        startedAt: previous.startedAt ?? message.startedAt,
+      }
+    }
+  }
+  return {
+    ...state,
+    messages,
+    consulting: null,
+    pendingAdvisor: undefined,
+    ...(modelId ? { runModelId: modelId } : {}),
+  }
 }
 
 /** Turn timing from the runtime, falling back to the stamps it also sends. */
@@ -250,6 +346,35 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     return state
   }
 
+  if (event.type === 'expert.consulting') {
+    return { ...state, consulting: { expertName: event.expertName } }
+  }
+
+  if (event.type === 'expert.advice') {
+    // 建议在发送后才产出：补到本轮的 user 消息上，历史恢复时由 turn.advisor 提供。
+    // 按 runId 匹配；用户气泡还用临时 id 时（发送结果未回）退到"最后一条用户消息"，
+    // 同一会话里同时只有一个发送在飞，这个回落不会认错人。都找不到就先存着。
+    const advisor = { expertName: event.expertName, advice: event.advice }
+    const matched = state.messages.findIndex(
+      (message) => message.role === 'user' && message.turnId === event.runId,
+    )
+    let index = matched
+    if (index === -1) {
+      for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+        if (state.messages[i]?.role === 'user') {
+          index = i
+          break
+        }
+      }
+    }
+    if (index === -1) {
+      return { ...state, consulting: null, pendingAdvisor: advisor }
+    }
+    const messages = [...state.messages]
+    messages[index] = { ...messages[index]!, advisor }
+    return { ...state, messages, consulting: null }
+  }
+
   if (event.type === 'run.started') {
     // A new turn begins: fresh step list, open the steps panel, mark streaming.
     // 模型取自 runtime 实际传入的 channel：既覆盖乐观回显里的发送时选择，
@@ -257,6 +382,8 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     return {
       ...state,
       ...(event.modelId ? { runModelId: event.modelId } : {}),
+      // run 起来了，顾问咨询阶段结束：不管建议有没有到，等待的标识都不再成立。
+      consulting: null,
       toolSteps: [],
       liveChanges: [],
       status: 'streaming',
@@ -385,6 +512,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
       ...(event.modelId ? { runModelId: event.modelId } : {}),
       status: 'streaming',
       error: '',
+      consulting: null,
       toolSteps: event.steps,
       liveChanges: event.changes ?? [],
       startedAt: event.startedAt,
@@ -494,6 +622,8 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
     // one never emits run.finished), so a finished run always releases the
     // composer even if Pi dropped a compaction_end on the way out.
     compacting: false,
+    // 轮次已结束：咨询标识没有任何成立的理由了。
+    consulting: null,
     // 轮次结束带上 Pi 的 usage 快照；压缩过后该快照可能是 tokens:null，
     // 不能把已知数字抹掉（否则圆环凭空变成「—」）。
     ...(event.usage?.context && state.context
@@ -561,6 +691,7 @@ function turnsToMessages(turns: readonly TurnRecord[]): ChatMessage[] {
       turnId: turn.id,
       ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
       ...(turn.pickedElements?.length ? { pickedElements: turn.pickedElements } : {}),
+      ...(turn.advisor ? { advisor: turn.advisor } : {}),
     },
     {
       id: `a-${turn.id}`,

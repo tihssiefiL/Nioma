@@ -6,6 +6,7 @@ import { draftsAtom } from './ui-atoms'
 import { newDraftKey, persistDraft } from '../lib/composer-drafts'
 import { markLoaded } from '../lib/chat-reducer'
 import { pickActiveProject } from '../lib/project-groups'
+import { startupSelection } from '../lib/startup-restore'
 import { activeProjectIdAtom } from './project-atoms'
 
 export const sessionsAtom = atom<SessionInfo[]>([])
@@ -26,8 +27,10 @@ export const expandedSessionParentsAtom = atomWithStorage<string[]>(
 )
 export const activeSessionIdAtom = atom<string | null>(null)
 
-/** Sidebar top-left switch: Agent (project-bound, tools) vs Chat (pure talk). */
-export const modeAtom = atom<SessionMode>('agent')
+/** Sidebar top-left switch: Agent (project-bound, tools) vs Chat (pure talk).
+ *  初值来自 preload 首帧带下来的视图记忆：上次停在 Chat 就回到 Chat，
+ *  否则启动后第一眼会被强制拽回 Agent，模式也得自己再切一次。 */
+export const modeAtom = atom<SessionMode>(startupSelection()?.mode ?? 'agent')
 
 /** Inline hint shown under the session header (e.g. agent without a project). */
 export const sessionHintAtom = atom<string | null>(null)
@@ -54,6 +57,14 @@ export const draftMcpAtom = atom<Partial<Record<SessionMode, McpSessionChoice>>>
  *  与 draftMcp 不同：chat 模式没有技能，所以不需要按 mode 分桶。 */
 export const draftSkillPinsAtom = atom<string[]>([])
 
+/**
+ * 首轮前选中的顾问。
+ *
+ * 新项目还没有会话时，输入框里已经能选顾问（它只是把选择写回会话）；
+ * 没有地方存的话那一下点击就是空的。与技能同理：只为 Agent 会话存在，不按 mode 分桶。
+ */
+export const draftExpertAtom = atom<string | null>(null)
+
 /** Single creation path for the sidebar "+" and Cmd/Ctrl+N. Agent sessions
  *  must bind a project; chat sessions never do. Returns the new session so
  *  callers (e.g. first-send auto-create) can address it directly. */
@@ -74,6 +85,7 @@ export const createSessionAtom = atom(null, async (get, set): Promise<SessionInf
     const draft = get(draftChannelAtom)[mode]
     const draftMcp = get(draftMcpAtom)[mode]
     const draftPins = get(draftSkillPinsAtom)
+    const draftExpert = get(draftExpertAtom)
     const session = await window.nioma.session.create({
       mode,
       projectId: projectId || undefined,
@@ -81,9 +93,11 @@ export const createSessionAtom = atom(null, async (get, set): Promise<SessionInf
       modelId: draft?.modelId,
       ...(draftMcp ? { mcp: draftMcp } : {}),
       ...(mode === 'agent' && draftPins.length > 0 ? { skillPins: draftPins } : {}),
+      ...(mode === 'agent' && draftExpert ? { expertId: draftExpert } : {}),
     })
     // 草稿已随会话落盘，清空避免带进下一个新会话。
     if (draftPins.length > 0) set(draftSkillPinsAtom, [])
+    if (draftExpert) set(draftExpertAtom, null)
     set(sessionsAtom, await window.nioma.session.list())
     set(activeSessionIdAtom, session.id)
     // Brand-new session: nothing on disk to backfill, so the chat pane must

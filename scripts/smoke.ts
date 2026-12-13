@@ -12,6 +12,8 @@ for (const [key, value] of Object.entries(process.env)) {
   if (value !== undefined) env[key] = value
 }
 env.NIOMA_HOME = home
+// 启动时的自动查新会把界面跳到「设置 → 关于」：冒烟要的是确定性，关掉联网检查。
+env.NIOMA_DISABLE_UPDATE_CHECK = '1'
 
 // Seed one skill so discovery and the SkillInfo contract are exercised.
 const skillDir = join(home, 'skills', 'smoke-skill')
@@ -47,6 +49,8 @@ async function clickMenuItem(app: ElectronApplication, label: string): Promise<v
 }
 
 const app = await electron.launch({ args: [entry], env })
+/** 退出后重新启动的实例：验证窗口状态记忆（最大化/全屏）真的跟着重启回来。 */
+let relaunchedApp: ElectronApplication | null = null
 
 try {
   const page = await app.firstWindow()
@@ -425,6 +429,15 @@ try {
   await page.evaluate('window.getSelection()?.removeAllRanges()')
 
   // Settings is a dedicated page opened from the sidebar gear.
+  // 先把右侧栏停到「记忆」（Chat 模式也有这个标签）：设置页没有侧栏，这一步必须
+  // 先做，后面重载后再验证它跟着回来。
+  await page.getByRole('tab', { name: '记忆', exact: true }).click()
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim() === '记忆',
+    undefined,
+    { timeout: 10_000 },
+  )
   await page.getByRole('button', { name: '设置' }).click()
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor()
 
@@ -442,22 +455,76 @@ try {
   await page.getByRole('radio', { name: /深色/ }).click()
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark')
 
-  // 主题持久化回归：浅色要先落盘，并且“下次打开”不能回落到深色。重载渲染层
-  // 会重新走一遍 preload bootstrap + 渲染层挂载，正是用户重启时的那条路径：
-  // 主题状态一旦忽略落盘偏好，这里就会变回 dark，只有打开设置页才被纠正。
+  // 视图记忆回归：重载渲染层会重走 preload bootstrap + 渲染层挂载，等价于用户重启。
+  // 这里同时盯三件事：主题与右侧栏标签必须来自落盘（不是首帧默认），视图记忆
+  // （模式 + 会话）也必须在没有点任何东西之前就恢复到上次的位置。
   await page.getByRole('radio', { name: /浅色/ }).click()
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light')
-  const persistedTheme = (JSON.parse(readFileSync(join(home, 'ui.json'), 'utf8')) as { theme?: string })
-    .theme
-  if (persistedTheme !== 'light') throw new Error(`theme was not persisted: ${String(persistedTheme)}`)
+  // 右侧栏切到「记忆」（Chat 模式也有），验证它跟着重启回来。
+  // 写盘是异步 IPC：轮询 ui.json，而不是点完立刻读（会读到上一个值）。
+  async function waitForUiPrefs(
+    check: (prefs: {
+      theme?: string
+      sidePanelTab?: string
+      sidePanelCollapsed?: boolean
+      windowState?: string
+      selection?: { mode?: string; sessionId?: string | null }
+    }) => boolean,
+    what: string,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const prefs = JSON.parse(readFileSync(join(home, 'ui.json'), 'utf8')) as {
+        theme?: string
+        sidePanelTab?: string
+        sidePanelCollapsed?: boolean
+        windowState?: string
+        selection?: { mode?: string; sessionId?: string | null }
+      }
+      if (check(prefs)) return
+      await page.waitForTimeout(100)
+    }
+    throw new Error(`ui.json 没有记住${what}：${readFileSync(join(home, 'ui.json'), 'utf8')}`)
+  }
+  await waitForUiPrefs(
+    (prefs) => prefs.theme === 'light' && prefs.sidePanelTab === 'memory',
+    '主题与右侧栏标签',
+  )
+  const persistedPrefs = JSON.parse(readFileSync(join(home, 'ui.json'), 'utf8')) as {
+    selection?: { mode?: string; sessionId?: string | null }
+  }
+  const persistedView = persistedPrefs.selection
+  if (persistedView?.mode !== 'chat') {
+    throw new Error(`当前模式没有被记住：${JSON.stringify(persistedView)}`)
+  }
+  if (!persistedView.sessionId) throw new Error('当前会话没有被记住')
   await page.reload()
   await page.waitForLoadState('domcontentloaded')
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light', undefined, {
     timeout: 10_000,
   })
-  // 重载会把模式（只存内存）恢复成默认的 agent，而后续用例依赖 Chat 分区。
-  await page.getByRole('button', { name: 'Chat', exact: true }).click()
+  // 模式由视图记忆恢复：不点模式开关，Chat 也应当是按下态。
+  await page.waitForFunction(
+    () => document.querySelector('[aria-label="模式切换"] [aria-pressed="true"]')?.textContent === 'Chat',
+    undefined,
+    { timeout: 10_000 },
+  )
+  // 右侧栏标签也回来了：不点任何标签，选中的仍是「记忆」。
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim() === '记忆',
+    undefined,
+    { timeout: 10_000 },
+  )
+  // 并恢复同一条会话：列表里有一条高亮行，而不是空的新对话。
+  await page.locator('.project-item.active').first().waitFor({ timeout: 10_000 })
   await page.getByText('Chat 会话').waitFor({ timeout: 10_000 })
+  // 侧栏折叠状态也落盘：收起后 ui.json 立刻变成 true，展开又回到 false。
+  await page.getByRole('button', { name: '收起侧栏' }).click()
+  await waitForUiPrefs((prefs) => prefs.sidePanelCollapsed === true, '侧栏折叠状态')
+  await page.getByRole('button', { name: '展开侧栏' }).click()
+  await page.locator('.side-panel:not(.collapsed)').waitFor({ timeout: 10_000 })
+  // 回「文件」并回设置页：后面的渠道/记忆/技能步骤默认从文件Tab出发。
+  await page.getByRole('tab', { name: '文件', exact: true }).click()
   // 回设置页把主题恢复成深色，后面的渠道/记忆/技能步骤继续在这页跑。
   await page.getByRole('button', { name: '设置' }).click()
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor()
@@ -574,6 +641,47 @@ try {
     throw new Error(`chat session must refuse MCP, got: ${chatMcpError}`)
   }
   console.log('mcp: ok')
+
+  // --- 设置页：未保存表单守卫 + 开发预览分区隐藏 ---------------------------
+  // 构建产物是生产模式：「界面组件」开发预览不该出现在设置导航里。
+  if ((await page.getByRole('button', { name: '界面组件', exact: true }).count()) !== 0) {
+    throw new Error('正式包里不该出现「界面组件」开发预览分区')
+  }
+  // 脏表单切分区：先确认；「继续编辑」保留草稿，「放弃修改」才真的切走。
+  await page.getByRole('button', { name: '添加服务器' }).click()
+  await page.getByLabel('名称', { exact: true }).fill('guard-draft')
+  await page.getByRole('button', { name: '长期记忆', exact: true }).click()
+  await page.getByRole('heading', { name: '放弃未保存的修改？' }).waitFor({ timeout: 10_000 })
+  await page.getByRole('button', { name: '继续编辑' }).click()
+  await page
+    .getByRole('heading', { name: '放弃未保存的修改？' })
+    .waitFor({ state: 'detached', timeout: 10_000 })
+  if ((await page.getByLabel('名称', { exact: true }).inputValue()) !== 'guard-draft') {
+    throw new Error('取消离开后表单草稿应当保留')
+  }
+  await page.getByRole('button', { name: '长期记忆', exact: true }).click()
+  await page.getByRole('heading', { name: '放弃未保存的修改？' }).waitFor({ timeout: 10_000 })
+  await page.getByRole('button', { name: '放弃修改' }).click()
+  await page.getByRole('heading', { name: '长期记忆' }).waitFor({ timeout: 10_000 })
+  // 子页返回链接走同一套守卫。
+  await page.getByRole('button', { name: 'MCP 服务器', exact: true }).click()
+  await page.getByRole('heading', { name: 'MCP 服务器' }).waitFor({ timeout: 10_000 })
+  await page.getByRole('button', { name: '添加服务器' }).click()
+  await page.getByLabel('名称', { exact: true }).fill('guard-draft-2')
+  await page.getByRole('button', { name: '← MCP 服务器' }).click()
+  await page.getByRole('heading', { name: '放弃未保存的修改？' }).waitFor({ timeout: 10_000 })
+  await page.getByRole('button', { name: '继续编辑' }).click()
+  await page
+    .getByRole('heading', { name: '放弃未保存的修改？' })
+    .waitFor({ state: 'detached', timeout: 10_000 })
+  await page.getByRole('button', { name: '← MCP 服务器' }).click()
+  await page.getByRole('heading', { name: '放弃未保存的修改？' }).waitFor({ timeout: 10_000 })
+  await page.getByRole('button', { name: '放弃修改' }).click()
+  await page.getByRole('heading', { name: 'MCP 服务器' }).waitFor({ timeout: 10_000 })
+  // 确认框有 180ms 退出动画，期间遮罩仍会吞点击；等它真的卸载再往下走，
+  // 否则后续分区的首次点击会被挡路遮罩拦下。
+  await page.locator('.ui-modal-backdrop').waitFor({ state: 'detached', timeout: 5_000 })
+  console.log('settings form guard: ok')
 
   // 生成目录根：渲染层用它把改动的绝对路径归类成生成文件预览，
   // 必须指向该会话自己的 generated 目录（配置目录可被 NIOMA_HOME 覆盖）。
@@ -868,27 +976,45 @@ try {
 
   // --- ⌘W 归属：先关预览，窗口的关闭键退到 ⇧⌘W --------------------------
   // 拦截点必须在菜单里：默认菜单的 close 角色才是“⌘W 直接关掉整个窗口”的来源。
-  const accelerators = await app.evaluate(({ Menu }) => {
-    const found: Record<string, string | undefined> = {}
+  // 这条在 Windows 上后果更重（关窗 → window-all-closed → 整个进程退出），
+  // 所以不只比加速键，还要确认全表没有 close 角色。
+  const menuAudit = await app.evaluate(({ Menu }) => {
+    const accelerators: Record<string, string | undefined> = {}
+    const closeRoles: string[] = []
     const walk = (items: MenuItem[]): void => {
       for (const item of items) {
-        if (item.label === '关闭预览标签') found['close-preview'] = item.accelerator
-        if (item.label === '关闭窗口') found['close-window'] = item.accelerator
-        if (item.label === '退出 Nioma') found['quit'] = item.accelerator
+        if (item.label === '关闭预览标签') accelerators['close-preview'] = item.accelerator
+        if (item.label === '关闭窗口') accelerators['close-window'] = item.accelerator
+        if (item.label === '退出 Nioma') accelerators['quit'] = item.accelerator
+        if (item.role === 'close') closeRoles.push(item.label)
         if (item.submenu) walk(item.submenu.items)
       }
     }
     const menu = Menu.getApplicationMenu()
     if (menu) walk(menu.items)
-    return found
+    return { accelerators, closeRoles }
   })
+  const accelerators = menuAudit.accelerators
   if (accelerators['close-preview'] !== 'CmdOrCtrl+W') {
     throw new Error(`⌘W 没有挂到关闭预览：${JSON.stringify(accelerators)}`)
   }
   if (accelerators['close-window'] !== 'CmdOrCtrl+Shift+W') {
     throw new Error(`关窗口没有退到 ⇧⌘W：${JSON.stringify(accelerators)}`)
   }
+  if (menuAudit.closeRoles.length > 0) {
+    throw new Error(`菜单里还有 close 角色（会抢 Ctrl+W 关窗口）：${JSON.stringify(menuAudit.closeRoles)}`)
+  }
   console.log('close-preview shortcut: ok')
+
+  // --- 窗口状态记忆：最大化/全屏也要跟着重启还原 -------------------------
+  // 用户实机报过的问题：双击标题栏（macOS 的 Zoom，即 maximize）后关窗，
+  // 重开时窗口变回了普通大小。这里先最大化并确认落盘，然后借下面真实的 ⌘Q
+  // 退出 + 重新启动，验证主进程建窗时把它重新应用了回去。
+  await app.evaluate(({ BrowserWindow }) => {
+    BrowserWindow.getAllWindows()[0]?.maximize()
+  })
+  await waitForUiPrefs((prefs) => prefs.windowState === 'maximized', '最大化状态')
+  console.log('window state persisted: ok')
 
   // --- ⌘Q 二次确认：退出项不能挂 accelerator ----------------------------
   // macOS 会把菜单加速键交给 NSMenu 先行处理，registerAccelerator 在 darwin 上也
@@ -940,11 +1066,30 @@ try {
   if (!(await exitHandled)) throw new Error('第二次按 ⌘Q 没有退出应用')
   console.log('quit confirm exit: ok')
 
+  // --- 重新启动：窗口应该直接回到最大化 ---------------------------------
+  relaunchedApp = await electron.launch({ args: [entry], env })
+  await relaunchedApp.firstWindow()
+  let restoredMaximized = false
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    restoredMaximized = await relaunchedApp.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()[0]?.isMaximized() ?? false,
+    )
+    if (restoredMaximized) break
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  if (!restoredMaximized) throw new Error('重启后窗口没有回到最大化（ui.json 的 windowState 被忽略）')
+  console.log('window state restore: ok')
+
   console.log('smoke: ok')
 } finally {
   // 二次确认的用例会让应用真的退出，此时 close() 已经没有窗口可关。
   try {
     await app.close()
+  } catch {
+    /* 已退出 */
+  }
+  try {
+    await relaunchedApp?.close()
   } catch {
     /* 已退出 */
   }

@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { MAX_SCROLL_BUCKETS } from '@nioma/protocol'
 import { UiPrefsStore } from './ui-prefs-store'
 
 let tempDir: string | null = null
@@ -206,5 +207,203 @@ describe('UiPrefsStore', () => {
       }),
     )
     expect(new UiPrefsStore(path).get().composerDrafts).toEqual({ 'new:agent': 'ok' })
+  })
+
+  /**
+   * 视图记忆：重启后回到上次在看的项目/会话。
+   *
+   * 存储层只做形状校验：项目是否被删、会话是否还在，要等渲染层拿到列表才知道，
+   * 所以这里只拦住“把 ui.json 当任意键值库用”的脏数据。
+   */
+  it('round-trips the last view and keeps unrelated fields intact', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    const selection = { mode: 'agent', projectId: 'p1', sessionId: 's1' } as const
+    expect(store.set({ theme: 'light', selection })).toEqual({ theme: 'light', selection })
+    // 只改其他字段时记忆不能被重置。
+    expect(store.set({ scale: 120 })).toEqual({ theme: 'light', scale: 120, selection })
+    expect(new UiPrefsStore(path).get()).toEqual({ theme: 'light', scale: 120, selection })
+  })
+
+  it('stores the empty view (new conversation, chat mode) verbatim', () => {
+    const store = new UiPrefsStore(storePath())
+    const selection = { mode: 'chat', projectId: null, sessionId: null } as const
+    expect(store.set({ selection }).selection).toEqual(selection)
+  })
+
+  it('clears the view when the patch passes null', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    store.set({ selection: { mode: 'agent', projectId: 'p1', sessionId: 's1' } })
+    expect(store.set({ selection: null })).toEqual({ theme: 'dark' })
+    expect(new UiPrefsStore(path).get().selection).toBeUndefined()
+  })
+
+  it('rejects invalid view shapes on set, and ignores them on read', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    expect(() => store.set({ selection: { mode: 'agent' } as never })).toThrow('无效的视图记忆')
+    expect(() =>
+      store.set({ selection: { mode: 'both', projectId: null, sessionId: null } as never }),
+    ).toThrow('无效的视图记忆')
+    // 超长/带路径分隔符的 id 不是我们能生成的形状。
+    expect(() =>
+      store.set({ selection: { mode: 'agent', projectId: '../../etc', sessionId: null } }),
+    ).toThrow('无效的视图记忆')
+
+    writeFileSync(
+      path,
+      JSON.stringify({ theme: 'dark', selection: { mode: 'agent', projectId: 3 } }),
+    )
+    expect(new UiPrefsStore(path).get()).toEqual({ theme: 'dark' })
+  })
+
+  it('round-trips the side panel tab and ignores unknown ones', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    expect(store.set({ sidePanelTab: 'git' })).toEqual({ theme: 'dark', sidePanelTab: 'git' })
+    expect(new UiPrefsStore(path).get().sidePanelTab).toBe('git')
+    expect(() => store.set({ sidePanelTab: 'preview' as never })).toThrow('无效的侧栏标签')
+    writeFileSync(path, JSON.stringify({ theme: 'dark', sidePanelTab: 'preview' }))
+    expect(new UiPrefsStore(path).get().sidePanelTab).toBeUndefined()
+  })
+
+  it('round-trips the window state and rejects unknown ones', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    expect(store.set({ windowState: 'maximized' }).windowState).toBe('maximized')
+    expect(new UiPrefsStore(path).get().windowState).toBe('maximized')
+    // 只是折叠/还原状态切换时，尺寸不能被重置。
+    store.set({ windowBounds: { width: 1440, height: 900 } })
+    expect(store.set({ windowState: 'normal' }).windowBounds).toEqual({ width: 1440, height: 900 })
+    expect(() => store.set({ windowState: 'zoomed' as never })).toThrow('无效的窗口状态')
+    writeFileSync(path, JSON.stringify({ theme: 'dark', windowState: 'zoomed' }))
+    expect(new UiPrefsStore(path).get().windowState).toBeUndefined()
+  })
+
+  it('round-trips the collapsed state and the git change view', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    expect(store.set({ sidePanelCollapsed: true, gitChangeView: 'tree' })).toEqual({
+      theme: 'dark',
+      sidePanelCollapsed: true,
+      gitChangeView: 'tree',
+    })
+    expect(new UiPrefsStore(path).get()).toEqual({
+      theme: 'dark',
+      sidePanelCollapsed: true,
+      gitChangeView: 'tree',
+    })
+    expect(() => store.set({ gitChangeView: 'grid' as never })).toThrow('无效的改动视图')
+    writeFileSync(path, JSON.stringify({ theme: 'dark', sidePanelCollapsed: 'yes', gitChangeView: 'grid' }))
+    expect(new UiPrefsStore(path).get()).toEqual({ theme: 'dark' })
+  })
+
+  it('stores file preview tabs and rebuilds nothing it cannot trust', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    const tabs = [
+      { kind: 'project' as const, projectId: 'p1', path: 'src/index.ts' },
+      { kind: 'generated' as const, sessionId: 's1', path: 'shots/a.png' },
+    ]
+    expect(store.set({ previewTabs: tabs }).previewTabs).toEqual(tabs)
+    expect(new UiPrefsStore(path).get().previewTabs).toEqual(tabs)
+
+    // 附件/引用标签不在存盘形状里；重复项、绝对路径、越界路径一律丢掉。
+    expect(
+      store.set({
+        previewTabs: [
+          ...tabs,
+          { kind: 'project', projectId: 'p1', path: 'src/index.ts' },
+          { kind: 'attachment', sessionId: 's1', path: 'x.png' } as never,
+          { kind: 'project', projectId: 'p1', path: '/etc/passwd' },
+          { kind: 'project', projectId: 'p1', path: '../outside.txt' },
+          { kind: 'project', projectId: 'p1', path: 'a//b.ts' },
+          { kind: 'generated', path: 'orphan.png' },
+        ],
+      }).previewTabs,
+    ).toEqual(tabs)
+
+    expect(store.set({ previewTabs: null }).previewTabs).toBeUndefined()
+  })
+
+  it('stores one scroll position per session and drops junk rows', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    store.setScrollPosition('3f2b8c1e-9d47-4a52-8f0d-1c2b3a4d5e6f', 1200.4)
+    store.setScrollPosition('a1b2c3d4-0000-4000-8000-000000000001', 0)
+    expect(new UiPrefsStore(path).get().scrollPositions).toEqual({
+      '3f2b8c1e-9d47-4a52-8f0d-1c2b3a4d5e6f': 1200,
+      'a1b2c3d4-0000-4000-8000-000000000001': 0,
+    })
+
+    // 非法偏移直接忽略（滚动位置丢了只会从头读，不值得报错打断滚动）。
+    store.setScrollPosition('3f2b8c1e-9d47-4a52-8f0d-1c2b3a4d5e6f', Number.NaN)
+    expect(store.get().scrollPositions?.['3f2b8c1e-9d47-4a52-8f0d-1c2b3a4d5e6f']).toBe(1200)
+
+    // null = 用户就停在底部：这条记录直接删掉，下次打开自然回到底部。
+    store.setScrollPosition('3f2b8c1e-9d47-4a52-8f0d-1c2b3a4d5e6f', null)
+    expect(store.get().scrollPositions).toEqual({
+      'a1b2c3d4-0000-4000-8000-000000000001': 0,
+    })
+
+    // 键必须是会话 id 形状：脏键不能把 ui.json 当成任意键值库。
+    expect(() => store.setScrollPosition('../etc/passwd', 10)).toThrow('无效的会话 id')
+    expect(() => store.setScrollPosition('new:agent', 10)).toThrow('无效的会话 id')
+  })
+
+  it('keeps at most MAX_SCROLL_BUCKETS sessions, dropping the oldest writes', () => {
+    const store = new UiPrefsStore(storePath())
+    for (let index = 0; index < MAX_SCROLL_BUCKETS + 5; index += 1) {
+      store.setScrollPosition(`sess-${index}`, index)
+    }
+    const positions = store.get().scrollPositions ?? {}
+    expect(Object.keys(positions)).toHaveLength(MAX_SCROLL_BUCKETS)
+    // 最早写进去的那几个被挤掉了，最近写过的还在。
+    expect(positions['sess-0']).toBeUndefined()
+    expect(positions[`sess-${MAX_SCROLL_BUCKETS + 4}`]).toBe(MAX_SCROLL_BUCKETS + 4)
+  })
+
+  it('clears scroll positions with an explicit null', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    store.setScrollPosition('sess-1', 40)
+    expect(store.set({ scrollPositions: null }).scrollPositions).toBeUndefined()
+    expect(new UiPrefsStore(path).get().scrollPositions).toBeUndefined()
+  })
+
+  it('keeps the field when deleting a session that has no record', () => {
+    const store = new UiPrefsStore(storePath())
+    store.setScrollPosition('sess-1', 40)
+    store.setScrollPosition('sess-2', null)
+    expect(store.get().scrollPositions).toEqual({ 'sess-1': 40 })
+  })
+
+  it('round-trips the window position and rejects half a coordinate', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    expect(
+      store.set({ windowBounds: { width: 1440, height: 900, x: -1680, y: 40 } }).windowBounds,
+    ).toEqual({ width: 1440, height: 900, x: -1680, y: 40 })
+    expect(new UiPrefsStore(path).get().windowBounds).toEqual({
+      width: 1440,
+      height: 900,
+      x: -1680,
+      y: 40,
+    })
+
+    // 只给 x 不给 y：写入时视为非法（主进程只会两个一起存）。
+    expect(() => store.set({ windowBounds: { width: 1200, height: 800, x: 10 } })).toThrow(
+      '无效的窗口尺寸',
+    )
+    // 但读到半截坐标时保留尺寸、丢掉坐标：窗口位置丢了不值得连尺寸一起丢。
+    writeFileSync(path, JSON.stringify({ theme: 'dark', windowBounds: { width: 1200, height: 800, x: 10 } }))
+    expect(new UiPrefsStore(path).get().windowBounds).toEqual({ width: 1200, height: 800 })
+    expect(() =>
+      store.set({ windowBounds: { width: 1200, height: 800, x: Number.NaN, y: 0 } }),
+    ).toThrow('无效的窗口尺寸')
+    expect(() =>
+      store.set({ windowBounds: { width: 1200, height: 800, x: 400_000, y: 0 } }),
+    ).toThrow('无效的窗口尺寸')
   })
 })

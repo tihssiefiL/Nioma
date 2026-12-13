@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { getDefaultStore } from 'jotai'
 import type { ProjectInfo, SkillImportPreview, SkillInfo } from '@nioma/protocol'
 import { skillsSnapshotAtom } from '../atoms/skill-atoms'
-import { ConfirmHost } from '../ui'
+import { ConfirmHost, NotificationHost } from '../ui'
 import { SkillsPanel } from './SkillsPanel'
 
 const demo: SkillInfo = {
@@ -54,6 +54,7 @@ function installBridge(skillsOverrides: Record<string, unknown> = {}) {
     resources: [{ path: 'refs/a.md', size: 10 }],
   }))
   const readResource = vi.fn(async () => '# Guide\n\nresource content')
+  const openResource = vi.fn(async () => ({ ok: true, message: '' }))
   const importParse = vi.fn(async () => preview)
   const importInstall = vi.fn(async () => ({ ...demo, name: 'incoming' }))
   Object.defineProperty(window, 'nioma', {
@@ -69,13 +70,14 @@ function installBridge(skillsOverrides: Record<string, unknown> = {}) {
         setMeta,
         detail,
         readResource,
+        openResource,
         ...skillsOverrides,
       },
       projects: { list: vi.fn(async () => [project]) },
       files: { getPathForFile: vi.fn(() => '/tmp/incoming.md') },
     },
   })
-  return { setGlobal, remove, importParse, importInstall, setMeta, detail, readResource }
+  return { setGlobal, remove, importParse, importInstall, setMeta, detail, readResource, openResource }
 }
 
 beforeEach(() => {
@@ -136,6 +138,22 @@ describe('SkillsPanel library', () => {
     await waitFor(() => expect(setGlobal).toHaveBeenCalledWith('demo', false))
   })
 
+  it('explains what 「未使用」 means next to the label', async () => {
+    installBridge()
+    render(<SkillsPanel />)
+    await screen.findByText('demo')
+
+    const tips = screen.getAllByRole('button', { name: '「未使用」是怎么算的' })
+    expect(tips.length).toBeGreaterThan(0)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    fireEvent.click(tips[0]!)
+    const dialog = await screen.findByRole('dialog', { name: '「未使用」是怎么算的' })
+    // 说明必须说清计数口径，而不是只说“还没用过”。
+    expect(within(dialog).getByText(/skill 工具加载/)).toBeTruthy()
+    expect(within(dialog).getByText(/30 天未用/)).toBeTruthy()
+  })
+
   it('deletes a user skill only after the danger confirm', async () => {
     const { remove } = installBridge()
     render(
@@ -171,9 +189,13 @@ describe('SkillsPanel library', () => {
     fireEvent.change(input, { target: { files: [file] } })
 
     await waitFor(() => expect(importParse).toHaveBeenCalledWith('/tmp/incoming.md'))
-    // 预览必须展示完整正文（prompt 注入审查）。
+    // 预览默认渲染 markdown：`# Steps` 是标题，不是原样铺开的井号。
     const dialog = await screen.findByRole('dialog')
-    expect(within(dialog).getByText(/1\. do it/)).toBeTruthy()
+    expect(within(dialog).getByRole('heading', { name: 'Steps' })).toBeTruthy()
+    // 源码视图仍能逐字核对将被注入的正文（prompt 注入审查）。
+    fireEvent.click(within(dialog).getByRole('button', { name: '源码' }))
+    const source = dialog.querySelector('pre.file-preview-body') as HTMLElement
+    expect(source.textContent).toContain('1. do it')
     expect(importInstall).not.toHaveBeenCalled()
 
     fireEvent.click(within(dialog).getByRole('button', { name: '确认安装' }))
@@ -184,6 +206,27 @@ describe('SkillsPanel library', () => {
         projectIds: [],
       }),
     )
+  })
+
+  it('renders the previewed markdown instead of raw source', async () => {
+    installBridge({
+      importParse: vi.fn(async () => ({
+        ...preview,
+        body: '# 排期\n\n| 参数 | 说明 |\n| --- | --- |\n| 仓库 | 本地路径 |',
+      })),
+    })
+    const { container } = render(<SkillsPanel />)
+    await screen.findByText('demo')
+
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+    fireEvent.change(input, {
+      target: { files: [new File(['x'], 'incoming.md', { type: 'text/markdown' })] },
+    })
+
+    // 管道表格渲染成真表格：技能正文大量用表格列参数，源码视图会把列挤在一起。
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByRole('heading', { name: '排期' })).toBeTruthy()
+    expect(within(dialog).getByRole('table')).toBeTruthy()
   })
 
   it('filters by search query', async () => {
@@ -320,5 +363,59 @@ describe('SkillsPanel detail', () => {
     // 返回列表后清单仍在。
     fireEvent.click(within(dialog).getByRole('button', { name: '← 返回资源列表' }))
     expect(within(dialog).getByText('refs/a.md')).toBeTruthy()
+  })
+
+  it('opens binary resources with the system program instead of previewing', async () => {
+    // 回归：xlsx / pyc 这类资源原本也给了「查看」，点下去只会报
+    // SKILL_RESOURCE_INVALID（不是文本文件）。现在改走系统程序。
+    const openResource = vi.fn(async () => ({ ok: true, message: '' }))
+    installBridge({
+      openResource,
+      detail: vi.fn(async () => ({
+        info: demo,
+        content: '---\nname: demo\n---\n# Steps',
+        body: '# Steps',
+        resources: [
+          { path: 'assets/模板.xlsx', size: 2048, binary: true },
+          { path: 'scripts/run.py', size: 120, binary: false },
+        ],
+      })),
+    })
+    render(<SkillsPanel />)
+    const dialog = await openDemoDetail()
+
+    fireEvent.click(await within(dialog).findByRole('button', { name: '资源文件（2）' }))
+    expect(within(dialog).getByText('assets/模板.xlsx')).toBeTruthy()
+    // 文本资源仍是应用内预览，二进制资源换成系统打开。
+    expect(within(dialog).getAllByRole('button', { name: '查看' })).toHaveLength(1)
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '在应用程序中打开' }))
+    await waitFor(() => expect(openResource).toHaveBeenCalledWith('demo', 'assets/模板.xlsx'))
+  })
+
+  it('tells the user when the system has no program for the file', async () => {
+    const openResource = vi.fn(async () => ({ ok: false, message: 'Failed to open path' }))
+    installBridge({
+      openResource,
+      detail: vi.fn(async () => ({
+        info: demo,
+        content: '---\nname: demo\n---\n# Steps',
+        body: '# Steps',
+        resources: [{ path: 'assets/blob.bin', size: 8, binary: true }],
+      })),
+    })
+    render(
+      <>
+        <SkillsPanel />
+        <NotificationHost />
+      </>,
+    )
+    const dialog = await openDemoDetail()
+    fireEvent.click(await within(dialog).findByRole('button', { name: '资源文件（1）' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: '在应用程序中打开' }))
+
+    // 失败不当作异常：明确告诉用户系统里没有能打开它的程序。
+    expect(await screen.findByText('没有可用的打开方式')).toBeTruthy()
+    expect(screen.getByText('Failed to open path')).toBeTruthy()
   })
 })

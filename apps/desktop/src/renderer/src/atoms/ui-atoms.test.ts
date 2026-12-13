@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import { getDefaultStore } from 'jotai'
 import {
+  draftsAtom,
+  restoreComposerDraftAtom,
   DEFAULT_SIDE_PANEL_WIDTH,
   DEFAULT_SIDEBAR_WIDTH,
   MAX_SIDEBAR_WIDTH,
@@ -68,5 +71,29 @@ describe('clampSidebarWidth', () => {
   it('rounds fractional drags and recovers from junk values', () => {
     expect(clampSidebarWidth(263.4, 1440)).toBe(263)
     expect(clampSidebarWidth(Number.NaN, 1440)).toBe(DEFAULT_SIDEBAR_WIDTH)
+  })
+})
+
+describe('restoreComposerDraftAtom', () => {
+  // 顾问咨询阶段按停止 = 这一轮没起跑：话要还回输入框，而不是随回显一起消失。
+  it('puts the unsent text back into its bucket', () => {
+    const store = getDefaultStore()
+    store.set(draftsAtom, {})
+    store.set(restoreComposerDraftAtom, { key: 'sess-1', value: '装个 nginx' })
+    expect(store.get(draftsAtom)['sess-1']).toBe('装个 nginx')
+  })
+
+  it('never overwrites text the user already typed', () => {
+    const store = getDefaultStore()
+    store.set(draftsAtom, { 'sess-1': '下一句' })
+    store.set(restoreComposerDraftAtom, { key: 'sess-1', value: '装个 nginx' })
+    expect(store.get(draftsAtom)['sess-1']).toBe('下一句')
+  })
+
+  it('writes nothing for an empty value', () => {
+    const store = getDefaultStore()
+    store.set(draftsAtom, {})
+    store.set(restoreComposerDraftAtom, { key: 'sess-1', value: '' })
+    expect(store.get(draftsAtom)['sess-1']).toBeUndefined()
   })
 })

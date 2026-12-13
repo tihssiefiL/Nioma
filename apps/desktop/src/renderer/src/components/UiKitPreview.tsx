@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Cascader, Checkbox, CheckboxGroup, Drawer, Input, KeyValueList, Menu, Modal, RadioGroup, Select, ShortcutInput, SortableList, StringList, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
+import { Cascader, Checkbox, CheckboxGroup, Drawer, Input, KeyValueList, Menu, Modal, Popover, RadioGroup, Select, ShortcutInput, SortableList, StringList, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
 import type { CascaderOption, TreeNode } from '../ui'
 
 const FRUITS = [
@@ -501,6 +501,51 @@ export function UiKitPreview(): React.JSX.Element {
         <span className="ui-kit-note">
           鼠标点击不会让气泡在焦点上复活；弹层打开时用 disabled 压住气泡，避免遮挡弹层文字。
           variant="detail" 用于多行明细：卡片更宽、左对齐，路径只在分隔符后断行。
+        </span>
+      </section>
+
+      <section className="ui-kit-section">
+        <h2>点击气泡（Popover）</h2>
+        <div className="ui-kit-row">
+          <Popover
+            label="统计口径"
+            trigger={
+              <button type="button" className="ui-button">
+                未使用
+              </button>
+            }
+          >
+            <p>
+              <strong>「未使用」是怎么算的</strong>
+            </p>
+            <span className="ui-kit-note">只有加载技能说明才计数；读资源、看详情都不算。</span>
+          </Popover>
+          <Popover
+            label="禁用示例"
+            disabled
+            trigger={
+              <button type="button" className="ui-button">
+                禁用
+              </button>
+            }
+          >
+            <span className="ui-kit-note">禁用时不该弹出的内容</span>
+          </Popover>
+          <Popover
+            label="贴在下方"
+            placement="top"
+            trigger={
+              <button type="button" className="ui-button">
+                首选在上方
+              </button>
+            }
+          >
+            <span className="ui-kit-note">空间不够时自动翻到另一侧。</span>
+          </Popover>
+        </div>
+        <span className="ui-kit-note">
+          点击开合，Esc 或点击气泡外关闭；触发器带 aria-expanded / aria-controls，气泡带 role="dialog" 与
+          aria-label。与 Tooltip 的分工：悬停提示用 Tooltip，需要点击保留的多行说明用 Popover。
         </span>
       </section>
 

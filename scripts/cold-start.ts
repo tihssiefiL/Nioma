@@ -27,6 +27,7 @@ writeFileSync(
 const env: Record<string, string> = {}
 for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v
 env.NIOMA_HOME = home
+env.NIOMA_DISABLE_UPDATE_CHECK = '1'
 
 const app = await electron.launch({ executablePath: exe, env })
 try {

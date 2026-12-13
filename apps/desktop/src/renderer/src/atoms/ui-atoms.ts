@@ -1,9 +1,18 @@
 import { atom } from 'jotai'
 import { activeSessionIdAtom } from './session-atoms'
 import { atomWithStorage } from 'jotai/utils'
-import { DEFAULT_QUIT_HOLD_MS, DEFAULT_UI_SCALE } from '@nioma/protocol'
-import type { PickedElement, PageViewState, QuitMode, ThemeMode, UiBootstrap } from '@nioma/protocol'
+import { DEFAULT_QUIT_HOLD_MS, DEFAULT_UI_SCALE, isGitChangeView, isSidePanelTab } from '@nioma/protocol'
+import type {
+  GitChangeView,
+  PickedElement,
+  PageViewState,
+  QuitMode,
+  SidePanelTab,
+  ThemeMode,
+  UiBootstrap,
+} from '@nioma/protocol'
 import { initialDrafts, persistDraft } from '../lib/composer-drafts'
+import { forgetScrollPosition } from '../lib/session-scroll'
 
 /**
  * 界面缩放百分比（100 = 原始大小）。
@@ -14,23 +23,64 @@ import { initialDrafts, persistDraft } from '../lib/composer-drafts'
 export const uiScaleAtom = atom<number>(preloadedPrefs()?.scale ?? DEFAULT_UI_SCALE)
 
 /** Right side panel: active tab (agent mode only). */
-export type SidePanelTab =
-  | 'files'
-  | 'changes'
-  | 'git'
-  | 'memory'
-  | 'todos'
-  | 'skills'
-  | 'shell'
-  | 'page'
+export type { SidePanelTab } from '@nioma/protocol'
 
-export const sidePanelTabAtom = atomWithStorage<SidePanelTab>('nioma.sidePanelTab', 'files')
+/**
+ * 右侧栏当前标签。
+ *
+ * 走 ui.json 而不是 localStorage：preload 首帧就把值带给渲染层，重启后不会
+ * 先画一帧「文件」再跳；localStorage 的落盘时机也不受控。旧版本存在
+ * `nioma.sidePanelTab` 里的值只用作一次性迁移，读过一次之后就由 ui.json 接管。
+ */
+export const sidePanelTabAtom = atom<SidePanelTab>(initialSidePanelTab())
 
-/** Right side panel: collapsed state persists across launches. */
-export const sidePanelCollapsedAtom = atomWithStorage<boolean>('nioma.sidePanelCollapsed', false)
+function initialSidePanelTab(): SidePanelTab {
+  const restored = preloadedPrefs()?.sidePanelTab
+  if (isSidePanelTab(restored)) return restored
+  try {
+    const legacy = globalThis.localStorage?.getItem('nioma.sidePanelTab')
+    if (isSidePanelTab(legacy)) return legacy
+  } catch {
+    /* 隐私模式或没有 DOM 时忽略：回落到默认标签。 */
+  }
+  return 'files'
+}
+
+/**
+ * 右侧栏是否收起。
+ *
+ * 同样走 ui.json：收起状态直接影响首帧布局，localStorage 晚一帧会把对话区
+ * 先铺满再缩回去。旧版本存在 `nioma.sidePanelCollapsed` 的值作为一次性迁移。
+ */
+export const sidePanelCollapsedAtom = atom<boolean>(initialSidePanelCollapsed())
+
+function initialSidePanelCollapsed(): boolean {
+  const restored = preloadedPrefs()?.sidePanelCollapsed
+  if (typeof restored === 'boolean') return restored
+  try {
+    const legacy = globalThis.localStorage?.getItem('nioma.sidePanelCollapsed')
+    if (legacy === 'true') return true
+    if (legacy === 'false') return false
+  } catch {
+    /* 隐私模式或没有 DOM 时忽略：回落到展开。 */
+  }
+  return false
+}
 
 /** Git 改动列表的显示方式：平铺列表或按目录树。 */
-export const gitChangeViewAtom = atomWithStorage<'list' | 'tree'>('nioma.gitChangeView', 'list')
+export const gitChangeViewAtom = atom<GitChangeView>(initialGitChangeView())
+
+function initialGitChangeView(): GitChangeView {
+  const restored = preloadedPrefs()?.gitChangeView
+  if (isGitChangeView(restored)) return restored
+  try {
+    const legacy = globalThis.localStorage?.getItem('nioma.gitChangeView')
+    if (legacy === 'tree' || legacy === 'list') return legacy
+  } catch {
+    /* 隐私模式或没有 DOM 时忽略：回落到展平列表。 */
+  }
+  return 'list'
+}
 
 /**
  * 对话右上角的消息导航。
@@ -174,7 +224,26 @@ export const dropComposerDraftAtom = atom(null, (_get, set, sessionId: string) =
     return next
   })
   persistDraft(sessionId, '')
+  // 阅读位置同理：会话没了，记住它读到哪一行也没有意义。
+  forgetScrollPosition(sessionId)
 })
+
+/**
+ * 把没发出去的文本放回草稿桶。
+ *
+ * 用在「这一轮根本没起跑」的回收上（例如用户在顾问咨询阶段按了停止）：`agent.send`
+ * 的 `cancelled` 结果意味着话没交出去，文本就不该在界面上消失。目标桶已经有内容时
+ * 不覆盖——那可能是用户已经写下的下一句。
+ */
+export const restoreComposerDraftAtom = atom(
+  null,
+  (get, set, input: { key: string; value: string }) => {
+    if (!input.value) return
+    if ((get(draftsAtom)[input.key] ?? '').trim()) return
+    set(draftsAtom, (previous) => ({ ...previous, [input.key]: input.value }))
+    persistDraft(input.key, input.value)
+  },
+)
 
 /**
  * One-shot request to reveal a project file from the composer (e.g. a clicked

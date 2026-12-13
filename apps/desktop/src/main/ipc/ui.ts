@@ -100,6 +100,17 @@ export function registerUiIpc(store: UiPrefsStore, hooks: UiIpcHooks = {}): void
       // 草稿一起带下去：重启后首帧就能画出未发送的内容，不用等一次异步读。
       ...(prefs.composerDrafts !== undefined ? { composerDrafts: prefs.composerDrafts } : {}),
       ...(prefs.shortcuts !== undefined ? { shortcuts: prefs.shortcuts } : {}),
+      // 上次在看的模式/项目/会话一起带下去：首帧就能选中同一个视图，
+      // 不用先选默认项再等异步读取跳一下。
+      ...(prefs.selection !== undefined ? { selection: prefs.selection } : {}),
+      // 右侧栏标签与各会话的阅读位置：不预先带下去会先画「文件」再跳。
+      ...(prefs.sidePanelTab !== undefined ? { sidePanelTab: prefs.sidePanelTab } : {}),
+      ...(prefs.sidePanelCollapsed !== undefined
+        ? { sidePanelCollapsed: prefs.sidePanelCollapsed }
+        : {}),
+      ...(prefs.gitChangeView !== undefined ? { gitChangeView: prefs.gitChangeView } : {}),
+      ...(prefs.previewTabs !== undefined ? { previewTabs: prefs.previewTabs } : {}),
+      ...(prefs.scrollPositions !== undefined ? { scrollPositions: prefs.scrollPositions } : {}),
     }
     event.returnValue = boot
   })
@@ -126,5 +137,13 @@ export function registerUiIpc(store: UiPrefsStore, hooks: UiIpcHooks = {}): void
     if (!isComposerDraftKey(key)) throw new Error('无效的草稿键')
     if (typeof text !== 'string') throw new Error('无效的草稿内容')
     store.setComposerDraft(key, text)
+  })
+
+  // 单个会话的阅读位置：滚动时高频触发，只回传一个数而不是整张表。
+  // null 表示删除（用户就停在底部，不需要记住位置）。
+  ipcMain.handle(UI_IPC.SET_SCROLL, (_event, sessionId: unknown, top: unknown): void => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('无效的会话 id')
+    if (top !== null && typeof top !== 'number') throw new Error('无效的阅读位置')
+    store.setScrollPosition(sessionId, top)
   })
 }

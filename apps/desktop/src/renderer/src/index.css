@@ -888,6 +888,23 @@ button.danger:hover {
   -webkit-app-region: no-drag;
 }
 
+/* 设置块是 760px 卡片，减去内边距与边框后行宽比「说明文字 640 + 间距 + 按钮」还窄几像素，
+   按钮一旦作为可收缩的 flex 项就会被压掉几像素，把「新建专家」拆成「新建专 / 家」。
+   说明文字负责让位换行，操作按钮保持固有宽度并禁止折行。 */
+.settings-block-header > button,
+.settings-block-header .skill-header-actions,
+.settings-block-header .settings-actions {
+  flex: 0 0 auto;
+}
+
+.settings-block-header button {
+  white-space: nowrap;
+}
+
+.settings-block-header > div {
+  min-width: 0;
+}
+
 /* 子页头部（如 MCP/渠道表单）同样可拖动，返回链接保持可点击。 */
 .settings-content .settings-header {
   -webkit-app-region: drag;
@@ -1104,19 +1121,51 @@ button.danger:hover {
   margin-bottom: 0;
 }
 
-/* 导入预览的完整正文：定位为 prompt 注入审查，必须可滚动读完。 */
+/* 导入预览的完整正文：定位为 prompt 注入审查，必须可滚动读完。正文是 markdown，
+   内部是共享的 MarkdownPreview（渲染/源码切换 + 目录），所以这里只负责限高、
+   描边和裁掉内层滚动条以外的溢出。 */
 .skill-import-body {
-  max-height: 320px;
-  margin: 0;
-  padding: 10px 12px;
-  overflow: auto;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  max-height: 360px;
+  overflow: hidden;
   border: 1px solid var(--border-soft);
   border-radius: 8px;
   background: var(--bg-input);
-  color: var(--text-body);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  line-height: 1.55;
+}
+
+/* 底部渐隐：限高框里最后一行常被切一半，看起来像渲染坏了。
+   一层渐隐不吃掉文字，只提示「下面还有」。 */
+.skill-import-body::after {
+  content: '';
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  left: 1px;
+  height: 18px;
+  border-radius: 0 0 8px 8px;
+  background: linear-gradient(to bottom, transparent, var(--bg-input));
+  pointer-events: none;
+}
+
+/* 切换条贴在预览框内沿，用分隔线与正文分开。 */
+.skill-import-body .md-view-toggle {
+  padding: 8px 12px 6px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+/* 目录跟着预览框底色，避免框内出现两块不同深浅的面板。 */
+.skill-import-body .md-toc {
+  background: transparent;
+}
+
+.skill-import-body .file-markdown-body {
+  padding: 8px 12px 10px;
+}
+
+/* 源码视图按宽度折行：这里是 markdown 原文，横向滚动会把管道表格挤出视野。 */
+.skill-import-body .file-preview-body {
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -1307,6 +1356,53 @@ button.danger:hover {
   margin-top: 6px;
   color: var(--text-dim);
   font-size: 11px;
+}
+
+/* 「未使用」旁的说明入口：图标比正文略大，靠 vertical-align 对齐，
+   不能用 flex —— 这一行还有「· N 个资源」文本节点，flex 会把它拆成独立项。 */
+.skill-usage-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  vertical-align: -2px;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+
+.skill-usage-tip:hover {
+  color: var(--text);
+}
+
+.skill-usage-tip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.skill-usage-tip svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* 弹出层里的说明排版：标题一行，正文分段。 */
+.skill-usage-tip-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.skill-usage-tip-body {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.6;
 }
 
 /* 窄窗口不再硬改侧栏宽度：宽度由 `clampSidebarWidth` 按窗口实时夹到下限
@@ -6184,12 +6280,14 @@ body.is-resizing .workspace {
 }
 
 /* 内容列顶部空白带（面板卡片上方的内边距区域）可拖动窗口。
-   随内容滚动：滚下去后这块拖拽区一起上移，不会挡住滚到顶部的按钮。 */
+   高度必须等于 padding-top：再高就会盖住子页返回链接（它没有卡片内边距，
+   直接从 padding 下方开始），drag 区会吞掉点击。随内容滚动：滚下去后这块
+   拖拽区一起上移，不会挡住滚到顶部的按钮。 */
 .settings-content::before {
   content: "";
   position: absolute;
   inset: 0 0 auto;
-  height: 44px;
+  height: 28px;
   -webkit-app-region: drag;
   z-index: 1;
 }
@@ -6566,6 +6664,11 @@ body.is-resizing .workspace {
 
   .settings-content {
     padding: 24px 20px 48px;
+  }
+
+  /* 顶部拖拽带跟着 padding 收，同样不能盖住内容。 */
+  .settings-content::before {
+    height: 24px;
   }
 }
 
@@ -9728,9 +9831,25 @@ body.is-resizing .workspace {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px 28px 18px;
+  padding: 12px 24px 16px;
   border-top: 1px solid var(--border-soft);
   background: var(--bg-composer);
+}
+
+/* 阶段提示单独一行，比正文更淡。 */
+.analysis-actions-hint {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* 底部是密集操作区，按钮比全局尺寸紧凑一档。 */
+.analysis-actions button {
+  font-size: 13px;
+  padding: 5px 11px;
+  border-radius: 8px;
+  white-space: nowrap;
 }
 
 .analysis-ask {
@@ -9748,9 +9867,20 @@ body.is-resizing .workspace {
 .analysis-action-row {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  gap: 10px;
   flex-wrap: wrap;
+}
+
+.analysis-action-group {
+  display: flex;
+  align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 主操作组靠右：与左侧的取消/终止拉开距离，主按钮永远在行尾。 */
+.analysis-action-group-end {
+  margin-left: auto;
 }
 
 /* 新建需求分析的弹窗内容。 */
@@ -9973,8 +10103,44 @@ body.is-resizing .workspace {
 
 /* --- 专家选择卡片 ---------------------------------------------------------
    一列 Checkbox 加三行小字的写法选不清也看不出「能做什么」，改成卡片：
-   名字与勾选态一行、描述一行、能力与工具各一行。 */
+   名字与勾选态一行、描述一行、能力与工具各一行。
+
+   角色到十位以后再平铺就是一面墙，所以外层按分类分组：组标题一行（分类名 + 该类
+   已选/总数），组内才是卡片网格。分组只做展示，不影响勾选逻辑。 */
 .expert-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.expert-picker-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.expert-picker-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--border-card);
+}
+
+.expert-picker-group-title {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.expert-picker-group-count {
+  flex: none;
+  font-size: 10.5px;
+}
+
+.expert-picker-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
   gap: 8px;
@@ -10159,6 +10325,12 @@ body.is-resizing .workspace {
   flex-wrap: wrap;
 }
 
+/* 分类徽标比「内置」弱一级：它是归类信息，不是状态。 */
+.expert-admin-category {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
 .expert-admin-desc {
   margin: 0;
   color: var(--text-secondary);
@@ -10237,11 +10409,12 @@ body.is-resizing .workspace {
   gap: 8px;
   flex-wrap: wrap;
   font-size: 11.5px;
+  color: var(--text-faint);
 }
 
 .analysis-ask-target > :first-child {
   flex: none;
-  width: 200px;
+  width: 168px;
 }
 
 .analysis-ask-row {
@@ -10254,6 +10427,18 @@ body.is-resizing .workspace {
 .analysis-ask-row > *:first-child {
   flex: 1;
   min-width: 0;
+}
+
+/* 追问是输入框的提交动作：给个有边框的次级外观，别让它看起来像一行标签。 */
+.analysis-ask-row .analysis-send {
+  border: 1px solid var(--border);
+  background: var(--bg-button);
+  color: var(--text);
+}
+
+.analysis-ask-row .analysis-send:hover:not(:disabled) {
+  border-color: var(--border-strong, var(--border));
+  background: var(--bg-button-hover);
 }
 
 /* 待确认问题：一条一行 + 一个「带入追问」按钮。
@@ -10335,4 +10520,75 @@ body.is-resizing .workspace {
 
 .analysis-approve .muted {
   margin: 0;
+}
+
+/* 用户消息上的顾问建议：与正文区分开，但同属这一轮。 */
+.message-advisor {
+  margin: 6px 0 8px;
+  padding: 8px 10px;
+  border-left: 2px solid var(--accent);
+  border-radius: 6px;
+  background: var(--bg-active);
+  font-size: 12.5px;
+}
+
+.message-advisor-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.message-advisor-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-button);
+  color: var(--accent);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+}
+
+.message-advisor-name {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.message-advisor .message-text {
+  margin: 0;
+}
+
+/* `#专家` 弹层：复用 mention 弹层的位置，只换行内布局。 */
+.expert-mention-pop {
+  padding: 4px;
+}
+
+.expert-mention-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.expert-mention-row.is-active,
+.expert-mention-row:hover {
+  background: var(--bg-hover);
+}
+
+.expert-mention-tag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-button);
+  color: var(--text-faint);
+  font-size: 10.5px;
+  line-height: 16px;
 }

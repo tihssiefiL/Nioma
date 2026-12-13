@@ -2,14 +2,15 @@ import { useEffect, useRef, useState } from 'react'
 import { useAtomValue } from 'jotai'
 import { QUIT_CONFIRM_MS, type QuitMode } from '@nioma/protocol'
 import { quitHoldMsAtom, quitModeAtom, shortcutRecordingAtom } from '../atoms/ui-atoms'
-import { isQuitExitKey, quitConfirmProgress, quitHoldProgress } from '../lib/quit-exit'
+import { isQuitExitKey, isQuitReleaseKey, quitConfirmProgress, quitHoldProgress, quitKeyLabel } from '../lib/quit-exit'
 
 /**
- * ⌘Q 退出守卫：按设置里的方式决定“什么时候真的退出”。
+ * 退出守卫：按设置里的方式决定“什么时候真的退出”。
  *
- * 菜单里的「退出 Nioma」不能挂 accelerator：macOS 会把菜单加速键交给 NSMenu
- * 先行处理，按键根本到不了渲染层（见 app-menu.ts）。不挂之后 ⌘Q 作为普通
- * keydown 进来，这里按偏好分两种处理：
+ * 键位是 ⌘Q（macOS）/ Ctrl+Q（Windows、Linux）。菜单里的「退出 Nioma」不挂
+ * accelerator：macOS 会把菜单加速键交给 NSMenu 先行处理，挂了按键根本到不了
+ * 渲染层（见 app-menu.ts）。不挂之后退出键作为普通 keydown 进来，这里按偏好
+ * 分两种处理：
  *
  * - `confirm`：第一次只弹提示和倒计时条，窗口内再按一次才退出；
  * - `hold`：按住到设定时长才退出，松手/失焦即取消。
@@ -23,6 +24,8 @@ export function QuitExitGuard(): React.JSX.Element | null {
   const mode = useAtomValue(quitModeAtom)
   const holdMs = useAtomValue(quitHoldMsAtom)
   const recording = useAtomValue(shortcutRecordingAtom)
+  const platform = window.nioma.platform
+  const quitKey = quitKeyLabel(platform)
 
   // 监听只注册一次，动态设置要跟着 renders 更新到 ref 里才能被读到。
   const modeRef = useRef(mode)
@@ -70,8 +73,8 @@ export function QuitExitGuard(): React.JSX.Element | null {
     }
 
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (!isQuitExitKey(event)) return
-      // 设置页正在录制快捷键：⌘Q 可能是要录成别的动作，不能当成退出确认。
+      if (!isQuitExitKey(event, platform)) return
+      // 设置页正在录制快捷键：退出键可能是要录成别的动作，不能当成退出确认。
       if (recordingRef.current) return
       // 按住不放会连续发 keydown(repeat)：不能让长按变成“第二次按下”。
       if (event.repeat) return
@@ -97,7 +100,7 @@ export function QuitExitGuard(): React.JSX.Element | null {
 
     const onKeyUp = (event: KeyboardEvent): void => {
       // 长按模式松手即取消；连按模式不看 keyup（窗口自然过期）。
-      if (kind.current === 'hold' && (event.key === 'q' || event.key === 'Q' || event.key === 'Meta')) {
+      if (kind.current === 'hold' && isQuitReleaseKey(event, platform)) {
         stop()
       }
     }
@@ -114,14 +117,14 @@ export function QuitExitGuard(): React.JSX.Element | null {
       window.removeEventListener('blur', onBlur)
       if (frame.current) cancelAnimationFrame(frame.current)
     }
-  }, [])
+  }, [platform])
 
   if (!active) return null
 
   return (
     <div className="quit-exit" role="status" aria-live="polite">
       <span className="quit-exit-label">
-        {mode === 'hold' ? '继续按住 ⌘Q 退出' : '再按一次 ⌘Q 退出'}
+        {mode === 'hold' ? `继续按住 ${quitKey} 退出` : `再按一次 ${quitKey} 退出`}
       </span>
       <span className="quit-exit-track" aria-hidden="true">
         <span className="quit-exit-fill" style={{ width: `${Math.round(progress * 100)}%` }} />

@@ -1,10 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { MemoryItem, MemorySource } from '@nioma/protocol'
 import { Select, Textarea, confirm } from '../ui'
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : '操作失败'
-}
+import { formatIpcError } from '../lib/ipc-error'
 
 function sourceLabel(source: MemorySource): string {
   return source === 'user' ? '用户指定' : '系统推断'
@@ -12,6 +9,8 @@ function sourceLabel(source: MemorySource): string {
 
 export function MemoryPanel(): React.JSX.Element {
   const [items, setItems] = useState<MemoryItem[]>([])
+  // 首次读取完成前不画空态：避免「还没有记忆条目」闪一下再跳成列表。
+  const [loading, setLoading] = useState(true)
   const [text, setText] = useState('')
   const [source, setSource] = useState<MemorySource>('user')
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -30,7 +29,9 @@ export function MemoryPanel(): React.JSX.Element {
     try {
       setItems(await window.nioma.memory.list())
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -55,7 +56,7 @@ export function MemoryPanel(): React.JSX.Element {
       resetForm()
       await refresh()
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     } finally {
       setBusy(false)
     }
@@ -81,7 +82,7 @@ export function MemoryPanel(): React.JSX.Element {
       if (editingId === id) resetForm()
       await refresh()
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -133,7 +134,9 @@ export function MemoryPanel(): React.JSX.Element {
         </div>
       </form>
 
-      {items.length === 0 ? (
+      {loading ? (
+        <p className="muted">正在读取记忆…</p>
+      ) : items.length === 0 ? (
         <div className="empty">
           <p>还没有记忆条目。</p>
           <p className="muted">添加后，Agent 会在每次任务里参考这些事实。</p>

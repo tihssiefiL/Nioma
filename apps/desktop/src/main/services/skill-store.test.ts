@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -436,6 +436,34 @@ describe('skill resources', () => {
     expect(meta?.resources).toEqual(['data.csv', 'refs/a.md'])
   })
 
+  it('scan skips build junk so the list only shows real skill content', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    mkdirSync(join(root, 'demo', 'scripts', '__pycache__'), { recursive: true })
+    writeFileSync(join(root, 'demo', 'scripts', 'run.py'), 'print(1)')
+    writeFileSync(join(root, 'demo', 'scripts', '__pycache__', 'run.cpython-312.pyc'), 'x')
+    writeFileSync(join(root, 'demo', 'scripts', 'stray.pyc'), 'x')
+    writeFileSync(join(root, 'demo', '.DS_Store'), 'x')
+
+    // 真实技能（例如带 python 脚本的那种）不会把 __pycache__ / .pyc / .DS_Store
+    // 当成资源列出来——它们既不该给用户点，也不该进给模型的资源提示。
+    expect(makeStore(root).list()[0]?.resources).toEqual(['scripts/run.py'])
+  })
+
+  it('detail marks binary resources so the UI never offers a doomed preview', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    writeFileSync(join(root, 'demo', 'note.txt'), '你好')
+    // xlsx 的典型头部就带 NUL：正文读不出来，清单必须标清楚。
+    writeFileSync(join(root, 'demo', 'template.xlsx'), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00]))
+
+    const detail = makeStore(root).detail('demo')
+    expect(detail.resources).toEqual([
+      { path: 'note.txt', size: 6, binary: false },
+      { path: 'template.xlsx', size: 6, binary: true },
+    ])
+  })
+
   it('loadResource reads text inside the skill directory', () => {
     const root = makeRoot()
     writeSkill(root, 'demo', 'd', 'body')
@@ -466,6 +494,31 @@ describe('skill resources', () => {
 
     expect(() => store.loadResource('demo', 'bin.dat')).toThrow(/SKILL_RESOURCE_INVALID/)
     expect(() => store.loadResource('demo', 'big.txt')).toThrow(/SKILL_RESOURCE_TOO_LARGE/)
+  })
+
+  it('resolveResourcePath returns the real path for binary files too', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    writeFileSync(join(root, 'demo', 'template.xlsx'), Buffer.from([0x50, 0x4b, 0x00, 0x00]))
+    const store = makeStore(root)
+
+    // 二进制读不了不代表路径不能解析：交给系统程序打开用的就是它。
+    expect(store.resolveResourcePath('demo', 'template.xlsx')).toBe(
+      realpathSync(join(root, 'demo', 'template.xlsx')),
+    )
+  })
+
+  it('resolveResourcePath keeps the same containment rules as the reader', () => {
+    const root = makeRoot()
+    writeSkill(root, 'demo', 'd', 'body')
+    const outside = join(root, 'outside.txt')
+    writeFileSync(outside, 'secret')
+    const store = makeStore(root)
+
+    expect(() => store.resolveResourcePath('demo', '../outside.txt')).toThrow(/SKILL_RESOURCE_INVALID/)
+    expect(() => store.resolveResourcePath('demo', outside)).toThrow(/SKILL_RESOURCE_INVALID/)
+    expect(() => store.resolveResourcePath('demo', 'missing.txt')).toThrow(/SKILL_RESOURCE_NOT_FOUND/)
+    expect(() => store.resolveResourcePath('ghost', 'outside.txt')).toThrow(/SKILL_NOT_FOUND/)
   })
 
   // Windows 创建 symlink 需要开发者模式/管理员权限，拿不到权限时跳过。
@@ -509,6 +562,24 @@ describe('skill resources', () => {
         { path: 'big.txt', data: Buffer.alloc(1024 * 1024 + 1) },
       ]),
     ).toThrow(/SKILL_ZIP_TOO_LARGE/)
+  })
+
+  it('install drops build artifacts instead of writing them to disk', () => {
+    const root = makeRoot()
+    const store = makeStore(root)
+    store.installUserSkill('demo', '---\nname: demo\ndescription: d\n---\nbody\n', {}, [
+      { path: 'scripts/run.py', data: Buffer.from('print(1)') },
+      { path: 'scripts/__pycache__/run.cpython-312.pyc', data: Buffer.from('x') },
+      { path: 'scripts/stray.pyc', data: Buffer.from('x') },
+      { path: '.DS_Store', data: Buffer.from('x') },
+    ])
+
+    // 不进清单也不进磁盘：否则用户会在目录里看到一堆自己装不到、删不掉的垃圾。
+    expect(store.list()[0]?.resources).toEqual(['scripts/run.py'])
+    expect(existsSync(join(root, 'demo', 'scripts', 'run.py'))).toBe(true)
+    expect(existsSync(join(root, 'demo', 'scripts', '__pycache__'))).toBe(false)
+    expect(existsSync(join(root, 'demo', 'scripts', 'stray.pyc'))).toBe(false)
+    expect(existsSync(join(root, 'demo', '.DS_Store'))).toBe(false)
   })
 })
 
@@ -564,7 +635,7 @@ describe('detail (read-only audit view)', () => {
     // body 为去 frontmatter 的渲染正文。
     expect(detail.body).not.toContain('name: demo')
     expect(detail.body).toContain('body text')
-    expect(detail.resources).toEqual([{ path: 'note.txt', size: 6 }])
+    expect(detail.resources).toEqual([{ path: 'note.txt', size: 6, binary: false }])
   })
 
   it('missing skill throws; user wins over same-name legacy', () => {

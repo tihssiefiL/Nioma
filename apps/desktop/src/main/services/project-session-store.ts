@@ -56,6 +56,8 @@ export interface SessionRecord {
   flow?: SessionFlow
   /** 子会话的授权档位；派发时写入，之后所有轮次沿用。 */
   childWriteScope?: ChildWriteScope
+  /** 会话级顾问：每轮先由这位专家给出建议，实施仍由主 Agent 做。 */
+  expertId?: string
 }
 
 interface StoreShape {
@@ -149,6 +151,8 @@ export class ProjectSessionStore {
     mcp?: McpSessionChoice
     /** 首轮前指定的技能；chat 会话不存。 */
     skillPins?: string[]
+    /** 首轮前选中的顾问；chat 会话不存。 */
+    expertId?: string
     /** 分叉出来的会话指向它的来源；普通新建不传。 */
     parentSessionId?: string
     origin?: SessionOrigin
@@ -179,6 +183,8 @@ export class ProjectSessionStore {
       ...(mode === 'agent' && input.skillPins?.length
         ? { skillPins: sanitizeNameList(input.skillPins) }
         : {}),
+      // 顾问只有 Agent 会话用得上；空字符串等同于没选。
+      ...(mode === 'agent' && input.expertId ? { expertId: input.expertId } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
       ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
       ...(input.forkedFromTurnId ? { forkedFromTurnId: input.forkedFromTurnId } : {}),
@@ -214,7 +220,22 @@ export class ProjectSessionStore {
   }
 
   removeSession(id: string): void {
-    this.data = { ...this.data, sessions: this.data.sessions.filter((s) => s.id !== id) }
+    this.removeSessions([id])
+  }
+
+  /**
+   * 批量移除会话索引（级联删一个主会话连同它的子会话时用）。
+   *
+   * 一次调用只 flush 一次：逐个删会让磁盘上的 projects.json 被写多遍，中途
+   * 崩溃就只剩半棵树，下次启动还会把孤儿当正常会话列出来。
+   */
+  removeSessions(ids: readonly string[]): void {
+    if (ids.length === 0) return
+    const drop = new Set(ids)
+    this.data = {
+      ...this.data,
+      sessions: this.data.sessions.filter((session) => !drop.has(session.id)),
+    }
     this.flush()
   }
 
@@ -236,15 +257,25 @@ export class ProjectSessionStore {
 
   updateSession(
     id: string,
-    patch: Partial<Pick<SessionRecord, 'title' | 'status' | 'channelId' | 'modelId' | 'mcp' | 'skillPins'>>,
+    patch: Partial<
+      Pick<SessionRecord, 'title' | 'status' | 'channelId' | 'modelId' | 'mcp' | 'skillPins' | 'expertId'>
+    >,
   ): SessionRecord {
     const session = this.getSession(id)
     if (!session) throw new Error('会话不存在')
 
-    const next: SessionRecord = { ...session, ...patch, updatedAt: Date.now() }
+    const now = Date.now()
+    const next: SessionRecord = { ...session, ...patch, updatedAt: now }
     this.data = {
       ...this.data,
       sessions: this.data.sessions.map((item) => (item.id === id ? next : item)),
+      // 项目侧的 updatedAt 记的是“这个项目最后一次真实活动”：会话每动一次
+      // （首轮开跑、改名、换模型、回到空闲）都算。侧栏在没有视图记忆时用它
+      // 决定默认选中哪个项目（见 lib/project-groups 的 pickActiveProject）。
+      // chat 会话的 projectId 是空串，不会命中任何项目。
+      projects: this.data.projects.map((project) =>
+        project.id === session.projectId ? { ...project, updatedAt: now } : project,
+      ),
     }
     this.flush()
     return next
@@ -378,6 +409,11 @@ export class ProjectSessionStore {
             childWriteScope:
               session.childWriteScope === 'readonly' || session.childWriteScope === 'project-write'
                 ? session.childWriteScope
+                : undefined,
+            // 会话级顾问是增量字段：只认非空字符串，脏值当没写过。
+            expertId:
+              typeof session.expertId === 'string' && session.expertId
+                ? session.expertId
                 : undefined,
           }
         }),

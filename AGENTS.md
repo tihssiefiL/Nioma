@@ -4,7 +4,7 @@
 
 ## 技术栈
 
-- 运行时：Electron 45（内置 Node 24），Agent 跑在独立 utilityProcess（Pi SDK 1.7）
+- 运行时：Electron 45（内置 Node 24），Agent 跑在独立 utilityProcess（Pi SDK 1.10）
 - 构建：Vite 8 + electron-vite
 - UI：React 19 + Jotai 3 + 原生 CSS 变量（`renderer/src/index.css`）
 - 语言：TypeScript 5.9，`strict` + `noUncheckedIndexedAccess`

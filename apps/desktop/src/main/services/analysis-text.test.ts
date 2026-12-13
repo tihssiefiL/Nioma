@@ -17,6 +17,7 @@ const expert: ExpertProfile = {
   id: 'e-1',
   name: '前端专家',
   description: '评估前端改动面',
+  category: 'engineering',
   systemPrompt: '你是前端专家',
   capabilities: ['vue3'],
   limitations: ['不做后端'],

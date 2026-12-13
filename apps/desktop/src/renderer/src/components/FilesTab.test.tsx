@@ -41,6 +41,7 @@ function installBridge() {
     tree: vi.fn(async () => tree()),
     onChanged: vi.fn(() => () => undefined),
     getPathForFile: vi.fn(() => ''),
+    create: vi.fn(async (_projectId: string, path: string) => ({ name: 'note.md', path, type: 'file' })),
   }
   // 只替换被测部分：真实 bridge 有十几个方法，测试不该为它们造桩。
   Object.defineProperty(window, 'nioma', {
@@ -108,5 +109,41 @@ describe('FilesTab interactions', () => {
     await vi.waitFor(() =>
       expect(vi.mocked(window.nioma.projects.openInFileManager)).toHaveBeenCalledWith('p1'),
     )
+  })
+
+  it('unfolds the ancestors of a file created in a nested directory', async () => {
+    const bridge = installBridge()
+    // 创建后重新拉取树时才把新文件放进 src/：复现真实顺序（先建、再刷新）。
+    bridge.create.mockImplementation(async (_projectId: string, path: string) => {
+      bridge.tree.mockResolvedValue([
+        {
+          name: 'src',
+          path: 'src',
+          type: 'dir',
+          children: [
+            { name: 'main.ts', path: 'src/main.ts', type: 'file' },
+            { name: 'app.ts', path: 'src/app.ts', type: 'file' },
+            { name: 'note.md', path, type: 'file' },
+          ],
+        },
+        { name: 'README.md', path: 'README.md', type: 'file' },
+      ] as FileNode[])
+      return { name: 'note.md', path, type: 'file' }
+    })
+
+    render(<FilesTab />)
+    await screen.findByText('README.md')
+    // 新建之前 src 是折叠的，子节点不在 DOM 里。
+    expect(screen.queryByText('main.ts')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: /新建文件/ }))
+    fireEvent.change(screen.getByLabelText('项目内文件路径'), {
+      target: { value: 'src/note.md' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '创建' }))
+
+    // 祖先目录必须自己展开：只开预览标签、树里找不到新文件，等于没建。
+    expect(await screen.findByText('note.md')).toBeTruthy()
+    expect(screen.getByText('main.ts')).toBeTruthy()
   })
 })

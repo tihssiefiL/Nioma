@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { useAtom } from 'jotai'
-import { taskSoundSettingsAtom } from '../atoms/task-sound-atoms'
+import { taskSoundSettingsAtom, type TaskSoundSettings as TaskSoundSettingsState } from '../atoms/task-sound-atoms'
 import { playTaskCue, resolveTaskTone, TASK_TONES, type TaskCue, unlockTaskSound } from '../lib/task-sound'
 import { openNotification } from '../ui'
+import { notifySettingsSaved } from '../lib/settings-feedback'
 
 const CUES: ReadonlyArray<{ cue: TaskCue; title: string; hint: string }> = [
   { cue: 'done', title: '完成', hint: '这轮已经做完' },
@@ -15,15 +16,21 @@ export function TaskSoundSettings(): React.JSX.Element {
   const [settings, setSettings] = useAtom(taskSoundSettingsAtom)
   const [notice, setNotice] = useState('')
 
+  /** 声音偏好写 localStorage 即生效；统一补一条合并后的轻提示，确认已落盘。 */
+  function update(next: (current: TaskSoundSettingsState) => TaskSoundSettingsState): void {
+    setSettings(next)
+    notifySettingsSaved()
+  }
+
   function setCue(cue: TaskCue, enabled: boolean): void {
-    setSettings((current) => ({
+    update((current) => ({
       ...current,
       cues: { ...current.cues, [cue]: enabled },
     }))
   }
 
   function setTone(cue: TaskCue, toneId: string): void {
-    setSettings((current) => ({
+    update((current) => ({
       ...current,
       tones: { ...current.tones, [cue]: toneId },
     }))
@@ -52,7 +59,7 @@ export function TaskSoundSettings(): React.JSX.Element {
             aria-label={settings.enabled ? '关闭提示音' : '开启提示音'}
             onClick={() => {
               if (!settings.enabled) void unlockTaskSound()
-              setSettings((current) => ({ ...current, enabled: !current.enabled }))
+              update((current) => ({ ...current, enabled: !current.enabled }))
             }}
           />
         </div>
@@ -143,7 +150,7 @@ export function TaskSoundSettings(): React.JSX.Element {
               aria-checked={settings.systemNotification}
               aria-label={settings.systemNotification ? '关闭系统通知' : '开启系统通知'}
               onClick={() =>
-                setSettings((current) => ({ ...current, systemNotification: !current.systemNotification }))
+                update((current) => ({ ...current, systemNotification: !current.systemNotification }))
               }
             />
           </div>

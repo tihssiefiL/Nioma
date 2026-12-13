@@ -503,6 +503,8 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
   const [askedIds, setAskedIds] = useState<string[]>([])
   /** 专家调整弹窗里勾选的阵容；null 表示未打开。 */
   const [rosterDraft, setRosterDraft] = useState<string[] | null>(null)
+  /** 阵容弹窗内的错误：页面级错误会被弹窗盖住，保存失败必须就地显示。 */
+  const [rosterError, setRosterError] = useState<string | null>(null)
   const [note, setNote] = useState('')
   const [showNote, setShowNote] = useState(false)
   const [experts, setExperts] = useState<Record<string, ExpertProfile>>({})
@@ -641,6 +643,18 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
     [state],
   )
   const retryable = retryableTasks.length
+  // 快照与当前设置不一致的专家（改名/改指令）：提示，但不自动替换角色。
+  const outdatedIds = useMemo(() => {
+    const snapshot = new Map((state?.expertsSnapshot ?? []).map((item) => [item.id, item]))
+    const out = new Set<string>()
+    for (const [id, snap] of snapshot) {
+      const current = experts[id]
+      if (!current) continue
+      if (current.name !== snap.name || current.systemPrompt !== snap.systemPrompt) out.add(id)
+    }
+    return out
+  }, [state, experts])
+
   // 暂停时还有任务在跑：继续要先等这一波结束。
   const inFlightTasks = useMemo(
     () =>
@@ -736,10 +750,28 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
 
   async function applyRoster(): Promise<void> {
     if (!rosterDraft) return
-    await act(() => window.nioma.analysis.setExperts(session.id, rosterDraft))
-    setRosterDraft(null)
-    // 阵容变了，之前勾选的「问谁」可能已不在阵容里：清空回到「问全部」。
-    setAskedIds([])
+    // 本地专家列表加载成功时，先剔掉已不存在的 id：服务端 resolveExperts 会
+    // 因此报「专家不存在」，而那个错误原来被弹窗遮住，看起来就是「保存不了」。
+    const known = Object.keys(experts)
+    const next =
+      known.length > 0 ? rosterDraft.filter((id) => known.includes(id)) : rosterDraft
+    if (next.length === 0) {
+      setRosterError('至少保留一位专家；阵容里剩下的专家可能已不存在。')
+      return
+    }
+
+    setBusy(true)
+    setRosterError(null)
+    try {
+      setState(await window.nioma.analysis.setExperts(session.id, next))
+      setRosterDraft(null)
+      setAskedIds([])
+    } catch (failure) {
+      setRosterError(formatIpcError(failure, '保存阵容失败'))
+    } finally {
+      setBusy(false)
+      void load()
+    }
   }
 
   function startTaskEdit(task: ImplementationTask): void {
@@ -975,6 +1007,41 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
               </section>
             ) : null}
 
+            {state.retiredExperts && state.retiredExperts.length > 0 ? (
+              <section className="analysis-section">
+                <h4>已失效专家（{state.retiredExperts.length}）</h4>
+                <p className="muted">
+                  这些专家已从配置里删除或不再是内置角色，本次分析不再使用它们；它们的旧提案仍保留在下方「已移除专家」里。
+                </p>
+                <ul className="analysis-list">
+                  {state.retiredExperts.map((item) => (
+                    <li key={item.id}>
+                      {item.name}
+                      <span className="muted">
+                        （
+                        {item.reason === 'legacy'
+                          ? '旧版内置专家'
+                          : item.reason === 'disabled'
+                            ? '已停用'
+                            : '已删除'}
+                        ）
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => {
+                    setRosterError(null)
+                    setRosterDraft([...state.expertIds])
+                  }}
+                >
+                  重新选择专家
+                </button>
+              </section>
+            ) : null}
+
             <section className="analysis-section">
               <h4>专家提案（{evidence}/{state.expertIds.length}）</h4>
               <div className="analysis-tabs" role="tablist" aria-label="专家提案">
@@ -1012,6 +1079,9 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                       <span className="analysis-tab-label">{label}</span>
                       {staleIds.has(id) ? (
                         <span className="analysis-tab-stale">沿用</span>
+                      ) : null}
+                      {outdatedIds.has(id) ? (
+                        <span className="analysis-tab-stale">配置已更新</span>
                       ) : null}
                     </button>
                   )
@@ -1245,7 +1315,7 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                 aria-label="指定回答的专家"
               />
               <span className="muted">
-                留空表示问全部；只问部分时，其余专家会标「沿用」且不计入新一轮结论。
+                留空 = 问全部；只问部分时，其余专家标「沿用」。
               </span>
             </div>
             <div className="analysis-ask-row">
@@ -1267,7 +1337,10 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
               <button
                 type="button"
                 className="ghost"
-                onClick={() => setRosterDraft([...(state?.expertIds ?? [])])}
+                onClick={() => {
+                  setRosterError(null)
+                  setRosterDraft([...(state?.expertIds ?? [])])
+                }}
                 disabled={working}
                 title="调整参与评估的专家阵容"
               >
@@ -1275,7 +1348,7 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
               </button>
               <button
                 type="button"
-                className="ghost"
+                className="ghost analysis-send"
                 onClick={() => void ask()}
                 disabled={working || !question.trim() || rounds >= MAX_ANALYSIS_ROUNDS}
               >
@@ -1285,7 +1358,29 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
           </div>
         ) : null}
 
+        {/* 阶段提示单独一行，不混在按钮里：按钮行只放动作，扫一眼就知道能点什么。 */}
+        {stage === 'executing' || stage === 'paused' || stage === 'verifying' ? (
+          <p className="muted analysis-actions-hint">
+            {stage === 'executing'
+              ? '正在按计划派发执行任务…'
+              : stage === 'paused'
+                ? inFlightTasks > 0
+                  ? '当前波次还在执行，结束后才能继续。'
+                  : '已暂停，可以继续或取消。'
+                : '任务已全部跑完，核对执行报告后确认验收。'}
+          </p>
+        ) : null}
+
         <div className="analysis-action-row">
+          {/* 危险操作单独靠左，远离主按钮，避免误点。 */}
+          <div className="analysis-action-group">
+            {stage !== 'cancelled' && stage !== 'approved' && stage !== 'completed' ? (
+              <button type="button" className="ghost danger" onClick={() => void cancel()}>
+                {stage === 'executing' || stage === 'verifying' ? '终止执行' : '取消分析'}
+              </button>
+            ) : null}
+          </div>
+          <div className="analysis-action-group analysis-action-group-end">
           {stage === 'analyzing' || stage === 'failed' ? (
             <>
               <button
@@ -1353,7 +1448,6 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
 
           {stage === 'executing' ? (
             <>
-              <span className="muted">正在按计划派发执行任务…</span>
               <button
                 type="button"
                 className="ghost"
@@ -1368,9 +1462,6 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
 
           {stage === 'paused' ? (
             <>
-              <span className="muted">
-                {inFlightTasks > 0 ? '当前波次还在执行，结束后才能继续…' : '已暂停，可以继续或取消。'}
-              </span>
               <button
                 type="button"
                 className="ghost"
@@ -1394,7 +1485,6 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
 
           {stage === 'verifying' ? (
             <>
-              <span className="muted">任务已全部跑完，核对执行报告后确认验收。</span>
               <button type="button" className="ghost" onClick={() => void exportPlan()}>
                 导出计划
               </button>
@@ -1435,15 +1525,10 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                   : '重试失败或阻塞的任务；不会自动重试'
               }
             >
-              {stage === 'cancelled' ? `继续执行（${retryable}）` : `重试失败任务（${retryable}）`}
+            {stage === 'cancelled' ? `继续执行（${retryable}）` : `重试失败任务（${retryable}）`}
             </button>
           ) : null}
-
-          {stage !== 'cancelled' && stage !== 'approved' && stage !== 'completed' ? (
-            <button type="button" className="ghost danger" onClick={() => void cancel()}>
-              {stage === 'executing' || stage === 'verifying' ? '终止执行' : '取消分析'}
-            </button>
-          ) : null}
+          </div>
         </div>
       </footer>
 
@@ -1689,7 +1774,7 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
         open={rosterDraft !== null}
         onClose={() => setRosterDraft(null)}
         title="调整参与专家"
-        description="改动只影响之后的讨论与计划生成；已有提案会保留，分析阶段始终只读。"
+        description="改动只影响之后的讨论与计划生成；已有提案会保留，分析阶段始终只读。保存时按当前设置刷新这些专家的快照。"
         size="lg"
         footer={
           <>
@@ -1718,6 +1803,17 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                 已选 {rosterDraft.length} / {MAX_EXPERTS_PER_ANALYSIS}
               </span>
             </div>
+            {rosterError ? <p className="analysis-error">{rosterError}</p> : null}
+            {(() => {
+              const known = Object.keys(experts)
+              if (known.length === 0) return null
+              const missing = rosterDraft.filter((id) => !known.includes(id))
+              return missing.length > 0 ? (
+                <p className="muted">
+                  阵容里有 {missing.length} 位专家已不在列表里（被删除或停用），保存时会自动移除。
+                </p>
+              ) : null
+            })()}
             <ExpertPicker
               experts={Object.values(experts)}
               selected={rosterDraft}

@@ -121,11 +121,12 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
       name: 'page_open',
       label: '打开页面',
       description:
-        '打开一个页面（每会话单页，重复调用会替换当前页面）。url 与 path 二选一：' +
+        '打开一个页面（每次调用新开标签；同一地址已打开时切到已有标签，标签数超过上限会回收最久未用的，' +
+        '要回到之前打开过的页面用 page_tabs 切换）。url 与 path 二选一：' +
         'url 支持 http/https，裸域名按 https，localhost:端口按 http（本地 dev server）；' +
         'path 是项目内已授权的 HTML 文件或含 index.html 的目录（走 nioma-page:// token 加载）。' +
         '打开后先 page_observe 看结构，再决定后续操作。',
-      promptSnippet: 'page_open(url | path, viewport?) — 打开页面（单页，重复调用即替换）',
+      promptSnippet: 'page_open(url | path, viewport?) — 打开页面（新开标签，同地址切过去）',
       parameters: Type.Object({
         url: Type.Optional(Type.String({ description: '页面地址；裸域名按 https，localhost 按 http 打开' })),
         path: Type.Optional(Type.String({ description: '项目内 HTML 文件或含 index.html 的目录（绝对路径，需已授权）' })),

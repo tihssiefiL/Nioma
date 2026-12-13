@@ -9,10 +9,9 @@ import {
 import { createEmptyMcpForm, formFromServer, type McpFormState } from '../lib/mcp-form'
 import { Checkbox, confirm } from '../ui'
 import { McpServerForm } from './McpServerForm'
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : '操作失败'
-}
+import { settingsFormDirtyAtom } from '../atoms/app-view-atoms'
+import { formatIpcError } from '../lib/ipc-error'
+import { confirmDiscardUnsaved } from '../lib/settings-feedback'
 
 /**
  * MCP server management. Like the channel panel, the list is one page and
@@ -21,13 +20,15 @@ function errorMessage(error: unknown): string {
  * connection rather than stored.
  */
 export function McpPanel(): React.JSX.Element {
-  const { servers, errors: fileErrors } = useAtomValue(mcpSnapshotAtom)
+  const { servers, errors: fileErrors, loaded } = useAtomValue(mcpSnapshotAtom)
   const refreshMcp = useSetAtom(refreshMcpAtom)
   const applySnapshot = useSetAtom(applyMcpSnapshotAtom)
   const [form, setForm] = useState<McpFormState | null>(null)
   const [error, setError] = useState('')
   const [testingName, setTestingName] = useState<string | null>(null)
   const [probes, setProbes] = useState<Record<string, McpProbeResult>>({})
+  const formDirty = useAtomValue(settingsFormDirtyAtom)
+  const setFormDirty = useSetAtom(settingsFormDirtyAtom)
 
   useEffect(() => {
     void refresh()
@@ -37,8 +38,18 @@ export function McpPanel(): React.JSX.Element {
     try {
       await refreshMcp()
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
+  }
+
+  /** 子页返回/取消：脏表单先确认，不能静默丢草稿。 */
+  async function closeForm(): Promise<void> {
+    if (formDirty) {
+      const ok = await confirmDiscardUnsaved()
+      if (!ok) return
+      setFormDirty(false)
+    }
+    setForm(null)
   }
 
   async function toggle(server: McpServerConfig, enabled: boolean): Promise<void> {
@@ -46,7 +57,7 @@ export function McpPanel(): React.JSX.Element {
     try {
       applySnapshot(await window.nioma.mcp.save({ ...server, enabled }))
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -68,7 +79,7 @@ export function McpPanel(): React.JSX.Element {
         return next
       })
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(formatIpcError(cause))
     }
   }
 
@@ -80,7 +91,7 @@ export function McpPanel(): React.JSX.Element {
     } catch (cause) {
       setProbes((previous) => ({
         ...previous,
-        [server.name]: { ok: false, message: errorMessage(cause), tools: [] },
+        [server.name]: { ok: false, message: formatIpcError(cause), tools: [] },
       }))
     } finally {
       setTestingName(null)
@@ -95,7 +106,7 @@ export function McpPanel(): React.JSX.Element {
             <button
               type="button"
               className="ghost settings-back-link"
-              onClick={() => setForm(null)}
+              onClick={() => void closeForm()}
             >
               ← MCP 服务器
             </button>
@@ -114,7 +125,8 @@ export function McpPanel(): React.JSX.Element {
             setForm(null)
             void refresh()
           }}
-          onCancel={() => setForm(null)}
+          onCancel={() => void closeForm()}
+          onDirtyChange={setFormDirty}
         />
       </section>
     )
@@ -154,7 +166,9 @@ export function McpPanel(): React.JSX.Element {
         </div>
       ) : null}
 
-      {servers.length === 0 ? (
+      {!loaded ? (
+        <p className="muted">正在读取 MCP 服务器…</p>
+      ) : servers.length === 0 ? (
         <div className="empty">
           <p>还没有配置 MCP 服务器。</p>
           <p className="muted">

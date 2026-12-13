@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import type { AnalysisState } from '@nioma/protocol'
+import type { AnalysisState, ExpertProfile } from '@nioma/protocol'
 import { ConfirmHost } from '../ui'
 import { AnalysisFlow } from './AnalysisFlow'
 
@@ -100,11 +100,36 @@ interface Bridge {
   cancel: ReturnType<typeof vi.fn>
   startExecution: ReturnType<typeof vi.fn>
   retryTasks: ReturnType<typeof vi.fn>
+  retryProposal: ReturnType<typeof vi.fn>
+  setExperts: ReturnType<typeof vi.fn>
+  revokeApproval: ReturnType<typeof vi.fn>
+  pause: ReturnType<typeof vi.fn>
+  resume: ReturnType<typeof vi.fn>
+  acceptVerification: ReturnType<typeof vi.fn>
   exportMarkdown: ReturnType<typeof vi.fn>
   onChanged: ReturnType<typeof vi.fn>
 }
 
-function installBridge(seed: AnalysisState): Bridge {
+/** 最小可用的专家档案：只有 id/name 参与断言，其余给空值。 */
+function expert(id: string, name: string): ExpertProfile {
+  return {
+    id,
+    name,
+    description: '',
+    category: 'engineering',
+    systemPrompt: '',
+    capabilities: [],
+    limitations: [],
+    allowedTools: [],
+    writeScope: 'readonly',
+    enabled: true,
+    builtin: false,
+    createdAt: 1,
+    updatedAt: 1,
+  } as ExpertProfile
+}
+
+function installBridge(seed: AnalysisState, experts: ExpertProfile[] = []): Bridge {
   const bridge: Bridge = {
     state: vi.fn(async () => seed),
     ask: vi.fn(async () => seed),
@@ -116,13 +141,19 @@ function installBridge(seed: AnalysisState): Bridge {
     cancel: vi.fn(async () => seed),
     startExecution: vi.fn(async () => seed),
     retryTasks: vi.fn(async () => seed),
+    retryProposal: vi.fn(async () => seed),
+    setExperts: vi.fn(async () => seed),
+    revokeApproval: vi.fn(async () => seed),
+    pause: vi.fn(async () => seed),
+    resume: vi.fn(async () => seed),
+    acceptVerification: vi.fn(async () => seed),
     exportMarkdown: vi.fn(async () => ({ saved: false })),
     onChanged: vi.fn(() => () => undefined),
   }
   Object.defineProperty(window, 'nioma', {
     configurable: true,
     writable: true,
-    value: { analysis: { ...bridge, experts: { list: vi.fn(async () => []) } } },
+    value: { analysis: { ...bridge, experts: { list: vi.fn(async () => experts) } } },
   })
   return bridge
 }
@@ -222,6 +253,46 @@ describe('AnalysisFlow', () => {
 
     await waitFor(() => expect(bridge.ask).toHaveBeenCalledWith({ sessionId: 's1', question: '接口改动面多大？' }))
     expect(box.value).toBe('')
+  })
+
+  // 阵容弹窗：打开时反显当前专家，改动后能保存。
+  it('opens the roster with current experts preselected and saves a change', async () => {
+    const bridge = installBridge(state(), [
+      expert('e1', '前端专家'),
+      expert('e2', '服务端专家'),
+      expert('e3', '测试专家'),
+    ])
+    render(<AnalysisFlow session={session} />)
+    await waitFor(() => expect(screen.getByText('等待确认')).toBeTruthy())
+
+    fireEvent.click(screen.getByRole('button', { name: /专家（2）/ }))
+    const dialog = await screen.findByRole('dialog')
+    const cards = await within(dialog).findAllByRole('checkbox')
+    expect(cards).toHaveLength(3)
+    // 角色多了以后选择器按分类分组：分组标题必须在，否则十位专家又是一面墙。
+    expect(within(dialog).getByText('研发与工程')).toBeTruthy()
+    // 反显：阵容内的 e1/e2 应为勾选态。
+    expect(cards.filter((card) => card.getAttribute('aria-checked') === 'true')).toHaveLength(2)
+
+    // 取消 e1 后保存，只提交 e2。
+    fireEvent.click(cards[0]!)
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存阵容' }))
+    await waitFor(() => expect(bridge.setExperts).toHaveBeenCalledWith('s1', ['e2']))
+  })
+
+  // 阵容里残留已删除的专家：提示并移除，否则服务端会报「专家不存在」且错误被弹窗遮住。
+  it('drops experts that no longer exist when saving the roster', async () => {
+    const bridge = installBridge(state(), [expert('e2', '服务端专家')])
+    render(<AnalysisFlow session={session} />)
+    await waitFor(() => expect(screen.getByText('等待确认')).toBeTruthy())
+
+    fireEvent.click(screen.getByRole('button', { name: /专家（2）/ }))
+    const dialog = await screen.findByRole('dialog')
+    await within(dialog).findAllByRole('checkbox')
+    expect(within(dialog).getByText(/1 位专家已不在列表里/)).toBeTruthy()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存阵容' }))
+    await waitFor(() => expect(bridge.setExperts).toHaveBeenCalledWith('s1', ['e2']))
   })
 
   it('drafts a plan and disables the button when there is no usable proposal', async () => {

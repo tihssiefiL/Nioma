@@ -58,6 +58,13 @@ export interface TurnRecord {
    * 界面据此不显示，而不是猜一个当前模型填上。
    */
   modelId?: string
+  /**
+   * 本轮由 `#专家` 触发的顾问建议。
+   *
+   * 随轮次落盘：刷新后仍能看到「这一轮参考了谁的意见」。专家只给建议，
+   * 实施仍由主 Agent 完成。
+   */
+  advisor?: { expertName: string; advice: string }
   changes: ChangedFile[]
   /** Explicit session attachments selected for this turn (without file data). */
   attachments?: AttachmentInfo[]
@@ -179,6 +186,8 @@ export const SESSION_IPC = {
   SET_MCP: 'session:setMcp',
   /** 绑定对话显式指定的技能（强信号，非白名单）；仅 Agent 会话，下一轮生效。 */
   SET_SKILL_PINS: 'session:setSkillPins',
+  /** 会话级顾问：每轮先由这位专家给建议；null 表示清除。 */
+  SET_EXPERT: 'session:setExpert',
   /** 手动归档 / 取消归档；不碰 updatedAt，活跃时间不是用户操作时间。 */
   SET_ARCHIVED: 'session:setArchived',
   /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */
@@ -231,6 +240,18 @@ export interface SessionRewindResult {
   turns: TurnRecord[]
   /** 本次从当前分支移走的轮数，用于提示文案。 */
   dropped: number
+}
+
+/**
+ * 删除会话的结果。
+ *
+ * 删除是级联的：需求分析的主对话被删时，它名下的专家评估与任务执行子会话
+ * 一并移除（否则只剩一堆挂在不存在的父会话下的孤儿会话）。返回真实移除的 id
+ * 而不是让渲染层自己算，是为了两边不可能不一致：渲染层按它清缓存、切会话。
+ */
+export interface SessionRemoveResult {
+  /** 实际移除的会话 id，第一个是请求删除的那个；会话本就不存在时为空。 */
+  removed: string[]
 }
 
 /**

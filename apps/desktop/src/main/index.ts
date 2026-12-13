@@ -1,7 +1,7 @@
 import './bootstrap'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, shell } from 'electron'
+import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell } from 'electron'
 import { IPC } from '@nioma/protocol'
 import {
   ANALYSIS_PUSH,
@@ -72,6 +72,8 @@ import { ProjectWatcher } from './services/project-watcher'
 import { MemoryStore } from './services/memory-store'
 import { SkillStore } from './services/skill-store'
 import { UiPrefsStore } from './services/ui-prefs-store'
+import { resolveWindowPosition } from './services/window-placement'
+import { applyWindowState, readWindowState } from './services/window-state'
 import { FileSecretStore } from './storage/file-secret-store'
 import { webSearch } from './services/web-search'
 import { PageSessionService } from './services/page-session'
@@ -172,12 +174,27 @@ function isExternalUrl(url: string): boolean {
 }
 
 function createWindow(): BrowserWindow {
-  // 上次的窗口尺寸在创建时就恢复，而不是等渲染层挂载后再 resize——
-  // 那样会先按出厂尺寸画一帧再跳一次。
+  // 上次的窗口尺寸与位置在创建时就恢复，而不是等渲染层挂载后再 resize——
+  // 那样会先按出厂尺寸画一帧再跳一次。位置先过一道可见性判断：拔掉外接屏之后
+  // 记住的坐标可能落在任何显示器之外，那就不要它，让系统居中。
   const storedBounds = uiPrefs?.get().windowBounds
+  const storedState = uiPrefs?.get().windowState
+  const storedPosition =
+    storedBounds?.x !== undefined && storedBounds?.y !== undefined
+      ? resolveWindowPosition(
+          {
+            x: storedBounds.x,
+            y: storedBounds.y,
+            width: storedBounds.width,
+            height: storedBounds.height,
+          },
+          screen.getAllDisplays().map((display) => display.workArea),
+        )
+      : null
   const win = new BrowserWindow({
     width: storedBounds?.width ?? 1200,
     height: storedBounds?.height ?? 800,
+    ...(storedPosition ?? {}),
     minWidth: 900,
     minHeight: 600,
     title: 'Nioma',
@@ -213,6 +230,17 @@ function createWindow(): BrowserWindow {
     return { action: 'deny' }
   })
 
+  // 最大化/全屏是尺寸之外的一层状态，同样在首帧之前还原：双击标题栏（macOS 的
+  // Zoom）或进过 native fullscreen 之后关窗，重开应该直接回到那个状态。
+  applyWindowState(win, storedState)
+  if (storedState === 'fullscreen') {
+    // macOS 在窗口还没真正上屏时可能吞掉 setFullScreen；上屏后再确认一次。
+    // 此时已在全屏就不动它，不会把一次过渡打成两次。
+    win.once('ready-to-show', () => {
+      if (!win.isDestroyed() && !win.isFullScreen()) win.setFullScreen(true)
+    })
+  }
+
   // 缩放先设好再加载页面：首帧就是用户选的尺寸，不会先按 100% 画一帧。
   // 导航后 Chromium 偶尔会把缩放收回 100%，dom-ready 时再对一次（同值不产生跳动）。
   const applyStoredScale = (): void => {
@@ -240,27 +268,43 @@ function createWindow(): BrowserWindow {
     void win.loadFile(join(__dirname, '../renderer/index.html'))
   }
 
-  // 窗口尺寸记忆：resize 拖动期间连续触发，防抖 500ms 落盘；close 时兜底
-  // 存一次，崩溃也不至于丢掉最后一次调整。用 getNormalBounds 而不是
-  // getBounds：最大化/全屏时拿到的是退出最大化后的正常尺寸，不会把最大化
-  // 状态存成下次启动的窗口大小。存不上（脏尺寸被校验拒掉）不算致命，跳过。
+  // 窗口尺寸、位置与最大化/全屏记忆：resize/move/缩放/进退全屏都会触发，防抖
+  // 500ms 落盘；close 时兜底存一次，崩溃也不至于丢掉最后一次调整。尺寸与位置用
+  // getNormalBounds 而不是 getBounds：最大化/全屏时拿到的是还原后的正常尺寸与
+  // 位置，不会把放大后的尺寸存成下次启动的窗口大小（放大状态另存 windowState）。
+  // 存不上（脏尺寸被校验拒掉）不算致命，跳过。
   let saveBoundsTimer: NodeJS.Timeout | null = null
-  const saveWindowBounds = (): void => {
+  // 关窗开始后不再接受状态写入：macOS 退出全屏时还会补发 leave-full-screen，
+  // 那一下会把刚存下的 fullscreen 抹成 normal。
+  let closing = false
+  const saveWindowState = (): void => {
     if (!uiPrefs || win.isDestroyed()) return
     try {
-      const { width, height } = win.getNormalBounds()
-      uiPrefs.set({ windowBounds: { width, height } })
+      const { width, height, x, y } = win.getNormalBounds()
+      uiPrefs.set({
+        windowBounds: { width, height, x, y },
+        windowState: readWindowState(win),
+      })
     } catch {
       /* 尺寸落盘失败不影响窗口生命周期 */
     }
   }
-  win.on('resize', () => {
+  const scheduleSaveState = (): void => {
+    if (closing) return
     if (saveBoundsTimer) clearTimeout(saveBoundsTimer)
-    saveBoundsTimer = setTimeout(saveWindowBounds, 500)
-  })
+    saveBoundsTimer = setTimeout(saveWindowState, 500)
+  }
+  win.on('resize', scheduleSaveState)
+  win.on('move', scheduleSaveState)
+  win.on('maximize', scheduleSaveState)
+  win.on('unmaximize', scheduleSaveState)
+  win.on('enter-full-screen', scheduleSaveState)
+  win.on('leave-full-screen', scheduleSaveState)
   win.on('close', () => {
     if (saveBoundsTimer) clearTimeout(saveBoundsTimer)
-    saveWindowBounds()
+    // 先存当前状态（此刻 isFullScreen 还是 true），再挂牌停止后续写入。
+    saveWindowState()
+    closing = true
   })
 
   win.on('closed', () => {
@@ -275,8 +319,9 @@ app.whenReady().then(() => {
   uiPrefs = uiPrefsStore
 
   /**
-   * 菜单栏身份优先：菜单必须在任何窗口获得焦点之前存在，否则默认的
-   * "Electron" 菜单会闪一帧。
+   * 菜单必须在任何窗口获得焦点之前存在：macOS 上不给菜单会先闪一帧默认的
+   * "Electron" 菜单；Windows/Linux 上不装菜单则整份快捷键失效，而且系统的
+   * 默认菜单会把 Ctrl+W 直接当成“关窗口”（进而退出整个进程）。
    *
    * 菜单同时是快捷键的唯一注册点：加速键取自偏好里的覆盖表，
    * 改绑后重建一份就能立刻生效（见 registerUiIpc 的 onShortcutsChanged）。
@@ -859,6 +904,59 @@ app.whenReady().then(() => {
       }
     }
   })
+  // `#专家` 单轮引用：派一个只读子会话拿建议；它不改文件，实施仍由主 Agent 做。
+  let expertAdviceSeq = 0
+  const consultExpert = async (input: {
+    sessionId: string
+    expertId: string
+    question: string
+    /** 用户在这一段等待里按了停止：立刻取消子会话，别让它白跑。 */
+    signal?: AbortSignal
+  }): Promise<{ expertName: string; advice: string } | null> => {
+    const expert = expertStore.get(input.expertId)
+    if (!expert) return null
+    const runId = `expert-advice-${++expertAdviceSeq}`
+    // 咨询发生在主 run 之前，界面此刻没有任何可依附的 run；先告诉渲染层「在等谁」，
+    // 否则这一段（可能十几秒）在会话里就是一片空白。
+    queueEvent({
+      kind: 'event',
+      type: 'expert.consulting',
+      sessionId: input.sessionId,
+      expertName: expert.name,
+    })
+    const cancel = (): void => {
+      void delegation.cancelForRun(runId)
+    }
+    input.signal?.addEventListener('abort', cancel, { once: true })
+    if (input.signal?.aborted) cancel()
+    try {
+      const outcomes = await delegation.delegateWith({
+        sessionId: input.sessionId,
+        runId,
+        items: [
+          {
+            task: [
+              '你是顾问，只给建议：不要修改任何文件，也不要派发子会话。',
+              '主 Agent 会自己回答用户并动手实施，你不需要替它把整件事答完；',
+              '只给那些它容易漏掉的判断、风险与取舍，让人看了能立刻做决定。',
+              '',
+              input.question.trim(),
+            ].join('\n'),
+            title: `咨询：${expert.name}`,
+            expectedOutput: '建议、风险与取舍',
+          },
+        ],
+        policy: { writeScope: 'readonly', rolePrompt: expert.systemPrompt },
+        timeoutMs: 180_000,
+      })
+      const outcome = outcomes[0]
+      if (!outcome || outcome.status !== 'done' || !outcome.output.trim()) return null
+      return { expertName: expert.name, advice: outcome.output.trim() }
+    } finally {
+      input.signal?.removeEventListener('abort', cancel)
+    }
+  }
+
   registerAgentIpc(
     channelService,
     projectStore,
@@ -877,6 +975,7 @@ app.whenReady().then(() => {
     (runId) => delegation.cancelForRun(runId),
     runSnapshots,
     queueEvent,
+    consultExpert,
   )
   registerProjectIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()))
   registerAttachmentIpc(attachmentService, projectStore)
@@ -893,6 +992,7 @@ app.whenReady().then(() => {
     runtime,
     sessionRunning,
     pageService,
+    (sessionId) => analysisService.isRunning(sessionId),
   )
   // 定时任务：只在应用运行时触发，触发的是普通 Agent 轮次（授权仍来自项目）。
   const scheduler = new Scheduler({
@@ -1037,5 +1137,8 @@ app.on('before-quit', () => {
 })
 
 app.on('window-all-closed', () => {
+  // 单窗口应用：Windows/Linux 关掉窗口就等于关掉程序（macOS 留在菜单栏）。
+  // 「关闭窗口」占 ⇧⌘W / Ctrl+Shift+W，⌘W / Ctrl+W 归预览标签——Windows 上
+  // 这条尤其重要：默认菜单的 close 角色曾在 Ctrl+W 上把整个进程关掉（见 app-menu.ts）。
   if (process.platform !== 'darwin') app.quit()
 })

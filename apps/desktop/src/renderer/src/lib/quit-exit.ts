@@ -3,19 +3,45 @@ import { QUIT_CONFIRM_MS } from '@nioma/protocol'
 type ModifierState = Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'key'>
 
 /**
- * ⌘Q 退出确认的按键判定：必须恰好是 ⌘Q。
+ * 退出键的主修饰键：macOS 是 ⌘，其它平台是 Ctrl。
  *
- * 叠加 Ctrl/Alt/Shift 的组合不算——那些是别的系统/应用快捷键，不能被误判成
+ * 退出项在菜单里不挂加速键（挂了按键就到不了渲染层，见 app-menu.ts），
+ * 所以键位由这里自己判定，必须和平台上的习惯键一致。
+ */
+function quitModifierPressed(event: ModifierState, platform: string): boolean {
+  if (platform === 'darwin') return event.metaKey && !event.ctrlKey
+  return event.ctrlKey && !event.metaKey
+}
+
+/** 退出键的人读写法：macOS 用 ⌘Q，其余平台用 Ctrl+Q（与快捷键表同一套显示习惯）。 */
+export function quitKeyLabel(platform: string): string {
+  return platform === 'darwin' ? '⌘Q' : 'Ctrl+Q'
+}
+
+/**
+ * 退出确认的按键判定：必须恰好是 ⌘Q（macOS）/ Ctrl+Q（Windows、Linux）。
+ *
+ * 叠加 Alt/Shift 的组合不算——那些是别的系统/应用快捷键，不能被误判成
  * 退出确认，否则用户按 ⌘⇧Q 也会开始计时。
  */
-export function isQuitExitKey(event: ModifierState): boolean {
+export function isQuitExitKey(event: ModifierState, platform: string = 'darwin'): boolean {
   return (
-    event.metaKey &&
-    !event.ctrlKey &&
+    quitModifierPressed(event, platform) &&
     !event.altKey &&
     !event.shiftKey &&
     (event.key === 'q' || event.key === 'Q')
   )
+}
+
+/**
+ * 是否松开了参与退出的键（主修饰键或 Q 本身）。
+ *
+ * 长按模式松手即取消；macOS 上还要认 Meta，Windows 上是 Control——
+ * 只认 Q 的话“先松 ⌘ 再松 Q”会留在计时状态里。
+ */
+export function isQuitReleaseKey(event: Pick<KeyboardEvent, 'key'>, platform: string): boolean {
+  if (event.key === 'q' || event.key === 'Q') return true
+  return event.key === (platform === 'darwin' ? 'Meta' : 'Control')
 }
 
 /**

@@ -27,6 +27,8 @@ export interface ChatMessage {
    * “当前模型”会与历史里其它轮次的回答对不上。缺省表示这轮没有记录（旧日志）。
    */
   modelId?: string
+  /** 本轮由 `#专家` 触发的顾问建议；随轮次恢复，刷新后仍可见。 */
+  advisor?: { expertName: string; advice: string }
   /** Explicit attachments sent with this user turn; restored with history. */
   attachments?: AttachmentInfo[]
   /**

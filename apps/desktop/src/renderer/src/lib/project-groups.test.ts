@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest'
 import type { ProjectInfo } from '@nioma/protocol'
 import { pickActiveProject, splitProjects } from './project-groups'
 
-function project(id: string, archived?: boolean): ProjectInfo {
-  return { id, name: id, root: `/proj/${id}`, createdAt: 0, updatedAt: 0, archived }
+function project(id: string, archived?: boolean, updatedAt = 0): ProjectInfo {
+  return { id, name: id, root: `/proj/${id}`, createdAt: 0, updatedAt, archived }
 }
 
 describe('splitProjects', () => {
@@ -30,8 +30,24 @@ describe('splitProjects', () => {
 })
 
 describe('pickActiveProject', () => {
-  it('prefers the first recent project over an archived one', () => {
+  it('prefers a recent project over an archived one', () => {
     expect(pickActiveProject([project('a', true), project('b')])?.id).toBe('b')
+  })
+
+  it('picks the project with the latest activity, not the first imported', () => {
+    const projects = [project('a', false, 1_000), project('b', false, 5_000), project('c', false, 3_000)]
+    expect(pickActiveProject(projects)?.id).toBe('b')
+    // 列表顺序本身不变：默认选中按活动挑，侧栏不因聊天而重排。
+    expect(projects.map((item) => item.id)).toEqual(['a', 'b', 'c'])
+  })
+
+  it('ignores archived projects even when they were touched most recently', () => {
+    const projects = [project('a', false, 1_000), project('b', true, 9_000)]
+    expect(pickActiveProject(projects)?.id).toBe('a')
+  })
+
+  it('keeps list order when activity stamps tie', () => {
+    expect(pickActiveProject([project('a', false, 7), project('b', false, 7)])?.id).toBe('a')
   })
 
   it('falls back to the archive group when every project is archived', () => {

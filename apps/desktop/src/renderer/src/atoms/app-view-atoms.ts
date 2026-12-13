@@ -35,3 +35,12 @@ export type SettingsSection =
   | 'ui'
 
 export const settingsSectionAtom = atom<SettingsSection>('appearance')
+
+/**
+ * 设置页子页表单（添加/编辑渠道、MCP 服务器）是否有未保存修改。
+ *
+ * 表单状态在面板组件里，切分区会随 key={section} 重挂载直接丢掉；
+ * SettingsView 在切分区/返回前读这个 atom 决定要不要先弹确认。
+ * 表单挂载时上报、卸载时清零，见 ChannelForm / McpServerForm 的 onDirtyChange。
+ */
+export const settingsFormDirtyAtom = atom<boolean>(false)
