@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import type { AnalysisState, ExpertProfile } from '@nioma/protocol'
+import { getDefaultStore } from 'jotai'
+import type { AnalysisBudget, AnalysisState, ExpertProfile } from '@nioma/protocol'
+import { DEFAULT_ANALYSIS_BUDGET } from '@nioma/protocol'
 import { ConfirmHost } from '../ui'
+import { confirmRequestAtom } from '../ui/Modal'
 import { AnalysisFlow } from './AnalysisFlow'
 
 function state(overrides: Partial<AnalysisState> = {}): AnalysisState {
@@ -95,6 +98,9 @@ interface Bridge {
   draftPlan: ReturnType<typeof vi.fn>
   questions: ReturnType<typeof vi.fn>
   editTask: ReturnType<typeof vi.fn>
+  editTasks: ReturnType<typeof vi.fn>
+  budget: ReturnType<typeof vi.fn>
+  setBudget: ReturnType<typeof vi.fn>
   approve: ReturnType<typeof vi.fn>
   requestChanges: ReturnType<typeof vi.fn>
   cancel: ReturnType<typeof vi.fn>
@@ -136,6 +142,12 @@ function installBridge(seed: AnalysisState, experts: ExpertProfile[] = []): Brid
     draftPlan: vi.fn(async () => seed),
     questions: vi.fn(async () => seed),
     editTask: vi.fn(async () => seed),
+    editTasks: vi.fn(async () => seed),
+    budget: vi.fn(async () => DEFAULT_ANALYSIS_BUDGET),
+    setBudget: vi.fn(async (patch: Partial<AnalysisBudget>) => ({
+      ...DEFAULT_ANALYSIS_BUDGET,
+      ...patch,
+    })),
     approve: vi.fn(async () => seed),
     requestChanges: vi.fn(async () => seed),
     cancel: vi.fn(async () => seed),
@@ -172,6 +184,12 @@ const session = {
 }
 
 afterEach(cleanup)
+
+// confirm 请求存在全局 atom 里：上一个用例没关掉的弹框会漏到下一个用例，
+// 让「弹窗已关闭」这类断言莫名其妙地失败。
+beforeEach(() => {
+  getDefaultStore().set(confirmRequestAtom, null)
+})
 
 describe('AnalysisFlow', () => {
   it('renders proposals, the plan version and the task list', async () => {
@@ -461,5 +479,178 @@ describe('AnalysisFlow', () => {
       taskId: 't1',
       patch: { title: '加筛选面板' },
     })
+  })
+
+  /** 两项待确认任务：批量编辑要能看出「攒了两项、只提交一次」。 */
+  function twoTasks(): AnalysisState {
+    const base = state()
+    const first = base.plan!.plan.tasks[0]!
+    return {
+      ...base,
+      plan: {
+        ...base.plan!,
+        plan: {
+          ...base.plan!.plan,
+          tasks: [first, { ...first, id: 't2', title: '补测试', objective: '覆盖筛选' }],
+        },
+      },
+    }
+  }
+
+  async function editNth(index: number, title: string): Promise<void> {
+    fireEvent.click(screen.getAllByRole('button', { name: '编辑' })[index]!)
+    const dialogs = await screen.findAllByRole('dialog')
+    const dialog = dialogs.at(-1)!
+    fireEvent.change(within(dialog).getByLabelText('标题'), { target: { value: title } })
+    fireEvent.click(within(dialog).getByRole('button', { name: '存入草稿' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  }
+
+  it('stashes batch edits locally and submits them as one call', async () => {
+    const bridge = installBridge(twoTasks())
+    render(
+      <>
+        <AnalysisFlow session={session} />
+        <ConfirmHost />
+      </>,
+    )
+
+    fireEvent.click(await screen.findByRole('checkbox', { name: /批量编辑/ }))
+    await editNth(0, '加筛选面板')
+
+    // 攒批阶段不落库、不弹确认：改 5 个任务不该产生 5 个版本。
+    expect(bridge.editTask).not.toHaveBeenCalled()
+    expect(bridge.editTasks).not.toHaveBeenCalled()
+    expect(screen.getByText('已攒 1 项修改')).toBeTruthy()
+    expect(screen.getByText('已改待提交')).toBeTruthy()
+
+    await editNth(1, '补单测')
+    expect(screen.getByText('已攒 2 项修改')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '提交修改' }))
+    const confirmTitle = await screen.findByText('提交这 2 项修改？')
+    const confirmDialog = confirmTitle.closest('[role="dialog"]') as HTMLElement
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '提交修改' }))
+
+    await waitFor(() => expect(bridge.editTasks).toHaveBeenCalledTimes(1))
+    const input = bridge.editTasks.mock.calls[0]?.[0] as {
+      sessionId: string
+      edits: Array<{ taskId: string; patch: { title: string } }>
+    }
+    expect(input.sessionId).toBe('s1')
+    expect(input.edits.map((edit) => edit.taskId)).toEqual(['t1', 't2'])
+    expect(input.edits.map((edit) => edit.patch.title)).toEqual(['加筛选面板', '补单测'])
+    expect(bridge.editTask).not.toHaveBeenCalled()
+  })
+
+  it('asks before discarding stashed drafts and leaves the plan alone', async () => {
+    const bridge = installBridge(twoTasks())
+    render(
+      <>
+        <AnalysisFlow session={session} />
+        <ConfirmHost />
+      </>,
+    )
+
+    fireEvent.click(await screen.findByRole('checkbox', { name: /批量编辑/ }))
+    await editNth(0, '加筛选面板')
+
+    fireEvent.click(screen.getByRole('button', { name: '放弃修改' }))
+    const confirmTitle = await screen.findByText('放弃这些修改？')
+    const confirmDialog = confirmTitle.closest('[role="dialog"]') as HTMLElement
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '放弃修改' }))
+
+    await waitFor(() => expect(screen.queryByText('已改待提交')).toBeNull())
+    expect(bridge.editTasks).not.toHaveBeenCalled()
+    expect(bridge.editTask).not.toHaveBeenCalled()
+  })
+
+  it('labels each evidence path as verified or not', async () => {
+    const base = state()
+    installBridge(
+      state({
+        proposals: [
+          {
+            ...base.proposals[0]!,
+            evidence: [
+              { path: 'src/a.ts', verified: true },
+              { path: 'src/b.ts', verified: false, note: '项目内找不到这个文件' },
+            ],
+          },
+          base.proposals[1]!,
+        ],
+      }),
+    )
+    render(<AnalysisFlow session={session} />)
+
+    fireEvent.click(await screen.findByRole('tab', { name: /前端专家/ }))
+    // 编造的路径和真读过的路径长得一样，不标就等于让提案凭空获得可信度。
+    expect(await screen.findByText('已核实')).toBeTruthy()
+    expect(screen.getByText('未核实')).toBeTruthy()
+    expect(screen.getByText('src/a.ts')).toBeTruthy()
+    expect(screen.getByText('项目内找不到这个文件')).toBeTruthy()
+  })
+
+  it('shows real exit codes from the independent verification', async () => {
+    installBridge(
+      state({
+        stage: 'verifying',
+        verification: {
+          at: 1,
+          status: 'failed',
+          childSessionId: 'child-v',
+          checks: [
+            { command: 'bun run test', taskId: 't1', executed: true, exitCode: 1, passed: false, summary: '2 个用例失败' },
+            { command: 'bun run typecheck', executed: false, passed: false, summary: '验收子会话没有报告这条命令' },
+          ],
+        },
+      }),
+    )
+    render(<AnalysisFlow session={session} />)
+
+    expect(await screen.findByText('独立验收')).toBeTruthy()
+    expect(screen.getByText('bun run test')).toBeTruthy()
+    expect(screen.getByText('退出码 1')).toBeTruthy()
+    expect(screen.getByText('2 个用例失败')).toBeTruthy()
+    // 没跑的命令必须标未执行，不能混进「通过」。
+    expect(screen.getAllByText('未执行').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('失败')).toBeTruthy()
+  })
+
+  it('spells out the dispatch scale before starting execution', async () => {
+    const bridge = installBridge(state({ stage: 'approved' }))
+    render(
+      <>
+        <AnalysisFlow session={session} />
+        <ConfirmHost />
+      </>,
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: '开始实施' }))
+    const confirmTitle = await screen.findByText('开始按计划实施？')
+    const dialog = confirmTitle.closest('[role="dialog"]') as HTMLElement
+    // 用户要在点下去之前看见规模：几个子会话、几波、要不要验收。
+    expect(dialog.textContent).toContain('1 项任务')
+    expect(dialog.textContent).toContain('至少 1 波')
+    expect(dialog.textContent).toContain('独立验收子会话')
+    expect(dialog.textContent).toContain('20 分钟')
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '开始实施' }))
+    await waitFor(() => expect(bridge.startExecution).toHaveBeenCalledTimes(1))
+  })
+
+  it('prefers the owner id for display and flags an expert that left the roster', async () => {
+    const base = state()
+    const task = { ...base.plan!.plan.tasks[0]!, ownerExpertId: 'e-gone', ownerAgentId: '前端专家' }
+    installBridge(
+      state({
+        plan: { ...base.plan!, plan: { ...base.plan!.plan, tasks: [task] } },
+      }),
+      [expert('e1', '前端专家')],
+    )
+    render(<AnalysisFlow session={session} />)
+
+    // id 指向的专家已不在阵容：如实标出来，而不是静默显示一个名字。
+    expect(await screen.findByText('专家已不在阵容')).toBeTruthy()
   })
 })

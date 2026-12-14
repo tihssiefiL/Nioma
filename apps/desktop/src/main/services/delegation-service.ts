@@ -412,6 +412,11 @@ export class DelegationService {
         planApproval: !readonly,
         ...(args.policy.rolePrompt ? { rolePrompt: args.policy.rolePrompt } : {}),
         ...(toolPolicy ? { toolPolicy } : {}),
+        // 命令白名单只在调用方显式给了才传：它是比工具策略更严的一层，
+        // 缺省不启用，普通子会话的命令仍走风险评估与审批。
+        ...(args.policy.commandAllowlist?.length
+          ? { commandAllowlist: args.policy.commandAllowlist }
+          : {}),
       })
       child.runId = runId
       // 等待期间批次可能已超时或已被取消：不要再把状态改回 running，

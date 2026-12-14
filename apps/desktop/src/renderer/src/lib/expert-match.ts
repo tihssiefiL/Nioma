@@ -1,4 +1,4 @@
-import type { ExpertProfile } from '@nioma/protocol'
+import type { ExpertProfile, ProjectStack } from '@nioma/protocol'
 import { MAX_EXPERTS_PER_ANALYSIS } from '@nioma/protocol'
 
 /**
@@ -135,6 +135,50 @@ const TOPIC_RULES: TopicRule[] = [
 /** 没有任何主题命中时的兜底：先把需求和取舍讲清楚。 */
 const FALLBACK_CAPABILITIES = ['product', 'requirements', 'architecture']
 
+/**
+ * 项目栈标签 → 能力标签。
+ *
+ * 画像里的 `frameworks` 本身就用能力词（frontend/backend/database…），可以直接
+ * 比对；这里补的是语言与工具。**不**把 typescript/javascript 映射成 frontend：
+ * TS 同样常用来写服务端，靠语言猜方向正是这次要修掉的误判，方向交给框架依赖说。
+ */
+const STACK_CAPABILITY_TAGS: Record<string, string[]> = {
+  java: ['backend'],
+  python: ['backend'],
+  go: ['backend'],
+  rust: ['backend'],
+  php: ['backend'],
+  ruby: ['backend'],
+  docker: ['container', 'ops'],
+  'docker-compose': ['compose', 'container'],
+  maven: ['backend'],
+  gradle: ['backend'],
+  make: ['scripting'],
+}
+
+/** 画像里的一条事实：能力标签 + 给用户看的依据。 */
+interface StackSignal {
+  tag: string
+  label: string
+}
+
+/** 把画像摊平成「标签 + 依据」；同一标签只留第一条依据，避免理由刷屏。 */
+function stackSignals(stack: ProjectStack | undefined): StackSignal[] {
+  if (!stack) return []
+  const seen = new Map<string, string>()
+  const add = (tag: string, label: string): void => {
+    if (!seen.has(tag)) seen.set(tag, label)
+  }
+  for (const item of stack.frameworks) add(item.toLowerCase(), `项目依赖 ${item}`)
+  for (const item of stack.languages) {
+    for (const tag of STACK_CAPABILITY_TAGS[item.toLowerCase()] ?? []) add(tag, `项目语言 ${item}`)
+  }
+  for (const item of stack.tools) {
+    for (const tag of STACK_CAPABILITY_TAGS[item.toLowerCase()] ?? []) add(tag, `项目使用 ${item}`)
+  }
+  return [...seen].map(([tag, label]) => ({ tag, label }))
+}
+
 /** 命中需求主题的程度；0 表示不相关。 */
 export function scoreExpert(requirement: string, expert: ExpertProfile): number {
   const text = requirement.toLowerCase()
@@ -148,37 +192,88 @@ export function scoreExpert(requirement: string, expert: ExpertProfile): number 
   return score
 }
 
+/** 一位专家的推荐结果：分数 + 为什么推荐（给用户看的依据）。 */
+export interface ExpertRecommendation {
+  id: string
+  score: number
+  reasons: string[]
+}
+
 /**
- * 按需求推荐参与评估的专家。
+ * 打分并给出理由。
  *
- * 只返回 id，不改变任何配置：预选是默认值，用户仍可自由增删。
+ * 需求命中 +2、项目栈命中 +1：用户明确说要做的事比「项目里恰好有什么」更能
+ * 决定该请谁；但栈信号能把「需求里带个页面词就把前端专家顶到第一」压下去。
+ * 两路都没命中时给 0 分，由调用方决定兜底。
+ */
+export function explainExpert(
+  requirement: string,
+  expert: ExpertProfile,
+  stack?: ProjectStack,
+): ExpertRecommendation {
+  const text = requirement.toLowerCase()
+  const caps = expert.capabilities.map((item) => item.toLowerCase())
+  const reasons: string[] = []
+  let score = 0
+
+  if (text.trim()) {
+    for (const rule of TOPIC_RULES) {
+      const hit = rule.keywords.find((keyword) => text.includes(keyword.toLowerCase()))
+      if (!hit) continue
+      if (!caps.some((cap) => rule.capabilities.includes(cap))) continue
+      score += 2
+      reasons.push(`需求提到「${hit}」`)
+    }
+  }
+
+  for (const signal of stackSignals(stack)) {
+    if (!caps.includes(signal.tag)) continue
+    score += 1
+    reasons.push(signal.label)
+  }
+
+  return { id: expert.id, score, reasons }
+}
+
+/**
+ * 按需求与项目栈推荐参与评估的专家（带理由）。
+ *
+ * 只返回建议，不改变任何配置：预选是默认值，用户仍可自由增删。
  * 需求为空时不推荐——还没说要做什么，就先塞几个人进来只会让人以为必须选。
+ */
+export function recommendExperts(
+  requirement: string,
+  experts: ExpertProfile[],
+  stack?: ProjectStack,
+  limit: number = MAX_EXPERTS_PER_ANALYSIS,
+): ExpertRecommendation[] {
+  if (!requirement.trim() || experts.length === 0 || limit <= 0) return []
+
+  const scored = experts
+    .map((expert, index) => ({ index, ...explainExpert(requirement, expert, stack) }))
+    .filter((item) => item.score > 0)
+    // 同分时保持传入顺序（内置模板在前），让结果稳定可预期。
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+
+  if (scored.length > 0) return scored.slice(0, limit).map(({ id, score, reasons }) => ({ id, score, reasons }))
+
+  // 没命中就退到「先澄清需求、再看取舍」：这比随机选一个技术专家更贴近问题。
+  return experts
+    .filter((expert) => expert.capabilities.some((cap) => FALLBACK_CAPABILITIES.includes(cap.toLowerCase())))
+    .slice(0, Math.min(2, limit))
+    .map((expert) => ({ id: expert.id, score: 0, reasons: ['先把需求与取舍讲清楚'] }))
+}
+
+/**
+ * 按需求推荐参与评估的专家（只要 id）。
+ *
+ * 保留这个入口给不关心依据的调用方；需要展示「为什么推荐」时用 `recommendExperts`。
  */
 export function recommendExpertIds(
   requirement: string,
   experts: ExpertProfile[],
   limit: number = MAX_EXPERTS_PER_ANALYSIS,
+  stack?: ProjectStack,
 ): string[] {
-  if (!requirement.trim() || experts.length === 0 || limit <= 0) return []
-
-  const scored = experts
-    .map((expert, index) => ({ expert, index, score: scoreExpert(requirement, expert) }))
-    .filter((item) => item.score > 0)
-    // 同分时保持传入顺序（内置模板在前），让结果稳定可预期。
-    .sort((a, b) => b.score - a.score || a.index - b.index)
-
-  if (scored.length > 0) {
-    const picked: string[] = []
-    for (const item of scored) {
-      if (picked.length >= limit) break
-      picked.push(item.expert.id)
-    }
-    return picked
-  }
-
-  // 没命中就退到「先澄清需求、再看取舍」：这比随机选一个技术专家更贴近问题。
-  const fallback = experts.filter((expert) =>
-    expert.capabilities.some((cap) => FALLBACK_CAPABILITIES.includes(cap.toLowerCase())),
-  )
-  return fallback.slice(0, Math.min(2, limit)).map((expert) => expert.id)
+  return recommendExperts(requirement, experts, stack, limit).map((item) => item.id)
 }

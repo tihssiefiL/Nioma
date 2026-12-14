@@ -13,6 +13,13 @@ export interface ExpertPickerProps {
   rosterIds?: string[]
   /** 按需求推荐的阵容：只做标记，不锁定选择。 */
   recommendedIds?: string[]
+  /**
+   * 推荐理由（按专家 id）。
+   *
+   * 只标「推荐」而不说为什么，用户无法判断该不该信它：推荐错了比不推荐更烦。
+   * 这里把命中的需求词与项目栈事实摆在卡片上，让人一眼看出依据。
+   */
+  reasons?: Record<string, string[]>
   /** 没有可用专家时的去处（打开设置里的专家分区）。 */
   onManage?: () => void
   disabled?: boolean
@@ -41,6 +48,7 @@ export function ExpertPicker({
   onChange,
   rosterIds,
   recommendedIds,
+  reasons,
   onManage,
   disabled = false,
 }: ExpertPickerProps): React.JSX.Element {
@@ -118,6 +126,11 @@ export function ExpertPicker({
                       {expert.capabilities.length > 0 ? expert.capabilities.join(' · ') : '未声明能力'}
                     </span>
                     <span className="expert-card-hint">{readonlyHint(expert)}</span>
+                    {reasons?.[expert.id]?.length ? (
+                      <span className="expert-card-reasons">
+                        {reasons[expert.id]?.slice(0, 3).join(' · ')}
+                      </span>
+                    ) : null}
                   </button>
                 )
               })}

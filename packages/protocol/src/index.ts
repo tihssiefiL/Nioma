@@ -216,6 +216,7 @@ export {
   ANALYSIS_REQUIREMENT_LIMIT,
   ANALYSIS_QUESTION_LIMIT,
   ANALYSIS_STAGES,
+  DEFAULT_ANALYSIS_BUDGET,
   IMPLEMENTATION_TASK_STATUSES,
   MAX_ANALYSIS_QUESTIONS,
   MAX_ANALYSIS_ROUNDS,
@@ -223,9 +224,12 @@ export {
   TASK_SKIPPED_ON_APPROVAL,
   isImplementationTaskStatus,
   resolveTaskOwnerId,
+  sanitizeAnalysisBudget,
 } from './analysis'
 export type {
   AnalysisApproval,
+  AnalysisBudget,
+  AnalysisVerification,
   ExpertBrief,
   RetiredExpert,
   RetiredExpertReason,
@@ -236,6 +240,7 @@ export type {
   AnalysisProposal,
   AnalysisStage,
   AnalysisState,
+  AnalysisTaskBatchEditInput,
   AnalysisTaskEditInput,
   AnalysisTaskPatch,
   ImplementationPlan,
@@ -243,7 +248,9 @@ export type {
   ImplementationTaskStatus,
   ImplementationWriteScope,
   PlanVersion,
+  ProposalEvidence,
   ProposalFitness,
+  VerificationCheck,
 } from './analysis'
 export {
   BUILTIN_EXPERT_PREFIX,
@@ -256,7 +263,13 @@ export {
   isExpertCategory,
   MAX_EXPERTS_PER_ANALYSIS,
 } from './expert'
-export type { ExpertCategory, ExpertInput, ExpertProfile, ExpertWriteScope } from './expert'
+export type {
+  ExpertCategory,
+  ExpertInput,
+  ExpertProfile,
+  ExpertWriteScope,
+  ProjectStack,
+} from './expert'
 export { GENERATED_MENTION_PREFIX, mentionToken, parseMention } from './mention'
 export type { MentionSource, ParsedMention } from './mention'
 export { MAX_REFERENCES, REFERENCE_IPC } from './reference'

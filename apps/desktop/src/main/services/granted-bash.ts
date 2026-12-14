@@ -9,6 +9,7 @@ import { assertInsideGrant, isInsideBase, toReal, type WorkspaceGrant } from './
 import {
   assessCommand,
   buildImpactPreview,
+  normalizeCommand,
   type CommandAssessment,
 } from './command-policy'
 import { processRegistrationPrelude, type ProcessRegistry } from './process-registry'
@@ -268,16 +269,35 @@ export function createGrantedBashTool(
   grants: WorkspaceGrant[],
   pi: PiModule,
   governance?: BashGovernance,
+  /**
+   * 命令白名单：给了它就**只**放行清单里的命令（按规范化文本精确比对）。
+   *
+   * 用于独立验收子会话这类「只该跑这几条命令」的场景。它是比风险评估更严的
+   * 一层：清单内的命令仍要过 assessCommand 与审批，清单外的一律拒绝，模型
+   * 换一条等价命令、加一个参数都跑不了。空数组与 undefined 同义（不启用）。
+   */
+  commandAllowlist?: readonly string[],
 ): ToolDefinition {
   const root = grants[0]?.root ?? '.'
   const local = pi.createLocalBashOperations()
   const sandboxed = isSandboxAvailable()
+  const allowed =
+    commandAllowlist && commandAllowlist.length > 0
+      ? new Set(commandAllowlist.map((item) => normalizeCommand(item)).filter(Boolean))
+      : undefined
 
   return pi.createBashTool(root, {
     operations: {
       exec: async (command, cwd, options) => {
         const workdir = cwd || root
         assertInsideGrant(workdir, grants)
+
+        // 白名单先于风险评估：不在清单里的命令连「要不要审批」都不必问。
+        if (allowed && !allowed.has(normalizeCommand(command))) {
+          throw new Error(
+            describeError('BLOCKED_COMMAND', '这条命令不在本次验收放行的清单里，只能执行计划申报过的命令'),
+          )
+        }
 
         const displayOptions = governance?.onCommandOutput
           ? {

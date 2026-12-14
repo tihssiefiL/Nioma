@@ -18,6 +18,8 @@ function installBridge(overrides: Record<string, unknown> = {}) {
       diagnostics: { get: vi.fn(async () => ({ environment: {} })), copy: vi.fn(async () => true), export: vi.fn(async () => ({ saved: true })) },
       memory: { list: vi.fn(async () => []), onChanged: vi.fn(() => () => {}) },
       mcp: { list: vi.fn(async () => ({ servers: [], errors: [] })) },
+      // 「关于」分区挂载时就会订阅下载进度；缺这一条会在测试收尾后抛未处理错误。
+      update: { onPush: vi.fn(() => () => {}) },
       ui: {
         get: vi.fn(async () => ({ theme: 'dark' })),
         set: vi.fn(async () => ({ theme: 'dark' })),
@@ -75,6 +77,7 @@ describe('buildSectionGroups', () => {
       'memory',
       'skills',
       'experts',
+      'analysis',
       'schedule',
       'about',
       'diagnostics',

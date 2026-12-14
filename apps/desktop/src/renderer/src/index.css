@@ -10266,6 +10266,14 @@ body.is-resizing .workspace {
   white-space: nowrap;
 }
 
+/* 推荐理由：命中的需求词与项目栈事实。比能力标签更具体，所以给它一点强调，
+   但仍压在卡片底部——它是依据，不是卡片的主角。 */
+.expert-card-reasons {
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
 .expert-picker-empty {
   margin: 0;
   font-size: 12px;
@@ -10545,6 +10553,47 @@ body.is-resizing .workspace {
 
 .analysis-approve .muted {
   margin: 0;
+}
+
+/* 批量编辑条：开关在左、攒批计数与提交在右。它是计划区的操作前提，
+   所以贴在任务列表上方，而不是混进任务行里。 */
+.analysis-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.analysis-batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* 证据与验收条目：一行里要同时放下路径/命令、状态标签与退出码，
+   所以去掉列表缩进与项目符号，改用横向排布并允许换行。 */
+.analysis-evidence,
+.analysis-checks {
+  padding-left: 0;
+  list-style: none;
+  gap: 6px;
+}
+
+.analysis-evidence > li,
+.analysis-checks > li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.analysis-evidence code,
+.analysis-checks code {
+  font-size: 11.5px;
+  word-break: break-all;
 }
 
 /* 用户消息上的顾问建议：与正文区分开，但同属这一轮。 */

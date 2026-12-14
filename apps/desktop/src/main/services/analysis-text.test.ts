@@ -5,10 +5,13 @@ import {
   buildPlanTask,
   buildProposalTask,
   buildQuestionsTask,
+  buildVerificationTask,
+  collectVerificationCommands,
   extractJsonObject,
   parsePlan,
   parseProposal,
   parseQuestions,
+  parseVerification,
   planSummary,
   renderPlanMarkdown,
 } from './analysis-text'
@@ -435,5 +438,230 @@ describe('buildQuestionsTask', () => {
       },
     ])
     expect(task.task).toContain('假设：接口先不动')
+  })
+})
+
+/** 提案证据：模型给的路径要能被宿主核实，解析层不能把说明和路径丢掉。 */
+describe('proposal evidence', () => {
+  function proposalWith(evidence: unknown): string {
+    return JSON.stringify({ understanding: '加面板', fitness: 'suitable', evidence })
+  }
+
+  it('reads both object and bare-string evidence, keeping the note', () => {
+    const parsed = parseProposal(
+      proposalWith([{ path: 'src/a.ts', note: '读过筛选逻辑' }, 'src/b.ts']),
+      expert,
+      0,
+    )
+    expect(parsed.evidence).toEqual([
+      { path: 'src/a.ts', verified: false, note: '读过筛选逻辑' },
+      { path: 'src/b.ts', verified: false },
+    ])
+  })
+
+  it('never marks evidence verified at parse time — only the host can do that', () => {
+    const parsed = parseProposal(proposalWith([{ path: 'src/a.ts', verified: true }]), expert, 0)
+    expect(parsed.evidence?.[0]?.verified).toBe(false)
+  })
+
+  it('deduplicates paths and caps the list', () => {
+    const many = Array.from({ length: 30 }, (_, index) => `src/f${index}.ts`)
+    const parsed = parseProposal(proposalWith(['src/a.ts', 'src/a.ts', ...many]), expert, 0)
+    expect(parsed.evidence?.[0]?.path).toBe('src/a.ts')
+    expect(parsed.evidence?.filter((item) => item.path === 'src/a.ts')).toHaveLength(1)
+    expect(parsed.evidence).toHaveLength(20)
+  })
+
+  it('drops entries without a usable path and ignores a non-array', () => {
+    const parsed = parseProposal(proposalWith([{ note: '没有路径' }, 42, null]), expert, 0)
+    // 没有可用证据时不写这个字段，界面就不会渲染一个空的「证据」段。
+    expect(parsed.evidence ?? []).toEqual([])
+    expect(parseProposal(proposalWith('src/a.ts'), expert, 0).evidence ?? []).toEqual([])
+  })
+
+  it('asks the expert for evidence it actually opened', () => {
+    const task = buildProposalTask('加一个筛选面板', expert)
+    expect(task.task).toContain('evidence')
+    expect(task.task).toContain('未核实')
+  })
+})
+
+/** 负责人 id：枚举约束比名字匹配可靠，解析层要校验并回填名字。 */
+describe('plan owner id', () => {
+  const roster = [
+    { id: 'e-1', name: '前端专家' },
+    { id: 'e-2', name: '后端专家' },
+  ]
+
+  it('lists the assignable ids in the coordinator prompt', () => {
+    const task = buildPlanTask('加筛选', [], undefined, [], roster)
+    expect(task.task).toContain('可指派的负责人')
+    expect(task.task).toContain('e-1 → 前端专家')
+    expect(task.task).toContain('ownerExpertId')
+  })
+
+  it('accepts a listed id and backfills the display name from it', () => {
+    const raw = JSON.stringify({
+      goal: 'x',
+      tasks: [{ title: 'A', objective: 'A', owner: '乱写的名字', ownerExpertId: 'e-2' }],
+    })
+    const plan = parsePlan(raw, 1, 1, { experts: roster })
+    expect(plan.tasks[0]?.ownerExpertId).toBe('e-2')
+    expect(plan.tasks[0]?.ownerAgentId).toBe('后端专家')
+  })
+
+  it('ignores an id outside the roster and keeps the name for fallback matching', () => {
+    const raw = JSON.stringify({
+      goal: 'x',
+      tasks: [{ title: 'A', objective: 'A', owner: '前端专家', ownerExpertId: 'e-99' }],
+    })
+    const plan = parsePlan(raw, 1, 1, { experts: roster })
+    expect(plan.tasks[0]?.ownerExpertId).toBeUndefined()
+    expect(plan.tasks[0]?.ownerAgentId).toBe('前端专家')
+  })
+
+  it('keeps the old name-only behaviour when no roster is supplied', () => {
+    const raw = JSON.stringify({ goal: 'x', tasks: [{ title: 'A', objective: 'A', owner: '前端专家' }] })
+    const plan = parsePlan(raw, 1, 1)
+    expect(plan.tasks[0]?.ownerExpertId).toBeUndefined()
+    expect(plan.tasks[0]?.ownerAgentId).toBe('前端专家')
+  })
+})
+
+/** 独立验收：只收申报过的命令，退出码缺失一律不算通过。 */
+describe('verification', () => {
+  function task(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 't1',
+      planVersion: 1,
+      title: 'A',
+      objective: 'A',
+      prompt: '',
+      ownerAgentId: '',
+      dependencies: [],
+      expectedOutputs: [],
+      acceptanceCriteria: [],
+      allowedTools: [],
+      writeScope: 'readonly' as const,
+      status: 'succeeded' as const,
+      createdAt: 1,
+      updatedAt: 1,
+      ...overrides,
+    }
+  }
+
+  function stateWith(tasks: ReturnType<typeof task>[]): AnalysisState {
+    return {
+      sessionId: 's-1',
+      stage: 'executing',
+      requirement: '需求',
+      expertIds: [],
+      proposals: [],
+      plan: {
+        version: 1,
+        createdAt: 1,
+        rounds: 1,
+        plan: {
+          goal: 'x',
+          scope: [],
+          outOfScope: [],
+          currentState: [],
+          approach: '',
+          alternatives: [],
+          assumptions: [],
+          risks: [],
+          roles: [],
+          tasks,
+          verification: [],
+          strategy: '',
+          budget: '',
+        },
+      },
+      versions: [],
+      rounds: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    }
+  }
+
+  it('collects declared commands from finished tasks and deduplicates them', () => {
+    const commands = collectVerificationCommands(
+      stateWith([
+        task({ verificationCommands: ['bun run test', 'bun  run  test'] }),
+        task({ id: 't2', verificationCommands: ['bun run typecheck'] }),
+        // 还没跑完的任务申报的命令不算数。
+        task({ id: 't3', status: 'pending', verificationCommands: ['echo nope'] }),
+      ]),
+    )
+    expect(commands.map((item) => item.command)).toEqual(['bun run test', 'bun run typecheck'])
+    expect(commands[0]?.taskId).toBe('t1')
+  })
+
+  it('builds a verification task that forbids rewriting the commands', () => {
+    const built = buildVerificationTask([{ command: 'bun run test', taskId: 't1' }], '需求')
+    expect(built.title).toContain('独立验收')
+    expect(built.task).toContain('bun run test')
+    expect(built.task).toContain('原文照跑')
+    expect(built.task).toContain('exitCode')
+  })
+
+  it('passes only when the real exit code is zero', () => {
+    const refs = [{ command: 'bun run test', taskId: 't1' }]
+    const ok = parseVerification(
+      JSON.stringify({ checks: [{ command: 'bun run test', executed: true, exitCode: 0 }] }),
+      refs,
+      1,
+    )
+    expect(ok.status).toBe('ok')
+    expect(ok.checks[0]).toMatchObject({ executed: true, exitCode: 0, passed: true })
+
+    const failed = parseVerification(
+      JSON.stringify({ checks: [{ command: 'bun run test', executed: true, exitCode: 2 }] }),
+      refs,
+      1,
+    )
+    expect(failed.status).toBe('failed')
+    expect(failed.checks[0]?.passed).toBe(false)
+  })
+
+  it('treats a missing exit code as not executed, not as passed', () => {
+    const refs = [{ command: 'bun run test' }]
+    const result = parseVerification(
+      JSON.stringify({ checks: [{ command: 'bun run test', executed: true, summary: '测试通过' }] }),
+      refs,
+      1,
+    )
+    // 「测试通过」四个字不需要任何命令真的跑过。
+    expect(result.status).toBe('failed')
+    expect(result.checks[0]).toMatchObject({ executed: false, passed: false })
+  })
+
+  it('marks unreported and unparseable results as unexecuted', () => {
+    const refs = [{ command: 'bun run test' }, { command: 'bun run typecheck' }]
+    const partial = parseVerification(
+      JSON.stringify({ checks: [{ command: 'bun run test', executed: true, exitCode: 0 }] }),
+      refs,
+      1,
+    )
+    expect(partial.status).toBe('failed')
+    expect(partial.checks[1]).toMatchObject({ executed: false, passed: false })
+
+    const broken = parseVerification('我觉得都通过了', refs, 1)
+    expect(broken.status).toBe('failed')
+    expect(broken.checks.every((check) => !check.executed)).toBe(true)
+  })
+
+  it('ignores commands outside the declared list', () => {
+    const result = parseVerification(
+      JSON.stringify({
+        checks: [
+          { command: 'bun run test', executed: true, exitCode: 0 },
+          { command: 'rm -rf node_modules', executed: true, exitCode: 0 },
+        ],
+      }),
+      [{ command: 'bun run test' }],
+      1,
+    )
+    expect(result.checks).toHaveLength(1)
   })
 })

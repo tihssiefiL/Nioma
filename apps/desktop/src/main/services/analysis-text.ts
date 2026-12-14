@@ -1,14 +1,18 @@
 import type {
   AnalysisProposal,
   AnalysisState,
+  AnalysisVerification,
   DelegationTask,
   ExpertBrief,
   ImplementationPlan,
   ImplementationTask,
   PlanVersion,
+  ProposalEvidence,
   ProposalFitness,
+  VerificationCheck,
 } from '@nioma/protocol'
 import { DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT, MAX_ANALYSIS_QUESTIONS } from '@nioma/protocol'
+import { normalizeCommand } from './command-policy'
 
 /**
  * 专家提案与计划草案的文本协议。
@@ -32,6 +36,7 @@ const PROPOSAL_KEYS = [
   'risks',
   'dependencies',
   'verification',
+  'evidence',
 ] as const
 
 function asText(value: unknown): string {
@@ -60,6 +65,41 @@ function asListOrLine(value: unknown): string[] {
     .split(/\n+/)
     .map((item) => item.trim())
     .filter(Boolean)
+}
+
+/**
+ * 读取专家声称的证据路径。
+ *
+ * 这里只收原文，`verified` 一律先置 false：存在性必须由宿主在项目授权范围内
+ * 核对（见 AnalysisService），解析器不能因为模型写了个路径就当成事实。
+ */
+function asEvidence(value: unknown): ProposalEvidence[] {
+  if (!Array.isArray(value)) return []
+  const items: ProposalEvidence[] = []
+  for (const raw of value) {
+    // 两种写法都收：提示词要的是 {path, note}，但模型经常直接给一串路径。
+    // 只认字符串会把整段证据丢掉，而路径本身才是宿主能核实的东西。
+    if (typeof raw === 'string') {
+      const path = raw.trim()
+      if (path) items.push({ path, verified: false })
+      continue
+    }
+    if (!raw || typeof raw !== 'object') continue
+    const record = raw as Record<string, unknown>
+    const path = asText(record.path) || asText(record.file)
+    if (!path) continue
+    const note = asText(record.note) || asText(record.reason)
+    items.push({ path, verified: false, ...(note ? { note } : {}) })
+  }
+  // 同一路径重复申报没有信息量，去重后保留第一次的说明。
+  const seen = new Set<string>()
+  return items
+    .filter((item) => {
+      if (seen.has(item.path)) return false
+      seen.add(item.path)
+      return true
+    })
+    .slice(0, 20)
 }
 
 function asFitness(value: unknown): ProposalFitness {
@@ -168,6 +208,7 @@ export function parseProposal(raw: string, expert: ExpertBrief, round = 0): Anal
   const parsed = extractJsonObject(raw)
   if (!parsed || typeof parsed !== 'object') throw new Error('提案不是对象')
   const record = parsed as Record<string, unknown>
+  const evidence = asEvidence(record.evidence)
 
   const proposal: AnalysisProposal = {
     expertId: expert.id,
@@ -180,6 +221,7 @@ export function parseProposal(raw: string, expert: ExpertBrief, round = 0): Anal
     risks: asList(record.risks),
     dependencies: asList(record.dependencies),
     verification: asList(record.verification),
+    ...(evidence.length > 0 ? { evidence } : {}),
     raw,
     round,
     status: 'ok',
@@ -246,7 +288,12 @@ export function parsePlan(
   raw: string,
   planVersion: number,
   now: number,
-  options: { idOffset?: number; externalIds?: readonly string[] } = {},
+  options: {
+    idOffset?: number
+    externalIds?: readonly string[]
+    /** 本次可指派的专家枚举；给了它就按 id 校验负责人并回填名字。 */
+    experts?: readonly PlanExpertRef[]
+  } = {},
 ): ImplementationPlan {
   const parsed = extractJsonObject(raw)
   if (!parsed || typeof parsed !== 'object') throw new Error('计划不是对象')
@@ -257,6 +304,7 @@ export function parsePlan(
 
   const idOffset = options.idOffset ?? 0
   const externalIds = new Set(options.externalIds ?? [])
+  const expertNames = new Map((options.experts ?? []).map((expert) => [expert.id, expert.name]))
 
   const rawTasks = Array.isArray(record.tasks) ? record.tasks : []
   const tasks: ImplementationTask[] = []
@@ -267,13 +315,23 @@ export function parsePlan(
     const objective = asText(task.objective)
     if (!title && !objective) return
     const id = `t${idOffset + index + 1}`
+    // 负责人优先认 id：命中枚举就按 id 回填名字，模型另写的名字一律以枚举为准
+    // ——名字是展示用的，两处不一致时用户看到的分工与实际派发的人会不同。
+    // id 缺失或不在枚举里时保留名字，交给宿主的名称解析回退：旧计划与模型漏写
+    // 字段都走这条路，不能因为新增了一个字段就把整份计划判死。
+    const rawOwnerId = asText(task.ownerExpertId) || asText(task.ownerId)
+    const ownerExpertId = expertNames.has(rawOwnerId) ? rawOwnerId : undefined
+    const ownerName = ownerExpertId
+      ? (expertNames.get(ownerExpertId) ?? '')
+      : asText(task.owner) || asText(task.ownerAgentId)
     tasks.push({
       id,
       planVersion,
       title: title || `任务 ${index + 1}`,
       objective: objective || title,
       prompt: asText(task.prompt) || objective || title,
-      ownerAgentId: asText(task.owner) || asText(task.ownerAgentId),
+      ownerAgentId: ownerName,
+      ...(ownerExpertId ? { ownerExpertId } : {}),
       dependencies: asList(task.dependencies),
       expectedOutputs: asList(task.expectedOutputs),
       acceptanceCriteria: asList(task.acceptanceCriteria),
@@ -407,6 +465,21 @@ export function renderPlanMarkdown(state: AnalysisState): string {
     if (plan.verification.length > 0) {
       lines.push('## 8. 测试与回归', '', ...plan.verification.map((item) => `- ${item}`), '')
     }
+    // 真实验收结果单独成段：计划里的验证项是「打算怎么验」，这里是「实际验成什么样」，
+    // 混在一起会让读者把计划当成已通过的证据。
+    if (state.verification && state.verification.checks.length > 0) {
+      lines.push('## 8.1 独立验收结果', '')
+      lines.push(
+        `- 结论：${state.verification.status === 'ok' ? '全部通过' : state.verification.status === 'skipped' ? '无可执行命令' : '未全部通过'}`,
+      )
+      if (state.verification.note) lines.push(`- 说明：${state.verification.note}`)
+      for (const check of state.verification.checks) {
+        const code = check.executed ? `退出码 ${check.exitCode ?? '未知'}` : '未执行'
+        lines.push(`- ${check.passed ? '[x]' : '[ ]'} \`${check.command}\`：${code}`)
+        if (check.summary) lines.push(`  - ${check.summary}`)
+      }
+      lines.push('')
+    }
     if (plan.strategy) lines.push('## 9. 执行策略', '', plan.strategy, '')
     if (plan.budget) lines.push('## 10. 成本预算', '', plan.budget, '')
   }
@@ -423,6 +496,15 @@ export function renderPlanMarkdown(state: AnalysisState): string {
       }
       if (proposal.expectedOutput) lines.push(`- 预期产出：${proposal.expectedOutput}`)
       if (proposal.risks.length > 0) lines.push(`- 风险：${proposal.risks.join('；')}`)
+      // 证据路径带上核实状态：核不到的路径必须显式标出来，否则一份编造引用的
+      // 提案导出后看起来和真读过代码的一样可信。
+      if (proposal.evidence?.length) {
+        lines.push('- 证据路径：')
+        for (const item of proposal.evidence) {
+          const mark = item.verified ? '已核实' : '未核实'
+          lines.push(`  - ${item.path}（${mark}）${item.note ? `：${item.note}` : ''}`)
+        }
+      }
       if (proposal.reason) lines.push(`- 未完成原因：${proposal.reason}`)
       lines.push('')
     }
@@ -491,6 +573,7 @@ export function buildProposalTask(
         risks: ['你看到的风险'],
         dependencies: ['需要其他专家或外部条件'],
         verification: ['建议怎么验证'],
+        evidence: [{ path: '相对项目根的真实路径', note: '这个文件支撑了上面哪条判断' }],
       },
       null,
       2,
@@ -500,7 +583,10 @@ export function buildProposalTask(
     '- 清单类字段（scope / assumptions / risks / dependencies / verification）用数组，',
     '  **一条一件事、一条一句话**，不要用 ①②③ 或分号把多件事串成一段。',
     '- 每条尽量短：超过 40 字就说明该拆成两条。',
-    '- 不要编造文件路径或行号。',
+    '- evidence 里只放你**本次真的用 read/grep/find 打开过**的路径，写相对项目根的路径；',
+    '  没读过的文件不要写。系统会逐个核对路径是否存在，核不到的会标成「未核实」，',
+    '  编造路径不会让你的提案更可信，只会让它看起来不可信。',
+    '- 关键判断（涉及现有实现、缺口、风险）尽量给出支撑路径；确实没有可引用的文件时给空数组。',
   )
 
   return {
@@ -529,6 +615,7 @@ export function buildContinuationTask(
     note?: string
   },
   idOffset: number,
+  experts: PlanExpertRef[] = [],
 ): DelegationTask {
   const statusLabel: Record<string, string> = {
     succeeded: '成功',
@@ -556,6 +643,11 @@ export function buildContinuationTask(
     '- 不要引用不存在的编号；成环的依赖会被直接拒绝。',
     '- 每个任务必须能被单独验收；无法判断的事情写进 assumptions 或 risks。',
     '- 不要声称任何测试已经通过：引用一期结果时按上面标注的状态来。',
+    ...(experts.length > 0
+      ? [
+          '- 负责人写 ownerExpertId，值必须是【可指派的负责人】里列出的 id 原文；没有合适专家时留空字符串。',
+        ]
+      : ['- owner 必须原样使用一期计划里出现过的专家名，不要自创角色。']),
     '',
     '【需求】',
     requirement.trim(),
@@ -563,6 +655,9 @@ export function buildContinuationTask(
     `【一期计划 v${previous.version} 的执行状态】`,
     ...taskLines,
     '',
+    ...(experts.length > 0
+      ? ['【可指派的负责人（ownerExpertId 只能从这里选）】', ...experts.map((item) => `- ${item.id} → ${item.name}`), '']
+      : []),
     ...(previous.note ? [`【用户新要求】`, previous.note.trim(), ''] : []),
     '【输出格式】',
     '只输出一个 ```json 代码块，前后不要任何说明、总结或标题：你的整段回复会被程序直接解析。',
@@ -583,6 +678,7 @@ export function buildContinuationTask(
           title: '任务标题',
           objective: '这项任务要达成什么',
           owner: '负责人专家名',
+          ...(experts.length > 0 ? { ownerExpertId: experts[0]?.id ?? '' } : {}),
           dependencies: ['一期已完成任务的编号，如 t3'],
           expectedOutputs: ['预期产物'],
           acceptanceCriteria: ['怎么算通过'],
@@ -707,16 +803,29 @@ export function parseQuestions(raw: string): string[] {
 }
 
 /**
- * 派发给协调者的任务文本：把提案汇总成一份可审阅的计划。
+ * 计划里可以指派负责人的专家清单（id + 显示名）。
+ *
+ * 提示词与解析器共用同一份：模型只能从这个枚举里选 id，宿主校验时也拿它比对，
+ * 两边各写一份必然漂移。
+ */
+export type PlanExpertRef = { id: string; name: string }
+
+/**
+ * 派发给协调者的任务文本：把提案汇总成一份可审阅的实施计划。
  *
  * `carried` 是「形成于更早一轮、没有回应最新问题」的提案：它们仍然是背景事实，
  * 但不能直接当作本轮结论去指定负责人与验收标准，所以分开放并写清约束。
+ *
+ * `experts` 是本次可指派的专家枚举。给了它，负责人就按 **id** 输出而不是名字：
+ * 名字是展示用的，模型改一个字（全角括号、多一个空格）整份分工就静默错位，
+ * 而 id 是封闭集合，选错当场就能被校验拦下。
  */
 export function buildPlanTask(
   requirement: string,
   proposals: AnalysisProposal[],
   previous?: { version: number; note?: string },
   carried: AnalysisProposal[] = [],
+  experts: PlanExpertRef[] = [],
 ): DelegationTask {
   const blocks = proposals.map(renderProposalBlock)
   const carriedBlocks = carried.map(
@@ -743,6 +852,14 @@ export function buildPlanTask(
     '【专家提案】',
     blocks.join('\n\n') || '（没有可用提案）',
   ]
+
+  if (experts.length > 0) {
+    lines.push(
+      '',
+      '【可指派的负责人（ownerExpertId 只能从这里选）】',
+      ...experts.map((expert) => `- ${expert.id} → ${expert.name}`),
+    )
+  }
 
   if (carriedBlocks.length > 0) {
     lines.push(
@@ -774,8 +891,16 @@ export function buildPlanTask(
     '- **授权按任务真实需要写**：要改项目文件的写 `writeScope: "project"`，其 `allowedTools`',
     '  至少包含 `read`、`grep` 以及 `write`/`edit`/`bash` 中真正会用到的那些；只做调查、评审、',
     '  验证方案的任务才写 `readonly`。全部写 readonly 的计划确认后一件代码也改不了。',
-    '- **owner 必须原样使用【专家提案】里出现的专家名**（不要自创角色、不要改写名称）；',
-    '  确实没有合适专家时留空字符串，系统会标注「未指定」而不是猜一个人。',
+    ...(experts.length > 0
+      ? [
+          '- **负责人写 ownerExpertId，值必须是【可指派的负责人】里列出的 id 原文**（不要写名字、不要自创角色）；',
+          '  确实没有合适专家时留空字符串，系统会标注「未指定」而不是猜一个人。',
+          '  owner 字段可以不写：系统按 id 回填专家名，自己另写一个名字只会造成不一致。',
+        ]
+      : [
+          '- **owner 必须原样使用【专家提案】里出现的专家名**（不要自创角色、不要改写名称）；',
+          '  确实没有合适专家时留空字符串，系统会标注「未指定」而不是猜一个人。',
+        ]),
     '```json',
     JSON.stringify({
       goal: '要解决的问题与预期结果',
@@ -792,6 +917,7 @@ export function buildPlanTask(
           title: '改代码的任务标题',
           objective: '这项任务要达成什么',
           owner: '专家提案里的专家名',
+          ...(experts.length > 0 ? { ownerExpertId: experts[0]?.id ?? '' } : {}),
           dependencies: [],
           expectedOutputs: ['预期产物'],
           acceptanceCriteria: ['怎么算通过'],
@@ -803,6 +929,7 @@ export function buildPlanTask(
           title: '只调查/评审的任务标题',
           objective: '这项任务要确认什么',
           owner: '专家提案里的专家名',
+          ...(experts.length > 0 ? { ownerExpertId: experts[0]?.id ?? '' } : {}),
           dependencies: ['t1'],
           expectedOutputs: ['结论与证据'],
           acceptanceCriteria: ['怎么算确认清楚'],
@@ -896,8 +1023,8 @@ export function buildExecutionTask(task: ImplementationTask, requirement: string
 /**
  * 执行结果报告。
  *
- * 一句话原则：**没执行的验证不写成通过**。这里的验证项一律标「未执行」，
- * 由用户或后续回归任务决定怎么补。
+ * 一句话原则：**没执行的验证不写成通过**。有独立验收结果时按真实退出码呈现，
+ * 没有时计划里的验证项一律标「未执行」，由用户或后续回归任务决定怎么补。
  */
 export function renderExecutionReport(state: AnalysisState): string {
   const tasks = state.plan?.plan.tasks ?? []
@@ -934,13 +1061,41 @@ export function renderExecutionReport(state: AnalysisState): string {
     if (task.reason) lines.push(`  - 原因：${task.reason.replace(/\s+/g, ' ')}`)
   }
 
-  const verification = state.plan?.plan.verification ?? []
   lines.push('', '## 验证')
-  if (verification.length === 0) {
-    lines.push('计划里没有列出验证项。')
+  const result = state.verification
+  if (result && result.checks.length > 0) {
+    // 有真实执行结果时按退出码说话：执行子会话自报「测试通过」不算验收，
+    // 这里只呈现宿主放行并真的跑过的命令。
+    const passed = result.checks.filter((check) => check.passed).length
+    lines.push(
+      `独立验收：${result.status === 'ok' ? '全部通过' : result.status === 'skipped' ? '无可执行命令' : '未全部通过'}` +
+        `（${passed}/${result.checks.length} 条命令退出码为 0）`,
+    )
+    if (result.note) lines.push(`- 说明：${result.note.replace(/\s+/g, ' ')}`)
+    for (const check of result.checks) {
+      const mark = check.passed ? '[x]' : '[ ]'
+      const code = check.executed ? `退出码 ${check.exitCode ?? '未知'}` : '未执行'
+      const owner = check.taskId ? `${check.taskId} ` : ''
+      lines.push(`- ${mark} ${owner}\`${check.command}\`：${code}`)
+      if (check.summary) lines.push(`  - ${check.summary.replace(/\s+/g, ' ')}`)
+    }
+    // 计划里还有没被命令覆盖的验证项：不能因为跑过几条命令就宣称整份计划验完了。
+    const uncovered = (state.plan?.plan.verification ?? []).filter(
+      (item) => !result.checks.some((check) => check.summary.includes(item) || check.command.includes(item)),
+    )
+    if (uncovered.length > 0) {
+      lines.push('', '以下整体验证项没有对应的可执行命令，仍需人工确认：')
+      for (const item of uncovered) lines.push(`- [ ] ${item}`)
+    }
   } else {
-    lines.push('以下验证项**未执行**，需要人工或后续回归任务补上：')
-    for (const item of verification) lines.push(`- [ ] ${item}`)
+    const verification = state.plan?.plan.verification ?? []
+    if (result?.note) lines.push(`独立验收未产出结果：${result.note.replace(/\s+/g, ' ')}`)
+    if (verification.length === 0) {
+      lines.push('计划里没有列出验证项。')
+    } else {
+      lines.push('以下验证项**未执行**，需要人工或后续回归任务补上：')
+      for (const item of verification) lines.push(`- [ ] ${item}`)
+    }
   }
 
   if (failed.length > 0 || blocked.length > 0) {
@@ -949,4 +1104,135 @@ export function renderExecutionReport(state: AnalysisState): string {
   }
 
   return lines.join('\n')
+}
+
+/** 一条待验收命令及其来源任务。 */
+export type VerificationCommandRef = { command: string; taskId?: string }
+
+/** 一次验收最多跑几条命令：验收是确认，不是把整套 CI 重跑一遍。 */
+export const MAX_VERIFICATION_COMMANDS = 12
+
+/**
+ * 收集计划里申报过的验证命令。
+ *
+ * 只收**真的派发过**的任务（成功或失败）申报的命令：pending/blocked/cancelled
+ * 的任务没有产出，跑它的验收命令只会得到一份与本次交付无关的红绿。
+ * 同一条命令被多个任务申报时只跑一次，归属记在第一个任务上。
+ */
+export function collectVerificationCommands(state: AnalysisState): VerificationCommandRef[] {
+  const tasks = state.plan?.plan.tasks ?? []
+  const seen = new Map<string, VerificationCommandRef>()
+  for (const task of tasks) {
+    if (task.status !== 'succeeded' && task.status !== 'failed') continue
+    for (const raw of task.verificationCommands ?? []) {
+      const command = normalizeCommand(raw)
+      if (!command || seen.has(command)) continue
+      seen.set(command, { command, taskId: task.id })
+      if (seen.size >= MAX_VERIFICATION_COMMANDS) return [...seen.values()]
+    }
+  }
+  return [...seen.values()]
+}
+
+/**
+ * 派发给独立验收子会话的任务文本。
+ *
+ * 与执行子会话彻底分开：执行者自报「测试通过」不算验收。这里只让它跑计划里
+ * 申报过的确切命令，宿主侧再用命令白名单兜底——提示词是概率性的，白名单才是边界。
+ */
+export function buildVerificationTask(
+  commands: VerificationCommandRef[],
+  requirement: string,
+): DelegationTask {
+  const lines = [
+    '你是独立的验收执行者。实施子会话已经交付，你的唯一职责是**真实执行**下面列出的命令并报告结果。',
+    '',
+    '硬性要求：',
+    '- 逐条执行下面的命令，**原文照跑**：不要改写、不要加参数、不要换成你认为等价的命令。',
+    '- 只跑这些命令。系统只放行这份清单，跑别的会被直接拒绝。',
+    '- 不要修改任何文件，不要安装依赖，不要派发子会话。',
+    '- 命令失败就如实报告失败与退出码，不要为了让结果好看而重试到通过或改命令。',
+    '- 在项目根目录执行；命令本身带 cd 的按原文执行。',
+    '',
+    '【需求背景】',
+    requirement.trim(),
+    '',
+    '【待执行命令】',
+    ...commands.map((item, index) => `${index + 1}. ${item.command}${item.taskId ? `（来自 ${item.taskId}）` : ''}`),
+    '',
+    '【输出格式】',
+    '先跑完所有命令，再只输出一个 ```json 代码块，前后不要任何说明：',
+    '```json',
+    JSON.stringify({
+      checks: [
+        { command: '命令原文', executed: true, exitCode: 0, summary: '输出摘要或失败原因（一句话）' },
+      ],
+    }),
+    '```',
+    '- command 必须与上面清单里的原文一致，系统按它对齐结果。',
+    '- exitCode 写真实退出码；没跑成就写 executed: false 并在 summary 说明原因。',
+    '- 不要输出清单以外的命令结果。',
+  ]
+
+  return {
+    task: lines.join('\n'),
+    title: '独立验收：执行计划申报的命令',
+    expectedOutput: '每条申报命令的真实退出码与输出摘要',
+    outputLimit: DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT,
+  }
+}
+
+/**
+ * 解析验收结果。
+ *
+ * 只认申报清单里的命令：模型多报一条「全绿」的命令不会被采纳，漏报的命令一律
+ * 记成未执行而不是通过。退出码缺失时按未通过处理——拿不到证据就不算证据。
+ */
+export function parseVerification(
+  raw: string,
+  commands: VerificationCommandRef[],
+  now: number,
+): AnalysisVerification {
+  let reported = new Map<string, Record<string, unknown>>()
+  try {
+    const parsed = extractJsonObject(raw)
+    const record = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {}
+    const list = Array.isArray(record.checks) ? record.checks : []
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      const check = item as Record<string, unknown>
+      const command = normalizeCommand(asText(check.command))
+      if (command) reported.set(command, check)
+    }
+  } catch {
+    // 解析失败不等于验收通过：下面会把每条命令都记成未执行。
+    reported = new Map()
+  }
+
+  const checks: VerificationCheck[] = commands.map((ref) => {
+    const item = reported.get(ref.command)
+    if (!item) {
+      return {
+        command: ref.command,
+        ...(ref.taskId ? { taskId: ref.taskId } : {}),
+        executed: false,
+        passed: false,
+        summary: '验收子会话没有报告这条命令',
+      }
+    }
+    const exitCode = typeof item.exitCode === 'number' && Number.isFinite(item.exitCode) ? item.exitCode : null
+    const executed = item.executed === true && exitCode !== null
+    return {
+      command: ref.command,
+      ...(ref.taskId ? { taskId: ref.taskId } : {}),
+      executed,
+      ...(exitCode !== null ? { exitCode } : {}),
+      passed: executed && exitCode === 0,
+      summary: asText(item.summary) || (executed ? `退出码 ${exitCode}` : '未报告退出码'),
+    }
+  })
+
+  const status: AnalysisVerification['status'] =
+    checks.length === 0 ? 'skipped' : checks.every((check) => check.passed) ? 'ok' : 'failed'
+  return { at: now, status, checks }
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { ExpertProfile } from '@nioma/protocol'
-import { recommendExpertIds, scoreExpert } from './expert-match'
+import type { ExpertProfile, ProjectStack } from '@nioma/protocol'
+import { explainExpert, recommendExpertIds, recommendExperts, scoreExpert } from './expert-match'
 
 function expert(id: string, capabilities: string[]): ExpertProfile {
   return {
@@ -87,5 +87,80 @@ describe('recommendExpertIds', () => {
     expect(picked).toHaveLength(2)
     expect(picked[0]).toBe('frontend')
     expect(picked[1]).toBe('backend')
+  })
+})
+
+/**
+ * 项目栈是第二路信号：只看需求文本时，Java 项目的需求里出现「页面」就把前端
+ * 专家排到第一，而项目里根本没有前端代码。这里钉的是「栈事实能进推荐与理由」。
+ */
+describe('explainExpert with a project stack', () => {
+  const javaStack: ProjectStack = {
+    root: '/tmp/java-demo',
+    languages: ['java'],
+    frameworks: ['backend', 'database', 'spring-boot'],
+    tools: ['maven', 'docker'],
+    signals: ['pom.xml', 'Dockerfile'],
+  }
+
+  it('explains a requirement hit in the user’s own words', () => {
+    const result = explainExpert('给页面加一个筛选面板', frontend)
+    expect(result.score).toBeGreaterThan(0)
+    expect(result.reasons.some((reason) => reason.startsWith('需求提到「'))).toBe(true)
+  })
+
+  it('adds stack evidence on top of the requirement score', () => {
+    const without = explainExpert('接口要加一个批量导出', backend)
+    const withStack = explainExpert('接口要加一个批量导出', backend, javaStack)
+    expect(withStack.score).toBeGreaterThan(without.score)
+    expect(withStack.reasons).toContain('项目依赖 backend')
+    // 需求理由仍然在：栈是补充依据，不是替换。
+    expect(withStack.reasons.some((reason) => reason.startsWith('需求提到「'))).toBe(true)
+  })
+
+  it('brings the backend expert into a Java project even when the text only says 页面', () => {
+    const picked = recommendExperts('给页面加一个筛选面板', roster, javaStack)
+    const ids = picked.map((item) => item.id)
+    // 改造前 backend 完全不命中，用户看不到「这其实是个 Java 项目」这条依据。
+    expect(ids).toContain('backend')
+    const backendPick = picked.find((item) => item.id === 'backend')
+    expect(backendPick?.reasons).toContain('项目依赖 backend')
+    // 前端仍然排在前面：用户明确说要做的事比项目里恰好有什么更能决定请谁。
+    expect(ids[0]).toBe('frontend')
+  })
+
+  it('does not turn a TypeScript stack into a frontend recommendation', () => {
+    const tsStack: ProjectStack = {
+      root: '/tmp/ts',
+      languages: ['typescript'],
+      frameworks: [],
+      tools: ['bun'],
+      signals: ['package.json'],
+    }
+    // ts/js 故意不映射成 frontend：后端服务也写 TypeScript，映射了等于人人都是前端。
+    expect(explainExpert('整理一下这段逻辑', frontend, tsStack).score).toBe(0)
+  })
+
+  it('deduplicates stack reasons so one tag does not flood the card', () => {
+    const result = explainExpert('随便做点什么', backend, javaStack)
+    const backendReasons = result.reasons.filter((reason) => reason.includes('backend'))
+    expect(backendReasons).toHaveLength(1)
+  })
+
+  it('keeps the clarification fallback with a readable reason when nothing matches', () => {
+    // 这两位的能力都不在 Java 画像里，需求也没命中主题：两路皆空才走兜底。
+    const picked = recommendExperts('帮我看看这件事', [frontend, architect], javaStack)
+    expect(picked.every((item) => item.score === 0)).toBe(true)
+    expect(picked.map((item) => item.id)).toEqual(['architect'])
+    expect(picked[0]?.reasons).toEqual(['先把需求与取舍讲清楚'])
+  })
+
+  it('still returns nothing before a requirement is written, and honours the limit', () => {
+    expect(recommendExperts('   ', roster, javaStack)).toEqual([])
+    expect(recommendExperts('界面和接口都要改', roster, javaStack, 1)).toHaveLength(1)
+    // 旧入口带上画像后行为一致。
+    expect(recommendExpertIds('界面和接口都要改', roster, 2, javaStack)).toEqual(
+      recommendExperts('界面和接口都要改', roster, javaStack, 2).map((item) => item.id),
+    )
   })
 })

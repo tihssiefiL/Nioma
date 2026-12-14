@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { RuntimePayloadMap } from '@nioma/protocol'
-import { buildRunOptions } from './run-options'
+import { buildRunOptions, withCommandAllowlistPolicy } from './run-options'
 
 /** A payload with every optional field set, so a dropped field is visible. */
 function fullPayload(): RuntimePayloadMap['startRun'] {
@@ -14,6 +14,7 @@ function fullPayload(): RuntimePayloadMap['startRun'] {
     planApproval: false,
     rolePrompt: '你是前端专家',
     toolPolicy: { allow: ['read'], deny: ['bash'] },
+    commandAllowlist: ['bun run test'],
     piStartLeafId: 'leaf-1',
     piStartBeforeIndex: 3,
   }
@@ -27,6 +28,9 @@ describe('buildRunOptions', () => {
     expect(options.mode).toBe('agent')
     expect(options.rolePrompt).toBe('你是前端专家')
     expect(options.toolPolicy).toEqual({ allow: ['read'], deny: ['bash'] })
+    // 验收子会话的命令白名单同样必须被带走：漏抄一行不会报错，只会让
+    // 「只放行申报命令」变成一句空话。
+    expect(options.commandAllowlist).toEqual(['bun run test'])
     expect(options.piStartLeafId).toBe('leaf-1')
     expect(options.piStartBeforeIndex).toBe(3)
   })
@@ -48,6 +52,39 @@ describe('buildRunOptions', () => {
 
     expect(options.rolePrompt).toBeUndefined()
     expect(options.toolPolicy).toBeUndefined()
+    expect(options.commandAllowlist).toBeUndefined()
     expect(options.planApproval).toBeUndefined()
+  })
+})
+
+/**
+ * 命令白名单必须连持久 shell 一起收窄：`shell_run` 不经 bash 的 exec 校验，
+ * 留着它等于给模型一条「换个工具就能跑任意命令」的绕过路径。
+ */
+describe('withCommandAllowlistPolicy', () => {
+  it('denies the persistent shell tools once an allowlist is active', () => {
+    const policy = withCommandAllowlistPolicy({ allow: ['read', 'bash'] }, ['bun run test'])
+    expect(policy?.deny).toEqual(expect.arrayContaining(['shell_run', 'shell_reset']))
+    // 原有的 allow 收窄不能被覆盖掉。
+    expect(policy?.allow).toEqual(['read', 'bash'])
+  })
+
+  it('keeps existing deny entries and does not duplicate them', () => {
+    const policy = withCommandAllowlistPolicy({ deny: ['write', 'shell_run'] }, ['bun run test'])
+    expect(policy?.deny).toEqual(['write', 'shell_run', 'shell_reset'])
+  })
+
+  it('leaves the policy untouched when no allowlist is set', () => {
+    const original = { allow: ['read'] }
+    expect(withCommandAllowlistPolicy(original, undefined)).toBe(original)
+    expect(withCommandAllowlistPolicy(original, [])).toBe(original)
+    expect(withCommandAllowlistPolicy(undefined, undefined)).toBeUndefined()
+  })
+
+  it('creates a policy when the host supplied none', () => {
+    expect(withCommandAllowlistPolicy(undefined, ['bun run test'])?.deny).toEqual([
+      'shell_run',
+      'shell_reset',
+    ])
   })
 })

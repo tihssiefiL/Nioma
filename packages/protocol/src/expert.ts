@@ -101,7 +101,29 @@ export const EXPERT_IPC = {
   LIST: 'expert:list',
   SAVE: 'expert:save',
   REMOVE: 'expert:remove',
+  /** 读取项目技术栈画像，用于推荐阵容时兼顾「项目实际用什么」。 */
+  PROJECT_STACK: 'expert:projectStack',
 } as const
+
+/**
+ * 项目技术栈画像：从项目根的标志文件读出来的事实，不是模型推断。
+ *
+ * 推荐阵容只看需求文本会误判：Java 项目的需求里出现「页面」就把前端专家排到
+ * 第一，而项目里根本没有前端代码。这里把「项目实际用什么」作为第二路信号，
+ * 与需求命中一起决定推荐顺序，并把命中理由展示给用户。
+ */
+export interface ProjectStack {
+  /** 项目根目录（绝对路径），供界面说明画像来自哪里。 */
+  root: string
+  /** 语言/运行时标签，如 `java`、`typescript`、`python`。 */
+  languages: string[]
+  /** 框架与关键依赖标签，如 `spring-boot`、`vue`、`react`。 */
+  frameworks: string[]
+  /** 构建/包管理工具，如 `maven`、`bun`、`docker`。 */
+  tools: string[]
+  /** 读到哪些标志文件得出的结论，供界面展示依据。 */
+  signals: string[]
+}
 
 /** 内置专家模板的稳定 id 前缀；用户配置不使用该前缀。 */
 export const BUILTIN_EXPERT_PREFIX = 'builtin-'

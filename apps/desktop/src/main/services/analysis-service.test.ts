@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { MAX_ANALYSIS_ROUNDS } from '@nioma/protocol'
+import { DEFAULT_ANALYSIS_BUDGET, MAX_ANALYSIS_ROUNDS } from '@nioma/protocol'
+import type { AnalysisBudget } from '@nioma/protocol'
 import type { ChildRunPolicy, DelegationOutcome, DelegationTask } from '@nioma/protocol'
 import { AnalysisStore } from './analysis-store'
 import { AnalysisService, type AnalysisDispatcher } from './analysis-service'
@@ -22,6 +23,7 @@ interface DispatchCall {
   runId: string
   items: DelegationTask[]
   policy: ChildRunPolicy | ChildRunPolicy[]
+  timeoutMs?: number
 }
 
 interface FakeDispatcher extends AnalysisDispatcher {
@@ -35,6 +37,10 @@ interface FakeDispatcher extends AnalysisDispatcher {
   questionsFactory: () => string
   /** 标题里包含这些字样的执行任务返回失败。 */
   failTitles: Set<string>
+  /** 评估任务的返回值；默认一份合法提案。测试要注入证据时覆盖它。 */
+  proposalFactory?: (title: string) => string
+  /** 独立验收任务的返回值；默认把清单里的命令都报成退出码 0。 */
+  verificationFactory?: (task: string) => string
 }
 
 function proposalJson(understanding: string): string {
@@ -83,6 +89,16 @@ function planJson(): string {
   ].join('\n')
 }
 
+/** 默认验收回报：把提示词里清单的命令逐条报成真实执行且退出码 0。 */
+function verificationJson(task: string): string {
+  const commands = [...task.matchAll(/^\d+\.\s+(.+)$/gm)].map((match) =>
+    (match[1] ?? '').replace(/（来自 .*）$/, '').trim(),
+  )
+  return JSON.stringify({
+    checks: commands.map((command) => ({ command, executed: true, exitCode: 0, summary: '通过' })),
+  })
+}
+
 function fakeDispatcher(): FakeDispatcher {
   const dispatcher: FakeDispatcher = {
     calls: [],
@@ -101,23 +117,27 @@ function fakeDispatcher(): FakeDispatcher {
         runId: input.runId,
         items: input.items,
         policy: input.policy,
+        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
       })
       const outcomes = input.items.map((item, index): DelegationOutcome => {
         const isProposal = item.title?.startsWith('评估：') === true
         const isExecution = item.title?.startsWith('实施：') === true
         const isQuestions = item.title === '列出待确认问题'
+        const isVerification = item.title?.startsWith('独立验收：') === true
         const shouldFail =
-          isExecution &&
+          (isExecution || isVerification) &&
           [...dispatcher.failTitles].some((marker) => (item.title ?? '').includes(marker))
         return {
           childSessionId: `child-${index}`,
           title: item.title ?? '子任务',
           status: shouldFail ? 'failed' : 'done',
           output: isProposal
-            ? proposalJson(item.title ?? '')
+            ? (dispatcher.proposalFactory ?? proposalJson)(item.title ?? '')
             : isQuestions
               ? dispatcher.questionsFactory()
-              : shouldFail
+              : isVerification
+                ? (dispatcher.verificationFactory ?? verificationJson)(item.task ?? '')
+                : shouldFail
                 ? ''
                 : dispatcher.planFactory(),
           ...(shouldFail ? { diagnostic: '命令执行失败：类型检查不通过' } : {}),
@@ -145,7 +165,7 @@ interface Harness {
   changes: string[]
 }
 
-function harness(): Harness {
+function harness(budget?: () => AnalysisBudget): Harness {
   tempRoot = mkdtempSync(join(tmpdir(), 'nioma-analysis-'))
   const projectRoot = join(tempRoot, 'project')
   mkdirSync(projectRoot, { recursive: true })
@@ -166,6 +186,7 @@ function harness(): Harness {
     } as unknown as ChannelService,
     onChanged: (push) => changes.push(push.stage),
     now: () => 1000,
+    ...(budget ? { budget } : {}),
   })
 
   return {
@@ -1442,5 +1463,300 @@ describe('AnalysisService execution', () => {
 
     const policies = h.dispatcher.calls.at(-1)?.policy as ChildRunPolicy[]
     expect(policies[0]?.rolePrompt).toBe('SNAPSHOT-ROLE')
+  })
+})
+
+/**
+ * 这一组钉的是「宿主保证」而不是「提示词期望」：证据要真的核过、批量编辑只
+ * 产生一个版本、负责人按 id 绑定、验收退出码来自真实执行、预算由宿主强制。
+ */
+describe('AnalysisService host guarantees', () => {
+  it('applies a batch of task edits as one new version and invalidates approval once', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [
+      { title: 'A', objective: 'A' },
+      { title: 'B', objective: 'B' },
+      { title: 'C', objective: 'C' },
+    ])
+
+    const edited = h.service.editTasks({
+      sessionId,
+      edits: [
+        { taskId: 't1', patch: { title: 'A2' } },
+        { taskId: 't3', patch: { objective: 'C2' } },
+      ],
+    })
+
+    // 改两项只该有一个新版本：逐项保存会在历史里塞满没人看过的中间态。
+    expect(edited.plan?.version).toBe(2)
+    expect(edited.versions.map((version) => version.version)).toEqual([1, 2])
+    expect(edited.stage).toBe('awaiting_approval')
+    expect(edited.approval).toBeUndefined()
+    expect(edited.plan?.note).toContain('批量编辑')
+    expect(edited.plan?.plan.tasks.map((task) => task.title)).toEqual(['A2', 'B', 'C'])
+    expect(edited.plan?.plan.tasks[2]?.objective).toBe('C2')
+  })
+
+  it('rejects the whole batch when one edit is invalid, leaving the plan untouched', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [
+      { title: 'A', objective: 'A' },
+      { title: 'B', objective: 'B' },
+    ])
+
+    expect(() =>
+      h.service.editTasks({
+        sessionId,
+        edits: [
+          { taskId: 't1', patch: { title: 'A2' } },
+          { taskId: 't9', patch: { title: 'X' } },
+        ],
+      }),
+    ).toThrow('t9')
+
+    // 半改状态比报错更糟：用户会以为第一项已经生效。
+    const after = h.service.getState(sessionId)
+    expect(after.plan?.version).toBe(1)
+    expect(after.plan?.plan.tasks[0]?.title).toBe('A')
+    expect(after.approval).toBeDefined()
+    expect(after.stage).toBe('approved')
+  })
+
+  it('refuses an empty batch and duplicate task ids', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [{ title: 'A', objective: 'A' }])
+
+    expect(() => h.service.editTasks({ sessionId, edits: [] })).toThrow()
+    expect(() =>
+      h.service.editTasks({
+        sessionId,
+        edits: [
+          { taskId: 't1', patch: { title: 'X' } },
+          { taskId: 't1', patch: { title: 'Y' } },
+        ],
+      }),
+    ).toThrow('多次')
+  })
+
+  it('binds the owner by expert id and backfills the display name from it', async () => {
+    const h = harness()
+    const target = h.expertIds[1]!
+    const sessionId = await approvedSession(h, [
+      {
+        title: '改代码',
+        objective: 'A',
+        // 名字故意写错：id 才是绑定依据，名字只是展示。
+        owner: '完全对不上的名字',
+        ownerExpertId: target,
+        writeScope: 'project',
+      },
+    ])
+
+    const task = h.service.getState(sessionId).plan?.plan.tasks[0]
+    expect(task?.ownerExpertId).toBe(target)
+    expect(task?.ownerAgentId).toBe(h.experts.get(target)?.name)
+
+    h.service.startExecution(sessionId)
+    await settleExecution(h, sessionId)
+
+    const policies = h.dispatcher.calls.at(-1)?.policy as ChildRunPolicy[]
+    expect(policies[0]?.rolePrompt).toBe(h.experts.get(target)?.systemPrompt)
+  })
+
+  it('falls back to name matching when the plan cites an id outside the roster', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [
+      { title: '改代码', objective: 'A', owner: '前端专家', ownerExpertId: 'e-not-in-roster' },
+    ])
+
+    const task = h.service.getState(sessionId).plan?.plan.tasks[0]
+    expect(task?.ownerExpertId).toBeUndefined()
+    expect(task?.ownerAgentId).toBe('前端专家')
+  })
+
+  it('refuses an edit that points the owner at an expert outside the roster', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [{ title: 'A', objective: 'A' }])
+
+    expect(() =>
+      h.service.editTask({ sessionId, taskId: 't1', patch: { ownerExpertId: 'nope' } }),
+    ).toThrow('阵容')
+  })
+
+  it('clears the owner id when the edit empties it', async () => {
+    const h = harness()
+    const target = h.expertIds[0]!
+    const sessionId = await approvedSession(h, [
+      { title: 'A', objective: 'A', ownerExpertId: target },
+    ])
+    expect(h.service.getState(sessionId).plan?.plan.tasks[0]?.ownerExpertId).toBe(target)
+
+    const edited = h.service.editTask({ sessionId, taskId: 't1', patch: { ownerExpertId: '' } })
+    expect(edited.plan?.plan.tasks[0]?.ownerExpertId).toBeUndefined()
+    expect(edited.plan?.plan.tasks[0]?.ownerAgentId).toBe('')
+  })
+
+  it('verifies proposal evidence against the project and flags what it cannot find', async () => {
+    const h = harness()
+    const root = h.store.getProject(h.projectId)!.root
+    writeFileSync(join(root, 'real.ts'), 'export const a = 1\n')
+    h.dispatcher.proposalFactory = () =>
+      JSON.stringify({
+        understanding: '加面板',
+        fitness: 'suitable',
+        evidence: [{ path: 'real.ts', note: '读过' }, 'missing.ts', '../outside.ts'],
+      })
+
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: h.expertIds,
+    })
+    await h.service.whenIdle(created.sessionId)
+
+    const evidence = h.service.getState(created.sessionId).proposals[0]?.evidence
+    expect(evidence?.[0]).toMatchObject({ path: 'real.ts', verified: true, note: '读过' })
+    expect(evidence?.[1]).toMatchObject({ path: 'missing.ts', verified: false })
+    expect(evidence?.[1]?.note).toContain('找不到')
+    // 越界路径不能因为「存在」就被当成证据。
+    expect(evidence?.[2]?.verified).toBe(false)
+    expect(evidence?.[2]?.note).toContain('超出项目范围')
+  })
+
+  it('runs an independent verification child locked to the declared commands', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [
+      {
+        title: '加面板',
+        objective: 'A',
+        verificationCommands: ['bun run typecheck', 'bun run test'],
+      },
+    ])
+
+    h.service.startExecution(sessionId)
+    await settleExecution(h, sessionId)
+    const state = h.service.getState(sessionId)
+
+    expect(state.verification?.status).toBe('ok')
+    expect(state.verification?.checks.map((check) => check.exitCode)).toEqual([0, 0])
+    expect(state.verification?.checks.every((check) => check.passed)).toBe(true)
+    // 验收不改变任务状态，也不替用户接受验收。
+    expect(state.plan?.plan.tasks[0]?.status).toBe('succeeded')
+    expect(state.stage).toBe('verifying')
+    expect(state.report).toContain('退出码 0')
+
+    const call = h.dispatcher.calls.at(-1)!
+    expect(call.items[0]?.title).toContain('独立验收')
+    const policy = call.policy as ChildRunPolicy
+    expect(policy.writeScope).toBe('project-write')
+    expect(policy.commandAllowlist).toEqual(['bun run typecheck', 'bun run test'])
+    expect(policy.toolPolicy?.allow).toContain('bash')
+    expect(policy.toolPolicy?.allow).not.toContain('write')
+    expect(policy.toolPolicy?.allow).not.toContain('edit')
+  })
+
+  it('records a failing exit code honestly and marks unreported commands unexecuted', async () => {
+    const h = harness()
+    h.dispatcher.verificationFactory = () =>
+      JSON.stringify({
+        checks: [{ command: 'bun run test', executed: true, exitCode: 1, summary: '2 个用例失败' }],
+      })
+    const sessionId = await approvedSession(h, [
+      { title: '加面板', objective: 'A', verificationCommands: ['bun run typecheck', 'bun run test'] },
+    ])
+
+    h.service.startExecution(sessionId)
+    await settleExecution(h, sessionId)
+    const state = h.service.getState(sessionId)
+
+    expect(state.verification?.status).toBe('failed')
+    const failed = state.verification?.checks.find((check) => check.command === 'bun run test')
+    expect(failed).toMatchObject({ executed: true, exitCode: 1, passed: false })
+    // 漏报不等于通过。
+    const missing = state.verification?.checks.find((check) => check.command === 'bun run typecheck')
+    expect(missing).toMatchObject({ executed: false, passed: false })
+    expect(state.report).toContain('未执行')
+  })
+
+  it('skips verification when the plan declares no commands', async () => {
+    const h = harness()
+    const sessionId = await approvedSession(h, [{ title: '加面板', objective: 'A' }])
+
+    h.service.startExecution(sessionId)
+    await settleExecution(h, sessionId)
+
+    expect(h.service.getState(sessionId).verification).toMatchObject({ status: 'skipped', checks: [] })
+    expect(h.dispatcher.calls.some((call) => (call.items[0]?.title ?? '').includes('独立验收'))).toBe(false)
+  })
+
+  it('skips verification when the budget turns it off', async () => {
+    const h = harness(() => ({ ...DEFAULT_ANALYSIS_BUDGET, runVerification: false }))
+    const sessionId = await approvedSession(h, [
+      { title: '加面板', objective: 'A', verificationCommands: ['bun run test'] },
+    ])
+
+    h.service.startExecution(sessionId)
+    await settleExecution(h, sessionId)
+
+    const verification = h.service.getState(sessionId).verification
+    expect(verification?.status).toBe('skipped')
+    expect(verification?.note).toContain('停用')
+  })
+
+  it('keeps task results when the verification child itself fails', async () => {
+    const h = harness()
+    h.dispatcher.failTitles.add('独立验收')
+    const sessionId = await approvedSession(h, [
+      { title: '加面板', objective: 'A', verificationCommands: ['bun run test'] },
+    ])
+
+    h.service.startExecution(sessionId)
+    await settleExecution(h, sessionId)
+    const state = h.service.getState(sessionId)
+
+    expect(state.verification?.status).toBe('failed')
+    expect(state.verification?.checks[0]).toMatchObject({ executed: false, passed: false })
+    // 验收失败是补充证据，不该把已经成功的实施改判失败。
+    expect(state.plan?.plan.tasks[0]?.status).toBe('succeeded')
+    expect(state.stage).toBe('verifying')
+  })
+
+  it('honours the host budget for wave concurrency and wave timeout', async () => {
+    const h = harness(() => ({ ...DEFAULT_ANALYSIS_BUDGET, maxPerWave: 1, waveTimeoutMinutes: 7 }))
+    const sessionId = await approvedSession(h, [
+      { title: '读A', objective: 'A', writeScope: 'readonly' },
+      { title: '读B', objective: 'B', writeScope: 'readonly' },
+    ])
+
+    h.service.startExecution(sessionId)
+    await settleExecution(h, sessionId)
+
+    const waves = h.dispatcher.calls.filter((call) => (call.items[0]?.title ?? '').startsWith('实施：'))
+    expect(waves).toHaveLength(2)
+    expect(waves.every((call) => call.items.length === 1)).toBe(true)
+    expect(waves.every((call) => call.timeoutMs === 7 * 60_000)).toBe(true)
+    expect(h.service.getState(sessionId).plan?.plan.tasks.every((task) => task.status === 'succeeded')).toBe(true)
+  })
+
+  it('caps experts and discussion rounds by the host budget', async () => {
+    const h = harness(() => ({ ...DEFAULT_ANALYSIS_BUDGET, maxExperts: 1, maxRounds: 1 }))
+    // 超配直接拒绝而不是静默截断：选了两个人却只跑一个，比报错更难发现。
+    expect(() =>
+      h.service.create({ projectId: h.projectId, requirement: '需求', expertIds: h.expertIds }),
+    ).toThrow('最多选择 1 位专家')
+
+    const created = h.service.create({
+      projectId: h.projectId,
+      requirement: '需求',
+      expertIds: [h.expertIds[0]!],
+    })
+    expect(created.state.expertIds).toHaveLength(1)
+    await h.service.whenIdle(created.sessionId)
+
+    const asking = h.service.ask({ sessionId: created.sessionId, question: '第一轮' })
+    await h.service.whenIdle(created.sessionId)
+    await asking
+
+    expect(() => h.service.ask({ sessionId: created.sessionId, question: '还想问' })).toThrow('1 轮')
   })
 })

@@ -3,10 +3,13 @@
 import type {
   AgentSendResult,
   AnalysisAskInput,
+  AnalysisBudget,
   AnalysisChangedPush,
   AnalysisCreateInput,
   AnalysisCreateResult,
   AnalysisState,
+  AnalysisTaskBatchEditInput,
+  AnalysisTaskEditInput,
   ChannelInput,
   ChannelModelsRequest,
   ChannelModelsResult,
@@ -15,6 +18,7 @@ import type {
   ContextUsage,
   ExpertInput,
   ExpertProfile,
+  ProjectStack,
   AttachmentInfo,
   AttachmentPreview,
   FileChangeNotice,
@@ -346,6 +350,8 @@ declare global {
           list(): Promise<ExpertProfile[]>
           save(input: ExpertInput): Promise<ExpertProfile>
           remove(id: string): Promise<void>
+          /** 项目技术栈画像：推荐阵容时兼顾「项目实际用什么」。 */
+          projectStack(projectId: string): Promise<ProjectStack>
         }
         /** 创建一次分析：立即返回初始状态，专家评估在后台跑。 */
         create(input: AnalysisCreateInput): Promise<AnalysisCreateResult>
@@ -360,6 +366,12 @@ declare global {
         setExperts(sessionId: string, expertIds: string[]): Promise<AnalysisState>
         /** 手动编辑一个计划任务：生成新版本，原审批失效。 */
         editTask(input: AnalysisTaskEditInput): Promise<AnalysisState>
+        /** 批量编辑：整组修改合成一个新版本，审批只失效一次。 */
+        editTasks(input: AnalysisTaskBatchEditInput): Promise<AnalysisState>
+        /** 读取宿主强制的执行预算。 */
+        budget(): Promise<AnalysisBudget>
+        /** 调整执行预算：越界值由主进程收进合法区间。 */
+        setBudget(patch: Partial<AnalysisBudget>): Promise<AnalysisBudget>
         /** 确认计划：必须与当前版本号一致，模型调不到这个入口。 */
         approve(
           sessionId: string,

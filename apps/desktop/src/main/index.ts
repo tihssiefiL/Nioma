@@ -72,6 +72,7 @@ import { ProjectWatcher } from './services/project-watcher'
 import { MemoryStore } from './services/memory-store'
 import { SkillStore } from './services/skill-store'
 import { UiPrefsStore } from './services/ui-prefs-store'
+import { AnalysisBudgetStore } from './services/analysis-budget-store'
 import { resolveWindowPosition } from './services/window-placement'
 import { applyWindowState, readWindowState } from './services/window-state'
 import { FileSecretStore } from './storage/file-secret-store'
@@ -393,6 +394,8 @@ app.whenReady().then(() => {
   // 需求分析：专家与协调者都是真实子会话，派发复用上面的 delegation；
   // 阶段、版本与审批由主进程判定，模型调不到审批入口。
   const expertStore = new ExpertStore()
+  // 宿主预算独立成文件：它是执行上限，不是界面偏好，派发前由主进程读取。
+  const analysisBudgetStore = new AnalysisBudgetStore()
   const analysisService = new AnalysisService({
     store: projectStore,
     analysis: new AnalysisStore(),
@@ -400,6 +403,7 @@ app.whenReady().then(() => {
     delegation,
     channels: channelService,
     onChanged: (push) => pushToRenderers(ANALYSIS_PUSH.CHANGED, push),
+    budget: () => analysisBudgetStore.get(),
   })
 
   // Memory and todo tools are scoped by the running session: an agent session
@@ -1098,7 +1102,7 @@ app.whenReady().then(() => {
   registerMediaProtocol(mediaResolver)
   registerMemoryIpc(memoryStore)
   registerSkillIpc(skillStore, projectStore)
-  registerAnalysisIpc(analysisService, expertStore)
+  registerAnalysisIpc(analysisService, expertStore, analysisBudgetStore, projectStore)
   // 启动对账：主进程重启意味着所有子会话都已结束，把「运行中」的任务标成阻塞，
   // 绝不自动重派写任务。
   analysisService.reconcileAll()

@@ -34,9 +34,11 @@ import {
 } from '@nioma/protocol'
 import type {
   AnalysisAskInput,
+  AnalysisBudget,
   AnalysisChangedPush,
   AnalysisCreateInput,
   AnalysisCreateResult,
+  AnalysisTaskBatchEditInput,
   AnalysisTaskEditInput,
   AnalysisState,
   ChannelInput,
@@ -47,6 +49,7 @@ import type {
   ContextUsage,
   ExpertInput,
   ExpertProfile,
+  ProjectStack,
   AttachmentInfo,
   AttachmentPreview,
   FileChangeNotice,
@@ -545,6 +548,9 @@ const api = {
       save: (input: ExpertInput): Promise<ExpertProfile> =>
         ipcRenderer.invoke(EXPERT_IPC.SAVE, input),
       remove: (id: string): Promise<void> => ipcRenderer.invoke(EXPERT_IPC.REMOVE, id),
+      /** 项目技术栈画像：推荐阵容时兼顾「项目实际用什么」。 */
+      projectStack: (projectId: string): Promise<ProjectStack> =>
+        ipcRenderer.invoke(EXPERT_IPC.PROJECT_STACK, projectId),
     },
     /** 创建一次分析：立即返回初始状态，专家评估在后台跑。 */
     create: (input: AnalysisCreateInput): Promise<AnalysisCreateResult> =>
@@ -567,6 +573,14 @@ const api = {
     /** 手动编辑一个计划任务：生成新版本，原审批失效。 */
     editTask: (input: AnalysisTaskEditInput): Promise<AnalysisState> =>
       ipcRenderer.invoke(ANALYSIS_IPC.EDIT_TASK, input),
+    /** 批量编辑：整组修改合成一个新版本，审批只失效一次。 */
+    editTasks: (input: AnalysisTaskBatchEditInput): Promise<AnalysisState> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.EDIT_TASKS, input),
+    /** 读取宿主强制的执行预算（专家数、轮次、并发、超时、是否独立验收）。 */
+    budget: (): Promise<AnalysisBudget> => ipcRenderer.invoke(ANALYSIS_IPC.BUDGET),
+    /** 调整执行预算：越界值由主进程收进合法区间。 */
+    setBudget: (patch: Partial<AnalysisBudget>): Promise<AnalysisBudget> =>
+      ipcRenderer.invoke(ANALYSIS_IPC.SET_BUDGET, patch),
     approve: (sessionId: string, version: number, skippedTaskIds?: string[]): Promise<AnalysisState> =>
       ipcRenderer.invoke(ANALYSIS_IPC.APPROVE, sessionId, version, skippedTaskIds ?? []),
     /** 撤销确认：回到待审批，计划与任务不变。 */

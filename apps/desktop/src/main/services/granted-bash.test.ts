@@ -646,3 +646,63 @@ describe('granted bash display mirror', () => {
     expect(JSON.stringify(result.content)).toContain('no-mirror')
   })
 })
+
+/**
+ * 命令白名单：独立验收子会话只该跑计划申报过的那几条命令。它比风险评估更严，
+ * 且必须先于风险评估——清单外的命令连「要不要审批」都不该问。
+ */
+describe('granted bash command allowlist', () => {
+  itPosix('runs a command that is on the list', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+    const tool = createGrantedBashTool(grants(tempDir!), pi, undefined, ['echo verified'])
+
+    const result = await tool.execute('t1', { command: 'echo verified' }, undefined, undefined, undefined as never)
+    expect(JSON.stringify(result.content)).toContain('verified')
+  })
+
+  itPosix('refuses a command that is not on the list', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+    const tool = createGrantedBashTool(grants(tempDir!), pi, undefined, ['bun run test'])
+
+    await expect(
+      tool.execute('t1', { command: 'echo something-else' }, undefined, undefined, undefined as never),
+    ).rejects.toThrow('BLOCKED_COMMAND')
+  })
+
+  itPosix('refuses an equivalent-looking command with extra arguments', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+    const tool = createGrantedBashTool(grants(tempDir!), pi, undefined, ['bun run test'])
+
+    // 加参数、换写法都不算「同一条命令」：否则白名单等于没设。
+    await expect(
+      tool.execute('t1', { command: 'bun run test --watch' }, undefined, undefined, undefined as never),
+    ).rejects.toThrow('BLOCKED_COMMAND')
+  })
+
+  itPosix('treats whitespace differences as the same command', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+    const tool = createGrantedBashTool(grants(tempDir!), pi, undefined, ['echo   hello'])
+
+    const result = await tool.execute('t1', { command: '  echo hello  ' }, undefined, undefined, undefined as never)
+    expect(JSON.stringify(result.content)).toContain('hello')
+  })
+
+  itPosix('still blocks a listed command that is itself destructive', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+    // 白名单是收窄，不是豁免：清单里写了危险命令也照样拦。
+    const tool = createGrantedBashTool(grants(tempDir!), pi, undefined, ['rm -rf /'])
+
+    await expect(
+      tool.execute('t1', { command: 'rm -rf /' }, undefined, undefined, undefined as never),
+    ).rejects.toThrow()
+  })
+
+  itPosix('does not restrict anything when the list is empty or absent', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+    for (const list of [undefined, [] as string[]]) {
+      const tool = createGrantedBashTool(grants(tempDir!), pi, undefined, list)
+      const result = await tool.execute('t1', { command: 'echo unrestricted' }, undefined, undefined, undefined as never)
+      expect(JSON.stringify(result.content)).toContain('unrestricted')
+    }
+  })
+})

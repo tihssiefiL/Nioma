@@ -4,20 +4,25 @@ import {
   MAX_EXPERTS_PER_ANALYSIS,
   ANALYSIS_QUESTION_LIMIT,
   ANALYSIS_REQUIREMENT_LIMIT,
+  DEFAULT_ANALYSIS_BUDGET,
   TASK_CANCELLED_BY_ANALYSIS,
   TASK_SKIPPED_ON_APPROVAL,
   pickChannelModel,
   resolveTaskOwnerId,
+  sanitizeAnalysisBudget,
   type AnalysisApproval,
   type AnalysisAskInput,
+  type AnalysisBudget,
   type AnalysisChangedPush,
   type AnalysisCreateInput,
   type AnalysisCreateResult,
   type AnalysisProposal,
+  type AnalysisTaskBatchEditInput,
   type AnalysisTaskEditInput,
   type AnalysisTaskPatch,
   type AnalysisStage,
   type AnalysisState,
+  type AnalysisVerification,
   type ChildRunPolicy,
   type ExpertBrief,
   type RetiredExpert,
@@ -26,24 +31,32 @@ import {
   type ExpertProfile,
   type ImplementationTask,
   type PlanVersion,
+  type ProposalEvidence,
 } from '@nioma/protocol'
+import { existsSync, statSync } from 'node:fs'
+import { isAbsolute, resolve } from 'node:path'
 import type { AnalysisStore } from './analysis-store'
 import type { ChannelService } from './channel-service'
 import { LEGACY_TEMPLATE_IDS, type ExpertStore } from './expert-store'
 import type { ProjectSessionStore } from './project-session-store'
+import { isInsideBase, toReal } from './workspace'
 import {
   buildContinuationTask,
   buildExecutionTask,
   buildPlanTask,
   buildProposalTask,
   buildQuestionsTask,
+  buildVerificationTask,
+  collectVerificationCommands,
   findDependencyCycle,
   parsePlan,
   parseProposal,
   parseQuestions,
+  parseVerification,
   planSummary,
   renderExecutionReport,
   toPlanVersion,
+  type PlanExpertRef,
 } from './analysis-text'
 
 /**
@@ -72,8 +85,13 @@ export interface AnalysisServiceDeps {
   /** 阶段变化时通知渲染层重拉状态；渲染层不拼装增量。 */
   onChanged?: (push: AnalysisChangedPush) => void
   now?: () => number
-  maxExperts?: number
-  maxRounds?: number
+  /**
+   * 宿主强制的执行预算。
+   *
+   * 用 getter 而不是快照：用户在设置页改完上限，下一次派发就该按新值走，
+   * 不必重启应用。缺省时用协议默认值，测试可以不注入。
+   */
+  budget?: () => AnalysisBudget
 }
 
 /** 专家提案可用的工具（分析阶段一律只读）。 */
@@ -100,11 +118,21 @@ const COORDINATOR_QUESTIONS_ROLE = [
   '只问答案会改变范围、架构、权限或验收标准的问题；能从需求与提案推断的不要问。',
 ].join('\n')
 
+/**
+ * 独立验收子会话的角色。
+ *
+ * 与协调者、执行者都分开：它的职责只有「照单跑命令、如实报退出码」。写成
+ * 「你是验收专家，请判断是否通过」会诱导它给结论而不是给证据，而结论正是
+ * 这里最不需要的东西。
+ */
+const VERIFICATION_ROLE = [
+  '你是独立的验收执行者，只负责真实执行给定的命令并报告退出码。',
+  '你不评判方案好坏，不修改文件，不派发子会话，也不跑清单以外的命令。',
+  '命令失败就如实报告失败：把红的说成绿的会让用户基于假证据接受交付。',
+].join('\n')
+
 /** 分析阶段的会话标题预算，与自动标题一致。 */
 const TITLE_CHAR_LIMIT = 30
-
-/** 执行波次的等待上限：要容得下写任务跑测试，也要容得下它等一次方案审批。 */
-const EXECUTION_WAVE_TIMEOUT_MS = 20 * 60_000
 
 /** 阶段被拒绝时告诉用户此刻能做什么：只说「不能」让人无处下手。 */
 const STAGE_ACTION_HINT: Partial<Record<AnalysisStage, string>> = {
@@ -145,12 +173,21 @@ export class AnalysisService {
     return (this.deps.now ?? Date.now)()
   }
 
+  /**
+   * 当前生效的预算。
+   *
+   * 每次都重新读并清洗：设置文件可能被手改坏，越界值不能变成「无限并发」。
+   */
+  private budget(): AnalysisBudget {
+    return sanitizeAnalysisBudget(this.deps.budget?.() ?? DEFAULT_ANALYSIS_BUDGET)
+  }
+
   private maxExperts(): number {
-    return this.deps.maxExperts ?? MAX_EXPERTS_PER_ANALYSIS
+    return Math.min(this.budget().maxExperts, MAX_EXPERTS_PER_ANALYSIS)
   }
 
   private maxRounds(): number {
-    return this.deps.maxRounds ?? MAX_ANALYSIS_ROUNDS
+    return Math.min(this.budget().maxRounds, MAX_ANALYSIS_ROUNDS)
   }
 
   /**
@@ -465,6 +502,7 @@ export class AnalysisService {
       // current.plan 在方法入口已校验存在；闭包里的窄化对 async 回调失效，显式取。
       const previousPlan = state.plan
       if (!previousPlan) throw new Error('没有可续期的计划')
+      const roster = this.planExperts(current)
       const task = buildContinuationTask(
         current.requirement,
         {
@@ -473,6 +511,7 @@ export class AnalysisService {
           ...(note ? { note } : {}),
         },
         previousPlan.plan.tasks.length,
+        roster,
       )
 
       let outcome: DelegationOutcome | undefined
@@ -516,6 +555,7 @@ export class AnalysisService {
         const incoming = parsePlan(outcome.output, 1, this.now(), {
           idOffset: offset,
           externalIds: previous.tasks.map((item) => item.id),
+          experts: roster,
         })
         const merged = [...previous.tasks.map((item) => ({ ...item })), ...incoming.tasks]
         // 一期任务自身的依赖已在旧计划里校验过，这里只重校新增任务引用是否悬空。
@@ -565,60 +605,68 @@ export class AnalysisService {
    */
   editTask(input: AnalysisTaskEditInput): AnalysisState {
     const state = this.requireStage(input.sessionId, ['awaiting_approval', 'approved'])
+    return this.applyTaskEdits(state, [{ taskId: input.taskId, patch: input.patch ?? {} }])
+  }
+
+  /**
+   * 一次提交多项任务修改，只产生一个新版本。
+   *
+   * 逐项调用 `editTask` 会让「改 5 个任务」变成 5 个版本、5 次审批失效，历史里
+   * 全是没人看过的中间态。这里整批校验、整批应用：任一项非法就整批拒绝，不留
+   * 半改状态——用户看到的要么是改完的一份计划，要么是原样加一条错误说明。
+   */
+  editTasks(input: AnalysisTaskBatchEditInput): AnalysisState {
+    const state = this.requireStage(input.sessionId, ['awaiting_approval', 'approved'])
+    const edits = input.edits ?? []
+    if (edits.length === 0) throw new Error('没有要提交的修改')
+    const seen = new Set<string>()
+    for (const edit of edits) {
+      if (seen.has(edit.taskId)) throw new Error(`同一个任务提交了多次修改：${edit.taskId}`)
+      seen.add(edit.taskId)
+    }
+    return this.applyTaskEdits(state, edits)
+  }
+
+  /** 单条与批量编辑共用的落库逻辑：校验 → 应用 → 一个新版本 → 审批失效。 */
+  private applyTaskEdits(
+    state: AnalysisState,
+    edits: Array<{ taskId: string; patch: AnalysisTaskPatch }>,
+  ): AnalysisState {
     const current = state.plan
     if (!current) throw new Error('还没有可编辑的计划')
 
-    const target = current.plan.tasks.find((task) => task.id === input.taskId)
-    if (!target) throw new Error('任务不存在，可能计划已更新')
-    if (target.status !== 'pending') {
-      throw new Error('这个任务已经派发过，不能再编辑；需要调整请生成新版本计划')
+    const experts = this.expertsFor(state)
+    const byId = new Map<string, AnalysisTaskPatch>()
+    for (const edit of edits) {
+      const target = current.plan.tasks.find((task) => task.id === edit.taskId)
+      if (!target) throw new Error(`任务 ${edit.taskId} 不存在，可能计划已更新`)
+      if (target.status !== 'pending') {
+        throw new Error(`任务 ${edit.taskId} 已经派发过，不能再编辑；需要调整请生成新版本计划`)
+      }
+      byId.set(edit.taskId, edit.patch ?? {})
     }
-
-    const patch: AnalysisTaskPatch = input.patch ?? {}
-    const title = patch.title === undefined ? target.title : patch.title.trim()
-    const objective = patch.objective === undefined ? target.objective : patch.objective.trim()
-    if (!title) throw new Error('任务标题不能为空')
-    if (!objective) throw new Error('任务目标不能为空')
 
     const ids = new Set(current.plan.tasks.map((task) => task.id))
-    const dependencies: string[] = (patch.dependencies ?? target.dependencies)
-      .map((dep: string) => dep.trim())
-      .filter((dep: string) => dep.length > 0 && dep !== target.id && ids.has(dep))
-    const allowedTools: string[] = [
-      ...new Set((patch.allowedTools ?? target.allowedTools).map((tool: string) => tool.trim())),
-    ].filter(Boolean)
-    const writeScope = patch.writeScope === 'project' ? 'project' : patch.writeScope === 'readonly' ? 'readonly' : target.writeScope
+    const now = this.now()
+    const nextTasks = current.plan.tasks.map((task) => {
+      const patch = byId.get(task.id)
+      return patch ? applyTaskPatch(task, patch, ids, experts, now) : task
+    })
 
-    const updated: ImplementationTask = {
-      ...target,
-      title,
-      objective,
-      // prompt 是「由结构化字段渲染的提示词」：字段变了，它跟着变；执行时仍写快照。
-      prompt: objective,
-      ownerAgentId: patch.ownerAgentId === undefined ? target.ownerAgentId : patch.ownerAgentId.trim(),
-      dependencies,
-      expectedOutputs: patch.expectedOutputs ?? target.expectedOutputs,
-      acceptanceCriteria: patch.acceptanceCriteria ?? target.acceptanceCriteria,
-      verificationCommands: patch.verificationCommands ?? target.verificationCommands,
-      allowedTools,
-      writeScope,
-      updatedAt: this.now(),
-    }
-
-    const version = (state.versions[state.versions.length - 1]?.version ?? current.version) + 1
-    const nextTasks = current.plan.tasks.map((task) => (task.id === target.id ? updated : task))
     // 手动改依赖也能编出环：成环的任务永远等不到，在这里就拦下。
     const cycle = findDependencyCycle(nextTasks)
     if (cycle) throw new Error(`任务依赖成环：${cycle.join(' → ')}，请调整依赖`)
+
+    const version = (state.versions[state.versions.length - 1]?.version ?? current.version) + 1
     const planVersion: PlanVersion = {
       version,
-      createdAt: this.now(),
-      plan: {
-        ...current.plan,
-        tasks: nextTasks,
-      },
+      createdAt: now,
+      plan: { ...current.plan, tasks: nextTasks },
       rounds: current.rounds,
-      note: `手动编辑 ${target.id} ${title}`,
+      note:
+        edits.length === 1
+          ? `手动编辑 ${edits[0]?.taskId} ${nextTasks.find((task) => task.id === edits[0]?.taskId)?.title ?? ''}`.trim()
+          : `批量编辑 ${edits.length} 项任务（${edits.map((edit) => edit.taskId).join('、')}）`,
     }
 
     return this.save({
@@ -1018,6 +1066,23 @@ export class AnalysisService {
   }
 
   /**
+   * 计划里可指派负责人的专家枚举（id＋名字）。
+   *
+   * 只列本轮真的给出可用提案的人：`unsuitable` 的专家不该被分配任务，把他放进
+   * 枚举等于邀请模型选他。名字用快照里的，与界面显示一致。
+   */
+  private planExperts(state: AnalysisState): PlanExpertRef[] {
+    const usable = new Set(
+      state.proposals
+        .filter((proposal) => proposal.status === 'ok' && proposal.fitness !== 'unsuitable')
+        .map((proposal) => proposal.expertId),
+    )
+    return this.expertsFor(state)
+      .filter((expert) => usable.has(expert.id))
+      .map((expert) => ({ id: expert.id, name: expert.name }))
+  }
+
+  /**
    * 修复失效的专家引用（旧会话兼容）。
    *
    * 三种情况：早期内置 id（`builtin-vue3` 等）能映射就换掉；被删除的专家移出阵容
@@ -1146,6 +1211,62 @@ export class AnalysisService {
   }
 
   /**
+   * 这次分析所属项目的根目录。
+   *
+   * 证据核实与验收命令都要落在项目边界内：拿不到项目（已删除）时返回 undefined，
+   * 调用方按「无法核实」处理，而不是退回到进程 cwd 去 stat 任意路径。
+   */
+  private projectRoot(sessionId: string): string | undefined {
+    const session = this.deps.store.getSession(sessionId)
+    if (!session) return undefined
+    const project = this.deps.store.getProject(session.projectId)
+    return project?.root
+  }
+
+  /**
+   * 核实专家申报的证据路径。
+   *
+   * 模型写一个路径不等于它读过那个文件。这里只做宿主能确定的事：路径是否真的
+   * 存在于项目内。核不到的标 `verified: false` 并保留原文——不删掉它，用户需要
+   * 看到「专家声称的依据」与「宿主能确认的依据」之间的差距。
+   *
+   * 越界路径（绝对路径指向项目外、`../` 逃逸）一律按未核实处理，不 stat 项目外
+   * 的文件：那等于让模型指定任意路径去探测本机文件系统。
+   */
+  private verifyEvidence(sessionId: string, proposal: AnalysisProposal): AnalysisProposal {
+    const evidence = proposal.evidence
+    if (!evidence || evidence.length === 0) return proposal
+    const root = this.projectRoot(sessionId)
+    if (!root) {
+      return {
+        ...proposal,
+        evidence: evidence.map((item) => ({ ...item, verified: false, note: item.note ?? '项目已不存在，无法核实' })),
+      }
+    }
+    const base = toReal(root)
+    const checked: ProposalEvidence[] = evidence.map((item) => {
+      const raw = item.path.trim()
+      // 绝对路径只接受项目内的；相对路径按项目根解析。
+      const target = isAbsolute(raw) ? raw : resolve(base, raw)
+      if (!isInsideBase(toReal(target), base)) {
+        return { ...item, verified: false, note: item.note ?? '路径超出项目范围，未核实' }
+      }
+      let exists = false
+      try {
+        exists = existsSync(target) && statSync(target).isFile()
+      } catch {
+        exists = false
+      }
+      return {
+        ...item,
+        verified: exists,
+        ...(exists ? {} : { note: item.note ?? '项目内找不到这个文件' }),
+      }
+    })
+    return { ...proposal, evidence: checked }
+  }
+
+  /**
    * 把一位专家的新结果合入提案列表并推送。
    *
    * 同一专家重新评估时替换旧提案，不追加：界面上一个人只能有一份观点。
@@ -1170,7 +1291,7 @@ export class AnalysisService {
         ...current,
         proposals: [
           ...current.proposals.filter((proposal) => proposal.expertId !== incoming.expertId),
-          withChild,
+          this.verifyEvidence(sessionId, withChild),
         ],
       })
       return
@@ -1307,11 +1428,15 @@ export class AnalysisService {
 
     const previous = state.plan ?? state.versions[state.versions.length - 1]
     const { fresh, carried } = splitByFreshness(state)
+    // 负责人按 id 指派：把本次阵容的 id＋名字交给协调者，它只能从枚举里选，
+    // 宿主解析时再校验一次。名字匹配留给旧数据与模型漏写字段的回退路径。
+    const roster = this.planExperts(state)
     const task = buildPlanTask(
       state.requirement,
       fresh,
       previous ? { version: previous.version, ...(note ? { note } : {}) } : undefined,
       carried,
+      roster,
     )
 
     let outcome: DelegationOutcome | undefined
@@ -1349,7 +1474,7 @@ export class AnalysisService {
     const version = (current.versions[current.versions.length - 1]?.version ?? 0) + 1
     let planVersion: PlanVersion
     try {
-      const parsed = parsePlan(outcome.output, version, this.now())
+      const parsed = parsePlan(outcome.output, version, this.now(), { experts: roster })
       planVersion = {
         ...toPlanVersion(parsed, version, current.rounds, this.now()),
         ...(note ? { note } : {}),
@@ -1381,8 +1506,8 @@ export class AnalysisService {
    * 再从剩下的 `pending` 里挑下一波。整个过程在后台跑，界面靠推送重拉状态。
    */
   private async dispatchWaves(sessionId: string): Promise<void> {
-    /** 一波最多派发几个子会话；与委派上限一致。 */
-    const MAX_WAVE = 4
+    /** 一波最多派发几个子会话：由宿主预算决定，模型写的 budget 散文不生效。 */
+    const maxWave = this.budget().maxPerWave
 
     for (;;) {
       const state = this.getState(sessionId)
@@ -1428,10 +1553,13 @@ export class AnalysisService {
       )
       if (ready.length === 0) break
 
-      const wave = pickWave(ready, MAX_WAVE)
+      const wave = pickWave(ready, maxWave)
       await this.runWave(sessionId, wave)
     }
 
+    // 执行子会话自报「测试通过」不算验收：全部任务到终态后，另派一个独立子会话
+    // 真的跑计划申报过的命令，拿真实退出码。放在 finalize 之前，报告才能引用它。
+    await this.runVerification(sessionId)
     this.finalize(sessionId)
   }
 
@@ -1449,9 +1577,12 @@ export class AnalysisService {
     const experts = [...briefs.values()]
     const items = wave.map((task) => buildExecutionTask(task, state.requirement))
     const policies: ChildRunPolicy[] = wave.map((task) => {
-      // 按名称精确相等会大量落空（协调者会简称负责人），用共享解析器：唯一命中才绑定，
-      // 解析不出来就当作「没有角色」执行，而不是把任务挂到错误的人身上。
-      const ownerId = resolveTaskOwnerId(task.ownerAgentId, experts)
+      // 负责人优先认 id：计划里写的是枚举 id，命中就直接绑定，不经过名字匹配。
+      // 名字解析只作回退（旧计划没有 id、或模型漏写）：按名称精确相等会大量落空
+      // （协调者会简称负责人），用共享解析器唯一命中才绑定，解析不出来就当作
+      // 「没有角色」执行，而不是把任务挂到错误的人身上。
+      const byId = task.ownerExpertId ? experts.find((item) => item.id === task.ownerExpertId) : undefined
+      const ownerId = byId?.id ?? resolveTaskOwnerId(task.ownerAgentId, experts)
       const expert = ownerId ? experts.find((item) => item.id === ownerId) : undefined
       return {
         writeScope: task.writeScope === 'project' ? 'project-write' : 'readonly',
@@ -1483,8 +1614,8 @@ export class AnalysisService {
         items,
         policy: policies,
         // 写任务要跑命令、还可能等一次方案审批；默认 10 分钟会把「在等审批」
-        // 误判成「执行超时」，所以执行波次单独给更长的期限。
-        timeoutMs: EXECUTION_WAVE_TIMEOUT_MS,
+        // 误判成「执行超时」，所以执行波次单独给更长的期限（由预算配置）。
+        timeoutMs: this.budget().waveTimeoutMinutes * 60_000,
       })
     } catch (error) {
       dispatchError = error instanceof Error ? error.message : String(error)
@@ -1517,6 +1648,111 @@ export class AnalysisService {
       }
     })
     this.save({ ...withTasks(current, applied) })
+  }
+
+  /**
+   * 独立验收：另派一个子会话真的跑计划申报过的命令。
+   *
+   * 为什么不能信执行子会话的自报：它的结论是语言产物，「测试通过」四个字不需要
+   * 任何命令真的跑过。这里把验收拆成独立子会话，宿主只放行清单里的确切命令
+   * （`commandAllowlist`），退出码由真实执行得到，再对照计划的验收条件呈现。
+   *
+   * 失败不改变任务状态：验收是补充证据，不是重跑实施。结果写进 `state.verification`，
+   * 由报告与界面呈现，用户据此决定是否接受验收。
+   */
+  private async runVerification(sessionId: string): Promise<void> {
+    const state = this.getState(sessionId)
+    if (state.stage !== 'executing') return
+    const budget = this.budget()
+    const at = this.now()
+
+    if (!budget.runVerification) {
+      this.save({
+        ...state,
+        verification: { at, status: 'skipped', checks: [], note: '独立验收已在设置里停用' },
+      })
+      return
+    }
+
+    const commands = collectVerificationCommands(state)
+    if (commands.length === 0) {
+      this.save({
+        ...state,
+        verification: { at, status: 'skipped', checks: [], note: '计划里没有申报可执行的验证命令' },
+      })
+      return
+    }
+
+    const runId = this.beginRun(sessionId)
+    let outcome: DelegationOutcome | undefined
+    try {
+      const outcomes = await this.deps.delegation.delegateWith({
+        sessionId,
+        runId,
+        items: [buildVerificationTask(commands, state.requirement)],
+        policy: {
+          // 只读档位会连 bash 一起拿掉，验收就没法跑命令；这里给项目档位，
+          // 再用工具白名单去掉 write/edit、用命令白名单锁死能跑什么。
+          writeScope: 'project-write',
+          rolePrompt: VERIFICATION_ROLE,
+          toolPolicy: { allow: ['read', 'grep', 'find', 'bash'] },
+          commandAllowlist: commands.map((item) => item.command),
+        },
+        timeoutMs: budget.waveTimeoutMinutes * 60_000,
+      })
+      outcome = outcomes[0]
+    } catch (error) {
+      this.activeRuns.delete(sessionId)
+      this.save({
+        ...this.getState(sessionId),
+        verification: {
+          at: this.now(),
+          status: 'failed',
+          checks: commands.map((item) => ({
+            command: item.command,
+            ...(item.taskId ? { taskId: item.taskId } : {}),
+            executed: false,
+            passed: false,
+            summary: '验收派发失败',
+          })),
+          note: error instanceof Error ? error.message : String(error),
+        },
+      })
+      return
+    }
+    this.activeRuns.delete(sessionId)
+
+    const current = this.getState(sessionId)
+    if (current.stage === 'cancelled') return
+
+    if (!outcome || outcome.status !== 'done') {
+      this.save({
+        ...current,
+        verification: {
+          at: this.now(),
+          status: 'failed',
+          checks: commands.map((item) => ({
+            command: item.command,
+            ...(item.taskId ? { taskId: item.taskId } : {}),
+            executed: false,
+            passed: false,
+            summary: '验收子会话没有给出结果',
+          })),
+          note: outcome?.diagnostic || '验收子会话没有给出结果',
+          ...(outcome?.childSessionId ? { childSessionId: outcome.childSessionId } : {}),
+        },
+      })
+      return
+    }
+
+    const parsed = parseVerification(outcome.output, commands, this.now())
+    this.save({
+      ...current,
+      verification: {
+        ...parsed,
+        ...(outcome.childSessionId ? { childSessionId: outcome.childSessionId } : {}),
+      },
+    })
   }
 
   /** 全部任务到终态后写报告并收尾。 */
@@ -1662,6 +1898,73 @@ function pickWave(ready: ImplementationTask[], maxWave: number): ImplementationT
     picked.push(task)
   }
   return picked
+}
+
+/**
+ * 把一个 patch 应用到任务上，返回新对象。
+ *
+ * 负责人有两条入口：`ownerExpertId`（枚举 id，界面下拉用的就是它）与
+ * `ownerAgentId`（名字，旧数据与手工输入）。给了 id 就按 id 回填名字，两者
+ * 永远一致；只改名字时把 id 清掉，避免「显示甲、实际派乙」。
+ */
+function applyTaskPatch(
+  target: ImplementationTask,
+  patch: AnalysisTaskPatch,
+  ids: Set<string>,
+  experts: ExpertBrief[],
+  now: number,
+): ImplementationTask {
+  const title = patch.title === undefined ? target.title : patch.title.trim()
+  const objective = patch.objective === undefined ? target.objective : patch.objective.trim()
+  if (!title) throw new Error(`任务 ${target.id} 的标题不能为空`)
+  if (!objective) throw new Error(`任务 ${target.id} 的目标不能为空`)
+
+  const dependencies: string[] = (patch.dependencies ?? target.dependencies)
+    .map((dep: string) => dep.trim())
+    .filter((dep: string) => dep.length > 0 && dep !== target.id && ids.has(dep))
+  const allowedTools: string[] = [
+    ...new Set((patch.allowedTools ?? target.allowedTools).map((tool: string) => tool.trim())),
+  ].filter(Boolean)
+  const writeScope =
+    patch.writeScope === 'project' ? 'project' : patch.writeScope === 'readonly' ? 'readonly' : target.writeScope
+
+  let ownerExpertId = target.ownerExpertId
+  let ownerAgentId = patch.ownerAgentId === undefined ? target.ownerAgentId : patch.ownerAgentId.trim()
+  if (patch.ownerExpertId !== undefined) {
+    const wanted = patch.ownerExpertId.trim()
+    if (!wanted) {
+      ownerExpertId = undefined
+      ownerAgentId = ''
+    } else {
+      const expert = experts.find((item) => item.id === wanted)
+      if (!expert) throw new Error(`任务 ${target.id} 的负责人不在本次专家阵容里，请重新选择`)
+      ownerExpertId = expert.id
+      ownerAgentId = expert.name
+    }
+  } else if (patch.ownerAgentId !== undefined) {
+    // 只改了名字：id 若仍指向同名专家就保留，否则清掉，别让两个字段各说各话。
+    const kept = ownerExpertId ? experts.find((item) => item.id === ownerExpertId) : undefined
+    if (!kept || kept.name !== ownerAgentId) ownerExpertId = undefined
+  }
+
+  return {
+    ...target,
+    title,
+    objective,
+    // prompt 是「由结构化字段渲染的提示词」：字段变了，它跟着变；执行时仍写快照。
+    prompt: objective,
+    ownerAgentId,
+    // 显式写 undefined 才能清掉旧 id：只 spread 空对象会把 target 的旧值留下来，
+    // 于是「未指定」在界面上生效、派发时却仍按旧 id 找人。
+    ownerExpertId,
+    dependencies,
+    expectedOutputs: patch.expectedOutputs ?? target.expectedOutputs,
+    acceptanceCriteria: patch.acceptanceCriteria ?? target.acceptanceCriteria,
+    verificationCommands: patch.verificationCommands ?? target.verificationCommands,
+    allowedTools,
+    writeScope,
+    updatedAt: now,
+  }
 }
 
 /** 按 id 批量改写任务，返回新数组（计划是持久化对象，不就地改）。 */

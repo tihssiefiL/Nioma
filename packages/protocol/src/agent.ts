@@ -209,6 +209,14 @@ export interface ChildRunPolicy {
   rolePrompt?: string
   /** 工具策略；只读档位会自动排除写类工具，这里列出的也会叠加收窄。 */
   toolPolicy?: AgentToolPolicy
+  /**
+   * 命令白名单：只放行这些命令（按规范化文本精确比对），其余一律拒绝。
+   *
+   * 用于验收子会话这类「只该跑计划里申报过的命令」的场景。它是比工具策略更细
+   * 的一层：`bash` 仍在，但能跑什么由宿主枚举，模型不能自行扩展。缺省表示不限。
+   * 持久 shell 不走这条校验，所以启用白名单时运行时会同时拿掉 shell 类工具。
+   */
+  commandAllowlist?: string[]
 }
 
 /** Diagnostic detail is a hint for the parent, never a transcript. */

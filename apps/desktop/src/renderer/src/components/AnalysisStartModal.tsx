@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useSetAtom, useAtomValue } from 'jotai'
-import type { ChannelPublic, ExpertProfile, ProjectInfo } from '@nioma/protocol'
+import type { ChannelPublic, ExpertProfile, ProjectInfo, ProjectStack } from '@nioma/protocol'
 import { MAX_EXPERTS_PER_ANALYSIS, ANALYSIS_REQUIREMENT_LIMIT } from '@nioma/protocol'
 import { Modal, Select, Textarea, notify } from '../ui'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
 import { appViewAtom, settingsSectionAtom } from '../atoms/app-view-atoms'
 import { formatIpcError } from '../lib/ipc-error'
 import { activeProjectIdAtom } from '../atoms/project-atoms'
-import { recommendExpertIds } from '../lib/expert-match'
+import { recommendExperts } from '../lib/expert-match'
 import { ExpertPicker } from './ExpertPicker'
 import { ModelSelector } from './ModelSelector'
 
@@ -43,6 +43,8 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
   /** null 表示跟随推荐；用户手动增删后变为固定选择。 */
   const [manualSelection, setManualSelection] = useState<string[] | null>(null)
   const [requirement, setRequirement] = useState('')
+  /** 项目技术栈画像：推荐阵容的第二路信号，读不到时退回只看需求。 */
+  const [stack, setStack] = useState<ProjectStack | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -87,10 +89,37 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
     }
   }, [open])
 
+  // 项目画像单独加载：它是推荐的增强信号，读失败不该挡住创建分析。
+  // 换项目就重读——画像是项目级事实，沿用上一个项目的栈会把阵容推错。
+  useEffect(() => {
+    if (!open || !projectId) {
+      setStack(null)
+      return
+    }
+    let cancelled = false
+    void window.nioma.analysis.experts
+      .projectStack(projectId)
+      .then((result) => {
+        if (!cancelled) setStack(result)
+      })
+      .catch(() => {
+        if (!cancelled) setStack(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, projectId])
+
   const enabledExperts = useMemo(() => experts ?? [], [experts])
-  const recommended = useMemo(
-    () => recommendExpertIds(requirement, enabledExperts),
-    [requirement, enabledExperts],
+  const recommendations = useMemo(
+    () => recommendExperts(requirement, enabledExperts, stack ?? undefined),
+    [requirement, enabledExperts, stack],
+  )
+  const recommended = useMemo(() => recommendations.map((item) => item.id), [recommendations])
+  /** 卡片上的「为什么推荐」：命中的需求词与项目栈事实。 */
+  const reasons = useMemo(
+    () => Object.fromEntries(recommendations.map((item) => [item.id, item.reasons])),
+    [recommendations],
   )
   const selected = manualSelection ?? recommended
   const selectedExperts = useMemo(
@@ -250,6 +279,7 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
                 experts={experts}
                 selected={selected}
                 recommendedIds={recommended}
+                reasons={reasons}
                 onChange={(next) => setManualSelection(next)}
                 onManage={openExpertSettings}
                 disabled={submitting}
@@ -258,7 +288,9 @@ export function AnalysisStartModal({ open, onClose }: AnalysisStartModalProps): 
                 {manualSelection !== null
                   ? '已按你的选择固定阵容；清空需求或点「恢复推荐」可回到建议阵容。'
                   : recommended.length > 0
-                    ? '根据需求里的关键词建议了这几位，可以改。'
+                    ? stack && stack.signals.length > 0
+                      ? '按需求关键词与项目实际技术栈建议了这几位，卡片上写了依据，可以改。'
+                      : '根据需求里的关键词建议了这几位，可以改。'
                     : '还没有可推荐的阵容：勾选你想让谁参与。'}
                 {manualSelection !== null && recommended.length > 0 ? (
                   <>

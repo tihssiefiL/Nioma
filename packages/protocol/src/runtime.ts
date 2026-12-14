@@ -104,6 +104,13 @@ export interface RuntimePayloadMap {
      */
     toolPolicy?: AgentToolPolicy
     /**
+     * 本轮 bash 命令白名单（规范化文本精确匹配）。缺省不限。
+     *
+     * 启用时运行时同时拿掉持久 shell 工具：那条路径不经过 bash 的校验，
+     * 留着就等于给模型一条绕过白名单的通道。
+     */
+    commandAllowlist?: string[]
+    /**
      * 本轮是否要求先提交执行方案：为 true 时 write/edit 在 propose_plan
      * 获批前不可用。用户选择“本会话不用再问”后由宿主传 false。
      */

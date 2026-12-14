@@ -6,18 +6,24 @@ import {
   EXPERT_IPC,
   isExpertCategory,
   type AnalysisAskInput,
+  type AnalysisBudget,
   type AnalysisCreateInput,
   type AnalysisCreateResult,
+  type AnalysisTaskBatchEditInput,
   type AnalysisTaskEditInput,
   type AnalysisTaskPatch,
   type AnalysisState,
   type ExpertInput,
   type ExpertProfile,
+  type ProjectStack,
   type SessionExportResult,
 } from '@nioma/protocol'
+import type { AnalysisBudgetStore } from '../services/analysis-budget-store'
 import type { AnalysisService } from '../services/analysis-service'
 import { renderPlanMarkdown } from '../services/analysis-text'
 import type { ExpertStore } from '../services/expert-store'
+import { detectProjectStack } from '../services/project-stack'
+import type { ProjectSessionStore } from '../services/project-session-store'
 
 function assertString(value: unknown, message: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(message)
@@ -36,8 +42,25 @@ function asStringList(value: unknown): string[] {
  * 审批只在这里：`ANALYSIS_APPROVE` 没有被注册成任何 Agent 工具，模型即使被提示词
  * 说服也调不到，阶段转换的合法性最终由主进程判定。
  */
-export function registerAnalysisIpc(service: AnalysisService, experts: ExpertStore): void {
+export function registerAnalysisIpc(
+  service: AnalysisService,
+  experts: ExpertStore,
+  budget: AnalysisBudgetStore,
+  projects: ProjectSessionStore,
+): void {
   ipcMain.handle(EXPERT_IPC.LIST, (): ExpertProfile[] => experts.list())
+
+  /**
+   * 项目技术栈画像。
+   *
+   * 只读项目根的标志文件，不递归扫描；项目不存在时抛错而不是猜一个栈。
+   * 推荐阵容用它做第二路信号，避免「需求里带个页面词就推前端专家」。
+   */
+  ipcMain.handle(EXPERT_IPC.PROJECT_STACK, (_event, projectId: unknown): ProjectStack => {
+    const project = projects.getProject(assertString(projectId, '项目 ID 无效'))
+    if (!project) throw new Error('项目不存在，请先导入项目')
+    return detectProjectStack(project.root)
+  })
 
   ipcMain.handle(EXPERT_IPC.SAVE, (_event, input: unknown): ExpertProfile => {
     const record = (input ?? {}) as Partial<ExpertInput>
@@ -114,6 +137,28 @@ export function registerAnalysisIpc(service: AnalysisService, experts: ExpertSto
       taskId: assertString(record.taskId, '任务 ID 无效'),
       patch: (record.patch ?? {}) as AnalysisTaskPatch,
     })
+  })
+
+  /** 批量编辑：整组 patch 合成一个新版本，审批只失效一次。 */
+  ipcMain.handle(ANALYSIS_IPC.EDIT_TASKS, (_event, input: unknown): AnalysisState => {
+    const record = (input ?? {}) as Partial<AnalysisTaskBatchEditInput>
+    const edits = Array.isArray(record.edits) ? record.edits : []
+    return service.editTasks({
+      sessionId: assertString(record.sessionId, '会话 ID 无效'),
+      edits: edits.map((item) => {
+        const edit = (item ?? {}) as { taskId?: unknown; patch?: unknown }
+        return {
+          taskId: assertString(edit.taskId, '任务 ID 无效'),
+          patch: (edit.patch ?? {}) as AnalysisTaskPatch,
+        }
+      }),
+    })
+  })
+
+  ipcMain.handle(ANALYSIS_IPC.BUDGET, (): AnalysisBudget => budget.get())
+
+  ipcMain.handle(ANALYSIS_IPC.SET_BUDGET, (_event, patch: unknown): AnalysisBudget => {
+    return budget.set((patch ?? {}) as Partial<AnalysisBudget>)
   })
 
   ipcMain.handle(

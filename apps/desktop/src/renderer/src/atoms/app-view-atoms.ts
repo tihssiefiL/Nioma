@@ -28,6 +28,7 @@ export type SettingsSection =
   | 'mcp'
   | 'memory'
   | 'experts'
+  | 'analysis'
   | 'skills'
   | 'schedule'
   | 'about'

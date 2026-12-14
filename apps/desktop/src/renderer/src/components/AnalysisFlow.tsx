@@ -3,15 +3,18 @@ import { useSetAtom } from 'jotai'
 import { activeSessionIdAtom } from '../atoms/session-atoms'
 import { setAnalysisAttention } from '../atoms/session-status-atoms'
 import type {
+  AnalysisBudget,
   AnalysisProposal,
   AnalysisStage,
   AnalysisState,
+  AnalysisTaskPatch,
   ExpertProfile,
   ImplementationTask,
   PlanVersion,
   SessionInfo,
 } from '@nioma/protocol'
 import {
+  DEFAULT_ANALYSIS_BUDGET,
   MAX_ANALYSIS_ROUNDS,
   MAX_EXPERTS_PER_ANALYSIS,
   TASK_CANCELLED_BY_ANALYSIS,
@@ -55,11 +58,31 @@ function taskTone(status: ImplementationTask['status']): string {
   return 'muted'
 }
 
+/**
+ * 派发预估：开始实施前把「会开多少子会话、跑几波」摆出来。
+ *
+ * 波数给的是**下界**：可写任务一波只能一个（工作区没有隔离），只读任务按并发
+ * 上限分批，依赖关系还可能把波次拉得更长。写「至少 N 波」而不是「共 N 波」，
+ * 是因为精确值要模拟整张 DAG，而用户需要的是量级与成本预期，不是一个会错的数。
+ */
+function estimateDispatch(
+  tasks: ImplementationTask[],
+  perWave: number,
+): { total: number; write: number; readonly: number; waves: number; perWave: number } {
+  const write = tasks.filter((task) => task.writeScope === 'project').length
+  const readonly = tasks.length - write
+  const limit = Math.max(1, perWave)
+  const waves = Math.max(write, Math.ceil(readonly / limit))
+  return { total: tasks.length, write, readonly, waves, perWave: limit }
+}
+
 /** 任务编辑草稿：只包含用户可以改的字段。 */
 interface TaskDraft {
   title: string
   objective: string
   ownerAgentId: string
+  /** 负责人 id：下拉选的就是它，派发时宿主按 id 绑定角色。 */
+  ownerExpertId: string
   writeScope: ImplementationTask['writeScope']
   allowedTools: string[]
   expectedOutputs: string[]
@@ -257,6 +280,26 @@ function ProposalCard({
                 </dd>
               </>
             ) : null}
+            {proposal.evidence?.length ? (
+              <>
+                <dt>证据</dt>
+                <dd>
+                  {/* 核实状态必须显式标出来：一条编造的路径和一条真读过的路径
+                      长得一样，不标就等于让提案凭空获得可信度。 */}
+                  <ul className="analysis-list analysis-evidence">
+                    {proposal.evidence.map((item) => (
+                      <li key={item.path}>
+                        <code>{item.path}</code>
+                        <span className={item.verified ? 'analysis-tag ok' : 'analysis-tag warn'}>
+                          {item.verified ? '已核实' : '未核实'}
+                        </span>
+                        {item.note ? <span className="muted">{item.note}</span> : null}
+                      </li>
+                    ))}
+                  </ul>
+                </dd>
+              </>
+            ) : null}
           </dl>
         </>
       ) : proposal.reason ? (
@@ -279,15 +322,19 @@ function PlanBody({
   version,
   experts,
   onEditTask,
+  draftIds,
 }: {
   version: PlanVersion
   /** 专家配置：用来判断任务负责人是否真的对应到一位角色。 */
   experts: Record<string, ExpertProfile>
   /** 提供时每个待派发任务显示「编辑」；只读查看历史版本时不传。 */
   onEditTask?: (task: ImplementationTask) => void
+  /** 批量模式下已攒草稿的任务 id：标出来，免得用户忘了改过哪几项。 */
+  draftIds?: string[]
 }): React.JSX.Element {
   const plan = version.plan
   const expertList = Object.values(experts)
+  const drafts = new Set(draftIds ?? [])
   // 长计划默认展开会把页面拉得很长；给一个「只看标题」开关，便于快速扫任务清单。
   const [compact, setCompact] = useState(false)
   return (
@@ -372,12 +419,15 @@ function PlanBody({
                     {TASK_STATUS_LABEL[task.status]}
                   </span>
                   <WriteScopeLabel task={task} />
+                  {drafts.has(task.id) ? (
+                    <span className="analysis-tag warn">已改待提交</span>
+                  ) : null}
                   {onEditTask && task.status === 'pending' ? (
                     <button
                       type="button"
                       className="ghost analysis-task-edit"
                       onClick={() => onEditTask(task)}
-                      title="改这一项会生成新的计划版本，需要重新确认"
+                      title="编辑这一项；提交后生成新的计划版本，需要重新确认"
                     >
                       编辑
                     </button>
@@ -407,10 +457,16 @@ function PlanBody({
                 <dl className="analysis-kv">
                   <dt>负责人</dt>
                   <dd>
-                    {task.ownerAgentId || '未指定'}
-                    {/* 名字对不上专家配置时如实标出来：执行仍会跑，但不会带角色指令，
-                        用户需要知道这一点，而不是以为「前端专家」在负责。 */}
-                    {task.ownerAgentId &&
+                    {/* 优先按 id 显示：id 是派发时真正用的绑定，名字只是展示。
+                        旧计划没有 id 时退回名字解析，并如实标出「未匹配专家」。 */}
+                    {task.ownerExpertId && experts[task.ownerExpertId]
+                      ? experts[task.ownerExpertId]?.name
+                      : task.ownerAgentId || '未指定'}
+                    {task.ownerExpertId && !experts[task.ownerExpertId] ? (
+                      <span className="analysis-tag warn">专家已不在阵容</span>
+                    ) : null}
+                    {!task.ownerExpertId &&
+                    task.ownerAgentId &&
                     expertList.length > 0 &&
                     !resolveTaskOwnerId(task.ownerAgentId, expertList) ? (
                       <span className="analysis-tag warn">未匹配专家</span>
@@ -513,6 +569,16 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
   const [versionView, setVersionView] = useState<number | null>(null)
   /** 正在编辑的任务草稿；null 表示关闭。 */
   const [taskEdit, setTaskEdit] = useState<{ taskId: string; draft: TaskDraft } | null>(null)
+  /**
+   * 批量编辑模式：草稿先攒在这里，一次提交生成一个新版本。
+   *
+   * 逐项保存会让「改 5 个任务」产生 5 个版本、5 次审批失效，历史里全是没人
+   * 看过的中间态。攒批后用户看到的是一份改完的计划，审批也只失效一次。
+   */
+  const [batchMode, setBatchMode] = useState(false)
+  const [batchDrafts, setBatchDrafts] = useState<Record<string, TaskDraft>>({})
+  /** 宿主预算：派发预估与验收说明都要按真实上限说话，不能拿常量糊弄。 */
+  const [budget, setBudget] = useState<AnalysisBudget | null>(null)
   /** 确认计划时勾选要执行的任务 id；null 表示未打开确认弹窗。 */
   const [approveDraft, setApproveDraft] = useState<string[] | null>(null)
 
@@ -550,6 +616,20 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
         const map: Record<string, ExpertProfile> = {}
         for (const expert of list) map[expert.id] = expert
         setExperts(map)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // 宿主预算：读失败不阻塞界面，预估退回协议默认值（与主进程缺省一致）。
+  useEffect(() => {
+    let cancelled = false
+    void window.nioma.analysis
+      .budget()
+      .then((value) => {
+        if (!cancelled) setBudget(value)
       })
       .catch(() => undefined)
     return () => {
@@ -775,12 +855,15 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
   }
 
   function startTaskEdit(task: ImplementationTask): void {
+    // 批量模式下重开同一项要接着上次的草稿改，而不是从计划原值重来。
+    const saved = batchDrafts[task.id]
     setTaskEdit({
       taskId: task.id,
-      draft: {
+      draft: saved ?? {
         title: task.title,
         objective: task.objective,
         ownerAgentId: task.ownerAgentId,
+        ownerExpertId: task.ownerExpertId ?? '',
         writeScope: task.writeScope,
         allowedTools: [...task.allowedTools],
         expectedOutputs: [...task.expectedOutputs],
@@ -789,9 +872,31 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
     })
   }
 
+  /** 草稿 → IPC patch：两条保存路径共用，避免字段漏抄。 */
+  function draftToPatch(draft: TaskDraft): AnalysisTaskPatch {
+    return {
+      title: draft.title.trim(),
+      objective: draft.objective.trim(),
+      ownerAgentId: draft.ownerAgentId.trim(),
+      ownerExpertId: draft.ownerExpertId,
+      writeScope: draft.writeScope,
+      allowedTools: draft.allowedTools,
+      expectedOutputs: draft.expectedOutputs,
+      acceptanceCriteria: draft.acceptanceCriteria,
+    }
+  }
+
   async function saveTaskEdit(): Promise<void> {
     if (!taskEdit) return
     const { taskId, draft } = taskEdit
+
+    // 批量模式：只攒草稿，不落库、不弹确认。提交时一次性生成新版本。
+    if (batchMode) {
+      setBatchDrafts((current) => ({ ...current, [taskId]: draft }))
+      setTaskEdit(null)
+      return
+    }
+
     const ok = await confirm({
       title: '保存这项修改？',
       content: '会生成新的计划版本，原确认记录随之失效，需要重新确认后才能开始实施。',
@@ -802,19 +907,50 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
       window.nioma.analysis.editTask({
         sessionId: session.id,
         taskId,
-        patch: {
-          title: draft.title.trim(),
-          objective: draft.objective.trim(),
-          ownerAgentId: draft.ownerAgentId.trim(),
-          writeScope: draft.writeScope,
-          allowedTools: draft.allowedTools,
-          expectedOutputs: draft.expectedOutputs,
-          acceptanceCriteria: draft.acceptanceCriteria,
-        },
+        patch: draftToPatch(draft),
       }),
     )
     // 保存失败时保住草稿：重新打开表单比让用户重填整张表便宜得多。
     if (done) setTaskEdit(null)
+  }
+
+  /** 提交攒下的整组修改：一个新版本、一次审批失效。 */
+  async function submitBatch(): Promise<void> {
+    const edits = Object.entries(batchDrafts).map(([taskId, draft]) => ({
+      taskId,
+      patch: draftToPatch(draft),
+    }))
+    if (edits.length === 0) return
+    const ok = await confirm({
+      title: `提交这 ${edits.length} 项修改？`,
+      content:
+        '整组修改会合成一个新的计划版本，原确认记录失效一次，需要重新确认后才能开始实施。' +
+        '任一项不合法则整批拒绝，不会留下半改状态。',
+      okText: '提交修改',
+    })
+    if (!ok) return
+    const done = await act(() =>
+      window.nioma.analysis.editTasks({ sessionId: session.id, edits }),
+    )
+    if (done) {
+      setBatchDrafts({})
+      setBatchMode(false)
+    }
+  }
+
+  async function discardBatch(): Promise<void> {
+    const count = Object.keys(batchDrafts).length
+    if (count > 0) {
+      const ok = await confirm({
+        title: '放弃这些修改？',
+        content: `已攒下 ${count} 项草稿，放弃后需要重新编辑。计划本身不会改变。`,
+        okText: '放弃修改',
+        tone: 'danger',
+      })
+      if (!ok) return
+    }
+    setBatchDrafts({})
+    setBatchMode(false)
   }
 
   async function requestChanges(): Promise<void> {
@@ -861,9 +997,19 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
 
   async function startExecution(): Promise<void> {
     if (!state?.plan) return
+    const pending = state.plan.plan.tasks.filter(
+      (task) => task.status === 'pending' || task.status === 'queued',
+    )
+    const estimate = estimateDispatch(pending, budget?.maxPerWave ?? DEFAULT_ANALYSIS_BUDGET.maxPerWave)
     const ok = await confirm({
       title: '开始按计划实施？',
-      content: `会为 ${state.plan.plan.tasks.length} 项任务创建执行子会话。同一时间只允许一个可写任务运行，其余只读任务可以并行。`,
+      content:
+        `会为 ${estimate.total} 项任务创建执行子会话（可写 ${estimate.write} 项、只读 ${estimate.readonly} 项）。` +
+        `同一时间只允许一个可写任务运行，只读任务最多 ${estimate.perWave} 项并行，预计至少 ${estimate.waves} 波。` +
+        (budget?.runVerification === false
+          ? '独立验收已在设置里停用，执行完成后不会另派验收子会话。'
+          : `执行完成后另派 1 个独立验收子会话，只跑计划申报过的命令。`) +
+        `单波等待上限 ${budget?.waveTimeoutMinutes ?? DEFAULT_ANALYSIS_BUDGET.waveTimeoutMinutes} 分钟。`,
       okText: '开始实施',
       tone: 'warn',
     })
@@ -1172,11 +1318,48 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
 
             {state.plan ? (
               <section className="analysis-section">
+                {stage === 'awaiting_approval' || stage === 'approved' ? (
+                  <div className="analysis-batch-bar">
+                    <Checkbox
+                      checked={batchMode}
+                      onChange={(checked) => {
+                        if (checked) setBatchMode(true)
+                        else void discardBatch()
+                      }}
+                      disabled={busy}
+                    >
+                      批量编辑：改完多项后一次提交，只生成一个新版本
+                    </Checkbox>
+                    {batchMode ? (
+                      <div className="analysis-batch-actions">
+                        <span className="muted">
+                          已攒 {Object.keys(batchDrafts).length} 项修改
+                        </span>
+                        <button
+                          type="button"
+                          className="ghost"
+                          onClick={() => void discardBatch()}
+                          disabled={busy}
+                        >
+                          放弃修改
+                        </button>
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() => void submitBatch()}
+                          disabled={busy || Object.keys(batchDrafts).length === 0}
+                        >
+                          提交修改
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
                 <PlanBody
                   version={state.plan}
                   experts={experts}
                   {...(stage === 'awaiting_approval' || stage === 'approved'
-                    ? { onEditTask: startTaskEdit }
+                    ? { onEditTask: startTaskEdit, draftIds: Object.keys(batchDrafts) }
                     : {})}
                 />
               </section>
@@ -1193,6 +1376,41 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
                     点「开始实施」后才会按任务授权派发。
                   </span>
                 </p>
+              </section>
+            ) : null}
+
+            {state.verification ? (
+              <section className="analysis-section">
+                <h4>独立验收</h4>
+                {/* 验收结果按真实退出码呈现，与执行子会话的自报结论分开：
+                    「跑完了」和「验过了」是两件事，混在一起用户会基于假证据接受交付。 */}
+                <p className="muted">
+                  {state.verification.status === 'ok'
+                    ? '计划申报的命令都已真实执行，退出码全部为 0。'
+                    : state.verification.status === 'skipped'
+                      ? '没有可执行的验证命令，本次未做独立验收。'
+                      : '有命令未通过或未执行，请核对下面的退出码再决定是否接受验收。'}
+                  {state.verification.note ? ` ${state.verification.note}` : ''}
+                </p>
+                {state.verification.checks.length > 0 ? (
+                  <ul className="analysis-list analysis-checks">
+                    {state.verification.checks.map((check) => (
+                      <li key={`${check.taskId ?? 'all'}-${check.command}`}>
+                        <span
+                          className={`analysis-tag ${check.passed ? 'ok' : check.executed ? 'danger' : 'warn'}`}
+                        >
+                          {check.passed ? '通过' : check.executed ? '失败' : '未执行'}
+                        </span>
+                        <code>{check.command}</code>
+                        {check.taskId ? <span className="muted">{check.taskId}</span> : null}
+                        <span className="muted">
+                          {check.executed ? `退出码 ${check.exitCode ?? '未知'}` : '未执行'}
+                        </span>
+                        {check.summary ? <span className="muted">{check.summary}</span> : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
               </section>
             ) : null}
 
@@ -1536,7 +1754,11 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
         open={taskEdit !== null}
         onClose={() => setTaskEdit(null)}
         title={taskEdit ? `编辑任务 ${taskEdit.taskId}` : '编辑任务'}
-        description="只改这一项。保存后生成新的计划版本，原确认记录失效，需要重新确认。"
+        description={
+          batchMode
+            ? '批量编辑中：保存只攒下草稿，点「提交修改」时整组生成一个新版本，审批只失效一次。'
+            : '只改这一项。保存后生成新的计划版本，原确认记录失效，需要重新确认。'
+        }
         size="lg"
         footer={
           <>
@@ -1553,7 +1775,7 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
               disabled={busy || !taskEdit?.draft.title.trim() || !taskEdit?.draft.objective.trim()}
               onClick={() => void saveTaskEdit()}
             >
-              保存
+              {batchMode ? '存入草稿' : '保存'}
             </button>
           </>
         }
@@ -1583,14 +1805,23 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
             </label>
             <label className="analysis-field">
               <span className="analysis-field-label">负责人</span>
+              {/* 选 id 而不是名字：名字是展示用的，改一个字就绑定不上；
+                  id 是封闭枚举，宿主按它找角色指令，选错当场就能被拦下。 */}
               <Select
                 options={Object.values(experts).map((expert) => ({
-                  value: expert.name,
+                  value: expert.id,
                   label: expert.name,
                 }))}
-                value={taskEdit.draft.ownerAgentId}
+                value={taskEdit.draft.ownerExpertId}
                 onChange={(value) =>
-                  setTaskEdit({ ...taskEdit, draft: { ...taskEdit.draft, ownerAgentId: value } })
+                  setTaskEdit({
+                    ...taskEdit,
+                    draft: {
+                      ...taskEdit.draft,
+                      ownerExpertId: value,
+                      ownerAgentId: experts[value]?.name ?? '',
+                    },
+                  })
                 }
                 placeholder="未指定"
                 clearable

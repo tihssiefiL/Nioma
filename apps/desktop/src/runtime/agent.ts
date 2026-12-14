@@ -32,7 +32,7 @@ import {
   type WebSearchResult,
 } from '@nioma/protocol'
 import { CHANNEL_VENDORS, isProviderType } from '@nioma/protocol'
-import { buildRunOptions } from './run-options'
+import { buildRunOptions, withCommandAllowlistPolicy } from './run-options'
 import {
   buildChannelRunModel,
   buildProviderRegistration,
@@ -108,6 +108,13 @@ export interface AgentRunOptions {
   rolePrompt?: string
   /** 本轮工具策略；只做收窄，不扩权。 */
   toolPolicy?: AgentToolPolicy
+  /**
+   * 本轮命令白名单：只放行清单里的 bash 命令（独立验收子会话用）。
+   *
+   * 启用时持久 shell 一并禁用：它整轮共享一个 shell 实例，命令不经 bash 的
+   * 校验入口，留着就等于给白名单开了一道后门。
+   */
+  commandAllowlist?: string[]
   /** MCP servers this run may use; absent means none. */
   mcp?: McpRunPlan
   /** Branch position this turn continues from (see `startRun.piStartLeafId`). */
@@ -679,7 +686,7 @@ async function runAgent(
           )
           return answer as ApprovalAnswer
         },
-      }),
+      }, options.commandAllowlist),
       createAskUserTool(pi, typebox, {
         ask: async (questions) => {
           const answer = (await requestHost(
@@ -923,7 +930,9 @@ async function runAgent(
     // tool into a conversation that promises to have none. The tool policy
     // narrows what an agent run may reach; it never widens it.
     const effectiveTools =
-      options.mode === 'chat' ? [] : selectTools(rawTools, options.toolPolicy)
+      options.mode === 'chat'
+        ? []
+        : selectTools(rawTools, withCommandAllowlistPolicy(options.toolPolicy, options.commandAllowlist))
     const mcp = buildMcpRuntimePlan(options.mode === 'chat' ? undefined : options.mcp)
     const { resourceLoader, settingsManager } = await createContextLoader(
       pi,

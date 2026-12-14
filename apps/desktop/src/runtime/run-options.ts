@@ -1,4 +1,4 @@
-import type { RuntimePayloadMap } from '@nioma/protocol'
+import type { AgentToolPolicy, RuntimePayloadMap } from '@nioma/protocol'
 import type { AgentRunOptions } from './agent'
 
 /**
@@ -22,7 +22,27 @@ export function buildRunOptions(payload: RuntimePayloadMap['startRun']): AgentRu
     planApproval: payload.planApproval,
     rolePrompt: payload.rolePrompt,
     toolPolicy: payload.toolPolicy,
+    commandAllowlist: payload.commandAllowlist,
     piStartLeafId: payload.piStartLeafId,
     piStartBeforeIndex: payload.piStartBeforeIndex,
   }
+}
+
+/**
+ * 启用命令白名单时把持久 shell 一并拿掉。
+ *
+ * `shell_run` 走的是整轮共享的 PersistentShell，不经过 bash 工具的 exec 校验，
+ * 白名单管不到它。只收窄 bash 而留着 shell，等于告诉模型「换这个工具就能跑
+ * 任意命令」——所以这里直接 deny，而不是寄希望于提示词。
+ *
+ * 放在这个无副作用模块里是为了能单测：agent.ts 带着运行时依赖，把这条策略
+ * 留在那里就等于没人钉得住这个绕过口子。
+ */
+export function withCommandAllowlistPolicy(
+  policy: AgentToolPolicy | undefined,
+  commandAllowlist: string[] | undefined,
+): AgentToolPolicy | undefined {
+  if (!commandAllowlist || commandAllowlist.length === 0) return policy
+  const deny = [...new Set([...(policy?.deny ?? []), 'shell_run', 'shell_reset'])]
+  return { ...(policy ?? {}), deny }
 }

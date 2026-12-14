@@ -1,3 +1,5 @@
+import { MAX_EXPERTS_PER_ANALYSIS } from './expert'
+
 /**
  * 需求分析会话的实施任务结构。
  *
@@ -64,6 +66,14 @@ export interface ImplementationTask {
    * 界面会如实标注，而不是静默丢掉角色提示。
    */
   ownerAgentId: string
+  /**
+   * 负责人的**专家 id**，由协调者从宿主给出的 id 清单里直接选。
+   *
+   * 名字匹配（{@link resolveTaskOwnerId}）只是旧数据与模型漏写时的回退：简称、
+   * 加后缀、两个人模糊命中都会让绑定落空，而 id 是枚举约束，写错就能当场发现。
+   * 宿主解析时会校验它是否真在本会话阵容里，不在就退回名字解析。
+   */
+  ownerExpertId?: string
   collaboratorAgentIds?: string[]
   /** 依赖的任务 id；只有它们全部 succeeded 才允许启动本任务。 */
   dependencies: string[]
@@ -100,6 +110,8 @@ export interface AnalysisTaskPatch {
   title?: string
   objective?: string
   ownerAgentId?: string
+  /** 直接指定负责人 id；空字符串表示「未指定」。 */
+  ownerExpertId?: string
   dependencies?: string[]
   expectedOutputs?: string[]
   acceptanceCriteria?: string[]
@@ -112,6 +124,18 @@ export interface AnalysisTaskEditInput {
   sessionId: string
   taskId: string
   patch: AnalysisTaskPatch
+}
+
+/**
+ * 一次提交多项任务修改。
+ *
+ * 逐项调用 {@link AnalysisTaskEditInput} 会让「改 5 个任务」产生 5 个计划版本、
+ * 5 次审批失效，历史里全是中间态。批量入口把整组 patch 合成**一个**新版本，
+ * 审批只失效一次；任一项非法则整批拒绝，不留半改状态。
+ */
+export interface AnalysisTaskBatchEditInput {
+  sessionId: string
+  edits: Array<{ taskId: string; patch: AnalysisTaskPatch }>
 }
 
 /**
@@ -172,6 +196,16 @@ export const ANALYSIS_STAGES: readonly AnalysisStage[] = [
   'failed',
 ]
 
+/** 一条提案证据：专家给出的路径 + 宿主核实结论。 */
+export interface ProposalEvidence {
+  /** 专家写出的路径原文（通常是项目相对路径）。 */
+  path: string
+  /** 宿主确认该路径在项目授权范围内且真实存在。 */
+  verified: boolean
+  /** 未核实的原因：越界、不存在或读取失败。 */
+  note?: string
+}
+
 /** 专家对需求的适配度判断。没有分数：一个无依据的数字比一句话结论更难反驳。 */
 export type ProposalFitness = 'suitable' | 'collaborative' | 'unsuitable'
 
@@ -195,6 +229,14 @@ export interface AnalysisProposal {
   verification: string[]
   /** 模型原始输出，始终保留：解析失败时它是唯一可读的证据。 */
   raw: string
+  /**
+   * 专家声称读过的文件路径，以及宿主的核实结果。
+   *
+   * 「不要编造路径」写在提示词里只是承诺；这里由宿主在项目授权范围内逐条
+   * 核对存在性，核不实的标出来，让用户知道哪句结论没有事实支撑。旧数据没有
+   * 这个字段，界面按「未提供证据」处理。
+   */
+  evidence?: ProposalEvidence[]
   /**
    * 产出这份结论时的讨论轮次。
    *
@@ -310,8 +352,44 @@ export interface AnalysisState {
    * 混在一起写会让「未执行的验证」看起来像已完成项。
    */
   report?: string
+  /**
+   * 独立验收子会话的真实执行结果。
+   *
+   * 与 `report` 分开：报告是给人读的汇总，这里是结构化事实（哪条命令真的跑了、
+   * 退出码是多少）。执行子会话自报「测试通过」不算验收，只有宿主放行计划里
+   * 申报过的命令、拿到真实退出码，才写进这里。
+   */
+  verification?: AnalysisVerification
   createdAt: number
   updatedAt: number
+}
+
+/** 一条验证命令的真实执行结果。 */
+export interface VerificationCheck {
+  /** 计划里申报的命令原文。 */
+  command: string
+  /** 这条命令来自哪个任务；整体回归项没有归属。 */
+  taskId?: string
+  /** 是否真的执行过。false 表示被拦下、跳过或子会话没跑。 */
+  executed: boolean
+  /** 真实退出码；未执行时缺省。 */
+  exitCode?: number | null
+  /** 退出码为 0 才算通过；未执行一律 false。 */
+  passed: boolean
+  /** 输出摘要或未能执行的原因。 */
+  summary: string
+}
+
+/** 一次验收派发的结果。 */
+export interface AnalysisVerification {
+  at: number
+  /** 承载验收的子会话；派发失败时缺省。 */
+  childSessionId?: string
+  /** ok＝全部申报命令都跑过；failed＝有命令失败或没跑成；skipped＝没有可验证命令。 */
+  status: 'ok' | 'failed' | 'skipped'
+  checks: VerificationCheck[]
+  /** 宿主侧说明（如验收被停用、派发失败原因）。 */
+  note?: string
 }
 
 /** 创建一次需求分析的输入。 */
@@ -356,6 +434,8 @@ export const ANALYSIS_IPC = {
   SET_EXPERTS: 'analysis:setExperts',
   /** 手动编辑一个计划任务：生成新版本，原审批失效。 */
   EDIT_TASK: 'analysis:editTask',
+  /** 一次提交多项任务修改：只生成一个新版本。 */
+  EDIT_TASKS: 'analysis:editTasks',
   APPROVE: 'analysis:approve',
   /** 撤销确认：回到待审批，计划与任务不变（供确认后反悔用）。 */
   REVOKE_APPROVAL: 'analysis:revokeApproval',
@@ -374,6 +454,10 @@ export const ANALYSIS_IPC = {
   /** 确认验收：全部任务执行完且无失败时，从 `verifying` 进入 `completed`。 */
   ACCEPT_VERIFICATION: 'analysis:acceptVerification',
   EXPORT: 'analysis:export',
+  /** 读取宿主强制的执行预算。 */
+  BUDGET: 'analysis:budget',
+  /** 修改执行预算（设置页入口）。 */
+  SET_BUDGET: 'analysis:setBudget',
 } as const
 
 export const ANALYSIS_PUSH = {
@@ -411,6 +495,58 @@ export const ANALYSIS_QUESTION_LIMIT = 2000
 
 /** 协调者一次最多列出几个待确认问题：再多用户也答不完。 */
 export const MAX_ANALYSIS_QUESTIONS = 5
+
+/**
+ * 宿主强制的执行预算。
+ *
+ * 计划里的 `budget` 是模型写的散文，读起来像承诺但不约束任何代码。真正生效的
+ * 上限在这里：由用户在设置页调整、主进程在派发前读取，模型改不了它。
+ */
+export interface AnalysisBudget {
+  /** 一次分析最多几位专家（同时是并发子会话上限）。 */
+  maxExperts: number
+  /** 最多几轮追问/讨论。 */
+  maxRounds: number
+  /** 一波最多派发几个子会话。 */
+  maxPerWave: number
+  /** 单波等待上限（分钟）：写任务要跑测试，也可能等一次方案审批。 */
+  waveTimeoutMinutes: number
+  /** 执行完成后是否派独立验收子会话跑计划申报的命令。 */
+  runVerification: boolean
+}
+
+export const DEFAULT_ANALYSIS_BUDGET: AnalysisBudget = {
+  maxExperts: MAX_EXPERTS_PER_ANALYSIS,
+  maxRounds: MAX_ANALYSIS_ROUNDS,
+  maxPerWave: 4,
+  waveTimeoutMinutes: 20,
+  runVerification: true,
+}
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(max, Math.max(min, Math.round(value)))
+}
+
+/**
+ * 清洗预算：越界值收进合法区间，脏数据回落默认。
+ *
+ * 上限不是随便定的：`maxExperts`/`maxPerWave` 受 `MAX_CHILDREN_PER_PARENT` 约束，
+ * 配得再大也会被派发层拒绝，不如在这里就拦住。
+ */
+export function sanitizeAnalysisBudget(value: unknown): AnalysisBudget {
+  const record = (value ?? {}) as Partial<AnalysisBudget>
+  return {
+    maxExperts: clampInt(record.maxExperts, 1, MAX_EXPERTS_PER_ANALYSIS, DEFAULT_ANALYSIS_BUDGET.maxExperts),
+    maxRounds: clampInt(record.maxRounds, 1, 8, DEFAULT_ANALYSIS_BUDGET.maxRounds),
+    maxPerWave: clampInt(record.maxPerWave, 1, MAX_EXPERTS_PER_ANALYSIS, DEFAULT_ANALYSIS_BUDGET.maxPerWave),
+    waveTimeoutMinutes: clampInt(record.waveTimeoutMinutes, 1, 60, DEFAULT_ANALYSIS_BUDGET.waveTimeoutMinutes),
+    runVerification:
+      typeof record.runVerification === 'boolean'
+        ? record.runVerification
+        : DEFAULT_ANALYSIS_BUDGET.runVerification,
+  }
+}
 
 /** 负责人名字的归一化：忽略空白、大小写与常见分隔符。 */
 function normalizeOwnerName(text: string): string {

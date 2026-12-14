@@ -8,6 +8,7 @@ import {
 import { confirmDiscardUnsaved } from '../lib/settings-feedback'
 import { markUpdateBadgeViewedAtom, updateBadgeAtom } from '../atoms/update-atoms'
 import { AppearancePanel } from './AppearancePanel'
+import { AnalysisBudgetPanel } from './AnalysisBudgetPanel'
 import { ChannelsPanel } from './ChannelsPanel'
 import { ExpertPanel } from './ExpertPanel'
 import { McpPanel } from './McpPanel'
@@ -46,6 +47,7 @@ const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: 
       { id: 'memory', label: '长期记忆' },
       { id: 'skills', label: '技能' },
       { id: 'experts', label: '专家' },
+      { id: 'analysis', label: '需求分析' },
       { id: 'schedule', label: '定时任务' },
     ],
   },
@@ -148,6 +150,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
         {section === 'mcp' ? <McpPanel /> : null}
         {section === 'memory' ? <MemoryPanel /> : null}
         {section === 'experts' ? <ExpertPanel /> : null}
+        {section === 'analysis' ? <AnalysisBudgetPanel /> : null}
         {section === 'skills' ? <SkillsPanel /> : null}
         {section === 'schedule' ? <SchedulePanel /> : null}
         {section === 'about' ? <AboutPanel /> : null}
