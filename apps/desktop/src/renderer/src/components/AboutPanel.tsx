@@ -27,6 +27,8 @@ export function AboutPanel(): React.JSX.Element {
   const [checking, setChecking] = useState(false)
   const [downloading, setDownloading] = useState<{ received: number; total: number } | null>(null)
   const [downloadError, setDownloadError] = useState('')
+  // 最近一次完成的安装包路径：用于「在文件夹中显示」。新一轮下载开始即作废。
+  const [donePath, setDonePath] = useState('')
   const busyRef = useRef(false)
 
   // 版本信息走 diagnostics（里面本来就有环境摘要），不另开 IPC。
@@ -59,9 +61,11 @@ export function AboutPanel(): React.JSX.Element {
     const unsubscribe = window.nioma.update.onPush((push: UpdateDownloadPush) => {
       if (push.type === 'progress') {
         setDownloadError('')
+        setDonePath('')
         setDownloading({ received: push.received, total: push.total })
       } else if (push.type === 'done') {
         setDownloading(null)
+        setDonePath(push.path ?? '')
         notify.success({ title: '安装包已下载', description: push.path ?? '' })
       } else {
         setDownloading(null)
@@ -90,6 +94,7 @@ export function AboutPanel(): React.JSX.Element {
     const installer = update?.installer
     if (!installer || downloading) return
     setDownloadError('')
+    setDonePath('')
     const downloadId = await window.nioma.update.download(installer.url, installer.name)
     if (downloadId === null) {
       setDownloadError('已有下载在进行，完成后再试。')
@@ -142,6 +147,19 @@ export function AboutPanel(): React.JSX.Element {
 
       <h3>更新</h3>
       <div className="settings-actions about-update-actions">
+        {donePath ? (
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => {
+              void window.nioma.update.reveal(donePath).then((ok) => {
+                if (!ok) notify.error({ title: '打开失败', description: '路径校验未通过。' })
+              })
+            }}
+          >
+            在文件夹中显示
+          </button>
+        ) : null}
         <button type="button" className="ghost" onClick={() => void checkUpdate()} disabled={checking}>
           {checking ? '检查中…' : '检查更新'}
         </button>

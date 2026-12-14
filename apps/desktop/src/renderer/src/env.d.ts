@@ -241,6 +241,7 @@ declare global {
         check(): Promise<UpdateCheckResult>
         open(url: string): Promise<boolean>
         download(url: string, assetName: string): Promise<string | null>
+        reveal(path: string): Promise<boolean>
         onPush(listener: (push: UpdateDownloadPush) => void): () => void
       }
       schedule: {

@@ -1,4 +1,5 @@
 import { BrowserWindow, app, ipcMain, shell } from 'electron'
+import { isAbsolute, join, relative } from 'node:path'
 import {
   UPDATE_IPC,
   RELEASES_URL,
@@ -54,6 +55,17 @@ export function registerUpdateIpc(): void {
       return handle?.downloadId ?? null
     },
   )
+
+  // 在文件管理器里定位下载完的安装包。路径必须落在 Downloads 目录内：渲染层
+  // 只传「done 推送里的 path」，但这条通道本身不允许被当成任意路径打开器用。
+  ipcMain.handle(UPDATE_IPC.REVEAL, (_event, path: unknown): boolean => {
+    if (typeof path !== 'string' || !isAbsolute(path)) return false
+    const downloadsDir = app.getPath('downloads')
+    const rel = relative(downloadsDir, path)
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false
+    shell.showItemInFolder(path)
+    return true
+  })
 }
 
 /** 「去 Release 页」按钮的默认地址；没有具体 release 时退回列表页。 */

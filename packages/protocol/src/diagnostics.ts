@@ -122,6 +122,8 @@ export const UPDATE_IPC = {
   DOWNLOAD: 'update:download',
   /** 下载进度推送（progress / done / failed）。 */
   PUSH: 'update:push',
+  /** 在系统文件管理器里定位一个 Downloads 内的文件（下载完成后用）。 */
+  REVEAL: 'update:reveal',
 } as const
 /** 扫描会话数上限：诊断不该变成一次全量历史读取。 */
 export const DIAGNOSTICS_SESSION_LIMIT = 50
