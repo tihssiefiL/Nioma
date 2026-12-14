@@ -1,10 +1,12 @@
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
+import { useEffect } from 'react'
 import {
   settingsFormDirtyAtom,
   settingsSectionAtom,
   type SettingsSection,
 } from '../atoms/app-view-atoms'
 import { confirmDiscardUnsaved } from '../lib/settings-feedback'
+import { markUpdateBadgeViewedAtom, updateBadgeAtom } from '../atoms/update-atoms'
 import { AppearancePanel } from './AppearancePanel'
 import { ChannelsPanel } from './ChannelsPanel'
 import { ExpertPanel } from './ExpertPanel'
@@ -81,6 +83,12 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
   const formDirty = useAtomValue(settingsFormDirtyAtom)
   const setFormDirty = useSetAtom(settingsFormDirtyAtom)
   const groups = buildSectionGroups(import.meta.env.DEV)
+  const showUpdateBadge = useAtomValue(updateBadgeAtom)
+  const markUpdateBadgeViewed = useSetAtom(markUpdateBadgeViewedAtom)
+  // 用户进过一次「关于」就算看过更新引导，红点熄灭。
+  useEffect(() => {
+    if (section === 'about') markUpdateBadgeViewed()
+  }, [section, markUpdateBadgeViewed])
 
   async function guardedLeave(leave: () => void): Promise<void> {
     if (formDirty) {
@@ -120,6 +128,9 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
                     }}
                   >
                     {item.label}
+                    {item.id === 'about' && showUpdateBadge ? (
+                      <span className="update-badge-dot inline" aria-hidden="true" />
+                    ) : null}
                   </button>
                 ))}
               </div>

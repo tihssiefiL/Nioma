@@ -10,3 +10,21 @@ import type { UpdateCheckResult } from '@nioma/protocol'
  * 依据不一致的情况。用户点「检查更新」时照常重新请求并覆盖这里。
  */
 export const startupUpdateAtom = atom<UpdateCheckResult | null>(null)
+
+/**
+ * 「设置/关于」入口的红点角标。
+ *
+ * 有新版本时亮起，用户进过一次「设置 → 关于」就熄灭——安装包就在那页，看过即
+ * 完成引导，不必再追问。只按启动检查的结论派生：手动在关于页里点「检查更新」
+ * 时人已经在那一页，红点没有存在意义。
+ */
+const updateBadgeViewedAtom = atom(false)
+
+export const updateBadgeAtom = atom<boolean>((get) => {
+  const update = get(startupUpdateAtom)
+  return update?.status === 'available' && !get(updateBadgeViewedAtom)
+})
+
+export const markUpdateBadgeViewedAtom = atom(null, (_get, set) => {
+  set(updateBadgeViewedAtom, true)
+})

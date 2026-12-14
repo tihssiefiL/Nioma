@@ -5,7 +5,7 @@ import { activeSessionIdAtom, modeAtom, sessionsAtom } from './atoms/session-ato
 import { activeProjectIdAtom } from './atoms/project-atoms'
 import { selectionMemoryAtom } from './atoms/selection-atoms'
 import { appViewAtom, settingsSectionAtom } from './atoms/app-view-atoms'
-import { startupUpdateAtom } from './atoms/update-atoms'
+import { startupUpdateAtom, updateBadgeAtom } from './atoms/update-atoms'
 import {
   DEFAULT_SIDEBAR_WIDTH,
   MAX_SIDEBAR_WIDTH,
@@ -403,6 +403,9 @@ export function App(): React.JSX.Element {
     }
   }, [])
 
+  // 红点角标：有新版时「设置」齿轮亮红点，进过一次关于页即熄灭（见 SettingsView）。
+  const showUpdateBadge = useAtomValue(updateBadgeAtom)
+
   // Settings is a dedicated full-window page with its own navigation.
   if (view === 'settings') {
     return (
@@ -475,6 +478,7 @@ export function App(): React.JSX.Element {
               onClick={() => setView('settings')}
             >
               <GearIcon />
+              {showUpdateBadge ? <span className="update-badge-dot" aria-hidden="true" /> : null}
             </button>
           </Tooltip>
           <Tooltip label={nextTheme === 'light' ? '切换到浅色模式' : '切换到深色模式'}>

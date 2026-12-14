@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { getDefaultStore } from 'jotai'
 import { settingsFormDirtyAtom, settingsSectionAtom } from '../atoms/app-view-atoms'
+import { startupUpdateAtom } from '../atoms/update-atoms'
 import { mcpSnapshotAtom } from '../atoms/mcp-atoms'
 import { ConfirmHost, NotificationHost, destroyNotifications } from '../ui'
 import { confirmRequestAtom } from '../ui/Modal'
@@ -14,6 +15,7 @@ function installBridge(overrides: Record<string, unknown> = {}) {
     writable: true,
     value: {
       channels: { list: vi.fn(async () => []) },
+      diagnostics: { get: vi.fn(async () => ({ environment: {} })), copy: vi.fn(async () => true), export: vi.fn(async () => ({ saved: true })) },
       memory: { list: vi.fn(async () => []), onChanged: vi.fn(() => () => {}) },
       mcp: { list: vi.fn(async () => ({ servers: [], errors: [] })) },
       ui: {
@@ -131,6 +133,25 @@ describe('settings loading states', () => {
 
     resolveList({ servers: [], errors: [] })
     expect(await screen.findByText('还没有配置 MCP 服务器。')).toBeTruthy()
+  })
+
+  it('about nav shows the update badge dot only when a new version is unseen', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(startupUpdateAtom, {
+      status: 'available',
+      currentVersion: '1.0.0',
+      latestVersion: '1.1.0',
+      releasesUrl: 'https://example.com',
+    })
+    store.set(settingsSectionAtom, 'channels')
+    renderSettings()
+
+    expect(await screen.findByText('关于').then(() => document.querySelector('.update-badge-dot'))).toBeTruthy()
+
+    // 进过一次「关于」后红点熄灭，回别的分区也不再亮。
+    store.set(settingsSectionAtom, 'about')
+    await waitFor(() => expect(document.querySelector('.update-badge-dot')).toBeNull())
   })
 })
 

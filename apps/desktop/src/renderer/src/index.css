@@ -6359,6 +6359,31 @@ body.is-resizing .workspace {
   background: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
+/* 更新红点角标：绝对定位贴在设置齿轮右上角；导航项内是行内小圆点。 */
+.sidebar-footer .icon-button {
+  position: relative;
+}
+
+.update-badge-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e5484d;
+  pointer-events: none;
+}
+
+.update-badge-dot.inline {
+  position: static;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 7px;
+  vertical-align: middle;
+}
+
 .settings-back {
   margin: 2px 0 8px;
   padding: 6px 8px;
