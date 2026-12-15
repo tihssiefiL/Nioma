@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="ni-apricot" x2=".6" y2="1">
+      <stop stop-color="#ffe49b"/>
+      <stop offset="1" stop-color="#ffac66"/>
+    </linearGradient>
+  </defs>
+  <circle cx="50" cy="50" r="50" fill="url(#ni-apricot)"/>
+  <g transform="rotate(-10 50 50)" stroke="#613626" stroke-width="7.2" stroke-linecap="round" fill="none">
+    <path d="M35 34V43M65 34V43M29 58C36 78 64 78 71 58"/>
+  </g>
+</svg>

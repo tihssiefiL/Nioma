@@ -47,8 +47,6 @@
   --border-info-soft: #2a4a5a;
   --accent: #2f6fed;
   --accent-hover: #3b7bff;
-  /* 品牌绿：取自应用图标的牛头，只用于消息头像这类品牌标识，不参与状态语义。 */
-  --brand: #4cae6a;
   /* Text sitting on the accent fill (mode-switch thumb, primary buttons).
      White in both themes: light mode's near-black --text-active is for light
      fills and must never ride the blue. */
@@ -132,8 +130,6 @@
   --border-info-soft: #a8cfe5;
   --accent: #2f6fed;
   --accent-hover: #1d5fd6;
-  /* 浅色下同一枚绿调深一点，白底上的浅绿犄角才不会糊成一片。 */
-  --brand: #3c9a58;
   --text-on-accent: #ffffff;
   --text: #1a1d23;
   --text-active: #0b0d12;
@@ -1550,44 +1546,13 @@ button.danger:hover {
   flex-direction: row-reverse;
 }
 
-/* 头像本身：固定 26px，不参与气泡的宽度计算。 */
+/* 两个头像的底色和轮廓都在 SVG 里，中心对齐气泡首行的角色名。 */
 .message-avatar {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  /* 与气泡首行文字（11px 角色行）的视觉中线对齐，不用负边距硬拉。 */
-  margin-top: 2px;
-  /* 圆角方形 = 品牌标识；圆形 = 人。形状本身就在区分说话人。
-     底色用品牌绿薄涂 + 内描边：纯透明底时牛头里的深绿会沉进深色背景，
-     浅色主题下浅绿犄角又会糊进白底，描边把角标的轮廓固定下来。 */
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--brand) 30%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 45%, transparent);
-}
-
-.message-avatar.is-user {
-  border-radius: 999px;
-  background: var(--bg-chip);
-  box-shadow: none;
-  color: var(--text-muted);
-}
-
-/* 浅色主题把绿底调更淡：浓一点的绿底会和牛头自己的浅绿抱在一起，轮廓反而模糊。 */
-:root[data-theme='light'] .message-avatar:not(.is-user) {
-  background: color-mix(in srgb, var(--brand) 14%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 26%, transparent);
-}
-
-.message-avatar img {
-  /* 牛头图自带一圈透明边距，再留 3px 内边，26px 下轮廓不贴边也不发糊。 */
-  width: 100%;
-  height: 100%;
-  box-sizing: border-box;
-  padding: 3px;
-  object-fit: contain;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  margin-top: 3px;
+  user-select: none;
 }
 
 /* 气泡本体：边框、底色、内边距都在这一层，行只剩布局。 */

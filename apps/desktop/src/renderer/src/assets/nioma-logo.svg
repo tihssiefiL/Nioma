@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="ni-slate" x1=".1" y1="0" x2=".6" y2="1">
+      <stop stop-color="#373d43"/>
+      <stop offset=".7" stop-color="#161a20"/>
+      <stop offset="1" stop-color="#101419"/>
+    </linearGradient>
+    <linearGradient id="ni-ribbon" x1=".06" y1=".04" x2=".94" y2=".96">
+      <stop stop-color="#147963"/>
+      <stop offset=".33" stop-color="#56dca8"/>
+      <stop offset=".68" stop-color="#58e7ae"/>
+      <stop offset="1" stop-color="#199879"/>
+    </linearGradient>
+    <linearGradient id="ni-porcelain" x1=".3" y1="0" x2=".5" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e3fff2"/>
+    </linearGradient>
+    <linearGradient id="ni-jade" x1=".2" y1="0" x2=".8" y2="1">
+      <stop stop-color="#caffcd"/>
+      <stop offset=".48" stop-color="#80eab1"/>
+      <stop offset="1" stop-color="#3ec999"/>
+    </linearGradient>
+    <path id="ni-plate" d="M32 0H68C79.3 0 85.1 1.2 90.7 5.5Q94.5 8.4 96.7 13C99.4 18.3 100 23 100 32V68C100 79.3 98.8 85.1 94.5 90.7Q91.6 94.5 87 96.7C81.7 99.4 77 100 68 100H32C20.7 100 14.9 98.8 9.3 94.5Q5.5 91.6 3.3 87C.6 81.7 0 77 0 68V32C0 20.7 1.2 14.9 5.5 9.3Q8.4 5.5 13 3.3C18.3.6 23 0 32 0Z"/>
+    <g id="ni-glaze">
+      <use href="#ni-plate" transform="translate(.8 .8) scale(.984)" fill="none" stroke="#ffffff" stroke-opacity=".38" stroke-width="1.25"/>
+    </g>
+  </defs>
+  <use href="#ni-plate" fill="url(#ni-slate)"/>
+  <use href="#ni-glaze" opacity=".5"/>
+  <path fill="url(#ni-ribbon)" d="M22 33Q22 21 34 21H36C41 21 43 23 46 28L78 68Q78 79 66 79H64C59 79 57 77 54 72Z"/>
+  <path fill="url(#ni-porcelain)" d="M22 79V33Q22 21 34 21H36Q43 21 47.8 30.5C42 26.8 38 29.8 38 36.5V66Q38 79 22 79Z"/>
+  <path fill="url(#ni-jade)" d="M78 21V67Q78 79 66 79H64Q57 79 52.2 69.5C58 73.2 62 70.2 62 63.5V34Q62 21 78 21Z"/>
+</svg>

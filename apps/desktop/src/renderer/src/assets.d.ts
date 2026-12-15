@@ -1,6 +1,5 @@
-// Vite 把图片导入换成运行时 URL。渲染层只用到一个头像图，所以这里只声明 png，
-// 不引入 vite/client 的整套类型（tsconfig 的 types 只有 node）。
-declare module '*.png' {
+// Vite 把头像导入转换为图片 URL，无需引入整套 vite/client 类型。
+declare module '*.svg' {
   const src: string
   export default src
 }

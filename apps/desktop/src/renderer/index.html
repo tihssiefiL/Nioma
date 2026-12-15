@@ -128,43 +128,10 @@
         animation: ring-rotate-rev 10s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
       }
       .boot-core {
-        position: relative; width: 78px; height: 78px; display: grid; place-items: center;
-        border-radius: 22px; overflow: hidden;
-        background: linear-gradient(135deg, rgba(255, 255, 255, 0.18) 0%, rgba(30, 41, 65, 0.7) 100%);
-        backdrop-filter: blur(16px);
-        -webkit-backdrop-filter: blur(16px);
-        border: 1.5px solid rgba(255, 255, 255, 0.35);
-        box-shadow:
-          0 12px 32px rgba(0, 0, 0, 0.5),
-          0 0 40px rgba(47, 111, 237, 0.5),
-          inset 0 1px 1px rgba(255, 255, 255, 0.4),
-          inset 0 0 20px rgba(66, 133, 244, 0.3);
-        transform: rotate(45deg);
-        animation: core-float 4s ease-in-out infinite;
-      }
-      .boot-core::before {
-        content: ""; position: absolute; inset: -2px; border-radius: 24px;
-        background: linear-gradient(135deg, rgba(96, 165, 250, 0.85), transparent 45%, rgba(192, 132, 252, 0.85));
-        z-index: -1; opacity: 0.75;
-        filter: blur(2px);
-      }
-      /* Diagonal specular sweep across the glass core */
-      .boot-core::after {
-        content: ""; position: absolute; top: -60%; bottom: -60%; width: 34%; left: -50%;
-        background: linear-gradient(105deg, transparent, rgba(255, 255, 255, 0.5), transparent);
-        transform: skewX(-18deg);
-        animation: core-sheen 2.8s cubic-bezier(0.5, 0, 0.3, 1) infinite;
-      }
-      .boot-glyph {
-        color: #ffffff; font-size: 42px; font-weight: 700;
-        transform: rotate(-45deg);
-        letter-spacing: -2px;
-        text-shadow:
-          0 0 20px rgba(96, 165, 250, 0.9),
-          0 0 40px rgba(147, 197, 253, 0.6),
-          0 2px 4px rgba(0, 0, 0, 0.5);
-        display: inline-block;
+        position: relative; width: 72px; height: 72px;
+        filter: drop-shadow(0 8px 16px rgba(0, 0, 0, 0.3));
         user-select: none;
+        animation: core-float 4s ease-in-out infinite;
       }
       .boot-text-group {
         display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center;
@@ -262,18 +229,6 @@
       :root[data-theme='light'] .hud-log { color: rgba(51, 65, 120, 0.66); }
       :root[data-theme='light'] .hud-log .log-ok { color: rgba(5, 122, 85, 0.8); }
       :root[data-theme='light'] .hud-log .log-dim { color: rgba(51, 65, 120, 0.4); }
-      :root[data-theme='light'] .boot-core {
-        background: linear-gradient(135deg, rgba(255, 255, 255, 0.85) 0%, rgba(226, 232, 240, 0.6) 100%);
-        border: 1px solid rgba(255, 255, 255, 0.8);
-        box-shadow:
-          0 16px 36px rgba(71, 85, 105, 0.15),
-          0 0 40px rgba(59, 130, 246, 0.25),
-          inset 0 1px 1px #ffffff;
-      }
-      :root[data-theme='light'] .boot-glyph {
-        color: #1e3a8a;
-        text-shadow: 0 0 24px rgba(59, 130, 246, 0.4);
-      }
       :root[data-theme='light'] .boot-title {
         background: linear-gradient(105deg, #1e293b 20%, #0f172a 38%, #2563eb 50%, #0f172a 62%, #334155 80%);
         background-size: 240% 100%;
@@ -305,13 +260,7 @@
         100% { transform: rotate(-360deg); }
       }
       @keyframes core-float {
-        0%, 100% { transform: rotate(45deg) translate(0, 0); }
-        50% { transform: rotate(45deg) translate(-6px, -6px); }
-      }
-      @keyframes core-sheen {
-        0% { left: -50%; opacity: 0; }
-        18% { opacity: 1; }
-        46%, 100% { left: 125%; opacity: 0; }
+        50% { transform: translateY(-4px); }
       }
       @keyframes aurora-float-1 {
         0% { transform: translate(0, 0) scale(1); }
@@ -393,9 +342,7 @@
           <div class="boot-halo"></div>
           <div class="boot-ring-outer"></div>
           <div class="boot-ring-inner"></div>
-          <div class="boot-core">
-            <span class="boot-glyph">N</span>
-          </div>
+          <img class="boot-core" src="./src/assets/nioma-logo.svg" alt="" draggable="false" />
         </div>
 
         <div class="boot-text-group">
