@@ -16,7 +16,12 @@ import {
   sidePanelWidthAtom,
   themeModeAtom,
 } from './atoms/ui-atoms'
-import { isTaskCueEnabled, taskAlertsMutedAtom, taskSoundSettingsAtom } from './atoms/task-sound-atoms'
+import {
+  isTaskCueEnabled,
+  taskAlertsMutedAtom,
+  taskSoundSettingsAtom,
+  volumePercentToMultiplier,
+} from './atoms/task-sound-atoms'
 import {
   addInteraction,
   bumpGrantsRevision,
@@ -247,14 +252,18 @@ export function App(): React.JSX.Element {
   }, [mode, activeProjectId, activeSessionId, selectionMemory, setSelectionMemory])
 
   // 需求分析进入「等你看」的阶段时，侧栏要亮起来：它不走 run.finished，
-  // 不注册就完全没有注意力信号。只登记三种需要用户动作/检查的阶段。
+  // 不注册就完全没有注意力信号。completed 只在没被看到时登记。
   useEffect(() => {
     return window.nioma.analysis.onChanged((push) => {
+      // completed 的绿色只在「完成后还没被看到」时亮：用户正盯着这个会话
+      // 就不用登记，打开过的会话由 AnalysisFlow.load 清除，避免常驻绿。
+      const visibleNow =
+        document.hasFocus() && viewRef.current === 'chat' && push.sessionId === activeSessionRef.current
       const attention =
         push.stage === 'awaiting_approval' ||
         push.stage === 'verifying' ||
         push.stage === 'failed' ||
-        push.stage === 'completed'
+        (push.stage === 'completed' && !visibleNow)
           ? push.stage
           : null
       setAnalysisAttention(push.sessionId, attention)
@@ -267,7 +276,11 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     const notifyTaskCue = (cue: TaskCue): void => {
       if (taskAlertsMutedRef.current || !isTaskCueEnabled(taskSoundSettingsRef.current, cue)) return
-      void playTaskCue(cue, taskSoundSettingsRef.current.tones?.[cue])
+      void playTaskCue(
+        cue,
+        taskSoundSettingsRef.current.tones?.[cue],
+        volumePercentToMultiplier(taskSoundSettingsRef.current.volume),
+      )
       if (taskSoundSettingsRef.current.systemNotification && !document.hasFocus()) {
         void window.nioma.notifications.taskFinished(cue)
       }

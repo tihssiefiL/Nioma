@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { collectThinking, toUsage, type SessionStatsLike } from './turn-summary'
+import { collectFinalText, collectThinking, toUsage, type SessionStatsLike } from './turn-summary'
 
 const stats: SessionStatsLike = {
   tokens: { input: 100, output: 20, cacheRead: 60, cacheWrite: 5, total: 185 },
@@ -79,5 +79,33 @@ describe('toUsage', () => {
     const usage = toUsage(stats, undefined)
     expect(usage).not.toHaveProperty('context')
     expect(usage).toMatchObject({ total: 185, cost: 0.01 })
+  })
+})
+
+describe('collectFinalText', () => {
+  const oldReply = { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '上一轮的旧回答' }] }
+  const errored = { role: 'assistant', stopReason: 'error', content: [], errorMessage: '429' }
+  const aborted = { role: 'assistant', stopReason: 'aborted', content: [] }
+  const normal = { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '本轮回答' }] }
+
+  it('本轮没有文本时不回填上一轮的旧回答', () => {
+    const messages = [oldReply, { role: 'user', content: '新问题' }, errored, aborted]
+    // baseline 指向 user 消息：本轮只产生了 error/aborted 的空消息。
+    expect(collectFinalText(messages, 1)).toBeUndefined()
+  })
+
+  it('取本轮最后一条正常结束的回复', () => {
+    const messages = [oldReply, { role: 'user', content: '新问题' }, normal]
+    expect(collectFinalText(messages, 1)).toBe('本轮回答')
+  })
+
+  it('本轮多段时取最后一段的文本', () => {
+    const messages = [
+      oldReply,
+      { role: 'user', content: '新问题' },
+      normal,
+      { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '收尾补充' }] },
+    ]
+    expect(collectFinalText(messages, 1)).toBe('收尾补充')
   })
 })

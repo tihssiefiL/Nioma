@@ -106,4 +106,14 @@ describe('SessionTaskPanel', () => {
     await renderPanel()
     expect(screen.queryByRole('button', { name: /清空计划/ })).toBeNull()
   })
+
+  it('全部完成时收起，即使 busy 还在', async () => {
+    installBridge([
+      item({ status: 'completed' }),
+      item({ id: 't2', text: '跑一次', status: 'completed', order: 1 }),
+    ])
+    const { container } = render(<SessionTaskPanel sessionId="s1" busy />)
+    // 计划是异步拉来的；等一轮刷新完成后，全 completed 不应再渲染 chip。
+    await waitFor(() => expect(container.querySelector('.task-progress')).toBeNull())
+  })
 })

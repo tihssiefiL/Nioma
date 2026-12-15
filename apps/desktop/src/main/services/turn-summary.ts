@@ -49,6 +49,39 @@ export function collectThinking(
   return { thinking, redacted: sawRedacted && !thinking }
 }
 
+/**
+ * 取「本轮」最后一条正常结束的 assistant 文本。
+ *
+ * 不能用 Pi 的 `getLastAssistantText()`：它扫的是整个会话，错误/中止轮的
+ * assistant 消息会被跳过，于是回填的是**上一轮**的旧回答——用户问 A，气泡
+ * 里挂着昨天对 B 的汇报，读起来就是答非所问。这里限定 `fromIndex` 之后
+ * （也就是本轮产生的消息），沿用同样的 stopReason 语义：异常收尾且本轮
+ * 从未产出文本时返回 undefined，让上层按失败/中止呈现，而不是复述旧话。
+ */
+export function collectFinalText(
+  messages: readonly unknown[],
+  fromIndex: number,
+): string | undefined {
+  for (let i = messages.length - 1; i >= fromIndex; i--) {
+    const message = messages[i] as
+      | { role?: string; stopReason?: string; content?: Array<{ type?: string; text?: string }> }
+      | undefined
+    if (!message || message.role !== 'assistant' || !Array.isArray(message.content)) continue
+    const hasText = message.content.some(
+      (block) => block?.type === 'text' && (block.text ?? '').trim() !== '',
+    )
+    // 与 Pi getLastAssistantText 一致：非正常收尾且没有文本的段不算回复。
+    if (message.stopReason !== 'stop' && !hasText) continue
+    const text = message.content
+      .filter((block) => block?.type === 'text')
+      .map((block) => block.text ?? '')
+      .join('')
+      .trim()
+    if (text) return text
+  }
+  return undefined
+}
+
 /** Pi 的统计结构里我们真正用到的那几个字段。 */
 export interface SessionStatsLike {
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number }

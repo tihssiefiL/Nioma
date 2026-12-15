@@ -100,6 +100,8 @@ const EXECUTION_TOOLS = [
   'web_search',
   'web_fetch',
   'skill',
+  // 方案门禁的解锁工具：写任务（planApproval）必须能提交执行方案。
+  'propose_plan',
 ]
 
 const FITNESS_LABEL: Record<AnalysisProposal['fitness'], string> = {
@@ -588,12 +590,13 @@ export function AnalysisFlow({ session }: AnalysisFlowProps): React.JSX.Element 
       setState(next)
       setError(null)
       // 打开会话时也登记一次注意力阶段：重启后还没有推送，靠这里补上。
+      // completed 例外：它只在「完成后还没被看过」时值得亮，既然用户已经把
+      // 会话打开了，再登记就会变成看不完的常驻绿，所以这里要主动清掉。
       setAnalysisAttention(
         session.id,
         next.stage === 'awaiting_approval' ||
           next.stage === 'verifying' ||
-          next.stage === 'failed' ||
-          next.stage === 'completed'
+          next.stage === 'failed'
           ? next.stage
           : null,
       )

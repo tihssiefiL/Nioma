@@ -683,7 +683,7 @@ export function buildContinuationTask(
           expectedOutputs: ['预期产物'],
           acceptanceCriteria: ['怎么算通过'],
           verificationCommands: ['建议执行的命令'],
-          allowedTools: ['read', 'grep', 'edit', 'bash'],
+          allowedTools: ['read', 'grep', 'edit', 'bash', 'propose_plan'],
           writeScope: 'project',
         },
       ],
@@ -889,7 +889,8 @@ export function buildPlanTask(
     '- tasks 控制在 6 到 10 项，每项只写必要字段；预期产物与验收各 1 到 2 条。',
     '- 输出紧凑 JSON（不要缩进美化），也不要注释。',
     '- **授权按任务真实需要写**：要改项目文件的写 `writeScope: "project"`，其 `allowedTools`',
-    '  至少包含 `read`、`grep` 以及 `write`/`edit`/`bash` 中真正会用到的那些；只做调查、评审、',
+    '  至少包含 `read`、`grep` 以及 `write`/`edit`/`bash` 中真正会用到的那些，并包含 `propose_plan`',
+    '  （写任务改文件前要先提交执行方案，缺了它会被门禁拦住无法解锁）；只做调查、评审、',
     '  验证方案的任务才写 `readonly`。全部写 readonly 的计划确认后一件代码也改不了。',
     ...(experts.length > 0
       ? [
@@ -922,7 +923,7 @@ export function buildPlanTask(
           expectedOutputs: ['预期产物'],
           acceptanceCriteria: ['怎么算通过'],
           verificationCommands: ['建议执行的命令'],
-          allowedTools: ['read', 'grep', 'edit', 'bash'],
+          allowedTools: ['read', 'grep', 'edit', 'bash', 'propose_plan'],
           writeScope: 'project',
         },
         {
@@ -1036,10 +1037,17 @@ export function renderExecutionReport(state: AnalysisState): string {
     (task) => !['succeeded', 'failed', 'blocked', 'cancelled'].includes(task.status),
   )
 
+  // 任务全绿不代表整体验收通过：验收命令的红绿必须直接出现在总结里，
+  // 否则第一行「成功 9 / 失败 0」会把有问题的交付读成一切正常。
+  const checks = state.verification?.checks ?? []
+  const checkFailed = checks.filter((check) => !check.passed).length
   const lines = [
     `执行结果：成功 ${succeeded.length} / 失败 ${failed.length} / 阻塞 ${blocked.length}` +
       (cancelled.length > 0 ? ` / 取消 ${cancelled.length}` : '') +
-      (other.length > 0 ? ` / 未完成 ${other.length}` : ''),
+      (other.length > 0 ? ` / 未完成 ${other.length}` : '') +
+      (checks.length > 0
+        ? `；独立验收 ${checkFailed > 0 ? `未全部通过（${checks.length - checkFailed}/${checks.length} 条命令通过）` : '全部通过'}`
+        : ''),
     '',
     '## 任务明细',
   ]

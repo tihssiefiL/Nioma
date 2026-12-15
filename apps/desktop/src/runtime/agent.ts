@@ -46,7 +46,7 @@ import { compactToolInput, extractText, summarizeToolResult } from '../main/serv
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
 import { assertToolCoverage, buildToolAllowlist } from '../main/services/tool-catalog'
-import { collectThinking, toUsage } from '../main/services/turn-summary'
+import { collectFinalText, collectThinking, toUsage } from '../main/services/turn-summary'
 import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
@@ -500,6 +500,9 @@ async function runAgent(
   let sessionFile: string | undefined
   let seq = 0
   let thinkingBuffer = ''
+  // 本轮在会话消息里的起点：正常收尾与异常收尾都要用它限定范围，
+  // 否则上一轮的回答会被回填成本轮文本（答非所问的根源）。
+  let turnBaseline = 0
   // Pi leaf ids bracketing this turn. The end id is what a fork anchors on:
   // "copy up to turn N" is the transcript path ending at this entry.
   let piLeafIdBefore: string | undefined
@@ -933,6 +936,20 @@ async function runAgent(
       options.mode === 'chat'
         ? []
         : selectTools(rawTools, withCommandAllowlistPolicy(options.toolPolicy, options.commandAllowlist))
+    // 不变量：方案门禁开启时，解锁门禁的 propose_plan 必须对模型可见。
+    // 门禁在 applyToolPipeline 里套在 write/edit 上，而工具可见性由白名单
+    // 过滤决定——两者来源不同，白名单漏掉 propose_plan 的症状是子会话
+    // 反复收到 PLAN_REQUIRED 却没有任何解锁途径（真实故障：计划 JSON 的
+    // allowedTools 不含它）。这里启动即报错，不静默跑一个注定卡死的会话。
+    if (options.mode !== 'chat' && options.planApproval === true) {
+      const visible = new Set(effectiveTools.map((tool) => tool.name))
+      if (!visible.has('propose_plan')) {
+        throw new Error(
+          'planApproval 开启但工具白名单过滤掉了 propose_plan，write/edit 将被门禁拦住且无法解锁。' +
+            '检查本次运行的 toolPolicy.allow（子会话场景见 child-session-policy 的 withPlanGateTools）。',
+        )
+      }
+    }
     const mcp = buildMcpRuntimePlan(options.mode === 'chat' ? undefined : options.mcp)
     const { resourceLoader, settingsManager } = await createContextLoader(
       pi,
@@ -986,6 +1003,7 @@ async function runAgent(
 
     session = created.session
     runs.set(runId, { session, cancelled: false, sessionId })
+    turnBaseline = session.messages.length
 
     // The host owns the extension lifecycle: `session_start` — the event that
     // makes the MCP extension read its registry and connect this run's servers —
@@ -1117,7 +1135,7 @@ async function runAgent(
 
     // Remember where this turn's messages begin: reasoning may be split across
     // several assistant messages (one per tool-call segment).
-    const baseline = session.messages.length
+    const baseline = turnBaseline
     await session.prompt(
       buildTurnPrompt(
         options.context,
@@ -1135,7 +1153,9 @@ async function runAgent(
     // Final text is the canonical record (UI restore + session log); scrub
     // it too so a mid-stream leak never reaches persistence even when the
     // streamed fragments were already filtered.
-    const finalText = session.getLastAssistantText() ?? ''
+    // 只取本轮（baseline 之后）的回复：getLastAssistantText 会扫全会话，
+    // 异常收尾时把上一轮的回答回填进本轮，读起来就是答非所问。
+    const finalText = collectFinalText(session.messages, baseline) ?? ''
     const reasoning = collectThinking(session.messages, baseline, thinkingBuffer)
     piLeafId = sessionManager.getLeafId() ?? undefined
     emit({
@@ -1166,7 +1186,7 @@ async function runAgent(
     // which hides the reason (bad channel, unknown gateway model, no key…).
     // Surface it in the turn itself; streamed partial text already shown by
     // the renderer wins over it.
-    const partial = cancelled ? '' : (session?.getLastAssistantText() ?? '')
+    const partial = cancelled ? '' : (session ? (collectFinalText(session.messages, turnBaseline) ?? '') : '')
     const failureText =
       cancelled || partial.trim() ? undefined : describeError('RUN_FAILED', message)
 

@@ -44,9 +44,23 @@ import { useDismissLayer } from '../ui/hooks'
 
 /** 单个分析会话的任务进度与最新时间；由 SessionList 顶层统一拉取。 */
 interface AnalysisSessionMeta {
+  /** running/verifying/queued 的任务数；0 表示当前没有在推进的任务。 */
   running: number
+  /** 已到 succeeded 终态的任务数，用作侧栏完成度展示。 */
+  succeeded: number
   total: number
   updatedAt: number
+}
+
+function analysisTaskCounts(tasks: Array<{ status: string }>): Omit<AnalysisSessionMeta, 'updatedAt'> {
+  return {
+    running: tasks.filter(
+      (task) =>
+        task.status === 'running' || task.status === 'verifying' || task.status === 'queued',
+    ).length,
+    succeeded: tasks.filter((task) => task.status === 'succeeded').length,
+    total: tasks.length,
+  }
 }
 
 /**
@@ -80,11 +94,7 @@ function useAnalysisMeta(
         .state(id)
         .then((state) => {
           const tasks = state.plan?.plan.tasks ?? []
-          const running = tasks.filter(
-            (task) =>
-              task.status === 'running' || task.status === 'verifying' || task.status === 'queued',
-          ).length
-          patch(id, { running, total: tasks.length, updatedAt: state.updatedAt })
+          patch(id, { ...analysisTaskCounts(tasks), updatedAt: state.updatedAt })
         })
         .catch(() => undefined)
     }
@@ -94,11 +104,7 @@ function useAnalysisMeta(
         .state(push.sessionId)
         .then((state) => {
           const tasks = state.plan?.plan.tasks ?? []
-          const running = tasks.filter(
-            (task) =>
-              task.status === 'running' || task.status === 'verifying' || task.status === 'queued',
-          ).length
-          patch(push.sessionId, { running, total: tasks.length, updatedAt: state.updatedAt })
+          patch(push.sessionId, { ...analysisTaskCounts(tasks), updatedAt: state.updatedAt })
         })
         .catch(() => undefined)
     })
@@ -452,12 +458,20 @@ export function SessionList(): React.JSX.Element {
             {(() => {
               const meta = session.flow === 'analysis' ? analysisMeta.get(session.id) : undefined
               if (!meta || meta.total === 0) return null
+              // 语义是完成度：成功数/总数。进行中时优先报进行中，别让全绿计划
+              // 显示成 0/9 被误读成「9 项全没做」。
+              const label =
+                meta.running > 0 ? `${meta.running} 项进行中` : `${meta.succeeded}/${meta.total}`
               return (
                 <span
                   className="session-child-count analysis-progress-badge"
-                  title={`需求分析：${meta.running} 项进行中 / 共 ${meta.total} 项任务`}
+                  title={
+                    meta.running > 0
+                      ? `需求分析：${meta.running} 项任务进行中（共 ${meta.total} 项）`
+                      : `需求分析：${meta.succeeded}/${meta.total} 项任务已完成`
+                  }
                 >
-                  {meta.running}/{meta.total}
+                  {label}
                 </span>
               )
             })()}

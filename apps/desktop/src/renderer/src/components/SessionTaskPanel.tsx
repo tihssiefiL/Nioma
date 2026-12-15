@@ -92,12 +92,16 @@ export function SessionTaskPanel({ sessionId, busy = false }: SessionTaskPanelPr
   const completed = items.filter((item) => item.status === 'completed').length
   const current = items.find((item) => item.status === 'in_progress')
 
-  // 全部做完、且没有在跑的时候收起。
+  // 全部做完就收起，不管 run 是否还在跑。
   //
   // 否则会出现「任务早就完成了，输入框上方还挂着 5/5 没有进行中的步骤」——
-  // 那条东西的价值是显示进度，进度完了它只是噪音。未完成/受阻时保留，
-  // 因为那正是需要用户看见的部分。
-  if (!busy && completed === items.length) return null
+  // 那条东西的价值是显示进度，进度完了它只是噪音。此前这里还要求 !busy：
+  // 一旦会话状态因事件丢失等原因卡在 running/streaming（composer 只锁
+  // streaming，用户仍能发消息），气泡就永远满足不了收起条件。全绿的旧计划
+  // 在 run 里没有任何可展示的进度，运行状态由时钟卡片承担，这里直接收起；
+  // 之后模型建了新计划，chip 会随推送重新出现，不会丢失可见性。
+  // 未完成/受阻时保留，因为那正是需要用户看见的部分。
+  if (completed === items.length) return null
 
   return (
     <div
