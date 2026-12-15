@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAtom, useSetAtom } from 'jotai'
 import type { SessionSearchHit, SessionSearchResult } from '@nioma/protocol'
-import { activeSessionIdAtom } from '../atoms/session-atoms'
+import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
+import { activeProjectIdAtom } from '../atoms/project-atoms'
 import { focusTurnAtom, searchOpenAtom } from '../atoms/ui-atoms'
 import { Input, Modal } from '../ui'
 
@@ -24,7 +25,10 @@ const SEARCH_DEBOUNCE_MS = 180
 export function SearchDialog(): React.JSX.Element | null {
   const [open, setOpen] = useAtom(searchOpenAtom)
   const setActiveId = useSetAtom(activeSessionIdAtom)
+  const setMode = useSetAtom(modeAtom)
+  const setActiveProject = useSetAtom(activeProjectIdAtom)
   const setFocusTurn = useSetAtom(focusTurnAtom)
+  const [moreRounds, setMoreRounds] = useState(0)
   const [query, setQuery] = useState('')
   const [result, setResult] = useState<SessionSearchResult | null>(null)
   const [busy, setBusy] = useState(false)
@@ -36,6 +40,7 @@ export function SearchDialog(): React.JSX.Element | null {
     setQuery('')
     setResult(null)
     setActive(0)
+    setMoreRounds(0)
     // 弹层出现后直接可输入，不用再点一下输入框。
     const timer = window.setTimeout(() => inputRef.current?.focus(), 30)
     return () => window.clearTimeout(timer)
@@ -52,7 +57,11 @@ export function SearchDialog(): React.JSX.Element | null {
     setBusy(true)
     const timer = window.setTimeout(() => {
       void window.nioma.session
-        .search({ query: needle })
+        .search({
+          query: needle,
+          limit: 60 + moreRounds * 60,
+          perSessionLimit: 5 + moreRounds * 5,
+        })
         .then((found) => {
           if (cancelled) return
           setResult(found)
@@ -71,11 +80,15 @@ export function SearchDialog(): React.JSX.Element | null {
       window.clearTimeout(timer)
       setBusy(false)
     }
-  }, [query])
+  }, [query, moreRounds])
 
   const hits = result?.hits ?? []
 
   function pick(hit: SessionSearchHit): void {
+    // 同步切换模式、项目与会话：只改 activeId 会被 SessionList 的作用域兜底
+    // 立即拉回原项目，跨项目结果点了又跳回原会话。
+    setMode(hit.mode)
+    setActiveProject(hit.mode === 'agent' && hit.projectId ? hit.projectId : null)
     setActiveId(hit.sessionId)
     setFocusTurn(hit.turnId)
     setOpen(false)
@@ -85,7 +98,7 @@ export function SearchDialog(): React.JSX.Element | null {
     if (!result) return '输入关键词开始搜索：范围是当前分支的提问、回复与工具输出。'
     const parts = [`命中 ${hits.length} 条`, `扫描 ${result.scanned} 个会话`]
     if (result.skipped > 0) parts.push(`${result.skipped} 个会话读不动已跳过`)
-    if (result.truncated) parts.push('结果已截断，请补充关键词')
+    if (result.truncated) parts.push('还有更多结果未显示')
     return parts.join(' · ')
   }, [hits.length, result])
 
@@ -96,7 +109,20 @@ export function SearchDialog(): React.JSX.Element | null {
       title="搜索对话"
       description="只搜当前分支；不含思维链、diff 全文与附件内容。"
       size="lg"
-      footer={<span className="muted">{footer}</span>}
+      footer={
+        <span className="muted search-footer">
+          {footer}
+          {result?.truncated ? (
+            <button
+              type="button"
+              className="ghost search-more"
+              onClick={() => setMoreRounds((round) => round + 1)}
+            >
+              显示更多
+            </button>
+          ) : null}
+        </span>
+      }
     >
       <div className="search-dialog">
         <Input

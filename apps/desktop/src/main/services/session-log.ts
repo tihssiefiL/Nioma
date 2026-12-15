@@ -256,6 +256,8 @@ export interface ReadSessionOptions {
    * 由调用方（知道 run 状态的一层）传入，日志层不自己猜。
    */
   activeSession?: boolean
+  /** 忽略分支点，返回全部历史轮次（找出被回退隐藏的改动）。 */
+  includeHidden?: boolean
 }
 
 export class SessionLog {
@@ -411,6 +413,16 @@ export class SessionLog {
     return this.readTurns(sessionId).find((turn) => turn.id === turnId)
   }
 
+  /** 不限当前分支：被回退隐藏的轮次也能找到（撤销改动仍需可达）。 */
+  getTurnIncludingHidden(sessionId: string, turnId: string): TurnRecord | undefined {
+    return this.readAllTurns(sessionId).find((turn) => turn.id === turnId)
+  }
+
+  /** 全部轮次（含隐藏分支），按发生顺序。 */
+  readAllTurns(sessionId: string): TurnRecord[] {
+    return this.readSession(sessionId, { includeHidden: true }).turns
+  }
+
   /**
    * 回退到某一轮之前：当前分支只保留到 `fromTurnId` 为止。
    * `droppedFromTurnId` 只是记录被移走的末轮，供排查与以后的撤销使用。
@@ -543,6 +555,7 @@ export class SessionLog {
         interactions.set(event.turnId, list)
       } else if (event.type === 'turn/branch') {
         branched = true
+        if (options.includeHidden) continue
         if (event.fromTurnId === null) {
           visible.length = 0
           continue

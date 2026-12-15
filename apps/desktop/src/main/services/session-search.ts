@@ -25,6 +25,8 @@ export interface SessionSearchOptions {
   mode?: 'agent' | 'chat'
   /** 总命中上限，默认 60。 */
   limit?: number
+  /** 每个会话的命中上限，默认 5。 */
+  perSessionLimit?: number
 }
 
 export interface SessionSearchDeps {
@@ -34,6 +36,7 @@ export interface SessionSearchDeps {
 
 /** 每个会话最多贡献几条命中：再多也是同一个结论反复出现。 */
 const HITS_PER_SESSION = 5
+const HITS_TOTAL_DEFAULT = 60
 /** 片段两侧各保留的字符数。 */
 const SNIPPET_RADIUS = 48
 /** 工具输出只搜前这么多字符：一段 `ls` 或测试日志的尾部没有检索价值。 */
@@ -51,7 +54,8 @@ export function searchSessions(
   options: SessionSearchOptions = {},
 ): SessionSearchResult {
   const needle = query.trim().toLowerCase()
-  const limit = options.limit ?? 60
+  const limit = options.limit ?? HITS_TOTAL_DEFAULT
+  const perSessionLimit = options.perSessionLimit ?? HITS_PER_SESSION
   if (!needle) return { hits: [], scanned: 0, skipped: 0, truncated: false }
 
   const sessions = deps.store
@@ -81,8 +85,9 @@ export function searchSessions(
     }
     scanned += 1
 
-    const found = searchTurns(session, turns, needle, HITS_PER_SESSION)
-    for (const hit of found) {
+    const found = searchTurns(session, turns, needle, perSessionLimit)
+    if (found.truncated) truncated = true
+    for (const hit of found.hits) {
       if (hits.length >= limit) {
         truncated = true
         break
@@ -100,29 +105,35 @@ function searchTurns(
   turns: readonly TurnRecord[],
   needle: string,
   max: number,
-): SessionSearchHit[] {
+): { hits: SessionSearchHit[]; truncated: boolean } {
   const hits: SessionSearchHit[] = []
+  let truncated = false
 
-  for (const [index, turn] of turns.entries()) {
+  outer: for (const [index, turn] of turns.entries()) {
     const candidates: Array<{ field: SearchField; text: string }> = [
       { field: 'user', text: turn.input },
       { field: 'assistant', text: turn.text },
-      ...turn.steps
-        .flatMap((step) =>
-          typeof step.output === 'string' && step.output
-            ? [{ field: 'tool' as const, text: step.output.slice(0, TOOL_SCAN_CHARS) }]
-            : [],
-        ),
+      ...turn.steps.flatMap((step) =>
+        typeof step.output === 'string' && step.output
+          ? [{ field: 'tool' as const, text: step.output.slice(0, TOOL_SCAN_CHARS) }]
+          : [],
+      ),
     ]
 
     for (const candidate of candidates) {
       const at = candidate.text.toLowerCase().indexOf(needle)
       if (at < 0) continue
+      if (hits.length >= max) {
+        // 已经达到单会话上限，且还有下一条命中：如实标记截断。
+        truncated = true
+        break outer
+      }
       const { snippet, matchStart } = makeSnippet(candidate.text, at, needle.length)
       hits.push({
         sessionId: session.id,
         sessionTitle: session.title,
         projectId: session.projectId,
+        mode: session.mode,
         turnId: turn.id,
         field: candidate.field,
         snippet,
@@ -130,13 +141,12 @@ function searchTurns(
         matchLength: needle.length,
         turnNumber: index + 1,
       })
-      if (hits.length >= max) return hits
       // 一条轮次里用户和回答都命中时，先报用户那句：提问比回答更能定位话题。
       break
     }
   }
 
-  return hits
+  return { hits, truncated }
 }
 
 /** 折叠空白后截取匹配点附近的上下文，并换算出片段内的高亮位置。 */

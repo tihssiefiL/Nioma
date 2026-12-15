@@ -10,6 +10,7 @@ import {
   SESSION_PUSH,
 } from '@nioma/protocol'
 import type {
+  ChangeHistoryEntry,
   RevertOptions,
   RevertPreview,
   RevertResult,
@@ -250,7 +251,10 @@ export function registerSessionIpc(
         : {}),
       ...(record.mode === 'agent' || record.mode === 'chat' ? { mode: record.mode } : {}),
       ...(typeof record.limit === 'number'
-        ? { limit: Math.max(1, Math.min(200, Math.trunc(record.limit))) }
+        ? { limit: Math.max(1, Math.min(500, Math.trunc(record.limit))) }
+        : {}),
+      ...(typeof record.perSessionLimit === 'number'
+        ? { perSessionLimit: Math.max(1, Math.min(100, Math.trunc(record.perSessionLimit))) }
         : {}),
     })
   })
@@ -352,6 +356,15 @@ export function registerSessionIpc(
       return { turns: next.turns, dropped: view.turns.length - next.turns.length }
     },
   )
+
+  ipcMain.handle(SESSION_IPC.CHANGE_HISTORY, (_event, sessionId: unknown): ChangeHistoryEntry[] => {
+    const id = assertSessionId(sessionId)
+    const visible = new Set(sessionLog.readTurns(id).map((turn) => turn.id))
+    return sessionLog
+      .readAllTurns(id)
+      .filter((turn) => turn.changes.length > 0)
+      .map((turn) => ({ turn, hidden: !visible.has(turn.id) }))
+  })
 
   // Reasoning bodies are bulky: fetched per turn, only when a block is opened.
   ipcMain.handle(SESSION_IPC.THINKING, (_event, sessionId: unknown, turnId: unknown) => {

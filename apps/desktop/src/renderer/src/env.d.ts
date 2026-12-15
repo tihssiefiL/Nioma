@@ -15,6 +15,7 @@ import type {
   ChannelModelsResult,
   ChannelPublic,
   ChannelTestResult,
+  ChangeHistoryEntry,
   ContextUsage,
   ExpertInput,
   ExpertProfile,
@@ -259,7 +260,7 @@ declare global {
         create(input: ScheduleInput): Promise<Schedule>
         update(id: string, patch: Partial<ScheduleInput> & { enabled?: boolean }): Promise<Schedule>
         remove(id: string): Promise<void>
-        runNow(id: string): Promise<Schedule>
+        runNow(id: string): Promise<ScheduleRunNowResult>
         /** 定时触发不经过渲染层，列表靠这条推送刷新。 */
         onChanged(listener: () => void): () => void
       }
@@ -272,12 +273,14 @@ declare global {
           projectId?: string
           mode?: 'agent' | 'chat'
           limit?: number
+          perSessionLimit?: number
         }): Promise<SessionSearchResult>
         /** 导出为 Markdown / JSON，走系统保存对话框；取消时 saved=false。 */
         export(sessionId: string, format: 'markdown' | 'json'): Promise<SessionExportResult>
         /** 移除会话；需求分析的主会话会连同名下子会话一起移除。 */
         remove(id: string): Promise<SessionRemoveResult>
         history(sessionId: string): Promise<TurnRecord[]>
+        changeHistory(sessionId: string): Promise<ChangeHistoryEntry[]>
         /** 从某一轮把对话复制成新会话；源会话保持不变。 */
         fork(input: SessionForkInput): Promise<SessionInfo>
         /** 回退到某一轮之前：后续轮次进隐藏分支，下一轮输入从此处开新分支。 */

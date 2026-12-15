@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, relative, sep } from 'node:path'
 import {
   SESSION_FORMAT_VERSION,
   describeError,
@@ -158,14 +158,22 @@ function copySessionFiles(args: {
   mkdirSync(targetDir, { recursive: true })
   mkdirSync(join(targetDir, 'thinking'), { recursive: true })
 
-  copyEventLog(sourceDir, targetDir, keptIds)
+  const sourceGenerated = join(sourceDir, 'generated')
+  const targetGenerated = join(targetDir, 'generated')
+  copyEventLog(sourceDir, targetDir, keptIds, sourceGenerated, targetGenerated)
   copyThinking(sourceDir, targetDir, keptIds)
-  copyGenerated(sourceDir, targetDir)
+  copyGenerated(sourceDir, targetDir, kept)
   copyAttachments(sourceDir, targetDir, kept)
 }
 
 /** The append-only turn log, filtered to the kept turns. */
-function copyEventLog(sourceDir: string, targetDir: string, keptIds: Set<string>): void {
+function copyEventLog(
+  sourceDir: string,
+  targetDir: string,
+  keptIds: Set<string>,
+  sourceGenerated: string,
+  targetGenerated: string,
+): void {
   const path = join(sourceDir, 'events.jsonl')
   if (!existsSync(path)) return
 
@@ -173,16 +181,16 @@ function copyEventLog(sourceDir: string, targetDir: string, keptIds: Set<string>
   const kept: string[] = []
   for (const line of lines) {
     if (!line.trim()) continue
-    let event: { type?: unknown; turnId?: unknown }
+    let event: { type?: unknown; turnId?: unknown; changes?: unknown; deliverables?: unknown }
     try {
-      event = JSON.parse(line) as { type?: unknown; turnId?: unknown }
+      event = JSON.parse(line) as typeof event
     } catch {
       // A corrupt row is not worth carrying into a fresh session.
       continue
     }
     if (typeof event.type !== 'string' || !FORKABLE_EVENTS.has(event.type)) continue
     if (typeof event.turnId !== 'string' || !keptIds.has(event.turnId)) continue
-    kept.push(line)
+    kept.push(rewriteEventPaths(line, event, sourceGenerated, targetGenerated))
   }
 
   // The copy is a new log written by this version, so it gets its own header
@@ -209,10 +217,73 @@ function copyThinking(sourceDir: string, targetDir: string, keptIds: Set<string>
 }
 
 /** Files the agent wrote into the session directory (previews and revert need them). */
-function copyGenerated(sourceDir: string, targetDir: string): void {
-  const from = join(sourceDir, 'generated')
-  if (!existsSync(from)) return
-  cpSync(from, join(targetDir, 'generated'), { recursive: true })
+function copyGenerated(sourceDir: string, targetDir: string, kept: TurnRecord[]): void {
+  const sourceGenerated = join(sourceDir, 'generated')
+  if (!existsSync(sourceGenerated)) return
+  const refs = new Set<string>()
+  for (const turn of kept) {
+    for (const change of turn.changes) {
+      const rel = generatedRelative(sourceGenerated, change.path)
+      if (rel) refs.add(rel)
+    }
+  }
+  if (refs.size === 0) return
+
+  const targetGenerated = join(targetDir, 'generated')
+  for (const rel of refs) {
+    const from = join(sourceGenerated, rel)
+    if (!existsSync(from)) continue
+    const to = join(targetGenerated, rel)
+    mkdirSync(join(to, '..'), { recursive: true })
+    cpSync(from, to)
+  }
+}
+
+/** 改动路径在源会话生成目录内时返回相对路径，否则返回 null。 */
+function generatedRelative(sourceGenerated: string, filePath: string): string | null {
+  if (filePath !== sourceGenerated && !filePath.startsWith(`${sourceGenerated}${sep}`)) return null
+  const rel = relative(sourceGenerated, filePath)
+  if (!rel || rel.startsWith('..')) return null
+  return rel
+}
+
+/** 把事件里指向源会话生成目录的路径重写到新会话目录，保持分支内预览/撤销一致。 */
+function rewriteEventPaths(
+  line: string,
+  event: { type?: unknown; changes?: unknown; deliverables?: unknown },
+  sourceGenerated: string,
+  targetGenerated: string,
+): string {
+  let changed = false
+  const rewritePath = (value: unknown): unknown => {
+    if (typeof value !== 'string') return value
+    const rel = generatedRelative(sourceGenerated, value)
+    if (!rel) return value
+    changed = true
+    return join(targetGenerated, rel)
+  }
+
+  if (event.type === 'turn/end' && Array.isArray(event.changes)) {
+    event.changes = event.changes.map((raw) => {
+      if (typeof raw !== 'object' || raw === null) return raw
+      const change = { ...(raw as Record<string, unknown>) }
+      change.path = rewritePath(change.path)
+      if (typeof change.diff === 'string' && change.diff.includes(sourceGenerated)) {
+        change.diff = change.diff.split(sourceGenerated).join(targetGenerated)
+        changed = true
+      }
+      return change
+    })
+  }
+  if (event.type === 'turn/end' && Array.isArray(event.deliverables)) {
+    event.deliverables = event.deliverables.map((raw) => {
+      if (typeof raw !== 'object' || raw === null) return raw
+      const item = { ...(raw as Record<string, unknown>) }
+      item.path = rewritePath(item.path)
+      return item
+    })
+  }
+  return changed ? JSON.stringify(event) : line
 }
 
 /**

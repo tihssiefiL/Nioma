@@ -53,7 +53,7 @@ import {
   focusTurnAtom,
   messageNavEnabledAtom,
   messageNavMinCountAtom,
-  restoreComposerDraftAtom,
+  mergeComposerDraftAtom,
   type PickedElementDraft,
   searchOpenAtom,
   sidePanelCollapsedAtom,
@@ -195,7 +195,7 @@ export function ChatView(): React.JSX.Element {
   // drafts under `new:<mode>`, which keeps Agent and Chat apart.
   const [drafts, setDrafts] = useAtom(draftsAtom)
   /** 把没发出去的文本放回草稿桶（目标桶已有内容时不覆盖）。 */
-  const restoreDraft = useSetAtom(restoreComposerDraftAtom)
+  const mergeDraft = useSetAtom(mergeComposerDraftAtom)
   // The active session lags one frame behind a mode flip (SessionList re-selects
   // the visible session in an effect), so only a session that actually belongs
   // to this mode may own the composer — otherwise the Agent/Chat switch would
@@ -895,6 +895,8 @@ export function ChatView(): React.JSX.Element {
   // 避免切回会话时又莫名跳一次。
   useEffect(() => {
     if (!focusTurn) return
+    // 跨项目/跨会话跳转时历史还没读完：等当前会话 loaded 再定位，不能立刻放弃。
+    if (!activeSessionId || !chat?.loaded) return
     const target = focusTurn
     const timer = window.setTimeout(() => {
       const element = document.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(target)}"]`)
@@ -902,11 +904,11 @@ export function ChatView(): React.JSX.Element {
         element.scrollIntoView({ block: 'center', behavior: 'smooth' })
         element.classList.add('turn-focus')
         window.setTimeout(() => element.classList.remove('turn-focus'), 1600)
+        setFocusTurn(null)
       }
-      setFocusTurn(null)
     }, 80)
     return () => window.clearTimeout(timer)
-  }, [focusTurn, setFocusTurn, messages.length])
+  }, [focusTurn, activeSessionId, chat?.loaded, setFocusTurn, messages.length])
 
   // Load the MCP snapshot once; later changes arrive through the shared atom.
   useEffect(() => {
@@ -1420,12 +1422,11 @@ export function ChatView(): React.JSX.Element {
     // 只点选了元素、没打字也应该能发：用户的意思是「就这个元素」。
     if ((!text && pickedDrafts.length === 0) || attachmentBusy || compacting) return
     const references = referenced.map((entry) => entry.token)
-    // Clear the bucket the user actually submitted, captured before the await
-    // below auto-creates a session and moves the active key.
-    writeDraft(draftKey, '')
     setMention(null)
     escapedTokenRef.current = null
-    await sendText(text, references, pendingAttachments)
+    // 不在发送前清空草稿：会话创建成功后再切到会话桶并清空，失败时正文仍在；
+    // 发送被拒时由 sendText 合并恢复，避免用户等待期间新写的内容被覆盖。
+    await sendText(text, references, pendingAttachments, undefined, draftKey)
   }
 
   /**
@@ -1437,12 +1438,18 @@ export function ChatView(): React.JSX.Element {
     referencedPaths: string[] = [],
     attachments: AttachmentInfo[] = [],
     onlyDrafts?: PickedElementDraft[],
+    originDraftKey?: string,
   ): Promise<void> {
     const drafts = onlyDrafts ?? pickedDrafts
     if ((!text && drafts.length === 0) || status === 'streaming' || compacting || sendingRef.current || attachmentBusy) return
 
     const sessionId = await ensureSession()
+    // 首次建会话失败：草稿还在原桶里（没有提前清空），直接返回。
     if (!sessionId) return
+
+    const targetDraftKey = composerDraftKey(sessionId, mode)
+    // 会话已建好，草稿已随 createSessionAtom 迁到会话桶；从这里开始把它当作待恢复对象。
+    if (originDraftKey) writeDraft(targetDraftKey, '')
 
     sendingRef.current = true
     followOutputRef.current = true
@@ -1526,7 +1533,9 @@ export function ChatView(): React.JSX.Element {
         updateSessionChat(sessionId, (state) => cancelPendingTurn(state, pendingId))
         // 落回这个会话自己的草稿桶（不是发送前那个 `new:<mode>`）：发送已经把两条
         // 会话并成一条了，放回旧桶用户就看不见。
-        if (!onlyDrafts) restoreDraft({ key: composerDraftKey(sessionId, mode), value: text })
+        if (originDraftKey !== undefined || !onlyDrafts) {
+          mergeDraft({ key: targetDraftKey, value: text })
+        }
         return
       }
       const runId = result.runId
@@ -1565,6 +1574,10 @@ export function ChatView(): React.JSX.Element {
           cause instanceof Error ? cause.message : '发送失败',
         ),
       )
+      // 发送被拒：把正文放回草稿（保留等待期间用户新写的内容）。
+      if (originDraftKey !== undefined) {
+        mergeDraft({ key: targetDraftKey, value: text })
+      }
     } finally {
       sendingRef.current = false
     }

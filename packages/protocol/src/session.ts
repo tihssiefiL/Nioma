@@ -209,6 +209,8 @@ export const SESSION_IPC = {
   SEARCH: 'session:search',
   /** 导出会话为 Markdown / JSON（本地生成，走系统保存对话框）。 */
   EXPORT: 'session:export',
+  /** 改动历史（含已回退到隐藏分支的轮次），供改动列表找回并撤销。 */
+  CHANGE_HISTORY: 'session:changeHistory',
 } as const
 
 /** main → renderer pushes for session-adjacent state the Agent can also change. */
@@ -259,6 +261,13 @@ export interface RevertResult {
   conflict?: RevertFilePlan
   /** 撤销前保存当前内容的快照路径（供事后找回）。 */
   snapshotPath?: string
+}
+
+/** 改动历史条目：隐藏分支上的轮次也保留，避免回退后无法撤销文件改动。 */
+export interface ChangeHistoryEntry {
+  turn: TurnRecord
+  /** 该轮不在当前对话分支上（已被回退隐藏）。 */
+  hidden: boolean
 }
 
 export interface RevertTurnResult {
@@ -371,6 +380,8 @@ export interface SessionSearchHit {
   sessionId: string
   sessionTitle: string
   projectId: string
+  /** 会话所属模式：跨模式点击结果时同步切换。 */
+  mode: SessionMode
   turnId: string
   field: SearchField
   /** 前后各留一段上下文的片段，换行已折叠成空格。 */
@@ -397,7 +408,10 @@ export interface SessionSearchQuery {
   /** 只搜这个项目；省略表示全部。 */
   projectId?: string
   mode?: SessionMode
+  /** 总命中上限，省略用默认值。 */
   limit?: number
+  /** 每个会话的命中上限，省略用默认值；界面“显示更多”会调大。 */
+  perSessionLimit?: number
 }
 
 export type SessionExportFormat = 'markdown' | 'json'

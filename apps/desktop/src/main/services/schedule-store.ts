@@ -107,6 +107,19 @@ export class ScheduleStore {
     }))
   }
 
+  /**
+   * 只绑定目标会话，不碰 nextRunAt / lastRunAt。
+   *
+   * 手动“立即运行”启动期间若定时扫描已经推进过排期，这里绝不能把旧时间写回去。
+   */
+  bindSession(id: string, sessionId: string, now = Date.now()): void {
+    this.patch(id, (item) => ({
+      ...item,
+      sessionId,
+      updatedAt: now,
+    }))
+  }
+
   /** 追加一条运行记录，并把仍在 running 的记录按 id 结算。 */
   pushRun(id: string, run: ScheduleRun): void {
     this.patch(id, (item) => ({

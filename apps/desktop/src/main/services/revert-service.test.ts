@@ -342,3 +342,44 @@ describe('RevertService safety', () => {
     expect(readFileSync(b, 'utf8')).toBe('b-original\n')
   })
 })
+
+
+describe('RevertService hidden branches', () => {
+  it('can still revert a change from a turn rewound off the current branch', () => {
+    const project = temp('nioma-rev-p-')
+    const backups = temp('nioma-rev-b-')
+    const sessions = temp('nioma-rev-s-')
+    const filePath = join(project, 'a.txt')
+    const backupPath = join(backups, '0.bak')
+    writeFileSync(backupPath, 'original\n')
+    writeFileSync(filePath, 'changed\n')
+
+    const log = new SessionLog(sessions)
+    log.appendTurnStart('default', 't1', 'do it')
+    log.appendTurnEnd('default', {
+      id: 't1',
+      text: 'done',
+      status: 'done',
+      changes: [
+        {
+          path: filePath,
+          added: 1,
+          removed: 1,
+          isNew: false,
+          backupPath,
+          afterHash: hashContent('changed\n'),
+        },
+      ],
+    })
+    log.appendBranch('default', null, 't1')
+
+    expect(log.getTurn('default', 't1')).toBeUndefined()
+    expect(log.getTurnIncludingHidden('default', 't1')?.changes).toHaveLength(1)
+
+    const service = new RevertService(log)
+    const result = service.revert('default', 't1', filePath, writeGrants(project))
+    expect(result.status).toBe('reverted')
+    expect(readFileSync(filePath, 'utf8')).toBe('original\n')
+    expect(log.getTurnIncludingHidden('default', 't1')?.changes[0]?.reverted).toBe(true)
+  })
+})

@@ -117,8 +117,9 @@ describe('diagnostics', () => {
 
     expect(text).toContain('Nioma 诊断摘要')
     expect(text).toContain('`RUN_FAILED` × 1')
-    expect(text).toContain('「启动问题」')
-    // 提示词与失败细节都不该出现在摘要里。
+    // 摘要只含匿名编号，不含会话标题或提问原文。
+    expect(text).toContain('· S-1')
+    expect(text).not.toContain('启动问题')
     expect(text).not.toContain('私密提问')
     expect(text).not.toContain('细节不宜外传')
     expect(text).toContain('没有提示词、文件内容、命令参数或密钥')
@@ -157,5 +158,46 @@ describe('diagnostics resources', () => {
     expect(without.resources).toBeUndefined()
     // “不知道”不能写成 0。
     expect(formatDiagnostics(without)).not.toContain('后台作业：')
+  })
+})
+
+
+describe('diagnostics active runs', () => {
+  it('does not count a running session turn as interrupted', () => {
+    const h = harness()
+    h.log.appendTurnStart(h.session.id, 't-live', '正在执行的任务')
+    // 运行中的日志只有 turn/start：传入活跃会话时应跳过，不能进入失败列表。
+    const report = collectDiagnostics({
+      appVersion: '0.1.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      electron: '45.0.0',
+      node: '24.23.0',
+      startedAt: 0,
+      runtime: 'running',
+      channels: 1,
+      schedules: { total: 0, enabled: 0 },
+      sections: { store: h.store, log: h.log },
+      activeSessionIds: [h.session.id],
+      now: () => 60_000,
+    })
+    expect(report.recentFailures).toHaveLength(0)
+    expect(formatDiagnostics(report)).not.toContain('已中断')
+
+    // 启动对账时不再活跃：无 end 的轮次才归为中断。
+    const afterCrash = collectDiagnostics({
+      appVersion: '0.1.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      electron: '45.0.0',
+      node: '24.23.0',
+      startedAt: 0,
+      runtime: 'idle',
+      channels: 1,
+      schedules: { total: 0, enabled: 0 },
+      sections: { store: h.store, log: h.log },
+      now: () => 60_000,
+    })
+    expect(afterCrash.recentFailures[0]?.status).toBe('interrupted')
   })
 })

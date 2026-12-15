@@ -16,8 +16,8 @@ export interface DiagnosticsFailure {
   status: 'failed' | 'stopped' | 'interrupted'
   /** 从失败文案里提取的错误码；提取不到就没有。 */
   code?: string
-  /** 会话标题，用来定位“哪一段对话出事”，不含内容。 */
-  sessionTitle: string
+  /** 报告内的匿名会话编号（如 S-1），不含标题或提示词原文。 */
+  sessionLabel: string
 }
 
 export interface DiagnosticsReport {

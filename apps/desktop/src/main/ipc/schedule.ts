@@ -1,5 +1,11 @@
 import { BrowserWindow, ipcMain } from 'electron'
-import { SCHEDULE_IPC, SCHEDULE_PUSH, type Schedule, type ScheduleInput } from '@nioma/protocol'
+import {
+  SCHEDULE_IPC,
+  SCHEDULE_PUSH,
+  type Schedule,
+  type ScheduleInput,
+  type ScheduleRunNowResult,
+} from '@nioma/protocol'
 import type { Scheduler } from '../services/scheduler'
 import type { ScheduleStore } from '../services/schedule-store'
 
@@ -39,14 +45,15 @@ export function registerScheduleIpc(
     broadcast()
   })
 
-  ipcMain.handle(SCHEDULE_IPC.RUN_NOW, async (_event, id: unknown): Promise<Schedule> => {
-    const target = assertId(id)
-    await scheduler.runNow(target)
-    broadcast()
-    const updated = store.get(target)
-    if (!updated) throw new Error('定时任务不存在，请刷新列表')
-    return updated
-  })
+  ipcMain.handle(
+    SCHEDULE_IPC.RUN_NOW,
+    async (_event, id: unknown): Promise<ScheduleRunNowResult> => {
+      const target = assertId(id)
+      const result = await scheduler.runNow(target)
+      broadcast()
+      return result
+    },
+  )
 }
 
 /** IPC 入参来自渲染层，字段逐个收窄，不直接落库。 */

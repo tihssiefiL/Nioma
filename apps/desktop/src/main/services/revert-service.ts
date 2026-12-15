@@ -174,7 +174,7 @@ export class RevertService {
   }
 
   private turnOf(sessionId: string, turnId: string) {
-    const turn = this.sessionLog.getTurn(sessionId, turnId)
+    const turn = this.sessionLog.getTurnIncludingHidden(sessionId, turnId)
     if (!turn) throw new Error('找不到对应的会话轮次')
     return turn
   }

@@ -47,6 +47,7 @@ import type {
   ChannelModelsResult,
   ChannelPublic,
   ChannelTestResult,
+  ChangeHistoryEntry,
   ContextUsage,
   ExpertInput,
   ExpertProfile,
@@ -87,6 +88,7 @@ import type {
   StoreRecoveryStatus,
   Schedule,
   ScheduleInput,
+  ScheduleRunNowResult,
   ReferenceTreeEntry,
   RevertOptions,
   RevertPreview,
@@ -218,7 +220,8 @@ const api = {
     update: (id: string, patch: Partial<ScheduleInput> & { enabled?: boolean }): Promise<Schedule> =>
       ipcRenderer.invoke(SCHEDULE_IPC.UPDATE, id, patch),
     remove: (id: string): Promise<void> => ipcRenderer.invoke(SCHEDULE_IPC.REMOVE, id),
-    runNow: (id: string): Promise<Schedule> => ipcRenderer.invoke(SCHEDULE_IPC.RUN_NOW, id),
+    runNow: (id: string): Promise<ScheduleRunNowResult> =>
+      ipcRenderer.invoke(SCHEDULE_IPC.RUN_NOW, id),
     /** 定时触发不经过渲染层，列表靠这条推送刷新。 */
     onChanged: (listener: () => void): (() => void) => {
       const handler = (): void => listener()
@@ -418,6 +421,7 @@ const api = {
       projectId?: string
       mode?: 'agent' | 'chat'
       limit?: number
+      perSessionLimit?: number
     }): Promise<SessionSearchResult> => ipcRenderer.invoke(SESSION_IPC.SEARCH, input),
     /** 导出为 Markdown / JSON，走系统保存对话框。 */
     export: (sessionId: string, format: 'markdown' | 'json'): Promise<SessionExportResult> =>
@@ -427,6 +431,8 @@ const api = {
       ipcRenderer.invoke(SESSION_IPC.REMOVE, id),
     history: (sessionId: string): Promise<TurnRecord[]> =>
       ipcRenderer.invoke(SESSION_IPC.HISTORY, sessionId),
+    changeHistory: (sessionId: string): Promise<ChangeHistoryEntry[]> =>
+      ipcRenderer.invoke(SESSION_IPC.CHANGE_HISTORY, sessionId),
     /** 从某一轮把对话复制成新会话；源会话保持不变。 */
     fork: (input: SessionForkInput): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.FORK, input),

@@ -209,21 +209,64 @@ describe('forkSession', () => {
     expect(items.map((item) => item.id)).toEqual(['a1'])
   })
 
-  it('copies generated files the change list points at', async () => {
+  it('copies only generated files referenced up to the fork point and rewrites paths', async () => {
     const h = harness()
     seedTurns(h)
     const generated = join(h.log.dirFor(h.parentId), 'generated', 'out')
     mkdirSync(generated, { recursive: true })
     writeFileSync(join(generated, 'note.md'), '# hi')
+    writeFileSync(join(generated, 'unrelated.txt'), 'not referenced')
+
+    h.log.appendTurnStart(h.parentId, 't4', '生成文件')
+    h.log.appendTurnEnd(h.parentId, {
+      id: 't4',
+      text: 'ok',
+      status: 'done',
+      changes: [
+        {
+          path: join(generated, 'note.md'),
+          added: 1,
+          removed: 0,
+          isNew: true,
+          backupPath: null,
+          diff: `--- ${join(generated, 'note.md')}\n+++ ${join(generated, 'note.md')}`,
+        },
+      ],
+    })
+    h.log.appendTurnStart(h.parentId, 't5', '分叉点之后')
+    h.log.appendTurnEnd(h.parentId, {
+      id: 't5',
+      text: 'ok',
+      status: 'done',
+      changes: [
+        {
+          path: join(generated, 'later.md'),
+          added: 1,
+          removed: 0,
+          isNew: true,
+          backupPath: null,
+        },
+      ],
+    })
+    writeFileSync(join(generated, 'later.md'), 'later')
 
     await forkSession(
       { store: h.store, sessionLog: h.log, runtime: fakeRuntime(), newId: () => 'copy-1' },
-      { sessionId: h.parentId, fromTurnId: 't3' },
+      { sessionId: h.parentId, fromTurnId: 't4' },
     )
 
-    expect(
-      readFileSync(join(h.log.dirFor('copy-1'), 'generated', 'out', 'note.md'), 'utf8'),
-    ).toBe('# hi')
+    const targetGenerated = join(h.log.dirFor('copy-1'), 'generated', 'out')
+    expect(readFileSync(join(targetGenerated, 'note.md'), 'utf8')).toBe('# hi')
+    // 分叉点之后生成的文件与未被引用的文件都不进入分支。
+    expect(existsSync(join(targetGenerated, 'later.md'))).toBe(false)
+    expect(existsSync(join(targetGenerated, 'unrelated.txt'))).toBe(false)
+
+    // 事件里的路径与 diff 头重映射到新会话生成目录。
+    const copied = h.log.readTurns('copy-1')
+    const turn4 = copied.find((turn) => turn.id === 't4')
+    expect(turn4?.changes[0]?.path).toBe(join(targetGenerated, 'note.md'))
+    expect(turn4?.changes[0]?.diff).toContain(targetGenerated)
+    expect(turn4?.changes[0]?.diff).not.toContain(generated)
   })
 
   it('clones the whole conversation when no turn is named', async () => {

@@ -38,6 +38,12 @@ export interface ScheduleRun {
   runId?: string
 }
 
+/** “立即运行”的真实结果：区分已启动、已跳过和启动失败。 */
+export type ScheduleRunNowResult =
+  | { status: 'started'; sessionId: string }
+  | { status: 'skipped'; note: string }
+  | { status: 'failed'; note: string }
+
 export interface Schedule extends ScheduleInput {
   id: string
   enabled: boolean

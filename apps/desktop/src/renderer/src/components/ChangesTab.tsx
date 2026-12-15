@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { atom, useAtomValue, useSetAtom } from 'jotai'
-import type { ChangedFile, RevertFilePlan, TurnRecord } from '@nioma/protocol'
+import type { ChangeHistoryEntry, ChangedFile, RevertFilePlan } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { sessionChatsAtom } from '../atoms/chat-atoms'
 import { openPreviewTabAtom } from '../atoms/preview-atoms'
@@ -55,7 +55,7 @@ export function ChangesTab(): React.JSX.Element {
   const generatedRoot = useGeneratedRoot(activeSessionId)
   const openPreview = useSetAtom(openPreviewTabAtom)
   const liveChanges = useAtomValue(liveChangesAtom)
-  const [turns, setTurns] = useState<TurnRecord[]>([])
+  const [entries, setEntries] = useState<ChangeHistoryEntry[]>([])
   const [refreshAt, setRefreshAt] = useState(0)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
@@ -74,15 +74,15 @@ export function ChangesTab(): React.JSX.Element {
 
   useEffect(() => {
     if (!activeSessionId) {
-      setTurns([])
+      setEntries([])
       return
     }
 
     let cancelled = false
     void window.nioma.session
-      .history(activeSessionId)
+      .changeHistory(activeSessionId)
       .then((records) => {
-        if (!cancelled) setTurns(records)
+        if (!cancelled) setEntries(records)
       })
       .catch((cause) => {
         // 读不动就明说：留空列表会让“版本不支持/文件损坏”看起来像“没有改动”。
@@ -201,7 +201,7 @@ export function ChangesTab(): React.JSX.Element {
     )
   }
 
-  const withChanges = turns.filter((turn) => turn.changes.length > 0)
+  const withChanges = entries.filter((entry) => entry.turn.changes.length > 0)
 
   if (withChanges.length === 0 && liveChanges.length === 0) {
     return <p className="muted file-hint">还没有文件改动。Agent 修改文件后会出现在这里。</p>
@@ -232,13 +232,15 @@ export function ChangesTab(): React.JSX.Element {
         {withChanges
           .slice()
           .reverse()
-          .map((turn, index) => {
+          .map((entry, index) => {
+            const turn = entry.turn
             const number = withChanges.length - index
             return (
-              <section key={turn.id} className="turn-changes">
+              <section key={turn.id} className={`turn-changes${entry.hidden ? ' hidden-branch' : ''}`}>
                 <header className="turn-changes-header">
                   <span className="turn-changes-title" title={turn.input}>
                     第 {number} 轮 · {formatClock(turn.finishedAt)}
+                    {entry.hidden ? ' · 已回退' : ''}
                   </span>
                   <span className="muted">{turn.changes.length} 个文件</span>
                   {turn.changes.some((change) => !change.reverted) ? (

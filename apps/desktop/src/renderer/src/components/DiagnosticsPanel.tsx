@@ -175,7 +175,7 @@ export function DiagnosticsPanel(): React.JSX.Element {
                       · <code>{item.code}</code>
                     </>
                   ) : null}
-                  <span className="muted"> · 「{item.sessionTitle}」</span>
+                  <span className="muted"> · {item.sessionLabel}</span>
                 </li>
               ))}
             </ul>

@@ -1025,7 +1025,6 @@ app.whenReady().then(() => {
     onChanged: () => broadcastSchedules(),
   })
   registerScheduleIpc(scheduleStore, scheduler)
-  scheduler.start()
   app.on('will-quit', () => scheduler.stop())
 
   // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。
@@ -1056,6 +1055,7 @@ app.whenReady().then(() => {
         enabled: scheduleStore.list().filter((item) => item.enabled).length,
       },
       sections: { store: projectStore, log: sessionLog },
+      activeSessionIds: [...new Set(runSessions.values())],
     })
   })
 
@@ -1128,9 +1128,15 @@ app.whenReady().then(() => {
     console.warn(`[Shortcut] failed to register ${summon} (already taken?)`)
   }
 
-  runtime.start().catch((error: unknown) => {
-    console.error('[AgentRuntime] failed to start', error)
-  })
+  runtime
+    .start()
+    .then(() => {
+      // 等运行时握手就绪再启动调度：否则首次到期任务会因 Runtime is not started 白跑。
+      scheduler.start()
+    })
+    .catch((error: unknown) => {
+      console.error('[AgentRuntime] failed to start', error)
+    })
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow()

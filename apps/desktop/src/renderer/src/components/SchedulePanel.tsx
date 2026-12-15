@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react'
-import { useAtomValue } from 'jotai'
+import { useAtomValue, useSetAtom } from 'jotai'
 import {
   MIN_SCHEDULE_INTERVAL_MINUTES,
   type Schedule,
   type ScheduleInput,
   type ScheduleRunStatus,
 } from '@nioma/protocol'
-import { projectsAtom } from '../atoms/project-atoms'
+import { projectsAtom, activeProjectIdAtom } from '../atoms/project-atoms'
+import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
 import { Input, Modal, Select, Textarea, confirm, notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
 
@@ -29,7 +30,16 @@ function formatAt(at: number): string {
  */
 export function SchedulePanel(): React.JSX.Element {
   const projects = useAtomValue(projectsAtom)
+  const setMode = useSetAtom(modeAtom)
+  const setActiveProject = useSetAtom(activeProjectIdAtom)
+  const setActiveSession = useSetAtom(activeSessionIdAtom)
   const [items, setItems] = useState<Schedule[]>([])
+
+  function openSession(sessionId: string, projectId: string): void {
+    setMode('agent')
+    if (projectId) setActiveProject(projectId)
+    setActiveSession(sessionId)
+  }
   // 首次读取完成前不画空态：避免「还没有定时任务」闪一下再跳成列表。
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -68,9 +78,22 @@ export function SchedulePanel(): React.JSX.Element {
   async function runNow(schedule: Schedule): Promise<void> {
     setBusyId(schedule.id)
     try {
-      await window.nioma.schedule.runNow(schedule.id)
+      const result = await window.nioma.schedule.runNow(schedule.id)
       await refresh()
-      notify.success({ title: '已触发一次', description: '结果会出现在它自己的会话里。' })
+      if (result.status === 'started') {
+        notify.success({
+          title: '已触发一次',
+          description: '结果会出现在它自己的会话里。',
+          action: {
+            label: '查看会话',
+            onClick: () => openSession(result.sessionId, schedule.projectId),
+          },
+        })
+      } else if (result.status === 'skipped') {
+        notify.info({ title: '本次已跳过', description: result.note })
+      } else {
+        notify.error({ title: '触发失败', description: result.note })
+      }
     } catch (cause) {
       notify.error({ title: '触发失败', description: formatIpcError(cause) })
     } finally {

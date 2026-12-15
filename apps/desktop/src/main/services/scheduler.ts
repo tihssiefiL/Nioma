@@ -1,4 +1,4 @@
-import { nextRunAt, type Schedule, type ScheduleRun } from '@nioma/protocol'
+import { nextRunAt, type Schedule, type ScheduleRun, type ScheduleRunNowResult } from '@nioma/protocol'
 import type { ScheduleStore } from './schedule-store'
 
 export interface SchedulerDeps {
@@ -41,8 +41,27 @@ export class Scheduler {
   start(): void {
     if (this.timer) return
     this.timer = setInterval(() => void this.tick(), this.deps.tickMs ?? DEFAULT_TICK_MS)
-    // 启动时先看一次：应用刚打开，到点但还没跑的任务不该等到下一个整分钟。
-    void this.tick()
+    // 启动时先对账：应用关闭期间错过的触发不补跑，推进到下一次并记一条 skipped。
+    this.sweepMissedOnStart()
+  }
+
+  /**
+   * 应用关闭期间错过的触发：不补跑（避免用户不在场时集中产生副作用），
+   * 但必须留下记录并把排期推进到下一次。
+   */
+  private sweepMissedOnStart(): void {
+    const now = this.now()
+    let changed = false
+    for (const schedule of this.deps.store.list()) {
+      if (!schedule.enabled || schedule.nextRunAt > now) continue
+      this.deps.store.advance(schedule.id, nextRunAt(schedule, now), undefined, now)
+      this.deps.store.pushRun(
+        schedule.id,
+        skipped('应用关闭期间错过触发，本次跳过', now),
+      )
+      changed = true
+    }
+    if (changed) this.deps.onChanged?.()
   }
 
   stop(): void {
@@ -73,11 +92,11 @@ export class Scheduler {
     this.deps.onChanged?.()
   }
 
-  /** 手动“立即运行”：不推进既定排期，只多一条运行记录。 */
-  async runNow(id: string): Promise<void> {
+  /** 手动“立即运行”：不推进既定排期，只多一条运行记录，并返回真实启动结果。 */
+  async runNow(id: string): Promise<ScheduleRunNowResult> {
     const schedule = this.deps.store.get(id)
     if (!schedule) throw new Error('定时任务不存在，请刷新列表')
-    await this.execute(schedule, null, this.now())
+    return this.execute(schedule, null, this.now())
   }
 
   /** 这个任务此刻是否正在启动或运行（含运行时事件尚未到达的窗口）。 */
@@ -91,37 +110,47 @@ export class Scheduler {
     await this.execute(schedule, nextRunAt(schedule, now), now)
   }
 
-  private async execute(schedule: Schedule, next: number | null, now: number): Promise<void> {
+  private async execute(
+    schedule: Schedule,
+    next: number | null,
+    now: number,
+  ): Promise<ScheduleRunNowResult> {
     // 同一个任务不允许有两个启动中的请求：定时扫描与「立即运行」会撞在一起。
     if (this.starting.has(schedule.id)) {
       if (next !== null) this.deps.store.advance(schedule.id, next, undefined, now)
-      this.deps.store.pushRun(schedule.id, skipped('上一次触发还在启动，本次跳过', now))
+      const note = '上一次触发还在启动，本次跳过'
+      this.deps.store.pushRun(schedule.id, skipped(note, now))
       this.deps.onChanged?.()
-      return
+      return { status: 'skipped', note }
     }
     this.starting.add(schedule.id)
     try {
-      await this.runOnce(schedule, next, now)
+      return await this.runOnce(schedule, next, now)
     } finally {
       this.starting.delete(schedule.id)
     }
   }
 
-  private async runOnce(schedule: Schedule, next: number | null, now: number): Promise<void> {
+  private async runOnce(
+    schedule: Schedule,
+    next: number | null,
+    now: number,
+  ): Promise<ScheduleRunNowResult> {
     if (next !== null) this.deps.store.advance(schedule.id, next, undefined, now)
 
     if (this.deps.isBusy(schedule.sessionId)) {
-      this.deps.store.pushRun(schedule.id, skipped('会话正在运行，本次跳过', now))
+      const note = '会话正在运行，本次跳过'
+      this.deps.store.pushRun(schedule.id, skipped(note, now))
       this.deps.onChanged?.()
-      return
+      return { status: 'skipped', note }
     }
 
     const startedAt = now
     try {
       const { sessionId, runId } = await this.deps.run(schedule)
-      // 记住目标会话，下次复用同一段对话。
+      // 会话绑定单独写：手动运行期间排期可能已被扫描推进，不能写回旧的 nextRunAt。
       if (sessionId !== schedule.sessionId) {
-        this.deps.store.advance(schedule.id, next ?? schedule.nextRunAt, sessionId, now)
+        this.deps.store.bindSession(schedule.id, sessionId, now)
       }
       this.deps.store.pushRun(schedule.id, {
         startedAt,
@@ -129,15 +158,19 @@ export class Scheduler {
         sessionId,
         runId,
       })
+      this.deps.onChanged?.()
+      return { status: 'started', sessionId }
     } catch (error) {
+      const note = error instanceof Error ? error.message : String(error)
       this.deps.store.pushRun(schedule.id, {
         startedAt,
         finishedAt: this.now(),
         status: 'failed',
-        note: error instanceof Error ? error.message : String(error),
+        note,
       })
+      this.deps.onChanged?.()
+      return { status: 'failed', note }
     }
-    this.deps.onChanged?.()
   }
 }
 

@@ -201,7 +201,7 @@ describe('ChatView composer', () => {
 })
 
 describe('ChatView composer failure and run states', () => {
-  it('surfaces a send failure and does not keep the text as pending input', async () => {
+  it('surfaces a send failure and restores the unsent text into the composer', async () => {
     const { send } = installBridge()
     send.mockRejectedValueOnce(new Error('网关 502'))
     render(<ChatView />)
@@ -212,9 +212,8 @@ describe('ChatView composer failure and run states', () => {
 
     // 失败原因必须留在对话区，而不是静默消失。
     expect(await screen.findByText('网关 502')).toBeTruthy()
-    // 输入框在提交时就清空了：这是既有行为，测试要如实锁住，
-    // 以免以后误以为「失败保留草稿」才是对的。
-    await waitFor(() => expect(input.value).toBe(''))
+    // 发送被拒时正文要回到输入框，不能把用户写的内容弄丢。
+    await waitFor(() => expect(input.value).toBe('发不出去的任务'))
   })
 
   it('swaps send for stop while running, and refuses a second send', async () => {

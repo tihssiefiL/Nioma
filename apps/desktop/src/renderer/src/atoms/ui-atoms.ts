@@ -246,6 +246,27 @@ export const restoreComposerDraftAtom = atom(
 )
 
 /**
+ * 发送失败时恢复正文，同时不丢掉用户在等待期间新写的内容。
+ *
+ * 目标桶已有内容时把恢复的正文放在前面、用户新写的接在后面；两者相同则只留一份。
+ */
+export const mergeComposerDraftAtom = atom(
+  null,
+  (get, set, input: { key: string; value: string }) => {
+    if (!input.value) return
+    const existing = get(draftsAtom)[input.key] ?? ''
+    const next =
+      !existing.trim()
+        ? input.value
+        : existing === input.value
+          ? existing
+          : `${input.value}\n${existing}`
+    set(draftsAtom, (previous) => ({ ...previous, [input.key]: next }))
+    persistDraft(input.key, next)
+  },
+)
+
+/**
  * One-shot request to reveal a project file from the composer (e.g. a clicked
  * @ reference chip). SidePanel expands and switches to the files tab, and
  * FilesTab consumes the request by opening the file's preview tab.

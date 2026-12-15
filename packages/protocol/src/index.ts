@@ -159,6 +159,7 @@ export type {
 } from './attachment'
 export { isSessionTaskStatus, SESSION_FORMAT_VERSION, SESSION_IPC, SESSION_PUSH, SESSION_TASK_STATUSES, THINKING_CHAR_LIMIT } from './session'
 export type {
+  ChangeHistoryEntry,
   PersistedTurnStatus,
   RevertConflictReason,
   RevertFilePlan,
@@ -306,6 +307,7 @@ export type {
   ScheduleInput,
   ScheduleKind,
   ScheduleRun,
+  ScheduleRunNowResult,
   ScheduleRunStatus,
 } from './schedule'
 export { DIAGNOSTICS_IPC, DIAGNOSTICS_RECENT_LIMIT, DIAGNOSTICS_SESSION_LIMIT, UPDATE_IPC, RELEASES_URL } from './diagnostics'

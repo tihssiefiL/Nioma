@@ -21,8 +21,10 @@ export interface DiagnosticsDeps {
   schedules: { total: number; enabled: number }
   sections: {
     store: { listAllSessions(): SessionInfo[] }
-    log: { readTurns(sessionId: string): TurnRecord[] }
+    log: { readTurns(sessionId: string, options?: { activeSession?: boolean }): TurnRecord[] }
   }
+  /** 当前真正有 run 在跑的会话；它们的未结束轮次不能算作“已中断”。 */
+  activeSessionIds?: string[]
   now?: () => number
 }
 
@@ -52,11 +54,15 @@ export function collectDiagnostics(deps: DiagnosticsDeps): DiagnosticsReport {
 
   const codes = new Map<string, { count: number; lastAt: number }>()
   const failures: DiagnosticsFailure[] = []
+  const activeSessions = new Set(deps.activeSessionIds ?? [])
 
-  for (const session of byRecent) {
+  for (const [index, session] of byRecent.entries()) {
+    const label = `S-${index + 1}`
     let turns: TurnRecord[]
     try {
-      turns = deps.sections.log.readTurns(session.id)
+      turns = deps.sections.log.readTurns(session.id, {
+        activeSession: activeSessions.has(session.id),
+      })
     } catch {
       // 读不动的日志只影响统计精度，不影响“能导出诊断”这件事。
       continue
@@ -75,7 +81,7 @@ export function collectDiagnostics(deps: DiagnosticsDeps): DiagnosticsReport {
         at: turn.finishedAt,
         status: turn.status,
         ...(code ? { code } : {}),
-        sessionTitle: session.title,
+        sessionLabel: label,
       })
     }
   }
@@ -154,7 +160,7 @@ export function formatDiagnostics(report: DiagnosticsReport): string {
     for (const item of report.recentFailures) {
       lines.push(
         `- ${new Date(item.at).toLocaleString('zh-CN')} · ${label[item.status]}` +
-          `${item.code ? ` · \`${item.code}\`` : ''} · 「${item.sessionTitle}」`,
+          `${item.code ? ` · \`${item.code}\`` : ''} · ${item.sessionLabel}`,
       )
     }
   }

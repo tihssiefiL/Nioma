@@ -151,3 +151,79 @@ describe('Scheduler', () => {
     })
   })
 })
+
+
+describe('Scheduler startup & collisions', () => {
+  it('skips a trigger missed while the app was closed and advances the schedule', () => {
+    const { store, scheduler, runs } = setup()
+    const created = store.create(input, 1_000)
+    store.advance(created.id, 5_000, undefined, 1_000)
+
+    scheduler.start()
+    try {
+      expect(runs).toEqual([])
+      const after = store.get(created.id)
+      expect(after?.history[0]).toMatchObject({
+        status: 'skipped',
+        note: '应用关闭期间错过触发，本次跳过',
+      })
+      expect(after?.nextRunAt).toBeGreaterThan(10_000)
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('does not write a stale nextRunAt back when manual run collides with a due scan', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'nioma-sched-'))
+    const store = new ScheduleStore(join(dir, 'schedules.json'))
+    let release: (() => void) | undefined
+    const runs: string[] = []
+    const scheduler = new Scheduler({
+      store,
+      run: async (schedule) => {
+        runs.push(schedule.id)
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+        return { sessionId: 's1', runId: 'r1' }
+      },
+      isBusy: () => false,
+      now: () => 10_000,
+    })
+    const created = store.create(input, 1_000)
+    store.advance(created.id, 5_000, undefined, 1_000)
+
+    const manual = scheduler.runNow(created.id)
+    // 手动运行还在启动窗口内时，定时扫描到期并推进排期。
+    await scheduler.tick()
+    expect(runs).toEqual([created.id])
+
+    release?.()
+    const result = await manual
+    expect(result).toEqual({ status: 'started', sessionId: 's1' })
+
+    const after = store.get(created.id)
+    expect(after?.nextRunAt).toBe(10_000 + 30 * 60_000)
+    expect(after?.sessionId).toBe('s1')
+
+    // 首轮完成后再次扫描：排期已被推进，不应多触发一轮。
+    await scheduler.tick()
+    expect(runs).toEqual([created.id])
+  })
+
+  it('reports skipped and failed outcomes from runNow', async () => {
+    const busy = setup({ busy: true })
+    const busyTask = busy.store.create(input, 1_000)
+    await expect(busy.scheduler.runNow(busyTask.id)).resolves.toEqual({
+      status: 'skipped',
+      note: '会话正在运行，本次跳过',
+    })
+
+    const failing = setup({ fail: true })
+    const failingTask = failing.store.create(input, 1_000)
+    await expect(failing.scheduler.runNow(failingTask.id)).resolves.toEqual({
+      status: 'failed',
+      note: '渠道不可用',
+    })
+  })
+})

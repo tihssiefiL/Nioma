@@ -243,3 +243,29 @@ describe('export', () => {
     expect(() => exportSessionMarkdown({ store: h.store, log: h.log }, 'missing')).toThrow('会话不存在')
   })
 })
+
+describe('searchSessions per-session cap', () => {
+  it('reports truncation when one session has more hits than its cap and allows raising it', () => {
+    const h = harness()
+    seed(
+      h.log,
+      h.session.id,
+      Array.from({ length: 8 }, (_, index) => ({
+        id: `t${index + 1}`,
+        input: `相同关键词 第 ${index + 1} 轮`,
+        text: '回答',
+      })),
+    )
+
+    const capped = searchSessions({ store: h.store, log: h.log }, '相同关键词')
+    expect(capped.hits).toHaveLength(5)
+    expect(capped.truncated).toBe(true)
+
+    const more = searchSessions({ store: h.store, log: h.log }, '相同关键词', {
+      perSessionLimit: 10,
+    })
+    expect(more.hits).toHaveLength(8)
+    expect(more.truncated).toBe(false)
+    expect(more.hits[0]?.mode).toBe(h.session.mode)
+  })
+})
