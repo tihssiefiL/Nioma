@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import { DEFAULT_WORKER_CONFIG, type RuntimePayloadMap } from '@nioma/protocol'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_WORKER_CONFIG, WORKER_ACCESS_LOG_LIMIT, type RuntimePayloadMap, type WorkerAccessEntry } from '@nioma/protocol'
 import { MemorySecretStore } from '../../storage/secret-store'
 import type { ChannelService } from '../channel-service'
 import { MemoryStore } from '../memory-store'
@@ -51,7 +51,9 @@ async function setup() {
     startRun: async (_payload: RuntimePayloadMap['startRun']) => ({ runId: `run-${Math.random()}` }),
     cancelRun: async () => undefined,
   }
+  const onAccess = vi.fn<(entries: WorkerAccessEntry[]) => void>()
   const service = new WorkerService({
+    serverStatus: () => server.status(),
     configStore,
     tasks: taskStore,
     auth,
@@ -66,11 +68,11 @@ async function setup() {
       setAutoMode: () => true,
     },
   })
-  const server = new WorkerMcpServer(service, '0.0.0-test')
+  const server: WorkerMcpServer = new WorkerMcpServer(service, '0.0.0-test', onAccess)
   await server.start(0)
   const address = server.status().address
   const { client, token } = service.createClient('codex')
-  return { project, service, server, address, client, token }
+  return { project, service, server, address, client, token, onAccess }
 }
 
 async function rpc(
@@ -100,6 +102,11 @@ describe('WorkerMcpServer', () => {
       expect(noToken.status).toBe(401)
       const badToken = await rpc(ctx.address, 'not-a-token', { jsonrpc: '2.0', id: 1, method: 'tools/list' })
       expect(badToken.status).toBe(401)
+      expect(ctx.service.snapshot().accessLog).toEqual([
+        { kind: 'auth', error: 'invalid_token', at: expect.any(Number), id: 2 },
+        { kind: 'auth', error: 'missing_token', at: expect.any(Number), id: 1 },
+      ])
+      expect(ctx.service.snapshot().clients[0]?.lastUsedAt).toBeUndefined()
       // fetch 不允许覆盖 Host，用 node:http 发一个伪造 Host 的请求。
       const port = Number(new URL(ctx.address).port)
       const badHostStatus = await new Promise<number>((resolve, reject) => {
@@ -124,6 +131,37 @@ describe('WorkerMcpServer', () => {
         req.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }))
       })
       expect(badHostStatus).toBe(403)
+    } finally {
+      await ctx.server.stop()
+    }
+  })
+
+  it('bounds the in-memory log, never echoing untrusted methods, arguments or error details', async () => {
+    const ctx = await setup()
+    try {
+      const send = (method: string, params?: unknown) =>
+        rpc(ctx.address, ctx.token, { jsonrpc: '2.0', id: 1, method, params })
+      await send(ctx.token)
+      await send('tools/call', { name: ctx.token })
+      await send('tools/call', { name: 'get_task', arguments: { taskId: ctx.token } })
+      await send('tools/call', {
+        name: 'create_task',
+        arguments: { projectId: ctx.token, title: 'private title', description: 'private prompt' },
+      })
+      const entries = ctx.service.snapshot().accessLog
+      expect(entries.map((entry) => 'error' in entry && entry.error)).toEqual([
+        'WORKER_PROJECT_NOT_ALLOWED', 'WORKER_TASK_NOT_FOUND', 'unknown_tool', 'unknown_method',
+      ])
+      expect(JSON.stringify(entries)).not.toContain(ctx.token)
+      expect(JSON.stringify(entries)).not.toContain('private')
+      for (let i = 0; i < WORKER_ACCESS_LOG_LIMIT; i++) await send('tools/list')
+      expect(ctx.server.status().accessLog).toHaveLength(WORKER_ACCESS_LOG_LIMIT)
+      expect(ctx.server.status().accessLog.at(-1)?.kind).toBe('tools/list')
+      await ctx.server.start(Number(new URL(ctx.address).port))
+      expect(ctx.server.status().accessLog).toHaveLength(WORKER_ACCESS_LOG_LIMIT)
+      await ctx.server.stop()
+      await ctx.server.start(0)
+      expect(ctx.service.snapshot().accessLog).toEqual([])
     } finally {
       await ctx.server.stop()
     }
@@ -154,6 +192,19 @@ describe('WorkerMcpServer', () => {
 
       const list = await rpc(ctx.address, ctx.token, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
       const names = list.json.result.tools.map((tool: { name: string }) => tool.name)
+      const resources = await rpc(ctx.address, ctx.token, { jsonrpc: '2.0', id: 21, method: 'resources/list' })
+      const templates = await rpc(ctx.address, ctx.token, { jsonrpc: '2.0', id: 22, method: 'resources/templates/list' })
+      expect(resources.json.result).toEqual({ resources: [] })
+      expect(templates.json.result).toEqual({ resourceTemplates: [] })
+      const discovered = ctx.service.snapshot()
+      expect(discovered.accessLog).toMatchObject([
+        { kind: 'tools/list', clientId: ctx.client.id, count: names.length },
+        { kind: 'initialize', clientId: ctx.client.id },
+      ])
+      expect(discovered.clients[0]?.lastUsedAt).toBeDefined()
+      expect(ctx.service.listTasks()).toEqual([])
+      await vi.waitFor(() => expect(ctx.onAccess).toHaveBeenLastCalledWith(discovered.accessLog))
+      expect(JSON.stringify(discovered)).not.toContain(ctx.token)
       expect(names).toEqual(
         expect.arrayContaining([
           'list_projects',
@@ -176,6 +227,10 @@ describe('WorkerMcpServer', () => {
         params: { name: 'list_projects', arguments: {} },
       })
       expect(projects.json.result.structuredContent.projects[0].id).toBe(ctx.project.id)
+      expect(ctx.service.snapshot().accessLog[0]).toMatchObject({
+        kind: 'tools/call', tool: 'list_projects', clientId: ctx.client.id,
+      })
+      expect(JSON.stringify(ctx.service.snapshot().accessLog)).not.toContain(ctx.project.root)
 
       const created = await rpc(ctx.address, ctx.token, {
         jsonrpc: '2.0',

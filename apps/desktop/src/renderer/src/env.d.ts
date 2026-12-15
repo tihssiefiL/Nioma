@@ -97,6 +97,7 @@ import type {
   UiBootstrap,
   UiPrefs,
   UiPrefsPatch,
+  WorkerAccessSnapshot,
   WorkerClient,
   WorkerConfigSnapshot,
   WorkerTask,
@@ -278,6 +279,7 @@ declare global {
         getTask(taskId: string): Promise<WorkerTask>
         cancelTask(taskId: string): Promise<WorkerTask>
         retryTask(taskId: string): Promise<WorkerTask>
+        onAccess(listener: (snapshot: WorkerAccessSnapshot) => void): () => void
         onChanged(listener: () => void): () => void
       }
       session: {

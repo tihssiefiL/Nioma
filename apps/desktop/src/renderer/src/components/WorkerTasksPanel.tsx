@@ -103,9 +103,9 @@ export function WorkerTasksPanel(): React.JSX.Element {
     <section className="settings-block">
       <header className="settings-block-header">
         <div>
-          <h2>接管记录</h2>
+          <h2>任务记录</h2>
           <p className="muted">
-            外部 Agent 下发的任务都在这里。进入对应会话可以像普通对话一样查看过程、审批高风险操作。
+            这里只显示已创建的外部任务。打开会话可查看执行过程、审批操作。
           </p>
         </div>
         <button type="button" className="ghost" onClick={() => void refresh()}>
@@ -117,7 +117,7 @@ export function WorkerTasksPanel(): React.JSX.Element {
       {loading ? (
         <p className="muted">正在读取外部任务…</p>
       ) : tasks.length === 0 ? (
-        <p className="muted">还没有外部任务。在外部控制端（如 Codex）里配置好接入后，它下发的任务会出现在这里。</p>
+        <p className="muted">还没有外部任务。客户端成功调用 create_task 后，任务会显示在这里。连接和工具调用请查看「接入日志」。</p>
       ) : (
         <ul className="schedule-list">
           {tasks.map((task) => {

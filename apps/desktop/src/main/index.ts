@@ -18,6 +18,7 @@ import {
   SHELL_PUSH,
   UI_IPC,
   UI_SCALE_STEP,
+  WORKER_PUSH,
   resolveShortcuts,
 } from '@nioma/protocol'
 import type {
@@ -29,6 +30,7 @@ import type {
   RuntimeEvent,
   ShellHistory,
   ShortcutState,
+  WorkerAccessSnapshot,
 } from '@nioma/protocol'
 import { installAppMenu } from './app-menu'
 import { registerAgentIpc } from './ipc/agent'
@@ -822,7 +824,12 @@ app.whenReady().then(() => {
       workerMcpServer?.status() ?? { running: false, address: `http://127.0.0.1:${workerConfigStore.getConfig().port}/mcp` },
     onChanged: () => broadcastWorkerChanged(),
   })
-  workerMcpServer = new WorkerMcpServer(workerService, app.getVersion())
+  workerMcpServer = new WorkerMcpServer(workerService, app.getVersion(), (accessLog) => {
+    pushToRenderers(WORKER_PUSH.ACCESS, {
+      clients: workerConfigStore.listClients(),
+      accessLog,
+    } satisfies WorkerAccessSnapshot)
+  })
   const syncWorkerServer = async (): Promise<void> => {
     if (!workerMcpServer) return
     const config = workerConfigStore.getConfig()

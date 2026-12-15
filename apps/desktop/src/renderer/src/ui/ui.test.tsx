@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { getDefaultStore } from 'jotai'
+import { Button } from './Button'
 import { Cascader } from './Cascader'
 import { Checkbox, CheckboxGroup } from './Checkbox'
 import { Modal } from './Modal'
@@ -27,6 +28,16 @@ const FRUITS = [
   { value: 'banana', label: '香蕉' },
   { value: 'cherry', label: '樱桃' },
 ]
+
+describe('Button', () => {
+  it('does not submit by default and forwards disabled and accessible labels', () => {
+    const markup = html(<Button variant="ghost" disabled aria-label="复制配置">复制</Button>)
+    expect(markup).toContain('type="button"')
+    expect(markup).toContain('ui-button ui-button-ghost')
+    expect(markup).toContain('aria-label="复制配置"')
+    expect(markup).toContain('disabled=""')
+  })
+})
 
 describe('Checkbox / Radio', () => {
   it('renders a labelled checkbox with checked state', () => {

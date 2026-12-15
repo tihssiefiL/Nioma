@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { DEFAULT_WORKER_CONFIG, type WorkerConfigSnapshot, type WorkerTask } from '@nioma/protocol'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { DEFAULT_WORKER_CONFIG, type WorkerAccessSnapshot, type WorkerConfigSnapshot, type WorkerTask } from '@nioma/protocol'
 import { ConfirmHost, NotificationHost, destroyNotifications } from '../ui'
 import { WorkerPanel } from './WorkerPanel'
 
@@ -13,6 +13,7 @@ const snapshot: WorkerConfigSnapshot = {
   },
   running: true,
   address: 'http://127.0.0.1:17890/mcp',
+  accessLog: [],
   clients: [
     {
       id: 'wc-1',
@@ -44,6 +45,8 @@ const task: WorkerTask = {
 }
 
 function installBridge() {
+  let onAccess: ((access: WorkerAccessSnapshot) => void) | undefined
+  const offAccess = vi.fn()
   const saveConfig = vi.fn(async (config: unknown) => ({
     ...snapshot,
     config: { ...snapshot.config, ...(config as object) },
@@ -67,6 +70,10 @@ function installBridge() {
         cancelTask: vi.fn(async () => task),
         retryTask: vi.fn(async () => task),
         onChanged: vi.fn(() => () => {}),
+        onAccess: (listener: typeof onAccess) => {
+          onAccess = listener
+          return offAccess
+        },
       },
       channels: {
         list: vi.fn(async () => [{ id: 'ch1', label: 'DeepSeek', models: ['m1'] }]),
@@ -74,7 +81,7 @@ function installBridge() {
       clipboard: { write: vi.fn(async () => undefined) },
     },
   })
-  return { saveConfig, createClient }
+  return { saveConfig, createClient, push: (access: WorkerAccessSnapshot) => act(() => onAccess?.(access)), offAccess }
 }
 
 afterEach(() => {
@@ -123,6 +130,59 @@ describe('WorkerPanel', () => {
     expect(backdrop).toBeTruthy()
     fireEvent.mouseDown(backdrop!)
     expect(screen.getByText('tok-secret-123')).toBeTruthy()
+    const modal = within(screen.getByRole('dialog'))
+    fireEvent.click(modal.getByRole('button', { name: '复制 Authorization 值' }))
+    expect(window.nioma.clipboard.write).toHaveBeenCalledWith('Bearer tok-secret-123')
+    fireEvent.click(modal.getByRole('button', { name: '复制 TOML' }))
+    expect(window.nioma.clipboard.write).toHaveBeenCalledWith(expect.stringContaining('Bearer tok-secret-123'))
+    fireEvent.click(modal.getByRole('button', { name: '我已保存' }))
+    expect(document.body.textContent).not.toContain('tok-secret-123')
+    fireEvent.click(screen.getByRole('button', { name: '复制 TOML' }))
+    expect(window.nioma.clipboard.write).toHaveBeenLastCalledWith(expect.stringContaining('Bearer <YOUR_TOKEN>'))
+  })
+
+  it('copies CLI configuration separately from the shell command', async () => {
+    installBridge()
+    render(<WorkerPanel />)
+    const picker = await screen.findByRole('combobox', { name: '接入方式' })
+    fireEvent.click(picker)
+    fireEvent.click(await screen.findByRole('option', { name: 'Codex CLI' }))
+    fireEvent.click(screen.getByRole('button', { name: '复制命令' }))
+    expect(window.nioma.clipboard.write).toHaveBeenLastCalledWith(expect.stringContaining('export NIOMA_WORKER_TOKEN'))
+    fireEvent.click(screen.getByRole('button', { name: '复制 TOML' }))
+    expect(window.nioma.clipboard.write).toHaveBeenLastCalledWith(expect.stringContaining('bearer_token_env_var = "NIOMA_WORKER_TOKEN"'))
+    expect(window.nioma.clipboard.write).not.toHaveBeenLastCalledWith(expect.stringContaining('export'))
+  })
+
+  it('updates access and auth failures without resetting edits or reloading tasks', async () => {
+    const { push, offAccess } = installBridge()
+    vi.mocked(window.nioma.worker.listTasks).mockResolvedValue([])
+    const { unmount } = render(<WorkerPanel />)
+    await screen.findByText('等待客户端接入')
+    expect(await screen.findByText(/还没有外部任务/)).toBeTruthy()
+    const concurrency = screen.getByDisplayValue('3') as HTMLInputElement
+    fireEvent.change(concurrency, { target: { value: '6' } })
+    const lastUsedAt = Date.parse('2026-12-16T00:00:00Z')
+    const clients = snapshot.clients.map((client) => ({ ...client, lastUsedAt }))
+    const log: WorkerAccessSnapshot['accessLog'] = [
+      { kind: 'tools/list', count: 10, clientId: 'wc-1', id: 2, at: 102 },
+      { kind: 'initialize', clientId: 'wc-1', id: 1, at: 101 },
+    ]
+    push({ clients, accessLog: log })
+    expect(screen.getByText('认证成功')).toBeTruthy()
+    expect(screen.getByText(/Codex · 已返回 10 个工具/)).toBeTruthy()
+    expect(screen.getByText(/最近使用/).textContent).toContain(new Date(lastUsedAt).toLocaleString('zh-CN', { hour12: false }).slice(5))
+    fireEvent.click(screen.getByRole('button', { name: '接入日志' }))
+    const dialog = within(await screen.findByRole('dialog', { name: '接入日志' }))
+    expect(dialog.getByText('握手成功')).toBeTruthy()
+    push({ clients, accessLog: [{ kind: 'auth', error: 'invalid_token', id: 3, at: 103 }, ...log] })
+    expect(dialog.getByText('认证失败')).toBeTruthy()
+    expect(dialog.getByText(/未认证客户端/)).toBeTruthy()
+    expect(dialog.getByText(/Token 无效/)).toBeTruthy()
+    expect(window.nioma.worker.listTasks).toHaveBeenCalledTimes(1)
+    expect(concurrency.value).toBe('6')
+    unmount()
+    expect(offAccess).toHaveBeenCalledOnce()
   })
 
   it('answers the revoke confirm dialog and calls revokeClient', async () => {

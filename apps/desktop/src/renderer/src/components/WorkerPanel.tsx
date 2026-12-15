@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useAtomValue } from 'jotai'
 import {
   WORKER_CLIENT_KINDS,
   WORKER_CLIENT_KIND_LABELS,
-  buildWorkerClientSnippet,
+  type WorkerSnippetTarget,
   type ChannelPublic,
   type WorkerClient,
   type WorkerClientKind,
@@ -11,8 +11,10 @@ import {
   type WorkerConfigSnapshot,
 } from '@nioma/protocol'
 import { projectsAtom } from '../atoms/project-atoms'
-import { CheckboxGroup, Input, Modal, Select, Switch, confirm, notify } from '../ui'
+import { Button, CheckboxGroup, Input, Modal, Select, Switch, confirm, notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
+import { WorkerAccessPanel } from './WorkerAccessPanel'
+import { WorkerSetupGuide } from './WorkerSetupGuide'
 import { WorkerTasksPanel } from './WorkerTasksPanel'
 
 const APPROVAL_OPTIONS = [
@@ -47,8 +49,7 @@ export function WorkerPanel(): React.JSX.Element {
   const [busyId, setBusyId] = useState<string | null>(null)
   const [tokenReveal, setTokenReveal] = useState<TokenReveal | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
-  const [snippetKind, setSnippetKind] = useState<WorkerClientKind>('codex')
-  const lastTokenRef = useRef<string | null>(null)
+  const [target, setTarget] = useState<WorkerSnippetTarget>('codex')
 
   async function refresh(adoptDraft = false): Promise<void> {
     try {
@@ -69,7 +70,14 @@ export function WorkerPanel(): React.JSX.Element {
       .list()
       .then(setChannels)
       .catch(() => undefined)
-    return window.nioma.worker.onChanged(() => void refresh(false))
+    const offChanged = window.nioma.worker.onChanged(() => void refresh(false))
+    const offAccess = window.nioma.worker.onAccess((access) => {
+      setSnapshot((current) => current && { ...current, ...access })
+    })
+    return () => {
+      offChanged()
+      offAccess()
+    }
   }, [])
 
   function patchDraft(patch: Partial<WorkerConfig>): void {
@@ -103,6 +111,10 @@ export function WorkerPanel(): React.JSX.Element {
     }
   }
 
+  function selectClientGuide(kind: WorkerClientKind): void {
+    setTarget((current) => (kind === 'codex' && current === 'codex-cli' ? current : kind))
+  }
+
   async function revoke(client: WorkerClient): Promise<void> {
     const ok = await confirm({
       title: '撤销接入授权',
@@ -130,7 +142,7 @@ export function WorkerPanel(): React.JSX.Element {
     try {
       const rotated = await window.nioma.worker.regenerateToken(client.id)
       if (rotated) {
-        lastTokenRef.current = rotated.token
+        selectClientGuide(rotated.client.kind)
         setTokenReveal(rotated)
       }
       await refresh(false)
@@ -156,12 +168,6 @@ export function WorkerPanel(): React.JSX.Element {
   }
 
   const selectedChannel = channels.find((channel) => channel.id === draft.channelId)
-  const snippet = buildWorkerClientSnippet(
-    snippetKind,
-    snapshot.address,
-    lastTokenRef.current ?? '<YOUR_TOKEN>',
-  )
-
   return (
     <>
       <section className="settings-block">
@@ -189,7 +195,7 @@ export function WorkerPanel(): React.JSX.Element {
         <header className="settings-block-header">
           <div>
             <h2>连接配置</h2>
-            <p className="muted">把地址与 Token 填入支持 Streamable HTTP MCP 的客户端。</p>
+            <p className="muted">服务运行后，在客户端连接下方地址。可在接入日志中确认握手和工具发现结果。</p>
           </div>
         </header>
         <div className="worker-kv">
@@ -202,13 +208,14 @@ export function WorkerPanel(): React.JSX.Element {
               {snapshot.error ? <span className="muted">（{snapshot.error}）</span> : null}
             </span>
           </div>
+          <WorkerAccessPanel snapshot={snapshot} />
           <div className="worker-kv-row">
             <span className="worker-kv-label">服务地址</span>
             <span className="worker-kv-value">
               <code>{snapshot.address}</code>
-              <button type="button" className="ghost" onClick={() => void copy(snapshot.address, '地址')}>
+              <Button variant="ghost" onClick={() => void copy(snapshot.address, '地址')}>
                 复制
-              </button>
+              </Button>
             </span>
           </div>
           <div className="worker-kv-row">
@@ -222,26 +229,7 @@ export function WorkerPanel(): React.JSX.Element {
 
         <div className="worker-subsection">
           <h3>快速接入</h3>
-          <div className="worker-snippet-tabs">
-            {WORKER_CLIENT_KINDS.map((kind) => (
-              <button
-                key={kind}
-                type="button"
-                className={`ghost${snippetKind === kind ? ' active' : ''}`}
-                onClick={() => setSnippetKind(kind)}
-              >
-                {WORKER_CLIENT_KIND_LABELS[kind]}
-              </button>
-            ))}
-            <button type="button" className="ghost" onClick={() => void copy(snippet, '配置片段')}>
-              复制配置
-            </button>
-          </div>
-          <pre className="worker-snippet">{snippet}</pre>
-          <p className="muted">
-            没有 Token 时把 <code>&lt;YOUR_TOKEN&gt;</code> 替换为下方生成的真实 Token。Token
-            只在新生成时显示一次，请立即保存。
-          </p>
+          <WorkerSetupGuide target={target} onChange={setTarget} address={snapshot.address} onCopy={copy} />
         </div>
       </section>
 
@@ -253,9 +241,9 @@ export function WorkerPanel(): React.JSX.Element {
               每个客户端拥有独立 Token，可单独撤销；撤销或重新生成后旧 Token 立即失效。
             </p>
           </div>
-          <button type="button" className="primary" onClick={() => setCreateOpen(true)}>
+          <Button variant="primary" onClick={() => setCreateOpen(true)}>
             生成 Token
-          </button>
+          </Button>
         </header>
         {snapshot.clients.length === 0 ? (
           <p className="muted">还没有接入客户端。点击「生成 Token」为 Codex 或其他 MCP 客户端创建凭据。</p>
@@ -271,23 +259,24 @@ export function WorkerPanel(): React.JSX.Element {
                   </span>
                 </div>
                 <div className="schedule-actions">
-                  <button
-                    type="button"
-                    className="ghost"
+                  <Button
+                    variant="ghost"
                     disabled={busyId === client.id}
                     onClick={() => void regenerate(client)}
                   >
                     重新生成
-                  </button>
-                  <button type="button" className="ghost danger-text" onClick={() => void revoke(client)}>
+                  </Button>
+                  <Button variant="danger" onClick={() => void revoke(client)}>
                     撤销授权
-                  </button>
+                  </Button>
                 </div>
               </li>
             ))}
           </ul>
         )}
       </section>
+
+      <WorkerTasksPanel />
 
       <section className="settings-block">
         <header className="settings-block-header">
@@ -405,26 +394,23 @@ export function WorkerPanel(): React.JSX.Element {
             </Switch>
           </div>
           <div className="worker-save-row">
-            <button
-              type="button"
-              className="primary"
+            <Button
+              variant="primary"
               disabled={saving}
               onClick={() => void saveConfig(draft, '配置已保存')}
             >
               保存配置
-            </button>
+            </Button>
           </div>
         </div>
       </section>
 
-      <WorkerTasksPanel />
-
       {createOpen ? (
         <CreateClientModal
+          initialKind={target === 'codex-cli' ? 'codex' : target}
           onClose={() => setCreateOpen(false)}
           onCreated={(reveal) => {
-            lastTokenRef.current = reveal.token
-            setSnippetKind(reveal.client.kind)
+            selectClientGuide(reveal.client.kind)
             setTokenReveal(reveal)
             setCreateOpen(false)
             void refresh(false)
@@ -435,6 +421,8 @@ export function WorkerPanel(): React.JSX.Element {
       {tokenReveal ? (
         <TokenRevealModal
           reveal={tokenReveal}
+          target={target}
+          onChange={setTarget}
           address={snapshot.address}
           onClose={() => setTokenReveal(null)}
           onCopy={(text, label) => void copy(text, label)}
@@ -445,13 +433,15 @@ export function WorkerPanel(): React.JSX.Element {
 }
 
 function CreateClientModal({
+  initialKind,
   onClose,
   onCreated,
 }: {
+  initialKind: WorkerClientKind
   onClose: () => void
   onCreated: (reveal: TokenReveal) => void
 }): React.JSX.Element {
-  const [kind, setKind] = useState<WorkerClientKind>('codex')
+  const [kind, setKind] = useState<WorkerClientKind>(initialKind)
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -478,12 +468,12 @@ function CreateClientModal({
       closeOnBackdrop={false}
       footer={
         <>
-          <button type="button" className="ghost" onClick={onClose} disabled={busy}>
+          <Button variant="ghost" onClick={onClose} disabled={busy}>
             取消
-          </button>
-          <button type="button" className="primary" onClick={() => void create()} disabled={busy}>
+          </Button>
+          <Button variant="primary" onClick={() => void create()} disabled={busy}>
             生成
-          </button>
+          </Button>
         </>
       }
     >
@@ -508,17 +498,20 @@ function CreateClientModal({
 }
 
 function TokenRevealModal({
+  target,
+  onChange,
   reveal,
   address,
   onClose,
   onCopy,
 }: {
+  target: WorkerSnippetTarget
+  onChange: (target: WorkerSnippetTarget) => void
   reveal: TokenReveal
   address: string
   onClose: () => void
   onCopy: (text: string, label: string) => void
 }): React.JSX.Element {
-  const snippet = buildWorkerClientSnippet(reveal.client.kind, address, reveal.token)
   return (
     <Modal
       open
@@ -527,31 +520,31 @@ function TokenRevealModal({
       size="md"
       closeOnBackdrop={false}
       footer={
-        <button type="button" className="primary" onClick={onClose}>
+        <Button variant="primary" onClick={onClose}>
           我已保存
-        </button>
+        </Button>
       }
     >
       <div className="schedule-form">
         <div className="alert">
           Token 只显示这一次，关闭后无法再次查看；丢失请重新生成。
         </div>
-        <label>
+        <div className="worker-field">
           <span>Access Token</span>
           <div className="worker-token-row">
             <code className="worker-token">{reveal.token}</code>
-            <button type="button" className="ghost" onClick={() => onCopy(reveal.token, 'Token')}>
+            <Button variant="ghost" onClick={() => onCopy(reveal.token, 'Token')}>
               复制
-            </button>
+            </Button>
           </div>
-        </label>
-        <label>
-          <span>配置片段（{WORKER_CLIENT_KIND_LABELS[reveal.client.kind]}）</span>
-          <pre className="worker-snippet">{snippet}</pre>
-          <button type="button" className="ghost" onClick={() => onCopy(snippet, '配置片段')}>
-            复制配置
-          </button>
-        </label>
+        </div>
+        <WorkerSetupGuide
+          target={target}
+          onChange={onChange}
+          address={address}
+          token={reveal.token}
+          onCopy={onCopy}
+        />
       </div>
     </Modal>
   )

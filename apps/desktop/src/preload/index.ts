@@ -92,6 +92,7 @@ import type {
   Schedule,
   ScheduleInput,
   ScheduleRunNowResult,
+  WorkerAccessSnapshot,
   WorkerClient,
   WorkerConfigSnapshot,
   WorkerTask,
@@ -256,6 +257,13 @@ const api = {
       ipcRenderer.invoke(WORKER_IPC.CANCEL_TASK, taskId),
     retryTask: (taskId: string): Promise<WorkerTask> =>
       ipcRenderer.invoke(WORKER_IPC.RETRY_TASK, taskId),
+    onAccess: (listener: (snapshot: WorkerAccessSnapshot) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, snapshot: WorkerAccessSnapshot): void => listener(snapshot)
+      ipcRenderer.on(WORKER_PUSH.ACCESS, handler)
+      return () => {
+        ipcRenderer.off(WORKER_PUSH.ACCESS, handler)
+      }
+    },
     onChanged: (listener: () => void): (() => void) => {
       const handler = (): void => listener()
       ipcRenderer.on(WORKER_PUSH.CHANGED, handler)

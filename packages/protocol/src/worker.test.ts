@@ -72,12 +72,31 @@ describe('composeWorkerPrompt', () => {
 })
 
 describe('buildWorkerClientSnippet', () => {
-  it('renders client-specific config with the token and address', () => {
-    const codex = buildWorkerClientSnippet('codex', 'http://127.0.0.1:17890/mcp', 'secret')
-    expect(codex).toContain('[mcp_servers.nioma]')
-    expect(codex).toContain('bearer_token_env_var')
-    expect(codex).toContain('http://127.0.0.1:17890/mcp')
-    const cursor = JSON.parse(buildWorkerClientSnippet('cursor', 'http://127.0.0.1:17890/mcp', 'secret'))
-    expect(cursor.mcpServers.nioma.url).toBe('http://127.0.0.1:17890/mcp')
+  const address = 'http://127.0.0.1:18881/mcp'
+  it('separates Codex desktop headers and CLI environment names into pure TOML', () => {
+    const desktop = buildWorkerClientSnippet('codex', address, 'secret')
+    expect(desktop.split('\n')).toEqual([
+      '[mcp_servers.nioma]',
+      `url = "${address}"`,
+      'http_headers = { Authorization = "Bearer secret" }',
+    ])
+    expect(buildWorkerClientSnippet('codex', address)).toContain('Bearer <YOUR_TOKEN>')
+    const cli = buildWorkerClientSnippet('codex-cli', address, 'secret')
+    expect(cli.split('\n')).toEqual([
+      '[mcp_servers.nioma]',
+      `url = "${address}"`,
+      'bearer_token_env_var = "NIOMA_WORKER_TOKEN"',
+    ])
+  })
+
+  it('keeps JSON parseable and shell instructions separate', () => {
+    const cursor = JSON.parse(buildWorkerClientSnippet('cursor', address, 'secret'))
+    expect(cursor.mcpServers.nioma.url).toBe(address)
+    expect(cursor.mcpServers.nioma.headers.Authorization).toBe('Bearer ${NIOMA_WORKER_TOKEN}')
+    const generic = JSON.parse(buildWorkerClientSnippet('generic', address, 'secret'))
+    expect(generic.mcpServers.nioma.headers.Authorization).toBe('Bearer secret')
+    const claude = buildWorkerClientSnippet('claude-code', address, 'secret')
+    expect(claude).toContain('$NIOMA_WORKER_TOKEN')
+    expect(claude).not.toMatch(/export|secret/)
   })
 })

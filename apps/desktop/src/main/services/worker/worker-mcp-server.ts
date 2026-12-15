@@ -1,8 +1,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import {
+  WORKER_ACCESS_LOG_LIMIT,
   WORKER_TASK_STATUS_LABELS,
   isTerminalWorkerStatus,
   isWorkerTaskStatus,
+  type WorkerAccessEntry,
+  type WorkerAccessEvent,
   type WorkerTask,
 } from '@nioma/protocol'
 import type { WorkerService } from './worker-service'
@@ -11,6 +14,21 @@ import type { WorkerService } from './worker-service'
 const MAX_BODY_BYTES = 1024 * 1024
 
 const SERVER_NAME = 'nioma-worker'
+
+// 错误详情可能带有项目路径、参数或其他客户端输入，接入日志只接受固定错误码。
+function toolFailure(error: unknown) {
+  const code = error instanceof Error ? error.message.split(':', 1)[0] : undefined
+  switch (code) {
+    case 'WORKER_INVALID_INPUT':
+    case 'WORKER_TASK_NOT_FOUND':
+    case 'WORKER_PROJECT_NOT_ALLOWED':
+    case 'WORKER_DISABLED':
+    case 'WORKER_BUSY':
+      return code
+    default:
+      return 'tool_failed'
+  }
+}
 
 interface JsonRpcRequest {
   jsonrpc?: unknown
@@ -276,26 +294,47 @@ export class WorkerMcpServer {
   private server: Server | null = null
   private boundPort: number | undefined
   private lastError: string | undefined
+  private readonly accessLog: WorkerAccessEntry[] = []
+  private accessSeq = 0
+  private accessTimer?: ReturnType<typeof setTimeout>
 
   constructor(
     private readonly service: WorkerService,
     private readonly version: string,
+    private readonly onAccess?: (log: WorkerAccessEntry[]) => void,
   ) {}
 
   get running(): boolean {
     return this.server !== null
   }
 
-  status(): { running: boolean; address: string; error?: string } {
+  status(): { running: boolean; address: string; error?: string; accessLog: WorkerAccessEntry[] } {
     const port = this.boundPort ?? this.service.getConfig().port
     return {
       running: this.running,
+      accessLog: [...this.accessLog],
       address: `http://127.0.0.1:${port}/mcp`,
       ...(this.lastError ? { error: this.lastError } : {}),
     }
   }
 
+  private record(event: WorkerAccessEvent): void {
+    this.accessLog.unshift({ ...event, id: ++this.accessSeq, at: Date.now() })
+    if (this.accessLog.length > WORKER_ACCESS_LOG_LIMIT) this.accessLog.pop()
+    this.scheduleAccessUpdate()
+  }
+
+  /** 同一批握手、工具发现和轮询合并推送，避免逐请求刷新整个设置页。 */
+  private scheduleAccessUpdate(): void {
+    if (!this.onAccess || this.accessTimer) return
+    this.accessTimer = setTimeout(() => {
+      this.accessTimer = undefined
+      this.onAccess?.([...this.accessLog])
+    }, 100)
+  }
+
   async start(port: number): Promise<void> {
+    if (this.server?.listening && this.boundPort === port) return
     if (this.server) await this.stop()
     this.lastError = undefined
     const server = createServer((req, res) => {
@@ -333,6 +372,7 @@ export class WorkerMcpServer {
       this.lastError = error.message
     })
     this.server = server
+    this.accessLog.length = 0
     const address = server.address()
     this.boundPort = typeof address === 'object' && address ? address.port : port
   }
@@ -347,6 +387,8 @@ export class WorkerMcpServer {
       // 已有的 keep-alive 连接可能让 close 一直等待；断开空闲连接避免退出卡住。
       server.closeIdleConnections?.()
     })
+    clearTimeout(this.accessTimer)
+    this.accessTimer = undefined
   }
 
   private hostAllowed(req: IncomingMessage, port: number): boolean {
@@ -426,15 +468,19 @@ export class WorkerMcpServer {
     const token = match?.[1]?.trim() ?? ''
     const client = token ? this.service.verifyToken(token) : undefined
     if (!client) {
+      this.record({ kind: 'auth', error: token ? 'invalid_token' : 'missing_token' })
       res.setHeader('www-authenticate', 'Bearer')
       this.writeRpcError(res, 401, null, -32001, '接入凭据无效或已撤销')
       return
     }
+    // ping 和通知不占用日志行，但仍需刷新客户端的最近使用时间。
+    this.scheduleAccessUpdate()
 
     let raw: string
     try {
       raw = await this.readBody(req)
     } catch (error) {
+      this.record({ kind: 'request', clientId: client.id, error: 'read_failed' })
       this.writeRpcError(res, 413, null, -32700, error instanceof Error ? error.message : '请求读取失败')
       return
     }
@@ -447,6 +493,7 @@ export class WorkerMcpServer {
       }
       parsed = value as JsonRpcRequest
     } catch {
+      this.record({ kind: 'request', clientId: client.id, error: 'invalid_request' })
       this.writeRpcError(res, 400, null, -32700, '无法解析 JSON-RPC 请求')
       return
     }
@@ -464,6 +511,7 @@ export class WorkerMcpServer {
 
     if (method === 'initialize') {
       const requested = typeof params.protocolVersion === 'string' ? params.protocolVersion : undefined
+      this.record({ kind: method, clientId: client.id })
       this.writeJson(res, 200, {
         jsonrpc: '2.0',
         id,
@@ -485,7 +533,16 @@ export class WorkerMcpServer {
       return
     }
 
+    // Codex 完整刷新时即使只声明了 tools，也会查询两份资源清单。
+    // Nioma 不发布资源，返回空清单，避免覆盖最近一次工具发现的结果。
+    if (method === 'resources/list' || method === 'resources/templates/list') {
+      const result = method === 'resources/list' ? { resources: [] } : { resourceTemplates: [] }
+      this.writeJson(res, 200, { jsonrpc: '2.0', id, result })
+      return
+    }
+
     if (method === 'tools/list') {
+      this.record({ kind: method, clientId: client.id, count: TOOL_DEFINITIONS.length })
       this.writeJson(res, 200, {
         jsonrpc: '2.0',
         id,
@@ -495,12 +552,19 @@ export class WorkerMcpServer {
     }
 
     if (method === 'tools/call') {
-      const name = str(params.name)
+      const name = TOOL_DEFINITIONS.find((tool) => tool.name === params.name)?.name
+      if (!name) {
+        this.record({ kind: method, clientId: client.id, error: 'unknown_tool' })
+        this.writeJson(res, 200, { jsonrpc: '2.0', id, result: toolError('未知工具') })
+        return
+      }
       const args = asArgs(params.arguments)
       try {
         const result = runTool(this.service, name, args)
         this.writeJson(res, 200, { jsonrpc: '2.0', id, result })
+        this.record({ kind: method, clientId: client.id, tool: name })
       } catch (error) {
+        this.record({ kind: method, clientId: client.id, tool: name, error: toolFailure(error) })
         this.writeJson(res, 200, {
           jsonrpc: '2.0',
           id,
@@ -510,6 +574,7 @@ export class WorkerMcpServer {
       return
     }
 
+    this.record({ kind: 'request', clientId: client.id, error: 'unknown_method' })
     this.writeRpcError(res, 200, id, -32601, `未知方法：${method}`)
   }
 }

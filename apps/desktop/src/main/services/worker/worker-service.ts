@@ -8,6 +8,7 @@ import {
   type RuntimeEvent,
   type RuntimePayloadMap,
   type ToolStep,
+  type WorkerAccessEntry,
   type WorkerClient,
   type WorkerClientKind,
   type WorkerConfig,
@@ -57,7 +58,7 @@ export interface WorkerServiceDeps {
   runtime: WorkerRuntime
   interactions: WorkerInteractions
   /** 由 index.ts 提供的 HTTP 服务实时状态（监听中 / 地址 / 启动失败原因）。 */
-  serverStatus?: () => { running: boolean; address?: string; error?: string }
+  serverStatus?: () => { running: boolean; address?: string; error?: string; accessLog?: WorkerAccessEntry[] }
   now?: () => number
   onChanged?: () => void
 }
@@ -160,6 +161,7 @@ export class WorkerService {
       address: status?.address ?? `http://127.0.0.1:${config.port}/mcp`,
       ...(status?.error ? { error: status.error } : {}),
       clients: this.deps.configStore.listClients(),
+      accessLog: status?.accessLog ?? [],
       queue: { running, queued, maxConcurrent: config.maxConcurrentTasks },
     }
   }

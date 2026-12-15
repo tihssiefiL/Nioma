@@ -331,6 +331,7 @@ export {
   sanitizeWorkerConfig,
   validateWorkerConfig,
   validateWorkerTaskInput,
+  WORKER_ACCESS_LOG_LIMIT,
   WORKER_APPROVAL_POLICIES,
   WORKER_CLIENT_KINDS,
   WORKER_CLIENT_KIND_LABELS,
@@ -343,8 +344,12 @@ export {
   WORKER_TASK_STATUSES,
   WORKER_TASK_STATUS_LABELS,
   WORKER_TASK_TITLE_LIMIT,
+  WORKER_TOKEN_ENV,
 } from './worker'
 export type {
+  WorkerAccessEntry,
+  WorkerAccessEvent,
+  WorkerAccessSnapshot,
   WorkerApprovalPolicy,
   WorkerAwaitingApproval,
   WorkerClient,
@@ -352,6 +357,7 @@ export type {
   WorkerConfig,
   WorkerConfigSnapshot,
   WorkerMessage,
+  WorkerSnippetTarget,
   WorkerTask,
   WorkerTaskInput,
   WorkerTaskResult,

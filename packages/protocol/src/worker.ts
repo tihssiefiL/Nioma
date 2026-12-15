@@ -30,6 +30,8 @@ export const WORKER_IPC = {
 /** main → renderer：配置、客户端或任务发生变化。 */
 export const WORKER_PUSH = {
   CHANGED: 'worker:changed',
+  /** WorkerAccessSnapshot。发现和轮询工具不需要重新拉取整份任务历史。 */
+  ACCESS: 'worker:access',
 } as const
 
 export const DEFAULT_WORKER_PORT = 17890
@@ -41,6 +43,7 @@ export const DEFAULT_WORKER_TIMEOUT_SECONDS = 30 * 60
 export const MIN_WORKER_TIMEOUT_SECONDS = 60
 export const MAX_WORKER_TIMEOUT_SECONDS = 4 * 60 * 60
 export const WORKER_TASK_HISTORY_LIMIT = 100
+export const WORKER_ACCESS_LOG_LIMIT = 100
 export const WORKER_TASK_TITLE_LIMIT = 120
 export const WORKER_TASK_DESCRIPTION_LIMIT = 8000
 export const WORKER_TASK_CRITERIA_LIMIT = 20
@@ -131,7 +134,37 @@ export interface WorkerClient {
   revokedAt?: number
 }
 
-export interface WorkerConfigSnapshot {
+/** 接入日志仅保留本次监听期间的元数据。认证失败的请求不能归属到具体客户端。 */
+export type WorkerAccessEvent =
+  | { kind: 'auth'; error: 'missing_token' | 'invalid_token' }
+  | { kind: 'request'; clientId: string; error: 'invalid_request' | 'unknown_method' | 'read_failed' }
+  | { kind: 'initialize'; clientId: string }
+  | { kind: 'tools/list'; clientId: string; count: number }
+  | {
+      kind: 'tools/call'
+      clientId: string
+      /** 只允许服务端已注册的工具名。 */
+      tool?: string
+      error?:
+        | 'unknown_tool'
+        | 'tool_failed'
+        | 'WORKER_INVALID_INPUT'
+        | 'WORKER_TASK_NOT_FOUND'
+        | 'WORKER_PROJECT_NOT_ALLOWED'
+        | 'WORKER_DISABLED'
+        | 'WORKER_BUSY'
+    }
+
+export type WorkerAccessEntry = WorkerAccessEvent & { id: number; at: number }
+
+/** Token 明文只在创建或重置凭据时返回，不能进入状态快照或推送。 */
+export interface WorkerAccessSnapshot {
+  clients: WorkerClient[]
+  /** 最新在前，最多 WORKER_ACCESS_LOG_LIMIT 条。 */
+  accessLog: WorkerAccessEntry[]
+}
+
+export interface WorkerConfigSnapshot extends WorkerAccessSnapshot {
   config: WorkerConfig
   /** 是否正在监听（enabled 且 server 已起）。 */
   running: boolean
@@ -139,13 +172,11 @@ export interface WorkerConfigSnapshot {
   address: string
   /** 服务启动失败原因。 */
   error?: string
-  clients: WorkerClient[]
   queue: {
     running: number
     queued: number
     maxConcurrent: number
   }
-  /** 一次性 token 只在 create/regenerate 的返回值里出现，不进入快照。 */
 }
 
 export interface WorkerTaskInput {
@@ -353,50 +384,35 @@ export function composeWorkerPrompt(input: WorkerTaskInput, messages: WorkerMess
   return parts.join('\n\n')
 }
 
-/** 快速接入配置片段：按客户端类型生成可直接粘贴的文本。 */
-export function buildWorkerClientSnippet(kind: WorkerClientKind, address: string, token: string): string {
-  const envName = 'NIOMA_WORKER_TOKEN'
-  if (kind === 'codex') {
+/** 两种 Codex 接法共用一种客户端，切换教程无需重新签发 Token。 */
+export type WorkerSnippetTarget = WorkerClientKind | 'codex-cli'
+export const WORKER_TOKEN_ENV = 'NIOMA_WORKER_TOKEN'
+
+/** 每个片段只包含一种可粘贴的格式。设置页始终使用占位符，明文限于一次性弹窗。 */
+export function buildWorkerClientSnippet(
+  target: WorkerSnippetTarget,
+  address: string,
+  token = '<YOUR_TOKEN>',
+): string {
+  if (target === 'codex' || target === 'codex-cli') {
     return [
       '[mcp_servers.nioma]',
       `url = "${address}"`,
-      `bearer_token_env_var = "${envName}"`,
-      '',
-      `export ${envName}="${token}"`,
+      target === 'codex'
+        ? `http_headers = { Authorization = "Bearer ${token}" }`
+        : `bearer_token_env_var = "${WORKER_TOKEN_ENV}"`,
     ].join('\n')
   }
-  if (kind === 'claude-code') {
+  if (target === 'claude-code') {
     return [
-      'claude mcp add --transport http nioma ' + address + ' \\',
-      `  --header "Authorization: Bearer $${envName}"`,
-      '',
-      `export ${envName}="${token}"`,
+      `claude mcp add --transport http nioma ${address} \\`,
+      `  --header "Authorization: Bearer $${WORKER_TOKEN_ENV}"`,
     ].join('\n')
   }
-  if (kind === 'cursor') {
-    return JSON.stringify(
-      {
-        mcpServers: {
-          nioma: {
-            url: address,
-            headers: { Authorization: `Bearer \${${envName}}` },
-          },
-        },
-      },
-      null,
-      2,
-    )
-  }
-  return [
-    '{',
-    '  "mcpServers": {',
-    '    "nioma": {',
-    `      "url": "${address}",`,
-    `      "headers": { "Authorization": "Bearer \${${envName}}" }`,
-    '    }',
-    '  }',
-    '}',
-    '',
-    `export ${envName}="${token}"`,
-  ].join('\n')
+  const bearer = target === 'cursor' ? `\${${WORKER_TOKEN_ENV}}` : token
+  return JSON.stringify(
+    { mcpServers: { nioma: { url: address, headers: { Authorization: `Bearer ${bearer}` } } } },
+    null,
+    2,
+  )
 }

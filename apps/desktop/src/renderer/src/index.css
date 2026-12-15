@@ -10694,7 +10694,7 @@ body.is-resizing .workspace {
 
 .worker-kv-row {
   display: grid;
-  grid-template-columns: 96px 1fr;
+  grid-template-columns: 80px minmax(0, 1fr);
   gap: 12px;
   align-items: center;
   font-size: 13px;
@@ -10710,7 +10710,14 @@ body.is-resizing .workspace {
   gap: 8px;
   align-items: center;
   min-width: 0;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+
+.worker-kv-value .ui-button,
+.worker-guide .ui-button {
+  flex: none;
+  padding: 5px 9px;
+  font-size: 12px;
 }
 
 .worker-status {
@@ -10729,11 +10736,51 @@ body.is-resizing .workspace {
 }
 
 .worker-status.is-on {
-  color: var(--accent);
+  color: var(--state-completed);
 }
 
-.worker-status.is-on::before {
-  background: var(--accent);
+.worker-status.is-error,
+.worker-access-error {
+  color: var(--danger-text);
+}
+
+.worker-status.is-on::before,
+.worker-status.is-error::before {
+  background: currentColor;
+}
+
+.worker-access-error {
+  flex-basis: 100%;
+  font-size: 12px;
+}
+
+.worker-access-log {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.worker-access-log li {
+  display: grid;
+  gap: 5px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-soft);
+  overflow-wrap: anywhere;
+}
+
+.worker-access-line,
+.worker-guide-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.worker-access-line time {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .worker-subsection {
@@ -10746,15 +10793,31 @@ body.is-resizing .workspace {
   font-weight: 600;
 }
 
-.worker-snippet-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 8px;
+.worker-guide {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.worker-guide .ui-select {
+  min-width: min(185px, 100%);
+}
+
+.worker-guide p {
+  margin: 0;
+}
+
+.worker-guide p code {
+  margin-inline: 3px;
+  color: var(--text);
 }
 
 .worker-snippet {
-  margin: 0 0 8px;
+  margin: 0;
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -10762,8 +10825,8 @@ body.is-resizing .workspace {
   color: var(--text);
   font-size: 12px;
   line-height: 1.5;
-  overflow-x: auto;
-  white-space: pre;
+  white-space: pre-wrap;
+  user-select: text;
 }
 
 .worker-field {

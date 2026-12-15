@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Cascader, Checkbox, CheckboxGroup, Drawer, Input, KeyValueList, Menu, Modal, Popover, RadioGroup, Select, ShortcutInput, SortableList, StringList, Switch, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
+import { Button, Cascader, Checkbox, CheckboxGroup, Drawer, Input, KeyValueList, Menu, Modal, Popover, RadioGroup, Select, ShortcutInput, SortableList, StringList, Switch, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
 import type { CascaderOption, TreeNode } from '../ui'
 
 const FRUITS = [
@@ -119,11 +119,11 @@ export function UiKitPreview(): React.JSX.Element {
       <section className="ui-kit-section">
         <h2>按钮</h2>
         <div className="ui-kit-row">
-          <button type="button" className="ui-button">次要按钮</button>
-          <button type="button" className="ui-button ui-button-primary">主要按钮</button>
-          <button type="button" className="ui-button ui-button-danger">危险操作</button>
-          <button type="button" className="ui-button ui-button-ghost">幽灵按钮</button>
-          <button type="button" className="ui-button" disabled>禁用</button>
+          <Button>次要按钮</Button>
+          <Button variant="primary">主要按钮</Button>
+          <Button variant="danger">危险操作</Button>
+          <Button variant="ghost">幽灵按钮</Button>
+          <Button disabled>禁用</Button>
         </div>
       </section>
 
