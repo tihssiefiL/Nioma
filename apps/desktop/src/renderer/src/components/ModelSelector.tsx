@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ChannelPublic } from '@nioma/protocol'
-import { Tooltip } from '../ui'
+import { Portal, Tooltip } from '../ui'
+import { useAnchoredPosition, useOutsideClick } from '../ui/hooks'
 import {
   PROVIDER_LABELS,
   expandModelOptions,
@@ -97,6 +98,7 @@ export function ModelSelector({
   const [query, setQuery] = useState('')
   const [highlight, setHighlight] = useState(-1)
   const rootRef = useRef<HTMLDivElement>(null)
+  const popupRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const itemRefs = useRef<Map<number, HTMLButtonElement>>(new Map())
 
@@ -124,17 +126,21 @@ export function ModelSelector({
     return () => cancelAnimationFrame(frame)
   }, [open])
 
-  useEffect(() => {
-    if (!open) return
-
-    function onPointerDown(event: MouseEvent): void {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false)
-    }
-
-    // Capture keeps the popover from staying open behind a modal interaction.
-    document.addEventListener('mousedown', onPointerDown, true)
-    return () => document.removeEventListener('mousedown', onPointerDown, true)
-  }, [open])
+  // The composer/chat shell clips overflow, so the popover renders through a
+  // portal and is positioned by the shared anchored-position hook: it flips
+  // above the trigger and clamps horizontally instead of widening the page.
+  const position = useAnchoredPosition({
+    open,
+    triggerRef: rootRef,
+    popupRef,
+    placement: 'bottom-start',
+    gap: 8,
+    minWidth: 300,
+    maxWidth: 340,
+    maxHeight: 400,
+    viewportPadding: 12,
+  })
+  useOutsideClick([rootRef, popupRef], open, () => setOpen(false))
 
   useEffect(() => {
     if (highlight < 0) return
@@ -204,70 +210,78 @@ export function ModelSelector({
       </Tooltip>
 
       {open ? (
-        <div className="model-popover" role="dialog" aria-label="选择模型">
-          <div className="model-search">
-            <SearchIcon />
-            <input
-              ref={searchRef}
-              type="text"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              onKeyDown={onSearchKeyDown}
-              placeholder="搜索模型或渠道…"
-              aria-label="搜索模型"
-              spellCheck={false}
-            />
-          </div>
+        <Portal>
+          <div
+            className="model-popover"
+            role="dialog"
+            aria-label="选择模型"
+            ref={popupRef}
+            style={position}
+          >
+            <div className="model-search">
+              <SearchIcon />
+              <input
+                ref={searchRef}
+                type="text"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={onSearchKeyDown}
+                placeholder="搜索模型或渠道…"
+                aria-label="搜索模型"
+                spellCheck={false}
+              />
+            </div>
 
-          <div className="model-list" role="listbox" aria-label="可用模型">
-            {groups.length === 0 ? (
-              <p className="model-empty">没有匹配的模型</p>
-            ) : (
-              (() => {
-                let index = 0
-                return groups.map((group) => (
-                  <div key={group.provider} className="model-group" role="group" aria-label={group.label}>
-                    <p className="model-group-title">{group.label}</p>
-                    {group.options.map((option) => {
-                      const current = index++
-                      const isSelected = option.key === selected?.key
-                      const channel = option.channel
-                      return (
-                        <button
-                          key={option.key}
-                          ref={(node) => {
-                            if (node) itemRefs.current.set(current, node)
-                            else itemRefs.current.delete(current)
-                          }}
-                          type="button"
-                          role="option"
-                          aria-selected={isSelected}
-                          className={`model-option${isSelected ? ' selected' : ''}${
-                            current === highlight ? ' highlighted' : ''
-                          }`}
-                          onMouseEnter={() => setHighlight(current)}
-                          onClick={() => choose(option)}
-                          title={`${channel.baseUrl}\n${option.modelId}`}
-                        >
-                          <ProviderBadge channel={channel} />
-                          <span className="model-option-text">
-                            <span className="model-option-name">{option.modelId}</span>
-                            <span className="model-option-label">{channel.label}</span>
-                          </span>
-                          <span className="model-option-check" aria-hidden="true">
-                            {isSelected ? <CheckIcon /> : null}
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                ))
-              })()
-            )}
-          </div>
+            <div className="model-list" role="listbox" aria-label="可用模型">
+              {groups.length === 0 ? (
+                <p className="model-empty">没有匹配的模型</p>
+              ) : (
+                (() => {
+                  let index = 0
+                  return groups.map((group) => (
+                    <div key={group.provider} className="model-group" role="group" aria-label={group.label}>
+                      <p className="model-group-title">{group.label}</p>
+                      {group.options.map((option) => {
+                        const current = index++
+                        const isSelected = option.key === selected?.key
+                        const channel = option.channel
+                        return (
+                          <button
+                            key={option.key}
+                            ref={(node) => {
+                              if (node) itemRefs.current.set(current, node)
+                              else itemRefs.current.delete(current)
+                            }}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            className={`model-option${isSelected ? ' selected' : ''}${
+                              current === highlight ? ' highlighted' : ''
+                            }`}
+                            onMouseEnter={() => setHighlight(current)}
+                            onClick={() => choose(option)}
+                            title={`${channel.baseUrl}\n${option.modelId}`}
+                          >
+                            <ProviderBadge channel={channel} />
+                            <span className="model-option-text">
+                              <span className="model-option-name">{option.modelId}</span>
+                              <span className="model-option-label">{channel.label}</span>
+                            </span>
+                            <span className="model-option-check" aria-hidden="true">
+                              {isSelected ? <CheckIcon /> : null}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  ))
+                })()
+              )}
+            </div>
 
-          <p className="model-popover-hint">切换后从下一轮消息生效</p>
-        </div>
+            <p className="model-popover-hint">切换后从下一轮消息生效</p>
+          </div>
+        </Portal>
       ) : null}
     </div>
   )
