@@ -16,6 +16,7 @@ import type {
   ChannelPublic,
   ChannelTestResult,
   ChangeHistoryEntry,
+  CheckpointRestoreResult,
   ContextUsage,
   ExpertInput,
   ExpertProfile,
@@ -281,6 +282,11 @@ declare global {
         remove(id: string): Promise<SessionRemoveResult>
         history(sessionId: string): Promise<TurnRecord[]>
         changeHistory(sessionId: string): Promise<ChangeHistoryEntry[]>
+        restoreCheckpoint(
+          sessionId: string,
+          turnId: string,
+          options?: RevertOptions,
+        ): Promise<CheckpointRestoreResult>
         /** 从某一轮把对话复制成新会话；源会话保持不变。 */
         fork(input: SessionForkInput): Promise<SessionInfo>
         /** 回退到某一轮之前：后续轮次进隐藏分支，下一轮输入从此处开新分支。 */

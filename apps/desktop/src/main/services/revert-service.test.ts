@@ -383,3 +383,109 @@ describe('RevertService hidden branches', () => {
     expect(log.getTurnIncludingHidden('default', 't1')?.changes[0]?.reverted).toBe(true)
   })
 })
+
+describe('RevertService workspace checkpoints', () => {
+  it('restores a checkpoint by reverting that turn and later turns in reverse order', () => {
+    const project = temp('nioma-rev-p-')
+    const backups = temp('nioma-rev-b-')
+    const sessions = temp('nioma-rev-s-')
+    const filePath = join(project, 'a.txt')
+    const backup1 = join(backups, '1.bak')
+    const backup2 = join(backups, '2.bak')
+    writeFileSync(backup1, 'v0\n')
+    writeFileSync(backup2, 'v1\n')
+    writeFileSync(filePath, 'v2\n')
+
+    const log = new SessionLog(sessions)
+    log.appendTurnStart('default', 't1', 'round 1')
+    log.appendTurnEnd('default', {
+      id: 't1',
+      text: 'done',
+      status: 'done',
+      changes: [
+        {
+          path: filePath,
+          added: 1,
+          removed: 1,
+          isNew: false,
+          backupPath: backup1,
+          afterHash: hashContent('v1\n'),
+        },
+      ],
+    })
+    log.appendTurnStart('default', 't2', 'round 2')
+    log.appendTurnEnd('default', {
+      id: 't2',
+      text: 'done',
+      status: 'done',
+      changes: [
+        {
+          path: filePath,
+          added: 1,
+          removed: 1,
+          isNew: false,
+          backupPath: backup2,
+          afterHash: hashContent('v2\n'),
+        },
+      ],
+    })
+
+    const service = new RevertService(log)
+    const toSecond = service.restoreCheckpoint('default', 't2', writeGrants(project))
+    expect(toSecond.status).toBe('restored')
+    expect(toSecond.restoredTurnIds).toEqual(['t2'])
+    expect(readFileSync(filePath, 'utf8')).toBe('v1\n')
+
+    const toFirst = service.restoreCheckpoint('default', 't1', writeGrants(project))
+    expect(toFirst.status).toBe('restored')
+    expect(readFileSync(filePath, 'utf8')).toBe('v0\n')
+
+    // 全部改动已还原后再次恢复是 nothing，不重复写盘。
+    const again = service.restoreCheckpoint('default', 't1', writeGrants(project))
+    expect(again.status).toBe('nothing')
+  })
+
+  it('does not touch any file when a checkpoint conflicts with later user edits', () => {
+    const project = temp('nioma-rev-p-')
+    const backups = temp('nioma-rev-b-')
+    const sessions = temp('nioma-rev-s-')
+    const a = join(project, 'a.txt')
+    const b = join(project, 'b.txt')
+    const backupA = join(backups, 'a.bak')
+    const backupB = join(backups, 'b.bak')
+    const afterB = join(backups, 'b.after.bak')
+    writeFileSync(backupA, 'a0\n')
+    writeFileSync(backupB, 'b0\n')
+    writeFileSync(afterB, 'b1\n')
+    writeFileSync(a, 'a1\n')
+    writeFileSync(b, 'b1\nuser\n')
+
+    const log = new SessionLog(sessions)
+    log.appendTurnStart('default', 't1', 'round 1')
+    log.appendTurnEnd('default', {
+      id: 't1',
+      text: 'done',
+      status: 'done',
+      changes: [
+        { path: a, added: 1, removed: 1, isNew: false, backupPath: backupA, afterHash: hashContent('a1\n') },
+        { path: b, added: 1, removed: 1, isNew: false, backupPath: backupB, afterBackupPath: afterB, afterHash: hashContent('b1\n') },
+      ],
+    })
+
+    const service = new RevertService(log)
+    const blocked = service.restoreCheckpoint('default', 't1', writeGrants(project))
+    expect(blocked.status).toBe('conflict')
+    expect(blocked.files).toHaveLength(1)
+    expect(blocked.files[0]?.path).toBe(b)
+    // 预检失败时一个文件都不动。
+    expect(readFileSync(a, 'utf8')).toBe('a1\n')
+    expect(readFileSync(b, 'utf8')).toBe('b1\nuser\n')
+
+    const forced = service.restoreCheckpoint('default', 't1', writeGrants(project), {
+      strategy: 'merge',
+    })
+    expect(forced.status).toBe('restored')
+    expect(readFileSync(a, 'utf8')).toBe('a0\n')
+    expect(readFileSync(b, 'utf8')).toBe('b0\nuser\n')
+  })
+})

@@ -46,6 +46,7 @@ export function SchedulePanel(): React.JSX.Element {
   const [busyId, setBusyId] = useState<string | null>(null)
   const [editing, setEditing] = useState<Schedule | null>(null)
   const [creating, setCreating] = useState(false)
+  const [expandedHistory, setExpandedHistory] = useState<string | null>(null)
 
   async function refresh(): Promise<void> {
     try {
@@ -161,6 +162,19 @@ export function SchedulePanel(): React.JSX.Element {
                   </span>
                 </div>
                 <div className="schedule-actions">
+                  {schedule.history.length > 0 ? (
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={() =>
+                        setExpandedHistory((current) =>
+                          current === schedule.id ? null : schedule.id,
+                        )
+                      }
+                    >
+                      {expandedHistory === schedule.id ? '收起记录' : `执行记录 ${schedule.history.length}`}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="ghost"
@@ -184,6 +198,28 @@ export function SchedulePanel(): React.JSX.Element {
                     删除
                   </button>
                 </div>
+                {expandedHistory === schedule.id && schedule.history.length > 0 ? (
+                  <ul className="schedule-history">
+                    {schedule.history.map((run, index) => (
+                      <li key={`${run.startedAt}-${index}`} className="schedule-history-item">
+                        <span className={`schedule-run-status ${run.status}`}>
+                          {STATUS_LABEL[run.status]}
+                        </span>
+                        <span className="muted">{formatAt(run.startedAt)}</span>
+                        {run.note ? <span className="muted">{run.note}</span> : null}
+                        {run.sessionId ? (
+                          <button
+                            type="button"
+                            className="ghost schedule-open-session"
+                            onClick={() => openSession(run.sessionId!, schedule.projectId)}
+                          >
+                            查看会话
+                          </button>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
               </li>
             )
           })}

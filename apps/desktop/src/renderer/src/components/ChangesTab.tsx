@@ -11,7 +11,7 @@ import {
   revealPreviewTabInFileManager,
 } from '../lib/preview-actions'
 import { useGeneratedRoot } from '../lib/use-generated-root'
-import type { MenuItem } from '../ui'
+import { confirm, notify, type MenuItem } from '../ui'
 import { subscribeAgentEvents } from '../lib/agent-events'
 import { notifyAttachmentsChanged } from '../lib/attachments'
 import { formatIpcError } from '../lib/ipc-error'
@@ -60,6 +60,7 @@ export function ChangesTab(): React.JSX.Element {
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [conflict, setConflict] = useState<{
+    kind: 'file' | 'turn' | 'checkpoint'
     turnId: string
     path?: string
     plans: RevertFilePlan[]
@@ -138,7 +139,7 @@ export function ChangesTab(): React.JSX.Element {
         const preview = await window.nioma.session.revertPreview(activeSessionId, turnId, path)
         const plan = preview.files[0]
         if (plan && plan.status !== 'clean') {
-          setConflict({ turnId, path, plans: [plan] })
+          setConflict({ kind: 'file', turnId, path, plans: [plan] })
           return
         }
       }
@@ -149,7 +150,7 @@ export function ChangesTab(): React.JSX.Element {
         strategy ? { strategy } : {},
       )
       if (result.status !== 'reverted') {
-        if (result.conflict) setConflict({ turnId, path, plans: [result.conflict] })
+        if (result.conflict) setConflict({ kind: 'file', turnId, path, plans: [result.conflict] })
         return
       }
       setConflict(null)
@@ -179,6 +180,7 @@ export function ChangesTab(): React.JSX.Element {
       )
       if (result.status !== 'reverted' && result.status !== 'nothing') {
         setConflict({
+          kind: 'turn',
           turnId,
           plans: result.files.filter((plan) => plan.status !== 'clean'),
         })
@@ -188,6 +190,49 @@ export function ChangesTab(): React.JSX.Element {
       notifyAttachmentsChanged(activeSessionId)
       void revalidatePreviews()
       setRefreshAt(Date.now())
+    } catch (cause) {
+      setError(formatIpcError(cause))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function restoreCheckpoint(
+    turnId: string,
+    strategy?: 'overwrite' | 'merge',
+  ): Promise<void> {
+    if (!activeSessionId || busy) return
+    setBusy(`checkpoint:${turnId}`)
+    setError('')
+    try {
+      if (!strategy) {
+        const ok = await confirm({
+          title: '恢复到这一轮之前？',
+          content:
+            '这一轮及之后所有未撤销的文件改动会按逆序整体还原；文件在 Agent 修改后被编辑过时会先展示差异，由你决定是否覆盖。',
+          okText: '恢复检查点',
+        })
+        if (!ok) return
+      }
+      const result = await window.nioma.session.restoreCheckpoint(
+        activeSessionId,
+        turnId,
+        strategy ? { strategy } : {},
+      )
+      if (result.status !== 'restored' && result.status !== 'nothing') {
+        setConflict({ kind: 'checkpoint', turnId, plans: result.files })
+        return
+      }
+      setConflict(null)
+      notifyAttachmentsChanged(activeSessionId)
+      void revalidatePreviews()
+      setRefreshAt(Date.now())
+      if (result.status === 'restored') {
+        notify.success({
+          title: '已恢复工作区检查点',
+          description: `还原了 ${result.restoredTurnIds.length} 轮改动。`,
+        })
+      }
     } catch (cause) {
       setError(formatIpcError(cause))
     } finally {
@@ -244,14 +289,27 @@ export function ChangesTab(): React.JSX.Element {
                   </span>
                   <span className="muted">{turn.changes.length} 个文件</span>
                   {turn.changes.some((change) => !change.reverted) ? (
-                    <button
-                      type="button"
-                      className="change-revert change-revert-turn"
-                      disabled={busy !== null}
-                      onClick={() => void revertTurn(turn.id)}
-                    >
-                      撤销本轮
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="change-revert change-revert-turn"
+                        disabled={busy !== null}
+                        onClick={() => void revertTurn(turn.id)}
+                      >
+                        撤销本轮
+                      </button>
+                      {!entry.hidden ? (
+                        <button
+                          type="button"
+                          className="change-revert change-checkpoint"
+                          disabled={busy !== null}
+                          title="还原这一轮及之后所有未撤销的改动"
+                          onClick={() => void restoreCheckpoint(turn.id)}
+                        >
+                          恢复到此前
+                        </button>
+                      ) : null}
+                    </>
                   ) : null}
                 </header>
                 <ChangeItems
@@ -277,18 +335,26 @@ export function ChangesTab(): React.JSX.Element {
           conflict!.plans.every((plan) => plan.canMerge === true)
         }
         onClose={() => setConflict(null)}
-        onOverwrite={() =>
-          conflict &&
-          void (conflict.path
-            ? revert(conflict.turnId, conflict.path, 'overwrite')
-            : revertTurn(conflict.turnId, 'overwrite'))
-        }
-        onMerge={() =>
-          conflict &&
-          void (conflict.path
-            ? revert(conflict.turnId, conflict.path, 'merge')
-            : revertTurn(conflict.turnId, 'merge'))
-        }
+        onOverwrite={() => {
+          if (!conflict) return
+          if (conflict.kind === 'checkpoint') {
+            void restoreCheckpoint(conflict.turnId, 'overwrite')
+          } else if (conflict.kind === 'file' && conflict.path) {
+            void revert(conflict.turnId, conflict.path, 'overwrite')
+          } else {
+            void revertTurn(conflict.turnId, 'overwrite')
+          }
+        }}
+        onMerge={() => {
+          if (!conflict) return
+          if (conflict.kind === 'checkpoint') {
+            void restoreCheckpoint(conflict.turnId, 'merge')
+          } else if (conflict.kind === 'file' && conflict.path) {
+            void revert(conflict.turnId, conflict.path, 'merge')
+          } else {
+            void revertTurn(conflict.turnId, 'merge')
+          }
+        }}
       />
     </>
   )

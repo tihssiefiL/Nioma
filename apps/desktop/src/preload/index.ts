@@ -48,6 +48,7 @@ import type {
   ChannelPublic,
   ChannelTestResult,
   ChangeHistoryEntry,
+  CheckpointRestoreResult,
   ContextUsage,
   ExpertInput,
   ExpertProfile,
@@ -433,6 +434,12 @@ const api = {
       ipcRenderer.invoke(SESSION_IPC.HISTORY, sessionId),
     changeHistory: (sessionId: string): Promise<ChangeHistoryEntry[]> =>
       ipcRenderer.invoke(SESSION_IPC.CHANGE_HISTORY, sessionId),
+    restoreCheckpoint: (
+      sessionId: string,
+      turnId: string,
+      options?: RevertOptions,
+    ): Promise<CheckpointRestoreResult> =>
+      ipcRenderer.invoke(SESSION_IPC.RESTORE_CHECKPOINT, sessionId, turnId, options),
     /** 从某一轮把对话复制成新会话；源会话保持不变。 */
     fork: (input: SessionForkInput): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.FORK, input),

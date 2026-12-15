@@ -211,6 +211,8 @@ export const SESSION_IPC = {
   EXPORT: 'session:export',
   /** 改动历史（含已回退到隐藏分支的轮次），供改动列表找回并撤销。 */
   CHANGE_HISTORY: 'session:changeHistory',
+  /** 工作区检查点：恢复到某一轮执行之前（整体还原该轮及之后的所有改动）。 */
+  RESTORE_CHECKPOINT: 'session:restoreCheckpoint',
 } as const
 
 /** main → renderer pushes for session-adjacent state the Agent can also change. */
@@ -261,6 +263,15 @@ export interface RevertResult {
   conflict?: RevertFilePlan
   /** 撤销前保存当前内容的快照路径（供事后找回）。 */
   snapshotPath?: string
+}
+
+export interface CheckpointRestoreResult {
+  status: 'restored' | 'conflict' | 'unverified' | 'nothing'
+  fromTurnId: string
+  /** 实际被还原的轮次（按逆序执行的顺序）。 */
+  restoredTurnIds: string[]
+  /** 冲突或无法校验时的文件判定，供确认弹窗展示。 */
+  files: RevertFilePlan[]
 }
 
 /** 改动历史条目：隐藏分支上的轮次也保留，避免回退后无法撤销文件改动。 */

@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { createTwoFilesPatch } from 'diff'
 import type {
   ChangedFile,
+  CheckpointRestoreResult,
   RevertFilePlan,
   RevertOptions,
   RevertPreview,
@@ -112,6 +113,82 @@ export class RevertService {
       status: 'reverted',
       ...(snapshotPath ? { snapshotPath } : {}),
     }
+  }
+
+  /**
+   * 工作区检查点：恢复到 `turnId` 执行之前。
+   *
+   * 把当前分支上该轮及之后的未撤销改动按逆序整体还原；预检任意一个文件冲突
+   * 就整体不执行，由调用方决定覆盖或合并。没有改动时返回 nothing。
+   */
+  restoreCheckpoint(
+    sessionId: string,
+    turnId: string,
+    grants: WorkspaceGrant[],
+    options: RevertOptions = {},
+  ): CheckpointRestoreResult {
+    const turns = this.sessionLog.readTurns(sessionId)
+    const startIndex = turns.findIndex((turn) => turn.id === turnId)
+    if (startIndex < 0) throw new Error('找不到对应的会话轮次')
+
+    const targets = turns
+      .slice(startIndex)
+      .map((turn) => ({ turn, pending: turn.changes.filter((change) => !change.reverted) }))
+      .filter((entry) => entry.pending.length > 0)
+    if (targets.length === 0) {
+      return { status: 'nothing', fromTurnId: turnId, restoredTurnIds: [], files: [] }
+    }
+
+    const plans: RevertFilePlan[] = []
+    for (const entry of targets) {
+      for (const change of entry.pending) {
+        assertWriteGrant(change.path, grants)
+        const plan = this.plan(change)
+        if (plan.reason === 'backup-missing') throw new Error('备份缺失，无法撤销该改动')
+        plans.push(plan)
+      }
+    }
+    const blocking = plans.filter((plan) => plan.status !== 'clean')
+    const strategy = options.strategy ?? 'abort'
+    if (blocking.length > 0 && strategy === 'abort') {
+      const first = blocking[0]!
+      return {
+        status: first.status === 'unverified' ? 'unverified' : 'conflict',
+        fromTurnId: turnId,
+        restoredTurnIds: [],
+        files: blocking,
+      }
+    }
+    if (
+      strategy === 'merge' &&
+      blocking.some(
+        (plan) => !plan.canMerge || plan.mergeText === undefined || plan.mergeText === null,
+      )
+    ) {
+      return {
+        status: blocking.some((plan) => plan.status === 'unverified') ? 'unverified' : 'conflict',
+        fromTurnId: turnId,
+        restoredTurnIds: [],
+        files: blocking,
+      }
+    }
+
+    const restoredTurnIds: string[] = []
+    for (const entry of targets) {
+      for (const change of entry.pending) {
+        const result = this.revert(sessionId, entry.turn.id, change.path, grants, options)
+        if (result.status !== 'reverted') {
+          return {
+            status: result.status,
+            fromTurnId: turnId,
+            restoredTurnIds,
+            files: result.conflict ? [result.conflict] : [],
+          }
+        }
+      }
+      restoredTurnIds.push(entry.turn.id)
+    }
+    return { status: 'restored', fromTurnId: turnId, restoredTurnIds, files: [] }
   }
 
   /** 按轮次整体撤销：先校验全部文件，任何一个冲突都整体不执行。 */

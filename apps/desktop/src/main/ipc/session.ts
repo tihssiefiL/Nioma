@@ -11,6 +11,7 @@ import {
 } from '@nioma/protocol'
 import type {
   ChangeHistoryEntry,
+  CheckpointRestoreResult,
   RevertOptions,
   RevertPreview,
   RevertResult,
@@ -354,6 +355,30 @@ export function registerSessionIpc(
 
       const next = sessionLog.readSession(request.sessionId)
       return { turns: next.turns, dropped: view.turns.length - next.turns.length }
+    },
+  )
+
+  ipcMain.handle(
+    SESSION_IPC.RESTORE_CHECKPOINT,
+    (
+      _event,
+      sessionId: unknown,
+      turnId: unknown,
+      options: unknown,
+    ): CheckpointRestoreResult => {
+      if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+      if (typeof turnId !== 'string' || !turnId) throw new Error('轮次 ID 无效')
+      const strategy = parseRevertStrategy(options)
+      const result = revertService.restoreCheckpoint(
+        sessionId,
+        turnId,
+        revertGrants(sessionId),
+        strategy ? { strategy } : {},
+      )
+      if (result.status === 'restored') {
+        for (const restoredTurnId of result.restoredTurnIds) rollbackSteps(sessionId, restoredTurnId)
+      }
+      return result
     },
   )
 
