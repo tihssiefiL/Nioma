@@ -113,3 +113,42 @@ export function toUsage(stats: SessionStatsLike, context: SessionStatsLike['cont
       : {}),
   }
 }
+
+
+/** 本轮最终结果：把 Pi 的 stopReason 与取消意图统一成 Nioma 的终态。 */
+export interface RunOutcome {
+  status: 'done' | 'failed' | 'stopped'
+  errorMessage?: string
+}
+
+/**
+ * 判定一轮的真实结束原因。
+ *
+ * Pi 在 HTTP 400 这类错误上不会抛错，而是写下 stopReason=error 的最后一条
+ * assistant 消息；只看 prompt 是否返回会把失败当成完成。
+ */
+export function classifyRunOutcome(
+  messages: readonly unknown[],
+  fromIndex: number,
+  cancelled: boolean,
+): RunOutcome {
+  if (cancelled) return { status: 'stopped' }
+  for (let i = messages.length - 1; i >= fromIndex; i -= 1) {
+    const message = messages[i] as
+      | { role?: string; stopReason?: string; errorMessage?: string }
+      | undefined
+    if (!message || message.role !== 'assistant') continue
+    if (message.stopReason === 'error') {
+      return {
+        status: 'failed',
+        errorMessage:
+          typeof message.errorMessage === 'string' && message.errorMessage.trim()
+            ? message.errorMessage
+            : '模型返回错误',
+      }
+    }
+    if (message.stopReason === 'aborted') return { status: 'stopped' }
+    break
+  }
+  return { status: 'done' }
+}

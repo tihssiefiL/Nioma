@@ -123,6 +123,10 @@ export function SchedulePanel(): React.JSX.Element {
                 <div className="schedule-main">
                   <span className="schedule-title">{schedule.title}</span>
                   <span className="muted schedule-meta">
+                    {(() => {
+                      const project = projects.find((item) => item.id === schedule.projectId)
+                      return project ? `项目：${project.name} · ` : '项目已缺失 · '
+                    })()}
                     {schedule.kind === 'daily'
                       ? `每天 ${schedule.timeOfDay}`
                       : `每 ${schedule.intervalMinutes} 分钟`}
@@ -289,7 +293,11 @@ function ScheduleForm({
           </label>
         )}
         {error ? <div className="alert error">{error}</div> : null}
-        {initial ? null : (
+        {initial && projectId !== initial.projectId ? (
+          <p className="muted">
+            换项目后，下一次触发会在新项目里新建会话；原会话与历史记录仍保留在旧项目。
+          </p>
+        ) : initial ? null : (
           <p className="muted">
             保存后立即生效。第一次触发会自动建立一条「⏱ 标题」的会话，之后复用同一段对话。
           </p>

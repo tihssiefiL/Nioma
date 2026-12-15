@@ -73,6 +73,19 @@ interface TurnRevertEvent {
 }
 
 /**
+ * 异常退出后，根据写入日志补回的一条改动。
+ *
+ * 写入工具已经成功改了磁盘，但进程在 turn/end 之前退出；启动对账时把这类
+ * 改动补进对应轮次，撤销与改动列表才不会漏掉它。
+ */
+interface TurnRecoveredChangeEvent {
+  type: 'turn/recovered-change'
+  turnId: string
+  change: ChangedFile
+  at: number
+}
+
+/**
  * 分支点：当前分支只保留到 `fromTurnId` 为止（含），后面的轮次退到隐藏分支。
  *
  * 只追加、不删除：日志仍是完整历史，回退只是重新划定“哪一段是当前分支”，
@@ -91,6 +104,7 @@ type SessionEvent =
   | TurnStartEvent
   | TurnEndEvent
   | TurnRevertEvent
+  | TurnRecoveredChangeEvent
   | TurnBranchEvent
   | InteractionSettledEvent
 
@@ -353,6 +367,16 @@ export class SessionLog {
     })
   }
 
+  /** 启动对账补回的改动（见 turn/recovered-change）。 */
+  appendRecoveredChange(sessionId: string, turnId: string, change: ChangedFile): void {
+    this.append(sessionId, {
+      type: 'turn/recovered-change',
+      turnId,
+      change,
+      at: Date.now(),
+    })
+  }
+
   /**
    * Record how one approval / question ended.
    *
@@ -447,6 +471,8 @@ export class SessionLog {
     >()
     const ends = new Map<string, Omit<TurnEndEvent, 'type' | 'turnId'>>()
     const reverted = new Map<string, Set<string>>()
+    /** turnId → 异常退出后由写入日志补回的改动。 */
+    const recovered = new Map<string, ChangedFile[]>()
     /** turnId → 这轮里结算过的交互（审批 / 提问）。 */
     const interactions = new Map<string, TurnInteraction[]>()
     /** 当前分支上的轮次（按发生顺序）。 */
@@ -495,6 +521,10 @@ export class SessionLog {
         const set = reverted.get(event.turnId) ?? new Set<string>()
         set.add(event.path)
         reverted.set(event.turnId, set)
+      } else if (event.type === 'turn/recovered-change') {
+        const list = recovered.get(event.turnId) ?? []
+        list.push(event.change)
+        recovered.set(event.turnId, list)
       } else if (event.type === 'interaction/settled') {
         const list = interactions.get(event.turnId) ?? []
         list.push({
@@ -550,7 +580,7 @@ export class SessionLog {
           ...(start.advisor ? { advisor: start.advisor } : {}),
           text: '',
           status: 'interrupted',
-          changes: [],
+          changes: recovered.get(turnId) ?? [],
           steps: [],
           startedAt: start.at,
           // When it died is unknowable; reusing the start keeps the span at zero
@@ -561,7 +591,12 @@ export class SessionLog {
         continue
       }
       const revertedPaths = reverted.get(turnId) ?? new Set<string>()
-      const changes = (Array.isArray(end.changes) ? end.changes : []).map((change) => ({
+      const endChanges = Array.isArray(end.changes) ? end.changes : []
+      const knownPaths = new Set(endChanges.map((change) => change.path))
+      const changes = [
+        ...endChanges,
+        ...(recovered.get(turnId) ?? []).filter((change) => !knownPaths.has(change.path)),
+      ].map((change) => ({
         ...change,
         reverted: revertedPaths.has(change.path) ? true : change.reverted,
       }))

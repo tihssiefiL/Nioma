@@ -206,6 +206,7 @@ export function TurnChanges({
   reverting,
   disabled,
   onRevert,
+  onRevertTurn,
   rootPath,
   onOpenFile,
   onFileMenu,
@@ -215,14 +216,28 @@ export function TurnChanges({
   reverting: string | null
   disabled: boolean
   onRevert: (turnId: string, path: string) => void
+  onRevertTurn?: (turnId: string) => void
   rootPath?: string
   onOpenFile?: (file: ChangedFile) => boolean
   onFileMenu?: (file: ChangedFile) => MenuItem[]
 }): React.JSX.Element | null {
   if (!turnId || !changes?.length) return null
+  const remaining = changes.filter((change) => !change.reverted)
   return (
     <div className="changes message-changes" data-turn-id={turnId}>
-      <div className="changes-header">本轮改动 · {changes.length} 个文件</div>
+      <div className="changes-header">
+        本轮改动 · {changes.length} 个文件
+        {onRevertTurn && remaining.length > 0 ? (
+          <button
+            type="button"
+            className="change-revert change-revert-turn"
+            disabled={reverting !== null || disabled}
+            onClick={() => onRevertTurn(turnId)}
+          >
+            撤销本轮
+          </button>
+        ) : null}
+      </div>
       <ChangeItems
         turnId={turnId}
         changes={changes}

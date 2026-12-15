@@ -68,7 +68,10 @@ function asPatch(value: unknown): Partial<ScheduleInput> & { enabled?: boolean }
   const raw = (value ?? {}) as Record<string, unknown>
   const patch: Partial<ScheduleInput> & { enabled?: boolean } = {}
   if (typeof raw.title === 'string') patch.title = raw.title
+  if (typeof raw.projectId === 'string' && raw.projectId.trim()) patch.projectId = raw.projectId
   if (typeof raw.prompt === 'string') patch.prompt = raw.prompt
+  if (typeof raw.channelId === 'string') patch.channelId = raw.channelId || undefined
+  if (typeof raw.modelId === 'string') patch.modelId = raw.modelId || undefined
   if (raw.kind === 'daily' || raw.kind === 'interval') patch.kind = raw.kind
   if (typeof raw.intervalMinutes === 'number') patch.intervalMinutes = raw.intervalMinutes
   if (typeof raw.timeOfDay === 'string') patch.timeOfDay = raw.timeOfDay

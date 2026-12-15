@@ -123,3 +123,38 @@ describe('ScheduleStore startup hygiene', () => {
     })
   })
 })
+
+describe('ScheduleStore project migration', () => {
+  it('clears the bound session when the project changes and keeps history', () => {
+    let dir: string | null = null
+    try {
+      dir = mkdtempSync(join(tmpdir(), 'nioma-sched-mig-'))
+      const store = new ScheduleStore(join(dir, 'schedules.json'))
+      const created = store.create(
+        {
+          title: 't',
+          projectId: 'p1',
+          prompt: 'do',
+          kind: 'interval',
+          intervalMinutes: 30,
+        },
+        1_000,
+      )
+      store.advance(created.id, 5_000, 's1', 1_000)
+      store.pushRun(created.id, { startedAt: 1_000, status: 'done', sessionId: 's1' })
+
+      const updated = store.update(created.id, { projectId: 'p2', prompt: 'new task' }, 2_000)
+      expect(updated.projectId).toBe('p2')
+      expect(updated.prompt).toBe('new task')
+      expect(updated.sessionId).toBeUndefined()
+      expect(updated.history).toHaveLength(1)
+
+      // 同一项目内更新内容不会解绑会话。
+      store.advance(created.id, 9_000, 's2', 3_000)
+      const same = store.update(created.id, { projectId: 'p2', prompt: 'again' }, 4_000)
+      expect(same.sessionId).toBe('s2')
+    } finally {
+      if (dir) rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

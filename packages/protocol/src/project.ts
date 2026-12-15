@@ -193,6 +193,37 @@ export interface ProjectCreateInput {
   token?: string
 }
 
+/** 项目/会话索引（projects.json）的健康状态。 */
+export type StoreHealth = 'ok' | 'recovered' | 'corrupt'
+
+export interface StoreRecoveryStatus {
+  health: StoreHealth
+  /** 损坏时保留的原件路径（projects.json.corrupt-*）。 */
+  corruptPath?: string
+  /** 上一次正常写入的副本路径（projects.json.bak）。 */
+  backupPath?: string
+  /** 副本的写入时间（毫秒）。 */
+  backupAt?: number
+  message?: string
+}
+
+/** 从会话日志重建索引的候选结果，应用前由用户确认。 */
+export interface StoreRebuildCandidate {
+  projects: ProjectInfo[]
+  sessions: SessionInfo[]
+  /** 无法确定归属的会话 id，界面需提示用户确认。 */
+  unresolvedSessionIds: string[]
+}
+
+export const STORE_RECOVERY_IPC = {
+  STATUS: 'storeRecovery:status',
+  RESTORE_BACKUP: 'storeRecovery:restoreBackup',
+  PREVIEW_REBUILD: 'storeRecovery:previewRebuild',
+  APPLY_REBUILD: 'storeRecovery:applyRebuild',
+  /** 恢复后广播：项目与会话列表需要刷新。 */
+  CHANGED: 'storeRecovery:changed',
+} as const
+
 export const PROJECT_IPC = {
   LIST: 'projects:list',
   /** 选择已有文件夹作为项目根（原生目录选择框）。 */

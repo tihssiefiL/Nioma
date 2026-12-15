@@ -1,37 +1,93 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import type { ChangedFile, RevertResult } from '@nioma/protocol'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createTwoFilesPatch } from 'diff'
+import type {
+  ChangedFile,
+  RevertFilePlan,
+  RevertOptions,
+  RevertPreview,
+  RevertResult,
+  RevertTurnResult,
+} from '@nioma/protocol'
 import type { SessionLog } from './session-log'
 import { assertWriteGrant, type WorkspaceGrant } from './workspace'
+import { hashContent } from './granted-write-tools'
+import { mergeThreeWay } from './merge3'
 
 /**
- * Restores a single file change made by an agent turn.
+ * Restores file changes made by an agent turn without silently clobbering
+ * edits the user made afterwards.
  *
- * - Existing file: overwrite with the persisted pre-turn backup.
- * - New file (created by the agent): delete it.
+ * - Clean: the file on disk still matches the version the agent wrote.
+ * - Conflict: something changed since; the caller gets a diff (and a 3-way
+ *   merge result when the agent's post-write snapshot exists) and must choose
+ *   abort / overwrite / merge explicitly.
+ * - Unverified: legacy records without content hashes are previewed first.
  *
- * The target must still fall inside a current write grant, and the change
- * must not have been reverted already. The revert itself is logged so the
- * state survives a restart.
+ * The content before a revert is snapshotted under the session directory so a
+ * revert itself can be undone or inspected after a restart.
  */
 export class RevertService {
   constructor(private readonly sessionLog: SessionLog) {}
+
+  preview(
+    sessionId: string,
+    turnId: string,
+    path: string,
+    grants: WorkspaceGrant[],
+  ): RevertPreview {
+    const { turn, change } = this.locate(sessionId, turnId, path)
+    this.assertUsable(change)
+    assertWriteGrant(path, grants)
+    return { turnId: turn.id, files: [this.plan(change)] }
+  }
+
+  previewTurn(sessionId: string, turnId: string, grants: WorkspaceGrant[]): RevertPreview {
+    const turn = this.turnOf(sessionId, turnId)
+    const files: RevertFilePlan[] = []
+    for (const change of turn.changes) {
+      if (change.reverted) continue
+      assertWriteGrant(change.path, grants)
+      files.push(this.plan(change))
+    }
+    return { turnId: turn.id, files }
+  }
 
   revert(
     sessionId: string,
     turnId: string,
     path: string,
     grants: WorkspaceGrant[],
+    options: RevertOptions = {},
   ): RevertResult {
-    const turn = this.sessionLog.getTurn(sessionId, turnId)
-    if (!turn) throw new Error('找不到对应的会话轮次')
-
-    const change = turn.changes.find((item) => item.path === path)
-    if (!change) throw new Error('该轮次没有这个文件的改动')
-    if (change.reverted) throw new Error('该改动已撤销')
-
-    // Re-check authorization against the current project grants.
+    const { turn, change } = this.locate(sessionId, turnId, path)
+    this.assertUsable(change)
     assertWriteGrant(path, grants)
 
+    const plan = this.plan(change)
+    if (plan.reason === 'backup-missing') throw new Error('备份缺失，无法撤销该改动')
+    const strategy = options.strategy ?? 'abort'
+
+    if (plan.status !== 'clean' && strategy === 'abort') {
+      return {
+        turnId: turn.id,
+        changes: turn.changes,
+        status: plan.status,
+        conflict: plan,
+      }
+    }
+    if (plan.status !== 'clean' && strategy === 'merge') {
+      if (!plan.canMerge || plan.mergeText === undefined || plan.mergeText === null) {
+        return {
+          turnId: turn.id,
+          changes: turn.changes,
+          status: plan.status,
+          conflict: plan,
+        }
+      }
+    }
+
+    const snapshotPath = this.snapshot(sessionId, turn.id, path)
     if (change.isNew) {
       if (existsSync(path)) rmSync(path, { force: true })
     } else {
@@ -39,14 +95,165 @@ export class RevertService {
       if (!backupPath || !existsSync(backupPath)) {
         throw new Error('备份缺失，无法撤销该改动')
       }
-      writeFileSync(path, readFileSync(backupPath, 'utf8'), 'utf8')
+      const content =
+        strategy === 'merge' && plan.mergeText !== undefined && plan.mergeText !== null
+          ? plan.mergeText
+          : readFileSync(backupPath, 'utf8')
+      writeFileSync(path, content, 'utf8')
     }
 
-    this.sessionLog.appendRevert(sessionId, turnId, path)
-
+    this.sessionLog.appendRevert(sessionId, turn.id, path)
     const changes: ChangedFile[] = turn.changes.map((item) =>
       item.path === path ? { ...item, reverted: true } : item,
     )
-    return { turnId, changes }
+    return {
+      turnId: turn.id,
+      changes,
+      status: 'reverted',
+      ...(snapshotPath ? { snapshotPath } : {}),
+    }
+  }
+
+  /** 按轮次整体撤销：先校验全部文件，任何一个冲突都整体不执行。 */
+  revertTurn(
+    sessionId: string,
+    turnId: string,
+    grants: WorkspaceGrant[],
+    options: RevertOptions = {},
+  ): RevertTurnResult {
+    const turn = this.turnOf(sessionId, turnId)
+    const pending = turn.changes.filter((change) => !change.reverted)
+    if (pending.length === 0) {
+      return { turnId: turn.id, changes: turn.changes, status: 'nothing', files: [] }
+    }
+
+    const plans = pending.map((change) => {
+      assertWriteGrant(change.path, grants)
+      return this.plan(change)
+    })
+    const blocking = plans.filter((plan) => plan.status !== 'clean')
+    const strategy = options.strategy ?? 'abort'
+
+    if (blocking.length > 0 && strategy === 'abort') {
+      const first = blocking[0]!
+      return {
+        turnId: turn.id,
+        changes: turn.changes,
+        status: first.status === 'unverified' ? 'unverified' : 'conflict',
+        files: plans,
+      }
+    }
+    if (
+      strategy === 'merge' &&
+      blocking.some((plan) => !plan.canMerge || plan.mergeText === undefined || plan.mergeText === null)
+    ) {
+      return {
+        turnId: turn.id,
+        changes: turn.changes,
+        status: blocking.some((plan) => plan.status === 'unverified') ? 'unverified' : 'conflict',
+        files: plans,
+      }
+    }
+
+    let changes = turn.changes
+    for (const change of pending) {
+      const result = this.revert(sessionId, turnId, change.path, grants, options)
+      if (result.status !== 'reverted') {
+        return { turnId: turn.id, changes: result.changes, status: result.status, files: plans }
+      }
+      changes = result.changes
+    }
+    return { turnId: turn.id, changes, status: 'reverted', files: plans }
+  }
+
+  private locate(sessionId: string, turnId: string, path: string): { turn: ReturnType<SessionLog['getTurn']> & object; change: ChangedFile } {
+    const turn = this.turnOf(sessionId, turnId)
+    const change = turn.changes.find((item) => item.path === path)
+    if (!change) throw new Error('该轮次没有这个文件的改动')
+    return { turn, change }
+  }
+
+  private turnOf(sessionId: string, turnId: string) {
+    const turn = this.sessionLog.getTurn(sessionId, turnId)
+    if (!turn) throw new Error('找不到对应的会话轮次')
+    return turn
+  }
+
+  private assertUsable(change: ChangedFile): void {
+    if (change.reverted) throw new Error('该改动已撤销')
+  }
+
+  private plan(change: ChangedFile): RevertFilePlan {
+    const path = change.path
+    const currentExists = existsSync(path)
+    const currentText = currentExists ? readFileSync(path, 'utf8') : null
+    const targetText =
+      change.isNew || !change.backupPath || !existsSync(change.backupPath)
+        ? null
+        : readFileSync(change.backupPath, 'utf8')
+
+    const base: RevertFilePlan = {
+      path,
+      action: change.isNew ? 'delete' : 'restore',
+      status: 'clean',
+      currentText,
+      targetText,
+    }
+
+    if (!change.isNew && targetText === null) {
+      return { ...base, status: 'conflict', reason: 'backup-missing' }
+    }
+
+    if (!change.afterHash) {
+      return { ...base, status: 'unverified', reason: 'unverified' }
+    }
+
+    if (currentText === null) {
+      return {
+        ...base,
+        status: 'conflict',
+        reason: 'missing',
+        diff: createTwoFilesPatch(path, path, '', targetText ?? '', '', '', { context: 3 }),
+      }
+    }
+
+    if (hashContent(currentText) === change.afterHash) {
+      return base
+    }
+
+    const plan: RevertFilePlan = {
+      ...base,
+      status: 'conflict',
+      reason: 'modified',
+      diff: createTwoFilesPatch(path, path, currentText, targetText ?? '', '', '', {
+        context: 3,
+      }),
+    }
+
+    if (!change.isNew && change.afterBackupPath && existsSync(change.afterBackupPath)) {
+      const agentText = readFileSync(change.afterBackupPath, 'utf8')
+      const merged = mergeThreeWay(agentText, currentText, targetText ?? '')
+      if (merged) {
+        plan.mergeText = merged.text
+        plan.canMerge = true
+      }
+    }
+    return plan
+  }
+
+  /** 撤销前保存当前内容；文件不存在时不留快照。 */
+  private snapshot(sessionId: string, turnId: string, path: string): string | undefined {
+    if (!existsSync(path)) return undefined
+    try {
+      const content = readFileSync(path)
+      const dir = join(this.sessionLog.dirFor(sessionId), 'revert-snapshots')
+      mkdirSync(dir, { recursive: true })
+      const file = join(dir, `${turnId}-${hashContent(path).slice(0, 10)}-${Date.now()}.bak`)
+      writeFileSync(file, content)
+      return file
+    } catch {
+      // 快照失败不应阻断撤销本身，但返回结果里就不声称有快照。
+      return undefined
+    }
   }
 }

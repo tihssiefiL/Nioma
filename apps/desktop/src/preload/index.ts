@@ -21,6 +21,7 @@ import {
   UPDATE_IPC,
   SCHEDULE_IPC,
   SCHEDULE_PUSH,
+  STORE_RECOVERY_IPC,
   SESSION_IPC,
   SESSION_PUSH,
   PAGE_IPC,
@@ -82,10 +83,15 @@ import type {
   ProjectCreateInput,
   ProjectInfo,
   ProjectParentPick,
+  StoreRebuildCandidate,
+  StoreRecoveryStatus,
   Schedule,
   ScheduleInput,
   ReferenceTreeEntry,
+  RevertOptions,
+  RevertPreview,
   RevertResult,
+  RevertTurnResult,
   SessionTaskItem,
   SessionTaskProgress,
   SessionTaskStatus,
@@ -446,8 +452,21 @@ const api = {
     /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */
     setStarred: (sessionId: string, starred: boolean): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.SET_STARRED, sessionId, starred),
-    revert: (sessionId: string, turnId: string, path: string): Promise<RevertResult> =>
-      ipcRenderer.invoke(SESSION_IPC.REVERT, sessionId, turnId, path),
+    revert: (
+      sessionId: string,
+      turnId: string,
+      path: string,
+      options?: RevertOptions,
+    ): Promise<RevertResult> =>
+      ipcRenderer.invoke(SESSION_IPC.REVERT, sessionId, turnId, path, options),
+    revertPreview: (sessionId: string, turnId: string, path: string): Promise<RevertPreview> =>
+      ipcRenderer.invoke(SESSION_IPC.REVERT_PREVIEW, sessionId, turnId, path),
+    revertTurn: (
+      sessionId: string,
+      turnId: string,
+      options?: RevertOptions,
+    ): Promise<RevertTurnResult> =>
+      ipcRenderer.invoke(SESSION_IPC.REVERT_TURN, sessionId, turnId, options),
     todos: {
       list: (sessionId: string): Promise<TodoItem[]> =>
         ipcRenderer.invoke(SESSION_IPC.TODO_LIST, sessionId),
@@ -515,6 +534,22 @@ const api = {
       ipcRenderer.invoke(PROJECT_IPC.SET_SKILL_REFS, id, names),
     setArchived: (id: string, archived: boolean): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.SET_ARCHIVED, id, archived),
+  },
+  storeRecovery: {
+    status: (): Promise<StoreRecoveryStatus> => ipcRenderer.invoke(STORE_RECOVERY_IPC.STATUS),
+    restoreBackup: (): Promise<StoreRecoveryStatus> =>
+      ipcRenderer.invoke(STORE_RECOVERY_IPC.RESTORE_BACKUP),
+    previewRebuild: (): Promise<StoreRebuildCandidate> =>
+      ipcRenderer.invoke(STORE_RECOVERY_IPC.PREVIEW_REBUILD),
+    applyRebuild: (): Promise<StoreRecoveryStatus> =>
+      ipcRenderer.invoke(STORE_RECOVERY_IPC.APPLY_REBUILD),
+    onChanged: (listener: () => void): (() => void) => {
+      const handler = (): void => listener()
+      ipcRenderer.on(STORE_RECOVERY_IPC.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(STORE_RECOVERY_IPC.CHANGED, handler)
+      }
+    },
   },
   channels: {
     list: (): Promise<ChannelPublic[]> => ipcRenderer.invoke(CHANNEL_IPC.LIST),

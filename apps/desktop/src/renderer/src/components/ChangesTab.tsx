@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { atom, useAtomValue, useSetAtom } from 'jotai'
-import type { ChangedFile, TurnRecord } from '@nioma/protocol'
+import type { ChangedFile, RevertFilePlan, TurnRecord } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { sessionChatsAtom } from '../atoms/chat-atoms'
 import { openPreviewTabAtom } from '../atoms/preview-atoms'
@@ -16,6 +16,7 @@ import { subscribeAgentEvents } from '../lib/agent-events'
 import { notifyAttachmentsChanged } from '../lib/attachments'
 import { formatIpcError } from '../lib/ipc-error'
 import { ChangeItems } from './ChangeItems'
+import { RevertConflictDialog } from './RevertConflictDialog'
 import { useRevalidatePreviews } from './PreviewTabs'
 
 /**
@@ -58,6 +59,11 @@ export function ChangesTab(): React.JSX.Element {
   const [refreshAt, setRefreshAt] = useState(0)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
+  const [conflict, setConflict] = useState<{
+    turnId: string
+    path?: string
+    plans: RevertFilePlan[]
+  } | null>(null)
   const revalidatePreviews = useRevalidatePreviews()
 
   useEffect(() => {
@@ -119,17 +125,67 @@ export function ChangesTab(): React.JSX.Element {
     ]
   }
 
-  async function revert(turnId: string, path: string): Promise<void> {
+  async function revert(
+    turnId: string,
+    path: string,
+    strategy?: 'overwrite' | 'merge',
+  ): Promise<void> {
     if (!activeSessionId || busy) return
     setBusy(path)
     setError('')
     try {
-      await window.nioma.session.revert(activeSessionId, turnId, path)
+      if (!strategy) {
+        const preview = await window.nioma.session.revertPreview(activeSessionId, turnId, path)
+        const plan = preview.files[0]
+        if (plan && plan.status !== 'clean') {
+          setConflict({ turnId, path, plans: [plan] })
+          return
+        }
+      }
+      const result = await window.nioma.session.revert(
+        activeSessionId,
+        turnId,
+        path,
+        strategy ? { strategy } : {},
+      )
+      if (result.status !== 'reverted') {
+        if (result.conflict) setConflict({ turnId, path, plans: [result.conflict] })
+        return
+      }
+      setConflict(null)
       // Reverting a generated file deletes it on disk; the conversation file
       // tree listens for this event so it does not keep showing a dead row.
       notifyAttachmentsChanged(activeSessionId)
       // 撤销可能直接删除新建文件（或被还原成另一个内容），预读不到的标签立即关掉，
       // 避免用户点回预览时只看到一句报错。
+      void revalidatePreviews()
+      setRefreshAt(Date.now())
+    } catch (cause) {
+      setError(formatIpcError(cause))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function revertTurn(turnId: string, strategy?: 'overwrite' | 'merge'): Promise<void> {
+    if (!activeSessionId || busy) return
+    setBusy(`turn:${turnId}`)
+    setError('')
+    try {
+      const result = await window.nioma.session.revertTurn(
+        activeSessionId,
+        turnId,
+        strategy ? { strategy } : {},
+      )
+      if (result.status !== 'reverted' && result.status !== 'nothing') {
+        setConflict({
+          turnId,
+          plans: result.files.filter((plan) => plan.status !== 'clean'),
+        })
+        return
+      }
+      setConflict(null)
+      notifyAttachmentsChanged(activeSessionId)
       void revalidatePreviews()
       setRefreshAt(Date.now())
     } catch (cause) {
@@ -185,6 +241,16 @@ export function ChangesTab(): React.JSX.Element {
                     第 {number} 轮 · {formatClock(turn.finishedAt)}
                   </span>
                   <span className="muted">{turn.changes.length} 个文件</span>
+                  {turn.changes.some((change) => !change.reverted) ? (
+                    <button
+                      type="button"
+                      className="change-revert change-revert-turn"
+                      disabled={busy !== null}
+                      onClick={() => void revertTurn(turn.id)}
+                    >
+                      撤销本轮
+                    </button>
+                  ) : null}
                 </header>
                 <ChangeItems
                   turnId={turn.id}
@@ -200,6 +266,28 @@ export function ChangesTab(): React.JSX.Element {
             )
           })}
       </div>
+      <RevertConflictDialog
+        open={conflict !== null}
+        plans={conflict?.plans ?? []}
+        busy={busy !== null}
+        canMergeAll={
+          (conflict?.plans.length ?? 0) > 0 &&
+          conflict!.plans.every((plan) => plan.canMerge === true)
+        }
+        onClose={() => setConflict(null)}
+        onOverwrite={() =>
+          conflict &&
+          void (conflict.path
+            ? revert(conflict.turnId, conflict.path, 'overwrite')
+            : revertTurn(conflict.turnId, 'overwrite'))
+        }
+        onMerge={() =>
+          conflict &&
+          void (conflict.path
+            ? revert(conflict.turnId, conflict.path, 'merge')
+            : revertTurn(conflict.turnId, 'merge'))
+        }
+      />
     </>
   )
 }

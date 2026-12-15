@@ -46,7 +46,7 @@ import { compactToolInput, extractText, summarizeToolResult } from '../main/serv
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
 import { assertToolCoverage, buildToolAllowlist } from '../main/services/tool-catalog'
-import { collectFinalText, collectThinking, toUsage } from '../main/services/turn-summary'
+import { classifyRunOutcome, collectFinalText, collectThinking, toUsage } from '../main/services/turn-summary'
 import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
@@ -90,10 +90,13 @@ interface BootstrapMessage {
 }
 
 interface ActiveRun {
-  session: AgentSession
+  /** Null while the session is still being created (cold start). */
+  session?: AgentSession
   cancelled: boolean
   /** Owning conversation; a session may only have one run in flight. */
   sessionId: string
+  /** 显式生命周期：启动中 / 运行中 / 停止中。 */
+  state: 'starting' | 'running' | 'stopping'
 }
 
 export interface AgentRunOptions {
@@ -534,7 +537,10 @@ async function runAgent(
       '../main/services/granted-write-tools'
     )
     const typebox = await import('typebox')
-    const collector = new ChangeCollector(join(getConfigDir(), 'backups', runId))
+    const collector = new ChangeCollector(join(getConfigDir(), 'backups', runId), {
+      sessionId,
+      runId,
+    })
     // 技能目录由宿主按会话解析（全局启用 ∪ 项目引用 ∪ 对话指定）随 context 传入；
     // 运行时只按名读取宿主给定的 location，不再自行扫描磁盘。这里留一个
     // SkillStore 实例仅用于使用统计记账（source+name）。
@@ -1002,7 +1008,11 @@ async function runAgent(
     })
 
     session = created.session
-    runs.set(runId, { session, cancelled: false, sessionId })
+    const active = runs.get(runId)
+    if (active) {
+      active.session = session
+      active.state = active.cancelled ? 'stopping' : 'running'
+    }
     turnBaseline = session.messages.length
 
     // The host owns the extension lifecycle: `session_start` — the event that
@@ -1135,6 +1145,22 @@ async function runAgent(
 
     // Remember where this turn's messages begin: reasoning may be split across
     // several assistant messages (one per tool-call segment).
+    // 冷启动期间按下的停止：正式调用模型前再次检查取消意图，已取消就不发起模型请求。
+    if (runs.get(runId)?.cancelled) {
+      emit({
+        kind: 'event',
+        type: 'run.finished',
+        runId,
+        sessionId,
+        status: 'stopped',
+        text: '',
+        changes: collector.finalize(),
+        steps: [...steps.values()],
+        ...timing(),
+      })
+      return
+    }
+
     const baseline = turnBaseline
     await session.prompt(
       buildTurnPrompt(
@@ -1155,7 +1181,9 @@ async function runAgent(
     // streamed fragments were already filtered.
     // 只取本轮（baseline 之后）的回复：getLastAssistantText 会扫全会话，
     // 异常收尾时把上一轮的回答回填进本轮，读起来就是答非所问。
-    const finalText = collectFinalText(session.messages, baseline) ?? ''
+    const rawFinalText = collectFinalText(session.messages, baseline) ?? ''
+    const finalText = dsmlFilter ? tidyStrippedText(stripDsmlBlocks(rawFinalText)) : rawFinalText
+    const outcome = classifyRunOutcome(session.messages, baseline, cancelled)
     const reasoning = collectThinking(session.messages, baseline, thinkingBuffer)
     piLeafId = sessionManager.getLeafId() ?? undefined
     emit({
@@ -1163,8 +1191,12 @@ async function runAgent(
       type: 'run.finished',
       runId,
       sessionId,
-      status: cancelled ? 'stopped' : 'done',
-      text: dsmlFilter ? tidyStrippedText(stripDsmlBlocks(finalText)) : finalText,
+      status: outcome.status,
+      text:
+        finalText ||
+        (outcome.status === 'failed'
+          ? describeError('RUN_FAILED', outcome.errorMessage ?? '模型返回错误')
+          : ''),
       changes: collector.finalize(),
       steps: [...steps.values()],
       ...(deliverables.length > 0 ? { deliverables: deliverables.map((item) => ({ ...item })) } : {}),
@@ -1540,6 +1572,8 @@ function handleRequest(request: RuntimeRequest): void {
 
       const runId = randomUUID()
       const startedAt = Date.now()
+      // 同步登记「启动中」：创建会话是异步的，这期间到达的停止必须找得到它。
+      runs.set(runId, { cancelled: false, sessionId: request.payload.sessionId, state: 'starting' })
       respond(createRuntimeResponse(request.id, true, { runId }))
       emit({
         kind: 'event',
@@ -1567,7 +1601,11 @@ function handleRequest(request: RuntimeRequest): void {
       const run = runs.get(request.payload.runId)
       if (run) {
         run.cancelled = true
-        void run.session.abort()
+        // 启动中的任务还没有 session：只记住取消意图，创建完成后由 runAgent 收尾。
+        if (run.session) {
+          run.state = 'stopping'
+          void run.session.abort()
+        }
       }
       respond(createRuntimeResponse(request.id, true, { ok: true }))
       break

@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { collectFinalText, collectThinking, toUsage, type SessionStatsLike } from './turn-summary'
+import {
+  classifyRunOutcome,
+  collectFinalText,
+  collectThinking,
+  toUsage,
+  type SessionStatsLike,
+} from './turn-summary'
 
 const stats: SessionStatsLike = {
   tokens: { input: 100, output: 20, cacheRead: 60, cacheWrite: 5, total: 185 },
@@ -107,5 +113,36 @@ describe('collectFinalText', () => {
       { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '收尾补充' }] },
     ]
     expect(collectFinalText(messages, 1)).toBe('收尾补充')
+  })
+})
+
+
+describe('classifyRunOutcome', () => {
+  const oldReply = { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '上一轮' }] }
+  const normal = { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '本轮回答' }] }
+
+  it('把 stopReason=error 判定为 failed 并带回原因', () => {
+    const errored = { role: 'assistant', stopReason: 'error', content: [], errorMessage: '400 Bad Request' }
+    expect(classifyRunOutcome([oldReply, { role: 'user' }, errored], 1, false)).toEqual({
+      status: 'failed',
+      errorMessage: '400 Bad Request',
+    })
+  })
+
+  it('重试后以最终消息为准', () => {
+    const errored = { role: 'assistant', stopReason: 'error', content: [], errorMessage: '429' }
+    expect(classifyRunOutcome([errored, normal], 0, false)).toEqual({ status: 'done' })
+  })
+
+  it('取消优先于其它结束原因', () => {
+    expect(classifyRunOutcome([normal], 0, true)).toEqual({ status: 'stopped' })
+  })
+
+  it('aborted 归为 stopped，旧轮的异常不污染本轮', () => {
+    const aborted = { role: 'assistant', stopReason: 'aborted', content: [] }
+    expect(classifyRunOutcome([oldReply, aborted], 1, false)).toEqual({ status: 'stopped' })
+    expect(classifyRunOutcome([oldReply, { role: 'user' }, normal], 1, false)).toEqual({
+      status: 'done',
+    })
   })
 })

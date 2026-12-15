@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { SessionLog } from './session-log'
 import { RevertService } from './revert-service'
+import { hashContent } from './granted-write-tools'
 import type { WorkspaceGrant } from './workspace'
 
 const temps: string[] = []
@@ -39,7 +40,16 @@ describe('RevertService', () => {
       id: 't1',
       text: 'done',
       status: 'done',
-      changes: [{ path: filePath, added: 1, removed: 1, isNew: false, backupPath }],
+      changes: [
+        {
+          path: filePath,
+          added: 1,
+          removed: 1,
+          isNew: false,
+          backupPath,
+          afterHash: hashContent('changed\n'),
+        },
+      ],
     })
 
     const service = new RevertService(log)
@@ -62,7 +72,16 @@ describe('RevertService', () => {
       id: 't1',
       text: 'done',
       status: 'done',
-      changes: [{ path: filePath, added: 1, removed: 0, isNew: true, backupPath: null }],
+      changes: [
+        {
+          path: filePath,
+          added: 1,
+          removed: 0,
+          isNew: true,
+          backupPath: null,
+          afterHash: hashContent('fresh\n'),
+        },
+      ],
     })
 
     const service = new RevertService(log)
@@ -83,7 +102,16 @@ describe('RevertService', () => {
       id: 't1',
       text: 'done',
       status: 'done',
-      changes: [{ path: filePath, added: 1, removed: 0, isNew: false, backupPath: null }],
+      changes: [
+        {
+          path: filePath,
+          added: 1,
+          removed: 0,
+          isNew: false,
+          backupPath: null,
+          afterHash: hashContent('changed\n'),
+        },
+      ],
     })
 
     const service = new RevertService(log)
@@ -110,7 +138,16 @@ describe('RevertService', () => {
       id: 't1',
       text: 'done',
       status: 'done',
-      changes: [{ path: filePath, added: 1, removed: 1, isNew: false, backupPath }],
+      changes: [
+        {
+          path: filePath,
+          added: 1,
+          removed: 1,
+          isNew: false,
+          backupPath,
+          afterHash: hashContent('changed\n'),
+        },
+      ],
     })
 
     const service = new RevertService(log)
@@ -141,5 +178,167 @@ describe('RevertService', () => {
     expect(() => service.revert('default', 't1', filePath, writeGrants(project))).toThrow(
       '备份缺失',
     )
+  })
+})
+
+describe('RevertService safety', () => {
+  function setup() {
+    const project = temp('nioma-rev-p-')
+    const backups = temp('nioma-rev-b-')
+    const sessions = temp('nioma-rev-s-')
+    return { project, backups, sessions }
+  }
+
+  it('reports a conflict instead of overwriting later user edits', () => {
+    const { project, backups, sessions } = setup()
+    const filePath = join(project, 'a.txt')
+    const backupPath = join(backups, '0.bak')
+    const afterPath = join(backups, '0.after.bak')
+    writeFileSync(backupPath, 'line1\nline2\n')
+    writeFileSync(afterPath, 'line1\nline2-agent\n')
+    writeFileSync(filePath, 'line1\nline2-agent\nline3-user\n')
+
+    const log = new SessionLog(sessions)
+    log.appendTurnStart('default', 't1', 'do it')
+    log.appendTurnEnd('default', {
+      id: 't1',
+      text: 'done',
+      status: 'done',
+      changes: [
+        {
+          path: filePath,
+          added: 1,
+          removed: 1,
+          isNew: false,
+          backupPath,
+          afterBackupPath: afterPath,
+          afterHash: hashContent('line1\nline2-agent\n'),
+        },
+      ],
+    })
+
+    const service = new RevertService(log)
+    const result = service.revert('default', 't1', filePath, writeGrants(project))
+    expect(result.status).toBe('conflict')
+    expect(result.conflict?.reason).toBe('modified')
+    expect(result.conflict?.diff).toContain('-line3-user')
+    expect(result.conflict?.canMerge).toBe(true)
+    expect(readFileSync(filePath, 'utf8')).toBe('line1\nline2-agent\nline3-user\n')
+
+    const merged = service.revert('default', 't1', filePath, writeGrants(project), {
+      strategy: 'merge',
+    })
+    expect(merged.status).toBe('reverted')
+    expect(readFileSync(filePath, 'utf8')).toBe('line1\nline2\nline3-user\n')
+  })
+
+  it('overwrites only when explicitly requested and keeps a snapshot', () => {
+    const { project, backups, sessions } = setup()
+    const filePath = join(project, 'a.txt')
+    const backupPath = join(backups, '0.bak')
+    writeFileSync(backupPath, 'original\n')
+    writeFileSync(filePath, 'agent\nuser\n')
+
+    const log = new SessionLog(sessions)
+    log.appendTurnStart('default', 't1', 'do it')
+    log.appendTurnEnd('default', {
+      id: 't1',
+      text: 'done',
+      status: 'done',
+      changes: [
+        {
+          path: filePath,
+          added: 1,
+          removed: 1,
+          isNew: false,
+          backupPath,
+          afterHash: hashContent('agent\n'),
+        },
+      ],
+    })
+
+    const service = new RevertService(log)
+    const result = service.revert('default', 't1', filePath, writeGrants(project), {
+      strategy: 'overwrite',
+    })
+    expect(result.status).toBe('reverted')
+    expect(readFileSync(filePath, 'utf8')).toBe('original\n')
+    expect(result.snapshotPath && existsSync(result.snapshotPath)).toBe(true)
+    expect(readFileSync(result.snapshotPath!, 'utf8')).toBe('agent\nuser\n')
+  })
+
+  it('requires confirmation for legacy records without hashes', () => {
+    const { project, backups, sessions } = setup()
+    const filePath = join(project, 'a.txt')
+    const backupPath = join(backups, '0.bak')
+    writeFileSync(backupPath, 'original\n')
+    writeFileSync(filePath, 'agent\n')
+
+    const log = new SessionLog(sessions)
+    log.appendTurnStart('default', 't1', 'do it')
+    log.appendTurnEnd('default', {
+      id: 't1',
+      text: 'done',
+      status: 'done',
+      changes: [{ path: filePath, added: 1, removed: 1, isNew: false, backupPath }],
+    })
+
+    const service = new RevertService(log)
+    const preview = service.preview('default', 't1', filePath, writeGrants(project))
+    expect(preview.files[0]?.status).toBe('unverified')
+    expect(readFileSync(filePath, 'utf8')).toBe('agent\n')
+    expect(service.revert('default', 't1', filePath, writeGrants(project)).status).toBe('unverified')
+  })
+
+  it('reverts a whole turn atomically when any file conflicts', () => {
+    const { project, backups, sessions } = setup()
+    const a = join(project, 'a.txt')
+    const b = join(project, 'b.txt')
+    const backupA = join(backups, '0.bak')
+    const backupB = join(backups, '1.bak')
+    writeFileSync(backupA, 'a-original\n')
+    writeFileSync(backupB, 'b-original\n')
+    writeFileSync(a, 'a-agent\n')
+    writeFileSync(b, 'b-agent\nuser-edit\n')
+
+    const log = new SessionLog(sessions)
+    log.appendTurnStart('default', 't1', 'do it')
+    log.appendTurnEnd('default', {
+      id: 't1',
+      text: 'done',
+      status: 'done',
+      changes: [
+        {
+          path: a,
+          added: 1,
+          removed: 1,
+          isNew: false,
+          backupPath: backupA,
+          afterHash: hashContent('a-agent\n'),
+        },
+        {
+          path: b,
+          added: 1,
+          removed: 1,
+          isNew: false,
+          backupPath: backupB,
+          afterHash: hashContent('b-agent\n'),
+        },
+      ],
+    })
+
+    const service = new RevertService(log)
+    const blocked = service.revertTurn('default', 't1', writeGrants(project))
+    expect(blocked.status).toBe('conflict')
+    // 预检失败时一个文件都不动。
+    expect(readFileSync(a, 'utf8')).toBe('a-agent\n')
+    expect(readFileSync(b, 'utf8')).toBe('b-agent\nuser-edit\n')
+
+    const forced = service.revertTurn('default', 't1', writeGrants(project), {
+      strategy: 'overwrite',
+    })
+    expect(forced.status).toBe('reverted')
+    expect(readFileSync(a, 'utf8')).toBe('a-original\n')
+    expect(readFileSync(b, 'utf8')).toBe('b-original\n')
   })
 })

@@ -10,7 +10,10 @@ import {
   SESSION_PUSH,
 } from '@nioma/protocol'
 import type {
+  RevertOptions,
+  RevertPreview,
   RevertResult,
+  RevertTurnResult,
   SessionExportFormat,
   SessionExportResult,
   SessionRemoveResult,
@@ -103,20 +106,23 @@ export function registerSessionIpc(
   // existing sessions/default/events.jsonl history stays reachable. The
   // persisted latch keeps it from resurrecting, which is what makes the
   // default conversation deletable like any other row.
-  if (store.listAllSessions().length === 0 && !store.isLegacyMigrated()) {
-    const firstChannel = channelService.list()[0]
-    store.createSession({
-      id: 'default',
-      projectId: store.listProjects()[0]?.id ?? '',
-      title: '默认会话',
-      channelId: firstChannel?.id ?? '',
-      modelId: pickChannelModel(firstChannel?.models ?? []),
-    })
+  // 索引损坏时进入只读恢复流程：绝不能在空数据上补默认会话或落盘覆盖原件。
+  if (!store.isCorrupt()) {
+    if (store.listAllSessions().length === 0 && !store.isLegacyMigrated()) {
+      const firstChannel = channelService.list()[0]
+      store.createSession({
+        id: 'default',
+        projectId: store.listProjects()[0]?.id ?? '',
+        title: '默认会话',
+        channelId: firstChannel?.id ?? '',
+        modelId: pickChannelModel(firstChannel?.models ?? []),
+      })
+    }
+    // Stores upgraded from before the latch existed (sessions already present)
+    // latch here on their first boot, so a later all-empty store never
+    // resurrects a 'default' the user deliberately deleted.
+    store.markLegacyMigrated()
   }
-  // Stores upgraded from before the latch existed (sessions already present)
-  // latch here on their first boot, so a later all-empty store never
-  // resurrects a 'default' the user deliberately deleted.
-  store.markLegacyMigrated()
 
   ipcMain.handle(SESSION_IPC.LIST, (): SessionInfo[] => store.listAllSessions())
 
@@ -353,34 +359,90 @@ export function registerSessionIpc(
     return sessionLog.readThinking(assertSessionId(sessionId), turnId)
   })
 
+  // 撤销可触及绑定项目或本会话生成目录，不能上传目录或任意源文件路径。
+  const revertGrants = (sessionId: string): ReturnType<typeof projectGrants> => {
+    const session = store.getSession(sessionId)
+    const project = session?.mode === 'agent' ? store.getProject(session.projectId) : undefined
+    const grants = project ? projectGrants(project) : []
+    if (session?.mode === 'agent' && attachments) {
+      grants.push({
+        root: attachments.generatedRoot(sessionId),
+        mode: 'write',
+        source: 'session-attachment',
+        grantedAt: Date.now(),
+      })
+    }
+    return grants
+  }
+
+  const rollbackSteps = (sessionId: string, turnId: string): void => {
+    // 撤销该轮时，它标记完成的步骤要退回未开始；否则进度会永久偏大，
+    // 而用户看到的文件已经回到改之前。
+    if (tasks && tasks.rollbackTurn(sessionId, turnId) > 0) {
+      pushTaskProgress(tasks.progress(sessionId))
+    }
+  }
+
   ipcMain.handle(
     SESSION_IPC.REVERT,
-    (_event, sessionId: unknown, turnId: unknown, path: unknown): RevertResult => {
+    (
+      _event,
+      sessionId: unknown,
+      turnId: unknown,
+      path: unknown,
+      options: unknown,
+    ): RevertResult => {
       if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
       if (typeof turnId !== 'string' || !turnId) throw new Error('轮次 ID 无效')
       if (typeof path !== 'string' || !path) throw new Error('文件路径无效')
+      const strategy = parseRevertStrategy(options)
 
-      // Revert may touch the bound project or this agent session's generated
-      // directory, never uploads or arbitrary source paths.
-      const session = store.getSession(sessionId)
-      const project = session?.mode === 'agent' ? store.getProject(session.projectId) : undefined
-      const grants = project ? projectGrants(project) : []
-      if (session?.mode === 'agent' && attachments) {
-        grants.push({
-          root: attachments.generatedRoot(sessionId),
-          mode: 'write',
-          source: 'session-attachment',
-          grantedAt: Date.now(),
-        })
-      }
-
-      const reverted = revertService.revert(sessionId, turnId, path, grants)
-      // 撤销该轮时，它标记完成的步骤要退回未开始；否则进度会永久偏大，
-      // 而用户看到的文件已经回到改之前。
-      if (tasks && tasks.rollbackTurn(sessionId, turnId) > 0) {
-        pushTaskProgress(tasks.progress(sessionId))
-      }
+      const reverted = revertService.revert(
+        sessionId,
+        turnId,
+        path,
+        revertGrants(sessionId),
+        strategy ? { strategy } : {},
+      )
+      if (reverted.status === 'reverted') rollbackSteps(sessionId, turnId)
       return reverted
+    },
+  )
+
+  ipcMain.handle(
+    SESSION_IPC.REVERT_PREVIEW,
+    (
+      _event,
+      sessionId: unknown,
+      turnId: unknown,
+      path: unknown,
+    ): RevertPreview => {
+      if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+      if (typeof turnId !== 'string' || !turnId) throw new Error('轮次 ID 无效')
+      if (typeof path !== 'string' || !path) throw new Error('文件路径无效')
+      return revertService.preview(sessionId, turnId, path, revertGrants(sessionId))
+    },
+  )
+
+  ipcMain.handle(
+    SESSION_IPC.REVERT_TURN,
+    (
+      _event,
+      sessionId: unknown,
+      turnId: unknown,
+      options: unknown,
+    ): RevertTurnResult => {
+      if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+      if (typeof turnId !== 'string' || !turnId) throw new Error('轮次 ID 无效')
+      const strategy = parseRevertStrategy(options)
+      const result = revertService.revertTurn(
+        sessionId,
+        turnId,
+        revertGrants(sessionId),
+        strategy ? { strategy } : {},
+      )
+      if (result.status === 'reverted') rollbackSteps(sessionId, turnId)
+      return result
     },
   )
 
@@ -470,4 +532,9 @@ export function registerSessionIpc(
       return removed
     })
   }
+}
+function parseRevertStrategy(value: unknown): RevertOptions['strategy'] | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const raw = (value as { strategy?: unknown }).strategy
+  return raw === 'abort' || raw === 'overwrite' || raw === 'merge' ? raw : undefined
 }

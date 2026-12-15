@@ -35,11 +35,13 @@ import { registerAgentIpc } from './ipc/agent'
 import { registerAttachmentIpc } from './ipc/attachments'
 import { registerReferenceIpc } from './ipc/references'
 import { registerProjectIpc } from './ipc/projects'
+import { registerStoreRecoveryIpc } from './ipc/store-recovery'
 import { registerChannelIpc } from './ipc/channels'
 import { AgentRuntimeClient } from './runtime/agent-runtime-client'
 import { ChannelService } from './services/channel-service'
 import { ProjectSessionStore } from './services/project-session-store'
 import { SessionLog } from './services/session-log'
+import { recoverWriteJournals } from './services/write-recovery'
 import { registerSessionIpc } from './ipc/session'
 import { registerScheduleIpc, broadcastSchedules } from './ipc/schedule'
 import { registerDiagnosticsIpc } from './ipc/diagnostics'
@@ -356,6 +358,8 @@ app.whenReady().then(() => {
   const channelService = new ChannelService(new FileSecretStore())
   const projectStore = new ProjectSessionStore()
   const sessionLog = new SessionLog()
+  // 异常退出后把已成功写入磁盘、但没赶在 turn/end 记下的改动补回轮次。
+  recoverWriteJournals(join(getConfigDir(), 'backups'), sessionLog)
   const scheduleStore = new ScheduleStore()
   const fileService = new FileService()
   // Git 面板：服务只碰项目根，偏好独立落在 git.json，提交信息生成复用已有渠道。
@@ -984,6 +988,7 @@ app.whenReady().then(() => {
     consultExpert,
   )
   registerProjectIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()))
+  registerStoreRecoveryIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()))
   registerAttachmentIpc(attachmentService, projectStore)
   registerReferenceIpc(referenceService, projectStore)
   registerSessionIpc(

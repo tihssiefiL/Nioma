@@ -1,5 +1,7 @@
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { constants, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { appendFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createTwoFilesPatch, diffLines } from 'diff'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
@@ -10,40 +12,147 @@ import { assertWriteGrant, type WorkspaceGrant } from './workspace'
 
 const DIFF_LIMIT = 256_000
 
+/** 内容指纹：撤销前用它与当前磁盘内容比对，发现后续编辑。 */
+export function hashContent(value: string | Buffer): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
 interface ChangeEntry {
   before: string | null
+  beforeHash: string | null
   after: string
+  afterHash: string
   isNew: boolean
   backupPath: string | null
+  afterBackupPath: string | null
   /** 增量推送是否已经报过这个版本；写入后置脏，推送后清掉。 */
   dirty: boolean
 }
 
+interface WriteJournalLine {
+  sessionId?: string
+  runId?: string
+  path: string
+  isNew: boolean
+  beforeHash: string | null
+  afterHash: string
+  backupPath: string | null
+  afterBackupPath: string | null
+  at: number
+}
+
 export class ChangeCollector {
   private readonly entries = new Map<string, ChangeEntry>()
+  /** 已准备但尚未确认落盘的写入；目标写失败时不会进入总账。 */
+  private readonly pending = new Map<string, ChangeEntry>()
   private backupSeq = 0
 
   /**
    * @param backupDir When set, the original content of each touched file is
-   *   persisted here on first write so the change can be reverted later.
+   *   persisted here BEFORE the target is written, so a backup failure leaves
+   *   the target byte-for-byte untouched and a crash stays traceable.
+   * @param meta Session/turn identifiers written into the run journal.
    */
-  constructor(private readonly backupDir: string | null = null) {}
+  constructor(
+    private readonly backupDir: string | null = null,
+    private readonly meta: { sessionId?: string; runId?: string } = {},
+  ) {}
 
-  track(path: string, before: string | null, after: string): void {
+  /**
+   * 写入前：保存原始内容与写入意图、生成写入后的快照。
+   * 这里抛错时调用方还没有动目标文件，原文件保持不变。
+   */
+  prepareWrite(path: string, before: string | null, after: string): void {
     const existing = this.entries.get(path)
-    if (existing) {
-      this.entries.set(path, { ...existing, after, dirty: true })
+    const beforeHash = existing ? existing.beforeHash : before === null ? null : hashContent(before)
+    const afterHash = hashContent(after)
+
+    let backupPath = existing?.backupPath ?? null
+    let isNew = existing ? existing.isNew : before === null
+
+    if (this.backupDir) {
+      mkdirSync(this.backupDir, { recursive: true })
+      if (!existing && before !== null) {
+        backupPath = join(this.backupDir, `${this.backupSeq++}.bak`)
+        writeFileSync(backupPath, before, 'utf8')
+      }
+      const afterBackupPath = join(this.backupDir, `${this.backupSeq++}.after.bak`)
+      writeFileSync(afterBackupPath, after, 'utf8')
+      this.appendJournal({
+        ...(this.meta.sessionId ? { sessionId: this.meta.sessionId } : {}),
+        ...(this.meta.runId ? { runId: this.meta.runId } : {}),
+        path,
+        isNew,
+        beforeHash,
+        afterHash,
+        backupPath,
+        afterBackupPath,
+        at: Date.now(),
+      })
+      this.pending.set(path, {
+        before: existing ? existing.before : before,
+        beforeHash,
+        after,
+        afterHash,
+        isNew,
+        backupPath,
+        afterBackupPath,
+        dirty: true,
+      })
       return
     }
 
-    let backupPath: string | null = null
-    if (before !== null && this.backupDir) {
-      mkdirSync(this.backupDir, { recursive: true })
-      backupPath = join(this.backupDir, `${this.backupSeq++}.bak`)
-      writeFileSync(backupPath, before, 'utf8')
-    }
+    this.pending.set(path, {
+      before: existing ? existing.before : before,
+      beforeHash,
+      after,
+      afterHash,
+      isNew,
+      backupPath,
+      afterBackupPath: null,
+      dirty: true,
+    })
+  }
 
-    this.entries.set(path, { before, after, isNew: before === null, backupPath, dirty: true })
+  /** 目标文件已成功写入后提交改动条目。 */
+  commitWrite(path: string): void {
+    const staged = this.pending.get(path)
+    if (!staged) return
+    this.pending.delete(path)
+    const existing = this.entries.get(path)
+    if (existing) {
+      // 同一轮多次写入：保留第一次的 before / 备份，只更新最终内容与摘要。
+      this.entries.set(path, {
+        ...existing,
+        after: staged.after,
+        afterHash: staged.afterHash,
+        afterBackupPath: staged.afterBackupPath,
+        dirty: true,
+      })
+      return
+    }
+    this.entries.set(path, staged)
+  }
+
+  private appendJournal(line: WriteJournalLine): void {
+    if (!this.backupDir) return
+    appendFileSync(join(this.backupDir, 'journal.jsonl'), `${JSON.stringify(line)}\n`, 'utf8')
+  }
+
+  /**
+   * 直接记录一次已完成写入（测试与不需要分步的调用方）。
+   * 有备份目录时仍先写备份与快照，再进入总账。
+   */
+  track(path: string, before: string | null, after: string): void {
+    this.prepareWrite(path, before, after)
+    this.commitWrite(path)
+  }
+
+  /** 某个文件本轮最初的原始内容（撤销时作为三方合并的 base）。 */
+  beforeOf(path: string): string | null | undefined {
+    const entry = this.entries.get(path)
+    if (!entry) return undefined
+    return entry.before
   }
 
   /**
@@ -102,6 +211,9 @@ function describeChange(path: string, entry: ChangeEntry): ChangedFile | null {
     diff: diffTruncated ? patch.slice(0, DIFF_LIMIT) : patch,
     isNew: entry.isNew,
     backupPath: entry.backupPath,
+    beforeHash: entry.beforeHash,
+    afterHash: entry.afterHash,
+    afterBackupPath: entry.afterBackupPath,
     ...(diffTruncated ? { diffTruncated: true } : {}),
   }
 }
@@ -116,8 +228,10 @@ export function createGrantedWriteTool(
       writeFile: async (path, content) => {
         assertWriteGrant(path, grants)
         const before = existsSync(path) ? readFileSync(path, 'utf8') : null
+        // 备份与意图先落盘；这里失败会直接抛出，目标文件保持不变。
+        collector.prepareWrite(path, before, content)
         await writeFile(path, content, 'utf8')
-        collector.track(path, before, content)
+        collector.commitWrite(path)
       },
       mkdir: async (dir) => {
         assertWriteGrant(dir, grants)
@@ -141,8 +255,9 @@ export function createGrantedEditTool(
       writeFile: async (path, content) => {
         assertWriteGrant(path, grants)
         const before = existsSync(path) ? readFileSync(path, 'utf8') : null
+        collector.prepareWrite(path, before, content)
         await writeFile(path, content, 'utf8')
-        collector.track(path, before, content)
+        collector.commitWrite(path)
       },
       access: async (path) => {
         assertWriteGrant(path, grants)

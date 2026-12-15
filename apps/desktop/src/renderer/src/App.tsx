@@ -38,6 +38,7 @@ import { AnalysisFlow } from './components/AnalysisFlow'
 import { pushRuntimeEvent } from './atoms/chat-atoms'
 import { InteractionOverlay } from './components/InteractionOverlay'
 import { SearchDialog } from './components/SearchDialog'
+import { RecoveryWizard } from './components/RecoveryWizard'
 import { MessageHost } from './components/MessageHost'
 import { OnboardingView } from './components/OnboardingView'
 import { ProjectList } from './components/ProjectList'
@@ -424,6 +425,7 @@ export function App(): React.JSX.Element {
     return (
       <>
         <SettingsView onBack={() => setView('chat')} />
+        <RecoveryWizard />
         <InteractionOverlay />
         <MessageHost />
         <NotificationHost />
@@ -537,6 +539,7 @@ export function App(): React.JSX.Element {
         )}
       </main>
 
+      <RecoveryWizard />
       <InteractionOverlay />
       <SearchDialog />
       <MessageHost />

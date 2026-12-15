@@ -7,6 +7,7 @@ import {
   ChangeCollector,
   createGrantedEditTool,
   createGrantedWriteTool,
+  hashContent,
 } from './granted-write-tools'
 import type { WorkspaceGrant } from './workspace'
 
@@ -28,14 +29,14 @@ describe('ChangeCollector', () => {
     collector.track('/p/b.txt', 'hello\n', 'hello\nworld\n')
 
     expect(collector.finalize()).toEqual([
-      {
+      expect.objectContaining({
         path: '/p/b.txt',
         added: 1,
         removed: 0,
         diff: expect.stringContaining('+world'),
         isNew: false,
         backupPath: null,
-      },
+      }),
     ])
   })
 
@@ -56,14 +57,14 @@ describe('ChangeCollector', () => {
     const collector = new ChangeCollector()
     collector.track('/p/new.txt', null, 'x\ny\n')
     expect(collector.finalize()).toEqual([
-      {
+      expect.objectContaining({
         path: '/p/new.txt',
         added: 2,
         removed: 0,
         diff: expect.stringContaining('+x\n+y'),
         isNew: true,
         backupPath: null,
-      },
+      }),
     ])
   })
 
@@ -74,14 +75,14 @@ describe('ChangeCollector', () => {
     collector.track('/p/same.txt', 'same\n', 'same\n')
 
     expect(collector.takeDelta()).toEqual([
-      {
+      expect.objectContaining({
         path: '/p/a.txt',
         added: 1,
         removed: 0,
         diff: expect.stringContaining('+one'),
         isNew: true,
         backupPath: null,
-      },
+      }),
     ])
     // 取走后不重复报；文件再次被写才重新出现，且带真实净变化。
     expect(collector.takeDelta()).toEqual([])
@@ -143,14 +144,15 @@ describe('granted write/edit tools', () => {
 
     expect(readFileSync(join(tempDir!, 'out.txt'), 'utf8')).toBe('hello\n')
     expect(collector.finalize()).toEqual([
-      {
+      expect.objectContaining({
         path: join(tempDir!, 'out.txt'),
         added: 1,
         removed: 0,
         diff: expect.stringContaining('+hello'),
         isNew: true,
         backupPath: null,
-      },
+        afterHash: hashContent('hello\n'),
+      }),
     ])
   })
 
@@ -199,14 +201,33 @@ describe('granted write/edit tools', () => {
     expect(readFileSync(path, 'utf8')).toBe('version 2.0\n')
     expect(result.details?.diff).toBeTruthy()
     expect(collector.finalize()).toEqual([
-      {
+      expect.objectContaining({
         path,
         added: 1,
         removed: 1,
         diff: expect.stringContaining('+version 2.0'),
         isNew: false,
         backupPath: null,
-      },
+      }),
     ])
+  })
+
+  it('leaves the target untouched when the backup cannot be written', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-w-'))
+    const target = join(tempDir!, 'out.txt')
+    writeFileSync(target, 'old\n')
+    // 用普通文件占用备份目录的位置，让备份阶段直接 EEXIST。
+    const blockedBackupDir = join(tempDir!, 'not-a-dir')
+    writeFileSync(blockedBackupDir, 'occupied')
+    const collector = new ChangeCollector(blockedBackupDir)
+    const tool = createGrantedWriteTool(grants(tempDir!), collector, pi)
+    const g = tool as unknown as {
+      execute: (id: string, params: { path: string; content: string }) => Promise<unknown>
+    }
+
+    await expect(g.execute('t1', { path: target, content: 'new\n' })).rejects.toThrow()
+
+    expect(readFileSync(target, 'utf8')).toBe('old\n')
+    expect(collector.finalize()).toHaveLength(0)
   })
 })

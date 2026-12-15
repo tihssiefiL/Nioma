@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, parse } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -496,5 +496,86 @@ describe('deriveSessionTitle', () => {
   it('keeps custom titles and ignores empty input', () => {
     expect(deriveSessionTitle('我的任务', '别的输入')).toBeNull()
     expect(deriveSessionTitle('新会话', '   ')).toBeNull()
+  })
+})
+
+describe('ProjectSessionStore corruption recovery', () => {
+  it('keeps the corrupt file intact, blocks writes, and restores the last good backup', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nioma-store-corrupt-'))
+    try {
+      const file = join(dir, 'projects.json')
+      const seed = new ProjectSessionStore(file)
+      const root = mkdtempSync(join(tmpdir(), 'nioma-proj-'))
+      seed.createProject({ name: 'First', root })
+      // 第二次写入前会把第一个版本复制成 .bak。
+      seed.createProject({ name: 'Second', root: mkdtempSync(join(tmpdir(), 'nioma-proj-')) })
+
+      const broken = '{"version":1,"projects":[{"id":"p1"'
+      writeFileSync(file, broken, 'utf8')
+      const store = new ProjectSessionStore(file)
+
+      expect(store.isCorrupt()).toBe(true)
+      expect(readFileSync(file, 'utf8')).toBe(broken)
+      expect(store.getRecoveryStatus().health).toBe('corrupt')
+      expect(store.getRecoveryStatus().corruptPath).toBeTruthy()
+      expect(existsSync(store.getRecoveryStatus().corruptPath!)).toBe(true)
+      expect(() => store.createProject({ name: 'Blocked', root })).toThrow('项目索引已损坏')
+
+      const restored = store.restoreFromBackup()
+      expect(restored.health).toBe('ok')
+      expect(store.isCorrupt()).toBe(false)
+      expect(store.listProjects().map((project) => project.name)).toEqual(['First'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rebuilds projects and sessions from logs and the Pi transcript cwd', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nioma-store-rebuild-'))
+    try {
+      const file = join(dir, 'projects.json')
+      writeFileSync(file, 'not json', 'utf8')
+      const sessionsDir = join(dir, 'sessions')
+      const root = mkdtempSync(join(tmpdir(), 'nioma-proj-rebuild-'))
+
+      const s1 = join(sessionsDir, 's1')
+      mkdirSync(join(s1, 'pi'), { recursive: true })
+      writeFileSync(
+        join(s1, 'events.jsonl'),
+        `${JSON.stringify({ type: 'turn/start', turnId: 't1', input: '整理周报内容', at: 100 })}\n` +
+          `${JSON.stringify({ type: 'turn/end', turnId: 't1', modelId: 'm1', at: 200 })}\n`,
+      )
+      writeFileSync(
+        join(s1, 'pi', 'current.json'),
+        JSON.stringify({ path: join(s1, 'pi', 'chat.jsonl') }),
+      )
+      writeFileSync(
+        join(s1, 'pi', 'chat.jsonl'),
+        `${JSON.stringify({ type: 'session', cwd: root })}\n`,
+      )
+
+      const s2 = join(sessionsDir, 's2')
+      mkdirSync(s2, { recursive: true })
+      writeFileSync(
+        join(s2, 'events.jsonl'),
+        `${JSON.stringify({ type: 'turn/start', turnId: 't1', input: '没有 transcript', at: 300 })}\n`,
+      )
+
+      const store = new ProjectSessionStore(file, { sessionsDir })
+      const candidate = store.previewRebuild()
+      expect(candidate.projects).toHaveLength(1)
+      expect(candidate.projects[0]?.root).toBe(root)
+      expect(candidate.sessions).toHaveLength(2)
+      const rebuilt1 = candidate.sessions.find((session) => session.id === 's1')
+      expect(rebuilt1).toMatchObject({ projectId: candidate.projects[0]?.id, title: '整理周报内容' })
+      expect(candidate.unresolvedSessionIds).toEqual(['s2'])
+
+      const applied = store.applyRebuild(candidate)
+      expect(applied.health).toBe('ok')
+      expect(store.listProjects()).toHaveLength(1)
+      expect(store.listAllSessions()).toHaveLength(2)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

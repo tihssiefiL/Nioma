@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+} from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 import { toReal, isFilesystemRoot, type WorkspaceGrant } from './workspace'
@@ -9,8 +16,12 @@ import type {
   ChildWriteScope,
   McpSessionChoice,
   SessionFlow,
+  SessionInfo,
   SessionMode,
   SessionOrigin,
+  StoreHealth,
+  StoreRebuildCandidate,
+  StoreRecoveryStatus,
 } from '@nioma/protocol'
 
 export interface ProjectRecord {
@@ -74,10 +85,139 @@ interface StoreShape {
 export class ProjectSessionStore {
   private data: StoreShape
   private readonly storePath: string
+  /** 上一次成功写入的副本；损坏时可据此恢复。 */
+  private readonly backupPath: string
+  private readonly sessionsDir: string
+  private health: StoreHealth = 'ok'
+  private corruptPath: string | undefined
+  private loadError: string | undefined
 
-  constructor(storePath: string = join(getConfigDir(), 'projects.json')) {
+  constructor(
+    storePath: string = join(getConfigDir(), 'projects.json'),
+    options: { sessionsDir?: string } = {},
+  ) {
     this.storePath = storePath
+    this.backupPath = `${storePath}.bak`
+    this.sessionsDir = options.sessionsDir ?? join(dirname(storePath), 'sessions')
     this.data = this.load()
+  }
+
+  /** 索引是否处于损坏只读状态（此时任何写入都会被拒绝）。 */
+  isCorrupt(): boolean {
+    return this.health === 'corrupt'
+  }
+
+  getRecoveryStatus(): StoreRecoveryStatus {
+    const backup = this.backupInfo()
+    return {
+      health: this.health,
+      ...(this.corruptPath ? { corruptPath: this.corruptPath } : {}),
+      ...(backup ? { backupPath: this.backupPath, backupAt: backup } : {}),
+      ...(this.loadError ? { message: this.loadError } : {}),
+    }
+  }
+
+  /** 用上一次正常副本覆盖当前索引；原损坏文件已另存，不会被删。 */
+  restoreFromBackup(): StoreRecoveryStatus {
+    if (!existsSync(this.backupPath)) throw new Error('没有可用的上次正常副本')
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(readFileSync(this.backupPath, 'utf8'))
+    } catch {
+      throw new Error('上次正常副本也已损坏，无法恢复')
+    }
+    const data = this.sanitize(parsed)
+    if (!data) throw new Error('上次正常副本格式异常，无法恢复')
+    this.data = data
+    this.health = 'ok'
+    this.corruptPath = undefined
+    this.loadError = undefined
+    this.writeDirect()
+    return this.getRecoveryStatus()
+  }
+
+  /** 从会话目录与 Pi transcript 的 cwd 重建项目/会话索引（仅预览，不写盘）。 */
+  previewRebuild(): StoreRebuildCandidate {
+    const projects = new Map<string, ProjectRecord>()
+    const sessions: SessionRecord[] = []
+    const unresolvedSessionIds: string[] = []
+    if (!existsSync(this.sessionsDir)) return { projects: [], sessions: [], unresolvedSessionIds }
+
+    for (const entry of readdirSync(this.sessionsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const sessionId = entry.name
+      const dir = join(this.sessionsDir, sessionId)
+      const eventsPath = join(dir, 'events.jsonl')
+      if (!existsSync(eventsPath)) continue
+
+      const info = readSessionSummary(eventsPath)
+      const firstAt = info.firstAt ?? safeMtime(eventsPath)
+      const lastAt = info.lastAt ?? firstAt
+      const cwd = readSessionCwd(dir)
+
+      let projectId = ''
+      if (cwd) {
+        const existing = projects.get(cwd)
+        if (existing) {
+          projectId = existing.id
+          existing.createdAt = Math.min(existing.createdAt, firstAt)
+          existing.updatedAt = Math.max(existing.updatedAt, lastAt)
+        } else {
+          const record: ProjectRecord = {
+            id: randomUUID(),
+            name: basename(cwd) || cwd,
+            root: cwd,
+            createdAt: firstAt,
+            updatedAt: lastAt,
+          }
+          projects.set(cwd, record)
+          projectId = record.id
+        }
+      }
+      if (!projectId) unresolvedSessionIds.push(sessionId)
+
+      sessions.push({
+        id: sessionId,
+        projectId,
+        mode: 'agent',
+        title: info.title || '恢复的会话',
+        channelId: '',
+        modelId: info.modelId ?? '',
+        status: 'idle',
+        createdAt: firstAt,
+        updatedAt: Math.max(lastAt, firstAt),
+      })
+    }
+
+    return {
+      projects: [...projects.values()],
+      sessions,
+      unresolvedSessionIds,
+    }
+  }
+
+  /** 应用用户确认的重建结果。 */
+  applyRebuild(candidate: StoreRebuildCandidate): StoreRecoveryStatus {
+    this.data = {
+      version: 1,
+      legacyMigrated: true,
+      projects: candidate.projects.map((project) => ({ ...project })),
+      sessions: candidate.sessions.map((session) => ({ ...session })),
+    }
+    this.health = 'ok'
+    this.corruptPath = undefined
+    this.loadError = undefined
+    this.writeDirect()
+    return this.getRecoveryStatus()
+  }
+
+  private backupInfo(): number | undefined {
+    try {
+      if (!existsSync(this.backupPath)) return undefined
+      return statSync(this.backupPath).mtimeMs
+    } catch {
+      return undefined
+    }
   }
 
   listProjects(): ProjectRecord[] {
@@ -349,84 +489,197 @@ export class ProjectSessionStore {
 
     try {
       const parsed: unknown = JSON.parse(readFileSync(this.storePath, 'utf8'))
-      if (typeof parsed !== 'object' || parsed === null) {
+      const data = this.sanitize(parsed)
+      if (!data) {
+        this.markCorrupt(new Error('项目索引格式异常'))
         return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
       }
-
-      const record = parsed as Partial<StoreShape>
-      return {
-        version: 1,
-        // Files written before the latch existed upgrade to "not migrated";
-        // the boot IPC latches it as soon as the store holds sessions.
-        legacyMigrated: record.legacyMigrated === true,
-        projects: Array.isArray(record.projects)
-          ? record.projects.map((project) => ({
-              ...project,
-              // 增量字段：旧记录没有引用列表；脏值（非字符串数组）一律当没写过。
-              skillRefs: sanitizeNameList((project as ProjectRecord).skillRefs),
-            }))
-          : [],
-        // Sessions written before mode switching existed default to agent.
-        sessions: (Array.isArray(record.sessions) ? record.sessions : []).map((session) => {
-          const mode: SessionMode = session.mode === 'chat' ? 'chat' : 'agent'
-          // 手动排序已移除：早期版本写下的 `order` 在读取时丢掉，不要让一个没人读的
-          // 字段继续在文件里传下去。
-          const legacy = session as SessionRecord & { order?: unknown }
-          delete legacy.order
-          return {
-            ...legacy,
-            mode,
-            // 星标是增量字段：旧记录读出来就是 undefined，脏值（非布尔）一律当作
-            // 没写过，不让磁盘上的手误变成一个奇怪的标记。
-            starred: session.starred === true ? true : undefined,
-            // 分叉/派发字段是增量字段：旧记录读出来没有这一层，就当作普通
-            // （顶层）会话，不让一个无法识别的 origin 或脏 id 变成列表里的幽灵分支。
-            origin:
-              session.origin === 'fork'
-                ? 'fork'
-                : session.origin === 'child'
-                  ? 'child'
-                  : undefined,
-            parentSessionId:
-              typeof session.parentSessionId === 'string' && session.parentSessionId
-                ? session.parentSessionId
-                : undefined,
-            forkedFromTurnId:
-              typeof session.forkedFromTurnId === 'string' && session.forkedFromTurnId
-                ? session.forkedFromTurnId
-                : undefined,
-            // Unknown/absent choices fall back to the mode default; recorded
-            // names are kept as-is here and pruned against the live catalog on
-            // every send.
-            mcp:
-              session.mcp === undefined
-                ? defaultMcpChoice(mode)
-                : normalizeMcpSessionChoice(session.mcp),
-            // 对话指定技能是增量字段；脏值清洗同项目引用。
-            skillPins: sanitizeNameList(session.skillPins),
-            // 子会话档位是增量字段：只认两个合法值，其它一律当没写过（按
-            // 「普通会话」处理），不让磁盘手误变成一条奇怪的授权规则。
-            childWriteScope:
-              session.childWriteScope === 'readonly' || session.childWriteScope === 'project-write'
-                ? session.childWriteScope
-                : undefined,
-            // 会话级顾问是增量字段：只认非空字符串，脏值当没写过。
-            expertId:
-              typeof session.expertId === 'string' && session.expertId
-                ? session.expertId
-                : undefined,
-          }
-        }),
-      }
-    } catch {
+      return data
+    } catch (error) {
+      this.markCorrupt(error)
       return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
     }
   }
 
+  /** 解析失败：保留原件副本并进入只读降级，绝不用空数据覆盖。 */
+  private markCorrupt(error: unknown): void {
+    this.health = 'corrupt'
+    this.loadError = error instanceof Error ? error.message : String(error)
+    try {
+      const preserved = `${this.storePath}.corrupt-${Date.now()}`
+      copyFileSync(this.storePath, preserved)
+      this.corruptPath = preserved
+      // 兜底再留一份同名后缀：即使后续有代码误写，也有独立副本。
+    } catch {
+      this.corruptPath = this.storePath
+    }
+  }
+
+  /** 校验并清洗解析结果；结构性异常返回 null。 */
+  private sanitize(parsed: unknown): StoreShape | null {
+    if (typeof parsed !== 'object' || parsed === null) return null
+    const record = parsed as Partial<StoreShape>
+    if (record.projects !== undefined && !Array.isArray(record.projects)) return null
+    if (record.sessions !== undefined && !Array.isArray(record.sessions)) return null
+    const raw = record as StoreShape
+    return {
+      version: 1,
+      legacyMigrated: record.legacyMigrated === true,
+      projects: Array.isArray(raw.projects)
+        ? raw.projects.map((project) => ({
+            ...project,
+            skillRefs: sanitizeNameList((project as ProjectRecord).skillRefs),
+          }))
+        : [],
+      sessions: (Array.isArray(raw.sessions) ? raw.sessions : []).map((session) => {
+        const mode: SessionMode = session.mode === 'chat' ? 'chat' : 'agent'
+        const legacy = session as SessionRecord & { order?: unknown }
+        delete legacy.order
+        return {
+          ...legacy,
+          mode,
+          starred: session.starred === true ? true : undefined,
+          origin:
+            session.origin === 'fork'
+              ? 'fork'
+              : session.origin === 'child'
+                ? 'child'
+                : undefined,
+          parentSessionId:
+            typeof session.parentSessionId === 'string' && session.parentSessionId
+              ? session.parentSessionId
+              : undefined,
+          forkedFromTurnId:
+            typeof session.forkedFromTurnId === 'string' && session.forkedFromTurnId
+              ? session.forkedFromTurnId
+              : undefined,
+          mcp:
+            session.mcp === undefined
+              ? defaultMcpChoice(mode)
+              : normalizeMcpSessionChoice(session.mcp),
+          skillPins: sanitizeNameList(session.skillPins),
+          childWriteScope:
+            session.childWriteScope === 'readonly' || session.childWriteScope === 'project-write'
+              ? session.childWriteScope
+              : undefined,
+          expertId:
+            typeof session.expertId === 'string' && session.expertId
+              ? session.expertId
+              : undefined,
+        }
+      }),
+    }
+  }
+
   private flush(): void {
+    if (this.health === 'corrupt') {
+      throw new Error('项目索引已损坏，请先在恢复向导中恢复')
+    }
+    mkdirSync(dirname(this.storePath), { recursive: true })
+    // 保留上一次成功内容作为副本：先备份上一份，再原子写入新内容。
+    if (existsSync(this.storePath)) {
+      try {
+        copyFileSync(this.storePath, this.backupPath)
+      } catch {
+        // 备份失败不阻断正常写入；恢复入口会如实报告没有可用副本。
+      }
+    }
+    writeJsonFileAtomic(this.storePath, this.data)
+  }
+
+  /** 恢复流程专用：直接把给定内容写回索引，不给损坏文件生成备份。 */
+  private writeDirect(): void {
+    mkdirSync(dirname(this.storePath), { recursive: true })
     writeJsonFileAtomic(this.storePath, this.data)
   }
 }
+
+function safeMtime(path: string): number {
+  try {
+    return statSync(path).mtimeMs
+  } catch {
+    return Date.now()
+  }
+}
+
+/** 从事件日志提取标题/模型/起止时间，不依赖 SessionLog 的完整分支逻辑。 */
+function readSessionSummary(eventsPath: string): {
+  title?: string
+  modelId?: string
+  firstAt?: number
+  lastAt?: number
+} {
+  let title: string | undefined
+  let modelId: string | undefined
+  let firstAt: number | undefined
+  let lastAt: number | undefined
+  let text: string
+  try {
+    text = readFileSync(eventsPath, 'utf8')
+  } catch {
+    return {}
+  }
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    let event: Record<string, unknown>
+    try {
+      event = JSON.parse(line) as Record<string, unknown>
+    } catch {
+      continue
+    }
+    const at = typeof event.at === 'number' ? event.at : undefined
+    if (at !== undefined) {
+      if (firstAt === undefined || at < firstAt) firstAt = at
+      if (lastAt === undefined || at > lastAt) lastAt = at
+    }
+    if (event.type === 'turn/start' && typeof event.input === 'string' && !title) {
+      const trimmed = event.input.trim().replace(/\s+/g, ' ')
+      if (trimmed) title = trimmed.length > 30 ? `${trimmed.slice(0, 30)}…` : trimmed
+    }
+    if (typeof event.modelId === 'string' && event.modelId) modelId = event.modelId
+  }
+  return {
+    ...(title ? { title } : {}),
+    ...(modelId ? { modelId } : {}),
+    ...(firstAt !== undefined ? { firstAt } : {}),
+    ...(lastAt !== undefined ? { lastAt } : {}),
+  }
+}
+
+/** Pi transcript 头部记录着会话的工作目录，用它把会话重新挂回项目。 */
+function readSessionCwd(sessionDir: string): string | undefined {
+  const piDir = join(sessionDir, 'pi')
+  if (!existsSync(piDir)) return undefined
+  const candidates: string[] = []
+  try {
+    const pointer = JSON.parse(readFileSync(join(piDir, 'current.json'), 'utf8')) as { path?: unknown }
+    if (typeof pointer.path === 'string' && existsSync(pointer.path)) candidates.push(pointer.path)
+  } catch {
+    // 没有指针时退回扫描目录里的 transcript 文件。
+  }
+  try {
+    for (const name of readdirSync(piDir)) {
+      if (name.endsWith('.jsonl')) candidates.push(join(piDir, name))
+    }
+  } catch {
+    // 忽略不可读的 pi 目录。
+  }
+  for (const file of candidates) {
+    try {
+      const firstLine = readFileSync(file, 'utf8').split('\n')[0]
+      if (!firstLine) continue
+      const header = JSON.parse(firstLine) as { cwd?: unknown }
+      if (typeof header.cwd === 'string' && header.cwd) return header.cwd
+    } catch {
+      continue
+    }
+  }
+  return undefined
+}
+
+export type { StoreRebuildCandidate }
+export type { SessionInfo }
+
 
 /** MCP default for a session that never chose one. */
 export function defaultMcpChoice(mode: SessionMode): McpSessionChoice {

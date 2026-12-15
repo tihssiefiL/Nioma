@@ -5,6 +5,7 @@ import type {
   ChangedFile,
   ChannelPublic,
   FileNode,
+  RevertFilePlan,
   ToolStep,
   TurnDeliverable,
   TurnInteraction,
@@ -111,6 +112,7 @@ import {
 import { Markdown } from './Markdown'
 import { MessageAttachments, TurnDeliverables, TurnInteractions, statusLabel } from './TurnMeta'
 import { ChangeItems, TurnChanges } from './ChangeItems'
+import { RevertConflictDialog } from './RevertConflictDialog'
 import { ThinkingStepsFlow, TurnClock } from './ToolActivity'
 import { ComposerToolbar } from './ComposerToolbar'
 import {
@@ -824,6 +826,11 @@ export function ChatView(): React.JSX.Element {
   }
 
   const [reverting, setReverting] = useState<string | null>(null)
+  const [revertConflict, setRevertConflict] = useState<{
+    turnId: string
+    path?: string
+    plans: RevertFilePlan[]
+  } | null>(null)
   const [copied, setCopied] = useState<{ id: string; ok: boolean } | null>(null)
   // 分叉中的消息 id：按钮要禁用，避免双击掉下两条一模一样的会话。
   const [forking, setForking] = useState<string | null>(null)
@@ -1591,15 +1598,66 @@ export function ChatView(): React.JSX.Element {
     }
   }
 
-  async function revert(turnId: string, path: string): Promise<void> {
+  async function revert(
+    turnId: string,
+    path: string,
+    strategy?: 'overwrite' | 'merge',
+  ): Promise<void> {
     if (reverting || !activeSessionId) return
     const revertKey = `${turnId}:${path}`
     setReverting(revertKey)
     try {
-      const result = await window.nioma.session.revert(activeSessionId, turnId, path)
+      if (!strategy) {
+        const preview = await window.nioma.session.revertPreview(activeSessionId, turnId, path)
+        const plan = preview.files[0]
+        if (plan && plan.status !== 'clean') {
+          setRevertConflict({ turnId, path, plans: [plan] })
+          return
+        }
+      }
+      const result = await window.nioma.session.revert(
+        activeSessionId,
+        turnId,
+        path,
+        strategy ? { strategy } : {},
+      )
+      if (result.status !== 'reverted') {
+        if (result.conflict) setRevertConflict({ turnId, path, plans: [result.conflict] })
+        return
+      }
+      setRevertConflict(null)
       updateSessionChat(activeSessionId, (state) => updateTurnChanges(state, turnId, result.changes))
       // Reverting a generated file deletes it on disk. The side panel keeps its
       // own cached tree, so tell it the session files changed.
+      notifyAttachmentsChanged(activeSessionId)
+    } catch (cause) {
+      updateSessionChat(activeSessionId, (state) => ({
+        ...state,
+        error: formatIpcError(cause, '撤销失败'),
+      }))
+    } finally {
+      setReverting(null)
+    }
+  }
+
+  async function revertTurn(turnId: string, strategy?: 'overwrite' | 'merge'): Promise<void> {
+    if (reverting || !activeSessionId) return
+    setReverting(`turn:${turnId}`)
+    try {
+      const result = await window.nioma.session.revertTurn(
+        activeSessionId,
+        turnId,
+        strategy ? { strategy } : {},
+      )
+      if (result.status !== 'reverted' && result.status !== 'nothing') {
+        setRevertConflict({
+          turnId,
+          plans: result.files.filter((plan) => plan.status !== 'clean'),
+        })
+        return
+      }
+      setRevertConflict(null)
+      updateSessionChat(activeSessionId, (state) => updateTurnChanges(state, turnId, result.changes))
       notifyAttachmentsChanged(activeSessionId)
     } catch (cause) {
       updateSessionChat(activeSessionId, (state) => ({
@@ -1768,6 +1826,7 @@ export function ChatView(): React.JSX.Element {
                   reverting={reverting}
                   disabled={status === 'streaming'}
                   onRevert={(turnId, path) => void revert(turnId, path)}
+                  onRevertTurn={(turnId) => void revertTurn(turnId)}
                   rootPath={activeProject?.root}
                   onOpenFile={openChangedFile}
                   onFileMenu={changedFileMenu}
@@ -2196,6 +2255,28 @@ export function ChatView(): React.JSX.Element {
           onClose={() => setGallery(null)}
         />
       ) : null}
+      <RevertConflictDialog
+        open={revertConflict !== null}
+        plans={revertConflict?.plans ?? []}
+        busy={reverting !== null}
+        canMergeAll={
+          (revertConflict?.plans.length ?? 0) > 0 &&
+          revertConflict!.plans.every((plan) => plan.canMerge === true)
+        }
+        onClose={() => setRevertConflict(null)}
+        onOverwrite={() =>
+          revertConflict &&
+          void (revertConflict.path
+            ? revert(revertConflict.turnId, revertConflict.path, 'overwrite')
+            : revertTurn(revertConflict.turnId, 'overwrite'))
+        }
+        onMerge={() =>
+          revertConflict &&
+          void (revertConflict.path
+            ? revert(revertConflict.turnId, revertConflict.path, 'merge')
+            : revertTurn(revertConflict.turnId, 'merge'))
+        }
+      />
     </section>
   )
 }

@@ -193,6 +193,10 @@ export const SESSION_IPC = {
   /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */
   SET_STARRED: 'session:setStarred',
   REVERT: 'session:revert',
+  /** 撤销前预览：当前文件是否仍等于 Agent 写出的版本、差异与可合并结果。 */
+  REVERT_PREVIEW: 'session:revertPreview',
+  /** 按轮次整体撤销：先校验该轮全部改动，再逐项还原。 */
+  REVERT_TURN: 'session:revertTurn',
   TODO_LIST: 'session:todoList',
   TODO_ADD: 'session:todoAdd',
   TODO_TOGGLE: 'session:todoToggle',
@@ -215,9 +219,54 @@ export const SESSION_PUSH = {
   TASK_PROGRESS: 'session:taskProgress',
 } as const
 
+export type RevertConflictReason = 'modified' | 'missing' | 'unverified' | 'backup-missing'
+
+/** 单个文件撤销前的判定结果。 */
+export interface RevertFilePlan {
+  path: string
+  /** 无冲突时会执行的动作：还原到备份内容或删除新建文件。 */
+  action: 'restore' | 'delete'
+  status: 'clean' | 'conflict' | 'unverified'
+  reason?: RevertConflictReason
+  /** 当前磁盘内容与目标内容的 unified diff。 */
+  diff?: string
+  /** 当前磁盘内容；文件已不存在时为 null。 */
+  currentText?: string | null
+  /** 还原后的目标内容；新建文件为 null。 */
+  targetText?: string | null
+  /** 无冲突的三方合并结果（base=Agent 写入前，ours=当前磁盘，theirs=Agent 写入后）。 */
+  mergeText?: string | null
+  canMerge?: boolean
+}
+
+export interface RevertPreview {
+  turnId: string
+  files: RevertFilePlan[]
+}
+
+/** abort 只报告冲突；overwrite 强制还原；merge 在可合并时写入三方合并结果。 */
+export type RevertStrategy = 'abort' | 'overwrite' | 'merge'
+
+export interface RevertOptions {
+  strategy?: RevertStrategy
+}
+
 export interface RevertResult {
   turnId: string
   changes: ChangedFile[]
+  status: 'reverted' | 'conflict' | 'unverified'
+  /** 冲突或无法校验时返回的单个文件判定；成功时无。 */
+  conflict?: RevertFilePlan
+  /** 撤销前保存当前内容的快照路径（供事后找回）。 */
+  snapshotPath?: string
+}
+
+export interface RevertTurnResult {
+  turnId: string
+  changes: ChangedFile[]
+  status: 'reverted' | 'conflict' | 'unverified' | 'nothing'
+  /** 每个文件（或前几个冲突文件）的判定结果。 */
+  files: RevertFilePlan[]
 }
 
 /**

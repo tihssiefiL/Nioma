@@ -77,8 +77,7 @@ export class AgentRuntimeClient {
 
   /** Cancel one run by id (children are cancelled by their own owners). */
   async cancelRun(runId: string): Promise<void> {
-    const sessionId = this.runSessions.get(runId)
-    if (sessionId) this.forget(sessionId, runId)
+    // 映射保留到终态事件：启动中的任务也要能找到 runId 才能被取消/再次停止。
     await this.request('cancelRun', { runId })
   }
 

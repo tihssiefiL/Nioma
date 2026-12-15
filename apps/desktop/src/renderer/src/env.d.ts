@@ -54,11 +54,17 @@ import type {
   UpdateDownloadPush,
   ProjectCreateInput,
   ProjectInfo,
+  StoreRebuildCandidate,
+  StoreRecoveryStatus,
+  StoreHealth,
   ProjectParentPick,
   Schedule,
   ScheduleInput,
   ReferenceTreeEntry,
+  RevertOptions,
+  RevertPreview,
   RevertResult,
+  RevertTurnResult,
   RuntimeEvent,
   SessionCreateInput,
   SessionExportResult,
@@ -288,7 +294,18 @@ declare global {
         setArchived(sessionId: string, archived: boolean): Promise<SessionInfo>
         /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */
         setStarred(sessionId: string, starred: boolean): Promise<SessionInfo>
-        revert(sessionId: string, turnId: string, path: string): Promise<RevertResult>
+        revert(
+          sessionId: string,
+          turnId: string,
+          path: string,
+          options?: RevertOptions,
+        ): Promise<RevertResult>
+        revertPreview(sessionId: string, turnId: string, path: string): Promise<RevertPreview>
+        revertTurn(
+          sessionId: string,
+          turnId: string,
+          options?: RevertOptions,
+        ): Promise<RevertTurnResult>
         todos: {
           list(sessionId: string): Promise<TodoItem[]>
           add(sessionId: string, text: string): Promise<TodoItem>
@@ -326,6 +343,13 @@ declare global {
         /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
         setSkillRefs(id: string, names: string[]): Promise<ProjectInfo>
         setArchived(id: string, archived: boolean): Promise<ProjectInfo>
+      }
+      storeRecovery: {
+        status(): Promise<StoreRecoveryStatus>
+        restoreBackup(): Promise<StoreRecoveryStatus>
+        previewRebuild(): Promise<StoreRebuildCandidate>
+        applyRebuild(): Promise<StoreRecoveryStatus>
+        onChanged(listener: () => void): () => void
       }
       channels: {
         list(): Promise<ChannelPublic[]>

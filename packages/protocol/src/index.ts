@@ -99,7 +99,12 @@ export {
   DELEGATION_OUTPUT_CHAR_LIMIT,
   DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT,
 } from './agent'
-export { PROJECT_IPC } from './project'
+export { PROJECT_IPC, STORE_RECOVERY_IPC } from './project'
+export type {
+  StoreHealth,
+  StoreRebuildCandidate,
+  StoreRecoveryStatus,
+} from './project'
 export { collectChildSessionIds } from './project'
 export {
   assertGitPreferences,
@@ -155,7 +160,13 @@ export type {
 export { isSessionTaskStatus, SESSION_FORMAT_VERSION, SESSION_IPC, SESSION_PUSH, SESSION_TASK_STATUSES, THINKING_CHAR_LIMIT } from './session'
 export type {
   PersistedTurnStatus,
+  RevertConflictReason,
+  RevertFilePlan,
+  RevertOptions,
+  RevertPreview,
   RevertResult,
+  RevertStrategy,
+  RevertTurnResult,
   SessionForkInput,
   SessionLogHeader,
   SessionRemoveResult,

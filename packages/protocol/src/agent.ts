@@ -38,6 +38,12 @@ export interface ChangedFile {
   isNew?: boolean
   /** Absolute path of the pre-turn backup; null/undefined for new files. */
   backupPath?: string | null
+  /** SHA-256 of the file before the agent wrote it (null for new files). */
+  beforeHash?: string | null
+  /** SHA-256 of the content written by the agent; used to detect later edits. */
+  afterHash?: string
+  /** Absolute path of the post-write snapshot; null/undefined for legacy records. */
+  afterBackupPath?: string | null
   /** True once the user has reverted this change. */
   reverted?: boolean
 }

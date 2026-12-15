@@ -59,7 +59,14 @@ export class ScheduleStore {
     const current = this.items.find((item) => item.id === id)
     if (!current) throw new Error('定时任务不存在，请刷新列表')
 
-    const merged: ScheduleInput = { ...current, ...patch }
+    // 换项目：旧会话属于原项目，必须解绑，否则新指令仍会在旧项目的工作目录执行。
+    const projectChanged =
+      typeof patch.projectId === 'string' && patch.projectId !== '' && patch.projectId !== current.projectId
+    const merged: ScheduleInput = {
+      ...current,
+      ...patch,
+      ...(projectChanged ? { sessionId: undefined } : {}),
+    }
     const error = validateScheduleInput(merged)
     if (error) throw new Error(error)
 
@@ -77,6 +84,8 @@ export class ScheduleStore {
             ? current.nextRunAt
             : nextRunAt(merged, now),
     }
+    // 换项目时清掉旧项目的会话绑定（normalize 省略字段，需要显式删除）。
+    if (projectChanged) delete next.sessionId
     this.items = this.items.map((item) => (item.id === id ? next : item))
     this.save()
     return { ...next, history: [...next.history] }

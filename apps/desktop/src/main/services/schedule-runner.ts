@@ -36,7 +36,9 @@ export async function startScheduledRun(
   const project = deps.store.getProject(schedule.projectId)
   if (!project) throw new Error('绑定项目已不存在，请重新导入')
 
-  const existing = schedule.sessionId ? deps.store.getSession(schedule.sessionId) : undefined
+  const cached = schedule.sessionId ? deps.store.getSession(schedule.sessionId) : undefined
+  // 防御：旧会话必须属于当前绑定项目，项目改过但残留旧会话时新建一段。
+  const existing = cached && cached.projectId === project.id ? cached : undefined
   const channelId = schedule.channelId ?? existing?.channelId ?? deps.channelService.list()[0]?.id
   if (!channelId) throw new Error('还没有配置模型渠道')
 
