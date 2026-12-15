@@ -34,6 +34,31 @@ export function readonlyChildToolPolicy(policy?: AgentToolPolicy): AgentToolPoli
   }
 }
 
+/**
+ * 项目可写（带方案门禁）的子会话必须能拿到的解锁工具。
+ *
+ * 门禁（`withPlanGate`）会拦下 write/edit 并提示模型调用 `propose_plan`
+ * 解锁；白名单若把这个工具滤掉，就构成「门禁要求交方案、交方案的钥匙
+ * 不存在」的死锁——子会话只能反复报告 PLAN_REQUIRED 而写不了任何文件。
+ * 门禁由 `planApproval` 决定，与 allow 列表来自不同来源（计划 JSON 的
+ * `allowedTools`、专家模板），所以这里以函数形式把不变量钉住：
+ * 门禁开启 ⇒ 解锁工具必须在场。
+ */
+export const PLAN_GATE_REQUIRED_TOOLS: readonly string[] = ['propose_plan']
+
+/**
+ * 给带方案门禁的子会话补齐解锁工具。
+ *
+ * 只在 allow 列表存在时才需要合并：allow 为空表示未启用白名单收窄，
+ * 注册集合里的 propose_plan 本来就可见。deny 与门禁语义不冲突——
+ * 调用方显式 deny propose_plan 的场景不存在（那是主动制造死锁），
+ * 这里不处理。
+ */
+export function withPlanGateTools(policy?: AgentToolPolicy): AgentToolPolicy | undefined {
+  if (!policy?.allow) return policy
+  return { ...policy, allow: [...new Set([...policy.allow, ...PLAN_GATE_REQUIRED_TOOLS])] }
+}
+
 /** 按会话档位给出工具策略；项目可写的子会话不额外收窄。 */
 export function childScopeToolPolicy(
   scope: ChildWriteScope | undefined,

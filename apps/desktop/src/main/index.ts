@@ -761,6 +761,8 @@ app.whenReady().then(() => {
       })
     },
   })
+  // 后置注入（delegation 建得更早）：让派发的子会话继承父会话的完全自动模式。
+  delegation.setInteractions(interactions)
   runtime.onHostRequest(async (request) => {
     switch (request.method) {
       case 'webSearch':

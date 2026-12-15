@@ -24,7 +24,16 @@ import type { SessionLog } from './session-log'
 import type { SessionTaskStore } from './session-task-store'
 import type { SkillStore } from './skill-store'
 import type { ProjectTodoStore } from './project-todo-store'
-import { readonlyChildToolPolicy } from './child-session-policy'
+import { readonlyChildToolPolicy, withPlanGateTools } from './child-session-policy'
+
+/**
+ * Delegation 只用到的交互 broker 切面。按结构类型声明，避免为传一个
+ * “父会话全自动状态往下带”而引入对 InteractionBroker 实现的编译依赖。
+ */
+export interface DelegationInteractions {
+  isAutoMode(sessionId: string): boolean
+  setAutoMode(sessionId: string, enabled: boolean): boolean
+}
 
 /** The slice of the runtime a delegation needs; tests substitute a fake. */
 export interface DelegationRuntime {
@@ -36,6 +45,8 @@ export interface DelegationDeps {
   store: ProjectSessionStore
   sessionLog: SessionLog
   runtime: DelegationRuntime
+  /** 完全自动模式继承用。生产里由 index.ts 在 broker 建好后注入；测试可省略。 */
+  interactions?: DelegationInteractions
   channels: ChannelService
   memory: MemoryStore
   skills: SkillStore
@@ -115,6 +126,15 @@ export class DelegationService {
   private readonly byParentRun = new Map<string, Set<string>>()
 
   constructor(private readonly deps: DelegationDeps) {}
+
+  /**
+   * 后置注入交互 broker：broker 在本服务之后创建（主进程初始化顺序），
+   * 和 attachmentService 的后置注入是同一个模式。注入前派发的子会话
+   * 不继承全自动，等价于父会话没开。
+   */
+  setInteractions(interactions: DelegationInteractions): void {
+    this.deps.interactions = interactions
+  }
 
   private now(): number {
     return (this.deps.now ?? Date.now)()
@@ -396,10 +416,19 @@ export class DelegationService {
     },
   ): Promise<void> {
     const readonly = args.policy.writeScope === 'readonly'
+    // 全自动继承：父会话开着“完全自动”时，子会话同享——否则长任务里的
+    // 审批/方案弹窗会绕过用户已经关掉问询的承诺。派发那一刻取快照：
+    // 之后父会话的开关变化不追改正在跑的子会话，用户也不会被“已经答过
+    // 不问”的会话突然重新问起。会话删除时 broker 的 clearSession 会一并清掉。
+    if (this.deps.interactions?.isAutoMode(args.parentSessionId)) {
+      this.deps.interactions.setAutoMode(child.childSessionId, true)
+    }
     // 只读档位总是带策略（即使调用方没给，也要拿掉写类工具）。
+    // 写档位开启方案门禁（下面 planApproval: !readonly），allow 白名单
+    // 必须包含 propose_plan，否则子会话被门禁拦住却拿不到解锁工具。
     const toolPolicy = readonly
       ? readonlyChildToolPolicy(args.policy.toolPolicy)
-      : args.policy.toolPolicy
+      : withPlanGateTools(args.policy.toolPolicy)
     try {
       const { runId } = await this.deps.runtime.startRun({
         sessionId: child.childSessionId,

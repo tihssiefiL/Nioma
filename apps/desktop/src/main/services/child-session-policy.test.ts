@@ -6,6 +6,7 @@ import {
   childSendBlockReason,
   readonlyChildToolPolicy,
   restrictGrantsToRead,
+  withPlanGateTools,
 } from './child-session-policy'
 
 describe('childSendBlockReason', () => {
@@ -75,5 +76,26 @@ describe('tool policy', () => {
     expect(policy.deny).toEqual(expect.arrayContaining(['web_fetch', 'write', 'edit']))
     // 去重：同一项不能出现两次。
     expect(new Set(policy.deny).size).toBe(policy.deny?.length)
+  })
+})
+
+describe('withPlanGateTools', () => {
+  it('injects propose_plan into a plan-declared allow list', () => {
+    // 协调者计划里的 allowedTools 从不包含 propose_plan；门禁开着时
+    // 缺了它就是死锁。这里就是那次真实故障的形状。
+    const policy = withPlanGateTools({ allow: ['read', 'grep', 'write', 'edit', 'bash'] })
+    expect(policy?.allow).toContain('propose_plan')
+    expect(policy?.allow).toContain('write')
+  })
+
+  it('deduplicates when the caller already listed propose_plan', () => {
+    const policy = withPlanGateTools({ allow: ['read', 'propose_plan'] })
+    expect(policy?.allow?.filter((tool) => tool === 'propose_plan')).toHaveLength(1)
+  })
+
+  it('leaves a policy without an allow list untouched', () => {
+    // 没有 allow 就没有白名单收窄，propose_plan 本来就注册可见。
+    expect(withPlanGateTools(undefined)).toBeUndefined()
+    expect(withPlanGateTools({ deny: ['web_fetch'] })).toEqual({ deny: ['web_fetch'] })
   })
 })
