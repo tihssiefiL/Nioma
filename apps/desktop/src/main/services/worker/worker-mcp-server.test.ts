@@ -1,0 +1,229 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { DEFAULT_WORKER_CONFIG, type RuntimePayloadMap } from '@nioma/protocol'
+import { MemorySecretStore } from '../../storage/secret-store'
+import type { ChannelService } from '../channel-service'
+import { MemoryStore } from '../memory-store'
+import { ProjectSessionStore } from '../project-session-store'
+import { SessionLog } from '../session-log'
+import { SkillStore } from '../skill-store'
+import { WorkerAuth } from './worker-auth'
+import { WorkerConfigStore } from './worker-config-store'
+import { WorkerMcpServer } from './worker-mcp-server'
+import { WorkerService } from './worker-service'
+import { WorkerTaskStore } from './worker-task-store'
+
+let dir: string | null = null
+afterEach(() => {
+  if (dir) rmSync(dir, { recursive: true, force: true })
+  dir = null
+})
+
+async function setup() {
+  dir = mkdtempSync(join(tmpdir(), 'nioma-worker-mcp-'))
+  const root = join(dir, 'proj')
+  mkdirSync(root)
+  const projectStore = new ProjectSessionStore(join(dir, 'projects.json'))
+  const project = projectStore.createProject({ name: 'demo', root })
+  const configStore = new WorkerConfigStore(join(dir, 'worker-config.json'))
+  configStore.saveConfig({
+    ...DEFAULT_WORKER_CONFIG,
+    enabled: true,
+    allowedProjectIds: [project.id],
+  })
+  const taskStore = new WorkerTaskStore(join(dir, 'worker-tasks.json'))
+  const auth = new WorkerAuth(new MemorySecretStore())
+  const sessionLog = new SessionLog(join(dir, 'sessions'))
+  const memoryStore = new MemoryStore(join(dir, 'memory.json'))
+  const skillStore = new SkillStore({
+    skillsDir: join(dir, 'skills'),
+    usagePath: join(dir, 'skill-usage.jsonl'),
+    indexPath: join(dir, 'skills-index.json'),
+  })
+  const channelService = {
+    list: () => [{ id: 'ch1' }],
+    getTarget: () => ({ provider: 'deepseek', baseUrl: 'https://example.test', models: ['m1'], apiKey: 'k' }),
+  } as unknown as ChannelService
+  const runtime = {
+    startRun: async (_payload: RuntimePayloadMap['startRun']) => ({ runId: `run-${Math.random()}` }),
+    cancelRun: async () => undefined,
+  }
+  const service = new WorkerService({
+    configStore,
+    tasks: taskStore,
+    auth,
+    store: projectStore,
+    channelService,
+    sessionLog,
+    memoryStore,
+    skillStore,
+    runtime,
+    interactions: {
+      isAutoMode: () => false,
+      setAutoMode: () => true,
+    },
+  })
+  const server = new WorkerMcpServer(service, '0.0.0-test')
+  await server.start(0)
+  const address = server.status().address
+  const { client, token } = service.createClient('codex')
+  return { project, service, server, address, client, token }
+}
+
+async function rpc(
+  address: string,
+  token: string | null,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; json: any }> {
+  const response = await fetch(address, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...headers,
+    },
+    body: JSON.stringify(body),
+  })
+  const text = await response.text()
+  return { status: response.status, json: text ? JSON.parse(text) : null }
+}
+
+describe('WorkerMcpServer', () => {
+  it('rejects missing or invalid bearer tokens and foreign Host headers', async () => {
+    const ctx = await setup()
+    try {
+      const noToken = await rpc(ctx.address, null, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+      expect(noToken.status).toBe(401)
+      const badToken = await rpc(ctx.address, 'not-a-token', { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+      expect(badToken.status).toBe(401)
+      // fetch 不允许覆盖 Host，用 node:http 发一个伪造 Host 的请求。
+      const port = Number(new URL(ctx.address).port)
+      const badHostStatus = await new Promise<number>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port,
+            path: '/mcp',
+            method: 'POST',
+            headers: {
+              host: 'evil.example',
+              'content-type': 'application/json',
+              authorization: `Bearer ${ctx.token}`,
+            },
+          },
+          (res) => {
+            res.resume()
+            resolve(res.statusCode ?? 0)
+          },
+        )
+        req.on('error', reject)
+        req.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }))
+      })
+      expect(badHostStatus).toBe(403)
+    } finally {
+      await ctx.server.stop()
+    }
+  })
+
+  it('handles initialize, tools/list and a full task round-trip over HTTP', async () => {
+    const ctx = await setup()
+    try {
+      const init = await rpc(ctx.address, ctx.token, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18' },
+      })
+      expect(init.status).toBe(200)
+      expect(init.json.result.protocolVersion).toBe('2025-06-18')
+      expect(init.json.result.serverInfo.name).toBe('nioma-worker')
+
+      const notified = await fetch(ctx.address, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${ctx.token}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      })
+      expect(notified.status).toBe(202)
+
+      const list = await rpc(ctx.address, ctx.token, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
+      const names = list.json.result.tools.map((tool: { name: string }) => tool.name)
+      expect(names).toEqual(
+        expect.arrayContaining([
+          'list_projects',
+          'list_workers',
+          'create_task',
+          'list_tasks',
+          'get_task',
+          'get_task_result',
+          'send_message',
+          'cancel_task',
+          'retry_task',
+          'get_changes',
+        ]),
+      )
+
+      const projects = await rpc(ctx.address, ctx.token, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'list_projects', arguments: {} },
+      })
+      expect(projects.json.result.structuredContent.projects[0].id).toBe(ctx.project.id)
+
+      const created = await rpc(ctx.address, ctx.token, {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'create_task',
+          arguments: {
+            projectId: ctx.project.id,
+            title: '实现登录页面',
+            description: '根据设计规范实现',
+            acceptanceCriteria: ['通过单元测试'],
+          },
+        },
+      })
+      const taskId = created.json.result.structuredContent.taskId as string
+      expect(taskId).toMatch(/^wt-/)
+
+      const fetched = await rpc(ctx.address, ctx.token, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: { name: 'get_task', arguments: { taskId } },
+      })
+      expect(fetched.json.result.structuredContent.title).toBe('实现登录页面')
+
+      // 项目未授权时工具返回 isError 而不是协议错误。
+      const denied = await rpc(ctx.address, ctx.token, {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'create_task',
+          arguments: { projectId: 'nope', title: 'x', description: 'y' },
+        },
+      })
+      expect(denied.json.result.isError).toBe(true)
+      expect(denied.json.result.content[0].text).toContain('项目未授权')
+
+      const cancelled = await rpc(ctx.address, ctx.token, {
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: { name: 'cancel_task', arguments: { taskId } },
+      })
+      expect(['cancelled', 'running', 'queued']).toContain(cancelled.json.result.structuredContent.status)
+    } finally {
+      await ctx.server.stop()
+    }
+  })
+})

@@ -10681,3 +10681,161 @@ body.is-resizing .workspace {
   font-size: 10.5px;
   line-height: 16px;
 }
+
+/* --- Worker mode（设置 → 外部接管） -------------------------------------------------- */
+.worker-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.worker-kv-row {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  gap: 12px;
+  align-items: center;
+  font-size: 13px;
+}
+
+.worker-kv-label {
+  color: var(--text-muted);
+}
+
+.worker-kv-value {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  word-break: break-all;
+}
+
+.worker-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.worker-status::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--text-dim);
+}
+
+.worker-status.is-on {
+  color: var(--accent);
+}
+
+.worker-status.is-on::before {
+  background: var(--accent);
+}
+
+.worker-subsection {
+  margin-top: 18px;
+}
+
+.worker-subsection h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.worker-snippet-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.worker-snippet {
+  margin: 0 0 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.worker-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.worker-switches {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.worker-save-row {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.worker-token-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.worker-token {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-input);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.worker-task-result {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-input);
+  font-size: 13px;
+}
+
+.worker-task-summary {
+  margin: 0 0 8px;
+  white-space: pre-wrap;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.worker-session-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.worker-turn-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+}

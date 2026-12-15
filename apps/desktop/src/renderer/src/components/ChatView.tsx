@@ -1736,6 +1736,13 @@ export function ChatView(): React.JSX.Element {
         </div>
       </header>
 
+      {activeSession?.workerTaskId ? (
+        <div className="alert">
+          本会话由外部 Agent 通过 MCP 下发（任务 {activeSession.workerTaskId}）。外部发起的消息标为「外部下发」，
+          你在这里的发言仍是普通用户消息；任务记录在「设置 → 外部接管」。
+        </div>
+      ) : null}
+
       {channels !== null && !selectedChannel ? (
         <div className="alert error">
           {activeSession?.channelId
@@ -1767,7 +1774,20 @@ export function ChatView(): React.JSX.Element {
             >
               <MessageAvatar role={message.role} />
               <div className="message-body">
-                <div className="message-role">{message.role === 'user' ? '你' : 'Nioma'}</div>
+                <div className="message-role">
+                  {message.role === 'user' ? (
+                    message.source === 'worker' ? (
+                      <>
+                        外部下发
+                        <span className="worker-turn-tag">MCP</span>
+                      </>
+                    ) : (
+                      '你'
+                    )
+                  ) : (
+                    'Nioma'
+                  )}
+                </div>
                 {message.role === 'assistant' ? (
                   <ThinkingStepsFlow
                     message={message}

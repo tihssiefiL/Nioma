@@ -97,6 +97,9 @@ import type {
   UiBootstrap,
   UiPrefs,
   UiPrefsPatch,
+  WorkerClient,
+  WorkerConfigSnapshot,
+  WorkerTask,
 } from '@nioma/protocol'
 
 export {}
@@ -263,6 +266,18 @@ declare global {
         remove(id: string): Promise<void>
         runNow(id: string): Promise<ScheduleRunNowResult>
         /** 定时触发不经过渲染层，列表靠这条推送刷新。 */
+        onChanged(listener: () => void): () => void
+      }
+      worker: {
+        status(): Promise<WorkerConfigSnapshot>
+        saveConfig(config: unknown): Promise<WorkerConfigSnapshot>
+        createClient(kind: string, name?: string): Promise<{ client: WorkerClient; token: string }>
+        revokeClient(clientId: string): Promise<boolean>
+        regenerateToken(clientId: string): Promise<{ client: WorkerClient; token: string } | null>
+        listTasks(): Promise<WorkerTask[]>
+        getTask(taskId: string): Promise<WorkerTask>
+        cancelTask(taskId: string): Promise<WorkerTask>
+        retryTask(taskId: string): Promise<WorkerTask>
         onChanged(listener: () => void): () => void
       }
       session: {

@@ -21,6 +21,8 @@ import {
   UPDATE_IPC,
   SCHEDULE_IPC,
   SCHEDULE_PUSH,
+  WORKER_IPC,
+  WORKER_PUSH,
   STORE_RECOVERY_IPC,
   SESSION_IPC,
   SESSION_PUSH,
@@ -90,6 +92,9 @@ import type {
   Schedule,
   ScheduleInput,
   ScheduleRunNowResult,
+  WorkerClient,
+  WorkerConfigSnapshot,
+  WorkerTask,
   ReferenceTreeEntry,
   RevertOptions,
   RevertPreview,
@@ -229,6 +234,33 @@ const api = {
       ipcRenderer.on(SCHEDULE_PUSH.CHANGED, handler)
       return () => {
         ipcRenderer.off(SCHEDULE_PUSH.CHANGED, handler)
+      }
+    },
+  },
+  worker: {
+    status: (): Promise<WorkerConfigSnapshot> => ipcRenderer.invoke(WORKER_IPC.STATUS),
+    saveConfig: (config: unknown): Promise<WorkerConfigSnapshot> =>
+      ipcRenderer.invoke(WORKER_IPC.SAVE_CONFIG, config),
+    createClient: (kind: string, name?: string): Promise<{ client: WorkerClient; token: string }> =>
+      ipcRenderer.invoke(WORKER_IPC.CREATE_CLIENT, kind, name),
+    revokeClient: (clientId: string): Promise<boolean> =>
+      ipcRenderer.invoke(WORKER_IPC.REVOKE_CLIENT, clientId),
+    regenerateToken: (
+      clientId: string,
+    ): Promise<{ client: WorkerClient; token: string } | null> =>
+      ipcRenderer.invoke(WORKER_IPC.REGENERATE_TOKEN, clientId),
+    listTasks: (): Promise<WorkerTask[]> => ipcRenderer.invoke(WORKER_IPC.LIST_TASKS),
+    getTask: (taskId: string): Promise<WorkerTask> =>
+      ipcRenderer.invoke(WORKER_IPC.GET_TASK, taskId),
+    cancelTask: (taskId: string): Promise<WorkerTask> =>
+      ipcRenderer.invoke(WORKER_IPC.CANCEL_TASK, taskId),
+    retryTask: (taskId: string): Promise<WorkerTask> =>
+      ipcRenderer.invoke(WORKER_IPC.RETRY_TASK, taskId),
+    onChanged: (listener: () => void): (() => void) => {
+      const handler = (): void => listener()
+      ipcRenderer.on(WORKER_PUSH.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(WORKER_PUSH.CHANGED, handler)
       }
     },
   },

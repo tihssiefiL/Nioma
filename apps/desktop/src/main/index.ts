@@ -44,6 +44,13 @@ import { SessionLog } from './services/session-log'
 import { recoverWriteJournals } from './services/write-recovery'
 import { registerSessionIpc } from './ipc/session'
 import { registerScheduleIpc, broadcastSchedules } from './ipc/schedule'
+import { broadcastWorkerChanged, registerWorkerIpc } from './ipc/worker'
+import { WorkerConfigStore } from './services/worker/worker-config-store'
+import { WorkerTaskStore } from './services/worker/worker-task-store'
+import { WorkerAuth } from './services/worker/worker-auth'
+import { WorkerService } from './services/worker/worker-service'
+import { WorkerMcpServer } from './services/worker/worker-mcp-server'
+import { createWorkerInteractionPolicy } from './services/worker/worker-policy'
 import { registerDiagnosticsIpc } from './ipc/diagnostics'
 import { registerUpdateIpc } from './ipc/update'
 import { collectDiagnostics } from './services/diagnostics'
@@ -355,12 +362,18 @@ app.whenReady().then(() => {
   cleanSpillDirs(join(getConfigDir(), 'spill'))
   cleanProcessRegistries(join(getConfigDir(), 'processes'), SPILL_MAX_AGE_MS)
 
-  const channelService = new ChannelService(new FileSecretStore())
+  const secretStore = new FileSecretStore()
+  const channelService = new ChannelService(secretStore)
   const projectStore = new ProjectSessionStore()
   const sessionLog = new SessionLog()
   // 异常退出后把已成功写入磁盘、但没赶在 turn/end 记下的改动补回轮次。
   recoverWriteJournals(join(getConfigDir(), 'backups'), sessionLog)
   const scheduleStore = new ScheduleStore()
+  const workerConfigStore = new WorkerConfigStore()
+  const workerTaskStore = new WorkerTaskStore()
+  const workerAuth = new WorkerAuth(secretStore)
+  let workerService: WorkerService | undefined
+  let workerMcpServer: WorkerMcpServer | undefined
   const fileService = new FileService()
   // Git 面板：服务只碰项目根，偏好独立落在 git.json，提交信息生成复用已有渠道。
   const gitPrefs = new GitPrefsStore()
@@ -744,8 +757,30 @@ app.whenReady().then(() => {
     for (const value of runSessions.values()) if (value === sessionId) return true
     return false
   }
+  /**
+   * 外部接管的受限自动策略：每次询问时按当前配置现算，改配置无需重建服务。
+   * 只对 restricted_auto 返回裁决；manual 返回 null（正常弹层），full_auto 走会话级自动模式。
+   */
+  const workerDecide = (request: HostRequest): { answer: unknown } | null => {
+    const policy = createWorkerInteractionPolicy(
+      workerConfigStore.getConfig().approvalPolicy,
+      (sessionId) => {
+        const session = projectStore.getSession(sessionId)
+        const project = session ? projectStore.getProject(session.projectId) : undefined
+        return project ? [project.root] : []
+      },
+    )
+    return policy?.(request) ?? null
+  }
   const interactions = new InteractionBroker({
-    emit: queueEvent,
+    emit: (event) => {
+      queueEvent(event)
+      // 交互事件经 broker 直接入队，不经过 runtime.onEvent：在这里同步任务状态。
+      if (event.type === 'interaction.requested' || event.type === 'interaction.resolved') {
+        workerService?.handleRunEvent(event)
+      }
+    },
+    decide: workerDecide,
     // 交互裁决同时进会话日志：导出/分叉/回退都能带走"这轮为什么被拒"，
     // 而按天分文件的审计日志做不到这一点。fail-safe 由 SessionLog 自己兜。
     onSettled: (record) => {
@@ -767,6 +802,38 @@ app.whenReady().then(() => {
   })
   // 后置注入（delegation 建得更早）：让派发的子会话继承父会话的完全自动模式。
   delegation.setInteractions(interactions)
+
+  // 外部接管：WorkerService 不依赖 MCP，HTTP 服务只是薄适配层。
+  workerService = new WorkerService({
+    configStore: workerConfigStore,
+    tasks: workerTaskStore,
+    auth: workerAuth,
+    store: projectStore,
+    channelService,
+    sessionLog,
+    memoryStore,
+    skillStore,
+    mcpStore,
+    todoStore,
+    taskStore,
+    runtime,
+    interactions,
+    serverStatus: () =>
+      workerMcpServer?.status() ?? { running: false, address: `http://127.0.0.1:${workerConfigStore.getConfig().port}/mcp` },
+    onChanged: () => broadcastWorkerChanged(),
+  })
+  workerMcpServer = new WorkerMcpServer(workerService, app.getVersion())
+  const syncWorkerServer = async (): Promise<void> => {
+    if (!workerMcpServer) return
+    const config = workerConfigStore.getConfig()
+    try {
+      if (config.enabled) await workerMcpServer.start(config.port)
+      else await workerMcpServer.stop()
+    } catch (error) {
+      // 启动失败原因由 serverStatus 写回设置页快照，不打断应用。
+      console.warn('[WorkerMcp] failed to sync server', error)
+    }
+  }
   runtime.onHostRequest(async (request) => {
     switch (request.method) {
       case 'webSearch':
@@ -892,6 +959,8 @@ app.whenReady().then(() => {
       // now, so dropping the turn-end beats writing into a phantom log.
       // 定时任务的那一轮也要结算，否则记录会永远停在“运行中”。
       scheduler.settle(event.runId, event.status === 'done')
+      // 外部接管任务：同一处结算，把结果写回任务记录并调度下一个排队任务。
+      workerService?.settleRun(event)
 
       if (sessionId) {
         sessionLog.appendTurnEnd(sessionId, {
@@ -1026,6 +1095,13 @@ app.whenReady().then(() => {
   })
   registerScheduleIpc(scheduleStore, scheduler)
   app.on('will-quit', () => scheduler.stop())
+
+  // 外部接管：IPC 与 HTTP MCP 服务；启动时按已保存配置决定是否监听。
+  registerWorkerIpc(workerService, syncWorkerServer)
+  void syncWorkerServer()
+  app.on('will-quit', () => {
+    void workerMcpServer?.stop()
+  })
 
   // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。
   registerUpdateIpc()

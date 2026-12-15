@@ -1,0 +1,346 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  DEFAULT_WORKER_CONFIG,
+  type RuntimeEvent,
+  type RuntimePayloadMap,
+  type WorkerConfig,
+} from '@nioma/protocol'
+import { MemorySecretStore } from '../../storage/secret-store'
+import type { ChannelService } from '../channel-service'
+import { MemoryStore } from '../memory-store'
+import { ProjectSessionStore } from '../project-session-store'
+import { SessionLog } from '../session-log'
+import { SkillStore } from '../skill-store'
+import { WorkerAuth } from './worker-auth'
+import { WorkerConfigStore } from './worker-config-store'
+import { WorkerService, type WorkerInteractions } from './worker-service'
+import { WorkerTaskStore } from './worker-task-store'
+
+let dir: string | null = null
+afterEach(() => {
+  vi.useRealTimers()
+  if (dir) rmSync(dir, { recursive: true, force: true })
+  dir = null
+})
+
+const flush = async (): Promise<void> => {
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+function setup(overrides: Partial<WorkerConfig> = {}) {
+  dir = mkdtempSync(join(tmpdir(), 'nioma-worker-'))
+  const root = join(dir, 'proj')
+  mkdirSync(root)
+  const projectStore = new ProjectSessionStore(join(dir, 'projects.json'))
+  const project = projectStore.createProject({ name: 'demo', root })
+  const configStore = new WorkerConfigStore(join(dir, 'worker-config.json'))
+  configStore.saveConfig({
+    ...DEFAULT_WORKER_CONFIG,
+    enabled: true,
+    allowedProjectIds: [project.id],
+    ...overrides,
+  })
+  const taskStore = new WorkerTaskStore(join(dir, 'worker-tasks.json'))
+  const auth = new WorkerAuth(new MemorySecretStore())
+  const sessionLog = new SessionLog(join(dir, 'sessions'))
+  const memoryStore = new MemoryStore(join(dir, 'memory.json'))
+  const skillStore = new SkillStore({
+    skillsDir: join(dir, 'skills'),
+    usagePath: join(dir, 'skill-usage.jsonl'),
+    indexPath: join(dir, 'skills-index.json'),
+  })
+  const channelService = {
+    list: () => [{ id: 'ch1' }],
+    getTarget: (id: string) =>
+      id === 'ch1'
+        ? { provider: 'deepseek', baseUrl: 'https://example.test', models: ['m1'], apiKey: 'k' }
+        : null,
+  } as unknown as ChannelService
+
+  let seq = 0
+  const runs: Array<{ runId: string; sessionId: string; input: string; payload: RuntimePayloadMap['startRun'] }> = []
+  const cancelled: string[] = []
+  const runtime = {
+    startRun: async (payload: RuntimePayloadMap['startRun']) => {
+      const runId = `run-${++seq}`
+      runs.push({ runId, sessionId: payload.sessionId, input: payload.input, payload })
+      return { runId }
+    },
+    cancelRun: async (runId: string) => {
+      cancelled.push(runId)
+    },
+  }
+  const autoModes = new Set<string>()
+  const interactions: WorkerInteractions = {
+    isAutoMode: (sessionId) => autoModes.has(sessionId),
+    setAutoMode: (sessionId, enabled) => {
+      if (enabled) autoModes.add(sessionId)
+      else autoModes.delete(sessionId)
+      return true
+    },
+  }
+  let changes = 0
+  const service = new WorkerService({
+    configStore,
+    tasks: taskStore,
+    auth,
+    store: projectStore,
+    channelService,
+    sessionLog,
+    memoryStore,
+    skillStore,
+    runtime,
+    interactions,
+    onChanged: () => {
+      changes += 1
+    },
+  })
+
+  const baseInput = { projectId: project.id, title: '任务', description: '实现功能' }
+  return {
+    project,
+    projectStore,
+    configStore,
+    taskStore,
+    sessionLog,
+    service,
+    runs,
+    cancelled,
+    autoModes,
+    baseInput,
+    changes: () => changes,
+  }
+}
+
+function finished(
+  run: { runId: string; sessionId: string },
+  extra: Partial<Extract<RuntimeEvent, { type: 'run.finished' }>> = {},
+): Extract<RuntimeEvent, { type: 'run.finished' }> {
+  return {
+    kind: 'event',
+    type: 'run.finished',
+    runId: run.runId,
+    sessionId: run.sessionId,
+    status: 'done',
+    text: '完成了',
+    changes: [],
+    steps: [],
+    ...extra,
+  }
+}
+
+describe('WorkerService', () => {
+  it('requires the service to be enabled and the project to be allowed', () => {
+    const ctx = setup({ enabled: false })
+    expect(() => ctx.service.createTask(ctx.baseInput)).toThrow('外部接管未启用')
+    ctx.configStore.saveConfig({ ...DEFAULT_WORKER_CONFIG, enabled: true, allowedProjectIds: [] })
+    expect(() => ctx.service.createTask(ctx.baseInput)).toThrow('项目未授权')
+    expect(() => ctx.service.createTask({ ...ctx.baseInput, title: '' })).toThrow('title')
+  })
+
+  it('runs a task, creates a worker session and settles the structured result', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask({
+      ...ctx.baseInput,
+      acceptanceCriteria: ['通过单元测试'],
+    })
+    await flush()
+    expect(ctx.runs).toHaveLength(1)
+    expect(ctx.runs[0]!.input).toContain('实现功能')
+    expect(ctx.runs[0]!.input).toContain('通过单元测试')
+    expect(ctx.runs[0]!.payload.planApproval).toBe(true)
+
+    const running = ctx.service.getTask(created.id)
+    expect(running.status).toBe('running')
+    expect(running.sessionId).toBeDefined()
+    const session = ctx.projectStore.getSession(running.sessionId!)
+    expect(session?.workerTaskId).toBe(created.id)
+    expect(session?.title).toContain('🤖')
+
+    const handled = ctx.service.settleRun(
+      finished(ctx.runs[0]!, {
+        text: '已实现登录页',
+        changes: [
+          { path: 'src/Login.tsx', added: 30, removed: 2 },
+          { path: 'src/old.ts', added: 0, removed: 3, reverted: true },
+        ],
+        steps: [
+          { id: 's1', name: 'bash', input: { command: 'bun run test' }, status: 'ok' },
+          { id: 's2', name: 'bash', input: { command: 'bun run typecheck' }, status: 'error' },
+        ],
+        durationMs: 120_000,
+        usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, total: 150 },
+      }),
+    )
+    expect(handled).toBe(true)
+    const done = ctx.service.getTask(created.id)
+    expect(done.status).toBe('completed')
+    expect(done.result).toMatchObject({
+      summary: '已实现登录页',
+      changedFiles: ['src/Login.tsx'],
+      durationSeconds: 120,
+      usage: { inputTokens: 100, outputTokens: 50 },
+    })
+    expect(done.result?.verification).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'test', status: 'passed' }),
+        expect.objectContaining({ name: 'typecheck', status: 'failed' }),
+      ]),
+    )
+    // 轮次日志带 source: worker，界面据此与用户消息区分。
+    const turns = ctx.sessionLog.readTurns(running.sessionId!)
+    expect(turns[0]?.source).toBe('worker')
+  })
+
+  it('serializes write tasks of the same project and allows readonly tasks in parallel', async () => {
+    const ctx = setup({ maxConcurrentTasks: 3 })
+    const w1 = ctx.service.createTask(ctx.baseInput)
+    const w2 = ctx.service.createTask({ ...ctx.baseInput, title: '任务2' })
+    const r1 = ctx.service.createTask({ ...ctx.baseInput, title: '只读任务', mode: 'readonly' })
+    await flush()
+
+    expect(ctx.runs).toHaveLength(2)
+    expect(ctx.service.getTask(w1.id).status).toBe('running')
+    expect(ctx.service.getTask(r1.id).status).toBe('running')
+    expect(ctx.service.getTask(w2.id).status).toBe('queued')
+
+    ctx.service.settleRun(finished(ctx.runs[0]!))
+    await flush()
+    expect(ctx.runs).toHaveLength(3)
+    expect(ctx.service.getTask(w2.id).status).toBe('running')
+  })
+
+  it('cancels a running task and ignores the later finish event', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    const run = ctx.runs[0]!
+    const cancelledTask = ctx.service.cancelTask(created.id)
+    expect(cancelledTask.status).toBe('cancelled')
+    expect(ctx.cancelled).toEqual([run.runId])
+    ctx.service.settleRun(finished(run))
+    expect(ctx.service.getTask(created.id).status).toBe('cancelled')
+  })
+
+  it('queues follow-up messages as the next attempt while running, and re-runs finished tasks', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    ctx.service.sendMessage(created.id, '把错误提示改成中文')
+    expect(ctx.service.getTask(created.id).messages).toHaveLength(1)
+    ctx.service.settleRun(finished(ctx.runs[0]!))
+    await flush()
+
+    expect(ctx.runs).toHaveLength(2)
+    expect(ctx.runs[1]!.input).toContain('把错误提示改成中文')
+    expect(ctx.service.getTask(created.id).attempt).toBe(2)
+    expect(ctx.service.getTask(created.id).sessionId).toBe(ctx.runs[0]!.sessionId)
+
+    ctx.service.settleRun(finished(ctx.runs[1]!))
+    await flush()
+    expect(ctx.service.getTask(created.id).status).toBe('completed')
+
+    // 已结束任务追加要求：直接开启新尝试。
+    ctx.service.sendMessage(created.id, '再补一个单测')
+    await flush()
+    expect(ctx.runs).toHaveLength(3)
+    expect(ctx.service.getTask(created.id).attempt).toBe(3)
+  })
+
+  it('marks a task as waiting_approval when an interaction is requested', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    const run = ctx.runs[0]!
+    ctx.service.handleRunEvent({
+      kind: 'event',
+      type: 'interaction.requested',
+      runId: run.runId,
+      sessionId: run.sessionId,
+      interaction: {
+        interactionId: 'i1',
+        kind: 'approval',
+        approval: {
+          sessionId: run.sessionId,
+          runId: run.runId,
+          toolName: 'bash',
+          command: 'rm -rf build',
+          cwd: '/tmp',
+          signature: 'sig',
+          rule: { id: 'r1', title: '删除目录', reason: 'x' },
+          preview: [],
+          timeoutMs: 120_000,
+        },
+      },
+    })
+    expect(ctx.service.getTask(created.id).status).toBe('waiting_approval')
+    expect(ctx.service.getTask(created.id).awaitingApproval?.tool).toBe('bash')
+    ctx.service.handleRunEvent({
+      kind: 'event',
+      type: 'interaction.resolved',
+      runId: run.runId,
+      sessionId: run.sessionId,
+      interactionId: 'i1',
+    })
+    expect(ctx.service.getTask(created.id).status).toBe('running')
+  })
+
+  it('enables full auto mode only for the worker session and clears it when settled', async () => {
+    const ctx = setup({ approvalPolicy: 'full_auto' })
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    const run = ctx.runs[0]!
+    expect(ctx.autoModes.has(run.sessionId)).toBe(true)
+    expect(ctx.runs[0]!.payload.planApproval).toBe(false)
+    ctx.service.settleRun(finished(run))
+    expect(ctx.autoModes.has(run.sessionId)).toBe(false)
+    expect(ctx.service.getTask(created.id).status).toBe('completed')
+  })
+
+  it('times out a task that never finishes', async () => {
+    vi.useFakeTimers()
+    const ctx = setup({ timeoutSeconds: 60 })
+    const created = ctx.service.createTask(ctx.baseInput)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(ctx.service.getTask(created.id).status).toBe('running')
+    await vi.advanceTimersByTimeAsync(61_000)
+    const timedOut = ctx.service.getTask(created.id)
+    expect(timedOut.status).toBe('timeout')
+    expect(timedOut.error).toContain('60')
+    expect(ctx.cancelled).toEqual([ctx.runs[0]!.runId])
+  })
+
+  it('retries a failed task as a new attempt and reports errors for unfinished results', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    ctx.service.settleRun(finished(ctx.runs[0]!, { status: 'failed', text: '模型调用失败' }))
+    expect(ctx.service.getTask(created.id).status).toBe('failed')
+    expect(ctx.service.getTask(created.id).error).toBe('模型调用失败')
+    expect(() => ctx.service.getResult(created.id)).toThrow('尚未完成')
+
+    ctx.service.retryTask(created.id)
+    await flush()
+    expect(ctx.runs).toHaveLength(2)
+    expect(ctx.service.getTask(created.id).attempt).toBe(2)
+    ctx.service.settleRun(finished(ctx.runs[1]!))
+    expect(ctx.service.getResult(created.id).summary).toBe('完成了')
+  })
+
+  it('issues and verifies per-client tokens', () => {
+    const ctx = setup()
+    const { client, token } = ctx.service.createClient('codex')
+    expect(client.kind).toBe('codex')
+    expect(ctx.service.verifyToken(token)?.id).toBe(client.id)
+    const rotated = ctx.service.regenerateToken(client.id)
+    expect(rotated && rotated.token).not.toBe(token)
+    expect(ctx.service.verifyToken(token)).toBeUndefined()
+    expect(ctx.service.verifyToken(rotated!.token)?.id).toBe(client.id)
+    ctx.service.revokeClient(client.id)
+    expect(ctx.service.verifyToken(rotated!.token)).toBeUndefined()
+  })
+})

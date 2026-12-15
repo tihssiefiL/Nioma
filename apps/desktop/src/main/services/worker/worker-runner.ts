@@ -1,0 +1,169 @@
+import {
+  composeWorkerPrompt,
+  pickChannelModel,
+  providerRequiresKey,
+  type AgentContext,
+  type AgentGrant,
+  type AgentToolPolicy,
+  type McpRunPlan,
+  type RuntimePayloadMap,
+  type WorkerConfig,
+  type WorkerTask,
+} from '@nioma/protocol'
+import type { ChannelService } from '../channel-service'
+import type { McpStore } from '../mcp-store'
+import type { MemoryStore } from '../memory-store'
+import type { ProjectSessionStore } from '../project-session-store'
+import { projectGrants } from '../project-session-store'
+import { readProjectInstructions } from '../project-instructions'
+import type { SessionLog } from '../session-log'
+import type { SessionTaskStore } from '../session-task-store'
+import type { SkillStore } from '../skill-store'
+import type { ProjectTodoStore } from '../project-todo-store'
+import { READONLY_CHILD_TOOL_DENY, restrictGrantsToRead } from '../child-session-policy'
+import { workerToolDenyList } from './worker-policy'
+
+export interface WorkerRunnerDeps {
+  store: ProjectSessionStore
+  channelService: ChannelService
+  sessionLog: SessionLog
+  memoryStore: MemoryStore
+  skillStore: SkillStore
+  mcpStore?: McpStore
+  todoStore?: ProjectTodoStore
+  taskStore?: SessionTaskStore
+  runtime: { startRun(input: RuntimePayloadMap['startRun']): Promise<{ runId: string }> }
+  config: () => WorkerConfig
+}
+
+/** 外部任务会话里的系统角色提示：强调交付形态与「不向用户提问」。 */
+export const WORKER_ROLE_PROMPT = [
+  '你正在执行一个由外部调度器（如 Codex）下发的 Worker 任务，对话由外部控制端自动发起。',
+  '直接推进任务，不要停下来等待用户确认；遇到无法继续的阻塞时，如实说明阻塞原因并结束本轮。',
+  '完成后在回答末尾给出简洁的交付摘要，包含：完成内容、改动的文件、执行过的验证命令及结果、遗留问题。',
+].join('\n')
+
+export interface StartWorkerRunOptions {
+  /** full_auto：不要求方案门禁（由 WorkerService 另行开启会话级完全自动）。 */
+  autoApprove?: boolean
+  /** 会话已创建、run 尚未起跑时回调（用于给任务会话开启完全自动模式）。 */
+  beforeStart?: (sessionId: string) => void
+}
+
+export interface StartedWorkerRun {
+  sessionId: string
+  runId: string
+  modelId: string
+}
+
+/**
+ * 为外部任务起一轮 Agent 运行。
+ *
+ * 与 `startScheduledRun` 同样只靠项目授权与渠道模型，不替外部控制端挑选附件/引用；
+ * 区别是会话固定绑定到任务（workerTaskId），返工在同一段对话里继续，并且按权限配置
+ * 收窄工具集合与 MCP。
+ */
+export async function startWorkerTaskRun(
+  deps: WorkerRunnerDeps,
+  task: WorkerTask,
+  options: StartWorkerRunOptions = {},
+): Promise<StartedWorkerRun> {
+  const config = deps.config()
+  const project = deps.store.getProject(task.projectId)
+  if (!project) throw new Error('绑定的项目已不存在，请重新导入')
+
+  const cached = task.sessionId ? deps.store.getSession(task.sessionId) : undefined
+  const existing = cached && cached.projectId === project.id ? cached : undefined
+
+  const channelId =
+    task.input.channelId ?? config.channelId ?? existing?.channelId ?? deps.channelService.list()[0]?.id
+  if (!channelId) throw new Error('还没有配置模型渠道')
+  const target = deps.channelService.getTarget(channelId)
+  if (!target) throw new Error('绑定的模型渠道已不存在')
+  if (!target.apiKey && providerRequiresKey(target.provider)) {
+    throw new Error('渠道尚未配置 API Key')
+  }
+  const modelId = pickChannelModel(
+    target.models,
+    task.input.modelId ?? config.modelId ?? existing?.modelId,
+  )
+  if (!modelId) throw new Error('该渠道还没有可用的模型')
+
+  const session =
+    existing ??
+    deps.store.createSession({
+      projectId: project.id,
+      title: `🤖 ${task.input.title}`.slice(0, 80),
+      channelId,
+      modelId,
+      mode: 'agent',
+      workerTaskId: task.id,
+    })
+
+  const mode = task.input.mode ?? 'write'
+  const readonly = mode === 'readonly' || !config.allowFileWrite
+  const baseGrants: AgentGrant[] = projectGrants(project).map((grant) => ({
+    root: grant.root,
+    mode: grant.mode,
+    source: 'project',
+  }))
+  const grants = readonly ? restrictGrantsToRead(baseGrants) : baseGrants
+
+  const deny = workerToolDenyList(config, mode)
+  // 只读与禁写共用只读档位的默认禁列表（其中已含全部写类与命令类工具）。
+  const toolPolicy: AgentToolPolicy | undefined =
+    deny.length > 0
+      ? readonly
+        ? { deny: [...new Set([...READONLY_CHILD_TOOL_DENY, ...deny])] }
+        : { deny }
+      : undefined
+
+  const mcp: McpRunPlan = config.allowExternalMcp
+    ? {
+        mode: 'auto',
+        servers: (deps.mcpStore?.list() ?? []).filter((server) => server.enabled !== false),
+      }
+    : { mode: 'off', servers: [] }
+
+  const context: AgentContext = {
+    projectInstructions: readProjectInstructions([project.root]),
+    memory: deps.memoryStore
+      .list()
+      .filter((item) => !item.projectId || item.projectId === project.id),
+    todos: deps.todoStore?.list(project.id) ?? [],
+    tasks: deps.taskStore ? deps.taskStore.list(session.id) : [],
+    skills: deps.skillStore.catalogForSession({
+      projectRoot: project.root,
+      skillRefs: project.skillRefs,
+      skillPins: session.skillPins,
+    }),
+  }
+
+  const prompt = composeWorkerPrompt(task.input, task.messages, task.attempt)
+  options.beforeStart?.(session.id)
+
+  const { runId } = await deps.runtime.startRun({
+    sessionId: session.id,
+    input: prompt,
+    channel: {
+      provider: target.provider,
+      baseUrl: target.baseUrl,
+      modelId,
+      apiKey: target.apiKey ?? '',
+    },
+    grants,
+    context,
+    mode: 'agent',
+    mcp,
+    rolePrompt: WORKER_ROLE_PROMPT,
+    ...(toolPolicy ? { toolPolicy } : {}),
+    // 只读任务没有可拦的写入，不再要求交方案；full_auto 由会话级自动模式接管。
+    planApproval: !readonly && options.autoApprove !== true,
+  })
+
+  deps.sessionLog.appendTurnStart(session.id, runId, prompt, [], [], {
+    modelId,
+    source: 'worker',
+  })
+  return { sessionId: session.id, runId, modelId }
+}

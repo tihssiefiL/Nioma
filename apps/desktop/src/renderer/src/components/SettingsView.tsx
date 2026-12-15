@@ -12,6 +12,7 @@ import { AnalysisBudgetPanel } from './AnalysisBudgetPanel'
 import { ChannelsPanel } from './ChannelsPanel'
 import { ExpertPanel } from './ExpertPanel'
 import { McpPanel } from './McpPanel'
+import { WorkerPanel } from './WorkerPanel'
 import { MemoryPanel } from './MemoryPanel'
 import { ShortcutsPanel } from './ShortcutsPanel'
 import { SkillsPanel } from './SkillsPanel'
@@ -39,6 +40,7 @@ const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: 
       { id: 'channels', label: '模型渠道' },
       { id: 'git', label: 'Git' },
       { id: 'mcp', label: 'MCP 服务器' },
+      { id: 'worker', label: '外部接管' },
     ],
   },
   {
@@ -148,6 +150,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
         {section === 'channels' ? <ChannelsPanel /> : null}
         {section === 'git' ? <GitPreferencesPanel /> : null}
         {section === 'mcp' ? <McpPanel /> : null}
+        {section === 'worker' ? <WorkerPanel /> : null}
         {section === 'memory' ? <MemoryPanel /> : null}
         {section === 'experts' ? <ExpertPanel /> : null}
         {section === 'analysis' ? <AnalysisBudgetPanel /> : null}

@@ -449,6 +449,14 @@ export function SessionList(): React.JSX.Element {
         >
           <span className="session-head">
             <span className="session-title">{session.title}</span>
+            {session.workerTaskId ? (
+              <span
+                className="worker-session-tag"
+                title="由外部 Agent 通过 MCP 下发，记录在「设置 → 外部接管」"
+              >
+                外部
+              </span>
+            ) : null}
             {collapsed && childCount > 0 ? (
               // 收起时把数量摆在这里：子会话被藏起来了，得让用户知道它们存在。
               <span className="session-child-count" title={`${childCount} 个子会话已收起`}>

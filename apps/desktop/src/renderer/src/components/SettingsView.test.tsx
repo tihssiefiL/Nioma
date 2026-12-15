@@ -74,6 +74,7 @@ describe('buildSectionGroups', () => {
       'channels',
       'git',
       'mcp',
+      'worker',
       'memory',
       'skills',
       'experts',

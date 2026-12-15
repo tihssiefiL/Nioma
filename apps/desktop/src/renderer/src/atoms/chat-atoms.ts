@@ -29,6 +29,8 @@ export interface ChatMessage {
   modelId?: string
   /** 本轮由 `#专家` 触发的顾问建议；随轮次恢复，刷新后仍可见。 */
   advisor?: { expertName: string; advice: string }
+  /** 用户消息的来源标记：缺省为用户本人；worker 表示由外部接管任务下发。 */
+  source?: 'worker'
   /** Explicit attachments sent with this user turn; restored with history. */
   attachments?: AttachmentInfo[]
   /**

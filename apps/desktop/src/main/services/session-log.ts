@@ -39,6 +39,8 @@ interface TurnStartEvent {
   modelId?: string
   /** `#专家` 单轮引用：本轮采用过的顾问建议。 */
   advisor?: { expertName: string; advice: string }
+  /** 外部接管任务的轮次；缺省为用户本人发言。 */
+  source?: 'worker'
   at: number
 }
 
@@ -269,7 +271,7 @@ export class SessionLog {
     input: string,
     attachments: AttachmentInfo[] = [],
     pickedElements: PickedElementRef[] = [],
-    meta: { modelId?: string; advisor?: { expertName: string; advice: string } } = {},
+    meta: { modelId?: string; advisor?: { expertName: string; advice: string }; source?: 'worker' } = {},
   ): void {
     this.append(sessionId, {
       type: 'turn/start',
@@ -279,6 +281,7 @@ export class SessionLog {
       ...(pickedElements.length > 0 ? { pickedElements } : {}),
       ...(meta.modelId ? { modelId: meta.modelId } : {}),
       ...(meta.advisor ? { advisor: meta.advisor } : {}),
+      ...(meta.source ? { source: meta.source } : {}),
       at: Date.now(),
     })
   }
@@ -478,6 +481,7 @@ export class SessionLog {
         pickedElements?: PickedElementRef[]
         modelId?: string
         advisor?: { expertName: string; advice: string }
+        source?: 'worker'
         at: number
       }
     >()
@@ -500,6 +504,7 @@ export class SessionLog {
           ...(event.pickedElements ? { pickedElements: event.pickedElements } : {}),
           ...(event.modelId ? { modelId: event.modelId } : {}),
           ...(event.advisor ? { advisor: event.advisor } : {}),
+          ...(event.source === 'worker' ? { source: 'worker' as const } : {}),
           at: event.at,
         })
         // A turn appears on the branch when it starts, even if its end event is
@@ -591,6 +596,7 @@ export class SessionLog {
           ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
           ...(start.modelId ? { modelId: start.modelId } : {}),
           ...(start.advisor ? { advisor: start.advisor } : {}),
+          ...(start.source ? { source: start.source } : {}),
           text: '',
           status: 'interrupted',
           changes: recovered.get(turnId) ?? [],
@@ -631,6 +637,7 @@ export class SessionLog {
         ...(start?.pickedElements ? { pickedElements: start.pickedElements } : {}),
         ...(start?.modelId ? { modelId: start.modelId } : {}),
         ...(start?.advisor ? { advisor: start.advisor } : {}),
+        ...(start?.source ? { source: start.source } : {}),
         text: end.text,
         status: end.status,
         changes,

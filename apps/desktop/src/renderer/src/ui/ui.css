@@ -2071,3 +2071,72 @@
   color: var(--text-muted);
   font-size: 12px;
 }
+
+/* --- Switch ------------------------------------------------------ */
+.ui-switch {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ui-switch.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ui-switch-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ui-switch-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 36px;
+  height: 20px;
+  flex: none;
+  margin-top: 1px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hover);
+  background: var(--bg-input);
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.ui-switch-thumb {
+  position: absolute;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--text-muted, #8a8f98);
+  transition:
+    transform 0.15s ease,
+    background 0.15s ease;
+}
+
+.ui-switch:hover .ui-switch-track {
+  border-color: var(--accent);
+}
+
+.ui-switch-input:checked + .ui-switch-track {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.ui-switch-input:checked + .ui-switch-track .ui-switch-thumb {
+  transform: translateX(16px);
+  background: var(--text-on-accent, #fff);
+}
+
+.ui-switch-input:focus-visible + .ui-switch-track {
+  box-shadow: 0 0 0 3px rgb(47 111 237 / 25%);
+}

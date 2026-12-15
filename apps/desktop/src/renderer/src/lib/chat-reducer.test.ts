@@ -1272,3 +1272,14 @@ describe('cancelPendingTurn', () => {
     expect(state.consulting).toBeNull()
   })
 })
+
+describe('worker-sourced turns in history', () => {
+  it('marks external worker turns so they render differently from user messages', () => {
+    const state = applyHistory(createSessionChat(), [
+      { ...turn('t-w'), source: 'worker' as const },
+      turn('t-u'),
+    ])
+    expect(state.messages[0]).toMatchObject({ role: 'user', turnId: 't-w', source: 'worker' })
+    expect(state.messages[2]?.source).toBeUndefined()
+  })
+})

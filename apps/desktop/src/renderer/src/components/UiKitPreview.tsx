@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Cascader, Checkbox, CheckboxGroup, Drawer, Input, KeyValueList, Menu, Modal, Popover, RadioGroup, Select, ShortcutInput, SortableList, StringList, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
+import { Cascader, Checkbox, CheckboxGroup, Drawer, Input, KeyValueList, Menu, Modal, Popover, RadioGroup, Select, ShortcutInput, SortableList, StringList, Switch, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
 import type { CascaderOption, TreeNode } from '../ui'
 
 const FRUITS = [
@@ -215,6 +215,9 @@ export function UiKitPreview(): React.JSX.Element {
               <Checkbox checked indeterminate onChange={() => undefined}>部分选中</Checkbox>
               <Checkbox disabled>禁用项</Checkbox>
               <Checkbox description="带有第二行说明的选项">带说明</Checkbox>
+              <Switch checked={agree} onChange={setAgree}>开关</Switch>
+              <Switch description="带说明的开关">带说明</Switch>
+              <Switch disabled>禁用开关</Switch>
             </div>
           </div>
           <div className="ui-kit-field">

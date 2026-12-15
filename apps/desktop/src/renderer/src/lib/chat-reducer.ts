@@ -692,6 +692,7 @@ function turnsToMessages(turns: readonly TurnRecord[]): ChatMessage[] {
       ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
       ...(turn.pickedElements?.length ? { pickedElements: turn.pickedElements } : {}),
       ...(turn.advisor ? { advisor: turn.advisor } : {}),
+      ...(turn.source === 'worker' ? { source: 'worker' as const } : {}),
     },
     {
       id: `a-${turn.id}`,

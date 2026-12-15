@@ -66,6 +66,8 @@ export interface SessionCreateInput {
    * 否则那一下点击只能石沉大海，用户发送后才发现专家没生效。
    */
   expertId?: string
+  /** 外部接管任务创建的会话：记录任务 id，用于侧栏标注与历史区分。 */
+  workerTaskId?: string
 }
 
 export interface SessionInfo {
@@ -128,6 +130,8 @@ export interface SessionInfo {
    * 侧栏排序、草稿、MCP 默认值等 12 处按 mode 分支的代码都不该被迫变三分支。
    */
   flow?: SessionFlow
+  /** 外部接管任务创建的会话：记录任务 id，侧栏据此标出「外部任务」。 */
+  workerTaskId?: string
 }
 
 /**

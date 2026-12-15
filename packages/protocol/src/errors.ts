@@ -148,6 +148,13 @@ export const ERROR_CODES = {
   GIT_CONFLICT: '仓库有未解决的冲突，先处理后再继续',
   /** 拉取 / 推送 / 获取时与远端通信失败（网络或凭据）。 */
   GIT_NETWORK: '与远端通信失败，检查网络或在终端完成一次登录',
+  // worker mode（外部接管）
+  WORKER_DISABLED: '外部接管未启用',
+  WORKER_AUTH_FAILED: '接入凭据无效或已撤销',
+  WORKER_PROJECT_NOT_ALLOWED: '项目未授权给外部接管',
+  WORKER_TASK_NOT_FOUND: '外部任务不存在',
+  WORKER_INVALID_INPUT: '外部任务参数不合法',
+  WORKER_BUSY: '并发任务已达上限，请稍后重试或排队',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

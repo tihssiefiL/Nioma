@@ -26,6 +26,7 @@ export type SettingsSection =
   | 'channels'
   | 'git'
   | 'mcp'
+  | 'worker'
   | 'memory'
   | 'experts'
   | 'analysis'

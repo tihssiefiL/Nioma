@@ -42,6 +42,11 @@ export interface InteractionBrokerOptions {
    * the host's job, so the broker stays storage-agnostic.
    */
   onSettled?: (record: SettledInteraction) => void
+  /**
+   * 任务级自动裁决（外部接管的 restricted_auto）：返回答案就不弹层，照常记一条
+   * 自动事实；返回 null 走正常流程。权限边界仍由 WorkspaceGrant 把关。
+   */
+  decide?: (request: HostRequest) => { answer: unknown } | null
 }
 
 /** One interaction's outcome, as handed to the persistence hook. */
@@ -101,9 +106,11 @@ export class InteractionBroker {
   private readonly planTimeoutMs: number
   private readonly now: () => number
   private readonly onSettled: ((record: SettledInteraction) => void) | undefined
+  private readonly decide: ((request: HostRequest) => { answer: unknown } | null) | undefined
 
   constructor(options: InteractionBrokerOptions) {
     this.emit = options.emit
+    this.decide = options.decide
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS
     this.askUserTimeoutMs = options.askUserTimeoutMs ?? DEFAULT_ASK_USER_TIMEOUT_MS
     this.planTimeoutMs = options.planTimeoutMs ?? DEFAULT_PLAN_TIMEOUT_MS
@@ -152,7 +159,43 @@ export class InteractionBroker {
       }
       return this.requestPlan(request.id, request.payload)
     }
+    const decided = this.decide?.(request)
+    if (decided) {
+      this.reportDecided(request, decided.answer)
+      return decided.answer
+    }
     throw new Error(`InteractionBroker cannot handle host method: ${request.method}`)
+  }
+
+  /** 任务级策略自动裁决的事后审计：与完全自动模式同形，但由策略而非用户授权触发。 */
+  private reportDecided(request: HostRequest, answer: unknown): void {
+    let interaction: InteractionRequest
+    if (request.method === 'approval') {
+      interaction = {
+        interactionId: request.id,
+        kind: 'approval',
+        approval: request.payload as ApprovalPayload,
+      }
+    } else if (request.method === 'planApproval') {
+      interaction = {
+        interactionId: request.id,
+        kind: 'plan',
+        plan: request.payload as PlanPayload,
+      }
+    } else if (request.method === 'askUser') {
+      interaction = {
+        interactionId: request.id,
+        kind: 'ask_user',
+        askUser: request.payload as AskUserPayload,
+      }
+    } else {
+      return
+    }
+    this.reportSettled(
+      interaction,
+      answer as ApprovalAnswer | AskUserAnswer | PlanAnswer,
+      this.now(),
+    )
   }
 
   /**

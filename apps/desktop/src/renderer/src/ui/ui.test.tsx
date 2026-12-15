@@ -9,6 +9,7 @@ import { destroyNotifications, notificationsAtom, notify } from './Notification'
 import { RadioGroup } from './Radio'
 import { Select } from './Select'
 import { SortableList, moveItem } from './SortableList'
+import { Switch } from './Switch'
 import { Input } from './Input'
 import { KeyValueList } from './KeyValueList'
 import { StringList } from './StringList'
@@ -376,5 +377,25 @@ describe('moveItem', () => {
     expect(moveItem(ids, -1, 2)).toEqual(ids)
     expect(moveItem(ids, 0, 4)).toEqual(ids)
     expect(ids).toEqual(['a', 'b', 'c', 'd'])
+  })
+})
+
+describe('Switch', () => {
+  it('renders as a role=switch checkbox with checked state and label', () => {
+    const markup = html(<Switch checked onChange={() => undefined}>外部接管</Switch>)
+    expect(markup).toContain('class="ui-switch"')
+    expect(markup).toContain('role="switch"')
+    expect(markup).toContain('aria-checked="true"')
+    expect(markup).toContain('外部接管')
+  })
+
+  it('renders description and disabled state', () => {
+    const markup = html(
+      <Switch disabled description="关闭后不监听端口">
+        启用
+      </Switch>,
+    )
+    expect(markup).toContain('is-disabled')
+    expect(markup).toContain('关闭后不监听端口')
   })
 })

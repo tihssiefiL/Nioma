@@ -69,6 +69,8 @@ export interface SessionRecord {
   childWriteScope?: ChildWriteScope
   /** 会话级顾问：每轮先由这位专家给出建议，实施仍由主 Agent 做。 */
   expertId?: string
+  /** 外部接管任务创建的会话：对应任务 id。 */
+  workerTaskId?: string
 }
 
 interface StoreShape {
@@ -301,6 +303,8 @@ export class ProjectSessionStore {
     flow?: SessionFlow
     /** 子会话的授权档位；只有派发出来的会话才带。 */
     childWriteScope?: ChildWriteScope
+    /** 外部接管任务创建的会话。 */
+    workerTaskId?: string
   }): SessionRecord {
     const project = this.getProject(input.projectId)
     if (input.projectId && !project) throw new Error('项目不存在')
@@ -330,6 +334,7 @@ export class ProjectSessionStore {
       ...(input.forkedFromTurnId ? { forkedFromTurnId: input.forkedFromTurnId } : {}),
       ...(input.flow ? { flow: input.flow } : {}),
       ...(input.childWriteScope ? { childWriteScope: input.childWriteScope } : {}),
+      ...(input.workerTaskId ? { workerTaskId: input.workerTaskId } : {}),
     }
 
     this.data = {
@@ -565,6 +570,10 @@ export class ProjectSessionStore {
           expertId:
             typeof session.expertId === 'string' && session.expertId
               ? session.expertId
+              : undefined,
+          workerTaskId:
+            typeof session.workerTaskId === 'string' && session.workerTaskId
+              ? session.workerTaskId
               : undefined,
         }
       }),
