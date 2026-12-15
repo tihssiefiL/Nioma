@@ -1,6 +1,13 @@
 import { useState } from 'react'
 import { useAtom } from 'jotai'
-import { taskSoundSettingsAtom, type TaskSoundSettings as TaskSoundSettingsState } from '../atoms/task-sound-atoms'
+import {
+  clampTaskSoundVolume,
+  TASK_SOUND_DEFAULT_VOLUME,
+  TASK_SOUND_MAX_VOLUME,
+  volumePercentToMultiplier,
+  taskSoundSettingsAtom,
+  type TaskSoundSettings as TaskSoundSettingsState,
+} from '../atoms/task-sound-atoms'
 import { playTaskCue, resolveTaskTone, TASK_TONES, type TaskCue, unlockTaskSound } from '../lib/task-sound'
 import { openNotification } from '../ui'
 import { notifySettingsSaved } from '../lib/settings-feedback'
@@ -36,6 +43,11 @@ export function TaskSoundSettings(): React.JSX.Element {
     }))
   }
 
+  const volume = clampTaskSoundVolume(settings.volume)
+  function setVolume(value: number): void {
+    update((current) => ({ ...current, volume: clampTaskSoundVolume(value) }))
+  }
+
   return (
     <section className="settings-block">
       <header className="settings-block-header">
@@ -64,6 +76,24 @@ export function TaskSoundSettings(): React.JSX.Element {
           />
         </div>
 
+        <div className="setting-row">
+          <div>
+            <div className="setting-row-title">音量</div>
+            <div className="setting-row-hint">0–100%，100% 为最响（过高会自动削顶防爆音）</div>
+          </div>
+          <input
+            type="range"
+            className="volume-slider"
+            min={0}
+            max={TASK_SOUND_MAX_VOLUME}
+            step={5}
+            value={Math.round(volume)}
+            aria-label="提示音音量"
+            onChange={(event) => setVolume(Number(event.target.value))}
+          />
+          <span className="volume-value">{Math.round(volume)}%</span>
+        </div>
+
         {CUES.map((item) => {
           const enabled = settings.cues?.[item.cue] !== false
           const selected = resolveTaskTone(item.cue, settings.tones?.[item.cue]).id
@@ -78,7 +108,7 @@ export function TaskSoundSettings(): React.JSX.Element {
                   <button
                     type="button"
                     className="tone-preview"
-                    onClick={() => void playTaskCue(item.cue, selected)}
+                    onClick={() => void playTaskCue(item.cue, selected, volumePercentToMultiplier(volume))}
                   >
                     试听
                   </button>

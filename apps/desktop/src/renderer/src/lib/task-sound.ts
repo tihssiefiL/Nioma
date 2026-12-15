@@ -55,8 +55,9 @@ export async function unlockTaskSound(): Promise<void> {
   }
 }
 
-/** Play a synthesized cue. Unknown tone ids fall back to that state's first option. */
-export async function playTaskCue(cue: TaskCue, toneId?: string): Promise<void> {
+/** Play a synthesized cue. Unknown tone ids fall back to that state's first option.
+ * `volume` is a gain multiplier (0–4); each sample stays clamped to the 0–1 range. */
+export async function playTaskCue(cue: TaskCue, toneId?: string, volume?: number): Promise<void> {
   if (typeof window === 'undefined' || !('AudioContext' in window)) return
   try {
     await unlockTaskSound()
@@ -69,8 +70,9 @@ export async function playTaskCue(cue: TaskCue, toneId?: string): Promise<void> 
       const gain = audioContext!.createGain()
       oscillator.type = spec.type
       oscillator.frequency.value = frequency
+      const peak = Math.min(1, spec.gain * (volume ?? 1))
       gain.gain.setValueAtTime(0.0001, start)
-      gain.gain.exponentialRampToValueAtTime(spec.gain, start + 0.018)
+      gain.gain.exponentialRampToValueAtTime(peak, start + 0.018)
       gain.gain.exponentialRampToValueAtTime(0.0001, start + spec.duration)
       oscillator.connect(gain)
       gain.connect(audioContext!.destination)

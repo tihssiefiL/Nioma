@@ -6527,6 +6527,19 @@ body.is-resizing .workspace {
   background: var(--bg-button-hover);
 }
 
+/* --- 提示音音量滑杆 --- */
+.volume-slider {
+  flex: 0 1 180px;
+  accent-color: var(--accent, currentColor);
+}
+
+.volume-value {
+  min-width: 44px;
+  text-align: right;
+  color: var(--text-body);
+  font-variant-numeric: tabular-nums;
+}
+
 /* --- 快捷键设置 --- */
 /* 快捷键行比普通设置行略高：右侧是“键帽 + 恢复默认”，换行时不挤压说明文字。 */
 .shortcut-row {
