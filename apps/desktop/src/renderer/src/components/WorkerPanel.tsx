@@ -475,6 +475,7 @@ function CreateClientModal({
       onClose={onClose}
       title="生成接入 Token"
       size="sm"
+      closeOnBackdrop={false}
       footer={
         <>
           <button type="button" className="ghost" onClick={onClose} disabled={busy}>
@@ -524,6 +525,7 @@ function TokenRevealModal({
       onClose={onClose}
       title={`${reveal.client.name} 的接入信息`}
       size="md"
+      closeOnBackdrop={false}
       footer={
         <button type="button" className="primary" onClick={onClose}>
           我已保存

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { DEFAULT_WORKER_CONFIG, type WorkerConfigSnapshot, type WorkerTask } from '@nioma/protocol'
 import { ConfirmHost, NotificationHost, destroyNotifications } from '../ui'
 import { WorkerPanel } from './WorkerPanel'
@@ -118,5 +118,32 @@ describe('WorkerPanel', () => {
     await waitFor(() => expect(createClient).toHaveBeenCalledWith('codex', undefined))
     expect(await screen.findByText('tok-secret-123')).toBeTruthy()
     expect(screen.getByText(/Token 只显示这一次/)).toBeTruthy()
+    // 点击 mask 不关闭 Token 弹层，避免误点丢失一次性 Token。
+    const backdrop = document.querySelector('.ui-modal-backdrop')
+    expect(backdrop).toBeTruthy()
+    fireEvent.mouseDown(backdrop!)
+    expect(screen.getByText('tok-secret-123')).toBeTruthy()
+  })
+
+  it('answers the revoke confirm dialog and calls revokeClient', async () => {
+    installBridge()
+    render(
+      <>
+        <WorkerPanel />
+        <ConfirmHost />
+        <NotificationHost />
+      </>,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '撤销授权' }))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+    fireEvent.click(screen.getByRole('button', { name: '撤销授权' }))
+    const second = await screen.findByRole('dialog')
+    fireEvent.click(within(second).getByRole('button', { name: '撤销授权' }))
+    await waitFor(() =>
+      expect((window.nioma.worker.revokeClient as unknown as { mock: { calls: unknown[][] } }).mock.calls.length).toBe(1),
+    )
   })
 })

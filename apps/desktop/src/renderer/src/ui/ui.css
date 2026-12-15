@@ -1115,6 +1115,9 @@
   background: rgb(6 8 12 / 62%);
   backdrop-filter: blur(6px);
   animation: ui-fade-in 0.18s ease both;
+  /* 模态层盖住了设置页头部等可拖拽区域：必须显式声明 no-drag，
+     否则 Electron 的 drag 区会吞掉弹层内的点击，双击还会缩放窗口。 */
+  -webkit-app-region: no-drag;
 }
 
 .ui-modal-backdrop.is-closing {
@@ -1124,6 +1127,7 @@
 .ui-modal {
   display: flex;
   flex-direction: column;
+  -webkit-app-region: no-drag;
   width: min(560px, 100%);
   max-height: min(84vh, 780px);
   border: 1px solid var(--border);
