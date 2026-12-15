@@ -117,6 +117,8 @@ describe('worker skill templates', () => {
     expect(skill).toContain('不要用 shell、AppleScript、界面自动化')
     expect(skill).toContain('等价于 `create_task`')
     expect(skill).toContain('get_task_result')
+    expect(skill).toContain('## 接入前置')
+    expect(skill).toContain('不要写进本 Skill')
   })
 
   it('builds a short AGENTS.md snippet for controllers without a skill directory', () => {

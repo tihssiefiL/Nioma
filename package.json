@@ -30,7 +30,8 @@
     "cold-start": "bun run scripts/cold-start.ts",
     "patch-dev-identity": "bun run scripts/patch-dev-electron-identity.ts",
     "postinstall": "bun run scripts/ensure-electron.ts && bun run scripts/patch-dev-electron-identity.ts",
-    "e2e:tasks": "bun run scripts/task-progress-e2e.ts"
+    "e2e:tasks": "bun run scripts/task-progress-e2e.ts",
+    "export:worker-skill": "bun run scripts/export-worker-skill.ts"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",
