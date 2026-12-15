@@ -884,6 +884,7 @@ button.danger:hover {
 .settings-block-header input,
 .settings-block-header select,
 .settings-block-header a,
+.settings-block-header .ui-switch,
 .settings-block-header .skill-header-actions {
   -webkit-app-region: no-drag;
 }
@@ -892,6 +893,7 @@ button.danger:hover {
    按钮一旦作为可收缩的 flex 项就会被压掉几像素，把「新建专家」拆成「新建专 / 家」。
    说明文字负责让位换行，操作按钮保持固有宽度并禁止折行。 */
 .settings-block-header > button,
+.settings-block-header > .ui-switch,
 .settings-block-header .skill-header-actions,
 .settings-block-header .settings-actions {
   flex: 0 0 auto;

@@ -2079,6 +2079,11 @@
   gap: 10px;
   cursor: pointer;
   user-select: none;
+  white-space: nowrap;
+}
+
+.ui-switch .ui-choice-text {
+  min-width: 0;
 }
 
 .ui-switch.is-disabled {
