@@ -312,7 +312,9 @@ export type {
   ScheduleRunStatus,
 } from './schedule'
 export {
+  buildWorkerAgentsSnippet,
   buildWorkerClientSnippet,
+  buildWorkerSkillTemplate,
   composeWorkerPrompt,
   DEFAULT_WORKER_CONFIG,
   DEFAULT_WORKER_MAX_CONCURRENCY,

@@ -185,6 +185,25 @@ describe('WorkerPanel', () => {
     expect(offAccess).toHaveBeenCalledOnce()
   })
 
+  it('copies the dispatch skill template with the authorized project list', async () => {
+    installBridge()
+    render(
+      <>
+        <WorkerPanel />
+        <ConfirmHost />
+        <NotificationHost />
+      </>,
+    )
+    const copySkill = await screen.findByRole('button', { name: '复制 SKILL.md' })
+    fireEvent.click(copySkill)
+    const write = window.nioma.clipboard.write as unknown as { mock: { calls: string[][] } }
+    await waitFor(() => expect(write.mock.calls.length).toBeGreaterThan(0))
+    const text = write.mock.calls[0]?.[0] ?? ''
+    expect(text).toContain('name: nioma-worker')
+    expect(text).toContain('http://127.0.0.1:17890/mcp')
+    expect(text).toContain('create_task')
+  })
+
   it('answers the revoke confirm dialog and calls revokeClient', async () => {
     installBridge()
     render(

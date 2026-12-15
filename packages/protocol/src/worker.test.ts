@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildWorkerAgentsSnippet,
   buildWorkerClientSnippet,
+  buildWorkerSkillTemplate,
   composeWorkerPrompt,
   DEFAULT_WORKER_CONFIG,
   normalizeWorkerTaskInput,
@@ -98,5 +100,34 @@ describe('buildWorkerClientSnippet', () => {
     const claude = buildWorkerClientSnippet('claude-code', address, 'secret')
     expect(claude).toContain('$NIOMA_WORKER_TOKEN')
     expect(claude).not.toMatch(/export|secret/)
+  })
+})
+
+describe('worker skill templates', () => {
+  const context = {
+    address: 'http://127.0.0.1:17890/mcp',
+    projects: [{ id: 'p1', name: '牛马 Agent 测试2' }],
+  }
+
+  it('builds a skill that pins the tool contract and forbids UI automation', () => {
+    const skill = buildWorkerSkillTemplate(context)
+    expect(skill).toContain('name: nioma-worker')
+    expect(skill).toContain(context.address)
+    expect(skill).toContain('牛马 Agent 测试2：`p1`')
+    expect(skill).toContain('不要用 shell、AppleScript、界面自动化')
+    expect(skill).toContain('等价于 `create_task`')
+    expect(skill).toContain('get_task_result')
+  })
+
+  it('builds a short AGENTS.md snippet for controllers without a skill directory', () => {
+    const snippet = buildWorkerAgentsSnippet(context)
+    expect(snippet).toContain(context.address)
+    expect(snippet).toContain('禁止用 shell、AppleScript')
+    expect(snippet).toContain('create_task')
+  })
+
+  it('explains how to authorize when no project is available', () => {
+    const skill = buildWorkerSkillTemplate({ address: context.address, projects: [] })
+    expect(skill).toContain('设置 → 外部接管')
   })
 })

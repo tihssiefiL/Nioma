@@ -3,6 +3,8 @@ import { useAtomValue } from 'jotai'
 import {
   WORKER_CLIENT_KINDS,
   WORKER_CLIENT_KIND_LABELS,
+  buildWorkerAgentsSnippet,
+  buildWorkerSkillTemplate,
   type WorkerSnippetTarget,
   type ChannelPublic,
   type WorkerClient,
@@ -168,6 +170,13 @@ export function WorkerPanel(): React.JSX.Element {
   }
 
   const selectedChannel = channels.find((channel) => channel.id === draft.channelId)
+
+  const authorizedProjects = projects
+    .filter((project) => draft.allowedProjectIds.includes(project.id))
+    .map((project) => ({ id: project.id, name: project.name }))
+  const skillContext = { address: snapshot.address, projects: authorizedProjects }
+  const skillTemplate = buildWorkerSkillTemplate(skillContext)
+  const agentsSnippet = buildWorkerAgentsSnippet(skillContext)
   return (
     <>
       <section className="settings-block">
@@ -230,6 +239,26 @@ export function WorkerPanel(): React.JSX.Element {
         <div className="worker-subsection">
           <h3>快速接入</h3>
           <WorkerSetupGuide target={target} onChange={setTarget} address={snapshot.address} onCopy={copy} />
+        </div>
+
+        <div className="worker-subsection">
+          <h3>调度 Skill</h3>
+          <p className="muted">
+            MCP 只提供能力，Skill 决定控制端怎么用：只走任务工具、不操作 Nioma 界面、
+            「新建会话发消息」映射为 create_task、结束后验收与返工。装到控制端的技能目录
+            （Codex 为 <code>~/.codex/skills/nioma-worker/SKILL.md</code>）。
+          </p>
+          <div className="worker-guide-bar">
+            <Button onClick={() => void copy(skillTemplate, 'SKILL.md')}>复制 SKILL.md</Button>
+            <Button variant="ghost" onClick={() => void copy(agentsSnippet, 'AGENTS.md 片段')}>
+              复制 AGENTS.md 片段
+            </Button>
+          </div>
+          <pre className="worker-snippet">{agentsSnippet}</pre>
+          <p className="muted">
+            没有技能目录支持的控制端（如部分 Cursor 版本）可以把上面的片段贴进项目规则，
+            效果相同但少了工具清单与轮询流程。
+          </p>
         </div>
       </section>
 

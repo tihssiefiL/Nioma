@@ -384,6 +384,90 @@ export function composeWorkerPrompt(input: WorkerTaskInput, messages: WorkerMess
   return parts.join('\n\n')
 }
 
+/** 生成调度 Skill 时的上下文：地址与已授权项目决定模板里写死的连接与项目表。 */
+export interface WorkerSkillContext {
+  address: string
+  projects: Array<{ id: string; name: string }>
+}
+
+/**
+ * 控制端（Codex / Claude Code / Cursor）的调度 Skill 模板。
+ *
+ * MCP 只提供能力，这份模板定义协作流程与边界：只走任务级工具、不操作 Nioma 界面、
+ * 「新建会话发消息」映射为 create_task、拿到终态后再验收与返工。
+ */
+export function buildWorkerSkillTemplate(context: WorkerSkillContext): string {
+  const projects = context.projects.length
+    ? context.projects.map((project) => `- ${project.name}：\`${project.id}\``).join('\n')
+    : '- （当前没有已授权项目：先请用户在 Nioma「设置 → 外部接管」里勾选项目）'
+  return [
+    '---',
+    'name: nioma-worker',
+    'description: 通过 Nioma 的 MCP 服务（外部接管）把编码任务派发给本机 Nioma Worker 执行，并等待结果、验收、按需返工。当用户说“让 Nioma 做/跑一下”“派给 worker”“交给 Nioma 执行”“用 Nioma 改这个项目”时使用。',
+    '---',
+    '',
+    '# Nioma Worker 调度 Skill',
+    '',
+    `本机 Nioma 以 MCP 工具形式暴露任务级能力，服务地址：\`${context.address}\`。`,
+    '你只负责需求理解、任务拆分、验收与返工决策；文件读写、命令执行与验证由 Nioma 在项目授权范围内完成。',
+    '',
+    '## 硬性边界',
+    '',
+    '- 所有 Nioma 操作只能通过本 MCP 工具完成。不要用 shell、AppleScript、界面自动化或直接读写 Nioma 的配置目录去“操作那个应用”。',
+    '- 工具清单里没有的能力（例如在 Nioma 里新建普通会话、发聊天消息），不要自己找替代路径；直接说明该能力未开放。',
+    '- 控制端说“在 Nioma 里新建会话并发送 X”时，等价于 `create_task`：`description` 写要发送的内容，会话由 Nioma 自动创建。',
+    '',
+    '## 可用项目',
+    '',
+    projects,
+    '',
+    '项目清单以 `list_projects` 的实时返回为准；上表只是当前已授权的快照。',
+    '',
+    '## 可用工具',
+    '',
+    '- `list_projects`：获取允许接管的项目（含 id / name / root）。',
+    '- `list_workers`：查看默认模型、并发上限、审批策略与队列长度。',
+    '- `create_task`：下发任务（`projectId`、`title`、`description`、可选 `acceptanceCriteria` / `model` / `priority` / `mode` / `timeoutSeconds`）。',
+    '- `list_tasks` / `get_task` / `get_task_result` / `get_changes`',
+    '- `send_message`：追加要求或要求返工（只针对任务）。',
+    '- `cancel_task` / `retry_task`',
+    '',
+    '## 标准流程',
+    '',
+    '1. **确认项目**：调用 `list_projects` 核对用户说的项目；不在清单里就停下来让用户先去 Nioma 授权，不要换项目凑合。',
+    '2. **拆分任务**：每个任务聚焦一个可独立验收的改动。`description` 写背景、目标文件/模块、约束与不要碰的范围；`acceptanceCriteria` 写可核对的验收点。',
+    '   - 只读调研/评审用 `mode: "readonly"`（可并行）；会改文件的用默认 `write`。',
+    '   - 同一项目的写任务天然串行，按依赖顺序下发；不同项目可并行。',
+    '3. **下发**：`create_task` 立即返回 `taskId`，不要阻塞等待。',
+    '4. **等待**：间隔 15–30 秒轮询 `get_task`。',
+    '   - `queued` / `running`：继续等；',
+    '   - `waiting_approval`：说明 Nioma 侧有高风险操作等待用户确认，提醒用户到 Nioma 处理，不要取消或反复催；',
+    '   - `completed` / `failed` / `cancelled` / `timeout` / `interrupted`：进入下一步。',
+    '5. **验收**：调用 `get_task_result` 查看 `summary`、`changedFiles`、`verification`；需要细节时调用 `get_changes` 对照 `acceptanceCriteria` 判断。',
+    '6. **返工或收尾**：有问题用 `send_message` 给出具体修改要求（运行中排到下一轮，已结束会重新排队）；与任务无关的失败（超时、环境）可 `retry_task` 一次；全部通过后向用户汇报完成内容、改动文件、验证结果与遗留风险。',
+    '',
+    '## 注意',
+    '',
+    '- 任务描述里不要要求跳过权限或修改授权目录之外的路径，这类操作在 Nioma 侧会等待人工审批或被拒绝。',
+    '- 不要在描述里粘贴大段代码；Nioma 能看到项目本身，只需要目标与约束。',
+    '- 不要无限等待：轮询数分钟没有进展时，把当前任务状态如实告诉用户。',
+    '',
+  ].join('\n')
+}
+
+/** 写进控制端项目 AGENTS.md / 自定义指令的短约束，防止它绕过 MCP 去操作应用。 */
+export function buildWorkerAgentsSnippet(context: WorkerSkillContext): string {
+  return [
+    '## Nioma 外部接管',
+    '',
+    `- 所有 Nioma 操作只通过 MCP 服务（${context.address}）的工具完成。`,
+    '- 禁止用 shell、AppleScript、界面自动化或直接读写 Nioma 配置目录来操作 Nioma 应用。',
+    '- “在 Nioma 里新建会话并发送内容”等价于 `create_task`：description 写内容，会话由 Nioma 创建。',
+    '- 下发任务后按 get_task 轮询，完成后用 get_task_result 验收，再决定返工或收尾。',
+    '',
+  ].join('\n')
+}
+
 /** 两种 Codex 接法共用一种客户端，切换教程无需重新签发 Token。 */
 export type WorkerSnippetTarget = WorkerClientKind | 'codex-cli'
 export const WORKER_TOKEN_ENV = 'NIOMA_WORKER_TOKEN'
