@@ -27,7 +27,7 @@ export function AboutPanel(): React.JSX.Element {
   const [checking, setChecking] = useState(false)
   const [downloading, setDownloading] = useState<{ received: number; total: number } | null>(null)
   const [downloadError, setDownloadError] = useState('')
-  // 最近一次完成的安装包路径：用于「在文件夹中显示」。新一轮下载开始即作废。
+  // 最近一次完成的安装包路径：用于「打开下载目录」「在文件夹中显示」。新一轮下载开始即作废。
   const [donePath, setDonePath] = useState('')
   const busyRef = useRef(false)
 
@@ -106,6 +106,11 @@ export function AboutPanel(): React.JSX.Element {
     if (!ok) notify.error({ title: '打开失败', description: '地址校验未通过。' })
   }
 
+  async function openDownloads(): Promise<void> {
+    const ok = await window.nioma.update.openDownloads()
+    if (!ok) notify.error({ title: '打开失败', description: '系统文件管理器没能打开下载目录。' })
+  }
+
   const pct =
     downloading && downloading.total > 0
       ? Math.min(100, Math.round((downloading.received / downloading.total) * 100))
@@ -147,6 +152,11 @@ export function AboutPanel(): React.JSX.Element {
 
       <h3>更新</h3>
       <div className="settings-actions about-update-actions">
+        {donePath ? (
+          <button type="button" className="ghost" onClick={() => void openDownloads()}>
+            打开下载目录
+          </button>
+        ) : null}
         {donePath ? (
           <button
             type="button"

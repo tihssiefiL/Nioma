@@ -124,6 +124,8 @@ export const UPDATE_IPC = {
   PUSH: 'update:push',
   /** 在系统文件管理器里定位一个 Downloads 内的文件（下载完成后用）。 */
   REVEAL: 'update:reveal',
+  /** 在系统文件管理器里打开 Downloads 目录本身（下载完成后用）。 */
+  OPEN_DOWNLOADS: 'update:open-downloads',
 } as const
 /** 扫描会话数上限：诊断不该变成一次全量历史读取。 */
 export const DIAGNOSTICS_SESSION_LIMIT = 50

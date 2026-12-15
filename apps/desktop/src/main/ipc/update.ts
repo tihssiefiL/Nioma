@@ -1,4 +1,5 @@
 import { BrowserWindow, app, ipcMain, shell } from 'electron'
+import { mkdir } from 'node:fs/promises'
 import { isAbsolute, join, relative } from 'node:path'
 import {
   UPDATE_IPC,
@@ -65,6 +66,15 @@ export function registerUpdateIpc(): void {
     if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false
     shell.showItemInFolder(path)
     return true
+  })
+
+  // 打开 Downloads 目录本身。目录由主进程解析，不接受渲染层传路径；目录不存在时
+  // 先建出来，避免刚装好还没用过下载目录时打开失败。
+  ipcMain.handle(UPDATE_IPC.OPEN_DOWNLOADS, async (): Promise<boolean> => {
+    const downloadsDir = app.getPath('downloads')
+    await mkdir(downloadsDir, { recursive: true })
+    const message = await shell.openPath(downloadsDir)
+    return message === ''
   })
 }
 

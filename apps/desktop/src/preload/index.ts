@@ -284,6 +284,7 @@ const api = {
     download: (url: string, assetName: string): Promise<string | null> =>
       ipcRenderer.invoke(UPDATE_IPC.DOWNLOAD, { url, assetName }),
     reveal: (path: string): Promise<boolean> => ipcRenderer.invoke(UPDATE_IPC.REVEAL, path),
+    openDownloads: (): Promise<boolean> => ipcRenderer.invoke(UPDATE_IPC.OPEN_DOWNLOADS),
     onPush: (listener: (push: UpdateDownloadPush) => void): (() => void) => {
       const handler = (_event: unknown, push: UpdateDownloadPush): void => listener(push)
       ipcRenderer.on(UPDATE_IPC.PUSH, handler)

@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { getDefaultStore } from 'jotai'
-import type { DiagnosticsReport, UpdateCheckResult } from '@nioma/protocol'
+import type { DiagnosticsReport, UpdateCheckResult, UpdateDownloadPush } from '@nioma/protocol'
 import { startupUpdateAtom } from '../atoms/update-atoms'
 import { destroyNotifications } from '../ui'
 import { AboutPanel } from './AboutPanel'
@@ -36,8 +36,14 @@ const report: DiagnosticsReport = {
   counts: { sessions: 0, agentSessions: 0 },
 } as DiagnosticsReport
 
-function installBridge(): { check: ReturnType<typeof vi.fn> } {
+function installBridge(): {
+  check: ReturnType<typeof vi.fn>
+  openDownloads: ReturnType<typeof vi.fn>
+  push: (push: UpdateDownloadPush) => void
+} {
   const check = vi.fn(async () => available)
+  const openDownloads = vi.fn(async () => true)
+  let listener: ((push: UpdateDownloadPush) => void) | null = null
   Object.defineProperty(window, 'nioma', {
     configurable: true,
     writable: true,
@@ -47,11 +53,18 @@ function installBridge(): { check: ReturnType<typeof vi.fn> } {
         check,
         open: vi.fn(async () => true),
         download: vi.fn(async () => 'dl-1'),
-        onPush: vi.fn(() => () => {}),
+        reveal: vi.fn(async () => true),
+        openDownloads,
+        onPush: vi.fn((next: (push: UpdateDownloadPush) => void) => {
+          listener = next
+          return () => {
+            listener = null
+          }
+        }),
       },
     },
   })
-  return { check }
+  return { check, openDownloads, push: (push) => listener?.(push) }
 }
 
 beforeEach(() => {
@@ -96,5 +109,29 @@ describe('AboutPanel', () => {
     await waitFor(() => expect(screen.getByText('0.1.3')).toBeTruthy())
     expect(screen.queryByText(/有新版本/)).toBeNull()
     expect(check).not.toHaveBeenCalled()
+  })
+
+  it('offers to open the downloads directory once the download finishes', async () => {
+    const { openDownloads, push } = installBridge()
+    getDefaultStore().set(startupUpdateAtom, available)
+
+    render(<AboutPanel />)
+    expect(screen.queryByText('打开下载目录')).toBeNull()
+
+    act(() => {
+      push({
+        type: 'done',
+        downloadId: 'dl-1',
+        received: 1,
+        total: 1,
+        path: '/Users/x/Downloads/Nioma-0.2.0-arm64.dmg',
+      })
+    })
+
+    const button = await screen.findByText('打开下载目录')
+    act(() => {
+      button.click()
+    })
+    await waitFor(() => expect(openDownloads).toHaveBeenCalledTimes(1))
   })
 })
