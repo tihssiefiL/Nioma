@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { isAbsolute, join, posix } from 'node:path'
+import { tmpdir } from 'node:os'
+import { validateSplit } from './git-split'
+import { existsSync, mkdtempSync, realpathSync, rmSync, rmdirSync, readFileSync, statSync } from 'node:fs'
+import { isAbsolute, join, posix, relative, sep } from 'node:path'
 import { describeError } from '@nioma/protocol'
 import type {
   GitBranch,
@@ -13,8 +16,10 @@ import type {
   GitCommitInput,
   GitFileChange,
   GitFileDiff,
+  GitHunkInput,
   GitFileState,
   GitLogEntry,
+  GitSplitPlan,
   GitOperation,
   GitPreferences,
   GitPullInput,
@@ -44,6 +49,7 @@ export interface GitRunResult {
 }
 
 interface RunOptions {
+  indexFile?: string
   timeoutMs?: number
   /** 写进子进程 stdin 的内容（提交信息用 `-F -`）。 */
   input?: string
@@ -83,7 +89,7 @@ function gitCandidates(): string[] {
  * - 固定 `LC_ALL=C`，让 porcelain 输出不受用户环境语言影响；
  * - `core.quotepath=false`，中文路径在 diff 里保持原样。
  */
-async function runGit(cwd: string, args: string[], options: RunOptions = {}): Promise<GitRunResult> {
+export async function runGit(cwd: string, args: string[], options: RunOptions = {}): Promise<GitRunResult> {
   let lastMissing: GitBinaryMissing | null = null
   for (const binary of gitCandidates()) {
     try {
@@ -113,10 +119,12 @@ function runGitOnce(
       windowsHide: true,
       env: {
         ...process.env,
+        ...(options.indexFile ? { GIT_INDEX_FILE: options.indexFile } : {}),
         GIT_TERMINAL_PROMPT: '0',
         GIT_ASKPASS: '',
         SSH_ASKPASS: '',
         GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? 'ssh -oBatchMode=yes',
+        GIT_EDITOR: 'true',
         GIT_PAGER: 'cat',
         GIT_OPTIONAL_LOCKS: '0',
         LC_ALL: 'C',
@@ -153,6 +161,10 @@ function runGitOnce(
       resolve({ code: code ?? 1, stdout, stderr, timedOut })
     })
 
+    // git apply 可能在读完 stdin 之前拒绝补丁，错误由退出码和 stderr 报告。
+    child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EPIPE') reject(error)
+    })
     if (options.input !== undefined) child.stdin.end(options.input)
     else child.stdin.end()
   })
@@ -168,11 +180,26 @@ function firstLines(text: string, limit = 3): string {
     .join(' ')
 }
 
-function fail(result: GitRunResult, code: 'GIT_COMMAND_FAILED' | 'GIT_NETWORK' = 'GIT_COMMAND_FAILED'): never {
+const GIT_REMEDIES: [RegExp, string][] = [
+  [/would be overwritten|would overwrite/i, '本地改动可能被覆盖，请先提交或贮藏后重试'],
+  [/non-fast-forward|fetch first/i, '请先获取远端更新，核对分支差异并拉取后重试'],
+  [/not possible to fast-forward/i, '本地与远端已分叉，请核对历史并选择合并或变基'],
+  [/already checked out|used by worktree/i, '该分支正在另一工作区使用，请到工作区验收页查看'],
+  [/is a merge but no -m option/i, '这是合并提交，请先在终端指定主线父提交再操作'],
+  [/already exists/i, '名称已经存在，请换一个名称或使用已有项目'],
+  [/unable to auto-detect email|author identity unknown/i, '请在 Git 中设置提交者姓名和邮箱'],
+  [/authentication failed|permission denied/i, '请检查仓库权限并在终端完成 Git 登录'],
+  [/could not resolve host|failed to connect/i, '请检查远端地址与网络连接'],
+  [/index\.lock/i, '请确认其他 Git 操作是否仍在执行，结束后再试'],
+  [/no such path|no such file in/i, '该版本中没有这个路径，请刷新文件列表或查看其他版本'],
+]
+
+export function fail(result: GitRunResult, code: 'GIT_COMMAND_FAILED' | 'GIT_NETWORK' = 'GIT_COMMAND_FAILED'): never {
   const detail = result.timedOut
     ? '命令超时'
     : firstLines(result.stderr || result.stdout) || `退出码 ${result.code}`
-  throw new Error(describeError(code, detail))
+  const remedy = GIT_REMEDIES.find(([pattern]) => pattern.test(detail))?.[1]
+  throw new Error(describeError(code, remedy ? remedy + '。' + detail : detail))
 }
 
 function networkFailure(result: GitRunResult): never {
@@ -209,7 +236,7 @@ export function assertSafeBranchName(name: string): string {
   return name.trim()
 }
 
-function mapState(index: string, worktree: string): GitFileState {
+export function mapState(index: string, worktree: string): GitFileState {
   if (index === 'U' || worktree === 'U' || (index === 'A' && worktree === 'A') || (index === 'D' && worktree === 'D')) {
     return 'conflicted'
   }
@@ -374,12 +401,13 @@ export function parseBranchOutput(output: string): GitBranch[] {
   const branches: GitBranch[] = []
   for (const line of output.split('\n')) {
     if (!line.trim()) continue
-    const [name, head, upstream, subject, date] = line.split('\x1f')
+    const [name, head, upstream, subject, date, hash] = line.split('\x1f')
     if (!name) continue
     const at = date && Number.isFinite(Number(date)) ? Number(date) * 1000 : undefined
     branches.push({
       name,
       current: head === '*',
+      ...(hash ? { hash } : {}),
       ...(upstream ? { upstream } : {}),
       ...(subject ? { subject } : {}),
       ...(at !== undefined ? { at } : {}),
@@ -393,11 +421,12 @@ export function parseLogOutput(output: string): GitLogEntry[] {
   const entries: GitLogEntry[] = []
   for (const line of output.split('\n')) {
     if (!line.trim()) continue
-    const [hash, short, subject, author, email, iso, refs] = line.split('\x1f')
+    const [hash, short, subject, author, email, iso, refs, parents] = line.split('\x1f')
     if (!hash) continue
     const at = iso ? Date.parse(iso) : Number.NaN
     entries.push({
       hash,
+      parents: parents?.trim().split(/\s+/).filter(Boolean) ?? [],
       short: short ?? hash.slice(0, 7),
       subject: subject ?? '',
       author: author ?? '',
@@ -427,6 +456,15 @@ function looksBinary(buffer: Buffer): boolean {
   return sample.includes(0)
 }
 
+// 只拆分普通文件的单文件文本补丁，避免把模式、重命名或创建/删除语义带进单段。
+function textHunks(patch: string): string[] | null {
+  if (patch.includes('\uFFFD') || patch.includes('\0')) return null
+  const [header, ...parts] = patch.split(/(?=^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)/m)
+  if (!header || !parts.length || !/^diff --git [^\n]+\nindex [0-9a-f]+\.\.[0-9a-f]+ 100(?:644|755)\n--- [^\n]+\n\+\+\+ [^\n]+\n$/.test(header)) return null
+  if (parts.some((part) => /^diff --git /m.test(part))) return null
+  return parts.map((part) => header + part)
+}
+
 /**
  * 项目 Git 服务。
  *
@@ -451,7 +489,8 @@ export class GitService {
       }
     }
 
-    const parsed = await this.readStatus(projectRoot)
+    const prefix = await this.projectPrefix(projectRoot)
+    const parsed = await this.readStatus(projectRoot, prefix)
     const remotes = await runGit(projectRoot, ['remote'])
     return {
       repo: {
@@ -465,8 +504,28 @@ export class GitService {
     }
   }
 
+  private async projectPrefix(projectRoot: string): Promise<string> {
+    const result = await runGit(projectRoot, ['rev-parse', '--show-prefix'])
+    if (result.code !== 0) fail(result)
+    return result.stdout.replace(/\r?\n$/, '')
+  }
+
+  // commit 总是提交整个索引。项目只覆盖子目录时，不能顺带提交面板看不到的文件。
+  private async checkIndexScope(projectRoot: string): Promise<void> {
+    const prefix = await this.projectPrefix(projectRoot)
+    if (!prefix) return
+    const result = await runGit(projectRoot, [
+      'diff', '--cached', '--quiet', '--', ':(top,glob)**', ':(exclude,literal).',
+    ])
+    if (result.code === 1) {
+      throw new Error(describeError('GIT_COMMAND_FAILED', '项目目录外还有已暂存的改动，请从仓库根目录审阅后提交'))
+    }
+    if (result.code !== 0) fail(result)
+  }
+
   private async readStatus(
     projectRoot: string,
+    prefix = '',
   ): Promise<{ repo: GitRepoState; files: GitFileChange[] }> {
     const result = await runGit(projectRoot, [
       'status',
@@ -474,9 +533,18 @@ export class GitService {
       '-z',
       '--branch',
       '--untracked-files=all',
+      ...(prefix ? ['--', '.'] : []),
     ])
     if (result.code !== 0) fail(result)
     const parsed = parseStatusOutput(result.stdout)
+    // porcelain v2 始终输出相对于仓库根的路径，面板与文件命令使用项目相对路径。
+    if (prefix) {
+      parsed.files = parsed.files.filter((file) => file.path.startsWith(prefix)).map((file) => ({
+        ...file,
+        path: file.path.slice(prefix.length),
+        origPath: file.origPath?.startsWith(prefix) ? file.origPath.slice(prefix.length) : undefined,
+      }))
+    }
     const operation = await this.readOperation(projectRoot)
     return {
       repo: {
@@ -514,20 +582,26 @@ export class GitService {
 
   async diff(projectRoot: string, rawPath: string, staged: boolean): Promise<GitFileDiff> {
     const path = assertSafeRepoPath(rawPath)
-    const args = ['diff', '--no-color', '--no-ext-diff', '--patch']
+    const args = ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--patch',
+      '--src-prefix=a/', '--dst-prefix=b/', '--no-relative', '--unified=3']
     if (staged) args.push('--cached')
-    args.push('--', path)
+    args.push('--', ':(literal)' + path)
     const result = await runGit(projectRoot, args)
     if (result.code !== 0) fail(result)
 
     if (result.stdout.trim()) {
       const summary = summarizePatch(result.stdout)
       const cut = truncatePatch(result.stdout)
+      const truncated = cut.truncated || result.stdout.length >= MAX_COMMAND_OUTPUT
+      const revision = !truncated && textHunks(cut.patch)
+        ? createHash('sha256').update(JSON.stringify([path, staged, cut.patch])).digest('hex')
+        : undefined
       return {
+        revision,
         path,
         staged,
         patch: cut.patch,
-        truncated: cut.truncated,
+        truncated,
         binary: isBinaryPatch(result.stdout),
         ...summary,
       }
@@ -541,8 +615,23 @@ export class GitService {
     return { path, staged, patch: '', truncated: false, binary: false, additions: 0, deletions: 0 }
   }
 
+  async applyHunk(projectRoot: string, input: GitHunkInput): Promise<GitCommandResult> {
+    const { action, index } = input
+    const current = await this.diff(projectRoot, input.path, action === 'unstage')
+    if (!current.revision || current.revision !== input.revision) throw new Error(describeError('GIT_STALE_DIFF'))
+    const patch = textHunks(current.patch)?.[index]
+    if (!patch) throw new Error(describeError('GIT_HUNK_UNSUPPORTED'))
+    const args = ['apply', '--whitespace=nowarn']
+    if (action !== 'discard') args.push('--cached')
+    if (action !== 'stage') args.push('--reverse')
+    const result = await runGit(projectRoot, args, { input: patch })
+    if (result.code !== 0) fail(result)
+    const labels = { stage: '已暂存此段', unstage: '已取消暂存此段', discard: '已丢弃此段' }
+    return { ok: true, output: result.stdout, message: labels[action] }
+  }
+
   private async isUntracked(projectRoot: string, path: string): Promise<boolean> {
-    const tracked = await runGit(projectRoot, ['ls-files', '--error-unmatch', '--', path])
+    const tracked = await runGit(projectRoot, ['--literal-pathspecs', 'ls-files', '--error-unmatch', '--', path])
     if (tracked.code === 0) return false
     try {
       return statSync(join(projectRoot, path)).isFile()
@@ -608,6 +697,14 @@ export class GitService {
   ): Promise<{ patch: string; truncated: boolean }> {
     const args = ['diff', '--no-color', '--no-ext-diff', '--patch']
     if (staged) args.push('--cached')
+    else if (await this.hasCommits(projectRoot)) args.push('HEAD')
+    else {
+      // 首次提交没有 HEAD，使用当前仓库对象格式对应的空树。
+      const empty = await runGit(projectRoot, ['hash-object', '-t', 'tree', '--stdin'], { input: '' })
+      if (empty.code !== 0) fail(empty)
+      args.push(empty.stdout.trim())
+    }
+    args.push('--', '.')
     const result = await runGit(projectRoot, args)
     if (result.code !== 0) fail(result)
     if (result.stdout.length <= maxChars) return { patch: result.stdout, truncated: false }
@@ -619,17 +716,17 @@ export class GitService {
 
   async stage(projectRoot: string, rawPaths: string[]): Promise<GitCommandResult> {
     const paths = rawPaths.map(assertSafeRepoPath)
-    const result = await runGit(projectRoot, ['add', '--', ...paths])
+    const result = await runGit(projectRoot, ['--literal-pathspecs', 'add', '--', ...paths])
     if (result.code !== 0) fail(result)
     return { ok: true, output: result.stdout, message: `已暂存 ${paths.length} 个文件` }
   }
 
   async unstage(projectRoot: string, rawPaths: string[]): Promise<GitCommandResult> {
     const paths = rawPaths.map(assertSafeRepoPath)
-    let result = await runGit(projectRoot, ['restore', '--staged', '--', ...paths])
-    if (result.code !== 0) {
+    let result = await runGit(projectRoot, ['--literal-pathspecs', 'restore', '--staged', '--', ...paths])
+    if (result.code !== 0 && !(await this.hasCommits(projectRoot))) {
       // 还没有任何提交时没有 HEAD 可恢复，只能把索引条目删掉。
-      result = await runGit(projectRoot, ['rm', '-r', '--cached', '--ignore-unmatch', '--', ...paths])
+      result = await runGit(projectRoot, ['--literal-pathspecs', 'rm', '-r', '--cached', '--ignore-unmatch', '--', ...paths])
     }
     if (result.code !== 0) fail(result)
     return { ok: true, output: result.stdout, message: `已取消暂存 ${paths.length} 个文件` }
@@ -644,7 +741,7 @@ export class GitService {
 
   async unstageAll(projectRoot: string): Promise<GitCommandResult> {
     let result = await runGit(projectRoot, ['restore', '--staged', '.'])
-    if (result.code !== 0) {
+    if (result.code !== 0 && !(await this.hasCommits(projectRoot))) {
       result = await runGit(projectRoot, ['rm', '-r', '--cached', '--ignore-unmatch', '.'])
     }
     if (result.code !== 0) fail(result)
@@ -656,8 +753,8 @@ export class GitService {
     const path = assertSafeRepoPath(rawPath)
     const untracked = await this.isUntracked(projectRoot, path)
     const result = untracked
-      ? await runGit(projectRoot, ['clean', '-f', '-d', '--', path])
-      : await runGit(projectRoot, ['restore', '--', path])
+      ? await runGit(projectRoot, ['--literal-pathspecs', 'clean', '-f', '-d', '--', path])
+      : await runGit(projectRoot, ['--literal-pathspecs', 'restore', '--', path])
     if (result.code !== 0) fail(result)
     return { ok: true, output: result.stdout, message: untracked ? `已删除 ${path}` : `已还原 ${path}` }
   }
@@ -673,6 +770,7 @@ export class GitService {
       throw new Error(describeError('GIT_COMMAND_FAILED', '还没有提交可以修补'))
     }
 
+    await this.checkIndexScope(projectRoot)
     if (input.stageAll === true) {
       const staged = await runGit(projectRoot, ['add', '-A', '--', '.'])
       if (staged.code !== 0) fail(staged)
@@ -721,13 +819,106 @@ export class GitService {
     return result.code === 1
   }
 
-  async log(projectRoot: string, limit = LOG_LIMIT): Promise<GitLogEntry[]> {
+  async createWorktree(root: string, branchName: string, parent: string): Promise<string> {
+    const branch = assertSafeBranchName(branchName)
+    if (await this.projectPrefix(root)) throw new Error(describeError('GIT_WORKTREE_FAILED', '请从仓库根目录创建'))
+    if (!(await this.hasCommits(root))) throw new Error(describeError('GIT_WORKTREE_FAILED', '请先完成首次提交'))
+    await this.mustRun(root, ['check-ref-format', '--branch', branch])
+    const base = realpathSync(parent)
+    const rel = relative(realpathSync(root), base)
+    if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
+      throw new Error(describeError('GIT_WORKTREE_FAILED', '请选择当前仓库外的目录'))
+    }
+    const target = mkdtempSync(join(base, 'nioma-' + branch.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 48) + '-'))
+    try {
+      await this.mustRun(root, ['worktree', 'add', '-b', branch, '--', target, 'HEAD'])
+      return target
+    } catch (cause) {
+      // 只回收本次创建的空目录，Git 已写入内容时保留现场。
+      try { rmdirSync(target) } catch { /* Git 可能已清理 */ }
+      throw cause
+    }
+  }
+
+  async splitSnapshot(root: string) {
+    if (await this.projectPrefix(root)) throw new Error(describeError('GIT_INVALID_SPLIT', '请从仓库根目录拆分'))
+    if (await this.readOperation(root)) throw new Error(describeError('GIT_INVALID_SPLIT', '请先结束当前 Git 操作'))
+    if (!(await this.hasCommits(root))) throw new Error(describeError('GIT_INVALID_SPLIT', '请先完成首次提交'))
+    const head = (await this.mustRun(root, ['rev-parse', 'HEAD'])).stdout.trim()
+    const branch = (await this.mustRun(root, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim()
+    const tree = (await this.mustRun(root, ['write-tree'])).stdout.trim()
+    const diffArgs = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--find-renames']
+    const names = await this.mustRun(root, [...diffArgs, '--name-status', '-z', head, tree, '--'])
+    if (names.stdout.length >= MAX_COMMAND_OUTPUT || names.stdout.includes('\uFFFD')) {
+      throw new Error(describeError('GIT_INVALID_SPLIT', '文件清单过长或文件名编码不受支持'))
+    }
+    const tokens = names.stdout.split('\0')
+    const entries = new Map<string, string[]>()
+    for (let i = 0; i < tokens.length && tokens[i];) {
+      const code = tokens[i++]!
+      const from = tokens[i++]!
+      const to = code.startsWith('R') ? tokens[i++]! : from
+      entries.set(to, to === from ? [to] : [from, to])
+    }
+    if (entries.size < 2) throw new Error(describeError('GIT_INVALID_SPLIT', '至少暂存两个文件'))
+    const revision = createHash('sha256').update(JSON.stringify([branch, head, tree, [...entries]])).digest('hex')
+    return { head, branch, tree, entries, revision }
+  }
+
+  async splitPatch(root: string, head: string, tree: string): Promise<string> {
+    const { stdout } = await this.mustRun(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', head, tree, '--'])
+    return stdout.slice(0, 60000)
+  }
+
+  /** 临时索引只从已审阅的树取内容。真实索引保留原样，HEAD 前移后剩余分组自然仍为已暂存。 */
+  async commitSplit(root: string, plan: GitSplitPlan, prefs: GitPreferences): Promise<GitCommandResult> {
+    const snapshot = await this.splitSnapshot(root)
+    if (plan?.revision !== snapshot.revision) throw new Error(describeError('GIT_STALE_DIFF'))
+    validateSplit(plan.groups, [...snapshot.entries.keys()])
+    const directory = mkdtempSync(join(tmpdir(), 'nioma-split-'))
+    const indexFile = join(directory, 'index')
+    const completed: string[] = []
+    let head = snapshot.head
+    try {
+      for (const group of plan.groups) {
+        const paths = group.paths.flatMap((path) => snapshot.entries.get(path)!)
+        await this.mustRun(root, ['read-tree', head], { indexFile })
+        await this.mustRun(root, ['--literal-pathspecs', 'restore', '--staged', '--source=' + snapshot.tree, '--', ...paths], { indexFile })
+        const expected = (await this.mustRun(root, ['write-tree'], { indexFile })).stdout.trim()
+        const current = (await this.mustRun(root, ['rev-parse', 'HEAD'])).stdout.trim()
+        const branch = (await this.mustRun(root, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim()
+        const tree = (await this.mustRun(root, ['write-tree'])).stdout.trim()
+        if (current !== head || branch !== snapshot.branch || tree !== snapshot.tree || await this.readOperation(root)) {
+          throw new Error(describeError('GIT_STALE_DIFF'))
+        }
+        const args = ['commit', '-F', '-', '--cleanup=strip']
+        if (prefs.signOff) args.push('--signoff')
+        if (!prefs.runHooks) args.push('--no-verify')
+        const result = await this.mustRun(root, args, { indexFile, input: group.message.trim() })
+        completed.push(result.stdout.trim())
+        const info = (await this.mustRun(root, ['log', '-1', '--format=%H %T %P'])).stdout.trim().split(' ')
+        if (info[1] !== expected || info[2] !== head || info.length !== 3) {
+          throw new Error(describeError('GIT_STALE_DIFF', '提交结果与预览不一致，请核对钩子或并发操作'))
+        }
+        head = info[0]!
+      }
+      return { ok: true, message: `已完成 ${completed.length} 次提交`, output: completed.join('\n') }
+    } catch (cause) {
+      throw new Error(describeError('GIT_SPLIT_STOPPED',
+        `已完成 ${completed.length}/${plan.groups.length} 次，请核对历史与剩余暂存内容。${cause instanceof Error ? cause.message : ''}`))
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }
+
+  async log(projectRoot: string, limit = LOG_LIMIT, allBranches = false): Promise<GitLogEntry[]> {
     const result = await runGit(projectRoot, [
       'log',
+      ...(allBranches ? ['--topo-order', '--branches', '--remotes', 'HEAD'] : []),
       `-n`,
       String(Math.min(Math.max(Math.round(limit), 1), 200)),
       '--date=iso-strict',
-      '--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%D',
+      '--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%P',
     ])
     if (result.code !== 0) {
       // 空仓库没有 HEAD，不是错误，只是还没有历史。
@@ -745,7 +936,7 @@ export class GitService {
           'show',
           '-s',
           '--date=iso-strict',
-          '--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%D',
+          '--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%P',
           hash,
         ])
       ).stdout,
@@ -811,8 +1002,8 @@ export class GitService {
     return { entry, files, patch: cut.patch, truncated: cut.truncated }
   }
 
-  private async mustRun(projectRoot: string, args: string[]): Promise<GitRunResult> {
-    const result = await runGit(projectRoot, args)
+  private async mustRun(projectRoot: string, args: string[], options?: RunOptions): Promise<GitRunResult> {
+    const result = await runGit(projectRoot, args, options)
     if (result.code !== 0) fail(result)
     return result
   }
@@ -821,7 +1012,7 @@ export class GitService {
     // for-each-ref 不解释 `%x1f` 这类十六进制转义，分隔符直接写进格式串，
     // 这样标题里的空格不会把字段切错。
     const sep = '\x1f'
-    const format = ['%(refname:short)', '%(HEAD)', '%(upstream:short)', '%(contents:subject)', '%(committerdate:unix)'].join(sep)
+    const format = ['%(refname:short)', '%(HEAD)', '%(upstream:short)', '%(contents:subject)', '%(committerdate:unix)', '%(objectname)'].join(sep)
     const result = await this.mustRun(projectRoot, [
       'for-each-ref',
       `--format=${format}`,
@@ -855,7 +1046,7 @@ export class GitService {
     const result = await this.mustRun(projectRoot, ['remote', '-v'])
     const map = new Map<string, GitRemote>()
     for (const line of result.stdout.split('\n')) {
-      const match = /^(\S+)\t(\S+)\s\((fetch|push)\)$/.exec(line.trim())
+      const match = /^(\S+)\t(.+)\s\((fetch|push)\)$/.exec(line.trim())
       if (!match) continue
       const [, name, url, kind] = match
       if (!name || !url) continue

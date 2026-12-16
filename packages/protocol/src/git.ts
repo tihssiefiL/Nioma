@@ -72,6 +72,7 @@ export interface GitStatus {
 }
 
 export interface GitBranch {
+  hash?: string
   name: string
   current: boolean
   upstream?: string
@@ -87,7 +88,20 @@ export interface GitBranches {
   current?: string
 }
 
+export interface GitSplitGroup {
+  message: string
+  paths: string[]
+}
+
+export interface GitSplitPlan {
+  revision: string
+  groups: GitSplitGroup[]
+  model?: string
+  note?: string
+}
+
 export interface GitLogEntry {
+  parents?: string[]
   hash: string
   short: string
   subject: string
@@ -99,7 +113,23 @@ export interface GitLogEntry {
   refs: string[]
 }
 
+export interface GitHunkInput {
+  path: string
+  action: 'stage' | 'unstage' | 'discard'
+  /** 主进程生成的补丁摘要和段序号，写入前重新核对。 */
+  revision: string
+  index: number
+}
+
+export interface GitReviewResult {
+  model: string
+  text: string
+  truncated: boolean
+}
+
 export interface GitFileDiff {
+  /** 只对可安全拆分的完整文本补丁提供。 */
+  revision?: string
   path: string
   staged: boolean
   /** 统一 diff 文本；二进制或未跟踪文件由主进程合成可读说明。 */
@@ -326,11 +356,70 @@ export function assertGitPreferences(value: unknown): GitPreferences {
   return sanitizeGitPreferences(value)
 }
 
+export interface GitWorkspace {
+  id: string
+  branch: string
+  head: string
+  path: string
+  sessionId?: string
+  running: boolean
+  dirty: number
+  ahead: number
+  behind: number
+  merged: boolean
+  removable: boolean
+  cleanupReason?: string
+}
+
+export interface GitOverview {
+  head: string
+  branch: string
+  stashes: { hash: string; ref: string; subject: string }[]
+  remotes: GitRemote[]
+  tracking: string[]
+  workspaces: GitWorkspace[]
+}
+
+export type GitAction =
+  | { kind: 'undo'; head: string }
+  | { kind: 'stash'; message: string }
+  | { kind: 'apply' | 'drop'; hash: string }
+  | { kind: 'rename'; branch: string; name: string }
+  | { kind: 'delete' | 'merge'; branch: string; hash: string }
+  | { kind: 'track'; remoteRef: string; name: string }
+  | { kind: 'remote-add' | 'remote-set'; name: string; url: string }
+  | { kind: 'remote-remove'; name: string }
+  | { kind: 'revert' | 'cherry-pick'; hash: string }
+  | { kind: 'continue' | 'abort'; operation: GitOperation }
+  | { kind: 'resolve'; path: string; revision: string; text: string }
+  | { kind: 'cleanup' | 'integrate'; id: string; hash: string }
+
+export type GitInspection =
+  | { kind: 'stash'; hash: string }
+  | { kind: 'compare'; from: string; to: string; mergeBase?: boolean }
+  | { kind: 'blame'; path: string }
+
+export interface GitConflict {
+  path: string
+  revision: string
+  base: string
+  ours: string
+  theirs: string
+  working: string
+}
+
 export const GIT_IPC = {
+  OVERVIEW: 'git:overview',
+  ACTION: 'git:action',
+  INSPECT: 'git:inspect',
+  CONFLICT: 'git:conflict',
+  SUGGEST_MERGE: 'git:suggest-merge',
   /** 仓库状态 + 改动列表。 */
   STATUS: 'git:status',
   /** 单个文件的 diff（暂存 / 未暂存）。 */
   DIFF: 'git:diff',
+  APPLY_HUNK: 'git:apply-hunk',
+  REVIEW_STAGED: 'git:review-staged',
   STAGE: 'git:stage',
   UNSTAGE: 'git:unstage',
   STAGE_ALL: 'git:stage-all',
@@ -339,6 +428,9 @@ export const GIT_IPC = {
   DISCARD: 'git:discard',
   COMMIT: 'git:commit',
   LOG: 'git:log',
+  PLAN_SPLIT: 'git:plan-split',
+  COMMIT_SPLIT: 'git:commit-split',
+  WORKTREE: 'git:worktree',
   COMMIT_DETAIL: 'git:commit-detail',
   BRANCHES: 'git:branches',
   CHECKOUT: 'git:checkout',

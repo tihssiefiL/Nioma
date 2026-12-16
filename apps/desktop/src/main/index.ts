@@ -1,7 +1,7 @@
 import './bootstrap'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell } from 'electron'
+import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
 import { IPC } from '@nioma/protocol'
 import {
   ANALYSIS_PUSH,
@@ -16,6 +16,7 @@ import {
   PAGE_PICK_IPC,
   SHELL_IPC,
   SHELL_PUSH,
+  TERMINAL_IPC,
   UI_IPC,
   UI_SCALE_STEP,
   WORKER_PUSH,
@@ -40,6 +41,7 @@ import { registerProjectIpc } from './ipc/projects'
 import { registerStoreRecoveryIpc } from './ipc/store-recovery'
 import { registerChannelIpc } from './ipc/channels'
 import { AgentRuntimeClient } from './runtime/agent-runtime-client'
+import { TerminalRuntimeClient } from './runtime/terminal-runtime-client'
 import { ChannelService } from './services/channel-service'
 import { ProjectSessionStore } from './services/project-session-store'
 import { SessionLog } from './services/session-log'
@@ -75,6 +77,8 @@ import { registerMcpIpc } from './ipc/mcp'
 import { McpStore } from './services/mcp-store'
 import { applyNativeTheme, currentUiScale, registerUiIpc, resolveTheme, setUiScale, stepUiScale } from './ipc/ui'
 import { registerClipboardIpc } from './ipc/clipboard'
+import { registerTerminalIpc } from './ipc/terminal'
+import { TerminalService } from './services/terminal-service'
 import { FileService } from './services/file-service'
 import { GitPrefsStore } from './services/git-prefs-store'
 import { GitService } from './services/git-service'
@@ -103,6 +107,8 @@ import { mediaKindFromPath } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
 
 const runtime = new AgentRuntimeClient()
+/** 终端宿主：按需启动，空闲 30 秒由 TerminalService 回收。 */
+const terminalRuntime = new TerminalRuntimeClient()
 /** 页面能力后端：顶层持有，退出钩子与宿主分发共用同一实例。 */
 const pageService = new PageSessionService()
 
@@ -1064,6 +1070,18 @@ app.whenReady().then(() => {
     consultExpert,
   )
   registerProjectIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()))
+  const terminalService = new TerminalService({
+    store: projectStore,
+    runtime: terminalRuntime,
+    deliver: (ownerId, event) => {
+      const contents = webContents.fromId(ownerId)
+      if (contents && !contents.isDestroyed()) contents.send(TERMINAL_IPC.EVENT, event)
+    },
+  })
+  registerTerminalIpc(terminalService)
+  app.on('before-quit', () => {
+    void terminalService.dispose()
+  })
   registerStoreRecoveryIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()))
   registerAttachmentIpc(attachmentService, projectStore)
   registerReferenceIpc(referenceService, projectStore)
@@ -1143,7 +1161,7 @@ app.whenReady().then(() => {
   })
 
   registerFileIpc(projectStore, fileService)
-  registerGitIpc(projectStore, gitService, gitMessages, gitPrefs)
+  registerGitIpc(projectStore, gitService, gitMessages, gitPrefs, () => projectWatcher.sync(projectStore.listProjects()), sessionRunning)
 
   const mediaResolver: MediaResolver = (reference) => {
     const [ownerId, ...rest] = reference.segments

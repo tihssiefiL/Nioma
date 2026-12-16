@@ -11,7 +11,8 @@ import {
   revealPreviewTabInFileManager,
 } from '../lib/preview-actions'
 import { useGeneratedRoot } from '../lib/use-generated-root'
-import { confirm, notify, type MenuItem } from '../ui'
+import { gitReviewFilterAtom, sidePanelTabAtom } from '../atoms/ui-atoms'
+import { Button, confirm, notify, type MenuItem } from '../ui'
 import { subscribeAgentEvents } from '../lib/agent-events'
 import { notifyAttachmentsChanged } from '../lib/attachments'
 import { formatIpcError } from '../lib/ipc-error'
@@ -53,6 +54,8 @@ export function ChangesTab(): React.JSX.Element {
   const activeProjectId = useAtomValue(activeProjectIdAtom)
   const projectRoot = projects.find((item) => item.id === activeProjectId)?.root
   const generatedRoot = useGeneratedRoot(activeSessionId)
+  const setTab = useSetAtom(sidePanelTabAtom)
+  const setFilter = useSetAtom(gitReviewFilterAtom)
   const openPreview = useSetAtom(openPreviewTabAtom)
   const liveChanges = useAtomValue(liveChangesAtom)
   const [entries, setEntries] = useState<ChangeHistoryEntry[]>([])
@@ -79,6 +82,7 @@ export function ChangesTab(): React.JSX.Element {
       return
     }
 
+    setEntries([])
     let cancelled = false
     void window.nioma.session
       .changeHistory(activeSessionId)
@@ -248,6 +252,27 @@ export function ChangesTab(): React.JSX.Element {
 
   const withChanges = entries.filter((entry) => entry.turn.changes.length > 0)
 
+  function reviewButton(files: ChangedFile[], label: string): React.ReactNode {
+    if (!activeProjectId || !activeSessionId || !projectRoot) return null
+    const paths = new Set<string>()
+    for (const file of files) {
+      if (file.reverted) continue
+      const tab = changedFilePreviewTab(file, { projectId: activeProjectId, projectRoot, sessionId: activeSessionId })
+      if (tab?.kind === 'project' && tab.path) paths.add(tab.path)
+    }
+    if (!paths.size) return null
+    return (
+      <Button variant="ghost" className="change-git-review" disabled={busy !== null}
+        title="在 Git 中查看这些文件的当前差异，不自动暂存"
+        onClick={() => {
+          setFilter({ projectId: activeProjectId, sessionId: activeSessionId, paths, label })
+          setTab('git')
+        }}>
+        {label === '本会话' ? '在 Git 中审阅本会话' : 'Git 审阅'}
+      </Button>
+    )
+  }
+
   if (withChanges.length === 0 && liveChanges.length === 0) {
     return <p className="muted file-hint">还没有文件改动。Agent 修改文件后会出现在这里。</p>
   }
@@ -256,6 +281,7 @@ export function ChangesTab(): React.JSX.Element {
     <>
       {error ? <div className="alert error file-error">{error}</div> : null}
       <div className="tab-scroll">
+        {reviewButton(withChanges.flatMap((entry) => entry.hidden ? [] : entry.turn.changes), '本会话')}
         {liveChanges.length > 0 ? (
           <section className="turn-changes">
             <header className="turn-changes-header">
@@ -288,6 +314,7 @@ export function ChangesTab(): React.JSX.Element {
                     {entry.hidden ? ' · 已回退' : ''}
                   </span>
                   <span className="muted">{turn.changes.length} 个文件</span>
+                  {!entry.hidden && reviewButton(turn.changes, `第 ${number} 轮`)}
                   {turn.changes.some((change) => !change.reverted) ? (
                     <>
                       <button

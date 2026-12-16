@@ -67,6 +67,14 @@ function initialSidePanelCollapsed(): boolean {
   return false
 }
 
+// 从会话跳转时只筛选文件，永远不据此自动暂存。
+export const gitReviewFilterAtom = atom<{
+  projectId: string
+  sessionId: string
+  label: string
+  paths: Set<string>
+} | null>(null)
+
 /** Git 改动列表的显示方式：平铺列表或按目录树。 */
 export const gitChangeViewAtom = atom<GitChangeView>(initialGitChangeView())
 

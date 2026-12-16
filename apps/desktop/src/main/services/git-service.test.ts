@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
@@ -176,6 +176,165 @@ describe.skipIf(!hasGit)('GitService', () => {
     expect(status.counts.untracked).toBe(1)
     expect(status.files.find((file) => file.path === 'new.txt')?.state).toBe('untracked')
     expect(status.files.find((file) => file.path === 'app.txt')?.state).toBe('modified')
+  })
+
+  it('keeps partially staged files separate through review, generation and commit', async () => {
+    const dir = initRepo()
+    const service = new GitService()
+    writeFileSync(join(dir, 'app.txt'), 'selected\n')
+    await service.stage(dir, ['app.txt'])
+    writeFileSync(join(dir, 'app.txt'), 'later\n')
+    expect((await service.diff(dir, 'app.txt', true)).patch).toContain('+selected')
+    expect((await service.diff(dir, 'app.txt', false)).patch).toContain('+later')
+    expect((await service.combinedPatch(dir, true)).patch).not.toContain('later')
+    const all = await service.combinedPatch(dir, false)
+    expect(all.patch).toContain('-one')
+    expect(all.patch).toContain('+later')
+    expect(all.patch).not.toContain('selected')
+    await service.commit(dir, { message: 'selected only' }, DEFAULT_GIT_PREFERENCES)
+    expect(run(dir, 'show', 'HEAD:app.txt')).toBe('selected\n')
+    expect(readFileSync(join(dir, 'app.txt'), 'utf8')).toBe('later\n')
+  })
+
+  it('uses literal filenames when selecting a file', async () => {
+    const dir = initRepo()
+    const service = new GitService()
+    for (const name of ['a[1].ts', 'a1.ts']) writeFileSync(join(dir, name), name)
+    await service.stage(dir, ['a[1].ts'])
+    expect(run(dir, 'diff', '--cached', '--name-only').trim()).toBe('a[1].ts')
+  })
+
+  it('scopes subproject paths and refuses a commit with outside staged files', async () => {
+    const dir = initRepo()
+    const sub = join(dir, 'nested')
+    mkdirSync(sub)
+    const service = new GitService()
+    writeFileSync(join(sub, 'inside.txt'), 'inside')
+    writeFileSync(join(dir, 'app.txt'), 'outside')
+    await service.stage(dir, ['app.txt'])
+    expect((await service.status(sub)).files.map((file) => file.path)).toEqual(['inside.txt'])
+    const input = { message: 'inside', stageAll: true }
+    await expect(service.commit(sub, input, DEFAULT_GIT_PREFERENCES)).rejects.toThrow('项目目录外')
+    expect(run(dir, 'diff', '--cached', '--name-only').trim()).toBe('app.txt')
+    await service.unstage(dir, ['app.txt'])
+    await service.stage(sub, ['inside.txt'])
+    expect((await service.commit(sub, input, DEFAULT_GIT_PREFERENCES)).ok).toBe(true)
+    expect(run(dir, 'show', 'HEAD:app.txt')).toBe('one\n')
+  })
+
+  it('applies only the requested hunk and rejects a stale discard', async () => {
+    const dir = initRepo()
+    const service = new GitService()
+    const path = '中文 with spaces.txt'
+    const base = Array.from({ length: 30 }, (_, i) => 'row ' + i).join('\n')
+    writeFileSync(join(dir, path), base)
+    run(dir, 'add', '--', path)
+    run(dir, 'commit', '-qm', 'base')
+    const first = base.replace('row 1\n', 'first\nextra\n')
+    const both = first.replace('row 29', 'second')
+    writeFileSync(join(dir, path), both)
+    const { revision } = await service.diff(dir, path, false)
+    expect(revision).toBeTruthy()
+    await service.applyHunk(dir, { path, action: 'stage', index: 1, revision: revision! })
+    expect(run(dir, 'show', ':' + path)).toBe(base.replace('row 29', 'second'))
+    await expect(service.applyHunk(dir, { path, action: 'discard', index: 0, revision: revision! }))
+      .rejects.toThrow('GIT_STALE_DIFF')
+    expect(readFileSync(join(dir, path), 'utf8')).toBe(both)
+    const staged = await service.diff(dir, path, true)
+    await service.applyHunk(dir, { path, action: 'unstage', index: 0, revision: staged.revision! })
+    expect(run(dir, 'show', ':' + path)).toBe(base)
+    await service.applyHunk(dir, { path, action: 'discard', index: 1, revision: revision! })
+    expect(readFileSync(join(dir, path), 'utf8')).toBe(first)
+  })
+
+  it('limits hunk actions to regular complete patches and validates the index', async () => {
+    const dir = initRepo()
+    const service = new GitService()
+    const path = 'app.txt'
+    writeFileSync(join(dir, 'new.txt'), 'new\n')
+    expect((await service.diff(dir, 'new.txt', false)).revision).toBeUndefined()
+    writeFileSync(join(dir, path), 'two\n')
+    const { revision } = await service.diff(dir, path, false)
+    await expect(service.applyHunk(dir, { path, action: 'stage', index: 5, revision: revision! }))
+      .rejects.toThrow('GIT_HUNK_UNSUPPORTED')
+    writeFileSync(join(dir, path), 'large\n'.repeat(50000))
+    expect(await service.diff(dir, path, false)).toMatchObject({ truncated: true, revision: undefined })
+  })
+
+  it('creates an independent branch checkout and reads both tips in topological history', async () => {
+    const dir = initRepo()
+    const service = new GitService()
+    const original = run(dir, 'branch', '--show-current')
+    writeFileSync(join(dir, 'app.txt'), 'uncommitted\n')
+    await expect(service.createWorktree(dir, 'nested', dir)).rejects.toThrow('GIT_WORKTREE_FAILED')
+    const worktree = await service.createWorktree(dir, 'feature/isolated', tmpdir())
+    try {
+      expect(readFileSync(join(worktree, 'app.txt'), 'utf8')).toBe('one\n')
+      expect(run(worktree, 'branch', '--show-current').trim()).toBe('feature/isolated')
+      writeFileSync(join(worktree, 'app.txt'), 'isolated\n')
+      run(worktree, 'commit', '-am', 'independent')
+      expect(run(dir, 'branch', '--show-current')).toBe(original)
+      expect(readFileSync(join(dir, 'app.txt'), 'utf8')).toBe('uncommitted\n')
+      const graph = await service.log(dir, 10, true)
+      expect(graph[0]?.refs).toContain('feature/isolated')
+      expect(graph[0]?.parents).toEqual([graph[1]?.hash])
+      expect((await service.log(dir))[0]?.subject).toBe('chore: init')
+    } finally {
+      rmSync(worktree, { force: true, recursive: true })
+    }
+  })
+
+  it('splits a staged snapshot without consuming later edits, including a rename', async () => {
+    const dir = initRepo()
+    const service = new GitService()
+    run(dir, 'mv', 'app.txt', 'renamed file.txt')
+    writeFileSync(join(dir, 'docs.md'), 'staged version\n')
+    await service.stage(dir, ['docs.md'])
+    writeFileSync(join(dir, 'docs.md'), 'working version\n')
+    const { revision } = await service.splitSnapshot(dir)
+    const groups = [
+      { message: 'rename', paths: ['renamed file.txt'] },
+      { message: 'docs', paths: ['docs.md'] },
+    ]
+    await expect(service.commitSplit(dir, { revision, groups: [groups[0]!, groups[0]!] }, DEFAULT_GIT_PREFERENCES))
+      .rejects.toThrow('GIT_INVALID_SPLIT')
+    await service.commitSplit(dir, { revision, groups }, DEFAULT_GIT_PREFERENCES)
+    expect(run(dir, 'ls-tree', '--name-only', 'HEAD~1').trim()).toBe('renamed file.txt')
+    expect(run(dir, 'show', 'HEAD:docs.md')).toBe('staged version\n')
+    expect(readFileSync(join(dir, 'docs.md'), 'utf8')).toBe('working version\n')
+    expect(run(dir, 'diff', '--cached', '--name-only')).toBe('')
+  })
+
+  it('keeps the remaining group staged if a later commit is rejected by a hook', async () => {
+    const dir = initRepo()
+    const service = new GitService()
+    for (const name of ['first.txt', 'second.txt']) writeFileSync(join(dir, name), 'content')
+    await service.stageAll(dir)
+    const hooks = join(dir, '.git', 'hooks')
+    run(dir, 'config', 'core.hooksPath', hooks)
+    writeFileSync(join(hooks, 'commit-msg'), '#!/bin/sh\n! grep -q reject "$1"\n', { mode: 0o755 })
+    const { revision } = await service.splitSnapshot(dir)
+    const groups = [
+      { message: 'accepted', paths: ['first.txt'] },
+      { message: 'reject', paths: ['second.txt'] },
+    ]
+    await expect(service.commitSplit(dir, { revision, groups }, DEFAULT_GIT_PREFERENCES))
+      .rejects.toThrow('已完成 1/2')
+    expect(run(dir, 'log', '-1', '--format=%s').trim()).toBe('accepted')
+    expect(run(dir, 'diff', '--cached', '--name-only').trim()).toBe('second.txt')
+  })
+
+  it('rejects a stale split before creating a commit', async () => {
+    const dir = initRepo()
+    const service = new GitService()
+    const groups = ['one.txt', 'two.txt'].map((path) => ({ message: path, paths: [path] }))
+    for (const group of groups) writeFileSync(join(dir, group.message), 'one')
+    await service.stageAll(dir)
+    const { revision } = await service.splitSnapshot(dir)
+    writeFileSync(join(dir, 'two.txt'), 'modified')
+    await service.stageAll(dir)
+    await expect(service.commitSplit(dir, { revision, groups }, DEFAULT_GIT_PREFERENCES)).rejects.toThrow('GIT_STALE_DIFF')
+    expect(run(dir, 'rev-list', '--count', 'HEAD').trim()).toBe('1')
   })
 
   it('stages and unstages one file', async () => {

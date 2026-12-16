@@ -20,6 +20,12 @@ extraResources:
 
 npmRebuild: false
 
+# node-pty 是原生模块：prebuilds 里的 .node、spawn-helper 与 Windows 的
+# conpty.dll / OpenConsole.exe 必须解包到 app.asar.unpacked，
+# 否则运行时既加载失败，也无法执行辅助程序。
+asarUnpack:
+  - node_modules/node-pty/**
+
 win:
   target:
     - nsis

@@ -1,15 +1,20 @@
-import { ipcMain } from 'electron'
+import { ipcMain, dialog } from 'electron'
 import { GIT_IPC } from '@nioma/protocol'
 import type {
   GitCheckoutInput,
+  GitAction,
+  GitInspection,
   GitCommitInput,
   GitGenerateMessageInput,
+  GitHunkInput,
+  GitSplitPlan,
   GitPreferences,
   GitPullInput,
   GitPushInput,
 } from '@nioma/protocol'
 import type { GitMessageService } from '../services/git-message'
 import type { GitPrefsStore } from '../services/git-prefs-store'
+import { GitTools } from '../services/git-tools'
 import type { GitService } from '../services/git-service'
 import type { ProjectSessionStore } from '../services/project-session-store'
 
@@ -29,6 +34,8 @@ export function registerGitIpc(
   git: GitService,
   messages: GitMessageService,
   prefs: GitPrefsStore,
+  onProjectsChanged: () => void,
+  sessionRunning: (id: string) => boolean,
 ): void {
   function projectRoot(projectId: unknown): string {
     if (typeof projectId !== 'string' || !projectId) throw new Error('参数错误')
@@ -44,10 +51,52 @@ export function registerGitIpc(
     return value as string[]
   }
 
+  const tools = new GitTools(git)
+  function projects() {
+    return store.listProjects().map((p) => {
+      const sessions = store.listSessions(p.id)
+      const active = sessions.find((s) => sessionRunning(s.id))
+      return { id: p.id, root: p.root, running: !!active, sessionId: active?.id ?? p.lastSessionId ?? sessions[0]?.id }
+    })
+  }
+
+  ipcMain.handle(GIT_IPC.OVERVIEW, (_event, id: string) => tools.overview(projectRoot(id), projects()))
+  ipcMain.handle(GIT_IPC.INSPECT, (_event, id: string, input: GitInspection) => tools.inspect(projectRoot(id), input))
+  ipcMain.handle(GIT_IPC.CONFLICT, (_event, id: string, path: string) =>
+    tools.conflict(projectRoot(id), assertText(path, '路径')))
+  ipcMain.handle(GIT_IPC.SUGGEST_MERGE, async (_event, id: string, path: string, revision: string) => {
+    const conflict = await tools.conflict(projectRoot(id), assertText(path, '路径'))
+    if (conflict.revision !== revision) throw new Error('冲突已变化，请重新打开文件')
+    return messages.suggestMerge(conflict, prefs.get())
+  })
+  ipcMain.handle(GIT_IPC.ACTION, async (_event, id: string, input: GitAction, head: string, branch: string) => {
+    const root = projectRoot(id)
+    if (!input || typeof input !== 'object') throw new Error('参数错误')
+    if (store.listSessions(id).some((s) => sessionRunning(s.id))) throw new Error('项目有运行中的会话，请等待任务结束')
+    const result = await tools.action(root, input, head, branch, projects)
+    if (input.kind === 'cleanup') {
+      store.setProjectArchived(input.id, true)
+      onProjectsChanged()
+    }
+    return result
+  })
+
   ipcMain.handle(GIT_IPC.STATUS, (_event, projectId: unknown) => git.status(projectRoot(projectId)))
 
   ipcMain.handle(GIT_IPC.DIFF, (_event, projectId: unknown, path: unknown, staged: unknown) =>
     git.diff(projectRoot(projectId), assertText(path, '路径'), staged === true),
+  )
+
+  ipcMain.handle(GIT_IPC.APPLY_HUNK, (_event, projectId: unknown, input: GitHunkInput) => {
+    if (!input || !['stage', 'unstage', 'discard'].includes(input.action) ||
+        !Number.isSafeInteger(input.index) || input.index < 0) throw new Error('参数错误')
+    assertText(input.path, '路径')
+    assertText(input.revision, '补丁版本')
+    return git.applyHunk(projectRoot(projectId), input)
+  })
+
+  ipcMain.handle(GIT_IPC.REVIEW_STAGED, (_event, projectId: unknown) =>
+    messages.reviewStaged(projectRoot(projectId), prefs.get()),
   )
 
   ipcMain.handle(GIT_IPC.STAGE, (_event, projectId: unknown, paths: unknown) =>
@@ -75,8 +124,32 @@ export function registerGitIpc(
     return git.commit(projectRoot(projectId), value, prefs.get())
   })
 
-  ipcMain.handle(GIT_IPC.LOG, (_event, projectId: unknown, limit: unknown) =>
-    git.log(projectRoot(projectId), typeof limit === 'number' ? limit : undefined),
+  ipcMain.handle(GIT_IPC.PLAN_SPLIT, (_event, projectId: unknown, useModel: unknown) =>
+    messages.planSplit(projectRoot(projectId), useModel === true, prefs.get()),
+  )
+
+  ipcMain.handle(GIT_IPC.COMMIT_SPLIT, (_event, projectId: unknown, plan: GitSplitPlan) =>
+    git.commitSplit(projectRoot(projectId), plan, prefs.get()),
+  )
+
+  ipcMain.handle(GIT_IPC.WORKTREE, async (_event, projectId: unknown, value: unknown) => {
+    const branch = assertText(value, '分支名')
+    const source = projectRoot(projectId)
+    const pick = await dialog.showOpenDialog({
+      title: '选择独立工作区的存放位置',
+      buttonLabel: '在这里新建工作区',
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    if (pick.canceled || !pick.filePaths[0]) return null
+    if (projectRoot(projectId) !== source) throw new Error('项目已变化')
+    const root = await git.createWorktree(source, branch, pick.filePaths[0])
+    const project = store.createProject({ name: branch + ' · Worktree', root })
+    onProjectsChanged()
+    return project
+  })
+
+  ipcMain.handle(GIT_IPC.LOG, (_event, projectId: unknown, limit: unknown, allBranches: unknown) =>
+    git.log(projectRoot(projectId), typeof limit === 'number' ? limit : undefined, allBranches === true),
   )
 
   ipcMain.handle(GIT_IPC.COMMIT_DETAIL, (_event, projectId: unknown, hash: unknown) =>

@@ -29,7 +29,8 @@
     "e2e": "bun run scripts/e2e.ts",
     "cold-start": "bun run scripts/cold-start.ts",
     "patch-dev-identity": "bun run scripts/patch-dev-electron-identity.ts",
-    "postinstall": "bun run scripts/ensure-electron.ts && bun run scripts/patch-dev-electron-identity.ts",
+    "fix-node-pty-mode": "bun run scripts/fix-node-pty-mode.ts",
+    "postinstall": "bun run scripts/ensure-electron.ts && bun run scripts/patch-dev-electron-identity.ts && bun run scripts/fix-node-pty-mode.ts",
     "e2e:tasks": "bun run scripts/task-progress-e2e.ts",
     "export:worker-skill": "bun run scripts/export-worker-skill.ts"
   },

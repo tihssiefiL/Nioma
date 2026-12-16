@@ -15,6 +15,7 @@ export default defineConfig({
         input: {
           index: resolve('src/main/index.ts'),
           'agent-runtime': resolve('src/runtime/agent.ts'),
+          'terminal-runtime': resolve('src/runtime/terminal.ts'),
         },
       },
     },

@@ -341,6 +341,58 @@ describe('GitMessageService', () => {
     log: async () => [] as GitLogEntry[],
   } as unknown as GitService
 
+  it('excludes unrelated files and uses the index state for the staged template', async () => {
+    const mixed = { ...file('src/new.ts', 'added'), state: 'modified' as const, unstaged: true, worktree: 'M' }
+    const service = new GitMessageService({
+      ...git,
+      status: async () => statusOf([mixed, file('other.md')]),
+    } as unknown as GitService, { list: () => [], getTarget: () => null })
+    const result = await service.suggest('/repo', 'staged', DEFAULT_GIT_PREFERENCES)
+    expect(result.message).toContain('src/new.ts')
+    expect(result.message).toContain('feat')
+    expect(result.message).not.toContain('other.md')
+  })
+
+  it('reviews only staged content, reports truncation and rejects stale responses', async () => {
+    const channels: MessageChannelSource = {
+      list: () => [channel({})],
+      getTarget: () => ({ provider: 'openai', baseUrl: 'https://example.com', apiKey: null, models: ['gpt-5'] }),
+    }
+    const combinedPatch = vi.fn(async () => ({ patch: 'selected', truncated: true }))
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body)).messages[1].content).toBe('selected')
+      return new Response(JSON.stringify({ choices: [{ message: { content: '建议补充测试' } }] }))
+    })
+    const service = new GitMessageService({ combinedPatch } as unknown as GitService, channels, fetchImpl as unknown as typeof fetch)
+    expect(await service.reviewStaged('/repo', DEFAULT_GIT_PREFERENCES))
+      .toMatchObject({ text: '建议补充测试', truncated: true })
+    expect(combinedPatch).toHaveBeenCalledWith('/repo', true)
+    combinedPatch.mockResolvedValueOnce({ patch: 'selected', truncated: false })
+      .mockResolvedValueOnce({ patch: 'changed', truncated: false })
+    await expect(service.reviewStaged('/repo', DEFAULT_GIT_PREFERENCES)).rejects.toThrow('GIT_STALE_DIFF')
+  })
+
+  it('only accepts complete merge suggestions and does not write any files', async () => {
+    const channels: MessageChannelSource = {
+      list: () => [channel({})],
+      getTarget: () => ({ provider: 'openai', baseUrl: 'https://example.com', apiKey: null, models: ['gpt-5'] }),
+    }
+    let content = JSON.stringify(['combined\n'])
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content } }] })))
+    const service = new GitMessageService(git, channels, fetchImpl as unknown as typeof fetch)
+    const conflict = { path: 'a.txt', base: 'base', ours: 'a', theirs: 'b', working: 'conflict', revision: '1' }
+    const suggestion = await service.suggestMerge(conflict, DEFAULT_GIT_PREFERENCES)
+    expect(JSON.parse(suggestion.text)).toEqual(['combined\n'])
+    content = '["truncated'
+    await expect(service.suggestMerge(conflict, DEFAULT_GIT_PREFERENCES)).rejects.toThrow('未返回完整')
+    expect(conflict.working).toBe('conflict')
+  })
+
+  it('never fabricates a review without a model', async () => {
+    const service = new GitMessageService(git, { list: () => [], getTarget: () => null })
+    await expect(service.reviewStaged('/repo', DEFAULT_GIT_PREFERENCES)).rejects.toThrow('GIT_REVIEW_FAILED')
+  })
+
   it('falls back to the template when no channel is usable', async () => {
     const channels: MessageChannelSource = {
       list: () => [],

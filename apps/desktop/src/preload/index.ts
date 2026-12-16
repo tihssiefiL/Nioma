@@ -31,6 +31,7 @@ import {
   PAGE_PICK_IPC,
   SHELL_IPC,
   SHELL_PUSH,
+  TERMINAL_IPC,
   EXPERT_IPC,
   SKILL_IPC,
   UI_IPC,
@@ -66,8 +67,15 @@ import type {
   GitCommitDetail,
   GitCommitInput,
   GitFileDiff,
+  GitHunkInput,
+  GitReviewResult,
   GitGenerateMessageInput,
   GitLogEntry,
+  GitSplitPlan,
+  GitAction,
+  GitOverview,
+  GitConflict,
+  GitInspection,
   GitMessageSuggestion,
   GitPreferences,
   GitPullInput,
@@ -112,6 +120,16 @@ import type {
   PageViewState,
   ShellCommandPush,
   ShellHistory,
+  TerminalAckInput,
+  TerminalCloseResult,
+  TerminalCreate,
+  TerminalEvent,
+  TerminalInfo,
+  TerminalProfilesResult,
+  TerminalResizeInput,
+  TerminalStartInput,
+  TerminalStartResult,
+  TerminalWriteResult,
   RuntimeEvent,
   SessionCreateInput,
   SessionExportResult,
@@ -336,11 +354,22 @@ const api = {
     getPathForFile: (file: File): string => webUtils.getPathForFile(file),
   },
   git: {
+    overview: (id: string): Promise<GitOverview> => ipcRenderer.invoke(GIT_IPC.OVERVIEW, id),
+    action: (id: string, input: GitAction, expectedHead: string, branch: string): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.ACTION, id, input, expectedHead, branch),
+    inspect: (id: string, input: GitInspection): Promise<string> => ipcRenderer.invoke(GIT_IPC.INSPECT, id, input),
+    conflict: (id: string, path: string): Promise<GitConflict> => ipcRenderer.invoke(GIT_IPC.CONFLICT, id, path),
+    suggestMerge: (id: string, path: string, revision: string): Promise<GitReviewResult> =>
+      ipcRenderer.invoke(GIT_IPC.SUGGEST_MERGE, id, path, revision),
     /** 仓库状态 + 改动列表。 */
     status: (projectId: string): Promise<GitStatus> => ipcRenderer.invoke(GIT_IPC.STATUS, projectId),
     /** 单个文件的 diff：staged=true 看暂存区，否则看工作区。 */
     diff: (projectId: string, path: string, staged: boolean): Promise<GitFileDiff> =>
       ipcRenderer.invoke(GIT_IPC.DIFF, projectId, path, staged),
+    applyHunk: (projectId: string, input: GitHunkInput): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.APPLY_HUNK, projectId, input),
+    reviewStaged: (projectId: string): Promise<GitReviewResult> =>
+      ipcRenderer.invoke(GIT_IPC.REVIEW_STAGED, projectId),
     stage: (projectId: string, paths: string[]): Promise<GitCommandResult> =>
       ipcRenderer.invoke(GIT_IPC.STAGE, projectId, paths),
     unstage: (projectId: string, paths: string[]): Promise<GitCommandResult> =>
@@ -354,8 +383,14 @@ const api = {
       ipcRenderer.invoke(GIT_IPC.DISCARD, projectId, path),
     commit: (projectId: string, input: GitCommitInput): Promise<GitCommandResult> =>
       ipcRenderer.invoke(GIT_IPC.COMMIT, projectId, input),
-    log: (projectId: string, limit?: number): Promise<GitLogEntry[]> =>
-      ipcRenderer.invoke(GIT_IPC.LOG, projectId, limit),
+    log: (projectId: string, limit?: number, allBranches?: boolean): Promise<GitLogEntry[]> =>
+      ipcRenderer.invoke(GIT_IPC.LOG, projectId, limit, allBranches),
+    planSplit: (projectId: string, useModel: boolean): Promise<GitSplitPlan> =>
+      ipcRenderer.invoke(GIT_IPC.PLAN_SPLIT, projectId, useModel),
+    commitSplit: (projectId: string, plan: GitSplitPlan): Promise<GitCommandResult> =>
+      ipcRenderer.invoke(GIT_IPC.COMMIT_SPLIT, projectId, plan),
+    worktree: (projectId: string, branch: string): Promise<ProjectInfo | null> =>
+      ipcRenderer.invoke(GIT_IPC.WORKTREE, projectId, branch),
     commitDetail: (projectId: string, hash: string): Promise<GitCommitDetail> =>
       ipcRenderer.invoke(GIT_IPC.COMMIT_DETAIL, projectId, hash),
     branches: (projectId: string): Promise<GitBranches> =>
@@ -842,6 +877,35 @@ const api = {
       ipcRenderer.on(PAGE_IPC.STATE, handler)
       return () => {
         ipcRenderer.off(PAGE_IPC.STATE, handler)
+      }
+    },
+  },
+  terminal: {
+    profiles: (): Promise<TerminalProfilesResult> => ipcRenderer.invoke(TERMINAL_IPC.PROFILES),
+    list: (projectId: string): Promise<TerminalInfo[]> =>
+      ipcRenderer.invoke(TERMINAL_IPC.LIST, projectId),
+    create: (input: TerminalCreate): Promise<TerminalInfo> =>
+      ipcRenderer.invoke(TERMINAL_IPC.CREATE, input),
+    start: (input: TerminalStartInput): Promise<TerminalStartResult> =>
+      ipcRenderer.invoke(TERMINAL_IPC.START, input),
+    write: (id: string, data: string): Promise<TerminalWriteResult> =>
+      ipcRenderer.invoke(TERMINAL_IPC.WRITE, id, data),
+    /** 单向、合并：主进程忽略隐藏导致的零尺寸与非法值。 */
+    resize: (input: TerminalResizeInput): void => {
+      ipcRenderer.send(TERMINAL_IPC.RESIZE, input.id, input.cols, input.rows)
+    },
+    /** 单向、累计确认：只确认已经收到的序号。 */
+    ack: (input: TerminalAckInput): void => {
+      ipcRenderer.send(TERMINAL_IPC.ACK, input.id, input.seq)
+    },
+    close: (id: string): Promise<TerminalCloseResult> =>
+      ipcRenderer.invoke(TERMINAL_IPC.CLOSE, id),
+    /** main → renderer：终端事件（已按标签保序投递）；返回取消订阅。 */
+    onEvent: (listener: (event: TerminalEvent) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, event: TerminalEvent): void => listener(event)
+      ipcRenderer.on(TERMINAL_IPC.EVENT, handler)
+      return () => {
+        ipcRenderer.off(TERMINAL_IPC.EVENT, handler)
       }
     },
   },

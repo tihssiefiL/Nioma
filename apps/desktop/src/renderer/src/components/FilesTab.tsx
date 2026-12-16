@@ -33,6 +33,7 @@ import { subscribeAgentEvents } from '../lib/agent-events'
 import { planDrop, type DropCandidate } from '../lib/reference-drop'
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
+import { repoStatusAtom } from './GitStatusBar'
 import { FileIcon } from './FileIcon'
 import { FolderIcon } from '../ui/icons'
 import { Checkbox, Input, Menu, Modal, Select, Textarea, Tooltip, confirm, notify } from '../ui'
@@ -64,6 +65,10 @@ export function FilesTab(): React.JSX.Element {
   const project = projects.find((item) => item.id === activeId) ?? null
   const projectId = project?.id ?? null
 
+  const git = useAtomValue(repoStatusAtom)
+  const [blame, setBlame] = useState<{ id: string; path: string; text: string } | null>(null)
+  const changes = useMemo(() => new Map(git && git.project === projectId
+    ? git.status.files.map((file) => [file.path, file] as const) : []), [git, projectId])
   const [tree, setTree] = useState<FileNode[]>([])
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [reveal, setReveal] = useAtom(fileRevealAtom)
@@ -518,7 +523,7 @@ export function FilesTab(): React.JSX.Element {
             onClick={() => openFile(node.path)}
           >
             <FileIcon name={node.name} isDir={false} />
-            <span className="tree-name">{node.name}</span>
+            <span className="tree-name" data-git={changes.get(node.path)?.state}>{node.name}</span>
           </button>
           <span
             role="button"
@@ -545,6 +550,17 @@ export function FilesTab(): React.JSX.Element {
             triggerTitle="更多操作：打开、添加到对话、引用、重命名或移动、删除"
             items={[
               { id: 'open', label: '用系统程序打开', onSelect: () => void openWithSystem(node.path) },
+              {
+                id: 'blame', label: '查看行历史（Blame）',
+                disabled: !projectId || !git?.status.repo.isRepo || changes.get(node.path)?.state === 'untracked',
+                onSelect: async () => {
+                  if (!projectId) return
+                  try {
+                    const text = await window.nioma.git.inspect(projectId, { kind: 'blame', path: node.path })
+                    setBlame({ id: projectId, path: node.path, text })
+                  } catch (cause) { notify.error({ title: '无法读取行历史', description: formatIpcError(cause) }) }
+                },
+              },
               {
                 id: 'reveal',
                 label: fileManagerLabel('file'),
@@ -689,6 +705,9 @@ export function FilesTab(): React.JSX.Element {
         </div>
       ) : null}
 
+      {blame && blame.id === projectId && <Modal open onClose={() => setBlame(null)} title={'行历史 · ' + blame.path} size="lg" footer={null}>
+        <pre className="git-inspection">{blame.text || '没有行历史'}</pre>
+      </Modal>}
       <Modal
         open={moveTarget !== null}
         onClose={() => {

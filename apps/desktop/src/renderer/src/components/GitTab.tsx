@@ -1,19 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useAtom, useAtomValue } from 'jotai'
+import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type {
   GitBranches,
   GitCommitDetail,
   GitFileChange,
   GitFileDiff,
+  GitHunkInput,
+  GitReviewResult,
   GitFileState,
   GitLogEntry,
+  GitSplitPlan,
   GitPreferences,
   GitStatus,
 } from '@nioma/protocol'
 import { DEFAULT_GIT_PREFERENCES } from '@nioma/protocol'
 import { buildChangeTree, type ChangeTreeNode } from '../lib/change-tree'
-import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
-import { gitChangeViewAtom } from '../atoms/ui-atoms'
+import { activeProjectIdAtom, projectsAtom, refreshProjectsAtom } from '../atoms/project-atoms'
+import { activeSessionIdAtom, createSessionAtom, modeAtom } from '../atoms/session-atoms'
+import { gitChangeViewAtom, gitReviewFilterAtom } from '../atoms/ui-atoms'
 import {
   clearGitCommitDraft,
   flushGitCommitDrafts,
@@ -25,7 +29,12 @@ import { splitPatchByFile } from '../lib/git-patch'
 import { formatIpcError } from '../lib/ipc-error'
 import { formatRelativeTime } from '../lib/relative-time'
 import { usePrefsSync } from '../lib/use-prefs-sync'
-import { Checkbox, Input, Menu, Modal, Textarea, confirm, notify } from '../ui'
+import { GitManager, type ManagerTarget } from './GitManager'
+import { repoStatusAtom } from './GitStatusBar'
+import { GitHistory } from './GitHistory'
+import { GitSplitDialog } from './GitSplitDialog'
+import { GitReview } from './GitReview'
+import { Button, Checkbox, Input, Menu, Modal, Textarea, confirm, notify } from '../ui'
 import type { MenuItem } from '../ui'
 
 const STATE_LETTER: Record<GitFileState, string> = {
@@ -160,16 +169,33 @@ export function groupChanges(files: GitFileChange[]): ChangeGroup[] {
  */
 export function GitTab(): React.JSX.Element {
   const projects = useAtomValue(projectsAtom)
-  const activeProjectId = useAtomValue(activeProjectIdAtom)
+  const [activeProjectId, setActiveProject] = useAtom(activeProjectIdAtom)
+  const setMode = useSetAtom(modeAtom)
+  const refreshProjects = useSetAtom(refreshProjectsAtom)
+  const createSession = useSetAtom(createSessionAtom)
+  const [worktreeOpen, setWorktreeOpen] = useState(false)
+  const [worktreeError, setWorktreeError] = useState('')
+  const [splitPlan, setSplitPlan] = useState<GitSplitPlan | null>(null)
+  const [allBranches, setAllBranches] = useState(true)
   const project = projects.find((item) => item.id === activeProjectId) ?? null
   const projectId = project?.id ?? null
 
+  const [manager, setManager] = useState<ManagerTarget | null>(null)
+  const publishStatus = useSetAtom(repoStatusAtom)
   const [status, setStatus] = useState<GitStatus | null>(null)
   const [log, setLog] = useState<GitLogEntry[]>([])
   const [branches, setBranches] = useState<GitBranches | null>(null)
   const [prefs, setPrefs] = useState<GitPreferences>(DEFAULT_GIT_PREFERENCES)
   const [message, setMessage] = useState('')
-  const [stageAll, setStageAll] = useState(false)
+  const [allOption, setStageAll] = useState(false)
+  // 只消费一次跨 Tab 跳转。筛选保存在本次挂载，重新打开 Git 时回到全仓库。
+  const [incoming, consume] = useAtom(gitReviewFilterAtom)
+  const [filter, setFilter] = useState(incoming)
+  useEffect(() => { consume(null) }, [consume])
+  const sessionId = useAtomValue(activeSessionIdAtom)
+  const scope = filter && filter.projectId === projectId && filter.sessionId === sessionId ? filter : null
+  const stageAll = !scope && allOption
+  const [report, setReport] = useState<GitReviewResult | null>(null)
   const [amend, setAmend] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
@@ -177,6 +203,12 @@ export function GitTab(): React.JSX.Element {
   const [hint, setHint] = useState('')
   /** 提示是否是「模型失败、已回落模板」这类需要留意的信息。 */
   const [hintWarn, setHintWarn] = useState(false)
+  const [page, setPage] = useState<'工作区' | '历史' | '分支'>('工作区')
+  const [selection, setSelection] = useState<{ path: string; staged: boolean } | null>(null)
+  useEffect(() => {
+    if (filter && !scope) setFilter(null)
+    setSelection(null)
+  }, [filter, scope])
   const [diff, setDiff] = useState<GitFileDiff | null>(null)
   const [detail, setDetail] = useState<GitCommitDetail | null>(null)
   /** 提交详情里当前聚焦的文件；null 表示显示整次提交。 */
@@ -218,11 +250,16 @@ export function GitTab(): React.JSX.Element {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const historyRef = useRef<HTMLElement | null>(null)
 
+  const historyScope = useRef(allBranches)
+  historyScope.current = allBranches
+  const requestId = useRef(0)
   const load = useCallback(async (): Promise<void> => {
     if (!projectId) return
+    const request = ++requestId.current
     const next = await window.nioma.git.status(projectId)
     // 切换到别的项目后，旧请求返回的内容不能再写回界面。
-    if (projectIdRef.current !== projectId) return
+    if (projectIdRef.current !== projectId || request !== requestId.current) return
+    publishStatus({ project: projectId, status: next })
     setStatus(next)
     if (!next.repo.isRepo) {
       setLog([])
@@ -230,19 +267,25 @@ export function GitTab(): React.JSX.Element {
       return
     }
     const [entries, refs] = await Promise.all([
-      window.nioma.git.log(projectId, 30).catch(() => [] as GitLogEntry[]),
+      window.nioma.git.log(projectId, 100, historyScope.current).catch(() => [] as GitLogEntry[]),
       window.nioma.git.branches(projectId).catch(() => null),
     ])
-    if (projectIdRef.current !== projectId) return
+    if (projectIdRef.current !== projectId || request !== requestId.current) return
     setLog(entries)
     setBranches(refs)
-  }, [projectId])
+  }, [projectId, publishStatus])
 
   useEffect(() => {
+    setManager(null)
+    setReport(null)
+    setSplitPlan(null)
+    setWorktreeOpen(false)
+    setBranchOpen(false)
+    setPage('工作区')
     setStatus(null)
     setLog([])
     setBranches(null)
-    setDiff(null)
+    setSelection(null)
     setDetail(null)
     setDetailFile(null)
     setError('')
@@ -309,11 +352,17 @@ export function GitTab(): React.JSX.Element {
 
   function updateMessage(next: string): void {
     setMessage(next)
+    setHint('')
+    setHintWarn(false)
     persistDraft({ message: next })
   }
 
   function updateStageAll(next: boolean): void {
     setStageAll(next)
+    if (message) {
+      setHint('提交范围已变更，请核对提交信息')
+      setHintWarn(true)
+    }
     persistDraft({ stageAll: next })
   }
 
@@ -346,49 +395,105 @@ export function GitTab(): React.JSX.Element {
     setHint('')
     try {
       const result = await action()
+      if (projectIdRef.current !== projectId) return
       if (result) {
+        if (['stage', 'unstage', 'stage-all', 'unstage-all', 'hunk'].includes(label) && message) {
+          setHint('暂存区已变更，请核对提交信息')
+          setHintWarn(true)
+        }
         setOutput(result.output)
         if (result.ok) notify.success({ title: result.message })
       }
       await load()
-      if (result?.ok && INVALIDATES_DIFF.has(label)) {
-        setDiff(null)
+      if (projectIdRef.current === projectId && result?.ok && INVALIDATES_DIFF.has(label)) {
+        setSelection(null)
         setDetail(null)
       }
     } catch (cause) {
-      setError(formatIpcError(cause))
+      if (projectIdRef.current === projectId) setError(formatIpcError(cause))
     } finally {
-      setBusy(null)
+      if (projectIdRef.current === projectId) setBusy(null)
     }
   }
 
-  async function openDiff(file: GitFileChange, staged: boolean): Promise<void> {
-    if (!projectId) return
-    setDetail(null)
-    setBusy(`diff:${file.path}`)
-    setError('')
-    try {
-      setDiff(await window.nioma.git.diff(projectId, file.path, staged))
-    } catch (cause) {
-      setError(formatIpcError(cause))
-    } finally {
-      setBusy(null)
+  function openDiff(file: GitFileChange, staged: boolean): void {
+    if (file.state === 'conflicted') {
+      setManager({ page: '解决冲突', path: file.path })
+      return
     }
+    setDetail(null)
+    setError('')
+    setSelection({ path: file.path, staged })
   }
+
+  // 文件监听、刷新与快速切换都会重新取补丁，丢弃上一份请求的迟到结果。
+  useEffect(() => {
+    if (!projectId || !selection || !status?.files.some((file) =>
+      file.path === selection.path && (selection.staged ? file.staged : file.unstaged))) {
+      setDiff(null)
+      if (selection) setSelection(null)
+      return
+    }
+    let cancelled = false
+    void window.nioma.git.diff(projectId, selection.path, selection.staged)
+      .then((value) => { if (!cancelled) setDiff(value) })
+      .catch((cause: unknown) => {
+        if (!cancelled) {
+          setSelection(null)
+          setError(formatIpcError(cause))
+        }
+      })
+    return () => { cancelled = true }
+  }, [projectId, selection, status])
 
   async function openCommit(hash: string): Promise<void> {
     if (!projectId) return
-    setDiff(null)
+    setSelection(null)
     setDetailFile(null)
     setBusy(`detail:${hash}`)
     setError('')
     try {
-      setDetail(await window.nioma.git.commitDetail(projectId, hash))
+      const value = await window.nioma.git.commitDetail(projectId, hash)
+      if (projectIdRef.current === projectId) setDetail(value)
     } catch (cause) {
-      setError(formatIpcError(cause))
+      if (projectIdRef.current === projectId) setError(formatIpcError(cause))
     } finally {
-      setBusy(null)
+      if (projectIdRef.current === projectId) setBusy(null)
     }
+  }
+
+  async function applyHunk(action: GitHunkInput['action'], index: number): Promise<void> {
+    if (!diff?.revision || busy || !projectId) return
+    const input = { action, index, path: diff.path, revision: diff.revision }
+    if (action === 'discard' && !(await confirm({
+      title: '丢弃这一段改动？',
+      content: `${diff.path} 的第 ${index + 1} 段将从工作区还原，其他段与暂存区保持不变。此操作无法撤销。`,
+      okText: '丢弃此段',
+      tone: 'danger',
+    }))) return
+    if (projectIdRef.current !== projectId) return
+    await run('hunk', async () => {
+      try {
+        return await window.nioma.git.applyHunk(projectId, input)
+      } catch (cause) {
+        if (projectIdRef.current === projectId) await load()
+        throw cause
+      }
+    })
+  }
+
+  async function reviewStaged(): Promise<void> {
+    if (!projectId || busy || stageAll || scope) return
+    const ok = await confirm({
+      title: '审查已暂存的改动？',
+      content: '将当前项目的暂存区补丁发送给 Git 提交信息生成所用的模型渠道。请先确认不含敏感内容。审查不会修改文件或提交。',
+      okText: '开始审查',
+    })
+    if (!ok || projectIdRef.current !== projectId) return
+    await run('review', async () => {
+      const value = await window.nioma.git.reviewStaged(projectId)
+      if (projectIdRef.current === projectId) setReport(value)
+    })
   }
 
   async function generate(): Promise<void> {
@@ -399,7 +504,7 @@ export function GitTab(): React.JSX.Element {
     setHint('')
     setHintWarn(false)
     try {
-      const suggestion = await window.nioma.git.generateMessage(target, { scope: 'auto' })
+      const suggestion = await window.nioma.git.generateMessage(target, { scope: stageAll ? 'all' : 'staged' })
       if (projectIdRef.current !== target) return
       setMessage(suggestion.message)
       // 生成结果也写进草稿，切走再回来不会只剩空输入框。
@@ -411,13 +516,13 @@ export function GitTab(): React.JSX.Element {
           : suggestion.note ?? '已用本地模板生成',
       )
     } catch (cause) {
-      setError(formatIpcError(cause))
+      if (projectIdRef.current === projectId) setError(formatIpcError(cause))
     } finally {
-      setBusy(null)
+      if (projectIdRef.current === projectId) setBusy(null)
     }
   }
 
-  async function commit(): Promise<void> {
+  async function commit(push = false): Promise<void> {
     if (!projectId || !message.trim() || busy) return
     await run('commit', async () => {
       const result = await window.nioma.git.commit(projectId, {
@@ -426,10 +531,22 @@ export function GitTab(): React.JSX.Element {
         amend,
         signOff: prefs.signOff,
       })
-      setMessage('')
-      setAmend(false)
-      draftRef.current = { message: '', stageAll: draftRef.current.stageAll, amend: false }
-      if (projectId) writeGitCommitDraft(projectId, draftRef.current)
+      if (!result.ok) return result
+      clearGitCommitDraft(projectId)
+      if (projectIdRef.current === projectId) {
+        setMessage('')
+        setStageAll(false)
+        setAmend(false)
+        draftRef.current = { message: '', stageAll: false, amend: false }
+      }
+      if (push) {
+        try {
+          const pushed = await window.nioma.git.push(projectId)
+          return { ...pushed, output: [result.output, pushed.output].join('\n'), message: result.message + '，' + pushed.message }
+        } catch (cause) {
+          if (projectIdRef.current === projectId) setError('本地提交已完成，推送失败，可单独重试推送。' + formatIpcError(cause))
+        }
+      }
       return result
     })
   }
@@ -447,7 +564,7 @@ export function GitTab(): React.JSX.Element {
     })
     if (!ok) return
     await run('discard', () => window.nioma.git.discard(projectId, file.path))
-    setDiff(null)
+    setSelection(null)
   }
 
   async function forcePush(): Promise<void> {
@@ -460,6 +577,67 @@ export function GitTab(): React.JSX.Element {
     })
     if (!ok) return
     await run('force-push', () => window.nioma.git.push(projectId, { force: true }))
+  }
+
+  async function planSplit(useModel: boolean): Promise<void> {
+    if (!projectId || busy || scope || stageAll || amend) return
+    if (useModel && !(await confirm({
+      title: '让 AI 建议拆分方案？',
+      content: '会向 Git 提交信息所用的模型渠道发送已暂存文件名和最多 6 万字符的补丁。请先确认不含敏感内容。生成后可编辑，确认前不会提交。',
+      okText: '生成分组',
+    }))) return
+    if (projectIdRef.current !== projectId) return
+    await run('plan-split', async () => {
+      const plan = await window.nioma.git.planSplit(projectId, useModel)
+      if (projectIdRef.current === projectId) setSplitPlan(plan)
+    })
+  }
+
+  async function commitSplit(plan: GitSplitPlan): Promise<void> {
+    if (!projectId || busy) return
+    await run('commit', async () => {
+      try {
+        const result = await window.nioma.git.commitSplit(projectId, plan)
+        if (projectIdRef.current === projectId && message) {
+          setHint('已拆分提交，原草稿已保留')
+          setHintWarn(true)
+        }
+        return result
+      } catch (cause) {
+        if (projectIdRef.current === projectId) {
+          setSelection(null)
+          await load().catch(() => {})
+        }
+        throw cause
+      } finally {
+        if (projectIdRef.current === projectId) setSplitPlan(null)
+      }
+    })
+  }
+
+  async function createWorktree(): Promise<void> {
+    if (!projectId || busy || !newBranch.trim()) return
+    setBusy('worktree')
+    setWorktreeError('')
+    try {
+      const created = await window.nioma.git.worktree(projectId, newBranch.trim())
+      if (!created) return
+      await refreshProjects()
+      if (projectIdRef.current !== projectId) {
+        notify.success({ title: '独立工作区已创建', description: created.root })
+        return
+      }
+      setWorktreeOpen(false)
+      setMode('agent')
+      setActiveProject(created.id)
+      const session = await createSession()
+      if (session) notify.success({ title: '已打开独立工作区', description: created.root })
+      else notify.error({ title: '工作区已创建，但新建会话失败', description: created.root })
+    } catch (cause) {
+      setWorktreeError(formatIpcError(cause))
+    } finally {
+      if (projectIdRef.current === projectId) setBusy(null)
+    }
   }
 
   async function createBranch(): Promise<void> {
@@ -506,10 +684,31 @@ export function GitTab(): React.JSX.Element {
   }
 
   const repo = status.repo
-  const groups = groupChanges(status.files)
-  const totalChanges = status.files.length
+  const visible = scope ? status.files.filter((file) => scope.paths.has(file.path)) : status.files
+  const groups = groupChanges(visible)
+  const totalChanges = visible.length
 
+  const selectedCount = stageAll ? totalChanges : status.counts.staged
+  const blocked = busy !== null || status.counts.conflicted > 0
+  const cannotCommit = blocked || !message.trim() || (!selectedCount && !amend)
+  const targets = groups.flatMap((group) => group.files.map((file) => ({ path: file.path, staged: group.staged })))
+  const current = targets.findIndex((item) => item.path === selection?.path && item.staged === selection.staged)
+  const previous = targets[current - 1]
+  const next = targets[current + 1]
+
+  const splitDisabled = blocked || stageAll || amend || selectedCount < 2 || !!repo.operation
   const branchItems: MenuItem[] = [
+    {
+      id: 'worktree',
+      label: '新建独立工作区…',
+      hint: '从当前提交创建分支和 Agent 会话',
+      disabled: busy !== null || !log.length,
+      onSelect: () => {
+        setNewBranch('')
+        setWorktreeError('')
+        setWorktreeOpen(true)
+      },
+    },
     ...(branches?.local ?? []).map((item) => ({
       id: `checkout:${item.name}`,
       label: `${item.current ? '✓ ' : ''}${item.name}`,
@@ -548,11 +747,16 @@ export function GitTab(): React.JSX.Element {
     return (
       <div
         key={`${staged ? 's' : 'w'}:${file.path}`}
-        className={`git-file${diff?.path === file.path && diff.staged === staged ? ' active' : ''}`}
+        className={`git-file${selection?.path === file.path && selection.staged === staged ? ' active' : ''}`}
         style={depth > 0 ? { paddingLeft: depth * 12 } : undefined}
       >
-        <button
-          type="button"
+        <Checkbox
+          checked={staged || (stageAll && file.state !== 'conflicted')}
+          disabled={busy !== null || file.state === 'conflicted' || stageAll}
+          aria-label={`${staged ? '取消暂存' : '暂存'} ${file.path}`}
+          onChange={() => toggleStage(file, staged)}
+        />
+        <Button
           className="git-file-main"
           title={`${STATE_LABEL[file.state]}${file.origPath ? `（原 ${file.origPath}）` : ''} · ${file.path}`}
           onClick={() => void openDiff(file, staged)}
@@ -562,7 +766,7 @@ export function GitTab(): React.JSX.Element {
           </span>
           <span className="git-file-path">{label}</span>
           {file.origPath ? <span className="git-file-orig">← {file.origPath}</span> : null}
-        </button>
+        </Button>
         <Menu
           items={fileMenu(file, staged)}
           label={`${file.path} 的操作`}
@@ -614,6 +818,13 @@ export function GitTab(): React.JSX.Element {
     return walk(tree, 0)
   }
 
+  function toggleStage(file: GitFileChange, staged: boolean): void {
+    if (!projectId) return
+    const paths = staged && file.index === 'R' && file.origPath ? [file.origPath, file.path] : [file.path]
+    void run(staged ? 'unstage' : 'stage', () =>
+      staged ? window.nioma.git.unstage(projectId, paths) : window.nioma.git.stage(projectId, paths))
+  }
+
   function fileMenu(file: GitFileChange, staged: boolean): MenuItem[] {
     return [
       {
@@ -623,20 +834,26 @@ export function GitTab(): React.JSX.Element {
       },
       {
         id: staged ? 'unstage' : 'stage',
-        label: staged ? '取消暂存' : '暂存',
-        disabled: file.state === 'conflicted',
-        onSelect: () =>
-          void run(staged ? 'unstage' : 'stage', () =>
-            staged
-              ? window.nioma.git.unstage(project!.id, [file.path])
-              : window.nioma.git.stage(project!.id, [file.path]),
-          ),
+        label: file.state === 'conflicted' ? '已在外部解决，暂存文件' : staged ? '取消暂存' : '暂存',
+        disabled: stageAll && file.state !== 'conflicted',
+        onSelect: async () => {
+          if (file.state === 'conflicted' && !await confirm({
+            title: '确认在外部解决了冲突？', content: '将按当前磁盘内容暂存 ' + file.path + '，请先核对并移除所有冲突标记。',
+          })) return
+          toggleStage(file, staged)
+        },
+      },
+      {
+        id: 'blame',
+        label: '查看行历史（Blame）',
+        disabled: file.state === 'untracked' || file.state === 'added',
+        onSelect: () => setManager({ page: '行历史', path: file.path }),
       },
       {
         id: 'discard',
         label: file.state === 'untracked' ? '删除文件' : '丢弃改动',
         danger: true,
-        disabled: staged,
+        disabled: staged || file.state === 'conflicted',
         onSelect: () => void discard(file),
       },
     ]
@@ -651,6 +868,7 @@ export function GitTab(): React.JSX.Element {
           </span>
           {repo.ahead > 0 ? <span className="git-ahead" title="领先上游的提交">↑{repo.ahead}</span> : null}
           {repo.behind > 0 ? <span className="git-behind" title="落后上游的提交">↓{repo.behind}</span> : null}
+          <Button variant="ghost" className="git-manage" disabled={!!busy} onClick={() => setManager({ page: '验收' })}>Git 管理</Button>
           <Menu
             items={branchItems}
             label="切换或新建分支"
@@ -689,6 +907,9 @@ export function GitTab(): React.JSX.Element {
           <Menu
             items={[
               {
+                id: 'remotes', label: '管理远端', onSelect: () => setManager({ page: '远端' }),
+              },
+              {
                 id: 'force-push',
                 label: '强制推送（--force-with-lease）',
                 disabled: !prefs.allowForcePush || busy !== null,
@@ -704,42 +925,256 @@ export function GitTab(): React.JSX.Element {
             type="button"
             className="ghost git-refresh"
             disabled={busy !== null}
-            onClick={() => void run('refresh', async () => { await load() })}
+            onClick={() => void run('refresh', async () => {})}
           >
             刷新
           </button>
         </div>
         {repo.operation ? (
           <div className="alert warn git-op-alert">
-            仓库正在进行 {repo.operation}，处理完再提交或切换分支。
+            正在进行 {repo.operation} · 点击冲突文件处理
+            <Button variant="ghost" onClick={() => setManager({ page: '提交操作' })}>继续或中止</Button>
           </div>
         ) : null}
       </header>
 
       {error ? <div className="alert error file-error">{error}</div> : null}
 
+      <nav className="git-pages" aria-label="Git 视图">
+        {(['工作区', '历史', '分支'] as const).map((name) => (
+          <Button key={name} variant="ghost" aria-pressed={page === name}
+            onClick={() => { setPage(name); setSelection(null); scrollRef.current?.scrollTo(0, 0) }}>
+            {name}{name === '工作区' ? ' ' + totalChanges : ''}
+          </Button>
+        ))}
+      </nav>
       <div className="git-scroll" ref={scrollRef}>
-        <section className="git-commit-box">
+        {page === '工作区' && (
+          <section className="git-section">
+            {scope && (
+              <div className="git-filter">
+                <strong>{scope.label} · {visible.length} / {scope.paths.size} 个文件有差异</strong>
+                <span>显示这些文件的当前 Git 差异，可能包含其他来源的修改。提交前请返回全部改动。</span>
+                <Button variant="ghost" onClick={() => { updateStageAll(false); setFilter(null) }}>查看全部改动 · {status.files.length}</Button>
+              </div>
+            )}
+            <header className="git-section-head">
+              <h3>改动</h3>
+              <Button variant="ghost" className="git-manage" disabled={!!busy} onClick={() => setManager({ page: '贮藏' })}>贮藏</Button>
+              {!scope && <span className="muted git-change-counts">
+                {status.counts.staged} 暂存 · {status.counts.unstaged} 更改 · {status.counts.untracked} 未跟踪
+              </span>}
+              <div className="git-section-actions">
+                <div className="git-view-toggle" role="group" aria-label="改动显示方式">
+                  <button
+                    type="button"
+                    aria-pressed={view === 'list'}
+                    title="平铺列表"
+                    onClick={() => setView('list')}
+                  >
+                    列表
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={view === 'tree'}
+                    title="按目录树显示"
+                    onClick={() => setView('tree')}
+                  >
+                    树
+                  </button>
+                </div>
+                {totalChanges > 0 && !stageAll && !scope ? (
+                  <>
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={blocked || status.counts.unstaged + status.counts.untracked === 0}
+                      onClick={() => void run('stage-all', () => window.nioma.git.stageAll(project.id))}
+                    >
+                      全部暂存
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={busy !== null || status.counts.staged === 0}
+                      onClick={() => void run('unstage-all', () => window.nioma.git.unstageAll(project.id))}
+                    >
+                      全部取消
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </header>
+
+            {totalChanges === 0 ? (
+              <p className="muted git-empty">{scope ? '这些文件当前没有 Git 差异。' : '工作区干净，没有待提交的改动。'}</p>
+            ) : (
+              groups
+                .filter((group) => group.files.length > 0)
+                .map((group) => (
+                  <div key={group.key} className="git-group">
+                    <div className={`git-group-head is-${group.key}`}>
+                      {group.title}
+                      <span className="muted">{group.files.length}</span>
+                    </div>
+                    {view === 'tree'
+                      ? renderTree(group.files, group.staged, group.key)
+                      : group.files.map((file) => fileRow(file, group.staged))}
+                  </div>
+                ))
+            )}
+
+            {diff && selection && diff.path === selection.path && diff.staged === selection.staged && (
+              <GitReview diff={diff} apply={applyHunk} disabled={blocked || stageAll} close={() => setSelection(null)}
+                previous={previous ? () => setSelection(previous) : undefined}
+                next={next ? () => setSelection(next) : undefined} />
+            )}
+          </section>
+        )}
+
+        {page === '分支' && (
+          <div className="git-log git-branches">
+            <Button variant="ghost" onClick={() => setManager({ page: '分支管理' })}>管理分支与合并</Button>
+            <Button variant="ghost" onClick={() => setManager({ page: '验收' })}>独立工作区验收</Button>
+            {branchItems.map((item) => (
+              <Button key={item.id} variant="ghost" className="git-log-entry"
+                disabled={busy !== null || item.disabled} onClick={item.onSelect}>
+                <span className="git-log-subject">{item.label}</span>
+                {item.hint && <span className="git-log-meta">{item.hint}</span>}
+              </Button>
+            ))}
+          </div>
+        )}
+        {page === '历史' && (
+          <section className="git-section" ref={historyRef}>
+            <header className="git-section-head">
+              <h3>{detail ? '提交详情' : '历史'}</h3>
+              <Button className="git-manage" variant="ghost" onClick={() => setManager({ page: '提交操作', hash: detail?.entry.hash })}>提交操作</Button>
+              {detail ? (
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => {
+                    setDetail(null)
+                    setDetailFile(null)
+                  }}
+                >
+                  返回历史
+                </button>
+              ) : (
+                <>
+                  <span className="muted">{log.length} 条</span>
+                  <Checkbox checked={allBranches} disabled={busy !== null} onChange={(value) => {
+                    historyScope.current = value
+                    setAllBranches(value)
+                    void load().catch((cause) => setError(formatIpcError(cause)))
+                  }}>全部分支</Checkbox>
+                </>
+              )}
+            </header>
+
+            {detail ? (
+              <div className="git-detail">
+                <div className="git-detail-head">
+                  <div className="git-detail-subject">{detail.entry.subject || '(无提交信息)'}</div>
+                  <div className="git-detail-meta">
+                    <code>{detail.entry.short}</code>
+                    <span className="muted">
+                      {detail.entry.author}
+                      {detail.entry.at ? ` · ${formatRelativeTime(detail.entry.at)}` : ''}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="git-detail-files">
+                  <button
+                    type="button"
+                    className={`git-detail-file${detailFile === null ? ' active' : ''}`}
+                    aria-pressed={detailFile === null}
+                    onClick={() => setDetailFile(null)}
+                  >
+                    <span className="git-detail-file-name">全部文件</span>
+                    <span className="git-detail-stats">
+                      <span className="muted">{detail.files.length} 个</span>
+                    </span>
+                  </button>
+                  {detail.files.map((file) => {
+                    const fallback = detailStats.get(file.path)
+                    const additions = file.additions || fallback?.additions || 0
+                    const deletions = file.deletions || fallback?.deletions || 0
+                    return (
+                      <button
+                        key={file.path}
+                        type="button"
+                        className={`git-detail-file${detailFile === file.path ? ' active' : ''}`}
+                        aria-pressed={detailFile === file.path}
+                        title={file.path}
+                        onClick={() => setDetailFile(file.path)}
+                      >
+                        <span className={`git-state is-${file.state}`} aria-hidden="true">
+                          {STATE_LETTER[file.state]}
+                        </span>
+                        <span className="git-detail-file-name">{file.path}</span>
+                        <span className="git-detail-stats">
+                          <span className="git-add">+{additions}</span>
+                          <span className="git-del">−{deletions}</span>
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+
+                <DiffBlock patch={detailPatch} truncated={detail.truncated && detailFile === null} />
+              </div>
+            ) : log.length === 0 ? (
+              <p className="muted git-empty">还没有提交。</p>
+            ) : (
+              <GitHistory log={log} open={(hash) => void openCommit(hash)} />
+            )}
+          </section>
+        )}
+        {output ? (
+          <details className="git-output">
+            <summary>最近一次操作的输出</summary>
+            <pre>{output}</pre>
+          </details>
+        ) : null}
+      </div>
+
+      {page === '工作区' && !scope && (
+        <section className="git-commit-box" onKeyDown={(event) => {
+          if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing && !cannotCommit && !manager) {
+            event.preventDefault()
+            void commit()
+          }
+        }}>
           <div className="git-commit-head">
             <span className="git-commit-label">提交信息</span>
-            <button
-              type="button"
-              className="ghost git-generate"
-              disabled={busy !== null || totalChanges === 0}
+            <Button variant="ghost" className="git-generate" disabled={splitDisabled}
+              title="暂存两个以上文件后按文件分组提交，可在更多操作中选择本地拆分"
+              onClick={() => void planSplit(true)}>
+              {busy === 'plan-split' ? '分组中…' : 'AI 拆分'}
+            </Button>
+            <Button variant="ghost" className="git-generate" disabled={blocked || stageAll || !selectedCount}
+              title={stageAll ? '取消提交全部并暂存要审查的文件' : '仅审查已暂存的补丁'}
+              onClick={() => void reviewStaged()}>
+              {busy === 'review' ? '审查中…' : 'AI 审查'}
+            </Button>
+            <Button variant="ghost" className="git-generate"
+              disabled={blocked || selectedCount === 0}
               title={
-                totalChanges === 0
-                  ? '没有可生成的改动'
-                  : '根据暂存区（其次工作区）的改动生成提交信息，可继续修改'
+                selectedCount === 0 ? '请先勾选文件' : stageAll ? '根据全部改动生成' : '仅根据已暂存改动生成'
               }
               onClick={() => void generate()}
             >
               {busy === 'generate' ? '生成中…' : '生成'}
-            </button>
+            </Button>
           </div>
           <Textarea
             value={message}
             onChange={updateMessage}
-            rows={4}
+            rows={3}
+            disabled={busy === 'commit' || busy === 'generate'}
             placeholder={prefs.conventional ? 'feat(scope): 说明这次改动' : '说明这次改动'}
             aria-label="提交信息"
             size="sm"
@@ -749,224 +1184,62 @@ export function GitTab(): React.JSX.Element {
               className={`git-commit-hint${hintWarn ? ' is-warn' : ' muted'}`}
               title={hint || undefined}
             >
-              {hint || (totalChanges === 0 ? '' : '点「生成」由模型起草，生成后仍可修改')}
+              {hint || (stageAll ? '含未跟踪文件' : totalChanges ? '勾选文件即暂存' : '')}
             </span>
-            <button
-              type="button"
-              className="primary git-commit-submit"
-              disabled={
-                busy !== null || !message.trim() || (status.counts.staged === 0 && !stageAll && !amend)
-              }
-              title={
-                status.counts.staged === 0 && !stageAll && !amend
-                  ? '先暂存文件，或勾选「提交全部改动」'
-                  : '提交'
-              }
-              onClick={() => void commit()}
-            >
-              {busy === 'commit' ? '提交中…' : '提交'}
-            </button>
+            <Button variant="primary" className="git-commit-submit" disabled={cannotCommit}
+              onClick={() => void commit()}>
+              {busy === 'commit' ? '提交中…' : amend ? '修补上次提交' : `提交 ${selectedCount} 个文件`}
+            </Button>
+            <Menu label="更多提交操作" triggerContent="▾" align="end" disabled={busy !== null}
+              items={[
+                { id: 'split', label: '本地拆分暂存区', disabled: splitDisabled,
+                  hint: '至少暂存两个文件，不调用模型', onSelect: () => void planSplit(false) },
+                { id: 'push', label: '提交并推送', disabled: cannotCommit || !repo.hasRemote || amend,
+                  hint: !repo.hasRemote ? '未配置远端' : amend ? '修补后请单独推送' : undefined,
+                  onSelect: () => void commit(true) },
+                { id: 'amend', label: amend ? '取消修补' : '修补上次提交', disabled: !amend && !log.length,
+                  onSelect: () => updateAmend(!amend) },
+              ]} />
           </div>
           <div className="git-commit-options">
-            <Checkbox checked={stageAll} onChange={updateStageAll}>
+            <Checkbox disabled={busy !== null} checked={stageAll} onChange={updateStageAll}>
               提交全部改动（含未跟踪）
             </Checkbox>
-            <Checkbox checked={amend} onChange={updateAmend}>
-              修补上次提交
-            </Checkbox>
+            {amend && <Button variant="ghost" disabled={busy !== null} onClick={() => updateAmend(false)}>取消修补</Button>}
           </div>
         </section>
+      )}
 
-        <section className="git-section">
-          <header className="git-section-head">
-            <h3>改动</h3>
-            <span className="muted git-change-counts">
-              {status.counts.staged} 暂存 · {status.counts.unstaged} 更改 · {status.counts.untracked} 未跟踪
-            </span>
-            <div className="git-section-actions">
-              <div className="git-view-toggle" role="group" aria-label="改动显示方式">
-                <button
-                  type="button"
-                  aria-pressed={view === 'list'}
-                  title="平铺列表"
-                  onClick={() => setView('list')}
-                >
-                  列表
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={view === 'tree'}
-                  title="按目录树显示"
-                  onClick={() => setView('tree')}
-                >
-                  树
-                </button>
-              </div>
-              {totalChanges > 0 ? (
-                <>
-                  <button
-                    type="button"
-                    className="ghost"
-                    disabled={busy !== null || status.counts.unstaged + status.counts.untracked === 0}
-                    onClick={() => void run('stage-all', () => window.nioma.git.stageAll(project.id))}
-                  >
-                    全部暂存
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost"
-                    disabled={busy !== null || status.counts.staged === 0}
-                    onClick={() => void run('unstage-all', () => window.nioma.git.unstageAll(project.id))}
-                  >
-                    全部取消
-                  </button>
-                </>
-              ) : null}
-            </div>
-          </header>
+      {manager && <GitManager key={project.id} project={project.id} target={manager} status={status}
+        log={log} branches={branches?.local ?? []} close={() => setManager(null)}
+        reload={async () => {
+          setSelection(null)
+          setDetail(null)
+          await load()
+        }} />}
+      {splitPlan && <GitSplitDialog initial={splitPlan} busy={busy !== null}
+        close={() => setSplitPlan(null)} submit={(plan) => void commitSplit(plan)} />}
 
-          {totalChanges === 0 ? (
-            <p className="muted git-empty">工作区干净，没有待提交的改动。</p>
-          ) : (
-            groups
-              .filter((group) => group.files.length > 0)
-              .map((group) => (
-                <div key={group.key} className="git-group">
-                  <div className={`git-group-head is-${group.key}`}>
-                    {group.title}
-                    <span className="muted">{group.files.length}</span>
-                  </div>
-                  {view === 'tree'
-                    ? renderTree(group.files, group.staged, group.key)
-                    : group.files.map((file) => fileRow(file, group.staged))}
-                </div>
-              ))
-          )}
+      <Modal open={worktreeOpen} title="新建独立工作区" size="sm"
+        description="从当前提交创建新分支，并作为独立项目打开 Agent 会话。未提交内容和对话不会复制。工作区共享 Git 历史，文件和暂存区独立。"
+        onClose={() => { if (!busy) setWorktreeOpen(false) }}
+        footer={<>
+          <Button variant="ghost" disabled={!!busy} onClick={() => setWorktreeOpen(false)}>取消</Button>
+          <Button variant="primary" disabled={!newBranch.trim() || !!busy} onClick={() => void createWorktree()}>
+            {busy === 'worktree' ? '创建中…' : '选择位置并创建'}
+          </Button>
+        </>}>
+        <Input value={newBranch} onChange={setNewBranch} disabled={!!busy}
+          placeholder="例如 feature/dashboard" autoFocus aria-label="独立工作区分支名"
+          onKeyDown={(event) => { if (event.key === 'Enter') void createWorktree() }} />
+        {worktreeError && <p className="alert error">{worktreeError}</p>}
+      </Modal>
 
-          {diff && status.files.some((file) => file.path === diff.path && (diff.staged ? file.staged : file.unstaged)) ? (
-            <div className="git-diff">
-              <header className="git-diff-head">
-                <span className="git-diff-title">
-                  {diff.staged ? '已暂存' : '工作区'} · {diff.path}
-                </span>
-                <span className="muted">
-                  +{diff.additions} −{diff.deletions}
-                </span>
-                <button type="button" className="ghost" onClick={() => setDiff(null)}>
-                  关闭
-                </button>
-              </header>
-              {diff.binary ? <p className="muted git-diff-empty">二进制文件，无法按行显示。</p> : null}
-              <DiffBlock patch={diff.patch} truncated={diff.truncated} />
-            </div>
-          ) : null}
-        </section>
-
-        <section className="git-section" ref={historyRef}>
-          <header className="git-section-head">
-            <h3>{detail ? '提交详情' : '历史'}</h3>
-            {detail ? (
-              <button
-                type="button"
-                className="ghost"
-                onClick={() => {
-                  setDetail(null)
-                  setDetailFile(null)
-                }}
-              >
-                返回历史
-              </button>
-            ) : (
-              <span className="muted">{log.length} 条</span>
-            )}
-          </header>
-
-          {detail ? (
-            <div className="git-detail">
-              <div className="git-detail-head">
-                <div className="git-detail-subject">{detail.entry.subject || '(无提交信息)'}</div>
-                <div className="git-detail-meta">
-                  <code>{detail.entry.short}</code>
-                  <span className="muted">
-                    {detail.entry.author}
-                    {detail.entry.at ? ` · ${formatRelativeTime(detail.entry.at)}` : ''}
-                  </span>
-                </div>
-              </div>
-
-              <div className="git-detail-files">
-                <button
-                  type="button"
-                  className={`git-detail-file${detailFile === null ? ' active' : ''}`}
-                  aria-pressed={detailFile === null}
-                  onClick={() => setDetailFile(null)}
-                >
-                  <span className="git-detail-file-name">全部文件</span>
-                  <span className="git-detail-stats">
-                    <span className="muted">{detail.files.length} 个</span>
-                  </span>
-                </button>
-                {detail.files.map((file) => {
-                  const fallback = detailStats.get(file.path)
-                  const additions = file.additions || fallback?.additions || 0
-                  const deletions = file.deletions || fallback?.deletions || 0
-                  return (
-                    <button
-                      key={file.path}
-                      type="button"
-                      className={`git-detail-file${detailFile === file.path ? ' active' : ''}`}
-                      aria-pressed={detailFile === file.path}
-                      title={file.path}
-                      onClick={() => setDetailFile(file.path)}
-                    >
-                      <span className={`git-state is-${file.state}`} aria-hidden="true">
-                        {STATE_LETTER[file.state]}
-                      </span>
-                      <span className="git-detail-file-name">{file.path}</span>
-                      <span className="git-detail-stats">
-                        <span className="git-add">+{additions}</span>
-                        <span className="git-del">−{deletions}</span>
-                      </span>
-                    </button>
-                  )
-                })}
-              </div>
-
-              <DiffBlock patch={detailPatch} truncated={detail.truncated && detailFile === null} />
-            </div>
-          ) : log.length === 0 ? (
-            <p className="muted git-empty">还没有提交。</p>
-          ) : (
-            <div className="git-log">
-              {log.map((entry) => (
-                <button
-                  key={entry.hash}
-                  type="button"
-                  className="git-log-entry"
-                  onClick={() => void openCommit(entry.hash)}
-                  title={`${entry.author} · ${new Date(entry.at).toLocaleString()}`}
-                >
-                  <span className="git-log-subject">{entry.subject || '(无提交信息)'}</span>
-                  <span className="git-log-meta">
-                    <code>{entry.short}</code>
-                    <span className="muted">
-                      {entry.author}
-                      {entry.at ? ` · ${formatRelativeTime(entry.at)}` : ''}
-                    </span>
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-        </section>
-
-        {output ? (
-          <details className="git-output">
-            <summary>最近一次操作的输出</summary>
-            <pre>{output}</pre>
-          </details>
-        ) : null}
-      </div>
+      <Modal open={report !== null} onClose={() => setReport(null)} title="暂存区审查" size="lg"
+        description={report?.model} footer={<Button onClick={() => setReport(null)}>返回工作区</Button>}>
+        {report?.truncated && <p className="alert warn">补丁过长，模型只审查了开头部分。</p>}
+        <div className="git-report">{report?.text}</div>
+      </Modal>
 
       <Modal
         open={branchOpen}

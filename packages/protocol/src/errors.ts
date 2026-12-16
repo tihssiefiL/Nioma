@@ -143,6 +143,15 @@ export const ERROR_CODES = {
   /** 暂存区没有可提交内容。 */
   GIT_NOTHING_TO_COMMIT: '没有可提交的改动，先暂存文件',
   /** 提交信息为空或只有空白。 */
+  GIT_STALE_DIFF: '改动已变化，请刷新并重新审阅',
+  GIT_HUNK_UNSUPPORTED: '该文件不支持逐段操作，请按文件处理',
+  GIT_REVIEW_FAILED: '提交前审查失败',
+  GIT_INVALID_SPLIT: '拆分方案无效，请检查分组和提交信息',
+  GIT_SPLIT_STOPPED: '拆分提交已停止',
+  GIT_WORKTREE_FAILED: '无法创建独立工作区',
+  GIT_DIRTY_WORKSPACE: '请先提交或贮藏工作区改动，再重试',
+  GIT_UNSAFE_CLEANUP: '工作区尚未合并、仍有文件、已锁定或有任务正在运行，不能清理',
+  GIT_UNSUPPORTED_CONFLICT: '该冲突无法在线编辑，请在外部处理后手动暂存',
   GIT_EMPTY_MESSAGE: '提交信息不能为空',
   /** 存在未解决的冲突，需要先处理。 */
   GIT_CONFLICT: '仓库有未解决的冲突，先处理后再继续',
@@ -155,6 +164,17 @@ export const ERROR_CODES = {
   WORKER_TASK_NOT_FOUND: '外部任务不存在',
   WORKER_INVALID_INPUT: '外部任务参数不合法',
   WORKER_BUSY: '并发任务已达上限，请稍后重试或排队',
+  // built-in project terminal（项目内置终端）
+  TERMINAL_UNAVAILABLE: '当前环境无法使用终端',
+  TERMINAL_PROFILE_MISSING: '未找到所选 Shell',
+  TERMINAL_CWD_INVALID: '终端启动目录不可用',
+  TERMINAL_LIMIT_REACHED: '已达到终端标签上限',
+  TERMINAL_START_FAILED: '终端启动失败',
+  TERMINAL_CLOSED: '终端已结束或不可用',
+  TERMINAL_INPUT_LIMIT: '输入过长或写入过快',
+  TERMINAL_OUTPUT_LIMIT: '终端输出积压超过上限',
+  TERMINAL_RUNTIME_EXITED: '终端服务意外退出',
+  TERMINAL_CLEANUP_TIMEOUT: '未能确认终端进程已结束',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

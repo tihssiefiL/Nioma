@@ -46,6 +46,8 @@ import { QuitExitGuard } from './components/QuitExitGuard'
 import { SessionList } from './components/SessionList'
 import { SettingsView } from './components/SettingsView'
 import { SidePanel } from './components/SidePanel'
+import { GitStatusBar } from './components/GitStatusBar'
+import { TerminalDock } from './components/TerminalDock'
 import { ResizeHandle } from './components/ResizeHandle'
 import { useAppCommands } from './lib/app-commands'
 import { startupUpdateTarget, useStartupUpdateCheck } from './lib/startup-update'
@@ -525,16 +527,21 @@ export function App(): React.JSX.Element {
         {channels !== null && channels.length === 0 ? (
           <OnboardingView onDone={() => void refreshChannels()} />
         ) : (
-          <div
-            className="workspace"
-            style={{ '--side-panel-width': `${sidePanelWidth}px` } as React.CSSProperties}
-          >
-            {activeSession?.flow === 'analysis' ? (
-              <AnalysisFlow session={activeSession} />
-            ) : (
-              <ChatView />
-            )}
-            <SidePanel />
+          <div className="content-column">
+            <div
+              className="workspace"
+              style={{ '--side-panel-width': `${sidePanelWidth}px` } as React.CSSProperties}
+            >
+              {activeSession?.flow === 'analysis' ? (
+                <AnalysisFlow session={activeSession} />
+              ) : (
+                <ChatView />
+              )}
+              <SidePanel />
+              <div id="git-review-host" />
+            </div>
+            <TerminalDock />
+            <GitStatusBar />
           </div>
         )}
       </main>

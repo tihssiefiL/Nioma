@@ -32,8 +32,15 @@ import type {
   GitCommitDetail,
   GitCommitInput,
   GitFileDiff,
+  GitHunkInput,
+  GitReviewResult,
   GitGenerateMessageInput,
   GitLogEntry,
+  GitSplitPlan,
+  GitAction,
+  GitOverview,
+  GitConflict,
+  GitInspection,
   GitMessageSuggestion,
   GitPreferences,
   GitPullInput,
@@ -84,6 +91,16 @@ import type {
   SessionTaskStatus,
   ShellCommandPush,
   ShellHistory,
+  TerminalAckInput,
+  TerminalCloseResult,
+  TerminalCreate,
+  TerminalEvent,
+  TerminalInfo,
+  TerminalProfilesResult,
+  TerminalResizeInput,
+  TerminalStartInput,
+  TerminalStartResult,
+  TerminalWriteResult,
   ShortcutId,
   ShortcutState,
   SkillDetail,
@@ -172,9 +189,16 @@ declare global {
         onChanged(listener: (notice: FileChangeNotice) => void): () => void
       }
       git: {
+        overview(id: string): Promise<GitOverview>
+        action(id: string, input: GitAction, expectedHead: string, branch: string): Promise<GitCommandResult>
+        inspect(id: string, input: GitInspection): Promise<string>
+        conflict(id: string, path: string): Promise<GitConflict>
+        suggestMerge(id: string, path: string, revision: string): Promise<GitReviewResult>
         status(projectId: string): Promise<GitStatus>
         /** staged=true 看暂存区，否则看工作区。 */
         diff(projectId: string, path: string, staged: boolean): Promise<GitFileDiff>
+        applyHunk(projectId: string, input: GitHunkInput): Promise<GitCommandResult>
+        reviewStaged(projectId: string): Promise<GitReviewResult>
         stage(projectId: string, paths: string[]): Promise<GitCommandResult>
         unstage(projectId: string, paths: string[]): Promise<GitCommandResult>
         stageAll(projectId: string): Promise<GitCommandResult>
@@ -182,7 +206,10 @@ declare global {
         /** 丢弃工作区改动；未跟踪文件会被删除。 */
         discard(projectId: string, path: string): Promise<GitCommandResult>
         commit(projectId: string, input: GitCommitInput): Promise<GitCommandResult>
-        log(projectId: string, limit?: number): Promise<GitLogEntry[]>
+        log(projectId: string, limit?: number, allBranches?: boolean): Promise<GitLogEntry[]>
+        planSplit(projectId: string, useModel: boolean): Promise<GitSplitPlan>
+        commitSplit(projectId: string, plan: GitSplitPlan): Promise<GitCommandResult>
+        worktree(projectId: string, branch: string): Promise<ProjectInfo | null>
         commitDetail(projectId: string, hash: string): Promise<GitCommitDetail>
         branches(projectId: string): Promise<GitBranches>
         checkout(projectId: string, input: GitCheckoutInput): Promise<GitCommandResult>
@@ -530,6 +557,17 @@ declare global {
         cancelPick(sessionId: string): Promise<boolean>
         /** main → renderer：页面地址/标题/加载状态变化；返回取消订阅。 */
         onState(listener: (state: PageViewState) => void): () => void
+      }
+      terminal: {
+        profiles(): Promise<TerminalProfilesResult>
+        list(projectId: string): Promise<TerminalInfo[]>
+        create(input: TerminalCreate): Promise<TerminalInfo>
+        start(input: TerminalStartInput): Promise<TerminalStartResult>
+        write(id: string, data: string): Promise<TerminalWriteResult>
+        resize(input: TerminalResizeInput): void
+        ack(input: TerminalAckInput): void
+        close(id: string): Promise<TerminalCloseResult>
+        onEvent(listener: (event: TerminalEvent) => void): () => void
       }
       clipboard: {
         write(text: string): Promise<void>
