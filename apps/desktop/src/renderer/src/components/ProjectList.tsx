@@ -17,6 +17,27 @@ import { selectionMemoryAtom } from '../atoms/selection-atoms'
 import { deriveProjectIndicators, mergeProjectIndicators } from '../lib/project-status'
 import { SESSION_STATUS_HINTS, SESSION_STATUS_LABELS } from '../lib/session-status'
 import { terminalMetaAtom, terminalTabsAtom } from '../atoms/terminal-atoms'
+import { createTerminalTab } from '../lib/terminal-manager'
+
+function TerminalIcon(): React.JSX.Element {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="m7 9 3 3-3 3" />
+      <path d="M13 15h4" />
+    </svg>
+  )
+}
 
 export function ProjectList(): React.JSX.Element {
   const projects = useAtomValue(projectsAtom)
@@ -193,6 +214,16 @@ export function ProjectList(): React.JSX.Element {
             project.name
           )}
         </button>
+        <Tooltip label="在此打开终端">
+          <button
+            type="button"
+            className="row-action project-terminal"
+            aria-label={`在项目根目录打开终端：${project.name}`}
+            onClick={() => void createTerminalTab(project.id)}
+          >
+            <TerminalIcon />
+          </button>
+        </Tooltip>
         <Tooltip label={fileManagerLabel('dir')}>
           <button
             type="button"

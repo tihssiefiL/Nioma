@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useAtomValue } from 'jotai'
-import { TERMINAL_DEFAULT_HEIGHT, TERMINAL_LIMITS, TERMINAL_MIN_HEIGHT, TERMINAL_RESERVED_TOP, TERMINAL_MAX_HEIGHT } from '@nioma/protocol'
+import { useAtomValue, useSetAtom } from 'jotai'
+import {
+  clampSelectionQuoteText,
+  TERMINAL_DEFAULT_HEIGHT,
+  TERMINAL_LIMITS,
+  TERMINAL_MAX_HEIGHT,
+  TERMINAL_MIN_HEIGHT,
+  TERMINAL_RESERVED_TOP,
+} from '@nioma/protocol'
 import type { TerminalProfile, TerminalProfilesResult } from '@nioma/protocol'
-import { modeAtom } from '../atoms/session-atoms'
+import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
+import { addSessionQuoteDraftAtom } from '../atoms/quote-drafts'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import {
   projectTabs,
@@ -32,11 +40,13 @@ import {
   setTerminalExpanded,
   setTerminalHeight,
   setTerminalMaximized,
+  subscribeTerminalSelection,
   syncProjectTerminals,
   terminalManagerHeightMax,
+  terminalSelectionText,
 } from '../lib/terminal-manager'
 import { useBlockingOverlay } from '../ui/hooks'
-import { Button, Input, Menu, Tooltip } from '../ui'
+import { Button, Input, Menu, Tooltip, confirm, notify } from '../ui'
 import { ResizeHandle } from './ResizeHandle'
 
 const STATE_BADGE: Record<TerminalTabMeta['state'], string> = {
@@ -84,6 +94,11 @@ export function TerminalDock(): React.JSX.Element | null {
     typeof window === 'undefined' ? 800 : window.innerHeight,
   )
   const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const activeSessionId = useAtomValue(activeSessionIdAtom)
+  const sessions = useAtomValue(sessionsAtom)
+  const addQuoteDraft = useSetAtom(addSessionQuoteDraftAtom)
+  // 选区变化时重绘“引用选中文本”的可用状态（xterm 的选区是命令式状态）。
+  const [, setSelectionTick] = useState(0)
 
   const project = projects.find((item) => item.id === projectId) ?? null
   const tabs = useMemo(() => projectTabs(meta, tabsMap, projectId), [meta, tabsMap, projectId])
@@ -124,6 +139,12 @@ export function TerminalDock(): React.JSX.Element | null {
     setSearchOpen(true)
   }, [searchRequest, activeId])
 
+  // 订阅当前标签的选区变化，供「引用选中文本到对话」菜单项启用/禁用。
+  useEffect(() => {
+    if (!activeId) return
+    return subscribeTerminalSelection(activeId, () => setSelectionTick((tick) => tick + 1))
+  }, [activeId])
+
   const clampHeight = useCallback(
     (value: number): number => {
       const max = terminalManagerHeightMax(viewportHeight)
@@ -145,6 +166,58 @@ export function TerminalDock(): React.JSX.Element | null {
   function commitRename(tabId: string): void {
     renameTerminalTab(tabId, renameDraft)
     setRenamingId(null)
+  }
+
+  /**
+   * 引用终端里选中的可见文本：先预览，再作为引用草稿加入当前项目的普通 Agent 会话。
+   * 只取用户主动选中的文本，不转录整段终端。
+   */
+  async function quoteSelection(): Promise<void> {
+    if (!activeId || !activeMeta) return
+    const raw = terminalSelectionText(activeId)
+    if (!raw.trim()) {
+      notify.info({ title: '没有选中的文本', description: '请先在终端里拖选要引用的内容' })
+      return
+    }
+    const { text, truncated } = clampSelectionQuoteText(raw)
+    const projectName = projects.find((item) => item.id === activeMeta.projectId)?.name ?? '项目'
+    const confirmed = await confirm({
+      title: '引用终端选区到对话？',
+      content: (
+        <div className="terminal-paste-preview">
+          <p>
+            目标：{projectName} / {activeMeta.name}
+            {truncated ? ' · 选区较长，只引用前 2000 字符' : ''}
+          </p>
+          <pre>{text}</pre>
+        </div>
+      ),
+      okText: '添加到引用',
+    })
+    if (!confirmed) return
+    const session = sessions.find((item) => item.id === activeSessionId) ?? null
+    if (
+      !session ||
+      session.mode !== 'agent' ||
+      session.projectId !== activeMeta.projectId ||
+      session.flow === 'analysis'
+    ) {
+      notify.warn({
+        title: '无法添加引用',
+        description: '请先切换到该项目的普通 Agent 会话（需求分析会话不支持）再引用。',
+      })
+      return
+    }
+    const result = addQuoteDraft({ text, source: 'terminal' })
+    if (result === 'added') notify.success({ title: '已加入引用草稿' })
+    else if (result === 'duplicate') notify.info({ title: '这段文本已经在引用草稿里' })
+    else if (result === 'limit') {
+      notify.warn({ title: '引用数量已达上限', description: '每轮最多引用 6 段，请先移除旧的引用' })
+    } else if (result === 'no-session') {
+      notify.warn({ title: '无法添加引用', description: '当前没有选中的会话' })
+    } else if (result === 'empty') {
+      notify.info({ title: '没有可引用的文本' })
+    }
   }
 
   function closeSearch(): void {
@@ -301,6 +374,13 @@ export function TerminalDock(): React.JSX.Element | null {
             <Menu
               label="终端更多操作"
               items={[
+                {
+                  id: 'quote',
+                  label: '引用选中文本到对话',
+                  hint: '先在终端里拖选可见文本',
+                  disabled: !activeId || terminalSelectionText(activeId).length === 0,
+                  onSelect: () => void quoteSelection(),
+                },
                 {
                   id: 'rename',
                   label: '重命名标签',

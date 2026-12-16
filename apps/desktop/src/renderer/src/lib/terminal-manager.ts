@@ -144,6 +144,8 @@ let parkRoot: HTMLDivElement | null = null
 let focusOnAttachId: string | null = null
 /** 每次创建用请求去重：同项目的并发创建共享进行中的流程。 */
 const creatingByProject = new Map<string, Promise<TerminalTabMeta | null>>()
+/** 标签选区变化订阅（引用选中文本到对话等界面动作）。 */
+const selectionWatchers = new Map<string, Set<() => void>>()
 
 const inputQueue = new TerminalInputQueue(
   (id, data) => window.nioma.terminal.write(id, data),
@@ -443,7 +445,11 @@ function ensureTerm(instance: Instance): Terminal {
   const resizeDisposable = term.onResize(({ cols, rows }) => {
     window.nioma.terminal.resize({ id: instance.id, cols, rows })
   })
-  instance.disposables.push(dataDisposable, resizeDisposable)
+  const selectionDisposable = term.onSelectionChange(() => {
+    const watchers = selectionWatchers.get(instance.id)
+    if (watchers) for (const listener of [...watchers]) listener()
+  })
+  instance.disposables.push(dataDisposable, resizeDisposable, selectionDisposable)
 
   const meta = store.get(terminalMetaAtom)[instance.id]
   if (meta && (meta.state === 'exited' || meta.state === 'failed' || meta.state === 'closing')) {
@@ -732,6 +738,7 @@ function disposeTerm(instance: Instance): void {
 function cleanupInstance(id: string): void {
   const instance = instances.get(id)
   inputQueue.close(id)
+  selectionWatchers.delete(id)
   if (instance) {
     instance.disposed = true
     disposeTerm(instance)
@@ -1068,6 +1075,25 @@ export async function syncProjectTerminals(projectId: string): Promise<void> {
 }
 
 /* ───────────────────────── 导出供界面读取 ───────────────────────── */
+
+/** 当前标签选区里的可见文本（没有选中返回空字符串）。 */
+export function terminalSelectionText(id: string): string {
+  return instances.get(id)?.term?.getSelection() ?? ''
+}
+
+/** 订阅某个标签的选区变化；返回取消订阅。 */
+export function subscribeTerminalSelection(id: string, listener: () => void): () => void {
+  let watchers = selectionWatchers.get(id)
+  if (!watchers) {
+    watchers = new Set()
+    selectionWatchers.set(id, watchers)
+  }
+  watchers.add(listener)
+  return () => {
+    watchers!.delete(listener)
+    if (watchers!.size === 0) selectionWatchers.delete(id)
+  }
+}
 
 export function isTerminalAttached(id: string): boolean {
   return instances.get(id)?.attachedHost != null

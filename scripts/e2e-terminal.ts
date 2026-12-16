@@ -265,7 +265,7 @@ try {
   // 2. 首次打开：确认提示后仅创建一个 PTY
   await terminalButton.click()
   await page.getByText('终端以你的系统账户运行').waitFor({ timeout: 5_000 })
-  await page.getByRole('button', { name: '打开终端' }).click()
+  await page.getByRole('button', { name: '打开终端', exact: true }).click()
 
   await waitFor(
     async () => {
