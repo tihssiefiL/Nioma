@@ -1,5 +1,5 @@
 /**
- * 终端宿主里的 PTY 实例管理：创建、输出分片编号、背压与回收。
+ * 终端宿主里的 PTY 实例管理：创建、输出分片编号、背压与可验证的回收。
  *
  * 这个模块不认识 node-pty：原生模块由 `terminal.ts` 入口惰性加载后注入
  * （见 `PtySpawner`）。这样单测可以用假 PTY 驱动状态机，Linux 上即便没有
@@ -10,8 +10,21 @@
  * - 单次合并输出 8 ms 或 32 KiB，先到即发；
  * - 已发未确认字节超过高水位就 pause()，确认降到低水位再 resume()；
  * - 未发 + 未确认超过硬上限时停止该标签，发 error 事件说明原因。
+ *
+ * 回收语义（第二阶段）：
+ * - 主动关闭、硬上限、宿主 shutdown 共用同一条回收路径：先标记 closing、
+ *   拒绝输入、保留退出监听，再请求结束，并等待真实退出确认；
+ * - 同一 ID 的关闭只有一项进行中的工作，重复 close 返回同一个 Promise；
+ * - kill 抛错或退出事件迟到时，直到宽限时间结束仍无法确认就返回
+ *   `released: false`（TERMINAL_CLEANUP_TIMEOUT），实例保留可重试；
+ * - 同一实例只结算一次事件；清理失败不能伪装成自然退出。
  */
-import { TERMINAL_LIMITS, type TerminalEvent, type TerminalSpawnInput } from '@nioma/protocol'
+import {
+  TERMINAL_LIMITS,
+  type TerminalCloseResult,
+  type TerminalEvent,
+  type TerminalSpawnInput,
+} from '@nioma/protocol'
 
 /** node-pty `IPty` 中终端宿主实际用到的部分。 */
 export interface PtyHandle {
@@ -36,6 +49,7 @@ export interface PtyManagerOptions {
   highWaterBytes?: number
   lowWaterBytes?: number
   hardLimitBytes?: number
+  closeGraceMs?: number
 }
 
 interface PendingChunk {
@@ -59,7 +73,18 @@ interface Entry {
   bufferBytes: number
   flushTimer: ReturnType<typeof setTimeout> | null
   paused: boolean
-  settled: boolean
+  /** 已进入回收流程：停止接收输入，等待真实退出。 */
+  closing: boolean
+  /** 结算事件（exit / error）已经发出（同一实例只发一次）。 */
+  settledEvent: boolean
+  /** 已收到真实退出事件。 */
+  exited: boolean
+  exitCode: number | null
+  exitSignal?: number
+  /** 等待真实退出的回收方（关闭流程、shutdown）。 */
+  exitWaiters: Array<() => void>
+  /** 同一 ID 正在进行的关闭工作。 */
+  closePromise: Promise<TerminalCloseResult> | null
 }
 
 export interface PtyWriteResult {
@@ -81,6 +106,7 @@ export class PtyManager {
   private readonly highWaterBytes: number
   private readonly lowWaterBytes: number
   private readonly hardLimitBytes: number
+  private readonly closeGraceMs: number
 
   constructor(options: PtyManagerOptions) {
     this.emit = options.emit
@@ -90,13 +116,14 @@ export class PtyManager {
     this.highWaterBytes = options.highWaterBytes ?? TERMINAL_LIMITS.highWaterBytes
     this.lowWaterBytes = options.lowWaterBytes ?? TERMINAL_LIMITS.lowWaterBytes
     this.hardLimitBytes = options.hardLimitBytes ?? TERMINAL_LIMITS.hardLimitBytes
+    this.closeGraceMs = options.closeGraceMs ?? TERMINAL_LIMITS.closeGraceMs
   }
 
   has(id: string): boolean {
     return this.entries.has(id)
   }
 
-  /** 存活（未结算）的标签数。 */
+  /** 存活（未确认结束）的标签数。 */
   size(): number {
     return this.entries.size
   }
@@ -122,7 +149,12 @@ export class PtyManager {
       bufferBytes: 0,
       flushTimer: null,
       paused: false,
-      settled: false,
+      closing: false,
+      settledEvent: false,
+      exited: false,
+      exitCode: null,
+      exitWaiters: [],
+      closePromise: null,
     }
     this.entries.set(input.id, entry)
 
@@ -136,7 +168,9 @@ export class PtyManager {
 
   write(id: string, data: string): PtyWriteResult {
     const entry = this.entries.get(id)
-    if (!entry || entry.settled) return { accepted: false, reason: 'TERMINAL_CLOSED' }
+    if (!entry || entry.closing || entry.settledEvent) {
+      return { accepted: false, reason: 'TERMINAL_CLOSED' }
+    }
     if (utf8Bytes(data) > TERMINAL_LIMITS.pendingInputBytes) {
       return { accepted: false, reason: 'TERMINAL_INPUT_LIMIT' }
     }
@@ -150,7 +184,7 @@ export class PtyManager {
 
   resize(id: string, cols: number, rows: number): boolean {
     const entry = this.entries.get(id)
-    if (!entry || entry.settled) return false
+    if (!entry || entry.closing || entry.settledEvent) return false
     try {
       entry.pty.resize(cols, rows)
       return true
@@ -184,26 +218,78 @@ export class PtyManager {
     return true
   }
 
-  /** 用户主动关闭：结束 PTY 并结算该标签（只结算一次）。 */
-  close(id: string): { released: boolean } {
+  /**
+   * 关闭一个标签：标记 closing、停止输入、请求结束并等待真实退出确认。
+   * 同一 ID 同时只有一项关闭工作；超时保留实例以便重试。
+   */
+  close(id: string): Promise<TerminalCloseResult> {
     const entry = this.entries.get(id)
-    if (!entry) return { released: true }
-    this.settle(entry, { kind: 'exit', id, lastSeq: entry.seq, code: null })
+    if (!entry) return Promise.resolve({ released: true })
+    if (entry.closePromise) return entry.closePromise
+
+    entry.closing = true
+    const promise = this.reclaim(entry).finally(() => {
+      if (entry.closePromise === promise) entry.closePromise = null
+    })
+    entry.closePromise = promise
+    return promise
+  }
+
+  /** 宿主关停：并行回收全部实例，不逐个累加等待时间。 */
+  async closeAll(): Promise<void> {
+    await Promise.all([...this.entries.keys()].map((id) => this.close(id).catch(() => undefined)))
+  }
+
+  private reclaim(entry: Entry): Promise<TerminalCloseResult> {
+    if (entry.exited) {
+      this.finishExit(entry)
+      return Promise.resolve({ released: true })
+    }
+
     try {
       entry.pty.kill()
     } catch {
-      // 已自然退出的实例 kill 会抛错，结算已经在上面完成。
+      // kill 可能因实例已自然退出而抛错；下面检查真实退出状态。
     }
-    return { released: true }
+
+    if (entry.exited) {
+      this.finishExit(entry)
+      return Promise.resolve({ released: true })
+    }
+
+    return new Promise<TerminalCloseResult>((resolve) => {
+      let done = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const waiter = (): void => {
+        if (done) return
+        done = true
+        if (timer !== null) clearTimeout(timer)
+        this.removeWaiter(entry, waiter)
+        resolve({ released: true })
+      }
+      entry.exitWaiters.push(waiter)
+      if (entry.exited) {
+        waiter()
+        return
+      }
+      timer = setTimeout(() => {
+        if (done) return
+        done = true
+        this.removeWaiter(entry, waiter)
+        resolve({ released: false, reason: 'TERMINAL_CLEANUP_TIMEOUT' })
+      }, this.closeGraceMs)
+      // 计时器不应阻止宿主进程退出（它在 utilityProcess 里独立运行）。
+      timer.unref?.()
+    })
   }
 
-  /** 宿主关停：结束全部实例，不逐个等待。 */
-  closeAll(): void {
-    for (const id of [...this.entries.keys()]) this.close(id)
+  private removeWaiter(entry: Entry, waiter: () => void): void {
+    const index = entry.exitWaiters.indexOf(waiter)
+    if (index >= 0) entry.exitWaiters.splice(index, 1)
   }
 
   private handleData(entry: Entry, data: string): void {
-    if (entry.settled || data.length === 0) return
+    if (entry.closing || entry.settledEvent || data.length === 0) return
     entry.buffer.push(data)
     entry.bufferBytes += utf8Bytes(data)
 
@@ -229,7 +315,7 @@ export class PtyManager {
       clearTimeout(entry.flushTimer)
       entry.flushTimer = null
     }
-    if (entry.settled || entry.bufferBytes === 0) return
+    if (entry.settledEvent || entry.bufferBytes === 0) return
 
     const data = entry.buffer.join('')
     entry.buffer = []
@@ -254,38 +340,49 @@ export class PtyManager {
   }
 
   private handleExit(entry: Entry, event: { exitCode: number; signal?: number }): void {
-    if (entry.settled) return
-    // 先把尾部数据发完，再报告退出；渲染层用 lastSeq 先消化最后一块再显示退出信息。
-    this.flush(entry)
-    this.settle(entry, {
-      kind: 'exit',
-      id: entry.id,
-      lastSeq: entry.seq,
-      code: event.exitCode ?? null,
-      ...(event.signal ? { signal: event.signal } : {}),
-    })
+    if (entry.exited) return
+    entry.exited = true
+    entry.exitCode = event.exitCode ?? null
+    if (event.signal) entry.exitSignal = event.signal
+
+    // 自然退出要先 flush 尾部，再报告退出；渲染层用 lastSeq 先消化最后一块再显示退出。
+    if (!entry.settledEvent) {
+      this.flush(entry)
+      entry.settledEvent = true
+      this.emit({
+        kind: 'exit',
+        id: entry.id,
+        lastSeq: entry.seq,
+        code: entry.exitCode,
+        ...(entry.exitSignal ? { signal: entry.exitSignal } : {}),
+      })
+    }
+    this.finishExit(entry)
   }
 
   private fail(entry: Entry, code: 'TERMINAL_OUTPUT_LIMIT'): void {
-    if (entry.settled) return
+    if (entry.settledEvent) return
     // 被中止的标签不再等待渲染层确认：已发数据保留在屏幕上，事件标记尾部可能缺失。
-    this.settle(entry, {
+    entry.settledEvent = true
+    if (entry.flushTimer !== null) {
+      clearTimeout(entry.flushTimer)
+      entry.flushTimer = null
+    }
+    entry.buffer = []
+    entry.bufferBytes = 0
+    this.emit({
       kind: 'error',
       id: entry.id,
       lastSeq: entry.seq,
       code,
       truncated: true,
     })
-    try {
-      entry.pty.kill()
-    } catch {
-      // ignore
-    }
+    // 与用户关闭共用同一条回收路径：标记 closing、kill、等待真实退出。
+    void this.close(entry.id).catch(() => undefined)
   }
 
-  private settle(entry: Entry, event: TerminalEvent): void {
-    if (entry.settled) return
-    entry.settled = true
+  /** 真实退出已确认：唤醒回收方、释放监听器与计时器并从表里移除。 */
+  private finishExit(entry: Entry): void {
     if (entry.flushTimer !== null) {
       clearTimeout(entry.flushTimer)
       entry.flushTimer = null
@@ -296,7 +393,8 @@ export class PtyManager {
     entry.unackedBytes = 0
     entry.dataDisposable.dispose()
     entry.exitDisposable.dispose()
-    this.entries.delete(entry.id)
-    this.emit(event)
+    if (this.entries.get(entry.id) === entry) this.entries.delete(entry.id)
+    const waiters = entry.exitWaiters.splice(0)
+    for (const waiter of waiters) waiter()
   }
 }

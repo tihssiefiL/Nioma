@@ -93,6 +93,9 @@ import type {
   ShellHistory,
   TerminalAckInput,
   TerminalCloseResult,
+  TerminalConfirmReply,
+  TerminalConfirmRequest,
+  TerminalCoordinatorResult,
   TerminalCreate,
   TerminalEvent,
   TerminalInfo,
@@ -568,6 +571,9 @@ declare global {
         ack(input: TerminalAckInput): void
         close(id: string): Promise<TerminalCloseResult>
         onEvent(listener: (event: TerminalEvent) => void): () => void
+        replyConfirm(reply: TerminalConfirmReply): Promise<void>
+        onConfirmRequest(listener: (request: TerminalConfirmRequest) => void): () => void
+        onCoordinatorResult(listener: (result: TerminalCoordinatorResult) => void): () => void
       }
       clipboard: {
         write(text: string): Promise<void>

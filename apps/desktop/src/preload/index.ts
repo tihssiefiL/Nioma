@@ -122,6 +122,9 @@ import type {
   ShellHistory,
   TerminalAckInput,
   TerminalCloseResult,
+  TerminalConfirmReply,
+  TerminalConfirmRequest,
+  TerminalCoordinatorResult,
   TerminalCreate,
   TerminalEvent,
   TerminalInfo,
@@ -906,6 +909,27 @@ const api = {
       ipcRenderer.on(TERMINAL_IPC.EVENT, handler)
       return () => {
         ipcRenderer.off(TERMINAL_IPC.EVENT, handler)
+      }
+    },
+    /** 回复主进程的定向确认请求（只返回决定；目标集合由主进程持有）。 */
+    replyConfirm: (reply: TerminalConfirmReply): Promise<void> =>
+      ipcRenderer.invoke(TERMINAL_IPC.CONFIRM_REPLY, reply),
+    /** main → renderer：定向确认请求（关窗、退出、重载、移除项目）。 */
+    onConfirmRequest: (listener: (request: TerminalConfirmRequest) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, request: TerminalConfirmRequest): void =>
+        listener(request)
+      ipcRenderer.on(TERMINAL_IPC.CONFIRM_REQUEST, handler)
+      return () => {
+        ipcRenderer.off(TERMINAL_IPC.CONFIRM_REQUEST, handler)
+      }
+    },
+    /** main → renderer：协调流程结果（部分失败时提示重试入口）。 */
+    onCoordinatorResult: (listener: (result: TerminalCoordinatorResult) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, result: TerminalCoordinatorResult): void =>
+        listener(result)
+      ipcRenderer.on(TERMINAL_IPC.COORDINATOR_RESULT, handler)
+      return () => {
+        ipcRenderer.off(TERMINAL_IPC.COORDINATOR_RESULT, handler)
       }
     },
   },

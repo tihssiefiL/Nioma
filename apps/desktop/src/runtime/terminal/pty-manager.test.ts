@@ -12,6 +12,10 @@ class FakePty implements PtyHandle {
   resumed = 0
   killed = 0
   disposed = 0
+  killThrows = false
+  /** 模拟正常 kill：触发真实 exit 事件。 */
+  killEmitsExit = false
+  killExitCode = 0
 
   constructor(pid = 4242) {
     this.pid = pid
@@ -55,6 +59,8 @@ class FakePty implements PtyHandle {
 
   kill(): void {
     this.killed += 1
+    if (this.killThrows) throw new Error('kill failed')
+    if (this.killEmitsExit) this.emitExit(this.killExitCode)
   }
 
   emitData(data: string): void {
@@ -77,6 +83,7 @@ function createHarness(overrides: Partial<ConstructorParameters<typeof PtyManage
     highWaterBytes: 100,
     lowWaterBytes: 40,
     hardLimitBytes: 400,
+    closeGraceMs: 50,
     ...overrides,
   })
   return { manager, pty, events }
@@ -157,6 +164,7 @@ describe('PtyManager', () => {
       hardLimitBytes: 20,
     })
     manager.spawn(spawnInput)
+    pty.killEmitsExit = true
     pty.emitData('x'.repeat(21))
 
     expect(events.at(-1)).toEqual({
@@ -207,19 +215,106 @@ describe('PtyManager', () => {
     })
   })
 
-  it('closes an active terminal once and is idempotent afterwards', () => {
+  it('closes an active terminal once after real exit and is idempotent afterwards', async () => {
     const { manager, pty, events } = createHarness()
     manager.spawn(spawnInput)
-    expect(manager.close('term-1')).toEqual({ released: true })
+    pty.killEmitsExit = true
+    await expect(manager.close('term-1')).resolves.toEqual({ released: true })
     expect(pty.killed).toBe(1)
-    expect(events.at(-1)).toEqual({ kind: 'exit', id: 'term-1', lastSeq: 0, code: null })
-    // 重复关闭：幂等，不再产生事件
-    expect(manager.close('term-1')).toEqual({ released: true })
+    expect(events.at(-1)).toEqual({ kind: 'exit', id: 'term-1', lastSeq: 0, code: 0 })
+    // 重复关闭：幂等，不再产生事件或再次 kill
+    await expect(manager.close('term-1')).resolves.toEqual({ released: true })
     expect(events).toHaveLength(2)
+    expect(pty.killed).toBe(1)
     // 已结算后迟到的事件被忽略
     pty.emitData('late')
     pty.emitExit(0)
     expect(events).toHaveLength(2)
+  })
+
+  it('shares one close work for concurrent close calls', async () => {
+    const { manager, pty } = createHarness()
+    manager.spawn(spawnInput)
+    pty.killEmitsExit = true
+    const [a, b] = await Promise.all([manager.close('term-1'), manager.close('term-1')])
+    expect(a).toEqual({ released: true })
+    expect(b).toEqual({ released: true })
+    expect(pty.killed).toBe(1)
+    expect(manager.size()).toBe(0)
+  })
+
+  it('reports released=false and keeps the instance when exit is never confirmed', async () => {
+    vi.useFakeTimers()
+    try {
+      const { manager, pty, events } = createHarness({ closeGraceMs: 50 })
+      manager.spawn(spawnInput)
+      const promise = manager.close('term-1')
+      await vi.advanceTimersByTimeAsync(49)
+      expect(manager.has('term-1')).toBe(true)
+      await vi.advanceTimersByTimeAsync(2)
+      await expect(promise).resolves.toEqual({
+        released: false,
+        reason: 'TERMINAL_CLEANUP_TIMEOUT',
+      })
+      // 未能确认：实例保留可重试，且不伪装成自然退出
+      expect(events).toHaveLength(1)
+      expect(manager.has('term-1')).toBe(true)
+      expect(pty.killed).toBe(1)
+
+      // 退出事件迟到：结算该次关闭并只发一次 exit
+      const retry = manager.close('term-1')
+      pty.emitExit(143)
+      await expect(retry).resolves.toEqual({ released: true })
+      expect(events.at(-1)).toEqual({ kind: 'exit', id: 'term-1', lastSeq: 0, code: 143 })
+      expect(events).toHaveLength(2)
+      expect(manager.has('term-1')).toBe(false)
+      expect(pty.killed).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('treats a throwing kill as unconfirmed unless the process already exited', async () => {
+    vi.useFakeTimers()
+    try {
+      const { manager, pty } = createHarness({ closeGraceMs: 20 })
+      manager.spawn(spawnInput)
+      pty.killThrows = true
+      const first = manager.close('term-1')
+      await vi.advanceTimersByTimeAsync(25)
+      await expect(first).resolves.toEqual({
+        released: false,
+        reason: 'TERMINAL_CLEANUP_TIMEOUT',
+      })
+      expect(manager.has('term-1')).toBe(true)
+
+      // 自然退出已经发生：kill 抛错也不影响确认释放
+      pty.emitExit(0)
+      expect(manager.has('term-1')).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('emits the error event once and rejects input while reclaiming after the hard limit', async () => {
+    const { manager, pty, events } = createHarness({
+      flushBytes: 1000,
+      highWaterBytes: 100,
+      hardLimitBytes: 20,
+    })
+    manager.spawn(spawnInput)
+    pty.emitData('x'.repeat(21))
+    // kill 没有触发退出：保留实例直到确认，但拒绝输入
+    expect(events).toHaveLength(2)
+    expect(manager.has('term-1')).toBe(true)
+    expect(manager.write('term-1', 'input')).toEqual({
+      accepted: false,
+      reason: 'TERMINAL_CLOSED',
+    })
+    pty.emitExit(9)
+    // 退出迟到也不发第二份结算事件
+    expect(events).toHaveLength(2)
+    expect(manager.has('term-1')).toBe(false)
   })
 
   it('writes and resizes only while alive; rejects oversized writes', () => {
@@ -239,7 +334,7 @@ describe('PtyManager', () => {
       reason: 'TERMINAL_CLOSED',
     })
 
-    manager.close('term-1')
+    void manager.close('term-1')
     expect(manager.write('term-1', 'x')).toEqual({ accepted: false, reason: 'TERMINAL_CLOSED' })
     expect(manager.resize('term-1', 80, 24)).toBe(false)
   })

@@ -1077,6 +1077,10 @@ app.whenReady().then(() => {
       const contents = webContents.fromId(ownerId)
       if (contents && !contents.isDestroyed()) contents.send(TERMINAL_IPC.EVENT, event)
     },
+    isOwnerValid: (ownerId) => {
+      const contents = webContents.fromId(ownerId)
+      return Boolean(contents && !contents.isDestroyed())
+    },
   })
   registerTerminalIpc(terminalService)
   app.on('before-quit', () => {
