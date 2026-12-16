@@ -60,6 +60,10 @@ export interface GitRepoState {
   behind: number
   /** 是否配置了任何远端。 */
   hasRemote: boolean
+  /** 首次推送时优先选择 origin，否则使用第一个远端。 */
+  pushRemote?: string
+  /** 项目位于仓库子目录时，状态只统计当前目录。 */
+  scoped?: boolean
   operation?: GitOperation
 }
 
@@ -181,6 +185,16 @@ export interface GitCommitInput {
 }
 
 export type GitPullStrategy = 'ff-only' | 'merge' | 'rebase'
+
+export const GIT_PULL_FLAGS: Record<GitPullStrategy, string> = {
+  'ff-only': '--ff-only',
+  rebase: '--rebase',
+  merge: '--no-rebase',
+}
+export const GIT_FETCH_ARGS = ['fetch', '--all', '--prune'] as const
+export function gitStatusArgs(scoped = false): string[] {
+  return ['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', ...(scoped ? ['--', '.'] : [])]
+}
 
 export interface GitPullInput {
   strategy?: GitPullStrategy

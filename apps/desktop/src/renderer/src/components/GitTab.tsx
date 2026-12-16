@@ -13,7 +13,7 @@ import type {
   GitPreferences,
   GitStatus,
 } from '@nioma/protocol'
-import { DEFAULT_GIT_PREFERENCES } from '@nioma/protocol'
+import { DEFAULT_GIT_PREFERENCES, GIT_FETCH_ARGS, GIT_PULL_FLAGS, gitStatusArgs } from '@nioma/protocol'
 import { buildChangeTree, type ChangeTreeNode } from '../lib/change-tree'
 import { activeProjectIdAtom, projectsAtom, refreshProjectsAtom } from '../atoms/project-atoms'
 import { activeSessionIdAtom, createSessionAtom, modeAtom } from '../atoms/session-atoms'
@@ -34,8 +34,12 @@ import { repoStatusAtom } from './GitStatusBar'
 import { GitHistory } from './GitHistory'
 import { GitSplitDialog } from './GitSplitDialog'
 import { GitReview } from './GitReview'
-import { Button, Checkbox, Input, Menu, Modal, Textarea, confirm, notify } from '../ui'
+import { Button, Checkbox, Input, Menu, Modal, Textarea, Tooltip, confirm, notify } from '../ui'
 import type { MenuItem } from '../ui'
+
+function quoteGitArg(value: string): string {
+  return /^[a-zA-Z0-9_./-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'"
+}
 
 const STATE_LETTER: Record<GitFileState, string> = {
   modified: 'M',
@@ -860,51 +864,66 @@ export function GitTab(): React.JSX.Element {
     ]
   }
 
+  const pushCommand = !repo.upstream && prefs.pushSetUpstream && repo.pushRemote && repo.branch
+    ? `git push -u ${quoteGitArg(repo.pushRemote)} ${quoteGitArg(repo.branch)}`
+    : 'git push'
+  const syncActions = [
+    {
+      id: 'fetch', label: '获取', command: 'git ' + GIT_FETCH_ARGS.join(' '),
+      path: 'M5 17a4 4 0 0 1-.5-7.9 7 7 0 0 1 13.5-1A4.5 4.5 0 0 1 19 17M12 10v11m-4-4 4 4 4-4',
+      action: () => window.nioma.git.fetch(project.id),
+    },
+    {
+      id: 'pull', label: '拉取', command: 'git pull ' + GIT_PULL_FLAGS[prefs.pullStrategy],
+      path: 'M12 3v13m-5-5 5 5 5-5M5 21h14',
+      reason: !repo.upstream ? '当前分支没有上游，先推送一次' : '',
+      action: () => window.nioma.git.pull(project.id),
+    },
+    {
+      id: 'push', label: '推送', command: pushCommand,
+      path: 'M12 16V3m-5 5 5-5 5 5M5 21h14',
+      reason: !repo.hasRemote ? '仓库没有配置远端' : '',
+      action: () => window.nioma.git.push(project.id),
+    },
+    {
+      id: 'refresh', label: '刷新', command: 'git ' + gitStatusArgs(repo.scoped).join(' '),
+      detail: '同时执行 git log 和 git for-each-ref，更新历史和分支',
+      path: 'M20 4v6h-6M4 20v-6h6M4.5 9a8 8 0 0 1 14-2L20 10M4 14l1.5 3a8 8 0 0 0 14-2',
+      action: async () => {},
+    },
+  ]
+
   return (
     <div className="git-panel">
       <header className="git-head">
         <div className="git-head-row">
-          <span className="git-branch" title={repo.upstream ? `上游 ${repo.upstream}` : '没有设置上游'}>
-            <span aria-hidden="true">⑂</span> {repo.branch ?? 'detached HEAD'}
-          </span>
-          {repo.ahead > 0 ? <span className="git-ahead" title="领先上游的提交">↑{repo.ahead}</span> : null}
-          {repo.behind > 0 ? <span className="git-behind" title="落后上游的提交">↓{repo.behind}</span> : null}
-          <Button variant="ghost" className="git-manage" disabled={!!busy} onClick={() => setManager({ page: '验收' })}>Git 管理</Button>
           <Menu
             items={branchItems}
             label="切换或新建分支"
-            align="end"
+            triggerTitle={`${repo.branch ?? 'detached HEAD'} · ${repo.upstream ? '上游 ' + repo.upstream : '没有设置上游'}`}
             triggerClassName="git-head-menu"
+            triggerContent={<><span aria-hidden="true">⑂</span><span className="git-branch">{repo.branch ?? 'detached HEAD'}</span>⌄</>}
             disabled={busy !== null}
           />
-        </div>
-        <div className="git-sync-row">
-          <button
-            type="button"
-            className="ghost"
-            disabled={busy !== null}
-            onClick={() => void run('fetch', () => window.nioma.git.fetch(project.id))}
-          >
-            获取
-          </button>
-          <button
-            type="button"
-            className="ghost"
-            disabled={busy !== null || !repo.upstream}
-            title={repo.upstream ? '按偏好策略拉取' : '当前分支没有上游，先推送一次'}
-            onClick={() => void run('pull', () => window.nioma.git.pull(project.id))}
-          >
-            拉取{repo.behind > 0 ? ` ${repo.behind}` : ''}
-          </button>
-          <button
-            type="button"
-            className="ghost"
-            disabled={busy !== null || !repo.hasRemote}
-            title={repo.hasRemote ? '推送到上游' : '仓库没有配置远端'}
-            onClick={() => void run('push', () => window.nioma.git.push(project.id))}
-          >
-            推送{repo.ahead > 0 ? ` ${repo.ahead}` : ''}
-          </button>
+          {repo.ahead > 0 ? <span className="git-ahead" title="领先上游的提交">↑{repo.ahead}</span> : null}
+          {repo.behind > 0 ? <span className="git-behind" title="落后上游的提交">↓{repo.behind}</span> : null}
+          <Button variant="ghost" className="git-manage" disabled={!!busy} onClick={() => setManager({ page: '验收' })}>Git 管理</Button>
+          <div className="git-sync-row" role="group" aria-label="Git 同步">
+            {syncActions.map(({ id, label, command, path, action, reason, detail }) => (
+              <Tooltip key={id} placement="bottom" variant="detail" label={
+                <>{label} · <code>{command}</code>{(reason || detail) && <div>{reason || detail}</div>}</>
+              }>
+                <Button variant="ghost" className={`git-${id}`} aria-label={label}
+                  aria-description={[command, reason || detail].filter(Boolean).join('，')}
+                  disabled={busy !== null || !!reason} onClick={() => void run(id, action)}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                    strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d={path} />
+                  </svg>
+                </Button>
+              </Tooltip>
+            ))}
+          </div>
           <Menu
             items={[
               {
@@ -922,14 +941,6 @@ export function GitTab(): React.JSX.Element {
             label="更多同步操作"
             align="end"
           />
-          <button
-            type="button"
-            className="ghost git-refresh"
-            disabled={busy !== null}
-            onClick={() => void run('refresh', async () => {})}
-          >
-            刷新
-          </button>
         </div>
         {repo.operation ? (
           <div className="alert warn git-op-alert">

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { validateSplit } from './git-split'
 import { existsSync, mkdtempSync, realpathSync, rmSync, rmdirSync, readFileSync, statSync } from 'node:fs'
 import { isAbsolute, join, posix, relative, sep } from 'node:path'
-import { describeError } from '@nioma/protocol'
+import { describeError, GIT_FETCH_ARGS, GIT_PULL_FLAGS, gitStatusArgs } from '@nioma/protocol'
 import type {
   GitBranch,
   GitBranches,
@@ -40,6 +40,10 @@ const MAX_UNTRACKED_BYTES = 256_000
 const LOG_LIMIT = 60
 const LOCAL_TIMEOUT_MS = 30_000
 const NETWORK_TIMEOUT_MS = 120_000
+
+function preferredRemote(names: string[]): string | undefined {
+  return names.includes('origin') ? 'origin' : names[0]
+}
 
 export interface GitRunResult {
   code: number
@@ -492,11 +496,15 @@ export class GitService {
     const prefix = await this.projectPrefix(projectRoot)
     const parsed = await this.readStatus(projectRoot, prefix)
     const remotes = await runGit(projectRoot, ['remote'])
+    const names = remotes.code === 0 ? remotes.stdout.trim().split(/\r?\n/).filter(Boolean) : []
+    const pushRemote = preferredRemote(names)
     return {
       repo: {
         ...parsed.repo,
         ...(root ? { root } : {}),
-        hasRemote: remotes.code === 0 && remotes.stdout.trim().length > 0,
+        hasRemote: !!pushRemote,
+        ...(pushRemote ? { pushRemote } : {}),
+        ...(prefix ? { scoped: true } : {}),
       },
       files: parsed.files,
       counts: countChanges(parsed.files),
@@ -527,14 +535,7 @@ export class GitService {
     projectRoot: string,
     prefix = '',
   ): Promise<{ repo: GitRepoState; files: GitFileChange[] }> {
-    const result = await runGit(projectRoot, [
-      'status',
-      '--porcelain=v2',
-      '-z',
-      '--branch',
-      '--untracked-files=all',
-      ...(prefix ? ['--', '.'] : []),
-    ])
+    const result = await runGit(projectRoot, gitStatusArgs(!!prefix))
     if (result.code !== 0) fail(result)
     const parsed = parseStatusOutput(result.stdout)
     // porcelain v2 始终输出相对于仓库根的路径，面板与文件命令使用项目相对路径。
@@ -1059,7 +1060,7 @@ export class GitService {
   }
 
   async fetch(projectRoot: string): Promise<GitCommandResult> {
-    const result = await runGit(projectRoot, ['fetch', '--all', '--prune'], {
+    const result = await runGit(projectRoot, [...GIT_FETCH_ARGS], {
       timeoutMs: NETWORK_TIMEOUT_MS,
     })
     if (result.code !== 0) networkFailure(result)
@@ -1068,10 +1069,7 @@ export class GitService {
 
   async pull(projectRoot: string, input: GitPullInput, prefs: GitPreferences): Promise<GitCommandResult> {
     const strategy: GitPullStrategy = input.strategy ?? prefs.pullStrategy
-    const args = ['pull']
-    if (strategy === 'ff-only') args.push('--ff-only')
-    else if (strategy === 'rebase') args.push('--rebase')
-    else args.push('--no-rebase')
+    const args = ['pull', GIT_PULL_FLAGS[strategy]]
     const result = await runGit(projectRoot, args, { timeoutMs: NETWORK_TIMEOUT_MS })
     if (result.code !== 0) networkFailure(result)
     return {
@@ -1097,9 +1095,9 @@ export class GitService {
         throw new Error(describeError('GIT_COMMAND_FAILED', '当前分支没有上游，先在偏好里允许自动设置'))
       }
       const remotes = await this.remotes(projectRoot)
-      const remote = remotes.find((item) => item.name === 'origin') ?? remotes[0]
+      const remote = preferredRemote(remotes.map((item) => item.name))
       if (!remote) throw new Error(describeError('GIT_NETWORK', '仓库没有配置远端'))
-      args.push('-u', remote.name, branch)
+      args.push('-u', remote, branch)
     }
     const result = await runGit(projectRoot, args, { timeoutMs: NETWORK_TIMEOUT_MS })
     if (result.code !== 0) networkFailure(result)

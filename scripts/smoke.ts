@@ -1103,6 +1103,19 @@ try {
   await review.getByRole('button', { name: '新建项目', exact: true }).click()
   await review.getByText('从已有文件夹创建', { exact: true }).click()
   await review.getByRole('tab', { name: 'Git', exact: true }).click()
+  const sync = review.locator('.git-head-row .git-sync-row')
+  const currentBranch = git('branch', '--show-current').trim()
+  for (const [name, command] of [
+    ['获取', 'git fetch --all --prune'],
+    ['拉取', 'git pull --ff-only'],
+    ['推送', 'git push -u origin ' + currentBranch],
+    ['刷新', 'git status --porcelain=v2 -z --branch --untracked-files=all'],
+  ] as const) {
+    const button = sync.getByRole('button', { name, exact: true })
+    await button.locator('svg').waitFor()
+    await button.hover()
+    await review.locator('.ui-tooltip').getByText(command, { exact: true }).waitFor()
+  }
   await review.locator('.git-file-main').filter({ hasText: 'demo.ts' }).click()
   await review.locator('.review-code .tok-keyword').first().waitFor()
   await review.getByRole('button', { name: '左右对比' }).click()

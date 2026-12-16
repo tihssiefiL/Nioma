@@ -118,6 +118,9 @@ export { collectChildSessionIds } from './project'
 export {
   assertGitPreferences,
   DEFAULT_GIT_PREFERENCES,
+  GIT_FETCH_ARGS,
+  GIT_PULL_FLAGS,
+  gitStatusArgs,
   GIT_CUSTOM_INSTRUCTIONS_LIMIT,
   GIT_IPC,
   GIT_MESSAGE_LANGUAGES,

@@ -8429,15 +8429,17 @@ body.is-resizing .workspace {
   min-width: 0;
 }
 
-.git-branch {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.git-head-row .git-head-menu {
+  width: auto;
   min-width: 0;
-  overflow: hidden;
+  gap: 3px;
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
+}
+
+.git-branch {
+  overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -8453,23 +8455,21 @@ body.is-resizing .workspace {
   font-variant-numeric: tabular-nums;
 }
 
-.git-head-menu {
-  margin-left: auto;
+.git-head-row > :not(.git-head-menu) {
+  flex-shrink: 0;
 }
 
 .git-sync-row {
   display: flex;
-  gap: 4px;
-}
-
-.git-sync-row button {
-  flex: 0 0 auto;
-  padding: 2px 8px;
-  font-size: 12px;
-}
-
-.git-refresh {
   margin-left: auto;
+}
+
+.git-sync-row .ui-button {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
 }
 
 .git-op-alert {
