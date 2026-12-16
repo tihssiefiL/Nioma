@@ -304,6 +304,14 @@ export const quitHoldMsAtom = atom<number>(preloadedPrefs()?.quitHoldMs ?? DEFAU
 export const searchOpenAtom = atom<boolean>(false)
 
 /**
+ * 划词工具条「在对话中搜索」预填的一次性关键词。
+ *
+ * 打开弹层时消费一次并清空：用户关掉搜索再按 ⌘F 打开，看到的应是空白搜索框，
+ * 而不是上一次划词的关键词。
+ */
+export const searchQuerySeedAtom = atom<string | null>(null)
+
+/**
  * 检索结果要跳到的那一轮。
  *
  * 单独用一个 atom 而不是塞进消息状态：跳转是一次性意图，ChatView 滚过去之后

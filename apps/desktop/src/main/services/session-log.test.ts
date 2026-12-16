@@ -627,3 +627,48 @@ describe('SessionLog · per-turn model', () => {
     expect(log.readTurns('default')[0]?.modelId).toBeUndefined()
   })
 })
+
+describe('SessionLog · selection quotes', () => {
+  it('persists quotes with the turn and reads them back', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', '解释一下这句', [], [], {
+      quotes: [
+        {
+          text: '上一轮回答里的结论',
+          role: 'assistant',
+          turnId: 't0',
+          turnNumber: 1,
+        },
+      ],
+    })
+    log.appendTurnEnd('default', { id: 't1', text: '好的', status: 'done', changes: [] })
+
+    expect(log.readTurns('default')[0]?.quotes).toEqual([
+      {
+        text: '上一轮回答里的结论',
+        role: 'assistant',
+        turnId: 't0',
+        turnNumber: 1,
+      },
+    ])
+  })
+
+  it('keeps quotes on an interrupted turn instead of dropping them', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', '解释一下这句', [], [], {
+      quotes: [{ text: '中断前引用的原文', role: 'user', turnNumber: 2 }],
+    })
+
+    expect(log.readTurns('default')[0]?.quotes).toEqual([
+      { text: '中断前引用的原文', role: 'user', turnNumber: 2 },
+    ])
+  })
+
+  it('omits quotes when the turn quoted nothing', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello')
+    log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
+
+    expect(log.readTurns('default')[0]?.quotes).toBeUndefined()
+  })
+})

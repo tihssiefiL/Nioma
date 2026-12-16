@@ -31,6 +31,13 @@ function excerptOf(message: ChatMessage): string {
     const label = first ? first.label || first.selector : '元素'
     return picked.length === 1 ? `看这个元素：${label}` : `看这 ${picked.length} 个元素：${label} 等`
   }
+  const quotes = message.quotes ?? []
+  if (quotes.length > 0) {
+    const first = quotes[0]
+    const text = first ? first.text.replace(/\s+/g, ' ').trim() : ''
+    if (text) return `引用：${text}`
+    return quotes.length === 1 ? '1 段引用' : `${quotes.length} 段引用`
+  }
   if (message.attachments && message.attachments.length > 0) {
     return `${message.attachments.length} 个附件`
   }

@@ -4,6 +4,7 @@ import type {
   ContextUsage,
   PickedElementRef,
   RuntimeEvent,
+  SelectionQuote,
   ToolStep,
   TurnRecord,
 } from '@nioma/protocol'
@@ -166,6 +167,8 @@ export function appendUserTurn(
   pickedElements?: PickedElementRef[],
   /** 发送时选中的模型；`run.started` 到达后会用 runtime 回报的权威值覆盖。 */
   modelId?: string,
+  /** 用户划词引用的原文；随乐观回显一起出现，历史恢复时也从 turn 记录还原。 */
+  quotes?: SelectionQuote[],
 ): SessionChatState {
   const next = [...state.messages]
   next.push(
@@ -177,6 +180,7 @@ export function appendUserTurn(
       ...(attachments.length > 0 ? { attachments } : {}),
       // 元素跟消息一起存：历史记录要能回答「当时指的是哪个元素」。
       ...(pickedElements && pickedElements.length > 0 ? { pickedElements } : {}),
+      ...(quotes && quotes.length > 0 ? { quotes } : {}),
     },
     {
       id: `a-${turnId}`,
@@ -494,6 +498,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
         ...(event.pickedElements && event.pickedElements.length > 0
           ? { pickedElements: event.pickedElements }
           : {}),
+        ...(event.quotes && event.quotes.length > 0 ? { quotes: event.quotes } : {}),
       },
       {
         id: `a-${event.runId}`,
@@ -691,6 +696,7 @@ function turnsToMessages(turns: readonly TurnRecord[]): ChatMessage[] {
       turnId: turn.id,
       ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
       ...(turn.pickedElements?.length ? { pickedElements: turn.pickedElements } : {}),
+      ...(turn.quotes?.length ? { quotes: turn.quotes } : {}),
       ...(turn.advisor ? { advisor: turn.advisor } : {}),
       ...(turn.source === 'worker' ? { source: 'worker' as const } : {}),
     },

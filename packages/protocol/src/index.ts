@@ -70,6 +70,15 @@ export type { ShortcutDefinition, ShortcutId, ShortcutScope } from './shortcuts'
 export { CLIPBOARD_IPC } from './clipboard'
 export type { ClipboardIpcChannel } from './clipboard'
 export {
+  clampSelectionQuoteText,
+  MAX_SELECTION_QUOTE_CHARS,
+  MAX_SELECTION_QUOTES,
+  normalizeSelectionQuoteText,
+  sanitizeSelectionQuotes,
+  selectionQuoteSourceLabel,
+} from './quote'
+export type { SelectionQuote } from './quote'
+export {
   appendShellOutput,
   beginShellCommand,
   emptyShellHistory,

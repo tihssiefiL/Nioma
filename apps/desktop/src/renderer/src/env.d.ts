@@ -49,6 +49,7 @@ import type {
   MemoryItem,
   PickedElement,
   SelectedElementRequest,
+  SelectionQuote,
   PageViewLayout,
   PageViewState,
   DiagnosticsReport,
@@ -122,6 +123,8 @@ declare global {
           selectedElements?: SelectedElementRequest[] | null,
           /** `#专家` 单轮引用：先咨询这位专家，再由主 Agent 实施。 */
           expertId?: string,
+          /** 用户从对话中划词引用的原文（可多段），随本轮提示词注入。 */
+          selectedQuotes?: SelectionQuote[],
         ): Promise<AgentSendResult>
         /** 停止一个会话的运行（连带它的子会话）；不传则停全部。 */
         stop(sessionId?: string): Promise<void>

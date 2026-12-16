@@ -3,6 +3,7 @@ import type { AttachmentInfo, RuntimeAttachment } from './attachment'
 import type { InteractionRequest } from './interaction'
 import type { McpRunPlan } from './mcp'
 import type { PickedElementRef } from './page'
+import type { SelectionQuote } from './quote'
 import type { SessionMode } from './project'
 import type { ShellCommandEndStatus, ShellCommandSource } from './shell'
 
@@ -275,6 +276,8 @@ export type RuntimeEvent =
       attachments: AttachmentInfo[]
       /** 用户点选的页面元素（含批注）；来自 turn/start，刷新后重建用户消息用。 */
       pickedElements?: PickedElementRef[]
+      /** 用户从对话中划选的引用原文；来自 turn/start，刷新后重建用户消息用。 */
+      quotes?: SelectionQuote[]
       startedAt: number
       /** 本轮实际使用的模型 id；同样取自 turn/start，刷新后气泡仍能标注。 */
       modelId?: string

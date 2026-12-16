@@ -5,7 +5,9 @@ import { getDefaultStore } from 'jotai'
 import type { ChannelPublic, SessionInfo } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { sessionChatsAtom } from '../atoms/chat-atoms'
+import { quoteDraftsStoreAtom } from '../atoms/quote-drafts'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
+import { createSessionChat } from '../lib/chat-reducer'
 import { ChatView } from './ChatView'
 
 /**
@@ -141,6 +143,7 @@ beforeEach(() => {
   store.set(projectsAtom, [])
   store.set(activeProjectIdAtom, null)
   store.set(modeAtom, 'agent')
+  store.set(quoteDraftsStoreAtom, {})
 })
 
 afterEach(() => {
@@ -318,6 +321,121 @@ describe('ChatView drafts', () => {
     // 切回来：会话一自己的草稿还在。
     store.set(activeSessionIdAtom, 's1')
     await waitFor(() => expect(input.value).toBe('会话一的草稿'))
+  })
+})
+
+describe('ChatView selection quotes', () => {
+  it('shows quote chips, sends quotes with the turn and clears them after success', async () => {
+    const { send } = installBridge()
+    getDefaultStore().set(quoteDraftsStoreAtom, {
+      s1: [
+        {
+          id: 'q1',
+          text: '被引用的原文',
+          role: 'assistant',
+          turnId: 't0',
+          turnNumber: 1,
+        },
+      ],
+    })
+    const { container } = render(<ChatView />)
+
+    expect(await screen.findByText('被引用的原文')).toBeTruthy()
+    expect(container.querySelector('.quote-chip')).not.toBeNull()
+
+    const input = (await screen.findByPlaceholderText(/输入任务/)) as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: '解释一下' } })
+    fireEvent.click(await screen.findByLabelText('发送'))
+
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledWith(
+        '解释一下',
+        's1',
+        [],
+        [],
+        undefined,
+        undefined,
+        [{ text: '被引用的原文', role: 'assistant', turnId: 't0', turnNumber: 1 }],
+      ),
+    )
+    await waitFor(() => expect(container.querySelector('.quote-chip')).toBeNull())
+    // 发出的用户气泡里保留引用块，不只留在输入区草稿里。
+    expect(container.querySelector('.message-quote-text')?.textContent).toBe('被引用的原文')
+  })
+
+  it('allows sending a quote alone and asks Nioma to explain the quoted text', async () => {
+    const { send } = installBridge()
+    getDefaultStore().set(quoteDraftsStoreAtom, {
+      s1: [{ id: 'q1', text: '只有引用没有正文', role: 'user', turnNumber: 2 }],
+    })
+    const { container } = render(<ChatView />)
+
+    const button = (await waitFor(() => {
+      const found = container.querySelector('.composer-send')
+      expect(found).not.toBeNull()
+      return found as HTMLButtonElement
+    }))
+    await waitFor(() => expect(button.disabled).toBe(false))
+    fireEvent.click(button)
+
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledWith(
+        '请围绕我引用的内容展开说明。',
+        's1',
+        [],
+        [],
+        undefined,
+        undefined,
+        [{ text: '只有引用没有正文', role: 'user', turnNumber: 2 }],
+      ),
+    )
+  })
+
+  it('quotes the whole message from the bubble action placed right of copy', async () => {
+    installBridge()
+    const chat = createSessionChat()
+    chat.loaded = true
+    chat.messages = [
+      { id: 'u-t1', role: 'user', text: '用户提问', turnId: 't1' },
+      { id: 'a-t1', role: 'assistant', text: '助手的回答全文', status: 'done', turnId: 't1' },
+    ]
+    getDefaultStore().set(sessionChatsAtom, new Map([['s1', chat]]))
+    const { container } = render(<ChatView />)
+
+    // 气泡操作条的顺序：复制 → 引用 → 分叉 → 重做。
+    const assistantActions = container.querySelectorAll('.message-actions')[1]
+    const labels = Array.from(assistantActions?.querySelectorAll('button') ?? []).map(
+      (button) => button.getAttribute('aria-label'),
+    )
+    expect(labels).toEqual(['复制', '引用这条消息', '从这轮分叉', '重做这一轮'])
+
+    const quoteButtons = screen.getAllByLabelText('引用这条消息')
+    expect(quoteButtons).toHaveLength(2)
+    fireEvent.click(quoteButtons[1]!)
+
+    expect(container.querySelector('.quote-chip')?.textContent).toContain('助手的回答全文')
+    expect(container.querySelector('.quote-chip-source')?.textContent).toContain('Nioma · 第 1 轮')
+  })
+
+  it('renders quoted excerpts restored from history', async () => {
+    installBridge()
+    const chat = createSessionChat()
+    chat.loaded = true
+    chat.messages = [
+      {
+        id: 'u-t1',
+        role: 'user',
+        text: '解释一下',
+        turnId: 't1',
+        quotes: [{ text: '历史回复里的原文', role: 'assistant', turnId: 't0', turnNumber: 1 }],
+      },
+      { id: 'a-t1', role: 'assistant', text: '好的', turnId: 't1', status: 'done' },
+    ]
+    getDefaultStore().set(sessionChatsAtom, new Map([['s1', chat]]))
+    const { container } = render(<ChatView />)
+
+    expect(container.querySelector('.message-quote-text')?.textContent).toBe('历史回复里的原文')
+    expect(container.querySelector('.message-quote-source')?.textContent).toContain('Nioma · 第 1 轮')
   })
 })
 

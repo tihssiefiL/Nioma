@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useAtom, useSetAtom } from 'jotai'
+import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { SessionSearchHit, SessionSearchResult } from '@nioma/protocol'
 import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
 import { activeProjectIdAtom } from '../atoms/project-atoms'
-import { focusTurnAtom, searchOpenAtom } from '../atoms/ui-atoms'
+import { focusTurnAtom, searchOpenAtom, searchQuerySeedAtom } from '../atoms/ui-atoms'
 import { Input, Modal } from '../ui'
 
 const FIELD_LABEL: Record<SessionSearchHit['field'], string> = {
@@ -24,6 +24,8 @@ const SEARCH_DEBOUNCE_MS = 180
  */
 export function SearchDialog(): React.JSX.Element | null {
   const [open, setOpen] = useAtom(searchOpenAtom)
+  const searchSeed = useAtomValue(searchQuerySeedAtom)
+  const setSearchSeed = useSetAtom(searchQuerySeedAtom)
   const setActiveId = useSetAtom(activeSessionIdAtom)
   const setMode = useSetAtom(modeAtom)
   const setActiveProject = useSetAtom(activeProjectIdAtom)
@@ -34,17 +36,22 @@ export function SearchDialog(): React.JSX.Element | null {
   const [busy, setBusy] = useState(false)
   const [active, setActive] = useState(0)
   const inputRef = useRef<HTMLInputElement | null>(null)
+  // 用 ref 读取种子：清空种子会触发重渲染，不应让打开弹层的初始化 effect 再跑一遍。
+  const seedRef = useRef(searchSeed)
+  seedRef.current = searchSeed
 
   useEffect(() => {
     if (!open) return
-    setQuery('')
+    const seed = seedRef.current ?? ''
+    setQuery(seed)
     setResult(null)
     setActive(0)
     setMoreRounds(0)
+    if (seedRef.current !== null) setSearchSeed(null)
     // 弹层出现后直接可输入，不用再点一下输入框。
     const timer = window.setTimeout(() => inputRef.current?.focus(), 30)
     return () => window.clearTimeout(timer)
-  }, [open])
+  }, [open, setSearchSeed])
 
   useEffect(() => {
     const needle = query.trim()

@@ -1,9 +1,10 @@
-import type {
-  SearchField,
-  SessionInfo,
-  SessionSearchHit,
-  SessionSearchResult,
-  TurnRecord,
+import {
+  selectionQuoteSourceLabel,
+  type SearchField,
+  type SessionInfo,
+  type SessionSearchHit,
+  type SessionSearchResult,
+  type TurnRecord,
 } from '@nioma/protocol'
 import type { ProjectSessionStore } from './project-session-store'
 import type { SessionLog } from './session-log'
@@ -200,6 +201,11 @@ export function exportSessionMarkdown(deps: SessionSearchDeps, sessionId: string
     const at = new Date(turn.startedAt).toLocaleString('zh-CN')
     lines.push(`## 第 ${index + 1} 轮 · ${at} · ${statusLabel(turn.status)}`, '')
     lines.push('**你**', '')
+    for (const [quoteIndex, quoted] of (turn.quotes ?? []).entries()) {
+      lines.push(`> **引用 ${quoteIndex + 1} · ${selectionQuoteSourceLabel(quoted)}**`)
+      lines.push(...quote(quoted.text))
+      lines.push('')
+    }
     lines.push(...quote(turn.input))
     lines.push('')
     lines.push('**Nioma**', '')

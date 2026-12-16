@@ -242,6 +242,18 @@ describe('export', () => {
     const h = harness()
     expect(() => exportSessionMarkdown({ store: h.store, log: h.log }, 'missing')).toThrow('会话不存在')
   })
+
+  it('exports quoted excerpts with their source', () => {
+    const h = harness()
+    h.log.appendTurnStart(h.session.id, 't1', '解释一下这句', [], [], {
+      quotes: [{ text: '被引用的原文', role: 'assistant', turnId: 't0', turnNumber: 1 }],
+    })
+    h.log.appendTurnEnd(h.session.id, { id: 't1', text: '好的', status: 'done', changes: [] })
+
+    const markdown = exportSessionMarkdown({ store: h.store, log: h.log }, h.session.id)
+    expect(markdown).toContain('> **引用 1 · Nioma · 第 1 轮**')
+    expect(markdown).toContain('> 被引用的原文')
+  })
 })
 
 describe('searchSessions per-session cap', () => {

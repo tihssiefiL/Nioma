@@ -1627,6 +1627,7 @@ button.danger:hover {
 /* Scoped through .message-foot so these beat button.ghost (0,1,1); bare
    .message-copy (0,1,0) lost to it and rendered at 14px with 2px/8px padding. */
 .message-foot .message-copy,
+.message-foot .message-quote-action,
 .message-foot .message-fork,
 .message-foot .message-rewind {
   display: flex;
@@ -1636,6 +1637,7 @@ button.danger:hover {
 }
 
 .message-foot .message-copy:hover,
+.message-foot .message-quote-action:hover,
 .message-foot .message-fork:hover,
 .message-foot .message-rewind:hover {
   color: var(--text-secondary);
@@ -9428,6 +9430,161 @@ body.is-resizing .workspace {
   padding-left: 6px;
   border-left: 1px solid var(--border);
   color: var(--text);
+}
+
+/* --- 划词引用：消息气泡里的引用块、输入区草稿与划词工具条 --- */
+.message-quotes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.message-quote {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border-info-soft);
+  border-left: 3px solid var(--accent);
+  border-radius: 4px 8px 8px 4px;
+  background: var(--bg-info-soft);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.message-quote-source {
+  color: var(--text-muted);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+}
+
+.message-quote-text {
+  display: block;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.quote-chip {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.quote-chip-bar {
+  flex: none;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.quote-chip-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.quote-chip-source {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.quote-chip-text {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.quote-chip-remove {
+  flex: none;
+  align-self: flex-start;
+  padding: 0 3px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.quote-chip-remove:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.quote-chip-remove:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.selection-toolbar {
+  position: fixed;
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--border-hover);
+  border-radius: 10px;
+  background: var(--bg-card);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  color: var(--text-button);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.selection-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.selection-action:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.selection-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.selection-action.primary {
+  background: var(--bg-accent-soft);
+  color: var(--accent);
+}
+
+.selection-action.primary:hover {
+  background: var(--accent);
+  color: var(--text-on-accent);
 }
 
 /* 提案正文：模型输出里常有换行，默认的 white-space 会把它们折掉，长段就糊成一块。

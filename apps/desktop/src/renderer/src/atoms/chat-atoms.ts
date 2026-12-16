@@ -2,6 +2,7 @@ import { atom, getDefaultStore } from 'jotai'
 import type {
   AttachmentInfo,
   PickedElementRef,
+  SelectionQuote,
   ChangedFile,
   RuntimeEvent,
   ToolStep,
@@ -40,6 +41,8 @@ export interface ChatMessage {
    * 用户自己回头看也不知道当时指的是哪个元素。
    */
   pickedElements?: PickedElementRef[]
+  /** 用户从对话中划选并引用的原文；随消息保存，历史与重试都能看出引用了哪段。 */
+  quotes?: SelectionQuote[]
   /** File changes produced by this assistant turn; restored with history. */
   changes?: ChangedFile[]
   /** 模型用 present 声明的交付物；与 changes 对账后展示，不在这里合并。 */

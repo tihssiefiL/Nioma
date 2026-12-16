@@ -16,6 +16,7 @@ import {
   type TurnInteraction,
   type TurnPlan,
   type PickedElementRef,
+  type SelectionQuote,
   type TurnRecord,
   type TurnThinking,
   type Usage,
@@ -29,6 +30,8 @@ interface TurnStartEvent {
   attachments?: AttachmentInfo[]
   /** 用户点选的页面元素（含批注）；随轮次落盘，刷新后历史里仍能看到。 */
   pickedElements?: PickedElementRef[]
+  /** 用户从对话中划选并引用的原文；随轮次落盘，刷新后历史里仍能看到。 */
+  quotes?: SelectionQuote[]
   /**
    * 这一轮实际使用的模型 id。
    *
@@ -271,7 +274,12 @@ export class SessionLog {
     input: string,
     attachments: AttachmentInfo[] = [],
     pickedElements: PickedElementRef[] = [],
-    meta: { modelId?: string; advisor?: { expertName: string; advice: string }; source?: 'worker' } = {},
+    meta: {
+      modelId?: string
+      advisor?: { expertName: string; advice: string }
+      source?: 'worker'
+      quotes?: SelectionQuote[]
+    } = {},
   ): void {
     this.append(sessionId, {
       type: 'turn/start',
@@ -279,6 +287,7 @@ export class SessionLog {
       input,
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(pickedElements.length > 0 ? { pickedElements } : {}),
+      ...(meta.quotes && meta.quotes.length > 0 ? { quotes: meta.quotes } : {}),
       ...(meta.modelId ? { modelId: meta.modelId } : {}),
       ...(meta.advisor ? { advisor: meta.advisor } : {}),
       ...(meta.source ? { source: meta.source } : {}),
@@ -479,6 +488,7 @@ export class SessionLog {
         input: string
         attachments?: AttachmentInfo[]
         pickedElements?: PickedElementRef[]
+        quotes?: SelectionQuote[]
         modelId?: string
         advisor?: { expertName: string; advice: string }
         source?: 'worker'
@@ -502,6 +512,7 @@ export class SessionLog {
           input: event.input,
           ...(event.attachments ? { attachments: event.attachments } : {}),
           ...(event.pickedElements ? { pickedElements: event.pickedElements } : {}),
+          ...(event.quotes ? { quotes: event.quotes } : {}),
           ...(event.modelId ? { modelId: event.modelId } : {}),
           ...(event.advisor ? { advisor: event.advisor } : {}),
           ...(event.source === 'worker' ? { source: 'worker' as const } : {}),
@@ -594,6 +605,7 @@ export class SessionLog {
           input: start.input,
           attachments: start.attachments ?? [],
           ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
+          ...(start.quotes ? { quotes: start.quotes } : {}),
           ...(start.modelId ? { modelId: start.modelId } : {}),
           ...(start.advisor ? { advisor: start.advisor } : {}),
           ...(start.source ? { source: start.source } : {}),
@@ -635,6 +647,7 @@ export class SessionLog {
         input: start?.input ?? '',
         attachments: start?.attachments ?? [],
         ...(start?.pickedElements ? { pickedElements: start.pickedElements } : {}),
+        ...(start?.quotes ? { quotes: start.quotes } : {}),
         ...(start?.modelId ? { modelId: start.modelId } : {}),
         ...(start?.advisor ? { advisor: start.advisor } : {}),
         ...(start?.source ? { source: start.source } : {}),

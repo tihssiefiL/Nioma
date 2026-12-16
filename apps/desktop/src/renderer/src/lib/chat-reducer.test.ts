@@ -133,6 +133,23 @@ describe('appendUserTurn · picked element', () => {
   })
 })
 
+describe('appendUserTurn · selection quotes', () => {
+  it('keeps quoted excerpts on the user message', () => {
+    const quotes = [
+      { text: '被引用的原文', role: 'assistant' as const, turnId: 't0', turnNumber: 1 },
+    ]
+    const state = appendUserTurn(createSessionChat(), '解释一下', 'run-11', [], undefined, undefined, quotes)
+    const userMessage = state.messages.find((message) => message.role === 'user')
+    expect(userMessage?.quotes).toEqual(quotes)
+  })
+
+  it('omits quotes when nothing was quoted', () => {
+    const state = appendUserTurn(createSessionChat(), '你好', 'run-12')
+    const userMessage = state.messages.find((message) => message.role === 'user')
+    expect(userMessage?.quotes).toBeUndefined()
+  })
+})
+
 describe('chat-reducer live events', () => {
   it('appends user echo + streaming placeholder keyed by run id', () => {
     const state = appendUserTurn(createSessionChat(), '你好', 'run-1')
@@ -341,6 +358,22 @@ describe('chat-reducer reload recovery (run.snapshot)', () => {
       ...extra,
     }
   }
+
+  it('restores quoted excerpts from both history and a live snapshot', () => {
+    const quotes = [
+      { text: '历史里的引用', role: 'user' as const, turnId: 't0', turnNumber: 2 },
+    ]
+    const history = applyHistory(createSessionChat(), [{ ...turn('t-1'), quotes }])
+    expect(history.messages[0]?.quotes).toEqual(quotes)
+
+    const snap = applyEvent(
+      createSessionChat(),
+      snapshot('run-1', { quotes: [{ text: '快照里的引用', role: 'assistant', turnNumber: 3 }] }),
+    )
+    expect(snap.messages[0]?.quotes).toEqual([
+      { text: '快照里的引用', role: 'assistant', turnNumber: 3 },
+    ])
+  })
 
   it('rebuilds the live turn from a snapshot after a renderer reload', () => {
     const state = applyEvent(createSessionChat(), snapshot('run-1', { thinking: '先看日志' }))

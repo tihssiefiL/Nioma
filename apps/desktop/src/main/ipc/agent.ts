@@ -4,6 +4,8 @@ import {
   normalizeMcpSessionChoice,
   pickChannelModel,
   providerRequiresKey,
+  sanitizeSelectionQuotes,
+  selectionQuoteSourceLabel,
 } from '@nioma/protocol'
 import type {
   AgentChannel,
@@ -164,6 +166,7 @@ export function registerAgentIpc(
       attachmentIds: unknown,
       selectedElement?: unknown,
       expertId?: unknown,
+      selectedQuotes?: unknown,
     ) => {
     if (typeof input !== 'string') throw new Error('消息不能为空')
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
@@ -184,8 +187,12 @@ export function registerAgentIpc(
             typeof (entry as { element?: { selector?: unknown } }).element?.selector === 'string',
         )
       : []
-    // 空文字但带了点选元素是合法的一轮：「就这些元素」本身就是诉求。
-    if (!input.trim() && selectedElements.length === 0) throw new Error('消息不能为空')
+    // 渲染层传上来的划词引用：形状与长度都在协议层收紧，内容原样注入提示词。
+    const selectionQuotes = sanitizeSelectionQuotes(selectedQuotes)
+    // 空文字但带了点选元素或引用是合法的一轮：「就这些内容」本身就是诉求。
+    if (!input.trim() && selectedElements.length === 0 && selectionQuotes.length === 0) {
+      throw new Error('消息不能为空')
+    }
 
     const session = store.getSession(sessionId)
     if (!session) throw new Error('会话不存在，请刷新会话列表')
@@ -313,6 +320,7 @@ export function registerAgentIpc(
       ...(referencePaths.length > 0 ? { referencePaths } : {}),
       // 点选的元素只对这一轮成立：它是「我说的就是这个」的强信号。
       ...(selectedElements.length > 0 ? { selectedElements } : {}),
+      ...(selectionQuotes.length > 0 ? { selectedQuotes: selectionQuotes } : {}),
     }
 
     // `#专家` 单轮引用：先让专家以只读子会话给出建议，再把建议作为顾问意见注入本轮。
@@ -338,6 +346,16 @@ export function registerAgentIpc(
             '【本次对话】',
             ...(boundProject ? [`- 项目：${boundProject.name}（${boundProject.root}）`] : []),
             `- 会话：${session.title}`,
+            ...(selectionQuotes.length > 0
+              ? [
+                  '',
+                  '【用户从对话中引用的原文】',
+                  ...selectionQuotes.map(
+                    (quote, index) =>
+                      `- 引用 ${index + 1}（${selectionQuoteSourceLabel(quote)}）：\n${quote.text}`,
+                  ),
+                ]
+              : []),
             '',
             '【用户这一轮的原话】',
             input.trim(),
@@ -433,6 +451,8 @@ export function registerAgentIpc(
         modelId: selectedModel,
         // 建议随轮次落盘：刷新后仍能看到这一轮参考了谁的意见。
         ...(advisorAdvice ? { advisor: advisorAdvice } : {}),
+        // 引用随轮次落盘：刷新后仍能看出这一轮引用了哪段原文。
+        ...(selectionQuotes.length > 0 ? { quotes: selectionQuotes } : {}),
       },
     )
 
@@ -526,6 +546,7 @@ export function registerAgentIpc(
       input: start.input,
       attachments: start.attachments ?? [],
       ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
+      ...(start.quotes ? { quotes: start.quotes } : {}),
       ...(start.modelId ? { modelId: start.modelId } : {}),
       startedAt: live.startedAt,
       text: live.text,

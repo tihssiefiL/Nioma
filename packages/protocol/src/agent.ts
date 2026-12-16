@@ -1,5 +1,6 @@
 import type { MemoryItem } from './memory'
 import type { SelectedElementRequest } from './page'
+import type { SelectionQuote } from './quote'
 import type { ReferencePathInfo } from './reference'
 import type { SkillMeta } from './skill'
 import type { SessionTaskItem, TodoItem } from './session'
@@ -106,6 +107,13 @@ export interface AgentContext {
    * 「那个红色的价格」这类没法唯一定位的描述。
    */
   selectedElements?: SelectedElementRequest[]
+  /**
+   * 用户从对话历史里划选并引用的原文（可多段）。
+   *
+   * 只对这一轮成立：它是「我问的是这段」的强信号，随本轮提示词注入，
+   * 不改变后续轮次的上下文。
+   */
+  selectedQuotes?: SelectionQuote[]
 }
 
 export const AGENT_IPC = {

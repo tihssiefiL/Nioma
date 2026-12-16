@@ -6,11 +6,17 @@ import type {
   ChannelPublic,
   FileNode,
   RevertFilePlan,
+  SelectionQuote,
   ToolStep,
   TurnDeliverable,
   TurnInteraction,
 } from '@nioma/protocol'
-import { AUTO_ALL_SIGNATURE } from '@nioma/protocol'
+import {
+  AUTO_ALL_SIGNATURE,
+  clampSelectionQuoteText,
+  MAX_SELECTION_QUOTES,
+  MAX_SELECTION_QUOTE_CHARS,
+} from '@nioma/protocol'
 import {
   getSessionChat,
   updateSessionChat,
@@ -56,6 +62,7 @@ import {
   mergeComposerDraftAtom,
   type PickedElementDraft,
   searchOpenAtom,
+  searchQuerySeedAtom,
   sidePanelCollapsedAtom,
 } from '../atoms/ui-atoms'
 import {
@@ -63,6 +70,13 @@ import {
   removeSessionPickedElementAtom,
   updateSessionPickedNoteAtom,
 } from '../atoms/picked-drafts'
+import {
+  addSessionQuoteDraftAtom,
+  clearSessionQuoteDraftsAtom,
+  quoteDraftsPayload,
+  removeSessionQuoteDraftAtom,
+  sessionQuoteDraftsAtom,
+} from '../atoms/quote-drafts'
 import { generatedPreviewTab, openPreviewTabAtom } from '../atoms/preview-atoms'
 import { changedFilePreviewTab } from '../lib/change-preview'
 import {
@@ -115,6 +129,8 @@ import { ChangeItems, TurnChanges } from './ChangeItems'
 import { RevertConflictDialog } from './RevertConflictDialog'
 import { ThinkingStepsFlow, TurnClock } from './ToolActivity'
 import { ComposerToolbar } from './ComposerToolbar'
+import { SelectionToolbar, type SelectionSnapshot } from './SelectionToolbar'
+import { ComposerQuoteChip, MessageQuotes } from './QuoteViews'
 import {
   AlertIcon,
   AttachIcon,
@@ -122,6 +138,7 @@ import {
   CheckIcon,
   CopyIcon,
   ForkIcon,
+  QuoteIcon,
   RewindIcon,
   SendIcon,
   StopIcon,
@@ -157,6 +174,17 @@ export function ChatView(): React.JSX.Element {
   const chat = useAtomValue(activeChatAtom)
   const messages = chat?.messages ?? EMPTY_MESSAGES
   const status = chat?.status ?? 'idle'
+  /** 每条消息所属的轮次序号（从 1 开始）；划词引用时随来源一起记下。 */
+  const turnNumbers = useMemo(() => {
+    const map = new Map<string, number>()
+    let ordinal = 0
+    for (const message of messages) {
+      if (message.role !== 'user') continue
+      ordinal += 1
+      if (message.turnId) map.set(message.turnId, ordinal)
+    }
+    return map
+  }, [messages])
   /** Manual or automatic summarization: the model is busy rewriting history,
    * so the composer is locked even when the run itself is idle. */
   const compacting = chat?.compacting ?? false
@@ -375,6 +403,11 @@ export function ChatView(): React.JSX.Element {
   const [referenceRequest, setReferenceRequest] = useAtom(composerReferenceAtom)
   // 点选的元素只带这一轮：发送后清掉，避免悄悄影响之后的对话。
   const [pickedDrafts, setPickedDrafts] = useAtom(sessionPickedDraftsAtom)
+  // 划词引用的原文同样只带这一轮；按会话保存草稿，切会话互不串。
+  const quoteDrafts = useAtomValue(sessionQuoteDraftsAtom)
+  const addQuoteDraft = useSetAtom(addSessionQuoteDraftAtom)
+  const removeQuoteDraft = useSetAtom(removeSessionQuoteDraftAtom)
+  const clearQuotesForSession = useSetAtom(clearSessionQuoteDraftsAtom)
 
   /**
    * 草稿变化就重绘页面标注：单选一个、多选多个，序号随列表自动重排。
@@ -707,6 +740,58 @@ export function ChatView(): React.JSX.Element {
   }
 
   const setSearchOpen = useSetAtom(searchOpenAtom)
+  const setSearchQuerySeed = useSetAtom(searchQuerySeedAtom)
+
+  /**
+   * 划词工具条的「引用到输入框」：把选区落成一条引用草稿并聚焦输入框。
+   * 超长选区按协议上限截断并提示；达到段数上限时不默默丢掉新选区。
+   */
+  function handleQuoteSelection(selection: SelectionSnapshot): void {
+    const { text, truncated } = clampSelectionQuoteText(selection.text)
+    if (!text) return
+    const result = addQuoteDraft({
+      text,
+      ...(selection.role ? { role: selection.role } : {}),
+      ...(selection.turnId ? { turnId: selection.turnId } : {}),
+      ...(selection.turnNumber ? { turnNumber: selection.turnNumber } : {}),
+    })
+    if (result === 'limit') {
+      pushMessage({
+        tone: 'warn',
+        text: `每轮最多引用 ${MAX_SELECTION_QUOTES} 段原文，先移除旧的再引用`,
+      })
+      return
+    }
+    if (result === 'duplicate') {
+      pushMessage({ tone: 'info', text: '这段原文已经在引用列表里了' })
+    } else if (truncated) {
+      pushMessage({
+        tone: 'info',
+        text: `引用的内容较长，只保留了前 ${MAX_SELECTION_QUOTE_CHARS} 字`,
+      })
+    }
+    requestAnimationFrame(() => {
+      const node = textareaRef.current
+      if (!node) return
+      node.focus()
+      const end = node.value.length
+      node.setSelectionRange(end, end)
+    })
+  }
+
+  /** 划词工具条的「在对话中搜索」：用选区第一行作为关键词打开搜索弹层。 */
+  function handleSearchSelection(text: string): void {
+    const firstLine =
+      text
+        .split('\n')
+        .map((line) => line.trim())
+        .find((line) => line.length > 0) ?? ''
+    const query = (firstLine || text.trim()).slice(0, 80)
+    if (!query) return
+    setSearchQuerySeed(query)
+    setSearchOpen(true)
+  }
+
   const [focusTurn, setFocusTurn] = useAtom(focusTurnAtom)
   const [exporting, setExporting] = useState(false)
   const [channels, setChannels] = useState<ChannelPublic[] | null>(null)
@@ -1075,6 +1160,19 @@ export function ChatView(): React.JSX.Element {
     copyTimer.current = window.setTimeout(() => setCopied(null), 1500)
   }
 
+  /** 把整条消息作为引用放进输入框，效果等同划词选中全文后点「引用到输入框」。 */
+  function quoteMessage(message: ChatMessage): void {
+    if (!message.text.trim()) return
+    const turnNumber = message.turnId ? turnNumbers.get(message.turnId) : undefined
+    handleQuoteSelection({
+      text: message.text,
+      role: message.role,
+      ...(message.turnId ? { turnId: message.turnId } : {}),
+      ...(turnNumber ? { turnNumber } : {}),
+      code: false,
+    })
+  }
+
   /**
    * 从这一轮分叉：源会话原样保留，新会话带走这一轮（含）之前的对话。
    *
@@ -1085,12 +1183,13 @@ export function ChatView(): React.JSX.Element {
   /**
    * 气泡底部的操作条。
    *
-   * 复制两条消息都有；分叉与重做只挂在 assistant 气泡上——它们处置的是「这一轮
-   * 的结果」，放在回复下方才不会读成「从这轮之前开始」。淡色常显、hover 加深，
-   * 与侧栏的行内动作保持一致。
+   * 复制与引用两条消息都有；分叉与重做只挂在 assistant 气泡上——它们处置的是
+   * 「这一轮的结果」，放在回复下方才不会读成「从这轮之前开始」。淡色常显、hover
+   * 加深，与侧栏的行内动作保持一致。
    */
   function renderMessageActions(message: ChatMessage): React.JSX.Element {
     const busy = status === 'streaming'
+    const canQuote = message.text.trim().length > 0
     const copyLabel =
       copied?.id === message.id
         ? copied.ok
@@ -1109,6 +1208,17 @@ export function ChatView(): React.JSX.Element {
             aria-label={copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制'}
           >
             {copied?.id === message.id ? (copied.ok ? <CheckIcon /> : <AlertIcon />) : <CopyIcon />}
+          </button>
+        </Tooltip>
+        <Tooltip label={canQuote ? '引用这条消息到输入框' : '这条消息没有可引用的文字'}>
+          <button
+            type="button"
+            className="ghost message-quote-action"
+            disabled={message.status === 'streaming' || !canQuote}
+            onClick={() => quoteMessage(message)}
+            aria-label="引用这条消息"
+          >
+            <QuoteIcon />
           </button>
         </Tooltip>
         {message.role === 'assistant' && message.turnId ? (
@@ -1419,8 +1529,8 @@ export function ChatView(): React.JSX.Element {
     if (childLocked) return
     // A seeded-but-unfinished `@` from Tab-continue must never reach the model.
     const text = stripDanglingMention(input).trim()
-    // 只点选了元素、没打字也应该能发：用户的意思是「就这个元素」。
-    if ((!text && pickedDrafts.length === 0) || attachmentBusy || compacting) return
+    // 只点选了元素或只划了引用、没打字也应该能发：用户的意思是「就这些内容」。
+    if ((!text && pickedDrafts.length === 0 && quoteDrafts.length === 0) || attachmentBusy || compacting) return
     const references = referenced.map((entry) => entry.token)
     setMention(null)
     escapedTokenRef.current = null
@@ -1439,9 +1549,12 @@ export function ChatView(): React.JSX.Element {
     attachments: AttachmentInfo[] = [],
     onlyDrafts?: PickedElementDraft[],
     originDraftKey?: string,
+    /** 重试历史轮次时带上当时引用的原文；缺省用当前输入区的引用草稿。 */
+    quotesOverride?: SelectionQuote[],
   ): Promise<void> {
     const drafts = onlyDrafts ?? pickedDrafts
-    if ((!text && drafts.length === 0) || status === 'streaming' || compacting || sendingRef.current || attachmentBusy) return
+    const quotesForTurn: SelectionQuote[] = quotesOverride ?? quoteDraftsPayload(quoteDrafts)
+    if ((!text && drafts.length === 0 && quotesForTurn.length === 0) || status === 'streaming' || compacting || sendingRef.current || attachmentBusy) return
 
     const sessionId = await ensureSession()
     // 首次建会话失败：草稿还在原桶里（没有提前清空），直接返回。
@@ -1468,7 +1581,9 @@ export function ChatView(): React.JSX.Element {
         text ||
         (drafts.length > 1
           ? `看看这 ${drafts.length} 处元素（页面上已按 1、2、3 标注）。`
-          : '看看这个元素。')
+          : drafts.length === 1
+            ? '看看这个元素。'
+            : '请围绕我引用的内容展开说明。')
       const elementRefs = drafts.map((draft) => ({
         selector: draft.element.selector,
         label: draft.element.componentChain[0] ?? draft.element.tag,
@@ -1501,33 +1616,46 @@ export function ChatView(): React.JSX.Element {
             attachments,
             elementRefs,
             selectedModelId || undefined,
+            quotesForTurn.length > 0 ? quotesForTurn : undefined,
           ),
           consultantName,
         ),
       )
-      const result = advisor
-        ? await window.nioma.agent.send(
-            outgoing,
-            sessionId,
-            referencedPaths,
-            attachments.map((attachment) => attachment.id),
-            elementPayload,
-            advisor.id,
-          )
-        : elementPayload
+      const attachmentIds = attachments.map((attachment) => attachment.id)
+      const result =
+        quotesForTurn.length > 0
           ? await window.nioma.agent.send(
               outgoing,
               sessionId,
               referencedPaths,
-              attachments.map((attachment) => attachment.id),
+              attachmentIds,
               elementPayload,
+              advisor?.id,
+              quotesForTurn,
             )
-          : await window.nioma.agent.send(
-              outgoing,
-              sessionId,
-              referencedPaths,
-              attachments.map((attachment) => attachment.id),
-            )
+          : advisor
+            ? await window.nioma.agent.send(
+                outgoing,
+                sessionId,
+                referencedPaths,
+                attachmentIds,
+                elementPayload,
+                advisor.id,
+              )
+            : elementPayload
+              ? await window.nioma.agent.send(
+                  outgoing,
+                  sessionId,
+                  referencedPaths,
+                  attachmentIds,
+                  elementPayload,
+                )
+              : await window.nioma.agent.send(
+                  outgoing,
+                  sessionId,
+                  referencedPaths,
+                  attachmentIds,
+                )
       if ('cancelled' in result) {
         // 用户在咨询阶段按了停止：这一轮没起跑，撤掉回显，把话放回输入框。
         updateSessionChat(sessionId, (state) => cancelPendingTurn(state, pendingId))
@@ -1549,6 +1677,7 @@ export function ChatView(): React.JSX.Element {
           setPickedDrafts([])
         }
       }
+      if (quotesForTurn.length > 0 && !quotesOverride) clearQuotesForSession(sessionId)
       updateSessionChat(sessionId, (state) =>
         // 发送时选中的模型先挂在乐观回显上；run.started 会用 runtime 回报的
         // 权威 modelId 覆盖它。
@@ -1589,7 +1718,12 @@ export function ChatView(): React.JSX.Element {
     const index = messages.findIndex((message) => message.id === assistantMessageId)
     if (index < 1) return
     const userMessage = messages[index - 1]
-    if (userMessage?.role !== 'user' || !userMessage.text) return
+    if (
+      userMessage?.role !== 'user' ||
+      (!userMessage.text && (userMessage.quotes?.length ?? 0) === 0)
+    ) {
+      return
+    }
     // Re-resolve @mentions against the current tree so a renamed file
     // surfaces as a broken chip instead of silently vanishing.
     const { resolved } = resolveMentions(userMessage.text, byPath)
@@ -1597,6 +1731,9 @@ export function ChatView(): React.JSX.Element {
       userMessage.text,
       resolved.map((entry) => entry.token),
       userMessage.attachments ?? [],
+      undefined,
+      undefined,
+      userMessage.quotes,
     )
   }
 
@@ -1770,7 +1907,11 @@ export function ChatView(): React.JSX.Element {
               key={message.id}
               className={`message ${message.role}`}
               data-message-id={message.id}
+              data-message-role={message.role}
               {...(message.turnId ? { 'data-turn-id': message.turnId } : {})}
+              {...(message.turnId && turnNumbers.get(message.turnId) !== undefined
+                ? { 'data-turn-number': turnNumbers.get(message.turnId) }
+                : {})}
             >
               <MessageAvatar role={message.role} />
               <div className="message-body">
@@ -1810,6 +1951,7 @@ export function ChatView(): React.JSX.Element {
                     </div>
                   </div>
                 ) : null}
+                {message.role === 'user' ? <MessageQuotes quotes={message.quotes} /> : null}
                 <div className={`message-text${message.role === 'assistant' ? ' markdown' : ''}`}>
                   {message.role === 'assistant' ? (
                     message.text ? (
@@ -1831,10 +1973,12 @@ export function ChatView(): React.JSX.Element {
                     )
                   ) : message.text ? (
                     message.text
-                  ) : (
+                  ) : (message.pickedElements?.length ?? 0) > 0 ? (
                     // 只选了元素没打字：气泡里给一句说明，别留一片空白。
                     <span className="message-text-muted">看这个元素</span>
-                  )}
+                  ) : (message.quotes?.length ?? 0) > 0 ? (
+                    <span className="message-text-muted">关于引用的内容</span>
+                  ) : null}
                 </div>
                 {/* 用户消息里的点选元素：历史记录必须能回答「当时指的是哪个元素」，
                     否则回头看只剩一句「这是啥」。 */}
@@ -1949,8 +2093,19 @@ export function ChatView(): React.JSX.Element {
             if (files.length > 0) void importFiles(files, 'drop')
           }}
         >
-          {pendingAttachments.length > 0 || attachmentBusy || pickedDrafts.length > 0 ? (
+          {pendingAttachments.length > 0 ||
+          attachmentBusy ||
+          pickedDrafts.length > 0 ||
+          quoteDrafts.length > 0 ? (
             <div className="composer-chips" aria-label="本轮已选内容">
+              {quoteDrafts.map((draft, index) => (
+                <ComposerQuoteChip
+                  key={draft.id}
+                  draft={draft}
+                  index={index}
+                  onRemove={() => removeQuoteDraft(draft.id)}
+                />
+              ))}
               {/*
                * 每条已选元素是一张两行卡片：元素事实一行，批注一行。
                * 批注会同步到页面 badge 与发送内容；在批注框回车即单独发送该条。
@@ -2227,7 +2382,10 @@ export function ChatView(): React.JSX.Element {
             compacting={compacting}
             attachmentBusy={attachmentBusy}
             toolSteps={toolSteps}
-            canSend={!childLocked && (input.trim().length > 0 || pickedDrafts.length > 0)}
+            canSend={
+              !childLocked &&
+              (input.trim().length > 0 || pickedDrafts.length > 0 || quoteDrafts.length > 0)
+            }
             showExpert={mode === 'agent'}
             experts={expertOptions}
             expertId={sessionExpertId}
@@ -2309,6 +2467,11 @@ export function ChatView(): React.JSX.Element {
             ? revert(revertConflict.turnId, revertConflict.path, 'merge')
             : revertTurn(revertConflict.turnId, 'merge'))
         }
+      />
+      <SelectionToolbar
+        containerRef={scrollRef}
+        onQuote={handleQuoteSelection}
+        onSearch={handleSearchSelection}
       />
     </section>
   )

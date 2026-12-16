@@ -106,6 +106,7 @@ import type {
   SessionTaskStatus,
   PickedElement,
   SelectedElementRequest,
+  SelectionQuote,
   AgentSendResult,
   PageViewLayout,
   PageViewState,
@@ -178,10 +179,13 @@ const api = {
       attachmentIds?: string[],
       selectedElements?: SelectedElementRequest[],
       expertId?: string,
+      selectedQuotes?: SelectionQuote[],
     ): Promise<AgentSendResult> => {
       // 尾部参数按需追加：老调用方仍然只传 4 个，形状不变。
       const elements =
         selectedElements && selectedElements.length > 0 ? selectedElements : undefined
+      const quotes =
+        selectedQuotes && selectedQuotes.length > 0 ? selectedQuotes : undefined
       const args: unknown[] = [
         AGENT_IPC.SEND,
         input,
@@ -189,8 +193,9 @@ const api = {
         referencedPaths ?? [],
         attachmentIds ?? [],
       ]
-      if (elements || expertId) args.push(elements ?? [])
-      if (expertId) args.push(expertId)
+      if (elements || expertId || quotes) args.push(elements ?? [])
+      if (expertId || quotes) args.push(expertId ?? '')
+      if (quotes) args.push(quotes)
       return ipcRenderer.invoke(...(args as [string, ...unknown[]]))
     },
     stop: (sessionId?: string): Promise<void> => ipcRenderer.invoke(AGENT_IPC.STOP, sessionId),
