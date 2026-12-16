@@ -8366,6 +8366,8 @@ body.is-resizing .workspace {
   padding: 10px 0;
   font: 12px/1.7 var(--mono, ui-monospace, monospace);
   tab-size: 2;
+  /* .app 默认禁止选字，审阅区需要选中复制代码。 */
+  user-select: text;
 }
 
 .git-filter {

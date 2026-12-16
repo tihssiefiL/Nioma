@@ -78,6 +78,9 @@ export const gitReviewFilterAtom = atom<{
 /** Git 改动列表的显示方式：平铺列表或按目录树。 */
 export const gitChangeViewAtom = atom<GitChangeView>(initialGitChangeView())
 
+/** Git 改动审阅的左右对比开关：切换文件、重启后保持。 */
+export const gitDiffSplitAtom = atomWithStorage<boolean>('nioma.gitDiffSplit', false)
+
 function initialGitChangeView(): GitChangeView {
   const restored = preloadedPrefs()?.gitChangeView
   if (isGitChangeView(restored)) return restored

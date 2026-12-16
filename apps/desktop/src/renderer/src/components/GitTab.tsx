@@ -17,7 +17,7 @@ import { DEFAULT_GIT_PREFERENCES } from '@nioma/protocol'
 import { buildChangeTree, type ChangeTreeNode } from '../lib/change-tree'
 import { activeProjectIdAtom, projectsAtom, refreshProjectsAtom } from '../atoms/project-atoms'
 import { activeSessionIdAtom, createSessionAtom, modeAtom } from '../atoms/session-atoms'
-import { gitChangeViewAtom, gitReviewFilterAtom } from '../atoms/ui-atoms'
+import { gitChangeViewAtom, gitDiffSplitAtom, gitReviewFilterAtom } from '../atoms/ui-atoms'
 import {
   clearGitCommitDraft,
   flushGitCommitDrafts,
@@ -216,6 +216,7 @@ export function GitTab(): React.JSX.Element {
   const [branchOpen, setBranchOpen] = useState(false)
   const [newBranch, setNewBranch] = useState('')
   const [view, setView] = useAtom(gitChangeViewAtom)
+  const [split, setSplit] = useAtom(gitDiffSplitAtom)
   // 改动列表的显示方式也存盘：重启后不用再点一次。
   usePrefsSync(view, (value) => {
     void window.nioma.ui.set({ gitChangeView: value }).catch(() => undefined)
@@ -1024,8 +1025,10 @@ export function GitTab(): React.JSX.Element {
                 ))
             )}
 
-            {diff && selection && diff.path === selection.path && diff.staged === selection.staged && (
-              <GitReview diff={diff} apply={applyHunk} disabled={blocked || stageAll} close={() => setSelection(null)}
+            {selection && (
+              <GitReview path={selection.path} staged={selection.staged} diff={diff}
+                split={split} onSplitChange={setSplit}
+                apply={applyHunk} disabled={blocked || stageAll} close={() => setSelection(null)}
                 previous={previous ? () => setSelection(previous) : undefined}
                 next={next ? () => setSelection(next) : undefined} />
             )}
