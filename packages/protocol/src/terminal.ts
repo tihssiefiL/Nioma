@@ -26,6 +26,8 @@ export const TERMINAL_IPC = {
   CONFIRM_REPLY: 'terminal:confirm-reply',
   /** 主进程 → 渲染层：协调流程结果（用于提示重试入口）。 */
   COORDINATOR_RESULT: 'terminal:coordinator-result',
+  /** 渲染层 → 主进程：终端输入区获得/失去焦点（协调菜单加速键归属）。 */
+  FOCUS: 'terminal:focus',
 } as const
 
 export type TerminalIpcChannel = (typeof TERMINAL_IPC)[keyof typeof TERMINAL_IPC]

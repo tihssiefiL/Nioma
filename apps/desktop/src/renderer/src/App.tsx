@@ -393,6 +393,8 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent): void {
       if (event.isComposing) return
+      // 焦点在终端输入区时 Esc 属于终端（vim、取消菜单等），不当作停止对话。
+      if ((event.target as HTMLElement | null)?.closest?.('.terminal-dock')) return
       if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && view === 'chat') {
         // No-op when idle; the runtime ignores cancel without an active run.
         void window.nioma.agent.stop().catch(() => undefined)

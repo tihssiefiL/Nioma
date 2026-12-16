@@ -453,10 +453,8 @@ export class TerminalService {
     if (this.records.get(id) !== record || record.info.state !== 'starting') {
       return { accepted: false }
     }
-    if (this.isFrozenProject(record.info.projectId)) {
-      this.failRecord(record, 'TERMINAL_CLOSED')
-      throw new TerminalServiceError('TERMINAL_CLOSED', '项目正在清理终端')
-    }
+    // 注意：冻结只拦住新的 create/start 入口；已经在启动中的记录属于协调范围的
+    // 任务集合——用户确认后由 close 接管（关闭优先于迟到启动），取消时继续启动。
     if (!this.isOwnerValid(record.ownerId)) {
       this.clearReserveTimer(record)
       if (this.records.get(id) === record) this.records.delete(id)

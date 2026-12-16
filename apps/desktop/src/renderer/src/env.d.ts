@@ -575,9 +575,11 @@ declare global {
         replyConfirm(reply: TerminalConfirmReply): Promise<void>
         onConfirmRequest(listener: (request: TerminalConfirmRequest) => void): () => void
         onCoordinatorResult(listener: (result: TerminalCoordinatorResult) => void): () => void
+        setFocused(focused: boolean): void
       }
       clipboard: {
         write(text: string): Promise<void>
+        read(): Promise<string>
       }
       shell: {
         /** 某会话的执行记录（打开面板时补历史）。 */

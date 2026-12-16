@@ -19,6 +19,8 @@ import '@xterm/xterm/css/xterm.css'
 import {
   describeError,
   ERROR_CODES,
+  pasteNeedsConfirmation,
+  terminalShortcutAction,
   TERMINAL_DEFAULT_HEIGHT,
   TERMINAL_LIMITS,
   TERMINAL_MAX_HEIGHT,
@@ -29,20 +31,24 @@ import {
   type TerminalEvent,
   type TerminalInfo,
   type TerminalProfilesResult,
+  type TerminalShortcutAction,
   type TerminalState,
 } from '@nioma/protocol'
 import { projectsAtom } from '../atoms/project-atoms'
+import { activeProjectIdAtom } from '../atoms/project-atoms'
 import {
   terminalActiveAtom,
   terminalExpandedAtom,
   terminalHeightAtom,
   terminalMaximizedAtom,
   terminalMetaAtom,
+  terminalSearchRequestAtom,
   terminalShellPrefsAtom,
   terminalTabsAtom,
   type TerminalTabMeta,
 } from '../atoms/terminal-atoms'
 import { confirm, notify } from '../ui'
+import { focusComposer } from './app-commands'
 import { TerminalInputQueue } from './terminal-input'
 
 const store = getDefaultStore()
@@ -443,9 +449,170 @@ function ensureTerm(instance: Instance): Terminal {
   if (meta && (meta.state === 'exited' || meta.state === 'failed' || meta.state === 'closing')) {
     term.options.disableStdin = true
   }
+
+  // 焦点归属：终端输入区获得焦点时通知主进程让菜单加速键让位。
+  const textarea = term.textarea
+  if (textarea) {
+    const onFocus = (): void => window.nioma.terminal.setFocused(true)
+    const onBlur = (): void => window.nioma.terminal.setFocused(false)
+    textarea.addEventListener('focus', onFocus)
+    textarea.addEventListener('blur', onBlur)
+    // 所有粘贴（菜单、快捷键、右键）统一取纯文本并走预览/限额/分片。
+    const onPaste = (event: ClipboardEvent): void => {
+      event.preventDefault()
+      event.stopPropagation()
+      const text = event.clipboardData?.getData('text/plain') ?? ''
+      void requestTerminalPaste(instance.id, text)
+    }
+    textarea.addEventListener('paste', onPaste, true)
+    instance.disposables.push({
+      dispose: () => {
+        textarea.removeEventListener('focus', onFocus)
+        textarea.removeEventListener('blur', onBlur)
+        textarea.removeEventListener('paste', onPaste, true)
+      },
+    })
+  }
+
+  // 终端拥有焦点时的固定快捷键（实施文档 6.1）；其余按键交还 xterm / Shell。
+  term.attachCustomKeyEventHandler((event) => {
+    if (event.type !== 'keydown') return true
+    if (event.isComposing) return true
+    // 阻塞弹窗打开时不抢键。
+    if (document.querySelector('[aria-modal="true"]')) return true
+    const action = terminalShortcutAction(
+      {
+        key: event.key,
+        code: event.code,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+        isComposing: event.isComposing,
+        repeat: event.repeat,
+      },
+      window.nioma.platform,
+    )
+    if (!action) return true
+    event.preventDefault()
+    event.stopPropagation()
+    handleTerminalShortcut(instance, action)
+    return false
+  })
+
   instance.term = term
   instance.fit = fit
   return term
+}
+
+function handleTerminalShortcut(instance: Instance, action: TerminalShortcutAction): void {
+  const meta = store.get(terminalMetaAtom)[instance.id]
+  if (!meta) return
+  switch (action) {
+    case 'toggle-terminal': {
+      const expanded = store.get(terminalExpandedAtom)[meta.projectId] === true
+      setTerminalExpanded(meta.projectId, !expanded)
+      if (!expanded) {
+        const activeId = store.get(terminalActiveAtom)[meta.projectId] ?? instance.id
+        if (activeId) selectTerminalTab(meta.projectId, activeId)
+      }
+      return
+    }
+    case 'new-terminal':
+      void createTerminalTab(meta.projectId)
+      return
+    case 'copy': {
+      const selection = instance.term?.getSelection() ?? ''
+      if (selection) void window.nioma.clipboard.write(selection).catch(() => undefined)
+      return
+    }
+    case 'paste':
+      void pasteFromClipboard(instance.id)
+      return
+    case 'search':
+      store.set(terminalSearchRequestAtom, { id: instance.id, at: Date.now() })
+      return
+    case 'return-workspace':
+      focusComposer()
+      return
+  }
+}
+
+/** 从系统剪贴板读取纯文本并粘贴到指定标签（带限额与预览确认）。 */
+export async function pasteFromClipboard(id: string): Promise<void> {
+  let text = ''
+  try {
+    text = await window.nioma.clipboard.read()
+  } catch {
+    notify.warn({ title: '无法读取剪贴板', description: '请重试或使用系统菜单粘贴' })
+    return
+  }
+  await requestTerminalPaste(id, text)
+}
+
+/**
+ * 粘贴请求：单次上限 64 KiB；多行、结尾回车或异常控制字符先预览确认；
+ * 取消不写入，确认后重新核对目标（项目与当前标签）再写入。
+ */
+export async function requestTerminalPaste(id: string, rawText: string): Promise<boolean> {
+  const text = rawText ?? ''
+  if (!text) return false
+  const meta = store.get(terminalMetaAtom)[id]
+  if (!meta || meta.orphan) return false
+  if (meta.state === 'exited' || meta.state === 'failed' || meta.state === 'closing') return false
+
+  const bytes = new TextEncoder().encode(text).length
+  if (bytes > TERMINAL_LIMITS.maxPasteBytes) {
+    notify.warn({
+      title: '粘贴内容超过上限',
+      description: `单次最多 ${Math.round(TERMINAL_LIMITS.maxPasteBytes / 1024)} KiB，当前约 ${Math.ceil(bytes / 1024)} KiB。请分批粘贴。`,
+    })
+    return false
+  }
+
+  if (pasteNeedsConfirmation(text)) {
+    const previewText = previewPasteText(text)
+    const project = store.get(projectsAtom).find((item) => item.id === meta.projectId)
+    const confirmed = await confirm({
+      title: '粘贴到终端？',
+      content: createElement(
+        'div',
+        { className: 'terminal-paste-preview' },
+        createElement(
+          'p',
+          null,
+          `目标：${project?.name ?? meta.projectId} / ${meta.name}`,
+          text.includes('\r') || text.includes('\n')
+            ? ' · 内容包含换行，粘贴后会按终端输入逐行送入。'
+            : ' · 内容包含异常控制字符。',
+        ),
+        createElement('pre', null, previewText),
+      ),
+      okText: '粘贴',
+    })
+    if (!confirmed) return false
+    // 确认期间目标可能已变化：重新核对记录、项目与当前标签。
+    const fresh = store.get(terminalMetaAtom)[id]
+    if (!fresh || fresh.orphan) return false
+    if (fresh.state === 'exited' || fresh.state === 'failed' || fresh.state === 'closing') return false
+    if (store.get(activeProjectIdAtom) !== fresh.projectId) return false
+    if (store.get(terminalActiveAtom)[fresh.projectId] !== id) return false
+    if (!isTerminalAttached(id)) return false
+  }
+
+  pasteIntoTerminal(id, text)
+  return true
+}
+
+function previewPasteText(text: string): string {
+  // 把控制字符显示成可见记号，避免预览里出现不可见效果。
+  // eslint-disable-next-line no-control-regex
+  const visible = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, (char) => {
+    const code = char.codePointAt(0) ?? 0
+    return `<${code.toString(16).padStart(2, '0')}>`
+  })
+  const clipped = visible.length > 800 ? `${visible.slice(0, 800)}…` : visible
+  return clipped
 }
 
 function mountContainer(instance: Instance, host: HTMLElement): void {

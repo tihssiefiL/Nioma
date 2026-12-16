@@ -17,6 +17,10 @@ function isTrustedUrl(url: string): boolean {
   return url.startsWith('file://')
 }
 
+function isTrustedEventUrl(url: string): boolean {
+  return isTrustedUrl(url)
+}
+
 /** 校验调用方并返回 webContents.id 作为所有权标识。 */
 function assertTrustedSender(event: IpcMainInvokeEvent | IpcMainEvent): number {
   const sender = event.sender
@@ -30,6 +34,7 @@ function assertTrustedSender(event: IpcMainInvokeEvent | IpcMainEvent): number {
 export function registerTerminalIpc(
   service: TerminalService,
   coordinator?: TerminalCloseCoordinator,
+  onFocusChange?: (focused: boolean, sender: WebContents) => void,
 ): void {
   const hooked = new Set<number>()
 
@@ -51,6 +56,7 @@ export function registerTerminalIpc(
     })
     sender.on('did-navigate', () => {
       coordinator?.cancelPending()
+      onFocusChange?.(false, sender)
       service.releaseOwner(sender.id)
     })
   }
@@ -104,6 +110,19 @@ export function registerTerminalIpc(
   ipcMain.handle(TERMINAL_IPC.CLOSE, (event, id: unknown) => {
     const ownerId = assertTrustedSender(event)
     return service.close(ownerId, id)
+  })
+
+  // 焦点归属：终端输入区获得焦点时让菜单加速键让位（避免 Cmd+F / Ctrl+W 等被菜单抢走）。
+  ipcMain.on(TERMINAL_IPC.FOCUS, (event, focused: unknown) => {
+    try {
+      const sender = event.sender
+      const frame = event.senderFrame
+      if (!frame || frame.parent !== null) return
+      if (!isTrustedEventUrl(frame.url)) return
+      onFocusChange?.(focused === true, sender)
+    } catch {
+      // 不可信来源：忽略。
+    }
   })
 
   // 定向确认的答复：渲染层只返回决定，目标集合由主进程持有。

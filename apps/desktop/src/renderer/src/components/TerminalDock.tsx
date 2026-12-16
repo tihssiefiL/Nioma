@@ -11,6 +11,7 @@ import {
   terminalHeightAtom,
   terminalMaximizedAtom,
   terminalMetaAtom,
+  terminalSearchRequestAtom,
   terminalTabsAtom,
   type TerminalTabMeta,
 } from '../atoms/terminal-atoms'
@@ -22,6 +23,7 @@ import {
   createTerminalTab,
   detachTerminal,
   focusTerminal,
+  pasteFromClipboard,
   renameTerminalTab,
   retryCloseTerminal,
   searchNext,
@@ -71,6 +73,7 @@ export function TerminalDock(): React.JSX.Element | null {
   const expandedMap = useAtomValue(terminalExpandedAtom)
   const maximized = useAtomValue(terminalMaximizedAtom)
   const storedHeight = useAtomValue(terminalHeightAtom)
+  const searchRequest = useAtomValue(terminalSearchRequestAtom)
 
   const [profiles, setProfiles] = useState<TerminalProfilesResult | null>(null)
   const [renamingId, setRenamingId] = useState<string | null>(null)
@@ -113,6 +116,13 @@ export function TerminalDock(): React.JSX.Element | null {
     const input = searchInputRef.current
     input?.focus()
   }, [searchOpen])
+
+  // 快捷键（Cmd+F / Ctrl+Shift+F）请求打开当前标签的搜索框。
+  useEffect(() => {
+    if (!searchRequest) return
+    if (searchRequest.id !== activeId) return
+    setSearchOpen(true)
+  }, [searchRequest, activeId])
 
   const clampHeight = useCallback(
     (value: number): number => {
@@ -392,7 +402,15 @@ export function TerminalDock(): React.JSX.Element | null {
             </div>
           ) : null}
 
-          <div className="terminal-dock-body">
+          <div
+            className="terminal-dock-body"
+            onContextMenu={(event) => {
+              // 右键粘贴统一走纯文本、限额与预览确认。
+              if (!activeId) return
+              event.preventDefault()
+              void pasteFromClipboard(activeId)
+            }}
+          >
             {activeId && !activeMeta?.orphan ? (
               <TerminalHost key={activeId} id={activeId} active={expanded} />
             ) : activeMeta?.orphan ? (

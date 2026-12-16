@@ -2149,3 +2149,26 @@
 .ui-switch-input:focus-visible + .ui-switch-track {
   box-shadow: 0 0 0 3px rgb(47 111 237 / 25%);
 }
+
+
+/* 界面组件预览：分隔条示例容器（手柄绝对定位在容器边缘）。 */
+.ui-kit-resize-demo {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.ui-kit-resize-vertical {
+  height: 80px;
+}
+
+.ui-kit-resize-horizontal {
+  width: 240px;
+}

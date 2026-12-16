@@ -69,13 +69,15 @@ export {
   formatAccelerator,
   isShortcutId,
   normalizeAccelerator,
+  pasteNeedsConfirmation,
   resolveShortcuts,
   sanitizeShortcuts,
   SHORTCUTS,
   SHORTCUT_IDS,
   shortcutIdsOfScope,
+  terminalShortcutAction,
 } from './shortcuts'
-export type { ShortcutDefinition, ShortcutId, ShortcutScope } from './shortcuts'
+export type { ShortcutDefinition, ShortcutId, ShortcutScope, TerminalKeyLike, TerminalShortcutAction } from './shortcuts'
 export { CLIPBOARD_IPC } from './clipboard'
 export type { ClipboardIpcChannel } from './clipboard'
 export {

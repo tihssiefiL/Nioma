@@ -7,6 +7,7 @@ import {
   MIN_UI_SCALE,
   THEME_MODES,
   UI_SCALE_STEP,
+  type ProfileId,
   type ThemeMode,
 } from '@nioma/protocol'
 import {
@@ -17,6 +18,7 @@ import {
   uiScaleAtom,
 } from '../atoms/ui-atoms'
 import { sessionStatusStyleAtom } from '../atoms/session-status-atoms'
+import { terminalShellPrefsAtom } from '../atoms/terminal-atoms'
 import { applyTheme } from '../lib/theme'
 import { formatIpcError } from '../lib/ipc-error'
 import { notifySettingsSaved } from '../lib/settings-feedback'
@@ -67,11 +69,39 @@ export function AppearancePanel(): React.JSX.Element {
   const [statusStyle, setStatusStyle] = useAtom(sessionStatusStyleAtom)
   const [navEnabled, setNavEnabled] = useAtom(messageNavEnabledAtom)
   const [navMinCount, setNavMinCount] = useAtom(messageNavMinCountAtom)
+  const [shellPrefs, setShellPrefs] = useAtom(terminalShellPrefsAtom)
+  const [shellProfiles, setShellProfiles] = useState<
+    Array<{ id: ProfileId; label: string; available: boolean; reason?: string }>
+  >([])
+  const platform = window.nioma.platform
+  const platformKey = platform === 'darwin' || platform === 'win32' ? platform : null
+  const preferredShell = platformKey ? shellPrefs[platformKey] : undefined
   // 旧值可能来自被删掉的档位（比如以后改动预设），仍然列出来，避免选择器显示空白。
   const navCountOptions = NAV_COUNT_PRESETS.includes(navMinCount)
     ? NAV_COUNT_PRESETS
     : [...NAV_COUNT_PRESETS, navMinCount].sort((a, b) => a - b)
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    void window.nioma.terminal
+      .profiles()
+      .then((result) => setShellProfiles(result.profiles))
+      .catch(() => undefined)
+  }, [])
+
+  async function chooseDefaultShell(value: string): Promise<void> {
+    if (!platformKey) return
+    const next = { ...shellPrefs }
+    if (!value) delete next[platformKey]
+    else next[platformKey] = value as ProfileId
+    try {
+      await window.nioma.ui.set({ terminalShell: next })
+      setShellPrefs(next)
+      notifySettingsSaved()
+    } catch (cause) {
+      setError(formatIpcError(cause))
+    }
+  }
 
   useEffect(() => {
     window.nioma.ui
@@ -231,6 +261,46 @@ export function AppearancePanel(): React.JSX.Element {
             </span>
           ))}
         </p>
+      </section>
+
+      <section className="settings-block">
+        <header className="settings-block-header">
+          <div>
+            <h2>内置终端</h2>
+            <p className="muted">
+              默认 Shell 按平台分别保存。已有标签不随偏好变化；新标签使用这里的默认值。指定项失效时会提示重新选择，不会静默替换。
+            </p>
+          </div>
+        </header>
+
+        <div className="setting-rows">
+          <div className="setting-row">
+            <div className="setting-row-text">
+              <div className="setting-row-title">默认 Shell</div>
+              <div className="setting-row-hint">
+                {platformKey === 'win32'
+                  ? 'Windows 可选 PowerShell 7、Windows PowerShell 或 cmd'
+                  : 'macOS 可选系统登录 Shell、zsh 或 bash'}
+              </div>
+            </div>
+            <div className="setting-row-actions">
+              <Select
+                aria-label="默认 Shell"
+                value={preferredShell ?? ''}
+                options={[
+                  { value: '', label: '跟随系统默认' },
+                  ...shellProfiles.map((item) => ({
+                    value: item.id,
+                    label: item.label,
+                    description: item.available ? undefined : (item.reason ?? '不可用'),
+                    disabled: !item.available,
+                  })),
+                ]}
+                onChange={(value) => void chooseDefaultShell(value)}
+              />
+            </div>
+          </div>
+        </div>
       </section>
 
       <section className="settings-block">

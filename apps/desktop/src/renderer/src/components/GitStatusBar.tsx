@@ -34,7 +34,8 @@ export function GitStatusBar() {
     }
     function key(event: KeyboardEvent) {
       if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'g' &&
-          !event.defaultPrevented && !document.querySelector('[aria-modal="true"]')) {
+          !event.defaultPrevented && !document.querySelector('[aria-modal="true"]') &&
+          !document.activeElement?.closest('.terminal-dock')) {
         event.preventDefault()
         show()
       }

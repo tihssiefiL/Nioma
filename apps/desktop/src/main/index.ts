@@ -114,6 +114,11 @@ const terminalRuntime = new TerminalRuntimeClient()
 const pageService = new PageSessionService()
 /** 终端关闭协调器：whenReady 后创建，关窗/退出/重载/移除项目共用。 */
 let terminalCoordinator: TerminalCloseCoordinator | null = null
+/** 终端输入区是否持有焦点：持有时摘掉菜单加速键，把按键交还给终端。 */
+let terminalFocused = false
+/** 退出协调已放行 / 收尾已完成：放行后关窗不再二次协调。 */
+let quitApproved = false
+let quitCleanupDone = false
 
 /** 截图写入会话生成目录；返回相对路径（生成文件面板按它展示）。 */
 function savePageScreenshot(
@@ -336,7 +341,7 @@ function createWindow(): BrowserWindow {
   // allowClose 是这次关窗流程的局部放行标记：关窗后重开的新窗口不会继承。
   let allowClose = false
   win.on('close', (event) => {
-    if (allowClose) return
+    if (allowClose || quitApproved) return
     const coordinator = terminalCoordinator
     if (!coordinator) return
     event.preventDefault()
@@ -401,7 +406,7 @@ app.whenReady().then(() => {
       },
       shortcuts: resolveShortcuts(uiPrefsStore.get().shortcuts),
       onCommand: (id) => pushToRenderers(UI_IPC.COMMAND, id),
-      suspendAccelerators: recordingShortcuts,
+      suspendAccelerators: recordingShortcuts || terminalFocused,
     })
   }
   rebuildMenu()
@@ -1136,7 +1141,18 @@ app.whenReady().then(() => {
     projectName: (id) => projectStore.getProject(id)?.name,
   })
   registerProjectIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()), terminalCoordinator)
-  registerTerminalIpc(terminalService, terminalCoordinator)
+  registerTerminalIpc(terminalService, terminalCoordinator, (focused, contents) => {
+    if (contents.isDestroyed()) return
+    if (terminalFocused === focused) return
+    terminalFocused = focused
+    try {
+      contents.setIgnoreMenuShortcuts(focused)
+    } catch {
+      // 某些平台不支持时仍有菜单重建兜底。
+    }
+    // 录制快捷键期间也已经是挂起态；离开终端后按录制状态恢复。
+    rebuildMenu()
+  })
   registerStoreRecoveryIpc(
     projectStore,
     () => projectWatcher.sync(projectStore.listProjects()),
@@ -1146,8 +1162,6 @@ app.whenReady().then(() => {
   )
 
   // 退出协调：只有真正放行后才执行终端/运行时/页面收尾；取消时保持工作区原样。
-  let quitApproved = false
-  let quitCleanupDone = false
   let quitFlow: Promise<void> | null = null
   app.on('before-quit', (event) => {
     if (quitCleanupDone) return

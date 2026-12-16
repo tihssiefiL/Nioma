@@ -10,4 +10,7 @@ export function registerClipboardIpc(): void {
     }
     clipboard.writeText(text)
   })
+
+  // 终端粘贴统一取纯文本：经主进程读剪贴板，不依赖渲染层权限提示。
+  ipcMain.handle(CLIPBOARD_IPC.READ, () => clipboard.readText())
 }

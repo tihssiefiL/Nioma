@@ -926,6 +926,10 @@ const api = {
       }
     },
     /** main → renderer：协调流程结果（部分失败时提示重试入口）。 */
+    /** 终端输入区获得/失去焦点：主进程据此让菜单加速键让位给终端。 */
+    setFocused: (focused: boolean): void => {
+      ipcRenderer.send(TERMINAL_IPC.FOCUS, focused)
+    },
     onCoordinatorResult: (listener: (result: TerminalCoordinatorResult) => void): (() => void) => {
       const handler = (_event: IpcRendererEvent, result: TerminalCoordinatorResult): void =>
         listener(result)
@@ -937,6 +941,7 @@ const api = {
   },
   clipboard: {
     write: (text: string): Promise<void> => ipcRenderer.invoke(CLIPBOARD_IPC.WRITE, text),
+    read: (): Promise<string> => ipcRenderer.invoke(CLIPBOARD_IPC.READ),
   },
 }
 

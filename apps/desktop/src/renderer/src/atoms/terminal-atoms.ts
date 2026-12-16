@@ -54,6 +54,9 @@ export const terminalMaximizedAtom = atom<boolean>(false)
 /** 协调流程中正在等待用户确认的范围（用于禁用重复操作按钮）。 */
 export const terminalConfirmPendingAtom = atom<boolean>(false)
 
+/** 快捷键请求打开当前标签的搜索框（Cmd+F / Ctrl+Shift+F）。 */
+export const terminalSearchRequestAtom = atom<{ id: string; at: number } | null>(null)
+
 function preloadedPrefs(): UiBootstrap | undefined {
   if (typeof window === 'undefined') return undefined
   return window.nioma?.ui?.bootstrap?.()
