@@ -53,7 +53,16 @@ export {
   parseMediaUrl,
 } from './media'
 export type { FileMedia, MediaKind, MediaReference } from './media'
-export type { GitChangeView, PreviewTabRecord, QuitMode, SelectionRestore, SidePanelTab, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds, WindowState } from './ui'
+export type { GitChangeView, PreviewTabRecord, QuitMode, SelectionRestore, SidePanelTab, TerminalPlatformKey, TerminalShellPrefs, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds, WindowState } from './ui'
+export {
+  isTerminalHeight,
+  sanitizeTerminalShellPrefs,
+  TERMINAL_DEFAULT_HEIGHT,
+  TERMINAL_MAX_HEIGHT,
+  TERMINAL_MIN_HEIGHT,
+  TERMINAL_PLATFORM_KEYS,
+  TERMINAL_RESERVED_TOP,
+} from './ui'
 export {
   DEFAULT_SHORTCUTS,
   findShortcutConflict,

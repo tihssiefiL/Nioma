@@ -46,8 +46,9 @@ import { QuitExitGuard } from './components/QuitExitGuard'
 import { SessionList } from './components/SessionList'
 import { SettingsView } from './components/SettingsView'
 import { SidePanel } from './components/SidePanel'
-import { GitStatusBar } from './components/GitStatusBar'
+import { WorkspaceStatusBar } from './components/WorkspaceStatusBar'
 import { TerminalDock } from './components/TerminalDock'
+import { TerminalConfirmHost } from './components/TerminalConfirmHost'
 import { ResizeHandle } from './components/ResizeHandle'
 import { useAppCommands } from './lib/app-commands'
 import { startupUpdateTarget, useStartupUpdateCheck } from './lib/startup-update'
@@ -432,6 +433,7 @@ export function App(): React.JSX.Element {
         <MessageHost />
         <NotificationHost />
         <ConfirmHost />
+        <TerminalConfirmHost />
         <QuitExitGuard />
       </>
     )
@@ -541,7 +543,7 @@ export function App(): React.JSX.Element {
               <div id="git-review-host" />
             </div>
             <TerminalDock />
-            <GitStatusBar />
+            <WorkspaceStatusBar />
           </div>
         )}
       </main>
@@ -552,6 +554,7 @@ export function App(): React.JSX.Element {
       <MessageHost />
       <NotificationHost />
       <ConfirmHost />
+      <TerminalConfirmHost />
       <QuitExitGuard />
     </div>
   )

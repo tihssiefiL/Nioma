@@ -129,6 +129,7 @@ import type {
   TerminalEvent,
   TerminalInfo,
   TerminalProfilesResult,
+  TerminalRemoveProjectResult,
   TerminalResizeInput,
   TerminalStartInput,
   TerminalStartResult,
@@ -620,7 +621,8 @@ const api = {
     /** 「创建空白项目」第二步：建目录并登记项目；不带 token 时用默认位置。 */
     create: (input: ProjectCreateInput): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.CREATE, input),
-    remove: (id: string): Promise<void> => ipcRenderer.invoke(PROJECT_IPC.REMOVE, id),
+    remove: (id: string): Promise<TerminalRemoveProjectResult> =>
+      ipcRenderer.invoke(PROJECT_IPC.REMOVE, id),
     /** 在系统文件管理器里打开项目根目录。 */
     openInFileManager: (id: string): Promise<boolean> =>
       ipcRenderer.invoke(PROJECT_IPC.OPEN_IN_FILE_MANAGER, id),

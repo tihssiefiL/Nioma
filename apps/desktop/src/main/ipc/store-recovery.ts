@@ -22,6 +22,8 @@ function notifyChanged(): void {
 export function registerStoreRecoveryIpc(
   store: ProjectSessionStore,
   onProjectsChanged?: () => void,
+  /** 索引恢复后的终端校验：失效实例停止接受输入并清理。 */
+  onIndexRecovered?: () => void,
 ): void {
   let pendingRebuild: StoreRebuildCandidate | null = null
 
@@ -31,6 +33,7 @@ export function registerStoreRecoveryIpc(
     const status = store.restoreFromBackup()
     notifyChanged()
     onProjectsChanged?.()
+    onIndexRecovered?.()
     return status
   })
 
@@ -45,6 +48,7 @@ export function registerStoreRecoveryIpc(
     pendingRebuild = null
     notifyChanged()
     onProjectsChanged?.()
+    onIndexRecovered?.()
     return status
   })
 }

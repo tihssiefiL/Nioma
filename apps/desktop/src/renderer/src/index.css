@@ -81,6 +81,27 @@
   --bg-state-failed: #2a1717;
   /* 星标：金色系，只用于已星标的图标与星标组标题；两侧主题各一套。 */
   --star: #f0c24a;
+  /* 内置终端配色：背景/前景/光标/选区与 16 色 ANSI，主题切换时热更新。 */
+  --terminal-bg: #0f1115;
+  --terminal-fg: #e6e8eb;
+  --terminal-cursor: #e6e8eb;
+  --terminal-selection: rgba(47, 111, 237, 0.35);
+  --terminal-ansi-black: #2b3038;
+  --terminal-ansi-red: #e06c75;
+  --terminal-ansi-green: #98c379;
+  --terminal-ansi-yellow: #e5c07b;
+  --terminal-ansi-blue: #61afef;
+  --terminal-ansi-magenta: #c678dd;
+  --terminal-ansi-cyan: #56b6c2;
+  --terminal-ansi-white: #d7dae0;
+  --terminal-ansi-bright-black: #5c6370;
+  --terminal-ansi-bright-red: #ff7b86;
+  --terminal-ansi-bright-green: #b5e890;
+  --terminal-ansi-bright-yellow: #ffd38a;
+  --terminal-ansi-bright-blue: #7cc0ff;
+  --terminal-ansi-bright-magenta: #dc9df0;
+  --terminal-ansi-bright-cyan: #74d0dc;
+  --terminal-ansi-bright-white: #ffffff;
 }
 
 :root[data-theme='light'] {
@@ -158,6 +179,26 @@
   --bg-state-completed: #e2f6ee;
   --bg-state-failed: #fde8e8;
   --star: #a97a0e;
+  --terminal-bg: #ffffff;
+  --terminal-fg: #1f2328;
+  --terminal-cursor: #1f2328;
+  --terminal-selection: rgba(47, 111, 237, 0.22);
+  --terminal-ansi-black: #24292f;
+  --terminal-ansi-red: #cf222e;
+  --terminal-ansi-green: #116329;
+  --terminal-ansi-yellow: #4d2d00;
+  --terminal-ansi-blue: #0969da;
+  --terminal-ansi-magenta: #8250df;
+  --terminal-ansi-cyan: #1b7c83;
+  --terminal-ansi-white: #6e7781;
+  --terminal-ansi-bright-black: #57606a;
+  --terminal-ansi-bright-red: #a40e26;
+  --terminal-ansi-bright-green: #1a7f37;
+  --terminal-ansi-bright-yellow: #633c01;
+  --terminal-ansi-bright-blue: #218bff;
+  --terminal-ansi-bright-magenta: #a475f9;
+  --terminal-ansi-bright-cyan: #3192aa;
+  --terminal-ansi-bright-white: #8c959f;
 }
 
 :root {
@@ -11132,9 +11173,10 @@ body.is-resizing .workspace {
   white-space: nowrap;
 }
 
-/* ── 项目内置终端（M0 最小面板） ─────────────────────────────────────────── */
+/* ── 项目内置终端（底部工作区） ─────────────────────────────────────────── */
 
 .content-column {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -11147,7 +11189,54 @@ body.is-resizing .workspace {
   min-height: 0;
 }
 
+.workspace-statusbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 30px;
+  padding: 0 8px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border-soft);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+}
+
+.workspace-statusbar .git-statusbar {
+  flex: 0 1 auto;
+  min-width: 0;
+  background: transparent;
+  border-top: none;
+  padding: 0;
+}
+
+.workspace-statusbar-spacer {
+  flex: 1 1 auto;
+}
+
+.workspace-statusbar-terminal {
+  margin-left: auto;
+  font-size: 11px;
+  padding: 3px 6px;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.workspace-statusbar-count {
+  color: var(--text-muted);
+}
+
+.terminal-warning-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+
 .terminal-dock {
+  position: relative;
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
@@ -11156,67 +11245,70 @@ body.is-resizing .workspace {
   background: var(--bg-panel);
 }
 
+.terminal-dock.is-maximized {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  height: auto !important;
+  border-top: none;
+}
+
+/* 最大化保留左栏；对话与 Git 审阅内容留在 DOM 里，只是不可见。 */
+.content-column:has(> .terminal-dock.is-maximized) > .workspace {
+  visibility: hidden;
+}
+
+.terminal-dock .resize-handle[data-edge='top'] {
+  inset: auto 0 auto 0;
+  top: -3px;
+  width: auto;
+  height: 6px;
+  cursor: row-resize;
+}
+
+.terminal-dock .resize-handle[data-edge='top']::after {
+  inset: auto 0 0 0;
+  width: auto;
+  height: 2px;
+}
+
 .terminal-dock-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 30px;
-  padding: 0 10px;
+  gap: 6px;
+  min-height: 30px;
+  padding: 3px 8px;
   font-size: 12px;
   color: var(--text-secondary);
   border-bottom: 1px solid var(--border-soft);
 }
 
-.terminal-dock:not(.is-open) .terminal-dock-bar {
-  border-bottom: none;
+.terminal-dock-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
 }
 
-.terminal-dock-toggle,
-.terminal-dock-close {
-  appearance: none;
-  border: 1px solid var(--border-form);
-  background: var(--bg-button);
-  color: var(--text-button);
-  border-radius: 5px;
+.terminal-dock-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.terminal-dock-tab {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
   height: 22px;
-  padding: 0 8px;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.terminal-dock-toggle:hover,
-.terminal-dock-close:hover {
-  background: var(--bg-button-hover);
-  border-color: var(--border-hover);
-}
-
-.terminal-dock-toggle:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
-.terminal-dock-tab,
-.terminal-dock-new {
-  appearance: none;
   border: 1px solid transparent;
+  border-radius: 5px;
   background: transparent;
   color: var(--text-muted);
-  border-radius: 5px;
-  height: 22px;
-  padding: 0 7px;
-  font-size: 12px;
-  cursor: pointer;
-  white-space: nowrap;
 }
 
-.terminal-dock-new {
-  border-color: var(--border-form);
-  background: var(--bg-button);
-  color: var(--text-button);
-}
-
-.terminal-dock-tab:hover,
-.terminal-dock-new:hover {
+.terminal-dock-tab:hover {
   background: var(--bg-hover);
   color: var(--text-secondary);
 }
@@ -11227,41 +11319,171 @@ body.is-resizing .workspace {
   color: var(--text);
 }
 
-.terminal-dock-new:disabled {
-  opacity: 0.6;
-  cursor: default;
+.terminal-dock-tab.is-editing {
+  padding: 0 4px;
+  background: var(--bg-active);
 }
 
-.terminal-dock-meta {
-  color: var(--text-muted);
+.terminal-dock-tab-main {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  padding: 0 4px 0 7px;
+  font-size: 12px;
+  cursor: pointer;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
-.terminal-dock-error {
+.terminal-dock-tab-close {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  width: 18px;
+  height: 100%;
+  padding: 0;
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.terminal-dock-tab-close:hover {
+  background: var(--bg-danger-soft);
   color: var(--danger-text);
+}
+
+.terminal-dock-tab-state {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.terminal-tab-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.terminal-dock-button.ui-button {
+  font-size: 12px;
+  padding: 3px 7px;
+  height: 22px;
+  white-space: nowrap;
 }
 
 .terminal-dock-spacer {
   flex: 1 1 auto;
 }
 
+.terminal-dock-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.terminal-dock-search .ui-input,
+.terminal-dock-search input {
+  max-width: 320px;
+}
+
+.terminal-dock-search-hint {
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.terminal-dock-cwd {
+  padding: 3px 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.terminal-dock-detail {
+  color: var(--text-secondary);
+}
+
+.terminal-dock-retry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--danger-text);
+  border-bottom: 1px solid var(--border-soft);
+}
+
 .terminal-dock-body {
-  height: 260px;
+  flex: 1 1 auto;
   min-height: 0;
   padding: 4px 6px 6px;
   overflow: hidden;
 }
 
-.terminal-dock-body[hidden] {
-  display: none;
+.terminal-dock-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 100%;
+  color: var(--text-muted);
+  font-size: 12px;
 }
 
 .terminal-host {
   width: 100%;
   height: 100%;
 }
+
+.terminal-instance {
+  width: 100%;
+  height: 100%;
+}
+
+.terminal-instance .xterm {
+  height: 100%;
+}
+
+.terminal-instance .xterm-viewport {
+  background-color: var(--terminal-bg) !important;
+}
+
+.terminal-park {
+  visibility: hidden;
+}
+
+.terminal-confirm-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.terminal-confirm-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.terminal-confirm-list span {
+  color: var(--text-muted);
+}
+
 
 .git-log .git-history-row {
   display: flex;

@@ -253,6 +253,27 @@ export class TerminalService {
     return { released, failed, cleaned }
   }
 
+  /**
+   * 索引恢复后重新校验项目 ID 与根目录：失效实例停止接受输入并清理。
+   * 返回受影响的记录数。
+   */
+  invalidateStale(): number {
+    let affected = 0
+    for (const record of [...this.records.values()]) {
+      const project = this.store.getProject(record.info.projectId)
+      const valid = project !== undefined && toReal(project.root) === record.rootReal
+      if (valid) continue
+      affected += 1
+      if (record.info.state === 'running' || record.info.state === 'starting') {
+        record.info.state = 'closing'
+        record.info.reason = 'TERMINAL_CWD_INVALID'
+      }
+      void this.closeRecord(record).catch(() => undefined)
+    }
+    if (affected > 0) this.maybeStopHost()
+    return affected
+  }
+
   /** 释放范围内不需要确认的只读与预留记录（已结束的只读标签不阻止退出）。 */
   releaseReviewable(scope: TerminalScope): number {
     let cleaned = 0

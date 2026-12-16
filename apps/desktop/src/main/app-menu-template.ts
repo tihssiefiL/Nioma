@@ -18,6 +18,9 @@ export interface MenuTemplateActions {
   closeWindow: () => void
   /** 退出程序。菜单项本身不挂加速键，加速键交给渲染层的退出守卫。 */
   quit: () => void
+  /** 受协调的重载：先确认并结束终端，再刷新页面；缺省退回 Electron 角色。 */
+  reload?: () => void
+  forceReload?: () => void
 }
 
 export interface MenuTemplateOptions extends MenuTemplateActions {
@@ -123,8 +126,12 @@ export function buildAppMenuTemplate(options: MenuTemplateOptions): MenuItemCons
   const viewMenu: MenuItemConstructorOptions = {
     label: '视图',
     submenu: [
-      { label: '重新加载', role: 'reload' },
-      { label: '强制重新加载', role: 'forceReload' },
+      options.reload
+        ? { label: '重新加载', click: () => options.reload?.() }
+        : { label: '重新加载', role: 'reload' as const },
+      options.forceReload
+        ? { label: '强制重新加载', click: () => options.forceReload?.() }
+        : { label: '强制重新加载', role: 'forceReload' as const },
       { label: '开发者工具', role: 'toggleDevTools' },
       { type: 'separator' },
       {

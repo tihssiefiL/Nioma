@@ -6,8 +6,9 @@
  */
 import { BrowserWindow, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
 import type { WebContents } from 'electron'
-import { TERMINAL_IPC } from '@nioma/protocol'
+import { TERMINAL_IPC, type TerminalConfirmReply } from '@nioma/protocol'
 import type { TerminalService } from '../services/terminal-service'
+import type { TerminalCloseCoordinator } from '../services/terminal-close-coordinator'
 
 function isTrustedUrl(url: string): boolean {
   const devUrl = process.env.ELECTRON_RENDERER_URL
@@ -26,18 +27,30 @@ function assertTrustedSender(event: IpcMainInvokeEvent | IpcMainEvent): number {
   return sender.id
 }
 
-export function registerTerminalIpc(service: TerminalService): void {
+export function registerTerminalIpc(
+  service: TerminalService,
+  coordinator?: TerminalCloseCoordinator,
+): void {
   const hooked = new Set<number>()
 
-  /** 页面首次调用时挂上释放钩子：页面销毁或整页导航后不再保留终端归属。 */
+  /**
+   * 页面首次调用时挂上释放钩子：页面销毁或整页导航后不再保留终端归属，
+   * 同时让待定确认失效（页面失效不按同意处理）。
+   */
   function ensureOwnerHooks(sender: WebContents): void {
     if (hooked.has(sender.id)) return
     hooked.add(sender.id)
     sender.once('destroyed', () => {
       hooked.delete(sender.id)
+      coordinator?.cancelPending()
+      service.releaseOwner(sender.id)
+    })
+    sender.once('render-process-gone', () => {
+      coordinator?.cancelPending()
       service.releaseOwner(sender.id)
     })
     sender.on('did-navigate', () => {
+      coordinator?.cancelPending()
       service.releaseOwner(sender.id)
     })
   }
@@ -91,5 +104,14 @@ export function registerTerminalIpc(service: TerminalService): void {
   ipcMain.handle(TERMINAL_IPC.CLOSE, (event, id: unknown) => {
     const ownerId = assertTrustedSender(event)
     return service.close(ownerId, id)
+  })
+
+  // 定向确认的答复：渲染层只返回决定，目标集合由主进程持有。
+  ipcMain.handle(TERMINAL_IPC.CONFIRM_REPLY, (event, reply: unknown) => {
+    assertTrustedSender(event)
+    if (typeof reply !== 'object' || reply === null) return false
+    const record = reply as Partial<TerminalConfirmReply>
+    if (typeof record.requestId !== 'string' || typeof record.confirmed !== 'boolean') return false
+    return coordinator?.reply({ requestId: record.requestId, confirmed: record.confirmed }) === true
   })
 }

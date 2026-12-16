@@ -79,6 +79,7 @@ import { applyNativeTheme, currentUiScale, registerUiIpc, resolveTheme, setUiSca
 import { registerClipboardIpc } from './ipc/clipboard'
 import { registerTerminalIpc } from './ipc/terminal'
 import { TerminalService } from './services/terminal-service'
+import { TerminalCloseCoordinator } from './services/terminal-close-coordinator'
 import { FileService } from './services/file-service'
 import { GitPrefsStore } from './services/git-prefs-store'
 import { GitService } from './services/git-service'
@@ -111,6 +112,8 @@ const runtime = new AgentRuntimeClient()
 const terminalRuntime = new TerminalRuntimeClient()
 /** 页面能力后端：顶层持有，退出钩子与宿主分发共用同一实例。 */
 const pageService = new PageSessionService()
+/** 终端关闭协调器：whenReady 后创建，关窗/退出/重载/移除项目共用。 */
+let terminalCoordinator: TerminalCloseCoordinator | null = null
 
 /** 截图写入会话生成目录；返回相对路径（生成文件面板按它展示）。 */
 function savePageScreenshot(
@@ -329,6 +332,24 @@ function createWindow(): BrowserWindow {
     if (mainWindow === win) mainWindow = null
   })
 
+  // 关窗协调：有需要确认的终端任务时先弹定向确认，取消则不关窗。
+  // allowClose 是这次关窗流程的局部放行标记：关窗后重开的新窗口不会继承。
+  let allowClose = false
+  win.on('close', (event) => {
+    if (allowClose) return
+    const coordinator = terminalCoordinator
+    if (!coordinator) return
+    event.preventDefault()
+    void coordinator
+      .request({ operation: 'close-window' })
+      .then((outcome) => {
+        if (!outcome.approved) return
+        allowClose = true
+        if (!win.isDestroyed()) win.close()
+      })
+      .catch(() => undefined)
+  })
+
   return win
 }
 
@@ -348,6 +369,19 @@ app.whenReady().then(() => {
   // 设置页录制快捷键期间置真：那一份菜单不挂加速键（见 app-menu.ts）。
   let recordingShortcuts = false
 
+  /** 菜单「重新加载」/「强制重新加载」：先协调终端关闭，放行后再刷新。 */
+  const requestReload = async (ignoreCache: boolean): Promise<void> => {
+    const coordinator = terminalCoordinator
+    if (coordinator) {
+      const outcome = await coordinator.request({ operation: 'reload' })
+      if (!outcome.approved) return
+    }
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : BrowserWindow.getAllWindows()[0]
+    if (!win || win.isDestroyed()) return
+    if (ignoreCache) win.webContents.reloadIgnoringCache()
+    else win.webContents.reload()
+  }
+
   const rebuildMenu = (): void => {
     installAppMenu({
       zoomIn: () => {
@@ -358,6 +392,12 @@ app.whenReady().then(() => {
       },
       zoomReset: () => {
         setUiScale(uiPrefsStore, DEFAULT_UI_SCALE)
+      },
+      reload: () => {
+        void requestReload(false)
+      },
+      forceReload: () => {
+        void requestReload(true)
       },
       shortcuts: resolveShortcuts(uiPrefsStore.get().shortcuts),
       onCommand: (id) => pushToRenderers(UI_IPC.COMMAND, id),
@@ -1069,7 +1109,6 @@ app.whenReady().then(() => {
     queueEvent,
     consultExpert,
   )
-  registerProjectIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()))
   const terminalService = new TerminalService({
     store: projectStore,
     runtime: terminalRuntime,
@@ -1082,11 +1121,60 @@ app.whenReady().then(() => {
       return Boolean(contents && !contents.isDestroyed())
     },
   })
-  registerTerminalIpc(terminalService)
-  app.on('before-quit', () => {
-    void terminalService.dispose()
+  terminalCoordinator = new TerminalCloseCoordinator({
+    service: terminalService,
+    sendConfirm: (request) => {
+      const win =
+        mainWindow && !mainWindow.isDestroyed()
+          ? mainWindow
+          : BrowserWindow.getAllWindows().find((item) => !item.isDestroyed())
+      if (!win) return false
+      win.webContents.send(TERMINAL_IPC.CONFIRM_REQUEST, request)
+      return true
+    },
+    broadcastResult: (result) => pushToRenderers(TERMINAL_IPC.COORDINATOR_RESULT, result),
+    projectName: (id) => projectStore.getProject(id)?.name,
   })
-  registerStoreRecoveryIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()))
+  registerProjectIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()), terminalCoordinator)
+  registerTerminalIpc(terminalService, terminalCoordinator)
+  registerStoreRecoveryIpc(
+    projectStore,
+    () => projectWatcher.sync(projectStore.listProjects()),
+    () => {
+      terminalService.invalidateStale()
+    },
+  )
+
+  // 退出协调：只有真正放行后才执行终端/运行时/页面收尾；取消时保持工作区原样。
+  let quitApproved = false
+  let quitCleanupDone = false
+  let quitFlow: Promise<void> | null = null
+  app.on('before-quit', (event) => {
+    if (quitCleanupDone) return
+    event.preventDefault()
+    if (quitFlow) return
+    const flow = (async (): Promise<void> => {
+      if (!quitApproved) {
+        if (!terminalCoordinator) {
+          quitApproved = true
+        } else {
+          const outcome = await terminalCoordinator.request({ operation: 'quit' })
+          if (!outcome.approved) return
+          quitApproved = true
+        }
+      }
+      await terminalService.dispose().catch(() => undefined)
+      await runtime.stop().catch(() => undefined)
+      pageService.disposeAll()
+      quitCleanupDone = true
+      app.quit()
+    })()
+    quitFlow = flow
+      .catch(() => undefined)
+      .finally(() => {
+        quitFlow = null
+      })
+  })
   registerAttachmentIpc(attachmentService, projectStore)
   registerReferenceIpc(referenceService, projectStore)
   registerSessionIpc(
@@ -1250,12 +1338,6 @@ app.whenReady().then(() => {
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll()
-})
-
-app.on('before-quit', () => {
-  void runtime.stop()
-  // 页面窗口属于应用生命周期，退出时统一回收，不能等 GC。
-  pageService.disposeAll()
 })
 
 app.on('window-all-closed', () => {

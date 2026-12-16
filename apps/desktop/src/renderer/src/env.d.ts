@@ -100,6 +100,7 @@ import type {
   TerminalEvent,
   TerminalInfo,
   TerminalProfilesResult,
+  TerminalRemoveProjectResult,
   TerminalResizeInput,
   TerminalStartInput,
   TerminalStartResult,
@@ -396,7 +397,7 @@ declare global {
         defaultParent(): Promise<string>
         /** 「创建空白项目」第二步：建目录并登记项目；不带 token 时用默认位置。 */
         create(input: ProjectCreateInput): Promise<ProjectInfo>
-        remove(id: string): Promise<void>
+        remove(id: string): Promise<TerminalRemoveProjectResult>
         /** 在系统文件管理器里打开项目根目录。 */
         openInFileManager(id: string): Promise<boolean>
         setContextFiles(id: string, files: string[]): Promise<ProjectInfo>

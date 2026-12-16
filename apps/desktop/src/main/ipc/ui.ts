@@ -111,6 +111,8 @@ export function registerUiIpc(store: UiPrefsStore, hooks: UiIpcHooks = {}): void
       ...(prefs.gitChangeView !== undefined ? { gitChangeView: prefs.gitChangeView } : {}),
       ...(prefs.previewTabs !== undefined ? { previewTabs: prefs.previewTabs } : {}),
       ...(prefs.scrollPositions !== undefined ? { scrollPositions: prefs.scrollPositions } : {}),
+      ...(prefs.terminalHeight !== undefined ? { terminalHeight: prefs.terminalHeight } : {}),
+      ...(prefs.terminalShell !== undefined ? { terminalShell: prefs.terminalShell } : {}),
     }
     event.returnValue = boot
   })
