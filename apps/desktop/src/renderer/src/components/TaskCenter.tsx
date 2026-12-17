@@ -1,0 +1,150 @@
+import { useEffect, useState } from 'react'
+import { useAtomValue, useSetAtom } from 'jotai'
+import type { ProjectJob, SessionInfo } from '@nioma/protocol'
+import { activeSessionIdAtom } from '../atoms/session-atoms'
+import { sessionIndicatorAtom } from '../atoms/session-status-atoms'
+import { pendingInteractionsAtom } from '../atoms/interaction-atoms'
+import { turnQueuesAtom } from '../atoms/turn-queues'
+import { interactionSessionId, type SessionIndicatorStatus } from '../lib/session-status'
+import { formatRelativeTime } from '../lib/relative-time'
+import { formatIpcError } from '../lib/ipc-error'
+import { Button, Drawer, confirm, notify } from '../ui'
+
+const labels = {
+  blocked: '待处理', running: '执行中', failed: '失败或中断',
+  queued: '有待发消息', completed: '已完成', cancelled: '已取消',
+}
+type Status = keyof typeof labels
+interface Row {
+  key: string
+  sessionId: string
+  title: string
+  detail: string
+  at: number
+  status: Status
+  job?: ProjectJob
+}
+
+export function TaskCenter({ projectId, name, sessions }: {
+  projectId: string
+  name: string
+  sessions: SessionInfo[]
+}) {
+  const [open, setOpen] = useState(false)
+  const indicators = useAtomValue(sessionIndicatorAtom)
+  const queues = useAtomValue(turnQueuesAtom)
+  const [filter, setFilter] = useState<Status | 'all'>('all')
+  const pending = useAtomValue(pendingInteractionsAtom)
+  const setActive = useSetAtom(activeSessionIdAtom)
+  const [jobs, setJobs] = useState<ProjectJob[]>([])
+  const [error, setError] = useState('')
+  const [revision, refresh] = useState(0)
+  const [stopping, setStopping] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    let disposed = false
+    let timer: number | undefined
+    async function load() {
+      try {
+        const list = await window.nioma.agent.jobs(projectId)
+        if (disposed) return
+        setJobs(list)
+        setError('')
+      } catch (cause) {
+        if (!disposed) setError(formatIpcError(cause))
+      } finally {
+        if (!disposed) timer = window.setTimeout(load, 3000)
+      }
+    }
+    void load()
+    return () => { disposed = true; window.clearTimeout(timer) }
+  }, [open, projectId, revision])
+
+  async function stop(job: ProjectJob) {
+    if (!await confirm({ title: '停止后台作业', content: job.command, okText: '停止', tone: 'danger' })) return
+    setStopping(job.id)
+    try {
+      await window.nioma.agent.cancelJob(projectId, job.sessionId, job.id)
+      refresh(n => n + 1)
+    } catch (cause) {
+      notify.error({ title: '停止失败', description: formatIpcError(cause) })
+    } finally {
+      setStopping(null)
+    }
+  }
+
+  const scoped = sessions.filter(s => s.mode === 'agent' && s.projectId === projectId)
+  const attention = scoped.filter(s => indicators.get(s.id) === 'blocked').length
+  const entry = <Button variant="ghost" className="task-center-entry" onClick={() => {
+    setFilter('all')
+    setJobs([])
+    setOpen(true)
+  }}>
+    任务中心 <span>{attention ? attention + ' 待处理' : '›'}</span>
+  </Button>
+  if (!open) return entry
+
+  const rows: Row[] = []
+  for (const session of scoped) {
+    const { id, title, updatedAt } = session
+    const queue = queues[id]
+    const indicator: SessionIndicatorStatus | undefined = indicators.get(id)
+    const status = indicator ?? (session.status === 'running' ? 'running' : queue ? 'queued' : null)
+    if (!status) continue
+    const request = pending.find(item => interactionSessionId(item) === id)
+    const details = [session.origin === 'child' ? '子会话' : '会话']
+    if (status === 'blocked') details.push(request?.kind === 'approval' ? '等待授权'
+      : request?.kind === 'plan' ? '等待方案审批' : request ? '等待回答' : '等待确认或验收')
+    if (status === 'completed') details.push('未读')
+    if (queue) details.push(queue.items.length + (queue.paused ? ' 条已暂停' : ' 条待发'))
+    rows.push({ key: 'session-' + id, sessionId: id, title, detail: details.join(' · '), at: updatedAt, status })
+  }
+  const titles = new Map(scoped.map(s => [s.id, s.title]))
+  for (const job of jobs) {
+    if (!titles.has(job.sessionId)) continue
+    rows.push({
+      key: 'job-' + job.id, sessionId: job.sessionId, job,
+      title: job.command, detail: '后台作业 · ' + titles.get(job.sessionId),
+      at: job.finishedAt ?? job.startedAt,
+      status: job.status === 'done' ? 'completed' : job.status,
+    })
+  }
+  const order = Object.keys(labels) as Status[]
+  rows.sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || b.at - a.at)
+  // 有待发消息的会话也可能正在执行或刚刚失败。筛选时保留两个维度，总数只计一次。
+  const matches = (row: Row, key: Status) =>
+    row.status === key || (key === 'queued' && !row.job && !!queues[row.sessionId])
+  const visible = filter === 'all' ? rows : rows.filter(row => matches(row, filter))
+  return <>
+    {entry}
+    <Drawer open onClose={() => setOpen(false)} title="任务中心" size={500}
+      description={name + ' · 会话状态、待发消息和本次运行的后台作业'}>
+      <div className="task-center-tabs" role="group" aria-label="按任务状态筛选">
+        {(['all', ...order] as const).map(key => {
+          const count = key === 'all' ? rows.length : rows.filter(row => matches(row, key)).length
+          if (!count && key !== 'all' && key !== filter) return null
+          return <Button key={key} aria-pressed={key === filter} variant={key === filter ? 'primary' : 'ghost'}
+            onClick={() => setFilter(key)}>{key === 'all' ? '全部' : labels[key]} {count}</Button>
+        })}
+      </div>
+      {error && <p role="alert">后台作业刷新失败，列表可能过期。{error}</p>}
+      {!visible.length && <p className="muted">当前没有符合条件的任务。</p>}
+      {visible.map(row => <div className="task-center-row" key={row.key}>
+        <div className="task-center-meta">
+          <span data-status={row.status}>{labels[row.status]}</span>
+          <span>{row.detail}</span>
+          <time title={new Date(row.at).toLocaleString()}>{formatRelativeTime(row.at)}</time>
+        </div>
+        <strong>{row.title || '未命名会话'}</strong>
+        <div className="task-center-actions">
+          {row.job?.status === 'running' && <Button variant="danger" disabled={!!stopping || !!error}
+            onClick={() => void stop(row.job!)}>停止作业</Button>}
+          <Button onClick={() => { setActive(row.sessionId); setOpen(false) }}>
+            {row.status === 'blocked' ? '去处理' : '打开会话'}
+          </Button>
+        </div>
+      </div>)}
+    </Drawer>
+  </>
+}

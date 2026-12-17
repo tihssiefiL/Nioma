@@ -13,12 +13,14 @@ const server = Bun.serve({
   hostname: '127.0.0.1', port: 0,
   async fetch(req) {
     requests.push(await req.text())
-    const first = requests.length === 1 || requests.length === 4
+    const background = requests.length === 6
+    const first = requests.length === 1 || requests.length === 4 || background
     if (requests.length === 1) await gate
     if (requests.length === 4) await failureGate
     const delta = first
       ? { role: 'assistant', tool_calls: [{ index: 0, id: 'call_one', type: 'function',
-          function: { name: 'write', arguments: JSON.stringify({ path: 'demo.txt', content: requests.length === 1 ? 'ok' : 'again' }) } }] }
+          function: background ? { name: 'bash_background', arguments: JSON.stringify({ command: 'sleep 45' }) }
+            : { name: 'write', arguments: JSON.stringify({ path: 'demo.txt', content: requests.length === 1 ? 'ok' : 'again' }) } }] }
       : { role: 'assistant', content: '已响应第' + requests.length + '次' }
     const chunk = (data: object, finish_reason: string | null) => 'data: ' + JSON.stringify({
       id: 'chatcmpl-demo', object: 'chat.completion.chunk', model: 'placeholder-model',
@@ -28,7 +30,7 @@ const server = Bun.serve({
       { headers: { 'Content-Type': 'text/event-stream' } })
   },
 })
-const harness = prepareHarness({ prefix: 'turn-actions', noCredentials: true })
+const harness = prepareHarness({ prefix: 'turn-actions', noCredentials: true, extraProjects: [{ id: 'other', name: '其他项目' }] })
 const file = join(harness.home, 'channels.json')
 const channels = JSON.parse(readFileSync(file, 'utf8'))
 Object.assign(channels[0], { provider: 'openai-compatible', baseUrl: server.url.href + 'v1' })
@@ -70,8 +72,24 @@ try {
   failCheck()
   await page.getByText(/自动验收（按配置顺序）：失败/).first().waitFor()
   await page.locator('.turn-queue').getByText('继续').waitFor()
+  await page.reload()
+  await page.getByText('1. 失败时保留这条').waitFor()
+  await page.locator('.turn-queue').getByText('继续').waitFor()
   assert.equal(requests.length, 5)
-  console.log('turn actions: ok')
+  const center = page.locator('.task-center-entry')
+  await center.click()
+  await page.locator('.task-center-row').getByText(/1 条已暂停/).waitFor()
+  await page.locator('.task-center-row').getByText('打开会话').click()
+  await page.locator('.turn-queue').getByText('继续').click()
+  await page.getByText('已响应第7次', { exact: false }).first().waitFor()
+  await center.click()
+  const row = page.locator('.task-center-row').filter({ hasText: 'sleep 45' })
+  await row.getByText('停止作业').waitFor()
+  assert.deepEqual(await page.evaluate(() => window.nioma.agent.jobs('other')), [])
+  await row.getByText('停止作业').click()
+  await page.getByRole('button', { name: '停止', exact: true }).click()
+  await row.getByText('已取消', { exact: true }).waitFor()
+  console.log('turn actions and task center: ok')
 } catch (error) {
   console.log(requests.length, (await page.locator('body').innerText()).slice(-900))
   throw error

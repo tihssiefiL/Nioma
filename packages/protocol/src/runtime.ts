@@ -22,6 +22,8 @@ export type RuntimeMethod =
    * 这些状态只活在 utilityProcess 里，主进程看不见；诊断需要数字时必须问它，
    * 而不是在主进程里猜一个 0。
    */
+  | 'listJobs'
+  | 'cancelJob'
   | 'getResources'
   /** Live context occupancy of a session, restored from its persisted Pi transcript. */
   | 'getContext'
@@ -137,6 +139,8 @@ export interface RuntimePayloadMap {
   cancelRun: { runId: string }
   respondTool: { runId: string; callId: string; approved: boolean }
   getState: { sessionId?: string }
+  listJobs: { sessionIds: string[] }
+  cancelJob: { sessionId: string; id: string }
   getResources: Record<string, never>
   /**
    * Reading context occupancy needs the model (context window) but never

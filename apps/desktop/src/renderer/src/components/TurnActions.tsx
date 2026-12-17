@@ -1,18 +1,13 @@
-import { atom, useAtom } from 'jotai'
+import { useAtom, useAtomValue } from 'jotai'
+import { queueSaveFailedAtom, turnQueuesAtom, type Queue } from '../atoms/turn-queues'
 import { useEffect, useRef, useState } from 'react'
 import { Button, Modal, Textarea, notify } from '../ui'
 import type { ChatStatus } from '../atoms/chat-atoms'
 
-interface Queue {
-  items: string[]
-  paused: boolean
-  resume?: boolean
-}
-const queues = atom<Record<string, Queue>>({})
 const empty: Queue = { items: [], paused: false }
 
 export function useTurnQueue(key: string, status: ChatStatus, ready: boolean, send: (text: string) => Promise<boolean>) {
-  const [all, set] = useAtom(queues)
+  const [all, set] = useAtom(turnQueuesAtom)
   const queue = all[key] ?? empty
   const busy = useRef(false)
   function update(change: (current: Queue) => Queue) {
@@ -57,6 +52,7 @@ export function TurnActions({ state, busy, canSend, onQueue, onSteer, project, c
   checks: string[]
   save: (commands: string[]) => void
 }) {
+  const saveFailed = useAtomValue(queueSaveFailedAtom)
   const [editing, setEditing] = useState<number | 'checks' | null>(null)
   const [value, setValue] = useState('')
   const { queue, update, pending } = state
@@ -65,6 +61,7 @@ export function TurnActions({ state, busy, canSend, onQueue, onSteer, project, c
   const locked = pending || editing !== null
   const valid = configuring ? commands.length <= 10 && commands.every(c => c.length <= 1000) : !!value.trim()
   return <div className="turn-actions">
+    {saveFailed && <span role="alert">队列未能保存，重启后可能丢失或恢复旧消息。</span>}
     {queue.items.length > 0 && <div className="turn-queue">
       <div>等待发送 · {queue.items.length} · 仅当前会话打开时自动发送 {queue.paused && '（已暂停）'}
         <Button variant="ghost" disabled={locked} onClick={state.toggle}>{queue.paused ? '继续' : '暂停'}</Button>

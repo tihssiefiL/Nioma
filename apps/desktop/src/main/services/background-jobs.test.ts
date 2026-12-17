@@ -201,3 +201,20 @@ describe('BackgroundJobs', () => {
     expect(jobs.cancel('missing')).toBeUndefined()
   })
 })
+
+it('limits task center summaries to the selected sessions and excludes output', () => {
+  const { jobs, tick } = setup()
+  for (const id of ['first', 'other', 'last']) {
+    const control = deferredRun()
+    jobs.start({ id, sessionId: id, command: 'x'.repeat(250), run: control.run })
+    control.chunk('private output')
+    tick(1)
+  }
+  const rows = jobs.forSessions(new Set(['first', 'last']))
+  expect(rows.map(row => row.id)).toEqual(['last', 'first'])
+  expect(rows[0]?.command).toHaveLength(200)
+  expect(JSON.stringify(rows)).not.toContain('private output')
+  expect(jobs.cancel('last', 'other')).toBeUndefined()
+  expect(jobs.list('last')[0]?.status).toBe('running')
+  jobs.cancelAll()
+})

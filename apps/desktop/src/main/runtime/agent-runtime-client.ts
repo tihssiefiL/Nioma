@@ -141,6 +141,15 @@ export class AgentRuntimeClient {
   }
 
   /** 运行时进程内的资源计数；诊断用，不含命令或输出内容。 */
+  async listJobs(sessionIds: string[]): Promise<import('@nioma/protocol').ProjectJob[]> {
+    if (!this.child || !sessionIds.length) return []
+    return await this.request('listJobs', { sessionIds }) as import('@nioma/protocol').ProjectJob[]
+  }
+
+  async cancelJob(sessionId: string, id: string): Promise<void> {
+    await this.request('cancelJob', { sessionId, id })
+  }
+
   async getResources(): Promise<{ backgroundJobs: { total: number; running: number }; shells: number }> {
     return (await this.request('getResources', {} as never)) as {
       backgroundJobs: { total: number; running: number }

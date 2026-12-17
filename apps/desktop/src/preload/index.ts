@@ -222,6 +222,10 @@ const api = {
       if (verification) args.push(verification)
       return ipcRenderer.invoke(...(args as [string, ...unknown[]]))
     },
+    jobs: (projectId: string): Promise<import('@nioma/protocol').ProjectJob[]> =>
+      ipcRenderer.invoke(AGENT_IPC.JOBS, projectId),
+    cancelJob: (projectId: string, sessionId: string, id: string): Promise<void> =>
+      ipcRenderer.invoke(AGENT_IPC.CANCEL_JOB, projectId, sessionId, id),
     steer: (sessionId: string, runId: string, text: string): Promise<void> =>
       ipcRenderer.invoke(AGENT_IPC.STEER, sessionId, runId, text),
     stop: (sessionId?: string): Promise<void> => ipcRenderer.invoke(AGENT_IPC.STOP, sessionId),

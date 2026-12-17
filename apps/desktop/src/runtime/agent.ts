@@ -1553,6 +1553,17 @@ function handleRequest(request: RuntimeRequest): void {
       )
       break
 
+    case 'listJobs': {
+      const jobs = backgroundJobs.forSessions(new Set(request.payload.sessionIds))
+      respond(createRuntimeResponse(request.id, true, jobs))
+      break
+    }
+    case 'cancelJob': {
+      const { id, sessionId } = request.payload
+      if (!backgroundJobs.cancel(id, sessionId)) fail(request, 'RUN_FAILED', '后台作业已不存在')
+      else respond(createRuntimeResponse(request.id, true, { ok: true }))
+      break
+    }
     case 'getResources': {
       // 只报数字，不报命令与输出：诊断摘要不该携带用户内容。
       const jobs = backgroundJobs.stats()

@@ -166,7 +166,18 @@ export class BackgroundJobs {
     return { total: this.jobs.size, running }
   }
 
-  /** All jobs of a session, newest first (the sidebar has no job list yet). */
+  /** 项目概览只返回命令摘要，不传输出、错误详情和其他会话的作业。 */
+  forSessions(ids: ReadonlySet<string>): import('@nioma/protocol').ProjectJob[] {
+    return [...this.jobs.values()]
+      .map(entry => entry.snapshot)
+      .filter(job => ids.has(job.sessionId))
+      .map(({ id, sessionId, command, startedAt, finishedAt, status }) => ({
+        id, sessionId, command: command.slice(0, 200), startedAt, finishedAt, status,
+      }))
+      .sort((a, b) => b.startedAt - a.startedAt)
+  }
+
+  /** All jobs of a session, newest first. */
   list(sessionId: string): JobSnapshot[] {
     return [...this.jobs.values()]
       .filter((entry) => entry.snapshot.sessionId === sessionId)

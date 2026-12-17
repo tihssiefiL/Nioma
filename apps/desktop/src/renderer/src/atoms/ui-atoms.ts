@@ -1,3 +1,4 @@
+import { dropTurnQueueAtom } from './turn-queues'
 import { atom } from 'jotai'
 import { activeSessionIdAtom } from './session-atoms'
 import { atomWithStorage } from 'jotai/utils'
@@ -250,6 +251,7 @@ export const dropComposerDraftAtom = atom(null, (_get, set, sessionId: string) =
     delete next[sessionId]
     return next
   })
+  set(dropTurnQueueAtom, sessionId)
   persistDraft(sessionId, '')
   // 阅读位置同理：会话没了，记住它读到哪一行也没有意义。
   forgetScrollPosition(sessionId)

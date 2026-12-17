@@ -149,6 +149,8 @@ declare global {
           verification?: string[],
         ): Promise<AgentSendResult>
         /** 停止一个会话的运行（连带它的子会话）；不传则停全部。 */
+        jobs(projectId: string): Promise<import('@nioma/protocol').ProjectJob[]>
+        cancelJob(projectId: string, sessionId: string, id: string): Promise<void>
         steer(sessionId: string, runId: string, text: string): Promise<void>
         stop(sessionId?: string): Promise<void>
         /** Current context tokens/window for one session; no model call. */

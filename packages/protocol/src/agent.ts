@@ -116,7 +116,18 @@ export interface AgentContext {
   selectedQuotes?: SelectionQuote[]
 }
 
+export interface ProjectJob {
+  id: string
+  sessionId: string
+  command: string
+  startedAt: number
+  finishedAt?: number
+  status: 'running' | 'done' | 'failed' | 'cancelled'
+}
+
 export const AGENT_IPC = {
+  JOBS: 'agent:jobs',
+  CANCEL_JOB: 'agent:cancelJob',
   SEND: 'agent:send',
   STEER: 'agent:steer',
   STOP: 'agent:stop',

@@ -156,6 +156,17 @@ export function registerAgentIpc(
     todoStore.migrateSession(sessionId, projectId)
     return todoStore.list(projectId)
   }
+  ipcMain.handle(AGENT_IPC.JOBS, (_event, projectId: unknown) => {
+    if (typeof projectId !== 'string' || !store.getProject(projectId)) throw new Error('项目不存在')
+    return runtime.listJobs(store.listSessions(projectId).map(session => session.id))
+  })
+  ipcMain.handle(AGENT_IPC.CANCEL_JOB, (_event, projectId: unknown, sessionId: unknown, id: unknown) => {
+    if (typeof projectId !== 'string' || !projectId || typeof sessionId !== 'string' || !sessionId ||
+        typeof id !== 'string' || !id || store.getSession(sessionId)?.projectId !== projectId) {
+      throw new Error('后台作业与项目不匹配')
+    }
+    return runtime.cancelJob(sessionId, id)
+  })
   ipcMain.handle(AGENT_IPC.STEER, async (_event, id: unknown, run: unknown, text: unknown) => {
     const session = typeof id === 'string' && store.getSession(id)
     if (!session || childSendBlockReason(session) || typeof run !== 'string' ||

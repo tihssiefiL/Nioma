@@ -598,3 +598,4 @@ export type {
   TerminalState,
   TerminalWriteResult,
 } from './terminal'
+export type { ProjectJob } from './agent'
