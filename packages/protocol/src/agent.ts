@@ -118,6 +118,7 @@ export interface AgentContext {
 
 export const AGENT_IPC = {
   SEND: 'agent:send',
+  STEER: 'agent:steer',
   STOP: 'agent:stop',
   EVENT: 'agent:event',
   POLL: 'agent:poll',

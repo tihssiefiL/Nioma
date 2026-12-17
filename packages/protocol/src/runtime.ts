@@ -12,6 +12,7 @@ export const RUNTIME_PROTOCOL_VERSION = 1
 export type RuntimeMethod =
   | 'handshake'
   | 'startRun'
+  | 'steerRun'
   | 'cancelRun'
   | 'respondTool'
   | 'getState'
@@ -83,6 +84,8 @@ export interface Usage {
 export interface RuntimePayloadMap {
   handshake: { protocolVersion: number; clientId: string }
   startRun: {
+    interactive?: boolean
+    verification?: string[]
     sessionId: string
     input: string
     channel: AgentChannel
@@ -130,6 +133,7 @@ export interface RuntimePayloadMap {
      */
     piStartBeforeIndex?: number
   }
+  steerRun: { sessionId: string; runId: string; text: string }
   cancelRun: { runId: string }
   respondTool: { runId: string; callId: string; approved: boolean }
   getState: { sessionId?: string }

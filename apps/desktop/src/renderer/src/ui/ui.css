@@ -2176,3 +2176,9 @@
 .ui-kit-resize-horizontal {
   width: 240px;
 }
+
+.turn-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.turn-actions .ui-button { font-size: 12px; padding: 3px 8px; min-height: 26px; }
+.turn-queue { width: 100%; max-height: 150px; overflow: auto; font-size: 13px; }
+.turn-queue > div { display: flex; align-items: center; gap: 4px; }
+.turn-queue span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

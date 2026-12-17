@@ -14,6 +14,8 @@ import type { AgentRunOptions } from './agent'
  */
 export function buildRunOptions(payload: RuntimePayloadMap['startRun']): AgentRunOptions {
   return {
+    interactive: payload.interactive,
+    verification: payload.verification,
     grants: payload.grants,
     attachments: payload.attachments,
     context: payload.context,

@@ -202,6 +202,7 @@ const api = {
       selectedElements?: SelectedElementRequest[],
       expertId?: string,
       selectedQuotes?: SelectionQuote[],
+      verification?: string[],
     ): Promise<AgentSendResult> => {
       // 尾部参数按需追加：老调用方仍然只传 4 个，形状不变。
       const elements =
@@ -215,11 +216,14 @@ const api = {
         referencedPaths ?? [],
         attachmentIds ?? [],
       ]
-      if (elements || expertId || quotes) args.push(elements ?? [])
-      if (expertId || quotes) args.push(expertId ?? '')
-      if (quotes) args.push(quotes)
+      if (elements || expertId || quotes || verification) args.push(elements ?? [])
+      if (expertId || quotes || verification) args.push(expertId ?? '')
+      if (quotes || verification) args.push(quotes ?? [])
+      if (verification) args.push(verification)
       return ipcRenderer.invoke(...(args as [string, ...unknown[]]))
     },
+    steer: (sessionId: string, runId: string, text: string): Promise<void> =>
+      ipcRenderer.invoke(AGENT_IPC.STEER, sessionId, runId, text),
     stop: (sessionId?: string): Promise<void> => ipcRenderer.invoke(AGENT_IPC.STOP, sessionId),
     context: (sessionId: string): Promise<{ context?: ContextUsage }> =>
       ipcRenderer.invoke(AGENT_IPC.CONTEXT, sessionId),

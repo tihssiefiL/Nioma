@@ -156,6 +156,14 @@ export function registerAgentIpc(
     todoStore.migrateSession(sessionId, projectId)
     return todoStore.list(projectId)
   }
+  ipcMain.handle(AGENT_IPC.STEER, async (_event, id: unknown, run: unknown, text: unknown) => {
+    const session = typeof id === 'string' && store.getSession(id)
+    if (!session || childSendBlockReason(session) || typeof run !== 'string' ||
+        typeof text !== 'string' || !text.trim() || text.length > 16000) {
+      throw new Error('无法追加指令，请检查会话和消息长度')
+    }
+    await runtime.steerRun(session.id, run, text.trim())
+  })
   ipcMain.handle(
     AGENT_IPC.SEND,
     async (
@@ -167,6 +175,7 @@ export function registerAgentIpc(
       selectedElement?: unknown,
       expertId?: unknown,
       selectedQuotes?: unknown,
+      verification?: unknown,
     ) => {
     if (typeof input !== 'string') throw new Error('消息不能为空')
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
@@ -201,6 +210,11 @@ export function registerAgentIpc(
     // 只读子会话（专家评估）可以追问，但授权仍按它的档位降级（见下）。
     const blocked = childSendBlockReason(session)
     if (blocked) throw new Error(blocked)
+    if (verification !== undefined && (session.mode !== 'agent' || session.childWriteScope ||
+        !Array.isArray(verification) || verification.length > 10 ||
+        !verification.every(c => typeof c === 'string' && c.trim() && c.length <= 1000 && !/[\r\n\0]/.test(c)))) {
+      throw new Error('自动验收仅支持普通项目会话，最多 10 条单行命令，每条最多 1000 字')
+    }
 
     // Legacy sessions without a binding use the first configured channel;
     // once bound, a deleted channel must be reselected explicitly instead of
@@ -403,6 +417,8 @@ export function registerAgentIpc(
       attachments,
       context,
       mode: session.mode,
+      interactive: true,
+      ...(Array.isArray(verification) ? { verification } : {}),
       mcp: resolveMcpPlan(session),
       // 方案审批：Agent 会话默认要求；用户在本会话里选过“不用再问”后放行。
       // 只影响写入工具门禁，不替代 WorkspaceGrant 与命令风险审批。

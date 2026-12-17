@@ -1,0 +1,108 @@
+import { atom, useAtom } from 'jotai'
+import { useEffect, useRef, useState } from 'react'
+import { Button, Modal, Textarea, notify } from '../ui'
+import type { ChatStatus } from '../atoms/chat-atoms'
+
+interface Queue {
+  items: string[]
+  paused: boolean
+  resume?: boolean
+}
+const queues = atom<Record<string, Queue>>({})
+const empty: Queue = { items: [], paused: false }
+
+export function useTurnQueue(key: string, status: ChatStatus, ready: boolean, send: (text: string) => Promise<boolean>) {
+  const [all, set] = useAtom(queues)
+  const queue = all[key] ?? empty
+  const busy = useRef(false)
+  function update(change: (current: Queue) => Queue) {
+    set(prev => ({ ...prev, [key]: change(prev[key] ?? empty) }))
+  }
+  const [pending, setPending] = useState(false)
+  useEffect(() => {
+    const first = queue.items[0]
+    if (!first || busy.current || queue.paused || !ready) return
+    if (status === 'streaming' || status === 'running') return
+    if (!queue.resume && status !== 'done') {
+      update(q => ({ ...q, paused: true }))
+      return
+    }
+    busy.current = true
+    setPending(true)
+    void send(first).catch(() => false).then(ok => {
+      update(q => ok ? { ...q, resume: false, items: q.items.slice(1) } : { ...q, resume: false, paused: true })
+      busy.current = false
+      setPending(false)
+    })
+  }, [queue, status, ready, send])
+  return {
+    queue, pending, update,
+    toggle() {
+      update(q => ({ ...q, paused: !q.paused,
+        resume: q.paused && status !== 'streaming' && status !== 'running' }))
+    },
+    push(text: string) {
+      update(q => ({ items: [...q.items, text], paused: q.items.length > 0 && q.paused }))
+    },
+  }
+}
+
+export function TurnActions({ state, busy, canSend, onQueue, onSteer, project, checks, save }: {
+  state: ReturnType<typeof useTurnQueue>
+  busy: boolean
+  canSend: boolean
+  onQueue: () => void
+  onSteer: () => void
+  project?: string
+  checks: string[]
+  save: (commands: string[]) => void
+}) {
+  const [editing, setEditing] = useState<number | 'checks' | null>(null)
+  const [value, setValue] = useState('')
+  const { queue, update, pending } = state
+  const commands = value.split('\n').map(line => line.trim()).filter(Boolean)
+  const configuring = editing === 'checks'
+  const locked = pending || editing !== null
+  const valid = configuring ? commands.length <= 10 && commands.every(c => c.length <= 1000) : !!value.trim()
+  return <div className="turn-actions">
+    {queue.items.length > 0 && <div className="turn-queue">
+      <div>等待发送 · {queue.items.length} · 仅当前会话打开时自动发送 {queue.paused && '（已暂停）'}
+        <Button variant="ghost" disabled={locked} onClick={state.toggle}>{queue.paused ? '继续' : '暂停'}</Button>
+      </div>
+      {queue.items.map((text, i) => <div key={i}>
+        <span title={text}>{i + 1}. {text}</span>
+        <Button variant="ghost" disabled={locked || !i} onClick={() => update(q => {
+          const items = [...q.items]
+          items.splice(i - 1, 0, ...items.splice(i, 1))
+          return { ...q, items }
+        })}>上移</Button>
+        <Button variant="ghost" disabled={locked} onClick={() => { update(q => ({ ...q, paused: true })); setEditing(i); setValue(text) }}>编辑</Button>
+        <Button variant="ghost" disabled={locked} onClick={() => update(q => ({ ...q, items: q.items.filter((_, n) => n !== i) }))}>移除</Button>
+      </div>)}
+    </div>}
+    {project && <Button variant="ghost" onClick={() => { setEditing('checks'); setValue(checks.join('\n')) }}>
+      自动验收{checks.length ? ' · ' + checks.length : ' · 关'}
+    </Button>}
+    {busy && <>
+      <Button variant="ghost" disabled={!canSend} onClick={onSteer}>追加到本轮</Button>
+      <Button disabled={!canSend} onClick={onQueue}>排队发送 ↵</Button>
+    </>}
+    {editing !== null && <Modal open onClose={() => setEditing(null)}
+      title={configuring ? '自动验收 · ' + project : '编辑排队消息'}
+      footer={<>
+        <Button onClick={() => setEditing(null)}>取消</Button>
+        <Button variant="primary" disabled={!valid} onClick={() => {
+          if (configuring) {
+            try { save(commands) } catch { notify.error({ title: '无法保存验收设置' }); return }
+          } else {
+            update(q => ({ ...q, items: q.items.map((item, n) => n === editing ? value.trim() : item) }))
+          }
+          setEditing(null)
+        }}>保存</Button>
+      </>}>
+      {configuring && <p>从下一轮起，Agent 通过文件工具修改文件并成功完成后，按顺序执行以下命令。沿用命令审批，失败即停。每行一条，最多 10 条，每条最多 1000 字。清空保存可关闭。</p>}
+      <Textarea aria-label={configuring ? '验收命令' : '排队消息'} rows={5} value={value} onChange={setValue}
+        placeholder={configuring ? 'bun run typecheck\nbun run test' : ''} />
+    </Modal>}
+  </div>
+}

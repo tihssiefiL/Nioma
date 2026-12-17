@@ -146,8 +146,10 @@ declare global {
           expertId?: string,
           /** 用户从对话中划词引用的原文（可多段），随本轮提示词注入。 */
           selectedQuotes?: SelectionQuote[],
+          verification?: string[],
         ): Promise<AgentSendResult>
         /** 停止一个会话的运行（连带它的子会话）；不传则停全部。 */
+        steer(sessionId: string, runId: string, text: string): Promise<void>
         stop(sessionId?: string): Promise<void>
         /** Current context tokens/window for one session; no model call. */
         context(sessionId: string): Promise<{ context?: ContextUsage }>

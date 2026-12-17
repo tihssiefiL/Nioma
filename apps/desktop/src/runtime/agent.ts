@@ -90,6 +90,8 @@ interface BootstrapMessage {
 }
 
 interface ActiveRun {
+  steer?: (text: string) => Promise<void>
+  verification?: AbortController
   /** Null while the session is still being created (cold start). */
   session?: AgentSession
   cancelled: boolean
@@ -100,6 +102,8 @@ interface ActiveRun {
 }
 
 export interface AgentRunOptions {
+  interactive?: boolean
+  verification?: string[]
   grants: AgentGrant[]
   attachments?: RuntimeAttachment[]
   context?: AgentContext
@@ -969,6 +973,12 @@ async function runAgent(
       mcp,
     )
 
+    const customTools = applyToolPipeline(effectiveTools, {
+      spillRoot,
+      planApproval: options.planApproval === true,
+      approvedPlan: () => approvedPlanId,
+      guard,
+    })
     const created = await createAgentSession({
       model,
       modelRuntime,
@@ -996,15 +1006,7 @@ async function runAgent(
               // `tool_search`, which loads deferred tools on demand).
               mcp.toolEntries,
             ),
-      customTools:
-        options.mode === 'chat'
-          ? []
-          : applyToolPipeline(effectiveTools, {
-              spillRoot,
-              planApproval: options.planApproval === true,
-              approvedPlan: () => approvedPlanId,
-              guard,
-            }),
+      customTools,
     })
 
     session = created.session
@@ -1161,6 +1163,19 @@ async function runAgent(
       return
     }
 
+    const recordStep = (step: ToolStep) => {
+      steps.set(step.id, step)
+      emit({ kind: 'event', type: 'run.tool', runId, sessionId, step })
+    }
+    const current = session
+    if (active && options.interactive) {
+      active.steer = async (text) => {
+        if (!current.isStreaming || active.cancelled) throw new Error('当前阶段不能追加，请改用排队')
+        await current.steer(text)
+        if (!active.steer || active.cancelled) throw new Error('本轮已结束，请检查后重新发送')
+        recordStep({ id: randomUUID(), name: '追加指令', input: { text }, status: 'ok', output: '已提交给运行中的 Agent' })
+      }
+    }
     const baseline = turnBaseline
     await session.prompt(
       buildTurnPrompt(
@@ -1175,6 +1190,7 @@ async function runAgent(
       { images: promptImages },
     )
 
+    if (active) active.steer = undefined
     const cancelled = runs.get(runId)?.cancelled ?? false
     // Final text is the canonical record (UI restore + session log); scrub
     // it too so a mid-stream leak never reaches persistence even when the
@@ -1184,6 +1200,34 @@ async function runAgent(
     const rawFinalText = collectFinalText(session.messages, baseline) ?? ''
     const finalText = dsmlFilter ? tidyStrippedText(stripDsmlBlocks(rawFinalText)) : rawFinalText
     const outcome = classifyRunOutcome(session.messages, baseline, cancelled)
+    const changes = collector.finalize()
+    const checks: string[] = []
+    let status = outcome.status
+    if (active && options.interactive && options.mode === 'agent' && changes.length && status === 'done') {
+      const bash = customTools.find(tool => tool.name === 'bash')
+      active.verification = new AbortController()
+      for (const command of options.verification ?? []) {
+        if (active.cancelled) break
+        const id = randomUUID()
+        const started = Date.now()
+        const step: ToolStep = { id, name: '自动验收', input: { command }, status: 'running' }
+        recordStep(step)
+        try {
+          if (!bash) throw new Error('当前会话未授权命令工具')
+          const result = await bash.execute(id, { command } as never, active.verification.signal, undefined, undefined as never)
+          if (result.isError) throw new Error(summarizeToolResult(result))
+          recordStep({ ...step, status: 'ok', durationMs: Date.now() - started, output: summarizeToolResult(result) })
+          checks.push('通过')
+        } catch (error) {
+          status = active.cancelled ? 'stopped' : 'failed'
+          recordStep({ ...step, status: 'error', durationMs: Date.now() - started,
+            output: error instanceof Error ? error.message : String(error) })
+          checks.push(active.cancelled ? '已停止' : '失败')
+          break
+        }
+      }
+      if (active.cancelled) status = 'stopped'
+    }
     const reasoning = collectThinking(session.messages, baseline, thinkingBuffer)
     piLeafId = sessionManager.getLeafId() ?? undefined
     emit({
@@ -1191,13 +1235,13 @@ async function runAgent(
       type: 'run.finished',
       runId,
       sessionId,
-      status: outcome.status,
-      text:
+      status,
+      text: checks.length ? [finalText, '自动验收（按配置顺序）：' + checks.join('、')].filter(Boolean).join('\n\n') :
         finalText ||
         (outcome.status === 'failed'
           ? describeError('RUN_FAILED', outcome.errorMessage ?? '模型返回错误')
           : ''),
-      changes: collector.finalize(),
+      changes,
       steps: [...steps.values()],
       ...(deliverables.length > 0 ? { deliverables: deliverables.map((item) => ({ ...item })) } : {}),
       usage: collectUsage(session),
@@ -1597,10 +1641,24 @@ function handleRequest(request: RuntimeRequest): void {
       break
     }
 
+    case 'steerRun': {
+      const { runId, sessionId, text } = request.payload
+      const run = runs.get(runId)
+      if (!run?.steer || run.sessionId !== sessionId || run.cancelled) {
+        fail(request, 'RUN_FAILED', '当前阶段不能追加，请改用排队')
+        break
+      }
+      void run.steer(text).then(
+        () => respond(createRuntimeResponse(request.id, true, { ok: true })),
+        error => fail(request, 'RUN_FAILED', error instanceof Error ? error.message : '追加失败'),
+      )
+      break
+    }
     case 'cancelRun': {
       const run = runs.get(request.payload.runId)
       if (run) {
         run.cancelled = true
+        run.verification?.abort()
         // 启动中的任务还没有 session：只记住取消意图，创建完成后由 runAgent 收尾。
         if (run.session) {
           run.state = 'stopping'

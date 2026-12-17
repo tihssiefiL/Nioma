@@ -76,6 +76,11 @@ export class AgentRuntimeClient {
   }
 
   /** Cancel one run by id (children are cancelled by their own owners). */
+  async steerRun(sessionId: string, runId: string, text: string): Promise<void> {
+    if (this.sessionRuns.get(sessionId) !== runId) throw new Error('该轮已结束，请重新发送')
+    await this.request('steerRun', { sessionId, runId, text })
+  }
+
   async cancelRun(runId: string): Promise<void> {
     // 映射保留到终态事件：启动中的任务也要能找到 runId 才能被取消/再次停止。
     await this.request('cancelRun', { runId })

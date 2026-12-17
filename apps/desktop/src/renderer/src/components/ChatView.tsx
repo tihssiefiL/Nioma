@@ -1,3 +1,5 @@
+import { TurnActions, useTurnQueue } from './TurnActions'
+import { atomWithStorage } from 'jotai/utils'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type {
@@ -166,6 +168,8 @@ const EMPTY_EXPANDED: ReadonlySet<string> = new Set<string>()
  * 所以只需要在同一个窗口里不重复（序号足够）。
  */
 let pendingTurnSeq = 0
+
+const verificationAtom = atomWithStorage<Record<string, string[]>>('nioma.verification', {}, undefined, { getOnInit: true })
 
 export function ChatView(): React.JSX.Element {
   // Per-session chat state: switching sessions renders the cached
@@ -1524,6 +1528,32 @@ export function ChatView(): React.JSX.Element {
     }
   }
 
+  const [verification, setVerification] = useAtom(verificationAtom)
+  const project = mode === 'agent' && !activeSession?.childWriteScope &&
+    (!activeSession || activeSession.projectId === activeProject?.id) ? activeProject : null
+  const checks = project ? verification[project.id] ?? [] : []
+  const running = status === 'streaming' || status === 'running'
+  const plain = !pendingAttachments.length && !pickedDrafts.length && !quoteDrafts.length && !referenced.length
+  const [steering, setSteering] = useState(false)
+  const queueState = useTurnQueue(draftKey, status,
+    !!draftSessionId && !childLocked && !attachmentBusy && !compacting,
+    async text => !!(await sendText(text, [], [], [], undefined, [])))
+  async function steer() {
+    const run = messages.at(-1)?.turnId
+    if (!draftSessionId || !run || steering || !plain || !input.trim()) return
+    setSteering(true)
+    writeDraft(draftKey, '')
+    try {
+      await window.nioma.agent.steer(draftSessionId, run, input.trim())
+      notify.success({ title: '已向本轮追加指令' })
+    } catch (error) {
+      mergeDraft({ key: draftKey, value: input })
+      notify.error({ title: '追加失败', description: formatIpcError(error) })
+    } finally {
+      setSteering(false)
+    }
+  }
+
   async function send(): Promise<void> {
     // Enter 走的是这条路径，不经过按钮的 disabled：同一个守卫要在这里也生效。
     if (childLocked) return
@@ -1531,6 +1561,16 @@ export function ChatView(): React.JSX.Element {
     const text = stripDanglingMention(input).trim()
     // 只点选了元素或只划了引用、没打字也应该能发：用户的意思是「就这些内容」。
     if ((!text && pickedDrafts.length === 0 && quoteDrafts.length === 0) || attachmentBusy || compacting) return
+    if (running) {
+      if (!draftSessionId || !plain || !text) {
+        notify.error({ title: '排队仅支持纯文本，请先移除附件和引用' })
+        return
+      }
+      queueState.push(text)
+      updateInput('')
+      setMention(null)
+      return
+    }
     const references = referenced.map((entry) => entry.token)
     setMention(null)
     escapedTokenRef.current = null
@@ -1551,7 +1591,7 @@ export function ChatView(): React.JSX.Element {
     originDraftKey?: string,
     /** 重试历史轮次时带上当时引用的原文；缺省用当前输入区的引用草稿。 */
     quotesOverride?: SelectionQuote[],
-  ): Promise<void> {
+  ): Promise<boolean | void> {
     const drafts = onlyDrafts ?? pickedDrafts
     const quotesForTurn: SelectionQuote[] = quotesOverride ?? quoteDraftsPayload(quoteDrafts)
     if ((!text && drafts.length === 0 && quotesForTurn.length === 0) || status === 'streaming' || compacting || sendingRef.current || attachmentBusy) return
@@ -1623,7 +1663,9 @@ export function ChatView(): React.JSX.Element {
       )
       const attachmentIds = attachments.map((attachment) => attachment.id)
       const result =
-        quotesForTurn.length > 0
+        checks.length > 0
+          ? await window.nioma.agent.send(outgoing, sessionId, referencedPaths, attachmentIds, elementPayload, advisor?.id, quotesForTurn, checks)
+          : quotesForTurn.length > 0
           ? await window.nioma.agent.send(
               outgoing,
               sessionId,
@@ -1695,6 +1737,7 @@ export function ChatView(): React.JSX.Element {
         })
         notifyAttachmentsChanged(sessionId)
       }
+      return true
     } catch (cause) {
       updateSessionChat(sessionId, (state) =>
         setSendError(
@@ -2375,6 +2418,14 @@ export function ChatView(): React.JSX.Element {
               rows={1}
             />
           </div>
+
+          {!childLocked && <TurnActions key={draftKey} state={queueState} busy={running && !!draftSessionId}
+            canSend={plain && !!input.trim() && !steering && !compacting && !attachmentBusy}
+            onQueue={() => void send()} onSteer={() => void steer()}
+            project={project?.name} checks={checks}
+            save={commands => {
+              if (project) setVerification(prev => ({ ...prev, [project.id]: commands }))
+            }} />}
 
           <ComposerToolbar
             status={status}

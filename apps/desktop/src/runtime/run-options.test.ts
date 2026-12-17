@@ -5,6 +5,8 @@ import { buildRunOptions, withCommandAllowlistPolicy } from './run-options'
 /** A payload with every optional field set, so a dropped field is visible. */
 function fullPayload(): RuntimePayloadMap['startRun'] {
   return {
+    interactive: true,
+    verification: ['bun test'],
     sessionId: 's-1',
     input: '你好',
     channel: { provider: 'openai', baseUrl: 'https://x', modelId: 'm-1', apiKey: 'k' },
@@ -24,6 +26,8 @@ describe('buildRunOptions', () => {
   it('carries every payload field through', () => {
     const options = buildRunOptions(fullPayload())
 
+    expect(options.interactive).toBe(true)
+    expect(options.verification).toEqual(['bun test'])
     expect(options.grants).toHaveLength(1)
     expect(options.mode).toBe('agent')
     expect(options.rolePrompt).toBe('你是前端专家')
