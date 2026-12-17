@@ -357,7 +357,8 @@ export function ConversationFiles(): React.JSX.Element {
         })
       }
     } catch (cause) {
-      setError(formatIpcError(cause))
+      notify.error({ title: '添加对话文件失败', description: formatIpcError(cause) })
+      setRefreshAt(Date.now())
     } finally {
       setAddBusy(false)
     }
@@ -823,7 +824,7 @@ export function ConversationFiles(): React.JSX.Element {
           </button>
         </span>
       </header>
-      {dropActive ? <p className="muted file-hint">松开即导入：小文件复制进会话，文件夹与大文件以引用添加。</p> : null}
+      {dropActive ? <p className="drop-overlay">松开以添加文件或引用文件夹</p> : null}
       {!activeSessionId ? (
         <p className="muted file-hint">选择或创建会话后，这里会显示附件。</p>
       ) : (

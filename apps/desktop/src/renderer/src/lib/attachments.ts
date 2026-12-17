@@ -11,11 +11,22 @@ export function shouldCreateTextAttachment(text: string): boolean {
   return text.length > LARGE_PASTE_CHARACTERS
 }
 
+/** 微信拖出的可能只是受 macOS 保护的临时路径，错误提示不展示账号和目录。 */
+export function wechatDropHint(path: string, project = false): string | undefined {
+  if (!path.includes('/Containers/com.tencent.xinWeChat/')) return
+  return project
+    ? '无法访问微信临时文件。请先将文件另存到下载文件夹，再拖入项目。'
+    : '无法读取微信临时文件。可在微信中复制图片，粘贴到输入框，或另存后再拖入。'
+}
+
 /** FileReader works in the sandboxed renderer and never exposes a source path. */
 export function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
-    reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`))
+    reader.onerror = () => {
+      const path = window.nioma.files.getPathForFile(file)
+      reject(new Error(wechatDropHint(path) ?? `读取文件失败：${file.name}`))
+    }
     reader.onload = () => {
       const result = reader.result
       if (typeof result !== 'string') {

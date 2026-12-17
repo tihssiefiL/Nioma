@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { splitTransferFiles } from './attachments'
+import { splitTransferFiles, wechatDropHint } from './attachments'
 
 describe('splitTransferFiles', () => {
   it('keeps empty files and ignores text items when matching directory entries', () => {
@@ -22,4 +22,12 @@ describe('splitTransferFiles', () => {
     const files = [{ name: 'screenshot.png' }]
     expect(splitTransferFiles({ files } as unknown as DataTransfer)).toEqual({ files, directories: [] })
   })
+})
+
+it('gives destination-specific guidance without exposing WeChat paths', () => {
+  const path = '/Library/Containers/com.tencent.xinWeChat/Data/private-id/temp/a.png'
+  expect(wechatDropHint(path)).toContain('粘贴')
+  expect(wechatDropHint('EPERM: copyfile ' + path, true)).toContain('拖入项目')
+  expect(wechatDropHint(path)).not.toContain('private-id')
+  expect(wechatDropHint('/tmp/a.png')).toBeUndefined()
 })

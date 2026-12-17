@@ -28,7 +28,7 @@ import { composerReferenceAtom, fileRevealAtom } from '../atoms/ui-atoms'
 import {
   MAX_ATTACHMENT_BYTES,
   notifyAttachmentsChanged,
-  readFileAsBase64,
+  wechatDropHint,
   subscribeAttachmentsChanged,
 } from '../lib/attachments'
 import { subscribeAgentEvents } from '../lib/agent-events'
@@ -310,7 +310,9 @@ export function FilesTab(): React.JSX.Element {
         setRefreshAt(Date.now())
       }
     } catch (cause) {
-      notify.error({ title: '导入失败', description: formatIpcError(cause) })
+      const message = formatIpcError(cause)
+      const hint = /EPERM|EACCES/.test(message) ? wechatDropHint(message, true) : undefined
+      notify.error({ title: '导入失败', description: hint ?? message })
     } finally {
       setFileBusy(false)
     }
@@ -731,11 +733,7 @@ export function FilesTab(): React.JSX.Element {
       <p className="muted file-hint side-hint">
         ★ 标记的文件/目录会作为项目常驻上下文，每轮随提示注入。
       </p>
-      {dropActive ? (
-        <div className="drop-overlay" aria-hidden="true">
-          <span>松开导入文件/文件夹</span>
-        </div>
-      ) : null}
+      {dropActive ? <p className="drop-overlay">松开以导入文件或文件夹到项目</p> : null}
 
       {blame && blame.id === projectId && <Modal open onClose={() => setBlame(null)} title={'行历史 · ' + blame.path} size="lg" footer={null}>
         <pre className="git-inspection">{blame.text || '没有行历史'}</pre>

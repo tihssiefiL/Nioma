@@ -4794,6 +4794,7 @@ body.is-resizing .workspace {
   border-color: var(--border-hover);
 }
 
+.side-file-section.drag-over,
 .composer-card.drop-active {
   border: 1px dashed var(--accent);
   background: var(--bg-info-soft);
@@ -5048,6 +5049,7 @@ body.is-resizing .workspace {
   min-height: 16px;
 }
 
+.drop-overlay,
 .composer-drop-hint {
   position: absolute;
   inset: 0;
@@ -5875,6 +5877,7 @@ body.is-resizing .workspace {
 }
 
 .side-file-section {
+  position: relative;
   display: flex;
   flex: 1 0 260px;
   flex-direction: column;
@@ -6067,37 +6070,6 @@ body.is-resizing .workspace {
   gap: 6px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--border-soft);
-}
-
-/* Drag-and-drop import zone on the project-files section. */
-.project-files {
-  position: relative;
-}
-
-.project-files.drag-over {
-  border-color: var(--accent);
-}
-
-.drop-overlay {
-  position: absolute;
-  inset: 3px;
-  z-index: 5;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 2px dashed var(--accent);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  pointer-events: none;
-}
-
-.drop-overlay span {
-  padding: 5px 12px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--bg-panel);
-  font-size: 12px;
-  color: var(--text-secondary);
 }
 
 .drag-hint {
@@ -6293,13 +6265,6 @@ body.is-resizing .workspace {
 .conversation-attachment-row.unreadable .tree-name,
 .conversation-attachment-row.missing .tree-name {
   color: var(--text-dim);
-}
-
-/* 拖拽高亮：与项目文件面板的 drop-active 保持同一视觉语言 */
-.side-file-section.drag-over {
-  outline: 2px dashed var(--accent);
-  outline-offset: -4px;
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .attachment-image-wrap {
