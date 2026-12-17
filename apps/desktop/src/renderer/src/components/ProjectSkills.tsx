@@ -3,7 +3,8 @@ import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { ProjectInfo, SkillInfo, SkillSource } from '@nioma/protocol'
 import { projectsAtom } from '../atoms/project-atoms'
 import { refreshSkillsAtom, skillsSnapshotAtom } from '../atoms/skill-atoms'
-import { Checkbox, Input, Select, Tooltip, notify } from '../ui'
+import { ChevronRightIcon } from '../ui/icons'
+import { Button, Checkbox, Input, Select, Tooltip, notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
 import { SkillDetailDrawer } from './SkillDetailDrawer'
 
@@ -103,7 +104,7 @@ export function ProjectSkills({ project }: { project: ProjectInfo }): React.JSX.
           <Tooltip
             label={
               <span className="side-help-text">
-                引用的技能在本项目的 Agent 会话中可见；全局启用的无需引用。导入/管理：设置 → 技能。
+                引用后，本项目的 Agent 会话即可使用该技能，不会复制文件。全局启用的技能无需引用。可在设置中的「技能」页管理。
               </span>
             }
             placement="bottom"
@@ -119,7 +120,7 @@ export function ProjectSkills({ project }: { project: ProjectInfo }): React.JSX.
             </button>
           </Tooltip>
         </span>
-        <span className="muted">引用激活 · 不复制文件</span>
+        <span className="muted">已引用 {existing.length} 项</span>
       </header>
       <div className="project-skills-body">
         <div className="project-skills-toolbar">
@@ -159,31 +160,31 @@ export function ProjectSkills({ project }: { project: ProjectInfo }): React.JSX.
           ) : null}
           {visible.map((skill) => (
             <div key={`${skill.source}:${skill.name}`} className="pskill-row">
-              <div className="pskill-main">
-                <div className="pskill-name">
-                  <span>{skill.name}</span>
-                  <span className="skill-origin">{SOURCE_LABEL[skill.source] ?? skill.source}</span>
-                </div>
-                <p className="pskill-desc">{skill.description}</p>
-                <button
-                  type="button"
-                  className="ghost pskill-detail"
-                  onClick={() => setDetailName(skill.name)}
-                >
-                  详情
-                </button>
+              <Button
+                variant="ghost"
+                className="pskill-detail"
+                title={skill.name}
+                aria-label={`查看 ${skill.name} 详情`}
+                onClick={() => setDetailName(skill.name)}
+              >
+                <span>{skill.name}</span>
+                <ChevronRightIcon />
+              </Button>
+              {skill.description && <p className="pskill-desc">{skill.description}</p>}
+              <div className="pskill-meta">
+                <span className={`pskill-origin ${skill.source}`}>{SOURCE_LABEL[skill.source] ?? skill.source}</span>
+                {skill.global ? (
+                  <span className="muted pskill-state">全局已启用</span>
+                ) : (
+                  <Checkbox
+                    checked={refSet.has(skill.name)}
+                    onChange={(checked) => toggleRef(skill, checked)}
+                    aria-label={`引用 ${skill.name}`}
+                  >
+                    引用
+                  </Checkbox>
+                )}
               </div>
-              {skill.global ? (
-                <span className="muted pskill-state">全局已启用</span>
-              ) : (
-                <Checkbox
-                  checked={refSet.has(skill.name)}
-                  onChange={(checked) => toggleRef(skill, checked)}
-                  aria-label={`引用 ${skill.name}`}
-                >
-                  引用
-                </Checkbox>
-              )}
             </div>
           ))}
         </div>

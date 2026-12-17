@@ -5902,7 +5902,7 @@ body.is-resizing .workspace {
   flex-direction: column;
   gap: 8px;
   padding: 8px 10px;
-  overflow-y: auto;
+  overflow: hidden;
   min-height: 0;
 }
 
@@ -5922,61 +5922,82 @@ body.is-resizing .workspace {
   min-width: 92px;
 }
 
-.pskill-detail {
-  align-self: flex-start;
-  padding: 0;
-  border: none;
-  background: none;
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.pskill-detail:hover {
-  color: var(--text);
-}
-
 .project-skills-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .pskill-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 6px 8px;
-  border: 1px solid var(--border-soft);
-  border-radius: 6px;
+  padding: 11px 3px;
 }
 
-.pskill-main {
-  flex: 1;
-  min-width: 0;
+.pskill-row + .pskill-row {
+  border-top: 1px solid var(--border-soft);
 }
 
-.pskill-name {
+.pskill-row .ui-button.pskill-detail {
   display: flex;
+  width: 100%;
+  justify-content: space-between;
   align-items: center;
   gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
   font-size: 13px;
   font-weight: 600;
+  line-height: 1.45;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.pskill-detail svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.pskill-row .pskill-detail:hover,
+.pskill-detail:hover svg {
+  color: var(--accent);
 }
 
 .pskill-desc {
-  margin: 2px 0 0;
+  margin: 4px 0 0;
   font-size: 12px;
-  color: var(--text-muted);
+  line-height: 1.55;
+  color: var(--text-secondary);
   overflow: hidden;
+  overflow-wrap: anywhere;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
 
-.pskill-state {
-  flex: 0 0 auto;
-  font-size: 12px;
+.pskill-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 7px;
+  font-size: 11px;
   white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.pskill-origin {
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg-hover);
+}
+
+.pskill-origin.user {
+  color: var(--accent);
+  background: var(--bg-info-soft);
+}
+
+.pskill-meta .ui-checkbox {
+  font-size: 12px;
 }
 
 .skills-empty {
