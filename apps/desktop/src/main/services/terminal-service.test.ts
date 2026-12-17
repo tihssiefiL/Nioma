@@ -8,6 +8,7 @@ import {
   TerminalService,
   TerminalServiceError,
   type TerminalRuntime,
+  type TerminalServiceOptions,
 } from './terminal-service'
 
 class FakeRuntime implements TerminalRuntime {
@@ -79,7 +80,7 @@ let runtime: FakeRuntime
 let delivered: Array<{ ownerId: number; event: TerminalEvent }>
 let service: TerminalService
 
-function createService(overrides: { idleHostMs?: number; reserveTtlMs?: number } = {}): TerminalService {
+function createService(overrides: Partial<TerminalServiceOptions> = {}): TerminalService {
   return new TerminalService({
     store: {
       getProject: (id) =>
@@ -223,26 +224,41 @@ describe('TerminalService · create', () => {
   })
 
   it('enforces per-project and per-window quotas', () => {
-    for (let i = 0; i < 4; i += 1) {
+    for (let i = 0; i < 12; i += 1) {
       service.create(OWNER, { requestId: `req-${i}`, projectId: 'p1', profileId: 'login' })
     }
-    // 每项目 4 个：同一项目第 5 个被拒绝，另一个项目仍有配额
+    // 每项目 12 个：同一项目第 13 个被拒绝，另一个项目仍有配额
     expectServiceError(
-      () => service.create(OWNER, { requestId: 'req-5', projectId: 'p1', profileId: 'login' }),
+      () => service.create(OWNER, { requestId: 'over-project', projectId: 'p1', profileId: 'login' }),
       'TERMINAL_LIMIT_REACHED',
     )
     const p2 = service.create(OWNER, { requestId: 'req-p2', projectId: 'p2', profileId: 'login' })
     expect(p2.projectId).toBe('p2')
 
-    // 每窗口 8 个：另一个窗口在 p3、p4 各开 4 个后，到 p2 被全窗口上限拦住
-    for (let i = 0; i < 4; i += 1) {
+    // 每窗口 24 个：另一个窗口在 p3、p4 各开 12 个后，到 p2 被全窗口上限拦住
+    for (let i = 0; i < 12; i += 1) {
       service.create(OTHER_OWNER, { requestId: `other-${i}`, projectId: 'p3', profileId: 'login' })
       service.create(OTHER_OWNER, { requestId: `other-p4-${i}`, projectId: 'p4', profileId: 'login' })
     }
     expectServiceError(
-      () => service.create(OTHER_OWNER, { requestId: 'other-9', projectId: 'p2', profileId: 'login' }),
+      () => service.create(OTHER_OWNER, { requestId: 'over-window', projectId: 'p2', profileId: 'login' }),
       'TERMINAL_LIMIT_REACHED',
     )
+  })
+
+  it('reads updated quotas on creation without evicting existing tabs', () => {
+    let limits = { perProject: 1, perWindow: 3 }
+    const svc = createService({ getTabLimits: () => limits })
+    const create = (requestId: string, projectId = 'p1') =>
+      svc.create(OWNER, { requestId, projectId, profileId: 'login' })
+    create('one')
+    expect(() => create('two')).toThrow('项目上限为 1 个')
+    limits = { perProject: 2, perWindow: 2 }
+    create('two')
+    expect(() => create('three', 'p2')).toThrow('窗口上限为 2 个')
+    limits = { perProject: 1, perWindow: 2 }
+    expect(() => create('three')).toThrow('项目上限为 1 个')
+    expect(svc.list(OWNER, 'p1')).toHaveLength(2)
   })
 
   it('releases a reservation that never starts', () => {

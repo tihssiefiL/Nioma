@@ -746,10 +746,12 @@
 .ui-menu {
   padding: 4px;
   outline: none;
+  overflow-y: auto;
 }
 
 .ui-menu-item {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   width: 100%;
@@ -1315,12 +1317,12 @@
 }
 
 .ui-notify-stack.placement-top-right {
-  top: 16px;
+  top: 48px;
   right: 16px;
 }
 
 .ui-notify-stack.placement-top-left {
-  top: 16px;
+  top: 48px;
   left: 16px;
 }
 
@@ -1337,6 +1339,8 @@
 }
 
 .ui-notify {
+  /* 通知可能叠在窗口标题栏或设置页拖拽区上，关闭按钮和操作都要接收鼠标事件。 */
+  -webkit-app-region: no-drag;
   position: relative;
   display: flex;
   align-items: flex-start;

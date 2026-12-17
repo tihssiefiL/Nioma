@@ -31,6 +31,8 @@ export interface MenuProps {
    * 免得为了一个 `+` 再写一遍菜单交互。
    */
   triggerContent?: ReactNode
+  /** 按需读取菜单数据，鼠标与键盘打开时均触发。 */
+  onOpen?: () => void
   disabled?: boolean
 }
 
@@ -75,6 +77,7 @@ export function Menu({
   triggerClassName,
   triggerTitle,
   triggerContent,
+  onOpen,
   disabled = false,
 }: MenuProps): React.JSX.Element {
   const [open, setOpen] = useState(false)
@@ -173,6 +176,9 @@ export function Menu({
   }
 
   const activeId = items[activeIndex] ? `${listId}-item-${activeIndex}` : undefined
+  useEffect(() => {
+    if (open && activeId) document.getElementById(activeId)?.scrollIntoView?.({ block: 'nearest' })
+  }, [open, activeId])
 
   return (
     <>
@@ -187,11 +193,13 @@ export function Menu({
         disabled={disabled}
         onClick={(event) => {
           event.stopPropagation()
+          if (!open) onOpen?.()
           setOpen((value) => !value)
         }}
         onKeyDown={(event) => {
           if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') {
             event.preventDefault()
+            if (!open) onOpen?.()
             setOpen(true)
           }
         }}

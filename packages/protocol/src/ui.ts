@@ -1,3 +1,4 @@
+import type { TerminalTabLimits } from './terminal'
 import type { SessionMode } from './project'
 
 /** Theme preference: fixed dark/light or follow the OS appearance. */
@@ -69,6 +70,7 @@ export function isSelectionRestore(value: unknown): value is SelectionRestore {
 }
 
 export interface UiPrefs {
+  terminalTabLimits?: TerminalTabLimits
   theme: ThemeMode
   /** 整页缩放百分比（100 = 原始大小）；缺省时按 DEFAULT_UI_SCALE 处理。 */
   scale?: number
@@ -114,6 +116,7 @@ export interface UiPrefs {
 
 /** 局部更新：只带需要改的字段，其余保持存储里的值。 */
 export interface UiPrefsPatch {
+  terminalTabLimits?: TerminalTabLimits
   theme?: ThemeMode
   scale?: number
   sidebarWidth?: number

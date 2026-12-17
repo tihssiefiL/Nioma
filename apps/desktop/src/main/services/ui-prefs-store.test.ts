@@ -22,6 +22,20 @@ describe('UiPrefsStore', () => {
     expect(new UiPrefsStore(storePath()).get()).toEqual({ theme: 'dark' })
   })
 
+  it('persists terminal limits together and rejects invalid or inconsistent pairs', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    const limits = { perProject: 8, perWindow: 30 }
+    store.set({ terminalTabLimits: limits })
+    store.set({ theme: 'light' })
+    for (const perProject of [0, -1, 1.5, 31, Infinity]) {
+      expect(() => store.set({ terminalTabLimits: { ...limits, perProject } })).toThrow('终端上限')
+    }
+    expect(new UiPrefsStore(path).get().terminalTabLimits).toEqual(limits)
+    writeFileSync(path, JSON.stringify({ terminalTabLimits: { perProject: 3, perWindow: 0 } }))
+    expect(store.get().terminalTabLimits).toBeUndefined()
+  })
+
   it('round-trips a valid theme', () => {
     const path = storePath()
     const store = new UiPrefsStore(path)

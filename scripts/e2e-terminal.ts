@@ -215,7 +215,7 @@ try {
   console.log(`启动方式：${packagedExe ? `安装包 ${packagedExe}` : '开发构建 out/main/index.js'}`)
 
   // 1. 打开前不启动终端宿主
-  const button = page.getByRole('button', { name: '终端', exact: true })
+  const button = page.locator('.workspace-shortcuts').getByRole('button', { name: '终端', exact: true })
   await button.waitFor({ timeout: 30_000 })
   const before = await nodeServices(app)
   console.log(`✓ 打开前未启动终端宿主（Node utility 进程数：${before}，仅 Agent 运行时）`)
@@ -223,6 +223,23 @@ try {
   // 2. 首次打开：确认提示后仅创建一个 PTY
   await button.click()
   await page.getByText('终端以你的系统账户运行').waitFor({ timeout: 5_000 })
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await page.evaluate(() => {
+    const observer = new MutationObserver(() => {
+      const dock = document.querySelector<HTMLElement>('.terminal-dock')
+      if (dock?.querySelector('.terminal-starting')) {
+        dock.dataset.sawStartup = 'true'
+        observer.disconnect()
+      }
+    })
+    observer.observe(document.body, { childList: true, subtree: true })
+    document.addEventListener('transitionrun', (event) => {
+      const dock = event.target
+      if (event.propertyName === 'height' && dock instanceof HTMLElement && dock.matches('.terminal-dock')) {
+        dock.dataset.motion = dock.inert ? 'closing' : 'opening'
+      }
+    })
+  })
   await page.getByRole('button', { name: '打开终端' }).click()
 
   await waitFor(
@@ -235,6 +252,68 @@ try {
   const after = await nodeServices(app)
   assert(after === before + 1, `打开后应新增 1 个终端宿主进程（之前 ${before}，之后 ${after}）`)
   console.log('✓ 确认后创建 1 个终端（running），新增 1 个终端宿主进程')
+
+  const dock = page.getByRole('region', { name: '项目终端' })
+  const firstId = (await listTerminals(page))[0]?.id
+  const waitForDock = (motion: 'opening' | 'closing') => page.waitForFunction((motion) => {
+    const panel = document.querySelector<HTMLElement>('.terminal-dock')
+    return panel?.dataset.motion === motion && panel.getAnimations().length === 0 &&
+      (motion === 'opening' ? panel.offsetHeight > 0 : panel.offsetHeight === 0)
+  }, motion, { timeout: 3000 })
+  await waitForDock('opening')
+  assert(await dock.getAttribute('data-saw-startup') === 'true', '冷启动应显示终端启动提示')
+  await dock.locator('.terminal-starting').waitFor({ state: 'hidden', timeout: 3000 })
+  const height = await dock.evaluate((panel) => panel.offsetHeight)
+  await button.click()
+  await waitForDock('closing')
+  await dock.waitFor({ state: 'hidden' })
+  assert(await button.getAttribute('aria-pressed') === 'false', '收起后工具栏应取消高亮')
+  await button.click()
+  await waitForDock('opening')
+  await dock.waitFor({ state: 'visible' })
+  assert(await dock.evaluate((panel) => panel.offsetHeight) === height, '展开后应恢复原高度')
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await button.click()
+  await button.click()
+  assert(await dock.evaluate((panel) => panel.getAnimations().length === 0), '减弱动态效果时应立即切换')
+  await page.emulateMedia({ reducedMotion: null })
+  const restored = await listTerminals(page)
+  assert(restored.length === 1 && restored[0]?.id === firstId && restored[0]?.state === 'running', '收起再展开应复用终端')
+  console.log('✓ 右下角终端按钮收起和展开，同一终端保持运行')
+
+  // 在隔离配置下压低上限，验证设置往返、顶部通知和即时恢复。
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.locator('.settings-nav').getByRole('button', { name: '终端', exact: true }).click()
+  const projectLimit = page.getByLabel('单个项目上限')
+  const windowLimit = page.getByLabel('整个窗口上限')
+  const saveLimits = page.getByRole('button', { name: '保存上限' })
+  await projectLimit.waitFor()
+  assert(await projectLimit.inputValue() === '12' && await windowLimit.inputValue() === '24', '默认标签上限应为 12 / 24')
+  await projectLimit.fill('1')
+  await saveLimits.click()
+  await page.locator('.settings-back').click()
+  await dock.waitFor({ state: 'visible', timeout: 3000 })
+  await page.getByText('设置已保存', { exact: true }).waitFor()
+  await page.locator('.ui-notify.tone-success .ui-notify-close').click()
+  await page.locator('.ui-notify.tone-success').waitFor({ state: 'hidden' })
+  const errors = page.locator('.ui-notify.tone-error')
+  for (let i = 0; i < 2; i++) {
+    await page.getByRole('button', { name: '新建终端' }).click()
+    await errors.nth(i).waitFor({ timeout: 3000 })
+  }
+  const message = await errors.first().innerText()
+  assert(message.includes('项目上限为 1 个') && !/TERMINAL_|Error|terminal:create/.test(message), '上限提示应只显示中文说明')
+  const firstNotice = await errors.first().elementHandle()
+  await errors.first().getByLabel('关闭通知').click()
+  await page.waitForFunction((notice) => !notice.isConnected, firstNotice, { timeout: 3000 })
+  assert(await errors.count() === 1, '关闭首条通知不应影响第二条')
+  await errors.getByText('调整终端上限').click()
+  await page.getByRole('button', { name: '恢复默认值' }).click()
+  await saveLimits.click()
+  await page.locator('.settings-back').click()
+  await dock.waitFor({ state: 'visible', timeout: 3000 })
+  assert((await listTerminals(page))[0]?.id === firstId, '设置往返应保留原终端')
+  console.log('✓ 终端上限即时生效，连续报错时首条可关闭，设置往返保留终端')
 
   // 3. 第二个终端：独立 PTY，互不串输出
   await page.getByRole('button', { name: '新建终端' }).click()
@@ -249,7 +328,7 @@ try {
   await waitForScreen(page, 'SECOND_TAB_OK')
   assert(!(await visibleScreenText(page)).includes('FIRST_TAB_OK'), '终端 2 不应出现终端 1 的输出')
 
-  await page.getByRole('button', { name: '终端 1' }).click()
+  await page.getByRole('button', { name: '终端 1', exact: true }).click()
   await typeInActiveTerminal(page, 'echo FIRST_TAB_OK\r')
   await waitForScreen(page, 'FIRST_TAB_OK')
   await typeInActiveTerminal(page, 'echo 中文_终端_M0\r')
@@ -267,10 +346,10 @@ try {
   // 5. 背压：终端 1 持续输出时，终端 2 仍能输入
   await typeInActiveTerminal(page, 'yes\r')
   await new Promise((done) => setTimeout(done, 1_500))
-  await page.getByRole('button', { name: '终端 2' }).click()
+  await page.getByRole('button', { name: '终端 2', exact: true }).click()
   await typeInActiveTerminal(page, 'echo TAB2_ALIVE\r')
   await waitForScreen(page, 'TAB2_ALIVE', 8_000)
-  await page.getByRole('button', { name: '终端 1' }).click()
+  await page.getByRole('button', { name: '终端 1', exact: true }).click()
   await page.locator('.terminal-dock-body:not([hidden]) .terminal-host').click()
   await page.keyboard.press('Control+c')
   await typeInActiveTerminal(page, 'echo TAB1_RECOVERED\r')
@@ -287,13 +366,14 @@ try {
   assert(await controlServerAlive(controlPort), '外部对照服务应在监听')
 
   // 切到终端 2 确认另一个标签仍可用
-  await page.getByRole('button', { name: '终端 2' }).click()
+  await page.getByRole('button', { name: '终端 2', exact: true }).click()
   await typeInActiveTerminal(page, 'echo OTHER_TAB_STILL_ALIVE\r')
   await waitForScreen(page, 'OTHER_TAB_STILL_ALIVE')
 
-  // 关闭终端 1：确认后释放，端口应可立即重新绑定
-  await page.getByRole('button', { name: '终端 1' }).click()
-  await page.getByRole('button', { name: '关闭终端' }).click()
+  // 从终端 2 直接关闭后台的终端 1，确认后释放端口。
+  await page.locator('.terminal-dock-tab').getByRole('button', { name: '关闭终端 1', exact: true }).click()
+  await page.getByRole('heading', { name: '关闭终端 1？' }).waitFor({ timeout: 3000 })
+  assert(await page.locator('.terminal-dock-tab.is-active').innerText() === '终端 2', '关闭后台标签不应先切换标签')
   await page.getByRole('button', { name: '结束终端' }).click()
   await waitFor(
     async () => {
@@ -322,7 +402,7 @@ try {
     },
     'Shell 退出后状态变为 exited',
   )
-  await page.getByRole('button', { name: '关闭终端' }).click()
+  await page.getByRole('button', { name: '关闭终端 1', exact: true }).click()
   await waitFor(
     async () => {
       const list = await listTerminals(page)

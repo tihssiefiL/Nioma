@@ -24,6 +24,7 @@ import {
   type TerminalCreate,
   type TerminalEvent,
   type TerminalInfo,
+  type TerminalTabLimits,
   type TerminalProfilesResult,
   type TerminalRuntimeMethod,
   type TerminalRuntimePayloadMap,
@@ -70,6 +71,7 @@ export interface TerminalProjectLookup {
 }
 
 export interface TerminalServiceOptions {
+  getTabLimits?: () => TerminalTabLimits | undefined
   store: TerminalProjectLookup
   runtime: TerminalRuntime
   /** 事件定向投递给创建方页面（生产实现经 webContents.send）。 */
@@ -98,6 +100,7 @@ function isErrorCode(value: string): value is ErrorCode {
 }
 
 export class TerminalService {
+  private readonly getTabLimits: TerminalServiceOptions['getTabLimits']
   private readonly records = new Map<string, TerminalRecord>()
   private readonly store: TerminalProjectLookup
   private readonly runtime: TerminalRuntime
@@ -110,6 +113,7 @@ export class TerminalService {
   private idleTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(options: TerminalServiceOptions) {
+    this.getTabLimits = options.getTabLimits
     this.store = options.store
     this.runtime = options.runtime
     this.deliver = options.deliver
@@ -167,11 +171,12 @@ export class TerminalService {
       (record) => record.info.projectId === create.projectId,
     ).length
     const windowCount = [...this.records.values()].filter((record) => record.ownerId === ownerId).length
-    if (projectCount >= TERMINAL_LIMITS.perProject || windowCount >= TERMINAL_LIMITS.perWindow) {
-      throw new TerminalServiceError(
-        'TERMINAL_LIMIT_REACHED',
-        `项目「${project.name}」已有 ${projectCount} 个，全窗口共 ${windowCount} 个（上限 ${TERMINAL_LIMITS.perProject} / ${TERMINAL_LIMITS.perWindow}）`,
-      )
+    const { perProject, perWindow } = this.getTabLimits?.() ?? TERMINAL_LIMITS
+    if (projectCount >= perProject) {
+      throw new TerminalServiceError('TERMINAL_LIMIT_REACHED', `当前项目已有 ${projectCount} 个终端，项目上限为 ${perProject} 个`)
+    }
+    if (windowCount >= perWindow) {
+      throw new TerminalServiceError('TERMINAL_LIMIT_REACHED', `当前窗口已有 ${windowCount} 个终端，窗口上限为 ${perWindow} 个`)
     }
 
     this.cancelIdleTimer()

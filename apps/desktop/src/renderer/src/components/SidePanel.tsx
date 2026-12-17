@@ -194,15 +194,6 @@ export function SidePanel(): React.JSX.Element | null {
         autoSwitchedPageRef.current = next.activePageId
         setCollapsed(false)
         setTab('page')
-        // 自动切换也要把标签滚进视野：窄面板里「页面」在最右，不滚过去
-        // 用户只能看到前几个 Tab，会以为没切成功。
-        requestAnimationFrame(() => {
-          const strip = tabStripRef.current
-          const target = [...(strip?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [])].find(
-            (element) => element.textContent?.trim() === '页面',
-          )
-          if (strip && target) centerTabInStrip(strip, target)
-        })
       }
     })
     return unsubscribe
@@ -219,6 +210,13 @@ export function SidePanel(): React.JSX.Element | null {
   // 顶栏整行横向滚动（固定 Tab 与预览标签一起滚）：鼠标滚轮竖着滚时转成横向，
   // 触控板横滑保持原生行为。
   const tabStripRef = useRef<HTMLDivElement | null>(null)
+  // 状态栏、快捷键和页面自动切换也要把当前标签滚进视野。
+  useEffect(() => {
+    const strip = tabStripRef.current
+    const selected = strip?.querySelector<HTMLElement>('.side-tab[aria-selected="true"]')
+    if (strip && selected) centerTabInStrip(strip, selected)
+  }, [activeTab, activePreview, collapsed, mode])
+
   useEffect(() => {
     const strip = tabStripRef.current
     if (!strip) return

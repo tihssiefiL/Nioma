@@ -6199,6 +6199,8 @@ body.is-resizing .workspace {
 }
 
 /* --- Dedicated settings page --- */
+.app > .settings-page { flex: 1; min-width: 0; }
+
 .settings-page {
   display: flex;
   height: 100vh;
@@ -8415,6 +8417,7 @@ body.is-resizing .workspace {
 }
 
 .git-head {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -8470,6 +8473,13 @@ body.is-resizing .workspace {
   width: 24px;
   height: 24px;
   padding: 0;
+}
+
+@container (max-width: 300px) {
+  .git-head-row { gap: 3px; }
+  .git-head-row .git-head-menu > svg:last-child { display: none; }
+  .git-head-row .git-sync-row .ui-button { width: 22px; }
+  .git-panel .git-head-row .git-manage { padding-inline: 3px; }
 }
 
 .git-op-alert {
@@ -8859,23 +8869,127 @@ body.is-resizing .workspace {
   flex-direction: column;
 }
 
-.git-branches .git-log-entry,
-.git-log-entry {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 5px 4px;
-  border: 0;
-  border-bottom: 1px solid var(--border-soft);
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-body);
-  text-align: left;
+.git-head-menu svg { flex: none; }
+
+.git-branches {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  font-size: 12px;
 }
 
-.git-log-entry:hover,
-.git-log-entry.active {
-  background: var(--bg-hover);
+.git-branches > header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 2px 4px 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.git-branches h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.git-branches > header .ui-button {
+  margin-left: auto;
+  padding: 4px 6px;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--code-link);
+}
+
+.git-branches .git-branch-row {
+  display: grid;
+  grid-template-columns: 15px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  text-align: left;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.git-branch-row[aria-current] {
+  background: var(--bg-accent-soft);
+  color: var(--code-link);
+}
+
+.git-branch-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.git-branch-name strong, .git-branch-summary {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.git-branch-name strong {
+  color: var(--text);
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.git-current-label {
+  flex: none;
+  font-size: 10px;
+  font-weight: 500;
+  border-radius: 4px;
+  padding: 1px 5px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.git-branch-time {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.git-branch-summary {
+  grid-column: 2 / -1;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.git-branch-actions {
+  display: grid;
+  gap: 2px;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.git-branch-actions .ui-button {
+  justify-content: flex-start;
+  gap: 9px;
+  padding: 8px 9px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.git-branch-actions svg:first-child {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.git-branch-actions svg:last-child {
+  margin-left: auto;
+  color: var(--text-dim);
 }
 
 .git-log-subject {
@@ -9070,6 +9184,7 @@ body.is-resizing .workspace {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+.terminal-limit-input,
 .git-limit-input {
   width: 76px;
 }
@@ -11150,88 +11265,144 @@ body.is-resizing .workspace {
 }
 
 .terminal-dock {
+  position: relative;
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border-top: 1px solid var(--border);
+  overflow: clip;
   background: var(--bg-panel);
+  interpolate-size: allow-keywords;
+  transition: height 180ms cubic-bezier(.2, .8, .2, 1), opacity 120ms ease-out;
+}
+
+/* 只裁切外层，避免动画逐帧改变 xterm 行数和 PTY 尺寸。 */
+.terminal-dock > * { flex-shrink: 0; }
+
+.terminal-dock[inert] {
+  height: 0;
+  opacity: 0;
+  transition-duration: 140ms, 100ms;
+}
+
+@starting-style {
+  .terminal-dock {
+    height: 0;
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .terminal-dock { transition: none; }
 }
 
 .terminal-dock-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 30px;
+  gap: 6px;
+  height: 34px;
+  border-top: 1px solid var(--border);
   padding: 0 10px;
   font-size: 12px;
   color: var(--text-secondary);
   border-bottom: 1px solid var(--border-soft);
 }
 
-.terminal-dock:not(.is-open) .terminal-dock-bar {
-  border-bottom: none;
+.terminal-dock-tabs {
+  display: flex;
+  align-self: stretch;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
-.terminal-dock-toggle,
-.terminal-dock-close {
-  appearance: none;
-  border: 1px solid var(--border-form);
-  background: var(--bg-button);
-  color: var(--text-button);
-  border-radius: 5px;
-  height: 22px;
-  padding: 0 8px;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.terminal-dock-toggle:hover,
-.terminal-dock-close:hover {
-  background: var(--bg-button-hover);
-  border-color: var(--border-hover);
-}
-
-.terminal-dock-toggle:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
-.terminal-dock-tab,
-.terminal-dock-new {
-  appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
+.terminal-dock-tab {
+  display: flex;
+  align-items: center;
+  flex: none;
+  padding-right: 6px;
   color: var(--text-muted);
-  border-radius: 5px;
-  height: 22px;
-  padding: 0 7px;
-  font-size: 12px;
-  cursor: pointer;
-  white-space: nowrap;
 }
 
-.terminal-dock-new {
-  border-color: var(--border-form);
-  background: var(--bg-button);
-  color: var(--text-button);
-}
-
-.terminal-dock-tab:hover,
-.terminal-dock-new:hover {
-  background: var(--bg-hover);
-  color: var(--text-secondary);
-}
+.terminal-dock-tab:hover { color: var(--text-secondary); }
 
 .terminal-dock-tab.is-active {
-  background: var(--bg-active);
-  border-color: var(--border);
+  box-shadow: inset 0 -2px var(--accent);
   color: var(--text);
 }
 
-.terminal-dock-new:disabled {
-  opacity: 0.6;
-  cursor: default;
+.terminal-dock-tab.is-active .terminal-dock-label svg { color: var(--code-link); }
+
+.terminal-dock-tab .terminal-dock-label,
+.terminal-dock-tab .terminal-dock-close,
+.terminal-dock-bar .terminal-dock-new {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 5px;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.terminal-dock-tab .terminal-dock-label:hover:not(:disabled) { background: transparent; }
+
+.terminal-dock-tab .terminal-dock-close {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  color: var(--text-muted);
+}
+
+.terminal-dock-tab .terminal-dock-close:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.terminal-dock-tab .ui-button:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.terminal-dock-bar .terminal-dock-new {
+  width: 24px;
+  padding: 0;
+}
+
+.terminal-starting {
+  position: absolute;
+  top: 50px;
+  left: 16px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.terminal-starting svg { color: var(--code-link); }
+.terminal-starting span {
+  width: 6px;
+  height: 13px;
+  background: var(--code-link);
+}
+
+.terminal-dock-body[aria-busy="true"] .terminal-host { opacity: 0; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .terminal-starting span { animation: terminal-caret 750ms ease-in-out infinite alternate; }
+  .terminal-host { transition: opacity 150ms ease-out; }
+}
+
+@keyframes terminal-caret {
+  from { opacity: .25; }
+  to { opacity: 1; }
 }
 
 .terminal-dock-meta {
@@ -11239,10 +11410,6 @@ body.is-resizing .workspace {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.terminal-dock-error {
-  color: var(--danger-text);
 }
 
 .terminal-dock-spacer {
@@ -11321,20 +11488,86 @@ body.is-resizing .workspace {
 .git-commit-head { flex-wrap: wrap; }
 
 .git-statusbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex: none;
+  min-height: 30px;
+  padding: 2px 8px;
+  color: var(--text-muted);
   background: var(--bg-panel);
   border-top: 1px solid var(--border-soft);
-  padding: 0 8px;
-  overflow: hidden;
 }
+
+.workspace-git, .workspace-shortcuts {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.workspace-git {
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.workspace-shortcuts {
+  flex: none;
+}
+
+.workspace-git + .workspace-shortcuts::before {
+  content: '';
+  width: 1px;
+  height: 14px;
+  margin-right: 6px;
+  background: var(--border);
+}
+
 .git-statusbar .ui-button, .git-panel .git-manage {
   font-size: 11px;
   padding: 3px 6px;
   white-space: nowrap;
 }
-.git-statusbar .ui-button { max-width: 100%; gap: 14px; }
-.git-statusbar strong { overflow: hidden; text-overflow: ellipsis; }
-.git-statusbar span { color: var(--text-muted); }
+
+.git-statusbar .ui-button, .workspace-git .ui-menu-trigger {
+  height: 24px;
+  width: auto;
+  flex: none;
+  gap: 4px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.workspace-git .workspace-branch {
+  flex: 0 1 auto;
+  min-width: 56px;
+  max-width: 24ch;
+}
+
+.workspace-branch strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.git-statusbar .ui-button[aria-pressed='true'] {
+  color: var(--text-active);
+  background: var(--bg-active);
+}
+
+.git-statusbar .git-del { color: var(--dot-failed); }
+.workspace-shortcuts svg { width: 15px; height: 15px; }
+.workspace-pending {
+  min-width: 15px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--bg-chip);
+  font-variant-numeric: tabular-nums;
+}
+
 .git-tools, .git-tool-card {
   display: flex;
   flex-direction: column;

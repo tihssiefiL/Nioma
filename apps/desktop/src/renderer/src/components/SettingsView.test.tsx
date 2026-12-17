@@ -73,6 +73,7 @@ describe('buildSectionGroups', () => {
       'sound',
       'channels',
       'git',
+      'terminal',
       'mcp',
       'worker',
       'memory',
@@ -86,6 +87,23 @@ describe('buildSectionGroups', () => {
     const dev = buildSectionGroups(true)
     expect(dev.flatMap((group) => group.items).some((item) => item.id === 'ui')).toBe(true)
   })
+})
+
+it('validates both terminal limits before saving a custom pair', async () => {
+  const set = vi.fn(async () => ({ theme: 'dark' }))
+  installBridge({ ui: { get: async () => ({ theme: 'dark' }), set } })
+  getDefaultStore().set(settingsSectionAtom, 'terminal')
+  renderSettings()
+  const project = screen.getByLabelText('单个项目上限') as HTMLInputElement
+  const save = screen.getByRole('button', { name: '保存上限' }) as HTMLButtonElement
+  await waitFor(() => expect(project.disabled).toBe(false))
+  fireEvent.change(project, { target: { value: '30' } })
+  expect(save.disabled).toBe(true)
+  expect(screen.getByRole('alert').textContent).toContain('整个窗口上限不能小于单个项目上限')
+  fireEvent.change(screen.getByLabelText('整个窗口上限'), { target: { value: '40' } })
+  fireEvent.click(save)
+  expect(set).toHaveBeenCalledWith({ terminalTabLimits: { perProject: 30, perWindow: 40 } })
+  await waitFor(() => expect(getDefaultStore().get(settingsFormDirtyAtom)).toBe(false))
 })
 
 describe('settings loading states', () => {

@@ -98,6 +98,7 @@ export function UiKitPreview(): React.JSX.Element {
     { key: 'MODE', value: 'read-only' },
   ])
   const [shortcut, setShortcut] = useState('CmdOrCtrl+Shift+W')
+  const [menuOpens, setMenuOpens] = useState(0)
   const [modalOpen, setModalOpen] = useState(false)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [sortableItems, setSortableItems] = useState([
@@ -381,6 +382,7 @@ export function UiKitPreview(): React.JSX.Element {
         <div className="ui-kit-row">
           <Menu
             label="示例文件 的更多操作"
+            onOpen={() => setMenuOpens((count) => count + 1)}
             items={[
               { id: 'open', label: '用系统程序打开', onSelect: () => notify.info({ title: '已用系统程序打开（示例）' }) },
               { id: 'attach', label: '添加到对话', onSelect: () => notify.info({ title: '已添加到对话（示例）' }) },
@@ -400,6 +402,7 @@ export function UiKitPreview(): React.JSX.Element {
               },
             ]}
           />
+          <span className="muted">已打开 {menuOpens} 次</span>
           <span className="ui-kit-note" style={{ margin: 0 }}>
             ↑↓ 移动、Enter 选择、Esc 关闭；禁用项带原因说明，危险项红色且排在末尾。
           </span>

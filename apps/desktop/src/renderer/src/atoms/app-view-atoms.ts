@@ -25,6 +25,7 @@ export type SettingsSection =
   | 'sound'
   | 'channels'
   | 'git'
+  | 'terminal'
   | 'mcp'
   | 'worker'
   | 'memory'

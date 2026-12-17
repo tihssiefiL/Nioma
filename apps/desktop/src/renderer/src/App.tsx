@@ -46,7 +46,7 @@ import { QuitExitGuard } from './components/QuitExitGuard'
 import { SessionList } from './components/SessionList'
 import { SettingsView } from './components/SettingsView'
 import { SidePanel } from './components/SidePanel'
-import { GitStatusBar } from './components/GitStatusBar'
+import { WorkspaceStatusBar } from './components/WorkspaceStatusBar'
 import { TerminalDock } from './components/TerminalDock'
 import { ResizeHandle } from './components/ResizeHandle'
 import { useAppCommands } from './lib/app-commands'
@@ -422,27 +422,14 @@ export function App(): React.JSX.Element {
   // 红点角标：有新版时「设置」齿轮亮红点，进过一次关于页即熄灭（见 SettingsView）。
   const showUpdateBadge = useAtomValue(updateBadgeAtom)
 
-  // Settings is a dedicated full-window page with its own navigation.
-  if (view === 'settings') {
-    return (
-      <>
-        <SettingsView onBack={() => setView('chat')} />
-        <RecoveryWizard />
-        <InteractionOverlay />
-        <MessageHost />
-        <NotificationHost />
-        <ConfirmHost />
-        <QuitExitGuard />
-      </>
-    )
-  }
-
+  // 设置页隐藏终端，保留 xterm 实例和事件订阅，返回时仍可操作原来的标签。
+  const settingsOpen = view === 'settings'
   return (
     <div
       className="app"
       style={{ '--sidebar-width': `${sidebarWidth}px` } as React.CSSProperties}
     >
-      <aside className="sidebar">
+      {settingsOpen ? <SettingsView onBack={() => setView('chat')} /> : <aside className="sidebar">
         <ResizeHandle
           edge="right"
           width={sidebarWidth}
@@ -521,14 +508,14 @@ export function App(): React.JSX.Element {
             </button>
           </Tooltip>
         </div>
-      </aside>
+      </aside>}
 
-      <main className="content">
+      <main className="content" hidden={settingsOpen}>
         {channels !== null && channels.length === 0 ? (
-          <OnboardingView onDone={() => void refreshChannels()} />
+          !settingsOpen && <OnboardingView onDone={() => void refreshChannels()} />
         ) : (
           <div className="content-column">
-            <div
+            {!settingsOpen && <div
               className="workspace"
               style={{ '--side-panel-width': `${sidePanelWidth}px` } as React.CSSProperties}
             >
@@ -539,16 +526,15 @@ export function App(): React.JSX.Element {
               )}
               <SidePanel />
               <div id="git-review-host" />
-            </div>
-            <TerminalDock />
-            <GitStatusBar />
+            </div>}
+            <TerminalDock>{(terminal) => settingsOpen ? null : <WorkspaceStatusBar terminal={terminal} />}</TerminalDock>
           </div>
         )}
       </main>
 
       <RecoveryWizard />
       <InteractionOverlay />
-      <SearchDialog />
+      {!settingsOpen && <SearchDialog />}
       <MessageHost />
       <NotificationHost />
       <ConfirmHost />

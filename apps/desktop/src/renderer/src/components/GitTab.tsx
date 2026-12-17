@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useAtom, useAtomValue, useSetAtom } from 'jotai'
+import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai'
 import type {
   GitBranches,
   GitCommitDetail,
@@ -30,12 +30,23 @@ import { formatIpcError } from '../lib/ipc-error'
 import { formatRelativeTime } from '../lib/relative-time'
 import { usePrefsSync } from '../lib/use-prefs-sync'
 import { GitManager, type ManagerTarget } from './GitManager'
-import { repoStatusAtom } from './GitStatusBar'
+import { gitBusyProjectAtom, gitPageAtom, gitShortcutAtom, repoStatusAtom } from '../atoms/git-atoms'
 import { GitHistory } from './GitHistory'
 import { GitSplitDialog } from './GitSplitDialog'
 import { GitReview } from './GitReview'
 import { Button, Checkbox, Input, Menu, Modal, Textarea, Tooltip, confirm, notify } from '../ui'
 import type { MenuItem } from '../ui'
+import { ChevronDownIcon, ChevronRightIcon } from '../ui/icons'
+
+function GitBranchIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+      <circle cx="6" cy="18" r="3" /><circle cx="18" cy="6" r="3" />
+      <path d="M6 3v12m12-6c0 7-9 3-10 7" />
+    </svg>
+  )
+}
 
 function quoteGitArg(value: string): string {
   return /^[a-zA-Z0-9_./-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'"
@@ -207,7 +218,7 @@ export function GitTab(): React.JSX.Element {
   const [hint, setHint] = useState('')
   /** 提示是否是「模型失败、已回落模板」这类需要留意的信息。 */
   const [hintWarn, setHintWarn] = useState(false)
-  const [page, setPage] = useState<'工作区' | '历史' | '分支'>('工作区')
+  const [page, setPage] = useAtom(gitPageAtom)
   const [selection, setSelection] = useState<{ path: string; staged: boolean } | null>(null)
   useEffect(() => {
     if (filter && !scope) setFilter(null)
@@ -656,6 +667,46 @@ export function GitTab(): React.JSX.Element {
     })
   }
 
+  function syncGit(kind: 'fetch' | 'pull' | 'push' | 'refresh') {
+    if (!projectId) return
+    void run(kind, kind === 'refresh' ? async () => {} : () => window.nioma.git[kind](projectId))
+  }
+
+  const store = useStore()
+  const shortcut = useAtomValue(gitShortcutAtom)
+  const publishBusy = useSetAtom(gitBusyProjectAtom)
+  useEffect(() => {
+    publishBusy(busy ? projectId : null)
+    return () => publishBusy(null)
+  }, [busy, projectId, publishBusy])
+
+  useEffect(() => {
+    // StrictMode 会重放挂载效果。先从 store 取走请求，保证一次点击只执行一次。
+    if (!shortcut || store.get(gitShortcutAtom) !== shortcut) return
+    if (!status && !error && shortcut.project === projectId) return
+    store.set(gitShortcutAtom, null)
+    if (!projectId || shortcut.project !== projectId || !status?.repo.isRepo || busy) return
+    const target = shortcut.target
+    setSelection(null)
+    setFilter(null)
+    setPage(target.kind === 'branches' ? '分支' : '工作区')
+    scrollRef.current?.scrollTo?.(0, 0)
+    switch (target.kind) {
+      case 'conflict':
+        setManager({ page: '解决冲突', path: target.path })
+        break
+      case 'checkout':
+        checkout(target.branch)
+        break
+      case 'fetch':
+      case 'pull':
+      case 'push':
+      case 'refresh':
+        syncGit(target.kind)
+        break
+    }
+  }, [shortcut, store, projectId, busy, status, error])
+
   if (!project) {
     return <p className="muted file-hint">选择一个项目后，可以在这里查看改动、提交、拉取和推送。</p>
   }
@@ -702,34 +753,36 @@ export function GitTab(): React.JSX.Element {
   const next = targets[current + 1]
 
   const splitDisabled = blocked || stageAll || amend || selectedCount < 2 || !!repo.operation
+  function openWorktreeDialog() {
+    setNewBranch('')
+    setWorktreeError('')
+    setWorktreeOpen(true)
+  }
+
+  function openBranchDialog() {
+    setNewBranch('')
+    setBranchOpen(true)
+  }
+
+  function checkout(branch: string) {
+    if (projectId) void run('checkout', () => window.nioma.git.checkout(projectId, { branch }))
+  }
+
+  const cannotCreateWorktree = busy !== null || !log.length
+  const localBranches = branches?.local ?? []
   const branchItems: MenuItem[] = [
     {
-      id: 'worktree',
-      label: '新建独立工作区…',
-      hint: '从当前提交创建分支和 Agent 会话',
-      disabled: busy !== null || !log.length,
-      onSelect: () => {
-        setNewBranch('')
-        setWorktreeError('')
-        setWorktreeOpen(true)
-      },
+      id: 'worktree', label: '新建独立工作区…', hint: '从当前提交创建分支和 Agent 会话',
+      disabled: cannotCreateWorktree, onSelect: openWorktreeDialog,
     },
-    ...(branches?.local ?? []).map((item) => ({
+    ...localBranches.map((item) => ({
       id: `checkout:${item.name}`,
       label: `${item.current ? '✓ ' : ''}${item.name}`,
-      hint: item.subject ?? undefined,
+      hint: item.subject,
       disabled: item.current || busy !== null,
-      onSelect: () =>
-        void run('checkout', () => window.nioma.git.checkout(project!.id, { branch: item.name })),
+      onSelect: () => checkout(item.name),
     })),
-    {
-      id: 'create',
-      label: '新建分支…',
-      onSelect: () => {
-        setNewBranch('')
-        setBranchOpen(true)
-      },
-    },
+    { id: 'create', label: '新建分支…', onSelect: openBranchDialog },
   ]
 
   function toggleDir(key: string): void {
@@ -867,29 +920,32 @@ export function GitTab(): React.JSX.Element {
   const pushCommand = !repo.upstream && prefs.pushSetUpstream && repo.pushRemote && repo.branch
     ? `git push -u ${quoteGitArg(repo.pushRemote)} ${quoteGitArg(repo.branch)}`
     : 'git push'
-  const syncActions = [
+  const syncActions: {
+    id: 'fetch' | 'pull' | 'push' | 'refresh'
+    label: string
+    path: string
+    command: string
+    reason?: string
+    detail?: string
+  }[] = [
     {
       id: 'fetch', label: '获取', command: 'git ' + GIT_FETCH_ARGS.join(' '),
       path: 'M5 17a4 4 0 0 1-.5-7.9 7 7 0 0 1 13.5-1A4.5 4.5 0 0 1 19 17M12 10v11m-4-4 4 4 4-4',
-      action: () => window.nioma.git.fetch(project.id),
     },
     {
       id: 'pull', label: '拉取', command: 'git pull ' + GIT_PULL_FLAGS[prefs.pullStrategy],
       path: 'M12 3v13m-5-5 5 5 5-5M5 21h14',
       reason: !repo.upstream ? '当前分支没有上游，先推送一次' : '',
-      action: () => window.nioma.git.pull(project.id),
     },
     {
       id: 'push', label: '推送', command: pushCommand,
       path: 'M12 16V3m-5 5 5-5 5 5M5 21h14',
       reason: !repo.hasRemote ? '仓库没有配置远端' : '',
-      action: () => window.nioma.git.push(project.id),
     },
     {
       id: 'refresh', label: '刷新', command: 'git ' + gitStatusArgs(repo.scoped).join(' '),
       detail: '同时执行 git log 和 git for-each-ref，更新历史和分支',
       path: 'M20 4v6h-6M4 20v-6h6M4.5 9a8 8 0 0 1 14-2L20 10M4 14l1.5 3a8 8 0 0 0 14-2',
-      action: async () => {},
     },
   ]
 
@@ -902,20 +958,20 @@ export function GitTab(): React.JSX.Element {
             label="切换或新建分支"
             triggerTitle={`${repo.branch ?? 'detached HEAD'} · ${repo.upstream ? '上游 ' + repo.upstream : '没有设置上游'}`}
             triggerClassName="git-head-menu"
-            triggerContent={<><span aria-hidden="true">⑂</span><span className="git-branch">{repo.branch ?? 'detached HEAD'}</span>⌄</>}
+            triggerContent={<><GitBranchIcon /><span className="git-branch">{repo.branch ?? 'detached HEAD'}</span><ChevronDownIcon /></>}
             disabled={busy !== null}
           />
           {repo.ahead > 0 ? <span className="git-ahead" title="领先上游的提交">↑{repo.ahead}</span> : null}
           {repo.behind > 0 ? <span className="git-behind" title="落后上游的提交">↓{repo.behind}</span> : null}
           <Button variant="ghost" className="git-manage" disabled={!!busy} onClick={() => setManager({ page: '验收' })}>Git 管理</Button>
           <div className="git-sync-row" role="group" aria-label="Git 同步">
-            {syncActions.map(({ id, label, command, path, action, reason, detail }) => (
+            {syncActions.map(({ id, label, command, path, reason, detail }) => (
               <Tooltip key={id} placement="bottom" variant="detail" label={
                 <>{label} · <code>{command}</code>{(reason || detail) && <div>{reason || detail}</div>}</>
               }>
                 <Button variant="ghost" className={`git-${id}`} aria-label={label}
                   aria-description={[command, reason || detail].filter(Boolean).join('，')}
-                  disabled={busy !== null || !!reason} onClick={() => void run(id, action)}>
+                  disabled={busy !== null || !!reason} onClick={() => syncGit(id)}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                     strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                     <path d={path} />
@@ -1047,17 +1103,63 @@ export function GitTab(): React.JSX.Element {
         )}
 
         {page === '分支' && (
-          <div className="git-log git-branches">
-            <Button variant="ghost" onClick={() => setManager({ page: '分支管理' })}>管理分支与合并</Button>
-            <Button variant="ghost" onClick={() => setManager({ page: '验收' })}>独立工作区验收</Button>
-            {branchItems.map((item) => (
-              <Button key={item.id} variant="ghost" className="git-log-entry"
-                disabled={busy !== null || item.disabled} onClick={item.onSelect}>
-                <span className="git-log-subject">{item.label}</span>
-                {item.hint && <span className="git-log-meta">{item.hint}</span>}
+          <section className="git-branches" aria-label="分支与工作区">
+            <header>
+              <h3>本地分支</h3>
+              {branches && <span>{localBranches.length}</span>}
+              <Button variant="ghost" disabled={!!busy} onClick={openBranchDialog}>
+                <svg width="14" height="14" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="M4 10h12M10 4v12" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                </svg>
+                新建分支
               </Button>
-            ))}
-          </div>
+            </header>
+            {branches && !localBranches.length && <p className="git-empty muted">暂无本地分支</p>}
+            {[...localBranches].sort((a, b) => Number(b.current) - Number(a.current)).map((branch) => {
+              const title = [branch.name, branch.upstream, branch.subject].filter(Boolean).join(' · ')
+              const content = (
+                <>
+                  <GitBranchIcon />
+                  <span className="git-branch-name">
+                    <strong>{branch.name}</strong>
+                    {branch.current && <span className="git-current-label">当前</span>}
+                  </span>
+                  {!!branch.at && <span className="git-branch-time">{formatRelativeTime(branch.at)}</span>}
+                  {branch.subject && <span className="git-branch-summary">{branch.subject}</span>}
+                </>
+              )
+              return branch.current ? (
+                <div key={branch.name} className="git-branch-row" aria-current="true" title={title}>{content}</div>
+              ) : (
+                <Button key={branch.name} variant="ghost" className="git-branch-row"
+                  aria-label={`切换到 ${branch.name}`} title={`切换到 ${title}`} disabled={!!busy}
+                  onClick={() => checkout(branch.name)}>{content}</Button>
+              )
+            })}
+            <div className="git-branch-actions">
+              <Button variant="ghost" disabled={!!busy} onClick={() => setManager({ page: '分支管理' })}>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="6" cy="5" r="2.5" /><circle cx="6" cy="19" r="2.5" /><circle cx="18" cy="18" r="2.5" />
+                  <path d="M6 7.5v9M6 8c0 6 12 1 12 7.5" />
+                </svg>
+                管理分支与合并<ChevronRightIcon />
+              </Button>
+              <Button variant="ghost" disabled={cannotCreateWorktree} onClick={openWorktreeDialog}
+                title="从当前提交创建分支和 Agent 会话">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M10 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v3M13 17h9m-4.5-4.5v9" />
+                </svg>
+                新建独立工作区<ChevronRightIcon />
+              </Button>
+              <Button variant="ghost" disabled={!!busy} onClick={() => setManager({ page: '验收' })}>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="4" y="5" width="16" height="17" rx="2" /><rect x="8" y="2" width="8" height="5" rx="2" />
+                  <path d="m8 14 3 3 5-6" />
+                </svg>
+                独立工作区验收<ChevronRightIcon />
+              </Button>
+            </div>
+          </section>
         )}
         {page === '历史' && (
           <section className="git-section" ref={historyRef}>

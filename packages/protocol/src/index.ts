@@ -551,6 +551,8 @@ export {
   isValidRows,
   PROFILE_IDS,
   TERMINAL_IPC,
+  DEFAULT_TERMINAL_TAB_LIMITS,
+  isTerminalTabLimits,
   TERMINAL_LIMITS,
   TERMINAL_RUNTIME_PROTOCOL_VERSION,
 } from './terminal'
@@ -561,6 +563,7 @@ export type {
   TerminalCreate,
   TerminalEvent,
   TerminalInfo,
+  TerminalTabLimits,
   TerminalIpcChannel,
   TerminalProfile,
   TerminalProfilesResult,

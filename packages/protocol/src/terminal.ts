@@ -123,9 +123,9 @@ export interface TerminalCloseResult {
  */
 export const TERMINAL_LIMITS = {
   /** 每个项目最多保留的标签数（含只读屏幕与创建中的标签）。 */
-  perProject: 4,
+  perProject: 12,
   /** 全窗口最多标签数。 */
-  perWindow: 8,
+  perWindow: 24,
   minCols: 2,
   maxCols: 500,
   minRows: 1,
@@ -149,6 +149,23 @@ export const TERMINAL_LIMITS = {
   /** 标签标题长度上限（按字符计）。 */
   maxTitleLength: 64,
 } as const
+
+export interface TerminalTabLimits {
+  perProject: number
+  perWindow: number
+}
+
+export const DEFAULT_TERMINAL_TAB_LIMITS: TerminalTabLimits = {
+  perProject: TERMINAL_LIMITS.perProject,
+  perWindow: TERMINAL_LIMITS.perWindow,
+}
+
+export function isTerminalTabLimits(value: unknown): value is TerminalTabLimits {
+  if (!value || typeof value !== 'object') return false
+  const { perProject, perWindow } = value as TerminalTabLimits
+  return Number.isSafeInteger(perProject) && perProject > 0 &&
+    Number.isSafeInteger(perWindow) && perWindow >= perProject
+}
 
 export function isValidCols(value: unknown): value is number {
   return (

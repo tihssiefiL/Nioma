@@ -9,6 +9,7 @@ import {
   isScrollTop,
   isSelectionRestore,
   isSidePanelTab,
+  isTerminalTabLimits,
   isThemeMode,
   isUiScale,
   isWindowBounds,
@@ -57,6 +58,7 @@ export class UiPrefsStore {
         theme: isThemeMode(stored.theme) ? stored.theme : DEFAULT_PREFS.theme,
       }
       // 越界或脏数据当作“没有设置”，让渲染层回落到自己的默认值。
+      if (isTerminalTabLimits(stored.terminalTabLimits)) prefs.terminalTabLimits = stored.terminalTabLimits
       if (isUiScale(stored.scale)) prefs.scale = stored.scale
       if (isLayoutWidth(stored.sidebarWidth)) prefs.sidebarWidth = stored.sidebarWidth
       if (isLayoutWidth(stored.sidePanelWidth)) prefs.sidePanelWidth = stored.sidePanelWidth
@@ -101,6 +103,11 @@ export class UiPrefsStore {
     const current = this.get()
     const next: UiPrefs = { ...current }
 
+    if (patch.terminalTabLimits !== undefined) {
+      if (!isTerminalTabLimits(patch.terminalTabLimits)) throw new Error('终端上限必须是正整数，单个项目的上限不能超过整个窗口')
+      const { perProject, perWindow } = patch.terminalTabLimits
+      next.terminalTabLimits = { perProject, perWindow }
+    }
     if (patch.theme !== undefined) {
       if (!isThemeMode(patch.theme)) throw new Error('无效的主题模式')
       next.theme = patch.theme

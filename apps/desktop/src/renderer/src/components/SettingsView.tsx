@@ -18,6 +18,7 @@ import { ShortcutsPanel } from './ShortcutsPanel'
 import { SkillsPanel } from './SkillsPanel'
 import { SchedulePanel } from './SchedulePanel'
 import { DiagnosticsPanel } from './DiagnosticsPanel'
+import { TerminalPreferencesPanel } from './TerminalPreferencesPanel'
 import { GitPreferencesPanel } from './GitPreferencesPanel'
 import { TaskSoundSettings } from './TaskSoundSettings'
 import { UiKitPreview } from './UiKitPreview'
@@ -39,6 +40,7 @@ const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: 
     items: [
       { id: 'channels', label: '模型渠道' },
       { id: 'git', label: 'Git' },
+      { id: 'terminal', label: '终端' },
       { id: 'mcp', label: 'MCP 服务器' },
       { id: 'worker', label: '外部接管' },
     ],
@@ -148,6 +150,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
         {section === 'shortcuts' ? <ShortcutsPanel /> : null}
         {section === 'sound' ? <TaskSoundSettings /> : null}
         {section === 'channels' ? <ChannelsPanel /> : null}
+        {section === 'terminal' ? <TerminalPreferencesPanel /> : null}
         {section === 'git' ? <GitPreferencesPanel /> : null}
         {section === 'mcp' ? <McpPanel /> : null}
         {section === 'worker' ? <WorkerPanel /> : null}

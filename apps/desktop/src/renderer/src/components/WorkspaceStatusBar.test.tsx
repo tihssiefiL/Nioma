@@ -1,0 +1,122 @@
+// @vitest-environment jsdom
+import { StrictMode } from 'react'
+import { Provider, createStore, useAtomValue } from 'jotai'
+import { afterEach, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { DEFAULT_GIT_PREFERENCES, type ProjectInfo, type ShellCommandPush } from '@nioma/protocol'
+import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
+import { activePreviewIdAtom } from '../atoms/preview-atoms'
+import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
+import { sidePanelCollapsedAtom, sidePanelTabAtom } from '../atoms/ui-atoms'
+import { GitTab } from './GitTab'
+import { WorkspaceStatusBar } from './WorkspaceStatusBar'
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
+
+function Panel() {
+  const tab = useAtomValue(sidePanelTabAtom)
+  const collapsed = useAtomValue(sidePanelCollapsedAtom)
+  return !collapsed && tab === 'git' ? <GitTab /> : null
+}
+
+function setup(isRepo = true) {
+  const store = createStore()
+  store.set(projectsAtom, [{ id: 'p', root: '/proj' } as ProjectInfo])
+  store.set(activeProjectIdAtom, 'p')
+  store.set(activeSessionIdAtom, 's')
+  store.set(sidePanelCollapsedAtom, true)
+  store.set(sidePanelTabAtom, 'files')
+  const fetch = vi.fn(async () => ({ ok: true, message: '已获取', output: '' }))
+  const branches = vi.fn(async () => ({ local: [{ name: 'dev', current: true }, { name: 'other' }] }))
+  const list = vi.fn(async () => [{ done: true }, { done: false }])
+  let change!: (event: { sessionId: string }) => void
+  let command!: (event: ShellCommandPush) => void
+  vi.stubGlobal('nioma', {
+    session: { todos: { list, onChanged: (fn: typeof change) => { change = fn; return () => {} } } },
+    shell: {
+      history: async () => ({ entries: [{ id: 'a', status: 'running' }] }),
+      onCommand: (fn: typeof command) => { command = fn; return () => {} },
+    },
+    files: { onChanged: () => () => {} },
+    ui: { set: async () => {} },
+    git: {
+      fetch, branches,
+      status: async () => ({
+        repo: { isRepo, branch: 'dev', upstream: 'origin/dev', ahead: 2, behind: 1, hasRemote: true },
+        files: [], counts: { staged: 0, unstaged: 0, untracked: 0, conflicted: 0 },
+      }),
+      log: async () => [],
+      prefs: async () => DEFAULT_GIT_PREFERENCES,
+    },
+  })
+  render(<StrictMode><Provider store={store}><Panel /><WorkspaceStatusBar /></Provider></StrictMode>)
+  return { store, fetch, branches, list, change, command }
+}
+
+it('toggles panels without a Git repository, clears previews and hides in Chat', async () => {
+  const { store } = setup(false)
+  await screen.findByText('1')
+  expect(screen.queryByLabelText('Git 同步')).toBeNull()
+  for (const [label, tab] of [['文件', 'files'], ['会话改动', 'changes'], ['待办', 'todos'], ['执行记录', 'shell'], ['页面', 'page']] as const) {
+    const button = screen.getByLabelText(label)
+    fireEvent.click(button)
+    expect(store.get(sidePanelTabAtom)).toBe(tab)
+    expect(button.getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(button)
+    expect(store.get(sidePanelCollapsedAtom)).toBe(true)
+  }
+  act(() => {
+    store.set(sidePanelCollapsedAtom, false)
+    store.set(activePreviewIdAtom, 'preview')
+  })
+  fireEvent.click(screen.getByLabelText('页面'))
+  expect(store.get(activePreviewIdAtom)).toBeNull()
+  expect(store.get(sidePanelCollapsedAtom)).toBe(false)
+  act(() => store.set(modeAtom, 'chat'))
+  expect(screen.queryByLabelText('侧栏快捷入口')).toBeNull()
+})
+
+it('updates pending and running indicators for the active session only', async () => {
+  const { list, command, change } = setup()
+  await screen.findByText('1')
+  const shell = screen.getByLabelText('执行记录')
+  expect(shell.querySelector('.shell-running-dot')).toBeTruthy()
+  list.mockResolvedValue([])
+  act(() => {
+    change({ sessionId: 'other' })
+    command({ sessionId: 's', kind: 'end', entry: { id: 'a' } } as ShellCommandPush)
+  })
+  expect(shell.querySelector('.shell-running-dot')).toBeNull()
+  expect(screen.getByText('1')).toBeTruthy()
+  act(() => change({ sessionId: 's' }))
+  await waitFor(() => expect(screen.queryByText('1')).toBeNull())
+})
+
+it('collapses and reopens the Git workspace from the status bar', async () => {
+  const { store } = setup()
+  fireEvent.click(await screen.findByLabelText('打开 Git 面板'))
+  fireEvent.click(await screen.findByLabelText('收起 Git 面板'))
+  expect(store.get(sidePanelCollapsedAtom)).toBe(true)
+  fireEvent.click(screen.getByLabelText('打开 Git 面板'))
+  await screen.findByLabelText('提交信息')
+  expect(store.get(sidePanelCollapsedAtom)).toBe(false)
+  expect(screen.getByLabelText('收起 Git 面板').getAttribute('aria-pressed')).toBe('true')
+})
+
+it('loads branches on keyboard open and runs a selected sync action once', async () => {
+  const { branches, fetch, store } = setup()
+  const trigger = await screen.findByLabelText('切换 Git 分支')
+  expect(branches).not.toHaveBeenCalled()
+  fireEvent.keyDown(trigger, { key: 'ArrowDown' })
+  await screen.findByRole('menuitem', { name: 'other' })
+  expect(branches).toHaveBeenCalledTimes(1)
+  fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
+  fireEvent.click(screen.getByLabelText('Git 同步'))
+  fireEvent.click(await screen.findByRole('menuitem', { name: '获取' }))
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1))
+  expect(store.get(sidePanelTabAtom)).toBe('git')
+  expect(store.get(sidePanelCollapsedAtom)).toBe(false)
+})

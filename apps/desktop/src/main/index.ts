@@ -1071,6 +1071,7 @@ app.whenReady().then(() => {
   )
   registerProjectIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()))
   const terminalService = new TerminalService({
+    getTabLimits: () => uiPrefsStore.get().terminalTabLimits,
     store: projectStore,
     runtime: terminalRuntime,
     deliver: (ownerId, event) => {

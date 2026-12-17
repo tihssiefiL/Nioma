@@ -229,13 +229,11 @@ export function useAnchoredPosition(options: AnchoredPositionOptions): CSSProper
       const maxLeft = window.innerWidth - width - viewportPadding
       left = Math.min(Math.max(viewportPadding, left), Math.max(viewportPadding, maxLeft))
 
-      const top = openBelow
-        ? rect.bottom + gap
-        : Math.max(viewportPadding, rect.top - gap - (measured || limit))
-
       setStyle({
         position: 'fixed',
-        top,
+        // 向上展开时固定底边，异步加载更多条目只会向上增长，不会盖住触发器。
+        top: openBelow ? rect.bottom + gap : undefined,
+        bottom: openBelow ? undefined : window.innerHeight - rect.top + gap,
         left,
         width: matchWidth ? rect.width : undefined,
         minWidth: matchWidth ? rect.width : width,
