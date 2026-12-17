@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -27,6 +27,19 @@ const input = {
 }
 
 describe('ScheduleStore', () => {
+  it('persists lastRunAt and distinguishes omitted bindings from explicit resets', () => {
+    const { store: schedules, file } = store()
+    const bindings = { channelId: 'c', modelId: 'm' }
+    const { id } = schedules.create({ ...input, ...bindings })
+    schedules.advance(id, 5_000, 's', 1_000)
+    expect(schedules.update(id, { title: 'changed' })).toMatchObject(bindings)
+    schedules.update(id, { channelId: undefined, modelId: undefined })
+    const saved = new ScheduleStore(file).get(id)
+    expect(saved).toMatchObject({ lastRunAt: 1_000, sessionId: 's' })
+    expect(saved?.channelId).toBeUndefined()
+    expect(saved?.modelId).toBeUndefined()
+  })
+
   it('creates a schedule, persists it and reloads it', () => {
     const { store: scheduleStore, file } = store()
     const created = scheduleStore.create(input, 1_000)
@@ -100,10 +113,14 @@ describe('ScheduleStore', () => {
     const { store: scheduleStore, file } = store()
     scheduleStore.create(input)
     rmSync(file)
-    const { writeFileSync } = require('node:fs') as typeof import('node:fs')
     writeFileSync(file, '{ not json', 'utf8')
 
-    expect(new ScheduleStore(file).list()).toEqual([])
+    const recovered = new ScheduleStore(file)
+    expect(recovered.list()).toEqual([])
+    recovered.create(input)
+    const backup = readdirSync(dir!).find(name => name.startsWith('schedules.json.corrupt-'))
+    expect(readFileSync(join(dir!, backup!), 'utf8')).toBe('{ not json')
+    expect(new ScheduleStore(file).list()).toHaveLength(1)
   })
 })
 

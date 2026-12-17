@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   SCHEDULE_HISTORY_LIMIT,
@@ -22,6 +22,7 @@ interface ScheduleFile {
  * 个位数，不值得引入增量写与并发控制。
  */
 export class ScheduleStore {
+  private backupRequired = false
   private items: Schedule[] = []
 
   constructor(private readonly file: string = join(getConfigDir(), 'schedules.json')) {
@@ -86,6 +87,8 @@ export class ScheduleStore {
     }
     // 换项目时清掉旧项目的会话绑定（normalize 省略字段，需要显式删除）。
     if (projectChanged) delete next.sessionId
+    if (!merged.channelId) delete next.channelId
+    if (!merged.modelId) delete next.modelId
     this.items = this.items.map((item) => (item.id === id ? next : item))
     this.save()
     return { ...next, history: [...next.history] }
@@ -160,8 +163,8 @@ export class ScheduleStore {
     if (!existsSync(this.file)) return
     try {
       const parsed = JSON.parse(readFileSync(this.file, 'utf8')) as Partial<ScheduleFile>
-      const items = Array.isArray(parsed.items) ? parsed.items : []
-      this.items = items
+      if (!Array.isArray(parsed.items)) throw new Error('定时任务列表无效')
+      this.items = parsed.items
         .filter((item): item is Schedule => typeof item?.id === 'string')
         .map((item) => ({
           ...normalize(item),
@@ -170,16 +173,23 @@ export class ScheduleStore {
           createdAt: item.createdAt ?? Date.now(),
           updatedAt: item.updatedAt ?? item.createdAt ?? Date.now(),
           nextRunAt: item.nextRunAt ?? nextRunAt(item, Date.now()),
+          ...(typeof item.lastRunAt === 'number' ? { lastRunAt: item.lastRunAt } : {}),
           history: settleStaleRuns(item.history),
         }))
+      this.backupRequired = this.items.length !== parsed.items.length
     } catch {
-      // 损坏的文件不覆盖：先当作空列表，用户仍然能看到任务丢失以外的信息。
+      this.backupRequired = true
       this.items = []
     }
   }
 
   private save(): void {
     mkdirSync(dirname(this.file), { recursive: true })
+    // 仅在将要覆盖时备份，备份失败则保留原文件。
+    if (this.backupRequired) {
+      copyFileSync(this.file, `${this.file}.corrupt-${Date.now()}`, constants.COPYFILE_EXCL)
+      this.backupRequired = false
+    }
     const payload: ScheduleFile = { version: 1, items: this.items }
     const temp = `${this.file}.tmp`
     writeFileSync(temp, JSON.stringify(payload, null, 2), 'utf8')

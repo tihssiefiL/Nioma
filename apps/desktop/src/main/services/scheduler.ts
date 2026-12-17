@@ -77,8 +77,10 @@ export class Scheduler {
     this.ticking = true
     try {
       const now = this.now()
-      for (const schedule of this.deps.store.list()) {
-        if (!schedule.enabled || schedule.nextRunAt > now) continue
+      // 前一个任务启动期间，后续任务可能已被删除、暂停或改期。
+      for (const { id } of this.deps.store.list()) {
+        const schedule = this.deps.store.get(id)
+        if (!schedule?.enabled || schedule.nextRunAt > now) continue
         await this.fire(schedule, now)
       }
     } finally {

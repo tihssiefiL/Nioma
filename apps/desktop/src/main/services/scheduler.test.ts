@@ -38,6 +38,22 @@ function setup(options: { busy?: boolean; fail?: boolean } = {}) {
 }
 
 describe('Scheduler', () => {
+  it('rechecks pending schedules after awaiting another launch', async () => {
+    const { store, scheduler, runs } = setup()
+    const [first, removed, paused, delayed] = Array.from({ length: 4 }, () => {
+      const { id } = store.create(input, 0)
+      store.advance(id, 5_000)
+      return id
+    }) as [string, string, string, string]
+    const tick = scheduler.tick()
+    expect(runs).toEqual([first])
+    store.remove(removed)
+    store.update(paused, { enabled: false }, 10_000)
+    store.update(delayed, { intervalMinutes: 60 }, 10_000)
+    await tick
+    expect(runs).toEqual([first])
+  })
+
   it('fires a due schedule, advances it and records a running entry', async () => {
     const { store, scheduler, runs } = setup()
     const created = store.create(input, 1_000)
