@@ -60,8 +60,11 @@ export class GitTools {
     const result: GitWorkspace[] = []
     for (const [position, record] of records.entries()) {
       const fields = record.split('\0')
-      const path = fields[0]?.slice('worktree '.length)
-      if (!path || !fields[0]?.startsWith('worktree ')) continue
+      const gitPath = fields[0]?.slice('worktree '.length)
+      if (!gitPath || !fields[0]?.startsWith('worktree ')) continue
+      // Git for Windows 输出正斜杠，登记项目的 realpath 使用反斜杠。
+      // 仅转换分隔符，不对 Git 提供的未授权路径做文件系统访问。
+      const path = process.platform === 'win32' ? gitPath.replaceAll('/', '\\') : gitPath
       const project = projects.find((item) => canonical(item.root) === path)
       if (!project || path === source) continue
       const hash = fields.find((line) => line.startsWith('HEAD '))?.slice(5)
