@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { ipcMain, dialog } from 'electron'
 import { PROJECT_IPC } from '@nioma/protocol'
-import type { ProjectParentPick } from '@nioma/protocol'
+import type { ProjectParentPick, TerminalRemoveProjectResult } from '@nioma/protocol'
+import type { TerminalCloseCoordinator } from '../services/terminal-close-coordinator'
 import { createProjectFolder, defaultProjectsRoot } from '../services/project-creation'
 import { openInFileManager } from '../services/file-manager'
 import type { ProjectSessionStore } from '../services/project-session-store'
@@ -13,6 +14,8 @@ export function registerProjectIpc(
   store: ProjectSessionStore,
   /** 项目列表变化后通知上层（目录监听要跟着挂上/释放）。 */
   onProjectsChanged?: () => void,
+  /** 终端关闭协调器：移除项目前先协调结束该项目终端。 */
+  coordinator?: TerminalCloseCoordinator,
 ): void {
   /**
    * 「创建空白项目」中选择的父目录。
@@ -83,10 +86,28 @@ export function registerProjectIpc(
     return project
   })
 
-  ipcMain.handle(PROJECT_IPC.REMOVE, (_event, id: unknown) => {
+  ipcMain.handle(PROJECT_IPC.REMOVE, async (_event, id: unknown): Promise<TerminalRemoveProjectResult> => {
     if (typeof id !== 'string') throw new Error('参数错误')
+    if (!store.getProject(id)) throw new Error('项目不存在')
+    let released = 0
+    let failed = 0
+    if (coordinator) {
+      // 冻结新建 → 需要时定向确认 → 并行结束 → 全部确认结束才移除项目索引。
+      const outcome = await coordinator.request({ operation: 'remove-project', projectId: id })
+      released = outcome.released
+      failed = outcome.failed
+      if (!outcome.approved) {
+        return {
+          removed: false,
+          released,
+          failed,
+          ...(outcome.canceled ? { canceled: true } : {}),
+        }
+      }
+    }
     store.removeProject(id)
     onProjectsChanged?.()
+    return { removed: true, released, failed }
   })
 
   // 项目根目录直接打开：不来文件 IPC，那边要相对路径与授权解析；这里路径就是项目根。

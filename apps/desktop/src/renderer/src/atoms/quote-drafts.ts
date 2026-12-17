@@ -66,7 +66,8 @@ export const addSessionQuoteDraftAtom = atom(
       (item) =>
         item.text === text &&
         item.role === quote.role &&
-        item.turnId === quote.turnId,
+        item.turnId === quote.turnId &&
+        item.source === quote.source,
     )
     if (duplicate) return 'duplicate'
     if (current.length >= MAX_SELECTION_QUOTES) return 'limit'
@@ -105,5 +106,6 @@ export function quoteDraftsPayload(drafts: readonly QuoteDraft[]): SelectionQuot
     ...(draft.role ? { role: draft.role } : {}),
     ...(draft.turnId ? { turnId: draft.turnId } : {}),
     ...(draft.turnNumber ? { turnNumber: draft.turnNumber } : {}),
+    ...(draft.source ? { source: draft.source } : {}),
   }))
 }

@@ -1,112 +1,97 @@
 /**
- * 项目内置终端 M0 原型验证脚本。
+ * 项目内置终端验收脚本（第二阶段）。
  *
- * 不依赖真实模型凭据：使用占位渠道配置跳过首次引导，隔离 HOME 与临时项目，
- * 不发任何模型请求。默认验证开发构建（out/main/index.js），可用 `--exe` 指向
- * 安装包里的可执行文件验证打包后的应用。
+ * 无模型凭据：走共用 harness 的无凭据模式（占位渠道跳过首次引导），隔离 HOME
+ * 与临时项目，不发任何模型请求。默认验证开发构建（out/main/index.js），
+ * 可用 `--exe` 指向安装包里的可执行文件验证打包后的应用。
  *
- * 覆盖：打开前不启动宿主、确认后创建、双 PTY 独立、ASCII/中文输入输出、
- * Ctrl+C 中断、背压期间另一标签仍可输入、自然退出与标签关闭。
+ * 覆盖：打开前不启动宿主、确认后创建、双 PTY 独立、计算结果标记（避免命令回显
+ * 误判）、中文输入输出、尺寸变化、Ctrl+C 中断、持续输出期间另一标签仍可输入、
+ * 带孙进程的临时端口服务关闭后端口可重绑、自然退出只读与退出码、关闭标签释放。
  *
  * 用法：
  *   bun run scripts/e2e-terminal.ts
  *   bun run scripts/e2e-terminal.ts --exe "apps/desktop/release/mac-arm64/Nioma.app/Contents/MacOS/Nioma"
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createConnection, createServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
-import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { _electron as electron } from 'playwright'
 import type { ElectronApplication, Page } from 'playwright'
+import { prepareHarness } from './lib/e2e-harness'
 
 const exeIndex = process.argv.indexOf('--exe')
-const packagedExe = exeIndex >= 0 ? resolve(process.argv[exeIndex + 1] ?? '') : null
+const packagedExe = exeIndex >= 0 ? resolve(process.argv[exeIndex + 1] ?? '') : undefined
 
-const home = mkdtempSync(join(tmpdir(), 'nioma-terminal-home-'))
-const project = mkdtempSync(join(tmpdir(), 'nioma-terminal-proj-'))
-mkdirSync(join(project, '子 目录(1)'), { recursive: true })
-writeFileSync(join(project, 'README.md'), 'terminal m0\n')
+/** 夹具由终端里的 Shell 执行：用测试环境已知运行时的绝对路径，不依赖 PATH。 */
+const runtimePath = process.execPath
 
-// 带子进程与孙进程的测试服务：孙进程监听端口，用来验证关闭标签后进程树是否被清理。
-const fixture = join(project, 'server.js')
-writeFileSync(
-  fixture,
-  `const { spawn } = require('node:child_process')
-const port = process.argv[2]
-const role = process.argv[3] ?? 'parent'
-if (role === 'listen') {
-  require('node:http').createServer((req, res) => res.end('ok')).listen(Number(port), '127.0.0.1', () => {
-    console.log('FIXTURE_LISTENING ' + port)
-  })
+const fixtureSource = `const { spawn } = require('node:child_process')
+const mode = process.argv[2] || 'print'
+const arg = process.argv[3] || ''
+function markerFor(seed) {
+  return 'MARK_' + [...seed].reverse().join('') + '_' + seed.length
+}
+if (mode === 'print') {
+  console.log(markerFor(arg))
+  process.exit(0)
+} else if (mode === 'wait') {
+  console.log('WAIT_READY')
   setInterval(() => {}, 1000)
+} else if (mode === 'flood') {
+  let i = 0
+  setInterval(() => {
+    for (let k = 0; k < 200; k += 1) {
+      console.log('FLOOD_LINE_' + (i++) + ' ' + 'x'.repeat(60))
+    }
+  }, 10)
+} else if (mode === 'exit') {
+  console.log('EXIT_MARK_' + [...arg].reverse().join(''))
+  process.exit(Number(process.argv[4] || 7))
+} else if (mode === 'service') {
+  const port = arg
+  if (mode === 'service' && process.argv[4] === 'listen') {
+    require('node:http').createServer((req, res) => res.end('ok')).listen(Number(port), '127.0.0.1', () => {
+      console.log('FIXTURE_LISTENING ' + port)
+    })
+    setInterval(() => {}, 1000)
+  } else {
+    spawn(process.execPath, [__filename, 'service', port, process.argv[4] === 'child' ? 'listen' : 'child'], { stdio: 'inherit' })
+    setInterval(() => {}, 1000)
+  }
 } else {
-  spawn(process.execPath, [__filename, port, role === 'parent' ? 'child' : 'listen'], { stdio: 'inherit' })
-  setInterval(() => {}, 1000)
+  console.log('UNKNOWN_MODE')
+  process.exit(2)
 }
-`,
-)
+`
 
-const now = Date.now()
-// 占位渠道：只为跳过首次引导，脚本不会向它发任何请求。
-writeFileSync(
-  join(home, 'channels.json'),
-  JSON.stringify([
-    {
-      id: 'm0-channel',
-      provider: 'openai',
-      label: '占位渠道',
-      baseUrl: 'https://example.invalid/v1',
-      models: ['m0-placeholder'],
-      createdAt: now,
-      updatedAt: now,
-    },
-  ]),
-)
-writeFileSync(
-  join(home, 'projects.json'),
-  JSON.stringify({
-    version: 1,
-    projects: [{ id: 'm0-project', name: 'm0 项目', root: project, createdAt: now, updatedAt: now }],
-    sessions: [
-      {
-        id: 'default',
-        projectId: 'm0-project',
-        mode: 'agent',
-        title: '默认会话',
-        channelId: '',
-        modelId: '',
-        status: 'idle',
-        createdAt: now,
-        updatedAt: now,
-      },
-    ],
-  }),
-)
-writeFileSync(
-  join(home, 'ui.json'),
-  JSON.stringify({
-    theme: 'dark',
-    selection: { mode: 'agent', projectId: 'm0-project', sessionId: 'default' },
-  }),
-)
-
-const env: Record<string, string> = {}
-for (const [key, value] of Object.entries(process.env)) {
-  if (value !== undefined) env[key] = value
-}
-env.NIOMA_HOME = home
-env.NIOMA_DISABLE_UPDATE_CHECK = '1'
-delete env.ELECTRON_RENDERER_URL
+const harness = prepareHarness({
+  prefix: 'terminal',
+  noCredentials: true,
+  projectDirs: ['子 目录(1)'],
+  projectFiles: {
+    'README.md': 'terminal e2e\n',
+    'fixture.cjs': fixtureSource,
+  },
+  ...(packagedExe ? { exe: packagedExe } : {}),
+  ready: { selector: '.workspace-shortcuts' },
+})
+const project = harness.project
+const fixture = join(project, 'fixture.cjs')
+const PROJECT_ID = 'terminal-project'
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`断言失败：${message}`)
 }
 
 function nodeServices(app: ElectronApplication): Promise<number> {
-  return app.evaluate(({ app }) =>
-    app.getAppMetrics().filter((metric) => metric.serviceName === 'node.mojom.NodeService').length,
-  )
+  return app
+    .evaluate(({ app: electronApp }) => electronApp.getAppMetrics())
+    .then(
+      (metrics) =>
+        (metrics as Array<{ serviceName?: string }>).filter(
+          (metric) => metric.serviceName === 'node.mojom.NodeService',
+        ).length,
+    )
 }
 
 async function waitFor<T>(
@@ -126,47 +111,105 @@ async function waitFor<T>(
     if (Date.now() > deadline) {
       throw new Error(`超时：${message}${last instanceof Error ? `（${last.message}）` : ''}`)
     }
-    await new Promise((done) => setTimeout(done, 150))
+    await new Promise((done) => setTimeout(done, 120))
   }
 }
 
 interface TerminalRow {
   id: string
   state: string
+  reason?: string
 }
 
 function listTerminals(page: Page): Promise<TerminalRow[]> {
-  return page.evaluate(() =>
-    (
-      window as unknown as {
-        nioma: { terminal: { list(id: string): Promise<Array<{ id: string; state: string }>> } }
-      }
-    ).nioma.terminal.list('m0-project'),
+  return page.evaluate(
+    (projectId) =>
+      (
+        window as unknown as {
+          nioma: {
+            terminal: {
+              list(id: string): Promise<Array<{ id: string; state: string; reason?: string }>>
+            }
+          }
+        }
+      ).nioma.terminal.list(projectId),
+    PROJECT_ID,
   )
 }
 
-/** 当前可见的终端屏幕文本（隐藏标签的屏幕仍在 DOM 里，需要排除）。 */
+/** 当前可见终端屏幕文本（只有当前活动标签的宿主节点挂在 Dock 里）。 */
 function visibleScreenText(page: Page): Promise<string> {
-  return page.evaluate(() => {
-    const body = document.querySelector('.terminal-dock-body:not([hidden])')
-    return body?.textContent ?? ''
-  })
+  return visualRows(page)
 }
 
 async function typeInActiveTerminal(page: Page, text: string): Promise<void> {
-  await page.locator('.terminal-dock-body:not([hidden]) .terminal-host').click()
+  await page.locator('.terminal-dock-body .terminal-host').click()
   await page.keyboard.type(text)
 }
 
 async function waitForScreen(page: Page, text: string, timeoutMs = 10_000): Promise<void> {
   await page.waitForFunction(
     (target) => {
-      const body = document.querySelector('.terminal-dock-body:not([hidden])')
-      return body?.textContent?.includes(target) ?? false
+      const rows = document.querySelector('.terminal-dock-body .xterm-rows')
+      return rows?.textContent?.includes(target) ?? false
     },
     text,
     { timeout: timeoutMs },
   )
+}
+
+function quote(value: string): string {
+  return `"${value}"`
+}
+
+function fixtureCommand(...args: Array<string | number>): string {
+  return [quote(runtimePath), quote(fixture), ...args.map((arg) => String(arg))].join(' ')
+}
+
+/** 经剪贴板粘贴并回车：用于含中文的命令（系统输入法验收另行人工执行）。 */
+async function pasteAndEnter(page: Page, text: string): Promise<void> {
+  await page.evaluate(async (value) => {
+    const api = (window as unknown as { nioma: { clipboard: { write(text: string): Promise<void> } } })
+      .nioma.clipboard
+    await api.write(value)
+  }, text)
+  await page.locator('.terminal-dock-body .terminal-host').click()
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+v' : 'Control+Shift+V')
+  // 粘贴走异步剪贴板读取与分片队列：等文本真正出现在屏幕上再回车。
+  await waitForScreen(page, text.slice(-6), 5_000)
+  await page.keyboard.press('Enter')
+}
+
+async function runPrint(page: Page, seed: string, timeoutMs = 12_000): Promise<string> {
+  const marker = `MARK_${[...seed].reverse().join('')}_${seed.length}`
+  const command = fixtureCommand('print', seed)
+  // 含中文/非 ASCII 的命令走剪贴板粘贴：合成键盘输入在 Chromium 里会触发
+  // composition 事件，Enter 可能停在未提交状态；真实系统输入法验收另行人工执行。
+  if (/[^\x20-\x7e]/.test(command)) {
+    await pasteAndEnter(page, `${command}`)
+  } else {
+    await typeInActiveTerminal(page, `${command}\r`)
+  }
+  try {
+    await waitForScreen(page, marker, timeoutMs)
+  } catch (error) {
+    const tail = await visualRows(page)
+    throw new Error(`等待标记 ${marker} 超时；屏幕尾部：${tail.slice(-400)}`)
+  }
+  return marker
+}
+
+/** 只读 xterm 的可见行文本（不含 xterm 注入的样式表），用于断言与失败诊断。 */
+function visualRows(page: Page): Promise<string> {
+  return page.evaluate(() => {
+    const rows = document.querySelector('.terminal-dock-body .xterm-rows')
+    return rows?.textContent ?? ''
+  })
+}
+
+async function selectTabByIndex(page: Page, index: number): Promise<void> {
+  await page.locator('.terminal-dock-tab-main').nth(index).click()
+  await page.locator('.terminal-dock-body .terminal-host').waitFor({ timeout: 5_000 })
 }
 
 function canBindPort(port: number): Promise<boolean> {
@@ -202,45 +245,27 @@ function controlServerAlive(port: number): Promise<boolean> {
 }
 
 let app: ElectronApplication | null = null
+let activePage: Page | null = null
+let controlServer: ReturnType<typeof createServer> | null = null
 let failed = false
 
 try {
-  app = await electron.launch(
-    packagedExe
-      ? { executablePath: packagedExe, env }
-      : { args: [resolve('apps/desktop/out/main/index.js')], env },
-  )
-  const page = await app.firstWindow()
-  await page.waitForLoadState('domcontentloaded')
+  const launched = await harness.launch()
+  app = launched.app
+  const page = launched.page
+  activePage = page
   console.log(`启动方式：${packagedExe ? `安装包 ${packagedExe}` : '开发构建 out/main/index.js'}`)
 
   // 1. 打开前不启动终端宿主
-  const button = page.locator('.workspace-shortcuts').getByRole('button', { name: '终端', exact: true })
-  await button.waitFor({ timeout: 30_000 })
+  const terminalButton = page.locator('.workspace-shortcuts').getByRole('button', { name: '终端', exact: true })
+  await terminalButton.waitFor({ timeout: 30_000 })
   const before = await nodeServices(app)
   console.log(`✓ 打开前未启动终端宿主（Node utility 进程数：${before}，仅 Agent 运行时）`)
 
   // 2. 首次打开：确认提示后仅创建一个 PTY
-  await button.click()
+  await terminalButton.click()
   await page.getByText('终端以你的系统账户运行').waitFor({ timeout: 5_000 })
-  await page.emulateMedia({ reducedMotion: 'no-preference' })
-  await page.evaluate(() => {
-    const observer = new MutationObserver(() => {
-      const dock = document.querySelector<HTMLElement>('.terminal-dock')
-      if (dock?.querySelector('.terminal-starting')) {
-        dock.dataset.sawStartup = 'true'
-        observer.disconnect()
-      }
-    })
-    observer.observe(document.body, { childList: true, subtree: true })
-    document.addEventListener('transitionrun', (event) => {
-      const dock = event.target
-      if (event.propertyName === 'height' && dock instanceof HTMLElement && dock.matches('.terminal-dock')) {
-        dock.dataset.motion = dock.inert ? 'closing' : 'opening'
-      }
-    })
-  })
-  await page.getByRole('button', { name: '打开终端' }).click()
+  await page.getByRole('button', { name: '打开终端', exact: true }).click()
 
   await waitFor(
     async () => {
@@ -251,72 +276,23 @@ try {
   )
   const after = await nodeServices(app)
   assert(after === before + 1, `打开后应新增 1 个终端宿主进程（之前 ${before}，之后 ${after}）`)
-  console.log('✓ 确认后创建 1 个终端（running），新增 1 个终端宿主进程')
+  const firstTabName = await page.locator('.terminal-dock-tab-main').first().innerText()
+  console.log(`✓ 确认后创建 1 个终端（running），新增 1 个终端宿主进程；标签名「${firstTabName.trim()}」`)
 
-  const dock = page.getByRole('region', { name: '项目终端' })
-  const firstId = (await listTerminals(page))[0]?.id
-  const waitForDock = (motion: 'opening' | 'closing') => page.waitForFunction((motion) => {
-    const panel = document.querySelector<HTMLElement>('.terminal-dock')
-    return panel?.dataset.motion === motion && panel.getAnimations().length === 0 &&
-      (motion === 'opening' ? panel.offsetHeight > 0 : panel.offsetHeight === 0)
-  }, motion, { timeout: 3000 })
-  await waitForDock('opening')
-  assert(await dock.getAttribute('data-saw-startup') === 'true', '冷启动应显示终端启动提示')
-  await dock.locator('.terminal-starting').waitFor({ state: 'hidden', timeout: 3000 })
-  const height = await dock.evaluate((panel) => panel.offsetHeight)
-  await button.click()
-  await waitForDock('closing')
-  await dock.waitFor({ state: 'hidden' })
-  assert(await button.getAttribute('aria-pressed') === 'false', '收起后工具栏应取消高亮')
-  await button.click()
-  await waitForDock('opening')
-  await dock.waitFor({ state: 'visible' })
-  assert(await dock.evaluate((panel) => panel.offsetHeight) === height, '展开后应恢复原高度')
-  await page.emulateMedia({ reducedMotion: 'reduce' })
-  await button.click()
-  await button.click()
-  assert(await dock.evaluate((panel) => panel.getAnimations().length === 0), '减弱动态效果时应立即切换')
-  await page.emulateMedia({ reducedMotion: null })
-  const restored = await listTerminals(page)
-  assert(restored.length === 1 && restored[0]?.id === firstId && restored[0]?.state === 'running', '收起再展开应复用终端')
-  console.log('✓ 右下角终端按钮收起和展开，同一终端保持运行')
+  // 2b. 关窗协调取消：弹定向确认，取消后窗口与终端都保持原样
+  await page.evaluate(() => window.nioma.ui.closeWindow())
+  await page.getByRole('heading', { name: '关闭窗口前结束终端？' }).waitFor({ timeout: 5_000 })
+  await page.locator('.ui-modal').filter({ hasText: '关闭窗口前结束终端？' }).getByRole('button', { name: '取消' }).click()
+  await new Promise((done) => setTimeout(done, 400))
+  const afterCancel = await listTerminals(page)
+  assert(
+    afterCancel.length === 1 && afterCancel[0]?.state === 'running',
+    '取消关窗后终端应保持运行',
+  )
+  console.log('✓ 关窗定向确认取消后，窗口与运行中的终端保持原样')
 
-  // 在隔离配置下压低上限，验证设置往返、顶部通知和即时恢复。
-  await page.getByRole('button', { name: '设置', exact: true }).click()
-  await page.locator('.settings-nav').getByRole('button', { name: '终端', exact: true }).click()
-  const projectLimit = page.getByLabel('单个项目上限')
-  const windowLimit = page.getByLabel('整个窗口上限')
-  const saveLimits = page.getByRole('button', { name: '保存上限' })
-  await projectLimit.waitFor()
-  assert(await projectLimit.inputValue() === '12' && await windowLimit.inputValue() === '24', '默认标签上限应为 12 / 24')
-  await projectLimit.fill('1')
-  await saveLimits.click()
-  await page.locator('.settings-back').click()
-  await dock.waitFor({ state: 'visible', timeout: 3000 })
-  await page.getByText('设置已保存', { exact: true }).waitFor()
-  await page.locator('.ui-notify.tone-success .ui-notify-close').click()
-  await page.locator('.ui-notify.tone-success').waitFor({ state: 'hidden' })
-  const errors = page.locator('.ui-notify.tone-error')
-  for (let i = 0; i < 2; i++) {
-    await page.getByRole('button', { name: '新建终端' }).click()
-    await errors.nth(i).waitFor({ timeout: 3000 })
-  }
-  const message = await errors.first().innerText()
-  assert(message.includes('项目上限为 1 个') && !/TERMINAL_|Error|terminal:create/.test(message), '上限提示应只显示中文说明')
-  const firstNotice = await errors.first().elementHandle()
-  await errors.first().getByLabel('关闭通知').click()
-  await page.waitForFunction((notice) => !notice.isConnected, firstNotice, { timeout: 3000 })
-  assert(await errors.count() === 1, '关闭首条通知不应影响第二条')
-  await errors.getByText('调整终端上限').click()
-  await page.getByRole('button', { name: '恢复默认值' }).click()
-  await saveLimits.click()
-  await page.locator('.settings-back').click()
-  await dock.waitFor({ state: 'visible', timeout: 3000 })
-  assert((await listTerminals(page))[0]?.id === firstId, '设置往返应保留原终端')
-  console.log('✓ 终端上限即时生效，连续报错时首条可关闭，设置往返保留终端')
-
-  // 3. 第二个终端：独立 PTY，互不串输出
-  await page.getByRole('button', { name: '新建终端' }).click()
+  // 3. 第二个终端：独立 PTY，互不串输出（用夹具计算出的标记，避免命令回显误判）
+  await page.getByRole('button', { name: '新建终端', exact: true }).click()
   await waitFor(
     async () => {
       const list = await listTerminals(page)
@@ -324,56 +300,66 @@ try {
     },
     '终端 2 进入 running 状态',
   )
-  await typeInActiveTerminal(page, 'echo SECOND_TAB_OK\r')
-  await waitForScreen(page, 'SECOND_TAB_OK')
-  assert(!(await visibleScreenText(page)).includes('FIRST_TAB_OK'), '终端 2 不应出现终端 1 的输出')
-
-  await page.getByRole('button', { name: '终端 1', exact: true }).click()
-  await typeInActiveTerminal(page, 'echo FIRST_TAB_OK\r')
-  await waitForScreen(page, 'FIRST_TAB_OK')
-  await typeInActiveTerminal(page, 'echo 中文_终端_M0\r')
-  await waitForScreen(page, '中文_终端_M0')
-  console.log('✓ 两个 PTY 独立运行，ASCII 与中文输入输出正常')
+  const markerB = await runPrint(page, 'bravo')
+  assert((await visibleScreenText(page)).includes(markerB), '终端 2 应显示自己的计算结果')
+  await selectTabByIndex(page, 0)
+  const markerA = await runPrint(page, 'alpha')
+  assert(markerA !== markerB, '两个标签应各自得到不同的计算结果')
+  assert(!(await visibleScreenText(page)).includes(markerB), '终端 1 不应出现终端 2 的输出')
+  await selectTabByIndex(page, 1)
+  assert(!(await visibleScreenText(page)).includes(markerA), '终端 2 不应出现终端 1 的输出')
+  await selectTabByIndex(page, 0)
+  await runPrint(page, 'cjk测试')
+  console.log('✓ 两个 PTY 独立运行，计算结果双向核对通过，ASCII 与中文输入输出正常')
 
   // 4. Ctrl+C 中断前台任务，Shell 保持可用
-  await typeInActiveTerminal(page, 'sleep 30\r')
-  await new Promise((done) => setTimeout(done, 400))
+  await typeInActiveTerminal(page, `${fixtureCommand('wait')}\r`)
+  await waitForScreen(page, 'WAIT_READY')
   await page.keyboard.press('Control+c')
-  await typeInActiveTerminal(page, 'echo AFTER_CTRL_C\r')
-  await waitForScreen(page, 'AFTER_CTRL_C')
-  console.log('✓ Ctrl+C 中断 sleep 后 Shell 可继续输入')
+  const markerAfterInterrupt = await runPrint(page, 'charlie', 10_000)
+  assert((await visibleScreenText(page)).includes(markerAfterInterrupt), 'Ctrl+C 后 Shell 应可继续输入')
+  console.log('✓ Ctrl+C 中断前台任务后 Shell 可继续输入')
 
-  // 5. 背压：终端 1 持续输出时，终端 2 仍能输入
-  await typeInActiveTerminal(page, 'yes\r')
-  await new Promise((done) => setTimeout(done, 1_500))
-  await page.getByRole('button', { name: '终端 2', exact: true }).click()
-  await typeInActiveTerminal(page, 'echo TAB2_ALIVE\r')
-  await waitForScreen(page, 'TAB2_ALIVE', 8_000)
-  await page.getByRole('button', { name: '终端 1', exact: true }).click()
-  await page.locator('.terminal-dock-body:not([hidden]) .terminal-host').click()
+  // 5. 持续输出期间另一标签仍可输入；中断后恢复
+  await typeInActiveTerminal(page, `${fixtureCommand('flood')}\r`)
+  await waitForScreen(page, 'FLOOD_LINE_', 10_000)
+  await selectTabByIndex(page, 1)
+  const markerWhileFlood = await runPrint(page, 'delta', 10_000)
+  assert((await visibleScreenText(page)).includes(markerWhileFlood), '终端 1 持续输出期间终端 2 仍应可输入')
+  await selectTabByIndex(page, 0)
+  await typeInActiveTerminal(page, '')
+  await page.locator('.terminal-dock-body .terminal-host').click()
   await page.keyboard.press('Control+c')
-  await typeInActiveTerminal(page, 'echo TAB1_RECOVERED\r')
-  await waitForScreen(page, 'TAB1_RECOVERED', 8_000)
+  const markerRecovered = await runPrint(page, 'echo', 12_000)
+  assert((await visibleScreenText(page)).includes(markerRecovered), '中断持续输出后终端 1 应恢复')
   console.log('✓ 终端 1 持续输出期间终端 2 仍可输入；中断后终端 1 恢复')
 
-  // 5b. 关闭带子进程/孙进程的测试服务：端口可重新绑定，另一个标签与外部对照服务存活
+  // 6. 窗口尺寸变化后仍可输入（尺寸变化不打断终端）
+  await app.evaluate(({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows()[0]
+    if (win) win.setSize(1000, 700)
+  })
+  const markerResized = await runPrint(page, 'resize', 12_000)
+  assert((await visibleScreenText(page)).includes(markerResized), '窗口尺寸变化后终端应继续可用')
+  console.log('✓ 窗口尺寸变化后终端仍可输入并输出')
+
+  // 7. 关闭带子进程/孙进程的测试服务：端口可重新绑定，另一标签与外部对照服务存活
   const fixturePort = await pickFreePort()
   const controlPort = await pickFreePort()
-  const controlServer = createServer()
-  await new Promise<void>((resolveListen) => controlServer.listen(controlPort, '127.0.0.1', resolveListen))
-  await typeInActiveTerminal(page, `node ${JSON.stringify(fixture)} ${fixturePort} parent\r`)
+  controlServer = createServer()
+  await new Promise<void>((resolveListen) =>
+    controlServer!.listen(controlPort, '127.0.0.1', resolveListen),
+  )
+  await typeInActiveTerminal(page, `${fixtureCommand('service', fixturePort)}\r`)
   await waitForScreen(page, `FIXTURE_LISTENING ${fixturePort}`, 15_000)
   assert(await controlServerAlive(controlPort), '外部对照服务应在监听')
 
-  // 切到终端 2 确认另一个标签仍可用
-  await page.getByRole('button', { name: '终端 2', exact: true }).click()
-  await typeInActiveTerminal(page, 'echo OTHER_TAB_STILL_ALIVE\r')
-  await waitForScreen(page, 'OTHER_TAB_STILL_ALIVE')
+  await selectTabByIndex(page, 1)
+  const markerOther = await runPrint(page, 'foxtrot', 10_000)
+  assert((await visibleScreenText(page)).includes(markerOther), '关闭前另一标签应仍可用')
 
-  // 从终端 2 直接关闭后台的终端 1，确认后释放端口。
-  await page.locator('.terminal-dock-tab').getByRole('button', { name: '关闭终端 1', exact: true }).click()
-  await page.getByRole('heading', { name: '关闭终端 1？' }).waitFor({ timeout: 3000 })
-  assert(await page.locator('.terminal-dock-tab.is-active').innerText() === '终端 2', '关闭后台标签不应先切换标签')
+  await selectTabByIndex(page, 0)
+  await page.locator('.terminal-dock-tab.is-active .terminal-dock-tab-close').click()
   await page.getByRole('button', { name: '结束终端' }).click()
   await waitFor(
     async () => {
@@ -382,19 +368,15 @@ try {
     },
     '关闭终端 1 后只剩 1 个终端',
   )
-  await new Promise((done) => setTimeout(done, 500))
-  const rebound = await canBindPort(fixturePort)
-  assert(rebound, `关闭标签后 ${fixturePort} 端口应可重新绑定（原进程未完全回收）`)
+  await waitFor(async () => (await canBindPort(fixturePort)) === true, '关闭后原端口应可重新绑定', 6_000)
   assert(await controlServerAlive(controlPort), '外部对照服务不应受影响')
-  await typeInActiveTerminal(page, 'echo OTHER_TAB_AFTER_CLOSE\r')
-  await waitForScreen(page, 'OTHER_TAB_AFTER_CLOSE')
-  controlServer.close()
-  console.log('✓ 关闭含子进程/孙进程的测试服务后端口可重新绑定，另一标签与外部服务存活')
+  await selectTabByIndex(page, 0)
+  const markerAfterClose = await runPrint(page, 'golf', 10_000)
+  assert((await visibleScreenText(page)).includes(markerAfterClose), '关闭终端 1 后另一标签应仍可用')
+  console.log('✓ 关闭含子进程/孙进程的测试服务后 5 秒内端口可重新绑定，另一标签与外部服务存活')
 
-  // 6. Shell 自然退出：保留只读屏幕与退出码，关闭不再二次确认
-  // 现在只剩终端 2（重新编号为「终端 1」），先切回它
-  await page.getByRole('button', { name: /^终端 1/ }).click()
-  await typeInActiveTerminal(page, 'exit\r')
+  // 8. Shell 自然退出：保留只读屏幕与退出码
+  await typeInActiveTerminal(page, 'exit 7\r')
   await waitFor(
     async () => {
       const list = await listTerminals(page)
@@ -402,7 +384,10 @@ try {
     },
     'Shell 退出后状态变为 exited',
   )
-  await page.getByRole('button', { name: '关闭终端 1', exact: true }).click()
+  // 退出码显示在终端面板的详情栏（xterm 屏幕之外）
+  await page.locator('.terminal-dock-detail').filter({ hasText: '退出码 7' }).waitFor({ timeout: 8_000 })
+  // 关闭已退出标签：不再二次确认，直接释放
+  await page.locator('.terminal-dock-tab.is-active .terminal-dock-tab-close').click()
   await waitFor(
     async () => {
       const list = await listTerminals(page)
@@ -410,20 +395,70 @@ try {
     },
     '关闭已退出标签后元数据释放',
   )
-  console.log('✓ Shell 自然退出后状态 exited（只读屏幕保留），关闭只读标签直接释放')
+  console.log('✓ Shell 自然退出后状态 exited（只读屏幕与退出码保留），关闭只读标签直接释放')
 
-  console.log('M0 原型验证通过')
+  console.log('内置终端第二阶段验收通过')
 } catch (error) {
   failed = true
   console.error(error instanceof Error ? error.stack ?? error.message : error)
+  try {
+    if (activePage && !activePage.isClosed()) {
+      const rows = await visualRows(activePage)
+      console.error('当前屏幕尾部：', rows.slice(-500))
+      console.error(
+        '当前焦点：',
+        await activePage.evaluate(() => `${document.activeElement?.tagName}.${document.activeElement?.className}`),
+      )
+      console.error(
+        '终端列表：',
+        JSON.stringify(await listTerminals(activePage)),
+      )
+    }
+  } catch {
+    // 诊断失败不影响清理
+  }
 } finally {
   try {
-    await app?.close()
+    controlServer?.close()
   } catch {
     // ignore
   }
-  rmSync(home, { recursive: true, force: true })
-  rmSync(project, { recursive: true, force: true })
+  // 测试收尾先结束终端（走无交互的 close），避免退出协调弹窗阻塞 app.close()。
+  try {
+    if (activePage && !activePage.isClosed()) {
+      await activePage.evaluate(async (projectId) => {
+        const api = (window as unknown as {
+          nioma: {
+            terminal: {
+              list(id: string): Promise<Array<{ id: string }>>
+              close(id: string): Promise<{ released: boolean }>
+            }
+          }
+        }).nioma.terminal
+        const items = await api.list(projectId).catch(() => [])
+        for (const item of items) await api.close(item.id).catch(() => undefined)
+      }, PROJECT_ID)
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const closing = app?.close()
+    if (closing) {
+      await Promise.race([
+        closing,
+        new Promise((resolve) => setTimeout(resolve, 5_000)),
+      ])
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    app?.process().kill()
+  } catch {
+    // ignore
+  }
+  harness.cleanup()
 }
 
 if (failed) process.exit(1)

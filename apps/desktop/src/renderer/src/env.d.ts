@@ -93,10 +93,14 @@ import type {
   ShellHistory,
   TerminalAckInput,
   TerminalCloseResult,
+  TerminalConfirmReply,
+  TerminalConfirmRequest,
+  TerminalCoordinatorResult,
   TerminalCreate,
   TerminalEvent,
   TerminalInfo,
   TerminalProfilesResult,
+  TerminalRemoveProjectResult,
   TerminalResizeInput,
   TerminalStartInput,
   TerminalStartResult,
@@ -393,7 +397,7 @@ declare global {
         defaultParent(): Promise<string>
         /** 「创建空白项目」第二步：建目录并登记项目；不带 token 时用默认位置。 */
         create(input: ProjectCreateInput): Promise<ProjectInfo>
-        remove(id: string): Promise<void>
+        remove(id: string): Promise<TerminalRemoveProjectResult>
         /** 在系统文件管理器里打开项目根目录。 */
         openInFileManager(id: string): Promise<boolean>
         setContextFiles(id: string, files: string[]): Promise<ProjectInfo>
@@ -568,9 +572,14 @@ declare global {
         ack(input: TerminalAckInput): void
         close(id: string): Promise<TerminalCloseResult>
         onEvent(listener: (event: TerminalEvent) => void): () => void
+        replyConfirm(reply: TerminalConfirmReply): Promise<void>
+        onConfirmRequest(listener: (request: TerminalConfirmRequest) => void): () => void
+        onCoordinatorResult(listener: (result: TerminalCoordinatorResult) => void): () => void
+        setFocused(focused: boolean): void
       }
       clipboard: {
         write(text: string): Promise<void>
+        read(): Promise<string>
       }
       shell: {
         /** 某会话的执行记录（打开面板时补历史）。 */

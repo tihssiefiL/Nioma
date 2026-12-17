@@ -4,9 +4,11 @@ import {
   findShortcutConflict,
   formatAccelerator,
   normalizeAccelerator,
+  pasteNeedsConfirmation,
   resolveShortcuts,
   sanitizeShortcuts,
   SHORTCUTS,
+  terminalShortcutAction,
 } from './shortcuts'
 
 describe('normalizeAccelerator', () => {
@@ -141,5 +143,57 @@ describe('shortcut catalog', () => {
   it('keeps ⌘W for closing the preview and ⇧⌘W for the window', () => {
     expect(DEFAULT_SHORTCUTS['close-preview']).toBe('CmdOrCtrl+W')
     expect(DEFAULT_SHORTCUTS['close-window']).toBe('CmdOrCtrl+Shift+W')
+  })
+})
+
+
+describe('terminalShortcutAction', () => {
+  it('maps macOS terminal shortcuts while focus is in the terminal', () => {
+    expect(
+      terminalShortcutAction({ key: '`', code: 'Backquote', ctrlKey: true }, 'darwin'),
+    ).toBe('toggle-terminal')
+    expect(
+      terminalShortcutAction({ key: '~', code: 'Backquote', ctrlKey: true, shiftKey: true }, 'darwin'),
+    ).toBe('new-terminal')
+    expect(terminalShortcutAction({ key: 'c', metaKey: true }, 'darwin')).toBe('copy')
+    expect(terminalShortcutAction({ key: 'v', metaKey: true }, 'darwin')).toBe('paste')
+    expect(terminalShortcutAction({ key: 'f', metaKey: true }, 'darwin')).toBe('search')
+    expect(terminalShortcutAction({ key: 'F6' }, 'darwin')).toBe('return-workspace')
+    // Ctrl+C 必须留给前台程序；Cmd+A 等不归终端
+    expect(terminalShortcutAction({ key: 'c', ctrlKey: true }, 'darwin')).toBeNull()
+    expect(terminalShortcutAction({ key: 'a', metaKey: true }, 'darwin')).toBeNull()
+  })
+
+  it('maps Windows terminal shortcuts with Ctrl+Shift', () => {
+    expect(
+      terminalShortcutAction({ key: '`', code: 'Backquote', ctrlKey: true }, 'win32'),
+    ).toBe('toggle-terminal')
+    expect(
+      terminalShortcutAction({ key: '`', code: 'Backquote', ctrlKey: true, shiftKey: true }, 'win32'),
+    ).toBe('new-terminal')
+    expect(terminalShortcutAction({ key: 'c', ctrlKey: true, shiftKey: true }, 'win32')).toBe('copy')
+    expect(terminalShortcutAction({ key: 'v', ctrlKey: true, shiftKey: true }, 'win32')).toBe('paste')
+    expect(terminalShortcutAction({ key: 'f', ctrlKey: true, shiftKey: true }, 'win32')).toBe('search')
+    // Ctrl+C 中断前台程序，不能被当作复制
+    expect(terminalShortcutAction({ key: 'c', ctrlKey: true }, 'win32')).toBeNull()
+    expect(terminalShortcutAction({ key: 'r', ctrlKey: true }, 'win32')).toBeNull()
+  })
+
+  it('ignores keys during IME composition', () => {
+    expect(
+      terminalShortcutAction({ key: 'v', metaKey: true, isComposing: true }, 'darwin'),
+    ).toBeNull()
+  })
+})
+
+describe('pasteNeedsConfirmation', () => {
+  it('flags multiline, trailing newline and abnormal control characters', () => {
+    expect(pasteNeedsConfirmation('echo hi')).toBe(false)
+    expect(pasteNeedsConfirmation('a\tb')).toBe(false)
+    expect(pasteNeedsConfirmation('echo a\necho b')).toBe(true)
+    expect(pasteNeedsConfirmation('echo a\r')).toBe(true)
+    expect(pasteNeedsConfirmation('\u0003')).toBe(true)
+    expect(pasteNeedsConfirmation('\u001b[31m')).toBe(true)
+    expect(pasteNeedsConfirmation('')).toBe(false)
   })
 })

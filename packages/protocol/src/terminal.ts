@@ -20,11 +20,19 @@ export const TERMINAL_IPC = {
   CLOSE: 'terminal:close',
   /** 主进程 → 渲染层：终端事件推送（只投递给创建方页面）。 */
   EVENT: 'terminal:event',
+  /** 主进程 → 渲染层：定向确认请求（关窗、退出、重载、移除项目）。 */
+  CONFIRM_REQUEST: 'terminal:confirm-request',
+  /** 渲染层 → 主进程：对定向确认请求的答复（只返回决定）。 */
+  CONFIRM_REPLY: 'terminal:confirm-reply',
+  /** 主进程 → 渲染层：协调流程结果（用于提示重试入口）。 */
+  COORDINATOR_RESULT: 'terminal:coordinator-result',
+  /** 渲染层 → 主进程：终端输入区获得/失去焦点（协调菜单加速键归属）。 */
+  FOCUS: 'terminal:focus',
 } as const
 
 export type TerminalIpcChannel = (typeof TERMINAL_IPC)[keyof typeof TERMINAL_IPC]
 
-export const TERMINAL_RUNTIME_PROTOCOL_VERSION = 1
+export const TERMINAL_RUNTIME_PROTOCOL_VERSION = 2
 
 export type ProfileId = 'login' | 'zsh' | 'bash' | 'pwsh' | 'powershell' | 'cmd'
 
@@ -80,6 +88,8 @@ export interface TerminalInfo {
   cwdRel: string
   state: TerminalState
   createdAt: number
+  /** 关闭/失败的可选原因码（只含稳定错误码，不含命令、路径与输出）。 */
+  reason?: string
 }
 
 /** 渲染层收到的终端事件，按标签保序。 */
@@ -114,8 +124,60 @@ export interface TerminalAckInput {
   seq: number
 }
 
+export type TerminalCloseReason = 'TERMINAL_CLEANUP_TIMEOUT' | 'TERMINAL_RUNTIME_EXITED'
+
 export interface TerminalCloseResult {
+  /** true 表示没有待创建实例、受管进程已确认结束、归属已释放。 */
   released: boolean
+  /** released=false 时的可选原因码。 */
+  reason?: TerminalCloseReason
+}
+
+/** 需要用户确认的关闭范围类型。 */
+export type TerminalConfirmOperation = 'close-window' | 'quit' | 'reload' | 'remove-project'
+
+/** 一个项目内待确认的任务数量（不包含命令原文）。 */
+export interface TerminalConfirmScope {
+  projectId: string
+  projectName: string
+  /** 该范围内需要结束的任务数（starting / running / 未确认收尾的 closing）。 */
+  count: number
+}
+
+/** 主进程 → 渲染层的定向确认请求；渲染层只返回决定，目标集合由主进程持有。 */
+export interface TerminalConfirmRequest {
+  requestId: string
+  operation: TerminalConfirmOperation
+  projects: TerminalConfirmScope[]
+  total: number
+  /** 过期时间（ms 时间戳）；过期或页面失效不按同意处理。 */
+  expiresAt: number
+}
+
+export interface TerminalConfirmReply {
+  requestId: string
+  confirmed: boolean
+}
+
+/** 协调流程结果：渲染层据此提示部分失败与重试入口。 */
+export interface TerminalCoordinatorResult {
+  operation: TerminalConfirmOperation
+  /** 是否放行原操作。 */
+  approved: boolean
+  canceled: boolean
+  /** 已确认结束的任务数。 */
+  released: number
+  /** 未能确认结束、仍需重试的任务数。 */
+  failed: number
+  projectId?: string
+}
+
+/** 移除项目的结果：项目索引只在全部清理成功后移除。 */
+export interface TerminalRemoveProjectResult {
+  removed: boolean
+  released: number
+  failed: number
+  canceled?: boolean
 }
 
 /**
@@ -148,6 +210,16 @@ export const TERMINAL_LIMITS = {
   idleHostMs: 30_000,
   /** 标签标题长度上限（按字符计）。 */
   maxTitleLength: 64,
+  /** 单次粘贴上限（UTF-8 字节）；超出直接提示。 */
+  maxPasteBytes: 64 * 1024,
+  /** 正常关停等待：kill 后等待真实退出的宽限时间。 */
+  closeGraceMs: 2_000,
+  /** 宿主总预算：并行收尾全部实例的上限。 */
+  hostCloseBudgetMs: 5_000,
+  /** 外层 RPC 超时：在宿主预算之外预留传输时间。 */
+  closeRequestTimeoutMs: 7_000,
+  /** 定向确认请求的有效期。 */
+  confirmTimeoutMs: 120_000,
 } as const
 
 export interface TerminalTabLimits {

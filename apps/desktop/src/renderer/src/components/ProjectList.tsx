@@ -16,6 +16,28 @@ import { resolveRestoredProject } from '../lib/startup-restore'
 import { selectionMemoryAtom } from '../atoms/selection-atoms'
 import { deriveProjectIndicators, mergeProjectIndicators } from '../lib/project-status'
 import { SESSION_STATUS_HINTS, SESSION_STATUS_LABELS } from '../lib/session-status'
+import { terminalMetaAtom, terminalTabsAtom } from '../atoms/terminal-atoms'
+import { createTerminalTab } from '../lib/terminal-manager'
+
+function TerminalIcon(): React.JSX.Element {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="m7 9 3 3-3 3" />
+      <path d="M13 15h4" />
+    </svg>
+  )
+}
 
 export function ProjectList(): React.JSX.Element {
   const projects = useAtomValue(projectsAtom)
@@ -35,6 +57,8 @@ export function ProjectList(): React.JSX.Element {
   const indicators = useAtomValue(sessionIndicatorAtom)
   const statusStyle = useAtomValue(sessionStatusStyleAtom)
   const projectIndicators = deriveProjectIndicators(sessions, indicators)
+  const terminalMeta = useAtomValue(terminalMetaAtom)
+  const terminalTabs = useAtomValue(terminalTabsAtom)
 
   useEffect(() => {
     void refreshProjects()
@@ -120,16 +144,36 @@ export function ProjectList(): React.JSX.Element {
     await toggleArchive(project, false)
   }
 
-  async function remove(project: ProjectInfo): Promise<void> {
-    const ok = await confirm({
-      title: '移除项目？',
-      content: `「${project.name}」只是从项目列表移除；磁盘上的目录和文件都不会被删除，之后可以重新添加。注意它的会话也会从列表消失——只想收起侧栏请用「归档」。`,
-      okText: '移除',
-      tone: 'danger',
+  /** 项目还有需要确认结束的终端任务时，由主进程的定向确认统一询问一次。 */
+  function hasActiveTerminal(projectId: string): boolean {
+    return (terminalTabs[projectId] ?? []).some((id) => {
+      const meta = terminalMeta[id]
+      return meta !== undefined &&
+        (meta.state === 'starting' || meta.state === 'running' || meta.state === 'closing')
     })
-    if (!ok) return
+  }
+
+  async function remove(project: ProjectInfo): Promise<void> {
+    if (!hasActiveTerminal(project.id)) {
+      const ok = await confirm({
+        title: '移除项目？',
+        content: `「${project.name}」只是从项目列表移除；磁盘上的目录和文件都不会被删除，之后可以重新添加。注意它的会话也会从列表消失——只想收起侧栏请用「归档」。`,
+        okText: '移除',
+        tone: 'danger',
+      })
+      if (!ok) return
+    }
     try {
-      await window.nioma.projects.remove(project.id)
+      const result = await window.nioma.projects.remove(project.id)
+      if (!result.removed) {
+        if (result.failed > 0) {
+          notify.warn({
+            title: '项目未移除',
+            description: `已结束 ${result.released} 个终端，仍有 ${result.failed} 个未能确认结束。请在终端面板重试后再移除。`,
+          })
+        }
+        return
+      }
       await refreshProjects()
       if (activeId === project.id) setActiveId(null)
     } catch (cause) {
@@ -170,6 +214,16 @@ export function ProjectList(): React.JSX.Element {
             project.name
           )}
         </button>
+        <Tooltip label="在此打开终端">
+          <button
+            type="button"
+            className="row-action project-terminal"
+            aria-label={`在项目根目录打开终端：${project.name}`}
+            onClick={() => void createTerminalTab(project.id)}
+          >
+            <TerminalIcon />
+          </button>
+        </Tooltip>
         <Tooltip label={fileManagerLabel('dir')}>
           <button
             type="button"

@@ -453,3 +453,90 @@ export function sanitizeShortcuts(value: unknown): Record<string, string> {
 
   return accepted
 }
+
+
+/* ------------------------------------------------------------------ */
+/* 终端键盘归属（焦点在 xterm 时的固定快捷键）                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 终端拥有焦点时的固定快捷键（实施文档 6.1）。
+ *
+ * 这些键不进可改绑目录：它们只在焦点位于终端输入区时生效，离开后恢复应用
+ * 原有行为；由渲染层用 `term.attachCustomKeyEventHandler` 按此表分派。
+ */
+export type TerminalShortcutAction =
+  | 'toggle-terminal'
+  | 'new-terminal'
+  | 'copy'
+  | 'paste'
+  | 'search'
+  | 'return-workspace'
+
+export interface TerminalKeyLike {
+  key: string
+  code?: string
+  metaKey?: boolean
+  ctrlKey?: boolean
+  shiftKey?: boolean
+  altKey?: boolean
+  isComposing?: boolean
+  repeat?: boolean
+}
+
+function isBackquoteKey(event: TerminalKeyLike): boolean {
+  return event.code === 'Backquote' || event.key === '`' || event.key === '~'
+}
+
+function isLetterKey(event: TerminalKeyLike, letter: string): boolean {
+  return event.key.toLowerCase() === letter
+}
+
+/** 判断一次按键在终端焦点下对应的动作；不匹配返回 null。 */
+export function terminalShortcutAction(
+  event: TerminalKeyLike,
+  platform: string,
+): TerminalShortcutAction | null {
+  if (event.isComposing) return null
+  const isMac = platform === 'darwin'
+  const meta = event.metaKey === true
+  const ctrl = event.ctrlKey === true
+  const shift = event.shiftKey === true
+  const alt = event.altKey === true
+
+  if (event.key === 'F6' && !meta && !ctrl && !shift && !alt) return 'return-workspace'
+
+  if (isBackquoteKey(event) && ctrl && !meta && !alt) {
+    return shift ? 'new-terminal' : 'toggle-terminal'
+  }
+
+  if (isMac) {
+    if (meta && !ctrl && !alt && !shift) {
+      if (isLetterKey(event, 'c')) return 'copy'
+      if (isLetterKey(event, 'v')) return 'paste'
+      if (isLetterKey(event, 'f')) return 'search'
+    }
+    return null
+  }
+
+  if (ctrl && !meta && !alt && shift) {
+    if (isLetterKey(event, 'c')) return 'copy'
+    if (isLetterKey(event, 'v')) return 'paste'
+    if (isLetterKey(event, 'f')) return 'search'
+  }
+  return null
+}
+
+/** 文本是否属于"需要预览确认"的粘贴：多行、结尾回车或异常控制字符。 */
+export function pasteNeedsConfirmation(text: string): boolean {
+  if (!text) return false
+  if (text.includes('\n') || text.includes('\r')) return true
+  // 除制表符、换行外的 C0 控制字符与 DEL 视为异常控制字符。
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+    if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+      return true
+    }
+  }
+  return false
+}

@@ -21,12 +21,15 @@ export interface SelectionQuote {
   turnId?: string
   /** 第几轮（从 1 开始），仅用于展示。 */
   turnNumber?: number
+  /** 来源类型；缺省为对话里的划词引用，'terminal' 表示内置终端里选中的可见文本。 */
+  source?: 'terminal'
 }
 
 /** 引用来源的展示文案，界面与提示词共用同一套说法。 */
 export function selectionQuoteSourceLabel(
-  quote: Pick<SelectionQuote, 'role' | 'turnNumber'>,
+  quote: Pick<SelectionQuote, 'role' | 'turnNumber' | 'source'>,
 ): string {
+  if (quote.source === 'terminal') return '终端选中'
   const who = quote.role === 'assistant' ? 'Nioma' : quote.role === 'user' ? '你' : '对话节选'
   return quote.turnNumber ? `${who} · 第 ${quote.turnNumber} 轮` : who
 }
@@ -78,11 +81,13 @@ export function sanitizeSelectionQuotes(raw: unknown): SelectionQuote[] {
       record.turnNumber > 0
         ? record.turnNumber
         : undefined
+    const source = record.source === 'terminal' ? ('terminal' as const) : undefined
     quotes.push({
       text,
       ...(role ? { role } : {}),
       ...(turnId ? { turnId } : {}),
       ...(turnNumber ? { turnNumber } : {}),
+      ...(source ? { source } : {}),
     })
     if (quotes.length >= MAX_SELECTION_QUOTES) break
   }

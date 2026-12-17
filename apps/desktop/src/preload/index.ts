@@ -122,10 +122,14 @@ import type {
   ShellHistory,
   TerminalAckInput,
   TerminalCloseResult,
+  TerminalConfirmReply,
+  TerminalConfirmRequest,
+  TerminalCoordinatorResult,
   TerminalCreate,
   TerminalEvent,
   TerminalInfo,
   TerminalProfilesResult,
+  TerminalRemoveProjectResult,
   TerminalResizeInput,
   TerminalStartInput,
   TerminalStartResult,
@@ -617,7 +621,8 @@ const api = {
     /** 「创建空白项目」第二步：建目录并登记项目；不带 token 时用默认位置。 */
     create: (input: ProjectCreateInput): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.CREATE, input),
-    remove: (id: string): Promise<void> => ipcRenderer.invoke(PROJECT_IPC.REMOVE, id),
+    remove: (id: string): Promise<TerminalRemoveProjectResult> =>
+      ipcRenderer.invoke(PROJECT_IPC.REMOVE, id),
     /** 在系统文件管理器里打开项目根目录。 */
     openInFileManager: (id: string): Promise<boolean> =>
       ipcRenderer.invoke(PROJECT_IPC.OPEN_IN_FILE_MANAGER, id),
@@ -908,9 +913,35 @@ const api = {
         ipcRenderer.off(TERMINAL_IPC.EVENT, handler)
       }
     },
+    /** 回复主进程的定向确认请求（只返回决定；目标集合由主进程持有）。 */
+    replyConfirm: (reply: TerminalConfirmReply): Promise<void> =>
+      ipcRenderer.invoke(TERMINAL_IPC.CONFIRM_REPLY, reply),
+    /** main → renderer：定向确认请求（关窗、退出、重载、移除项目）。 */
+    onConfirmRequest: (listener: (request: TerminalConfirmRequest) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, request: TerminalConfirmRequest): void =>
+        listener(request)
+      ipcRenderer.on(TERMINAL_IPC.CONFIRM_REQUEST, handler)
+      return () => {
+        ipcRenderer.off(TERMINAL_IPC.CONFIRM_REQUEST, handler)
+      }
+    },
+    /** main → renderer：协调流程结果（部分失败时提示重试入口）。 */
+    /** 终端输入区获得/失去焦点：主进程据此让菜单加速键让位给终端。 */
+    setFocused: (focused: boolean): void => {
+      ipcRenderer.send(TERMINAL_IPC.FOCUS, focused)
+    },
+    onCoordinatorResult: (listener: (result: TerminalCoordinatorResult) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, result: TerminalCoordinatorResult): void =>
+        listener(result)
+      ipcRenderer.on(TERMINAL_IPC.COORDINATOR_RESULT, handler)
+      return () => {
+        ipcRenderer.off(TERMINAL_IPC.COORDINATOR_RESULT, handler)
+      }
+    },
   },
   clipboard: {
     write: (text: string): Promise<void> => ipcRenderer.invoke(CLIPBOARD_IPC.WRITE, text),
+    read: (): Promise<string> => ipcRenderer.invoke(CLIPBOARD_IPC.READ),
   },
 }
 

@@ -6,7 +6,8 @@
  * 丢弃旧宿主、旧页面和已释放实例的迟到消息。
  *
  * node-pty 是原生模块，延迟到第一次真正需要时才加载：它加载失败只让终端不可用，
- * 不会拖垮主进程或 Agent。
+ * 不会拖垮主进程或 Agent。加载期间按 ID 记录进行中的创建：收到关闭立即标记取消，
+ * 加载完成后再查标记，避免 manager 尚未建立就提前返回关闭成功。
  */
 import {
   createTerminalRuntimeEvent,
@@ -14,7 +15,9 @@ import {
   isTerminalRuntimeRequest,
   isValidCols,
   isValidRows,
+  TERMINAL_LIMITS,
   TERMINAL_RUNTIME_PROTOCOL_VERSION,
+  type TerminalCloseResult,
   type TerminalEvent,
   type TerminalRuntimeRequest,
   type TerminalSpawnInput,
@@ -26,12 +29,20 @@ interface BootstrapMessage {
   bootId: string
 }
 
+interface PendingSpawn {
+  canceled: boolean
+  /** 本次 spawn 处理结束（响应已发或决定跳过）时 resolve。 */
+  done: Promise<void>
+  settle: () => void
+}
+
 type NodePtyModule = typeof import('node-pty')
 
 let port: Electron.MessagePortMain | null = null
 let bootId = ''
 let manager: PtyManager | null = null
 let nodePty: NodePtyModule | null = null
+const pendingSpawns = new Map<string, PendingSpawn>()
 
 function post(value: unknown): void {
   port?.postMessage(value)
@@ -119,29 +130,50 @@ async function handleRequest(request: TerminalRuntimeRequest): Promise<void> {
         respond(false, undefined, { code: 'TERMINAL_START_FAILED', message: '无效的启动参数' })
         return
       }
-      let mgr: PtyManager
-      try {
-        mgr = await ensureManager()
-      } catch (error) {
-        // 原生模块加载失败：明确区分「环境不可用」与「启动失败」。
-        respond(false, undefined, {
-          code: 'TERMINAL_UNAVAILABLE',
-          message: `无法加载终端原生组件：${errorDetail(error)}`,
-        })
+      if (pendingSpawns.has(input.id) || manager?.has(input.id)) {
+        respond(false, undefined, { code: 'TERMINAL_START_FAILED', message: '该终端已存在' })
         return
       }
+
+      let settle!: () => void
+      const done = new Promise<void>((resolve) => {
+        settle = resolve
+      })
+      const pending: PendingSpawn = { canceled: false, done, settle }
+      pendingSpawns.set(input.id, pending)
       try {
-        const created = mgr.spawn(input)
-        if (!created) {
-          respond(false, undefined, { code: 'TERMINAL_START_FAILED', message: '该终端已存在' })
+        let mgr: PtyManager
+        try {
+          mgr = await ensureManager()
+        } catch (error) {
+          // 原生模块加载失败：明确区分「环境不可用」与「启动失败」。
+          respond(false, undefined, {
+            code: 'TERMINAL_UNAVAILABLE',
+            message: `无法加载终端原生组件：${errorDetail(error)}`,
+          })
           return
         }
-        respond(true, { accepted: true, pid: created.pid })
-      } catch (error) {
-        respond(false, undefined, {
-          code: 'TERMINAL_START_FAILED',
-          message: errorDetail(error),
-        })
+        // 加载期间收到关闭：不创建 PTY，明确告知未创建。
+        if (pending.canceled) {
+          respond(true, { accepted: false, canceled: true })
+          return
+        }
+        try {
+          const created = mgr.spawn(input)
+          if (!created) {
+            respond(false, undefined, { code: 'TERMINAL_START_FAILED', message: '该终端已存在' })
+            return
+          }
+          respond(true, { accepted: true, pid: created.pid })
+        } catch (error) {
+          respond(false, undefined, {
+            code: 'TERMINAL_START_FAILED',
+            message: errorDetail(error),
+          })
+        }
+      } finally {
+        pendingSpawns.delete(input.id)
+        pending.settle()
       }
       return
     }
@@ -182,16 +214,35 @@ async function handleRequest(request: TerminalRuntimeRequest): Promise<void> {
 
     case 'close': {
       const { id } = request.payload
+      const pending = pendingSpawns.get(id)
+      if (pending) {
+        // 创建尚未落定：先标记取消，等本次 spawn 处理完成再决定是否需要清理。
+        pending.canceled = true
+        await pending.done
+      }
       if (!manager) {
         respond(true, { released: true })
         return
       }
-      respond(true, manager.close(id))
+      const result: TerminalCloseResult = await manager.close(id)
+      respond(true, result)
       return
     }
 
     case 'shutdown': {
-      manager?.closeAll()
+      for (const pending of pendingSpawns.values()) pending.canceled = true
+      if (pendingSpawns.size > 0) {
+        await Promise.race([
+          Promise.all([...pendingSpawns.values()].map((pending) => pending.done)),
+          new Promise((resolve) => setTimeout(resolve, TERMINAL_LIMITS.hostCloseBudgetMs)),
+        ])
+      }
+      if (manager) {
+        await Promise.race([
+          manager.closeAll(),
+          new Promise((resolve) => setTimeout(resolve, TERMINAL_LIMITS.hostCloseBudgetMs)),
+        ])
+      }
       respond(true, { ok: true })
       setTimeout(() => process.exit(0), 10)
       return

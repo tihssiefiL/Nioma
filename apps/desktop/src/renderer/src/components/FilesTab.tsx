@@ -34,6 +34,7 @@ import { planDrop, type DropCandidate } from '../lib/reference-drop'
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
 import { repoStatusAtom } from '../atoms/git-atoms'
+import { createTerminalTab } from '../lib/terminal-manager'
 import { FileIcon } from './FileIcon'
 import { FolderIcon } from '../ui/icons'
 import { Checkbox, Input, Menu, Modal, Select, Textarea, Tooltip, confirm, notify } from '../ui'
@@ -491,6 +492,13 @@ export function FilesTab(): React.JSX.Element {
                 triggerTitle={`更多操作：${fileManagerLabel('dir')}`}
                 items={[
                   {
+                    id: 'terminal',
+                    label: '在此打开终端',
+                    onSelect: () => {
+                      if (projectId) void createTerminalTab(projectId, { cwdRel: node.path })
+                    },
+                  },
+                  {
                     id: 'reveal',
                     label: fileManagerLabel('dir'),
                     onSelect: () => void openInFileManager(node.path),
@@ -559,6 +567,17 @@ export function FilesTab(): React.JSX.Element {
                     const text = await window.nioma.git.inspect(projectId, { kind: 'blame', path: node.path })
                     setBlame({ id: projectId, path: node.path, text })
                   } catch (cause) { notify.error({ title: '无法读取行历史', description: formatIpcError(cause) }) }
+                },
+              },
+              {
+                id: 'terminal',
+                label: '在此打开终端',
+                hint: '以文件所在目录作为新标签的初始目录',
+                onSelect: () => {
+                  if (!projectId) return
+                  const index = node.path.lastIndexOf('/')
+                  const parent = index > 0 ? node.path.slice(0, index) : '.'
+                  void createTerminalTab(projectId, { cwdRel: parent })
                 },
               },
               {

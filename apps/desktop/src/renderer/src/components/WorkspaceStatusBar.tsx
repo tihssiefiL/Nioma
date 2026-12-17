@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { GitBranches, GitStatus, SidePanelTab } from '@nioma/protocol'
 import { gitBusyProjectAtom, gitPageAtom, gitShortcutAtom, repoStatusAtom, type GitShortcut } from '../atoms/git-atoms'
@@ -8,7 +8,28 @@ import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
 import { sidePanelCollapsedAtom, sidePanelTabAtom } from '../atoms/ui-atoms'
 import { Button, Menu, Tooltip } from '../ui'
 import { FolderIcon } from '../ui/icons'
-import type { TerminalToggle } from './TerminalDock'
+import {
+  projectTabs,
+  terminalActiveAtom,
+  terminalExpandedAtom,
+  terminalMetaAtom,
+  terminalTabsAtom,
+} from '../atoms/terminal-atoms'
+import {
+  createTerminalTab,
+  selectTerminalTab,
+  setTerminalExpanded,
+} from '../lib/terminal-manager'
+
+/** 终端快捷入口状态（底部状态栏的终端按钮使用）。 */
+interface TerminalShortcutState {
+  visible: boolean
+  busy: boolean
+  count: number
+  /** 存在未能确认结束的终端时显示提示点。 */
+  warning?: boolean
+  toggle: () => void
+}
 
 const shortcuts = [
   { id: 'files', label: '文件', path: '' },
@@ -23,7 +44,7 @@ const shortcuts = [
 ] as const
 
 function PanelShortcuts({ session, active, toggle, terminal }: {
-  terminal?: TerminalToggle
+  terminal?: TerminalShortcutState
   session: string | null
   active: SidePanelTab | null
   toggle: (tab: SidePanelTab) => void
@@ -97,6 +118,9 @@ function PanelShortcuts({ session, active, toggle, terminal }: {
           )}
           {id === 'todos' && pending > 0 && <span className="workspace-pending">{pending}</span>}
           {id === 'shell' && running > 0 && <span className="shell-running-dot" aria-hidden="true" />}
+          {id === 'terminal' && terminal?.warning && (
+            <span className="terminal-warning-dot" aria-label="有终端未能确认结束" />
+          )}
         </Button>
       </Tooltip>
     })}
@@ -158,7 +182,7 @@ function GitControls({ project, status, active, open }: {
   </div>
 }
 
-export function WorkspaceStatusBar({ terminal }: { terminal?: TerminalToggle }) {
+export function WorkspaceStatusBar() {
   const project = useAtomValue(activeProjectIdAtom)
   const session = useAtomValue(activeSessionIdAtom)
   const mode = useAtomValue(modeAtom)
@@ -169,7 +193,45 @@ export function WorkspaceStatusBar({ terminal }: { terminal?: TerminalToggle }) 
   const clearPreview = useSetAtom(clearActivePreviewAtom)
   const setShortcut = useSetAtom(gitShortcutAtom)
   const gitPage = useAtomValue(gitPageAtom)
+  const terminalMeta = useAtomValue(terminalMetaAtom)
+  const terminalTabsMap = useAtomValue(terminalTabsAtom)
+  const terminalActive = useAtomValue(terminalActiveAtom)
+  const terminalExpandedMap = useAtomValue(terminalExpandedAtom)
   const active = collapsed || preview ? null : tab
+  const projectTerminalTabs = useMemo(
+    () => projectTabs(terminalMeta, terminalTabsMap, project),
+    [terminalMeta, terminalTabsMap, project],
+  )
+  const terminalAlive = projectTerminalTabs.filter(
+    (item) => item.state === 'starting' || item.state === 'running' || item.state === 'closing',
+  ).length
+  const terminalExpanded = project ? terminalExpandedMap[project] === true : false
+  const terminalWarning = projectTerminalTabs.some(
+    (item) => item.state === 'closing' && item.detail?.includes('未能确认'),
+  )
+  const terminalShortcut: TerminalShortcutState | undefined =
+    mode === 'agent' && project
+      ? {
+          visible: terminalExpanded,
+          busy: false,
+          count: terminalAlive,
+          warning: terminalWarning,
+          toggle: () => {
+            if (!project) return
+            if (projectTerminalTabs.length === 0) {
+              void createTerminalTab(project)
+              return
+            }
+            if (terminalExpanded) {
+              setTerminalExpanded(project, false)
+              return
+            }
+            setTerminalExpanded(project, true)
+            const activeTabId = terminalActive[project] ?? projectTerminalTabs.at(-1)?.id ?? null
+            if (activeTabId) selectTerminalTab(project, activeTabId)
+          },
+        }
+      : undefined
   const show = useCallback((next: SidePanelTab) => {
     clearPreview()
     setCollapsed(false)
@@ -188,7 +250,8 @@ export function WorkspaceStatusBar({ terminal }: { terminal?: TerminalToggle }) 
     }
     function key(event: KeyboardEvent) {
       if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'g' &&
-          !event.defaultPrevented && !document.querySelector('[aria-modal="true"]')) {
+          !event.defaultPrevented && !document.querySelector('[aria-modal="true"]') &&
+          !document.activeElement?.closest('.terminal-dock')) {
         event.preventDefault()
         show('git')
       }
@@ -228,7 +291,7 @@ export function WorkspaceStatusBar({ terminal }: { terminal?: TerminalToggle }) 
           show('git')
         }} />
     )}
-    <PanelShortcuts terminal={terminal} key={session} session={session} active={active}
+    <PanelShortcuts terminal={terminalShortcut} key={session} session={session} active={active}
       toggle={(next) => active === next ? setCollapsed(true) : show(next)} />
   </div>
 }

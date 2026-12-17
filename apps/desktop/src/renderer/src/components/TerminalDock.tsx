@@ -1,386 +1,531 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
-import { Terminal } from '@xterm/xterm'
-import { FitAddon } from '@xterm/addon-fit'
-import '@xterm/xterm/css/xterm.css'
-import type { TerminalEvent, TerminalInfo } from '@nioma/protocol'
-import { appViewAtom, settingsSectionAtom } from '../atoms/app-view-atoms'
-import { formatIpcError } from '../lib/ipc-error'
-import { modeAtom } from '../atoms/session-atoms'
+import {
+  clampSelectionQuoteText,
+  TERMINAL_DEFAULT_HEIGHT,
+  TERMINAL_LIMITS,
+  TERMINAL_MAX_HEIGHT,
+  TERMINAL_MIN_HEIGHT,
+  TERMINAL_RESERVED_TOP,
+} from '@nioma/protocol'
+import type { TerminalProfile, TerminalProfilesResult } from '@nioma/protocol'
+import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
+import { addSessionQuoteDraftAtom } from '../atoms/quote-drafts'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
-import { Button, confirm, notify, Tooltip } from '../ui'
-import { CloseIcon } from '../ui/icons'
+import {
+  projectTabs,
+  terminalActiveAtom,
+  terminalExpandedAtom,
+  terminalHeightAtom,
+  terminalMaximizedAtom,
+  terminalMetaAtom,
+  terminalSearchRequestAtom,
+  terminalTabsAtom,
+  type TerminalTabMeta,
+} from '../atoms/terminal-atoms'
+import {
+  attachTerminal,
+  clearTerminalScrollback,
+  clearTerminalSearch,
+  closeTerminalTab,
+  createTerminalTab,
+  detachTerminal,
+  focusTerminal,
+  pasteFromClipboard,
+  renameTerminalTab,
+  retryCloseTerminal,
+  searchNext,
+  searchPrevious,
+  selectTerminalTab,
+  setTerminalExpanded,
+  setTerminalHeight,
+  setTerminalMaximized,
+  subscribeTerminalSelection,
+  syncProjectTerminals,
+  terminalManagerHeightMax,
+  terminalSelectionText,
+} from '../lib/terminal-manager'
+import { useBlockingOverlay } from '../ui/hooks'
+import { Button, Input, Menu, Tooltip, confirm, notify } from '../ui'
+import { ResizeHandle } from './ResizeHandle'
 
-/**
- * 项目内置终端的最小原型面板（M0）。
- *
- * 只覆盖贯通必需的部分：最小多标签（新建/切换/关闭）、xterm + fit、
- * 首次打开确认、事件订阅与 ACK、背压透传。重命名、拖动/最大化、搜索、
- * 主题变量、选区引用与跨会话保留由 M3/M4 接管。
- */
-
-type Phase = 'starting' | 'running' | 'exited' | 'failed'
-
-const PHASE_LABEL: Record<Phase, string> = {
+const STATE_BADGE: Record<TerminalTabMeta['state'], string> = {
+  reserved: '等待中',
   starting: '启动中',
-  running: '运行中',
+  running: '',
+  closing: '正在结束',
   exited: '已退出',
   failed: '不可用',
 }
 
-/** 本次应用运行期间已经确认过“终端以系统账户运行”的项目（文档 3.2）。 */
-const warnedProjects = new Set<string>()
-
-function errorText(error: unknown): string {
-  return formatIpcError(error).replace(/^TerminalServiceError:\s*/, '').replace(/^TERMINAL_[A-Z_]+:\s*/, '')
-}
-
-interface Tab {
-  info: TerminalInfo
-  phase: Phase
-  detail: string | null
-}
-
-function TerminalIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="m4 5 7 7-7 7m9-1h7" />
-    </svg>
-  )
-}
-
-function TerminalPane({
-  id,
-  onPhase,
-  onDetail,
-}: {
-  id: string
-  onPhase: (phase: Phase) => void
-  onDetail: (detail: string | null) => void
-}): React.JSX.Element {
+/** 当前可见容器：挂接给 terminal-manager，卸载/切换时只解除挂接并停放。 */
+function TerminalHost({ id, active }: { id: string; active: boolean }): React.JSX.Element {
   const hostRef = useRef<HTMLDivElement | null>(null)
-
   useEffect(() => {
     const host = hostRef.current
-    if (!host) return
-
-    const light = document.documentElement.dataset.theme === 'light'
-    const term = new Terminal({
-      cols: 80,
-      rows: 24,
-      fontSize: 13,
-      fontFamily:
-        '"SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, "PingFang SC", "Microsoft YaHei Mono", monospace',
-      cursorBlink: true,
-      scrollback: 10_000,
-      theme: light
-        ? { background: '#ffffff', foreground: '#1f2328', cursor: '#1f2328' }
-        : { background: '#0f1115', foreground: '#e6e8eb', cursor: '#e6e8eb' },
-    })
-    const fit = new FitAddon()
-    term.loadAddon(fit)
-    term.open(host)
-
-    let disposed = false
-    let started = false
-    let waitingForOutput = true
-    let fallback: number | undefined
-    function reveal() {
-      if (disposed || !waitingForOutput) return
-      waitingForOutput = false
-      window.clearTimeout(fallback)
-      onPhase('running')
-    }
-
-    function finish(phase: 'exited' | 'failed') {
-      waitingForOutput = false
-      window.clearTimeout(fallback)
-      term.options.disableStdin = true
-      onPhase(phase)
-    }
-
-    // 先订阅事件再启动：首个提示符可能早于 start 的响应，快速退出也一样。
-    const unsubscribe = window.nioma.terminal.onEvent((event: TerminalEvent) => {
-      if (event.id !== id) return
-      switch (event.kind) {
-        case 'started':
-          // 首批输出解析完就显示，静默启动的 Shell 也能进入交互。
-          if (waitingForOutput) fallback = window.setTimeout(reveal, 1200)
-          break
-        case 'data':
-          // 解析完成后确认最高连续序号；ACK 依赖解析回调而不是 rAF。
-          term.write(event.data, () => {
-            window.nioma.terminal.ack({ id, seq: event.seq })
-            reveal()
-          })
-          break
-        case 'exit':
-          finish('exited')
-          onDetail(`退出码 ${event.code === null ? '未知' : event.code}`)
-          break
-        case 'error':
-          finish('failed')
-          onDetail(event.code)
-          break
-      }
-    })
-
-    const dataDisposable = term.onData((data) => {
-      reveal()
-      void window.nioma.terminal.write(id, data).catch(() => undefined)
-    })
-    const resizeDisposable = term.onResize(({ cols, rows }) => {
-      window.nioma.terminal.resize({ id, cols, rows })
-    })
-
-    const startOnce = (): void => {
-      if (disposed || started) return
-      const rect = host.getBoundingClientRect()
-      if (rect.width < 1 || rect.height < 1) return
-      try {
-        fit.fit()
-      } catch {
-        return
-      }
-      started = true
-      void window.nioma.terminal.start({ id, cols: term.cols, rows: term.rows }).catch((error: unknown) => {
-        if (disposed) return
-        finish('failed')
-        onDetail(errorText(error))
-      })
-    }
-
-    // 容器可见或尺寸变化时合并 fit；首次拿到真实尺寸后才发送 start。
-    const observer = new ResizeObserver(() => {
-      if (disposed) return
-      const rect = host.getBoundingClientRect()
-      if (rect.width < 1 || rect.height < 1) return
-      try {
-        fit.fit()
-      } catch {
-        // 忽略瞬时布局错误，下一次变化再试
-      }
-      startOnce()
-    })
-    observer.observe(host)
-    startOnce()
-
+    if (!active || !host) return
+    attachTerminal(id, host)
     return () => {
-      disposed = true
-      window.clearTimeout(fallback)
-      observer.disconnect()
-      unsubscribe()
-      dataDisposable.dispose()
-      resizeDisposable.dispose()
-      term.dispose()
+      detachTerminal(id)
     }
-    // onPhase/onDetail 由稳定的 setState 包装，仅按 id 重建实例。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id])
-
+  }, [id, active])
   return <div className="terminal-host" ref={hostRef} />
 }
 
-export interface TerminalToggle {
-  visible: boolean
-  busy: boolean
-  count: number
-  toggle: () => void
-}
-
-export function TerminalDock({ children }: {
-  children: (terminal: TerminalToggle | undefined) => React.ReactNode
-}): React.JSX.Element {
+/** 底部终端面板：标签条、搜索、双击重命名、最大化与可拖动高度。 */
+export function TerminalDock(): React.JSX.Element | null {
   const mode = useAtomValue(modeAtom)
-  const setView = useSetAtom(appViewAtom)
-  const setSection = useSetAtom(settingsSectionAtom)
   const projectId = useAtomValue(activeProjectIdAtom)
   const projects = useAtomValue(projectsAtom)
-  const [tabs, setTabs] = useState<Tab[]>([])
-  const [activeId, setActiveId] = useState<string | null>(null)
-  const [visible, setVisible] = useState(false)
-  const [preparingProject, setPreparingProject] = useState<string | null>(null)
-  const preparing = !!projectId && preparingProject === projectId
-  const expanded = visible || preparing
-  const [busy, setBusy] = useState(false)
-  const busyRef = useRef(false)
+  const meta = useAtomValue(terminalMetaAtom)
+  const tabsMap = useAtomValue(terminalTabsAtom)
+  const activeMap = useAtomValue(terminalActiveAtom)
+  const expandedMap = useAtomValue(terminalExpandedAtom)
+  const maximized = useAtomValue(terminalMaximizedAtom)
+  const storedHeight = useAtomValue(terminalHeightAtom)
+  const searchRequest = useAtomValue(terminalSearchRequestAtom)
+
+  const [profiles, setProfiles] = useState<TerminalProfilesResult | null>(null)
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [viewportHeight, setViewportHeight] = useState(() =>
+    typeof window === 'undefined' ? 800 : window.innerHeight,
+  )
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const activeSessionId = useAtomValue(activeSessionIdAtom)
+  const sessions = useAtomValue(sessionsAtom)
+  const addQuoteDraft = useSetAtom(addSessionQuoteDraftAtom)
+  // 选区变化时重绘“引用选中文本”的可用状态（xterm 的选区是命令式状态）。
+  const [, setSelectionTick] = useState(0)
 
   const project = projects.find((item) => item.id === projectId) ?? null
-  const active = tabs.find((tab) => tab.info.id === activeId) ?? null
+  const tabs = useMemo(() => projectTabs(meta, tabsMap, projectId), [meta, tabsMap, projectId])
+  const activeId = projectId ? (activeMap[projectId] ?? tabs.at(-1)?.id ?? null) : null
+  const activeMeta = activeId ? (meta[activeId] ?? null) : null
+  const expanded = projectId ? expandedMap[projectId] === true : false
+  const closingUnconfirmed = activeMeta?.state === 'closing' && activeMeta.detail?.includes('未能确认')
 
-  const updateTab = useCallback(
-    (id: string, patch: Partial<Pick<Tab, 'phase' | 'detail'>>): void => {
-      setTabs((previous) => previous.map((tab) => (tab.info.id === id ? { ...tab, ...patch } : tab)))
+  // 最大化时显式隐藏右栏原生页面视图（它永远绘制在 DOM 之上）。
+  useBlockingOverlay(expanded && maximized)
+
+  useEffect(() => {
+    if (!projectId || mode !== 'agent') return
+    void syncProjectTerminals(projectId)
+    void window.nioma.terminal
+      .profiles()
+      .then(setProfiles)
+      .catch(() => undefined)
+  }, [projectId, mode])
+
+  useEffect(() => {
+    const onResize = (): void => setViewportHeight(window.innerHeight)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  // Esc 关闭搜索并还焦到终端；搜索框自身处理 Enter / Shift+Enter。
+  useEffect(() => {
+    if (!searchOpen) return
+    const input = searchInputRef.current
+    input?.focus()
+  }, [searchOpen])
+
+  // 快捷键（Cmd+F / Ctrl+Shift+F）请求打开当前标签的搜索框。
+  useEffect(() => {
+    if (!searchRequest) return
+    if (searchRequest.id !== activeId) return
+    setSearchOpen(true)
+  }, [searchRequest, activeId])
+
+  // 订阅当前标签的选区变化，供「引用选中文本到对话」菜单项启用/禁用。
+  useEffect(() => {
+    if (!activeId) return
+    return subscribeTerminalSelection(activeId, () => setSelectionTick((tick) => tick + 1))
+  }, [activeId])
+
+  const clampHeight = useCallback(
+    (value: number): number => {
+      const max = terminalManagerHeightMax(viewportHeight)
+      return Math.min(Math.max(Math.round(value), TERMINAL_MIN_HEIGHT), max)
     },
-    [],
+    [viewportHeight],
+  )
+  const dockHeight = clampHeight(
+    Math.min(storedHeight, Math.min(TERMINAL_MAX_HEIGHT, viewportHeight - TERMINAL_RESERVED_TOP - 34)),
   )
 
-  const stripRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (visible) stripRef.current?.querySelector('.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [activeId, visible])
+  if (mode !== 'agent' || !projectId) return null
 
-  // 原型简化：切到别的项目时结束已有终端并收起，避免留下没有界面的进程。
-  useEffect(() => {
-    if (tabs.length === 0) return
-    if (tabs.every((tab) => tab.info.projectId === projectId)) return
-    const stale = tabs.filter((tab) => tab.info.projectId !== projectId).map((tab) => tab.info.id)
-    setTabs((previous) => previous.filter((tab) => tab.info.projectId === projectId))
-    setActiveId(null)
-    setVisible(false)
-    for (const id of stale) void window.nioma.terminal.close(id).catch(() => undefined)
-  }, [projectId, tabs])
+  function beginRename(tab: TerminalTabMeta): void {
+    setRenamingId(tab.id)
+    setRenameDraft(tab.name)
+  }
 
-  const enabled = mode === 'agent' && !!projectId
+  function commitRename(tabId: string): void {
+    renameTerminalTab(tabId, renameDraft)
+    setRenamingId(null)
+  }
 
-  async function openTerminal(): Promise<void> {
-    if (!projectId || busyRef.current) return
-    busyRef.current = true
-    setBusy(true)
-    try {
-      if (!warnedProjects.has(projectId)) {
-        const confirmed = await confirm({
-          title: '在项目中打开终端',
-          content: (
-            <p>
-              终端以你的系统账户运行，命令可以访问项目之外的文件和配置。初始目录：
-              {project ? `${project.name}（${project.root}）` : '项目根目录'}
-            </p>
-          ),
-          okText: '打开终端',
-        })
-        if (!confirmed) return
-        warnedProjects.add(projectId)
-      }
-
-      if (!tabs.length) setPreparingProject(projectId)
-      const profiles = await window.nioma.terminal.profiles()
-      const profileId = profiles.defaultProfileId
-      if (!profileId) {
-        notify.error({ title: '当前没有可用的 Shell' })
-        return
-      }
-      const info = await window.nioma.terminal.create({
-        requestId: crypto.randomUUID(),
-        projectId,
-        profileId,
+  /**
+   * 引用终端里选中的可见文本：先预览，再作为引用草稿加入当前项目的普通 Agent 会话。
+   * 只取用户主动选中的文本，不转录整段终端。
+   */
+  async function quoteSelection(): Promise<void> {
+    if (!activeId || !activeMeta) return
+    const raw = terminalSelectionText(activeId)
+    if (!raw.trim()) {
+      notify.info({ title: '没有选中的文本', description: '请先在终端里拖选要引用的内容' })
+      return
+    }
+    const { text, truncated } = clampSelectionQuoteText(raw)
+    const projectName = projects.find((item) => item.id === activeMeta.projectId)?.name ?? '项目'
+    const confirmed = await confirm({
+      title: '引用终端选区到对话？',
+      content: (
+        <div className="terminal-paste-preview">
+          <p>
+            目标：{projectName} / {activeMeta.name}
+            {truncated ? ' · 选区较长，只引用前 2000 字符' : ''}
+          </p>
+          <pre>{text}</pre>
+        </div>
+      ),
+      okText: '添加到引用',
+    })
+    if (!confirmed) return
+    const session = sessions.find((item) => item.id === activeSessionId) ?? null
+    if (
+      !session ||
+      session.mode !== 'agent' ||
+      session.projectId !== activeMeta.projectId ||
+      session.flow === 'analysis'
+    ) {
+      notify.warn({
+        title: '无法添加引用',
+        description: '请先切换到该项目的普通 Agent 会话（需求分析会话不支持）再引用。',
       })
-      setTabs((previous) => [...previous, { info, phase: 'starting', detail: null }])
-      setActiveId(info.id)
-      setVisible(true)
-    } catch (error) {
-      if (formatIpcError(error).includes('TERMINAL_LIMIT_REACHED:')) {
-        notify.error({
-          title: '已达到终端标签上限',
-          description: errorText(error).replace(/^已达到终端标签上限（(.*)）$/, '$1') + '。请关闭不再使用的标签，或调整上限。',
-          action: {
-            label: '调整终端上限',
-            onClick: () => { setSection('terminal'); setView('settings') },
-          },
-        })
-      } else {
-        notify.error({ title: '无法打开终端', description: errorText(error) })
-      }
-    } finally {
-      setPreparingProject(null)
-      busyRef.current = false
-      setBusy(false)
+      return
+    }
+    const result = addQuoteDraft({ text, source: 'terminal' })
+    if (result === 'added') notify.success({ title: '已加入引用草稿' })
+    else if (result === 'duplicate') notify.info({ title: '这段文本已经在引用草稿里' })
+    else if (result === 'limit') {
+      notify.warn({ title: '引用数量已达上限', description: '每轮最多引用 6 段，请先移除旧的引用' })
+    } else if (result === 'no-session') {
+      notify.warn({ title: '无法添加引用', description: '当前没有选中的会话' })
+    } else if (result === 'empty') {
+      notify.info({ title: '没有可引用的文本' })
     }
   }
 
-  async function closeTab(tab: Tab, index: number): Promise<void> {
-    if (tab.phase === 'starting' || tab.phase === 'running') {
-      const confirmed = await confirm({
-        title: `关闭终端 ${index + 1}？`,
-        content: '将结束这个终端及其中的程序。',
-        tone: 'danger',
-        okText: '结束终端',
-      })
-      if (!confirmed) return
+  function closeSearch(): void {
+    setSearchOpen(false)
+    setSearchQuery('')
+    if (activeId) {
+      clearTerminalSearch(activeId)
+      focusTerminal(activeId)
     }
-    const id = tab.info.id
-    setTabs((previous) => previous.filter((item) => item.info.id !== id))
-    // 关闭后台标签不改变选择，关闭当前标签优先选右侧邻居。
-    const neighbor = tabs[index + 1] ?? tabs[index - 1]
-    setActiveId((current) => current === id ? neighbor?.info.id ?? null : current)
-    if (!neighbor) setVisible(false)
-    await window.nioma.terminal.close(id).catch(() => undefined)
   }
 
-  function toggle() {
-    if (tabs.length === 0) void openTerminal()
-    else setVisible((open) => !open)
+  function profileItems(): Array<{
+    id: string
+    label: string
+    hint?: string
+    disabled?: boolean
+    onSelect: () => void
+  }> {
+    const list = profiles?.profiles ?? []
+    return list.map((item: TerminalProfile) => ({
+      id: item.id,
+      label: item.label,
+      ...(item.reason ? { hint: item.reason } : {}),
+      disabled: !item.available,
+      onSelect: () => {
+        void createTerminalTab(projectId!, { profileId: item.id })
+      },
+    }))
   }
 
-  // 收起只隐藏面板，保留 xterm 实例、滚动记录和正在运行的进程。
   return (
-    <>
-      {enabled && (preparing || tabs.length > 0) && (
-        <section className="terminal-dock" aria-label="项目终端" inert={!expanded}>
-          <div className="terminal-dock-bar">
-            <div className="terminal-dock-tabs" ref={stripRef}>
-              {preparing && <div className="terminal-dock-tab is-active">
-                <span className="terminal-dock-label"><TerminalIcon />终端 1</span>
-              </div>}
-              {tabs.map((tab, index) => (
-                <div key={tab.info.id} className={`terminal-dock-tab${tab.info.id === activeId ? ' is-active' : ''}`}>
-                  <Button variant="ghost" className="terminal-dock-label"
-                    aria-pressed={tab.info.id === activeId} onClick={() => setActiveId(tab.info.id)}>
-                    <TerminalIcon />
-                    终端 {index + 1}
-                    {(tab.phase === 'exited' || tab.phase === 'failed') && `（${PHASE_LABEL[tab.phase]}）`}
-                  </Button>
-                  <Tooltip label={`关闭终端 ${index + 1}`}>
-                    <Button variant="ghost" className="terminal-dock-close" disabled={busy}
-                      aria-label={`关闭终端 ${index + 1}`} onClick={() => void closeTab(tab, index)}>
-                      <CloseIcon />
-                    </Button>
-                  </Tooltip>
-                </div>
-              ))}
+    <section
+      className={`terminal-dock${expanded ? ' is-open' : ''}${maximized ? ' is-maximized' : ''}`}
+      aria-label="项目终端"
+      style={
+        expanded && !maximized
+          ? ({ height: `${dockHeight}px` } as React.CSSProperties)
+          : undefined
+      }
+    >
+      {expanded && !maximized ? (
+        <ResizeHandle
+          edge="top"
+          width={dockHeight}
+          min={TERMINAL_MIN_HEIGHT}
+          max={terminalManagerHeightMax(viewportHeight)}
+          defaultWidth={TERMINAL_DEFAULT_HEIGHT}
+          label="调整终端面板高度"
+          clamp={clampHeight}
+          onChange={(value) => setTerminalHeight(value)}
+        />
+      ) : null}
+
+      {expanded ? (
+        <>
+          {activeMeta && (activeMeta.state === 'reserved' || activeMeta.state === 'starting') ? (
+            <div className="terminal-starting" role="status">
+              <span aria-hidden="true" />
+              正在启动终端…
             </div>
-            <Tooltip label="新建终端">
-              <Button variant="ghost" className="terminal-dock-new" aria-label="新建终端"
-                disabled={busy} onClick={() => void openTerminal()}>
-                <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-                  <path d="M3.5 10h13M10 3.5v13" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
-                </svg>
+          ) : null}
+          <div className="terminal-dock-bar">
+            <div className="terminal-dock-tabs" role="tablist" aria-label="终端标签">
+              {tabs.map((tab) => {
+                const selected = tab.id === activeId
+                const badge = STATE_BADGE[tab.state]
+                if (renamingId === tab.id) {
+                  return (
+                    <div key={tab.id} className="terminal-dock-tab is-editing">
+                      <Input
+                        value={renameDraft}
+                        maxLength={TERMINAL_LIMITS.maxTitleLength}
+                        aria-label="重命名终端标签"
+                        autoFocus
+                        onChange={(value) => setRenameDraft(value)}
+                        onBlur={() => commitRename(tab.id)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault()
+                            commitRename(tab.id)
+                          } else if (event.key === 'Escape') {
+                            event.preventDefault()
+                            setRenamingId(null)
+                          }
+                        }}
+                      />
+                    </div>
+                  )
+                }
+                return (
+                  <div
+                    key={tab.id}
+                    className={`terminal-dock-tab${selected ? ' is-active' : ''}`}
+                    role="presentation"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      className="terminal-dock-tab-main"
+                      title={`${tab.name}${badge ? `（${badge}）` : ''}${tab.detail ? ` · ${tab.detail}` : ''}`}
+                      onClick={() => selectTerminalTab(projectId, tab.id)}
+                      onDoubleClick={() => beginRename(tab)}
+                    >
+                      {tab.unread ? <span className="terminal-tab-dot" aria-label="有新的输出" /> : null}
+                      <span className="terminal-dock-tab-name">{tab.name}</span>
+                      {badge ? <span className="terminal-dock-tab-state">{badge}</span> : null}
+                    </button>
+                    <button
+                      type="button"
+                      className="terminal-dock-tab-close"
+                      aria-label={`关闭 ${tab.name}`}
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        void closeTerminalTab(tab.id)
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+
+            <Tooltip label="新建终端（默认 Shell）">
+              <Button
+                variant="ghost"
+                className="terminal-dock-button"
+                aria-label="新建终端"
+                onClick={() => void createTerminalTab(projectId)}
+              >
+                ＋
               </Button>
             </Tooltip>
+            <Menu
+              label="选择 Shell 新建终端"
+              align="start"
+              triggerContent="▾"
+              triggerTitle="选择 Shell"
+              items={profileItems()}
+            />
+
             <span className="terminal-dock-spacer" />
-            {active && active.phase !== 'starting' ? (
-              <span className="terminal-dock-meta">
-                {project?.name ?? '项目'}
-                {active.info.cwdRel ? ` / ${active.info.cwdRel}` : ''}
-                {active.phase ? ` · ${PHASE_LABEL[active.phase]}` : ''}
-                {active.detail ? `（${active.detail}）` : ''}
-              </span>
-            ) : null}
-          </div>
-          {preparing && <div className="terminal-dock-body" />}
-          {tabs.map((tab) => (
-            <div
-              key={tab.info.id}
-              className="terminal-dock-body"
-              aria-busy={tab.phase === 'starting'}
-              hidden={tab.info.id !== activeId}
+
+            <Tooltip label="搜索当前终端（⌘F / Ctrl+Shift+F）">
+              <Button
+                variant="ghost"
+                className="terminal-dock-button"
+                aria-label="搜索终端"
+                aria-pressed={searchOpen}
+                disabled={!activeId}
+                onClick={() => {
+                  if (searchOpen) closeSearch()
+                  else setSearchOpen(true)
+                }}
+              >
+                搜索
+              </Button>
+            </Tooltip>
+            <Menu
+              label="终端更多操作"
+              items={[
+                {
+                  id: 'quote',
+                  label: '引用选中文本到对话',
+                  hint: '先在终端里拖选可见文本',
+                  disabled: !activeId || terminalSelectionText(activeId).length === 0,
+                  onSelect: () => void quoteSelection(),
+                },
+                {
+                  id: 'rename',
+                  label: '重命名标签',
+                  hint: '也可以双击标签',
+                  disabled: !activeMeta,
+                  onSelect: () => {
+                    if (activeMeta) beginRename(activeMeta)
+                  },
+                },
+                {
+                  id: 'clear',
+                  label: '清除滚动历史',
+                  hint: '不结束当前任务',
+                  disabled: !activeId,
+                  onSelect: () => {
+                    if (activeId) clearTerminalScrollback(activeId)
+                  },
+                },
+                {
+                  id: 'close',
+                  label: '关闭当前标签',
+                  danger: true,
+                  disabled: !activeMeta,
+                  onSelect: () => {
+                    if (activeMeta) void closeTerminalTab(activeMeta.id)
+                  },
+                },
+              ]}
+            />
+            <Tooltip label={maximized ? '还原终端面板' : '最大化终端面板'}>
+              <Button
+                variant="ghost"
+                className="terminal-dock-button"
+                aria-label={maximized ? '还原终端面板' : '最大化终端面板'}
+                onClick={() => setTerminalMaximized(!maximized)}
+              >
+                {maximized ? '还原' : '最大化'}
+              </Button>
+            </Tooltip>
+            <Button
+              variant="ghost"
+              className="terminal-dock-button"
+              aria-label="收起终端面板"
+              onClick={() => setTerminalExpanded(projectId, false)}
             >
-              <TerminalPane
-                id={tab.info.id}
-                onPhase={(phase) => updateTab(tab.info.id, { phase })}
-                onDetail={(detail) => updateTab(tab.info.id, { detail })}
+              收起
+            </Button>
+          </div>
+
+          {searchOpen ? (
+            <div className="terminal-dock-search">
+              <Input
+                ref={searchInputRef}
+                type="search"
+                value={searchQuery}
+                placeholder="在当前标签的滚动历史中搜索"
+                aria-label="搜索终端输出"
+                onChange={(value) => {
+                  setSearchQuery(value)
+                  if (!value) {
+                    if (activeId) clearTerminalSearch(activeId)
+                  } else if (activeId) {
+                    searchNext(activeId, value)
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    if (activeId && searchQuery) {
+                      if (event.shiftKey) searchPrevious(activeId, searchQuery)
+                      else searchNext(activeId, searchQuery)
+                    }
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    closeSearch()
+                  }
+                }}
               />
+              <span className="terminal-dock-search-hint">Enter 下一个 · Shift+Enter 上一个 · Esc 关闭</span>
             </div>
-          ))}
-          {(preparing || active?.phase === 'starting') && (
-            <div className="terminal-starting" role="status">
-              <TerminalIcon /> 正在启动终端<span aria-hidden="true" />
+          ) : null}
+
+          <div className="terminal-dock-cwd" title={project ? project.root : undefined}>
+            {project ? project.root : '项目'}
+            {activeMeta?.cwdRel ? `/${activeMeta.cwdRel}` : ''}
+            {activeMeta?.detail ? <span className="terminal-dock-detail"> · {activeMeta.detail}</span> : null}
+          </div>
+
+          {closingUnconfirmed && activeMeta ? (
+            <div className="terminal-dock-retry" role="alert">
+              <span>{activeMeta.detail}</span>
+              <Button
+                variant="ghost"
+                className="terminal-dock-button"
+                onClick={() => void retryCloseTerminal(activeMeta.id)}
+              >
+                重试
+              </Button>
             </div>
-          )}
-        </section>
-      )}
-      {children(enabled ? { visible: expanded, busy, count: tabs.length, toggle } : undefined)}
-    </>
+          ) : null}
+
+          <div
+            className="terminal-dock-body"
+            onContextMenu={(event) => {
+              // 右键粘贴统一走纯文本、限额与预览确认。
+              if (!activeId) return
+              event.preventDefault()
+              void pasteFromClipboard(activeId)
+            }}
+          >
+            {activeId && !activeMeta?.orphan ? (
+              <TerminalHost key={activeId} id={activeId} active={expanded} />
+            ) : activeMeta?.orphan ? (
+              <div className="terminal-dock-empty">
+                <p>
+                  这个终端没有可恢复的屏幕（页面已重载），只能结束它。
+                  {activeMeta.detail ? ` · ${activeMeta.detail}` : ''}
+                </p>
+                <Button
+                  variant="danger"
+                  className="terminal-dock-button"
+                  onClick={() => void retryCloseTerminal(activeMeta.id)}
+                >
+                  结束这个终端
+                </Button>
+              </div>
+            ) : (
+              <div className="terminal-dock-empty">
+                <p>还没有终端。点击上方 ＋ 新建，或从 Shell 下拉选择。</p>
+                {tabs.length === 0 ? (
+                  <Button variant="primary" className="terminal-dock-button" onClick={() => void createTerminalTab(projectId)}>
+                    新建终端
+                  </Button>
+                ) : null}
+              </div>
+            )}
+          </div>
+        </>
+      ) : null}
+    </section>
   )
 }

@@ -27,6 +27,9 @@ export interface AppMenuOptions extends AppMenuZoomActions {
    * 菜单加速键由系统先于网页内容分发，不摘掉的话录制时会误触发别的命令。
    */
   suspendAccelerators?: boolean
+  /** 受协调的重载（先处理终端关闭）；缺省用 Electron 默认角色。 */
+  reload?: () => void
+  forceReload?: () => void
 }
 
 /**
@@ -58,6 +61,8 @@ export function installAppMenu(options: AppMenuOptions): void {
     zoomIn: options.zoomIn,
     zoomOut: options.zoomOut,
     zoomReset: options.zoomReset,
+    ...(options.reload ? { reload: options.reload } : {}),
+    ...(options.forceReload ? { forceReload: options.forceReload } : {}),
     closeWindow: () => {
       const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
       if (win && !win.isDestroyed()) win.close()

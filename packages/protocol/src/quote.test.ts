@@ -53,6 +53,18 @@ describe('selection quotes protocol', () => {
     expect(sanitizeSelectionQuotes({ text: 'x' })).toEqual([])
   })
 
+  it('labels terminal selections as their own source', () => {
+    expect(selectionQuoteSourceLabel({ source: 'terminal' })).toBe('终端选中')
+    const sanitized = sanitizeSelectionQuotes([
+      { text: '  npm ERR! code ENOENT  ', source: 'terminal' },
+      { text: 'plain' },
+    ])
+    expect(sanitized).toEqual([
+      { text: 'npm ERR! code ENOENT', source: 'terminal' },
+      { text: 'plain' },
+    ])
+  })
+
   it('labels quote sources for both UI and prompt', () => {
     expect(selectionQuoteSourceLabel({ role: 'assistant', turnNumber: 3 })).toBe('Nioma · 第 3 轮')
     expect(selectionQuoteSourceLabel({ role: 'user', turnNumber: 1 })).toBe('你 · 第 1 轮')

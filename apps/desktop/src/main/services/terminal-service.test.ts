@@ -18,6 +18,12 @@ class FakeRuntime implements TerminalRuntime {
   requests: Array<{ method: TerminalRuntimeMethod; payload: unknown; timeoutMs?: number }> = []
   startError: Error | null = null
   requestError: Error | null = null
+  /** start() 的等待闸门：模拟握手尚未完成。 */
+  startGate: Promise<void> | null = null
+  /** 按方法覆盖响应：返回 undefined 表示走默认逻辑。 */
+  respond: Partial<
+    Record<TerminalRuntimeMethod, (payload: any) => Promise<unknown> | unknown>
+  > = {}
   private eventHandler: ((event: TerminalEvent) => void) | null = null
   private exitHandler: ((code: number) => void) | null = null
 
@@ -27,6 +33,7 @@ class FakeRuntime implements TerminalRuntime {
 
   async start(): Promise<void> {
     this.started += 1
+    if (this.startGate) await this.startGate
     if (this.startError) throw this.startError
     this.running = true
   }
@@ -42,6 +49,11 @@ class FakeRuntime implements TerminalRuntime {
     timeoutMs?: number,
   ): Promise<unknown> {
     this.requests.push({ method, payload, timeoutMs })
+    const responder = this.respond[method]
+    if (responder) {
+      const custom = await responder(payload)
+      if (custom !== undefined) return custom
+    }
     if (method === 'spawn' && this.requestError) throw this.requestError
     if (method === 'spawn') return { accepted: true, pid: 1000 }
     if (method === 'close') return { released: true }
@@ -403,9 +415,118 @@ describe('TerminalService · runtime operations', () => {
     runtime.request = async () => {
       throw new Error('close timed out')
     }
-    await expect(service.close(OWNER, info.id)).resolves.toEqual({ released: false })
+    await expect(service.close(OWNER, info.id)).resolves.toEqual({
+      released: false,
+      reason: 'TERMINAL_CLEANUP_TIMEOUT',
+    })
     expect(service.list(OWNER, 'p1')).toHaveLength(1)
+    expect(service.list(OWNER, 'p1')[0]?.reason).toBe('TERMINAL_CLEANUP_TIMEOUT')
     runtime.request = originalRequest
+  })
+})
+
+describe('TerminalService · close priority and late start (R4/R5)', () => {
+  it('cancels a start that is waiting for the host handshake (R4)', async () => {
+    const info = service.create(OWNER, { requestId: 'req-1', projectId: 'p1', profileId: 'login' })
+    let releaseHandshake!: () => void
+    runtime.startGate = new Promise<void>((resolve) => {
+      releaseHandshake = resolve
+    })
+    const startPromise = service.start(OWNER, { id: info.id, cols: 80, rows: 24 })
+    // 握手尚未完成时关闭：close 等待启动结果，但不再发送 spawn
+    const closePromise = service.close(OWNER, info.id)
+    releaseHandshake()
+    await expect(startPromise).resolves.toEqual({ accepted: false })
+    await expect(closePromise).resolves.toEqual({ released: true })
+    expect(runtime.requests.filter((request) => request.method === 'spawn')).toHaveLength(0)
+    expect(service.list(OWNER, 'p1')).toHaveLength(0)
+  })
+
+  it('waits for an in-flight spawn and compensates when the PTY was created', async () => {
+    const info = service.create(OWNER, { requestId: 'req-1', projectId: 'p1', profileId: 'login' })
+    let resolveSpawn!: (value: unknown) => void
+    runtime.respond.spawn = () =>
+      new Promise((resolve) => {
+        resolveSpawn = resolve
+      })
+    const startPromise = service.start(OWNER, { id: info.id, cols: 80, rows: 24 })
+    await vi.waitFor(() => expect(resolveSpawn).toBeTypeOf('function'))
+    const closePromise = service.close(OWNER, info.id)
+    // 关闭等待期间的迟到 started 不把状态改回 running
+    resolveSpawn({ accepted: true, pid: 42 })
+    await expect(startPromise).resolves.toEqual({ accepted: false })
+    runtime.emit({ kind: 'started', id: info.id })
+    await expect(closePromise).resolves.toEqual({ released: true })
+    expect(runtime.requests.filter((request) => request.method === 'close')).toHaveLength(1)
+    expect(service.list(OWNER, 'p1')).toHaveLength(0)
+  })
+
+  it('shares one in-flight start between concurrent requests', async () => {
+    const info = service.create(OWNER, { requestId: 'req-1', projectId: 'p1', profileId: 'login' })
+    let release!: () => void
+    runtime.respond.spawn = () =>
+      new Promise((resolve) => {
+        release = () => resolve({ accepted: true, pid: 1 })
+      })
+    const first = service.start(OWNER, { id: info.id, cols: 80, rows: 24 })
+    const second = service.start(OWNER, { id: info.id, cols: 80, rows: 24 })
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    release()
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      { accepted: true },
+      { accepted: true },
+    ])
+    expect(runtime.requests.filter((request) => request.method === 'spawn')).toHaveLength(1)
+  })
+
+  it('keeps the terminal confirmed once only and never revives a closing record', async () => {
+    const info = await spawnRunning()
+    runtime.respond.close = () => ({ released: false, reason: 'TERMINAL_CLEANUP_TIMEOUT' })
+    const first = await service.close(OWNER, info.id)
+    expect(first).toEqual({ released: false, reason: 'TERMINAL_CLEANUP_TIMEOUT' })
+    expect(service.list(OWNER, 'p1')[0]?.state).toBe('closing')
+
+    // 重复关闭共享进行中的工作，不重复请求宿主
+    const before = runtime.requests.filter((request) => request.method === 'close').length
+    const [a, b] = await Promise.all([service.close(OWNER, info.id), service.close(OWNER, info.id)])
+    expect(a).toEqual({ released: false, reason: 'TERMINAL_CLEANUP_TIMEOUT' })
+    expect(b).toEqual(a)
+    expect(runtime.requests.filter((request) => request.method === 'close').length).toBe(before + 1)
+
+    // 迟到的 started 不能把 closing 转回 running；exit 结算这次关闭
+    runtime.emit({ kind: 'started', id: info.id })
+    expect(service.list(OWNER, 'p1')[0]?.state).toBe('closing')
+    runtime.emit({ kind: 'exit', id: info.id, lastSeq: 0, code: 0 })
+    expect(service.list(OWNER, 'p1')).toHaveLength(0)
+  })
+
+  it('retries a close against a fresh host when the previous one disappeared', async () => {
+    const info = await spawnRunning()
+    runtime.running = false
+    const first = await service.close(OWNER, info.id)
+    expect(first).toEqual({ released: false, reason: 'TERMINAL_RUNTIME_EXITED' })
+    expect(service.list(OWNER, 'p1')[0]?.state).toBe('closing')
+
+    const retry = await service.close(OWNER, info.id)
+    expect(retry).toEqual({ released: true })
+    expect(runtime.started).toBeGreaterThanOrEqual(2)
+    expect(service.list(OWNER, 'p1')).toHaveLength(0)
+  })
+
+  it('freezes project scope and lists tasks needing confirmation', async () => {
+    const info = await spawnRunning()
+    service.freeze('project:p1')
+    expect(() =>
+      service.create(OWNER, { requestId: 'req-2', projectId: 'p1', profileId: 'login' }),
+    ).toThrow(/清理/)
+    const tasks = service.scopeTasks({ projectId: 'p1' })
+    expect(tasks.map((task) => task.id)).toEqual([info.id])
+    expect(service.scopeTasks({ projectId: 'p2' })).toEqual([])
+    service.unfreeze('project:p1')
+    const closed = await service.closeScope({ projectId: 'p1' })
+    expect(closed.released).toBe(1)
+    expect(closed.failed).toEqual([])
+    expect(service.list(OWNER, 'p1')).toHaveLength(0)
   })
 })
 

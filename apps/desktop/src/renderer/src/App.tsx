@@ -48,6 +48,7 @@ import { SettingsView } from './components/SettingsView'
 import { SidePanel } from './components/SidePanel'
 import { WorkspaceStatusBar } from './components/WorkspaceStatusBar'
 import { TerminalDock } from './components/TerminalDock'
+import { TerminalConfirmHost } from './components/TerminalConfirmHost'
 import { ResizeHandle } from './components/ResizeHandle'
 import { useAppCommands } from './lib/app-commands'
 import { startupUpdateTarget, useStartupUpdateCheck } from './lib/startup-update'
@@ -392,6 +393,8 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent): void {
       if (event.isComposing) return
+      // 焦点在终端输入区时 Esc 属于终端（vim、取消菜单等），不当作停止对话。
+      if ((event.target as HTMLElement | null)?.closest?.('.terminal-dock')) return
       if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && view === 'chat') {
         // No-op when idle; the runtime ignores cancel without an active run.
         void window.nioma.agent.stop().catch(() => undefined)
@@ -527,7 +530,8 @@ export function App(): React.JSX.Element {
               <SidePanel />
               <div id="git-review-host" />
             </div>}
-            <TerminalDock>{(terminal) => settingsOpen ? null : <WorkspaceStatusBar terminal={terminal} />}</TerminalDock>
+            <TerminalDock />
+            {!settingsOpen && <WorkspaceStatusBar />}
           </div>
         )}
       </main>
@@ -538,6 +542,7 @@ export function App(): React.JSX.Element {
       <MessageHost />
       <NotificationHost />
       <ConfirmHost />
+      <TerminalConfirmHost />
       <QuitExitGuard />
     </div>
   )

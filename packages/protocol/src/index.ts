@@ -53,20 +53,31 @@ export {
   parseMediaUrl,
 } from './media'
 export type { FileMedia, MediaKind, MediaReference } from './media'
-export type { GitChangeView, PreviewTabRecord, QuitMode, SelectionRestore, SidePanelTab, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds, WindowState } from './ui'
+export type { GitChangeView, PreviewTabRecord, QuitMode, SelectionRestore, SidePanelTab, TerminalPlatformKey, TerminalShellPrefs, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds, WindowState } from './ui'
+export {
+  isTerminalHeight,
+  sanitizeTerminalShellPrefs,
+  TERMINAL_DEFAULT_HEIGHT,
+  TERMINAL_MAX_HEIGHT,
+  TERMINAL_MIN_HEIGHT,
+  TERMINAL_PLATFORM_KEYS,
+  TERMINAL_RESERVED_TOP,
+} from './ui'
 export {
   DEFAULT_SHORTCUTS,
   findShortcutConflict,
   formatAccelerator,
   isShortcutId,
   normalizeAccelerator,
+  pasteNeedsConfirmation,
   resolveShortcuts,
   sanitizeShortcuts,
   SHORTCUTS,
   SHORTCUT_IDS,
   shortcutIdsOfScope,
+  terminalShortcutAction,
 } from './shortcuts'
-export type { ShortcutDefinition, ShortcutId, ShortcutScope } from './shortcuts'
+export type { ShortcutDefinition, ShortcutId, ShortcutScope, TerminalKeyLike, TerminalShortcutAction } from './shortcuts'
 export { CLIPBOARD_IPC } from './clipboard'
 export type { ClipboardIpcChannel } from './clipboard'
 export {
@@ -559,7 +570,13 @@ export {
 export type {
   ProfileId,
   TerminalAckInput,
+  TerminalCloseReason,
   TerminalCloseResult,
+  TerminalConfirmOperation,
+  TerminalConfirmReply,
+  TerminalConfirmRequest,
+  TerminalConfirmScope,
+  TerminalCoordinatorResult,
   TerminalCreate,
   TerminalEvent,
   TerminalInfo,
@@ -567,6 +584,7 @@ export type {
   TerminalIpcChannel,
   TerminalProfile,
   TerminalProfilesResult,
+  TerminalRemoveProjectResult,
   TerminalResizeInput,
   TerminalRuntimeEventMessage,
   TerminalRuntimeMessage,

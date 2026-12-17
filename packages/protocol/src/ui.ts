@@ -1,5 +1,6 @@
 import type { TerminalTabLimits } from './terminal'
 import type { SessionMode } from './project'
+import { isProfileId, type ProfileId } from './terminal'
 
 /** Theme preference: fixed dark/light or follow the OS appearance. */
 export type ThemeMode = 'dark' | 'light' | 'system'
@@ -112,6 +113,10 @@ export interface UiPrefs {
    * 最早的条目（近似“最近读过的会话留下”）。
    */
   scrollPositions?: Record<string, number>
+  /** 底部终端面板高度（px）；缺省按 TERMINAL_DEFAULT_HEIGHT。 */
+  terminalHeight?: number
+  /** 按平台区分的默认 Shell 偏好；缺省按平台自动探测。 */
+  terminalShell?: TerminalShellPrefs
 }
 
 /** 局部更新：只带需要改的字段，其余保持存储里的值。 */
@@ -136,6 +141,9 @@ export interface UiPrefsPatch {
   previewTabs?: PreviewTabRecord[] | null
   /** `null` 表示清掉所有会话的阅读位置。 */
   scrollPositions?: Record<string, number> | null
+  terminalHeight?: number
+  /** `null` 表示清掉全部平台的默认 Shell 偏好。 */
+  terminalShell?: TerminalShellPrefs | null
 }
 
 /** Resolved payload for the synchronous pre-paint bootstrap in preload. */
@@ -169,6 +177,9 @@ export interface UiBootstrap {
   previewTabs?: PreviewTabRecord[]
   /** 各会话的阅读位置，直接带下去避免挂载后异步读一次。 */
   scrollPositions?: Record<string, number>
+  /** 底部终端面板高度与按平台的默认 Shell。 */
+  terminalHeight?: number
+  terminalShell?: TerminalShellPrefs
 }
 
 /**
@@ -211,6 +222,41 @@ export function isLayoutWidth(value: unknown): value is number {
     value >= MIN_LAYOUT_WIDTH &&
     value <= MAX_LAYOUT_WIDTH
   )
+}
+
+/* --- 内置终端偏好 ------------------------------------------------------ */
+
+/** 按平台区分的默认 Shell（键与 NodeJS.Platform 对齐，只留支持的三个）。 */
+export type TerminalPlatformKey = 'darwin' | 'win32' | 'linux'
+
+export type TerminalShellPrefs = Partial<Record<TerminalPlatformKey, ProfileId>>
+
+export const TERMINAL_PLATFORM_KEYS: readonly TerminalPlatformKey[] = ['darwin', 'win32', 'linux']
+
+/** 底部终端面板高度：默认 260，最小 150；上方至少保留约 260 CSS px 由渲染层夹取。 */
+export const TERMINAL_DEFAULT_HEIGHT = 260
+export const TERMINAL_MIN_HEIGHT = 150
+export const TERMINAL_MAX_HEIGHT = 900
+/** 面板展开时上方工作区至少保留的高度（CSS px）。 */
+export const TERMINAL_RESERVED_TOP = 260
+
+export function isTerminalHeight(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= TERMINAL_MIN_HEIGHT &&
+    value <= TERMINAL_MAX_HEIGHT
+  )
+}
+
+export function sanitizeTerminalShellPrefs(value: unknown): TerminalShellPrefs {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  const prefs: TerminalShellPrefs = {}
+  for (const key of TERMINAL_PLATFORM_KEYS) {
+    const entry = (value as Record<string, unknown>)[key]
+    if (isProfileId(entry)) prefs[key] = entry
+  }
+  return prefs
 }
 
 /**

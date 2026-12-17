@@ -9,6 +9,7 @@ import {
   isScrollTop,
   isSelectionRestore,
   isSidePanelTab,
+  isTerminalHeight,
   isTerminalTabLimits,
   isThemeMode,
   isUiScale,
@@ -21,6 +22,7 @@ import {
   sanitizePreviewTabs,
   sanitizeScrollPositions,
   sanitizeShortcuts,
+  sanitizeTerminalShellPrefs,
   type UiPrefs,
   type UiPrefsPatch,
 } from '@nioma/protocol'
@@ -92,6 +94,9 @@ export class UiPrefsStore {
       if (previewTabs.length > 0) prefs.previewTabs = previewTabs
       const scrollPositions = sanitizeScrollPositions(stored.scrollPositions)
       if (Object.keys(scrollPositions).length > 0) prefs.scrollPositions = scrollPositions
+      if (isTerminalHeight(stored.terminalHeight)) prefs.terminalHeight = stored.terminalHeight
+      const terminalShell = sanitizeTerminalShellPrefs(stored.terminalShell)
+      if (Object.keys(terminalShell).length > 0) prefs.terminalShell = terminalShell
       return prefs
     } catch {
       return { ...DEFAULT_PREFS }
@@ -190,6 +195,18 @@ export class UiPrefsStore {
         const positions = sanitizeScrollPositions(patch.scrollPositions)
         if (Object.keys(positions).length > 0) next.scrollPositions = positions
         else delete next.scrollPositions
+      }
+    }
+    if (patch.terminalHeight !== undefined) {
+      if (!isTerminalHeight(patch.terminalHeight)) throw new Error('无效的终端面板高度')
+      next.terminalHeight = patch.terminalHeight
+    }
+    if (patch.terminalShell !== undefined) {
+      if (patch.terminalShell === null) delete next.terminalShell
+      else {
+        const shell = sanitizeTerminalShellPrefs(patch.terminalShell)
+        if (Object.keys(shell).length > 0) next.terminalShell = shell
+        else delete next.terminalShell
       }
     }
 

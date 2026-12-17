@@ -28,6 +28,26 @@ export interface TurnOutcome {
 export interface HarnessOptions {
   /** 临时目录前缀，便于在 /tmp 里辨认来源。 */
   prefix: string
+  /**
+   * 不读取真实渠道凭据：使用占位渠道跳过首次引导，不发任何模型请求。
+   * 终端、Git 等不涉及模型链路的脚本用这个模式。
+   */
+  noCredentials?: boolean
+  /** 额外临时项目（多项目场景，例如终端跨项目保留）。 */
+  extraProjects?: Array<{
+    id: string
+    name: string
+    files?: Record<string, string>
+    dirs?: string[]
+  }>
+  /** 指定安装版可执行文件；缺省用开发构建 out/main/index.js。 */
+  exe?: string
+  /** 启动后等待的就绪条件；缺省等待对话页出现。 */
+  ready?: { text?: string; selector?: string }
+  /** 写入 ui.json 的初始界面偏好（theme / selection 等）。 */
+  uiPrefs?: Record<string, unknown>
+  /** 主项目 id；缺省为 `<prefix>-project`。 */
+  projectId?: string
   /** 项目根下要预置的文件：相对路径 → 内容。 */
   projectFiles?: Record<string, string>
   /** 需要预建的空目录（相对项目根）。 */
@@ -45,7 +65,10 @@ export interface HarnessOptions {
 
 export interface Harness {
   home: string
+  /** 主项目根目录。 */
   project: string
+  /** 所有项目（含额外项目）：id → 根目录。 */
+  projects: Record<string, string>
   env: Record<string, string>
   launch(): Promise<{ app: ElectronApplication; page: Page }>
   cleanup(): void
@@ -62,16 +85,35 @@ function credentialsHome(): string {
 
 /** 准备隔离环境：凭据复制、项目与会话预置、技能启用。 */
 export function prepareHarness(options: HarnessOptions): Harness {
-  const source = credentialsHome()
   const home = mkdtempSync(join(tmpdir(), `nioma-${options.prefix}-home-`))
   const projectParent = options.projectInRepo ? join(options.repoRoot ?? resolve('.'), 'apps', 'desktop') : tmpdir()
   if (options.projectInRepo) mkdirSync(projectParent, { recursive: true })
   const project = mkdtempSync(join(projectParent, `.${options.prefix}-project-`))
 
-  for (const file of ['channels.json', 'secrets.json', 'master.key']) {
-    const from = join(source, file)
-    if (!existsSync(from)) throw new Error(`缺少 ${from}，请先在应用里保存渠道与 Key`)
-    copyFileSync(from, join(home, file))
+  if (options.noCredentials) {
+    // 无凭据模式在读取真实渠道配置前分支：占位渠道只为跳过首次引导。
+    const now = Date.now()
+    writeFileSync(
+      join(home, 'channels.json'),
+      JSON.stringify([
+        {
+          id: `${options.prefix}-placeholder-channel`,
+          provider: 'openai',
+          label: '占位渠道',
+          baseUrl: 'https://example.invalid/v1',
+          models: ['placeholder-model'],
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]),
+    )
+  } else {
+    const source = credentialsHome()
+    for (const file of ['channels.json', 'secrets.json', 'master.key']) {
+      const from = join(source, file)
+      if (!existsSync(from)) throw new Error(`缺少 ${from}，请先在应用里保存渠道与 Key`)
+      copyFileSync(from, join(home, file))
+    }
   }
 
   for (const dir of options.projectDirs ?? []) {
@@ -82,6 +124,38 @@ export function prepareHarness(options: HarnessOptions): Harness {
     mkdirSync(dirname(target), { recursive: true })
     writeFileSync(target, content)
   }
+
+  const projectId = options.projectId ?? `${options.prefix}-project`
+  const projects: Record<string, string> = { [projectId]: project }
+  const projectEntries = [
+    {
+      id: projectId,
+      name: `${options.prefix} 项目`,
+      root: project,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+  ]
+  for (const extra of options.extraProjects ?? []) {
+    const root = mkdtempSync(join(tmpdir(), `nioma-${options.prefix}-${extra.id}-`))
+    for (const dir of extra.dirs ?? []) mkdirSync(join(root, dir), { recursive: true })
+    for (const [relative, content] of Object.entries(extra.files ?? {})) {
+      const target = join(root, relative)
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, content)
+    }
+    projects[extra.id] = root
+    projectEntries.push({
+      id: extra.id,
+      name: extra.name,
+      root,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    })
+  }
+  const extraRoots = Object.entries(projects)
+    .filter(([id]) => id !== projectId)
+    .map(([, root]) => root)
 
   if (options.enabledSkills && options.enabledSkills.length > 0) {
     writeFileSync(
@@ -98,12 +172,12 @@ export function prepareHarness(options: HarnessOptions): Harness {
     )
   }
 
-  const projectId = `${options.prefix}-project`
+  const now = Date.now()
   writeFileSync(
     join(home, 'projects.json'),
     JSON.stringify({
       version: 1,
-      projects: [{ id: projectId, name: `${options.prefix} 项目`, root: project, createdAt: Date.now(), updatedAt: Date.now() }],
+      projects: projectEntries,
       sessions: [
         {
           id: 'default',
@@ -113,10 +187,18 @@ export function prepareHarness(options: HarnessOptions): Harness {
           channelId: '',
           modelId: '',
           status: 'idle',
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
+          createdAt: now,
+          updatedAt: now,
         },
       ],
+    }),
+  )
+  writeFileSync(
+    join(home, 'ui.json'),
+    JSON.stringify({
+      theme: 'dark',
+      selection: { mode: 'agent', projectId, sessionId: 'default' },
+      ...(options.uiPrefs ?? {}),
     }),
   )
 
@@ -127,21 +209,30 @@ export function prepareHarness(options: HarnessOptions): Harness {
   env.NIOMA_HOME = home
   // 启动自动查新发现新版会把界面带到「设置 → 关于」，脚本都从对话页出发，这里关掉。
   env.NIOMA_DISABLE_UPDATE_CHECK = '1'
+  delete env.ELECTRON_RENDERER_URL
 
   return {
     home,
     project,
+    projects,
     env,
     async launch() {
-      const app = await electron.launch({ args: [resolve('apps/desktop/out/main/index.js')], env })
+      const app = options.exe
+        ? await electron.launch({ executablePath: options.exe, env })
+        : await electron.launch({ args: [resolve('apps/desktop/out/main/index.js')], env })
       const page = await app.firstWindow()
       await page.waitForLoadState('domcontentloaded')
-      await page.getByText('文件与命令工具已启用').waitFor({ timeout: 30_000 })
+      if (options.ready?.selector) {
+        await page.locator(options.ready.selector).first().waitFor({ timeout: 30_000 })
+      } else {
+        await page.getByText(options.ready?.text ?? '文件与命令工具已启用').waitFor({ timeout: 30_000 })
+      }
       return { app, page }
     },
     cleanup() {
       rmSync(home, { recursive: true, force: true })
       rmSync(project, { recursive: true, force: true })
+      for (const root of extraRoots) rmSync(root, { recursive: true, force: true })
     },
   }
 }

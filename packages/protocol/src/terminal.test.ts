@@ -21,7 +21,7 @@ describe('terminal protocol', () => {
     const values = Object.values(TERMINAL_IPC)
     expect(new Set(values).size).toBe(values.length)
     expect(TERMINAL_IPC.EVENT).toBe('terminal:event')
-    expect(TERMINAL_RUNTIME_PROTOCOL_VERSION).toBe(1)
+    expect(TERMINAL_RUNTIME_PROTOCOL_VERSION).toBe(2)
   })
 
   it('recognises profile ids and rejects unknown ones', () => {

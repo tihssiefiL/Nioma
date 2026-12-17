@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Button, Cascader, Checkbox, CheckboxGroup, Drawer, Input, KeyValueList, Menu, Modal, Popover, RadioGroup, Select, ShortcutInput, SortableList, StringList, Switch, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
 import type { CascaderOption, TreeNode } from '../ui'
+import { ResizeHandle } from './ResizeHandle'
 
 const FRUITS = [
   { value: 'apple', label: '苹果' },
@@ -126,6 +127,14 @@ export function UiKitPreview(): React.JSX.Element {
           <Button variant="ghost">幽灵按钮</Button>
           <Button disabled>禁用</Button>
         </div>
+      </section>
+
+      <section className="ui-kit-section">
+        <h2>分隔条（ResizeHandle）</h2>
+        <p className="ui-kit-note">
+          左右与上方分隔条共用实现：方向键步进、Home/End 到边界、双击复位，ARIA 标注当前值与上下限。
+        </p>
+        <ResizeHandleDemo />
       </section>
 
       <section className="ui-kit-section">
@@ -691,6 +700,44 @@ function TooltipDetailSample(): React.JSX.Element {
             <span className="tooltip-detail-note">只写进了说明文档，文件本身没有落盘</span>
           </div>
         </div>
+      </div>
+    </div>
+  )
+}
+
+
+function ResizeHandleDemo(): React.JSX.Element {
+  const [width, setWidth] = useState(280)
+  const [height, setHeight] = useState(180)
+  const clampWidth = (value: number): number => Math.min(Math.max(value, 180), 420)
+  const clampHeight = (value: number): number => Math.min(Math.max(value, 120), 320)
+  return (
+    <div className="ui-kit-row">
+      <div className="ui-kit-resize-demo ui-kit-resize-vertical" style={{ width: `${clampWidth(width)}px` }}>
+        <ResizeHandle
+          edge="right"
+          width={clampWidth(width)}
+          min={180}
+          max={420}
+          defaultWidth={280}
+          label="调整示例宽度"
+          clamp={clampWidth}
+          onChange={setWidth}
+        />
+        <span>宽度 {Math.round(clampWidth(width))}px</span>
+      </div>
+      <div className="ui-kit-resize-demo ui-kit-resize-horizontal" style={{ height: `${clampHeight(height)}px` }}>
+        <ResizeHandle
+          edge="top"
+          width={clampHeight(height)}
+          min={120}
+          max={320}
+          defaultWidth={180}
+          label="调整示例高度"
+          clamp={clampHeight}
+          onChange={setHeight}
+        />
+        <span>高度 {Math.round(clampHeight(height))}px</span>
       </div>
     </div>
   )
