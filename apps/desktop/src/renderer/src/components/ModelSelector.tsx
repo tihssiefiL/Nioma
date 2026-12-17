@@ -189,7 +189,7 @@ export function ModelSelector({
               ? '先在「设置 → 模型渠道」添加渠道与模型'
               : '当前状态下不可切换模型'
             : selected
-              ? `渠道：${selected.channel.label} · 切换后从下一轮生效`
+              ? `${selected.modelId} · ${selected.channel.label} · 切换后从下一轮生效`
               : '选择模型'
         }
       >

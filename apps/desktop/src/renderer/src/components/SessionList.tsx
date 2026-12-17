@@ -496,37 +496,39 @@ export function SessionList(): React.JSX.Element {
             )}
           </span>
         </button>
-        <Tooltip label={isStarred ? '取消星标 · 只是标记，不影响顺序' : '星标 · 只是标记，不影响顺序'}>
-          <button
-            type="button"
-            className={`row-action session-star${isStarred ? ' is-starred' : ''}`}
-            aria-label={isStarred ? `取消星标：${session.title}` : `星标会话：${session.title}`}
-            aria-pressed={isStarred}
-            onClick={() => void toggleStar(session)}
-          >
-            <StarIcon filled={isStarred} />
-          </button>
-        </Tooltip>
-        <Tooltip label={archived ? '取消归档 · 放回最近列表' : '归档 · 收进下方归档组'}>
-          <button
-            type="button"
-            className="row-action session-archive"
-            aria-label={archived ? `取消归档：${session.title}` : `归档会话：${session.title}`}
-            onClick={() => void toggleArchive(session, !archived)}
-          >
-            {archived ? <UnarchiveIcon /> : <ArchiveIcon />}
-          </button>
-        </Tooltip>
-        <Tooltip label="移除 · 记录仍留在磁盘">
-          <button
-            type="button"
-            className="row-action project-remove"
-            aria-label={`移除会话：${session.title}`}
-            onClick={() => void remove(session.id)}
-          >
-            <TrashIcon />
-          </button>
-        </Tooltip>
+        <div className="row-actions">
+          <Tooltip label={isStarred ? '取消星标 · 只是标记，不影响顺序' : '星标 · 只是标记，不影响顺序'}>
+            <button
+              type="button"
+              className={`row-action session-star${isStarred ? ' is-starred' : ''}`}
+              aria-label={isStarred ? `取消星标：${session.title}` : `星标会话：${session.title}`}
+              aria-pressed={isStarred}
+              onClick={() => void toggleStar(session)}
+            >
+              <StarIcon filled={isStarred} />
+            </button>
+          </Tooltip>
+          <Tooltip label={archived ? '取消归档 · 放回最近列表' : '归档 · 收进下方归档组'}>
+            <button
+              type="button"
+              className="row-action session-archive"
+              aria-label={archived ? `取消归档：${session.title}` : `归档会话：${session.title}`}
+              onClick={() => void toggleArchive(session, !archived)}
+            >
+              {archived ? <UnarchiveIcon /> : <ArchiveIcon />}
+            </button>
+          </Tooltip>
+          <Tooltip label="移除 · 记录仍留在磁盘">
+            <button
+              type="button"
+              className="row-action project-remove"
+              aria-label={`移除会话：${session.title}`}
+              onClick={() => void remove(session.id)}
+            >
+              <TrashIcon />
+            </button>
+          </Tooltip>
+        </div>
       </>
     )
   }

@@ -44,10 +44,13 @@ import {
   composerReferenceAtom,
   fileRevealAtom,
   sidePanelCollapsedAtom,
+  savedSidePanelCollapsedAtom,
+  compactPanelAtom,
   sidePanelTabAtom,
   pageViewStateAtom,
   setPageViewStateAtom,
   sidePanelWidthAtom,
+  sidebarWidthAtom,
   type SidePanelTab,
 } from '../atoms/ui-atoms'
 import { PreviewPane, PreviewTabStrip, useRevalidatePreviews } from './PreviewTabs'
@@ -111,19 +114,22 @@ const AGENT_TABS: Array<{ id: SidePanelTab; label: string }> = [
 
 export function SidePanel(): React.JSX.Element | null {
   const mode = useAtomValue(modeAtom)
+  const compact = useAtomValue(compactPanelAtom)
+  const savedCollapsed = useAtomValue(savedSidePanelCollapsedAtom)
   const [collapsed, setCollapsed] = useAtom(sidePanelCollapsedAtom)
   const [tab, setTab] = useAtom(sidePanelTabAtom)
   // 标签 / 折叠 / 打开的预览标签都写回 ui.json；首帧跳过（值刚读回来）。
   usePrefsSync(tab, (value) => {
     void window.nioma.ui.set({ sidePanelTab: value }).catch(() => undefined)
   })
-  usePrefsSync(collapsed, (value) => {
+  usePrefsSync(savedCollapsed, (value) => {
     void window.nioma.ui.set({ sidePanelCollapsed: value }).catch(() => undefined)
   })
   // Chat 会话没有 shell 与技能 Tab；切回 Chat 时不要停在空 Tab 上。
   const activeTab: SidePanelTab =
     mode === 'chat' && (tab === 'shell' || tab === 'skills' || tab === 'page') ? 'files' : tab
   const tabs = mode === 'agent' ? [...TABS, ...AGENT_TABS] : TABS
+  const sidebarWidth = useAtomValue(sidebarWidthAtom)
   const [width, setWidth] = useAtom(sidePanelWidthAtom)
   const reveal = useAtomValue(fileRevealAtom)
 
@@ -231,8 +237,7 @@ export function SidePanel(): React.JSX.Element | null {
     }
     strip.addEventListener('wheel', onWheel, { passive: false })
     return () => strip.removeEventListener('wheel', onWheel)
-    // 顶栏常驻渲染，内容增删不改变监听目标，挂一次就够。
-  }, [])
+  }, [collapsed])
 
   // 项目或会话被删除后，它那些标签不会再有作用域显示出来，随列表清理掉。
   const projects = useAtomValue(projectsAtom)
@@ -288,16 +293,16 @@ export function SidePanel(): React.JSX.Element | null {
 
   return (
     <aside className="file-panel side-panel">
-      <ResizeHandle
+      {!compact && <ResizeHandle
         edge="left"
         width={width}
         min={MIN_SIDE_PANEL_WIDTH}
         max={MAX_SIDE_PANEL_WIDTH}
         defaultWidth={DEFAULT_SIDE_PANEL_WIDTH}
         label="调整侧栏宽度"
-        clamp={(next) => clampSidePanelWidth(next, window.innerWidth)}
+        clamp={(next) => clampSidePanelWidth(next, window.innerWidth - sidebarWidth)}
         onChange={setWidth}
-      />
+      />}
       <header className="side-panel-header">
         {/* 整行一起横向滚：固定 Tab 与预览标签共用同一个滚动容器，
             窄宽度或标签多时整行可以滚过去，而不是只剩一小条能滚。 */}

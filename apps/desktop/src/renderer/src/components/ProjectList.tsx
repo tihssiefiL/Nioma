@@ -203,7 +203,7 @@ export function ProjectList(): React.JSX.Element {
           type="button"
           className="project-name"
           onClick={() => setActiveId(project.id)}
-          title={status && statusText ? `${project.name} · ${statusText} · ${SESSION_STATUS_HINTS[status]}` : undefined}
+          title={status && statusText ? `${project.name} · ${statusText} · ${SESSION_STATUS_HINTS[status]}` : project.name}
         >
           {status && statusStyle === 'tag' ? (
             <span className="session-head">
@@ -214,46 +214,48 @@ export function ProjectList(): React.JSX.Element {
             project.name
           )}
         </button>
-        <Tooltip label="在此打开终端">
-          <button
-            type="button"
-            className="row-action project-terminal"
-            aria-label={`在项目根目录打开终端：${project.name}`}
-            onClick={() => void createTerminalTab(project.id)}
-          >
-            <TerminalIcon />
-          </button>
-        </Tooltip>
-        <Tooltip label={fileManagerLabel('dir')}>
-          <button
-            type="button"
-            className="row-action project-reveal"
-            aria-label={`${fileManagerLabel('dir')}项目文件夹：${project.name}`}
-            onClick={() => void revealInFileManager(project)}
-          >
-            <FolderIcon />
-          </button>
-        </Tooltip>
-        <Tooltip label={archived ? '取消归档 · 放回最近列表' : '归档 · 收进下方归档组'}>
-          <button
-            type="button"
-            className="row-action project-archive"
-            aria-label={archived ? `取消归档项目：${project.name}` : `归档项目：${project.name}`}
-            onClick={() => void toggleArchive(project, !archived)}
-          >
-            {archived ? <UnarchiveIcon /> : <ArchiveIcon />}
-          </button>
-        </Tooltip>
-        <Tooltip label="移除 · 不删除磁盘目录">
-          <button
-            type="button"
-            className="row-action project-remove"
-            aria-label={`移除项目：${project.name}`}
-            onClick={() => void remove(project)}
-          >
-            <TrashIcon />
-          </button>
-        </Tooltip>
+        <div className="row-actions">
+          <Tooltip label="在此打开终端">
+            <button
+              type="button"
+              className="row-action project-terminal"
+              aria-label={`在项目根目录打开终端：${project.name}`}
+              onClick={() => void createTerminalTab(project.id)}
+            >
+              <TerminalIcon />
+            </button>
+          </Tooltip>
+          <Tooltip label={fileManagerLabel('dir')}>
+            <button
+              type="button"
+              className="row-action project-reveal"
+              aria-label={`${fileManagerLabel('dir')}项目文件夹：${project.name}`}
+              onClick={() => void revealInFileManager(project)}
+            >
+              <FolderIcon />
+            </button>
+          </Tooltip>
+          <Tooltip label={archived ? '取消归档 · 放回最近列表' : '归档 · 收进下方归档组'}>
+            <button
+              type="button"
+              className="row-action project-archive"
+              aria-label={archived ? `取消归档项目：${project.name}` : `归档项目：${project.name}`}
+              onClick={() => void toggleArchive(project, !archived)}
+            >
+              {archived ? <UnarchiveIcon /> : <ArchiveIcon />}
+            </button>
+          </Tooltip>
+          <Tooltip label="移除 · 不删除磁盘目录">
+            <button
+              type="button"
+              className="row-action project-remove"
+              aria-label={`移除项目：${project.name}`}
+              onClick={() => void remove(project)}
+            >
+              <TrashIcon />
+            </button>
+          </Tooltip>
+        </div>
       </li>
     )
   }

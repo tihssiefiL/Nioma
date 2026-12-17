@@ -8,7 +8,7 @@ import { getGreeting, pickTip, type WelcomeMode } from '../lib/welcome'
  */
 
 /** 空状态引导：时段问候 + 随机小贴士 + 模式说明。 */
-export function ChatWelcome({ mode }: { mode: WelcomeMode }): React.JSX.Element {
+export function ChatWelcome({ mode, hasProject }: { mode: WelcomeMode; hasProject: boolean }): React.JSX.Element {
   const [tip] = useState(() => pickTip(mode))
   const greeting = getGreeting(new Date().getHours())
   return (
@@ -20,7 +20,7 @@ export function ChatWelcome({ mode }: { mode: WelcomeMode }): React.JSX.Element 
       </p>
       <p className="muted">
         {mode === 'agent'
-          ? '先在左侧导入项目目录，Agent 就能读写文件、执行命令。'
+          ? hasProject ? '描述你想在当前项目中完成的任务。' : '先在左侧导入项目目录，Agent 就能读写文件、执行命令。'
           : 'Chat 模式不读写文件，适合问答与讨论。'}
       </p>
     </div>

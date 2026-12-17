@@ -52,7 +52,23 @@ function initialSidePanelTab(): SidePanelTab {
  * 同样走 ui.json：收起状态直接影响首帧布局，localStorage 晚一帧会把对话区
  * 先铺满再缩回去。旧版本存在 `nioma.sidePanelCollapsed` 的值作为一次性迁移。
  */
-export const sidePanelCollapsedAtom = atom<boolean>(initialSidePanelCollapsed())
+export const savedSidePanelCollapsedAtom = atom(initialSidePanelCollapsed())
+
+// 窗口放大界面后可能连三栏的最小宽度都放不下。窄屏的开合独立于桌面偏好。
+const compactPanelQuery = typeof window === 'undefined' ? undefined : window.matchMedia?.('(width < 816px)')
+export const compactPanelAtom = atom(compactPanelQuery?.matches ?? false)
+compactPanelAtom.onMount = (set) => {
+  if (!compactPanelQuery) return
+  const update = () => set(compactPanelQuery.matches)
+  update()
+  compactPanelQuery.addEventListener('change', update)
+  return () => compactPanelQuery.removeEventListener('change', update)
+}
+const compactCollapsedAtom = atom(true)
+export const sidePanelCollapsedAtom = atom(
+  (get) => get(get(compactPanelAtom) ? compactCollapsedAtom : savedSidePanelCollapsedAtom),
+  (get, set, collapsed: boolean) => set(get(compactPanelAtom) ? compactCollapsedAtom : savedSidePanelCollapsedAtom, collapsed),
+)
 
 function initialSidePanelCollapsed(): boolean {
   const restored = preloadedPrefs()?.sidePanelCollapsed

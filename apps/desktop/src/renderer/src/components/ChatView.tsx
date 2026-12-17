@@ -1899,7 +1899,7 @@ export function ChatView(): React.JSX.Element {
               <p>正在加载会话…</p>
             </div>
           ) : (
-            <ChatWelcome key={mode} mode={mode} />
+            <ChatWelcome key={mode} mode={mode} hasProject={!!activeProject} />
           )
         ) : (
           messages.map((message) => (
