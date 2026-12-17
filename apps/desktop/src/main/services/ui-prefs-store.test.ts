@@ -421,3 +421,16 @@ describe('UiPrefsStore', () => {
     ).toThrow('无效的窗口尺寸')
   })
 })
+
+it('restores file identities with the draft and removes obsolete bindings', () => {
+  const path = storePath()
+  const store = new UiPrefsStore(path)
+  const image = { token: '@「title.png」', attachmentId: 'a1' }
+  const folder = { token: '@「src」', path: '/project/src', dir: true }
+  store.setComposerDraft('s1', image.token + folder.token, [image, folder])
+  expect(new UiPrefsStore(path).get().composerDraftFiles).toEqual({ s1: [image, folder] })
+  store.setComposerDraft('s1', image.token)
+  expect(store.get().composerDraftFiles).toEqual({ s1: [image] })
+  store.setComposerDraft('s1', '')
+  expect(store.get().composerDraftFiles).toBeUndefined()
+})

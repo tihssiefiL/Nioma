@@ -1631,14 +1631,14 @@ try {
     Object.defineProperty(event, 'clipboardData', { value: transfer })
     element.dispatchEvent(event)
   }, largePaste)
-  await page.locator('.attachment-chip', { hasText: 'pasted-text.txt' }).waitFor({ timeout: 10_000 })
-  assert((await page.locator('.composer textarea').inputValue()) === '', '大段粘贴不应塞回输入框')
+  await page.locator('.composer-mirror .mention-pill', { hasText: 'pasted-text.txt' }).waitFor({ timeout: 10_000 })
+  assert((await page.locator('.composer textarea').inputValue()).trim() === '@「pasted-text.txt」', '大段粘贴应只插入引用')
   await page
     .locator('.conversation-files')
     .getByText('pasted-text.txt', { exact: false })
     .first()
     .waitFor({ timeout: 10_000 })
-  const attachmentQuestion = '只根据本轮附件回答：原样给出附件里的 NIOMA 标记，不要调用任何工具。'
+  const attachmentQuestion = '@「pasted-text.txt」 只根据本轮附件回答：原样给出附件里的 NIOMA 标记，不要调用任何工具。'
   const attachmentAnswer = await sendAndWait('turn12a_chat_text_attachment', attachmentQuestion)
   assert(
     attachmentAnswer.includes(attachmentMarker),
@@ -1674,11 +1674,11 @@ try {
     Object.defineProperty(event, 'clipboardData', { value: transfer })
     element.dispatchEvent(event)
   }, onePixelPng)
-  await page.locator('.attachment-thumb[title*="clipboard.png"]').waitFor({ timeout: 10_000 })
-  await page.getByRole('button', { name: '从本轮移除附件：clipboard.png', exact: true }).click()
+  await page.locator('.composer-mirror .mention-pill', { hasText: 'clipboard.png' }).waitFor({ timeout: 10_000 })
+  await page.fill('.composer textarea', '')
   assert(
-    (await page.locator('.attachment-chip, .attachment-thumb').count()) === 0,
-    '移除后本轮附件 chips 应为空',
+    (await page.locator('.composer-mirror .mention-pill').count()) === 0,
+    '移除后本轮附件引用应为空',
   )
   // 对话文件行是 div.tree-row.file + 内层 button.tree-row-hit（项目树才是
   // button.tree-row.file），点名字命中区才会打开预览。
@@ -1716,7 +1716,7 @@ try {
     .locator('.conversation-files .conversation-file-list .tree-row.file')
     .filter({ hasText: 'direct-chat.txt' })
   await directAttachmentRow.waitFor({ timeout: 10_000 })
-  await page.locator('.attachment-chip', { hasText: 'direct-chat.txt' }).waitFor({ timeout: 10_000 })
+  await page.locator('.composer-mirror .mention-pill', { hasText: 'direct-chat.txt' }).waitFor({ timeout: 10_000 })
   await restoreOpenDialog()
   const directAttachments = (await page.evaluate(
     `window.nioma.attachments.list(${JSON.stringify(chatSession.id)})`,
@@ -1725,8 +1725,8 @@ try {
     directAttachments.some((item) => item.name === 'direct-chat.txt' && item.source === 'upload'),
     `侧栏添加的文件未持久化为上传附件: ${JSON.stringify(directAttachments)}`,
   )
-  await page.getByRole('button', { name: '从本轮移除附件：direct-chat.txt', exact: true }).click()
-  assert((await page.locator('.attachment-chip').count()) === 0, '直接添加的附件应可从本轮移除')
+  await page.fill('.composer textarea', '')
+  assert((await page.locator('.composer-mirror .mention-pill').count()) === 0, '直接添加的附件应可从本轮移除')
   assert((await directAttachmentRow.count()) === 1, '从本轮移除不应删除会话文件')
   results.conversation_file_add = { listed: true, enqueued: true, removable: true, retained: true }
 

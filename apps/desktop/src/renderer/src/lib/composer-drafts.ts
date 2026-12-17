@@ -1,4 +1,4 @@
-import { MAX_DRAFT_CHARS, type SessionMode, type UiBootstrap } from '@nioma/protocol'
+import { MAX_DRAFT_CHARS, type DraftFileRef, type SessionMode, type UiBootstrap } from '@nioma/protocol'
 
 /**
  * 输入框草稿的分桶键：已存在的会话用自己的 id，还没成会话的输入按模式分桶。
@@ -28,7 +28,7 @@ export const DRAFT_FLUSH_DELAY_MS = 400
 
 export interface DraftWriter {
   /** 记录一个桶的最新值（空文本表示删除），到点后写主进程。 */
-  write(draftKey: string, text: string): void
+  write(draftKey: string, text: string, files?: DraftFileRef[]): void
   /** 立刻写出所有待写项；切窗口/退出前调用。 */
   flush(): void
 }
@@ -41,10 +41,10 @@ export interface DraftWriter {
  * 由它删掉那个桶。
  */
 export function createDraftWriter(
-  save: (draftKey: string, text: string) => void,
+  save: (draftKey: string, text: string, files?: DraftFileRef[]) => void,
   delayMs: number = DRAFT_FLUSH_DELAY_MS,
 ): DraftWriter {
-  const pending = new Map<string, string>()
+  const pending = new Map<string, { text: string; files?: DraftFileRef[] }>()
   let timer: ReturnType<typeof setTimeout> | null = null
 
   function flush(): void {
@@ -53,12 +53,12 @@ export function createDraftWriter(
       timer = null
     }
     if (pending.size === 0) return
-    for (const [key, text] of pending) save(key, text)
+    for (const [key, draft] of pending) save(key, draft.text, draft.files)
     pending.clear()
   }
 
-  function write(draftKey: string, text: string): void {
-    pending.set(draftKey, text.slice(0, MAX_DRAFT_CHARS))
+  function write(draftKey: string, text: string, files?: DraftFileRef[]): void {
+    pending.set(draftKey, { text: text.slice(0, MAX_DRAFT_CHARS), files: files ?? pending.get(draftKey)?.files })
     if (timer !== null) clearTimeout(timer)
     timer = setTimeout(flush, delayMs)
   }
@@ -74,16 +74,16 @@ function mainProcessWriter(): DraftWriter | null {
   if (typeof window === 'undefined') return null
   const setDraft = window.nioma?.ui?.setDraft
   if (!setDraft) return null
-  writer = createDraftWriter((key, text) => {
+  writer = createDraftWriter((key, text, files) => {
     // 写盘是尽力而为：失败只影响重启后能否恢复，不该打断输入。
-    void setDraft(key, text).catch(() => {})
+    void setDraft(key, text, files).catch(() => {})
   })
   return writer
 }
 
 /** 把一个桶的新值排进写盘队列；空文本表示删除。 */
-export function persistDraft(draftKey: string, text: string): void {
-  mainProcessWriter()?.write(draftKey, text)
+export function persistDraft(draftKey: string, text: string, files?: DraftFileRef[]): void {
+  mainProcessWriter()?.write(draftKey, text, files)
 }
 
 /** 退出或切走之前把待写项刷出去。 */

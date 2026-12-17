@@ -1,5 +1,5 @@
 import { isUtf8 } from 'node:buffer'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   existsSync,
   lstatSync,
@@ -87,7 +87,13 @@ const TEXTUAL_MIME_TYPES = new Set([
   'application/x-sh',
 ])
 
+interface Fingerprint {
+  sha256: string
+  ctimeMs: number
+}
+
 interface StoreShape {
+  fingerprints?: Record<string, Fingerprint>
   version: 1
   items: AttachmentInfo[]
 }
@@ -280,11 +286,11 @@ export class AttachmentService {
         createdAt: Date.now(),
       }
 
-      writeFileSync(this.uploadPath(sessionId, attachment), data, { flag: 'wx' })
-      imported.push(attachment)
+      const item = this.storeUpload(sessionId, existing, attachment, data)
+      if (!imported.includes(item)) imported.push(item)
     }
 
-    this.persist(sessionId, [...existing, ...imported])
+    this.persist(sessionId, existing)
     return imported
   }
 
@@ -334,9 +340,9 @@ export class AttachmentService {
       source: 'paste',
       createdAt: Date.now(),
     }
-    writeFileSync(this.uploadPath(sessionId, attachment), data, { flag: 'wx' })
-    this.persist(sessionId, [...existing, attachment])
-    return attachment
+    const item = this.storeUpload(sessionId, existing, attachment, data)
+    this.persist(sessionId, existing)
+    return item
   }
 
   /**
@@ -387,9 +393,9 @@ export class AttachmentService {
     }
 
     const existing = this.load(sessionId)
-    writeFileSync(this.uploadPath(sessionId, attachment), data, { flag: 'wx' })
-    this.persist(sessionId, [...existing, attachment])
-    return attachment
+    const item = this.storeUpload(sessionId, existing, attachment, data)
+    this.persist(sessionId, existing)
+    return item
   }
 
   list(sessionId: string): AttachmentInfo[] {
@@ -519,6 +525,40 @@ export class AttachmentService {
     if (kind === 'file' && size > MAX_FILE_BYTES) throw new Error('文件不能超过 20MB')
   }
 
+  // 仅在附件索引中缓存校验信息，不把内部文件状态传入 IPC 或模型。
+  private readonly fingerprints = new WeakMap<AttachmentInfo, Fingerprint>()
+
+  private storeUpload(
+    sessionId: string, items: AttachmentInfo[], incoming: AttachmentInfo, data: Buffer,
+  ): AttachmentInfo {
+    const sha256 = createHash('sha256').update(data).digest('hex')
+    for (const item of items) {
+      if (item.name !== incoming.name || item.size !== data.length || item.kind !== incoming.kind) continue
+      try {
+        const path = this.uploadPath(sessionId, item)
+        const stat = lstatSync(path)
+        if (!stat.isFile() || stat.size !== data.length) continue
+        let cached = this.fingerprints.get(item)
+        if (!cached || cached.ctimeMs !== stat.ctimeMs) {
+          cached = {
+            sha256: createHash('sha256').update(readFileSync(path)).digest('hex'),
+            ctimeMs: stat.ctimeMs,
+          }
+          this.fingerprints.set(item, cached)
+        }
+        if (cached.sha256 === sha256) return item
+      } catch {
+        // 已删除或不可读的旧附件不能代替本次上传。
+        continue
+      }
+    }
+    const path = this.uploadPath(sessionId, incoming)
+    writeFileSync(path, data, { flag: 'wx' })
+    this.fingerprints.set(incoming, { sha256, ctimeMs: lstatSync(path).ctimeMs })
+    items.push(incoming)
+    return incoming
+  }
+
   private materialize(sessionId: string, attachment: AttachmentInfo): RuntimeAttachment {
     const path = this.uploadPath(sessionId, attachment)
     const stat = lstatSync(path)
@@ -555,13 +595,21 @@ export class AttachmentService {
       if (typeof parsed !== 'object' || parsed === null) return []
       const items = (parsed as Partial<StoreShape>).items
       if (!Array.isArray(items)) return []
-      return items.filter(isAttachmentInfo).map((item) => ({ ...item }))
+      const fingerprints = (parsed as StoreShape).fingerprints
+      return items.filter(isAttachmentInfo).map(item => {
+        const cached = fingerprints?.[item.id]
+        if (cached && typeof cached.ctimeMs === 'number' && /^[a-f0-9]{64}$/.test(cached.sha256)) {
+          this.fingerprints.set(item, cached)
+        }
+        return item
+      })
     } catch {
       return []
     }
   }
 
   private persist(sessionId: string, items: AttachmentInfo[]): void {
-    writeJsonFileAtomic(this.metadataPath(sessionId), { version: 1, items })
+    const fingerprints = Object.fromEntries(items.map(item => [item.id, this.fingerprints.get(item)]))
+    writeJsonFileAtomic(this.metadataPath(sessionId), { version: 1, items, fingerprints })
   }
 }

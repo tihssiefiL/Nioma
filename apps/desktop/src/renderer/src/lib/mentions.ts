@@ -13,7 +13,7 @@ const MENTION_CHARS = String.raw`[^\s@\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]`
 const MENTION_BEFORE_CARET = new RegExp(String.raw`(?:^|\s)@(${MENTION_CHARS}*)$`)
 
 /** All @tokens appearing anywhere in the composed text. */
-const ALL_MENTIONS = new RegExp(String.raw`(?:^|\s)@(${MENTION_CHARS}+)`, 'g')
+const ALL_MENTIONS = new RegExp(String.raw`(?:^|\s)@(?:【([^】\r\n]+)】|(${MENTION_CHARS}+))`, 'g')
 
 export interface FlatEntry {
   name: string
@@ -115,7 +115,7 @@ export function resolveMentions(
   const seen = new Set<string>()
 
   for (const match of text.matchAll(ALL_MENTIONS)) {
-    const token = match[1]
+    const token = match[1] ?? match[2]
     if (!token) continue
 
     const entry = byPath.get(token)
@@ -153,11 +153,11 @@ export function mentionSpans(text: string, byPath: Map<string, FlatEntry>): Ment
   const spans: MentionSpan[] = []
 
   for (const match of text.matchAll(ALL_MENTIONS)) {
-    const token = match[1]
+    const token = match[1] ?? match[2]
     if (!token || match.index === undefined) continue
     // match[0] = 前导空白 + '@' + token，所以 @ 的下标是总长减去 token 长度再减 1。
-    const start = match.index + match[0].length - token.length - 1
-    spans.push({ start, end: start + 1 + token.length, path: token, known: byPath.has(token) })
+    const start = match.index + match[0].indexOf('@')
+    spans.push({ start, end: match.index + match[0].length, path: token, known: byPath.has(token) })
   }
 
   return spans
@@ -202,4 +202,8 @@ export function removeMention(text: string, path: string): string {
  */
 export function stripDanglingMention(text: string): string {
   return text.replace(/(^|\s)@$/, '$1')
+}
+
+export function formatProjectMention(token: string): string {
+  return new RegExp('^' + MENTION_CHARS + '+$').test(token) ? '@' + token : '@【' + token + '】'
 }

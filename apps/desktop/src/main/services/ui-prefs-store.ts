@@ -23,11 +23,35 @@ import {
   sanitizeScrollPositions,
   sanitizeShortcuts,
   sanitizeTerminalShellPrefs,
+  type DraftFileRef,
   type UiPrefs,
   type UiPrefsPatch,
 } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
+
+// 只保留正文仍在使用的标识。路径在恢复时还要对照会话的只读引用重新核对。
+function draftFiles(drafts: Record<string, string>, raw: unknown): Record<string, DraftFileRef[]> | undefined {
+  if (!raw || typeof raw !== 'object') return
+  const result: Record<string, DraftFileRef[]> = {}
+  for (const [key, text] of Object.entries(drafts)) {
+    const entries = (raw as Record<string, unknown>)[key]
+    if (!Array.isArray(entries) || !text.includes('@「')) continue
+    const refs: DraftFileRef[] = []
+    for (const entry of entries.slice(0, 256)) {
+      if (!entry || typeof entry.token !== 'string' || !/^@「[^「」\r\n]{1,512}」$/.test(entry.token)) continue
+      const { token, attachmentId, path, dir } = entry
+      if (!text.includes(token)) continue
+      if (typeof attachmentId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(attachmentId)) {
+        refs.push({ token, attachmentId })
+      } else if (typeof path === 'string' && path.length <= 4096 && typeof dir === 'boolean') {
+        refs.push({ token, path, dir })
+      }
+    }
+    result[key] = refs
+  }
+  return Object.keys(result).length ? result : undefined
+}
 
 const DEFAULT_PREFS: UiPrefs = { theme: 'dark' }
 
@@ -78,6 +102,8 @@ export class UiPrefsStore {
       // 渲染层不需要再防一遍。
       const drafts = sanitizeComposerDrafts(stored.composerDrafts)
       if (Object.keys(drafts).length > 0) prefs.composerDrafts = drafts
+      const files = draftFiles(drafts, stored.composerDraftFiles)
+      if (files) prefs.composerDraftFiles = files
       // 快捷键覆盖同样在读取时清洗：非法 id、无法规范的串、互撞的绑定会被丢掉，
       // 菜单和设置页看到的永远是同一份可用配置。
       const shortcuts = sanitizeShortcuts(stored.shortcuts)
@@ -162,6 +188,9 @@ export class UiPrefsStore {
       // 一条草稿都不剩时把字段删掉，别在 ui.json 里留一个空对象。
       if (Object.keys(drafts).length > 0) next.composerDrafts = drafts
       else delete next.composerDrafts
+      const files = draftFiles(drafts, patch.composerDraftFiles ?? current.composerDraftFiles)
+      if (files) next.composerDraftFiles = files
+      else delete next.composerDraftFiles
     }
     if (patch.selection !== undefined) {
       if (patch.selection === null) delete next.selection
@@ -218,12 +247,14 @@ export class UiPrefsStore {
    * 单个草稿桶的写入；空文本等于删除这个桶（发送后、会话移除后都走这里）。
    * 读-改-写都在主进程完成，渲染层不需要知道其他桶的内容。
    */
-  setComposerDraft(key: string, text: string): void {
+  setComposerDraft(key: string, text: string, files?: unknown): void {
     if (!isComposerDraftKey(key)) throw new Error('无效的草稿键')
-    const drafts = { ...(this.get().composerDrafts ?? {}) }
+    const prefs = this.get()
+    const drafts = { ...prefs.composerDrafts }
     if (text) drafts[key] = text.slice(0, MAX_DRAFT_CHARS)
     else delete drafts[key]
-    this.set({ composerDrafts: drafts })
+    const bindings = { ...prefs.composerDraftFiles, ...(files === undefined ? {} : { [key]: files }) }
+    this.set({ composerDrafts: drafts, composerDraftFiles: draftFiles(drafts, bindings) ?? {} })
   }
 
   /**

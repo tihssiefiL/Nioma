@@ -1,6 +1,5 @@
 import { Fragment } from 'react'
 import type {
-  AttachmentInfo,
   ChangedFile,
   DeliverableCheck,
   DeliverableReport,
@@ -261,23 +260,6 @@ export function TurnDeliverables({
       <Tooltip variant="detail" label={<DeliverableDetail report={report} />}>
         <span className="interaction-chip">{parts.join(' · ')}</span>
       </Tooltip>
-    </div>
-  )
-}
-
-export function MessageAttachments({
-  attachments,
-}: {
-  attachments?: AttachmentInfo[]
-}): React.JSX.Element | null {
-  if (!attachments?.length) return null
-  return (
-    <div className="message-attachments" aria-label="本轮发送的附件">
-      {attachments.map((attachment) => (
-        <span key={attachment.id} className="message-attachment" title={attachment.name}>
-          {attachment.kind === 'image' ? '图片' : '附件'} · {attachment.name}
-        </span>
-      ))}
     </div>
   )
 }

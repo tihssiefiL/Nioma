@@ -70,6 +70,10 @@ export function isSelectionRestore(value: unknown): value is SelectionRestore {
   )
 }
 
+export type DraftFileRef =
+  | { token: string; attachmentId: string }
+  | { token: string; path: string; dir: boolean }
+
 export interface UiPrefs {
   terminalTabLimits?: TerminalTabLimits
   theme: ThemeMode
@@ -89,6 +93,7 @@ export interface UiPrefs {
   quitHoldMs?: number
   /** 输入框草稿：桶键（会话 id 或 `new:<mode>`）→ 未发送的文本。 */
   composerDrafts?: Record<string, string>
+  composerDraftFiles?: Record<string, DraftFileRef[]>
   /** 快捷键覆盖表：动作 id → accelerator；缺省或缺失的动作走默认键。 */
   shortcuts?: Record<string, string>
   /** 启动恢复用的视图记忆；缺省时按侧栏默认规则挑一个。 */
@@ -131,6 +136,7 @@ export interface UiPrefsPatch {
   quitMode?: QuitMode
   quitHoldMs?: number
   composerDrafts?: Record<string, string>
+  composerDraftFiles?: Record<string, DraftFileRef[]>
   shortcuts?: Record<string, string>
   /** `null` 表示清掉已有的视图记忆（例如用户清空了所有项目）。 */
   selection?: SelectionRestore | null
@@ -160,6 +166,7 @@ export interface UiBootstrap {
   quitHoldMs?: number
   /** 首帧就要用的输入框草稿，避免重启后先画一帧空输入框。 */
   composerDrafts?: Record<string, string>
+  composerDraftFiles?: Record<string, DraftFileRef[]>
   /** 首帧就要用的快捷键覆盖表，避免设置页先画一遍默认键再跳。 */
   shortcuts?: Record<string, string>
   /**

@@ -31,6 +31,7 @@ export interface DropLimits {
   maxBytes: number
   /** 该会话已有的引用条数。 */
   existingRefs: number
+  existingPaths?: ReadonlySet<string>
   /** 每个会话的引用上限。 */
   maxReferences: number
 }
@@ -50,6 +51,11 @@ export function planDrop(candidates: readonly DropCandidate[], limits: DropLimit
     }
 
     if (candidate.kind === 'dir' || candidate.size > limits.maxBytes) {
+      if (plan.references.includes(candidate.path)) continue
+      if (limits.existingPaths?.has(candidate.path)) {
+        plan.references.push(candidate.path)
+        continue
+      }
       if (referenceCount >= limits.maxReferences) {
         plan.rejected.push({ path: candidate.path, reason: 'over-limit' })
         continue
@@ -63,4 +69,17 @@ export function planDrop(candidates: readonly DropCandidate[], limits: DropLimit
   }
 
   return plan
+}
+
+/** 仅按项目根下的完整路径匹配，不能用同名或同内容推定项目归属。 */
+export function projectDropPath(path: string, root?: string): string | null {
+  if (!root || !path) return null
+  const windows = root.includes('\\')
+  const normalize = (value: string) => (windows ? value.replaceAll('\\', '/') : value).replace(/\/+$/, '')
+  const base = normalize(root)
+  const absolute = normalize(path)
+  if (absolute === base) return ''
+  if (!absolute.startsWith(base + '/')) return null
+  const relative = absolute.slice(base.length + 1)
+  return relative.split('/').some(part => !part || part === '..' || part === '.') ? null : relative
 }

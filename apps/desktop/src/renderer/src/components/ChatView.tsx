@@ -1,7 +1,8 @@
+import { projectDropPath } from '../lib/reference-drop'
 import { TurnActions, useTurnQueue } from './TurnActions'
 import { atomWithStorage } from 'jotai/utils'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useAtom, useAtomValue, useSetAtom } from 'jotai'
+import { useStore, useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type {
   AttachmentInfo,
   ChangedFile,
@@ -55,7 +56,8 @@ import {
 import { bumpGrantsRevision, grantsRevisionAtom } from '../atoms/interaction-atoms'
 import {
   draftsAtom,
-  fileRevealAtom,
+  inlineFilesAtom,
+  sidePanelTabAtom,
   composerReferenceAtom,
   clampMessageNavMinCount,
   focusTurnAtom,
@@ -79,7 +81,10 @@ import {
   removeSessionQuoteDraftAtom,
   sessionQuoteDraftsAtom,
 } from '../atoms/quote-drafts'
-import { generatedPreviewTab, openPreviewTabAtom } from '../atoms/preview-atoms'
+import { MessageFiles } from './MessageFiles'
+import { folderTargetAtom } from '../lib/folder-reveal'
+import { externalMessagePaths, type MessagePath } from '../lib/message-paths'
+import { activePreviewIdAtom, projectPreviewTab, attachmentPreviewTab, referencePreviewTab, generatedPreviewTab, openPreviewTabAtom } from '../atoms/preview-atoms'
 import { changedFilePreviewTab } from '../lib/change-preview'
 import {
   openPreviewTabWithSystem,
@@ -101,6 +106,7 @@ import {
   MAX_RUN_ATTACHMENTS,
   notifyAttachmentsChanged,
   readFileAsBase64,
+  splitTransferFiles,
   shouldCreateTextAttachment,
   subscribeAttachmentsChanged,
 } from '../lib/attachments'
@@ -111,6 +117,7 @@ import {
   mergeMentionTrees,
   mentionCaretStep,
   mentionSpans,
+  formatProjectMention,
   removeMention,
   resolveMentions,
   spanningMention,
@@ -126,7 +133,7 @@ import {
   type MentionRow,
 } from '../lib/mention-tree'
 import { Markdown } from './Markdown'
-import { MessageAttachments, TurnDeliverables, TurnInteractions, statusLabel } from './TurnMeta'
+import { TurnDeliverables, TurnInteractions, statusLabel } from './TurnMeta'
 import { ChangeItems, TurnChanges } from './ChangeItems'
 import { RevertConflictDialog } from './RevertConflictDialog'
 import { ThinkingStepsFlow, TurnClock } from './ToolActivity'
@@ -146,7 +153,12 @@ import {
   StopIcon,
 } from './ChatChrome'
 import { ModelSelector } from './ModelSelector'
-import { AttachmentChip } from './AttachmentChip'
+import {
+  PANEL_TYPE, expandFiles, inlineFile, inlineSpans, insertFiles, snapSelection, takePanelItem,
+  draftFileRefs, restoreInlineFiles,
+} from '../lib/composer-files'
+import { SearchIcon } from '../ui/icons'
+import { FileIcon } from './FileIcon'
 import { AttachmentLightbox } from './AttachmentLightbox'
 import { MentionPicker, type MentionPickMode } from './MentionPicker'
 import { activeExpertQuery, resolveExpertMention } from '../lib/expert-mention'
@@ -155,7 +167,6 @@ import { SessionGrants } from './SessionGrants'
 import { getGreeting, pickTip, type WelcomeMode } from '../lib/welcome'
 import { buildChangeTree, changeStats, type ChangeTreeNode } from '../lib/change-tree'
 import { formatClockTime, formatDurationMs } from '../lib/relative-time'
-import { FileIcon } from './FileIcon'
 
 const EMPTY_MESSAGES: ChatMessage[] = []
 const EMPTY_STEPS: ToolStep[] = []
@@ -244,19 +255,41 @@ export function ChatView(): React.JSX.Element {
    *  come back after a restart too. */
   function writeDraft(key: string, value: string): void {
     setDrafts((previous) => ({ ...previous, [key]: value }))
-    persistDraft(key, value)
+    persistDraft(key, value, draftFileRefs(value, store.get(inlineFilesAtom)[key] ?? []))
   }
   function updateInput(value: string): void {
     writeDraft(draftKey, value)
   }
 
-  // Selected attachments are composer drafts too, keyed by session so a
-  // project/chat switch cannot leak files into another conversation.
-  const [attachmentDrafts, setAttachmentDrafts] = useState<
-    Record<string, AttachmentInfo[]>
-  >({})
+  const store = useStore()
+  const inlineFiles = useAtomValue(inlineFilesAtom)[draftKey] ?? []
+  useEffect(() => {
+    if (!draftSessionId || store.get(inlineFilesAtom)[draftSessionId]) return
+    const boot = window.nioma.ui?.bootstrap?.()
+    const original = boot?.composerDrafts?.[draftSessionId]
+    if (!original?.includes('@「')) return
+    const saved = boot?.composerDraftFiles?.[draftSessionId]
+    let cancelled = false
+    void Promise.all([
+      window.nioma.attachments.list(draftSessionId),
+      window.nioma.references.list(draftSessionId),
+    ]).then(([items, paths]) => {
+      if (cancelled) return
+      const restored = restoreInlineFiles(original, saved, items, paths)
+      const current = store.get(draftsAtom)[draftSessionId] ?? ''
+      const added = store.get(inlineFilesAtom)[draftSessionId] ?? []
+      const refs = [...added, ...restored.filter(ref => !added.some(other => other.token === ref.token))]
+      store.set(inlineFilesAtom, previous => ({ ...previous, [draftSessionId]: refs }))
+      if (current.includes('@「')) persistDraft(draftSessionId, current, draftFileRefs(current, refs))
+    }).catch(() => {
+      if (!cancelled) notify.warn({ title: '无法恢复草稿引用，请检查会话文件' })
+    })
+    return () => { cancelled = true }
+  }, [draftSessionId, store])
+  const inline = inlineSpans(input, inlineFiles)
+  const selected = [...new Set(inline.flatMap(span => span.ref ? [span.ref] : []))]
+  const pendingAttachments = selected.flatMap(ref => ref.item ? [ref.item] : [])
   const [attachmentBusy, setAttachmentBusy] = useState(false)
-  const [attachmentError, setAttachmentError] = useState('')
   const [dragging, setDragging] = useState(false)
   // Images reviewed in the lightbox; the snapshot keeps the strip that was
   // visible when it opened, so later removals cannot shift the paging index.
@@ -272,8 +305,6 @@ export function ChatView(): React.JSX.Element {
   const [autoModeBusy, setAutoModeBusy] = useState(false)
   const grantsRevision = useAtomValue(grantsRevisionAtom)
   const runStartedAt = useRef<number | null>(null)
-  const attachmentDraftKey = activeSessionId ?? `new:${mode}`
-  const pendingAttachments = attachmentDrafts[attachmentDraftKey] ?? []
   const pendingImages = useMemo(
     () => pendingAttachments.filter((attachment) => attachment.kind === 'image'),
     [pendingAttachments],
@@ -346,6 +377,45 @@ export function ChatView(): React.JSX.Element {
   const generatedRoot = useGeneratedRoot(activeSessionId)
   const openPreview = useSetAtom(openPreviewTabAtom)
   const setSidePanelCollapsed = useSetAtom(sidePanelCollapsedAtom)
+  const setFolder = useSetAtom(folderTargetAtom)
+  const externalTokens = useMemo(() => messages.filter(m => m.role === 'user' && m.text.includes('@"'))
+    .map(m => m.text).join('\n'), [messages])
+  const [external, setExternal] = useState(new Map<string, MessagePath>())
+  useEffect(() => {
+    setExternal(new Map())
+    if (!activeSessionId || mode !== 'agent' || !externalTokens) return
+    let version = 0
+    const refresh = async () => {
+      const request = ++version
+      const roots = await window.nioma.references.list(activeSessionId).catch(() => [])
+      const paths = await externalMessagePaths(activeSessionId, externalTokens, roots)
+      if (request === version) setExternal(paths)
+    }
+    void refresh()
+    const unsubscribe = subscribeAttachmentsChanged(activeSessionId, () => void refresh())
+    return () => { version++; unsubscribe() }
+  }, [activeSessionId, mode, externalTokens])
+
+  function openMessageFile(entry: MessagePath | AttachmentInfo): void {
+    if (!activeSessionId) return
+    setSidePanelCollapsed(false)
+    if ('id' in entry) {
+      openPreview(attachmentPreviewTab(activeSessionId, entry.id, entry.name))
+    } else if (entry.type === 'dir') {
+      const scope = entry.source === 'project' ? activeProjectId : activeSessionId
+      if (!scope) return
+      store.set(activePreviewIdAtom, null)
+      store.set(sidePanelTabAtom, 'files')
+      setFolder({ source: entry.source, scope, path: entry.path, referenceId: entry.referenceId })
+    } else if (entry.source === 'project' && activeProjectId) {
+      openPreview(projectPreviewTab(activeProjectId, entry.path))
+    } else if (entry.source === 'generated') {
+      openPreview(generatedPreviewTab(activeSessionId, entry.path))
+    } else if (entry.referenceId) {
+      openPreview(referencePreviewTab(activeSessionId, entry.referenceId, entry.path, entry.name))
+    }
+  }
+
   function openChangedFile(file: ChangedFile): boolean {
     const tab = changedFilePreviewTab(file, {
       projectId: activeProject?.id ?? null,
@@ -450,7 +520,7 @@ export function ChatView(): React.JSX.Element {
       return
     }
 
-    const token = `@${referenceRequest.path} `
+    const token = `${formatProjectMention(referenceRequest.path)} `
     const next = input === '' || input.endsWith(' ') ? `${input}${token}` : `${input} ${token}`
     updateInput(next)
     setReferenceRequest(null)
@@ -539,14 +609,19 @@ export function ChatView(): React.JSX.Element {
     }
 
     let cancelled = false
-    void window.nioma.files
+    const refresh = () => void window.nioma.files
       .tree(activeProject.id)
       .then((nodes) => {
         if (!cancelled) setFileTree(nodes)
       })
       .catch(() => {})
+    refresh()
+    const unsubscribe = window.nioma.files.onChanged(notice => {
+      if (notice.projectId === activeProject.id) refresh()
+    })
     return () => {
       cancelled = true
+      unsubscribe()
     }
   }, [mentionEnabled, activeProject])
 
@@ -624,20 +699,45 @@ export function ChatView(): React.JSX.Element {
     return resolveMentions(settled, byPath)
   }, [input, mention, byPath])
 
-  /**
-   * 输入框内联高亮：已确定的 @引用画成药丸（嵌在文字流里），
-   * 不再在输入框上方重复一排 chip。textarea 自己不能局部着色，所以用一层
-   * 同步滚动、只画背景的镜像层垫在后面。
-   */
+  // 引用的标记字符保留原始字宽，镜像层在相同位置显示文件图标。
   const composerSpans = useMemo(
-    () => (mentionEnabled ? mentionSpans(input, byPath) : []),
-    [input, byPath, mentionEnabled],
+    () => [...inline, ...(mentionEnabled ? mentionSpans(input, byPath) : [])]
+      .sort((a, b) => a.start - b.start),
+    [inline, input, byPath, mentionEnabled],
   )
+  const atomicSpans = composerSpans.filter(span =>
+    (span.known || span.path.startsWith('「') || looksLikeStaleSelection(span.path)) &&
+    !(mention && span.start === mention.at && span.end === mention.end),
+  )
+  // 异步上传的回调也须使用当前输入框的引用位置。
+  const latestSpans = useRef(atomicSpans)
+  latestSpans.current = atomicSpans
+
+  // 预览图片绘制在原生选区上方，整枚标签选中时由镜像层统一绘制。
+  const [selectedTag, setSelectedTag] = useState<number | null>(null)
+  function alignSelection(node: HTMLTextAreaElement): void {
+    if (compositionActiveRef.current) return
+    const [start, end] = snapSelection(latestSpans.current, node.selectionStart, node.selectionEnd)
+    const whole = start !== end && latestSpans.current.some(span => span.start === start && span.end === end)
+    setSelectedTag(whole ? start : null)
+    if (start !== node.selectionStart || end !== node.selectionEnd) {
+      node.setSelectionRange(start, end, node.selectionDirection)
+    }
+  }
+
+  // 在 Chromium 中通过编辑命令写入，让粘贴、拖入及选中引用与普通输入共用撤销栈。
+  function replaceRange(node: HTMLTextAreaElement, start: number, end: number, value: string): boolean {
+    if (!document.execCommand) return false
+    node.focus()
+    node.setSelectionRange(start, end)
+    return document.execCommand('insertText', false, value)
+  }
+
   const mirrorSegments = useMemo(() => {
     const spans = composerSpans
-    if (spans.length === 0) return [{ text: input, kind: 'text' as const }]
+    if (spans.length === 0) return [{ text: input, kind: 'text' as const, dir: false, imageId: undefined, start: undefined }]
 
-    const parts: Array<{ text: string; kind: 'text' | 'ref' | 'broken' }> = []
+    const parts: Array<{ text: string; kind: 'text' | 'ref' | 'broken'; dir?: boolean; imageId?: string; start?: number }> = []
     let cursor = 0
 
     for (const span of spans) {
@@ -645,14 +745,17 @@ export function ChatView(): React.JSX.Element {
       if (mention && span.start === mention.at && span.end === mention.end) continue
       if (span.start < cursor) continue
       if (span.start > cursor) parts.push({ text: input.slice(cursor, span.start), kind: 'text' })
-      const kind = span.known ? 'ref' : looksLikeStaleSelection(span.path) ? 'broken' : 'text'
-      parts.push({ text: input.slice(span.start, span.end), kind })
+      const kind = span.known ? 'ref' : span.path.startsWith('「') || looksLikeStaleSelection(span.path) ? 'broken' : 'text'
+      const ref = inline.find(item => item.start === span.start)?.ref
+      const dir = ref ? ref.dir : byPath.get(span.path)?.type === 'dir'
+      const imageId = ref?.item?.kind === 'image' ? ref.item.id : undefined
+      parts.push({ text: input.slice(span.start, span.end), kind, dir, imageId, start: span.start })
       cursor = span.end
     }
 
     if (cursor < input.length) parts.push({ text: input.slice(cursor), kind: 'text' })
     return parts
-  }, [input, mention, composerSpans])
+  }, [input, mention, composerSpans, inline, byPath])
 
   /** 镜像层不参与布局，靠 textarea 的滚动位置手动对齐。 */
   function syncMirrorScroll(node: HTMLTextAreaElement): void {
@@ -660,6 +763,11 @@ export function ChatView(): React.JSX.Element {
     if (!mirror) return
     mirror.scrollTop = node.scrollTop
     mirror.scrollLeft = node.scrollLeft
+  }
+
+  function previewInlineImage(id: string | undefined): void {
+    const index = pendingImages.findIndex(image => image.id === id)
+    if (index >= 0) setGallery({ items: pendingImages, index })
   }
 
   /** Re-evaluate the mention popup from raw text + caret position. */
@@ -710,10 +818,10 @@ export function ChatView(): React.JSX.Element {
     if (!span) return
 
     const at = span.at
-    const head = `${input.slice(0, at)}@${entry.token} `
+    const head = `${input.slice(0, at)}${formatProjectMention(entry.token)} `
     const next = mode === 'continue' ? `${head}@${input.slice(caret)}` : `${head}${input.slice(caret)}`
     const nextCaret = head.length + (mode === 'continue' ? 1 : 0)
-    updateInput(next)
+    if (!element || !replaceRange(element, at, caret, next.slice(at, nextCaret))) updateInput(next)
     setMention(
       mode === 'continue'
         ? { query: '', index: 0, at: next.length - 1, end: next.length }
@@ -1400,55 +1508,93 @@ export function ChatView(): React.JSX.Element {
     return created?.id ?? null
   }
 
-  function recordAttachments(sessionId: string, items: AttachmentInfo[]): void {
-    if (items.length === 0) return
-    const existing = attachmentDrafts[sessionId] ?? []
-    const seen = new Set(existing.map((item) => item.id))
-    const unique = items.filter((item) => {
-      if (seen.has(item.id)) return false
-      seen.add(item.id)
-      return true
-    })
-    const accepted = unique.slice(0, Math.max(0, MAX_RUN_ATTACHMENTS - existing.length))
-    if (accepted.length < unique.length) {
-      setAttachmentError(`每轮最多发送 ${MAX_RUN_ATTACHMENTS} 个附件；多余文件已保留在「对话文件」中。`)
+  function insertTokens(key: string, tokens: string[]): void {
+    if (!tokens.length) return
+    const current = store.get(draftsAtom)[key] ?? ''
+    const node = textareaRef.current
+    const active = node?.dataset.draftKey === key
+    if (active) alignSelection(node)
+    const caret = active ? node.selectionEnd : current.length
+    const next = insertFiles(current, caret, tokens)
+    if (!active || node.value !== current || !replaceRange(node, caret, caret, next.text.slice(caret, next.caret))) {
+      writeDraft(key, next.text)
+      if (active) queueMicrotask(() => node.setSelectionRange(next.caret, next.caret))
     }
-    if (accepted.length === 0) return
-    setAttachmentDrafts((previous) => ({
-      ...previous,
-      [sessionId]: [...(previous[sessionId] ?? []), ...accepted],
-    }))
-    notifyAttachmentsChanged(sessionId)
+    if (active) {
+      setMention(null)
+      setHashMention(null)
+    }
   }
 
-  useEffect(
-    () =>
-      subscribeAttachmentsChanged(null, ({ sessionId, items }) => {
-        if (items?.length) recordAttachments(sessionId, items)
-      }),
-    [attachmentDrafts],
-  )
-
-  function removeDraftAttachment(attachmentId: string): void {
-    setAttachmentDrafts((previous) => ({
-      ...previous,
-      [attachmentDraftKey]: (previous[attachmentDraftKey] ?? []).filter(
-        (item) => item.id !== attachmentId,
-      ),
-    }))
+  function recordAttachments(sessionId: string, items: AttachmentInfo[], paths: string[] = [], dir = true, projectPaths: string[] = []): void {
+    if (!items.length && !paths.length && !projectPaths.length) return
+    const current = store.get(draftsAtom)[sessionId] ?? ''
+    const refs = [...(store.get(inlineFilesAtom)[sessionId] ?? [])]
+    const used = new Set(inlineSpans(current, refs).flatMap(span => span.ref?.item ? [span.ref.item.id] : []))
+    const validPaths = projectPaths.filter(path => byPath.get(path)?.source === 'project')
+    if (validPaths.length < projectPaths.length) {
+      notify.warn({ title: '已跳过项目文件列表中无法定位的路径', description: projectPaths.filter(path => !validPaths.includes(path)).join('、') })
+    }
+    const tokens = new Set(validPaths.map(formatProjectMention))
+    if (tokens.size) notify.info({ title: `已直接引用项目中的 ${tokens.size} 项，未复制到会话` })
+    for (const value of [...paths, ...items]) {
+      if (typeof value !== 'string') {
+        used.add(value.id)
+        if (used.size > MAX_RUN_ATTACHMENTS) {
+          notify.warn({ title: `每轮最多发送 ${MAX_RUN_ATTACHMENTS} 个附件，多余文件已保留在「对话文件」中。` })
+          break
+        }
+      }
+      const ref = inlineFile(refs, value, dir)
+      if (!refs.includes(ref)) refs.push(ref)
+      tokens.add(ref.token)
+    }
+    store.set(inlineFilesAtom, previous => ({ ...previous, [sessionId]: refs }))
+    insertTokens(sessionId, [...tokens])
   }
 
+  useEffect(() => subscribeAttachmentsChanged(null, ({ sessionId, items, paths, removedPath, projectPaths }) => {
+    if (removedPath) {
+      store.set(inlineFilesAtom, previous => ({
+        ...previous,
+        [sessionId]: (previous[sessionId] ?? []).filter(ref =>
+          ref.path !== removedPath && !ref.path?.startsWith(removedPath + '/')),
+      }))
+    }
+    recordAttachments(sessionId, items ?? [], paths, true, projectPaths)
+  }), [store, byPath])
+
+  function dropPanelItem(): void {
+    const drag = takePanelItem()
+    if (!drag || childLocked || compacting) return
+    if (drag.kind === 'project' ? drag.projectId !== activeProjectId : drag.sessionId !== draftSessionId) return
+    const alreadyUsed = drag.kind === 'attachment'
+      ? inline.some(span => span.ref?.item?.id === drag.item.id)
+      : drag.kind === 'reference'
+        ? inline.some(span => span.ref?.path === drag.path)
+        : composerSpans.some(span => span.path === (drag.kind === 'generated' ? 'gen:' + drag.path : drag.path))
+    if (alreadyUsed) notify.info({ title: '已在当前位置再次引用，未重复添加文件' })
+    if (drag.kind === 'attachment') {
+      recordAttachments(draftKey, [drag.item])
+    } else if (mode !== 'agent') {
+      notify.warn({ title: '请在 Agent 模式下引用路径' })
+    } else if (drag.kind === 'reference') {
+      recordAttachments(draftKey, [], [drag.path], drag.isDir)
+    } else {
+      const path = drag.kind === 'generated' ? 'gen:' + drag.path : drag.path
+      insertTokens(draftKey, [formatProjectMention(path)])
+    }
+  }
 
   async function pickAttachments(): Promise<void> {
     if (attachmentBusy || status === 'streaming' || compacting) return
     setAttachmentBusy(true)
-    setAttachmentError('')
     try {
       const sessionId = await ensureSession()
       if (!sessionId) return
-      recordAttachments(sessionId, await window.nioma.attachments.pick(sessionId))
+      notifyAttachmentsChanged(sessionId, await window.nioma.attachments.pick(sessionId))
     } catch (cause) {
-      setAttachmentError(cause instanceof Error ? cause.message : '添加附件失败')
+      notify.error({ title: cause instanceof Error ? cause.message : '添加附件失败', durationMs: 6000 })
     } finally {
       setAttachmentBusy(false)
     }
@@ -1457,35 +1603,59 @@ export function ChatView(): React.JSX.Element {
   async function pasteTextAttachment(text: string): Promise<void> {
     if (attachmentBusy || status === 'streaming' || compacting) return
     setAttachmentBusy(true)
-    setAttachmentError('')
     try {
       const sessionId = await ensureSession()
       if (!sessionId) return
       const attachment = await window.nioma.attachments.createText(sessionId, text)
-      recordAttachments(sessionId, [attachment])
+      notifyAttachmentsChanged(sessionId, [attachment])
     } catch (cause) {
-      setAttachmentError(cause instanceof Error ? cause.message : '保存粘贴文本失败')
+      notify.error({ title: cause instanceof Error ? cause.message : '保存粘贴文本失败', durationMs: 6000 })
     } finally {
       setAttachmentBusy(false)
     }
   }
 
-  /**
-   * Import files the user dropped or pasted. Only bytes travel over IPC; the
-   * renderer never hands the main process a filesystem path, so a crafted
-   * drop cannot become an arbitrary file read.
-   */
-  async function importFiles(files: File[], origin: 'drop' | 'paste'): Promise<void> {
-    if (attachmentBusy || status === 'streaming' || compacting || files.length === 0) return
+  async function importFiles(transfer: DataTransfer, origin: 'drop' | 'paste'): Promise<void> {
+    if (attachmentBusy || status === 'streaming' || compacting || !transfer.files.length) return
+    const incoming = splitTransferFiles(transfer)
+    const projectPaths = new Set<string>()
+    const outside = (file: File) => {
+      if (!mentionEnabled || !activeProject) return true
+      const path = projectDropPath(window.nioma.files.getPathForFile?.(file), activeProject.root)
+      if (path === null) return true
+      if (path) projectPaths.add(path)
+      else notify.info({ title: '当前项目根目录无需重复添加' })
+      return false
+    }
+    const files = incoming.files.filter(outside)
+    const directories = incoming.directories.filter(outside)
+    if (!files.length && !directories.length) {
+      recordAttachments(draftKey, [], [], true, [...projectPaths])
+      return
+    }
     setAttachmentBusy(true)
-    setAttachmentError('')
     const created: AttachmentInfo[] = []
+    const importedPaths: string[] = []
     const skipped: string[] = []
-    let targetSessionId: string | null = null
+    const failed: string[] = []
     try {
       const sessionId = await ensureSession()
       if (!sessionId) return
-      targetSessionId = sessionId
+      let reused = 0
+      const known = new Set(files.length ? (await window.nioma.attachments.list(sessionId)).map(item => item.id) : [])
+      if (directories.length && mode !== 'agent') {
+        notify.warn({ title: '已跳过文件夹，请在 Agent 模式下引用文件夹' })
+      } else if (directories.length) {
+        try {
+          const paths = directories.map((file) => window.nioma.files.getPathForFile(file))
+          const before = await window.nioma.references.list(sessionId)
+          const next = await window.nioma.references.addPaths(sessionId, paths)
+          reused += Math.max(0, paths.length - (next.length - before.length))
+          importedPaths.push(...paths)
+        } catch (cause) {
+          notify.error({ title: '引用文件夹失败', description: formatIpcError(cause), durationMs: 6000 })
+        }
+      }
       // Sequential writes keep attachments.json read-modify-write atomic at
       // the service level; parallel IPC calls could otherwise lose metadata.
       for (const file of files) {
@@ -1493,36 +1663,34 @@ export function ChatView(): React.JSX.Element {
           skipped.push(file.name || '未命名文件')
           continue
         }
-        const data = await readFileAsBase64(file)
-        const isImage = (file.type || '').startsWith('image/')
-        if (origin === 'paste' && isImage) {
+        try {
+          const data = await readFileAsBase64(file)
+          const isImage = (file.type || '').startsWith('image/')
+          const attachments = window.nioma.attachments
+          const name = file.name || (isImage ? 'pasted-image' : 'dropped-file')
           created.push(
-            await window.nioma.attachments.createImage(
-              sessionId,
-              data,
-              file.name || 'pasted-image',
-              file.type || undefined,
-            ),
+            origin === 'paste' && isImage
+              ? await attachments.createImage(sessionId, data, name, file.type || undefined)
+              : await attachments.createFile(sessionId, data, name, file.type || undefined),
           )
-          continue
+        } catch (cause) {
+          failed.push(formatIpcError(cause))
         }
-        created.push(
-          await window.nioma.attachments.createFile(
-            sessionId,
-            data,
-            file.name || (isImage ? 'pasted-image' : 'dropped-file'),
-            file.type || undefined,
-          ),
-        )
       }
-      recordAttachments(sessionId, created)
+      for (const item of created) {
+        if (known.has(item.id)) reused++
+        known.add(item.id)
+      }
+      if (reused) notify.info({ title: `已复用会话中的 ${reused} 项` })
+      notifyAttachmentsChanged(sessionId, created, importedPaths, { projectPaths: [...projectPaths] })
       if (skipped.length > 0) {
-        setAttachmentError(`已跳过超过 20MB 的文件：${skipped.join('、')}`)
+        notify.warn({ title: `已跳过超过 20MB 的文件：${skipped.join('、')}` })
+      }
+      if (failed.length) {
+        notify.error({ title: '部分附件添加失败', description: failed.join('；'), durationMs: 6000 })
       }
     } catch (cause) {
-      // Preserve any files already imported before a later one failed.
-      if (created.length > 0 && targetSessionId) recordAttachments(targetSessionId, created)
-      setAttachmentError(cause instanceof Error ? cause.message : '添加附件失败')
+      notify.error({ title: cause instanceof Error ? cause.message : '添加附件失败', durationMs: 6000 })
     } finally {
       setAttachmentBusy(false)
     }
@@ -1533,7 +1701,7 @@ export function ChatView(): React.JSX.Element {
     (!activeSession || activeSession.projectId === activeProject?.id) ? activeProject : null
   const checks = project ? verification[project.id] ?? [] : []
   const running = status === 'streaming' || status === 'running'
-  const plain = !pendingAttachments.length && !pickedDrafts.length && !quoteDrafts.length && !referenced.length
+  const plain = !inline.length && !pickedDrafts.length && !quoteDrafts.length && !referenced.length
   const [steering, setSteering] = useState(false)
   const queueState = useTurnQueue(draftKey, status,
     !!draftSessionId && !childLocked && !attachmentBusy && !compacting,
@@ -1569,6 +1737,10 @@ export function ChatView(): React.JSX.Element {
       queueState.push(text)
       updateInput('')
       setMention(null)
+      return
+    }
+    if (inline.some(span => !span.known)) {
+      notify.warn({ title: '有引用已失效，请从文件面板重新拖入或移除该引用' })
       return
     }
     const references = referenced.map((entry) => entry.token)
@@ -1617,8 +1789,9 @@ export function ChatView(): React.JSX.Element {
       // 没有点选元素时不传第 5 个参数：调用形状保持原样。
       // 只选了元素没打字时，给模型一句最小说明；气泡里显示的是元素 chip，
       // 不需要用户看到这句自动补的话。
+      const messageText = originDraftKey ? expandFiles(text, selected) : text
       const outgoing =
-        text ||
+        messageText ||
         (drafts.length > 1
           ? `看看这 ${drafts.length} 处元素（页面上已按 1、2、3 标注）。`
           : drafts.length === 1
@@ -1651,7 +1824,7 @@ export function ChatView(): React.JSX.Element {
         markConsulting(
           appendUserTurn(
             state,
-            text,
+            messageText,
             pendingId,
             attachments,
             elementRefs,
@@ -1725,18 +1898,7 @@ export function ChatView(): React.JSX.Element {
         // 权威 modelId 覆盖它。
         adoptPendingTurn(state, pendingId, runId, selectedModelId || undefined),
       )
-      if (attachments.length > 0) {
-        const sent = new Set(attachments.map((attachment) => attachment.id))
-        setAttachmentDrafts((previous) => {
-          const next = { ...previous }
-          for (const key of [sessionId, `new:${mode}`]) {
-            if (!next[key]) continue
-            next[key] = next[key].filter((attachment) => !sent.has(attachment.id))
-          }
-          return next
-        })
-        notifyAttachmentsChanged(sessionId)
-      }
+      if (attachments.length) notifyAttachmentsChanged(sessionId)
       return true
     } catch (cause) {
       updateSessionChat(sessionId, (state) =>
@@ -2014,8 +2176,10 @@ export function ChatView(): React.JSX.Element {
                     ) : (
                       ''
                     )
-                  ) : message.text ? (
-                    message.text
+                  ) : message.text || message.attachments?.length ? (
+                    <MessageFiles text={message.text} attachments={message.attachments}
+                      sessionId={activeSessionId ?? ''} projectId={activeProject?.id} byPath={byPath} external={external}
+                      onOpen={openMessageFile} onPreview={setGallery} />
                   ) : (message.pickedElements?.length ?? 0) > 0 ? (
                     // 只选了元素没打字：气泡里给一句说明，别留一片空白。
                     <span className="message-text-muted">看这个元素</span>
@@ -2039,7 +2203,6 @@ export function ChatView(): React.JSX.Element {
                     {picked.note ? <span className="message-picked-note">{picked.note}</span> : null}
                   </div>
                 ))}
-                <MessageAttachments attachments={message.attachments} />
                 <TurnChanges
                   turnId={message.turnId}
                   changes={message.changes}
@@ -2119,7 +2282,7 @@ export function ChatView(): React.JSX.Element {
         <div
           className={`composer-card${dragging ? ' drop-active' : ''}`}
           onDragOver={(event) => {
-            if (!event.dataTransfer.types.includes('Files')) return
+            if (!event.dataTransfer.types.includes('Files') && !event.dataTransfer.types.includes(PANEL_TYPE)) return
             event.preventDefault()
             event.dataTransfer.dropEffect = 'copy'
             if (!dragging) setDragging(true)
@@ -2132,12 +2295,11 @@ export function ChatView(): React.JSX.Element {
           onDrop={(event) => {
             event.preventDefault()
             setDragging(false)
-            const files = Array.from(event.dataTransfer.files)
-            if (files.length > 0) void importFiles(files, 'drop')
+            if (event.dataTransfer.types.includes(PANEL_TYPE)) dropPanelItem()
+            else void importFiles(event.dataTransfer, 'drop')
           }}
         >
-          {pendingAttachments.length > 0 ||
-          attachmentBusy ||
+          {attachmentBusy ||
           pickedDrafts.length > 0 ||
           quoteDrafts.length > 0 ? (
             <div className="composer-chips" aria-label="本轮已选内容">
@@ -2165,26 +2327,6 @@ export function ChatView(): React.JSX.Element {
                   onSend={(text) => {
                     void sendText(text, [], [], [draft])
                   }}
-                />
-              ))}
-              {pendingAttachments.map((attachment) => (
-                <AttachmentChip
-                  key={attachment.id}
-                  sessionId={activeSessionId ?? ''}
-                  attachment={attachment}
-                  onRemove={() => removeDraftAttachment(attachment.id)}
-                  onOpen={
-                    attachment.kind === 'image'
-                      ? () =>
-                          setGallery({
-                            items: pendingImages,
-                            index: Math.max(
-                              0,
-                              pendingImages.findIndex((item) => item.id === attachment.id),
-                            ),
-                          })
-                      : undefined
-                  }
                 />
               ))}
               {attachmentBusy ? <span className="attachment-busy">正在保存附件…</span> : null}
@@ -2234,7 +2376,7 @@ export function ChatView(): React.JSX.Element {
           ) : null}
 
           <div className="composer-input">
-            {mentionEnabled ? (
+            {composerSpans.length > 0 ? (
               <div className="composer-mirror" ref={mirrorRef} aria-hidden="true">
                 {mirrorSegments.map((part, index) =>
                   part.kind === 'text' ? (
@@ -2242,9 +2384,13 @@ export function ChatView(): React.JSX.Element {
                   ) : (
                     <span
                       key={index}
+                      data-image-id={part.imageId}
+                      data-selected={part.start === selectedTag || undefined}
+                      onMouseDown={part.imageId ? event => event.preventDefault() : undefined}
+                      onClick={part.imageId ? () => previewInlineImage(part.imageId) : undefined}
                       className={part.kind === 'ref' ? 'mention-pill' : 'mention-pill is-broken'}
                     >
-                      {part.text}
+                      {part.kind === 'broken' ? part.text : <InlineFileLabel text={part.text} dir={part.dir} preview={!!part.imageId} />}
                     </span>
                   ),
                 )}
@@ -2254,11 +2400,16 @@ export function ChatView(): React.JSX.Element {
             <textarea
               ref={textareaRef}
               data-composer-input="true"
+              data-draft-key={draftKey}
+              spellCheck={false}
+              onSelect={event => alignSelection(event.currentTarget)}
+              onBeforeInput={event => alignSelection(event.currentTarget)}
               value={input}
               disabled={compacting}
               onChange={(event) => updateFromText(event.target.value, event.target.selectionStart ?? 0)}
               onScroll={(event) => syncMirrorScroll(event.currentTarget)}
-              onCompositionStart={() => {
+              onCompositionStart={event => {
+                alignSelection(event.currentTarget)
                 compositionActiveRef.current = true
                 compositionEndedAtRef.current = null
               }}
@@ -2267,6 +2418,7 @@ export function ChatView(): React.JSX.Element {
                 compositionEndedAtRef.current = performance.now()
               }}
               onKeyDown={(event) => {
+                if (!event.nativeEvent.isComposing) alignSelection(event.currentTarget)
                 if (
                   event.key === 'Enter' &&
                   isImeConfirmationKey({
@@ -2360,6 +2512,18 @@ export function ChatView(): React.JSX.Element {
                   }
                 }
 
+                if (!event.nativeEvent.isComposing && (event.key === 'Backspace' || event.key === 'Delete')) {
+                  const node = event.currentTarget
+                  const caret = node.selectionStart
+                  const index = event.key === 'Backspace' ? caret - 1 : caret
+                  const span = atomicSpans.find(item => item.start <= index && index < item.end)
+                  if (span && node.selectionEnd === caret) {
+                    event.preventDefault()
+                    node.setSelectionRange(span.start, span.end)
+                    setSelectedTag(span.start)
+                    return
+                  }
+                }
                 // 药丸是一个整体：在它内部或末尾按方向键直接跳出边界，
                 // 不要让光标一个字符一个字符地爬过 `HelloWorld.vue`。
                 if (
@@ -2391,12 +2555,16 @@ export function ChatView(): React.JSX.Element {
                   send()
                 }
               }}
-              onBlur={() => setMention(null)}
+              onFocus={event => alignSelection(event.currentTarget)}
+              onBlur={() => {
+                setSelectedTag(null)
+                setMention(null)
+              }}
               onPaste={(event) => {
-                const files = Array.from(event.clipboardData.files)
-                if (files.length > 0) {
+                alignSelection(event.currentTarget)
+                if (event.clipboardData.files.length > 0) {
                   event.preventDefault()
-                  void importFiles(files, 'paste')
+                  void importFiles(event.clipboardData, 'paste')
                   return
                 }
                 const text = event.clipboardData.getData('text/plain')
@@ -2405,7 +2573,12 @@ export function ChatView(): React.JSX.Element {
                   void pasteTextAttachment(text)
                 }
               }}
-              onClick={(event) => updateFromText(input, event.currentTarget.selectionStart ?? 0)}
+              onClick={event => {
+                const node = event.currentTarget
+                alignSelection(node)
+                if (node.selectionStart !== node.selectionEnd) return
+                if (!atomicSpans.some(span => span.end === node.selectionStart)) updateFromText(input, node.selectionStart)
+              }}
               placeholder={
                 compacting
                   ? '正在压缩上下文，完成后可继续输入'
@@ -2478,12 +2651,8 @@ export function ChatView(): React.JSX.Element {
               执行子会话不接受追加指令：计划一经确认，任务边界与授权就固定了。需要调整请在需求分析里修改计划并重新确认，或重试该任务。
             </p>
           ) : null}
-          {dragging ? <p className="composer-drop-hint">松开即可把文件加入本轮附件</p> : null}
+          {dragging ? <p className="composer-drop-hint">{mode === 'agent' ? '松开以添加文件或引用文件夹' : '松开以添加文件'}</p> : null}
         </div>
-
-        {attachmentError ? (
-          <div className="alert error attachment-error">{attachmentError}</div>
-        ) : null}
       </div>
 
       {gallery && activeSessionId ? (
@@ -2597,5 +2766,20 @@ function PickedDraftCard({
         />
       </div>
     </div>
+  )
+}
+
+function InlineFileLabel({ text, dir, preview }: { text: string; dir?: boolean; preview: boolean }): React.JSX.Element {
+  const quoted = /^@[「【]/.test(text)
+  const name = quoted ? text.slice(2, -1) : text.slice(1)
+  return (
+    <>
+      <span className="mention-symbol">
+        {text.slice(0, quoted ? 2 : 1)}
+        <FileIcon name={name.replace(/ · [0-9]+$/, '')} isDir={!!dir} />
+      </span>
+      <span className="mention-filename">{name}</span>
+      {quoted && <span className="mention-symbol mention-preview">{text.slice(-1)}{preview && <SearchIcon />}</span>}
+    </>
   )
 }

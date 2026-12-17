@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MAX_REFERENCES } from '@nioma/protocol'
-import { planDrop, type DropCandidate } from './reference-drop'
+import { planDrop, projectDropPath, type DropCandidate } from './reference-drop'
 
 const LIMITS = { maxBytes: 20 * 1024 * 1024, existingRefs: 0, maxReferences: MAX_REFERENCES }
 
@@ -77,4 +77,20 @@ describe('planDrop', () => {
     expect(plan.uploads).toEqual(['/a/one.md', '/a/two.md'])
     expect(plan.references).toEqual(['/a/dir'])
   })
+})
+
+it('checks root boundaries and keeps outside files distinct', () => {
+  expect(projectDropPath('/p/.husky', '/p')).toBe('.husky')
+  expect(projectDropPath('/p2/.husky', '/p')).toBeNull()
+  expect(projectDropPath('/p/../logo.png', '/p')).toBeNull()
+  expect(projectDropPath('/elsewhere/logo.png', '/p')).toBeNull()
+  expect(projectDropPath('C:\\p\\src\\index.html', 'C:\\p')).toBe('src/index.html')
+})
+
+it('reuses an existing directory even at the reference limit', () => {
+  const plan = planDrop([dir('/shared'), dir('/shared')], {
+    ...LIMITS, existingRefs: MAX_REFERENCES, existingPaths: new Set(['/shared']),
+  })
+  expect(plan.references).toEqual(['/shared'])
+  expect(plan.rejected).toEqual([])
 })

@@ -4817,7 +4817,7 @@ body.is-resizing .workspace {
   z-index: 1;
 }
 
-/* 输入框内联引用高亮：镜像层只画药丸背景，文字颜色透明、不接收事件。
+/* 有引用时镜像层绘制正文，textarea 负责光标、选区和输入。
    字体、行高、内边距、换行规则必须和 textarea 完全一致，否则药丸会错位。 */
 .composer-input {
   position: relative;
@@ -4831,7 +4831,7 @@ body.is-resizing .workspace {
   inset: 0;
   overflow: hidden;
   padding: 4px 2px;
-  color: transparent;
+  color: var(--text);
   font: inherit;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -4840,33 +4840,78 @@ body.is-resizing .workspace {
   user-select: none;
 }
 
-/* 药丸底色用渐变停靠点画，左右各内缩 2px：
-   - 不能用 padding/margin，它们会推动后续文字，和 textarea 的排版错开；
-   - 不能用外扩 box-shadow，2px 的扩散会把两枚引用之间的空格吃光，
-     两枚药丸糊成一整条；
-   - 不能用绝对定位的伪元素，长路径换行时它只算一个盒子，
-     会横跨两行画出一大块；
-   - 不能用 background-size 收窄，行内元素的百分比高度不按行盒解析，
-     底色会被压成一条细带。
-   渐变停靠点跟着行片段走：换行时每行各画一段，文字位置不变，两枚引用
-   之间还留出可见的缝。 */
+.composer-mirror + textarea {
+  color: transparent;
+  caret-color: var(--text);
+}
+
+.composer-mirror + textarea::selection {
+  color: transparent;
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.mention-symbol {
+  position: relative;
+  color: transparent;
+}
+
+.mention-symbol > svg {
+  color: var(--ref-color);
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 0.92em;
+  height: 0.92em;
+}
+
 .composer-mirror .mention-pill {
-  border-radius: 6px;
-  background-image: linear-gradient(
-    to right,
-    transparent 0 2px,
-    color-mix(in srgb, var(--accent) 34%, transparent) 2px calc(100% - 2px),
-    transparent calc(100% - 2px)
-  );
+  --ref-color: var(--text-secondary);
+  background: color-mix(in srgb, var(--ref-color) 12%, var(--bg-input));
+  border-radius: 5px;
+  padding-block: 1px;
+  box-decoration-break: clone;
+}
+
+.composer-mirror .mention-pill[data-image-id] {
+  --ref-color: var(--code-literal);
+  /* 换行片段、内边距与子图标共用同一热区。 */
+  position: relative;
+  z-index: 2;
+  pointer-events: auto;
+}
+
+/* 图片热区与叠在同一位置的编辑层共用光标。离开后交回 textarea 的文本光标。 */
+.composer-mirror .mention-pill[data-image-id],
+.composer-mirror:has([data-image-id]:hover) + textarea {
+  cursor: url('./assets/zoom-in.svg') 9 9, zoom-in;
+}
+
+.composer-mirror .mention-pill[data-image-id] * {
+  pointer-events: none;
+}
+
+.mention-symbol.mention-preview > svg {
+  inset-block: 0;
+  margin-block: auto;
+  transform: translateX(-50%);
+  width: 0.8em;
+  height: 0.8em;
+}
+
+/* 仅选中单枚引用时隐藏矩形原生底色，跨正文选区仍沿用系统高亮。 */
+.composer-mirror:has(.mention-pill[data-selected]) + textarea::selection {
+  background: transparent;
+}
+
+.composer-mirror .mention-pill[data-selected] {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-input));
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .composer-mirror .mention-pill.is-broken {
-  background-image: linear-gradient(
-    to right,
-    transparent 0 2px,
-    color-mix(in srgb, var(--danger-text) 42%, transparent) 2px calc(100% - 2px),
-    transparent calc(100% - 2px)
-  );
+  text-decoration: underline wavy var(--danger-text);
+  text-underline-offset: 2px;
 }
 
 /* Locked while a compaction is running: the draft stays visible but cannot be
@@ -5004,33 +5049,72 @@ body.is-resizing .workspace {
 }
 
 .composer-drop-hint {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
   margin: 0;
+  padding: 12px;
+  border-radius: inherit;
+  background: linear-gradient(var(--bg-info-soft), var(--bg-info-soft)), var(--bg-input);
   color: var(--accent);
-  font-size: 11px;
+  font-size: 14px;
   text-align: center;
+}
+
+.message-text .message-file-label {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  gap: 5px;
+  max-width: 100%;
+  border: 0;
+  border-radius: 5px;
+  padding: 1px 6px;
+  background: color-mix(in srgb, var(--text-secondary) 12%, var(--bg-input));
+  font: inherit;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.message-text .message-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message-text .message-thumbnail {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: 5px 0;
+}
+
+.message-text .message-thumbnail .ui-button {
+  display: flex;
+  padding: 0;
+  border: 0;
+  max-width: 100%;
+  border-radius: 9px;
+  overflow: hidden;
+  background: var(--bg-input);
+  cursor: url('./assets/zoom-in.svg') 9 9, zoom-in;
+}
+
+.message-thumbnail img {
+  display: block;
+  max-width: min(100%, 320px);
+  max-height: 220px;
+  object-fit: contain;
 }
 
 .message-attachments {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-}
-
-.message-attachments {
   margin-top: 7px;
-}
-
-.message-attachment {
-  max-width: 100%;
-  padding: 3px 8px;
-  overflow: hidden;
-  border: 1px solid var(--border-soft);
-  border-radius: 6px;
-  color: var(--text-secondary);
-  background: var(--bg-panel);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .attachment-thumb {
@@ -5115,10 +5199,6 @@ body.is-resizing .workspace {
   align-self: center;
   color: var(--text-muted);
   font-size: 11px;
-}
-
-.attachment-error {
-  margin: 0;
 }
 
 .model-picker {
@@ -6156,6 +6236,11 @@ body.is-resizing .workspace {
   display: flex;
   align-items: center;
   width: 100%;
+}
+
+.conversation-attachment-row > .tree-row-hit {
+  /* 名称自身负责省略，避免按钮的全局圆角裁掉右侧只读徽标。 */
+  border-radius: 0;
 }
 
 .conversation-attachment-row > .tree-row-hit,

@@ -211,3 +211,12 @@ describe('generated mentions', () => {
     ])
   })
 })
+
+it('resolves a quoted project path including spaces and Chinese characters', () => {
+  const path = '说明 文档/demo.ts'
+  const { byPath } = flattenTree([{ path, type: 'file', name: 'demo.ts' }])
+  const text = '查看 @【说明 文档/demo.ts】 再总结'
+  expect(resolveMentions(text, byPath).resolved.map(entry => entry.path)).toEqual([path])
+  const span = mentionSpans(text, byPath)[0]!
+  expect(text.slice(span.start, span.end)).toBe('@【说明 文档/demo.ts】')
+})

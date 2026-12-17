@@ -1,3 +1,4 @@
+import { draftFileRefs, type InlineFile } from '../lib/composer-files'
 import { dropTurnQueueAtom } from './turn-queues'
 import { atom } from 'jotai'
 import { activeSessionIdAtom } from './session-atoms'
@@ -238,6 +239,7 @@ export function clampSidebarWidth(width: number, viewportWidth: number): number 
  * 所以重启后第一帧就是上次没发出去的内容，不存在“先空一帧再填回来”。
  * 之后的修改留在内存里，并以 400ms 防抖写回主进程。
  */
+export const inlineFilesAtom = atom<Record<string, InlineFile[]>>({})
 export const draftsAtom = atom<Record<string, string>>(initialDrafts(preloadedPrefs()))
 
 /**
@@ -247,6 +249,11 @@ export const draftsAtom = atom<Record<string, string>>(initialDrafts(preloadedPr
 export const dropComposerDraftAtom = atom(null, (_get, set, sessionId: string) => {
   set(draftsAtom, (previous) => {
     if (!(sessionId in previous)) return previous
+    const next = { ...previous }
+    delete next[sessionId]
+    return next
+  })
+  set(inlineFilesAtom, previous => {
     const next = { ...previous }
     delete next[sessionId]
     return next
@@ -270,7 +277,7 @@ export const restoreComposerDraftAtom = atom(
     if (!input.value) return
     if ((get(draftsAtom)[input.key] ?? '').trim()) return
     set(draftsAtom, (previous) => ({ ...previous, [input.key]: input.value }))
-    persistDraft(input.key, input.value)
+    persistDraft(input.key, input.value, draftFileRefs(input.value, get(inlineFilesAtom)[input.key] ?? []))
   },
 )
 
@@ -291,7 +298,7 @@ export const mergeComposerDraftAtom = atom(
           ? existing
           : `${input.value}\n${existing}`
     set(draftsAtom, (previous) => ({ ...previous, [input.key]: next }))
-    persistDraft(input.key, next)
+    persistDraft(input.key, next, draftFileRefs(next, get(inlineFilesAtom)[input.key] ?? []))
   },
 )
 

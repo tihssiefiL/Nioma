@@ -98,6 +98,7 @@ export function registerUiIpc(store: UiPrefsStore, hooks: UiIpcHooks = {}): void
       ...(prefs.quitMode !== undefined ? { quitMode: prefs.quitMode } : {}),
       ...(prefs.quitHoldMs !== undefined ? { quitHoldMs: prefs.quitHoldMs } : {}),
       // 草稿一起带下去：重启后首帧就能画出未发送的内容，不用等一次异步读。
+      ...(prefs.composerDraftFiles ? { composerDraftFiles: prefs.composerDraftFiles } : {}),
       ...(prefs.composerDrafts !== undefined ? { composerDrafts: prefs.composerDrafts } : {}),
       ...(prefs.shortcuts !== undefined ? { shortcuts: prefs.shortcuts } : {}),
       // 上次在看的模式/项目/会话一起带下去：首帧就能选中同一个视图，
@@ -135,10 +136,10 @@ export function registerUiIpc(store: UiPrefsStore, hooks: UiIpcHooks = {}): void
   })
 
   // 草稿是边打字边写的：渲染层已经防抖，主进程只做校验和落盘。
-  ipcMain.handle(UI_IPC.SET_DRAFT, (_event, key: unknown, text: unknown): void => {
+  ipcMain.handle(UI_IPC.SET_DRAFT, (_event, key: unknown, text: unknown, files: unknown): void => {
     if (!isComposerDraftKey(key)) throw new Error('无效的草稿键')
     if (typeof text !== 'string') throw new Error('无效的草稿内容')
-    store.setComposerDraft(key, text)
+    store.setComposerDraft(key, text, files)
   })
 
   // 单个会话的阅读位置：滚动时高频触发，只回传一个数而不是整张表。

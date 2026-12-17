@@ -1,3 +1,4 @@
+import { folderChain, useFolderTarget } from '../lib/folder-reveal'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
 import type {
@@ -8,7 +9,7 @@ import type {
 } from '@nioma/protocol'
 import { MAX_REFERENCES } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
-import { activeSessionIdAtom, createSessionAtom } from '../atoms/session-atoms'
+import { activeSessionIdAtom, createSessionAtom, modeAtom } from '../atoms/session-atoms'
 import {
   activatePreviewTabAtom,
   activePreviewIdAtom,
@@ -20,7 +21,7 @@ import {
   prunePreviewTabsAtom,
   referencePreviewTab,
 } from '../atoms/preview-atoms'
-import { composerReferenceAtom } from '../atoms/ui-atoms'
+import { panelDrag } from '../lib/composer-files'
 import { subscribeAgentEvents } from '../lib/agent-events'
 import {
   MAX_ATTACHMENT_BYTES,
@@ -28,7 +29,7 @@ import {
   readFileAsBase64,
   subscribeAttachmentsChanged,
 } from '../lib/attachments'
-import { planDrop, type DropCandidate } from '../lib/reference-drop'
+import { planDrop, projectDropPath, type DropCandidate } from '../lib/reference-drop'
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
 import { FileIcon } from './FileIcon'
@@ -75,6 +76,9 @@ function ReferenceAccess({ reference }: { reference: SessionReference }): React.
  * ReferenceAccess）：自带全部状态，与其它 Tab 不共享变量。
  */
 export function ConversationFiles(): React.JSX.Element {
+  const mode = useAtomValue(modeAtom)
+  const projectId = useAtomValue(activeProjectIdAtom)
+  const project = useAtomValue(projectsAtom).find(item => item.id === projectId)
   const activeSessionId = useAtomValue(activeSessionIdAtom)
   const createSession = useSetAtom(createSessionAtom)
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([])
@@ -242,7 +246,8 @@ export function ConversationFiles(): React.JSX.Element {
     event.preventDefault()
     event.stopPropagation()
     setDropActive(false)
-    if (!activeSessionId || addBusy) return
+    // 面板内部拖动在到达输入框前松手只是取消，不走系统文件导入。
+    if (!activeSessionId || addBusy || !event.dataTransfer.types.includes('Files')) return
 
     const files = Array.from(event.dataTransfer.files)
     if (files.length === 0) {
@@ -272,7 +277,18 @@ export function ConversationFiles(): React.JSX.Element {
       } satisfies DropCandidate,
     }))
 
-    const plan = planDrop(entries.map((entry) => entry.candidate), {
+    const projectPaths = new Set<string>()
+    const outside = entries.filter(({ candidate }) => {
+      const relative = projectDropPath(candidate.path, mode === 'agent' ? project?.root : undefined)
+      if (relative === null) return true
+      if (relative) projectPaths.add(relative)
+      else notify.info({ title: '当前项目根目录无需重复添加' })
+      return false
+    })
+    if (projectPaths.size) notifyAttachmentsChanged(activeSessionId, [], [], { projectPaths: [...projectPaths] })
+    if (!outside.length) return
+    const plan = planDrop(outside.map((entry) => entry.candidate), {
+      existingPaths: new Set(references.map(item => item.path)),
       maxBytes: MAX_ATTACHMENT_BYTES,
       existingRefs: references.length,
       maxReferences: MAX_REFERENCES,
@@ -294,18 +310,22 @@ export function ConversationFiles(): React.JSX.Element {
     setAddBusy(true)
     setError('')
     try {
+      const known = new Set(attachments.map(item => item.id))
+      let reused = 0
       let uploaded = 0
       for (const path of plan.uploads) {
         const file = fileByPath.get(path)
         if (!file) continue
         const data = await readFileAsBase64(file)
-        await window.nioma.attachments.createFile(
+        const item = await window.nioma.attachments.createFile(
           activeSessionId,
           data,
           file.name,
           file.type || undefined,
         )
-        uploaded += 1
+        if (known.has(item.id)) reused++
+        else uploaded++
+        known.add(item.id)
       }
       if (uploaded > 0) notifyAttachmentsChanged(activeSessionId)
 
@@ -314,11 +334,19 @@ export function ConversationFiles(): React.JSX.Element {
         const before = references.length
         const next = await window.nioma.references.addPaths(activeSessionId, plan.references)
         referenced = Math.max(0, next.length - before)
+        reused += Math.max(0, plan.references.length - referenced)
         setReferences(next)
+        if (mode === 'agent') {
+          const add = entries.filter(({ candidate }) =>
+            candidate.kind === 'dir' && plan.references.includes(candidate.path),
+          ).map(({ candidate }) => candidate.path)
+          if (add.length) notifyAttachmentsChanged(activeSessionId, [], add)
+        }
       }
 
       setRefreshAt(Date.now())
       const parts: string[] = []
+      if (reused) parts.push(`已复用会话中的 ${reused} 项`)
       if (uploaded > 0) parts.push(`已添加 ${uploaded} 个文件`)
       if (referenced > 0) parts.push(`已引用 ${referenced} 个路径`)
       const rejected = plan.rejected.length
@@ -348,6 +376,7 @@ export function ConversationFiles(): React.JSX.Element {
     setError('')
     try {
       setReferences(await window.nioma.references.remove(activeSessionId, reference.id))
+      notifyAttachmentsChanged(activeSessionId, [], [], { removedPath: reference.path })
       setRefTrees({})
       setRefExpanded(new Set())
       prunePreviews(
@@ -365,6 +394,25 @@ export function ConversationFiles(): React.JSX.Element {
       setAddBusy(false)
     }
   }
+
+  const generatedFolder = useFolderTarget('generated', activeSessionId, setExpanded)
+  const refFolder = useFolderTarget('reference', activeSessionId, setRefExpanded)
+  const requested = refFolder.target
+  useEffect(() => {
+    if (!requested?.referenceId || !activeSessionId) return
+    const id = requested.referenceId
+    let cancelled = false
+    const paths = new Set(['', ...folderChain(requested.path)])
+    void Promise.all([...paths].map(async path => {
+      const children = await window.nioma.references.tree(activeSessionId, id, path)
+      return [id + '\0' + path, children] as const
+    })).then(rows => {
+      if (!cancelled) setRefTrees(current => ({ ...current, ...Object.fromEntries(rows) }))
+    }).catch(cause => {
+      if (!cancelled) notify.warn({ title: '无法展开文件夹', description: formatIpcError(cause) })
+    })
+    return () => { cancelled = true }
+  }, [requested, activeSessionId])
 
   async function toggleReferenceDir(reference: SessionReference, subPath: string): Promise<void> {
     if (!activeSessionId) return
@@ -520,7 +568,11 @@ export function ConversationFiles(): React.JSX.Element {
         const open = expanded.has(node.path)
         return (
           <div key={node.path}>
-            <div className="tree-row dir" style={{ paddingLeft: 8 + depth * 12 }}>
+            <div
+              ref={open && generatedFolder.target?.path === node.path ? generatedFolder.reveal : undefined}
+              className="tree-row dir" style={{ paddingLeft: 8 + depth * 12 }}
+              {...panelDrag({ kind: 'generated', sessionId: activeSessionId, path: node.path })}
+            >
               <button
                 type="button"
                 className="tree-row-hit"
@@ -557,7 +609,10 @@ export function ConversationFiles(): React.JSX.Element {
         )
       }
       return (
-        <div key={node.path} data-path={node.path} className="tree-row file generated-file-row">
+        <div
+          key={node.path} data-path={node.path} className="tree-row file generated-file-row"
+          {...panelDrag({ kind: 'generated', sessionId: activeSessionId, path: node.path })}
+        >
           <button
             type="button"
             className={[
@@ -622,7 +677,12 @@ export function ConversationFiles(): React.JSX.Element {
 
       return (
         <div key={childKey}>
-          <div className={`tree-row file conversation-attachment-row${entry.permissions.readable ? '' : ' unreadable'}`}>
+          <div
+            ref={expanded && requested?.referenceId === reference.id && requested.path === entry.path && refTrees[childKey]
+              ? refFolder.reveal : undefined}
+            className={`tree-row file conversation-attachment-row${entry.permissions.readable ? '' : ' unreadable'}`}
+            {...panelDrag({ kind: 'reference', sessionId: activeSessionId, path: reference.path + '/' + entry.path, isDir: entry.type === 'dir' })}
+          >
             <button
               type="button"
               className={['tree-row-hit', opened ? 'open' : '', expanded ? 'expanded' : '']
@@ -669,6 +729,9 @@ export function ConversationFiles(): React.JSX.Element {
     return (
       <div key={reference.id}>
         <div
+          ref={expanded && requested?.referenceId === reference.id && !requested.path && refTrees[key]
+            ? refFolder.reveal : undefined}
+          {...panelDrag({ kind: 'reference', sessionId: activeSessionId, path: reference.path, isDir: reference.kind === 'dir' })}
           className={[
             'tree-row file conversation-attachment-row',
             reference.available === false ? 'missing' : '',
@@ -771,7 +834,10 @@ export function ConversationFiles(): React.JSX.Element {
           ) : (
             <div className="conversation-file-list">
               {attachments.map((attachment) => (
-                <div key={attachment.id} className="tree-row file conversation-attachment-row">
+                <div
+                  key={attachment.id} className="tree-row file conversation-attachment-row"
+                  {...panelDrag({ kind: 'attachment', sessionId: activeSessionId, item: attachment })}
+                >
                   <button
                     type="button"
                     className={[

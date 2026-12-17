@@ -4,6 +4,10 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { getDefaultStore } from 'jotai'
 import type { ChannelPublic, SessionInfo } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
+import { activePreviewIdAtom } from '../atoms/preview-atoms'
+import { sidePanelTabAtom, draftsAtom, sidePanelCollapsedAtom } from '../atoms/ui-atoms'
+import { folderTargetAtom } from '../lib/folder-reveal'
+import { FilesTab } from './FilesTab'
 import { sessionChatsAtom } from '../atoms/chat-atoms'
 import { quoteDraftsStoreAtom } from '../atoms/quote-drafts'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
@@ -94,13 +98,19 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
       mcp: { list: vi.fn(async () => ({ servers: [], sessionChoices: [] })) },
       skills: { list: vi.fn(async () => []) },
       files: {
+        getPathForFile: vi.fn((file: File) => '/tmp/project/' + file.name),
         // @ 引用需要项目文件树；不绑定项目时 picker 不会打开。
         tree: vi.fn(async () => [
           { name: 'main.ts', path: 'src/main.ts', type: 'file' },
+          { name: 'asset.png', path: 'asset.png', type: 'file' },
+          { name: '.husky', path: '.husky', type: 'dir', children: [
+            { name: 'pre-commit', path: '.husky/pre-commit', type: 'file' },
+          ] },
         ]),
         onChanged: vi.fn(() => () => undefined),
       },
       attachments: {
+        preview: vi.fn(async () => ({})),
         // 改动文件点击开预览需要生成目录根；测试里给一个固定路径即可。
         generatedRoot: vi.fn(async () => '/tmp/generated'),
         generatedTree: vi.fn(async () => []),
@@ -440,19 +450,123 @@ describe('ChatView selection quotes', () => {
 })
 
 describe('ChatView attachments', () => {
+  it('renders a historical image alias once, in place, and previews the original ID', async () => {
+    installBridge()
+    const chat = createSessionChat()
+    chat.loaded = true
+    chat.messages = [{
+      id: 'u-t1', role: 'user', turnId: 't1', text: '@「logo.png · 3」 这是啥',
+      attachments: [{ id: 'logo3', name: 'logo.png', kind: 'image', mimeType: 'image/png',
+        source: 'upload', size: 32, createdAt: 1 }],
+    }]
+    getDefaultStore().set(sessionChatsAtom, new Map([['s1', chat]]))
+    const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB'
+    vi.mocked(window.nioma.attachments.preview).mockResolvedValueOnce({
+      attachment: chat.messages[0]!.attachments![0]!, data,
+    } as Awaited<ReturnType<typeof window.nioma.attachments.preview>>)
+    const { container } = render(<ChatView />)
+    expect((await screen.findByAltText('logo.png')).getAttribute('src')).toBe('data:image/png;base64,' + data)
+    expect(container.querySelector('.message.user .message-text')?.textContent).toBe(' 这是啥')
+    expect(container.querySelector('.message-attachments')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '预览图片：logo.png' }))
+    expect(await screen.findByRole('dialog', { name: '附件大图预览' })).toBeTruthy()
+    expect(window.nioma.attachments.preview).toHaveBeenCalledWith('s1', 'logo3')
+  })
+
+  it('opens sent files in the side panel and reveals a dot folder in the project tree', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(projectsAtom, [{ id: 'p1', name: 'demo', root: '/tmp/project', createdAt: 1, updatedAt: 1 }])
+    store.set(activeProjectIdAtom, 'p1')
+    const chat = createSessionChat()
+    chat.loaded = true
+    chat.messages = [{
+      id: 'u-t1', role: 'user', text: '@.husky 这是啥 @src/main.ts 对比 @「note.md」 @asset.png',
+      attachments: [{ id: 'a1', name: 'note.md', kind: 'file', mimeType: 'text/plain',
+        source: 'upload', size: 32, createdAt: 1 }],
+    }]
+    store.set(sessionChatsAtom, new Map([['s1', chat]]))
+    store.set(sidePanelCollapsedAtom, true)
+    store.set(sidePanelTabAtom, 'git')
+    render(<><ChatView /><FilesTab /></>)
+    const dir = await screen.findByLabelText('定位文件夹：.husky')
+    expect(screen.getByAltText('asset.png').getAttribute('src')).toContain('nioma-media://')
+    fireEvent.click(screen.getByLabelText('打开图片：asset.png'))
+    expect(store.get(activePreviewIdAtom)).toBe('project\0p1\0asset.png')
+    fireEvent.click(screen.getByLabelText('打开文件：note.md'))
+    expect(store.get(activePreviewIdAtom)).toBe('attachment\0s1\0a1')
+    expect(store.get(sidePanelCollapsedAtom)).toBe(false)
+    fireEvent.click(screen.getByLabelText('打开文件：main.ts'))
+    expect(store.get(activePreviewIdAtom)).toBe('project\0p1\0src/main.ts')
+    fireEvent.click(dir)
+    expect(store.get(sidePanelTabAtom)).toBe('files')
+    expect(store.get(activePreviewIdAtom)).toBeNull()
+    expect(await screen.findByText('pre-commit')).toBeTruthy()
+    store.set(folderTargetAtom, null)
+  })
+
+  it('references project drops without copying files or granting directory access', async () => {
+    const { send } = installBridge()
+    const store = getDefaultStore()
+    store.set(projectsAtom, [{ id: 'p1', name: 'demo', root: '/tmp/project', createdAt: 1, updatedAt: 1 }])
+    store.set(activeProjectIdAtom, 'p1')
+    store.set(draftsAtom, {})
+    const list = window.nioma.attachments.list
+    const { container } = render(<ChatView />)
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    const files = [new File([], '.husky'), new File([], 'src/main.ts')]
+    const items = files.map((_, i) => ({ kind: 'file', webkitGetAsEntry: () => ({ isDirectory: !i }) }))
+    fireEvent.drop(container.querySelector('.composer-card')!, { dataTransfer: { types: ['Files'], files, items } })
+    await waitFor(() => expect(input.value).toBe('@src/main.ts @.husky '))
+    await waitFor(() => expect(container.querySelectorAll('.mention-pill:not(.is-broken)')).toHaveLength(2))
+    expect(list).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByLabelText('发送'))
+    await waitFor(() => expect(send).toHaveBeenCalledWith('@src/main.ts @.husky', 's1', ['src/main.ts', '.husky'], []))
+  })
+
+  it('keeps folder paths from the drop notification and protects the token', async () => {
+    installBridge()
+    render(<ChatView />)
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    const { notifyAttachmentsChanged } = await import('../lib/attachments')
+    notifyAttachmentsChanged('s1', [], ['/tmp/项目.目录'])
+    await waitFor(() => expect(input.value).toContain('@「项目.目录」'))
+    input.setSelectionRange(3, 3)
+    fireEvent.click(input)
+    expect(input.selectionStart).toBe(0)
+    fireEvent.click(await screen.findByLabelText('发送'))
+    await waitFor(() => expect(window.nioma.agent.send).toHaveBeenCalledWith('@"/tmp/项目.目录"', 's1', [], []))
+  })
+
   it('adds a picked attachment to this turn and removes it again', async () => {
     installBridge()
     render(<ChatView />)
 
-    await screen.findByPlaceholderText(/输入任务/)
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: '阅读并总结' } })
+    input.setSelectionRange(2, 2)
     fireEvent.click(await screen.findByLabelText('添加附件'))
+    await waitFor(() => expect(input.value).toBe('阅读 @「note.md」 并总结'))
+    const caret = input.value.indexOf('」') + 1
+    input.setSelectionRange(caret, caret)
+    fireEvent.keyDown(input, { key: 'Backspace' })
+    expect(input.value.slice(input.selectionStart, input.selectionEnd)).toBe('@「note.md」')
+    // jsdom 不执行原生按键默认动作，模拟删除选区后的 input。
+    fireEvent.change(input, { target: { value: input.value.slice(0, input.selectionStart) + input.value.slice(input.selectionEnd) } })
+    expect(input.value).toBe('阅读  并总结')
+    fireEvent.click(await screen.findByLabelText('发送'))
+    await waitFor(() => expect(window.nioma.agent.send).toHaveBeenCalledWith('阅读  并总结', 's1', [], []))
+  })
 
-    // 选中的附件进入本轮清单。
-    expect(await screen.findByText(/note\.md/)).toBeTruthy()
-
-    fireEvent.click(screen.getByLabelText('从本轮移除附件：note.md'))
-
-    // 移除后不再出现在清单里，也不该把空壳留在输入区。
-    await waitFor(() => expect(screen.queryByText(/note\.md/)).toBeNull())
+  it('sends one attachment ID even when referenced in two instructions', async () => {
+    const { send } = installBridge()
+    render(<ChatView />)
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    fireEvent.click(await screen.findByLabelText('添加附件'))
+    await waitFor(() => expect(input.value).toContain('@「note.md」'))
+    const text = '阅读 @「note.md」 再总结 @「note.md」'
+    fireEvent.change(input, { target: { value: text } })
+    fireEvent.click(await screen.findByLabelText('发送'))
+    await waitFor(() => expect(send).toHaveBeenCalledWith(text, 's1', [], ['a1']))
   })
 })

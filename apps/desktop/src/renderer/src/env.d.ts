@@ -116,6 +116,7 @@ import type {
   TodoItem,
   TurnRecord,
   TurnThinking,
+  DraftFileRef,
   UiBootstrap,
   UiPrefs,
   UiPrefsPatch,
@@ -519,7 +520,7 @@ declare global {
         get(): Promise<UiPrefs>
         set(patch: UiPrefsPatch): Promise<UiPrefs>
         /** 单个输入框草稿落盘；空文本删除这个桶。 */
-        setDraft(draftKey: string, text: string): Promise<void>
+        setDraft(draftKey: string, text: string, files?: DraftFileRef[]): Promise<void>
         /** 某个会话的阅读位置落盘；`null` 删除这条记录。 */
         setScroll(sessionId: string, top: number | null): Promise<void>
         /** 主进程改了偏好（菜单栏 ⌘+ / ⌘-）后推送；返回取消订阅。 */

@@ -39,25 +39,45 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-export function notifyAttachmentsChanged(sessionId: string, items?: AttachmentInfo[]): void {
+interface AttachmentChange {
+  sessionId: string
+  items?: AttachmentInfo[]
+  paths?: string[]
+  projectPaths?: string[]
+  removedPath?: string
+}
+
+export function notifyAttachmentsChanged(sessionId: string, items?: AttachmentInfo[], paths?: string[], options?: Pick<AttachmentChange, 'removedPath' | 'projectPaths'>): void {
   window.dispatchEvent(
-    new CustomEvent(ATTACHMENTS_CHANGED_EVENT, { detail: { sessionId, ...(items ? { items } : {}) } }),
+    new CustomEvent(ATTACHMENTS_CHANGED_EVENT, { detail: { sessionId, items, paths, ...options } }),
   )
 }
 
 export function subscribeAttachmentsChanged(
   sessionId: string | null,
-  listener: (detail: { sessionId: string; items?: AttachmentInfo[] }) => void,
+  listener: (detail: AttachmentChange) => void,
 ): () => void {
   const handler = (event: Event): void => {
-    const detail = (event as CustomEvent<{ sessionId?: string; items?: AttachmentInfo[] }>).detail
+    const detail = (event as CustomEvent<AttachmentChange>).detail
     if (!detail?.sessionId) return
     // A null subscription is global; a session-scoped subscription only
     // receives its own updates. Listeners that only refresh can ignore detail.
     if (sessionId === null || detail.sessionId === sessionId) {
-      listener({ sessionId: detail.sessionId, ...(detail.items ? { items: detail.items } : {}) })
+      listener(detail)
     }
   }
   window.addEventListener(ATTACHMENTS_CHANGED_EVENT, handler)
   return () => window.removeEventListener(ATTACHMENTS_CHANGED_EVENT, handler)
+}
+
+// 在粘贴或拖放事件结束前读取 entry，不能用文件大小判断目录（空文件也是 0 B）。
+export function splitTransferFiles(transfer: DataTransfer): { files: File[]; directories: File[] } {
+  const items = Array.from(transfer.items ?? []).filter((item) => item.kind === 'file')
+  const files: File[] = []
+  const directories: File[] = []
+  Array.from(transfer.files).forEach((file, index) => {
+    if (items[index]?.webkitGetAsEntry?.()?.isDirectory) directories.push(file)
+    else files.push(file)
+  })
+  return { files, directories }
 }

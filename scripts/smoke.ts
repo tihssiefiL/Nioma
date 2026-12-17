@@ -222,9 +222,9 @@ try {
   await page.locator('.composer textarea').fill('')
   await page.locator('.composer-send:disabled').waitFor({ timeout: 10_000 })
 
-  // Attachment paths: pasted images render thumbnails, a dropped file renders
-  // a file chip, and both live in the same strip as @ references. Everything
-  // is removed afterwards so later steps stay clean.
+  const composer = page.locator('.composer textarea')
+  const inlineRefs = page.locator('.composer-mirror .mention-pill')
+  await composer.fill('')
   // A real (visible) PNG keeps the gallery screenshots meaningful: a 1x1
   // fixture would render as an indistinct dot and hide layout problems.
   const samplePng = (await page.evaluate(`(() => {
@@ -258,9 +258,9 @@ try {
     )
   }
   await pasteImage('smoke-paste.png')
-  await page.locator('.attachment-thumb[title*="smoke-paste.png"] img').waitFor({ timeout: 10_000 })
+  await inlineRefs.filter({ hasText: 'smoke-paste.png' }).waitFor({ timeout: 10_000 })
   await pasteImage('smoke-paste-2.png')
-  await page.locator('.attachment-thumb[title*="smoke-paste-2.png"] img').waitFor({ timeout: 10_000 })
+  await inlineRefs.filter({ hasText: 'smoke-paste-2.png' }).waitFor({ timeout: 10_000 })
   await page.locator('.composer-card').evaluate((element) => {
     const transfer = new DataTransfer()
     transfer.items.add(
@@ -275,17 +275,32 @@ try {
       new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }),
     )
   })
-  await page.locator('.attachment-chip', { hasText: 'smoke-drop.txt' }).waitFor({ timeout: 10_000 })
-  const stripThumbs = await page.locator('.composer-chips .attachment-thumb').count()
-  const stripFiles = await page.locator('.composer-chips .attachment-chip').count()
-  if (stripThumbs !== 2 || stripFiles !== 1) {
-    throw new Error(`expected 2 thumbnails and 1 file chip in one strip, got ${stripThumbs}/${stripFiles}`)
-  }
+  await inlineRefs.filter({ hasText: 'smoke-drop.txt' }).waitFor({ timeout: 10_000 })
+  if ((await inlineRefs.count()) !== 3) throw new Error('expected three inline references')
   await page.screenshot({ path: '.temp/composer-attachments.png' })
 
-  // Gallery: the thumbnail opens a full-screen review that pages with arrows
-  // and closes with Esc, without touching the pending attachments.
-  await page.getByRole('button', { name: '查看大图：smoke-paste.png', exact: true }).click()
+  // Click the first inline image to open its gallery.
+  const firstImageTag = inlineRefs.filter({ hasText: 'smoke-paste.png' })
+  async function checkPreviewCursor(x: number): Promise<void> {
+    // 每次都先回到正文，避免只验证第一次进入标签时的 CSS。
+    await composer.hover({ position: { x: 6, y: 40 } })
+    await page.waitForFunction(() => {
+      const field = document.querySelector('.composer textarea:hover')
+      return field && getComputedStyle(field).cursor === 'text'
+    }, undefined, { timeout: 3000 })
+    await firstImageTag.hover({ position: { x, y: 10 } })
+    const hit = await firstImageTag.evaluate(node => {
+      const cursor = getComputedStyle(node).cursor
+      const field = document.querySelector('.composer textarea')
+      return node.matches(':hover') && cursor.startsWith('url(') && cursor.endsWith('zoom-in') &&
+        field && getComputedStyle(field).cursor === cursor
+    })
+    if (!hit) throw new Error('图片标签重新悬停时未切换放大镜光标')
+  }
+  for (const x of [4, 36, (await firstImageTag.boundingBox())!.width - 5]) {
+    await checkPreviewCursor(x)
+  }
+  await firstImageTag.click()
   await page.getByRole('dialog', { name: '附件大图预览' }).waitFor({ timeout: 10_000 })
   await page.locator('.lightbox-image').waitFor({ timeout: 10_000 })
   await page.waitForFunction(
@@ -382,27 +397,82 @@ try {
   )
   await page.keyboard.press('Escape')
   await page.getByRole('dialog', { name: '附件大图预览' }).waitFor({ state: 'detached', timeout: 10_000 })
-  if ((await page.locator('.attachment-thumb').count()) !== 2) {
+  await checkPreviewCursor(14)
+  // The icon and the filename are both single-click targets.
+  await firstImageTag.click({ position: { x: 14, y: 10 } })
+  await page.getByRole('dialog', { name: '附件大图预览' }).waitFor({ timeout: 5000 })
+  await page.keyboard.press('Escape')
+  await page.getByRole('dialog', { name: '附件大图预览' }).waitFor({ state: 'detached' })
+  if ((await inlineRefs.count()) !== 3) {
     throw new Error('closing the gallery must not change the pending attachments')
   }
 
-  // Same strip under the light palette: thumbnails, chips and the remove
-  // affordance must stay legible without the dark theme's borders.
   await page.evaluate("document.documentElement.dataset.theme = 'light'")
-  // Let the 150ms card transition settle before capturing the palette.
   await page.waitForTimeout(300)
-  await page.locator('.attachment-thumb[title*="smoke-paste.png"]').hover()
   await page.screenshot({ path: '.temp/composer-attachments-light.png' })
   await page.evaluate("document.documentElement.dataset.theme = 'dark'")
-
-  const attachmentCount = await page.locator('.attachment-chip, .attachment-thumb').count()
-  if (attachmentCount !== 3) {
-    throw new Error(`expected three pending attachments, got ${attachmentCount}`)
-  }
   for (const name of ['smoke-paste.png', 'smoke-paste-2.png', 'smoke-drop.txt']) {
-    await page.getByRole('button', { name: `从本轮移除附件：${name}`, exact: true }).click()
+    await composer.evaluate((node: HTMLTextAreaElement, name) => {
+      const start = node.value.indexOf(name)
+      node.setSelectionRange(start, start)
+    }, name)
+    await composer.press('Delete')
+    const selected = await composer.evaluate((node: HTMLTextAreaElement) =>
+      node.value.slice(node.selectionStart, node.selectionEnd))
+    if (selected !== '@「' + name + '」') throw new Error('first Delete must select the whole reference')
+    const selectedTag = inlineRefs.filter({ hasText: name })
+    await selectedTag.and(page.locator('[data-selected]')).waitFor({ timeout: 3000 })
+    if (await selectedTag.evaluate(el => getComputedStyle(el).boxShadow === 'none')) {
+      throw new Error('missing selected tag outline')
+    }
+    if (name === 'smoke-paste.png') await page.screenshot({ path: '.temp/selected-image.png' })
+    await composer.press('Delete')
+    await inlineRefs.filter({ hasText: name }).waitFor({ state: 'detached', timeout: 10_000 })
   }
-  await page.locator('.attachment-chip, .attachment-thumb').first().waitFor({ state: 'detached', timeout: 10_000 })
+  if ((await composer.inputValue()).trim()) throw new Error('inline deletion left partial references')
+  await composer.fill('')
+
+  // Drag a saved item back into the middle of a prompt, without re-uploading.
+  const savedFile = page.locator('.conversation-files .tree-row-hit[title="smoke-drop.txt"]')
+  await composer.fill('查看再总结')
+  await composer.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(2, 2))
+  // 从行左侧内边距起拖，确保空白区域也能拖动。
+  const savedRow = page.locator('.conversation-files .tree-row').filter({ has: page.locator('[title="smoke-drop.txt"]') })
+  await savedRow.dragTo(page.locator('.conversation-files .side-file-heading'))
+  if (await page.getByText('无法识别拖入的内容').count() || await composer.inputValue() !== '查看再总结') {
+    throw new Error('cancelled panel drag should not import or warn')
+  }
+  await savedRow.dragTo(composer, { sourcePosition: { x: 4, y: 8 } })
+  if (await composer.inputValue() !== '查看 @「smoke-drop.txt」 再总结') {
+    throw new Error('panel drop missed the caret: ' + await composer.inputValue())
+  }
+  const undoKey = process.platform === 'darwin' ? 'Meta+z' : 'Control+z'
+  const redoKey = process.platform === 'darwin' ? 'Meta+Shift+z' : 'Control+Shift+z'
+  await composer.press(undoKey)
+  if (await composer.inputValue() !== '查看再总结') throw new Error('undo did not remove panel drop: ' + await composer.inputValue())
+  await composer.press(redoKey)
+  if (await composer.inputValue() !== '查看 @「smoke-drop.txt」 再总结') throw new Error('redo did not restore panel drop')
+  await composer.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(8, 8))
+  await composer.press('x')
+  if (!(await composer.inputValue()).includes('@「smoke-drop.txt」')) throw new Error('typing split an attachment')
+  await composer.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(10, 10))
+  await savedFile.dragTo(composer)
+  if ((await inlineRefs.count()) !== 2) throw new Error('drag split an attachment')
+  await composer.fill('参考 @「smoke-paste.png」 修改 @「smoke-drop.txt」')
+  await composer.blur()
+  await page.locator('.composer-mirror .tree-icon').first().waitFor()
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(value => { document.documentElement.dataset.theme = value }, theme)
+    await page.waitForTimeout(250)
+    await page.screenshot({ path: `.temp/inline-files-${theme}.png` })
+  }
+  await composer.fill('')
+  await pasteImage('smoke-paste.png')
+  await inlineRefs.filter({ hasText: 'smoke-paste.png' }).waitFor()
+  const imageRows = page.locator('.conversation-files .tree-row-hit[title="smoke-paste.png"]')
+  if (await imageRows.count() !== 1) throw new Error('duplicate image record')
+  await composer.fill('')
+  console.log('inline attachment drag, paste and preview: ok')
 
   // 系统级唤起热键必须注册上；提示已经搬进「设置 → 快捷键」，侧栏不该再显示。
   const shortcut = (await page.evaluate('window.nioma.shortcutState()')) as {
@@ -774,7 +844,10 @@ try {
   const archiveSourceRow = recentRows().first()
   await archiveSourceRow.locator('.project-name').click()
   await archiveSourceRow.hover()
-  await page.waitForTimeout(300) // 等 opacity 过渡走完再读
+  await page.waitForFunction(() => {
+    const button = document.querySelector('.project-item:hover .session-archive')
+    return button && getComputedStyle(button).opacity === '1'
+  }, undefined, { timeout: 5000 })
 
   // 行尾按钮平时透明：悬停整行才出现，命中区不小于 26px。
   const archiveOpacity = await archiveSourceRow
@@ -1040,6 +1113,17 @@ try {
   }
   console.log('quit prefs: ok')
 
+  await pasteImage('title.png')
+  const draftImage = inlineRefs.filter({ hasText: 'title.png' })
+  await draftImage.waitFor()
+  const draftImageId = await draftImage.getAttribute('data-image-id')
+  if (!draftImageId) throw new Error('missing draft image ID')
+  await page.waitForFunction(async id => {
+    const prefs = await window.nioma.ui.get()
+    return Object.values(prefs.composerDraftFiles ?? {}).some(refs =>
+      refs.some(ref => 'attachmentId' in ref && ref.attachmentId === id))
+  }, draftImageId, { timeout: 5000 })
+
   // --- 第一次按 ⌘Q 只提示，不退出 ---------------------------------------
   const prompted = await page.evaluate(async () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'q', metaKey: true }))
@@ -1099,6 +1183,12 @@ try {
   }, repo)
   const review = await relaunchedApp.firstWindow()
   review.setDefaultTimeout(8000)
+  await review.locator(`.composer-mirror [data-image-id="${draftImageId}"]`).waitFor()
+  await review.locator('.composer-mirror [data-image-id]').click()
+  await review.locator('.lightbox-name', { hasText: 'title.png' }).waitFor()
+  await review.keyboard.press('Escape')
+  await review.locator('.composer textarea').fill('')
+  console.log('draft image restored and previewed after relaunch: ok')
   await review.getByRole('button', { name: 'Agent', exact: true }).click()
   await review.getByRole('button', { name: '新建项目', exact: true }).click()
   await review.getByText('从已有文件夹创建', { exact: true }).click()
@@ -1223,6 +1313,8 @@ try {
   writeFileSync(join(repo, 'draft.txt'), 'untracked')
   await review.locator('.git-refresh').click()
   await review.locator('.git-file-main').filter({ hasText: 'draft.txt' }).waitFor()
+  // 等工作区清理的成功通知退出，避免遮挡右上方按钮。
+  await review.locator('.ui-notify.tone-success').first().waitFor({ state: 'hidden', timeout: 15000 })
   await gitButton('贮藏').click()
   await review.getByLabel('贮藏说明').fill('smoke stash')
   await managerButton('贮藏改动').click()

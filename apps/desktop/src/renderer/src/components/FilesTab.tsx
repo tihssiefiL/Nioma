@@ -1,3 +1,5 @@
+import { useFolderTarget } from '../lib/folder-reveal'
+import { panelDrag } from '../lib/composer-files'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { FileNode } from '@nioma/protocol'
@@ -30,7 +32,7 @@ import {
   subscribeAttachmentsChanged,
 } from '../lib/attachments'
 import { subscribeAgentEvents } from '../lib/agent-events'
-import { planDrop, type DropCandidate } from '../lib/reference-drop'
+import { projectDropPath } from '../lib/reference-drop'
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
 import { repoStatusAtom } from '../atoms/git-atoms'
@@ -127,6 +129,8 @@ export function FilesTab(): React.JSX.Element {
     setDropActive(false)
     setLoadError('')
   }, [projectId])
+
+  const folder = useFolderTarget('project', projectId, setExpanded)
 
   // Agent 跑完可能新增、改写或删除了文件：刷新目录，顺带收掉指向已删除文件的预览标签。
   useEffect(() => {
@@ -278,14 +282,18 @@ export function FilesTab(): React.JSX.Element {
     if (!project || fileBusy || !event.dataTransfer.types.includes('Files')) return
 
     const paths: string[] = []
+    let skipped = 0
     for (const file of Array.from(event.dataTransfer.files)) {
       try {
         const path = window.nioma.files.getPathForFile(file)
-        if (path) paths.push(path)
+        if (projectDropPath(path, project.root) !== null) skipped++
+        else if (path) paths.push(path)
       } catch {
         // Drags without a local path (e.g. from a browser) cannot be imported.
       }
     }
+    if (skipped) notify.info({ title: `已跳过项目内的 ${skipped} 项，无需重复导入` })
+    if (!paths.length && skipped) return
     if (paths.length === 0) {
       notify.warn({
         title: '无法识别拖入的内容',
@@ -461,7 +469,11 @@ export function FilesTab(): React.JSX.Element {
         const open = expanded.has(node.path)
         return (
           <div key={node.path}>
-            <div className="tree-row dir" style={{ paddingLeft: 8 + depth * 12 }}>
+            <div
+              ref={open && folder.target?.path === node.path ? folder.reveal : undefined}
+              className="tree-row dir" style={{ paddingLeft: 8 + depth * 12 }}
+              {...panelDrag({ kind: 'project', projectId, path: node.path })}
+            >
               <button
                 type="button"
                 className="tree-row-hit"
@@ -513,6 +525,7 @@ export function FilesTab(): React.JSX.Element {
 
       return (
         <div
+          {...panelDrag({ kind: 'project', projectId, path: node.path })}
           key={node.path}
           data-path={node.path}
           className={[

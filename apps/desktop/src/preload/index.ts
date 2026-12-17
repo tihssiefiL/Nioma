@@ -156,6 +156,7 @@ import type {
   TodoItem,
   TurnRecord,
   TurnThinking,
+  DraftFileRef,
   UiBootstrap,
   UiPrefs,
 } from '@nioma/protocol'
@@ -802,8 +803,8 @@ const api = {
     get: (): Promise<UiPrefs> => ipcRenderer.invoke(UI_IPC.GET),
     set: (prefs: UiPrefs): Promise<UiPrefs> => ipcRenderer.invoke(UI_IPC.SET, prefs),
     /** 单个输入框草稿落盘；空文本删除这个桶。 */
-    setDraft: (draftKey: string, text: string): Promise<void> =>
-      ipcRenderer.invoke(UI_IPC.SET_DRAFT, draftKey, text),
+    setDraft: (draftKey: string, text: string, files?: DraftFileRef[]): Promise<void> =>
+      ipcRenderer.invoke(UI_IPC.SET_DRAFT, draftKey, text, files),
     /** 某个会话的阅读位置落盘；`null` 删除这条记录。 */
     setScroll: (sessionId: string, top: number | null): Promise<void> =>
       ipcRenderer.invoke(UI_IPC.SET_SCROLL, sessionId, top),
