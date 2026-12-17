@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync, unlinkSync } from 'node:fs'
+import { realpathSync, mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync, unlinkSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { GitAction } from '@nioma/protocol'
 import { GitService } from './git-service'
@@ -95,7 +95,10 @@ describe('Git operations', () => {
     const hash = run('-C', path, 'rev-parse', 'HEAD')
     const remove = () => action({ kind: 'cleanup', id: 'p', hash })
     expect((await tools.overview(root, [])).workspaces).toEqual([])
-    expect((await tools.overview(root, projects)).workspaces[0]).toMatchObject({ ahead: 1, branch: 'feature' })
+    const { workspaces } = await tools.overview(root, projects)
+    expect(workspaces[0], JSON.stringify({
+      registered: path, native: realpathSync.native(path), git: run('worktree', 'list', '--porcelain', '-z'),
+    })).toMatchObject({ ahead: 1, branch: 'feature' })
     await expect(remove()).rejects.toThrow()
     await action({ kind: 'integrate', id: 'p', hash })
     projects[0]!.running = true
