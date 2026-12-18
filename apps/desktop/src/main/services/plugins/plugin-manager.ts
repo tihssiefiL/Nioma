@@ -22,6 +22,7 @@ import type {
   PluginInfo,
   PluginInstallInput,
   PluginManifest,
+  PluginPermissions,
   PluginRunPlan,
   PluginRunPlanInput,
   PluginSnapshot,
@@ -259,6 +260,7 @@ export class PluginManager {
     const builtins = this.scanBuiltinDirs()
 
     let conflictInfo: { conflict: PluginImportConflict; installedVersion?: string }
+    let previousPermissions: PluginPermissions | undefined
     if (builtins.reserved.has(pkg.manifest.id)) {
       const entry =
         builtins.entries.find((item) => item.id === pkg.manifest.id) ??
@@ -274,6 +276,13 @@ export class PluginManager {
         pkg.manifest.version,
         installed ? { activeVersion: installed.activeVersion } : {},
       )
+      // 已安装同 id 插件时带出上一版本的权限声明，供预览提示权限变化。
+      if (installed) {
+        const previous = this.tryReadDirectory(
+          join(this.pluginsDir, 'installed', pkg.manifest.id, installed.activeVersion),
+        )
+        previousPermissions = previous.pkg?.manifest.permissions
+      }
     }
 
     return {
@@ -289,6 +298,7 @@ export class PluginManager {
       totalBytes: pkg.totalBytes,
       warnings: [...pkg.warnings],
       hasSecrets: pkg.hasSecrets,
+      ...(previousPermissions ? { previousPermissions } : {}),
     }
   }
 

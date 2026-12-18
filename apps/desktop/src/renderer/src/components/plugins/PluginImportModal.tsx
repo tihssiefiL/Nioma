@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import {
   describePluginPermissions,
+  type PluginPermissions,
   type PluginImportConflict,
   type PluginImportPreview,
   type PluginSnapshot,
@@ -23,6 +24,33 @@ export interface PluginImportModalProps {
 interface ConflictInfo {
   tone: 'warn' | 'error'
   text: string
+}
+
+interface PermissionEntry {
+  key: string
+  text: string
+}
+
+function permissionEntries(permissions: PluginPermissions | undefined): PermissionEntry[] {
+  return describePluginPermissions(permissions).map((item) => ({
+    key: `${item.kind}|${item.label}|${item.detail ?? ''}`,
+    text: item.detail ? `${item.label}（${item.detail}）` : item.label,
+  }))
+}
+
+/** 与已安装版本相比新增 / 移除的权限；没有历史版本或没有变化时返回 null。 */
+function diffPermissions(
+  previous: PluginPermissions | undefined,
+  next: PluginPermissions | undefined,
+): { added: string[]; removed: string[] } | null {
+  if (previous === undefined) return null
+  const before = permissionEntries(previous)
+  const after = permissionEntries(next)
+  const beforeKeys = new Set(before.map((entry) => entry.key))
+  const afterKeys = new Set(after.map((entry) => entry.key))
+  const added = after.filter((entry) => !beforeKeys.has(entry.key)).map((entry) => entry.text)
+  const removed = before.filter((entry) => !afterKeys.has(entry.key)).map((entry) => entry.text)
+  return added.length > 0 || removed.length > 0 ? { added, removed } : null
 }
 
 function conflictInfo(preview: PluginImportPreview): ConflictInfo | null {
@@ -81,6 +109,9 @@ export function PluginImportModal({
   const manifest = preview?.manifest
   const conflict = preview ? conflictInfo(preview) : null
   const permissions = manifest ? describePluginPermissions(manifest.permissions) : []
+  const permissionChange = preview
+    ? diffPermissions(preview.previousPermissions, manifest?.permissions)
+    : null
   const blocked = busy || preview?.conflict === 'builtin'
 
   function close(): void {
@@ -233,6 +264,20 @@ export function PluginImportModal({
               <p className="muted">未声明额外权限。</p>
             )}
           </div>
+
+          {permissionChange ? (
+            <div className="alert warn plugin-import-permission-change" role="status">
+              <strong>权限与已安装版本不同</strong>
+              {permissionChange.added.length > 0 ? (
+                <div>
+                  新增权限：{permissionChange.added.join('、')}。确认安装视为同意新版本申请的权限。
+                </div>
+              ) : null}
+              {permissionChange.removed.length > 0 ? (
+                <div>移除权限：{permissionChange.removed.join('、')}。</div>
+              ) : null}
+            </div>
+          ) : null}
 
           {preview.warnings.length > 0 ? (
             <div className="plugin-import-warnings" role="status">

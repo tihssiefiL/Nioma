@@ -354,16 +354,22 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
                       <div className="plugin-discovered-text">
                         <strong>{item.manifest.name}</strong>
                         <span className="muted">
-                          v{item.manifest.version} · {item.manifest.id}
+                          {item.manifest.version ? `v${item.manifest.version} · ` : ''}
+                          {item.manifest.id}
                         </span>
                         <span className="muted">
                           {item.projectName} · {item.relativePath}
                         </span>
+                        {item.problem ? (
+                          <span className="plugin-discovered-problem" role="status">
+                            校验失败：{item.problem}
+                          </span>
+                        ) : null}
                       </div>
                       <button
                         type="button"
                         className="ghost"
-                        disabled={importing}
+                        disabled={importing || Boolean(item.problem)}
                         onClick={() => void previewPath(item.path)}
                       >
                         导入

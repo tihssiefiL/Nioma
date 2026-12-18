@@ -212,6 +212,11 @@ export interface PluginImportPreview {
   warnings: string[]
   /** 配置模板含敏感字段：安装后需要补填。 */
   hasSecrets: boolean
+  /**
+   * 已安装同 id 插件（升级 / 降级 / 同版本）上一版本声明的权限；新装或与内置
+   * 冲突时缺省。渲染层据此提示权限新增 / 移除，让升级前的确认覆盖权限变化。
+   */
+  previousPermissions?: PluginPermissions
 }
 
 export interface PluginInstallInput {
@@ -292,12 +297,15 @@ export interface PluginDiscoveredSource {
   projectName: string
   /** 相对项目根的展示路径（如 `plugins/weekly-report`）。 */
   relativePath: string
+  /** 清单摘要；目录含 plugin.json 但校验失败时为尽力提取的字段（可能为空）。 */
   manifest: {
     id: string
     name: string
     version: string
     description: string
   }
+  /** 目录里的 plugin.json 无法解析 / 校验失败时的原因；合法插件缺省。 */
+  problem?: string
 }
 
 /** 「复制为自定义插件」输入：把插件白名单内容复制到某个项目的 plugins/ 下作为新的本地插件。 */

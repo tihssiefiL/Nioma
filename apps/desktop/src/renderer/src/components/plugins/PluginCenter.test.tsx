@@ -457,6 +457,46 @@ describe('项目里发现的插件', () => {
     expect(await screen.findByRole('dialog')).toBeTruthy()
   })
 
+  it('shows a validation problem for a broken discovered directory and disables import', async () => {
+    const broken: PluginDiscoveredSource = {
+      path: '/tmp/p1/plugins/broken',
+      projectId: 'p1',
+      projectName: '项目一',
+      relativePath: 'plugins/broken',
+      manifest: { id: 'plugins/broken', name: 'broken', version: '', description: '' },
+      problem: 'PLUGIN_MANIFEST_INVALID: 插件清单无效（name 不能为空）',
+    }
+    const { plugins } = installBridge({
+      list: async () => snapshot([]),
+      discover: async () => [broken],
+    })
+    render(<PluginCenter onClose={vi.fn()} />)
+
+    const region = await screen.findByRole('region', { name: '项目里发现的插件' })
+    expect(within(region).getByText(/校验失败：PLUGIN_MANIFEST_INVALID/)).toBeTruthy()
+    const importButton = within(region).getByRole('button', { name: '导入' })
+    expect((importButton as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(importButton)
+    expect(plugins.previewImport).not.toHaveBeenCalled()
+  })
+
+  it('highlights permission changes compared with the installed version', async () => {
+    installBridge({
+      list: async () => snapshot([]),
+      discover: async () => [source],
+      previewImport: async () => ({ ...preview, previousPermissions: { workspace: ['read'] } }),
+    })
+    render(<PluginCenter onClose={vi.fn()} />)
+
+    const region = await screen.findByRole('region', { name: '项目里发现的插件' })
+    fireEvent.click(within(region).getByRole('button', { name: '导入' }))
+    const dialog = await screen.findByRole('dialog', { name: '导入插件' })
+    expect(within(dialog).getByText('权限与已安装版本不同')).toBeTruthy()
+    expect(
+      within(dialog).getByText(/新增权限：写入项目文件、访问外部网络（api\.example\.com）/),
+    ).toBeTruthy()
+  })
+
   it('hides the section when nothing is discovered', async () => {
     installBridge({ list: async () => snapshot([]) })
     render(<PluginCenter onClose={vi.fn()} />)

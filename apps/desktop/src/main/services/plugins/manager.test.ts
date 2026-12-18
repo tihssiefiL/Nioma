@@ -133,6 +133,42 @@ afterEach(() => {
   roots.length = 0
 })
 
+describe('import preview permission changes', () => {
+  it('carries previousPermissions from the installed version on upgrade or reinstall', () => {
+    const s = setup()
+    const v1 = sourceDir(s, 'perm-v1', {
+      manifest: {
+        id: 'com.example.perm',
+        contributes: { skills: ['skills/alpha'] },
+        permissions: { workspace: ['read'] },
+      },
+      files: { 'skills/alpha/SKILL.md': skillMd('alpha', 'Alpha skill') },
+    })
+    s.manager.install({ path: v1 })
+
+    // 未安装过的插件没有历史权限。
+    const fresh = sourceDir(s, 'perm-fresh', { manifest: { id: 'com.example.fresh' } })
+    expect(s.manager.previewImport(fresh).previousPermissions).toBeUndefined()
+
+    const v2 = sourceDir(s, 'perm-v2', {
+      manifest: {
+        id: 'com.example.perm',
+        version: '1.1.0',
+        contributes: { skills: ['skills/alpha'] },
+        permissions: { workspace: ['read', 'write'], network: ['api.example.com'] },
+      },
+      files: { 'skills/alpha/SKILL.md': skillMd('alpha', 'Alpha skill') },
+    })
+    const preview = s.manager.previewImport(v2)
+    expect(preview.conflict).toBe('upgrade')
+    expect(preview.previousPermissions).toEqual({ workspace: ['read'] })
+    expect(preview.manifest.permissions).toEqual({
+      workspace: ['read', 'write'],
+      network: ['api.example.com'],
+    })
+  })
+})
+
 describe('builtin defaultEnabled', () => {
   it('ships builtins with defaultEnabled:false as disabled until the user enables them', () => {
     const s = setup()

@@ -8786,6 +8786,7 @@ body.is-resizing .workspace {
 }
 
 .git-branch {
+  min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -8846,7 +8847,6 @@ body.is-resizing .workspace {
 
 @container (max-width: 300px) {
   .git-head-row { gap: 3px; }
-  .git-head-row .git-head-menu > svg:last-child { display: none; }
   .git-head-row .git-sync-row .ui-button { width: 22px; }
   .git-panel .git-head-row .git-manage { width: 22px; }
 }
@@ -13519,4 +13519,10 @@ body.is-resizing .workspace {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+.plugin-discovered-problem {
+  color: var(--warn-soft-text);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }

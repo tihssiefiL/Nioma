@@ -916,6 +916,26 @@ try {
   await clickMenuItem(app, '设置…')
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ state: 'detached', timeout: 10_000 })
 
+  // --- 插件中心：整页视图、内置插件卡片与返回对话 ---------------------------
+  await page.getByRole('button', { name: '插件中心', exact: true }).click()
+  await page.getByRole('heading', { name: '插件中心', exact: true }).waitFor({ timeout: 10_000 })
+  await page.locator('.plugin-card').first().waitFor({ timeout: 10_000 })
+  const pluginCardCount = await page.locator('.plugin-card').count()
+  if (pluginCardCount < 8) {
+    throw new Error(`插件中心应列出 8 个内置插件，实际 ${pluginCardCount}`)
+  }
+  if ((await page.locator('.plugin-card', { hasText: '代码审查' }).count()) < 1) {
+    throw new Error('插件中心缺少内置插件「代码审查」')
+  }
+  if ((await page.locator('.plugin-card', { hasText: 'GitHub 助手' }).count()) < 1) {
+    throw new Error('插件中心缺少内置插件「GitHub 助手」')
+  }
+  await page.getByRole('button', { name: '← 返回对话', exact: true }).click()
+  await page
+    .getByRole('heading', { name: '插件中心', exact: true })
+    .waitFor({ state: 'detached', timeout: 10_000 })
+  console.log('plugins ui: ok')
+
   const chatSection = page.locator('section.projects').filter({ hasText: 'Chat 会话' })
   // 不靠 Cmd+N（快捷键本身是另一条测试用例的断言）：直接用分区标题里的 +。
   await chatSection.waitFor({ timeout: 10_000 })

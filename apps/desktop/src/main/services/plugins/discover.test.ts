@@ -41,20 +41,45 @@ describe('discoverProjectPlugins', () => {
     writePlugin(root, 'nested/deeper', manifest('com.acme.nested'))
 
     const found = discoverProjectPlugins([{ id: 'p1', name: '项目一', root }])
-    expect(found).toEqual([
-      {
-        path: valid,
-        projectId: 'p1',
-        projectName: '项目一',
-        relativePath: 'plugins/weekly-report',
-        manifest: {
-          id: 'com.acme.weekly',
-          name: '周报',
-          version: '1.0.0',
-          description: '周报 描述',
-        },
-      },
+    expect(found.map((item) => item.relativePath)).toEqual([
+      'plugins/broken',
+      'plugins/weekly-report',
     ])
+    expect(found.find((item) => item.relativePath === 'plugins/weekly-report')).toEqual({
+      path: valid,
+      projectId: 'p1',
+      projectName: '项目一',
+      relativePath: 'plugins/weekly-report',
+      manifest: {
+        id: 'com.acme.weekly',
+        name: '周报',
+        version: '1.0.0',
+        description: '周报 描述',
+      },
+    })
+    // 有 plugin.json 但清单不合法的目录仍列出，并给出原因，便于用户知道
+    // Agent 生成的插件哪里不对。
+    const brokenItem = found.find((item) => item.relativePath === 'plugins/broken')
+    expect(brokenItem?.problem).toMatch(/PLUGIN_MANIFEST_INVALID/)
+    expect(brokenItem?.manifest).toEqual({
+      id: 'plugins/broken',
+      name: 'broken',
+      version: '',
+      description: '',
+    })
+  })
+
+  it('lists a directory whose plugin.json is not valid JSON with a problem', () => {
+    const root = tempDir()
+    const dir = join(root, 'plugins', 'bad-json')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'plugin.json'), '{ not json')
+    const found = discoverProjectPlugins([{ id: 'p1', name: '项目一', root }])
+    expect(found).toHaveLength(1)
+    expect(found[0]?.relativePath).toBe('plugins/bad-json')
+    expect(found[0]?.problem).toMatch(/PLUGIN_MANIFEST_INVALID/)
+    expect(found[0]?.problem).toMatch(/JSON/)
+    expect(found[0]?.manifest.name).toBe('bad-json')
   })
 
   it('returns nothing for projects without a plugins directory and tolerates missing roots', () => {
