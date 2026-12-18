@@ -3106,13 +3106,17 @@ button.ghost:hover {
 }
 
 .step-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex: 0 0 auto;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--bg-chip);
   color: var(--text-secondary);
   font-size: 11px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.step-name svg {
+  color: var(--text-muted);
 }
 
 .step-input {

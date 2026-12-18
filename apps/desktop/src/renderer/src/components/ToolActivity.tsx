@@ -1,5 +1,6 @@
-import { Fragment, useState } from 'react'
+import { Fragment, useLayoutEffect, useRef, useState } from 'react'
 import { mediaUrlForGenerated, type ToolStep } from '@nioma/protocol'
+import { ToolIcon } from '../ui/icons'
 import type { ChatMessage } from '../atoms/chat-atoms'
 import { formatRunDuration } from '../lib/relative-time'
 
@@ -67,7 +68,10 @@ export function ToolStepsBlock({
           {steps.map((step) => (
             <li key={step.id} className={`step-item ${step.status}`}>
               <div className="step-line">
-                <span className="step-name">{step.name}</span>
+                <span className="step-name">
+                  <ToolIcon name={step.name} />
+                  {step.name}
+                </span>
                 <span className="step-input" title={toolInputSummary(step)}>
                   {toolInputSummary(step)}
                 </span>
@@ -142,6 +146,14 @@ export function ThinkingBlock({
   const [pinned, setPinned] = useState<boolean | null>(null)
   const open = pinned ?? streaming
   const text = segment !== undefined ? segment : message.thinking
+  const textRef = useRef<HTMLDivElement>(null)
+  const follow = useRef(true)
+  useLayoutEffect(() => {
+    const node = textRef.current
+    if (!node) follow.current = true
+    else if (streaming && follow.current) node.scrollTop = node.scrollHeight
+  }, [open, streaming, text])
+
   // 分段时头部字数是本段的长度；整轮字数只有在单块视图下才对得上。
   const chars = segment !== undefined ? segment.length : (message.thinkingChars ?? text?.length ?? 0)
   const truncated = segment !== undefined ? undefined : message.thinkingTruncated
@@ -172,7 +184,15 @@ export function ThinkingBlock({
         <div className="thinking-body">
           {text ? (
             <>
-              <div className="thinking-text">{text}</div>
+              <div
+                className="thinking-text"
+                ref={textRef}
+                onScroll={({ currentTarget: node }) => {
+                  follow.current = node.scrollHeight - node.clientHeight - node.scrollTop <= 8
+                }}
+              >
+                {text}
+              </div>
               {truncated ? (
                 <p className="thinking-note">内容过长，只保存了前 {formatCharCount(chars)}。</p>
               ) : null}

@@ -223,3 +223,21 @@ export function GripIcon(): React.JSX.Element {
     </svg>
   )
 }
+
+export function ToolIcon({ name }: { name: string }): React.JSX.Element {
+  const tool = name.toLowerCase()
+  if (tool === 'grep' || tool === 'search') return <SearchIcon />
+  if (tool === 'ls') return <FolderIcon />
+  const paths: Record<string, string> = {
+    glob: 'M11 19H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v4 M20 16a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0 M19 19l3 3',
+    read: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M8 8h2 M8 12h8 M8 16h6',
+    edit: 'M4 16 17 3a2.8 2.8 0 0 1 4 4L8 20l-5 1z M15 5l4 4',
+    bash: 'm4 5 7 7-7 7 M13 19h8',
+  }
+  const key = tool === 'find' ? 'glob' : tool === 'write' ? 'edit' : tool
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" strokeWidth="1.9" {...base} aria-hidden="true">
+      <path d={Object.hasOwn(paths, key) ? paths[key] : 'm8 6-6 6 6 6 M16 6l6 6-6 6'} />
+    </svg>
+  )
+}
