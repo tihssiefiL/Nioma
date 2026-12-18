@@ -133,6 +133,27 @@ export const ERROR_CODES = {
   SKILL_RESOURCE_TOO_LARGE: '技能资源超过大小上限（1 MB）',
   /** 路径越出技能目录，或内容不是文本。 */
   SKILL_RESOURCE_INVALID: '技能资源路径不合法或不是文本文件',
+  // plugin system（插件系统）
+  /** 清单缺字段、字段类型或格式不合法。 */
+  PLUGIN_MANIFEST_INVALID: '插件清单无效',
+  /** schemaVersion 不是当前宿主支持的版本。 */
+  PLUGIN_SCHEMA_UNSUPPORTED: '插件协议版本不受支持',
+  PLUGIN_IMPORT_READ: '插件文件读取失败',
+  /** 容器损坏、不是有效 ZIP，或缺 plugin.json。 */
+  PLUGIN_ZIP_INVALID: '插件包损坏或不含 plugin.json',
+  PLUGIN_ZIP_TOO_LARGE: '插件包超过大小上限',
+  /** 条目路径越界、符号链接或越出插件目录的引用。 */
+  PLUGIN_ZIP_UNSAFE: '插件包包含不安全的路径',
+  PLUGIN_PATH_INVALID: '插件内文件路径越出插件目录',
+  /** 清单声明的技能目录、指令文件或 MCP 声明文件不存在。 */
+  PLUGIN_FILE_MISSING: '插件声明的文件不存在',
+  PLUGIN_NOT_FOUND: '插件不存在',
+  /** 内置插件只读：不可卸载，也不允许第三方以同 id 覆盖。 */
+  PLUGIN_BUILTIN_RESERVED: '内置插件只读：不可卸载、覆盖或占用同 id',
+  /** 首版不支持代码插件能力（自定义工具、界面扩展）。 */
+  PLUGIN_CAPABILITY_UNSUPPORTED: '当前版本不支持插件声明这类扩展能力',
+  PLUGIN_INCOMPATIBLE: '插件与当前 Nioma 版本不兼容',
+  PLUGIN_CONFIG_INVALID: '插件配置无效',
   // git panel（项目 Git 面板）
   /** 本机没有可执行的 git，或不在 PATH 里。 */
   GIT_NOT_INSTALLED: '未找到 git，请先安装 Git 并确保它在 PATH 中',

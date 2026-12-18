@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "com.nioma.code-review",
+  "name": "代码审查",
+  "version": "1.0.0",
+  "description": "按正确性、边界、安全、可维护性、测试与性能六个维度系统化审查代码改动，输出带文件行号与严重级别的分级问题列表。",
+  "author": { "name": "Nioma" },
+  "license": "MIT",
+  "category": "代码质量",
+  "keywords": ["代码审查", "review", "质量", "安全检查", "清单"],
+  "engines": { "nioma": ">=0.1.0" },
+  "contributes": {
+    "skills": ["skills/code-review"],
+    "commands": [
+      {
+        "name": "review",
+        "title": "审查代码",
+        "description": "审查指定文件、目录、分支或未提交改动，按严重级别输出问题清单；$ARGUMENTS 可写路径、分支范围或 PR 描述。",
+        "entry": "commands/review.md"
+      }
+    ]
+  },
+  "permissions": {
+    "workspace": ["read"]
+  }
+}

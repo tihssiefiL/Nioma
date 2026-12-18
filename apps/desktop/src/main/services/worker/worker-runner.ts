@@ -21,6 +21,12 @@ import type { SessionTaskStore } from '../session-task-store'
 import type { SkillStore } from '../skill-store'
 import type { ProjectTodoStore } from '../project-todo-store'
 import { READONLY_CHILD_TOOL_DENY, restrictGrantsToRead } from '../child-session-policy'
+import type { PluginManager } from '../plugins/plugin-manager'
+import {
+  buildPluginRunPlan,
+  mergeMcpPlanWithPlugins,
+  mergePluginSkills,
+} from '../plugin-run'
 import { workerToolDenyList } from './worker-policy'
 
 export interface WorkerRunnerDeps {
@@ -29,6 +35,8 @@ export interface WorkerRunnerDeps {
   sessionLog: SessionLog
   memoryStore: MemoryStore
   skillStore: SkillStore
+  /** 插件系统：外部任务会话同样按项目生效插件加载能力。 */
+  plugins?: PluginManager
   mcpStore?: McpStore
   todoStore?: ProjectTodoStore
   taskStore?: SessionTaskStore
@@ -118,12 +126,21 @@ export async function startWorkerTaskRun(
         : { deny }
       : undefined
 
-  const mcp: McpRunPlan = config.allowExternalMcp
+  const baseMcp: McpRunPlan = config.allowExternalMcp
     ? {
         mode: 'auto',
         servers: (deps.mcpStore?.list() ?? []).filter((server) => server.enabled !== false),
       }
     : { mode: 'off', servers: [] }
+
+  const pluginPlan = buildPluginRunPlan(deps.plugins, {
+    mode: 'agent',
+    projectId: project.id,
+    sessionPlugins: session.plugins ?? [],
+  })
+  // 插件 MCP 与外部接管开关一致：不允许外部 MCP 时不加载插件声明的服务器。
+  const mcp: McpRunPlan =
+    mergeMcpPlanWithPlugins(baseMcp, pluginPlan.mcpServers) ?? { mode: 'off', servers: [] }
 
   const context: AgentContext = {
     projectInstructions: readProjectInstructions([project.root]),
@@ -132,11 +149,14 @@ export async function startWorkerTaskRun(
       .filter((item) => !item.projectId || item.projectId === project.id),
     todos: deps.todoStore?.list(project.id) ?? [],
     tasks: deps.taskStore ? deps.taskStore.list(session.id) : [],
-    skills: deps.skillStore.catalogForSession({
-      projectRoot: project.root,
-      skillRefs: project.skillRefs,
-      skillPins: session.skillPins,
-    }),
+    skills: mergePluginSkills(
+      deps.skillStore.catalogForSession({
+        projectRoot: project.root,
+        skillRefs: project.skillRefs,
+        skillPins: session.skillPins,
+      }),
+      pluginPlan,
+    ),
   }
 
   const prompt = composeWorkerPrompt(task.input, task.messages, task.attempt)

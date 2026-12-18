@@ -194,6 +194,8 @@ export const SESSION_IPC = {
   SET_MCP: 'session:setMcp',
   /** 绑定对话显式指定的技能（强信号，非白名单）；仅 Agent 会话，下一轮生效。 */
   SET_SKILL_PINS: 'session:setSkillPins',
+  /** 绑定对话显式指定的插件 id（本会话生效）；仅 Agent 会话，下一轮生效。 */
+  SET_PLUGINS: 'session:setPlugins',
   /** 会话级顾问：每轮先由这位专家给建议；null 表示清除。 */
   SET_EXPERT: 'session:setExpert',
   /** 手动归档 / 取消归档；不碰 updatedAt，活跃时间不是用户操作时间。 */

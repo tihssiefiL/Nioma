@@ -8,6 +8,7 @@ import { markLoaded } from '../lib/chat-reducer'
 import { pickActiveProject } from '../lib/project-groups'
 import { startupSelection } from '../lib/startup-restore'
 import { activeProjectIdAtom } from './project-atoms'
+import { draftPluginPinsAtom } from './plugin-atoms'
 
 export const sessionsAtom = atom<SessionInfo[]>([])
 
@@ -85,6 +86,7 @@ export const createSessionAtom = atom(null, async (get, set): Promise<SessionInf
     const draft = get(draftChannelAtom)[mode]
     const draftMcp = get(draftMcpAtom)[mode]
     const draftPins = get(draftSkillPinsAtom)
+    const draftPlugins = get(draftPluginPinsAtom)
     const draftExpert = get(draftExpertAtom)
     const session = await window.nioma.session.create({
       mode,
@@ -93,10 +95,12 @@ export const createSessionAtom = atom(null, async (get, set): Promise<SessionInf
       modelId: draft?.modelId,
       ...(draftMcp ? { mcp: draftMcp } : {}),
       ...(mode === 'agent' && draftPins.length > 0 ? { skillPins: draftPins } : {}),
+      ...(mode === 'agent' && draftPlugins.length > 0 ? { plugins: draftPlugins } : {}),
       ...(mode === 'agent' && draftExpert ? { expertId: draftExpert } : {}),
     })
     // 草稿已随会话落盘，清空避免带进下一个新会话。
     if (draftPins.length > 0) set(draftSkillPinsAtom, [])
+    if (draftPlugins.length > 0) set(draftPluginPinsAtom, [])
     if (draftExpert) set(draftExpertAtom, null)
     set(sessionsAtom, await window.nioma.session.list())
     set(activeSessionIdAtom, session.id)

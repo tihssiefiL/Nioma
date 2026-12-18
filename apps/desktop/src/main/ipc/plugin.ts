@@ -1,0 +1,154 @@
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { app, dialog, ipcMain } from 'electron'
+import { PLUGIN_FILE_EXTENSION, PLUGIN_IPC } from '@nioma/protocol'
+import type {
+  PluginConfigInput,
+  PluginConfigState,
+  PluginDetail,
+  PluginExportResult,
+  PluginImportPreview,
+  PluginInstallInput,
+  PluginSnapshot,
+} from '@nioma/protocol'
+import type { PluginManager } from '../services/plugins/plugin-manager'
+
+function assertId(value: unknown, message: string): string {
+  if (typeof value !== 'string' || !value) throw new Error(message)
+  return value
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export function registerPluginIpc(manager: PluginManager): void {
+  ipcMain.handle(PLUGIN_IPC.LIST, (): PluginSnapshot => manager.list())
+
+  ipcMain.handle(PLUGIN_IPC.GET, (_event, id: unknown): PluginDetail => {
+    return manager.get(assertId(id, '插件 ID 无效'))
+  })
+
+  ipcMain.handle(PLUGIN_IPC.PREVIEW_IMPORT, (_event, path: unknown): PluginImportPreview => {
+    if (typeof path !== 'string' || !path) throw new Error('插件路径无效')
+    return manager.previewImport(path)
+  })
+
+  ipcMain.handle(PLUGIN_IPC.INSTALL, (_event, input: unknown): PluginSnapshot => {
+    if (!isRecord(input)) throw new Error('安装参数无效')
+    if (typeof input.path !== 'string' || !input.path) throw new Error('插件路径无效')
+    const enable = input.enable
+    if (enable !== undefined && typeof enable !== 'boolean') throw new Error('启用状态参数错误')
+    let projectIds: string[] | undefined
+    if (input.projectIds !== undefined) {
+      if (
+        !Array.isArray(input.projectIds) ||
+        input.projectIds.some((item) => typeof item !== 'string')
+      ) {
+        throw new Error('项目列表参数错误')
+      }
+      projectIds = input.projectIds as string[]
+    }
+    const payload: PluginInstallInput = {
+      path: input.path,
+      ...(enable !== undefined ? { enable } : {}),
+      ...(projectIds !== undefined ? { projectIds } : {}),
+    }
+    return manager.install(payload)
+  })
+
+  // 导出走系统保存对话框：主进程生成内容，取消则不写盘。
+  ipcMain.handle(PLUGIN_IPC.EXPORT, async (_event, id: unknown): Promise<PluginExportResult> => {
+    const pluginId = assertId(id, '插件 ID 无效')
+    const { fileName, data } = manager.exportArchive(pluginId)
+    const { canceled, filePath } = await dialog.showSaveDialog({
+      title: '导出插件',
+      defaultPath: join(app.getPath('documents'), fileName),
+      filters: [
+        {
+          name: 'Nioma 插件',
+          extensions: [PLUGIN_FILE_EXTENSION.replace(/^\./, '')],
+        },
+      ],
+    })
+    if (canceled || !filePath) return { saved: false }
+    writeFileSync(filePath, data)
+    return { saved: true, path: filePath }
+  })
+
+  ipcMain.handle(PLUGIN_IPC.UNINSTALL, (_event, id: unknown): PluginSnapshot => {
+    return manager.uninstall(assertId(id, '插件 ID 无效'))
+  })
+
+  ipcMain.handle(PLUGIN_IPC.ENABLE, (_event, id: unknown): PluginSnapshot => {
+    return manager.enable(assertId(id, '插件 ID 无效'))
+  })
+
+  ipcMain.handle(PLUGIN_IPC.DISABLE, (_event, id: unknown): PluginSnapshot => {
+    return manager.disable(assertId(id, '插件 ID 无效'))
+  })
+
+  ipcMain.handle(
+    PLUGIN_IPC.SET_PROJECT_ENABLED,
+    (_event, projectId: unknown, pluginId: unknown, enabled: unknown): PluginSnapshot => {
+      if (typeof projectId !== 'string' || !projectId.trim()) throw new Error('项目 ID 无效')
+      if (typeof pluginId !== 'string' || !pluginId.trim()) throw new Error('插件 ID 无效')
+      if (enabled !== null && typeof enabled !== 'boolean') {
+        throw new Error('项目启用状态参数错误')
+      }
+      return manager.setProjectEnabled(projectId, pluginId, enabled)
+    },
+  )
+
+  ipcMain.handle(PLUGIN_IPC.GET_CONFIG, (_event, id: unknown): PluginConfigState => {
+    return manager.getConfig(assertId(id, '插件 ID 无效'))
+  })
+
+  ipcMain.handle(
+    PLUGIN_IPC.UPDATE_CONFIG,
+    (_event, id: unknown, input: unknown): PluginConfigState => {
+      const pluginId = assertId(id, '插件 ID 无效')
+      if (!isRecord(input)) throw new Error('配置参数无效')
+      const payload: PluginConfigInput = {}
+
+      if (input.values !== undefined) {
+        if (!isRecord(input.values)) throw new Error('配置值参数错误')
+        const values: Record<string, string | number | boolean> = {}
+        for (const [key, value] of Object.entries(input.values)) {
+          if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+            values[key] = value
+          } else {
+            throw new Error('配置值参数错误')
+          }
+        }
+        payload.values = values
+      }
+      if (input.secrets !== undefined) {
+        if (!isRecord(input.secrets)) throw new Error('敏感配置参数错误')
+        const secrets: Record<string, string> = {}
+        for (const [key, value] of Object.entries(input.secrets)) {
+          if (typeof value !== 'string') throw new Error('敏感配置参数错误')
+          secrets[key] = value
+        }
+        payload.secrets = secrets
+      }
+      if (input.clearSecrets !== undefined) {
+        if (
+          !Array.isArray(input.clearSecrets) ||
+          input.clearSecrets.some((item) => typeof item !== 'string')
+        ) {
+          throw new Error('清除敏感配置参数错误')
+        }
+        payload.clearSecrets = input.clearSecrets as string[]
+      }
+      return manager.updateConfig(pluginId, payload)
+    },
+  )
+
+  // 「导入本地目录」：只选目录，不建任何东西；取消返回 null。
+  ipcMain.handle(PLUGIN_IPC.PICK_DIRECTORY, async (): Promise<string | null> => {
+    const result = await dialog.showOpenDialog({ properties: ['openDirectory'] })
+    if (result.canceled || !result.filePaths[0]) return null
+    return result.filePaths[0]
+  })
+}

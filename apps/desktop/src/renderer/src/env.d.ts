@@ -53,6 +53,13 @@ import type {
   InteractionRequest,
   McpProbeResult,
   McpServerConfig,
+  PluginConfigInput,
+  PluginConfigState,
+  PluginDetail,
+  PluginExportResult,
+  PluginImportPreview,
+  PluginInstallInput,
+  PluginSnapshot,
   McpServersSnapshot,
   McpSessionChoice,
   MemoryInput,
@@ -384,6 +391,8 @@ declare global {
         setMcp(sessionId: string, choice: McpSessionChoice): Promise<SessionInfo>
         /** 对话显式指定的技能（强信号，非白名单）；仅 Agent 会话，下一轮生效。 */
         setSkillPins(sessionId: string, names: string[]): Promise<SessionInfo>
+        /** 对话显式指定的插件 id（本会话生效）；仅 Agent 会话，下一轮生效。 */
+        setPlugins(sessionId: string, ids: string[]): Promise<SessionInfo>
         /** 会话级顾问：null 清除。 */
         setExpert(sessionId: string, expertId: string | null): Promise<SessionInfo>
         /** 手动归档 / 取消归档会话；不改变最后一次活动时间。 */
@@ -535,6 +544,29 @@ declare global {
         remove(name: string): Promise<void>
         /** 编辑用户技能的分类/标签（只改库索引，不改 SKILL.md 本体）。 */
         setMeta(name: string, meta: SkillMetaInput): Promise<SkillInfo>
+      }
+      plugins: {
+        list(): Promise<PluginSnapshot>
+        get(id: string): Promise<PluginDetail>
+        /** 解析源文件/目录并校验；不落盘。 */
+        previewImport(path: string): Promise<PluginImportPreview>
+        /** 确认安装：宿主重新读取校验 → 落盘。 */
+        install(input: PluginInstallInput): Promise<PluginSnapshot>
+        /** 导出为 .nioma-plugin（系统保存对话框；不含配置值与凭据）。 */
+        exportPlugin(id: string): Promise<PluginExportResult>
+        uninstall(id: string): Promise<PluginSnapshot>
+        enable(id: string): Promise<PluginSnapshot>
+        disable(id: string): Promise<PluginSnapshot>
+        /** 项目级覆盖：enabled 为 null 表示清除覆盖、跟随全局。 */
+        setProjectEnabled(
+          projectId: string,
+          pluginId: string,
+          enabled: boolean | null,
+        ): Promise<PluginSnapshot>
+        getConfig(id: string): Promise<PluginConfigState>
+        updateConfig(id: string, input: PluginConfigInput): Promise<PluginConfigState>
+        /** 选择本地插件开发目录；取消返回 null。 */
+        pickDirectory(): Promise<string | null>
       }
       mcp: {
         list(): Promise<McpServersSnapshot>

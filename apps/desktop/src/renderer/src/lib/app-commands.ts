@@ -6,7 +6,7 @@ import { createSessionAtom } from '../atoms/session-atoms'
 import { searchOpenAtom, sidePanelCollapsedAtom } from '../atoms/ui-atoms'
 import { analysisStartOpenAtom } from '../atoms/app-view-atoms'
 
-export type AppView = 'chat' | 'settings'
+export type AppView = 'chat' | 'settings' | 'plugins'
 
 /**
  * 执行菜单栏/快捷键发来的命令。
@@ -44,9 +44,9 @@ export function useAppCommands({
         setAnalysisStartOpen(true)
         return
       case 'close-preview':
-        // 逐层退出：设置页开着就先回对话，再关预览。没有可关的东西时
-        // 什么都不做——⌘W 不再用来关窗口（关窗口是 ⇧⌘W）。
-        if (view === 'settings') {
+        // 逐层退出：整页视图（设置 / 插件中心）开着就先回对话，再关预览。
+        // 没有可关的东西时什么都不做——⌘W 不再用来关窗口（关窗口是 ⇧⌘W）。
+        if (view === 'settings' || view === 'plugins') {
           setView('chat')
           return
         }

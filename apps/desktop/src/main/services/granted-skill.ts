@@ -1,7 +1,58 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { dirname, join, sep } from 'node:path'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import type { SkillMeta, SkillSource } from '@nioma/protocol'
-import { parseSkillMarkdown } from './skill-store'
+import { describeError, type SkillMeta, type SkillSource } from '@nioma/protocol'
+import {
+  parseSkillMarkdown,
+  SKILL_RESOURCE_MAX_BYTES,
+  validateResourcePath,
+} from './skill-store'
+
+/**
+ * 读取技能目录内的伴随资源（文本、限大小、realpath containment）。
+ *
+ * 技能库里的技能由 `SkillStore.loadResource` 解析；插件技能不在技能库里，
+ * 宿主按运行计划注入的 `SkillMeta.location` 直接指向插件目录内的 SKILL.md，
+ * 这里以同一个判据在它所在目录内读取相对资源。
+ */
+export function readSkillDirectoryResource(location: string, resource: string): string {
+  if (!validateResourcePath(resource)) {
+    throw new Error(describeError('SKILL_RESOURCE_INVALID', resource))
+  }
+  const dir = dirname(location)
+  let realDir: string
+  let realTarget: string
+  try {
+    realDir = realpathSync(dir)
+    realTarget = realpathSync(join(dir, resource))
+  } catch {
+    throw new Error(describeError('SKILL_RESOURCE_NOT_FOUND', resource))
+  }
+  if (!realTarget.startsWith(realDir + sep)) {
+    throw new Error(describeError('SKILL_RESOURCE_INVALID', '路径越出技能目录'))
+  }
+  let size: number
+  try {
+    const stat = statSync(realTarget)
+    if (!stat.isFile()) throw new Error('not a file')
+    size = stat.size
+  } catch {
+    throw new Error(describeError('SKILL_RESOURCE_NOT_FOUND', resource))
+  }
+  if (size > SKILL_RESOURCE_MAX_BYTES) {
+    throw new Error(describeError('SKILL_RESOURCE_TOO_LARGE', `${size} 字节`))
+  }
+  let text: string
+  try {
+    text = readFileSync(realTarget, 'utf8')
+  } catch {
+    throw new Error(describeError('SKILL_RESOURCE_NOT_FOUND', resource))
+  }
+  if (text.includes('\u0000')) {
+    throw new Error(describeError('SKILL_RESOURCE_INVALID', '不是文本文件'))
+  }
+  return text
+}
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
 type TypeBoxModule = typeof import('typebox')

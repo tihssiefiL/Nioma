@@ -9,6 +9,7 @@ const SOURCE_LABEL: Record<SkillSource, string> = {
   builtin: '内置',
   user: '用户',
   'project-legacy': '项目遗留',
+  plugin: '插件',
 }
 
 function formatLastUsed(at: number): string {

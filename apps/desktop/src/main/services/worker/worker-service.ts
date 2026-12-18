@@ -27,6 +27,7 @@ import type { ProjectTodoStore } from '../project-todo-store'
 import type { SessionLog } from '../session-log'
 import type { SessionTaskStore } from '../session-task-store'
 import type { SkillStore } from '../skill-store'
+import type { PluginManager } from '../plugins/plugin-manager'
 import { WorkerAuth } from './worker-auth'
 import type { WorkerConfigStore } from './worker-config-store'
 import { pickNextQueued } from './worker-queue'
@@ -52,6 +53,8 @@ export interface WorkerServiceDeps {
   sessionLog: SessionLog
   memoryStore: MemoryStore
   skillStore: SkillStore
+  /** 插件系统：透传给 worker-runner 解析生效插件能力。 */
+  plugins?: PluginManager
   mcpStore?: McpStore
   todoStore?: ProjectTodoStore
   taskStore?: SessionTaskStore
@@ -490,6 +493,7 @@ export class WorkerService {
           sessionLog: this.deps.sessionLog,
           memoryStore: this.deps.memoryStore,
           skillStore: this.deps.skillStore,
+          ...(this.deps.plugins ? { plugins: this.deps.plugins } : {}),
           ...(this.deps.mcpStore ? { mcpStore: this.deps.mcpStore } : {}),
           ...(this.deps.todoStore ? { todoStore: this.deps.todoStore } : {}),
           ...(this.deps.taskStore ? { taskStore: this.deps.taskStore } : {}),

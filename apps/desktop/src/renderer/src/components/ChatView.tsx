@@ -79,6 +79,12 @@ import { openPreviewTabWithSystem, revealPreviewTabInFileManager } from '../lib/
 import { useGeneratedRoot } from '../lib/use-generated-root'
 import { mcpSnapshotAtom, refreshMcpAtom } from '../atoms/mcp-atoms'
 import { refreshSkillsAtom, skillsSnapshotAtom } from '../atoms/skill-atoms'
+import {
+  draftPluginPinsAtom,
+  pluginSnapshotAtom,
+  refreshPluginsAtom,
+  setSessionPlugins,
+} from '../atoms/plugin-atoms'
 import { defaultMcpChoiceFor } from '../lib/mcp-choice'
 import { SessionTaskPanel } from './SessionTaskPanel'
 import { MessageNav } from './MessageNav'
@@ -687,6 +693,71 @@ export function ChatView(): React.JSX.Element {
     }
   }
 
+  // 插件注册表与 MCP/技能一样走共享快照：插件中心启停/安装后，输入框指定器无需重载即可看到。
+  const pluginSnapshot = useAtomValue(pluginSnapshotAtom)
+  const plugins = pluginSnapshot.snapshot.plugins
+  const refreshPlugins = useSetAtom(refreshPluginsAtom)
+  const [draftPluginPins, setDraftPluginPins] = useAtom(draftPluginPinsAtom)
+  const pluginPins = useMemo<string[]>(() => {
+    if (mode !== 'agent') return []
+    if (activeSession?.mode === 'agent') return activeSession.plugins ?? []
+    return draftPluginPins
+  }, [activeSession?.plugins, activeSession?.mode, draftPluginPins, mode])
+  const [pluginsSaving, setPluginsSaving] = useState(false)
+
+  /** 插件指定属于会话：有会话就写穿（下一轮生效），首轮前暂存草稿在建会话后补写。 */
+  async function changePluginPins(next: string[]): Promise<void> {
+    if (mode !== 'agent' || pluginsSaving) return
+    if (!activeSession || activeSession.mode !== 'agent') {
+      setDraftPluginPins(next)
+      return
+    }
+    setPluginsSaving(true)
+    // 乐观更新：指定态立即反映，失败回滚。
+    const previous = activeSession
+    setSessions((current) =>
+      current.map((session) =>
+        session.id === activeSession.id ? { ...session, plugins: next } : session,
+      ),
+    )
+    try {
+      const updated = await setSessionPlugins(activeSession.id, next)
+      setSessions((current) =>
+        current.some((session) => session.id === updated.id)
+          ? current.map((session) => (session.id === updated.id ? updated : session))
+          : [updated, ...current],
+      )
+    } catch (cause) {
+      setSessions((current) =>
+        current.map((session) => (session.id === previous.id ? previous : session)),
+      )
+      updateSessionChat(activeSession.id, (state) => ({
+        ...state,
+        error: cause instanceof Error ? cause.message : '切换插件指定失败',
+      }))
+    } finally {
+      setPluginsSaving(false)
+    }
+  }
+
+  /**
+   * 点击插件快捷指令：把 `/name ` 插到草稿开头。指令调用解析要求 `/name` 位于
+   * 输入起始处，已有正文则作为参数排在指令后面；随后把焦点交回输入末尾。
+   */
+  function insertPluginCommand(name: string): void {
+    const current = store.get(draftsAtom)[draftKey] ?? ''
+    const body = current.trim()
+    const next = body.length === 0 ? `/${name} ` : `/${name} ${body}`
+    writeDraft(draftKey, next)
+    requestAnimationFrame(() => {
+      const node = textareaRef.current
+      if (!node) return
+      node.focus()
+      const end = node.value.length
+      node.setSelectionRange(end, end)
+    })
+  }
+
   const [reverting, setReverting] = useState<string | null>(null)
   const [revertConflict, setRevertConflict] = useState<{
     turnId: string
@@ -781,6 +852,11 @@ export function ChatView(): React.JSX.Element {
   useEffect(() => {
     void refreshSkills().catch(() => undefined)
   }, [refreshSkills])
+
+  // 插件注册表同理：插件中心启停/安装/配置后，输入框指定器看到的是同一份快照。
+  useEffect(() => {
+    void refreshPlugins().catch(() => undefined)
+  }, [refreshPlugins])
 
   // History backfill: only for sessions whose cache is not yet the full
   // picture (first open after launch). applyHistory merges persisted turns
@@ -1109,7 +1185,28 @@ export function ChatView(): React.JSX.Element {
     // `new:<mode>` draft must never be sent into the wrong pane.
     if (activeSessionId && (!activeSession || activeSession.mode === mode)) return activeSessionId
     const created = await createSession()
-    return created?.id ?? null
+    if (!created) return null
+    // 首轮前指定的插件由本页草稿暂存：会话建好后立即补写并清空草稿，
+    // 否则「新建会话」与首轮发送之间会丢掉这次指定。
+    if (mode === 'agent' && draftPluginPins.length > 0) {
+      try {
+        const updated = await setSessionPlugins(created.id, draftPluginPins)
+        setSessions((current) =>
+          current.some((session) => session.id === updated.id)
+            ? current.map((session) => (session.id === updated.id ? updated : session))
+            : [updated, ...current],
+        )
+      } catch (cause) {
+        notify.error({
+          title: '插件指定未写入新会话',
+          description: cause instanceof Error ? cause.message : String(cause),
+        })
+      } finally {
+        // 新会话已经建好：无论写入成败都清掉草稿，避免未遂的选择悄悄带给下一个会话。
+        setDraftPluginPins([])
+      }
+    }
+    return created.id
   }
 
   async function pickAttachments(): Promise<void> {
@@ -1815,6 +1912,12 @@ export function ChatView(): React.JSX.Element {
           skillPins,
           skillsBusy: skillsSaving,
           onSelectSkillPins: (next) => void changeSkillPins(next),
+          showPlugins: mode === 'agent',
+          plugins,
+          pluginPins,
+          pluginsBusy: pluginsSaving,
+          onSelectPluginPins: (next) => void changePluginPins(next),
+          onInsertPluginCommand: insertPluginCommand,
           sessionId: activeSessionId,
           showAutoMode: mode === 'agent' && Boolean(activeSessionId) && !childLocked,
           autoMode,

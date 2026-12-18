@@ -4,7 +4,7 @@
  * 只读来源，提供一键迁库后退役。全局 / 项目 / 对话三级都是引用与激活范围，
  * 不复制实体，库内 name 唯一。
  */
-export type SkillSource = 'builtin' | 'user' | 'project-legacy'
+export type SkillSource = 'builtin' | 'user' | 'project-legacy' | 'plugin'
 
 /** @deprecated 改用 `SkillSource`；保留一个版本周期供旧读取方过渡。 */
 export type SkillOrigin = 'global' | 'project'
@@ -31,6 +31,8 @@ export interface SkillMeta {
    * 注入时指定组排前并提示模型优先采纳；不是白名单，其余技能仍可自动发现。
    */
   pinned?: boolean
+  /** `source: 'plugin'` 时归属的插件 id；运行计划注入的技能带此标记。 */
+  pluginId?: string
   /** @deprecated 改用 `source`。 */
   origin?: SkillOrigin
 }

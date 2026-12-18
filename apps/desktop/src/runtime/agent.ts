@@ -58,7 +58,7 @@ import {
 } from '../main/services/turn-summary'
 import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
-import { createSkillTool } from '../main/services/granted-skill'
+import { createSkillTool, readSkillDirectoryResource } from '../main/services/granted-skill'
 import { createWebSearchTool } from '../main/services/granted-web-search'
 import { createPageTools, type PageCaller } from '../main/services/granted-page-tools'
 import { createAskUserTool } from '../main/services/granted-ask-user'
@@ -573,6 +573,14 @@ async function runAgent(
     // 运行时只按名读取宿主给定的 location，不再自行扫描磁盘。这里留一个
     // SkillStore 实例仅用于使用统计记账（source+name）。
     const skillUsage = new SkillStore()
+    // 运行计划注入的插件技能与技能库技能共用 skill 工具：插件技能的资源在
+    // 插件目录内按 location 解析，库内技能继续走 SkillStore。
+    const skillCatalog = options.context?.skills ?? []
+    const readSkillResource = (name: string, resource: string): string => {
+      const meta = skillCatalog.find((item) => item.name === name)
+      if (meta?.source === 'plugin') return readSkillDirectoryResource(meta.location, resource)
+      return skillUsage.loadResource(name, resource)
+    }
     const steps = new Map<string, ToolStep>()
     const registry = registryFor(sessionId)
 
@@ -748,11 +756,11 @@ async function runAgent(
         },
       }),
       createSkillTool(
-        options.context?.skills ?? [],
+        skillCatalog,
         (source, name) => skillUsage.recordUsage(source, name),
         pi,
         typebox,
-        (name, resource) => skillUsage.loadResource(name, resource),
+        readSkillResource,
       ),
       createWebFetchTool(pi, typebox),
       createWebSearchTool(pi, typebox, async (query, maxResults) => {

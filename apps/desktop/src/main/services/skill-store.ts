@@ -661,7 +661,10 @@ export class SkillStore {
       }
       if (typeof event.name !== 'string' || typeof event.at !== 'number') continue
       const source: SkillSource =
-        event.source === 'builtin' || event.source === 'user' || event.source === 'project-legacy'
+        event.source === 'builtin' ||
+        event.source === 'user' ||
+        event.source === 'project-legacy' ||
+        event.source === 'plugin'
           ? event.source
           : sourceByName.get(event.name) ?? 'user'
       const key = usageKey(source, event.name)

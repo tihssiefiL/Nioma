@@ -37,6 +37,7 @@ import {
   TERMINAL_IPC,
   EXPERT_IPC,
   SKILL_IPC,
+  PLUGIN_IPC,
   UI_IPC,
 } from '@nioma/protocol'
 import type {
@@ -154,6 +155,13 @@ import type {
   SessionGrant,
   ShortcutId,
   ShortcutState,
+  PluginConfigInput,
+  PluginConfigState,
+  PluginDetail,
+  PluginExportResult,
+  PluginImportPreview,
+  PluginInstallInput,
+  PluginSnapshot,
   SkillDetail,
   SkillImportInstallInput,
   SkillImportPreview,
@@ -584,6 +592,9 @@ const api = {
     /** 对话显式指定的技能（强信号，非白名单）；仅 Agent 会话，下一轮生效。 */
     setSkillPins: (sessionId: string, names: string[]): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.SET_SKILL_PINS, sessionId, names),
+    /** 对话显式指定的插件 id（本会话生效）；仅 Agent 会话，下一轮生效。 */
+    setPlugins: (sessionId: string, ids: string[]): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.SET_PLUGINS, sessionId, ids),
     /** 会话级顾问：null 清除。 */
     setExpert: (sessionId: string, expertId: string | null): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.SET_EXPERT, sessionId, expertId),
@@ -818,6 +829,36 @@ const api = {
     /** 编辑用户技能的分类/标签（只改库索引）。 */
     setMeta: (name: string, meta: SkillMetaInput): Promise<SkillInfo> =>
       ipcRenderer.invoke(SKILL_IPC.SET_META, name, meta),
+  },
+  plugins: {
+    list: (): Promise<PluginSnapshot> => ipcRenderer.invoke(PLUGIN_IPC.LIST),
+    get: (id: string): Promise<PluginDetail> => ipcRenderer.invoke(PLUGIN_IPC.GET, id),
+    /** 解析源文件/目录并校验；不落盘。 */
+    previewImport: (path: string): Promise<PluginImportPreview> =>
+      ipcRenderer.invoke(PLUGIN_IPC.PREVIEW_IMPORT, path),
+    /** 确认安装：宿主重新读取校验 → 落盘。 */
+    install: (input: PluginInstallInput): Promise<PluginSnapshot> =>
+      ipcRenderer.invoke(PLUGIN_IPC.INSTALL, input),
+    /** 导出为 .nioma-plugin（走系统保存对话框，不含配置值与凭据）。 */
+    exportPlugin: (id: string): Promise<PluginExportResult> =>
+      ipcRenderer.invoke(PLUGIN_IPC.EXPORT, id),
+    uninstall: (id: string): Promise<PluginSnapshot> =>
+      ipcRenderer.invoke(PLUGIN_IPC.UNINSTALL, id),
+    enable: (id: string): Promise<PluginSnapshot> => ipcRenderer.invoke(PLUGIN_IPC.ENABLE, id),
+    disable: (id: string): Promise<PluginSnapshot> => ipcRenderer.invoke(PLUGIN_IPC.DISABLE, id),
+    /** 项目级覆盖：enabled 为 null 表示清除覆盖、跟随全局。 */
+    setProjectEnabled: (
+      projectId: string,
+      pluginId: string,
+      enabled: boolean | null,
+    ): Promise<PluginSnapshot> =>
+      ipcRenderer.invoke(PLUGIN_IPC.SET_PROJECT_ENABLED, projectId, pluginId, enabled),
+    getConfig: (id: string): Promise<PluginConfigState> =>
+      ipcRenderer.invoke(PLUGIN_IPC.GET_CONFIG, id),
+    updateConfig: (id: string, input: PluginConfigInput): Promise<PluginConfigState> =>
+      ipcRenderer.invoke(PLUGIN_IPC.UPDATE_CONFIG, id, input),
+    /** 选择本地插件开发目录；取消返回 null。 */
+    pickDirectory: (): Promise<string | null> => ipcRenderer.invoke(PLUGIN_IPC.PICK_DIRECTORY),
   },
   mcp: {
     list: (): Promise<McpServersSnapshot> => ipcRenderer.invoke(MCP_IPC.LIST),

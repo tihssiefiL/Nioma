@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "com.nioma.weekly-report",
+  "name": "周报助手",
+  "version": "1.0.0",
+  "description": "读取当前项目最近 N 天的 Git 提交，按功能开发、Bug 修复与其他分类整理成 Markdown 周报，并可导出为项目文档。",
+  "author": { "name": "Nioma" },
+  "license": "MIT",
+  "category": "效率工具",
+  "keywords": ["周报", "git", "工作总结", "markdown", "汇报"],
+  "engines": { "nioma": ">=0.1.0" },
+  "contributes": {
+    "skills": ["skills/weekly-report"],
+    "commands": [
+      {
+        "name": "weekly",
+        "title": "生成周报",
+        "description": "按最近若干天的 Git 提交生成 Markdown 周报；$ARGUMENTS 可指定天数、日期范围或输出语言。",
+        "entry": "commands/weekly.md"
+      }
+    ]
+  },
+  "configuration": {
+    "properties": {
+      "days": {
+        "type": "number",
+        "title": "统计天数",
+        "description": "生成周报时回溯的天数，默认 7 天（最近一周）。",
+        "default": 7
+      },
+      "language": {
+        "type": "select",
+        "title": "输出语言",
+        "description": "周报标题与正文使用的语言。",
+        "options": ["中文", "English"],
+        "default": "中文"
+      }
+    }
+  },
+  "permissions": {
+    "workspace": ["read", "write"]
+  }
+}

@@ -100,7 +100,9 @@ import { FileSecretStore } from './storage/file-secret-store'
 import { webSearch } from './services/web-search'
 import { PageSessionService } from './services/page-session'
 import { installPageProtocol, registerPageScheme } from './services/page-protocol'
-import { resolveBuiltinSkillsDir } from './services/builtin-skills-path'
+import { resolveBuiltinPluginsDir, resolveBuiltinSkillsDir } from './services/builtin-skills-path'
+import { PluginManager } from './services/plugins/plugin-manager'
+import { registerPluginIpc } from './ipc/plugin'
 import { cleanSpillDirs, SPILL_MAX_AGE_MS } from './services/tool-governance'
 import { cleanProcessRegistries } from './services/process-registry'
 import { InteractionBroker } from './services/interaction-broker'
@@ -451,6 +453,14 @@ app.whenReady().then(() => {
   // 目录只读；首批内置内容 P2 定，机制先就位。
   const builtinSkillsDir = resolveBuiltinSkillsDir(app.getAppPath(), app.isPackaged, process.resourcesPath)
   const skillStore = new SkillStore({ builtinDir: builtinSkillsDir })
+  // 内置插件同样随应用分发（resources/plugins，只读）；用户导入的插件与配置
+  // 落在 ~/.nioma/plugins，凭据走 FileSecretStore。
+  const builtinPluginsDir = resolveBuiltinPluginsDir(app.getAppPath(), app.isPackaged, process.resourcesPath)
+  const pluginManager = new PluginManager({
+    builtinDir: builtinPluginsDir,
+    secrets: secretStore,
+    appVersion: app.getVersion(),
+  })
   const todoStore = new ProjectTodoStore()
   // 会话任务进度：跟会话目录走，删会话就一起没了；与项目待办刻意分开。
   const taskStore = new SessionTaskStore()
@@ -470,6 +480,7 @@ app.whenReady().then(() => {
     channels: channelService,
     memory: memoryStore,
     skills: skillStore,
+    plugins: pluginManager,
     todos: todoStore,
     tasks: taskStore,
     attachments: attachmentService,
@@ -885,6 +896,7 @@ app.whenReady().then(() => {
     sessionLog,
     memoryStore,
     skillStore,
+    plugins: pluginManager,
     mcpStore,
     todoStore,
     taskStore,
@@ -1185,6 +1197,7 @@ app.whenReady().then(() => {
     runSnapshots,
     queueEvent,
     consultExpert,
+    pluginManager,
   )
   const terminalService = new TerminalService({
     getTabLimits: () => uiPrefsStore.get().terminalTabLimits,
@@ -1305,6 +1318,7 @@ app.whenReady().then(() => {
       sessionLog,
       memoryStore,
       skillStore,
+      plugins: pluginManager,
       runtime,
       todoStore,
       taskStore,
@@ -1409,6 +1423,7 @@ app.whenReady().then(() => {
   registerMediaProtocol(mediaResolver)
   registerMemoryIpc(memoryStore)
   registerSkillIpc(skillStore, projectStore)
+  registerPluginIpc(pluginManager)
   registerAnalysisIpc(analysisService, expertStore, analysisBudgetStore, projectStore)
   // 启动对账：主进程重启意味着所有子会话都已结束，把「运行中」的任务标成阻塞，
   // 绝不自动重派写任务。

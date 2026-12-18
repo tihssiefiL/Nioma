@@ -153,6 +153,9 @@ export function registerSessionIpc(
       ...(mode === 'agent' && Array.isArray(input?.skillPins)
         ? { skillPins: input.skillPins.filter((n): n is string => typeof n === 'string') }
         : {}),
+      ...(mode === 'agent' && Array.isArray(input?.plugins)
+        ? { plugins: input.plugins.filter((n): n is string => typeof n === 'string') }
+        : {}),
       // 首轮前就选了顾问：随会话一并落盘，第一轮就能按它咨询。
       ...(mode === 'agent' && typeof input?.expertId === 'string' && input.expertId
         ? { expertId: input.expertId }
@@ -205,6 +208,21 @@ export function registerSessionIpc(
       // 与 MCP 一样：运行时快照目录，改动下一轮生效。悬空名不拒绝（UI 标缺失），
       // 解析时跳过。
       return store.updateSession(id, { skillPins: names as string[] })
+    },
+  )
+
+  ipcMain.handle(
+    SESSION_IPC.SET_PLUGINS,
+    (_event, sessionId: unknown, ids: unknown): SessionInfo => {
+      const id = assertSessionId(sessionId)
+      const session = store.getSession(id)
+      if (!session) throw new Error('会话不存在，请刷新会话列表')
+      if (session.mode === 'chat') throw new Error('纯对话模式不使用插件')
+      if (!Array.isArray(ids) || ids.some((item) => typeof item !== 'string')) {
+        throw new Error('插件列表参数错误')
+      }
+      // 与 MCP、技能一致：运行时快照计划，改动下一轮生效；悬空 id 解析时跳过。
+      return store.updateSession(id, { plugins: ids as string[] })
     },
   )
 

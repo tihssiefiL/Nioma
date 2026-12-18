@@ -717,6 +717,86 @@ try {
   }
   console.log('mcp: ok')
 
+  // --- Plugins: builtin discovery, detail, config round-trip, enable/disable ---
+  const pluginSnapshot = (await page.evaluate('window.nioma.plugins.list()')) as {
+    plugins: Array<{
+      manifest: { id: string; version: string }
+      source: string
+      status: string
+      enabled: boolean
+      capabilities: {
+        skills: Array<{ namespaced: string }>
+        commands: Array<{ name: string }>
+      }
+    }>
+    errors: string[]
+  }
+  if (pluginSnapshot.errors.length !== 0) {
+    throw new Error(`plugin list should be clean: ${JSON.stringify(pluginSnapshot.errors)}`)
+  }
+  const builtinPlugin = pluginSnapshot.plugins.find(
+    (item) => item.manifest.id === 'com.nioma.code-review',
+  )
+  if (!builtinPlugin || builtinPlugin.source !== 'builtin' || builtinPlugin.status !== 'enabled') {
+    throw new Error(
+      `builtin plugin should be loaded and enabled: ${JSON.stringify(pluginSnapshot.plugins.map((p) => p.manifest.id))}`,
+    )
+  }
+  if (!builtinPlugin.capabilities.commands.some((command) => command.name === 'review')) {
+    throw new Error('builtin plugin should contribute the /review command')
+  }
+  if (
+    !builtinPlugin.capabilities.skills.some(
+      (skill) => skill.namespaced === 'com.nioma.code-review/code-review',
+    )
+  ) {
+    throw new Error('builtin plugin should contribute its namespaced skill')
+  }
+  const pluginDetail = (await page.evaluate(
+    `window.nioma.plugins.get('com.nioma.code-review')`,
+  )) as { readme: string; readonly: boolean }
+  if (!pluginDetail.readme.trim() || !pluginDetail.readonly) {
+    throw new Error('plugin detail should expose README and mark builtin plugins read-only')
+  }
+  const pluginConfigBefore = (await page.evaluate(
+    `window.nioma.plugins.getConfig('com.nioma.weekly-report')`,
+  )) as { values: Record<string, unknown>; missing: string[] }
+  if (
+    pluginConfigBefore.values.days !== 7 ||
+    pluginConfigBefore.values.language !== '中文' ||
+    pluginConfigBefore.missing.length !== 0
+  ) {
+    throw new Error(`plugin config defaults wrong: ${JSON.stringify(pluginConfigBefore)}`)
+  }
+  const pluginConfigAfter = (await page.evaluate(
+    `window.nioma.plugins.updateConfig('com.nioma.weekly-report', { values: { days: 14 } })`,
+  )) as { values: Record<string, unknown> }
+  if (pluginConfigAfter.values.days !== 14) {
+    throw new Error('plugin config update did not persist')
+  }
+  await page.evaluate(
+    `window.nioma.plugins.updateConfig('com.nioma.weekly-report', { values: { days: 7 } })`,
+  )
+  const disabledSnapshot = (await page.evaluate(
+    `window.nioma.plugins.disable('com.nioma.code-review')`,
+  )) as typeof pluginSnapshot
+  if (
+    disabledSnapshot.plugins.find((item) => item.manifest.id === 'com.nioma.code-review')?.status !==
+    'disabled'
+  ) {
+    throw new Error('plugin disable did not apply')
+  }
+  const enabledSnapshot = (await page.evaluate(
+    `window.nioma.plugins.enable('com.nioma.code-review')`,
+  )) as typeof pluginSnapshot
+  if (
+    enabledSnapshot.plugins.find((item) => item.manifest.id === 'com.nioma.code-review')?.status !==
+    'enabled'
+  ) {
+    throw new Error('plugin enable did not apply')
+  }
+  console.log('plugins: ok')
+
   // --- 设置页：未保存表单守卫 + 开发预览分区隐藏 ---------------------------
   // 构建产物是生产模式：「界面组件」开发预览不该出现在设置导航里。
   if ((await page.getByRole('button', { name: '界面组件', exact: true }).count()) !== 0) {

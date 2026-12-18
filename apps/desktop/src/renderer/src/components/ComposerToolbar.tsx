@@ -3,6 +3,7 @@ import type {
   ContextUsage,
   McpServerConfig,
   McpSessionChoice,
+  PluginInfo,
   SkillInfo,
   ToolStep,
   Usage,
@@ -15,6 +16,7 @@ import { McpSelector } from './McpSelector'
 import { ModelSelector } from './ModelSelector'
 import { ExpertSelector } from './ExpertSelector'
 import { SkillPinSelector } from './SkillPinSelector'
+import { PluginSelector } from './plugins/PluginSelector'
 import { AttachIcon, SendIcon, StopIcon } from './ChatChrome'
 
 export interface ComposerToolbarProps {
@@ -46,6 +48,14 @@ export interface ComposerToolbarProps {
   skillPins?: string[]
   skillsBusy?: boolean
   onSelectSkillPins?: (names: string[]) => void
+  /** Agent 会话才渲染插件指定器；Chat 不加载插件能力。 */
+  showPlugins?: boolean
+  plugins?: PluginInfo[]
+  pluginPins?: string[]
+  pluginsBusy?: boolean
+  onSelectPluginPins?: (ids: string[]) => void
+  /** 点击插件快捷指令：把 `/name ` 插入当前输入草稿。 */
+  onInsertPluginCommand?: (name: string) => void
   /** Agent 会话才渲染「会话顾问」：每轮先由这位专家给建议。 */
   showExpert?: boolean
   experts?: Array<{ id: string; name: string }>
@@ -173,6 +183,15 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
             pins={props.skillPins ?? []}
             busy={props.skillsBusy}
             onSelect={props.onSelectSkillPins}
+          />
+        ) : null}
+        {props.showPlugins && props.onSelectPluginPins ? (
+          <PluginSelector
+            plugins={props.plugins ?? []}
+            pins={props.pluginPins ?? []}
+            busy={props.pluginsBusy}
+            onSelect={props.onSelectPluginPins}
+            onInsertCommand={(name) => props.onInsertPluginCommand?.(name)}
           />
         ) : null}
         {props.showExpert ? (

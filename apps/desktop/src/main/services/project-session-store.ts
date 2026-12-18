@@ -55,6 +55,8 @@ export interface SessionRecord {
   mcp?: McpSessionChoice
   /** 对话显式指定的库技能名（强信号，非白名单）；仅 Agent 会话。 */
   skillPins?: string[]
+  /** 对话显式指定的插件 id（本会话生效）；仅 Agent 会话。 */
+  plugins?: string[]
   /** 分叉来源：父会话 id；缺省表示顶层会话。 */
   parentSessionId?: string
   /** root = 普通新建；fork = 从某会话某一轮复制而来。 */
@@ -291,6 +293,8 @@ export class ProjectSessionStore {
     mcp?: McpSessionChoice
     /** 首轮前指定的技能；chat 会话不存。 */
     skillPins?: string[]
+    /** 首轮前指定的插件 id；chat 会话不存。 */
+    plugins?: string[]
     /** 首轮前选中的顾问；chat 会话不存。 */
     expertId?: string
     /** 分叉出来的会话指向它的来源；普通新建不传。 */
@@ -324,6 +328,9 @@ export class ProjectSessionStore {
       mcp: input.mcp ?? defaultMcpChoice(mode),
       ...(mode === 'agent' && input.skillPins?.length
         ? { skillPins: sanitizeNameList(input.skillPins) }
+        : {}),
+      ...(mode === 'agent' && input.plugins?.length
+        ? { plugins: sanitizeNameList(input.plugins) }
         : {}),
       // 顾问只有 Agent 会话用得上；空字符串等同于没选。
       ...(mode === 'agent' && input.expertId ? { expertId: input.expertId } : {}),
@@ -401,7 +408,10 @@ export class ProjectSessionStore {
   updateSession(
     id: string,
     patch: Partial<
-      Pick<SessionRecord, 'title' | 'status' | 'channelId' | 'modelId' | 'mcp' | 'skillPins' | 'expertId'>
+      Pick<
+        SessionRecord,
+        'title' | 'status' | 'channelId' | 'modelId' | 'mcp' | 'skillPins' | 'plugins' | 'expertId'
+      >
     >,
   ): SessionRecord {
     const session = this.getSession(id)
@@ -545,6 +555,7 @@ export class ProjectSessionStore {
               ? defaultMcpChoice(mode)
               : normalizeMcpSessionChoice(session.mcp),
           skillPins: sanitizeNameList(session.skillPins),
+          plugins: sanitizeNameList(session.plugins),
           childWriteScope:
             session.childWriteScope === 'readonly' || session.childWriteScope === 'project-write'
               ? session.childWriteScope

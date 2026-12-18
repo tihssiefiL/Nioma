@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "com.nioma.plugin-creator",
+  "name": "插件创建器",
+  "version": "1.0.0",
+  "description": "把一套可重复的工作流沉淀成 Nioma 插件：生成符合插件协议的 plugin.json、技能、快捷指令与 README，并指导你在插件中心导入本地目录。",
+  "author": { "name": "Nioma" },
+  "license": "MIT",
+  "category": "开发工具",
+  "keywords": ["插件", "插件开发", "工作流", "技能", "快捷指令"],
+  "engines": { "nioma": ">=0.1.0" },
+  "contributes": {
+    "skills": ["skills/plugin-authoring"],
+    "commands": [
+      {
+        "name": "create-plugin",
+        "title": "创建插件",
+        "description": "把描述中的工作流做成可导入的 Nioma 插件目录：清单、技能、快捷指令与说明文档。",
+        "entry": "commands/create-plugin.md"
+      }
+    ]
+  },
+  "permissions": {
+    "workspace": ["read", "write"]
+  }
+}

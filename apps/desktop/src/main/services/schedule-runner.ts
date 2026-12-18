@@ -9,6 +9,13 @@ import type { SessionLog } from './session-log'
 import type { SessionTaskStore } from './session-task-store'
 import type { SkillStore } from './skill-store'
 import { readProjectInstructions } from './project-instructions'
+import type { PluginManager } from './plugins/plugin-manager'
+import {
+  buildPluginRunPlan,
+  expandPluginInput,
+  mergePluginSkills,
+  pluginOnlyMcpPlan,
+} from './plugin-run'
 
 export interface ScheduledRunDeps {
   store: ProjectSessionStore
@@ -20,6 +27,8 @@ export interface ScheduledRunDeps {
   todoStore?: ProjectTodoStore
   taskStore?: SessionTaskStore
   isPlanBypassed?: (sessionId: string) => boolean
+  /** 插件系统：解析该会话生效的插件技能与指令。 */
+  plugins?: PluginManager
 }
 
 /**
@@ -63,6 +72,17 @@ export async function startScheduledRun(
     source: 'project',
   }))
 
+  // 插件运行计划：与手动发送同一套三级生效规则；定时任务没有会话级指定之外的
+  // 交互，所以只带项目覆盖与会话记录里已存的指定。
+  const pluginPlan = buildPluginRunPlan(deps.plugins, {
+    mode: 'agent',
+    projectId: project.id,
+    sessionPlugins: session.plugins ?? [],
+  })
+  // 快捷指令：定时任务的提示词也可以写成 `/weekly …`，命中即展开为模板正文。
+  const expanded = expandPluginInput(pluginPlan, schedule.prompt)
+  const pluginMcp = pluginOnlyMcpPlan(pluginPlan)
+
   const context: AgentContext = {
     projectInstructions: readProjectInstructions([project.root]),
     memory: deps.memoryStore
@@ -70,16 +90,19 @@ export async function startScheduledRun(
       .filter((item) => !item.projectId || item.projectId === project.id),
     todos: deps.todoStore?.list(project.id) ?? [],
     tasks: deps.taskStore ? deps.taskStore.list(session.id) : [],
-    skills: deps.skillStore.catalogForSession({
-      projectRoot: project.root,
-      skillRefs: project.skillRefs,
-      skillPins: session.skillPins,
-    }),
+    skills: mergePluginSkills(
+      deps.skillStore.catalogForSession({
+        projectRoot: project.root,
+        skillRefs: project.skillRefs,
+        skillPins: session.skillPins,
+      }),
+      pluginPlan,
+    ),
   }
 
   const { runId } = await deps.runtime.startRun({
     sessionId: session.id,
-    input: schedule.prompt,
+    input: expanded.input.trim() || schedule.prompt,
     channel: {
       provider: target.provider,
       baseUrl: target.baseUrl,
@@ -89,6 +112,8 @@ export async function startScheduledRun(
     grants,
     context,
     mode: 'agent',
+    // 插件声明的 MCP 服务器随计划加载；用户 MCP 在定时任务里仍然关闭。
+    ...(pluginMcp ? { mcp: pluginMcp } : {}),
     // 自动任务不替用户跳过方案审批：用户没在场，就不能替他点头。
     planApproval: deps.isPlanBypassed?.(session.id) !== true,
   })

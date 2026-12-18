@@ -46,6 +46,7 @@ import { QuitExitGuard } from './components/QuitExitGuard'
 import { TaskCenter } from './components/TaskCenter'
 import { SessionList } from './components/SessionList'
 import { SettingsView } from './components/SettingsView'
+import { PluginCenter } from './components/plugins/PluginCenter'
 import { SidePanel } from './components/SidePanel'
 import { WorkspaceStatusBar } from './components/WorkspaceStatusBar'
 import { TerminalDock } from './components/TerminalDock'
@@ -85,6 +86,26 @@ function GearIcon(): React.JSX.Element {
     >
       <circle cx="12" cy="12" r="3" />
       <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+    </svg>
+  )
+}
+
+function PluginsIcon(): React.JSX.Element {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3 3 7.5v9L12 21l9-4.5v-9L12 3Z" />
+      <path d="M3 7.5 12 12l9-4.5" />
+      <path d="M12 12v9" />
     </svg>
   )
 }
@@ -427,14 +448,22 @@ export function App(): React.JSX.Element {
   // 红点角标：有新版时「设置」齿轮亮红点，进过一次关于页即熄灭（见 SettingsView）。
   const showUpdateBadge = useAtomValue(updateBadgeAtom)
 
-  // 设置页隐藏终端，保留 xterm 实例和事件订阅，返回时仍可操作原来的标签。
+  // 设置页与插件中心是整页视图：隐藏侧栏与主内容区，但保留终端 xterm 实例和
+  // 事件订阅，返回对话时仍可操作原来的标签。
   const settingsOpen = view === 'settings'
+  const pluginsOpen = view === 'plugins'
+  const fullViewOpen = settingsOpen || pluginsOpen
   return (
     <div
       className="app"
       style={{ '--sidebar-width': `${sidebarWidth}px` } as React.CSSProperties}
     >
-      {settingsOpen ? <SettingsView onBack={() => setView('chat')} /> : <aside className="sidebar">
+      {settingsOpen ? (
+        <SettingsView onBack={() => setView('chat')} />
+      ) : pluginsOpen ? (
+        <PluginCenter onClose={() => setView('chat')} />
+      ) : (
+        <aside className="sidebar">
         <ResizeHandle
           edge="right"
           width={sidebarWidth}
@@ -488,6 +517,16 @@ export function App(): React.JSX.Element {
         <SessionList />
 
         <div className="sidebar-footer">
+          <Tooltip label="插件中心">
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="插件中心"
+              onClick={() => setView('plugins')}
+            >
+              <PluginsIcon />
+            </button>
+          </Tooltip>
           <Tooltip label="设置 (⌘,)">
             <button
               type="button"
@@ -522,14 +561,15 @@ export function App(): React.JSX.Element {
             </button>
           </Tooltip>
         </div>
-      </aside>}
+        </aside>
+      )}
 
-      <main className="content" hidden={settingsOpen}>
+      <main className="content" hidden={fullViewOpen}>
         {channels !== null && channels.length === 0 ? (
-          !settingsOpen && <OnboardingView onDone={() => void refreshChannels()} />
+          !fullViewOpen && <OnboardingView onDone={() => void refreshChannels()} />
         ) : (
           <div className="content-column">
-            {!settingsOpen && <div
+            {!fullViewOpen && <div
               className="workspace"
               style={{ '--side-panel-width': `${sidePanelWidth}px` } as React.CSSProperties}
             >
@@ -542,14 +582,14 @@ export function App(): React.JSX.Element {
               <div id="git-review-host" />
             </div>}
             <TerminalDock />
-            {!settingsOpen && <WorkspaceStatusBar />}
+            {!fullViewOpen && <WorkspaceStatusBar />}
           </div>
         )}
       </main>
 
       <RecoveryWizard />
       <InteractionOverlay />
-      {!settingsOpen && <SearchDialog />}
+      {!fullViewOpen && <SearchDialog />}
       <MessageHost />
       <NotificationHost />
       <ConfirmHost />

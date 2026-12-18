@@ -39,6 +39,13 @@ import type { McpStore } from '../services/mcp-store'
 import type { RunSnapshotStore } from '../services/run-snapshot'
 import type { SessionRecord } from '../services/project-session-store'
 import { readProjectInstructions } from '../services/project-instructions'
+import type { PluginManager } from '../services/plugins/plugin-manager'
+import {
+  buildPluginRunPlan,
+  expandPluginInput,
+  mergeMcpPlanWithPlugins,
+  mergePluginSkills,
+} from '../services/plugin-run'
 
 /**
  * Channel + model + working directory for a session's model calls. Shared by
@@ -116,6 +123,8 @@ export function registerAgentIpc(
     question: string
     signal?: AbortSignal
   }) => Promise<{ expertName: string; advice: string } | null>,
+  /** 插件系统：按会话解析生效插件的能力（技能 / 指令 / MCP）。 */
+  pluginManager?: PluginManager,
 ): void {
   /**
    * Snapshot the session's MCP choice into the run plan. `off`, chat mode and a
@@ -247,6 +256,16 @@ export function registerAgentIpc(
       throw new Error('会话绑定的项目已不存在，请重新导入项目或新建会话')
     }
     const scopeProjects = boundProject ? [boundProject] : []
+    // 插件运行计划：按全局启停、项目覆盖与会话指定解析；Chat 恒为空计划。
+    const pluginPlan = buildPluginRunPlan(pluginManager, {
+      mode: session.mode,
+      ...(boundProject ? { projectId: boundProject.id } : {}),
+      sessionPlugins: session.plugins ?? [],
+    })
+    // 快捷指令：输入以 `/name 参数` 命中生效插件的指令时，用模板正文作为本轮提示词；
+    // 会话记录里仍保留用户原样输入的文本。
+    const expandedInput = expandPluginInput(pluginPlan, input)
+    const runInput = expandedInput.input.trim()
     const attachments = attachmentService.resolve(sessionId, selectedAttachmentIds)
     const attachmentInfo: AttachmentInfo[] = attachments.map((item) => ({
       id: item.id,
@@ -330,11 +349,14 @@ export function registerAgentIpc(
       tasks: taskStore ? taskStore.list(sessionId) : [],
       skills:
         session.mode === 'agent' && boundProject
-          ? skillStore.catalogForSession({
-              projectRoot: boundProject.root,
-              skillRefs: boundProject.skillRefs,
-              skillPins: session.skillPins,
-            })
+          ? mergePluginSkills(
+              skillStore.catalogForSession({
+                projectRoot: boundProject.root,
+                skillRefs: boundProject.skillRefs,
+                skillPins: session.skillPins,
+              }),
+              pluginPlan,
+            )
           : [],
       ...(sessionFiles.length > 0 ? { sessionFiles } : {}),
       ...(referencePaths.length > 0 ? { referencePaths } : {}),
@@ -412,7 +434,7 @@ export function registerAgentIpc(
 
     const result = await runtime.startRun({
       sessionId,
-      input: input.trim(),
+      input: runInput,
       channel: {
         provider: target.provider,
         baseUrl: target.baseUrl,
@@ -425,7 +447,10 @@ export function registerAgentIpc(
       mode: session.mode,
       interactive: true,
       ...(Array.isArray(verification) ? { verification } : {}),
-      mcp: resolveMcpPlan(session),
+      mcp: mergeMcpPlanWithPlugins(resolveMcpPlan(session), pluginPlan.mcpServers) ?? {
+        mode: 'off',
+        servers: [],
+      },
       // 方案审批：Agent 会话默认要求；用户在本会话里选过“不用再问”后放行。
       // 只影响写入工具门禁，不替代 WorkspaceGrant 与命令风险审批。
       // 只读子会话没有可拦的写入，再要求交方案只是多一轮无效弹层。

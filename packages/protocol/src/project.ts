@@ -57,6 +57,8 @@ export interface SessionCreateInput {
   mcp?: McpSessionChoice
   /** 首轮前在输入框指定的技能；仅 agent 会话有意义，chat 忽略。 */
   skillPins?: string[]
+  /** 首轮前在输入框指定的插件 id；仅 agent 会话有意义，chat 忽略。 */
+  plugins?: string[]
   /**
    * 首轮前在输入框选中的顾问；仅 agent 会话有意义，chat 忽略。
    *
@@ -103,6 +105,11 @@ export interface SessionInfo {
    * 仅 Agent 会话；缺省无指定。
    */
   skillPins?: string[]
+  /**
+   * 对话显式指定的插件 id：这些插件在本次会话中生效（即使全局/项目未启用）。
+   * 仅 Agent 会话；悬空 id 解析时跳过。
+   */
+  plugins?: string[]
   /**
    * Session this one was forked from. Absent on ordinary conversations and on
    * records written before forking existed, which readers must treat the same

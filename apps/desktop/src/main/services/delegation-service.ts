@@ -23,6 +23,8 @@ import { readProjectInstructions } from './project-instructions'
 import type { SessionLog } from './session-log'
 import type { SessionTaskStore } from './session-task-store'
 import type { SkillStore } from './skill-store'
+import type { PluginManager } from './plugins/plugin-manager'
+import { buildPluginRunPlan, mergePluginSkills, pluginOnlyMcpPlan } from './plugin-run'
 import type { ProjectTodoStore } from './project-todo-store'
 import { readonlyChildToolPolicy, withPlanGateTools } from './child-session-policy'
 
@@ -50,6 +52,8 @@ export interface DelegationDeps {
   channels: ChannelService
   memory: MemoryStore
   skills: SkillStore
+  /** 插件系统：子会话继承项目生效插件的能力。 */
+  plugins?: PluginManager
   todos?: ProjectTodoStore
   tasks?: SessionTaskStore
   attachments?: AttachmentService
@@ -430,6 +434,13 @@ export class DelegationService {
       ? readonlyChildToolPolicy(args.policy.toolPolicy)
       : withPlanGateTools(args.policy.toolPolicy)
     try {
+      // 子会话与父会话共享同一套项目插件：只继承插件声明的 MCP 服务器，不继承用户级选择。
+      const childPlan = buildPluginRunPlan(this.deps.plugins, {
+        mode: 'agent',
+        projectId: args.projectId,
+        sessionPlugins: this.deps.store.getSession(child.childSessionId)?.plugins ?? [],
+      })
+      const pluginMcp = pluginOnlyMcpPlan(childPlan)
       const { runId } = await this.deps.runtime.startRun({
         sessionId: child.childSessionId,
         input: args.prompt,
@@ -437,6 +448,7 @@ export class DelegationService {
         grants: this.childGrants(child.childSessionId, args.projectRoot, args.policy.writeScope),
         context: this.childContext(args.projectId, args.parentSessionId, child.childSessionId),
         mode: 'agent',
+        ...(pluginMcp ? { mcp: pluginMcp } : {}),
         // 只读子会话没有写入可拦截，再要求交方案只是多一轮无效弹层。
         planApproval: !readonly,
         ...(args.policy.rolePrompt ? { rolePrompt: args.policy.rolePrompt } : {}),
@@ -505,17 +517,25 @@ export class DelegationService {
       .list()
       .filter((item) => !item.projectId || item.projectId === projectId)
 
+    const pluginPlan = buildPluginRunPlan(this.deps.plugins, {
+      mode: 'agent',
+      projectId,
+      sessionPlugins: child?.plugins ?? [],
+    })
     return {
       projectInstructions: project ? readProjectInstructions([project.root]) : '',
       memory,
       todos: this.deps.todos?.list(projectId) ?? [],
       tasks: this.deps.tasks?.list(childSessionId) ?? [],
       skills: project
-        ? this.deps.skills.catalogForSession({
-            projectRoot: project.root,
-            skillRefs: project.skillRefs,
-            skillPins: child?.skillPins,
-          })
+        ? mergePluginSkills(
+            this.deps.skills.catalogForSession({
+              projectRoot: project.root,
+              skillRefs: project.skillRefs,
+              skillPins: child?.skillPins,
+            }),
+            pluginPlan,
+          )
         : [],
     }
   }
