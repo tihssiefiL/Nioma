@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "com.nioma.spreadsheet-assistant",
+  "name": "表格助手",
+  "version": "1.0.0",
+  "description": "分析与生成 Excel（.xlsx）和 CSV 表格：先确认表头、编码、分隔符与行数，再按探测到的可用工具与库选择方案，完成汇总统计、筛选排序、多表合并或导出，并对输出做回读验证。",
+  "author": { "name": "Nioma" },
+  "license": "MIT",
+  "category": "数据处理",
+  "keywords": ["表格", "Excel", "CSV", "数据分析", "汇总统计"],
+  "engines": { "nioma": ">=0.1.0" },
+  "contributes": {
+    "skills": ["skills/spreadsheet-analysis"],
+    "commands": [
+      {
+        "name": "table",
+        "title": "表格处理",
+        "description": "分析或生成 Excel / CSV 表格并回读验证输出；$ARGUMENTS 写文件路径、sheet 名与分析目标。",
+        "entry": "commands/table.md"
+      }
+    ]
+  }
+}

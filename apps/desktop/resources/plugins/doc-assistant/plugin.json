@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "com.nioma.doc-assistant",
+  "name": "文档助手",
+  "version": "1.0.0",
+  "description": "读取、修改、生成与转换 Word（.docx）、PDF 与 Markdown 文档：先探测可用的命令行工具与 Python 库，再按可用能力选择方案与降级路径，编辑前备份原件、完成后回读验证输出。",
+  "author": { "name": "Nioma" },
+  "license": "MIT",
+  "category": "文档处理",
+  "keywords": ["文档", "Word", "PDF", "Markdown", "格式转换"],
+  "engines": { "nioma": ">=0.1.0" },
+  "contributes": {
+    "skills": ["skills/document-workflow"],
+    "commands": [
+      {
+        "name": "doc",
+        "title": "文档处理",
+        "description": "读取、编辑或转换指定文档（Word / PDF / Markdown），先探测可用工具再执行并验证输出；$ARGUMENTS 写要处理的文件路径与目标。",
+        "entry": "commands/doc.md"
+      }
+    ]
+  }
+}
