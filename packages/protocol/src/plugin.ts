@@ -275,6 +275,25 @@ export function emptyPluginRunPlan(): PluginRunPlan {
   return { plugins: [], skills: [], mcpServers: [], commands: [], configs: [], warnings: [] }
 }
 
+/**
+ * 项目目录里被发现的可导入插件目录（Agent 用插件创建器生成的插件落在
+ * 项目 `plugins/<slug>/`）。导入流程仍走 previewImport → 用户确认安装。
+ */
+export interface PluginDiscoveredSource {
+  /** 插件目录绝对路径；可直接交给 previewImport。 */
+  path: string
+  projectId: string
+  projectName: string
+  /** 相对项目根的展示路径（如 `plugins/weekly-report`）。 */
+  relativePath: string
+  manifest: {
+    id: string
+    name: string
+    version: string
+    description: string
+  }
+}
+
 export const PLUGIN_IPC = {
   /** → PluginSnapshot */
   LIST: 'plugin:list',
@@ -300,6 +319,8 @@ export const PLUGIN_IPC = {
   UPDATE_CONFIG: 'plugin:update-config',
   /** () → 选择本地插件目录并返回路径（用于「导入本地目录」）。 */
   PICK_DIRECTORY: 'plugin:pick-directory',
+  /** () → PluginDiscoveredSource[]；扫描各项目 plugins/ 下的插件目录。 */
+  DISCOVER: 'plugin:discover',
 } as const
 
 export type PluginIpcChannel = (typeof PLUGIN_IPC)[keyof typeof PLUGIN_IPC]

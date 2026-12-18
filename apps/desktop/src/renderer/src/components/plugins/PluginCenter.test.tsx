@@ -14,7 +14,7 @@ import type {
   PluginSnapshot,
   ProjectInfo,
 } from '@nioma/protocol'
-import type { SessionInfo } from '@nioma/protocol'
+import type { PluginDiscoveredSource, SessionInfo } from '@nioma/protocol'
 import { appViewAtom } from '../../atoms/app-view-atoms'
 import { pluginSnapshotAtom } from '../../atoms/plugin-atoms'
 import { activeSessionIdAtom } from '../../atoms/session-atoms'
@@ -128,6 +128,7 @@ interface BridgeOverrides {
   ) => Promise<PluginSnapshot>
   projects?: () => Promise<ProjectInfo[]>
   getPathForFile?: (file: File) => string
+  discover?: () => Promise<PluginDiscoveredSource[]>
 }
 
 function installBridge(overrides: BridgeOverrides = {}) {
@@ -155,6 +156,7 @@ function installBridge(overrides: BridgeOverrides = {}) {
     exportPlugin: vi.fn(overrides.exportPlugin ?? (async () => ({ saved: false }))),
     uninstall: vi.fn(overrides.uninstall ?? (async () => snapshot([]))),
     setProjectEnabled: vi.fn(overrides.setProjectEnabled ?? (async () => snapshot([]))),
+    discover: vi.fn(overrides.discover ?? (async () => [])),
   }
   const projectsList = vi.fn(overrides.projects ?? (async () => [project]))
   const getPathForFile = vi.fn(overrides.getPathForFile ?? (() => '/tmp/demo.nioma-plugin'))
@@ -418,6 +420,48 @@ describe('PluginCenter import', () => {
     fireEvent.click(screen.getByRole('button', { name: '配置插件 演示插件' }))
     const configDrawer = await screen.findByRole('dialog', { name: '演示插件' })
     expect(await within(configDrawer).findByText('该插件没有可配置项。')).toBeTruthy()
+  })
+})
+
+describe('项目里发现的插件', () => {
+  const source: PluginDiscoveredSource = {
+    path: '/tmp/p1/plugins/demo',
+    projectId: 'p1',
+    projectName: '项目一',
+    relativePath: 'plugins/demo',
+    manifest: {
+      id: 'com.acme.demo',
+      name: '演示插件',
+      version: '1.1.0',
+      description: '演示导入的插件',
+    },
+  }
+
+  it('lists discovered plugin directories and previews them on 导入', async () => {
+    const { plugins } = installBridge({
+      list: async () => snapshot([]),
+      discover: async () => [source],
+      previewImport: async () => preview,
+    })
+    render(<PluginCenter onClose={vi.fn()} />)
+
+    const region = await screen.findByRole('region', { name: '项目里发现的插件' })
+    expect(within(region).getByText('演示插件')).toBeTruthy()
+    expect(within(region).getByText(/plugins\/demo/)).toBeTruthy()
+    fireEvent.click(within(region).getByRole('button', { name: '导入' }))
+
+    await waitFor(() =>
+      expect(plugins.previewImport).toHaveBeenCalledWith('/tmp/p1/plugins/demo'),
+    )
+    expect(plugins.install).not.toHaveBeenCalled()
+    expect(await screen.findByRole('dialog')).toBeTruthy()
+  })
+
+  it('hides the section when nothing is discovered', async () => {
+    installBridge({ list: async () => snapshot([]) })
+    render(<PluginCenter onClose={vi.fn()} />)
+    await screen.findByText('还没有可用的插件。')
+    expect(screen.queryByRole('region', { name: '项目里发现的插件' })).toBeNull()
   })
 })
 

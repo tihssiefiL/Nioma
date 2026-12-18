@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
 import type {
+  PluginDiscoveredSource,
   PluginImportPreview,
   PluginInfo,
   PluginSnapshot,
@@ -85,6 +86,7 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [loadError, setLoadError] = useState('')
   const [creating, setCreating] = useState(false)
+  const [discovered, setDiscovered] = useState<PluginDiscoveredSource[]>([])
   const setView = useSetAtom(appViewAtom)
   const setMode = useSetAtom(modeAtom)
   const createAgentSession = useSetAtom(createSessionAtom)
@@ -118,6 +120,12 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
     } catch (cause) {
       setLoadError(formatIpcError(cause, '读取插件列表失败'))
     }
+    // 项目里发现的插件目录：发现失败不影响插件列表本身。
+    try {
+      setDiscovered(await pluginsBridge().discover())
+    } catch {
+      setDiscovered([])
+    }
   }, [refreshPlugins])
 
   useEffect(() => {
@@ -144,6 +152,23 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
       ].some((text) => text.toLowerCase().includes(needle))
     })
   }, [snapshot.plugins, filter, query])
+
+  // 项目里发现的候选插件：搜索时跟随关键词过滤；「内置插件」页签下不展示。
+  const visibleDiscovered = useMemo(() => {
+    if (filter === 'builtin') return []
+    const needle = query.trim().toLowerCase()
+    return discovered.filter(
+      (item) =>
+        !needle ||
+        [
+          item.manifest.name,
+          item.manifest.description,
+          item.manifest.id,
+          item.projectName,
+          item.relativePath,
+        ].some((text) => text.toLowerCase().includes(needle)),
+    )
+  }, [discovered, filter, query])
 
   const counts = useMemo(() => {
     const result: Record<PluginFilter, number> = {
@@ -315,6 +340,38 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
                   ))}
                 </ul>
               </div>
+            ) : null}
+
+            {visibleDiscovered.length > 0 ? (
+              <section className="plugin-discovered" aria-label="项目里发现的插件">
+                <h3>项目里发现的插件</h3>
+                <p className="muted">
+                  在项目的 <code>plugins/</code> 目录里找到的插件；点「导入」先校验预览，确认后再安装。
+                </p>
+                <ul className="plugin-discovered-list">
+                  {visibleDiscovered.map((item) => (
+                    <li key={item.path} className="plugin-discovered-item">
+                      <div className="plugin-discovered-text">
+                        <strong>{item.manifest.name}</strong>
+                        <span className="muted">
+                          v{item.manifest.version} · {item.manifest.id}
+                        </span>
+                        <span className="muted">
+                          {item.projectName} · {item.relativePath}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ghost"
+                        disabled={importing}
+                        onClick={() => void previewPath(item.path)}
+                      >
+                        导入
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
             ) : null}
 
             <div className="plugin-toolbar">

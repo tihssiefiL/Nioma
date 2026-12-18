@@ -1423,7 +1423,14 @@ app.whenReady().then(() => {
   registerMediaProtocol(mediaResolver)
   registerMemoryIpc(memoryStore)
   registerSkillIpc(skillStore, projectStore)
-  registerPluginIpc(pluginManager)
+  registerPluginIpc(pluginManager, {
+    listProjects: () =>
+      projectStore.listProjects().map((project) => ({
+        id: project.id,
+        name: project.name,
+        root: project.root,
+      })),
+  })
   registerAnalysisIpc(analysisService, expertStore, analysisBudgetStore, projectStore)
   // 启动对账：主进程重启意味着所有子会话都已结束，把「运行中」的任务标成阻塞，
   // 绝不自动重派写任务。

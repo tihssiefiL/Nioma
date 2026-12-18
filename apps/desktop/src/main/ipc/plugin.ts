@@ -6,12 +6,19 @@ import type {
   PluginConfigInput,
   PluginConfigState,
   PluginDetail,
+  PluginDiscoveredSource,
   PluginExportResult,
   PluginImportPreview,
   PluginInstallInput,
   PluginSnapshot,
 } from '@nioma/protocol'
 import type { PluginManager } from '../services/plugins/plugin-manager'
+import { discoverProjectPlugins, type DiscoverProject } from '../services/plugins/discover'
+
+export interface PluginIpcOptions {
+  /** 可发现的插件项目列表（扫描各项目 plugins/ 下的插件目录）；缺省不发现。 */
+  listProjects?: () => DiscoverProject[]
+}
 
 function assertId(value: unknown, message: string): string {
   if (typeof value !== 'string' || !value) throw new Error(message)
@@ -22,7 +29,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-export function registerPluginIpc(manager: PluginManager): void {
+export function registerPluginIpc(manager: PluginManager, options: PluginIpcOptions = {}): void {
   ipcMain.handle(PLUGIN_IPC.LIST, (): PluginSnapshot => manager.list())
 
   ipcMain.handle(PLUGIN_IPC.GET, (_event, id: unknown): PluginDetail => {
@@ -150,5 +157,11 @@ export function registerPluginIpc(manager: PluginManager): void {
     const result = await dialog.showOpenDialog({ properties: ['openDirectory'] })
     if (result.canceled || !result.filePaths[0]) return null
     return result.filePaths[0]
+  })
+
+  // 项目里发现的插件目录（Agent 用插件创建器生成到 plugins/<slug>/）：只读发现，
+  // 导入仍走 previewImport → 用户确认。
+  ipcMain.handle(PLUGIN_IPC.DISCOVER, (): PluginDiscoveredSource[] => {
+    return discoverProjectPlugins(options.listProjects?.() ?? [])
   })
 }

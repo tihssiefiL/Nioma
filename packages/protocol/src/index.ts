@@ -661,6 +661,7 @@ export type {
   PluginConfiguration,
   PluginContributes,
   PluginDetail,
+  PluginDiscoveredSource,
   PluginEngines,
   PluginExportResult,
   PluginImportConflict,

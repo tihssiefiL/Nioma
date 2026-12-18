@@ -158,6 +158,7 @@ import type {
   PluginConfigInput,
   PluginConfigState,
   PluginDetail,
+  PluginDiscoveredSource,
   PluginExportResult,
   PluginImportPreview,
   PluginInstallInput,
@@ -859,6 +860,8 @@ const api = {
       ipcRenderer.invoke(PLUGIN_IPC.UPDATE_CONFIG, id, input),
     /** 选择本地插件开发目录；取消返回 null。 */
     pickDirectory: (): Promise<string | null> => ipcRenderer.invoke(PLUGIN_IPC.PICK_DIRECTORY),
+    /** 项目里发现的插件目录（plugins/<slug>/）；只读发现，导入仍走 previewImport。 */
+    discover: (): Promise<PluginDiscoveredSource[]> => ipcRenderer.invoke(PLUGIN_IPC.DISCOVER),
   },
   mcp: {
     list: (): Promise<McpServersSnapshot> => ipcRenderer.invoke(MCP_IPC.LIST),

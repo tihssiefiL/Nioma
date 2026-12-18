@@ -56,6 +56,7 @@ import type {
   PluginConfigInput,
   PluginConfigState,
   PluginDetail,
+  PluginDiscoveredSource,
   PluginExportResult,
   PluginImportPreview,
   PluginInstallInput,
@@ -567,6 +568,8 @@ declare global {
         updateConfig(id: string, input: PluginConfigInput): Promise<PluginConfigState>
         /** 选择本地插件开发目录；取消返回 null。 */
         pickDirectory(): Promise<string | null>
+        /** 项目里发现的插件目录（plugins/<slug>/）；只读发现，导入仍走 previewImport。 */
+        discover(): Promise<PluginDiscoveredSource[]>
       }
       mcp: {
         list(): Promise<McpServersSnapshot>
