@@ -4839,7 +4839,8 @@ body.is-resizing .workspace {
   color: var(--ref-color);
   position: absolute;
   left: 50%;
-  top: 50%;
+  /* 50% 落在行框中心，比小写字高的中线高约 0.11em；下移对齐到文字中线。 */
+  top: calc(50% + 0.11em);
   /* 向左偏一点：图标比透明的 @ 字符宽，居中会盖到后面的文件名，留出图标与名字的间隙。 */
   transform: translate(calc(-50% - 0.08em), -50%);
   width: 0.9em;
@@ -4849,11 +4850,12 @@ body.is-resizing .workspace {
 .composer-mirror .mention-pill {
   --ref-color: var(--text-secondary);
   background: color-mix(in srgb, var(--ref-color) var(--mention-fill), var(--bg-input));
-  border-radius: 5px;
-  padding: 1px 4px;
+  /* 胶囊形：两端全圆。 */
+  border-radius: 999px;
+  padding: 1px 6px;
   /* 左右内边距必须用等量负外边距抵消：镜像层要和 textarea 逐字对齐，
-     字符位置不能动，只把药丸底色向两侧各撑出 4px，别让图标贴着圆角。 */
-  margin-inline: -4px;
+     字符位置不能动，只把胶囊底色向两侧各撑出 6px。 */
+  margin-inline: -6px;
   box-decoration-break: clone;
 }
 
