@@ -581,7 +581,9 @@ export class PluginManager {
       const manifest = read.pkg ? read.pkg.manifest : entry.manifest
       const override =
         registryRead.data.builtins[id] ?? registryRead.data.builtins[entry.id]
-      const enabled = override?.enabled ?? true
+      // 内置插件缺省启用；清单声明 defaultEnabled: false 的内置插件默认禁用
+      // （例如需要用户先配置或会拉起外部 MCP 服务的插件）。
+      const enabled = override?.enabled ?? manifest.defaultEnabled !== false
       const projects = { ...(override?.projects ?? {}) }
       const configState = pluginConfigState(manifest, id, this.configContext(id))
       const status = this.computeStatus(manifest, read.pkg, enabled, configState.missing)

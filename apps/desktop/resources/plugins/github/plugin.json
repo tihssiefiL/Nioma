@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "id": "com.nioma.github",
+  "name": "GitHub 助手",
+  "version": "1.0.0",
+  "description": "通过 GitHub 官方远程 MCP 查看仓库与文件、检索和创建 Issue、阅读与审阅 Pull Request，并输出带文件行号与严重级别的审查结论；需要先在插件中心填写 GitHub Token 并显式启用，Token 缺失或权限不足时会提示，并可降级到本地 git 能力。",
+  "author": { "name": "Nioma" },
+  "license": "MIT",
+  "category": "开发协作",
+  "keywords": ["GitHub", "Issue", "Pull Request", "PR 审查", "仓库"],
+  "engines": { "nioma": ">=0.1.0" },
+  "defaultEnabled": false,
+  "contributes": {
+    "skills": ["skills/github-workflow"],
+    "commands": [
+      {
+        "name": "github",
+        "title": "GitHub 操作",
+        "description": "查看或操作 GitHub 仓库、Issue 与 Pull Request（含 PR 审阅）；$ARGUMENTS 写要做的 GitHub 事项与仓库/编号。",
+        "entry": "commands/github.md"
+      }
+    ],
+    "mcpServers": "mcp/servers.json"
+  },
+  "configuration": {
+    "properties": {
+      "token": {
+        "type": "secret",
+        "title": "GitHub Token",
+        "required": true,
+        "description": "可访问目标仓库的 fine-grained 或 classic 个人访问令牌（PAT）。最小权限：读取仓库内容授予 Contents / Issues / Pull requests 只读；需要创建 Issue 或发表评论时再给对应写权限。"
+      },
+      "defaultRepo": {
+        "type": "string",
+        "title": "默认仓库",
+        "description": "可选，owner/repo 形式。用户没有在请求里写仓库时使用。",
+        "placeholder": "owner/repo"
+      }
+    }
+  },
+  "permissions": {
+    "network": ["api.githubcopilot.com"]
+  }
+}

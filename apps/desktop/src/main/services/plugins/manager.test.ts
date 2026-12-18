@@ -133,6 +133,33 @@ afterEach(() => {
   roots.length = 0
 })
 
+describe('builtin defaultEnabled', () => {
+  it('ships builtins with defaultEnabled:false as disabled until the user enables them', () => {
+    const s = setup()
+    writeBuiltin(
+      s,
+      'external',
+      { id: 'com.nioma.external', defaultEnabled: false, contributes: { skills: ['skills/alpha'] } },
+      { 'skills/alpha/SKILL.md': skillMd('alpha', 'Alpha skill') },
+    )
+    const info = s.manager.list().plugins[0]
+    expect(info?.manifest.id).toBe('com.nioma.external')
+    expect(info?.enabled).toBe(false)
+    expect(info?.status).toBe('disabled')
+    expect(s.manager.buildRunPlan({ mode: 'agent' }).skills).toEqual([])
+
+    // 用户显式启用后才进入运行计划。
+    const enabled = s.manager.enable('com.nioma.external')
+    expect(enabled.plugins[0]?.enabled).toBe(true)
+    expect(enabled.plugins[0]?.status).toBe('enabled')
+    expect(
+      s.manager
+        .buildRunPlan({ mode: 'agent' })
+        .skills.map((skill) => skill.name),
+    ).toEqual(['com.nioma.external/alpha'])
+  })
+})
+
 describe('PluginManager install lifecycle', () => {
   it('previews and installs a directory plugin with default enable and persists state', () => {
     const s = setup()

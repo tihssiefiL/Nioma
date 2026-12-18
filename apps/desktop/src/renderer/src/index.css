@@ -8791,6 +8791,19 @@ body.is-resizing .workspace {
   text-overflow: ellipsis;
 }
 
+.git-branch-chevron {
+  flex: none;
+  transition: transform 0.15s ease;
+}
+
+.git-head-menu[aria-expanded='true'] .git-branch-chevron {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .git-branch-chevron { transition: none; }
+}
+
 .git-ahead,
 .git-behind {
   flex: 0 0 auto;
@@ -8808,7 +8821,6 @@ body.is-resizing .workspace {
 
 .git-sync-row {
   display: flex;
-  margin-left: auto;
 }
 
 .git-sync-row .ui-button {
@@ -8819,11 +8831,24 @@ body.is-resizing .workspace {
   padding: 0;
 }
 
+.git-panel .git-head-row .git-manage {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
+
+/* 管理入口的 Tooltip 锚点才是行内 flex 子项：让右侧图标簇整体靠右。 */
+.git-panel .git-head-row > .ui-tooltip-anchor:has(.git-manage) {
+  margin-left: auto;
+}
+
 @container (max-width: 300px) {
   .git-head-row { gap: 3px; }
   .git-head-row .git-head-menu > svg:last-child { display: none; }
   .git-head-row .git-sync-row .ui-button { width: 22px; }
-  .git-panel .git-head-row .git-manage { padding-inline: 3px; }
+  .git-panel .git-head-row .git-manage { width: 22px; }
 }
 
 .git-op-alert {
@@ -13487,4 +13512,11 @@ body.is-resizing .workspace {
   margin: 0;
   font-size: 11px;
   line-height: 1.55;
+}
+.plugin-cap-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }

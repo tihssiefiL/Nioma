@@ -105,6 +105,12 @@ export interface PluginManifest {
   license?: string
   category?: string
   keywords?: string[]
+  /**
+   * 内置插件的默认启用态；缺省 true（开箱即用）。需要用户先配置或会拉起
+   * 外部服务的插件可声明 false：随应用分发但默认禁用，用户显式启用后才生效。
+   * 已安装的本地/市场插件不受它影响（安装时由「安装后启用」决定）。
+   */
+  defaultEnabled?: boolean
   engines?: PluginEngines
   contributes?: PluginContributes
   permissions?: PluginPermissions
@@ -672,6 +678,11 @@ export function parsePluginManifest(raw: unknown): PluginManifest {
       keywords.push(keyword)
     }
     if (keywords.length > 0) manifest.keywords = keywords
+  }
+
+  if (record.defaultEnabled !== undefined) {
+    if (typeof record.defaultEnabled !== 'boolean') invalid('defaultEnabled 必须是布尔值')
+    manifest.defaultEnabled = record.defaultEnabled
   }
 
   const engines = validateEngines(record.engines)

@@ -13,7 +13,11 @@ import type {
   PluginManifest,
   PluginSnapshot,
   ProjectInfo,
+  SessionInfo,
 } from '@nioma/protocol'
+import { appViewAtom } from '../../atoms/app-view-atoms'
+import { activeSessionIdAtom } from '../../atoms/session-atoms'
+import { draftsAtom } from '../../atoms/ui-atoms'
 import { ConfirmHost, NotificationHost, destroyNotifications } from '../../ui'
 import { confirmRequestAtom } from '../../ui/Modal'
 import { PluginDetailDrawer } from './PluginDetailDrawer'
@@ -318,6 +322,39 @@ describe('PluginDetailDrawer', () => {
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: '复制为自定义插件' })).toBeNull(),
     )
+  })
+
+  it('starts a trial run: opens a new agent session with the command prefilled', async () => {
+    const info = makeInfo()
+    installBridge({ get: async () => ({ info, readme, readonly: false }) })
+    const created: SessionInfo = {
+      id: 's-trial',
+      projectId: 'p1',
+      mode: 'agent',
+      title: '新会话',
+      channelId: 'c1',
+      modelId: 'm1',
+      status: 'idle',
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    const create = vi.fn(async () => created)
+    Object.assign(window.nioma as unknown as Record<string, unknown>, {
+      session: { create, list: vi.fn(async () => [created]) },
+    })
+    const store = getDefaultStore()
+    store.set(appViewAtom, 'plugins')
+    renderDrawer(vi.fn())
+
+    const dialog = await screen.findByRole('dialog', { name: '代码审查' })
+    fireEvent.click(within(dialog).getByRole('button', { name: '能力' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: '在对话中试用' }))
+
+    await waitFor(() => expect(create).toHaveBeenCalled())
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ mode: 'agent', projectId: 'p1' }))
+    await waitFor(() => expect(store.get(appViewAtom)).toBe('chat'))
+    expect(store.get(activeSessionIdAtom)).toBe('s-trial')
+    expect(store.get(draftsAtom)['s-trial']).toBe('/review ')
   })
 
   it('keeps builtin plugins read-only', async () => {

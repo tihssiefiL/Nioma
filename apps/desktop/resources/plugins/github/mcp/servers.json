@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "github": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer ${config.token}"
+      },
+      "description": "GitHub 官方远程 MCP：仓库、Issue、Pull Request"
+    }
+  }
+}

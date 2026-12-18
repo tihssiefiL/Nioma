@@ -13,7 +13,11 @@ import {
   pluginsBridge,
   refreshPluginsAtom,
 } from '../../atoms/plugin-atoms'
+import { appViewAtom } from '../../atoms/app-view-atoms'
+import { createSessionAtom, modeAtom } from '../../atoms/session-atoms'
+import { draftsAtom } from '../../atoms/ui-atoms'
 import { formatIpcError } from '../../lib/ipc-error'
+import { persistDraft } from '../../lib/composer-drafts'
 import { MarkdownPreview } from '../FilePreview'
 import { PluginConfigForm } from './PluginConfigForm'
 import {
@@ -60,6 +64,10 @@ export function PluginDetailDrawer({
 }: PluginDetailDrawerProps): React.JSX.Element {
   const applySnapshot = useSetAtom(applyPluginSnapshotAtom)
   const refreshPlugins = useSetAtom(refreshPluginsAtom)
+  const setView = useSetAtom(appViewAtom)
+  const setMode = useSetAtom(modeAtom)
+  const createAgentSession = useSetAtom(createSessionAtom)
+  const setDrafts = useSetAtom(draftsAtom)
   const [detail, setDetail] = useState<PluginDetail | null>(null)
   const [config, setConfig] = useState<PluginConfigState | null>(null)
   const [configError, setConfigError] = useState('')
@@ -74,6 +82,7 @@ export function PluginDetailDrawer({
   const [cloneOpen, setCloneOpen] = useState(false)
   const [cloneProjectId, setCloneProjectId] = useState('')
   const [cloneBusy, setCloneBusy] = useState(false)
+  const [trialName, setTrialName] = useState<string | null>(null)
 
   // onClose 常是内联函数：放进依赖会让父级每次重渲染都重拉详情。
   const onCloseRef = useRef(onClose)
@@ -96,6 +105,7 @@ export function PluginDetailDrawer({
     setCloneOpen(false)
     setCloneProjectId('')
     setCloneBusy(false)
+    setTrialName(null)
     void (async () => {
       try {
         const data = await pluginsBridge().get(pluginId)
@@ -189,6 +199,28 @@ export function PluginDetailDrawer({
       notify.error({ title: '导出插件失败', description: formatIpcError(cause) })
     } finally {
       setExportBusy(false)
+    }
+  }
+
+  /**
+   * 「在对话中试用」：新建一个 Agent 会话并把 `/<command> ` 写进输入框草稿
+   * （不自动发送，留给用户补参数），然后切回对话；命中快捷指令即走该插件的
+   * 指令模板，算一次真实试运行。
+   */
+  async function trialCommand(name: string): Promise<void> {
+    if (trialName) return
+    setTrialName(name)
+    try {
+      setMode('agent')
+      const session = await createAgentSession()
+      if (session) {
+        const text = `/${name} `
+        setDrafts((previous) => ({ ...previous, [session.id]: text }))
+        persistDraft(session.id, text)
+      }
+      setView('chat')
+    } finally {
+      setTrialName(null)
     }
   }
 
@@ -460,10 +492,20 @@ export function PluginDetailDrawer({
                   <ul className="plugin-cap-list">
                     {info.capabilities.commands.map((command) => (
                       <li key={command.name} className="plugin-cap-item">
-                        <span className="plugin-cap-name">
-                          <code className="plugin-cap-namespace">/{command.name}</code>{' '}
-                          {command.title}
-                        </span>
+                        <div className="plugin-cap-item-head">
+                          <span className="plugin-cap-name">
+                            <code className="plugin-cap-namespace">/{command.name}</code>{' '}
+                            {command.title}
+                          </span>
+                          <button
+                            type="button"
+                            className="ghost"
+                            disabled={trialName !== null}
+                            onClick={() => void trialCommand(command.name)}
+                          >
+                            {trialName === command.name ? '准备中…' : '在对话中试用'}
+                          </button>
+                        </div>
                         {command.description ? (
                           <span className="plugin-cap-desc">{command.description}</span>
                         ) : null}

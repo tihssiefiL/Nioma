@@ -55,6 +55,15 @@ describe('parsePluginManifest', () => {
     expect(manifest.icon).toBeUndefined()
   })
 
+  it('accepts an optional defaultEnabled boolean and rejects other types', () => {
+    expect(parsePluginManifest(baseManifest({ defaultEnabled: false })).defaultEnabled).toBe(false)
+    expect(parsePluginManifest(baseManifest({ defaultEnabled: true })).defaultEnabled).toBe(true)
+    expect(parsePluginManifest(baseManifest()).defaultEnabled).toBeUndefined()
+    expect(() => parsePluginManifest(baseManifest({ defaultEnabled: 'no' }))).toThrow(
+      /PLUGIN_MANIFEST_INVALID/,
+    )
+  })
+
   it('rejects unsupported schemaVersion with its own error code', () => {
     expect(() => parsePluginManifest(baseManifest({ schemaVersion: 2 }))).toThrow(
       /PLUGIN_SCHEMA_UNSUPPORTED/,
