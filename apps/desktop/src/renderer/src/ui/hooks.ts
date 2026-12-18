@@ -219,7 +219,6 @@ export function useAnchoredPosition(options: AnchoredPositionOptions): CSSProper
       const width = matchWidth
         ? rect.width
         : Math.max(minWidth, popup?.offsetWidth || rect.width)
-
       let left =
         placement === 'bottom-end'
           ? rect.right - width
@@ -235,8 +234,9 @@ export function useAnchoredPosition(options: AnchoredPositionOptions): CSSProper
         top: openBelow ? rect.bottom + gap : undefined,
         bottom: openBelow ? undefined : window.innerHeight - rect.top + gap,
         left,
-        width: matchWidth ? rect.width : undefined,
-        minWidth: matchWidth ? rect.width : width,
+        // 至少与触发器同宽；选项更宽时弹层被内容撑开（受 maxWidth 限制），
+        // 否则长选项会被截断成省略号。
+        minWidth: matchWidth ? Math.max(rect.width, popup ? popup.scrollWidth : 0) : width,
         maxWidth,
         maxHeight: limit,
         visibility: 'visible',
