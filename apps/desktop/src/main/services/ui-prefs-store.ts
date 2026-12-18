@@ -4,6 +4,7 @@ import {
   isComposerDraftKey,
   isGitChangeView,
   isNotificationPlacement,
+  isNotifyDurationMs,
   isLayoutWidth,
   isQuitHoldMs,
   isQuitMode,
@@ -118,6 +119,7 @@ export class UiPrefsStore {
       }
       if (isGitChangeView(stored.gitChangeView)) prefs.gitChangeView = stored.gitChangeView
       if (isNotificationPlacement(stored.notifyPlacement)) prefs.notifyPlacement = stored.notifyPlacement
+      if (isNotifyDurationMs(stored.notifyDurationMs)) prefs.notifyDurationMs = stored.notifyDurationMs
       const previewTabs = sanitizePreviewTabs(stored.previewTabs)
       if (previewTabs.length > 0) prefs.previewTabs = previewTabs
       const scrollPositions = sanitizeScrollPositions(stored.scrollPositions)
@@ -214,6 +216,10 @@ export class UiPrefsStore {
     if (patch.notifyPlacement !== undefined) {
       if (!isNotificationPlacement(patch.notifyPlacement)) throw new Error('无效的通知位置')
       next.notifyPlacement = patch.notifyPlacement
+    }
+    if (patch.notifyDurationMs !== undefined) {
+      if (!isNotifyDurationMs(patch.notifyDurationMs)) throw new Error('无效的通知展示时长')
+      next.notifyDurationMs = patch.notifyDurationMs
     }
     if (patch.previewTabs !== undefined) {
       if (patch.previewTabs === null) delete next.previewTabs

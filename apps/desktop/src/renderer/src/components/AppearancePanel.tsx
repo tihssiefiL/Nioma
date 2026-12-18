@@ -8,6 +8,7 @@ import {
   THEME_MODES,
   UI_SCALE_STEP,
   NOTIFICATION_PLACEMENTS,
+  NOTIFY_DURATION_PRESETS,
   type NotificationPlacement,
   type ProfileId,
   type ThemeMode,
@@ -16,6 +17,7 @@ import {
   DEFAULT_MESSAGE_NAV_MIN_COUNT,
   messageNavEnabledAtom,
   messageNavMinCountAtom,
+  notifyDurationMsAtom,
   notifyPlacementAtom,
   themeModeAtom,
   uiScaleAtom,
@@ -81,6 +83,7 @@ export function AppearancePanel(): React.JSX.Element {
   const [navMinCount, setNavMinCount] = useAtom(messageNavMinCountAtom)
   const [shellPrefs, setShellPrefs] = useAtom(terminalShellPrefsAtom)
   const [notifyPlacement, setNotifyPlacement] = useAtom(notifyPlacementAtom)
+  const [notifyDurationMs, setNotifyDurationMs] = useAtom(notifyDurationMsAtom)
   const [shellProfiles, setShellProfiles] = useState<
     Array<{ id: ProfileId; label: string; available: boolean; reason?: string }>
   >([])
@@ -169,6 +172,18 @@ export function AppearancePanel(): React.JSX.Element {
       notifySettingsSaved(`通知位置：${PLACEMENT_LABELS[next]}`)
     } catch (cause) {
       setError(formatIpcError(cause, '保存通知位置失败'))
+    }
+  }
+
+  async function chooseNotifyDurationMs(value: string): Promise<void> {
+    const next = Number(value)
+    setNotifyDurationMs(next)
+    setError('')
+    try {
+      await window.nioma.ui.set({ notifyDurationMs: next })
+      notifySettingsSaved(next >= 60000 ? '通知展示时长：1 分钟' : `通知展示时长：${Math.round(next / 1000)} 秒`)
+    } catch (cause) {
+      setError(formatIpcError(cause, '保存通知展示时长失败'))
     }
   }
 
@@ -338,6 +353,24 @@ export function AppearancePanel(): React.JSX.Element {
                   label: PLACEMENT_LABELS[placement],
                 }))}
                 onChange={(value) => void chooseNotifyPlacement(String(value))}
+              />
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-text">
+              <div className="setting-row-title">通知展示时长</div>
+              <div className="setting-row-hint">没有操作按钮的普通通知停留多久后自动关闭；带操作的通知不受影响</div>
+            </div>
+            <div className="setting-row-actions">
+              <Select
+                aria-label="通知展示时长"
+                value={String(notifyDurationMs)}
+                options={NOTIFY_DURATION_PRESETS.map((ms) => ({
+                  value: String(ms),
+                  label: ms >= 60000 ? '1 分钟' : `${Math.round(ms / 1000)} 秒`,
+                }))}
+                onChange={(value) => void chooseNotifyDurationMs(String(value))}
               />
             </div>
           </div>

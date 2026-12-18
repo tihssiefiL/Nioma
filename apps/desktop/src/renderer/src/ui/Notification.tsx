@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { atom, getDefaultStore, useAtom } from 'jotai'
 import { CloseIcon, ErrorIcon, InfoIcon, SuccessIcon, WarnIcon } from './icons'
-import { notifyPlacementAtom } from '../atoms/ui-atoms'
+import { notifyDurationMsAtom, notifyPlacementAtom } from '../atoms/ui-atoms'
 
 export type NotificationTone = 'info' | 'success' | 'warn' | 'error'
 export type NotificationPlacement = 'top-right' | 'bottom-right' | 'top-left' | 'bottom-left'
@@ -41,12 +41,8 @@ export interface AppNotification extends NotificationInput {
   createdAt: number
 }
 
-const DEFAULT_DURATION: Record<NotificationTone, number> = {
-  info: 5000,
-  success: 4000,
-  warn: 6500,
-  error: 0,
-}
+// 错误通知默认一直停留，等用户自己关；其余 tone 走设置里的展示时长。
+const ERROR_PERSIST_MS = 0
 
 const MAX_VISIBLE = 6
 
@@ -69,7 +65,7 @@ export function openNotification(input: NotificationInput): string {
     id,
     tone,
     placement: input.placement ?? store().get(notifyPlacementAtom),
-    durationMs: input.durationMs ?? DEFAULT_DURATION[tone],
+    durationMs: input.durationMs ?? (tone === 'error' ? ERROR_PERSIST_MS : store().get(notifyDurationMsAtom)),
     createdAt: Date.now(),
   }
   store().set(notificationsAtom, [...current, item].slice(-MAX_VISIBLE))

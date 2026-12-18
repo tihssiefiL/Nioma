@@ -124,6 +124,8 @@ export interface UiPrefs {
   terminalShell?: TerminalShellPrefs
   /** 角落通知的展示位置；缺省时右下角。 */
   notifyPlacement?: NotificationPlacement
+  /** 通知默认展示时长（ms）；缺省按 DEFAULT_NOTIFY_DURATION_MS。 */
+  notifyDurationMs?: number
 }
 
 /** 局部更新：只带需要改的字段，其余保持存储里的值。 */
@@ -153,6 +155,7 @@ export interface UiPrefsPatch {
   /** `null` 表示清掉全部平台的默认 Shell 偏好。 */
   terminalShell?: TerminalShellPrefs | null
   notifyPlacement?: NotificationPlacement
+  notifyDurationMs?: number
 }
 
 /** Resolved payload for the synchronous pre-paint bootstrap in preload. */
@@ -192,6 +195,8 @@ export interface UiBootstrap {
   terminalShell?: TerminalShellPrefs
   /** 角落通知的展示位置，挂载时就要用。 */
   notifyPlacement?: NotificationPlacement
+  /** 通知默认展示时长，挂载时就要用。 */
+  notifyDurationMs?: number
 }
 
 /**
@@ -408,6 +413,24 @@ export const NOTIFICATION_PLACEMENTS: NotificationPlacement[] = ['top-right', 't
 
 export function isNotificationPlacement(value: unknown): value is NotificationPlacement {
   return NOTIFICATION_PLACEMENTS.includes(value as NotificationPlacement)
+}
+
+/** 通知默认展示时长：未显式指定 durationMs 的通知按它自动关闭；0 表示一直停留。 */
+export const DEFAULT_NOTIFY_DURATION_MS = 10000
+export const MIN_NOTIFY_DURATION_MS = 3000
+export const MAX_NOTIFY_DURATION_MS = 60000
+
+/** 展示时长只在出厂档位里选：不合法或缺省都回落默认 10 秒。 */
+export const NOTIFY_DURATION_PRESETS = [5000, 10000, 15000, 30000, 60000] as const
+
+export function isNotifyDurationMs(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value === Math.round(value) &&
+    value >= MIN_NOTIFY_DURATION_MS &&
+    value <= MAX_NOTIFY_DURATION_MS
+  )
 }
 
 /* --- 预览标签 --------------------------------------------------------- */

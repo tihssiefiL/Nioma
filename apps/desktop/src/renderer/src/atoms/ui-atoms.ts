@@ -3,7 +3,7 @@ import { dropTurnQueueAtom } from './turn-queues'
 import { atom } from 'jotai'
 import { activeSessionIdAtom } from './session-atoms'
 import { atomWithStorage } from 'jotai/utils'
-import { DEFAULT_QUIT_HOLD_MS, DEFAULT_UI_SCALE, isGitChangeView, isNotificationPlacement, isSidePanelTab } from '@nioma/protocol'
+import { DEFAULT_NOTIFY_DURATION_MS, DEFAULT_QUIT_HOLD_MS, DEFAULT_UI_SCALE, isGitChangeView, isNotificationPlacement, isNotifyDurationMs, isSidePanelTab } from '@nioma/protocol'
 import type {
   GitChangeView,
   NotificationPlacement,
@@ -132,6 +132,15 @@ function preloadedNotifyPlacement(): unknown {
 
 function clampNotifyPlacement(value: unknown): NotificationPlacement {
   return isNotificationPlacement(value) ? value : 'bottom-right'
+}
+
+/** 通知默认展示时长：设置里可配，未显式指定 durationMs 的通知按它自动关闭。 */
+export const notifyDurationMsAtom = atom<number>(
+  clampNotifyDuration(preloadedPrefs()?.notifyDurationMs),
+)
+
+function clampNotifyDuration(value: unknown): number {
+  return isNotifyDurationMs(value) ? value : DEFAULT_NOTIFY_DURATION_MS
 }
 
 /** Git 改动审阅的左右对比开关：切换文件、重启后保持。 */

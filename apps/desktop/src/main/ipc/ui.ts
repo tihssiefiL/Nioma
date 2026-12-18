@@ -115,6 +115,7 @@ export function registerUiIpc(store: UiPrefsStore, hooks: UiIpcHooks = {}): void
       ...(prefs.terminalHeight !== undefined ? { terminalHeight: prefs.terminalHeight } : {}),
       ...(prefs.terminalShell !== undefined ? { terminalShell: prefs.terminalShell } : {}),
       ...(prefs.notifyPlacement !== undefined ? { notifyPlacement: prefs.notifyPlacement } : {}),
+      ...(prefs.notifyDurationMs !== undefined ? { notifyDurationMs: prefs.notifyDurationMs } : {}),
     }
     event.returnValue = boot
   })

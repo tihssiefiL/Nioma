@@ -6,6 +6,7 @@ import { Cascader } from './Cascader'
 import { Checkbox, CheckboxGroup } from './Checkbox'
 import { Modal } from './Modal'
 import { Menu, edgeEnabledIndex, stepEnabledIndex } from './Menu'
+import { DEFAULT_NOTIFY_DURATION_MS } from '@nioma/protocol'
 import { destroyNotifications, notificationsAtom, notify } from './Notification'
 import { RadioGroup } from './Radio'
 import { Select } from './Select'
@@ -188,6 +189,8 @@ describe('notify', () => {
     expect(items).toHaveLength(1)
     expect(items[0]?.tone).toBe('success')
     expect(items[0]?.placement).toBe('bottom-right')
+    // 未显式指定时长的普通通知走设置里的展示时长（测试环境无 bootstrap，取默认 10 秒）。
+    expect(items[0]?.durationMs).toBe(DEFAULT_NOTIFY_DURATION_MS)
   })
 
   it('keeps errors persistent by default and caps the stack', () => {
