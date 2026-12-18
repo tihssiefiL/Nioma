@@ -291,6 +291,18 @@ export function GitTab(): React.JSX.Element {
     setBranches(refs)
   }, [projectId, publishStatus])
 
+  /**
+   * 回到「工作区」页时重读仓库状态。命令行 `git add/rm/reset` 只改 .git/index，
+   * 项目文件监听忽略 .git 目录，收不到任何事件；停留在历史/分支页期间面板也不会重挂载，
+   * 不主动同步的话暂存区会一直停在旧快照。
+   */
+  const refreshWorkspace = useCallback((): void => {
+    if (!projectId) return
+    void load().catch((cause: unknown) => {
+      if (projectIdRef.current === projectId) setError(formatIpcError(cause))
+    })
+  }, [projectId, load])
+
   useEffect(() => {
     setManager(null)
     setReport(null)
@@ -698,6 +710,9 @@ export function GitTab(): React.JSX.Element {
       case 'checkout':
         checkout(target.branch)
         break
+      case 'workspace':
+        refreshWorkspace()
+        break
       case 'fetch':
       case 'pull':
       case 'push':
@@ -705,7 +720,7 @@ export function GitTab(): React.JSX.Element {
         syncGit(target.kind)
         break
     }
-  }, [shortcut, store, projectId, busy, status, error])
+  }, [shortcut, store, projectId, busy, status, error, refreshWorkspace])
 
   if (!project) {
     return <p className="muted file-hint">选择一个项目后，可以在这里查看改动、提交、拉取和推送。</p>
@@ -1011,7 +1026,11 @@ export function GitTab(): React.JSX.Element {
       <nav className="git-pages" aria-label="Git 视图">
         {(['工作区', '历史', '分支'] as const).map((name) => (
           <Button key={name} variant="ghost" aria-pressed={page === name}
-            onClick={() => { setPage(name); setSelection(null); scrollRef.current?.scrollTo(0, 0) }}>
+            onClick={() => {
+              // 切回工作区就重读一次：外部暂存/取消暂存不产生文件事件，页面重挂载也只发生在切换侧栏时。
+              if (name === '工作区' && page !== '工作区') refreshWorkspace()
+              setPage(name); setSelection(null); scrollRef.current?.scrollTo(0, 0)
+            }}>
             {name}{name === '工作区' ? ' ' + totalChanges : ''}
           </Button>
         ))}
