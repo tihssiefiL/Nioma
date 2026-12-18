@@ -192,20 +192,27 @@ export interface BashGovernance {
   /**
    * 展示用：命令开始真正执行（面板据此开一条执行记录）。
    *
+   * 返回本次执行的命令 id：后台作业与前台命令会交错执行，结束/输出回调必须
+   * 拿着这一次执行的 id 归属，不能读回共享变量（后台作业挂起期间变量会被
+   * 后续命令覆盖或清空，结束时事件会发错或丢失，记录会永远停在「执行中」）。
+   *
    * 与 `audit` 不同，它在 allow 的命令上也会调用 —— 面板要看到的是“跑了什么”，
    * 而不是“哪些被拦了”。放在执行前而不是函数入口：被策略拒绝、或用户拒绝的
    * 命令并没有真的跑，不该在记录里留下一条空命令。
    */
-  onCommandStart?: (command: string) => void
-  /** 展示用：输出片段。与模型拿到的 onData 同源，不另做一份采集。 */
-  onCommandOutput?: (chunk: string) => void
+  onCommandStart?: (command: string) => string | void
+  /** 展示用：输出片段。第二个参数是 onCommandStart 返回的本次执行 id。 */
+  onCommandOutput?: (chunk: string, commandId?: string) => void
   /**
-   * 展示用：命令结束。
+   * 展示用：命令结束。第二个参数是 onCommandStart 返回的本次执行 id。
    *
    * `failed` 表示执行链路自己抛了错（被拒、spawn 失败等），此时没有可信的
    * 退出码；`cancelled` 表示被取消信号打断。二者只影响记录的状态与颜色。
    */
-  onCommandEnd?: (info: { exitCode: number | null; failed?: boolean; cancelled?: boolean }) => void
+  onCommandEnd?: (
+    info: { exitCode: number | null; failed?: boolean; cancelled?: boolean },
+    commandId?: string,
+  ) => void
 }
 
 function auditDecision(
@@ -394,15 +401,7 @@ export function createGrantedBashTool(
           )
         }
 
-        const displayOptions = governance?.onCommandOutput
-          ? {
-              ...options,
-              onData: (data: Buffer): void => {
-                options.onData(data)
-                governance.onCommandOutput?.(data.toString())
-              },
-            }
-          : options
+        // 输出监听在下方 run() 内包装：需要先拿到 onCommandStart 返回的本次执行 id。
 
         const assessment = await authorizeCommand(command, workdir, grants, governance, powershell)
 
@@ -431,15 +430,23 @@ export function createGrantedBashTool(
             : inner
           // 展示用旁挂：命令开始 + 输出 + 结束都从这一条真实执行链路旁挂出去，
           // 人看到的和模型拿到的是同一份数据，不会各自漂移。没有监听者时零开销。
-          governance?.onCommandStart?.(command)
+          // id 跟着本次执行走：后台作业与前台命令交错时，结束/输出也要归对记录。
+          const startedId = governance?.onCommandStart?.(command)
+          const commandId = typeof startedId === 'string' ? startedId : undefined
+          const governingOutput = governance?.onCommandOutput
+            ? (data: Buffer): void => {
+                options.onData(data)
+                governance.onCommandOutput?.(data.toString(), commandId)
+              }
+            : options.onData
           const context = { source: 'bash' as const, shell: shell?.label ?? 'bash',
             sessionId: governance?.sessionId, runId: governance?.runId }
           let tail = ''
           return local.exec(registered, workdir, {
-            ...displayOptions,
+            ...options,
             onData(data) {
               tail = (tail + data.toString()).slice(-4096)
-              displayOptions.onData(data)
+              governingOutput(data)
             },
           }).then(
             (result) => {
@@ -448,14 +455,14 @@ export function createGrantedBashTool(
               governance?.onCommandEnd?.({
                 exitCode: result.exitCode,
                 ...(result.exitCode === null ? { cancelled: true } : {}),
-              })
+              }, commandId)
               return result
             },
             (error: unknown) => {
               const message = error instanceof Error ? error.message : ''
               if (message !== 'aborted') terminalIssue({ ...context,
                 code: message.startsWith('timeout:') ? 'TIMEOUT' : 'SHELL_EXEC_FAILED' })
-              governance?.onCommandEnd?.({ exitCode: null, failed: true })
+              governance?.onCommandEnd?.({ exitCode: null, failed: true }, commandId)
               throw error
             },
           )

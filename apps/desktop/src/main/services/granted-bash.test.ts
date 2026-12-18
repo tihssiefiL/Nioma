@@ -610,8 +610,12 @@ describe('granted bash display mirror', () => {
       runId: 'r1',
       registry: new ProcessRegistry(join(tempDir, 'registry.tsv')),
       approve: async () => ({ decision: 'deny', source: 'user' }),
-      onCommandStart: (command) => commands.push(command),
-      onCommandOutput: (chunk) => chunks.push(chunk),
+      onCommandStart: (command) => {
+        const id = `cmd-${commands.length}`
+        commands.push(`${id}:${command}`)
+        return id
+      },
+      onCommandOutput: (chunk, commandId) => chunks.push(`${commandId}:${chunk}`),
     })
 
     await tool.execute(
@@ -622,8 +626,56 @@ describe('granted bash display mirror', () => {
       undefined as never,
     )
 
-    expect(commands).toEqual(['echo hello-mirror'])
-    expect(chunks.join('')).toContain('hello-mirror')
+    expect(commands).toEqual(['cmd-0:echo hello-mirror'])
+    expect(chunks.join('')).toContain('cmd-0:hello-mirror')
+  })
+
+  itPosix('pairs each interleaved execution with its own command id', async () => {
+    // 后台作业挂起时前台命令交错执行：结束事件必须拿着各自 start 返回的 id，
+    // 否则后台作业被外部停止后，它的记录会永远停在「执行中」。
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-bash-'))
+    let seq = 0
+    const started: string[] = []
+    const ended: Array<{ id: string; exitCode: number | null } | undefined> = []
+    const tool = createGrantedBashTool(grants(tempDir), pi, {
+      sessionId: 's1',
+      runId: 'r1',
+      registry: new ProcessRegistry(join(tempDir, 'registry.tsv')),
+      approve: async () => ({ decision: 'deny', source: 'user' }),
+      onCommandStart: (command) => {
+        const id = `cmd-${seq}`
+        seq += 1
+        started.push(`${id}:${command}`)
+        return id
+      },
+      onCommandEnd: (info, commandId) => {
+        ended.push(commandId ? { id: commandId, exitCode: info.exitCode } : undefined)
+      },
+    })
+
+    // 不等第一条结束就启动第二条：模拟后台作业与前台命令交错。
+    const first = tool.execute(
+      't1',
+      { command: 'sleep 0.3 && echo first-done' },
+      undefined,
+      undefined,
+      undefined as never,
+    )
+    const second = tool.execute(
+      't2',
+      { command: 'echo second-done' },
+      undefined,
+      undefined,
+      undefined as never,
+    )
+    await Promise.all([first, second])
+
+    expect(started).toHaveLength(2)
+    expect(ended).toHaveLength(2)
+    expect(ended.every((item) => item !== undefined)).toBe(true)
+    expect(new Set(ended.map((item) => item?.id))).toEqual(
+      new Set(started.map((item) => item?.split(':')[0])),
+    )
   })
 
   itPosix('keeps working when no mirror listener is attached', async () => {

@@ -625,6 +625,9 @@ async function runAgent(
       audit: appendAudit,
       // 执行记录镜像：命令开始 / 输出 / 结束。前台 bash 与后台作业共用同一个
       // bash 工具，所以两条路径都会出现在同一份执行记录里，不需要各接一次。
+      // 命令 id 跟着单次执行走（onCommandStart 返回、回调显式传回）：后台作业
+      // 挂起期间会有别的命令执行，共享变量会被覆盖或清空，结束事件必须归对
+      // 记录，否则外部停止后这条记录会永远停在「执行中」。
       onCommandStart: (command) => {
         bashCommandId = `cmd-${randomUUID().slice(0, 12)}`
         emit({
@@ -637,27 +640,28 @@ async function runAgent(
           source: 'bash',
           startedAt: Date.now(),
         })
+        return bashCommandId
       },
-      onCommandOutput: (chunk) => {
+      onCommandOutput: (chunk, commandId) => {
         emit({
           kind: 'event',
           type: 'shell.output',
           runId,
           sessionId,
           chunk,
-          ...(bashCommandId ? { commandId: bashCommandId } : {}),
+          ...((commandId ?? bashCommandId) ? { commandId: commandId ?? bashCommandId } : {}),
         })
       },
-      onCommandEnd: (info) => {
-        const commandId = bashCommandId
-        bashCommandId = undefined
-        if (!commandId) return
+      onCommandEnd: (info, commandId) => {
+        const id = commandId ?? bashCommandId
+        if (commandId === undefined) bashCommandId = undefined
+        if (!id) return
         emit({
           kind: 'event',
           type: 'shell.command.end',
           runId,
           sessionId,
-          commandId,
+          commandId: id,
           exitCode: info.exitCode,
           status: info.failed
             ? 'failed'
