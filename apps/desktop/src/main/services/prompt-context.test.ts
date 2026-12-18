@@ -375,4 +375,39 @@ describe('buildSystemPreamble / buildTurnContext split', () => {
       'advisor-advice',
     )
   })
+
+  // 插件配置注入：生效插件的非敏感配置（含默认值）渲染为 <plugin-config>，
+  // 让插件技能与快捷指令按用户当前配置执行。
+  it('renders active plugin config values as a plugin-config block in agent mode', () => {
+    const preamble = buildSystemPreamble(
+      {
+        pluginConfigs: [
+          {
+            pluginId: 'com.nioma.weekly-report',
+            pluginName: '周报助手',
+            entries: [
+              { key: 'days', title: '统计天数', value: 7 },
+              { key: 'language', title: '输出语言', value: '中文' },
+              { key: 'verbose', title: '详细输出', value: false },
+            ],
+          },
+        ],
+      },
+      'agent',
+    )
+    expect(preamble).toContain('<plugin-config>')
+    expect(preamble).toContain(
+      '- 周报助手（com.nioma.weekly-report）：统计天数 = 7；输出语言 = 中文；详细输出 = 否',
+    )
+  })
+
+  it('omits the plugin-config block in chat mode and when there are no plugin configs', () => {
+    const configs = [
+      { pluginId: 'p', pluginName: 'P', entries: [{ key: 'k', title: 'K', value: 'v' }] },
+    ]
+    expect(buildSystemPreamble({ pluginConfigs: configs }, 'chat')).not.toContain(
+      '<plugin-config>',
+    )
+    expect(buildSystemPreamble({}, 'agent')).not.toContain('<plugin-config>')
+  })
 })

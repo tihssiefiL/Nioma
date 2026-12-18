@@ -14,11 +14,31 @@ import {
   refreshPluginsAtom,
 } from '../../atoms/plugin-atoms'
 import { formatIpcError } from '../../lib/ipc-error'
+import { appViewAtom } from '../../atoms/app-view-atoms'
+import { createSessionAtom, modeAtom } from '../../atoms/session-atoms'
+import { draftsAtom } from '../../atoms/ui-atoms'
+import { persistDraft } from '../../lib/composer-drafts'
 import { PluginCard } from './PluginCard'
 import { PluginDetailDrawer, type PluginDetailTab } from './PluginDetailDrawer'
 import { PluginImportModal } from './PluginImportModal'
 
 type PluginFilter = 'all' | 'installed' | 'builtin' | 'mine'
+
+/**
+ * 「创建插件」入口的起步提示词：用户补全需求描述后发送，由内置的
+ * plugin-creator 技能完成插件生成与自检；不自动发送，留给用户改。
+ */
+const CREATE_PLUGIN_PROMPT = [
+  '帮我创建一个 Nioma 插件。',
+  '',
+  '需求描述（请替换下面这段）：',
+  '- 解决什么问题：',
+  '- 怎么触发：技能，还是 /命令（用户会传什么参数）',
+  '- 需要哪些配置项（可选）',
+  '- 是否需要读写项目文件、访问外部网络',
+  '',
+  '请加载 `com.nioma.plugin-creator/plugin-authoring` 技能，按插件协议 v1 把上面的需求做成插件：在当前项目的 `plugins/<slug>/` 生成 plugin.json、README.md、技能与快捷指令，自检后告诉我文件清单和导入方式。',
+].join('\n')
 
 const FILTERS: Array<{ id: PluginFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -64,6 +84,32 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
   const [importing, setImporting] = useState(false)
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [loadError, setLoadError] = useState('')
+  const [creating, setCreating] = useState(false)
+  const setView = useSetAtom(appViewAtom)
+  const setMode = useSetAtom(modeAtom)
+  const createAgentSession = useSetAtom(createSessionAtom)
+  const setDrafts = useSetAtom(draftsAtom)
+
+  /**
+   * 「创建插件」：新建一个 Agent 会话，把起步提示词写进输入框草稿（不自动发送），
+   * 然后切回对话让用户补全需求。没有可用项目时 createSessionAtom 会给出提示，
+   * 同样切回对话让提示可见。
+   */
+  async function startCreatePlugin(): Promise<void> {
+    if (creating) return
+    setCreating(true)
+    try {
+      setMode('agent')
+      const session = await createAgentSession()
+      if (session) {
+        setDrafts((previous) => ({ ...previous, [session.id]: CREATE_PLUGIN_PROMPT }))
+        persistDraft(session.id, CREATE_PLUGIN_PROMPT)
+      }
+      setView('chat')
+    } finally {
+      setCreating(false)
+    }
+  }
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
@@ -206,11 +252,20 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
               <h2>插件中心</h2>
               <p className="muted">
                 导入 `.nioma-plugin` / `.zip` 文件或本地插件目录，查看能力与权限声明，
-                按需配置并控制生效范围。创建插件可在对话中使用内置 plugin-creator 的
+                按需配置并控制生效范围。「创建插件」会打开一个新对话，由内置 plugin-creator
+                技能按你的描述生成插件目录，再回来导入本地目录；也可以在对话里直接用
                 <code>/create-plugin</code> 指令。
               </p>
             </div>
             <div className="plugin-center-actions">
+              <button
+                type="button"
+                className="primary"
+                disabled={creating}
+                onClick={() => void startCreatePlugin()}
+              >
+                {creating ? '创建中…' : '创建插件'}
+              </button>
               <Upload
                 accept=".nioma-plugin,.zip"
                 disabled={importing}

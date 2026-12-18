@@ -537,6 +537,7 @@ export class DelegationService {
             pluginPlan,
           )
         : [],
+      ...(pluginPlan.configs.length > 0 ? { pluginConfigs: pluginPlan.configs } : {}),
     }
   }
 

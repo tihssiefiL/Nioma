@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "com.nioma.web-research",
+  "name": "网页搜索",
+  "version": "1.0.0",
+  "description": "用 web_search 检索公开网页、用 web_fetch 读取正文，交叉核对来源后输出带链接与访问日期的调研结论；搜索或抓取失败时如实说明并给出可行的降级做法。",
+  "author": { "name": "Nioma" },
+  "license": "MIT",
+  "category": "信息检索",
+  "keywords": ["网页搜索", "调研", "资料检索", "引用核验", "web_fetch"],
+  "engines": { "nioma": ">=0.1.0" },
+  "contributes": {
+    "skills": ["skills/web-research"],
+    "commands": [
+      {
+        "name": "research",
+        "title": "网页调研",
+        "description": "围绕主题或问题检索并抓取公开网页，输出带来源链接与访问日期的调研结论；$ARGUMENTS 写调研主题、问题或参考网址。",
+        "entry": "commands/research.md"
+      }
+    ]
+  }
+}

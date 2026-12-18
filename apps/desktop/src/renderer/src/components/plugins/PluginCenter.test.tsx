@@ -14,7 +14,11 @@ import type {
   PluginSnapshot,
   ProjectInfo,
 } from '@nioma/protocol'
+import type { SessionInfo } from '@nioma/protocol'
+import { appViewAtom } from '../../atoms/app-view-atoms'
 import { pluginSnapshotAtom } from '../../atoms/plugin-atoms'
+import { activeSessionIdAtom } from '../../atoms/session-atoms'
+import { draftsAtom } from '../../atoms/ui-atoms'
 import { destroyNotifications } from '../../ui'
 import { confirmRequestAtom } from '../../ui/Modal'
 import { PluginCenter } from './PluginCenter'
@@ -414,5 +418,38 @@ describe('PluginCenter import', () => {
     fireEvent.click(screen.getByRole('button', { name: '配置插件 演示插件' }))
     const configDrawer = await screen.findByRole('dialog', { name: '演示插件' })
     expect(await within(configDrawer).findByText('该插件没有可配置项。')).toBeTruthy()
+  })
+})
+
+describe('创建插件入口', () => {
+  it('opens a new agent session with the starter prompt and returns to chat', async () => {
+    installBridge({ list: async () => snapshot([]) })
+    const created: SessionInfo = {
+      id: 's-new',
+      projectId: 'p1',
+      mode: 'agent',
+      title: '新会话',
+      channelId: 'c1',
+      modelId: 'm1',
+      status: 'idle',
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    const create = vi.fn(async () => created)
+    const listSessions = vi.fn(async () => [created])
+    Object.assign(window.nioma as unknown as Record<string, unknown>, {
+      session: { create, list: listSessions },
+    })
+    const store = getDefaultStore()
+    store.set(appViewAtom, 'plugins')
+    render(<PluginCenter onClose={vi.fn()} />)
+
+    fireEvent.click(await screen.findByRole('button', { name: '创建插件' }))
+
+    await waitFor(() => expect(create).toHaveBeenCalled())
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ mode: 'agent', projectId: 'p1' }))
+    await waitFor(() => expect(store.get(appViewAtom)).toBe('chat'))
+    expect(store.get(activeSessionIdAtom)).toBe('s-new')
+    expect(store.get(draftsAtom)['s-new']).toContain('com.nioma.plugin-creator/plugin-authoring')
   })
 })

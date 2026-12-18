@@ -624,7 +624,7 @@ describe('configuration and status', () => {
     expect(info.enabled).toBe(true)
     expect(
       s.manager.buildRunPlan({ mode: 'agent', sessionPlugins: ['com.example.demo'] }),
-    ).toEqual({ plugins: [], skills: [], mcpServers: [], commands: [], warnings: [] })
+    ).toEqual({ plugins: [], skills: [], mcpServers: [], commands: [], configs: [], warnings: [] })
 
     const newer = new PluginManager({
       pluginsDir: s.pluginsDir,
@@ -660,6 +660,7 @@ describe('configuration and status', () => {
       skills: [],
       mcpServers: [],
       commands: [],
+      configs: [],
       warnings: [],
     })
     expect(() => s.manager.exportArchive('com.example.demo')).toThrow(/PLUGIN_MANIFEST_INVALID/)
@@ -890,6 +891,7 @@ describe('export and run plan', () => {
       skills: [],
       mcpServers: [],
       commands: [],
+      configs: [],
       warnings: [],
     })
   })

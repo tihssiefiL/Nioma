@@ -358,6 +358,7 @@ export function registerAgentIpc(
               pluginPlan,
             )
           : [],
+      ...(pluginPlan.configs.length > 0 ? { pluginConfigs: pluginPlan.configs } : {}),
       ...(sessionFiles.length > 0 ? { sessionFiles } : {}),
       ...(referencePaths.length > 0 ? { referencePaths } : {}),
       // 点选的元素只对这一轮成立：它是「我说的就是这个」的强信号。

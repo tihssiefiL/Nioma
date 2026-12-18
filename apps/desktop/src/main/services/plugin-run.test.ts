@@ -46,6 +46,7 @@ function plan(overrides: Partial<PluginRunPlan> = {}): PluginRunPlan {
     skills: [],
     mcpServers: [],
     commands: [],
+    configs: [],
     warnings: [],
     ...overrides,
   }
@@ -58,6 +59,7 @@ describe('buildPluginRunPlan', () => {
       skills: [],
       mcpServers: [],
       commands: [],
+      configs: [],
       warnings: [],
     })
   })

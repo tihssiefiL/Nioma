@@ -3,9 +3,14 @@
  * 服务器与快捷指令。Chat 模式返回空计划。
  */
 import { resolve } from 'node:path'
-import { pluginMcpServerName, validateMcpServerConfig } from '@nioma/protocol'
+import {
+  emptyPluginRunPlan,
+  pluginMcpServerName,
+  validateMcpServerConfig,
+} from '@nioma/protocol'
 import type {
   McpServerConfig,
+  PluginRunConfigEntry,
   PluginRunPlan,
   PluginRunPlanInput,
   PluginStatus,
@@ -33,10 +38,6 @@ export interface PluginRunCandidate {
   configValues: Record<string, string | number | boolean>
   /** 读取敏感配置值；缺失返回 null。 */
   getSecret: (key: string) => string | null
-}
-
-export function emptyPluginRunPlan(): PluginRunPlan {
-  return { plugins: [], skills: [], mcpServers: [], commands: [], warnings: [] }
 }
 
 function hasOwn(record: object, key: string): boolean {
@@ -194,6 +195,26 @@ export function resolvePluginRunPlan(
         title: command.title,
         ...(command.description ? { description: command.description } : {}),
         content: decodePluginText(bytes),
+      })
+    }
+
+    // 非敏感配置值进运行上下文：让技能与指令按用户在插件中心保存的配置执行
+    // （secret 永远不进这里，只用于 MCP 的 ${config.key} 替换）。
+    const configEntries: PluginRunConfigEntry[] = []
+    for (const [key, prop] of Object.entries(
+      candidate.pkg.manifest.configuration?.properties ?? {},
+    )) {
+      if (prop.type === 'secret') continue
+      const value = candidate.configValues[key]
+      if (value === undefined) continue
+      if (typeof value === 'string' && value.trim() === '') continue
+      configEntries.push({ key, title: prop.title, value })
+    }
+    if (configEntries.length > 0) {
+      plan.configs.push({
+        pluginId: candidate.id,
+        pluginName: candidate.name,
+        entries: configEntries,
       })
     }
 

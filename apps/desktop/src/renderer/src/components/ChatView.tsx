@@ -741,6 +741,28 @@ export function ChatView(): React.JSX.Element {
   }
 
   /**
+   * 「存为插件」：把当前对话沉淀为可复用插件的起步提示词写进输入框草稿（不自动发送）。
+   * 由内置 plugin-creator 技能提取步骤 / 提示词 / 工具依赖 / 模板 / 配置项并脱敏，
+   * 生成到项目 `plugins/<slug>/` 后，用户再到插件中心「导入本地目录」。
+   */
+  function saveWorkflowAsPlugin(): void {
+    const prompt = [
+      '把这段对话里的可复用工作流保存为 Nioma 插件：',
+      '',
+      '请加载 `com.nioma.plugin-creator/plugin-authoring` 技能，从本次对话中提取可复用的步骤、提示词、工具依赖、模板与配置项，脱敏（不要包含密钥、账号或本机绝对路径）后在当前项目的 `plugins/<slug>/` 生成一个可分享的插件目录（plugin.json、README.md、技能与快捷指令），按技能里的清单自检，并告诉我文件清单与导入方式。',
+    ].join('\n')
+    const current = store.get(draftsAtom)[draftKey] ?? ''
+    writeDraft(draftKey, current.trim() ? `${current.trimEnd()}\n\n${prompt}` : prompt)
+    requestAnimationFrame(() => {
+      const node = textareaRef.current
+      if (!node) return
+      node.focus()
+      const end = node.value.length
+      node.setSelectionRange(end, end)
+    })
+  }
+
+  /**
    * 点击插件快捷指令：把 `/name ` 插到草稿开头。指令调用解析要求 `/name` 位于
    * 输入起始处，已有正文则作为参数排在指令后面；随后把焦点交回输入末尾。
    */
@@ -1802,6 +1824,17 @@ export function ChatView(): React.JSX.Element {
               搜索
             </button>
           </Tooltip>
+          {mode === 'agent' && activeSessionId ? (
+            <Tooltip label="把当前对话沉淀为可复用的 Nioma 插件：把起步提示词写进输入框，由内置插件创作技能生成到项目 plugins/ 目录，再到插件中心「导入本地目录」">
+              <button
+                type="button"
+                className="ghost"
+                onClick={saveWorkflowAsPlugin}
+              >
+                存为插件
+              </button>
+            </Tooltip>
+          ) : null}
           <Tooltip label="把当前对话导出为 Markdown（本地生成，不上传）">
             <button
               type="button"

@@ -225,7 +225,7 @@ describe('compatibility and permissions', () => {
 describe('emptyPluginRunPlan', () => {
   it('returns fresh empty collections', () => {
     const plan = emptyPluginRunPlan()
-    expect(plan).toEqual({ plugins: [], skills: [], mcpServers: [], commands: [], warnings: [] })
+    expect(plan).toEqual({ plugins: [], skills: [], mcpServers: [], commands: [], configs: [], warnings: [] })
     expect(emptyPluginRunPlan()).not.toBe(plan)
   })
 })

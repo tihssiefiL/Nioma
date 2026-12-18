@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "com.nioma.browser-assistant",
+  "name": "浏览器助手",
+  "version": "1.0.0",
+  "description": "用页面工具打开并操作网页（含本地 dev server 与项目内 HTML）：先 page_observe 取 ref，再用 page_act 点击、输入、滚动、选择，配合等待、正文/样式提取与截图完成页面任务；ref 失效时重新观察。",
+  "author": { "name": "Nioma" },
+  "license": "MIT",
+  "category": "浏览器",
+  "keywords": ["浏览器", "页面操作", "网页交互", "表单填写", "页面截图"],
+  "engines": { "nioma": ">=0.1.0" },
+  "contributes": {
+    "skills": ["skills/browser-automation"],
+    "commands": [
+      {
+        "name": "browse",
+        "title": "浏览网页",
+        "description": "打开指定网址或项目内 HTML 并操作页面，完成后汇报结果与证据；$ARGUMENTS 写目标网址、页面路径或要执行的操作描述。",
+        "entry": "commands/browse.md"
+      }
+    ]
+  }
+}

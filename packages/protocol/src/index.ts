@@ -673,6 +673,8 @@ export type {
   PluginPermissionItem,
   PluginPermissions,
   PluginRunCommand,
+  PluginRunConfig,
+  PluginRunConfigEntry,
   PluginRunPlan,
   PluginRunPlanInput,
   PluginSkillSummary,

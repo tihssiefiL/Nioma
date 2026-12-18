@@ -157,6 +157,7 @@ export async function startWorkerTaskRun(
       }),
       pluginPlan,
     ),
+    ...(pluginPlan.configs.length > 0 ? { pluginConfigs: pluginPlan.configs } : {}),
   }
 
   const prompt = composeWorkerPrompt(task.input, task.messages, task.attempt)

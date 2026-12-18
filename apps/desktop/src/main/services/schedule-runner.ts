@@ -98,6 +98,7 @@ export async function startScheduledRun(
       }),
       pluginPlan,
     ),
+    ...(pluginPlan.configs.length > 0 ? { pluginConfigs: pluginPlan.configs } : {}),
   }
 
   const { runId } = await deps.runtime.startRun({

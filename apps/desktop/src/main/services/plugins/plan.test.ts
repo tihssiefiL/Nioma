@@ -91,6 +91,7 @@ describe('resolvePluginRunPlan', () => {
       skills: [],
       mcpServers: [],
       commands: [],
+      configs: [],
       warnings: [],
     })
   })
@@ -209,7 +210,7 @@ describe('resolvePluginRunPlan', () => {
       resolvePluginRunPlan({ mode: 'agent', sessionPlugins: ['com.example.demo'] }, [
         candidate(dir, { status: 'incompatible' }),
       ]),
-    ).toEqual({ plugins: [], skills: [], mcpServers: [], commands: [], warnings: [] })
+    ).toEqual({ plugins: [], skills: [], mcpServers: [], commands: [], configs: [], warnings: [] })
 
     expect(
       resolvePluginRunPlan({ mode: 'agent' }, [candidate(dir, { status: 'error' })]).plugins,
@@ -343,5 +344,55 @@ describe('resolvePluginRunPlan', () => {
     expect(plan.mcpServers).toHaveLength(1)
     expect(plan.mcpServers[0]?.name).toBe(pluginMcpServerName('com.a.b', 'api'))
     expect(plan.warnings.some((item) => item.includes('冲突'))).toBe(true)
+  })
+
+  it('exposes non-secret config values with titles in the plan', () => {
+    const dir = makePlugin('com.example.demo', { 'README.md': 'demo' }, {
+      configuration: {
+        properties: {
+          days: { type: 'number', title: '统计天数', default: 7 },
+          language: {
+            type: 'select',
+            title: '输出语言',
+            options: ['中文', 'English'],
+            default: '中文',
+          },
+          token: { type: 'secret', title: 'Token', required: true },
+          verbose: { type: 'boolean', title: '详细输出', default: false },
+        },
+      },
+    })
+    const plan = resolvePluginRunPlan({ mode: 'agent' }, [
+      candidate(dir, {
+        configValues: { days: 14, language: 'English', verbose: false },
+        getSecret: (key) => (key === 'token' ? 's3cret' : null),
+      }),
+    ])
+    expect(plan.configs).toEqual([
+      {
+        pluginId: 'com.example.demo',
+        pluginName: 'Demo Plugin',
+        entries: [
+          { key: 'days', title: '统计天数', value: 14 },
+          { key: 'language', title: '输出语言', value: 'English' },
+          { key: 'verbose', title: '详细输出', value: false },
+        ],
+      },
+    ])
+    // secret 永远不进入运行计划的配置摘要。
+    expect(JSON.stringify(plan.configs)).not.toContain('s3cret')
+  })
+
+  it('omits config summary for inactive plugins and blank values', () => {
+    const dir = makePlugin('com.example.demo', { 'README.md': 'demo' }, {
+      configuration: { properties: { note: { type: 'string', title: '备注' } } },
+    })
+    expect(
+      resolvePluginRunPlan({ mode: 'agent' }, [candidate(dir, { configValues: { note: '  ' } })])
+        .configs,
+    ).toEqual([])
+    expect(
+      resolvePluginRunPlan({ mode: 'agent' }, [candidate(dir, { enabled: false })]).configs,
+    ).toEqual([])
   })
 })

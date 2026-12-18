@@ -196,6 +196,22 @@ export function buildSystemPreamble(
     )
   }
 
+  // 生效插件的配置：技能与快捷指令正文按协议不需要各自读配置，宿主统一把
+  // 用户在插件中心保存的值（含默认值）放进系统提示，避免插件内容硬编码默认值。
+  const pluginConfigs = context?.pluginConfigs ?? []
+  if (mode === 'agent' && pluginConfigs.length > 0) {
+    const lines = pluginConfigs.map((config) => {
+      const parts = config.entries.map((entry) => {
+        const value = typeof entry.value === 'boolean' ? (entry.value ? '是' : '否') : String(entry.value)
+        return `${entry.title} = ${value}`
+      })
+      return `- ${config.pluginName}（${config.pluginId}）：${parts.join('；')}`
+    })
+    sections.push(
+      `<plugin-config>\n以下是已启用插件在插件中心保存的配置（未填写的取默认值）；使用对应插件的技能或快捷指令时以这些值为准：\n${lines.join('\n')}\n</plugin-config>`,
+    )
+  }
+
   if (mode === 'agent') {
     sections.push(
       '<state-tools>\n以下是本会话可直接读写的长期状态，工具返回的结果才是准确来源：\n' +

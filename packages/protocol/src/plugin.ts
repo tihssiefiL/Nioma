@@ -233,15 +233,33 @@ export interface PluginRunCommand {
   content: string
 }
 
+/** 生效插件的一项配置值（仅非敏感字段；secret 永远不进入运行计划）。 */
+export interface PluginRunConfigEntry {
+  key: string
+  /** 清单 configuration 里声明的标题。 */
+  title: string
+  value: string | number | boolean
+}
+
+/** 生效插件的配置摘要，注入运行上下文让技能/指令按当前配置执行。 */
+export interface PluginRunConfig {
+  pluginId: string
+  pluginName: string
+  entries: PluginRunConfigEntry[]
+}
+
 /**
- * 一次 Agent 运行前解析出的插件能力：命名空间化的技能、MCP 服务器与指令。
- * 主进程算好后并入 `AgentContext.skills` 与 `McpRunPlan`。
+ * 一次 Agent 运行前解析出的插件能力：命名空间化的技能、MCP 服务器、指令与
+ * 生效配置。主进程算好后并入 `AgentContext.skills` / `pluginConfigs` 与
+ * `McpRunPlan`。
  */
 export interface PluginRunPlan {
   plugins: Array<{ id: string; name: string; version: string }>
   skills: SkillMeta[]
   mcpServers: McpServerConfig[]
   commands: PluginRunCommand[]
+  /** 生效插件的非敏感配置（含默认值）；没有可注入配置的插件不出现。 */
+  configs: PluginRunConfig[]
   warnings: string[]
 }
 
@@ -254,7 +272,7 @@ export interface PluginRunPlanInput {
 
 /** 没有任何插件能力生效时的空计划（chat 模式、或无插件时共用）。 */
 export function emptyPluginRunPlan(): PluginRunPlan {
-  return { plugins: [], skills: [], mcpServers: [], commands: [], warnings: [] }
+  return { plugins: [], skills: [], mcpServers: [], commands: [], configs: [], warnings: [] }
 }
 
 export const PLUGIN_IPC = {

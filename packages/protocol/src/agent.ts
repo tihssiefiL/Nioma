@@ -2,6 +2,7 @@ import type { MemoryItem } from './memory'
 import type { SelectedElementRequest } from './page'
 import type { SelectionQuote } from './quote'
 import type { ReferencePathInfo } from './reference'
+import type { PluginRunConfig } from './plugin'
 import type { SkillMeta } from './skill'
 import type { SessionTaskItem, TodoItem } from './session'
 
@@ -79,6 +80,11 @@ export interface AgentContext {
   projectInstructions?: string
   memory?: MemoryItem[]
   skills?: SkillMeta[]
+  /**
+   * 生效插件的非敏感配置（含默认值）。渲染为 `<plugin-config>` 块，供插件
+   * 技能与快捷指令按用户当前配置执行；secret 永不进入这里。
+   */
+  pluginConfigs?: PluginRunConfig[]
   /**
    * The bound project's checklist. Injected so the model can answer "what is
    * left" without a tool round-trip; the tools stay authoritative for writes.

@@ -50,7 +50,8 @@ import type {
 } from './store'
 import { pluginConfigState, pluginSecretKey, updatePluginConfig } from './config'
 import { buildPluginArchive } from './export'
-import { emptyPluginRunPlan, resolvePluginRunPlan, type PluginRunCandidate } from './plan'
+import { emptyPluginRunPlan } from '@nioma/protocol'
+import { resolvePluginRunPlan, type PluginRunCandidate } from './plan'
 
 export interface PluginManagerOptions {
   /** 缺省 `join(getConfigDir(), 'plugins')`。 */
