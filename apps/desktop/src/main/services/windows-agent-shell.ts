@@ -1,4 +1,5 @@
 import type { BashOperations } from '@earendil-works/pi-coding-agent'
+import { realpathSync } from 'node:fs'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { sep, win32 } from 'node:path'
 import type { ProfileId } from '@nioma/protocol'
@@ -106,7 +107,13 @@ export function stopShell(child: ChildProcess): void {
 }
 
 export function psRoots(roots: string[]): string {
-  return roots.map(root => root.replace(/[\\/]+$/, '') + sep).join('\n')
+  return roots.map(root => {
+    // Windows 的 TEMP 常是 8.3 短路径（如 RUNNER~1），而 PowerShell 的 $PWD 是
+    // 系统解析后的长路径，前缀比对会失败触发路径守卫误杀。native 版走
+    // GetFinalPathNameByHandle，能展开短名；不存在的根保持原样。
+    try { root = realpathSync.native(root) } catch { /* 不存在的根保持原样 */ }
+    return root.replace(/[\\/]+$/, '') + sep
+  }).join('\n')
 }
 
 export function powerShellOperations(file: string, roots: string[]): BashOperations {
