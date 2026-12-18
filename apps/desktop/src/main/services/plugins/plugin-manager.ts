@@ -385,6 +385,9 @@ export class PluginManager {
     for (const secretKey of secretKeys) {
       this.secrets.delete(pluginSecretKey(key, secretKey))
     }
+    // 按前缀兜底：清单损坏或历史版本已删掉某字段时，枚举不到该 key，
+    // 但凭据仍属于这个插件，卸载就该一并清理。
+    this.secrets.deleteByPrefix(`plugin.${key}.`)
     return this.list()
   }
 

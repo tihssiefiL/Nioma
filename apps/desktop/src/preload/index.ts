@@ -155,6 +155,8 @@ import type {
   SessionGrant,
   ShortcutId,
   ShortcutState,
+  PluginCloneInput,
+  PluginCloneResult,
   PluginConfigInput,
   PluginConfigState,
   PluginDetail,
@@ -862,6 +864,9 @@ const api = {
     pickDirectory: (): Promise<string | null> => ipcRenderer.invoke(PLUGIN_IPC.PICK_DIRECTORY),
     /** 项目里发现的插件目录（plugins/<slug>/）；只读发现，导入仍走 previewImport。 */
     discover: (): Promise<PluginDiscoveredSource[]> => ipcRenderer.invoke(PLUGIN_IPC.DISCOVER),
+    /** 复制为自定义插件：白名单内容写到项目 plugins/<dir>/ 作为本地副本。 */
+    cloneToProject: (input: PluginCloneInput): Promise<PluginCloneResult> =>
+      ipcRenderer.invoke(PLUGIN_IPC.CLONE, input),
   },
   mcp: {
     list: (): Promise<McpServersSnapshot> => ipcRenderer.invoke(MCP_IPC.LIST),

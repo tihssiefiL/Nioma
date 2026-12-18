@@ -454,6 +454,7 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
         pluginId={detail?.id ?? null}
         initialTab={detail?.tab}
         onClose={() => setDetail(null)}
+        onCloned={() => void refresh()}
       />
     </div>
   )

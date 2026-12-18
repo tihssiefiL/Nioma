@@ -294,6 +294,24 @@ export interface PluginDiscoveredSource {
   }
 }
 
+/** 「复制为自定义插件」输入：把插件白名单内容复制到某个项目的 plugins/ 下作为新的本地插件。 */
+export interface PluginCloneInput {
+  /** 源插件 id（内置或已安装）。 */
+  id: string
+  /** 目标项目 id。 */
+  projectId: string
+}
+
+export interface PluginCloneResult {
+  /** 新本地插件 id（如 `local.code-review`）。 */
+  id: string
+  /** 复制后的目录绝对路径。 */
+  path: string
+  /** 相对项目根路径（`plugins/<dir>`）；插件中心「项目里发现的插件」会列出它。 */
+  relativePath: string
+  projectId: string
+}
+
 export const PLUGIN_IPC = {
   /** → PluginSnapshot */
   LIST: 'plugin:list',
@@ -321,6 +339,8 @@ export const PLUGIN_IPC = {
   PICK_DIRECTORY: 'plugin:pick-directory',
   /** () → PluginDiscoveredSource[]；扫描各项目 plugins/ 下的插件目录。 */
   DISCOVER: 'plugin:discover',
+  /** (input) → PluginCloneResult；把插件白名单内容复制到项目 plugins/ 下作为本地副本。 */
+  CLONE: 'plugin:clone',
 } as const
 
 export type PluginIpcChannel = (typeof PLUGIN_IPC)[keyof typeof PLUGIN_IPC]

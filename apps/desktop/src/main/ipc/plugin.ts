@@ -3,6 +3,8 @@ import { join } from 'node:path'
 import { app, dialog, ipcMain } from 'electron'
 import { PLUGIN_FILE_EXTENSION, PLUGIN_IPC } from '@nioma/protocol'
 import type {
+  PluginCloneInput,
+  PluginCloneResult,
   PluginConfigInput,
   PluginConfigState,
   PluginDetail,
@@ -14,6 +16,7 @@ import type {
 } from '@nioma/protocol'
 import type { PluginManager } from '../services/plugins/plugin-manager'
 import { discoverProjectPlugins, type DiscoverProject } from '../services/plugins/discover'
+import { clonePluginArchiveToProject } from '../services/plugins/clone'
 
 export interface PluginIpcOptions {
   /** 可发现的插件项目列表（扫描各项目 plugins/ 下的插件目录）；缺省不发现。 */
@@ -163,5 +166,25 @@ export function registerPluginIpc(manager: PluginManager, options: PluginIpcOpti
   // 导入仍走 previewImport → 用户确认。
   ipcMain.handle(PLUGIN_IPC.DISCOVER, (): PluginDiscoveredSource[] => {
     return discoverProjectPlugins(options.listProjects?.() ?? [])
+  })
+
+  // 复制为自定义插件：把白名单导出内容写到项目 plugins/<dir>/ 作为本地副本，
+  // 之后可在对话里修改，再回插件中心「导入」。
+  ipcMain.handle(PLUGIN_IPC.CLONE, (_event, input: unknown): PluginCloneResult => {
+    if (!isRecord(input)) throw new Error('复制参数无效')
+    if (typeof input.id !== 'string' || !input.id) throw new Error('插件 ID 无效')
+    if (typeof input.projectId !== 'string' || !input.projectId) throw new Error('项目 ID 无效')
+    const project = options.listProjects?.().find((item) => item.id === input.projectId)
+    if (!project) throw new Error('项目不存在，请刷新项目列表')
+    const payload: PluginCloneInput = { id: input.id, projectId: project.id }
+    const { data } = manager.exportArchive(payload.id)
+    const takenIds = manager.list().plugins.map((item) => item.manifest.id)
+    return clonePluginArchiveToProject({
+      archive: data,
+      sourceId: payload.id,
+      projectId: project.id,
+      projectRoot: project.root,
+      takenIds,
+    })
   })
 }

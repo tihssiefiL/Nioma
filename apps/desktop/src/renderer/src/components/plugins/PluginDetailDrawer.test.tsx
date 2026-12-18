@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { getDefaultStore } from 'jotai'
 import type {
+  PluginCloneInput,
+  PluginCloneResult,
   PluginConfigInput,
   PluginConfigState,
   PluginDetail,
@@ -113,6 +115,7 @@ interface BridgeOverrides {
     enabled: boolean | null,
   ) => Promise<PluginSnapshot>
   updateConfig?: (input: PluginConfigInput) => Promise<PluginConfigState>
+  cloneToProject?: (input: PluginCloneInput) => Promise<PluginCloneResult>
 }
 
 function installBridge(overrides: BridgeOverrides) {
@@ -130,6 +133,15 @@ function installBridge(overrides: BridgeOverrides) {
     updateConfig: vi.fn(
       overrides.updateConfig ??
         (async (input: PluginConfigInput) => ({ ...baseConfig, values: input.values ?? {} })),
+    ),
+    cloneToProject: vi.fn(
+      overrides.cloneToProject ??
+        (async () => ({
+          id: 'local.code-review',
+          path: '/tmp/p1/plugins/code-review',
+          relativePath: 'plugins/code-review',
+          projectId: 'p1',
+        })),
     ),
   }
   const projectsList = vi.fn(async () => [project])
@@ -272,6 +284,40 @@ describe('PluginDetailDrawer', () => {
     fireEvent.click(within(again).getByRole('button', { name: '卸载' }))
     await waitFor(() => expect(plugins.uninstall).toHaveBeenCalledWith(PLUGIN_ID))
     expect(onClose).toHaveBeenCalled()
+  })
+
+  it('clones a plugin into a project as a local custom copy', async () => {
+    const info = makeInfo({ source: 'builtin' })
+    const onCloned = vi.fn()
+    const { plugins } = installBridge({
+      get: async () => ({ info, readme, readonly: true }),
+    })
+    render(
+      <>
+        <PluginDetailDrawer pluginId={PLUGIN_ID} onClose={vi.fn()} onCloned={onCloned} />
+        <ConfirmHost />
+        <NotificationHost />
+      </>,
+    )
+
+    const dialog = await screen.findByRole('dialog', { name: '代码审查' })
+    fireEvent.click(within(dialog).getByRole('button', { name: '复制为自定义插件' }))
+    const cloneDialog = await screen.findByRole('dialog', { name: '复制为自定义插件' })
+    const confirmButton = within(cloneDialog).getByRole('button', { name: '复制' })
+    expect((confirmButton as HTMLButtonElement).disabled).toBe(true)
+
+    fireEvent.click(within(cloneDialog).getByLabelText('复制到的目标项目'))
+    fireEvent.click(await screen.findByRole('option', { name: '项目一' }))
+    fireEvent.click(within(cloneDialog).getByRole('button', { name: '复制' }))
+
+    await waitFor(() =>
+      expect(plugins.cloneToProject).toHaveBeenCalledWith({ id: PLUGIN_ID, projectId: 'p1' }),
+    )
+    expect(await screen.findByText('已复制为本地插件 local.code-review')).toBeTruthy()
+    expect(onCloned).toHaveBeenCalled()
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '复制为自定义插件' })).toBeNull(),
+    )
   })
 
   it('keeps builtin plugins read-only', async () => {

@@ -59,4 +59,22 @@ describe('FileSecretStore', () => {
     store.delete('ch-1')
     expect(store.get('ch-1')).toBeNull()
   })
+
+  it('deletes every secret under a prefix and keeps unrelated keys', () => {
+    const store = createStore()
+    store.set('plugin.com.acme.demo.token', 'a')
+    store.set('plugin.com.acme.demo.other', 'b')
+    store.set('plugin.com.acme.other.token', 'c')
+    store.set('ch-1', 'd')
+    store.deleteByPrefix('plugin.com.acme.demo.')
+    expect(store.get('plugin.com.acme.demo.token')).toBeNull()
+    expect(store.get('plugin.com.acme.demo.other')).toBeNull()
+    expect(store.get('plugin.com.acme.other.token')).toBe('c')
+    expect(store.get('ch-1')).toBe('d')
+
+    // 重新打开文件后清理结果仍在。
+    const second = new FileSecretStore(tempDir!)
+    expect(second.get('plugin.com.acme.demo.token')).toBeNull()
+    expect(second.get('ch-1')).toBe('d')
+  })
 })

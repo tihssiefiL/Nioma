@@ -53,6 +53,8 @@ import type {
   InteractionRequest,
   McpProbeResult,
   McpServerConfig,
+  PluginCloneInput,
+  PluginCloneResult,
   PluginConfigInput,
   PluginConfigState,
   PluginDetail,
@@ -570,6 +572,8 @@ declare global {
         pickDirectory(): Promise<string | null>
         /** 项目里发现的插件目录（plugins/<slug>/）；只读发现，导入仍走 previewImport。 */
         discover(): Promise<PluginDiscoveredSource[]>
+        /** 复制为自定义插件：白名单内容写到项目 plugins/<dir>/ 作为本地副本。 */
+        cloneToProject(input: PluginCloneInput): Promise<PluginCloneResult>
       }
       mcp: {
         list(): Promise<McpServersSnapshot>

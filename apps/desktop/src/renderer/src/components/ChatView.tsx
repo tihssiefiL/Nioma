@@ -1206,28 +1206,10 @@ export function ChatView(): React.JSX.Element {
     // mode flip leaves the previous mode's session selected for a frame, and a
     // `new:<mode>` draft must never be sent into the wrong pane.
     if (activeSessionId && (!activeSession || activeSession.mode === mode)) return activeSessionId
+    // 首轮前指定的插件草稿由 createSessionAtom 随 session.create 一并落盘并清空，
+    // 这里不再重复补写（与技能指定、MCP 选择同一路径）。
     const created = await createSession()
     if (!created) return null
-    // 首轮前指定的插件由本页草稿暂存：会话建好后立即补写并清空草稿，
-    // 否则「新建会话」与首轮发送之间会丢掉这次指定。
-    if (mode === 'agent' && draftPluginPins.length > 0) {
-      try {
-        const updated = await setSessionPlugins(created.id, draftPluginPins)
-        setSessions((current) =>
-          current.some((session) => session.id === updated.id)
-            ? current.map((session) => (session.id === updated.id ? updated : session))
-            : [updated, ...current],
-        )
-      } catch (cause) {
-        notify.error({
-          title: '插件指定未写入新会话',
-          description: cause instanceof Error ? cause.message : String(cause),
-        })
-      } finally {
-        // 新会话已经建好：无论写入成败都清掉草稿，避免未遂的选择悄悄带给下一个会话。
-        setDraftPluginPins([])
-      }
-    }
     return created.id
   }
 

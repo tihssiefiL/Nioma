@@ -653,6 +653,8 @@ export {
 export type {
   PluginAuthor,
   PluginCapabilitySummary,
+  PluginCloneInput,
+  PluginCloneResult,
   PluginCommand,
   PluginConfigInput,
   PluginConfigProperty,

@@ -42,6 +42,17 @@ export class FileSecretStore implements SecretStore {
     this.flush()
   }
 
+  deleteByPrefix(prefix: string): void {
+    let changed = false
+    for (const key of Object.keys(this.values)) {
+      if (key.startsWith(prefix)) {
+        delete this.values[key]
+        changed = true
+      }
+    }
+    if (changed) this.flush()
+  }
+
   private loadOrCreateKey(): Buffer {
     const path = join(this.dir, 'master.key')
 

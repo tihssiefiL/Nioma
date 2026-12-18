@@ -7,7 +7,7 @@ import {
   type PluginPermissionItem,
   type ProjectInfo,
 } from '@nioma/protocol'
-import { Drawer, RadioGroup, Switch, confirm, notify } from '../../ui'
+import { Drawer, Modal, RadioGroup, Select, Switch, confirm, notify } from '../../ui'
 import {
   applyPluginSnapshotAtom,
   pluginsBridge,
@@ -43,6 +43,8 @@ export interface PluginDetailDrawerProps {
   /** 打开时默认选中的页签（例如卡片上的「配置」）。 */
   initialTab?: PluginDetailTab
   onClose: () => void
+  /** 复制为自定义插件成功后通知宿主（插件中心可刷新「项目里发现的插件」）。 */
+  onCloned?: () => void
 }
 
 /**
@@ -54,6 +56,7 @@ export function PluginDetailDrawer({
   pluginId,
   initialTab,
   onClose,
+  onCloned,
 }: PluginDetailDrawerProps): React.JSX.Element {
   const applySnapshot = useSetAtom(applyPluginSnapshotAtom)
   const refreshPlugins = useSetAtom(refreshPluginsAtom)
@@ -68,6 +71,9 @@ export function PluginDetailDrawer({
   const [exportBusy, setExportBusy] = useState(false)
   const [uninstallBusy, setUninstallBusy] = useState(false)
   const [scopeBusy, setScopeBusy] = useState<string | null>(null)
+  const [cloneOpen, setCloneOpen] = useState(false)
+  const [cloneProjectId, setCloneProjectId] = useState('')
+  const [cloneBusy, setCloneBusy] = useState(false)
 
   // onClose 常是内联函数：放进依赖会让父级每次重渲染都重拉详情。
   const onCloseRef = useRef(onClose)
@@ -87,6 +93,9 @@ export function PluginDetailDrawer({
     setExportBusy(false)
     setUninstallBusy(false)
     setScopeBusy(null)
+    setCloneOpen(false)
+    setCloneProjectId('')
+    setCloneBusy(false)
     void (async () => {
       try {
         const data = await pluginsBridge().get(pluginId)
@@ -183,6 +192,32 @@ export function PluginDetailDrawer({
     }
   }
 
+  async function cloneToProject(): Promise<void> {
+    if (!detail || cloneBusy) return
+    if (!cloneProjectId) {
+      notify.warn({ title: '请选择目标项目' })
+      return
+    }
+    const info = detail.info
+    setCloneBusy(true)
+    try {
+      const result = await pluginsBridge().cloneToProject({
+        id: info.manifest.id,
+        projectId: cloneProjectId,
+      })
+      notify.success({
+        title: `已复制为本地插件 ${result.id}`,
+        description: `复制到 ${result.relativePath}；可在对话中让 Agent 修改，再回插件中心「导入」安装。`,
+      })
+      setCloneOpen(false)
+      onCloned?.()
+    } catch (cause) {
+      notify.error({ title: '复制插件失败', description: formatIpcError(cause) })
+    } finally {
+      setCloneBusy(false)
+    }
+  }
+
   async function uninstall(): Promise<void> {
     if (!detail || uninstallBusy) return
     const info = detail.info
@@ -235,6 +270,7 @@ export function PluginDetailDrawer({
   const readonly = shownDetail ? shownDetail.readonly || info?.source === 'builtin' : false
 
   return (
+    <>
     <Drawer
       open={pluginId !== null}
       onClose={onClose}
@@ -296,6 +332,14 @@ export function PluginDetailDrawer({
                 onClick={() => void exportPlugin()}
               >
                 {exportBusy ? '导出中…' : '导出插件'}
+              </button>
+              <button
+                type="button"
+                className="ghost"
+                disabled={cloneBusy}
+                onClick={() => setCloneOpen(true)}
+              >
+                复制为自定义插件
               </button>
               {readonly ? (
                 <span className="muted plugin-readonly-note">内置插件只读，不可卸载</span>
@@ -586,5 +630,53 @@ export function PluginDetailDrawer({
         <p className="muted">加载中…</p>
       )}
     </Drawer>
+    <Modal
+      open={cloneOpen}
+      onClose={() => {
+        if (!cloneBusy) setCloneOpen(false)
+      }}
+      title="复制为自定义插件"
+      description="把插件内容复制到所选项目的 plugins/ 目录，生成一个新的本地插件副本（不含配置值与凭据）；可在对话里让 Agent 修改，再回插件中心「导入」。"
+      size="sm"
+      footer={
+        <>
+          <button
+            type="button"
+            className="ui-button ui-button-ghost"
+            disabled={cloneBusy}
+            onClick={() => setCloneOpen(false)}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="ui-button ui-button-primary"
+            disabled={cloneBusy || !cloneProjectId}
+            onClick={() => void cloneToProject()}
+          >
+            {cloneBusy ? '复制中…' : '复制'}
+          </button>
+        </>
+      }
+    >
+      <div className="plugin-clone">
+        <span className="plugin-config-label">目标项目</span>
+        <Select
+          size="sm"
+          placeholder={projectsLoaded ? '选择项目' : '正在读取项目…'}
+          value={cloneProjectId}
+          onChange={(value) => setCloneProjectId(value)}
+          options={projects.map((project) => ({ value: project.id, label: project.name }))}
+          aria-label="复制到的目标项目"
+          disabled={cloneBusy || !projectsLoaded}
+          emptyText="还没有项目，请先在侧栏导入项目"
+        />
+        <p className="muted plugin-clone-hint">
+          复制后的本地插件 id 形如 <code>local.&lt;slug&gt;</code>（与现有插件冲突时追加 -2），原插件不受影响；
+          复制完成后它会出现在插件中心「项目里发现的插件」里。
+        </p>
+      </div>
+    </Modal>
+    </>
   )
 }
