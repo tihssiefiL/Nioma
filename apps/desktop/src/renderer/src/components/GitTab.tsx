@@ -1339,12 +1339,12 @@ export function GitTab(): React.JSX.Element {
       <Modal open={worktreeOpen} title="新建独立工作区" size="sm"
         description="从当前提交创建新分支，并作为独立项目打开 Agent 会话。未提交内容和对话不会复制。工作区共享 Git 历史，文件和暂存区独立。"
         onClose={() => { if (!busy) setWorktreeOpen(false) }}
-        footer={<>
+        footer={<div className="ui-modal-actions">
           <Button variant="ghost" disabled={!!busy} onClick={() => setWorktreeOpen(false)}>取消</Button>
           <Button variant="primary" disabled={!newBranch.trim() || !!busy} onClick={() => void createWorktree()}>
             {busy === 'worktree' ? '创建中…' : '选择位置并创建'}
           </Button>
-        </>}>
+        </div>}>
         <Input value={newBranch} onChange={setNewBranch} disabled={!!busy}
           placeholder="例如 feature/dashboard" autoFocus aria-label="独立工作区分支名"
           onKeyDown={(event) => { if (event.key === 'Enter') void createWorktree() }} />

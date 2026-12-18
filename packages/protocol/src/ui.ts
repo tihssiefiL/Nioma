@@ -122,6 +122,8 @@ export interface UiPrefs {
   terminalHeight?: number
   /** 按平台区分的默认 Shell 偏好；缺省按平台自动探测。 */
   terminalShell?: TerminalShellPrefs
+  /** 角落通知的展示位置；缺省时右下角。 */
+  notifyPlacement?: NotificationPlacement
 }
 
 /** 局部更新：只带需要改的字段，其余保持存储里的值。 */
@@ -150,6 +152,7 @@ export interface UiPrefsPatch {
   terminalHeight?: number
   /** `null` 表示清掉全部平台的默认 Shell 偏好。 */
   terminalShell?: TerminalShellPrefs | null
+  notifyPlacement?: NotificationPlacement
 }
 
 /** Resolved payload for the synchronous pre-paint bootstrap in preload. */
@@ -187,6 +190,8 @@ export interface UiBootstrap {
   /** 底部终端面板高度与按平台的默认 Shell。 */
   terminalHeight?: number
   terminalShell?: TerminalShellPrefs
+  /** 角落通知的展示位置，挂载时就要用。 */
+  notifyPlacement?: NotificationPlacement
 }
 
 /**
@@ -392,6 +397,17 @@ export type GitChangeView = 'list' | 'tree'
 
 export function isGitChangeView(value: unknown): value is GitChangeView {
   return value === 'list' || value === 'tree'
+}
+
+/* --- 角落通知的展示位置 ------------------------------------------ */
+
+/** 角落通知的展示位置：四个角落之一；缺省时右下角。 */
+export type NotificationPlacement = 'top-right' | 'bottom-right' | 'top-left' | 'bottom-left'
+
+export const NOTIFICATION_PLACEMENTS: NotificationPlacement[] = ['top-right', 'top-left', 'bottom-right', 'bottom-left']
+
+export function isNotificationPlacement(value: unknown): value is NotificationPlacement {
+  return NOTIFICATION_PLACEMENTS.includes(value as NotificationPlacement)
 }
 
 /* --- 预览标签 --------------------------------------------------------- */

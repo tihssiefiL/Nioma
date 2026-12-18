@@ -14,6 +14,7 @@ export {
   isWindowBounds,
   isWindowSize,
   isWindowState,
+  isNotificationPlacement,
   isQuitHoldMs,
   isQuitMode,
   MAX_DRAFT_BUCKETS,
@@ -23,6 +24,7 @@ export {
   MAX_PREVIEW_PATH_CHARS,
   MAX_SCROLL_BUCKETS,
   MAX_SCROLL_TOP,
+  NOTIFICATION_PLACEMENTS,
   MAX_UI_SCALE,
   MAX_QUIT_HOLD_MS,
   MAX_WINDOW_COORD,
@@ -53,7 +55,7 @@ export {
   parseMediaUrl,
 } from './media'
 export type { FileMedia, MediaKind, MediaReference } from './media'
-export type { DraftFileRef, GitChangeView, PreviewTabRecord, QuitMode, SelectionRestore, SidePanelTab, TerminalPlatformKey, TerminalShellPrefs, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds, WindowState } from './ui'
+export type { DraftFileRef, GitChangeView, NotificationPlacement, PreviewTabRecord, QuitMode, SelectionRestore, SidePanelTab, TerminalPlatformKey, TerminalShellPrefs, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds, WindowState } from './ui'
 export {
   isTerminalHeight,
   sanitizeTerminalShellPrefs,

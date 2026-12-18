@@ -7,6 +7,8 @@ import {
   MIN_UI_SCALE,
   THEME_MODES,
   UI_SCALE_STEP,
+  NOTIFICATION_PLACEMENTS,
+  type NotificationPlacement,
   type ProfileId,
   type ThemeMode,
 } from '@nioma/protocol'
@@ -14,6 +16,7 @@ import {
   DEFAULT_MESSAGE_NAV_MIN_COUNT,
   messageNavEnabledAtom,
   messageNavMinCountAtom,
+  notifyPlacementAtom,
   themeModeAtom,
   uiScaleAtom,
 } from '../atoms/ui-atoms'
@@ -63,6 +66,13 @@ const LEGEND: ReadonlyArray<SessionIndicatorStatus> = [
   'completed',
 ]
 
+const PLACEMENT_LABELS: Record<NotificationPlacement, string> = {
+  'top-right': '右上角',
+  'top-left': '左上角',
+  'bottom-right': '右下角',
+  'bottom-left': '左下角',
+}
+
 export function AppearancePanel(): React.JSX.Element {
   const [themeMode, setThemeMode] = useAtom(themeModeAtom)
   const [scale, setScale] = useAtom(uiScaleAtom)
@@ -70,6 +80,7 @@ export function AppearancePanel(): React.JSX.Element {
   const [navEnabled, setNavEnabled] = useAtom(messageNavEnabledAtom)
   const [navMinCount, setNavMinCount] = useAtom(messageNavMinCountAtom)
   const [shellPrefs, setShellPrefs] = useAtom(terminalShellPrefsAtom)
+  const [notifyPlacement, setNotifyPlacement] = useAtom(notifyPlacementAtom)
   const [shellProfiles, setShellProfiles] = useState<
     Array<{ id: ProfileId; label: string; available: boolean; reason?: string }>
   >([])
@@ -146,6 +157,18 @@ export function AppearancePanel(): React.JSX.Element {
     } catch (cause) {
       setScale(scale)
       setError(formatIpcError(cause, '保存界面缩放失败'))
+    }
+  }
+
+  async function chooseNotifyPlacement(value: string): Promise<void> {
+    const next = value as NotificationPlacement
+    setNotifyPlacement(next)
+    setError('')
+    try {
+      await window.nioma.ui.set({ notifyPlacement: next })
+      notifySettingsSaved(`通知位置：${PLACEMENT_LABELS[next]}`)
+    } catch (cause) {
+      setError(formatIpcError(cause, '保存通知位置失败'))
     }
   }
 
@@ -297,6 +320,24 @@ export function AppearancePanel(): React.JSX.Element {
                   })),
                 ]}
                 onChange={(value) => void chooseDefaultShell(value)}
+              />
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-text">
+              <div className="setting-row-title">通知位置</div>
+              <div className="setting-row-hint">角落通知（清理、撤回、导出结果这类）出现在屏幕的哪个角</div>
+            </div>
+            <div className="setting-row-actions">
+              <Select
+                aria-label="通知位置"
+                value={notifyPlacement}
+                options={NOTIFICATION_PLACEMENTS.map((placement) => ({
+                  value: placement,
+                  label: PLACEMENT_LABELS[placement],
+                }))}
+                onChange={(value) => void chooseNotifyPlacement(String(value))}
               />
             </div>
           </div>

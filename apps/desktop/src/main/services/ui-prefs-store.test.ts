@@ -313,6 +313,16 @@ describe('UiPrefsStore', () => {
     expect(new UiPrefsStore(path).get()).toEqual({ theme: 'dark' })
   })
 
+  it('round-trips the notification placement and drops bad values', () => {
+    const path = storePath()
+    const store = new UiPrefsStore(path)
+    expect(store.set({ notifyPlacement: 'bottom-left' })).toEqual({ theme: 'dark', notifyPlacement: 'bottom-left' })
+    expect(new UiPrefsStore(path).get()).toEqual({ theme: 'dark', notifyPlacement: 'bottom-left' })
+    expect(() => store.set({ notifyPlacement: 'center' as never })).toThrow('无效的通知位置')
+    writeFileSync(path, JSON.stringify({ theme: 'dark', notifyPlacement: 'middle' }))
+    expect(new UiPrefsStore(path).get()).toEqual({ theme: 'dark' })
+  })
+
   it('stores file preview tabs and rebuilds nothing it cannot trust', () => {
     const path = storePath()
     const store = new UiPrefsStore(path)

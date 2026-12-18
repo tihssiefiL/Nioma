@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { atom, getDefaultStore, useAtom } from 'jotai'
 import { CloseIcon, ErrorIcon, InfoIcon, SuccessIcon, WarnIcon } from './icons'
+import { notifyPlacementAtom } from '../atoms/ui-atoms'
 
 export type NotificationTone = 'info' | 'success' | 'warn' | 'error'
 export type NotificationPlacement = 'top-right' | 'bottom-right' | 'top-left' | 'bottom-left'
@@ -67,7 +68,7 @@ export function openNotification(input: NotificationInput): string {
     ...input,
     id,
     tone,
-    placement: input.placement ?? 'top-right',
+    placement: input.placement ?? store().get(notifyPlacementAtom),
     durationMs: input.durationMs ?? DEFAULT_DURATION[tone],
     createdAt: Date.now(),
   }

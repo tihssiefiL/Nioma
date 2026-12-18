@@ -187,7 +187,7 @@ describe('notify', () => {
     const items = getDefaultStore().get(notificationsAtom)
     expect(items).toHaveLength(1)
     expect(items[0]?.tone).toBe('success')
-    expect(items[0]?.placement).toBe('top-right')
+    expect(items[0]?.placement).toBe('bottom-right')
   })
 
   it('keeps errors persistent by default and caps the stack', () => {

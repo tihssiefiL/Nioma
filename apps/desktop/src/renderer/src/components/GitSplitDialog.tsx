@@ -27,12 +27,12 @@ export function GitSplitDialog({ initial, busy, close, submit }: Props) {
     <Modal open title="拆分暂存区" size="lg" onClose={() => { if (!busy) close() }}
       description={initial.model ? '分组建议来自 ' + initial.model : initial.note}
       showClose={!busy}
-      footer={<>
+      footer={<div className="ui-modal-actions">
         <Button variant="ghost" disabled={busy} onClick={close}>取消</Button>
         <Button variant="primary" disabled={!valid || busy} onClick={() => submit({ ...initial, groups })}>
           {busy ? '提交中…' : `按顺序提交 ${groups.length} 次`}
         </Button>
-      </>}>
+      </div>}>
       <p className="muted">仅使用已暂存内容。可调整顺序、标题和文件分组。中途失败会保留已完成的提交，剩余改动仍在暂存区。</p>
       {groups.map((group, index) => (
         <section className="git-split-group" key={index}>

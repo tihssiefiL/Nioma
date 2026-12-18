@@ -3,9 +3,10 @@ import { dropTurnQueueAtom } from './turn-queues'
 import { atom } from 'jotai'
 import { activeSessionIdAtom } from './session-atoms'
 import { atomWithStorage } from 'jotai/utils'
-import { DEFAULT_QUIT_HOLD_MS, DEFAULT_UI_SCALE, isGitChangeView, isSidePanelTab } from '@nioma/protocol'
+import { DEFAULT_QUIT_HOLD_MS, DEFAULT_UI_SCALE, isGitChangeView, isNotificationPlacement, isSidePanelTab } from '@nioma/protocol'
 import type {
   GitChangeView,
+  NotificationPlacement,
   PickedElement,
   PageViewState,
   QuitMode,
@@ -113,6 +114,25 @@ export function clampFilesSourceView(value: unknown): FilesSourceView {
 
 /** Git 改动列表的显示方式：平铺列表或按目录树。 */
 export const gitChangeViewAtom = atom<GitChangeView>(initialGitChangeView())
+
+/** 角落通知的展示位置：设置里可配，重启后保持；存储值被改坏时回落右下角。 */
+export const notifyPlacementAtom = atom<NotificationPlacement>(
+  clampNotifyPlacement(preloadedNotifyPlacement()),
+)
+
+function preloadedNotifyPlacement(): unknown {
+  const stored = preloadedPrefs()?.notifyPlacement
+  if (isNotificationPlacement(stored)) return stored
+  try {
+    const legacy = globalThis.localStorage?.getItem('nioma.notifyPlacement')
+    if (legacy) return JSON.parse(legacy)
+  } catch { /* 改坏的 localStorage 同样走默认值。 */ }
+  return undefined
+}
+
+function clampNotifyPlacement(value: unknown): NotificationPlacement {
+  return isNotificationPlacement(value) ? value : 'bottom-right'
+}
 
 /** Git 改动审阅的左右对比开关：切换文件、重启后保持。 */
 export const gitDiffSplitAtom = atomWithStorage<boolean>('nioma.gitDiffSplit', false)

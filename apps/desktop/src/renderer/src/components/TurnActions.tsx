@@ -86,7 +86,7 @@ export function TurnActions({ state, busy, canSend, onQueue, onSteer, project, c
     </>}
     {editing !== null && <Modal open onClose={() => setEditing(null)}
       title={configuring ? '自动验收 · ' + project : '编辑排队消息'}
-      footer={<>
+      footer={<div className="ui-modal-actions">
         <Button onClick={() => setEditing(null)}>取消</Button>
         <Button variant="primary" disabled={!valid} onClick={() => {
           if (configuring) {
@@ -96,7 +96,7 @@ export function TurnActions({ state, busy, canSend, onQueue, onSteer, project, c
           }
           setEditing(null)
         }}>保存</Button>
-      </>}>
+      </div>}>
       {configuring && <p>从下一轮起，Agent 通过文件工具修改文件并成功完成后，按顺序执行以下命令。沿用命令审批，失败即停。每行一条，最多 10 条，每条最多 1000 字。清空保存可关闭。</p>}
       <Textarea aria-label={configuring ? '验收命令' : '排队消息'} rows={5} value={value} onChange={setValue}
         placeholder={configuring ? 'bun run typecheck\nbun run test' : ''} />

@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import {
   isComposerDraftKey,
   isGitChangeView,
+  isNotificationPlacement,
   isLayoutWidth,
   isQuitHoldMs,
   isQuitMode,
@@ -116,6 +117,7 @@ export class UiPrefsStore {
         prefs.sidePanelCollapsed = stored.sidePanelCollapsed
       }
       if (isGitChangeView(stored.gitChangeView)) prefs.gitChangeView = stored.gitChangeView
+      if (isNotificationPlacement(stored.notifyPlacement)) prefs.notifyPlacement = stored.notifyPlacement
       const previewTabs = sanitizePreviewTabs(stored.previewTabs)
       if (previewTabs.length > 0) prefs.previewTabs = previewTabs
       const scrollPositions = sanitizeScrollPositions(stored.scrollPositions)
@@ -208,6 +210,10 @@ export class UiPrefsStore {
     if (patch.gitChangeView !== undefined) {
       if (!isGitChangeView(patch.gitChangeView)) throw new Error('无效的改动视图')
       next.gitChangeView = patch.gitChangeView
+    }
+    if (patch.notifyPlacement !== undefined) {
+      if (!isNotificationPlacement(patch.notifyPlacement)) throw new Error('无效的通知位置')
+      next.notifyPlacement = patch.notifyPlacement
     }
     if (patch.previewTabs !== undefined) {
       if (patch.previewTabs === null) delete next.previewTabs
