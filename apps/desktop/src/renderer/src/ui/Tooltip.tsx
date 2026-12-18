@@ -27,6 +27,8 @@ interface BubblePosition {
 
 const GAP = 6
 const EDGE = 4
+/** 明细卡片可交互（选文字、滚动），移开后留一点余量再收起，让指针能跨过间隙。 */
+const DETAIL_HIDE_DELAY = 160
 
 /**
  * Hover/focus tooltip for icon-only controls. The bubble lives in a portal and
@@ -45,6 +47,7 @@ export function Tooltip({
 }: TooltipProps): React.JSX.Element {
   const anchorRef = useRef<HTMLSpanElement>(null)
   const timerRef = useRef<number | null>(null)
+  const hideTimerRef = useRef<number | null>(null)
   // A mouse click focuses the button right after pointerdown dismissed the
   // bubble. Without this flag the focus handler would re-show it 120ms later,
   // on top of whatever popover the click just opened.
@@ -63,9 +66,17 @@ export function Tooltip({
     }
   }
 
+  function clearHideTimer(): void {
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current)
+      hideTimerRef.current = null
+    }
+  }
+
   function show(): void {
     if (disabled) return
     clearTimer()
+    clearHideTimer()
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null
       setOpen(true)
@@ -74,17 +85,34 @@ export function Tooltip({
 
   function hide(): void {
     clearTimer()
+    clearHideTimer()
     setOpen(false)
     setPosition(null)
   }
 
-  useEffect(() => clearTimer, [])
+  function scheduleHide(): void {
+    clearTimer()
+    clearHideTimer()
+    hideTimerRef.current = window.setTimeout(() => {
+      hideTimerRef.current = null
+      hide()
+    }, DETAIL_HIDE_DELAY)
+  }
+
+  useEffect(
+    () => () => {
+      clearTimer()
+      clearHideTimer()
+    },
+    [],
+  )
 
   // Turning disabled on (the trigger's popover opened) drops a pending or
   // already-visible bubble so it cannot cover the popover's own text.
   useEffect(() => {
     if (!disabled) return
     clearTimer()
+    clearHideTimer()
     setOpen(false)
     setPosition(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -102,10 +130,16 @@ export function Tooltip({
     const roomBelow = target.bottom + box.height + GAP <= window.innerHeight - EDGE
     const side: 'top' | 'bottom' =
       placement === 'top' ? (roomAbove || !roomBelow ? 'top' : 'bottom') : roomBelow || !roomAbove ? 'bottom' : 'top'
-    const top = side === 'top' ? target.top - box.height - GAP : target.bottom + GAP
+    // 首选方向也放不下时（例如底部的胶囊 + 130% 界面缩放 + 高明细卡）
+    // 继续往那个方向画就会顶出窗口，所以两端都夹在视口内。
+    const preferredTop = side === 'top' ? target.top - box.height - GAP : target.bottom + GAP
+    const top = Math.min(
+      Math.max(EDGE, preferredTop),
+      Math.max(EDGE, window.innerHeight - box.height - EDGE),
+    )
     const left = Math.min(
       Math.max(EDGE, target.left + target.width / 2 - box.width / 2),
-      window.innerWidth - box.width - EDGE,
+      Math.max(EDGE, window.innerWidth - box.width - EDGE),
     )
     setPosition({ top, left, side })
   }, [open, bubble, label, placement])
@@ -126,10 +160,14 @@ export function Tooltip({
       <span
         ref={anchorRef}
         className="ui-tooltip-anchor"
-        onMouseEnter={show}
+        onMouseEnter={() => {
+          clearHideTimer()
+          show()
+        }}
         onMouseLeave={() => {
           pointerFocusRef.current = false
-          hide()
+          if (variant === 'detail') scheduleHide()
+          else hide()
         }}
         onFocusCapture={() => {
           // Pointer-driven focus stays quiet; keyboard focus still shows.
@@ -155,6 +193,8 @@ export function Tooltip({
             aria-hidden="true"
             className={`ui-tooltip${variant === 'detail' ? ' is-detail' : ''}${position ? ` is-${position.side}` : ' is-measuring'}`}
             style={position ? { top: position.top, left: position.left } : undefined}
+            onMouseEnter={variant === 'detail' ? clearHideTimer : undefined}
+            onMouseLeave={variant === 'detail' ? scheduleHide : undefined}
           >
             {label}
           </div>

@@ -17,8 +17,9 @@ import { Tooltip } from '../ui'
  * 放在入口文件里只会让 2000 行的组件继续膨胀。状态与事件仍留在 ChatView。
  */
 
-/** 明细卡片最多列多少行：再多就变成一堵墙，剩下的用一句话交代。 */
-const DETAIL_ROWS = 8
+/** 明细卡片最多列多少行：再多就变成一堵墙，剩下的用一句话交代。
+ *  高缩放下视口更矮，卡片还得留在窗口内，所以上限保持紧凑。 */
+const DETAIL_ROWS = 6
 
 export function statusLabel(status: ChatStatus): string {
   switch (status) {

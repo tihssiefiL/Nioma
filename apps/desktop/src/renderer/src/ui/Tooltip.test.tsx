@@ -116,3 +116,89 @@ describe('Tooltip 交互', () => {
     expect(bubble()).toBeNull()
   })
 })
+
+const ZERO_RECT: DOMRect = {
+  x: 0,
+  y: 0,
+  top: 0,
+  left: 0,
+  right: 0,
+  bottom: 0,
+  width: 0,
+  height: 0,
+  toJSON: () => ({}),
+}
+
+function stubRects(anchor: Partial<DOMRect>, bubbleBox: Partial<DOMRect>): void {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    const patch = this.classList.contains('ui-tooltip') ? bubbleBox : anchor
+    return { ...ZERO_RECT, ...patch } as DOMRect
+  })
+}
+
+describe('Tooltip 定位与明细卡片', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    cleanup()
+    vi.useRealTimers()
+  })
+
+  it('首选方向放不下时不顶出窗口，而是夹在视口内', () => {
+    vi.useFakeTimers()
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1000 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 700 })
+    stubRects(
+      { top: 460, bottom: 484, left: 900, width: 100, height: 24, right: 1000 },
+      { width: 460, height: 500 },
+    )
+    const { anchor } = setup()
+    fireEvent.mouseEnter(anchor)
+    advance(120)
+    const node = bubble()
+    expect(node).not.toBeNull()
+    // 上方空间 460−500−6 为负、下方也放不下：贴视口顶部，横向也不越过右缘。
+    expect(node?.style.top).toBe('4px')
+    expect(node?.style.left).toBe('536px')
+  })
+
+  it('空间充足时贴在上方', () => {
+    vi.useFakeTimers()
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1000 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 700 })
+    stubRects({ top: 500, bottom: 524, left: 100, width: 80, height: 24, right: 180 }, { width: 200, height: 100 })
+    const { anchor } = setup()
+    fireEvent.mouseEnter(anchor)
+    advance(120)
+    expect(bubble()?.style.top).toBe('394px')
+    expect(bubble()?.style.left).toBe('40px')
+  })
+
+  it('明细卡片可移入其中阅读，离开后才延迟收起', () => {
+    vi.useFakeTimers()
+    render(
+      <Tooltip variant="detail" label={<div>交付明细</div>}>
+        <button type="button">交付 8</button>
+      </Tooltip>,
+    )
+    const chip = screen.getByRole('button', { name: '交付 8' })
+    const anchor = chip.parentElement as HTMLElement
+    fireEvent.mouseEnter(anchor)
+    advance(120)
+    const node = bubble()
+    expect(node).not.toBeNull()
+
+    fireEvent.mouseLeave(anchor)
+    advance(100)
+    expect(bubble()).not.toBeNull()
+
+    fireEvent.mouseEnter(node as HTMLElement)
+    advance(500)
+    expect(bubble()).not.toBeNull()
+
+    fireEvent.mouseLeave(node as HTMLElement)
+    advance(159)
+    expect(bubble()).not.toBeNull()
+    advance(1)
+    expect(bubble()).toBeNull()
+  })
+})

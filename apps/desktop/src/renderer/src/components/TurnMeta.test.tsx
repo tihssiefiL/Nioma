@@ -92,8 +92,8 @@ describe('TurnDeliverables', () => {
     render(<TurnDeliverables deliverables={deliverables} changes={[]} />)
 
     const detail = hoverChip()
-    expect(detail.querySelectorAll('.tooltip-detail-row').length).toBe(8)
-    expect(detail.textContent).toContain('另有 2 项未列出')
+    expect(detail.querySelectorAll('.tooltip-detail-row').length).toBe(6)
+    expect(detail.textContent).toContain('另有 4 项未列出')
   })
 
   it('没有声明时不渲染 chip', () => {

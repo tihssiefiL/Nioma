@@ -1775,11 +1775,16 @@
 }
 
 /* 明细变体：多行列表（交付对账、交互回放）。窄气泡会把长路径拦腰拆成碎片，
-   所以这里放宽上限、左对齐，行内用列排。 */
+   所以这里放宽上限、左对齐，行内用列排。窗口太矮或缩放较大时封顶高度并允许
+   在卡片内滚动；卡片可交互，指针移入后不立即收起（见 Tooltip 的 DETAIL_HIDE_DELAY）。 */
 .ui-tooltip.is-detail {
   max-width: min(460px, calc(100vw - 24px));
+  max-height: calc(100vh - 8px);
   padding: 8px 10px 9px;
   border-radius: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  pointer-events: auto;
   font-size: 11.5px;
   line-height: 1.45;
   text-align: left;
