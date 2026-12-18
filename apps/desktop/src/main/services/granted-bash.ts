@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { powerShellOperations, type WindowsShell } from './windows-agent-shell'
 import { failureCode, terminalIssue } from './terminal-log'
 import { execFileSync } from 'node:child_process'
@@ -379,10 +380,12 @@ export function createGrantedBashTool(
           // so an inner prelude could never resolve its pgid. The outer shell is
           // the detached group leader; sandbox-exec and every descendant share
           // its process group, so the ledger entry covers the whole tree.
+          const invocationId = randomUUID()
           const registered = powershell ? command : governance
             ? `${processRegistrationPrelude(
                 governance.registry.path,
                 redactSecrets(assessment.normalized),
+                invocationId,
               )}\n${inner}`
             : inner
           // 展示用旁挂：命令开始 + 输出 + 结束都从这一条真实执行链路旁挂出去，
@@ -407,8 +410,10 @@ export function createGrantedBashTool(
             },
           }).then(
             (result) => {
-              if (result.exitCode !== 0) terminalIssue({ ...context, exitCode: result.exitCode,
-                code: result.exitCode === null ? 'SHELL_EXITED' : failureCode(tail) })
+              if (result.exitCode !== 0 && !governance?.registry.isServiceStopExit(invocationId, result.exitCode)) {
+                terminalIssue({ ...context, exitCode: result.exitCode,
+                  code: result.exitCode === null ? 'SHELL_EXITED' : failureCode(tail) })
+              }
               governance?.onCommandEnd?.({
                 exitCode: result.exitCode,
                 ...(result.exitCode === null ? { cancelled: true } : {}),

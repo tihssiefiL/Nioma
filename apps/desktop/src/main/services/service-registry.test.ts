@@ -448,6 +448,7 @@ describe('ServiceScanner', () => {
   })
 
   it('stops an Agent session service by signalling its process group', async () => {
+    let marked = false
     const plans: Array<{ plan: StopPlan; signal: NodeJS.Signals }> = []
     const alive = new Set([200, 201])
     const { scanner } = makeScanner({
@@ -455,7 +456,7 @@ describe('ServiceScanner', () => {
       sessions: [
         {
           sessionId: 's1',
-          entries: [{ pid: 200, pgid: 200, label: 'npm run dev', startedAt: START / 1000 }],
+          entries: [{ markStop: active => { marked = active }, pid: 200, pgid: 200, label: 'npm run dev', startedAt: START / 1000 }],
         },
       ],
       titles: { s1: '调试' },
@@ -464,6 +465,7 @@ describe('ServiceScanner', () => {
         proc(201, 200, 200, START + 1000, 'node server.js'),
       ],
       signal: (plan, signal) => {
+        expect(marked).toBe(true)
         plans.push({ plan, signal })
         alive.clear()
       },

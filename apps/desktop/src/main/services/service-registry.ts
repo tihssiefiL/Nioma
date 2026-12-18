@@ -425,6 +425,7 @@ export interface ResolvedTarget {
   pgid: number
   /** 会话归属：已校验的登记进程组。 */
   sessionPgid?: number
+  markStop?: (active: boolean) => void
   /** 终端归属：终端 Shell 根进程号。 */
   terminalRootPid?: number
 }
@@ -523,6 +524,7 @@ function defaultAlivePids(pids: readonly number[]): number[] {
 }
 
 export interface SessionRegistryEntry {
+  markStop?: (active: boolean) => void
   pid: number
   pgid: number
   label: string
@@ -622,6 +624,7 @@ export class ServiceScanner {
     const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
     const graceMs = this.deps.stopGraceMs ?? 900
 
+    target.markStop?.(true)
     try {
       signal(plan, 'SIGTERM')
     } catch {
@@ -638,6 +641,7 @@ export class ServiceScanner {
     }
     const stopped = await this.waitStopped(plan.pids, alivePids, sleep, Math.min(graceMs, 500))
     this.resolved = null
+    if (!stopped) target.markStop?.(false)
     return { pid, stopped }
   }
 
@@ -695,12 +699,14 @@ export class ServiceScanner {
     for (const proc of processes) byPid.set(proc.pid, proc)
 
     // 会话归属：登记的进程组 + 启动时间校验（防 pid/pgid 复用冒名顶替）。
+    const stopMarkers = new Map<number, SessionRegistryEntry['markStop']>()
     const sessionByPgid = new Map<number, ListeningService['owner']>()
     for (const session of this.deps.sessionOwners()) {
       const title = this.deps.sessionTitle(session.sessionId) ?? '会话'
       for (const entry of session.entries) {
         if (entry.pgid <= 1) continue
         if (!sessionEntryMatches(entry, processes)) continue
+        stopMarkers.set(entry.pgid, entry.markStop)
         sessionByPgid.set(entry.pgid, {
           kind: 'session',
           sessionId: session.sessionId,
@@ -741,7 +747,7 @@ export class ServiceScanner {
       }
       // 2. Agent 会话登记的进程组。
       const session = sessionByPgid.get(proc.pgid)
-      if (session) return { owner: session, target: { sessionPgid: proc.pgid } }
+      if (session) return { owner: session, target: { sessionPgid: proc.pgid, markStop: stopMarkers.get(proc.pgid) } }
       // 3. 外部程序：仅展示，不产生停止目标。
       return {
         owner: { kind: 'external', app: externalAppName(proc.pid, processes) },
@@ -845,6 +851,9 @@ export function readSessionRegistries(directory: string): SessionRegistrySource[
       pgid: entry.pgid,
       label: entry.label,
       startedAt: entry.startedAt,
+      markStop: (active: boolean) => {
+        if (entry.invocationId) registry.markServiceStop(entry.invocationId, active)
+      },
     }))
     if (entries.length > 0) sessions.push({ sessionId, entries })
   }

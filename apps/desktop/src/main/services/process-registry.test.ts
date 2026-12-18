@@ -104,11 +104,24 @@ describe('process registry housekeeping', () => {
   })
 })
 
+it('only suppresses signal exits for the invocation stopped from the toolbar', () => {
+  const registry = makeRegistry()
+  const reader = new ProcessRegistry(registry.path)
+  registry.markServiceStop('a', true)
+  expect(reader.isServiceStopExit('a', 143)).toBe(true)
+  expect(reader.isServiceStopExit('a', 137)).toBe(true)
+  expect(reader.isServiceStopExit('a', null)).toBe(true)
+  expect(reader.isServiceStopExit('a', 1)).toBe(false)
+  expect(reader.isServiceStopExit('b', 143)).toBe(false)
+  registry.markServiceStop('a', false)
+  expect(reader.isServiceStopExit('a', 143)).toBe(false)
+})
+
 describe('processRegistrationPrelude', () => {
   it.skipIf(process.platform === 'win32')('records the shell pid and process group', async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-procreg-prelude-'))
     const registryPath = join(tempDir, 'pid.tsv')
-    const script = `${processRegistrationPrelude(registryPath, 'echo hi')}\necho ok`
+    const script = `${processRegistrationPrelude(registryPath, 'echo hi', 'invocation')}\necho ok`
     const child = spawn('bash', ['-c', script], { detached: true, stdio: 'ignore' })
     await new Promise<void>((resolve) => child.once('exit', () => resolve()))
 
@@ -116,6 +129,7 @@ describe('processRegistrationPrelude', () => {
     // The shell exits immediately, so its group is gone; the file must still
     // contain a well-formed registration line written before the command ran.
     const text = readFileSync(registryPath, 'utf8')
+    expect(text.endsWith('\tinvocation\n')).toBe(true)
     expect(text).toMatch(/^start\t\d+\t\d+\t\d+\t/)
     expect(registry.list()).toEqual([])
   })

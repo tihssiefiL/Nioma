@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process'
  */
 
 export interface ProcessEntry {
+  invocationId?: string
   pid: number
   pgid: number
   startedAt: number
@@ -126,11 +127,30 @@ export class ProcessRegistry {
       }
       const existing = byPgid.get(pgid)
       if (!existing || existing.startedAt <= startedAt) {
-        byPgid.set(pgid, { pid, pgid, startedAt, label })
+        byPgid.set(pgid, { pid, pgid, startedAt, label, invocationId: fields[5] })
       }
     }
 
     return [...byPgid.values()].sort((a, b) => b.startedAt - a.startedAt)
+  }
+
+  // 主进程与 Agent 分属不同进程，沿用登记表传递本次执行的停止意图。
+  markServiceStop(id: string, active: boolean): void {
+    try {
+      appendFileSync(this.path, `stop\t${id}\t${Number(active)}\n`)
+    } catch {
+      // 日志分类失败不能阻止服务停止。
+    }
+  }
+
+  isServiceStopExit(id: string, code: number | null): boolean {
+    if (code !== null && code !== 143 && code !== 137) return false
+    try {
+      const prefix = `stop\t${id}\t`
+      return readFileSync(this.path, 'utf8').split('\n').reverse().find((line) => line.startsWith(prefix)) === prefix + '1'
+    } catch {
+      return false
+    }
   }
 
   ownedPgids(): number[] {
@@ -200,12 +220,13 @@ export class ProcessRegistry {
 export function processRegistrationPrelude(
   registryPath: string,
   label: string,
+  invocationId = '',
 ): string {
   const encoded = Buffer.from(label.slice(0, MAX_LABEL), 'utf8').toString('base64')
   return [
     `__nioma_registry=${shellQuote(registryPath)}`,
     '__nioma_pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d " ")',
-    `if [ -n "$__nioma_pgid" ]; then printf 'start\\t%s\\t%s\\t%s\\t%s\\n' "$$" "$__nioma_pgid" "$(date +%s)" '${encoded}' >> "$__nioma_registry"; fi`,
+    `if [ -n "$__nioma_pgid" ]; then printf 'start\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$$" "$__nioma_pgid" "$(date +%s)" '${encoded}' ${shellQuote(invocationId)} >> "$__nioma_registry"; fi`,
   ].join('\n')
 }
 
