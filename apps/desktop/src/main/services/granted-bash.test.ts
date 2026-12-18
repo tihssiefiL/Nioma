@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import * as pi from '@earendil-works/pi-coding-agent'
 import {
   assertSafeCommand,
-  buildSandboxProfile,
   commandWritesTo,
   createGrantedBashTool,
   extractAbsoluteCandidates,
@@ -15,13 +14,11 @@ import {
   isProtectedWriteRoot,
   primaryCommandWord,
   probeWritableInSandbox,
-  shellQuote,
-  toShellPaths,
   wrapWithCwdGuard,
-  wrapWithSandbox,
   writeProbeCandidates,
   writeProbeTarget,
 } from './granted-bash'
+import { buildSandboxProfile, shellQuote, toShellPaths, wrapWithSandbox } from './shell-sandbox'
 import { ProcessRegistry } from './process-registry'
 import type { WorkspaceGrant } from './workspace'
 

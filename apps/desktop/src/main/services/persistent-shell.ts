@@ -3,7 +3,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { posix } from 'node:path'
 import { describeError } from '@nioma/protocol'
 import { isInsideBase, toReal } from './workspace'
-import { fromShellPath, isSandboxAvailable, shellQuote, toShellPaths, wrapWithSandbox } from './granted-bash'
+import { fromShellPath, isSandboxAvailable, shellQuote, toShellPaths, wrapWithSandbox } from './shell-sandbox'
 
 /**
  * 持久 shell：一个会话一条长寿命 shell，`cd`、环境变量与输出续读都能保留。
