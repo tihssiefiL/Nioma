@@ -4851,7 +4851,9 @@ body.is-resizing .workspace {
   --ref-color: var(--text-secondary);
   /* 底色改由 ::before 绝对定位绘制：它不参与行内布局，可以自由向两侧伸出、
      并在端点少伸一点，底色与文字/相邻标签的间隙就不再受字体宽度的限制。
-     盒子自身保持透明，不改任何 margin/padding，镜像层与 textarea 的逐字对齐不受影响。 */
+     盒子自身保持透明，不改任何 margin/padding，镜像层与 textarea 的逐字对齐
+     不受影响。首行标签的 ::before 左外伸 5px 会伸进镜像层 padding 区域，
+     那里不会被 overflow:hidden 裁切，左缘完整。 */
   position: relative;
   z-index: 0;
 }
@@ -4860,7 +4862,8 @@ body.is-resizing .workspace {
   content: '';
   position: absolute;
   z-index: -1;
-  /* 上/下 1px、左侧伸 5px 包住图标，右侧伸 3px；再各收 3px 当作与
+  /* 上/下 1px；左伸 5px 包住图标（镜像层自身有 2px 横向 padding，
+     首行标签的外伸不会超出裁剪区），右伸 3px；左右各收 3px 当作与
      后面文字 / 相邻标签的间隙。 */
   inset: 1px -3px 1px -5px;
   /* 圆角 6px：小胶囊的圆角，不做成两端全圆（那样太圆）。 */
