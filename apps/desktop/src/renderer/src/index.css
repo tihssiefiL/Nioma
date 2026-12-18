@@ -4850,7 +4850,10 @@ body.is-resizing .workspace {
   --ref-color: var(--text-secondary);
   background: color-mix(in srgb, var(--ref-color) var(--mention-fill), var(--bg-input));
   border-radius: 5px;
-  padding-block: 1px;
+  padding: 1px 4px;
+  /* 左右内边距必须用等量负外边距抵消：镜像层要和 textarea 逐字对齐，
+     字符位置不能动，只把药丸底色向两侧各撑出 4px，别让图标贴着圆角。 */
+  margin-inline: -4px;
   box-decoration-break: clone;
 }
 
