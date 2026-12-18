@@ -13823,3 +13823,9 @@ body.is-resizing .workspace {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+
+.usage-performance { overflow-x: auto; }
+.usage-performance table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.usage-performance :is(th, td) { text-align: right; white-space: nowrap; padding: 8px; border-bottom: 1px solid var(--border-soft); }
+.usage-performance th { color: var(--text-muted); font-weight: 500; }
+.usage-performance :is(th, td):nth-child(-n+2) { text-align: left; white-space: normal; overflow-wrap: anywhere; min-width: 90px; }

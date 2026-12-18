@@ -1092,6 +1092,7 @@ app.whenReady().then(() => {
             ...(usageMeta?.channelId ? { channelId: usageMeta.channelId } : {}),
             ...(usageMeta?.provider ? { provider: usageMeta.provider } : {}),
             ...(usageMeta?.modelId ? { modelId: usageMeta.modelId } : {}),
+            timings: event.timings,
             status: turnStatus,
             at: event.startedAt ?? Date.now(),
             ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),

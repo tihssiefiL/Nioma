@@ -383,6 +383,7 @@ export type RuntimeEvent =
       steps?: ToolStep[]
       /** 本轮模型声明的交付物；对账由宿主/界面完成。 */
       deliverables?: TurnDeliverable[]
+      timings?: import("./usage").ModelTiming[]
       usage?: Usage
       /**
        * Turn timing, measured by the runtime. Optional so events persisted or

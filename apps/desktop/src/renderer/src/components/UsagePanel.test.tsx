@@ -96,3 +96,14 @@ describe('usage formatters', () => {
     expect(formatDuration(0)).toBe('0 秒')
   })
 })
+
+it('shows latency and generation rate in the performance table', async () => {
+  installBridge({ ...summary, performance: [{
+    key: 'a', channel: 'A', provider: 'P', model: 'M', samples: 2,
+    medianMs: 230, p95Ms: 410, meanDurationMs: 1500, tokensPerSecond: 20,
+  }] })
+  render(<UsagePanel />)
+  const table = await screen.findByRole('table', { name: '模型性能' })
+  expect(table.textContent).toContain('0.23 s')
+  expect(table.textContent).toContain('20.0 tok/s')
+})

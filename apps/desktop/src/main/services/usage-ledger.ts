@@ -27,6 +27,7 @@ export interface UsageLedgerEntry {
   status: 'done' | 'stopped' | 'failed' | 'interrupted'
   /** 本轮开始时间（turn/start.at）。 */
   at: number
+  timings?: import('@nioma/protocol').ModelTiming[]
   durationMs?: number
   input: number
   output: number
@@ -128,6 +129,11 @@ export function parseUsageLedgerLine(line: string): UsageLedgerEntry | null {
     ...(typeof value.provider === 'string' && value.provider ? { provider: value.provider } : {}),
     ...(typeof value.modelId === 'string' && value.modelId ? { modelId: value.modelId } : {}),
     status: value.status,
+    ...(Array.isArray(value.timings) ? {
+      timings: value.timings.filter(t => t && Number.isFinite(t.firstTokenMs) &&
+        t.firstTokenMs >= 0 && Number.isFinite(t.durationMs) && t.durationMs >= t.firstTokenMs &&
+        Number.isSafeInteger(t.output) && t.output >= 0),
+    } : {}),
     at: value.at,
     ...(typeof value.durationMs === 'number' && Number.isFinite(value.durationMs)
       ? { durationMs: Math.max(0, value.durationMs) }

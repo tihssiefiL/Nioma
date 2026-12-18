@@ -268,6 +268,7 @@ export function aggregateUsage(
     ((USAGE_SOURCES as readonly string[]).includes(key) ? key : key)
 
   return {
+    performance: modelPerformance(filtered, labelFor),
     generatedAt: now,
     range: query.range,
     totals,
@@ -292,4 +293,51 @@ export function aggregateUsage(
 
 export function isUsageSourceKey(value: string): value is UsageSource {
   return (USAGE_SOURCES as readonly string[]).includes(value)
+}
+
+function modelPerformance(entries: UsageLedgerEntry[], labelFor: NonNullable<AggregateOptions['labelFor']>) {
+  const groups = new Map<string, {
+    channel: string
+    provider: string
+    model: string
+    delays: number[]
+    duration: number
+    generation: number
+    tokens: number
+  }>()
+  for (const entry of entries) {
+    if (!entry.timings?.length || entry.estimated) continue
+    const { channelId, provider, modelId } = entry
+    const key = JSON.stringify([channelId, provider, modelId])
+    let group = groups.get(key)
+    if (!group) {
+      group = {
+        channel: channelId ? labelFor('channel', channelId) ?? channelId : UNKNOWN_LABEL,
+        provider: provider ?? '',
+        model: modelId ?? UNKNOWN_LABEL,
+        delays: [], duration: 0, generation: 0, tokens: 0,
+      }
+      groups.set(key, group)
+    }
+    for (const t of entry.timings) {
+      group.delays.push(t.firstTokenMs)
+      group.duration += t.durationMs
+      if (t.output > 1 && t.durationMs > t.firstTokenMs) {
+        group.tokens += t.output - 1
+        group.generation += t.durationMs - t.firstTokenMs
+      }
+    }
+  }
+  return [...groups].map(([key, group]) => {
+    const { channel, provider, model, delays, duration, tokens, generation } = group
+    delays.sort((a, b) => a - b)
+    const samples = delays.length
+    return {
+      key, channel, provider, model, samples,
+      medianMs: (delays[Math.floor((samples - 1) / 2)]! + delays[Math.floor(samples / 2)]!) / 2,
+      p95Ms: delays[Math.ceil(samples * 0.95) - 1]!,
+      meanDurationMs: duration / samples,
+      tokensPerSecond: generation ? tokens * 1000 / generation : null,
+    }
+  }).sort((a, b) => b.samples - a.samples)
 }

@@ -248,6 +248,43 @@ function SummaryBody({ summary }: { summary: UsageSummary }): React.JSX.Element 
         </p>
       </section>
 
+      <section className="usage-section">
+        <h3>模型性能</h3>
+        {summary.performance?.length ? (
+          <>
+            {/* 只读数据表，使用语义表头关联指标和数值。 */}
+            <div className="usage-performance">
+              <table aria-label="模型性能">
+                <thead>
+                  <tr>
+                    <th>渠道 / 供应商</th><th>模型</th><th>请求数</th>
+                    <th>首 Token 中位数</th><th>首 Token P95</th>
+                    <th>生成速度</th><th>平均耗时</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {summary.performance.map(row => (
+                    <tr key={row.key}>
+                      <td>{row.channel}{row.provider && row.provider !== row.channel && <div className="muted">{row.provider}</div>}</td>
+                      <td>{row.model}</td>
+                      <td>{row.samples}</td>
+                      <td>{(row.medianMs / 1000).toFixed(2)} s</td>
+                      <td>{(row.p95Ms / 1000).toFixed(2)} s</td>
+                      <td>{row.tokensPerSecond === null ? '—' : row.tokensPerSecond.toFixed(1) + ' tok/s'}</td>
+                      <td>{(row.meanDurationMs / 1000).toFixed(2)} s</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="muted usage-range-note">
+              每次成功返回流式内容的模型调用计一次。首 Token 包括思考、正文或工具参数，P95 表示 95% 的请求在该时间内开始输出。
+              生成速度按首 Token 后的输出量与耗时合计估算。平均耗时包含首 Token 等待，不含工具执行。
+            </p>
+          </>
+        ) : <p className="muted usage-range-note">当前范围暂无性能数据。新对话产生流式响应后将自动记录。</p>}
+      </section>
+
       <div className="usage-two-col">
         <section className="usage-section">
           <h3>模型使用</h3>

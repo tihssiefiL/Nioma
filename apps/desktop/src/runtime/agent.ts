@@ -538,6 +538,7 @@ async function runAgent(
   // 本轮开跑前的会话累计用量快照。Pi 的 stats 是会话累计值，不是单轮值；
   // 收尾时与结束快照相减，turn/end.usage 才是本轮真实消耗。
   let usageBefore: Usage | undefined
+  const timings: import('@nioma/protocol').ModelTiming[] = []
 
   // One measurement point for both the success and failure paths, so a failed
   // turn still reports how long it ran instead of showing an empty footer.
@@ -1090,7 +1091,29 @@ async function runAgent(
     // Prompt copy manages the tendency; this filter is the hard boundary.
     const dsmlFilter = options.mode === 'chat' ? new DsmlStreamFilter() : null
 
+    // Pi 每次模型调用前都会发 turn_start，包括工具返回后的下一次调用。
+    let started: number | undefined
+    let first: number | undefined
     unsubscribe = session.subscribe((event) => {
+      if (event.type === 'turn_start') {
+        started = performance.now()
+        first = undefined
+      } else if (event.type === 'message_update' && first === undefined) {
+        const part = event.assistantMessageEvent
+        if ((part.type === 'text_delta' || part.type === 'thinking_delta' ||
+          part.type === 'toolcall_delta') && part.delta) first = performance.now()
+      } else if (event.type === 'message_end' && event.message.role === 'assistant') {
+        const { stopReason, usage } = event.message
+        if (started !== undefined && first !== undefined &&
+          stopReason !== 'error' && stopReason !== 'aborted') {
+          timings.push({
+            firstTokenMs: first - started,
+            durationMs: performance.now() - started,
+            output: usage.output,
+          })
+        }
+        started = undefined
+      }
       // Automatic compaction only: the manual button runs through
       // compactSession(), which has its own session and reports its own
       // `context.compacted`. Pi pauses the run here to summarize, so the
@@ -1296,6 +1319,7 @@ async function runAgent(
       changes,
       steps: [...steps.values()],
       ...(deliverables.length > 0 ? { deliverables: deliverables.map((item) => ({ ...item })) } : {}),
+      timings,
       usage: collectTurnUsage(session, usageBefore),
       ...(reasoning.thinking ? { thinking: reasoning.thinking } : {}),
       ...(reasoning.redacted ? { thinkingRedacted: true } : {}),
@@ -1326,6 +1350,7 @@ async function runAgent(
       status: cancelled ? 'stopped' : 'failed',
       ...(failureText ? { text: failureText } : {}),
       ...(thinkingBuffer.trim() ? { thinking: thinkingBuffer.trim() } : {}),
+      timings,
       usage: session ? collectTurnUsage(session, usageBefore) : undefined,
       ...(session ? { piLeafId: session.sessionManager.getLeafId() ?? undefined } : {}),
       ...(piLeafIdBefore ? { piLeafIdBefore } : {}),

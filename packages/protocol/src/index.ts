@@ -617,6 +617,7 @@ export type {
 export type { ProjectJob } from './agent'
 export { isUsageRange, isUsageSource, USAGE_IPC, USAGE_RANGES, USAGE_SOURCE_LABELS, USAGE_SOURCES } from './usage'
 export type {
+  ModelTiming,
   UsageBreakdownRow,
   UsageDayBucket,
   UsageHourBucket,

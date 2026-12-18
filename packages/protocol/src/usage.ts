@@ -99,7 +99,24 @@ export interface UsageWeekdayHourBucket {
   total: number
 }
 
+export interface ModelTiming {
+  firstTokenMs: number
+  durationMs: number
+  output: number
+}
+
 export interface UsageSummary {
+  performance?: Array<{
+    key: string
+    channel: string
+    provider: string
+    model: string
+    samples: number
+    medianMs: number
+    p95Ms: number
+    meanDurationMs: number
+    tokensPerSecond: number | null
+  }>
   generatedAt: number
   range: UsageRange
   totals: UsageTotals

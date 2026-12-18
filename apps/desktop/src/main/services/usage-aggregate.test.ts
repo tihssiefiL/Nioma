@@ -112,3 +112,20 @@ describe('aggregateUsage', () => {
     expect(summary.estimatedEntries).toBe(1)
   })
 })
+
+it('separates channels and weights speed by generation time across calls', () => {
+  const a = entry({ channelId: 'a', modelId: 'm', timings: [
+    { firstTokenMs: 100, durationMs: 1100, output: 11 },
+    { firstTokenMs: 300, durationMs: 3300, output: 61 },
+  ] })
+  const b = entry({ channelId: 'b', modelId: 'm', timings: [
+    { firstTokenMs: 80, durationMs: 90, output: 1 },
+  ] })
+  const query = { range: '7d' as const, now: a.at }
+  const rows = aggregateUsage([entry({}), a, b], query).performance
+  expect(rows).toMatchObject([
+    { channel: 'a', samples: 2, medianMs: 200, p95Ms: 300, meanDurationMs: 2200, tokensPerSecond: 17.5 },
+    { channel: 'b', samples: 1, tokensPerSecond: null },
+  ])
+  expect(aggregateUsage([a, b], { ...query, channelId: 'b' }).performance).toHaveLength(1)
+})

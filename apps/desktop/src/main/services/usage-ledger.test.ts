@@ -144,3 +144,12 @@ describe('backfillEntries', () => {
     expect(backfillEntries([session], new Set(['t2']))).toEqual([])
   })
 })
+
+it('drops malformed timings without losing valid usage', () => {
+  const valid = { firstTokenMs: 50, durationMs: 150, output: 3 }
+  const line = JSON.stringify({
+    turnId: 't', sessionId: 's', source: 'user', status: 'done', at: 1, output: 3,
+    timings: [null, {}, { ...valid, durationMs: 40 }, valid],
+  })
+  expect(parseUsageLedgerLine(line)?.timings).toEqual([valid])
+})
