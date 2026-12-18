@@ -112,6 +112,12 @@ export type {
   ShellHistory,
   ShellIpcChannel,
 } from './shell'
+export { emptyServicesSnapshot, SERVICES_IPC } from './services'
+export type {
+  ListeningService,
+  ServicesIpcChannel,
+  ServicesSnapshot,
+} from './services'
 export { AGENT_IPC } from './agent'
 export {
   DELEGATION_DEFAULT_TIMEOUT_MS,

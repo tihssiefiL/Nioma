@@ -88,6 +88,8 @@ export interface TerminalInfo {
   cwdRel: string
   state: TerminalState
   createdAt: number
+  /** PTY 进程号（宿主 spawn 后回填）；用于把监听端口归属到这个终端。 */
+  pid?: number
   /** 关闭/失败的可选原因码（只含稳定错误码，不含命令、路径与输出）。 */
   reason?: string
 }

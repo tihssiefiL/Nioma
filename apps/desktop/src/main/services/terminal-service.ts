@@ -194,6 +194,13 @@ export class TerminalService {
       .map((record) => ({ ...record.info }))
   }
 
+  /** 所有仍在运行的终端（不按页面/项目过滤），供「服务」面板做端口归属。 */
+  listAll(): TerminalInfo[] {
+    return [...this.records.values()]
+      .filter((record) => record.info.state === 'running')
+      .map((record) => ({ ...record.info }))
+  }
+
   /* ───────────────────────── 协调冻结 ───────────────────────── */
 
   /** 冻结范围内的新建与启动；键为 'all' 或 `project:<id>`。 */
@@ -477,7 +484,7 @@ export class TerminalService {
     }
 
     // 检查与发送 spawn 之间不再插入异步等待。
-    let spawnPromise: Promise<{ accepted?: boolean } | undefined>
+    let spawnPromise: Promise<{ accepted?: boolean; pid?: number } | undefined>
     try {
       spawnPromise = this.runtime.request('spawn', {
         id,
@@ -487,7 +494,7 @@ export class TerminalService {
         env: this.snapshotEnv(),
         cols: validated.cols,
         rows: validated.rows,
-      }) as Promise<{ accepted?: boolean } | undefined>
+      }) as Promise<{ accepted?: boolean; pid?: number } | undefined>
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       this.failRecord(record, 'TERMINAL_START_FAILED')
@@ -499,7 +506,7 @@ export class TerminalService {
     record.mayHaveSpawned = true
 
     try {
-      let result: { accepted?: boolean } | undefined
+      let result: { accepted?: boolean; pid?: number } | undefined
       try {
         result = await spawnPromise
       } catch (error) {
@@ -529,6 +536,10 @@ export class TerminalService {
         }
         return { accepted: false }
       }
+
+      // 宿主回传了 PTY pid：留给「服务」面板把监听端口归属到这个终端。
+      // 写入时机必须先于状态判断：`started` 事件可能已先把状态推进到 running。
+      if (typeof result.pid === 'number' && result.pid > 0) record.info.pid = result.pid
 
       if (this.records.get(id) !== record || record.info.state !== 'starting') {
         // 等待期间已被关闭：不返回启动成功；补偿关闭由 close 在等待 spawn 结果后执行。

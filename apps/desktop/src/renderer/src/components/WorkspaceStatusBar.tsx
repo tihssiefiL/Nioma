@@ -7,6 +7,7 @@ import { activePreviewIdAtom, clearActivePreviewAtom } from '../atoms/preview-at
 import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
 import { sidePanelCollapsedAtom, sidePanelTabAtom } from '../atoms/ui-atoms'
 import { Button, Menu, Tooltip } from '../ui'
+import { ServiceMenu } from './ServiceMenu'
 import { FolderIcon } from '../ui/icons'
 import {
   projectTabs,
@@ -293,5 +294,6 @@ export function WorkspaceStatusBar() {
     )}
     <PanelShortcuts terminal={terminalShortcut} key={session} session={session} active={active}
       toggle={(next) => active === next ? setCollapsed(true) : show(next)} />
+    <ServiceMenu />
   </div>
 }

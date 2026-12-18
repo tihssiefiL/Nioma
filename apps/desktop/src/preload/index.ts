@@ -32,6 +32,7 @@ import {
   PAGE_PICK_IPC,
   SHELL_IPC,
   SHELL_PUSH,
+  SERVICES_IPC,
   TERMINAL_IPC,
   EXPERT_IPC,
   SKILL_IPC,
@@ -320,6 +321,11 @@ const api = {
     copy: (): Promise<boolean> => ipcRenderer.invoke(DIAGNOSTICS_IPC.COPY),
     export: (): Promise<{ saved: boolean; path?: string }> =>
       ipcRenderer.invoke(DIAGNOSTICS_IPC.EXPORT),
+  },
+  services: {
+    /** 当前启动的服务与监听端口（只含 Nioma 自己启动的进程组）。 */
+    list: (): Promise<import('@nioma/protocol').ServicesSnapshot> =>
+      ipcRenderer.invoke(SERVICES_IPC.LIST),
   },
   update: {
     check: (): Promise<UpdateCheckResult> => ipcRenderer.invoke(UPDATE_IPC.CHECK),

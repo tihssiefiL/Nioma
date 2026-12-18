@@ -3,7 +3,7 @@ import { StrictMode } from 'react'
 import { Provider, createStore, useAtomValue } from 'jotai'
 import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { DEFAULT_GIT_PREFERENCES, type ProjectInfo, type ShellCommandPush } from '@nioma/protocol'
+import { DEFAULT_GIT_PREFERENCES, type ProjectInfo, type ServicesSnapshot, type ShellCommandPush } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { activePreviewIdAtom } from '../atoms/preview-atoms'
 import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
@@ -32,6 +32,7 @@ function setup(isRepo = true) {
   const fetch = vi.fn(async () => ({ ok: true, message: '已获取', output: '' }))
   const branches = vi.fn(async () => ({ local: [{ name: 'dev', current: true }, { name: 'other' }] }))
   const list = vi.fn(async () => [{ done: true }, { done: false }])
+  const servicesList = vi.fn(async (): Promise<ServicesSnapshot> => ({ services: [], partial: false, scannedAt: 0 }))
   let change!: (event: { sessionId: string }) => void
   let command!: (event: ShellCommandPush) => void
   vi.stubGlobal('nioma', {
@@ -40,6 +41,7 @@ function setup(isRepo = true) {
       history: async () => ({ entries: [{ id: 'a', status: 'running' }] }),
       onCommand: (fn: typeof command) => { command = fn; return () => {} },
     },
+    services: { list: servicesList },
     files: { onChanged: () => () => {} },
     ui: { set: async () => {} },
     git: {
@@ -53,7 +55,7 @@ function setup(isRepo = true) {
     },
   })
   render(<StrictMode><Provider store={store}><Panel /><WorkspaceStatusBar /></Provider></StrictMode>)
-  return { store, fetch, branches, list, change, command }
+  return { store, fetch, branches, list, servicesList, change, command }
 }
 
 it('toggles panels without a Git repository, clears previews and hides in Chat', async () => {
@@ -104,6 +106,37 @@ it('collapses and reopens the Git workspace from the status bar', async () => {
   await screen.findByLabelText('提交信息')
   expect(store.get(sidePanelCollapsedAtom)).toBe(false)
   expect(screen.getByLabelText('收起 Git 面板').getAttribute('aria-pressed')).toBe('true')
+})
+
+it('shows a services entry only when Nioma-launched listeners exist and opens their session on select', async () => {
+  const { store, servicesList } = setup()
+  await screen.findByText('1')
+  // 没有服务时不渲染入口。
+  expect(screen.queryByLabelText(/正在运行的服务/)).toBeNull()
+
+  servicesList.mockResolvedValue({
+    partial: false,
+    scannedAt: 1_700_000_000_000,
+    services: [
+      {
+        id: '10:3000',
+        ports: [3000],
+        address: '127.0.0.1',
+        command: 'node',
+        pid: 10,
+        firstSeenAt: 1,
+        owner: { kind: 'session', sessionId: 'other', title: '调试', label: 'npm run dev' },
+      },
+    ],
+  })
+  act(() => {
+    window.dispatchEvent(new Event('focus'))
+  })
+  const trigger = await screen.findByLabelText('正在运行的服务 · 1 个')
+  expect(trigger.textContent).toContain('服务 1')
+  fireEvent.click(trigger)
+  fireEvent.click(await screen.findByRole('menuitem', { name: /端口 3000/ }))
+  await waitFor(() => expect(store.get(activeSessionIdAtom)).toBe('other'))
 })
 
 it('loads branches on keyboard open and runs a selected sync action once', async () => {

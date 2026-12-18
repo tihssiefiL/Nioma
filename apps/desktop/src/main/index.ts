@@ -78,6 +78,8 @@ import { McpStore } from './services/mcp-store'
 import { applyNativeTheme, currentUiScale, registerUiIpc, resolveTheme, setUiScale, stepUiScale } from './ipc/ui'
 import { registerClipboardIpc } from './ipc/clipboard'
 import { registerTerminalIpc } from './ipc/terminal'
+import { registerServicesIpc } from './ipc/services'
+import { ServiceScanner, readSessionRegistries } from './services/service-registry'
 import { TerminalService } from './services/terminal-service'
 import { TerminalCloseCoordinator } from './services/terminal-close-coordinator'
 import { FileService } from './services/file-service'
@@ -1223,6 +1225,29 @@ app.whenReady().then(() => {
     // 录制快捷键期间也已经是挂起态；离开终端后按录制状态恢复。
     rebuildMenu()
   })
+  registerServicesIpc(
+    new ServiceScanner({
+      sessionOwners: () => readSessionRegistries(join(getConfigDir(), 'processes')),
+      sessionTitle: (sessionId) => projectStore.getSession(sessionId)?.title ?? null,
+      terminalOwners: () =>
+        terminalService.listAll().map((info) => {
+          const project = projectStore.getProject(info.projectId)
+          return {
+            id: info.id,
+            name: `终端 · ${info.profileId}`,
+            ...(typeof info.pid === 'number' ? { pid: info.pid } : {}),
+            projectId: info.projectId,
+            projectName: project?.name ?? '项目',
+          }
+        }),
+      selfService: () => {
+        const status = workerMcpServer?.status()
+        if (!status?.running) return null
+        const port = Number(new URL(status.address).port)
+        return Number.isInteger(port) && port > 0 ? { label: '外部接管 MCP 服务', port } : null
+      },
+    }),
+  )
   registerStoreRecoveryIpc(
     projectStore,
     () => projectWatcher.sync(projectStore.listProjects()),

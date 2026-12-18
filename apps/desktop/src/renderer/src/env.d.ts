@@ -21,6 +21,7 @@ import type {
   ExpertInput,
   ExpertProfile,
   ProjectStack,
+  ServicesSnapshot,
   AttachmentInfo,
   AttachmentPreview,
   FileChangeNotice,
@@ -297,6 +298,10 @@ declare global {
         get(): Promise<DiagnosticsReport>
         copy(): Promise<boolean>
         export(): Promise<{ saved: boolean; path?: string }>
+      }
+      services: {
+        /** 当前启动的服务与监听端口（只含 Nioma 自己启动的进程组）。 */
+        list(): Promise<ServicesSnapshot>
       }
       update: {
         check(): Promise<UpdateCheckResult>

@@ -11887,6 +11887,32 @@ body.is-resizing .workspace {
 
 .git-statusbar .git-del { color: var(--dot-failed); }
 .workspace-shortcuts svg { width: 15px; height: 15px; }
+
+/* 底部状态栏的「服务 N」入口：与 .git-statusbar 其余按钮同高，自带绿点。 */
+.service-menu-trigger {
+  width: auto;
+  flex: none;
+  gap: 5px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.service-menu-trigger:hover:not(:disabled),
+.service-menu-trigger[aria-expanded='true'] {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.service-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--ok);
+}
 .workspace-pending {
   min-width: 15px;
   padding: 0 4px;

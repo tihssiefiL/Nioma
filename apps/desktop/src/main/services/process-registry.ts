@@ -55,7 +55,7 @@ export function cleanProcessRegistries(
   return removed
 }
 
-function resolvePgid(pid: number): number | null {
+export function resolvePgid(pid: number): number | null {
   if (!Number.isFinite(pid) || pid <= 0) return null
   const result = spawnSync('ps', ['-o', 'pgid=', '-p', String(pid)], {
     encoding: 'utf8',
@@ -81,10 +81,10 @@ export class ProcessRegistry {
   private readonly filePath: string
   private readonly selfPgid: number | null
 
-  constructor(filePath: string) {
+  constructor(filePath: string, options: { createDir?: boolean } = {}) {
     this.filePath = filePath
     this.selfPgid = resolvePgid(process.pid)
-    mkdirSync(dirname(filePath), { recursive: true })
+    if (options.createDir !== false) mkdirSync(dirname(filePath), { recursive: true })
   }
 
   get path(): string {
