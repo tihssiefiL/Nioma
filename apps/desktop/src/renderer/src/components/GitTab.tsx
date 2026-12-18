@@ -48,6 +48,15 @@ function GitBranchIcon() {
   )
 }
 
+function GitManageIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4" />
+    </svg>
+  )
+}
+
 function quoteGitArg(value: string): string {
   return /^[a-zA-Z0-9_./-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'"
 }
@@ -595,18 +604,6 @@ export function GitTab(): React.JSX.Element {
     setSelection(null)
   }
 
-  async function forcePush(): Promise<void> {
-    if (!projectId || busy) return
-    const ok = await confirm({
-      title: `强制推送 ${repo.branch ?? ''}？`,
-      content: '会覆盖远端分支上不在本地的提交。使用 --force-with-lease，远端被别人更新过时会失败。',
-      okText: '强制推送',
-      tone: 'danger',
-    })
-    if (!ok) return
-    await run('force-push', () => window.nioma.git.push(projectId, { force: true }))
-  }
-
   async function planSplit(useModel: boolean): Promise<void> {
     if (!projectId || busy || scope || stageAll || amend) return
     if (useModel && !(await confirm({
@@ -973,12 +970,17 @@ export function GitTab(): React.JSX.Element {
             label="切换或新建分支"
             triggerTitle={`${repo.branch ?? 'detached HEAD'} · ${repo.upstream ? '上游 ' + repo.upstream : '没有设置上游'}`}
             triggerClassName="git-head-menu"
-            triggerContent={<><GitBranchIcon /><span className="git-branch">{repo.branch ?? 'detached HEAD'}</span><ChevronDownIcon /></>}
+            triggerContent={<><GitBranchIcon /><span className="git-branch">{repo.branch ?? 'detached HEAD'}</span><ChevronDownIcon className="git-branch-chevron" /></>}
             disabled={busy !== null}
           />
           {repo.ahead > 0 ? <span className="git-ahead" title="领先上游的提交">↑{repo.ahead}</span> : null}
           {repo.behind > 0 ? <span className="git-behind" title="落后上游的提交">↓{repo.behind}</span> : null}
-          <Button variant="ghost" className="git-manage" disabled={!!busy} onClick={() => setManager({ page: '验收' })}>Git 管理</Button>
+          <Tooltip placement="bottom" label="Git 管理">
+            <Button variant="ghost" className="git-manage" aria-label="Git 管理" disabled={!!busy}
+              onClick={() => setManager({ page: '验收' })}>
+              <GitManageIcon />
+            </Button>
+          </Tooltip>
           <div className="git-sync-row" role="group" aria-label="Git 同步">
             {syncActions.map(({ id, label, command, path, reason, detail }) => (
               <Tooltip key={id} placement="bottom" variant="detail" label={
@@ -995,23 +997,6 @@ export function GitTab(): React.JSX.Element {
               </Tooltip>
             ))}
           </div>
-          <Menu
-            items={[
-              {
-                id: 'remotes', label: '管理远端', onSelect: () => setManager({ page: '远端' }),
-              },
-              {
-                id: 'force-push',
-                label: '强制推送（--force-with-lease）',
-                disabled: !prefs.allowForcePush || busy !== null,
-                hint: prefs.allowForcePush ? '覆盖远端分支，稍后仍需二次确认' : '先在设置 → Git 里允许',
-                danger: true,
-                onSelect: () => void forcePush(),
-              },
-            ]}
-            label="更多同步操作"
-            align="end"
-          />
         </div>
         {repo.operation ? (
           <div className="alert warn git-op-alert">
@@ -1346,7 +1331,7 @@ export function GitTab(): React.JSX.Element {
       )}
 
       {manager && <GitManager key={project.id} project={project.id} target={manager} status={status}
-        log={log} branches={branches?.local ?? []} close={() => setManager(null)}
+        log={log} branches={branches?.local ?? []} prefs={prefs} close={() => setManager(null)}
         reload={async () => {
           setSelection(null)
           setDetail(null)

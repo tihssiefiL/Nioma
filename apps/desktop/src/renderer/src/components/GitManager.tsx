@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useSetAtom } from 'jotai'
-import type { GitAction, GitBranch, GitConflict, GitInspection, GitLogEntry, GitOverview, GitStatus, GitWorkspace } from '@nioma/protocol'
+import type { GitAction, GitBranch, GitConflict, GitInspection, GitLogEntry, GitOverview, GitPreferences, GitStatus, GitWorkspace } from '@nioma/protocol'
 import { activeProjectIdAtom, refreshProjectsAtom } from '../atoms/project-atoms'
 import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
 import { Button, Input, Modal, Select, confirm, notify } from '../ui'
@@ -11,12 +11,13 @@ const tabs = ['验收', '贮藏', '分支管理', '远端', '提交操作'] as c
 export type ManagerPage = typeof tabs[number] | '解决冲突' | '行历史'
 export interface ManagerTarget { page: ManagerPage; path?: string; hash?: string }
 
-export function GitManager({ project, target, status, branches, log, close, reload }: {
+export function GitManager({ project, target, status, branches, log, prefs, close, reload }: {
   project: string
   target: ManagerTarget
   status: GitStatus
   branches: GitBranch[]
   log: GitLogEntry[]
+  prefs: GitPreferences
   close: () => void
   reload: () => Promise<void>
 }) {
@@ -90,6 +91,28 @@ export function GitManager({ project, target, status, branches, log, close, relo
     } finally {
       await reload().catch((cause) => setError(formatIpcError(cause)))
       if (page !== '解决冲突') setVersion((n) => n + 1)
+      setBusy(false)
+    }
+  }
+
+  async function forcePush(): Promise<void> {
+    if (!info || busy) return
+    if (!await confirm({
+      title: `强制推送 ${info.branch || 'HEAD'}？`,
+      content: '会覆盖远端分支上不在本地的提交。使用 --force-with-lease，远端被别人更新过时会失败。',
+      okText: '强制推送',
+      tone: 'danger',
+    })) return
+    setBusy(true)
+    setError('')
+    try {
+      const result = await api.push(project, { force: true })
+      notify.success({ title: result.message })
+      await reload().catch((cause) => setError(formatIpcError(cause)))
+      setVersion((n) => n + 1)
+    } catch (cause) {
+      setError(formatIpcError(cause))
+    } finally {
       setBusy(false)
     }
   }
@@ -200,6 +223,15 @@ export function GitManager({ project, target, status, branches, log, close, relo
               editing ? '修改远端地址？' : '添加远端？', name + ' → ' + url)}>保存远端</Button>
             {editing && <Button onClick={() => { setEditing(false); setName(''); setUrl('') }}>取消修改</Button>}
           </div>
+          <section className="git-tool-card">
+            <strong>强制推送 {current}</strong>
+            <span className="muted">覆盖远端分支上不在本地的提交。使用 --force-with-lease，远端被别人更新过时会失败。</span>
+            {!prefs.allowForcePush && <span className="muted">先在 设置 → Git 里允许强制推送。</span>}
+            <div className="git-tools-row">
+              <Button variant="danger" disabled={busy || !prefs.allowForcePush || !status.repo.hasRemote || status.repo.detached}
+                onClick={() => void forcePush()}>强制推送</Button>
+            </div>
+          </section>
         </>}
         {page === '提交操作' && <>
           {operation && operation !== 'bisect' && <div className="git-tools-row">
