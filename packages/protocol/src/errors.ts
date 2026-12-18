@@ -175,6 +175,9 @@ export const ERROR_CODES = {
   TERMINAL_OUTPUT_LIMIT: '终端输出积压超过上限',
   TERMINAL_RUNTIME_EXITED: '终端服务意外退出',
   TERMINAL_CLEANUP_TIMEOUT: '未能确认终端进程已结束',
+  // services panel（底部状态栏「正在运行的服务」）
+  SERVICE_NOT_FOUND: '服务已结束或不再运行',
+  SERVICE_NOT_OWNED: '只能停止由 Agent 会话或内置终端启动的服务',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

@@ -22,6 +22,8 @@ import type {
   ExpertProfile,
   ProjectStack,
   ServicesSnapshot,
+  ServiceStopInput,
+  ServiceStopResult,
   AttachmentInfo,
   AttachmentPreview,
   FileChangeNotice,
@@ -302,6 +304,8 @@ declare global {
       services: {
         /** 当前启动的服务与监听端口（只含 Nioma 自己启动的进程组）。 */
         list(): Promise<ServicesSnapshot>
+        /** 停止一个服务：主进程重新校验归属后结束对应进程（组）。 */
+        stop(input: ServiceStopInput): Promise<ServiceStopResult>
       }
       update: {
         check(): Promise<UpdateCheckResult>

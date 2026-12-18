@@ -117,6 +117,8 @@ export type {
   ListeningService,
   ServicesIpcChannel,
   ServicesSnapshot,
+  ServiceStopInput,
+  ServiceStopResult,
 } from './services'
 export { AGENT_IPC } from './agent'
 export {

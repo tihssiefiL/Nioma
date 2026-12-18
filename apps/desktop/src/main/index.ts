@@ -1238,14 +1238,9 @@ app.whenReady().then(() => {
             ...(typeof info.pid === 'number' ? { pid: info.pid } : {}),
             projectId: info.projectId,
             projectName: project?.name ?? '项目',
+            createdAt: info.createdAt,
           }
         }),
-      selfService: () => {
-        const status = workerMcpServer?.status()
-        if (!status?.running) return null
-        const port = Number(new URL(status.address).port)
-        return Number.isInteger(port) && port > 0 ? { label: '外部接管 MCP 服务', port } : null
-      },
     }),
   )
   registerStoreRecoveryIpc(

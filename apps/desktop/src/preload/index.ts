@@ -323,9 +323,14 @@ const api = {
       ipcRenderer.invoke(DIAGNOSTICS_IPC.EXPORT),
   },
   services: {
-    /** 当前启动的服务与监听端口（只含 Nioma 自己启动的进程组）。 */
+    /** 当前启动的服务与监听端口（只含 Agent 会话与内置终端启动的进程）。 */
     list: (): Promise<import('@nioma/protocol').ServicesSnapshot> =>
       ipcRenderer.invoke(SERVICES_IPC.LIST),
+    /** 停止一个服务：主进程重新校验归属后结束对应进程（组）。 */
+    stop: (
+      input: import('@nioma/protocol').ServiceStopInput,
+    ): Promise<import('@nioma/protocol').ServiceStopResult> =>
+      ipcRenderer.invoke(SERVICES_IPC.STOP, input),
   },
   update: {
     check: (): Promise<UpdateCheckResult> => ipcRenderer.invoke(UPDATE_IPC.CHECK),

@@ -24,6 +24,9 @@ export interface PopoverProps {
   /** 气泡宽度上限。 */
   maxWidth?: number
   disabled?: boolean
+  /** 受控打开状态；传入时开关由调用方控制（配合 `onOpenChange`）。 */
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
 }
 
 interface BubblePosition {
@@ -49,8 +52,15 @@ export function Popover({
   placement = 'bottom',
   maxWidth = 320,
   disabled = false,
+  open: controlledOpen,
+  onOpenChange,
 }: PopoverProps): React.JSX.Element {
-  const [open, setOpen] = useState(false)
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
+  const open = controlledOpen ?? uncontrolledOpen
+  const setOpen = (next: boolean): void => {
+    if (controlledOpen === undefined) setUncontrolledOpen(next)
+    onOpenChange?.(next)
+  }
   const anchorRef = useRef<HTMLSpanElement>(null)
   const [bubble, setBubble] = useState<HTMLDivElement | null>(null)
   const [position, setPosition] = useState<BubblePosition | null>(null)
@@ -151,7 +161,7 @@ export function Popover({
             trigger.props.onClick?.(event)
             if (disabled) return
             event.stopPropagation()
-            setOpen((value) => !value)
+            setOpen(!open)
           },
           'aria-expanded': open || trigger.props['aria-expanded'] === true,
           'aria-haspopup': 'dialog' as const,

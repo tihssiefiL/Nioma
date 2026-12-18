@@ -11932,7 +11932,7 @@ body.is-resizing .workspace {
 .workspace-shortcuts svg { width: 15px; height: 15px; }
 
 /* 底部状态栏的「服务 N」入口：与 .git-statusbar 其余按钮同高，自带绿点。 */
-.service-menu-trigger {
+.git-statusbar .service-menu-trigger {
   width: auto;
   flex: none;
   gap: 5px;
@@ -11943,8 +11943,8 @@ body.is-resizing .workspace {
   white-space: nowrap;
 }
 
-.service-menu-trigger:hover:not(:disabled),
-.service-menu-trigger[aria-expanded='true'] {
+.git-statusbar .service-menu-trigger:hover:not(:disabled),
+.git-statusbar .service-menu-trigger[aria-expanded='true'] {
   background: var(--bg-hover);
   color: var(--text);
 }
@@ -11955,6 +11955,148 @@ body.is-resizing .workspace {
   flex: none;
   border-radius: 50%;
   background: var(--ok);
+}
+
+/* 服务面板：列表行含类型徽标、端口、来源与停止按钮。 */
+.service-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 340px;
+  max-width: 100%;
+  font-size: 12px;
+}
+
+.service-panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.service-panel-count {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.service-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.service-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 6px;
+}
+
+.service-row:hover {
+  background: var(--bg-hover);
+}
+
+.service-panel .service-row-main,
+.service-panel .service-stop {
+  height: auto;
+  border: 0;
+  background: transparent;
+}
+
+.service-panel .service-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  padding: 6px;
+  gap: 3px;
+  text-align: left;
+  color: var(--text-body);
+  cursor: pointer;
+}
+
+.service-panel .service-row-main:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
+
+.service-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.service-kind {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-chip);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.service-ports {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-body);
+  font-variant-numeric: tabular-nums;
+}
+
+.service-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.service-origin {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.service-origin-session { color: var(--accent); }
+.service-origin-terminal { color: var(--text-secondary); }
+
+.service-command {
+  margin-left: auto;
+  flex: none;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.service-panel .service-stop {
+  flex: none;
+  padding: 4px 8px;
+  border-radius: 5px;
+  color: var(--dot-failed);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.service-panel .service-stop:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--danger-text);
+}
+
+.service-panel-foot {
+  color: var(--text-dim);
+  font-size: 11px;
 }
 .workspace-pending {
   min-width: 15px;

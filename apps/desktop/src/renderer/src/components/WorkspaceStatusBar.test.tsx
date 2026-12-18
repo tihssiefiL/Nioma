@@ -33,6 +33,7 @@ function setup(isRepo = true) {
   const branches = vi.fn(async () => ({ local: [{ name: 'dev', current: true }, { name: 'other' }] }))
   const list = vi.fn(async () => [{ done: true }, { done: false }])
   const servicesList = vi.fn(async (): Promise<ServicesSnapshot> => ({ services: [], partial: false, scannedAt: 0 }))
+  const servicesStop = vi.fn(async (input: { pid: number }) => ({ pid: input.pid, stopped: true }))
   let change!: (event: { sessionId: string }) => void
   let command!: (event: ShellCommandPush) => void
   vi.stubGlobal('nioma', {
@@ -41,7 +42,7 @@ function setup(isRepo = true) {
       history: async () => ({ entries: [{ id: 'a', status: 'running' }] }),
       onCommand: (fn: typeof command) => { command = fn; return () => {} },
     },
-    services: { list: servicesList },
+    services: { list: servicesList, stop: servicesStop },
     files: { onChanged: () => () => {} },
     ui: { set: async () => {} },
     git: {
@@ -55,7 +56,7 @@ function setup(isRepo = true) {
     },
   })
   render(<StrictMode><Provider store={store}><Panel /><WorkspaceStatusBar /></Provider></StrictMode>)
-  return { store, fetch, branches, list, servicesList, change, command }
+  return { store, fetch, branches, list, servicesList, servicesStop, change, command }
 }
 
 it('toggles panels without a Git repository, clears previews and hides in Chat', async () => {
@@ -123,6 +124,8 @@ it('shows a services entry only when Nioma-launched listeners exist and opens th
         ports: [3000],
         address: '127.0.0.1',
         command: 'node',
+        kind: 'Vite',
+        commandLine: 'node node_modules/vite/bin/vite.js',
         pid: 10,
         firstSeenAt: 1,
         owner: { kind: 'session', sessionId: 'other', title: '调试', label: 'npm run dev' },
@@ -135,7 +138,8 @@ it('shows a services entry only when Nioma-launched listeners exist and opens th
   const trigger = await screen.findByLabelText('正在运行的服务 · 1 个')
   expect(trigger.textContent).toContain('服务 1')
   fireEvent.click(trigger)
-  fireEvent.click(await screen.findByRole('menuitem', { name: /端口 3000/ }))
+  const item = await screen.findByRole('button', { name: /打开 端口 3000 · Vite · Agent · 会话「调试」/ })
+  fireEvent.click(item)
   await waitFor(() => expect(store.get(activeSessionIdAtom)).toBe('other'))
 })
 

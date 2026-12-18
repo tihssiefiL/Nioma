@@ -1,15 +1,27 @@
 /**
- * 「当前启动的服务」扫描：把本机正在监听的端口归属到 Agent 会话 / 内置终端 / Nioma 自身。
+ * 「当前启动的服务」扫描：把本机正在监听的端口归属到 Agent 会话 / 内置终端，
+ * 并支持停止归属明确的服务。
  *
- * 只认**我们自己登记的进程组**（`ProcessRegistry`）里的监听端口：用户机上其他程序的
- * 端口不展示，避免噪声，也不让界面看起来像在窥探无关进程。
+ * 只展示归属明确的端口：
+ * - Agent 会话：`ProcessRegistry` 登记的进程组，且组内进程的启动时间与登记时间
+ *   吻合（系统会复用 pid/pgid，只比编号会把无关进程算到旧会话头上）；
+ * - 内置终端：终端 PTY 根进程（Shell）的子孙进程，按进程树归属而不是进程组
+ *   （交互式 Shell 的 job control 会给每个前台任务新建进程组）；
+ * - Nioma 自身进程与其他程序的端口一律不展示。
  *
- * 解析逻辑全是纯函数并注入 `exec`，便于单测在无 Electron、无 lsof 的环境里跑。
+ * 解析逻辑都是纯函数并注入 `exec` / 进程表，便于单测在无 Electron、无 lsof 的环境里跑。
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
-import type { ListeningService, ServicesSnapshot } from '@nioma/protocol'
-import { ProcessRegistry, processRegistryPath, resolvePgid } from './process-registry'
+import {
+  describeError,
+  type ErrorCode,
+  type ListeningService,
+  type ServiceStopInput,
+  type ServiceStopResult,
+  type ServicesSnapshot,
+} from '@nioma/protocol'
+import { ProcessRegistry, processRegistryPath } from './process-registry'
 
 export type { ListeningService, ServicesSnapshot }
 
@@ -31,8 +43,27 @@ export interface ListenCell {
   port: number
 }
 
+/** 进程表里的一行：归属判断、类型识别与停止策略都基于它。 */
+export interface ProcessInfo {
+  pid: number
+  ppid: number
+  pgid: number
+  /** 进程启动时间（毫秒）；`etime` 不可解析时为 null。 */
+  startedAt: number | null
+  commandLine: string
+  /** 可执行文件名（命令行首段取 basename）。 */
+  name: string
+}
+
 const EXEC_TIMEOUT_MS = 2_000
 const EXEC_MAX_BUFFER = 1024 * 1024
+const MAX_COMMAND_LINE = 240
+const MAX_ANCESTOR_DEPTH = 64
+
+/** 登记时间与进程启动时间的允许偏差：Shell 启动后立刻写登记，etime 只有秒级精度。 */
+const SESSION_START_TOLERANCE_MS = 60_000
+/** 终端记录创建到 PTY Spawn 的允许偏差。 */
+const TERMINAL_START_TOLERANCE_MS = 120_000
 
 /** 默认执行器：同步、带超时、任何异常都不抛给调用方（由返回值/error 表达）。 */
 export function defaultExec(command: string, args: string[]): ExecResult {
@@ -135,10 +166,106 @@ export function scanListeningCells(
   return { cells: parseLsofListen(result.stdout), partial: false }
 }
 
-/** 一个进程组的归属信息（供拼装用）。 */
-export interface OwnerEntry {
-  pgid: number
-  owner: ListeningService['owner']
+/** 解析 `ps -o etime=`：`SS` / `MM:SS` / `HH:MM:SS` / `DD-HH:MM:SS` → 秒。 */
+export function parseEtimeSeconds(value: string): number | null {
+  const match = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(value.trim())
+  if (!match) return null
+  const days = Number(match[1] ?? 0)
+  const hours = Number(match[2] ?? 0)
+  const minutes = Number(match[3])
+  const seconds = Number(match[4])
+  if (![days, hours, minutes, seconds].every(Number.isFinite)) return null
+  return days * 86_400 + hours * 3_600 + minutes * 60 + seconds
+}
+
+/** 命令行首段的可执行文件名（取 basename）。 */
+export function processNameFromCommandLine(commandLine: string): string {
+  const first = commandLine.trim().split(/\s+/)[0] ?? ''
+  const unquoted = first.replace(/^["']|["']$/g, '')
+  const base = unquoted.split('/').filter(Boolean).pop() ?? unquoted
+  return base.slice(0, 64)
+}
+
+/** 解析 `ps -axww -o pid=,ppid=,pgid=,etime=,command=`。 */
+export function parsePsTable(output: string, nowMs: number): ProcessInfo[] {
+  const processes: ProcessInfo[] = []
+  for (const raw of output.split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(raw)
+    if (!match) continue
+    const pid = Number(match[1])
+    const ppid = Number(match[2])
+    const pgid = Number(match[3])
+    const commandLine = match[5] ?? ''
+    if (!Number.isInteger(pid) || pid <= 0 || !commandLine) continue
+    const elapsed = parseEtimeSeconds(match[4] ?? '')
+    processes.push({
+      pid,
+      ppid: Number.isInteger(ppid) && ppid >= 0 ? ppid : 0,
+      pgid: Number.isInteger(pgid) && pgid > 0 ? pgid : pid,
+      startedAt: elapsed === null ? null : nowMs - elapsed * 1000,
+      commandLine,
+      name: processNameFromCommandLine(commandLine),
+    })
+  }
+  return processes
+}
+
+/** 扫一次进程表；系统不支持或命令失败时返回 null。Windows 暂不支持归属。 */
+export function scanProcessTable(
+  platform: NodeJS.Platform = process.platform,
+  exec: ExecFile = defaultExec,
+  nowMs: number = Date.now(),
+): ProcessInfo[] | null {
+  if (platform === 'win32') return null
+  const result = exec('ps', ['-axww', '-o', 'pid=,ppid=,pgid=,etime=,command='])
+  if (result.error || result.status !== 0) return null
+  return parsePsTable(result.stdout, nowMs)
+}
+
+/**
+ * 从命令行识别服务类型：优先框架（Vite / Next.js / Spring Boot…），其次运行时
+ * （Node / Java / Python…），识别不了回退进程名。
+ */
+export function detectServiceKind(commandLine: string, name = ''): string {
+  const line = commandLine.toLowerCase()
+  const exe = (name || processNameFromCommandLine(commandLine)).toLowerCase().split('/').pop() ?? ''
+  const match = (...patterns: RegExp[]): boolean => patterns.some((pattern) => pattern.test(line))
+
+  if (match(/(?:^|[\s/])vite(?:\.js)?(?=$|[\s/])/)) return 'Vite'
+  if (match(/next\/dist\/bin\/next/, /(?:^|\s)next-server/, /(?:^|\s)next\s+(?:dev|start)/)) return 'Next.js'
+  if (match(/(?:^|[\s/])nuxt(?:\.js)?(?=$|[\s/])/)) return 'Nuxt'
+  if (match(/(?:^|[\s/])astro(?=$|[\s/])/)) return 'Astro'
+  if (match(/svelte-kit|@sveltejs\/kit/)) return 'SvelteKit'
+  if (match(/@angular\/cli/, /(?:^|\s)ng\s+serve/)) return 'Angular'
+  if (match(/react-scripts/)) return 'React'
+  if (match(/vue-cli-service/)) return 'Vue'
+  if (match(/@remix-run/, /(?:^|\s)remix-serve/)) return 'Remix'
+  if (match(/webpack(?:-dev-server)?/)) return 'Webpack'
+  if (match(/(?:^|\s)storybook(?:$|\s)/)) return 'Storybook'
+  if (match(/spring-boot/, /org\.springframework/, /springframework\.boot/)) return 'Spring Boot'
+  if (exe === 'java' || /(?:^|[/\s])java(?:\s|$)/.test(line)) return 'Java'
+  if (match(/(?:^|\s)uvicorn(?:\s|$)/)) return 'Uvicorn'
+  if (match(/(?:^|\s)gunicorn(?:\s|$)/)) return 'Gunicorn'
+  if (match(/manage\.py\S*\s+runserver/, /(?:^|\s)django/)) return 'Django'
+  if (match(/(?:^|\s)flask(?:\s|$)/, /import\s+flask/)) return 'Flask'
+  if (match(/fastapi/)) return 'FastAPI'
+  if (match(/(?:^|\s)streamlit(?:\s|$)/)) return 'Streamlit'
+  if (match(/jupyter-(?:lab|notebook|server)/)) return 'Jupyter'
+  if (/^python[\d.]*$/.test(exe)) return 'Python'
+  if (/^(?:node|nodejs|npm|npx|pnpm|yarn|tsx|ts-node)$/.test(exe)) return 'Node'
+  if (exe === 'deno') return 'Deno'
+  if (exe === 'bun') return 'Bun'
+  if (exe === 'go') return 'Go'
+  if (exe === 'cargo' || /target\/(?:debug|release)\//.test(line)) return 'Rust'
+  if (exe === 'php' || /artisan(?:\s|$)/.test(line)) return 'PHP'
+  if (/^(?:ruby|rails|puma|unicorn)$/.test(exe)) return 'Ruby'
+  if (exe === 'dotnet') return '.NET'
+  if (/^(?:postgres|postmaster)$/.test(exe)) return 'PostgreSQL'
+  if (/^(?:mysqld|mariadbd)$/.test(exe)) return 'MySQL'
+  if (exe === 'redis-server') return 'Redis'
+  if (exe === 'mongod') return 'MongoDB'
+  if (exe === 'docker-proxy' || /com\.docker\./.test(line)) return 'Docker'
+  return name || processNameFromCommandLine(commandLine) || '进程'
 }
 
 /** 把同一 pid 的多个监听 cell 合并，端口去重升序。 */
@@ -152,75 +279,214 @@ export function mergeCellsByPid(cells: readonly ListenCell[]): Map<number, Liste
   return byPid
 }
 
-export interface AssembleInput {
-  cells: readonly ListenCell[]
-  /** pid → pgid。没有映射的 pid 视为归属不明，直接丢弃。 */
-  pgidOfPid: (pid: number) => number | null
-  /** pgid → 归属（会话/终端/Nioma）。找不到归属的进程组同样丢弃。 */
-  ownerOfPgid: (pgid: number) => ListeningService['owner'] | null
-  /** 命令行（lsof 未给时用 `ps` 的结果兜底）；返回空字符串表示未知。 */
-  commandOfPid?: (pid: number) => string
-  now?: () => number
-  /** 之前已见过的服务（用于保留 firstSeenAt）。 */
-  previous?: ReadonlyMap<string, number>
+/** 登记时间戳兼容秒（Shell 的 `date +%s`）与毫秒（测试/旧记录）。 */
+function normalizeTimestampMs(value: number): number | null {
+  if (!Number.isFinite(value) || value <= 0) return null
+  return value > 1e12 ? value : value * 1000
 }
 
 /**
- * 拼装最终列表：一个 pid 一条（端口合并），归属不明丢弃，按端口升序。
- * `firstSeenAt` 从 `previous` 按 `id` 继承，避免每次扫描都显示「刚刚启动」。
+ * 会话登记条目是否仍然指同一个进程组：组内至少有一个进程的启动时间与登记
+ * 时间吻合。pid/pgid 被系统复用后，新进程的启动时间会明显晚于登记时间。
  */
-export function assembleServices(input: AssembleInput): Map<string, ListeningService> {
-  const now = input.now ?? Date.now
-  const result = new Map<string, ListeningService>()
-  const byPid = mergeCellsByPid(input.cells)
+export function sessionEntryMatches(
+  entry: { pgid: number; startedAt: number },
+  processes: readonly ProcessInfo[],
+): boolean {
+  const registeredAt = normalizeTimestampMs(entry.startedAt)
+  if (registeredAt === null || entry.pgid <= 1) return false
+  return processes.some(
+    (proc) =>
+      proc.pgid === entry.pgid &&
+      proc.startedAt !== null &&
+      Math.abs(proc.startedAt - registeredAt) <= SESSION_START_TOLERANCE_MS,
+  )
+}
 
-  for (const [pid, cells] of byPid) {
-    const pgid = input.pgidOfPid(pid)
-    if (pgid === null) continue
-    const owner = input.ownerOfPgid(pgid)
-    if (!owner) continue
-
-    const ports = [...new Set(cells.map((cell) => cell.port))].sort((a, b) => a - b)
-    if (ports.length === 0) continue
-    const address = cells[0]?.address ?? '*'
-    const command = cells.find((cell) => cell.command)?.command ?? input.commandOfPid?.(pid) ?? ''
-    const id = `${pid}:${ports.join(',')}`
-    const firstSeenAt = input.previous?.get(id) ?? now()
-
-    result.set(id, { id, ports, address, command, pid, owner, firstSeenAt })
+/** 收集某进程及其全部子孙的 pid。 */
+export function subtreePids(rootPid: number, processes: readonly ProcessInfo[]): number[] {
+  const children = new Map<number, number[]>()
+  for (const proc of processes) {
+    const list = children.get(proc.ppid)
+    if (list) list.push(proc.pid)
+    else children.set(proc.ppid, [proc.pid])
   }
-
+  const result: number[] = []
+  const stack = [rootPid]
+  const seen = new Set<number>()
+  while (stack.length > 0) {
+    const pid = stack.pop() as number
+    if (seen.has(pid)) continue
+    seen.add(pid)
+    result.push(pid)
+    for (const child of children.get(pid) ?? []) stack.push(child)
+  }
   return result
 }
 
-export interface ServiceScannerDeps {
-  /** 读取某会话的登记表。返回 pid/pgid/label 列表。 */
-  sessionOwners: () => Array<{ sessionId: string; entries: Array<{ pid: number; pgid: number; label: string }> }>
-  /** 查询会话标题与是否存在。 */
-  sessionTitle: (sessionId: string) => string | null
-  /** 运行中的终端列表（含 pid）。 */
-  terminalOwners: () => Array<{ id: string; name: string; pid?: number; projectId: string; projectName: string }>
-  /** Nioma 自身的监听服务（如 Worker MCP），无则 null。 */
-  selfService: () => { label: string; port: number } | null
-  platform?: NodeJS.Platform
-  exec?: ExecFile
-  /** pid → 进程组（默认用 `ps -o pgid=`），测试可注入。 */
-  pgidOfPid?: (pid: number) => number | null
-  /** pid → 进程名（lsof 缺失时预算）。默认空实现。 */
-  commandOfPid?: (pid: number) => string
-  now?: () => number
-  /** 结果缓存时间；默认 2 秒（状态栏 5 秒轮询已足够）。 */
-  cacheMs?: number
+/** 扫描器内部解析出的一条服务（只在主进程使用，不进入协议）。 */
+export interface ResolvedTarget {
+  pid: number
+  pgid: number
+  /** 会话归属：已校验的登记进程组。 */
+  sessionPgid?: number
+  /** 终端归属：终端 Shell 根进程号。 */
+  terminalRootPid?: number
+}
+
+/** 停止一个服务时要结束的目标：整体结束进程组，或逐个结束 pid。 */
+export interface StopPlan {
+  pgid: number | null
+  pids: number[]
 }
 
 /**
- * 扫描器：把「进程组归属」与「监听端口」拼成界面要的 `ServicesSnapshot`。
- * 扫描是同步的，但只包含一个 2 秒超时的系统命令；缓存避免短时间内重复扫。
+ * 计算停止计划：只会覆盖归属明确的目标，且绝不包含终端 Shell 本身。
+ *
+ * - 会话服务：结束登记进程组（与 ProcessRegistry 的回收语义一致）；
+ * - 终端服务：监听进程在独立任务组（有 job control）时只结束该任务组；
+ *   与 Shell 同组时只结束监听进程的子树，避免把终端 Shell 一起杀掉。
+ */
+export function planStop(target: ResolvedTarget, processes: readonly ProcessInfo[]): StopPlan | null {
+  if (target.pid === process.pid || target.pid <= 1) return null
+  if (target.terminalRootPid !== undefined) {
+    const root = target.terminalRootPid
+    if (target.pid === root) return null
+    const byPid = new Map(processes.map((proc) => [proc.pid, proc]))
+    const inTerminal = (pid: number): boolean => {
+      let cursor = pid
+      for (let depth = 0; cursor > 1 && depth < MAX_ANCESTOR_DEPTH; depth += 1) {
+        if (cursor === root) return true
+        const proc = byPid.get(cursor)
+        if (!proc) return false
+        cursor = proc.ppid
+      }
+      return false
+    }
+    if (!inTerminal(target.pid)) return null
+    const groupMembers = processes.filter((proc) => proc.pgid === target.pgid).map((proc) => proc.pid)
+    if (
+      target.pgid > 1 &&
+      target.pgid !== root &&
+      groupMembers.length > 0 &&
+      groupMembers.every(inTerminal)
+    ) {
+      return { pgid: target.pgid, pids: groupMembers }
+    }
+    const pids = subtreePids(target.pid, processes).filter((pid) => pid !== root && pid !== process.pid)
+    return pids.length > 0 ? { pgid: null, pids } : null
+  }
+  if (target.sessionPgid !== undefined) {
+    const pgid = target.sessionPgid
+    if (pgid <= 1) return null
+    const members = processes.filter((proc) => proc.pgid === pgid).map((proc) => proc.pid)
+    return members.length > 0 ? { pgid, pids: members } : null
+  }
+  return null
+}
+
+/** 服务层错误：消息已经是 `CODE: 中文说明`，可直接透传给渲染层。 */
+export class ServiceStopError extends Error {
+  constructor(
+    readonly code: ErrorCode,
+    detail?: string,
+  ) {
+    super(describeError(code, detail))
+    this.name = 'ServiceStopError'
+  }
+}
+
+function defaultSignal(plan: StopPlan, signal: NodeJS.Signals): void {
+  if (plan.pgid !== null) {
+    try {
+      process.kill(-plan.pgid, signal)
+    } catch {
+      // 进程组可能刚好退出。
+    }
+    return
+  }
+  for (const pid of plan.pids) {
+    try {
+      process.kill(pid, signal)
+    } catch {
+      // 进程可能刚好退出。
+    }
+  }
+}
+
+function defaultAlivePids(pids: readonly number[]): number[] {
+  const alive: number[] = []
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 0)
+      alive.push(pid)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EPERM') alive.push(pid)
+    }
+  }
+  return alive
+}
+
+export interface SessionRegistryEntry {
+  pid: number
+  pgid: number
+  label: string
+  startedAt: number
+}
+
+export interface SessionRegistrySource {
+  sessionId: string
+  entries: SessionRegistryEntry[]
+}
+
+/** 内置终端归属：pid 是终端 Shell 的 PTY 进程号，createdAt 是记录创建时间（毫秒）。 */
+export interface TerminalOwnerSource {
+  id: string
+  name: string
+  pid?: number
+  projectId: string
+  projectName: string
+  createdAt: number
+}
+
+export interface ServiceScannerDeps {
+  /** 读取某会话的登记表。返回 pid/pgid/label/startedAt 列表。 */
+  sessionOwners: () => SessionRegistrySource[]
+  /** 查询会话标题与是否存在。 */
+  sessionTitle: (sessionId: string) => string | null
+  /** 运行中的终端列表（含 pid 与创建时间）。 */
+  terminalOwners: () => TerminalOwnerSource[]
+  platform?: NodeJS.Platform
+  exec?: ExecFile
+  now?: () => number
+  /** 结果缓存时间；默认 2 秒（状态栏 5 秒轮询已足够）。 */
+  cacheMs?: number
+  /** 进程表扫描（默认 `ps`）；返回 null 表示无法读取。测试可注入。 */
+  processTable?: (nowMs: number) => ProcessInfo[] | null
+  /** 停止服务：发送信号；默认对进程组 / 单个 pid 调用 `process.kill`。测试可注入。 */
+  signal?: (plan: StopPlan, signal: NodeJS.Signals) => void
+  /** 停止服务：探测仍存活的 pid；默认 `process.kill(pid, 0)`。测试可注入。 */
+  alivePids?: (pids: readonly number[]) => number[]
+  sleep?: (ms: number) => Promise<void>
+  /** SIGTERM 后等待退出的宽限时间；默认 900 毫秒。 */
+  stopGraceMs?: number
+}
+
+interface ResolvedScan {
+  snapshot: ServicesSnapshot
+  targets: Map<number, ResolvedTarget>
+  processes: ProcessInfo[]
+}
+
+/**
+ * 扫描器：把「进程表归属」与「监听端口」拼成界面要的 `ServicesSnapshot`，
+ * 并在停止前重新扫描校验归属。扫描是同步的，只包含带 2 秒超时的系统命令；
+ * 缓存避免短时间内重复扫。
  */
 export class ServiceScanner {
   private readonly deps: ServiceScannerDeps
   private readonly cacheMs: number
-  private cached: ServicesSnapshot | null = null
+  private resolved: ResolvedScan | null = null
   private lastSeen = new Map<string, number>()
 
   constructor(deps: ServiceScannerDeps) {
@@ -230,22 +496,82 @@ export class ServiceScanner {
 
   /** 取当前服务列表（带短缓存）。永不抛错。 */
   list(force = false): ServicesSnapshot {
-    const now = this.deps.now ?? Date.now
-    if (!force && this.cached && now() - this.cached.scannedAt < this.cacheMs) {
-      return this.cached
-    }
-    const snapshot = this.scan()
-    this.cached = snapshot
-    return snapshot
+    return this.load(force).snapshot
   }
 
-  private scan(): ServicesSnapshot {
+  private load(force: boolean): ResolvedScan {
+    const now = this.deps.now ?? Date.now
+    if (!force && this.resolved && now() - this.resolved.snapshot.scannedAt < this.cacheMs) {
+      return this.resolved
+    }
+    const resolved = this.scan()
+    this.resolved = resolved
+    return resolved
+  }
+
+  /**
+   * 停止一个归属明确的服务：重新扫描并校验归属后，先 SIGTERM，宽限期后仍未退出
+   * 再 SIGKILL。找不到目标 → SERVICE_NOT_FOUND；无法安全结束 → SERVICE_NOT_OWNED。
+   */
+  async stop(input: ServiceStopInput): Promise<ServiceStopResult> {
+    const pid = Number((input as ServiceStopInput | null)?.pid)
+    if (!Number.isInteger(pid) || pid <= 0) throw new ServiceStopError('SERVICE_NOT_FOUND')
+    const resolved = this.load(true)
+    const target = resolved.targets.get(pid)
+    if (!target) throw new ServiceStopError('SERVICE_NOT_FOUND')
+    const plan = planStop(target, resolved.processes)
+    if (!plan || plan.pids.length === 0) throw new ServiceStopError('SERVICE_NOT_OWNED')
+
+    const signal = this.deps.signal ?? defaultSignal
+    const alivePids = this.deps.alivePids ?? defaultAlivePids
+    const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+    const graceMs = this.deps.stopGraceMs ?? 900
+
+    try {
+      signal(plan, 'SIGTERM')
+    } catch {
+      // 信号发送失败按未退出处理，由后续存活探测给出结果。
+    }
+    if (await this.waitStopped(plan.pids, alivePids, sleep, graceMs)) {
+      this.resolved = null
+      return { pid, stopped: true }
+    }
+    try {
+      signal(plan, 'SIGKILL')
+    } catch {
+      // 同上。
+    }
+    const stopped = await this.waitStopped(plan.pids, alivePids, sleep, Math.min(graceMs, 500))
+    this.resolved = null
+    return { pid, stopped }
+  }
+
+  private async waitStopped(
+    pids: readonly number[],
+    alivePids: (pids: readonly number[]) => number[],
+    sleep: (ms: number) => Promise<void>,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    if (alivePids(pids).length === 0) return true
+    const deadline = Date.now() + timeoutMs
+    const step = Math.min(100, Math.max(10, Math.floor(timeoutMs / 4)))
+    while (Date.now() < deadline) {
+      await sleep(step)
+      if (alivePids(pids).length === 0) return true
+    }
+    return alivePids(pids).length === 0
+  }
+
+  private scan(): ResolvedScan {
     const now = this.deps.now ?? Date.now
     const scannedAt = now()
-    let cells: ListenCell[]
-    let partial: boolean
+    const platform = this.deps.platform ?? process.platform
+    const exec = this.deps.exec ?? defaultExec
+
+    let cells: ListenCell[] = []
+    let partial = false
     try {
-      const scanned = scanListeningCells(this.deps.platform, this.deps.exec)
+      const scanned = scanListeningCells(platform, exec)
       cells = scanned.cells
       partial = scanned.partial
     } catch {
@@ -253,34 +579,50 @@ export class ServiceScanner {
       partial = true
     }
 
-    const ownerByPgid = new Map<number, ListeningService['owner']>()
+    let processes: ProcessInfo[] = []
+    if (cells.length > 0) {
+      let table: ProcessInfo[] | null
+      try {
+        table = this.deps.processTable
+          ? this.deps.processTable(scannedAt)
+          : scanProcessTable(platform, exec, scannedAt)
+      } catch {
+        table = null
+      }
+      if (table === null) {
+        partial = true
+      } else {
+        processes = table
+      }
+    }
+
+    const byPid = new Map<number, ProcessInfo>()
+    for (const proc of processes) byPid.set(proc.pid, proc)
+
+    // 会话归属：登记的进程组 + 启动时间校验（防 pid/pgid 复用冒名顶替）。
+    const sessionByPgid = new Map<number, ListeningService['owner']>()
     for (const session of this.deps.sessionOwners()) {
-      const title = this.deps.sessionTitle(session.sessionId)
+      const title = this.deps.sessionTitle(session.sessionId) ?? '会话'
       for (const entry of session.entries) {
         if (entry.pgid <= 1) continue
-        ownerByPgid.set(entry.pgid, {
+        if (!sessionEntryMatches(entry, processes)) continue
+        sessionByPgid.set(entry.pgid, {
           kind: 'session',
           sessionId: session.sessionId,
-          title: title ?? '会话',
+          title,
           label: entry.label,
         })
       }
     }
 
-    const pgidCache = new Map<number, number | null>()
-    const pgidOfPid = (pid: number): number | null => {
-      const cached = pgidCache.get(pid)
-      if (cached !== undefined) return cached
-      const value = this.deps.pgidOfPid ? this.deps.pgidOfPid(pid) : resolvePgid(pid)
-      pgidCache.set(pid, value)
-      return value
-    }
-
+    // 终端归属：以终端 Shell 根进程为准，监听进程沿 ppid 向上匹配。
+    const terminalByRoot = new Map<number, ListeningService['owner']>()
     for (const terminal of this.deps.terminalOwners()) {
-      if (typeof terminal.pid !== 'number' || terminal.pid <= 0) continue
-      const pgid = pgidOfPid(terminal.pid)
-      if (pgid === null) continue
-      ownerByPgid.set(pgid, {
+      if (typeof terminal.pid !== 'number' || terminal.pid <= 1) continue
+      const proc = byPid.get(terminal.pid)
+      if (!proc || proc.startedAt === null) continue
+      if (Math.abs(proc.startedAt - terminal.createdAt) > TERMINAL_START_TOLERANCE_MS) continue
+      terminalByRoot.set(terminal.pid, {
         kind: 'terminal',
         terminalId: terminal.id,
         name: terminal.name,
@@ -289,44 +631,73 @@ export class ServiceScanner {
       })
     }
 
-    const self = this.deps.selfService()
-    const assembled = assembleServices({
-      cells,
-      pgidOfPid,
-      ownerOfPgid: (pgid) => ownerByPgid.get(pgid) ?? null,
-      commandOfPid: this.deps.commandOfPid,
-      now,
-      previous: this.lastSeen,
-    })
-
-    if (self) {
-      const id = `nioma:${self.port}`
-      assembled.set(id, {
-        id,
-        ports: [self.port],
-        address: '127.0.0.1',
-        command: 'nioma',
-        pid: 0,
-        owner: { kind: 'nioma', label: self.label },
-        firstSeenAt: this.lastSeen.get(id) ?? now(),
-      })
+    const resolveOwner = (
+      pid: number,
+      proc: ProcessInfo,
+    ): { owner: ListeningService['owner']; target: Omit<ResolvedTarget, 'pid' | 'pgid'> } | null => {
+      // 1. 终端进程树：从父进程开始向上找终端根（根进程本身是 Shell，不算服务）。
+      let cursor = proc.ppid
+      for (let depth = 0; cursor > 1 && depth < MAX_ANCESTOR_DEPTH; depth += 1) {
+        const terminal = terminalByRoot.get(cursor)
+        if (terminal) return { owner: terminal, target: { terminalRootPid: cursor } }
+        const parent = byPid.get(cursor)
+        if (!parent) break
+        cursor = parent.ppid
+      }
+      // 2. Agent 会话登记的进程组。
+      const session = sessionByPgid.get(proc.pgid)
+      if (session) return { owner: session, target: { sessionPgid: proc.pgid } }
+      return null
     }
 
-    const services = [...assembled.values()].sort((a, b) => {
+    const byPidCells = mergeCellsByPid(cells)
+    const services: ListeningService[] = []
+    const targets = new Map<number, ResolvedTarget>()
+
+    for (const [pid, pidCells] of byPidCells) {
+      if (pid <= 1 || pid === process.pid) continue
+      const proc = byPid.get(pid)
+      if (!proc) continue
+      const ports = [...new Set(pidCells.map((cell) => cell.port))].sort((a, b) => a - b)
+      if (ports.length === 0) continue
+      const resolved = resolveOwner(pid, proc)
+      if (!resolved) continue
+
+      const rawCommandLine = proc.commandLine
+      const commandLine =
+        rawCommandLine.length > MAX_COMMAND_LINE
+          ? `${rawCommandLine.slice(0, MAX_COMMAND_LINE - 1)}…`
+          : rawCommandLine
+      const command = proc.name || pidCells.find((cell) => cell.command)?.command || ''
+      const address = pidCells[0]?.address ?? '*'
+      const id = `${pid}:${ports.join(',')}`
+      services.push({
+        id,
+        ports,
+        address,
+        command,
+        kind: detectServiceKind(rawCommandLine, command),
+        commandLine,
+        pid,
+        owner: resolved.owner,
+        firstSeenAt: this.lastSeen.get(id) ?? scannedAt,
+      })
+      targets.set(pid, { pid, pgid: proc.pgid, ...resolved.target })
+    }
+
+    services.sort((a, b) => {
       const left = a.ports[0] ?? 0
       const right = b.ports[0] ?? 0
       return left - right || a.pid - b.pid
     })
     this.lastSeen = new Map(services.map((service) => [service.id, service.firstSeenAt]))
 
-    return { services, partial, scannedAt }
+    return { snapshot: { services, partial, scannedAt }, targets, processes }
   }
 }
 
 /** 列出进程登记目录下所有会话的登记表并读出活动条目（死组已由 `list()` 过滤）。 */
-export function readSessionRegistries(
-  directory: string,
-): Array<{ sessionId: string; entries: Array<{ pid: number; pgid: number; label: string }> }> {
+export function readSessionRegistries(directory: string): SessionRegistrySource[] {
   if (!existsSync(directory)) return []
   let names: string[]
   try {
@@ -334,10 +705,7 @@ export function readSessionRegistries(
   } catch {
     return []
   }
-  const sessions: Array<{
-    sessionId: string
-    entries: Array<{ pid: number; pgid: number; label: string }>
-  }> = []
+  const sessions: SessionRegistrySource[] = []
   for (const name of names) {
     if (!name.endsWith('.tsv')) continue
     const sessionId = name.slice(0, -4)
@@ -348,6 +716,7 @@ export function readSessionRegistries(
       pid: entry.pid,
       pgid: entry.pgid,
       label: entry.label,
+      startedAt: entry.startedAt,
     }))
     if (entries.length > 0) sessions.push({ sessionId, entries })
   }
