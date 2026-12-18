@@ -35,6 +35,7 @@ export type SettingsSection =
   | 'schedule'
   | 'about'
   | 'usage'
+  | 'disk'
   | 'environment'
   | 'logs'
   | 'diagnostics'

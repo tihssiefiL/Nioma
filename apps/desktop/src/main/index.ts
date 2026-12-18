@@ -87,6 +87,7 @@ import { GitPrefsStore } from './services/git-prefs-store'
 import { GitService } from './services/git-service'
 import { GitMessageService } from './services/git-message'
 import { UsageService } from './services/usage-service'
+import { registerDiskIpc } from './ipc/disk'
 import { registerUsageIpc } from './ipc/usage'
 import { ProjectWatcher } from './services/project-watcher'
 import { MemoryStore } from './services/memory-store'
@@ -1357,6 +1358,7 @@ app.whenReady().then(() => {
   })
 
   registerUsageIpc(usageService)
+  registerDiskIpc(projectStore)
   registerFileIpc(projectStore, fileService)
   registerGitIpc(projectStore, gitService, gitMessages, gitPrefs, () => projectWatcher.sync(projectStore.listProjects()), sessionRunning)
 

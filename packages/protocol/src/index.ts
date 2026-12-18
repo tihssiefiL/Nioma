@@ -623,3 +623,4 @@ export type {
   UsageTotals,
   UsageWeekdayHourBucket,
 } from './usage'
+export * from './disk'

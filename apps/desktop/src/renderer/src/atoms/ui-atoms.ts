@@ -93,6 +93,24 @@ export const gitReviewFilterAtom = atom<{
   paths: Set<string>
 } | null>(null)
 
+/** 文件面板的来源视图：项目文件或对话文件，同一时间只显示一块。 */
+export type FilesSourceView = 'project' | 'conversation'
+
+function isFilesSourceView(value: unknown): value is FilesSourceView {
+  return value === 'project' || value === 'conversation'
+}
+
+/** 文件面板来源切换：纯显示偏好，走 localStorage，重启后保持。 */
+export const filesSourceViewAtom = atomWithStorage<FilesSourceView>(
+  'nioma.filesSourceView',
+  'project',
+)
+
+/** 存储里的值可能来自旧版本或被改坏：不合法就回落到项目文件，别让面板空白。 */
+export function clampFilesSourceView(value: unknown): FilesSourceView {
+  return isFilesSourceView(value) ? value : 'project'
+}
+
 /** Git 改动列表的显示方式：平铺列表或按目录树。 */
 export const gitChangeViewAtom = atom<GitChangeView>(initialGitChangeView())
 

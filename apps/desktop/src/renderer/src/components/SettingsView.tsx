@@ -18,6 +18,7 @@ import { ShortcutsPanel } from './ShortcutsPanel'
 import { SkillsPanel } from './SkillsPanel'
 import { SchedulePanel } from './SchedulePanel'
 import { DiagnosticsPanel } from './DiagnosticsPanel'
+import { DiskPanel } from './DiskPanel'
 import { UsagePanel } from './UsagePanel'
 import { TerminalPreferencesPanel } from './TerminalPreferencesPanel'
 import { GitPreferencesPanel } from './GitPreferencesPanel'
@@ -62,6 +63,7 @@ const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: 
     label: '系统',
     items: [
       { id: 'usage', label: '用量统计' },
+      { id: 'disk', label: '磁盘管理' },
       { id: 'environment', label: '环境检查' },
       { id: 'logs', label: '日志管理' },
       { id: 'diagnostics', label: '诊断' },
@@ -184,6 +186,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
           {section === 'schedule' ? <SchedulePanel /> : null}
           {section === 'about' ? <AboutPanel /> : null}
           {section === 'usage' ? <UsagePanel /> : null}
+          {section === 'disk' ? <DiskPanel /> : null}
           {section === 'environment' ? <EnvironmentPanel /> : null}
           {section === 'logs' ? <TerminalLogsPanel /> : null}
           {section === 'diagnostics' ? <DiagnosticsPanel /> : null}

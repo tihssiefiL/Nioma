@@ -49,6 +49,8 @@ import {
   sidePanelTabAtom,
   pageViewStateAtom,
   setPageViewStateAtom,
+  filesSourceViewAtom,
+  clampFilesSourceView,
   sidePanelWidthAtom,
   sidebarWidthAtom,
   type SidePanelTab,
@@ -66,6 +68,7 @@ import { GitTab } from './GitTab'
 import { TodoTab } from './TodoTab'
 import { MemoryTab } from './MemoryTab'
 import { FilesTab } from './FilesTab'
+import { FilesSourceSwitch } from './FilesSourceSwitch'
 import { ProjectSkills } from './ProjectSkills'
 import { ShellPanel } from './ShellPanel'
 import { PagePanel } from './PagePanel'
@@ -118,6 +121,9 @@ export function SidePanel(): React.JSX.Element | null {
   const savedCollapsed = useAtomValue(savedSidePanelCollapsedAtom)
   const [collapsed, setCollapsed] = useAtom(sidePanelCollapsedAtom)
   const [tab, setTab] = useAtom(sidePanelTabAtom)
+  // 文件面板来源：项目文件或对话文件。存储值可能被改坏，读取时夹到合法区间。
+  const [filesSourceViewStored, setFilesSourceView] = useAtom(filesSourceViewAtom)
+  const filesSourceView = clampFilesSourceView(filesSourceViewStored)
   // 标签 / 折叠 / 打开的预览标签都写回 ui.json；首帧跳过（值刚读回来）。
   usePrefsSync(tab, (value) => {
     void window.nioma.ui.set({ sidePanelTab: value }).catch(() => undefined)
@@ -367,8 +373,20 @@ export function SidePanel(): React.JSX.Element | null {
           hidden={activePreview !== null || activeTab !== 'files'}
         >
           <div className="side-files">
-            {mode === 'agent' ? <FilesTab /> : null}
-            <ConversationFiles />
+            {mode === 'agent' ? (
+              <>
+                <FilesSourceSwitch value={filesSourceView} onChange={setFilesSourceView} />
+                {/* 两个 section 都保持常驻挂载：切走再切回来不丢目录展开/附件加载状态。 */}
+                <div className="side-file-slot" hidden={filesSourceView !== 'project'}>
+                  <FilesTab />
+                </div>
+                <div className="side-file-slot" hidden={filesSourceView !== 'conversation'}>
+                  <ConversationFiles />
+                </div>
+              </>
+            ) : (
+              <ConversationFiles />
+            )}
           </div>
         </div>
 

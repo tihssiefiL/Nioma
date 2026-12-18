@@ -294,6 +294,13 @@ declare global {
           subPath?: string,
         ): Promise<void>
       }
+      disk: {
+        scan(): Promise<import("@nioma/protocol").DiskReport>
+        open(id: string): Promise<boolean>
+        reveal(id: string): Promise<boolean>
+        trash(ids: string[]): Promise<import('@nioma/protocol').DiskTrashResult>
+        undo(id: string): Promise<number>
+      }
       usage: {
         /** 读取用量统计快照（只读聚合，主进程计算）。 */
         summary(query: UsageQuery): Promise<UsageSummary>
@@ -308,7 +315,7 @@ declare global {
         export(): Promise<{ saved: boolean; path?: string }>
       }
       services: {
-        /** 当前启动的服务与监听端口（只含 Nioma 自己启动的进程组）。 */
+        /** 当前启动的服务与监听端口（Agent 会话、内置终端与外部程序，外部不可停止）。 */
         list(): Promise<ServicesSnapshot>
         /** 停止一个服务：主进程重新校验归属后结束对应进程（组）。 */
         stop(input: ServiceStopInput): Promise<ServiceStopResult>

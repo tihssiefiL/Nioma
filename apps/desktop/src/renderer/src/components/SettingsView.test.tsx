@@ -82,6 +82,7 @@ describe('buildSectionGroups', () => {
       'analysis',
       'schedule',
       'usage',
+      'disk',
       'environment',
       'logs',
       'diagnostics',
@@ -280,4 +281,64 @@ it('filters logs and exports only the selected type', async () => {
   expect(exportLogs).toHaveBeenCalledWith('MAVEN_NOT_FOUND')
   fireEvent.click(screen.getByRole('button', { name: '打开日志目录' }))
   await waitFor(() => expect(openLogs).toHaveBeenCalledOnce())
+})
+
+it('filters disk files by type and requires confirmation before cleanup', async () => {
+  const trash = vi.fn(async () => 1)
+  const open = vi.fn(async () => true)
+  const reveal = vi.fn(async () => true)
+  installBridge({ disk: { open, reveal, trash, scan: async () => ({
+    skipped: 0,
+    groups: [{ projectId: 'p', project: '项目', sessionId: 's', title: '设计', files: [
+      { fileId: 'token', path: 'generated/logo.png', source: '生成文件', bytes: 1024, modified: 1, trashId: 'token' },
+      { fileId: 'log', path: 'events.jsonl', source: '会话数据', bytes: 2048, modified: 1 },
+    ] }],
+  }) } })
+  getDefaultStore().set(settingsSectionAtom, 'disk')
+  renderSettings()
+  expect(await screen.findByText('3.0 KB')).toBeTruthy()
+  expect(screen.getByText('events.jsonl')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: /图片/ }))
+  expect(screen.queryByText('events.jsonl')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '在资源管理器中显示' }))
+  fireEvent.click(screen.getByRole('button', { name: '用默认应用打开' }))
+  expect(reveal).toHaveBeenCalledWith('token')
+  expect(open).toHaveBeenCalledWith('token')
+  expect(await screen.findByText('已请求默认应用打开文件')).toBeTruthy()
+  open.mockResolvedValueOnce(false)
+  fireEvent.click(screen.getByRole('button', { name: '用默认应用打开' }))
+  expect(open).toHaveBeenCalledTimes(2)
+  expect(await screen.findByText('无法打开文件')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: '移到废纸篓' }))
+  expect(await screen.findByText('移到废纸篓？')).toBeTruthy()
+  expect(trash).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: '取消' }))
+  expect(trash).not.toHaveBeenCalled()
+})
+
+it('lists each eligible cache file and its size before moving the batch', async () => {
+  const trash = vi.fn(async () => ({ moved: 2, bytes: 60, undoId: 'batch' }))
+  const undo = vi.fn(async () => 2)
+  installBridge({ disk: { trash, undo, scan: async () => ({
+    skipped: 0,
+    groups: [{ projectId: 'shared', project: '共享数据', sessionId: '', title: '', files: [
+      { fileId: 'a', path: 'spill/run/a.txt', source: '工具缓存', bytes: 40, modified: 1, trashId: 'a' },
+      { fileId: 'b', path: 'spill/run/b.txt', source: '工具缓存', bytes: 20, modified: 2, trashId: 'b' },
+      { fileId: 'c', path: 'spill/run/c.txt', source: '工具缓存', bytes: 10, modified: Date.now() },
+    ] }],
+  }) } })
+  getDefaultStore().set(settingsSectionAtom, 'disk')
+  renderSettings()
+  fireEvent.click(await screen.findByRole('button', { name: /清理旧缓存/ }))
+  const list = await screen.findByRole('list', { name: '待清理文件' })
+  expect(list.textContent).toMatch(/a.txt.*40 B.*b.txt.*20 B/)
+  expect(list.textContent).not.toContain('c.txt')
+  expect(screen.getByText(/共 60 B/)).toBeTruthy()
+  expect(trash).not.toHaveBeenCalled()
+  fireEvent.click(list.closest('[role="dialog"]')!.querySelector('button.ui-button-danger')!)
+  await waitFor(() => expect(trash).toHaveBeenCalledWith(['a', 'b']))
+  expect(await screen.findByText('已移到废纸篓 · 2 个文件 · 60 B')).toBeTruthy()
+  fireEvent.click(await screen.findByRole('button', { name: '撤回' }))
+  expect(undo).toHaveBeenCalledWith('batch')
+  expect(await screen.findByText('已撤回，2 个文件已恢复到原位置')).toBeTruthy()
 })

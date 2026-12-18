@@ -19,6 +19,7 @@ import {
   REFERENCE_IPC,
   DIAGNOSTICS_IPC,
   USAGE_IPC,
+  DISK_IPC,
   UPDATE_IPC,
   SCHEDULE_IPC,
   SCHEDULE_PUSH,
@@ -314,6 +315,13 @@ const api = {
       }
     },
   },
+  disk: {
+    scan: () => ipcRenderer.invoke(DISK_IPC.scan),
+    open: (id: string) => ipcRenderer.invoke(DISK_IPC.open, id),
+    reveal: (id: string) => ipcRenderer.invoke(DISK_IPC.reveal, id),
+    undo: (id: string) => ipcRenderer.invoke(DISK_IPC.undo, id),
+    trash: (ids: string[]) => ipcRenderer.invoke(DISK_IPC.trash, ids),
+  },
   usage: {
     summary: (query: UsageQuery): Promise<UsageSummary> =>
       ipcRenderer.invoke(USAGE_IPC.SUMMARY, query),
@@ -329,7 +337,7 @@ const api = {
       ipcRenderer.invoke(DIAGNOSTICS_IPC.EXPORT),
   },
   services: {
-    /** 当前启动的服务与监听端口（只含 Agent 会话与内置终端启动的进程）。 */
+    /** 当前启动的服务与监听端口（Agent 会话、内置终端与外部程序，外部不可停止）。 */
     list: (): Promise<import('@nioma/protocol').ServicesSnapshot> =>
       ipcRenderer.invoke(SERVICES_IPC.LIST),
     /** 停止一个服务：主进程重新校验归属后结束对应进程（组）。 */
