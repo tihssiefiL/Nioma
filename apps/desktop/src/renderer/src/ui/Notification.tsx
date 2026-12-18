@@ -26,6 +26,9 @@ export interface NotificationInput {
   pauseOnHover?: boolean
   /** 进度条单独的时长：卡片可以比操作窗口停留更久，条只反映可操作的剩余时间。 */
   progressMs?: number
+  /** 进度条的重启键：配合 update 改变它可以让条以新的 progressMs 重新起跑
+   * （如撤回过期后改显示卡片剩余停留时间）。 */
+  progressKey?: number
 }
 
 export interface AppNotification extends NotificationInput {
@@ -207,7 +210,7 @@ function NotificationCard({ item }: { item: AppNotification }): React.JSX.Elemen
       </button>
       {item.durationMs > 0 ? (
         <span
-          key={item.createdAt}
+          key={item.progressKey ?? item.createdAt}
           className="ui-notify-progress"
           style={{ animationDuration: `${item.progressMs ?? item.durationMs}ms` }}
           aria-hidden="true"

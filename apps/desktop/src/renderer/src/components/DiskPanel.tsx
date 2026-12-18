@@ -80,6 +80,9 @@ export function DiskPanel(): React.JSX.Element {
             notify.update(id, {
               description: '撤回已过期，同名文件不会覆盖。可在系统废纸篓中手动恢复。',
               action: { label: '打开废纸篓', onClick: () => void window.nioma.disk.openTrash() },
+              // 过期后进度条重启，显示卡片剩余的停留时间（总时长减去撤回窗口）。
+              progressMs: 60000 - UNDO_WINDOW_MS,
+              progressKey: Date.now(),
             })
           }, UNDO_WINDOW_MS)
         }

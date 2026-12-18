@@ -203,8 +203,11 @@ describe('notify', () => {
     const items = getDefaultStore().get(notificationsAtom)
     expect(items[0]?.progressMs).toBe(5000)
     expect(items[0]?.pauseOnHover).toBe(false)
-    notify.update(id, { title: '撤回已过期' })
-    expect(getDefaultStore().get(notificationsAtom)[0]?.title).toBe('撤回已过期')
+    notify.update(id, { title: '撤回已过期', progressMs: 55000, progressKey: 2 })
+    const updated = getDefaultStore().get(notificationsAtom)[0]
+    expect(updated?.title).toBe('撤回已过期')
+    expect(updated?.progressMs).toBe(55000)
+    expect(updated?.progressKey).toBe(2)
     notify.update('missing', { title: 'no-op' })
     expect(getDefaultStore().get(notificationsAtom)).toHaveLength(1)
     notify.info({ title: '普通通知' })
