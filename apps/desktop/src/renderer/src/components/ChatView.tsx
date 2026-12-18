@@ -846,8 +846,10 @@ export function ChatView(): React.JSX.Element {
     const element = scrollRef.current
     if (!element) return
     const nearBottom = isNearBottom(element.scrollTop, element.scrollHeight, element.clientHeight)
-    followOutputRef.current = nearBottom
-    setShowJump(!nearBottom)
+    if (followOutputRef.current !== nearBottom) {
+      followOutputRef.current = nearBottom
+      setShowJump(!nearBottom)
+    }
     // 贴着底部时不记位置（下次启动自然回到底部）；只有用户往回翻了才记。
     if (activeSessionId) {
       rememberScrollPosition(activeSessionId, nearBottom ? null : element.scrollTop)
@@ -1416,6 +1418,28 @@ export function ChatView(): React.JSX.Element {
   const messageState = useMemo(() => messages
     .map((message) => `${message.role}:${message.text.length}:${message.status ?? 'none'}`)
     .join(','), [messages])
+  // 首次排版后才允许跳过屏外内容，保证按像素恢复阅读位置时有真实行高。
+  // 共用一个观察器，流式更新时不重新测量已完成的历史消息。
+  const measureHistoryRow = useMemo(() => {
+    if (typeof ResizeObserver === 'undefined') return undefined
+    const observer = new ResizeObserver(entries => {
+      for (const { target, contentRect } of entries) {
+        if (!(target instanceof HTMLElement) || contentRect.height <= 0) continue
+        observer.unobserve(target)
+        target.style.setProperty('--message-height', `${contentRect.height}px`)
+        target.classList.add('measured-history')
+      }
+    })
+    return (row: HTMLElement | null) => {
+      if (!row) return
+      observer.observe(row)
+      return () => {
+        observer.unobserve(row)
+        row.classList.remove('measured-history')
+        row.style.removeProperty('--message-height')
+      }
+    }
+  }, [])
   const historyRows = useMemo(() => {
     function renderMessageActions(message: ChatMessage): React.JSX.Element {
       const busy = status === 'streaming'
@@ -1484,6 +1508,7 @@ export function ChatView(): React.JSX.Element {
     return messages.map((message) => (
       <article
         key={message.id}
+        ref={message.status === 'streaming' ? undefined : measureHistoryRow}
         className={`message ${message.role}`}
         data-message-id={message.id}
         data-message-role={message.role}
@@ -1638,7 +1663,7 @@ export function ChatView(): React.JSX.Element {
   }, [
     messages, turnNumbers, toolSteps, thinkingBusyId, activeSessionId, consulting,
     activeProject, byPath, external, reverting, status, elapsedSeconds, copied, forking,
-    rewinding, changedFileMenu,
+    rewinding, changedFileMenu, measureHistoryRow,
   ])
 
   return (

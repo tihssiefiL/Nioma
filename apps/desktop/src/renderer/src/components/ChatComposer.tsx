@@ -131,6 +131,17 @@ export function ChatComposer({
   const mirrorRef = useRef<HTMLDivElement>(null)
   const compositionActiveRef = useRef(false)
   const compositionEndedAtRef = useRef<number | null>(null)
+  // 组合输入由浏览器维护。只在切换草稿或外部修改正文时回写，
+  // 普通输入时避免重复设置 value，保留原生选区、撤销栈和 IME 候选。
+  useLayoutEffect(() => {
+    compositionActiveRef.current = false
+    compositionEndedAtRef.current = null
+  }, [draftKey])
+  useLayoutEffect(() => {
+    const node = textareaRef.current
+    if (node && node.value !== input) node.value = input
+  }, [draftKey, input, textareaRef])
+
   const escapedTokenRef = useRef<string | null>(null)
 
   // 侧栏「引用到输入框」：追加 `@相对路径` 并聚焦。只有 Agent 模式（有绑定项目）才有意义，
@@ -684,10 +695,11 @@ export function ChatComposer({
             spellCheck={false}
             onSelect={event => alignSelection(event.currentTarget)}
             onBeforeInput={event => alignSelection(event.currentTarget)}
-            value={input}
             disabled={compacting}
             onChange={(event) => {
               recordComposerInput(event.timeStamp, messageCount, compositionActiveRef.current, running)
+              // 有镜像层时原生文字透明，仍需实时同步引用与正文。
+              if (compositionActiveRef.current && !mirrorRef.current) return
               updateFromText(event.target.value, event.target.selectionStart ?? 0)
             }}
             onScroll={(event) => syncMirrorScroll(event.currentTarget)}
@@ -696,12 +708,15 @@ export function ChatComposer({
               compositionActiveRef.current = true
               compositionEndedAtRef.current = null
             }}
-            onCompositionEnd={() => {
+            onCompositionEnd={event => {
               compositionActiveRef.current = false
               compositionEndedAtRef.current = performance.now()
+              const node = event.currentTarget
+              if (node.value !== input) updateFromText(node.value, node.selectionStart)
             }}
             onKeyDown={(event) => {
-              if (!event.nativeEvent.isComposing) alignSelection(event.currentTarget)
+              if (event.nativeEvent.isComposing || compositionActiveRef.current) return
+              alignSelection(event.currentTarget)
               if (
                 event.key === 'Enter' &&
                 isImeConfirmationKey({

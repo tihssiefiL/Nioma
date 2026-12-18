@@ -1597,6 +1597,12 @@ button.danger:hover {
   max-width: 100%;
 }
 
+/* 保留正文 DOM 供搜索、选区和轮次跳转使用。首次实测后由浏览器记住最新高度。 */
+.messages > .message.measured-history {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto var(--message-height);
+}
+
 .message.user {
   flex-direction: row-reverse;
 }
