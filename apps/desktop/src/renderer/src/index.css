@@ -923,9 +923,8 @@ button.danger:hover {
   justify-content: space-between;
   gap: 20px;
   margin-bottom: 16px;
-  /* 与 chat-header 同一套隐藏标题栏约定：面板头部空白区可拖动窗口，
-     内部按钮等控件保持可点击。 */
-  -webkit-app-region: drag;
+  /* 不设 app-region: drag：头部在滚动容器内部，drag 区会吞掉滚轮事件，
+   * 指针悬在卡片标题上就滑不动页面（拖动窗口交给真正的标题栏）。 */
 }
 
 .settings-block-header button,
@@ -955,17 +954,8 @@ button.danger:hover {
   min-width: 0;
 }
 
-/* 子页头部（如 MCP/渠道表单）同样可拖动，返回链接保持可点击。 */
-.settings-content .settings-header {
-  -webkit-app-region: drag;
-}
-
-.settings-content .settings-header button,
-.settings-content .settings-header input,
-.settings-content .settings-header select,
-.settings-content .settings-header a {
-  -webkit-app-region: no-drag;
-}
+/* 子页头部同在滚动容器内：也不能 drag，否则悬在头部上滚轮被吞。
+   子页内容一般不长，但拖动窗口的职责仍交给真正的标题栏。 */
 
 .settings-block-header h2 {
   margin: 0 0 6px;
