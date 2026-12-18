@@ -4849,22 +4849,33 @@ body.is-resizing .workspace {
 
 .composer-mirror .mention-pill {
   --ref-color: var(--text-secondary);
-  background: color-mix(in srgb, var(--ref-color) var(--mention-fill), var(--bg-input));
+  /* 底色改由 ::before 绝对定位绘制：它不参与行内布局，可以自由向两侧伸出、
+     并在端点少伸一点，底色与文字/相邻标签的间隙就不再受字体宽度的限制。
+     盒子自身保持透明，不改任何 margin/padding，镜像层与 textarea 的逐字对齐不受影响。 */
+  position: relative;
+  z-index: 0;
+}
+
+.composer-mirror .mention-pill::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  /* 上/下 1px、左侧伸 5px 包住图标，右侧伸 3px；再各收 3px 当作与
+     后面文字 / 相邻标签的间隙。 */
+  inset: 1px -3px 1px -5px;
   /* 圆角 6px：小胶囊的圆角，不做成两端全圆（那样太圆）。 */
   border-radius: 6px;
-  /* 镜像层要和 textarea 逐字对齐，不能加真正的外边距（会推后后面的文字），
-     只能用「内边距 + 等量负外边距」把底色撑开。左边 5px 给图标留空，右边 3px，
-     再大就会把后面的文字吞进胶囊。 */
-  padding: 1px 3px 1px 5px;
-  margin-left: -5px;
-  margin-right: -3px;
-  box-decoration-break: clone;
+  background: color-mix(in srgb, var(--ref-color) var(--mention-fill), var(--bg-input));
+}
+
+.composer-mirror .mention-pill[data-selected]::before {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-input));
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .composer-mirror .mention-pill[data-image-id] {
   --ref-color: var(--code-literal);
   /* 换行片段、内边距与子图标共用同一热区。 */
-  position: relative;
   z-index: 2;
   pointer-events: auto;
 }
