@@ -28,6 +28,7 @@
   --bg-active: #1f2632;
   --bg-user-message: #1b2433;
   --bg-chip: #232a36;
+  --mention-fill: 24%;
   --bg-warn-soft: #2a2416;
   --bg-info-soft: #16242a;
   /* 选中/高亮底纹：accent 的低饱和铺底，浅色下不能压过文字。 */
@@ -132,6 +133,7 @@
   --bg-active: #d8dee9;
   --bg-user-message: #e8effc;
   --bg-chip: #e9ecf1;
+  --mention-fill: 12%;
   --bg-warn-soft: #fdf3d7;
   --bg-info-soft: #e0f0fa;
   /* 选中/高亮底纹：accent 的低饱和铺底，浅色下不能压过文字。 */
@@ -263,7 +265,8 @@ select {
   flex-direction: column;
   width: var(--sidebar-width, 220px);
   flex: 0 0 var(--sidebar-width, 220px);
-  padding: 0 14px 18px;
+  /* 底部不再留 18px：footer 要对齐右侧 30px 的状态栏，留白改由 footer 内部撑出。 */
+  padding: 0 14px 0;
   border-right: 1px solid var(--border-sidebar);
   background: var(--bg-sidebar);
 }
@@ -4837,14 +4840,15 @@ body.is-resizing .workspace {
   position: absolute;
   left: 50%;
   top: 50%;
-  transform: translate(-50%, -50%);
-  width: 0.92em;
-  height: 0.92em;
+  /* 向左偏一点：图标比透明的 @ 字符宽，居中会盖到后面的文件名，留出图标与名字的间隙。 */
+  transform: translate(calc(-50% - 0.08em), -50%);
+  width: 0.9em;
+  height: 0.9em;
 }
 
 .composer-mirror .mention-pill {
   --ref-color: var(--text-secondary);
-  background: color-mix(in srgb, var(--ref-color) 12%, var(--bg-input));
+  background: color-mix(in srgb, var(--ref-color) var(--mention-fill), var(--bg-input));
   border-radius: 5px;
   padding-block: 1px;
   box-decoration-break: clone;
@@ -4869,9 +4873,6 @@ body.is-resizing .workspace {
 }
 
 .mention-symbol.mention-preview > svg {
-  inset-block: 0;
-  margin-block: auto;
-  transform: translateX(-50%);
   width: 0.8em;
   height: 0.8em;
 }
@@ -6265,13 +6266,18 @@ body.is-resizing .workspace {
 }
 
 /* --- Sidebar footer: gear / theme / bell at bottom-left --- */
+/* 高度与 .git-statusbar 的 30px 对齐：左右两条底栏落在同一条水平线上。 */
 .sidebar-footer {
   margin-top: auto;
   display: flex;
   align-items: center;
   /* 三个图标按钮归成一组：间距比原来的“图标 + 状态文字”小，读起来是一条工具条。 */
   gap: 2px;
-  padding: 10px 4px 0;
+  box-sizing: border-box;
+  height: 30px;
+  /* 顶部留 0：32px 的图标按钮居中后就是 0 上下各 4px 的视觉呼吸，
+     再塞 padding-top 会把 30px 撑破。 */
+  padding: 0 4px;
   border-top: 1px solid var(--border-soft);
 }
 
@@ -6501,6 +6507,10 @@ body.is-resizing .workspace {
 /* 更新红点角标：绝对定位贴在设置齿轮右上角；导航项内是行内小圆点。 */
 .sidebar-footer .icon-button {
   position: relative;
+  /* 30px 栏里放 32px 按钮会顶出上下边界，压到 28px 留出上下各 1px。
+     必须排在 .icon-button 之后：权重相同，否则 32px 会赢。 */
+  width: 28px;
+  height: 28px;
 }
 
 .update-badge-dot {
