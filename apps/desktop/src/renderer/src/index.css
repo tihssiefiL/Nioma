@@ -274,6 +274,9 @@ select {
 /* Hidden-titlebar chrome: full-bleed drag strip parking the traffic lights;
    double-click zooms like a native title bar. */
 .titlebar-drag {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
   height: 44px;
   /* 顶部红绿灯让位条不许被压缩：窗口高度不足时若允许收缩，
      侧栏/设置页第一行控件会顶到 macOS 红绿灯下面。 */
@@ -292,7 +295,11 @@ select {
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
-  padding: 0 6px 18px;
+  padding: 0 6px;
+}
+
+.brand-row + .projects {
+  margin-top: 4px;
 }
 
 .mode-switch {
@@ -1499,25 +1506,36 @@ button.danger:hover {
 
 .chat-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 22px 32px 14px;
+  padding: 8px 32px;
   border-bottom: 1px solid var(--border-soft);
   -webkit-app-region: drag;
 }
 
 .chat-heading {
+  display: flex;
+  align-items: baseline;
   min-width: 0;
 }
 
 .chat-header h1 {
-  margin: 0 0 4px;
-  font-size: 22px;
+  flex: none;
+  margin: 0;
+  font-size: 16px;
   letter-spacing: -0.01em;
 }
 
+.chat-header p::before {
+  content: "-";
+  margin-inline: 8px;
+}
+
 .chat-header p {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   margin: 0;
   font-size: 12px;
 }
@@ -4792,7 +4810,7 @@ body.is-resizing .workspace {
   min-width: 0;
   min-height: 44px;
   max-height: 200px;
-  padding: 4px 2px;
+  padding: 5px 6px;
   overflow-y: auto;
   border: 0;
   background: transparent;
@@ -4819,7 +4837,7 @@ body.is-resizing .workspace {
   position: absolute;
   inset: 0;
   overflow: hidden;
-  padding: 4px 2px;
+  padding: 5px 6px;
   color: var(--text);
   font: inherit;
   line-height: 1.55;
@@ -4858,31 +4876,24 @@ body.is-resizing .workspace {
 
 .composer-mirror .mention-pill {
   --ref-color: var(--text-secondary);
-  /* 底色改由 ::before 绝对定位绘制：它不参与行内布局，可以自由向两侧伸出、
-     并在端点少伸一点，底色与文字/相邻标签的间隙就不再受字体宽度的限制。
-     盒子自身保持透明，不改任何 margin/padding，镜像层与 textarea 的逐字对齐
-     不受影响。首行标签的 ::before 左外伸 5px 会伸进镜像层 padding 区域，
-     那里不会被 overflow:hidden 裁切，左缘完整。 */
   position: relative;
-  z-index: 0;
-}
-
-.composer-mirror .mention-pill::before {
-  content: '';
-  position: absolute;
-  z-index: -1;
-  /* 上/下 1px；左伸 5px 包住图标（镜像层自身有 2px 横向 padding，
-     首行标签的外伸不会超出裁剪区），右伸 3px；左右各收 3px 当作与
-     后面文字 / 相邻标签的间隙。 */
-  inset: 1px -3px 1px -5px;
-  /* 圆角 6px：小胶囊的圆角，不做成两端全圆（那样太圆）。 */
-  border-radius: 6px;
+  /* 用行内背景逐行绘制，负外边距抵消内边距，保持与 textarea 等宽。 */
+  padding: 1px 4px 1px 5px;
+  margin-inline: -5px -4px;
+  border-radius: 3px;
+  box-decoration-break: clone;
   background: color-mix(in srgb, var(--ref-color) var(--mention-fill), var(--bg-input));
 }
 
-.composer-mirror .mention-pill[data-selected]::before {
-  background: color-mix(in srgb, var(--accent) 18%, var(--bg-input));
-  box-shadow: inset 0 0 0 1px var(--accent);
+/* 普通 @路径 之间只有一个空格，两层同步为标签边距和间隔预留宽度。 */
+.composer-input:has(.mention-pill.is-plain) > :is(.composer-mirror, textarea) {
+  word-spacing: 0.65em;
+}
+
+/* 带引号的引用已由隐藏的括号留出空间。 */
+.composer-mirror .mention-pill.is-quoted {
+  padding-inline: 0;
+  margin-inline: 0;
 }
 
 .composer-mirror .mention-pill[data-image-id] {
@@ -5811,8 +5822,8 @@ body.is-resizing .workspace {
 /* 聊天列随两侧面板变化，输入卡片按自身可用宽度分级收紧。 */
 @container chat (max-width: 680px) {
   .chat-header, .messages, .composer { padding-inline: 18px; }
-  .chat-header { gap: 8px; padding-block: 16px 12px; }
-  .chat-header h1, .chat-empty .chat-greeting { font-size: 19px; }
+  .chat-header { gap: 8px; }
+  .chat-empty .chat-greeting { font-size: 19px; }
   .chat-header-actions { gap: 2px; }
   .messages .chat-empty { padding: 24px 14px; border: 0; }
   .chat-empty .chat-tip { border-radius: 12px; line-height: 1.6; }
@@ -5880,7 +5891,93 @@ body.is-resizing .workspace {
   gap: 8px;
   min-height: 0;
   padding: 8px;
-  overflow: auto;
+  /* 切换来源时内容高度会变：交给每个 section 内部自己滚，整列不出现/
+     消失滚动条，否则切换器会跟着宽度重排上下跳动。 */
+  overflow: hidden;
+}
+
+/* 文件面板顶部的来源切换：项目文件 / 对话文件，同一时间只显示一块。 */
+.files-source-switch {
+  position: relative;
+  flex: none;
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  isolation: isolate;
+}
+
+/* 滑块：盖在当前选中项上，切换时平移过去。宽度对应单侧按钮，
+   偏移由容器上的 --files-source-index 驱动。 */
+.files-source-thumb {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc((100% - 8px) / 2);
+  border-radius: 6px;
+  background: var(--bg-active);
+  transform: translateX(calc((100% + 2px) * var(--files-source-index, 0)));
+  transition: transform 0.18s ease;
+  z-index: 0;
+}
+
+.files-source-switch button {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-nav);
+  font-size: 12px;
+  z-index: 1;
+}
+
+.files-source-switch button:hover {
+  color: var(--text);
+}
+
+.files-source-switch button.active {
+  color: var(--text-active);
+}
+
+/* 两个来源各占一个插槽，隐藏态必须真正不占位，可见的那块才能占满面板高度。 */
+.side-file-slot {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.side-file-slot[hidden] {
+  display: none;
+}
+
+/* 切换来源时可见区块轻微下滑淡入：硬切会让人觉得标题文字上下跳。 */
+@keyframes files-source-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.side-file-slot:not([hidden]) {
+  min-height: 0;
+  overflow: hidden;
+  animation: files-source-enter 0.16s ease-out;
+}
+
+/* 插槽里只剩可见的那一块：不再需要堆叠时的最小高度，直接占满插槽。 */
+.side-file-slot > .side-file-section {
+  flex: 1;
 }
 
 .side-file-section {
@@ -6030,6 +6127,10 @@ body.is-resizing .workspace {
   border-bottom: 1px solid var(--border-soft);
   color: var(--text-secondary);
   font-size: 11px;
+  /* 两个文件区块的标题行右侧内容不同（图标按钮 vs 文字按钮），
+     行高差一两像素；钉住最小高度，切换来源时标题不上下跳动。 */
+  min-height: 36px;
+  box-sizing: border-box;
 }
 
 .side-file-heading .muted {
@@ -12019,137 +12120,6 @@ body.is-resizing .workspace {
   font-size: 12px;
 }
 
-.service-panel-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  color: var(--text-secondary);
-  font-size: 11px;
-}
-
-.service-panel-count {
-  color: var(--text-dim);
-  font-variant-numeric: tabular-nums;
-}
-
-.service-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  max-height: 320px;
-  overflow-y: auto;
-}
-
-.service-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  border-radius: 6px;
-}
-
-.service-row:hover {
-  background: var(--bg-hover);
-}
-
-.service-panel .service-row-main,
-.service-panel .service-stop {
-  height: auto;
-  border: 0;
-  background: transparent;
-}
-
-.service-panel .service-row-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  justify-content: flex-start;
-  padding: 6px;
-  gap: 3px;
-  text-align: left;
-  color: var(--text-body);
-  cursor: pointer;
-}
-
-.service-panel .service-row-main:hover:not(:disabled) {
-  background: transparent;
-  color: var(--text);
-}
-
-.service-row-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.service-kind {
-  flex: none;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--bg-chip);
-  color: var(--text);
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.service-ports {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-body);
-  font-variant-numeric: tabular-nums;
-}
-
-.service-row-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  color: var(--text-dim);
-  font-size: 11px;
-}
-
-.service-origin {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.service-origin-session { color: var(--accent); }
-.service-origin-terminal { color: var(--text-secondary); }
-
-.service-command {
-  margin-left: auto;
-  flex: none;
-  color: var(--text-dim);
-  font-size: 11px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.service-panel .service-stop {
-  flex: none;
-  padding: 4px 8px;
-  border-radius: 5px;
-  color: var(--dot-failed);
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-.service-panel .service-stop:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--danger-text);
-}
-
-.service-panel-foot {
-  color: var(--text-dim);
-  font-size: 11px;
-}
 .workspace-pending {
   min-width: 15px;
   padding: 0 4px;

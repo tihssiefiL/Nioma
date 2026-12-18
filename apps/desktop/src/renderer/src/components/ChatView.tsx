@@ -2388,7 +2388,7 @@ export function ChatView(): React.JSX.Element {
                       data-selected={part.start === selectedTag || undefined}
                       onMouseDown={part.imageId ? event => event.preventDefault() : undefined}
                       onClick={part.imageId ? () => previewInlineImage(part.imageId) : undefined}
-                      className={part.kind === 'ref' ? 'mention-pill' : 'mention-pill is-broken'}
+                      className={part.kind === 'broken' ? 'mention-pill is-broken' : /^@[「【]/.test(part.text) ? 'mention-pill is-quoted' : 'mention-pill is-plain'}
                     >
                       {part.kind === 'broken' ? part.text : <InlineFileLabel text={part.text} dir={part.dir} preview={!!part.imageId} />}
                     </span>
