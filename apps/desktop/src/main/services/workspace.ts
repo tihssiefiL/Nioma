@@ -59,7 +59,10 @@ export function toReal(path: string): string {
   const absolute = resolve(path)
 
   try {
-    return realpathSync(absolute)
+    // native 版在 Windows 上会展开 8.3 短路径（如 TEMP 里的 RUNNER~1）：
+    // PowerShell 等进程上报的 cwd 是系统解析后的长路径，普通 realpath 不展开
+    // 短名，前缀比对会失败把正常路径误判成越界。
+    return realpathSync.native(absolute)
   } catch {
     // Walk up to the nearest existing ancestor.
     let current = absolute
@@ -73,7 +76,7 @@ export function toReal(path: string): string {
       current = parent
 
       try {
-        const realAncestor = realpathSync(current)
+        const realAncestor = realpathSync.native(current)
         return tail.length > 0 ? join(realAncestor, ...tail) : realAncestor
       } catch {
         // keep walking up
