@@ -73,9 +73,10 @@ describe('checkForUpdate', () => {
   it('reports a newer release as available with the html_url', async () => {
     const result = await checkForUpdate({
       ...base,
-      fetchImpl: respond({ tag_name: 'v0.2.0', html_url: 'https://github.com/tihssiefiL/Nioma/releases/tag/v0.2.0' }),
+      fetchImpl: respond({ tag_name: 'v0.2.0', body: ' 新版说明 ', html_url: 'https://github.com/tihssiefiL/Nioma/releases/tag/v0.2.0' }),
     })
     expect(result.status).toBe('available')
+    expect(result.releaseNotes).toBe('新版说明')
     expect(result.latestVersion).toBe('0.2.0')
     expect(result.releasesUrl).toBe('https://github.com/tihssiefiL/Nioma/releases/tag/v0.2.0')
   })

@@ -61,6 +61,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -75,6 +78,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
-            --generate-notes
+            --notes-file "changelog/${GITHUB_REF_NAME#v}.md"
           find artifacts -type f \( -name '*.dmg' -o -name '*.exe' \) -print0 \
             | xargs -0 -I{} gh release upload "$GITHUB_REF_NAME" "{}" --repo "$GITHUB_REPOSITORY" --clobber

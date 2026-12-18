@@ -96,6 +96,7 @@ export function updateCheckDisabled(env: NodeJS.ProcessEnv = process.env): boole
 }
 
 interface ReleaseBody {
+  body?: unknown
   tag_name?: unknown
   html_url?: unknown
   draft?: unknown
@@ -152,6 +153,7 @@ export async function checkForUpdate(deps: UpdateCheckDeps): Promise<UpdateCheck
     currentVersion,
     latestVersion: latest,
     releasesUrl,
+    releaseNotes: typeof body.body === 'string' ? body.body.trim() || undefined : undefined,
     installer: pickInstallerAsset(parsed, platform, arch) ?? undefined,
   }
 }

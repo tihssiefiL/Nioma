@@ -2200,3 +2200,37 @@
 .task-center-meta time { margin-left: auto; }
 .task-center-meta [data-status] { color: var(--accent); font-weight: 600; }
 .task-center-meta [data-status="failed"] { color: var(--danger-text); }
+
+.release-entry {
+  border-top: 1px solid var(--border);
+}
+
+.release-entry > .ui-button {
+  display: flex;
+  width: 100%;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 10px;
+  height: auto;
+  flex-wrap: wrap;
+}
+
+.release-entry time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.release-notes {
+  margin: 4px 0 16px 24px;
+  color: var(--text-secondary);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.release-notes :is(h4, ul, ol, p) {
+  margin: 6px 0;
+}
+
+.release-notes :is(ul, ol) {
+  padding-left: 1.4em;
+}

@@ -72,6 +72,8 @@ export interface UpdateCheckResult {
   currentVersion: string
   /** 仅 `available` / `up-to-date` 时有值；来自 tag，去掉前缀 `v`。 */
   latestVersion?: string
+  /** 仅发现新版时提供 GitHub Release 的 Markdown 正文。 */
+  releaseNotes?: string
   /** Release 页地址：跳转用；`no-release` 时退回 releases 列表页。 */
   releasesUrl: string
   /** 有新版且 assets 里找到了本机平台的安装包时才有；找不到就退回打开 Release 页。 */

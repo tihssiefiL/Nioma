@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { getDefaultStore } from 'jotai'
 import type { DiagnosticsReport, UpdateCheckResult, UpdateDownloadPush } from '@nioma/protocol'
 import { startupUpdateAtom } from '../atoms/update-atoms'
@@ -18,6 +18,7 @@ import { AboutPanel } from './AboutPanel'
 const available: UpdateCheckResult = {
   status: 'available',
   currentVersion: '0.1.3',
+  releaseNotes: '## 新版亮点\n\n- 快速查找',
   latestVersion: '0.2.0',
   releasesUrl: 'https://github.com/tihssiefiL/Nioma/releases/tag/v0.2.0',
   installer: { name: 'Nioma-0.2.0-arm64.dmg', url: 'https://x/Nioma-0.2.0-arm64.dmg', size: 100 },
@@ -79,6 +80,18 @@ afterEach(() => {
 })
 
 describe('AboutPanel', () => {
+  it('shows bundled history offline and expands the installed version', async () => {
+    const { check } = installBridge()
+    render(<AboutPanel />)
+    const current = await screen.findByRole('button', { name: /v0.1.3.*当前版本/ })
+    expect(current.getAttribute('aria-expanded')).toBe('true')
+    expect(screen.queryByText('v0.1.4')).toBeNull()
+    const older = screen.getByRole('button', { name: /v0.1.2/ })
+    fireEvent.click(older)
+    expect(screen.getByText(/检查更新、下载安装包/)).toBeTruthy()
+    expect(check).not.toHaveBeenCalled()
+  })
+
   it('shows the startup conclusion without firing another request', async () => {
     const { check } = installBridge()
     getDefaultStore().set(startupUpdateAtom, available)
@@ -86,6 +99,7 @@ describe('AboutPanel', () => {
     render(<AboutPanel />)
 
     expect(screen.getByText(/有新版本/)).toBeTruthy()
+    expect(screen.getByText('快速查找')).toBeTruthy()
     expect(screen.getByText('0.2.0')).toBeTruthy()
     // 首帧就有结论，不必等 diagnostics 回来。
     expect(check).not.toHaveBeenCalled()

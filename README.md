@@ -190,6 +190,8 @@ bun run cold-start # 打包产物冷启动 + 真实模型单轮（需先 dist:ma
 
 ### 更新
 
+在「设置 → 关于」可以离线查看当前及历史版本的更新日志。发现新版时，同页还会显示 GitHub Release 提供的新版说明。
+
 应用内「设置 → 关于」会对比 [GitHub Releases](https://github.com/tihssiefiL/Nioma/releases) 的最新版本与当前版本，有新版时一键跳到 Releases 页或直接下载对应安装包覆盖安装。每次打开应用都会自动查一次：发现有新版本就直接停在「关于」这一页，不用自己找入口；首次安装还没配好模型的引导阶段不查。未签名应用不做静默自动更新：macOS 首次打开需右键「打开」绕过 Gatekeeper，Windows 可能触发 SmartScreen 警告，选择「仍要运行」即可。维护者发版流程见 [.github/RELEASING.md](./.github/RELEASING.md)。
 
 `bun run dev` 读写 `~/.nioma-dev`，正式安装用的 `~/.nioma` 不会被动到。`bun run dev:reset` 默认把开发目录改名备份成 `~/.nioma-dev.bak-<时间戳>` 再重启 dev，启动后没有渠道、项目、会话与偏好，走的就是全新安装的引导流程；加 `--purge` 不留备份，加 `--no-dev` 只清理不启动，`--force` 才允许动正式目录。

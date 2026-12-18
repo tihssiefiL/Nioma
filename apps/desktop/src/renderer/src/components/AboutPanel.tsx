@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useAtomValue } from 'jotai'
 import { RELEASES_URL, type UpdateCheckResult, type UpdateDownloadPush } from '@nioma/protocol'
 import { startupUpdateAtom } from '../atoms/update-atoms'
+import { Changelog, ReleaseNotes } from './Changelog'
 import { notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
 
@@ -130,7 +131,7 @@ export function AboutPanel(): React.JSX.Element {
           <p className="muted">
             本地优先的桌面 Agent：项目 → 会话 → 对话 → 工具 → 改动 → 验收。
             每次打开应用会自动检查一次更新，有新版就停在这一页。
-            检查只对比 GitHub Releases；未签名应用不做静默自动更新。
+            新版说明来自 GitHub Releases，历史更新日志可离线查看。
           </p>
         </div>
       </header>
@@ -226,6 +227,11 @@ export function AboutPanel(): React.JSX.Element {
           </div>
         </div>
       ) : null}
+
+      {update?.status === 'available' && update.releaseNotes ? (
+        <ReleaseNotes text={update.releaseNotes} />
+      ) : null}
+      <Changelog version={report?.version ?? update?.currentVersion} />
 
       <h3>项目</h3>
       <div className="settings-actions">
