@@ -67,6 +67,14 @@ const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: 
   },
 ]
 
+/** 分区 → 导航里显示的中文名；右侧顶部标题栏用同一份文案，不另写一遍。 */
+function sectionLabel(id: Section, groups: typeof SECTION_GROUPS): string {
+  for (const group of groups) {
+    for (const item of group.items) if (item.id === id) return item.label
+  }
+  return '设置'
+}
+
 interface SettingsViewProps {
   onBack: () => void
 }
@@ -147,24 +155,34 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
         </div>
       </aside>
 
-      <div className="settings-content" key={section}>
-        {section === 'appearance' ? <AppearancePanel /> : null}
-        {section === 'shortcuts' ? <ShortcutsPanel /> : null}
-        {section === 'sound' ? <TaskSoundSettings /> : null}
-        {section === 'channels' ? <ChannelsPanel /> : null}
-        {section === 'terminal' ? <TerminalPreferencesPanel /> : null}
-        {section === 'git' ? <GitPreferencesPanel /> : null}
-        {section === 'mcp' ? <McpPanel /> : null}
-        {section === 'worker' ? <WorkerPanel /> : null}
-        {section === 'memory' ? <MemoryPanel /> : null}
-        {section === 'experts' ? <ExpertPanel /> : null}
-        {section === 'analysis' ? <AnalysisBudgetPanel /> : null}
-        {section === 'skills' ? <SkillsPanel /> : null}
-        {section === 'schedule' ? <SchedulePanel /> : null}
-        {section === 'about' ? <AboutPanel /> : null}
-        {section === 'usage' ? <UsagePanel /> : null}
-        {section === 'diagnostics' ? <DiagnosticsPanel /> : null}
-        {section === 'ui' && import.meta.env.DEV ? <UiKitPreview /> : null}
+      <div className="settings-main">
+        {/* 右侧页头：写当前分区名，带底色，固定在滚动内容上方不随内容滚走。
+            同时承担窗口拖拽区——标题栏被隐藏了，右侧需要一个能按住拖窗口的地方。 */}
+        <header className="settings-content-header">
+          {/* 不用 heading 语义：面板标题已经是 h2，两个同名 heading 会让
+              findByRole('heading', { name }) 撞车。这里只是导航当前位置。 */}
+          <span className="settings-content-title">{sectionLabel(section, groups)}</span>
+        </header>
+
+        <div className="settings-content" key={section}>
+          {section === 'appearance' ? <AppearancePanel /> : null}
+          {section === 'shortcuts' ? <ShortcutsPanel /> : null}
+          {section === 'sound' ? <TaskSoundSettings /> : null}
+          {section === 'channels' ? <ChannelsPanel /> : null}
+          {section === 'terminal' ? <TerminalPreferencesPanel /> : null}
+          {section === 'git' ? <GitPreferencesPanel /> : null}
+          {section === 'mcp' ? <McpPanel /> : null}
+          {section === 'worker' ? <WorkerPanel /> : null}
+          {section === 'memory' ? <MemoryPanel /> : null}
+          {section === 'experts' ? <ExpertPanel /> : null}
+          {section === 'analysis' ? <AnalysisBudgetPanel /> : null}
+          {section === 'skills' ? <SkillsPanel /> : null}
+          {section === 'schedule' ? <SchedulePanel /> : null}
+          {section === 'about' ? <AboutPanel /> : null}
+          {section === 'usage' ? <UsagePanel /> : null}
+          {section === 'diagnostics' ? <DiagnosticsPanel /> : null}
+          {section === 'ui' && import.meta.env.DEV ? <UiKitPreview /> : null}
+        </div>
       </div>
     </div>
   )

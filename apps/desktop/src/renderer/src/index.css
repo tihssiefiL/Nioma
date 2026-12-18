@@ -6386,10 +6386,42 @@ body.is-resizing .workspace {
   padding: 28px 36px 60px;
 }
 
-/* 内容列顶部空白带（面板卡片上方的内边距区域）可拖动窗口。
-   高度必须等于 padding-top：再高就会盖住子页返回链接（它没有卡片内边距，
-   直接从 padding 下方开始），drag 区会吞掉点击。随内容滚动：滚下去后这块
-   拖拽区一起上移，不会挡住滚到顶部的按钮。 */
+/* 右侧列：页头 + 可滚动内容。页头在滚动容器外，永远固定在上方，
+   写当前分区名并带底色；把窗口拖拽区从滚动内容里拿出来，
+   再往下的内容怎么滚，顶部这块都能按住拖。 */
+.settings-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+}
+
+.settings-content-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 36px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-soft);
+  -webkit-app-region: drag;
+}
+
+.settings-content-header .settings-content-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+/* 内容列顶部空白带可拖动窗口。高度必须等于 padding-top：再高就会盖住内容
+   （子页返回链接直接从 padding 下方开始），drag 区会吞掉点击。
+   现在页头已经单独吸在顶部，这条带子只需要补上内容区 padding 的高度，
+   让标题栏下方到第一张卡片之间那块空白也能拖。 */
 .settings-content::before {
   content: "";
   position: absolute;
@@ -6809,6 +6841,10 @@ body.is-resizing .workspace {
 
   .settings-content {
     padding: 24px 20px 48px;
+  }
+
+  .settings-content-header {
+    padding: 0 20px;
   }
 
   /* 顶部拖拽带跟着 padding 收，同样不能盖住内容。 */
