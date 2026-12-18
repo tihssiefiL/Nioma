@@ -4852,10 +4852,12 @@ body.is-resizing .workspace {
   background: color-mix(in srgb, var(--ref-color) var(--mention-fill), var(--bg-input));
   /* 胶囊形：两端全圆。 */
   border-radius: 999px;
-  padding: 1px 6px;
-  /* 左右内边距必须用等量负外边距抵消：镜像层要和 textarea 逐字对齐，
-     字符位置不能动，只把胶囊底色向两侧各撑出 6px。 */
-  margin-inline: -6px;
+  /* 镜像层要和 textarea 逐字对齐，不能加真正的外边距（会推后后面的文字），
+     只能靠「内边距 + 等量负外边距」把胶囊底色撑开。撑开量就是右/左侧多出多少：
+     左边 2px 包住图标，右边 1px 即可，再大就会把后面的文字和相邻标签吞进胶囊。 */
+  padding: 1px 1px 1px 2px;
+  margin-left: -2px;
+  margin-right: -1px;
   box-decoration-break: clone;
 }
 
