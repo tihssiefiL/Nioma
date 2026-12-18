@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "com.nioma.database",
+  "name": "数据库助手",
+  "version": "1.0.0",
+  "description": "连接并查询本地或远程数据库（SQLite、PostgreSQL、MySQL、DuckDB 等）：先确认数据库引擎、连接方式与凭据来源，再探测可用的命令行客户端，默认只读查询（写操作前先确认影响范围），大结果集用分页、聚合或导出文件处理并回读验证结果。",
+  "author": { "name": "Nioma" },
+  "license": "MIT",
+  "category": "数据库",
+  "keywords": ["数据库", "SQL", "SQLite", "PostgreSQL", "MySQL", "DuckDB"],
+  "engines": { "nioma": ">=0.1.0" },
+  "contributes": {
+    "skills": ["skills/database-workflow"],
+    "commands": [
+      {
+        "name": "sql",
+        "title": "数据库查询",
+        "description": "连接指定数据库并执行只读查询或分析，保留查询脚本与结果并回读验证；$ARGUMENTS 写数据库类型、连接方式与要查询分析的目标。",
+        "entry": "commands/sql.md"
+      }
+    ]
+  }
+}

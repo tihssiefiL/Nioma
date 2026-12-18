@@ -921,14 +921,17 @@ try {
   await page.getByRole('heading', { name: '插件中心', exact: true }).waitFor({ timeout: 10_000 })
   await page.locator('.plugin-card').first().waitFor({ timeout: 10_000 })
   const pluginCardCount = await page.locator('.plugin-card').count()
-  if (pluginCardCount < 8) {
-    throw new Error(`插件中心应列出 8 个内置插件，实际 ${pluginCardCount}`)
+  if (pluginCardCount < 10) {
+    throw new Error(`插件中心应列出 10 个内置插件，实际 ${pluginCardCount}`)
   }
   if ((await page.locator('.plugin-card', { hasText: '代码审查' }).count()) < 1) {
     throw new Error('插件中心缺少内置插件「代码审查」')
   }
   if ((await page.locator('.plugin-card', { hasText: 'GitHub 助手' }).count()) < 1) {
     throw new Error('插件中心缺少内置插件「GitHub 助手」')
+  }
+  if ((await page.locator('.plugin-card', { hasText: '数据库助手' }).count()) < 1) {
+    throw new Error('插件中心缺少内置插件「数据库助手」')
   }
   await page.getByRole('button', { name: '← 返回对话', exact: true }).click()
   await page

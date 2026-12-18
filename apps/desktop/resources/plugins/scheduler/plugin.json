@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "com.nioma.scheduler",
+  "name": "定时任务",
+  "version": "1.0.0",
+  "description": "把周期性、无人值守的例行工作设计成 Nioma 的定时任务：按「设置 → 定时任务」的真实字段与限制给出可直接粘贴的高质量提示词、触发方式与注意事项，并说明定时轮次与手动对话的差异及常见陷阱；Agent 不直接创建任务，由你在界面里手动保存。",
+  "author": { "name": "Nioma" },
+  "license": "MIT",
+  "category": "效率工具",
+  "keywords": ["定时任务", "周期任务", "自动化", "提示词", "schedule"],
+  "engines": { "nioma": ">=0.1.0" },
+  "contributes": {
+    "skills": ["skills/scheduled-tasks"],
+    "commands": [
+      {
+        "name": "schedule",
+        "title": "设计定时任务",
+        "description": "把周期任务需求整理成可直接粘贴到「设置 → 定时任务」的提示词、建议的触发时间或间隔与注意事项；$ARGUMENTS 写周期任务需求。",
+        "entry": "commands/schedule.md"
+      }
+    ]
+  }
+}
