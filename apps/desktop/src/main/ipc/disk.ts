@@ -1,3 +1,6 @@
+import { execFile } from 'node:child_process'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { ipcMain, shell } from 'electron'
 import { DISK_IPC } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
@@ -22,9 +25,16 @@ export function registerDiskIpc(store: ProjectSessionStore): void {
   })
   ipcMain.handle(DISK_IPC.undo, (_, id: unknown) => service.undo(id))
   // 撤回过期后的兜底：打开系统废纸篓让用户手动恢复。
+  // macOS 没有 trash:// scheme（openExternal 报 No application found to open URL），
+  // 用 file:// 让 Finder 打开当前用户的废纸篓，失败再退回 open 命令；Windows 打开回收站。
   ipcMain.handle(DISK_IPC.openTrash, () => {
-    if (process.platform === 'darwin') return shell.openExternal('trash://')
     if (process.platform === 'win32') return shell.openExternal('shell:RecycleBinFolder')
+    if (process.platform === 'darwin') {
+      const trash = join(homedir(), '.Trash')
+      return shell.openExternal('file://' + trash)
+        .catch(() => new Promise<void>((resolve, reject) =>
+          execFile('open', [trash], error => (error ? reject(error) : resolve()))))
+    }
     return shell.openExternal('trash:///')
   })
   ipcMain.handle(DISK_IPC.trash, (_, ids: unknown) => service.trash(ids))
