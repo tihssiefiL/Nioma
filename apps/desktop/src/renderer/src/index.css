@@ -1474,7 +1474,8 @@ button.danger:hover {
   min-height: 0;
 }
 
-.jump-latest {
+.ui-button.jump-latest {
+  gap: 4px;
   position: absolute;
   left: 50%;
   bottom: 14px;
@@ -1489,9 +1490,21 @@ button.danger:hover {
   font-size: 12px;
 }
 
-.jump-latest:hover {
+.ui-button.jump-latest:hover:enabled {
+  background: var(--bg-panel);
   border-color: var(--accent);
   color: var(--text);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .jump-latest:enabled:is(:hover, :focus-visible) > span {
+    animation: jump-latest-arrow 460ms ease-in-out;
+  }
+}
+
+@keyframes jump-latest-arrow {
+  38% { transform: translateY(3px); }
+  72% { transform: translateY(-1px); }
 }
 
 .chat-header {
@@ -4947,6 +4960,92 @@ body.is-resizing .workspace {
   gap: 4px;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  button:enabled:is(:hover, :focus-visible) .back-arrow {
+    animation: back-nudge 420ms ease-in-out;
+  }
+
+  .auto-checks:enabled:is(:hover, :focus-visible) .auto-check-icon path {
+    stroke-dasharray: 24;
+    animation: auto-check-draw 420ms ease-out;
+  }
+
+  .composer-toolbar button:enabled:is(:hover, :focus-visible) {
+    &.mcp-trigger > svg:first-child { animation: plug-connect 440ms ease-in-out; }
+    &.plugin-trigger > svg:first-child { animation: footer-hop 460ms ease-in-out; }
+    &.skill-trigger > svg:first-child:not(.expert-spark) {
+      transform-origin: 25% 75%;
+      animation: wand-flick 480ms ease-in-out;
+    }
+    &.skill-trigger .expert-spark path:first-child {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: expert-twinkle 500ms ease-in-out;
+    }
+    &.model-trigger .model-badge { animation: page-expand 440ms ease-in-out; }
+    &.auto-mode-chip .auto-mode-dot { scale: 1.35; }
+    &.tool-icon svg { animation: attachment-swing 480ms ease-in-out; }
+    &.composer-send svg { animation: send-lift 440ms ease-in-out; }
+    &.composer-stop svg { animation: stop-press 320ms ease-out; }
+  }
+
+  .message-actions button:enabled:is(:hover, :focus-visible) {
+    &.message-copy rect { animation: copy-offset 420ms ease-in-out; }
+    &.message-quote-action svg { animation: back-nudge 420ms ease-in-out; }
+    &.message-fork svg { animation: git-branch-swing 480ms ease-in-out; }
+    &.message-rewind svg { animation: rewind-turn 460ms ease-in-out; }
+  }
+}
+
+@keyframes plug-connect {
+  25% { transform: translateY(1px); }
+  55% { transform: translateY(-2px); }
+}
+
+@keyframes wand-flick {
+  25% { transform: rotate(-12deg); }
+  55% { transform: rotate(15deg); }
+  80% { transform: rotate(-4deg); }
+}
+
+@keyframes expert-twinkle {
+  50% { transform: scale(1.25) rotate(45deg); }
+  to { transform: rotate(90deg); }
+}
+
+@keyframes back-nudge {
+  40% { transform: translateX(-3px); }
+  75% { transform: translateX(1px); }
+}
+
+@keyframes auto-check-draw {
+  from { stroke-dashoffset: 24; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes attachment-swing {
+  35% { transform: rotate(-18deg); }
+  70% { transform: rotate(8deg); }
+}
+
+@keyframes send-lift {
+  40% { transform: translateY(-3px); }
+  75% { transform: translateY(1px); }
+}
+
+@keyframes stop-press {
+  45% { transform: scale(.8); }
+}
+
+@keyframes copy-offset {
+  45% { transform: translate(-4px, -4px); }
+}
+
+@keyframes rewind-turn {
+  45% { transform: rotate(-32deg); }
+  78% { transform: rotate(6deg); }
+}
+
 .tool-icon,
 .composer-send,
 .composer-stop {
@@ -5015,8 +5114,13 @@ body.is-resizing .workspace {
 
 .auto-mode-chip.is-on .auto-mode-dot {
   background: var(--state-blocked);
-  /* 呼吸感：一个持续开放的高危状态，静止的圆点会被当成装饰。 */
-  animation: auto-mode-pulse 2.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .auto-mode-dot { transition: scale 180ms ease-out; }
+  .auto-mode-chip.is-on .auto-mode-dot {
+    animation: auto-mode-pulse 2.4s ease-in-out infinite;
+  }
 }
 
 @keyframes auto-mode-pulse {
@@ -5837,19 +5941,33 @@ body.is-resizing .workspace {
   .messages .chat-empty { padding-inline: 0; }
 }
 
-.composer-meta > :is(.mcp-picker, .skill-picker, .context-meter) { flex: none; }
+.composer-toolbar .ui-button.auto-checks {
+  flex: none;
+  gap: 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+.composer-toolbar .auto-checks.is-on { color: var(--accent); }
+
+.composer-meta > :is(.mcp-picker, .skill-picker, .plugin-picker, .context-meter) { flex: none; }
 .composer-meta .model-picker { min-width: 56px; }
-.composer-meta :is(.mcp-trigger-name, .skill-trigger-name) { max-width: 72px; }
+.composer-meta :is(.mcp-trigger-name, .skill-trigger-name, .plugin-trigger-name) { max-width: 72px; }
 .composer-status { min-width: 0; max-width: 18%; overflow: hidden; }
 
 @container composer (max-width: 820px) {
   .composer-hint { display: none; }
   .composer-meta .context-meter-label { display: none; }
-  .composer-meta :is(.mcp-trigger, .skill-trigger, .model-trigger) { padding-inline: 5px; gap: 4px; }
-  .composer-meta :is(.mcp-trigger-name, .skill-trigger-name) { max-width: 64px; }
+  .composer-meta :is(.mcp-trigger, .skill-trigger, .plugin-trigger, .model-trigger) { padding-inline: 5px; gap: 4px; }
+  .composer-meta :is(.mcp-trigger-name, .skill-trigger-name, .plugin-trigger-name) { max-width: 64px; }
 }
 
 @container composer (max-width: 740px) {
+  .composer-toolbar .auto-checks span { display: none; }
+  .composer-toolbar .ui-button.auto-checks { padding-inline: 6px; }
   .composer-toolbar .composer-status {
     position: absolute;
     width: 1px;
@@ -5858,19 +5976,20 @@ body.is-resizing .workspace {
 }
 
 @container composer (max-width: 610px) {
-  .composer-meta :is(.mcp-trigger, .skill-trigger) .model-chevron { display: none; }
-  .composer-meta .skill-trigger-name { max-width: 44px; }
+  .composer-meta :is(.mcp-trigger, .skill-trigger) .model-chevron,
+  .composer-meta .plugin-chevron { display: none; }
+  .composer-meta :is(.skill-trigger-name, .plugin-trigger-name) { max-width: 44px; }
 }
 
 @container composer (max-width: 520px) {
   /* 保留按钮的可访问名称和悬浮提示。 */
-  .composer-meta :is(.mcp-trigger-name, .skill-trigger-name) {
+  .composer-meta :is(.mcp-trigger-name, .skill-trigger-name, .plugin-trigger-name) {
     position: absolute;
     width: 1px;
     height: 1px;
     clip-path: inset(50%);
   }
-  .composer-meta :is(.mcp-trigger, .skill-trigger) { justify-content: center; width: 28px; }
+  .composer-meta :is(.mcp-trigger, .skill-trigger, .plugin-trigger) { justify-content: center; width: 28px; }
   .composer-toolbar, .composer-toolbar .composer-meta { gap: 2px; }
   .auto-mode-chip { padding-inline: 6px; }
 }
@@ -6192,7 +6311,65 @@ body.is-resizing .workspace {
   color: var(--text);
 }
 
+.side-file-heading-actions .ui-button:not(.side-heading-reveal),
+.side-file-actions .ui-button {
+  gap: 3px;
+  padding-inline: 5px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .side-heading-reveal:enabled:is(:hover, :focus-visible) svg,
+  .workspace-shortcuts [data-shortcut="files"]:enabled:is(:hover, :focus-visible) svg {
+    transform-origin: 15% 80%;
+    animation: folder-lift 480ms ease-in-out;
+  }
+
+  .side-files button:enabled:is(:hover, :focus-visible) .file-plus {
+    animation: file-plus-turn 440ms ease-in-out;
+  }
+
+  .side-file-actions button:enabled:is(:hover, :focus-visible) svg,
+  .workspace-shortcuts [data-shortcut="changes"]:enabled:is(:hover, :focus-visible) svg {
+    animation: file-drop 460ms ease-in-out;
+  }
+
+  .workspace-shortcuts button:enabled:is(:hover, :focus-visible) {
+    &[data-shortcut="todos"] path {
+      stroke-dasharray: 1;
+      animation: checklist-draw 480ms ease-out;
+    }
+    &[data-shortcut="terminal"] svg { animation: terminal-nudge 420ms ease-in-out; }
+    &[data-shortcut="shell"] svg { animation: folder-lift 480ms ease-in-out; }
+    &[data-shortcut="page"] svg { animation: page-expand 440ms ease-in-out; }
+  }
+}
+
+@keyframes folder-lift {
+  35% { transform: translateY(-1px) rotate(-12deg); }
+  72% { transform: rotate(4deg); }
+}
+
+@keyframes file-plus-turn {
+  65% { transform: rotate(98deg); }
+  to { transform: rotate(90deg); }
+}
+
+@keyframes file-drop {
+  25% { transform: translateY(-2px); }
+  60% { transform: translateY(2px); }
+}
+
+@keyframes terminal-nudge {
+  38% { transform: translateX(3px); }
+  72% { transform: translateX(-1px); }
+}
+
+@keyframes page-expand {
+  45% { transform: scale(1.18); }
+}
+
 .side-file-actions {
+  flex-wrap: wrap;
   display: flex;
   gap: 6px;
   padding: 6px 8px;
@@ -6394,13 +6571,13 @@ body.is-resizing .workspace {
   color: var(--text-dim);
 }
 
-/* --- Sidebar footer: gear / theme / bell at bottom-left --- */
+/* --- Sidebar footer: plugins / gear / theme / bell at bottom-left --- */
 /* 高度与 .git-statusbar 的 30px 对齐：左右两条底栏落在同一条水平线上。 */
 .sidebar-footer {
   margin-top: auto;
   display: flex;
   align-items: center;
-  /* 三个图标按钮归成一组：间距比原来的“图标 + 状态文字”小，读起来是一条工具条。 */
+  /* 图标按钮归成一组：间距比原来的“图标 + 状态文字”小，读起来是一条工具条。 */
   gap: 2px;
   box-sizing: border-box;
   height: 30px;
@@ -6429,7 +6606,46 @@ body.is-resizing .workspace {
   color: var(--text);
 }
 
-.task-alert-bell:not(.is-muted):hover svg {
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar-footer .icon-button:is(:hover, :focus-visible) .plugins-icon {
+    animation: footer-hop 460ms ease-in-out;
+  }
+
+  .sidebar-footer .icon-button:is(:hover, :focus-visible) .footer-gear {
+    animation: footer-turn 520ms ease-in-out;
+  }
+
+  .sidebar-footer .icon-button:is(:hover, :focus-visible) .footer-sun {
+    animation: footer-glow 500ms ease-in-out;
+  }
+
+  .sidebar-footer .icon-button:is(:hover, :focus-visible) .footer-moon {
+    animation: footer-rock 520ms ease-in-out;
+  }
+}
+
+@keyframes footer-hop {
+  35% { transform: translateY(-3px) rotate(-8deg); }
+  68% { transform: translateY(1px) rotate(4deg); }
+}
+
+@keyframes footer-turn {
+  20% { transform: rotate(-8deg); }
+  78% { transform: rotate(51deg); }
+  100% { transform: rotate(45deg); }
+}
+
+@keyframes footer-glow {
+  48% { transform: rotate(24deg) scale(1.16); }
+  100% { transform: rotate(45deg); }
+}
+
+@keyframes footer-rock {
+  32% { transform: rotate(-22deg); }
+  68% { transform: rotate(9deg); }
+}
+
+.task-alert-bell:not(.is-muted):is(:hover, :focus-visible) svg {
   animation: task-bell-ring 520ms ease-in-out;
   transform-origin: 50% 12%;
 }
@@ -7415,6 +7631,17 @@ body.is-resizing .workspace {
   stroke: var(--border);
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .context-meter-trigger[aria-busy='false']:is(:hover, :focus-visible) .context-ring {
+    animation: context-ring-pop 460ms ease-in-out;
+  }
+}
+
+@keyframes context-ring-pop {
+  38% { transform: scale(1.14); }
+  72% { transform: scale(.96); }
+}
+
 /* Ring color tracks how full the window is: calm → warn → hot. */
 .context-ring-value {
   stroke: var(--accent);
@@ -8144,6 +8371,33 @@ body.is-resizing .workspace {
   -webkit-app-region: no-drag;
 }
 
+.chat-header-actions .ui-button.ghost {
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.chat-header-actions .ui-button.ghost svg {
+  width: 14px;
+  height: 14px;
+}
+
+@media (max-width: 1100px) {
+  .chat-header-actions .ui-button.ghost svg { display: none; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat-header-actions button:enabled:is(:hover, :focus-visible) {
+    &.chat-search svg { animation: chat-search-scan 500ms ease-in-out; }
+    &.chat-plugins svg { animation: footer-hop 460ms ease-in-out; }
+    &.chat-download .download-arrow { animation: file-drop 460ms ease-in-out; }
+  }
+}
+
+@keyframes chat-search-scan {
+  25% { transform: translate(-2px, -1px) scale(1.12); }
+  65% { transform: translate(2px, -1px) scale(1.12); }
+}
+
 /* 消息导航：右上角入口悬停展开消息列表。浮层绝对定位、不参与布局，
    展开时对话位置不动，读者不会跟丢当前这一句。 */
 .message-nav {
@@ -8830,6 +9084,49 @@ body.is-resizing .workspace {
   width: 24px;
   height: 24px;
   padding: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .git-sync-row svg { overflow: visible; }
+
+  .git-head-row button:enabled:is(:hover, :focus-visible) {
+    &.git-head-menu svg:not(.git-branch-chevron) {
+      transform-origin: 25% 75%;
+      animation: git-branch-swing 480ms ease-in-out;
+    }
+
+    &.git-manage path:nth-child(2) { animation: git-slider 460ms ease-in-out; }
+    &.git-manage path:last-child {
+      --slider-shift: 3px;
+      animation: git-slider 460ms ease-in-out;
+    }
+
+    &.git-push { --arrow-shift: -3px; }
+    &.git-fetch { --arrow-shift: 2px; }
+    &:is(.git-fetch, .git-pull, .git-push) .git-sync-symbol {
+      animation: git-arrow 460ms ease-in-out;
+    }
+
+    &.git-refresh svg { animation: git-refresh-turn 520ms ease-in-out; }
+  }
+}
+
+@keyframes git-branch-swing {
+  35% { transform: rotate(-14deg); }
+  70% { transform: rotate(6deg); }
+}
+
+@keyframes git-slider {
+  45% { transform: translateX(var(--slider-shift, -3px)); }
+}
+
+@keyframes git-arrow {
+  38% { transform: translateY(var(--arrow-shift, 3px)); }
+  72% { transform: translateY(calc(var(--arrow-shift, 3px) * -.35)); }
+}
+
+@keyframes git-refresh-turn {
+  to { transform: rotate(180deg); }
 }
 
 .git-panel .git-head-row .git-manage {

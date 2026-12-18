@@ -85,7 +85,9 @@ export function TaskCenter({ projectId, name, sessions }: {
   }}>
     <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
       stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-      <path d="m1.5 4 1.5 1.5 3-3M8 4h6.5M1.5 11l1.5 1.5 3-3M8 11h6.5" />
+      <path d="M8 4h6.5M8 11h6.5" />
+      <path className="task-check" pathLength="1" d="m1.5 4 1.5 1.5 3-3" />
+      <path className="task-check" pathLength="1" d="M1.5 11l1.5 1.5 3-3" />
     </svg>
     任务中心
     {attention > 0 && <span>{attention > 99 ? '99+' : attention}</span>}

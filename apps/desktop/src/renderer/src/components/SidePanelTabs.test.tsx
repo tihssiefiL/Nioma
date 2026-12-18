@@ -50,7 +50,7 @@ describe('FilesTab', () => {
     expect(html).toContain('项目为空')
     expect(html).toContain('file-tree')
     expect(html).not.toContain('常驻上下文')
-    expect(html).toContain('＋ 新建文件')
+    expect(html.replace(/<[^>]+>/g, '')).toContain('＋ 新建文件')
     // 项目根目录的打开入口固定在标题行：目录树里没有「根」这一行可点。
     expect(html).toContain('项目文件夹：Demo')
     expect(html).not.toContain('左侧选择一个项目')

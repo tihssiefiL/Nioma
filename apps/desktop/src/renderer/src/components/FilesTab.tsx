@@ -38,8 +38,8 @@ import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
 import { repoStatusAtom } from '../atoms/git-atoms'
 import { createTerminalTab } from '../lib/terminal-manager'
 import { FileIcon } from './FileIcon'
-import { FolderIcon } from '../ui/icons'
-import { Checkbox, Input, Menu, Modal, Select, Textarea, Tooltip, confirm, notify } from '../ui'
+import { FileIcon as FileGlyph, FolderIcon } from '../ui/icons'
+import { Button, Checkbox, Input, Menu, Modal, Select, Textarea, Tooltip, confirm, notify } from '../ui'
 
 /* ------------------------------------------------------------------ */
 /* Tab: files（目录树；预览在顶栏的独立标签里打开）        */
@@ -590,14 +590,14 @@ export function FilesTab(): React.JSX.Element {
         <span className="side-file-heading-actions">
           {project ? (
             <Tooltip label={`${fileManagerLabel('dir')}项目文件夹`}>
-              <button
+              <Button variant="ghost"
                 type="button"
                 className="side-heading-reveal"
                 aria-label={`${fileManagerLabel('dir')}项目文件夹：${project.name}`}
                 onClick={() => void revealProjectRoot()}
               >
                 <FolderIcon />
-              </button>
+              </Button>
             </Tooltip>
           ) : null}
         </span>
@@ -605,20 +605,21 @@ export function FilesTab(): React.JSX.Element {
       {project ? (
         <>
           <div className="side-file-actions">
-            <button
+            <Button variant="ghost"
               type="button"
-              className="ghost"
               disabled={fileBusy}
               onClick={() => setCreateOpen((open) => !open)}
             >
-              ＋ 新建文件
-            </button>
-            <button type="button" className="ghost" disabled={fileBusy} onClick={() => void importFiles()}>
+              <span className="file-plus">＋</span> 新建文件
+            </Button>
+            <Button variant="ghost" type="button" disabled={fileBusy} onClick={() => void importFiles()}>
+              <FileGlyph />
               {fileBusy ? '处理中…' : '导入文件'}
-            </button>
-            <button type="button" className="ghost" disabled={fileBusy} onClick={() => void importFolders()}>
+            </Button>
+            <Button variant="ghost" type="button" disabled={fileBusy} onClick={() => void importFolders()}>
+              <FolderIcon />
               {fileBusy ? '处理中…' : '导入文件夹'}
-            </button>
+            </Button>
           </div>
           <p className="drag-hint">支持拖拽文件或文件夹到此处导入</p>
         </>

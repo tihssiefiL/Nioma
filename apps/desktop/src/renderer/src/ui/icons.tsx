@@ -241,3 +241,32 @@ export function ToolIcon({ name }: { name: string }): React.JSX.Element {
     </svg>
   )
 }
+
+export function PluginsIcon(): React.JSX.Element {
+  return (
+    <svg className="plugins-icon"
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3 3 7.5v9L12 21l9-4.5v-9L12 3Z" />
+      <path d="M3 7.5 12 12l9-4.5" />
+      <path d="M12 12v9" />
+    </svg>
+  )
+}
+
+export function DownloadIcon(): React.JSX.Element {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" strokeWidth="2" {...base} aria-hidden="true">
+      <path className="download-arrow" d="M12 3v12m-5-5 5 5 5-5" />
+      <path d="M4 16v4h16v-4" />
+    </svg>
+  )
+}

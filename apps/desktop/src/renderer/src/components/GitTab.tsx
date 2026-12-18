@@ -52,7 +52,9 @@ function GitManageIcon() {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
       strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4" />
+      <path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3" />
+      <path d="M14 2v4M16 18v4" />
+      <path d="M8 10v4" />
     </svg>
   )
 }
@@ -936,22 +938,24 @@ export function GitTab(): React.JSX.Element {
     id: 'fetch' | 'pull' | 'push' | 'refresh'
     label: string
     path: string
+    fixedPath?: string
     command: string
     reason?: string
     detail?: string
   }[] = [
     {
       id: 'fetch', label: '获取', command: 'git ' + GIT_FETCH_ARGS.join(' '),
-      path: 'M5 17a4 4 0 0 1-.5-7.9 7 7 0 0 1 13.5-1A4.5 4.5 0 0 1 19 17M12 10v11m-4-4 4 4 4-4',
+      fixedPath: 'M5 17a4 4 0 0 1-.5-7.9 7 7 0 0 1 13.5-1A4.5 4.5 0 0 1 19 17',
+      path: 'M12 10v11m-4-4 4 4 4-4',
     },
     {
       id: 'pull', label: '拉取', command: 'git pull ' + GIT_PULL_FLAGS[prefs.pullStrategy],
-      path: 'M12 3v13m-5-5 5 5 5-5M5 21h14',
+      path: 'M12 3v13m-5-5 5 5 5-5', fixedPath: 'M5 21h14',
       reason: !repo.upstream ? '当前分支没有上游，先推送一次' : '',
     },
     {
       id: 'push', label: '推送', command: pushCommand,
-      path: 'M12 16V3m-5 5 5-5 5 5M5 21h14',
+      path: 'M12 16V3m-5 5 5-5 5 5', fixedPath: 'M5 21h14',
       reason: !repo.hasRemote ? '仓库没有配置远端' : '',
     },
     {
@@ -982,7 +986,7 @@ export function GitTab(): React.JSX.Element {
             </Button>
           </Tooltip>
           <div className="git-sync-row" role="group" aria-label="Git 同步">
-            {syncActions.map(({ id, label, command, path, reason, detail }) => (
+            {syncActions.map(({ id, label, command, path, fixedPath, reason, detail }) => (
               <Tooltip key={id} placement="bottom" variant="detail" label={
                 <>{label} · <code>{command}</code>{(reason || detail) && <div>{reason || detail}</div>}</>
               }>
@@ -991,7 +995,8 @@ export function GitTab(): React.JSX.Element {
                   disabled={busy !== null || !!reason} onClick={() => syncGit(id)}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                     strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d={path} />
+                    {fixedPath && <path d={fixedPath} />}
+                    <path className="git-sync-symbol" d={path} />
                   </svg>
                 </Button>
               </Tooltip>

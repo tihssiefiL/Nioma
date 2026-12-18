@@ -1,6 +1,6 @@
 import { recordComposerInput } from '../lib/input-performance'
 import { projectDropPath } from '../lib/reference-drop'
-import { TurnActions, useTurnQueue } from './TurnActions'
+import { AutoChecks, TurnActions, useTurnQueue } from './TurnActions'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { atom, useStore, useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { AttachmentInfo, FileNode, ProjectInfo, SessionMode } from '@nioma/protocol'
@@ -598,8 +598,10 @@ export function ChatComposer({
   useLayoutEffect(() => { sendRef.current = send })
   const canSend = !childLocked && (input.trim().length > 0 || hasChips)
   const controls = useMemo(() => (
-    <ComposerToolbar {...toolbar} canSend={canSend} onSend={() => void sendRef.current()} />
-  ), [toolbar, canSend])
+    <ComposerToolbar {...toolbar} canSend={canSend} onSend={() => void sendRef.current()}>
+      {!childLocked && projectName && <AutoChecks key={draftKey} project={projectName} checks={checks} save={saveChecks} />}
+    </ComposerToolbar>
+  ), [toolbar, canSend, childLocked, projectName, draftKey, checks, saveChecks])
 
   return (
     <div className="composer">
@@ -892,8 +894,7 @@ export function ChatComposer({
 
         {!childLocked && <TurnActions key={draftKey} state={queueState} busy={running && !!draftSessionId}
           canSend={plain && !!input.trim() && !steering && !compacting && !attachmentBusy}
-          onQueue={() => void send()} onSteer={() => void steer()}
-          project={projectName} checks={checks} save={saveChecks} />}
+          onQueue={() => void send()} onSteer={() => void steer()} />}
         {controls}
         {childLocked ? (
           <p className="composer-lock-hint">

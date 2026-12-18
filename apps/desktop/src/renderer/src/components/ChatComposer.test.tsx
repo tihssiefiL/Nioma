@@ -237,6 +237,24 @@ describe('ChatView composer', () => {
     expect(await screen.findByText(/当前会话绑定的渠道已被删除/)).toBeTruthy()
   })
 
+  it('keeps project checks beside automatic authorization and updates the command count', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(projectsAtom, [{ id: 'p1', name: 'Demo', root: '/tmp/demo', createdAt: 1, updatedAt: 1 }])
+    store.set(activeProjectIdAtom, 'p1')
+    render(<ChatView />)
+    const checks = await screen.findByRole('button', { name: /自动验收/ })
+    const authorization = screen.getByRole('button', { name: /完全自动模式/ })
+    expect(checks.closest('.composer-toolbar')?.contains(authorization)).toBe(true)
+    fireEvent.click(checks)
+    fireEvent.change(screen.getByLabelText('验收命令'), { target: { value: 'bun run test' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    fireEvent.click(await screen.findByRole('button', { name: '自动验收 · 1 条命令' }))
+    fireEvent.change(screen.getByLabelText('验收命令'), { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(await screen.findByRole('button', { name: '自动验收 · 关' })).toBeTruthy()
+  })
+
   it('sends the latest draft even when the toolbar stays enabled', async () => {
     const { send } = installBridge()
     render(<ChatView />)

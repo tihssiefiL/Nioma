@@ -152,7 +152,7 @@ export function GitReview({ path, staged, diff, split, onSplitChange, previous, 
       if (event.altKey && event.key === 'ArrowDown') { event.preventDefault(); next?.() }
     }}>
       <header>
-        <Button variant="ghost" onClick={close}>返回对话</Button>
+        <Button variant="ghost" onClick={close}><span className="back-arrow" aria-hidden="true">←</span>返回对话</Button>
         <strong title={path}>{path}</strong>
         {current && <>
           <span className="git-add">+{current.additions}</span>

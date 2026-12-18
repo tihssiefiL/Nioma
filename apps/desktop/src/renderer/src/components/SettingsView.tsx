@@ -1,3 +1,4 @@
+import { Button } from '../ui'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { useEffect } from 'react'
 import {
@@ -125,13 +126,13 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
     <div className="settings-page">
       <aside className="settings-nav">
         <div className="titlebar-drag" aria-hidden="true" />
-        <button
-          type="button"
+        <Button
+          variant="ghost"
           className="ghost settings-back"
           onClick={() => void guardedLeave(onBack)}
         >
-          ← 返回对话
-        </button>
+          <span className="back-arrow">←</span> 返回对话
+        </Button>
         <h1>设置</h1>
         <div className="settings-nav-scroll">
           <nav className="nav settings-nav-groups">

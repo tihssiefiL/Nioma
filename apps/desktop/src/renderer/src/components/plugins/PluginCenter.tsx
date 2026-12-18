@@ -7,7 +7,7 @@ import type {
   PluginSnapshot,
   ProjectInfo,
 } from '@nioma/protocol'
-import { Input, Upload, notify } from '../../ui'
+import { Button, Input, Upload, notify } from '../../ui'
 import {
   applyPluginSnapshotAtom,
   pluginSnapshotAtom,
@@ -256,9 +256,9 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
     <div className="settings-page plugin-center-page">
       <aside className="settings-nav plugin-center-nav">
         <div className="titlebar-drag" aria-hidden="true" />
-        <button type="button" className="ghost settings-back" onClick={onClose}>
-          ← 返回对话
-        </button>
+        <Button variant="ghost" className="ghost settings-back" onClick={onClose}>
+          <span className="back-arrow">←</span> 返回对话
+        </Button>
         <h1>插件</h1>
         <p className="muted plugin-center-nav-note">
           插件把技能、快捷指令、配置模板与受控 MCP 服务打包分发。全局启用后可做项目覆盖，

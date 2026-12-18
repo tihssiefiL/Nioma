@@ -56,6 +56,7 @@ import { useAppCommands } from './lib/app-commands'
 import { startupUpdateTarget, useStartupUpdateCheck } from './lib/startup-update'
 import { subscribeAgentEvents } from './lib/agent-events'
 import { applyTheme, resolveTheme, systemPrefersDark, watchSystemTheme } from './lib/theme'
+import { PluginsIcon } from './ui/icons'
 import { ConfirmHost, NotificationHost, Tooltip } from './ui'
 import { playTaskCue, type TaskCue } from './lib/task-sound'
 
@@ -73,7 +74,7 @@ function BellIcon({ muted }: { muted: boolean }): React.JSX.Element {
 
 function GearIcon(): React.JSX.Element {
   return (
-    <svg
+    <svg className="footer-gear"
       width="18"
       height="18"
       viewBox="0 0 24 24"
@@ -90,29 +91,9 @@ function GearIcon(): React.JSX.Element {
   )
 }
 
-function PluginsIcon(): React.JSX.Element {
-  return (
-    <svg
-      width="18"
-      height="18"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M12 3 3 7.5v9L12 21l9-4.5v-9L12 3Z" />
-      <path d="M3 7.5 12 12l9-4.5" />
-      <path d="M12 12v9" />
-    </svg>
-  )
-}
-
 function SunIcon(): React.JSX.Element {
   return (
-    <svg
+    <svg className="footer-sun"
       width="18"
       height="18"
       viewBox="0 0 24 24"
@@ -131,7 +112,7 @@ function SunIcon(): React.JSX.Element {
 
 function MoonIcon(): React.JSX.Element {
   return (
-    <svg
+    <svg className="footer-moon"
       width="18"
       height="18"
       viewBox="0 0 24 24"

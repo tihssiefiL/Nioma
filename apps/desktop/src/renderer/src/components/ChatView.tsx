@@ -32,7 +32,8 @@ import {
   setSendError,
   updateTurnChanges,
 } from '../lib/chat-reducer'
-import { Tooltip, confirm, notify, type MenuItem } from '../ui'
+import { DownloadIcon, PluginsIcon, SearchIcon } from '../ui/icons'
+import { Button, Tooltip, confirm, notify, type MenuItem } from '../ui'
 import { pickChannelModel } from '@nioma/protocol'
 import type { McpSessionChoice } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
@@ -1797,35 +1798,35 @@ export function ChatView(): React.JSX.Element {
             onJump={jumpToMessage}
           />
           <Tooltip label="搜索对话 (⌘F)">
-            <button
-              type="button"
-              className="ghost"
+            <Button
+              variant="ghost"
+              className="ghost chat-search"
               onClick={() => setSearchOpen(true)}
               aria-label="搜索对话"
             >
-              搜索
-            </button>
+              <SearchIcon />搜索
+            </Button>
           </Tooltip>
           {mode === 'agent' && activeSessionId ? (
             <Tooltip label="把当前对话沉淀为可复用的 Nioma 插件：把起步提示词写进输入框，由内置插件创作技能生成到项目 plugins/ 目录，再到插件中心「导入本地目录」">
-              <button
-                type="button"
-                className="ghost"
+              <Button
+                variant="ghost"
+                className="ghost chat-plugins"
                 onClick={saveWorkflowAsPlugin}
               >
-                存为插件
-              </button>
+                <PluginsIcon />存为插件
+              </Button>
             </Tooltip>
           ) : null}
           <Tooltip label="把当前对话导出为 Markdown（本地生成，不上传）">
-            <button
-              type="button"
-              className="ghost"
+            <Button
+              variant="ghost"
+              className="ghost chat-download"
               disabled={!activeSessionId}
               onClick={() => void exportSession('markdown')}
             >
-              导出
-            </button>
+              <DownloadIcon />导出
+            </Button>
           </Tooltip>
         </div>
       </header>
@@ -1864,9 +1865,9 @@ export function ChatView(): React.JSX.Element {
         </div>
 
         {showJump ? (
-          <button type="button" className="jump-latest" onClick={scrollToLatest}>
-            ↓ 回到最新
-          </button>
+          <Button className="jump-latest" onClick={scrollToLatest}>
+            <span aria-hidden="true">↓</span>回到最新
+          </Button>
         ) : null}
       </div>
 

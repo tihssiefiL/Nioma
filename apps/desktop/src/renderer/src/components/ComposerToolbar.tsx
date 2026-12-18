@@ -20,6 +20,7 @@ import { PluginSelector } from './plugins/PluginSelector'
 import { AttachIcon, SendIcon, StopIcon } from './ChatChrome'
 
 export interface ComposerToolbarProps {
+  children?: React.ReactNode
   status: ChatStatus
   /**
    * 本轮在等顾问建议（`#专家` 或会话顾问）。
@@ -141,6 +142,8 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
           </button>
         </Tooltip>
       ) : null}
+
+      {props.children}
 
       {/* 压缩中不在这一行再报一次：圆环自己在转、旁边标签写着「压缩中…」，
           再摆一个蓝色状态只会让这一行在 10px 提示与 11px 状态之间来回换高，

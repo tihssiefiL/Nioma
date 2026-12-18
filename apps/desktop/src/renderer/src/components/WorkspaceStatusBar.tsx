@@ -107,14 +107,14 @@ function PanelShortcuts({ session, active, toggle, terminal }: {
         : id === 'todos' && pending ? `待办 · ${pending} 项未完成`
         : id === 'shell' && running ? `执行记录 · ${running} 条执行中` : label
       return <Tooltip key={id} label={hint}>
-        <Button variant="ghost" aria-label={label} aria-description={hint !== label ? hint : undefined}
+        <Button variant="ghost" data-shortcut={id} aria-label={label} aria-description={hint !== label ? hint : undefined}
           aria-pressed={id === 'terminal' ? terminal?.visible : active === id}
           disabled={id === 'terminal' && terminal?.busy}
           onClick={() => id === 'terminal' ? terminal?.toggle() : toggle(id)}>
           {id === 'files' ? <FolderIcon /> : (
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
               strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d={path} />
+              <path d={path} pathLength="1" />
             </svg>
           )}
           {id === 'todos' && pending > 0 && <span className="workspace-pending">{pending}</span>}

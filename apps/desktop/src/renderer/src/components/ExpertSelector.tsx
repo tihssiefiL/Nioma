@@ -90,7 +90,7 @@ export function ExpertSelector({
           disabled={disabled}
           onClick={() => setOpen((previous) => !previous)}
         >
-          <ExpertsIcon />
+          <ExpertsIcon className="expert-spark" />
           <span className="skill-trigger-name">{label}</span>
           <ChevronIcon open={open} />
         </button>

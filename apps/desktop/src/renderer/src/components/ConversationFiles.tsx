@@ -33,7 +33,7 @@ import { planDrop, projectDropPath, type DropCandidate } from '../lib/reference-
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
 import { FileIcon } from './FileIcon'
-import { Checkbox, Input, Menu, Modal, Select, Textarea, confirm, notify } from '../ui'
+import { Button, Checkbox, Input, Menu, Modal, Select, Textarea, confirm, notify } from '../ui'
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -805,24 +805,22 @@ export function ConversationFiles(): React.JSX.Element {
         <span>对话文件</span>
         <span className="side-file-heading-actions">
           <span className="muted">仅当前会话</span>
-          <button
+          <Button variant="ghost"
             type="button"
-            className="ghost"
             disabled={addBusy}
             title="选择要复制进会话目录的文件"
             onClick={() => void addAttachments()}
           >
-            {addBusy ? '处理中…' : '＋ 文件'}
-          </button>
-          <button
+            {addBusy ? '处理中…' : <><span className="file-plus">＋</span> 文件</>}
+          </Button>
+          <Button variant="ghost"
             type="button"
-            className="ghost"
             disabled={addBusy}
             title="引用外部文件或文件夹：不复制内容，Agent 只读"
             onClick={() => void addReferences()}
           >
-            ＋ 引用
-          </button>
+            <span className="file-plus">＋</span> 引用
+          </Button>
         </span>
       </header>
       {dropActive ? <p className="drop-overlay">松开以添加文件或引用文件夹</p> : null}
