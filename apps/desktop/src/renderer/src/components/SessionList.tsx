@@ -1,4 +1,3 @@
-import { TaskCenter } from './TaskCenter'
 import { useEffect, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { collectChildSessionIds, type SessionInfo } from '@nioma/protocol'
@@ -565,10 +564,6 @@ export function SessionList(): React.JSX.Element {
           </button>
         </div>
       </header>
-      {mode === 'agent' && activeProjectId && (
-        <TaskCenter key={activeProjectId} projectId={activeProjectId} sessions={visible}
-          name={projects.find(item => item.id === activeProjectId)?.name ?? '当前项目'} />
-      )}
       <AnalysisStartModal open={analysisOpen} onClose={() => setAnalysisOpen(false)} />
 
       <ArchiveNotice

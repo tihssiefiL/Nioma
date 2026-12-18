@@ -76,12 +76,19 @@ export function TaskCenter({ projectId, name, sessions }: {
 
   const scoped = sessions.filter(s => s.mode === 'agent' && s.projectId === projectId)
   const attention = scoped.filter(s => indicators.get(s.id) === 'blocked').length
-  const entry = <Button variant="ghost" className="task-center-entry" onClick={() => {
+  const entry = <Button variant="ghost" className="task-center-entry"
+    aria-label={attention ? `任务中心，${attention} 待处理` : '任务中心'}
+    aria-haspopup="dialog" onClick={() => {
     setFilter('all')
     setJobs([])
     setOpen(true)
   }}>
-    任务中心 <span>{attention ? attention + ' 待处理' : '›'}</span>
+    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+      <path d="m1.5 4 1.5 1.5 3-3M8 4h6.5M1.5 11l1.5 1.5 3-3M8 11h6.5" />
+    </svg>
+    任务中心
+    {attention > 0 && <span>{attention > 99 ? '99+' : attention}</span>}
   </Button>
   if (!open) return entry
 
@@ -118,8 +125,8 @@ export function TaskCenter({ projectId, name, sessions }: {
   const visible = filter === 'all' ? rows : rows.filter(row => matches(row, filter))
   return <>
     {entry}
-    <Drawer open onClose={() => setOpen(false)} title="任务中心" size={500}
-      description={name + ' · 会话状态、待发消息和本次运行的后台作业'}>
+    <Drawer open onClose={() => setOpen(false)} title={`任务中心 · ${name}`} size={500}
+      description="会话状态、待发消息和本次运行的后台作业">
       <div className="task-center-tabs" role="group" aria-label="按任务状态筛选">
         {(['all', ...order] as const).map(key => {
           const count = key === 'all' ? rows.length : rows.filter(row => matches(row, key)).length

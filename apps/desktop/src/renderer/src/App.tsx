@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { ChannelPublic, SelectionRestore } from '@nioma/protocol'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from './atoms/session-atoms'
-import { activeProjectIdAtom } from './atoms/project-atoms'
+import { activeProjectIdAtom, projectsAtom } from './atoms/project-atoms'
 import { selectionMemoryAtom } from './atoms/selection-atoms'
 import { appViewAtom, settingsSectionAtom } from './atoms/app-view-atoms'
 import { startupUpdateAtom, updateBadgeAtom } from './atoms/update-atoms'
@@ -43,6 +43,7 @@ import { MessageHost } from './components/MessageHost'
 import { OnboardingView } from './components/OnboardingView'
 import { ProjectList } from './components/ProjectList'
 import { QuitExitGuard } from './components/QuitExitGuard'
+import { TaskCenter } from './components/TaskCenter'
 import { SessionList } from './components/SessionList'
 import { SettingsView } from './components/SettingsView'
 import { SidePanel } from './components/SidePanel'
@@ -139,6 +140,7 @@ export function App(): React.JSX.Element {
   const [mode, setMode] = useAtom(modeAtom)
   const activeSessionId = useAtomValue(activeSessionIdAtom)
   const activeProjectId = useAtomValue(activeProjectIdAtom)
+  const projects = useAtomValue(projectsAtom)
   const sessions = useAtomValue(sessionsAtom)
   // 需求分析会话走专用面板：它的「消息」是提案与计划版本，不是普通对话。
   const activeSession = sessions.find((item) => item.id === activeSessionId) ?? null
@@ -443,7 +445,16 @@ export function App(): React.JSX.Element {
           clamp={(next) => clampSidebarWidth(next, window.innerWidth)}
           onChange={setSidebarWidth}
         />
-        <div className="titlebar-drag" aria-hidden="true" />
+        <div className="titlebar-drag">
+          {mode === 'agent' && activeProjectId && (
+            <TaskCenter
+              key={activeProjectId}
+              projectId={activeProjectId}
+              sessions={sessions}
+              name={projects.find(item => item.id === activeProjectId)?.name ?? '当前项目'}
+            />
+          )}
+        </div>
         <div className="brand-row">
           <div className="brand">
             <span className={`dot ${state}`} />
