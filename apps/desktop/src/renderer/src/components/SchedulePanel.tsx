@@ -7,8 +7,9 @@ import {
   type ScheduleRunStatus,
 } from '@nioma/protocol'
 import { projectsAtom, activeProjectIdAtom } from '../atoms/project-atoms'
-import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
-import { Input, Modal, Select, Textarea, confirm, notify } from '../ui'
+import { appViewAtom } from '../atoms/app-view-atoms'
+import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
+import { Button, Drawer, Input, Modal, Select, Textarea, confirm, notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
 
 const STATUS_LABEL: Record<ScheduleRunStatus, string> = {
@@ -35,10 +36,31 @@ export function SchedulePanel(): React.JSX.Element {
   const setActiveSession = useSetAtom(activeSessionIdAtom)
   const [items, setItems] = useState<Schedule[]>([])
 
-  function openSession(sessionId: string, projectId: string): void {
-    setMode('agent')
-    if (projectId) setActiveProject(projectId)
-    setActiveSession(sessionId)
+  const setView = useSetAtom(appViewAtom)
+  const setSessions = useSetAtom(sessionsAtom)
+  const [opening, setOpening] = useState(false)
+
+  async function openSession(sessionId: string): Promise<void> {
+    setOpening(true)
+    try {
+      // 设置页打开时侧栏已卸载，刚触发的任务会话可能还不在本地列表中。
+      const list = await window.nioma.session.list()
+      const session = list.find(item => item.id === sessionId)
+      if (!session?.projectId) {
+        notify.error({ title: '无法打开会话', description: '关联会话或项目已不存在。' })
+        return
+      }
+      setSessions(list)
+      setMode('agent')
+      setActiveProject(session.projectId)
+      setActiveSession(session.id)
+      setHistoryId(null)
+      setView('chat')
+    } catch (cause) {
+      notify.error({ title: '无法打开会话', description: formatIpcError(cause) })
+    } finally {
+      setOpening(false)
+    }
   }
   // 首次读取完成前不画空态：避免「还没有定时任务」闪一下再跳成列表。
   const [loading, setLoading] = useState(true)
@@ -46,7 +68,8 @@ export function SchedulePanel(): React.JSX.Element {
   const [busyId, setBusyId] = useState<string | null>(null)
   const [editing, setEditing] = useState<Schedule | null>(null)
   const [creating, setCreating] = useState(false)
-  const [expandedHistory, setExpandedHistory] = useState<string | null>(null)
+  const [historyId, setHistoryId] = useState<string | null>(null)
+  const historyTask = items.find(item => item.id === historyId)
 
   async function refresh(): Promise<void> {
     try {
@@ -87,7 +110,7 @@ export function SchedulePanel(): React.JSX.Element {
           description: '结果会出现在它自己的会话里。',
           action: {
             label: '查看会话',
-            onClick: () => openSession(result.sessionId, schedule.projectId),
+            onClick: () => void openSession(result.sessionId),
           },
         })
       } else if (result.status === 'skipped') {
@@ -163,17 +186,9 @@ export function SchedulePanel(): React.JSX.Element {
                 </div>
                 <div className="schedule-actions">
                   {schedule.history.length > 0 ? (
-                    <button
-                      type="button"
-                      className="ghost"
-                      onClick={() =>
-                        setExpandedHistory((current) =>
-                          current === schedule.id ? null : schedule.id,
-                        )
-                      }
-                    >
-                      {expandedHistory === schedule.id ? '收起记录' : `执行记录 ${schedule.history.length}`}
-                    </button>
+                    <Button variant="ghost" aria-haspopup="dialog" onClick={() => setHistoryId(schedule.id)}>
+                      执行记录 {schedule.history.length}
+                    </Button>
                   ) : null}
                   <button
                     type="button"
@@ -198,33 +213,41 @@ export function SchedulePanel(): React.JSX.Element {
                     删除
                   </button>
                 </div>
-                {expandedHistory === schedule.id && schedule.history.length > 0 ? (
-                  <ul className="schedule-history">
-                    {schedule.history.map((run, index) => (
-                      <li key={`${run.startedAt}-${index}`} className="schedule-history-item">
-                        <span className={`schedule-run-status ${run.status}`}>
-                          {STATUS_LABEL[run.status]}
-                        </span>
-                        <span className="muted">{formatAt(run.startedAt)}</span>
-                        {run.note ? <span className="muted">{run.note}</span> : null}
-                        {run.sessionId ? (
-                          <button
-                            type="button"
-                            className="ghost schedule-open-session"
-                            onClick={() => openSession(run.sessionId!, schedule.projectId)}
-                          >
-                            查看会话
-                          </button>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
               </li>
             )
           })}
         </ul>
       )}
+
+      <Drawer
+        open={!!historyTask}
+        onClose={() => setHistoryId(null)}
+        title="执行记录"
+        description={historyTask?.title}
+        size="min(460px, 100vw)"
+      >
+        <ol className="schedule-runs">
+          {historyTask?.history.map((run, index) => {
+            const sessionId = run.sessionId
+            return (
+              <li key={run.runId ?? run.startedAt + '-' + index}>
+                <div className="schedule-run-heading">
+                  <strong className={run.status}>{STATUS_LABEL[run.status]}</strong>
+                  <time dateTime={new Date(run.startedAt).toISOString()}>
+                    {new Date(run.startedAt).toLocaleString('zh-CN', { hour12: false })}
+                  </time>
+                  {sessionId && (
+                    <Button variant="ghost" disabled={opening} onClick={() => void openSession(sessionId)}>
+                      查看会话
+                    </Button>
+                  )}
+                </div>
+                {run.note && <p>{run.note}</p>}
+              </li>
+            )
+          })}
+        </ol>
+      </Drawer>
 
       {creating || editing ? (
         <ScheduleForm

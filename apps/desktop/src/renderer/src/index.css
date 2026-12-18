@@ -8353,6 +8353,49 @@ body.is-resizing .workspace {
   flex-shrink: 0;
 }
 
+.schedule-runs {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  font-size: 13px;
+}
+
+.schedule-runs li {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.schedule-runs li:first-child { padding-top: 0; }
+.schedule-run-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-height: 32px;
+}
+
+.schedule-run-heading strong { display: inline-flex; align-items: center; gap: 7px; }
+.schedule-run-heading strong::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dot-idle);
+}
+.schedule-run-heading .done::before { background: var(--ok); }
+.schedule-run-heading .failed::before { background: var(--dot-failed); }
+.schedule-run-heading .running::before { background: var(--accent); }
+.schedule-run-heading time { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.schedule-run-heading .ui-button { margin-left: auto; color: var(--accent); }
+.schedule-runs p {
+  margin: 4px 0 0 14px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
 .schedule-form {
   display: flex;
   flex-direction: column;
