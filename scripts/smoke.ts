@@ -1038,7 +1038,7 @@ try {
   await diagnosticsNav.click()
   await page.getByRole('button', { name: '结束采样' }).click()
   const stats = page.getByRole('region', { name: '输入性能' })
-  await stats.getByText(/平均 CPU [0-9.]+%/).waitFor({ timeout: 5000 })
+  await stats.getByRole('listitem').first().filter({ hasText: /平均 CPU [0-9.]+%/ }).waitFor({ timeout: 5000 })
   await clickMenuItem(app, '设置…')
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ state: 'detached' })
   await clickMenuItem(app, '新建会话')
