@@ -84,6 +84,8 @@ import { FileService } from './services/file-service'
 import { GitPrefsStore } from './services/git-prefs-store'
 import { GitService } from './services/git-service'
 import { GitMessageService } from './services/git-message'
+import { UsageService } from './services/usage-service'
+import { registerUsageIpc } from './ipc/usage'
 import { ProjectWatcher } from './services/project-watcher'
 import { MemoryStore } from './services/memory-store'
 import { SkillStore } from './services/skill-store'
@@ -104,7 +106,7 @@ import { AttachmentService } from './services/attachment-service'
 import { ReferenceService } from './services/reference-service'
 import { registerMediaProtocol, registerMediaScheme, type MediaResolver } from './media-protocol'
 import { assertInsideGrant } from './services/workspace'
-import { mediaKindFromPath } from '@nioma/protocol'
+import { mediaKindFromPath, type UsageSource } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
 
 const runtime = new AgentRuntimeClient()
@@ -419,6 +421,13 @@ app.whenReady().then(() => {
   const channelService = new ChannelService(secretStore)
   const projectStore = new ProjectSessionStore()
   const sessionLog = new SessionLog()
+  // 用量账本：run.finished 记账 + 老会话回填，供设置页统计查询。放在这里
+  // 以便 git 辅助调用等更早创建的服务也能注入记账回调。
+  const usageService = new UsageService({
+    store: projectStore,
+    channels: channelService,
+    log: sessionLog,
+  })
   // 异常退出后把已成功写入磁盘、但没赶在 turn/end 记下的改动补回轮次。
   recoverWriteJournals(join(getConfigDir(), 'backups'), sessionLog)
   const scheduleStore = new ScheduleStore()
@@ -431,7 +440,9 @@ app.whenReady().then(() => {
   // Git 面板：服务只碰项目根，偏好独立落在 git.json，提交信息生成复用已有渠道。
   const gitPrefs = new GitPrefsStore()
   const gitService = new GitService()
-  const gitMessages = new GitMessageService(gitService, channelService)
+  const gitMessages = new GitMessageService(gitService, channelService, fetch, (entry) =>
+    usageService.record(entry),
+  )
   const memoryStore = new MemoryStore()
   // 内置技能随应用分发：打包后在 resources/skills，开发时在仓库 resources/skills。
   // 目录只读；首批内置内容 P2 定，机制先就位。
@@ -805,6 +816,11 @@ app.whenReady().then(() => {
     return shellHistory.get(sessionId)
   })
   const runSessions = new Map<string, string>()
+  // 每次 run 的归因信息：渠道/模型/来源在启动时确定，run.finished 写账本时使用。
+  const runUsageMeta = new Map<
+    string,
+    { channelId?: string; provider?: string; modelId?: string; source: UsageSource }
+  >()
   /** 会话是否有 run 在跑：渲染层改步骤时需要这道主进程校验，不只靠前端禁用。 */
   const sessionRunning = (sessionId: string): boolean => {
     for (const value of runSessions.values()) if (value === sessionId) return true
@@ -1004,6 +1020,25 @@ app.whenReady().then(() => {
 
     if (event.type === 'run.started') {
       runSessions.set(event.runId, event.sessionId)
+      // 归因信息在启动时就固定，避免 run 结束后会话切了模型/渠道而错记。
+      const startedSession = projectStore.getSession(event.sessionId)
+      if (startedSession) {
+        const target = channelService.getTarget(startedSession.channelId)
+        runUsageMeta.set(event.runId, {
+          channelId: startedSession.channelId,
+          ...(target?.provider ? { provider: target.provider } : {}),
+          ...(event.modelId ?? startedSession.modelId
+            ? { modelId: event.modelId ?? startedSession.modelId }
+            : {}),
+          source: startedSession.workerTaskId
+            ? 'worker'
+            : startedSession.flow === 'analysis' ||
+                startedSession.origin === 'child' ||
+                startedSession.parentSessionId
+              ? 'child'
+              : 'user',
+        })
+      }
     }
 
     if (event.type === 'run.finished') {
@@ -1021,10 +1056,44 @@ app.whenReady().then(() => {
       workerService?.settleRun(event)
 
       if (sessionId) {
+        const usageMeta = runUsageMeta.get(event.runId)
+        runUsageMeta.delete(event.runId)
+        const session = projectStore.getSession(sessionId)
+        const turnStatus = event.status === 'running' ? 'failed' : event.status
+        if (event.usage) {
+          const source: UsageSource =
+            usageMeta?.source ??
+            (session?.workerTaskId
+              ? 'worker'
+              : session?.flow === 'analysis' || session?.origin === 'child' || session?.parentSessionId
+                ? 'child'
+                : 'user')
+          usageService.record({
+            turnId: event.runId,
+            sessionId,
+            ...(session?.projectId ? { projectId: session.projectId } : {}),
+            ...(session?.mode ? { mode: session.mode } : {}),
+            source,
+            ...(usageMeta?.channelId ? { channelId: usageMeta.channelId } : {}),
+            ...(usageMeta?.provider ? { provider: usageMeta.provider } : {}),
+            ...(usageMeta?.modelId ? { modelId: usageMeta.modelId } : {}),
+            status: turnStatus,
+            at: event.startedAt ?? Date.now(),
+            ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+            input: event.usage.input,
+            output: event.usage.output,
+            cacheRead: event.usage.cacheRead,
+            cacheWrite: event.usage.cacheWrite,
+            ...(event.steps && event.steps.length > 0 ? { toolCalls: event.steps.length } : {}),
+            ...(event.changes && event.changes.length > 0
+              ? { changedFiles: event.changes.length }
+              : {}),
+          })
+        }
         sessionLog.appendTurnEnd(sessionId, {
           id: event.runId,
           text: event.text ?? '',
-          status: event.status === 'running' ? 'failed' : event.status,
+          status: turnStatus,
           changes: event.changes ?? [],
           steps: event.steps ?? [],
           ...(event.deliverables && event.deliverables.length > 0
@@ -1267,6 +1336,7 @@ app.whenReady().then(() => {
     })
   })
 
+  registerUsageIpc(usageService)
   registerFileIpc(projectStore, fileService)
   registerGitIpc(projectStore, gitService, gitMessages, gitPrefs, () => projectWatcher.sync(projectStore.listProjects()), sessionRunning)
 

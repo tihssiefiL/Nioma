@@ -115,6 +115,43 @@ export function toUsage(stats: SessionStatsLike, context: SessionStatsLike['cont
 }
 
 
+/**
+ * 单轮增量：两次会话累计快照之差。
+ *
+ * Pi 的 `getSessionStats()` 统计的是整份 transcript 当前分支的累计值；每次 run
+ * 都重新打开同一份 transcript，所以同一会话里每轮的累计值会一直增长。账本要的
+ * 是「这一轮实际花了多少」，必须与开跑前的快照相减。
+ *
+ * 字段取非负：回退分支再续跑时累计值可能变小，宁可记 0 也不要把负的用量带进
+ * 统计。`context` 用结束时的快照，它描述的是当前上下文占用而不是本轮消耗。
+ */
+export function subtractUsage(before: Usage, after: Usage): Usage {
+  const delta = (a: number, b: number): number => Math.max(0, roundToken(a - b))
+  const input = delta(after.input, before.input)
+  const output = delta(after.output, before.output)
+  const cacheRead = delta(after.cacheRead, before.cacheRead)
+  const cacheWrite = delta(after.cacheWrite, before.cacheWrite)
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    total: input + output + cacheRead + cacheWrite,
+    ...(after.cost !== undefined || before.cost !== undefined
+      ? { cost: Math.max(0, roundToken((after.cost ?? 0) - (before.cost ?? 0))) }
+      : {}),
+    ...(after.context ? { context: after.context } : {}),
+  }
+}
+
+/**
+ * 浮点价格相减会留下 0.30000000000000004 这类尾巴；token 都是整数，价格保留
+ * 6 位小数足够显示与后续累加。
+ */
+function roundToken(value: number): number {
+  return Number.isFinite(value) ? Math.round(value * 1e6) / 1e6 : 0
+}
+
 /** 本轮最终结果：把 Pi 的 stopReason 与取消意图统一成 Nioma 的终态。 */
 export interface RunOutcome {
   status: 'done' | 'failed' | 'stopped'

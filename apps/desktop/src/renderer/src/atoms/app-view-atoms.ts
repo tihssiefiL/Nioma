@@ -34,6 +34,7 @@ export type SettingsSection =
   | 'skills'
   | 'schedule'
   | 'about'
+  | 'usage'
   | 'diagnostics'
   | 'ui'
 

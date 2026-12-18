@@ -42,8 +42,8 @@ interface TurnStartEvent {
   modelId?: string
   /** `#专家` 单轮引用：本轮采用过的顾问建议。 */
   advisor?: { expertName: string; advice: string }
-  /** 外部接管任务的轮次；缺省为用户本人发言。 */
-  source?: 'worker'
+  /** 自动发起的轮次来源；缺省为用户本人发言。 */
+  source?: 'worker' | 'schedule'
   at: number
 }
 
@@ -277,7 +277,7 @@ export class SessionLog {
     meta: {
       modelId?: string
       advisor?: { expertName: string; advice: string }
-      source?: 'worker'
+      source?: 'worker' | 'schedule'
       quotes?: SelectionQuote[]
     } = {},
   ): void {
@@ -491,7 +491,7 @@ export class SessionLog {
         quotes?: SelectionQuote[]
         modelId?: string
         advisor?: { expertName: string; advice: string }
-        source?: 'worker'
+        source?: 'worker' | 'schedule'
         at: number
       }
     >()
@@ -515,7 +515,7 @@ export class SessionLog {
           ...(event.quotes ? { quotes: event.quotes } : {}),
           ...(event.modelId ? { modelId: event.modelId } : {}),
           ...(event.advisor ? { advisor: event.advisor } : {}),
-          ...(event.source === 'worker' ? { source: 'worker' as const } : {}),
+          ...(event.source ? { source: event.source } : {}),
           at: event.at,
         })
         // A turn appears on the branch when it starts, even if its end event is

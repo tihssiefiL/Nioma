@@ -46,7 +46,13 @@ import { compactToolInput, extractText, summarizeToolResult } from '../main/serv
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
 import { assertToolCoverage, buildToolAllowlist } from '../main/services/tool-catalog'
-import { classifyRunOutcome, collectFinalText, collectThinking, toUsage } from '../main/services/turn-summary'
+import {
+  classifyRunOutcome,
+  collectFinalText,
+  collectThinking,
+  subtractUsage,
+  toUsage,
+} from '../main/services/turn-summary'
 import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool } from '../main/services/granted-skill'
@@ -471,6 +477,18 @@ function collectUsage(session: AgentSession): Usage | undefined {
 }
 
 /**
+ * 本轮消耗 = 结束快照 - 开跑前快照。
+ *
+ * 缺少基线（会话创建前就失败等）时退回结束快照：那时没有更早的累计值可扣，
+ * 如实记录总比丢成 0 好；差值为负（回退分支后累计变小）时 subtractUsage 取 0。
+ */
+function collectTurnUsage(session: AgentSession, before: Usage | undefined): Usage | undefined {
+  const after = collectUsage(session)
+  if (!after) return undefined
+  return before ? subtractUsage(before, after) : after
+}
+
+/**
  * Pi prefixes its compaction failures with an English reason
  * (`Auto-compaction failed: …`). The toast already carries the code and the
  * Chinese message, so the prefix is dropped and only the cause is kept.
@@ -514,6 +532,9 @@ async function runAgent(
   // "copy up to turn N" is the transcript path ending at this entry.
   let piLeafIdBefore: string | undefined
   let piLeafId: string | undefined
+  // 本轮开跑前的会话累计用量快照。Pi 的 stats 是会话累计值，不是单轮值；
+  // 收尾时与结束快照相减，turn/end.usage 才是本轮真实消耗。
+  let usageBefore: Usage | undefined
 
   // One measurement point for both the success and failure paths, so a failed
   // turn still reports how long it ran instead of showing an empty footer.
@@ -1016,6 +1037,8 @@ async function runAgent(
       active.state = active.cancelled ? 'stopping' : 'running'
     }
     turnBaseline = session.messages.length
+    // 必须在 prompt 之前取基线；compaction 也可能产生用量，基线越早越完整。
+    usageBefore = collectUsage(session)
 
     // The host owns the extension lifecycle: `session_start` — the event that
     // makes the MCP extension read its registry and connect this run's servers —
@@ -1244,7 +1267,7 @@ async function runAgent(
       changes,
       steps: [...steps.values()],
       ...(deliverables.length > 0 ? { deliverables: deliverables.map((item) => ({ ...item })) } : {}),
-      usage: collectUsage(session),
+      usage: collectTurnUsage(session, usageBefore),
       ...(reasoning.thinking ? { thinking: reasoning.thinking } : {}),
       ...(reasoning.redacted ? { thinkingRedacted: true } : {}),
       ...(piLeafId ? { piLeafId } : {}),
@@ -1274,7 +1297,7 @@ async function runAgent(
       status: cancelled ? 'stopped' : 'failed',
       ...(failureText ? { text: failureText } : {}),
       ...(thinkingBuffer.trim() ? { thinking: thinkingBuffer.trim() } : {}),
-      usage: session ? collectUsage(session) : undefined,
+      usage: session ? collectTurnUsage(session, usageBefore) : undefined,
       ...(session ? { piLeafId: session.sessionManager.getLeafId() ?? undefined } : {}),
       ...(piLeafIdBefore ? { piLeafIdBefore } : {}),
       ...timing(),

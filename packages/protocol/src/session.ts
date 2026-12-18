@@ -61,9 +61,9 @@ export interface TurnRecord {
   modelId?: string
   /**
    * 这一轮的发起方可选标记：缺省是用户本人发言；`worker` 表示由外部接管
-   * 任务（MCP 下发）自动发起，界面据此与用户消息区分。
+   * 任务（MCP 下发）自动发起，`schedule` 表示定时任务触发，界面据此与用户消息区分。
    */
-  source?: 'worker'
+  source?: 'worker' | 'schedule'
   /**
    * 本轮由 `#专家` 触发的顾问建议。
    *

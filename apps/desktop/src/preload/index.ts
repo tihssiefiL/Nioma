@@ -18,6 +18,7 @@ import {
   PROJECT_IPC,
   REFERENCE_IPC,
   DIAGNOSTICS_IPC,
+  USAGE_IPC,
   UPDATE_IPC,
   SCHEDULE_IPC,
   SCHEDULE_PUSH,
@@ -90,6 +91,8 @@ import type {
   MemoryInput,
   MemoryItem,
   DiagnosticsReport,
+  UsageQuery,
+  UsageSummary,
   UpdateCheckResult,
   UpdateDownloadPush,
   ProjectCreateInput,
@@ -307,6 +310,10 @@ const api = {
         ipcRenderer.off(WORKER_PUSH.CHANGED, handler)
       }
     },
+  },
+  usage: {
+    summary: (query: UsageQuery): Promise<UsageSummary> =>
+      ipcRenderer.invoke(USAGE_IPC.SUMMARY, query),
   },
   diagnostics: {
     get: (): Promise<DiagnosticsReport> => ipcRenderer.invoke(DIAGNOSTICS_IPC.GET),

@@ -60,6 +60,8 @@ import type {
   PageViewLayout,
   PageViewState,
   DiagnosticsReport,
+  UsageQuery,
+  UsageSummary,
   UpdateCheckResult,
   UpdateDownloadPush,
   ProjectCreateInput,
@@ -286,6 +288,10 @@ declare global {
           referenceId: string,
           subPath?: string,
         ): Promise<void>
+      }
+      usage: {
+        /** 读取用量统计快照（只读聚合，主进程计算）。 */
+        summary(query: UsageQuery): Promise<UsageSummary>
       }
       diagnostics: {
         get(): Promise<DiagnosticsReport>

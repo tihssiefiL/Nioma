@@ -81,6 +81,7 @@ describe('buildSectionGroups', () => {
       'experts',
       'analysis',
       'schedule',
+      'usage',
       'about',
       'diagnostics',
     ])

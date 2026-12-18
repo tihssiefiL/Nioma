@@ -9,6 +9,7 @@ import {
   describeChangeSummary,
   inferCommitType,
   inferScope,
+  parseMessageUsage,
   pickMessageModel,
   requestCommitMessage,
   templateCommitMessage,
@@ -254,7 +255,7 @@ describe('requestCommitMessage', () => {
         status: 200,
       }),
     ) as unknown as typeof fetch
-    const text = await requestCommitMessage(
+    const { text } = await requestCommitMessage(
       { provider: 'openai', baseUrl: 'https://api.example.com/v1', models: ['m'], apiKey: 'k' },
       'm',
       'sys',
@@ -270,7 +271,7 @@ describe('requestCommitMessage', () => {
     const fetchImpl = vi.fn(async () =>
       new Response(JSON.stringify({ content: [{ type: 'text', text: 'fix: hi' }] }), { status: 200 }),
     ) as unknown as typeof fetch
-    const text = await requestCommitMessage(
+    const { text } = await requestCommitMessage(
       { provider: 'anthropic', baseUrl: 'https://api.anthropic.com', models: ['m'], apiKey: 'k' },
       'm',
       'sys',
@@ -292,7 +293,7 @@ describe('requestCommitMessage', () => {
       })
     }) as unknown as typeof fetch
 
-    const text = await requestCommitMessage(
+    const { text } = await requestCommitMessage(
       { provider: 'opencode-go', baseUrl: 'https://opencode.ai/inference/go', models: ['m'], apiKey: 'k' },
       'm',
       's',
@@ -465,5 +466,31 @@ describe('GitMessageService', () => {
     await expect(
       new GitMessageService(emptyGit, channels).suggest('/repo', 'auto', DEFAULT_GIT_PREFERENCES),
     ).rejects.toThrow('没有可提交的改动')
+  })
+})
+
+describe('parseMessageUsage', () => {
+  it('reads OpenAI and Anthropic usage shapes and ignores missing fields', () => {
+    expect(
+      parseMessageUsage({
+        usage: {
+          prompt_tokens: 120,
+          completion_tokens: 30,
+          prompt_tokens_details: { cached_tokens: 40 },
+        },
+      }),
+    ).toEqual({ input: 120, output: 30, cacheRead: 40, cacheWrite: 0 })
+    expect(
+      parseMessageUsage({
+        usage: {
+          input_tokens: 200,
+          output_tokens: 50,
+          cache_read_input_tokens: 60,
+          cache_creation_input_tokens: 10,
+        },
+      }),
+    ).toEqual({ input: 200, output: 50, cacheRead: 60, cacheWrite: 10 })
+    expect(parseMessageUsage({ usage: {} })).toBeNull()
+    expect(parseMessageUsage({})).toBeNull()
   })
 })

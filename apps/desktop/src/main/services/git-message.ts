@@ -15,6 +15,7 @@ import type {
 } from '@nioma/protocol'
 import { parseSplit } from './git-split'
 import { mapState, type GitService } from './git-service'
+import type { UsageLedgerEntry } from './usage-ledger'
 
 /** 生成提交信息只需要渠道的这几项；单独声明以便测试替身。 */
 export interface MessageChannelTarget {
@@ -290,13 +291,19 @@ function gatewayHeaders(target: MessageChannelTarget): Record<string, string> {
   return { [vendor.sessionHeader]: globalThis.crypto.randomUUID() }
 }
 
+/** 一次非流式补全的文本与 token 用量（响应缺失 usage 时 usage 为 null）。 */
+export interface CommitMessageResult {
+  text: string
+  usage: MessageUsage | null
+}
+
 export async function requestCommitMessage(
   target: MessageChannelTarget,
   model: string,
   system: string,
   user: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<string> {
+): Promise<CommitMessageResult> {
   const anthropic = providerApi(target.provider) === 'anthropic-messages'
   const headers: Record<string, string> = {
     'content-type': 'application/json',
@@ -360,7 +367,47 @@ export async function requestCommitMessage(
   } catch {
     throw new Error('渠道返回了无法解析的内容')
   }
-  return anthropic ? extractAnthropicText(payload) : extractOpenAiText(payload)
+  return {
+    text: anthropic ? extractAnthropicText(payload) : extractOpenAiText(payload),
+    usage: parseMessageUsage(payload),
+  }
+}
+
+export interface MessageUsage {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+}
+
+function count(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+/** 从非流式响应里取 token 用量；OpenAI 兼容与 Anthropic 两种形状。 */
+export function parseMessageUsage(payload: unknown): MessageUsage | null {
+  if (typeof payload !== 'object' || payload === null) return null
+  const usage = (payload as { usage?: unknown }).usage
+  if (typeof usage !== 'object' || usage === null) return null
+  const raw = usage as Record<string, unknown>
+  let input = 0
+  let output = 0
+  let cacheRead = 0
+  let cacheWrite = 0
+  if (typeof raw.prompt_tokens === 'number' || typeof raw.completion_tokens === 'number') {
+    input = count(raw.prompt_tokens)
+    output = count(raw.completion_tokens)
+    const details = raw.prompt_tokens_details as Record<string, unknown> | undefined
+    cacheRead = count(details?.cached_tokens)
+    cacheWrite = count(raw.cache_creation_input_tokens)
+  } else {
+    input = count(raw.input_tokens)
+    output = count(raw.output_tokens)
+    cacheRead = count(raw.cache_read_input_tokens)
+    cacheWrite = count(raw.cache_creation_input_tokens)
+  }
+  if (input + output + cacheRead + cacheWrite === 0) return null
+  return { input, output, cacheRead, cacheWrite }
 }
 
 interface PickedModel {
@@ -392,7 +439,30 @@ export class GitMessageService {
     private readonly git: GitService,
     private readonly channels: MessageChannelSource,
     private readonly fetchImpl: typeof fetch = fetch,
+    /** Git 辅助调用的用量记账；缺省不记（测试与无统计场景）。 */
+    private readonly recordUsage?: (entry: Omit<UsageLedgerEntry, 'version'>) => void,
   ) {}
+
+  /** 把一次 Git 辅助模型调用的 token 用量记入账本；不参与会话列表统计。 */
+  private noteUsage(
+    picked: PickedModel,
+    target: MessageChannelTarget,
+    usage: MessageUsage | null,
+    status: UsageLedgerEntry['status'] = 'done',
+  ): void {
+    if (!usage || !this.recordUsage) return
+    this.recordUsage({
+      turnId: `git-${globalThis.crypto.randomUUID()}`,
+      sessionId: 'git-assist',
+      source: 'git',
+      channelId: picked.channelId,
+      provider: target.provider,
+      modelId: picked.model,
+      status,
+      at: Date.now(),
+      ...usage,
+    })
+  }
 
   async planSplit(root: string, useModel: boolean, prefs: GitPreferences): Promise<GitSplitPlan> {
     const { head, tree, entries, revision } = await this.git.splitSnapshot(root)
@@ -414,7 +484,8 @@ export class GitMessageService {
         ].join('\n')
         const prompt = JSON.stringify({ files: paths.map((path, id) => ({ id, path })), patch })
         const raw = await requestCommitMessage(target, picked.model, instructions, prompt, this.fetchImpl)
-        return { revision, groups: parseSplit(raw, paths), model: picked.label }
+        this.noteUsage(picked, target, raw.usage)
+        return { revision, groups: parseSplit(raw.text, paths), model: picked.label }
       } catch {
         note = '模型调用失败或分组不完整，已改用本地分组'
       }
@@ -449,7 +520,9 @@ export class GitMessageService {
       '按 working 中的冲突段顺序，结合共同祖先 base 和两侧内容，给出每段替换文本。保留双方意图及换行，不输出冲突标记。',
       '只返回 JSON 字符串数组，一段对应一个字符串。不包含任何冲突段外的代码。',
     ].join('\n')
-    const raw = await requestCommitMessage(target, picked.model, instruction, data, this.fetchImpl)
+    const result = await requestCommitMessage(target, picked.model, instruction, data, this.fetchImpl)
+    this.noteUsage(picked, target, result.usage)
+    const raw = result.text
     let parts: unknown
     try { parts = JSON.parse(raw.trim().replace(/^`{3}(?:json)?\s*/i, '').replace(/\s*`{3}$/, '')) }
     catch { throw new Error('模型未返回完整的合并建议，请手动处理') }
@@ -473,7 +546,9 @@ export class GitMessageService {
     ].join('\n')
     let text: string
     try {
-      text = (await requestCommitMessage(target, picked.model, system, patch, this.fetchImpl)).trim()
+      const result = await requestCommitMessage(target, picked.model, system, patch, this.fetchImpl)
+      this.noteUsage(picked, target, result.usage)
+      text = result.text.trim()
     } catch (error) {
       throw new Error(describeError('GIT_REVIEW_FAILED', error instanceof Error ? error.message : '模型调用失败'))
     }
@@ -521,14 +596,15 @@ export class GitMessageService {
 
     const prompt = buildCommitPrompt(context, prefs)
     try {
-      const raw = await requestCommitMessage(
+      const result = await requestCommitMessage(
         target,
         picked.model,
         prompt.system,
         prompt.user,
         this.fetchImpl,
       )
-      const message = cleanModelMessage(raw, prefs)
+      this.noteUsage(picked, target, result.usage)
+      const message = cleanModelMessage(result.text, prefs)
       if (!message) {
         return { message: fallback, source: 'template', model: picked.label, note: '模型返回空内容' }
       }

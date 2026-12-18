@@ -599,3 +599,16 @@ export type {
   TerminalWriteResult,
 } from './terminal'
 export type { ProjectJob } from './agent'
+export { isUsageRange, isUsageSource, USAGE_IPC, USAGE_RANGES, USAGE_SOURCE_LABELS, USAGE_SOURCES } from './usage'
+export type {
+  UsageBreakdownRow,
+  UsageDayBucket,
+  UsageHourBucket,
+  UsageIpcChannel,
+  UsageQuery,
+  UsageRange,
+  UsageSource,
+  UsageSummary,
+  UsageTotals,
+  UsageWeekdayHourBucket,
+} from './usage'

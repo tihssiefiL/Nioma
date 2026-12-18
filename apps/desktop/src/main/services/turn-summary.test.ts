@@ -3,6 +3,7 @@ import {
   classifyRunOutcome,
   collectFinalText,
   collectThinking,
+  subtractUsage,
   toUsage,
   type SessionStatsLike,
 } from './turn-summary'
@@ -143,6 +144,53 @@ describe('classifyRunOutcome', () => {
     expect(classifyRunOutcome([oldReply, aborted], 1, false)).toEqual({ status: 'stopped' })
     expect(classifyRunOutcome([oldReply, { role: 'user' }, normal], 1, false)).toEqual({
       status: 'done',
+    })
+  })
+})
+
+describe('subtractUsage', () => {
+  const make = (input: number, output: number, cacheRead = 0, cacheWrite = 0) => ({
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    total: input + output + cacheRead + cacheWrite,
+  })
+
+  it('returns only what the turn added on top of the previous cumulative snapshot', () => {
+    const before = make(100, 20, 60, 5)
+    const after = make(260, 70, 170, 15)
+    expect(subtractUsage(before, after)).toEqual({
+      input: 160,
+      output: 50,
+      cacheRead: 110,
+      cacheWrite: 10,
+      total: 330,
+    })
+  })
+
+  it('keeps the latest context snapshot and drops cost unless known', () => {
+    const context = { tokens: 500, contextWindow: 128_000, percent: 0.39 }
+    const before = { ...make(10, 5), cost: 0.01 }
+    const after = { ...make(30, 12), cost: 0.03, context }
+    expect(subtractUsage(before, after)).toMatchObject({
+      total: 27,
+      cost: 0.02,
+      context,
+    })
+    expect(subtractUsage(make(1, 1), make(2, 2))).not.toHaveProperty('cost')
+    expect(subtractUsage(make(1, 1), make(2, 2))).not.toHaveProperty('context')
+  })
+
+  it('never produces negative usage when a rewind makes the cumulative total shrink', () => {
+    const before = make(500, 100, 400, 10)
+    const after = make(80, 30, 50, 5)
+    expect(subtractUsage(before, after)).toEqual({
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 0,
     })
   })
 })
