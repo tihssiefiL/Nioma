@@ -8,8 +8,6 @@ export interface ProjectInfo {
   createdAt: number
   updatedAt: number
   lastSessionId?: string
-  /** Project-level persistent reference files (relative paths within root). */
-  contextFiles?: string[]
   /**
    * 项目引用的库技能名（激活层，不复制实体）。进入该项目所有 Agent 会话的
    * 技能目录；悬空名（技能已删/改名）运行时跳过、UI 标缺失。
@@ -241,7 +239,6 @@ export const PROJECT_IPC = {
   REMOVE: 'projects:remove',
   /** 在系统文件管理器里打开项目根目录（托管项目默认位置的入口）。 */
   OPEN_IN_FILE_MANAGER: 'projects:openInFileManager',
-  SET_CONTEXT_FILES: 'projects:setContextFiles',
   /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
   SET_SKILL_REFS: 'projects:setSkillRefs',
   /** 手动归档 / 取消归档；不碰 updatedAt，侧栏顺序不是用户操作顺序。 */

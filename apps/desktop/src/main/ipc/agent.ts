@@ -23,7 +23,7 @@ import {
   childSendBlockReason,
   restrictGrantsToRead,
 } from '../services/child-session-policy'
-import { loadContextFiles, loadMentionFiles } from '../services/context-files'
+import { loadMentionFiles } from '../services/context-files'
 import type { FileService } from '../services/file-service'
 import type { ChannelService } from '../services/channel-service'
 import type { SessionLog } from '../services/session-log'
@@ -317,10 +317,6 @@ export function registerAgentIpc(
             fileService,
           )
         : []
-    const projectFiles =
-      session.mode === 'agent' && boundProject && boundProject.contextFiles?.length
-        ? loadContextFiles(boundProject.root, boundProject.contextFiles, fileService)
-        : []
 
     // 引用声明只给 agent 模式：chat 模式没有任何工具，声明「可读」只会诱导模型
     // 尝试调用不存在的 read。不可读的引用也不声明，避免模型反复重试必然失败的路径。
@@ -341,7 +337,6 @@ export function registerAgentIpc(
             })
           : [],
       ...(sessionFiles.length > 0 ? { sessionFiles } : {}),
-      ...(projectFiles.length > 0 ? { projectFiles } : {}),
       ...(referencePaths.length > 0 ? { referencePaths } : {}),
       // 点选的元素只对这一轮成立：它是「我说的就是这个」的强信号。
       ...(selectedElements.length > 0 ? { selectedElements } : {}),

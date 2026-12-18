@@ -31,8 +31,6 @@ export interface ProjectRecord {
   createdAt: number
   updatedAt: number
   lastSessionId?: string
-  /** Relative paths injected as reference context on every agent turn. */
-  contextFiles?: string[]
   /** 引用的库技能名（激活层，不复制实体）；悬空名运行时跳过、UI 标缺失。 */
   skillRefs?: string[]
   /** 手动归档标记；缺省等同未归档（项目不走自动归档规则）。 */
@@ -385,7 +383,7 @@ export class ProjectSessionStore {
   }
 
   /** 手动归档 / 取消归档项目。只改标记，不碰 updatedAt：项目的活跃时间
-   *  记的是会话活动与常驻上下文，不是最后一次点按钮。归档也不解除目录绑定，
+   *  记的是会话活动与项目配置，不是最后一次点按钮。归档也不解除目录绑定，
    *  目录监听、文件授权、会话索引全部保持原样。 */
   setProjectArchived(id: string, archived: boolean): ProjectRecord {
     const project = this.getProject(id)
@@ -456,22 +454,6 @@ export class ProjectSessionStore {
     }
     this.flush()
     return next
-  }
-
-  /** Replace the project's persistent reference-file list (relative paths). */
-  setContextFiles(projectId: string, files: string[]): ProjectRecord {
-    const project = this.getProject(projectId)
-    if (!project) throw new Error('项目不存在')
-
-    // Dedup, drop empties, sort for stable diffs and prompt output.
-    const next = [...new Set(files.map((file) => file.trim()).filter(Boolean))].sort()
-    const record: ProjectRecord = { ...project, contextFiles: next, updatedAt: Date.now() }
-    this.data = {
-      ...this.data,
-      projects: this.data.projects.map((item) => (item.id === projectId ? record : item)),
-    }
-    this.flush()
-    return record
   }
 
   /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */

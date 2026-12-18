@@ -119,14 +119,6 @@ export function registerProjectIpc(
     return true
   })
 
-  ipcMain.handle(PROJECT_IPC.SET_CONTEXT_FILES, (_event, id: unknown, files: unknown) => {
-    if (typeof id !== 'string' || !id) throw new Error('参数错误')
-    if (!Array.isArray(files) || files.some((file) => typeof file !== 'string')) {
-      throw new Error('文件列表参数错误')
-    }
-    return store.setContextFiles(id, files as string[])
-  })
-
   ipcMain.handle(PROJECT_IPC.SET_SKILL_REFS, (_event, id: unknown, names: unknown) => {
     if (typeof id !== 'string' || !id) throw new Error('参数错误')
     if (!Array.isArray(names) || names.some((name) => typeof name !== 'string')) {

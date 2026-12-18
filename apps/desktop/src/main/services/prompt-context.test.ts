@@ -25,11 +25,14 @@ describe('buildContextBlock', () => {
     expect(block).toContain('目录 src/lib/ 的结构（内容过长已截断）：')
   })
 
-  it('injects project reference files separately from session files', () => {
-    const block = buildContextBlock({
+  it('ignores legacy project reference files', () => {
+    const legacy = {
+      sessionFiles: [],
       projectFiles: [{ path: 'NIOMA.md', kind: 'file', content: '项目说明', truncated: false }],
-    })
-    expect(block).toContain('<project-reference-files>')
+    }
+    const block = buildContextBlock(legacy)
+    expect(block).not.toContain('NIOMA.md')
+    expect(block).not.toContain('<project-reference-files>')
     expect(block).not.toContain('<referenced-files>')
   })
 
@@ -301,21 +304,19 @@ describe('buildTurnPrompt', () => {
   })
 })
 describe('buildSystemPreamble / buildTurnContext split', () => {
-  it('keeps identity, safety, memory, skills and project files in the preamble', () => {
+  it('keeps identity, safety, memory and skills in the preamble', () => {
     const preamble = buildSystemPreamble({
       projectInstructions: '内部版本号 3.2.1',
       memory: [
         { id: 'm1', text: '称呼牛马', source: 'user', confidence: 1, createdAt: 1, updatedAt: 1, version: 1 },
       ],
       skills: [{ name: 'demo', description: 'A demo', location: '/skills/demo/SKILL.md', source: 'user' }],
-      projectFiles: [{ path: 'NIOMA.md', kind: 'file', content: '项目说明', truncated: false }],
     })
     expect(preamble).toContain('你是 Nioma')
     expect(preamble).toContain('<safety-and-process-rules>')
     expect(preamble).toContain('内部版本号 3.2.1')
     expect(preamble).toContain('- 称呼牛马')
     expect(preamble).toContain('- demo: A demo')
-    expect(preamble).toContain('<project-reference-files>')
   })
 
   it('keeps per-turn references out of the preamble and inside the turn', () => {

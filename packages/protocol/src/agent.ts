@@ -91,8 +91,6 @@ export interface AgentContext {
   tasks?: SessionTaskItem[]
   /** Per-turn @-mentioned files (session-level context). */
   sessionFiles?: ContextFile[]
-  /** Project-level persistent reference files, shown on every agent turn. */
-  projectFiles?: ContextFile[]
   /** 本会话显式引用的外部路径；仅声明路径，不内联内容。 */
   referencePaths?: ReferencePathInfo[]
   /**

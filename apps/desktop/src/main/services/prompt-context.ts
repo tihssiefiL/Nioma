@@ -62,7 +62,7 @@ function renderAttachment(attachment: RuntimeAttachment, mode: SessionMode): str
 
 /**
  * Static framing for one session: identity, capability, safety, project
- * instructions, memory, skill catalog and project reference files.
+ * instructions, memory and skill catalog.
  *
  * It goes into the system prompt (not the user message) because a Nioma
  * session now keeps its transcript: repeating this block on every user turn
@@ -214,14 +214,6 @@ export function buildSystemPreamble(
         '9. 注入的步骤里带「（用户手动标记）」的，表示用户亲自改过这一步：不要改回去，也不要重做已标完成的步骤；' +
         '如果你认为状态不对，先用一句话说明理由并询问用户，得到确认再改。\n' +
         '</state-tools>',
-    )
-  }
-
-  const projectFiles = context?.projectFiles ?? []
-  if (projectFiles.length > 0) {
-    const lines = projectFiles.map(renderContextFile)
-    sections.push(
-      `<project-reference-files>\n以下是本项目常驻参考文件，每轮对话均可见：\n\n${lines.join('\n\n')}\n</project-reference-files>`,
     )
   }
 

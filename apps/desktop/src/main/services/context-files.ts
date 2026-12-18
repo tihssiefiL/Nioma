@@ -162,33 +162,3 @@ export function loadMentionFiles(
 
   return result
 }
-
-/**
- * Resolve project-relative paths (from the project's persistent reference
- * list) into prompt-injectable ContextFiles. Paths must stay inside the project
- * root; unreadable entries degrade to a placeholder instead of failing the
- * whole turn.
- */
-export function loadContextFiles(
-  projectRoot: string,
-  relPaths: string[],
-  files: FileService,
-): ContextFile[] {
-  const root = toReal(projectRoot)
-  const grant: WorkspaceGrant = {
-    root,
-    mode: 'read',
-    source: 'project',
-    grantedAt: Date.now(),
-  }
-
-  const result: ContextFile[] = []
-  const seen = new Set<string>()
-  for (const relPath of relPaths) {
-    const path = relPath.replace(/^\.\//, '').trim()
-    if (!path || seen.has(path)) continue
-    seen.add(path)
-    result.push(loadRelative(root, grant, path, path, files))
-  }
-  return result
-}

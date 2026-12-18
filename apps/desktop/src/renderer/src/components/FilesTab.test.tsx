@@ -49,7 +49,7 @@ function installBridge() {
     writable: true,
     value: {
       files: bridge,
-      projects: { setContextFiles: vi.fn(async () => project), openInFileManager: vi.fn(async () => true) },
+      projects: { openInFileManager: vi.fn(async () => true) },
       skills: { list: vi.fn(async () => []) },
       attachments: { importProjectFile: vi.fn(async () => []) },
       agent: { poll: async () => [], send: vi.fn(async () => ({ runId: 'r1' })) },

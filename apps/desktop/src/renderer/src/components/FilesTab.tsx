@@ -42,11 +42,11 @@ import { FolderIcon } from '../ui/icons'
 import { Checkbox, Input, Menu, Modal, Select, Textarea, Tooltip, confirm, notify } from '../ui'
 
 /* ------------------------------------------------------------------ */
-/* Tab: files（目录树 + 常驻上下文；预览在顶栏的独立标签里打开）        */
+/* Tab: files（目录树；预览在顶栏的独立标签里打开）        */
 /* ------------------------------------------------------------------ */
 
 /**
- * 文件 Tab：项目目录树 + 常驻上下文标记。
+ * 文件 Tab：项目目录树。
  *
  * 从 SidePanel 整块搬出：它自带全部状态（展开、拖拽、新建、重命名/移动），
  * 与其它 Tab 不共享变量。搬移前先补了初始渲染测试兜底。
@@ -63,7 +63,7 @@ function ancestorsOf(path: string): string[] {
 }
 
 export function FilesTab(): React.JSX.Element {
-  const [projects, setProjects] = useAtom(projectsAtom)
+  const projects = useAtomValue(projectsAtom)
   const activeId = useAtomValue(activeProjectIdAtom)
   const project = projects.find((item) => item.id === activeId) ?? null
   const projectId = project?.id ?? null
@@ -101,8 +101,6 @@ export function FilesTab(): React.JSX.Element {
   const openPreview = useSetAtom(openPreviewTabAtom)
   const prunePreviews = useSetAtom(prunePreviewTabsAtom)
 
-  const pinned = useMemo(() => new Set(project?.contextFiles ?? []), [project])
-  const [busy, setBusy] = useState(false)
 
   // 已经开着预览标签的文件：目录树里给一行标记，方便从预览回到列表时定位。
   const openPaths = useMemo(
@@ -318,23 +316,6 @@ export function FilesTab(): React.JSX.Element {
     }
   }
 
-  async function togglePin(path: string): Promise<void> {
-    if (!project || busy) return
-    const next = new Set(pinned)
-    if (next.has(path)) next.delete(path)
-    else next.add(path)
-
-    setBusy(true)
-    try {
-      const updated = await window.nioma.projects.setContextFiles(project.id, [...next])
-      setProjects((current) => current.map((item) => (item.id === updated.id ? updated : item)))
-    } catch (cause) {
-      notify.error({ title: '更新常驻上下文失败', description: formatIpcError(cause) })
-    } finally {
-      setBusy(false)
-    }
-  }
-
   async function deleteFile(path: string): Promise<void> {
     if (!project || fileBusy) return
     const confirmed = await confirm({
@@ -487,19 +468,6 @@ export function FilesTab(): React.JSX.Element {
                 <span className="tree-caret">{open ? '▾' : '▸'}</span>
                 <span className="tree-name">{node.name}</span>
               </button>
-              <span
-                role="button"
-                tabIndex={0}
-                className={`tree-pin${pinned.has(node.path) ? ' on' : ''}`}
-                aria-label={pinned.has(node.path) ? '取消常驻' : '设为常驻上下文'}
-                title={pinned.has(node.path) ? '项目常驻上下文：设为目录，每轮注入其结构' : '设为项目常驻上下文'}
-                onClick={() => void togglePin(node.path)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') void togglePin(node.path)
-                }}
-              >
-                ★
-              </span>
               <Menu
                 label={`${node.name} 的更多操作`}
                 triggerClassName="tree-menu"
@@ -548,25 +516,6 @@ export function FilesTab(): React.JSX.Element {
             <FileIcon name={node.name} isDir={false} />
             <span className="tree-name" data-git={changes.get(node.path)?.state}>{node.name}</span>
           </button>
-          <span
-            role="button"
-            tabIndex={0}
-            className={`tree-pin${pinned.has(node.path) ? ' on' : ''}`}
-            aria-label={pinned.has(node.path) ? '取消常驻' : '设为常驻上下文'}
-            title={pinned.has(node.path) ? '项目常驻上下文：每轮注入该文件内容' : '设为项目常驻上下文'}
-            onClick={(event) => {
-              event.stopPropagation()
-              void togglePin(node.path)
-            }}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.stopPropagation()
-                void togglePin(node.path)
-              }
-            }}
-          >
-            ★
-          </span>
           <Menu
             label={`${node.name} 的更多操作`}
             triggerClassName="tree-menu"
@@ -638,7 +587,6 @@ export function FilesTab(): React.JSX.Element {
       <header className="side-file-heading">
         <span>项目文件</span>
         <span className="side-file-heading-actions">
-          <span className="muted">★ 常驻上下文</span>
           {project ? (
             <Tooltip label={`${fileManagerLabel('dir')}项目文件夹`}>
               <button
@@ -730,9 +678,6 @@ export function FilesTab(): React.JSX.Element {
         </div>
       )}
 
-      <p className="muted file-hint side-hint">
-        ★ 标记的文件/目录会作为项目常驻上下文，每轮随提示注入。
-      </p>
       {dropActive ? <p className="drop-overlay">松开以导入文件或文件夹到项目</p> : null}
 
       {blame && blame.id === projectId && <Modal open onClose={() => setBlame(null)} title={'行历史 · ' + blame.path} size="lg" footer={null}>

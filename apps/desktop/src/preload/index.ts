@@ -648,8 +648,6 @@ const api = {
     /** 在系统文件管理器里打开项目根目录。 */
     openInFileManager: (id: string): Promise<boolean> =>
       ipcRenderer.invoke(PROJECT_IPC.OPEN_IN_FILE_MANAGER, id),
-    setContextFiles: (id: string, files: string[]): Promise<ProjectInfo> =>
-      ipcRenderer.invoke(PROJECT_IPC.SET_CONTEXT_FILES, id, files),
     /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
     setSkillRefs: (id: string, names: string[]): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.SET_SKILL_REFS, id, names),

@@ -416,7 +416,6 @@ declare global {
         remove(id: string): Promise<TerminalRemoveProjectResult>
         /** 在系统文件管理器里打开项目根目录。 */
         openInFileManager(id: string): Promise<boolean>
-        setContextFiles(id: string, files: string[]): Promise<ProjectInfo>
         /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
         setSkillRefs(id: string, names: string[]): Promise<ProjectInfo>
         setArchived(id: string, archived: boolean): Promise<ProjectInfo>

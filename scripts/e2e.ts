@@ -335,36 +335,6 @@ try {
     return answer
   }
 
-  // --- Persistent-context star: click -> UI state -> IPC persistence ------
-  const readmeRow = page.locator('.project-files .tree-row.file').filter({ hasText: 'README.md' })
-  assert((await readmeRow.count()) === 1, '项目文件树中应只有一行 README.md')
-  await readmeRow.hover()
-  await readmeRow.getByRole('button', { name: '设为常驻上下文', exact: true }).click()
-  await readmeRow.locator('.tree-pin.on').waitFor({ timeout: 10_000 })
-  const markedProjects = (await page.evaluate('window.nioma.projects.list()')) as Array<{
-    id: string
-    contextFiles?: string[]
-  }>
-  assert(
-    markedProjects.find((item) => item.id === 'e2e-project')?.contextFiles?.includes('README.md'),
-    '点亮星标后未持久化 README.md',
-  )
-  assert(
-    (await page.locator('.side-preview-tab').count()) === 0,
-    '点击星标不应触发文件预览',
-  )
-  await readmeRow.getByRole('button', { name: '取消常驻', exact: true }).click()
-  await readmeRow.locator('.tree-pin.on').waitFor({ state: 'detached', timeout: 10_000 })
-  const unmarkedProjects = (await page.evaluate('window.nioma.projects.list()')) as Array<{
-    id: string
-    contextFiles?: string[]
-  }>
-  assert(
-    !unmarkedProjects.find((item) => item.id === 'e2e-project')?.contextFiles?.includes('README.md'),
-    '取消星标后仍残留 README.md',
-  )
-  results.context_file_star = { marked: true, persisted: true, unmarked: true, previewOpened: false }
-
   // --- Project files: create and import through the real side-panel UI -----
   await page.getByRole('button', { name: '＋ 新建文件', exact: true }).click()
   await page.getByRole('textbox', { name: '项目内文件路径' }).fill('docs/panel-created.txt')

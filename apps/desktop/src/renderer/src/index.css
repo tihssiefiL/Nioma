@@ -4175,30 +4175,6 @@ body.is-resizing .workspace {
   overflow: auto;
 }
 
-/* Tree: persistent-context star */
-.tree-pin {
-  margin-left: auto;
-  padding: 0 4px;
-  color: var(--text-dim);
-  font-size: 11px;
-  opacity: 0;
-  border-radius: 4px;
-}
-
-.tree-row:hover .tree-pin,
-.tree-pin.on,
-.tree-pin:focus-visible {
-  opacity: 1;
-}
-
-.tree-pin.on {
-  color: var(--accent);
-}
-
-.tree-pin:hover {
-  background: var(--bg-hover);
-}
-
 /* 行内主区：文件名可省略，右侧动作区固定，长文件名不会把按钮顶出行外。 */
 /* 悬停底色由整行绘制，避免全局 button:hover 给文件名再铺一层。 */
 .tree-row > .tree-row-hit {
@@ -4241,10 +4217,6 @@ body.is-resizing .workspace {
 .change-line .tree-menu:focus-visible,
 .change-line .tree-menu[aria-expanded='true'] {
   opacity: 1;
-}
-
-.side-hint {
-  padding: 10px 14px 6px;
 }
 
 /* Changes tab */
