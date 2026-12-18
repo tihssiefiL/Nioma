@@ -1352,8 +1352,15 @@
   background: var(--bg-card);
   box-shadow: 0 18px 40px rgb(0 0 0 / 40%);
   color: var(--text-secondary);
-  pointer-events: auto;
+  /* 卡片本体点击穿透：角落通知停留期间不挡住下方的常驻 UI（如 Git 提交选项），
+   * 只有按钮保持可点。副作用是正文不再响应悬停——非操作类通知的倒计时
+   * 因此变成真实时间，与「展示时间 ≠ 撤销窗口」的约定一致。 */
+  pointer-events: none;
   animation: ui-notify-in 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.ui-notify :is(.ui-notify-action, .ui-notify-close) {
+  pointer-events: auto;
 }
 
 .ui-notify.is-leaving {
