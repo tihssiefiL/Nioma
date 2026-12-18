@@ -1235,7 +1235,10 @@ try {
   }
   await review.locator('.git-file-main').filter({ hasText: 'demo.ts' }).click()
   await review.locator('.review-code .tok-keyword').first().waitFor()
-  await review.getByRole('button', { name: '左右对比' }).click()
+  // 左右对比开关持久化在 Electron userData（不随 NIOMA_HOME 隔离）：上次运行
+  // 点过之后这里可能已经是对比视图。只在统一视图时才点击，避免按钮名不匹配。
+  const splitButton = review.getByRole('button', { name: '左右对比' })
+  if (await splitButton.count()) await splitButton.click()
   await review.locator('.review-row .git-diff-line:nth-child(2)').first().waitFor()
   await review.getByRole('button', { name: '返回对话', exact: true }).click()
   await review.locator('.git-file').filter({ hasText: 'demo.ts' }).locator('.ui-checkbox').click()
