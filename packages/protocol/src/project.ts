@@ -173,9 +173,9 @@ export function collectChildSessionIds(
 }
 
 /**
- * 「创建空白项目」选中的父目录。
+ * 「创建空白项目」选中的项目文件夹。
  *
- * 绝对路径只用于渲染层展示；真正建目录时只认 `token`（主进程内存句柄），
+ * 绝对路径只用于渲染层展示；真正登记项目时只认 `token`（主进程内存句柄），
  * 与文件 IPC 不接受渲染层绝对路径的约定保持一致。
  */
 export interface ProjectParentPick {
@@ -186,9 +186,9 @@ export interface ProjectParentPick {
 /**
  * 创建空白项目的请求：名称必填；位置可选。
  *
- * 带 `token` 时建在用户选中的位置；不带时落在默认位置（应用配置目录下的
- * `projects`），用户不必为了开一个空项目先去选文件夹。
- * token 一次性、有有效期，失败后保留以便换个名称重试。
+ * 带 `token` 时直接使用所选文件夹作为项目目录（名称仅作显示名）；不带时在默认
+ * 位置（应用配置目录下的 `projects`）新建同名文件夹，用户不必为了开一个空项目
+ * 先去选文件夹。token 一次性、有有效期，失败后保留以便换个名称重试。
  */
 export interface ProjectCreateInput {
   name: string
@@ -232,9 +232,9 @@ export const PROJECT_IPC = {
   ADD: 'projects:add',
   /** 不选位置时的默认父目录（只读展示）。 */
   DEFAULT_PARENT: 'projects:defaultParent',
-  /** 「创建空白项目」第一步：选择新项目的父目录，回传展示用路径与一次性 token。 */
+  /** 「创建空白项目」第一步：选择项目文件夹，回传展示用路径与一次性 token。 */
   PICK_PARENT: 'projects:pickParent',
-  /** 「创建空白项目」第二步：在已选位置下建目录并登记项目。 */
+  /** 「创建空白项目」第二步：按所选文件夹（或默认位置）登记项目。 */
   CREATE: 'projects:create',
   REMOVE: 'projects:remove',
   /** 在系统文件管理器里打开项目根目录（托管项目默认位置的入口）。 */

@@ -80,6 +80,8 @@ describe('ProjectCreateDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: '选择位置' }))
     await waitFor(() => expect(screen.getByText('C:\\work')).toBeDefined())
     expect(screen.getByText('位置')).toBeDefined()
+    // 所选文件夹直接作为项目目录：不能再暗示会再拼一层同名文件夹。
+    expect(screen.getByText('所选文件夹直接作为项目目录，项目名称仅用于显示。')).toBeDefined()
 
     fireEvent.click(screen.getByRole('button', { name: '创建' }))
 

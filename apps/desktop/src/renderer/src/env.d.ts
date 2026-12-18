@@ -426,11 +426,11 @@ declare global {
         list(): Promise<ProjectInfo[]>
         /** 从已有文件夹创建：原生目录选择框，取消返回 null。 */
         add(): Promise<ProjectInfo | null>
-        /** 「创建空白项目」第一步：选新项目的位置，只回传展示路径与一次性 token。 */
+        /** 「创建空白项目」第一步：选项目文件夹，只回传展示路径与一次性 token。 */
         pickParent(): Promise<ProjectParentPick | null>
         /** 不选位置时的默认父目录（只读展示）。 */
         defaultParent(): Promise<string>
-        /** 「创建空白项目」第二步：建目录并登记项目；不带 token 时用默认位置。 */
+        /** 「创建空白项目」第二步：登记项目；带 token 时直接用所选文件夹，不带则用默认位置新建同名文件夹。 */
         create(input: ProjectCreateInput): Promise<ProjectInfo>
         remove(id: string): Promise<TerminalRemoveProjectResult>
         /** 在系统文件管理器里打开项目根目录。 */

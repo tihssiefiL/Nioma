@@ -658,10 +658,10 @@ const api = {
     /** 不选位置时的默认父目录（只读展示）。 */
     defaultParent: (): Promise<string> =>
       ipcRenderer.invoke(PROJECT_IPC.DEFAULT_PARENT),
-    /** 「创建空白项目」第一步：选位置（原生目录选择框），取消返回 null。 */
+    /** 「创建空白项目」第一步：选项目文件夹（原生目录选择框），取消返回 null。 */
     pickParent: (): Promise<ProjectParentPick | null> =>
       ipcRenderer.invoke(PROJECT_IPC.PICK_PARENT),
-    /** 「创建空白项目」第二步：建目录并登记项目；不带 token 时用默认位置。 */
+    /** 「创建空白项目」第二步：登记项目（带 token 直接用所选文件夹，不带则默认位置新建同名文件夹）。 */
     create: (input: ProjectCreateInput): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.CREATE, input),
     remove: (id: string): Promise<TerminalRemoveProjectResult> =>

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, parse } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -7,6 +7,8 @@ import {
   MAX_PROJECT_NAME_LENGTH,
   createProjectFolder,
   defaultProjectsRoot,
+  resolveBlankProjectTarget,
+  resolvePickedProjectRoot,
   validateProjectName,
 } from './project-creation'
 
@@ -97,5 +99,66 @@ describe('createProjectFolder', () => {
   it('never creates the filesystem root itself as a project folder', () => {
     // 名称校验在先：这类输入连目录都不会尝试创建。
     expect(() => createProjectFolder(parse(tmpdir()).root, '..')).toThrow()
+  })
+})
+
+describe('resolvePickedProjectRoot', () => {
+  it('uses the picked folder itself as the project root', () => {
+    const picked = createParent()
+
+    expect(resolvePickedProjectRoot(picked)).toBe(picked)
+  })
+
+  it('does not create a nested same-name folder inside the pick', () => {
+    const parent = createParent()
+    const picked = join(parent, 'nioma-demo')
+    mkdirSync(picked)
+
+    expect(resolvePickedProjectRoot(picked)).toBe(picked)
+    expect(existsSync(join(picked, 'nioma-demo'))).toBe(false)
+    expect(readdirSync(picked)).toEqual([])
+  })
+
+  it('fails when the picked folder disappeared before creation', () => {
+    const picked = createParent()
+    rmSync(picked, { recursive: true, force: true })
+
+    expect(() => resolvePickedProjectRoot(picked)).toThrow('选择的位置不存在')
+  })
+
+  it('rejects a file and the filesystem root', () => {
+    const parent = createParent()
+    const file = join(parent, 'file.txt')
+    writeFileSync(file, 'x')
+
+    expect(() => resolvePickedProjectRoot(file)).toThrow('选择的位置不存在')
+    expect(() => resolvePickedProjectRoot(parse(parent).root)).toThrow('盘符根或文件系统根')
+  })
+})
+
+describe('resolveBlankProjectTarget', () => {
+  it('takes the picked folder as root and keeps the name as display name only', () => {
+    const picked = createParent()
+
+    const target = resolveBlankProjectTarget(' nioma-demo ', picked)
+
+    expect(target).toEqual({ name: 'nioma-demo', root: picked })
+    // 不会再在所选文件夹里再套一层同名文件夹。
+    expect(readdirSync(picked)).toEqual([])
+  })
+
+  it('creates a same-name folder under the default root without a location', () => {
+    const home = createParent()
+    const previous = process.env.NIOMA_HOME
+    process.env.NIOMA_HOME = home
+    try {
+      const target = resolveBlankProjectTarget(' nioma-demo ')
+
+      expect(target).toEqual({ name: 'nioma-demo', root: join(defaultProjectsRoot(), 'nioma-demo') })
+      expect(existsSync(target.root)).toBe(true)
+    } finally {
+      if (previous === undefined) delete process.env.NIOMA_HOME
+      else process.env.NIOMA_HOME = previous
+    }
   })
 })

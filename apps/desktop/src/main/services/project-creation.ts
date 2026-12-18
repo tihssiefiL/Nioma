@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, statSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { getConfigDir } from '../config-paths'
+import { isFilesystemRoot } from './workspace'
 
 /** 名称长度上限：够放「nioma-desktop-实验分支」这类名字，又不至于把侧栏撑坏。 */
 export const MAX_PROJECT_NAME_LENGTH = 64
@@ -80,4 +81,43 @@ export function createProjectFolder(
   }
 
   return { name, root }
+}
+
+/**
+ * 「创建空白项目」在系统选择框里选中的文件夹：直接作为项目目录，不再往下拼项目名。
+ *
+ * 选位置的人是按项目名建好（或在选择框里新建）文件夹再选的，再拼一层同名目录只会
+ * 得到 `位置/名称` 的空嵌套目录，对话的工作目录也就对不上用户真正选中的文件夹。
+ * 位置在选中后到点创建前被删/移走时按失败处理，不替用户重建。
+ */
+export function resolvePickedProjectRoot(path: string): string {
+  if (isFilesystemRoot(path)) {
+    throw new Error('不能把盘符根或文件系统根直接作为项目，请选择里面的文件夹')
+  }
+  let isDirectory = false
+  try {
+    isDirectory = statSync(path).isDirectory()
+  } catch {
+    // 目录已经不存在：交给下面统一报错。
+  }
+  if (!isDirectory) throw new Error('选择的位置不存在，请重新选择')
+  return resolve(path)
+}
+
+/**
+ * 「创建空白项目」的目标解析：选了位置就用所选文件夹本身作项目目录，
+ * 不选位置才在默认目录下新建同名文件夹（`<配置目录>/projects/<名称>`）。
+ *
+ * 项目名称始终过一遍目录名合法性检查：选了位置的名称只是显示名，但同一套
+ * 校验能让以后的默认位置创建保持口径一致，也避免用户把路径分隔符当名称填进来。
+ */
+export function resolveBlankProjectTarget(
+  name: unknown,
+  pickedPath?: string,
+): { name: string; root: string } {
+  const projectName = validateProjectName(name)
+  if (typeof pickedPath === 'string') {
+    return { name: projectName, root: resolvePickedProjectRoot(pickedPath) }
+  }
+  return createProjectFolder(defaultProjectsRoot(), projectName, { createParent: true })
 }

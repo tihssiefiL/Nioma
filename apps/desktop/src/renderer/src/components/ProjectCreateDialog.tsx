@@ -13,8 +13,9 @@ export interface ProjectCreateDialogProps {
 /**
  * 「创建空白项目」对话框：填名称即可，位置可选。
  *
- * 不选位置时项目落在默认目录（主进程返回，开发态与正式安装各一份），
- * 选了位置就建在那里。位置本身由主进程建目录，渲染层只拿展示用路径与一次性 token。
+ * 不选位置时项目落在默认目录下的同名文件夹（主进程返回，开发态与正式安装各一份），
+ * 选了位置就直接用所选文件夹作为项目目录，项目名称仅用作显示名。
+ * 位置由主进程解析，渲染层只拿展示用路径与一次性 token。
  */
 export function ProjectCreateDialog({ open, onClose, onCreated }: ProjectCreateDialogProps): React.JSX.Element {
   const [name, setName] = useState('')
@@ -91,7 +92,7 @@ export function ProjectCreateDialog({ open, onClose, onCreated }: ProjectCreateD
         if (!busy) onClose()
       }}
       title="创建空白项目"
-      description="填写名称即可；不选位置时，项目会建在默认目录下。"
+      description="填写名称；不选位置时，项目建在默认目录下的同名文件夹里。"
       size="sm"
       footer={
         <>
@@ -149,7 +150,7 @@ export function ProjectCreateDialog({ open, onClose, onCreated }: ProjectCreateD
           </div>
           <p className="project-create-hint">
             {parent
-              ? '项目会建在这个位置下的同名文件夹里。'
+              ? '所选文件夹直接作为项目目录，项目名称仅用于显示。'
               : '不选位置时，项目建在默认目录下的同名文件夹里。'}
           </p>
         </div>
