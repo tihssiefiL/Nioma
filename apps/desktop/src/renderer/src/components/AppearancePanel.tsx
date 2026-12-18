@@ -338,11 +338,24 @@ export function AppearancePanel(): React.JSX.Element {
               />
             </div>
           </div>
+        </div>
+      </section>
 
+      <section className="settings-block">
+        <header className="settings-block-header">
+          <div>
+            <h2>通知</h2>
+            <p className="muted">
+              角落通知（清理、撤回、导出结果这类）的展示位置与停留时长。带操作按钮的通知（如废纸篓撤回）有自己的生命周期，不受这些设置影响。
+            </p>
+          </div>
+        </header>
+
+        <div className="setting-rows">
           <div className="setting-row">
             <div className="setting-row-text">
               <div className="setting-row-title">通知位置</div>
-              <div className="setting-row-hint">角落通知（清理、撤回、导出结果这类）出现在屏幕的哪个角</div>
+              <div className="setting-row-hint">出现在屏幕的哪个角</div>
             </div>
             <div className="setting-row-actions">
               <Select
