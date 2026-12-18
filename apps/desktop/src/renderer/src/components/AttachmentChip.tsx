@@ -1,6 +1,6 @@
-import type { AttachmentInfo } from '@nioma/protocol'
+import { useState } from 'react'
+import { mediaUrlForAttachment, type AttachmentInfo } from '@nioma/protocol'
 import { formatFileSize } from '../lib/attachments'
-import { useAttachmentImage } from '../lib/attachment-image'
 import { Tooltip } from '../ui'
 
 function PaperclipIcon(): React.JSX.Element {
@@ -54,7 +54,8 @@ export function AttachmentChip({
   /** Opens the image gallery at this attachment (images only). */
   onOpen?: () => void
 }): React.JSX.Element {
-  const thumbnail = useAttachmentImage(sessionId, attachment)
+  const thumbnail = sessionId && attachment.kind === 'image' ? mediaUrlForAttachment(sessionId, attachment.id) : ''
+  const [failedUrl, setFailedUrl] = useState('')
   const caption = `${attachment.name} · ${formatFileSize(attachment.size)}`
   const removeButton = (
     <Tooltip label="仅从本轮移除，不删除对话文件">
@@ -69,7 +70,7 @@ export function AttachmentChip({
     </Tooltip>
   )
 
-  if (attachment.kind === 'image' && thumbnail) {
+  if (thumbnail && thumbnail !== failedUrl) {
     return (
       <span className="attachment-thumb" title={caption}>
         <button
@@ -78,7 +79,7 @@ export function AttachmentChip({
           aria-label={`查看大图：${attachment.name}`}
           onClick={onOpen}
         >
-          <img src={thumbnail} alt={attachment.name} />
+          <img src={thumbnail} alt={attachment.name} onError={() => setFailedUrl(thumbnail)} />
         </button>
         {removeButton}
       </span>

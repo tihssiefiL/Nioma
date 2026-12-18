@@ -1687,9 +1687,9 @@ try {
     .filter({ hasText: 'clipboard.png' })
     .locator('.tree-row-hit')
     .click()
-  await page.locator('img.attachment-image-preview').waitFor({ timeout: 10_000 })
+  await page.locator('.preview-pane[data-kind="attachment"] .media-stage img').waitFor({ timeout: 10_000 })
   await page.waitForFunction(
-    () => (document.querySelector('img.attachment-image-preview'))?.naturalWidth === 1,
+    () => (document.querySelector('.preview-pane[data-kind="attachment"] .media-stage img'))?.naturalWidth === 1,
     undefined,
     { timeout: 10_000 },
   )

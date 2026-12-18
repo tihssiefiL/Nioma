@@ -44,7 +44,22 @@ describe('PreviewTabStrip', () => {
   })
 })
 
-describe('PreviewPane markdown rendering', () => {
+describe('PreviewPane rendering', () => {
+  it('loads extensionless attachment images from the media protocol and handles missing files', async () => {
+    window.nioma.attachments.preview = vi.fn(async () => ({
+      attachment: { id: 'a1', name: 'shot', mimeType: 'image/png', size: 42, createdAt: 1,
+        source: 'paste' as const, kind: 'image' as const },
+      media: { kind: 'image' as const, mimeType: 'image/png' },
+      truncated: false,
+    }))
+    renderDom(<PreviewPane tab={attachmentPreviewTab('s1', 'a1', 'shot')} onClose={() => {}} />)
+    const image = await screen.findByRole('img')
+    expect(image.getAttribute('src')).toBe('nioma-media://attachment/s1/a1')
+    fireEvent.error(image)
+    expect(screen.getByText('无法预览这个文件')).toBeTruthy()
+  })
+
+
   beforeEach(() => {
     Object.defineProperty(window, 'nioma', {
       configurable: true,

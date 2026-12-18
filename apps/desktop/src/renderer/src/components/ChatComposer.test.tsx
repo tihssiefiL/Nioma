@@ -7,6 +7,7 @@ import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { activePreviewIdAtom } from '../atoms/preview-atoms'
 import { sidePanelTabAtom, draftsAtom, sidePanelCollapsedAtom } from '../atoms/ui-atoms'
 import { folderTargetAtom } from '../lib/folder-reveal'
+import { AttachmentChip } from './AttachmentChip'
 import { FilesTab } from './FilesTab'
 import { sessionChatsAtom } from '../atoms/chat-atoms'
 import { quoteDraftsStoreAtom } from '../atoms/quote-drafts'
@@ -450,6 +451,19 @@ describe('ChatView selection quotes', () => {
 })
 
 describe('ChatView attachments', () => {
+  it('falls back to a removable file chip if the thumbnail fails', () => {
+    const remove = vi.fn()
+    render(<AttachmentChip sessionId="s1" onRemove={remove} attachment={{
+      id: 'a1', name: 'shot', kind: 'image', mimeType: 'image/png', size: 20, source: 'paste', createdAt: 1,
+    }} />)
+    const image = screen.getByAltText('shot')
+    expect(image.getAttribute('src')).toBe('nioma-media://attachment/s1/a1')
+    fireEvent.error(image)
+    expect(screen.getByText('shot')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '从本轮移除附件：shot' }))
+    expect(remove).toHaveBeenCalledOnce()
+  })
+
   it('renders a historical image alias once, in place, and previews the original ID', async () => {
     installBridge()
     const chat = createSessionChat()
@@ -460,17 +474,18 @@ describe('ChatView attachments', () => {
         source: 'upload', size: 32, createdAt: 1 }],
     }]
     getDefaultStore().set(sessionChatsAtom, new Map([['s1', chat]]))
-    const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB'
-    vi.mocked(window.nioma.attachments.preview).mockResolvedValueOnce({
-      attachment: chat.messages[0]!.attachments![0]!, data,
-    } as Awaited<ReturnType<typeof window.nioma.attachments.preview>>)
+    const url = 'nioma-media://attachment/s1/logo3'
     const { container } = render(<ChatView />)
-    expect((await screen.findByAltText('logo.png')).getAttribute('src')).toBe('data:image/png;base64,' + data)
+    expect((await screen.findByAltText('logo.png')).getAttribute('src')).toBe(url)
     expect(container.querySelector('.message.user .message-text')?.textContent).toBe(' 这是啥')
     expect(container.querySelector('.message-attachments')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '预览图片：logo.png' }))
     expect(await screen.findByRole('dialog', { name: '附件大图预览' })).toBeTruthy()
-    expect(window.nioma.attachments.preview).toHaveBeenCalledWith('s1', 'logo3')
+    const image = document.querySelector('.lightbox-image')!
+    expect(image.getAttribute('src')).toBe(url)
+    fireEvent.error(image)
+    expect(screen.getByText(/无法读取这张图片/)).toBeTruthy()
+    expect(window.nioma.attachments.preview).not.toHaveBeenCalled()
   })
 
   it('opens sent files in the side panel and reveals a dot folder in the project tree', async () => {

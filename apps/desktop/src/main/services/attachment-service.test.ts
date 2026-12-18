@@ -98,7 +98,7 @@ describe('AttachmentService', () => {
     expect(basename(runtimeText.path)).toBe(`${text.id}-note.md`)
     expect(service.preview('s1', image.id)).toMatchObject({
       attachment: image,
-      data: imageData.toString('base64'),
+      media: { kind: 'image', mimeType: image.mimeType },
       truncated: false,
     })
   })
@@ -157,7 +157,15 @@ describe('AttachmentService', () => {
       id: image.id,
       data: png.toString('base64'),
     })
-    expect(service.preview('s1', image.id).data).toBe(png.toString('base64'))
+    expect(service.preview('s1', image.id)).not.toHaveProperty('data')
+  })
+
+  it('keeps the detected MIME for extensionless images and enforces session ownership', () => {
+    const { service } = fixture()
+    const image = service.createImage('s1', 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB', 'clipboard')
+    expect(service.fileFor('s1', image.id).mimeType).toBe('image/png')
+    expect(service.preview('s1', image.id).media).toEqual({ kind: 'image', mimeType: 'image/png' })
+    expect(() => service.fileFor('s2', image.id)).toThrow('不属于当前会话')
   })
 
   it('rejects malformed, non-image, oversized and MIME-mismatched pasted images', () => {
@@ -222,7 +230,7 @@ describe('AttachmentService', () => {
     const image = service.createFile('s1', png.toString('base64'), 'drop.png', 'image/png')
 
     expect(image).toMatchObject({ name: 'drop.png', mimeType: 'image/png', kind: 'image' })
-    expect(service.preview('s1', image.id).data).toBe(png.toString('base64'))
+    expect(service.preview('s1', image.id)).not.toHaveProperty('data')
 
     expect(() => service.createFile('s1', png.toString('base64'), 'x.png', 'image/jpeg')).toThrow(
       'MIME 类型不一致',

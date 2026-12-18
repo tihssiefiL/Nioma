@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import type { AttachmentInfo } from '@nioma/protocol'
+import { mediaUrlForAttachment, type AttachmentInfo } from '@nioma/protocol'
 import { formatFileSize } from '../lib/attachments'
-import { useAttachmentImage } from '../lib/attachment-image'
 import { MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, stepIndex, stepZoom } from '../lib/gallery'
 
 function CloseIcon(): React.JSX.Element {
@@ -50,15 +49,16 @@ function GalleryImage({
   zoom: number
   offset: { x: number; y: number }
 }): React.JSX.Element {
-  const url = useAttachmentImage(sessionId, attachment)
+  const [failed, setFailed] = useState(false)
 
-  if (!url) {
+  if (failed || !sessionId) {
     return <p className="lightbox-missing">无法读取这张图片，文件可能已从会话中删除。</p>
   }
   return (
     <img
       className="lightbox-image"
-      src={url}
+      src={mediaUrlForAttachment(sessionId, attachment.id)}
+      onError={() => setFailed(true)}
       alt={attachment.name}
       draggable={false}
       style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${zoom})` }}
@@ -296,7 +296,13 @@ export function AttachmentLightbox({
             setDragging(false)
           }}
         >
-          <GalleryImage sessionId={sessionId} attachment={current} zoom={zoom} offset={offset} />
+          <GalleryImage
+            key={current.id}
+            sessionId={sessionId}
+            attachment={current}
+            zoom={zoom}
+            offset={offset}
+          />
         </div>
 
         {multiple ? (

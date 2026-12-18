@@ -1,41 +1,19 @@
-import { useEffect, useRef, useState } from 'react'
-import { mediaKindFromPath, mediaUrlForGenerated, mediaUrlForProject, type AttachmentInfo } from '@nioma/protocol'
+import { useState } from 'react'
+import { mediaKindFromPath, mediaUrlForAttachment, mediaUrlForGenerated, mediaUrlForProject, type AttachmentInfo } from '@nioma/protocol'
 import { Button } from '../ui'
 import { FileIcon } from './FileIcon'
-import { useAttachmentImage } from '../lib/attachment-image'
 import { messageFiles } from '../lib/composer-files'
 import { messagePaths, type MessagePath } from '../lib/message-paths'
 import type { FlatEntry } from '../lib/mentions'
 
-function Thumbnail({ item, sessionId, label, open }: {
-  item: AttachmentInfo; sessionId: string; label: string; open: () => void
+function Thumbnail({ url, label, open, action }: {
+  url: string; label: string; open: () => void; action: '预览' | '打开'
 }) {
-  const anchor = useRef<HTMLSpanElement>(null)
-  const [visible, setVisible] = useState(typeof IntersectionObserver === 'undefined')
-  useEffect(() => {
-    if (!anchor.current || visible) return
-    const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) setVisible(true)
-    }, { rootMargin: '240px' })
-    observer.observe(anchor.current)
-    return () => observer.disconnect()
-  }, [visible])
-  const url = useAttachmentImage(visible ? sessionId : '', item)
-  return (
-    <span ref={anchor} className="message-thumbnail">
-      <Button title={label} aria-label={`预览图片：${label}`} onClick={open}>
-        {url ? <img src={url} alt={label} /> : <><FileIcon name={item.name} isDir={false} />{label}</>}
-      </Button>
-    </span>
-  )
-}
-
-function PathThumbnail({ url, label, open }: { url: string; label: string; open: () => void }) {
   const [failed, setFailed] = useState(false)
   return (
     <span className="message-thumbnail">
-      <Button title={label} aria-label={`打开图片：${label}`} onClick={open}>
-        {failed ? label : <img loading="lazy" src={url} alt={label} onError={() => setFailed(true)} />}
+      <Button title={label} aria-label={`${action}图片：${label}`} onClick={open}>
+        {failed ? <><FileIcon name={label} isDir={false} />{label}</> : <img loading="lazy" src={url} alt={label} onError={() => setFailed(true)} />}
       </Button>
     </span>
   )
@@ -57,14 +35,15 @@ export function MessageFiles({ text, attachments = [], sessionId, projectId, byP
     const dir = 'type' in item && item.type === 'dir'
     const same = attachments.filter(other => other.name === item.name)
     const label = 'id' in item && same.length > 1 ? `${item.name} · ${same.indexOf(item) + 1}` : item.name
-    if ('kind' in item && item.kind === 'image') {
-      return <Thumbnail key={key} item={item} sessionId={sessionId} label={label}
+    if ('kind' in item && item.kind === 'image' && sessionId) {
+      const url = mediaUrlForAttachment(sessionId, item.id)
+      return <Thumbnail key={url + key} action="预览" url={url} label={label}
         open={() => onPreview({ items: images, index: images.indexOf(item) })} />
     }
     if ('type' in item && !dir && mediaKindFromPath(item.name)?.kind === 'image') {
       const url = item.source === 'project' && projectId ? mediaUrlForProject(projectId, item.path)
         : item.source === 'generated' && sessionId ? mediaUrlForGenerated(sessionId, item.path) : null
-      if (url) return <PathThumbnail key={url + key} url={url} label={label} open={() => onOpen(item)} />
+      if (url) return <Thumbnail action="打开" key={url + key} url={url} label={label} open={() => onOpen(item)} />
     }
     return (
       <Button key={key} className="message-file-label" title={('path' in item && item.path) || label}

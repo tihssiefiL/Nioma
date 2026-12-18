@@ -456,6 +456,7 @@ export function PreviewPane({
               const url = mediaUrlForTab(tab)
               return url ? (
                 <MediaPreview
+                  key={url}
                   media={state.content.media}
                   url={url}
                   name={tab.title}
@@ -508,6 +509,7 @@ export function PreviewPane({
               const url = mediaUrlForTab(tab)
               return url ? (
                 <MediaPreview
+                  key={url}
                   media={state.content.media}
                   url={url}
                   name={tab.title}
@@ -516,14 +518,6 @@ export function PreviewPane({
                 <p className="muted file-hint">无法定位该附件的媒体地址。</p>
               )
             })()
-          ) : state.content.data ? (
-            <div className="attachment-image-wrap">
-              <img
-                className="attachment-image-preview"
-                src={`data:${state.content.attachment.mimeType};base64,${state.content.data}`}
-                alt={state.content.attachment.name}
-              />
-            </div>
           ) : typeof state.content.text === 'string' ? (
             detectLanguage(tab.label) === 'markdown' ? (
               <MarkdownPreview content={state.content.text} name={tab.label} />

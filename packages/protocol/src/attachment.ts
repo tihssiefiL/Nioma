@@ -22,10 +22,9 @@ export interface RuntimeAttachment extends AttachmentInfo {
 
 export interface AttachmentPreview {
   attachment: AttachmentInfo
-  data?: string
   text?: string
   truncated: boolean
-  /** 视频/音频不内联，由 `nioma-media://` 协议流式读取。 */
+  /** 图片、视频和音频不内联，由 `nioma-media://` 协议流式读取。 */
   media?: FileMedia
 }
 

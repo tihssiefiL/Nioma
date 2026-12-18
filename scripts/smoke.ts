@@ -1117,8 +1117,8 @@ try {
   }
   console.log('quit prefs: ok')
 
-  await pasteImage('title.png')
-  const draftImage = inlineRefs.filter({ hasText: 'title.png' })
+  await pasteImage('draft-no-extension')
+  const draftImage = inlineRefs.filter({ hasText: 'draft-no-extension' })
   await draftImage.waitFor()
   const draftImageId = await draftImage.getAttribute('data-image-id')
   if (!draftImageId) throw new Error('missing draft image ID')
@@ -1189,7 +1189,13 @@ try {
   review.setDefaultTimeout(8000)
   await review.locator(`.composer-mirror [data-image-id="${draftImageId}"]`).waitFor()
   await review.locator('.composer-mirror [data-image-id]').click()
-  await review.locator('.lightbox-name', { hasText: 'title.png' }).waitFor()
+  await review.locator('.lightbox-name', { hasText: 'draft-no-extension' }).waitFor()
+  await review.locator('.lightbox-image').evaluate(async (image: HTMLImageElement) => {
+    await image.decode()
+    if (!image.src.startsWith('nioma-media://attachment/') || image.naturalWidth !== 1200 || image.naturalHeight !== 900) {
+      throw new Error('无扩展名草稿图片未通过媒体协议正确加载')
+    }
+  })
   await review.keyboard.press('Escape')
   await review.locator('.composer textarea').fill('')
   console.log('draft image restored and previewed after relaunch: ok')

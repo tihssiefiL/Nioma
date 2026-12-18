@@ -106,7 +106,7 @@ import { AttachmentService } from './services/attachment-service'
 import { ReferenceService } from './services/reference-service'
 import { registerMediaProtocol, registerMediaScheme, type MediaResolver } from './media-protocol'
 import { assertInsideGrant } from './services/workspace'
-import { mediaKindFromPath, type UsageSource } from '@nioma/protocol'
+import { mediaKindFromMime, mediaKindFromPath, type UsageSource } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
 
 const runtime = new AgentRuntimeClient()
@@ -1375,8 +1375,8 @@ app.whenReady().then(() => {
       // scope === 'attachment'：segments 已被解析成 [sessionId, attachmentId]
       const attachmentId = rest[0]
       if (!attachmentId) return null
-      const absolute = attachmentService.filePathFor(ownerId, attachmentId)
-      const media = mediaKindFromPath(absolute) ?? { mimeType: 'application/octet-stream' }
+      const { path: absolute, mimeType } = attachmentService.fileFor(ownerId, attachmentId)
+      const media = mediaKindFromMime(mimeType) ?? mediaKindFromPath(absolute) ?? { mimeType: 'application/octet-stream' }
       return { path: absolute, mimeType: media.mimeType }
     } catch {
       // 校验失败（穿越/文件已删/附件不属于该会话）统一按 404 处理。

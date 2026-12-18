@@ -430,29 +430,32 @@ export class AttachmentService {
       createdAt: attachment.createdAt,
     }
 
-    // 视频/音频不内联：几十 MB 的 base64 会卡住渲染层，而且没有 Range 就不能拖动进度。
+    // 只有模型输入需要内联图片，界面通过媒体协议读取。
     const media = mediaKindFromMime(attachment.mimeType)
-    if (media && media.kind !== 'image') {
+    if (media) {
       return { attachment: info, truncated: false, media }
     }
 
     const runtime = this.materialize(sessionId, attachment)
     return {
       attachment: info,
-      data: runtime.data,
       text: runtime.text,
       truncated: runtime.truncated ?? false,
     }
   }
 
-  /** 媒体协议用的落盘路径；同时校验附件确实属于该会话。 */
   filePathFor(sessionId: string, id: string): string {
+    return this.fileFor(sessionId, id).path
+  }
+
+  /** 先校验会话归属，再返回落盘路径和附件登记的媒体类型。 */
+  fileFor(sessionId: string, id: string): { path: string; mimeType: string } {
     validateSessionId(sessionId)
     const attachment = this.load(sessionId).find((item) => item.id === id)
     if (!attachment) throw new Error('附件不存在或不属于当前会话')
     const path = this.uploadPath(sessionId, attachment)
     if (!existsSync(path)) throw new Error('附件文件不存在')
-    return path
+    return { path, mimeType: attachment.mimeType }
   }
 
   /**
