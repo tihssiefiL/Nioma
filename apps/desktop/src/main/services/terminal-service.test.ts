@@ -294,7 +294,7 @@ describe('TerminalService · start', () => {
       id: info.id,
       file: '/bin/zsh',
       args: ['-l'],
-      cwd: realpathSync(join(root, '子 目录(1)')),
+      cwd: realpathSync.native(join(root, '子 目录(1)')),
       env: { TERM: 'xterm-256color', PATH: '/usr/bin:/bin' },
       cols: 80,
       rows: 24,

@@ -58,9 +58,9 @@ describe('ReferenceService.addPaths', () => {
     expect(added).toHaveLength(2)
     const fileRef = added.find((item) => item.kind === 'file')
     const dirRef = added.find((item) => item.kind === 'dir')
-    expect(fileRef?.path).toBe(realpathSync(file))
+    expect(fileRef?.path).toBe(realpathSync.native(file))
     expect(fileRef?.name).toBe('note.md')
-    expect(dirRef?.path).toBe(realpathSync(dir))
+    expect(dirRef?.path).toBe(realpathSync.native(dir))
     expect(added.every((item) => item.available)).toBe(true)
     expect(added.every((item) => item.permissions !== undefined)).toBe(true)
   })
@@ -76,7 +76,7 @@ describe('ReferenceService.addPaths', () => {
     const second = service.addPaths('s1', [link, target])
 
     expect(first).toHaveLength(1)
-    expect(first[0]?.path).toBe(realpathSync(target))
+    expect(first[0]?.path).toBe(realpathSync.native(target))
     expect(second).toHaveLength(1)
   })
 
@@ -214,8 +214,11 @@ describe('ReferenceService grants and prompt paths', () => {
 
     const roots = service.grantRoots('s1')
     expect(roots).toHaveLength(2)
-    expect(roots).toContainEqual({ root: realpathSync(dir), kind: 'dir' })
-    expect(roots).toContainEqual({ root: realpathSync(join(tempDir as string, 'sources')), kind: 'file' })
+    expect(roots).toContainEqual({ root: realpathSync.native(dir), kind: 'dir' })
+    expect(roots).toContainEqual({
+      root: realpathSync.native(join(tempDir as string, 'sources')),
+      kind: 'file',
+    })
   })
 
   it('skips unavailable references when building grants and prompt paths', () => {
