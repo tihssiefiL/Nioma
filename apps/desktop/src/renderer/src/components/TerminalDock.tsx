@@ -236,7 +236,8 @@ export function TerminalDock(): React.JSX.Element | null {
     disabled?: boolean
     onSelect: () => void
   }> {
-    const list = profiles?.profiles ?? []
+    // 「登录 Shell」与「跟随系统默认」是同一个东西：菜单里不再单列。
+    const list = (profiles?.profiles ?? []).filter((item) => item.id !== 'login')
     return list.map((item: TerminalProfile) => ({
       id: item.id,
       label: item.label,

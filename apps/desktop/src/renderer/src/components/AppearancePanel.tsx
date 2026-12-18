@@ -90,6 +90,9 @@ export function AppearancePanel(): React.JSX.Element {
   const platform = window.nioma.platform
   const platformKey = platform === 'darwin' || platform === 'win32' ? platform : null
   const preferredShell = platformKey ? shellPrefs[platformKey] : undefined
+  // 跟随系统默认实际会解析到的 Shell（macOS 是登录 Shell，Windows 是自动回退链）。
+  const defaultProfile = shellProfiles.find((item) => item.id === 'login' && item.available)
+    ?? shellProfiles.find((item) => item.available)
   // 旧值可能来自被删掉的档位（比如以后改动预设），仍然列出来，避免选择器显示空白。
   const navCountOptions = NAV_COUNT_PRESETS.includes(navMinCount)
     ? NAV_COUNT_PRESETS
@@ -317,22 +320,30 @@ export function AppearancePanel(): React.JSX.Element {
               <div className="setting-row-title">默认 Shell</div>
               <div className="setting-row-hint">
                 {platformKey === 'win32'
-                  ? 'Windows 可选 PowerShell 7、Windows PowerShell 或 cmd'
-                  : 'macOS 可选系统登录 Shell、zsh 或 bash'}
+                  ? 'Windows 可选 PowerShell 7、Windows PowerShell 或 cmd；跟随系统默认时按此顺序自动回退'
+                  : 'macOS 可选系统登录 Shell（默认）、zsh 或 bash'}
               </div>
             </div>
             <div className="setting-row-actions">
               <Select
                 aria-label="默认 Shell"
-                value={preferredShell ?? ''}
+                value={preferredShell === 'login' ? '' : preferredShell ?? ''}
                 options={[
-                  { value: '', label: '跟随系统默认' },
-                  ...shellProfiles.map((item) => ({
-                    value: item.id,
-                    label: item.label,
-                    description: item.available ? undefined : (item.reason ?? '不可用'),
-                    disabled: !item.available,
-                  })),
+                  {
+                    value: '',
+                    label: '跟随系统默认',
+                    description: defaultProfile?.label,
+                  },
+                  ...shellProfiles
+                    // 「登录 Shell」就是系统默认本身：合并进「跟随系统默认」显示，
+                    // 不再作为独立选项出现（存储里已选 login 的也按跟随展示）。
+                    .filter((item) => item.id !== 'login')
+                    .map((item) => ({
+                      value: item.id,
+                      label: item.label,
+                      description: item.available ? undefined : (item.reason ?? '不可用'),
+                      disabled: !item.available,
+                    })),
                 ]}
                 onChange={(value) => void chooseDefaultShell(value)}
               />
