@@ -1,3 +1,4 @@
+import { failureCode, terminalIssue } from './terminal-log'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { describeError } from '@nioma/protocol'
 import type { PersistentShell } from './persistent-shell'
@@ -19,6 +20,8 @@ function result(text: string, details: ToolDetails, isError = false) {
 export interface ShellToolOptions {
   /** 懒启动：第一次调用时才 spawn，没用到终端就不占进程。 */
   shell: () => PersistentShell
+  authorize?: (command: string, cwd: string) => Promise<unknown>
+  context?: { shell: string; sessionId: string; runId: string }
   /** 项目根，用于展示“现在在哪”。 */
   root: () => string
   /** 展示用：命令开始执行（执行记录据此开一条新记录）。 */
@@ -79,7 +82,11 @@ export function createShellTools(
       options.onCommandStart?.(command)
       try {
         const shell = options.shell()
-        const outcome = await shell.run(command, seconds * 1000)
+        const outcome = await shell.run(command, seconds * 1000, options.authorize)
+        if (!outcome.cancelled && outcome.exitCode !== 0) {
+          terminalIssue({ source: 'shell_run', ...options.context, exitCode: outcome.exitCode,
+            code: outcome.timedOut ? 'TIMEOUT' : outcome.exitCode === null ? 'SHELL_EXITED' : failureCode(outcome.output) })
+        }
         options.onCommandEnd?.({
           exitCode: outcome.exitCode,
           ...(outcome.timedOut ? { timedOut: true } : {}),
@@ -100,6 +107,8 @@ export function createShellTools(
           cwd: outcome.cwd,
         }, outcome.timedOut === true)
       } catch (error) {
+        const code = error instanceof Error && /^(BLOCKED_COMMAND|APPROVAL_TIMEOUT|USER_DENIED|SHELL_UNAVAILABLE):/.exec(error.message)
+        terminalIssue({ source: 'shell_run', ...options.context, code: (code && code[1]) || 'SHELL_EXEC_FAILED' })
         options.onCommandEnd?.({ exitCode: null, failed: true })
         return result(
           error instanceof Error

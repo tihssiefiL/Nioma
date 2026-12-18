@@ -1,3 +1,4 @@
+import { psArgs, psFrame, psRoots, psScript, stopShell } from './windows-agent-shell'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { posix } from 'node:path'
 import { describeError } from '@nioma/protocol'
@@ -59,6 +60,8 @@ export interface PersistentShellOptions {
    * 仓库里对 pi 一律是类型导入或动态 `import()`，在 utilityProcess 模块初始化阶段
    * 静态加载 pi 的入口会让 Agent Runtime 直接起不来。
    */
+  shellFile?: string
+  powershell?: boolean
   resolveShell?: () => string
   /** 测试注入：替换真实 spawn。 */
   spawnShell?: (file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => ChildProcessWithoutNullStreams
@@ -81,6 +84,7 @@ export class PersistentShell {
     timer: NodeJS.Timeout
   } | null = null
   private queue: Promise<unknown> = Promise.resolve()
+  private currentDir?: string
   private counter = 0
   private dead = false
   /** 展示用：已收到但尚未发出的尾部（可能是不完整的一行）。 */
@@ -113,8 +117,18 @@ export class PersistentShell {
    * 命令之间串行：两条命令同时写进同一个 shell 会让输出无法归属，也无法判断
    * 哪条命令的退出码对应哪段输出。
    */
-  run(command: string, timeoutMs = this.options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS): Promise<ShellRunResult> {
-    const task = this.queue.then(() => this.execute(command, timeoutMs))
+  run(
+    command: string,
+    timeoutMs = this.options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS,
+    authorize?: (command: string, cwd: string) => Promise<unknown>,
+  ): Promise<ShellRunResult> {
+    const task = this.queue.then(async () => {
+      // 排队期间前一条命令可能改变目录，审批签名必须使用实际执行目录。
+      if (authorize) await authorize(command, (this.alive && this.currentDir) || this.options.root)
+      const result = await this.execute(command, timeoutMs)
+      this.currentDir = result.cwd
+      return result
+    })
     // 失败不阻塞队列：下一条命令仍然可以尝试（shell 会被重建）。
     this.queue = task.catch(() => undefined)
     return task
@@ -128,6 +142,8 @@ export class PersistentShell {
   dispose(): void {
     this.kill()
   }
+
+  matchesShell(file?: string): boolean { return this.options.shellFile === file }
 
   get alive(): boolean {
     return this.child !== null && !this.dead
@@ -159,15 +175,15 @@ export class PersistentShell {
       }, timeoutMs)
 
       this.pending = { token, resolve, reject, timer }
-      child.stdin.write(`${trimmed}\nprintf '\\n%s%s|%s\\n' "${token}" "$?" "$PWD"\n`, () => undefined)
+      child.stdin.write(this.options.powershell ? psFrame(token, trimmed) : `${trimmed}\nprintf '\\n%s%s|%s\\n' "${token}" "$?" "$PWD"\n`, () => undefined)
     })
 
     if (result.timedOut) return result
 
-    // cwd 越界：沙箱已经挡住越界写入，但站在外面继续跑只会让下一条命令更迷惑，
-    // 所以拉回项目根并明确告知。
+    // cwd 越界时切回项目根，PowerShell 重建后再接受命令。
     if (!this.inside(result.cwd)) {
-      this.child?.stdin.write(`cd ${shellQuote(this.rootInShellForm())}\n`)
+      if (this.options.powershell) this.kill()
+      else this.child?.stdin.write(`cd ${shellQuote(this.rootInShellForm())}\n`)
       return {
         ...result,
         cwd: this.options.root,
@@ -198,7 +214,7 @@ export class PersistentShell {
 
     let file: string
     try {
-      file = this.options.resolveShell?.() ?? ''
+      file = this.options.shellFile ?? this.options.resolveShell?.() ?? ''
     } catch (error) {
       throw new Error(
         describeError('SHELL_UNAVAILABLE', error instanceof Error ? error.message : String(error)),
@@ -215,6 +231,7 @@ export class PersistentShell {
       }
       file = '/bin/bash'
     }
+    if (this.options.powershell) return { file, args: [...psArgs, psScript(true)] }
     // `-s` 让 shell 从 stdin 读命令；这也正是本类分发命令的方式。
     return { file, args: ['-s'] }
   }
@@ -222,13 +239,14 @@ export class PersistentShell {
   private ensureChild(): void {
     if (this.child && !this.dead) return
     this.dead = false
+    this.currentDir = undefined
     this.buffer = ''
     this.displayPending = ''
 
     const spawnShell =
       this.options.spawnShell ??
       ((file, args, options) =>
-        spawn(file, args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] }) as ChildProcessWithoutNullStreams)
+        spawn(file, args, { ...options, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }) as ChildProcessWithoutNullStreams)
 
     // 与前台 bash 同一层写隔离；读与网络保持开放（工具链需要）。
     const { file, args } = this.shellCommand()
@@ -237,6 +255,7 @@ export class PersistentShell {
       cwd: this.options.root,
       env: {
         ...process.env,
+        ...(this.options.powershell ? { NIOMA_PS_ROOTS: psRoots(this.options.allowedRoots) } : {}),
         // 分页器与颜色会让非 TTY 的 shell 输出出现控制字符或直接卡住。
         PAGER: 'cat',
         GIT_PAGER: 'cat',
@@ -246,7 +265,8 @@ export class PersistentShell {
 
     // spawn 失败（shell 不存在、权限不足）只在创建时可能发生一次；放在这里
     // 注册一次即可，不能每条命令都 once 一次，否则监听器会无限叠加。
-    child.once('error', (error) => {
+    const failed = (error: Error): void => {
+      if (this.child !== child) return
       this.dead = true
       this.child = null
       const pending = this.pending
@@ -254,11 +274,18 @@ export class PersistentShell {
       if (!pending) return
       clearTimeout(pending.timer)
       pending.reject(new Error(describeError('SHELL_UNAVAILABLE', error.message)))
-    })
-
-    child.stdout.on('data', (chunk: Buffer) => this.onData(chunk.toString()))
-    child.stderr.on('data', (chunk: Buffer) => this.onData(chunk.toString()))
+      stopShell(child)
+    }
+    child.once('error', failed)
+    child.stdin.on?.('error', failed)
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding?.('utf8')
+      stream.on('data', chunk => {
+        if (this.child === child) this.onData(chunk.toString())
+      })
+    }
     child.on('exit', () => {
+      if (this.child !== child) return
       this.dead = true
       this.child = null
       // shell 自己退出（例如命令里写了 exit）：把已知输出交回去，不当作超时。
@@ -289,9 +316,9 @@ export class PersistentShell {
     const newline = rest.indexOf('\n')
     if (newline < 0) return
 
-    const payload = rest.slice(0, newline)
+    const payload = rest.slice(0, newline).replace(/\r$/, '')
     const [code, ...cwdParts] = payload.split('|')
-    const output = this.buffer.slice(0, at).replace(/\n$/, '')
+    const output = this.buffer.slice(0, at).replace(/\r?\n$/, '')
     this.buffer = rest.slice(newline + 1)
 
     clearTimeout(pending.timer)
@@ -361,6 +388,12 @@ export class PersistentShell {
       // 的另一个路径。
       const norm = (value: string): string =>
         value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+      if (this.options.powershell && process.platform === 'win32') {
+        try {
+          const real = toReal(path)
+          return this.options.allowedRoots.some(root => isInsideBase(real, toReal(root)))
+        } catch { return false }
+      }
       const candidates = toShellPaths(path, platform).map(norm)
       return this.options.allowedRoots.some((allowed) =>
         toShellPaths(allowed, platform).some((form) =>
@@ -404,7 +437,7 @@ export class PersistentShell {
     })
     if (!child) return
     try {
-      child.kill('SIGTERM')
+      stopShell(child)
     } catch {
       // 已经退出。
     }

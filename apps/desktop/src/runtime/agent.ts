@@ -1,3 +1,6 @@
+import type { BashGovernance } from '../main/services/granted-bash'
+import { currentWindowsShell } from '../main/services/windows-agent-shell'
+import { UiPrefsStore } from '../main/services/ui-prefs-store'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -556,7 +559,7 @@ async function runAgent(
     const { createGrantedReadTool, createGrantedGrepTool, createGrantedFindTool } = await import(
       '../main/services/granted-tools'
     )
-    const { createGrantedBashTool } = await import('../main/services/granted-bash')
+    const { createGrantedBashTool, authorizeCommand } = await import('../main/services/granted-bash')
     const { createWebFetchTool } = await import('../main/services/web-fetch')
     const { ChangeCollector, createGrantedWriteTool, createGrantedEditTool } = await import(
       '../main/services/granted-write-tools'
@@ -612,97 +615,66 @@ async function runAgent(
     let bashCommandId: string | undefined
     // 持久 shell 同理；它整轮共享一个 shell 实例，命令 id 每轮重建。
     let shellCommandId: string | undefined
-    const rawTools = [
-      createGrantedReadTool(readGrants, pi),
-      createGrantedGrepTool(readGrants, pi),
-      createGrantedFindTool(readGrants, pi),
-      createGrantedWriteTool(grants, collector, pi),
-      createGrantedEditTool(grants, collector, pi),
-      createGrantedBashTool(grants, pi, {
-        sessionId,
-        runId,
-        registry,
-        audit: appendAudit,
-        // 执行记录镜像：命令开始 / 输出 / 结束。前台 bash 与后台作业共用同一个
-        // bash 工具，所以两条路径都会出现在同一份执行记录里，不需要各接一次。
-        onCommandStart: (command) => {
-          bashCommandId = `cmd-${randomUUID().slice(0, 12)}`
-          emit({
-            kind: 'event',
-            type: 'shell.command.start',
-            runId,
-            sessionId,
-            commandId: bashCommandId,
-            command,
-            source: 'bash',
-            startedAt: Date.now(),
-          })
-        },
-        onCommandOutput: (chunk) => {
-          emit({
-            kind: 'event',
-            type: 'shell.output',
-            runId,
-            sessionId,
-            chunk,
-            ...(bashCommandId ? { commandId: bashCommandId } : {}),
-          })
-        },
-        onCommandEnd: (info) => {
-          const commandId = bashCommandId
-          bashCommandId = undefined
-          if (!commandId) return
-          emit({
-            kind: 'event',
-            type: 'shell.command.end',
-            runId,
-            sessionId,
-            commandId,
-            exitCode: info.exitCode,
-            status: info.failed
-              ? 'failed'
-              : info.cancelled
-                ? 'cancelled'
-                : info.exitCode === 0
-                  ? 'ok'
-                  : 'failed',
-            endedAt: Date.now(),
-          })
-        },
-        approve: async ({ command, cwd, assessment, preview, writeScope }) => {
-          // A write-scope request is a write grant, not a command-risk verdict,
-          // so it carries its own signature (the directory, or the exact files
-          // when the directory is a protected one) and lets the session
-          // allowlist remember "this path was approved before".
-          if (writeScope) {
-            const answer = await requestHost(
-              'approval',
-              {
-                sessionId,
-                runId,
-                toolName: 'bash',
-                command,
-                cwd,
-                signature: `write-scope:${writeScope.literalsOnly ? writeScope.blocked.join(',') : writeScope.root}`,
-                rule: {
-                  id: 'sandbox-write-scope',
-                  title: '写入授权目录之外',
-                  reason: writeScope.literalsOnly
-                    ? `命令需要写入 ${writeScope.blocked.join('、')}，该位置属于系统目录，只授权这几个文件。`
-                    : `命令需要写入 ${writeScope.root}，该目录不在当前授权范围内。`,
-                },
-                preview,
-                timeoutMs: APPROVAL_TIMEOUT_MS,
-              },
-              APPROVAL_TIMEOUT_MS + 15_000,
-            )
-            return answer as ApprovalAnswer
-          }
-
-          if (!assessment) return { decision: 'deny', source: 'user' }
-          const primary = assessment.primary
-          if (!primary) return { decision: 'deny', source: 'user' }
-
+    const winShell = process.platform === 'win32' && options.mode !== 'chat' && grants.length
+      ? currentWindowsShell(new UiPrefsStore().get().terminalShell?.win32, () => pi.getShellConfig().shell)
+      : undefined
+    const governance: BashGovernance = {
+      sessionId,
+      runId,
+      registry,
+      audit: appendAudit,
+      // 执行记录镜像：命令开始 / 输出 / 结束。前台 bash 与后台作业共用同一个
+      // bash 工具，所以两条路径都会出现在同一份执行记录里，不需要各接一次。
+      onCommandStart: (command) => {
+        bashCommandId = `cmd-${randomUUID().slice(0, 12)}`
+        emit({
+          kind: 'event',
+          type: 'shell.command.start',
+          runId,
+          sessionId,
+          commandId: bashCommandId,
+          command,
+          source: 'bash',
+          startedAt: Date.now(),
+        })
+      },
+      onCommandOutput: (chunk) => {
+        emit({
+          kind: 'event',
+          type: 'shell.output',
+          runId,
+          sessionId,
+          chunk,
+          ...(bashCommandId ? { commandId: bashCommandId } : {}),
+        })
+      },
+      onCommandEnd: (info) => {
+        const commandId = bashCommandId
+        bashCommandId = undefined
+        if (!commandId) return
+        emit({
+          kind: 'event',
+          type: 'shell.command.end',
+          runId,
+          sessionId,
+          commandId,
+          exitCode: info.exitCode,
+          status: info.failed
+            ? 'failed'
+            : info.cancelled
+              ? 'cancelled'
+              : info.exitCode === 0
+                ? 'ok'
+                : 'failed',
+          endedAt: Date.now(),
+        })
+      },
+      approve: async ({ command, cwd, assessment, preview, writeScope }) => {
+        // A write-scope request is a write grant, not a command-risk verdict,
+        // so it carries its own signature (the directory, or the exact files
+        // when the directory is a protected one) and lets the session
+        // allowlist remember "this path was approved before".
+        if (writeScope) {
           const answer = await requestHost(
             'approval',
             {
@@ -711,16 +683,51 @@ async function runAgent(
               toolName: 'bash',
               command,
               cwd,
-              signature: assessment.signature,
-              rule: primary.rule,
+              signature: `write-scope:${writeScope.literalsOnly ? writeScope.blocked.join(',') : writeScope.root}`,
+              rule: {
+                id: 'sandbox-write-scope',
+                title: '写入授权目录之外',
+                reason: writeScope.literalsOnly
+                  ? `命令需要写入 ${writeScope.blocked.join('、')}，该位置属于系统目录，只授权这几个文件。`
+                  : `命令需要写入 ${writeScope.root}，该目录不在当前授权范围内。`,
+              },
               preview,
               timeoutMs: APPROVAL_TIMEOUT_MS,
             },
             APPROVAL_TIMEOUT_MS + 15_000,
           )
           return answer as ApprovalAnswer
-        },
-      }, options.commandAllowlist),
+        }
+
+        if (!assessment) return { decision: 'deny', source: 'user' }
+        const primary = assessment.primary
+        if (!primary) return { decision: 'deny', source: 'user' }
+
+        const answer = await requestHost(
+          'approval',
+          {
+            sessionId,
+            runId,
+            toolName: 'bash',
+            command,
+            cwd,
+            signature: assessment.signature,
+            rule: primary.rule,
+            preview,
+            timeoutMs: APPROVAL_TIMEOUT_MS,
+          },
+          APPROVAL_TIMEOUT_MS + 15_000,
+        )
+        return answer as ApprovalAnswer
+      },
+    }
+    const rawTools = [
+      createGrantedReadTool(readGrants, pi),
+      createGrantedGrepTool(readGrants, pi),
+      createGrantedFindTool(readGrants, pi),
+      createGrantedWriteTool(grants, collector, pi),
+      createGrantedEditTool(grants, collector, pi),
+      createGrantedBashTool(grants, pi, governance, options.commandAllowlist, winShell),
       createAskUserTool(pi, typebox, {
         ask: async (questions) => {
           const answer = (await requestHost(
@@ -863,6 +870,9 @@ async function runAgent(
     // 只是把 shell 本身留在内存里；不引入 PTY，因此全屏 TUI 程序不支持。
     rawTools.push(
       ...createShellTools(pi, typebox, {
+        context: { shell: winShell?.label ?? 'bash', sessionId, runId },
+        authorize: winShell ? (command, cwd) => authorizeCommand(command, cwd, grants,
+          governance, winShell.kind === 'powershell') : undefined,
         root: () => options.grants[0]?.root ?? '.',
         // 命令边界由工具自己报：shell 实例跨轮复用，不能把监听器存在实例上。
         onCommandStart: (command) => {
@@ -915,11 +925,15 @@ async function runAgent(
             })
           }
           const existing = shells.get(sessionId)
-          if (existing) {
+          if (existing && existing.matchesShell(winShell?.file)) {
             existing.setOutputListener(listener)
             return existing
           }
+          existing?.dispose()
+          if (winShell?.kind === 'unavailable') throw new Error(winShell.label)
           const shell = new PersistentShell({
+            shellFile: winShell?.file,
+            powershell: winShell?.kind === 'powershell',
             root: options.grants[0]?.root ?? '.',
             writeRoots: options.grants
               .filter((grant) => grant.mode === 'write')
@@ -990,7 +1004,10 @@ async function runAgent(
         options.mode,
         options.planApproval === true,
         options.rolePrompt,
-      ),
+      ) + (winShell?.kind === 'powershell'
+        ? '\nWindows：bash、bash_background、shell_run 工具实际使用 ' + winShell.label +
+          '，请使用 PowerShell 语法，避免 && 和 Bash 命令。可用 Get-Command mvn.cmd 和 mvn.cmd -v 检查 Maven。'
+        : winShell ? '\nWindows 命令环境：' + winShell.label : ''),
       mcp,
     )
 

@@ -1,3 +1,5 @@
+import { powerShellOperations, type WindowsShell } from './windows-agent-shell'
+import { failureCode, terminalIssue } from './terminal-log'
 import { execFileSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -265,6 +267,95 @@ function auditWriteScope(
   })
 }
 
+export async function authorizeCommand(
+  command: string, workdir: string, grants: WorkspaceGrant[], governance: BashGovernance | undefined,
+  powershell: boolean,
+): Promise<CommandAssessment> {
+  const assessment = assessCommand(command, {
+    cwd: workdir,
+    workspaceRoots: grants.map((grant) => grant.root),
+    ownedPgids: governance?.registry.ownedPgids() ?? [],
+  })
+
+  if (powershell && assessment.verdict !== 'deny') {
+    // POSIX 风险分类器无法完整识别 PowerShell 别名和脚本块，必须显式审批。
+    const hit = {
+      rule: { id: 'powershell-script', title: '执行 PowerShell 命令', reason: '请确认脚本内容和访问范围。Windows 不提供文件写入沙箱。' },
+      verdict: 'ask' as const, segment: command,
+    }
+    assessment.verdict = 'ask'
+    assessment.primary ??= hit
+    assessment.hits.push(hit)
+    assessment.signature = JSON.stringify(['powershell', workdir, command])
+  }
+  if (assessment.verdict !== 'allow') {
+    const primary = assessment.primary
+    if (!primary) throw new Error(describeError('BLOCKED_COMMAND'))
+
+    if (assessment.verdict === 'deny') {
+      auditDecision(governance, assessment, command, workdir, 'denied-policy')
+      throw new Error(
+        describeError('BLOCKED_COMMAND', `${primary.rule.title}：${primary.rule.reason}`),
+      )
+    }
+
+    if (!governance) {
+      throw new Error(describeError('APPROVAL_REQUIRED', primary.rule.title))
+    }
+
+    const startedAt = Date.now()
+    let answer: ApprovalAnswer
+    try {
+      answer = await governance.approve({
+        command,
+        cwd: workdir,
+        assessment,
+        preview: buildImpactPreview(assessment, {
+          cwd: workdir,
+          workspaceRoots: grants.map((grant) => grant.root),
+          ownedPgids: governance.registry.ownedPgids(),
+        }),
+      })
+    } catch (error) {
+      auditDecision(governance, assessment, command, workdir, 'error', {
+        durationMs: Date.now() - startedAt,
+      })
+      throw error
+    }
+
+    const decision: AuditDecision =
+      answer.decision === 'deny'
+        ? answer.source === 'timeout'
+          ? 'denied-timeout'
+          : answer.source === 'cancelled'
+            ? 'denied-cancelled'
+            : 'denied-user'
+        : answer.decision === 'session'
+          ? 'approved-session'
+          : answer.source === 'session-allowlist'
+            ? 'session-allowlist'
+            : 'approved-once'
+
+    auditDecision(governance, assessment, command, workdir, decision, {
+      feedback: answer.feedback,
+      durationMs: Date.now() - startedAt,
+    })
+
+    // 「本会话」对当前这一轮同样是放行：签名已被 broker 记住，差别只在
+    // 下一次是否还弹窗。把 session 当成拒绝，会让用户点完按钮后命令反而
+    // 失败，却已经悄悄获得了后续授权。
+    if (answer.decision === 'deny') {
+      const code = answer.source === 'timeout' ? 'APPROVAL_TIMEOUT' : 'USER_DENIED'
+      const detail = answer.feedback
+        ? `${primary.rule.title}；用户说明：${answer.feedback}`
+        : primary.rule.title
+      throw new Error(describeError(code, detail))
+    }
+  }
+
+  return assessment
+}
+
 export function createGrantedBashTool(
   grants: WorkspaceGrant[],
   pi: PiModule,
@@ -277,9 +368,12 @@ export function createGrantedBashTool(
    * 换一条等价命令、加一个参数都跑不了。空数组与 undefined 同义（不启用）。
    */
   commandAllowlist?: readonly string[],
+  shell?: WindowsShell,
 ): ToolDefinition {
   const root = grants[0]?.root ?? '.'
-  const local = pi.createLocalBashOperations()
+  const powershell = shell?.kind === 'powershell'
+  const local = powershell ? powerShellOperations(shell.file, grants.map(grant => toReal(grant.root)))
+    : pi.createLocalBashOperations(shell ? { shellPath: shell.file } : undefined)
   const sandboxed = isSandboxAvailable()
   const allowed =
     commandAllowlist && commandAllowlist.length > 0
@@ -289,6 +383,7 @@ export function createGrantedBashTool(
   return pi.createBashTool(root, {
     operations: {
       exec: async (command, cwd, options) => {
+        if (shell?.kind === 'unavailable') throw new Error(describeError('SHELL_UNAVAILABLE', shell.label))
         const workdir = cwd || root
         assertInsideGrant(workdir, grants)
 
@@ -309,76 +404,7 @@ export function createGrantedBashTool(
             }
           : options
 
-        const assessment = assessCommand(command, {
-          cwd: workdir,
-          workspaceRoots: grants.map((grant) => grant.root),
-          ownedPgids: governance?.registry.ownedPgids() ?? [],
-        })
-
-        if (assessment.verdict !== 'allow') {
-          const primary = assessment.primary
-          if (!primary) throw new Error(describeError('BLOCKED_COMMAND'))
-
-          if (assessment.verdict === 'deny') {
-            auditDecision(governance, assessment, command, workdir, 'denied-policy')
-            throw new Error(
-              describeError('BLOCKED_COMMAND', `${primary.rule.title}：${primary.rule.reason}`),
-            )
-          }
-
-          if (!governance) {
-            throw new Error(describeError('APPROVAL_REQUIRED', primary.rule.title))
-          }
-
-          const startedAt = Date.now()
-          let answer: ApprovalAnswer
-          try {
-            answer = await governance.approve({
-              command,
-              cwd: workdir,
-              assessment,
-              preview: buildImpactPreview(assessment, {
-                cwd: workdir,
-                workspaceRoots: grants.map((grant) => grant.root),
-                ownedPgids: governance.registry.ownedPgids(),
-              }),
-            })
-          } catch (error) {
-            auditDecision(governance, assessment, command, workdir, 'error', {
-              durationMs: Date.now() - startedAt,
-            })
-            throw error
-          }
-
-          const decision: AuditDecision =
-            answer.decision === 'deny'
-              ? answer.source === 'timeout'
-                ? 'denied-timeout'
-                : answer.source === 'cancelled'
-                  ? 'denied-cancelled'
-                  : 'denied-user'
-              : answer.decision === 'session'
-                ? 'approved-session'
-                : answer.source === 'session-allowlist'
-                  ? 'session-allowlist'
-                  : 'approved-once'
-
-          auditDecision(governance, assessment, command, workdir, decision, {
-            feedback: answer.feedback,
-            durationMs: Date.now() - startedAt,
-          })
-
-          // 「本会话」对当前这一轮同样是放行：签名已被 broker 记住，差别只在
-          // 下一次是否还弹窗。把 session 当成拒绝，会让用户点完按钮后命令反而
-          // 失败，却已经悄悄获得了后续授权。
-          if (answer.decision === 'deny') {
-            const code = answer.source === 'timeout' ? 'APPROVAL_TIMEOUT' : 'USER_DENIED'
-            const detail = answer.feedback
-              ? `${primary.rule.title}；用户说明：${answer.feedback}`
-              : primary.rule.title
-            throw new Error(describeError(code, detail))
-          }
-        }
+        const assessment = await authorizeCommand(command, workdir, grants, governance, powershell)
 
         const grantedRoots = grants.map((grant) => toReal(grant.root))
         const baseWriteRoots = grants
@@ -397,7 +423,7 @@ export function createGrantedBashTool(
           // so an inner prelude could never resolve its pgid. The outer shell is
           // the detached group leader; sandbox-exec and every descendant share
           // its process group, so the ledger entry covers the whole tree.
-          const registered = governance
+          const registered = powershell ? command : governance
             ? `${processRegistrationPrelude(
                 governance.registry.path,
                 redactSecrets(assessment.normalized),
@@ -406,8 +432,19 @@ export function createGrantedBashTool(
           // 展示用旁挂：命令开始 + 输出 + 结束都从这一条真实执行链路旁挂出去，
           // 人看到的和模型拿到的是同一份数据，不会各自漂移。没有监听者时零开销。
           governance?.onCommandStart?.(command)
-          return local.exec(registered, workdir, displayOptions).then(
+          const context = { source: 'bash' as const, shell: shell?.label ?? 'bash',
+            sessionId: governance?.sessionId, runId: governance?.runId }
+          let tail = ''
+          return local.exec(registered, workdir, {
+            ...displayOptions,
+            onData(data) {
+              tail = (tail + data.toString()).slice(-4096)
+              displayOptions.onData(data)
+            },
+          }).then(
             (result) => {
+              if (result.exitCode !== 0) terminalIssue({ ...context, exitCode: result.exitCode,
+                code: result.exitCode === null ? 'SHELL_EXITED' : failureCode(tail) })
               governance?.onCommandEnd?.({
                 exitCode: result.exitCode,
                 ...(result.exitCode === null ? { cancelled: true } : {}),
@@ -415,6 +452,9 @@ export function createGrantedBashTool(
               return result
             },
             (error: unknown) => {
+              const message = error instanceof Error ? error.message : ''
+              if (message !== 'aborted') terminalIssue({ ...context,
+                code: message.startsWith('timeout:') ? 'TIMEOUT' : 'SHELL_EXEC_FAILED' })
               governance?.onCommandEnd?.({ exitCode: null, failed: true })
               throw error
             },
