@@ -52,6 +52,7 @@ function setup(services: ListeningService[]) {
   const stop = vi.fn(async (input: { pid: number }) => ({ pid: input.pid, stopped: true }))
   vi.stubGlobal('nioma', {
     services: { list, stop },
+    clipboard: { write: vi.fn(async () => undefined) },
     terminal: { write: async () => ({ accepted: true }) },
   })
   render(
@@ -72,13 +73,55 @@ describe('ServiceMenu', () => {
 
     const dialog = await screen.findByRole('dialog', { name: '正在运行的服务' })
     expect(dialog.textContent).toContain('Vite')
-    expect(dialog.textContent).toContain('端口 3000')
+    expect(dialog.textContent).toContain('localhost:3000')
     expect(dialog.textContent).toContain('Agent · 会话「调试」')
     expect(dialog.textContent).toContain('Spring Boot')
-    expect(dialog.textContent).toContain('端口 8080')
+    expect(dialog.textContent).toContain('localhost:8080')
     expect(dialog.textContent).toContain('终端 · 项目 A')
     expect(screen.getByLabelText('停止端口 3000 的服务')).toBeTruthy()
     expect(screen.getByLabelText('停止端口 8080 的服务')).toBeTruthy()
+  })
+
+  it('shows external services in their own tab without a stop button', async () => {
+    const externalService: ListeningService = {
+      ...sessionService,
+      id: '50:8080',
+      ports: [8080],
+      pid: 50,
+      kind: 'Node',
+      commandLine: 'node server.js',
+      owner: { kind: 'external', app: 'Ghostty' },
+    }
+    setup([sessionService, externalService])
+    fireEvent.click(await screen.findByLabelText('正在运行的服务 · 2 个'))
+
+    const dialog = await screen.findByRole('dialog', { name: '正在运行的服务' })
+    // 内部 tab：只看得到会话/终端服务。
+    expect(dialog.textContent).toContain('Vite')
+    expect(dialog.textContent).toContain('Agent · 会话「调试」')
+    expect(dialog.textContent).not.toContain('Ghostty')
+    // 外部 tab：来源应用标注，无停止按钮。
+    fireEvent.click(within(dialog).getByRole('tab', { name: /外部/ }))
+    expect(dialog.textContent).toContain('Ghostty · node')
+    expect(screen.queryByLabelText('停止端口 8080 的服务')).toBeNull()
+  })
+
+  it('opens and copies individual ports and rescans on request', async () => {
+    const open = vi.fn()
+    vi.stubGlobal('open', open)
+    const { list } = setup([{ ...sessionService, ports: [3000, 3001] }])
+    fireEvent.click(await screen.findByLabelText('正在运行的服务 · 1 个'))
+    fireEvent.click(await screen.findByText('localhost:3001'))
+    expect(open).toHaveBeenCalledWith('http://localhost:3001', '_blank', 'noopener,noreferrer')
+    const globe = screen.getByLabelText('在浏览器中打开 localhost:3000')
+    fireEvent.focus(globe)
+    expect(await screen.findByText('在浏览器中打开')).toBeTruthy()
+    fireEvent.click(globe)
+    expect(open).toHaveBeenLastCalledWith('http://localhost:3000', '_blank', 'noopener,noreferrer')
+    fireEvent.click(screen.getByLabelText('复制 localhost:3000'))
+    expect(window.nioma.clipboard.write).toHaveBeenCalledWith('http://localhost:3000')
+    fireEvent.click(screen.getByLabelText('重新扫描服务'))
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(1))
   })
 
   it('switches mode, project and session together when opening a service from another project', async () => {

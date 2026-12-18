@@ -7,7 +7,8 @@
  *   吻合（系统会复用 pid/pgid，只比编号会把无关进程算到旧会话头上）；
  * - 内置终端：终端 PTY 根进程（Shell）的子孙进程，按进程树归属而不是进程组
  *   （交互式 Shell 的 job control 会给每个前台任务新建进程组）；
- * - Nioma 自身进程与其他程序的端口一律不展示。
+ * - Nioma 自身进程（主进程/工具进程等）的端口不展示；其余未能归属到会话
+ *   或终端的端口作为「外部服务」展示（来源标注祖先应用名），但不可停止。
  *
  * 解析逻辑都是纯函数并注入 `exec` / 进程表，便于单测在无 Electron、无 lsof 的环境里跑。
  */
@@ -59,6 +60,100 @@ const EXEC_TIMEOUT_MS = 2_000
 const EXEC_MAX_BUFFER = 1024 * 1024
 const MAX_COMMAND_LINE = 240
 const MAX_ANCESTOR_DEPTH = 64
+
+/** 已知的开发相关应用可执行名 → 展示名（小写匹配）。识别不了就回退进程名。 */
+const KNOWN_EXTERNAL_APPS: Record<string, string> = {
+  ghostty: 'Ghostty',
+  iterm2: 'iTerm',
+  Terminal: 'Terminal.app',
+  Code: 'VS Code',
+  cursor: 'Cursor',
+  webstorm: 'WebStorm',
+  idea: 'IntelliJ IDEA',
+  pycharm: 'PyCharm',
+  goorm: 'GoLand',
+  phpstorm: 'PhpStorm',
+  ruby: 'RubyMine',
+  clion: 'CLion',
+  rustrover: 'RustRover',
+  hyper: 'Hyper',
+  warp: 'Warp',
+  alacritty: 'Alacritty',
+  kitty: 'kitty',
+  wezterm: 'WezTerm',
+  tmux: 'tmux',
+}
+
+/** detectServiceKind 能识别出的全部确定类型：外部服务只在命中这些类型时展示。 */
+const KNOWN_SERVICE_KINDS = new Set([
+  'Vite',
+  'Next.js',
+  'Nuxt',
+  'Astro',
+  'SvelteKit',
+  'Angular',
+  'React',
+  'Vue',
+  'Remix',
+  'Webpack',
+  'Storybook',
+  'Spring Boot',
+  'Java',
+  'Uvicorn',
+  'Gunicorn',
+  'Django',
+  'Flask',
+  'FastAPI',
+  'Streamlit',
+  'Jupyter',
+  'Python',
+  'Node',
+  'Deno',
+  'Bun',
+  'Go',
+  'Rust',
+  'PHP',
+  'Ruby',
+  '.NET',
+  'PostgreSQL',
+  'MySQL',
+  'Redis',
+  'MongoDB',
+  'Docker',
+])
+
+/**
+ * 不可展示的外部进程：Nioma 自身（除主进程外的其它 Electron 进程）与系统守护进程。
+ * 它们的端口与开发服务无关，列出来只会制造噪音。
+ */
+export function isHiddenExternalProcess(proc: ProcessInfo): boolean {
+  const line = proc.commandLine.toLowerCase()
+  if (line.includes('/nioma.app/') || line.includes('\nioma.app\\')) return true
+  if (line.includes('/system/library/') || line.includes('/usr/libexec/') || line.includes('/usr/sbin/'))
+    return true
+  if (line.startsWith('/system/') || line.startsWith('/usr/lib/') || line.startsWith('/sbin/')) return true
+  return false
+}
+
+/**
+ * 从进程树里识别监听进程的外部来源应用：沿祖先链找第一个已知 app 的
+ * 可执行名（如 Ghostty / WebStorm），找不到回退最顶层已知进程的名称。
+ */
+export function externalAppName(pid: number, processes: readonly ProcessInfo[]): string {
+  const byPid = new Map(processes.map((proc) => [proc.pid, proc]))
+  let cursor = pid
+  let fallback = ''
+  for (let depth = 0; cursor > 1 && depth < MAX_ANCESTOR_DEPTH; depth += 1) {
+    const proc = byPid.get(cursor)
+    if (!proc) break
+    const name = proc.name.toLowerCase()
+    const known = KNOWN_EXTERNAL_APPS[name]
+    if (known) return known
+    if (!fallback && proc.name && proc.pid !== pid) fallback = proc.name
+    cursor = proc.ppid
+  }
+  return fallback
+}
 
 /** 登记时间与进程启动时间的允许偏差：Shell 启动后立刻写登记，etime 只有秒级精度。 */
 const SESSION_START_TOLERANCE_MS = 60_000
@@ -647,7 +742,11 @@ export class ServiceScanner {
       // 2. Agent 会话登记的进程组。
       const session = sessionByPgid.get(proc.pgid)
       if (session) return { owner: session, target: { sessionPgid: proc.pgid } }
-      return null
+      // 3. 外部程序：仅展示，不产生停止目标。
+      return {
+        owner: { kind: 'external', app: externalAppName(proc.pid, processes) },
+        target: {},
+      }
     }
 
     const byPidCells = mergeCellsByPid(cells)
@@ -662,6 +761,35 @@ export class ServiceScanner {
       if (ports.length === 0) continue
       const resolved = resolveOwner(pid, proc)
       if (!resolved) continue
+      // 系统守护进程与 Nioma 自身进程与开发服务无关，不展示。
+      if (isHiddenExternalProcess(proc)) continue
+      // 外部服务没有可用的停止目标：不进 targets，界面也不渲染停止按钮。
+      if (resolved.owner.kind === 'external') {
+        const rawExternalCommandLine = proc.commandLine
+        const externalCommand = proc.name || pidCells.find((cell) => cell.command)?.command || ''
+        const externalKind = detectServiceKind(rawExternalCommandLine, externalCommand)
+        // 只展示能识别出确定类型的外部服务（node/java/vite…），避免微信、
+        // 终端 Shell 等无关进程的端口刷屏。
+        if (!KNOWN_SERVICE_KINDS.has(externalKind)) continue
+        const externalCommandLine =
+          rawExternalCommandLine.length > MAX_COMMAND_LINE
+            ? `${rawExternalCommandLine.slice(0, MAX_COMMAND_LINE - 1)}…`
+            : rawExternalCommandLine
+        const externalAddress = pidCells[0]?.address ?? '*'
+        const externalId = `${pid}:${ports.join(',')}`
+        services.push({
+          id: externalId,
+          ports,
+          address: externalAddress,
+          command: externalCommand,
+          kind: externalKind,
+          commandLine: externalCommandLine,
+          pid,
+          owner: resolved.owner,
+          firstSeenAt: this.lastSeen.get(externalId) ?? scannedAt,
+        })
+        continue
+      }
 
       const rawCommandLine = proc.commandLine
       const commandLine =

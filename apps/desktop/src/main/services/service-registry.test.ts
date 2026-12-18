@@ -546,4 +546,45 @@ describe('ServiceScanner', () => {
     await expect(scanner.stop({ pid: 201 })).rejects.toMatchObject({ code: 'SERVICE_NOT_FOUND' })
     await expect(scanner.stop({ pid: 0 })).rejects.toMatchObject({ code: 'SERVICE_NOT_FOUND' })
   })
+
+  it('lists external services with the ancestor app name but cannot stop them', async () => {
+    // 复现用户场景：在 Ghostty / WebStorm 里手动启动的 dev server。
+    const { scanner } = makeScanner({
+      lsof: lsofOf(
+        [401, 'node', '127.0.0.1', 8080],
+        [402, 'node', '127.0.0.1', 3000],
+        [77, 'ControlCenter', '*', 7000],
+      ),
+      processes: [
+        proc(400, 1, 400, START, '/Applications/Ghostty.app/Contents/MacOS/ghostty'),
+        proc(401, 400, 401, START + 1000, 'bun start'),
+        proc(
+          402,
+          403,
+          402,
+          START,
+          '/Applications/WebStorm.app/Contents/plugins/node/node server.js',
+        ),
+        proc(403, 1, 403, START, '/Applications/WebStorm.app/Contents/MacOS/webstorm'),
+        proc(77, 1, 77, START, '/System/Library/CoreServices/ControlCenter'),
+      ],
+    })
+    const snapshot = scanner.list()
+    // 列表按端口升序：3000 的 WebStorm 服务在前，8080 的 Ghostty 服务在后。
+    expect(snapshot.services).toHaveLength(2)
+    expect(snapshot.services[0]).toMatchObject({
+      pid: 402,
+      ports: [3000],
+      kind: 'Node',
+      owner: { kind: 'external', app: 'WebStorm' },
+    })
+    expect(snapshot.services[1]).toMatchObject({
+      pid: 401,
+      ports: [8080],
+      kind: 'Bun',
+      owner: { kind: 'external', app: 'Ghostty' },
+    })
+    // 外部服务不可停止：不在 targets 里，报 SERVICE_NOT_FOUND。
+    await expect(scanner.stop({ pid: 401 })).rejects.toMatchObject({ code: 'SERVICE_NOT_FOUND' })
+  })
 })

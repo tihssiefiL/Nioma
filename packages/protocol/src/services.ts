@@ -2,9 +2,10 @@
  * 「当前启动的服务」协议：底部状态栏展示由 Agent 会话或内置终端启动、
  * 正在监听端口的服务，并支持停止。
  *
- * 只展示归属明确的端口：Agent 会话登记的进程组，或内置终端进程树里的进程。
- * Nioma 自身（Electron 主进程 / 工具进程 / 外部接管 MCP 等）与用户机上其他
- * 程序的端口一律不展示。
+ * 归属来源有三类：Agent 会话登记的进程组、内置终端进程树里的进程，以及
+ * 其余外部程序（Ghostty / WebStorm 等手动启动的 dev server）。外部服务
+ * 只展示、不可停止；Nioma 自身（Electron 主进程 / 工具进程 / 外部接管 MCP）
+ * 的端口仍不展示。
  */
 
 export const SERVICES_IPC = {
@@ -35,6 +36,7 @@ export interface ListeningService {
   owner:
     | { kind: 'session'; sessionId: string; title: string; label: string }
     | { kind: 'terminal'; terminalId: string; name: string; projectId: string; projectName: string }
+    | { kind: 'external'; /** 来源应用名（如 `ghostty` / `webstorm`）；识别不了为空。 */ app: string }
   /** 首次发现该服务的时间戳（本地毫秒）。 */
   firstSeenAt: number
 }

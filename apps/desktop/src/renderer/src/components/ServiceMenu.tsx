@@ -5,16 +5,18 @@ import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-at
 import { activeProjectIdAtom } from '../atoms/project-atoms'
 import { selectTerminalTab } from '../lib/terminal-manager'
 import { formatIpcError } from '../lib/ipc-error'
-import { Button, Popover, confirm, notify } from '../ui'
+import { CopyIcon } from './ChatChrome'
+import { Button, Popover, Tooltip, confirm, notify } from '../ui'
 
 /** 轮询间隔：5 秒足够，一次扫描只跑带 2 秒超时的系统命令。 */
 const POLL_MS = 5_000
 
-/** 一条服务的来源：谁启动的（Agent 会话 / 内置终端）。 */
+/** 一条服务的来源：谁启动的（Agent 会话 / 内置终端 / 外部程序）。 */
 export function serviceOrigin(service: ListeningService): string {
   const owner = service.owner
   if (owner.kind === 'session') return `Agent · 会话「${owner.title}」`
-  return `终端 · ${owner.projectName}`
+  if (owner.kind === 'terminal') return `终端 · ${owner.projectName}`
+  return owner.app ? `外部 · ${owner.app}` : '外部程序'
 }
 
 /** 一条服务的展示摘要：端口 · 类型 · 来源。 */
@@ -30,7 +32,9 @@ function serviceDetail(service: ListeningService): string {
   const origin =
     owner.kind === 'session'
       ? `Agent 会话「${owner.title}」· ${owner.label}`
-      : `内置终端 · ${owner.projectName}`
+      : owner.kind === 'terminal'
+        ? `内置终端 · ${owner.projectName}`
+        : '外部程序启动（Nioma 不能停止）'
   const parts = [
     `${service.kind} · 端口 ${service.ports.join('、')}`,
     `PID ${service.pid} · ${service.command}`,
@@ -46,10 +50,35 @@ function scanClock(scannedAt: number): string {
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 
+/** 面板内的两个 tab：Nioma 内部（Agent 会话/内置终端）与外部程序。 */
+type ServiceTab = 'internal' | 'external'
+
+function ServiceMark({ kind }: { kind: string }): React.JSX.Element {
+  return (
+    <svg className="service-mark" data-kind={kind} width="15" height="15" viewBox="0 0 16 16"
+      fill="currentColor" aria-hidden="true">
+      {kind === 'Vue' ? <path d="M0 2h3.5L8 10l4.5-8H16L8 16ZM4 2h2.5L8 4.5 9.5 2H12L8 9Z" />
+        : kind === 'Vite' ? <path d="M9 0 2 9h5l-1 7 8-10H9Z" />
+        : kind === 'Node' ? <path fillRule="evenodd" d="M8 0 15 4v8l-7 4-7-4V4ZM8 2 3 5v6l5 3 5-3V5Z" />
+        : <circle cx="8" cy="8" r="4" />}
+    </svg>
+  )
+}
+
+async function copyAddress(url: string): Promise<void> {
+  try {
+    await window.nioma.clipboard.write(url)
+    notify.success({ title: '服务地址已复制' })
+  } catch (error) {
+    notify.error({ title: '复制失败', description: formatIpcError(error) })
+  }
+}
+
 export function ServiceMenu(): React.JSX.Element | null {
   const [snapshot, setSnapshot] = useState<ServicesSnapshot | null>(null)
   const [open, setOpen] = useState(false)
   const [busyPid, setBusyPid] = useState<number | null>(null)
+  const [tab, setTab] = useState<ServiceTab>('internal')
   const activeSession = useAtomValue(activeSessionIdAtom)
   const sessions = useAtomValue(sessionsAtom)
   const projectId = useAtomValue(activeProjectIdAtom)
@@ -84,15 +113,31 @@ export function ServiceMenu(): React.JSX.Element | null {
   }, [load])
 
   const services = snapshot?.services ?? []
+  const internalServices = services.filter((service) => service.owner.kind !== 'external')
+  const externalServices = services.filter((service) => service.owner.kind === 'external')
+  const tabServices = tab === 'internal' ? internalServices : externalServices
+  const tabs: Array<{ key: ServiceTab; label: string; count: number }> = [
+    { key: 'internal', label: '内部', count: internalServices.length },
+    { key: 'external', label: '外部', count: externalServices.length },
+  ]
+  useEffect(() => {
+    // 当前 tab 空了就切到有内容的那个：停止最后一个服务后不至于停在空列表。
+    if (tab === 'internal' && internalServices.length === 0 && externalServices.length > 0) {
+      setTab('external')
+    } else if (tab === 'external' && externalServices.length === 0 && internalServices.length > 0) {
+      setTab('internal')
+    }
+  }, [tab, internalServices.length, externalServices.length])
   useEffect(() => {
     if (services.length === 0) setOpen(false)
   }, [services.length])
 
   if (services.length === 0) return null
 
-  function openService(service: ListeningService): void {
+  function openOrigin(service: ListeningService): void {
     setOpen(false)
     const owner = service.owner
+    if (owner.kind === 'external') return
     if (owner.kind === 'session') {
       // 同步切模式、项目与会话：只改 activeId 会被 SessionList 的作用域兜底
       // 拉回当前项目/模式，界面会先闪一下再跳走。
@@ -147,8 +192,7 @@ export function ServiceMenu(): React.JSX.Element | null {
   const triggerTitle = services.map((service) => serviceSummary(service)).join('\n')
   const footer = snapshot?.partial
     ? '系统端口扫描不可用，列表可能不完整'
-    : `扫描于 ${scanClock(snapshot?.scannedAt ?? Date.now())}`
-
+    : `上次扫描 ${scanClock(snapshot?.scannedAt ?? Date.now())}`
   return (
     <Popover
       label="正在运行的服务"
@@ -170,42 +214,100 @@ export function ServiceMenu(): React.JSX.Element | null {
     >
       <div className="service-panel">
         <div className="service-panel-head">
-          <span>正在运行的服务</span>
-          <span className="service-panel-count">共 {services.length} 个</span>
+          <strong>运行中的服务</strong>
+          <span className="service-panel-count">{services.length} 个</span>
+          <Button variant="ghost" className="service-icon" aria-label="重新扫描服务" title="重新扫描服务" onClick={load}>
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+              <path d="M14 2v5H9M14 7a6 6 0 1 0-.6 4" />
+            </svg>
+          </Button>
+        </div>
+        <div className="service-tabs" role="tablist" aria-label="服务来源">
+          {tabs.map((item) => (
+            <Button
+              key={item.key}
+              variant="ghost"
+              role="tab"
+              disabled={!item.count}
+              aria-selected={tab === item.key}
+              className={`service-tab${tab === item.key ? ' service-tab-active' : ''}`}
+              onClick={() => setTab(item.key)}
+            >
+              {item.label}
+              <span className="service-tab-count">{item.count}</span>
+            </Button>
+          ))}
         </div>
         <ul className="service-list">
-          {services.map((service) => (
+          {tabServices.map((service) => (
             <li key={service.id} className="service-row">
-              <Button
-                variant="ghost"
-                className="service-row-main"
-                aria-label={`打开 ${serviceSummary(service)}`}
-                title={serviceDetail(service)}
-                onClick={() => openService(service)}
-              >
-                <span className="service-row-head">
-                  <span className="service-kind">{service.kind}</span>
-                  <span className="service-ports">端口 {service.ports.join(' · ')}</span>
-                </span>
-                <span className="service-row-meta">
-                  <span className={`service-origin service-origin-${service.owner.kind}`}>
-                    {serviceOrigin(service)}
-                  </span>
-                  <span className="service-command">{service.command}</span>
-                </span>
-              </Button>
-              <Button
-                variant="ghost"
-                className="service-stop"
-                aria-label={`停止端口 ${service.ports.join('、')} 的服务`}
-                disabled={busyPid === service.pid}
-                onClick={() => void stopService(service)}
-              >
-                {busyPid === service.pid ? '停止中…' : '停止'}
-              </Button>
+              <ServiceMark kind={service.kind} />
+              <div className="service-info">
+                {service.ports.map((port, index) => {
+                  const address = `localhost:${port}`
+                  const url = `http://${address}`
+                  const openAddress = () => window.open(url, '_blank', 'noopener,noreferrer')
+                  return (
+                    <div key={port} className="service-endpoint">
+                      <span className="service-kind">{index === 0 && service.kind}</span>
+                      <Button variant="ghost" className="service-address" onClick={openAddress}>
+                        {address}
+                      </Button>
+                      <div className="service-actions">
+                        <Tooltip label="在浏览器中打开">
+                          <Button variant="ghost" className="service-icon"
+                            aria-label={`在浏览器中打开 ${address}`} onClick={openAddress}>
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+                              stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                              <circle cx="12" cy="12" r="10" />
+                              <ellipse cx="12" cy="12" rx="4.5" ry="10" />
+                              <path d="M2 12h20" />
+                            </svg>
+                          </Button>
+                        </Tooltip>
+                        <Tooltip label="复制地址">
+                          <Button variant="ghost" className="service-icon"
+                            aria-label={`复制 ${address}`} onClick={() => void copyAddress(url)}>
+                            <CopyIcon />
+                          </Button>
+                        </Tooltip>
+                      </div>
+                    </div>
+                  )
+                })}
+                <div className="service-row-meta" title={serviceDetail(service)}>
+                  {service.owner.kind === 'external' ? (
+                    <span>{service.owner.app || '未知来源'}</span>
+                  ) : (
+                    <Button variant="ghost" className="service-origin"
+                      aria-label={`打开 ${serviceSummary(service)}`} onClick={() => openOrigin(service)}>
+                      {serviceOrigin(service)}
+                    </Button>
+                  )}
+                  <span> · {service.command}</span>
+                </div>
+              </div>
+              {service.owner.kind !== 'external' && (
+                <Button
+                  variant="ghost"
+                  className="service-stop"
+                  aria-label={`停止端口 ${service.ports.join('、')} 的服务`}
+                  disabled={busyPid === service.pid}
+                  onClick={() => void stopService(service)}
+                >
+                  {busyPid === service.pid ? '停止中…' : '停止'}
+                </Button>
+              )}
             </li>
           ))}
         </ul>
+        {tabServices.length === 0 ? (
+          <p className="service-empty">
+            {tab === 'external'
+              ? '没有外部程序启动的服务。在 Ghostty / WebStorm 等手动启动的 dev server 会出现在这里。'
+              : '没有 Agent 会话或内置终端启动的服务。'}
+          </p>
+        ) : null}
         <div className="service-panel-foot">{footer}</div>
       </div>
     </Popover>
