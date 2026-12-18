@@ -454,12 +454,13 @@ export function FilesTab(): React.JSX.Element {
           <div key={node.path}>
             <div
               ref={open && folder.target?.path === node.path ? folder.reveal : undefined}
-              className="tree-row dir" style={{ paddingLeft: 8 + depth * 12 }}
+              className="tree-row dir"
               {...panelDrag({ kind: 'project', projectId, path: node.path })}
             >
               <button
                 type="button"
                 className="tree-row-hit"
+                style={{ paddingLeft: 8 + depth * 12 }}
                 title={node.path}
                 aria-expanded={open}
                 onClick={() => toggle(node.path)}
@@ -505,11 +506,11 @@ export function FilesTab(): React.JSX.Element {
           ]
             .filter(Boolean)
             .join(' ')}
-          style={{ paddingLeft: 8 + depth * 12 }}
         >
           <button
             type="button"
             className="tree-row-hit"
+            style={{ paddingLeft: 8 + depth * 12 }}
             title={node.path}
             onClick={() => openFile(node.path)}
           >

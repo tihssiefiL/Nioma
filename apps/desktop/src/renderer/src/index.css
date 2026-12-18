@@ -3260,7 +3260,8 @@ body.is-resizing .workspace {
   gap: 4px;
   width: 100%;
   margin: 0;
-  padding: 5px 8px;
+  /* 留白放在 .tree-row-hit 上：整行的悬停底色都落在可点击区域内。 */
+  padding: 0;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -4180,14 +4181,17 @@ body.is-resizing .workspace {
 
 /* 行内主区：文件名可省略，右侧动作区固定，长文件名不会把按钮顶出行外。 */
 /* 悬停底色由整行绘制，避免全局 button:hover 给文件名再铺一层。 */
+/* 主区铺满整行（高度靠 stretch、留白靠自身 padding），点行内任意位置都能触发展开/打开。 */
 .tree-row > .tree-row-hit {
   display: flex;
   flex: 1 1 auto;
+  align-self: stretch;
   align-items: center;
   gap: 4px;
   min-width: 0;
-  padding: 0;
+  padding: 5px 8px;
   border: 0;
+  border-radius: inherit;
   background: transparent;
   color: inherit;
   font: inherit;
@@ -4207,6 +4211,11 @@ body.is-resizing .workspace {
   flex: 0 0 auto;
   opacity: 0;
   transition: opacity 0.12s ease;
+}
+
+/* 行本身不再留白，行尾菜单自己保留原来距右缘的 8px 内缩。 */
+.tree-row > .tree-menu {
+  margin-right: 8px;
 }
 
 .tree-row:hover .tree-menu,
