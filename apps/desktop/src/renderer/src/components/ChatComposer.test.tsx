@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { getDefaultStore } from 'jotai'
 import type { ChannelPublic, SessionInfo } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
@@ -13,6 +13,9 @@ import { sessionChatsAtom } from '../atoms/chat-atoms'
 import { quoteDraftsStoreAtom } from '../atoms/quote-drafts'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
 import { createSessionChat } from '../lib/chat-reducer'
+import * as navigation from './MessageNav'
+import * as toolbar from './ComposerToolbar'
+import * as composerFiles from '../lib/composer-files'
 import { ChatView } from './ChatView'
 
 /**
@@ -163,6 +166,51 @@ afterEach(() => {
 })
 
 describe('ChatView composer', () => {
+  it('skips history work during composition and typing but renders new messages', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    const chat = createSessionChat()
+    chat.loaded = true
+    chat.messages = Array.from({ length: 100 }, (_, i) => ({
+      id: `history-${i}`, role: 'user', text: `历史问题 ${i}`,
+    }))
+    store.set(sessionChatsAtom, new Map([['s1', chat]]))
+    const nav = vi.spyOn(navigation, 'MessageNav')
+    const controls = vi.spyOn(toolbar, 'ComposerToolbar')
+    const parse = vi.spyOn(composerFiles, 'messageFiles')
+    try {
+      const { container } = render(<ChatView />)
+      await screen.findByText('历史问题 99')
+      expect(nav).toHaveBeenCalled()
+      expect(controls).toHaveBeenCalled()
+      nav.mockClear()
+      controls.mockClear()
+      expect(parse).toHaveBeenCalled()
+      parse.mockClear()
+      const input = container.querySelector('textarea')!
+      fireEvent.compositionStart(input)
+      for (const value of ['n', 'ni', '你']) fireEvent.change(input, { target: { value } })
+      fireEvent.compositionEnd(input)
+      fireEvent.change(input, { target: { value: '你好' } })
+      expect(store.get(draftsAtom).s1).toBe('你好')
+      expect(parse).not.toHaveBeenCalled()
+      expect(nav).not.toHaveBeenCalled()
+      // 从空白变成可发送时，工具栏更新一次。
+      expect(controls).toHaveBeenCalledTimes(1)
+      act(() => {
+        store.set(sessionChatsAtom, new Map([['s1', {
+          ...chat, messages: [...chat.messages, { id: 'u2', role: 'user' as const, text: '新问题' }],
+        }]]))
+      })
+      expect(screen.getByText('新问题')).toBeTruthy()
+      fireEvent.change(input, { target: { value: '' } })
+    } finally {
+      parse.mockRestore()
+      nav.mockRestore()
+      controls.mockRestore()
+    }
+  })
+
   it('tells the user to configure a channel when the session has none', async () => {
     installBridge({ channels: [] })
     // 没有绑定渠道的会话，才会落到「请先添加渠道」这条提示；
@@ -180,15 +228,16 @@ describe('ChatView composer', () => {
     expect(await screen.findByText(/当前会话绑定的渠道已被删除/)).toBeTruthy()
   })
 
-  it('sends the typed task through the bridge', async () => {
+  it('sends the latest draft even when the toolbar stays enabled', async () => {
     const { send } = installBridge()
     render(<ChatView />)
 
     const input = await screen.findByPlaceholderText(/输入任务/)
-    fireEvent.change(input, { target: { value: '帮我修一下启动' } })
+    fireEvent.change(input, { target: { value: '帮我' } })
 
     const button = await screen.findByLabelText('发送')
     await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.change(input, { target: { value: '帮我修一下启动' } })
     fireEvent.click(button)
 
     await waitFor(() =>

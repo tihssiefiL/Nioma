@@ -1025,8 +1025,22 @@ try {
   // 设置项是开关：两个方向各断言一次，不依赖进入这一段时停在哪个视图。
   await clickMenuItem(app, '设置…')
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ timeout: 10_000 })
+  const diagnosticsNav = page.getByRole('button', { name: '诊断', exact: true })
+  await diagnosticsNav.click()
+  await page.getByRole('button', { name: '开始采样' }).click()
   await clickMenuItem(app, '设置…')
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ state: 'detached', timeout: 10_000 })
+  // 跨设置页采样，持续输入覆盖至少一个完整 CPU 采样周期。
+  const savedInput = await composer.inputValue()
+  await composer.pressSequentially('input-performance', { delay: 80 })
+  await composer.fill(savedInput)
+  await clickMenuItem(app, '设置…')
+  await diagnosticsNav.click()
+  await page.getByRole('button', { name: '结束采样' }).click()
+  const stats = page.getByRole('region', { name: '输入性能' })
+  await stats.getByText(/平均 CPU [0-9.]+%/).waitFor({ timeout: 5000 })
+  await clickMenuItem(app, '设置…')
+  await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ state: 'detached' })
   await clickMenuItem(app, '新建会话')
   // Count list items, not button names: two untitled sessions both read
   // '新会话' and would trip strict-mode locator resolution.

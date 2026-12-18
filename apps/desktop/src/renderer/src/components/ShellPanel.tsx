@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useAtom, useAtomValue } from 'jotai'
+import { useAtomValue, useSetAtom, useStore } from 'jotai'
 import {
   emptyShellHistory,
   MAX_DRAFT_CHARS,
@@ -35,7 +35,8 @@ const AUTO_EXPAND_CHARS = 600
  */
 export function ShellPanel(): React.JSX.Element {
   const sessionId = useAtomValue(activeSessionIdAtom)
-  const [drafts, setDrafts] = useAtom(draftsAtom)
+  const store = useStore()
+  const setDrafts = useSetAtom(draftsAtom)
   const [history, setHistory] = useState<ShellHistory | null>(null)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [quotedId, setQuotedId] = useState<string | null>(null)
@@ -106,7 +107,7 @@ export function ShellPanel(): React.JSX.Element {
   /** 引用到会话：追加到当前会话的输入框草稿，用户还能继续改。 */
   function quote(entry: ShellCommandEntry): void {
     if (!sessionId) return
-    const current = drafts[sessionId] ?? ''
+    const current = store.get(draftsAtom)[sessionId] ?? ''
     const separator = current.trim() ? '\n\n' : ''
     // 输入框已经写满时不再塞：宁可没反应，也不能把用户已经写好的话截掉。
     const room = MAX_DRAFT_CHARS - current.length - separator.length

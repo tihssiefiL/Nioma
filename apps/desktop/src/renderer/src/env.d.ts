@@ -311,6 +311,7 @@ declare global {
         openLogs(): Promise<void>
         exportLogs(code: string): Promise<boolean>
         environment(): Promise<EnvironmentReport>
+        rendererCpu(): Promise<number | null>
         get(): Promise<DiagnosticsReport>
         copy(): Promise<boolean>
         export(): Promise<{ saved: boolean; path?: string }>

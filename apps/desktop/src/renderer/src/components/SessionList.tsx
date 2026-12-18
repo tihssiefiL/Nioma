@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { useAtom, useAtomValue, useSetAtom } from 'jotai'
+import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai'
 import { collectChildSessionIds, type SessionInfo } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { analysisStartOpenAtom } from '../atoms/app-view-atoms'
@@ -150,9 +150,9 @@ export function SessionList(): React.JSX.Element {
   // 必须出现在用户能看见的输入框里，而不是被自动选中的最新会话盖住。只在挂载
   // 时算一次；之后用户点什么会话就听用户的。草稿在模块初始化时就由主进程的
   // bootstrap 水合好了，这里读到的是磁盘上的真实内容。
-  const drafts = useAtomValue(draftsAtom)
+  const store = useStore()
   const [startupNewDraft, setStartupNewDraft] = useState(() =>
-    Boolean(drafts[newDraftKey('agent')]),
+    Boolean(store.get(draftsAtom)[newDraftKey('agent')]),
   )
   // 一旦有会话被选中（用户点的、或刚创建的），这次启动的意图就结束了：
   // 之后删会话仍回到常规的「选中最新一个」行为。

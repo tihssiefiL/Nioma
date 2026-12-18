@@ -1,3 +1,4 @@
+import { InputPerformance } from './InputPerformance'
 import { useEffect, useState } from 'react'
 import type { DiagnosticsReport } from '@nioma/protocol'
 import { notify } from '../ui'
@@ -131,6 +132,8 @@ export function DiagnosticsPanel(): React.JSX.Element {
               </dd>
             </div>
           </dl>
+
+          <InputPerformance environment={report.environment} />
 
           <h3>错误码</h3>
           {report.errorCodes.length === 0 ? (

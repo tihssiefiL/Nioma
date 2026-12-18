@@ -1,7 +1,13 @@
-import { projectDropPath } from '../lib/reference-drop'
-import { TurnActions, useTurnQueue } from './TurnActions'
+import { ChatComposer } from './ChatComposer'
 import { atomWithStorage } from 'jotai/utils'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useStore, useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type {
   AttachmentInfo,
@@ -11,21 +17,9 @@ import type {
   RevertFilePlan,
   SelectionQuote,
   ToolStep,
-  TurnDeliverable,
-  TurnInteraction,
 } from '@nioma/protocol'
-import {
-  AUTO_ALL_SIGNATURE,
-  clampSelectionQuoteText,
-  MAX_SELECTION_QUOTES,
-  MAX_SELECTION_QUOTE_CHARS,
-} from '@nioma/protocol'
-import {
-  getSessionChat,
-  updateSessionChat,
-  type ChatMessage,
-  type ChatStatus,
-} from '../atoms/chat-atoms'
+import { AUTO_ALL_SIGNATURE, clampSelectionQuoteText, MAX_SELECTION_QUOTES, MAX_SELECTION_QUOTE_CHARS } from '@nioma/protocol'
+import { getSessionChat, updateSessionChat, type ChatMessage } from '../atoms/chat-atoms'
 import { activeChatAtom } from '../atoms/active-chat'
 import {
   adoptPendingTurn,
@@ -39,9 +33,8 @@ import {
   updateTurnChanges,
 } from '../lib/chat-reducer'
 import { Tooltip, confirm, notify, type MenuItem } from '../ui'
-import { checkDeliverables, pickChannelModel } from '@nioma/protocol'
+import { pickChannelModel } from '@nioma/protocol'
 import type { McpSessionChoice } from '@nioma/protocol'
-import { isImeConfirmationKey } from '../lib/ime'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import {
   activeSessionIdAtom,
@@ -58,7 +51,6 @@ import {
   draftsAtom,
   inlineFilesAtom,
   sidePanelTabAtom,
-  composerReferenceAtom,
   clampMessageNavMinCount,
   focusTurnAtom,
   messageNavEnabledAtom,
@@ -69,27 +61,21 @@ import {
   searchQuerySeedAtom,
   sidePanelCollapsedAtom,
 } from '../atoms/ui-atoms'
-import {
-  sessionPickedDraftsAtom,
-  removeSessionPickedElementAtom,
-  updateSessionPickedNoteAtom,
-} from '../atoms/picked-drafts'
-import {
-  addSessionQuoteDraftAtom,
-  clearSessionQuoteDraftsAtom,
-  quoteDraftsPayload,
-  removeSessionQuoteDraftAtom,
-  sessionQuoteDraftsAtom,
-} from '../atoms/quote-drafts'
+import { sessionPickedDraftsAtom, removeSessionPickedElementAtom, updateSessionPickedNoteAtom } from '../atoms/picked-drafts'
+import { addSessionQuoteDraftAtom, clearSessionQuoteDraftsAtom, quoteDraftsPayload, removeSessionQuoteDraftAtom, sessionQuoteDraftsAtom } from '../atoms/quote-drafts'
 import { MessageFiles } from './MessageFiles'
 import { folderTargetAtom } from '../lib/folder-reveal'
 import { externalMessagePaths, type MessagePath } from '../lib/message-paths'
-import { activePreviewIdAtom, projectPreviewTab, attachmentPreviewTab, referencePreviewTab, generatedPreviewTab, openPreviewTabAtom } from '../atoms/preview-atoms'
-import { changedFilePreviewTab } from '../lib/change-preview'
 import {
-  openPreviewTabWithSystem,
-  revealPreviewTabInFileManager,
-} from '../lib/preview-actions'
+  activePreviewIdAtom,
+  projectPreviewTab,
+  attachmentPreviewTab,
+  referencePreviewTab,
+  generatedPreviewTab,
+  openPreviewTabAtom,
+} from '../atoms/preview-atoms'
+import { changedFilePreviewTab } from '../lib/change-preview'
+import { openPreviewTabWithSystem, revealPreviewTabInFileManager } from '../lib/preview-actions'
 import { useGeneratedRoot } from '../lib/use-generated-root'
 import { mcpSnapshotAtom, refreshMcpAtom } from '../atoms/mcp-atoms'
 import { refreshSkillsAtom, skillsSnapshotAtom } from '../atoms/skill-atoms'
@@ -101,77 +87,32 @@ import { composerDraftKey, persistDraft } from '../lib/composer-drafts'
 import { clampScrollTop, flushScroll, isNearBottom, rememberScrollPosition, scrollPositionFor } from '../lib/session-scroll'
 import { formatIpcError } from '../lib/ipc-error'
 import { pushMessage } from '../atoms/message-atoms'
-import {
-  MAX_ATTACHMENT_BYTES,
-  MAX_RUN_ATTACHMENTS,
-  notifyAttachmentsChanged,
-  readFileAsBase64,
-  splitTransferFiles,
-  shouldCreateTextAttachment,
-  subscribeAttachmentsChanged,
-} from '../lib/attachments'
-import {
-  activeMentionQuery,
-  flattenTree,
-  looksLikeStaleSelection,
-  mergeMentionTrees,
-  mentionCaretStep,
-  mentionSpans,
-  formatProjectMention,
-  removeMention,
-  resolveMentions,
-  spanningMention,
-  stripDanglingMention,
-  type FlatEntry,
-} from '../lib/mentions'
-import {
-  buildMentionForest,
-  childRowIndex,
-  DEFAULT_MENTION_ROW_LIMIT,
-  mentionRows,
-  parentRowIndex,
-  type MentionRow,
-} from '../lib/mention-tree'
+import { notifyAttachmentsChanged, subscribeAttachmentsChanged } from '../lib/attachments'
+import { flattenTree, mergeMentionTrees, resolveMentions } from '../lib/mentions'
 import { Markdown } from './Markdown'
 import { TurnDeliverables, TurnInteractions, statusLabel } from './TurnMeta'
 import { ChangeItems, TurnChanges } from './ChangeItems'
 import { RevertConflictDialog } from './RevertConflictDialog'
 import { ThinkingStepsFlow, TurnClock } from './ToolActivity'
-import { ComposerToolbar } from './ComposerToolbar'
 import { SelectionToolbar, type SelectionSnapshot } from './SelectionToolbar'
 import { ComposerQuoteChip, MessageQuotes } from './QuoteViews'
 import {
   AlertIcon,
-  AttachIcon,
   ChatWelcome,
   CheckIcon,
   CopyIcon,
   ForkIcon,
   QuoteIcon,
   RewindIcon,
-  SendIcon,
-  StopIcon,
 } from './ChatChrome'
-import { ModelSelector } from './ModelSelector'
-import {
-  PANEL_TYPE, expandFiles, inlineFile, inlineSpans, insertFiles, snapSelection, takePanelItem,
-  draftFileRefs, restoreInlineFiles,
-} from '../lib/composer-files'
-import { SearchIcon } from '../ui/icons'
-import { FileIcon } from './FileIcon'
+import { type InlineFile, expandFiles, draftFileRefs, restoreInlineFiles } from '../lib/composer-files'
 import { AttachmentLightbox } from './AttachmentLightbox'
-import { MentionPicker, type MentionPickMode } from './MentionPicker'
-import { activeExpertQuery, resolveExpertMention } from '../lib/expert-mention'
-import { ContextMeter } from './ContextMeter'
+import { resolveExpertMention } from '../lib/expert-mention'
 import { SessionGrants } from './SessionGrants'
-import { getGreeting, pickTip, type WelcomeMode } from '../lib/welcome'
-import { buildChangeTree, changeStats, type ChangeTreeNode } from '../lib/change-tree'
 import { formatClockTime, formatDurationMs } from '../lib/relative-time'
 
 const EMPTY_MESSAGES: ChatMessage[] = []
 const EMPTY_STEPS: ToolStep[] = []
-/** 没展开任何目录时的展开集：共用一份空集，避免每次重置都新建 Set。 */
-const EMPTY_EXPANDED: ReadonlySet<string> = new Set<string>()
 /**
  * 乐观回显的临时轮次号序号。
  *
@@ -236,7 +177,7 @@ export function ChatView(): React.JSX.Element {
   // half-written prompt — or an @reference that only exists in the previous
   // project — into the next conversation. A session that does not exist yet
   // drafts under `new:<mode>`, which keeps Agent and Chat apart.
-  const [drafts, setDrafts] = useAtom(draftsAtom)
+  const setDrafts = useSetAtom(draftsAtom)
   /** 把没发出去的文本放回草稿桶（目标桶已有内容时不覆盖）。 */
   const mergeDraft = useSetAtom(mergeComposerDraftAtom)
   // The active session lags one frame behind a mode flip (SessionList re-selects
@@ -245,10 +186,6 @@ export function ChatView(): React.JSX.Element {
   // briefly paint the other mode's draft into the box.
   const draftSessionId = activeSession?.mode === mode ? activeSession.id : null
   const draftKey = composerDraftKey(draftSessionId, mode)
-  // The atom is the single source: it is hydrated from the main-process
-  // bootstrap once at module load, so a restart shows the unsent text in the
-  // very first frame and no render ever touches the disk.
-  const input = drafts[draftKey] ?? ''
   /** Write one bucket explicitly: callers that clear after an await must not
    *  depend on whichever conversation is active by then. Every bucket persists,
    *  including `new:<mode>` — a prompt typed before any session exists has to
@@ -257,12 +194,7 @@ export function ChatView(): React.JSX.Element {
     setDrafts((previous) => ({ ...previous, [key]: value }))
     persistDraft(key, value, draftFileRefs(value, store.get(inlineFilesAtom)[key] ?? []))
   }
-  function updateInput(value: string): void {
-    writeDraft(draftKey, value)
-  }
-
   const store = useStore()
-  const inlineFiles = useAtomValue(inlineFilesAtom)[draftKey] ?? []
   useEffect(() => {
     if (!draftSessionId || store.get(inlineFilesAtom)[draftSessionId]) return
     const boot = window.nioma.ui?.bootstrap?.()
@@ -286,11 +218,7 @@ export function ChatView(): React.JSX.Element {
     })
     return () => { cancelled = true }
   }, [draftSessionId, store])
-  const inline = inlineSpans(input, inlineFiles)
-  const selected = [...new Set(inline.flatMap(span => span.ref ? [span.ref] : []))]
-  const pendingAttachments = selected.flatMap(ref => ref.item ? [ref.item] : [])
   const [attachmentBusy, setAttachmentBusy] = useState(false)
-  const [dragging, setDragging] = useState(false)
   // Images reviewed in the lightbox; the snapshot keeps the strip that was
   // visible when it opened, so later removals cannot shift the paging index.
   const [gallery, setGallery] = useState<{ items: AttachmentInfo[]; index: number } | null>(null)
@@ -305,11 +233,6 @@ export function ChatView(): React.JSX.Element {
   const [autoModeBusy, setAutoModeBusy] = useState(false)
   const grantsRevision = useAtomValue(grantsRevisionAtom)
   const runStartedAt = useRef<number | null>(null)
-  const pendingImages = useMemo(
-    () => pendingAttachments.filter((attachment) => attachment.kind === 'image'),
-    [pendingAttachments],
-  )
-
   /* --- @-mention picker state (agent mode with a bound project) --- */
   const projects = useAtomValue(projectsAtom)
   const activeProjectId = useAtomValue(activeProjectIdAtom)
@@ -359,18 +282,6 @@ export function ChatView(): React.JSX.Element {
       cancelled = true
     }
   }, [mode])
-
-  /** `#` 弹层：光标正停在一个 `#` token 上时打开；与 `@` 文件引用各自独立。 */
-  const [hashMention, setHashMention] = useState<{ query: string; at: number; index: number } | null>(
-    null,
-  )
-  const hashRows = useMemo(() => {
-    if (!hashMention) return []
-    const query = hashMention.query.trim().toLowerCase()
-    return expertOptions
-      .filter((expert) => !query || expert.name.toLowerCase().includes(query))
-      .slice(0, 8)
-  }, [hashMention, expertOptions])
 
   // 改动文件点击直接在侧栏开预览：项目内走项目通道，生成目录走会话通道；
   // 归类不出来（返回 false）时 ChangeItems 回退到内联 diff。
@@ -438,7 +349,7 @@ export function ChatView(): React.JSX.Element {
   }
 
   /** 行尾菜单：归类不出来的路径没有可操作的目标，返回空数组即不渲染菜单。 */
-  function changedFileMenu(file: ChangedFile): MenuItem[] {
+  const changedFileMenu = useCallback((file: ChangedFile): MenuItem[] => {
     const tab = changedFilePreviewTab(file, {
       projectId: activeProject?.id ?? null,
       projectRoot: activeProject?.root,
@@ -454,27 +365,11 @@ export function ChatView(): React.JSX.Element {
         onSelect: () => void revealPreviewTabInFileManager(tab),
       },
     ]
-  }
+  }, [activeProject, activeSessionId, generatedRoot])
   const [fileTree, setFileTree] = useState<FileNode[]>([])
   // 会话生成目录（~/.nioma/sessions/<id>/generated）：与项目根不同源，但同样要能 @。
   const [generatedTree, setGeneratedTree] = useState<FileNode[]>([])
-  // `at`/`end` bound the token being composed: resolving it as a selection
-  // would paint a broken chip while the user is still typing the path.
-  const [mention, setMention] = useState<{
-    query: string
-    index: number
-    at: number
-    end: number
-  } | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const mirrorRef = useRef<HTMLDivElement>(null)
-  const compositionActiveRef = useRef(false)
-  const compositionEndedAtRef = useRef<number | null>(null)
-  const escapedTokenRef = useRef<string | null>(null)
-
-  // 侧栏「引用到输入框」：追加 `@相对路径` 并聚焦。只有 Agent 模式（有绑定项目）才有意义，
-  // Chat 模式不读文件，请求直接丢弃。
-  const [referenceRequest, setReferenceRequest] = useAtom(composerReferenceAtom)
   // 点选的元素只带这一轮：发送后清掉，避免悄悄影响之后的对话。
   const [pickedDrafts, setPickedDrafts] = useAtom(sessionPickedDraftsAtom)
   // 划词引用的原文同样只带这一轮；按会话保存草稿，切会话互不串。
@@ -513,28 +408,6 @@ export function ChatView(): React.JSX.Element {
   }
   const removePickedDraft = useSetAtom(removeSessionPickedElementAtom)
   const updatePickedNote = useSetAtom(updateSessionPickedNoteAtom)
-  useEffect(() => {
-    if (!referenceRequest) return
-    if (!mentionEnabled) {
-      setReferenceRequest(null)
-      return
-    }
-
-    const token = `${formatProjectMention(referenceRequest.path)} `
-    const next = input === '' || input.endsWith(' ') ? `${input}${token}` : `${input} ${token}`
-    updateInput(next)
-    setReferenceRequest(null)
-
-    requestAnimationFrame(() => {
-      const node = textareaRef.current
-      if (!node) return
-      node.focus()
-      node.setSelectionRange(next.length, next.length)
-    })
-    // 只在请求变化时追加一次：input 变化不应重复触发。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [referenceRequest, mentionEnabled])
-
   // A running turn gets a visible clock on its card: a long silent stream is the
   // main reason people wonder whether anything is happening. The composer only
   // needs the tick, so it no longer prints its own copy next to the stop button.
@@ -593,15 +466,6 @@ export function ChatView(): React.JSX.Element {
     }
   }
 
-  // Grow with the draft up to a ceiling, so long prompts stay readable
-  // without letting the composer swallow the conversation.
-  useEffect(() => {
-    const element = textareaRef.current
-    if (!element) return
-    element.style.height = 'auto'
-    element.style.height = `${Math.min(element.scrollHeight, 200)}px`
-  }, [input])
-
   useEffect(() => {
     if (!mentionEnabled || !activeProject) {
       setFileTree([])
@@ -652,205 +516,6 @@ export function ChatView(): React.JSX.Element {
       ]),
     [fileTree, generatedTree],
   )
-  // 两个根各自成树：项目文件与会话生成文件在列表里分组展示，不混成一片。
-  const projectForest = useMemo(
-    () => buildMentionForest(flattenTree(fileTree, 'project').list),
-    [fileTree],
-  )
-  const generatedForest = useMemo(
-    () => buildMentionForest(flattenTree(generatedTree, 'generated').list),
-    [generatedTree],
-  )
-  /** 用户手动展开过的目录（按 token）。弹层关闭后清空。 */
-  const [mentionExpanded, setMentionExpanded] = useState<ReadonlySet<string>>(EMPTY_EXPANDED)
-  useEffect(() => {
-    if (!mention) setMentionExpanded(EMPTY_EXPANDED)
-  }, [mention])
-
-  const mentionQuery = mention?.query ?? null
-  const { rows: mentionRowList, truncated: mentionTruncated } = useMemo(() => {
-    if (mentionQuery === null) return { rows: [] as MentionRow[], truncated: false }
-    const project = mentionRows(projectForest, {
-      query: mentionQuery,
-      expanded: mentionExpanded,
-      limit: DEFAULT_MENTION_ROW_LIMIT,
-    })
-    const rest = DEFAULT_MENTION_ROW_LIMIT - project.rows.length
-    const generated =
-      rest > 0
-        ? mentionRows(generatedForest, {
-            query: mentionQuery,
-            expanded: mentionExpanded,
-            limit: rest,
-          })
-        : { rows: [] as MentionRow[], truncated: false }
-    return {
-      rows: [...project.rows, ...generated.rows],
-      truncated: project.truncated || generated.truncated,
-    }
-  }, [mentionQuery, mentionExpanded, projectForest, generatedForest])
-  // 收起目录后原来的高亮下标可能越界，落到最后一行上。
-  const mentionActiveIndex = mention
-    ? Math.min(mention.index, Math.max(0, mentionRowList.length - 1))
-    : 0
-  const { resolved: referenced } = useMemo(() => {
-    if (!mention) return resolveMentions(input, byPath)
-    const settled = `${input.slice(0, mention.at)}${input.slice(mention.end)}`
-    return resolveMentions(settled, byPath)
-  }, [input, mention, byPath])
-
-  // 引用的标记字符保留原始字宽，镜像层在相同位置显示文件图标。
-  const composerSpans = useMemo(
-    () => [...inline, ...(mentionEnabled ? mentionSpans(input, byPath) : [])]
-      .sort((a, b) => a.start - b.start),
-    [inline, input, byPath, mentionEnabled],
-  )
-  const atomicSpans = composerSpans.filter(span =>
-    (span.known || span.path.startsWith('「') || looksLikeStaleSelection(span.path)) &&
-    !(mention && span.start === mention.at && span.end === mention.end),
-  )
-  // 异步上传的回调也须使用当前输入框的引用位置。
-  const latestSpans = useRef(atomicSpans)
-  latestSpans.current = atomicSpans
-
-  // 预览图片绘制在原生选区上方，整枚标签选中时由镜像层统一绘制。
-  const [selectedTag, setSelectedTag] = useState<number | null>(null)
-  function alignSelection(node: HTMLTextAreaElement): void {
-    if (compositionActiveRef.current) return
-    const [start, end] = snapSelection(latestSpans.current, node.selectionStart, node.selectionEnd)
-    const whole = start !== end && latestSpans.current.some(span => span.start === start && span.end === end)
-    setSelectedTag(whole ? start : null)
-    if (start !== node.selectionStart || end !== node.selectionEnd) {
-      node.setSelectionRange(start, end, node.selectionDirection)
-    }
-  }
-
-  // 在 Chromium 中通过编辑命令写入，让粘贴、拖入及选中引用与普通输入共用撤销栈。
-  function replaceRange(node: HTMLTextAreaElement, start: number, end: number, value: string): boolean {
-    if (!document.execCommand) return false
-    node.focus()
-    node.setSelectionRange(start, end)
-    return document.execCommand('insertText', false, value)
-  }
-
-  const mirrorSegments = useMemo(() => {
-    const spans = composerSpans
-    if (spans.length === 0) return [{ text: input, kind: 'text' as const, dir: false, imageId: undefined, start: undefined }]
-
-    const parts: Array<{ text: string; kind: 'text' | 'ref' | 'broken'; dir?: boolean; imageId?: string; start?: number }> = []
-    let cursor = 0
-
-    for (const span of spans) {
-      // 正在输入的这个 token 不画：每敲一个字符都变药丸会很吵，选完自然出现。
-      if (mention && span.start === mention.at && span.end === mention.end) continue
-      if (span.start < cursor) continue
-      if (span.start > cursor) parts.push({ text: input.slice(cursor, span.start), kind: 'text' })
-      const kind = span.known ? 'ref' : span.path.startsWith('「') || looksLikeStaleSelection(span.path) ? 'broken' : 'text'
-      const ref = inline.find(item => item.start === span.start)?.ref
-      const dir = ref ? ref.dir : byPath.get(span.path)?.type === 'dir'
-      const imageId = ref?.item?.kind === 'image' ? ref.item.id : undefined
-      parts.push({ text: input.slice(span.start, span.end), kind, dir, imageId, start: span.start })
-      cursor = span.end
-    }
-
-    if (cursor < input.length) parts.push({ text: input.slice(cursor), kind: 'text' })
-    return parts
-  }, [input, mention, composerSpans, inline, byPath])
-
-  /** 镜像层不参与布局，靠 textarea 的滚动位置手动对齐。 */
-  function syncMirrorScroll(node: HTMLTextAreaElement): void {
-    const mirror = mirrorRef.current
-    if (!mirror) return
-    mirror.scrollTop = node.scrollTop
-    mirror.scrollLeft = node.scrollLeft
-  }
-
-  function previewInlineImage(id: string | undefined): void {
-    const index = pendingImages.findIndex(image => image.id === id)
-    if (index >= 0) setGallery({ items: pendingImages, index })
-  }
-
-  /** Re-evaluate the mention popup from raw text + caret position. */
-  function updateFromText(text: string, caret: number): void {
-    updateInput(text)
-    // `#专家` 与 `@` 文件引用共用输入框，但状态各自维护，互不接管。
-    const expertQuery = mode === 'agent' ? activeExpertQuery(text, caret) : null
-    setHashMention(expertQuery ? { query: expertQuery.query, at: expertQuery.at, index: 0 } : null)
-    const query = activeMentionQuery(text, caret)
-    if (query === null || !mentionEnabled) {
-      setMention(null)
-      escapedTokenRef.current = null
-      return
-    }
-    // A token dismissed with Escape stays closed until its text changes.
-    if (escapedTokenRef.current === query && query !== '') return
-    const span = spanningMention(text, caret)
-    if (!span) return
-    setMention({ query, index: 0, at: span.at, end: caret })
-  }
-
-  /**
-   * Insert one picked entry. `continue` seeds a fresh bare `@` after the
-   * inserted path so several files can be attached without retyping; Enter and
-   * clicks close the picker, Tab keeps it open for the next pick.
-   */
-  /** 选中一位专家：把 `#查询` 换成 `#名字 `，光标停在其后。 */
-  function pickExpertHash(expert: { id: string; name: string }): void {
-    if (!hashMention) return
-    const node = textareaRef.current
-    const value = node?.value ?? input
-    const caret = node?.selectionStart ?? value.length
-    const inserted = `#${expert.name} `
-    const next = value.slice(0, hashMention.at) + inserted + value.slice(caret)
-    const nextCaret = hashMention.at + inserted.length
-    setHashMention(null)
-    updateFromText(next, nextCaret)
-    requestAnimationFrame(() => {
-      node?.focus()
-      node?.setSelectionRange(nextCaret, nextCaret)
-    })
-  }
-
-  function selectMention(entry: FlatEntry, mode: MentionPickMode = 'close'): void {
-    const element = textareaRef.current
-    const caret = element?.selectionStart ?? input.length
-    const span = spanningMention(input, caret)
-    if (!span) return
-
-    const at = span.at
-    const head = `${input.slice(0, at)}${formatProjectMention(entry.token)} `
-    const next = mode === 'continue' ? `${head}@${input.slice(caret)}` : `${head}${input.slice(caret)}`
-    const nextCaret = head.length + (mode === 'continue' ? 1 : 0)
-    if (!element || !replaceRange(element, at, caret, next.slice(at, nextCaret))) updateInput(next)
-    setMention(
-      mode === 'continue'
-        ? { query: '', index: 0, at: next.length - 1, end: next.length }
-        : null,
-    )
-    escapedTokenRef.current = null
-
-    requestAnimationFrame(() => {
-      const node = textareaRef.current
-      if (node) {
-        node.focus()
-        node.setSelectionRange(nextCaret, nextCaret)
-      }
-    })
-  }
-
-  /**
-   * 展开/收起一个目录行。展开与选择是两件事：点行名是选择（目录也一样，
-   * 引用目录会以目录树形式注入 prompt），只有点行首箭头才改变树的形态。
-   */
-  function toggleMentionRow(row: MentionRow): void {
-    setMentionExpanded((current) => {
-      const next = new Set(current)
-      if (next.has(row.entry.token)) next.delete(row.entry.token)
-      else next.add(row.entry.token)
-      return next
-    })
-  }
-
   const setSearchOpen = useSetAtom(searchOpenAtom)
   const setSearchQuerySeed = useSetAtom(searchQuerySeedAtom)
 
@@ -1039,7 +704,7 @@ export function ChatView(): React.JSX.Element {
   // The composer meter shows this conversation's context plus the cache/token
   // split of the last finished turn; the ring restores from the persisted
   // transcript, so it stays right across restarts and compactions.
-  const latestUsage = [...messages].reverse().find((message) => message.usage)?.usage
+  const latestUsage = useMemo(() => [...messages].reverse().find(message => message.usage)?.usage, [messages])
   // 右上角消息导航的显示条件：开关 + 消息数阈值，都在外观设置里配置。
   const messageNavEnabled = useAtomValue(messageNavEnabledAtom)
   const messageNavMinCount = clampMessageNavMinCount(useAtomValue(messageNavMinCountAtom))
@@ -1299,69 +964,6 @@ export function ChatView(): React.JSX.Element {
    * 「这一轮的结果」，放在回复下方才不会读成「从这轮之前开始」。淡色常显、hover
    * 加深，与侧栏的行内动作保持一致。
    */
-  function renderMessageActions(message: ChatMessage): React.JSX.Element {
-    const busy = status === 'streaming'
-    const canQuote = message.text.trim().length > 0
-    const copyLabel =
-      copied?.id === message.id
-        ? copied.ok
-          ? '已复制'
-          : '复制失败'
-        : '复制这条消息全文'
-
-    return (
-      <div className="message-actions">
-        <Tooltip label={copyLabel}>
-          <button
-            type="button"
-            className="ghost message-copy"
-            disabled={message.status === 'streaming'}
-            onClick={() => void copyMessage(message)}
-            aria-label={copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制'}
-          >
-            {copied?.id === message.id ? (copied.ok ? <CheckIcon /> : <AlertIcon />) : <CopyIcon />}
-          </button>
-        </Tooltip>
-        <Tooltip label={canQuote ? '引用这条消息到输入框' : '这条消息没有可引用的文字'}>
-          <button
-            type="button"
-            className="ghost message-quote-action"
-            disabled={message.status === 'streaming' || !canQuote}
-            onClick={() => quoteMessage(message)}
-            aria-label="引用这条消息"
-          >
-            <QuoteIcon />
-          </button>
-        </Tooltip>
-        {message.role === 'assistant' && message.turnId ? (
-          <>
-            <Tooltip label="从这轮分叉 · 复制成一条新会话，换方向继续">
-              <button
-                type="button"
-                className="ghost message-fork"
-                disabled={busy || forking !== null}
-                onClick={() => void forkFrom(message)}
-                aria-label="从这轮分叉"
-              >
-                <ForkIcon />
-              </button>
-            </Tooltip>
-            <Tooltip label="重做这一轮 · 这轮及之后的对话移出当前分支，提问放回输入框">
-              <button
-                type="button"
-                className="ghost message-rewind"
-                disabled={busy || rewinding !== null}
-                onClick={() => void rewindFrom(message)}
-                aria-label="重做这一轮"
-              >
-                <RewindIcon />
-              </button>
-            </Tooltip>
-          </>
-        ) : null}
-      </div>
-    )
-  }
 
   /**
    * 这一轮的用户输入。
@@ -1508,84 +1110,6 @@ export function ChatView(): React.JSX.Element {
     return created?.id ?? null
   }
 
-  function insertTokens(key: string, tokens: string[]): void {
-    if (!tokens.length) return
-    const current = store.get(draftsAtom)[key] ?? ''
-    const node = textareaRef.current
-    const active = node?.dataset.draftKey === key
-    if (active) alignSelection(node)
-    const caret = active ? node.selectionEnd : current.length
-    const next = insertFiles(current, caret, tokens)
-    if (!active || node.value !== current || !replaceRange(node, caret, caret, next.text.slice(caret, next.caret))) {
-      writeDraft(key, next.text)
-      if (active) queueMicrotask(() => node.setSelectionRange(next.caret, next.caret))
-    }
-    if (active) {
-      setMention(null)
-      setHashMention(null)
-    }
-  }
-
-  function recordAttachments(sessionId: string, items: AttachmentInfo[], paths: string[] = [], dir = true, projectPaths: string[] = []): void {
-    if (!items.length && !paths.length && !projectPaths.length) return
-    const current = store.get(draftsAtom)[sessionId] ?? ''
-    const refs = [...(store.get(inlineFilesAtom)[sessionId] ?? [])]
-    const used = new Set(inlineSpans(current, refs).flatMap(span => span.ref?.item ? [span.ref.item.id] : []))
-    const validPaths = projectPaths.filter(path => byPath.get(path)?.source === 'project')
-    if (validPaths.length < projectPaths.length) {
-      notify.warn({ title: '已跳过项目文件列表中无法定位的路径', description: projectPaths.filter(path => !validPaths.includes(path)).join('、') })
-    }
-    const tokens = new Set(validPaths.map(formatProjectMention))
-    if (tokens.size) notify.info({ title: `已直接引用项目中的 ${tokens.size} 项，未复制到会话` })
-    for (const value of [...paths, ...items]) {
-      if (typeof value !== 'string') {
-        used.add(value.id)
-        if (used.size > MAX_RUN_ATTACHMENTS) {
-          notify.warn({ title: `每轮最多发送 ${MAX_RUN_ATTACHMENTS} 个附件，多余文件已保留在「对话文件」中。` })
-          break
-        }
-      }
-      const ref = inlineFile(refs, value, dir)
-      if (!refs.includes(ref)) refs.push(ref)
-      tokens.add(ref.token)
-    }
-    store.set(inlineFilesAtom, previous => ({ ...previous, [sessionId]: refs }))
-    insertTokens(sessionId, [...tokens])
-  }
-
-  useEffect(() => subscribeAttachmentsChanged(null, ({ sessionId, items, paths, removedPath, projectPaths }) => {
-    if (removedPath) {
-      store.set(inlineFilesAtom, previous => ({
-        ...previous,
-        [sessionId]: (previous[sessionId] ?? []).filter(ref =>
-          ref.path !== removedPath && !ref.path?.startsWith(removedPath + '/')),
-      }))
-    }
-    recordAttachments(sessionId, items ?? [], paths, true, projectPaths)
-  }), [store, byPath])
-
-  function dropPanelItem(): void {
-    const drag = takePanelItem()
-    if (!drag || childLocked || compacting) return
-    if (drag.kind === 'project' ? drag.projectId !== activeProjectId : drag.sessionId !== draftSessionId) return
-    const alreadyUsed = drag.kind === 'attachment'
-      ? inline.some(span => span.ref?.item?.id === drag.item.id)
-      : drag.kind === 'reference'
-        ? inline.some(span => span.ref?.path === drag.path)
-        : composerSpans.some(span => span.path === (drag.kind === 'generated' ? 'gen:' + drag.path : drag.path))
-    if (alreadyUsed) notify.info({ title: '已在当前位置再次引用，未重复添加文件' })
-    if (drag.kind === 'attachment') {
-      recordAttachments(draftKey, [drag.item])
-    } else if (mode !== 'agent') {
-      notify.warn({ title: '请在 Agent 模式下引用路径' })
-    } else if (drag.kind === 'reference') {
-      recordAttachments(draftKey, [], [drag.path], drag.isDir)
-    } else {
-      const path = drag.kind === 'generated' ? 'gen:' + drag.path : drag.path
-      insertTokens(draftKey, [formatProjectMention(path)])
-    }
-  }
-
   async function pickAttachments(): Promise<void> {
     if (attachmentBusy || status === 'streaming' || compacting) return
     setAttachmentBusy(true)
@@ -1600,156 +1124,10 @@ export function ChatView(): React.JSX.Element {
     }
   }
 
-  async function pasteTextAttachment(text: string): Promise<void> {
-    if (attachmentBusy || status === 'streaming' || compacting) return
-    setAttachmentBusy(true)
-    try {
-      const sessionId = await ensureSession()
-      if (!sessionId) return
-      const attachment = await window.nioma.attachments.createText(sessionId, text)
-      notifyAttachmentsChanged(sessionId, [attachment])
-    } catch (cause) {
-      notify.error({ title: cause instanceof Error ? cause.message : '保存粘贴文本失败', durationMs: 6000 })
-    } finally {
-      setAttachmentBusy(false)
-    }
-  }
-
-  async function importFiles(transfer: DataTransfer, origin: 'drop' | 'paste'): Promise<void> {
-    if (attachmentBusy || status === 'streaming' || compacting || !transfer.files.length) return
-    const incoming = splitTransferFiles(transfer)
-    const projectPaths = new Set<string>()
-    const outside = (file: File) => {
-      if (!mentionEnabled || !activeProject) return true
-      const path = projectDropPath(window.nioma.files.getPathForFile?.(file), activeProject.root)
-      if (path === null) return true
-      if (path) projectPaths.add(path)
-      else notify.info({ title: '当前项目根目录无需重复添加' })
-      return false
-    }
-    const files = incoming.files.filter(outside)
-    const directories = incoming.directories.filter(outside)
-    if (!files.length && !directories.length) {
-      recordAttachments(draftKey, [], [], true, [...projectPaths])
-      return
-    }
-    setAttachmentBusy(true)
-    const created: AttachmentInfo[] = []
-    const importedPaths: string[] = []
-    const skipped: string[] = []
-    const failed: string[] = []
-    try {
-      const sessionId = await ensureSession()
-      if (!sessionId) return
-      let reused = 0
-      const known = new Set(files.length ? (await window.nioma.attachments.list(sessionId)).map(item => item.id) : [])
-      if (directories.length && mode !== 'agent') {
-        notify.warn({ title: '已跳过文件夹，请在 Agent 模式下引用文件夹' })
-      } else if (directories.length) {
-        try {
-          const paths = directories.map((file) => window.nioma.files.getPathForFile(file))
-          const before = await window.nioma.references.list(sessionId)
-          const next = await window.nioma.references.addPaths(sessionId, paths)
-          reused += Math.max(0, paths.length - (next.length - before.length))
-          importedPaths.push(...paths)
-        } catch (cause) {
-          notify.error({ title: '引用文件夹失败', description: formatIpcError(cause), durationMs: 6000 })
-        }
-      }
-      // Sequential writes keep attachments.json read-modify-write atomic at
-      // the service level; parallel IPC calls could otherwise lose metadata.
-      for (const file of files) {
-        if (file.size > MAX_ATTACHMENT_BYTES) {
-          skipped.push(file.name || '未命名文件')
-          continue
-        }
-        try {
-          const data = await readFileAsBase64(file)
-          const isImage = (file.type || '').startsWith('image/')
-          const attachments = window.nioma.attachments
-          const name = file.name || (isImage ? 'pasted-image' : 'dropped-file')
-          created.push(
-            origin === 'paste' && isImage
-              ? await attachments.createImage(sessionId, data, name, file.type || undefined)
-              : await attachments.createFile(sessionId, data, name, file.type || undefined),
-          )
-        } catch (cause) {
-          failed.push(formatIpcError(cause))
-        }
-      }
-      for (const item of created) {
-        if (known.has(item.id)) reused++
-        known.add(item.id)
-      }
-      if (reused) notify.info({ title: `已复用会话中的 ${reused} 项` })
-      notifyAttachmentsChanged(sessionId, created, importedPaths, { projectPaths: [...projectPaths] })
-      if (skipped.length > 0) {
-        notify.warn({ title: `已跳过超过 20MB 的文件：${skipped.join('、')}` })
-      }
-      if (failed.length) {
-        notify.error({ title: '部分附件添加失败', description: failed.join('；'), durationMs: 6000 })
-      }
-    } catch (cause) {
-      notify.error({ title: cause instanceof Error ? cause.message : '添加附件失败', durationMs: 6000 })
-    } finally {
-      setAttachmentBusy(false)
-    }
-  }
-
   const [verification, setVerification] = useAtom(verificationAtom)
   const project = mode === 'agent' && !activeSession?.childWriteScope &&
     (!activeSession || activeSession.projectId === activeProject?.id) ? activeProject : null
   const checks = project ? verification[project.id] ?? [] : []
-  const running = status === 'streaming' || status === 'running'
-  const plain = !inline.length && !pickedDrafts.length && !quoteDrafts.length && !referenced.length
-  const [steering, setSteering] = useState(false)
-  const queueState = useTurnQueue(draftKey, status,
-    !!draftSessionId && !childLocked && !attachmentBusy && !compacting,
-    async text => !!(await sendText(text, [], [], [], undefined, [])))
-  async function steer() {
-    const run = messages.at(-1)?.turnId
-    if (!draftSessionId || !run || steering || !plain || !input.trim()) return
-    setSteering(true)
-    writeDraft(draftKey, '')
-    try {
-      await window.nioma.agent.steer(draftSessionId, run, input.trim())
-      notify.success({ title: '已向本轮追加指令' })
-    } catch (error) {
-      mergeDraft({ key: draftKey, value: input })
-      notify.error({ title: '追加失败', description: formatIpcError(error) })
-    } finally {
-      setSteering(false)
-    }
-  }
-
-  async function send(): Promise<void> {
-    // Enter 走的是这条路径，不经过按钮的 disabled：同一个守卫要在这里也生效。
-    if (childLocked) return
-    // A seeded-but-unfinished `@` from Tab-continue must never reach the model.
-    const text = stripDanglingMention(input).trim()
-    // 只点选了元素或只划了引用、没打字也应该能发：用户的意思是「就这些内容」。
-    if ((!text && pickedDrafts.length === 0 && quoteDrafts.length === 0) || attachmentBusy || compacting) return
-    if (running) {
-      if (!draftSessionId || !plain || !text) {
-        notify.error({ title: '排队仅支持纯文本，请先移除附件和引用' })
-        return
-      }
-      queueState.push(text)
-      updateInput('')
-      setMention(null)
-      return
-    }
-    if (inline.some(span => !span.known)) {
-      notify.warn({ title: '有引用已失效，请从文件面板重新拖入或移除该引用' })
-      return
-    }
-    const references = referenced.map((entry) => entry.token)
-    setMention(null)
-    escapedTokenRef.current = null
-    // 不在发送前清空草稿：会话创建成功后再切到会话桶并清空，失败时正文仍在；
-    // 发送被拒时由 sendText 合并恢复，避免用户等待期间新写的内容被覆盖。
-    await sendText(text, references, pendingAttachments, undefined, draftKey)
-  }
 
   /**
    * 发送文本。`onlyDrafts` 用于单独发送某一条草稿：只带指定元素与批注，
@@ -1757,13 +1135,18 @@ export function ChatView(): React.JSX.Element {
    */
   async function sendText(
     text: string,
-    referencedPaths: string[] = [],
-    attachments: AttachmentInfo[] = [],
-    onlyDrafts?: PickedElementDraft[],
-    originDraftKey?: string,
-    /** 重试历史轮次时带上当时引用的原文；缺省用当前输入区的引用草稿。 */
-    quotesOverride?: SelectionQuote[],
+    options: {
+      referencedPaths?: string[]
+      attachments?: AttachmentInfo[]
+      onlyDrafts?: PickedElementDraft[]
+      originDraftKey?: string
+      quotesOverride?: SelectionQuote[]
+      selected?: InlineFile[]
+    } = {},
   ): Promise<boolean | void> {
+    const {
+      referencedPaths = [], attachments = [], onlyDrafts, originDraftKey, quotesOverride, selected = [],
+    } = options
     const drafts = onlyDrafts ?? pickedDrafts
     const quotesForTurn: SelectionQuote[] = quotesOverride ?? quoteDraftsPayload(quoteDrafts)
     if ((!text && drafts.length === 0 && quotesForTurn.length === 0) || status === 'streaming' || compacting || sendingRef.current || attachmentBusy) return
@@ -1932,14 +1315,11 @@ export function ChatView(): React.JSX.Element {
     // Re-resolve @mentions against the current tree so a renamed file
     // surfaces as a broken chip instead of silently vanishing.
     const { resolved } = resolveMentions(userMessage.text, byPath)
-    await sendText(
-      userMessage.text,
-      resolved.map((entry) => entry.token),
-      userMessage.attachments ?? [],
-      undefined,
-      undefined,
-      userMessage.quotes,
-    )
+    await sendText(userMessage.text, {
+      referencedPaths: resolved.map((entry) => entry.token),
+      attachments: userMessage.attachments,
+      quotesOverride: userMessage.quotes,
+    })
   }
 
   async function stop(): Promise<void> {
@@ -2024,12 +1404,247 @@ export function ChatView(): React.JSX.Element {
     }
   }
 
+  // 历史消息只随展示数据更新。点击时取最新提交的处理函数，避免重试等操作
+  // 捕获旧的模型选择、草稿或会话状态。
+  const actions = {
+    copyMessage, quoteMessage, forkFrom, rewindFrom, loadThinking, openGeneratedFile,
+    openMessageFile, revert, revertTurn, openChangedFile, retry,
+  }
+  const historyActions = useRef(actions)
+  useLayoutEffect(() => { historyActions.current = actions }, [actions])
+
+  const messageState = useMemo(() => messages
+    .map((message) => `${message.role}:${message.text.length}:${message.status ?? 'none'}`)
+    .join(','), [messages])
+  const historyRows = useMemo(() => {
+    function renderMessageActions(message: ChatMessage): React.JSX.Element {
+      const busy = status === 'streaming'
+      const canQuote = message.text.trim().length > 0
+      const copyLabel =
+        copied?.id === message.id
+          ? copied.ok
+            ? '已复制'
+            : '复制失败'
+          : '复制这条消息全文'
+
+      return (
+        <div className="message-actions">
+          <Tooltip label={copyLabel}>
+            <button
+              type="button"
+              className="ghost message-copy"
+              disabled={message.status === 'streaming'}
+              onClick={() => void historyActions.current.copyMessage(message)}
+              aria-label={copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制'}
+            >
+              {copied?.id === message.id ? (copied.ok ? <CheckIcon /> : <AlertIcon />) : <CopyIcon />}
+            </button>
+          </Tooltip>
+          <Tooltip label={canQuote ? '引用这条消息到输入框' : '这条消息没有可引用的文字'}>
+            <button
+              type="button"
+              className="ghost message-quote-action"
+              disabled={message.status === 'streaming' || !canQuote}
+              onClick={() => historyActions.current.quoteMessage(message)}
+              aria-label="引用这条消息"
+            >
+              <QuoteIcon />
+            </button>
+          </Tooltip>
+          {message.role === 'assistant' && message.turnId ? (
+            <>
+              <Tooltip label="从这轮分叉 · 复制成一条新会话，换方向继续">
+                <button
+                  type="button"
+                  className="ghost message-fork"
+                  disabled={busy || forking !== null}
+                  onClick={() => void historyActions.current.forkFrom(message)}
+                  aria-label="从这轮分叉"
+                >
+                  <ForkIcon />
+                </button>
+              </Tooltip>
+              <Tooltip label="重做这一轮 · 这轮及之后的对话移出当前分支，提问放回输入框">
+                <button
+                  type="button"
+                  className="ghost message-rewind"
+                  disabled={busy || rewinding !== null}
+                  onClick={() => void historyActions.current.rewindFrom(message)}
+                  aria-label="重做这一轮"
+                >
+                  <RewindIcon />
+                </button>
+              </Tooltip>
+            </>
+          ) : null}
+        </div>
+      )
+    }
+
+    return messages.map((message) => (
+      <article
+        key={message.id}
+        className={`message ${message.role}`}
+        data-message-id={message.id}
+        data-message-role={message.role}
+        {...(message.turnId ? { 'data-turn-id': message.turnId } : {})}
+        {...(message.turnId && turnNumbers.get(message.turnId) !== undefined
+          ? { 'data-turn-number': turnNumbers.get(message.turnId) }
+          : {})}
+      >
+        <MessageAvatar role={message.role} />
+        <div className="message-body">
+          <div className="message-role">
+            {message.role === 'user' ? (
+              message.source === 'worker' ? (
+                <>
+                  外部下发
+                  <span className="worker-turn-tag">MCP</span>
+                </>
+              ) : (
+                '你'
+              )
+            ) : (
+              'Nioma'
+            )}
+          </div>
+          {message.role === 'assistant' ? (
+            <ThinkingStepsFlow
+              message={message}
+              toolSteps={message.status === 'streaming' ? toolSteps : (message.steps ?? EMPTY_STEPS)}
+              streaming={message.status === 'streaming'}
+              busy={thinkingBusyId === message.id}
+              onLoad={(item) => void historyActions.current.loadThinking(item)}
+              sessionId={activeSessionId ?? undefined}
+              onOpenFile={file => historyActions.current.openGeneratedFile(file)}
+            />
+          ) : null}
+          {message.role === 'user' && message.advisor ? (
+            <div className="message-advisor">
+              <div className="message-advisor-head">
+                <span className="message-advisor-tag">顾问建议</span>
+                <span className="message-advisor-name">{message.advisor.expertName}</span>
+              </div>
+              <div className="message-text markdown">
+                <Markdown text={message.advisor.advice} />
+              </div>
+            </div>
+          ) : null}
+          {message.role === 'user' ? <MessageQuotes quotes={message.quotes} /> : null}
+          <div className={`message-text${message.role === 'assistant' ? ' markdown' : ''}`}>
+            {message.role === 'assistant' ? (
+              message.text ? (
+                <Markdown text={message.text} />
+              ) : message.status === 'streaming' ? (
+                // With a reasoning block already visible, "思考中…" would say
+                // the same thing twice.
+                message.thinking ? (
+                  ''
+                ) : consulting ? (
+                  // 咨询跑在主 run 之前：这时模型还没开始答，写「思考中」
+                  // 会让人以为它在回答；写清在等谁，等待就有了确切原因。
+                  `正在征求 ${consulting.expertName} 的意见…`
+                ) : (
+                  '思考中…'
+                )
+              ) : (
+                ''
+              )
+            ) : message.text || message.attachments?.length ? (
+              <MessageFiles text={message.text} attachments={message.attachments}
+                sessionId={activeSessionId ?? ''} projectId={activeProject?.id} byPath={byPath} external={external}
+                onOpen={file => historyActions.current.openMessageFile(file)} onPreview={setGallery} />
+            ) : (message.pickedElements?.length ?? 0) > 0 ? (
+              // 只选了元素没打字：气泡里给一句说明，别留一片空白。
+              <span className="message-text-muted">看这个元素</span>
+            ) : (message.quotes?.length ?? 0) > 0 ? (
+              <span className="message-text-muted">关于引用的内容</span>
+            ) : null}
+          </div>
+          {/* 用户消息里的点选元素：历史记录必须能回答「当时指的是哪个元素」，
+              否则回头看只剩一句「这是啥」。 */}
+          {(message.pickedElements ?? []).map((picked) => (
+            <div className="message-picked" key={picked.selector}>
+              <span className="message-picked-dot" aria-hidden="true" />
+              <span className="message-picked-label">{picked.label}</span>
+              <code className="message-picked-selector">{picked.selector}</code>
+              {picked.source ? (
+                <span className="message-picked-source">
+                  {picked.source.path.split('/').pop()}
+                  {picked.source.line > 0 ? `:${picked.source.line}` : ''}
+                </span>
+              ) : null}
+              {picked.note ? <span className="message-picked-note">{picked.note}</span> : null}
+            </div>
+          ))}
+          <TurnChanges
+            turnId={message.turnId}
+            changes={message.changes}
+            reverting={reverting}
+            disabled={status === 'streaming'}
+            onRevert={(turnId, path) => void historyActions.current.revert(turnId, path)}
+            onRevertTurn={(turnId) => void historyActions.current.revertTurn(turnId)}
+            rootPath={activeProject?.root}
+            onOpenFile={file => historyActions.current.openChangedFile(file)}
+            onFileMenu={changedFileMenu}
+          />
+          <TurnDeliverables deliverables={message.deliverables} changes={message.changes ?? []} />
+          <TurnInteractions interactions={message.interactions} />
+          <div className="message-foot">
+            {/* 每轮标注自己用的模型：会话可以中途换模型，标题区只写一个
+                “当前模型”会跟历史里其它轮次对不上。 */}
+            {message.role === 'assistant' && message.modelId ? (
+              <span className="message-meta message-model" title={`本轮使用的模型：${message.modelId}`}>
+                {message.modelId}
+              </span>
+            ) : null}
+            {message.role === 'assistant' && message.status && message.status !== 'streaming' ? (
+              <div className={`message-status ${message.status}`}>
+                {statusLabel(message.status)}
+                {message.status === 'failed' ||
+                message.status === 'stopped' ||
+                message.status === 'interrupted' ? (
+                  <Tooltip label="重新发送这一轮的输入">
+                    <button
+                      type="button"
+                      className="ghost message-retry"
+                      disabled={status === 'streaming'}
+                      onClick={() => void historyActions.current.retry(message.id)}
+                    >
+                      重试
+                    </button>
+                  </Tooltip>
+                ) : null}
+              </div>
+            ) : null}
+            {message.role === 'assistant' && message.status === 'streaming' && message.startedAt ? (
+              <TurnClock startedAt={message.startedAt} tick={elapsedSeconds} />
+            ) : null}
+            {message.role === 'assistant' &&
+            message.status !== 'streaming' &&
+            typeof message.durationMs === 'number' ? (
+              <span className="message-meta">
+                耗时 {formatDurationMs(message.durationMs)}
+                {message.startedAt !== undefined ? (
+                  <span className="message-meta-clock">{formatClockTime(message.startedAt)}</span>
+                ) : null}
+              </span>
+            ) : null}
+            {renderMessageActions(message)}
+          </div>
+        </div>
+      </article>
+    ))
+  }, [
+    messages, turnNumbers, toolSteps, thinkingBusyId, activeSessionId, consulting,
+    activeProject, byPath, external, reverting, status, elapsedSeconds, copied, forking,
+    rewinding, changedFileMenu,
+  ])
+
   return (
     <section
       className="chat"
-      data-state={messages
-        .map((message) => `${message.role}:${message.text.length}:${message.status ?? 'none'}`)
-        .join(',')}
+      data-state={messageState}
     >
       <header className="chat-header">
         <div className="chat-heading">
@@ -2107,160 +1722,7 @@ export function ChatView(): React.JSX.Element {
             <ChatWelcome key={mode} mode={mode} hasProject={!!activeProject} />
           )
         ) : (
-          messages.map((message) => (
-            <article
-              key={message.id}
-              className={`message ${message.role}`}
-              data-message-id={message.id}
-              data-message-role={message.role}
-              {...(message.turnId ? { 'data-turn-id': message.turnId } : {})}
-              {...(message.turnId && turnNumbers.get(message.turnId) !== undefined
-                ? { 'data-turn-number': turnNumbers.get(message.turnId) }
-                : {})}
-            >
-              <MessageAvatar role={message.role} />
-              <div className="message-body">
-                <div className="message-role">
-                  {message.role === 'user' ? (
-                    message.source === 'worker' ? (
-                      <>
-                        外部下发
-                        <span className="worker-turn-tag">MCP</span>
-                      </>
-                    ) : (
-                      '你'
-                    )
-                  ) : (
-                    'Nioma'
-                  )}
-                </div>
-                {message.role === 'assistant' ? (
-                  <ThinkingStepsFlow
-                    message={message}
-                    toolSteps={message.status === 'streaming' ? toolSteps : (message.steps ?? EMPTY_STEPS)}
-                    streaming={message.status === 'streaming'}
-                    busy={thinkingBusyId === message.id}
-                    onLoad={(item) => void loadThinking(item)}
-                    sessionId={activeSessionId ?? undefined}
-                    onOpenFile={openGeneratedFile}
-                  />
-                ) : null}
-                {message.role === 'user' && message.advisor ? (
-                  <div className="message-advisor">
-                    <div className="message-advisor-head">
-                      <span className="message-advisor-tag">顾问建议</span>
-                      <span className="message-advisor-name">{message.advisor.expertName}</span>
-                    </div>
-                    <div className="message-text markdown">
-                      <Markdown text={message.advisor.advice} />
-                    </div>
-                  </div>
-                ) : null}
-                {message.role === 'user' ? <MessageQuotes quotes={message.quotes} /> : null}
-                <div className={`message-text${message.role === 'assistant' ? ' markdown' : ''}`}>
-                  {message.role === 'assistant' ? (
-                    message.text ? (
-                      <Markdown text={message.text} />
-                    ) : message.status === 'streaming' ? (
-                      // With a reasoning block already visible, "思考中…" would say
-                      // the same thing twice.
-                      message.thinking ? (
-                        ''
-                      ) : consulting ? (
-                        // 咨询跑在主 run 之前：这时模型还没开始答，写「思考中」
-                        // 会让人以为它在回答；写清在等谁，等待就有了确切原因。
-                        `正在征求 ${consulting.expertName} 的意见…`
-                      ) : (
-                        '思考中…'
-                      )
-                    ) : (
-                      ''
-                    )
-                  ) : message.text || message.attachments?.length ? (
-                    <MessageFiles text={message.text} attachments={message.attachments}
-                      sessionId={activeSessionId ?? ''} projectId={activeProject?.id} byPath={byPath} external={external}
-                      onOpen={openMessageFile} onPreview={setGallery} />
-                  ) : (message.pickedElements?.length ?? 0) > 0 ? (
-                    // 只选了元素没打字：气泡里给一句说明，别留一片空白。
-                    <span className="message-text-muted">看这个元素</span>
-                  ) : (message.quotes?.length ?? 0) > 0 ? (
-                    <span className="message-text-muted">关于引用的内容</span>
-                  ) : null}
-                </div>
-                {/* 用户消息里的点选元素：历史记录必须能回答「当时指的是哪个元素」，
-                    否则回头看只剩一句「这是啥」。 */}
-                {(message.pickedElements ?? []).map((picked) => (
-                  <div className="message-picked" key={picked.selector}>
-                    <span className="message-picked-dot" aria-hidden="true" />
-                    <span className="message-picked-label">{picked.label}</span>
-                    <code className="message-picked-selector">{picked.selector}</code>
-                    {picked.source ? (
-                      <span className="message-picked-source">
-                        {picked.source.path.split('/').pop()}
-                        {picked.source.line > 0 ? `:${picked.source.line}` : ''}
-                      </span>
-                    ) : null}
-                    {picked.note ? <span className="message-picked-note">{picked.note}</span> : null}
-                  </div>
-                ))}
-                <TurnChanges
-                  turnId={message.turnId}
-                  changes={message.changes}
-                  reverting={reverting}
-                  disabled={status === 'streaming'}
-                  onRevert={(turnId, path) => void revert(turnId, path)}
-                  onRevertTurn={(turnId) => void revertTurn(turnId)}
-                  rootPath={activeProject?.root}
-                  onOpenFile={openChangedFile}
-                  onFileMenu={changedFileMenu}
-                />
-                <TurnDeliverables deliverables={message.deliverables} changes={message.changes ?? []} />
-                <TurnInteractions interactions={message.interactions} />
-                <div className="message-foot">
-                  {/* 每轮标注自己用的模型：会话可以中途换模型，标题区只写一个
-                      “当前模型”会跟历史里其它轮次对不上。 */}
-                  {message.role === 'assistant' && message.modelId ? (
-                    <span className="message-meta message-model" title={`本轮使用的模型：${message.modelId}`}>
-                      {message.modelId}
-                    </span>
-                  ) : null}
-                  {message.role === 'assistant' && message.status && message.status !== 'streaming' ? (
-                    <div className={`message-status ${message.status}`}>
-                      {statusLabel(message.status)}
-                      {message.status === 'failed' ||
-                      message.status === 'stopped' ||
-                      message.status === 'interrupted' ? (
-                        <Tooltip label="重新发送这一轮的输入">
-                          <button
-                            type="button"
-                            className="ghost message-retry"
-                            disabled={status === 'streaming'}
-                            onClick={() => void retry(message.id)}
-                          >
-                            重试
-                          </button>
-                        </Tooltip>
-                      ) : null}
-                    </div>
-                  ) : null}
-                  {message.role === 'assistant' && message.status === 'streaming' && message.startedAt ? (
-                    <TurnClock startedAt={message.startedAt} tick={elapsedSeconds} />
-                  ) : null}
-                  {message.role === 'assistant' &&
-                  message.status !== 'streaming' &&
-                  typeof message.durationMs === 'number' ? (
-                    <span className="message-meta">
-                      耗时 {formatDurationMs(message.durationMs)}
-                      {message.startedAt !== undefined ? (
-                        <span className="message-meta-clock">{formatClockTime(message.startedAt)}</span>
-                      ) : null}
-                    </span>
-                  ) : null}
-                  {renderMessageActions(message)}
-                </div>
-              </div>
-            </article>
-          ))
+          historyRows
         )}
         </div>
 
@@ -2278,382 +1740,107 @@ export function ChatView(): React.JSX.Element {
         busy={status === 'running' || status === 'streaming'}
       />
 
-      <div className="composer">
-        <div
-          className={`composer-card${dragging ? ' drop-active' : ''}`}
-          onDragOver={(event) => {
-            if (!event.dataTransfer.types.includes('Files') && !event.dataTransfer.types.includes(PANEL_TYPE)) return
-            event.preventDefault()
-            event.dataTransfer.dropEffect = 'copy'
-            if (!dragging) setDragging(true)
-          }}
-          onDragLeave={(event) => {
-            const next = event.relatedTarget
-            if (next instanceof Node && event.currentTarget.contains(next)) return
-            setDragging(false)
-          }}
-          onDrop={(event) => {
-            event.preventDefault()
-            setDragging(false)
-            if (event.dataTransfer.types.includes(PANEL_TYPE)) dropPanelItem()
-            else void importFiles(event.dataTransfer, 'drop')
-          }}
-        >
-          {attachmentBusy ||
-          pickedDrafts.length > 0 ||
-          quoteDrafts.length > 0 ? (
-            <div className="composer-chips" aria-label="本轮已选内容">
-              {quoteDrafts.map((draft, index) => (
-                <ComposerQuoteChip
-                  key={draft.id}
-                  draft={draft}
-                  index={index}
-                  onRemove={() => removeQuoteDraft(draft.id)}
-                />
-              ))}
-              {/*
-               * 每条已选元素是一张两行卡片：元素事实一行，批注一行。
-               * 批注会同步到页面 badge 与发送内容；在批注框回车即单独发送该条。
-               */}
-              {pickedDrafts.map((draft, index) => (
-                <PickedDraftCard
-                  key={draft.id}
-                  draft={draft}
-                  index={index}
-                  total={pickedDrafts.length}
-                  disabled={status === 'streaming' || compacting}
-                  onRemove={() => removePickedDraft(draft.id)}
-                  onNote={(note) => updatePickedNote(draft.id, note)}
-                  onSend={(text) => {
-                    void sendText(text, [], [], [draft])
-                  }}
-                />
-              ))}
-              {attachmentBusy ? <span className="attachment-busy">正在保存附件…</span> : null}
-            </div>
-          ) : null}
-
-          {hashMention && hashRows.length > 0 ? (
-            <div className="mention-pop expert-mention-pop" role="listbox" aria-label="引用专家">
-              {hashRows.map((expert, index) => (
-                <button
-                  key={expert.id}
-                  type="button"
-                  role="option"
-                  aria-selected={index === Math.min(hashMention.index, hashRows.length - 1)}
-                  className={`expert-mention-row${
-                    index === Math.min(hashMention.index, hashRows.length - 1) ? ' is-active' : ''
-                  }`}
-                  onMouseDown={(event) => {
-                    event.preventDefault()
-                    pickExpertHash(expert)
-                  }}
-                >
-                  <span className="expert-mention-name">#{expert.name}</span>
-                  <span className="expert-mention-tag">只读</span>
-                </button>
-              ))}
-            </div>
-          ) : null}
-
-          {mention ? (
-            <MentionPicker
-              query={mention.query}
-              rows={mentionRowList}
-              activeIndex={mentionActiveIndex}
-              truncated={mentionTruncated}
-              onPick={selectMention}
-              onToggle={toggleMentionRow}
-              onHover={(index) =>
-                setMention((current) => (current ? { ...current, index } : current))
-              }
-              onEscape={() => {
-                escapedTokenRef.current = mention.query
-                setMention(null)
-                updateInput(stripDanglingMention(input))
-              }}
-            />
-          ) : null}
-
-          <div className="composer-input">
-            {composerSpans.length > 0 ? (
-              <div className="composer-mirror" ref={mirrorRef} aria-hidden="true">
-                {mirrorSegments.map((part, index) =>
-                  part.kind === 'text' ? (
-                    <span key={index}>{part.text}</span>
-                  ) : (
-                    <span
-                      key={index}
-                      data-image-id={part.imageId}
-                      data-selected={part.start === selectedTag || undefined}
-                      onMouseDown={part.imageId ? event => event.preventDefault() : undefined}
-                      onClick={part.imageId ? () => previewInlineImage(part.imageId) : undefined}
-                      className={part.kind === 'broken' ? 'mention-pill is-broken' : /^@[「【]/.test(part.text) ? 'mention-pill is-quoted' : 'mention-pill is-plain'}
-                    >
-                      {part.kind === 'broken' ? part.text : <InlineFileLabel text={part.text} dir={part.dir} preview={!!part.imageId} />}
-                    </span>
-                  ),
-                )}
-                {'\n'}
-              </div>
-            ) : null}
-            <textarea
-              ref={textareaRef}
-              data-composer-input="true"
-              data-draft-key={draftKey}
-              spellCheck={false}
-              onSelect={event => alignSelection(event.currentTarget)}
-              onBeforeInput={event => alignSelection(event.currentTarget)}
-              value={input}
-              disabled={compacting}
-              onChange={(event) => updateFromText(event.target.value, event.target.selectionStart ?? 0)}
-              onScroll={(event) => syncMirrorScroll(event.currentTarget)}
-              onCompositionStart={event => {
-                alignSelection(event.currentTarget)
-                compositionActiveRef.current = true
-                compositionEndedAtRef.current = null
-              }}
-              onCompositionEnd={() => {
-                compositionActiveRef.current = false
-                compositionEndedAtRef.current = performance.now()
-              }}
-              onKeyDown={(event) => {
-                if (!event.nativeEvent.isComposing) alignSelection(event.currentTarget)
-                if (
-                  event.key === 'Enter' &&
-                  isImeConfirmationKey({
-                    isComposing: event.nativeEvent.isComposing,
-                    keyCode: event.nativeEvent.keyCode,
-                    compositionActive: compositionActiveRef.current,
-                    compositionEndedAt: compositionEndedAtRef.current,
-                    now: performance.now(),
-                  })
-                )
-                  return
-
-                if (hashMention && hashRows.length > 0) {
-                  const count = hashRows.length
-                  const index = Math.min(hashMention.index, count - 1)
-                  if (event.key === 'ArrowDown') {
-                    event.preventDefault()
-                    setHashMention({ ...hashMention, index: (index + 1) % count })
-                    return
-                  }
-                  if (event.key === 'ArrowUp') {
-                    event.preventDefault()
-                    setHashMention({ ...hashMention, index: (index - 1 + count) % count })
-                    return
-                  }
-                  if (event.key === 'Enter') {
-                    event.preventDefault()
-                    pickExpertHash(hashRows[index] ?? hashRows[0]!)
-                    return
-                  }
-                  if (event.key === 'Escape') {
-                    event.preventDefault()
-                    setHashMention(null)
-                    return
-                  }
-                }
-
-                if (mention && mentionRowList.length > 0) {
-                  const count = mentionRowList.length
-                  if (event.key === 'ArrowDown') {
-                    event.preventDefault()
-                    setMention({ ...mention, index: (mentionActiveIndex + 1) % count })
-                    return
-                  }
-                  if (event.key === 'ArrowUp') {
-                    event.preventDefault()
-                    setMention({
-                      ...mention,
-                      index: (mentionActiveIndex - 1 + count) % count,
-                    })
-                    return
-                  }
-                  if (event.key === 'ArrowRight') {
-                    const row = mentionRowList[mentionActiveIndex]
-                    if (!row || row.entry.type !== 'dir') return
-                    event.preventDefault()
-                    if (!row.expanded) {
-                      toggleMentionRow(row)
-                      return
-                    }
-                    // 已经展开：→ 落到第一行子项。
-                    const childIndex = childRowIndex(mentionRowList, mentionActiveIndex)
-                    if (childIndex >= 0) setMention({ ...mention, index: childIndex })
-                    return
-                  }
-                  if (event.key === 'ArrowLeft') {
-                    const row = mentionRowList[mentionActiveIndex]
-                    event.preventDefault()
-                    if (row && row.entry.type === 'dir' && row.expanded) {
-                      toggleMentionRow(row)
-                      return
-                    }
-                    // 收起态或已是文件：回到上一层目录行。
-                    const parent = parentRowIndex(mentionRowList, mentionActiveIndex)
-                    if (parent >= 0) setMention({ ...mention, index: parent })
-                    return
-                  }
-                  if (event.key === 'Enter' || event.key === 'Tab') {
-                    const picked = mentionRowList[mentionActiveIndex]
-                    if (!picked) return
-                    event.preventDefault()
-                    selectMention(picked.entry, event.key === 'Tab' ? 'continue' : 'close')
-                    return
-                  }
-                  if (event.key === 'Escape') {
-                    event.preventDefault()
-                    escapedTokenRef.current = mention.query
-                    setMention(null)
-                    updateInput(stripDanglingMention(input))
-                    return
-                  }
-                }
-
-                if (!event.nativeEvent.isComposing && (event.key === 'Backspace' || event.key === 'Delete')) {
-                  const node = event.currentTarget
-                  const caret = node.selectionStart
-                  const index = event.key === 'Backspace' ? caret - 1 : caret
-                  const span = atomicSpans.find(item => item.start <= index && index < item.end)
-                  if (span && node.selectionEnd === caret) {
-                    event.preventDefault()
-                    node.setSelectionRange(span.start, span.end)
-                    setSelectedTag(span.start)
-                    return
-                  }
-                }
-                // 药丸是一个整体：在它内部或末尾按方向键直接跳出边界，
-                // 不要让光标一个字符一个字符地爬过 `HelloWorld.vue`。
-                if (
-                  (event.key === 'ArrowLeft' || event.key === 'ArrowRight') &&
-                  !event.shiftKey &&
-                  !event.metaKey &&
-                  !event.altKey &&
-                  !event.ctrlKey
-                ) {
-                  const element = event.currentTarget
-                  const caret = element.selectionStart ?? 0
-                  // 有选区时保留原生行为：先把选区塌陷，再决定要不要跳。
-                  if (caret === (element.selectionEnd ?? caret)) {
-                    const step = mentionCaretStep(
-                      composerSpans,
-                      caret,
-                      event.key === 'ArrowLeft' ? -1 : 1,
-                    )
-                    if (step !== null) {
-                      event.preventDefault()
-                      element.setSelectionRange(step, step)
-                      return
-                    }
-                  }
-                }
-
-                if (event.key === 'Enter' && !event.shiftKey) {
-                  event.preventDefault()
-                  send()
-                }
-              }}
-              onFocus={event => alignSelection(event.currentTarget)}
-              onBlur={() => {
-                setSelectedTag(null)
-                setMention(null)
-              }}
-              onPaste={(event) => {
-                alignSelection(event.currentTarget)
-                if (event.clipboardData.files.length > 0) {
-                  event.preventDefault()
-                  void importFiles(event.clipboardData, 'paste')
-                  return
-                }
-                const text = event.clipboardData.getData('text/plain')
-                if (shouldCreateTextAttachment(text)) {
-                  event.preventDefault()
-                  void pasteTextAttachment(text)
-                }
-              }}
-              onClick={event => {
-                const node = event.currentTarget
-                alignSelection(node)
-                if (node.selectionStart !== node.selectionEnd) return
-                if (!atomicSpans.some(span => span.end === node.selectionStart)) updateFromText(input, node.selectionStart)
-              }}
-              placeholder={
-                compacting
-                  ? '正在压缩上下文，完成后可继续输入'
-                  : mode === 'agent'
-                    ? mentionEnabled
-                      ? '输入任务，@ 引用项目文件，# 引用专家'
-                      : '输入任务，# 引用专家'
-                    : '输入任务'
-              }
-              rows={1}
-            />
+      <ChatComposer
+        mode={mode}
+        draftKey={draftKey}
+        draftSessionId={draftSessionId}
+        messageCount={messages.length}
+        lastTurnId={messages.at(-1)?.turnId}
+        activeProject={activeProject}
+        activeProjectId={activeProjectId}
+        fileTree={fileTree}
+        generatedTree={generatedTree}
+        byPath={byPath}
+        textareaRef={textareaRef}
+        childLocked={childLocked}
+        hasChips={!!(pickedDrafts.length || quoteDrafts.length)}
+        projectName={project?.name}
+        checks={checks}
+        saveChecks={commands => {
+          if (project) setVerification(prev => ({ ...prev, [project.id]: commands }))
+        }}
+        ensureSession={ensureSession}
+        setAttachmentBusy={setAttachmentBusy}
+        setGallery={setGallery}
+        writeDraft={writeDraft}
+        sendQueued={async text => !!(await sendText(text, { onlyDrafts: [], quotesOverride: [] }))}
+        submit={(text, paths, attachments, files) =>
+          sendText(text, { referencedPaths: paths, attachments, originDraftKey: draftKey, selected: files })}
+        toolbar={{
+          status,
+          consulting: chat?.consulting ?? null,
+          compacting,
+          attachmentBusy,
+          toolSteps,
+          showExpert: mode === 'agent',
+          experts: expertOptions,
+          expertId: sessionExpertId,
+          onSelectExpert: (expertId) => void selectSessionExpert(expertId),
+          modelReady: Boolean(selectedChannel),
+          showMcp: mode === 'agent',
+          mcpBusy: mcpSaving,
+          channels,
+          selectedChannelId: selectedChannel?.id ?? null,
+          selectedModelId: selectedModelId || null,
+          channelSaving,
+          mcpServers,
+          mcpChoice,
+          showSkills: mode === 'agent',
+          skills,
+          skillPins,
+          skillsBusy: skillsSaving,
+          onSelectSkillPins: (next) => void changeSkillPins(next),
+          sessionId: activeSessionId,
+          showAutoMode: mode === 'agent' && Boolean(activeSessionId) && !childLocked,
+          autoMode,
+          autoModeBusy,
+          onToggleAutoMode: () => void toggleAutoMode(),
+          context: chat?.context,
+          usage: latestUsage,
+          contextNotice: chat?.contextNotice ?? '',
+          contextError: chat?.contextError ?? '',
+          lastCompaction: chat?.lastCompaction,
+          canCompact: Boolean(activeSessionId) && messages.length > 0,
+          onPickAttachments: () => void pickAttachments(),
+          onStop: () => void stop(),
+          onSelectMcp: (next) => void changeMcp(next),
+          onSelectModel: (channelId, modelId) => void changeChannel(channelId, modelId),
+        }}
+      >
+        {attachmentBusy ||
+        pickedDrafts.length > 0 ||
+        quoteDrafts.length > 0 ? (
+          <div className="composer-chips" aria-label="本轮已选内容">
+            {quoteDrafts.map((draft, index) => (
+              <ComposerQuoteChip
+                key={draft.id}
+                draft={draft}
+                index={index}
+                onRemove={() => removeQuoteDraft(draft.id)}
+              />
+            ))}
+            {/*
+             * 每条已选元素是一张两行卡片：元素事实一行，批注一行。
+             * 批注会同步到页面 badge 与发送内容；在批注框回车即单独发送该条。
+             */}
+            {pickedDrafts.map((draft, index) => (
+              <PickedDraftCard
+                key={draft.id}
+                draft={draft}
+                index={index}
+                total={pickedDrafts.length}
+                disabled={status === 'streaming' || compacting}
+                onRemove={() => removePickedDraft(draft.id)}
+                onNote={(note) => updatePickedNote(draft.id, note)}
+                onSend={(text) => {
+                  void sendText(text, { onlyDrafts: [draft] })
+                }}
+              />
+            ))}
+            {attachmentBusy ? <span className="attachment-busy">正在保存附件…</span> : null}
           </div>
-
-          {!childLocked && <TurnActions key={draftKey} state={queueState} busy={running && !!draftSessionId}
-            canSend={plain && !!input.trim() && !steering && !compacting && !attachmentBusy}
-            onQueue={() => void send()} onSteer={() => void steer()}
-            project={project?.name} checks={checks}
-            save={commands => {
-              if (project) setVerification(prev => ({ ...prev, [project.id]: commands }))
-            }} />}
-
-          <ComposerToolbar
-            status={status}
-            consulting={chat?.consulting ?? null}
-            compacting={compacting}
-            attachmentBusy={attachmentBusy}
-            toolSteps={toolSteps}
-            canSend={
-              !childLocked &&
-              (input.trim().length > 0 || pickedDrafts.length > 0 || quoteDrafts.length > 0)
-            }
-            showExpert={mode === 'agent'}
-            experts={expertOptions}
-            expertId={sessionExpertId}
-            onSelectExpert={(expertId) => void selectSessionExpert(expertId)}
-            modelReady={Boolean(selectedChannel)}
-            showMcp={mode === 'agent'}
-            mcpBusy={mcpSaving}
-            channels={channels}
-            selectedChannelId={selectedChannel?.id ?? null}
-            selectedModelId={selectedModelId || null}
-            channelSaving={channelSaving}
-            mcpServers={mcpServers}
-            mcpChoice={mcpChoice}
-            showSkills={mode === 'agent'}
-            skills={skills}
-            skillPins={skillPins}
-            skillsBusy={skillsSaving}
-            onSelectSkillPins={(next) => void changeSkillPins(next)}
-            sessionId={activeSessionId}
-            showAutoMode={mode === 'agent' && Boolean(activeSessionId) && !childLocked}
-            autoMode={autoMode}
-            autoModeBusy={autoModeBusy}
-            onToggleAutoMode={() => void toggleAutoMode()}
-            context={chat?.context}
-            usage={latestUsage}
-            contextNotice={chat?.contextNotice ?? ''}
-            contextError={chat?.contextError ?? ''}
-            lastCompaction={chat?.lastCompaction}
-            canCompact={Boolean(activeSessionId) && messages.length > 0}
-            onPickAttachments={() => void pickAttachments()}
-            onSend={() => void send()}
-            onStop={() => void stop()}
-            onSelectMcp={(next) => void changeMcp(next)}
-            onSelectModel={(channelId, modelId) => void changeChannel(channelId, modelId)}
-          />
-
-          {childLocked ? (
-            <p className="composer-lock-hint">
-              执行子会话不接受追加指令：计划一经确认，任务边界与授权就固定了。需要调整请在需求分析里修改计划并重新确认，或重试该任务。
-            </p>
-          ) : null}
-          {dragging ? <p className="composer-drop-hint">{mode === 'agent' ? '松开以添加文件或引用文件夹' : '松开以添加文件'}</p> : null}
-        </div>
-      </div>
+        ) : null}
+      </ChatComposer>
 
       {gallery && activeSessionId ? (
         <AttachmentLightbox
@@ -2766,20 +1953,5 @@ function PickedDraftCard({
         />
       </div>
     </div>
-  )
-}
-
-function InlineFileLabel({ text, dir, preview }: { text: string; dir?: boolean; preview: boolean }): React.JSX.Element {
-  const quoted = /^@[「【]/.test(text)
-  const name = quoted ? text.slice(2, -1) : text.slice(1)
-  return (
-    <>
-      <span className="mention-symbol">
-        {text.slice(0, quoted ? 2 : 1)}
-        <FileIcon name={name.replace(/ · [0-9]+$/, '')} isDir={!!dir} />
-      </span>
-      <span className="mention-filename">{name}</span>
-      {quoted && <span className="mention-symbol mention-preview">{text.slice(-1)}{preview && <SearchIcon />}</span>}
-    </>
   )
 }

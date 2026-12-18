@@ -51,6 +51,11 @@ export function registerDiagnosticsIpc(build: () => Promise<DiagnosticsReport>):
     pending ??= checkEnvironment().finally(() => { pending = undefined })
     return pending
   })
+  ipcMain.handle(DIAGNOSTICS_IPC.RENDERER_CPU, (event): number | null => {
+    const pid = event.sender.getOSProcessId()
+    const usage = app.getAppMetrics().find(metric => metric.pid === pid)?.cpu.percentCPUUsage
+    return usage !== undefined && Number.isFinite(usage) && usage >= 0 ? usage : null
+  })
   ipcMain.handle(DIAGNOSTICS_IPC.GET, () => build())
 
   ipcMain.handle(DIAGNOSTICS_IPC.COPY, async (): Promise<boolean> => {

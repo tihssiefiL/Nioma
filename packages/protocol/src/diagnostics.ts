@@ -76,6 +76,8 @@ export interface TerminalLogSnapshot {
 }
 
 export const DIAGNOSTICS_IPC = {
+  /** 调用窗口渲染进程自上次采样以来的 CPU 百分比，首次结果仅作基线。 */
+  RENDERER_CPU: 'diagnostics:renderer-cpu',
   LOGS: 'diagnostics:logs',
   OPEN_LOGS: 'diagnostics:open-logs',
   EXPORT_LOGS: 'diagnostics:export-logs',
