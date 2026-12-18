@@ -300,6 +300,7 @@ declare global {
         reveal(id: string): Promise<boolean>
         trash(ids: string[]): Promise<import('@nioma/protocol').DiskTrashResult>
         undo(id: string): Promise<number>
+        openTrash(): Promise<void>
       }
       usage: {
         /** 读取用量统计快照（只读聚合，主进程计算）。 */

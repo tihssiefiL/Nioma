@@ -21,5 +21,11 @@ export function registerDiskIpc(store: ProjectSessionStore): void {
     return true
   })
   ipcMain.handle(DISK_IPC.undo, (_, id: unknown) => service.undo(id))
+  // 撤回过期后的兜底：打开系统废纸篓让用户手动恢复。
+  ipcMain.handle(DISK_IPC.openTrash, () => {
+    if (process.platform === 'darwin') return shell.openExternal('trash://')
+    if (process.platform === 'win32') return shell.openExternal('shell:RecycleBinFolder')
+    return shell.openExternal('trash:///')
+  })
   ipcMain.handle(DISK_IPC.trash, (_, ids: unknown) => service.trash(ids))
 }

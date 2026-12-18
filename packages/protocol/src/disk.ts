@@ -1,4 +1,4 @@
-export const DISK_IPC = { scan: 'disk:scan', open: 'disk:open', reveal: 'disk:reveal', trash: 'disk:trash', undo: 'disk:undo' } as const
+export const DISK_IPC = { scan: 'disk:scan', open: 'disk:open', reveal: 'disk:reveal', trash: 'disk:trash', undo: 'disk:undo', openTrash: 'disk:open-trash' } as const
 
 export interface DiskFile {
   fileId: string

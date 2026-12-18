@@ -320,6 +320,7 @@ const api = {
     open: (id: string) => ipcRenderer.invoke(DISK_IPC.open, id),
     reveal: (id: string) => ipcRenderer.invoke(DISK_IPC.reveal, id),
     undo: (id: string) => ipcRenderer.invoke(DISK_IPC.undo, id),
+    openTrash: () => ipcRenderer.invoke(DISK_IPC.openTrash),
     trash: (ids: string[]) => ipcRenderer.invoke(DISK_IPC.trash, ids),
   },
   usage: {

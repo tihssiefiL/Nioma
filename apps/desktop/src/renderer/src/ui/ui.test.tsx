@@ -197,10 +197,16 @@ describe('notify', () => {
     expect(getDefaultStore().get(notificationsAtom)).toHaveLength(6)
   })
 
-  it('keeps pause-on-hover opt-out on the notification record', () => {
-    // 带副作用的操作（如废纸篓撤回）不能被悬浮延长：过期后按钮点了自己也不会恢复。
-    notify.open({ title: '已移到废纸篓', durationMs: 5000, pauseOnHover: false })
-    expect(getDefaultStore().get(notificationsAtom)[0]?.pauseOnHover).toBe(false)
+  it('keeps pause-on-hover opt-out and in-place updates on the record', () => {
+    // 撤回类通知：卡片可停留更久，但进度条只反映操作窗口；过期后用 update 原地换动作。
+    const id = notify.open({ title: '已移到废纸篓', durationMs: 60000, progressMs: 5000, pauseOnHover: false })
+    const items = getDefaultStore().get(notificationsAtom)
+    expect(items[0]?.progressMs).toBe(5000)
+    expect(items[0]?.pauseOnHover).toBe(false)
+    notify.update(id, { title: '撤回已过期' })
+    expect(getDefaultStore().get(notificationsAtom)[0]?.title).toBe('撤回已过期')
+    notify.update('missing', { title: 'no-op' })
+    expect(getDefaultStore().get(notificationsAtom)).toHaveLength(1)
     notify.info({ title: '普通通知' })
     expect(getDefaultStore().get(notificationsAtom)[1]?.pauseOnHover).toBeUndefined()
   })

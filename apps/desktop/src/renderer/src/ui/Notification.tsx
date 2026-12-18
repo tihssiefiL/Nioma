@@ -24,6 +24,8 @@ export interface NotificationInput {
   /** 悬浮暂停倒计时。带副作用的操作（如废纸篓撤回）应关掉：悬浮延长的是展示时间，
    * 不是真实的撤销窗口，让按钮在过期后还能点只会误导。默认 true。 */
   pauseOnHover?: boolean
+  /** 进度条单独的时长：卡片可以比操作窗口停留更久，条只反映可操作的剩余时间。 */
+  progressMs?: number
 }
 
 export interface AppNotification extends NotificationInput {
@@ -79,6 +81,16 @@ export function closeNotification(id: string): void {
   )
 }
 
+/** 原地更新一条还在展示的通知：换动作、改文案。通知已关闭时静默忽略。 */
+export function updateNotification(id: string, patch: Partial<NotificationInput>): void {
+  const current = store().get(notificationsAtom)
+  if (!current.some((item) => item.id === id)) return
+  store().set(
+    notificationsAtom,
+    current.map((item) => (item.id === id ? { ...item, ...patch } : item)),
+  )
+}
+
 export function destroyNotifications(): void {
   store().set(notificationsAtom, [])
 }
@@ -91,6 +103,7 @@ export function destroyNotifications(): void {
 export const notify = {
   open: openNotification,
   close: closeNotification,
+  update: updateNotification,
   destroyAll: destroyNotifications,
   info(input: Omit<NotificationInput, 'tone'>): string {
     return openNotification({ ...input, tone: 'info' })
@@ -196,7 +209,7 @@ function NotificationCard({ item }: { item: AppNotification }): React.JSX.Elemen
         <span
           key={item.createdAt}
           className="ui-notify-progress"
-          style={{ animationDuration: `${item.durationMs}ms` }}
+          style={{ animationDuration: `${item.progressMs ?? item.durationMs}ms` }}
           aria-hidden="true"
         />
       ) : null}

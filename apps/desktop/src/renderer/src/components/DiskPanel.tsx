@@ -39,18 +39,20 @@ async function undoTrash(id: string, count: number) {
   }
 }
 
-function showTrashResult({ moved, bytes, undoId }: DiskTrashResult, requested: number) {
+const UNDO_WINDOW_MS = 5000
+
+function showTrashResult({ moved, bytes, undoId }: DiskTrashResult, requested: number): string | undefined {
   if (!moved || !undoId) {
     notify.warn({ title: '未移到废纸篓', description: '文件已变化、正在使用或暂时无法移动，请稍后刷新重试。' })
     return
   }
   const skipped = requested - moved
-  notify.open({
+  return notify.open({
     tone: skipped ? 'warn' : 'success',
     title: `已移到废纸篓 · ${moved} 个文件 · ${size(bytes)}`,
     description: (skipped ? `${skipped} 个文件未移动，请稍后重试。` : '') + '可在 5 秒内撤回，恢复副本到原位置。',
-    durationMs: 5000,
-    pauseOnHover: false,
+    durationMs: 60000,
+    progressMs: UNDO_WINDOW_MS,
     action: { label: '撤回', onClick: () => void undoTrash(undoId, moved) },
   })
 }
@@ -69,7 +71,19 @@ export function DiskPanel(): React.JSX.Element {
     setBusy(true)
     const current = ++revision.current
     try {
-      if (ids.length) showTrashResult(await window.nioma.disk.trash(ids), ids.length)
+      if (ids.length) {
+        const result = await window.nioma.disk.trash(ids)
+        const id = showTrashResult(result, ids.length)
+        // 撤回过期后把通知按钮换成「打开废纸篓」；通知已关或未生成时静默跳过。
+        if (result.moved && result.undoId && id) {
+          setTimeout(() => {
+            notify.update(id, {
+              description: '撤回已过期，同名文件不会覆盖。可在系统废纸篓中手动恢复。',
+              action: { label: '打开废纸篓', onClick: () => void window.nioma.disk.openTrash() },
+            })
+          }, UNDO_WINDOW_MS)
+        }
+      }
       if (current !== revision.current) return
       const next = await window.nioma.disk.scan()
       if (current !== revision.current) return
