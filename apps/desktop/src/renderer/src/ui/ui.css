@@ -1474,6 +1474,11 @@
   animation-play-state: paused;
 }
 
+/* 带副作用的操作通知（如废纸篓撤回）：悬浮不暂停，进度条如实反映剩余窗口。 */
+.ui-notify.no-pause:hover .ui-notify-progress {
+  animation-play-state: running;
+}
+
 .ui-notify.tone-info .ui-notify-progress {
   background: var(--info-soft-text);
 }

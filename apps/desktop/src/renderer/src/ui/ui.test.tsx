@@ -196,6 +196,14 @@ describe('notify', () => {
     for (let index = 0; index < 10; index += 1) notify.info({ title: `n${index}` })
     expect(getDefaultStore().get(notificationsAtom)).toHaveLength(6)
   })
+
+  it('keeps pause-on-hover opt-out on the notification record', () => {
+    // 带副作用的操作（如废纸篓撤回）不能被悬浮延长：过期后按钮点了自己也不会恢复。
+    notify.open({ title: '已移到废纸篓', durationMs: 5000, pauseOnHover: false })
+    expect(getDefaultStore().get(notificationsAtom)[0]?.pauseOnHover).toBe(false)
+    notify.info({ title: '普通通知' })
+    expect(getDefaultStore().get(notificationsAtom)[1]?.pauseOnHover).toBeUndefined()
+  })
 })
 
 describe('Textarea', () => {

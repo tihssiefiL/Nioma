@@ -50,6 +50,7 @@ function showTrashResult({ moved, bytes, undoId }: DiskTrashResult, requested: n
     title: `已移到废纸篓 · ${moved} 个文件 · ${size(bytes)}`,
     description: (skipped ? `${skipped} 个文件未移动，请稍后重试。` : '') + '可在 5 秒内撤回，恢复副本到原位置。',
     durationMs: 5000,
+    pauseOnHover: false,
     action: { label: '撤回', onClick: () => void undoTrash(undoId, moved) },
   })
 }

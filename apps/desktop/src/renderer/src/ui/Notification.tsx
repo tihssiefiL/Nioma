@@ -21,6 +21,9 @@ export interface NotificationInput {
   durationMs?: number
   placement?: NotificationPlacement
   action?: NotificationAction
+  /** 悬浮暂停倒计时。带副作用的操作（如废纸篓撤回）应关掉：悬浮延长的是展示时间，
+   * 不是真实的撤销窗口，让按钮在过期后还能点只会误导。默认 true。 */
+  pauseOnHover?: boolean
 }
 
 export interface AppNotification extends NotificationInput {
@@ -149,7 +152,8 @@ function NotificationCard({ item }: { item: AppNotification }): React.JSX.Elemen
   const [leaving, setLeaving] = useState(false)
 
   const close = useCallback(() => setLeaving(true), [])
-  useAutoDismiss(item.durationMs, paused, item.createdAt, close)
+  const pauseOnHover = item.pauseOnHover ?? true
+  useAutoDismiss(item.durationMs, pauseOnHover && paused, item.createdAt, close)
 
   useEffect(() => {
     if (!leaving) return
@@ -159,11 +163,11 @@ function NotificationCard({ item }: { item: AppNotification }): React.JSX.Elemen
 
   return (
     <div
-      className={`ui-notify tone-${item.tone}${leaving ? ' is-leaving' : ''}`}
+      className={`ui-notify tone-${item.tone}${leaving ? ' is-leaving' : ''}${pauseOnHover ? '' : ' no-pause'}`}
       role={item.tone === 'error' ? 'alert' : 'status'}
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
-      onFocusCapture={() => setPaused(true)}
+      onFocusCapture={() => pauseOnHover && setPaused(true)}
       onBlurCapture={() => setPaused(false)}
     >
       <span className="ui-notify-icon" aria-hidden="true">
