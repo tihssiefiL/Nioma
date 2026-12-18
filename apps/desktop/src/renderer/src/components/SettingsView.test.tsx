@@ -82,10 +82,13 @@ describe('buildSectionGroups', () => {
       'analysis',
       'schedule',
       'usage',
-      'about',
+      'environment',
+      'logs',
       'diagnostics',
+      'about',
     ])
     const dev = buildSectionGroups(true)
+    expect(dev.flatMap(group => group.items).at(-1)?.id).toBe('about')
     expect(dev.flatMap((group) => group.items).some((item) => item.id === 'ui')).toBe(true)
   })
 })
@@ -256,4 +259,25 @@ describe('unsaved form guard', () => {
     fireEvent.click(screen.getByRole('button', { name: '放弃修改' }))
     expect(await screen.findByRole('heading', { name: '模型渠道' })).toBeTruthy()
   })
+})
+
+it('filters logs and exports only the selected type', async () => {
+  const exportLogs = vi.fn(async () => true)
+  const openLogs = vi.fn(async () => {})
+  const logs = vi.fn(async () => ({ skipped: 0, truncated: false, entries: [
+    { ts: 1234, source: 'bash', code: 'TIMEOUT', description: '命令超时' },
+    { ts: 1233, source: 'bash', code: 'MAVEN_NOT_FOUND', description: '未找到 Maven' },
+  ] }))
+  installBridge({ diagnostics: { logs, exportLogs, openLogs } })
+  getDefaultStore().set(settingsSectionAtom, 'logs')
+  renderSettings()
+  await screen.findByText('命令超时')
+  fireEvent.click(screen.getByRole('combobox', { name: '错误类型' }))
+  fireEvent.click(await screen.findByRole('option', { name: /未找到 Maven/ }))
+  expect(screen.queryByText('命令超时')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '导出脱敏诊断包' }))
+  await screen.findByText('已导出脱敏诊断包')
+  expect(exportLogs).toHaveBeenCalledWith('MAVEN_NOT_FOUND')
+  fireEvent.click(screen.getByRole('button', { name: '打开日志目录' }))
+  await waitFor(() => expect(openLogs).toHaveBeenCalledOnce())
 })

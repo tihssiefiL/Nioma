@@ -63,6 +63,8 @@ import type {
   PageViewLayout,
   PageViewState,
   DiagnosticsReport,
+  EnvironmentReport,
+  TerminalLogSnapshot,
   UsageQuery,
   UsageSummary,
   UpdateCheckResult,
@@ -297,6 +299,10 @@ declare global {
         summary(query: UsageQuery): Promise<UsageSummary>
       }
       diagnostics: {
+        logs(): Promise<TerminalLogSnapshot>
+        openLogs(): Promise<void>
+        exportLogs(code: string): Promise<boolean>
+        environment(): Promise<EnvironmentReport>
         get(): Promise<DiagnosticsReport>
         copy(): Promise<boolean>
         export(): Promise<{ saved: boolean; path?: string }>

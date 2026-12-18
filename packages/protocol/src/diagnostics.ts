@@ -53,7 +53,33 @@ export interface DiagnosticsReport {
   recentFailures: DiagnosticsFailure[]
 }
 
+// 仅供本地设置页使用，路径和变量不进入诊断摘要。
+export interface EnvironmentReport {
+  tools: Array<{ command: string; path: string | null; version: string | null }>
+  variables: Array<{ name: string; value: string | null }>
+}
+
+export interface TerminalLogEntry {
+  ts: number
+  source: 'terminal' | 'bash' | 'shell_run' | 'resolver'
+  shell?: string
+  code: string
+  description: string
+  exitCode?: number | null
+  reference?: string
+}
+
+export interface TerminalLogSnapshot {
+  entries: TerminalLogEntry[]
+  truncated: boolean
+  skipped: number
+}
+
 export const DIAGNOSTICS_IPC = {
+  LOGS: 'diagnostics:logs',
+  OPEN_LOGS: 'diagnostics:open-logs',
+  EXPORT_LOGS: 'diagnostics:export-logs',
+  ENVIRONMENT: 'diagnostics:environment',
   /** 取一份摘要（界面预览用）。 */
   GET: 'diagnostics:get',
   /** 复制到剪贴板。 */

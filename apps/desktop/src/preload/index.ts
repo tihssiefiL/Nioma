@@ -91,6 +91,8 @@ import type {
   McpSessionChoice,
   MemoryInput,
   MemoryItem,
+  EnvironmentReport,
+  TerminalLogSnapshot,
   DiagnosticsReport,
   UsageQuery,
   UsageSummary,
@@ -317,6 +319,10 @@ const api = {
       ipcRenderer.invoke(USAGE_IPC.SUMMARY, query),
   },
   diagnostics: {
+    logs: (): Promise<TerminalLogSnapshot> => ipcRenderer.invoke(DIAGNOSTICS_IPC.LOGS),
+    openLogs: (): Promise<void> => ipcRenderer.invoke(DIAGNOSTICS_IPC.OPEN_LOGS),
+    exportLogs: (code: string): Promise<boolean> => ipcRenderer.invoke(DIAGNOSTICS_IPC.EXPORT_LOGS, code),
+    environment: (): Promise<EnvironmentReport> => ipcRenderer.invoke(DIAGNOSTICS_IPC.ENVIRONMENT),
     get: (): Promise<DiagnosticsReport> => ipcRenderer.invoke(DIAGNOSTICS_IPC.GET),
     copy: (): Promise<boolean> => ipcRenderer.invoke(DIAGNOSTICS_IPC.COPY),
     export: (): Promise<{ saved: boolean; path?: string }> =>

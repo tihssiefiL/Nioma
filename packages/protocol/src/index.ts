@@ -410,6 +410,9 @@ export { DIAGNOSTICS_IPC, DIAGNOSTICS_RECENT_LIMIT, DIAGNOSTICS_SESSION_LIMIT, U
 export type {
   DiagnosticsErrorCode,
   DiagnosticsFailure,
+  EnvironmentReport,
+  TerminalLogEntry,
+  TerminalLogSnapshot,
   DiagnosticsReport,
   UpdateCheckResult,
   UpdateInstallerAsset,

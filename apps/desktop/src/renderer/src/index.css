@@ -12267,3 +12267,66 @@ body.is-resizing .workspace {
   .usage-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .usage-two-col { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* 重新检查期间旧结果整体变淡（稍做延迟，快查不闪），查完再淡回来。 */
+.environment-result {
+  opacity: 1;
+  transition: opacity 0.18s ease;
+}
+
+.environment-result.is-checking {
+  opacity: 0.45;
+  transition-delay: 0.08s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .environment-result {
+    transition: none;
+  }
+}
+
+.environment-panel table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 13px;
+  margin-bottom: 24px;
+  user-select: text;
+}
+
+.environment-panel :is(th, td) {
+  padding: 9px 6px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border-soft);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
+.environment-panel th:first-child { width: 22%; }
+.environment-panel thead th:nth-child(2) { width: 31%; }
+.environment-panel .ui-button { flex-shrink: 0; }
+
+.terminal-log-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 16px 0 8px;
+}
+.terminal-log-actions [role="status"] { margin-right: auto; }
+.terminal-logs ol { list-style: none; margin: 16px 0; padding: 0; user-select: text; }
+.terminal-logs li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  padding: 13px 0;
+  border-top: 1px solid var(--border-soft);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.terminal-logs li > span { flex-basis: 100%; }
+.terminal-logs time { margin-left: auto; font-variant-numeric: tabular-nums; }
+.terminal-logs code { margin-left: 6px; font-size: 12px; }

@@ -1,3 +1,4 @@
+import { terminalIssue } from './terminal-log'
 /**
  * 项目内置终端的主进程服务：所有权、目录校验、配额、启动与回收。
  *
@@ -720,6 +721,8 @@ export class TerminalService {
           return
         }
         if (record.info.state === 'exited') return
+        if (event.code !== 0) terminalIssue({ source: 'terminal', terminalId: id,
+          shell: record.info.profileId, code: 'SHELL_EXITED', exitCode: event.code })
         record.info.state = 'exited'
         this.clearReserveTimer(record)
         this.deliver(record.ownerId, event)
@@ -727,6 +730,7 @@ export class TerminalService {
         return
       }
       case 'error':
+        terminalIssue({ source: 'terminal', terminalId: id, shell: record.info.profileId, code: event.code })
         record.lastSeq = event.lastSeq
         if (record.info.state === 'closing') {
           // 清理失败不伪装成自然退出：保留 closing 与失败原因。
@@ -753,6 +757,8 @@ export class TerminalService {
       }
       if (!ACTIVE_STATES.has(record.info.state)) continue
       record.info.state = 'failed'
+      terminalIssue({ source: 'terminal', terminalId: record.info.id, shell: record.info.profileId,
+        code: 'TERMINAL_RUNTIME_EXITED', exitCode: _code })
       record.info.reason = 'TERMINAL_RUNTIME_EXITED'
       this.deliver(record.ownerId, {
         kind: 'error',
@@ -765,6 +771,7 @@ export class TerminalService {
   }
 
   private failRecord(record: TerminalRecord, code: ErrorCode): void {
+    terminalIssue({ source: 'terminal', terminalId: record.info.id, shell: record.info.profileId, code })
     record.info.state = 'failed'
     record.info.reason = code
     this.clearReserveTimer(record)

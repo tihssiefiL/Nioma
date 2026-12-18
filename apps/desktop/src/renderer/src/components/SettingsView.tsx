@@ -22,6 +22,8 @@ import { UsagePanel } from './UsagePanel'
 import { TerminalPreferencesPanel } from './TerminalPreferencesPanel'
 import { GitPreferencesPanel } from './GitPreferencesPanel'
 import { TaskSoundSettings } from './TaskSoundSettings'
+import { TerminalLogsPanel } from './TerminalLogsPanel'
+import { EnvironmentPanel } from './EnvironmentPanel'
 import { UiKitPreview } from './UiKitPreview'
 import { AboutPanel } from './AboutPanel'
 
@@ -60,9 +62,11 @@ const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: 
     label: '系统',
     items: [
       { id: 'usage', label: '用量统计' },
-      { id: 'about', label: '关于' },
+      { id: 'environment', label: '环境检查' },
+      { id: 'logs', label: '日志管理' },
       { id: 'diagnostics', label: '诊断' },
       { id: 'ui', label: '界面组件' },
+      { id: 'about', label: '关于' },
     ],
   },
 ]
@@ -180,6 +184,8 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
           {section === 'schedule' ? <SchedulePanel /> : null}
           {section === 'about' ? <AboutPanel /> : null}
           {section === 'usage' ? <UsagePanel /> : null}
+          {section === 'environment' ? <EnvironmentPanel /> : null}
+          {section === 'logs' ? <TerminalLogsPanel /> : null}
           {section === 'diagnostics' ? <DiagnosticsPanel /> : null}
           {section === 'ui' && import.meta.env.DEV ? <UiKitPreview /> : null}
         </div>
