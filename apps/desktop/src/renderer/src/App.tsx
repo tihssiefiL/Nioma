@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { ChannelPublic, SelectionRestore } from '@nioma/protocol'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from './atoms/session-atoms'
@@ -420,7 +421,23 @@ export function App(): React.JSX.Element {
 
   // 设置页是整页视图：隐藏侧栏与主内容区，但保留终端 xterm 实例和
   // 事件订阅，返回对话时仍可操作原来的标签。
-  const settingsOpen = view === 'settings'
+  // 所有入口共用同一次视图切换。只延后页面渲染，命令仍读取最新的 atom。
+  const [settingsOpen, showSettings] = useState(view === 'settings')
+  useLayoutEffect(() => {
+    const next = view === 'settings'
+    if (next === settingsOpen) return
+    if (!document.startViewTransition || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      showSettings(next)
+      return
+    }
+
+    // 快速返回时，跳过的过渡仍会调用回调，不能重新打开已关闭的页面。
+    let stale = false
+    document.startViewTransition(() => {
+      if (!stale) flushSync(() => showSettings(next))
+    })
+    return () => { stale = true }
+  }, [view, settingsOpen])
   const fullViewOpen = settingsOpen
   return (
     <div

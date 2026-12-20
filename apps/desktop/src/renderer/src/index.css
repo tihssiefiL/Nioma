@@ -6690,19 +6690,37 @@ body.is-resizing .workspace {
   display: flex;
   height: 100vh;
   overflow: hidden;
-  /* 进出设置页 / 插件中心的过渡：轻淡入即可，配合侧栏切换的层级感。 */
-  animation: settings-fade-in 160ms ease-out;
 }
 
-@keyframes settings-fade-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
+@media (prefers-reduced-motion: no-preference) {
+  :root:has(.settings-page)::view-transition-old(root),
+  :root:not(:has(.settings-page))::view-transition-new(root) {
+    animation: chat-recede 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
-  to {
-    opacity: 1;
-    transform: none;
+
+  :root:has(.settings-page)::view-transition-new(root),
+  :root:not(:has(.settings-page))::view-transition-old(root) {
+    animation: settings-enter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    z-index: 1;
   }
+
+  :root:not(:has(.settings-page))::view-transition-old(root),
+  :root:not(:has(.settings-page))::view-transition-new(root) {
+    animation-direction: reverse;
+    animation-timing-function: cubic-bezier(0.64, 0, 0.78, 1);
+  }
+
+  .settings-main {
+    animation: settings-panel-in 200ms 40ms ease-out backwards;
+  }
+}
+
+@keyframes chat-recede {
+  to { opacity: 0; transform: scale(0.98); }
+}
+
+@keyframes settings-enter {
+  from { opacity: 0; transform: translateY(12px) scale(0.985); }
 }
 
 .settings-nav {
@@ -6811,12 +6829,12 @@ body.is-resizing .workspace {
   }
 }
 
-.settings-content > * {
-  animation: settings-panel-in 0.18s ease-out;
+.settings-content {
+  animation: settings-panel-in 150ms ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .settings-content > * {
+  .settings-content {
     animation: none;
   }
 }
