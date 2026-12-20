@@ -15,6 +15,7 @@ function snapshot(
     identity: { fingerprint: 'desktop-fp', publicKey: 'desktop-pub' },
     devices: [],
     bridges: [],
+    managedBridge: { available: true, running: false },
     pairing,
     pendingPairings: [],
     bridgeOnline: endpoints.length > 0,
@@ -51,6 +52,8 @@ function installRemote(snap: RemoteConfigSnapshot): void {
       token: 't',
     })),
     revokeBridge: vi.fn(async () => snap),
+    startBridge: vi.fn(async () => snap),
+    stopBridge: vi.fn(async () => snap),
     onChanged: vi.fn(() => () => {}),
   }
   Object.defineProperty(window, 'nioma', {

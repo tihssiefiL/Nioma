@@ -28,6 +28,10 @@ export const REMOTE_IPC = {
   CREATE_BRIDGE: 'remote:bridge:create',
   /** (bridgeId) → RemoteConfigSnapshot */
   REVOKE_BRIDGE: 'remote:bridge:revoke',
+  /** → RemoteConfigSnapshot：启动托管的桌面 Bridge 子进程 */
+  START_BRIDGE: 'remote:bridge:start',
+  /** → RemoteConfigSnapshot：停止托管的桌面 Bridge 子进程 */
+  STOP_BRIDGE: 'remote:bridge:stop',
 } as const
 
 /** main → renderer：配置、设备、配对或监听状态变化。 */
@@ -204,6 +208,8 @@ export interface RemoteConfigSnapshot {
   identity: RemoteIdentity
   devices: RemoteDevice[]
   bridges: RemoteBridgeClient[]
+  /** 由 Nioma 托管的 desktop-bridge 子进程状态。 */
+  managedBridge: RemoteManagedBridgeStatus
   /** 当前有效的配对二维码；没有则 null。 */
   pairing: RemotePairingQr | null
   /** 等待桌面确认的配对请求。 */
@@ -258,6 +264,21 @@ export interface RemoteBridgeCreateResult {
   client: RemoteBridgeClient
   /** 明文 token，只在创建时返回一次。 */
   token: string
+}
+
+/** 由 Nioma 桌面端托管的 desktop-bridge 子进程状态（不含 Token）。 */
+export interface RemoteManagedBridgeStatus {
+  /** 本机是否找到可用的 desktop-bridge 可执行文件。 */
+  available: boolean
+  /** 托管子进程是否正在运行。 */
+  running: boolean
+  /** 找到的程序路径。 */
+  binaryPath?: string
+  /** 托管进程正在使用的 Bridge 凭据 ID。 */
+  bridgeId?: string
+  pid?: number
+  /** 未找到程序或子进程异常退出时的提示。 */
+  error?: string
 }
 
 /* ----------------------------- 审批风险模型 ----------------------------- */

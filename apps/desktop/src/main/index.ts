@@ -57,6 +57,7 @@ import { RemoteBridgeAuth } from './services/remote/remote-auth'
 import { RemoteIdentityStore } from './services/remote/remote-identity'
 import { RemoteService } from './services/remote/remote-service'
 import { RemoteHttpServer } from './services/remote/remote-server'
+import { RemoteBridgeProcess, resolveBridgeBinary } from './services/remote/remote-bridge-process'
 import { WorkerConfigStore } from './services/worker/worker-config-store'
 import { WorkerTaskStore } from './services/worker/worker-task-store'
 import { WorkerAuth } from './services/worker/worker-auth'
@@ -454,6 +455,14 @@ app.whenReady().then(() => {
   const remoteApprovalStore = new RemoteApprovalStore()
   const remoteBridgeAuth = new RemoteBridgeAuth(secretStore)
   const remoteIdentityStore = new RemoteIdentityStore()
+  const remoteBridgeProcess = new RemoteBridgeProcess({
+    auth: remoteBridgeAuth,
+    configStore: remoteConfigStore,
+    niomaUrl: () => `http://127.0.0.1:${remoteConfigStore.getConfig().port}/remote`,
+    resolveBinary: () =>
+      resolveBridgeBinary([app.getAppPath(), process.cwd(), process.resourcesPath]),
+    onChanged: () => broadcastRemoteChanged(),
+  })
   let remoteService: RemoteService | undefined
   let remoteHttpServer: RemoteHttpServer | undefined
   const fileService = new FileService()
@@ -964,6 +973,7 @@ app.whenReady().then(() => {
         running: false,
         address: `http://127.0.0.1:${remoteConfigStore.getConfig().port}/remote`,
       },
+    managedBridge: () => remoteBridgeProcess.status(),
     onChanged: () => broadcastRemoteChanged(),
   })
   remoteHttpServer = new RemoteHttpServer(remoteService)
@@ -975,6 +985,11 @@ app.whenReady().then(() => {
       else await remoteHttpServer.stop()
     } catch (error) {
       console.warn('[Remote] failed to sync server', error)
+    }
+    try {
+      await remoteBridgeProcess.sync()
+    } catch (error) {
+      console.warn('[Remote] failed to sync bridge process', error)
     }
   }
   runtime.onHostRequest(async (request) => {
@@ -1394,11 +1409,22 @@ app.whenReady().then(() => {
     void workerMcpServer?.stop()
   })
 
-  // 移动远控：IPC 与本机远程接入服务；启动时按已保存配置决定是否监听。
-  registerRemoteIpc(remoteService, syncRemoteServer)
+  // 移动远控：IPC、本机远程接入服务与托管 Bridge；启动时按已保存配置决定是否监听/启动。
+  registerRemoteIpc(remoteService, syncRemoteServer, {
+    startBridge: async () => {
+      await remoteBridgeProcess.start()
+    },
+    stopBridge: async () => {
+      await remoteBridgeProcess.stop()
+    },
+    syncBridge: async () => {
+      await remoteBridgeProcess.sync()
+    },
+  })
   void syncRemoteServer()
   app.on('will-quit', () => {
     void remoteHttpServer?.stop()
+    void remoteBridgeProcess.stop()
   })
 
   // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。

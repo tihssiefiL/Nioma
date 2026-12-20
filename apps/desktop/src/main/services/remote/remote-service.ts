@@ -33,6 +33,7 @@ import {
   type RemoteDeviceUpdateInput,
   type RemoteEndpointKind,
   type RemoteHelloResult,
+  type RemoteManagedBridgeStatus,
   type RemotePairRequestParams,
   type RemotePairRequestResult,
   type RemotePairStatusParams,
@@ -105,6 +106,8 @@ export interface RemoteServiceDeps {
   /** 交互通道（InteractionBroker）；未提供时 approvals/* 返回空列表与不可用。 */
   interactions?: RemoteInteractionPort
   serverStatus?: () => { running: boolean; address?: string; error?: string }
+  /** 托管 desktop-bridge 子进程状态（由主进程子进程管理器提供）。 */
+  managedBridge?: () => RemoteManagedBridgeStatus
   now?: () => number
   onChanged?: () => void
 }
@@ -227,6 +230,7 @@ export class RemoteService {
       identity,
       devices: this.deps.configStore.listDevices(),
       bridges: this.deps.configStore.listBridges(),
+      managedBridge: this.deps.managedBridge?.() ?? { available: false, running: false },
       pairing: this.pairing ? { ...this.pairing.qr } : null,
       pendingPairings: this.pending.filter((request) => request.expiresAt > this.now()).map((r) => ({ ...r })),
       bridgeOnline: this.deps.configStore.anyBridgeOnline(this.now()),

@@ -148,6 +148,18 @@ export function RemotePanel(): React.JSX.Element {
     }, '保存失败')
   }
 
+  async function startManagedBridge(): Promise<void> {
+    await run(async () => {
+      applySnapshot(await window.nioma.remote.startBridge())
+    }, '启动 Bridge 失败')
+  }
+
+  async function stopManagedBridge(): Promise<void> {
+    await run(async () => {
+      applySnapshot(await window.nioma.remote.stopBridge())
+    }, '停止 Bridge 失败')
+  }
+
   async function savePort(): Promise<void> {
     if (!snapshot) return
     const port = Number(portDraft)
@@ -409,6 +421,68 @@ export function RemotePanel(): React.JSX.Element {
             ))}
           </ul>
         )}
+      </section>
+
+      <section className="settings-block">
+        <header className="settings-block-header">
+          <div>
+            <h2>托管 Bridge 进程</h2>
+            <p className="muted">
+              Nioma 可直接启动并管理 desktop-bridge 子进程：启用远程连接且已有 Bridge 凭据时自动启动，退出 Nioma 时自动停止。
+            </p>
+          </div>
+        </header>
+        <div className="worker-kv">
+          <div className="worker-kv-row">
+            <span className="worker-kv-label">进程状态</span>
+            <span className="worker-kv-value">
+              <span className={`worker-status${snapshot.managedBridge.running ? ' is-on' : ''}`}>
+                {snapshot.managedBridge.running
+                  ? '运行中'
+                  : snapshot.managedBridge.available
+                    ? '未运行'
+                    : '未找到程序'}
+              </span>
+              {snapshot.managedBridge.running && snapshot.managedBridge.pid ? (
+                <span className="muted">PID {snapshot.managedBridge.pid}</span>
+              ) : null}
+              {snapshot.bridgeOnline ? <span className="muted">心跳在线</span> : null}
+            </span>
+          </div>
+          {snapshot.managedBridge.binaryPath ? (
+            <div className="worker-kv-row">
+              <span className="worker-kv-label">程序路径</span>
+              <span className="worker-kv-value">
+                <code className="remote-payload">{snapshot.managedBridge.binaryPath}</code>
+              </span>
+            </div>
+          ) : null}
+        </div>
+        {snapshot.managedBridge.error ? <div className="alert error">{snapshot.managedBridge.error}</div> : null}
+        <div className="remote-actions">
+          <Button
+            variant="primary"
+            disabled={
+              saving ||
+              snapshot.managedBridge.running ||
+              !snapshot.managedBridge.available ||
+              snapshot.bridges.length === 0
+            }
+            onClick={() => void startManagedBridge()}
+          >
+            启动 Bridge
+          </Button>
+          <Button
+            variant="ghost"
+            disabled={saving || !snapshot.managedBridge.running}
+            onClick={() => void stopManagedBridge()}
+          >
+            停止 Bridge
+          </Button>
+        </div>
+        <p className="muted remote-note">
+          可用环境变量 NIOMA_BRIDGE_BIN 指定程序路径。手动停止后本次运行不会自动重启；重新启用远程连接或点「启动 Bridge」可恢复；退出 Nioma 时自动停止。
+        </p>
       </section>
 
       <section className="settings-block">

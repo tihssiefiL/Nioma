@@ -21,7 +21,17 @@ function assertId(value: unknown, label: string): string {
   return value.trim()
 }
 
-export function registerRemoteIpc(service: RemoteService, syncServer: () => Promise<void>): void {
+export interface RemoteBridgeProcessControl {
+  startBridge: () => Promise<void>
+  stopBridge: () => Promise<void>
+  syncBridge: () => Promise<void>
+}
+
+export function registerRemoteIpc(
+  service: RemoteService,
+  syncServer: () => Promise<void>,
+  bridgeControl?: RemoteBridgeProcessControl,
+): void {
   ipcMain.handle(REMOTE_IPC.STATUS, (): RemoteConfigSnapshot => service.snapshot())
 
   ipcMain.handle(REMOTE_IPC.SAVE_CONFIG, async (_event, config: unknown): Promise<RemoteConfigSnapshot> => {
@@ -46,11 +56,33 @@ export function registerRemoteIpc(service: RemoteService, syncServer: () => Prom
     service.revokeDevice(assertId(deviceId, '设备 ID')),
   )
 
-  ipcMain.handle(REMOTE_IPC.CREATE_BRIDGE, (_event, name: unknown): RemoteBridgeCreateResult =>
-    service.createBridge(name),
+  ipcMain.handle(
+    REMOTE_IPC.CREATE_BRIDGE,
+    async (_event, name: unknown): Promise<RemoteBridgeCreateResult> => {
+      const created = service.createBridge(name)
+      await bridgeControl?.syncBridge()
+      return created
+    },
   )
 
-  ipcMain.handle(REMOTE_IPC.REVOKE_BRIDGE, (_event, bridgeId: unknown): RemoteConfigSnapshot =>
-    service.revokeBridge(assertId(bridgeId, 'Bridge ID')),
+  ipcMain.handle(
+    REMOTE_IPC.REVOKE_BRIDGE,
+    async (_event, bridgeId: unknown): Promise<RemoteConfigSnapshot> => {
+      const snapshot = service.revokeBridge(assertId(bridgeId, 'Bridge ID'))
+      await bridgeControl?.syncBridge()
+      return service.snapshot() ?? snapshot
+    },
   )
+
+  ipcMain.handle(REMOTE_IPC.START_BRIDGE, async (): Promise<RemoteConfigSnapshot> => {
+    if (!bridgeControl) throw new Error('当前环境不支持托管 Bridge')
+    await bridgeControl.startBridge()
+    return service.snapshot()
+  })
+
+  ipcMain.handle(REMOTE_IPC.STOP_BRIDGE, async (): Promise<RemoteConfigSnapshot> => {
+    if (!bridgeControl) throw new Error('当前环境不支持托管 Bridge')
+    await bridgeControl.stopBridge()
+    return service.snapshot()
+  })
 }

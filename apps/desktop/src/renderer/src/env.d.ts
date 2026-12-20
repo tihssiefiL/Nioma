@@ -376,6 +376,8 @@ declare global {
         revokeDevice(deviceId: string): Promise<RemoteConfigSnapshot>
         createBridge(name?: string): Promise<RemoteBridgeCreateResult>
         revokeBridge(bridgeId: string): Promise<RemoteConfigSnapshot>
+        startBridge(): Promise<RemoteConfigSnapshot>
+        stopBridge(): Promise<RemoteConfigSnapshot>
         onChanged(listener: () => void): () => void
       }
       session: {

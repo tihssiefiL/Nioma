@@ -348,6 +348,10 @@ const api = {
       ipcRenderer.invoke(REMOTE_IPC.CREATE_BRIDGE, name),
     revokeBridge: (bridgeId: string): Promise<RemoteConfigSnapshot> =>
       ipcRenderer.invoke(REMOTE_IPC.REVOKE_BRIDGE, bridgeId),
+    startBridge: (): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.START_BRIDGE),
+    stopBridge: (): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.STOP_BRIDGE),
     onChanged: (listener: () => void): (() => void) => {
       const handler = (): void => listener()
       ipcRenderer.on(REMOTE_PUSH.CHANGED, handler)
