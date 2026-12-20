@@ -28,7 +28,7 @@ export const TASK_SOUND_MAX_VOLUME = 100
 export const TASK_SOUND_BASE_PERCENT = 10
 
 export function clampTaskSoundVolume(volume: number | undefined): number {
-  if (!volume || Number.isNaN(volume)) return TASK_SOUND_DEFAULT_VOLUME
+  if (volume === undefined || Number.isNaN(volume)) return TASK_SOUND_DEFAULT_VOLUME
   return Math.min(TASK_SOUND_MAX_VOLUME, Math.max(0, volume))
 }
 

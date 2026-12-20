@@ -6645,10 +6645,12 @@ body.is-resizing .workspace {
   68% { transform: rotate(9deg); }
 }
 
-.task-alert-bell:not(.is-muted):is(:hover, :focus-visible) svg {
+.task-alert-bell:not(.is-muted, .is-silent):is(:hover, :focus-visible) svg {
   animation: task-bell-ring 520ms ease-in-out;
   transform-origin: 50% 12%;
 }
+
+.task-alert-bell.is-silent { color: var(--warn); }
 
 .task-alert-bell.is-muted {
   color: var(--warn);
@@ -6997,6 +6999,7 @@ body.is-resizing .workspace {
 }
 
 .tone-pills {
+  flex-wrap: wrap;
   display: flex;
   padding: 3px;
   border-radius: 10px;

@@ -45,6 +45,7 @@ import { ProjectList } from './components/ProjectList'
 import { QuitExitGuard } from './components/QuitExitGuard'
 import { TaskCenter } from './components/TaskCenter'
 import { SessionList } from './components/SessionList'
+import { TaskAlertBell } from './components/TaskAlertBell'
 import { SettingsView } from './components/SettingsView'
 import { SidePanel } from './components/SidePanel'
 import { WorkspaceStatusBar } from './components/WorkspaceStatusBar'
@@ -59,16 +60,6 @@ import { ConfirmHost, NotificationHost, Tooltip } from './ui'
 import { playTaskCue, type TaskCue } from './lib/task-sound'
 
 type PingState = 'checking' | 'ok' | 'failed'
-
-function BellIcon({ muted }: { muted: boolean }): React.JSX.Element {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" />
-      <path d="M10 21h4" />
-      {muted ? <path d="M3 3l18 18" /> : null}
-    </svg>
-  )
-}
 
 function GearIcon(): React.JSX.Element {
   return (
@@ -515,17 +506,15 @@ export function App(): React.JSX.Element {
               {resolvedTheme === 'dark' ? <MoonIcon /> : <SunIcon />}
             </button>
           </Tooltip>
-          <Tooltip label={taskAlertsMuted ? '任务提醒已静音，点击恢复' : '点击静音任务提醒'}>
-            <button
-              type="button"
-              className={`icon-button task-alert-bell${taskAlertsMuted ? ' is-muted' : ''}`}
-              aria-label={taskAlertsMuted ? '恢复任务提醒' : '静音任务提醒'}
-              aria-pressed={taskAlertsMuted}
-              onClick={() => setTaskAlertsMuted((muted) => !muted)}
-            >
-              <BellIcon muted={taskAlertsMuted} />
-            </button>
-          </Tooltip>
+          <TaskAlertBell
+            settings={taskSoundSettings}
+            muted={taskAlertsMuted}
+            onMuteChange={setTaskAlertsMuted}
+            onAdjustVolume={() => {
+              setSettingsSection('sound')
+              setView('settings')
+            }}
+          />
         </div>
         </aside>
       )}

@@ -26,6 +26,7 @@ describe('notifySettingsSaved', () => {
     const items = getDefaultStore().get(notificationsAtom)
     expect(items).toHaveLength(1)
     expect(items[0]?.title).toBe('设置已保存')
+    expect(items[0]?.durationMs).toBe(3000)
     expect(items[0]?.description).toBe('界面缩放 110%')
   })
 
@@ -35,6 +36,7 @@ describe('notifySettingsSaved', () => {
     const items = getDefaultStore().get(notificationsAtom)
     expect(items).toHaveLength(1)
     expect(items[0]?.title).toBe('设置已保存')
+    expect(items[0]?.durationMs).toBe(3000)
     expect(items[0]?.description).toBeUndefined()
   })
 })

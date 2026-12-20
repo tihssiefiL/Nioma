@@ -13,7 +13,7 @@ export function notifySettingsSaved(description?: string): void {
   if (savedTimer !== undefined) window.clearTimeout(savedTimer)
   savedTimer = window.setTimeout(() => {
     savedTimer = undefined
-    notify.success({ title: '设置已保存', ...(description ? { description } : {}) })
+    notify.success({ title: '设置已保存', durationMs: 3000, ...(description ? { description } : {}) })
   }, 500)
 }
 
