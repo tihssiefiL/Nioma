@@ -41,6 +41,9 @@ describe('remote permissions and methods', () => {
   it('recognizes declared RPC methods', () => {
     for (const method of REMOTE_RPC_METHODS) expect(isRemoteRpcMethod(method)).toBe(true)
     expect(isRemoteRpcMethod('tasks/delete')).toBe(false)
+    for (const method of ['projects/list', 'approvals/list', 'approvals/decide']) {
+      expect(isRemoteRpcMethod(method)).toBe(true)
+    }
   })
 })
 

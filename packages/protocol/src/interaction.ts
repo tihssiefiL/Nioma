@@ -62,12 +62,20 @@ export interface SessionGrant {
   grantedAt: number
 }
 
-export type InteractionSource = 'user' | 'session-allowlist' | 'timeout' | 'cancelled' | 'auto'
+export type InteractionSource = 'user' | 'session-allowlist' | 'timeout' | 'cancelled' | 'auto' | 'remote'
+
+/** 远程审批的来源设备（id 与名称；身份由请求签名与桌面设备表校验）。 */
+export interface RemoteApprovalDevice {
+  id: string
+  name: string
+}
 
 export interface ApprovalAnswer {
   decision: ApprovalDecision
   source?: InteractionSource
   feedback?: string
+  /** 仅 source 为 remote 时存在：哪台已配对设备做出的决议。 */
+  remoteDevice?: RemoteApprovalDevice
 }
 
 export interface AskUserOption {

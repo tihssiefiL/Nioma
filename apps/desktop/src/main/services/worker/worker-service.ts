@@ -227,6 +227,11 @@ export class WorkerService {
     return task
   }
 
+  /** 按运行 id 找任务：远程审批项只带 runId，不暴露 taskId。 */
+  findTaskByRunId(runId: string): WorkerTask | undefined {
+    return this.deps.tasks.findByRunId(runId)
+  }
+
   /** MCP create_task：必须先启用服务且项目已授权。 */
   createTask(input: unknown): WorkerTask {
     const config = this.getConfig()

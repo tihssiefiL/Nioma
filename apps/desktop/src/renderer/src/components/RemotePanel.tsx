@@ -287,6 +287,25 @@ export function RemotePanel(): React.JSX.Element {
               <code>{snapshot.address}</code>
             </span>
           </div>
+          {snapshot.endpoints.length > 0 ? (
+            <div className="worker-kv-row">
+              <span className="worker-kv-label">Bridge 地址</span>
+              <span className="worker-kv-value">
+                {snapshot.endpoints.map((endpoint) => (
+                  <span key={endpoint.url} className="remote-endpoint">
+                    <span className="badge">
+                      {endpoint.kind === 'tailscale'
+                        ? 'Tailscale'
+                        : endpoint.kind === 'lan'
+                          ? '局域网'
+                          : '中继'}
+                    </span>
+                    <code>{endpoint.url}</code>
+                  </span>
+                ))}
+              </span>
+            </div>
+          ) : null}
           <div className="worker-kv-row">
             <span className="worker-kv-label">桌面指纹</span>
             <span className="worker-kv-value">

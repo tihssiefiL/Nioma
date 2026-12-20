@@ -9,6 +9,7 @@ import type {
   InteractionSource,
   PlanAnswer,
   PlanPayload,
+  RemoteApprovalDevice,
   SessionGrant,
   TurnAskAnswer,
 } from '@nioma/protocol'
@@ -64,6 +65,8 @@ export interface SettledInteraction {
   plan?: TurnPlan
   /** 提问事实（`kind: 'ask_user'`）：问题与用户的选择配对保存。 */
   answers?: TurnAskAnswer[]
+  /** 远程审批来源设备（`source: 'remote'`）。 */
+  remoteDevice?: RemoteApprovalDevice
   /** Time the dialog was open before it settled. */
   waitedMs?: number
   at: number
@@ -380,6 +383,27 @@ export class InteractionBroker {
     return true
   }
 
+  /**
+   * 远程审批决议：只接受已在等待的 approval 类交互，不改写内容，也不授予本会话授权。
+   * 返回是否真的裁决了一条待处理交互（项已失效/已由另一端处理时返回 false）。
+   */
+  respondRemoteApproval(
+    interactionId: string,
+    decision: 'approve' | 'deny',
+    device: RemoteApprovalDevice,
+  ): boolean {
+    const pending = this.pending.get(interactionId)
+    if (!pending || pending.request.kind !== 'approval') return false
+    if (decision !== 'approve' && decision !== 'deny') return false
+    const answer: ApprovalAnswer = {
+      decision: decision === 'approve' ? 'once' : 'deny',
+      source: 'remote',
+      remoteDevice: { id: device.id, name: device.name },
+    }
+    this.finish(pending, answer)
+    return true
+  }
+
   /** Resolve every pending interaction of a run (stop/cancel/finish). */
   cancelRun(runId: string): void {
     for (const pending of [...this.pending.values()]) {
@@ -560,7 +584,8 @@ export class InteractionBroker {
     const source: InteractionSource = answer.source ?? 'user'
 
     if (request.kind === 'approval') {
-      const decision = (answer as ApprovalAnswer).decision
+      const approvalAnswer = answer as ApprovalAnswer
+      const decision = approvalAnswer.decision
       try {
         this.onSettled({
           sessionId: request.approval.sessionId,
@@ -572,6 +597,7 @@ export class InteractionBroker {
           tool: request.approval.toolName,
           ruleId: request.approval.rule.id,
           ruleTitle: request.approval.rule.title,
+          ...(approvalAnswer.remoteDevice ? { remoteDevice: approvalAnswer.remoteDevice } : {}),
           waitedMs: Math.max(0, at - openedAt),
           at,
         })

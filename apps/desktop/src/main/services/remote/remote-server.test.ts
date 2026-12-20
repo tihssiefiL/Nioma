@@ -28,6 +28,7 @@ function makeAll() {
       getTask: () => {
         throw new Error('no task')
       },
+      findTaskByRunId: () => undefined,
       createTask: () => {
         throw new Error('not used')
       },
@@ -118,5 +119,61 @@ describe('remote http server', () => {
     expect(body.ok).toBe(true)
     expect(body.result?.status).toBe('pending_confirmation')
     expect(service.snapshot().pendingPairings).toHaveLength(1)
+  })
+
+  it('handles bridge heartbeat and pairing status polling', async () => {
+    const { service } = makeAll()
+    await server!.start(0)
+    const base = server!.status().address.replace(/\/remote$/, '')
+    const created = service.createBridge('测试 Bridge')
+    const headers = { authorization: `Bearer ${created.token}`, 'content-type': 'application/json' }
+
+    const heartbeat = await fetch(`${base}/remote/bridge/heartbeat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        version: '1.0.0',
+        endpoints: [
+          { kind: 'lan', url: 'https://192.168.1.20:17892', certFingerprint: 'fp-1' },
+        ],
+      }),
+    })
+    expect(heartbeat.status).toBe(200)
+    const hb = (await heartbeat.json()) as { ok: boolean; result?: { deviceIds: string[] } }
+    expect(hb).toMatchObject({ ok: true, result: { deviceIds: [] } })
+    expect(service.snapshot().endpoints).toEqual([
+      { kind: 'lan', url: 'https://192.168.1.20:17892', certFingerprint: 'fp-1' },
+    ])
+
+    const qr = service.startPairing().pairing!
+    expect(qr.endpoints?.[0]?.url).toBe('https://192.168.1.20:17892')
+    const pair = generateKeyPairSync('ed25519')
+    const spki = pair.publicKey.export({ type: 'spki', format: 'der' })
+    const publicKey = spki.subarray(spki.length - 32).toString('base64')
+    const signature = sign(null, Buffer.from(qr.nonce, 'utf8'), pair.privateKey).toString('base64')
+    const paired = await fetch(`${base}/remote/pair`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sessionId: qr.sessionId, code: qr.code, name: '测试手机', publicKey, signature }),
+    })
+    const pairBody = (await paired.json()) as { ok: boolean; result?: { requestId: string } }
+    expect(pairBody.ok).toBe(true)
+
+    const poll = async () => {
+      const response = await fetch(`${base}/remote/pair/status`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ sessionId: qr.sessionId, publicKey }),
+      })
+      expect(response.status).toBe(200)
+      return (await response.json()) as { ok: boolean; result?: Record<string, unknown> }
+    }
+    expect(await poll()).toMatchObject({ ok: true, result: { status: 'pending' } })
+
+    service.confirmPairing({ requestId: pairBody.result!.requestId, projectIds: ['p1'] })
+    expect(await poll()).toMatchObject({
+      ok: true,
+      result: { status: 'approved', device: { name: '测试手机', projectIds: ['p1'] } },
+    })
   })
 })

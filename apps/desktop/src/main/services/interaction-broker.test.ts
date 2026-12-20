@@ -686,3 +686,43 @@ describe('完全自动模式', () => {
     expect(broker.listGrants('session-1')).toEqual([])
   })
 })
+
+describe('remote approval decisions', () => {
+  it('settles a pending approval with remote source and device', async () => {
+    const { broker, events, settled } = setup()
+    const pending = broker.handleHostRequest(createHostRequest('r1', 'approval', approvalPayload()))
+    expect(events.some((event) => event.type === 'interaction.requested')).toBe(true)
+    expect(broker.respondRemoteApproval('r1', 'approve', { id: 'dev-1', name: '我的手机' })).toBe(true)
+    const answer = (await pending) as ApprovalAnswer
+    expect(answer).toMatchObject({
+      decision: 'once',
+      source: 'remote',
+      remoteDevice: { id: 'dev-1', name: '我的手机' },
+    })
+    expect(events.some((event) => event.type === 'interaction.resolved')).toBe(true)
+    expect(settled[0]).toMatchObject({
+      kind: 'approval',
+      verdict: 'approved',
+      source: 'remote',
+      remoteDevice: { id: 'dev-1', name: '我的手机' },
+    })
+    // 远程审批不会授予本会话授权
+    expect(broker.listGrants('session-1')).toEqual([])
+  })
+
+  it('supports deny and ignores unknown or non-approval interactions', async () => {
+    const { broker, settled } = setup()
+    const pending = broker.handleHostRequest(createHostRequest('r2', 'approval', approvalPayload()))
+    expect(broker.respondRemoteApproval('unknown', 'approve', { id: 'dev-1', name: '手机' })).toBe(false)
+    expect(broker.respondRemoteApproval('r2', 'deny', { id: 'dev-1', name: '手机' })).toBe(true)
+    expect(await pending).toMatchObject({ decision: 'deny', source: 'remote' })
+    expect(settled[0]).toMatchObject({ verdict: 'denied', source: 'remote' })
+    expect(broker.respondRemoteApproval('r2', 'approve', { id: 'dev-1', name: '手机' })).toBe(false)
+
+    const ask = broker.handleHostRequest(createHostRequest('q1', 'askUser', askPayload()))
+    expect(broker.listPending().some((request) => request.interactionId === 'q1')).toBe(true)
+    expect(broker.respondRemoteApproval('q1', 'approve', { id: 'dev-1', name: '手机' })).toBe(false)
+    broker.cancelAll()
+    await ask
+  })
+})

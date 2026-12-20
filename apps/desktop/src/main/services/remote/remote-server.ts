@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import type { RemotePairRequestParams, RemoteRpcResponse } from '@nioma/protocol'
+import type { RemotePairRequestParams, RemotePairStatusParams, RemoteRpcResponse } from '@nioma/protocol'
 import { RemoteError, type RemoteService } from './remote-service'
 
 const MAX_BODY_BYTES = 64 * 1024
@@ -137,7 +137,13 @@ export class RemoteHttpServer {
       return
     }
     const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`)
-    if (url.pathname !== '/remote' && url.pathname !== '/remote/pair') {
+    const paths = new Set([
+      '/remote',
+      '/remote/pair',
+      '/remote/pair/status',
+      '/remote/bridge/heartbeat',
+    ])
+    if (!paths.has(url.pathname)) {
       this.writeError(res, 404, 'REMOTE_INVALID_INPUT', 'Not found')
       return
     }
@@ -179,6 +185,23 @@ export class RemoteHttpServer {
           throw error
         }
       }
+      return
+    }
+
+    // 手机轮询桌面确认结果，以及 Bridge 周期心跳：均只信任带有效 Bridge token 的请求。
+    if (url.pathname === '/remote/pair/status') {
+      try {
+        const result = this.service.pairStatus((parsed ?? {}) as RemotePairStatusParams)
+        this.writeJson(res, 200, { ok: true, result })
+      } catch (error) {
+        if (error instanceof RemoteError) this.writeError(res, 400, error.code, error.message)
+        else throw error
+      }
+      return
+    }
+    if (url.pathname === '/remote/bridge/heartbeat') {
+      const result = this.service.bridgeHeartbeat(bridgeId, parsed)
+      this.writeJson(res, 200, { ok: true, result })
       return
     }
 

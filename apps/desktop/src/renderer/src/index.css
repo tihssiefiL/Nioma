@@ -13856,6 +13856,18 @@ body.is-resizing .workspace {
   line-height: 1.6;
 }
 
+.remote-endpoint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 12px;
+  white-space: nowrap;
+}
+
+.remote-endpoint code {
+  font-size: 12px;
+}
+
 .remote-inline-form {
   display: flex;
   flex-wrap: wrap;

@@ -140,6 +140,9 @@ function interactionVerdict(item: TurnInteraction): { text: string; tone: 'ok' |
 }
 
 function interactionSource(item: TurnInteraction): string | null {
+  if (item.source === 'remote') {
+    return item.remoteDevice ? `来自设备 ${item.remoteDevice.name}` : '远程设备'
+  }
   if (item.source === 'session-allowlist') return '本会话已允许'
   if (item.source === 'timeout') return '超时'
   if (item.source === 'cancelled') return '已中断'

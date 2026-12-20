@@ -409,6 +409,30 @@ describe('interaction records', () => {
     expect(turn?.interactions?.[1]?.plan).toEqual({ goal: '装技能', steps: ['clone', 'copy'] })
   })
 
+  it('keeps the remote device that decided an approval', () => {
+    const log = createLog()
+    log.appendTurnStart('default', 't1', 'hello')
+    log.appendInteraction('default', {
+      id: 'i1',
+      turnId: 't1',
+      kind: 'approval',
+      verdict: 'approved',
+      source: 'remote',
+      remoteDevice: { id: 'rd-1', name: '我的手机' },
+      ruleId: 'rm-recursive',
+      ruleTitle: '递归删除',
+      at: 5,
+    })
+    log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
+
+    const [turn] = log.readTurns('default')
+    expect(turn?.interactions?.[0]).toMatchObject({
+      verdict: 'approved',
+      source: 'remote',
+      remoteDevice: { id: 'rd-1', name: '我的手机' },
+    })
+  })
+
   it('keeps a crash from erasing the decisions made before it', () => {
     const log = createLog()
     log.appendTurnStart('default', 't1', 'hello')

@@ -52,6 +52,7 @@ import { broadcastWorkerChanged, registerWorkerIpc } from './ipc/worker'
 import { broadcastRemoteChanged, registerRemoteIpc } from './ipc/remote'
 import { RemoteConfigStore } from './services/remote/remote-config-store'
 import { RemoteRequestStore } from './services/remote/remote-request-store'
+import { RemoteApprovalStore } from './services/remote/remote-approval-store'
 import { RemoteBridgeAuth } from './services/remote/remote-auth'
 import { RemoteIdentityStore } from './services/remote/remote-identity'
 import { RemoteService } from './services/remote/remote-service'
@@ -450,6 +451,7 @@ app.whenReady().then(() => {
   let workerMcpServer: WorkerMcpServer | undefined
   const remoteConfigStore = new RemoteConfigStore()
   const remoteRequestStore = new RemoteRequestStore()
+  const remoteApprovalStore = new RemoteApprovalStore()
   const remoteBridgeAuth = new RemoteBridgeAuth(secretStore)
   const remoteIdentityStore = new RemoteIdentityStore()
   let remoteService: RemoteService | undefined
@@ -891,6 +893,7 @@ app.whenReady().then(() => {
         ...(record.ruleTitle ? { ruleTitle: record.ruleTitle } : {}),
         ...(record.plan ? { plan: record.plan } : {}),
         ...(record.answers ? { answers: record.answers } : {}),
+        ...(record.remoteDevice ? { remoteDevice: record.remoteDevice } : {}),
         ...(typeof record.waitedMs === 'number' ? { waitedMs: record.waitedMs } : {}),
         at: record.at,
       })
@@ -943,6 +946,19 @@ app.whenReady().then(() => {
     auth: remoteBridgeAuth,
     identity: remoteIdentityStore,
     worker: workerService,
+    approvals: remoteApprovalStore,
+    interactions: {
+      listPendingApprovals: () =>
+        interactions
+          .listPending()
+          .flatMap((request) =>
+            request.kind === 'approval'
+              ? [{ interactionId: request.interactionId, approval: request.approval }]
+              : [],
+          ),
+      respondRemoteApproval: (interactionId, decision, device) =>
+        interactions.respondRemoteApproval(interactionId, decision, device),
+    },
     serverStatus: () =>
       remoteHttpServer?.status() ?? {
         running: false,

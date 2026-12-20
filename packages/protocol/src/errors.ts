@@ -189,6 +189,7 @@ export const ERROR_CODES = {
   REMOTE_DISABLED: '远程连接未启用',
   REMOTE_AUTH_FAILED: 'Bridge 凭据无效或已撤销',
   REMOTE_DEVICE_UNKNOWN: '设备未配对或已撤销',
+  REMOTE_DEVICE_MISMATCH: '请求中的设备身份与客户端证书不一致',
   REMOTE_SIGNATURE_INVALID: '设备签名校验失败',
   REMOTE_PERMISSION_DENIED: '设备没有执行该操作的权限',
   REMOTE_PROJECT_NOT_ALLOWED: '项目未授权给该设备',
@@ -199,6 +200,9 @@ export const ERROR_CODES = {
   REMOTE_INVALID_INPUT: '远程请求参数不合法',
   REMOTE_METHOD_UNKNOWN: '不支持的远程操作',
   REMOTE_VERSION_UNSUPPORTED: '协议版本不兼容，请升级',
+  REMOTE_APPROVAL_STALE: '审批项已失效或已结束',
+  REMOTE_APPROVAL_NOT_ALLOWED: '当前设备无权对该审批项做此决议',
+  REMOTE_BRIDGE_OFFLINE: '桌面 Bridge 离线或无法连接 Nioma',
   // built-in project terminal（项目内置终端）
   TERMINAL_UNAVAILABLE: '当前环境无法使用终端',
   TERMINAL_PROFILE_MISSING: '未找到所选 Shell',

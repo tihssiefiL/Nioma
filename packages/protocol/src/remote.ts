@@ -5,6 +5,8 @@
  * Bridge / App / Relay 在私有仓库。本文件同时被设置页 IPC、远程协议 RPC 与测试使用。
  */
 
+import type { WorkerTaskStatus } from './worker'
+
 export const REMOTE_PROTOCOL_VERSION = 1
 
 export const REMOTE_IPC = {
@@ -145,6 +147,8 @@ export interface RemotePairingQr {
   /** 手机需用新生成的设备私钥对 nonce 签名，证明持有私钥。 */
   nonce: string
   expiresAt: number
+  /** Bridge 心跳上报的直连端点；手机按端点 certFingerprint 固定连接。 */
+  endpoints?: RemoteBridgeEndpoint[]
 }
 
 /** 手机发起、等待桌面用户显式确认的配对请求。 */
@@ -188,8 +192,46 @@ export interface RemoteConfigSnapshot {
   pendingPairings: RemotePairingRequest[]
   /** 是否有 Bridge 在在线窗口内。 */
   bridgeOnline: boolean
+  /** Bridge 最近心跳上报的直连端点（局域网 / Tailscale）；无 Bridge 时为空。 */
+  endpoints: RemoteBridgeEndpoint[]
   /** 可供设备授权的项目（当前 Worker 已授权且仍存在）。 */
   availableProjects: Array<{ id: string; name: string }>
+}
+
+/** Bridge 上报的直连端点类型：局域网与 Tailscale 同一直连协议；relay 仅 P2 预留。 */
+export const REMOTE_ENDPOINT_KINDS = ['lan', 'tailscale', 'relay'] as const
+export type RemoteEndpointKind = (typeof REMOTE_ENDPOINT_KINDS)[number]
+
+export interface RemoteBridgeEndpoint {
+  kind: RemoteEndpointKind
+  /** 手机直连地址，例如 https://192.168.1.20:17892。 */
+  url: string
+  /** 服务器证书 sha256(DER) base64url（无填充）；手机按它固定桌面连接。 */
+  certFingerprint: string
+}
+
+/** Bridge 周期心跳：上报在线端点，换回当前有效设备 ID 以清理已撤销设备的连接。 */
+export interface RemoteBridgeHeartbeatParams {
+  version?: string
+  endpoints: RemoteBridgeEndpoint[]
+}
+
+export interface RemoteBridgeHeartbeatResult {
+  serverTime: number
+  /** 当前仍有效的已配对设备 ID。 */
+  deviceIds: string[]
+}
+
+/** 手机配对后轮询桌面确认结果（经 Bridge 转发，Bridge token 鉴权）。 */
+export interface RemotePairStatusParams {
+  sessionId: string
+  /** 手机配对用的 Ed25519 公钥（base64 raw 32 字节）。 */
+  publicKey: string
+}
+
+export interface RemotePairStatusResult {
+  status: 'pending' | 'approved' | 'expired'
+  device?: Pick<RemoteDevice, 'id' | 'name' | 'projectIds' | 'permissions'>
 }
 
 export interface RemoteBridgeCreateResult {
@@ -228,14 +270,56 @@ export interface RemoteApprovalItem {
   note: string
 }
 
+/** 待审批项（`approvals/list`）：在风险分级之外带上任务与桌面超时信息。 */
+export interface RemoteApprovalEntry extends RemoteApprovalItem {
+  taskId: string
+  taskTitle: string
+  projectId: string
+  toolName?: string
+  /** 桌面审批预览行（越界写入时包含授权目录差异）。 */
+  preview?: string[]
+  /** 桌面审批超时时间点；过期后自动拒绝。 */
+  expiresAt: number
+  /** 该任务由其他设备提交：本设备可见但不能代批。 */
+  otherDeviceTask?: boolean
+}
+
+export interface RemoteApprovalsListParams {
+  projectId?: string
+  taskId?: string
+}
+
+export const REMOTE_APPROVAL_DECISIONS = ['approve', 'deny'] as const
+export type RemoteApprovalDecision = (typeof REMOTE_APPROVAL_DECISIONS)[number]
+
+export interface RemoteApprovalDecideParams {
+  /** 待审批项 id（即桌面 interactionId）。 */
+  interactionId: string
+  decision: RemoteApprovalDecision
+}
+
+export interface RemoteApprovalDecideResult {
+  interactionId: string
+  decision: RemoteApprovalDecision
+  /** 桌面是否接受并应用了这次决议。 */
+  accepted: boolean
+  /** accepted=false 的原因：stale=项已失效/已过期/已由另一端处理；other_device=其他设备提交的任务。 */
+  reason?: 'stale' | 'other_device'
+  taskId?: string
+  taskStatus?: WorkerTaskStatus
+}
+
 /* ------------------------------- 远程 RPC ------------------------------- */
 
 export const REMOTE_RPC_METHODS = [
   'hello',
+  'projects/list',
   'tasks/list',
   'tasks/get',
   'tasks/submit',
   'tasks/cancel',
+  'approvals/list',
+  'approvals/decide',
 ] as const
 export type RemoteRpcMethod = (typeof REMOTE_RPC_METHODS)[number]
 
@@ -286,6 +370,11 @@ export interface RemoteSubmitParams {
 export interface RemoteTasksListParams {
   projectId?: string
   limit?: number
+}
+
+export interface RemoteProjectSummary {
+  id: string
+  name: string
 }
 
 export interface RemoteTaskGetParams {

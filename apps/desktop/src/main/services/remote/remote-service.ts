@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import {
   DEFAULT_REMOTE_PERMISSIONS,
+  REMOTE_ENDPOINT_KINDS,
   REMOTE_LIST_LIMIT_MAX,
   REMOTE_PAIRING_FAILURE_LIMIT,
   REMOTE_PAIRING_REQUEST_TTL_MS,
@@ -11,28 +12,43 @@ import {
   describeError,
   isRemotePermission,
   isRemoteRpcMethod,
+  isTerminalWorkerStatus,
   normalizeWorkerTaskInput,
   remoteSigningPayload,
   stableStringify,
   validateWorkerTaskInput,
+  type ApprovalPayload,
   type ErrorCode,
+  type RemoteApprovalDecideParams,
+  type RemoteApprovalDecideResult,
+  type RemoteApprovalDecision,
+  type RemoteApprovalEntry,
+  type RemoteApprovalsListParams,
   type RemoteBridgeClient,
   type RemoteBridgeCreateResult,
+  type RemoteBridgeEndpoint,
+  type RemoteBridgeHeartbeatResult,
   type RemoteConfigSnapshot,
   type RemoteDevice,
   type RemoteDeviceUpdateInput,
+  type RemoteEndpointKind,
   type RemoteHelloResult,
   type RemotePairRequestParams,
   type RemotePairRequestResult,
+  type RemotePairStatusParams,
+  type RemotePairStatusResult,
   type RemotePairingConfirmInput,
   type RemotePairingQr,
   type RemotePairingRequest,
   type RemotePermission,
+  type RemoteProjectSummary,
   type RemoteRequestEnvelope,
   type RemoteRpcResponse,
   type RemoteSubmitParams,
   type WorkerTask,
 } from '@nioma/protocol'
+import { classifyRemoteApproval } from './remote-approval-policy'
+import type { RemoteApprovalStore } from './remote-approval-store'
 import type { RemoteBridgeAuth } from './remote-auth'
 import type { RemoteConfigStore } from './remote-config-store'
 import { fingerprintOfPublicKey, isValidDevicePublicKey, verifyDeviceSignature } from './remote-identity'
@@ -52,8 +68,29 @@ export interface RemoteWorkerPort {
   listAllowedProjects(): Array<{ id: string; name: string; root: string }>
   listTasks(filter?: { status?: string; projectId?: string; limit?: number }): WorkerTask[]
   getTask(taskId: string): WorkerTask
+  /** 按运行 id 找外部任务（审批项只带 runId，不带 taskId）。 */
+  findTaskByRunId(runId: string): WorkerTask | undefined
   createTask(input: unknown): WorkerTask
   cancelTask(taskId: string): WorkerTask
+}
+
+/** 待审批项：来自 InteractionBroker 的实时待处理列表（仅 approval 类交互）。 */
+export interface RemotePendingApproval {
+  interactionId: string
+  approval: ApprovalPayload
+}
+
+/**
+ * 远控适配层到现有交互通道的窄接口：
+ * 待审批事件经 InteractionBroker 透传给远控适配层，决议回写同一个审批通道。
+ */
+export interface RemoteInteractionPort {
+  listPendingApprovals(): RemotePendingApproval[]
+  respondRemoteApproval(
+    interactionId: string,
+    decision: RemoteApprovalDecision,
+    device: { id: string; name: string },
+  ): boolean
 }
 
 export interface RemoteServiceDeps {
@@ -62,6 +99,10 @@ export interface RemoteServiceDeps {
   auth: RemoteBridgeAuth
   identity: { get(): { fingerprint: string; publicKey: string } }
   worker: RemoteWorkerPort
+  /** 远程审批决议幂等表；省略时只做内存去重。 */
+  approvals?: RemoteApprovalStore
+  /** 交互通道（InteractionBroker）；未提供时 approvals/* 返回空列表与不可用。 */
+  interactions?: RemoteInteractionPort
   serverStatus?: () => { running: boolean; address?: string; error?: string }
   now?: () => number
   onChanged?: () => void
@@ -87,6 +128,41 @@ function sanitizePermissions(value: unknown, fallback: RemotePermission[]): Remo
   if (value === undefined) return [...fallback]
   if (!Array.isArray(value)) return [...fallback]
   return [...new Set(value.filter(isRemotePermission))]
+}
+
+/** 校验并规范化 Bridge 上报的直连端点：只收 https 地址，去重、限长、限个数。 */
+function sanitizeBridgeEndpoints(value: unknown): RemoteBridgeEndpoint[] {
+  if (!Array.isArray(value)) return []
+  const kinds = new Set<string>(REMOTE_ENDPOINT_KINDS)
+  const seen = new Set<string>()
+  const result: RemoteBridgeEndpoint[] = []
+  for (const item of value.slice(0, 8)) {
+    if (!item || typeof item !== 'object') continue
+    const record = item as Record<string, unknown>
+    const kind =
+      typeof record.kind === 'string' && kinds.has(record.kind)
+        ? (record.kind as RemoteEndpointKind)
+        : undefined
+    const url = typeof record.url === 'string' ? record.url.trim().slice(0, 300) : ''
+    const certFingerprint =
+      typeof record.certFingerprint === 'string' ? record.certFingerprint.trim().slice(0, 200) : ''
+    if (!kind || !url || !certFingerprint || seen.has(url)) continue
+    try {
+      if (new URL(url).protocol !== 'https:') continue
+    } catch {
+      continue
+    }
+    seen.add(url)
+    result.push({ kind, url, certFingerprint })
+  }
+  return result
+}
+
+/** 越界写入审批的目标路径：写在签名 `write-scope:<路径>` 里（见 granted-bash）。 */
+function targetPathOfApproval(approval: ApprovalPayload): string | undefined {
+  if (!approval.signature.startsWith('write-scope:')) return undefined
+  const value = approval.signature.slice('write-scope:'.length).trim()
+  return value || undefined
 }
 
 function hashSubmitContent(input: {
@@ -149,6 +225,7 @@ export class RemoteService {
       pairing: this.pairing ? { ...this.pairing.qr } : null,
       pendingPairings: this.pending.filter((request) => request.expiresAt > this.now()).map((r) => ({ ...r })),
       bridgeOnline: this.deps.configStore.anyBridgeOnline(this.now()),
+      endpoints: this.deps.configStore.activeEndpoints(this.now()),
       availableProjects: projects.map((project) => ({ id: project.id, name: project.name })),
     }
   }
@@ -181,6 +258,44 @@ export class RemoteService {
     return matched
   }
 
+  /** Bridge 周期心跳：上报直连端点，返回当前有效设备 ID（供 Bridge 清理已撤销设备连接）。 */
+  bridgeHeartbeat(bridgeId: string, input: unknown): RemoteBridgeHeartbeatResult {
+    const payload = (input ?? {}) as Record<string, unknown>
+    const endpoints = sanitizeBridgeEndpoints(payload.endpoints)
+    this.deps.configStore.setBridgeEndpoints(bridgeId, endpoints)
+    this.emitChanged()
+    return {
+      serverTime: this.now(),
+      deviceIds: this.deps.configStore.listDevices().map((device) => device.id),
+    }
+  }
+
+  /** 手机轮询桌面确认结果（经 Bridge 用 Bridge token 调用）。 */
+  pairStatus(input: RemotePairStatusParams): RemotePairStatusResult {
+    const payload = (input ?? {}) as unknown as Record<string, unknown>
+    const publicKey = payload.publicKey
+    if (!isValidDevicePublicKey(publicKey)) throw new RemoteError('REMOTE_INVALID_INPUT', 'publicKey')
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : ''
+    const fingerprint = fingerprintOfPublicKey(publicKey)
+    const device = this.deps.configStore.listDevices().find((item) => item.fingerprint === fingerprint)
+    if (device) {
+      return {
+        status: 'approved',
+        device: {
+          id: device.id,
+          name: device.name,
+          projectIds: [...device.projectIds],
+          permissions: [...device.permissions],
+        },
+      }
+    }
+    this.prunePairing()
+    if (this.pending.some((request) => request.fingerprint === fingerprint && request.sessionId === sessionId)) {
+      return { status: 'pending' }
+    }
+    return { status: 'expired' }
+  }
+
   /* ------------------------------- 配对 ------------------------------- */
 
   startPairing(): RemoteConfigSnapshot {
@@ -193,6 +308,7 @@ export class RemoteService {
       nonce: randomNonce(),
       desktopFingerprint: this.deps.identity.get().fingerprint,
       expiresAt: now + REMOTE_PAIRING_TTL_MS,
+      endpoints: this.deps.configStore.activeEndpoints(now),
     }
     this.pairing = { qr, failures: 0 }
     // 新二维码作废旧会话的待确认请求。
@@ -330,6 +446,8 @@ export class RemoteService {
     switch (envelope.method) {
       case 'hello':
         return this.hello()
+      case 'projects/list':
+        return this.listProjects(device)
       case 'tasks/list':
         return this.listTasks(device, envelope.params)
       case 'tasks/get':
@@ -338,6 +456,10 @@ export class RemoteService {
         return this.submitTask(device, envelope)
       case 'tasks/cancel':
         return this.cancelTask(device, envelope.params)
+      case 'approvals/list':
+        return this.listApprovals(device, envelope.params)
+      case 'approvals/decide':
+        return this.decideApproval(device, envelope.params)
       default:
         throw new RemoteError('REMOTE_METHOD_UNKNOWN')
     }
@@ -489,6 +611,194 @@ export class RemoteService {
       throw new RemoteError('REMOTE_PERMISSION_DENIED', '只能取消自己提交的任务')
     }
     return this.deps.worker.cancelTask(taskId)
+  }
+
+  private listProjects(device: RemoteDevice): RemoteProjectSummary[] {
+    if (!this.hasPermission(device, 'view') && !this.hasPermission(device, 'submit')) {
+      throw new RemoteError('REMOTE_PERMISSION_DENIED', 'view')
+    }
+    return this.deps.worker
+      .listAllowedProjects()
+      .filter((project) => device.projectIds.includes(project.id))
+      .map((project) => ({ id: project.id, name: project.name }))
+  }
+
+  private classifyFor(device: RemoteDevice, interactionId: string, approval: ApprovalPayload) {
+    const targetPath = targetPathOfApproval(approval)
+    return classifyRemoteApproval(
+      {
+        id: interactionId,
+        ruleId: approval.rule.id,
+        ruleTitle: approval.rule.title,
+        ...(approval.command ? { command: approval.command } : {}),
+        ...(approval.cwd ? { cwd: approval.cwd } : {}),
+        ...(targetPath ? { targetPath } : {}),
+      },
+      device.permissions,
+    )
+  }
+
+  /** 当前设备可见的待审批项：仅限授权项目内、仍未结束任务的 approval 类交互。 */
+  private approvalEntries(device: RemoteDevice): RemoteApprovalEntry[] {
+    const port = this.deps.interactions
+    if (!port) return []
+    const now = this.now()
+    const entries: RemoteApprovalEntry[] = []
+    for (const pending of port.listPendingApprovals()) {
+      const approval = pending.approval
+      const task = this.deps.worker.findTaskByRunId(approval.runId)
+      if (!task || isTerminalWorkerStatus(task.status)) continue
+      if (!device.projectIds.includes(task.projectId)) continue
+      const item = this.classifyFor(device, pending.interactionId, approval)
+      const submitter = this.deps.requests.findByTask(task.id)
+      const otherDeviceTask = !!submitter && submitter.deviceId !== device.id
+      const expiresAt =
+        typeof approval.expiresAt === 'number' ? approval.expiresAt : now + approval.timeoutMs
+      entries.push({
+        ...item,
+        canApprove: item.canApprove && !otherDeviceTask,
+        canReject: item.canReject && !otherDeviceTask,
+        note: otherDeviceTask ? '该任务由其他设备提交，本设备不能代为审批' : item.note,
+        taskId: task.id,
+        taskTitle: task.input.title,
+        projectId: task.projectId,
+        toolName: approval.toolName,
+        ...(approval.preview && approval.preview.length > 0
+          ? { preview: approval.preview.slice(0, 8) }
+          : {}),
+        expiresAt,
+        ...(otherDeviceTask ? { otherDeviceTask: true } : {}),
+      })
+    }
+    return entries
+  }
+
+  private listApprovals(device: RemoteDevice, params: unknown): RemoteApprovalEntry[] {
+    if (
+      !this.hasPermission(device, 'view') &&
+      !this.hasPermission(device, 'approve') &&
+      !this.hasPermission(device, 'approveHighRisk')
+    ) {
+      throw new RemoteError('REMOTE_PERMISSION_DENIED', 'view')
+    }
+    const input = (params ?? {}) as RemoteApprovalsListParams
+    const projectId = typeof input.projectId === 'string' && input.projectId ? input.projectId : undefined
+    if (projectId) this.assertProjectAllowed(device, projectId)
+    const taskId = typeof input.taskId === 'string' && input.taskId ? input.taskId : undefined
+    return this.approvalEntries(device)
+      .filter((entry) => (!projectId || entry.projectId === projectId) && (!taskId || entry.taskId === taskId))
+      .sort((a, b) => a.expiresAt - b.expiresAt)
+  }
+
+  /**
+   * 远程审批决议：判定权仍在桌面。
+   *
+   * - 同一设备重复提交同一决议：返回当时接受的原结果（幂等）；
+   * - 项已失效 / 已由另一端处理 / 任务已结束：accepted=false，并尽量带上当前任务状态；
+   * - 不能批准：抛 REMOTE_APPROVAL_NOT_ALLOWED（权限、高危权限位或 deny 策略）；
+   * - 其他设备提交的任务：accepted=false, reason=other_device；
+   * - 通过后回写现有 InteractionBroker 审批通道，来源记为 remote + 设备名。
+   */
+  private decideApproval(device: RemoteDevice, params: unknown): RemoteApprovalDecideResult {
+    const input = (params ?? {}) as Partial<RemoteApprovalDecideParams>
+    const interactionId = typeof input.interactionId === 'string' ? input.interactionId.trim() : ''
+    const decision = input.decision
+    if (!interactionId) throw new RemoteError('REMOTE_INVALID_INPUT', 'interactionId')
+    if (decision !== 'approve' && decision !== 'deny') {
+      throw new RemoteError('REMOTE_INVALID_INPUT', 'decision')
+    }
+    const stored = this.deps.approvals?.find(device.id, interactionId)
+    if (stored) {
+      if (stored.decision === decision) return { ...stored.result }
+      const task = stored.result.taskId ? this.tryGetTask(stored.result.taskId) : undefined
+      return {
+        interactionId,
+        decision,
+        accepted: false,
+        reason: 'stale',
+        ...(task ? { taskId: task.id, taskStatus: task.status } : {}),
+      }
+    }
+    const pending = this.deps.interactions
+      ?.listPendingApprovals()
+      .find((item) => item.interactionId === interactionId)
+    if (!pending) return { interactionId, decision, accepted: false, reason: 'stale' }
+    const approval = pending.approval
+    const task = this.deps.worker.findTaskByRunId(approval.runId)
+    if (!task || isTerminalWorkerStatus(task.status)) {
+      return {
+        interactionId,
+        decision,
+        accepted: false,
+        reason: 'stale',
+        ...(task ? { taskId: task.id, taskStatus: task.status } : {}),
+      }
+    }
+    this.assertProjectAllowed(device, task.projectId)
+    const submitter = this.deps.requests.findByTask(task.id)
+    if (submitter && submitter.deviceId !== device.id) {
+      return {
+        interactionId,
+        decision,
+        accepted: false,
+        reason: 'other_device',
+        taskId: task.id,
+        taskStatus: task.status,
+      }
+    }
+    const item = this.classifyFor(device, interactionId, approval)
+    if (decision === 'approve' && !item.canApprove) {
+      throw new RemoteError(
+        'REMOTE_APPROVAL_NOT_ALLOWED',
+        item.risk === 'denied' ? item.note : '当前设备无权批准该审批项',
+      )
+    }
+    if (decision === 'deny' && !item.canReject) {
+      throw new RemoteError('REMOTE_APPROVAL_NOT_ALLOWED', item.note)
+    }
+    const accepted =
+      this.deps.interactions?.respondRemoteApproval(interactionId, decision, {
+        id: device.id,
+        name: device.name,
+      }) === true
+    const taskStatus = this.tryTaskStatus(task.id)
+    if (!accepted) {
+      return {
+        interactionId,
+        decision,
+        accepted: false,
+        reason: 'stale',
+        taskId: task.id,
+        ...(taskStatus ? { taskStatus } : {}),
+      }
+    }
+    const result: RemoteApprovalDecideResult = {
+      interactionId,
+      decision,
+      accepted: true,
+      taskId: task.id,
+      ...(taskStatus ? { taskStatus } : {}),
+    }
+    this.deps.approvals?.record({
+      deviceId: device.id,
+      interactionId,
+      decision,
+      result,
+      at: this.now(),
+    })
+    return result
+  }
+
+  private tryGetTask(taskId: string): WorkerTask | undefined {
+    try {
+      return this.deps.worker.getTask(taskId)
+    } catch {
+      return undefined
+    }
+  }
+
+  private tryTaskStatus(taskId: string): WorkerTask['status'] | undefined {
+    return this.tryGetTask(taskId)?.status
   }
 
   private readTaskId(params: unknown): string {

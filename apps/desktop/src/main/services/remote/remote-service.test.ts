@@ -8,17 +8,30 @@ import {
   describeError,
   normalizeWorkerTaskInput,
   remoteSigningPayload,
+  type ApprovalPayload,
+  type RemoteApprovalDecideResult,
+  type RemoteApprovalDecision,
+  type RemoteApprovalEntry,
+  type RemoteBridgeHeartbeatResult,
+  type RemotePairStatusResult,
+  type RemoteProjectSummary,
   type RemoteRpcMethod,
   type RemoteRpcResponse,
   type WorkerTask,
   type WorkerTaskInput,
 } from '@nioma/protocol'
 import { MemorySecretStore } from '../../storage/secret-store'
+import { RemoteApprovalStore } from './remote-approval-store'
 import { RemoteBridgeAuth } from './remote-auth'
 import { RemoteConfigStore } from './remote-config-store'
 import { RemoteIdentityStore } from './remote-identity'
 import { RemoteRequestStore } from './remote-request-store'
-import { RemoteService, type RemoteWorkerPort } from './remote-service'
+import {
+  RemoteService,
+  type RemoteInteractionPort,
+  type RemotePendingApproval,
+  type RemoteWorkerPort,
+} from './remote-service'
 import { classifyRemoteApproval } from './remote-approval-policy'
 
 function phoneKeyPair(): { publicKey: string; sign: (text: string) => string } {
@@ -56,6 +69,10 @@ class FakeWorker implements RemoteWorkerPort {
     return task
   }
 
+  findTaskByRunId(runId: string) {
+    return this.tasks.find((task) => task.runId === runId)
+  }
+
   createTask(raw: unknown) {
     const input = normalizeWorkerTaskInput(raw as WorkerTaskInput)
     if (!this.projects.some((project) => project.id === input.projectId)) {
@@ -85,22 +102,86 @@ class FakeWorker implements RemoteWorkerPort {
 
 let dir: string | undefined
 
-function makeService(options: { projects?: Array<{ id: string; name: string }>; now?: () => number } = {}) {
+function makeService(
+  options: {
+    projects?: Array<{ id: string; name: string }>
+    now?: () => number
+    interactions?: RemoteInteractionPort
+  } = {},
+) {
   dir = mkdtempSync(join(tmpdir(), 'nioma-remote-test-'))
   const configStore = new RemoteConfigStore(join(dir, 'remote-config.json'))
   const requests = new RemoteRequestStore(join(dir, 'remote-requests.json'))
+  const approvals = new RemoteApprovalStore(join(dir, 'remote-approvals.json'))
   const auth = new RemoteBridgeAuth(new MemorySecretStore())
   const identity = new RemoteIdentityStore(join(dir, 'remote-identity.json'))
   const worker = new FakeWorker(options.projects ?? [{ id: 'p1', name: '项目一' }, { id: 'p2', name: '项目二' }])
   const service = new RemoteService({
     configStore,
     requests,
+    approvals,
     auth,
     identity,
     worker,
+    ...(options.interactions ? { interactions: options.interactions } : {}),
     ...(options.now ? { now: options.now } : {}),
   })
-  return { service, configStore, requests, auth, identity, worker }
+  return { service, configStore, requests, approvals, auth, identity, worker }
+}
+
+/** 内存版交互通道：模拟 InteractionBroker 的待审批列表与远端裁决回写。 */
+function fakeInteractions() {
+  let worker: FakeWorker | undefined
+  const pending: RemotePendingApproval[] = []
+  const responded: Array<{
+    interactionId: string
+    decision: RemoteApprovalDecision
+    device: { id: string; name: string }
+  }> = []
+  const port: RemoteInteractionPort = {
+    listPendingApprovals: () => pending.map((item) => ({ ...item })),
+    respondRemoteApproval: (interactionId, decision, device) => {
+      const index = pending.findIndex((item) => item.interactionId === interactionId)
+      if (index < 0) return false
+      const [entry] = pending.splice(index, 1)
+      responded.push({ interactionId, decision, device })
+      // 模拟 broker 结算后 WorkerService.handleRunEvent(interaction.resolved) 把任务恢复 running。
+      const task = entry && worker ? worker.findTaskByRunId(entry.approval.runId) : undefined
+      if (task && task.status === 'waiting_approval') task.status = 'running'
+      return true
+    },
+  }
+  return { port, pending, responded, attach: (target: FakeWorker) => { worker = target } }
+}
+
+function waitingTask(worker: FakeWorker, input: { projectId?: string; runId?: string; title?: string } = {}) {
+  worker.createTask({
+    projectId: input.projectId ?? 'p1',
+    title: input.title ?? '待审批任务',
+    description: '等待审批的写任务',
+    mode: 'write',
+  })
+  const task = worker.tasks[worker.tasks.length - 1]!
+  task.status = 'waiting_approval'
+  task.runId = input.runId ?? 'run-1'
+  task.sessionId = 's-1'
+  return task
+}
+
+function approvalPayload(runId: string, overrides: Partial<ApprovalPayload> = {}): ApprovalPayload {
+  return {
+    sessionId: 's-1',
+    runId,
+    toolName: 'bash',
+    command: 'rm -rf build',
+    cwd: '/tmp/p1',
+    signature: 'sig-1',
+    rule: { id: 'rm-recursive', title: '递归删除', reason: '递归删除会不可逆移除目录' },
+    preview: ['将递归删除 build 目录'],
+    timeoutMs: 120_000,
+    expiresAt: Date.now() + 120_000,
+    ...overrides,
+  }
 }
 
 function rpc(
@@ -444,5 +525,353 @@ describe('remote approval policy', () => {
       risk: 'high',
       requiresLongPress: true,
     })
+  })
+})
+
+describe('remote approvals over rpc', () => {
+  it('lists only authorized pending approvals with risk classification', () => {
+    const ia = fakeInteractions()
+    const { service, worker } = makeService({ interactions: ia.port })
+    ia.attach(worker)
+    const { deviceId, key } = pairDevice(service, '手机 A', { projectIds: ['p1'] })
+    service.saveConfig({ enabled: true, port: 17891 })
+
+    const projects = rpc(service, key, deviceId, 'projects/list')
+    expect(projects).toEqual({ ok: true, result: [{ id: 'p1', name: '项目一' }] })
+
+    const task = waitingTask(worker, { runId: 'run-normal' })
+    ia.pending.push({ interactionId: 'int-normal', approval: approvalPayload('run-normal') })
+
+    // 未授权项目与已结束任务的审批项不可见
+    waitingTask(worker, { projectId: 'p2', runId: 'run-p2', title: '其他项目任务' })
+    ia.pending.push({ interactionId: 'int-p2', approval: approvalPayload('run-p2') })
+    const doneTask = waitingTask(worker, { runId: 'run-done', title: '已结束任务' })
+    doneTask.status = 'completed'
+    ia.pending.push({ interactionId: 'int-done', approval: approvalPayload('run-done') })
+
+    const list = rpc(service, key, deviceId, 'approvals/list', {})
+    expect(list.ok).toBe(true)
+    if (list.ok) {
+      const entries = list.result as RemoteApprovalEntry[]
+      expect(entries).toHaveLength(1)
+      expect(entries[0]).toMatchObject({
+        id: 'int-normal',
+        taskId: task.id,
+        taskTitle: '待审批任务',
+        projectId: 'p1',
+        ruleId: 'rm-recursive',
+        command: 'rm -rf build',
+        cwd: '/tmp/p1',
+        risk: 'normal',
+        canApprove: true,
+        canReject: true,
+        requiresLongPress: false,
+      })
+      expect(typeof entries[0]?.expiresAt).toBe('number')
+    }
+
+    // 高危与越界写入：默认可批但需长按确认；越界写入带目标路径与预览
+    waitingTask(worker, { runId: 'run-sudo', title: '高危任务' })
+    ia.pending.push({
+      interactionId: 'int-sudo',
+      approval: approvalPayload('run-sudo', {
+        command: 'sudo rm -rf /tmp/x',
+        signature: 'sig-sudo',
+        rule: { id: 'sudo', title: '管理员权限命令', reason: '需要管理员权限' },
+      }),
+    })
+    waitingTask(worker, { runId: 'run-write', title: '越界写入任务' })
+    ia.pending.push({
+      interactionId: 'int-write',
+      approval: approvalPayload('run-write', {
+        command: 'echo 1 > /etc/hosts',
+        signature: 'write-scope:/etc/hosts',
+        rule: { id: 'sandbox-write-scope', title: '写入授权目录之外', reason: '该路径不在授权范围' },
+        preview: ['授权后临时允许写入：/etc/hosts', '命令涉及：/etc/hosts'],
+      }),
+    })
+
+    const withRisks = rpc(service, key, deviceId, 'approvals/list', {})
+    expect(withRisks.ok).toBe(true)
+    if (withRisks.ok) {
+      const entries = withRisks.result as RemoteApprovalEntry[]
+      expect(entries.find((entry) => entry.id === 'int-sudo')).toMatchObject({
+        risk: 'high',
+        canApprove: true,
+        canReject: true,
+        requiresLongPress: true,
+      })
+      expect(entries.find((entry) => entry.id === 'int-write')).toMatchObject({
+        risk: 'out_of_scope',
+        targetPath: '/etc/hosts',
+        canApprove: true,
+        requiresLongPress: true,
+        preview: ['授权后临时允许写入：/etc/hosts', '命令涉及：/etc/hosts'],
+      })
+    }
+
+    // 关闭设备的「高危可批」权限：高危与越界写入可见可拒，但不可批
+    service.updateDevice({ deviceId, permissions: ['view', 'submit', 'cancel', 'approve'] })
+    const restricted = rpc(service, key, deviceId, 'approvals/list', {})
+    expect(restricted.ok).toBe(true)
+    if (restricted.ok) {
+      const entries = restricted.result as RemoteApprovalEntry[]
+      expect(entries.find((entry) => entry.id === 'int-normal')).toMatchObject({ canApprove: true })
+      expect(entries.find((entry) => entry.id === 'int-sudo')).toMatchObject({
+        risk: 'high',
+        canApprove: false,
+        canReject: true,
+        requiresLongPress: true,
+      })
+      expect(entries.find((entry) => entry.id === 'int-write')).toMatchObject({
+        risk: 'out_of_scope',
+        canApprove: false,
+        canReject: true,
+      })
+    }
+
+    // 策略禁止项：无批准入口，按桌面策略不可驳回（由任务自行失败/终止）
+    waitingTask(worker, { runId: 'run-deny', title: '禁止项任务' })
+    ia.pending.push({
+      interactionId: 'int-deny',
+      approval: approvalPayload('run-deny', {
+        rule: { id: 'fork-bomb', title: 'Fork 炸弹', reason: '会耗尽进程资源' },
+      }),
+    })
+    const withDenied = rpc(service, key, deviceId, 'approvals/list', {})
+    expect(withDenied.ok).toBe(true)
+    if (withDenied.ok) {
+      const entries = withDenied.result as RemoteApprovalEntry[]
+      expect(entries.find((entry) => entry.id === 'int-deny')).toMatchObject({
+        risk: 'denied',
+        canApprove: false,
+        canReject: false,
+        note: '桌面策略禁止该操作，无法批准',
+      })
+    }
+  })
+
+  it('applies decisions idempotently and records the source device', () => {
+    const ia = fakeInteractions()
+    const { service, worker, approvals } = makeService({ interactions: ia.port })
+    ia.attach(worker)
+    const { deviceId, key } = pairDevice(service, '手机 A', { projectIds: ['p1'] })
+    service.saveConfig({ enabled: true, port: 17891 })
+    const task = waitingTask(worker, { runId: 'run-1' })
+    ia.pending.push({ interactionId: 'int-1', approval: approvalPayload('run-1') })
+
+    const first = rpc(service, key, deviceId, 'approvals/decide', {
+      interactionId: 'int-1',
+      decision: 'approve',
+    })
+    expect(first).toMatchObject({
+      ok: true,
+      result: {
+        interactionId: 'int-1',
+        decision: 'approve',
+        accepted: true,
+        taskId: task.id,
+        taskStatus: 'running',
+      },
+    })
+    expect(ia.responded).toEqual([
+      { interactionId: 'int-1', decision: 'approve', device: { id: deviceId, name: '手机 A' } },
+    ])
+    expect(approvals.find(deviceId, 'int-1')).toMatchObject({ decision: 'approve' })
+    const stored = approvals.find(deviceId, 'int-1')?.result as RemoteApprovalDecideResult
+    expect(stored.accepted).toBe(true)
+
+    // 重复同一决议：返回原结果，不重复回写审批通道
+    const repeat = rpc(service, key, deviceId, 'approvals/decide', {
+      interactionId: 'int-1',
+      decision: 'approve',
+    })
+    expect(repeat).toEqual(first)
+    expect(ia.responded).toHaveLength(1)
+
+    // 已决议后反向决议：按已失效返回，并附当前任务状态
+    const conflict = rpc(service, key, deviceId, 'approvals/decide', {
+      interactionId: 'int-1',
+      decision: 'deny',
+    })
+    expect(conflict).toMatchObject({
+      ok: true,
+      result: { accepted: false, reason: 'stale', taskId: task.id, taskStatus: 'running' },
+    })
+
+    // 不存在 / 已失效的项
+    const stale = rpc(service, key, deviceId, 'approvals/decide', {
+      interactionId: 'missing',
+      decision: 'deny',
+    })
+    expect(stale).toMatchObject({
+      ok: true,
+      result: { interactionId: 'missing', decision: 'deny', accepted: false, reason: 'stale' },
+    })
+  })
+
+  it('requires approveHighRisk for high risk approvals while deny still works', () => {
+    const ia = fakeInteractions()
+    const { service, worker } = makeService({ interactions: ia.port })
+    ia.attach(worker)
+    const { deviceId, key } = pairDevice(service, '手机', {
+      projectIds: ['p1'],
+      permissions: ['view', 'approve'],
+    })
+    service.saveConfig({ enabled: true, port: 17891 })
+    waitingTask(worker, { runId: 'run-sudo' })
+    ia.pending.push({
+      interactionId: 'int-sudo',
+      approval: approvalPayload('run-sudo', {
+        command: 'sudo rm -rf /tmp/x',
+        signature: 'sig-sudo',
+        rule: { id: 'sudo', title: '管理员权限命令', reason: '需要管理员权限' },
+      }),
+    })
+
+    const forbidden = rpc(service, key, deviceId, 'approvals/decide', {
+      interactionId: 'int-sudo',
+      decision: 'approve',
+    })
+    expect(forbidden).toMatchObject({ ok: false, error: { code: 'REMOTE_APPROVAL_NOT_ALLOWED' } })
+
+    const rejected = rpc(service, key, deviceId, 'approvals/decide', {
+      interactionId: 'int-sudo',
+      decision: 'deny',
+    })
+    expect(rejected).toMatchObject({ ok: true, result: { accepted: true, decision: 'deny' } })
+    expect(ia.responded).toEqual([
+      { interactionId: 'int-sudo', decision: 'deny', device: { id: deviceId, name: '手机' } },
+    ])
+
+    // 策略禁止项：连拒绝也不提供入口（canReject=false）
+    waitingTask(worker, { runId: 'run-deny' })
+    ia.pending.push({
+      interactionId: 'int-deny',
+      approval: approvalPayload('run-deny', {
+        rule: { id: 'fork-bomb', title: 'Fork 炸弹', reason: '会耗尽进程资源' },
+      }),
+    })
+    const denied = rpc(service, key, deviceId, 'approvals/decide', {
+      interactionId: 'int-deny',
+      decision: 'deny',
+    })
+    expect(denied).toMatchObject({ ok: false, error: { code: 'REMOTE_APPROVAL_NOT_ALLOWED' } })
+  })
+
+  it('blocks deciding other devices tasks and revoked devices', () => {
+    const ia = fakeInteractions()
+    const { service, worker } = makeService({ interactions: ia.port })
+    ia.attach(worker)
+    const a = pairDevice(service, '手机 A', { projectIds: ['p1'] })
+    const b = pairDevice(service, '手机 B', { projectIds: ['p1'] })
+    service.saveConfig({ enabled: true, port: 17891 })
+    const submitted = rpc(
+      service,
+      a.key,
+      a.deviceId,
+      'tasks/submit',
+      {
+        requestId: 'ra-1',
+        projectId: 'p1',
+        title: 'A 的任务',
+        description: '写任务',
+        expiresAt: Date.now() + 60_000,
+      },
+      { requestId: 'ra-1' },
+    )
+    expect(submitted.ok).toBe(true)
+    const task = submitted.ok ? (submitted.result as WorkerTask) : undefined
+    task!.status = 'waiting_approval'
+    task!.runId = 'run-a'
+    task!.sessionId = 's-a'
+    ia.pending.push({ interactionId: 'int-a', approval: approvalPayload('run-a') })
+
+    const listB = rpc(service, b.key, b.deviceId, 'approvals/list', {})
+    expect(listB).toMatchObject({
+      ok: true,
+      result: [{ id: 'int-a', otherDeviceTask: true, canApprove: false, canReject: false }],
+    })
+    const decideB = rpc(service, b.key, b.deviceId, 'approvals/decide', {
+      interactionId: 'int-a',
+      decision: 'approve',
+    })
+    expect(decideB).toMatchObject({
+      ok: true,
+      result: { accepted: false, reason: 'other_device' },
+    })
+    expect(ia.responded).toHaveLength(0)
+
+    // A 批准后被撤销：撤销设备后续请求全部拒绝（决议无效）
+    const decideA = rpc(service, a.key, a.deviceId, 'approvals/decide', {
+      interactionId: 'int-a',
+      decision: 'approve',
+    })
+    expect(decideA).toMatchObject({ ok: true, result: { accepted: true } })
+    service.revokeDevice(a.deviceId)
+    const afterRevoke = rpc(service, a.key, a.deviceId, 'approvals/decide', {
+      interactionId: 'int-a',
+      decision: 'approve',
+    })
+    expect(afterRevoke).toMatchObject({ ok: false, error: { code: 'REMOTE_DEVICE_UNKNOWN' } })
+  })
+})
+
+describe('remote pair status and bridge endpoints', () => {
+  it('reports pairing status until desktop confirmation', () => {
+    const { service } = makeService()
+    const key = phoneKeyPair()
+    expect(service.pairStatus({ sessionId: 'x', publicKey: key.publicKey })).toEqual({
+      status: 'expired',
+    } satisfies RemotePairStatusResult)
+
+    const qr = service.startPairing().pairing!
+    const request = service.submitPairRequest({
+      sessionId: qr.sessionId,
+      code: qr.code,
+      name: '手机',
+      publicKey: key.publicKey,
+      signature: key.sign(qr.nonce),
+    })
+    expect(service.pairStatus({ sessionId: qr.sessionId, publicKey: key.publicKey })).toEqual({
+      status: 'pending',
+    })
+    service.confirmPairing({ requestId: request.requestId, projectIds: ['p1'] })
+    const approved = service.pairStatus({ sessionId: qr.sessionId, publicKey: key.publicKey })
+    expect(approved).toMatchObject({
+      status: 'approved',
+      device: { name: '手机', projectIds: ['p1'], permissions: ['view', 'submit', 'cancel', 'approve', 'approveHighRisk'] },
+    })
+    expect(approved.device?.id).toBeTruthy()
+    expect(() => service.pairStatus({ sessionId: qr.sessionId, publicKey: 'bad' })).toThrow(
+      /REMOTE_INVALID_INPUT/,
+    )
+  })
+
+  it('collects bridge heartbeat endpoints and exposes them in pairing QR', () => {
+    const { service } = makeService()
+    const bridge = service.createBridge('桌面 Bridge')
+    const verified = service.verifyBridgeToken(bridge.token)
+    expect(verified).toBe(bridge.client.id)
+    const heart: RemoteBridgeHeartbeatResult = service.bridgeHeartbeat(verified!, {
+      endpoints: [
+        { kind: 'lan', url: 'https://192.168.1.20:17892', certFingerprint: 'fp-lan' },
+        { kind: 'tailscale', url: 'https://100.101.102.103:17892', certFingerprint: 'fp-lan' },
+        { kind: 'lan', url: 'http://insecure:17892', certFingerprint: 'fp-bad' },
+        { kind: 'weird', url: 'https://x:1', certFingerprint: 'fp-weird' },
+      ] as never,
+    })
+    expect(heart.deviceIds).toEqual([])
+    expect(service.snapshot().endpoints.map((endpoint) => endpoint.url)).toEqual([
+      'https://192.168.1.20:17892',
+      'https://100.101.102.103:17892',
+    ])
+    expect(service.snapshot().bridgeOnline).toBe(true)
+    expect(service.startPairing().pairing?.endpoints?.map((endpoint) => endpoint.url)).toEqual([
+      'https://192.168.1.20:17892',
+      'https://100.101.102.103:17892',
+    ])
+    service.revokeBridge(bridge.client.id)
+    expect(service.snapshot().endpoints).toEqual([])
   })
 })

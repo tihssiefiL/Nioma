@@ -3,7 +3,7 @@ import type { TurnDeliverable } from './deliverable'
 import type { AttachmentInfo } from './attachment'
 import type { PickedElementRef } from './page'
 import type { SelectionQuote } from './quote'
-import type { InteractionSource } from './interaction'
+import type { InteractionSource, RemoteApprovalDevice } from './interaction'
 import type { SessionMode } from './project'
 import type { ToolStep, Usage } from './runtime'
 
@@ -167,6 +167,8 @@ export interface TurnInteraction {
   plan?: TurnPlan
   /** 提问事实（`kind: 'ask_user'`）：留住问题与用户的选择。 */
   answers?: TurnAskAnswer[]
+  /** 远程审批来源设备（`source: 'remote'`）。 */
+  remoteDevice?: RemoteApprovalDevice
   at: number
 }
 

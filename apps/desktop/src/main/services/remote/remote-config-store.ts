@@ -7,6 +7,7 @@ import {
   sanitizeRemoteConfig,
   validateRemoteConfig,
   type RemoteBridgeClient,
+  type RemoteBridgeEndpoint,
   type RemoteConfig,
   type RemoteDevice,
   type RemotePermission,
@@ -42,6 +43,8 @@ export class RemoteConfigStore {
   private config: RemoteConfig = { ...DEFAULT_REMOTE_CONFIG }
   private devices: RemoteDevice[] = []
   private bridges: RemoteBridgeClient[] = []
+  /** Bridge 最近心跳上报的端点；只存内存，重启后等下一次心跳重新上报。 */
+  private endpointsByBridge = new Map<string, RemoteBridgeEndpoint[]>()
 
   constructor(private readonly file: string = join(getConfigDir(), 'remote-config.json')) {
     this.load()
@@ -138,8 +141,32 @@ export class RemoteConfigStore {
     const existed = this.bridges.some((bridge) => bridge.id === id)
     if (!existed) return false
     this.bridges = this.bridges.filter((bridge) => bridge.id !== id)
+    this.endpointsByBridge.delete(id)
     this.save()
     return true
+  }
+
+  /** 保存某 Bridge 最近心跳上报的端点（整体替换）。 */
+  setBridgeEndpoints(bridgeId: string, endpoints: RemoteBridgeEndpoint[]): void {
+    this.endpointsByBridge.set(
+      bridgeId,
+      endpoints.map((endpoint) => ({ ...endpoint })),
+    )
+  }
+
+  /** 在线窗口内有心跳的 Bridge 上报的端点（用于配对二维码与设置页展示）。 */
+  activeEndpoints(now = Date.now()): RemoteBridgeEndpoint[] {
+    const seen = new Set<string>()
+    const result: RemoteBridgeEndpoint[] = []
+    for (const bridge of this.bridges) {
+      if (!this.bridgeIsOnline(bridge.id, now)) continue
+      for (const endpoint of this.endpointsByBridge.get(bridge.id) ?? []) {
+        if (seen.has(endpoint.url)) continue
+        seen.add(endpoint.url)
+        result.push({ ...endpoint })
+      }
+    }
+    return result
   }
 
   touchBridge(id: string, now = Date.now()): void {

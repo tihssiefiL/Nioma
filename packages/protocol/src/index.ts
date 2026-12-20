@@ -487,6 +487,7 @@ export type {
   PlanAnswer,
   PlanDecision,
   PlanPayload,
+  RemoteApprovalDevice,
   RiskRuleInfo,
   SessionGrant,
   SessionGrantKind,
