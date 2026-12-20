@@ -634,7 +634,7 @@ describe('完全自动模式', () => {
       createHostRequest('p1', 'planApproval', planPayload()),
     )) as PlanAnswer
 
-    expect(answer).toEqual({ decision: 'approve', source: 'auto' })
+    expect(answer).toEqual({ decision: 'approve', planId: 'p1', source: 'auto' })
     expect(events.filter((event) => event.type === 'interaction.requested')).toHaveLength(0)
     expect(settled[0]).toMatchObject({ kind: 'plan', verdict: 'approved', source: 'auto' })
   })
@@ -756,6 +756,7 @@ describe('task-level auto decisions', () => {
     })
     expect(await broker.handleHostRequest(createHostRequest('p1', 'planApproval', planPayload()))).toMatchObject({
       decision: 'approve',
+      planId: 'p1',
       source: 'auto',
     })
 
@@ -777,4 +778,14 @@ describe('task-level auto decisions', () => {
     broker.respond('a1', { decision: 'deny' })
     await pending
   })
+})
+
+it('includes the plan id when full-auto answers the plan gate', async () => {
+  const { broker, settled } = setup()
+  broker.setAutoMode('session-1', true)
+  const answer = (await broker.handleHostRequest(
+    createHostRequest('p1', 'planApproval', planPayload()),
+  )) as PlanAnswer
+  expect(answer).toMatchObject({ decision: 'approve', planId: 'p1', source: 'auto' })
+  expect(settled.at(-1)).toMatchObject({ kind: 'plan', verdict: 'approved', source: 'auto' })
 })

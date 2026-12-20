@@ -156,7 +156,7 @@ export class InteractionBroker {
     }
     if (request.method === 'planApproval') {
       if (this.isAutoMode(request.payload.sessionId)) {
-        const answer: PlanAnswer = { decision: 'approve', source: 'auto' }
+        const answer: PlanAnswer = { decision: 'approve', planId: request.id, source: 'auto' }
         this.reportAuto({
           interactionId: request.id,
           kind: 'plan',
@@ -175,6 +175,22 @@ export class InteractionBroker {
   private autoDecide(request: HostRequest): { answer: unknown } | null {
     const decided = this.decide?.(request)
     if (!decided) return null
+    // 方案门禁靠 answer.planId 解锁（plan-tools 只在带 planId 时登记已批准）。
+    // 自动路径没有 pending 交互，必须在这里补上，否则 write 会一直 PLAN_REQUIRED。
+    if (request.method === 'planApproval') {
+      const raw = decided.answer
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        ((raw as { decision?: unknown }).decision === 'approve' ||
+          (raw as { decision?: unknown }).decision === 'skip-session') &&
+        !(raw as { planId?: unknown }).planId
+      ) {
+        const normalized = { ...(raw as Record<string, unknown>), planId: request.id }
+        this.reportDecided(request, normalized)
+        return { answer: normalized }
+      }
+    }
     this.reportDecided(request, decided.answer)
     return decided
   }
