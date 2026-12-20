@@ -17,6 +17,7 @@ import {
   type RemoteProjectSummary,
   type RemoteRpcMethod,
   type RemoteRpcResponse,
+  type ToolStep,
   type WorkerTask,
   type WorkerTaskInput,
 } from '@nioma/protocol'
@@ -30,6 +31,7 @@ import {
   RemoteService,
   type RemoteInteractionPort,
   type RemotePendingApproval,
+  type RemoteRunSnapshot,
   type RemoteWorkerPort,
 } from './remote-service'
 import { classifyRemoteApproval } from './remote-approval-policy'
@@ -47,6 +49,7 @@ function phoneKeyPair(): { publicKey: string; sign: (text: string) => string } {
 class FakeWorker implements RemoteWorkerPort {
   projects: Array<{ id: string; name: string; root: string }>
   tasks: WorkerTask[] = []
+  sentMessages: Array<{ taskId: string; content: unknown }> = []
   createCalls = 0
 
   constructor(projects: Array<{ id: string; name: string }>) {
@@ -98,6 +101,14 @@ class FakeWorker implements RemoteWorkerPort {
     task.status = 'cancelled'
     return task
   }
+
+  sendMessage(taskId: string, content: unknown) {
+    this.sentMessages.push({ taskId, content })
+    const task = this.getTask(taskId)
+    task.attempt += 1
+    task.status = 'queued'
+    return task
+  }
 }
 
 let dir: string | undefined
@@ -107,6 +118,7 @@ function makeService(
     projects?: Array<{ id: string; name: string }>
     now?: () => number
     interactions?: RemoteInteractionPort
+    runSnapshot?: (sessionId: string) => RemoteRunSnapshot | undefined
   } = {},
 ) {
   dir = mkdtempSync(join(tmpdir(), 'nioma-remote-test-'))
@@ -124,6 +136,7 @@ function makeService(
     identity,
     worker,
     ...(options.interactions ? { interactions: options.interactions } : {}),
+    ...(options.runSnapshot ? { runSnapshot: options.runSnapshot } : {}),
     ...(options.now ? { now: options.now } : {}),
   })
   return { service, configStore, requests, approvals, auth, identity, worker }
@@ -905,5 +918,101 @@ describe('remote diagnostics', () => {
     const key = phoneKeyPair()
     for (let i = 0; i < 60; i += 1) rpc(service, key, 'rd-unknown', 'hello')
     expect(service.snapshot().diagnostics.recentRequests).toHaveLength(50)
+  })
+})
+
+describe('remote task progress and follow-up', () => {
+  it('reports live progress from the run snapshot and null without a live run', () => {
+    const live: RemoteRunSnapshot = {
+      text: '正在检查项目文件',
+      thinking: '先读 package.json',
+      steps: [
+        { id: 's1', name: 'bash', input: {}, status: 'ok' },
+        { id: 's2', name: 'read', input: {}, status: 'running' },
+      ],
+      lastDeltaKind: 'text',
+    }
+    let snapshot: RemoteRunSnapshot | undefined = live
+    const { service, worker } = makeService({ runSnapshot: () => snapshot })
+    const { deviceId, key } = pairDevice(service, '手机', { projectIds: ['p1'] })
+    service.saveConfig({ enabled: true, port: 17891 })
+    const task = waitingTask(worker, { runId: 'run-1' })
+    task.status = 'running'
+    task.sessionId = 's-1'
+
+    expect(rpc(service, key, deviceId, 'tasks/progress', { taskId: task.id })).toMatchObject({
+      ok: true,
+      result: {
+        taskId: task.id,
+        status: 'running',
+        phase: 'tool',
+        activeTool: 'read',
+        text: '正在检查项目文件',
+        thinking: '先读 package.json',
+        steps: [
+          { name: 'bash', status: 'ok' },
+          { name: 'read', status: 'running' },
+        ],
+      },
+    })
+
+    // 没有进行中的 run（排队 / 已结束）时返回 null
+    snapshot = undefined
+    expect(rpc(service, key, deviceId, 'tasks/progress', { taskId: task.id })).toEqual({
+      ok: true,
+      result: null,
+    })
+  })
+
+  it('lets a device append messages to its own task only and continues the session', () => {
+    const { service, worker } = makeService()
+    const a = pairDevice(service, '手机 A', { projectIds: ['p1'] })
+    const b = pairDevice(service, '手机 B', { projectIds: ['p1'] })
+    service.saveConfig({ enabled: true, port: 17891 })
+    const submitted = rpc(
+      service,
+      a.key,
+      a.deviceId,
+      'tasks/submit',
+      {
+        requestId: 'ra-msg',
+        projectId: 'p1',
+        title: '继续测试',
+        description: '第一轮',
+        expiresAt: Date.now() + 60_000,
+      },
+      { requestId: 'ra-msg' },
+    )
+    expect(submitted.ok).toBe(true)
+    const created = submitted.ok ? (submitted.result as WorkerTask) : undefined
+    const task = created!
+    const finishedTask = worker.getTask(task.id)
+    finishedTask.status = 'completed'
+    finishedTask.result = { summary: 'done', changedFiles: [], verification: [], durationSeconds: 1 }
+
+    expect(
+      rpc(service, a.key, a.deviceId, 'tasks/message', { taskId: task.id, content: '再检查一下测试' }),
+    ).toMatchObject({ ok: true, result: { id: task.id, status: 'queued', attempt: 2 } })
+    expect(worker.sentMessages).toEqual([{ taskId: task.id, content: '再检查一下测试' }])
+
+    // 其他设备不能操作该任务
+    expect(
+      rpc(service, b.key, b.deviceId, 'tasks/message', { taskId: task.id, content: '代发' }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_PERMISSION_DENIED', message: expect.stringContaining('只能对自己提交的任务追加消息') },
+    })
+
+    // 设备没有 submit 权限
+    service.updateDevice({ deviceId: a.deviceId, permissions: ['view'] })
+    expect(
+      rpc(service, a.key, a.deviceId, 'tasks/message', { taskId: task.id, content: 'x' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_PERMISSION_DENIED' } })
+
+    // 空内容
+    service.updateDevice({ deviceId: a.deviceId, permissions: ['view', 'submit'] })
+    expect(
+      rpc(service, a.key, a.deviceId, 'tasks/message', { taskId: task.id, content: '   ' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_INVALID_INPUT' } })
   })
 })

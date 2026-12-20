@@ -35,6 +35,9 @@ function makeAll() {
       cancelTask: () => {
         throw new Error('not used')
       },
+      sendMessage: () => {
+        throw new Error('not used')
+      },
     },
   })
   service.saveConfig({ enabled: true, port: 17891 })

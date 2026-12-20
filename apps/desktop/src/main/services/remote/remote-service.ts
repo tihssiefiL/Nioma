@@ -44,9 +44,14 @@ import {
   type RemotePermission,
   type RemoteProjectSummary,
   type RemoteRequestDiagnostic,
+  type RemoteTaskMessageParams,
+  type RemoteTaskProgress,
+  type RemoteTaskProgressPhase,
+  type RemoteTaskProgressStep,
   type RemoteRequestEnvelope,
   type RemoteRpcResponse,
   type RemoteSubmitParams,
+  type ToolStep,
   type WorkerTask,
 } from '@nioma/protocol'
 import { classifyRemoteApproval } from './remote-approval-policy'
@@ -74,6 +79,16 @@ export interface RemoteWorkerPort {
   findTaskByRunId(runId: string): WorkerTask | undefined
   createTask(input: unknown): WorkerTask
   cancelTask(taskId: string): WorkerTask
+  /** 向任务追加消息（同一会话继续 / 返工）。 */
+  sendMessage(taskId: string, content: unknown): WorkerTask
+}
+
+/** 主进程运行快照（RunSnapshotStore 的只读投影），供远控进度 RPC 使用。 */
+export interface RemoteRunSnapshot {
+  text: string
+  thinking: string
+  steps: ToolStep[]
+  lastDeltaKind?: 'text' | 'thinking'
 }
 
 /** 待审批项：来自 InteractionBroker 的实时待处理列表（仅 approval 类交互）。 */
@@ -105,6 +120,8 @@ export interface RemoteServiceDeps {
   approvals?: RemoteApprovalStore
   /** 交互通道（InteractionBroker）；未提供时 approvals/* 返回空列表与不可用。 */
   interactions?: RemoteInteractionPort
+  /** 进行中 run 的实时快照（RunSnapshotStore.forSession）。 */
+  runSnapshot?: (sessionId: string) => RemoteRunSnapshot | undefined
   serverStatus?: () => { running: boolean; address?: string; error?: string }
   /** 托管 desktop-bridge 子进程状态（由主进程子进程管理器提供）。 */
   managedBridge?: () => RemoteManagedBridgeStatus
@@ -523,6 +540,10 @@ export class RemoteService {
         return this.listTasks(device, envelope.params)
       case 'tasks/get':
         return this.getTask(device, envelope.params)
+      case 'tasks/progress':
+        return this.taskProgress(device, envelope.params)
+      case 'tasks/message':
+        return this.messageTask(device, envelope.params)
       case 'tasks/submit':
         return this.submitTask(device, envelope)
       case 'tasks/cancel':
@@ -682,6 +703,55 @@ export class RemoteService {
       throw new RemoteError('REMOTE_PERMISSION_DENIED', '只能取消自己提交的任务')
     }
     return this.deps.worker.cancelTask(taskId)
+  }
+
+  /** 当前进行中任务的实时进度；没有进行中的 run（排队/终态）返回 null。 */
+  private taskProgress(device: RemoteDevice, params: unknown): RemoteTaskProgress | null {
+    if (!this.hasPermission(device, 'view')) throw new RemoteError('REMOTE_PERMISSION_DENIED', 'view')
+    const taskId = this.readTaskId(params)
+    const task = this.deps.worker.getTask(taskId)
+    this.assertProjectAllowed(device, task.projectId)
+    const live = task.sessionId ? this.deps.runSnapshot?.(task.sessionId) : undefined
+    if (!live) return null
+    const steps: RemoteTaskProgressStep[] = live.steps.slice(-5).map((step) => ({
+      name: step.name,
+      status: step.status,
+    }))
+    const running = [...live.steps].reverse().find((step) => step.status === 'running')
+    let phase: RemoteTaskProgressPhase = 'idle'
+    if (task.status === 'waiting_approval') phase = 'waiting_approval'
+    else if (running) phase = 'tool'
+    else if (live.lastDeltaKind === 'thinking') phase = 'thinking'
+    else if (live.lastDeltaKind === 'text') phase = 'writing'
+    const text = live.text.length > 4000 ? live.text.slice(-4000) : live.text
+    const thinking = live.thinking.length > 1500 ? live.thinking.slice(-1500) : live.thinking
+    return {
+      taskId: task.id,
+      status: task.status,
+      phase,
+      text,
+      ...(thinking ? { thinking } : {}),
+      ...(running ? { activeTool: running.name } : {}),
+      steps,
+      updatedAt: this.now(),
+    }
+  }
+
+  /** 向任务追加消息：复用 WorkerService.sendMessage；只允许对自己提交的任务操作。 */
+  private messageTask(device: RemoteDevice, params: unknown): WorkerTask {
+    if (!this.hasPermission(device, 'submit')) throw new RemoteError('REMOTE_PERMISSION_DENIED', 'submit')
+    const input = (params ?? {}) as Partial<RemoteTaskMessageParams>
+    const taskId = typeof input.taskId === 'string' ? input.taskId.trim() : ''
+    if (!taskId) throw new RemoteError('REMOTE_INVALID_INPUT', 'taskId')
+    const content = typeof input.content === 'string' ? input.content.trim() : ''
+    if (!content) throw new RemoteError('REMOTE_INVALID_INPUT', '消息内容不能为空')
+    const task = this.deps.worker.getTask(taskId)
+    this.assertProjectAllowed(device, task.projectId)
+    const record = this.deps.requests.findByTask(taskId)
+    if (!record || record.deviceId !== device.id) {
+      throw new RemoteError('REMOTE_PERMISSION_DENIED', '只能对自己提交的任务追加消息')
+    }
+    return this.deps.worker.sendMessage(taskId, content)
   }
 
   private listProjects(device: RemoteDevice): RemoteProjectSummary[] {

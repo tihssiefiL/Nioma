@@ -974,6 +974,7 @@ app.whenReady().then(() => {
         address: `http://127.0.0.1:${remoteConfigStore.getConfig().port}/remote`,
       },
     managedBridge: () => remoteBridgeProcess.status(),
+    runSnapshot: (sessionId) => runSnapshots.forSession(sessionId),
     onChanged: () => broadcastRemoteChanged(),
   })
   remoteHttpServer = new RemoteHttpServer(remoteService)

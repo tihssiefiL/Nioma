@@ -357,6 +357,8 @@ export const REMOTE_RPC_METHODS = [
   'projects/list',
   'tasks/list',
   'tasks/get',
+  'tasks/progress',
+  'tasks/message',
   'tasks/submit',
   'tasks/cancel',
   'approvals/list',
@@ -424,6 +426,43 @@ export interface RemoteTaskGetParams {
 
 export interface RemoteTaskCancelParams {
   taskId: string
+}
+
+/** 执行中任务的实时进度（桌面按 RunSnapshotStore 的当前快照生成，不落盘）。 */
+export const REMOTE_TASK_PROGRESS_PHASES = [
+  'idle',
+  'thinking',
+  'writing',
+  'tool',
+  'waiting_approval',
+] as const
+export type RemoteTaskProgressPhase = (typeof REMOTE_TASK_PROGRESS_PHASES)[number]
+
+export interface RemoteTaskProgressStep {
+  name: string
+  status: 'running' | 'ok' | 'error'
+}
+
+export interface RemoteTaskProgress {
+  taskId: string
+  status: WorkerTaskStatus
+  phase: RemoteTaskProgressPhase
+  /** 已流式输出的回答文本（尾部截断，最多 4000 字符）。 */
+  text: string
+  /** 思考文本（尾部截断，最多 1500 字符；桌面自身也有协议上限）。 */
+  thinking?: string
+  /** 正在运行的工具名（phase 为 tool 时）。 */
+  activeTool?: string
+  /** 最近的工具步骤（最多 5 条）。 */
+  steps: RemoteTaskProgressStep[]
+  /** 桌面生成该进度的时间。 */
+  updatedAt: number
+}
+
+/** 向任务追加消息（同一会话继续 / 返工）。 */
+export interface RemoteTaskMessageParams {
+  taskId: string
+  content: string
 }
 
 /**
