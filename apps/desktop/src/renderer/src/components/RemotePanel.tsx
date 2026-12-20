@@ -22,7 +22,7 @@ function formatTime(ms: number): string {
 
 type ConnectorState = 'none' | 'disabled' | 'online' | 'offline'
 
-/** 由快照推导连接状态：是否装过连接器、是否启用、Bridge 是否在线。 */
+/** 由快照推导连接状态：是否配置过连接器（存在 Bridge 凭据）、是否启用、Bridge 是否在线。 */
 function connectorState(snapshot: RemoteConfigSnapshot): ConnectorState {
   if (snapshot.running && snapshot.bridgeOnline) return 'online'
   if (snapshot.running) return 'offline'
@@ -31,8 +31,8 @@ function connectorState(snapshot: RemoteConfigSnapshot): ConnectorState {
 }
 
 const CONNECTOR_LABELS: Record<ConnectorState, string> = {
-  none: '未安装连接器',
-  disabled: '已安装未启用',
+  none: '未配置连接器',
+  disabled: '已配置未启用',
   online: '在线',
   offline: '离线',
 }
