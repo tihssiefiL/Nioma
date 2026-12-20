@@ -56,6 +56,7 @@ export const REMOTE_PAIRING_FAILURE_LIMIT = 5
 export const REMOTE_PERMISSIONS = [
   'view',
   'submit',
+  'submitWrite',
   'cancel',
   'approve',
   'approveHighRisk',
@@ -65,15 +66,17 @@ export type RemotePermission = (typeof REMOTE_PERMISSIONS)[number]
 export const REMOTE_PERMISSION_LABELS: Record<RemotePermission, string> = {
   view: '查看任务',
   submit: '提交只读任务',
+  submitWrite: '提交写任务',
   cancel: '取消自己提交的任务',
   approve: '审批普通交互项',
   approveHighRisk: '批准高危项',
 }
 
-/** 首版设备默认权限：查看、只读提交、取消自己的任务、普通审批 + 高危审批。 */
+/** 设备默认权限：查看、只读提交、提交写任务、取消自己的任务、普通审批 + 高危审批。 */
 export const DEFAULT_REMOTE_PERMISSIONS: RemotePermission[] = [
   'view',
   'submit',
+  'submitWrite',
   'cancel',
   'approve',
   'approveHighRisk',
@@ -399,13 +402,22 @@ export interface RemotePairRequestResult {
   status: 'pending_confirmation'
 }
 
-/** 手机提交的只读任务信封。 */
+export const REMOTE_SUBMIT_MODES = ['readonly', 'write'] as const
+export type RemoteSubmitMode = (typeof REMOTE_SUBMIT_MODES)[number]
+
+export function isRemoteSubmitMode(value: unknown): value is RemoteSubmitMode {
+  return typeof value === 'string' && (REMOTE_SUBMIT_MODES as readonly string[]).includes(value)
+}
+
+/** 手机提交的任务信封。`mode` 省略时为只读；`write` 需要设备的「提交写任务」权限。 */
 export interface RemoteSubmitParams {
   requestId: string
   projectId: string
   title: string
   description: string
   acceptanceCriteria?: string[]
+  /** 首版默认只读；write 可修改项目文件，高危/越界操作仍走审批。 */
+  mode?: RemoteSubmitMode
   /** 请求有效期绝对时间；超过桌面当前时间即拒绝。 */
   expiresAt: number
 }

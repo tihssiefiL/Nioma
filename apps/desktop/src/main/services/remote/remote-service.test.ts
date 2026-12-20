@@ -853,7 +853,7 @@ describe('remote pair status and bridge endpoints', () => {
     const approved = service.pairStatus({ sessionId: qr.sessionId, publicKey: key.publicKey })
     expect(approved).toMatchObject({
       status: 'approved',
-      device: { name: '手机', projectIds: ['p1'], permissions: ['view', 'submit', 'cancel', 'approve', 'approveHighRisk'] },
+      device: { name: '手机', projectIds: ['p1'], permissions: ['view', 'submit', 'submitWrite', 'cancel', 'approve', 'approveHighRisk'] },
     })
     expect(approved.device?.id).toBeTruthy()
     expect(() => service.pairStatus({ sessionId: qr.sessionId, publicKey: 'bad' })).toThrow(
@@ -1014,5 +1014,112 @@ describe('remote task progress and follow-up', () => {
     expect(
       rpc(service, a.key, a.deviceId, 'tasks/message', { taskId: task.id, content: '   ' }),
     ).toMatchObject({ ok: false, error: { code: 'REMOTE_INVALID_INPUT' } })
+  })
+})
+
+describe('remote write task submission', () => {
+  it('submits write tasks with submitWrite permission and hashes mode for idempotency', () => {
+    const { service, worker } = makeService()
+    const { deviceId, key } = pairDevice(service, '手机', { projectIds: ['p1'] })
+    service.saveConfig({ enabled: true, port: 17891 })
+    const expiresAt = Date.now() + 60_000
+    const params = {
+      requestId: 'rw-1',
+      projectId: 'p1',
+      title: '写任务',
+      description: '创建测试文件',
+      mode: 'write',
+      expiresAt,
+    }
+    const first = rpc(service, key, deviceId, 'tasks/submit', params, { requestId: 'rw-1' })
+    expect(first).toMatchObject({ ok: true, result: { input: { mode: 'write' } } })
+    expect(worker.createCalls).toBe(1)
+
+    // 同 requestId 同内容（含 mode）重试：返回原任务
+    const retry = rpc(service, key, deviceId, 'tasks/submit', params, { requestId: 'rw-1' })
+    expect(retry).toMatchObject({ ok: true, result: { id: (first as { result: WorkerTask }).result.id } })
+    expect(worker.createCalls).toBe(1)
+
+    // 同 requestId 但改成只读：内容 hash 不同，拒绝
+    const changedMode = rpc(
+      service,
+      key,
+      deviceId,
+      'tasks/submit',
+      { ...params, mode: 'readonly' },
+      { requestId: 'rw-1' },
+    )
+    expect(changedMode).toMatchObject({ ok: false, error: { code: 'REMOTE_REQUEST_DUPLICATE' } })
+
+    // 旧客户端省略 mode 仍按只读提交
+    const readonly = rpc(
+      service,
+      key,
+      deviceId,
+      'tasks/submit',
+      { requestId: 'rw-2', projectId: 'p1', title: '只读任务', description: '检查', expiresAt },
+      { requestId: 'rw-2' },
+    )
+    expect(readonly).toMatchObject({ ok: true, result: { input: { mode: 'readonly' } } })
+
+    // 非法 mode 拒绝
+    expect(
+      rpc(
+        service,
+        key,
+        deviceId,
+        'tasks/submit',
+        { ...params, requestId: 'rw-3', mode: 'admin' },
+        { requestId: 'rw-3' },
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_INVALID_INPUT' } })
+  })
+
+  it('requires submitWrite for write tasks and submit for readonly tasks', () => {
+    const { service } = makeService()
+    const noWrite = pairDevice(service, '手机 A', {
+      projectIds: ['p1'],
+      permissions: ['view', 'submit', 'cancel', 'approve', 'approveHighRisk'],
+    })
+    const writeOnly = pairDevice(service, '手机 B', {
+      projectIds: ['p1'],
+      permissions: ['view', 'submitWrite'],
+    })
+    service.saveConfig({ enabled: true, port: 17891 })
+    const expiresAt = Date.now() + 60_000
+    const base = { projectId: 'p1', title: '任务', description: '说明', expiresAt }
+
+    expect(
+      rpc(
+        service,
+        noWrite.key,
+        noWrite.deviceId,
+        'tasks/submit',
+        { ...base, requestId: 'nw-1', mode: 'write' },
+        { requestId: 'nw-1' },
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_PERMISSION_DENIED' } })
+
+    expect(
+      rpc(
+        service,
+        writeOnly.key,
+        writeOnly.deviceId,
+        'tasks/submit',
+        { ...base, requestId: 'wo-1', mode: 'readonly' },
+        { requestId: 'wo-1' },
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_PERMISSION_DENIED' } })
+
+    expect(
+      rpc(
+        service,
+        writeOnly.key,
+        writeOnly.deviceId,
+        'tasks/submit',
+        { ...base, requestId: 'wo-2', mode: 'write' },
+        { requestId: 'wo-2' },
+      ),
+    ).toMatchObject({ ok: true, result: { input: { mode: 'write' } } })
   })
 })

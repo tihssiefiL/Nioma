@@ -12,6 +12,7 @@ import {
   describeError,
   isRemotePermission,
   isRemoteRpcMethod,
+  isRemoteSubmitMode,
   isTerminalWorkerStatus,
   normalizeWorkerTaskInput,
   remoteSigningPayload,
@@ -50,6 +51,7 @@ import {
   type RemoteTaskProgressStep,
   type RemoteRequestEnvelope,
   type RemoteRpcResponse,
+  type RemoteSubmitMode,
   type RemoteSubmitParams,
   type ToolStep,
   type WorkerTask,
@@ -194,6 +196,7 @@ function hashSubmitContent(input: {
   title: string
   description: string
   acceptanceCriteria?: string[]
+  mode: RemoteSubmitMode
 }): string {
   return createHash('sha256')
     .update(
@@ -202,6 +205,7 @@ function hashSubmitContent(input: {
         title: input.title,
         description: input.description,
         acceptanceCriteria: input.acceptanceCriteria ?? [],
+        mode: input.mode,
       }),
     )
     .digest('base64url')
@@ -644,8 +648,19 @@ export class RemoteService {
   }
 
   private submitTask(device: RemoteDevice, envelope: RemoteRequestEnvelope): WorkerTask {
-    if (!this.hasPermission(device, 'submit')) throw new RemoteError('REMOTE_PERMISSION_DENIED', 'submit')
     const params = (envelope.params ?? {}) as Partial<RemoteSubmitParams>
+    const rawMode = params.mode
+    if (rawMode !== undefined && !isRemoteSubmitMode(rawMode)) {
+      throw new RemoteError('REMOTE_INVALID_INPUT', 'mode')
+    }
+    const mode: RemoteSubmitMode = rawMode === 'write' ? 'write' : 'readonly'
+    if (mode === 'write') {
+      if (!this.hasPermission(device, 'submitWrite')) {
+        throw new RemoteError('REMOTE_PERMISSION_DENIED', 'submitWrite')
+      }
+    } else if (!this.hasPermission(device, 'submit')) {
+      throw new RemoteError('REMOTE_PERMISSION_DENIED', 'submit')
+    }
     if (typeof params.requestId !== 'string' || !params.requestId.trim()) {
       throw new RemoteError('REMOTE_INVALID_INPUT', 'requestId')
     }
@@ -664,11 +679,12 @@ export class RemoteService {
       title: typeof params.title === 'string' ? params.title : '',
       description: typeof params.description === 'string' ? params.description : '',
       ...(params.acceptanceCriteria !== undefined ? { acceptanceCriteria: params.acceptanceCriteria } : {}),
+      mode,
     }
     const inputError = validateWorkerTaskInput(candidate)
     if (inputError) throw new RemoteError('REMOTE_INVALID_INPUT', inputError)
     const normalized = normalizeWorkerTaskInput(candidate)
-    const contentHash = hashSubmitContent(normalized)
+    const contentHash = hashSubmitContent({ ...normalized, mode: normalized.mode ?? mode })
     const existing = this.deps.requests.find(device.id, params.requestId)
     if (existing) {
       if (existing.contentHash !== contentHash) throw new RemoteError('REMOTE_REQUEST_DUPLICATE')
@@ -679,8 +695,8 @@ export class RemoteService {
     if (params.expiresAt - now > REMOTE_SUBMIT_MAX_TTL_MS) {
       throw new RemoteError('REMOTE_INVALID_INPUT', '请求有效期过长')
     }
-    // 首版只接受只读任务：强制 readonly，不接受写模式或更宽权限。
-    const task = this.deps.worker.createTask({ ...normalized, mode: 'readonly' })
+    // 写任务复用 Worker 的 restricted_auto 审批：普通命令自动放行，高危/越界写入进入待审批。
+    const task = this.deps.worker.createTask({ ...normalized, mode: normalized.mode ?? mode })
     this.deps.requests.record({
       requestId: params.requestId,
       deviceId: device.id,
