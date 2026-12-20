@@ -6,6 +6,7 @@ import {
   type AskUserAnswer,
   type ApprovalPayload,
   type AskUserPayload,
+  type HostRequest,
   type PlanAnswer,
   type PlanPayload,
   type RuntimeEvent,
@@ -49,7 +50,12 @@ function askPayload(overrides: Partial<AskUserPayload> = {}): AskUserPayload {
 }
 
 function setup(
-  overrides: { approvalTimeoutMs?: number; askUserTimeoutMs?: number; planTimeoutMs?: number } = {},
+  overrides: {
+    approvalTimeoutMs?: number
+    askUserTimeoutMs?: number
+    planTimeoutMs?: number
+    decide?: (request: HostRequest) => { answer: unknown } | null
+  } = {},
 ) {
   const events: RuntimeEvent[] = []
   const settled: SettledInteraction[] = []
@@ -724,5 +730,51 @@ describe('remote approval decisions', () => {
     expect(broker.respondRemoteApproval('q1', 'approve', { id: 'dev-1', name: '手机' })).toBe(false)
     broker.cancelAll()
     await ask
+  })
+})
+
+describe('task-level auto decisions', () => {
+  it('consults decide before opening the dialog for approval, askUser and plan', async () => {
+    const calls: string[] = []
+    const { broker, events, settled } = setup({
+      decide: (request) => {
+        calls.push(request.method)
+        if (request.method === 'approval') return { answer: { decision: 'once', source: 'auto' } }
+        if (request.method === 'askUser') return { answer: { answers: [], source: 'auto' } }
+        if (request.method === 'planApproval') return { answer: { decision: 'approve', source: 'auto' } }
+        return null
+      },
+    })
+
+    expect(await broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))).toMatchObject({
+      decision: 'once',
+      source: 'auto',
+    })
+    expect(await broker.handleHostRequest(createHostRequest('q1', 'askUser', askPayload()))).toMatchObject({
+      answers: [],
+      source: 'auto',
+    })
+    expect(await broker.handleHostRequest(createHostRequest('p1', 'planApproval', planPayload()))).toMatchObject({
+      decision: 'approve',
+      source: 'auto',
+    })
+
+    expect(calls).toEqual(['approval', 'askUser', 'planApproval'])
+    expect(broker.listPending()).toEqual([])
+    expect(events.some((event) => event.type === 'interaction.requested')).toBe(false)
+    expect(settled.map((item) => `${item.kind}:${item.source}:${item.verdict}`)).toEqual([
+      'approval:auto:approved',
+      'ask_user:auto:unanswered',
+      'plan:auto:approved',
+    ])
+  })
+
+  it('falls back to a pending dialog when decide returns null', async () => {
+    const { broker, events } = setup({ decide: () => null })
+    const pending = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))
+    expect(broker.listPending()).toHaveLength(1)
+    expect(events.some((event) => event.type === 'interaction.requested')).toBe(true)
+    broker.respond('a1', { decision: 'deny' })
+    await pending
   })
 })

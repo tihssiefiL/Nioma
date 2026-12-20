@@ -134,6 +134,8 @@ export class InteractionBroker {
         }, answer)
         return answer
       }
+      const auto = this.autoDecide(request)
+      if (auto) return auto.answer
       return this.requestApproval(request.id, request.payload)
     }
     if (request.method === 'askUser') {
@@ -148,6 +150,8 @@ export class InteractionBroker {
         }, answer)
         return answer
       }
+      const auto = this.autoDecide(request)
+      if (auto) return auto.answer
       return this.requestAskUser(request.id, request.payload)
     }
     if (request.method === 'planApproval') {
@@ -160,14 +164,19 @@ export class InteractionBroker {
         }, answer)
         return answer
       }
+      const auto = this.autoDecide(request)
+      if (auto) return auto.answer
       return this.requestPlan(request.id, request.payload)
     }
-    const decided = this.decide?.(request)
-    if (decided) {
-      this.reportDecided(request, decided.answer)
-      return decided.answer
-    }
     throw new Error(`InteractionBroker cannot handle host method: ${request.method}`)
+  }
+
+  /** 任务级自动裁决（如外部接管的 restricted_auto）：命中就不弹层，只落一条自动事实。 */
+  private autoDecide(request: HostRequest): { answer: unknown } | null {
+    const decided = this.decide?.(request)
+    if (!decided) return null
+    this.reportDecided(request, decided.answer)
+    return decided
   }
 
   /** 任务级策略自动裁决的事后审计：与完全自动模式同形，但由策略而非用户授权触发。 */
