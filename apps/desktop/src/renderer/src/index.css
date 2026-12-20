@@ -13848,3 +13848,77 @@ body.is-resizing .workspace {
 .usage-performance :is(th, td) { text-align: right; white-space: nowrap; padding: 8px; border-bottom: 1px solid var(--border-soft); }
 .usage-performance th { color: var(--text-muted); font-weight: 500; }
 .usage-performance :is(th, td):nth-child(-n+2) { text-align: left; white-space: normal; overflow-wrap: anywhere; min-width: 90px; }
+
+/* --- Remote mode（设置 → 远程连接） -------------------------------------------------- */
+.remote-note {
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.remote-inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+}
+
+.remote-inline-form .ui-input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.remote-list {
+  display: flex;
+  flex-direction: column;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.remote-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.remote-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.remote-item-main .muted {
+  font-size: 12px;
+}
+
+.remote-fingerprint {
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.remote-payload {
+  display: inline-block;
+  max-width: 100%;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.remote-pairing {
+  margin-top: 12px;
+}
+
+.remote-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+}

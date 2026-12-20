@@ -630,6 +630,7 @@ export type {
   UsageWeekdayHourBucket,
 } from './usage'
 export * from './disk'
+export * from './remote'
 export {
   describePluginPermissions,
   emptyPluginRunPlan,

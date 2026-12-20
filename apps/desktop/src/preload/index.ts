@@ -25,6 +25,8 @@ import {
   SCHEDULE_PUSH,
   WORKER_IPC,
   WORKER_PUSH,
+  REMOTE_IPC,
+  REMOTE_PUSH,
   STORE_RECOVERY_IPC,
   SESSION_IPC,
   SESSION_PUSH,
@@ -112,6 +114,10 @@ import type {
   WorkerClient,
   WorkerConfigSnapshot,
   WorkerTask,
+  RemoteBridgeCreateResult,
+  RemoteConfigSnapshot,
+  RemoteDeviceUpdateInput,
+  RemotePairingConfirmInput,
   ReferenceTreeEntry,
   RevertOptions,
   RevertPreview,
@@ -323,6 +329,30 @@ const api = {
       ipcRenderer.on(WORKER_PUSH.CHANGED, handler)
       return () => {
         ipcRenderer.off(WORKER_PUSH.CHANGED, handler)
+      }
+    },
+  },
+  remote: {
+    status: (): Promise<RemoteConfigSnapshot> => ipcRenderer.invoke(REMOTE_IPC.STATUS),
+    saveConfig: (config: unknown): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.SAVE_CONFIG, config),
+    startPairing: (): Promise<RemoteConfigSnapshot> => ipcRenderer.invoke(REMOTE_IPC.START_PAIRING),
+    cancelPairing: (): Promise<RemoteConfigSnapshot> => ipcRenderer.invoke(REMOTE_IPC.CANCEL_PAIRING),
+    confirmPairing: (input: RemotePairingConfirmInput): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.CONFIRM_PAIRING, input),
+    updateDevice: (input: RemoteDeviceUpdateInput): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.UPDATE_DEVICE, input),
+    revokeDevice: (deviceId: string): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.REVOKE_DEVICE, deviceId),
+    createBridge: (name?: string): Promise<RemoteBridgeCreateResult> =>
+      ipcRenderer.invoke(REMOTE_IPC.CREATE_BRIDGE, name),
+    revokeBridge: (bridgeId: string): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.REVOKE_BRIDGE, bridgeId),
+    onChanged: (listener: () => void): (() => void) => {
+      const handler = (): void => listener()
+      ipcRenderer.on(REMOTE_PUSH.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(REMOTE_PUSH.CHANGED, handler)
       }
     },
   },

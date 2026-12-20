@@ -49,6 +49,13 @@ import { recoverWriteJournals } from './services/write-recovery'
 import { registerSessionIpc } from './ipc/session'
 import { registerScheduleIpc, broadcastSchedules } from './ipc/schedule'
 import { broadcastWorkerChanged, registerWorkerIpc } from './ipc/worker'
+import { broadcastRemoteChanged, registerRemoteIpc } from './ipc/remote'
+import { RemoteConfigStore } from './services/remote/remote-config-store'
+import { RemoteRequestStore } from './services/remote/remote-request-store'
+import { RemoteBridgeAuth } from './services/remote/remote-auth'
+import { RemoteIdentityStore } from './services/remote/remote-identity'
+import { RemoteService } from './services/remote/remote-service'
+import { RemoteHttpServer } from './services/remote/remote-server'
 import { WorkerConfigStore } from './services/worker/worker-config-store'
 import { WorkerTaskStore } from './services/worker/worker-task-store'
 import { WorkerAuth } from './services/worker/worker-auth'
@@ -441,6 +448,12 @@ app.whenReady().then(() => {
   const workerAuth = new WorkerAuth(secretStore)
   let workerService: WorkerService | undefined
   let workerMcpServer: WorkerMcpServer | undefined
+  const remoteConfigStore = new RemoteConfigStore()
+  const remoteRequestStore = new RemoteRequestStore()
+  const remoteBridgeAuth = new RemoteBridgeAuth(secretStore)
+  const remoteIdentityStore = new RemoteIdentityStore()
+  let remoteService: RemoteService | undefined
+  let remoteHttpServer: RemoteHttpServer | undefined
   const fileService = new FileService()
   // Git 面板：服务只碰项目根，偏好独立落在 git.json，提交信息生成复用已有渠道。
   const gitPrefs = new GitPrefsStore()
@@ -923,6 +936,31 @@ app.whenReady().then(() => {
       console.warn('[WorkerMcp] failed to sync server', error)
     }
   }
+  // 移动远控：本机接口窄适配 WorkerService；默认关闭，无 Bridge 时不监听。
+  remoteService = new RemoteService({
+    configStore: remoteConfigStore,
+    requests: remoteRequestStore,
+    auth: remoteBridgeAuth,
+    identity: remoteIdentityStore,
+    worker: workerService,
+    serverStatus: () =>
+      remoteHttpServer?.status() ?? {
+        running: false,
+        address: `http://127.0.0.1:${remoteConfigStore.getConfig().port}/remote`,
+      },
+    onChanged: () => broadcastRemoteChanged(),
+  })
+  remoteHttpServer = new RemoteHttpServer(remoteService)
+  const syncRemoteServer = async (): Promise<void> => {
+    if (!remoteHttpServer) return
+    const config = remoteConfigStore.getConfig()
+    try {
+      if (config.enabled) await remoteHttpServer.start(config.port)
+      else await remoteHttpServer.stop()
+    } catch (error) {
+      console.warn('[Remote] failed to sync server', error)
+    }
+  }
   runtime.onHostRequest(async (request) => {
     switch (request.method) {
       case 'webSearch':
@@ -1338,6 +1376,13 @@ app.whenReady().then(() => {
   void syncWorkerServer()
   app.on('will-quit', () => {
     void workerMcpServer?.stop()
+  })
+
+  // 移动远控：IPC 与本机远程接入服务；启动时按已保存配置决定是否监听。
+  registerRemoteIpc(remoteService, syncRemoteServer)
+  void syncRemoteServer()
+  app.on('will-quit', () => {
+    void remoteHttpServer?.stop()
   })
 
   // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。

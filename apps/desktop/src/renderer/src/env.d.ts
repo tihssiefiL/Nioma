@@ -137,6 +137,10 @@ import type {
   UiBootstrap,
   UiPrefs,
   UiPrefsPatch,
+  RemoteBridgeCreateResult,
+  RemoteConfigSnapshot,
+  RemoteDeviceUpdateInput,
+  RemotePairingConfirmInput,
   WorkerAccessSnapshot,
   WorkerClient,
   WorkerConfigSnapshot,
@@ -360,6 +364,18 @@ declare global {
         cancelTask(taskId: string): Promise<WorkerTask>
         retryTask(taskId: string): Promise<WorkerTask>
         onAccess(listener: (snapshot: WorkerAccessSnapshot) => void): () => void
+        onChanged(listener: () => void): () => void
+      }
+      remote: {
+        status(): Promise<RemoteConfigSnapshot>
+        saveConfig(config: unknown): Promise<RemoteConfigSnapshot>
+        startPairing(): Promise<RemoteConfigSnapshot>
+        cancelPairing(): Promise<RemoteConfigSnapshot>
+        confirmPairing(input: RemotePairingConfirmInput): Promise<RemoteConfigSnapshot>
+        updateDevice(input: RemoteDeviceUpdateInput): Promise<RemoteConfigSnapshot>
+        revokeDevice(deviceId: string): Promise<RemoteConfigSnapshot>
+        createBridge(name?: string): Promise<RemoteBridgeCreateResult>
+        revokeBridge(bridgeId: string): Promise<RemoteConfigSnapshot>
         onChanged(listener: () => void): () => void
       }
       session: {
