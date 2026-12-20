@@ -426,6 +426,27 @@ describe('write-scope detection', () => {
     },
   )
 
+  itPosix('asks for a delete of an existing file outside the granted root', () => {
+    const granted = mkdtempSync(join(process.cwd(), '.nioma-grant-'))
+    const outside = mkdtempSync(join(process.cwd(), '.nioma-outside-'))
+    const target = join(outside, 'existing.png')
+    writeFileSync(target, 'x')
+    try {
+      // 文件已存在时 access(W_OK) 可能仍为真；删除命令必须按父目录探测，
+      // 否则沙箱会在执行时才报 Operation not permitted。
+      const blocked = findBlockedWriteScopes(`rm ${target}`, granted, [granted], [granted])
+      expect(blocked).toHaveLength(1)
+      expect(blocked[0]?.root).toBe(outside)
+      expect(blocked[0]?.blocked).toEqual([target])
+
+      // 同一路径改用只读命令不触发
+      expect(findBlockedWriteScopes(`ls ${target}`, granted, [granted], [granted])).toEqual([])
+    } finally {
+      rmSync(granted, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
   it.skipIf(process.platform !== 'darwin')(
     'never asks about a device sink a redirect names',
     () => {
