@@ -13868,6 +13868,40 @@ body.is-resizing .workspace {
   font-size: 12px;
 }
 
+.remote-diagnostics-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.remote-diagnostic {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.remote-diagnostic-result {
+  font-weight: 600;
+}
+
+.remote-diagnostic-result.is-ok {
+  color: var(--ok);
+}
+
+.remote-diagnostic-result.is-error,
+.remote-diagnostic-error {
+  color: var(--danger-text);
+}
+
 .remote-inline-form {
   display: flex;
   flex-wrap: wrap;

@@ -42,6 +42,7 @@ import {
   type RemotePairingRequest,
   type RemotePermission,
   type RemoteProjectSummary,
+  type RemoteRequestDiagnostic,
   type RemoteRequestEnvelope,
   type RemoteRpcResponse,
   type RemoteSubmitParams,
@@ -112,6 +113,9 @@ interface PairingSession {
   qr: RemotePairingQr
   failures: number
 }
+
+/** 调试摘要保留的最近请求条数（内存环形）。 */
+const DIAGNOSTIC_LIMIT = 50
 
 export interface RemoteBridgeStatus {
   running: boolean
@@ -193,6 +197,7 @@ export class RemoteService {
   private pairing: PairingSession | undefined
   private pending: RemotePairingRequest[] = []
   private readonly now: () => number
+  private readonly recentRequests: RemoteRequestDiagnostic[] = []
 
   constructor(private readonly deps: RemoteServiceDeps) {
     this.now = deps.now ?? (() => Date.now())
@@ -226,6 +231,7 @@ export class RemoteService {
       pendingPairings: this.pending.filter((request) => request.expiresAt > this.now()).map((r) => ({ ...r })),
       bridgeOnline: this.deps.configStore.anyBridgeOnline(this.now()),
       endpoints: this.deps.configStore.activeEndpoints(this.now()),
+      diagnostics: { recentRequests: this.recentRequests.map((entry) => ({ ...entry })) },
       availableProjects: projects.map((project) => ({ id: project.id, name: project.name })),
     }
   }
@@ -326,6 +332,35 @@ export class RemoteService {
 
   /** 手机通过 Bridge 发起的配对请求（尚未有设备身份，靠一次性配对码 + 新私钥签名证明）。 */
   submitPairRequest(input: RemotePairRequestParams): RemotePairRequestResult {
+    const startedAt = this.now()
+    const name = typeof input?.name === 'string' ? input.name.trim().slice(0, 60) : ''
+    try {
+      const result = this.submitPairRequestInternal(input)
+      this.recordDiagnostic({
+        at: startedAt,
+        method: 'pair',
+        ok: true,
+        ...(name ? { deviceName: name } : {}),
+        durationMs: Math.max(0, this.now() - startedAt),
+      })
+      return result
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const code = error instanceof RemoteError ? error.code : errorCodeOf(message)
+      this.recordDiagnostic({
+        at: startedAt,
+        method: 'pair',
+        ok: false,
+        ...(name ? { deviceName: name } : {}),
+        errorCode: code,
+        errorMessage: message.slice(0, 200),
+        durationMs: Math.max(0, this.now() - startedAt),
+      })
+      throw error
+    }
+  }
+
+  private submitPairRequestInternal(input: RemotePairRequestParams): RemotePairRequestResult {
     this.prunePairing()
     const session = this.pairing
     if (!session) throw new RemoteError('REMOTE_PAIRING_INVALID', '配对码无效或已过期')
@@ -427,15 +462,47 @@ export class RemoteService {
   /* ------------------------------ 远程 RPC ------------------------------ */
 
   handleRpc(raw: unknown): RemoteRpcResponse {
+    const startedAt = this.now()
+    const input = (raw ?? {}) as Record<string, unknown>
+    const method = typeof input.method === 'string' ? input.method.slice(0, 64) : 'unknown'
+    const deviceId = typeof input.deviceId === 'string' ? input.deviceId.slice(0, 128) : undefined
+    const device = deviceId ? { deviceId, ...this.deviceNameOf(deviceId) } : {}
     try {
       const result = this.dispatchRpc(raw)
+      this.recordDiagnostic({
+        at: startedAt,
+        method,
+        ok: true,
+        ...device,
+        durationMs: Math.max(0, this.now() - startedAt),
+      })
       return { ok: true, result }
     } catch (error) {
-      if (error instanceof RemoteError) return { ok: false, error: { code: error.code, message: error.message } }
       const message = error instanceof Error ? error.message : String(error)
-      const code = errorCodeOf(message)
+      const code = error instanceof RemoteError ? error.code : errorCodeOf(message)
+      this.recordDiagnostic({
+        at: startedAt,
+        method,
+        ok: false,
+        ...device,
+        errorCode: code,
+        errorMessage: message.slice(0, 200),
+        durationMs: Math.max(0, this.now() - startedAt),
+      })
       return { ok: false, error: { code, message } }
     }
+  }
+
+  private recordDiagnostic(entry: RemoteRequestDiagnostic): void {
+    this.recentRequests.unshift(entry)
+    if (this.recentRequests.length > DIAGNOSTIC_LIMIT) {
+      this.recentRequests.length = DIAGNOSTIC_LIMIT
+    }
+  }
+
+  private deviceNameOf(deviceId: string): { deviceName?: string } {
+    const name = this.deps.configStore.getDevice(deviceId)?.name
+    return name ? { deviceName: name } : {}
   }
 
   private dispatchRpc(raw: unknown): unknown {

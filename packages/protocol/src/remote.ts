@@ -176,6 +176,24 @@ export interface RemoteDeviceUpdateInput {
   permissions?: RemotePermission[]
 }
 
+/** 最近一次远程请求（RPC 或配对）的诊断摘要：只记方法、结果、错误与耗时，不含参数/正文/密钥。 */
+export interface RemoteRequestDiagnostic {
+  at: number
+  /** RPC 方法名，或 `pair`（配对请求）。 */
+  method: string
+  ok: boolean
+  deviceId?: string
+  deviceName?: string
+  errorCode?: string
+  errorMessage?: string
+  durationMs: number
+}
+
+export interface RemoteDiagnostics {
+  /** 最近请求，新的在前，最多 50 条（仅内存，不落盘）。 */
+  recentRequests: RemoteRequestDiagnostic[]
+}
+
 export interface RemoteConfigSnapshot {
   config: RemoteConfig
   /** 是否正在监听（enabled 且本机服务已起）。 */
@@ -194,6 +212,8 @@ export interface RemoteConfigSnapshot {
   bridgeOnline: boolean
   /** Bridge 最近心跳上报的直连端点（局域网 / Tailscale）；无 Bridge 时为空。 */
   endpoints: RemoteBridgeEndpoint[]
+  /** 调试摘要：最近请求的结果与错误；心跳/端点/配对状态可从本快照其他字段读取。 */
+  diagnostics: RemoteDiagnostics
   /** 可供设备授权的项目（当前 Worker 已授权且仍存在）。 */
   availableProjects: Array<{ id: string; name: string }>
 }

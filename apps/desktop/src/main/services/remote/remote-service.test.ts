@@ -875,3 +875,35 @@ describe('remote pair status and bridge endpoints', () => {
     expect(service.snapshot().endpoints).toEqual([])
   })
 })
+
+describe('remote diagnostics', () => {
+  it('records recent requests with result, device and duration but without params', () => {
+    const { service } = makeService()
+    const { deviceId, key } = pairDevice(service, '手机', { projectIds: ['p1'] })
+    service.saveConfig({ enabled: true, port: 17891 })
+    rpc(service, key, deviceId, 'hello')
+    rpc(service, key, 'rd-unknown', 'hello')
+
+    const entries = service.snapshot().diagnostics.recentRequests
+    expect(entries[0]).toMatchObject({
+      method: 'hello',
+      ok: false,
+      deviceId: 'rd-unknown',
+      errorCode: 'REMOTE_DEVICE_UNKNOWN',
+    })
+    expect(entries[1]).toMatchObject({ method: 'hello', ok: true, deviceId, deviceName: '手机' })
+    expect(typeof entries[0]?.durationMs).toBe('number')
+    expect(entries.some((entry) => entry.method === 'pair' && entry.ok)).toBe(true)
+
+    const serialized = JSON.stringify(service.snapshot().diagnostics)
+    expect(serialized).not.toContain('signature')
+    expect(serialized).not.toContain('params')
+  })
+
+  it('keeps at most 50 recent requests', () => {
+    const { service } = makeService()
+    const key = phoneKeyPair()
+    for (let i = 0; i < 60; i += 1) rpc(service, key, 'rd-unknown', 'hello')
+    expect(service.snapshot().diagnostics.recentRequests).toHaveLength(50)
+  })
+})

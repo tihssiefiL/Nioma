@@ -44,6 +44,33 @@ function permissionOptions() {
   }))
 }
 
+/** 调试摘要文本：只包含心跳/端点/配对状态与请求结果，不含任务正文、参数与密钥。 */
+function debugSummary(snapshot: RemoteConfigSnapshot): string {
+  const iso = (at: number): string => new Date(at).toISOString()
+  const lines: string[] = [
+    `远程服务：${snapshot.running ? '监听中' : '未监听'} ${snapshot.address}${snapshot.error ? `（${snapshot.error}）` : ''}`,
+    `Bridge：${snapshot.bridgeOnline ? '在线' : '离线'}，凭据 ${snapshot.bridges.length} 个`,
+    ...snapshot.bridges.map(
+      (bridge) =>
+        `  - ${bridge.name} (${bridge.id})：${bridge.lastUsedAt ? iso(bridge.lastUsedAt) : '尚未连接'}`,
+    ),
+    `端点：${snapshot.endpoints.length} 个`,
+    ...snapshot.endpoints.map(
+      (endpoint) => `  - [${endpoint.kind}] ${endpoint.url} 证书指纹=${endpoint.certFingerprint}`,
+    ),
+    `配对：${snapshot.pairing ? `有效至 ${iso(snapshot.pairing.expiresAt)}` : '无'}；待确认 ${snapshot.pendingPairings.length} 个`,
+    ...snapshot.pendingPairings.map(
+      (request) => `  - ${request.name} ${request.fingerprint} 有效期至 ${iso(request.expiresAt)}`,
+    ),
+    `最近请求（${snapshot.diagnostics.recentRequests.length} 条）：`,
+    ...snapshot.diagnostics.recentRequests.map(
+      (item) =>
+        `  ${iso(item.at)} ${item.ok ? 'OK' : 'ERR'} ${item.method} ${item.deviceName ?? item.deviceId ?? '-'} ${item.durationMs}ms${item.errorCode ? ` ${item.errorCode} ${item.errorMessage ?? ''}` : ''}`,
+    ),
+  ]
+  return lines.join('\n')
+}
+
 /**
  * 设置 → 远程连接（移动远控接入层）。
  *
@@ -502,6 +529,77 @@ export function RemotePanel(): React.JSX.Element {
             ))}
           </ul>
         )}
+      </section>
+
+      <section className="settings-block">
+        <header className="settings-block-header">
+          <div>
+            <h2>调试信息</h2>
+            <p className="muted">
+              排查连接问题：展示 Bridge 心跳、端点、配对状态与最近请求的方法、结果、错误码、耗时；不包含任务正文、请求参数与密钥。
+            </p>
+          </div>
+        </header>
+        <div className="worker-kv">
+          <div className="worker-kv-row">
+            <span className="worker-kv-label">Bridge 心跳</span>
+            <span className="worker-kv-value">
+              {snapshot.bridges.length === 0
+                ? '未创建 Bridge 凭据'
+                : snapshot.bridgeOnline
+                  ? '在线'
+                  : '离线'}
+              {snapshot.bridges.map((bridge) => (
+                <span key={bridge.id} className="muted">
+                  {bridge.name}：{bridge.lastUsedAt ? `最近使用 ${formatAt(bridge.lastUsedAt)}` : '尚未连接'}
+                </span>
+              ))}
+            </span>
+          </div>
+          <div className="worker-kv-row">
+            <span className="worker-kv-label">配对状态</span>
+            <span className="worker-kv-value">
+              {snapshot.pairing
+                ? `配对码有效至 ${formatTime(snapshot.pairing.expiresAt)}`
+                : '没有有效配对码'}
+              {`；待确认请求 ${snapshot.pendingPairings.length} 个`}
+            </span>
+          </div>
+          <div className="worker-kv-row">
+            <span className="worker-kv-label">Bridge 端点</span>
+            <span className="worker-kv-value">
+              {snapshot.endpoints.length === 0 ? '无' : `${snapshot.endpoints.length} 个（见上方地址）`}
+            </span>
+          </div>
+        </div>
+        {snapshot.diagnostics.recentRequests.length === 0 ? (
+          <p className="muted">还没有远程请求记录。</p>
+        ) : (
+          <ul className="remote-diagnostics-list">
+            {snapshot.diagnostics.recentRequests.map((item, index) => (
+              <li key={`${item.at}-${index}`} className="remote-diagnostic">
+                <span className="muted">{formatTime(item.at)}</span>
+                <span className={`remote-diagnostic-result${item.ok ? ' is-ok' : ' is-error'}`}>
+                  {item.ok ? '成功' : '失败'}
+                </span>
+                <code>{item.method}</code>
+                <span className="muted">{item.deviceName ?? item.deviceId ?? '未识别设备'}</span>
+                {!item.ok && item.errorCode ? (
+                  <code className="remote-diagnostic-error">
+                    {item.errorCode}
+                    {item.errorMessage ? `：${item.errorMessage}` : ''}
+                  </code>
+                ) : null}
+                <span className="muted">{item.durationMs} ms</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="remote-actions">
+          <Button variant="ghost" onClick={() => void copy(debugSummary(snapshot), '调试信息')}>
+            复制调试信息
+          </Button>
+        </div>
       </section>
 
       {bridgeToken ? (
