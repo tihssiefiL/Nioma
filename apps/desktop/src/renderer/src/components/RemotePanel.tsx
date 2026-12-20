@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { QRCodeSVG } from 'qrcode.react'
 import {
   DEFAULT_REMOTE_PERMISSIONS,
   REMOTE_PERMISSIONS,
@@ -419,8 +420,35 @@ export function RemotePanel(): React.JSX.Element {
             </p>
           </div>
         </header>
+        {!snapshot.pairing && snapshot.endpoints.length === 0 ? (
+          <p className="muted remote-note">
+            当前还没有 Bridge 上报的直连地址：请先启动 desktop-bridge 并确认状态为在线，再生成配对二维码；否则手机扫码后会提示没有连接地址。
+          </p>
+        ) : null}
         {snapshot.pairing ? (
           <div className="remote-pairing">
+            <div className="remote-qr-row">
+              <div className="remote-qr" role="img" aria-label="配对二维码">
+                <QRCodeSVG
+                  value={JSON.stringify(snapshot.pairing)}
+                  size={220}
+                  marginSize={2}
+                  level="M"
+                  bgColor="#ffffff"
+                  fgColor="#000000"
+                  title="配对二维码"
+                />
+              </div>
+              <div className="remote-qr-hint">
+                <p>用手机 App「扫码配对电脑」扫描左侧二维码。</p>
+                <p className="muted">二维码 5 分钟内有效且只能使用一次，不含长期凭据。</p>
+                {snapshot.pairing.endpoints?.length === 0 ? (
+                  <div className="alert">
+                    这个配对码里还没有 Bridge 直连地址：请先启动 desktop-bridge 并确认状态为在线，再重新生成配对码；否则手机扫码后会提示没有连接地址。
+                  </div>
+                ) : null}
+              </div>
+            </div>
             <div className="worker-kv">
               <div className="worker-kv-row">
                 <span className="worker-kv-label">配对码</span>

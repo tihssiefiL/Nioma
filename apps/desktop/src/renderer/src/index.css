@@ -13902,6 +13902,40 @@ body.is-resizing .workspace {
   color: var(--danger-text);
 }
 
+.remote-qr-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.remote-qr {
+  display: inline-flex;
+  padding: 10px;
+  background: #ffffff;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  line-height: 0;
+}
+
+.remote-qr-hint {
+  display: flex;
+  flex: 1 1 220px;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.remote-qr-hint p {
+  margin: 0;
+}
+
+.remote-qr-hint .alert {
+  margin-top: 4px;
+}
+
 .remote-inline-form {
   display: flex;
   flex-wrap: wrap;
