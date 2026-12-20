@@ -33,6 +33,7 @@ export type SettingsSection =
   | 'analysis'
   | 'skills'
   | 'schedule'
+  | 'plugins'
   | 'about'
   | 'usage'
   | 'disk'

@@ -6688,6 +6688,19 @@ body.is-resizing .workspace {
   display: flex;
   height: 100vh;
   overflow: hidden;
+  /* 进出设置页 / 插件中心的过渡：轻淡入即可，配合侧栏切换的层级感。 */
+  animation: settings-fade-in 160ms ease-out;
+}
+
+@keyframes settings-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .settings-nav {
@@ -12676,21 +12689,6 @@ body.is-resizing .workspace {
 /* ==========================================================================
    Plugin center · cards / import preview / detail drawer / composer picker
    ========================================================================== */
-
-.plugin-center-page {
-  min-width: 0;
-}
-
-.plugin-center-nav {
-  width: 236px;
-  flex: 0 0 236px;
-}
-
-.plugin-center-nav-note {
-  margin: 0 6px;
-  font-size: 12px;
-  line-height: 1.65;
-}
 
 .plugin-center-content {
   padding-bottom: 48px;

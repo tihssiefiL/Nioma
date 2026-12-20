@@ -81,6 +81,7 @@ describe('buildSectionGroups', () => {
       'experts',
       'analysis',
       'schedule',
+      'plugins',
       'usage',
       'disk',
       'environment',
@@ -224,7 +225,7 @@ describe('unsaved form guard', () => {
     await screen.findByText('还没有配置渠道。')
     await openDirtyChannelForm()
 
-    fireEvent.click(screen.getByRole('button', { name: '← 返回对话' }))
+    fireEvent.click(screen.getByRole('button', { name: '← 返回对话 (Esc)' }))
     await screen.findByText('放弃未保存的修改？')
     expect(onBack).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: '放弃修改' }))

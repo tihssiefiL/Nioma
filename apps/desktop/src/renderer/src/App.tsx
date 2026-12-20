@@ -46,7 +46,6 @@ import { QuitExitGuard } from './components/QuitExitGuard'
 import { TaskCenter } from './components/TaskCenter'
 import { SessionList } from './components/SessionList'
 import { SettingsView } from './components/SettingsView'
-import { PluginCenter } from './components/plugins/PluginCenter'
 import { SidePanel } from './components/SidePanel'
 import { WorkspaceStatusBar } from './components/WorkspaceStatusBar'
 import { TerminalDock } from './components/TerminalDock'
@@ -56,7 +55,6 @@ import { useAppCommands } from './lib/app-commands'
 import { startupUpdateTarget, useStartupUpdateCheck } from './lib/startup-update'
 import { subscribeAgentEvents } from './lib/agent-events'
 import { applyTheme, resolveTheme, systemPrefersDark, watchSystemTheme } from './lib/theme'
-import { PluginsIcon } from './ui/icons'
 import { ConfirmHost, NotificationHost, Tooltip } from './ui'
 import { playTaskCue, type TaskCue } from './lib/task-sound'
 
@@ -429,11 +427,10 @@ export function App(): React.JSX.Element {
   // 红点角标：有新版时「设置」齿轮亮红点，进过一次关于页即熄灭（见 SettingsView）。
   const showUpdateBadge = useAtomValue(updateBadgeAtom)
 
-  // 设置页与插件中心是整页视图：隐藏侧栏与主内容区，但保留终端 xterm 实例和
+  // 设置页是整页视图：隐藏侧栏与主内容区，但保留终端 xterm 实例和
   // 事件订阅，返回对话时仍可操作原来的标签。
   const settingsOpen = view === 'settings'
-  const pluginsOpen = view === 'plugins'
-  const fullViewOpen = settingsOpen || pluginsOpen
+  const fullViewOpen = settingsOpen
   return (
     <div
       className="app"
@@ -441,8 +438,6 @@ export function App(): React.JSX.Element {
     >
       {settingsOpen ? (
         <SettingsView onBack={() => setView('chat')} />
-      ) : pluginsOpen ? (
-        <PluginCenter onClose={() => setView('chat')} />
       ) : (
         <aside className="sidebar">
         <ResizeHandle
@@ -498,16 +493,6 @@ export function App(): React.JSX.Element {
         <SessionList />
 
         <div className="sidebar-footer">
-          <Tooltip label="插件中心">
-            <button
-              type="button"
-              className="icon-button"
-              aria-label="插件中心"
-              onClick={() => setView('plugins')}
-            >
-              <PluginsIcon />
-            </button>
-          </Tooltip>
           <Tooltip label="设置 (⌘,)">
             <button
               type="button"

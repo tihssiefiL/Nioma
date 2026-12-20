@@ -7,7 +7,7 @@ import type {
   PluginSnapshot,
   ProjectInfo,
 } from '@nioma/protocol'
-import { Button, Input, Upload, notify } from '../../ui'
+import { Input, Upload, notify } from '../../ui'
 import {
   applyPluginSnapshotAtom,
   pluginSnapshotAtom,
@@ -61,18 +61,13 @@ function matchesFilter(plugin: PluginInfo, filter: PluginFilter): boolean {
   }
 }
 
-export interface PluginCenterProps {
-  /** 返回对话（关闭插件中心）。 */
-  onClose: () => void
-}
-
 /**
- * 插件中心整页：安装/启停/配置/权限/生效范围的统一入口。
+ * 设置页「扩展 → 插件」分区面板：安装/启停/配置/权限/生效范围的统一入口。
  *
  * 导入是「校验预览 → 确认安装」两步：文件或目录先走 previewImport 只读
  * 校验，用户在预览弹层确认后才调用 install 落盘；取消不会写任何文件。
  */
-export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element {
+export function PluginCenterPanel(): React.JSX.Element {
   const snapshotState = useAtomValue(pluginSnapshotAtom)
   const applySnapshot = useSetAtom(applyPluginSnapshotAtom)
   const refreshPlugins = useSetAtom(refreshPluginsAtom)
@@ -253,25 +248,8 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
   const failedInitialLoad = !loaded && loadError !== ''
 
   return (
-    <div className="settings-page plugin-center-page">
-      <aside className="settings-nav plugin-center-nav">
-        <div className="titlebar-drag" aria-hidden="true" />
-        <Button variant="ghost" className="ghost settings-back" onClick={onClose}>
-          <span className="back-arrow">←</span> 返回对话
-        </Button>
-        <h1>插件</h1>
-        <p className="muted plugin-center-nav-note">
-          插件把技能、快捷指令、配置模板与受控 MCP 服务打包分发。全局启用后可做项目覆盖，
-          也能在单个会话中指定；Chat 模式不加载插件能力。
-        </p>
-      </aside>
-
-      <div className="settings-main">
-        <header className="settings-content-header">
-          <span className="settings-content-title">插件中心</span>
-        </header>
-
-        <div className="settings-content plugin-center-content">
+    <>
+      <div className="settings-content plugin-center-content">
           <header className="plugin-center-head">
             <div>
               <h2>插件中心</h2>
@@ -448,8 +426,6 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
             )}
           </div>
         </div>
-      </div>
-
       <PluginImportModal
         preview={preview}
         projects={projects}
@@ -462,6 +438,6 @@ export function PluginCenter({ onClose }: PluginCenterProps): React.JSX.Element 
         onClose={() => setDetail(null)}
         onCloned={() => void refresh()}
       />
-    </div>
+    </>
   )
 }

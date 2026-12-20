@@ -1,4 +1,5 @@
 import { Button } from '../ui'
+import { useDismissLayer } from '../ui/hooks'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { useEffect } from 'react'
 import {
@@ -18,6 +19,7 @@ import { MemoryPanel } from './MemoryPanel'
 import { ShortcutsPanel } from './ShortcutsPanel'
 import { SkillsPanel } from './SkillsPanel'
 import { SchedulePanel } from './SchedulePanel'
+import { PluginCenterPanel } from './plugins/PluginCenter'
 import { DiagnosticsPanel } from './DiagnosticsPanel'
 import { DiskPanel } from './DiskPanel'
 import { UsagePanel } from './UsagePanel'
@@ -58,6 +60,12 @@ const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: 
       { id: 'experts', label: '专家' },
       { id: 'analysis', label: '需求分析' },
       { id: 'schedule', label: '定时任务' },
+    ],
+  },
+  {
+    label: '扩展',
+    items: [
+      { id: 'plugins', label: '插件' },
     ],
   },
   {
@@ -122,6 +130,10 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
     leave()
   }
 
+  // Esc 返回对话。走共用的层级栈：弹窗 / 菜单 / 快捷键录制开着时它们在上面，
+  // Esc 先关它们；只有在设置页本身是最上层时才会退出。
+  useDismissLayer(true, () => void guardedLeave(onBack))
+
   return (
     <div className="settings-page">
       <aside className="settings-nav">
@@ -131,7 +143,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
           className="ghost settings-back"
           onClick={() => void guardedLeave(onBack)}
         >
-          <span className="back-arrow">←</span> 返回对话
+          <span className="back-arrow">←</span> 返回对话 (Esc)
         </Button>
         <h1>设置</h1>
         <div className="settings-nav-scroll">
@@ -185,6 +197,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
           {section === 'analysis' ? <AnalysisBudgetPanel /> : null}
           {section === 'skills' ? <SkillsPanel /> : null}
           {section === 'schedule' ? <SchedulePanel /> : null}
+          {section === 'plugins' ? <PluginCenterPanel /> : null}
           {section === 'about' ? <AboutPanel /> : null}
           {section === 'usage' ? <UsagePanel /> : null}
           {section === 'disk' ? <DiskPanel /> : null}

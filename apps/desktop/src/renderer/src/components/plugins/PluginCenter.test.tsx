@@ -21,7 +21,7 @@ import { activeSessionIdAtom } from '../../atoms/session-atoms'
 import { draftsAtom } from '../../atoms/ui-atoms'
 import { destroyNotifications } from '../../ui'
 import { confirmRequestAtom } from '../../ui/Modal'
-import { PluginCenter } from './PluginCenter'
+import { PluginCenterPanel } from './PluginCenter'
 
 const project: ProjectInfo = {
   id: 'p1',
@@ -217,7 +217,7 @@ describe('PluginCenter list', () => {
       enabled: false,
     })
     installBridge({ list: async () => snapshot([builtin, local, disabled]) })
-    render(<PluginCenter onClose={vi.fn()} />)
+    render(<PluginCenterPanel />)
 
     expect(await screen.findByText('代码审查')).toBeTruthy()
     expect(screen.getByText('周报助手')).toBeTruthy()
@@ -258,7 +258,7 @@ describe('PluginCenter list', () => {
         return snapshot([])
       },
     })
-    render(<PluginCenter onClose={vi.fn()} />)
+    render(<PluginCenterPanel />)
     expect(await screen.findByText(/读取插件列表失败：plugin:list 失败/)).toBeTruthy()
 
     failing = false
@@ -279,7 +279,7 @@ describe('PluginCenter list', () => {
       list: async () => snapshot([before]),
       disable: async () => snapshot([after]),
     })
-    render(<PluginCenter onClose={vi.fn()} />)
+    render(<PluginCenterPanel />)
 
     fireEvent.click(await screen.findByLabelText('启用插件 演示插件'))
     await waitFor(() => expect(plugins.disable).toHaveBeenCalledWith('com.acme.demo'))
@@ -294,7 +294,7 @@ describe('PluginCenter import', () => {
       list: async () => snapshot([]),
       install: async () => snapshot([installed]),
     })
-    const { container } = render(<PluginCenter onClose={vi.fn()} />)
+    const { container } = render(<PluginCenterPanel />)
     await screen.findByText('还没有可用的插件。')
 
     const input = container.querySelector('input[type="file"]') as HTMLInputElement
@@ -358,7 +358,7 @@ describe('PluginCenter import', () => {
       hasSecrets: false,
     }
     const { plugins } = installBridge({ previewImport: async () => builtinPreview })
-    const { container } = render(<PluginCenter onClose={vi.fn()} />)
+    const { container } = render(<PluginCenterPanel />)
 
     const input = container.querySelector('input[type="file"]') as HTMLInputElement
     fireEvent.change(input, {
@@ -387,7 +387,7 @@ describe('PluginCenter import', () => {
       pickDirectory: async () => '/tmp/my-plugin',
       previewImport: async () => directoryPreview,
     })
-    render(<PluginCenter onClose={vi.fn()} />)
+    render(<PluginCenterPanel />)
 
     fireEvent.click(screen.getByRole('button', { name: '导入本地目录' }))
     expect(await screen.findByRole('dialog', { name: '导入插件' })).toBeTruthy()
@@ -407,7 +407,7 @@ describe('PluginCenter import', () => {
       list: async () => snapshot([plugin]),
       get: async () => detail,
     })
-    render(<PluginCenter onClose={vi.fn()} />)
+    render(<PluginCenterPanel />)
 
     fireEvent.click(await screen.findByRole('button', { name: '查看插件 演示插件 详情' }))
     const drawer = await screen.findByRole('dialog', { name: '演示插件' })
@@ -443,7 +443,7 @@ describe('项目里发现的插件', () => {
       discover: async () => [source],
       previewImport: async () => preview,
     })
-    render(<PluginCenter onClose={vi.fn()} />)
+    render(<PluginCenterPanel />)
 
     const region = await screen.findByRole('region', { name: '项目里发现的插件' })
     expect(within(region).getByText('演示插件')).toBeTruthy()
@@ -470,7 +470,7 @@ describe('项目里发现的插件', () => {
       list: async () => snapshot([]),
       discover: async () => [broken],
     })
-    render(<PluginCenter onClose={vi.fn()} />)
+    render(<PluginCenterPanel />)
 
     const region = await screen.findByRole('region', { name: '项目里发现的插件' })
     expect(within(region).getByText(/校验失败：PLUGIN_MANIFEST_INVALID/)).toBeTruthy()
@@ -486,7 +486,7 @@ describe('项目里发现的插件', () => {
       discover: async () => [source],
       previewImport: async () => ({ ...preview, previousPermissions: { workspace: ['read'] } }),
     })
-    render(<PluginCenter onClose={vi.fn()} />)
+    render(<PluginCenterPanel />)
 
     const region = await screen.findByRole('region', { name: '项目里发现的插件' })
     fireEvent.click(within(region).getByRole('button', { name: '导入' }))
@@ -499,7 +499,7 @@ describe('项目里发现的插件', () => {
 
   it('hides the section when nothing is discovered', async () => {
     installBridge({ list: async () => snapshot([]) })
-    render(<PluginCenter onClose={vi.fn()} />)
+    render(<PluginCenterPanel />)
     await screen.findByText('还没有可用的插件。')
     expect(screen.queryByRole('region', { name: '项目里发现的插件' })).toBeNull()
   })
@@ -525,8 +525,8 @@ describe('创建插件入口', () => {
       session: { create, list: listSessions },
     })
     const store = getDefaultStore()
-    store.set(appViewAtom, 'plugins')
-    render(<PluginCenter onClose={vi.fn()} />)
+    store.set(appViewAtom, 'settings')
+    render(<PluginCenterPanel />)
 
     fireEvent.click(await screen.findByRole('button', { name: '创建插件' }))
 

@@ -916,8 +916,9 @@ try {
   await clickMenuItem(app, '设置…')
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ state: 'detached', timeout: 10_000 })
 
-  // --- 插件中心：整页视图、内置插件卡片与返回对话 ---------------------------
-  await page.getByRole('button', { name: '插件中心', exact: true }).click()
+  // --- 插件分区：设置页「扩展 → 插件」、内置插件卡片与返回对话 -------------
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: '插件', exact: true }).click()
   await page.getByRole('heading', { name: '插件中心', exact: true }).waitFor({ timeout: 10_000 })
   await page.locator('.plugin-card').first().waitFor({ timeout: 10_000 })
   const pluginCardCount = await page.locator('.plugin-card').count()
@@ -933,7 +934,7 @@ try {
   if ((await page.locator('.plugin-card', { hasText: '数据库助手' }).count()) < 1) {
     throw new Error('插件中心缺少内置插件「数据库助手」')
   }
-  await page.getByRole('button', { name: '← 返回对话', exact: true }).click()
+  await page.getByRole('button', { name: '← 返回对话 (Esc)', exact: true }).click()
   await page
     .getByRole('heading', { name: '插件中心', exact: true })
     .waitFor({ state: 'detached', timeout: 10_000 })

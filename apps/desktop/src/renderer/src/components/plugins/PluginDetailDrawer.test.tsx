@@ -343,7 +343,7 @@ describe('PluginDetailDrawer', () => {
       session: { create, list: vi.fn(async () => [created]) },
     })
     const store = getDefaultStore()
-    store.set(appViewAtom, 'plugins')
+    store.set(appViewAtom, 'settings')
     renderDrawer(vi.fn())
 
     const dialog = await screen.findByRole('dialog', { name: '代码审查' })
