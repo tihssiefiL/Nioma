@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useSetAtom } from 'jotai'
 import { QRCodeSVG } from 'qrcode.react'
 import {
   DEFAULT_REMOTE_PERMISSIONS,
@@ -11,6 +12,7 @@ import {
   type RemotePermission,
 } from '@nioma/protocol'
 import { Button, CheckboxGroup, Input, Modal, Switch, confirm, notify } from '../ui'
+import { settingsSectionAtom } from '../atoms/app-view-atoms'
 import { formatIpcError } from '../lib/ipc-error'
 
 function formatAt(at: number): string {
@@ -79,6 +81,7 @@ function debugSummary(snapshot: RemoteConfigSnapshot): string {
  * 手机 App、Bridge 与 Relay 在私有仓库。默认关闭，关闭时不监听任何远程端口。
  */
 export function RemotePanel(): React.JSX.Element {
+  const setSettingsSection = useSetAtom(settingsSectionAtom)
   const [snapshot, setSnapshot] = useState<RemoteConfigSnapshot | null>(null)
   const [portDraft, setPortDraft] = useState('')
   const [bridgeName, setBridgeName] = useState('')
@@ -589,7 +592,7 @@ export function RemotePanel(): React.JSX.Element {
           <div>
             <h2>已配对设备</h2>
             <p className="muted">
-              设备默认拥有查看、只读提交、取消自己提交的任务、普通审批与高危审批权限；高危项批准需长按确认，可按设备关闭。
+              设备默认拥有查看、只读提交、取消自己提交的任务、普通审批与高危审批权限；高危项批准需长按确认，可按设备关闭。可授权项目来自「外部接管」中启用的项目，新建项目需先在「外部接管」里勾选授权。
             </p>
           </div>
         </header>
@@ -761,8 +764,11 @@ export function RemotePanel(): React.JSX.Element {
             </div>
             <div className="worker-field">
               <span>授权项目</span>
+              <p className="muted">
+                可选项目来自「外部接管」已授权的项目；新建项目需先在「外部接管」里启用并勾选授权。
+              </p>
               {snapshot.availableProjects.length === 0 ? (
-                <p className="muted">当前没有可供授权的项目：先在「外部接管」里启用并勾选项目。</p>
+                <p className="muted">当前没有可供授权的项目。</p>
               ) : (
                 <CheckboxGroup
                   options={snapshot.availableProjects.map((project) => ({
@@ -773,6 +779,11 @@ export function RemotePanel(): React.JSX.Element {
                   onChange={setConfirmProjects}
                 />
               )}
+              <div className="remote-actions">
+                <Button variant="ghost" onClick={() => setSettingsSection('worker')}>
+                  去「外部接管」设置
+                </Button>
+              </div>
             </div>
             <div className="worker-field">
               <span>设备权限</span>
@@ -807,14 +818,26 @@ export function RemotePanel(): React.JSX.Element {
           <div className="schedule-form">
             <div className="worker-field">
               <span>授权项目</span>
-              <CheckboxGroup
-                options={snapshot.availableProjects.map((project) => ({
-                  value: project.id,
-                  label: project.name,
-                }))}
-                value={editProjects}
-                onChange={setEditProjects}
-              />
+              <p className="muted">
+                可选项目来自「外部接管」已授权的项目；新建项目需先在「外部接管」里启用并勾选授权。
+              </p>
+              {snapshot.availableProjects.length === 0 ? (
+                <p className="muted">当前没有可供授权的项目。</p>
+              ) : (
+                <CheckboxGroup
+                  options={snapshot.availableProjects.map((project) => ({
+                    value: project.id,
+                    label: project.name,
+                  }))}
+                  value={editProjects}
+                  onChange={setEditProjects}
+                />
+              )}
+              <div className="remote-actions">
+                <Button variant="ghost" onClick={() => setSettingsSection('worker')}>
+                  去「外部接管」设置
+                </Button>
+              </div>
             </div>
             <div className="worker-field">
               <span>设备权限</span>
