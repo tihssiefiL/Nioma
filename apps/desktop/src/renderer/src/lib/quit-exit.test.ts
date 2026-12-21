@@ -6,6 +6,7 @@ import {
   quitConfirmProgress,
   quitHoldProgress,
   quitKeyLabel,
+  quitPromptLabel,
 } from './quit-exit'
 
 const plainCmdQ = { metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: 'q' }
@@ -70,6 +71,14 @@ describe('quitKeyLabel', () => {
     expect(quitKeyLabel('darwin')).toBe('⌘Q')
     expect(quitKeyLabel('win32')).toBe('Ctrl+Q')
     expect(quitKeyLabel('linux')).toBe('Ctrl+Q')
+  })
+})
+
+describe('quitPromptLabel', () => {
+  it('matches the wording to the quit mode and key', () => {
+    expect(quitPromptLabel('confirm', '⌘Q')).toBe('再按一次 ⌘Q 退出')
+    expect(quitPromptLabel('hold', '⌘Q')).toBe('继续按住 ⌘Q 退出')
+    expect(quitPromptLabel('confirm', 'Ctrl+Q')).toBe('再按一次 Ctrl+Q 退出')
   })
 })
 

@@ -18,6 +18,11 @@ export function quitKeyLabel(platform: string): string {
   return platform === 'darwin' ? '⌘Q' : 'Ctrl+Q'
 }
 
+/** 退出提示文案：连按模式提示再按一次，长按模式提示继续按住。 */
+export function quitPromptLabel(mode: 'confirm' | 'hold', quitKey: string): string {
+  return mode === 'hold' ? `继续按住 ${quitKey} 退出` : `再按一次 ${quitKey} 退出`
+}
+
 /**
  * 退出确认的按键判定：必须恰好是 ⌘Q（macOS）/ Ctrl+Q（Windows、Linux）。
  *

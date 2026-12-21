@@ -8343,59 +8343,6 @@ body.is-resizing .workspace {
   border-radius: 0;
 }
 
-/* --- ⌘Q 退出提示（连按确认 / 长按） ------------------------------------- */
-
-/* 固定底部居中：按下 ⌘Q 后显示，连按模式画倒计时、长按模式画进度。 */
-.quit-exit {
-  position: fixed;
-  left: 50%;
-  bottom: 40px;
-  z-index: 200;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 220px;
-  padding: 12px 16px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--bg-card);
-  color: var(--text-secondary);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.36);
-  transform: translateX(-50%);
-  pointer-events: none;
-  animation: quit-exit-in 140ms ease-out;
-}
-
-.quit-exit-label {
-  font-size: 12px;
-  letter-spacing: 0.02em;
-}
-
-.quit-exit-track {
-  height: 4px;
-  overflow: hidden;
-  border-radius: 2px;
-  background: var(--bg-chip);
-}
-
-.quit-exit-fill {
-  display: block;
-  height: 100%;
-  border-radius: 2px;
-  background: var(--accent);
-}
-
-@keyframes quit-exit-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, 6px);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, 0);
-  }
-}
-
 /* 检索与导出：对话头部动作区。头部整块可拖动窗口，按钮必须显式排除。 */
 .chat-header-actions {
   display: flex;
