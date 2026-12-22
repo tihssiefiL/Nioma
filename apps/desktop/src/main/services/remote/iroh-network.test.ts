@@ -82,4 +82,24 @@ describe('iroh network', () => {
     expect(endpoint.close).toHaveBeenCalled()
     expect(network.snapshot().state).toBe('off')
   })
+
+  it('keeps accepting new connections after a transient accept error', async () => {
+    const service = serviceStub()
+    const conn = fakeConn('peer-2', () => [{ mode: 'relay' }])
+    const endpoint: IrohEndpointHandle = {
+      endpointId: 'desktop-id',
+      ticket: 'ticket',
+      bound: [],
+      accept: vi.fn()
+        .mockRejectedValueOnce(new Error('accept failed'))
+        .mockResolvedValueOnce(conn)
+        .mockImplementation(() => new Promise(() => {})),
+      close: vi.fn(async () => {}),
+    }
+    const network = new IrohNetwork(async () => endpoint, '/test', vi.fn())
+    await network.sync(service, true)
+    await vi.waitFor(() => expect(network.snapshot().peers?.length).toBe(1), { timeout: 3000 })
+    expect(network.snapshot().state).toBe('online')
+    expect(network.snapshot().peers?.[0]?.id).toBe('peer-2')
+  })
 })

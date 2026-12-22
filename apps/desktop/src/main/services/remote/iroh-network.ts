@@ -208,20 +208,25 @@ export class IrohNetwork {
   }
 
   private async receive(endpoint: IrohEndpointHandle, service: RemoteService, generation: number): Promise<void> {
-    try {
-      while (generation === this.generation) {
-        const conn = await endpoint.accept()
-        if (!conn) return
-        if (generation !== this.generation) {
-          conn.close()
-          return
-        }
-        this.track(conn, service, generation)
+    let failures = 0
+    while (generation === this.generation && this.endpoint === endpoint) {
+      let conn: IrohConn | null
+      try {
+        conn = await endpoint.accept()
+        failures = 0
+      } catch {
+        // 单次接受失败（对端半开、网络抖动）不能让网络层停止服务：短暂退避后继续接受新连接。
+        if (generation !== this.generation || this.endpoint !== endpoint) return
+        failures += 1
+        await new Promise((resolve) => setTimeout(resolve, Math.min(5000, 300 * failures)))
+        continue
       }
-    } catch {
-      if (generation === this.generation) {
-        this.setStatus({ state: 'error', error: 'Iroh 网络异常，请重新启用远程连接。' })
+      if (!conn) return
+      if (generation !== this.generation) {
+        conn.close()
+        return
       }
+      this.track(conn, service, generation)
     }
   }
 
