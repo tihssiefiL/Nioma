@@ -18,7 +18,7 @@ function snapshot(
     config: { enabled: true },
     running: true,
     desktopName: 'studio-mac',
-    tailscale: 'online',
+    network: 'online',
     identity: { fingerprint: 'desktop-fp', publicKey: 'desktop-pub' },
     devices: [],
     pairing,
@@ -78,9 +78,9 @@ describe('RemotePanel pairing QR', () => {
 
   it('omits the missing-bridge warning when the pairing payload includes endpoints', async () => {
     const endpoint: RemoteEndpoint = {
-      kind: 'tailscale',
-      url: 'https://100.70.1.20:17892',
-      certFingerprint: 'cert-fp',
+      kind: 'iroh',
+      endpointId: 'desktop-endpoint-id',
+      ticket: 'desktop-ticket',
     }
     installRemote(snapshot(pairing({ endpoints: [endpoint] }), [endpoint]))
     render(<RemotePanel />)
@@ -97,22 +97,6 @@ describe('RemotePanel pairing QR', () => {
     await screen.findByText(/请启用远程连接并等待电脑上线/)
     expect(screen.queryByLabelText('配对二维码')).toBeNull()
   })
-})
-
-it('shows Tailscale outside advanced settings and requires a device code check', async () => {
-  const snap = snapshot(null)
-  snap.pendingPairings = [{id: 'r', viaTailnet: true, sessionId: 'tn-test', name: '手机',
-    fingerprint: 'abcdefgh1234', publicKey: 'test', requestedAt: Date.now(), expiresAt: Date.now()+60000}]
-  installRemote(snap)
-  render(<RemotePanel />)
-  await screen.findByText('Tailscale')
-  expect(screen.queryByText('生成 Bridge 凭据')).toBeNull()
-  fireEvent.click(screen.getByText('确认配对'))
-  await screen.findByText(/手机核对码.*abcdefgh/)
-  const button = screen.getAllByText('确认配对').at(-1)?.closest('button')
-  expect(button?.disabled).toBe(true)
-  fireEvent.click(screen.getByText('我已确认手机上的核对码完全一致'))
-  expect(button?.disabled).toBe(false)
 })
 
 it('confirms pairing with only the device identity and unbinds without project or permission pickers', async () => {
@@ -148,15 +132,15 @@ it('confirms pairing with only the device identity and unbinds without project o
 
 it('shows each online phone connection as direct or relayed', async () => {
   const snap = snapshot(null, [], [
-    { name: 'nioma-phone', ip: '100.64.3.4', path: { mode: 'direct', addr: '192.168.1.8:41641' } },
-    { name: 'nioma-phone-1', ip: '100.64.3.5', path: { mode: 'relay', relay: 'hkg' } },
-    { name: 'nioma-phone-2', ip: '100.64.3.6', path: { mode: 'unknown' } },
+    { name: 'nioma-phone', id: 'a1b2c3d4e5f6a7b8', path: { mode: 'direct', addr: '192.168.1.8:41641' } },
+    { name: 'nioma-phone-1', id: 'b1b2c3d4e5f6a7b8', path: { mode: 'relay', addr: 'https://relay.example.' } },
+    { name: 'nioma-phone-2', id: 'c1b2c3d4e5f6a7b8', path: { mode: 'unknown' } },
   ])
   installRemote(snap)
   render(<RemotePanel />)
   await screen.findByText('手机线路')
-  expect(screen.getByText(/nioma-phone（100\.64\.3\.4）直连 192\.168\.1\.8:41641/)).toBeTruthy()
-  expect(screen.getByText(/中继（DERP hkg）/)).toBeTruthy()
+  expect(screen.getByText(/nioma-phone（a1b2c3d4）直连 192\.168\.1\.8:41641/)).toBeTruthy()
+  expect(screen.getByText(/nioma-phone-1（b1b2c3d4）中继 https:\/\/relay\.example\./)).toBeTruthy()
   expect(screen.getByText(/尚未建立连接/)).toBeTruthy()
 })
 

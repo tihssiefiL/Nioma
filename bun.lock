@@ -39,12 +39,12 @@
         "@earendil-works/pi-mcp": "1.10.0",
         "@mozilla/readability": "^0.6.0",
         "@nioma/protocol": "workspace:*",
+        "@number0/iroh": "2.0.0",
         "@xterm/addon-fit": "0.11.0",
         "@xterm/addon-search": "0.16.0",
         "@xterm/xterm": "6.0.0",
         "diff": "8.0.4",
         "fflate": "^0.8.4",
-        "koffi": "^3.5.1",
         "linkedom": "^0.18.15",
         "node-pty": "1.1.0",
         "qrcode.react": "^4.2.0",
@@ -193,46 +193,6 @@
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "https://registry.npmmirror.com/@jridgewell/trace-mapping/-/trace-mapping-0.3.31.tgz", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
-    "@koromix/koffi-android-arm64": ["@koromix/koffi-android-arm64@3.5.1", "", { "os": "android", "cpu": "arm64" }, "sha512-9SmF2Loz4vhZKLjS4bN7pj5q+d1sDjRzJd99QPHVu+lDVh7TEKbFl3ByFz81GagwDgHZ+cJzd77L6Uu+d883CQ=="],
-
-    "@koromix/koffi-android-x64": ["@koromix/koffi-android-x64@3.5.1", "", { "os": "android", "cpu": "x64" }, "sha512-pg3IC66VGprYxqhhno203EzLmkpVPCm5h5Y2L1WnRIL4U/NOIYxgQ2156R3o0tJjhm7vXzFruGwVZ+/ffC3pzg=="],
-
-    "@koromix/koffi-darwin-arm64": ["@koromix/koffi-darwin-arm64@3.5.1", "", { "os": "darwin", "cpu": "arm64" }, "sha512-zG+PeEzi0EKVWmN8dQZE8SYNmtrj95si2Lg5jqV+lh7QQDd4xTIAazkyS2iRTGMGpXfFNlvzC6V8nqND5ucZSA=="],
-
-    "@koromix/koffi-darwin-x64": ["@koromix/koffi-darwin-x64@3.5.1", "", { "os": "darwin", "cpu": "x64" }, "sha512-vM0VWeSvfMRwDlEd2X+/cAiroe5EYweHMJLfFLNRDehYJnZ/2XPBmTZtJDD+JJZbgB7uOTlmg4YVBMsdI91ZwQ=="],
-
-    "@koromix/koffi-freebsd-arm64": ["@koromix/koffi-freebsd-arm64@3.5.1", "", { "os": "freebsd", "cpu": "arm64" }, "sha512-sf7BV1avmqdPFU0ZtG4a+CrCJyjtJ8CYTjOLgeJIEh5wn34X/uolyPJ0HM7AQpR8eh7ufrhOMGx2NCAXvi2etA=="],
-
-    "@koromix/koffi-freebsd-ia32": ["@koromix/koffi-freebsd-ia32@3.5.1", "", { "os": "freebsd", "cpu": "ia32" }, "sha512-42txNGzZbk80NRUJ4OALX5DX/w7Xn88nyROb84qonwsd4A3stEmj9pZLPi9u5XlfgfjWpt26i1Gpt4Wj65u6NA=="],
-
-    "@koromix/koffi-freebsd-x64": ["@koromix/koffi-freebsd-x64@3.5.1", "", { "os": "freebsd", "cpu": "x64" }, "sha512-KGo2WGkP7Pv+m0Kuc56I8cfRFsgmUmKDJq+km6mkj9sj3+i3Raup42PJlJ8dDXZbBLdGtoTbzXdcxJdv4I4kAA=="],
-
-    "@koromix/koffi-linux-arm": ["@koromix/koffi-linux-arm@3.5.1", "", { "os": "linux", "cpu": "arm" }, "sha512-SWR3bbOt22u3+kPrxIo7i6bbt4viYKorr6IiXHXQ2CDsM74PB1ANby91e3RqKdriH4QW5dV4uxOaU45zOTxfQw=="],
-
-    "@koromix/koffi-linux-arm64": ["@koromix/koffi-linux-arm64@3.5.1", "", { "os": "linux", "cpu": "arm64" }, "sha512-8vw6pFLGK4qkdY5q4NiWPOFKs0sNTREkxdyi41EpCSusGEEPmCIdJ5bbGxviY4ccoE2+P5VHqFZbl+y6hqkQWA=="],
-
-    "@koromix/koffi-linux-ia32": ["@koromix/koffi-linux-ia32@3.5.1", "", { "os": "linux", "cpu": "ia32" }, "sha512-zH8fzOj7R1Aa2ZlPMGIYK4T7PhdzEY6nE6cNNqRGhvD9FA4sCMlYjuuveAF9tnREEBuHrUKpITyoYatoItIL6g=="],
-
-    "@koromix/koffi-linux-loong64": ["@koromix/koffi-linux-loong64@3.5.1", "", { "os": "linux", "cpu": "none" }, "sha512-6wm1ksHAIk3uIRrY/rodqu9p4sS573SWYDf4uRWqg/1twXpBpT1XHfCoJ9aYqPWvk26er1UyQUB3QGtPKrFE/A=="],
-
-    "@koromix/koffi-linux-ppc64": ["@koromix/koffi-linux-ppc64@3.5.1", "", { "os": "linux", "cpu": "ppc64" }, "sha512-/Z3IQjhEtD4EgIuqIS9AxP4/OCIywMXsZX2x6jTrrv1JlU+s9X3LVEuQsI5kUh9d92QBQ6kNy09o+fx5z3qKHg=="],
-
-    "@koromix/koffi-linux-riscv64": ["@koromix/koffi-linux-riscv64@3.5.1", "", { "os": "linux", "cpu": "none" }, "sha512-etfo9ETdwizSMbcQIPdurV/sI649HkX65EPGBL/eWWIYq928839QbBrQHbnBIjIkN7euI2fNZEWKFkcGwUJn9w=="],
-
-    "@koromix/koffi-linux-x64": ["@koromix/koffi-linux-x64@3.5.1", "", { "os": "linux", "cpu": "x64" }, "sha512-JgonkVeXsic592tPyo7SWPouzxYRUi3dwHZwa7YY+Vkji1IYhz5CtmRzu8OP2wEINinPi1LtNDsvpa0y+a8MwA=="],
-
-    "@koromix/koffi-openbsd-arm64": ["@koromix/koffi-openbsd-arm64@3.5.1", "", { "os": "openbsd", "cpu": "arm64" }, "sha512-aEt5RfpvAQujqoNbN3EqHPGYAnmB3SNyKqNlHhhuQ5lJ42mqikmonsTKrtsezoCRSbJkZ8DtdY46pkSepnSB1g=="],
-
-    "@koromix/koffi-openbsd-ia32": ["@koromix/koffi-openbsd-ia32@3.5.1", "", { "os": "openbsd", "cpu": "ia32" }, "sha512-wghRnmYxbpBOUBb4Rxbs0FIfgaDKrgBf3lSdv40jTzvIrXerdL4/awI/M0W6yhDd0tSIJXmB4mDJcFegqz6VnQ=="],
-
-    "@koromix/koffi-openbsd-x64": ["@koromix/koffi-openbsd-x64@3.5.1", "", { "os": "openbsd", "cpu": "x64" }, "sha512-CDE74dKKx012JfJtaCiBSrVGSR/SdSu8Ie4FeyM/f5jLlMyCtLjQrJQH42UKFVexotfoFBjm0652GqacvKJRfg=="],
-
-    "@koromix/koffi-win32-arm64": ["@koromix/koffi-win32-arm64@3.5.1", "", { "os": "win32", "cpu": "arm64" }, "sha512-C4KUSK9lwmug57dP22nKDt88+FE7pzVC4fMeZCMAbVW36Erta5I5avJpb5Lkt1i6I5Lh0hmJ0KMMc3OefZ0hTA=="],
-
-    "@koromix/koffi-win32-ia32": ["@koromix/koffi-win32-ia32@3.5.1", "", { "os": "win32", "cpu": "ia32" }, "sha512-/MrHkUUE5bhQeW1tSfBeOnF7BGYZ8v77nfLNDXEEhbjm92ZKBdBdKmA0t94IY/ULPh2c9SJzNCSSIm1C4jK5BA=="],
-
-    "@koromix/koffi-win32-x64": ["@koromix/koffi-win32-x64@3.5.1", "", { "os": "win32", "cpu": "x64" }, "sha512-bQum9wgEKRQKlMSRdbt2AMFO14SJLgOqKiJUdoQLwQXu1Qx9nbj8lAVezayDk68ZbSSI+CyXLQYp0PD2OI06yg=="],
-
     "@malept/cross-spawn-promise": ["@malept/cross-spawn-promise@2.0.0", "https://registry.npmmirror.com/@malept/cross-spawn-promise/-/cross-spawn-promise-2.0.0.tgz", { "dependencies": { "cross-spawn": "^7.0.1" } }, "sha512-1DpKU0Z5ThltBwjNySMC14g0CkbyhCaz9FkhxqNsZI6uAPJXFS8cMXlBKo26FJ8ZuW6S9GCMcR9IO5k2X5/9Fg=="],
 
     "@malept/flatpak-bundler": ["@malept/flatpak-bundler@0.4.0", "https://registry.npmmirror.com/@malept/flatpak-bundler/-/flatpak-bundler-0.4.0.tgz", { "dependencies": { "debug": "^4.1.1", "fs-extra": "^9.0.0", "lodash": "^4.17.15", "tmp-promise": "^3.0.2" } }, "sha512-9QOtNffcOF/c1seMCDnjckb3R9WHcG34tky+FHpNKKCW0wc/scYLwMtO+ptyGUfMW0/b/n4qRiALlaFHc9Oj7Q=="],
@@ -246,6 +206,36 @@
     "@nioma/protocol": ["@nioma/protocol@workspace:packages/protocol"],
 
     "@noble/hashes": ["@noble/hashes@1.8.0", "https://registry.npmmirror.com/@noble/hashes/-/hashes-1.8.0.tgz", {}, "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="],
+
+    "@number0/iroh": ["@number0/iroh@2.0.0", "", { "optionalDependencies": { "@number0/iroh-android-arm-eabi": "2.0.0", "@number0/iroh-android-arm64": "2.0.0", "@number0/iroh-darwin-arm64": "2.0.0", "@number0/iroh-darwin-x64": "2.0.0", "@number0/iroh-freebsd-arm64": "2.0.0", "@number0/iroh-freebsd-x64": "2.0.0", "@number0/iroh-linux-arm-gnueabihf": "2.0.0", "@number0/iroh-linux-arm-musleabihf": "2.0.0", "@number0/iroh-linux-arm64-gnu": "2.0.0", "@number0/iroh-linux-arm64-musl": "2.0.0", "@number0/iroh-linux-x64-gnu": "2.0.0", "@number0/iroh-linux-x64-musl": "2.0.0", "@number0/iroh-win32-arm64-msvc": "2.0.0", "@number0/iroh-win32-x64-msvc": "2.0.0" } }, "sha512-j5sVU1QjjbNFsR5R6S+Fx7ekbdqTTRI26857P46m7fz1nmzwe/JwhAWoJS17xVPzyq1rzlqdBQSbdsLCmjoPCA=="],
+
+    "@number0/iroh-android-arm-eabi": ["@number0/iroh-android-arm-eabi@2.0.0", "", { "os": "android", "cpu": "arm" }, "sha512-E6J1EckNj8bZd3OoDt/gDxsxvYsHJm82Kr6c3GFPlqewJqh0mQQK6Tl9zbi3PosARJsN/TI7Jc8Xi5n2mpixow=="],
+
+    "@number0/iroh-android-arm64": ["@number0/iroh-android-arm64@2.0.0", "", { "os": "android", "cpu": "arm64" }, "sha512-a0XIEX4QqxwUspJTlZcJVtujhJqkgOcRZgBzbetJ5jEh9FI5lxkKwFamZs5Jk27oucfoO4zKEbC8TF8m6IVcdQ=="],
+
+    "@number0/iroh-darwin-arm64": ["@number0/iroh-darwin-arm64@2.0.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-eZcNuYuZutJgeRXCS+oSqpSv76xX6cABldooxsjMQX+hrS6PSwYsuE5Nr/fHA+FZaDZK+KGSMe2l8HVYbY1nkQ=="],
+
+    "@number0/iroh-darwin-x64": ["@number0/iroh-darwin-x64@2.0.0", "", { "os": "darwin", "cpu": "x64" }, "sha512-+PJFyN3FafAR2gzBiHoQwppXO29uepSCeLSO0aBoVYJc2rDm/UciUhpQP6fB+dGs9zpzYRSLUDMcVijPUJwTdw=="],
+
+    "@number0/iroh-freebsd-arm64": ["@number0/iroh-freebsd-arm64@2.0.0", "", { "os": "freebsd", "cpu": "arm64" }, "sha512-+kJM1LwAiwLATP9RbqroQaFUjzK05ZpTfvRF/DLyK3Ws0R7wDzygVTJMxOEuFUwKT4jaW+tLyQyMrxhn0Msm1w=="],
+
+    "@number0/iroh-freebsd-x64": ["@number0/iroh-freebsd-x64@2.0.0", "", { "os": "freebsd", "cpu": "x64" }, "sha512-/jiVmYEYWDewAmBnThR0DTptxF4jQ5CX0JugOymvumxWDuHgAxbaGEM/htDyv/OnVKqbuOssN8jnbERcEuhIbQ=="],
+
+    "@number0/iroh-linux-arm-gnueabihf": ["@number0/iroh-linux-arm-gnueabihf@2.0.0", "", { "os": "linux", "cpu": "arm" }, "sha512-wdDz1pXy36ZaNDaySdsdoImSDuiAgaaLnDglXYGLg7Z2s0T80jRtWdRGzQ/GDR4k2YuDpRhgqyJa3cqgDssBDw=="],
+
+    "@number0/iroh-linux-arm-musleabihf": ["@number0/iroh-linux-arm-musleabihf@2.0.0", "", { "os": "linux", "cpu": "arm" }, "sha512-u7rHIEE+bzLLITIFrP7J5HwLzKMUVwyKZldEltjut8zF0FQIC9V8WeYbLc2YahbIJ1lPxm64kHmjE6hXB35Qzw=="],
+
+    "@number0/iroh-linux-arm64-gnu": ["@number0/iroh-linux-arm64-gnu@2.0.0", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-WIQjH59pbxBXgtM6ioD8wd6LrR5Z2UF9lm08j7nrOCddhlhK5ds1AXd/BjdisxVBnycLaK3i7rPbg3kF2+SSRg=="],
+
+    "@number0/iroh-linux-arm64-musl": ["@number0/iroh-linux-arm64-musl@2.0.0", "", { "os": "linux", "cpu": "arm64", "libc": "musl" }, "sha512-wm9aJ9X00xbrP7SO822vgHfC+ERxwefUCOX0rWK7vQ0iU2FzGWSLYtkfLHwSxSs8rfwz0iEuG7NjbxKxS7dxXQ=="],
+
+    "@number0/iroh-linux-x64-gnu": ["@number0/iroh-linux-x64-gnu@2.0.0", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-N30Xdk9NDQ7enYgyK+cax3Ewe25hhRYK7FTubygIp/dTcqKUnIQVAdU4M7HBl9uERhGqaZg8qp9k6RvoKAqs1w=="],
+
+    "@number0/iroh-linux-x64-musl": ["@number0/iroh-linux-x64-musl@2.0.0", "", { "os": "linux", "cpu": "x64", "libc": "musl" }, "sha512-+Qf9a9rFuz0zdPk0LJlrSrqIYkX8Oic5kBgjniQ1ivbgKG2CL4NPI7Ai5K2jaDClNWqr8i6LNcfXJNsUSIAAJw=="],
+
+    "@number0/iroh-win32-arm64-msvc": ["@number0/iroh-win32-arm64-msvc@2.0.0", "", { "os": "win32", "cpu": "arm64" }, "sha512-IEeVFuCfbCTRVaCUxzl5hxqyMDL4lXGakeIikM8HSiaTbf7QoKdkuWPSihQ5U4jElV24w5iE4SDUbOFfkHYGEg=="],
+
+    "@number0/iroh-win32-x64-msvc": ["@number0/iroh-win32-x64-msvc@2.0.0", "", { "os": "win32", "cpu": "x64" }, "sha512-pTSqsKQaL0YbqZ1E6jpjH3nMu4oAvv2A3490u1nIzxZlJCtVEBcqci1GGUYoI1HBRDIQu5IboRogY5c++e+bbg=="],
 
     "@oxc-project/types": ["@oxc-project/types@0.156.0", "https://registry.npmmirror.com/@oxc-project/types/-/types-0.156.0.tgz", {}, "sha512-1Duyg48TdJNdyhEB8Xn1L36bT9Pv6GUtlKjHxOys8xkaF/rQq3XJE+bAurSK/AgIz5mGFsb77cn9Pb20+WCScw=="],
 
@@ -794,8 +784,6 @@
     "jws": ["jws@4.0.1", "https://registry.npmmirror.com/jws/-/jws-4.0.1.tgz", { "dependencies": { "jwa": "^2.0.1", "safe-buffer": "^5.0.1" } }, "sha512-EKI/M/yqPncGUUh44xz0PxSidXFr/+r0pA70+gIYhjv+et7yxM+s29Y+VGDkovRofQem0fs7Uvf4+YmAdyRduA=="],
 
     "keyv": ["keyv@4.5.4", "https://registry.npmmirror.com/keyv/-/keyv-4.5.4.tgz", { "dependencies": { "json-buffer": "3.0.1" } }, "sha512-oxVHkHR/EJf2CNXnWxRLW6mg7JyCCUcG0DtEGmL2ctUo1PNTin1PUil+r/+4r5MpVgC/fn1kjsx7mjSujKqIpw=="],
-
-    "koffi": ["koffi@3.5.1", "", { "optionalDependencies": { "@koromix/koffi-android-arm64": "3.5.1", "@koromix/koffi-android-x64": "3.5.1", "@koromix/koffi-darwin-arm64": "3.5.1", "@koromix/koffi-darwin-x64": "3.5.1", "@koromix/koffi-freebsd-arm64": "3.5.1", "@koromix/koffi-freebsd-ia32": "3.5.1", "@koromix/koffi-freebsd-x64": "3.5.1", "@koromix/koffi-linux-arm": "3.5.1", "@koromix/koffi-linux-arm64": "3.5.1", "@koromix/koffi-linux-ia32": "3.5.1", "@koromix/koffi-linux-loong64": "3.5.1", "@koromix/koffi-linux-ppc64": "3.5.1", "@koromix/koffi-linux-riscv64": "3.5.1", "@koromix/koffi-linux-x64": "3.5.1", "@koromix/koffi-openbsd-arm64": "3.5.1", "@koromix/koffi-openbsd-ia32": "3.5.1", "@koromix/koffi-openbsd-x64": "3.5.1", "@koromix/koffi-win32-arm64": "3.5.1", "@koromix/koffi-win32-ia32": "3.5.1", "@koromix/koffi-win32-x64": "3.5.1" }, "hasInstallScript": true }, "sha512-pCmXjnf0KQWd0b6mUwQiN0Rgf5DBqKiCDHa/zxNDFuQIOTg42GZPSXNohER/kvwZNFKxLXmFZz4Frv74VsYOkg=="],
 
     "lazy-val": ["lazy-val@1.0.5", "https://registry.npmmirror.com/lazy-val/-/lazy-val-1.0.5.tgz", {}, "sha512-0/BnGCCfyUMkBpeDgWihanIAF9JmZhHBgUhEqzvf+adhNGLoP6TaiI5oF8oyb3I45P+PcnrqihSf01M0l0G5+Q=="],
 

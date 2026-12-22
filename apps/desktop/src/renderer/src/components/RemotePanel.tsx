@@ -7,7 +7,7 @@ import type {
   RemoteNetworkPeer,
   RemotePairingRequest,
 } from '@nioma/protocol'
-import { Button, Checkbox, Input, Modal, Switch, confirm, notify } from '../ui'
+import { Button, Input, Modal, Switch, confirm, notify } from '../ui'
 import { settingsSectionAtom } from '../atoms/app-view-atoms'
 import { formatIpcError } from '../lib/ipc-error'
 
@@ -20,13 +20,12 @@ function formatTime(ms: number): string {
 }
 
 function pathLabel(path: RemoteNetworkPeer['path']): string {
+  const suffix = path.rttMs !== undefined ? ` · ${path.rttMs}ms` : ''
   switch (path.mode) {
     case 'direct':
-      return path.addr ? `直连 ${path.addr}` : '直连'
+      return path.addr ? `直连 ${path.addr}${suffix}` : `直连${suffix}`
     case 'relay':
-      return path.relay ? `中继（DERP ${path.relay}）` : '中继'
-    case 'peer_relay':
-      return path.addr ? `节点中继 ${path.addr}` : '节点中继'
+      return path.addr ? `中继 ${path.addr}${suffix}` : `中继${suffix}`
     default:
       return '尚未建立连接'
   }
@@ -37,14 +36,14 @@ function debugSummary(snapshot: RemoteConfigSnapshot): string {
   const iso = (at: number): string => new Date(at).toISOString()
   const lines: string[] = [
     `电脑名称：${snapshot.desktopName}`,
-    `Tailscale：${snapshot.tailscale}`,
+    `网络：${snapshot.network}`,
     `端点：${snapshot.endpoints.length} 个`,
     ...snapshot.endpoints.map(
-      (endpoint) => `  - [${endpoint.kind}] ${endpoint.url} 证书指纹=${endpoint.certFingerprint}`,
+      (endpoint) => `  - [${endpoint.kind}] ${endpoint.endpointId}`,
     ),
     `手机线路：${snapshot.peers.length === 0 ? '无在线手机' : ''}`,
     ...snapshot.peers.map(
-      (peer) => `  - ${peer.name} ${peer.ip} ${pathLabel(peer.path)}`,
+      (peer) => `  - ${peer.name} ${peer.id.slice(0, 12)} ${pathLabel(peer.path)}`,
     ),
     `配对：${snapshot.pairing ? `有效至 ${iso(snapshot.pairing.expiresAt)}` : '无'}；待确认 ${snapshot.pendingPairings.length} 个`,
     ...snapshot.pendingPairings.map(
@@ -70,7 +69,6 @@ export function RemotePanel(): React.JSX.Element {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState<string | null>(null)
-  const [verified, setVerified] = useState(false)
   const [confirming, setConfirming] = useState<RemotePairingRequest | null>(null)
   const [nameDialog, setNameDialog] = useState<NameDialog | null>(null)
   const [nameDraft, setNameDraft] = useState('')
@@ -124,10 +122,6 @@ export function RemotePanel(): React.JSX.Element {
     }, '保存失败')
   }
 
-  async function login(): Promise<void> {
-    await run(async () => { applySnapshot(await window.nioma.remote.loginTailscale()) }, '登录失败')
-  }
-
   async function copy(text: string, label: string): Promise<void> {
     try {
       await window.nioma.clipboard.write(text)
@@ -150,12 +144,11 @@ export function RemotePanel(): React.JSX.Element {
   }
 
   function openConfirm(request: RemotePairingRequest): void {
-    setVerified(false)
     setConfirming(request)
   }
 
   async function confirmPairing(): Promise<void> {
-    if (!confirming || (confirming.viaTailnet && !verified)) return
+    if (!confirming) return
     await run(async () => {
       const next = await window.nioma.remote.confirmPairing({ requestId: confirming.id })
       applySnapshot(next)
@@ -242,14 +235,11 @@ export function RemotePanel(): React.JSX.Element {
         {error ? <div className="alert error">{error}</div> : null}
         <div className="worker-kv">
           <div className="worker-kv-row">
-            <span className="worker-kv-label">Tailscale</span>
+            <span className="worker-kv-label">网络</span>
             <span className="worker-kv-value">
               <span className={snapshot.running ? 'worker-status is-on' : 'worker-status'}>
-                {{off:'未启用',connecting:'正在连接',login:'等待账号授权',approval:'等待网络管理员批准',online:'已连接',error:'连接失败'}[snapshot.tailscale]}
+                {{off:'未启用',connecting:'正在连接',online:'已连接',error:'连接失败'}[snapshot.network]}
               </span>
-              {snapshot.tailscale === 'login' && (
-                <Button disabled={saving} onClick={() => void login()}>登录 Tailscale</Button>
-              )}
               {snapshot.error && <span className="worker-access-error">{snapshot.error}</span>}
             </span>
           </div>
@@ -272,7 +262,7 @@ export function RemotePanel(): React.JSX.Element {
               {snapshot.peers.length === 0
                 ? '暂无在线手机'
                 : snapshot.peers
-                    .map((peer) => `${peer.name}（${peer.ip}）${pathLabel(peer.path)}`)
+                    .map((peer) => `${peer.name}（${peer.id.slice(0, 8)}）${pathLabel(peer.path)}`)
                     .join('；')}
             </span>
           </div>
@@ -283,7 +273,7 @@ export function RemotePanel(): React.JSX.Element {
           <div>
             <h2>配对新设备</h2>
             <p className="muted">
-              在手机「设置」中登录同一 Tailscale 网络，选择这台电脑。核对手机显示的设备码后，再确认授权。也可以扫码配对。
+              用手机 App 扫描二维码或输入配对码发起配对；核对手机上显示的设备码后，在电脑上确认授权。
             </p>
           </div>
         </header>
@@ -365,7 +355,7 @@ export function RemotePanel(): React.JSX.Element {
                   <div className="remote-item-main">
                     <strong>{request.name}</strong>
                     <span className="muted remote-fingerprint">
-                      {request.viaTailnet ? 'Tailscale · 核对码 ' + request.fingerprint.slice(0, 8) : request.fingerprint}
+                      {request.fingerprint}
                     </span>
                     <span className="muted">申请于 {formatTime(request.expiresAt)} 前有效</span>
                   </div>
@@ -429,7 +419,7 @@ export function RemotePanel(): React.JSX.Element {
           <div>
             <h2>调试信息</h2>
             <p className="muted">
-              排查连接问题：展示 Tailscale 状态、端点、配对状态与最近请求的方法、结果、错误码、耗时；不包含任务正文、请求参数与密钥。
+              排查连接问题：展示网络状态、端点、配对状态与最近请求的方法、结果、错误码、耗时；不包含任务正文、请求参数与密钥。
             </p>
           </div>
         </header>
@@ -541,7 +531,7 @@ export function RemotePanel(): React.JSX.Element {
               <Button variant="ghost" onClick={() => setConfirming(null)} disabled={saving}>
                 取消
               </Button>
-              <Button variant="primary" onClick={() => void confirmPairing()} disabled={saving || (confirming.viaTailnet && !verified)}>
+              <Button variant="primary" onClick={() => void confirmPairing()} disabled={saving}>
                 确认配对
               </Button>
             </>
@@ -549,12 +539,6 @@ export function RemotePanel(): React.JSX.Element {
         >
           <div className="schedule-form">
             <div className="worker-field">
-              {confirming.viaTailnet && (
-                <>
-                  <strong>手机核对码　{confirming.fingerprint.slice(0, 8)}</strong>
-                  <Checkbox checked={verified} onChange={setVerified}>我已确认手机上的核对码完全一致</Checkbox>
-                </>
-              )}
               <span>设备指纹</span>
               <code className="remote-fingerprint">{confirming.fingerprint}</code>
             </div>

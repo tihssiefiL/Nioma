@@ -17,6 +17,11 @@ export function fingerprintOfPublicKey(publicKeyBase64: string): string {
   return createHash('sha256').update(Buffer.from(publicKeyBase64, 'base64')).digest('base64url')
 }
 
+/** raw Ed25519 公钥（base64）转小写十六进制，用于与 iroh EndpointId 比对。 */
+export function publicKeyHex(publicKeyBase64: string): string {
+  return Buffer.from(publicKeyBase64, 'base64').toString('hex')
+}
+
 /** raw Ed25519 公钥（32 字节）；格式不对返回 null。 */
 export function isValidDevicePublicKey(value: unknown): value is string {
   if (typeof value !== 'string') return false

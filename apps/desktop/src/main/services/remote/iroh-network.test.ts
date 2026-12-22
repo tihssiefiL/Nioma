@@ -1,0 +1,85 @@
+import { describe, expect, it, vi } from 'vitest'
+import { dispatchMobile, IrohNetwork, type IrohConn, type IrohEndpointHandle } from './iroh-network'
+import type { RemoteService } from './remote-service'
+
+function serviceStub() {
+  const service = {
+    getConfig: () => ({ enabled: true }),
+    handleHttpRpc: vi.fn(async () => ({ ok: true, result: 1 })),
+    pairStatus: vi.fn(() => ({ status: 'pending' })),
+    submitPairRequest: vi.fn(() => ({ requestId: 'r' })),
+    deviceNameById: vi.fn(() => '手机 A'),
+  }
+  return service as unknown as RemoteService & typeof service
+}
+
+function fakeConn(remoteId: string, paths: IrohConn['paths']): IrohConn {
+  return {
+    remoteId,
+    paths,
+    serve: vi.fn(),
+    close: vi.fn(),
+    onClosed: vi.fn(),
+  }
+}
+
+describe('iroh network', () => {
+  it('accepts only pairing and authenticated RPC entry points, forwarding the peer id', async () => {
+    const service = serviceStub()
+    expect(await dispatchMobile(service, { path: '/pair/status', data: {} }, 'peer-1')).toMatchObject({
+      code: 200,
+      body: { result: { status: 'pending' } },
+    })
+    expect(await dispatchMobile(service, { path: '/pair', data: {} }, 'peer-1')).toMatchObject({
+      body: { result: { requestId: 'r' } },
+    })
+    expect(service.submitPairRequest).toHaveBeenCalledWith({}, 'peer-1')
+    expect(await dispatchMobile(service, { path: '/bridge/heartbeat', data: {} })).toMatchObject({ code: 400 })
+    expect(await dispatchMobile(service, { path: '', data: {} }, 'peer-1')).toMatchObject({
+      body: { ok: true, result: 1 },
+    })
+    expect(service.handleHttpRpc).toHaveBeenCalledWith({}, 'peer-1')
+    service.getConfig = () => ({ enabled: false })
+    expect(await dispatchMobile(service, { path: '', data: {} })).toMatchObject({
+      body: { ok: false, error: { code: 'REMOTE_DISABLED' } },
+    })
+    expect(service.handleHttpRpc).toHaveBeenCalledTimes(1)
+  })
+
+  it('stays off without binding the endpoint until enabled', async () => {
+    const service = serviceStub()
+    const bind = vi.fn()
+    const network = new IrohNetwork(bind, '/test', vi.fn())
+    await network.sync(service, false)
+    expect(bind).not.toHaveBeenCalled()
+    expect(network.snapshot()).toEqual({ state: 'off' })
+  })
+
+  it('publishes iroh endpoint, tracks peers and closes connections on revoke', async () => {
+    const service = serviceStub()
+    const changed = vi.fn()
+    const conn = fakeConn('peer-1', () => [{ mode: 'direct', addr: '192.168.1.8:41641', rttMs: 8 }])
+    const endpoint: IrohEndpointHandle = {
+      endpointId: 'desktop-id',
+      ticket: 'ticket',
+      bound: ['0.0.0.0:0'],
+      accept: vi.fn()
+        .mockResolvedValueOnce(conn)
+        .mockImplementation(() => new Promise(() => {})),
+      close: vi.fn(async () => {}),
+    }
+    const network = new IrohNetwork(async () => endpoint, '/test', changed)
+    await network.sync(service, true)
+    await vi.waitFor(() => expect(network.snapshot().peers?.length).toBe(1))
+    expect(network.snapshot()).toMatchObject({
+      state: 'online',
+      endpoint: { kind: 'iroh', endpointId: 'desktop-id', ticket: 'ticket' },
+      peers: [{ id: 'peer-1', name: '手机 A', path: { mode: 'direct', addr: '192.168.1.8:41641', rttMs: 8 } }],
+    })
+    network.revoke('peer-1')
+    expect(conn.close).toHaveBeenCalled()
+    await network.sync(service, false)
+    expect(endpoint.close).toHaveBeenCalled()
+    expect(network.snapshot().state).toBe('off')
+  })
+})

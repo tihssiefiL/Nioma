@@ -26,7 +26,6 @@ export const REMOTE_IPC = {
   REVOKE_DEVICE: 'remote:device:revoke',
   /** (deviceId, name) → RemoteConfigSnapshot：修改已配对手机的名称 */
   RENAME_DEVICE: 'remote:device:rename',
-  TAILSCALE: 'remote:tailscale:login',
 } as const
 
 /** main → renderer：配置、设备、配对或监听状态变化。 */
@@ -99,14 +98,12 @@ export interface RemotePairingQr {
   /** 手机需用新生成的设备私钥对 nonce 签名，证明持有私钥。 */
   nonce: string
   expiresAt: number
-  /** 内嵌网络端点；手机按端点 certFingerprint 固定连接。 */
+  /** 桌面 iroh 端点（EndpointId + ticket）；手机据此连接，身份由 iroh 握手认证。 */
   endpoints?: RemoteEndpoint[]
 }
 
 /** 手机发起、等待桌面用户显式确认的配对请求。 */
 export interface RemotePairingRequest {
-  /** 从已登录的 Tailscale 节点发起，需在电脑上核对手机指纹。 */
-  viaTailnet?: boolean
   id: string
   sessionId: string
   name: string
@@ -139,21 +136,23 @@ export interface RemoteDiagnostics {
   recentRequests: RemoteRequestDiagnostic[]
 }
 
-/** 内嵌 Tailscale 的连接线路：direct（点对点直连）、relay（经 DERP 中继）、peer_relay（经其他节点中继）或 unknown（尚未握手）。 */
-export type RemotePathMode = 'direct' | 'relay' | 'peer_relay' | 'unknown'
+/** iroh 连接线路：direct（点对点直连）、relay（经中继）或 unknown（尚未握手）。 */
+export type RemotePathMode = 'direct' | 'relay' | 'unknown'
 
 export interface RemotePeerPath {
   mode: RemotePathMode
-  /** 直连地址（IP:port）或节点中继地址。 */
+  /** 直连地址（IP:port）或中继地址。 */
   addr?: string
-  /** 经 DERP 中继时的区域码，例如 hkg。 */
-  relay?: string
+  /** 当前路径往返时延（毫秒）。 */
+  rttMs?: number
 }
 
-/** 内嵌网络里已上线的对端节点：电脑端为手机节点，手机端为电脑节点。 */
+/** 已建立连接的手机节点（电脑端视角）。 */
 export interface RemoteNetworkPeer {
+  /** 设备显示名称（未匹配到已登记设备时用 EndpointId 简写）。 */
   name: string
-  ip: string
+  /** 手机 iroh EndpointId（hex）。 */
+  id: string
   path: RemotePeerPath
 }
 
@@ -163,7 +162,8 @@ export interface RemoteConfigSnapshot {
   running: boolean
   /** 电脑显示名称（电脑自定义名称或系统主机名）；手机展示与同步使用。 */
   desktopName: string
-  tailscale: RemoteNetworkState
+  /** iroh 网络状态。 */
+  network: RemoteNetworkState
   error?: string
   identity: RemoteIdentity
   devices: RemoteDevice[]
@@ -178,14 +178,14 @@ export interface RemoteConfigSnapshot {
   diagnostics: RemoteDiagnostics
 }
 
-export type RemoteNetworkState = 'off' | 'connecting' | 'login' | 'approval' | 'online' | 'error'
+export type RemoteNetworkState = 'off' | 'connecting' | 'online' | 'error'
 
 export interface RemoteEndpoint {
-  kind: 'tailscale'
-  /** 手机直连地址，例如 https://100.80.1.20:17892。 */
-  url: string
-  /** 服务器证书 sha256(DER) base64url（无填充）；手机按它固定桌面连接。 */
-  certFingerprint: string
+  kind: 'iroh'
+  /** 桌面 iroh EndpointId（64 位十六进制 Ed25519 公钥）。 */
+  endpointId: string
+  /** 桌面 ticket：包含 EndpointId 与当前可用的直连/中继地址。 */
+  ticket: string
 }
 
 export interface RemotePairStatusParams {

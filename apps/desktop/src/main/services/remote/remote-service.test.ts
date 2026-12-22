@@ -22,7 +22,7 @@ import {
   type WorkerTaskInput,
 } from '@nioma/protocol'
 import { RemoteConfigStore } from './remote-config-store'
-import { RemoteIdentityStore } from './remote-identity'
+import { RemoteIdentityStore, publicKeyHex } from './remote-identity'
 import { RemoteInteractionStore } from './remote-interaction-store'
 import { RemoteRequestStore } from './remote-request-store'
 import {
@@ -142,7 +142,7 @@ function makeService(
       ? {
           network: () => ({
             state: 'online' as const,
-            endpoint: { kind: 'tailscale' as const, url: 'https://100.80.1.20:17892', certFingerprint: 'fp' },
+            endpoint: { kind: 'iroh' as const, endpointId: 'desktop-endpoint', ticket: 'desktop-ticket' },
             peers: options.peers ?? [],
           }),
         }
@@ -318,35 +318,31 @@ afterEach(() => {
 })
 
 describe('remote pairing', () => {
-  it('keeps discovered phones pending and independent of QR pairing', () => {
+  it('binds the iroh peer id to the phone public key for pairing', () => {
     const { service } = makeService()
-    const invite = service.tailnetInvite()
+    const qr = service.startPairing().pairing!
     const key = phoneKeyPair()
     const input = {
-      sessionId: invite.sessionId,
-      code: invite.code,
+      sessionId: qr.sessionId,
+      code: qr.code,
       name: '手机',
       publicKey: key.publicKey,
-      signature: key.sign(invite.nonce),
+      signature: key.sign(qr.nonce),
     }
-    const { requestId } = service.submitPairRequest(input)
-    expect(service.snapshot().pendingPairings[0]?.viaTailnet).toBe(true)
-    expect(service.snapshot().devices).toHaveLength(0)
-    const qr = service.startPairing().pairing
-    const result = service.confirmPairing({ requestId })
-    expect(result.pairing).toEqual(qr)
-    expect(result.devices).toHaveLength(1)
-    expect(() => service.submitPairRequest(input)).toThrow()
+    expect(() => service.submitPairRequest(input, '0'.repeat(64))).toThrow(/REMOTE_DEVICE_MISMATCH/)
+    expect(service.submitPairRequest(input, publicKeyHex(key.publicKey)).status).toBe('pending_confirmation')
+    expect(service.snapshot().pendingPairings).toHaveLength(1)
   })
 
-  it('expires unused discovery invites and bounds pending challenges', () => {
-    let time = 10000
-    const { service } = makeService({ now: () => time })
-    const qr = service.tailnetInvite()
-    for (let i = 1; i < 16; i++) service.tailnetInvite()
-    expect(() => service.tailnetInvite()).toThrow()
-    time = qr.expiresAt + 1
-    expect(service.tailnetInvite().sessionId).not.toBe(qr.sessionId)
+  it('rejects rpc whose iroh peer id does not match the device public key', () => {
+    const { service } = makeService()
+    const { deviceId, key } = pairDevice(service, '手机')
+    service.saveConfig({ enabled: true })
+    const request = { protocolVersion: REMOTE_PROTOCOL_VERSION, requestId: 'r1', deviceId, method: 'hello' as const,
+      issuedAt: Date.now(), signature: '' }
+    request.signature = key.sign(remoteSigningPayload({ requestId: request.requestId, deviceId, method: 'hello', params: undefined, issuedAt: request.issuedAt }))
+    expect(service.handleRpc(request, '0'.repeat(64))).toMatchObject({ ok: false, error: { code: 'REMOTE_DEVICE_MISMATCH' } })
+    expect(service.handleRpc(request, publicKeyHex(key.publicKey))).toMatchObject({ ok: true })
   })
 
   it('is disabled by default and can enable listening', () => {
@@ -1315,15 +1311,15 @@ describe('remote pair status and embedded network', () => {
     const { key, deviceId } = pairDevice(service)
     const endpoints = service.startPairing().pairing!.endpoints
     expect(endpoints).toEqual([
-      { kind: 'tailscale', url: 'https://100.80.1.20:17892', certFingerprint: 'fp' },
+      { kind: 'iroh', endpointId: 'desktop-endpoint', ticket: 'desktop-ticket' },
     ])
     expect(rpc(service, key, deviceId, 'hello')).toMatchObject({ result: { endpoints } })
   })
 
-  it('exposes online phone peer paths from the embedded network', () => {
+  it('exposes online phone peer paths from the iroh network', () => {
     const peers = [
-      { name: 'nioma-phone', ip: '100.64.3.4', path: { mode: 'direct' as const, addr: '192.168.1.8:41641' } },
-      { name: 'nioma-phone-1', ip: '100.64.3.5', path: { mode: 'relay' as const, relay: 'hkg' } },
+      { name: 'nioma-phone', id: 'peer-1', path: { mode: 'direct' as const, addr: '192.168.1.8:41641', rttMs: 8 } },
+      { name: 'nioma-phone-1', id: 'peer-2', path: { mode: 'relay' as const, addr: 'https://relay.example.', rttMs: 90 } },
     ]
     const { service } = makeService({ online: true, peers })
     expect(service.snapshot().peers).toEqual(peers)

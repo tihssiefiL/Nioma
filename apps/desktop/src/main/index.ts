@@ -55,7 +55,7 @@ import { RemoteRequestStore } from './services/remote/remote-request-store'
 import { RemoteInteractionStore } from './services/remote/remote-interaction-store'
 import { RemoteIdentityStore } from './services/remote/remote-identity'
 import { RemoteService } from './services/remote/remote-service'
-import { EmbeddedNetwork, loadNetwork } from './services/remote/embedded-network'
+import { bindIrohEndpoint, IrohNetwork } from './services/remote/iroh-network'
 import { WorkerConfigStore } from './services/worker/worker-config-store'
 import { WorkerTaskStore } from './services/worker/worker-task-store'
 import { WorkerAuth } from './services/worker/worker-auth'
@@ -452,11 +452,8 @@ app.whenReady().then(() => {
   const remoteRequestStore = new RemoteRequestStore()
   const remoteInteractionStore = new RemoteInteractionStore()
   const remoteIdentityStore = new RemoteIdentityStore()
-  // Retain the old storage location to keep the node identity and issued client certificates.
-  const mobileNetwork = new EmbeddedNetwork(
-    () => loadNetwork(app.isPackaged ? process.resourcesPath : join(__dirname, '..', '..', 'resources')),
-    join(getConfigDir(), 'bridge'), broadcastRemoteChanged,
-  )
+  // iroh 网络：端点身份（iroh-identity.json）与状态放在配置目录的 remote/ 下。
+  const mobileNetwork = new IrohNetwork(bindIrohEndpoint, join(getConfigDir(), 'remote'), broadcastRemoteChanged)
   let remoteService: RemoteService | undefined
   const fileService = new FileService()
   // Git 面板：服务只碰项目根，偏好独立落在 git.json，提交信息生成复用已有渠道。
@@ -959,7 +956,7 @@ app.whenReady().then(() => {
       console.warn('[WorkerMcp] failed to sync server', error)
     }
   }
-  // 移动远控：内嵌网络只对同一 Tailscale 网络提供已授权的功能。
+  // 移动远控：经 iroh 端点向已配对设备提供项目、对话与交互能力。
   const lastRemoteRuns = new Map<string, string>()
   remoteService = new RemoteService({
     configStore: remoteConfigStore,
@@ -1451,7 +1448,7 @@ app.whenReady().then(() => {
   })
 
   // 移动远控：IPC、本机远程接入服务与托管 Bridge；启动时按已保存配置决定是否监听/启动。
-  registerRemoteIpc(mobileService, syncRemoteServer, () => mobileNetwork.loginURL())
+  registerRemoteIpc(mobileService, syncRemoteServer)
   void syncRemoteServer()
   app.on('will-quit', () => {
     void mobileNetwork.sync(mobileService, false)

@@ -374,7 +374,6 @@ declare global {
         confirmPairing(input: RemotePairingConfirmInput): Promise<RemoteConfigSnapshot>
         revokeDevice(deviceId: string): Promise<RemoteConfigSnapshot>
         renameDevice(deviceId: string, name: string): Promise<RemoteConfigSnapshot>
-        loginTailscale(): Promise<RemoteConfigSnapshot>
         onChanged(listener: () => void): () => void
       }
       session: {

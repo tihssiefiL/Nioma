@@ -1,4 +1,4 @@
-import { BrowserWindow, ipcMain, shell } from 'electron'
+import { BrowserWindow, ipcMain } from 'electron'
 import {
   REMOTE_IPC,
   REMOTE_PUSH,
@@ -22,7 +22,6 @@ function assertId(value: unknown, label: string): string {
 export function registerRemoteIpc(
   service: RemoteService,
   syncServer: () => Promise<void>,
-  loginURL: () => string,
 ): void {
   ipcMain.handle(REMOTE_IPC.STATUS, (): RemoteConfigSnapshot => service.snapshot())
 
@@ -48,9 +47,4 @@ export function registerRemoteIpc(
     (_event, deviceId: unknown, name: unknown): RemoteConfigSnapshot =>
       service.renameDevice(assertId(deviceId, '设备 ID'), name),
   )
-
-  ipcMain.handle(REMOTE_IPC.TAILSCALE, async (): Promise<RemoteConfigSnapshot> => {
-    await shell.openExternal(loginURL())
-    return service.snapshot()
-  })
 }

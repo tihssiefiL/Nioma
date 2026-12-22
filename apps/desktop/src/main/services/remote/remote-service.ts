@@ -67,7 +67,7 @@ import {
 } from '@nioma/protocol'
 import { classifyRemoteApproval } from './remote-approval-policy'
 import type { RemoteConfigStore } from './remote-config-store'
-import { fingerprintOfPublicKey, isValidDevicePublicKey, verifyDeviceSignature } from './remote-identity'
+import { fingerprintOfPublicKey, isValidDevicePublicKey, publicKeyHex, verifyDeviceSignature } from './remote-identity'
 import type { RemoteInteractionStore } from './remote-interaction-store'
 import type { RemoteRequestStore } from './remote-request-store'
 
@@ -193,7 +193,6 @@ function hashSubmitContent(input: {
  */
 export class RemoteService {
   private pairing: PairingSession | undefined
-  private readonly invites = new Map<string, PairingSession>()
   private pending: RemotePairingRequest[] = []
   private readonly now: () => number
   private readonly hostname: () => string
@@ -216,7 +215,6 @@ export class RemoteService {
       !next.desktopName && current.desktopName ? { ...next, desktopName: current.desktopName } : next,
     )
     if (!this.getConfig().enabled) {
-      this.invites.clear()
       this.pending = []
       this.pairing = undefined
     }
@@ -233,7 +231,7 @@ export class RemoteService {
       config,
       running: status?.state === 'online',
       desktopName: this.desktopDisplayName(),
-      tailscale: status?.state ?? 'off',
+      network: status?.state ?? 'off',
       ...(status?.error ? { error: status.error } : {}),
       identity,
       devices: this.deps.configStore.listDevices(),
@@ -272,19 +270,6 @@ export class RemoteService {
 
   /* ------------------------------- 配对 ------------------------------- */
 
-  /** Each selected peer gets its own short-lived challenge, independent of the visible QR. */
-  tailnetInvite(): RemotePairingQr {
-    this.prunePairing()
-    if (this.invites.size >= 16) throw new RemoteError('REMOTE_PAIRING_LOCKED')
-    const qr: RemotePairingQr = {
-      v: 1, sessionId: 'tn-' + randomNonce(), code: randomCode(), nonce: randomNonce(),
-      desktopFingerprint: this.deps.identity.get().fingerprint,
-      expiresAt: this.now() + REMOTE_PAIRING_REQUEST_TTL_MS,
-    }
-    this.invites.set(qr.sessionId, { qr, failures: 0 })
-    return qr
-  }
-
   startPairing(): RemoteConfigSnapshot {
     const now = this.now()
     const sessionId = `rp-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`
@@ -299,24 +284,24 @@ export class RemoteService {
     }
     this.pairing = { qr, failures: 0 }
     // 新二维码作废旧会话的待确认请求。
-    this.pending = this.pending.filter((request) => request.viaTailnet)
+    this.pending = []
     this.emitChanged()
     return this.snapshot()
   }
 
   cancelPairing(): RemoteConfigSnapshot {
     this.pairing = undefined
-    this.pending = this.pending.filter((request) => request.viaTailnet)
+    this.pending = []
     this.emitChanged()
     return this.snapshot()
   }
 
   /** 手机通过内嵌网络 发起的配对请求（尚未有设备身份，靠一次性配对码 + 新私钥签名证明）。 */
-  submitPairRequest(input: RemotePairRequestParams): RemotePairRequestResult {
+  submitPairRequest(input: RemotePairRequestParams, peerId?: string): RemotePairRequestResult {
     const startedAt = this.now()
     const name = typeof input?.name === 'string' ? input.name.trim().slice(0, 60) : ''
     try {
-      const result = this.submitPairRequestInternal(input)
+      const result = this.submitPairRequestInternal(input, peerId)
       this.recordDiagnostic({
         at: startedAt,
         method: 'pair',
@@ -341,10 +326,9 @@ export class RemoteService {
     }
   }
 
-  private submitPairRequestInternal(input: RemotePairRequestParams): RemotePairRequestResult {
+  private submitPairRequestInternal(input: RemotePairRequestParams, peerId?: string): RemotePairRequestResult {
     this.prunePairing()
-    const invite = this.invites.get(input?.sessionId)
-    const session = invite ?? (typeof input?.sessionId === 'string' && input.sessionId.startsWith('tn-') ? undefined : this.pairing)
+    const session = this.pairing
     if (!session) throw new RemoteError('REMOTE_PAIRING_INVALID', '配对码无效或已过期')
     if (session.failures >= REMOTE_PAIRING_FAILURE_LIMIT) {
       throw new RemoteError('REMOTE_PAIRING_LOCKED')
@@ -355,6 +339,10 @@ export class RemoteService {
     const sessionId = typeof input?.sessionId === 'string' ? input.sessionId : ''
     const publicKey = input?.publicKey
     const signature = typeof input?.signature === 'string' ? input.signature : ''
+    // 配对请求的设备公钥必须就是发起连接的 iroh EndpointId，避免冒用他人公钥登记。
+    if (peerId && isValidDevicePublicKey(publicKey) && publicKeyHex(publicKey) !== peerId.toLowerCase()) {
+      throw new RemoteError('REMOTE_DEVICE_MISMATCH')
+    }
     const valid =
       !!name &&
       sessionId === session.qr.sessionId &&
@@ -372,15 +360,11 @@ export class RemoteService {
     if (this.deps.configStore.listDevices().some((device) => device.fingerprint === fingerprint)) {
       throw new RemoteError('REMOTE_PAIRING_INVALID', '该设备已配对，如需重配请先在桌面撤销')
     }
-    if (invite && this.pending.some((item) => item.sessionId === sessionId && item.fingerprint !== fingerprint)) {
-      throw new RemoteError('REMOTE_PAIRING_INVALID')
-    }
     const existing = this.pending.find((request) => request.fingerprint === fingerprint && request.sessionId === sessionId)
     if (existing && existing.expiresAt > now) {
       return { requestId: existing.id, status: 'pending_confirmation' }
     }
     const request: RemotePairingRequest = {
-      ...(invite ? { viaTailnet: true } : {}),
       id: `rpr-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
       sessionId: session.qr.sessionId,
       name,
@@ -390,15 +374,13 @@ export class RemoteService {
       expiresAt: Math.min(session.qr.expiresAt, now + REMOTE_PAIRING_REQUEST_TTL_MS),
     }
     // 一次性二维码会话只保留最新一把设备密钥的待确认请求（同一指纹重试已在上方幂等返回），
-    // 避免手机反复重试时桌面待确认列表堆积多条记录。Tailscale 邀请会话保持其他指纹拒绝。
+    // 避免手机反复重试时桌面待确认列表堆积多条记录。
     this.pending = [
-      ...this.pending.filter(
-        (item) => item.expiresAt > now && (invite || item.sessionId !== sessionId),
-      ),
+      ...this.pending.filter((item) => item.expiresAt > now && item.sessionId !== sessionId),
       request,
     ]
     this.emitChanged()
-    if (invite) this.deps.onPairRequest?.()
+    this.deps.onPairRequest?.()
     return { requestId: request.id, status: 'pending_confirmation' }
   }
 
@@ -419,8 +401,7 @@ export class RemoteService {
     }
     this.deps.configStore.addDevice(device)
     // 一次性二维码：确认一台设备后作废会话与同会话其他待确认请求。
-    if (request.viaTailnet) this.invites.delete(request.sessionId)
-    else this.pairing = undefined
+    this.pairing = undefined
     this.pending = this.pending.filter((item) => item.sessionId !== request.sessionId && item.fingerprint !== request.fingerprint)
     this.emitChanged()
     return this.snapshot()
@@ -433,6 +414,11 @@ export class RemoteService {
     this.deps.onRevoked?.(id)
     this.emitChanged()
     return this.snapshot()
+  }
+
+  /** 已登记设备的显示名称；未登记返回 undefined（网络层显示在线对端用）。 */
+  deviceNameById(deviceId: string): string | undefined {
+    return this.deps.configStore.getDevice(deviceId)?.name
   }
 
   /** 从电脑端设置页修改已配对手机的名称；手机在下一次轮询时同步。 */
@@ -466,9 +452,9 @@ export class RemoteService {
       session.lastRunId, session.pendingInteractionId])
   }
 
-  private async waitForChange(raw: unknown): Promise<void> {
+  private async waitForChange(raw: unknown, peerId?: string): Promise<void> {
     const envelope = this.parseEnvelope(raw)
-    this.authenticateDevice(envelope)
+    this.authenticateDevice(envelope, peerId)
     const { sessionId, cursor } = envelope.params as RemoteConversationGetParams
     const session = this.visibleConversations().find((item) => item.id === sessionId)
     if (!session || cursor !== this.cursor(session)) return
@@ -522,21 +508,21 @@ export class RemoteService {
     return { ...base, turns }
   }
 
-  async handleHttpRpc(raw: unknown): Promise<RemoteRpcResponse> {
+  async handleHttpRpc(raw: unknown, peerId?: string): Promise<RemoteRpcResponse> {
     const request = raw as Partial<RemoteRequestEnvelope> | null
     if (request?.method === 'sessions/get' && (request.params as RemoteConversationGetParams)?.cursor) {
       try {
-        await this.waitForChange(raw)
+        await this.waitForChange(raw, peerId)
       } catch (error) {
         if (error instanceof RemoteError) return { ok: false, error: { code: error.code, message: error.message } }
         throw error
       }
     }
-    if (request?.method !== 'sessions/send') return this.handleRpc(raw)
+    if (request?.method !== 'sessions/send') return this.handleRpc(raw, peerId)
     const start = this.now()
     try {
       const envelope = this.parseEnvelope(raw)
-      const device = this.authenticateDevice(envelope)
+      const device = this.authenticateDevice(envelope, peerId)
       const port = this.deps.conversations
       if (!port) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
       const { projectId, sessionId, content } = (envelope.params ?? {}) as Partial<RemoteConversationSend>
@@ -574,14 +560,14 @@ export class RemoteService {
     }
   }
 
-  handleRpc(raw: unknown): RemoteRpcResponse {
+  handleRpc(raw: unknown, peerId?: string): RemoteRpcResponse {
     const startedAt = this.now()
     const input = (raw ?? {}) as Record<string, unknown>
     const method = typeof input.method === 'string' ? input.method.slice(0, 64) : 'unknown'
     const deviceId = typeof input.deviceId === 'string' ? input.deviceId.slice(0, 128) : undefined
     const device = deviceId ? { deviceId, ...this.deviceNameOf(deviceId) } : {}
     try {
-      const result = this.dispatchRpc(raw)
+      const result = this.dispatchRpc(raw, peerId)
       this.recordDiagnostic({
         at: startedAt,
         method,
@@ -618,9 +604,9 @@ export class RemoteService {
     return name ? { deviceName: name } : {}
   }
 
-  private dispatchRpc(raw: unknown): unknown {
+  private dispatchRpc(raw: unknown, peerId?: string): unknown {
     const envelope = this.parseEnvelope(raw)
-    const device = this.authenticateDevice(envelope)
+    const device = this.authenticateDevice(envelope, peerId)
     const config = this.deps.configStore.getConfig()
     if (!config.enabled) throw new RemoteError('REMOTE_DISABLED')
     switch (envelope.method) {
@@ -687,7 +673,7 @@ export class RemoteService {
     }
   }
 
-  private authenticateDevice(envelope: RemoteRequestEnvelope): RemoteDevice {
+  private authenticateDevice(envelope: RemoteRequestEnvelope, peerId?: string): RemoteDevice {
     const device = this.deps.configStore.getDevice(envelope.deviceId)
     if (!device) throw new RemoteError('REMOTE_DEVICE_UNKNOWN')
     if (!this.deps.configStore.getConfig().enabled) throw new RemoteError('REMOTE_DISABLED')
@@ -700,6 +686,10 @@ export class RemoteService {
     })
     if (!verifyDeviceSignature(device.publicKey, payload, envelope.signature)) {
       throw new RemoteError('REMOTE_SIGNATURE_INVALID')
+    }
+    // 经 iroh 连接到达的请求：连接对端 EndpointId 必须等于设备登记的公钥。
+    if (peerId && publicKeyHex(device.publicKey) !== peerId.toLowerCase()) {
+      throw new RemoteError('REMOTE_DEVICE_MISMATCH')
     }
     this.deps.configStore.touchDevice(device.id, { lastSeenAt: this.now() })
     return device
@@ -1137,9 +1127,6 @@ export class RemoteService {
 
   private prunePairing(): void {
     const now = this.now()
-    for (const [id, session] of this.invites) {
-      if (session.qr.expiresAt <= now) this.invites.delete(id)
-    }
     if (this.pairing && this.pairing.qr.expiresAt <= now) this.pairing = undefined
     this.pending = this.pending.filter((request) => request.expiresAt > now)
   }

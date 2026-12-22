@@ -344,7 +344,6 @@ const api = {
       ipcRenderer.invoke(REMOTE_IPC.REVOKE_DEVICE, deviceId),
     renameDevice: (deviceId: string, name: string): Promise<RemoteConfigSnapshot> =>
       ipcRenderer.invoke(REMOTE_IPC.RENAME_DEVICE, deviceId, name),
-    loginTailscale: (): Promise<RemoteConfigSnapshot> => ipcRenderer.invoke(REMOTE_IPC.TAILSCALE),
     onChanged: (listener: () => void): (() => void) => {
       const handler = (): void => listener()
       ipcRenderer.on(REMOTE_PUSH.CHANGED, handler)
