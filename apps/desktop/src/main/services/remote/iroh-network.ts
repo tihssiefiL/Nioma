@@ -207,8 +207,10 @@ export class IrohNetwork {
       })
       void this.receive(endpoint, service, generation)
       void this.pollRelays(endpoint, generation)
-    }).catch(() => {
-      this.setStatus({ state: 'error', error: 'Iroh 网络启动失败，请检查身份文件与网络连接。' })
+    }).catch((error: unknown) => {
+      const reason = error instanceof Error ? error.message : String(error)
+      console.error('[remote] iroh network failed to start:', error)
+      this.setStatus({ state: 'error', error: `Iroh 网络启动失败：${reason}` })
     })
     return this.transition
   }

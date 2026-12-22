@@ -83,6 +83,18 @@ describe('iroh network', () => {
     expect(network.snapshot().state).toBe('off')
   })
 
+  it('surfaces the underlying bind error when iroh fails to start', async () => {
+    const service = serviceStub()
+    const network = new IrohNetwork(async () => {
+      throw new Error('cannot load @number0/iroh-win32-x64')
+    }, '/test', vi.fn())
+    await network.sync(service, true)
+    expect(network.snapshot()).toMatchObject({
+      state: 'error',
+      error: expect.stringContaining('cannot load @number0/iroh-win32-x64'),
+    })
+  })
+
   it('reports iroh relay connection state in snapshots', async () => {
     const service = serviceStub()
     const endpoint: IrohEndpointHandle = {

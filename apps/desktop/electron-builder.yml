@@ -27,6 +27,9 @@ npmRebuild: false
 # 否则运行时既加载失败，也无法执行辅助程序。
 asarUnpack:
   - node_modules/node-pty/**
+  # @number0/iroh 通过 NAPI 加载原生库（含 @number0/iroh-<platform> 子包），
+  # 留在 app.asar 内无法 dlopen，必须解包到 app.asar.unpacked。
+  - node_modules/@number0/**
 
 win:
   target:
