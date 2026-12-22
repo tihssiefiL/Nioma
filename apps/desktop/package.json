@@ -10,10 +10,10 @@
     "dist:mac": "electron-vite build && electron-builder --mac --arm64",
     "dist:mac:ci": "electron-vite build && electron-builder --mac --arm64 --publish never",
     "dist:mac:publish": "electron-vite build && electron-builder --mac --arm64 --publish always",
-    "dist:win": "electron-vite build && electron-builder --win --x64",
-    "dist:win:ci": "electron-vite build && electron-builder --win --x64 --publish never",
-    "dist:win:publish": "electron-vite build && electron-builder --win --x64 --publish always",
-    "dist:win:arm64": "electron-vite build && electron-builder --win --arm64"
+    "dist:win": "bun run ../../scripts/fetch-iroh-native.ts win-x64 && electron-vite build && electron-builder --win --x64",
+    "dist:win:ci": "bun run ../../scripts/fetch-iroh-native.ts win-x64 && electron-vite build && electron-builder --win --x64 --publish never",
+    "dist:win:publish": "bun run ../../scripts/fetch-iroh-native.ts win-x64 && electron-vite build && electron-builder --win --x64 --publish always",
+    "dist:win:arm64": "bun run ../../scripts/fetch-iroh-native.ts win-arm64 && electron-vite build && electron-builder --win --arm64"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.10.0",
