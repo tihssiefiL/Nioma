@@ -13949,3 +13949,61 @@ body.is-resizing .workspace {
   align-items: center;
   margin-top: 12px;
 }
+
+/* 项目引用工作区：只读/读写徽标与授权确认框的候选清单 */
+.tree-link-badge {
+  margin-left: 6px;
+  flex: none;
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+}
+.tree-link-badge.read {
+  color: var(--warn, #b45309);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+.tree-link-badge.write {
+  color: var(--ok, #15803d);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+.tree-link-badge.missing {
+  color: var(--danger-text, #dc2626);
+}
+.link-candidates {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow: auto;
+}
+.link-candidates li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-subtle, rgba(127, 127, 127, 0.08));
+}
+.link-candidates li.rejected {
+  opacity: 0.75;
+}
+.link-candidate-name {
+  font-weight: 600;
+}
+.link-candidate-path {
+  color: var(--muted, #6b7280);
+  font-size: 12px;
+  word-break: break-all;
+}
+.link-candidate-reason {
+  color: var(--danger-text, #dc2626);
+  font-size: 12px;
+}

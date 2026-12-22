@@ -1,4 +1,3 @@
-import { join } from 'node:path'
 import { dialog, ipcMain, shell } from 'electron'
 import { FILE_IPC } from '@nioma/protocol'
 import type { FileService } from '../services/file-service'
@@ -8,76 +7,76 @@ import {
   registerPageDirectory,
   resolveLocalPageFile,
 } from '../services/page-local'
-import type { ProjectSessionStore } from '../services/project-session-store'
-import { assertInsideGrant } from '../services/workspace'
+import type { ProjectSessionStore, ProjectRecord } from '../services/project-session-store'
+import {
+  listWorkspaceTree,
+  resolveWorkspacePath,
+  type WorkspaceTarget,
+} from '../services/project-workspace'
 
 export function registerFileIpc(store: ProjectSessionStore, files: FileService): void {
-  /**
-   * 渲染层只给项目 id 与项目内相对路径；绝对路径在主进程解析，
-   * 越界、不存在都由 `assertInsideGrant` 拦住，不接受渲染层传来的绝对路径。
-   */
-  function resolveInProject(projectId: unknown, path: unknown): string {
-    if (typeof projectId !== 'string' || typeof path !== 'string') throw new Error('参数错误')
-    const project = store.getProject(projectId)
-    if (!project) throw new Error('项目不存在')
-    const grant = {
-      root: project.root,
-      mode: 'read' as const,
-      source: 'project' as const,
-      grantedAt: project.createdAt,
-    }
-    return assertInsideGrant(join(project.root, path), [grant]).absolute
-  }
-
-  ipcMain.handle(FILE_IPC.TREE, (_event, projectId: unknown) => {
+  function requireProject(projectId: unknown): ProjectRecord {
     if (typeof projectId !== 'string') throw new Error('参数错误')
     const project = store.getProject(projectId)
     if (!project) throw new Error('项目不存在')
-    return files.list(project.root)
+    return project
+  }
+
+  /**
+   * 渲染层只给项目 id 与路径（项目内相对路径，或引用工作区的绝对路径）；
+   * 真实路径与权限在主进程按项目工作区解析，越界与只读引用都由这里拦住。
+   */
+  function resolveTarget(
+    projectId: unknown,
+    path: unknown,
+    need: 'read' | 'write',
+  ): { project: ProjectRecord; target: WorkspaceTarget } {
+    if (typeof path !== 'string') throw new Error('参数错误')
+    const project = requireProject(projectId)
+    return { project, target: resolveWorkspacePath(project, path, need) }
+  }
+
+  ipcMain.handle(FILE_IPC.TREE, (_event, projectId: unknown) => {
+    const project = requireProject(projectId)
+    return listWorkspaceTree(project, files)
   })
 
   ipcMain.handle(FILE_IPC.READ, (_event, projectId: unknown, path: unknown) => {
-    if (typeof projectId !== 'string' || typeof path !== 'string') throw new Error('参数错误')
-    const project = store.getProject(projectId)
-    if (!project) throw new Error('项目不存在')
-    return files.read(project.root, path)
+    const { target } = resolveTarget(projectId, path, 'read')
+    return files.read(target.root, target.rel)
   })
 
   ipcMain.handle(FILE_IPC.CREATE, (_event, projectId: unknown, path: unknown) => {
-    if (typeof projectId !== 'string' || typeof path !== 'string') throw new Error('参数错误')
-    const project = store.getProject(projectId)
-    if (!project) throw new Error('项目不存在')
-    return files.create(project.root, path)
+    const { target } = resolveTarget(projectId, path, 'write')
+    return files.create(target.root, target.rel)
   })
 
   ipcMain.handle(FILE_IPC.DELETE, (_event, projectId: unknown, path: unknown) => {
-    if (typeof projectId !== 'string' || typeof path !== 'string') throw new Error('参数错误')
-    const project = store.getProject(projectId)
-    if (!project) throw new Error('项目不存在')
-    files.delete(project.root, path)
+    const { target } = resolveTarget(projectId, path, 'write')
+    files.delete(target.root, target.rel)
     return true
   })
 
   ipcMain.handle(FILE_IPC.MOVE, (_event, projectId: unknown, from: unknown, to: unknown) => {
-    if (typeof projectId !== 'string' || typeof from !== 'string' || typeof to !== 'string') {
-      throw new Error('参数错误')
-    }
-    const project = store.getProject(projectId)
-    if (!project) throw new Error('项目不存在')
-    return files.move(project.root, from, to)
+    const { target: fromTarget } = resolveTarget(projectId, from, 'write')
+    const { target: toTarget } = resolveTarget(projectId, to, 'write')
+    // 项目根与各引用根是各自独立的授权根：跨根移动等于把它们混在一起，不做。
+    if (fromTarget.root !== toTarget.root) throw new Error('不能跨工作区移动文件')
+    return files.move(fromTarget.root, fromTarget.rel, toTarget.rel)
   })
 
-  // 用系统默认程序打开：路径由主进程在授权目录内解析，不接受渲染层传来的绝对路径。
+  // 用系统默认程序打开：路径由主进程在工作区内解析，不接受渲染层传来的绝对路径。
   ipcMain.handle(FILE_IPC.OPEN, async (_event, projectId: unknown, path: unknown) => {
-    const absolute = resolveInProject(projectId, path)
-    const message = await shell.openPath(absolute)
+    const { target } = resolveTarget(projectId, path, 'read')
+    const message = await shell.openPath(target.absolute)
     return { ok: message === '', message }
   })
 
   // HTML 页面预览：把项目里的 .html/.htm 交给 `nioma-page://` 协议，
   // 相对 CSS/JS 才能正常解析。token 是一次性的、1 小时过期，重读时再取。
   ipcMain.handle(FILE_IPC.PAGE_URL, (_event, projectId: unknown, path: unknown) => {
-    const { htmlPath, directory } = resolveLocalPageFile(resolveInProject(projectId, path))
+    const { target } = resolveTarget(projectId, path, 'read')
+    const { htmlPath, directory } = resolveLocalPageFile(target.absolute)
     return buildPageFileUrl(registerPageDirectory(directory), htmlPath)
   })
 
@@ -85,15 +84,14 @@ export function registerFileIpc(store: ProjectSessionStore, files: FileService):
   ipcMain.handle(
     FILE_IPC.OPEN_IN_FILE_MANAGER,
     async (_event, projectId: unknown, path: unknown) => {
-      await openInFileManager(resolveInProject(projectId, path))
+      const { target } = resolveTarget(projectId, path, 'read')
+      await openInFileManager(target.absolute)
       return true
     },
   )
 
   ipcMain.handle(FILE_IPC.IMPORT, async (_event, projectId: unknown) => {
-    if (typeof projectId !== 'string') throw new Error('参数错误')
-    const project = store.getProject(projectId)
-    if (!project) throw new Error('项目不存在')
+    const project = requireProject(projectId)
     const result = await dialog.showOpenDialog({
       title: '导入项目文件',
       buttonLabel: '导入',
@@ -104,9 +102,7 @@ export function registerFileIpc(store: ProjectSessionStore, files: FileService):
   })
 
   ipcMain.handle(FILE_IPC.IMPORT_DIR, async (_event, projectId: unknown) => {
-    if (typeof projectId !== 'string') throw new Error('参数错误')
-    const project = store.getProject(projectId)
-    if (!project) throw new Error('项目不存在')
+    const project = requireProject(projectId)
     const result = await dialog.showOpenDialog({
       title: '导入文件夹',
       buttonLabel: '导入',
@@ -117,15 +113,10 @@ export function registerFileIpc(store: ProjectSessionStore, files: FileService):
   })
 
   ipcMain.handle(FILE_IPC.IMPORT_PATHS, (_event, projectId: unknown, paths: unknown) => {
-    if (
-      typeof projectId !== 'string' ||
-      !Array.isArray(paths) ||
-      paths.some((path) => typeof path !== 'string')
-    ) {
+    if (!Array.isArray(paths) || paths.some((path) => typeof path !== 'string')) {
       throw new Error('参数错误')
     }
-    const project = store.getProject(projectId)
-    if (!project) throw new Error('项目不存在')
+    const project = requireProject(projectId)
     return files.importDropped(project.root, paths as string[])
   })
 }

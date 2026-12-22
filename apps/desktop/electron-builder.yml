@@ -15,6 +15,9 @@ files:
 
 # 内置技能与内置插件（只读）随包分发到 resources/skills、resources/plugins。
 extraResources:
+  - from: resources/network
+    to: network
+    filter: ["*.dylib", "*.dll", "*.so"]
   - from: resources/skills
     to: skills
   - from: resources/plugins
@@ -26,6 +29,8 @@ npmRebuild: false
 # conpty.dll / OpenConsole.exe 必须解包到 app.asar.unpacked，
 # 否则运行时既加载失败，也无法执行辅助程序。
 asarUnpack:
+  - node_modules/koffi/**
+  - node_modules/@koromix/**
   - node_modules/node-pty/**
 
 win:

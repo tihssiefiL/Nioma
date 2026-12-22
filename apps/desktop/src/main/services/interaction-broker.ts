@@ -7,6 +7,7 @@ import type {
   HostRequest,
   InteractionRequest,
   InteractionSource,
+  RemoteInteractionResponse,
   PlanAnswer,
   PlanPayload,
   RemoteApprovalDevice,
@@ -65,7 +66,7 @@ export interface SettledInteraction {
   plan?: TurnPlan
   /** 提问事实（`kind: 'ask_user'`）：问题与用户的选择配对保存。 */
   answers?: TurnAskAnswer[]
-  /** 远程审批来源设备（`source: 'remote'`）。 */
+  /** 远程交互来源设备（`source: 'remote'`）。 */
   remoteDevice?: RemoteApprovalDevice
   /** Time the dialog was open before it settled. */
   waitedMs?: number
@@ -409,19 +410,49 @@ export class InteractionBroker {
   }
 
   /**
-   * 远程审批决议：只接受已在等待的 approval 类交互，不改写内容，也不授予本会话授权。
+   * 远程交互回应（审批 / 提问 / 方案）：只接受已在等待的同类交互，
+   * 不改写交互内容，也不授予本会话授权；来源记为 remote + 设备。
    * 返回是否真的裁决了一条待处理交互（项已失效/已由另一端处理时返回 false）。
    */
-  respondRemoteApproval(
+  respondRemoteInteraction(
     interactionId: string,
-    decision: 'approve' | 'deny',
+    response: RemoteInteractionResponse,
     device: RemoteApprovalDevice,
   ): boolean {
     const pending = this.pending.get(interactionId)
-    if (!pending || pending.request.kind !== 'approval') return false
-    if (decision !== 'approve' && decision !== 'deny') return false
-    const answer: ApprovalAnswer = {
-      decision: decision === 'approve' ? 'once' : 'deny',
+    if (!pending || !response || pending.request.kind !== response.kind) return false
+    if (response.kind === 'approval') {
+      if (response.decision !== 'approve' && response.decision !== 'deny') return false
+      const answer: ApprovalAnswer = {
+        decision: response.decision === 'approve' ? 'once' : 'deny',
+        source: 'remote',
+        remoteDevice: { id: device.id, name: device.name },
+      }
+      this.finish(pending, answer)
+      return true
+    }
+    if (response.kind === 'plan') {
+      if (response.decision !== 'approve' && response.decision !== 'reject') return false
+      const feedback = typeof response.feedback === 'string' ? response.feedback.trim().slice(0, 1000) : ''
+      const answer: PlanAnswer = {
+        decision: response.decision,
+        ...(response.decision === 'approve' ? { planId: pending.request.interactionId } : {}),
+        source: 'remote',
+        remoteDevice: { id: device.id, name: device.name },
+        ...(feedback ? { feedback } : {}),
+      }
+      this.finish(pending, answer)
+      return true
+    }
+    const rows = response.answers
+    if (
+      !Array.isArray(rows) ||
+      !rows.every((row) => Array.isArray(row) && row.every((item) => typeof item === 'string'))
+    ) {
+      return false
+    }
+    const answer: AskUserAnswer = {
+      answers: rows.map((row) => row.map((item) => item.slice(0, 2000))),
       source: 'remote',
       remoteDevice: { id: device.id, name: device.name },
     }
@@ -644,6 +675,7 @@ export class InteractionBroker {
           verdict: approved ? 'approved' : 'denied',
           source,
           plan: toTurnPlan(request.plan),
+          ...((answer as PlanAnswer).remoteDevice ? { remoteDevice: (answer as PlanAnswer).remoteDevice } : {}),
           waitedMs: Math.max(0, at - openedAt),
           at,
         })
@@ -666,6 +698,9 @@ export class InteractionBroker {
           request.askUser.questions,
           (answer as AskUserAnswer).answers ?? [],
         ),
+        ...((answer as AskUserAnswer).remoteDevice
+          ? { remoteDevice: (answer as AskUserAnswer).remoteDevice }
+          : {}),
         waitedMs: Math.max(0, at - openedAt),
         at,
       })

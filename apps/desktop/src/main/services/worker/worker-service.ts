@@ -213,6 +213,13 @@ export class WorkerService {
       .map((project) => ({ id: project.id, name: project.name, root: project.root }))
   }
 
+  /** 电脑上的所有项目（含之后新增的）：供已配对手机共享项目与对话，不受外部接管授权限制。 */
+  listProjects(): Array<{ id: string; name: string; root: string }> {
+    return this.deps.store
+      .listProjects()
+      .map((project) => ({ id: project.id, name: project.name, root: project.root }))
+  }
+
   listTasks(filter: { status?: string; projectId?: string; limit?: number } = {}): WorkerTask[] {
     let tasks = this.deps.tasks.list()
     if (filter.status) tasks = tasks.filter((task) => task.status === filter.status)

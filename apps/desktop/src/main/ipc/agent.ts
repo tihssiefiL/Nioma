@@ -125,7 +125,7 @@ export function registerAgentIpc(
   }) => Promise<{ expertName: string; advice: string } | null>,
   /** 插件系统：按会话解析生效插件的能力（技能 / 指令 / MCP）。 */
   pluginManager?: PluginManager,
-): void {
+) {
   /**
    * Snapshot the session's MCP choice into the run plan. `off`, chat mode and a
    * catalog with no enabled server all collapse to「注册零个服务器」, so the
@@ -184,10 +184,8 @@ export function registerAgentIpc(
     }
     await runtime.steerRun(session.id, run, text.trim())
   })
-  ipcMain.handle(
-    AGENT_IPC.SEND,
-    async (
-      _event,
+  const send = async (
+      _event: unknown,
       input: unknown,
       sessionId: unknown,
       referencedPaths: unknown,
@@ -361,6 +359,7 @@ export function registerAgentIpc(
       ...(pluginPlan.configs.length > 0 ? { pluginConfigs: pluginPlan.configs } : {}),
       ...(sessionFiles.length > 0 ? { sessionFiles } : {}),
       ...(referencePaths.length > 0 ? { referencePaths } : {}),
+      ...(boundProject?.linkedRoots?.length ? { linkedRoots: boundProject.linkedRoots } : {}),
       // 点选的元素只对这一轮成立：它是「我说的就是这个」的强信号。
       ...(selectedElements.length > 0 ? { selectedElements } : {}),
       ...(selectionQuotes.length > 0 ? { selectedQuotes: selectionQuotes } : {}),
@@ -511,7 +510,8 @@ export function registerAgentIpc(
     store.updateSession(sessionId, title ? { title } : {})
 
     return result
-  })
+  }
+  ipcMain.handle(AGENT_IPC.SEND, send)
 
   ipcMain.handle(AGENT_IPC.STOP, async (_event, sessionId?: unknown) => {
     // A pending approval/question belongs to the run being stopped: resolve it
@@ -576,7 +576,7 @@ export function registerAgentIpc(
   // 重放；而会话日志对进行中的轮次只有 turn/start。这里把累计快照作为
   // run.snapshot 事件推进同一条队列：快照之前的增量已被它覆盖，之后的增量
   // 照常追加，顺序由队列保证，不会重复或丢字。没有进行中的 run 则不发。
-  ipcMain.handle(AGENT_IPC.RECOVER, (_event, sessionId: unknown): void => {
+  const recover = (_event: unknown, sessionId: unknown): void => {
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
     if (!runSnapshots || !queueEvent) return
     const live = runSnapshots.forSession(sessionId)
@@ -603,7 +603,8 @@ export function registerAgentIpc(
       ...(live.changes.size > 0 ? { changes: [...live.changes.values()] } : {}),
       ...(live.compacting ? { compacting: true } : {}),
     })
-  })
+  }
+  ipcMain.handle(AGENT_IPC.RECOVER, recover)
 
   // Context ring under the composer: read-only, no model call.
   ipcMain.handle(AGENT_IPC.CONTEXT, (_event, sessionId: unknown) => {
@@ -625,4 +626,10 @@ export function registerAgentIpc(
       ...(target.projectRoot ? { cwd: target.projectRoot } : {}),
     })
   })
+  return async (sessionId: string, content: string) => {
+    const result = await send(undefined, content, sessionId, [], [])
+    if (!('runId' in result)) throw new Error('发送已取消')
+    recover(undefined, sessionId)
+    return result.runId
+  }
 }

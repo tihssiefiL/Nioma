@@ -1,6 +1,5 @@
 import { accessSync, constants, existsSync, lstatSync, readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { MAX_REFERENCES, describeError } from '@nioma/protocol'
 import type {
@@ -14,14 +13,12 @@ import type {
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 import { FileService, readDirEntries } from './file-service'
-import { assertInsideGrant, toReal } from './workspace'
+import { assertInsideGrant, isForbiddenRootPath, toReal } from './workspace'
 
 interface StoreShape {
   version: 1
   items: SessionReference[]
 }
-
-const WINDOWS_DRIVE_ROOT = /^[A-Za-z]:[\\/]$/
 
 function validateSessionId(sessionId: string): void {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sessionId)) {
@@ -31,13 +28,6 @@ function validateSessionId(sessionId: string): void {
 
 function toPosix(path: string): string {
   return path.split('\\').join('/')
-}
-
-/** 文件系统根、用户主目录本身、Windows 盘符根都不允许引用。 */
-function isForbiddenRoot(realPath: string): boolean {
-  if (realPath === '/' || realPath === '\\') return true
-  if (WINDOWS_DRIVE_ROOT.test(realPath)) return true
-  return realPath === toReal(homedir())
 }
 
 /**
@@ -111,7 +101,7 @@ export class ReferenceService {
       const stat = lstatSync(real)
       const kind: ReferenceKind | null = stat.isDirectory() ? 'dir' : stat.isFile() ? 'file' : null
       if (kind === null) throw new Error(describeError('REFERENCE_INVALID_TYPE', sourcePath))
-      if (isForbiddenRoot(real)) throw new Error(describeError('REFERENCE_ROOT_FORBIDDEN', real))
+      if (isForbiddenRootPath(real)) throw new Error(describeError('REFERENCE_ROOT_FORBIDDEN', real))
       if (seen.has(real)) continue
 
       seen.add(real)

@@ -102,6 +102,8 @@ import type {
   UsageSummary,
   UpdateCheckResult,
   UpdateDownloadPush,
+  LinkedRootCandidate,
+  LinkedRootMode,
   ProjectCreateInput,
   ProjectInfo,
   ProjectParentPick,
@@ -114,9 +116,7 @@ import type {
   WorkerClient,
   WorkerConfigSnapshot,
   WorkerTask,
-  RemoteBridgeCreateResult,
   RemoteConfigSnapshot,
-  RemoteDeviceUpdateInput,
   RemotePairingConfirmInput,
   ReferenceTreeEntry,
   RevertOptions,
@@ -340,18 +340,11 @@ const api = {
     cancelPairing: (): Promise<RemoteConfigSnapshot> => ipcRenderer.invoke(REMOTE_IPC.CANCEL_PAIRING),
     confirmPairing: (input: RemotePairingConfirmInput): Promise<RemoteConfigSnapshot> =>
       ipcRenderer.invoke(REMOTE_IPC.CONFIRM_PAIRING, input),
-    updateDevice: (input: RemoteDeviceUpdateInput): Promise<RemoteConfigSnapshot> =>
-      ipcRenderer.invoke(REMOTE_IPC.UPDATE_DEVICE, input),
     revokeDevice: (deviceId: string): Promise<RemoteConfigSnapshot> =>
       ipcRenderer.invoke(REMOTE_IPC.REVOKE_DEVICE, deviceId),
-    createBridge: (name?: string): Promise<RemoteBridgeCreateResult> =>
-      ipcRenderer.invoke(REMOTE_IPC.CREATE_BRIDGE, name),
-    revokeBridge: (bridgeId: string): Promise<RemoteConfigSnapshot> =>
-      ipcRenderer.invoke(REMOTE_IPC.REVOKE_BRIDGE, bridgeId),
-    startBridge: (): Promise<RemoteConfigSnapshot> =>
-      ipcRenderer.invoke(REMOTE_IPC.START_BRIDGE),
-    stopBridge: (): Promise<RemoteConfigSnapshot> =>
-      ipcRenderer.invoke(REMOTE_IPC.STOP_BRIDGE),
+    renameDevice: (deviceId: string, name: string): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.RENAME_DEVICE, deviceId, name),
+    loginTailscale: (): Promise<RemoteConfigSnapshot> => ipcRenderer.invoke(REMOTE_IPC.TAILSCALE),
     onChanged: (listener: () => void): (() => void) => {
       const handler = (): void => listener()
       ipcRenderer.on(REMOTE_PUSH.CHANGED, handler)
@@ -722,6 +715,21 @@ const api = {
       ipcRenderer.invoke(PROJECT_IPC.SET_SKILL_REFS, id, names),
     setArchived: (id: string, archived: boolean): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.SET_ARCHIVED, id, archived),
+    /** 校验待引用的外部路径，返回候选清单（不落盘）。 */
+    inspectLinks: (id: string, paths: string[]): Promise<LinkedRootCandidate[]> =>
+      ipcRenderer.invoke(PROJECT_IPC.INSPECT_LINKS, id, paths),
+    /** 原生选择器选文件或文件夹作为引用候选；取消返回空数组。 */
+    pickLinks: (id: string, kind: 'file' | 'dir'): Promise<LinkedRootCandidate[]> =>
+      ipcRenderer.invoke(PROJECT_IPC.PICK_LINKS, id, kind),
+    /** 用户确认后加入项目引用；mode=write 即人工授权读写。 */
+    addLinks: (id: string, paths: string[], mode: LinkedRootMode): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.ADD_LINKS, id, paths, mode),
+    /** 切换引用权限：只读 / 授权读写。 */
+    setLinkMode: (id: string, linkId: string, mode: LinkedRootMode): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.SET_LINK_MODE, id, linkId, mode),
+    /** 移除引用（不删除磁盘文件）。 */
+    removeLink: (id: string, linkId: string): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.REMOVE_LINK, id, linkId),
   },
   storeRecovery: {
     status: (): Promise<StoreRecoveryStatus> => ipcRenderer.invoke(STORE_RECOVERY_IPC.STATUS),

@@ -1,4 +1,5 @@
 import { realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { describeError } from '@nioma/protocol'
 
@@ -7,7 +8,7 @@ const PATH_OUTSIDE_GRANT = 'PATH_OUTSIDE_GRANT'
 export interface WorkspaceGrant {
   root: string
   mode: 'read' | 'write'
-  source: 'project' | 'session-attachment' | 'session-reference' | 'user-picked' | 'system'
+  source: 'project' | 'project-link' | 'session-attachment' | 'session-reference' | 'user-picked' | 'system'
   grantedAt: number
 }
 
@@ -51,6 +52,18 @@ export function isInsideBase(
  */
 export function isFilesystemRoot(path: string): boolean {
   return dirname(path) === path
+}
+
+const WINDOWS_DRIVE_ROOT = /^[A-Za-z]:[\\/]$/
+
+/**
+ * 文件系统根、Windows 盘符根、用户主目录本身都不允许作为授权根（项目引用、会话引用同口径）。
+ * 已通过 `toReal` 归一化后的路径传入。
+ */
+export function isForbiddenRootPath(realPath: string): boolean {
+  if (realPath === '/' || realPath === '\\') return true
+  if (WINDOWS_DRIVE_ROOT.test(realPath)) return true
+  return realPath === toReal(homedir())
 }
 
 export function toReal(path: string): string {

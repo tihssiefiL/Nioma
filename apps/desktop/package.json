@@ -5,15 +5,15 @@
   "private": true,
   "main": "out/main/index.js",
   "scripts": {
-    "dev": "NIOMA_DEV=1 electron-vite dev",
-    "build": "electron-vite build",
-    "dist:mac": "electron-vite build && electron-builder --mac --arm64",
-    "dist:mac:ci": "electron-vite build && electron-builder --mac --arm64 --publish never",
-    "dist:mac:publish": "electron-vite build && electron-builder --mac --arm64 --publish always",
-    "dist:win": "electron-vite build && electron-builder --win --x64",
-    "dist:win:ci": "electron-vite build && electron-builder --win --x64 --publish never",
-    "dist:win:publish": "electron-vite build && electron-builder --win --x64 --publish always",
-    "dist:win:arm64": "electron-vite build && electron-builder --win --arm64"
+    "dev": "node build-network.mjs && NIOMA_DEV=1 electron-vite dev",
+    "build": "node build-network.mjs && electron-vite build",
+    "dist:mac": "node build-network.mjs && electron-vite build && electron-builder --mac --arm64",
+    "dist:mac:ci": "node build-network.mjs && electron-vite build && electron-builder --mac --arm64 --publish never",
+    "dist:mac:publish": "node build-network.mjs && electron-vite build && electron-builder --mac --arm64 --publish always",
+    "dist:win": "node build-network.mjs && electron-vite build && electron-builder --win --x64",
+    "dist:win:ci": "node build-network.mjs && electron-vite build && electron-builder --win --x64 --publish never",
+    "dist:win:publish": "node build-network.mjs && electron-vite build && electron-builder --win --x64 --publish always",
+    "dist:win:arm64": "node build-network.mjs && electron-vite build && electron-builder --win --arm64"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.10.0",
@@ -27,6 +27,7 @@
     "@xterm/xterm": "6.0.0",
     "diff": "8.0.4",
     "fflate": "^0.8.4",
+    "koffi": "^3.5.1",
     "linkedom": "^0.18.15",
     "node-pty": "1.1.0",
     "qrcode.react": "^4.2.0",

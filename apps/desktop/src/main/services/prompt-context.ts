@@ -326,6 +326,18 @@ export function buildTurnContext(
     )
   }
 
+  if (mode === 'agent' && (context?.linkedRoots?.length ?? 0) > 0) {
+    const lines = (context?.linkedRoots ?? []).map((root) => {
+      const label = root.kind === 'dir' ? `目录 ${root.path}/` : `文件 ${root.path}`
+      return root.mode === 'write'
+        ? `- ${label}（可读写，与项目目录同等；改动会被记录并支持撤销）`
+        : `- ${label}（只读引用，不可写入）`
+    })
+    sections.push(
+      `<linked-roots>\n项目还引用了以下外部工作区（绝对路径），按授权说明使用：\n\n${lines.join('\n')}\n</linked-roots>`,
+    )
+  }
+
   if (mode === 'agent' && generatedRoot) {
     sections.push(
       `<generated-files>\n本轮需要新生成文件时，写入以下受控目录；不要写入上传附件目录：\n${generatedRoot}\n</generated-files>`,

@@ -1,17 +1,13 @@
 import { useEffect, useState } from 'react'
 import { useSetAtom } from 'jotai'
 import { QRCodeSVG } from 'qrcode.react'
-import {
-  DEFAULT_REMOTE_PERMISSIONS,
-  REMOTE_PERMISSIONS,
-  REMOTE_PERMISSION_LABELS,
-  type RemoteBridgeClient,
-  type RemoteConfigSnapshot,
-  type RemoteDevice,
-  type RemotePairingRequest,
-  type RemotePermission,
+import type {
+  RemoteConfigSnapshot,
+  RemoteDevice,
+  RemoteNetworkPeer,
+  RemotePairingRequest,
 } from '@nioma/protocol'
-import { Button, CheckboxGroup, Input, Modal, Switch, confirm, notify } from '../ui'
+import { Button, Checkbox, Input, Modal, Switch, confirm, notify } from '../ui'
 import { settingsSectionAtom } from '../atoms/app-view-atoms'
 import { formatIpcError } from '../lib/ipc-error'
 
@@ -23,43 +19,32 @@ function formatTime(ms: number): string {
   return new Date(ms).toLocaleTimeString('zh-CN', { hour12: false })
 }
 
-type ConnectorState = 'none' | 'disabled' | 'online' | 'offline'
-
-/** 由快照推导连接状态：是否配置过连接器（存在 Bridge 凭据）、是否启用、Bridge 是否在线。 */
-function connectorState(snapshot: RemoteConfigSnapshot): ConnectorState {
-  if (snapshot.running && snapshot.bridgeOnline) return 'online'
-  if (snapshot.running) return 'offline'
-  if (snapshot.bridges.length === 0) return 'none'
-  return 'disabled'
+function pathLabel(path: RemoteNetworkPeer['path']): string {
+  switch (path.mode) {
+    case 'direct':
+      return path.addr ? `直连 ${path.addr}` : '直连'
+    case 'relay':
+      return path.relay ? `中继（DERP ${path.relay}）` : '中继'
+    case 'peer_relay':
+      return path.addr ? `节点中继 ${path.addr}` : '节点中继'
+    default:
+      return '尚未建立连接'
+  }
 }
 
-const CONNECTOR_LABELS: Record<ConnectorState, string> = {
-  none: '未配置连接器',
-  disabled: '已配置未启用',
-  online: '在线',
-  offline: '离线',
-}
-
-function permissionOptions() {
-  return REMOTE_PERMISSIONS.map((permission) => ({
-    value: permission,
-    label: REMOTE_PERMISSION_LABELS[permission],
-  }))
-}
-
-/** 调试摘要文本：只包含心跳/端点/配对状态与请求结果，不含任务正文、参数与密钥。 */
+/** 调试摘要文本：只包含网络/端点/配对状态与请求结果，不含任务正文、参数与密钥。 */
 function debugSummary(snapshot: RemoteConfigSnapshot): string {
   const iso = (at: number): string => new Date(at).toISOString()
   const lines: string[] = [
-    `远程服务：${snapshot.running ? '监听中' : '未监听'} ${snapshot.address}${snapshot.error ? `（${snapshot.error}）` : ''}`,
-    `Bridge：${snapshot.bridgeOnline ? '在线' : '离线'}，凭据 ${snapshot.bridges.length} 个`,
-    ...snapshot.bridges.map(
-      (bridge) =>
-        `  - ${bridge.name} (${bridge.id})：${bridge.lastUsedAt ? iso(bridge.lastUsedAt) : '尚未连接'}`,
-    ),
+    `电脑名称：${snapshot.desktopName}`,
+    `Tailscale：${snapshot.tailscale}`,
     `端点：${snapshot.endpoints.length} 个`,
     ...snapshot.endpoints.map(
       (endpoint) => `  - [${endpoint.kind}] ${endpoint.url} 证书指纹=${endpoint.certFingerprint}`,
+    ),
+    `手机线路：${snapshot.peers.length === 0 ? '无在线手机' : ''}`,
+    ...snapshot.peers.map(
+      (peer) => `  - ${peer.name} ${peer.ip} ${pathLabel(peer.path)}`,
     ),
     `配对：${snapshot.pairing ? `有效至 ${iso(snapshot.pairing.expiresAt)}` : '无'}；待确认 ${snapshot.pendingPairings.length} 个`,
     ...snapshot.pendingPairings.map(
@@ -74,36 +59,27 @@ function debugSummary(snapshot: RemoteConfigSnapshot): string {
   return lines.join('\n')
 }
 
-/**
- * 设置 → 远程连接（移动远控接入层）。
- *
- * 公开 Nioma 只管理连接开关、Bridge 凭据、配对与设备授权；
- * 手机 App、Bridge 与 Relay 在私有仓库。默认关闭，关闭时不监听任何远程端口。
- */
+type NameDialog =
+  | { kind: 'desktop'; initial: string }
+  | { kind: 'device'; device: RemoteDevice; initial: string }
+
 export function RemotePanel(): React.JSX.Element {
   const setSettingsSection = useSetAtom(settingsSectionAtom)
   const [snapshot, setSnapshot] = useState<RemoteConfigSnapshot | null>(null)
-  const [portDraft, setPortDraft] = useState('')
-  const [bridgeName, setBridgeName] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState<string | null>(null)
-  const [bridgeToken, setBridgeToken] = useState<{ name: string; token: string } | null>(null)
+  const [verified, setVerified] = useState(false)
   const [confirming, setConfirming] = useState<RemotePairingRequest | null>(null)
-  const [confirmProjects, setConfirmProjects] = useState<string[]>([])
-  const [confirmPermissions, setConfirmPermissions] = useState<RemotePermission[]>([
-    ...DEFAULT_REMOTE_PERMISSIONS,
-  ])
-  const [editing, setEditing] = useState<RemoteDevice | null>(null)
-  const [editProjects, setEditProjects] = useState<string[]>([])
-  const [editPermissions, setEditPermissions] = useState<RemotePermission[]>([])
+  const [nameDialog, setNameDialog] = useState<NameDialog | null>(null)
+  const [nameDraft, setNameDraft] = useState('')
+  const [nameSaving, setNameSaving] = useState(false)
 
-  async function refresh(adoptPort = false): Promise<void> {
+  async function refresh(): Promise<void> {
     try {
       const next = await window.nioma.remote.status()
       setSnapshot(next)
-      setPortDraft((current) => (adoptPort || !current ? String(next.config.port) : current))
       setError('')
     } catch (cause) {
       setError(formatIpcError(cause))
@@ -113,8 +89,8 @@ export function RemotePanel(): React.JSX.Element {
   }
 
   useEffect(() => {
-    void refresh(true)
-    const off = window.nioma.remote.onChanged(() => void refresh(false))
+    void refresh()
+    const off = window.nioma.remote.onChanged(() => void refresh())
     return off
   }, [])
 
@@ -133,44 +109,23 @@ export function RemotePanel(): React.JSX.Element {
     }
   }
 
-  function applySnapshot(next: RemoteConfigSnapshot, adoptPort = true): void {
+  function applySnapshot(next: RemoteConfigSnapshot): void {
     setSnapshot(next)
-    if (adoptPort) setPortDraft(String(next.config.port))
   }
 
   async function toggleEnabled(enabled: boolean): Promise<void> {
     if (!snapshot) return
     await run(async () => {
-      const port = Number(portDraft)
       const next = await window.nioma.remote.saveConfig({
         ...snapshot.config,
         enabled,
-        port: Number.isFinite(port) ? port : snapshot.config.port,
       })
       applySnapshot(next)
     }, '保存失败')
   }
 
-  async function startManagedBridge(): Promise<void> {
-    await run(async () => {
-      applySnapshot(await window.nioma.remote.startBridge())
-    }, '启动 Bridge 失败')
-  }
-
-  async function stopManagedBridge(): Promise<void> {
-    await run(async () => {
-      applySnapshot(await window.nioma.remote.stopBridge())
-    }, '停止 Bridge 失败')
-  }
-
-  async function savePort(): Promise<void> {
-    if (!snapshot) return
-    const port = Number(portDraft)
-    await run(async () => {
-      const next = await window.nioma.remote.saveConfig({ ...snapshot.config, port })
-      applySnapshot(next)
-      notify.success({ title: '远程连接配置已保存' })
-    }, '保存失败')
+  async function login(): Promise<void> {
+    await run(async () => { applySnapshot(await window.nioma.remote.loginTailscale()) }, '登录失败')
   }
 
   async function copy(text: string, label: string): Promise<void> {
@@ -182,93 +137,73 @@ export function RemotePanel(): React.JSX.Element {
     }
   }
 
-  async function createBridge(): Promise<void> {
-    await run(async () => {
-      const created = await window.nioma.remote.createBridge(bridgeName.trim() || undefined)
-      setBridgeName('')
-      setBridgeToken({ name: created.client.name, token: created.token })
-      await refresh(false)
-    }, '生成 Bridge 凭据失败')
-  }
-
-  async function revokeBridge(bridge: RemoteBridgeClient): Promise<void> {
-    const ok = await confirm({
-      title: '撤销 Bridge 凭据',
-      content: `撤销「${bridge.name}」后，它立即无法连接本机远程接口。`,
-      okText: '撤销凭据',
-      tone: 'danger',
-    })
-    if (!ok) return
-    setBusyId(bridge.id)
-    await run(async () => {
-      applySnapshot(await window.nioma.remote.revokeBridge(bridge.id))
-    }, '撤销失败')
-    setBusyId(null)
-  }
-
   async function startPairing(): Promise<void> {
     await run(async () => {
-      applySnapshot(await window.nioma.remote.startPairing(), false)
+      applySnapshot(await window.nioma.remote.startPairing())
     }, '生成配对码失败')
   }
 
   async function cancelPairing(): Promise<void> {
     await run(async () => {
-      applySnapshot(await window.nioma.remote.cancelPairing(), false)
+      applySnapshot(await window.nioma.remote.cancelPairing())
     }, '取消配对失败')
   }
 
   function openConfirm(request: RemotePairingRequest): void {
+    setVerified(false)
     setConfirming(request)
-    setConfirmProjects(snapshot?.availableProjects.map((project) => project.id) ?? [])
-    setConfirmPermissions([...DEFAULT_REMOTE_PERMISSIONS])
   }
 
   async function confirmPairing(): Promise<void> {
-    if (!confirming) return
+    if (!confirming || (confirming.viaTailnet && !verified)) return
     await run(async () => {
-      const next = await window.nioma.remote.confirmPairing({
-        requestId: confirming.id,
-        projectIds: confirmProjects,
-        permissions: confirmPermissions,
-      })
-      applySnapshot(next, false)
+      const next = await window.nioma.remote.confirmPairing({ requestId: confirming.id })
+      applySnapshot(next)
       setConfirming(null)
       notify.success({ title: '设备已配对' })
     }, '确认配对失败')
   }
 
-  function openEdit(device: RemoteDevice): void {
-    setEditing(device)
-    setEditProjects([...device.projectIds])
-    setEditPermissions([...device.permissions])
+  function openNameDialog(dialog: NameDialog): void {
+    setNameDraft(dialog.initial)
+    setNameDialog(dialog)
   }
 
-  async function saveDevice(): Promise<void> {
-    if (!editing) return
-    await run(async () => {
-      const next = await window.nioma.remote.updateDevice({
-        deviceId: editing.id,
-        projectIds: editProjects,
-        permissions: editPermissions,
-      })
-      applySnapshot(next, false)
-      setEditing(null)
-    }, '保存设备授权失败')
+  async function saveName(): Promise<void> {
+    if (!snapshot || !nameDialog || nameSaving) return
+    const name = nameDraft.trim()
+    if (!name) return
+    setNameSaving(true)
+    setError('')
+    try {
+      const next =
+        nameDialog.kind === 'desktop'
+          ? await window.nioma.remote.saveConfig({ ...snapshot.config, desktopName: name })
+          : await window.nioma.remote.renameDevice(nameDialog.device.id, name)
+      applySnapshot(next)
+      setNameDialog(null)
+      notify.success({ title: '名称已更新' })
+    } catch (cause) {
+      const message = formatIpcError(cause)
+      setError(message)
+      notify.error({ title: '修改名称失败', description: message })
+    } finally {
+      setNameSaving(false)
+    }
   }
 
   async function revokeDevice(device: RemoteDevice): Promise<void> {
     const ok = await confirm({
-      title: '撤销配对设备',
-      content: `撤销「${device.name}」后，它的请求会立即被拒绝；重新使用需要重新扫码配对。`,
-      okText: '撤销设备',
+      title: '解除绑定',
+      content: `解除「${device.name}」的绑定后，它会立即失去访问权限，后续请求全部被拒绝；重新使用需要重新配对。`,
+      okText: '解除绑定',
       tone: 'danger',
     })
     if (!ok) return
     setBusyId(device.id)
     await run(async () => {
-      applySnapshot(await window.nioma.remote.revokeDevice(device.id), false)
-    }, '撤销设备失败')
+      applySnapshot(await window.nioma.remote.revokeDevice(device.id))
+    }, '解除绑定失败')
     setBusyId(null)
   }
 
@@ -286,10 +221,6 @@ export function RemotePanel(): React.JSX.Element {
     )
   }
 
-  const state = connectorState(snapshot)
-  const projectName = (id: string): string =>
-    snapshot.availableProjects.find((project) => project.id === id)?.name ?? id
-
   return (
     <>
       <section className="settings-block">
@@ -297,8 +228,7 @@ export function RemotePanel(): React.JSX.Element {
           <div>
             <h2>远程连接</h2>
             <p className="muted">
-              允许已配对的手机通过桌面 Bridge 查看、提交只读 Worker 任务并处理待审批项。默认关闭；
-              关闭时不监听远程端口，也不会拨号。手机 App、Bridge 与 Relay 不在本仓库内。
+              在手机上继续电脑里的对话、查看进度和处理审批。电脑确认一次设备身份后，手机即可访问电脑上的全部项目与对话（含之后新增的项目）；文件与命令审批仍按桌面策略执行，可随时解除绑定。
             </p>
           </div>
           <Switch
@@ -312,194 +242,54 @@ export function RemotePanel(): React.JSX.Element {
         {error ? <div className="alert error">{error}</div> : null}
         <div className="worker-kv">
           <div className="worker-kv-row">
-            <span className="worker-kv-label">状态</span>
+            <span className="worker-kv-label">Tailscale</span>
             <span className="worker-kv-value">
-              <span
-                className={`worker-status${state === 'online' ? ' is-on' : ''}${
-                  snapshot.error ? ' is-error' : ''
-                }`}
-              >
-                {CONNECTOR_LABELS[state]}
+              <span className={snapshot.running ? 'worker-status is-on' : 'worker-status'}>
+                {{off:'未启用',connecting:'正在连接',login:'等待账号授权',approval:'等待网络管理员批准',online:'已连接',error:'连接失败'}[snapshot.tailscale]}
               </span>
-              {snapshot.error ? <span className="worker-access-error">{snapshot.error}</span> : null}
+              {snapshot.tailscale === 'login' && (
+                <Button disabled={saving} onClick={() => void login()}>登录 Tailscale</Button>
+              )}
+              {snapshot.error && <span className="worker-access-error">{snapshot.error}</span>}
             </span>
           </div>
           <div className="worker-kv-row">
-            <span className="worker-kv-label">本机地址</span>
+            <span className="worker-kv-label">电脑名称</span>
             <span className="worker-kv-value">
-              <code>{snapshot.address}</code>
-            </span>
-          </div>
-          {snapshot.endpoints.length > 0 ? (
-            <div className="worker-kv-row">
-              <span className="worker-kv-label">Bridge 地址</span>
-              <span className="worker-kv-value">
-                {snapshot.endpoints.map((endpoint) => (
-                  <span key={endpoint.url} className="remote-endpoint">
-                    <span className="badge">
-                      {endpoint.kind === 'tailscale'
-                        ? 'Tailscale'
-                        : endpoint.kind === 'lan'
-                          ? '局域网'
-                          : '中继'}
-                    </span>
-                    <code>{endpoint.url}</code>
-                  </span>
-                ))}
-              </span>
-            </div>
-          ) : null}
-          <div className="worker-kv-row">
-            <span className="worker-kv-label">桌面指纹</span>
-            <span className="worker-kv-value">
-              <code className="remote-fingerprint">{snapshot.identity.fingerprint}</code>
+              {snapshot.desktopName}
               <Button
                 variant="ghost"
-                onClick={() => void copy(snapshot.identity.fingerprint, '桌面指纹')}
+                disabled={saving || nameSaving}
+                onClick={() => openNameDialog({ kind: 'desktop', initial: snapshot.desktopName })}
               >
-                复制
+                修改名称
               </Button>
             </span>
           </div>
           <div className="worker-kv-row">
-            <span className="worker-kv-label">监听端口</span>
+            <span className="worker-kv-label">手机线路</span>
             <span className="worker-kv-value">
-              <Input
-                value={portDraft}
-                onChange={setPortDraft}
-                inputMode="numeric"
-                aria-label="远程连接监听端口"
-              />
-              <Button variant="ghost" disabled={saving} onClick={() => void savePort()}>
-                保存
-              </Button>
+              {snapshot.peers.length === 0
+                ? '暂无在线手机'
+                : snapshot.peers
+                    .map((peer) => `${peer.name}（${peer.ip}）${pathLabel(peer.path)}`)
+                    .join('；')}
             </span>
           </div>
         </div>
-        <p className="muted remote-note">
-          首版依赖「外部接管」已启用且项目已授权；手机只能看到设备获准的项目。保存端口后会立即重启本机监听。
-        </p>
       </section>
-
-      <section className="settings-block">
-        <header className="settings-block-header">
-          <div>
-            <h2>桌面 Bridge 凭据</h2>
-            <p className="muted">
-              Bridge 是单独安装的桌面伴侣进程，用下面的 Token 连接本机地址并转发手机请求。Token 只在生成时显示一次。
-            </p>
-          </div>
-        </header>
-        <div className="remote-inline-form">
-          <Input
-            value={bridgeName}
-            onChange={setBridgeName}
-            placeholder="Bridge 名称（可选）"
-            aria-label="Bridge 名称"
-          />
-          <Button variant="primary" disabled={saving} onClick={() => void createBridge()}>
-            生成 Bridge 凭据
-          </Button>
-        </div>
-        {snapshot.bridges.length === 0 ? (
-          <p className="muted">还没有 Bridge 凭据。</p>
-        ) : (
-          <ul className="remote-list">
-            {snapshot.bridges.map((bridge) => (
-              <li key={bridge.id} className="remote-item">
-                <div className="remote-item-main">
-                  <strong>{bridge.name}</strong>
-                  <span className="muted">
-                    {bridge.lastUsedAt ? `最近使用 ${formatAt(bridge.lastUsedAt)}` : '尚未使用'}
-                  </span>
-                </div>
-                <Button
-                  variant="ghost"
-                  disabled={busyId === bridge.id}
-                  onClick={() => void revokeBridge(bridge)}
-                >
-                  撤销
-                </Button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      <section className="settings-block">
-        <header className="settings-block-header">
-          <div>
-            <h2>托管 Bridge 进程</h2>
-            <p className="muted">
-              Nioma 可直接启动并管理 desktop-bridge 子进程：启用远程连接且已有 Bridge 凭据时自动启动，退出 Nioma 时自动停止。
-            </p>
-          </div>
-        </header>
-        <div className="worker-kv">
-          <div className="worker-kv-row">
-            <span className="worker-kv-label">进程状态</span>
-            <span className="worker-kv-value">
-              <span className={`worker-status${snapshot.managedBridge.running ? ' is-on' : ''}`}>
-                {snapshot.managedBridge.running
-                  ? '运行中'
-                  : snapshot.managedBridge.available
-                    ? '未运行'
-                    : '未找到程序'}
-              </span>
-              {snapshot.managedBridge.running && snapshot.managedBridge.pid ? (
-                <span className="muted">PID {snapshot.managedBridge.pid}</span>
-              ) : null}
-              {snapshot.bridgeOnline ? <span className="muted">心跳在线</span> : null}
-            </span>
-          </div>
-          {snapshot.managedBridge.binaryPath ? (
-            <div className="worker-kv-row">
-              <span className="worker-kv-label">程序路径</span>
-              <span className="worker-kv-value">
-                <code className="remote-payload">{snapshot.managedBridge.binaryPath}</code>
-              </span>
-            </div>
-          ) : null}
-        </div>
-        {snapshot.managedBridge.error ? <div className="alert error">{snapshot.managedBridge.error}</div> : null}
-        <div className="remote-actions">
-          <Button
-            variant="primary"
-            disabled={
-              saving ||
-              snapshot.managedBridge.running ||
-              !snapshot.managedBridge.available ||
-              snapshot.bridges.length === 0
-            }
-            onClick={() => void startManagedBridge()}
-          >
-            启动 Bridge
-          </Button>
-          <Button
-            variant="ghost"
-            disabled={saving || !snapshot.managedBridge.running}
-            onClick={() => void stopManagedBridge()}
-          >
-            停止 Bridge
-          </Button>
-        </div>
-        <p className="muted remote-note">
-          可用环境变量 NIOMA_BRIDGE_BIN 指定程序路径。手动停止后本次运行不会自动重启；重新启用远程连接或点「启动 Bridge」可恢复；退出 Nioma 时自动停止。
-        </p>
-      </section>
-
       <section className="settings-block">
         <header className="settings-block-header">
           <div>
             <h2>配对新设备</h2>
             <p className="muted">
-              生成短时一次性二维码载荷（不含长期凭据），手机核对桌面指纹后用新设备私钥签名申请，再在这里显式确认。
+              在手机「设置」中登录同一 Tailscale 网络，选择这台电脑。核对手机显示的设备码后，再确认授权。也可以扫码配对。
             </p>
           </div>
         </header>
         {!snapshot.pairing && snapshot.endpoints.length === 0 ? (
           <p className="muted remote-note">
-            当前还没有 Bridge 上报的直连地址：请先启动 desktop-bridge 并确认状态为在线，再生成配对二维码；否则手机扫码后会提示没有连接地址。
+            请启用远程连接并等待电脑上线，再生成配对二维码。
           </p>
         ) : null}
         {snapshot.pairing ? (
@@ -521,7 +311,7 @@ export function RemotePanel(): React.JSX.Element {
                 <p className="muted">二维码 5 分钟内有效且只能使用一次，不含长期凭据。</p>
                 {snapshot.pairing.endpoints?.length === 0 ? (
                   <div className="alert">
-                    这个配对码里还没有 Bridge 直连地址：请先启动 desktop-bridge 并确认状态为在线，再重新生成配对码；否则手机扫码后会提示没有连接地址。
+                    这个二维码没有可用的连接地址，请等待电脑上线后重新生成。
                   </div>
                 ) : null}
               </div>
@@ -558,7 +348,7 @@ export function RemotePanel(): React.JSX.Element {
           </div>
         ) : (
           <div className="remote-actions">
-            <Button variant="primary" disabled={saving} onClick={() => void startPairing()}>
+            <Button variant="primary" disabled={saving || !snapshot.running} onClick={() => void startPairing()}>
               生成配对二维码
             </Button>
           </div>
@@ -574,7 +364,9 @@ export function RemotePanel(): React.JSX.Element {
                 <li key={request.id} className="remote-item">
                   <div className="remote-item-main">
                     <strong>{request.name}</strong>
-                    <span className="muted remote-fingerprint">{request.fingerprint}</span>
+                    <span className="muted remote-fingerprint">
+                      {request.viaTailnet ? 'Tailscale · 核对码 ' + request.fingerprint.slice(0, 8) : request.fingerprint}
+                    </span>
                     <span className="muted">申请于 {formatTime(request.expiresAt)} 前有效</span>
                   </div>
                   <Button variant="primary" onClick={() => openConfirm(request)}>
@@ -592,7 +384,7 @@ export function RemotePanel(): React.JSX.Element {
           <div>
             <h2>已配对设备</h2>
             <p className="muted">
-              设备默认拥有查看、只读提交、取消自己提交的任务、普通审批与高危审批权限；高危项批准需长按确认，可按设备关闭。可授权项目来自「外部接管」中启用的项目，新建项目需先在「外部接管」里勾选授权。
+              已配对设备与电脑共享同一套项目和对话：可继续对话、发起任务并处理审批；文件写入与命令执行仍遵循桌面审批策略。解除绑定后立即失去访问权限。
             </p>
           </div>
         </header>
@@ -605,29 +397,25 @@ export function RemotePanel(): React.JSX.Element {
                 <div className="remote-item-main">
                   <strong>{device.name}</strong>
                   <span className="muted remote-fingerprint">{device.fingerprint}</span>
-                  <span className="muted">
-                    项目：
-                    {device.projectIds.length === 0
-                      ? '未授权任何项目'
-                      : device.projectIds.map(projectName).join('、')}
-                  </span>
-                  <span className="muted">
-                    权限：{device.permissions.map((item) => REMOTE_PERMISSION_LABELS[item]).join('、') || '无'}
-                  </span>
+                  <span className="muted">可访问电脑上的全部项目与对话</span>
                   <span className="muted">
                     {device.lastSeenAt ? `最近在线 ${formatAt(device.lastSeenAt)}` : '尚未连接'}
                   </span>
                 </div>
                 <div className="remote-actions">
-                  <Button variant="ghost" onClick={() => openEdit(device)}>
-                    编辑授权
+                  <Button
+                    variant="ghost"
+                    disabled={busyId === device.id || nameSaving}
+                    onClick={() => openNameDialog({ kind: 'device', device, initial: device.name })}
+                  >
+                    修改名称
                   </Button>
                   <Button
                     variant="ghost"
                     disabled={busyId === device.id}
                     onClick={() => void revokeDevice(device)}
                   >
-                    撤销
+                    解除绑定
                   </Button>
                 </div>
               </li>
@@ -641,26 +429,11 @@ export function RemotePanel(): React.JSX.Element {
           <div>
             <h2>调试信息</h2>
             <p className="muted">
-              排查连接问题：展示 Bridge 心跳、端点、配对状态与最近请求的方法、结果、错误码、耗时；不包含任务正文、请求参数与密钥。
+              排查连接问题：展示 Tailscale 状态、端点、配对状态与最近请求的方法、结果、错误码、耗时；不包含任务正文、请求参数与密钥。
             </p>
           </div>
         </header>
         <div className="worker-kv">
-          <div className="worker-kv-row">
-            <span className="worker-kv-label">Bridge 心跳</span>
-            <span className="worker-kv-value">
-              {snapshot.bridges.length === 0
-                ? '未创建 Bridge 凭据'
-                : snapshot.bridgeOnline
-                  ? '在线'
-                  : '离线'}
-              {snapshot.bridges.map((bridge) => (
-                <span key={bridge.id} className="muted">
-                  {bridge.name}：{bridge.lastUsedAt ? `最近使用 ${formatAt(bridge.lastUsedAt)}` : '尚未连接'}
-                </span>
-              ))}
-            </span>
-          </div>
           <div className="worker-kv-row">
             <span className="worker-kv-label">配对状态</span>
             <span className="worker-kv-value">
@@ -668,12 +441,6 @@ export function RemotePanel(): React.JSX.Element {
                 ? `配对码有效至 ${formatTime(snapshot.pairing.expiresAt)}`
                 : '没有有效配对码'}
               {`；待确认请求 ${snapshot.pendingPairings.length} 个`}
-            </span>
-          </div>
-          <div className="worker-kv-row">
-            <span className="worker-kv-label">Bridge 端点</span>
-            <span className="worker-kv-value">
-              {snapshot.endpoints.length === 0 ? '无' : `${snapshot.endpoints.length} 个（见上方地址）`}
             </span>
           </div>
         </div>
@@ -707,33 +474,56 @@ export function RemotePanel(): React.JSX.Element {
         </div>
       </section>
 
-      {bridgeToken ? (
+      {nameDialog ? (
         <Modal
           open
-          onClose={() => setBridgeToken(null)}
-          title={`${bridgeToken.name} 的 Bridge 凭据`}
-          size="sm"
-          closeOnBackdrop={false}
+          onClose={() => {
+            if (!nameSaving) setNameDialog(null)
+          }}
+          title={
+            nameDialog.kind === 'desktop'
+              ? '修改电脑名称'
+              : `修改手机名称：${nameDialog.device.name}`
+          }
+          size="md"
+          closeOnBackdrop={!nameSaving}
           footer={
-            <Button variant="primary" onClick={() => setBridgeToken(null)}>
-              我已保存
-            </Button>
+            <>
+              <Button variant="ghost" onClick={() => setNameDialog(null)} disabled={nameSaving}>
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => void saveName()}
+                disabled={nameSaving || !nameDraft.trim()}
+              >
+                保存
+              </Button>
+            </>
           }
         >
           <div className="schedule-form">
-            <div className="alert">Token 只显示这一次，关闭后无法再次查看；丢失请撤销后重新生成。</div>
             <div className="worker-field">
-              <span>本机地址</span>
-              <code>{snapshot.address}</code>
-            </div>
-            <div className="worker-field">
-              <span>Bridge Token</span>
-              <div className="worker-token-row">
-                <code className="worker-token">{bridgeToken.token}</code>
-                <Button variant="ghost" onClick={() => void copy(bridgeToken.token, 'Bridge Token')}>
-                  复制
-                </Button>
-              </div>
+              <span>
+                {nameDialog.kind === 'desktop'
+                  ? '电脑名称（显示在手机）'
+                  : '手机名称（显示在电脑设备列表和手机）'}
+              </span>
+              <Input
+                value={nameDraft}
+                onChange={setNameDraft}
+                maxLength={40}
+                placeholder="最多 40 个字符"
+                disabled={nameSaving}
+                autoFocus
+                aria-label={nameDialog.kind === 'desktop' ? '电脑名称' : '手机名称'}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    void saveName()
+                  }
+                }}
+              />
             </div>
           </div>
         </Modal>
@@ -751,7 +541,7 @@ export function RemotePanel(): React.JSX.Element {
               <Button variant="ghost" onClick={() => setConfirming(null)} disabled={saving}>
                 取消
               </Button>
-              <Button variant="primary" onClick={() => void confirmPairing()} disabled={saving}>
+              <Button variant="primary" onClick={() => void confirmPairing()} disabled={saving || (confirming.viaTailnet && !verified)}>
                 确认配对
               </Button>
             </>
@@ -759,97 +549,25 @@ export function RemotePanel(): React.JSX.Element {
         >
           <div className="schedule-form">
             <div className="worker-field">
+              {confirming.viaTailnet && (
+                <>
+                  <strong>手机核对码　{confirming.fingerprint.slice(0, 8)}</strong>
+                  <Checkbox checked={verified} onChange={setVerified}>我已确认手机上的核对码完全一致</Checkbox>
+                </>
+              )}
               <span>设备指纹</span>
               <code className="remote-fingerprint">{confirming.fingerprint}</code>
             </div>
             <div className="worker-field">
-              <span>授权项目</span>
+              <span>配对后权限</span>
               <p className="muted">
-                可选项目来自「外部接管」已授权的项目；新建项目需先在「外部接管」里启用并勾选授权。
+                确认后这台设备即可访问电脑上的全部项目与对话（包括之后新增的项目），可以发起任务、继续对话并处理审批；文件写入与命令执行仍按桌面策略弹审批。电脑端可随时解除绑定。
               </p>
-              {snapshot.availableProjects.length === 0 ? (
-                <p className="muted">当前没有可供授权的项目。</p>
-              ) : (
-                <CheckboxGroup
-                  options={snapshot.availableProjects.map((project) => ({
-                    value: project.id,
-                    label: project.name,
-                  }))}
-                  value={confirmProjects}
-                  onChange={setConfirmProjects}
-                />
-              )}
-              <div className="remote-actions">
-                <Button variant="ghost" onClick={() => setSettingsSection('worker')}>
-                  去「外部接管」设置
-                </Button>
-              </div>
-            </div>
-            <div className="worker-field">
-              <span>设备权限</span>
-              <CheckboxGroup
-                options={permissionOptions()}
-                value={confirmPermissions}
-                onChange={(value) => setConfirmPermissions(value as RemotePermission[])}
-              />
             </div>
           </div>
         </Modal>
       ) : null}
 
-      {editing ? (
-        <Modal
-          open
-          onClose={() => setEditing(null)}
-          title={`编辑设备授权：${editing.name}`}
-          size="md"
-          closeOnBackdrop={false}
-          footer={
-            <>
-              <Button variant="ghost" onClick={() => setEditing(null)} disabled={saving}>
-                取消
-              </Button>
-              <Button variant="primary" onClick={() => void saveDevice()} disabled={saving}>
-                保存
-              </Button>
-            </>
-          }
-        >
-          <div className="schedule-form">
-            <div className="worker-field">
-              <span>授权项目</span>
-              <p className="muted">
-                可选项目来自「外部接管」已授权的项目；新建项目需先在「外部接管」里启用并勾选授权。
-              </p>
-              {snapshot.availableProjects.length === 0 ? (
-                <p className="muted">当前没有可供授权的项目。</p>
-              ) : (
-                <CheckboxGroup
-                  options={snapshot.availableProjects.map((project) => ({
-                    value: project.id,
-                    label: project.name,
-                  }))}
-                  value={editProjects}
-                  onChange={setEditProjects}
-                />
-              )}
-              <div className="remote-actions">
-                <Button variant="ghost" onClick={() => setSettingsSection('worker')}>
-                  去「外部接管」设置
-                </Button>
-              </div>
-            </div>
-            <div className="worker-field">
-              <span>设备权限</span>
-              <CheckboxGroup
-                options={permissionOptions()}
-                value={editPermissions}
-                onChange={(value) => setEditPermissions(value as RemotePermission[])}
-              />
-            </div>
-          </div>
-        </Modal>
-      ) : null}
     </>
   )
 }

@@ -1,4 +1,3 @@
-import { join } from 'node:path'
 import { dialog, ipcMain, shell } from 'electron'
 import { ATTACHMENT_IPC } from '@nioma/protocol'
 import type { AttachmentInfo, AttachmentPreview, FileNode, FilePreview } from '@nioma/protocol'
@@ -11,7 +10,7 @@ import {
 } from '../services/page-local'
 import type { ProjectSessionStore } from '../services/project-session-store'
 import { assertSession } from './session-guard'
-import { assertInsideGrant } from '../services/workspace'
+import { resolveWorkspacePath } from '../services/project-workspace'
 
 function assertText(value: unknown, message: string): string {
   if (typeof value !== 'string' || !value) throw new Error(message)
@@ -133,15 +132,10 @@ export function registerAttachmentIpc(
       const project = store.getProject(projectId)
       if (!project) throw new Error('项目不存在')
 
-      const grant = {
-        root: project.root,
-        mode: 'read' as const,
-        source: 'project' as const,
-        grantedAt: project.createdAt,
-      }
-      const absolute = assertInsideGrant(
-        join(project.root, assertText(path, '文件路径无效')),
-        [grant],
+      const absolute = resolveWorkspacePath(
+        project,
+        assertText(path, '文件路径无效'),
+        'read',
       ).absolute
       return service.importPaths(id, [absolute])
     },

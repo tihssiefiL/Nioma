@@ -105,6 +105,8 @@ export interface AskUserAnswer {
   /** One entry per question, holding selected option labels and/or custom text. */
   answers: string[][]
   source?: InteractionSource
+  /** 仅 source 为 remote 时存在：哪台已配对设备做出的回应。 */
+  remoteDevice?: RemoteApprovalDevice
 }
 
 /**
@@ -146,6 +148,8 @@ export interface PlanAnswer {
   planId?: string
   feedback?: string
   source?: InteractionSource
+  /** 仅 source 为 remote 时存在：哪台已配对设备做出的回应。 */
+  remoteDevice?: RemoteApprovalDevice
 }
 
 /** One outstanding interaction, as delivered to the renderer. */

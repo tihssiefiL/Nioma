@@ -10,11 +10,13 @@ import {
 import { basename, dirname, join } from 'node:path'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
-import { toReal, isFilesystemRoot, type WorkspaceGrant } from './workspace'
+import { isFilesystemRoot, type WorkspaceGrant } from './workspace'
+import { workspaceGrants } from './project-workspace'
 import { normalizeMcpSessionChoice } from '@nioma/protocol'
 import type {
   ChildWriteScope,
   McpSessionChoice,
+  ProjectLinkedRoot,
   SessionFlow,
   SessionInfo,
   SessionMode,
@@ -33,6 +35,8 @@ export interface ProjectRecord {
   lastSessionId?: string
   /** 引用的库技能名（激活层，不复制实体）；悬空名运行时跳过、UI 标缺失。 */
   skillRefs?: string[]
+  /** 项目引用的外部工作区（不复制内容）；mode 决定只读或已人工授权读写。 */
+  linkedRoots?: ProjectLinkedRoot[]
   /** 手动归档标记；缺省等同未归档（项目不走自动归档规则）。 */
   archived?: boolean
 }
@@ -481,6 +485,24 @@ export class ProjectSessionStore {
     return record
   }
 
+  /** 替换项目引用工作区列表（只改引用记录，不碰磁盘文件）。 */
+  setLinkedRoots(projectId: string, linkedRoots: ProjectLinkedRoot[]): ProjectRecord {
+    const project = this.getProject(projectId)
+    if (!project) throw new Error('项目不存在')
+
+    const record: ProjectRecord = {
+      ...project,
+      ...(linkedRoots.length > 0 ? { linkedRoots } : { linkedRoots: undefined }),
+      updatedAt: Date.now(),
+    }
+    this.data = {
+      ...this.data,
+      projects: this.data.projects.map((item) => (item.id === projectId ? record : item)),
+    }
+    this.flush()
+    return record
+  }
+
   load(): StoreShape {
     if (!existsSync(this.storePath)) return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
 
@@ -526,6 +548,7 @@ export class ProjectSessionStore {
         ? raw.projects.map((project) => ({
             ...project,
             skillRefs: sanitizeNameList((project as ProjectRecord).skillRefs),
+            linkedRoots: sanitizeLinkedRoots((project as ProjectRecord).linkedRoots),
           }))
         : [],
       sessions: (Array.isArray(raw.sessions) ? raw.sessions : []).map((session) => {
@@ -695,15 +718,45 @@ function sanitizeNameList(value: unknown): string[] | undefined {
   return names.length > 0 ? names : undefined
 }
 
+/** 引用工作区列表的读取清洗：逐项校验字段、去重；非法输入当没写过。 */
+function sanitizeLinkedRoots(value: unknown): ProjectLinkedRoot[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const result: ProjectLinkedRoot[] = []
+  const seen = new Set<string>()
+
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null) continue
+    const raw = item as Partial<ProjectLinkedRoot>
+    if (typeof raw.id !== 'string' || !raw.id) continue
+    if (typeof raw.path !== 'string' || !raw.path) continue
+    if (typeof raw.name !== 'string' || !raw.name) continue
+    if (raw.kind !== 'dir' && raw.kind !== 'file') continue
+    if (raw.mode !== 'read' && raw.mode !== 'write') continue
+    if (typeof raw.addedAt !== 'number' || !Number.isFinite(raw.addedAt)) continue
+    if (
+      raw.authorizedAt !== undefined &&
+      (typeof raw.authorizedAt !== 'number' || !Number.isFinite(raw.authorizedAt))
+    ) {
+      continue
+    }
+    if (seen.has(raw.path)) continue
+    seen.add(raw.path)
+    result.push({
+      id: raw.id,
+      path: raw.path,
+      name: raw.name,
+      kind: raw.kind,
+      mode: raw.mode,
+      addedAt: raw.addedAt,
+      ...(raw.authorizedAt !== undefined ? { authorizedAt: raw.authorizedAt } : {}),
+    })
+  }
+
+  return result.length > 0 ? result : undefined
+}
+
 export function projectGrants(project: ProjectRecord): WorkspaceGrant[] {
-  return [
-    {
-      root: toReal(project.root),
-      mode: 'write',
-      source: 'project',
-      grantedAt: project.createdAt,
-    },
-  ]
+  return workspaceGrants(project)
 }
 
 /** Auto-title a fresh session from its first user input. */

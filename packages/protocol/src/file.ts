@@ -5,6 +5,12 @@ export interface FileNode {
   path: string
   type: 'file' | 'dir'
   children?: FileNode[]
+  /** 引用工作区根节点对应的 ProjectLinkedRoot.id；子节点不重复携带。 */
+  linkId?: string
+  /** 引用根节点的权限：read = 只读引用，write = 已人工授权读写。 */
+  linkMode?: 'read' | 'write'
+  /** 引用根当前是否可达；false 时没有 children。 */
+  linkAvailable?: boolean
 }
 
 export interface FilePreview {

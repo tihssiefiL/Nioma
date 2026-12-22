@@ -23,14 +23,26 @@ export interface WorkerPolicyDecision {
  * - `full_auto`：由 WorkerService 对任务会话开启现有完全自动模式（不走这里）。
  *
  * 命令风险判定复用 `assessCommand`，不另造一套规则。
+ *
+ * 只接管外部任务会话（`isWorkerSession` 为真）：同一个策略不能套到用户自己的会话上，
+ * 否则 `ask_user` 会被静默记成「用户跳过」，桌面与手机都不会弹询问。
  */
 export function createWorkerInteractionPolicy(
   policy: WorkerApprovalPolicy,
   getWorkspaceRoots: (sessionId: string) => string[],
+  isWorkerSession: (sessionId: string) => boolean,
 ): ((request: HostRequest) => WorkerPolicyDecision | null) | undefined {
   if (policy !== 'restricted_auto') return undefined
 
   return (request: HostRequest): WorkerPolicyDecision | null => {
+    if (
+      request.method !== 'approval' &&
+      request.method !== 'askUser' &&
+      request.method !== 'planApproval'
+    ) {
+      return null
+    }
+    if (!isWorkerSession(request.payload.sessionId)) return null
     if (request.method === 'planApproval') {
       return { answer: { decision: 'approve', source: 'auto' } satisfies PlanAnswer }
     }

@@ -132,6 +132,15 @@ export function ConversationFiles(): React.JSX.Element {
     [previewTabs, activeSessionId],
   )
 
+  // 项目工作区在磁盘上变了（项目面板里删除/新增、外部编辑器、引用目录改动）：
+  // 对话文件里的引用目录树缓存必须跟着刷新，不能停在首次展开时的快照。
+  useEffect(() => {
+    if (!projectId) return
+    return window.nioma.files.onChanged((notice) => {
+      if (notice.projectId === projectId) setRefreshAt(Date.now())
+    })
+  }, [projectId])
+
   useEffect(() => {
     const unsubscribeEvents = subscribeAgentEvents((event) => {
       if (event.type === 'run.finished' && event.sessionId === activeSessionId) {
@@ -200,6 +209,43 @@ export function ConversationFiles(): React.JSX.Element {
       cancelled = true
     }
   }, [activeSessionId, refreshAt, prunePreviews])
+
+  const refTreesRef = useRef(refTrees)
+  refTreesRef.current = refTrees
+
+  // 刷新时重新校验已拉取过的引用目录：目录/文件被删、改名后，展开区不能留着旧条目。
+  useEffect(() => {
+    if (!activeSessionId) return
+    const keys = Object.keys(refTreesRef.current)
+    if (keys.length === 0) return
+
+    let cancelled = false
+    void Promise.all(
+      keys.map(async (key) => {
+        const [referenceId, subPath = ''] = key.split('\u0000')
+        if (!referenceId) return null
+        try {
+          const entries = await window.nioma.references.tree(activeSessionId, referenceId, subPath)
+          return [key, entries] as const
+        } catch {
+          // 目录被删或已不可读：清空该层缓存，条目随之消失。
+          return [key, [] as ReferenceTreeEntry[]] as const
+        }
+      }),
+    ).then((rows) => {
+      if (cancelled) return
+      setRefTrees((current) => {
+        const next = { ...current }
+        for (const row of rows) {
+          if (row) next[row[0]] = row[1]
+        }
+        return next
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [refreshAt, activeSessionId])
 
   async function addAttachments(): Promise<void> {
     if (addBusy) return

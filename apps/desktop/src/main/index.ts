@@ -2,7 +2,7 @@ import './bootstrap'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
-import { IPC } from '@nioma/protocol'
+import { IPC, pickChannelModel } from '@nioma/protocol'
 import {
   ANALYSIS_PUSH,
   DEFAULT_SHORTCUTS,
@@ -52,12 +52,10 @@ import { broadcastWorkerChanged, registerWorkerIpc } from './ipc/worker'
 import { broadcastRemoteChanged, registerRemoteIpc } from './ipc/remote'
 import { RemoteConfigStore } from './services/remote/remote-config-store'
 import { RemoteRequestStore } from './services/remote/remote-request-store'
-import { RemoteApprovalStore } from './services/remote/remote-approval-store'
-import { RemoteBridgeAuth } from './services/remote/remote-auth'
+import { RemoteInteractionStore } from './services/remote/remote-interaction-store'
 import { RemoteIdentityStore } from './services/remote/remote-identity'
 import { RemoteService } from './services/remote/remote-service'
-import { RemoteHttpServer } from './services/remote/remote-server'
-import { RemoteBridgeProcess, resolveBridgeBinary } from './services/remote/remote-bridge-process'
+import { EmbeddedNetwork, loadNetwork } from './services/remote/embedded-network'
 import { WorkerConfigStore } from './services/worker/worker-config-store'
 import { WorkerTaskStore } from './services/worker/worker-task-store'
 import { WorkerAuth } from './services/worker/worker-auth'
@@ -119,7 +117,7 @@ import { RunSnapshotStore } from './services/run-snapshot'
 import { AttachmentService } from './services/attachment-service'
 import { ReferenceService } from './services/reference-service'
 import { registerMediaProtocol, registerMediaScheme, type MediaResolver } from './media-protocol'
-import { assertInsideGrant } from './services/workspace'
+import { resolveWorkspacePath } from './services/project-workspace'
 import { mediaKindFromMime, mediaKindFromPath, type UsageSource } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
 
@@ -452,19 +450,14 @@ app.whenReady().then(() => {
   let workerMcpServer: WorkerMcpServer | undefined
   const remoteConfigStore = new RemoteConfigStore()
   const remoteRequestStore = new RemoteRequestStore()
-  const remoteApprovalStore = new RemoteApprovalStore()
-  const remoteBridgeAuth = new RemoteBridgeAuth(secretStore)
+  const remoteInteractionStore = new RemoteInteractionStore()
   const remoteIdentityStore = new RemoteIdentityStore()
-  const remoteBridgeProcess = new RemoteBridgeProcess({
-    auth: remoteBridgeAuth,
-    configStore: remoteConfigStore,
-    niomaUrl: () => `http://127.0.0.1:${remoteConfigStore.getConfig().port}/remote`,
-    resolveBinary: () =>
-      resolveBridgeBinary([app.getAppPath(), process.cwd(), process.resourcesPath]),
-    onChanged: () => broadcastRemoteChanged(),
-  })
+  // Retain the old storage location to keep the node identity and issued client certificates.
+  const mobileNetwork = new EmbeddedNetwork(
+    () => loadNetwork(app.isPackaged ? process.resourcesPath : join(__dirname, '..', '..', 'resources')),
+    join(getConfigDir(), 'bridge'), broadcastRemoteChanged,
+  )
   let remoteService: RemoteService | undefined
-  let remoteHttpServer: RemoteHttpServer | undefined
   const fileService = new FileService()
   // Git 面板：服务只碰项目根，偏好独立落在 git.json，提交信息生成复用已有渠道。
   const gitPrefs = new GitPrefsStore()
@@ -750,6 +743,7 @@ app.whenReady().then(() => {
   const agentEvents: RuntimeEvent[] = []
   /** 统一的入队口：运行时事件、宿主交互事件与恢复快照共用同一条有序队列。 */
   const queueEvent = (event: RuntimeEvent): void => {
+    remoteService?.conversationChanged(event.sessionId)
     agentEvents.push(event)
     if (agentEvents.length > 1000) agentEvents.shift()
   }
@@ -865,8 +859,24 @@ app.whenReady().then(() => {
     return false
   }
   /**
+   * 会话是否属于外部接管任务：任务主会话记 workerTaskId，它派发的子会话沿
+   * parentSessionId 上溯。用户自己的会话（含手机发起的普通对话）不在此列，
+   * 必须照常弹层，不能被外部接管的默认策略自动裁决掉。
+   */
+  const isWorkerTaskSession = (sessionId: string): boolean => {
+    const seen = new Set<string>()
+    let session = projectStore.getSession(sessionId)
+    while (session && !seen.has(session.id)) {
+      if (session.workerTaskId) return true
+      seen.add(session.id)
+      session = session.parentSessionId ? projectStore.getSession(session.parentSessionId) : undefined
+    }
+    return false
+  }
+  /**
    * 外部接管的受限自动策略：每次询问时按当前配置现算，改配置无需重建服务。
-   * 只对 restricted_auto 返回裁决；manual 返回 null（正常弹层），full_auto 走会话级自动模式。
+   * 只对 restricted_auto 且属于外部任务的会话返回裁决；manual 返回 null（正常弹层），
+   * full_auto 走会话级自动模式。
    */
   const workerDecide = (request: HostRequest): { answer: unknown } | null => {
     const policy = createWorkerInteractionPolicy(
@@ -876,6 +886,7 @@ app.whenReady().then(() => {
         const project = session ? projectStore.getProject(session.projectId) : undefined
         return project ? [project.root] : []
       },
+      isWorkerTaskSession,
     )
     return policy?.(request) ?? null
   }
@@ -948,51 +959,79 @@ app.whenReady().then(() => {
       console.warn('[WorkerMcp] failed to sync server', error)
     }
   }
-  // 移动远控：本机接口窄适配 WorkerService；默认关闭，无 Bridge 时不监听。
+  // 移动远控：内嵌网络只对同一 Tailscale 网络提供已授权的功能。
+  const lastRemoteRuns = new Map<string, string>()
   remoteService = new RemoteService({
     configStore: remoteConfigStore,
     requests: remoteRequestStore,
-    auth: remoteBridgeAuth,
     identity: remoteIdentityStore,
     worker: workerService,
-    approvals: remoteApprovalStore,
+    records: remoteInteractionStore,
     interactions: {
-      listPendingApprovals: () =>
-        interactions
-          .listPending()
-          .flatMap((request) =>
-            request.kind === 'approval'
-              ? [{ interactionId: request.interactionId, approval: request.approval }]
-              : [],
-          ),
-      respondRemoteApproval: (interactionId, decision, device) =>
-        interactions.respondRemoteApproval(interactionId, decision, device),
+      listPendingInteractions: () => interactions.listPending(),
+      respondRemoteInteraction: (interactionId, response, device) =>
+        interactions.respondRemoteInteraction(interactionId, response, device),
     },
-    serverStatus: () =>
-      remoteHttpServer?.status() ?? {
-        running: false,
-        address: `http://127.0.0.1:${remoteConfigStore.getConfig().port}/remote`,
+    network: () => mobileNetwork.snapshot(),
+    onRevoked: (id) => mobileNetwork.revoke(id),
+    conversations: {
+      list: () => {
+        const waiting = new Map(interactions.listPending().map((request) => {
+          const payload = request.kind === 'approval' ? request.approval :
+            request.kind === 'plan' ? request.plan : request.askUser
+          return [payload.sessionId, request.interactionId] as const
+        }))
+        return projectStore.listAllSessions()
+        .filter((s) => s.mode === 'agent' && !s.flow && !s.childWriteScope && s.origin !== 'child')
+        .map(({ id, projectId, title, updatedAt, workerTaskId }) => ({
+          id, projectId, title, updatedAt, running: sessionRunning(id),
+          ...(workerTaskId ? { workerTaskId } : {}),
+          ...(waiting.has(id) ? { pendingInteractionId: waiting.get(id)! } : {}),
+          ...(lastRemoteRuns.has(id) ? { lastRunId: lastRemoteRuns.get(id)! } : {}),
+        }))
       },
-    managedBridge: () => remoteBridgeProcess.status(),
+      turns: (sessionId) => {
+        const turns = sessionLog.readTurns(sessionId)
+        return turns.map(({ id, input, text, status, steps, thinkingChars, thinkingRedacted, interactions }, index) => {
+          // 历史只附带最近几轮可见思考，避免重复加载整个会话的 sidecar。
+          const thinking = index >= turns.length - 3 && thinkingChars && !thinkingRedacted
+            ? sessionLog.readThinking(sessionId, id)?.text.slice(-12000) : undefined
+          return {
+            id, input, text, status,
+            ...(thinking ? { thinking } : {}),
+            steps: steps.slice(-40).map(({ name, status, durationMs }) => ({ name, status, durationMs })),
+            decisions: (interactions ?? []).filter((item) => item.kind === 'approval').map((item) => ({
+              title: item.ruleTitle ?? item.tool ?? '操作', approved: item.verdict === 'approved',
+            })),
+          }
+        })
+      },
+      send: async ({ projectId, sessionId, content }) => {
+        const channel = channelService.list()[0]
+        const id = sessionId ?? projectStore.createSession({
+          projectId, mode: 'agent', title: '新会话', channelId: channel?.id ?? '',
+          modelId: pickChannelModel(channel?.models ?? []),
+        }).id
+        try {
+          const runId = await sendDesktopMessage(id, content)
+          return { sessionId: id, runId }
+        } catch (error) {
+          if (!sessionId && !sessionRunning(id) && !sessionLog.readTurns(id).length) projectStore.removeSession(id)
+          throw error
+        }
+      },
+    },
+    sessionExists: (id) => !!projectStore.getSession(id),
     runSnapshot: (sessionId) => runSnapshots.forSession(sessionId),
     onChanged: () => broadcastRemoteChanged(),
+    onPairRequest: () => {
+      if (Notification.isSupported()) {
+        new Notification({ title: 'Nioma · 手机申请配对', body: '请在设置 → 远程连接中核对手机设备码并确认授权。' }).show()
+      }
+    },
   })
-  remoteHttpServer = new RemoteHttpServer(remoteService)
-  const syncRemoteServer = async (): Promise<void> => {
-    if (!remoteHttpServer) return
-    const config = remoteConfigStore.getConfig()
-    try {
-      if (config.enabled) await remoteHttpServer.start(config.port)
-      else await remoteHttpServer.stop()
-    } catch (error) {
-      console.warn('[Remote] failed to sync server', error)
-    }
-    try {
-      await remoteBridgeProcess.sync()
-    } catch (error) {
-      console.warn('[Remote] failed to sync bridge process', error)
-    }
-  }
+  const mobileService = remoteService
+  const syncRemoteServer = (): Promise<void> => mobileNetwork.sync(mobileService)
   runtime.onHostRequest(async (request) => {
     switch (request.method) {
       case 'webSearch':
@@ -1176,6 +1215,7 @@ app.whenReady().then(() => {
               : {}),
           })
         }
+        if (session) lastRemoteRuns.set(sessionId, event.runId)
         sessionLog.appendTurnEnd(sessionId, {
           id: event.runId,
           text: event.text ?? '',
@@ -1249,7 +1289,7 @@ app.whenReady().then(() => {
     }
   }
 
-  registerAgentIpc(
+  const sendDesktopMessage = registerAgentIpc(
     channelService,
     projectStore,
     runtime,
@@ -1411,21 +1451,10 @@ app.whenReady().then(() => {
   })
 
   // 移动远控：IPC、本机远程接入服务与托管 Bridge；启动时按已保存配置决定是否监听/启动。
-  registerRemoteIpc(remoteService, syncRemoteServer, {
-    startBridge: async () => {
-      await remoteBridgeProcess.start()
-    },
-    stopBridge: async () => {
-      await remoteBridgeProcess.stop()
-    },
-    syncBridge: async () => {
-      await remoteBridgeProcess.sync()
-    },
-  })
+  registerRemoteIpc(mobileService, syncRemoteServer, () => mobileNetwork.loginURL())
   void syncRemoteServer()
   app.on('will-quit', () => {
-    void remoteHttpServer?.stop()
-    void remoteBridgeProcess.stop()
+    void mobileNetwork.sync(mobileService, false)
   })
 
   // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。
@@ -1475,15 +1504,17 @@ app.whenReady().then(() => {
         if (!project) return null
         const relPath = rest.join('/')
         if (!relPath) return null
-        // 关键校验：路径必须仍在项目根目录内（防止 ../ 穿越到任意位置）。
-        const grant = {
-          root: project.root,
-          mode: 'read' as const,
-          source: 'project' as const,
-          grantedAt: Date.now(),
+        // 引用工作区（绝对路径）用首段 `@abs` 标记；相对路径按项目内解析。
+        let requested: string
+        if (rest[0] === '@abs') {
+          const raw = rest.slice(1).join('/')
+          requested = /^[A-Za-z]:\//.test(raw) ? raw : `/${raw.replace(/^\/+/, '')}`
+        } else {
+          requested = relPath
         }
-        const absolute = assertInsideGrant(join(project.root, relPath), [grant]).absolute
-        const media = mediaKindFromPath(relPath)
+        // 关键校验：路径必须在项目工作区的授权根内（项目根或已引用根；防止 ../ 穿越）。
+        const absolute = resolveWorkspacePath(project, requested, 'read').absolute
+        const media = mediaKindFromPath(requested)
         if (!media) return null
         return { path: absolute, mimeType: media.mimeType }
       }

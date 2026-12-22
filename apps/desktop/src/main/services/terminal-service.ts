@@ -18,7 +18,7 @@ import { terminalIssue } from './terminal-log'
  */
 import { randomUUID } from 'node:crypto'
 import { accessSync, constants as fsConstants, statSync } from 'node:fs'
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute } from 'node:path'
 import {
   describeError,
   ERROR_CODES,
@@ -42,7 +42,8 @@ import {
   type TerminalState,
   type TerminalWriteResult,
 } from '@nioma/protocol'
-import { assertInsideGrant, toReal, type WorkspaceGrant } from './workspace'
+import { resolveWorkspacePath, type WorkspaceProject } from './project-workspace'
+import { toReal } from './workspace'
 import { buildTerminalEnv } from './terminal-environment'
 import {
   defaultProfileEnvironment,
@@ -319,7 +320,7 @@ export class TerminalService {
       throw new TerminalServiceError(profile.code, profile.message)
     }
 
-    const cwd = this.resolveCwd(project.root, create.cwdRel)
+    const cwd = this.resolveCwd(project, create.cwdRel)
     const paramsKey = `${create.projectId}|${create.profileId}|${cwd.rel}`
 
     // 同一用户动作的重试：有效期内返回原记录；同 ID 不同参数拒绝。
@@ -425,7 +426,7 @@ export class TerminalService {
     }
     try {
       const cwd = this.resolveCwd(
-        project.root,
+        project,
         record.info.cwdRel === '' ? undefined : record.info.cwdRel,
       )
       record.cwdAbsolute = cwd.absolute
@@ -879,34 +880,51 @@ export class TerminalService {
   }
 
   /**
-   * 解析并校验启动目录：项目内相对路径、无父级跳转/盘符/UNC/空字节，
-   * 目录真实存在且可访问，且真实路径仍在项目授权范围内（防止符号链接逃出）。
+   * 解析并校验启动目录：项目内相对路径，或项目引用工作区的绝对路径（仅限已授权
+   * 读写）。无父级跳转（相对路径）/盘符/UNC/空字节，目录真实存在且可访问，
+   * 且真实路径仍在工作区授权范围内（防止符号链接逃出）。
    */
-  private resolveCwd(root: string, cwdRel?: string): { absolute: string; rel: string } {
-    const rootReal = toReal(root)
-    let target = rootReal
+  private resolveCwd(project: WorkspaceProject, cwdRel?: string): { absolute: string; rel: string } {
+    const rootReal = toReal(project.root)
+    let target: { absolute: string; rel: string; insideProject: boolean }
 
-    if (cwdRel && cwdRel !== '.') {
+    if (!cwdRel || cwdRel === '.') {
+      target = { absolute: rootReal, rel: '', insideProject: true }
+    } else {
       if (cwdRel.includes('\0')) {
         throw new TerminalServiceError('TERMINAL_CWD_INVALID', '路径包含非法字符')
       }
-      if (
+      const absoluteLike =
         isAbsolute(cwdRel) ||
         /^[a-zA-Z]:/.test(cwdRel) ||
         cwdRel.startsWith('\\\\') ||
         cwdRel.startsWith('//')
-      ) {
-        throw new TerminalServiceError('TERMINAL_CWD_INVALID', '只接受项目内相对路径')
+      if (!absoluteLike) {
+        const segments = cwdRel.split(/[\\/]+/)
+        if (segments.includes('..')) {
+          throw new TerminalServiceError('TERMINAL_CWD_INVALID', '拒绝父级跳转')
+        }
       }
-      const segments = cwdRel.split(/[\\/]+/)
-      if (segments.includes('..')) {
-        throw new TerminalServiceError('TERMINAL_CWD_INVALID', '拒绝父级跳转')
+      try {
+        const resolved = resolveWorkspacePath(project, cwdRel, 'write')
+        target = {
+          absolute: resolved.absolute,
+          // 项目内仍存相对路径；引用工作区存绝对路径，重启后可按同一入口重新解析。
+          rel: resolved.link ? resolved.absolute : resolved.rel,
+          insideProject: !resolved.link,
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : ''
+        if (/只读/.test(message)) throw new TerminalServiceError('TERMINAL_CWD_INVALID', message)
+        if (absoluteLike) {
+          throw new TerminalServiceError('TERMINAL_CWD_INVALID', '只接受项目内相对路径或已授权读写的引用路径')
+        }
+        throw new TerminalServiceError('PATH_OUTSIDE_GRANT', cwdRel)
       }
-      target = resolve(rootReal, cwdRel)
     }
 
     try {
-      if (!statSync(target).isDirectory()) {
+      if (!statSync(target.absolute).isDirectory()) {
         throw new TerminalServiceError('TERMINAL_CWD_INVALID', '目标不是目录')
       }
     } catch (error) {
@@ -914,27 +932,12 @@ export class TerminalService {
       throw new TerminalServiceError('TERMINAL_CWD_INVALID', '目录不存在')
     }
 
-    const real = toReal(target)
-    const grant: WorkspaceGrant = {
-      root: rootReal,
-      mode: 'write',
-      source: 'project',
-      grantedAt: this.now(),
-    }
-    let checked: { absolute: string; rel: string }
     try {
-      const inside = assertInsideGrant(real, [grant])
-      checked = { absolute: inside.absolute, rel: inside.rel }
-    } catch {
-      throw new TerminalServiceError('PATH_OUTSIDE_GRANT', real)
-    }
-
-    try {
-      if (process.platform !== 'win32') accessSync(checked.absolute, fsConstants.X_OK)
+      if (process.platform !== 'win32') accessSync(target.absolute, fsConstants.X_OK)
     } catch {
       throw new TerminalServiceError('TERMINAL_CWD_INVALID', '目录不可访问')
     }
 
-    return { absolute: checked.absolute, rel: checked.rel }
+    return { absolute: target.absolute, rel: target.rel }
   }
 }

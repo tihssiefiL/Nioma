@@ -1,47 +1,52 @@
 import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_REMOTE_CONFIG,
-  DEFAULT_REMOTE_PERMISSIONS,
   REMOTE_RPC_METHODS,
-  isRemotePermission,
+  isRemoteInteractionKind,
   isRemoteRpcMethod,
   remoteSigningPayload,
   sanitizeRemoteConfig,
   stableStringify,
-  validateRemoteConfig,
 } from './remote'
 
 describe('remote config', () => {
   it('defaults to disabled and valid', () => {
     expect(DEFAULT_REMOTE_CONFIG.enabled).toBe(false)
-    expect(validateRemoteConfig(DEFAULT_REMOTE_CONFIG)).toBeNull()
   })
 
   it('sanitizes unknown values back to safe defaults', () => {
     const config = sanitizeRemoteConfig({ enabled: 'yes', port: '80' })
     expect(config.enabled).toBe(false)
-    expect(config.port).toBe(DEFAULT_REMOTE_CONFIG.port)
   })
 
-  it('rounds ports and rejects out-of-range values', () => {
-    const config = sanitizeRemoteConfig({ enabled: true, port: 17891.7 })
-    expect(config.enabled).toBe(true)
-    expect(config.port).toBe(17892)
-    expect(validateRemoteConfig({ enabled: true, port: 80 })).toContain('端口')
-    expect(validateRemoteConfig({ enabled: true, port: 70000 })).toContain('端口')
+  it('drops obsolete local ports', () => {
+    expect(sanitizeRemoteConfig({enabled: true, port: 17891})).toEqual({enabled: true})
+  })
+
+  it('keeps a trimmed, bounded optional desktop name', () => {
+    expect(sanitizeRemoteConfig({enabled: true, desktopName: '  书房 MacBook  '})).toEqual({
+      enabled: true,
+      desktopName: '书房 MacBook',
+    })
+    expect(sanitizeRemoteConfig({enabled: true, desktopName: '   '})).toEqual({enabled: true})
+    expect(
+      Array.from(sanitizeRemoteConfig({enabled: true, desktopName: 'x'.repeat(50)}).desktopName ?? ''),
+    ).toHaveLength(40)
   })
 })
 
-describe('remote permissions and methods', () => {
-  it('recognizes declared permissions and rejects others', () => {
-    for (const permission of DEFAULT_REMOTE_PERMISSIONS) expect(isRemotePermission(permission)).toBe(true)
-    expect(isRemotePermission('delete')).toBe(false)
+describe('remote interaction kinds and methods', () => {
+  it('recognizes declared interaction kinds and rejects others', () => {
+    for (const kind of ['approval', 'ask_user', 'plan']) {
+      expect(isRemoteInteractionKind(kind)).toBe(true)
+    }
+    expect(isRemoteInteractionKind('tool')).toBe(false)
   })
 
   it('recognizes declared RPC methods', () => {
     for (const method of REMOTE_RPC_METHODS) expect(isRemoteRpcMethod(method)).toBe(true)
     expect(isRemoteRpcMethod('tasks/delete')).toBe(false)
-    for (const method of ['projects/list', 'approvals/list', 'approvals/decide']) {
+    for (const method of ['projects/list', 'interactions/list', 'interactions/respond']) {
       expect(isRemoteRpcMethod(method)).toBe(true)
     }
   })

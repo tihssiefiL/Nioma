@@ -79,6 +79,8 @@ import type {
   UsageSummary,
   UpdateCheckResult,
   UpdateDownloadPush,
+  LinkedRootCandidate,
+  LinkedRootMode,
   ProjectCreateInput,
   ProjectInfo,
   StoreRebuildCandidate,
@@ -137,9 +139,7 @@ import type {
   UiBootstrap,
   UiPrefs,
   UiPrefsPatch,
-  RemoteBridgeCreateResult,
   RemoteConfigSnapshot,
-  RemoteDeviceUpdateInput,
   RemotePairingConfirmInput,
   WorkerAccessSnapshot,
   WorkerClient,
@@ -372,12 +372,9 @@ declare global {
         startPairing(): Promise<RemoteConfigSnapshot>
         cancelPairing(): Promise<RemoteConfigSnapshot>
         confirmPairing(input: RemotePairingConfirmInput): Promise<RemoteConfigSnapshot>
-        updateDevice(input: RemoteDeviceUpdateInput): Promise<RemoteConfigSnapshot>
         revokeDevice(deviceId: string): Promise<RemoteConfigSnapshot>
-        createBridge(name?: string): Promise<RemoteBridgeCreateResult>
-        revokeBridge(bridgeId: string): Promise<RemoteConfigSnapshot>
-        startBridge(): Promise<RemoteConfigSnapshot>
-        stopBridge(): Promise<RemoteConfigSnapshot>
+        renameDevice(deviceId: string, name: string): Promise<RemoteConfigSnapshot>
+        loginTailscale(): Promise<RemoteConfigSnapshot>
         onChanged(listener: () => void): () => void
       }
       session: {
@@ -468,6 +465,16 @@ declare global {
         /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
         setSkillRefs(id: string, names: string[]): Promise<ProjectInfo>
         setArchived(id: string, archived: boolean): Promise<ProjectInfo>
+        /** 校验待引用的外部路径，返回候选清单（不落盘）。 */
+        inspectLinks(id: string, paths: string[]): Promise<LinkedRootCandidate[]>
+        /** 原生选择器选文件或文件夹作为引用候选；取消返回空数组。 */
+        pickLinks(id: string, kind: 'file' | 'dir'): Promise<LinkedRootCandidate[]>
+        /** 用户确认后加入项目引用；mode=write 即人工授权读写。 */
+        addLinks(id: string, paths: string[], mode: LinkedRootMode): Promise<ProjectInfo>
+        /** 切换引用权限：只读 / 授权读写。 */
+        setLinkMode(id: string, linkId: string, mode: LinkedRootMode): Promise<ProjectInfo>
+        /** 移除引用（不删除磁盘文件）。 */
+        removeLink(id: string, linkId: string): Promise<ProjectInfo>
       }
       storeRecovery: {
         status(): Promise<StoreRecoveryStatus>
