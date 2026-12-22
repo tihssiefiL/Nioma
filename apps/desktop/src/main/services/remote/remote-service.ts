@@ -48,6 +48,7 @@ import {
   type RemotePairStatusParams,
   type RemotePairStatusResult,
   type RemotePairingConfirmInput,
+  type RemoteRelayStatus,
   type RemotePairingQr,
   type RemotePairingRequest,
   type RemoteProfileNames,
@@ -138,6 +139,7 @@ export interface RemoteServiceDeps {
     state: RemoteNetworkState
     endpoint?: RemoteEndpoint
     peers?: RemoteNetworkPeer[]
+    relays?: RemoteRelayStatus[]
     error?: string
   }
   onRevoked?: (deviceId: string) => void
@@ -239,6 +241,7 @@ export class RemoteService {
       pendingPairings: this.pending.filter((request) => request.expiresAt > this.now()).map((r) => ({ ...r })),
       endpoints: this.endpoints(),
       peers: status?.peers ?? [],
+      relays: status?.relays ?? [],
       diagnostics: { recentRequests: this.recentRequests.map((entry) => ({ ...entry })) },
     }
   }

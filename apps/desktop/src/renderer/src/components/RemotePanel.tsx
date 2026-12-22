@@ -41,6 +41,10 @@ function debugSummary(snapshot: RemoteConfigSnapshot): string {
     ...snapshot.endpoints.map(
       (endpoint) => `  - [${endpoint.kind}] ${endpoint.endpointId}`,
     ),
+    `中继：${snapshot.relays.length === 0 ? '无' : ''}`,
+    ...snapshot.relays.map(
+      (relay) => `  - ${relay.url} ${relay.connected ? '已连接' : '未连接'}`,
+    ),
     `手机线路：${snapshot.peers.length === 0 ? '无在线手机' : ''}`,
     ...snapshot.peers.map(
       (peer) => `  - ${peer.name} ${peer.id.slice(0, 12)} ${pathLabel(peer.path)}`,
@@ -254,6 +258,16 @@ export function RemotePanel(): React.JSX.Element {
               >
                 修改名称
               </Button>
+            </span>
+          </div>
+          <div className="worker-kv-row">
+            <span className="worker-kv-label">中继</span>
+            <span className="worker-kv-value">
+              {snapshot.relays.length === 0
+                ? '暂无中继'
+                : snapshot.relays
+                    .map((relay) => `${relay.url}（${relay.connected ? '已连接' : '未连接'}）`)
+                    .join('；')}
             </span>
           </div>
           <div className="worker-kv-row">

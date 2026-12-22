@@ -8,6 +8,7 @@ import type {
   RemotePairRequestParams,
   RemotePairStatusParams,
   RemotePeerPath,
+  RemoteRelayStatus,
 } from '@nioma/protocol'
 import { RemoteError, type RemoteService } from './remote-service'
 
@@ -19,6 +20,8 @@ interface NetworkStatus {
   endpoint?: RemoteEndpoint
   /** 当前建立的手机连接与线路（电脑端视角）。 */
   peers?: RemoteNetworkPeer[]
+  /** 当前 iroh 中继及连接状态。 */
+  relays?: RemoteRelayStatus[]
   error?: string
 }
 
@@ -41,6 +44,8 @@ export interface IrohEndpointHandle {
   ticket: string
   bound: string[]
   accept(): Promise<IrohConn | null>
+  /** 可选中继状态读取（真实 iroh 端点提供）。 */
+  relays?(): Promise<RemoteRelayStatus[]>
   close(): Promise<void>
 }
 
@@ -138,6 +143,11 @@ export async function bindIrohEndpoint(dir: string): Promise<IrohEndpointHandle>
       const conn = await accepting.connect()
       return wrapConnection(conn)
     },
+    relays: async () =>
+      (await endpoint.homeRelayStatus()).map((relay) => ({
+        url: relay.url,
+        connected: relay.isConnected,
+      })),
     close: () => endpoint.close(),
   }
 }
@@ -196,6 +206,7 @@ export class IrohNetwork {
         endpoint: { kind: 'iroh', endpointId: endpoint.endpointId, ticket: endpoint.ticket },
       })
       void this.receive(endpoint, service, generation)
+      void this.pollRelays(endpoint, generation)
     }).catch(() => {
       this.setStatus({ state: 'error', error: 'Iroh 网络启动失败，请检查身份文件与网络连接。' })
     })
@@ -227,6 +238,26 @@ export class IrohNetwork {
         return
       }
       this.track(conn, service, generation)
+    }
+  }
+
+  /** 定时读取 iroh 中继连接状态；只在状态变化时通知界面刷新。 */
+  private async pollRelays(endpoint: IrohEndpointHandle, generation: number): Promise<void> {
+    if (!endpoint.relays) return
+    while (generation === this.generation && this.endpoint === endpoint) {
+      try {
+        const relays = await endpoint.relays()
+        if (generation !== this.generation || this.endpoint !== endpoint) return
+        const changed = JSON.stringify(this.status.relays ?? []) !== JSON.stringify(relays)
+        this.status = { ...this.status, relays }
+        if (changed) this.changed()
+      } catch {
+        // 读不到中继状态不影响服务；下一轮重试。
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 4000)
+        timer.unref?.()
+      })
     }
   }
 

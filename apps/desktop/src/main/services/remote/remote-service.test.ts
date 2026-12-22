@@ -144,6 +144,7 @@ function makeService(
             state: 'online' as const,
             endpoint: { kind: 'iroh' as const, endpointId: 'desktop-endpoint', ticket: 'desktop-ticket' },
             peers: options.peers ?? [],
+            relays: [],
           }),
         }
       : {}),

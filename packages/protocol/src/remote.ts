@@ -147,6 +147,14 @@ export interface RemotePeerPath {
   rttMs?: number
 }
 
+/** 桌面端 iroh 中继状态（默认 n0 公共中继或自托管中继）。 */
+export interface RemoteRelayStatus {
+  /** 中继 URL。 */
+  url: string
+  /** 当前是否已连上该中继；未连接时可连接性会受影响。 */
+  connected: boolean
+}
+
 /** 已建立连接的手机节点（电脑端视角）。 */
 export interface RemoteNetworkPeer {
   /** 设备显示名称（未匹配到已登记设备时用 EndpointId 简写）。 */
@@ -174,6 +182,8 @@ export interface RemoteConfigSnapshot {
   endpoints: RemoteEndpoint[]
   /** 内嵌网络当前在线的手机节点及直连/中继线路（电脑端视角）；没有在线手机时为空。 */
   peers: RemoteNetworkPeer[]
+  /** 当前 iroh 中继及连接状态；未启用或尚未取得时为空。 */
+  relays: RemoteRelayStatus[]
   /** 调试摘要：最近请求的结果与错误；网络/端点/配对状态可从本快照其他字段读取。 */
   diagnostics: RemoteDiagnostics
 }

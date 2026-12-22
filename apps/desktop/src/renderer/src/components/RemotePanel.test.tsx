@@ -6,6 +6,7 @@ import type {
   RemoteConfigSnapshot,
   RemoteNetworkPeer,
   RemotePairingQr,
+  RemoteRelayStatus,
 } from '@nioma/protocol'
 import { RemotePanel } from './RemotePanel'
 
@@ -13,6 +14,7 @@ function snapshot(
   pairing: RemotePairingQr | null,
   endpoints: RemoteEndpoint[] = [],
   peers: RemoteNetworkPeer[] = [],
+  relays: RemoteRelayStatus[] = [],
 ): RemoteConfigSnapshot {
   return {
     config: { enabled: true },
@@ -25,6 +27,7 @@ function snapshot(
     pendingPairings: [],
     endpoints,
     peers,
+    relays,
     diagnostics: { recentRequests: [] },
   }
 }
@@ -142,6 +145,20 @@ it('shows each online phone connection as direct or relayed', async () => {
   expect(screen.getByText(/nioma-phone（a1b2c3d4）直连 192\.168\.1\.8:41641/)).toBeTruthy()
   expect(screen.getByText(/nioma-phone-1（b1b2c3d4）中继 https:\/\/relay\.example\./)).toBeTruthy()
   expect(screen.getByText(/尚未建立连接/)).toBeTruthy()
+})
+
+it('shows iroh relay connection state', async () => {
+  const snap = snapshot(null, [], [], [
+    { url: 'https://aps1-1.relay.n0.iroh.link./', connected: false },
+    { url: 'https://relay.example.net./', connected: true },
+  ])
+  installRemote(snap)
+  render(<RemotePanel />)
+  await screen.findByText(/aps1-1\.relay\.n0\.iroh\.link/).catch(async () => {
+    await screen.findByText(/aps1-1\.relay/)
+  })
+  expect(document.body.textContent).toMatch(/aps1-1\.relay\.n0\.iroh\.link.*未连接/)
+  expect(document.body.textContent).toMatch(/relay\.example\.net.*已连接/)
 })
 
 it('renames the computer through saveConfig', async () => {

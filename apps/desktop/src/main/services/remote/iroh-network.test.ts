@@ -83,6 +83,29 @@ describe('iroh network', () => {
     expect(network.snapshot().state).toBe('off')
   })
 
+  it('reports iroh relay connection state in snapshots', async () => {
+    const service = serviceStub()
+    const endpoint: IrohEndpointHandle = {
+      endpointId: 'desktop-id',
+      ticket: 'ticket',
+      bound: [],
+      accept: vi.fn().mockImplementation(() => new Promise(() => {})),
+      relays: vi.fn(async () => [
+        { url: 'https://aps1-1.relay.n0.iroh.link./', connected: false },
+      ]),
+      close: vi.fn(async () => {}),
+    }
+    const network = new IrohNetwork(async () => endpoint, '/test', vi.fn())
+    await network.sync(service, true)
+    await vi.waitFor(() =>
+      expect(network.snapshot().relays).toEqual([
+        { url: 'https://aps1-1.relay.n0.iroh.link./', connected: false },
+      ]),
+    )
+    await network.sync(service, false)
+    expect(network.snapshot().relays).toBeUndefined()
+  })
+
   it('keeps accepting new connections after a transient accept error', async () => {
     const service = serviceStub()
     const conn = fakeConn('peer-2', () => [{ mode: 'relay' }])
