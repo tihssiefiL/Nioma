@@ -291,6 +291,38 @@ export function RemotePanel(): React.JSX.Element {
             </p>
           </div>
         </header>
+        <div
+          className={
+            snapshot.pendingPairings.length > 0
+              ? 'worker-subsection remote-pending'
+              : 'worker-subsection'
+          }
+        >
+          <h3>
+            等待确认的配对请求
+            {snapshot.pendingPairings.length > 0 ? `（${snapshot.pendingPairings.length}）` : ''}
+          </h3>
+          {snapshot.pendingPairings.length === 0 ? (
+            <p className="muted">当前没有等待确认的请求。</p>
+          ) : (
+            <ul className="remote-list">
+              {snapshot.pendingPairings.map((request) => (
+                <li key={request.id} className="remote-item">
+                  <div className="remote-item-main">
+                    <strong>{request.name}</strong>
+                    <span className="muted remote-fingerprint">
+                      {request.fingerprint}
+                    </span>
+                    <span className="muted">申请于 {formatTime(request.expiresAt)} 前有效</span>
+                  </div>
+                  <Button variant="primary" onClick={() => openConfirm(request)}>
+                    确认配对
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
         {!snapshot.pairing && snapshot.endpoints.length === 0 ? (
           <p className="muted remote-note">
             请启用远程连接并等待电脑上线，再生成配对二维码。
@@ -331,19 +363,19 @@ export function RemotePanel(): React.JSX.Element {
                 <span className="worker-kv-label">有效期至</span>
                 <span className="worker-kv-value">{formatTime(snapshot.pairing.expiresAt)}</span>
               </div>
-              <div className="worker-kv-row">
-                <span className="worker-kv-label">二维码载荷</span>
-                <span className="worker-kv-value">
-                  <code className="remote-payload">{JSON.stringify(snapshot.pairing)}</code>
-                  <Button
-                    variant="ghost"
-                    onClick={() => void copy(JSON.stringify(snapshot.pairing), '二维码载荷')}
-                  >
-                    复制
-                  </Button>
-                </span>
-              </div>
             </div>
+            <details className="remote-payload-details">
+              <summary>二维码载荷（手动粘贴或复制用）</summary>
+              <div className="remote-payload-row">
+                <code className="remote-payload">{JSON.stringify(snapshot.pairing)}</code>
+                <Button
+                  variant="ghost"
+                  onClick={() => void copy(JSON.stringify(snapshot.pairing), '二维码载荷')}
+                >
+                  复制
+                </Button>
+              </div>
+            </details>
             <div className="remote-actions">
               <Button variant="ghost" disabled={saving} onClick={() => void cancelPairing()}>
                 作废本次配对
@@ -358,29 +390,6 @@ export function RemotePanel(): React.JSX.Element {
           </div>
         )}
 
-        <div className="worker-subsection">
-          <h3>等待确认的配对请求</h3>
-          {snapshot.pendingPairings.length === 0 ? (
-            <p className="muted">当前没有等待确认的请求。</p>
-          ) : (
-            <ul className="remote-list">
-              {snapshot.pendingPairings.map((request) => (
-                <li key={request.id} className="remote-item">
-                  <div className="remote-item-main">
-                    <strong>{request.name}</strong>
-                    <span className="muted remote-fingerprint">
-                      {request.fingerprint}
-                    </span>
-                    <span className="muted">申请于 {formatTime(request.expiresAt)} 前有效</span>
-                  </div>
-                  <Button variant="primary" onClick={() => openConfirm(request)}>
-                    确认配对
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
       </section>
 
       <section className="settings-block">

@@ -147,6 +147,29 @@ it('shows each online phone connection as direct or relayed', async () => {
   expect(screen.getByText(/尚未建立连接/)).toBeTruthy()
 })
 
+it('shows pending pairing requests above the pairing QR code', async () => {
+  const snap = snapshot(pairing())
+  snap.pendingPairings = [
+    {
+      id: 'r9',
+      sessionId: 'rp-test',
+      name: '新手机',
+      fingerprint: 'fp9',
+      publicKey: 'pk9',
+      requestedAt: Date.now(),
+      expiresAt: Date.now() + 60000,
+    },
+  ]
+  installRemote(snap)
+  render(<RemotePanel />)
+  const pending = await screen.findByText(/等待确认的配对请求（1）/)
+  const qr = await screen.findByLabelText('配对二维码')
+  expect(pending.compareDocumentPosition(qr) & 4).not.toBe(0)
+  expect(screen.getAllByText('确认配对').length).toBeGreaterThan(0)
+  // 二维码载荷默认折叠，不再把页面顶下去
+  expect(document.querySelector('details.remote-payload-details')).toBeTruthy()
+})
+
 it('shows iroh relay connection state', async () => {
   const snap = snapshot(null, [], [], [
     { url: 'https://aps1-1.relay.n0.iroh.link./', connected: false },
