@@ -38,11 +38,10 @@ win:
   icon: build/icon.png
   # 在 macOS 上 dist:win 时，bun 只安装了宿主平台的原生包；Windows 原生包由
   # scripts/fetch-iroh-native.ts 预先下载到 node_modules，这里显式加入 Windows 包。
+  # 只带当前目标架构的包：Windows runner 上 bun install 不会落下另一架构的包。
   files:
-    - from: node_modules/@number0/iroh-win32-x64-msvc
-      to: node_modules/@number0/iroh-win32-x64-msvc
-    - from: node_modules/@number0/iroh-win32-arm64-msvc
-      to: node_modules/@number0/iroh-win32-arm64-msvc
+    - from: node_modules/@number0/iroh-win32-${arch}-msvc
+      to: node_modules/@number0/iroh-win32-${arch}-msvc
 
 nsis:
   # 辅助式安装器：可选目录、能看到进度，便于在验证机上反复装卸。

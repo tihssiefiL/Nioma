@@ -1,7 +1,7 @@
 // 跨平台打包前置：在非目标平台上构建安装包时，补上 @number0/iroh 对应平台的原生包。
 // 用法：bun run scripts/fetch-iroh-native.ts win-x64 | win-arm64
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
@@ -32,19 +32,26 @@ if (existsSync(join(destination, 'package.json'))) {
   process.exit(0)
 }
 
-const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 const staging = mkdtempSync(join(tmpdir(), 'nioma-iroh-'))
 try {
   console.log(`fetch-iroh-native: downloading ${pkg}@${version}`)
-  execFileSync(npm, ['pack', `${pkg}@${version}`, '--pack-destination', staging], { stdio: 'inherit' })
-  const archive = readdirSync(staging).find((name) => name.endsWith('.tgz'))
-  if (!archive) throw new Error(`npm pack produced no tarball for ${pkg}@${version}`)
+  // 直接取 registry 的 tarball，不 spawn npm.cmd：Windows 上 Node 禁止无 shell 调用 .cmd（EINVAL）。
+  const metaRes = await fetch(`https://registry.npmjs.org/${pkg}/${version}`)
+  if (!metaRes.ok) throw new Error(`registry metadata failed: ${metaRes.status} for ${pkg}@${version}`)
+  const meta = (await metaRes.json()) as { dist?: { tarball?: string } }
+  const tarball = meta.dist?.tarball
+  if (!tarball) throw new Error(`registry metadata has no tarball for ${pkg}@${version}`)
+  const tarRes = await fetch(tarball)
+  if (!tarRes.ok) throw new Error(`tarball download failed: ${tarRes.status} for ${pkg}@${version}`)
+  const archive = `${pkg.split('/').pop()}-${version}.tgz`
+  writeFileSync(join(staging, archive), Buffer.from(await tarRes.arrayBuffer()))
   execFileSync('tar', ['-xzf', join(staging, archive), '-C', staging], { stdio: 'inherit' })
   const unpacked = join(staging, 'package')
   if (!existsSync(join(unpacked, 'package.json'))) throw new Error('unexpected tarball layout')
   mkdirSync(dirname(destination), { recursive: true })
   rmSync(destination, { recursive: true, force: true })
-  renameSync(unpacked, destination)
+  // Windows runner 的 TEMP 在 C:、工作区在 D:，rename 会 EXDEV，改用递归复制。
+  cpSync(unpacked, destination, { recursive: true })
   console.log(`fetch-iroh-native: installed ${pkg}@${version} -> ${destination}`)
 } finally {
   rmSync(staging, { recursive: true, force: true })
