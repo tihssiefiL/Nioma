@@ -32,11 +32,13 @@ function setup(): { projectRoot: string; outer: string; project: { root: string;
   writeFileSync(join(projectRoot, 'a.md'), 'hi')
   mkdirSync(join(outer, 'docs'))
   writeFileSync(join(outer, 'docs', 'readme.md'), 'hello')
-  const realOuter = realpathSync(outer)
+  // 与生产 toReal 一致用 native：Windows 上会把 TEMP 的 8.3 短名（RUNNER~1）展开成长路径。
+  const realProjectRoot = realpathSync.native(projectRoot)
+  const realOuter = realpathSync.native(outer)
   return {
-    projectRoot,
+    projectRoot: realProjectRoot,
     outer: realOuter,
-    project: { root: projectRoot, createdAt: 1, linkedRoots: [] },
+    project: { root: realProjectRoot, createdAt: 1, linkedRoots: [] },
   }
 }
 

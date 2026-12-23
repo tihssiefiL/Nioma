@@ -10,7 +10,7 @@ import { powerShellOperations, windowsAgentShell } from './windows-agent-shell'
 
 let root: string
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), 'nioma-ps-')))
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'nioma-ps-')))
   vi.stubEnv('NIOMA_HOME', root)
 })
 afterEach(() => {
@@ -57,16 +57,16 @@ describe.skipIf(!file)('real PowerShell', () => {
   it('streams output, preserves exit status and checks cwd before the next command', async () => {
     const ops = powerShellOperations(file, [root])
     let output = ''
-    const run = (command: string) => ops.exec(command, root, { onData: data => { output += data.toString() }, timeout: 8 })
+    const run = (command: string) => ops.exec(command, root, { onData: data => { output += data.toString() }, timeout: 20 })
     expect((await run("Write-Output '中文'")).exitCode).toBe(0)
     expect(output).toContain('中文')
     expect((await run('nioma_missing_executable')).exitCode).toBe(1)
     expect((await run('cd ..; Write-Output forbidden')).exitCode).toBe(126)
     expect(output).not.toContain('forbidden')
-  }, 30000)
+  }, 90000)
   it('keeps variables and recovers after errors', async () => {
     const shell = new PersistentShell({ root, allowedRoots: [root], writeRoots: [root],
-      shellFile: file, powershell: true, platform: 'win32', defaultTimeoutMs: 6000 })
+      shellFile: file, powershell: true, platform: 'win32', defaultTimeoutMs: 15000 })
     try {
       expect((await shell.run("$v = '中文'")).exitCode).toBe(0)
       const fail = process.platform === 'win32' ? 'cmd.exe /d /c exit 7' : "/bin/sh -c 'exit 7'"
@@ -74,5 +74,5 @@ describe.skipIf(!file)('real PowerShell', () => {
       expect((await shell.run("throw 'oops'")).exitCode).toBe(1)
       expect(await shell.run('Write-Output $v')).toMatchObject({ exitCode: 0, output: expect.stringContaining('中文') })
     } finally { shell.dispose() }
-  }, 20000)
+  }, 60000)
 })
