@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   DEFAULT_REMOTE_CONFIG,
@@ -27,15 +27,19 @@ interface RemoteFile {
 export class RemoteConfigStore {
   private config: RemoteConfig = { ...DEFAULT_REMOTE_CONFIG }
   private devices: RemoteDevice[] = []
+  /** 上次读取/写入时的文件 mtime；文件被其他进程改动时重新加载。 */
+  private mtimeMs = 0
   constructor(private readonly file: string = join(getConfigDir(), 'remote-config.json')) {
     this.load()
   }
 
   getConfig(): RemoteConfig {
+    this.refresh()
     return { ...this.config }
   }
 
   saveConfig(input: unknown): RemoteConfig {
+    this.refresh()
     const next = sanitizeRemoteConfig(input)
     this.config = next
     this.save()
@@ -43,21 +47,25 @@ export class RemoteConfigStore {
   }
 
   listDevices(): RemoteDevice[] {
+    this.refresh()
     return this.devices.map((device) => ({ ...device }))
   }
 
   getDevice(id: string): RemoteDevice | undefined {
+    this.refresh()
     const found = this.devices.find((device) => device.id === id)
     return found ? { ...found } : undefined
   }
 
   addDevice(device: RemoteDevice): RemoteDevice {
+    this.refresh()
     this.devices = [...this.devices, device]
     this.save()
     return device
   }
 
   revokeDevice(id: string): boolean {
+    this.refresh()
     const existed = this.devices.some((device) => device.id === id)
     if (!existed) return false
     this.devices = this.devices.filter((device) => device.id !== id)
@@ -66,6 +74,7 @@ export class RemoteConfigStore {
   }
 
   renameDevice(id: string, name: string): RemoteDevice | undefined {
+    this.refresh()
     const existing = this.devices.find((device) => device.id === id)
     if (!existing) return undefined
     const updated: RemoteDevice = { ...existing, name }
@@ -75,6 +84,7 @@ export class RemoteConfigStore {
   }
 
   touchDevice(id: string, patch: { lastSeenAt?: number; lastAddress?: string }): void {
+    this.refresh()
     const existing = this.devices.find((device) => device.id === id)
     if (!existing) return
     // 轮询请求很频繁：5 秒内不重复落盘，只在内存保留最新时间。
@@ -87,9 +97,24 @@ export class RemoteConfigStore {
     if (!recent) this.save()
   }
 
-  private load(): void {
+  /** 文件被其他 Nioma 进程（共用同一配置目录）改动时重新加载，保证设备列表与开关一致。 */
+  private refresh(): void {
     if (!existsSync(this.file)) return
     try {
+      const mtime = statSync(this.file).mtimeMs
+      if (mtime !== this.mtimeMs) this.load()
+    } catch {
+      // 文件在 stat 与读取之间被替换：下一次调用再重试。
+    }
+  }
+
+  private load(): void {
+    if (!existsSync(this.file)) {
+      this.mtimeMs = 0
+      return
+    }
+    try {
+      this.mtimeMs = statSync(this.file).mtimeMs
       const parsed = JSON.parse(readFileSync(this.file, 'utf8')) as Partial<RemoteFile>
       this.config = sanitizeRemoteConfig(parsed.config)
       this.devices = Array.isArray(parsed.devices)
@@ -121,5 +146,10 @@ export class RemoteConfigStore {
     const tmp = `${this.file}.tmp`
     writeFileSync(tmp, JSON.stringify(payload, null, 2), { mode: 0o600 })
     renameSync(tmp, this.file)
+    try {
+      this.mtimeMs = statSync(this.file).mtimeMs
+    } catch {
+      // 忽略：下一次 refresh 会重新加载。
+    }
   }
 }

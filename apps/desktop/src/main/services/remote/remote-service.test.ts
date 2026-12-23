@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign } from 'node:crypto'
+import { generateKeyPairSync, sign, createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,6 +13,7 @@ import {
   type InteractionRequest,
   type PlanPayload,
   type RemoteInteractionEntry,
+  type RemoteConversation,
   type RemoteInteractionResponse,
   type RemotePairStatusResult,
   type RemoteRpcMethod,
@@ -29,9 +30,12 @@ import {
   RemoteService,
   type RemoteInteractionPort,
   type RemoteRunSnapshot,
+  type RemoteTurnDetail,
   type RemoteWorkerPort,
 } from './remote-service'
 import { classifyRemoteApproval } from './remote-approval-policy'
+import { AttachmentService } from '../attachment-service'
+import { RemoteAttachmentStore } from './remote-attachments'
 
 function phoneKeyPair(): { publicKey: string; sign: (text: string) => string } {
   const pair = generateKeyPairSync('ed25519')
@@ -121,6 +125,13 @@ function makeService(
     now?: () => number
     interactions?: RemoteInteractionPort
     runSnapshot?: (sessionId: string) => RemoteRunSnapshot | undefined
+    attachments?: boolean
+    turnDetail?: (sessionId: string, turnId: string) => RemoteTurnDetail | undefined
+    renameSession?: (sessionId: string, title: string) => { id: string; title: string }
+    renameProject?: (projectId: string, name: string) => { id: string; name: string }
+    setSessionStarred?: (sessionId: string, starred: boolean) => unknown
+    setSessionArchived?: (sessionId: string, archived: boolean) => unknown
+    removeSession?: (sessionId: string) => { removed: string[] }
   } = {},
 ) {
   dir = mkdtempSync(join(tmpdir(), 'nioma-remote-test-'))
@@ -128,6 +139,14 @@ function makeService(
   const requests = new RemoteRequestStore(join(dir, 'remote-requests.json'))
   const records = new RemoteInteractionStore(join(dir, 'remote-interactions.json'))
   const identity = new RemoteIdentityStore(join(dir, 'remote-identity.json'))
+  const attachmentService = new AttachmentService(join(dir, 'sessions'))
+  const attachments = options.attachments
+    ? new RemoteAttachmentStore({
+        dir: join(dir, 'remote-uploads'),
+        attachmentService,
+        ...(options.now ? { now: options.now } : {}),
+      })
+    : undefined
   const worker = new FakeWorker(
     options.projects ?? [
       { id: 'p1', name: '项目一' },
@@ -138,6 +157,7 @@ function makeService(
     configStore,
     requests,
     records,
+    ...(attachments ? { attachments } : {}),
     ...(options.online
       ? {
           network: () => ({
@@ -150,14 +170,25 @@ function makeService(
       : {}),
     identity,
     worker,
-    ...(options.conversations ? { conversations: options.conversations } : {}),
+    ...(options.conversations
+      ? {
+          conversations: options.turnDetail
+            ? { ...options.conversations, turnDetail: options.turnDetail }
+            : options.conversations,
+        }
+      : {}),
     ...(options.sessionExists ? { sessionExists: options.sessionExists } : {}),
     ...(options.interactions ? { interactions: options.interactions } : {}),
     ...(options.runSnapshot ? { runSnapshot: options.runSnapshot } : {}),
+    ...(options.renameSession ? { renameSession: options.renameSession } : {}),
+    ...(options.renameProject ? { renameProject: options.renameProject } : {}),
+    ...(options.setSessionStarred ? { setSessionStarred: options.setSessionStarred } : {}),
+    ...(options.setSessionArchived ? { setSessionArchived: options.setSessionArchived } : {}),
+    ...(options.removeSession ? { removeSession: options.removeSession } : {}),
     hostname: () => options.hostname ?? 'studio-mac.local',
     ...(options.now ? { now: options.now } : {}),
   })
-  return { service, configStore, requests, records, identity, worker }
+  return { service, configStore, requests, records, identity, worker, attachments, attachmentService }
 }
 
 /** 内存版交互通道：模拟 InteractionBroker 的待处理列表与远端回应回写。 */
@@ -603,8 +634,9 @@ describe('remote rpc authorization and sharing', () => {
         signature: key.sign(remoteSigningPayload(payload)),
       })
     }
-    expect(await send('s1', 'a')).toMatchObject({ ok: true })
-    expect(await send('s1', 'a')).toMatchObject({ ok: false })
+    expect(await send('s1', 'a')).toMatchObject({ ok: true, result: { sessionId: 's1', runId: 'r1' } })
+    // 发送超时后的重试：同请求标识 + 同内容返回原结果，不重复触发模型。
+    expect(await send('s1', 'a')).toMatchObject({ ok: true, result: { sessionId: 's1', runId: 'r1' } })
     expect(await send('sw', 'b')).toMatchObject({ ok: false })
     items.shift()
     expect(await send('s1', 'c')).toMatchObject({ ok: false })
@@ -671,6 +703,225 @@ describe('remote rpc authorization and sharing', () => {
     expect(rpc(service, key, deviceId, 'tasks/list', { projectId: 'missing' })).toMatchObject({
       ok: false,
       error: { code: 'REMOTE_PROJECT_NOT_ALLOWED' },
+    })
+  })
+
+  it('reflects desktop project and session renames on the next phone sync', () => {
+    const conversation = { id: 's1', projectId: 'p1', title: '原对话', updatedAt: 1, running: false }
+    const { service, worker } = makeService({
+      projects: [{ id: 'p1', name: '项目一' }],
+      conversations: {
+        list: () => [conversation],
+        turns: () => [],
+        send: async () => ({ sessionId: 's1', runId: 'r1' }),
+      },
+    })
+    const { key, deviceId } = pairDevice(service, '手机')
+    service.saveConfig({ enabled: true, port: 17891 })
+    expect(rpc(service, key, deviceId, 'projects/list')).toMatchObject({ result: [{ name: '项目一' }] })
+    expect(rpc(service, key, deviceId, 'sessions/list')).toMatchObject({
+      result: { items: [{ title: '原对话' }] },
+    })
+
+    // 桌面端改名后：手机下一次轮询拿到的就是新名字，不需要重新配对。
+    worker.projects[0]!.name = '改名后的项目'
+    conversation.title = '改名后的对话'
+    expect(rpc(service, key, deviceId, 'projects/list')).toMatchObject({
+      result: [{ name: '改名后的项目' }],
+    })
+    expect(rpc(service, key, deviceId, 'sessions/list')).toMatchObject({
+      result: { items: [{ title: '改名后的对话' }] },
+    })
+  })
+
+  it('renames projects and conversations from the phone and validates inputs', () => {
+    const conversation = { id: 's1', projectId: 'p1', title: '原对话', updatedAt: 1, running: false }
+    const worker = { id: 'sw', projectId: 'p1', title: '外部会话', updatedAt: 1, running: false, workerTaskId: 'wt' }
+    const renamedSessions: Array<[string, string]> = []
+    const renamedProjects: Array<[string, string]> = []
+    const { service } = makeService({
+      projects: [{ id: 'p1', name: '项目一' }],
+      conversations: {
+        list: () => [conversation, worker],
+        turns: () => [],
+        send: async () => ({ sessionId: 's1', runId: 'r1' }),
+      },
+      renameSession: (sessionId, title) => {
+        renamedSessions.push([sessionId, title])
+        return { id: sessionId, title }
+      },
+      renameProject: (projectId, name) => {
+        renamedProjects.push([projectId, name])
+        return { id: projectId, name }
+      },
+    })
+    const { key, deviceId } = pairDevice(service, '手机')
+    service.saveConfig({ enabled: true, port: 17891 })
+
+    // hello 声明了两个改名方法（手机据此决定是否显示入口）。
+    const hello = rpc(service, key, deviceId, 'hello')
+    expect(hello).toMatchObject({ ok: true })
+    if (hello.ok) {
+      const methods = (hello.result as { methods: string[] }).methods
+      expect(methods).toContain('sessions/rename')
+      expect(methods).toContain('projects/rename')
+    }
+
+    expect(rpc(service, key, deviceId, 'sessions/rename', { sessionId: 's1', title: '  新对话名  ' })).toEqual({
+      ok: true,
+      result: { sessionId: 's1', title: '新对话名' },
+    })
+    expect(renamedSessions).toEqual([['s1', '新对话名']])
+    expect(rpc(service, key, deviceId, 'projects/rename', { projectId: 'p1', name: ' 新项目名 ' })).toEqual({
+      ok: true,
+      result: { id: 'p1', name: '新项目名' },
+    })
+    expect(renamedProjects).toEqual([['p1', '新项目名']])
+
+    // 空名称 / 空 id 直接拒绝，不落到桌面存储。
+    expect(rpc(service, key, deviceId, 'sessions/rename', { sessionId: 's1', title: '   ' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_INVALID_INPUT' },
+    })
+    expect(rpc(service, key, deviceId, 'projects/rename', { projectId: 'p1', name: '' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_INVALID_INPUT' },
+    })
+
+    // 外部任务会话不可从手机改名；未知项目与未知会话同样拒绝。
+    expect(rpc(service, key, deviceId, 'sessions/rename', { sessionId: 'sw', title: '改不了' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_SESSION_UNAVAILABLE' },
+    })
+    expect(rpc(service, key, deviceId, 'sessions/rename', { sessionId: 'missing', title: '改不了' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_SESSION_UNAVAILABLE' },
+    })
+    expect(rpc(service, key, deviceId, 'projects/rename', { projectId: 'missing', name: '改名' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_PROJECT_NOT_ALLOWED' },
+    })
+    expect(renamedSessions).toHaveLength(1)
+    expect(renamedProjects).toHaveLength(1)
+  })
+
+  it('stars, archives and removes conversations from the phone', () => {
+    const conversation: RemoteConversation = {
+      id: 's1',
+      projectId: 'p1',
+      title: '原对话',
+      updatedAt: 1,
+      running: false,
+    }
+    const worker: RemoteConversation = {
+      id: 'sw',
+      projectId: 'p1',
+      title: '外部会话',
+      updatedAt: 1,
+      running: false,
+      workerTaskId: 'wt',
+    }
+    const calls: string[] = []
+    const { service } = makeService({
+      projects: [{ id: 'p1', name: '项目一' }],
+      conversations: {
+        list: () => [conversation, worker],
+        turns: () => [],
+        send: async () => ({ sessionId: 's1', runId: 'r1' }),
+      },
+      setSessionStarred: (sessionId, starred) => {
+        calls.push(`star:${sessionId}:${starred}`)
+        if (sessionId === 's1') conversation.starred = starred
+      },
+      setSessionArchived: (sessionId, archived) => {
+        calls.push(`archive:${sessionId}:${archived}`)
+        if (sessionId === 's1') conversation.archived = archived
+      },
+      removeSession: (sessionId) => {
+        calls.push(`remove:${sessionId}`)
+        return { removed: [sessionId, 'child-1'] }
+      },
+    })
+    const { key, deviceId } = pairDevice(service, '手机')
+    service.saveConfig({ enabled: true, port: 17891 })
+
+    const hello = rpc(service, key, deviceId, 'hello')
+    expect(hello).toMatchObject({ ok: true })
+    if (hello.ok) {
+      const methods = (hello.result as { methods: string[] }).methods
+      expect(methods).toContain('sessions/setStarred')
+      expect(methods).toContain('sessions/setArchived')
+      expect(methods).toContain('sessions/remove')
+    }
+
+    // 星标 / 归档返回更新后的会话摘要（桌面列表已包含标记）。
+    expect(rpc(service, key, deviceId, 'sessions/setStarred', { sessionId: 's1', starred: true })).toMatchObject({
+      ok: true,
+      result: { id: 's1', starred: true },
+    })
+    expect(rpc(service, key, deviceId, 'sessions/setArchived', { sessionId: 's1', archived: true })).toMatchObject({
+      ok: true,
+      result: { id: 's1', archived: true },
+    })
+    expect(rpc(service, key, deviceId, 'sessions/remove', { sessionId: 's1' })).toEqual({
+      ok: true,
+      result: { removed: ['s1', 'child-1'] },
+    })
+    expect(calls).toEqual(['star:s1:true', 'archive:s1:true', 'remove:s1'])
+
+    // 布尔值必须显式给出；外部任务会话与未知会话都拒绝。
+    expect(rpc(service, key, deviceId, 'sessions/setStarred', { sessionId: 's1', starred: 'yes' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_INVALID_INPUT' },
+    })
+    expect(rpc(service, key, deviceId, 'sessions/setArchived', { sessionId: 's1' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_INVALID_INPUT' },
+    })
+    expect(rpc(service, key, deviceId, 'sessions/remove', { sessionId: 'sw' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_SESSION_UNAVAILABLE' },
+    })
+    expect(rpc(service, key, deviceId, 'sessions/setStarred', { sessionId: 'missing', starred: true })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_SESSION_UNAVAILABLE' },
+    })
+    expect(calls).toHaveLength(3)
+  })
+
+  it('hides the rename methods when the desktop cannot rename', () => {
+    const { service } = makeService()
+    const { key, deviceId } = pairDevice(service, '手机')
+    service.saveConfig({ enabled: true, port: 17891 })
+    const hello = rpc(service, key, deviceId, 'hello')
+    expect(hello).toMatchObject({ ok: true })
+    if (hello.ok) {
+      const methods = (hello.result as { methods: string[] }).methods
+      expect(methods).not.toContain('sessions/rename')
+      expect(methods).not.toContain('sessions/setStarred')
+      expect(methods).not.toContain('sessions/setArchived')
+      expect(methods).not.toContain('sessions/remove')
+      expect(methods).not.toContain('projects/rename')
+    }
+    expect(rpc(service, key, deviceId, 'sessions/rename', { sessionId: 's1', title: '新名字' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_METHOD_UNKNOWN' },
+    })
+    expect(rpc(service, key, deviceId, 'sessions/setStarred', { sessionId: 's1', starred: true })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_METHOD_UNKNOWN' },
+    })
+    expect(rpc(service, key, deviceId, 'sessions/setArchived', { sessionId: 's1', archived: true })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_METHOD_UNKNOWN' },
+    })
+    expect(rpc(service, key, deviceId, 'sessions/remove', { sessionId: 's1' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_METHOD_UNKNOWN' },
+    })
+    expect(rpc(service, key, deviceId, 'projects/rename', { projectId: 'p1', name: '新名字' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_METHOD_UNKNOWN' },
     })
   })
 
@@ -1512,5 +1763,435 @@ describe('remote write task submission', () => {
         { requestId: 'rw-3' },
       ),
     ).toMatchObject({ ok: false, error: { code: 'REMOTE_INVALID_INPUT' } })
+  })
+})
+
+describe('remote capabilities and hello limits', () => {
+  it('declares explicit capabilities and filters methods the desktop cannot serve', () => {
+    const { service } = makeService({ attachments: true })
+    const { key, deviceId } = pairDevice(service)
+    service.saveConfig({ enabled: true })
+    const hello = rpc(service, key, deviceId, 'hello')
+    expect(hello).toMatchObject({ ok: true, result: { capabilities: ['run-status', 'attachments'] } })
+    const result = (hello as { ok: true; result: { methods: string[]; limits: { attachments?: unknown } } }).result
+    expect(result.methods).toContain('attachments/begin')
+    expect(result.methods).not.toContain('changes/list')
+    expect(result.limits.attachments).toMatchObject({ maxPerTurn: 8, chunkSize: 128 * 1024 })
+
+    // 老电脑：没有附件存储与轮次改动端口，不列出也不声明对应能力。
+    const legacy = makeService()
+    const legacyPair = pairDevice(legacy.service)
+    legacy.service.saveConfig({ enabled: true })
+    const legacyHello = rpc(legacy.service, legacyPair.key, legacyPair.deviceId, 'hello')
+    const legacyResult = (legacyHello as { ok: true; result: { methods: string[]; capabilities: string[]; limits: Record<string, unknown> } }).result
+    expect(legacyResult.capabilities).toEqual(['run-status'])
+    expect(legacyResult.methods).not.toContain('attachments/begin')
+    expect(legacyResult.methods).not.toContain('changes/list')
+    expect(legacyResult.limits.attachments).toBeUndefined()
+  })
+
+  it('rejects attachment and change RPCs when the desktop cannot serve them', () => {
+    const { service } = makeService()
+    const { key, deviceId } = pairDevice(service)
+    service.saveConfig({ enabled: true })
+    expect(
+      rpc(service, key, deviceId, 'attachments/begin', { name: 'a.txt', size: 1, projectId: 'p1', draftId: 'd1' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_METHOD_UNKNOWN' } })
+    expect(
+      rpc(service, key, deviceId, 'changes/list', { sessionId: 's1', turnId: 't1' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_METHOD_UNKNOWN' } })
+  })
+})
+
+describe('remote attachment uploads', () => {
+  const session = { id: 's1', projectId: 'p1', title: '项目对话', updatedAt: 1, running: false }
+
+  function conversations(sent: unknown[]) {
+    return {
+      list: () => [session],
+      turns: () => [],
+      send: async (input: { projectId: string; sessionId?: string; content: string; attachmentIds?: string[] }) => {
+        sent.push(input)
+        return { sessionId: input.sessionId ?? 's-new', runId: 'run-1' }
+      },
+    }
+  }
+
+  function sendRequest(
+    service: RemoteService,
+    key: ReturnType<typeof phoneKeyPair>,
+    deviceId: string,
+    requestId: string,
+    params: Record<string, unknown>,
+    issuedAt?: number,
+  ) {
+    const payload = {
+      method: 'sessions/send' as const,
+      deviceId,
+      requestId,
+      issuedAt: issuedAt ?? Date.now(),
+      params,
+    }
+    return service.handleHttpRpc({
+      ...payload,
+      protocolVersion: 1,
+      signature: key.sign(remoteSigningPayload(payload)),
+    })
+  }
+
+  it('uploads chunks idempotently, rejects conflicts, and sends the attachment with the message', async () => {
+    const sent: Array<{ content: string; attachmentIds?: string[] }> = []
+    const { service, attachmentService } = makeService({
+      attachments: true,
+      conversations: conversations(sent),
+    })
+    const { key, deviceId } = pairDevice(service)
+    service.saveConfig({ enabled: true })
+    const content = Buffer.from('unique-marker-附件内容', 'utf8')
+    const begin = rpc(service, key, deviceId, 'attachments/begin', {
+      name: '截图说明.txt',
+      size: content.length,
+      projectId: 'p1',
+      sessionId: 's1',
+    })
+    expect(begin).toMatchObject({ ok: true })
+    const { uploadId, chunkSize } = (begin as { ok: true; result: { uploadId: string; chunkSize: number } }).result
+    expect(chunkSize).toBe(128 * 1024)
+
+    const data = content.toString('base64')
+    expect(rpc(service, key, deviceId, 'attachments/chunk', { uploadId, index: 0, data })).toMatchObject({
+      ok: true,
+      result: { nextIndex: 1 },
+    })
+    // 同序号同内容重发：幂等返回下一个序号，不重复写入。
+    expect(rpc(service, key, deviceId, 'attachments/chunk', { uploadId, index: 0, data })).toMatchObject({
+      ok: true,
+      result: { nextIndex: 1 },
+    })
+    // 同序号不同内容：冲突拒绝。
+    expect(
+      rpc(service, key, deviceId, 'attachments/chunk', {
+        uploadId,
+        index: 0,
+        data: Buffer.from('other').toString('base64'),
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_ATTACHMENT_CONFLICT' } })
+    // 跳号拒绝。
+    expect(
+      rpc(service, key, deviceId, 'attachments/chunk', { uploadId, index: 2, data }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_ATTACHMENT_CONFLICT' } })
+
+    const finish = rpc(service, key, deviceId, 'attachments/finish', {
+      uploadId,
+      sha256: createHash('sha256').update(content).digest('hex'),
+    })
+    expect(finish).toMatchObject({ ok: true, result: { attachment: { name: '截图说明.txt', size: content.length } } })
+    const attachmentId = (finish as { ok: true; result: { attachment: { id: string } } }).result.attachment.id
+    expect(attachmentService.list('s1').map((item) => item.id)).toContain(attachmentId)
+
+    const sentResult = await sendRequest(service, key, deviceId, 'send-1', {
+      projectId: 'p1',
+      sessionId: 's1',
+      content: '请看截图',
+      attachmentIds: [attachmentId],
+    })
+    expect(sentResult).toMatchObject({ ok: true, result: { sessionId: 's1', runId: 'run-1' } })
+    expect(sent).toEqual([{ projectId: 'p1', sessionId: 's1', content: '请看截图', attachmentIds: [attachmentId] }])
+
+    // 发送响应丢失后的重试：同请求标识 + 同附件列表返回原结果，不重复触发模型。
+    const retry = await sendRequest(service, key, deviceId, 'send-1', {
+      projectId: 'p1',
+      sessionId: 's1',
+      content: '请看截图',
+      attachmentIds: [attachmentId],
+    })
+    expect(retry).toMatchObject({ ok: true, result: { sessionId: 's1', runId: 'run-1' } })
+    // 同请求标识但附件列表不同：去重比较包含附件列表，拒绝。
+    const conflict = await sendRequest(service, key, deviceId, 'send-1', {
+      projectId: 'p1',
+      sessionId: 's1',
+      content: '请看截图',
+      attachmentIds: [],
+    })
+    expect(conflict).toMatchObject({ ok: false, error: { code: 'REMOTE_REQUEST_DUPLICATE' } })
+    expect(sent).toHaveLength(1)
+  })
+
+  it('enforces size, type, ownership, expiry, abort and revoke rules', async () => {
+    const sent: unknown[] = []
+    let now = 1_000_000
+    const { service, attachments } = makeService({
+      attachments: true,
+      conversations: conversations(sent),
+      now: () => now,
+    })
+    const { key, deviceId } = pairDevice(service)
+    const other = pairDevice(service, '另一台手机')
+    service.saveConfig({ enabled: true })
+
+    // 超过 20 MiB 直接拒绝。
+    expect(
+      rpc(service, key, deviceId, 'attachments/begin', {
+        name: 'big.bin',
+        size: 20 * 1024 * 1024 + 1,
+        projectId: 'p1',
+        draftId: 'draft-1',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_ATTACHMENT_TOO_LARGE' } })
+
+    // 非图片字节声明 image/png：finish 拒绝。
+    const fakeImage = Buffer.from('not-an-image', 'utf8')
+    const fakeBegin = rpc(service, key, deviceId, 'attachments/begin', {
+      name: 'fake.png',
+      mimeType: 'image/png',
+      size: fakeImage.length,
+      projectId: 'p1',
+      draftId: 'draft-1',
+    })
+    const fakeUpload = (fakeBegin as { ok: true; result: { uploadId: string } }).result.uploadId
+    rpc(service, key, deviceId, 'attachments/chunk', {
+      uploadId: fakeUpload,
+      index: 0,
+      data: fakeImage.toString('base64'),
+    })
+    expect(rpc(service, key, deviceId, 'attachments/finish', { uploadId: fakeUpload })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_ATTACHMENT_INVALID' },
+    })
+
+    // 草稿附件：完成上传后只有同一设备 + 同一草稿能引用发送。
+    const content = Buffer.from('draft attachment', 'utf8')
+    const draftBegin = rpc(service, key, deviceId, 'attachments/begin', {
+      name: 'draft.txt',
+      size: content.length,
+      projectId: 'p1',
+      draftId: 'draft-1',
+    })
+    const draftUpload = (draftBegin as { ok: true; result: { uploadId: string } }).result.uploadId
+    // 另一台设备不能往这份上传里写数据。
+    expect(
+      rpc(service, other.key, other.deviceId, 'attachments/chunk', {
+        uploadId: draftUpload,
+        index: 0,
+        data: content.toString('base64'),
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_ATTACHMENT_MISSING' } })
+    rpc(service, key, deviceId, 'attachments/chunk', {
+      uploadId: draftUpload,
+      index: 0,
+      data: content.toString('base64'),
+    })
+    const draftFinish = rpc(service, key, deviceId, 'attachments/finish', { uploadId: draftUpload })
+    const draftId = (draftFinish as { ok: true; result: { attachment: { id: string } } }).result.attachment.id
+    expect(attachments?.draftCount()).toBe(1)
+
+    // 错误的草稿标识：拒绝。
+    expect(
+      await sendRequest(service, key, deviceId, 'draft-wrong', {
+        projectId: 'p1',
+        content: '发送草稿',
+        draftId: 'draft-2',
+        attachmentIds: [draftId],
+      }, now),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_ATTACHMENT_MISSING' } })
+    // 跨设备引用：拒绝。
+    expect(
+      await sendRequest(service, other.key, other.deviceId, 'draft-other', {
+        projectId: 'p1',
+        content: '跨设备',
+        draftId: 'draft-1',
+        attachmentIds: [draftId],
+      }, now),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_ATTACHMENT_MISSING' } })
+    // 正确引用：通过，并把 draftId 与附件列表传给会话端口。
+    expect(
+      await sendRequest(service, key, deviceId, 'draft-ok', {
+        projectId: 'p1',
+        content: '发送草稿',
+        draftId: 'draft-1',
+        attachmentIds: [draftId],
+      }, now),
+    ).toMatchObject({ ok: true, result: { sessionId: 's-new' } })
+    expect(sent).toHaveLength(1)
+
+    // 第 9 个附件：拒绝。
+    expect(
+      await sendRequest(service, key, deviceId, 'draft-many', {
+        projectId: 'p1',
+        content: '太多附件',
+        draftId: 'draft-1',
+        attachmentIds: Array.from({ length: 9 }, (_, i) => `ra-${i}`),
+      }, now),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_ATTACHMENT_LIMIT' } })
+
+    // 取消上传：临时文件清理，后续分块找不到该上传。
+    const abortBegin = rpc(service, key, deviceId, 'attachments/begin', {
+      name: 'aborted.txt',
+      size: 4,
+      projectId: 'p1',
+      draftId: 'draft-3',
+    })
+    const abortedUpload = (abortBegin as { ok: true; result: { uploadId: string } }).result.uploadId
+    expect(rpc(service, key, deviceId, 'attachments/abort', { uploadId: abortedUpload })).toMatchObject({
+      ok: true,
+      result: { aborted: true },
+    })
+    expect(
+      rpc(service, key, deviceId, 'attachments/chunk', {
+        uploadId: abortedUpload,
+        index: 0,
+        data: Buffer.from('data').toString('base64'),
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_ATTACHMENT_MISSING' } })
+
+    // 超时：过期后不能再分块。
+    const expiredBegin = rpc(service, key, deviceId, 'attachments/begin', {
+      name: 'expired.txt',
+      size: 4,
+      projectId: 'p1',
+      draftId: 'draft-4',
+    })
+    const expiredUpload = (expiredBegin as { ok: true; result: { uploadId: string } }).result.uploadId
+    now += 11 * 60 * 1000
+    expect(
+      rpc(service, key, deviceId, 'attachments/chunk', {
+        uploadId: expiredUpload,
+        index: 0,
+        data: Buffer.from('data').toString('base64'),
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_ATTACHMENT_MISSING' } })
+
+    // 解绑设备：丢弃该设备未完成的上传与草稿附件。
+    const revokeBegin = rpc(service, key, deviceId, 'attachments/begin', {
+      name: 'revoked.txt',
+      size: 4,
+      projectId: 'p1',
+      draftId: 'draft-5',
+    })
+    const revokedUpload = (revokeBegin as { ok: true; result: { uploadId: string } }).result.uploadId
+    expect(attachments?.pendingCount()).toBeGreaterThan(0)
+    service.revokeDevice(deviceId)
+    expect(attachments?.pendingCount()).toBe(0)
+    expect(attachments?.draftCount()).toBe(0)
+    expect(revokedUpload).toBeTruthy()
+  })
+
+  it('rejects attachments that do not belong to the session', async () => {
+    const sent: unknown[] = []
+    const { service } = makeService({ attachments: true, conversations: conversations(sent) })
+    const { key, deviceId } = pairDevice(service)
+    service.saveConfig({ enabled: true })
+    expect(
+      await sendRequest(service, key, deviceId, 'wrong-session', {
+        projectId: 'p1',
+        sessionId: 's1',
+        content: '带附件',
+        attachmentIds: ['ra-not-mine'],
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_ATTACHMENT_MISSING' } })
+    expect(sent).toHaveLength(0)
+  })
+})
+
+describe('remote turn changes', () => {
+  const session = { id: 's1', projectId: 'p1', title: '项目对话', updatedAt: 1, running: false }
+
+  function changeService(detail: RemoteTurnDetail | undefined) {
+    return makeService({
+      conversations: {
+        list: () => [session],
+        turns: () => [],
+        send: async () => ({ sessionId: 's1', runId: 'r1' }),
+      },
+      turnDetail: (sessionId, turnId) => (sessionId === 's1' && turnId === 't1' ? detail : undefined),
+    })
+  }
+
+  it('lists project-relative changes with verification records from real tool steps', () => {
+    const longDiff = ['--- a', '+++ b', ...Array.from({ length: 450 }, (_, i) => `+line ${i}`)].join('\n')
+    const detail: RemoteTurnDetail = {
+      status: 'failed',
+      changes: [
+        { path: '/tmp/p1/src/a.ts', added: 3, removed: 1, diff: '--- a/src/a.ts\n+++ b/src/a.ts\n@@\n-old\n+new' },
+        { path: '/tmp/p1/src/new.ts', added: 2, removed: 0, isNew: true, diff: longDiff, diffTruncated: true },
+        { path: '/tmp/p1/src/legacy.ts', added: 0, removed: 0 },
+      ],
+      steps: [
+        { id: 'v1', name: '自动验收', input: { command: 'bun test' }, status: 'ok' },
+        { id: 'v2', name: '自动验收', input: { command: 'bun run build' }, status: 'error', output: 'boom\nfailed' },
+        { id: 't1', name: 'bash', input: { command: 'ls' }, status: 'ok' },
+      ],
+    }
+    const { service } = changeService(detail)
+    const { key, deviceId } = pairDevice(service)
+    service.saveConfig({ enabled: true })
+
+    const list = rpc(service, key, deviceId, 'changes/list', { sessionId: 's1', turnId: 't1' })
+    expect(list).toMatchObject({
+      ok: true,
+      result: {
+        status: 'failed',
+        diffRecorded: true,
+        verificationStatus: 'failed',
+        verification: [
+          { command: 'bun test', status: 'passed' },
+          { command: 'bun run build', status: 'failed', detail: 'boom failed' },
+        ],
+        items: [
+          { id: 'chg-0', path: 'src/a.ts', operation: 'modified', added: 3, removed: 1, hasDiff: true },
+          { id: 'chg-1', path: 'src/new.ts', operation: 'added', added: 2, removed: 0, hasDiff: true, diffTruncated: true },
+          { id: 'chg-2', path: 'src/legacy.ts', operation: 'modified', added: 0, removed: 0, hasDiff: false },
+        ],
+      },
+    })
+
+    // 差异分段：第一段 400 行 + 游标，第二段到末尾。
+    const first = rpc(service, key, deviceId, 'changes/get', { sessionId: 's1', turnId: 't1', changeId: 'chg-1' })
+    const firstResult = (first as { ok: true; result: { diff: string; nextCursor?: string; done: boolean; truncated?: string } }).result
+    expect(firstResult.done).toBe(false)
+    expect(firstResult.nextCursor).toBe('400')
+    expect(firstResult.truncated).toBe('desktop-cap')
+    expect(firstResult.diff.split('\n')).toHaveLength(400)
+    const second = rpc(service, key, deviceId, 'changes/get', {
+      sessionId: 's1',
+      turnId: 't1',
+      changeId: 'chg-1',
+      cursor: firstResult.nextCursor,
+    })
+    expect(second).toMatchObject({ ok: true, result: { done: true } })
+    expect((second as { ok: true; result: { nextCursor?: string } }).result.nextCursor).toBeUndefined()
+
+    // 没有保存差异的文件：明确给出 record-missing，不冒充空差异。
+    expect(
+      rpc(service, key, deviceId, 'changes/get', { sessionId: 's1', turnId: 't1', changeId: 'chg-2' }),
+    ).toMatchObject({ ok: true, result: { diff: '', done: true, truncated: 'record-missing' } })
+  })
+
+  it('rejects unknown sessions, turns, changes and non-agent conversations', () => {
+    const { service } = changeService({ status: 'done', changes: [], steps: [] })
+    const { key, deviceId } = pairDevice(service)
+    service.saveConfig({ enabled: true })
+    expect(
+      rpc(service, key, deviceId, 'changes/list', { sessionId: 'missing', turnId: 't1' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_SESSION_UNAVAILABLE' } })
+    expect(
+      rpc(service, key, deviceId, 'changes/list', { sessionId: 's1', turnId: 'missing' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_CHANGE_NOT_FOUND' } })
+    expect(
+      rpc(service, key, deviceId, 'changes/get', { sessionId: 's1', turnId: 't1', changeId: 'chg-9' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_CHANGE_NOT_FOUND' } })
+  })
+
+  it('reports not_run verification when no automatic verification step exists', () => {
+    const detail: RemoteTurnDetail = { status: 'done', changes: [], steps: [] }
+    const { service } = changeService(detail)
+    const { key, deviceId } = pairDevice(service)
+    service.saveConfig({ enabled: true })
+    expect(
+      rpc(service, key, deviceId, 'changes/list', { sessionId: 's1', turnId: 't1' }),
+    ).toMatchObject({
+      ok: true,
+      result: { items: [], diffRecorded: false, verification: [], verificationStatus: 'not_run' },
+    })
   })
 })

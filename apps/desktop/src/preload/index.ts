@@ -16,6 +16,7 @@ import {
   MEMORY_IPC,
   MEMORY_PUSH,
   PROJECT_IPC,
+  PROJECT_PUSH,
   REFERENCE_IPC,
   DIAGNOSTICS_IPC,
   USAGE_IPC,
@@ -633,6 +634,26 @@ const api = {
     /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */
     setStarred: (sessionId: string, starred: boolean): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.SET_STARRED, sessionId, starred),
+    /** 改会话显示名；只改标签，顺序与相对时间保持原样。 */
+    rename: (sessionId: string, title: string): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.RENAME, sessionId, title),
+    /** main → renderer：会话记录变了（本窗口、另一窗口或已配对手机）：改名 / 星标 / 归档。 */
+    onUpdated: (listener: (session: SessionInfo) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, session: SessionInfo): void => listener(session)
+      ipcRenderer.on(SESSION_PUSH.UPDATED, handler)
+      return () => {
+        ipcRenderer.off(SESSION_PUSH.UPDATED, handler)
+      }
+    },
+    /** main → renderer：会话被移除（含级联子会话），带被移除的 id。 */
+    onRemoved: (listener: (notice: { removed: string[] }) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, notice: { removed: string[] }): void =>
+        listener(notice)
+      ipcRenderer.on(SESSION_PUSH.REMOVED, handler)
+      return () => {
+        ipcRenderer.off(SESSION_PUSH.REMOVED, handler)
+      }
+    },
     revert: (
       sessionId: string,
       turnId: string,
@@ -714,6 +735,17 @@ const api = {
       ipcRenderer.invoke(PROJECT_IPC.SET_SKILL_REFS, id, names),
     setArchived: (id: string, archived: boolean): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.SET_ARCHIVED, id, archived),
+    /** 改项目显示名；目录、授权与会话都不变，手机端下次同步后也看到新名称。 */
+    rename: (id: string, name: string): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.RENAME, id, name),
+    /** main → renderer：项目被改名（本窗口或已配对手机）。 */
+    onRenamed: (listener: (project: ProjectInfo) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, project: ProjectInfo): void => listener(project)
+      ipcRenderer.on(PROJECT_PUSH.RENAMED, handler)
+      return () => {
+        ipcRenderer.off(PROJECT_PUSH.RENAMED, handler)
+      }
+    },
     /** 校验待引用的外部路径，返回候选清单（不落盘）。 */
     inspectLinks: (id: string, paths: string[]): Promise<LinkedRootCandidate[]> =>
       ipcRenderer.invoke(PROJECT_IPC.INSPECT_LINKS, id, paths),

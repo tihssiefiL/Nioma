@@ -75,3 +75,12 @@ export function formatClockTime(timestamp: number): string {
   if (Number.isNaN(date.getTime())) return ''
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
+
+/** 完整本地日期时间（YYYY-MM-DD HH:MM），消息底部的发送 / 轮次时间。 */
+export function formatDateTime(timestamp: number): string {
+  const date = new Date(timestamp)
+  if (Number.isNaN(date.getTime())) return ''
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${date.getFullYear()}-${month}-${day} ${formatClockTime(timestamp)}`
+}

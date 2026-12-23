@@ -2487,6 +2487,18 @@ button.ghost:hover {
   color: var(--text);
 }
 
+/* 「重命名」与归档同一套中性色：只改显示名，不是破坏性操作。 */
+.session-rename,
+.project-rename {
+  color: var(--text-muted);
+}
+
+.session-rename:hover,
+.project-rename:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
 /* 星标按钮：未星标 / 已星标都只在悬停行时露出（星标状态由第二行的星形标记
    表达，按钮本身不需要一直占着注意力）。 */
 .session-star {

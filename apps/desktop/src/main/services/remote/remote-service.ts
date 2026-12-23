@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { hostname as systemHostname } from 'node:os'
 import {
+  REMOTE_ATTACHMENT_LIMITS,
+  REMOTE_CAPABILITIES,
   REMOTE_LIST_LIMIT_MAX,
   REMOTE_PAIRING_FAILURE_LIMIT,
   REMOTE_PAIRING_REQUEST_TTL_MS,
@@ -9,7 +11,6 @@ import {
   REMOTE_PROTOCOL_VERSION,
   REMOTE_RPC_METHODS,
   REMOTE_SUBMIT_MAX_TTL_MS,
-  describeError,
   isRemoteInteractionKind,
   isRemoteRpcMethod,
   isRemoteSubmitMode,
@@ -20,9 +21,15 @@ import {
   stableStringify,
   validateWorkerTaskInput,
   type ApprovalPayload,
-  type ErrorCode,
   type InteractionRequest,
   type RemoteApprovalItem,
+  type RemoteAttachmentAbortResult,
+  type RemoteAttachmentBeginResult,
+  type RemoteAttachmentChunkResult,
+  type RemoteAttachmentFinishResult,
+  type RemoteChangeOperation,
+  type RemoteChangesGetResult,
+  type RemoteChangesListResult,
   type RemoteConfigSnapshot,
   type RemoteConversation,
   type RemoteConversationActivity,
@@ -53,7 +60,13 @@ import {
   type RemotePairingRequest,
   type RemoteProfileNames,
   type RemoteProfileUpdateParams,
+  type RemoteProjectRenameParams,
   type RemoteProjectSummary,
+  type RemoteSessionArchiveParams,
+  type RemoteSessionRemoveResult,
+  type RemoteSessionRenameParams,
+  type RemoteSessionRenameResult,
+  type RemoteSessionStarParams,
   type RemoteRequestDiagnostic,
   type RemoteRequestEnvelope,
   type RemoteRpcResponse,
@@ -63,6 +76,10 @@ import {
   type RemoteTaskProgress,
   type RemoteTaskProgressPhase,
   type RemoteTaskProgressStep,
+  type RemoteTurnChangeItem,
+  type RemoteVerificationItem,
+  type RemoteVerificationStatus,
+  type ChangedFile,
   type ToolStep,
   type WorkerTask,
 } from '@nioma/protocol'
@@ -71,16 +88,10 @@ import type { RemoteConfigStore } from './remote-config-store'
 import { fingerprintOfPublicKey, isValidDevicePublicKey, publicKeyHex, verifyDeviceSignature } from './remote-identity'
 import type { RemoteInteractionStore } from './remote-interaction-store'
 import type { RemoteRequestStore } from './remote-request-store'
+import { RemoteError } from './remote-error'
+import type { RemoteAttachmentStore } from './remote-attachments'
 
-export class RemoteError extends Error {
-  constructor(
-    readonly code: ErrorCode,
-    detail?: string,
-  ) {
-    super(describeError(code, detail))
-    this.name = 'RemoteError'
-  }
-}
+export { RemoteError } from './remote-error'
 
 export interface RemoteWorkerPort {
   /** 电脑上的所有项目（含之后新增的）；外部接管的可授权项目仍由 Worker 管理。 */
@@ -102,6 +113,15 @@ export interface RemoteRunSnapshot {
   thinking: string
   steps: ToolStep[]
   lastDeltaKind?: 'text' | 'thinking'
+}
+
+/** 某一轮保存的改动与工具步骤（来自会话日志的轮次记录）。 */
+export interface RemoteTurnDetail {
+  status: 'done' | 'failed' | 'stopped' | 'interrupted' | 'running'
+  /** 桌面保存的改动（绝对路径；相对路径由本服务换算）。 */
+  changes: ChangedFile[]
+  /** 本轮工具步骤（包含「自动验收」命令记录）。 */
+  steps: ToolStep[]
 }
 
 /**
@@ -131,7 +151,21 @@ export interface RemoteServiceDeps {
     list(): RemoteConversation[]
     turns(id: string): RemoteConversationTurn[]
     send(input: RemoteConversationSend): Promise<{ sessionId: string; runId: string }>
+    /** 某一轮保存的改动与步骤（按轮次记录）；没有该轮记录时返回 undefined。 */
+    turnDetail?(sessionId: string, turnId: string): RemoteTurnDetail | undefined
   }
+  /** 远程附件上传临时存储；未提供时不上报 attachments 能力。 */
+  attachments?: RemoteAttachmentStore
+  /**
+   * 远程改名（已配对设备与电脑同权）：只改显示名，对话内容、顺序与归档都不变。
+   * 未提供时对应 RPC 在 hello 里不声明，调用返回 REMOTE_METHOD_UNKNOWN。
+   */
+  renameSession?: (sessionId: string, title: string) => { id: string; title: string }
+  renameProject?: (projectId: string, name: string) => { id: string; name: string }
+  /** 星标 / 归档 / 删除（与桌面侧栏同一套存储操作）；未提供时对应 RPC 不声明。 */
+  setSessionStarred?: (sessionId: string, starred: boolean) => unknown
+  setSessionArchived?: (sessionId: string, archived: boolean) => unknown
+  removeSession?: (sessionId: string) => { removed: string[] }
   sessionExists?: (id: string) => boolean
   /** 进行中 run 的实时快照（RunSnapshotStore.forSession）。 */
   runSnapshot?: (sessionId: string) => RemoteRunSnapshot | undefined
@@ -414,6 +448,7 @@ export class RemoteService {
     const id = typeof deviceId === 'string' ? deviceId.trim() : ''
     if (!id) throw new RemoteError('REMOTE_INVALID_INPUT', 'deviceId')
     if (!this.deps.configStore.revokeDevice(id)) throw new RemoteError('REMOTE_DEVICE_UNKNOWN')
+    this.deps.attachments?.revoke(id)
     this.deps.onRevoked?.(id)
     this.emitChanged()
     return this.snapshot()
@@ -528,28 +563,60 @@ export class RemoteService {
       const device = this.authenticateDevice(envelope, peerId)
       const port = this.deps.conversations
       if (!port) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
-      const { projectId, sessionId, content } = (envelope.params ?? {}) as Partial<RemoteConversationSend>
+      const { projectId, sessionId, content, attachmentIds, draftId } =
+        (envelope.params ?? {}) as Partial<RemoteConversationSend>
       if (typeof projectId !== 'string' || !projectId || typeof content !== 'string' ||
           !content.trim() || content.length > 32000 || (sessionId !== undefined &&
-          (typeof sessionId !== 'string' || !sessionId))) throw new RemoteError('REMOTE_INVALID_INPUT')
+          (typeof sessionId !== 'string' || !sessionId)) || (draftId !== undefined &&
+          (typeof draftId !== 'string' || !draftId))) throw new RemoteError('REMOTE_INVALID_INPUT')
       this.assertProjectKnown(projectId)
       if (Math.abs(start - envelope.issuedAt) > REMOTE_SUBMIT_MAX_TTL_MS) throw new RemoteError('REMOTE_REQUEST_EXPIRED')
       const current = sessionId ? port.list().find((s) => s.id === sessionId) : undefined
       if (sessionId && (!current || current.projectId !== projectId || current.workerTaskId)) {
         throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
       }
+      const hasAttachments = attachmentIds !== undefined && attachmentIds !== null &&
+        !(Array.isArray(attachmentIds) && attachmentIds.length === 0)
+      let resolvedAttachmentIds: string[] = []
+      if (hasAttachments) {
+        const store = this.deps.attachments
+        if (!store) throw new RemoteError('REMOTE_ATTACHMENT_INVALID', '电脑端不支持发送附件')
+        resolvedAttachmentIds = sessionId
+          ? store.assertSessionAttachments(sessionId, attachmentIds)
+          : store.assertDraftAttachments(device.id, draftId, attachmentIds)
+      }
+      const trimmed = content.trim()
+      const contentHash = hashSessionSend({
+        projectId,
+        sessionId: sessionId ?? null,
+        content: trimmed,
+        attachmentIds: resolvedAttachmentIds,
+      })
       const requestId = 'session:' + envelope.requestId
       const lock = sessionId ?? device.id + ':' + requestId
-      if (this.deps.requests.find(device.id, requestId) || this.pendingSends.has(lock)) {
+      const existing = this.deps.requests.find(device.id, requestId)
+      if (existing) {
+        // 发送超时后的重试：同请求标识 + 同内容（含附件列表）返回原结果；不一致才拒绝。
+        if (existing.contentHash === contentHash && existing.sessionId && existing.taskId.startsWith('run:')) {
+          return { ok: true, result: { sessionId: existing.sessionId, runId: existing.taskId.slice(4) } }
+        }
         throw new RemoteError('REMOTE_REQUEST_DUPLICATE')
       }
+      if (this.pendingSends.has(lock)) throw new RemoteError('REMOTE_REQUEST_DUPLICATE')
       if (current?.running) throw new RemoteError('REMOTE_INVALID_INPUT', '请等当前回复结束')
       this.pendingSends.add(lock)
       try {
-        const result = await port.send({ projectId, ...(sessionId ? { sessionId } : {}), content: content.trim() })
+        const result = await port.send({
+          projectId,
+          ...(sessionId ? { sessionId } : {}),
+          content: trimmed,
+          ...(resolvedAttachmentIds.length
+            ? { attachmentIds: resolvedAttachmentIds, ...(draftId ? { draftId } : {}) }
+            : {}),
+        })
         this.conversationChanged(result.sessionId)
         this.deps.requests.record({ deviceId: device.id, requestId, projectId, taskId: 'run:' + result.runId,
-          contentHash: 'session', createdAt: start, expiresAt: start + REMOTE_SUBMIT_MAX_TTL_MS })
+          contentHash, sessionId: result.sessionId, createdAt: start, expiresAt: start + REMOTE_SUBMIT_MAX_TTL_MS })
         this.recordDiagnostic({ at: start, method: envelope.method, deviceId: device.id, ok: true, durationMs: this.now() - start })
         return { ok: true, result }
       } finally {
@@ -617,12 +684,22 @@ export class RemoteService {
         return this.hello()
       case 'projects/list':
         return this.listProjects()
+      case 'projects/rename':
+        return this.renameProject(envelope.params)
       case 'sessions/list': {
         const result: RemoteConversationListResult = { items: this.visibleConversations() }
         return result
       }
       case 'sessions/get':
         return this.conversationDetail(envelope.params as RemoteConversationGetParams)
+      case 'sessions/rename':
+        return this.renameConversation(envelope.params)
+      case 'sessions/setStarred':
+        return this.setConversationStarred(envelope.params)
+      case 'sessions/setArchived':
+        return this.setConversationArchived(envelope.params)
+      case 'sessions/remove':
+        return this.removeConversation(envelope.params)
       case 'tasks/list':
         return this.listTasks(envelope.params)
       case 'tasks/get':
@@ -643,6 +720,20 @@ export class RemoteService {
         return this.profileNames(device)
       case 'profile/update':
         return this.updateProfileNames(device, envelope.params)
+      case 'attachments/begin':
+        return this.beginAttachment(device, envelope.params)
+      case 'attachments/chunk':
+        return this.chunkAttachment(device, envelope.params)
+      case 'attachments/finish':
+        return this.finishAttachment(device, envelope.params)
+      case 'attachments/abort':
+        return this.abortAttachment(device, envelope.params)
+      case 'changes/list':
+        if (!this.deps.conversations?.turnDetail) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+        return this.listChanges(envelope.params)
+      case 'changes/get':
+        if (!this.deps.conversations?.turnDetail) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+        return this.getChange(envelope.params)
       default:
         throw new RemoteError('REMOTE_METHOD_UNKNOWN')
     }
@@ -736,20 +827,249 @@ export class RemoteService {
     return { desktopName: this.desktopDisplayName(), deviceName: current?.name ?? device.name }
   }
 
+  /* ---------------------------- 远程改名 / 会话操作 ---------------------------- */
+
+  /** 会话操作的公共校验：存在、手机可见，且不是外部任务会话。 */
+  private requireRemoteSession(params: unknown): string {
+    const input = (params ?? {}) as { sessionId?: unknown }
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
+    if (!sessionId) throw new RemoteError('REMOTE_INVALID_INPUT')
+    const session = this.visibleConversations().find((item) => item.id === sessionId)
+    if (!session || session.workerTaskId) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+    return sessionId
+  }
+
+  /** 变更后重新取会话摘要（列表实时读桌面存储，能看到新标题 / 标记）。 */
+  private requireConversationAfter(id: string): RemoteConversation {
+    const updated = this.visibleConversations().find((item) => item.id === id)
+    if (!updated) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+    return updated
+  }
+
+  /**
+   * 重命名会话：只改显示名。
+   *
+   * 名称合法性（空、过长）由桌面存储统一校验，出错会以 REMOTE_INVALID_INPUT 带原因返回。
+   */
+  private renameConversation(params: unknown): RemoteSessionRenameResult {
+    const rename = this.deps.renameSession
+    if (!rename) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const input = (params ?? {}) as Partial<RemoteSessionRenameParams>
+    const title = typeof input.title === 'string' ? input.title.trim() : ''
+    if (!title) throw new RemoteError('REMOTE_INVALID_INPUT')
+    const sessionId = this.requireRemoteSession(params)
+    const updated = rename(sessionId, title)
+    // 手机端可能同时在等这个会话的变更：改名后唤醒订阅。
+    this.conversationChanged(sessionId)
+    return { sessionId: updated.id, title: updated.title }
+  }
+
+  /** 星标 / 取消星标：纯标记，不动 updatedAt、顺序与归档。 */
+  private setConversationStarred(params: unknown): RemoteConversation {
+    const apply = this.deps.setSessionStarred
+    if (!apply) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const input = (params ?? {}) as Partial<RemoteSessionStarParams>
+    if (typeof input.starred !== 'boolean') throw new RemoteError('REMOTE_INVALID_INPUT')
+    const sessionId = this.requireRemoteSession(params)
+    apply(sessionId, input.starred)
+    this.conversationChanged(sessionId)
+    return this.requireConversationAfter(sessionId)
+  }
+
+  /** 归档 / 取消归档：只改分组标记，对话与磁盘记录保留。 */
+  private setConversationArchived(params: unknown): RemoteConversation {
+    const apply = this.deps.setSessionArchived
+    if (!apply) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const input = (params ?? {}) as Partial<RemoteSessionArchiveParams>
+    if (typeof input.archived !== 'boolean') throw new RemoteError('REMOTE_INVALID_INPUT')
+    const sessionId = this.requireRemoteSession(params)
+    apply(sessionId, input.archived)
+    this.conversationChanged(sessionId)
+    return this.requireConversationAfter(sessionId)
+  }
+
+  /** 移除会话（桌面端级联子会话，只删索引）；返回真实被移除的 id 列表。 */
+  private removeConversation(params: unknown): RemoteSessionRemoveResult {
+    const remove = this.deps.removeSession
+    if (!remove) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const sessionId = this.requireRemoteSession(params)
+    const result = remove(sessionId)
+    return { removed: result.removed }
+  }
+
+
+  private renameProject(params: unknown): RemoteProjectSummary {
+    const rename = this.deps.renameProject
+    if (!rename) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const input = (params ?? {}) as Partial<RemoteProjectRenameParams>
+    const projectId = typeof input.projectId === 'string' ? input.projectId : ''
+    const name = typeof input.name === 'string' ? input.name.trim() : ''
+    if (!projectId || !name) throw new RemoteError('REMOTE_INVALID_INPUT')
+    this.assertProjectKnown(projectId)
+    const updated = rename(projectId, name)
+    return { id: updated.id, name: updated.name }
+  }
+
+  /* ---------------------------- 远程附件上传 ---------------------------- */
+
+  private requireAttachments(): RemoteAttachmentStore {
+    if (!this.deps.attachments) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    return this.deps.attachments
+  }
+
+  private beginAttachment(device: RemoteDevice, params: unknown): RemoteAttachmentBeginResult {
+    const store = this.requireAttachments()
+    return store.begin(device, params, {
+      assertProject: (projectId) => this.assertProjectKnown(projectId),
+      assertSession: (sessionId, projectId) => {
+        const session = this.visibleConversations().find((item) => item.id === sessionId)
+        if (!session || session.workerTaskId || session.projectId !== projectId) {
+          throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+        }
+      },
+    })
+  }
+
+  private chunkAttachment(device: RemoteDevice, params: unknown): RemoteAttachmentChunkResult {
+    return this.requireAttachments().chunk(device.id, params)
+  }
+
+  private finishAttachment(device: RemoteDevice, params: unknown): RemoteAttachmentFinishResult {
+    return this.requireAttachments().finish(device.id, params)
+  }
+
+  private abortAttachment(device: RemoteDevice, params: unknown): RemoteAttachmentAbortResult {
+    const uploadId = (params as { uploadId?: unknown } | null)?.uploadId
+    return this.requireAttachments().abort(device.id, uploadId)
+  }
+
+  /* ---------------------------- 按轮次改动 ---------------------------- */
+
+  private turnContext(params: unknown): { session: RemoteConversation; turnId: string; detail: RemoteTurnDetail } {
+    const input = (params ?? {}) as { sessionId?: unknown; turnId?: unknown }
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
+    const turnId = typeof input.turnId === 'string' ? input.turnId : ''
+    if (!sessionId || !turnId) throw new RemoteError('REMOTE_INVALID_INPUT')
+    const session = this.visibleConversations().find((item) => item.id === sessionId)
+    if (!session || session.workerTaskId) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+    this.assertProjectKnown(session.projectId)
+    const detail = this.deps.conversations?.turnDetail?.(sessionId, turnId)
+    if (!detail) throw new RemoteError('REMOTE_CHANGE_NOT_FOUND')
+    return { session, turnId, detail }
+  }
+
+  private projectRoot(projectId: string): string | undefined {
+    return this.deps.worker.listProjects().find((project) => project.id === projectId)?.root
+  }
+
+  /** 把桌面记录的绝对路径换算成项目相对路径（相对路径直接保留）。 */
+  private relativePath(root: string | undefined, path: string): string {
+    const normalized = path.replace(/\\/g, '/')
+    if (!root) return normalized
+    const normalizedRoot = root.replace(/\\/g, '/').replace(/\/+$/, '')
+    if (normalized === normalizedRoot) return ''
+    if (normalized.startsWith(`${normalizedRoot}/`)) return normalized.slice(normalizedRoot.length + 1)
+    return normalized
+  }
+
+  private listChanges(params: unknown): RemoteChangesListResult {
+    const { session, turnId, detail } = this.turnContext(params)
+    const input = (params ?? {}) as { cursor?: unknown }
+    const root = this.projectRoot(session.projectId)
+    const items: RemoteTurnChangeItem[] = detail.changes.map((change, index) => ({
+      id: `chg-${index}`,
+      path: this.relativePath(root, change.path),
+      operation: change.isNew ? 'added' : 'modified',
+      ...(typeof change.added === 'number' ? { added: change.added } : {}),
+      ...(typeof change.removed === 'number' ? { removed: change.removed } : {}),
+      hasDiff: typeof change.diff === 'string' && change.diff.length > 0,
+      ...(change.diffTruncated ? { diffTruncated: true } : {}),
+      ...(change.reverted ? { reverted: true } : {}),
+    }))
+    const pageSize = 50
+    const offset = parseCursor(input.cursor)
+    const page = items.slice(offset, offset + pageSize)
+    const next = offset + pageSize < items.length ? String(offset + pageSize) : undefined
+    const verification = verificationOf(detail.steps)
+    return {
+      sessionId: session.id,
+      turnId,
+      status: detail.status,
+      items: page,
+      ...(next ? { nextCursor: next } : {}),
+      diffRecorded: detail.changes.some((change) => typeof change.diff === 'string' && change.diff.length > 0),
+      verification: verification.items,
+      verificationStatus: verification.status,
+    }
+  }
+
+  private getChange(params: unknown): RemoteChangesGetResult {
+    const { session, detail } = this.turnContext(params)
+    const input = (params ?? {}) as { changeId?: unknown; cursor?: unknown }
+    const changeId = typeof input.changeId === 'string' ? input.changeId : ''
+    const match = /^chg-(\d+)$/.exec(changeId)
+    const change = match ? detail.changes[Number(match[1])] : undefined
+    if (!change) throw new RemoteError('REMOTE_CHANGE_NOT_FOUND')
+    const root = this.projectRoot(session.projectId)
+    const operation: RemoteChangeOperation = change.isNew ? 'added' : 'modified'
+    const base = {
+      id: changeId,
+      path: this.relativePath(root, change.path),
+      operation,
+      ...(typeof change.added === 'number' ? { added: change.added } : {}),
+      ...(typeof change.removed === 'number' ? { removed: change.removed } : {}),
+    }
+    const diff = typeof change.diff === 'string' ? change.diff : ''
+    if (!diff) return { ...base, diff: '', done: true, truncated: 'record-missing' }
+    const lines = diff.split('\n')
+    const offset = parseCursor(input.cursor)
+    const limit = 400
+    const slice = lines.slice(offset, offset + limit)
+    const nextOffset = offset + slice.length
+    const done = nextOffset >= lines.length
+    return {
+      ...base,
+      diff: slice.join('\n'),
+      done,
+      ...(done ? {} : { nextCursor: String(nextOffset) }),
+      ...(change.diffTruncated ? { truncated: 'desktop-cap' as const } : {}),
+    }
+  }
+
   private assertProjectKnown(projectId: string): void {
     if (!this.projectIds().has(projectId)) throw new RemoteError('REMOTE_PROJECT_NOT_ALLOWED')
   }
 
   private hello(): RemoteHelloResult {
+    const capabilities: string[] = [REMOTE_CAPABILITIES.RUN_STATUS]
+    if (this.deps.attachments) capabilities.push(REMOTE_CAPABILITIES.ATTACHMENTS)
+    if (this.deps.conversations?.turnDetail) capabilities.push(REMOTE_CAPABILITIES.TURN_CHANGES)
+    // 未配置的能力不列出方法：老手机据此隐藏入口或提示升级。
+    const methods = REMOTE_RPC_METHODS.filter((method) => {
+      if (method.startsWith('attachments/')) return Boolean(this.deps.attachments)
+      if (method.startsWith('changes/')) return Boolean(this.deps.conversations?.turnDetail)
+      if (method === 'sessions/rename') return Boolean(this.deps.renameSession)
+      if (method === 'sessions/setStarred') return Boolean(this.deps.setSessionStarred)
+      if (method === 'sessions/setArchived') return Boolean(this.deps.setSessionArchived)
+      if (method === 'sessions/remove') return Boolean(this.deps.removeSession)
+      if (method === 'projects/rename') return Boolean(this.deps.renameProject)
+      return true
+    })
     return {
       protocolVersion: REMOTE_PROTOCOL_VERSION,
-      methods: [...REMOTE_RPC_METHODS],
+      methods,
       endpoints: this.endpoints(),
       limits: {
         listLimitMax: REMOTE_LIST_LIMIT_MAX,
         submitMaxTtlMs: REMOTE_SUBMIT_MAX_TTL_MS,
+        ...(this.deps.attachments ? { attachments: this.attachmentLimits() } : {}),
       },
+      capabilities,
     }
+  }
+
+  private attachmentLimits() {
+    return this.deps.attachments?.limits() ?? { ...REMOTE_ATTACHMENT_LIMITS }
   }
 
   private sessionPresent(task: WorkerTask): boolean {
@@ -1172,4 +1492,53 @@ function timingSafeEqualString(a: string, b: string): boolean {
 function errorCodeOf(message: string): string {
   const match = /^([A-Z][A-Z_]+):/.exec(message)
   return match?.[1] ?? 'REMOTE_INVALID_INPUT'
+}
+
+/** 游标：非负整数偏移；非法值当作从头开始。 */
+function parseCursor(value: unknown): number {
+  if (typeof value !== 'string') return 0
+  const parsed = Number.parseInt(value, 10)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
+}
+
+/** 会话发送的幂等比较内容（包含附件列表）。 */
+function hashSessionSend(input: {
+  projectId: string
+  sessionId: string | null
+  content: string
+  attachmentIds: string[]
+}): string {
+  return createHash('sha256').update(stableStringify(input)).digest('base64url')
+}
+
+/** 桌面自动验收命令在轮次步骤里的工具名（见 runtime/agent.ts）。 */
+const VERIFICATION_STEP_NAME = '自动验收'
+
+/** 从轮次步骤中提取真实自动验收记录；Agent 回复完成不代表验收通过。 */
+function verificationOf(steps: ToolStep[]): {
+  items: RemoteVerificationItem[]
+  status: RemoteVerificationStatus
+} {
+  const items: RemoteVerificationItem[] = []
+  for (const step of steps) {
+    if (step.name !== VERIFICATION_STEP_NAME) continue
+    const raw = (step.input as { command?: unknown } | null)?.command
+    const command = typeof raw === 'string' ? raw.split(/\r?\n/)[0]!.trim().slice(0, 300) : '自动验收'
+    const status = step.status === 'ok' ? 'passed' : step.status === 'error' ? 'failed' : 'running'
+    items.push({
+      command,
+      status,
+      ...(status === 'failed' && step.output ? { detail: summarizeFailure(step.output) } : {}),
+    })
+  }
+  if (!items.length) return { items, status: 'not_run' }
+  if (items.some((item) => item.status === 'failed')) return { items, status: 'failed' }
+  if (items.some((item) => item.status === 'running')) return { items, status: 'running' }
+  return { items, status: 'passed' }
+}
+
+/** 失败摘要：压成单行并截尾，避免把整段输出带回手机。 */
+function summarizeFailure(output: string): string {
+  const single = output.replace(/\s+/g, ' ').trim()
+  return single.length > 400 ? `…${single.slice(-400)}` : single
 }

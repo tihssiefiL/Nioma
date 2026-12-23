@@ -10,6 +10,7 @@ import {
   FILE_PUSH,
   formatAccelerator,
   MEMORY_PUSH,
+  PROJECT_PUSH,
   SESSION_PUSH,
   PAGE_IPC,
   PAGE_NAV_IPC,
@@ -44,6 +45,7 @@ import { AgentRuntimeClient } from './runtime/agent-runtime-client'
 import { TerminalRuntimeClient } from './runtime/terminal-runtime-client'
 import { ChannelService } from './services/channel-service'
 import { ProjectSessionStore } from './services/project-session-store'
+import { removeSessionWithChildren } from './services/session-removal'
 import { SessionLog } from './services/session-log'
 import { recoverWriteJournals } from './services/write-recovery'
 import { registerSessionIpc } from './ipc/session'
@@ -55,6 +57,7 @@ import { RemoteRequestStore } from './services/remote/remote-request-store'
 import { RemoteInteractionStore } from './services/remote/remote-interaction-store'
 import { RemoteIdentityStore } from './services/remote/remote-identity'
 import { RemoteService } from './services/remote/remote-service'
+import { RemoteAttachmentStore } from './services/remote/remote-attachments'
 import { bindIrohEndpoint, IrohNetwork } from './services/remote/iroh-network'
 import { WorkerConfigStore } from './services/worker/worker-config-store'
 import { WorkerTaskStore } from './services/worker/worker-task-store'
@@ -479,6 +482,11 @@ app.whenReady().then(() => {
   // 会话任务进度：跟会话目录走，删会话就一起没了；与项目待办刻意分开。
   const taskStore = new SessionTaskStore()
   const attachmentService = new AttachmentService()
+  // 远程附件分块上传的临时存储：启动时清空残留临时文件，与桌面附件库共用同一套校验。
+  const remoteAttachmentStore = new RemoteAttachmentStore({
+    dir: join(getConfigDir(), 'remote-uploads'),
+    attachmentService,
+  })
   // 页面截图落盘：与生成文件同一目录、同一预览/删除链路。
   // pageService 是模块级实例，attachmentService 在 ready 后才建，所以后置注入。
   pageService.setScreenshotSaver((sessionId, png) =>
@@ -971,6 +979,43 @@ app.whenReady().then(() => {
     },
     network: () => mobileNetwork.snapshot(),
     onRevoked: (id) => mobileNetwork.revoke(id),
+    attachments: remoteAttachmentStore,
+    // 手机改名 / 星标 / 归档 / 删除：写桌面存储，同时推给桌面窗口；两端立即一致。
+    renameSession: (sessionId, title) => {
+      const updated = projectStore.renameSession(sessionId, title)
+      pushToRenderers(SESSION_PUSH.UPDATED, updated)
+      return { id: updated.id, title: updated.title }
+    },
+    setSessionStarred: (sessionId, starred) => {
+      const updated = projectStore.setSessionStarred(sessionId, starred)
+      pushToRenderers(SESSION_PUSH.UPDATED, updated)
+    },
+    setSessionArchived: (sessionId, archived) => {
+      const updated = projectStore.setSessionArchived(sessionId, archived)
+      pushToRenderers(SESSION_PUSH.UPDATED, updated)
+    },
+    removeSession: (sessionId) => {
+      // 与桌面 REMOVE 同一套级联与清理：子会话一并移除、会话级授权与隐藏页随删。
+      const result = removeSessionWithChildren(
+        {
+          store: projectStore,
+          isRunning: sessionRunning,
+          analysisBusy: (id) => analysisService.isRunning(id),
+          cleanup: (removedId) => {
+            interactions.clearSession(removedId)
+            void pageService.close(removedId).catch(() => undefined)
+          },
+        },
+        sessionId,
+      )
+      if (result.removed.length > 0) pushToRenderers(SESSION_PUSH.REMOVED, result)
+      return result
+    },
+    renameProject: (projectId, name) => {
+      const updated = projectStore.renameProject(projectId, name)
+      pushToRenderers(PROJECT_PUSH.RENAMED, updated)
+      return { id: updated.id, name: updated.name }
+    },
     conversations: {
       list: () => {
         const waiting = new Map(interactions.listPending().map((request) => {
@@ -980,37 +1025,69 @@ app.whenReady().then(() => {
         }))
         return projectStore.listAllSessions()
         .filter((s) => s.mode === 'agent' && !s.flow && !s.childWriteScope && s.origin !== 'child')
-        .map(({ id, projectId, title, updatedAt, workerTaskId }) => ({
-          id, projectId, title, updatedAt, running: sessionRunning(id),
-          ...(workerTaskId ? { workerTaskId } : {}),
-          ...(waiting.has(id) ? { pendingInteractionId: waiting.get(id)! } : {}),
-          ...(lastRemoteRuns.has(id) ? { lastRunId: lastRemoteRuns.get(id)! } : {}),
-        }))
+        .map(({ id, projectId, title, updatedAt, workerTaskId, starred, archived }) => {
+          const lastRunId = lastRemoteRuns.get(id)
+          // lastRunId 在 run.finished 时更新，对应轮次已落盘：真实终态供手机区分成功/失败/停止。
+          const lastTurn = lastRunId ? sessionLog.getTurn(id, lastRunId) : undefined
+          return {
+            id, projectId, title, updatedAt, running: sessionRunning(id),
+            ...(starred ? { starred: true } : {}),
+            ...(archived !== undefined ? { archived } : {}),
+            ...(workerTaskId ? { workerTaskId } : {}),
+            ...(waiting.has(id) ? { pendingInteractionId: waiting.get(id)! } : {}),
+            ...(lastRunId ? { lastRunId } : {}),
+            ...(lastTurn ? { lastRunStatus: lastTurn.status } : {}),
+          }
+        })
       },
       turns: (sessionId) => {
+        const root = projectStore.getProject(projectStore.getSession(sessionId)?.projectId ?? '')?.root
         const turns = sessionLog.readTurns(sessionId)
-        return turns.map(({ id, input, text, status, steps, thinkingChars, thinkingRedacted, interactions }, index) => {
+        return turns.map(({ id, input, text, status, startedAt, steps, thinkingChars, thinkingRedacted, interactions, attachments, changes }, index) => {
           // 历史只附带最近几轮可见思考，避免重复加载整个会话的 sidecar。
           const thinking = index >= turns.length - 3 && thinkingChars && !thinkingRedacted
             ? sessionLog.readThinking(sessionId, id)?.text.slice(-12000) : undefined
           return {
-            id, input, text, status,
+            id, input, text, status, startedAt,
             ...(thinking ? { thinking } : {}),
             steps: steps.slice(-40).map(({ name, status, durationMs }) => ({ name, status, durationMs })),
             decisions: (interactions ?? []).filter((item) => item.kind === 'approval').map((item) => ({
               title: item.ruleTitle ?? item.tool ?? '操作', approved: item.verdict === 'approved',
             })),
+            ...(attachments && attachments.length
+              ? { attachments: attachments.map(({ id: attachmentId, name, mimeType, size, kind, source, createdAt }) => ({
+                  id: attachmentId, name, mimeType, size, kind, source, createdAt,
+                })) }
+              : {}),
+            ...(changes && changes.length
+              ? { changes: changes.map((change) => ({
+                  path: projectRelativePath(root, change.path),
+                  added: change.added,
+                  removed: change.removed,
+                  ...(change.isNew ? { isNew: true } : {}),
+                  hasDiff: typeof change.diff === 'string' && change.diff.length > 0,
+                  ...(change.diffTruncated ? { diffTruncated: true } : {}),
+                  ...(change.reverted ? { reverted: true } : {}),
+                })) }
+              : {}),
           }
         })
       },
-      send: async ({ projectId, sessionId, content }) => {
+      turnDetail: (sessionId, turnId) => {
+        const turn = sessionLog.getTurn(sessionId, turnId)
+        if (!turn) return undefined
+        return { status: turn.status, changes: turn.changes, steps: turn.steps }
+      },
+      send: async ({ projectId, sessionId, content, attachmentIds }) => {
         const channel = channelService.list()[0]
         const id = sessionId ?? projectStore.createSession({
           projectId, mode: 'agent', title: '新会话', channelId: channel?.id ?? '',
           modelId: pickChannelModel(channel?.models ?? []),
         }).id
         try {
-          const runId = await sendDesktopMessage(id, content)
+          // 草稿附件在会话创建后才落入会话附件库；已有会话的 id 原样返回。
+          const resolved = attachmentIds?.length ? remoteAttachmentStore.materialize(id, attachmentIds) : []
+          const runId = await sendDesktopMessage(id, content, resolved)
           return { sessionId: id, runId }
         } catch (error) {
           if (!sessionId && !sessionRunning(id) && !sessionLog.readTurns(id).length) projectStore.removeSession(id)
@@ -1592,3 +1669,13 @@ app.on('window-all-closed', () => {
   // 这条尤其重要：默认菜单的 close 角色曾在 Ctrl+W 上把整个进程关掉（见 app-menu.ts）。
   if (process.platform !== 'darwin') app.quit()
 })
+
+/** 把会话记录的改动路径换算成项目相对路径；不在项目内时保留原样（仅展示）。 */
+function projectRelativePath(root: string | undefined, path: string): string {
+  const normalized = path.replace(/\\/g, '/')
+  if (!root) return normalized
+  const normalizedRoot = root.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (normalized === normalizedRoot) return ''
+  if (normalized.startsWith(`${normalizedRoot}/`)) return normalized.slice(normalizedRoot.length + 1)
+  return normalized
+}

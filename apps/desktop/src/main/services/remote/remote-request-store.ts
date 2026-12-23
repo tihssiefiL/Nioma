@@ -9,6 +9,8 @@ export interface RemoteRequestRecord {
   projectId: string
   /** 规范化后的提交内容 hash：同 requestId 不同内容必须拒绝。 */
   contentHash: string
+  /** 会话发送的幂等结果：重试时原样返回，不重复建会话或触发模型。 */
+  sessionId?: string
   createdAt: number
   expiresAt: number
 }
@@ -61,6 +63,7 @@ export class RemoteRequestStore {
               typeof item.taskId === 'string' &&
               typeof item.projectId === 'string' &&
               typeof item.contentHash === 'string' &&
+              (item.sessionId === undefined || typeof item.sessionId === 'string') &&
               typeof item.createdAt === 'number' &&
               typeof item.expiresAt === 'number',
           )

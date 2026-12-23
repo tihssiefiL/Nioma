@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_REMOTE_CONFIG,
+  REMOTE_ATTACHMENT_LIMITS,
+  REMOTE_CAPABILITIES,
   REMOTE_RPC_METHODS,
   isRemoteInteractionKind,
   isRemoteRpcMethod,
@@ -49,6 +51,71 @@ describe('remote interaction kinds and methods', () => {
     for (const method of ['projects/list', 'interactions/list', 'interactions/respond']) {
       expect(isRemoteRpcMethod(method)).toBe(true)
     }
+  })
+
+  it('recognizes attachment upload and turn-change methods', () => {
+    for (const method of [
+      'attachments/begin',
+      'attachments/chunk',
+      'attachments/finish',
+      'attachments/abort',
+      'changes/list',
+      'changes/get',
+    ]) {
+      expect(isRemoteRpcMethod(method)).toBe(true)
+      expect(REMOTE_RPC_METHODS).toContain(method)
+    }
+    expect(isRemoteRpcMethod('attachments/delete')).toBe(false)
+  })
+
+  it('recognizes the rename methods', () => {
+    for (const method of [
+      'sessions/rename',
+      'sessions/setStarred',
+      'sessions/setArchived',
+      'sessions/remove',
+      'projects/rename',
+    ]) {
+      expect(isRemoteRpcMethod(method)).toBe(true)
+      expect(REMOTE_RPC_METHODS).toContain(method)
+    }
+  })
+})
+
+describe('remote capabilities and attachment limits', () => {
+  it('declares explicit capability markers instead of inferring from sessions/send', () => {
+    expect(REMOTE_CAPABILITIES.ATTACHMENTS).toBe('attachments')
+    expect(REMOTE_CAPABILITIES.TURN_CHANGES).toBe('turn-changes')
+    expect(REMOTE_CAPABILITIES.RUN_STATUS).toBe('run-status')
+    expect(Object.values(REMOTE_CAPABILITIES)).not.toContain('sessions/send')
+  })
+
+  it('keeps attachment limits aligned with the desktop attachment service', () => {
+    expect(REMOTE_ATTACHMENT_LIMITS.maxPerTurn).toBe(8)
+    expect(REMOTE_ATTACHMENT_LIMITS.maxImageBytes).toBe(10 * 1024 * 1024)
+    expect(REMOTE_ATTACHMENT_LIMITS.maxFileBytes).toBe(20 * 1024 * 1024)
+    // 分块 base64 编码后必须仍远小于 iroh 单条消息 1 MiB 上限。
+    expect(Math.ceil(REMOTE_ATTACHMENT_LIMITS.chunkSize / 3) * 4).toBeLessThan(512 * 1024)
+    expect(REMOTE_ATTACHMENT_LIMITS.maxPendingUploads).toBeLessThanOrEqual(REMOTE_ATTACHMENT_LIMITS.maxPerTurn)
+  })
+
+  it('signs attachment chunk requests with stable params', () => {
+    const a = remoteSigningPayload({
+      requestId: 'r-chunk',
+      deviceId: 'd1',
+      method: 'attachments/chunk',
+      issuedAt: 10,
+      params: { uploadId: 'ra-1', index: 1, data: 'QUJD' },
+    })
+    const b = remoteSigningPayload({
+      requestId: 'r-chunk',
+      deviceId: 'd1',
+      method: 'attachments/chunk',
+      issuedAt: 10,
+      params: { data: 'QUJD', index: 1, uploadId: 'ra-1' },
+    })
+    expect(a).toBe(b)
+    expect(a).toContain('"index":1')
   })
 })
 

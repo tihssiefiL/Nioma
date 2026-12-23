@@ -116,7 +116,7 @@ import { type InlineFile, expandFiles, draftFileRefs, restoreInlineFiles } from 
 import { AttachmentLightbox } from './AttachmentLightbox'
 import { resolveExpertMention } from '../lib/expert-mention'
 import { SessionGrants } from './SessionGrants'
-import { formatClockTime, formatDurationMs } from '../lib/relative-time'
+import { formatDateTime, formatDurationMs } from '../lib/relative-time'
 
 const EMPTY_MESSAGES: ChatMessage[] = []
 const EMPTY_STEPS: ToolStep[] = []
@@ -1753,9 +1753,21 @@ export function ChatView(): React.JSX.Element {
               <span className="message-meta">
                 耗时 {formatDurationMs(message.durationMs)}
                 {message.startedAt !== undefined ? (
-                  <span className="message-meta-clock">{formatClockTime(message.startedAt)}</span>
+                  <span className="message-meta-clock">{formatDateTime(message.startedAt)}</span>
                 ) : null}
               </span>
+            ) : null}
+            {/* 用户消息也标注发送时间，与助手气泡底部的轮次时间同一套写法：
+                显示完整的「年-月-日 时:分」，不靠「今天 / 昨天」推断。 */}
+            {message.role === 'user' &&
+            message.startedAt !== undefined &&
+            Number.isFinite(message.startedAt) ? (
+              <time
+                className="message-meta message-meta-sent"
+                dateTime={new Date(message.startedAt).toISOString()}
+              >
+                {formatDateTime(message.startedAt)}
+              </time>
             ) : null}
             {renderMessageActions(message)}
           </div>

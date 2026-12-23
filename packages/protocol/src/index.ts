@@ -132,7 +132,7 @@ export {
   DELEGATION_OUTPUT_CHAR_LIMIT,
   DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT,
 } from './agent'
-export { MAX_LINKED_ROOTS, PROJECT_IPC, STORE_RECOVERY_IPC } from './project'
+export { MAX_LINKED_ROOTS, PROJECT_IPC, PROJECT_PUSH, STORE_RECOVERY_IPC } from './project'
 export type {
   LinkedRootCandidate,
   LinkedRootCandidateStatus,

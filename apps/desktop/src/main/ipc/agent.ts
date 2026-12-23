@@ -626,8 +626,8 @@ export function registerAgentIpc(
       ...(target.projectRoot ? { cwd: target.projectRoot } : {}),
     })
   })
-  return async (sessionId: string, content: string) => {
-    const result = await send(undefined, content, sessionId, [], [])
+  return async (sessionId: string, content: string, attachmentIds: string[] = []) => {
+    const result = await send(undefined, content, sessionId, [], attachmentIds)
     if (!('runId' in result)) throw new Error('发送已取消')
     recover(undefined, sessionId)
     return result.runId

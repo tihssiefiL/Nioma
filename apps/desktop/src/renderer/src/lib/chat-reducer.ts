@@ -177,6 +177,9 @@ export function appendUserTurn(
       role: 'user',
       text,
       turnId,
+      // 发送时刻：历史里这一轮记的是 turn.startedAt，这里先用本地当下时间，
+      // 刷新前后看到的都是「这条消息什么时候发的」。
+      startedAt: Date.now(),
       ...(attachments.length > 0 ? { attachments } : {}),
       // 元素跟消息一起存：历史记录要能回答「当时指的是哪个元素」。
       ...(pickedElements && pickedElements.length > 0 ? { pickedElements } : {}),
@@ -494,6 +497,8 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
         role: 'user',
         text: event.input,
         turnId: event.runId,
+        // 快照的 startedAt 取自会话日志的 turn/start：刷新后用户气泡仍能标注发送时间。
+        startedAt: event.startedAt,
         ...(event.attachments.length > 0 ? { attachments: event.attachments } : {}),
         ...(event.pickedElements && event.pickedElements.length > 0
           ? { pickedElements: event.pickedElements }
@@ -694,6 +699,7 @@ function turnsToMessages(turns: readonly TurnRecord[]): ChatMessage[] {
       role: 'user' as const,
       text: turn.input,
       turnId: turn.id,
+      ...(typeof turn.startedAt === 'number' ? { startedAt: turn.startedAt } : {}),
       ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
       ...(turn.pickedElements?.length ? { pickedElements: turn.pickedElements } : {}),
       ...(turn.quotes?.length ? { quotes: turn.quotes } : {}),

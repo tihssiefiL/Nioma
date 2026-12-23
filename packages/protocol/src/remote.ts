@@ -6,7 +6,9 @@
  * 公开 Nioma 只提供版本化本机接口、远程连接设置与设备管理；原生网络库和手机 App 在私有仓库。
  */
 
+import type { AttachmentInfo } from './attachment'
 import type { AskUserQuestion } from './interaction'
+import type { PersistedTurnStatus } from './session'
 import type { WorkerTaskStatus } from './worker'
 
 export const REMOTE_PROTOCOL_VERSION = 1
@@ -39,6 +41,46 @@ export const REMOTE_PAIRING_TTL_MS = 5 * 60 * 1000
 export const REMOTE_PAIRING_REQUEST_TTL_MS = 2 * 60 * 1000
 /** 单次提交请求允许的最长有效期（从 issuedAt 起）。 */
 export const REMOTE_SUBMIT_MAX_TTL_MS = 5 * 60 * 1000
+
+/**
+ * 电脑端声明的能力标记（`hello.capabilities`）。
+ *
+ * 手机只按显式标记启用新入口：例如发送附件必须看到 `attachments`，
+ * 不能因为存在 `sessions/send` 就推断支持附件；没有标记时手机隐藏入口或提示升级。
+ */
+export const REMOTE_CAPABILITIES = {
+  /** 分块上传附件 + `sessions/send.attachmentIds`。 */
+  ATTACHMENTS: 'attachments',
+  /** 按轮次查询改动与差异（changes/list、changes/get）。 */
+  TURN_CHANGES: 'turn-changes',
+  /** 会话摘要带 lastRunStatus（真实终态）。 */
+  RUN_STATUS: 'run-status',
+} as const
+
+/** 附件上传上限：与桌面附件服务一致（每轮最多 8 个、图片 10 MiB、其他 20 MiB）。 */
+export const REMOTE_ATTACHMENT_LIMITS = {
+  maxPerTurn: 8,
+  maxImageBytes: 10 * 1024 * 1024,
+  maxFileBytes: 20 * 1024 * 1024,
+  /** 单个分块解码后的最大字节数；编码为 base64 后仍远小于 iroh 单条消息上限。 */
+  chunkSize: 128 * 1024,
+  /** 未完成上传的有效期（从 begin 起）。 */
+  uploadTtlMs: 10 * 60 * 1000,
+  /** 同一设备同时存在的未完成上传数上限。 */
+  maxPendingUploads: 8,
+  /** 同一设备未完成上传的临时字节总量上限。 */
+  maxPendingBytes: 64 * 1024 * 1024,
+} as const
+
+export interface RemoteAttachmentLimits {
+  maxPerTurn: number
+  maxImageBytes: number
+  maxFileBytes: number
+  chunkSize: number
+  uploadTtlMs: number
+  maxPendingUploads: number
+  maxPendingBytes: number
+}
 export const REMOTE_LIST_LIMIT_MAX = 100
 export const REMOTE_PAIRING_FAILURE_LIMIT = 5
 /** 电脑名称与已配对设备名称的最大字符数。 */
@@ -343,6 +385,15 @@ export interface RemoteConversation {
   running: boolean
   pendingInteractionId?: string
   lastRunId?: string
+  /** 星标标记（纯标记，不影响顺序与归档）。 */
+  starred?: boolean
+  /** 手动归档标记（三态：true 归档 / false 取消归档 / 缺省按 30 天规则）。 */
+  archived?: boolean
+  /**
+   * `lastRunId` 对应轮次的真实终态（能力 `run-status`）。
+   * 旧版电脑不返回该字段，手机退回按「有新回复」提示。
+   */
+  lastRunStatus?: PersistedTurnStatus
   workerTaskId?: string
 }
 
@@ -370,20 +421,90 @@ export interface RemoteConversationTurn extends RemoteConversationActivity {
   input: string
   text: string
   status: 'done' | 'failed' | 'stopped' | 'interrupted' | 'running'
+  /**
+   * 本轮开始时间（epoch ms）；手机在消息下标注时间。
+   * 旧版电脑不返回，手机按缺省隐藏时间标注。
+   */
+  startedAt?: number
+  /** 本轮用户选中的附件（仅元信息：文件名、类型、大小）。 */
+  attachments?: AttachmentInfo[]
+  /** 本轮改动的轻量摘要（文件数与增删行数）；完整差异走 `changes/list`。 */
+  changes?: RemoteTurnChangeSummary[]
+}
+
+/** 一轮改动摘要：手机在每轮回复下展示文件数与增删行数。 */
+export interface RemoteTurnChangeSummary {
+  /** 项目相对路径。 */
+  path: string
+  added: number
+  removed: number
+  isNew?: boolean
+  /** 该轮是否保存了可用差异。 */
+  hasDiff: boolean
+  /** 差异因体积上限被桌面截断。 */
+  diffTruncated?: boolean
+  reverted?: boolean
 }
 
 export interface RemoteConversationSend {
   projectId: string
   sessionId?: string
   content: string
+  /** 已上传附件的 id（`attachments/finish` 返回）；与桌面原有附件处理一致。 */
+  attachmentIds?: string[]
+  /** 新建会话的草稿标识：与 `attachments/begin.draftId` 一致，用于把草稿附件落到新会话。 */
+  draftId?: string
+}
+
+/** 远程重命名会话：只改显示名，对话内容、顺序与归档都不变。 */
+export interface RemoteSessionRenameParams {
+  sessionId: string
+  title: string
+}
+
+export interface RemoteSessionRenameResult {
+  sessionId: string
+  title: string
+}
+
+/** 远程星标 / 取消星标会话：纯标记，不影响顺序与归档。 */
+export interface RemoteSessionStarParams {
+  sessionId: string
+  starred: boolean
+}
+
+/** 远程归档 / 取消归档会话：只改分组标记，不删对话。 */
+export interface RemoteSessionArchiveParams {
+  sessionId: string
+  archived: boolean
+}
+
+/** 远程删除会话：桌面端把名下子会话一并移除（只删索引，磁盘记录保留）。 */
+export interface RemoteSessionRemoveParams {
+  sessionId: string
+}
+
+export interface RemoteSessionRemoveResult {
+  removed: string[]
+}
+
+/** 远程重命名项目：只改显示名，目录、授权与会话都不变。 */
+export interface RemoteProjectRenameParams {
+  projectId: string
+  name: string
 }
 
 export const REMOTE_RPC_METHODS = [
   'hello',
   'projects/list',
+  'projects/rename',
   'sessions/list',
   'sessions/get',
   'sessions/send',
+  'sessions/rename',
+  'sessions/setStarred',
+  'sessions/setArchived',
+  'sessions/remove',
   'tasks/list',
   'tasks/get',
   'tasks/progress',
@@ -394,6 +515,12 @@ export const REMOTE_RPC_METHODS = [
   'interactions/respond',
   'profile/get',
   'profile/update',
+  'attachments/begin',
+  'attachments/chunk',
+  'attachments/finish',
+  'attachments/abort',
+  'changes/list',
+  'changes/get',
 ] as const
 export type RemoteRpcMethod = (typeof REMOTE_RPC_METHODS)[number]
 
@@ -412,7 +539,141 @@ export interface RemoteHelloResult {
   limits: {
     listLimitMax: number
     submitMaxTtlMs: number
+    /** 附件上限；未声明 `attachments` 能力时省略。 */
+    attachments?: RemoteAttachmentLimits
   }
+  /** 显式能力标记（见 REMOTE_CAPABILITIES）；旧版电脑不返回。 */
+  capabilities?: string[]
+}
+
+/* ------------------------- 附件分块上传（远程） ------------------------- */
+
+/** 上传目标：已有普通会话，或新会话的草稿标识（两者之一）。 */
+export interface RemoteAttachmentBeginParams {
+  /** 展示用文件名（原名仅用于展示，落盘名由桌面生成）。 */
+  name: string
+  /** 声明的 MIME（可省略；桌面按内容判断）。 */
+  mimeType?: string
+  /** 原始字节数。 */
+  size: number
+  projectId: string
+  sessionId?: string
+  /** 新建会话时的草稿标识（同一草稿的多个附件共享）。 */
+  draftId?: string
+}
+
+export interface RemoteAttachmentBeginResult {
+  uploadId: string
+  chunkSize: number
+  /** 上传会话过期时间（毫秒时间戳）。 */
+  expiresAt: number
+}
+
+export interface RemoteAttachmentChunkParams {
+  uploadId: string
+  /** 从 0 开始的块序号。 */
+  index: number
+  /** base64 编码的分块字节。 */
+  data: string
+}
+
+export interface RemoteAttachmentChunkResult {
+  /** 桌面期望的下一个块序号。 */
+  nextIndex: number
+}
+
+export interface RemoteAttachmentFinishParams {
+  uploadId: string
+  /** 整个文件的 sha256（hex 或 base64url）；省略时只校验长度。 */
+  sha256?: string
+}
+
+export interface RemoteAttachmentFinishResult {
+  attachment: AttachmentInfo
+}
+
+export interface RemoteAttachmentAbortParams {
+  uploadId: string
+}
+
+export interface RemoteAttachmentAbortResult {
+  uploadId: string
+  aborted: boolean
+}
+
+/* ------------------------- 按轮次改动（远程） ------------------------- */
+
+export const REMOTE_CHANGE_OPERATIONS = ['added', 'modified', 'deleted'] as const
+export type RemoteChangeOperation = (typeof REMOTE_CHANGE_OPERATIONS)[number]
+
+export interface RemoteChangesListParams {
+  sessionId: string
+  turnId: string
+  /** 分页游标（上一页返回的 nextCursor）。 */
+  cursor?: string
+}
+
+/** 单个改动文件：标识、项目相对路径、操作类型、增删统计与差异可用性。 */
+export interface RemoteTurnChangeItem {
+  /** 轮次内的稳定改动标识（changes/get 用）。 */
+  id: string
+  /** 项目相对路径。 */
+  path: string
+  operation: RemoteChangeOperation
+  /** 统计未知时省略（手机不显示为 0）。 */
+  added?: number
+  removed?: number
+  hasDiff: boolean
+  diffTruncated?: boolean
+  reverted?: boolean
+}
+
+export interface RemoteChangesListResult {
+  sessionId: string
+  turnId: string
+  /** 轮次状态（running 时可能尚无改动记录）。 */
+  status: 'done' | 'failed' | 'stopped' | 'interrupted' | 'running'
+  items: RemoteTurnChangeItem[]
+  nextCursor?: string
+  /** 该轮是否保存了按文件差异；false 时手机显示「本轮未保存差异」。 */
+  diffRecorded: boolean
+  /** 本轮真实自动验收记录（桌面自动验收命令的退出结果）；没有记录时为空。 */
+  verification: RemoteVerificationItem[]
+  /** 未执行/执行中/通过/失败的汇总；没有验收记录时为 not_run。 */
+  verificationStatus: RemoteVerificationStatus
+}
+
+export type RemoteVerificationStatus = 'not_run' | 'running' | 'passed' | 'failed'
+
+export interface RemoteVerificationItem {
+  /** 验收命令名称（命令原文，单行）。 */
+  command: string
+  status: 'passed' | 'failed' | 'running'
+  /** 失败摘要（截断）；通过时省略。 */
+  detail?: string
+}
+
+export interface RemoteChangesGetParams {
+  sessionId: string
+  turnId: string
+  changeId: string
+  /** 分段游标（上一段返回的 nextCursor）。 */
+  cursor?: string
+}
+
+export interface RemoteChangesGetResult {
+  id: string
+  path: string
+  operation: RemoteChangeOperation
+  added?: number
+  removed?: number
+  /** 本段统一 Diff 文本（按行分段；到末尾时 done=true）。 */
+  diff: string
+  /** 下一段游标；没有更多内容时省略。 */
+  nextCursor?: string
+  done: boolean
+  /** 差异不可用或被截断的原因；正常时为省略。 */
+  truncated?: 'desktop-cap' | 'record-missing'
 }
 
 /** 电脑与当前配对手机在电脑端保存的显示名称。 */

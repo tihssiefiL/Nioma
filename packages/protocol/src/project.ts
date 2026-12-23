@@ -292,6 +292,8 @@ export const PROJECT_IPC = {
   /** 「创建空白项目」第二步：按所选文件夹（或默认位置）登记项目。 */
   CREATE: 'projects:create',
   REMOVE: 'projects:remove',
+  /** 改项目显示名：只改显示名，目录、授权与会话不变；改名后手机端也同步看到。 */
+  RENAME: 'projects:rename',
   /** 在系统文件管理器里打开项目根目录（托管项目默认位置的入口）。 */
   OPEN_IN_FILE_MANAGER: 'projects:openInFileManager',
   /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
@@ -308,4 +310,10 @@ export const PROJECT_IPC = {
   SET_LINK_MODE: 'projects:setLinkMode',
   /** 移除引用（不删除磁盘文件）。 */
   REMOVE_LINK: 'projects:removeLink',
+} as const
+
+/** main → renderer 推送：项目列表在别处被改动（例如已配对手机改名）。 */
+export const PROJECT_PUSH = {
+  /** 项目改名：带上更新后的项目记录。 */
+  RENAMED: 'projects:renamed',
 } as const

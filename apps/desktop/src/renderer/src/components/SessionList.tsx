@@ -34,11 +34,13 @@ import {
   ChevronRightIcon,
   ChildSessionIcon,
   ExpertsIcon,
+  PencilIcon,
   StarIcon,
   TrashIcon,
   UnarchiveIcon,
 } from '../ui/icons'
 import { AnalysisStartModal } from './AnalysisStartModal'
+import { RenameDialog } from './RenameDialog'
 import { ArchiveNotice, type ArchiveNoticeData } from './ArchiveNotice'
 import { useDismissLayer } from '../ui/hooks'
 
@@ -143,6 +145,8 @@ export function SessionList(): React.JSX.Element {
    * `at` 只用于 `key`：重复归档时让元素重挂一次，入场动画与倒计时从头开始。
    */
   const [archiveNotice, setArchiveNotice] = useState<ArchiveNoticeData | null>(null)
+  /** 正在改名的会话；null 表示对话框关着。 */
+  const [renaming, setRenaming] = useState<SessionInfo | null>(null)
   // 子会话默认收起，这里记的是用户主动展开过的父会话（持久化到 localStorage）。
   const [expandedParents, setExpandedParents] = useAtom(expandedSessionParentsAtom)
   const expandedParentSet = new Set(expandedParents)
@@ -257,6 +261,27 @@ export function SessionList(): React.JSX.Element {
   // 归档视图可以用 Esc 返回。走共用的层级栈：弹窗 / 菜单开着时它们在上面，
   // Esc 先关它们；只有在归档视图本身是最上层时才会退回去。
   useDismissLayer(archiveView, () => setArchiveView(false))
+
+  // 主进程（桌面其它窗口或已配对手机）改动会话：改名 / 星标 / 归档直接替掉那一行
+  // （updatedAt 未变，顺序不动）；移除则抹掉行与会话缓存，与桌面自己删除时同一套清理。
+  useEffect(() => {
+    const offUpdated = window.nioma.session.onUpdated((updated) => {
+      setSessions((list) => list.map((item) => (item.id === updated.id ? updated : item)))
+    })
+    const offRemoved = window.nioma.session.onRemoved(({ removed }) => {
+      if (removed.length === 0) return
+      const gone = new Set(removed)
+      setSessions((list) => list.filter((item) => !gone.has(item.id)))
+      for (const id of removed) {
+        evictSessionChat(id)
+        dropComposerDraft(id)
+      }
+    })
+    return () => {
+      offUpdated()
+      offRemoved()
+    }
+  }, [setSessions, dropComposerDraft])
 
   /** 归档 / 取消归档：可逆、无二次确认，只把行在列表与归档组之间搬家。 */
   async function toggleArchive(
@@ -508,6 +533,16 @@ export function SessionList(): React.JSX.Element {
               <StarIcon filled={isStarred} />
             </button>
           </Tooltip>
+          <Tooltip label="重命名 · 只改显示名，不影响对话内容">
+            <button
+              type="button"
+              className="row-action session-rename"
+              aria-label={`重命名会话：${session.title}`}
+              onClick={() => setRenaming(session)}
+            >
+              <PencilIcon />
+            </button>
+          </Tooltip>
           <Tooltip label={archived ? '取消归档 · 放回最近列表' : '归档 · 收进下方归档组'}>
             <button
               type="button"
@@ -565,6 +600,19 @@ export function SessionList(): React.JSX.Element {
         </div>
       </header>
       <AnalysisStartModal open={analysisOpen} onClose={() => setAnalysisOpen(false)} />
+      <RenameDialog
+        open={renaming !== null}
+        title="重命名会话"
+        description="只改显示名，不影响对话内容、顺序与归档。"
+        label="会话名称"
+        initialValue={renaming?.title ?? ''}
+        onClose={() => setRenaming(null)}
+        onRename={async (value) => {
+          if (!renaming) return
+          const updated = await window.nioma.session.rename(renaming.id, value)
+          setSessions((list) => list.map((item) => (item.id === updated.id ? updated : item)))
+        }}
+      />
 
       <ArchiveNotice
         notice={archiveNotice}

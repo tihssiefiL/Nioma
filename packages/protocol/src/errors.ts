@@ -204,6 +204,13 @@ export const ERROR_CODES = {
   REMOTE_APPROVAL_STALE: '交互项已失效或已结束',
   REMOTE_APPROVAL_NOT_ALLOWED: '该交互项不允许此决议（桌面策略禁止或内容不合法）',
   REMOTE_BRIDGE_OFFLINE: '桌面 Bridge 离线或无法连接 Nioma',
+  REMOTE_ATTACHMENT_INVALID: '附件信息无效或类型不支持',
+  REMOTE_ATTACHMENT_TOO_LARGE: '附件超过大小上限',
+  REMOTE_ATTACHMENT_LIMIT: '附件数量或待上传总量超过上限',
+  REMOTE_ATTACHMENT_MISSING: '附件不存在、已过期或不属于当前设备',
+  REMOTE_ATTACHMENT_CONFLICT: '附件分块序号或内容与已接收的不一致',
+  REMOTE_CHANGE_NOT_FOUND: '找不到指定的轮次或改动',
+  REMOTE_CHANGE_UNAVAILABLE: '该轮次没有可用的改动记录',
   // built-in project terminal（项目内置终端）
   TERMINAL_UNAVAILABLE: '当前环境无法使用终端',
   TERMINAL_PROFILE_MISSING: '未找到所选 Shell',

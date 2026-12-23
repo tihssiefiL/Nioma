@@ -346,20 +346,17 @@ export class AttachmentService {
   }
 
   /**
-   * Persist a renderer-supplied file (drag/drop or pasted from the clipboard).
-   * The renderer sends bytes only, never a path: importing paths from the
-   * renderer would turn this endpoint into an arbitrary file-read primitive.
+   * 校验并归一化外部传入的附件字节（渲染层上传与远程上传共用）。
+   *
+   * 只信任内容：只有真实的图片签名才能升级为 image，声明了 image/* 的
+   * 非图片字节直接拒绝；大小按图片 / 文件各自的限制检查。
    */
-  createFile(
-    sessionId: string,
-    value: string,
+  classifyIncoming(
+    data: Buffer,
     name?: string,
     mimeType?: string,
-  ): AttachmentInfo {
-    validateSessionId(sessionId)
-    const data = decodeBase64File(value)
-    if (data.length === 0) throw new Error('附件内容为空')
-
+  ): { name: string; mimeType: string; kind: 'file' | 'image'; size: number } {
+    if (!Buffer.isBuffer(data) || data.length === 0) throw new Error('附件内容为空')
     const safeName = safeFileName(name?.trim() || 'dropped-file')
     // Renderer bytes are untrusted: only an actual signature proves this is an
     // image, an image-looking filename must not upgrade arbitrary bytes.
@@ -382,20 +379,45 @@ export class AttachmentService {
       declared ??
       (isBinary(data) ? 'application/octet-stream' : (TEXT_MIME_BY_EXTENSION[extension] ?? 'text/plain'))
 
+    return { name: safeName, mimeType: resolvedMime, kind: imageMime ? 'image' : 'file', size: data.length }
+  }
+
+  /**
+   * 把已校验的字节落入会话附件库（不经过 base64，供远程分块上传使用）。
+   * 名称、MIME 与大小限制与 {@link createFile} 完全一致。
+   */
+  importBytes(sessionId: string, data: Buffer, name?: string, mimeType?: string): AttachmentInfo {
+    validateSessionId(sessionId)
+    const incoming = this.classifyIncoming(data, name, mimeType)
     const attachment: AttachmentInfo = {
       id: randomUUID(),
-      name: safeName,
-      mimeType: resolvedMime,
-      size: data.length,
-      kind: imageMime ? 'image' : 'file',
+      name: incoming.name,
+      mimeType: incoming.mimeType,
+      size: incoming.size,
+      kind: incoming.kind,
       source: 'upload',
       createdAt: Date.now(),
     }
-
     const existing = this.load(sessionId)
     const item = this.storeUpload(sessionId, existing, attachment, data)
     this.persist(sessionId, existing)
     return item
+  }
+
+  /**
+   * Persist a renderer-supplied file (drag/drop or pasted from the clipboard).
+   * The renderer sends bytes only, never a path: importing paths from the
+   * renderer would turn this endpoint into an arbitrary file-read primitive.
+   */
+  createFile(
+    sessionId: string,
+    value: string,
+    name?: string,
+    mimeType?: string,
+  ): AttachmentInfo {
+    validateSessionId(sessionId)
+    const data = decodeBase64File(value)
+    return this.importBytes(sessionId, data, name, mimeType)
   }
 
   list(sessionId: string): AttachmentInfo[] {

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { ipcMain, dialog } from 'electron'
-import { PROJECT_IPC } from '@nioma/protocol'
+import { ipcMain, dialog, BrowserWindow } from 'electron'
+import { PROJECT_IPC, PROJECT_PUSH } from '@nioma/protocol'
 import type {
   LinkedRootCandidate,
   LinkedRootMode,
@@ -143,6 +143,19 @@ export function registerProjectIpc(
     if (typeof id !== 'string' || !id) throw new Error('参数错误')
     if (typeof archived !== 'boolean') throw new Error('归档状态参数错误')
     return store.setProjectArchived(id, archived)
+  })
+
+  // 改名只改显示名：root、授权与目录监听都不变（不触发 onProjectsChanged）；
+  // 手机端下次拉 projects/list 拿到的就是新名字。
+  ipcMain.handle(PROJECT_IPC.RENAME, (_event, id: unknown, name: unknown) => {
+    if (typeof id !== 'string' || !id) throw new Error('参数错误')
+    if (typeof name !== 'string') throw new Error('项目名称无效')
+    const updated = store.renameProject(id, name)
+    // 推给所有窗口：手机端改名时桌面侧栏也要立刻显示新名字（本地改名重复一次无害）。
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(PROJECT_PUSH.RENAMED, updated)
+    }
+    return updated
   })
 
   /* ------------------------------------------------------------------ */

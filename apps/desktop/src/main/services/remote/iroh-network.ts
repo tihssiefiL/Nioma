@@ -11,6 +11,7 @@ import type {
   RemoteRelayStatus,
 } from '@nioma/protocol'
 import { RemoteError, type RemoteService } from './remote-service'
+import { acquireIrohIdentityLock, endpointIdOfSecret } from './iroh-identity-lock'
 
 /** 与手机端约定的 ALPN。 */
 export const IROH_ALPN = 'nioma/remote/1'
@@ -126,29 +127,44 @@ function wrapConnection(conn: import('@number0/iroh').Connection): IrohConn {
 
 /** 用 @number0/iroh 在主进程内绑定桌面端点：n0 预设（公共中继 + 发现），无需账号。 */
 export async function bindIrohEndpoint(dir: string): Promise<IrohEndpointHandle> {
-  const iroh = await import('@number0/iroh')
-  const builder = iroh.Endpoint.builder()
-  iroh.presetN0(builder)
-  builder.secretKey(loadOrCreateSecret(dir))
-  builder.alpns([new TextEncoder().encode(IROH_ALPN)])
-  const endpoint = await builder.bind()
-  return {
-    endpointId: endpoint.id().toString(),
-    ticket: iroh.EndpointTicket.fromAddr(endpoint.addr()).toString(),
-    bound: endpoint.boundSockets(),
-    accept: async () => {
-      const incoming = await endpoint.acceptNext()
-      if (!incoming) return null
-      const accepting = await incoming.accept()
-      const conn = await accepting.connect()
-      return wrapConnection(conn)
-    },
-    relays: async () =>
-      (await endpoint.homeRelayStatus()).map((relay) => ({
-        url: relay.url,
-        connected: relay.isConnected,
-      })),
-    close: () => endpoint.close(),
+  const secret = loadOrCreateSecret(dir)
+  // 同一个 iroh 身份只允许一个进程监听：复制配置目录或重复启动时，两个实例共用
+  // 同一 EndpointId 会让手机连到设备列表不同的那个实例。
+  const lock = acquireIrohIdentityLock(endpointIdOfSecret(secret))
+  try {
+    const iroh = await import('@number0/iroh')
+    const builder = iroh.Endpoint.builder()
+    iroh.presetN0(builder)
+    builder.secretKey(secret)
+    builder.alpns([new TextEncoder().encode(IROH_ALPN)])
+    const endpoint = await builder.bind()
+    return {
+      endpointId: endpoint.id().toString(),
+      ticket: iroh.EndpointTicket.fromAddr(endpoint.addr()).toString(),
+      bound: endpoint.boundSockets(),
+      accept: async () => {
+        const incoming = await endpoint.acceptNext()
+        if (!incoming) return null
+        const accepting = await incoming.accept()
+        const conn = await accepting.connect()
+        return wrapConnection(conn)
+      },
+      relays: async () =>
+        (await endpoint.homeRelayStatus()).map((relay) => ({
+          url: relay.url,
+          connected: relay.isConnected,
+        })),
+      close: async () => {
+        try {
+          await endpoint.close()
+        } finally {
+          lock.release()
+        }
+      },
+    }
+  } catch (error) {
+    lock.release()
+    throw error
   }
 }
 

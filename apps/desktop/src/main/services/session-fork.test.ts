@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { SESSION_FORMAT_VERSION, type AttachmentInfo } from '@nioma/protocol'
 import { ProjectSessionStore } from './project-session-store'
 import { SessionLog } from './session-log'
-import { forkSession, type ForkRuntime } from './session-fork'
+import { forkSession, forkTitle, type ForkRuntime } from './session-fork'
 
 interface Harness {
   root: string
@@ -115,7 +115,7 @@ describe('forkSession', () => {
     expect(created.parentSessionId).toBe(h.parentId)
     expect(created.origin).toBe('fork')
     expect(created.forkedFromTurnId).toBe('t2')
-    expect(created.title).toBe('原对话 · 分支')
+    expect(created.title).toBe('原对话 · 分支 1')
     // The copy starts where the pointed turn ended, not at the live leaf.
     expect(runtime.calls[0]).toMatchObject({ sessionId: h.parentId, leafId: 'leaf-2' })
 
@@ -386,6 +386,42 @@ describe('forkSession', () => {
 
     expect(existsSync(h.log.dirFor('copy-1'))).toBe(false)
     expect(h.store.getSession('copy-1')).toBeUndefined()
+  })
+})
+
+describe('forkTitle', () => {
+  it('numbers forks from 1 and keeps counting on the same base title', () => {
+    expect(forkTitle('原对话', [])).toBe('原对话 · 分支 1')
+    expect(forkTitle('原对话', ['原对话', '原对话 · 分支 1'])).toBe('原对话 · 分支 2')
+    // 从分支再分叉：母标题还是「原对话」，不会嵌成「· 分支 · 分支」。
+    expect(forkTitle('原对话 · 分支 1', ['原对话', '原对话 · 分支 1'])).toBe('原对话 · 分支 2')
+  })
+
+  it('treats legacy unnumbered branches as fork 1 so the next one does not collide', () => {
+    expect(forkTitle('原对话', ['原对话 · 分支'])).toBe('原对话 · 分支 2')
+  })
+
+  it('counts only titles of the same base, and falls back to 会话 for a blank parent', () => {
+    expect(forkTitle('原对话', ['别的对话 · 分支 4', '原对话 · 分支 9 附录'])).toBe('原对话 · 分支 1')
+    expect(forkTitle('   ', [])).toBe('会话 · 分支 1')
+  })
+})
+
+describe('fork title numbering in the session list', () => {
+  it('gives each fork of the same parent the next free number', async () => {
+    const h = harness()
+    seedTurns(h)
+    const runtime = fakeRuntime()
+    let seq = 0
+    const deps = { store: h.store, sessionLog: h.log, runtime, newId: () => `copy-${++seq}` }
+
+    const first = await forkSession(deps, { sessionId: h.parentId })
+    const second = await forkSession(deps, { sessionId: h.parentId })
+    const nested = await forkSession(deps, { sessionId: first.id })
+
+    expect(first.title).toBe('原对话 · 分支 1')
+    expect(second.title).toBe('原对话 · 分支 2')
+    expect(nested.title).toBe('原对话 · 分支 3')
   })
 })
 
