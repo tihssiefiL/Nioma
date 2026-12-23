@@ -2487,6 +2487,18 @@ button.ghost:hover {
   color: var(--text);
 }
 
+/* 「重命名」与归档同一套中性色：只改显示名，不是破坏性操作。 */
+.session-rename,
+.project-rename {
+  color: var(--text-muted);
+}
+
+.session-rename:hover,
+.project-rename:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
 /* 星标按钮：未星标 / 已星标都只在悬停行时露出（星标状态由第二行的星形标记
    表达，按钮本身不需要一直占着注意力）。 */
 .session-star {
@@ -8343,59 +8355,6 @@ body.is-resizing .workspace {
   border-radius: 0;
 }
 
-/* --- ⌘Q 退出提示（连按确认 / 长按） ------------------------------------- */
-
-/* 固定底部居中：按下 ⌘Q 后显示，连按模式画倒计时、长按模式画进度。 */
-.quit-exit {
-  position: fixed;
-  left: 50%;
-  bottom: 40px;
-  z-index: 200;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 220px;
-  padding: 12px 16px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--bg-card);
-  color: var(--text-secondary);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.36);
-  transform: translateX(-50%);
-  pointer-events: none;
-  animation: quit-exit-in 140ms ease-out;
-}
-
-.quit-exit-label {
-  font-size: 12px;
-  letter-spacing: 0.02em;
-}
-
-.quit-exit-track {
-  height: 4px;
-  overflow: hidden;
-  border-radius: 2px;
-  background: var(--bg-chip);
-}
-
-.quit-exit-fill {
-  display: block;
-  height: 100%;
-  border-radius: 2px;
-  background: var(--accent);
-}
-
-@keyframes quit-exit-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, 6px);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, 0);
-  }
-}
-
 /* 检索与导出：对话头部动作区。头部整块可拖动窗口，按钮必须显式排除。 */
 .chat-header-actions {
   display: flex;
@@ -13848,3 +13807,248 @@ body.is-resizing .workspace {
 .usage-performance :is(th, td) { text-align: right; white-space: nowrap; padding: 8px; border-bottom: 1px solid var(--border-soft); }
 .usage-performance th { color: var(--text-muted); font-weight: 500; }
 .usage-performance :is(th, td):nth-child(-n+2) { text-align: left; white-space: normal; overflow-wrap: anywhere; min-width: 90px; }
+
+/* --- Remote mode（设置 → 远程连接） -------------------------------------------------- */
+.remote-note {
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.remote-endpoint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 12px;
+  white-space: nowrap;
+}
+
+.remote-endpoint code {
+  font-size: 12px;
+}
+
+.remote-diagnostics-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.remote-diagnostic {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.remote-diagnostic-result {
+  font-weight: 600;
+}
+
+.remote-diagnostic-result.is-ok {
+  color: var(--ok);
+}
+
+.remote-diagnostic-result.is-error,
+.remote-diagnostic-error {
+  color: var(--danger-text);
+}
+
+.remote-qr-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.remote-qr {
+  display: inline-flex;
+  padding: 10px;
+  background: #ffffff;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  line-height: 0;
+}
+
+.remote-qr-hint {
+  display: flex;
+  flex: 1 1 220px;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.remote-qr-hint p {
+  margin: 0;
+}
+
+.remote-qr-hint .alert {
+  margin-top: 4px;
+}
+
+.remote-inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+}
+
+.remote-inline-form .ui-input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.remote-list {
+  display: flex;
+  flex-direction: column;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.remote-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.remote-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.remote-item-main .muted {
+  font-size: 12px;
+}
+
+.remote-fingerprint {
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.remote-payload {
+  display: inline-block;
+  max-width: 100%;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.remote-payload-details {
+  margin-top: 12px;
+}
+
+.remote-payload-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.remote-payload-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.remote-payload-row .remote-payload {
+  flex: 1 1 auto;
+  max-height: 96px;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+}
+
+.remote-pending {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+}
+
+.remote-pairing {
+  margin-top: 12px;
+}
+
+.remote-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+}
+
+/* 项目引用工作区：只读/读写徽标与授权确认框的候选清单 */
+.tree-link-badge {
+  margin-left: 6px;
+  flex: none;
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+}
+.tree-link-badge.read {
+  color: var(--warn, #b45309);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+.tree-link-badge.write {
+  color: var(--ok, #15803d);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+.tree-link-badge.missing {
+  color: var(--danger-text, #dc2626);
+}
+.link-candidates {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow: auto;
+}
+.link-candidates li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-subtle, rgba(127, 127, 127, 0.08));
+}
+.link-candidates li.rejected {
+  opacity: 0.75;
+}
+.link-candidate-name {
+  font-weight: 600;
+}
+.link-candidate-path {
+  color: var(--muted, #6b7280);
+  font-size: 12px;
+  word-break: break-all;
+}
+.link-candidate-reason {
+  color: var(--danger-text, #dc2626);
+  font-size: 12px;
+}

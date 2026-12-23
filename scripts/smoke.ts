@@ -53,6 +53,82 @@ const app = await electron.launch({ args: [entry], env })
 /** 退出后重新启动的实例：验证窗口状态记忆（最大化/全屏）真的跟着重启回来。 */
 let relaunchedApp: ElectronApplication | null = null
 
+/**
+ * 冷启动动画阶段的退出快捷键。
+ *
+ * 启动页是 index.html 里的静态动画，主包没解析完 React 还没挂载；拦截主入口
+ * chunk 后重载页面，就能稳定停在这一阶段。此时第一次 ⌘Q 必须立即画出提示（且
+ * 盖在启动动画上），第二次才真正退出。
+ */
+async function checkColdBootQuit(): Promise<void> {
+  const coldHome = mkdtempSync(join(tmpdir(), 'nioma-smoke-cold-'))
+  const cold = await electron.launch({ args: [entry], env: { ...env, NIOMA_HOME: coldHome } })
+  try {
+    const coldPage = await cold.firstWindow()
+    await coldPage.waitForLoadState('domcontentloaded')
+    await cold.evaluate(({ session }) => {
+      session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+        callback({ cancel: /\/assets\/index-[^/]+\.js(\?|$)/.test(details.url) })
+      })
+    })
+    await coldPage.reload({ waitUntil: 'domcontentloaded' })
+    await coldPage.locator('#boot-screen').waitFor({ timeout: 5000 })
+    const bootOnly = await coldPage.evaluate(() => ({
+      rootChildren: document.querySelector('#root')?.childElementCount ?? -1,
+      bootVisible: Boolean(document.querySelector('#boot-screen')),
+    }))
+    if (!bootOnly.bootVisible || bootOnly.rootChildren !== 0) {
+      throw new Error(`未停在冷启动动画阶段：${JSON.stringify(bootOnly)}`)
+    }
+
+    const quitEvent =
+      process.platform === 'darwin'
+        ? { key: 'q', metaKey: true, ctrlKey: false }
+        : { key: 'q', metaKey: false, ctrlKey: true }
+    const pressQuit = (): Promise<void> =>
+      coldPage.evaluate((event) => {
+        window.dispatchEvent(new KeyboardEvent('keydown', event))
+      }, quitEvent)
+
+    await pressQuit()
+    await coldPage.locator('.quit-exit').waitFor({ timeout: 1500 })
+    const prompt = await coldPage.evaluate(() => {
+      const el = document.querySelector('.quit-exit')
+      const boot = document.querySelector('#boot-screen')
+      if (!(el instanceof HTMLElement) || !(boot instanceof HTMLElement)) return null
+      return {
+        label: el.querySelector('.quit-exit-label')?.textContent ?? '',
+        zIndex: Number(getComputedStyle(el).zIndex),
+        bootZIndex: Number(getComputedStyle(boot).zIndex),
+      }
+    })
+    if (!prompt || !prompt.label.includes('退出')) {
+      throw new Error(`冷启动动画阶段按退出键没有提示：${JSON.stringify(prompt)}`)
+    }
+    if (!(prompt.zIndex > prompt.bootZIndex)) {
+      throw new Error(`退出提示被启动动画盖住：${JSON.stringify(prompt)}`)
+    }
+    if (cold.process().exitCode !== null) throw new Error('第一次按退出键就退出了')
+
+    const exited = new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), 8000)
+      cold.process().once('exit', () => {
+        clearTimeout(timer)
+        resolve(true)
+      })
+    })
+    await pressQuit()
+    if (!(await exited)) throw new Error('冷启动动画阶段第二次按退出键没有退出应用')
+  } finally {
+    try {
+      await cold.close()
+    } catch {
+      /* 已退出 */
+    }
+    rmSync(coldHome, { recursive: true, force: true })
+  }
+}
+
 try {
   const page = await app.firstWindow()
   await page.waitForLoadState('domcontentloaded')
@@ -1485,6 +1561,11 @@ try {
   await review.getByText('工作区干净，没有待提交的改动。').waitFor()
   if (git('show', 'HEAD:draft.txt').trim() !== 'ours\ntheirs') throw new Error('冲突合并结果不正确')
   console.log('git stash, conflict and worktree cleanup: ok')
+
+  await relaunchedApp.close()
+  relaunchedApp = null
+  await checkColdBootQuit()
+  console.log('cold boot quit: ok')
   console.log('smoke: ok')
 } finally {
   // 二次确认的用例会让应用真的退出，此时 close() 已经没有窗口可关。

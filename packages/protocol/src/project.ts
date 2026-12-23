@@ -1,6 +1,52 @@
 import type { ChildWriteScope } from './agent'
 import type { McpSessionChoice } from './mcp'
 
+/** 每个项目最多引用的外部工作区数量；主进程与渲染层共用同一上限。 */
+export const MAX_LINKED_ROOTS = 20
+
+export type LinkedRootMode = 'read' | 'write'
+export type LinkedRootKind = 'dir' | 'file'
+
+/**
+ * 项目引用工作区：外部文件/文件夹以引用方式加入项目，不复制内容。
+ *
+ * `mode === 'write'` 表示用户已人工授权读写（`authorizedAt` 记录授权时间），
+ * 缺省或 `'read'` 只给只读授权。授权只能由用户在确认框里显式选择产生。
+ */
+export interface ProjectLinkedRoot {
+  id: string
+  /** realpath 归一化后的绝对路径；渲染层只用于展示，访问判定由主进程重新校验。 */
+  path: string
+  name: string
+  kind: LinkedRootKind
+  mode: LinkedRootMode
+  addedAt: number
+  /** 最近一次人工授权读写的时间；mode === 'write' 时必有。 */
+  authorizedAt?: number
+}
+
+/** `projects:inspectLinks` 的候选状态。 */
+export type LinkedRootCandidateStatus =
+  | 'ok'
+  | 'inside-project'
+  | 'forbidden'
+  | 'duplicate'
+  | 'nested'
+  | 'missing'
+  | 'invalid'
+  | 'limit'
+
+/** 待确认的引用候选；只用于授权确认框展示，不落盘。 */
+export interface LinkedRootCandidate {
+  /** realpath 归一化后的绝对路径（不存在时保留原输入）。 */
+  path: string
+  name: string
+  kind: LinkedRootKind | null
+  status: LinkedRootCandidateStatus
+  /** 面向用户的原因说明（status !== 'ok' 时有值）。 */
+  message?: string
+}
+
 export interface ProjectInfo {
   id: string
   name: string
@@ -8,6 +54,8 @@ export interface ProjectInfo {
   createdAt: number
   updatedAt: number
   lastSessionId?: string
+  /** 项目引用的外部工作区；缺省 = 未引用任何外部路径。 */
+  linkedRoots?: ProjectLinkedRoot[]
   /**
    * 项目引用的库技能名（激活层，不复制实体）。进入该项目所有 Agent 会话的
    * 技能目录；悬空名（技能已删/改名）运行时跳过、UI 标缺失。
@@ -244,10 +292,28 @@ export const PROJECT_IPC = {
   /** 「创建空白项目」第二步：按所选文件夹（或默认位置）登记项目。 */
   CREATE: 'projects:create',
   REMOVE: 'projects:remove',
+  /** 改项目显示名：只改显示名，目录、授权与会话不变；改名后手机端也同步看到。 */
+  RENAME: 'projects:rename',
   /** 在系统文件管理器里打开项目根目录（托管项目默认位置的入口）。 */
   OPEN_IN_FILE_MANAGER: 'projects:openInFileManager',
   /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
   SET_SKILL_REFS: 'projects:setSkillRefs',
   /** 手动归档 / 取消归档；不碰 updatedAt，侧栏顺序不是用户操作顺序。 */
   SET_ARCHIVED: 'projects:setArchived',
+  /** 校验待引用的外部路径，返回候选清单（不落盘）。 */
+  INSPECT_LINKS: 'projects:inspectLinks',
+  /** 原生选择器：选文件或文件夹作为引用候选（不经渲染层传路径）。 */
+  PICK_LINKS: 'projects:pickLinks',
+  /** 用户确认后把外部路径加入项目引用；mode 决定只读或读写。 */
+  ADD_LINKS: 'projects:addLinks',
+  /** 切换某条引用的权限：只读 / 授权读写。 */
+  SET_LINK_MODE: 'projects:setLinkMode',
+  /** 移除引用（不删除磁盘文件）。 */
+  REMOVE_LINK: 'projects:removeLink',
+} as const
+
+/** main → renderer 推送：项目列表在别处被改动（例如已配对手机改名）。 */
+export const PROJECT_PUSH = {
+  /** 项目改名：带上更新后的项目记录。 */
+  RENAMED: 'projects:renamed',
 } as const

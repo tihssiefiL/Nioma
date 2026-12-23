@@ -487,6 +487,78 @@ describe('星标标记', () => {
   })
 })
 
+describe('会话与项目改名', () => {
+  it('只改会话标题：不动 updatedAt，也不动项目侧的活动时间', () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_700_000_000_000)
+      const store = createStore()
+      const root = mkdtempSync(join(tmpdir(), 'nioma-proj-'))
+      const project = store.createProject({ name: 'Demo', root })
+      const session = store.createSession({
+        projectId: project.id,
+        title: '任务一',
+        channelId: '',
+        modelId: '',
+      })
+
+      vi.setSystemTime(1_700_000_000_000 + 60_000)
+      const renamed = store.renameSession(session.id, '  修好的  名字  ')
+      expect(renamed.title).toBe('修好的 名字')
+      // 改名不是对话活动：时间与项目侧的时间都停在原处，排序也不会跳。
+      expect(renamed.updatedAt).toBe(session.updatedAt)
+      expect(store.getProject(project.id)?.updatedAt).toBe(project.updatedAt)
+
+      rmSync(root, { recursive: true, force: true })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('拒绝空 / 过长会话名称与不存在的会话', () => {
+    const store = createStore()
+    const id = store.createSession({
+      projectId: '',
+      title: '一',
+      channelId: '',
+      modelId: '',
+      mode: 'chat',
+    }).id
+    expect(() => store.renameSession(id, '   ')).toThrow('会话名称不能为空')
+    expect(() => store.renameSession(id, 'x'.repeat(61))).toThrow('会话名称不能超过 60 个字符')
+    expect(() => store.renameSession('missing', '新名字')).toThrow('会话不存在')
+    // 失败的改名不落盘：名字还是原来的。
+    expect(store.getSession(id)?.title).toBe('一')
+  })
+
+  it('改项目名只换 display 名：root 与 updatedAt 不变，重开后仍是新名字', () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_700_000_000_000)
+      const store = createStore()
+      const root = mkdtempSync(join(tmpdir(), 'nioma-proj-'))
+      const project = store.createProject({ name: 'Demo', root })
+
+      vi.setSystemTime(1_700_000_000_000 + 60_000)
+      const renamed = store.renameProject(project.id, '  Nioma  文档 ')
+      expect(renamed).toMatchObject({ id: project.id, name: 'Nioma 文档', root })
+      // 改名不算项目活动：默认选中项目的判断不能被改名影响。
+      expect(renamed.updatedAt).toBe(project.updatedAt)
+
+      const reopened = new ProjectSessionStore(join(tempDir as string, 'projects.json'))
+      expect(reopened.getProject(project.id)?.name).toBe('Nioma 文档')
+
+      expect(() => store.renameProject(project.id, ' ')).toThrow('项目名称不能为空')
+      expect(() => store.renameProject(project.id, 'x'.repeat(61))).toThrow('项目名称不能超过 60 个字符')
+      expect(() => store.renameProject('missing', 'X')).toThrow('项目不存在')
+
+      rmSync(root, { recursive: true, force: true })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe('deriveSessionTitle', () => {
   it('titles fresh sessions from the first input', () => {
     expect(deriveSessionTitle('新会话', '  帮我修复   登录 bug ')).toBe('帮我修复 登录 bug')

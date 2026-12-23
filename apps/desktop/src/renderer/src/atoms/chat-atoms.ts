@@ -49,7 +49,12 @@ export interface ChatMessage {
   deliverables?: TurnDeliverable[]
   /** Token/cache totals and context snapshot produced by this assistant turn. */
   usage?: Usage
-  /** Epoch ms this turn began; drives the live clock while streaming. */
+  /**
+   * Epoch ms this turn began; drives the live clock while streaming.
+   *
+   * 用户消息上表示发送时刻：乐观回显用发送当下的时间，历史与快照用轮次落盘的
+   * startedAt，气泡据此标注「这条是我什么时候发的」。
+   */
   startedAt?: number
   /** Runtime-measured duration; absent while streaming or for pre-timing turns. */
   durationMs?: number

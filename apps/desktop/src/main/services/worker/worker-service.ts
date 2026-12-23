@@ -213,6 +213,13 @@ export class WorkerService {
       .map((project) => ({ id: project.id, name: project.name, root: project.root }))
   }
 
+  /** 电脑上的所有项目（含之后新增的）：供已配对手机共享项目与对话，不受外部接管授权限制。 */
+  listProjects(): Array<{ id: string; name: string; root: string }> {
+    return this.deps.store
+      .listProjects()
+      .map((project) => ({ id: project.id, name: project.name, root: project.root }))
+  }
+
   listTasks(filter: { status?: string; projectId?: string; limit?: number } = {}): WorkerTask[] {
     let tasks = this.deps.tasks.list()
     if (filter.status) tasks = tasks.filter((task) => task.status === filter.status)
@@ -225,6 +232,11 @@ export class WorkerService {
     const task = this.deps.tasks.get(taskId)
     if (!task) throw new Error(describeError('WORKER_TASK_NOT_FOUND', taskId))
     return task
+  }
+
+  /** 按运行 id 找任务：远程审批项只带 runId，不暴露 taskId。 */
+  findTaskByRunId(runId: string): WorkerTask | undefined {
+    return this.deps.tasks.findByRunId(runId)
   }
 
   /** MCP create_task：必须先启用服务且项目已授权。 */

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   ARCHIVE_AFTER_DAYS,
   formatClockTime,
+  formatDateTime,
   formatDurationMs,
   formatRelativeTime,
   formatRunDuration,
@@ -107,5 +108,16 @@ describe('formatClockTime', () => {
 
   it('returns an empty string for an invalid timestamp', () => {
     expect(formatClockTime(Number.NaN)).toBe('')
+  })
+})
+
+describe('formatDateTime', () => {
+  it('renders a local YYYY-MM-DD HH:MM stamp', () => {
+    const stamp = new Date(2026, 11, 5, 9, 7, 30).getTime()
+    expect(formatDateTime(stamp)).toBe('2026-12-05 09:07')
+  })
+
+  it('returns an empty string for an invalid timestamp', () => {
+    expect(formatDateTime(Number.NaN)).toBe('')
   })
 })

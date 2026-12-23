@@ -1,6 +1,7 @@
 import type { MemoryItem } from './memory'
 import type { SelectedElementRequest } from './page'
 import type { SelectionQuote } from './quote'
+import type { ProjectLinkedRoot } from './project'
 import type { ReferencePathInfo } from './reference'
 import type { PluginRunConfig } from './plugin'
 import type { SkillMeta } from './skill'
@@ -99,6 +100,8 @@ export interface AgentContext {
   sessionFiles?: ContextFile[]
   /** 本会话显式引用的外部路径；仅声明路径，不内联内容。 */
   referencePaths?: ReferencePathInfo[]
+  /** 绑定项目引用的外部工作区；只读或已人工授权读写。 */
+  linkedRoots?: ProjectLinkedRoot[]
   /**
    * 本轮由 `#专家` 触发的顾问建议（只读子会话产出）。
    * 注入为参考意见：专家只给判断，实施仍由主 Agent 完成。

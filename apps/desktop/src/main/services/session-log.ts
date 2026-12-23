@@ -16,6 +16,7 @@ import {
   type TurnInteraction,
   type TurnPlan,
   type PickedElementRef,
+  type RemoteApprovalDevice,
   type SelectionQuote,
   type TurnRecord,
   type TurnThinking,
@@ -135,6 +136,8 @@ interface InteractionSettledEvent {
   plan?: TurnPlan
   /** 提问事实（`kind: 'ask_user'`）：问题与用户的选择。 */
   answers?: TurnAskAnswer[]
+  /** 远程审批来源设备（`source: 'remote'`）。 */
+  remoteDevice?: RemoteApprovalDevice
   waitedMs?: number
   at: number
 }
@@ -413,6 +416,7 @@ export class SessionLog {
         ...(rest.ruleTitle ? { ruleTitle: rest.ruleTitle } : {}),
         ...(rest.plan ? { plan: rest.plan } : {}),
         ...(rest.answers && rest.answers.length > 0 ? { answers: rest.answers } : {}),
+        ...(rest.remoteDevice ? { remoteDevice: rest.remoteDevice } : {}),
         ...(typeof rest.waitedMs === 'number' ? { waitedMs: rest.waitedMs } : {}),
         at: rest.at,
       })
@@ -565,6 +569,7 @@ export class SessionLog {
           ...(event.ruleTitle ? { ruleTitle: event.ruleTitle } : {}),
           ...(event.plan ? { plan: event.plan } : {}),
           ...(event.answers && event.answers.length > 0 ? { answers: event.answers } : {}),
+          ...(event.remoteDevice ? { remoteDevice: event.remoteDevice } : {}),
           ...(typeof event.waitedMs === 'number' ? { waitedMs: event.waitedMs } : {}),
           at: event.at,
         })

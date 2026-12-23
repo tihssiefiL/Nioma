@@ -18,6 +18,8 @@ export interface LiveRunSnapshot {
   changes: Map<string, ChangedFile>
   /** 该轮正处于上下文压缩中（自动或手动），恢复后 composer 仍要锁定。 */
   compacting: boolean
+  /** 最近一次流式增量类型：用于远控进度区分「正在思考 / 正在生成回复」。 */
+  lastDeltaKind?: 'text' | 'thinking'
 }
 
 /**
@@ -55,6 +57,7 @@ export class RunSnapshotStore {
     if (!run) return
 
     if (event.type === 'run.delta') {
+      run.lastDeltaKind = event.delta.type
       if (event.delta.type === 'text') {
         run.text += event.delta.text
       } else if (run.thinking.length < THINKING_CHAR_LIMIT) {
@@ -65,6 +68,7 @@ export class RunSnapshotStore {
     }
 
     if (event.type === 'run.tool') {
+      run.lastDeltaKind = undefined
       const index = run.steps.findIndex((step) => step.id === event.step.id)
       if (index === -1) run.steps.push(event.step)
       else run.steps[index] = event.step

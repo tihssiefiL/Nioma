@@ -16,6 +16,7 @@ import {
   MEMORY_IPC,
   MEMORY_PUSH,
   PROJECT_IPC,
+  PROJECT_PUSH,
   REFERENCE_IPC,
   DIAGNOSTICS_IPC,
   USAGE_IPC,
@@ -25,6 +26,8 @@ import {
   SCHEDULE_PUSH,
   WORKER_IPC,
   WORKER_PUSH,
+  REMOTE_IPC,
+  REMOTE_PUSH,
   STORE_RECOVERY_IPC,
   SESSION_IPC,
   SESSION_PUSH,
@@ -100,6 +103,8 @@ import type {
   UsageSummary,
   UpdateCheckResult,
   UpdateDownloadPush,
+  LinkedRootCandidate,
+  LinkedRootMode,
   ProjectCreateInput,
   ProjectInfo,
   ProjectParentPick,
@@ -112,6 +117,8 @@ import type {
   WorkerClient,
   WorkerConfigSnapshot,
   WorkerTask,
+  RemoteConfigSnapshot,
+  RemotePairingConfirmInput,
   ReferenceTreeEntry,
   RevertOptions,
   RevertPreview,
@@ -323,6 +330,26 @@ const api = {
       ipcRenderer.on(WORKER_PUSH.CHANGED, handler)
       return () => {
         ipcRenderer.off(WORKER_PUSH.CHANGED, handler)
+      }
+    },
+  },
+  remote: {
+    status: (): Promise<RemoteConfigSnapshot> => ipcRenderer.invoke(REMOTE_IPC.STATUS),
+    saveConfig: (config: unknown): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.SAVE_CONFIG, config),
+    startPairing: (): Promise<RemoteConfigSnapshot> => ipcRenderer.invoke(REMOTE_IPC.START_PAIRING),
+    cancelPairing: (): Promise<RemoteConfigSnapshot> => ipcRenderer.invoke(REMOTE_IPC.CANCEL_PAIRING),
+    confirmPairing: (input: RemotePairingConfirmInput): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.CONFIRM_PAIRING, input),
+    revokeDevice: (deviceId: string): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.REVOKE_DEVICE, deviceId),
+    renameDevice: (deviceId: string, name: string): Promise<RemoteConfigSnapshot> =>
+      ipcRenderer.invoke(REMOTE_IPC.RENAME_DEVICE, deviceId, name),
+    onChanged: (listener: () => void): (() => void) => {
+      const handler = (): void => listener()
+      ipcRenderer.on(REMOTE_PUSH.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(REMOTE_PUSH.CHANGED, handler)
       }
     },
   },
@@ -607,6 +634,26 @@ const api = {
     /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */
     setStarred: (sessionId: string, starred: boolean): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.SET_STARRED, sessionId, starred),
+    /** 改会话显示名；只改标签，顺序与相对时间保持原样。 */
+    rename: (sessionId: string, title: string): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.RENAME, sessionId, title),
+    /** main → renderer：会话记录变了（本窗口、另一窗口或已配对手机）：改名 / 星标 / 归档。 */
+    onUpdated: (listener: (session: SessionInfo) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, session: SessionInfo): void => listener(session)
+      ipcRenderer.on(SESSION_PUSH.UPDATED, handler)
+      return () => {
+        ipcRenderer.off(SESSION_PUSH.UPDATED, handler)
+      }
+    },
+    /** main → renderer：会话被移除（含级联子会话），带被移除的 id。 */
+    onRemoved: (listener: (notice: { removed: string[] }) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, notice: { removed: string[] }): void =>
+        listener(notice)
+      ipcRenderer.on(SESSION_PUSH.REMOVED, handler)
+      return () => {
+        ipcRenderer.off(SESSION_PUSH.REMOVED, handler)
+      }
+    },
     revert: (
       sessionId: string,
       turnId: string,
@@ -688,6 +735,32 @@ const api = {
       ipcRenderer.invoke(PROJECT_IPC.SET_SKILL_REFS, id, names),
     setArchived: (id: string, archived: boolean): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.SET_ARCHIVED, id, archived),
+    /** 改项目显示名；目录、授权与会话都不变，手机端下次同步后也看到新名称。 */
+    rename: (id: string, name: string): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.RENAME, id, name),
+    /** main → renderer：项目被改名（本窗口或已配对手机）。 */
+    onRenamed: (listener: (project: ProjectInfo) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, project: ProjectInfo): void => listener(project)
+      ipcRenderer.on(PROJECT_PUSH.RENAMED, handler)
+      return () => {
+        ipcRenderer.off(PROJECT_PUSH.RENAMED, handler)
+      }
+    },
+    /** 校验待引用的外部路径，返回候选清单（不落盘）。 */
+    inspectLinks: (id: string, paths: string[]): Promise<LinkedRootCandidate[]> =>
+      ipcRenderer.invoke(PROJECT_IPC.INSPECT_LINKS, id, paths),
+    /** 原生选择器选文件或文件夹作为引用候选；取消返回空数组。 */
+    pickLinks: (id: string, kind: 'file' | 'dir'): Promise<LinkedRootCandidate[]> =>
+      ipcRenderer.invoke(PROJECT_IPC.PICK_LINKS, id, kind),
+    /** 用户确认后加入项目引用；mode=write 即人工授权读写。 */
+    addLinks: (id: string, paths: string[], mode: LinkedRootMode): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.ADD_LINKS, id, paths, mode),
+    /** 切换引用权限：只读 / 授权读写。 */
+    setLinkMode: (id: string, linkId: string, mode: LinkedRootMode): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.SET_LINK_MODE, id, linkId, mode),
+    /** 移除引用（不删除磁盘文件）。 */
+    removeLink: (id: string, linkId: string): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.REMOVE_LINK, id, linkId),
   },
   storeRecovery: {
     status: (): Promise<StoreRecoveryStatus> => ipcRenderer.invoke(STORE_RECOVERY_IPC.STATUS),

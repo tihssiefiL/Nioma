@@ -1,11 +1,22 @@
 import { randomUUID } from 'node:crypto'
-import { ipcMain, dialog } from 'electron'
-import { PROJECT_IPC } from '@nioma/protocol'
-import type { ProjectParentPick, TerminalRemoveProjectResult } from '@nioma/protocol'
+import { ipcMain, dialog, BrowserWindow } from 'electron'
+import { PROJECT_IPC, PROJECT_PUSH } from '@nioma/protocol'
+import type {
+  LinkedRootCandidate,
+  LinkedRootMode,
+  ProjectParentPick,
+  TerminalRemoveProjectResult,
+} from '@nioma/protocol'
 import type { TerminalCloseCoordinator } from '../services/terminal-close-coordinator'
 import { defaultProjectsRoot, resolveBlankProjectTarget } from '../services/project-creation'
+import {
+  addLinkedRoots,
+  inspectLinkPaths,
+  removeLinkedRoot,
+  setLinkedRootMode,
+} from '../services/project-workspace'
 import { openInFileManager } from '../services/file-manager'
-import type { ProjectSessionStore } from '../services/project-session-store'
+import type { ProjectSessionStore, ProjectRecord } from '../services/project-session-store'
 
 /** 选中的位置一次有效 15 分钟：够用户慢慢想名字，又不至于长期留着一个可写位置。 */
 const PARENT_PICK_TTL_MS = 15 * 60 * 1000
@@ -132,5 +143,97 @@ export function registerProjectIpc(
     if (typeof id !== 'string' || !id) throw new Error('参数错误')
     if (typeof archived !== 'boolean') throw new Error('归档状态参数错误')
     return store.setProjectArchived(id, archived)
+  })
+
+  // 改名只改显示名：root、授权与目录监听都不变（不触发 onProjectsChanged）；
+  // 手机端下次拉 projects/list 拿到的就是新名字。
+  ipcMain.handle(PROJECT_IPC.RENAME, (_event, id: unknown, name: unknown) => {
+    if (typeof id !== 'string' || !id) throw new Error('参数错误')
+    if (typeof name !== 'string') throw new Error('项目名称无效')
+    const updated = store.renameProject(id, name)
+    // 推给所有窗口：手机端改名时桌面侧栏也要立刻显示新名字（本地改名重复一次无害）。
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(PROJECT_PUSH.RENAMED, updated)
+    }
+    return updated
+  })
+
+  /* ------------------------------------------------------------------ */
+  /* 项目引用工作区（linked roots）                                      */
+  /* ------------------------------------------------------------------ */
+
+  function requireProject(id: unknown): ProjectRecord {
+    if (typeof id !== 'string' || !id) throw new Error('参数错误')
+    const project = store.getProject(id)
+    if (!project) throw new Error('项目不存在')
+    return project
+  }
+
+  function requirePaths(paths: unknown): string[] {
+    if (!Array.isArray(paths) || paths.some((item) => typeof item !== 'string')) {
+      throw new Error('路径参数错误')
+    }
+    return paths as string[]
+  }
+
+  // 只校验不落盘：授权确认框展示候选清单与拒绝原因。
+  ipcMain.handle(
+    PROJECT_IPC.INSPECT_LINKS,
+    (_event, id: unknown, paths: unknown): LinkedRootCandidate[] => {
+      const project = requireProject(id)
+      return inspectLinkPaths(project, requirePaths(paths))
+    },
+  )
+
+  // 原生选择器选文件/文件夹，返回候选清单（同 inspect）；取消返回空数组。
+  ipcMain.handle(
+    PROJECT_IPC.PICK_LINKS,
+    async (_event, id: unknown, kind: unknown): Promise<LinkedRootCandidate[]> => {
+      const project = requireProject(id)
+      if (kind !== 'file' && kind !== 'dir') throw new Error('参数错误')
+      const result = await dialog.showOpenDialog({
+        title: kind === 'dir' ? '引用文件夹' : '引用文件',
+        buttonLabel: '选择',
+        properties:
+          kind === 'dir' ? ['openDirectory', 'multiSelections'] : ['openFile', 'multiSelections'],
+      })
+      if (result.canceled || result.filePaths.length === 0) return []
+      return inspectLinkPaths(project, result.filePaths)
+    },
+  )
+
+  // 用户确认后加入引用：mode=write 即人工授权读写，只读引用仅给读授权。
+  ipcMain.handle(
+    PROJECT_IPC.ADD_LINKS,
+    (_event, id: unknown, paths: unknown, mode: unknown) => {
+      const project = requireProject(id)
+      if (mode !== 'read' && mode !== 'write') throw new Error('无效的权限参数')
+      const roots = addLinkedRoots(project, requirePaths(paths), mode as LinkedRootMode)
+      const updated = store.setLinkedRoots(project.id, roots)
+      onProjectsChanged?.()
+      return updated
+    },
+  )
+
+  ipcMain.handle(
+    PROJECT_IPC.SET_LINK_MODE,
+    (_event, id: unknown, linkId: unknown, mode: unknown) => {
+      const project = requireProject(id)
+      if (typeof linkId !== 'string' || !linkId) throw new Error('参数错误')
+      if (mode !== 'read' && mode !== 'write') throw new Error('无效的权限参数')
+      const roots = setLinkedRootMode(project.linkedRoots, linkId, mode as LinkedRootMode)
+      const updated = store.setLinkedRoots(project.id, roots)
+      onProjectsChanged?.()
+      return updated
+    },
+  )
+
+  ipcMain.handle(PROJECT_IPC.REMOVE_LINK, (_event, id: unknown, linkId: unknown) => {
+    const project = requireProject(id)
+    if (typeof linkId !== 'string' || !linkId) throw new Error('参数错误')
+    const roots = removeLinkedRoot(project.linkedRoots, linkId)
+    const updated = store.setLinkedRoots(project.id, roots)
+    onProjectsChanged?.()
+    return updated
   })
 }

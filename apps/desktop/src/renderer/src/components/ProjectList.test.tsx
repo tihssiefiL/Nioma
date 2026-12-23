@@ -25,6 +25,8 @@ const project: ProjectInfo = {
 
 function installBridge() {
   const openInFileManager = vi.fn(async () => true)
+  // 侧栏会订阅手机端改名推送；测试里只记录订阅，不触发。
+  const onRenamed = vi.fn((_listener: (project: ProjectInfo) => void) => () => undefined)
   Object.defineProperty(window, 'nioma', {
     configurable: true,
     writable: true,
@@ -34,11 +36,12 @@ function installBridge() {
         // 侧栏挂载时会重拉列表：不提供 list 会走进 catch，把预置的项目清空。
         list: vi.fn(async () => [project]),
         openInFileManager,
+        onRenamed,
         defaultParent: vi.fn(async () => 'C:\\Users\\demo\\.nioma\\projects'),
       },
     },
   })
-  return { openInFileManager }
+  return { openInFileManager, onRenamed }
 }
 
 beforeEach(() => {
@@ -96,6 +99,7 @@ describe('ProjectList · 归档视图', () => {
         platform: 'win32',
         projects: {
           list: vi.fn(async () => [project, archivedProject]),
+          onRenamed: vi.fn(() => () => undefined),
         },
       },
     })
@@ -141,6 +145,7 @@ describe('ProjectList · 归档动作', () => {
         projects: {
           list: vi.fn(async () => listed),
           setArchived,
+          onRenamed: vi.fn(() => () => undefined),
         },
       },
     })

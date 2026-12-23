@@ -151,6 +151,24 @@ describe('appendUserTurn · selection quotes', () => {
 })
 
 describe('chat-reducer live events', () => {
+  it('stamps the user message with the send time', () => {
+    const before = Date.now()
+    const state = appendUserTurn(createSessionChat(), '你好', 'run-1')
+    const after = Date.now()
+    const startedAt = state.messages[0]?.startedAt
+    expect(typeof startedAt).toBe('number')
+    expect(startedAt).toBeGreaterThanOrEqual(before)
+    expect(startedAt).toBeLessThanOrEqual(after)
+  })
+
+  it('restores the user message send time from the turn record', () => {
+    const state = applyHistory(createSessionChat(), [
+      { ...turn('t-1'), startedAt: 1_700_000_000_000, finishedAt: 1_700_000_003_000 },
+    ])
+    expect(state.messages[0]).toMatchObject({ role: 'user', startedAt: 1_700_000_000_000 })
+    expect(state.messages[1]).toMatchObject({ role: 'assistant', startedAt: 1_700_000_000_000 })
+  })
+
   it('appends user echo + streaming placeholder keyed by run id', () => {
     const state = appendUserTurn(createSessionChat(), '你好', 'run-1')
     expect(state.messages.map((m) => `${m.role}:${m.turnId}`)).toEqual(['user:run-1', 'assistant:run-1'])
@@ -378,7 +396,7 @@ describe('chat-reducer reload recovery (run.snapshot)', () => {
   it('rebuilds the live turn from a snapshot after a renderer reload', () => {
     const state = applyEvent(createSessionChat(), snapshot('run-1', { thinking: '先看日志' }))
     expect(state.messages.map((m) => `${m.role}:${m.turnId}`)).toEqual(['user:run-1', 'assistant:run-1'])
-    expect(state.messages[0]).toMatchObject({ role: 'user', text: '帮我修复这个 bug' })
+    expect(state.messages[0]).toMatchObject({ role: 'user', text: '帮我修复这个 bug', startedAt: 1_000 })
     expect(state.messages[1]).toMatchObject({
       role: 'assistant',
       text: '已定位到问题，',

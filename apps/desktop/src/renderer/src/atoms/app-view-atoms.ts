@@ -28,6 +28,7 @@ export type SettingsSection =
   | 'terminal'
   | 'mcp'
   | 'worker'
+  | 'remote'
   | 'memory'
   | 'experts'
   | 'analysis'

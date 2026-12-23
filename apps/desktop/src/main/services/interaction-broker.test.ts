@@ -6,6 +6,7 @@ import {
   type AskUserAnswer,
   type ApprovalPayload,
   type AskUserPayload,
+  type HostRequest,
   type PlanAnswer,
   type PlanPayload,
   type RuntimeEvent,
@@ -49,7 +50,12 @@ function askPayload(overrides: Partial<AskUserPayload> = {}): AskUserPayload {
 }
 
 function setup(
-  overrides: { approvalTimeoutMs?: number; askUserTimeoutMs?: number; planTimeoutMs?: number } = {},
+  overrides: {
+    approvalTimeoutMs?: number
+    askUserTimeoutMs?: number
+    planTimeoutMs?: number
+    decide?: (request: HostRequest) => { answer: unknown } | null
+  } = {},
 ) {
   const events: RuntimeEvent[] = []
   const settled: SettledInteraction[] = []
@@ -628,7 +634,7 @@ describe('完全自动模式', () => {
       createHostRequest('p1', 'planApproval', planPayload()),
     )) as PlanAnswer
 
-    expect(answer).toEqual({ decision: 'approve', source: 'auto' })
+    expect(answer).toEqual({ decision: 'approve', planId: 'p1', source: 'auto' })
     expect(events.filter((event) => event.type === 'interaction.requested')).toHaveLength(0)
     expect(settled[0]).toMatchObject({ kind: 'plan', verdict: 'approved', source: 'auto' })
   })
@@ -685,4 +691,158 @@ describe('完全自动模式', () => {
     expect(broker.isAutoMode('session-1')).toBe(false)
     expect(broker.listGrants('session-1')).toEqual([])
   })
+})
+
+describe('remote interaction responses', () => {
+  const device = { id: 'dev-1', name: '我的手机' }
+
+  it('settles a pending approval with remote source and device', async () => {
+    const { broker, events, settled } = setup()
+    const pending = broker.handleHostRequest(createHostRequest('r1', 'approval', approvalPayload()))
+    expect(events.some((event) => event.type === 'interaction.requested')).toBe(true)
+    expect(broker.respondRemoteInteraction('r1', { kind: 'approval', decision: 'approve' }, device)).toBe(true)
+    const answer = (await pending) as ApprovalAnswer
+    expect(answer).toMatchObject({
+      decision: 'once',
+      source: 'remote',
+      remoteDevice: device,
+    })
+    expect(events.some((event) => event.type === 'interaction.resolved')).toBe(true)
+    expect(settled[0]).toMatchObject({
+      kind: 'approval',
+      verdict: 'approved',
+      source: 'remote',
+      remoteDevice: device,
+    })
+    // 远程审批不会授予本会话授权
+    expect(broker.listGrants('session-1')).toEqual([])
+  })
+
+  it('supports deny and ignores unknown, mismatched or repeated responses', async () => {
+    const { broker, settled } = setup()
+    const pending = broker.handleHostRequest(createHostRequest('r2', 'approval', approvalPayload()))
+    expect(broker.respondRemoteInteraction('unknown', { kind: 'approval', decision: 'approve' }, device)).toBe(false)
+    expect(broker.respondRemoteInteraction('r2', { kind: 'plan', decision: 'approve' }, device)).toBe(false)
+    expect(broker.respondRemoteInteraction('r2', { kind: 'approval', decision: 'deny' }, device)).toBe(true)
+    expect(await pending).toMatchObject({ decision: 'deny', source: 'remote' })
+    expect(settled[0]).toMatchObject({ verdict: 'denied', source: 'remote' })
+    expect(broker.respondRemoteInteraction('r2', { kind: 'approval', decision: 'approve' }, device)).toBe(false)
+  })
+
+  it('answers a pending ask_user question from a remote device', async () => {
+    const { broker, settled } = setup()
+    const pending = broker.handleHostRequest(createHostRequest('q1', 'askUser', askPayload()))
+    expect(broker.respondRemoteInteraction('q1', { kind: 'approval', decision: 'approve' }, device)).toBe(false)
+    expect(broker.respondRemoteInteraction('q1', { kind: 'ask_user', answers: [['React']] }, device)).toBe(true)
+    const answer = (await pending) as AskUserAnswer
+    expect(answer).toMatchObject({ answers: [['React']], source: 'remote', remoteDevice: device })
+    expect(settled[0]).toMatchObject({
+      kind: 'ask_user',
+      verdict: 'answered',
+      source: 'remote',
+      remoteDevice: device,
+      answers: [{ header: '框架', question: '用哪个框架？', picks: ['React'] }],
+    })
+    expect(broker.listGrants('session-1')).toEqual([])
+  })
+
+  it('approves or rejects a pending plan from a remote device', async () => {
+    const { broker, settled } = setup()
+    const pending = broker.handleHostRequest(createHostRequest('p1', 'planApproval', planPayload()))
+    expect(
+      broker.respondRemoteInteraction(
+        'p1',
+        { kind: 'plan', decision: 'reject', feedback: '别动配置文件' },
+        device,
+      ),
+    ).toBe(true)
+    const rejected = (await pending) as PlanAnswer
+    expect(rejected).toMatchObject({
+      decision: 'reject',
+      source: 'remote',
+      remoteDevice: device,
+      feedback: '别动配置文件',
+    })
+    expect(rejected.planId).toBeUndefined()
+    expect(broker.isPlanBypassed('session-1')).toBe(false)
+    expect(settled[0]).toMatchObject({
+      kind: 'plan',
+      verdict: 'denied',
+      source: 'remote',
+      remoteDevice: device,
+    })
+
+    const approvedPending = broker.handleHostRequest(createHostRequest('p2', 'planApproval', planPayload()))
+    expect(broker.respondRemoteInteraction('p2', { kind: 'plan', decision: 'approve' }, device)).toBe(true)
+    const approved = (await approvedPending) as PlanAnswer
+    expect(approved).toMatchObject({
+      decision: 'approve',
+      planId: 'p2',
+      source: 'remote',
+      remoteDevice: device,
+    })
+    expect(settled[1]).toMatchObject({
+      kind: 'plan',
+      verdict: 'approved',
+      source: 'remote',
+      remoteDevice: device,
+    })
+  })
+})
+
+describe('task-level auto decisions', () => {
+  it('consults decide before opening the dialog for approval, askUser and plan', async () => {
+    const calls: string[] = []
+    const { broker, events, settled } = setup({
+      decide: (request) => {
+        calls.push(request.method)
+        if (request.method === 'approval') return { answer: { decision: 'once', source: 'auto' } }
+        if (request.method === 'askUser') return { answer: { answers: [], source: 'auto' } }
+        if (request.method === 'planApproval') return { answer: { decision: 'approve', source: 'auto' } }
+        return null
+      },
+    })
+
+    expect(await broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))).toMatchObject({
+      decision: 'once',
+      source: 'auto',
+    })
+    expect(await broker.handleHostRequest(createHostRequest('q1', 'askUser', askPayload()))).toMatchObject({
+      answers: [],
+      source: 'auto',
+    })
+    expect(await broker.handleHostRequest(createHostRequest('p1', 'planApproval', planPayload()))).toMatchObject({
+      decision: 'approve',
+      planId: 'p1',
+      source: 'auto',
+    })
+
+    expect(calls).toEqual(['approval', 'askUser', 'planApproval'])
+    expect(broker.listPending()).toEqual([])
+    expect(events.some((event) => event.type === 'interaction.requested')).toBe(false)
+    expect(settled.map((item) => `${item.kind}:${item.source}:${item.verdict}`)).toEqual([
+      'approval:auto:approved',
+      'ask_user:auto:unanswered',
+      'plan:auto:approved',
+    ])
+  })
+
+  it('falls back to a pending dialog when decide returns null', async () => {
+    const { broker, events } = setup({ decide: () => null })
+    const pending = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))
+    expect(broker.listPending()).toHaveLength(1)
+    expect(events.some((event) => event.type === 'interaction.requested')).toBe(true)
+    broker.respond('a1', { decision: 'deny' })
+    await pending
+  })
+})
+
+it('includes the plan id when full-auto answers the plan gate', async () => {
+  const { broker, settled } = setup()
+  broker.setAutoMode('session-1', true)
+  const answer = (await broker.handleHostRequest(
+    createHostRequest('p1', 'planApproval', planPayload()),
+  )) as PlanAnswer
+  expect(answer).toMatchObject({ decision: 'approve', planId: 'p1', source: 'auto' })
+  expect(settled.at(-1)).toMatchObject({ kind: 'plan', verdict: 'approved', source: 'auto' })
 })

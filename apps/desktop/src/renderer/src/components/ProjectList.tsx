@@ -6,10 +6,11 @@ import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-s
 import type { ProjectInfo } from '@nioma/protocol'
 import { Tooltip, Menu, confirm, notify } from '../ui'
 import { useDismissLayer } from '../ui/hooks'
-import { ArchiveIcon, ChevronRightIcon, FolderIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
+import { ArchiveIcon, ChevronRightIcon, FolderIcon, PencilIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel } from '../lib/file-manager'
 import { ProjectCreateDialog } from './ProjectCreateDialog'
+import { RenameDialog } from './RenameDialog'
 import { ArchiveNotice, type ArchiveNoticeData } from './ArchiveNotice'
 import { pickActiveProject, splitProjects } from '../lib/project-groups'
 import { resolveRestoredProject } from '../lib/startup-restore'
@@ -51,6 +52,8 @@ export function ProjectList(): React.JSX.Element {
   const [archiveNotice, setArchiveNotice] = useState<ArchiveNoticeData | null>(null)
   /** 「创建空白项目」对话框：与「从已有文件夹创建」并列的另一个新建入口。 */
   const [createOpen, setCreateOpen] = useState(false)
+  /** 正在改名的项目；null 表示对话框关着。 */
+  const [renaming, setRenaming] = useState<ProjectInfo | null>(null)
   // 会话指示器本来就是全局派生的（后台会话的缓存持续更新），这里只是把同一份
   // 状态按项目汇总一层：切走项目后「执行中 / 待回复」依然在项目行上可见。
   const sessions = useAtomValue(sessionsAtom)
@@ -63,6 +66,12 @@ export function ProjectList(): React.JSX.Element {
   useEffect(() => {
     void refreshProjects()
   }, [refreshProjects])
+
+  // 手机端改名：主进程会把更新后的项目推过来，重拉列表让侧栏文字立刻跟着换。
+  useEffect(
+    () => window.nioma.projects.onRenamed(() => void refreshProjects()),
+    [refreshProjects],
+  )
 
   const { recent, archived: archivedList } = splitProjects(projects)
   // 归档入口在底部常驻，所以组内项目的最高优先级状态就标在那个入口上：归档只是
@@ -235,6 +244,16 @@ export function ProjectList(): React.JSX.Element {
               <FolderIcon />
             </button>
           </Tooltip>
+          <Tooltip label="重命名 · 只改显示名，手机端同步">
+            <button
+              type="button"
+              className="row-action project-rename"
+              aria-label={`重命名项目：${project.name}`}
+              onClick={() => setRenaming(project)}
+            >
+              <PencilIcon />
+            </button>
+          </Tooltip>
           <Tooltip label={archived ? '取消归档 · 放回最近列表' : '归档 · 收进下方归档组'}>
             <button
               type="button"
@@ -350,6 +369,19 @@ export function ProjectList(): React.JSX.Element {
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         onCreated={(project) => void handleCreated(project)}
+      />
+      <RenameDialog
+        open={renaming !== null}
+        title="重命名项目"
+        description="名称会显示在侧边栏与手机端；目录、授权与会话都不变。"
+        label="项目名称"
+        initialValue={renaming?.name ?? ''}
+        onClose={() => setRenaming(null)}
+        onRename={async (value) => {
+          if (!renaming) return
+          await window.nioma.projects.rename(renaming.id, value)
+          await refreshProjects()
+        }}
       />
     </section>
   )

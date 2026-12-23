@@ -696,6 +696,13 @@ const WRITE_COMMANDS = new Set([
 /** Wrappers that only pass the real command through. */
 const COMMAND_PREFIXES = new Set(['sudo', 'command', 'env', 'nohup', 'exec', 'time', 'doas'])
 
+/** 删除类命令：写点在父目录（unlink 改的是目录项），不能用文件本身的 access(W_OK) 探测。 */
+const DELETE_COMMANDS = new Set(['rm', 'unlink', 'rmdir'])
+
+function isDeleteCommand(command: string): boolean {
+  return DELETE_COMMANDS.has(primaryCommandWord(command))
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -745,7 +752,12 @@ export function findBlockedWriteScopes(
     // must not even reach the probe: `2>/dev/null` is not a write to /dev.
     if (isInsideAny(absolute, literals)) continue
     if (!commandWritesTo(command, raw)) continue
-    candidatesByPath.set(absolute, writeProbeCandidates(absolute))
+    // 删除命令只探测父目录：目标文件已存在时，access(W_OK) 仍可能为真，
+    // 但 unlink 需要“父目录写”权限，沙箱会拒绝。
+    candidatesByPath.set(
+      absolute,
+      isDeleteCommand(command) ? [writeProbeTarget(absolute)] : writeProbeCandidates(absolute),
+    )
   }
 
   if (candidatesByPath.size === 0) return []

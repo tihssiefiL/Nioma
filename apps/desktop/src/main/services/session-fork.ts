@@ -85,6 +85,12 @@ export async function forkSession(
   const sourceDir = sessionLog.dirFor(parent.id)
   const targetDir = sessionLog.dirFor(newId)
   const project = parent.mode === 'agent' ? store.getProject(parent.projectId) : undefined
+  // 同名分支要有序号才分得清：范围限定在同一项目、同一模式的会话里，
+  // 两个项目各有一条「修复 · 分支 1」互不影响。
+  const siblingTitles = store
+    .listAllSessions()
+    .filter((session) => session.projectId === parent.projectId && session.mode === parent.mode)
+    .map((session) => session.title)
 
   try {
     const { file } = await runtime.forkSession({
@@ -109,7 +115,7 @@ export async function forkSession(
       id: newId,
       projectId: parent.projectId,
       mode: parent.mode,
-      title: forkTitle(parent.title),
+      title: forkTitle(parent.title, siblingTitles),
       channelId: parent.channelId,
       modelId: parent.modelId,
       ...(parent.mcp ? { mcp: parent.mcp } : {}),
@@ -128,10 +134,39 @@ export async function forkSession(
   }
 }
 
-/** `标题 · 分支` — the sidebar needs to read as a branch without a rename. */
-function forkTitle(title: string): string {
-  const base = title.trim() || '会话'
-  return `${base} · 分支`
+/** `标题 · 分支 N` — 旁栏一眼看出是分支，同名分支靠序号区分。 */
+const BRANCH_SUFFIX = /^(.*?) · 分支(?: (\d+))?$/
+
+/**
+ * 新分支的标题：`<母标题> · 分支 <序号>`。
+ *
+ * 序号按同项目、同模式的已有标题接着数：母标题本身不算分支，第一个分支是 1；
+ * 从分支再分叉时先剥掉分支后缀再数，避免出现「标题 · 分支 1 · 分支 1」。
+ * 旧版无序号的分支标题（`标题 · 分支`）当作第 1 个，新分支从它后面接着排。
+ */
+export function forkTitle(title: string, siblingTitles: Iterable<string> = []): string {
+  const base = branchBase(title.trim() || '会话')
+  let max = 0
+  for (const sibling of siblingTitles) {
+    const number = branchNumber(base, sibling.trim())
+    if (number !== null && number > max) max = number
+  }
+  return `${base} · 分支 ${max + 1}`
+}
+
+/** 剥掉尾部的「· 分支 [N]」得到母标题；没有该后缀就是标题本身。 */
+function branchBase(title: string): string {
+  const match = BRANCH_SUFFIX.exec(title)
+  const base = match?.[1]?.trim()
+  return base ? base : title
+}
+
+/** 这条标题是否是 `base` 的分支，是则返回它的序号（无序号的老分支记 1）。 */
+function branchNumber(base: string, title: string): number | null {
+  const match = BRANCH_SUFFIX.exec(title)
+  if (!match || match[1]?.trim() !== base) return null
+  const parsed = match[2] === undefined ? 1 : Number.parseInt(match[2], 10)
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1
 }
 
 /** Already carries a stable `CODE:` prefix; wrapping it again would nest codes. */

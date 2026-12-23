@@ -1,11 +1,11 @@
 import { watch, type FSWatcher } from 'node:fs'
-import type { FileChangeNotice } from '@nioma/protocol'
+import type { FileChangeNotice, ProjectLinkedRoot } from '@nioma/protocol'
 import { IGNORED_DIRS } from './file-service'
 import { isFilesystemRoot } from './workspace'
 
 /**
- * 监听项目根目录，把磁盘上的变化（文件管理器删除/新增/改名、外部编辑器保存、切换分支）
- * 去抖后交给上层推给渲染层。
+ * 监听项目根目录（以及项目引用工作区的目录），把磁盘上的变化（文件管理器删除/
+ * 新增/改名、外部编辑器保存、切换分支）去抖后交给上层推给渲染层。
  *
  * 为什么需要它：目录树只在切换项目、应用内新建/导入/删除、Agent 一轮跑完时重拉，
  * 外部改动没有任何触发点，删掉的文件会一直留在树里。
@@ -27,9 +27,12 @@ const IGNORED_NAMES = new Set(['.DS_Store'])
 export interface WatchedProject {
   id: string
   root: string
+  /** 引用工作区：只监听目录引用；文件引用不产生目录变化通知。 */
+  linkedRoots?: ProjectLinkedRoot[]
 }
 
 interface WatchEntry {
+  id: string
   root: string
   watcher: FSWatcher
   /** 静默窗口结束时间：早于它的回调是重放事件，直接丢弃。 */
@@ -62,24 +65,36 @@ export class ProjectWatcher {
     private readonly armingMs: number = DEFAULT_ARMING_MS,
   ) {}
 
-  /** 让监听集合与项目列表一致：新项目开始监听，已删除或换了根目录的项目释放。 */
-  sync(projects: WatchedProject[]): void {
-    const wanted = new Map(projects.map((project) => [project.id, project.root]))
+  private key(id: string, root: string): string {
+    return `${id}\u0000${root}`
+  }
 
-    for (const [id, entry] of this.entries) {
-      if (wanted.get(id) !== entry.root) this.close(id)
+  /** 让监听集合与项目列表一致：项目根与引用目录各自一份监听，移除的释放。 */
+  sync(projects: WatchedProject[]): void {
+    const wanted = new Map<string, { id: string; root: string }>()
+
+    for (const project of projects) {
+      wanted.set(this.key(project.id, project.root), { id: project.id, root: project.root })
+      for (const link of project.linkedRoots ?? []) {
+        if (link.kind !== 'dir') continue
+        wanted.set(this.key(project.id, link.path), { id: project.id, root: link.path })
+      }
     }
 
-    for (const [id, root] of wanted) {
-      if (!this.entries.has(id)) this.open(id, root)
+    for (const [key, entry] of this.entries) {
+      if (!wanted.has(key) || wanted.get(key)?.root !== entry.root) this.close(key)
+    }
+
+    for (const [key, item] of wanted) {
+      if (!this.entries.has(key)) this.open(key, item.id, item.root)
     }
   }
 
   dispose(): void {
-    for (const id of [...this.entries.keys()]) this.close(id)
+    for (const key of [...this.entries.keys()]) this.close(key)
   }
 
-  private open(id: string, root: string): void {
+  private open(key: string, id: string, root: string): void {
     // 整个卷的递归监听不挂：项目根是盘符根时（用户直接把 C:\ 当项目打开），
     // 全盘事件会不停触发刷新，而每次刷新都要重新遍历一次目录树。
     if (isFilesystemRoot(root)) return
@@ -87,7 +102,7 @@ export class ProjectWatcher {
     let watcher: FSWatcher
     try {
       watcher = watch(root, { recursive: true, persistent: false }, (_event, filename) => {
-        this.record(id, filename === null ? null : String(filename))
+        this.record(key, filename === null ? null : String(filename))
       })
     } catch {
       // 根目录不可读（外置盘被拔掉、权限不足）：跳过监听比抛错到 UI 更有用。
@@ -95,8 +110,9 @@ export class ProjectWatcher {
     }
 
     // 目录被删除或移动后 watcher 会报错并失效；等下次 sync 再重新挂上。
-    watcher.on('error', () => this.close(id))
-    this.entries.set(id, {
+    watcher.on('error', () => this.close(key))
+    this.entries.set(key, {
+      id,
       root,
       watcher,
       armedAt: Date.now() + this.armingMs,
@@ -106,8 +122,8 @@ export class ProjectWatcher {
     })
   }
 
-  private record(id: string, filename: string | null): void {
-    const entry = this.entries.get(id)
+  private record(key: string, filename: string | null): void {
+    const entry = this.entries.get(key)
     if (!entry) return
     if (Date.now() < entry.armedAt) return
 
@@ -122,12 +138,12 @@ export class ProjectWatcher {
     if (entry.timer !== null) return
     entry.timer = setTimeout(() => {
       entry.timer = null
-      this.flush(id)
+      this.flush(key)
     }, this.debounceMs)
   }
 
-  private flush(id: string): void {
-    const entry = this.entries.get(id)
+  private flush(key: string): void {
+    const entry = this.entries.get(key)
     if (!entry) return
 
     const paths = [...entry.pending].slice(0, MAX_PATHS)
@@ -137,14 +153,14 @@ export class ProjectWatcher {
 
     // 只变在被忽略的目录里（node_modules、.git）：目录树不会因此改变，不打扰渲染层。
     if (paths.length === 0 && !unknown) return
-    this.emit({ projectId: id, paths })
+    this.emit({ projectId: entry.id, paths })
   }
 
-  private close(id: string): void {
-    const entry = this.entries.get(id)
+  private close(key: string): void {
+    const entry = this.entries.get(key)
     if (!entry) return
 
-    this.entries.delete(id)
+    this.entries.delete(key)
     if (entry.timer !== null) clearTimeout(entry.timer)
     try {
       entry.watcher.close()

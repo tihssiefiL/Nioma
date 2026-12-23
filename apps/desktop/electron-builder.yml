@@ -27,12 +27,22 @@ npmRebuild: false
 # 否则运行时既加载失败，也无法执行辅助程序。
 asarUnpack:
   - node_modules/node-pty/**
+  # @number0/iroh 通过 NAPI 加载原生库（含 @number0/iroh-<platform> 子包），
+  # 留在 app.asar 内无法 dlopen，必须解包到 app.asar.unpacked。
+  - node_modules/@number0/**
 
 win:
   target:
     - nsis
   # electron-builder 会把 1024×1024 的 PNG 自动转成 ICO，不需要单独维护 .ico。
   icon: build/icon.png
+  # 在 macOS 上 dist:win 时，bun 只安装了宿主平台的原生包；Windows 原生包由
+  # scripts/fetch-iroh-native.ts 预先下载到 node_modules，这里显式加入 Windows 包。
+  files:
+    - from: node_modules/@number0/iroh-win32-x64-msvc
+      to: node_modules/@number0/iroh-win32-x64-msvc
+    - from: node_modules/@number0/iroh-win32-arm64-msvc
+      to: node_modules/@number0/iroh-win32-arm64-msvc
 
 nsis:
   # 辅助式安装器：可选目录、能看到进度，便于在验证机上反复装卸。

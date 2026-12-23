@@ -10,11 +10,13 @@ import {
 import { basename, dirname, join } from 'node:path'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
-import { toReal, isFilesystemRoot, type WorkspaceGrant } from './workspace'
+import { isFilesystemRoot, type WorkspaceGrant } from './workspace'
+import { workspaceGrants } from './project-workspace'
 import { normalizeMcpSessionChoice } from '@nioma/protocol'
 import type {
   ChildWriteScope,
   McpSessionChoice,
+  ProjectLinkedRoot,
   SessionFlow,
   SessionInfo,
   SessionMode,
@@ -33,6 +35,8 @@ export interface ProjectRecord {
   lastSessionId?: string
   /** 引用的库技能名（激活层，不复制实体）；悬空名运行时跳过、UI 标缺失。 */
   skillRefs?: string[]
+  /** 项目引用的外部工作区（不复制内容）；mode 决定只读或已人工授权读写。 */
+  linkedRoots?: ProjectLinkedRoot[]
   /** 手动归档标记；缺省等同未归档（项目不走自动归档规则）。 */
   archived?: boolean
 }
@@ -405,6 +409,24 @@ export class ProjectSessionStore {
     return next
   }
 
+  /**
+   * 改项目显示名：只动名字，不碰 root，也不碰 updatedAt。
+   *
+   * 目录、授权、会话都跟着项目 id 走，改名不影响它们；项目侧的时间记的是
+   * 「最后一次真实活动」（决定默认选中哪个项目），改个名字不该让它变新。
+   */
+  renameProject(id: string, name: string): ProjectRecord {
+    const project = this.getProject(id)
+    if (!project) throw new Error('项目不存在')
+    const next: ProjectRecord = { ...project, name: normalizeDisplayName(name, PROJECT_NAME_MAX, '项目名称') }
+    this.data = {
+      ...this.data,
+      projects: this.data.projects.map((item) => (item.id === id ? next : item)),
+    }
+    this.flush()
+    return next
+  }
+
   updateSession(
     id: string,
     patch: Partial<
@@ -429,6 +451,28 @@ export class ProjectSessionStore {
       projects: this.data.projects.map((project) =>
         project.id === session.projectId ? { ...project, updatedAt: now } : project,
       ),
+    }
+    this.flush()
+    return next
+  }
+
+  /**
+   * 改会话名称：只改标签，不碰 updatedAt。
+   *
+   * 侧栏顺序和相对时间读的是 updatedAt（「最后一次对话活动」）；改名如果把它
+   * 推到当下，行会跳到最前并显示「刚刚」，用户改个名就把记录顶到最新是假信息。
+   * 分叉出来的分支改名后不再自动带序号，下次分叉按已有标题编号（见 session-fork）。
+   */
+  renameSession(id: string, title: string): SessionRecord {
+    const session = this.getSession(id)
+    if (!session) throw new Error('会话不存在')
+    const next: SessionRecord = {
+      ...session,
+      title: normalizeDisplayName(title, SESSION_TITLE_MAX, '会话名称'),
+    }
+    this.data = {
+      ...this.data,
+      sessions: this.data.sessions.map((item) => (item.id === id ? next : item)),
     }
     this.flush()
     return next
@@ -473,6 +517,24 @@ export class ProjectSessionStore {
 
     const next = [...new Set(names.map((name) => name.trim()).filter(Boolean))].sort()
     const record: ProjectRecord = { ...project, skillRefs: next, updatedAt: Date.now() }
+    this.data = {
+      ...this.data,
+      projects: this.data.projects.map((item) => (item.id === projectId ? record : item)),
+    }
+    this.flush()
+    return record
+  }
+
+  /** 替换项目引用工作区列表（只改引用记录，不碰磁盘文件）。 */
+  setLinkedRoots(projectId: string, linkedRoots: ProjectLinkedRoot[]): ProjectRecord {
+    const project = this.getProject(projectId)
+    if (!project) throw new Error('项目不存在')
+
+    const record: ProjectRecord = {
+      ...project,
+      ...(linkedRoots.length > 0 ? { linkedRoots } : { linkedRoots: undefined }),
+      updatedAt: Date.now(),
+    }
     this.data = {
       ...this.data,
       projects: this.data.projects.map((item) => (item.id === projectId ? record : item)),
@@ -526,6 +588,7 @@ export class ProjectSessionStore {
         ? raw.projects.map((project) => ({
             ...project,
             skillRefs: sanitizeNameList((project as ProjectRecord).skillRefs),
+            linkedRoots: sanitizeLinkedRoots((project as ProjectRecord).linkedRoots),
           }))
         : [],
       sessions: (Array.isArray(raw.sessions) ? raw.sessions : []).map((session) => {
@@ -695,15 +758,62 @@ function sanitizeNameList(value: unknown): string[] | undefined {
   return names.length > 0 ? names : undefined
 }
 
+/** 会话标题与项目名称的长度上限：侧栏一行放不下更长的名字，也不该让它撑破布局。 */
+const SESSION_TITLE_MAX = 60
+const PROJECT_NAME_MAX = 60
+
+/**
+ * 用户手输的显示名（会话标题 / 项目名称）：压空白、去首尾、限长。
+ *
+ * 空名字直接拒绝而不是默默回退：这是用户主动提交的对话框，静默改成别的名字
+ * 比报错更让人摸不着头脑。
+ */
+function normalizeDisplayName(value: unknown, max: number, field: string): string {
+  const collapsed = typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : ''
+  if (!collapsed) throw new Error(`${field}不能为空`)
+  if (collapsed.length > max) throw new Error(`${field}不能超过 ${max} 个字符`)
+  return collapsed
+}
+
+/** 引用工作区列表的读取清洗：逐项校验字段、去重；非法输入当没写过。 */
+function sanitizeLinkedRoots(value: unknown): ProjectLinkedRoot[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const result: ProjectLinkedRoot[] = []
+  const seen = new Set<string>()
+
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null) continue
+    const raw = item as Partial<ProjectLinkedRoot>
+    if (typeof raw.id !== 'string' || !raw.id) continue
+    if (typeof raw.path !== 'string' || !raw.path) continue
+    if (typeof raw.name !== 'string' || !raw.name) continue
+    if (raw.kind !== 'dir' && raw.kind !== 'file') continue
+    if (raw.mode !== 'read' && raw.mode !== 'write') continue
+    if (typeof raw.addedAt !== 'number' || !Number.isFinite(raw.addedAt)) continue
+    if (
+      raw.authorizedAt !== undefined &&
+      (typeof raw.authorizedAt !== 'number' || !Number.isFinite(raw.authorizedAt))
+    ) {
+      continue
+    }
+    if (seen.has(raw.path)) continue
+    seen.add(raw.path)
+    result.push({
+      id: raw.id,
+      path: raw.path,
+      name: raw.name,
+      kind: raw.kind,
+      mode: raw.mode,
+      addedAt: raw.addedAt,
+      ...(raw.authorizedAt !== undefined ? { authorizedAt: raw.authorizedAt } : {}),
+    })
+  }
+
+  return result.length > 0 ? result : undefined
+}
+
 export function projectGrants(project: ProjectRecord): WorkspaceGrant[] {
-  return [
-    {
-      root: toReal(project.root),
-      mode: 'write',
-      source: 'project',
-      grantedAt: project.createdAt,
-    },
-  ]
+  return workspaceGrants(project)
 }
 
 /** Auto-title a fresh session from its first user input. */

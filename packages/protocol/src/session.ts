@@ -3,7 +3,7 @@ import type { TurnDeliverable } from './deliverable'
 import type { AttachmentInfo } from './attachment'
 import type { PickedElementRef } from './page'
 import type { SelectionQuote } from './quote'
-import type { InteractionSource } from './interaction'
+import type { InteractionSource, RemoteApprovalDevice } from './interaction'
 import type { SessionMode } from './project'
 import type { ToolStep, Usage } from './runtime'
 
@@ -167,6 +167,8 @@ export interface TurnInteraction {
   plan?: TurnPlan
   /** 提问事实（`kind: 'ask_user'`）：留住问题与用户的选择。 */
   answers?: TurnAskAnswer[]
+  /** 远程审批来源设备（`source: 'remote'`）。 */
+  remoteDevice?: RemoteApprovalDevice
   at: number
 }
 
@@ -190,6 +192,8 @@ export const SESSION_IPC = {
   /** Reasoning body of one turn; loaded only when the user expands it. */
   THINKING: 'session:thinking',
   SET_CHANNEL: 'session:setChannel',
+  /** 改会话显示名：只改标签，不影响顺序、归档与相对时间。 */
+  RENAME: 'session:rename',
   /** Bind this session's MCP usage (off / auto / picked servers). */
   SET_MCP: 'session:setMcp',
   /** 绑定对话显式指定的技能（强信号，非白名单）；仅 Agent 会话，下一轮生效。 */
@@ -231,6 +235,10 @@ export const SESSION_PUSH = {
   TODOS_CHANGED: 'session:todosChanged',
   /** 本会话的步骤进度变了（Agent 工具或另一个窗口）；只推聚合值，展开时再拉全量。 */
   TASK_PROGRESS: 'session:taskProgress',
+  /** 会话记录变了（改名 / 星标 / 归档，桌面窗口或已配对手机）：带更新后的完整会话。 */
+  UPDATED: 'session:updated',
+  /** 会话被移除（桌面窗口或已配对手机）；带被移除的会话 id（含级联子会话）。 */
+  REMOVED: 'session:removed',
 } as const
 
 export type RevertConflictReason = 'modified' | 'missing' | 'unverified' | 'backup-missing'

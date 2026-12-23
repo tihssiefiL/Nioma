@@ -76,6 +76,7 @@ describe('buildSectionGroups', () => {
       'terminal',
       'mcp',
       'worker',
+      'remote',
       'memory',
       'skills',
       'experts',

@@ -79,6 +79,8 @@ import type {
   UsageSummary,
   UpdateCheckResult,
   UpdateDownloadPush,
+  LinkedRootCandidate,
+  LinkedRootMode,
   ProjectCreateInput,
   ProjectInfo,
   StoreRebuildCandidate,
@@ -137,6 +139,8 @@ import type {
   UiBootstrap,
   UiPrefs,
   UiPrefsPatch,
+  RemoteConfigSnapshot,
+  RemotePairingConfirmInput,
   WorkerAccessSnapshot,
   WorkerClient,
   WorkerConfigSnapshot,
@@ -362,6 +366,16 @@ declare global {
         onAccess(listener: (snapshot: WorkerAccessSnapshot) => void): () => void
         onChanged(listener: () => void): () => void
       }
+      remote: {
+        status(): Promise<RemoteConfigSnapshot>
+        saveConfig(config: unknown): Promise<RemoteConfigSnapshot>
+        startPairing(): Promise<RemoteConfigSnapshot>
+        cancelPairing(): Promise<RemoteConfigSnapshot>
+        confirmPairing(input: RemotePairingConfirmInput): Promise<RemoteConfigSnapshot>
+        revokeDevice(deviceId: string): Promise<RemoteConfigSnapshot>
+        renameDevice(deviceId: string, name: string): Promise<RemoteConfigSnapshot>
+        onChanged(listener: () => void): () => void
+      }
       session: {
         list(): Promise<SessionInfo[]>
         create(input?: SessionCreateInput): Promise<SessionInfo>
@@ -402,6 +416,12 @@ declare global {
         setArchived(sessionId: string, archived: boolean): Promise<SessionInfo>
         /** 星标 / 取消星标；纯标记，不影响顺序与归档。 */
         setStarred(sessionId: string, starred: boolean): Promise<SessionInfo>
+        /** 改会话显示名；只改标签，不影响顺序与归档。 */
+        rename(sessionId: string, title: string): Promise<SessionInfo>
+        /** 会话记录变了（改名 / 星标 / 归档，本窗口、另一窗口或已配对手机）。 */
+        onUpdated(listener: (session: SessionInfo) => void): () => void
+        /** 会话被移除（含级联子会话），带被移除的 id。 */
+        onRemoved(listener: (notice: { removed: string[] }) => void): () => void
         revert(
           sessionId: string,
           turnId: string,
@@ -450,6 +470,20 @@ declare global {
         /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
         setSkillRefs(id: string, names: string[]): Promise<ProjectInfo>
         setArchived(id: string, archived: boolean): Promise<ProjectInfo>
+        /** 改项目显示名；只改名字，目录、授权与会话不变。 */
+        rename(id: string, name: string): Promise<ProjectInfo>
+        /** 项目被改名（本窗口或已配对手机）：更新后的项目记录。 */
+        onRenamed(listener: (project: ProjectInfo) => void): () => void
+        /** 校验待引用的外部路径，返回候选清单（不落盘）。 */
+        inspectLinks(id: string, paths: string[]): Promise<LinkedRootCandidate[]>
+        /** 原生选择器选文件或文件夹作为引用候选；取消返回空数组。 */
+        pickLinks(id: string, kind: 'file' | 'dir'): Promise<LinkedRootCandidate[]>
+        /** 用户确认后加入项目引用；mode=write 即人工授权读写。 */
+        addLinks(id: string, paths: string[], mode: LinkedRootMode): Promise<ProjectInfo>
+        /** 切换引用权限：只读 / 授权读写。 */
+        setLinkMode(id: string, linkId: string, mode: LinkedRootMode): Promise<ProjectInfo>
+        /** 移除引用（不删除磁盘文件）。 */
+        removeLink(id: string, linkId: string): Promise<ProjectInfo>
       }
       storeRecovery: {
         status(): Promise<StoreRecoveryStatus>

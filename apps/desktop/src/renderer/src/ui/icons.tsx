@@ -159,6 +159,16 @@ export function ChildSessionIcon({ className }: { className?: string }): React.J
   )
 }
 
+/** 重命名：铅笔。悬停行时与归档 / 移除并排。 */
+export function PencilIcon({ className }: { className?: string }): React.JSX.Element {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" strokeWidth="1.9" {...base} className={className} aria-hidden="true">
+      <path d="M4 20h4.2L19 9.2l-4.2-4.2L4 15.8Z" />
+      <path d="m14.8 5 4.2 4.2" />
+    </svg>
+  )
+}
+
 /** 分叉：主干在下、上下两条叉路，用来标记「从另一段对话复制而来」。 */
 export function BranchIcon({ className }: { className?: string }): React.JSX.Element {
   return (

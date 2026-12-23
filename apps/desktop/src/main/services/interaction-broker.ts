@@ -7,8 +7,10 @@ import type {
   HostRequest,
   InteractionRequest,
   InteractionSource,
+  RemoteInteractionResponse,
   PlanAnswer,
   PlanPayload,
+  RemoteApprovalDevice,
   SessionGrant,
   TurnAskAnswer,
 } from '@nioma/protocol'
@@ -64,6 +66,8 @@ export interface SettledInteraction {
   plan?: TurnPlan
   /** 提问事实（`kind: 'ask_user'`）：问题与用户的选择配对保存。 */
   answers?: TurnAskAnswer[]
+  /** 远程交互来源设备（`source: 'remote'`）。 */
+  remoteDevice?: RemoteApprovalDevice
   /** Time the dialog was open before it settled. */
   waitedMs?: number
   at: number
@@ -131,6 +135,8 @@ export class InteractionBroker {
         }, answer)
         return answer
       }
+      const auto = this.autoDecide(request)
+      if (auto) return auto.answer
       return this.requestApproval(request.id, request.payload)
     }
     if (request.method === 'askUser') {
@@ -145,11 +151,13 @@ export class InteractionBroker {
         }, answer)
         return answer
       }
+      const auto = this.autoDecide(request)
+      if (auto) return auto.answer
       return this.requestAskUser(request.id, request.payload)
     }
     if (request.method === 'planApproval') {
       if (this.isAutoMode(request.payload.sessionId)) {
-        const answer: PlanAnswer = { decision: 'approve', source: 'auto' }
+        const answer: PlanAnswer = { decision: 'approve', planId: request.id, source: 'auto' }
         this.reportAuto({
           interactionId: request.id,
           kind: 'plan',
@@ -157,14 +165,35 @@ export class InteractionBroker {
         }, answer)
         return answer
       }
+      const auto = this.autoDecide(request)
+      if (auto) return auto.answer
       return this.requestPlan(request.id, request.payload)
     }
-    const decided = this.decide?.(request)
-    if (decided) {
-      this.reportDecided(request, decided.answer)
-      return decided.answer
-    }
     throw new Error(`InteractionBroker cannot handle host method: ${request.method}`)
+  }
+
+  /** 任务级自动裁决（如外部接管的 restricted_auto）：命中就不弹层，只落一条自动事实。 */
+  private autoDecide(request: HostRequest): { answer: unknown } | null {
+    const decided = this.decide?.(request)
+    if (!decided) return null
+    // 方案门禁靠 answer.planId 解锁（plan-tools 只在带 planId 时登记已批准）。
+    // 自动路径没有 pending 交互，必须在这里补上，否则 write 会一直 PLAN_REQUIRED。
+    if (request.method === 'planApproval') {
+      const raw = decided.answer
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        ((raw as { decision?: unknown }).decision === 'approve' ||
+          (raw as { decision?: unknown }).decision === 'skip-session') &&
+        !(raw as { planId?: unknown }).planId
+      ) {
+        const normalized = { ...(raw as Record<string, unknown>), planId: request.id }
+        this.reportDecided(request, normalized)
+        return { answer: normalized }
+      }
+    }
+    this.reportDecided(request, decided.answer)
+    return decided
   }
 
   /** 任务级策略自动裁决的事后审计：与完全自动模式同形，但由策略而非用户授权触发。 */
@@ -380,6 +409,57 @@ export class InteractionBroker {
     return true
   }
 
+  /**
+   * 远程交互回应（审批 / 提问 / 方案）：只接受已在等待的同类交互，
+   * 不改写交互内容，也不授予本会话授权；来源记为 remote + 设备。
+   * 返回是否真的裁决了一条待处理交互（项已失效/已由另一端处理时返回 false）。
+   */
+  respondRemoteInteraction(
+    interactionId: string,
+    response: RemoteInteractionResponse,
+    device: RemoteApprovalDevice,
+  ): boolean {
+    const pending = this.pending.get(interactionId)
+    if (!pending || !response || pending.request.kind !== response.kind) return false
+    if (response.kind === 'approval') {
+      if (response.decision !== 'approve' && response.decision !== 'deny') return false
+      const answer: ApprovalAnswer = {
+        decision: response.decision === 'approve' ? 'once' : 'deny',
+        source: 'remote',
+        remoteDevice: { id: device.id, name: device.name },
+      }
+      this.finish(pending, answer)
+      return true
+    }
+    if (response.kind === 'plan') {
+      if (response.decision !== 'approve' && response.decision !== 'reject') return false
+      const feedback = typeof response.feedback === 'string' ? response.feedback.trim().slice(0, 1000) : ''
+      const answer: PlanAnswer = {
+        decision: response.decision,
+        ...(response.decision === 'approve' ? { planId: pending.request.interactionId } : {}),
+        source: 'remote',
+        remoteDevice: { id: device.id, name: device.name },
+        ...(feedback ? { feedback } : {}),
+      }
+      this.finish(pending, answer)
+      return true
+    }
+    const rows = response.answers
+    if (
+      !Array.isArray(rows) ||
+      !rows.every((row) => Array.isArray(row) && row.every((item) => typeof item === 'string'))
+    ) {
+      return false
+    }
+    const answer: AskUserAnswer = {
+      answers: rows.map((row) => row.map((item) => item.slice(0, 2000))),
+      source: 'remote',
+      remoteDevice: { id: device.id, name: device.name },
+    }
+    this.finish(pending, answer)
+    return true
+  }
+
   /** Resolve every pending interaction of a run (stop/cancel/finish). */
   cancelRun(runId: string): void {
     for (const pending of [...this.pending.values()]) {
@@ -560,7 +640,8 @@ export class InteractionBroker {
     const source: InteractionSource = answer.source ?? 'user'
 
     if (request.kind === 'approval') {
-      const decision = (answer as ApprovalAnswer).decision
+      const approvalAnswer = answer as ApprovalAnswer
+      const decision = approvalAnswer.decision
       try {
         this.onSettled({
           sessionId: request.approval.sessionId,
@@ -572,6 +653,7 @@ export class InteractionBroker {
           tool: request.approval.toolName,
           ruleId: request.approval.rule.id,
           ruleTitle: request.approval.rule.title,
+          ...(approvalAnswer.remoteDevice ? { remoteDevice: approvalAnswer.remoteDevice } : {}),
           waitedMs: Math.max(0, at - openedAt),
           at,
         })
@@ -593,6 +675,7 @@ export class InteractionBroker {
           verdict: approved ? 'approved' : 'denied',
           source,
           plan: toTurnPlan(request.plan),
+          ...((answer as PlanAnswer).remoteDevice ? { remoteDevice: (answer as PlanAnswer).remoteDevice } : {}),
           waitedMs: Math.max(0, at - openedAt),
           at,
         })
@@ -615,6 +698,9 @@ export class InteractionBroker {
           request.askUser.questions,
           (answer as AskUserAnswer).answers ?? [],
         ),
+        ...((answer as AskUserAnswer).remoteDevice
+          ? { remoteDevice: (answer as AskUserAnswer).remoteDevice }
+          : {}),
         waitedMs: Math.max(0, at - openedAt),
         at,
       })

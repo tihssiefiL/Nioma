@@ -2,9 +2,9 @@ import { useFolderTarget } from '../lib/folder-reveal'
 import { panelDrag } from '../lib/composer-files'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
-import type { FileNode } from '@nioma/protocol'
+import type { FileNode, LinkedRootCandidate } from '@nioma/protocol'
 import { MAX_REFERENCES } from '@nioma/protocol'
-import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
+import { activeProjectIdAtom, projectsAtom, refreshProjectsAtom } from '../atoms/project-atoms'
 import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
 import {
   activatePreviewTabAtom,
@@ -83,6 +83,9 @@ export function FilesTab(): React.JSX.Element {
   const [newPath, setNewPath] = useState('')
   const [fileBusy, setFileBusy] = useState(false)
   const [dropActive, setDropActive] = useState(false)
+  /** 引用授权确认框的候选清单；null 表示未打开。 */
+  const [linkCandidates, setLinkCandidates] = useState<LinkedRootCandidate[] | null>(null)
+  const refreshProjects = useSetAtom(refreshProjectsAtom)
   /** 重命名 / 移动对话框：目标原路径与编辑中的相对路径。 */
   const [moveTarget, setMoveTarget] = useState<string | null>(null)
   const [moveValue, setMoveValue] = useState('')
@@ -228,30 +231,110 @@ export function FilesTab(): React.JSX.Element {
     }
   }
 
-  async function importFiles(): Promise<void> {
+  /** 原生选择器选文件/文件夹 → 打开引用授权确认框（不落盘）。 */
+  async function referencePick(kind: 'file' | 'dir'): Promise<void> {
     if (!project || fileBusy) return
     setFileBusy(true)
     try {
-      const imported = await window.nioma.files.import(project.id)
-      if (imported.length > 0) setRefreshAt(Date.now())
+      const candidates = await window.nioma.projects.pickLinks(project.id, kind)
+      if (candidates.length > 0) setLinkCandidates(candidates)
     } catch (cause) {
-      notify.error({ title: '导入文件失败', description: formatIpcError(cause) })
+      notify.error({ title: '选择引用路径失败', description: formatIpcError(cause) })
     } finally {
       setFileBusy(false)
     }
   }
 
-  async function importFolders(): Promise<void> {
-    if (!project || fileBusy) return
+  /** 确认框中的引用：只读或授权读写。授权写必须用户点按钮并再次确认。 */
+  async function confirmLinks(mode: 'read' | 'write'): Promise<void> {
+    if (!project || fileBusy || linkCandidates === null) return
+    const paths = linkCandidates.filter((item) => item.status === 'ok').map((item) => item.path)
+    if (paths.length === 0) return
+    if (mode === 'write') {
+      const confirmed = await confirm({
+        title: '授权读写？',
+        content:
+          'Agent 将可以创建、修改、删除以下路径下的文件，改动会被记录并支持撤销：\n' +
+          paths.join('\n'),
+        okText: '授权读写',
+      })
+      if (!confirmed) return
+    }
     setFileBusy(true)
     try {
-      const imported = await window.nioma.files.importDir(project.id)
-      if (imported.length > 0) {
-        setExpanded((previous) => new Set([...previous, ...imported]))
-        setRefreshAt(Date.now())
-      }
+      await window.nioma.projects.addLinks(project.id, paths, mode)
+      await refreshProjects()
+      setLinkCandidates(null)
+      setRefreshAt(Date.now())
+      notify.success({
+        title: mode === 'write' ? `已引用并授权读写 ${paths.length} 项` : `已引用 ${paths.length} 项（只读）`,
+      })
     } catch (cause) {
-      notify.error({ title: '导入文件夹失败', description: formatIpcError(cause) })
+      notify.error({ title: '引用失败', description: formatIpcError(cause) })
+    } finally {
+      setFileBusy(false)
+    }
+  }
+
+  /** 保留旧的复制语义：把候选路径复制进项目根。 */
+  async function copyLinksInProject(): Promise<void> {
+    if (!project || fileBusy || linkCandidates === null) return
+    const paths = linkCandidates.filter((item) => item.status === 'ok').map((item) => item.path)
+    if (paths.length === 0) return
+    setFileBusy(true)
+    try {
+      await window.nioma.files.importPaths(project.id, paths)
+      setLinkCandidates(null)
+      setRefreshAt(Date.now())
+    } catch (cause) {
+      notify.error({ title: '复制进项目失败', description: formatIpcError(cause) })
+    } finally {
+      setFileBusy(false)
+    }
+  }
+
+  async function changeLinkMode(linkId: string, mode: 'read' | 'write', name = ''): Promise<void> {
+    if (!project || fileBusy) return
+    if (mode === 'write') {
+      const confirmed = await confirm({
+        title: '授权读写？',
+        content: `Agent 将可以创建、修改、删除引用「${name || linkId}」下的文件，改动会被记录并支持撤销。`,
+        okText: '授权读写',
+      })
+      if (!confirmed) return
+    }
+    setFileBusy(true)
+    try {
+      await window.nioma.projects.setLinkMode(project.id, linkId, mode)
+      await refreshProjects()
+      setRefreshAt(Date.now())
+    } catch (cause) {
+      notify.error({ title: '修改引用权限失败', description: formatIpcError(cause) })
+    } finally {
+      setFileBusy(false)
+    }
+  }
+
+  async function removeLink(linkId: string, name: string, linkPath: string): Promise<void> {
+    if (!project || fileBusy) return
+    const confirmed = await confirm({
+      title: '移除引用？',
+      content: `只移除引用「${name}」，不会删除磁盘上的文件：\n${linkPath}`,
+      tone: 'danger',
+      okText: '移除引用',
+    })
+    if (!confirmed) return
+    setFileBusy(true)
+    try {
+      await window.nioma.projects.removeLink(project.id, linkId)
+      prunePreviews(
+        (tab) =>
+          !(tab.kind === 'project' && tab.projectId === project.id && tab.path?.startsWith(linkPath)),
+      )
+      await refreshProjects()
+      setRefreshAt(Date.now())
+    } catch (cause) {
+      notify.error({ title: '移除引用失败', description: formatIpcError(cause) })
     } finally {
       setFileBusy(false)
     }
@@ -302,15 +385,12 @@ export function FilesTab(): React.JSX.Element {
 
     setFileBusy(true)
     try {
-      const imported = await window.nioma.files.importPaths(project.id, paths)
-      if (imported.length > 0) {
-        setExpanded((previous) => new Set([...previous, ...imported]))
-        setRefreshAt(Date.now())
-      }
+      const candidates = await window.nioma.projects.inspectLinks(project.id, paths)
+      if (candidates.length > 0) setLinkCandidates(candidates)
     } catch (cause) {
       const message = formatIpcError(cause)
       const hint = /EPERM|EACCES/.test(message) ? wechatDropHint(message, true) : undefined
-      notify.error({ title: '导入失败', description: hint ?? message })
+      notify.error({ title: '引用失败', description: hint ?? message })
     } finally {
       setFileBusy(false)
     }
@@ -446,8 +526,60 @@ export function FilesTab(): React.JSX.Element {
     }
   }
 
-  function renderNodes(nodes: FileNode[], depth: number): React.JSX.Element[] {
+  function renderNodes(
+    nodes: FileNode[],
+    depth: number,
+    linkRoot?: { id: string; mode: 'read' | 'write'; name: string; available: boolean },
+  ): React.JSX.Element[] {
     return nodes.map((node) => {
+      const linkCtx = node.linkId
+        ? {
+            id: node.linkId,
+            mode: node.linkMode ?? 'read',
+            name: node.name,
+            available: node.linkAvailable !== false,
+          }
+        : linkRoot
+      const readOnlyLink = linkCtx?.mode === 'read' || linkCtx?.available === false
+
+      const linkBadge = node.linkId ? (
+        <span
+          className={[
+            'tree-link-badge',
+            node.linkAvailable === false ? 'missing' : node.linkMode === 'write' ? 'write' : 'read',
+          ].join(' ')}
+          title={node.linkAvailable === false ? '引用路径不存在' : node.linkMode === 'write' ? '已授权读写' : '只读引用'}
+        >
+          {node.linkAvailable === false ? '路径不存在' : node.linkMode === 'write' ? '读写' : '只读'}
+        </span>
+      ) : null
+
+      const linkMenuItems = node.linkId
+        ? [
+            ...(node.linkMode === 'write'
+              ? [
+                  {
+                    id: 'link-readonly',
+                    label: '改为只读',
+                    onSelect: () => void changeLinkMode(node.linkId as string, 'read'),
+                  },
+                ]
+              : [
+                  {
+                    id: 'link-write',
+                    label: '授权读写…',
+                    onSelect: () => void changeLinkMode(node.linkId as string, 'write', node.name),
+                  },
+                ]),
+            {
+              id: 'link-remove',
+              label: '移除引用',
+              danger: true,
+              onSelect: () => void removeLink(node.linkId as string, node.name, node.path),
+            },
+          ]
+        : []
+
       if (node.type === 'dir') {
         const open = expanded.has(node.path)
         return (
@@ -468,6 +600,7 @@ export function FilesTab(): React.JSX.Element {
                 <FileIcon name={node.name} isDir open={open} />
                 <span className="tree-caret">{open ? '▾' : '▸'}</span>
                 <span className="tree-name">{node.name}</span>
+                {linkBadge}
               </button>
               <Menu
                 label={`${node.name} 的更多操作`}
@@ -477,6 +610,8 @@ export function FilesTab(): React.JSX.Element {
                   {
                     id: 'terminal',
                     label: '在此打开终端',
+                    disabled: readOnlyLink,
+                    ...(readOnlyLink ? { hint: '只读引用不能在其中执行命令' } : {}),
                     onSelect: () => {
                       if (projectId) void createTerminalTab(projectId, { cwdRel: node.path })
                     },
@@ -486,10 +621,11 @@ export function FilesTab(): React.JSX.Element {
                     label: fileManagerLabel('dir'),
                     onSelect: () => void openInFileManager(node.path),
                   },
+                  ...linkMenuItems,
                 ]}
               />
             </div>
-            {open ? renderNodes(node.children ?? [], depth + 1) : null}
+            {open ? renderNodes(node.children ?? [], depth + 1, linkCtx) : null}
           </div>
         )
       }
@@ -516,6 +652,7 @@ export function FilesTab(): React.JSX.Element {
           >
             <FileIcon name={node.name} isDir={false} />
             <span className="tree-name" data-git={changes.get(node.path)?.state}>{node.name}</span>
+            {linkBadge}
           </button>
           <Menu
             label={`${node.name} 的更多操作`}
@@ -525,7 +662,7 @@ export function FilesTab(): React.JSX.Element {
               { id: 'open', label: '用系统程序打开', onSelect: () => void openWithSystem(node.path) },
               {
                 id: 'blame', label: '查看行历史（Blame）',
-                disabled: !projectId || !git?.status.repo.isRepo || changes.get(node.path)?.state === 'untracked',
+                disabled: !projectId || !git?.status.repo.isRepo || changes.get(node.path)?.state === 'untracked' || linkCtx !== undefined,
                 onSelect: async () => {
                   if (!projectId) return
                   try {
@@ -537,7 +674,9 @@ export function FilesTab(): React.JSX.Element {
               {
                 id: 'terminal',
                 label: '在此打开终端',
-                hint: '以文件所在目录作为新标签的初始目录',
+                disabled: readOnlyLink,
+                ...(readOnlyLink ? { hint: '只读引用不能在其中执行命令' } : {}),
+                ...(readOnlyLink ? {} : { hint: '以文件所在目录作为新标签的初始目录' }),
                 onSelect: () => {
                   if (!projectId) return
                   const index = node.path.lastIndexOf('/')
@@ -564,13 +703,22 @@ export function FilesTab(): React.JSX.Element {
                 hint: '仅 Agent 会话且已绑定项目时可用',
                 onSelect: () => referenceInComposer(node.path),
               },
-              { id: 'move', label: '重命名 / 移动…', onSelect: () => startMove(node.path) },
+              {
+                id: 'move',
+                label: '重命名 / 移动…',
+                disabled: readOnlyLink,
+                ...(readOnlyLink ? { hint: '只读引用不可修改' } : {}),
+                onSelect: () => startMove(node.path),
+              },
               {
                 id: 'delete',
                 label: '删除文件',
                 danger: true,
+                disabled: readOnlyLink,
+                ...(readOnlyLink ? { hint: '只读引用不可删除' } : {}),
                 onSelect: () => void deleteFile(node.path),
               },
+              ...linkMenuItems,
             ]}
           />
         </div>
@@ -612,16 +760,16 @@ export function FilesTab(): React.JSX.Element {
             >
               <span className="file-plus">＋</span> 新建文件
             </Button>
-            <Button variant="ghost" type="button" disabled={fileBusy} onClick={() => void importFiles()}>
+            <Button variant="ghost" type="button" disabled={fileBusy} onClick={() => void referencePick('file')}>
               <FileGlyph />
-              {fileBusy ? '处理中…' : '导入文件'}
+              {fileBusy ? '处理中…' : '引用文件'}
             </Button>
-            <Button variant="ghost" type="button" disabled={fileBusy} onClick={() => void importFolders()}>
+            <Button variant="ghost" type="button" disabled={fileBusy} onClick={() => void referencePick('dir')}>
               <FolderIcon />
-              {fileBusy ? '处理中…' : '导入文件夹'}
+              {fileBusy ? '处理中…' : '引用文件夹'}
             </Button>
           </div>
-          <p className="drag-hint">支持拖拽文件或文件夹到此处导入</p>
+          <p className="drag-hint">支持拖拽文件或文件夹到此处引用（不复制内容）</p>
         </>
       ) : null}
       {project && createOpen ? (
@@ -680,11 +828,76 @@ export function FilesTab(): React.JSX.Element {
         </div>
       )}
 
-      {dropActive ? <p className="drop-overlay">松开以导入文件或文件夹到项目</p> : null}
+      {dropActive ? <p className="drop-overlay">松开以引用文件或文件夹到项目</p> : null}
 
       {blame && blame.id === projectId && <Modal open onClose={() => setBlame(null)} title={'行历史 · ' + blame.path} size="lg" footer={null}>
         <pre className="git-inspection">{blame.text || '没有行历史'}</pre>
       </Modal>}
+      <Modal
+        open={linkCandidates !== null}
+        onClose={() => {
+          if (!fileBusy) setLinkCandidates(null)
+        }}
+        title="引用到项目"
+        description="引用的路径不复制内容，仍是磁盘上的原文件。请选择授权方式："
+        size="md"
+        footer={
+          <>
+            <button
+              type="button"
+              className="ui-button ui-button-ghost"
+              disabled={fileBusy}
+              onClick={() => setLinkCandidates(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="ui-button ui-button-ghost"
+              disabled={fileBusy || !linkCandidates?.some((item) => item.status === 'ok')}
+              onClick={() => void copyLinksInProject()}
+            >
+              复制进项目
+            </button>
+            <button
+              type="button"
+              className="ui-button ui-button-ghost"
+              disabled={fileBusy || !linkCandidates?.some((item) => item.status === 'ok')}
+              onClick={() => void confirmLinks('read')}
+            >
+              仅引用（只读）
+            </button>
+            <button
+              type="button"
+              className="ui-button ui-button-primary"
+              disabled={fileBusy || !linkCandidates?.some((item) => item.status === 'ok')}
+              onClick={() => void confirmLinks('write')}
+            >
+              {fileBusy ? '处理中…' : '授权读写'}
+            </button>
+          </>
+        }
+      >
+        <ul className="link-candidates">
+          {(linkCandidates ?? []).map((candidate) => (
+            <li
+              key={`${candidate.status}:${candidate.path}`}
+              className={candidate.status === 'ok' ? 'ok' : 'rejected'}
+            >
+              <span className="link-candidate-name">
+                {candidate.kind === 'dir' ? `${candidate.name}/` : candidate.name || candidate.path}
+              </span>
+              <span className="link-candidate-path">{candidate.path}</span>
+              {candidate.status !== 'ok' ? (
+                <span className="link-candidate-reason">{candidate.message ?? '不可引用'}</span>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+        <p className="muted">
+          授权读写后 Agent 可以创建、修改、删除这些路径下的文件，改动会被记录并支持撤销；仅引用（只读）只允许读取。
+        </p>
+      </Modal>
       <Modal
         open={moveTarget !== null}
         onClose={() => {

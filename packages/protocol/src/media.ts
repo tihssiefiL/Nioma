@@ -83,6 +83,13 @@ function buildUrl(scope: string, ids: string[], paths: string[] = []): string {
 }
 
 export function mediaUrlForProject(projectId: string, path: string): string {
+  // 引用工作区的路径是绝对路径（含前导 `/` 或盘符），不能直接当项目内相对路径拼；
+  // 用首段 `@abs` 标记，由主进程按工作区 grants 校验。相对路径保持原样。
+  const absolute = path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')
+  if (absolute) {
+    const normalized = path.replaceAll('\\', '/').replace(/^\/+/, '')
+    return buildUrl('project', [projectId], [`@abs/${normalized}`])
+  }
   return buildUrl('project', [projectId], [path])
 }
 

@@ -23,11 +23,35 @@ function approval(command: string, rule = { id: 'r', title: '需要确认', reas
 }
 
 describe('worker interaction policy', () => {
-  const policy = createWorkerInteractionPolicy('restricted_auto', () => ['/tmp/project'])
+  const workerSessions = () => true
+  const policy = createWorkerInteractionPolicy('restricted_auto', () => ['/tmp/project'], workerSessions)
 
   it('is not installed for manual or full_auto', () => {
-    expect(createWorkerInteractionPolicy('manual', () => [])).toBeUndefined()
-    expect(createWorkerInteractionPolicy('full_auto', () => [])).toBeUndefined()
+    expect(createWorkerInteractionPolicy('manual', () => [], workerSessions)).toBeUndefined()
+    expect(createWorkerInteractionPolicy('full_auto', () => [], workerSessions)).toBeUndefined()
+  })
+
+  it('never decides for sessions outside external takeover tasks', () => {
+    // 普通会话（包括手机发起的项目对话）：即使默认策略是 restricted_auto，
+    // 提问也要弹给用户回答，不能自动记成「用户跳过」。
+    const notWorker = createWorkerInteractionPolicy('restricted_auto', () => ['/tmp/project'], () => false)
+    expect(notWorker?.(approval('ls -la'))).toBeNull()
+    expect(
+      notWorker?.({
+        kind: 'request',
+        id: 'q1',
+        method: 'askUser',
+        payload: { sessionId: 's1', runId: 'r1', questions: [], timeoutMs: 1 },
+      } as unknown as HostRequest),
+    ).toBeNull()
+    expect(
+      notWorker?.({
+        kind: 'request',
+        id: 'p1',
+        method: 'planApproval',
+        payload: { sessionId: 's1', runId: 'r1', goal: 'x', steps: [], scope: [], verification: [], timeoutMs: 1 },
+      } as unknown as HostRequest),
+    ).toBeNull()
   })
 
   it('auto-approves the plan gate and answers askUser as skipped', () => {

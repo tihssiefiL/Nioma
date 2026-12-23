@@ -2,7 +2,7 @@ import './bootstrap'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
-import { IPC } from '@nioma/protocol'
+import { IPC, pickChannelModel } from '@nioma/protocol'
 import {
   ANALYSIS_PUSH,
   DEFAULT_SHORTCUTS,
@@ -10,6 +10,7 @@ import {
   FILE_PUSH,
   formatAccelerator,
   MEMORY_PUSH,
+  PROJECT_PUSH,
   SESSION_PUSH,
   PAGE_IPC,
   PAGE_NAV_IPC,
@@ -44,11 +45,20 @@ import { AgentRuntimeClient } from './runtime/agent-runtime-client'
 import { TerminalRuntimeClient } from './runtime/terminal-runtime-client'
 import { ChannelService } from './services/channel-service'
 import { ProjectSessionStore } from './services/project-session-store'
+import { removeSessionWithChildren } from './services/session-removal'
 import { SessionLog } from './services/session-log'
 import { recoverWriteJournals } from './services/write-recovery'
 import { registerSessionIpc } from './ipc/session'
 import { registerScheduleIpc, broadcastSchedules } from './ipc/schedule'
 import { broadcastWorkerChanged, registerWorkerIpc } from './ipc/worker'
+import { broadcastRemoteChanged, registerRemoteIpc } from './ipc/remote'
+import { RemoteConfigStore } from './services/remote/remote-config-store'
+import { RemoteRequestStore } from './services/remote/remote-request-store'
+import { RemoteInteractionStore } from './services/remote/remote-interaction-store'
+import { RemoteIdentityStore } from './services/remote/remote-identity'
+import { RemoteService } from './services/remote/remote-service'
+import { RemoteAttachmentStore } from './services/remote/remote-attachments'
+import { bindIrohEndpoint, IrohNetwork } from './services/remote/iroh-network'
 import { WorkerConfigStore } from './services/worker/worker-config-store'
 import { WorkerTaskStore } from './services/worker/worker-task-store'
 import { WorkerAuth } from './services/worker/worker-auth'
@@ -110,7 +120,7 @@ import { RunSnapshotStore } from './services/run-snapshot'
 import { AttachmentService } from './services/attachment-service'
 import { ReferenceService } from './services/reference-service'
 import { registerMediaProtocol, registerMediaScheme, type MediaResolver } from './media-protocol'
-import { assertInsideGrant } from './services/workspace'
+import { resolveWorkspacePath } from './services/project-workspace'
 import { mediaKindFromMime, mediaKindFromPath, type UsageSource } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
 
@@ -441,6 +451,13 @@ app.whenReady().then(() => {
   const workerAuth = new WorkerAuth(secretStore)
   let workerService: WorkerService | undefined
   let workerMcpServer: WorkerMcpServer | undefined
+  const remoteConfigStore = new RemoteConfigStore()
+  const remoteRequestStore = new RemoteRequestStore()
+  const remoteInteractionStore = new RemoteInteractionStore()
+  const remoteIdentityStore = new RemoteIdentityStore()
+  // iroh 网络：端点身份（iroh-identity.json）与状态放在配置目录的 remote/ 下。
+  const mobileNetwork = new IrohNetwork(bindIrohEndpoint, join(getConfigDir(), 'remote'), broadcastRemoteChanged)
+  let remoteService: RemoteService | undefined
   const fileService = new FileService()
   // Git 面板：服务只碰项目根，偏好独立落在 git.json，提交信息生成复用已有渠道。
   const gitPrefs = new GitPrefsStore()
@@ -465,6 +482,11 @@ app.whenReady().then(() => {
   // 会话任务进度：跟会话目录走，删会话就一起没了；与项目待办刻意分开。
   const taskStore = new SessionTaskStore()
   const attachmentService = new AttachmentService()
+  // 远程附件分块上传的临时存储：启动时清空残留临时文件，与桌面附件库共用同一套校验。
+  const remoteAttachmentStore = new RemoteAttachmentStore({
+    dir: join(getConfigDir(), 'remote-uploads'),
+    attachmentService,
+  })
   // 页面截图落盘：与生成文件同一目录、同一预览/删除链路。
   // pageService 是模块级实例，attachmentService 在 ready 后才建，所以后置注入。
   pageService.setScreenshotSaver((sessionId, png) =>
@@ -726,6 +748,7 @@ app.whenReady().then(() => {
   const agentEvents: RuntimeEvent[] = []
   /** 统一的入队口：运行时事件、宿主交互事件与恢复快照共用同一条有序队列。 */
   const queueEvent = (event: RuntimeEvent): void => {
+    remoteService?.conversationChanged(event.sessionId)
     agentEvents.push(event)
     if (agentEvents.length > 1000) agentEvents.shift()
   }
@@ -841,8 +864,24 @@ app.whenReady().then(() => {
     return false
   }
   /**
+   * 会话是否属于外部接管任务：任务主会话记 workerTaskId，它派发的子会话沿
+   * parentSessionId 上溯。用户自己的会话（含手机发起的普通对话）不在此列，
+   * 必须照常弹层，不能被外部接管的默认策略自动裁决掉。
+   */
+  const isWorkerTaskSession = (sessionId: string): boolean => {
+    const seen = new Set<string>()
+    let session = projectStore.getSession(sessionId)
+    while (session && !seen.has(session.id)) {
+      if (session.workerTaskId) return true
+      seen.add(session.id)
+      session = session.parentSessionId ? projectStore.getSession(session.parentSessionId) : undefined
+    }
+    return false
+  }
+  /**
    * 外部接管的受限自动策略：每次询问时按当前配置现算，改配置无需重建服务。
-   * 只对 restricted_auto 返回裁决；manual 返回 null（正常弹层），full_auto 走会话级自动模式。
+   * 只对 restricted_auto 且属于外部任务的会话返回裁决；manual 返回 null（正常弹层），
+   * full_auto 走会话级自动模式。
    */
   const workerDecide = (request: HostRequest): { answer: unknown } | null => {
     const policy = createWorkerInteractionPolicy(
@@ -852,6 +891,7 @@ app.whenReady().then(() => {
         const project = session ? projectStore.getProject(session.projectId) : undefined
         return project ? [project.root] : []
       },
+      isWorkerTaskSession,
     )
     return policy?.(request) ?? null
   }
@@ -878,6 +918,7 @@ app.whenReady().then(() => {
         ...(record.ruleTitle ? { ruleTitle: record.ruleTitle } : {}),
         ...(record.plan ? { plan: record.plan } : {}),
         ...(record.answers ? { answers: record.answers } : {}),
+        ...(record.remoteDevice ? { remoteDevice: record.remoteDevice } : {}),
         ...(typeof record.waitedMs === 'number' ? { waitedMs: record.waitedMs } : {}),
         at: record.at,
       })
@@ -923,6 +964,148 @@ app.whenReady().then(() => {
       console.warn('[WorkerMcp] failed to sync server', error)
     }
   }
+  // 移动远控：经 iroh 端点向已配对设备提供项目、对话与交互能力。
+  const lastRemoteRuns = new Map<string, string>()
+  remoteService = new RemoteService({
+    configStore: remoteConfigStore,
+    requests: remoteRequestStore,
+    identity: remoteIdentityStore,
+    worker: workerService,
+    records: remoteInteractionStore,
+    interactions: {
+      listPendingInteractions: () => interactions.listPending(),
+      respondRemoteInteraction: (interactionId, response, device) =>
+        interactions.respondRemoteInteraction(interactionId, response, device),
+    },
+    network: () => mobileNetwork.snapshot(),
+    onRevoked: (id) => mobileNetwork.revoke(id),
+    attachments: remoteAttachmentStore,
+    // 手机改名 / 星标 / 归档 / 删除：写桌面存储，同时推给桌面窗口；两端立即一致。
+    renameSession: (sessionId, title) => {
+      const updated = projectStore.renameSession(sessionId, title)
+      pushToRenderers(SESSION_PUSH.UPDATED, updated)
+      return { id: updated.id, title: updated.title }
+    },
+    setSessionStarred: (sessionId, starred) => {
+      const updated = projectStore.setSessionStarred(sessionId, starred)
+      pushToRenderers(SESSION_PUSH.UPDATED, updated)
+    },
+    setSessionArchived: (sessionId, archived) => {
+      const updated = projectStore.setSessionArchived(sessionId, archived)
+      pushToRenderers(SESSION_PUSH.UPDATED, updated)
+    },
+    removeSession: (sessionId) => {
+      // 与桌面 REMOVE 同一套级联与清理：子会话一并移除、会话级授权与隐藏页随删。
+      const result = removeSessionWithChildren(
+        {
+          store: projectStore,
+          isRunning: sessionRunning,
+          analysisBusy: (id) => analysisService.isRunning(id),
+          cleanup: (removedId) => {
+            interactions.clearSession(removedId)
+            void pageService.close(removedId).catch(() => undefined)
+          },
+        },
+        sessionId,
+      )
+      if (result.removed.length > 0) pushToRenderers(SESSION_PUSH.REMOVED, result)
+      return result
+    },
+    renameProject: (projectId, name) => {
+      const updated = projectStore.renameProject(projectId, name)
+      pushToRenderers(PROJECT_PUSH.RENAMED, updated)
+      return { id: updated.id, name: updated.name }
+    },
+    conversations: {
+      list: () => {
+        const waiting = new Map(interactions.listPending().map((request) => {
+          const payload = request.kind === 'approval' ? request.approval :
+            request.kind === 'plan' ? request.plan : request.askUser
+          return [payload.sessionId, request.interactionId] as const
+        }))
+        return projectStore.listAllSessions()
+        .filter((s) => s.mode === 'agent' && !s.flow && !s.childWriteScope && s.origin !== 'child')
+        .map(({ id, projectId, title, updatedAt, workerTaskId, starred, archived }) => {
+          const lastRunId = lastRemoteRuns.get(id)
+          // lastRunId 在 run.finished 时更新，对应轮次已落盘：真实终态供手机区分成功/失败/停止。
+          const lastTurn = lastRunId ? sessionLog.getTurn(id, lastRunId) : undefined
+          return {
+            id, projectId, title, updatedAt, running: sessionRunning(id),
+            ...(starred ? { starred: true } : {}),
+            ...(archived !== undefined ? { archived } : {}),
+            ...(workerTaskId ? { workerTaskId } : {}),
+            ...(waiting.has(id) ? { pendingInteractionId: waiting.get(id)! } : {}),
+            ...(lastRunId ? { lastRunId } : {}),
+            ...(lastTurn ? { lastRunStatus: lastTurn.status } : {}),
+          }
+        })
+      },
+      turns: (sessionId) => {
+        const root = projectStore.getProject(projectStore.getSession(sessionId)?.projectId ?? '')?.root
+        const turns = sessionLog.readTurns(sessionId)
+        return turns.map(({ id, input, text, status, startedAt, steps, thinkingChars, thinkingRedacted, interactions, attachments, changes }, index) => {
+          // 历史只附带最近几轮可见思考，避免重复加载整个会话的 sidecar。
+          const thinking = index >= turns.length - 3 && thinkingChars && !thinkingRedacted
+            ? sessionLog.readThinking(sessionId, id)?.text.slice(-12000) : undefined
+          return {
+            id, input, text, status, startedAt,
+            ...(thinking ? { thinking } : {}),
+            steps: steps.slice(-40).map(({ name, status, durationMs }) => ({ name, status, durationMs })),
+            decisions: (interactions ?? []).filter((item) => item.kind === 'approval').map((item) => ({
+              title: item.ruleTitle ?? item.tool ?? '操作', approved: item.verdict === 'approved',
+            })),
+            ...(attachments && attachments.length
+              ? { attachments: attachments.map(({ id: attachmentId, name, mimeType, size, kind, source, createdAt }) => ({
+                  id: attachmentId, name, mimeType, size, kind, source, createdAt,
+                })) }
+              : {}),
+            ...(changes && changes.length
+              ? { changes: changes.map((change) => ({
+                  path: projectRelativePath(root, change.path),
+                  added: change.added,
+                  removed: change.removed,
+                  ...(change.isNew ? { isNew: true } : {}),
+                  hasDiff: typeof change.diff === 'string' && change.diff.length > 0,
+                  ...(change.diffTruncated ? { diffTruncated: true } : {}),
+                  ...(change.reverted ? { reverted: true } : {}),
+                })) }
+              : {}),
+          }
+        })
+      },
+      turnDetail: (sessionId, turnId) => {
+        const turn = sessionLog.getTurn(sessionId, turnId)
+        if (!turn) return undefined
+        return { status: turn.status, changes: turn.changes, steps: turn.steps }
+      },
+      send: async ({ projectId, sessionId, content, attachmentIds }) => {
+        const channel = channelService.list()[0]
+        const id = sessionId ?? projectStore.createSession({
+          projectId, mode: 'agent', title: '新会话', channelId: channel?.id ?? '',
+          modelId: pickChannelModel(channel?.models ?? []),
+        }).id
+        try {
+          // 草稿附件在会话创建后才落入会话附件库；已有会话的 id 原样返回。
+          const resolved = attachmentIds?.length ? remoteAttachmentStore.materialize(id, attachmentIds) : []
+          const runId = await sendDesktopMessage(id, content, resolved)
+          return { sessionId: id, runId }
+        } catch (error) {
+          if (!sessionId && !sessionRunning(id) && !sessionLog.readTurns(id).length) projectStore.removeSession(id)
+          throw error
+        }
+      },
+    },
+    sessionExists: (id) => !!projectStore.getSession(id),
+    runSnapshot: (sessionId) => runSnapshots.forSession(sessionId),
+    onChanged: () => broadcastRemoteChanged(),
+    onPairRequest: () => {
+      if (Notification.isSupported()) {
+        new Notification({ title: 'Nioma · 手机申请配对', body: '请在设置 → 远程连接中核对手机设备码并确认授权。' }).show()
+      }
+    },
+  })
+  const mobileService = remoteService
+  const syncRemoteServer = (): Promise<void> => mobileNetwork.sync(mobileService)
   runtime.onHostRequest(async (request) => {
     switch (request.method) {
       case 'webSearch':
@@ -1106,6 +1289,7 @@ app.whenReady().then(() => {
               : {}),
           })
         }
+        if (session) lastRemoteRuns.set(sessionId, event.runId)
         sessionLog.appendTurnEnd(sessionId, {
           id: event.runId,
           text: event.text ?? '',
@@ -1179,7 +1363,7 @@ app.whenReady().then(() => {
     }
   }
 
-  registerAgentIpc(
+  const sendDesktopMessage = registerAgentIpc(
     channelService,
     projectStore,
     runtime,
@@ -1340,6 +1524,13 @@ app.whenReady().then(() => {
     void workerMcpServer?.stop()
   })
 
+  // 移动远控：IPC、本机远程接入服务与托管 Bridge；启动时按已保存配置决定是否监听/启动。
+  registerRemoteIpc(mobileService, syncRemoteServer)
+  void syncRemoteServer()
+  app.on('will-quit', () => {
+    void mobileNetwork.sync(mobileService, false)
+  })
+
   // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。
   registerUpdateIpc()
   registerDiagnosticsIpc(async () => {
@@ -1387,15 +1578,17 @@ app.whenReady().then(() => {
         if (!project) return null
         const relPath = rest.join('/')
         if (!relPath) return null
-        // 关键校验：路径必须仍在项目根目录内（防止 ../ 穿越到任意位置）。
-        const grant = {
-          root: project.root,
-          mode: 'read' as const,
-          source: 'project' as const,
-          grantedAt: Date.now(),
+        // 引用工作区（绝对路径）用首段 `@abs` 标记；相对路径按项目内解析。
+        let requested: string
+        if (rest[0] === '@abs') {
+          const raw = rest.slice(1).join('/')
+          requested = /^[A-Za-z]:\//.test(raw) ? raw : `/${raw.replace(/^\/+/, '')}`
+        } else {
+          requested = relPath
         }
-        const absolute = assertInsideGrant(join(project.root, relPath), [grant]).absolute
-        const media = mediaKindFromPath(relPath)
+        // 关键校验：路径必须在项目工作区的授权根内（项目根或已引用根；防止 ../ 穿越）。
+        const absolute = resolveWorkspacePath(project, requested, 'read').absolute
+        const media = mediaKindFromPath(requested)
         if (!media) return null
         return { path: absolute, mimeType: media.mimeType }
       }
@@ -1476,3 +1669,13 @@ app.on('window-all-closed', () => {
   // 这条尤其重要：默认菜单的 close 角色曾在 Ctrl+W 上把整个进程关掉（见 app-menu.ts）。
   if (process.platform !== 'darwin') app.quit()
 })
+
+/** 把会话记录的改动路径换算成项目相对路径；不在项目内时保留原样（仅展示）。 */
+function projectRelativePath(root: string | undefined, path: string): string {
+  const normalized = path.replace(/\\/g, '/')
+  if (!root) return normalized
+  const normalizedRoot = root.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (normalized === normalizedRoot) return ''
+  if (normalized.startsWith(`${normalizedRoot}/`)) return normalized.slice(normalizedRoot.length + 1)
+  return normalized
+}

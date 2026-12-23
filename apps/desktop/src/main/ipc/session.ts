@@ -79,6 +79,21 @@ function pushTaskProgress(progress: SessionTaskProgress): void {
   }
 }
 
+/** 会话记录变化（改名 / 星标 / 归档）：桌面其它窗口与手机端操作都要让所有窗口立刻更新那一行。 */
+function pushSessionUpdated(session: SessionInfo): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send(SESSION_PUSH.UPDATED, session)
+  }
+}
+
+/** 会话移除了（含级联子会话）：窗口据此抹掉行与缓存，不靠重新拉列表。 */
+function pushSessionRemoved(removed: string[]): void {
+  if (removed.length === 0) return
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send(SESSION_PUSH.REMOVED, { removed })
+  }
+}
+
 export function registerSessionIpc(
   sessionLog: SessionLog,
   store: ProjectSessionStore,
@@ -246,7 +261,9 @@ export function registerSessionIpc(
       if (typeof archived !== 'boolean') throw new Error('归档状态无效')
       // Reversible and cheap: no confirmation, and the row only moves between
       // the recent list and the archive group. 星标是纯标记，归档不动它。
-      return store.setSessionArchived(id, archived)
+      const updated = store.setSessionArchived(id, archived)
+      pushSessionUpdated(updated)
+      return updated
     },
   )
 
@@ -256,7 +273,21 @@ export function registerSessionIpc(
       const id = assertSessionId(sessionId)
       if (typeof starred !== 'boolean') throw new Error('星标状态无效')
       // 纯标记：不影响顺序，也不影响归档。
-      return store.setSessionStarred(id, starred)
+      const updated = store.setSessionStarred(id, starred)
+      pushSessionUpdated(updated)
+      return updated
+    },
+  )
+
+  ipcMain.handle(
+    SESSION_IPC.RENAME,
+    (_event, sessionId: unknown, title: unknown): SessionInfo => {
+      const id = assertSessionId(sessionId)
+      if (typeof title !== 'string') throw new Error('会话名称无效')
+      // 只改显示名：不碰 updatedAt，侧栏顺序与相对时间保持原样。
+      const updated = store.renameSession(id, title)
+      pushSessionUpdated(updated)
+      return updated
     },
   )
 
@@ -315,7 +346,7 @@ export function registerSessionIpc(
     // 只删索引，磁盘上的事件日志保留；需求分析的主会话会把名下子会话一起移除，
     // 否则只剩一批看不出归属的孤儿行。附件与项目改动不在这里处理——删对话
     // 记录不能假装撤销已经发生的写入。
-    return removeSessionWithChildren(
+    const result = removeSessionWithChildren(
       {
         store,
         ...(isRunning ? { isRunning } : {}),
@@ -329,6 +360,8 @@ export function registerSessionIpc(
       },
       id,
     )
+    pushSessionRemoved(result.removed)
+    return result
   })
 
   ipcMain.handle(SESSION_IPC.HISTORY, (_event, sessionId: unknown) => {
