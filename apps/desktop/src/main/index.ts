@@ -1076,7 +1076,7 @@ app.whenReady().then(() => {
       turnDetail: (sessionId, turnId) => {
         const turn = sessionLog.getTurn(sessionId, turnId)
         if (!turn) return undefined
-        return { status: turn.status, changes: turn.changes, steps: turn.steps }
+        return { status: turn.status, changes: turn.changes, steps: turn.steps, attachments: turn.attachments }
       },
       send: async ({ projectId, sessionId, content, attachmentIds }) => {
         const channel = channelService.list()[0]

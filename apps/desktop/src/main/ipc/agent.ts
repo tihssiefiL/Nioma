@@ -36,7 +36,7 @@ import type { ReferenceService } from '../services/reference-service'
 import type { ProjectTodoStore } from '../services/project-todo-store'
 import type { SessionTaskStore } from '../services/session-task-store'
 import type { McpStore } from '../services/mcp-store'
-import type { RunSnapshotStore } from '../services/run-snapshot'
+import { buildRunSnapshot, type RunSnapshotStore } from '../services/run-snapshot'
 import type { SessionRecord } from '../services/project-session-store'
 import { readProjectInstructions } from '../services/project-instructions'
 import type { PluginManager } from '../services/plugins/plugin-manager'
@@ -184,8 +184,9 @@ export function registerAgentIpc(
     }
     await runtime.steerRun(session.id, run, text.trim())
   })
+  const remoteSend = Symbol('remoteSend')
   const send = async (
-      _event: unknown,
+      origin: unknown,
       input: unknown,
       sessionId: unknown,
       referencedPaths: unknown,
@@ -503,6 +504,16 @@ export function registerAgentIpc(
       },
     )
 
+    // 电脑本地发送由输入框乐观回显，只有远程发送需要在此补齐用户气泡。
+    if (origin === remoteSend) {
+      queueEvent?.(buildRunSnapshot(sessionId, {
+        id: result.runId,
+        input: input.trim(),
+        attachments: attachmentInfo,
+        modelId: selectedModel,
+      }, runSnapshots?.forSession(sessionId)))
+    }
+
     const title = deriveSessionTitle(session.title, input)
     // Every send refreshes the session: sidebar ordering, the relative
     // "X 天前" stamp and the 30-day archive split all read updatedAt.
@@ -586,23 +597,7 @@ export function registerAgentIpc(
     // 乐观回显还在，不能用空输入覆盖它。
     const start = sessionLog.getTurn(sessionId, live.runId)
     if (!start) return
-    queueEvent({
-      kind: 'event',
-      type: 'run.snapshot',
-      runId: live.runId,
-      sessionId,
-      input: start.input,
-      attachments: start.attachments ?? [],
-      ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
-      ...(start.quotes ? { quotes: start.quotes } : {}),
-      ...(start.modelId ? { modelId: start.modelId } : {}),
-      startedAt: live.startedAt,
-      text: live.text,
-      ...(live.thinking ? { thinking: live.thinking } : {}),
-      steps: live.steps,
-      ...(live.changes.size > 0 ? { changes: [...live.changes.values()] } : {}),
-      ...(live.compacting ? { compacting: true } : {}),
-    })
+    queueEvent(buildRunSnapshot(sessionId, start, live))
   }
   ipcMain.handle(AGENT_IPC.RECOVER, recover)
 
@@ -627,9 +622,8 @@ export function registerAgentIpc(
     })
   })
   return async (sessionId: string, content: string, attachmentIds: string[] = []) => {
-    const result = await send(undefined, content, sessionId, [], attachmentIds)
+    const result = await send(remoteSend, content, sessionId, [], attachmentIds)
     if (!('runId' in result)) throw new Error('发送已取消')
-    recover(undefined, sessionId)
     return result.runId
   }
 }

@@ -1839,6 +1839,27 @@ describe('remote attachment uploads', () => {
     })
   }
 
+  it('only reads chunks belonging to a visible turn and session', () => {
+    const { service, attachmentService } = makeService({
+      attachments: true,
+      conversations: conversations([]),
+      turnDetail: (_session, turn) => ({
+        steps: [], changes: [], status: 'done',
+        attachments: turn === 't' ? [file] : [],
+      }),
+    })
+    const { key, deviceId } = pairDevice(service)
+    service.saveConfig({ enabled: true })
+    const file = attachmentService.createFile('s1', Buffer.from('abcdef').toString('base64'), 'note.txt', 'text/plain')
+    const read = (overrides = {}) => rpc(service, key, deviceId, 'attachments/read', {
+      sessionId: 's1', turnId: 't', attachmentId: file.id, offset: 2, ...overrides,
+    })
+    expect(read()).toMatchObject({ ok: true, result: { offset: 2, size: 6, data: 'Y2RlZg==' } })
+    for (const invalid of [{ offset: -1 }, { offset: 6 }, { turnId: 'other' }, { sessionId: 'other' }, { attachmentId: '../file' }]) {
+      expect(read(invalid)).toMatchObject({ ok: false })
+    }
+  })
+
   it('uploads chunks idempotently, rejects conflicts, and sends the attachment with the message', async () => {
     const sent: Array<{ content: string; attachmentIds?: string[] }> = []
     const { service, attachmentService } = makeService({

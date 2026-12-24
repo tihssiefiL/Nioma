@@ -51,6 +51,7 @@ export const REMOTE_SUBMIT_MAX_TTL_MS = 5 * 60 * 1000
 export const REMOTE_CAPABILITIES = {
   /** 分块上传附件 + `sessions/send.attachmentIds`。 */
   ATTACHMENTS: 'attachments',
+  ATTACHMENT_READ: 'attachment-read',
   /** 按轮次查询改动与差异（changes/list、changes/get）。 */
   TURN_CHANGES: 'turn-changes',
   /** 会话摘要带 lastRunStatus（真实终态）。 */
@@ -519,6 +520,7 @@ export const REMOTE_RPC_METHODS = [
   'attachments/chunk',
   'attachments/finish',
   'attachments/abort',
+  'attachments/read',
   'changes/list',
   'changes/get',
 ] as const
@@ -590,6 +592,19 @@ export interface RemoteAttachmentFinishParams {
 
 export interface RemoteAttachmentFinishResult {
   attachment: AttachmentInfo
+}
+
+export interface RemoteAttachmentReadParams {
+  sessionId: string
+  turnId: string
+  attachmentId: string
+  offset: number
+}
+
+export interface RemoteAttachmentReadResult {
+  offset: number
+  size: number
+  data: string
 }
 
 export interface RemoteAttachmentAbortParams {

@@ -24,6 +24,8 @@ import {
   type InteractionRequest,
   type RemoteApprovalItem,
   type RemoteAttachmentAbortResult,
+  type RemoteAttachmentReadParams,
+  type AttachmentInfo,
   type RemoteAttachmentBeginResult,
   type RemoteAttachmentChunkResult,
   type RemoteAttachmentFinishResult,
@@ -117,6 +119,7 @@ export interface RemoteRunSnapshot {
 
 /** 某一轮保存的改动与工具步骤（来自会话日志的轮次记录）。 */
 export interface RemoteTurnDetail {
+  attachments?: AttachmentInfo[]
   status: 'done' | 'failed' | 'stopped' | 'interrupted' | 'running'
   /** 桌面保存的改动（绝对路径；相对路径由本服务换算）。 */
   changes: ChangedFile[]
@@ -720,6 +723,15 @@ export class RemoteService {
         return this.profileNames(device)
       case 'profile/update':
         return this.updateProfileNames(device, envelope.params)
+      case 'attachments/read': {
+        const store = this.requireAttachments()
+        if (!this.deps.conversations?.turnDetail) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+        const { session, detail } = this.turnContext(envelope.params)
+        const { attachmentId, offset } = envelope.params as RemoteAttachmentReadParams
+        const item = detail.attachments?.find((entry) => entry.id === attachmentId)
+        if (!item) throw new RemoteError('REMOTE_ATTACHMENT_MISSING')
+        return store.readChunk(session.id, item, offset)
+      }
       case 'attachments/begin':
         return this.beginAttachment(device, envelope.params)
       case 'attachments/chunk':
@@ -1043,9 +1055,12 @@ export class RemoteService {
   private hello(): RemoteHelloResult {
     const capabilities: string[] = [REMOTE_CAPABILITIES.RUN_STATUS]
     if (this.deps.attachments) capabilities.push(REMOTE_CAPABILITIES.ATTACHMENTS)
+    const canRead = Boolean(this.deps.attachments && this.deps.conversations?.turnDetail)
+    if (canRead) capabilities.push(REMOTE_CAPABILITIES.ATTACHMENT_READ)
     if (this.deps.conversations?.turnDetail) capabilities.push(REMOTE_CAPABILITIES.TURN_CHANGES)
     // 未配置的能力不列出方法：老手机据此隐藏入口或提示升级。
     const methods = REMOTE_RPC_METHODS.filter((method) => {
+      if (method === 'attachments/read') return canRead
       if (method.startsWith('attachments/')) return Boolean(this.deps.attachments)
       if (method.startsWith('changes/')) return Boolean(this.deps.conversations?.turnDetail)
       if (method === 'sessions/rename') return Boolean(this.deps.renameSession)

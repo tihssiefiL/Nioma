@@ -1,4 +1,4 @@
-import { THINKING_CHAR_LIMIT, type ChangedFile, type RuntimeEvent, type ToolStep } from '@nioma/protocol'
+import { THINKING_CHAR_LIMIT, type ChangedFile, type RuntimeEvent, type ToolStep, type TurnRecord } from '@nioma/protocol'
 
 /**
  * 一个进行中 run 的累计视图，只服务于「渲染层刷新后恢复」。
@@ -20,6 +20,35 @@ export interface LiveRunSnapshot {
   compacting: boolean
   /** 最近一次流式增量类型：用于远控进度区分「正在思考 / 正在生成回复」。 */
   lastDeltaKind?: 'text' | 'thinking'
+}
+
+/**
+ * 手机发送没有桌面端的乐观回显。startRun 的应答可能先于 run.started，
+ * 此时从刚写入的轮次直接构造首帧；已有流式数据时保留同一轮的累计内容。
+ */
+export function buildRunSnapshot(
+  sessionId: string,
+  start: Pick<TurnRecord, 'id' | 'input' | 'attachments' | 'pickedElements' | 'quotes' | 'modelId'>,
+  snapshot?: LiveRunSnapshot,
+): Extract<RuntimeEvent, { type: 'run.snapshot' }> {
+  const live = snapshot?.runId === start.id && snapshot.sessionId === sessionId ? snapshot : undefined
+  return {
+    kind: 'event',
+    type: 'run.snapshot',
+    runId: start.id,
+    sessionId,
+    input: start.input,
+    attachments: start.attachments ?? [],
+    ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
+    ...(start.quotes ? { quotes: start.quotes } : {}),
+    ...(start.modelId ? { modelId: start.modelId } : {}),
+    startedAt: live?.startedAt ?? Date.now(),
+    text: live?.text ?? '',
+    ...(live?.thinking ? { thinking: live.thinking } : {}),
+    steps: live ? [...live.steps] : [],
+    ...(live?.changes.size ? { changes: [...live.changes.values()] } : {}),
+    ...(live?.compacting ? { compacting: true } : {}),
+  }
 }
 
 /**

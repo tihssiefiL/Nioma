@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import {
   appendFileSync,
+  closeSync, constants, fstatSync, lstatSync, openSync, readSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -13,6 +14,7 @@ import { join } from 'node:path'
 import {
   REMOTE_ATTACHMENT_LIMITS,
   type AttachmentInfo,
+  type RemoteAttachmentReadResult,
   type RemoteAttachmentAbortResult,
   type RemoteAttachmentBeginParams,
   type RemoteAttachmentBeginResult,
@@ -22,6 +24,7 @@ import {
   type RemoteAttachmentFinishResult,
 } from '@nioma/protocol'
 import type { AttachmentService } from '../attachment-service'
+import { assertInsideGrant } from '../workspace'
 import { RemoteError } from './remote-error'
 
 /** 上传会话（未完成）：只存在于内存，进程重启即丢弃并清理临时文件。 */
@@ -304,6 +307,36 @@ export class RemoteAttachmentStore {
       if (!known.has(id)) throw new RemoteError('REMOTE_ATTACHMENT_MISSING', '附件不属于当前会话')
     }
     return list
+  }
+
+  /** 仅从本轮已登记的附件读取固定大小的数据块，不接受远端文件路径。 */
+  readChunk(sessionId: string, item: AttachmentInfo, offset: number): RemoteAttachmentReadResult {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= item.size) {
+      throw new RemoteError('REMOTE_INVALID_INPUT')
+    }
+    if (item.size > (item.kind === 'image' ? this.maxImageBytes : this.maxFileBytes)) {
+      throw new RemoteError('REMOTE_ATTACHMENT_TOO_LARGE')
+    }
+    const service = this.options.attachmentService
+    try {
+      const root = service.uploadRoot(sessionId)
+      const path = service.filePathFor(sessionId, item.id)
+      assertInsideGrant(path, [{ root, mode: 'read', source: 'session-attachment', grantedAt: Date.now() }])
+      if (!lstatSync(path).isFile()) throw new Error()
+      const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+      try {
+        const stat = fstatSync(fd)
+        if (!stat.isFile() || stat.size !== item.size) throw new Error()
+        const bytes = Buffer.alloc(Math.min(this.chunkSize, item.size - offset))
+        const count = readSync(fd, bytes, 0, bytes.length, offset)
+        if (!count) throw new Error()
+        return { offset, size: item.size, data: bytes.subarray(0, count).toString('base64') }
+      } finally {
+        closeSync(fd)
+      }
+    } catch {
+      throw new RemoteError('REMOTE_ATTACHMENT_MISSING')
+    }
   }
 
   /** 校验新会话草稿附件：全部属于该设备与草稿标识时才允许发送。 */
