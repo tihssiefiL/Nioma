@@ -62,6 +62,25 @@ describe('ask_user wizard', () => {
     expect(screen.getByText('第 1 / 2 题')).toBeTruthy()
   })
 
+  it('distinguishes single and multiple choices and keeps actions outside scrolling content', () => {
+    const payload = askPayload()
+    payload.questions[1] = {
+      id: 'multi', header: '平台', question: '需要哪些平台？', multiple: true,
+      options: [{ label: '手机' }, { label: '桌面' }],
+    }
+    mount(payload)
+    expect(screen.getByText('单选')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '本地' }))
+    expect(screen.getByText('多选')).toBeTruthy()
+    for (const name of ['手机', '桌面']) fireEvent.click(screen.getByRole('button', { name }))
+    expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(2)
+    const submit = screen.getByRole('button', { name: '提交回答' })
+    expect(submit.closest('.ask-scroll')).toBeNull()
+    fireEvent.click(submit)
+    expect(screen.getByText('手机、桌面').closest('.ask-scroll')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '确认提交' }).closest('.ask-scroll')).toBeNull()
+  })
+
   it('advances to the next question as soon as a single choice is picked', () => {
     mount()
     fireEvent.click(screen.getByRole('button', { name: '本地' }))

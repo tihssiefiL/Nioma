@@ -327,87 +327,95 @@ function AskUserDialog({
           </nav>
         ) : null}
 
-        {mode === 'skip' ? (
-          <div className="interaction-review">
-            <p className="interaction-review-warning">
-              将不提交任何回答：{total} 个问题都会标记为未回答，模型会收到「用户跳过」。
-            </p>
-            <ul className="interaction-review-list">
-              {questions.map((question) => (
-                <li key={question.id}>
-                  <span className="interaction-review-head">{question.header}</span>
-                  <span className="interaction-review-missing">未回答</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : reviewing ? (
-          <div className="interaction-review">
-            {unanswered.length > 0 ? (
+        <div className="ask-scroll" key={`${mode}-${index}`}>
+          {mode === 'skip' ? (
+            <div className="interaction-review">
               <p className="interaction-review-warning">
-                还有 {unanswered.length} 个问题没有回答：
-                {unanswered.map((item) => item.header).join('、')}。提交后这些题会以「未回答」
-                进入模型，模型不会替你假设。
+                将不提交任何回答：{total} 个问题都会标记为未回答，模型会收到「用户跳过」。
               </p>
-            ) : (
-              <p className="interaction-review-ok">全部 {total} 个问题都已回答。</p>
-            )}
-            <ul className="interaction-review-list">
-              {questions.map((question, position) => {
-                const row = answers[position] ?? []
-                return (
+              <ul className="interaction-review-list">
+                {questions.map((question) => (
                   <li key={question.id}>
                     <span className="interaction-review-head">{question.header}</span>
-                    {row.length > 0 ? (
-                      <span className="interaction-review-values">{row.join('、')}</span>
-                    ) : (
-                      <span className="interaction-review-missing">未回答</span>
-                    )}
+                    <span className="interaction-review-missing">未回答</span>
                   </li>
-                )
-              })}
-            </ul>
-          </div>
-        ) : currentQuestion ? (
-          <fieldset className="interaction-question">
-            <legend>{currentQuestion.header}</legend>
-            <p>{currentQuestion.question}</p>
-            {currentQuestion.options && currentQuestion.options.length > 0 ? (
-              <div className="interaction-options" role="group" aria-label={currentQuestion.header}>
-                {currentQuestion.options.map((option) => {
-                  const active = (selected[currentQuestion.id] ?? []).includes(option.label)
+                ))}
+              </ul>
+            </div>
+          ) : reviewing ? (
+            <div className="interaction-review">
+              {unanswered.length > 0 ? (
+                <p className="interaction-review-warning">
+                  还有 {unanswered.length} 个问题没有回答：
+                  {unanswered.map((item) => item.header).join('、')}。提交后这些题会以「未回答」
+                  进入模型，模型不会替你假设。
+                </p>
+              ) : (
+                <p className="interaction-review-ok">全部 {total} 个问题都已回答。</p>
+              )}
+              <ul className="interaction-review-list">
+                {questions.map((question, position) => {
+                  const row = answers[position] ?? []
                   return (
-                    <button
-                      key={option.label}
-                      type="button"
-                      className={`interaction-option${active ? ' active' : ''}`}
-                      aria-pressed={active}
-                      onClick={() => toggle(currentQuestion, option.label)}
-                      disabled={busy}
-                    >
-                      <span className="interaction-option-label">{option.label}</span>
-                      {option.description ? (
-                        <span className="interaction-option-desc">{option.description}</span>
-                      ) : null}
-                    </button>
+                    <li key={question.id}>
+                      <span className="interaction-review-head">{question.header}</span>
+                      {row.length > 0 ? (
+                        <span className="interaction-review-values">{row.join('、')}</span>
+                      ) : (
+                        <span className="interaction-review-missing">未回答</span>
+                      )}
+                    </li>
                   )
                 })}
-              </div>
-            ) : null}
-            {currentQuestion.allowCustom !== false ? (
-              <input
-                className="interaction-custom"
-                type="text"
-                value={custom[currentQuestion.id] ?? ''}
-                placeholder={currentQuestion.options?.length ? '或输入自定义答案' : '输入你的回答'}
-                onChange={(event) =>
-                  setCustom((current) => ({ ...current, [currentQuestion.id]: event.target.value }))
-                }
-                disabled={busy}
-              />
-            ) : null}
-          </fieldset>
-        ) : null}
+              </ul>
+            </div>
+          ) : currentQuestion ? (
+            <fieldset className="interaction-question">
+              <legend>{currentQuestion.header}</legend>
+              <p>
+                <span className="ask-kind">
+                  {currentQuestion.options?.length ? (currentQuestion.multiple ? '多选' : '单选') : '填写'}
+                </span>
+                {currentQuestion.question}
+              </p>
+              {currentQuestion.options && currentQuestion.options.length > 0 ? (
+                <div className="interaction-options" role="group" data-multiple={!!currentQuestion.multiple}
+                  aria-label={`${currentQuestion.header}（${currentQuestion.multiple ? '多选' : '单选'}）`}>
+                  {currentQuestion.options.map((option) => {
+                    const active = (selected[currentQuestion.id] ?? []).includes(option.label)
+                    return (
+                      <button
+                        key={option.label}
+                        type="button"
+                        className={`interaction-option${active ? ' active' : ''}`}
+                        aria-pressed={active}
+                        onClick={() => toggle(currentQuestion, option.label)}
+                        disabled={busy}
+                      >
+                        <span className="interaction-option-label">{option.label}</span>
+                        {option.description ? (
+                          <span className="interaction-option-desc">{option.description}</span>
+                        ) : null}
+                      </button>
+                    )
+                  })}
+                </div>
+              ) : null}
+              {currentQuestion.allowCustom !== false ? (
+                <input
+                  className="interaction-custom"
+                  type="text"
+                  value={custom[currentQuestion.id] ?? ''}
+                  placeholder={currentQuestion.options?.length ? '或输入自定义答案' : '输入你的回答'}
+                  onChange={(event) =>
+                    setCustom((current) => ({ ...current, [currentQuestion.id]: event.target.value }))
+                  }
+                  disabled={busy}
+                />
+              ) : null}
+            </fieldset>
+          ) : null}
+        </div>
 
         <div className="interaction-actions">
           {mode === 'review' ? (

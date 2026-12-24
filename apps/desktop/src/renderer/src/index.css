@@ -7490,8 +7490,90 @@ body.is-resizing .workspace {
   white-space: nowrap;
 }
 
-.interaction-steps + .interaction-question {
-  margin-top: 14px;
+/* 问答、复核和跳过共用同一个滚动区，操作栏始终在卡片底部。 */
+.interaction-card.ask {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.interaction-card.ask > :is(.interaction-head, .interaction-steps, .interaction-actions) {
+  flex: none;
+}
+
+.interaction-card.ask .interaction-steps ol {
+  overflow-x: auto;
+  padding: 2px;
+}
+
+.ask-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  margin-top: 12px;
+  padding: 2px;
+}
+
+.ask-scroll .interaction-review { margin-top: 0; }
+.ask-scroll .interaction-question { min-inline-size: 0; }
+.interaction-card.ask .interaction-actions {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.ask-kind {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--bg-active);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.interaction-options .interaction-option {
+  position: relative;
+  padding-left: 36px;
+  white-space: normal;
+}
+
+.interaction-option::before {
+  content: '';
+  position: absolute;
+  left: 11px;
+  top: 11px;
+  width: 14px;
+  height: 14px;
+  box-sizing: border-box;
+  border: 1.5px solid var(--text-muted);
+  border-radius: 50%;
+}
+
+.interaction-option.active::before {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: inset 0 0 0 3px var(--bg-active);
+}
+
+.interaction-options[data-multiple='true'] .interaction-option::before {
+  border-radius: 3px;
+  box-shadow: none;
+}
+
+.interaction-options[data-multiple='true'] .interaction-option.active::after {
+  content: '';
+  position: absolute;
+  top: 13px;
+  left: 16px;
+  width: 4px;
+  height: 7px;
+  border: solid var(--bg-panel);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
 }
 
 /* 提交前的复核：把每题答案和未回答项摆在一起再确认。 */
