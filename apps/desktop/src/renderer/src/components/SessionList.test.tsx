@@ -183,6 +183,25 @@ describe('SessionList · 父子层级（树线与分组）', () => {
     return session({ projectId: 'p1', scope: 'project', ...patch })
   }
 
+  it('shows all nine archived children when their parent remains in recent conversations', async () => {
+    const parent = projectSession({ id: 'parent', archived: false })
+    const children = Array.from({ length: 9 }, (_, index) => projectSession({
+      id: `child-${index}`, origin: 'child', parentSessionId: parent.id, archived: true,
+    }))
+    const list = [parent, ...children]
+    installBridge(list)
+    const store = getDefaultStore()
+    store.set(projectsAtom, [demo])
+    store.set(activeProjectIdAtom, demo.id)
+    store.set(sessionsAtom, list)
+    store.set(activeSessionIdAtom, parent.id)
+    const { container } = render(<SessionList />)
+    expect(screen.queryByRole('button', { name: /展开子会话/ })).toBeNull()
+    fireEvent.click(await screen.findByRole('button', { name: '已归档对话 · 9' }))
+    expect(container.querySelectorAll('.session-groups .project-item')).toHaveLength(9)
+    for (const child of children) expect(screen.getByText(child.title)).toBeTruthy()
+  })
+
   function renderTree() {
     const parent = projectSession({ id: 'parent', title: '父会话', updatedAt: NOW })
     const childA = projectSession({

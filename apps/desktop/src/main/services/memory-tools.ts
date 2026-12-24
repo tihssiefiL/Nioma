@@ -32,7 +32,7 @@ function sourceLabel(item: MemoryItem): string {
 }
 
 function scopeLabel(item: MemoryItem): string {
-  return item.projectId ? '本项目' : '全局'
+  return item.sessionId ? '本会话' : item.projectId ? '本项目' : '全局'
 }
 
 /** One line per entry, id last: the model needs it for update/delete. */
@@ -60,7 +60,7 @@ export function createMemoryTools(
     name: 'memory_list',
     label: '读取长期记忆',
     description:
-      '读取当前会话可见的长期记忆（全局条目 + 当前项目条目）。' +
+      '读取当前会话可见的长期记忆（全局、本会话及适用的项目条目）。' +
       '当用户询问“你记得什么”“我的偏好”“之前说过的约定”时，必须先调用本工具再回答，不要凭猜测作答。',
     promptSnippet: 'memory_list() — 读取长期记忆条目（含 id，可用于改/删）',
     parameters: Type.Object({}),
@@ -87,7 +87,7 @@ export function createMemoryTools(
       '记录一条长期记忆（用户偏好、身份、或会影响后续协作的项目事实）。' +
       '只记录用户明确表达过或已确认的稳定信息；不要记录一次性任务细节、临时状态或未经验证的推测。' +
       '写入后会在记忆面板可见并可被用户修改。',
-    promptSnippet: 'memory_add(text) — 记录一条长期记忆（agent 会话写入当前项目，chat 会话写入全局）',
+    promptSnippet: 'memory_add(text) — 记录一条长期记忆（有绑定项目时写入项目，否则仅写入当前会话）',
     parameters: Type.Object({
       text: Type.String({ description: '要记住的内容，一句话，不要超过 120 字' }),
     }),

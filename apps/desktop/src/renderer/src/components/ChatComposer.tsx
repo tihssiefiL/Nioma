@@ -86,7 +86,6 @@ interface ChatComposerProps {
   setAttachmentBusy: (busy: boolean) => void
   setGallery: (gallery: { items: AttachmentInfo[]; index: number }) => void
   writeDraft: (key: string, value: string) => void
-  sendQueued: (text: string) => Promise<boolean>
   submit: (text: string, paths: string[], attachments: AttachmentInfo[], files: InlineFile[]) => Promise<boolean | void>
 }
 
@@ -95,7 +94,7 @@ export function ChatComposer({
   mode, draftKey, draftSessionId, messageCount, lastTurnId, activeProject, activeProjectId, fileTree,
   generatedTree, byPath, textareaRef, lock, readonlyHint, hasChips, children, toolbar,
   projectName, checks, saveChecks, ensureSession, setAttachmentBusy, setGallery,
-  writeDraft, sendQueued, submit,
+  writeDraft, submit,
 }: ChatComposerProps): React.JSX.Element {
   const childLocked = Boolean(lock)
   const store = useStore()
@@ -555,9 +554,7 @@ export function ChatComposer({
   const running = status === 'streaming' || status === 'running'
   const plain = !inline.length && !hasChips && !referenced.length
   const [steering, setSteering] = useState(false)
-  const queueState = useTurnQueue(draftKey, status,
-    !!draftSessionId && !childLocked && !attachmentBusy && !compacting,
-    sendQueued)
+  const queueState = useTurnQueue(draftSessionId, status)
   async function steer() {
     const run = lastTurnId
     if (!draftSessionId || !run || steering || !plain || !input.trim()) return

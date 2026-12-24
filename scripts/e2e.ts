@@ -2020,7 +2020,8 @@ try {
     projectSection.locator('.list-groups > ul.project-list > .project-item')
   const project2Row = recentProjects().filter({ hasText: '第二项目' })
   await project2Row.hover()
-  await project2Row.locator('.project-archive').click()
+  await project2Row.locator('.row-more').hover()
+  await page.getByRole('menuitem', { name: '归档', exact: true }).click()
   // 归档后项目离开最近列表，面板底部出现吸底的归档入口。
   await projectSection.locator('.archive-entry').waitFor({ timeout: 10_000 })
   assert(
@@ -2062,7 +2063,8 @@ try {
 
   // 取消归档：回到最近列表，并写成显式 false。
   await archivedProject2.hover()
-  await archivedProject2.locator('.project-archive').click()
+  await archivedProject2.locator('.row-more').hover()
+  await page.getByRole('menuitem', { name: '取消归档', exact: true }).click()
   await projectSection
     .locator('.list-groups > ul.project-list > .project-item')
     .first()
@@ -2112,7 +2114,8 @@ try {
     .locator('.project-item')
     .filter({ hasText: firstSession.title })
   await defaultSessionRow.hover()
-  await defaultSessionRow.locator('.project-remove').click()
+  await defaultSessionRow.locator('.row-more').hover()
+  await page.getByRole('menuitem', { name: '移除会话', exact: true }).click()
   await page
     .getByRole('dialog')
     .filter({ hasText: '会从会话列表移除' })

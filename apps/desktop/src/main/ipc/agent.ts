@@ -333,15 +333,14 @@ export function registerAgentIpc(
     // current turn already sees them in context.
     // 通用助手不做自动记忆推断：临时检查结果与本机敏感信息不该被自动写进长期记忆。
     if (!general) {
-      const existingMemory = memoryStore.list()
+      const existingMemory = memoryStore.list(sessionId)
       for (const text of inferMemories(input, existingMemory.map((item) => item.text))) {
         memoryStore.add({ text, source: 'inferred' })
       }
     }
 
-    // Memory injection: global entries (no projectId) plus, in agent mode,
-    // entries scoped to the bound project. Chat sessions keep globals only.
-    const allMemory = memoryStore.list()
+    // list 只带入本会话的私有记忆，再按绑定项目过滤项目记忆。
+    const allMemory = memoryStore.list(sessionId)
     const scopedMemory = allMemory.filter(
       (item) => !item.projectId || (session.mode === 'agent' && item.projectId === session.projectId),
     )

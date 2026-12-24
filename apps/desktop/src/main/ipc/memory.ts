@@ -4,7 +4,7 @@ import type { MemoryInput, MemoryItem } from '@nioma/protocol'
 import type { MemoryStore } from '../services/memory-store'
 
 export function registerMemoryIpc(store: MemoryStore): void {
-  ipcMain.handle(MEMORY_IPC.LIST, (): MemoryItem[] => store.list())
+  ipcMain.handle(MEMORY_IPC.LIST, (_event, sessionId?: string): MemoryItem[] => store.list(sessionId))
 
   ipcMain.handle(MEMORY_IPC.ADD, (_event, input: unknown): MemoryItem => {
     if (typeof input !== 'object' || input === null) throw new Error('记忆参数无效')

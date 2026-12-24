@@ -211,6 +211,12 @@ export const ERROR_CODES = {
   REMOTE_ATTACHMENT_CONFLICT: '附件分块序号或内容与已接收的不一致',
   REMOTE_CHANGE_NOT_FOUND: '找不到指定的轮次或改动',
   REMOTE_CHANGE_UNAVAILABLE: '该轮次没有可用的改动记录',
+  /** 工具开关等状态类操作：宿主当前状态与 expected 不一致（已被另一端修改或正在变化）。 */
+  REMOTE_STATE_CHANGED: '会话状态已变化，请刷新后重试',
+  /** 停止请求的轮次已结束或不属于当前会话，不会影响新的轮次。 */
+  REMOTE_RUN_STALE: '目标轮次已结束或不属于当前会话',
+  /** 目录授权、系统软件安装 / 服务审批等只能在电脑端确认，远程无法回应。 */
+  REMOTE_HOST_ONLY: '该操作需要在电脑端确认或处理',
   // built-in project terminal（项目内置终端）
   TERMINAL_UNAVAILABLE: '当前环境无法使用终端',
   TERMINAL_PROFILE_MISSING: '未找到所选 Shell',

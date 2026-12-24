@@ -30,7 +30,6 @@ function setup(isRepo = true) {
   store.set(projectsAtom, [{ id: 'p', root: '/proj' } as ProjectInfo])
   store.set(activeProjectIdAtom, 'p')
   store.set(activeSessionIdAtom, 's')
-  // 状态栏只在 Agent 标签（项目会话上下文）显示。
   store.set(modeAtom, 'agent')
   store.set(sidePanelCollapsedAtom, true)
   store.set(sidePanelTabAtom, 'files')
@@ -64,7 +63,7 @@ function setup(isRepo = true) {
   return { store, fetch, branches, list, servicesList, servicesStop, change, command }
 }
 
-it('toggles panels without a Git repository, clears previews and hides in Chat', async () => {
+it('toggles panels without a Git repository, clears previews', async () => {
   const { store } = setup(false)
   await screen.findByText('1')
   expect(screen.queryByLabelText('Git 同步')).toBeNull()
@@ -83,8 +82,23 @@ it('toggles panels without a Git repository, clears previews and hides in Chat',
   fireEvent.click(screen.getByLabelText('页面'))
   expect(store.get(activePreviewIdAtom)).toBeNull()
   expect(store.get(sidePanelCollapsedAtom)).toBe(false)
+})
+
+it('keeps Chat shortcuts usable without exposing Agent controls', async () => {
+  const { store } = setup()
+  await screen.findByLabelText('Git 同步')
   act(() => store.set(modeAtom, 'chat'))
-  expect(screen.queryByLabelText('侧栏快捷入口')).toBeNull()
+  for (const label of ['Git 同步', '终端', '页面', '执行记录']) {
+    expect(screen.queryByLabelText(label)).toBeNull()
+  }
+  for (const [label, tab] of [['文件', 'files'], ['会话改动', 'changes'], ['记忆', 'memory'], ['待办', 'todos']] as const) {
+    const button = screen.getByLabelText(label)
+    fireEvent.click(button)
+    expect(store.get(sidePanelTabAtom)).toBe(tab)
+    expect(store.get(sidePanelCollapsedAtom)).toBe(false)
+    fireEvent.click(button)
+    expect(store.get(sidePanelCollapsedAtom)).toBe(true)
+  }
 })
 
 it('updates pending and running indicators for the active session only', async () => {

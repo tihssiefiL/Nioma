@@ -216,6 +216,38 @@ declare global {
         revokeGrant(sessionId: string, signature: string): Promise<boolean>
         /** 开关完全自动模式；返回开关后的状态。 */
         setAutoMode(sessionId: string, enabled: boolean): Promise<boolean>
+        /** 所有会话的排队快照（与手机追加共用同一队列，主进程唯一调度）。 */
+        queues(): Promise<import('@nioma/protocol').TurnQueueSnapshot[]>
+        /** 追加一条排队消息（增量操作，不与手机追加互相覆盖）。 */
+        queueAppend(
+          input: import('@nioma/protocol').TurnQueueAppendInput,
+        ): Promise<import('@nioma/protocol').TurnQueueSnapshot>
+        /** 暂停 / 继续某会话的排队（继续时带 resume）。 */
+        queueSetPaused(
+          input: import('@nioma/protocol').TurnQueueSetPausedInput,
+        ): Promise<import('@nioma/protocol').TurnQueueSnapshot>
+        /** 编辑某一条排队消息（按队列项 id）。 */
+        queueEdit(
+          input: import('@nioma/protocol').TurnQueueEditInput,
+        ): Promise<import('@nioma/protocol').TurnQueueSnapshot>
+        /** 上移某一条排队消息（按队列项 id 与目标位置）。 */
+        queueMove(
+          input: import('@nioma/protocol').TurnQueueMoveInput,
+        ): Promise<import('@nioma/protocol').TurnQueueSnapshot>
+        /** 移除某一条排队消息（按队列项 id）。 */
+        queueRemove(
+          input: import('@nioma/protocol').TurnQueueRemoveInput,
+        ): Promise<import('@nioma/protocol').TurnQueueSnapshot>
+        /** 清空某会话的排队（与停止当前轮次是两个动作）。 */
+        queueClear(
+          input: import('@nioma/protocol').TurnQueueClearInput,
+        ): Promise<import('@nioma/protocol').TurnQueueSnapshot>
+        /** 会话被删除 / 队列清空。 */
+        queueDrop(sessionId: string): Promise<void>
+        /** main → renderer：排队快照变化。 */
+        onQueue(
+          listener: (snapshot: import('@nioma/protocol').TurnQueueSnapshot) => void,
+        ): () => void
         respond(
           interactionId: string,
           payload: {
@@ -533,7 +565,7 @@ declare global {
         models(input: ChannelModelsRequest): Promise<ChannelModelsResult>
       }
       memory: {
-        list(): Promise<MemoryItem[]>
+        list(sessionId?: string): Promise<MemoryItem[]>
         add(input: MemoryInput): Promise<MemoryItem>
         update(
           id: string,

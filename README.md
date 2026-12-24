@@ -25,12 +25,16 @@ Nioma 只做一条主链路：
 - **发送图片与文件**（`attachments`）：手机分块上传（`attachments/begin|chunk|finish|abort`，块大小 128 KiB、临时文件 10 分钟过期），完成时校验总长度与 sha256；`sessions/send` 可选 `attachmentIds`（新建会话附带 `draftId`），落盘复用桌面附件服务（每轮最多 8 个、图片 10 MiB、其他 20 MiB），同名同内容幂等，冲突拒绝；解绑、超时与重启都会清理孤立临时文件。发送超时重试沿用同一请求标识，去重比较包含附件列表，不重复建会话或触发模型。
 - **按轮次查看改动**（`turn-changes`）：`changes/list(sessionId, turnId, cursor)` 返回项目相对路径、操作类型、增删统计、差异可用性与本轮真实自动验收记录（`自动验收` 工具步骤的命令、结果与失败摘要）；`changes/get` 分段返回统一 Diff、截断原因与下一游标。数据来自会话日志已保存的轮次记录，不用当前 Git 工作区差异冒充历史结果。
 - **会话真实终态**（`run-status`）：`sessions/list` 的会话摘要带 `lastRunStatus`（`done` / `failed` / `stopped` / `interrupted`），供手机区分成功、失败与停止；`sessions/get` 的轮次带附件元信息与改动摘要。
+- **模型选择**（`model-select`）：`models/list` 只返回已配置渠道与模型的标识、展示名与可用状态（不含 Key、请求头或完整配置，同名模型按渠道区分）；`sessions/setModel` 只改指定会话，运行中/等待交互拒绝，`expectedChannelId`/`expectedModelId` 与宿主不一致返回 `REMOTE_STATE_CHANGED`，下架或失效模型明确报错刷新、不静默换模型；新建会话可随 `sessions/send` 带 `channelId`/`modelId`，已有会话不能通过 send 换模型。
+- **运行中追加**（`queue-append`）：排队由主进程唯一持有与调度（桌面 `agent:queue*` 与手机 `sessions/enqueue` 共用同一个队列），`sessions/enqueue` 显式绑定 `sessionId`、当前 `runId` 与 `requestId`，重复请求返回同一队列项，旧轮次拒绝并保留草稿；`sessions/get` 详情带 `queue` 快照（id、位置、状态、暂停），本轮成功结束才派发下一条，失败/停止后暂停且不自动重试。
+- **会话搜索**（`session-search`）：`sessions/search` 搜索标题与已落盘正文（不含思维链与差异正文），按当前标签范围、项目、归档状态过滤与游标分页，只返回该设备可访问会话的命中摘要与可选 `turnId`；旧手机不传 `includeGeneral` 只搜项目会话。
+- **通用会话（Chat）同步**（`general-sessions`）：手机可显式 `includeGeneral` 列出/打开无项目的通用会话（含旧纯对话），摘要附 `scope`、`tools`、`toolsLocked`/锁定原因与 `activeRunId`；`sessions/send` 传 `scope=general` 新建（不传 `projectId`，可带初始 `tools`），续聊不能借 send 切换范围或工具开关。`sessions/setTools` 幂等切换工具开关（`expectedTools` 与宿主状态不一致返回 `REMOTE_STATE_CHANGED`），与桌面共用同一套开关服务；`sessions/stop` 需 `sessionId` 与 `runId` 精确匹配，旧轮次返回 `REMOTE_RUN_STALE`，不会误停新轮次。目录授权请求与系统软件安装/服务审批只以 `host_confirm` 展示给手机（「请在电脑端确认」+ 停止），`interactions/respond` 直接拒绝；Chat 首版不支持上传附件，历史附件读取按会话与轮次校验。旧手机不传 `includeGeneral` 时仍只看到项目会话。
 
 ### 对话
 
 | 功能 | 说明 |
 |------|------|
-| **Chat 标签（通用助手）** | 左上角保留 Agent / Chat 两个标签：Chat 不显示项目列表，列出**所有通用会话**（`sessionScopeOf = general`：通用助手与旧纯对话）；新建即为 `general + agent + 工具自动`，即使没有导入任何项目也能直接提问。有自己的会话工作目录（`workspaces/general/<sessionId>/`，重启复用、分叉新目录、不能越界读兄弟目录）、受控文件读写、搜索、网页读取与搜索、结构化环境查询（系统、架构、Node/Python/Java/Git 与包管理器版本及位置，固定探测、不执行任意命令）、附件与文件预览。不注册 `bash`、持久 shell、后台作业、委派、页面脚本或项目待办/任务，也不加载项目指令/项目技能/Git。旧 chat 首次打开仍是零工具；对话头部有「工作目录」入口，永久删除会话时只清理该会话自己的产物目录，不动任何授权目录 |
+| **Chat 标签（通用助手）** | 左上角保留 Agent / Chat 两个标签：Chat 不显示项目列表，列出**所有通用会话**（`sessionScopeOf = general`：通用助手与旧纯对话）；新建即为 `general + agent + 工具自动`，即使没有导入任何项目也能直接提问。已配对手机同样可以在 Chat 标签查看/新建通用会话、切换工具开关与停止当前回复；目录授权与系统安装/服务审批只在电脑端确认。有自己的会话工作目录（`workspaces/general/<sessionId>/`，重启复用、分叉新目录、不能越界读兄弟目录）、受控文件读写、搜索、网页读取与搜索、结构化环境查询（系统、架构、Node/Python/Java/Git 与包管理器版本及位置，固定探测、不执行任意命令）、附件与文件预览。不注册 `bash`、持久 shell、后台作业、委派、页面脚本或项目待办/任务，也不加载项目指令/项目技能/Git。旧 chat 首次打开仍是零工具；对话头部有「工作目录」入口，永久删除会话时只清理该会话自己的产物目录，不动任何授权目录 |
 | **Agent 标签（项目会话）** | 展示项目和当前选中项目的会话；项目行的「＋」始终绑定该行项目，对话区加号、菜单与 ⌘N 共用一个创建动作：Agent 下绑定所选项目，没有有效项目时给出「导入项目 / 切到 Chat」入口，不静默选首个项目；Chat 下新建固定 `general + agent + auto`。项目会话带项目文件/命令工具、项目指令与技能、自动验收、Git 与终端。两个标签分别记住上次会话，Agent 另记所选项目；空白草稿按范围和项目隔离；首装无项目默认进入 Chat；从搜索结果打开会话会同步切换标签与项目 |
 | **工具开关（通用会话）** | 通用会话输入区的「工具」开关默认开启，助手按需调用工具。关闭后仅进行文字对话（不能通过提示词或快捷指令重新打开），可在同一会话重新开启，历史与 ID 不变；旧 chat 重新开启会升级为通用助手。运行中或有待审批时禁用并说明原因；关闭时撤销本会话的临时授权与未使用执行许可，重新开启不恢复旧许可；切换只改 `tools`，不改变标签归属与选中态 |
 | **临时目录授权与项目保护** | 通用会话按需申请访问目录：用户从已登记项目多选或原生目录选择器添加，默认只读，可选本轮或本会话（保存在主进程内存，重启失效）。**已登记项目（含归档）最多只读**：即使授权父目录写入、即使工作区干净也不授写；包含项目的父目录只授只读并列出受保护子树；未登记 Git 仓库需显式确认才授写。主进程在授权时与每次实际写入前按最新项目登记表复核（覆盖新建/覆盖/编辑/移动/删除/祖先目录与符号链接），目录先获写授权、后被导入为项目时旧授权立即失效；会话头部可查看并撤销临时授权 |
@@ -209,6 +213,8 @@ Nioma 只做一条主链路：
 bun install
 bun run dev        # 启动桌面应用（开发态数据在 ~/.nioma-dev，不碰正式配置）
 bun run dev:reset  # 模拟首次安装：备份并清空开发数据目录，然后重启 dev
+bun run check      # 推送前本地检查：类型检查、单元测试、构建
+bun run check:full # 包含上述检查和 Electron 冒烟
 bun run typecheck  # 类型检查
 bun run test       # 单元测试
 bun run build      # 构建

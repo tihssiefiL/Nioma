@@ -80,7 +80,7 @@ afterEach(() => {
 })
 
 describe('DirectoryGrantDialog（B1 / B1.1）', () => {
-  it('展示申请用途、候选项目真实路径与限定文件', async () => {
+  it('展示申请用途、候选项目真实路径与仅限访问的文件', async () => {
     const bridge = installBridge()
     render(<DirectoryGrantDialog />)
     bridge.emitRequest()
@@ -121,16 +121,14 @@ describe('DirectoryGrantDialog（B1 / B1.1）', () => {
     )
   })
 
-  it('限定文件集合时禁用读写选项，只提交只读授权', async () => {
+  it('仅限文件时只显示只读说明，不出现读写选项', async () => {
     const bridge = installBridge()
     render(<DirectoryGrantDialog />)
     bridge.emitRequest()
 
-    const writeRadio = await screen.findByRole('radio', { name: /读写（限定文件集合时不可用）/ })
-    expect((writeRadio as HTMLInputElement).disabled).toBe(true)
-    expect((writeRadio as HTMLInputElement).checked).toBe(false)
-    expect((screen.getByRole('radio', { name: '只读' }) as HTMLInputElement).checked).toBe(true)
-    expect(screen.getByText(/限定文件集合不支持写入/)).toBeTruthy()
+    expect(await screen.findByText(/只读：仅读取上面列出的文件/)).toBeTruthy()
+    expect(screen.queryByRole('radio', { name: /读写/ })).toBeNull()
+    expect(screen.getByText(/不会读取所在目录的其他文件/)).toBeTruthy()
   })
 
   it('取消请求：按 cancelled 答复，不产生任何授权', async () => {

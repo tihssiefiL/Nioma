@@ -42,6 +42,8 @@ export interface ComposerToolbarProps {
   selectedChannelId: string | null
   selectedModelId: string | null
   channelSaving: boolean
+  /** 运行中 / 待审批 / 有排队消息时为原因文案：禁用模型切换并说明原因。 */
+  modelLockedReason?: string | null
   mcpServers: McpServerConfig[]
   mcpChoice: McpSessionChoice
   /** Agent 会话才渲染技能指定器；Chat 无工具，不显示。 */
@@ -246,7 +248,8 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
           channels={props.channels}
           selectedChannelId={props.selectedChannelId}
           selectedModelId={props.selectedModelId}
-          disabled={props.channelSaving}
+          disabled={props.channelSaving || Boolean(props.modelLockedReason)}
+          disabledReason={props.modelLockedReason ?? (props.channelSaving ? '正在切换模型' : undefined)}
           onSelect={props.onSelectModel}
         />
         {running ? (

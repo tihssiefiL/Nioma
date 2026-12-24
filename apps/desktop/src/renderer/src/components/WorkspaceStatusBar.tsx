@@ -39,6 +39,7 @@ interface TerminalShortcutState {
 const shortcuts = [
   { id: 'files', label: '文件', path: '' },
   { id: 'changes', label: '会话改动', path: 'M5 3h10l4 4v14H5z M8 10h6m-3-3v6m-3 4h7' },
+  { id: 'memory', label: '记忆', path: 'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14' },
   { id: 'todos', label: '待办', path: 'M3 6l2 2 4-5M12 6h9M3 16l2 2 4-5m3 3h9' },
   { id: 'terminal', label: '终端', path: 'M4 5l7 7-7 7m9-1h7' },
   {
@@ -54,12 +55,12 @@ function PanelShortcuts({ session, active, toggle, terminal }: {
   active: SidePanelTab | null
   toggle: (tab: SidePanelTab) => void
 }) {
+  const chat = useAtomValue(modeAtom) === 'chat'
   const [pending, setPending] = useState(0)
   const [running, setRunning] = useState(0)
   useEffect(() => {
     if (!session) return
     const { todos } = window.nioma.session
-    const { shell } = window.nioma
     let disposed = false
     let version = 0
     const loadTodos = () => {
@@ -72,7 +73,16 @@ function PanelShortcuts({ session, active, toggle, terminal }: {
       if (notice.sessionId === session) loadTodos()
     })
     loadTodos()
+    return () => {
+      disposed = true
+      offTodos()
+    }
+  }, [session])
 
+  useEffect(() => {
+    if (!session || chat) return
+    const { shell } = window.nioma
+    let disposed = false
     // 只跟踪运行中的命令 ID，输出分片不触发状态栏更新。订阅期间的结束事件优先于旧快照。
     const live = new Set<string>()
     const ended = new Set<string>()
@@ -98,13 +108,14 @@ function PanelShortcuts({ session, active, toggle, terminal }: {
     })
     return () => {
       disposed = true
-      offTodos()
       offShell()
     }
-  }, [session])
+  }, [session, chat])
 
   return <nav className="workspace-shortcuts" aria-label="侧栏快捷入口">
     {shortcuts.map(({ id, label, path }) => {
+      if (chat && (id === 'shell' || id === 'page')) return null
+      if (!chat && id === 'memory') return null
       if (id === 'terminal' && !terminal) return null
       const hint = id === 'terminal' && terminal
         ? (terminal.visible ? '收起终端' : terminal.count ? `展开终端 · ${terminal.count} 个标签` : '打开终端')
@@ -287,10 +298,9 @@ export function WorkspaceStatusBar() {
     if (active !== 'git' || mode !== 'agent' || generalAgent) setShortcut(null)
   }, [active, mode, setShortcut, generalAgent])
   useEffect(() => () => setShortcut(null), [project, setShortcut])
-  if (mode !== 'agent') return null
   const workspaceOpen = active === 'git' && gitPage === '工作区'
   return <div className="git-statusbar">
-    {!generalAgent && project && snapshot?.project === project && snapshot.status.repo.isRepo && (
+    {mode === 'agent' && !generalAgent && project && snapshot?.project === project && snapshot.status.repo.isRepo && (
       <GitControls key={project} project={project} status={snapshot.status} active={workspaceOpen}
         open={(target) => {
           if (target.kind === 'workspace' && workspaceOpen) {
@@ -303,7 +313,7 @@ export function WorkspaceStatusBar() {
     )}
     <PanelShortcuts terminal={terminalShortcut} key={session} session={session} active={active}
       toggle={(next) => active === next ? setCollapsed(true) : show(next)} />
-    <ServiceMenu />
+    {mode === 'agent' && <ServiceMenu />}
     <VersionButton />
   </div>
 }

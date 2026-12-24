@@ -2,7 +2,7 @@ import './bootstrap'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
-import { IPC, pickChannelModel } from '@nioma/protocol'
+import { AGENT_IPC, AGENT_PUSH, IPC, describeError, pickChannelModel, providerRequiresKey } from '@nioma/protocol'
 import {
   ANALYSIS_PUSH,
   DEFAULT_SHORTCUTS,
@@ -61,6 +61,13 @@ import { RemoteRequestStore } from './services/remote/remote-request-store'
 import { RemoteInteractionStore } from './services/remote/remote-interaction-store'
 import { RemoteIdentityStore } from './services/remote/remote-identity'
 import { RemoteService } from './services/remote/remote-service'
+import { TurnQueueService } from './services/turn-queue'
+import { searchSessions } from './services/session-search'
+import { buildRemoteSearchResult } from './services/remote/remote-search'
+import { hydrateLastRuns } from './services/remote/last-run'
+import { remoteSessionVisibility, remoteToolsLockedReason } from './services/remote/remote-session-scope'
+import { currentToolsOf, setGeneralTools } from './services/session-tools'
+import { setSessionModel } from './services/session-model'
 import { RemoteAttachmentStore } from './services/remote/remote-attachments'
 import { bindIrohEndpoint, IrohNetwork } from './services/remote/iroh-network'
 import { WorkerConfigStore } from './services/worker/worker-config-store'
@@ -468,6 +475,7 @@ app.whenReady().then(() => {
   // iroh 网络：端点身份（iroh-identity.json）与状态放在配置目录的 remote/ 下。
   const mobileNetwork = new IrohNetwork(bindIrohEndpoint, join(getConfigDir(), 'remote'), broadcastRemoteChanged)
   let remoteService: RemoteService | undefined
+  let turnQueue: TurnQueueService | undefined
   const fileService = new FileService()
   // Git 面板：服务只碰项目根，偏好独立落在 git.json，提交信息生成复用已有渠道。
   const gitPrefs = new GitPrefsStore()
@@ -534,7 +542,7 @@ app.whenReady().then(() => {
   })
 
   // Memory and todo tools are scoped by the running session: an agent session
-  // writes into its project bucket, a chat session stays global. The model
+  // writes into its project bucket, unbound memory stays in the session. The model
   // never chooses a scope, so it cannot write into the wrong project.
   const sessionScope = (sessionId: string): string | undefined => {
     const session = projectStore.getSession(sessionId)
@@ -551,7 +559,7 @@ app.whenReady().then(() => {
     // Read scope mirrors the prompt injection exactly: global entries plus the
     // entries scoped to the current project.
     const visible = (): MemoryItem[] =>
-      memoryStore.list().filter((item) => !item.projectId || item.projectId === scope)
+      memoryStore.list(request.payload.sessionId).filter((item) => !item.projectId || item.projectId === scope)
 
     switch (request.method) {
       case 'memoryList':
@@ -569,7 +577,7 @@ app.whenReady().then(() => {
         const item = memoryStore.add({
           text,
           source: 'inferred',
-          ...(scope ? { projectId: scope } : {}),
+          ...(scope ? { projectId: scope } : { sessionId: request.payload.sessionId }),
         })
         pushToRenderers(MEMORY_PUSH.CHANGED, { id: item.id })
         return { item }
@@ -873,6 +881,11 @@ app.whenReady().then(() => {
     for (const value of runSessions.values()) if (value === sessionId) return true
     return false
   }
+  /** 会话当前活跃轮次 id（没有运行中的轮次时返回 undefined）；远控停止按它精确匹配轮次。 */
+  const activeRunOf = (sessionId: string): string | undefined => {
+    for (const [runId, value] of runSessions) if (value === sessionId) return runId
+    return undefined
+  }
   /**
    * 会话是否属于外部接管任务：任务主会话记 workerTaskId，它派发的子会话沿
    * parentSessionId 上溯。用户自己的会话（含手机发起的普通对话）不在此列，
@@ -1015,7 +1028,13 @@ app.whenReady().then(() => {
     }
   }
   // 移动远控：经 iroh 端点向已配对设备提供项目、对话与交互能力。
-  const lastRemoteRuns = new Map<string, string>()
+  // 最后轮次以会话日志恢复（重启后未读、lastRunStatus、失败聚合与通知仍有可靠依据）。
+  const lastRemoteRuns = new Map<string, string>(
+    [...hydrateLastRuns({
+      sessionIds: projectStore.listAllSessions().map((session) => session.id),
+      readTurns: (sessionId) => sessionLog.readTurns(sessionId),
+    })].map(([sessionId, info]) => [sessionId, info.id] as const),
+  )
   remoteService = new RemoteService({
     configStore: remoteConfigStore,
     requests: remoteRequestStore,
@@ -1052,6 +1071,7 @@ app.whenReady().then(() => {
           isRunning: sessionRunning,
           analysisBusy: (id) => analysisService.isRunning(id),
           cleanup: (removedId) => {
+            memoryStore.clearSession(removedId)
             interactions.clearSession(removedId)
             void pageService.close(removedId).catch(() => undefined)
           },
@@ -1073,18 +1093,40 @@ app.whenReady().then(() => {
             request.kind === 'plan' ? request.plan : request.askUser
           return [payload.sessionId, request.interactionId] as const
         }))
+        const projects = new Set(projectStore.listProjects().map((project) => project.id))
         return projectStore.listAllSessions()
-        .filter((s) => s.mode === 'agent' && !s.flow && !s.childWriteScope && s.origin !== 'child')
-        .map(({ id, projectId, title, updatedAt, workerTaskId, starred, archived }) => {
+        .map((session) => ({ session, scope: remoteSessionVisibility(session, projects) }))
+        .filter((item): item is { session: (typeof item)['session']; scope: 'project' | 'general' } => item.scope !== null)
+        .map(({ session, scope }) => {
+          const { id, projectId, title, updatedAt, workerTaskId, starred, archived } = session
           const lastRunId = lastRemoteRuns.get(id)
           // lastRunId 在 run.finished 时更新，对应轮次已落盘：真实终态供手机区分成功/失败/停止。
           const lastTurn = lastRunId ? sessionLog.getTurn(id, lastRunId) : undefined
+          const running = sessionRunning(id)
+          const activeRunId = activeRunOf(id)
+          const pendingId = waiting.get(id)
+          // 排队里还有未发出的消息（含暂停队列）：工具开关与模型切换都锁定。
+          const queued = turnQueue?.hasPending(id) === true
+          // 通用会话：工具开关与锁定状态（运行中 / 停在待处理交互 / 有排队时不能切换）。
+          const lockedReason = scope === 'general'
+            ? remoteToolsLockedReason({ running, pendingInteraction: pendingId !== undefined, queued })
+            : undefined
           return {
-            id, projectId, title, updatedAt, running: sessionRunning(id),
+            id, projectId, scope, title, updatedAt, running,
+            ...(session.channelId ? { channelId: session.channelId } : {}),
+            ...(session.modelId ? { modelId: session.modelId } : {}),
+            ...(scope === 'general'
+              ? {
+                  tools: currentToolsOf(session),
+                  toolsLocked: lockedReason !== undefined,
+                  ...(lockedReason ? { toolsLockedReason: lockedReason } : {}),
+                }
+              : {}),
+            ...(activeRunId ? { activeRunId } : {}),
             ...(starred ? { starred: true } : {}),
             ...(archived !== undefined ? { archived } : {}),
             ...(workerTaskId ? { workerTaskId } : {}),
-            ...(waiting.has(id) ? { pendingInteractionId: waiting.get(id)! } : {}),
+            ...(pendingId ? { pendingInteractionId: pendingId } : {}),
             ...(lastRunId ? { lastRunId } : {}),
             ...(lastTurn ? { lastRunStatus: lastTurn.status } : {}),
           }
@@ -1128,11 +1170,18 @@ app.whenReady().then(() => {
         if (!turn) return undefined
         return { status: turn.status, changes: turn.changes, steps: turn.steps, attachments: turn.attachments }
       },
-      send: async ({ projectId, sessionId, content, attachmentIds }) => {
+      send: async ({ projectId, sessionId, content, attachmentIds, scope, tools, channelId, modelId }) => {
         const channel = channelService.list()[0]
         const id = sessionId ?? projectStore.createSession({
-          projectId, mode: 'agent', title: '新会话', channelId: channel?.id ?? '',
+          ...(scope === 'general'
+            // 通用会话：不分配虚拟项目，也不回退到第一个项目；工具开关首轮即生效。
+            ? { projectId: '', mode: 'agent' as const, scope: 'general' as const, tools: tools ?? 'auto' }
+            : { projectId: projectId ?? '', mode: 'agent' as const }),
+          title: '新会话', channelId: channel?.id ?? '',
           modelId: pickChannelModel(channel?.models ?? []),
+          // 新建时选定的模型随首轮一起落盘（已由宿主校验过可用性）。
+          ...(channelId ? { channelId } : {}),
+          ...(modelId ? { modelId } : {}),
         }).id
         try {
           // 草稿附件在会话创建后才落入会话附件库；已有会话的 id 原样返回。
@@ -1147,6 +1196,115 @@ app.whenReady().then(() => {
     },
     sessionExists: (id) => !!projectStore.getSession(id),
     runSnapshot: (sessionId) => runSnapshots.forSession(sessionId),
+    // 通用会话工具开关与桌面共用同一套服务；手机切换后推给桌面窗口，两端同步。
+    setSessionTools: (sessionId, tools, options) => {
+      setGeneralTools(
+        {
+          store: projectStore,
+          interactions,
+          sessionDirGrants,
+          isRunning: sessionRunning,
+          hasQueued: (id) => turnQueue?.hasPending(id) === true,
+          onUpdated: (updated) => pushToRenderers(SESSION_PUSH.UPDATED, updated),
+        },
+        sessionId,
+        tools,
+        options,
+      )
+    },
+    // 停止普通会话当前轮次：sessionId 与 runId 同时匹配才停，不影响下一轮或另一个会话。
+    stopSession: (sessionId, runId) => {
+      if (activeRunOf(sessionId) !== runId) return false
+      void runtime.cancelRun(runId).catch(() => undefined)
+      interactions.cancelRun(runId)
+      void delegation.cancelForRun(runId)
+      remoteService?.conversationChanged(sessionId)
+      return true
+    },
+    // 模型选择：只返回渠道/模型展示信息与可用状态，不含 Key 或完整配置。
+    models: () =>
+      channelService.list().flatMap((channel) => {
+        const available = channel.hasApiKey || !providerRequiresKey(channel.provider)
+        return channel.models.map((model) => ({
+          channelId: channel.id,
+          channelLabel: channel.label,
+          provider: channel.provider,
+          modelId: model,
+          label: model,
+          available,
+        }))
+      }),
+    // 切换会话绑定的模型：只改指定会话，不动全局默认值，也不改工具开关。
+    // 与桌面 `session:setChannel` 走同一个共享服务（运行中 / 待审批 / 排队中一律拒绝）。
+    setSessionModel: (targetId, targetChannelId, targetModelId, options) => {
+      const session = projectStore.getSession(targetId)
+      if (!session) throw new Error('会话不存在，请刷新会话列表')
+      const channel = channelService.list().find((item) => item.id === targetChannelId)
+      if (!channel || !channel.models.includes(targetModelId)) {
+        throw new Error(describeError('REMOTE_STATE_CHANGED', '模型或渠道已不可用'))
+      }
+      if (!channel.hasApiKey && providerRequiresKey(channel.provider)) {
+        throw new Error(describeError('REMOTE_STATE_CHANGED', '渠道尚未配置凭据'))
+      }
+      const updated = setSessionModel(
+        {
+          store: projectStore,
+          channelService,
+          interactions,
+          isRunning: sessionRunning,
+          hasQueued: (id) => turnQueue?.hasPending(id) === true,
+        },
+        targetId,
+        {
+          channelId: targetChannelId,
+          modelId: targetModelId,
+          strict: true,
+          ...(options.expectedChannelId !== undefined
+            ? { expectedChannelId: options.expectedChannelId }
+            : {}),
+          ...(options.expectedModelId !== undefined ? { expectedModelId: options.expectedModelId } : {}),
+        },
+      )
+      pushToRenderers(SESSION_PUSH.UPDATED, updated)
+      return updated
+    },
+    // 会话排队：桌面与手机共用同一个队列；主进程唯一调度。
+    get turnQueue() {
+      return turnQueue
+    },
+    // 会话搜索：只返回该设备可见（同一判定函数）的会话命中；标题与正文都搜。
+    searchSessions: (input) => {
+      const hits = searchSessions({ store: projectStore, log: sessionLog }, input.query, {
+        limit: 500,
+        perSessionLimit: 4,
+      }).hits.map((hit) => ({
+        sessionId: hit.sessionId,
+        sessionTitle: hit.sessionTitle,
+        ...(hit.turnId ? { turnId: hit.turnId } : {}),
+        field: hit.field,
+        snippet: hit.snippet,
+      }))
+      return buildRemoteSearchResult({
+        hits,
+        sessions: new Map(projectStore.listAllSessions().map((session) => [session.id, session])),
+        projectIds: new Set(projectStore.listProjects().map((project) => project.id)),
+        scope: input.scope,
+        projectId: input.projectId,
+        archived: input.archived,
+        includeGeneral: input.includeGeneral,
+        offset: input.offset,
+        limit: input.limit,
+        now: Date.now(),
+      })
+    },
+    hostConfirms: () =>
+      sessionDirGrants.listPending().map((view) => ({
+        id: view.id,
+        sessionId: view.sessionId,
+        runId: view.runId,
+        expiresAt: view.expiresAt,
+        title: '请求访问本机目录',
+      })),
     onChanged: () => broadcastRemoteChanged(),
     onPairRequest: () => {
       if (Notification.isSupported()) {
@@ -1443,6 +1601,8 @@ app.whenReady().then(() => {
           })
         }
         if (session) lastRemoteRuns.set(sessionId, event.runId)
+        // 运行中追加：本轮结束后按结果决定是否派发队列里的下一条（失败/停止即暂停）。
+        turnQueue?.onRunFinished(sessionId, turnStatus)
         sessionLog.appendTurnEnd(sessionId, {
           id: event.runId,
           text: event.text ?? '',
@@ -1538,6 +1698,70 @@ app.whenReady().then(() => {
     pluginManager,
     sessionDirGrants,
   )
+  turnQueue = new TurnQueueService({
+    file: join(getConfigDir(), 'turn-queues.json'),
+    isRunning: sessionRunning,
+    sessionExists: (sessionId) => !!projectStore.getSession(sessionId),
+    // 主进程唯一调度入口：桌面与手机的排队都经这里发出；回显走 run.snapshot 事件。
+    send: (sessionId, text) => sendDesktopMessage(sessionId, text),
+    onChanged: (sessionId) => {
+      const service = turnQueue
+      if (!service) return
+      // 空快照告诉渲染层移除该会话的排队；同一变化也唤醒手机的长轮询订阅。
+      pushToRenderers(AGENT_PUSH.QUEUE, service.snapshot(sessionId))
+      remoteService?.conversationChanged(sessionId)
+    },
+  })
+  ipcMain.handle(AGENT_IPC.QUEUE_LIST, () => turnQueue?.list() ?? [])
+  const requireQueue = (): TurnQueueService => {
+    if (!turnQueue) throw new Error('排队服务不可用')
+    return turnQueue
+  }
+  const queueSessionId = (value: unknown): string => {
+    if (typeof value !== 'string' || !value) throw new Error('会话 ID 无效')
+    return value
+  }
+  // 桌面渲染层的排队操作都是增量的（按队列项 id 定位）：与手机追加互不覆盖。
+  ipcMain.handle(AGENT_IPC.QUEUE_APPEND, (_event, input: unknown) => {
+    const raw = (input ?? {}) as { sessionId?: unknown; text?: unknown }
+    const sessionId = queueSessionId(raw.sessionId)
+    if (typeof raw.text !== 'string') throw new Error('排队内容无效')
+    return requireQueue().append(sessionId, raw.text)
+  })
+  ipcMain.handle(AGENT_IPC.QUEUE_PAUSED, (_event, input: unknown) => {
+    const raw = (input ?? {}) as { sessionId?: unknown; paused?: unknown; resume?: unknown }
+    const sessionId = queueSessionId(raw.sessionId)
+    if (typeof raw.paused !== 'boolean') throw new Error('排队状态无效')
+    return requireQueue().setPaused(sessionId, raw.paused, raw.resume === true)
+  })
+  ipcMain.handle(AGENT_IPC.QUEUE_EDIT, (_event, input: unknown) => {
+    const raw = (input ?? {}) as { sessionId?: unknown; queueId?: unknown; text?: unknown }
+    const sessionId = queueSessionId(raw.sessionId)
+    if (typeof raw.queueId !== 'string' || !raw.queueId) throw new Error('队列项无效')
+    if (typeof raw.text !== 'string') throw new Error('排队内容无效')
+    return requireQueue().edit(sessionId, raw.queueId, raw.text)
+  })
+  ipcMain.handle(AGENT_IPC.QUEUE_MOVE, (_event, input: unknown) => {
+    const raw = (input ?? {}) as { sessionId?: unknown; queueId?: unknown; toIndex?: unknown }
+    const sessionId = queueSessionId(raw.sessionId)
+    if (typeof raw.queueId !== 'string' || !raw.queueId) throw new Error('队列项无效')
+    if (typeof raw.toIndex !== 'number' || !Number.isFinite(raw.toIndex)) throw new Error('目标位置无效')
+    return requireQueue().move(sessionId, raw.queueId, Math.trunc(raw.toIndex))
+  })
+  ipcMain.handle(AGENT_IPC.QUEUE_REMOVE, (_event, input: unknown) => {
+    const raw = (input ?? {}) as { sessionId?: unknown; queueId?: unknown }
+    const sessionId = queueSessionId(raw.sessionId)
+    if (typeof raw.queueId !== 'string' || !raw.queueId) throw new Error('队列项无效')
+    return requireQueue().remove(sessionId, raw.queueId)
+  })
+  ipcMain.handle(AGENT_IPC.QUEUE_CLEAR, (_event, input: unknown) => {
+    const raw = (input ?? {}) as { sessionId?: unknown }
+    const sessionId = queueSessionId(raw.sessionId)
+    return requireQueue().clear(sessionId)
+  })
+  ipcMain.handle(AGENT_IPC.QUEUE_DROP, (_event, sessionId: unknown) => {
+    turnQueue?.drop(queueSessionId(sessionId))
+  })
   const terminalService = new TerminalService({
     getTabLimits: () => uiPrefsStore.get().terminalTabLimits,
     store: projectStore,
@@ -1650,6 +1874,11 @@ app.whenReady().then(() => {
     pageService,
     (sessionId) => analysisService.isRunning(sessionId),
     sessionDirGrants,
+    memoryStore,
+    // 电脑端切换工具开关后唤醒手机的长轮询订阅。
+    (sessionId) => remoteService?.conversationChanged(sessionId),
+    // 有排队消息（含暂停）同样禁止切换工具开关。
+    (sessionId) => turnQueue?.hasPending(sessionId) === true,
   )
   // 定时任务：只在应用运行时触发，触发的是普通 Agent 轮次（授权仍来自项目）。
   const scheduler = new Scheduler({

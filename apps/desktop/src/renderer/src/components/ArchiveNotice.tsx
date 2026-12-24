@@ -53,7 +53,7 @@ export function ArchiveNotice({
     <div className="archive-notice" role="status" key={notice.at}>
       <span className="archive-notice-text" title={notice.title}>
         {notice.archived
-          ? `已归档「${notice.title}」，可在下方「归档」里找回`
+          ? `已归档「${notice.title}」，可在下方归档列表中找回`
           : `已取消归档「${notice.title}」，已放回最近列表`}
       </span>
       {notice.archived && onUndo ? (

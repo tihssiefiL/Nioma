@@ -13,6 +13,7 @@ import { draftsAtom } from '../atoms/ui-atoms'
 import { getSessionChat, type ChatMessage } from '../atoms/chat-atoms'
 import { persistDraft } from '../lib/composer-drafts'
 import { formatIpcError } from '../lib/ipc-error'
+import { redactHomePath } from '../lib/redact-path'
 
 /**
  * 从 Chat 转交单个项目（B1.2）。
@@ -587,7 +588,7 @@ export function HandoffDialog({ open, onClose }: { open: boolean; onClose: () =>
               <div className="handoff-facts">
                 <div>
                   <span className="muted">工作区路径</span>
-                  <span className="handoff-path">{selected.root}</span>
+                  <span className="handoff-path">{redactHomePath(selected.root)}</span>
                 </div>
                 <div>
                   <span className="muted">运行中任务</span>

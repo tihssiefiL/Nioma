@@ -24,6 +24,8 @@
     "dist:win": "bun --filter @nioma/desktop dist:win",
     "dist:win:arm64": "bun --filter @nioma/desktop dist:win:arm64",
     "typecheck": "tsc --noEmit",
+    "check": "bun run typecheck && bun run test && bun run build",
+    "check:full": "bun run check && bun run smoke",
     "test": "vitest run",
     "smoke": "bun run scripts/smoke.ts",
     "e2e": "bun run scripts/e2e.ts",

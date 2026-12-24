@@ -28,9 +28,9 @@ import { resolveRestoredSession } from '../lib/startup-restore'
 import { selectionMemoryAtom } from '../atoms/selection-atoms'
 import { SESSION_STATUS_LABELS } from '../lib/session-status'
 import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-status-atoms'
-import { Tooltip, confirm, notify } from '../ui'
+import { Tooltip, Menu, confirm, notify } from '../ui'
 import {
-  ArchiveIcon,
+  ActionMenuIcon, ArchiveIcon,
   BranchIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -409,7 +409,7 @@ export function SessionList(): React.JSX.Element {
   }
 
   /** 父会话 → 子会话数量（只在同一组内统计，跨组不嵌套）。 */
-  const childCounts = countChildrenByParent([...recent, ...archivedList])
+  const childCounts = countChildrenByParent(archiveView ? archivedList : recent)
 
   function toggleChildren(parentId: string): void {
     setExpandedParents((current) =>
@@ -542,49 +542,29 @@ export function SessionList(): React.JSX.Element {
             )}
           </span>
         </button>
-        <div className="row-actions">
-          <Tooltip label={isStarred ? '取消星标 · 只是标记，不影响顺序' : '星标 · 只是标记，不影响顺序'}>
-            <button
-              type="button"
-              className={`row-action session-star${isStarred ? ' is-starred' : ''}`}
-              aria-label={isStarred ? `取消星标：${session.title}` : `星标会话：${session.title}`}
-              aria-pressed={isStarred}
-              onClick={() => void toggleStar(session)}
-            >
-              <StarIcon filled={isStarred} />
-            </button>
-          </Tooltip>
-          <Tooltip label="重命名 · 只改显示名，不影响对话内容">
-            <button
-              type="button"
-              className="row-action session-rename"
-              aria-label={`重命名会话：${session.title}`}
-              onClick={() => setRenaming(session)}
-            >
-              <PencilIcon />
-            </button>
-          </Tooltip>
-          <Tooltip label={archived ? '取消归档 · 放回最近列表' : '归档 · 收进下方归档组'}>
-            <button
-              type="button"
-              className="row-action session-archive"
-              aria-label={archived ? `取消归档：${session.title}` : `归档会话：${session.title}`}
-              onClick={() => void toggleArchive(session, !archived)}
-            >
-              {archived ? <UnarchiveIcon /> : <ArchiveIcon />}
-            </button>
-          </Tooltip>
-          <Tooltip label="移除 · 记录仍留在磁盘">
-            <button
-              type="button"
-              className="row-action project-remove"
-              aria-label={`移除会话：${session.title}`}
-              onClick={() => void remove(session.id)}
-            >
-              <TrashIcon />
-            </button>
-          </Tooltip>
-        </div>
+        <Menu
+          label={`会话更多操作：${session.title}`}
+          openOnHover
+          side="right"
+          triggerClassName="row-more"
+          triggerContent={<ActionMenuIcon />}
+          items={[
+            {
+              id: 'star', label: isStarred ? '取消星标' : '星标会话',
+              icon: <StarIcon filled={isStarred} />, onSelect: () => void toggleStar(session),
+            },
+            { id: 'rename', label: '重命名', icon: <PencilIcon />, onSelect: () => setRenaming(session) },
+            {
+              id: 'archive', label: archived ? '取消归档' : '归档',
+              icon: archived ? <UnarchiveIcon /> : <ArchiveIcon />,
+              onSelect: () => void toggleArchive(session, !archived),
+            },
+            {
+              id: 'remove', label: '移除会话', icon: <TrashIcon />, danger: true,
+              onSelect: () => void remove(session.id),
+            },
+          ]}
+        />
       </>
     )
   }
@@ -713,11 +693,11 @@ export function SessionList(): React.JSX.Element {
             >
               ← 返回
             </button>
-            <span className="muted archive-view-count">归档 · {archivedList.length}</span>
+            <span className="muted archive-view-count">已归档对话 · {archivedList.length}</span>
           </div>
           <div className="session-groups">
             {archivedList.length === 0 ? (
-              <p className="muted projects-empty">归档里还没有会话。</p>
+              <p className="muted projects-empty">暂无已归档对话。</p>
             ) : (
               renderList(archivedList, true)
             )}
@@ -748,7 +728,7 @@ export function SessionList(): React.JSX.Element {
           {recent.length === 0 ? (
             <p className="muted projects-empty">
               {archivedList.length > 0
-                ? '最近列表是空的，旧对话收在下方「归档」里。'
+                ? '最近列表是空的，旧对话收在下方「已归档对话」里。'
                 : '还没有可以显示的会话。'}
             </p>
           ) : mode === 'agent' ? (
@@ -768,7 +748,7 @@ export function SessionList(): React.JSX.Element {
       {!archiveView && archivedList.length > 0 ? (
         <button type="button" className="archive-entry" onClick={() => setArchiveView(true)}>
           <ChevronRightIcon />
-          <span>归档 · {archivedList.length}</span>
+          <span>已归档对话 · {archivedList.length}</span>
         </button>
       ) : null}
     </section>

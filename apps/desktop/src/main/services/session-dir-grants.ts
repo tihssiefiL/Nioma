@@ -357,6 +357,11 @@ export class SessionDirGrantService {
       .map((item) => item.view)
   }
 
+  /** 所有会话当前等待确认的请求（远控只用于展示「请在电脑端确认」，不接受远程回应）。 */
+  listPending(): DirectoryGrantRequestView[] {
+    return [...this.pending.values()].map((item) => item.view)
+  }
+
   /** 停止本轮：该轮挂起的授权请求按取消处理。 */
   cancelRun(runId: string): void {
     for (const [id, pending] of this.pending) {

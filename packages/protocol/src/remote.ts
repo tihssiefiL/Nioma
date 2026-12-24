@@ -8,6 +8,7 @@
 
 import type { AttachmentInfo } from './attachment'
 import type { AskUserQuestion } from './interaction'
+import type { SessionScope, SessionToolMode } from './project'
 import type { PersistedTurnStatus } from './session'
 import type { WorkerTaskStatus } from './worker'
 
@@ -56,7 +57,22 @@ export const REMOTE_CAPABILITIES = {
   TURN_CHANGES: 'turn-changes',
   /** 会话摘要带 lastRunStatus（真实终态）。 */
   RUN_STATUS: 'run-status',
+  /**
+   * 通用会话（Chat）与工具开关：`sessions/list|get|send` 显式传 `includeGeneral`/`scope`，
+   * `sessions/setTools`、`sessions/stop` 可用。没有该标记的电脑只按项目会话处理。
+   */
+  GENERAL_SESSIONS: 'general-sessions',
+  /** 手机可查询可用模型列表，并按会话切换模型（`models/list`、`sessions/setModel`）。 */
+  MODEL_SELECT: 'model-select',
+  /** 运行中会话可追加一条排队消息（`sessions/enqueue`），由电脑端唯一调度。 */
+  QUEUE_APPEND: 'queue-append',
+  /** 手机可检索电脑上的会话标题与已落盘正文（`sessions/search`）。 */
+  SESSION_SEARCH: 'session-search',
 } as const
+
+/** 通用会话工具开关被锁定的原因（运行中 / 有待处理交互 / 有排队轮次）。 */
+export const REMOTE_TOOLS_LOCK_REASONS = ['running', 'pending', 'queued'] as const
+export type RemoteToolsLockedReason = (typeof REMOTE_TOOLS_LOCK_REASONS)[number]
 
 /** 附件上传上限：与桌面附件服务一致（每轮最多 8 个、图片 10 MiB、其他 20 MiB）。 */
 export const REMOTE_ATTACHMENT_LIMITS = {
@@ -284,7 +300,7 @@ export interface RemoteApprovalItem {
 
 /* --------------------------- 待处理交互（远程） --------------------------- */
 
-export const REMOTE_INTERACTION_KINDS = ['approval', 'ask_user', 'plan'] as const
+export const REMOTE_INTERACTION_KINDS = ['approval', 'ask_user', 'plan', 'host_confirm'] as const
 export type RemoteInteractionKind = (typeof REMOTE_INTERACTION_KINDS)[number]
 
 export function isRemoteInteractionKind(value: unknown): value is RemoteInteractionKind {
@@ -329,16 +345,30 @@ export interface RemotePlanInteraction extends RemoteInteractionBase {
   risks?: string[]
 }
 
-/** 待处理交互（`interactions/list` 与 `sessions/get`）；三类交互在同一列表里按 `kind` 区分。 */
+/**
+ * 仅电脑可处理的事项：目录访问授权请求、系统软件安装 / 服务审批。
+ *
+ * 手机只能看到「请在电脑端确认」与停止操作，不能回应；`interactions/respond` 直接拒绝。
+ */
+export interface RemoteHostConfirmInteraction extends RemoteInteractionBase {
+  kind: 'host_confirm'
+  /** 需要电脑端处理的事项（不含命令参数、目录路径或凭据）。 */
+  title: string
+}
+
+/** 待处理交互（`interactions/list` 与 `sessions/get`）；各类交互在同一列表里按 `kind` 区分。 */
 export type RemoteInteractionEntry =
   | RemoteApprovalInteraction
   | RemoteAskUserInteraction
   | RemotePlanInteraction
+  | RemoteHostConfirmInteraction
 
 export interface RemoteInteractionsListParams {
   projectId?: string
   taskId?: string
   sessionId?: string
+  /** 显式选择是否包含通用会话的待处理项；旧手机不传时只看项目会话。 */
+  includeGeneral?: boolean
 }
 
 export const REMOTE_INTERACTION_DECISIONS = ['approve', 'deny', 'reject'] as const
@@ -380,7 +410,24 @@ export type RemoteInteractionResponse =
 
 export interface RemoteConversation {
   id: string
+  /** 项目会话是有效项目 ID；通用会话（scope=general）为空串。 */
   projectId: string
+  /**
+   * 会话范围（能力 `general-sessions`）。旧版电脑不返回，手机按 `project` 处理。
+   * `general` 即 Chat 标签下的通用助手 / 旧纯对话。
+   */
+  scope?: SessionScope
+  /** 通用会话的工具开关（auto / off）；项目会话省略。 */
+  tools?: SessionToolMode
+  /** 当前是否禁止切换工具开关（运行中 / 有待处理交互）；项目会话省略。 */
+  toolsLocked?: boolean
+  /** 工具开关被锁定的原因；未锁定时省略。 */
+  toolsLockedReason?: RemoteToolsLockedReason
+  /** 当前正在运行的轮次 id；空闲时省略。`sessions/stop` 必须带上它做精确匹配。 */
+  activeRunId?: string
+  /** 会话绑定的模型渠道与模型（能力 `model-select`）。 */
+  channelId?: string
+  modelId?: string
   title: string
   updatedAt: number
   running: boolean
@@ -403,11 +450,34 @@ export interface RemoteConversationGetParams {
   /** 带上上次响应的游标即可等待新事件。首次连接、断线恢复时取完整快照。 */
   cursor?: string
   liveRunId?: string
+  /** 显式允许访问通用会话；不传时只接受项目会话。 */
+  includeGeneral?: boolean
+}
+
+/** 排队中的一条消息（首版只追加文字）。 */
+export interface RemoteQueueItem {
+  /** 队列项 id（`sessions/enqueue` 返回的 queueId）。 */
+  id: string
+  text: string
+  /** queued：等待发送；sending：电脑端正在发出这一条。 */
+  status: 'queued' | 'sending'
+}
+
+/** 电脑端该会话当前的排队快照（与桌面共用同一个队列）。 */
+export interface RemoteTurnQueue {
+  items: RemoteQueueItem[]
+  paused: boolean
 }
 
 /** `sessions/list` 结果：手机已配对的电脑上所有项目对话（含后续新建的）。 */
 export interface RemoteConversationListResult {
   items: RemoteConversation[]
+}
+
+/** `sessions/list` 参数：旧手机不传时只返回项目会话。 */
+export interface RemoteConversationListParams {
+  /** 显式启用通用会话（Chat）；需要电脑声明 `general-sessions` 能力。 */
+  includeGeneral?: boolean
 }
 
 export interface RemoteConversationActivity {
@@ -448,13 +518,128 @@ export interface RemoteTurnChangeSummary {
 }
 
 export interface RemoteConversationSend {
-  projectId: string
+  /** 项目会话必填；新建通用会话不传（传空串也按非法参数拒绝）。 */
+  projectId?: string
   sessionId?: string
   content: string
+  /**
+   * 会话范围：新建通用会话时显式传 `general`；项目请求沿用原参数（缺省按项目处理）。
+   * 续聊时按宿主记录校验，不能通过 send 切换已存在会话的范围或工具状态。
+   */
+  scope?: SessionScope
+  /** 新建通用会话的初始工具开关（缺省 `auto`）；已有会话不接受该参数。 */
+  tools?: SessionToolMode
+  /** 新建会话时选择的模型渠道与模型；已有会话切换模型走 `sessions/setModel`。 */
+  channelId?: string
+  modelId?: string
   /** 已上传附件的 id（`attachments/finish` 返回）；与桌面原有附件处理一致。 */
   attachmentIds?: string[]
   /** 新建会话的草稿标识：与 `attachments/begin.draftId` 一致，用于把草稿附件落到新会话。 */
   draftId?: string
+}
+
+/** 手机会话搜索：按范围/项目/归档过滤，标题与正文命中返回摘要。 */
+export interface RemoteSessionSearchParams {
+  query: string
+  /** 当前标签范围：`general`（Chat）或 `project`（Agent）；省略表示两者都搜。 */
+  scope?: SessionScope
+  /** 只搜某个项目（仅项目会话）。 */
+  projectId?: string
+  /** 归档状态过滤：active（默认）/ archived / all。 */
+  archived?: 'active' | 'archived' | 'all'
+  /** 分页游标（上一页返回的 nextCursor）。 */
+  cursor?: string
+  /** 每页条数（上限 50）。 */
+  limit?: number
+  /** 显式允许返回通用会话的结果；旧手机不传时只搜项目会话。 */
+  includeGeneral?: boolean
+}
+
+export interface RemoteSessionSearchItem {
+  sessionId: string
+  title: string
+  scope: SessionScope
+  projectId: string
+  /** 命中的轮次 id（标题命中时可能省略）。 */
+  turnId?: string
+  /** 命中摘要（换行已折叠、限长；不含思维链与差异正文）。 */
+  snippet: string
+  updatedAt: number
+  archived?: boolean
+}
+
+export interface RemoteSessionSearchResult {
+  items: RemoteSessionSearchItem[]
+  nextCursor?: string
+}
+
+/** 运行中追加：显式绑定会话、当前轮次、请求标识与文本。 */
+export interface RemoteSessionEnqueueParams {
+  sessionId: string
+  /** 当前活跃轮次 id；与宿主当前轮次不一致时拒绝（不转成即时发送）。 */
+  runId: string
+  /** 幂等请求标识：重复请求返回同一队列项。 */
+  requestId: string
+  content: string
+}
+
+export interface RemoteSessionEnqueueResult {
+  sessionId: string
+  /** 队列项 id，对应 `sessions/get` 里 `queue.items[].id`。 */
+  queueId: string
+  /** 在队列中的位置（从 1 开始）；已离队（sent）时为 0。 */
+  position: number
+  /**
+   * queued：排队中；sending：电脑端正在发出；sent：已发出并离队；
+   * removed：已被电脑端从队列移除（未发送）。后两者不得再自动重新入队。
+   */
+  status: 'queued' | 'sending' | 'sent' | 'removed'
+}
+
+/** 手机可选的模型：只含渠道与模型标识、展示名与可用状态，不含 Key、地址或完整配置。 */
+export interface RemoteModelOption {
+  channelId: string
+  channelLabel: string
+  provider: string
+  modelId: string
+  label: string
+  /** 该渠道当前可用（已配置凭据且模型仍在）。 */
+  available: boolean
+}
+
+export interface RemoteModelsListResult {
+  items: RemoteModelOption[]
+}
+
+/** 远程切换会话绑定的模型：只改指定会话，不动电脑全局默认，也不改工具状态。 */
+export interface RemoteSessionSetModelParams {
+  sessionId: string
+  channelId: string
+  modelId: string
+  /** 期望的当前值：与宿主记录不一致时返回 `REMOTE_STATE_CHANGED`，不写入。 */
+  expectedChannelId?: string
+  expectedModelId?: string
+}
+
+/** 远程切换通用会话的工具开关（仅 general；幂等，按期望值校验后写入）。 */
+export interface RemoteSessionSetToolsParams {
+  sessionId: string
+  tools: SessionToolMode
+  /** 期望的当前值：与宿主实际状态不一致时返回 `REMOTE_STATE_CHANGED`，不写入。 */
+  expectedTools?: SessionToolMode
+}
+
+/** 远程停止当前轮次：sessionId 与 runId 同时匹配才停止。 */
+export interface RemoteSessionStopParams {
+  sessionId: string
+  runId: string
+}
+
+export interface RemoteSessionStopResult {
+  sessionId: string
+  runId: string
+  /** 已发出停止；false 表示该轮次已不是当前活跃轮次。 */
+  stopped: boolean
 }
 
 /** 远程重命名会话：只改显示名，对话内容、顺序与归档都不变。 */
@@ -502,6 +687,12 @@ export const REMOTE_RPC_METHODS = [
   'sessions/list',
   'sessions/get',
   'sessions/send',
+  'models/list',
+  'sessions/setModel',
+  'sessions/enqueue',
+  'sessions/search',
+  'sessions/setTools',
+  'sessions/stop',
   'sessions/rename',
   'sessions/setStarred',
   'sessions/setArchived',
@@ -599,6 +790,8 @@ export interface RemoteAttachmentReadParams {
   turnId: string
   attachmentId: string
   offset: number
+  /** 通用会话的历史附件需要显式允许；旧手机不传时只接受项目会话。 */
+  includeGeneral?: boolean
 }
 
 export interface RemoteAttachmentReadResult {

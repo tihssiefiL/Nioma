@@ -1035,22 +1035,17 @@ try {
   const archiveSourceRow = recentRows().first()
   await archiveSourceRow.locator('.project-name').click()
   await archiveSourceRow.hover()
-  await page.waitForFunction(() => {
-    const button = document.querySelector('.project-item:hover .session-archive')
-    return button && getComputedStyle(button).opacity === '1'
-  }, undefined, { timeout: 5000 })
-
-  // 行尾按钮平时透明：悬停整行才出现，命中区不小于 26px。
-  const archiveOpacity = await archiveSourceRow
-    .locator('.session-archive')
-    .evaluate((el) => getComputedStyle(el).opacity)
-  const removeBox = await archiveSourceRow.locator('.project-remove').boundingBox()
-  if (archiveOpacity !== '1') throw new Error(`archive button stays hidden: ${archiveOpacity}`)
-  if (!removeBox || removeBox.width < 25.5 || removeBox.height < 25.5) {
-    throw new Error(`remove hit area too small: ${JSON.stringify(removeBox)}`)
+  const more = archiveSourceRow.locator('.row-more')
+  const moreBox = await more.boundingBox()
+  if (!moreBox || moreBox.width < 26 || moreBox.height < 26) {
+    throw new Error(`menu hit area too small: ${JSON.stringify(moreBox)}`)
   }
-
-  await archiveSourceRow.locator('.session-archive').click()
+  await more.hover()
+  const sessionMenuBox = await page.getByRole('menu', { name: /^会话更多操作/ }).boundingBox()
+  if (!sessionMenuBox || sessionMenuBox.x < moreBox.x + moreBox.width) {
+    throw new Error('session menu did not open to the right')
+  }
+  await page.getByRole('menuitem', { name: '归档', exact: true }).click()
   // 归档后行离开最近列表，面板底部出现吸底的归档入口。
   await chatSection.locator('.archive-entry').waitFor({ timeout: 10_000 })
   if ((await recentRows().count()) !== chatRowsBefore - 1) {
@@ -1081,7 +1076,8 @@ try {
   // 取消归档：回到最近列表，并且写成显式 false，避免 30 天规则下一秒又弹回去。
   await archivedRow.hover()
   await page.waitForTimeout(300) // 行尾按钮同样是悬停才现行
-  await archivedRow.locator('.session-archive').click()
+  await archivedRow.locator('.row-more').hover()
+  await page.getByRole('menuitem', { name: '取消归档', exact: true }).click()
   // 归档视图里已经没有它了，点「返回」回到最近列表。
   await archivedRows().first().waitFor({ state: 'detached', timeout: 10_000 })
   await chatSection.locator('.archive-view-back').click()
@@ -1180,7 +1176,8 @@ try {
   const titlesBeforeStar = await rowTitles()
   const starRow = recentRows().first()
   await starRow.hover()
-  await starRow.locator('.session-star').click()
+  await starRow.locator('.row-more').hover()
+  await page.getByRole('menuitem', { name: '星标会话', exact: true }).click()
   // 标记出现在第二行（时间前面），行的位置与标题顺序都不变。
   await page.waitForFunction(() => Boolean(document.querySelector('.session-star-mark')), undefined, {
     timeout: 10_000,
@@ -1406,9 +1403,8 @@ try {
   // 通用会话激活时不显示项目 Git 控件：用项目行的加号新建绑定该项目的会话。
   const reviewProjectRow = review.locator('.project-item', { hasText: 'review-project' }).first()
   await reviewProjectRow.hover()
-  await reviewProjectRow
-    .getByRole('button', { name: '新建项目会话：review-project', exact: true })
-    .click()
+  await reviewProjectRow.locator('.row-more').hover()
+  await review.getByRole('menuitem', { name: '新建项目会话', exact: true }).click()
   const bar = review.locator('.git-statusbar')
   await bar.waitFor({ timeout: 10_000 })
   const todosButton = bar.getByRole('button', { name: '待办', exact: true })

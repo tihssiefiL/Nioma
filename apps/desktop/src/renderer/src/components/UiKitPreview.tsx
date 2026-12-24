@@ -390,6 +390,14 @@ export function UiKitPreview(): React.JSX.Element {
         <h2>行动菜单（Menu）</h2>
         <div className="ui-kit-row">
           <Menu
+            openOnHover
+            side="right"
+            label="悬停展开操作"
+            triggerContent="悬停展开"
+            triggerClassName="ui-kit-hover-menu"
+            items={[{ id: 'rename', label: '重命名', onSelect: () => notify.info({ title: '重命名示例' }) }]}
+          />
+          <Menu
             label="示例文件 的更多操作"
             onOpen={() => setMenuOpens((count) => count + 1)}
             items={[

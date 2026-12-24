@@ -151,7 +151,7 @@ export function useOutsideClick(
 /* Anchored popover position                                           */
 /* ------------------------------------------------------------------ */
 
-export type PopoverPlacement = 'bottom-start' | 'bottom-center' | 'bottom-end'
+export type PopoverPlacement = 'bottom-start' | 'bottom-center' | 'bottom-end' | 'right-start'
 
 export interface AnchoredPositionOptions {
   open: boolean
@@ -214,7 +214,10 @@ export function useAnchoredPosition(options: AnchoredPositionOptions): CSSProper
       const spaceBelow = window.innerHeight - rect.bottom - gap - viewportPadding
       const spaceAbove = rect.top - gap - viewportPadding
       const openBelow = measured === 0 ? spaceBelow >= maxHeight : spaceBelow >= measured || spaceBelow >= spaceAbove
-      const available = Math.max(96, openBelow ? spaceBelow : spaceAbove)
+      const sideways = placement === 'right-start'
+      const available = sideways
+        ? Math.max(0, window.innerHeight - 2 * viewportPadding)
+        : Math.max(96, openBelow ? spaceBelow : spaceAbove)
       const limit = Math.min(maxHeight, available)
       const width = matchWidth
         ? rect.width
@@ -226,13 +229,22 @@ export function useAnchoredPosition(options: AnchoredPositionOptions): CSSProper
             ? rect.left + rect.width / 2 - width / 2
             : rect.left
       const maxLeft = window.innerWidth - width - viewportPadding
+      let top = openBelow ? rect.bottom + gap : undefined
+      if (sideways) {
+        left = rect.right + gap
+        if (left > maxLeft && rect.left - gap - width >= viewportPadding) {
+          left = rect.left - gap - width
+        }
+        const maxTop = window.innerHeight - viewportPadding - Math.min(measured, limit)
+        top = Math.max(viewportPadding, Math.min(rect.top, maxTop))
+      }
       left = Math.min(Math.max(viewportPadding, left), Math.max(viewportPadding, maxLeft))
 
       setStyle({
         position: 'fixed',
         // 向上展开时固定底边，异步加载更多条目只会向上增长，不会盖住触发器。
-        top: openBelow ? rect.bottom + gap : undefined,
-        bottom: openBelow ? undefined : window.innerHeight - rect.top + gap,
+        top,
+        bottom: sideways || openBelow ? undefined : window.innerHeight - rect.top + gap,
         left,
         // 至少与触发器同宽；选项更宽时弹层被内容撑开（受 maxWidth 限制），
         // 否则长选项会被截断成省略号。

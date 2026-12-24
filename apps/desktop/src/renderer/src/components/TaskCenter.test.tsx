@@ -21,7 +21,7 @@ it('prioritizes approvals, filters paused queues even on failure and opens their
   store.set(analysisAttentionAtom, new Map([
     ['review', 'awaiting_approval'], ['retry', 'failed'], ['foreign', 'failed'],
   ]))
-  store.set(turnQueuesAtom, () => ({ retry: { items: ['continue'], paused: true } }))
+  store.set(turnQueuesAtom, () => ({ retry: { items: [{ id: 'q1', text: 'continue' }], paused: true } }))
   const sessions: SessionInfo[] = ['retry', 'foreign', 'review'].map(id => ({
     id, projectId: id === 'foreign' ? 'p2' : 'p1', title: id, mode: 'agent',
     channelId: '', modelId: '', status: 'idle', createdAt: 1, updatedAt: 1,

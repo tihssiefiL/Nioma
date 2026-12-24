@@ -1,3 +1,4 @@
+import { menuAimPending, trackMenuAim } from './menu-aim'
 import { useEffect, useId, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { Portal } from './Portal'
@@ -23,9 +24,11 @@ export interface MenuProps {
   label: string
   /** 弹出方向对齐：行尾的三点按钮用 end，避免菜单超出窗口。 */
   align?: 'start' | 'end'
+  side?: 'bottom' | 'right'
   /** 触发按钮的额外类名（例如控制 hover 显示）。 */
   triggerClassName?: string
   triggerTitle?: string
+  openOnHover?: boolean
   /**
    * 触发器内容。缺省是行尾的三点图标；标题栏这类入口传自己的图标/文字，
    * 免得为了一个 `+` 再写一遍菜单交互。
@@ -74,8 +77,10 @@ export function Menu({
   items,
   label,
   align = 'end',
+  side = 'bottom',
   triggerClassName,
   triggerTitle,
+  openOnHover = false,
   triggerContent,
   onOpen,
   disabled = false,
@@ -90,7 +95,7 @@ export function Menu({
     open,
     triggerRef,
     popupRef,
-    placement: align === 'end' ? 'bottom-end' : 'bottom-start',
+    placement: side === 'right' ? 'right-start' : align === 'end' ? 'bottom-end' : 'bottom-start',
     gap: 4,
     minWidth: 168,
     maxWidth: 280,
@@ -99,11 +104,84 @@ export function Menu({
 
   useOutsideClick([triggerRef, popupRef], open, () => setOpen(false))
 
+  const timer = useRef<number | undefined>(undefined)
+  const hoverOpened = useRef(false)
+  const lastPoint = useRef<{ clientX: number; clientY: number } | null>(null)
+  const stopAim = useRef<(() => void) | undefined>(undefined)
+  function cancelTimer(): void {
+    stopAim.current?.()
+    stopAim.current = undefined
+    window.clearTimeout(timer.current)
+  }
+
+  useEffect(() => {
+    if (disabled) setOpen(false)
+    return cancelTimer
+  }, [disabled, openOnHover])
+
+  useEffect(() => {
+    if (open) return cancelTimer
+  }, [open])
+
+  function rememberPoint(event: React.MouseEvent): void {
+    lastPoint.current = { clientX: event.clientX, clientY: event.clientY }
+  }
+
+  function enterTrigger(event: React.MouseEvent): void {
+    if (!openOnHover || disabled) return
+    cancelTimer()
+    rememberPoint(event)
+    if (open) return
+    function show(): void {
+      if (side === 'right' && menuAimPending(document)) {
+        timer.current = window.setTimeout(show, 40)
+        return
+      }
+      hoverOpened.current = true
+      onOpen?.()
+      setOpen(true)
+    }
+    timer.current = window.setTimeout(show, 180)
+  }
+
+  function scheduleClose(): void {
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => {
+      cancelTimer()
+      setOpen(false)
+    }, 150)
+  }
+
+  function leaveMenu(event: React.MouseEvent): void {
+    if (!openOnHover) return
+    cancelTimer()
+    if (open && hoverOpened.current) {
+      scheduleClose()
+      if (side === 'right' && event.currentTarget === triggerRef.current && popupRef.current && lastPoint.current) {
+        stopAim.current = trackMenuAim(lastPoint.current, popupRef.current, scheduleClose)
+      }
+    }
+  }
+
+  // 悬停浏览不抢输入框焦点；Esc 只关闭当前菜单。
+  useEffect(() => {
+    if (!open || !hoverOpened.current) return
+    function dismiss(event: KeyboardEvent): void {
+      if (event.key !== 'Escape' || !hoverOpened.current) return
+      event.stopPropagation()
+      event.preventDefault()
+      setOpen(false)
+    }
+    window.addEventListener('keydown', dismiss, true)
+    return () => window.removeEventListener('keydown', dismiss, true)
+  }, [open])
+
   // 打开后把焦点交给菜单本身，方向键才能立刻生效。
   useEffect(() => {
     if (!open) return
     const first = items.findIndex((item) => !item.disabled)
     setActiveIndex(first >= 0 ? first : 0)
+    if (hoverOpened.current) return
     const frame = requestAnimationFrame(() => popupRef.current?.focus())
     return () => window.cancelAnimationFrame(frame)
     // items 的身份每次渲染都会变，只在打开瞬间定位一次即可。
@@ -189,17 +267,26 @@ export function Menu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={label}
-        title={triggerTitle ?? label}
+        title={openOnHover ? undefined : triggerTitle ?? label}
+        onMouseEnter={enterTrigger}
+        onMouseMove={openOnHover && side === 'right' ? rememberPoint : undefined}
+        onMouseLeave={leaveMenu}
         disabled={disabled}
         onClick={(event) => {
           event.stopPropagation()
+          if (openOnHover && event.detail > 0 && (event.nativeEvent as PointerEvent).pointerType !== 'touch') return
+          cancelTimer()
+          hoverOpened.current = false
           if (!open) onOpen?.()
           setOpen((value) => !value)
         }}
         onKeyDown={(event) => {
           if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') {
             event.preventDefault()
-            if (!open) onOpen?.()
+            cancelTimer()
+            hoverOpened.current = false
+            if (open) popupRef.current?.focus()
+            else onOpen?.()
             setOpen(true)
           }
         }}
@@ -218,6 +305,8 @@ export function Menu({
             aria-label={label}
             aria-activedescendant={activeId}
             tabIndex={-1}
+            onMouseEnter={cancelTimer}
+            onMouseLeave={leaveMenu}
             onKeyDown={handleKeyDown}
             onClick={(event) => event.stopPropagation()}
           >

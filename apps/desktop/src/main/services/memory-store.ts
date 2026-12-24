@@ -28,8 +28,17 @@ export class MemoryStore {
     this.data = this.load()
   }
 
-  list(): MemoryItem[] {
-    return [...this.data.items].sort((a, b) => b.updatedAt - a.updatedAt)
+  list(sessionId?: string): MemoryItem[] {
+    return this.data.items
+      .filter((item) => !item.sessionId || item.sessionId === sessionId)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  clearSession(sessionId: string): void {
+    const items = this.data.items.filter((item) => item.sessionId !== sessionId)
+    if (items.length === this.data.items.length) return
+    this.data = { ...this.data, items }
+    this.flush()
   }
 
   add(input: MemoryInput): MemoryItem {
@@ -39,11 +48,16 @@ export class MemoryStore {
     const source: MemorySource = input.source ?? 'user'
     const now = Date.now()
     const projectId = typeof input.projectId === 'string' && input.projectId ? input.projectId : undefined
+    const { sessionId } = input
+    if (sessionId !== undefined && (typeof sessionId !== 'string' || !sessionId.trim() || projectId)) {
+      throw new Error('记忆范围无效')
+    }
     const item: MemoryItem = {
       id: randomUUID(),
       text,
       source,
       confidence: clampConfidence(input.confidence ?? (source === 'user' ? 1 : 0.6)),
+      ...(sessionId ? { sessionId } : {}),
       ...(projectId ? { projectId } : {}),
       createdAt: now,
       updatedAt: now,
@@ -72,6 +86,7 @@ export class MemoryStore {
           ? patch.projectId
           : undefined // empty string clears the project scope
 
+    if (existing.sessionId && nextProjectId) throw new Error('记忆范围无效')
     const next: MemoryItem = {
       ...existing,
       text,
@@ -109,7 +124,9 @@ export class MemoryStore {
         items: items
           .filter(
             (item): item is MemoryItem =>
-              typeof item?.id === 'string' && typeof item?.text === 'string',
+              typeof item?.id === 'string' && typeof item?.text === 'string' &&
+              (item.sessionId === undefined ||
+                (typeof item.sessionId === 'string' && !!item.sessionId.trim() && !item.projectId)),
           )
           // Scope survives round-trips only as non-empty strings.
           .map((item) => ({

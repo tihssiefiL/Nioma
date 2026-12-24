@@ -280,3 +280,14 @@ export function DownloadIcon(): React.JSX.Element {
     </svg>
   )
 }
+
+/** 行尾操作菜单，横线与下箭头共同表示可展开的操作列表。 */
+export function ActionMenuIcon(): React.JSX.Element {
+  return (
+    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none"
+      stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2 5h10M2 10h7M2 15h7" />
+      <path className="action-menu-chevron" d="M12 10l3 3 3-3" />
+    </svg>
+  )
+}

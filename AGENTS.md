@@ -29,6 +29,8 @@
 bun install
 bun run dev        # 启动桌面应用（开发态数据在 ~/.nioma-dev）
 bun run dev:reset  # 模拟首次安装：备份并清空开发数据目录后启动 dev
+bun run check      # 类型检查 + 单元测试 + 构建
+bun run check:full # 常规检查 + Electron 冒烟
 bun run typecheck  # tsc --noEmit
 bun run test       # vitest run
 bun run build      # electron-vite build
@@ -43,7 +45,9 @@ bun run dist:mac   # 打包 macOS arm64 DMG（未签名）
 
 ## 验证
 
-改完代码至少跑 `typecheck` + `test` + `build`。改 Electron 主进程、preload 或 IPC 时补跑 `smoke`；涉及真实模型链路再考虑 `e2e`。
+改完代码在本地跑 `bun run check`。改 Electron 主进程、preload 或 IPC 时直接跑 `bun run check:full`，无需重复执行常规检查。涉及真实模型链路再考虑 `e2e`。
+
+GitHub 的 ci 工作流仅在 PR 或手动触发时运行。直接推送 main 前请确认本地检查通过。推送 v* 标签仍会触发跨平台构建与发布。
 
 真实模型脚本的一次性准备（装过一次就够，浏览器缓存在 `~/Library/Caches/ms-playwright`）：
 

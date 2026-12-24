@@ -5,9 +5,9 @@ import { createProjectSessionAtom, activeSessionIdAtom, sessionsAtom } from '../
 import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import type { ProjectInfo } from '@nioma/protocol'
 import { sessionScopeOf } from '@nioma/protocol'
-import { Tooltip, Menu, confirm, notify } from '../ui'
+import { Menu, confirm, notify } from '../ui'
 import { useDismissLayer } from '../ui/hooks'
-import { ArchiveIcon, ChevronRightIcon, FolderIcon, PencilIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
+import { ActionMenuIcon, ArchiveIcon, ChevronRightIcon, FolderIcon, PencilIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel } from '../lib/file-manager'
 import { ProjectCreateDialog } from './ProjectCreateDialog'
@@ -252,70 +252,31 @@ export function ProjectList(): React.JSX.Element {
             project.name
           )}
         </button>
-        <div className="row-actions">
-          <Tooltip label="在此项目新建会话 · 绑定该项目">
-            <button
-              type="button"
-              className="row-action project-new-session"
-              aria-label={`新建项目会话：${project.name}`}
-              onClick={() => void newSessionIn(project)}
-            >
-              <PlusIcon />
-            </button>
-          </Tooltip>
-          {!generalSessionActive ? (
-            <Tooltip label="在此打开终端">
-              <button
-                type="button"
-                className="row-action project-terminal"
-                aria-label={`在项目根目录打开终端：${project.name}`}
-                onClick={() => void createTerminalTab(project.id)}
-              >
-                <TerminalIcon />
-              </button>
-            </Tooltip>
-          ) : null}
-          <Tooltip label={fileManagerLabel('dir')}>
-            <button
-              type="button"
-              className="row-action project-reveal"
-              aria-label={`${fileManagerLabel('dir')}项目文件夹：${project.name}`}
-              onClick={() => void revealInFileManager(project)}
-            >
-              <FolderIcon />
-            </button>
-          </Tooltip>
-          <Tooltip label="重命名 · 只改显示名，手机端同步">
-            <button
-              type="button"
-              className="row-action project-rename"
-              aria-label={`重命名项目：${project.name}`}
-              onClick={() => setRenaming(project)}
-            >
-              <PencilIcon />
-            </button>
-          </Tooltip>
-          <Tooltip label={archived ? '取消归档 · 放回最近列表' : '归档 · 收进下方归档组'}>
-            <button
-              type="button"
-              className="row-action project-archive"
-              aria-label={archived ? `取消归档项目：${project.name}` : `归档项目：${project.name}`}
-              onClick={() => void toggleArchive(project, !archived)}
-            >
-              {archived ? <UnarchiveIcon /> : <ArchiveIcon />}
-            </button>
-          </Tooltip>
-          <Tooltip label="移除 · 不删除磁盘目录">
-            <button
-              type="button"
-              className="row-action project-remove"
-              aria-label={`移除项目：${project.name}`}
-              onClick={() => void remove(project)}
-            >
-              <TrashIcon />
-            </button>
-          </Tooltip>
-        </div>
+        <Menu
+          label={`项目更多操作：${project.name}`}
+          openOnHover
+          side="right"
+          triggerClassName="row-more"
+          triggerContent={<ActionMenuIcon />}
+          items={[
+            { id: 'new', label: '新建项目会话', icon: <PlusIcon />, onSelect: () => void newSessionIn(project) },
+            ...(generalSessionActive ? [] : [{
+              id: 'terminal', label: '打开项目终端', icon: <TerminalIcon />,
+              onSelect: () => void createTerminalTab(project.id),
+            }]),
+            { id: 'folder', label: fileManagerLabel('dir'), icon: <FolderIcon />, onSelect: () => void revealInFileManager(project) },
+            { id: 'rename', label: '重命名', icon: <PencilIcon />, onSelect: () => setRenaming(project) },
+            {
+              id: 'archive', label: archived ? '取消归档' : '归档',
+              icon: archived ? <UnarchiveIcon /> : <ArchiveIcon />,
+              onSelect: () => void toggleArchive(project, !archived),
+            },
+            {
+              id: 'remove', label: '移除项目', icon: <TrashIcon />, danger: true,
+              onSelect: () => void remove(project),
+            },
+          ]}
+        />
       </li>
     )
   }
@@ -362,11 +323,11 @@ export function ProjectList(): React.JSX.Element {
             >
               ← 返回
             </button>
-            <span className="muted archive-view-count">归档 · {archivedList.length}</span>
+            <span className="muted archive-view-count">已归档项目 · {archivedList.length}</span>
           </div>
           <div className="list-groups">
             {archivedList.length === 0 ? (
-              <p className="muted projects-empty">归档里还没有项目。</p>
+              <p className="muted projects-empty">暂无已归档项目。</p>
             ) : (
               <ul className="project-list">{archivedList.map(renderRow)}</ul>
             )}
@@ -380,7 +341,7 @@ export function ProjectList(): React.JSX.Element {
         <div className="list-groups">
           {recent.length === 0 ? (
             <p className="muted projects-empty">
-              最近列表是空的，项目都收在下方「归档」里。
+              最近列表是空的，项目都收在下方「已归档项目」里。
             </p>
           ) : (
             <ul className="project-list">{recent.map(renderRow)}</ul>
@@ -392,7 +353,7 @@ export function ProjectList(): React.JSX.Element {
       {!archiveView && archivedList.length > 0 ? (
         <button type="button" className="archive-entry" onClick={() => setArchiveView(true)}>
           <ChevronRightIcon />
-          <span>归档 · {archivedList.length}</span>
+          <span>已归档项目 · {archivedList.length}</span>
           {archivedIndicator && statusStyle !== 'off' ? (
             <span
               className={`legend-dot is-${archivedIndicator.status} archive-status-dot`}

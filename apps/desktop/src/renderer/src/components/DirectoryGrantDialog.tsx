@@ -3,6 +3,7 @@ import type { DirectoryGrantInfo, DirectoryGrantPreviewItem, DirectoryGrantReque
 import { Button, Checkbox, Modal, RadioGroup, notify } from '../ui'
 import { bumpGrantsRevision } from '../atoms/interaction-atoms'
 import { formatIpcError } from '../lib/ipc-error'
+import { redactHomePath } from '../lib/redact-path'
 
 /**
  * 临时目录授权弹层（P0-B1）。
@@ -212,7 +213,7 @@ export function DirectoryGrantDialog(): React.JSX.Element | null {
       <div className="directory-grant-dialog">
         {req.files && req.files.length > 0 ? (
           <p className="muted">
-            仅限以下文件：{req.files.join('、')}（只读，不会读取整个目录；限定文件集合不支持写入）
+            仅限以下文件：{req.files.join('、')}（只读取这些文件，不会读取所在目录的其他文件）
           </p>
         ) : null}
 
@@ -224,11 +225,19 @@ export function DirectoryGrantDialog(): React.JSX.Element | null {
           ) : (
             <ul className="directory-grant-list">
               {options.map((option) => (
-                <li key={option.root} className="directory-grant-option">
+                <li
+                  key={option.root}
+                  className={`directory-grant-option${selected[option.root] ? ' is-selected' : ''}`}
+                >
                   <Checkbox
                     checked={selected[option.root] === true}
                     onChange={(checked) =>
                       setSelected((current) => ({ ...current, [option.root]: checked }))
+                    }
+                    description={
+                      <span className="directory-grant-path" title={redactHomePath(option.root)}>
+                        {redactHomePath(option.root)}
+                      </span>
                     }
                   >
                     <span className="directory-grant-name">
@@ -236,9 +245,6 @@ export function DirectoryGrantDialog(): React.JSX.Element | null {
                       {option.archived ? '（已归档）' : ''}
                     </span>
                   </Checkbox>
-                  <span className="directory-grant-path" title={option.root}>
-                    {option.root}
-                  </span>
                   {selected[option.root] && previews[option.root] ? (
                     <span
                       className="directory-grant-effective"
@@ -257,30 +263,36 @@ export function DirectoryGrantDialog(): React.JSX.Element | null {
         </section>
 
         <section className="directory-grant-controls">
-          <RadioGroup
-            aria-label="访问权限"
-            direction="horizontal"
-            value={mode}
-            onChange={(value) => setMode(value === 'write' && !filesOnly ? 'write' : 'read')}
-            options={[
-              { value: 'read', label: '只读' },
-              {
-                value: 'write',
-                label: filesOnly ? '读写（限定文件集合时不可用）' : '读写（会另行确认）',
-                disabled: filesOnly,
-              },
-            ]}
-          />
-          <RadioGroup
-            aria-label="授权有效期"
-            direction="horizontal"
-            value={scope}
-            onChange={(value) => setScope(value === 'session' ? 'session' : 'turn')}
-            options={[
-              { value: 'turn', label: '仅本轮' },
-              { value: 'session', label: '本会话（重启后失效）' },
-            ]}
-          />
+          <div className="directory-grant-field">
+            <span className="directory-grant-label">访问权限</span>
+            {filesOnly ? (
+              <span className="directory-grant-readonly">只读：仅读取上面列出的文件，不能写入</span>
+            ) : (
+              <RadioGroup
+                aria-label="访问权限"
+                direction="horizontal"
+                value={mode}
+                onChange={(value) => setMode(value === 'write' ? 'write' : 'read')}
+                options={[
+                  { value: 'read', label: '只读' },
+                  { value: 'write', label: '读写（会另行确认）' },
+                ]}
+              />
+            )}
+          </div>
+          <div className="directory-grant-field">
+            <span className="directory-grant-label">有效期</span>
+            <RadioGroup
+              aria-label="授权有效期"
+              direction="horizontal"
+              value={scope}
+              onChange={(value) => setScope(value === 'session' ? 'session' : 'turn')}
+              options={[
+                { value: 'turn', label: '仅本轮' },
+                { value: 'session', label: '本会话（重启后失效）' },
+              ]}
+            />
+          </div>
           {mode === 'write' ? (
             <>
               <p className="directory-grant-note">

@@ -35,6 +35,7 @@ import {
   type RemoteWorkerPort,
 } from './remote-service'
 import { classifyRemoteApproval } from './remote-approval-policy'
+import { TurnQueueService } from '../turn-queue'
 import { AttachmentService } from '../attachment-service'
 import { RemoteAttachmentStore } from './remote-attachments'
 
@@ -134,6 +135,12 @@ function makeService(
     setSessionStarred?: (sessionId: string, starred: boolean) => unknown
     setSessionArchived?: (sessionId: string, archived: boolean) => unknown
     removeSession?: (sessionId: string) => { removed: string[] }
+    setSessionTools?: import('./remote-service').RemoteServiceDeps['setSessionTools']
+    stopSession?: import('./remote-service').RemoteServiceDeps['stopSession']
+    hostConfirms?: import('./remote-service').RemoteServiceDeps['hostConfirms']
+    models?: import('./remote-service').RemoteServiceDeps['models']
+    setSessionModel?: import('./remote-service').RemoteServiceDeps['setSessionModel']
+    turnQueue?: import('./remote-service').RemoteServiceDeps['turnQueue']
   } = {},
 ) {
   dir = mkdtempSync(join(tmpdir(), 'nioma-remote-test-'))
@@ -189,6 +196,12 @@ function makeService(
     ...(options.setSessionStarred ? { setSessionStarred: options.setSessionStarred } : {}),
     ...(options.setSessionArchived ? { setSessionArchived: options.setSessionArchived } : {}),
     ...(options.removeSession ? { removeSession: options.removeSession } : {}),
+    ...(options.setSessionTools ? { setSessionTools: options.setSessionTools } : {}),
+    ...(options.stopSession ? { stopSession: options.stopSession } : {}),
+    ...(options.hostConfirms ? { hostConfirms: options.hostConfirms } : {}),
+    ...(options.models ? { models: options.models } : {}),
+    ...(options.setSessionModel ? { setSessionModel: options.setSessionModel } : {}),
+    ...(options.turnQueue ? { turnQueue: options.turnQueue } : {}),
     hostname: () => options.hostname ?? 'studio-mac.local',
     ...(options.now ? { now: options.now } : {}),
   })
@@ -2238,5 +2251,726 @@ describe('remote turn changes', () => {
       ok: true,
       result: { items: [], diffRecorded: false, verification: [], verificationStatus: 'not_run' },
     })
+  })
+})
+
+describe('remote general sessions (28-A)', () => {
+  type Conversation = RemoteConversation
+
+  function generalConversation(overrides: Partial<Conversation> = {}): Conversation {
+    return {
+      id: 'g1',
+      projectId: '',
+      scope: 'general',
+      tools: 'auto',
+      toolsLocked: false,
+      title: '新对话',
+      updatedAt: 1,
+      running: false,
+      ...overrides,
+    }
+  }
+
+  function projectConversation(overrides: Partial<Conversation> = {}): Conversation {
+    return {
+      id: 's1',
+      projectId: 'p1',
+      scope: 'project',
+      title: '项目对话',
+      updatedAt: 1,
+      running: false,
+      ...overrides,
+    }
+  }
+
+  function serviceWithGeneral(
+    options: {
+      items?: Conversation[]
+      setSessionTools?: import('./remote-service').RemoteServiceDeps['setSessionTools']
+      stopSession?: import('./remote-service').RemoteServiceDeps['stopSession']
+      hostConfirms?: import('./remote-service').RemoteServiceDeps['hostConfirms']
+      interactions?: RemoteInteractionPort
+      runSnapshot?: (sessionId: string) => RemoteRunSnapshot | undefined
+      send?: (input: { projectId?: string; scope?: string; tools?: string; sessionId?: string; content: string }) => Promise<{ sessionId: string; runId: string }>
+    } = {},
+  ) {
+    const items = options.items ?? [projectConversation(), generalConversation()]
+    const sent: Array<{ projectId?: string; scope?: string; tools?: string; sessionId?: string; content: string }> = []
+    const made = makeService({
+      conversations: {
+        list: () => items,
+        turns: () => [],
+        send: async (input) => {
+          sent.push({
+            ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+            ...(input.scope !== undefined ? { scope: input.scope } : {}),
+            ...(input.tools !== undefined ? { tools: input.tools } : {}),
+            ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+            content: input.content,
+          })
+          return (options.send ?? (async () => ({ sessionId: input.sessionId ?? 'g-new', runId: 'r-1' })))(input as never)
+        },
+      },
+      ...(options.setSessionTools ? { setSessionTools: options.setSessionTools } : {}),
+      ...(options.stopSession ? { stopSession: options.stopSession } : {}),
+      ...(options.hostConfirms ? { hostConfirms: options.hostConfirms } : {}),
+      ...(options.interactions ? { interactions: options.interactions } : {}),
+      ...(options.runSnapshot ? { runSnapshot: options.runSnapshot } : {}),
+    })
+    made.service.saveConfig({ enabled: true })
+    return { ...made, items, sent }
+  }
+
+  function httpRpc(
+    service: RemoteService,
+    key: { publicKey: string; sign: (text: string) => string },
+    deviceId: string,
+    method: RemoteRpcMethod,
+    params: unknown,
+    requestId = `req-${Math.random().toString(36).slice(2, 8)}`,
+  ) {
+    const issuedAt = Date.now()
+    const payload = { requestId, deviceId, method, params, issuedAt }
+    return service.handleHttpRpc({
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
+      requestId,
+      deviceId,
+      method,
+      params,
+      issuedAt,
+      signature: key.sign(remoteSigningPayload(payload)),
+    })
+  }
+
+  it('negotiates the general-sessions capability and its methods', () => {
+    const { service } = serviceWithGeneral({
+      setSessionTools: () => undefined,
+      stopSession: () => true,
+    })
+    const { key, deviceId } = pairDevice(service, '新手机')
+    const hello = rpc(service, key, deviceId, 'hello')
+    expect(hello).toMatchObject({ ok: true })
+    if (hello.ok) {
+      const result = hello.result as { capabilities: string[]; methods: string[] }
+      expect(result.capabilities).toContain('general-sessions')
+      expect(result.methods).toEqual(expect.arrayContaining(['sessions/setTools', 'sessions/stop']))
+    }
+    // 没接工具开关 / 停止能力的电脑不声明对应方法
+    const { service: bare } = makeService()
+    const pair = pairDevice(bare, '旧手机')
+    bare.saveConfig({ enabled: true })
+    const legacy = rpc(bare, pair.key, pair.deviceId, 'hello')
+    if (legacy.ok) {
+      const result = legacy.result as { methods: string[] }
+      expect(result.methods).not.toContain('sessions/setTools')
+      expect(result.methods).not.toContain('sessions/stop')
+    }
+  })
+
+  it('lists general sessions only when includeGeneral is explicit (old phone keeps the old scope)', () => {
+    const { service } = serviceWithGeneral({
+      items: [
+        projectConversation(),
+        generalConversation(),
+        generalConversation({ id: 'g2', projectId: 'p1' }), // 矛盾组合：general 却有项目
+        generalConversation({ id: 'g3', title: '旧电脑会话' }),
+      ],
+    })
+    const { key, deviceId } = pairDevice(service, '手机')
+    // 旧手机不传 includeGeneral：只得到项目会话
+    expect(rpc(service, key, deviceId, 'sessions/list')).toMatchObject({
+      result: { items: [{ id: 's1' }] },
+    })
+    // 新手机显式 includeGeneral：包含无项目通用会话，但不包含矛盾组合（g2 projectId 非空）
+    const list = rpc(service, key, deviceId, 'sessions/list', { includeGeneral: true })
+    expect(list.ok).toBe(true)
+    if (list.ok) {
+      const ids = (list.result as { items: Array<{ id: string }> }).items.map((item) => item.id)
+      expect(ids).toEqual(['s1', 'g1', 'g3'])
+    }
+    // 通用会话详情需要显式 includeGeneral；不传时不可见
+    expect(rpc(service, key, deviceId, 'sessions/get', { sessionId: 'g1' })).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_SESSION_UNAVAILABLE' },
+    })
+    expect(
+      rpc(service, key, deviceId, 'sessions/get', { sessionId: 'g1', includeGeneral: true }),
+    ).toMatchObject({ ok: true })
+  })
+
+  it('creates and continues general conversations through sessions/send', async () => {
+    const { service, sent } = serviceWithGeneral()
+    const { key, deviceId } = pairDevice(service, '手机')
+
+    const created = await httpRpc(service, key, deviceId, 'sessions/send', {
+      scope: 'general',
+      tools: 'auto',
+      content: '查看电脑上的 Node 版本',
+    })
+    expect(created).toMatchObject({ ok: true, result: { sessionId: 'g-new', runId: 'r-1' } })
+    expect(sent[0]?.scope).toBe('general')
+    expect(sent[0]?.tools).toBe('auto')
+    expect(sent[0]?.projectId).toBeUndefined()
+
+    const again = await httpRpc(service, key, deviceId, 'sessions/send', {
+      scope: 'general',
+      sessionId: 'g1',
+      content: '还有其他版本吗？',
+    })
+    expect(again).toMatchObject({ ok: true, result: { sessionId: 'g1', runId: 'r-1' } })
+    expect(sent[1]?.scope).toBe('general')
+    expect(sent[1]?.sessionId).toBe('g1')
+
+    // 同请求标识 + 同内容的重试返回原结果，不重复发送
+    const retry = await httpRpc(
+      service, key, deviceId, 'sessions/send',
+      { scope: 'general', sessionId: 'g1', content: '还有其他版本吗？' },
+      'same-request',
+    )
+    const retryAgain = await httpRpc(
+      service, key, deviceId, 'sessions/send',
+      { scope: 'general', sessionId: 'g1', content: '还有其他版本吗？' },
+      'same-request',
+    )
+    expect(retry).toMatchObject({ ok: true })
+    expect(retryAgain).toEqual(retry)
+    expect(sent).toHaveLength(3)
+  })
+
+  it('rejects conflicting scopes, tool switching through send and attachments on general sessions', async () => {
+    const { service, sent } = serviceWithGeneral()
+    const { key, deviceId } = pairDevice(service, '手机')
+
+    // 通用会话带 projectId 或对项目会话传 general：范围矛盾
+    expect(
+      await httpRpc(service, key, deviceId, 'sessions/send', {
+        scope: 'general', projectId: 'p1', content: '你好',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'SCOPE_INVALID' } })
+    expect(
+      await httpRpc(service, key, deviceId, 'sessions/send', {
+        scope: 'general', sessionId: 's1', content: '你好',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'SCOPE_INVALID' } })
+    // 已有会话不能通过 send 切工具开关
+    expect(
+      await httpRpc(service, key, deviceId, 'sessions/send', {
+        scope: 'general', sessionId: 'g1', tools: 'off', content: '你好',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'SCOPE_INVALID' } })
+    // 通用会话首版不支持上传附件
+    expect(
+      await httpRpc(service, key, deviceId, 'sessions/send', {
+        scope: 'general', content: '你好', attachmentIds: ['a1'],
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_ATTACHMENT_INVALID' } })
+    // 旧手机缺 projectId 的项目发送仍按非法参数拒绝
+    expect(
+      await httpRpc(service, key, deviceId, 'sessions/send', { content: '你好' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_INVALID_INPUT' } })
+    expect(sent).toHaveLength(0)
+  })
+
+  it('refuses to send into a running conversation with a distinguishable busy error', async () => {
+    const running = generalConversation({ running: true, activeRunId: 'r-live' })
+    const { service, sent } = serviceWithGeneral({ items: [running] })
+    const { key, deviceId } = pairDevice(service, '手机')
+    expect(
+      await httpRpc(service, key, deviceId, 'sessions/send', {
+        scope: 'general', sessionId: 'g1', content: '继续',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'SESSION_BUSY' } })
+    expect(sent).toHaveLength(0)
+  })
+
+  it('sets general tools idempotently and reports state conflicts without writing', () => {
+    const items: Conversation[] = [projectConversation(), generalConversation()]
+    const applied: Array<{ sessionId: string; tools: string; expected?: string }> = []
+    const { service } = serviceWithGeneral({
+      items,
+      setSessionTools: (sessionId, value, options) => {
+        applied.push({ sessionId, tools: value, ...(options.expectedTools ? { expected: options.expectedTools } : {}) })
+        // 桌面存储写入后，下一次读到的摘要就是新值
+        const index = items.findIndex((item) => item.id === sessionId)
+        if (index >= 0) items[index] = generalConversation({ id: sessionId, tools: value })
+      },
+    })
+    const { key, deviceId } = pairDevice(service, '手机')
+
+    expect(
+      rpc(service, key, deviceId, 'sessions/setTools', {
+        sessionId: 'g1', tools: 'off', expectedTools: 'auto',
+      }),
+    ).toMatchObject({ ok: true, result: { id: 'g1', tools: 'off' } })
+    expect(applied).toEqual([{ sessionId: 'g1', tools: 'off', expected: 'auto' }])
+
+    // expectedTools 与宿主状态不一致：拒绝写入并要求刷新
+    expect(
+      rpc(service, key, deviceId, 'sessions/setTools', {
+        sessionId: 'g1', tools: 'off', expectedTools: 'auto',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_STATE_CHANGED' } })
+    expect(applied).toHaveLength(1)
+
+    // 项目会话不能切换工具开关
+    expect(
+      rpc(service, key, deviceId, 'sessions/setTools', { sessionId: 's1', tools: 'off' }),
+    ).toMatchObject({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE' } })
+    // 非法参数
+    expect(
+      rpc(service, key, deviceId, 'sessions/setTools', { sessionId: 'g1', tools: 'maybe' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_INVALID_INPUT' } })
+  })
+
+  it('does not advertise sessions/setTools when the host has no service', () => {
+    const { service } = serviceWithGeneral()
+    const { key, deviceId } = pairDevice(service, '手机')
+    expect(
+      rpc(service, key, deviceId, 'sessions/setTools', { sessionId: 'g1', tools: 'off' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_METHOD_UNKNOWN' } })
+  })
+
+  it('stops only the matching run and refuses stale run ids', () => {
+    const calls: Array<[string, string]> = []
+    const items: Conversation[] = [generalConversation({ running: true, activeRunId: 'r-current' })]
+    const { service } = serviceWithGeneral({
+      items,
+      stopSession: (sessionId, runId) => {
+        calls.push([sessionId, runId])
+        return runId === 'r-current'
+      },
+    })
+    const { key, deviceId } = pairDevice(service, '手机')
+    // 旧轮次的停止请求不影响当前轮次
+    expect(
+      rpc(service, key, deviceId, 'sessions/stop', { sessionId: 'g1', runId: 'r-old' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_RUN_STALE' } })
+    expect(calls).toHaveLength(0)
+    expect(
+      rpc(service, key, deviceId, 'sessions/stop', { sessionId: 'g1', runId: 'r-current' }),
+    ).toMatchObject({ ok: true, result: { sessionId: 'g1', runId: 'r-current', stopped: true } })
+    expect(calls).toEqual([['g1', 'r-current']])
+    // 空闲会话没有可停止的轮次
+    items.length = 0
+    items.push(generalConversation())
+    expect(
+      rpc(service, key, deviceId, 'sessions/stop', { sessionId: 'g1', runId: 'r-current' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_RUN_STALE' } })
+  })
+
+  it('shows general interactions only with includeGeneral and refuses host-only confirmations', () => {
+    const ia = fakeInteractions()
+    const askUser = askUserPayload('r-1', { sessionId: 'g1' })
+    ia.pending.push({ interactionId: 'ask-g1', kind: 'ask_user', askUser })
+    const hostConfirm = approvalPayload('r-1', {
+      sessionId: 'g1',
+      signature: 'system-operation:appr-1',
+      rule: { id: 'system-operation', title: '安装软件包', reason: '安装受控软件包' },
+    })
+    ia.pending.push({ interactionId: 'sys-g1', kind: 'approval', approval: hostConfirm })
+    const { service } = serviceWithGeneral({
+      interactions: ia.port,
+      runSnapshot: (sessionId) =>
+        sessionId === 'g1' ? { runId: 'r-1', text: '', thinking: '', steps: [] } : undefined,
+      hostConfirms: () => [
+        { id: 'dg-1', sessionId: 'g1', runId: 'r-1', title: '请求访问本机目录', expiresAt: Date.now() + 60_000 },
+      ],
+    })
+    const { key, deviceId } = pairDevice(service, '手机')
+
+    // 旧手机不传 includeGeneral：看不到通用会话的待处理项
+    expect(rpc(service, key, deviceId, 'interactions/list')).toMatchObject({ result: [] })
+
+    const list = rpc(service, key, deviceId, 'interactions/list', { includeGeneral: true })
+    expect(list.ok).toBe(true)
+    const entries = list.ok ? (list.result as RemoteInteractionEntry[]) : []
+    const kinds = new Map(entries.map((entry) => [entry.id, entry.kind]))
+    expect(kinds.get('ask-g1')).toBe('ask_user')
+    // 系统安装审批与目录授权都只显示「请在电脑端确认」的 host_confirm，而不是普通审批
+    expect(kinds.get('sys-g1')).toBe('host_confirm')
+    expect(kinds.get('dg-1')).toBe('host_confirm')
+    const systemEntry = entries.find((entry) => entry.id === 'sys-g1')
+    expect(systemEntry?.kind === 'host_confirm' ? systemEntry.title : '').toBe('安装软件包')
+
+    // 直接调用 interactions/respond 回应 host_confirm：宿主直接拒绝，不产生任何回应
+    expect(
+      rpc(service, key, deviceId, 'interactions/respond', {
+        interactionId: 'sys-g1', kind: 'approval', sessionId: 'g1', decision: 'approve',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_HOST_ONLY' } })
+    expect(
+      rpc(service, key, deviceId, 'interactions/respond', {
+        interactionId: 'dg-1', kind: 'approval', sessionId: 'g1', decision: 'approve',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_HOST_ONLY' } })
+    expect(ia.responded).toHaveLength(0)
+
+    // 普通问答仍是普通交互，通用会话里也能按范围校验回应
+    const answered = rpc(service, key, deviceId, 'interactions/respond', {
+      interactionId: 'ask-g1', kind: 'ask_user', sessionId: 'g1', answers: [['Vue'], ['补充']],
+    })
+    expect(answered).toMatchObject({ ok: true, result: { accepted: true } })
+  })
+
+  it('rejects changes for general sessions instead of exposing project diffs', () => {
+    const detail: RemoteTurnDetail = { status: 'done', changes: [], steps: [] }
+    const items = [generalConversation()]
+    const { service } = makeService({
+      conversations: {
+        list: () => items,
+        turns: () => [],
+        send: async () => ({ sessionId: 'g1', runId: 'r-1' }),
+      },
+      turnDetail: () => detail,
+    })
+    const { key, deviceId } = pairDevice(service, '手机')
+    service.saveConfig({ enabled: true })
+    expect(
+      rpc(service, key, deviceId, 'changes/list', { sessionId: 'g1', turnId: 't1' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_SESSION_UNAVAILABLE' } })
+    expect(
+      rpc(service, key, deviceId, 'changes/list', { sessionId: 'g1', turnId: 't1', includeGeneral: true }),
+    ).toMatchObject({ ok: false })
+  })
+})
+
+describe('remote model selection and queue append (28-B)', () => {
+  const models = [
+    { channelId: 'ch-1', channelLabel: '渠道甲', provider: 'openai', modelId: 'gpt-x', label: 'gpt-x', available: true },
+    { channelId: 'ch-2', channelLabel: '渠道乙', provider: 'deepseek', modelId: 'gpt-x', label: 'gpt-x', available: true },
+    { channelId: 'ch-3', channelLabel: '停用渠道', provider: 'openai', modelId: 'm-off', label: 'm-off', available: false },
+  ]
+
+  function modelService(options: {
+    items?: RemoteConversation[]
+    onSet?: (sessionId: string, channelId: string, modelId: string, extra: unknown) => void
+  } = {}) {
+    const items = options.items ?? [
+      {
+        id: 'g1',
+        projectId: '',
+        scope: 'general',
+        tools: 'auto',
+        toolsLocked: false,
+        channelId: 'ch-1',
+        modelId: 'gpt-x',
+        title: '新对话',
+        updatedAt: 1,
+        running: false,
+      },
+      { id: 's1', projectId: 'p1', scope: 'project', channelId: 'ch-1', modelId: 'gpt-x', title: '项目对话', updatedAt: 1, running: false },
+      { id: 'g-busy', projectId: '', scope: 'general', tools: 'auto', title: '忙', updatedAt: 1, running: true, activeRunId: 'r-live', channelId: 'ch-1', modelId: 'gpt-x' },
+    ]
+    const applied: Array<{ sessionId: string; channelId: string; modelId: string; extra: unknown }> = []
+    const { service } = makeService({
+      conversations: {
+        list: () => items,
+        turns: () => [],
+        send: async () => ({ sessionId: 'g-new', runId: 'r1' }),
+      },
+      models: () => models,
+      setSessionModel: (sessionId, channelId, modelId, extra) => {
+        applied.push({ sessionId, channelId, modelId, extra })
+        const index = items.findIndex((item) => item.id === sessionId)
+        if (index >= 0) items[index] = { ...items[index]!, channelId, modelId }
+        options.onSet?.(sessionId, channelId, modelId, extra)
+      },
+    })
+    service.saveConfig({ enabled: true })
+    return { service, applied, items }
+  }
+
+  it('lists available models with channel identity and no credentials', () => {
+    const { service } = modelService()
+    const { key, deviceId } = pairDevice(service, '手机')
+    const hello = rpc(service, key, deviceId, 'hello')
+    if (hello.ok) {
+      const result = hello.result as { capabilities: string[]; methods: string[] }
+      expect(result.capabilities).toContain('model-select')
+      expect(result.methods).toEqual(expect.arrayContaining(['models/list', 'sessions/setModel']))
+    }
+    const list = rpc(service, key, deviceId, 'models/list')
+    expect(list).toMatchObject({ ok: true })
+    if (list.ok) {
+      const items = (list.result as { items: Array<Record<string, unknown>> }).items
+      // 同名模型按渠道区分，且不含任何密钥字段
+      expect(items.filter((item) => item.modelId === 'gpt-x').map((item) => item.channelId)).toEqual(['ch-1', 'ch-2'])
+      for (const item of items) {
+        expect(item).not.toHaveProperty('apiKey')
+        expect(item).not.toHaveProperty('baseUrl')
+      }
+    }
+    // 不同电脑不声明能力时不提供方法
+    const legacy = makeService()
+    const pair = pairDevice(legacy.service, '旧手机')
+    legacy.service.saveConfig({ enabled: true })
+    expect(rpc(legacy.service, pair.key, pair.deviceId, 'models/list')).toMatchObject({
+      ok: false,
+      error: { code: 'REMOTE_METHOD_UNKNOWN' },
+    })
+  })
+
+  it('switches the model of one session only and reports conflicts without writing', () => {
+    const { service, applied, items } = modelService()
+    const { key, deviceId } = pairDevice(service, '手机')
+    const switched = rpc(service, key, deviceId, 'sessions/setModel', {
+      sessionId: 's1',
+      channelId: 'ch-2',
+      modelId: 'gpt-x',
+      expectedChannelId: 'ch-1',
+      expectedModelId: 'gpt-x',
+    })
+    expect(switched).toMatchObject({ ok: true, result: { id: 's1', channelId: 'ch-2', modelId: 'gpt-x' } })
+    expect(applied).toEqual([
+      { sessionId: 's1', channelId: 'ch-2', modelId: 'gpt-x', extra: { expectedChannelId: 'ch-1', expectedModelId: 'gpt-x' } },
+    ])
+    // 另一端已切换：期望值不一致，拒绝写入并提示刷新
+    expect(
+      rpc(service, key, deviceId, 'sessions/setModel', {
+        sessionId: 's1',
+        channelId: 'ch-1',
+        modelId: 'gpt-x',
+        expectedChannelId: 'ch-1',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_STATE_CHANGED' } })
+    expect(applied).toHaveLength(1)
+    // 运行中禁止切换
+    expect(
+      rpc(service, key, deviceId, 'sessions/setModel', { sessionId: 'g-busy', channelId: 'ch-2', modelId: 'gpt-x' }),
+    ).toMatchObject({ ok: false, error: { code: 'SESSION_BUSY' } })
+    // 已下架 / 不可用模型：报错刷新，不静默换成别的模型
+    expect(
+      rpc(service, key, deviceId, 'sessions/setModel', { sessionId: 's1', channelId: 'ch-3', modelId: 'm-off' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_STATE_CHANGED' } })
+    expect(
+      rpc(service, key, deviceId, 'sessions/setModel', { sessionId: 's1', channelId: 'ch-9', modelId: 'none' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_STATE_CHANGED' } })
+    // 工具状态没有被模型切换改动
+    expect(items[0]).toMatchObject({ tools: 'auto' })
+    // 未知会话
+    expect(
+      rpc(service, key, deviceId, 'sessions/setModel', { sessionId: 'missing', channelId: 'ch-1', modelId: 'gpt-x' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_SESSION_UNAVAILABLE' } })
+  })
+
+  it('creates a conversation with the chosen model and refuses changing it through send', async () => {
+    const { service } = modelService()
+    const { key, deviceId } = pairDevice(service, '手机')
+    const payload = (params: Record<string, unknown>, requestId = `req-${Math.random().toString(36).slice(2, 7)}`) => {
+      const issuedAt = Date.now()
+      return service.handleHttpRpc({
+        protocolVersion: REMOTE_PROTOCOL_VERSION,
+        requestId,
+        deviceId,
+        method: 'sessions/send',
+        params,
+        issuedAt,
+        signature: key.sign(remoteSigningPayload({ requestId, deviceId, method: 'sessions/send', params, issuedAt })),
+      })
+    }
+    // 新建 Chat 时选定渠道二的同名模型
+    expect(
+      await payload({ scope: 'general', tools: 'auto', channelId: 'ch-2', modelId: 'gpt-x', content: '你好' }),
+    ).toMatchObject({ ok: true })
+    // 已有会话不能通过 send 换模型
+    expect(
+      await payload({ scope: 'general', sessionId: 'g1', channelId: 'ch-2', modelId: 'gpt-x', content: '继续' }),
+    ).toMatchObject({ ok: false, error: { code: 'SCOPE_INVALID' } })
+    // 已下架/不可用的模型新建：拒绝，不静默换成别的
+    expect(
+      await payload({ scope: 'general', channelId: 'ch-3', modelId: 'm-off', content: '你好' }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_STATE_CHANGED' } })
+  })
+
+  it('appends to the shared queue only for the current run and dedupes repeated requests', () => {
+    const enqueued: Array<{ sessionId: string; text: string; requestId: string }> = []
+    const seen = new Map<string, { queueId: string; position: number; status: 'queued' }>()
+    const snapshots = new Map<string, { items: Array<{ id: string; text: string }>; paused: boolean; sending: boolean }>()
+    const items: RemoteConversation[] = [
+      { id: 'g1', projectId: '', scope: 'general', tools: 'auto', title: 'Chat', updatedAt: 1, running: true, activeRunId: 'r-live' },
+      { id: 's1', projectId: 'p1', scope: 'project', title: '项目', updatedAt: 1, running: false },
+    ]
+    const { service } = makeService({
+      conversations: { list: () => items, turns: () => [], send: async () => ({ sessionId: 'g1', runId: 'r-live' }) },
+      turnQueue: {
+        snapshot: (sessionId) => snapshots.get(sessionId) ?? { items: [], paused: false, sending: false },
+        enqueue: (sessionId, text, requestId) => {
+          // 与真实队列一致：同一 requestId 重复入队返回原队列项，不重复追加。
+          const key = `${sessionId}:${requestId}`
+          const existing = seen.get(key)
+          if (existing) return { ...existing }
+          enqueued.push({ sessionId, text, requestId })
+          const current = snapshots.get(sessionId) ?? { items: [], paused: false, sending: false }
+          current.items = [...current.items, { id: `q-${current.items.length + 1}`, text }]
+          snapshots.set(sessionId, current)
+          const result = {
+            queueId: current.items[current.items.length - 1]!.id,
+            position: current.items.length,
+            status: 'queued' as const,
+          }
+          seen.set(key, result)
+          return result
+        },
+      },
+    })
+    service.saveConfig({ enabled: true })
+    const { key, deviceId } = pairDevice(service, '手机')
+    const hello = rpc(service, key, deviceId, 'hello')
+    if (hello.ok) {
+      const result = hello.result as { capabilities: string[]; methods: string[] }
+      expect(result.capabilities).toContain('queue-append')
+      expect(result.methods).toContain('sessions/enqueue')
+    }
+    const first = rpc(service, key, deviceId, 'sessions/enqueue', {
+      sessionId: 'g1', runId: 'r-live', requestId: 'q-req-1', content: '追加一句',
+    })
+    expect(first).toMatchObject({ ok: true, result: { sessionId: 'g1', queueId: 'q-1', position: 1, status: 'queued' } })
+    // 重复请求：返回同一队列项，不重复入队
+    const again = rpc(service, key, deviceId, 'sessions/enqueue', {
+      sessionId: 'g1', runId: 'r-live', requestId: 'q-req-1', content: '追加一句',
+    })
+    expect(again).toMatchObject({ ok: true, result: { queueId: 'q-1', position: 1 } })
+    expect(enqueued).toHaveLength(1)
+    // 旧轮次的追加：拒绝并保留草稿，不转成即时发送
+    expect(
+      rpc(service, key, deviceId, 'sessions/enqueue', {
+        sessionId: 'g1', runId: 'r-old', requestId: 'q-req-2', content: '旧轮次',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_RUN_STALE' } })
+    // 空闲会话没有可绑定的活跃轮次
+    expect(
+      rpc(service, key, deviceId, 'sessions/enqueue', {
+        sessionId: 's1', runId: 'r-live', requestId: 'q-req-3', content: '空闲',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_RUN_STALE' } })
+    // 通用会话详情返回排队快照与状态
+    const detail = rpc(service, key, deviceId, 'sessions/get', { sessionId: 'g1', includeGeneral: true })
+    expect(detail).toMatchObject({
+      ok: true,
+      result: {
+        queue: { paused: false, items: [{ id: 'q-1', text: '追加一句', status: 'queued' }] },
+      },
+    })
+  })
+})
+
+describe('queue state gates model/tools and dedupes by real queue (review fixes)', () => {
+  type Conversation = RemoteConversation
+  const models = [
+    { channelId: 'ch-1', channelLabel: '渠道甲', provider: 'openai', modelId: 'gpt-x', label: 'gpt-x', available: true },
+    { channelId: 'ch-2', channelLabel: '渠道乙', provider: 'deepseek', modelId: 'gpt-x', label: 'gpt-x', available: true },
+  ]
+
+  function queueRig(options: { pausedQueue?: boolean } = {}) {
+    const items: Conversation[] = [
+      { id: 'g1', projectId: '', scope: 'general', tools: 'auto', toolsLocked: true, toolsLockedReason: 'queued', channelId: 'ch-1', modelId: 'gpt-x', title: 'Chat', updatedAt: 1, running: true, activeRunId: 'r-live' },
+      { id: 's1', projectId: 'p1', scope: 'project', channelId: 'ch-1', modelId: 'gpt-x', title: '项目', updatedAt: 1, running: false },
+    ]
+    const tempDir = mkdtempSync(join(tmpdir(), 'nioma-remote-queue-'))
+    const turnQueue = new TurnQueueService({
+      file: join(tempDir, 'turn-queues.json'),
+      isRunning: (sessionId) => sessionId === 'g1',
+      sessionExists: () => true,
+      send: async () => 'run',
+    })
+    const appliedTools: string[] = []
+    const appliedModels: string[] = []
+    const { service } = makeService({
+      conversations: { list: () => items, turns: () => [], send: async () => ({ sessionId: 'g1', runId: 'r-live' }) },
+      models: () => models,
+      setSessionModel: (sessionId, channelId, modelId) => {
+        appliedModels.push(`${sessionId}:${channelId}:${modelId}`)
+        const index = items.findIndex((item) => item.id === sessionId)
+        if (index >= 0) items[index] = { ...items[index]!, channelId, modelId }
+      },
+      setSessionTools: (sessionId, tools) => {
+        appliedTools.push(`${sessionId}:${tools}`)
+      },
+      turnQueue,
+    })
+    service.saveConfig({ enabled: true })
+    let cleanupDir: string | null = tempDir
+    return {
+      service,
+      turnQueue,
+      appliedTools,
+      appliedModels,
+      cleanup: () => {
+        if (cleanupDir) rmSync(cleanupDir, { recursive: true, force: true })
+        cleanupDir = null
+      },
+    }
+  }
+
+  it('refuses model switching while the queue still has pending messages (even paused)', () => {
+    const rig = queueRig()
+    try {
+      const { key, deviceId } = pairDevice(rig.service, '手机')
+      // 会话不运行，但队列已有排队消息（暂停状态）
+      const queued = rig.turnQueue.enqueue('s1', '还要发的', 'req-q1')
+      rig.turnQueue.setPaused('s1', true)
+      expect(queued.status).toBe('queued')
+      expect(
+        rpc(rig.service, key, deviceId, 'sessions/setModel', {
+          sessionId: 's1', channelId: 'ch-2', modelId: 'gpt-x', expectedChannelId: 'ch-1', expectedModelId: 'gpt-x',
+        }),
+      ).toMatchObject({ ok: false, error: { code: 'SESSION_BUSY' } })
+      expect(rig.appliedModels).toEqual([])
+      // 队列清空后才能切换
+      rig.turnQueue.clear('s1')
+      expect(
+        rpc(rig.service, key, deviceId, 'sessions/setModel', {
+          sessionId: 's1', channelId: 'ch-2', modelId: 'gpt-x', expectedChannelId: 'ch-1', expectedModelId: 'gpt-x',
+        }),
+      ).toMatchObject({ ok: true, result: { id: 's1', channelId: 'ch-2' } })
+      expect(rig.appliedModels).toEqual(['s1:ch-2:gpt-x'])
+    } finally {
+      rig.cleanup()
+    }
+  })
+
+  it('refuses tool toggle while queue has pending messages (paused included)', () => {
+    const rig = queueRig()
+    try {
+      const { key, deviceId } = pairDevice(rig.service, '手机')
+      rig.turnQueue.enqueue('g1', '排队中的', 'req-q2')
+      rig.turnQueue.setPaused('g1', true)
+      expect(
+        rpc(rig.service, key, deviceId, 'sessions/setTools', { sessionId: 'g1', tools: 'off', expectedTools: 'auto' }),
+      ).toMatchObject({ ok: false, error: { code: 'SESSION_BUSY' } })
+      expect(rig.appliedTools).toEqual([])
+      rig.turnQueue.clear('g1')
+      expect(
+        rpc(rig.service, key, deviceId, 'sessions/setTools', { sessionId: 'g1', tools: 'off', expectedTools: 'auto' }),
+      ).toMatchObject({ ok: true })
+      expect(rig.appliedTools).toEqual(['g1:off'])
+    } finally {
+      rig.cleanup()
+    }
+  })
+
+  it('reports enqueue dedupe status from the real queue (queued position / removed)', async () => {
+    const rig = queueRig()
+    try {
+      const { key, deviceId } = pairDevice(rig.service, '手机')
+      const call = (requestId: string, content = '追加一句') =>
+        rpc(rig.service, key, deviceId, 'sessions/enqueue', {
+          sessionId: 'g1', runId: 'r-live', requestId, content,
+        })
+      const first = call('rq-1')
+      expect(first).toMatchObject({ ok: true, result: { queueId: expect.any(String), position: 1, status: 'queued' } })
+      // 桌面（同一队列）又追加一条：手机重试同一请求返回真实位置 1，不重复入队
+      rig.turnQueue.append('g1', '桌面追加')
+      const retry = call('rq-1')
+      const firstQueueId = first.ok ? (first.result as { queueId: string }).queueId : ''
+      expect(retry).toMatchObject({ ok: true, result: { queueId: firstQueueId, position: 1, status: 'queued' } })
+      expect(rig.turnQueue.snapshot('g1').items.map((item) => item.text)).toEqual(['追加一句', '桌面追加'])
+      // 桌面移除这条手机消息后，手机重试返回 removed（不是 sent/queued）且不会重新入队
+      rig.turnQueue.remove('g1', firstQueueId)
+      expect(call('rq-1')).toMatchObject({ ok: true, result: { queueId: firstQueueId, position: 0, status: 'removed' } })
+      expect(rig.turnQueue.snapshot('g1').items.map((item) => item.text)).toEqual(['桌面追加'])
+    } finally {
+      rig.cleanup()
+    }
   })
 })

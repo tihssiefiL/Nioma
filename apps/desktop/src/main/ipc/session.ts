@@ -47,6 +47,8 @@ import type { AttachmentService } from '../services/attachment-service'
 import type { McpStore } from '../services/mcp-store'
 import { forkSession, type ForkRuntime } from '../services/session-fork'
 import { removeSessionWithChildren } from '../services/session-removal'
+import { setGeneralTools } from '../services/session-tools'
+import { setSessionModel } from '../services/session-model'
 import { ensureGeneralWorkspace, generalWorkspacePath } from '../services/general-workspace'
 import { isInsideBase, toReal } from '../services/workspace'
 import type { SessionDirGrantService } from '../services/session-dir-grants'
@@ -119,6 +121,11 @@ export function registerSessionIpc(
   analysisBusy?: (sessionId: string) => boolean,
   /** 会话级临时目录授权（P0-B1）：关闭工具时撤销、删除会话时清理。 */
   sessionDirGrants?: SessionDirGrantService,
+  memoryStore?: Pick<import('../services/memory-store').MemoryStore, 'clearSession'>,
+  /** 通用会话工具开关变化后唤醒远控订阅（已配对手机无需再发消息即可刷新）。 */
+  onSessionToolsChanged?: (sessionId: string) => void,
+  /** 会话排队里是否还有未发出的消息（含暂停状态）：与运行中一样禁止切换工具。 */
+  hasQueued?: (sessionId: string) => boolean,
 ): void {
   /** Server names a session choice may point at, for pruning removed servers. */
   const knownMcpServers = (): string[] => mcpStore?.list().map((server) => server.name) ?? []
@@ -306,64 +313,43 @@ export function registerSessionIpc(
   )
 
   // 通用会话的工具开关：空闲时切换，持久化后下一轮生效，保留消息与会话 ID。
-  // 关掉时同步撤销临时目录授权与未使用的执行许可，重新打开不恢复旧许可。
+  // 与远控（sessions/setTools）共用同一套服务：同一份校验与撤销副作用。
   ipcMain.handle(
     SESSION_IPC.SET_TOOLS,
-    (_event, sessionId: unknown, value: unknown): SessionInfo => {
-      const id = assertSessionId(sessionId)
-      const session = store.getSession(id)
-      if (!session) throw new Error('会话不存在，请刷新会话列表')
-      // 通用会话（Chat 标签）都可以切换：旧纯对话（mode=chat）重新开启工具时
-      // 会被提升为 general + agent，沿用同一会话与历史。
-      if (sessionScopeOf(session) !== 'general') {
-        throw new Error(describeError('CAPABILITY_UNAVAILABLE', '只有通用会话可以切换工具开关'))
-      }
-      if (value !== 'auto' && value !== 'off') {
-        throw new Error(describeError('SCOPE_INVALID', '工具开关'))
-      }
-      // 运行中、有待审批交互时拒绝：这一轮已经按旧快照在跑，中途切换只会让
-      // 界面与实际行为不一致。下一轮才会快照新值。
-      const pending =
-        interactions?.listPending().some((item) => {
-          if (item.kind === 'approval') return item.approval.sessionId === id
-          if (item.kind === 'ask_user') return item.askUser.sessionId === id
-          return item.plan.sessionId === id
-        }) === true
-      if (isRunning?.(id) || pending) {
-        throw new Error(describeError('SESSION_BUSY', '当前轮次结束或处理完弹窗后再切换'))
-      }
-      if (value === 'off') {
-        // 关掉工具 = 撤销本轮/本会话的临时目录授权与未使用的执行许可；
-        // 重新打开时这些许可不会复活，需要重新申请。
-        interactions?.clearSession(id)
-        sessionDirGrants?.revokeSession(id)
-      }
-      const updated = store.updateSession(id, {
-        tools: value,
-        // 旧纯对话（mode=chat）默认关闭工具；重新开启时升级为通用助手（agent），
-        // 否则运行时仍按 chat 分支零工具处理。
-        ...(value === 'auto' && session.mode === 'chat' ? { mode: 'agent' as const } : {}),
-      })
-      pushSessionUpdated(updated)
-      return updated
-    },
+    (_event, sessionId: unknown, value: unknown): SessionInfo =>
+      setGeneralTools(
+        {
+          store,
+          ...(interactions ? { interactions } : {}),
+          ...(sessionDirGrants ? { sessionDirGrants } : {}),
+          ...(isRunning ? { isRunning } : {}),
+          ...(hasQueued ? { hasQueued } : {}),
+          onUpdated: (updated) => {
+            pushSessionUpdated(updated)
+            onSessionToolsChanged?.(updated.id)
+          },
+        },
+        sessionId,
+        value,
+      ),
   )
 
+  // 切换会话模型：与远控 `sessions/setModel` 共用同一个共享服务（运行中 / 待审批 /
+  // 排队中一律拒绝），两端口径一致。
   ipcMain.handle(
     SESSION_IPC.SET_CHANNEL,
-    (_event, sessionId: unknown, channelId: unknown, modelId?: unknown): SessionInfo => {
-      const id = assertSessionId(sessionId)
-      if (typeof channelId !== 'string' || !channelId) throw new Error('模型渠道 ID 无效')
-      const channel = channelService.list().find((item) => item.id === channelId)
-      if (!channel) throw new Error('模型渠道不存在，请刷新后重试')
-      if (channel.models.length === 0) throw new Error('该渠道还没有添加模型，请先在设置里补充')
-      // A model that is no longer part of the channel falls back to its first
-      // one instead of leaving the session pointing at something unrunnable.
-      const nextModel = pickChannelModel(channel.models, typeof modelId === 'string' ? modelId : undefined)
-      // The runtime snapshots its channel when a run starts. Persisting the
-      // selection here therefore changes the next run, never the active one.
-      return store.updateSession(id, { channelId: channel.id, modelId: nextModel })
-    },
+    (_event, sessionId: unknown, channelId: unknown, modelId?: unknown): SessionInfo =>
+      setSessionModel(
+        {
+          store,
+          channelService,
+          ...(interactions ? { interactions } : {}),
+          ...(isRunning ? { isRunning } : {}),
+          ...(hasQueued ? { hasQueued } : {}),
+        },
+        sessionId,
+        { channelId, ...(modelId !== undefined ? { modelId } : {}) },
+      ),
   )
 
   ipcMain.handle(
@@ -524,6 +510,7 @@ export function registerSessionIpc(
         ...(analysisBusy ? { analysisBusy } : {}),
         cleanup: (removedId) => {
           // Session-scoped "allow this command" grants die with the session.
+          memoryStore?.clearSession(removedId)
           interactions?.clearSession(removedId)
           sessionDirGrants?.clearSession(removedId)
           // 会话名下的隐藏页面同样随之销毁，不能留到空闲回收才发现主语已删。

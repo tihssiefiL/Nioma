@@ -62,7 +62,8 @@ describe('ProjectList', () => {
     const { openInFileManager } = installBridge()
     render(<ProjectList />)
 
-    fireEvent.click(screen.getByRole('button', { name: /项目文件夹：Demo/ }))
+    fireEvent.click(screen.getByRole('button', { name: '项目更多操作：Demo' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /在.*中打开/ }))
 
     await waitFor(() => expect(openInFileManager).toHaveBeenCalledWith('p1'))
   })
@@ -72,7 +73,8 @@ describe('ProjectList', () => {
     openInFileManager.mockRejectedValueOnce(new Error('目标已不存在，可能已被删除或移动'))
     render(<ProjectList />)
 
-    fireEvent.click(screen.getByRole('button', { name: /项目文件夹：Demo/ }))
+    fireEvent.click(screen.getByRole('button', { name: '项目更多操作：Demo' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /在.*中打开/ }))
 
     const store = getDefaultStore()
     await waitFor(() =>
@@ -120,7 +122,7 @@ describe('ProjectList · 归档视图', () => {
     // 归档项目默认不可见：它收在独立视图里。
     expect(screen.queryByText('Old')).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: /归档 · 1/ }))
+    fireEvent.click(screen.getByRole('button', { name: /已归档项目 · 1/ }))
     expect(screen.getByText('Old')).toBeTruthy()
     expect(screen.getByRole('button', { name: /返回/ })).toBeTruthy()
 
@@ -172,7 +174,8 @@ describe('ProjectList · 项目行加号', () => {
     store.set(notificationsAtom, [])
 
     render(<ProjectList />)
-    fireEvent.click(screen.getByRole('button', { name: /新建项目会话：Beta/ }))
+    fireEvent.click(screen.getByRole('button', { name: '项目更多操作：Beta' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '新建项目会话' }))
 
     await waitFor(() =>
       expect(create).toHaveBeenCalledWith(
@@ -213,12 +216,15 @@ describe('ProjectList · 归档动作', () => {
 
     const row = screen.getByText('Demo').closest('.project-item')
     if (!row) throw new Error('project row not found')
-    fireEvent.click(row.querySelector('.project-archive') as HTMLElement)
+    expect(screen.queryByRole('menuitem')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '项目更多操作：Demo' }))
+    expect(screen.getAllByRole('menuitem').at(-1)?.textContent).toBe('移除项目')
+    fireEvent.click(screen.getByRole('menuitem', { name: '归档' }))
 
     await waitFor(() => expect(setArchived).toHaveBeenCalledWith('p1', true))
     // 行离开最近列表，底部入口出现，顶部提示告知去向并提供撤销。
     await waitFor(() => expect(screen.queryByText('Demo')).toBeNull())
-    expect(screen.getByRole('button', { name: /归档 · 1/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /已归档项目 · 1/ })).toBeTruthy()
     expect(screen.getByRole('status').textContent).toContain('已归档「Demo」')
     expect(screen.getByRole('button', { name: '撤销' })).toBeTruthy()
   })

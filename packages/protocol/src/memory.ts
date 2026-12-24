@@ -7,8 +7,9 @@ export interface MemoryItem {
   source: MemorySource
   /** 0..1; user-stated facts default to 1, inferred ones lower. */
   confidence: number
-  /** Optional project scope; entries without it are global and always injected. */
+  /** 项目与会话范围互斥，两者均缺省时为全局。 */
   projectId?: string
+  sessionId?: string
   createdAt: number
   updatedAt: number
   version: number
@@ -19,6 +20,7 @@ export interface MemoryInput {
   source?: MemorySource
   confidence?: number
   projectId?: string
+  sessionId?: string
 }
 
 export const MEMORY_IPC = {

@@ -147,3 +147,73 @@ describe('remote signing payload', () => {
     )
   })
 })
+
+describe('28-A general sessions contract', () => {
+  it('declares the general-sessions capability, tool toggle and stop methods', () => {
+    expect(REMOTE_CAPABILITIES.GENERAL_SESSIONS).toBe('general-sessions')
+    expect(REMOTE_RPC_METHODS).toEqual(expect.arrayContaining(['sessions/setTools', 'sessions/stop']))
+    expect(isRemoteInteractionKind('host_confirm')).toBe(true)
+  })
+
+  it('parses the shared sanitized sample on the desktop side', async () => {
+    const { readFileSync } = await import('node:fs')
+    const { join } = await import('node:path')
+    const sample = JSON.parse(
+      readFileSync(join(__dirname, 'fixtures/remote-general-sessions.json'), 'utf8'),
+    ) as {
+      helloResult: {
+        protocolVersion: number
+        methods: string[]
+        limits: { listLimitMax: number; submitMaxTtlMs: number }
+        capabilities: string[]
+      }
+      sessionsListResult: { items: Array<Record<string, unknown>> }
+      sendGeneralCreate: Record<string, unknown>
+      sendGeneralContinue: Record<string, unknown>
+      setToolsParams: Record<string, unknown>
+      setToolsResult: Record<string, unknown>
+      stopParams: Record<string, unknown>
+      stopResult: Record<string, unknown>
+      hostConfirmEntry: Record<string, unknown>
+    }
+
+    // hello：能力协商按显式标记进行，不从版本号推断
+    expect(sample.helloResult.capabilities).toContain(REMOTE_CAPABILITIES.GENERAL_SESSIONS)
+    expect(sample.helloResult.methods).toEqual(
+      expect.arrayContaining(['sessions/setTools', 'sessions/stop']),
+    )
+
+    // 列表：项目会话没有 tools，通用会话带 scope / tools / toolsLocked / activeRunId
+    const [project, general, oldChat] = sample.sessionsListResult.items
+    expect(project).toMatchObject({ scope: 'project', projectId: 'p-demo' })
+    expect(project).not.toHaveProperty('tools')
+    expect(general).toMatchObject({
+      scope: 'general',
+      projectId: '',
+      tools: 'auto',
+      toolsLocked: false,
+      activeRunId: 'r-2',
+    })
+    // 旧纯对话按 general + tools=off 呈现
+    expect(oldChat).toMatchObject({ scope: 'general', projectId: '', tools: 'off' })
+
+    // 发送：新建通用会话不带 projectId；续聊带 sessionId
+    expect(sample.sendGeneralCreate).toEqual({
+      scope: 'general',
+      tools: 'auto',
+      content: '查看电脑上的 Node 版本',
+    })
+    expect(sample.sendGeneralCreate).not.toHaveProperty('projectId')
+    expect(sample.sendGeneralContinue).toMatchObject({ scope: 'general', sessionId: 's-general-1' })
+
+    // 工具开关与停止参数
+    expect(sample.setToolsParams).toMatchObject({ sessionId: 's-general-1', tools: 'off', expectedTools: 'auto' })
+    expect(sample.setToolsResult).toMatchObject({ tools: 'off', toolsLocked: false })
+    expect(sample.stopParams).toMatchObject({ sessionId: 's-general-1', runId: 'r-2' })
+    expect(sample.stopResult).toMatchObject({ sessionId: 's-general-1', runId: 'r-2', stopped: true })
+
+    // 仅电脑可处理的事项：host_confirm
+    expect(sample.hostConfirmEntry).toMatchObject({ kind: 'host_confirm', projectId: '' })
+    expect(isRemoteInteractionKind(sample.hostConfirmEntry.kind)).toBe(true)
+  })
+})

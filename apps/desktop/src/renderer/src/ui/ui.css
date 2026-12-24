@@ -728,6 +728,8 @@
   cursor: default;
 }
 
+.ui-menu-trigger.ui-kit-hover-menu { width: auto; padding-inline: 8px; }
+
 .ui-menu-trigger:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text);

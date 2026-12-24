@@ -152,18 +152,13 @@ export function visibleSessionRows(
   expandedParents: ReadonlySet<string>,
   activeSessionId?: string | null,
 ): SessionInfo[] {
-  const parentsWithChildren = new Set<string>()
-  for (const session of list) {
-    if (session.origin === 'child' && session.parentSessionId) {
-      parentsWithChildren.add(session.parentSessionId)
-    }
-  }
+  const groupIds = new Set(list.map((session) => session.id))
 
   return list.filter((session) => {
     if (session.origin !== 'child' || !session.parentSessionId) return true
     if (session.id === activeSessionId) return true
     // 父会话本身不在列表里时无从收起它，子会话保持原位。
-    if (!parentsWithChildren.has(session.parentSessionId)) return true
+    if (!groupIds.has(session.parentSessionId)) return true
     return expandedParents.has(session.parentSessionId)
   })
 }

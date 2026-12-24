@@ -36,7 +36,10 @@ import {
   type RemoteConversation,
   type RemoteConversationActivity,
   type RemoteConversationGetParams,
+  type RemoteConversationListParams,
   type RemoteConversationListResult,
+  type RemoteModelOption,
+  type RemoteModelsListResult,
   type RemoteConversationSend,
   type RemoteConversationTurn,
   type RemoteDevice,
@@ -68,7 +71,17 @@ import {
   type RemoteSessionRemoveResult,
   type RemoteSessionRenameParams,
   type RemoteSessionRenameResult,
+  type RemoteSessionEnqueueParams,
+  type RemoteSessionEnqueueResult,
+  type RemoteSessionSearchParams,
+  type RemoteSessionSearchResult,
+  type RemoteSessionSetModelParams,
+  type RemoteSessionSetToolsParams,
   type RemoteSessionStarParams,
+  type RemoteSessionStopParams,
+  type RemoteSessionStopResult,
+  type SessionScope,
+  type SessionToolMode,
   type RemoteRequestDiagnostic,
   type RemoteRequestEnvelope,
   type RemoteRpcResponse,
@@ -141,6 +154,16 @@ export interface RemoteInteractionPort {
   ): boolean
 }
 
+/** 仅电脑可处理的事项（目录授权请求）：手机只展示「请在电脑端确认」与停止。 */
+export interface RemoteHostConfirm {
+  id: string
+  sessionId: string
+  runId: string
+  /** 事项类别（不含目录路径、命令参数或凭据）。 */
+  title: string
+  expiresAt: number
+}
+
 export interface RemoteServiceDeps {
   configStore: RemoteConfigStore
   requests: RemoteRequestStore
@@ -156,6 +179,51 @@ export interface RemoteServiceDeps {
     send(input: RemoteConversationSend): Promise<{ sessionId: string; runId: string }>
     /** 某一轮保存的改动与步骤（按轮次记录）；没有该轮记录时返回 undefined。 */
     turnDetail?(sessionId: string, turnId: string): RemoteTurnDetail | undefined
+  }
+  /**
+   * 通用会话工具开关：与桌面 `session:setTools` 同一套服务（主进程重新校验空闲状态）。
+   * 未提供时 `sessions/setTools` 不声明。
+   */
+  setSessionTools?: (
+    sessionId: string,
+    tools: SessionToolMode,
+    options: { expectedTools?: SessionToolMode },
+  ) => unknown
+  /** 停止普通会话的当前轮次（sessionId + runId 精确匹配）；返回是否真的发起了停止。 */
+  stopSession?: (sessionId: string, runId: string) => boolean
+  /** 当前可用模型列表（只含渠道/模型展示信息，不含 Key 与完整配置）。 */
+  models?: () => RemoteModelOption[]
+  /** 切换会话绑定的模型：只改指定会话，不动全局默认，也不改工具开关。 */
+  setSessionModel?: (
+    sessionId: string,
+    channelId: string,
+    modelId: string,
+    options: { expectedChannelId?: string; expectedModelId?: string },
+  ) => unknown
+  /** 等待电脑端处理的目录授权请求（只作展示，不允许远程回应）。 */
+  hostConfirms?: () => RemoteHostConfirm[]
+  /** 检索电脑上的会话标题与已落盘正文（范围、项目、归档过滤后分页）。 */
+  searchSessions?: (input: {
+    query: string
+    scope?: SessionScope
+    projectId?: string
+    archived: 'active' | 'archived' | 'all'
+    includeGeneral: boolean
+    offset: number
+    limit: number
+  }) => RemoteSessionSearchResult
+  /** 会话排队（桌面与手机共用；主进程唯一调度）。 */
+  turnQueue?: {
+    snapshot(sessionId: string): {
+      items: Array<{ id: string; text: string }>
+      paused: boolean
+      sending: boolean
+    }
+    enqueue(
+      sessionId: string,
+      text: string,
+      requestId: string,
+    ): { queueId: string; position: number; status: 'queued' | 'sending' | 'sent' | 'removed' }
   }
   /** 远程附件上传临时存储；未提供时不上报 attachments 能力。 */
   attachments?: RemoteAttachmentStore
@@ -489,15 +557,22 @@ export class RemoteService {
   }
 
   private cursor(session: RemoteConversation): string {
+    // 变化标识覆盖范围、工具开关、锁定状态、待处理状态、活跃轮次与排队：
+    // 手机或电脑任一端切换后，不需要再发消息也能刷新。
+    const queue = this.deps.turnQueue?.snapshot(session.id)
     return JSON.stringify([this.revisions.get(session.id), session.updatedAt, session.running,
-      session.lastRunId, session.pendingInteractionId])
+      session.lastRunId, session.pendingInteractionId, session.scope, session.tools,
+      session.toolsLocked ?? false, session.toolsLockedReason ?? '', session.activeRunId ?? '',
+      session.channelId ?? '', session.modelId ?? '',
+      queue ? [queue.items.map((item) => item.id), queue.paused, queue.sending] : null])
   }
 
   private async waitForChange(raw: unknown, peerId?: string): Promise<void> {
     const envelope = this.parseEnvelope(raw)
     this.authenticateDevice(envelope, peerId)
-    const { sessionId, cursor } = envelope.params as RemoteConversationGetParams
-    const session = this.visibleConversations().find((item) => item.id === sessionId)
+    const params = envelope.params as RemoteConversationGetParams
+    const { sessionId, cursor } = params
+    const session = this.visibleConversations(params?.includeGeneral === true).find((item) => item.id === sessionId)
     if (!session || cursor !== this.cursor(session)) return
     const listeners = this.listeners.get(sessionId) ?? new Set<() => void>()
     if (listeners.size >= 16) throw new RemoteError('REMOTE_INVALID_INPUT', '会话订阅数已达上限')
@@ -516,15 +591,25 @@ export class RemoteService {
     if (session.running) await new Promise((resolve) => setTimeout(resolve, 100))
   }
 
-  /** 手机可见的项目对话：电脑上所有仍存在项目里的普通 Agent 会话（含之后新建的）。 */
-  private visibleConversations(): RemoteConversation[] {
+  /**
+   * 手机可见的对话：电脑上所有仍存在项目里的普通 Agent 会话（含之后新建的）。
+   * 通用会话（Chat）只在请求显式 `includeGeneral` 时加入；旧手机不传，保持旧范围。
+   */
+  private visibleConversations(includeGeneral = false): RemoteConversation[] {
     if (!this.deps.conversations) return []
     const known = this.projectIds()
-    return this.deps.conversations.list().filter((session) => known.has(session.projectId))
+    return this.deps.conversations.list().filter((session) => {
+      if (session.scope === 'general') {
+        // 通用会话必须没有项目；矛盾组合直接排除。
+        return includeGeneral && session.projectId === ''
+      }
+      return known.has(session.projectId)
+    })
   }
 
   private conversationDetail(params: RemoteConversationGetParams) {
-    const session = this.visibleConversations().find((item) => item.id === params?.sessionId)
+    const includeGeneral = params?.includeGeneral === true
+    const session = this.visibleConversations(includeGeneral).find((item) => item.id === params?.sessionId)
     const port = this.deps.conversations
     if (!session || !port) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
     const cursor = this.cursor(session)
@@ -534,7 +619,18 @@ export class RemoteService {
     const interactions = !session.workerTaskId && live?.runId
       ? this.interactionEntries().filter((entry) => entry.sessionId === session.id && entry.runId === live.runId)
       : []
-    const base = { session, cursor, interactions }
+    const queue = this.deps.turnQueue?.snapshot(session.id)
+    const remoteQueue = queue
+      ? {
+          paused: queue.paused,
+          items: queue.items.map((item, index) => ({
+            id: item.id,
+            text: item.text,
+            status: (queue.sending && index === 0 ? 'sending' : 'queued') as 'queued' | 'sending',
+          })),
+        }
+      : undefined
+    const base = { session, cursor, interactions, ...(remoteQueue ? { queue: remoteQueue } : {}) }
     if (!live?.runId) return { ...base, turns: port.turns(session.id) }
     const phase: RemoteConversationActivity['phase'] = interactions.length ? 'waiting_approval'
       : live.steps.some((s) => s.status === 'running') ? 'tool'
@@ -566,20 +662,65 @@ export class RemoteService {
       const device = this.authenticateDevice(envelope, peerId)
       const port = this.deps.conversations
       if (!port) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
-      const { projectId, sessionId, content, attachmentIds, draftId } =
+      const { projectId, sessionId, content, attachmentIds, draftId, scope, tools, channelId, modelId } =
         (envelope.params ?? {}) as Partial<RemoteConversationSend>
-      if (typeof projectId !== 'string' || !projectId || typeof content !== 'string' ||
-          !content.trim() || content.length > 32000 || (sessionId !== undefined &&
-          (typeof sessionId !== 'string' || !sessionId)) || (draftId !== undefined &&
-          (typeof draftId !== 'string' || !draftId))) throw new RemoteError('REMOTE_INVALID_INPUT')
-      this.assertProjectKnown(projectId)
+      if (typeof content !== 'string' || !content.trim() || content.length > 32000 ||
+          (sessionId !== undefined && (typeof sessionId !== 'string' || !sessionId)) ||
+          (draftId !== undefined && (typeof draftId !== 'string' || !draftId)) ||
+          (projectId !== undefined && typeof projectId !== 'string') ||
+          (scope !== undefined && scope !== 'general' && scope !== 'project') ||
+          (tools !== undefined && tools !== 'auto' && tools !== 'off') ||
+          (channelId !== undefined && (typeof channelId !== 'string' || !channelId)) ||
+          (modelId !== undefined && (typeof modelId !== 'string' || !modelId))) {
+        throw new RemoteError('REMOTE_INVALID_INPUT')
+      }
+      // 缺省 scope 的旧请求按原项目逻辑处理；通用会话必须显式声明 scope=general。
+      const requestedScope: SessionScope = scope ?? 'project'
+      const project = typeof projectId === 'string' ? projectId : ''
+      if (requestedScope === 'general') {
+        // 新建通用会话不分配虚拟项目，也不回退到第一个项目。
+        if (project) throw new RemoteError('SCOPE_INVALID', '通用会话不能绑定项目')
+      } else {
+        if (!project) throw new RemoteError('REMOTE_INVALID_INPUT', 'projectId')
+        this.assertProjectKnown(project)
+      }
       if (Math.abs(start - envelope.issuedAt) > REMOTE_SUBMIT_MAX_TTL_MS) throw new RemoteError('REMOTE_REQUEST_EXPIRED')
-      const current = sessionId ? port.list().find((s) => s.id === sessionId) : undefined
-      if (sessionId && (!current || current.projectId !== projectId || current.workerTaskId)) {
-        throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+      const current = sessionId
+        ? this.visibleConversations(true).find((s) => s.id === sessionId)
+        : undefined
+      if (sessionId) {
+        if (!current || current.workerTaskId) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+        const currentScope = current.scope ?? 'project'
+        // 不能用 send 把已有会话换成另一个范围，也不能用 tools 改已有会话的开关。
+        if (currentScope !== requestedScope) throw new RemoteError('SCOPE_INVALID')
+        if (requestedScope === 'project' && current.projectId !== project) {
+          throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+        }
+        if (requestedScope === 'general' && tools !== undefined && tools !== (current.tools ?? 'auto')) {
+          throw new RemoteError('SCOPE_INVALID', '工具开关请使用 sessions/setTools')
+        }
+        if (
+          (channelId !== undefined && channelId !== current.channelId) ||
+          (modelId !== undefined && modelId !== current.modelId)
+        ) {
+          throw new RemoteError('SCOPE_INVALID', '模型请使用 sessions/setModel 切换')
+        }
+      }
+      // 新建会话时选择的模型必须仍可用：下架/失效时明确报错刷新，不静默换成别的模型。
+      let initialModel: { channelId?: string; modelId?: string } = {}
+      if (!sessionId && (channelId !== undefined || modelId !== undefined)) {
+        const option = this.availableModels().find(
+          (item) => item.channelId === channelId && item.modelId === modelId,
+        )
+        if (!option || !option.available) throw new RemoteError('REMOTE_STATE_CHANGED', '所选模型已不可用，请刷新后重试')
+        initialModel = { channelId: option.channelId, modelId: option.modelId }
       }
       const hasAttachments = attachmentIds !== undefined && attachmentIds !== null &&
         !(Array.isArray(attachmentIds) && attachmentIds.length === 0)
+      if (requestedScope === 'general' && hasAttachments) {
+        // 首版明确不支持通用会话上传：不借用当前项目的上传链路。
+        throw new RemoteError('REMOTE_ATTACHMENT_INVALID', '通用会话暂不支持上传附件')
+      }
       let resolvedAttachmentIds: string[] = []
       if (hasAttachments) {
         const store = this.deps.attachments
@@ -589,11 +730,16 @@ export class RemoteService {
           : store.assertDraftAttachments(device.id, draftId, attachmentIds)
       }
       const trimmed = content.trim()
+      const newGeneralTools = requestedScope === 'general' && !sessionId ? tools ?? 'auto' : undefined
       const contentHash = hashSessionSend({
-        projectId,
+        projectId: project,
         sessionId: sessionId ?? null,
         content: trimmed,
         attachmentIds: resolvedAttachmentIds,
+        ...(requestedScope === 'general' ? { scope: requestedScope } : {}),
+        ...(newGeneralTools ? { tools: newGeneralTools } : {}),
+        ...(initialModel.channelId ? { channelId: initialModel.channelId } : {}),
+        ...(initialModel.modelId ? { modelId: initialModel.modelId } : {}),
       })
       const requestId = 'session:' + envelope.requestId
       const lock = sessionId ?? device.id + ':' + requestId
@@ -606,19 +752,21 @@ export class RemoteService {
         throw new RemoteError('REMOTE_REQUEST_DUPLICATE')
       }
       if (this.pendingSends.has(lock)) throw new RemoteError('REMOTE_REQUEST_DUPLICATE')
-      if (current?.running) throw new RemoteError('REMOTE_INVALID_INPUT', '请等当前回复结束')
+      if (current?.running) throw new RemoteError('SESSION_BUSY', '请等当前回复结束')
       this.pendingSends.add(lock)
       try {
         const result = await port.send({
-          projectId,
+          ...(project ? { projectId: project } : {}),
           ...(sessionId ? { sessionId } : {}),
+          ...(requestedScope === 'general' ? { scope: 'general' as const } : {}),
+          ...(newGeneralTools ? { tools: newGeneralTools } : {}),
           content: trimmed,
           ...(resolvedAttachmentIds.length
             ? { attachmentIds: resolvedAttachmentIds, ...(draftId ? { draftId } : {}) }
             : {}),
         })
         this.conversationChanged(result.sessionId)
-        this.deps.requests.record({ deviceId: device.id, requestId, projectId, taskId: 'run:' + result.runId,
+        this.deps.requests.record({ deviceId: device.id, requestId, projectId: project, taskId: 'run:' + result.runId,
           contentHash, sessionId: result.sessionId, createdAt: start, expiresAt: start + REMOTE_SUBMIT_MAX_TTL_MS })
         this.recordDiagnostic({ at: start, method: envelope.method, deviceId: device.id, ok: true, durationMs: this.now() - start })
         return { ok: true, result }
@@ -690,11 +838,26 @@ export class RemoteService {
       case 'projects/rename':
         return this.renameProject(envelope.params)
       case 'sessions/list': {
-        const result: RemoteConversationListResult = { items: this.visibleConversations() }
+        const input = (envelope.params ?? {}) as Partial<RemoteConversationListParams>
+        const result: RemoteConversationListResult = {
+          items: this.visibleConversations(input.includeGeneral === true),
+        }
         return result
       }
       case 'sessions/get':
         return this.conversationDetail(envelope.params as RemoteConversationGetParams)
+      case 'models/list':
+        return this.listModels()
+      case 'sessions/setModel':
+        return this.setConversationModel(envelope.params)
+      case 'sessions/enqueue':
+        return this.enqueueConversation(envelope.params)
+      case 'sessions/search':
+        return this.searchConversations(envelope.params)
+      case 'sessions/setTools':
+        return this.setConversationTools(envelope.params)
+      case 'sessions/stop':
+        return this.stopConversation(envelope.params)
       case 'sessions/rename':
         return this.renameConversation(envelope.params)
       case 'sessions/setStarred':
@@ -726,7 +889,8 @@ export class RemoteService {
       case 'attachments/read': {
         const store = this.requireAttachments()
         if (!this.deps.conversations?.turnDetail) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
-        const { session, detail } = this.turnContext(envelope.params)
+        const input = (envelope.params ?? {}) as Partial<RemoteAttachmentReadParams>
+        const { session, detail } = this.turnContext(envelope.params, input.includeGeneral === true)
         const { attachmentId, offset } = envelope.params as RemoteAttachmentReadParams
         const item = detail.attachments?.find((entry) => entry.id === attachmentId)
         if (!item) throw new RemoteError('REMOTE_ATTACHMENT_MISSING')
@@ -846,14 +1010,14 @@ export class RemoteService {
     const input = (params ?? {}) as { sessionId?: unknown }
     const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
     if (!sessionId) throw new RemoteError('REMOTE_INVALID_INPUT')
-    const session = this.visibleConversations().find((item) => item.id === sessionId)
+    const session = this.visibleConversations(true).find((item) => item.id === sessionId)
     if (!session || session.workerTaskId) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
     return sessionId
   }
 
   /** 变更后重新取会话摘要（列表实时读桌面存储，能看到新标题 / 标记）。 */
   private requireConversationAfter(id: string): RemoteConversation {
-    const updated = this.visibleConversations().find((item) => item.id === id)
+    const updated = this.visibleConversations(true).find((item) => item.id === id)
     if (!updated) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
     return updated
   }
@@ -909,6 +1073,160 @@ export class RemoteService {
     return { removed: result.removed }
   }
 
+  /** 会话排队里是否还有未发出的消息（含已暂停的队列）。 */
+  private hasQueuedMessages(sessionId: string): boolean {
+    return (this.deps.turnQueue?.snapshot(sessionId).items.length ?? 0) > 0
+  }
+
+  private availableModels(): RemoteModelOption[] {
+    return this.deps.models?.() ?? []
+  }
+
+  private listModels(): RemoteModelsListResult {
+    if (!this.deps.models) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    return { items: this.availableModels() }
+  }
+
+  /** 切换会话模型：只改指定会话；运行中/等待交互拒绝；期望值不一致要求刷新。 */
+  private setConversationModel(params: unknown): RemoteConversation {
+    const apply = this.deps.setSessionModel
+    if (!apply) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const input = (params ?? {}) as Partial<RemoteSessionSetModelParams>
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
+    const channelId = typeof input.channelId === 'string' ? input.channelId : ''
+    const modelId = typeof input.modelId === 'string' ? input.modelId : ''
+    if (!sessionId || !channelId || !modelId) throw new RemoteError('REMOTE_INVALID_INPUT')
+    const session = this.visibleConversations(true).find((item) => item.id === sessionId)
+    if (!session || session.workerTaskId) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+    if (session.running || session.pendingInteractionId) {
+      throw new RemoteError('SESSION_BUSY', '当前轮次结束或处理完弹窗后再切换模型')
+    }
+    // 有排队消息（含暂停状态）时同样不能切换模型：排队已按旧模型快照入队。
+    if (this.hasQueuedMessages(sessionId)) {
+      throw new RemoteError('SESSION_BUSY', '还有排队的消息，处理完再切换模型')
+    }
+    if (
+      (input.expectedChannelId !== undefined && input.expectedChannelId !== (session.channelId ?? '')) ||
+      (input.expectedModelId !== undefined && input.expectedModelId !== (session.modelId ?? ''))
+    ) {
+      throw new RemoteError('REMOTE_STATE_CHANGED')
+    }
+    const option = this.availableModels().find(
+      (item) => item.channelId === channelId && item.modelId === modelId,
+    )
+    if (!option || !option.available) throw new RemoteError('REMOTE_STATE_CHANGED', '所选模型已不可用，请刷新后重试')
+    apply(sessionId, channelId, modelId, {
+      ...(input.expectedChannelId !== undefined ? { expectedChannelId: input.expectedChannelId } : {}),
+      ...(input.expectedModelId !== undefined ? { expectedModelId: input.expectedModelId } : {}),
+    })
+    this.conversationChanged(sessionId)
+    return this.requireConversationAfter(sessionId)
+  }
+
+  /** 会话搜索：只搜该设备可访问的会话标题与已落盘正文，按范围/项目/归档过滤并分页。 */
+  private searchConversations(params: unknown): RemoteSessionSearchResult {
+    const search = this.deps.searchSessions
+    if (!search) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const input = (params ?? {}) as Partial<RemoteSessionSearchParams>
+    const query = typeof input.query === 'string' ? input.query.trim() : ''
+    if (!query || query.length > 200) throw new RemoteError('REMOTE_INVALID_INPUT', 'query')
+    const scope = input.scope === 'general' || input.scope === 'project' ? input.scope : undefined
+    const archived: 'active' | 'archived' | 'all' =
+      input.archived === 'archived' || input.archived === 'all' ? input.archived : 'active'
+    const projectId = typeof input.projectId === 'string' && input.projectId ? input.projectId : undefined
+    if (projectId) this.assertProjectKnown(projectId)
+    const limit =
+      typeof input.limit === 'number' && Number.isFinite(input.limit)
+        ? Math.min(Math.max(Math.round(input.limit), 1), 50)
+        : 20
+    const offset = parseCursor(input.cursor)
+    return search({
+      query,
+      ...(scope ? { scope } : {}),
+      ...(projectId ? { projectId } : {}),
+      archived,
+      includeGeneral: input.includeGeneral === true,
+      offset,
+      limit,
+    })
+  }
+
+  /** 运行中追加：显式绑定会话与当前轮次，交由电脑端唯一队列调度；重复请求返回同一队列项。 */
+  private enqueueConversation(params: unknown): RemoteSessionEnqueueResult {
+    const queue = this.deps.turnQueue
+    if (!queue) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const input = (params ?? {}) as Partial<RemoteSessionEnqueueParams>
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
+    const runId = typeof input.runId === 'string' ? input.runId : ''
+    const requestId = typeof input.requestId === 'string' ? input.requestId.trim() : ''
+    const content = typeof input.content === 'string' ? input.content.trim() : ''
+    if (!sessionId || !runId || !requestId || !content || content.length > 32000) {
+      throw new RemoteError('REMOTE_INVALID_INPUT')
+    }
+    const session = this.visibleConversations(true).find((item) => item.id === sessionId)
+    if (!session || session.workerTaskId) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+    // 绑定的轮次必须仍是该会话当前活跃轮次：旧请求不误发，也不转成即时发送。
+    if (!session.activeRunId || session.activeRunId !== runId) {
+      throw new RemoteError('REMOTE_RUN_STALE')
+    }
+    const result = queue.enqueue(sessionId, content, requestId)
+    this.conversationChanged(sessionId)
+    return { sessionId, ...result }
+  }
+
+  /** 通用会话工具开关：与桌面共用同一套服务，幂等设置目标值，冲突时返回最新状态提示刷新。 */
+  private setConversationTools(params: unknown): RemoteConversation {
+    const apply = this.deps.setSessionTools
+    if (!apply) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const input = (params ?? {}) as Partial<RemoteSessionSetToolsParams>
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
+    if (!sessionId) throw new RemoteError('REMOTE_INVALID_INPUT', 'sessionId')
+    if (input.tools !== 'auto' && input.tools !== 'off') {
+      throw new RemoteError('REMOTE_INVALID_INPUT', 'tools')
+    }
+    if (input.expectedTools !== undefined && input.expectedTools !== 'auto' && input.expectedTools !== 'off') {
+      throw new RemoteError('REMOTE_INVALID_INPUT', 'expectedTools')
+    }
+    const session = this.visibleConversations(true).find((item) => item.id === sessionId)
+    if (!session || session.workerTaskId) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+    if ((session.scope ?? 'project') !== 'general') {
+      throw new RemoteError('CAPABILITY_UNAVAILABLE', '只有通用会话可以切换工具开关')
+    }
+    if (input.expectedTools !== undefined && input.expectedTools !== (session.tools ?? 'auto')) {
+      // 不写入：把冲突当作状态已变返回，手机重新读一次宿主状态。
+      throw new RemoteError('REMOTE_STATE_CHANGED')
+    }
+    // 有排队消息（含暂停状态）时不能切换工具开关：宿主服务也会再校验一次。
+    if (this.hasQueuedMessages(sessionId)) {
+      throw new RemoteError('SESSION_BUSY', '还有排队的消息，处理完再切换')
+    }
+    apply(sessionId, input.tools, {
+      ...(input.expectedTools !== undefined ? { expectedTools: input.expectedTools } : {}),
+    })
+    this.conversationChanged(sessionId)
+    return this.requireConversationAfter(sessionId)
+  }
+
+  /** 停止普通会话的当前轮次：sessionId 与 runId 同时匹配才停止，旧轮次不会影响新一轮。 */
+  private stopConversation(params: unknown): RemoteSessionStopResult {
+    const stop = this.deps.stopSession
+    if (!stop) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const input = (params ?? {}) as Partial<RemoteSessionStopParams>
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
+    const runId = typeof input.runId === 'string' ? input.runId : ''
+    if (!sessionId || !runId) throw new RemoteError('REMOTE_INVALID_INPUT')
+    const session = this.visibleConversations(true).find((item) => item.id === sessionId)
+    if (!session || session.workerTaskId) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+    // 目标轮次已经结束、已换成另一轮或不属于该会话：不误停新轮次。
+    if (!session.activeRunId || session.activeRunId !== runId) {
+      throw new RemoteError('REMOTE_RUN_STALE')
+    }
+    const stopped = stop(sessionId, runId)
+    if (!stopped) throw new RemoteError('REMOTE_RUN_STALE')
+    this.conversationChanged(sessionId)
+    return { sessionId, runId, stopped: true }
+  }
+
 
   private renameProject(params: unknown): RemoteProjectSummary {
     const rename = this.deps.renameProject
@@ -957,13 +1275,18 @@ export class RemoteService {
 
   /* ---------------------------- 按轮次改动 ---------------------------- */
 
-  private turnContext(params: unknown): { session: RemoteConversation; turnId: string; detail: RemoteTurnDetail } {
+  private turnContext(
+    params: unknown,
+    includeGeneral = false,
+  ): { session: RemoteConversation; turnId: string; detail: RemoteTurnDetail } {
     const input = (params ?? {}) as { sessionId?: unknown; turnId?: unknown }
     const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
     const turnId = typeof input.turnId === 'string' ? input.turnId : ''
     if (!sessionId || !turnId) throw new RemoteError('REMOTE_INVALID_INPUT')
-    const session = this.visibleConversations().find((item) => item.id === sessionId)
+    const session = this.visibleConversations(includeGeneral).find((item) => item.id === sessionId)
     if (!session || session.workerTaskId) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+    // 通用会话没有项目：不进入项目改动链路（Chat 隐藏项目改动入口）。
+    if ((session.scope ?? 'project') !== 'project') throw new RemoteError('CAPABILITY_UNAVAILABLE')
     this.assertProjectKnown(session.projectId)
     const detail = this.deps.conversations?.turnDetail?.(sessionId, turnId)
     if (!detail) throw new RemoteError('REMOTE_CHANGE_NOT_FOUND')
@@ -1058,11 +1381,22 @@ export class RemoteService {
     const canRead = Boolean(this.deps.attachments && this.deps.conversations?.turnDetail)
     if (canRead) capabilities.push(REMOTE_CAPABILITIES.ATTACHMENT_READ)
     if (this.deps.conversations?.turnDetail) capabilities.push(REMOTE_CAPABILITIES.TURN_CHANGES)
+    // 通用会话（Chat）：会话列表/详情/发送支持 scope=general；工具开关与停止各自有方法。
+    if (this.deps.conversations) capabilities.push(REMOTE_CAPABILITIES.GENERAL_SESSIONS)
+    if (this.deps.models && this.deps.setSessionModel) capabilities.push(REMOTE_CAPABILITIES.MODEL_SELECT)
+    if (this.deps.turnQueue) capabilities.push(REMOTE_CAPABILITIES.QUEUE_APPEND)
+    if (this.deps.searchSessions) capabilities.push(REMOTE_CAPABILITIES.SESSION_SEARCH)
     // 未配置的能力不列出方法：老手机据此隐藏入口或提示升级。
     const methods = REMOTE_RPC_METHODS.filter((method) => {
       if (method === 'attachments/read') return canRead
       if (method.startsWith('attachments/')) return Boolean(this.deps.attachments)
       if (method.startsWith('changes/')) return Boolean(this.deps.conversations?.turnDetail)
+      if (method === 'sessions/setTools') return Boolean(this.deps.conversations && this.deps.setSessionTools)
+      if (method === 'sessions/stop') return Boolean(this.deps.conversations && this.deps.stopSession)
+      if (method === 'models/list') return Boolean(this.deps.models)
+      if (method === 'sessions/setModel') return Boolean(this.deps.models && this.deps.setSessionModel)
+      if (method === 'sessions/enqueue') return Boolean(this.deps.conversations && this.deps.turnQueue)
+      if (method === 'sessions/search') return Boolean(this.deps.searchSessions)
       if (method === 'sessions/rename') return Boolean(this.deps.renameSession)
       if (method === 'sessions/setStarred') return Boolean(this.deps.setSessionStarred)
       if (method === 'sessions/setArchived') return Boolean(this.deps.setSessionArchived)
@@ -1239,7 +1573,7 @@ export class RemoteService {
     })
   }
 
-  /** 当前所有待处理交互（审批 / 提问 / 方案）：按桌面交互通道的实时列表生成。 */
+  /** 当前所有待处理交互（审批 / 提问 / 方案 + 仅电脑可处理的确认）：按桌面交互通道的实时列表生成。 */
   private interactionEntries(): RemoteInteractionEntry[] {
     const port = this.deps.interactions
     if (!port) return []
@@ -1271,7 +1605,12 @@ export class RemoteService {
         }
       } else {
         const session = sessions.get(payload.sessionId)
-        if (!session || session.workerTaskId || !known.has(session.projectId)) continue
+        if (!session || session.workerTaskId) continue
+        // 与列表同一套可见性：项目会话要求项目仍存在；通用会话（Chat）必须没有项目。
+        const visible = session.scope === 'general'
+          ? session.projectId === ''
+          : known.has(session.projectId)
+        if (!visible) continue
         base = {
           id: request.interactionId,
           kind: request.kind,
@@ -1283,12 +1622,39 @@ export class RemoteService {
       }
       entries.push(this.buildInteraction(base, request))
     }
+    // 目录访问授权请求等仅电脑可处理的事项：手机只展示「请在电脑端确认」，不能回应。
+    for (const confirm of this.deps.hostConfirms?.() ?? []) {
+      if (confirm.expiresAt <= now) continue
+      const session = sessions.get(confirm.sessionId)
+      if (!session || session.workerTaskId) continue
+      const visible = session.scope === 'general'
+        ? session.projectId === ''
+        : known.has(session.projectId)
+      if (!visible) continue
+      entries.push({
+        id: confirm.id,
+        kind: 'host_confirm',
+        sessionId: confirm.sessionId,
+        runId: confirm.runId,
+        projectId: session.projectId,
+        expiresAt: confirm.expiresAt,
+        title: confirm.title,
+      })
+    }
     return entries.sort((a, b) => a.expiresAt - b.expiresAt)
   }
 
   private buildInteraction(base: RemoteInteractionBase, request: InteractionRequest): RemoteInteractionEntry {
     if (request.kind === 'approval') {
       const approval = request.approval
+      // 系统软件安装 / 服务启动审批：只能在电脑端确认，手机不复用普通命令批准按钮。
+      if (approval.signature.startsWith('system-operation:')) {
+        return {
+          ...base,
+          kind: 'host_confirm',
+          title: approval.rule.title || '系统操作审批',
+        }
+      }
       const item = this.classifyFor(request.interactionId, approval)
       return {
         ...base,
@@ -1317,15 +1683,18 @@ export class RemoteService {
     }
   }
 
-  /** 待处理交互列表（`interactions/list`）：电脑上所有项目与对话，不再按设备授权过滤。 */
+  /** 待处理交互列表（`interactions/list`）：电脑上所有项目与对话，通用会话需显式选择。 */
   private listInteractions(params: unknown): RemoteInteractionEntry[] {
     const input = (params ?? {}) as Partial<RemoteInteractionsListParams>
     const projectId = typeof input.projectId === 'string' && input.projectId ? input.projectId : undefined
     const taskId = typeof input.taskId === 'string' && input.taskId ? input.taskId : undefined
     const sessionId = typeof input.sessionId === 'string' && input.sessionId ? input.sessionId : undefined
+    const includeGeneral = input.includeGeneral === true
     if (projectId) this.assertProjectKnown(projectId)
     return this.interactionEntries().filter(
       (entry) =>
+        // 旧手机不传 includeGeneral：不返回通用会话的待处理项。
+        (includeGeneral || entry.projectId !== '' || entry.taskId !== undefined) &&
         (!projectId || entry.projectId === projectId) &&
         (!taskId || entry.taskId === taskId) &&
         (!sessionId || entry.sessionId === sessionId),
@@ -1345,6 +1714,8 @@ export class RemoteService {
     const interactionId = typeof input.interactionId === 'string' ? input.interactionId.trim() : ''
     if (!interactionId) throw new RemoteError('REMOTE_INVALID_INPUT', 'interactionId')
     if (!isRemoteInteractionKind(input.kind)) throw new RemoteError('REMOTE_INVALID_INPUT', 'kind')
+    // 仅电脑可处理的事项（目录授权 / 系统操作）：远程不能回应。
+    if (input.kind === 'host_confirm') throw new RemoteError('REMOTE_HOST_ONLY')
     const kind = input.kind
     const rawDecision = input.decision
     const feedback = typeof input.feedback === 'string' && input.feedback.trim()
@@ -1398,6 +1769,8 @@ export class RemoteService {
     }
     const entry = this.interactionEntries().find((item) => item.id === interactionId)
     if (!entry) return stale()
+    // 目录授权请求与系统软件安装 / 服务审批：只能在电脑端确认，远程回应直接拒绝。
+    if (entry.kind === 'host_confirm') throw new RemoteError('REMOTE_HOST_ONLY')
     if (entry.kind !== kind) throw new RemoteError('REMOTE_INVALID_INPUT', 'kind')
     if (entry.expiresAt <= this.now()) return stale(entry.taskId)
     if (entry.taskId) {
@@ -1406,7 +1779,7 @@ export class RemoteService {
     } else {
       // 对话交互必须绑定会话与当前活动运行，防止旧会话的交互被迟到回应。
       const session = input.sessionId !== undefined
-        ? this.visibleConversations().find((item) => item.id === input.sessionId)
+        ? this.visibleConversations(true).find((item) => item.id === input.sessionId)
         : undefined
       const live = input.sessionId !== undefined ? this.deps.runSnapshot?.(input.sessionId)?.runId : undefined
       if (!session || session.workerTaskId || input.sessionId !== entry.sessionId || live !== entry.runId) {
@@ -1516,12 +1889,14 @@ function parseCursor(value: unknown): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
 }
 
-/** 会话发送的幂等比较内容（包含附件列表）。 */
+/** 会话发送的幂等比较内容（包含附件列表；通用会话额外含范围与初始工具开关）。 */
 function hashSessionSend(input: {
   projectId: string
   sessionId: string | null
   content: string
   attachmentIds: string[]
+  scope?: SessionScope
+  tools?: SessionToolMode
 }): string {
   return createHash('sha256').update(stableStringify(input)).digest('base64url')
 }

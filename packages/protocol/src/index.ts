@@ -125,7 +125,7 @@ export type {
   ServiceStopInput,
   ServiceStopResult,
 } from './services'
-export { AGENT_IPC } from './agent'
+export { AGENT_IPC, AGENT_PUSH } from './agent'
 export {
   DELEGATION_DEFAULT_TIMEOUT_MS,
   DELEGATION_DIAGNOSTIC_CHAR_LIMIT,
@@ -274,6 +274,14 @@ export type {
   DelegationOutcome,
   DelegationStatus,
   DelegationTask,
+  TurnQueueAppendInput,
+  TurnQueueClearInput,
+  TurnQueueEditInput,
+  TurnQueueItem,
+  TurnQueueMoveInput,
+  TurnQueueRemoveInput,
+  TurnQueueSetPausedInput,
+  TurnQueueSnapshot,
 } from './agent'
 export {
   ANALYSIS_IPC,

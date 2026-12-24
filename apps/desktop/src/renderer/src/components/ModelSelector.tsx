@@ -85,6 +85,7 @@ export function ModelSelector({
   selectedChannelId,
   selectedModelId,
   disabled = false,
+  disabledReason,
   onSelect,
 }: {
   channels: ChannelPublic[] | null
@@ -92,6 +93,8 @@ export function ModelSelector({
   /** Model currently bound to the session (or the draft, before it exists). */
   selectedModelId?: string | null
   disabled?: boolean
+  /** 禁用时给用户看的原因（运行中 / 等待交互 / 有排队轮次）。 */
+  disabledReason?: string
   onSelect: (channelId: string, modelId: string) => void
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
@@ -187,7 +190,7 @@ export function ModelSelector({
           triggerDisabled
             ? options.length === 0
               ? '先在「设置 → 模型渠道」添加渠道与模型'
-              : '当前状态下不可切换模型'
+              : (disabledReason ?? '当前状态下不可切换模型')
             : selected
               ? `${selected.modelId} · ${selected.channel.label} · 切换后从下一轮生效`
               : '选择模型'

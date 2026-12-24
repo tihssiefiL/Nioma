@@ -177,7 +177,83 @@ export const AGENT_IPC = {
    * 只存内存，随会话删除或应用退出消失；撤销走 REVOKE_GRANT（auto-all）。
    */
   SET_AUTO_MODE: 'agent:set-auto-mode',
+  /** 所有会话的排队快照（桌面与手机共用同一队列，主进程唯一调度）。 */
+  QUEUE_LIST: 'agent:queueList',
+  /** 桌面渲染层追加一条排队消息（增量操作：不与手机追加互相覆盖）。 */
+  QUEUE_APPEND: 'agent:queueAppend',
+  /** 暂停 / 继续某会话的排队（继续时显式带 resume）。 */
+  QUEUE_PAUSED: 'agent:queuePaused',
+  /** 编辑某一条排队消息（按队列项 id 定位）。 */
+  QUEUE_EDIT: 'agent:queueEdit',
+  /** 上移某一条排队消息到指定位置（按队列项 id 定位）。 */
+  QUEUE_MOVE: 'agent:queueMove',
+  /** 移除某一条排队消息（按队列项 id 定位）。 */
+  QUEUE_REMOVE: 'agent:queueRemove',
+  /** 清空某会话的排队（与停止当前轮次是两个动作）。 */
+  QUEUE_CLEAR: 'agent:queueClear',
+  /** 会话被删除：去掉该会话的排队。 */
+  QUEUE_DROP: 'agent:queueDrop',
 } as const
+
+/** main → renderer：排队快照变化（任一入口改动后广播；空队列不再列出）。 */
+export const AGENT_PUSH = {
+  QUEUE: 'agent:queue',
+} as const
+
+/** 排队中的一条消息（id 与手机会话追加的 queueId 对齐）。 */
+export interface TurnQueueItem {
+  id: string
+  text: string
+}
+
+/** 主进程持有的排队快照：桌面渲染层与手机看到的同一份。 */
+export interface TurnQueueSnapshot {
+  sessionId: string
+  items: TurnQueueItem[]
+  paused: boolean
+  /** 电脑端正在发出队首这一条。 */
+  sending: boolean
+}
+
+/**
+ * 桌面渲染层的排队增量操作入参。
+ *
+ * 队列由主进程持有：桌面与手机（`sessions/enqueue`）各自动作都只作用在真实队列上，
+ * 不再用旧快照整体覆盖（否则手机刚追加的消息会被旧快照冲掉）。
+ */
+export interface TurnQueueAppendInput {
+  sessionId: string
+  text: string
+}
+
+export interface TurnQueueSetPausedInput {
+  sessionId: string
+  paused: boolean
+  /** 用户在本轮失败/停止之后显式点「继续」：允许在非 done 状态派发下一条。 */
+  resume?: boolean
+}
+
+export interface TurnQueueEditInput {
+  sessionId: string
+  queueId: string
+  text: string
+}
+
+export interface TurnQueueMoveInput {
+  sessionId: string
+  queueId: string
+  /** 目标位置（从 0 开始，按队列项 id 重排，不依赖旧快照）。 */
+  toIndex: number
+}
+
+export interface TurnQueueRemoveInput {
+  sessionId: string
+  queueId: string
+}
+
+export interface TurnQueueClearInput {
+  sessionId: string
+}
 
 /**
  * One sub-task handed to a delegated child session.

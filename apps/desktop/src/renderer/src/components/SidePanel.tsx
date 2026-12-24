@@ -418,7 +418,11 @@ export function SidePanel(): React.JSX.Element | null {
         ) : null}
         {!activePreview && activeTab === 'memory' ? (
           <div className="side-pane">
-            <MemoryTab />
+            <MemoryTab
+              key={JSON.stringify([sessionId, projectFree ? null : projectId])}
+              sessionId={sessionId}
+              projectId={projectFree ? null : projectId}
+            />
           </div>
         ) : null}
         {!activePreview && activeTab === 'todos' ? (

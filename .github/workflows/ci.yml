@@ -1,11 +1,9 @@
 name: ci
 
-# PR 与主分支推送阶段提前跑类型检查、单测与构建，不等到发版 tag 才发现回归。
+# 日常推送前在本地执行 bun run check，GitHub 保留 PR 检查和手动复验。
 on:
   pull_request:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
 permissions:
   contents: read

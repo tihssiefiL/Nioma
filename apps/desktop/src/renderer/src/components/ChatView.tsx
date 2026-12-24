@@ -50,7 +50,7 @@ import {
   modeAtom,
   sessionsAtom,
 } from '../atoms/session-atoms'
-import { bumpGrantsRevision, grantsRevisionAtom } from '../atoms/interaction-atoms'
+import { bumpGrantsRevision, grantsRevisionAtom, pendingInteractionsAtom } from '../atoms/interaction-atoms'
 import {
   draftsAtom,
   inlineFilesAtom,
@@ -94,6 +94,7 @@ import { MessageNav } from './MessageNav'
 import { MessageAvatar } from './MessageAvatar'
 import { composerDraftKey, persistDraft } from '../lib/composer-drafts'
 import { scopeInTab, scopeOfTab, tabOfSession, toolsModeOf, toolsOnFor } from '../lib/session-tab'
+import { interactionSessionId } from '../lib/session-status'
 import { clampScrollTop, flushScroll, isNearBottom, rememberScrollPosition, scrollPositionFor } from '../lib/session-scroll'
 import { formatIpcError } from '../lib/ipc-error'
 import { pushMessage } from '../atoms/message-atoms'
@@ -1259,6 +1260,12 @@ export function ChatView(): React.JSX.Element {
 
   async function changeChannel(channelId: string, modelId: string): Promise<void> {
     if (channelSaving) return
+    // 与主进程（session:setChannel / 远控 sessions/setModel）同一套限制：运行中、
+    // 待审批或有排队消息时不能切换模型。
+    if (modelLockedReason) {
+      notify.error({ title: `暂不能切换模型：${modelLockedReason}` })
+      return
+    }
     if (!activeSessionId) {
       // No session yet: remember the choice and let the first send create the
       // session with it, instead of forcing a throwaway session to switch.
@@ -1324,6 +1331,19 @@ export function ChatView(): React.JSX.Element {
     status === 'running' ||
     queuedTurns > 0 ||
     Boolean(consulting)
+  /** 待审批（审批 / 提问 / 方案）属于当前会话：与运行中、排队中一样禁止切换模型。 */
+  const pendingInteractions = useAtomValue(pendingInteractionsAtom)
+  const pendingForSession = activeSessionId
+    ? pendingInteractions.some((request) => interactionSessionId(request) === activeSessionId)
+    : false
+  const modelLockedReason =
+    activeSession?.status === 'running' || status === 'streaming' || status === 'running'
+      ? '回复进行中，结束或停止后再切换模型'
+      : pendingForSession
+        ? '等待交互处理，处理完后再切换模型'
+        : queuedTurns > 0
+          ? '有排队轮次，处理完排队后再切换模型'
+          : null
 
   /**
    * 发送文本。`onlyDrafts` 用于单独发送某一条草稿：只带指定元素与批注，
@@ -2034,7 +2054,6 @@ export function ChatView(): React.JSX.Element {
         setAttachmentBusy={setAttachmentBusy}
         setGallery={setGallery}
         writeDraft={writeDraft}
-        sendQueued={async text => !!(await sendText(text, { onlyDrafts: [], quotesOverride: [] }))}
         submit={(text, paths, attachments, files) =>
           sendText(text, { referencedPaths: paths, attachments, originDraftKey: draftKey, selected: files })}
         toolbar={{
@@ -2054,6 +2073,7 @@ export function ChatView(): React.JSX.Element {
           selectedChannelId: selectedChannel?.id ?? null,
           selectedModelId: selectedModelId || null,
           channelSaving,
+          modelLockedReason,
           mcpServers,
           mcpChoice,
           showSkills: toolsOn,

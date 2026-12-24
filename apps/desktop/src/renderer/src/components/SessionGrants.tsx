@@ -4,6 +4,7 @@ import type { DirectoryGrantInfo, SessionGrant, SessionGrantKind } from '@nioma/
 import { bumpGrantsRevision, grantsRevisionAtom } from '../atoms/interaction-atoms'
 import { formatIpcError } from '../lib/ipc-error'
 import { formatRelativeTime } from '../lib/relative-time'
+import { redactHomePath } from '../lib/redact-path'
 import { Modal, Tooltip, notify } from '../ui'
 
 /**
@@ -200,10 +201,10 @@ export function SessionGrants({ sessionId }: { sessionId: string | null }): Reac
                     {grant.mode === 'write' ? '读写' : '只读'}
                   </span>
                   <div className="session-grant-body">
-                    <p className="session-grant-detail" title={grant.root}>
+                    <p className="session-grant-detail" title={redactHomePath(grant.root)}>
                       {grant.name} · {grant.scope === 'turn' ? '本轮' : '本会话'}
                     </p>
-                    <p className="session-grant-meta">{grant.root}</p>
+                    <p className="session-grant-meta">{redactHomePath(grant.root)}</p>
                     {grant.protection ? (
                       <p className="session-grant-meta session-grant-protection">
                         {grant.protection.message}
@@ -238,7 +239,7 @@ export function SessionGrants({ sessionId }: { sessionId: string | null }): Reac
                   </p>
                   <p className="session-grant-meta">
                     {grant.ruleTitle}
-                    {grant.cwd ? ` · ${grant.cwd}` : ''} · {formatRelativeTime(grant.grantedAt)}
+                    {grant.cwd ? ` · ${redactHomePath(grant.cwd)}` : ''} · {formatRelativeTime(grant.grantedAt)}
                   </p>
                 </div>
                 <button

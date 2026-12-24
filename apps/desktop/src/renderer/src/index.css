@@ -2421,97 +2421,65 @@ button.ghost:hover {
   background: var(--bg-state-blocked);
 }
 
-/* 平时让标题用满整行。悬停或键盘进入操作区时才为按钮留出空间。 */
-.row-actions {
-  position: absolute;
-  right: 0;
-  display: flex;
+/* 只移动图标，避免悬停时标题和点击区域跟着移动。 */
+.project-item .row-more {
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  margin-right: 2px;
+  color: var(--text-muted);
+  opacity: 0;
   pointer-events: none;
+  transition: opacity 140ms ease-out;
 }
 
-.project-item:hover .row-actions,
-.row-actions:focus-within {
-  position: static;
+.project-item .row-more > svg {
+  transform: translateX(6px);
+  transition: transform 140ms ease-out;
+}
+
+.project-item:hover .row-more,
+.project-item .row-more:is(:focus-visible, [aria-expanded="true"]) {
+  opacity: 1;
   pointer-events: auto;
 }
 
-.row-action {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  opacity: 0;
-  transition: opacity 0.12s ease;
+.project-item:hover .row-more > svg,
+.project-item .row-more:is(:focus-visible, [aria-expanded="true"]) > svg {
+  transform: translateX(0);
 }
 
-.project-item:hover .row-action,
-.row-actions:focus-within .row-action {
-  opacity: 1;
+.row-more .action-menu-chevron {
+  transform: rotate(-90deg);
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 160ms ease-out;
 }
 
-/* 「打开项目目录」是导航而不是变更：中性色，排在归档/移除前面。 */
-.project-reveal {
-  color: var(--text-muted);
+.row-more:hover[aria-expanded="false"] .action-menu-chevron {
+  transform: translateX(1px) rotate(-90deg);
 }
 
-.project-reveal:hover {
-  background: var(--bg-hover);
+.row-more[aria-expanded="true"] .action-menu-chevron {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row-more:hover[aria-expanded="false"] .action-menu-chevron {
+    transform: rotate(-90deg);
+  }
+
+  .row-more .action-menu-chevron,
+  .project-item .row-more,
+  .project-item .row-more > svg {
+    transition: none;
+  }
+}
+
+.project-item .row-more:hover:not(:disabled),
+.project-item .row-more[aria-expanded="true"] {
   color: var(--text);
-}
-
-/* 「移除」只把行从列表里拿掉、不动磁盘，但操作本身是破坏性的：图标用危险色，
-   与二次确认弹框的 danger 语气一致。 */
-.project-remove {
-  margin-right: 2px;
-  color: var(--danger-text);
-}
-
-.project-remove:hover {
-  background: var(--bg-danger-soft);
-  color: var(--danger-text);
-}
-
-/* 「归档」可逆，用中性色，不和红色的移除抢注意力。 */
-.session-archive {
-  color: var(--text-muted);
-}
-
-.session-archive:hover {
-  background: var(--bg-hover);
-  color: var(--text);
-}
-
-/* 「重命名」与归档同一套中性色：只改显示名，不是破坏性操作。 */
-.session-rename,
-.project-rename {
-  color: var(--text-muted);
-}
-
-.session-rename:hover,
-.project-rename:hover {
-  background: var(--bg-hover);
-  color: var(--text);
-}
-
-/* 星标按钮：未星标 / 已星标都只在悬停行时露出（星标状态由第二行的星形标记
-   表达，按钮本身不需要一直占着注意力）。 */
-.session-star {
-  color: var(--text-muted);
-}
-
-.session-star:hover {
-  background: var(--bg-hover);
-  color: var(--star);
-}
-
-.session-star.is-starred {
-  color: var(--star);
+  background: var(--bg-active);
 }
 
 /* 星标标记：画在第二行（相对时间前面），不占标题宽度。 */
@@ -3892,8 +3860,15 @@ body.is-resizing .workspace {
   .side-tab { padding-inline: 5px; }
 }
 
+/* 标签多时保持点击区域，空间不足由顶栏横向滚动。 */
+.side-tabs:has(> :nth-child(5)) > .side-tab {
+  min-width: 44px;
+  padding-inline: 9px;
+  line-height: 32px;
+  font-size: 13px;
+}
+
 @container panel-tabs (max-width: 315px) {
-  .side-tab { padding-inline: 3px; font-size: 11px; }
   .side-panel-header .side-collapse { padding-inline: 4px; }
 }
 
@@ -8757,6 +8732,205 @@ body.is-resizing .workspace {
 
 .session-grant-revoke {
   flex: none;
+}
+
+/* 临时目录授权弹层：候选目录卡片、权限预览与选项行。 */
+.directory-grant-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.directory-grant-dialog > p.muted {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.directory-grant-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.directory-grant-option {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-card);
+  border-radius: 8px;
+  background: var(--bg-card);
+}
+
+.directory-grant-option.is-selected {
+  border-color: var(--border-hover);
+  background: var(--bg-active);
+}
+
+.directory-grant-name {
+  color: var(--text-body);
+  font-weight: 600;
+}
+
+.directory-grant-path {
+  display: block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.directory-grant-effective {
+  align-self: flex-start;
+  padding: 1px 8px;
+  border-radius: 6px;
+  background: var(--bg-chip);
+  color: var(--text-badge);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.directory-grant-effective[data-mode='write'] {
+  background: var(--bg-warn-soft);
+  color: var(--warn-soft-text);
+}
+
+.directory-grant-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-card);
+}
+
+.directory-grant-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+
+.directory-grant-label {
+  min-width: 56px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.directory-grant-readonly {
+  color: var(--text-body);
+  font-size: 12.5px;
+}
+
+.directory-grant-note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.grant-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* 转交到项目弹层 */
+.handoff-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.handoff-dialog > p.muted {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.handoff-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.handoff-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-card);
+  border-radius: 8px;
+  background: var(--bg-card);
+}
+
+.handoff-facts > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.handoff-facts > div .muted {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.handoff-facts > div > span:last-child {
+  min-width: 0;
+  color: var(--text-body);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.handoff-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.handoff-warn {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-warn-soft);
+  border-radius: 8px;
+  background: var(--bg-warn-soft);
+  color: var(--warn-soft-text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.handoff-source {
+  margin: 0;
+  font-size: 12px;
+}
+
+.handoff-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 8px 10px 8px 26px;
+  border: 1px solid var(--border-card);
+  border-radius: 8px;
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.handoff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .search-dialog {

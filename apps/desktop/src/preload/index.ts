@@ -3,6 +3,7 @@ import type { IpcRendererEvent } from 'electron'
 import { applyBootTheme } from './boot-theme'
 import {
   AGENT_IPC,
+  AGENT_PUSH,
   ANALYSIS_IPC,
   ANALYSIS_PUSH,
   ATTACHMENT_IPC,
@@ -327,6 +328,55 @@ const api = {
     /** 撤回一条授权；只影响后续询问，不回滚已执行的操作。 */
     revokeGrant: (sessionId: string, signature: string): Promise<boolean> =>
       ipcRenderer.invoke(AGENT_IPC.REVOKE_GRANT, sessionId, signature),
+    /** 所有会话的排队快照（与手机会话追加共用同一队列）。 */
+    queues: (): Promise<import('@nioma/protocol').TurnQueueSnapshot[]> =>
+      ipcRenderer.invoke(AGENT_IPC.QUEUE_LIST),
+    /** 追加一条排队消息（增量操作，不与手机追加互相覆盖）。 */
+    queueAppend: (
+      input: import('@nioma/protocol').TurnQueueAppendInput,
+    ): Promise<import('@nioma/protocol').TurnQueueSnapshot> =>
+      ipcRenderer.invoke(AGENT_IPC.QUEUE_APPEND, input),
+    /** 暂停 / 继续某会话的排队（继续时带 resume）。 */
+    queueSetPaused: (
+      input: import('@nioma/protocol').TurnQueueSetPausedInput,
+    ): Promise<import('@nioma/protocol').TurnQueueSnapshot> =>
+      ipcRenderer.invoke(AGENT_IPC.QUEUE_PAUSED, input),
+    /** 编辑某一条排队消息（按队列项 id）。 */
+    queueEdit: (
+      input: import('@nioma/protocol').TurnQueueEditInput,
+    ): Promise<import('@nioma/protocol').TurnQueueSnapshot> =>
+      ipcRenderer.invoke(AGENT_IPC.QUEUE_EDIT, input),
+    /** 上移某一条排队消息（按队列项 id 与目标位置）。 */
+    queueMove: (
+      input: import('@nioma/protocol').TurnQueueMoveInput,
+    ): Promise<import('@nioma/protocol').TurnQueueSnapshot> =>
+      ipcRenderer.invoke(AGENT_IPC.QUEUE_MOVE, input),
+    /** 移除某一条排队消息（按队列项 id）。 */
+    queueRemove: (
+      input: import('@nioma/protocol').TurnQueueRemoveInput,
+    ): Promise<import('@nioma/protocol').TurnQueueSnapshot> =>
+      ipcRenderer.invoke(AGENT_IPC.QUEUE_REMOVE, input),
+    /** 清空某会话的排队（与停止当前轮次是两个动作）。 */
+    queueClear: (
+      input: import('@nioma/protocol').TurnQueueClearInput,
+    ): Promise<import('@nioma/protocol').TurnQueueSnapshot> =>
+      ipcRenderer.invoke(AGENT_IPC.QUEUE_CLEAR, input),
+    /** 会话被删除：去掉该会话的排队。 */
+    queueDrop: (sessionId: string): Promise<void> =>
+      ipcRenderer.invoke(AGENT_IPC.QUEUE_DROP, sessionId),
+    /** main → renderer：排队快照变化（任一入口改动后广播）。 */
+    onQueue: (
+      listener: (snapshot: import('@nioma/protocol').TurnQueueSnapshot) => void,
+    ): (() => void) => {
+      const handler = (
+        _event: IpcRendererEvent,
+        snapshot: import('@nioma/protocol').TurnQueueSnapshot,
+      ): void => listener(snapshot)
+      ipcRenderer.on(AGENT_PUSH.QUEUE, handler)
+      return () => {
+        ipcRenderer.off(AGENT_PUSH.QUEUE, handler)
+      }
+    },
     /** 开关完全自动模式；返回开关后的状态。 */
     setAutoMode: (sessionId: string, enabled: boolean): Promise<boolean> =>
       ipcRenderer.invoke(AGENT_IPC.SET_AUTO_MODE, sessionId, enabled),
@@ -858,7 +908,7 @@ const api = {
       ipcRenderer.invoke(CHANNEL_IPC.MODELS, input),
   },
   memory: {
-    list: (): Promise<MemoryItem[]> => ipcRenderer.invoke(MEMORY_IPC.LIST),
+    list: (sessionId?: string): Promise<MemoryItem[]> => ipcRenderer.invoke(MEMORY_IPC.LIST, sessionId),
     add: (input: MemoryInput): Promise<MemoryItem> => ipcRenderer.invoke(MEMORY_IPC.ADD, input),
     update: (
       id: string,

@@ -438,7 +438,7 @@ describe('ChatView 通用会话工具开关', () => {
     act(() => {
       store.set(turnQueuesAtom, (previous) => ({
         ...previous,
-        g1: { items: ['再问一句'], paused: false },
+        g1: { items: [{ id: 'q1', text: '再问一句' }], paused: false },
       }))
     })
 
@@ -869,5 +869,70 @@ describe('ChatView execution child lock', () => {
     const stop = await screen.findByRole('button', { name: '停止运行' })
     fireEvent.click(stop)
     await waitFor(() => expect(window.nioma.agent.stop).toHaveBeenCalledWith('child-1'))
+  })
+})
+
+describe('ChatView 模型切换限制（与主进程同一套校验）', () => {
+  async function renderWith(overrides: {
+    status?: SessionInfo['status']
+    queued?: boolean
+    pending?: boolean
+  }) {
+    installBridge()
+    const store = getDefaultStore()
+    const { pendingInteractionsAtom } = await import('../atoms/interaction-atoms')
+    // 共享 store：先清掉上一条用例留下的排队与待处理状态。
+    store.set(turnQueuesAtom, () => ({}))
+    store.set(pendingInteractionsAtom, [])
+    store.set(sessionsAtom, [{ ...session, status: overrides.status ?? 'idle' }])
+    store.set(activeSessionIdAtom, session.id)
+    if (overrides.queued) {
+      store.set(turnQueuesAtom, () => ({
+        [session.id]: { items: [{ id: 'q1', text: '排队的一条' }], paused: true },
+      }))
+    }
+    if (overrides.pending) {
+      store.set(pendingInteractionsAtom, [
+        {
+          interactionId: 'i1',
+          kind: 'approval',
+          approval: {
+            sessionId: session.id,
+            runId: 'r1',
+            toolName: 'bash',
+            command: 'rm -rf build',
+            cwd: '/tmp/p',
+            signature: 'sig',
+            rule: { id: 'rm-recursive', title: '递归删除', reason: '递归删除会不可逆' },
+            preview: [],
+            timeoutMs: 1000,
+            expiresAt: Date.now() + 60000,
+          },
+        } as never,
+      ])
+    }
+    const { container } = render(<ChatView />)
+    await waitFor(() => expect(container.querySelector('.model-trigger')).not.toBeNull())
+    return container.querySelector('.model-trigger') as HTMLButtonElement
+  }
+
+  it('disables the model selector while the session is running', async () => {
+    const trigger = await renderWith({ status: 'running' })
+    expect(trigger.disabled).toBe(true)
+  })
+
+  it('disables the model selector while the queue has pending messages (even paused)', async () => {
+    const trigger = await renderWith({ queued: true })
+    expect(trigger.disabled).toBe(true)
+  })
+
+  it('disables the model selector while an interaction awaits approval', async () => {
+    const trigger = await renderWith({ pending: true })
+    expect(trigger.disabled).toBe(true)
+  })
+
+  it('keeps the model selector enabled when idle without queue or pending', async () => {
+    const trigger = await renderWith({})
+    expect(trigger.disabled).toBe(false)
   })
 })
