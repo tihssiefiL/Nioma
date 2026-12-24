@@ -8,6 +8,9 @@ import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { activePreviewIdAtom } from '../atoms/preview-atoms'
 import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
 import { sidePanelCollapsedAtom, sidePanelTabAtom } from '../atoms/ui-atoms'
+import { version } from '../../../../package.json'
+import { appViewAtom, settingsSectionAtom } from '../atoms/app-view-atoms'
+import { checkUpdateOnOpenAtom } from '../atoms/update-atoms'
 import { GitTab } from './GitTab'
 import { WorkspaceStatusBar } from './WorkspaceStatusBar'
 
@@ -156,4 +159,16 @@ it('loads branches on keyboard open and runs a selected sync action once', async
   await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1))
   expect(store.get(sidePanelTabAtom)).toBe('git')
   expect(store.get(sidePanelCollapsedAtom)).toBe(false)
+})
+
+it('opens About and requests an update check from the last toolbar item', async () => {
+  const { store } = setup(false)
+  await screen.findByText('1')
+  const button = screen.getByRole('button', { name: /查看更新/ })
+  expect(button.textContent).toBe(`v${version}`)
+  expect(button.closest('.git-statusbar')?.lastElementChild?.contains(button)).toBe(true)
+  fireEvent.click(button)
+  expect(store.get(appViewAtom)).toBe('settings')
+  expect(store.get(settingsSectionAtom)).toBe('about')
+  expect(store.get(checkUpdateOnOpenAtom)).toBe(true)
 })

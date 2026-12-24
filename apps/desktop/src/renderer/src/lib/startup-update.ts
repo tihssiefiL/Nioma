@@ -12,43 +12,54 @@ import type { UpdateCheckResult } from '@nioma/protocol'
  * - `channels.length > 0`：确实装过渠道。空数组是首次安装的引导态（OnboardingView），
  *   这时候把人拽去设置页，只会让本该先配 Key 的用户一脸问号。
  *
- * 失败静默：离线启动、GitHub 不可达都只影响这一次提示，不该额外弹错误。
- * 每次启动只查一次（用 ref 闩住），结果交给调用方存起来给关于面板直接显示，
- * 面板不再重发请求。用户手动点「检查更新」仍是一次新的网络请求。
+ * 首次成功即停止。离线启动时静默退避，网络恢复时可提前补查。
  */
 export function useStartupUpdateCheck(input: {
-  /** 渠道列表；`null` 表示还在读，空数组是首次安装的引导态。 */
   channels: readonly unknown[] | null
-  /** 检查完成（无论结论）时调用；错误不会走到这里。 */
   onResult: (result: UpdateCheckResult) => void
 }): void {
-  const startedRef = useRef(false)
-  // 回调每次渲染都是新函数，放进 ref 才能让「只查一次」的 effect 依赖保持干净。
-  const onResultRef = useRef(input.onResult)
-  onResultRef.current = input.onResult
+  const ready = Boolean(input.channels?.length)
+  const done = useRef(false)
+  const pending = useRef<Promise<UpdateCheckResult> | null>(null)
+  const onResult = useRef(input.onResult)
+  onResult.current = input.onResult
 
-  // 只在真卸载时放弃结果：渠道列表重读会重建依赖，那不是离开页面，不该把
-  // 已经发出的请求判死刑。空依赖 effect 的 cleanup 只在卸载时跑一次。
-  const aliveRef = useRef(true)
   useEffect(() => {
-    aliveRef.current = true
-    return () => {
-      aliveRef.current = false
+    if (!ready || done.current) return
+    let disposed = false
+    let timer: number | undefined
+    let failures = 0
+    const retryDelays = [15_000, 60_000, 300_000]
+
+    async function check(): Promise<void> {
+      window.clearTimeout(timer)
+      try {
+        // StrictMode 重挂 effect 时复用进行中的 IPC。
+        pending.current ??= window.nioma.update.check()
+        const result = await pending.current
+        if (disposed) return
+        done.current = true
+        window.removeEventListener('online', online)
+        onResult.current(result)
+      } catch {
+        if (disposed || done.current) return
+        const delay = retryDelays[failures++]
+        if (delay !== undefined) timer = window.setTimeout(check, delay)
+      } finally {
+        pending.current = null
+      }
     }
-  }, [])
-
-  const { channels } = input
-  useEffect(() => {
-    if (startedRef.current) return
-    if (channels === null || channels.length === 0) return
-    startedRef.current = true
-    void window.nioma.update
-      .check()
-      .then((result) => {
-        if (aliveRef.current) onResultRef.current(result)
-      })
-      .catch(() => undefined)
-  }, [channels])
+    function online(): void {
+      if (!pending.current && !done.current) void check()
+    }
+    window.addEventListener('online', online)
+    void check()
+    return () => {
+      disposed = true
+      window.clearTimeout(timer)
+      window.removeEventListener('online', online)
+    }
+  }, [ready])
 }
 
 /**

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { renderHook, waitFor } from '@testing-library/react'
+import { cleanup, renderHook, waitFor } from '@testing-library/react'
 import type { UpdateCheckResult } from '@nioma/protocol'
 import { startupUpdateTarget, useStartupUpdateCheck } from './startup-update'
 
@@ -35,6 +35,8 @@ function installBridge(check: () => Promise<UpdateCheckResult>) {
 }
 
 afterEach(() => {
+  cleanup()
+  vi.useRealTimers()
   delete (window as { nioma?: unknown }).nioma
 })
 
@@ -87,6 +89,32 @@ describe('useStartupUpdateCheck', () => {
 
     expect(check).toHaveBeenCalledTimes(1)
     expect(onResult).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries a failed launch and stops after success', async () => {
+    vi.useFakeTimers()
+    const check = installBridge(async () => available).mockRejectedValueOnce(new Error('offline'))
+    const onResult = vi.fn()
+    renderHook(() => useStartupUpdateCheck({ channels: [{}], onResult }))
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(onResult).toHaveBeenCalledWith(available)
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(500_000)
+    expect(check).toHaveBeenCalledTimes(2)
+  })
+
+  it('rechecks on reconnect and cancels scheduled work on unmount', async () => {
+    vi.useFakeTimers()
+    const check = installBridge(async () => { throw new Error('offline') })
+    const { unmount } = renderHook(() => useStartupUpdateCheck({ channels: [{}], onResult: vi.fn() }))
+    await vi.advanceTimersByTimeAsync(1)
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(1)
+    expect(check).toHaveBeenCalledTimes(2)
+    unmount()
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(500_000)
+    expect(check).toHaveBeenCalledTimes(2)
   })
 
   it('swallows a failed check so an offline launch stays quiet', async () => {

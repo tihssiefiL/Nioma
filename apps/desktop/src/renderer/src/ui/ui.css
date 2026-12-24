@@ -2423,3 +2423,17 @@
 }
 .disk-confirm small { display: block; }
 .disk-confirm { overflow-wrap: anywhere; }
+
+.git-statusbar .workspace-version {
+  flex: none;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.git-statusbar .workspace-version .ui-button {
+  color: var(--text-muted);
+}
+
+.git-statusbar .workspace-version .ui-button:is(:hover, :focus-visible) {
+  color: var(--accent);
+}

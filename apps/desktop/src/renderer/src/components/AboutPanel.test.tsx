@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { StrictMode } from 'react'
 import { getDefaultStore } from 'jotai'
 import type { DiagnosticsReport, UpdateCheckResult, UpdateDownloadPush } from '@nioma/protocol'
-import { startupUpdateAtom } from '../atoms/update-atoms'
+import { checkUpdateOnOpenAtom, startupUpdateAtom } from '../atoms/update-atoms'
 import { destroyNotifications } from '../ui'
 import { AboutPanel } from './AboutPanel'
 
@@ -148,4 +149,13 @@ describe('AboutPanel', () => {
     })
     await waitFor(() => expect(openDownloads).toHaveBeenCalledTimes(1))
   })
+})
+
+it('checks once when opened from the version button and consumes the request', async () => {
+  const { check } = installBridge()
+  getDefaultStore().set(checkUpdateOnOpenAtom, true)
+  render(<StrictMode><AboutPanel /></StrictMode>)
+  await screen.findByText(/有新版本/)
+  expect(check).toHaveBeenCalledTimes(1)
+  expect(getDefaultStore().get(checkUpdateOnOpenAtom)).toBe(false)
 })

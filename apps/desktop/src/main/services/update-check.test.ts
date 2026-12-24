@@ -70,6 +70,27 @@ describe('pickInstallerAsset', () => {
 describe('checkForUpdate', () => {
   const base = { currentVersion: '0.1.0' }
 
+  it('detects v0.1.10 from the official redirect when the API is rate limited', async () => {
+    const location = 'https://github.com/tihssiefiL/Nioma/releases/tag/v0.1.10'
+    const fetchImpl = (async (url, init) => {
+      if (init?.method !== 'HEAD') return new Response(null, { status: 403 })
+      expect(String(url)).toBe('https://github.com/tihssiefiL/Nioma/releases/latest')
+      expect(init.redirect).toBe('manual')
+      return new Response(null, { status: 302, headers: { location } })
+    }) as typeof fetch
+    expect(await checkForUpdate({ currentVersion: '0.1.9', fetchImpl })).toEqual({
+      status: 'available', currentVersion: '0.1.9', latestVersion: '0.1.10', releasesUrl: location,
+    })
+    expect((await checkForUpdate({ currentVersion: '0.1.10', fetchImpl })).status).toBe('up-to-date')
+  })
+
+  it('rejects redirects to an unrelated repository and preserves the API error', async () => {
+    const fetchImpl = (async (_, init) => init?.method === 'HEAD'
+      ? Response.redirect('https://github.com/other/repo/releases/tag/v9.9.9')
+      : new Response(null, { status: 429 })) as typeof fetch
+    await expect(checkForUpdate({ ...base, fetchImpl })).rejects.toThrow('UPDATE_HTTP_429')
+  })
+
   it('reports a newer release as available with the html_url', async () => {
     const result = await checkForUpdate({
       ...base,

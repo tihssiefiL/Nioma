@@ -28,3 +28,6 @@ export const updateBadgeAtom = atom<boolean>((get) => {
 export const markUpdateBadgeViewedAtom = atom(null, (_get, set) => {
   set(updateBadgeViewedAtom, true)
 })
+
+/** 从底栏进入关于页时，额外发起一次手动检查。 */
+export const checkUpdateOnOpenAtom = atom(false)

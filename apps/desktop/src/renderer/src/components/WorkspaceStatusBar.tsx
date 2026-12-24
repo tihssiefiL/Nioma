@@ -7,6 +7,9 @@ import { activePreviewIdAtom, clearActivePreviewAtom } from '../atoms/preview-at
 import { activeSessionIdAtom, modeAtom } from '../atoms/session-atoms'
 import { sidePanelCollapsedAtom, sidePanelTabAtom } from '../atoms/ui-atoms'
 import { Button, Menu, Tooltip } from '../ui'
+import { version } from '../../../../package.json'
+import { appViewAtom, settingsSectionAtom } from '../atoms/app-view-atoms'
+import { checkUpdateOnOpenAtom } from '../atoms/update-atoms'
 import { ServiceMenu } from './ServiceMenu'
 import { FolderIcon } from '../ui/icons'
 import {
@@ -295,5 +298,29 @@ export function WorkspaceStatusBar() {
     <PanelShortcuts terminal={terminalShortcut} key={session} session={session} active={active}
       toggle={(next) => active === next ? setCollapsed(true) : show(next)} />
     <ServiceMenu />
+    <VersionButton />
   </div>
+}
+
+function VersionButton(): React.JSX.Element {
+  const setView = useSetAtom(appViewAtom)
+  const setSection = useSetAtom(settingsSectionAtom)
+  const requestCheck = useSetAtom(checkUpdateOnOpenAtom)
+  return (
+    <div className="workspace-version">
+      <Tooltip label="查看更新">
+        <Button
+          variant="ghost"
+          aria-label={`Nioma v${version}，查看更新`}
+          onClick={() => {
+            requestCheck(true)
+            setSection('about')
+            setView('settings')
+          }}
+        >
+          v{version}
+        </Button>
+      </Tooltip>
+    </div>
+  )
 }

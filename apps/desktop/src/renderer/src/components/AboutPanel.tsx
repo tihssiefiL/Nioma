@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { useAtomValue } from 'jotai'
+import { useAtom, useAtomValue } from 'jotai'
 import { RELEASES_URL, type UpdateCheckResult, type UpdateDownloadPush } from '@nioma/protocol'
-import { startupUpdateAtom } from '../atoms/update-atoms'
+import { checkUpdateOnOpenAtom, startupUpdateAtom } from '../atoms/update-atoms'
 import { Changelog, ReleaseNotes } from './Changelog'
 import { notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
@@ -13,7 +13,7 @@ import { formatIpcError } from '../lib/ipc-error'
  * 拆到两个页面反而要来回跳。诊断只留排障内容，不再挂检查更新入口。
  *
  * 启动时那次检查的结论由 App 写进 startupUpdateAtom（发现有新版时应用会直接跳到
- * 这一页），面板拿它作为初始结论，首帧就能显示「有新版本」；因此这里不自动重查。
+ * 这一页），面板拿它作为初始结论，首帧就能显示「有新版本」；仅从底栏版本号进入时重新检查。
  *
  * 下载进度来自主进程推送（update:push）：面板可能开着也可能没开，订阅是
  * 组件级的，卸载即退订；下载本身在主进程，关掉面板不中断。
@@ -90,6 +90,13 @@ export function AboutPanel(): React.JSX.Element {
       setChecking(false)
     }
   }
+
+  const [checkOnOpen, setCheckOnOpen] = useAtom(checkUpdateOnOpenAtom)
+  useEffect(() => {
+    if (!checkOnOpen) return
+    setCheckOnOpen(false)
+    void checkUpdate()
+  }, [checkOnOpen, setCheckOnOpen])
 
   async function downloadInstaller(): Promise<void> {
     const installer = update?.installer
@@ -199,7 +206,7 @@ export function AboutPanel(): React.JSX.Element {
           有新版本：<strong>{update.latestVersion}</strong>（当前 {update.currentVersion}）。
           {update.installer
             ? '点上面直接下载到「下载」文件夹，完成后运行安装包覆盖安装。'
-            : 'Release 里没找到本机平台的安装包，请到 Releases 页手动选择。'}
+            : '请打开 Releases 页，选择适合本机的安装包。'}
         </p>
       ) : null}
       {update?.status === 'up-to-date' ? (

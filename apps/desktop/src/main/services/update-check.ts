@@ -104,6 +104,34 @@ interface ReleaseBody {
 }
 
 export async function checkForUpdate(deps: UpdateCheckDeps): Promise<UpdateCheckResult> {
+  try {
+    return await checkReleaseApi(deps)
+  } catch (error) {
+    // API 配额耗尽或 api.github.com 不可达时，公开网页仍可能正常。
+    // 只读本站 latest 的跳转，不跟随外部地址，也不推测安装包文件名。
+    const page = RELEASES_URL.page
+    const response = await (deps.fetchImpl ?? fetch)(`${page}/latest`, {
+      method: 'HEAD',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(6_000),
+    }).catch(() => null)
+    const location = response?.headers.get('location')
+    if (!response || response.status < 300 || response.status >= 400 || !location) throw error
+    const url = URL.parse(location, page)
+    const prefix = `${page}/tag/`
+    if (!url?.href.startsWith(prefix)) throw error
+    const tag = url.href.slice(prefix.length)
+    if (!/^v?\d+\.\d+\.\d+$/.test(tag)) throw error
+    const latestVersion = tag.replace(/^v/, '')
+    const currentVersion = deps.currentVersion
+    const releasesUrl = url.href
+    return compareVersions(latestVersion, currentVersion) > 0
+      ? { status: 'available', currentVersion, latestVersion, releasesUrl }
+      : { status: 'up-to-date', currentVersion, latestVersion, releasesUrl }
+  }
+}
+
+async function checkReleaseApi(deps: UpdateCheckDeps): Promise<UpdateCheckResult> {
   const {
     currentVersion,
     fetchImpl = fetch,
