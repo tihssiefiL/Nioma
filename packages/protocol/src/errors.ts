@@ -225,6 +225,43 @@ export const ERROR_CODES = {
   // services panel（底部状态栏「正在运行的服务」）
   SERVICE_NOT_FOUND: '服务已结束或不再运行',
   SERVICE_NOT_OWNED: '只能停止由 Agent 会话或内置终端启动的服务',
+  // general assistant / session scope（通用助手与会话范围）
+  /** 会话范围与 mode / projectId 的组合矛盾，或请求了未知范围。 */
+  SCOPE_INVALID: '会话范围无效',
+  /** 会话正在运行（或有排队轮次 / 待审批），此时不能切换工具开关。 */
+  SESSION_BUSY: '会话正忙，请等待当前轮次结束再切换',
+  /** 操作只适用于通用会话，或当前通用会话因工具关闭而不具备该能力。 */
+  CAPABILITY_UNAVAILABLE: '当前会话不支持该能力',
+  /** 通用会话的工作目录创建或校验失败。 */
+  GENERAL_WORKSPACE_FAILED: '无法准备工作目录',
+  // temporary directory grants（会话级临时目录授权）
+  /** 授权已撑销、已过期或不属于这个会话。 */
+  GRANT_EXPIRED: '目录授权已撑销或过期，请重新授权',
+  /** 授权请求被用户拒绝或等待超时。 */
+  GRANT_DENIED: '未获得目录授权',
+  /** 没有合法可用的授权请求（模型自行构造或参数越界）。 */
+  GRANT_INVALID: '授权请求无效',
+  // controlled install（受控安装）
+  /** 当前平台或环境不支持这项安装操作（如非 macOS、找不到 brew）。 */
+  INSTALL_UNAVAILABLE: '当前环境不支持这项安装操作',
+  /** 安装 / 服务动作不在受控白名单内，或参数被判定为注入。 */
+  INSTALL_TARGET_INVALID: '安装目标不在允许范围',
+  /** 用户拒绝了安装或服务操作。 */
+  INSTALL_DENIED: '用户拒绝了这个操作',
+  /** 受控执行器返回非零退出码，或安装后验证失败。 */
+  INSTALL_FAILED: '安装失败',
+  /** 执行超过时限，已中止（不承诺回滚）。 */
+  INSTALL_TIMEOUT: '安装超时，已中止',
+  // dependency scan（CVE 多仓库排查）
+  /** 排查参数无效（缺少仓库或公告信息）。 */
+  SCAN_INVALID_INPUT: '排查参数无效',
+  /** 某个仓库的依赖清单或锁文件读不到 / 格式不支持。 */
+  SCAN_REPO_UNREADABLE: '仓库依赖清单不可读或格式不支持',
+  // project protection（B1.1 项目保护优先于目录授权）
+  /** 目标命中已登记项目（项目根 / 子目录），或操作的是包含项目的祖先目录。 */
+  PROJECT_PROTECTED: '目标受已登记项目保护，Chat 对已登记项目最多只读',
+  // 项目转交（ProjectHandoff）：结构化转交记录参数无效
+  HANDOFF_INVALID: '项目转交内容无效',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

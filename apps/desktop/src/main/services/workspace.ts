@@ -8,8 +8,54 @@ const PATH_OUTSIDE_GRANT = 'PATH_OUTSIDE_GRANT'
 export interface WorkspaceGrant {
   root: string
   mode: 'read' | 'write'
-  source: 'project' | 'project-link' | 'session-attachment' | 'session-reference' | 'user-picked' | 'system'
+  source:
+    | 'project'
+    | 'project-link'
+    | 'session-attachment'
+    | 'session-reference'
+    | 'general-workspace'
+    | 'session-temporary'
+    | 'user-picked'
+    | 'system'
   grantedAt: number
+  /** 临时授权的稳定 id；每次访问按它判断是否已被撑销。 */
+  grantId?: string
+  /** 过期时间（epoch ms）；缺省不过期。 */
+  expiresAt?: number
+  /** 限定文件集合（相对 root 的固定路径）；存在时只能访问这些文件。 */
+  files?: readonly string[]
+}
+
+/**
+ * 已撑销的临时授权 id。
+ *
+ * 只活在运行时进程内：主进程撑销授权时通过 `revokeGrants` 消息把它推过来。
+ * 授权是每轮启动时的快照，只有这层「活」的集合能让**正在执行」的旧调用也立刻失效。
+ */
+const revokedGrantIds = new Set<string>()
+
+export function markGrantRevoked(grantId: string): void {
+  revokedGrantIds.add(grantId)
+}
+
+export function isGrantRevoked(grantId: string): boolean {
+  return revokedGrantIds.has(grantId)
+}
+
+/** 授权是否仍然有效（未过期、未撑销）。 */
+export function isGrantLive(grant: WorkspaceGrant, now = Date.now()): boolean {
+  if (grant.expiresAt !== undefined && now >= grant.expiresAt) return false
+  if (grant.grantId && revokedGrantIds.has(grant.grantId)) return false
+  return true
+}
+
+/** 限定文件集合的授权：只允许精确命中列表里的文件，不允许目录遍历。 */
+function grantAllowsPath(grant: WorkspaceGrant, root: string, absolute: string): boolean {
+  if (!grant.files || grant.files.length === 0) return true
+  for (const file of grant.files) {
+    if (absolute === toReal(join(root, file))) return true
+  }
+  return false
 }
 
 /** Path flavour for containment checks; injectable so win32 rules stay testable on any host. */
@@ -103,13 +149,22 @@ export function assertInsideGrant(
   grants: WorkspaceGrant[],
 ): { grant: WorkspaceGrant; absolute: string; rel: string } {
   const absolute = toReal(path)
+  let expired = false
 
   for (const grant of grants) {
     const root = toReal(grant.root)
     if (!isInsideBase(absolute, root)) continue
+    // 失效的授权直接跳过：被撑销 / 过期的临时目录不能再用，也不允许
+    // 在同一个路径上降级成其他授权以外的例外。
+    if (!isGrantLive(grant)) {
+      expired = true
+      continue
+    }
+    if (!grantAllowsPath(grant, root, absolute)) continue
     return { grant, absolute, rel: relative(root, absolute) }
   }
 
+  if (expired) throw new Error(describeError('GRANT_EXPIRED', path))
   throw new Error(describeError('PATH_OUTSIDE_GRANT', path))
 }
 

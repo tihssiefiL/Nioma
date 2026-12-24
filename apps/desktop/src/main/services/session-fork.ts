@@ -119,6 +119,10 @@ export async function forkSession(
       channelId: parent.channelId,
       modelId: parent.modelId,
       ...(parent.mcp ? { mcp: parent.mcp } : {}),
+      // 通用助手的范围与工具开关跟着分叉走：否则一个关了工具的通用会话分叉后
+      // 会变成「项目范围、projectId 为空」的不可执行会话。
+      ...(parent.scope ? { scope: parent.scope } : {}),
+      ...(parent.tools ? { tools: parent.tools } : {}),
       parentSessionId: parent.id,
       origin: 'fork',
       ...(input.fromTurnId ? { forkedFromTurnId: input.fromTurnId } : {}),

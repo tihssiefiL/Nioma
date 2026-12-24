@@ -4,7 +4,7 @@ import type { InteractionRequest } from './interaction'
 import type { McpRunPlan } from './mcp'
 import type { PickedElementRef } from './page'
 import type { SelectionQuote } from './quote'
-import type { SessionMode } from './project'
+import type { SessionMode, SessionScope, SessionToolMode } from './project'
 import type { ShellCommandEndStatus, ShellCommandSource } from './shell'
 
 export const RUNTIME_PROTOCOL_VERSION = 1
@@ -35,6 +35,11 @@ export type RuntimeMethod =
    * process; the main process only does the surrounding bookkeeping.
    */
   | 'forkSession'
+  /**
+   * 撤销临时目录授权：主进程在用户撤销或关闭工具时立刻把 grantId 推给运行时，
+   * 让正在执行的旧工具调用也无法继续访问（`assertInsideGrant` 会跳过已撤销项）。
+   */
+  | 'revokeGrants'
   | 'shutdown'
 
 import type { TurnDeliverable } from './deliverable'
@@ -96,6 +101,10 @@ export interface RuntimePayloadMap {
     context?: AgentContext
     /** Chat runs get an empty tool allowlist; agent runs get the granted tools. */
     mode?: SessionMode
+    /** 会话范围：general 时运行时只注册可限制权限的工具，不注册任意命令入口。 */
+    scope?: SessionScope
+    /** 通用会话的工具开关；off 等同于零工具（纯对话）。 */
+    tools?: SessionToolMode
     /** MCP servers this run may use; absent or `off` means none. */
     mcp?: McpRunPlan
     /**
@@ -136,6 +145,7 @@ export interface RuntimePayloadMap {
     piStartBeforeIndex?: number
   }
   steerRun: { sessionId: string; runId: string; text: string }
+  revokeGrants: { sessionId: string; grantIds: string[] }
   cancelRun: { runId: string }
   respondTool: { runId: string; callId: string; approved: boolean }
   getState: { sessionId?: string }

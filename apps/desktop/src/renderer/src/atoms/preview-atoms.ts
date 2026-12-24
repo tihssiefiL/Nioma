@@ -21,7 +21,7 @@ import {
  * 切回来仍在，不会把 A 项目的文件带进 B 项目的标签条。
  */
 
-export type PreviewKind = 'project' | 'attachment' | 'generated' | 'reference'
+export type PreviewKind = 'project' | 'attachment' | 'generated' | 'reference' | 'workspace'
 
 export interface PreviewTab {
   /** 稳定标识；同一目标重复打开只聚焦，不新增标签。 */
@@ -63,6 +63,18 @@ export function generatedPreviewTab(sessionId: string, path: string): PreviewTab
   return {
     id: `generated\u0000${sessionId}\u0000${path}`,
     kind: 'generated',
+    title: fileBaseName(path),
+    label: path,
+    sessionId,
+    path,
+  }
+}
+
+/** 通用会话工作目录里的产物（报告等）：内容经主进程 session.readWorkspaceFile 读取。 */
+export function workspacePreviewTab(sessionId: string, path: string): PreviewTab {
+  return {
+    id: `workspace\u0000${sessionId}\u0000${path}`,
+    kind: 'workspace',
     title: fileBaseName(path),
     label: path,
     sessionId,

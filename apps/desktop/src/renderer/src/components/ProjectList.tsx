@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { activeProjectIdAtom, addProjectAtom, projectsAtom, refreshProjectsAtom } from '../atoms/project-atoms'
-import { sessionsAtom } from '../atoms/session-atoms'
+import { createProjectSessionAtom, activeSessionIdAtom, sessionsAtom } from '../atoms/session-atoms'
 import { sessionIndicatorAtom, sessionStatusStyleAtom } from '../atoms/session-status-atoms'
 import type { ProjectInfo } from '@nioma/protocol'
+import { sessionScopeOf } from '@nioma/protocol'
 import { Tooltip, Menu, confirm, notify } from '../ui'
 import { useDismissLayer } from '../ui/hooks'
 import { ArchiveIcon, ChevronRightIcon, FolderIcon, PencilIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
@@ -19,6 +20,23 @@ import { deriveProjectIndicators, mergeProjectIndicators } from '../lib/project-
 import { SESSION_STATUS_HINTS, SESSION_STATUS_LABELS } from '../lib/session-status'
 import { terminalMetaAtom, terminalTabsAtom } from '../atoms/terminal-atoms'
 import { createTerminalTab } from '../lib/terminal-manager'
+
+function PlusIcon(): React.JSX.Element {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M12 5v14M5 12h14" />
+    </svg>
+  )
+}
 
 function TerminalIcon(): React.JSX.Element {
   return (
@@ -46,6 +64,7 @@ export function ProjectList(): React.JSX.Element {
   const setActiveId = useSetAtom(activeProjectIdAtom)
   const refreshProjects = useSetAtom(refreshProjectsAtom)
   const importProject = useSetAtom(addProjectAtom)
+  const createProjectSession = useSetAtom(createProjectSessionAtom)
   const selectionMemory = useAtomValue(selectionMemoryAtom)
   const [archiveView, setArchiveView] = useState(false)
   /** 刚发生的归档操作，在列表顶部留一条说明（与会话面板同一套）。 */
@@ -57,6 +76,11 @@ export function ProjectList(): React.JSX.Element {
   // 会话指示器本来就是全局派生的（后台会话的缓存持续更新），这里只是把同一份
   // 状态按项目汇总一层：切走项目后「执行中 / 待回复」依然在项目行上可见。
   const sessions = useAtomValue(sessionsAtom)
+  const activeSessionId = useAtomValue(activeSessionIdAtom)
+  const activeSession = sessions.find((item) => item.id === activeSessionId) ?? null
+  /** 通用助手会话：隐藏依赖项目的项目行终端入口。 */
+  const generalSessionActive =
+    activeSession?.mode === 'agent' && sessionScopeOf(activeSession) === 'general'
   const indicators = useAtomValue(sessionIndicatorAtom)
   const statusStyle = useAtomValue(sessionStatusStyleAtom)
   const projectIndicators = deriveProjectIndicators(sessions, indicators)
@@ -190,6 +214,11 @@ export function ProjectList(): React.JSX.Element {
     }
   }
 
+  /** 项目行加号：始终显式指定该项目创建项目会话，不回退到首个/当前项目。 */
+  async function newSessionIn(project: ProjectInfo): Promise<void> {
+    await createProjectSession(project.id)
+  }
+
   function renderRow(project: ProjectInfo): React.JSX.Element {
     const archived = project.archived === true
     const indicator = projectIndicators.get(project.id)
@@ -224,16 +253,28 @@ export function ProjectList(): React.JSX.Element {
           )}
         </button>
         <div className="row-actions">
-          <Tooltip label="在此打开终端">
+          <Tooltip label="在此项目新建会话 · 绑定该项目">
             <button
               type="button"
-              className="row-action project-terminal"
-              aria-label={`在项目根目录打开终端：${project.name}`}
-              onClick={() => void createTerminalTab(project.id)}
+              className="row-action project-new-session"
+              aria-label={`新建项目会话：${project.name}`}
+              onClick={() => void newSessionIn(project)}
             >
-              <TerminalIcon />
+              <PlusIcon />
             </button>
           </Tooltip>
+          {!generalSessionActive ? (
+            <Tooltip label="在此打开终端">
+              <button
+                type="button"
+                className="row-action project-terminal"
+                aria-label={`在项目根目录打开终端：${project.name}`}
+                onClick={() => void createTerminalTab(project.id)}
+              >
+                <TerminalIcon />
+              </button>
+            </Tooltip>
+          ) : null}
           <Tooltip label={fileManagerLabel('dir')}>
             <button
               type="button"

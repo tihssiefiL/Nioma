@@ -9,7 +9,7 @@ import type {
   TodoItem,
   TurnRecord,
 } from '@nioma/protocol'
-import { MAX_REFERENCES } from '@nioma/protocol'
+import { MAX_REFERENCES, sessionScopeOf } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import {
   activeSessionIdAtom,
@@ -117,6 +117,20 @@ const AGENT_TABS: Array<{ id: SidePanelTab; label: string }> = [
 
 export function SidePanel(): React.JSX.Element | null {
   const mode = useAtomValue(modeAtom)
+  const sessions = useAtomValue(sessionsAtom)
+  const sessionId = useAtomValue(activeSessionIdAtom)
+  const projectId = useAtomValue(activeProjectIdAtom)
+  const activeSession = sessions.find((item) => item.id === sessionId) ?? null
+  /**
+   * 不走项目上下文的会话：通用助手（Agent + general，不绑项目）与 Chat（旧 chat
+   * 会话的 scope 也是 general）；还没有会话且没有活动项目时同样按无项目展示。
+   * 隐藏 Git、项目技能、项目文件等依赖项目的入口。
+   */
+  const projectFree =
+    mode === 'chat' ||
+    (activeSession !== null
+      ? sessionScopeOf(activeSession) === 'general'
+      : projectId === null)
   const compact = useAtomValue(compactPanelAtom)
   const savedCollapsed = useAtomValue(savedSidePanelCollapsedAtom)
   const [collapsed, setCollapsed] = useAtom(sidePanelCollapsedAtom)
@@ -131,10 +145,14 @@ export function SidePanel(): React.JSX.Element | null {
   usePrefsSync(savedCollapsed, (value) => {
     void window.nioma.ui.set({ sidePanelCollapsed: value }).catch(() => undefined)
   })
-  // Chat 会话没有 shell 与技能 Tab；切回 Chat 时不要停在空 Tab 上。
-  const activeTab: SidePanelTab =
-    mode === 'chat' && (tab === 'shell' || tab === 'skills' || tab === 'page') ? 'files' : tab
-  const tabs = mode === 'agent' ? [...TABS, ...AGENT_TABS] : TABS
+  // Chat 会话没有 shell 与技能 Tab；通用助手再隐去依赖项目的 Git / 项目技能。
+  // 停在被隐藏的 Tab 上时回到「文件」，不要停在空 Tab 上。
+  const baseTabs = mode === 'agent' ? [...TABS, ...AGENT_TABS] : TABS
+  const hiddenForGeneral = new Set<SidePanelTab>(['git', 'skills'])
+  const tabs = projectFree
+    ? baseTabs.filter((entry) => !hiddenForGeneral.has(entry.id))
+    : baseTabs
+  const activeTab: SidePanelTab = tabs.some((entry) => entry.id === tab) ? tab : 'files'
   const sidebarWidth = useAtomValue(sidebarWidthAtom)
   const [width, setWidth] = useAtom(sidePanelWidthAtom)
   const reveal = useAtomValue(fileRevealAtom)
@@ -154,12 +172,11 @@ export function SidePanel(): React.JSX.Element | null {
   const prunePreviews = useSetAtom(prunePreviewTabsAtom)
   const [activeByContext, setActiveByContext] = useAtom(previewActiveByContextAtom)
 
-  const projectId = useAtomValue(activeProjectIdAtom)
-  const sessionId = useAtomValue(activeSessionIdAtom)
   const setActive = useSetAtom(activePreviewIdAtom)
   const scope = useMemo<PreviewScope>(
-    () => ({ mode, projectId, sessionId }),
-    [mode, projectId, sessionId],
+    // 通用助手不绑定项目：不展示当前项目的预览标签。
+    () => ({ mode, projectId: projectFree ? null : projectId, sessionId }),
+    [mode, projectId, sessionId, projectFree],
   )
   // 只显示当前项目 + 当前会话的标签；其它作用域的标签保留但不显示。
   const visibleTabs = useMemo(() => visiblePreviewTabs(previewTabs, scope), [previewTabs, scope])
@@ -247,7 +264,6 @@ export function SidePanel(): React.JSX.Element | null {
 
   // 项目或会话被删除后，它那些标签不会再有作用域显示出来，随列表清理掉。
   const projects = useAtomValue(projectsAtom)
-  const sessions = useAtomValue(sessionsAtom)
   const activeProject = projects.find((item) => item.id === projectId) ?? null
   useEffect(() => {
     const projectIds = new Set(projects.map((item) => item.id))
@@ -373,7 +389,7 @@ export function SidePanel(): React.JSX.Element | null {
           hidden={activePreview !== null || activeTab !== 'files'}
         >
           <div className="side-files">
-            {mode === 'agent' ? (
+            {mode === 'agent' && !projectFree ? (
               <>
                 <FilesSourceSwitch value={filesSourceView} onChange={setFilesSourceView} />
                 {/* 两个 section 都保持常驻挂载：切走再切回来不丢目录展开/附件加载状态。 */}

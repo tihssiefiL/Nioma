@@ -18,8 +18,9 @@ import {
   type AgentToolPolicy,
   type ApprovalAnswer,
   type AskUserAnswer,
-  type DelegationOutcome,
   type SessionMode,
+  type SessionScope,
+  type SessionToolMode,
   type HostMethod,
   type HostPayloadMap,
   type HostResultMap,
@@ -42,7 +43,7 @@ import {
   registrationApiKey,
 } from '../main/services/channel-model'
 import type { AgentSession, ExtensionFactory, ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { assertInsideGrant, toReal, type WorkspaceGrant } from '../main/services/workspace'
+import { assertInsideGrant, markGrantRevoked, toReal, type WorkspaceGrant } from '../main/services/workspace'
 import { getConfigDir, getPiAgentDir } from '../main/config-paths'
 import { buildMcpRuntimePlan, type McpRuntimePlan } from '../main/services/mcp-plan'
 import { compactToolInput, extractText, summarizeToolResult } from '../main/services/tool-events'
@@ -67,11 +68,18 @@ import { createTodoTools } from '../main/services/todo-tools'
 import { createTaskTools } from '../main/services/task-tools'
 import { createPlanTool, type ProposedPlan } from '../main/services/plan-tools'
 import { createPresentTool } from '../main/services/present-tools'
+import { createEnvQueryTool } from '../main/services/env-query'
+import {
+  createDependencyScanTool,
+  createDirectoryAccessTool,
+  createProjectHandoffTool,
+  createSystemOperationTool,
+} from '../main/services/general-tools'
 import { BackgroundJobs } from '../main/services/background-jobs'
 import { createBackgroundJobTools } from '../main/services/background-job-tools'
 import { PersistentShell } from '../main/services/persistent-shell'
 import { createShellTools } from '../main/services/persistent-shell-tools'
-import { createDelegationTools } from '../main/services/granted-delegation'
+import { createDelegationTools, validateDelegationOutcomes } from '../main/services/granted-delegation'
 import { ProcessRegistry, processRegistryPath } from '../main/services/process-registry'
 import { appendAudit } from '../main/services/audit-log'
 import {
@@ -118,6 +126,10 @@ export interface AgentRunOptions {
   context?: AgentContext
   /** Chat mode runs with an empty tool allowlist (pure conversation). */
   mode?: SessionMode
+  /** 会话范围：general 时只注册可限制权限的工具，不注册任意命令入口。 */
+  scope?: SessionScope
+  /** 通用会话的工具开关；off 等同于零工具（纯对话）。 */
+  tools?: SessionToolMode
   /** 会话要求先交方案：write/edit 在 propose_plan 获批前不可用。 */
   planApproval?: boolean
   /** 本轮额外角色指令，追加进系统提示；缺省不注入。 */
@@ -166,6 +178,31 @@ const compacting = new Set<string>()
  * handful of children; anything beyond this is a runaway loop, not throughput.
  */
 const MAX_CONCURRENT_RUNS = 6
+
+/** 通用助手不注册的工具名：任意命令执行及其间接入口，以及依赖项目/会话状态的工具。 */
+const GENERAL_DENIED_TOOLS: ReadonlySet<string> = new Set([
+  'bash',
+  'bash_background',
+  'job_output',
+  'job_cancel',
+  'shell_run',
+  'shell_reset',
+  'memory_list',
+  'memory_add',
+  'memory_update',
+  'memory_delete',
+  'todo_list',
+  'todo_add',
+  'todo_toggle',
+  'todo_delete',
+  'task_plan',
+  'task_set_status',
+  'task_list',
+  'task_clear',
+  'delegate_agent',
+  'delegate_agents',
+  'propose_plan',
+])
 
 /** Pending reverse-RPC calls to the host (main process). */
 const hostPending = new Map<
@@ -306,6 +343,8 @@ async function createContextLoader(
   cwd: string,
   preamble: string,
   mcp: McpRuntimePlan,
+  /** 通用助手：不加载 cwd 向上的 AGENTS.md/CLAUDE.md 与 Pi 自带技能发现。 */
+  isolate = false,
 ) {
   const agentDir = pi.getAgentDir()
   const settingsManager = pi.SettingsManager.create(cwd, agentDir)
@@ -324,6 +363,10 @@ async function createContextLoader(
     agentDir,
     settingsManager,
     appendSystemPrompt: [preamble],
+    // 通用助手的 cwd 在应用数据目录里，不该顺着 cwd 向上读任意目录的
+    // AGENTS.md / CLAUDE.md，也不该让 Pi 自己发现 skills：技能目录由宿主
+    // 按 scope 显式给（空的就不给）。
+    ...(isolate ? { noContextFiles: true, noSkills: true } : {}),
     ...(extensionFactories.length > 0 ? { extensionFactories } : {}),
   })
   await resourceLoader.reload()
@@ -554,6 +597,11 @@ async function runAgent(
     grantedAt: Date.now(),
   }))
 
+  // 通用助手（未绑定项目）与「工具关闭」都在这里定型：注册哪些工具、提示词
+  // 说什么，都以这两个布尔量为准，避免提示词与实际注册结果各说一套。
+  const generalSession = options.scope === 'general'
+  const toolsOff = options.mode === 'chat' || options.tools === 'off'
+
   try {
     const pi = await import('@earendil-works/pi-coding-agent')
     const { createAgentSession } = pi
@@ -624,7 +672,7 @@ async function runAgent(
     let bashCommandId: string | undefined
     // 持久 shell 同理；它整轮共享一个 shell 实例，命令 id 每轮重建。
     let shellCommandId: string | undefined
-    const winShell = process.platform === 'win32' && options.mode !== 'chat' && grants.length
+    const winShell = process.platform === 'win32' && !toolsOff && !generalSession && grants.length
       ? currentWindowsShell(new UiPrefsStore().get().terminalShell?.win32, () => pi.getShellConfig().shell)
       : undefined
     const governance: BashGovernance = {
@@ -734,12 +782,28 @@ async function runAgent(
         return answer as ApprovalAnswer
       },
     }
-    const rawTools = [
+    // 写入前复核（B1.1）：裁决在主进程按最新项目登记表做出，所以「目录先获
+    // 写授权、之后才被导入为项目」也会在落盘前被拒；宿主不可达或应答不完整时
+    // 按不能证明安全处理——拒绍，不放行。
+    const writeGuard = async (
+      paths: readonly string[],
+      operation: import('@nioma/protocol').ProtectedWriteOperation,
+    ): Promise<void> => {
+      const result = (await requestHost('projectWriteCheck', { sessionId, operation, paths: [...paths] })) as {
+        allowed?: boolean
+        message?: string
+      } | null
+      if (result && result.allowed === true) return
+      throw new Error(
+        result?.message ?? describeError('PROJECT_PROTECTED', paths.join('、')),
+      )
+    }
+    let rawTools = [
       createGrantedReadTool(readGrants, pi),
       createGrantedGrepTool(readGrants, pi),
       createGrantedFindTool(readGrants, pi),
-      createGrantedWriteTool(grants, collector, pi),
-      createGrantedEditTool(grants, collector, pi),
+      createGrantedWriteTool(grants, collector, pi, writeGuard),
+      createGrantedEditTool(grants, collector, pi, writeGuard),
       createGrantedBashTool(grants, pi, governance, options.commandAllowlist, winShell),
       createAskUserTool(pi, typebox, {
         ask: async (questions) => {
@@ -768,6 +832,61 @@ async function runAgent(
         const result = await requestHost('webSearch', { query, maxResults })
         return Array.isArray(result) ? (result as WebSearchResult[]) : []
       }),
+      // 通用助手的结构化环境查询：固定探测项与固定参数，不接受任意命令。
+      ...(generalSession ? [createEnvQueryTool(pi, typebox)] : []),
+      // 通用助手的受控能力：申请临时目录授权（模型只能发起请求）、受控系统操作
+      // （固定参数 + 审批）、依赖清单只读解析。三者都经宿主执行，模型拿不到
+      // 任何直接权限；工具关闭（toolsOff）时整组不注册。
+      ...(generalSession
+        ? [
+            createDirectoryAccessTool(pi, typebox, {
+              request: async (input) => {
+                const result = (await requestHost(
+                  'requestDirectoryGrant',
+                  { sessionId, runId, ...input },
+                  // 等待用户确认：比宿主超时多留一点余量，让宿主先答。
+                  200_000,
+                )) as {
+                  decision: 'approved' | 'denied' | 'cancelled' | 'timeout'
+                  grants: import('@nioma/protocol').DirectoryGrantInfo[]
+                  message?: string
+                }
+                return result
+              },
+            }),
+            createSystemOperationTool(pi, typebox, {
+              run: async (input) => {
+                const result = (await requestHost(
+                  'systemOperation',
+                  { sessionId, runId, ...input },
+                  // 安装可能很久：宿主内部有超时与停止，这里只留 RPC 余量。
+                  900_000,
+                )) as import('@nioma/protocol').SystemOperationResult
+                return result
+              },
+            }),
+            createDependencyScanTool(pi, typebox, {
+              run: async (input) => {
+                const result = (await requestHost(
+                  'dependencyScan',
+                  { sessionId, runId, ...input },
+                  120_000,
+                )) as import('@nioma/protocol').DependencyScanResult
+                return result
+              },
+            }),
+            createProjectHandoffTool(pi, typebox, {
+              run: async (input) => {
+                const result = (await requestHost(
+                  'projectHandoff',
+                  { sessionId, ...input },
+                  30_000,
+                )) as import('@nioma/protocol').ProjectHandoffRecordResult
+                return result
+              },
+            }),
+          ]
+        : []),
       // 页面能力：浏览器只能在主进程，工具这里只做校验与格式化，
       // 会话归属由 callSessionHost 注入，模型拿不到 sessionId。
       ...createPageTools(pi, typebox, buildPageCaller(sessionId, readGrants)) as ToolDefinition[],
@@ -797,12 +916,13 @@ async function runAgent(
       // RPC 超时给模型。
       ...createDelegationTools(pi, typebox, {
         delegate: async (items) => {
-          const result = (await requestHost(
+          const response = await requestHost(
             'delegateAgents',
             { sessionId, runId, items },
             DELEGATION_DEFAULT_TIMEOUT_MS + 60_000,
-          )) as { results?: DelegationOutcome[] }
-          return Array.isArray(result?.results) ? result.results : []
+          )
+          const results = (response as { results?: unknown } | null)?.results
+          return validateDelegationOutcomes(results, items.length)
         },
       }),
       // 方案审批：改文件前先把“要做什么”交给用户点头。批准结果只影响本轮，
@@ -837,6 +957,17 @@ async function runAgent(
         },
       }),
     ]
+
+    // 通用助手只保留可限制权限的工具：读写限工作目录与临时授权、搜索、网页读取、
+    // 交互、环境查询。任意命令执行（bash / 持久 shell / 后台作业）与它们的间接
+    // 入口（页面工具能跑页面脚本、委派能派生带工具的会话、记忆工具会把本机临时
+    // 结果写进长期记忆）一律不注册——模型看不到，也无法通过提示词或快捷指令打开。
+    if (generalSession) {
+      rawTools = rawTools.filter(
+        (tool) =>
+          !GENERAL_DENIED_TOOLS.has(tool.name) && !tool.name.startsWith('page_'),
+      )
+    }
 
     // 后台作业复用同一个 bash 工具：授权、危险命令确认、沙箱与进程记账都走
     // 既有那条路，这里只把输出转进作业缓冲，并让工具立刻返回。
@@ -991,7 +1122,7 @@ async function runAgent(
     // tool into a conversation that promises to have none. The tool policy
     // narrows what an agent run may reach; it never widens it.
     const effectiveTools =
-      options.mode === 'chat'
+      toolsOff
         ? []
         : selectTools(rawTools, withCommandAllowlistPolicy(options.toolPolicy, options.commandAllowlist))
     // 不变量：方案门禁开启时，解锁门禁的 propose_plan 必须对模型可见。
@@ -999,7 +1130,7 @@ async function runAgent(
     // 过滤决定——两者来源不同，白名单漏掉 propose_plan 的症状是子会话
     // 反复收到 PLAN_REQUIRED 却没有任何解锁途径（真实故障：计划 JSON 的
     // allowedTools 不含它）。这里启动即报错，不静默跑一个注定卡死的会话。
-    if (options.mode !== 'chat' && options.planApproval === true) {
+    if (!toolsOff && options.planApproval === true) {
       const visible = new Set(effectiveTools.map((tool) => tool.name))
       if (!visible.has('propose_plan')) {
         throw new Error(
@@ -1008,7 +1139,7 @@ async function runAgent(
         )
       }
     }
-    const mcp = buildMcpRuntimePlan(options.mode === 'chat' ? undefined : options.mcp)
+    const mcp = buildMcpRuntimePlan(toolsOff ? undefined : options.mcp)
     const { resourceLoader, settingsManager } = await createContextLoader(
       pi,
       cwd,
@@ -1017,11 +1148,13 @@ async function runAgent(
         options.mode,
         options.planApproval === true,
         options.rolePrompt,
+        { scope: options.scope, tools: options.tools },
       ) + (winShell?.kind === 'powershell'
         ? '\nWindows：bash、bash_background、shell_run 工具实际使用 ' + winShell.label +
           '，请使用 PowerShell 语法，避免 && 和 Bash 命令。可用 Get-Command mvn.cmd 和 mvn.cmd -v 检查 Maven。'
         : winShell ? '\nWindows 命令环境：' + winShell.label : ''),
       mcp,
+      generalSession,
     )
 
     const customTools = applyToolPipeline(effectiveTools, {
@@ -1043,13 +1176,14 @@ async function runAgent(
       // 白名单由 rawTools 派生，不再手写第二份清单：漏项的症状是「模型完全
       // 看不到某个工具」且没有任何报错，靠人记很容易出错。
       tools:
-        options.mode === 'chat'
+        toolsOff
           ? []
           : buildToolAllowlist(
               (() => {
                 // 覆盖校验看的是**注册**集合，不是过滤后的集合：白名单收窄
                 // 不应该把「某个工具没注册」这个错误掩盖成「本轮不需要」。
-                assertToolCoverage(rawTools.map((tool) => tool.name))
+                // 通用助手刻意只注册一个子集，不适用这份完整清单。
+                if (!generalSession) assertToolCoverage(rawTools.map((tool) => tool.name))
                 return effectiveTools.map((tool) => tool.name)
               })(),
               // `mcp__` entries make Pi filter MCP tools by this allowlist, so
@@ -1089,7 +1223,7 @@ async function runAgent(
     // Chat mode registers no tools, yet the model still leaks its native
     // tool-call markup (DSML) probabilistically on action-shaped prompts.
     // Prompt copy manages the tendency; this filter is the hard boundary.
-    const dsmlFilter = options.mode === 'chat' ? new DsmlStreamFilter() : null
+    const dsmlFilter = toolsOff ? new DsmlStreamFilter() : null
 
     // Pi 每次模型调用前都会发 turn_start，包括工具返回后的下一次调用。
     let started: number | undefined
@@ -1726,6 +1860,14 @@ function handleRequest(request: RuntimeRequest): void {
         buildRunOptions(request.payload),
         startedAt,
       )
+      break
+    }
+
+    case 'revokeGrants': {
+      // 用户撤销临时授权（或关闭工具 / 轮次结束）：把 grantId 记进运行时的
+      // 已撤销集合，正在执行的旧工具调用也会被 assertInsideGrant 拒绝。
+      for (const grantId of request.payload.grantIds) markGrantRevoked(grantId)
+      respond(createRuntimeResponse(request.id, true, { ok: true }))
       break
     }
 

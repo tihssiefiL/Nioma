@@ -24,6 +24,56 @@ interface DelegationToolResult {
   isError?: true
 }
 
+/** 宿主回传的结果不符合协议时抛出：调用方必须报错，不能当成空结果。 */
+export class DelegationResultError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'DelegationResultError'
+  }
+}
+
+function isDelegationOutcome(value: unknown): value is DelegationOutcome {
+  if (typeof value !== 'object' || value === null) return false
+  const item = value as Record<string, unknown>
+  return (
+    typeof item.childSessionId === 'string' &&
+    typeof item.title === 'string' &&
+    (item.status === 'done' ||
+      item.status === 'failed' ||
+      item.status === 'stopped' ||
+      item.status === 'timeout') &&
+    typeof item.output === 'string' &&
+    typeof item.durationMs === 'number' &&
+    (item.diagnostic === undefined || typeof item.diagnostic === 'string')
+  )
+}
+
+/**
+ * 校验宿主回传的派发结果。
+ *
+ * 协议约定是 `{ results: DelegationOutcome[] }`，数量必须与请求的任务一一对应。
+ * 缺字段、非数组、空数组或数量不匹配都说明回传链路坏了：这里明确报错并带上
+ * 预期与实际数量，避免调用方静默当成「没有结果」。
+ */
+export function validateDelegationOutcomes(value: unknown, expected: number): DelegationOutcome[] {
+  if (!Array.isArray(value)) {
+    throw new DelegationResultError(
+      `结果回传异常：响应缺少 results 数组（预期 ${expected} 项，实际 0 项）`,
+    )
+  }
+  if (value.length !== expected) {
+    throw new DelegationResultError(`结果回传异常：预期 ${expected} 项，实际 ${value.length} 项`)
+  }
+  for (const [index, item] of value.entries()) {
+    if (!isDelegationOutcome(item)) {
+      throw new DelegationResultError(
+        `结果回传异常：第 ${index + 1} 项字段不完整（预期 ${expected} 项）`,
+      )
+    }
+  }
+  return value
+}
+
 /**
  * `delegate_agent` / `delegate_agents` — hand sub-tasks to real child sessions.
  *
@@ -78,10 +128,18 @@ export function createDelegationTools(
 
   async function runDelegation(items: DelegationTask[]): Promise<DelegationToolResult> {
     try {
-      const outcomes = await options.delegate(items)
+      const outcomes = validateDelegationOutcomes(await options.delegate(items), items.length)
       const { text, allFailed } = renderOutcomes(outcomes)
       return result(text, { delegated: true, results: outcomes }, allFailed)
     } catch (error) {
+      if (error instanceof DelegationResultError) {
+        // 子任务可能已经执行过：明确要求不要自动重派，避免写任务被重复执行。
+        return result(
+          `${failureText(error)}。子任务可能已经执行，不要自动重复派发；请检查子会话记录，或返回主会话确认。`,
+          { delegated: false },
+          true,
+        )
+      }
       return result(
         `派发失败（${failureText(error)}）。请改用普通工具自行完成，或先解决上面的原因。`,
         { delegated: false },

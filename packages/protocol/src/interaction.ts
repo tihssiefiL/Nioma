@@ -29,6 +29,12 @@ export interface ApprovalPayload {
   timeoutMs: number
   /** Broker-filled absolute deadline (epoch ms) for UI countdowns. */
   expiresAt?: number
+  /**
+   * 一次性审批：跳过完全自动模式、任务级自动裁决与会话级允许列表，
+   * 且「本会话」答复按「仅本次」处理。系统操作（安装 / 启动服务）必须用它，
+   * 禁止自动同意、记住全部或重放。
+   */
+  noAuto?: boolean
 }
 
 export type ApprovalDecision = 'once' | 'session' | 'deny'

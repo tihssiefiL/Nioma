@@ -20,8 +20,10 @@ export function ChatWelcome({ mode, hasProject }: { mode: WelcomeMode; hasProjec
       </p>
       <p className="muted">
         {mode === 'agent'
-          ? hasProject ? '描述你想在当前项目中完成的任务。' : '先在左侧导入项目目录，Agent 就能读写文件、执行命令。'
-          : 'Chat 模式不读写文件，适合问答与讨论。'}
+          ? hasProject
+            ? '描述你想在当前项目中完成的任务。'
+            : '还没有可用的项目。导入一个项目，或切到 Chat 直接提问。'
+          : '通用助手：不绑定项目，可直接提问、查环境或分析依赖；输入框里可关闭工具变成纯对话。'}
       </p>
     </div>
   )

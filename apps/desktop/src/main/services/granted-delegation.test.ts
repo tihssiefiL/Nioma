@@ -83,6 +83,101 @@ describe('createDelegationTools', () => {
     expect(result.isError).toBe(true)
   })
 
+  it('keeps three out-of-order finishes in task order with every result', async () => {
+    const outcomes = [
+      outcome({ childSessionId: 'c-1', title: '加法', output: '75', durationMs: 2400 }),
+      outcome({ childSessionId: 'c-2', title: '减法', output: '58', durationMs: 800 }),
+      outcome({ childSessionId: 'c-3', title: '除法', output: '12', durationMs: 3100 }),
+    ]
+    const tools = createDelegationTools(pi, Type, { delegate: async () => outcomes })
+    const tool = tools.find((item) => item.name === 'delegate_agents')
+    if (!tool) throw new Error('delegate_agents not registered')
+
+    const result = await tool.execute(
+      'call-1',
+      { tasks: [{ task: 'a' }, { task: 'b' }, { task: 'c' }] } as never,
+      undefined,
+      undefined,
+      undefined as never,
+    )
+    const text = (result.content as Array<{ text: string }>).map((item) => item.text).join('\n')
+
+    expect(text.indexOf('【1】加法')).toBeLessThan(text.indexOf('【2】减法'))
+    expect(text.indexOf('【2】减法')).toBeLessThan(text.indexOf('【3】除法'))
+    expect(text).toContain('75')
+    expect(text).toContain('58')
+    expect(text).toContain('12')
+    expect(result.details).toMatchObject({ delegated: true, results: outcomes })
+    expect(result.isError).toBeFalsy()
+  })
+
+  it('keeps each status and diagnostic on a partial failure', async () => {
+    const outcomes = [
+      outcome({ title: '成功项', status: 'done', output: 'ok' }),
+      outcome({ title: '失败项', status: 'failed', output: '', diagnostic: 'RUN_FAILED' }),
+      outcome({ title: '超时项', status: 'timeout', output: '', diagnostic: 'DELEGATION_TIMEOUT' }),
+    ]
+    const tools = createDelegationTools(pi, Type, { delegate: async () => outcomes })
+    const tool = tools.find((item) => item.name === 'delegate_agents')
+    if (!tool) throw new Error('delegate_agents not registered')
+
+    const result = await tool.execute(
+      'call-1',
+      { tasks: [{ task: 'a' }, { task: 'b' }, { task: 'c' }] } as never,
+      undefined,
+      undefined,
+      undefined as never,
+    )
+    const text = (result.content as Array<{ text: string }>).map((item) => item.text).join('\n')
+
+    expect(text).toContain('成功项')
+    expect(text).toContain('失败项')
+    expect(text).toContain('超时项')
+    expect(text).toContain('[宿主中止原因] RUN_FAILED')
+    expect(text).toContain('[宿主中止原因] DELEGATION_TIMEOUT')
+    expect((result.details as { results?: DelegationOutcome[] }).results?.map((item) => item.status)).toEqual([
+      'done',
+      'failed',
+      'timeout',
+    ])
+    // 部分失败不算整批失败：父会话仍能拿到成功项的结论。
+    expect(result.isError).toBeFalsy()
+  })
+
+  it.each([
+    ['missing results', undefined, '缺少 results 数组'],
+    ['non-array results', 'oops', '缺少 results 数组'],
+    ['empty array', [], '预期 2 项，实际 0 项'],
+    ['count mismatch', [outcome({ title: '只有一个' })], '预期 2 项，实际 1 项'],
+    [
+      'item missing required fields',
+      [{ title: '缺字段' }, outcome({ title: '完整项' })],
+      '第 1 项字段不完整',
+    ],
+  ])('reports %s as a delivery error instead of empty success', async (_name, raw, expected) => {
+    const tools = createDelegationTools(pi, Type, {
+      // 绕过类型检查模拟运行时收到畸形响应。
+      delegate: async () => raw as never,
+    })
+    const tool = tools.find((item) => item.name === 'delegate_agents')
+    if (!tool) throw new Error('delegate_agents not registered')
+
+    const result = await tool.execute(
+      'call-1',
+      { tasks: [{ task: 'a' }, { task: 'b' }] } as never,
+      undefined,
+      undefined,
+      undefined as never,
+    )
+    const text = (result.content as Array<{ text: string }>).map((item) => item.text).join('\n')
+
+    expect(result.isError).toBe(true)
+    expect(text).toContain('结果回传异常')
+    expect(text).toContain(expected)
+    expect(text).toContain('不要自动重复派发')
+    expect(result.details).toMatchObject({ delegated: false })
+  })
+
   it('tells the model how to recover when delegation itself throws', async () => {
     const tools = createDelegationTools(pi, Type, {
       delegate: async () => {

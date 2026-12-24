@@ -72,9 +72,34 @@ export interface ProjectInfo {
   archived?: boolean
 }
 
-/** Agent sessions are bound to a project and get file/command tools;
- *  Chat sessions are pure conversation with no tools and no project binding. */
+/** Agent sessions get tools; Chat sessions are pure conversation with no tools.
+ *  是否绑定项目不再由 mode 决定，而是由 `SessionScope` 决定，两者正交。 */
 export type SessionMode = 'agent' | 'chat'
+
+/**
+ * 会话的项目范围。
+ *
+ * - `general`：通用助手，不绑定项目（projectId 为空串），按能力注册工具；
+ * - `project`：项目 Agent，绑定一个已登记项目（projectId 为有效项目 ID）。
+ *
+ * 兼容读取：旧 chat 恢复为 `general` + chat，旧 agent 恢复为 `project` + agent；
+ * 项目缺失的旧 agent 仍按 `project` 恢复并阻止执行，绝不自动转成通用助手。
+ */
+export type SessionScope = 'general' | 'project'
+
+/**
+ * 通用会话的工具开关：
+ * - `auto`：按能力自动注册允许的工具（默认）；
+ * - `off`：纯对话，一个工具都不注册（不能通过提示词或快捷指令重新打开）。
+ *
+ * 只对 `general` + agent 有意义；项目会话恒为 `auto`，chat 恒为 `off`。
+ */
+export type SessionToolMode = 'auto' | 'off'
+
+/** 读取会话范围：新记录写入了 `scope`，旧记录按 mode 推导（chat→general，agent→project）。 */
+export function sessionScopeOf(session: { scope?: SessionScope; mode: SessionMode }): SessionScope {
+  return session.scope ?? (session.mode === 'chat' ? 'general' : 'project')
+}
 
 /**
  * 会话的业务流程。与 `SessionMode` 正交：一个分析会话仍然是 Agent 会话。
@@ -94,7 +119,12 @@ export type SessionOrigin = 'root' | 'fork' | 'child'
 
 export interface SessionCreateInput {
   mode: SessionMode
-  /** Required for agent mode; ignored (stored empty) for chat mode. */
+  /**
+   * 会话范围。显式传 `general` 才会创建不绑定项目的 agent 会话；
+   * 省略时保留旧行为（agent 绑定项目并回退到首个项目，chat 恒为 general）。
+   */
+  scope?: SessionScope
+  /** Required for `project` agent mode; ignored (stored empty) for general sessions. */
   projectId?: string
   /** Model channel chosen before the first message; falls back to the first one. */
   channelId?: string
@@ -124,6 +154,10 @@ export interface SessionInfo {
   id: string
   projectId: string
   mode: SessionMode
+  /** 会话的项目范围；读取方用 `sessionScopeOf()` 兜底旧记录的缺失值。 */
+  scope?: SessionScope
+  /** 通用会话的工具开关；缺省按 `auto`（旧记录同样）。 */
+  tools?: SessionToolMode
   title: string
   channelId: string
   modelId: string

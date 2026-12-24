@@ -97,6 +97,19 @@ export class AgentRuntimeClient {
     return runId
   }
 
+  /**
+   * 撤销临时目录授权：把 grantId 推给运行时，正在执行的旧工具调用也会立刻失效。
+   * 运行时可能已退出或正在重启：失败不抛，授权在主进程侧已标记撤销。
+   */
+  async revokeGrants(sessionId: string, grantIds: string[]): Promise<void> {
+    if (grantIds.length === 0) return
+    try {
+      await this.request('revokeGrants', { sessionId, grantIds })
+    } catch {
+      // 运行时不可用：主进程侧的授权已撤销，下一轮不会再带上这些 grant。
+    }
+  }
+
   /** Whether this conversation currently owns a run in flight. */
   isSessionRunning(sessionId: string): boolean {
     return this.sessionRuns.has(sessionId)

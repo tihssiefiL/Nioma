@@ -189,6 +189,9 @@ let app = await electron.launch({ args: [entry], env })
 try {
   const page = await app.firstWindow()
   await page.waitForLoadState('domcontentloaded')
+  // A3：首装没有视图记忆时默认落在 Chat 标签（通用会话）；切到 Agent 标签
+  // 才会显示预置的项目会话（'default'）与「文件与命令工具已启用」。
+  await page.getByRole('button', { name: 'Agent', exact: true }).click()
   await page.getByText('文件与命令工具已启用').waitFor({ timeout: 30_000 })
 
   // Chat welcome empty state: time-of-day greeting + one tip pill.
@@ -262,7 +265,7 @@ try {
     })
   }
 
-  /** 方案审批闸门（Agent 会话默认开）累计批准次数，供断言闸门真的出现过。 */
+  /** 方案审批闸门（项目会话默认开）累计批准次数，供断言闸门真的出现过。 */
   let planApprovals = 0
 
   async function sendAndWait(label: string, text: string): Promise<string> {
@@ -408,9 +411,15 @@ try {
   const projectImportContent = 'NIOMA-PROJECT-IMPORT-731\n'
   writeFileSync(projectImportSource, projectImportContent)
   await stubOpenDialog([projectImportSource])
+  // 现在的项目文件区先「引用到项目」：选「复制进项目」保留旧的导入语义（复制到项目根）。
   await page
     .locator('.project-files')
-    .getByRole('button', { name: '导入文件', exact: true })
+    .getByRole('button', { name: '引用文件', exact: true })
+    .click()
+  await page
+    .getByRole('dialog')
+    .filter({ hasText: '引用到项目' })
+    .getByRole('button', { name: '复制进项目', exact: true })
     .click()
   await page
     .locator('.project-files .tree-row.file')
@@ -432,7 +441,18 @@ try {
   await stubOpenDialog([folderSource])
   await page
     .locator('.project-files')
-    .getByRole('button', { name: '导入文件夹', exact: true })
+    .getByRole('button', { name: '引用文件夹', exact: true })
+    .click()
+  await page
+    .getByRole('dialog')
+    .filter({ hasText: '引用到项目' })
+    .getByRole('button', { name: '复制进项目', exact: true })
+    .click()
+  // 复制进项目的文件夹默认折叠：展开后再确认顶层文件出现在树里。
+  await page
+    .locator('.project-files .tree-row.dir')
+    .filter({ hasText: 'panel-folder' })
+    .locator('.tree-row-hit')
     .click()
   await page
     .locator('.project-files .tree-row.file')
@@ -478,6 +498,12 @@ try {
   await cdp.send('Input.dispatchDragEvent', { type: 'drop', ...dropPoint, data: dragData })
   await cdp.detach()
 
+  // 拖入同样先出「引用到项目」弹层：选「复制进项目」才按旧语义复制进项目根。
+  await page
+    .getByRole('dialog')
+    .filter({ hasText: '引用到项目' })
+    .getByRole('button', { name: '复制进项目', exact: true })
+    .click()
   await page
     .locator('.project-files .tree-row.file')
     .filter({ hasText: 'panel-drop.txt' })
@@ -501,7 +527,8 @@ try {
   // breakdown opens on hover instead of sitting under every assistant reply.
   const meter = page.locator('.composer .context-meter')
   await meter.waitFor({ timeout: 10_000 })
-  await meter.locator('.context-meter-label').waitFor({ timeout: 10_000 })
+  // 宿主窗口较窄时容器查询会隐藏标签文字（仅保留圆环）：只要求节点存在，不要求可见。
+  await meter.locator('.context-meter-label').waitFor({ state: 'attached', timeout: 10_000 })
   const meterLabel = (await meter.locator('.context-meter-label').textContent()) ?? ''
   assert(meterLabel.includes('上下文'), `上下文环缺少标签: ${meterLabel}`)
   await meter.locator('.context-meter-main').hover()
@@ -670,7 +697,7 @@ try {
   results['turn1e_memory_tool'] = { written: true, deduped: true }
 
   // --- Turn 2: 方案审批闸门 + read + write + bash + changes -----------------
-  // Agent 会话默认要求先交方案：write 前必须弹审批并获批，不批就会等到工具超时。
+  // 项目会话默认要求先交方案：write 前必须弹审批并获批，不批就会等到工具超时。
   const planBeforeTurn2 = planApprovals
   const t2 = await sendAndWait(
     'turn2_tools',
@@ -1034,7 +1061,7 @@ try {
   await page
     .locator('section.projects')
     .filter({ hasText: '会话' })
-    .getByRole('button', { name: '+' })
+    .getByRole('button', { name: '新建对话' })
     .click()
   // 行尾星标/归档/移除按钮的 aria-label 也含会话名，按角色+名字会命中多个；
   // 只认行内的名字按钮。
@@ -1570,8 +1597,8 @@ try {
 
   // --- chat mode: pure conversation, no tools, isolated session list -------
   await page.getByRole('button', { name: 'Chat', exact: true }).click()
-  await page.getByText('Chat 会话').waitFor({ timeout: 15_000 })
-  await page.getByText('纯对话，不执行文件与命令').waitFor({ timeout: 15_000 })
+  await page.getByText('通用会话').waitFor({ timeout: 15_000 })
+  await page.getByText('通用助手 · 工具自动（读写限本次会话工作目录）').waitFor({ timeout: 15_000 })
   assert((await page.locator('.side-panel').count()) === 1, 'Chat 模式应显示会话侧栏')
   await page.locator('.conversation-files').waitFor({ timeout: 10_000 })
   assert((await page.locator('.conversation-files').count()) === 1, 'Chat 模式应显示对话文件')
@@ -1580,10 +1607,13 @@ try {
   // and the optimistic messages must survive the session-switch reset.
   const chatBeforeSend = (await page.evaluate('window.nioma.session.list()')) as Array<{
     mode: string
+    scope?: string
   }>
+  const scopeOf = (s: { mode: string; scope?: string }): string =>
+    s.scope ?? (s.mode === 'chat' ? 'general' : 'project')
   assert(
-    chatBeforeSend.every((s) => s.mode !== 'chat'),
-    '进入 Chat 时应尚无 Chat 会话',
+    chatBeforeSend.every((s) => scopeOf(s) !== 'general'),
+    '进入 Chat 时应尚无通用会话',
   )
   const tChat = await sendAndWait('turn12_chat_mode', 'chat模式自检：回复 OK')
   assert(tChat.includes('OK'), 'Chat 模式首轮回复异常')
@@ -1616,7 +1646,7 @@ try {
   )
   assert((await turnSteps()).length === 0, 'Chat 文本附件轮不应产生工具步骤')
   const chatSession = (await page.evaluate(
-    `window.nioma.session.list().then(list => list.find(s => s.mode === 'chat'))`,
+    `window.nioma.session.list().then(list => list.find(s => s.scope === 'general' || s.mode === 'chat'))`,
   )) as { id: string } | undefined
   assert(chatSession?.id, '附件轮之前应已创建 Chat 会话')
   const attachmentHistory = (await page.evaluate(
@@ -1713,7 +1743,7 @@ try {
   assert(!actionShaped.includes('|DSML'), `chat 模式正文漏出 DSML 标记: ${actionShaped.slice(0, 120)}`)
   assert(!actionShaped.includes('</|DSML'), 'chat 模式正文漏出 DSML 闭标记')
   const chatHistory = (await page.evaluate(
-    `window.nioma.session.list().then(list => list.filter(s => s.mode === 'chat')[0])`,
+    `window.nioma.session.list().then(list => list.filter(s => s.scope === 'general' || s.mode === 'chat')[0])`,
   )) as { id: string } | undefined
   assert(chatHistory?.id, 'Chat 会话应已存在，可查持久化文本')
   const chatTurns = (await page.evaluate(
@@ -1728,15 +1758,15 @@ try {
 
   const chatVisible = await page
     .locator('section.projects')
-    .filter({ hasText: 'Chat 会话' })
+    .filter({ hasText: '通用会话' })
     .locator('.project-name')
     .allTextContents()
   assert(chatVisible.length === 1, `Chat 列表应只有 1 个会话: ${JSON.stringify(chatVisible)}`)
   await page.getByRole('button', { name: 'Agent', exact: true }).click()
-  await page.getByText('Agent 会话').waitFor({ timeout: 15_000 })
+  await page.getByText('项目会话').waitFor({ timeout: 15_000 })
   const agentVisible = await page
     .locator('section.projects')
-    .filter({ hasText: 'Agent 会话' })
+    .filter({ hasText: '项目会话' })
     .locator('.project-name')
     .allTextContents()
   assert(agentVisible.length === 2, `Agent 列表应保留 2 个会话: ${JSON.stringify(agentVisible)}`)
@@ -1753,7 +1783,7 @@ try {
   // --- Composer drafts stay isolated per mode (pure UI) ---------------------
   await page.fill('.composer textarea', 'agent 模式的半截草稿')
   await page.getByRole('button', { name: 'Chat', exact: true }).click()
-  await page.getByText('纯对话，不执行文件与命令').waitFor({ timeout: 15_000 })
+  await page.getByText('通用助手 · 工具自动（读写限本次会话工作目录）').waitFor({ timeout: 15_000 })
   const draftInChat = await page.inputValue('.composer textarea')
   assert(draftInChat === '', `切到 Chat 不应带 Agent 草稿，实际 "${draftInChat}"`)
   await page.fill('.composer textarea', 'chat 模式的草稿')
@@ -1871,6 +1901,8 @@ try {
     !generatedPreview.binary && generatedPreview.content.trim() === generatedContent,
     `generated 文件内容异常: ${JSON.stringify(generatedPreview)}`,
   )
+  // Agent 标签的文件面板有「项目文件 / 对话文件」来源切换：生成的文件在对话文件里。
+  await page.getByRole('tab', { name: '对话文件', exact: true }).click()
   await page
     .locator('.generated-tree')
     .getByText(generatedName, { exact: true })
@@ -1892,7 +1924,7 @@ try {
   assert(defStamp.updatedAt > defStamp.createdAt, '每次发送都应刷新 updatedAt')
   const agentRows = await page
     .locator('section.projects')
-    .filter({ hasText: 'Agent 会话' })
+    .filter({ hasText: '项目会话' })
     .locator('.project-name')
     .allTextContents()
   assert(agentRows.length === 2, `项目一会话应为 2 个: ${JSON.stringify(agentRows)}`)
@@ -1917,14 +1949,14 @@ try {
   // 用例卡在一个和它实际意图无关的字符串上（这正是它之前失效的原因）。
   await waitDom('切到项目二后只应剩归档样本会话', () => {
     const sections = [...document.querySelectorAll('section.projects')]
-    const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
+    const agent = sections.find((section) => section.textContent?.includes('项目会话'))
     if (!agent) return false
     const titles = [...agent.querySelectorAll('.session-title')].map((el) => el.textContent ?? '')
     return titles.length === 1 && titles[0].includes('归档样本会话')
   })
   const scopedRows = await page
     .locator('section.projects')
-    .filter({ hasText: 'Agent 会话' })
+    .filter({ hasText: '项目会话' })
     .locator('.project-name')
     .allTextContents()
   assert(
@@ -1937,7 +1969,7 @@ try {
   )
   // 行尾星标/归档/移除按钮的 aria-label 也带会话名，按角色+名字会命中多个；
   // 只认行内的名字按钮（与 clickSessionButton 同一口径）。
-  const agentSessionSection = page.locator('section.projects').filter({ hasText: 'Agent 会话' })
+  const agentSessionSection = page.locator('section.projects').filter({ hasText: '项目会话' })
   const archivedSessionRow = agentSessionSection
     .locator('.project-name')
     .filter({ hasText: '归档样本会话' })
@@ -1967,7 +1999,7 @@ try {
     .click()
   await waitDom('切回项目一后应恢复 2 个会话', () => {
     const sections = [...document.querySelectorAll('section.projects')]
-    const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
+    const agent = sections.find((section) => section.textContent?.includes('项目会话'))
     return agent ? agent.querySelectorAll('.project-name').length === 2 : false
   })
   await waitDom(
@@ -2015,7 +2047,7 @@ try {
   // 项目二的唯一会话也在归档里：会话面板应切到归档视图并把它显示出来。
   await waitDom('选中归档项目后会话面板应切到归档视图', () => {
     const sections = [...document.querySelectorAll('section.projects')]
-    const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
+    const agent = sections.find((section) => section.textContent?.includes('项目会话'))
     if (!agent) return false
     return (
       Boolean(agent.querySelector('.archive-view-head')) &&
@@ -2073,13 +2105,14 @@ try {
   // The legacy 'default' used to be hard-protected. Its row now carries the
   // same remove icon as any other, and the latched migration must keep it from
   // coming back on the next boot. 确认走应用内弹窗（ConfirmHost），不是 window.confirm。
-  await page
+  // 行内操作按钮只在悬停整行后由图钉变为可点（pointer-events 也在悬停后才开）。
+  const defaultSessionRow = page
     .locator('section.projects')
-    .filter({ hasText: 'Agent 会话' })
+    .filter({ hasText: '项目会话' })
     .locator('.project-item')
     .filter({ hasText: firstSession.title })
-    .locator('.project-remove')
-    .click()
+  await defaultSessionRow.hover()
+  await defaultSessionRow.locator('.project-remove').click()
   await page
     .getByRole('dialog')
     .filter({ hasText: '会从会话列表移除' })
@@ -2091,7 +2124,7 @@ try {
   await page.waitForFunction(
     () => {
       const sections = [...document.querySelectorAll('section.projects')]
-      const agent = sections.find((section) => section.textContent?.includes('Agent 会话'))
+      const agent = sections.find((section) => section.textContent?.includes('项目会话'))
       if (!agent) return false
       const rows = [...agent.querySelectorAll('.project-name')].map((el) => el.textContent ?? '')
       return (
@@ -2114,17 +2147,22 @@ try {
   app = await electron.launch({ args: [entry], env })
   const page2 = await app.firstWindow()
   await page2.waitForLoadState('domcontentloaded')
+  await page2.getByRole('button', { name: 'Agent', exact: true }).click()
   await page2.getByText('文件与命令工具已启用').waitFor({ timeout: 30_000 })
   const revived = (await page2.evaluate('window.nioma.session.list()')) as Array<{
     id: string
     mode: string
+    scope?: string
   }>
   assert(!revived.some((s) => s.id === 'default'), '默认会话删除后重启不应复活')
   assert(
     revived.some((s) => s.id === created.id && s.mode === 'agent'),
-    'Agent 会话应在重启后保留',
+    '项目会话应在重启后保留',
   )
-  assert(revived.some((s) => s.mode === 'chat'), 'Chat 会话应在重启后保留')
+  assert(
+    revived.some((s) => s.scope === 'general' || s.mode === 'chat'),
+    '通用会话应在重启后保留',
+  )
   results['default_deletable'] = { deleted: true, resurrected: false }
 
   console.log(JSON.stringify(results, null, 1))

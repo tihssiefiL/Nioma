@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render as renderDom, screen, waitFor } from '@testing-library/react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { attachmentPreviewTab, generatedPreviewTab, projectPreviewTab } from '../atoms/preview-atoms'
+import { attachmentPreviewTab, generatedPreviewTab, projectPreviewTab, workspacePreviewTab } from '../atoms/preview-atoms'
 import { PreviewPane, PreviewTabStrip } from './PreviewTabs'
 
 function render(activeId: string | null): string {
@@ -102,6 +102,25 @@ describe('PreviewPane rendering', () => {
     await waitFor(() => expect(document.querySelector('.file-preview-body')).not.toBeNull())
     expect(screen.queryByRole('button', { name: '渲染' })).toBeNull()
     expect(screen.queryByRole('button', { name: '源码' })).toBeNull()
+  })
+
+  it('通用会话工作目录的报告经 session.readWorkspaceFile 读取并渲染', async () => {
+    const readWorkspaceFile = vi.fn(async (_sessionId: string, path: string) => ({
+      path: `/tmp/workspaces/general/s1/${path}`,
+      text: '# 依赖报告\n\nlodash 命中 CVE-2021-23337。',
+    }))
+    const base = window.nioma as unknown as Record<string, unknown>
+    Object.defineProperty(window, 'nioma', {
+      configurable: true,
+      writable: true,
+      value: { ...(base as object), session: { readWorkspaceFile } },
+    })
+
+    renderDom(
+      <PreviewPane tab={workspacePreviewTab('s1', 'dependency-report.md')} onClose={() => {}} />,
+    )
+    expect(await screen.findByRole('heading', { name: '依赖报告' })).toBeTruthy()
+    expect(readWorkspaceFile).toHaveBeenCalledWith('s1', 'dependency-report.md')
   })
 
   it('offers open / reveal / copy as header buttons', async () => {

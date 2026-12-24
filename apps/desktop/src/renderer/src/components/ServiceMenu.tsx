@@ -4,6 +4,7 @@ import type { ListeningService, ServicesSnapshot } from '@nioma/protocol'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
 import { activeProjectIdAtom } from '../atoms/project-atoms'
 import { selectTerminalTab } from '../lib/terminal-manager'
+import { tabOfSession } from '../lib/session-tab'
 import { formatIpcError } from '../lib/ipc-error'
 import { CopyIcon } from './ChatChrome'
 import { Button, Popover, Tooltip, confirm, notify } from '../ui'
@@ -143,8 +144,9 @@ export function ServiceMenu(): React.JSX.Element | null {
       // 拉回当前项目/模式，界面会先闪一下再跳走。
       const target = sessions.find((item) => item.id === owner.sessionId)
       if (target) {
-        setMode(target.mode)
-        setActiveProject(target.mode === 'agent' && target.projectId ? target.projectId : null)
+        // 同步切标签、项目与会话：general 会话在 Chat 标签下，项目会话在 Agent 标签下。
+        setMode(tabOfSession(target))
+        if (tabOfSession(target) === 'agent' && target.projectId) setActiveProject(target.projectId)
         setActiveSession(target.id)
       } else if (owner.sessionId !== activeSession) {
         setActiveSession(owner.sessionId)

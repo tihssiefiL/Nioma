@@ -12,14 +12,14 @@ import {
 
 describe('composerDraftKey', () => {
   it('keys an existing conversation by its session id', () => {
-    expect(composerDraftKey('sess-1', 'agent')).toBe('sess-1')
-    expect(composerDraftKey('sess-1', 'chat')).toBe('sess-1')
+    expect(composerDraftKey('sess-1', 'general')).toBe('sess-1')
+    expect(composerDraftKey('sess-1', 'project', 'p1')).toBe('sess-1')
   })
 
-  it('keeps a not-yet-created conversation per mode', () => {
-    expect(composerDraftKey(null, 'agent')).toBe(newDraftKey('agent'))
-    expect(composerDraftKey(null, 'chat')).toBe(newDraftKey('chat'))
-    expect(newDraftKey('agent')).not.toBe(newDraftKey('chat'))
+  it('keys a not-yet-created conversation by scope; project drafts are per project', () => {
+    expect(composerDraftKey(null, 'general')).toBe(newDraftKey('general'))
+    expect(newDraftKey('general')).not.toBe(newDraftKey('project', 'p1'))
+    expect(newDraftKey('project', 'p1')).not.toBe(newDraftKey('project', 'p2'))
   })
 })
 
@@ -31,7 +31,12 @@ describe('initialDrafts', () => {
       composerDrafts: { 'new:agent': '先写后建会话', 'sess-1': '半截草稿' },
     }
     const drafts = initialDrafts(boot)
-    expect(drafts).toEqual({ 'new:agent': '先写后建会话', 'sess-1': '半截草稿' })
+    // 旧键 `new:agent` 的内容并入了新的通用桶（旧记录仍保留）。
+    expect(drafts).toEqual({
+      'new:agent': '先写后建会话',
+      'new:general': '先写后建会话',
+      'sess-1': '半截草稿',
+    })
     // 拿到的是副本：渲染层改动不该回写 bootstrap 对象。
     drafts['sess-1'] = 'changed'
     expect(boot.composerDrafts?.['sess-1']).toBe('半截草稿')

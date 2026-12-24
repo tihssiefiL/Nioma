@@ -3,6 +3,7 @@ import {
   AGENT_IPC,
   normalizeMcpSessionChoice,
   pickChannelModel,
+  sessionScopeOf,
   providerRequiresKey,
   sanitizeSelectionQuotes,
   selectionQuoteSourceLabel,
@@ -39,6 +40,8 @@ import type { McpStore } from '../services/mcp-store'
 import { buildRunSnapshot, type RunSnapshotStore } from '../services/run-snapshot'
 import type { SessionRecord } from '../services/project-session-store'
 import { readProjectInstructions } from '../services/project-instructions'
+import { ensureGeneralWorkspace } from '../services/general-workspace'
+import type { SessionDirGrantService } from '../services/session-dir-grants'
 import type { PluginManager } from '../services/plugins/plugin-manager'
 import {
   buildPluginRunPlan,
@@ -125,6 +128,8 @@ export function registerAgentIpc(
   }) => Promise<{ expertName: string; advice: string } | null>,
   /** 插件系统：按会话解析生效插件的能力（技能 / 指令 / MCP）。 */
   pluginManager?: PluginManager,
+  /** 会话级临时目录授权（P0-B1）：每轮发送时重新计算，撤销 / 过期的不再带上。 */
+  sessionDirGrants?: SessionDirGrantService,
 ) {
   /**
    * Snapshot the session's MCP choice into the run plan. `off`, chat mode and a
@@ -229,7 +234,7 @@ export function registerAgentIpc(
     // 只读子会话（专家评估）可以追问，但授权仍按它的档位降级（见下）。
     const blocked = childSendBlockReason(session)
     if (blocked) throw new Error(blocked)
-    if (verification !== undefined && (session.mode !== 'agent' || session.childWriteScope ||
+    if (verification !== undefined && (session.mode !== 'agent' || sessionScopeOf(session) === 'general' || session.childWriteScope ||
         !Array.isArray(verification) || verification.length > 10 ||
         !verification.every(c => typeof c === 'string' && c.trim() && c.length <= 1000 && !/[\r\n\0]/.test(c)))) {
       throw new Error('自动验收仅支持普通项目会话，最多 10 条单行命令，每条最多 1000 字')
@@ -247,11 +252,12 @@ export function registerAgentIpc(
       throw new Error('渠道尚未配置 API Key')
     }
 
-    // Agent runs are scoped to the session's bound project; chat runs get no
-    // file grants and no project instructions/skills at all.
+    // 项目会话绑定项目；通用助手（general）不绑项目，用自己的会话工作目录。
+    // 纯对话与通用助手都拿不到项目指令 / 项目技能 / 项目待办 / Git。
+    const general = sessionScopeOf(session) === 'general'
     const boundProject =
-      session.mode === 'agent' ? store.getProject(session.projectId) : undefined
-    if (session.mode === 'agent' && !boundProject) {
+      session.mode === 'agent' && !general ? store.getProject(session.projectId) : undefined
+    if (session.mode === 'agent' && !general && !boundProject) {
       throw new Error('会话绑定的项目已不存在，请重新导入项目或新建会话')
     }
     const scopeProjects = boundProject ? [boundProject] : []
@@ -279,10 +285,20 @@ export function registerAgentIpc(
     const projectScopeGrants: AgentGrant[] = scopeProjects
       .flatMap((project) => projectGrants(project))
       .map((grant) => ({ root: grant.root, mode: grant.mode, source: 'project' }))
-    const grants: AgentGrant[] =
-      session.childWriteScope === 'readonly'
+    const grants: AgentGrant[] = general
+      ? []
+      : session.childWriteScope === 'readonly'
         ? restrictGrantsToRead(projectScopeGrants)
         : projectScopeGrants
+    if (general && session.mode === 'agent') {
+      // 通用会话工作目录：按需创建，创建失败直接报错（绝不回退到进程 cwd 或主目录）。
+      // 放在 grants[0]：运行时以它作为本轮 cwd 与相对路径基准。
+      grants.push({
+        root: ensureGeneralWorkspace(sessionId),
+        mode: 'write',
+        source: 'general-workspace',
+      })
+    }
     if (session.mode === 'agent') {
       grants.push(
         {
@@ -306,12 +322,21 @@ export function registerAgentIpc(
       }
     }
 
+    // 会话级临时目录授权（P0-B1）：只来自主进程内存里的有效记录（用户确认过），
+    // 每轮重新计算，所以撤销 / 过期 / 关闭工具后的授权不会复活。
+    if (session.mode === 'agent' && sessionDirGrants) {
+      grants.push(...sessionDirGrants.agentGrants(sessionId))
+    }
+
     // Conservative auto-inference: explicit remember/preference statements
     // become low-confidence inferred entries before the run starts, so the
     // current turn already sees them in context.
-    const existingMemory = memoryStore.list()
-    for (const text of inferMemories(input, existingMemory.map((item) => item.text))) {
-      memoryStore.add({ text, source: 'inferred' })
+    // 通用助手不做自动记忆推断：临时检查结果与本机敏感信息不该被自动写进长期记忆。
+    if (!general) {
+      const existingMemory = memoryStore.list()
+      for (const text of inferMemories(input, existingMemory.map((item) => item.text))) {
+        memoryStore.add({ text, source: 'inferred' })
+      }
     }
 
     // Memory injection: global entries (no projectId) plus, in agent mode,
@@ -345,13 +370,14 @@ export function registerAgentIpc(
       memory: scopedMemory,
       todos: boundProject ? projectTodos(boundProject.id, sessionId) : [],
       // 会话步骤计划只对当前会话成立，不进项目桶，也不跨会话继承。
-      tasks: taskStore ? taskStore.list(sessionId) : [],
+      tasks: !general && taskStore ? taskStore.list(sessionId) : [],
       skills:
-        session.mode === 'agent' && boundProject
+        session.mode === 'agent' && (boundProject || general)
           ? mergePluginSkills(
               skillStore.catalogForSession({
-                projectRoot: boundProject.root,
-                skillRefs: boundProject.skillRefs,
+                ...(boundProject
+                  ? { projectRoot: boundProject.root, skillRefs: boundProject.skillRefs }
+                  : {}),
                 skillPins: session.skillPins,
               }),
               pluginPlan,
@@ -446,6 +472,9 @@ export function registerAgentIpc(
       attachments,
       context,
       mode: session.mode,
+      ...(general
+        ? { scope: 'general' as const, tools: session.mode === 'agent' ? session.tools ?? 'auto' : 'off' as const }
+        : { scope: 'project' as const }),
       interactive: true,
       ...(Array.isArray(verification) ? { verification } : {}),
       mcp: mergeMcpPlanWithPlugins(resolveMcpPlan(session), pluginPlan.mcpServers) ?? {
@@ -457,6 +486,7 @@ export function registerAgentIpc(
       // 只读子会话没有可拦的写入，再要求交方案只是多一轮无效弹层。
       planApproval:
         session.mode === 'agent' &&
+        !general &&
         session.childWriteScope !== 'readonly' &&
         !interactions.isPlanBypassed(sessionId) &&
         !interactions.isAutoMode(sessionId),

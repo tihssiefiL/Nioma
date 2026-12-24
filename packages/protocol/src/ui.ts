@@ -47,10 +47,16 @@ export function isQuitHoldMs(value: unknown): value is number {
  */
 export interface SelectionRestore {
   mode: SessionMode
-  /** 当前项目；Chat 模式没有项目，或者还没选过项目时为 null。 */
+  /** 当前项目（Agent 标签选中的项目）；Chat 标签没有项目，或还没选过时为 null。 */
   projectId: string | null
   /** 当前会话；停在「新对话」空状态时为 null。 */
   sessionId: string | null
+  /**
+   * 两个标签各自记住的会话：`agent` 记 Agent 标签上次停在的项目会话，
+   * `chat` 记 Chat 标签上次停在的通用会话。旧记录没有这个字段，
+   * 读取时回落到 `sessionId`。
+   */
+  sessionByMode?: Partial<Record<SessionMode, string | null>>
 }
 
 /** 与项目/会话 id 同一形状（UUID 或测试里的短标识），不接受任意长文本。 */
@@ -60,13 +66,26 @@ function isOptionalId(value: unknown): value is string | null {
   return value === null || (typeof value === 'string' && ID_SHAPE_PATTERN.test(value))
 }
 
+/** `sessionByMode` 是可选的：只认 agent / chat 两个键，值必须是合法 id 或 null。 */
+function isSessionByMode(value: unknown): boolean {
+  if (value === undefined) return true
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const map = value as Record<string, unknown>
+  for (const key of Object.keys(map)) {
+    if (key !== 'agent' && key !== 'chat') return false
+    if (!isOptionalId(map[key])) return false
+  }
+  return true
+}
+
 export function isSelectionRestore(value: unknown): value is SelectionRestore {
   if (typeof value !== 'object' || value === null) return false
   const selection = value as Partial<SelectionRestore>
   return (
     (selection.mode === 'agent' || selection.mode === 'chat') &&
     isOptionalId(selection.projectId) &&
-    isOptionalId(selection.sessionId)
+    isOptionalId(selection.sessionId) &&
+    isSessionByMode(selection.sessionByMode)
   )
 }
 

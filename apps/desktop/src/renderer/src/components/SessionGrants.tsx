@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useAtomValue } from 'jotai'
-import type { SessionGrant, SessionGrantKind } from '@nioma/protocol'
+import type { DirectoryGrantInfo, SessionGrant, SessionGrantKind } from '@nioma/protocol'
 import { bumpGrantsRevision, grantsRevisionAtom } from '../atoms/interaction-atoms'
 import { formatIpcError } from '../lib/ipc-error'
 import { formatRelativeTime } from '../lib/relative-time'
@@ -33,6 +33,8 @@ export function SessionGrants({ sessionId }: { sessionId: string | null }): Reac
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
+  /** 临时目录授权（B1）：只存在于主进程内存，重启即失效。 */
+  const [dirGrants, setDirGrants] = useState<DirectoryGrantInfo[]>([])
 
   useEffect(() => {
     if (!sessionId) {
@@ -54,6 +56,45 @@ export function SessionGrants({ sessionId }: { sessionId: string | null }): Reac
       cancelled = true
     }
   }, [sessionId, revision])
+
+  // 临时目录授权清单：与审批里记住的授权一样，随时可查看、随时可撤销。
+  useEffect(() => {
+    if (!sessionId || !window.nioma?.grants) {
+      setDirGrants([])
+      return
+    }
+    let cancelled = false
+    void window.nioma.grants
+      .list(sessionId)
+      .then((list) => {
+        if (!cancelled) setDirGrants(list.filter((grant) => grant.active))
+      })
+      .catch(() => {
+        if (!cancelled) setDirGrants([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [sessionId, revision])
+
+  async function revokeDir(grant: DirectoryGrantInfo): Promise<void> {
+    if (!sessionId || busy) return
+    setBusy(grant.id)
+    setError('')
+    try {
+      await window.nioma.grants.revoke(sessionId, grant.id)
+      setDirGrants((current) => current.filter((item) => item.id !== grant.id))
+      bumpGrantsRevision()
+    } catch (cause) {
+      setError(formatIpcError(cause))
+      setDirGrants(
+        (await window.nioma.grants.list(sessionId).catch(() => []))
+          .filter((item) => item.active),
+      )
+    } finally {
+      setBusy(null)
+    }
+  }
 
   // 弹层讲的是“这一个会话”的授权，切换会话时不能悄悄换成另一份清单。
   useEffect(() => {
@@ -109,16 +150,16 @@ export function SessionGrants({ sessionId }: { sessionId: string | null }): Reac
   return (
     <>
       {/* 触发按钮只在真有授权时出现：没有承诺需要收回时，头部不必多一个空入口。 */}
-      {grants.length > 0 ? (
+      {grants.length + dirGrants.length > 0 ? (
         <Tooltip label="本会话已经记住的授权，可随时撤回">
           <button
             type="button"
             className="ghost session-grants-trigger"
             onClick={() => setOpen(true)}
-            aria-label={`查看本会话授权（${grants.length} 条）`}
+            aria-label={`查看本会话授权（${grants.length + dirGrants.length} 条）`}
           >
             授权
-            <span className="session-grants-count">{grants.length}</span>
+            <span className="session-grants-count">{grants.length + dirGrants.length}</span>
           </button>
         </Tooltip>
       ) : null}
@@ -146,9 +187,45 @@ export function SessionGrants({ sessionId }: { sessionId: string | null }): Reac
         }
       >
         {error ? <div className="alert error">{error}</div> : null}
-        {grants.length === 0 ? (
+        {dirGrants.length > 0 ? (
+          <section className="session-dir-grants" aria-label="临时目录授权">
+            <h3 className="session-grant-section">临时目录授权</h3>
+            <p className="muted session-grant-hint">
+              只在本次运行期间有效；撤销后不会清除已经进入对话历史的内容。
+            </p>
+            <ul className="session-grant-list">
+              {dirGrants.map((grant) => (
+                <li className="session-grant-row" key={grant.id}>
+                  <span className={`session-grant-kind tone-${grant.mode === 'write' ? 'warn' : 'calm'}`}>
+                    {grant.mode === 'write' ? '读写' : '只读'}
+                  </span>
+                  <div className="session-grant-body">
+                    <p className="session-grant-detail" title={grant.root}>
+                      {grant.name} · {grant.scope === 'turn' ? '本轮' : '本会话'}
+                    </p>
+                    <p className="session-grant-meta">{grant.root}</p>
+                    {grant.protection ? (
+                      <p className="session-grant-meta session-grant-protection">
+                        {grant.protection.message}
+                      </p>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    className="ghost session-grant-revoke"
+                    onClick={() => void revokeDir(grant)}
+                    disabled={busy !== null}
+                  >
+                    {busy === grant.id ? '撤销中…' : '撤销'}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+        {grants.length === 0 && dirGrants.length === 0 ? (
           <p className="muted">没有仍然生效的授权。之后的审批会重新询问。</p>
-        ) : (
+        ) : grants.length === 0 ? null : (
           <ul className="session-grant-list">
             {grants.map((grant) => (
               <li className="session-grant-row" key={grant.signature}>

@@ -1,5 +1,21 @@
-import type { SessionInfo, SessionMode } from '@nioma/protocol'
+import { sessionScopeOf, type SessionInfo, type SessionMode } from '@nioma/protocol'
 import { isArchivedSession } from './relative-time'
+
+/**
+ * 一个会话是否属于当前标签的作用域。
+ *
+ * 按 `sessionScopeOf` 分类，标签与底层 `mode` 解耦（A3）：
+ * - Chat 标签：所有 general 会话——通用助手（mode=agent, tools=auto/off）与
+ *   历史纯对话（mode=chat）都在这里；
+ * - Agent 标签：当前选中项目的项目会话（scope=project 且 projectId 命中）。
+ */
+export function sessionInScope(
+  session: SessionInfo,
+  scope: { mode: SessionMode; projectId: string | null },
+): boolean {
+  if (scope.mode === 'chat') return sessionScopeOf(session) === 'general'
+  return sessionScopeOf(session) === 'project' && session.projectId === scope.projectId
+}
 
 /**
  * 侧栏的分组结果。
@@ -35,12 +51,8 @@ export function groupSessions(
   scope: { mode: SessionMode; projectId: string | null },
   now: number,
 ): SessionGroups {
-  // Agent 会话活在项目里：切项目就换一份列表。Chat 会话从不绑项目。
-  const visible = sessions.filter((session) =>
-    scope.mode === 'agent'
-      ? session.mode === 'agent' && session.projectId === scope.projectId
-      : session.mode === 'chat',
-  )
+  // Chat 标签列所有 general 会话，Agent 标签只列当前项目的会话。
+  const visible = sessions.filter((session) => sessionInScope(session, scope))
 
   const recent: SessionInfo[] = []
   const archived: SessionInfo[] = []

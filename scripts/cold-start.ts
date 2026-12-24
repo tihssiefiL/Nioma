@@ -36,7 +36,8 @@ try {
   const title = await page.title()
   const pong = await page.evaluate('window.nioma.ping()')
   const runtime = (await page.evaluate('window.nioma.runtimeState()')) as { status: string; pid: number }
-  await page.getByText('文件与命令工具已启用').waitFor({ timeout: 30_000 })
+  // 首装无视图记忆：默认落在 Chat 标签（通用助手），零项目也能直接对话。
+  await page.getByText('通用助手 · 工具自动（读写限本次会话工作目录）').waitFor({ timeout: 30_000 })
 
   await page.fill('textarea', '只回复两个字：收到')
   await page.getByRole('button', { name: '发送' }).click()

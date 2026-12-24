@@ -4,7 +4,7 @@ import { AutoChecks, TurnActions, useTurnQueue } from './TurnActions'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { atom, useStore, useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { AttachmentInfo, FileNode, ProjectInfo, SessionMode } from '@nioma/protocol'
-import { notify } from '../ui'
+import { Button, notify } from '../ui'
 import { isImeConfirmationKey } from '../lib/ime'
 import { draftsAtom, inlineFilesAtom, composerReferenceAtom, mergeComposerDraftAtom } from '../atoms/ui-atoms'
 import { formatIpcError } from '../lib/ipc-error'
@@ -54,6 +54,12 @@ import { activeExpertQuery } from '../lib/expert-mention'
 /** 没展开任何目录时的展开集：共用一份空集，避免每次重置都新建 Set。 */
 const EMPTY_EXPANDED: ReadonlySet<string> = new Set<string>()
 
+/** 锁定输入区时的说明与返回入口（由会话来源计算，输入区本身不判断归属）。 */
+export interface ComposerLock {
+  message: string
+  back?: { label: string; onClick: () => void }
+}
+
 interface ChatComposerProps {
   mode: SessionMode
   draftKey: string
@@ -66,7 +72,10 @@ interface ChatComposerProps {
   generatedTree: FileNode[]
   byPath: Map<string, FlatEntry>
   textareaRef: React.RefObject<HTMLTextAreaElement | null>
-  childLocked: boolean
+  /** 非空时整个输入区被提示替换：不渲染输入框、附件、工具栏与拖放入口。 */
+  lock?: ComposerLock | null
+  /** 只读子会话的补充提示（输入仍可用）。 */
+  readonlyHint?: string
   hasChips: boolean
   children: React.ReactNode
   toolbar: Omit<ComposerToolbarProps, 'canSend' | 'onSend'>
@@ -84,10 +93,11 @@ interface ChatComposerProps {
 /** 只有输入区订阅当前草稿。会话历史、标题栏和工具栏不参与逐键更新。 */
 export function ChatComposer({
   mode, draftKey, draftSessionId, messageCount, lastTurnId, activeProject, activeProjectId, fileTree,
-  generatedTree, byPath, textareaRef, childLocked, hasChips, children, toolbar,
+  generatedTree, byPath, textareaRef, lock, readonlyHint, hasChips, children, toolbar,
   projectName, checks, saveChecks, ensureSession, setAttachmentBusy, setGallery,
   writeDraft, sendQueued, submit,
 }: ChatComposerProps): React.JSX.Element {
+  const childLocked = Boolean(lock)
   const store = useStore()
   const mergeDraft = useSetAtom(mergeComposerDraftAtom)
   const { status, compacting, attachmentBusy, experts: expertOptions = [] } = toolbar
@@ -603,6 +613,30 @@ export function ChatComposer({
     </ComposerToolbar>
   ), [toolbar, canSend, childLocked, projectName, draftKey, checks, saveChecks])
 
+  // 锁定时用简洁提示替换整个输入区：没有可聚焦的 input、附件入口、工具栏、
+  // 发送/排队控件或拖放区；运行中仍保留停止操作，返回入口由上层给出。
+  if (lock) {
+    return (
+      <div className="composer composer-locked">
+        <div className="composer-lock" role="note" aria-label="输入区已锁定">
+          <p className="composer-lock-hint">{lock.message}</p>
+          <div className="composer-lock-actions">
+            {running ? (
+              <Button variant="ghost" className="composer-lock-stop" onClick={toolbar.onStop}>
+                停止运行
+              </Button>
+            ) : null}
+            {lock.back ? (
+              <Button variant="ghost" className="composer-lock-back" onClick={lock.back.onClick}>
+                {lock.back.label}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="composer">
       <div
@@ -625,6 +659,7 @@ export function ChatComposer({
           else void importFiles(event.dataTransfer, 'drop')
         }}
       >
+        {readonlyHint ? <p className="composer-readonly-hint">{readonlyHint}</p> : null}
         {children}
         {hashMention && hashRows.length > 0 ? (
           <div className="mention-pop expert-mention-pop" role="listbox" aria-label="引用专家">
@@ -896,11 +931,6 @@ export function ChatComposer({
           canSend={plain && !!input.trim() && !steering && !compacting && !attachmentBusy}
           onQueue={() => void send()} onSteer={() => void steer()} />}
         {controls}
-        {childLocked ? (
-          <p className="composer-lock-hint">
-            执行子会话不接受追加指令：计划一经确认，任务边界与授权就固定了。需要调整请在需求分析里修改计划并重新确认，或重试该任务。
-          </p>
-        ) : null}
         {dragging ? <p className="composer-drop-hint">{mode === 'agent' ? '松开以添加文件或引用文件夹' : '松开以添加文件'}</p> : null}
       </div>
     </div>

@@ -36,6 +36,7 @@ export function useAppCommands({
   dispatch.current = (id: ShortcutId): void => {
     switch (id) {
       case 'new-session':
+        // 与侧栏「＋ 新对话」同一个创建动作：Chat 下建通用助手，Agent 下绑定当前选中项目。
         void createSession()
         setView('chat')
         return

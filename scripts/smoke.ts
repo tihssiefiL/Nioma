@@ -158,29 +158,45 @@ try {
   // Step 3: finish; the chat workspace must replace the wizard.
   await page.getByText('第 3 / 3 步').waitFor({ timeout: 15_000 })
   await page.getByRole('button', { name: '开始对话' }).click()
-  await page.getByText('文件与命令工具已启用').waitFor({ timeout: 15_000 })
+  // 首装没有项目：默认进入 Chat 标签（通用助手），零项目也能直接提问。
+  await page.getByText('通用会话').waitFor({ timeout: 15_000 })
+  await page.getByText('通用助手 · 工具自动（读写限本次会话工作目录）').waitFor({ timeout: 15_000 })
   const onboardingGone = (await page.getByRole('heading', { name: '欢迎使用 Nioma' }).count()) === 0
 
-  // Mode switch: Agent sessions require a bound project; Chat works without.
-  await page.getByRole('button', { name: 'Agent', exact: true }).waitFor({ timeout: 10_000 })
-  const thumbAgent = (await page.evaluate(
+  // Chat 标签：标签下是通用会话（sessionScopeOf = general），不绑定项目。
+  const thumbChat = (await page.evaluate(
     'getComputedStyle(document.querySelector(".mode-thumb")).transform',
   )) as string
-  const sessionsBeforeBlock = (await page.evaluate('window.nioma.session.list()')) as Array<{
+  const sessionsBeforeCreate = (await page.evaluate('window.nioma.session.list()')) as Array<{
     id: string
   }>
   await clickMenuItem(app, '新建会话')
-  await page.getByText('Agent 会话必须绑定项目').waitFor({ timeout: 10_000 })
-  const agentBlocked = (await page.evaluate('window.nioma.session.list()')) as Array<{ id: string }>
-  if (agentBlocked.length !== sessionsBeforeBlock.length) {
-    throw new Error('Agent mode must not create sessions without a project')
+  await page.waitForFunction(
+    async (before: number) => (await window.nioma.session.list()).length > before,
+    sessionsBeforeCreate.length,
+    { timeout: 10_000 },
+  )
+  const afterCreate = (await page.evaluate('window.nioma.session.list()')) as Array<{
+    id: string
+    scope?: string
+    mode?: string
+    tools?: string
+    projectId?: string
+  }>
+  const newest = afterCreate.find((item) => !sessionsBeforeCreate.some((prev) => prev.id === item.id))
+  if (!newest) throw new Error('新建会话没有落盘')
+  if (newest.projectId) throw new Error('通用会话不能绑定任何项目')
+  if (newest.scope !== 'general') {
+    throw new Error(`新会话的 scope 应为 general，实际 ${String(newest.scope)}`)
   }
-  // Zero projects: the agent session list must point at the importer.
-  await page.getByText('还没有项目：在上方「项目」区点 + 导入目录。').waitFor({ timeout: 10_000 })
-  await page.getByRole('button', { name: 'Chat', exact: true }).click()
-  await page.getByText('Chat 会话').waitFor({ timeout: 10_000 })
-  // The mode thumb must actually slide (animated transform), not snap.
-  // Wait for the travel to land: reading mid-transition can catch the start.
+  if (newest.mode !== 'agent') {
+    throw new Error(`Chat 标签新建应为 general + agent，实际 ${String(newest.mode)}`)
+  }
+  if (newest.tools === 'off') throw new Error('Chat 标签新建默认应开启工具（auto）')
+
+  // 切到 Agent 标签：标签按 sessionScopeOf 分流，滑块要真的动而不是瞬移。
+  await page.getByRole('button', { name: 'Agent', exact: true }).click()
+  await page.getByText('项目会话').waitFor({ timeout: 10_000 })
   await page.waitForFunction(
     () => {
       const t = getComputedStyle(document.querySelector('.mode-thumb')).transform
@@ -190,24 +206,17 @@ try {
     undefined,
     { timeout: 5_000 },
   )
-  const thumbChat = (await page.evaluate(
+  const thumbAgent = (await page.evaluate(
     'getComputedStyle(document.querySelector(".mode-thumb")).transform',
   )) as string
   const thumbDuration = (await page.evaluate(
     'getComputedStyle(document.querySelector(".mode-thumb")).transitionDuration',
   )) as string
-  if (thumbChat === thumbAgent) throw new Error(`mode thumb did not move: ${thumbAgent}`)
+  if (thumbAgent === thumbChat) throw new Error(`mode thumb did not move: ${thumbChat}`)
   if (thumbDuration === '0s') throw new Error('mode thumb must animate, transitionDuration=0s')
-  await clickMenuItem(app, '新建会话')
-  await page.waitForFunction(
-    async () => (await window.nioma.session.list()).some((session) => session.mode === 'chat'),
-    undefined,
-    { timeout: 10_000 },
-  )
-  const chatSession = (await page.evaluate('window.nioma.session.list()')) as Array<{ mode: string }>
-  if (chatSession.filter((session) => session.mode === 'chat').length !== 1) {
-    throw new Error('Chat mode must create exactly one chat session')
-  }
+
+  await page.getByRole('button', { name: 'Chat', exact: true }).click()
+  await page.getByText('通用会话').waitFor({ timeout: 10_000 })
   await page.locator('.side-panel:not(.collapsed)').waitFor({ timeout: 10_000 })
   await page.locator('.conversation-files').waitFor({ timeout: 10_000 })
   if ((await page.locator('.project-files').count()) !== 0) {
@@ -219,8 +228,9 @@ try {
   const sessionList = (await page.evaluate('window.nioma.session.list()')) as Array<{
     id: string
     mode: string
+    scope?: string
   }>
-  const activeChatId = sessionList.find((session) => session.mode === 'chat')?.id
+  const activeChatId = sessionList.find((session) => session.scope === 'general')?.id
   if (!activeChatId) throw new Error('冒烟环境没有活跃的 chat 会话')
   const planned = (await page.evaluate(
     `window.nioma.session.tasks.plan(${JSON.stringify(activeChatId)}, ["第一步", "第二步"])`,
@@ -664,7 +674,7 @@ try {
   )
   // 并恢复同一条会话：列表里有一条高亮行，而不是空的新对话。
   await page.locator('.project-item.active').first().waitFor({ timeout: 10_000 })
-  await page.getByText('Chat 会话').waitFor({ timeout: 10_000 })
+  await page.getByText('通用会话').waitFor({ timeout: 10_000 })
   // 侧栏折叠状态也落盘：收起后 ui.json 立刻变成 true，展开又回到 false。
   await page.getByRole('button', { name: '收起侧栏' }).click()
   await waitForUiPrefs((prefs) => prefs.sidePanelCollapsed === true, '侧栏折叠状态')
@@ -754,22 +764,22 @@ try {
   const mcpFile = JSON.parse(readFileSync(join(home, 'mcp.json'), 'utf8')) as {
     mcpServers: Record<string, { command?: string }>
   }
-  // A chat session has no tools at all, so MCP must be refused there.
+  // 通用会话（Chat 标签）带工具时可以使用 MCP，与其他会话同一套宿主策略。
   const mcpSessions = (await page.evaluate('window.nioma.session.list()')) as Array<{
     id: string
-    mode: string
+    scope?: string
   }>
-  const mcpChatSession = mcpSessions.find((session) => session.mode === 'chat')
-  const chatMcpError = mcpChatSession
-    ? await page
-        .evaluate(
-          `window.nioma.session.setMcp(${JSON.stringify(mcpChatSession.id)}, { mode: 'auto' }).then(() => '')`,
-        )
-        .then(
-          (value) => value as string,
-          (error: Error) => error.message,
-        )
-    : 'no chat session'
+  const mcpGeneralSession = mcpSessions.find((session) => session.scope === 'general')
+  if (!mcpGeneralSession) throw new Error('mcp check needs a general session')
+  const generalMcpError = await page
+    .evaluate(
+      `window.nioma.session.setMcp(${JSON.stringify(mcpGeneralSession.id)}, { mode: 'auto' }).then(() => '')`,
+    )
+    .then(
+      (value) => value as string,
+      (error: Error) => error.message,
+    )
+  if (generalMcpError) throw new Error(`general session should accept MCP: ${generalMcpError}`)
 
   if (mcpSnapshot.servers.length !== 1 || mcpSnapshot.errors.length !== 0) {
     throw new Error(`mcp list should hold one clean server: ${JSON.stringify(mcpSnapshot)}`)
@@ -787,9 +797,6 @@ try {
   }
   if (mcpFile.mcpServers['smoke-mcp']?.command !== 'node') {
     throw new Error(`mcp.json not written in the portable shape: ${JSON.stringify(mcpFile)}`)
-  }
-  if (!chatMcpError.includes('纯对话模式')) {
-    throw new Error(`chat session must refuse MCP, got: ${chatMcpError}`)
   }
   console.log('mcp: ok')
 
@@ -1016,11 +1023,11 @@ try {
     .waitFor({ state: 'detached', timeout: 10_000 })
   console.log('plugins ui: ok')
 
-  const chatSection = page.locator('section.projects').filter({ hasText: 'Chat 会话' })
+  const chatSection = page.locator('section.projects').filter({ hasText: '通用会话' })
   // 不靠 Cmd+N（快捷键本身是另一条测试用例的断言）：直接用分区标题里的 +。
   await chatSection.waitFor({ timeout: 10_000 })
   if ((await chatSection.locator('.project-item').count()) === 0) {
-    await chatSection.getByRole('button', { name: '+', exact: true }).click()
+    await chatSection.getByRole('button', { name: '新建对话', exact: true }).click()
   }
   await chatSection.locator('.project-item').first().waitFor({ timeout: 10_000 })
   const recentRows = () => chatSection.locator('.session-groups > ul.project-list > .project-item')
@@ -1059,7 +1066,7 @@ try {
     throw new Error('archived active session lost its highlight')
   }
   const archivedInStore = (await page.evaluate(
-    '(async () => (await window.nioma.session.list()).filter((s) => s.mode === "chat" && s.archived === true))()',
+    '(async () => (await window.nioma.session.list()).filter((s) => s.scope === "general" && s.archived === true))()',
   )) as Array<{ id: string }>
   if (archivedInStore.length !== 1) throw new Error('manual archive did not persist')
   const archivedId = archivedInStore[0]?.id ?? ''
@@ -1093,7 +1100,7 @@ try {
   // 冒烟没有可用的模型 Key，跑不出 Pi transcript，所以这里验证的是反面：
   // 通道真实注册、参数校验生效，且不会悄悄建出一个空副本。
   const emptyForkSession = (await page.evaluate(
-    '(async () => (await window.nioma.session.list()).find((s) => s.mode === "chat"))()',
+    '(async () => (await window.nioma.session.list()).find((s) => s.scope === "general"))()',
   )) as { id: string } | undefined
   if (!emptyForkSession) throw new Error('fork check needs a chat session')
   const forkFailure = (await page.evaluate(
@@ -1149,11 +1156,11 @@ try {
   // --- 会话星标：纯标记，不改变位置 --------------------------------------
   // 列表顺序只有一种（最近活动在前）；星标只是第二行的一个记号，不动顺序也不动归档。
   if ((await recentRows().count()) < 2) {
-    await chatSection.getByRole('button', { name: '+', exact: true }).click()
+    await chatSection.getByRole('button', { name: '新建对话', exact: true }).click()
     await page.waitForFunction(
       () => {
         const section = [...document.querySelectorAll('section.projects')].find((item) =>
-          item.textContent?.includes('Chat 会话'),
+          item.textContent?.includes('通用会话'),
         )
         const rows = section?.querySelectorAll(
           '.session-groups > ul.project-list > .project-item',
@@ -1183,7 +1190,7 @@ try {
     throw new Error(`star must not move the row: ${titlesAfterStar.join(',')}`)
   }
   const starredInStore = (await page.evaluate(
-    '(async () => (await window.nioma.session.list()).filter((s) => s.mode === "chat" && s.starred === true).map((s) => s.id))()',
+    '(async () => (await window.nioma.session.list()).filter((s) => s.scope === "general" && s.starred === true).map((s) => s.id))()',
   )) as string[]
   if (starredInStore.length !== 1) throw new Error('star did not persist')
 
@@ -1201,7 +1208,7 @@ try {
     id: string
     mode: string
   }>
-  const chatBefore = sessionsBefore.filter((session) => session.mode === 'chat').length
+  const chatBefore = sessionsBefore.filter((session) => session.scope === 'general').length
   // 设置项是开关：两个方向各断言一次，不依赖进入这一段时停在哪个视图。
   await clickMenuItem(app, '设置…')
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor({ timeout: 10_000 })
@@ -1227,7 +1234,7 @@ try {
   await page.waitForFunction(
     (expected) => {
       const sections = [...document.querySelectorAll('section.projects')]
-      const chat = sections.find((section) => section.textContent?.includes('Chat 会话'))
+      const chat = sections.find((section) => section.textContent?.includes('通用会话'))
       return chat ? chat.querySelectorAll('.project-name').length === expected : false
     },
     chatBefore + 1,
@@ -1396,7 +1403,14 @@ try {
   await review.getByRole('button', { name: 'Agent', exact: true }).click()
   await review.getByRole('button', { name: '新建项目', exact: true }).click()
   await review.getByText('从已有文件夹创建', { exact: true }).click()
+  // 通用会话激活时不显示项目 Git 控件：用项目行的加号新建绑定该项目的会话。
+  const reviewProjectRow = review.locator('.project-item', { hasText: 'review-project' }).first()
+  await reviewProjectRow.hover()
+  await reviewProjectRow
+    .getByRole('button', { name: '新建项目会话：review-project', exact: true })
+    .click()
   const bar = review.locator('.git-statusbar')
+  await bar.waitFor({ timeout: 10_000 })
   const todosButton = bar.getByRole('button', { name: '待办', exact: true })
   await todosButton.click()
   await review.getByRole('tab', { name: '待办', selected: true }).waitFor()

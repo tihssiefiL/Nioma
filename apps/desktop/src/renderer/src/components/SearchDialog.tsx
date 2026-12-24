@@ -92,10 +92,13 @@ export function SearchDialog(): React.JSX.Element | null {
   const hits = result?.hits ?? []
 
   function pick(hit: SessionSearchHit): void {
-    // 同步切换模式、项目与会话：只改 activeId 会被 SessionList 的作用域兜底
+    // 同步切换标签、项目与会话：只改 activeId 会被 SessionList 的作用域兜底
     // 立即拉回原项目，跨项目结果点了又跳回原会话。
-    setMode(hit.mode)
-    setActiveProject(hit.mode === 'agent' && hit.projectId ? hit.projectId : null)
+    // A3 起标签由会话范围决定：general 在 Chat 标签，项目会话在 Agent 标签。
+    const general = (hit.scope ?? (hit.mode === 'chat' ? 'general' : 'project')) === 'general'
+    setMode(general ? 'chat' : 'agent')
+    // 通用会话不绑定项目：切到它不把 Agent 标签选中的项目搅掉。
+    if (!general && hit.projectId) setActiveProject(hit.projectId)
     setActiveId(hit.sessionId)
     setFocusTurn(hit.turnId)
     setOpen(false)

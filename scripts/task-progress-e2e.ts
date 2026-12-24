@@ -66,6 +66,8 @@ let app = await electron.launch({ args: [entry], env })
 try {
   const page = await app.firstWindow()
   await page.waitForLoadState('domcontentloaded')
+  // A3：首装默认在 Chat 标签；切到 Agent 标签才回到预置的项目会话（步骤工具只在项目会话注册）。
+  await page.getByRole('button', { name: 'Agent', exact: true }).click()
   await page.getByText('文件与命令工具已启用').waitFor({ timeout: 30_000 })
 
   const prompt =

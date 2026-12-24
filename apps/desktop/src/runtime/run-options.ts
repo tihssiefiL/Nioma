@@ -20,6 +20,8 @@ export function buildRunOptions(payload: RuntimePayloadMap['startRun']): AgentRu
     attachments: payload.attachments,
     context: payload.context,
     mode: payload.mode,
+    scope: payload.scope,
+    tools: payload.tools,
     mcp: payload.mcp,
     planApproval: payload.planApproval,
     rolePrompt: payload.rolePrompt,

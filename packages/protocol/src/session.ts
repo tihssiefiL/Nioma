@@ -4,7 +4,7 @@ import type { AttachmentInfo } from './attachment'
 import type { PickedElementRef } from './page'
 import type { SelectionQuote } from './quote'
 import type { InteractionSource, RemoteApprovalDevice } from './interaction'
-import type { SessionMode } from './project'
+import type { SessionMode, SessionScope } from './project'
 import type { ToolStep, Usage } from './runtime'
 
 /**
@@ -198,6 +198,17 @@ export const SESSION_IPC = {
   SET_MCP: 'session:setMcp',
   /** 绑定对话显式指定的技能（强信号，非白名单）；仅 Agent 会话，下一轮生效。 */
   SET_SKILL_PINS: 'session:setSkillPins',
+  /** 打开通用会话的工作目录（主进程解析路径，不接受渲染层传路径）。 */
+  OPEN_WORKSPACE: 'session:openWorkspace',
+  /** 读取通用会话工作目录内的文本文件（报告预览用，只读、限大小、限目录内）。 */
+  READ_WORKSPACE_FILE: 'session:readWorkspaceFile',
+  /** 列出通用会话工作目录内的文件（报告等产物入口）。 */
+  LIST_WORKSPACE_FILES: 'session:listWorkspaceFiles',
+  /**
+   * 通用会话的工具开关（auto / off）：仅 `general` + agent 会话，空闲时切换，
+   * 持久化后下一轮生效。关闭时同步撤销临时目录授权。
+   */
+  SET_TOOLS: 'session:setTools',
   /** 绑定对话显式指定的插件 id（本会话生效）；仅 Agent 会话，下一轮生效。 */
   SET_PLUGINS: 'session:setPlugins',
   /** 会话级顾问：每轮先由这位专家给建议；null 表示清除。 */
@@ -411,6 +422,8 @@ export interface SessionSearchHit {
   projectId: string
   /** 会话所属模式：跨模式点击结果时同步切换。 */
   mode: SessionMode
+  /** 会话所属范围：跨范围跳转时同步切换。 */
+  scope?: SessionScope
   turnId: string
   field: SearchField
   /** 前后各留一段上下文的片段，换行已折叠成空格。 */
@@ -437,6 +450,8 @@ export interface SessionSearchQuery {
   /** 只搜这个项目；省略表示全部。 */
   projectId?: string
   mode?: SessionMode
+  /** 只搜这个范围；省略表示全部。 */
+  scope?: SessionScope
   /** 总命中上限，省略用默认值。 */
   limit?: number
   /** 每个会话的命中上限，省略用默认值；界面“显示更多”会调大。 */

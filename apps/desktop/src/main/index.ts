@@ -9,6 +9,7 @@ import {
   DEFAULT_UI_SCALE,
   FILE_PUSH,
   formatAccelerator,
+  GRANT_PUSH,
   MEMORY_PUSH,
   PROJECT_PUSH,
   SESSION_PUSH,
@@ -22,6 +23,7 @@ import {
   UI_SCALE_STEP,
   WORKER_PUSH,
   resolveShortcuts,
+  sessionScopeOf,
 } from '@nioma/protocol'
 import type {
   HostRequest,
@@ -36,6 +38,8 @@ import type {
 } from '@nioma/protocol'
 import { installAppMenu } from './app-menu'
 import { registerAgentIpc } from './ipc/agent'
+import { registerGrantIpc } from './ipc/grants'
+import { registerHandoffIpc } from './ipc/handoff'
 import { registerAttachmentIpc } from './ipc/attachments'
 import { registerReferenceIpc } from './ipc/references'
 import { registerProjectIpc } from './ipc/projects'
@@ -74,6 +78,7 @@ import { startScheduledRun } from './services/schedule-runner'
 import { ProjectTodoStore } from './services/project-todo-store'
 import { SessionTaskStore } from './services/session-task-store'
 import { DelegationService } from './services/delegation-service'
+import { delegateAgentsHostResult } from './services/host-delegation'
 import { AnalysisService } from './services/analysis-service'
 import { AnalysisStore } from './services/analysis-store'
 import { ShellHistoryStore } from './services/shell-history-store'
@@ -116,6 +121,11 @@ import { registerPluginIpc } from './ipc/plugin'
 import { cleanSpillDirs, SPILL_MAX_AGE_MS } from './services/tool-governance'
 import { cleanProcessRegistries } from './services/process-registry'
 import { InteractionBroker } from './services/interaction-broker'
+import { SessionDirGrantService } from './services/session-dir-grants'
+import { ProjectHandoffStore } from './services/project-handoff-store'
+import { isInsideBase } from './services/workspace'
+import { runDependencyScan } from './services/dependency-scan-host'
+import { runSystemOperation } from './services/system-operation'
 import { RunSnapshotStore } from './services/run-snapshot'
 import { AttachmentService } from './services/attachment-service'
 import { ReferenceService } from './services/reference-service'
@@ -927,6 +937,46 @@ app.whenReady().then(() => {
   // 后置注入（delegation 建得更早）：让派发的子会话继承父会话的完全自动模式。
   delegation.setInteractions(interactions)
 
+  // 会话级临时目录授权（P0-B1）：只活在内存里，应用重启失效。模型只能发起
+  // 请求，用户在弹层里选择目录后才产生有效授权；撤销时立刻通知运行时。
+  const sessionDirGrants = new SessionDirGrantService({
+    listProjects: () =>
+      projectStore.listProjects().map((project) => ({
+        id: project.id,
+        name: project.name,
+        root: project.root,
+        ...(project.archived !== undefined ? { archived: project.archived } : {}),
+      })),
+    emit: (event) => {
+      if (event.type === 'requested') pushToRenderers(GRANT_PUSH.REQUESTED, event.request)
+      else if (event.type === 'settled') {
+        pushToRenderers(GRANT_PUSH.SETTLED, {
+          id: event.id,
+          sessionId: event.sessionId,
+          decision: event.decision,
+        })
+      } else pushToRenderers(GRANT_PUSH.CHANGED, { sessionId: event.sessionId })
+    },
+    revokeInRuntime: (sessionId, grantIds) => {
+      void runtime.revokeGrants(sessionId, grantIds)
+    },
+  })
+
+  // 项目转交的结构化记录（ProjectHandoff）：存在通用会话自己的工作目录；
+  // 项目身份由主进程按最新项目登记表补全，转交弹层按项目 ID 精确匹配。
+  const projectHandoffs = new ProjectHandoffStore({
+    listProjects: () =>
+      projectStore.listProjects().map((project) => ({
+        id: project.id,
+        name: project.name,
+        root: project.root,
+      })),
+    // 写入前复核：目标目录必须落在本会话当前有效的目录授权里（依赖扫描用的根
+    // 也是从这些授权里来的），模型不能随手填一个路径把内容关联到别的项目。
+    isRootAuthorized: (sessionId, realRoot) =>
+      sessionDirGrants.active(sessionId).some((grant) => isInsideBase(realRoot, grant.root)),
+  })
+
   // 外部接管：WorkerService 不依赖 MCP，HTTP 服务只是薄适配层。
   workerService = new WorkerService({
     configStore: workerConfigStore,
@@ -1143,6 +1193,106 @@ app.whenReady().then(() => {
         await pageService.close(sessionId, pageId)
         return pageService.currentState(sessionId)
       }
+      case 'requestDirectoryGrant': {
+        const { sessionId, runId, purpose, mode, scope, files } = request.payload
+        return sessionDirGrants.request({
+          sessionId,
+          runId,
+          purpose,
+          ...(mode ? { mode } : {}),
+          ...(scope ? { scope } : {}),
+          ...(files ? { files } : {}),
+        })
+      }
+      case 'systemOperation': {
+        const { sessionId, runId, ...operation } = request.payload
+        return runSystemOperation(
+          { sessionId, runId, ...operation },
+          {
+            approve: async (approval) => {
+              // 一次性审批：noAuto 让 broker 跳过完全自动模式与会话级允许列表，
+              // 签名里带 approvalId，下一次操作不会命中旧许可（禁止重放）。
+              const answer = (await interactions.handleHostRequest({
+                kind: 'request',
+                id: approval.approvalId,
+                method: 'approval',
+                payload: {
+                  sessionId: approval.sessionId,
+                  runId: approval.runId,
+                  toolName: 'system_operation',
+                  command: `${approval.executable} ${approval.args.join(' ')}`,
+                  cwd: approval.executable,
+                  signature: `system-operation:${approval.approvalId}`,
+                  rule: {
+                    id: 'system-operation',
+                    title: approval.action === 'install' ? '安装软件包' : '启动系统服务',
+                    reason: approval.summary,
+                  },
+                  preview: [approval.summary],
+                  timeoutMs: 120_000,
+                  noAuto: true,
+                },
+              })) as { decision?: string; source?: string }
+              if (answer?.decision === 'once') return 'approved'
+              if (answer?.source === 'timeout') return 'timeout'
+              if (answer?.source === 'cancelled') return 'cancelled'
+              return 'denied'
+            },
+          },
+        )
+      }
+      case 'dependencyScan':
+        return runDependencyScan(request.payload, {
+          grants: sessionDirGrants,
+          assertReportWritable: (paths) => {
+            // 报告写入本会话工作目录；若该目录被登记为项目，Chat 仍然最多只读。
+            const decision = sessionDirGrants.checkWriteProtection({
+              paths,
+              operation: 'create',
+            })
+            if (!decision.allowed) {
+              throw new Error(decision.message ?? '目标受已登记项目保护，拒绝写入')
+            }
+          },
+        })
+      case 'projectHandoff': {
+        const { sessionId, ...input } = request.payload
+        try {
+          const handoff = projectHandoffs.record(sessionId, input)
+          return { ok: true, handoff }
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          }
+        }
+      }
+      case 'projectWriteCheck': {
+        // 写入前复核（B1.1）：裁决在主进程按最新项目登记表做出——目录先获写
+        // 授权、之后才被导入为项目时，下一次写入会在这里被拒。
+        const { sessionId, operation, paths } = request.payload
+        const session = projectStore.getSession(sessionId)
+        const ownProjectId =
+          session && session.mode === 'agent' && sessionScopeOf(session) === 'project'
+            ? session.projectId
+            : undefined
+        const decision = sessionDirGrants.checkWriteProtection({
+          paths: Array.isArray(paths) ? paths : [],
+          operation,
+          ...(ownProjectId ? { ownProjectId } : {}),
+        })
+        if (decision.allowed) return { allowed: true }
+        return {
+          allowed: false,
+          ...(decision.message ? { message: decision.message } : {}),
+          projects: decision.hits.map((hit) => ({
+            id: hit.project.id,
+            name: hit.project.name,
+            root: hit.realRoot,
+            relation: hit.relation,
+          })),
+        }
+      }
       case 'approval':
       case 'askUser':
       case 'planApproval':
@@ -1163,7 +1313,7 @@ app.whenReady().then(() => {
       case 'taskClear':
         return handleTaskTool(request)
       case 'delegateAgents':
-        return delegation.delegate(request.payload)
+        return delegateAgentsHostResult(delegation, request.payload)
     }
   })
   runtime.onEvent((event) => {
@@ -1242,10 +1392,13 @@ app.whenReady().then(() => {
     if (event.type === 'run.finished') {
       // Nothing may keep waiting on a dialog after its run ended.
       interactions.cancelRun(event.runId)
+      // 本轮（turn scope）的临时目录授权随轮次结束失效；挂起的授权请求按取消处理。
+      sessionDirGrants.cancelRun(event.runId)
       // 子会话的完成要先把结果交给等待中的父会话，再落盘这一轮。
       delegation.handleRunFinished(event)
       const sessionId = runSessions.get(event.runId)
       runSessions.delete(event.runId)
+      if (sessionId) sessionDirGrants.expireTurn(sessionId, event.runId)
       // Unknown runs have no session to attribute. 'default' is deletable
       // now, so dropping the turn-end beats writing into a phantom log.
       // 定时任务的那一轮也要结算，否则记录会永远停在“运行中”。
@@ -1383,6 +1536,7 @@ app.whenReady().then(() => {
     queueEvent,
     consultExpert,
     pluginManager,
+    sessionDirGrants,
   )
   const terminalService = new TerminalService({
     getTabLimits: () => uiPrefsStore.get().terminalTabLimits,
@@ -1480,6 +1634,8 @@ app.whenReady().then(() => {
   })
   registerAttachmentIpc(attachmentService, projectStore)
   registerReferenceIpc(referenceService, projectStore)
+  registerGrantIpc(sessionDirGrants)
+  registerHandoffIpc(projectHandoffs)
   registerSessionIpc(
     sessionLog,
     projectStore,
@@ -1493,6 +1649,7 @@ app.whenReady().then(() => {
     sessionRunning,
     pageService,
     (sessionId) => analysisService.isRunning(sessionId),
+    sessionDirGrants,
   )
   // 定时任务：只在应用运行时触发，触发的是普通 Agent 轮次（授权仍来自项目）。
   const scheduler = new Scheduler({

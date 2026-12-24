@@ -1,13 +1,12 @@
-import { atom } from 'jotai'
+import { atom, type Getter, type Setter } from 'jotai'
 import { atomWithStorage } from 'jotai/utils'
-import type { McpSessionChoice, SessionInfo, SessionMode } from '@nioma/protocol'
+import type { McpSessionChoice, SessionInfo, SessionMode, SessionScope } from '@nioma/protocol'
 import { updateSessionChat } from './chat-atoms'
 import { draftsAtom } from './ui-atoms'
 import { newDraftKey, persistDraft } from '../lib/composer-drafts'
 import { markLoaded } from '../lib/chat-reducer'
-import { pickActiveProject } from '../lib/project-groups'
 import { startupSelection } from '../lib/startup-restore'
-import { activeProjectIdAtom } from './project-atoms'
+import { activeProjectIdAtom, projectsAtom } from './project-atoms'
 import { draftPluginPinsAtom } from './plugin-atoms'
 
 export const sessionsAtom = atom<SessionInfo[]>([])
@@ -28,10 +27,10 @@ export const expandedSessionParentsAtom = atomWithStorage<string[]>(
 )
 export const activeSessionIdAtom = atom<string | null>(null)
 
-/** Sidebar top-left switch: Agent (project-bound, tools) vs Chat (pure talk).
- *  初值来自 preload 首帧带下来的视图记忆：上次停在 Chat 就回到 Chat，
- *  否则启动后第一眼会被强制拽回 Agent，模式也得自己再切一次。 */
-export const modeAtom = atom<SessionMode>(startupSelection()?.mode ?? 'agent')
+/** Sidebar top-left switch: Agent（项目 + 当前项目会话）vs Chat（通用会话）。
+ *  初值来自 preload 首帧带下来的视图记忆：上次停在 Chat 就回到 Chat；
+ *  首次安装没有记忆时默认落在 Chat（无项目也能直接开始对话）。 */
+export const modeAtom = atom<SessionMode>(startupSelection()?.mode ?? 'chat')
 
 /** Inline hint shown under the session header (e.g. agent without a project). */
 export const sessionHintAtom = atom<string | null>(null)
@@ -66,31 +65,36 @@ export const draftSkillPinsAtom = atom<string[]>([])
  */
 export const draftExpertAtom = atom<string | null>(null)
 
-/** Single creation path for the sidebar "+" and Cmd/Ctrl+N. Agent sessions
- *  must bind a project; chat sessions never do. Returns the new session so
- *  callers (e.g. first-send auto-create) can address it directly. */
-export const createSessionAtom = atom(null, async (get, set): Promise<SessionInfo | null> => {
-  const mode = get(modeAtom)
-  let projectId = ''
-  if (mode === 'agent') {
-    const projects = await window.nioma.projects.list()
-    // 归档项目不在侧栏最近列表，新会话不该默默落到里面去。
-    projectId = get(activeProjectIdAtom) ?? pickActiveProject(projects)?.id ?? ''
-    if (!projectId) {
-      set(sessionHintAtom, 'Agent 会话必须绑定项目：先在左侧「项目」区点 + 导入目录')
-      return null
-    }
-  }
+/** 创建请求的核心三要素：模式、范围与（项目会话时的）项目 ID。 */
+interface CreateSessionRequest {
+  mode: SessionMode
+  scope: SessionScope
+  projectId?: string
+}
+
+/**
+ * 三个创建入口（通用助手 / 项目会话 / Chat）共用的一条落盘路径：带上首轮前的
+ * 草稿，创建后刷新列表、选中新会话，并把「新对话」草稿迁移到新会话的桶里。
+ */
+async function createSessionWith(
+  get: Getter,
+  set: Setter,
+  request: CreateSessionRequest,
+): Promise<SessionInfo | null> {
+  const { mode, scope, projectId } = request
   try {
     set(sessionHintAtom, null)
-    const draft = get(draftChannelAtom)[mode]
-    const draftMcp = get(draftMcpAtom)[mode]
+    // 首轮前的草稿按标签分桶：通用（Chat）与项目（Agent）各自记一份。
+    const draftTab: SessionMode = scope === 'general' ? 'chat' : 'agent'
+    const draft = get(draftChannelAtom)[draftTab]
+    const draftMcp = get(draftMcpAtom)[draftTab]
     const draftPins = get(draftSkillPinsAtom)
     const draftPlugins = get(draftPluginPinsAtom)
     const draftExpert = get(draftExpertAtom)
     const session = await window.nioma.session.create({
       mode,
-      projectId: projectId || undefined,
+      scope,
+      ...(scope === 'project' && projectId ? { projectId } : {}),
       channelId: draft?.channelId,
       modelId: draft?.modelId,
       ...(draftMcp ? { mcp: draftMcp } : {}),
@@ -110,7 +114,7 @@ export const createSessionAtom = atom(null, async (get, set): Promise<SessionInf
     // 「新对话」里已经写好的草稿跟着用户走进这个会话：侧栏 + 和首次发送都经过
     // 这里，否则它会留在那个已经不再显示的桶里，重启后再以一种没人预期的
     // 方式冒出来。
-    const pendingKey = newDraftKey(mode)
+    const pendingKey = newDraftKey(scope, projectId)
     const pendingDraft = get(draftsAtom)[pendingKey] ?? ''
     if (pendingDraft) {
       set(draftsAtom, (previous) => ({
@@ -126,4 +130,56 @@ export const createSessionAtom = atom(null, async (get, set): Promise<SessionInf
     set(sessionHintAtom, cause instanceof Error ? cause.message : '新建会话失败')
     return null
   }
+}
+
+/** 项目行的加号：显式指定项目，不能回退到首个项目或当前活动项目。 */
+export const createProjectSessionAtom = atom(
+  null,
+  async (get, set, projectId: string): Promise<SessionInfo | null> => {
+    // 先切到该项目：新会话建好后，侧栏与对话区都在这个项目的上下文里。
+    set(modeAtom, 'agent')
+    set(activeProjectIdAtom, projectId)
+    return createSessionWith(get, set, {
+      mode: 'agent',
+      scope: 'project',
+      projectId,
+    })
+  },
+)
+
+/**
+ * 当前标签选中的项目：必须仍在项目列表里。
+ *
+ * 新建项目会话只认它，不回退到首个项目，也不用「记忆里的项目 ID」。
+ */
+async function resolveCreateProjectId(get: Getter): Promise<string | null> {
+  const selected = get(activeProjectIdAtom)
+  if (!selected) return null
+  const known = get(projectsAtom)
+  const list =
+    known.length > 0
+      ? known
+      : await Promise.resolve()
+          .then(() => window.nioma.projects.list())
+          .catch(() => [])
+  return list.some((project) => project.id === selected) ? selected : null
+}
+
+/**
+ * 统一的新建动作：侧栏「＋」、菜单与 ⌘N / Ctrl+N 共用。
+ *
+ * - Chat 标签：固定新建通用助手（general + agent + 工具自动），不受记忆的项目 ID 影响；
+ * - Agent 标签：绑定当前选中的项目；没有有效项目时不静默选首个项目，
+ *   只给出提示，由界面展示「导入项目」与「切到 Chat」入口。
+ */
+export const createSessionAtom = atom(null, async (get, set): Promise<SessionInfo | null> => {
+  if (get(modeAtom) === 'chat') {
+    return createSessionWith(get, set, { mode: 'agent', scope: 'general' })
+  }
+  const projectId = await resolveCreateProjectId(get)
+  if (!projectId) {
+    set(sessionHintAtom, '先在左侧导入并选择项目；也可以切到 Chat 新建通用对话。')
+    return null
+  }
+  return createSessionWith(get, set, { mode: 'agent', scope: 'project', projectId })
 })

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai'
-import { collectChildSessionIds, type SessionInfo } from '@nioma/protocol'
-import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
+import { collectChildSessionIds, sessionScopeOf, type SessionInfo } from '@nioma/protocol'
+import { activeProjectIdAtom, addProjectAtom, projectsAtom } from '../atoms/project-atoms'
 import { analysisStartOpenAtom } from '../atoms/app-view-atoms'
 import { evictSessionChat } from '../atoms/chat-atoms'
 import { dropComposerDraftAtom, draftsAtom } from '../atoms/ui-atoms'
@@ -15,11 +15,13 @@ import {
 } from '../atoms/session-atoms'
 import { subscribeAgentEvents } from '../lib/agent-events'
 import { newDraftKey } from '../lib/composer-drafts'
+import { scopeOfTab } from '../lib/session-tab'
 import { formatRelativeTime } from '../lib/relative-time'
 import {
   countChildrenByParent,
   groupSessions,
   parentsWithBusyChildren,
+  sessionInScope,
   visibleSessionRows,
 } from '../lib/session-order'
 import { resolveRestoredSession } from '../lib/startup-restore'
@@ -128,11 +130,14 @@ export function SessionList(): React.JSX.Element {
   const setActiveId = useSetAtom(activeSessionIdAtom)
   const selectionMemory = useAtomValue(selectionMemoryAtom)
   const mode = useAtomValue(modeAtom)
+  const setMode = useSetAtom(modeAtom)
   const hint = useAtomValue(sessionHintAtom)
   const createSession = useSetAtom(createSessionAtom)
+  const addProject = useSetAtom(addProjectAtom)
   const dropComposerDraft = useSetAtom(dropComposerDraftAtom)
   const activeProjectId = useAtomValue(activeProjectIdAtom)
   const projects = useAtomValue(projectsAtom)
+  const activeProject = projects.find((item) => item.id === activeProjectId) ?? null
   /** 是否在“归档视图”：归档列表铺满整个会话区，带返回入口。 */
   const [archiveView, setArchiveView] = useState(false)
   const [analysisOpen, setAnalysisOpen] = useAtom(analysisStartOpenAtom)
@@ -151,17 +156,23 @@ export function SessionList(): React.JSX.Element {
   const [expandedParents, setExpandedParents] = useAtom(expandedSessionParentsAtom)
   const expandedParentSet = new Set(expandedParents)
   // 启动时如果「新对话」里还留有没发出去的草稿，就停在这个空状态：那份输入
-  // 必须出现在用户能看见的输入框里，而不是被自动选中的最新会话盖住。只在挂载
-  // 时算一次；之后用户点什么会话就听用户的。草稿在模块初始化时就由主进程的
-  // bootstrap 水合好了，这里读到的是磁盘上的真实内容。
+  // 必须出现在用户能看见的输入框里，而不是被自动选中的最新会话盖住。
+  // 按当前标签的空白草稿桶（通用 / 项目）各算一次。
   const store = useStore()
-  const [startupNewDraft, setStartupNewDraft] = useState(() =>
-    Boolean(store.get(draftsAtom)[newDraftKey('agent')]),
-  )
+  const [startup] = useState(() => {
+    const tab = store.get(modeAtom)
+    const projectId = store.get(activeProjectIdAtom)
+    return {
+      tab,
+      hasDraft: Boolean(store.get(draftsAtom)[newDraftKey(scopeOfTab(tab), projectId)]),
+    }
+  })
+  const startupNewDraft = startup.hasDraft
   // 一旦有会话被选中（用户点的、或刚创建的），这次启动的意图就结束了：
   // 之后删会话仍回到常规的「选中最新一个」行为。
+  const [startupDraftDone, setStartupDraftDone] = useState(false)
   useEffect(() => {
-    if (activeId) setStartupNewDraft(false)
+    if (activeId) setStartupDraftDone(true)
   }, [activeId])
   const indicators = useAtomValue(sessionIndicatorAtom)
   const statusStyle = useAtomValue(sessionStatusStyleAtom)
@@ -173,9 +184,7 @@ export function SessionList(): React.JSX.Element {
     return () => window.clearInterval(timer)
   }, [])
 
-  // Agent sessions live inside their project: switching the project switches
-  // the list. Chat sessions never bind one. 顺序只有一种：最近活动在前
-  // （见 lib/session-order），星标只是标记、不参与排序。
+  // 列表按标签作用域过滤：Chat 标签列所有通用会话，Agent 标签只列当前项目会话。
   const { visible, recent, archived: archivedList } = groupSessions(
     sessions,
     { mode, projectId: activeProjectId },
@@ -206,7 +215,7 @@ export function SessionList(): React.JSX.Element {
   useEffect(() => {
     if (activeId && visible.some((session) => session.id === activeId)) return
     // 启动草稿待发：保持空的新对话，不自动选会话（用户自己点会话时 activeId 已非空）。
-    if (!activeId && startupNewDraft && mode === 'agent') return
+    if (!activeId && startupNewDraft && !startupDraftDone && mode === startup.tab) return
     // 启动时优先恢复上次看的会话；记忆失效（会话被删/不属当前作用域）时
     // 回落到最新一条，与之前的行为一致。
     const project = activeProjectId
@@ -225,6 +234,8 @@ export function SessionList(): React.JSX.Element {
   }, [mode, activeProjectId, sessions, projects, selectionMemory])
 
   async function create(): Promise<void> {
+    // 顶部「＋ 新对话」、菜单与 ⌘N 共用一个创建动作：Chat 下建通用助手，
+    // Agent 下建当前选中项目的会话；无有效项目时只给提示，不静默选首个项目。
     await createSession()
   }
 
@@ -334,12 +345,23 @@ export function SessionList(): React.JSX.Element {
     // 级联范围与主进程同一套判定（`collectChildSessionIds`）：弹窗说的数量必须
     // 就是实际会删掉的数量。
     const children = collectChildSessionIds(sessions, id)
+    // 通用会话的产物目录（workspaces/general/<id>/）只属于它自己，删除时会一并清理；
+    // 用户授权过的目录永远不会被删除。
+    const removedSessions = sessions.filter(
+      (session) => session.id === id || children.includes(session.id),
+    )
+    const hasGeneralArtifacts = removedSessions.some(
+      (session) => sessionScopeOf(session) === 'general',
+    )
+    const artifactNote = hasGeneralArtifacts
+      ? ' 通用会话自己的产物目录（报告等，workspaces/general/<id>/）会一并清理；不会动你授权过的任何目录。'
+      : ''
     const ok = await confirm({
       title: children.length > 0 ? `移除会话和它的 ${children.length} 个子会话？` : '移除会话？',
       content:
         children.length > 0
-          ? `「${title}」会从会话列表移除，它名下的 ${children.length} 个子会话（专家评估与任务执行记录）也一并移除；子会话不能单独留下，它们脱离了主会话就只是看不出归属的孤儿行。对话记录文件仍保留在磁盘上，附件和已经改过的项目文件不会被删除，也不会被撤销。`
-          : `「${title}」会从会话列表移除；对话记录文件仍保留在磁盘上，附件也不会被删除。`,
+          ? `「${title}」会从会话列表移除，它名下的 ${children.length} 个子会话（专家评估与任务执行记录）也一并移除；子会话不能单独留下，它们脱离了主会话就只是看不出归属的孤儿行。对话记录文件仍保留在磁盘上，附件和已经改过的项目文件不会被删除，也不会被撤销。${artifactNote}`
+          : `「${title}」会从会话列表移除；对话记录文件仍保留在磁盘上，附件也不会被删除。${artifactNote}`,
       okText: children.length > 0 ? `移除 ${children.length + 1} 个会话` : '移除',
       tone: 'danger',
     })
@@ -358,9 +380,8 @@ export function SessionList(): React.JSX.Element {
       setSessions(list)
       // 主会话被删时，当前打开的可能正是它的某个子会话：一并挑下一条会话。
       if (activeId && removed.includes(activeId)) {
-        const next = list.filter(
-          (session) =>
-            session.mode === mode && (mode === 'chat' || session.projectId === activeProjectId),
+        const next = list.filter((session) =>
+          sessionInScope(session, { mode, projectId: activeProjectId }),
         )[0]
         setActiveId(next?.id ?? null)
       }
@@ -568,19 +589,71 @@ export function SessionList(): React.JSX.Element {
     )
   }
 
+  /** 一组会话行（调用方已决定它属于哪段）：子会话折叠与行视觉一致。 */
+  function renderList(list: SessionInfo[], inArchive: boolean): React.JSX.Element {
+    const rows = visibleRows(list)
+    // 组内连接：子会话行紧跟父行（nestChildren 保证顺序）。只给同一组里的
+    // 子会话画树线，孤立子项（父行不在本段）不跨组连线。
+    const connectedChildIds = new Set<string>()
+    const lastChildIds = new Set<string>()
+    const groupLastIds = new Set<string>()
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index]
+      if (!row || row.origin === 'child' || (childCounts.get(row.id) ?? 0) === 0) continue
+      const children: SessionInfo[] = []
+      for (let next = index + 1; next < rows.length; next += 1) {
+        const candidate = rows[next]
+        if (candidate?.origin === 'child' && candidate.parentSessionId === row.id) {
+          children.push(candidate)
+        } else {
+          break
+        }
+      }
+      const last = children.at(-1)
+      if (!last) {
+        // 折叠（或子会话不在此段）：主行自己就是组尾，分割线在主行下方。
+        groupLastIds.add(row.id)
+        continue
+      }
+      for (const child of children) connectedChildIds.add(child.id)
+      lastChildIds.add(last.id)
+      groupLastIds.add(last.id)
+    }
+
+    return (
+      <ul className="project-list">
+        {rows.map((session) => {
+          const classes = [rowClassName(session)]
+          if (connectedChildIds.has(session.id)) classes.push('tree-child')
+          if (lastChildIds.has(session.id)) classes.push('is-last-child')
+          if (groupLastIds.has(session.id)) classes.push('group-last')
+          return (
+            <li key={session.id} className={classes.join(' ')}>
+              {renderRowContent(session, inArchive)}
+              {/* 有子会话的组只画一条更清楚的底部分割线。 */}
+              {groupLastIds.has(session.id) ? (
+                <span className="session-group-divider" aria-hidden="true" />
+              ) : null}
+            </li>
+          )
+        })}
+      </ul>
+    )
+  }
+
   const emptyText =
-    mode === 'agent' && projects.length === 0
-      ? '还没有项目：在上方「项目」区点 + 导入目录。'
-      : mode === 'agent'
-        ? '这个项目还没有会话。'
-        : '还没有会话。'
+    mode === 'chat'
+      ? '还没有会话。点右上角 + 新建通用对话，无需导入项目。'
+      : projects.length === 0
+        ? '还没有项目。导入一个本地项目开始，或者切到 Chat 直接提问。'
+        : '这个项目还没有会话。点右上角 + 新建项目会话。'
 
   return (
     <section className="projects">
       <header className="projects-header">
-        <span>{mode === 'agent' ? 'Agent 会话' : 'Chat 会话'}</span>
+        <span>{mode === 'agent' ? '项目会话' : '通用会话'}</span>
         <div className="projects-header-actions">
-          {mode === 'agent' ? (
+          {mode === 'agent' && projects.length > 0 ? (
             <Tooltip label="需求分析：多位专家评估后汇总成实施计划">
               <button
                 type="button"
@@ -594,7 +667,13 @@ export function SessionList(): React.JSX.Element {
               </button>
             </Tooltip>
           ) : null}
-          <button type="button" className="ghost" onClick={() => void create()} title="新建会话 (⌘N)">
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => void create()}
+            title="新建对话 (⌘N)"
+            aria-label="新建对话"
+          >
             +
           </button>
         </div>
@@ -640,13 +719,7 @@ export function SessionList(): React.JSX.Element {
             {archivedList.length === 0 ? (
               <p className="muted projects-empty">归档里还没有会话。</p>
             ) : (
-              <ul className="project-list">
-                {visibleRows(archivedList).map((session) => (
-                  <li key={session.id} className={rowClassName(session)}>
-                    {renderRowContent(session, true)}
-                  </li>
-                ))}
-              </ul>
+              renderList(archivedList, true)
             )}
           </div>
         </>
@@ -659,6 +732,16 @@ export function SessionList(): React.JSX.Element {
               或者，发起一次需求分析
             </button>
           ) : null}
+          {mode === 'agent' && projects.length === 0 ? (
+            <div className="empty-actions">
+              <button type="button" className="link-button" onClick={() => void addProject()}>
+                导入项目
+              </button>
+              <button type="button" className="link-button" onClick={() => setMode('chat')}>
+                切到 Chat
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : (
         <div className="session-groups">
@@ -668,14 +751,15 @@ export function SessionList(): React.JSX.Element {
                 ? '最近列表是空的，旧对话收在下方「归档」里。'
                 : '还没有可以显示的会话。'}
             </p>
+          ) : mode === 'agent' ? (
+            <section className="session-scope-group" role="group" aria-label="项目会话">
+              <div className="session-scope-title">
+                {activeProject ? `项目 · ${activeProject.name}` : '项目会话'}
+              </div>
+              {renderList(recent, false)}
+            </section>
           ) : (
-            <ul className="project-list">
-              {visibleRows(recent).map((session) => (
-                <li key={session.id} className={rowClassName(session)}>
-                  {renderRowContent(session, false)}
-                </li>
-              ))}
-            </ul>
+            renderList(recent, false)
           )}
         </div>
       )}

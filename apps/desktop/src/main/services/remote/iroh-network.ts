@@ -43,6 +43,8 @@ export interface IrohConn {
 export interface IrohEndpointHandle {
   endpointId: string
   ticket: string
+  /** 读取当前 ticket（直连地址与中继会随网络变化；真实端点提供，省略时沿用 ticket）。 */
+  freshTicket?(): string
   bound: string[]
   accept(): Promise<IrohConn | null>
   /** 可选中继状态读取（真实 iroh 端点提供）。 */
@@ -138,9 +140,11 @@ export async function bindIrohEndpoint(dir: string): Promise<IrohEndpointHandle>
     builder.secretKey(secret)
     builder.alpns([new TextEncoder().encode(IROH_ALPN)])
     const endpoint = await builder.bind()
+    const currentTicket = () => iroh.EndpointTicket.fromAddr(endpoint.addr()).toString()
     return {
       endpointId: endpoint.id().toString(),
-      ticket: iroh.EndpointTicket.fromAddr(endpoint.addr()).toString(),
+      ticket: currentTicket(),
+      freshTicket: currentTicket,
       bound: endpoint.boundSockets(),
       accept: async () => {
         const incoming = await endpoint.acceptNext()
@@ -185,9 +189,24 @@ export class IrohNetwork {
   constructor(private bind: (dir: string) => Promise<IrohEndpointHandle>, private dir: string, private changed: () => void) {}
 
   snapshot(): NetworkStatus {
+    this.refreshTicket()
     return {
       ...this.status,
       ...(this.status.peers ? { peers: this.status.peers.map((peer) => ({ ...peer, path: { ...peer.path } })) } : {}),
+    }
+  }
+
+  /** 直连地址和中继连接会变化，读取快照（含生成配对二维码）前刷新 ticket，避免复用绑定时的旧地址。 */
+  private refreshTicket(): void {
+    const endpoint = this.endpoint
+    if (!endpoint?.freshTicket || !this.status.endpoint) return
+    try {
+      const ticket = endpoint.freshTicket()
+      if (ticket && ticket !== this.status.endpoint.ticket) {
+        this.status = { ...this.status, endpoint: { ...this.status.endpoint, ticket } }
+      }
+    } catch {
+      // 端点关闭或底层暂不可用：保留上一次可用 ticket，后续读取再试。
     }
   }
 

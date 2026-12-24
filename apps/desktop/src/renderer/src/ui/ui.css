@@ -2108,6 +2108,18 @@
   white-space: nowrap;
 }
 
+.ui-switch.composer-tools-switch {
+  position: relative;
+  flex-direction: row-reverse;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+}
+
+.composer-tools-switch .ui-switch-track {
+  margin-top: 0;
+}
+
 .ui-switch .ui-choice-text {
   min-width: 0;
 }

@@ -1,10 +1,11 @@
 import { flushSync } from 'react-dom'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
-import type { ChannelPublic, SelectionRestore } from '@nioma/protocol'
+import { sessionScopeOf, type ChannelPublic, type SelectionRestore } from '@nioma/protocol'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from './atoms/session-atoms'
 import { activeProjectIdAtom, projectsAtom } from './atoms/project-atoms'
 import { selectionMemoryAtom } from './atoms/selection-atoms'
+import { tabOfSession } from './lib/session-tab'
 import { appViewAtom, settingsSectionAtom } from './atoms/app-view-atoms'
 import { startupUpdateAtom, updateBadgeAtom } from './atoms/update-atoms'
 import {
@@ -38,6 +39,7 @@ import { ChatView } from './components/ChatView'
 import { AnalysisFlow } from './components/AnalysisFlow'
 import { pushRuntimeEvent } from './atoms/chat-atoms'
 import { InteractionOverlay } from './components/InteractionOverlay'
+import { DirectoryGrantDialog } from './components/DirectoryGrantDialog'
 import { SearchDialog } from './components/SearchDialog'
 import { RecoveryWizard } from './components/RecoveryWizard'
 import { MessageHost } from './components/MessageHost'
@@ -100,6 +102,13 @@ function SunIcon(): React.JSX.Element {
   )
 }
 
+function sameSessionMemory(
+  a: SelectionRestore['sessionByMode'],
+  b: SelectionRestore['sessionByMode'],
+): boolean {
+  return (a?.agent ?? null) === (b?.agent ?? null) && (a?.chat ?? null) === (b?.chat ?? null)
+}
+
 function MoonIcon(): React.JSX.Element {
   return (
     <svg className="footer-moon"
@@ -136,6 +145,8 @@ export function App(): React.JSX.Element {
   const sessions = useAtomValue(sessionsAtom)
   // 需求分析会话走专用面板：它的「消息」是提案与计划版本，不是普通对话。
   const activeSession = sessions.find((item) => item.id === activeSessionId) ?? null
+  /** 通用会话（不绑定项目）：标题栏的项目任务中心不展示。 */
+  const generalSessionActive = sessionScopeOf(activeSession ?? { mode: 'chat' }) === 'general'
   const taskSoundSettings = useAtomValue(taskSoundSettingsAtom)
   const [taskAlertsMuted, setTaskAlertsMuted] = useAtom(taskAlertsMutedAtom)
   // Event subscriptions live outside React's render cycle; refs keep the
@@ -161,6 +172,14 @@ export function App(): React.JSX.Element {
 
   useEffect(() => {
     void refreshChannels()
+  }, [])
+
+  // 临时目录授权变化（新增 / 撤销 / 过期）时刷新授权清单：会话头部与目录授权弹层
+  // 共用同一个 revision 信号。
+  useEffect(() => {
+    const grants = window.nioma?.grants
+    if (!grants) return
+    return grants.onChanged(() => bumpGrantsRevision())
   }, [])
 
   // 每次打开应用查一次新版本；有的话直接带到「设置 → 关于」——安装包就在那一页，
@@ -226,28 +245,35 @@ export function App(): React.JSX.Element {
     return () => window.clearTimeout(timer)
   }, [sidebarWidth, sidePanelWidth])
 
-  // 视图记忆：模式、当前项目、当前会话变了就写回主进程，下次启动据此恢复。
+  // 视图记忆：标签、当前项目、当前会话变了就写回主进程，下次启动据此恢复。
   useEffect(() => {
     const previous = selectionMemory
     // 空值不覆盖已有记忆：「新对话」空状态、Chat 模式（没有项目）都只是“这次没看它”，
     // 并不意味着用户把上次的目标忘了；写成 null 会让下次启动再也回不去。
+    // 两个标签各自记住会话（sessionByMode）：切到 Chat 不会把 Agent 记住的项目会话洗掉。
+    const remembered = { ...(previous?.sessionByMode ?? {}) }
+    if (activeSessionId && (!activeSession || tabOfSession(activeSession) === mode)) {
+      remembered[mode] = activeSessionId
+    }
     const next: SelectionRestore = {
       mode,
       projectId: activeProjectId ?? previous?.projectId ?? null,
       sessionId: activeSessionId ?? previous?.sessionId ?? null,
+      sessionByMode: remembered,
     }
     if (
       previous &&
       previous.mode === next.mode &&
       previous.projectId === next.projectId &&
-      previous.sessionId === next.sessionId
+      previous.sessionId === next.sessionId &&
+      sameSessionMemory(previous.sessionByMode, next.sessionByMode)
     ) {
       return
     }
     setSelectionMemory(next)
     // 写盘只是尽力而为：失败只影响下次启动能否恢复，不该打断切会话。
     void window.nioma.ui.set({ selection: next }).catch(() => undefined)
-  }, [mode, activeProjectId, activeSessionId, selectionMemory, setSelectionMemory])
+  }, [mode, activeProjectId, activeSessionId, activeSession, selectionMemory, setSelectionMemory])
 
   // 需求分析进入「等你看」的阶段时，侧栏要亮起来：它不走 run.finished，
   // 不注册就完全没有注意力信号。completed 只在没被看到时登记。
@@ -459,7 +485,7 @@ export function App(): React.JSX.Element {
           onChange={setSidebarWidth}
         />
         <div className="titlebar-drag">
-          {mode === 'agent' && activeProjectId && (
+          {mode === 'agent' && activeProjectId && !generalSessionActive && (
             <TaskCenter
               key={activeProjectId}
               projectId={activeProjectId}
@@ -488,7 +514,7 @@ export function App(): React.JSX.Element {
               type="button"
               className={mode === 'chat' ? 'mode active' : 'mode'}
               aria-pressed={mode === 'chat'}
-              title="Chat：纯对话，不执行文件与命令"
+              title="Chat：通用助手，不绑定项目，可直接提问"
               onClick={() => setMode('chat')}
             >
               Chat
@@ -561,6 +587,7 @@ export function App(): React.JSX.Element {
 
       <RecoveryWizard />
       <InteractionOverlay />
+      <DirectoryGrantDialog />
       {!fullViewOpen && <SearchDialog />}
       <MessageHost />
       <NotificationHost />

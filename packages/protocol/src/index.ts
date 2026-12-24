@@ -143,7 +143,7 @@ export type {
   StoreRebuildCandidate,
   StoreRecoveryStatus,
 } from './project'
-export { collectChildSessionIds } from './project'
+export { collectChildSessionIds, sessionScopeOf } from './project'
 export {
   assertGitPreferences,
   DEFAULT_GIT_PREFERENCES,
@@ -250,6 +250,8 @@ export type {
   SessionInfo,
   SessionMode,
   SessionOrigin,
+  SessionScope,
+  SessionToolMode,
 } from './project'
 export { checkDeliverables, MAX_DELIVERABLES, normalizeDeliverablePath } from './deliverable'
 export type {
@@ -636,6 +638,10 @@ export type {
   UsageWeekdayHourBucket,
 } from './usage'
 export * from './disk'
+export * from './grant'
+export * from './system'
+export * from './dependency'
+export * from './handoff'
 export * from './remote'
 export {
   describePluginPermissions,

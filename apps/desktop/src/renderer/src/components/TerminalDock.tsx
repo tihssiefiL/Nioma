@@ -9,6 +9,7 @@ import {
   TERMINAL_RESERVED_TOP,
 } from '@nioma/protocol'
 import type { TerminalProfile, TerminalProfilesResult } from '@nioma/protocol'
+import { sessionScopeOf } from '@nioma/protocol'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
 import { addSessionQuoteDraftAtom } from '../atoms/quote-drafts'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
@@ -96,6 +97,10 @@ export function TerminalDock(): React.JSX.Element | null {
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const activeSessionId = useAtomValue(activeSessionIdAtom)
   const sessions = useAtomValue(sessionsAtom)
+  const activeSession = sessions.find((item) => item.id === activeSessionId) ?? null
+  /** 通用助手会话（不绑项目）：隐藏项目终端。 */
+  const generalActive =
+    activeSession?.mode === 'agent' && sessionScopeOf(activeSession) === 'general'
   const addQuoteDraft = useSetAtom(addSessionQuoteDraftAtom)
   // 选区变化时重绘“引用选中文本”的可用状态（xterm 的选区是命令式状态）。
   const [, setSelectionTick] = useState(0)
@@ -111,13 +116,13 @@ export function TerminalDock(): React.JSX.Element | null {
   useBlockingOverlay(expanded && maximized)
 
   useEffect(() => {
-    if (!projectId || mode !== 'agent') return
+    if (!projectId || mode !== 'agent' || generalActive) return
     void syncProjectTerminals(projectId)
     void window.nioma.terminal
       .profiles()
       .then(setProfiles)
       .catch(() => undefined)
-  }, [projectId, mode])
+  }, [projectId, mode, generalActive])
 
   useEffect(() => {
     const onResize = (): void => setViewportHeight(window.innerHeight)
@@ -156,7 +161,7 @@ export function TerminalDock(): React.JSX.Element | null {
     Math.min(storedHeight, Math.min(TERMINAL_MAX_HEIGHT, viewportHeight - TERMINAL_RESERVED_TOP - 34)),
   )
 
-  if (mode !== 'agent' || !projectId) return null
+  if (mode !== 'agent' || !projectId || generalActive) return null
 
   function beginRename(tab: TerminalTabMeta): void {
     setRenamingId(tab.id)

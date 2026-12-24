@@ -2,6 +2,13 @@
 
 import type {
   AgentSendResult,
+  DirectoryGrantAnswer,
+  DirectoryGrantInfo,
+  DirectoryGrantPickResult,
+  DirectoryGrantPreviewItem,
+  ProjectHandoff,
+  DirectoryGrantRequestView,
+  DirectoryGrantSettled,
   AnalysisAskInput,
   AnalysisBudget,
   AnalysisChangedPush,
@@ -157,6 +164,26 @@ declare global {
       platform: string
       runtimeState(): Promise<{ status: string; pid: number }>
       shortcutState(): Promise<ShortcutState>
+      /** 项目转交的结构化记录（ProjectHandoff）：只读列出，写入只走宿主工具。 */
+      handoffs: {
+        list(sessionId: string): Promise<ProjectHandoff[]>
+      }
+      /** 会话级临时目录授权（P0-B1）。 */
+      grants: {
+        list(sessionId: string): Promise<DirectoryGrantInfo[]>
+        pending(sessionId: string): Promise<DirectoryGrantRequestView[]>
+        revoke(sessionId: string, id: string): Promise<boolean>
+        pick(): Promise<DirectoryGrantPickResult>
+        preview(
+          roots: string[],
+          mode: 'read' | 'write',
+          confirmUnregisteredGit?: boolean,
+        ): Promise<DirectoryGrantPreviewItem[]>
+        respond(id: string, answer: DirectoryGrantAnswer): Promise<boolean>
+        onRequested(listener: (request: DirectoryGrantRequestView) => void): () => void
+        onSettled(listener: (notice: DirectoryGrantSettled) => void): () => void
+        onChanged(listener: (notice: { sessionId: string }) => void): () => void
+      }
       agent: {
         send(
           input: string,
@@ -410,6 +437,11 @@ declare global {
         setSkillPins(sessionId: string, names: string[]): Promise<SessionInfo>
         /** 对话显式指定的插件 id（本会话生效）；仅 Agent 会话，下一轮生效。 */
         setPlugins(sessionId: string, ids: string[]): Promise<SessionInfo>
+        /** 通用会话的工具开关（auto / off）：仅 general + agent 会话，空闲时切换，下一轮生效。 */
+        setTools(sessionId: string, tools: 'auto' | 'off'): Promise<SessionInfo>
+        openWorkspace(sessionId: string): Promise<boolean>
+        readWorkspaceFile(sessionId: string, relativePath: string): Promise<{ path: string; text: string } | null>
+        listWorkspaceFiles(sessionId: string): Promise<Array<{ path: string; size: number; modifiedAt: number }>>
         /** 会话级顾问：null 清除。 */
         setExpert(sessionId: string, expertId: string | null): Promise<SessionInfo>
         /** 手动归档 / 取消归档会话；不改变最后一次活动时间。 */

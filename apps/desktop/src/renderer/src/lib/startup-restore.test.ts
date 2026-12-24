@@ -61,6 +61,31 @@ describe('resolveRestoredSession', () => {
     ).toBe('s2')
   })
 
+  it('restores a general session in the Chat 标签 even when its projectId is empty', () => {
+    expect(
+      resolveRestoredSession({
+        selection: selection({ mode: 'chat', sessionId: 'g1', projectId: null }),
+        sessions: [session('g1', { scope: 'general', projectId: '' }), session('c1', { mode: 'chat', projectId: '' })],
+        scope: { mode: 'chat', projectId: null },
+      }),
+    ).toBe('g1')
+  })
+
+  it('每个标签各自记住会话：优先 sessionByMode[当前标签]', () => {
+    expect(
+      resolveRestoredSession({
+        selection: selection({
+          mode: 'chat',
+          sessionId: 'g1',
+          projectId: null,
+          sessionByMode: { agent: 's2', chat: 'g1' },
+        }),
+        sessions: [session('s2')],
+        scope: { mode: 'agent', projectId: 'p1' },
+      }),
+    ).toBe('s2')
+  })
+
   it('ignores a remembered session from another project', () => {
     expect(
       resolveRestoredSession({

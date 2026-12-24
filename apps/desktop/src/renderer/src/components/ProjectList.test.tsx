@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { getDefaultStore } from 'jotai'
-import type { ProjectInfo } from '@nioma/protocol'
+import type { ProjectInfo, SessionInfo } from '@nioma/protocol'
 import { notificationsAtom } from '../ui'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { sessionsAtom } from '../atoms/session-atoms'
@@ -128,6 +128,59 @@ describe('ProjectList · 归档视图', () => {
 
     await waitFor(() => expect(screen.queryByText('Old')).toBeNull())
     expect(screen.getByText('Demo')).toBeTruthy()
+  })
+})
+
+describe('ProjectList · 项目行加号', () => {
+  it('creates a project session bound to that row, not the active project', async () => {
+    const second: ProjectInfo = { ...project, id: 'p2', name: 'Beta' }
+    const created: SessionInfo = {
+      id: 's-p2',
+      projectId: 'p2',
+      mode: 'agent',
+      scope: 'project',
+      title: '新会话',
+      channelId: 'c1',
+      modelId: 'm1',
+      status: 'idle',
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    const create = vi.fn(async () => created)
+    const list = vi.fn(async () => [created])
+    Object.defineProperty(window, 'nioma', {
+      configurable: true,
+      writable: true,
+      value: {
+        platform: 'win32',
+        projects: {
+          list: vi.fn(async () => [project, second]),
+          onRenamed: vi.fn(() => () => undefined),
+        },
+        session: {
+          create,
+          list,
+          onUpdated: vi.fn(() => () => undefined),
+          onRemoved: vi.fn(() => () => undefined),
+        },
+      },
+    })
+    const store = getDefaultStore()
+    store.set(projectsAtom, [project, second])
+    store.set(activeProjectIdAtom, 'p1')
+    store.set(sessionsAtom, [])
+    store.set(notificationsAtom, [])
+
+    render(<ProjectList />)
+    fireEvent.click(screen.getByRole('button', { name: /新建项目会话：Beta/ }))
+
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: 'agent', scope: 'project', projectId: 'p2' }),
+      ),
+    )
+    await waitFor(() => expect(store.get(activeProjectIdAtom)).toBe('p2'))
+    await waitFor(() => expect(store.get(sessionsAtom).map((item) => item.id)).toContain('s-p2'))
   })
 })
 

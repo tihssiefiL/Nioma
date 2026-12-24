@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { getDefaultStore } from 'jotai'
-import type { ChannelPublic, SessionInfo } from '@nioma/protocol'
+import type { ChannelPublic, ProjectInfo, SessionInfo } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { activePreviewIdAtom } from '../atoms/preview-atoms'
 import { sidePanelTabAtom, draftsAtom, sidePanelCollapsedAtom } from '../atoms/ui-atoms'
@@ -12,6 +12,7 @@ import { FilesTab } from './FilesTab'
 import { sessionChatsAtom } from '../atoms/chat-atoms'
 import { quoteDraftsStoreAtom } from '../atoms/quote-drafts'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
+import { turnQueuesAtom } from '../atoms/turn-queues'
 import { createSessionChat } from '../lib/chat-reducer'
 import * as navigation from './MessageNav'
 import * as toolbar from './ComposerToolbar'
@@ -59,6 +60,13 @@ function channel(): ChannelPublic {
 function installBridge(options: { channels: ChannelPublic[] } = { channels: [channel()] }) {
   const send = vi.fn(async () => ({ runId: 'r1' }))
   const stop = vi.fn(async () => undefined)
+  const setTools = vi.fn(
+    async (sessionId: string, tools: 'auto' | 'off'): Promise<SessionInfo> => ({
+      ...session,
+      id: sessionId,
+      tools,
+    }),
+  )
   Object.defineProperty(window, 'nioma', {
     configurable: true,
     writable: true,
@@ -70,6 +78,7 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
         setChannel: vi.fn(async () => session),
         setMcp: vi.fn(async () => session),
         setSkillPins: vi.fn(async () => session),
+        setTools,
         revert: vi.fn(async () => ({ turnId: 't1', changes: [] })),
         fork: vi.fn(async () => session),
         rewind: vi.fn(async () => ({ turns: [], dropped: 0 })),
@@ -141,7 +150,7 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
       schedule: { onChanged: vi.fn(() => () => undefined) },
     },
   })
-  return { send, stop }
+  return { send, stop, setTools }
 }
 
 beforeEach(() => {
@@ -359,6 +368,115 @@ describe('ChatView composer tool pickers', () => {
     // Chat 无工具：MCP 与技能指定器都不渲染，而不是渲染成禁用态。
     expect(container.querySelector('.mcp-picker')).toBeNull()
     expect(container.querySelector('.skill-picker')).toBeNull()
+  })
+})
+
+describe('ChatView 通用会话工具开关', () => {
+  const general: SessionInfo = {
+    id: 'g1',
+    projectId: '',
+    mode: 'agent',
+    scope: 'general',
+    tools: 'auto',
+    title: '通用助手',
+    channelId: 'ch-1',
+    modelId: 'gpt-x',
+    status: 'idle',
+    createdAt: 1,
+    updatedAt: 1,
+  }
+
+  function renderGeneral(overrides: Partial<SessionInfo> = {}) {
+    const bridge = installBridge()
+    const store = getDefaultStore()
+    const target: SessionInfo = { ...general, ...overrides }
+    store.set(sessionsAtom, [target])
+    store.set(activeSessionIdAtom, target.id)
+    // general 会话在 Chat 标签下展示。
+    store.set(modeAtom, 'chat')
+    store.set(projectsAtom, [])
+    store.set(activeProjectIdAtom, null)
+    bridge.setTools.mockImplementation(async (sessionId, tools) => ({ ...target, id: sessionId, tools }))
+    render(<ChatView />)
+    return { store, setTools: bridge.setTools }
+  }
+
+  it('turns tools off, calls setTools and updates the session in the list', async () => {
+    const { store, setTools } = renderGeneral()
+
+    const toggle = await screen.findByRole('switch', { name: '工具' })
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
+
+    fireEvent.click(toggle)
+
+    await waitFor(() => expect(setTools).toHaveBeenCalledWith('g1', 'off'))
+    await waitFor(() =>
+      expect(store.get(sessionsAtom).find((item) => item.id === 'g1')?.tools).toBe('off'),
+    )
+    await waitFor(() =>
+      expect(toggle.getAttribute('aria-checked')).toBe('false'),
+    )
+    // 关闭后提示仍是同一会话：可在原会话重新开启。
+    expect(await screen.findByText(/工具已关闭 · 纯对话/)).toBeTruthy()
+    fireEvent.click(toggle)
+    await waitFor(() => expect(setTools).toHaveBeenLastCalledWith('g1', 'auto'))
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'))
+    expect(screen.queryByText(/工具已关闭 · 纯对话/)).toBeNull()
+  })
+
+  it('disables the switch while the general session is running', async () => {
+    const { setTools } = renderGeneral({ status: 'running' })
+
+    const toggle = await screen.findByRole('switch', { name: '工具' })
+    expect(toggle.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(toggle)
+    expect(setTools).not.toHaveBeenCalled()
+  })
+
+  it('disables the switch while the session has queued turns', async () => {
+    const { store, setTools } = renderGeneral()
+    act(() => {
+      store.set(turnQueuesAtom, (previous) => ({
+        ...previous,
+        g1: { items: ['再问一句'], paused: false },
+      }))
+    })
+
+    const toggle = await screen.findByRole('switch', { name: '工具' })
+    expect(toggle.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(toggle)
+    expect(setTools).not.toHaveBeenCalled()
+  })
+
+  it('does not show the switch for project sessions', async () => {
+    installBridge()
+    render(<ChatView />)
+
+    await screen.findByPlaceholderText(/输入任务/)
+    expect(screen.queryByRole('switch', { name: '工具' })).toBeNull()
+  })
+
+  it('hides project-only entries for a general session even when a project is active', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    const project: ProjectInfo = {
+      id: 'p1',
+      name: 'Demo',
+      root: '/tmp/demo',
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    store.set(sessionsAtom, [general])
+    store.set(activeSessionIdAtom, 'g1')
+    store.set(modeAtom, 'chat')
+    store.set(projectsAtom, [project])
+    store.set(activeProjectIdAtom, 'p1')
+    render(<ChatView />)
+
+    expect(await screen.findByRole('switch', { name: '工具' })).toBeTruthy()
+    // 自动验收与「存为插件」都依赖当前项目，通用会话不展示。
+    expect(screen.queryByRole('button', { name: /自动验收/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /存为插件/ })).toBeNull()
   })
 })
 
@@ -659,5 +777,97 @@ describe('ChatView attachments', () => {
     fireEvent.change(input, { target: { value: text } })
     fireEvent.click(await screen.findByLabelText('发送'))
     await waitFor(() => expect(send).toHaveBeenCalledWith(text, 's1', [], ['a1']))
+  })
+})
+
+describe('ChatView execution child lock', () => {
+  const parent: SessionInfo = { ...session, id: 'parent-1', title: '主会话' }
+
+  function child(patch: Partial<SessionInfo> = {}): SessionInfo {
+    return {
+      ...session,
+      id: 'child-1',
+      title: '子会话',
+      origin: 'child',
+      parentSessionId: 'parent-1',
+      childWriteScope: 'project-write',
+      ...patch,
+    }
+  }
+
+  it('replaces the whole composer with a hint and a back-to-parent action', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(sessionsAtom, [parent, child()])
+    store.set(activeSessionIdAtom, 'child-1')
+    store.set(draftsAtom, { 'child-1': '未发送的草稿' })
+    const { container } = render(<ChatView />)
+
+    expect(await screen.findByText(/此子会话由主会话派发，不接受追加指令/)).toBeTruthy()
+    // 锁定时不残留任何可聚焦输入、工具栏、发送或拖放入口。
+    expect(container.querySelector('textarea')).toBeNull()
+    expect(container.querySelector('.composer-card')).toBeNull()
+    expect(container.querySelector('.composer-toolbar')).toBeNull()
+    expect(screen.queryByLabelText('发送')).toBeNull()
+    expect(screen.queryByLabelText('停止')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '返回主会话' }))
+    expect(store.get(activeSessionIdAtom)).toBe('parent-1')
+    // 切换会话不会清掉锁定子会话原来的草稿。
+    expect(store.get(draftsAtom)['child-1']).toBe('未发送的草稿')
+  })
+
+  it('uses the generic hint and hides the jump when the parent is gone', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(sessionsAtom, [child({ parentSessionId: 'missing-parent' })])
+    store.set(activeSessionIdAtom, 'child-1')
+    render(<ChatView />)
+
+    expect(await screen.findByText(/此子会话由主会话派发，不接受追加指令/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '返回主会话' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '返回需求分析' })).toBeNull()
+  })
+
+  it('points an analysis execution child back to the analysis flow', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(sessionsAtom, [{ ...parent, flow: 'analysis' }, child()])
+    store.set(activeSessionIdAtom, 'child-1')
+    render(<ChatView />)
+
+    expect(
+      await screen.findByText(/执行子会话不接受追加指令。如需调整任务，请修改执行计划并重新确认。/),
+    ).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '返回需求分析' }))
+    expect(store.get(activeSessionIdAtom)).toBe('parent-1')
+  })
+
+  it('keeps the composer for readonly child sessions with a scoped follow-up hint', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(sessionsAtom, [parent, child({ childWriteScope: 'readonly' })])
+    store.set(activeSessionIdAtom, 'child-1')
+    render(<ChatView />)
+
+    expect(await screen.findByPlaceholderText(/输入任务/)).toBeTruthy()
+    expect(await screen.findByText('追问结果仅保留在当前会话')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '返回主会话' })).toBeNull()
+  })
+
+  it('keeps the stop action while a locked child is running', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(sessionsAtom, [parent, child()])
+    store.set(activeSessionIdAtom, 'child-1')
+    const chat = createSessionChat()
+    chat.loaded = true
+    chat.status = 'streaming'
+    store.set(sessionChatsAtom, new Map([['child-1', chat]]))
+    render(<ChatView />)
+
+    const stop = await screen.findByRole('button', { name: '停止运行' })
+    fireEvent.click(stop)
+    await waitFor(() => expect(window.nioma.agent.stop).toHaveBeenCalledWith('child-1'))
   })
 })

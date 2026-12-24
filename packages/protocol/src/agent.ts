@@ -7,13 +7,28 @@ import type { PluginRunConfig } from './plugin'
 import type { SkillMeta } from './skill'
 import type { SessionTaskItem, TodoItem } from './session'
 
-export type AgentGrantSource = 'project' | 'session-attachment' | 'session-reference'
+export type AgentGrantSource =
+  | 'project'
+  | 'session-attachment'
+  | 'session-reference'
+  | 'general-workspace'
+  /** 会话级临时目录授权（P0-B1）：内存状态，可撤销 / 过期。 */
+  | 'session-temporary'
 
 export interface AgentGrant {
   root: string
   mode: 'read' | 'write'
   /** Attachment roots stay separate from project roots in the runtime sandbox. */
   source?: AgentGrantSource
+  /** 临时授权的稳定 id；运行时每次访问按它判断是否已被撤销 / 过期。 */
+  grantId?: string
+  /** 过期时间（epoch ms）；缺省不过期（项目 / 附件等长期授权）。 */
+  expiresAt?: number
+  /**
+   * 限定文件集合（相对 root 的固定文件名，例如 package.json / bun.lock）。
+   * 存在时只能访问这些文件，不能读同一目录下的其他文件。
+   */
+  files?: string[]
 }
 
 /**

@@ -20,6 +20,7 @@ import {
   previewTabsAtom,
   prunePreviewTabsAtom,
   referencePreviewTab,
+  workspacePreviewTab,
 } from '../atoms/preview-atoms'
 import { panelDrag } from '../lib/composer-files'
 import { subscribeAgentEvents } from '../lib/agent-events'
@@ -83,6 +84,8 @@ export function ConversationFiles(): React.JSX.Element {
   const createSession = useSetAtom(createSessionAtom)
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([])
   const [generated, setGenerated] = useState<FileNode[]>([])
+  /** 通用会话工作目录里的产物（报告等）：只读取列出，内容由预览按需读取。 */
+  const [workspaceFiles, setWorkspaceFiles] = useState<Array<{ path: string; size: number; modifiedAt: number }>>([])
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [refreshAt, setRefreshAt] = useState(0)
   const [loading, setLoading] = useState(false)
@@ -109,6 +112,10 @@ export function ConversationFiles(): React.JSX.Element {
       : null
   const activeGeneratedPath =
     activeTab?.kind === 'generated' && activeTab.sessionId === activeSessionId
+      ? (activeTab.path ?? null)
+      : null
+  const activeWorkspacePath =
+    activeTab?.kind === 'workspace' && activeTab.sessionId === activeSessionId
       ? (activeTab.path ?? null)
       : null
 
@@ -162,6 +169,7 @@ export function ConversationFiles(): React.JSX.Element {
       // 没有会话：列表清空，但各会话自己的预览标签保留（切回该会话时还在）。
       setAttachments([])
       setGenerated([])
+      setWorkspaceFiles([])
       setReferences([])
       setRefTrees({})
       setRefExpanded(new Set())
@@ -174,11 +182,15 @@ export function ConversationFiles(): React.JSX.Element {
       window.nioma.attachments.list(activeSessionId),
       window.nioma.attachments.generatedTree(activeSessionId),
       window.nioma.references.list(activeSessionId),
+      typeof window.nioma.session.listWorkspaceFiles === 'function'
+        ? window.nioma.session.listWorkspaceFiles(activeSessionId).catch(() => [])
+        : Promise.resolve([]),
     ])
-      .then(([items, nodes, refs]) => {
+      .then(([items, nodes, refs, workFiles]) => {
         if (cancelled) return
         setAttachments(items)
         setGenerated(nodes)
+        setWorkspaceFiles(workFiles)
         setReferences(refs)
         setLoading(false)
         // 列表就是存活事实：被删附件、被撤销的生成文件对应的标签必须跟着消失。
@@ -191,6 +203,10 @@ export function ConversationFiles(): React.JSX.Element {
           }
           if (tab.kind === 'generated') {
             return tab.sessionId !== activeSessionId || generatedPaths.has(tab.path ?? '')
+          }
+          if (tab.kind === 'workspace') {
+            const paths = new Set(workFiles.map((file) => file.path))
+            return tab.sessionId !== activeSessionId || paths.has(tab.path ?? '')
           }
           if (tab.kind === 'reference') {
             // 引用记录被移除才关标签；目标暂时不可读时保留标签，让预览自己报错，
@@ -948,6 +964,38 @@ export function ConversationFiles(): React.JSX.Element {
           ) : (
             <div className="generated-tree">{renderGenerated(generated, 0)}</div>
           )}
+          {workspaceFiles.length > 0 ? (
+            <>
+              <h3>工作目录</h3>
+              <div className="conversation-file-list">
+                {workspaceFiles.map((file) => (
+                  <div key={file.path} className="tree-row file conversation-workspace-row">
+                    <button
+                      type="button"
+                      className={[
+                        'tree-row-hit',
+                        activeWorkspacePath === file.path ? 'active' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')}
+                      title={file.path}
+                      onClick={() => {
+                        if (!activeSessionId) return
+                        openPreview(workspacePreviewTab(activeSessionId, file.path))
+                      }}
+                    >
+                      <FileIcon
+                        name={file.path.split('/').pop() ?? file.path}
+                        isDir={false}
+                      />
+                      <span className="tree-name">{file.path}</span>
+                      <span className="conversation-file-meta">{formatBytes(file.size)}</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : null}
         </div>
       )}
 

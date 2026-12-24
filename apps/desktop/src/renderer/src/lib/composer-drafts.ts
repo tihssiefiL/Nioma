@@ -1,26 +1,48 @@
-import { MAX_DRAFT_CHARS, type DraftFileRef, type SessionMode, type UiBootstrap } from '@nioma/protocol'
+import { MAX_DRAFT_CHARS, type DraftFileRef, type SessionMode, type SessionScope, type UiBootstrap } from '@nioma/protocol'
+
+/** 通用空白草稿桶（Chat 标签的新对话）。 */
+export const NEW_GENERAL_DRAFT_KEY = 'new:general'
+
+/** 旧版本的空白草稿桶：`new:agent` 是通用助手，`new:chat` 是纯对话。读取时并入通用桶。 */
+const LEGACY_GENERAL_DRAFT_KEYS = ['new:agent', 'new:chat'] as const
 
 /**
- * 输入框草稿的分桶键：已存在的会话用自己的 id，还没成会话的输入按模式分桶。
+ * 输入框草稿的分桶键：已存在的会话用自己的 id，还没成会话的输入按范围分桶。
  *
- * 和附件草稿共用同一套键，文本与它旁边的附件永远属于同一个对话；同一模式
- * 下切换会话也不再互相带走半句话，或带走一个只存在于别的项目里的 `@引用`。
+ * 通用（Chat 标签）共用一个空白桶；项目（Agent 标签）按项目分开，切项目不会
+ * 把上一个项目没发出去的话带进下一个项目。和附件草稿共用同一套键。
  */
-export function composerDraftKey(sessionId: string | null, mode: SessionMode): string {
-  return sessionId ?? newDraftKey(mode)
+export function composerDraftKey(
+  sessionId: string | null,
+  scope: SessionScope,
+  projectId?: string | null,
+): string {
+  return sessionId ?? newDraftKey(scope, projectId)
 }
 
-/** 还没成会话的输入桶：Agent / Chat 各一个，和真实会话 id 不会撞。 */
-export function newDraftKey(mode: SessionMode): string {
-  return `new:${mode}`
+/** 还没成会话的输入桶：通用一个，每个项目一个，与真实会话 id 不会撞。 */
+export function newDraftKey(scope: SessionScope, projectId?: string | null): string {
+  return scope === 'general' ? NEW_GENERAL_DRAFT_KEY : `new:project:${projectId ?? ''}`
 }
 
 /**
  * 首帧草稿：preload 在首次绘制前从主进程同步取到，这里只做一次浅拷贝，
  * 之后的写入都发生在渲染层自己的 atom 里。
+ *
+ * 旧版本的 `new:agent` / `new:chat` 如果还在，并且新的通用桶是空的，
+ * 就把内容搬进 `new:general`；旧键留着不删，下一次保存时自然不再读它。
  */
 export function initialDrafts(bootstrap: UiBootstrap | undefined): Record<string, string> {
-  return { ...(bootstrap?.composerDrafts ?? {}) }
+  const drafts = { ...(bootstrap?.composerDrafts ?? {}) }
+  if (!drafts[NEW_GENERAL_DRAFT_KEY]) {
+    for (const legacy of LEGACY_GENERAL_DRAFT_KEYS) {
+      if (drafts[legacy]) {
+        drafts[NEW_GENERAL_DRAFT_KEY] = drafts[legacy]
+        break
+      }
+    }
+  }
+  return drafts
 }
 
 /** 输入停顿多久之后才落盘：连续打字只会在停手后写一次。 */

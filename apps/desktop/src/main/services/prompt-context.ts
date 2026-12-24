@@ -4,6 +4,8 @@ import {
   type ContextFile,
   type RuntimeAttachment,
   type SessionMode,
+  type SessionScope,
+  type SessionToolMode,
 } from '@nioma/protocol'
 
 const IDENTITY =
@@ -21,6 +23,26 @@ const CAPABILITY: Record<SessionMode, string> = {
     '你可以读写已授权项目目录内的文件、执行命令；改动会被记录并支持撤销。' +
     '执行命令前会经过安全策略检查，高风险操作会请用户确认；缺少信息时可以用 ask_user 向用户提问。',
   chat: '当前为纯对话模式：你不具备读写文件或执行命令的能力，请直接通过回复解答问题；不要尝试调用工具，也不要输出任何工具调用标记。',
+}
+
+/**
+ * 通用助手（未绑定项目）的能力声明。
+ *
+ * 必须与运行时实际注册的工具一致：通用会话没有 bash / 终端 / 后台作业，
+ * 写「可执行命令」会让模型去调一个不存在的工具。
+ */
+const GENERAL_CAPABILITY = {
+  auto:
+    '当前为通用助手会话（未绑定项目）：你有本会话独立的工作目录，可在其中读写文件；' +
+    '可以查询本机已安装的运行环境（环境查询工具）、搜索和读取网页，并在缺少信息时向用户提问。' +
+    '本会话不提供任意命令执行能力（没有 bash / 终端 / 后台作业）。普通问答直接回答即可，不必强行调用工具。',
+  off: '当前为纯对话模式（工具已关闭）：你不具备读写文件或执行命令的能力，请直接通过回复解答问题；不要尝试调用工具，也不要输出任何工具调用标记。',
+}
+
+/** 系统提示的可选范围信息：通用助手与工具开关。 */
+export interface SystemPreambleOptions {
+  scope?: SessionScope
+  tools?: SessionToolMode
 }
 
 /** Hard-won rules from the `pkill -f vite` incident: ownership beats names. */
@@ -102,10 +124,22 @@ export function buildSystemPreamble(
   mode: SessionMode = 'agent',
   planApproval = false,
   rolePrompt?: string,
+  options?: SystemPreambleOptions,
 ): string {
-  const sections: string[] = [IDENTITY, CAPABILITY[mode]]
-  if (mode === 'agent') sections.push(SAFETY_RULES, DELIVERY_RULES)
-  if (mode === 'agent' && planApproval) sections.push(PLAN_RULES)
+  const general = options?.scope === 'general'
+  // 工具关闭：纯对话，或通用会话明确关掉了工具。两者对外都必须看起来是「零工具」。
+  const toolsOff = mode === 'chat' || (general && options?.tools === 'off')
+  // 完整 Agent 能力（带命令执行 / 方案审批）：只有项目 Agent，或显式通用工具模式。
+  const agentic = mode === 'agent' && !general
+  const capability = general
+    ? toolsOff
+      ? GENERAL_CAPABILITY.off
+      : GENERAL_CAPABILITY.auto
+    : CAPABILITY[mode]
+  const sections: string[] = [IDENTITY, capability]
+  if (agentic) sections.push(SAFETY_RULES)
+  if (!toolsOff) sections.push(DELIVERY_RULES)
+  if (agentic && planApproval) sections.push(PLAN_RULES)
   // 角色定义紧跟在基础身份之后、项目上下文之前：它要对后面所有段落（项目约定、
   // 记忆、技能）起滤镜作用，放在末尾会被这些内容浸没。仅在传入时出现，
   // 不改变普通会话的提示词。
@@ -179,7 +213,7 @@ export function buildSystemPreamble(
   const skills = context?.skills ?? []
   // Chat mode registers no tools, so the skill catalog (which invites the
   // model to invoke a "skill" tool) must stay out of its prompt too.
-  if (mode === 'agent' && skills.length > 0) {
+  if (!toolsOff && skills.length > 0) {
     const render = (skill: (typeof skills)[number]): string =>
       `- ${skill.name}: ${skill.description || '（无描述）'}`
     const pinned = skills.filter((skill) => skill.pinned)
@@ -199,7 +233,7 @@ export function buildSystemPreamble(
   // 生效插件的配置：技能与快捷指令正文按协议不需要各自读配置，宿主统一把
   // 用户在插件中心保存的值（含默认值）放进系统提示，避免插件内容硬编码默认值。
   const pluginConfigs = context?.pluginConfigs ?? []
-  if (mode === 'agent' && pluginConfigs.length > 0) {
+  if (!toolsOff && pluginConfigs.length > 0) {
     const lines = pluginConfigs.map((config) => {
       const parts = config.entries.map((entry) => {
         const value = typeof entry.value === 'boolean' ? (entry.value ? '是' : '否') : String(entry.value)
@@ -212,7 +246,7 @@ export function buildSystemPreamble(
     )
   }
 
-  if (mode === 'agent') {
+  if (agentic) {
     sections.push(
       '<state-tools>\n以下是本会话可直接读写的长期状态，工具返回的结果才是准确来源：\n' +
         '- memory_list / memory_add / memory_update / memory_delete —— 长期记忆（跨会话的偏好、身份、项目事实）\n' +

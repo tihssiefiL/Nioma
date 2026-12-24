@@ -125,6 +125,12 @@ async function readPreview(tab: PreviewTab): Promise<PreviewContent> {
     if (!tab.sessionId || !tab.path) throw new Error('文件信息不完整')
     return window.nioma.attachments.readGenerated(tab.sessionId, tab.path)
   }
+  if (tab.kind === 'workspace') {
+    if (!tab.sessionId || !tab.path) throw new Error('文件信息不完整')
+    const file = await window.nioma.session.readWorkspaceFile(tab.sessionId, tab.path)
+    if (!file) throw new Error('文件不存在或不可读')
+    return { path: tab.path, content: file.text, truncated: false, binary: false }
+  }
   if (!tab.projectId || !tab.path) throw new Error('文件信息不完整')
   return window.nioma.files.read(tab.projectId, tab.path)
 }
@@ -548,7 +554,9 @@ export function useRevalidatePreviews(): () => Promise<void> {
   return useCallback(async () => {
     // 附件失效由 remove/list 路径负责；引用失效由会话引用列表的刷新负责。
     // 这里只重校验磁盘上的项目文件与生成文件，避免多读大附件与大引用。
-    const targets = tabs.filter((tab) => tab.kind === 'project' || tab.kind === 'generated')
+    const targets = tabs.filter(
+      (tab) => tab.kind === 'project' || tab.kind === 'generated' || tab.kind === 'workspace',
+    )
     if (targets.length === 0) return
     const alive = await Promise.all(targets.map((tab) => previewTargetExists(tab)))
     const dead = new Set(targets.filter((_, index) => !alive[index]).map((tab) => tab.id))

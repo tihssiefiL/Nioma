@@ -30,6 +30,8 @@ function setup(isRepo = true) {
   store.set(projectsAtom, [{ id: 'p', root: '/proj' } as ProjectInfo])
   store.set(activeProjectIdAtom, 'p')
   store.set(activeSessionIdAtom, 's')
+  // 状态栏只在 Agent 标签（项目会话上下文）显示。
+  store.set(modeAtom, 'agent')
   store.set(sidePanelCollapsedAtom, true)
   store.set(sidePanelTabAtom, 'files')
   const fetch = vi.fn(async () => ({ ok: true, message: '已获取', output: '' }))

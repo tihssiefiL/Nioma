@@ -17,6 +17,7 @@ import type {
 } from '@nioma/protocol'
 import { appViewAtom } from '../../atoms/app-view-atoms'
 import { activeSessionIdAtom } from '../../atoms/session-atoms'
+import { activeProjectIdAtom } from '../../atoms/project-atoms'
 import { draftsAtom } from '../../atoms/ui-atoms'
 import { ConfirmHost, NotificationHost, destroyNotifications } from '../../ui'
 import { confirmRequestAtom } from '../../ui/Modal'
@@ -344,6 +345,7 @@ describe('PluginDetailDrawer', () => {
     })
     const store = getDefaultStore()
     store.set(appViewAtom, 'settings')
+    store.set(activeProjectIdAtom, 'p1')
     renderDrawer(vi.fn())
 
     const dialog = await screen.findByRole('dialog', { name: '代码审查' })

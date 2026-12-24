@@ -83,6 +83,31 @@ describe('iroh network', () => {
     expect(network.snapshot().state).toBe('off')
   })
 
+  it('refreshes the published ticket when snapshots are read so new pairing codes use current addresses', async () => {
+    const service = serviceStub()
+    const freshTicket = vi.fn()
+      .mockReturnValueOnce('ticket-bind-time')
+      .mockReturnValue('ticket-current')
+    const endpoint: IrohEndpointHandle = {
+      endpointId: 'desktop-id',
+      ticket: 'ticket-bind-time',
+      freshTicket,
+      bound: [],
+      accept: vi.fn().mockImplementation(() => new Promise(() => {})),
+      close: vi.fn(async () => {}),
+    }
+    const network = new IrohNetwork(async () => endpoint, '/test', vi.fn())
+    await network.sync(service, true)
+    expect(network.snapshot().endpoint).toEqual({
+      kind: 'iroh',
+      endpointId: 'desktop-id',
+      ticket: 'ticket-bind-time',
+    })
+    expect(network.snapshot().endpoint?.ticket).toBe('ticket-current')
+    expect(freshTicket).toHaveBeenCalled()
+    await network.sync(service, false)
+  })
+
   it('surfaces the underlying bind error when iroh fails to start', async () => {
     const service = serviceStub()
     const network = new IrohNetwork(async () => {

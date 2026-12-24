@@ -30,6 +30,7 @@ import {
   RemoteService,
   type RemoteInteractionPort,
   type RemoteRunSnapshot,
+  type RemoteServiceDeps,
   type RemoteTurnDetail,
   type RemoteWorkerPort,
 } from './remote-service'
@@ -118,6 +119,7 @@ function makeService(
   options: {
     conversations?: import('./remote-service').RemoteServiceDeps['conversations']
     online?: boolean
+    network?: RemoteServiceDeps['network']
     peers?: import('@nioma/protocol').RemoteNetworkPeer[]
     hostname?: string
     sessionExists?: (id: string) => boolean
@@ -158,16 +160,18 @@ function makeService(
     requests,
     records,
     ...(attachments ? { attachments } : {}),
-    ...(options.online
-      ? {
-          network: () => ({
-            state: 'online' as const,
-            endpoint: { kind: 'iroh' as const, endpointId: 'desktop-endpoint', ticket: 'desktop-ticket' },
-            peers: options.peers ?? [],
-            relays: [],
-          }),
-        }
-      : {}),
+    ...(options.network
+      ? { network: options.network }
+      : options.online
+        ? {
+            network: () => ({
+              state: 'online' as const,
+              endpoint: { kind: 'iroh' as const, endpointId: 'desktop-endpoint', ticket: 'desktop-ticket' },
+              peers: options.peers ?? [],
+              relays: [],
+            }),
+          }
+        : {}),
     identity,
     worker,
     ...(options.conversations
@@ -1566,6 +1570,26 @@ describe('remote pair status and embedded network', () => {
       { kind: 'iroh', endpointId: 'desktop-endpoint', ticket: 'desktop-ticket' },
     ])
     expect(rpc(service, key, deviceId, 'hello')).toMatchObject({ result: { endpoints } })
+  })
+
+  it('reads the latest endpoint ticket when generating a new pairing code', () => {
+    let ticket = 'ticket-before-network-change'
+    const { service } = makeService({
+      network: () => ({
+        state: 'online',
+        endpoint: { kind: 'iroh', endpointId: 'desktop-endpoint', ticket },
+        peers: [],
+        relays: [],
+      }),
+    })
+    service.saveConfig({ enabled: true })
+    expect(service.startPairing().pairing!.endpoints).toEqual([
+      { kind: 'iroh', endpointId: 'desktop-endpoint', ticket: 'ticket-before-network-change' },
+    ])
+    ticket = 'ticket-after-network-change'
+    expect(service.startPairing().pairing!.endpoints).toEqual([
+      { kind: 'iroh', endpointId: 'desktop-endpoint', ticket: 'ticket-after-network-change' },
+    ])
   })
 
   it('exposes online phone peer paths from the iroh network', () => {

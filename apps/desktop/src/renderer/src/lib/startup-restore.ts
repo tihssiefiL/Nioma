@@ -1,5 +1,6 @@
 import {
   isSelectionRestore,
+  sessionScopeOf,
   type ProjectInfo,
   type SelectionRestore,
   type SessionInfo,
@@ -54,19 +55,23 @@ export function resolveRestoredProject(
  */
 export function resolveRestoredSession(options: {
   selection: SelectionRestore | null
-  /** 当前作用域下的会话（调用方通常传 groupSessions 的 visible）。 */
+  /** 当前作用域下的会话（调用方传 groupSessions 的 visible）。 */
   sessions: readonly SessionInfo[]
   scope: { mode: SessionMode; projectId: string | null }
-  /** 项目记录上的 `lastSessionId`；Chat 模式没有项目，不传。 */
+  /** 项目记录上的 `lastSessionId`；Chat 标签没有项目，不传。 */
   lastSessionId?: string
 }): string | null {
   const { selection, sessions, scope, lastSessionId } = options
 
-  for (const candidate of [selection?.sessionId, lastSessionId]) {
+  // 每个标签各自记住自己的会话（`sessionByMode`）；旧记录没有这个字段，
+  // 回落到单一的 `sessionId`，最后才是项目上的 lastSessionId 兵底。
+  const remembered = selection?.sessionByMode?.[scope.mode] ?? null
+  for (const candidate of [remembered, selection?.sessionId, lastSessionId]) {
     if (!candidate) continue
     const hit = sessions.find((session) => session.id === candidate)
     if (!hit) continue
-    if (hit.mode !== scope.mode) continue
+    // `sessions` 已经被作用域过滤过；再做一次同口径校对，防止调用方传错列表。
+    if (scope.mode === 'chat' && sessionScopeOf(hit) !== 'general') continue
     if (scope.mode === 'agent' && hit.projectId !== scope.projectId) continue
     return hit.id
   }

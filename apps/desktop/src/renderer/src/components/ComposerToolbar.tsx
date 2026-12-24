@@ -4,13 +4,14 @@ import type {
   McpServerConfig,
   McpSessionChoice,
   PluginInfo,
+  SessionToolMode,
   SkillInfo,
   ToolStep,
   Usage,
 } from '@nioma/protocol'
 import type { ChatStatus } from '../atoms/chat-atoms'
 import type { CompactionSummary } from '../lib/chat-reducer'
-import { Tooltip } from '../ui'
+import { Switch, Tooltip } from '../ui'
 import { ContextMeter } from './ContextMeter'
 import { McpSelector } from './McpSelector'
 import { ModelSelector } from './ModelSelector'
@@ -63,6 +64,13 @@ export interface ComposerToolbarProps {
   expertId?: string | null
   onSelectExpert?: (expertId: string | null) => void
   sessionId: string | null
+  /** 仅通用助手会话（general + agent）显示的工具开关。 */
+  showToolsMode?: boolean
+  toolsMode?: SessionToolMode
+  toolsBusy?: boolean
+  /** 运行中/等待审批：开关置为禁用，悬停提示原因。 */
+  toolsLocked?: boolean
+  onSelectToolsMode?: (next: SessionToolMode) => void
   /** Agent 会话才渲染完全自动开关：Chat 没有工具，没有可授权的对象。 */
   showAutoMode?: boolean
   autoMode?: boolean
@@ -88,6 +96,7 @@ export interface ComposerToolbarProps {
  * 持有，这里只负责渲染与回调。状态迁移留到有更完整的交互测试之后再谈。
  */
 export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element {
+  const toolsDisabled = props.toolsBusy || props.toolsLocked
   const running = props.status === 'streaming' || props.status === 'running'
 
   return (
@@ -143,6 +152,31 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
         </Tooltip>
       ) : null}
 
+      {props.showToolsMode ? (
+        <Tooltip
+          label={
+            props.toolsLocked
+              ? '任务运行、排队或等待审批时无法切换工具'
+              : props.toolsMode === 'off'
+                ? '当前仅进行文字对话。开启后，助手可按需使用工具。'
+                : '助手可按需使用工具。关闭后将撤销本会话的临时授权。'
+          }
+        >
+          <span>
+            <Switch
+              className="composer-tools-switch"
+              checked={props.toolsMode !== 'off'}
+              disabled={toolsDisabled}
+              onChange={(checked) => {
+                if (!toolsDisabled) props.onSelectToolsMode?.(checked ? 'auto' : 'off')
+              }}
+            >
+              工具
+            </Switch>
+          </span>
+        </Tooltip>
+      ) : null}
+
       {props.children}
 
       {/* 压缩中不在这一行再报一次：圆环自己在转、旁边标签写着「压缩中…」，
@@ -153,6 +187,10 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
           <span className="composer-status-dot" aria-hidden="true" />
           {props.consulting ? `顾问咨询中 · ${props.consulting.expertName}` : '执行中'}
           {props.toolSteps.length > 0 ? ` · 工具 ${props.toolSteps.length} 步` : ''}
+        </span>
+      ) : props.showToolsMode && props.toolsMode === 'off' ? (
+        <span className="composer-hint composer-tools-off-hint" role="status">
+          工具已关闭 · 纯对话（可在本会话重新开启）
         </span>
       ) : (
         <span className="composer-hint">Enter 发送 · Shift+Enter 换行</span>

@@ -1,5 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain } from 'electron'
-import { writeFileSync } from 'node:fs'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   describeError,
@@ -8,6 +8,7 @@ import {
   pickChannelModel,
   SESSION_IPC,
   SESSION_PUSH,
+  sessionScopeOf,
 } from '@nioma/protocol'
 import type {
   ChangeHistoryEntry,
@@ -26,6 +27,8 @@ import type {
   SessionInfo,
   SessionRewindInput,
   SessionRewindResult,
+  SessionScope,
+  SessionMode,
   SessionTaskItem,
   SessionTaskProgress,
   SessionTaskStatus,
@@ -36,6 +39,7 @@ import { exportSessionJson, exportSessionMarkdown, searchSessions } from '../ser
 import type { ProjectTodoStore } from '../services/project-todo-store'
 import type { SessionTaskStore } from '../services/session-task-store'
 import { RevertService } from '../services/revert-service'
+import { evaluateWriteProtection } from '../services/project-protection'
 import { projectGrants, type ProjectSessionStore } from '../services/project-session-store'
 import type { ChannelService } from '../services/channel-service'
 import type { InteractionBroker } from '../services/interaction-broker'
@@ -43,6 +47,9 @@ import type { AttachmentService } from '../services/attachment-service'
 import type { McpStore } from '../services/mcp-store'
 import { forkSession, type ForkRuntime } from '../services/session-fork'
 import { removeSessionWithChildren } from '../services/session-removal'
+import { ensureGeneralWorkspace, generalWorkspacePath } from '../services/general-workspace'
+import { isInsideBase, toReal } from '../services/workspace'
+import type { SessionDirGrantService } from '../services/session-dir-grants'
 
 function assertSessionId(sessionId: unknown): string {
   if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
@@ -110,10 +117,29 @@ export function registerSessionIpc(
   pages?: { close(sessionId: string): Promise<{ closed: boolean }> },
   /** 这次需求分析是否还在生成/派发；在跑时拒绝级联删除。 */
   analysisBusy?: (sessionId: string) => boolean,
+  /** 会话级临时目录授权（P0-B1）：关闭工具时撤销、删除会话时清理。 */
+  sessionDirGrants?: SessionDirGrantService,
 ): void {
   /** Server names a session choice may point at, for pruning removed servers. */
   const knownMcpServers = (): string[] => mcpStore?.list().map((server) => server.name) ?? []
-  const revertService = new RevertService(sessionLog)
+  // B1.1 写入前复核：撤销 / 检查点恢复也是真实写入，按最新项目登记表再判一次。
+  // 项目会话可以撤销自己项目的改动；通用（Chat）会话对已登记项目只能读。
+  const revertService = new RevertService(sessionLog, (sessionId, paths) => {
+    const session = store.getSession(sessionId)
+    const ownProjectId =
+      session && session.mode === 'agent' && sessionScopeOf(session) === 'project'
+        ? session.projectId
+        : undefined
+    const decision = evaluateWriteProtection({
+      paths,
+      operation: 'write',
+      projects: store.listProjects(),
+      ...(ownProjectId ? { ownProjectId } : {}),
+    })
+    if (!decision.allowed) {
+      throw new Error(decision.message ?? '目标受已登记项目保护，拒绝写入')
+    }
+  })
 
   // Todos belong to the bound project, so the session only decides the bucket.
   const todoScope = (sessionId: string): string | undefined =>
@@ -144,11 +170,31 @@ export function registerSessionIpc(
   ipcMain.handle(SESSION_IPC.LIST, (): SessionInfo[] => store.listAllSessions())
 
   ipcMain.handle(SESSION_IPC.CREATE, (_event, input?: SessionCreateInput): SessionInfo => {
-    const mode = input?.mode === 'chat' ? 'chat' : 'agent'
-    const projectId =
-      mode === 'agent' ? (input?.projectId ?? store.listProjects()[0]?.id ?? '') : ''
-    if (mode === 'agent' && !projectId) {
-      throw new Error('Agent 会话必须绑定项目：先在左侧「项目」区点 + 导入目录')
+    const mode: SessionMode = input?.mode === 'chat' ? 'chat' : 'agent'
+    const requestedScope = input?.scope
+    if (requestedScope !== undefined && requestedScope !== 'general' && requestedScope !== 'project') {
+      throw new Error(describeError('SCOPE_INVALID', String(requestedScope)))
+    }
+    if (requestedScope === 'project' && mode !== 'agent') {
+      throw new Error(describeError('SCOPE_INVALID', '纯对话会话不能绑定项目'))
+    }
+    // 省略 scope 的旧调用保留原行为：agent 绑定项目并回退到首个项目，chat 恒为通用。
+    // 只有显式请求 general 才能创建不绑定项目的 Agent 会话。
+    const scope: SessionScope = requestedScope ?? (mode === 'chat' ? 'general' : 'project')
+    const explicitProjectId = typeof input?.projectId === 'string' ? input.projectId : ''
+    let projectId = ''
+    if (scope === 'project') {
+      if (explicitProjectId) {
+        projectId = explicitProjectId
+      } else if (requestedScope === 'project') {
+        throw new Error(describeError('SCOPE_INVALID', '项目会话必须指定项目'))
+      } else {
+        projectId = store.listProjects()[0]?.id ?? ''
+      }
+      if (!projectId) {
+        throw new Error('Agent 会话必须绑定项目：先在左侧「项目」区点 + 导入目录')
+      }
+      if (!store.getProject(projectId)) throw new Error('项目不存在')
     }
     const channels = channelService.list()
     const requested = input?.channelId
@@ -158,6 +204,7 @@ export function registerSessionIpc(
     return store.createSession({
       projectId,
       mode,
+      scope,
       title: '新会话',
       channelId: channel?.id ?? '',
       modelId: pickChannelModel(channel?.models ?? [], input?.modelId),
@@ -177,6 +224,130 @@ export function registerSessionIpc(
         : {}),
     })
   })
+
+  // 打开通用会话的工作目录：路径由主进程按 sessionId 解析，渲染层不传路径。
+  ipcMain.handle(SESSION_IPC.OPEN_WORKSPACE, async (_event, sessionId: unknown): Promise<boolean> => {
+    const id = assertSessionId(sessionId)
+    const session = store.getSession(id)
+    if (!session) throw new Error('会话不存在，请刷新会话列表')
+    if (session.mode !== 'agent' || sessionScopeOf(session) !== 'general') {
+      throw new Error(describeError('CAPABILITY_UNAVAILABLE', '只有通用助手会话有独立工作目录'))
+    }
+    const dir = ensureGeneralWorkspace(id)
+    const error = await shell.openPath(dir)
+    if (error) throw new Error(describeError('REVEAL_FAILED', error))
+    return true
+  })
+
+  // 读取通用会话工作目录内的文本文件（报告预览）：只读、限大小、必须仍在工作目录内。
+  ipcMain.handle(
+    SESSION_IPC.READ_WORKSPACE_FILE,
+    (_event, sessionId: unknown, relativePath: unknown): { path: string; text: string } | null => {
+      const id = assertSessionId(sessionId)
+      const session = store.getSession(id)
+      if (!session) throw new Error('会话不存在，请刷新会话列表')
+      if (session.mode !== 'agent' || sessionScopeOf(session) !== 'general') {
+        throw new Error(describeError('CAPABILITY_UNAVAILABLE', '只有通用助手会话有独立工作目录'))
+      }
+      if (typeof relativePath !== 'string' || !relativePath) throw new Error('文件路径无效')
+      const root = generalWorkspacePath(id)
+      const target = toReal(join(root, relativePath))
+      if (!isInsideBase(target, root)) throw new Error(describeError('PATH_OUTSIDE_GRANT', relativePath))
+      try {
+        const stat = statSync(target)
+        if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return null
+        return { path: target, text: readFileSync(target, 'utf8') }
+      } catch {
+        return null
+      }
+    },
+  )
+
+  // 列出通用会话工作目录内的文件（报告等产物）：只列文件，限深度与数量。
+  ipcMain.handle(
+    SESSION_IPC.LIST_WORKSPACE_FILES,
+    (_event, sessionId: unknown): Array<{ path: string; size: number; modifiedAt: number }> => {
+      const id = assertSessionId(sessionId)
+      const session = store.getSession(id)
+      if (!session) throw new Error('会话不存在，请刷新会话列表')
+      if (session.mode !== 'agent' || sessionScopeOf(session) !== 'general') return []
+      const root = generalWorkspacePath(id)
+      if (!existsSync(root)) return []
+      const files: Array<{ path: string; size: number; modifiedAt: number }> = []
+      const walk = (dir: string, prefix: string, depth: number): void => {
+        if (depth > 3 || files.length >= 200) return
+        let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>
+        try {
+          entries = readdirSync(dir, { withFileTypes: true })
+        } catch {
+          return
+        }
+        for (const entry of entries) {
+          if (files.length >= 200) return
+          if (entry.name.startsWith('.')) continue
+          const absolute = join(dir, entry.name)
+          const relative = prefix ? `${prefix}/${entry.name}` : entry.name
+          if (entry.isDirectory()) {
+            walk(absolute, relative, depth + 1)
+            continue
+          }
+          if (!entry.isFile()) continue
+          try {
+            const stat = statSync(absolute)
+            files.push({ path: relative, size: stat.size, modifiedAt: stat.mtimeMs })
+          } catch {
+            // 忽略不可读条目
+          }
+        }
+      }
+      walk(root, '', 0)
+      return files.sort((a, b) => b.modifiedAt - a.modifiedAt)
+    },
+  )
+
+  // 通用会话的工具开关：空闲时切换，持久化后下一轮生效，保留消息与会话 ID。
+  // 关掉时同步撤销临时目录授权与未使用的执行许可，重新打开不恢复旧许可。
+  ipcMain.handle(
+    SESSION_IPC.SET_TOOLS,
+    (_event, sessionId: unknown, value: unknown): SessionInfo => {
+      const id = assertSessionId(sessionId)
+      const session = store.getSession(id)
+      if (!session) throw new Error('会话不存在，请刷新会话列表')
+      // 通用会话（Chat 标签）都可以切换：旧纯对话（mode=chat）重新开启工具时
+      // 会被提升为 general + agent，沿用同一会话与历史。
+      if (sessionScopeOf(session) !== 'general') {
+        throw new Error(describeError('CAPABILITY_UNAVAILABLE', '只有通用会话可以切换工具开关'))
+      }
+      if (value !== 'auto' && value !== 'off') {
+        throw new Error(describeError('SCOPE_INVALID', '工具开关'))
+      }
+      // 运行中、有待审批交互时拒绝：这一轮已经按旧快照在跑，中途切换只会让
+      // 界面与实际行为不一致。下一轮才会快照新值。
+      const pending =
+        interactions?.listPending().some((item) => {
+          if (item.kind === 'approval') return item.approval.sessionId === id
+          if (item.kind === 'ask_user') return item.askUser.sessionId === id
+          return item.plan.sessionId === id
+        }) === true
+      if (isRunning?.(id) || pending) {
+        throw new Error(describeError('SESSION_BUSY', '当前轮次结束或处理完弹窗后再切换'))
+      }
+      if (value === 'off') {
+        // 关掉工具 = 撤销本轮/本会话的临时目录授权与未使用的执行许可；
+        // 重新打开时这些许可不会复活，需要重新申请。
+        interactions?.clearSession(id)
+        sessionDirGrants?.revokeSession(id)
+      }
+      const updated = store.updateSession(id, {
+        tools: value,
+        // 旧纯对话（mode=chat）默认关闭工具；重新开启时升级为通用助手（agent），
+        // 否则运行时仍按 chat 分支零工具处理。
+        ...(value === 'auto' && session.mode === 'chat' ? { mode: 'agent' as const } : {}),
+      })
+      pushSessionUpdated(updated)
+      return updated
+    },
+  )
 
   ipcMain.handle(
     SESSION_IPC.SET_CHANNEL,
@@ -354,8 +525,17 @@ export function registerSessionIpc(
         cleanup: (removedId) => {
           // Session-scoped "allow this command" grants die with the session.
           interactions?.clearSession(removedId)
+          sessionDirGrants?.clearSession(removedId)
           // 会话名下的隐藏页面同样随之销毁，不能留到空闲回收才发现主语已删。
           void pages?.close(removedId).catch(() => undefined)
+          // 通用会话自己的产物目录只属于它：永久删除时一并清理
+          // (workspaces/general/<sessionId>)。绝不动用户授权过的目录。
+          try {
+            const dir = generalWorkspacePath(removedId)
+            if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
+          } catch {
+            // 非法 id / 路径校验失败：跳过清理，不影响会话本身的删除。
+          }
         },
       },
       id,
@@ -453,6 +633,17 @@ export function registerSessionIpc(
     const session = store.getSession(sessionId)
     const project = session?.mode === 'agent' ? store.getProject(session.projectId) : undefined
     const grants = project ? projectGrants(project) : []
+    // 通用会话的改动落在它自己的工作目录里：撤销 / 检查点恢复需要这份授权。
+    if (session && session.mode === 'agent' && sessionScopeOf(session) === 'general') {
+      try {
+        const root = generalWorkspacePath(sessionId)
+        if (existsSync(root)) {
+          grants.push({ root, mode: 'write', source: 'general-workspace', grantedAt: Date.now() })
+        }
+      } catch {
+        // 目录不可用：不追加授权，撤销会如实报告越界而不是扩大边界。
+      }
+    }
     if (session?.mode === 'agent' && attachments) {
       grants.push({
         root: attachments.generatedRoot(sessionId),

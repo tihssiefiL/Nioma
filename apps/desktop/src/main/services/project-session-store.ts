@@ -10,9 +10,9 @@ import {
 import { basename, dirname, join } from 'node:path'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
-import { isFilesystemRoot, type WorkspaceGrant } from './workspace'
+import { isFilesystemRoot, isInsideBase, toReal, type WorkspaceGrant } from './workspace'
 import { workspaceGrants } from './project-workspace'
-import { normalizeMcpSessionChoice } from '@nioma/protocol'
+import { describeError, normalizeMcpSessionChoice } from '@nioma/protocol'
 import type {
   ChildWriteScope,
   McpSessionChoice,
@@ -21,6 +21,8 @@ import type {
   SessionInfo,
   SessionMode,
   SessionOrigin,
+  SessionScope,
+  SessionToolMode,
   StoreHealth,
   StoreRebuildCandidate,
   StoreRecoveryStatus,
@@ -45,6 +47,10 @@ export interface SessionRecord {
   id: string
   projectId: string
   mode: SessionMode
+  /** 会话的项目范围；缺省按 mode 兼容推导（chat→general，agent→project）。 */
+  scope?: SessionScope
+  /** 通用会话的工具开关（仅 general + agent）；缺省 auto。 */
+  tools?: SessionToolMode
   title: string
   channelId: string
   modelId: string
@@ -160,9 +166,13 @@ export class ProjectSessionStore {
       const firstAt = info.firstAt ?? safeMtime(eventsPath)
       const lastAt = info.lastAt ?? firstAt
       const cwd = readSessionCwd(dir)
+      // 通用助手的工作目录在 `<configDir>/workspaces/general/<sessionId>`：它不是一个项目，
+      // 重建时按 general 恢复，不能将会话 ID 当项目名抱回项目列表。
+      const generalRoot = join(getConfigDir(), 'workspaces', 'general')
+      const isGeneral = cwd ? isInsideBase(toReal(cwd), toReal(generalRoot)) : false
 
       let projectId = ''
-      if (cwd) {
+      if (cwd && !isGeneral) {
         const existing = projects.get(cwd)
         if (existing) {
           projectId = existing.id
@@ -180,12 +190,13 @@ export class ProjectSessionStore {
           projectId = record.id
         }
       }
-      if (!projectId) unresolvedSessionIds.push(sessionId)
+      if (!projectId && !isGeneral) unresolvedSessionIds.push(sessionId)
 
       sessions.push({
         id: sessionId,
         projectId,
         mode: 'agent',
+        ...(isGeneral ? { scope: 'general' as const, tools: 'auto' as const } : {}),
         title: info.title || '恢复的会话',
         channelId: '',
         modelId: info.modelId ?? '',
@@ -291,6 +302,10 @@ export class ProjectSessionStore {
     channelId: string
     modelId: string
     mode?: SessionMode
+    /** 会话范围；显式传 general 才允许不绑项目的 agent 会话。 */
+    scope?: SessionScope
+    /** 通用会话的工具开关；缺省 auto。 */
+    tools?: SessionToolMode
     /** Fixed id for migrating the legacy 'default' session, or a fork target. */
     id?: string
     /** MCP usage chosen in the composer before the first message. */
@@ -318,10 +333,12 @@ export class ProjectSessionStore {
 
     const now = Date.now()
     const mode = input.mode ?? 'agent'
+    const scope = resolveCreateScope(mode, input.scope, input.projectId)
     const record: SessionRecord = {
       id: input.id ?? randomUUID(),
       projectId: input.projectId,
       mode,
+      scope,
       title: input.title.trim() || '新会话',
       channelId: input.channelId,
       modelId: input.modelId,
@@ -330,6 +347,8 @@ export class ProjectSessionStore {
       updatedAt: now,
       // Chat sessions have no tools at all, so MCP starts off there.
       mcp: input.mcp ?? defaultMcpChoice(mode),
+      // 通用 + agent 会话默认按能力自动注册工具；关闭是显式选择（tools: 'off'）。
+      ...(scope === 'general' && mode === 'agent' ? { tools: input.tools ?? 'auto' } : {}),
       ...(mode === 'agent' && input.skillPins?.length
         ? { skillPins: sanitizeNameList(input.skillPins) }
         : {}),
@@ -432,7 +451,16 @@ export class ProjectSessionStore {
     patch: Partial<
       Pick<
         SessionRecord,
-        'title' | 'status' | 'channelId' | 'modelId' | 'mcp' | 'skillPins' | 'plugins' | 'expertId'
+        | 'title'
+        | 'status'
+        | 'channelId'
+        | 'modelId'
+        | 'mcp'
+        | 'skillPins'
+        | 'plugins'
+        | 'expertId'
+        | 'tools'
+        | 'mode'
       >
     >,
   ): SessionRecord {
@@ -595,9 +623,25 @@ export class ProjectSessionStore {
         const mode: SessionMode = session.mode === 'chat' ? 'chat' : 'agent'
         const legacy = session as SessionRecord & { order?: unknown }
         delete legacy.order
+        // 兼容读取旧记录（幂等，不落盘重写）：未写 scope 时按 mode 推导；
+        // 项目缺失的旧 agent 仍归 project，不自动转成通用助手。
+        const scope: SessionScope =
+          session.scope === 'general'
+            ? 'general'
+            : session.mode === 'chat'
+              ? 'general'
+              : 'project'
+        const tools: SessionToolMode | undefined =
+          scope === 'general' && mode === 'agent'
+            ? session.tools === 'off'
+              ? 'off'
+              : 'auto'
+            : undefined
         return {
           ...legacy,
           mode,
+          scope,
+          tools,
           starred: session.starred === true ? true : undefined,
           origin:
             session.origin === 'fork'
@@ -749,6 +793,30 @@ export type { SessionInfo }
 /** MCP default for a session that never chose one. */
 export function defaultMcpChoice(mode: SessionMode): McpSessionChoice {
   return mode === 'chat' ? { mode: 'off' } : { mode: 'auto' }
+}
+
+/**
+ * 校验并推导新建会话的范围。
+ *
+ * 显式 `general`：不绑项目，projectId 必须为空；
+ * 显式 `project`：必须绑项目且只能是 agent；
+ * 省略（旧调用）：保留原行为——chat 恒为 general，agent 恒为 project。
+ */
+function resolveCreateScope(
+  mode: SessionMode,
+  requested: SessionScope | undefined,
+  projectId: string,
+): SessionScope {
+  if (requested === 'general') {
+    if (projectId) throw new Error(describeError('SCOPE_INVALID', '通用会话不能绑定项目'))
+    return 'general'
+  }
+  if (requested === 'project') {
+    if (mode !== 'agent') throw new Error(describeError('SCOPE_INVALID', '纯对话会话不能绑定项目'))
+    return 'project'
+  }
+  if (requested !== undefined) throw new Error(describeError('SCOPE_INVALID', String(requested)))
+  return mode === 'chat' ? 'general' : 'project'
 }
 
 /** 技能引用/指定列表的读取清洗：只留非空字符串，去重；非法输入当没写过。 */

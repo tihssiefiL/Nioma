@@ -7,8 +7,19 @@ import { createTwoFilesPatch, diffLines } from 'diff'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
-import type { ChangedFile } from '@nioma/protocol'
+import type { ChangedFile, ProtectedWriteOperation } from '@nioma/protocol'
 import { assertWriteGrant, type WorkspaceGrant } from './workspace'
+
+/**
+ * 写入前复核（B1.1）：在 grant 校验之后、真实落盘之前执行。
+ *
+ * runtime 里实现为宿主 RPC（`projectWriteCheck`），所以「目录先获写授权、之后才被
+ * 导入为项目」会在下一次写入时被最新项目登记表挡住；拒绍时抛出带中文说明的错误。
+ */
+export type WriteProtectionGuard = (
+  paths: readonly string[],
+  operation: ProtectedWriteOperation,
+) => void | Promise<void>
 
 const DIFF_LIMIT = 256_000
 
@@ -222,11 +233,13 @@ export function createGrantedWriteTool(
   grants: WorkspaceGrant[],
   collector: ChangeCollector,
   pi: PiModule,
+  guard?: WriteProtectionGuard,
 ): ToolDefinition {
   return pi.createWriteTool('.', {
     operations: {
       writeFile: async (path, content) => {
         assertWriteGrant(path, grants)
+        await guard?.([path], 'write')
         const before = existsSync(path) ? readFileSync(path, 'utf8') : null
         // 备份与意图先落盘；这里失败会直接抛出，目标文件保持不变。
         collector.prepareWrite(path, before, content)
@@ -235,6 +248,7 @@ export function createGrantedWriteTool(
       },
       mkdir: async (dir) => {
         assertWriteGrant(dir, grants)
+        await guard?.([dir], 'create')
         await mkdir(dir, { recursive: true })
       },
     },
@@ -245,6 +259,7 @@ export function createGrantedEditTool(
   grants: WorkspaceGrant[],
   collector: ChangeCollector,
   pi: PiModule,
+  guard?: WriteProtectionGuard,
 ): ToolDefinition {
   return pi.createEditTool('.', {
     operations: {
@@ -254,6 +269,7 @@ export function createGrantedEditTool(
       },
       writeFile: async (path, content) => {
         assertWriteGrant(path, grants)
+        await guard?.([path], 'edit')
         const before = existsSync(path) ? readFileSync(path, 'utf8') : null
         collector.prepareWrite(path, before, content)
         await writeFile(path, content, 'utf8')

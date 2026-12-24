@@ -230,4 +230,50 @@ describe('granted write/edit tools', () => {
     expect(readFileSync(target, 'utf8')).toBe('old\n')
     expect(collector.finalize()).toHaveLength(0)
   })
+
+  it('写入前复核拒绝时目标不被修改，并通过操作类型与路径', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-w-'))
+    const target = join(tempDir!, 'guarded.txt')
+    writeFileSync(target, 'old\n')
+    const collector = new ChangeCollector()
+    const calls: Array<{ paths: readonly string[]; operation: string }> = []
+    const guard = (paths: readonly string[], operation: string): void => {
+      calls.push({ paths, operation })
+      // 只有目标文件本身受保护；父目录的 mkdir 允许通过。
+      if (paths.some((path) => path === target)) {
+        throw new Error('PROJECT_PROTECTED: 目标受已登记项目保护')
+      }
+    }
+    const write = createGrantedWriteTool(grants(tempDir!), collector, pi, guard) as unknown as {
+      execute: (id: string, params: { path: string; content: string }) => Promise<unknown>
+    }
+    const edit = createGrantedEditTool(grants(tempDir!), collector, pi, guard) as unknown as {
+      execute: (
+        id: string,
+        params: { path: string; edits: Array<{ oldText: string; newText: string }> },
+      ) => Promise<unknown>
+    }
+
+    await expect(write.execute('t1', { path: target, content: 'new\n' })).rejects.toThrow(
+      /PROJECT_PROTECTED/,
+    )
+    await expect(
+      edit.execute('t2', {
+        path: target,
+        edits: [{ oldText: 'old', newText: 'new' }],
+      }),
+    ).rejects.toThrow(/PROJECT_PROTECTED/)
+
+    // 落盘前就拦住了：内容不变、总账为空。
+    expect(readFileSync(target, 'utf8')).toBe('old\n')
+    expect(collector.finalize()).toHaveLength(0)
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        // Pi 的写工具会先确保父目录存在（mkdir 也过写入前复核），再写文件。
+        { paths: [tempDir!], operation: 'create' },
+        { paths: [target], operation: 'write' },
+        { paths: [target], operation: 'edit' },
+      ]),
+    )
+  })
 })

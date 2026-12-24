@@ -29,7 +29,14 @@ import { mergeThreeWay } from './merge3'
  * revert itself can be undone or inspected after a restart.
  */
 export class RevertService {
-  constructor(private readonly sessionLog: SessionLog) {}
+  constructor(
+    private readonly sessionLog: SessionLog,
+    /**
+     * 写入前复核（B1.1）：撤销、检查点恢复同样是真实写入，必须在落盘前按最新
+     * 项目登记表判断目标是否受保护；拒绝时抛出带 PROJECT_PROTECTED 码的错误。
+     */
+    private readonly guard?: (sessionId: string, paths: readonly string[]) => void,
+  ) {}
 
   preview(
     sessionId: string,
@@ -40,6 +47,7 @@ export class RevertService {
     const { turn, change } = this.locate(sessionId, turnId, path)
     this.assertUsable(change)
     assertWriteGrant(path, grants)
+    this.guard?.(sessionId, [path])
     return { turnId: turn.id, files: [this.plan(change)] }
   }
 
@@ -49,6 +57,7 @@ export class RevertService {
     for (const change of turn.changes) {
       if (change.reverted) continue
       assertWriteGrant(change.path, grants)
+      this.guard?.(sessionId, [change.path])
       files.push(this.plan(change))
     }
     return { turnId: turn.id, files }
@@ -64,6 +73,7 @@ export class RevertService {
     const { turn, change } = this.locate(sessionId, turnId, path)
     this.assertUsable(change)
     assertWriteGrant(path, grants)
+    this.guard?.(sessionId, [path])
 
     const plan = this.plan(change)
     if (plan.reason === 'backup-missing') throw new Error('备份缺失，无法撤销该改动')
@@ -143,6 +153,7 @@ export class RevertService {
     for (const entry of targets) {
       for (const change of entry.pending) {
         assertWriteGrant(change.path, grants)
+        this.guard?.(sessionId, [change.path])
         const plan = this.plan(change)
         if (plan.reason === 'backup-missing') throw new Error('备份缺失，无法撤销该改动')
         plans.push(plan)
@@ -206,6 +217,7 @@ export class RevertService {
 
     const plans = pending.map((change) => {
       assertWriteGrant(change.path, grants)
+      this.guard?.(sessionId, [change.path])
       return this.plan(change)
     })
     const blocking = plans.filter((plan) => plan.status !== 'clean')

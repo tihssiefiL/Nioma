@@ -6,6 +6,7 @@ import {
   groupSessions,
   nestChildren,
   parentsWithBusyChildren,
+  sessionInScope,
   visibleSessionRows,
 } from './session-order'
 
@@ -205,6 +206,44 @@ describe('groupSessions', () => {
 
       expect(groups.recent.map((item) => item.id)).toEqual(['c'])
     })
+  })
+})
+
+describe('通用助手作用域', () => {
+  it('Agent 作用域只列当前项目会话，通用会话和旧 chat 都不串入', () => {
+    const groups = groupSessions(
+      [
+        session({ id: 'general', scope: 'general', projectId: '' }),
+        session({ id: 'mine', scope: 'project' }),
+        session({ id: 'theirs', scope: 'project', projectId: 'p2' }),
+        session({ id: 'legacy-chat', mode: 'chat', projectId: '' }),
+      ],
+      { mode: 'agent', projectId: 'p1' },
+      NOW,
+    )
+
+    expect(groups.visible.map((item) => item.id)).toEqual(['mine'])
+  })
+
+  it('Chat 作用域列出所有 general 会话：通用助手与旧 chat 并列', () => {
+    const groups = groupSessions(
+      [
+        session({ id: 'general', scope: 'general', projectId: '' }),
+        session({ id: 'mine', scope: 'project' }),
+        session({ id: 'theirs', scope: 'project', projectId: 'p2' }),
+        session({ id: 'legacy-chat', mode: 'chat', projectId: '' }),
+      ],
+      { mode: 'chat', projectId: null },
+      NOW,
+    )
+
+    expect(groups.visible.map((item) => item.id).sort()).toEqual(['general', 'legacy-chat'])
+  })
+
+  it('旧 chat 会话只在 Chat 作用域可见', () => {
+    const chat = session({ id: 'chat', mode: 'chat', projectId: '' })
+    expect(sessionInScope(chat, { mode: 'chat', projectId: null })).toBe(true)
+    expect(sessionInScope(chat, { mode: 'agent', projectId: 'p1' })).toBe(false)
   })
 })
 

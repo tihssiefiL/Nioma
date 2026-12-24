@@ -1,4 +1,4 @@
-import { ChatComposer } from './ChatComposer'
+import { ChatComposer, type ComposerLock } from './ChatComposer'
 import { atomWithStorage } from 'jotai/utils'
 import {
   useCallback,
@@ -16,11 +16,14 @@ import type {
   FileNode,
   RevertFilePlan,
   SelectionQuote,
+  SessionScope,
+  SessionToolMode,
   ToolStep,
 } from '@nioma/protocol'
-import { AUTO_ALL_SIGNATURE, clampSelectionQuoteText, MAX_SELECTION_QUOTES, MAX_SELECTION_QUOTE_CHARS } from '@nioma/protocol'
+import { AUTO_ALL_SIGNATURE, clampSelectionQuoteText, MAX_SELECTION_QUOTES, MAX_SELECTION_QUOTE_CHARS, sessionScopeOf } from '@nioma/protocol'
 import { getSessionChat, updateSessionChat, type ChatMessage } from '../atoms/chat-atoms'
 import { activeChatAtom } from '../atoms/active-chat'
+import { turnQueuesAtom } from '../atoms/turn-queues'
 import {
   adoptPendingTurn,
   appendUserTurn,
@@ -32,7 +35,7 @@ import {
   setSendError,
   updateTurnChanges,
 } from '../lib/chat-reducer'
-import { DownloadIcon, PluginsIcon, SearchIcon } from '../ui/icons'
+import { DownloadIcon, FolderIcon, PluginsIcon, SearchIcon } from '../ui/icons'
 import { Button, Tooltip, confirm, notify, type MenuItem } from '../ui'
 import { pickChannelModel } from '@nioma/protocol'
 import type { McpSessionChoice } from '@nioma/protocol'
@@ -86,11 +89,11 @@ import {
   refreshPluginsAtom,
   setSessionPlugins,
 } from '../atoms/plugin-atoms'
-import { defaultMcpChoiceFor } from '../lib/mcp-choice'
 import { SessionTaskPanel } from './SessionTaskPanel'
 import { MessageNav } from './MessageNav'
 import { MessageAvatar } from './MessageAvatar'
 import { composerDraftKey, persistDraft } from '../lib/composer-drafts'
+import { scopeInTab, scopeOfTab, tabOfSession, toolsModeOf, toolsOnFor } from '../lib/session-tab'
 import { clampScrollTop, flushScroll, isNearBottom, rememberScrollPosition, scrollPositionFor } from '../lib/session-scroll'
 import { formatIpcError } from '../lib/ipc-error'
 import { pushMessage } from '../atoms/message-atoms'
@@ -116,6 +119,7 @@ import { type InlineFile, expandFiles, draftFileRefs, restoreInlineFiles } from 
 import { AttachmentLightbox } from './AttachmentLightbox'
 import { resolveExpertMention } from '../lib/expert-mention'
 import { SessionGrants } from './SessionGrants'
+import { HandoffDialog } from './HandoffDialog'
 import { formatDateTime, formatDurationMs } from '../lib/relative-time'
 
 const EMPTY_MESSAGES: ChatMessage[] = []
@@ -158,12 +162,6 @@ export function ChatView(): React.JSX.Element {
   const activeSessionId = useAtomValue(activeSessionIdAtom)
   const setActiveSessionId = useSetAtom(activeSessionIdAtom)
   const sessions = useAtomValue(sessionsAtom)
-  /**
-   * 执行子会话不接受追加指令（与主进程的守卫同一条规则）。
-   *
-   * 界面先拦一道是为了让原因可见：否则用户打完一段字、点发送才收到一条报错。
-   * 真正的判定仍在主进程，渲染层不是安全边界。
-   */
   const setSessions = useSetAtom(sessionsAtom)
   const activeSession = sessions.find((session) => session.id === activeSessionId)
   /**
@@ -174,6 +172,30 @@ export function ChatView(): React.JSX.Element {
    */
   const childLocked =
     activeSession?.origin === 'child' && activeSession.childWriteScope === 'project-write'
+  /** 只读子会话（专家评估等）保留输入，仅提示追问结果的作用域。 */
+  const readonlyChild =
+    activeSession?.origin === 'child' && activeSession.childWriteScope === 'readonly'
+  // 与 SessionList 的「返回来源」同一套查找：来源会话可能已被移除。
+  const childParent =
+    activeSession?.origin === 'child' && activeSession.parentSessionId
+      ? sessions.find((session) => session.id === activeSession.parentSessionId)
+      : undefined
+  const composerLock: ComposerLock | null = childLocked
+    ? {
+        message:
+          childParent?.flow === 'analysis'
+            ? '执行子会话不接受追加指令。如需调整任务，请修改执行计划并重新确认。'
+            : '此子会话由主会话派发，不接受追加指令。如需追问或调整任务，请返回主会话。',
+        ...(childParent
+          ? {
+              back: {
+                label: childParent.flow === 'analysis' ? '返回需求分析' : '返回主会话',
+                onClick: () => setActiveSessionId(childParent.id),
+              },
+            }
+          : {}),
+      }
+    : null
   const mode = useAtomValue(modeAtom)
   const createSession = useSetAtom(createSessionAtom)
   // Blocks a second send while the start-run IPC is still in flight and the
@@ -191,8 +213,8 @@ export function ChatView(): React.JSX.Element {
   // the visible session in an effect), so only a session that actually belongs
   // to this mode may own the composer — otherwise the Agent/Chat switch would
   // briefly paint the other mode's draft into the box.
-  const draftSessionId = activeSession?.mode === mode ? activeSession.id : null
-  const draftKey = composerDraftKey(draftSessionId, mode)
+  const draftSessionId =
+    activeSession && tabOfSession(activeSession) === mode ? activeSession.id : null
   /** Write one bucket explicitly: callers that clear after an await must not
    *  depend on whichever conversation is active by then. Every bucket persists,
    *  including `new:<mode>` — a prompt typed before any session exists has to
@@ -238,13 +260,53 @@ export function ChatView(): React.JSX.Element {
    */
   const [autoMode, setAutoMode] = useState(false)
   const [autoModeBusy, setAutoModeBusy] = useState(false)
+  /** 通用会话的「工具：自动 / 关闭」切换中；避免重复提交。 */
+  const [toolsBusy, setToolsBusy] = useState(false)
+  /** 「转交到项目」弹窗（B1.2）：只对通用会话开放。 */
+  const [handoffOpen, setHandoffOpen] = useState(false)
+
+  /** 打开通用会话自己的工作目录（报告等产物）。路径由主进程按 sessionId 解析。 */
+  async function openWorkspaceDir(): Promise<void> {
+    if (!activeSessionId) return
+    try {
+      await window.nioma.session.openWorkspace(activeSessionId)
+    } catch (cause) {
+      notify.error({
+        title: '无法打开工作目录',
+        description: cause instanceof Error ? cause.message : String(cause),
+      })
+    }
+  }
   const grantsRevision = useAtomValue(grantsRevisionAtom)
   const runStartedAt = useRef<number | null>(null)
   /* --- @-mention picker state (agent mode with a bound project) --- */
   const projects = useAtomValue(projectsAtom)
   const activeProjectId = useAtomValue(activeProjectIdAtom)
   const activeProject = projects.find((item) => item.id === activeProjectId) ?? null
-  const mentionEnabled = mode === 'agent' && activeProject !== null
+  /**
+   * 当前标签的作用域（A3）：有属于本标签的会话就看会话的 scope，否则（空的新对话）
+   * 看标签。标签与底层 mode 解耦：Chat 标签下都是 general 会话，Agent 标签下都是项目会话。
+   */
+  const scope: SessionScope =
+    activeSession && tabOfSession(activeSession) === mode
+      ? sessionScopeOf(activeSession)
+      : scopeOfTab(mode)
+  /** 通用会话（不绑定项目）：Chat 标签下的一切会话。 */
+  const generalSession = scope === 'general'
+  /** 当前会话是否带工具：通用会话可关闭；项目会话恒开；空的新对话默认开。 */
+  const toolsOn =
+    activeSession && tabOfSession(activeSession) === mode ? toolsOnFor(activeSession) : true
+  const draftKey = composerDraftKey(draftSessionId, scope, activeProjectId)
+  /**
+   * 本次发言实际绑定的项目：通用会话或子会话锁定写权限时都不是项目上下文，
+   * 自动验收、@ 项目引用、Git 等依赖项目的入口随之隐藏。
+   */
+  const project =
+    scope === 'project' && !activeSession?.childWriteScope &&
+    (!activeSession || activeSession.projectId === activeProject?.id)
+      ? activeProject
+      : null
+  const mentionEnabled = scope === 'project' && activeProject !== null
 
   /** 会话级顾问：绑定后每轮先由这位专家给建议，单轮 `#专家` 仍然可以覆盖。 */
   const activeSessionInfo = sessions.find((item) => item.id === activeSessionId) ?? null
@@ -275,7 +337,7 @@ export function ChatView(): React.JSX.Element {
   /* --- `#专家` 单轮引用：候选来自全局专家配置，发送时解析第一个 #名字 --- */
   const [expertOptions, setExpertOptions] = useState<Array<{ id: string; name: string }>>([])
   useEffect(() => {
-    if (mode !== 'agent') return
+    if (!toolsOn) return
     // 测试与旧宿主可能没有 analysis 命名空间：取不到就当没有候选，不影响发送。
     const listExperts = window.nioma.analysis?.experts?.list
     if (!listExperts) return
@@ -301,7 +363,7 @@ export function ChatView(): React.JSX.Element {
   const [external, setExternal] = useState(new Map<string, MessagePath>())
   useEffect(() => {
     setExternal(new Map())
-    if (!activeSessionId || mode !== 'agent' || !externalTokens) return
+    if (!activeSessionId || scope !== 'project' || !externalTokens) return
     let version = 0
     const refresh = async () => {
       const request = ++version
@@ -312,7 +374,7 @@ export function ChatView(): React.JSX.Element {
     void refresh()
     const unsubscribe = subscribeAttachmentsChanged(activeSessionId, () => void refresh())
     return () => { version++; unsubscribe() }
-  }, [activeSessionId, mode, externalTokens])
+  }, [activeSessionId, scope, externalTokens])
 
   function openMessageFile(entry: MessagePath | AttachmentInfo): void {
     if (!activeSessionId) return
@@ -320,13 +382,13 @@ export function ChatView(): React.JSX.Element {
     if ('id' in entry) {
       openPreview(attachmentPreviewTab(activeSessionId, entry.id, entry.name))
     } else if (entry.type === 'dir') {
-      const scope = entry.source === 'project' ? activeProjectId : activeSessionId
+      const scope = entry.source === 'project' ? project?.id : activeSessionId
       if (!scope) return
       store.set(activePreviewIdAtom, null)
       store.set(sidePanelTabAtom, 'files')
       setFolder({ source: entry.source, scope, path: entry.path, referenceId: entry.referenceId })
-    } else if (entry.source === 'project' && activeProjectId) {
-      openPreview(projectPreviewTab(activeProjectId, entry.path))
+    } else if (entry.source === 'project' && project) {
+      openPreview(projectPreviewTab(project.id, entry.path))
     } else if (entry.source === 'generated') {
       openPreview(generatedPreviewTab(activeSessionId, entry.path))
     } else if (entry.referenceId) {
@@ -336,8 +398,8 @@ export function ChatView(): React.JSX.Element {
 
   function openChangedFile(file: ChangedFile): boolean {
     const tab = changedFilePreviewTab(file, {
-      projectId: activeProject?.id ?? null,
-      projectRoot: activeProject?.root,
+      projectId: project?.id ?? null,
+      projectRoot: project?.root,
       sessionId: activeSessionId,
       generatedRoot,
     })
@@ -358,8 +420,8 @@ export function ChatView(): React.JSX.Element {
   /** 行尾菜单：归类不出来的路径没有可操作的目标，返回空数组即不渲染菜单。 */
   const changedFileMenu = useCallback((file: ChangedFile): MenuItem[] => {
     const tab = changedFilePreviewTab(file, {
-      projectId: activeProject?.id ?? null,
-      projectRoot: activeProject?.root,
+      projectId: project?.id ?? null,
+      projectRoot: project?.root,
       sessionId: activeSessionId,
       generatedRoot,
     })
@@ -372,7 +434,7 @@ export function ChatView(): React.JSX.Element {
         onSelect: () => void revealPreviewTabInFileManager(tab),
       },
     ]
-  }, [activeProject, activeSessionId, generatedRoot])
+  }, [project, activeSessionId, generatedRoot])
   const [fileTree, setFileTree] = useState<FileNode[]>([])
   // 会话生成目录（~/.nioma/sessions/<id>/generated）：与项目根不同源，但同样要能 @。
   const [generatedTree, setGeneratedTree] = useState<FileNode[]>([])
@@ -470,6 +532,26 @@ export function ChatView(): React.JSX.Element {
       })
     } finally {
       setAutoModeBusy(false)
+    }
+  }
+
+  async function changeToolsMode(next: SessionToolMode): Promise<void> {
+    if (!activeSession || !generalSession || toolsBusy) return
+    if (next === toolsModeOf(activeSession)) return
+    setToolsBusy(true)
+    try {
+      const updated = await window.nioma.session.setTools(activeSession.id, next)
+      // 工具开关不改 scope，只替换会话对象：侧栏分组与选中态保持不动。
+      setSessions((list) =>
+        list.map((item) => (item.id === updated.id ? updated : item)),
+      )
+    } catch (cause) {
+      notify.error({
+        title: '工具模式没有切换',
+        description: cause instanceof Error ? cause.message : String(cause),
+      })
+    } finally {
+      setToolsBusy(false)
     }
   }
 
@@ -612,10 +694,10 @@ export function ChatView(): React.JSX.Element {
   const refreshMcp = useSetAtom(refreshMcpAtom)
   const [draftMcp, setDraftMcp] = useAtom(draftMcpAtom)
   const mcpChoice = useMemo<McpSessionChoice>(() => {
-    if (mode === 'chat') return { mode: 'off' }
-    if (activeSession?.mode === mode && activeSession.mcp) return activeSession.mcp
-    return draftMcp[mode] ?? defaultMcpChoiceFor(mode)
-  }, [activeSession?.mcp, activeSession?.mode, draftMcp, mode])
+    if (!toolsOn) return { mode: 'off' }
+    if (draftSessionId && activeSession?.mcp) return activeSession.mcp
+    return draftMcp[mode] ?? { mode: 'auto' }
+  }, [activeSession?.mcp, draftSessionId, draftMcp, mode, toolsOn])
   const [mcpSaving, setMcpSaving] = useState(false)
 
   /**
@@ -625,8 +707,8 @@ export function ChatView(): React.JSX.Element {
    * `session.create`.
    */
   async function changeMcp(next: McpSessionChoice): Promise<void> {
-    if (mode === 'chat' || mcpSaving) return
-    if (!activeSession || activeSession.mode !== mode) {
+    if (!toolsOn || mcpSaving) return
+    if (!draftSessionId || !activeSession) {
       setDraftMcp((previous) => ({ ...previous, [mode]: next }))
       return
     }
@@ -653,16 +735,16 @@ export function ChatView(): React.JSX.Element {
   const refreshSkills = useSetAtom(refreshSkillsAtom)
   const [draftSkillPins, setDraftSkillPins] = useAtom(draftSkillPinsAtom)
   const skillPins = useMemo<string[]>(() => {
-    if (mode !== 'agent') return []
-    if (activeSession?.mode === 'agent') return activeSession.skillPins ?? []
+    if (!toolsOn) return []
+    if (draftSessionId && activeSession) return activeSession.skillPins ?? []
     return draftSkillPins
-  }, [activeSession?.skillPins, activeSession?.mode, draftSkillPins, mode])
+  }, [activeSession, draftSessionId, draftSkillPins, toolsOn])
   const [skillsSaving, setSkillsSaving] = useState(false)
 
   /** 技能指定属于会话：有会话就写穿（下一轮生效），首轮前暂存草稿随 create 落盘。 */
   async function changeSkillPins(next: string[]): Promise<void> {
-    if (mode !== 'agent' || skillsSaving) return
-    if (!activeSession || activeSession.mode !== 'agent') {
+    if (!toolsOn || skillsSaving) return
+    if (!draftSessionId || !activeSession) {
       setDraftSkillPins(next)
       return
     }
@@ -700,16 +782,16 @@ export function ChatView(): React.JSX.Element {
   const refreshPlugins = useSetAtom(refreshPluginsAtom)
   const [draftPluginPins, setDraftPluginPins] = useAtom(draftPluginPinsAtom)
   const pluginPins = useMemo<string[]>(() => {
-    if (mode !== 'agent') return []
-    if (activeSession?.mode === 'agent') return activeSession.plugins ?? []
+    if (!toolsOn) return []
+    if (draftSessionId && activeSession) return activeSession.plugins ?? []
     return draftPluginPins
-  }, [activeSession?.plugins, activeSession?.mode, draftPluginPins, mode])
+  }, [activeSession, draftSessionId, draftPluginPins, toolsOn])
   const [pluginsSaving, setPluginsSaving] = useState(false)
 
   /** 插件指定属于会话：有会话就写穿（下一轮生效），首轮前暂存草稿在建会话后补写。 */
   async function changePluginPins(next: string[]): Promise<void> {
-    if (mode !== 'agent' || pluginsSaving) return
-    if (!activeSession || activeSession.mode !== 'agent') {
+    if (!toolsOn || pluginsSaving) return
+    if (!draftSessionId || !activeSession) {
       setDraftPluginPins(next)
       return
     }
@@ -1095,7 +1177,7 @@ export function ChatView(): React.JSX.Element {
         fromTurnId: turnId,
       })
       setSessions(await window.nioma.session.list())
-      writeDraft(composerDraftKey(created.id, created.mode), promptOfTurn(turnId))
+      writeDraft(composerDraftKey(created.id, scopeInTab(created, mode), created.projectId), promptOfTurn(turnId))
       setActiveSessionId(created.id)
       pushMessage({ tone: 'success', text: `已分叉为「${created.title}」` })
     } catch (cause) {
@@ -1206,7 +1288,7 @@ export function ChatView(): React.JSX.Element {
     // Reuse the active conversation only when it belongs to the current mode: a
     // mode flip leaves the previous mode's session selected for a frame, and a
     // `new:<mode>` draft must never be sent into the wrong pane.
-    if (activeSessionId && (!activeSession || activeSession.mode === mode)) return activeSessionId
+    if (activeSessionId && (!activeSession || tabOfSession(activeSession) === mode)) return activeSessionId
     // 首轮前指定的插件草稿由 createSessionAtom 随 session.create 一并落盘并清空，
     // 这里不再重复补写（与技能指定、MCP 选择同一路径）。
     const created = await createSession()
@@ -1229,9 +1311,19 @@ export function ChatView(): React.JSX.Element {
   }
 
   const [verification, setVerification] = useAtom(verificationAtom)
-  const project = mode === 'agent' && !activeSession?.childWriteScope &&
-    (!activeSession || activeSession.projectId === activeProject?.id) ? activeProject : null
   const checks = project ? verification[project.id] ?? [] : []
+  /** 通用会话的工具开关（缺省 = auto）；其他会话恒为 auto。 */
+  const toolsMode: SessionToolMode = generalSession ? toolsModeOf(activeSession) : 'auto'
+  /** 运行中/等待审批：工具开关禁用，并在悬停提示里说明原因。 */
+  // 有排队轮次时也不能切换：排队的消息已按旧快照入队，切了会让界面与实际不一致。
+  const turnQueues = useAtomValue(turnQueuesAtom)
+  const queuedTurns = draftSessionId ? (turnQueues[draftSessionId]?.items.length ?? 0) : 0
+  const toolsLocked =
+    activeSession?.status === 'running' ||
+    status === 'streaming' ||
+    status === 'running' ||
+    queuedTurns > 0 ||
+    Boolean(consulting)
 
   /**
    * 发送文本。`onlyDrafts` 用于单独发送某一条草稿：只带指定元素与批注，
@@ -1259,7 +1351,7 @@ export function ChatView(): React.JSX.Element {
     // 首次建会话失败：草稿还在原桶里（没有提前清空），直接返回。
     if (!sessionId) return
 
-    const targetDraftKey = composerDraftKey(sessionId, mode)
+    const targetDraftKey = composerDraftKey(sessionId, scope, activeProjectId)
     // 会话已建好，草稿已随 createSessionAtom 迁到会话桶；从这里开始把它当作待恢复对象。
     if (originDraftKey) writeDraft(targetDraftKey, '')
 
@@ -1679,7 +1771,7 @@ export function ChatView(): React.JSX.Element {
               )
             ) : message.text || message.attachments?.length ? (
               <MessageFiles text={message.text} attachments={message.attachments}
-                sessionId={activeSessionId ?? ''} projectId={activeProject?.id} byPath={byPath} external={external}
+                sessionId={activeSessionId ?? ''} projectId={project?.id} byPath={byPath} external={external}
                 onOpen={file => historyActions.current.openMessageFile(file)} onPreview={setGallery} />
             ) : (message.pickedElements?.length ?? 0) > 0 ? (
               // 只选了元素没打字：气泡里给一句说明，别留一片空白。
@@ -1711,7 +1803,7 @@ export function ChatView(): React.JSX.Element {
             disabled={status === 'streaming'}
             onRevert={(turnId, path) => void historyActions.current.revert(turnId, path)}
             onRevertTurn={(turnId) => void historyActions.current.revertTurn(turnId)}
-            rootPath={activeProject?.root}
+            rootPath={project?.root}
             onOpenFile={file => historyActions.current.openChangedFile(file)}
             onFileMenu={changedFileMenu}
           />
@@ -1776,9 +1868,23 @@ export function ChatView(): React.JSX.Element {
     ))
   }, [
     messages, turnNumbers, toolSteps, thinkingBusyId, activeSessionId, consulting,
-    activeProject, byPath, external, reverting, status, elapsedSeconds, copied, forking,
+    project, byPath, external, reverting, status, elapsedSeconds, copied, forking,
     rewinding, changedFileMenu, measureHistoryRow,
   ])
+
+  /** 标题下的一句话状态：通用助手关闭工具后与 Chat 一样标注「纯对话」。 */
+  const headerSummary =
+    channels === null
+      ? '正在加载模型渠道…'
+      : !selectedChannel
+        ? activeSession?.channelId
+          ? '原模型渠道已不可用，请在输入框左侧重新选择'
+          : '尚未配置模型渠道'
+        : !toolsOn
+          ? '纯对话，不执行文件与命令（可在本会话重新开启工具）'
+          : generalSession
+            ? '通用助手 · 工具自动（读写限本次会话工作目录）'
+            : '文件与命令工具已启用'
 
   return (
     <section
@@ -1789,15 +1895,7 @@ export function ChatView(): React.JSX.Element {
         <div className="chat-heading">
           <h1>对话</h1>
           <p className="muted">
-            {channels === null
-              ? '正在加载模型渠道…'
-              : selectedChannel
-                ? mode === 'agent'
-                  ? '文件与命令工具已启用'
-                  : '纯对话，不执行文件与命令'
-                : activeSession?.channelId
-                  ? '原模型渠道已不可用，请在输入框左侧重新选择'
-                  : '尚未配置模型渠道'}
+            {headerSummary}
           </p>
         </div>
         <div className="chat-header-actions">
@@ -1819,7 +1917,7 @@ export function ChatView(): React.JSX.Element {
               <SearchIcon />搜索
             </Button>
           </Tooltip>
-          {mode === 'agent' && activeSessionId ? (
+          {scope === 'project' && activeSessionId ? (
             <Tooltip label="把当前对话沉淀为可复用的 Nioma 插件：把起步提示词写进输入框，由内置插件创作技能生成到项目 plugins/ 目录，再到插件中心「导入本地目录」">
               <Button
                 variant="ghost"
@@ -1827,6 +1925,28 @@ export function ChatView(): React.JSX.Element {
                 onClick={saveWorkflowAsPlugin}
               >
                 <PluginsIcon />存为插件
+              </Button>
+            </Tooltip>
+          ) : null}
+          {generalSession && activeSessionId ? (
+            <Tooltip label="在文件管理器中打开本会话的工作目录（报告等产物在这里）">
+              <Button
+                variant="ghost"
+                className="ghost chat-open-workspace"
+                onClick={() => void openWorkspaceDir()}
+              >
+                <FolderIcon />工作目录
+              </Button>
+            </Tooltip>
+          ) : null}
+          {generalSession && activeSessionId ? (
+            <Tooltip label="把当前任务转交到一个已登记项目：只预填到草稿，由你检查后发送">
+              <Button
+                variant="ghost"
+                className="ghost chat-handoff"
+                onClick={() => setHandoffOpen(true)}
+              >
+                <ForkIcon />转交到项目
               </Button>
             </Tooltip>
           ) : null}
@@ -1869,7 +1989,7 @@ export function ChatView(): React.JSX.Element {
               <p>正在加载会话…</p>
             </div>
           ) : (
-            <ChatWelcome key={mode} mode={mode} hasProject={!!activeProject} />
+            <ChatWelcome key={mode} mode={mode} hasProject={!!project} />
           )
         ) : (
           historyRows
@@ -1896,13 +2016,14 @@ export function ChatView(): React.JSX.Element {
         draftSessionId={draftSessionId}
         messageCount={messages.length}
         lastTurnId={messages.at(-1)?.turnId}
-        activeProject={activeProject}
-        activeProjectId={activeProjectId}
+        activeProject={project}
+        activeProjectId={project?.id ?? null}
         fileTree={fileTree}
         generatedTree={generatedTree}
         byPath={byPath}
         textareaRef={textareaRef}
-        childLocked={childLocked}
+        lock={composerLock}
+        readonlyHint={readonlyChild ? '追问结果仅保留在当前会话' : undefined}
         hasChips={!!(pickedDrafts.length || quoteDrafts.length)}
         projectName={project?.name}
         checks={checks}
@@ -1922,12 +2043,12 @@ export function ChatView(): React.JSX.Element {
           compacting,
           attachmentBusy,
           toolSteps,
-          showExpert: mode === 'agent',
+          showExpert: toolsOn,
           experts: expertOptions,
           expertId: sessionExpertId,
           onSelectExpert: (expertId) => void selectSessionExpert(expertId),
           modelReady: Boolean(selectedChannel),
-          showMcp: mode === 'agent',
+          showMcp: toolsOn,
           mcpBusy: mcpSaving,
           channels,
           selectedChannelId: selectedChannel?.id ?? null,
@@ -1935,22 +2056,27 @@ export function ChatView(): React.JSX.Element {
           channelSaving,
           mcpServers,
           mcpChoice,
-          showSkills: mode === 'agent',
+          showSkills: toolsOn,
           skills,
           skillPins,
           skillsBusy: skillsSaving,
           onSelectSkillPins: (next) => void changeSkillPins(next),
-          showPlugins: mode === 'agent',
+          showPlugins: toolsOn,
           plugins,
           pluginPins,
           pluginsBusy: pluginsSaving,
           onSelectPluginPins: (next) => void changePluginPins(next),
           onInsertPluginCommand: insertPluginCommand,
           sessionId: activeSessionId,
-          showAutoMode: mode === 'agent' && Boolean(activeSessionId) && !childLocked,
+          showAutoMode: scope === 'project' && Boolean(activeSessionId) && !childLocked,
           autoMode,
           autoModeBusy,
           onToggleAutoMode: () => void toggleAutoMode(),
+          showToolsMode: generalSession && Boolean(activeSessionId),
+          toolsMode,
+          toolsBusy,
+          toolsLocked,
+          onSelectToolsMode: (next) => void changeToolsMode(next),
           context: chat?.context,
           usage: latestUsage,
           contextNotice: chat?.contextNotice ?? '',
@@ -2036,6 +2162,7 @@ export function ChatView(): React.JSX.Element {
         onQuote={handleQuoteSelection}
         onSearch={handleSearchSelection}
       />
+      <HandoffDialog open={handoffOpen} onClose={() => setHandoffOpen(false)} />
     </section>
   )
 }

@@ -124,6 +124,9 @@ export class InteractionBroker {
 
   async handleHostRequest(request: HostRequest): Promise<unknown> {
     if (request.method === 'approval') {
+      // 一次性审批（系统操作）：跳过完全自动模式与任务级自动裁决，必须由用户
+      // 本人当场确认；也不走会话级允许列表（见 requestApproval）。
+      if (request.payload.noAuto) return this.requestApproval(request.id, request.payload)
       // 完全自动：不建弹层，但照样落一条“自动批准”的事实，不然审计里会出现
       // 一条没有任何授权记录的高风险命令。
       if (this.isAutoMode(request.payload.sessionId)) {
@@ -351,7 +354,10 @@ export class InteractionBroker {
           : null
       if (!decision) return false
 
-      if (decision === 'session') {
+      // 一次性审批不允许「本会话」：按仅本次处理，不写会话级允许列表。
+      const effectiveDecision =
+        decision === 'session' && pending.request.approval.noAuto ? 'once' : decision
+      if (effectiveDecision === 'session') {
         this.allowForSession(
           pending.sessionId,
           grantFromApproval(pending.request.approval, this.now()),
@@ -359,7 +365,7 @@ export class InteractionBroker {
       }
 
       const answer: ApprovalAnswer = {
-        decision,
+        decision: effectiveDecision,
         source: 'user',
         ...(typeof record.feedback === 'string' && record.feedback.trim()
           ? { feedback: record.feedback.trim().slice(0, 1000) }
@@ -487,7 +493,7 @@ export class InteractionBroker {
   }
 
   private requestApproval(id: string, payload: ApprovalPayload): Promise<ApprovalAnswer> {
-    if (this.isAllowed(payload.sessionId, payload.signature)) {
+    if (!payload.noAuto && this.isAllowed(payload.sessionId, payload.signature)) {
       // No dialog was raised, but the decision still happened: record it, or the
       // audit trail would show a command running with no recorded authorization.
       this.reportAllowlisted(id, payload)

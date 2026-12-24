@@ -18,6 +18,7 @@ import type { PluginDiscoveredSource, SessionInfo } from '@nioma/protocol'
 import { appViewAtom } from '../../atoms/app-view-atoms'
 import { pluginSnapshotAtom } from '../../atoms/plugin-atoms'
 import { activeSessionIdAtom } from '../../atoms/session-atoms'
+import { activeProjectIdAtom } from '../../atoms/project-atoms'
 import { draftsAtom } from '../../atoms/ui-atoms'
 import { destroyNotifications } from '../../ui'
 import { confirmRequestAtom } from '../../ui/Modal'
@@ -526,6 +527,7 @@ describe('创建插件入口', () => {
     })
     const store = getDefaultStore()
     store.set(appViewAtom, 'settings')
+    store.set(activeProjectIdAtom, 'p1')
     render(<PluginCenterPanel />)
 
     fireEvent.click(await screen.findByRole('button', { name: '创建插件' }))

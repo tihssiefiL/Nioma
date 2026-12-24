@@ -2540,6 +2540,27 @@ button.ghost:hover {
  * 于是最近列表被挤成 0 高度、连同滚动条一起消失。改成内容撞高（不在内部滚动）
  * 后，内容超出就交给外层滚动，列表本身永远不会被压扁。
  */
+/* 会话列表按 scope 分成的两段（通用 / 项目）：只影响展示，不影响排序。 */
+.session-scope-groups {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
+.session-scope-group + .session-scope-group {
+  margin-top: 4px;
+}
+
+.session-scope-title {
+  padding: 6px 10px 2px;
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .session-groups > .project-list,
 .list-groups > .project-list {
   flex-shrink: 0;
@@ -2608,19 +2629,68 @@ button.ghost:hover {
   color: var(--text-nav);
 }
 
-/* 子会话：缩进 + 左侧引导线，读起来是“主会话里长出来的一条分支”。 */
+/* 子会话：向右缩进到主标题之外，树线对齐折叠箭头并接向子会话图标。
+   主标题前有 20px 折叠箭头，子行 padding-left 20px 后标题落在约 44px，
+   相对主标题右移约 20px，标题可读与省略仍由 flex + min-width 保证。 */
 .project-item.is-child {
-  padding-left: 10px;
+  padding-left: 20px;
 }
 
-.project-item.is-child::before {
+/* 树线只画给同一组里的子会话（tree-child），孤立子项不跨组连线。 */
+.project-item.tree-child::before,
+.project-item.tree-child::after {
   content: '';
   position: absolute;
-  left: 3px;
-  top: 4px;
-  bottom: 4px;
+  background: var(--border-hover);
+  pointer-events: none;
+}
+
+.project-item.tree-child::before {
+  left: 10px;
+  top: -2px;
+  bottom: -2px;
   width: 1px;
-  background: var(--border-soft);
+}
+
+.project-item.tree-child.is-last-child::before {
+  bottom: 50%;
+}
+
+.project-item.tree-child::after {
+  left: 10px;
+  top: 50%;
+  width: 9px;
+  height: 1px;
+}
+
+.project-item.active.tree-child::before,
+.project-item.active.tree-child::after {
+  background: var(--text-muted);
+}
+
+/* 子标题比主标题小约 1px、字重略轻；主层级用略重字重保持层级。 */
+.project-item:not(.is-child) .session-title {
+  font-weight: 500;
+}
+
+.project-item.is-child .session-title {
+  font-size: 13px;
+  font-weight: 400;
+}
+
+/* 有子会话的组在最后一条可见行下方画一条更清楚的分割线；普通行不加横线。 */
+.project-item.group-last {
+  margin-bottom: 6px;
+}
+
+.session-group-divider {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: -4px;
+  height: 1px;
+  background: var(--border-hover);
+  pointer-events: none;
 }
 
 /* --- session state indicator ------------------------------------------- */
@@ -3788,6 +3858,16 @@ body.is-resizing .workspace {
   gap: 2px;
 }
 
+.side-tabs:only-child:not(:has(> :nth-child(5))) {
+  flex-grow: 1;
+  max-width: 320px;
+}
+
+.side-tabs:only-child:not(:has(> :nth-child(5))) > .side-tab {
+  flex: 1 0 auto;
+  font-size: 12px;
+}
+
 /* 两段都不参与收缩：装不下就整行滚，而不是把每个标签压成一条竖线。 */
 .side-preview-strip {
   display: flex;
@@ -3796,9 +3876,11 @@ body.is-resizing .workspace {
 }
 
 .side-tab {
+  position: relative;
   flex: 0 0 auto;
   margin: 0;
-  padding: 5px 10px;
+  padding: 0 10px;
+  line-height: 28px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -3811,7 +3893,6 @@ body.is-resizing .workspace {
 }
 
 @container panel-tabs (max-width: 315px) {
-  .side-tabs { gap: 0; }
   .side-tab { padding-inline: 3px; font-size: 11px; }
   .side-panel-header .side-collapse { padding-inline: 4px; }
 }
@@ -3821,9 +3902,25 @@ body.is-resizing .workspace {
   color: var(--text);
 }
 
+.side-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .side-tab.active {
-  background: var(--bg-active);
   color: var(--text-active);
+  font-weight: 600;
+}
+
+.side-tab.active::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  margin-inline: auto;
+  width: 1.6em;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
 }
 
 /* 可关闭的预览标签：紧跟固定 Tab，标题过长时省略，关闭按钮常驻不抖动。 */
@@ -10263,16 +10360,39 @@ body.is-resizing .workspace {
   color: var(--text-nav);
 }
 
-/* 执行子会话的输入锁定说明：贴着输入区，说明「为什么发不出去」。 */
-.composer-lock-hint {
-  margin: 0 0 6px;
-  padding: 7px 10px;
+/* 执行子会话的输入锁定区：用一块说明替换整个输入区，没有可聚焦的输入控件。 */
+.composer-lock {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
   border: 1px solid var(--border-warn-soft);
-  border-radius: 7px;
+  border-radius: 14px;
   background: var(--bg-warn-soft);
   color: var(--warn-soft-text);
+}
+
+/* 执行子会话的输入锁定说明：贴着输入区，说明「为什么发不出去」。 */
+.composer-lock-hint {
+  margin: 0;
   font-size: 12px;
   line-height: 1.55;
+}
+
+.composer-lock-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 只读子会话的追问提示：输入仍可用，只说明结果作用域。 */
+.composer-readonly-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 /* 批量点选草稿：一行一个元素 + 它自己的需求。 */

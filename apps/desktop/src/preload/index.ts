@@ -10,6 +10,9 @@ import {
   FILE_IPC,
   FILE_PUSH,
   GIT_IPC,
+  GRANT_IPC,
+  HANDOFF_IPC,
+  GRANT_PUSH,
   CLIPBOARD_IPC,
   IPC,
   MCP_IPC,
@@ -45,6 +48,13 @@ import {
 } from '@nioma/protocol'
 import type {
   AnalysisAskInput,
+  DirectoryGrantAnswer,
+  DirectoryGrantInfo,
+  DirectoryGrantPickResult,
+  DirectoryGrantPreviewItem,
+  ProjectHandoff,
+  DirectoryGrantRequestView,
+  DirectoryGrantSettled,
   AnalysisBudget,
   AnalysisChangedPush,
   AnalysisCreateInput,
@@ -219,6 +229,54 @@ const api = {
   platform: process.platform,
   runtimeState: (): Promise<{ status: string; pid: number }> => ipcRenderer.invoke(IPC.RUNTIME_STATE),
   shortcutState: (): Promise<ShortcutState> => ipcRenderer.invoke(IPC.SHORTCUT_STATE),
+  /** 会话级临时目录授权（P0-B1）：查看 / 撤销 / 原生选择器 / 答复请求。 */
+  grants: {
+    list: (sessionId: string): Promise<DirectoryGrantInfo[]> =>
+      ipcRenderer.invoke(GRANT_IPC.LIST, sessionId),
+    pending: (sessionId: string): Promise<DirectoryGrantRequestView[]> =>
+      ipcRenderer.invoke(GRANT_IPC.PENDING, sessionId),
+    revoke: (sessionId: string, id: string): Promise<boolean> =>
+      ipcRenderer.invoke(GRANT_IPC.REVOKE, sessionId, id),
+    pick: (): Promise<DirectoryGrantPickResult> => ipcRenderer.invoke(GRANT_IPC.PICK),
+    preview: (
+      roots: string[],
+      mode: 'read' | 'write',
+      confirmUnregisteredGit = false,
+    ): Promise<DirectoryGrantPreviewItem[]> =>
+      ipcRenderer.invoke(GRANT_IPC.PREVIEW, roots, mode, confirmUnregisteredGit),
+    respond: (id: string, answer: DirectoryGrantAnswer): Promise<boolean> =>
+      ipcRenderer.invoke(GRANT_IPC.RESPOND, id, answer),
+    onRequested: (listener: (request: DirectoryGrantRequestView) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, request: DirectoryGrantRequestView): void =>
+        listener(request)
+      ipcRenderer.on(GRANT_PUSH.REQUESTED, handler)
+      return () => {
+        ipcRenderer.off(GRANT_PUSH.REQUESTED, handler)
+      }
+    },
+    onSettled: (listener: (notice: DirectoryGrantSettled) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, notice: DirectoryGrantSettled): void =>
+        listener(notice)
+      ipcRenderer.on(GRANT_PUSH.SETTLED, handler)
+      return () => {
+        ipcRenderer.off(GRANT_PUSH.SETTLED, handler)
+      }
+    },
+    onChanged: (listener: (notice: { sessionId: string }) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, notice: { sessionId: string }): void =>
+        listener(notice)
+      ipcRenderer.on(GRANT_PUSH.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(GRANT_PUSH.CHANGED, handler)
+      }
+    },
+  },
+
+  /** 项目转交的结构化记录（ProjectHandoff）：只读列出，写入只走宿主工具。 */
+  handoffs: {
+    list: (sessionId: string): Promise<ProjectHandoff[]> =>
+      ipcRenderer.invoke(HANDOFF_IPC.LIST, sessionId),
+  },
   agent: {
     send: (
       input: string,
@@ -625,6 +683,18 @@ const api = {
     /** 对话显式指定的插件 id（本会话生效）；仅 Agent 会话，下一轮生效。 */
     setPlugins: (sessionId: string, ids: string[]): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.SET_PLUGINS, sessionId, ids),
+    /** 读取通用会话工作目录内的文本文件（报告预览）。 */
+    readWorkspaceFile: (sessionId: string, relativePath: string): Promise<{ path: string; text: string } | null> =>
+      ipcRenderer.invoke(SESSION_IPC.READ_WORKSPACE_FILE, sessionId, relativePath),
+    /** 列出通用会话工作目录内的文件（报告等产物入口）。 */
+    listWorkspaceFiles: (sessionId: string): Promise<Array<{ path: string; size: number; modifiedAt: number }>> =>
+      ipcRenderer.invoke(SESSION_IPC.LIST_WORKSPACE_FILES, sessionId),
+    /** 打开通用会话的工作目录（主进程解析路径）。 */
+    openWorkspace: (sessionId: string): Promise<boolean> =>
+      ipcRenderer.invoke(SESSION_IPC.OPEN_WORKSPACE, sessionId),
+    /** 通用会话的工具开关（auto / off）：仅 general + agent 会话，空闲时切换，下一轮生效。 */
+    setTools: (sessionId: string, tools: 'auto' | 'off'): Promise<SessionInfo> =>
+      ipcRenderer.invoke(SESSION_IPC.SET_TOOLS, sessionId, tools),
     /** 会话级顾问：null 清除。 */
     setExpert: (sessionId: string, expertId: string | null): Promise<SessionInfo> =>
       ipcRenderer.invoke(SESSION_IPC.SET_EXPERT, sessionId, expertId),
