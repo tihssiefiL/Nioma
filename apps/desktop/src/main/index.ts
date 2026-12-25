@@ -144,6 +144,7 @@ import { registerMediaProtocol, registerMediaScheme, type MediaResolver } from '
 import { resolveWorkspacePath } from './services/project-workspace'
 import { mediaKindFromMime, mediaKindFromPath, type UsageSource } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
+import { requestSerializedSingleInstanceLock } from './single-instance'
 
 /**
  * 单实例保护（P1，第三轮）：按数据目录隔离。
@@ -158,7 +159,10 @@ import { getConfigDir } from './config-paths'
  * 必须在 whenReady 之前取得；第二实例在此直接退出，不初始化任何可写服务，
  * 不执行凭据迁移、密钥生成或数据库写入。
  */
-const gotSingleInstanceLock = app.requestSingleInstanceLock()
+const gotSingleInstanceLock = requestSerializedSingleInstanceLock(
+  app,
+  app.getPath('userData'),
+)
 if (!gotSingleInstanceLock) app.quit()
 
 const runtime = new AgentRuntimeClient()
