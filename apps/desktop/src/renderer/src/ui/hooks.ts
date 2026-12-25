@@ -120,6 +120,24 @@ export function useScrollLock(active: boolean): void {
  * both trigger and popup keeps the trigger from counting as "outside" when
  * the popup is portalled to `<body>`.
  */
+/**
+ * 当前开着的下拉 / 菜单的「关掉自己」回调。
+ *
+ * 模态浮层打开时统一触发：菜单的 z-index 比模态高，不关掉的话它会悬在模态上面
+ * 被误点，用户以为在点菜单、实际点到遮罩，或者相反。
+ */
+const popoverDismissers = new Set<() => void>()
+
+function dismissOpenPopovers(): void {
+  for (const dismiss of [...popoverDismissers]) {
+    try {
+      dismiss()
+    } catch {
+      // 单个浮层关不掉不影响其它浮层。
+    }
+  }
+}
+
 export function useOutsideClick(
   refs: Array<RefObject<HTMLElement | null>>,
   active: boolean,
@@ -138,9 +156,15 @@ export function useOutsideClick(
       if (!inside) handlerRef.current()
     }
 
+    const dismiss = (): void => handlerRef.current()
+    popoverDismissers.add(dismiss)
+
     // Capture so a stopPropagation inside the page cannot hide the click.
     document.addEventListener('pointerdown', onPointerDown, true)
-    return () => document.removeEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      popoverDismissers.delete(dismiss)
+      document.removeEventListener('pointerdown', onPointerDown, true)
+    }
     // refs are stable ref objects; the array literal is recreated per render,
     // so depend on identity of each entry instead.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -405,7 +429,12 @@ function setBlockingOverlayCount(next: number): void {
 export function useBlockingOverlay(active: boolean): void {
   useEffect(() => {
     if (!active) return
+    const wasEmpty = blockingOverlayCount === 0
     setBlockingOverlayCount(blockingOverlayCount + 1)
+    // 新的模态浮层打开：先把仍开着的下拉 / 菜单关掉。否则它们（z-index 更高）会
+    // 悬在模态上面，用户点菜单时实际点到遮罩，或反过来——这正是「弹框一来、
+    // 点菜单就把正在等的授权/审批误判掉」的场景。
+    if (wasEmpty) dismissOpenPopovers()
     return () => setBlockingOverlayCount(blockingOverlayCount - 1)
   }, [active])
 }

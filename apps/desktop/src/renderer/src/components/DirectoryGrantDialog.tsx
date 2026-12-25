@@ -192,6 +192,10 @@ export function DirectoryGrantDialog(): React.JSX.Element | null {
   return (
     <Modal
       open
+      // 宿主发起的授权请求：点外面（比如去点侧栏菜单）不算答复。
+      // 只有明确的「取消 / 授权所选目录」按钮才会结束这次请求。
+      closeOnBackdrop={false}
+      closeOnEscape={false}
       onClose={() => void deny()}
       title="申请访问目录"
       description={`用途：${req.purpose}`}

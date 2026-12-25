@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   getBlockingOverlayCount,
@@ -7,6 +7,7 @@ import {
   subscribeBlockingOverlays,
 } from './hooks'
 import { Modal } from './Modal'
+import { Menu } from './Menu'
 import { Drawer } from './Drawer'
 
 afterEach(() => {
@@ -58,6 +59,25 @@ describe('blocking overlay counter', () => {
     unsubscribe()
 
     expect(seen).toEqual([1, 0])
+  })
+
+  it('closes an open popover when a modal opens (不会悬在模态上面被误点)', () => {
+    const items = [{ id: 'rename', label: '重命名', onSelect: () => undefined }]
+    const { rerender } = render(<Menu items={items} label="更多操作" />)
+
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+    expect(screen.getByRole('menu')).toBeTruthy()
+
+    rerender(
+      <>
+        <Menu items={items} label="更多操作" />
+        <Modal open onClose={() => undefined} title="弹框">
+          内容
+        </Modal>
+      </>,
+    )
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(screen.getByRole('dialog')).toBeTruthy()
   })
 
   it('stays at zero for a closed modal', () => {

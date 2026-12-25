@@ -150,6 +150,23 @@ describe('DirectoryGrantDialog（B1 / B1.1）', () => {
     expect(bridge.respond).not.toHaveBeenCalled()
   })
 
+  it('点弹层外部或按 Esc 不会把授权请求默认拒绝', async () => {
+    const bridge = installBridge()
+    render(<DirectoryGrantDialog />)
+    bridge.emitRequest()
+    await screen.findByText(/检查多个仓库的依赖/)
+
+    const backdrop = document.querySelector('.ui-modal-backdrop') as HTMLElement
+    expect(backdrop).toBeTruthy()
+    fireEvent.mouseDown(backdrop)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(bridge.respond).not.toHaveBeenCalled()
+    // 弹层仍在：用户还得继续选择或明确点「取消」。
+    expect(screen.getByText(/检查多个仓库的依赖/)).toBeTruthy()
+  })
+
   it('写模式下勾选未登记 Git 仓库确认后会带上确认字段', async () => {
     const bridge = installBridge()
     render(<DirectoryGrantDialog />)

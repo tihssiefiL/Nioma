@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { getDefaultStore } from 'jotai'
-import type { AskUserPayload } from '@nioma/protocol'
+import type { AskUserPayload, ApprovalPayload, PlanPayload } from '@nioma/protocol'
 import { pendingInteractionsAtom } from '../atoms/interaction-atoms'
 import { InteractionOverlay } from './InteractionOverlay'
 
@@ -52,6 +52,78 @@ afterEach(() => {
   cleanup()
   getDefaultStore().set(pendingInteractionsAtom, [])
   vi.restoreAllMocks()
+})
+
+function approvalPayload(): ApprovalPayload {
+  return {
+    sessionId: 's1',
+    runId: 'r1',
+    toolName: 'bash',
+    command: 'rm -rf build',
+    cwd: '/proj/demo',
+    signature: 'rm -rf build@/proj/demo',
+    rule: { id: 'rm', title: '删除目录', reason: '递归删除' },
+    preview: ['删除 build 目录'],
+    timeoutMs: 120_000,
+  }
+}
+
+function planPayload(): PlanPayload {
+  return {
+    sessionId: 's1',
+    runId: 'r1',
+    goal: '把旧接口下线',
+    steps: ['删路由', '改测试'],
+    scope: ['src/routes.ts'],
+    verification: ['bun test'],
+    timeoutMs: 900_000,
+  }
+}
+
+type MountedRequest =
+  | { interactionId: string; kind: 'approval'; approval: ApprovalPayload }
+  | { interactionId: string; kind: 'plan'; plan: PlanPayload }
+
+function mountInteraction(request: MountedRequest): { respond: ReturnType<typeof vi.fn> } {
+  const respond = vi.fn(async () => true)
+  Object.defineProperty(window, 'nioma', {
+    configurable: true,
+    value: { agent: { respond } },
+  })
+  getDefaultStore().set(pendingInteractionsAtom, [request])
+  render(<InteractionOverlay />)
+  return { respond }
+}
+
+describe('宿主请求弹层不会被「关别的东西」顺手拒绝', () => {
+  it('审批弹层：按 Esc 不拒绝，点遮罩不拒绝，只有按「拒绝」才拒绝', async () => {
+    const { respond } = mountInteraction({
+      interactionId: 'i1',
+      kind: 'approval',
+      approval: approvalPayload(),
+    })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.keyDown(document, { key: 'Escape' })
+    fireEvent.mouseDown(document.querySelector('.interaction-backdrop') as HTMLElement)
+    fireEvent.click(document.querySelector('.interaction-backdrop') as HTMLElement)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(respond).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: /拒绝/ }))
+    await waitFor(() => expect(respond).toHaveBeenCalledTimes(1))
+    expect(respond.mock.calls[0]?.[1]).toMatchObject({ decision: 'deny' })
+  })
+
+  it('方案审批弹层：按 Esc 不会拒绝', async () => {
+    const { respond } = mountInteraction({
+      interactionId: 'i2',
+      kind: 'plan',
+      plan: planPayload(),
+    })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(respond).not.toHaveBeenCalled()
+  })
 })
 
 describe('ask_user wizard', () => {

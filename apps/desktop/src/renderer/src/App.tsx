@@ -36,6 +36,7 @@ import {
   setAnalysisAttention,
 } from './atoms/session-status-atoms'
 import { ChatView } from './components/ChatView'
+import { getBlockingOverlayCount } from './ui/hooks'
 import { AnalysisFlow } from './components/AnalysisFlow'
 import { pushRuntimeEvent } from './atoms/chat-atoms'
 import { InteractionOverlay } from './components/InteractionOverlay'
@@ -416,6 +417,9 @@ export function App(): React.JSX.Element {
       // 焦点在终端输入区时 Esc 属于终端（vim、取消菜单等），不当作停止对话。
       if ((event.target as HTMLElement | null)?.closest?.('.terminal-dock')) return
       if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && view === 'chat') {
+        // 浮层（审批 / 提问 / 授权弹层、模态框）打开时，Esc 属于那个浮层：
+        // 不能顺手把整轮停掉——停止会取消挂起的审批，看起来就像「被默认拒绝了」。
+        if (getBlockingOverlayCount() > 0) return
         // No-op when idle; the runtime ignores cancel without an active run.
         void window.nioma.agent.stop().catch(() => undefined)
       }

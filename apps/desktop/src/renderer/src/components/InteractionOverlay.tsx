@@ -85,16 +85,8 @@ function ApprovalDialog({
     }
   }
 
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent): void {
-      if (event.key === 'Escape' && !busy) {
-        event.preventDefault()
-        void answer('deny')
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  })
+  // 这里刻意没有 Esc → 拒绝：审批是宿主请求，用户可能只是想把别的浮层 / 菜单
+  // 关掉，不能用一次 Esc 就把正在等着的操作默认拒掉；拒绝必须由按钮明确触发。
 
   // A write-scope request grants a directory, not a dangerous command, so the
   // wording must not imply the command itself is risky.
@@ -521,16 +513,7 @@ function PlanDialog({
     }
   }
 
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent): void {
-      if (event.key === 'Escape' && !busy) {
-        event.preventDefault()
-        void answer('reject')
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  })
+  // 同上：方案审批不用 Esc 代替「拒绝」，避免关别的浮层时把它顺手否掉。
 
   return (
     <div className="interaction-backdrop" role="presentation">
