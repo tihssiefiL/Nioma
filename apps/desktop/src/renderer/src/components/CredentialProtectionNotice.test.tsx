@@ -197,6 +197,50 @@ describe('CredentialProtectionNotice', () => {
     await waitFor(() => expect(screen.queryByRole('status')).toBeNull())
   })
 
+  it('临时模式：提示明确说明仅本次会话有效、恢复后不自动保存且不覆盖已保存凭据', async () => {
+    const hint =
+      '新填写的凭据仅本次会话有效，不会写入磁盘，恢复后也不会自动保存，也不会覆盖已保存的凭据；如需持久保存请重新填写。'
+    const retry = vi.fn(async () => status())
+    installBridge({
+      status: vi.fn(async () =>
+        status({
+          state: 'unavailable',
+          available: false,
+          memoryOnly: true,
+          persistedReadable: false,
+          activeVersion: 'v2',
+          message: 'CREDENTIAL_STORE_UNAVAILABLE: 系统凭据保护不可用，请解锁系统钥匙串后重试',
+          hint,
+        }),
+      ),
+      retry,
+      onChanged: vi.fn(() => () => {}),
+    })
+
+    render(<CredentialProtectionNotice />)
+    const notice = await screen.findByRole('status')
+    expect(notice.dataset.memoryOnly).toBe('true')
+    expect(screen.getByText(hint)).toBeTruthy()
+    expect(screen.getByRole('button', { name: '重试解锁' })).toBeTruthy()
+  })
+
+  it('非临时模式（就绪但需提醒）不标记为临时模式', async () => {
+    installBridge({
+      status: vi.fn(async () =>
+        status({
+          legacyBackup: true,
+          hint: 'CREDENTIAL_LEGACY_BACKUP: 旧版凭据副本仍在磁盘，请勿复制配置目录',
+        }),
+      ),
+      retry: vi.fn(async () => status()),
+      onChanged: vi.fn(() => () => {}),
+    })
+
+    render(<CredentialProtectionNotice />)
+    const notice = await screen.findByRole('status')
+    expect(notice.dataset.memoryOnly).toBe('false')
+  })
+
   it('没有 bridge 时静默不渲染，不抛异常', () => {
     installBridge()
     const { container } = render(<CredentialProtectionNotice />)

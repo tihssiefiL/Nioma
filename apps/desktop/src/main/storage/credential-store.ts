@@ -24,10 +24,14 @@ const KEY_BYTES = 32
 const IV_BYTES = 12
 const TAG_BYTES = 16
 const DATA_KEY_PURPOSE = 'credentials'
+const DATA_KEY_VERSION = 1
 const DATA_FORMAT_VERSION = 2
 const POINTER_FORMAT_VERSION = 1
 const ENTRY_VERSION_V2 = 'v2'
 const ENTRY_VERSION_V1 = 'v1'
+/** 异常期间的临时凭据提示：界面、状态与实际行为共用同一表述。 */
+const SESSION_ONLY_HINT =
+  '新填写的凭据仅本次会话有效，不会写入磁盘，恢复后也不会自动保存，也不会覆盖已保存的凭据；如需持久保存请重新填写。'
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 
 /**
@@ -93,24 +97,37 @@ export function probeSafeStorageProtection(
   return { available, backend }
 }
 
+/** 凭据存储写入的三种文件；测试钩子与错误提示用同一套名称。 */
+export type CredentialStoreFile = 'registry' | 'data' | 'pointer'
+
+/**
+ * 测试用故障注入钩子（生产路径不传）。
+ *
+ * - beforeWrite：原子写开始前调用，抛错即模拟该次写入失败（目标文件不落盘）；
+ * - afterWrite：原子写成功后调用，可改写文件模拟「写完即损坏」；
+ * - beforeUnlinkLegacy：清理旧版文件前调用，抛错即模拟清理失败（旧文件保留）。
+ */
+export interface CredentialStoreHooks {
+  beforeWrite?: (file: CredentialStoreFile, path: string) => void
+  afterWrite?: (file: CredentialStoreFile, path: string) => void
+  beforeUnlinkLegacy?: (file: string, path: string) => void
+}
+
 export interface CredentialStoreOptions {
   dir?: string
   protection: SafeStorageAdapter
   platform?: NodeJS.Platform
   now?: () => number
   randomId?: () => string
+  hooks?: CredentialStoreHooks
 }
 
 class KeyUnavailableError extends Error {}
 class KeyMissingError extends Error {}
+class KeyVerifyError extends Error {}
 class DataCorruptError extends Error {}
 class MigrationError extends Error {}
 class StoreWriteError extends Error {}
-
-type PendingOp =
-  | { type: 'set'; id: string; value: string }
-  | { type: 'delete'; id: string }
-  | { type: 'deleteByPrefix'; prefix: string }
 
 interface StoredCredentialKey {
   purpose: typeof DATA_KEY_PURPOSE
@@ -295,9 +312,7 @@ function readPointerFile(path: string): StorePointer {
     obj.file !== CREDENTIAL_DATA_FILE ||
     typeof obj.keyId !== 'string' ||
     !obj.keyId ||
-    typeof obj.keyVersion !== 'number' ||
-    !Number.isInteger(obj.keyVersion) ||
-    obj.keyVersion < 1 ||
+    obj.keyVersion !== DATA_KEY_VERSION ||
     (obj.migratedFrom !== undefined && obj.migratedFrom !== 'legacy') ||
     (obj.switchedAt !== undefined && typeof obj.switchedAt !== 'number')
   ) {
@@ -327,9 +342,7 @@ function readDataFile(path: string): DataEnvelope {
     obj.cipher !== 'aes-256-gcm' ||
     typeof obj.keyId !== 'string' ||
     !obj.keyId ||
-    typeof obj.keyVersion !== 'number' ||
-    !Number.isInteger(obj.keyVersion) ||
-    obj.keyVersion < 1 ||
+    obj.keyVersion !== DATA_KEY_VERSION ||
     !isPlainObject(obj.entries)
   ) {
     throw new DataCorruptError('凭据数据文件结构无效')
@@ -347,26 +360,6 @@ function readDataFile(path: string): DataEnvelope {
     cipher: 'aes-256-gcm',
     entries,
   }
-}
-
-function applyPendingOps(
-  base: Record<string, string>,
-  pending: readonly PendingOp[],
-  key: Buffer,
-): Record<string, string> {
-  const next = { ...base }
-  for (const op of pending) {
-    if (op.type === 'set') {
-      next[op.id] = encryptEntry(key, op.value)
-    } else if (op.type === 'delete') {
-      delete next[op.id]
-    } else {
-      for (const id of Object.keys(next)) {
-        if (id.startsWith(op.prefix)) delete next[id]
-      }
-    }
-  }
-  return next
 }
 
 interface StatusDetails {
@@ -392,8 +385,8 @@ interface StatusDetails {
  *   清理未完成时保留并给出风险提示，绝不自动生成替代密钥覆盖原密文。
  *
  * 系统保护不可用、密钥缺失/损坏、数据文件损坏时，读取既有持久化凭据返回 null
- * 并保留原文件；新的 set/delete 只记录在内存（本次会话有效），等待 retry 解锁后
- * 再按顺序落到持久化存储。
+ * 并保留原文件；此时的 set/delete 只作用于本次会话内存（不写盘、也不排队等待解锁
+ * 后落盘），恢复可读后会话临时值丢弃，既有持久化凭据重新成为唯一事实来源。
  */
 export class CredentialStore implements SecretStore {
   private readonly dir: string
@@ -401,6 +394,7 @@ export class CredentialStore implements SecretStore {
   private readonly platform: NodeJS.Platform
   private readonly now: () => number
   private readonly randomId: () => string
+  private readonly hooks: CredentialStoreHooks
 
   private status: CredentialProtectionStatus = {
     state: 'fresh',
@@ -419,7 +413,6 @@ export class CredentialStore implements SecretStore {
   private keyVersion: number | null = null
   private entries: Record<string, string> = {}
   private migrating = false
-  private pending: PendingOp[] = []
   private sessionValues = new Map<string, string>()
   private readonly listeners = new Set<(status: CredentialProtectionStatus) => void>()
 
@@ -429,6 +422,7 @@ export class CredentialStore implements SecretStore {
     this.platform = options.platform ?? process.platform
     this.now = options.now ?? Date.now
     this.randomId = options.randomId ?? randomUUID
+    this.hooks = options.hooks ?? {}
     this.reload()
     this.lastEmitted = JSON.stringify(this.status)
   }
@@ -481,14 +475,13 @@ export class CredentialStore implements SecretStore {
       this.initializeFresh(this.probeProtection())
     }
     if (this.status.memoryOnly || this.status.state !== 'ready' || !this.key) {
-      this.recordPending({ type: 'set', id, value })
+      // 系统保护不可用/数据不可读时的新凭据只在本次会话内存中有效，不写盘也不排队。
       this.sessionValues.set(id, value)
       this.emitIfChanged()
       return
     }
     const meta = this.activeMeta()
     if (!meta) {
-      this.recordPending({ type: 'set', id, value })
       this.sessionValues.set(id, value)
       this.emitIfChanged()
       return
@@ -510,7 +503,6 @@ export class CredentialStore implements SecretStore {
     this.assertNotMigrating()
     if (this.status.state === 'fresh' && !this.status.memoryOnly) return
     if (this.status.memoryOnly || this.status.state !== 'ready' || !this.key) {
-      this.recordPending({ type: 'delete', id })
       this.sessionValues.delete(id)
       this.emitIfChanged()
       return
@@ -536,7 +528,6 @@ export class CredentialStore implements SecretStore {
     this.assertNotMigrating()
     if (this.status.state === 'fresh' && !this.status.memoryOnly) return
     if (this.status.memoryOnly || this.status.state !== 'ready' || !this.key) {
-      this.recordPending({ type: 'deleteByPrefix', prefix })
       for (const id of [...this.sessionValues.keys()]) {
         if (id.startsWith(prefix)) this.sessionValues.delete(id)
       }
@@ -647,12 +638,11 @@ export class CredentialStore implements SecretStore {
       (probe.backend === 'basic_text'
         ? 'Linux 当前密钥环为 basic_text，不提供系统级保护'
         : `${backendLabel(probe.backend)} 不可用或尚未解锁`)
-    let hint = '新填写的凭据仅本次会话有效，不会写入磁盘；解锁后点击重试解锁。'
+    let hint = `${SESSION_ONLY_HINT} 解锁后点击重试解锁。`
     if (options.activeVersion === 'legacy') {
-      hint = '旧版凭据尚未迁移，原数据已保留；解锁系统钥匙串后点击重试解锁，会先迁移并清理旧密钥。'
+      hint = `旧版凭据尚未迁移，原数据已保留；解锁系统钥匙串后点击重试解锁，会先迁移并清理旧密钥。${SESSION_ONLY_HINT}`
     } else if (options.activeVersion === 'v2') {
-      hint =
-        '已保存的凭据暂时无法读取，原数据不会被覆盖；新填写的凭据仅本次会话有效。解锁后点击重试解锁。'
+      hint = `已保存的凭据暂时无法读取，原数据不会被覆盖。${SESSION_ONLY_HINT} 解锁后点击重试解锁。`
     }
     if (options.legacyBackup && options.activeVersion === 'v2') {
       hint += ' 旧版 master.key / secrets.json 仍留在磁盘。'
@@ -672,8 +662,7 @@ export class CredentialStore implements SecretStore {
     probe: { available: boolean; backend: string },
     options: { activeVersion: CredentialActiveVersion; legacyBackup: boolean; detail?: string },
   ): CredentialProtectionStatus {
-    let hint =
-      '原数据已保留，不会自动生成替代密钥覆盖；恢复原密钥文件后点击重新检查。期间新填写的凭据仅本次会话有效。'
+    let hint = `原数据已保留，不会自动生成替代密钥覆盖；恢复原密钥文件后点击重新检查。${SESSION_ONLY_HINT}`
     if (options.legacyBackup) hint += ' 旧版 master.key / secrets.json 仍留在磁盘。'
     return this.buildStatus('key-missing', probe, {
       activeVersion: options.activeVersion,
@@ -695,8 +684,7 @@ export class CredentialStore implements SecretStore {
       detail?: string
     },
   ): CredentialProtectionStatus {
-    let hint =
-      '原文件已保留，不会被自动覆盖；修复后点击重新检查。期间新填写的凭据仅本次会话有效。'
+    let hint = `原文件已保留，不会被自动覆盖；修复后点击重新检查。${SESSION_ONLY_HINT}`
     if (options.legacyBackup) hint += ' 旧版 master.key / secrets.json 也保持原样。'
     return this.buildStatus('corrupt', probe, {
       activeVersion: options.activeVersion,
@@ -752,12 +740,6 @@ export class CredentialStore implements SecretStore {
     return { keyId: this.keyId, keyVersion: this.keyVersion }
   }
 
-  private recordPending(op: PendingOp): void {
-    // 同一会话内的多次变更按顺序重放；避免 set 后 delete 反复堆积同 id 的 set。
-    if (op.type === 'set' && this.sessionValues.get(op.id) === op.value) return
-    this.pending.push(op)
-  }
-
   private reload(): void {
     this.key = null
     this.keyId = null
@@ -773,26 +755,16 @@ export class CredentialStore implements SecretStore {
 
     try {
       if (pointerExists) {
-        const pointer = readPointerFile(pointerPath)
+        readPointerFile(pointerPath)
         if (!probe.available) {
           this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'v2', legacyBackup }))
           return
         }
-        const { key, entry } = this.loadCredentialKey()
-        if (entry.keyId !== pointer.keyId || entry.keyVersion !== pointer.keyVersion) {
-          throw new KeyMissingError('包装密钥与凭据版本指针不匹配')
-        }
-        const envelope = readDataFile(dataPath)
-        if (envelope.keyId !== entry.keyId || envelope.keyVersion !== entry.keyVersion) {
-          throw new KeyMissingError('包装密钥与凭据密文不匹配')
-        }
-        this.finalizeActive(
-          probe,
-          key,
-          { keyId: entry.keyId, keyVersion: entry.keyVersion },
-          envelope.entries,
-          { activeVersion: 'v2', legacyBackup },
-        )
+        const active = this.loadActiveV2FromDisk()
+        this.finalizeActive(probe, active.key, active.meta, active.entries, {
+          activeVersion: 'v2',
+          legacyBackup,
+        })
         return
       }
 
@@ -821,10 +793,8 @@ export class CredentialStore implements SecretStore {
         return
       }
 
-      if (this.pending.length > 0) {
-        this.initializeFresh(probe)
-        return
-      }
+      // 恢复可读后就不再保留异常期间填写的临时凭据（它们从未落盘，也不会自动保存）。
+      this.sessionValues.clear()
       this.assignStatus(this.freshStatus(probe))
     } catch (error) {
       this.handleLoadError(error, probe, {
@@ -854,7 +824,7 @@ export class CredentialStore implements SecretStore {
       )
       return
     }
-    if (error instanceof KeyMissingError) {
+    if (error instanceof KeyMissingError || error instanceof KeyVerifyError) {
       this.assignStatus(
         this.keyMissingStatus(probe, {
           activeVersion: context.activeVersion,
@@ -940,14 +910,13 @@ export class CredentialStore implements SecretStore {
       purpose !== DATA_KEY_PURPOSE ||
       typeof keyId !== 'string' ||
       !keyId ||
-      typeof keyVersion !== 'number' ||
-      !Number.isInteger(keyVersion) ||
-      keyVersion < 1 ||
+      keyVersion !== DATA_KEY_VERSION ||
       algorithm !== 'aes-256-gcm' ||
       protection !== 'safeStorage' ||
       typeof wrappedKey !== 'string' ||
       !wrappedKey ||
-      typeof createdAt !== 'number'
+      typeof createdAt !== 'number' ||
+      !Number.isFinite(createdAt)
     ) {
       throw new KeyMissingError('credentials 密钥元数据无效')
     }
@@ -1010,7 +979,7 @@ export class CredentialStore implements SecretStore {
     const entry: StoredCredentialKey = {
       purpose: DATA_KEY_PURPOSE,
       keyId: this.randomId(),
-      keyVersion: 1,
+      keyVersion: DATA_KEY_VERSION,
       algorithm: 'aes-256-gcm',
       protection: 'safeStorage',
       wrappedKey: this.wrapCredentialKey(key),
@@ -1020,12 +989,87 @@ export class CredentialStore implements SecretStore {
       version: 1,
       keys: { ...(registry?.keys ?? {}), [DATA_KEY_PURPOSE]: entry },
     }
+    this.writeRegistry(nextRegistry)
+    return { key, meta: { keyId: entry.keyId, keyVersion: entry.keyVersion } }
+  }
+
+  /**
+   * 原子写 JSON，并按测试钩子注入故障。所有凭据相关文件写入都经过这里，
+   * 便于在写入前后注入失败而不依赖文件系统权限。
+   */
+  private writeJsonFile(file: CredentialStoreFile, path: string, value: unknown): void {
+    const fileName =
+      file === 'registry'
+        ? CREDENTIAL_KEY_REGISTRY_FILE
+        : file === 'data'
+          ? CREDENTIAL_DATA_FILE
+          : CREDENTIAL_POINTER_FILE
     try {
-      writeJsonFileAtomic(join(this.dir, CREDENTIAL_KEY_REGISTRY_FILE), nextRegistry)
+      this.hooks.beforeWrite?.(file, path)
+      writeJsonFileAtomic(path, value)
     } catch (error) {
-      throw new StoreWriteError(`写入 secret-keys.json 失败：${errorDetail(error, '未知错误')}`)
+      throw new StoreWriteError(`写入 ${fileName} 失败：${errorDetail(error, '未知错误')}`)
+    }
+    try {
+      this.hooks.afterWrite?.(file, path)
+    } catch (error) {
+      throw new StoreWriteError(`写入 ${fileName} 失败：${errorDetail(error, '未知错误')}`)
+    }
+  }
+
+  private writeRegistry(registry: KeyRegistry): void {
+    this.writeJsonFile('registry', join(this.dir, CREDENTIAL_KEY_REGISTRY_FILE), registry)
+  }
+
+  /**
+   * 从磁盘重新读取 secret-keys.json 并经系统保护（safeStorage）解包，
+   * 严格校验元数据与长度后，要求解包结果与刚写入 / 持有的密钥一致。
+   */
+  private verifyPersistedCredentialKey(expected: {
+    key: Buffer
+    meta: { keyId: string; keyVersion: number }
+  }): { key: Buffer; meta: { keyId: string; keyVersion: number } } {
+    const { key, entry } = this.loadCredentialKey()
+    if (entry.keyId !== expected.meta.keyId || entry.keyVersion !== expected.meta.keyVersion) {
+      throw new KeyVerifyError('回读的凭据密钥标识与写入不一致')
+    }
+    if (!key.equals(expected.key)) {
+      throw new KeyVerifyError('回读解包的凭据密钥与写入不一致')
     }
     return { key, meta: { keyId: entry.keyId, keyVersion: entry.keyVersion } }
+  }
+
+  /**
+   * 正常启动路径的 v2 读取：磁盘版本指针 → 注册表解包密钥 → 数据文件，
+   * 三者的 keyId / keyVersion 必须一致，返回重新解包得到的密钥。
+   */
+  private loadActiveV2FromDisk(): {
+    key: Buffer
+    meta: { keyId: string; keyVersion: number }
+    entries: Record<string, string>
+  } {
+    const pointer = readPointerFile(join(this.dir, CREDENTIAL_POINTER_FILE))
+    const { key, entry } = this.loadCredentialKey()
+    if (entry.keyId !== pointer.keyId || entry.keyVersion !== pointer.keyVersion) {
+      throw new KeyMissingError('包装密钥与凭据版本指针不匹配')
+    }
+    const envelope = readDataFile(join(this.dir, CREDENTIAL_DATA_FILE))
+    if (envelope.keyId !== entry.keyId || envelope.keyVersion !== entry.keyVersion) {
+      throw new KeyMissingError('包装密钥与凭据密文不匹配')
+    }
+    return {
+      key,
+      meta: { keyId: entry.keyId, keyVersion: entry.keyVersion },
+      entries: envelope.entries,
+    }
+  }
+
+  /** 供错误状态使用：按 reload() 的优先级判断磁盘上当前权威版本。 */
+  private activeVersionOnDisk(): CredentialActiveVersion {
+    if (existsSync(join(this.dir, CREDENTIAL_POINTER_FILE))) return 'v2'
+    if (this.hasLegacyFiles()) return 'legacy'
+    if (existsSync(join(this.dir, CREDENTIAL_DATA_FILE))) return 'v2'
+    return 'none'
   }
 
   private writeDataFile(meta: { keyId: string; keyVersion: number }, entries: Record<string, string>): void {
@@ -1037,11 +1081,7 @@ export class CredentialStore implements SecretStore {
       cipher: 'aes-256-gcm',
       entries,
     }
-    try {
-      writeJsonFileAtomic(join(this.dir, CREDENTIAL_DATA_FILE), envelope)
-    } catch (error) {
-      throw new StoreWriteError(`写入 ${CREDENTIAL_DATA_FILE} 失败：${errorDetail(error, '未知错误')}`)
-    }
+    this.writeJsonFile('data', join(this.dir, CREDENTIAL_DATA_FILE), envelope)
   }
 
   private writePointerFile(
@@ -1060,11 +1100,7 @@ export class CredentialStore implements SecretStore {
       pointer.migratedFrom = migratedFrom
       pointer.switchedAt = this.now()
     }
-    try {
-      writeJsonFileAtomic(join(this.dir, CREDENTIAL_POINTER_FILE), pointer)
-    } catch (error) {
-      throw new StoreWriteError(`写入 ${CREDENTIAL_POINTER_FILE} 失败：${errorDetail(error, '未知错误')}`)
-    }
+    this.writeJsonFile('pointer', join(this.dir, CREDENTIAL_POINTER_FILE), pointer)
   }
 
   private initializeFresh(probe: { available: boolean; backend: string }): void {
@@ -1073,12 +1109,39 @@ export class CredentialStore implements SecretStore {
       return
     }
     try {
-      const { key, meta } = this.ensureCredentialKey()
+      // 1. 生成或复用凭据密钥并写入注册表。
+      const prepared = this.ensureCredentialKey()
+      // 2. 从磁盘回读注册表并经系统保护解包，确认写入的密钥可恢复且与内存一致。
+      const verified = this.verifyPersistedCredentialKey(prepared)
+      const meta = verified.meta
+      // 3. 写入初始密文并回读核对。
       this.writeDataFile(meta, {})
+      const staged = readDataFile(join(this.dir, CREDENTIAL_DATA_FILE))
+      if (staged.keyId !== meta.keyId || staged.keyVersion !== meta.keyVersion) {
+        throw new KeyVerifyError('新写入的凭据密文与密钥不匹配')
+      }
+      if (!verifyEntries(verified.key, staged.entries, {})) {
+        throw new KeyVerifyError('新写入的凭据密文回读校验失败')
+      }
+      // 4. 原子切换版本指针。
       this.writePointerFile(meta)
-      this.finalizeActive(probe, key, meta, {}, { activeVersion: 'v2', legacyBackup: false })
+      // 5. 按正常启动路径（指针 + 注册表解包 + 数据文件）再验证一次。
+      const active = this.loadActiveV2FromDisk()
+      if (active.meta.keyId !== meta.keyId || active.meta.keyVersion !== meta.keyVersion) {
+        throw new KeyVerifyError('初始化后的版本指针与密钥不匹配')
+      }
+      if (!verifyEntries(active.key, active.entries, {})) {
+        throw new KeyVerifyError('初始化后按启动路径回读的凭据校验失败')
+      }
+      this.finalizeActive(probe, active.key, active.meta, active.entries, {
+        activeVersion: 'v2',
+        legacyBackup: false,
+      })
     } catch (error) {
-      this.handleLoadError(error, probe, { activeVersion: 'none', legacyBackup: false })
+      this.handleLoadError(error, probe, {
+        activeVersion: this.activeVersionOnDisk(),
+        legacyBackup: false,
+      })
     }
   }
 
@@ -1094,12 +1157,23 @@ export class CredentialStore implements SecretStore {
         throw new DataCorruptError('暂存凭据密文存在无法解密的条目')
       }
       this.writePointerFile(meta)
-      this.finalizeActive(probe, key, meta, envelope.entries, {
+      // 补写指针后按正常启动路径（指针 + 注册表解包 + 数据文件）重新核对。
+      const active = this.loadActiveV2FromDisk()
+      if (active.meta.keyId !== meta.keyId || active.meta.keyVersion !== meta.keyVersion) {
+        throw new KeyMissingError('暂存凭据的版本指针与密钥不匹配')
+      }
+      if (countUnreadableEntries(active.key, active.entries) > 0) {
+        throw new DataCorruptError('暂存凭据按启动路径回读后存在无法解密的条目')
+      }
+      this.finalizeActive(probe, active.key, active.meta, active.entries, {
         activeVersion: 'v2',
         legacyBackup: false,
       })
     } catch (error) {
-      this.handleLoadError(error, probe, { activeVersion: 'v2', legacyBackup: false })
+      this.handleLoadError(error, probe, {
+        activeVersion: this.activeVersionOnDisk(),
+        legacyBackup: false,
+      })
     }
   }
 
@@ -1140,48 +1214,56 @@ export class CredentialStore implements SecretStore {
   }
 
   private migrateLegacy(probe: { available: boolean; backend: string }): void {
-    let switched = false
     this.migrating = true
     try {
-      // 1. 旧版数据严格校验并逐条解密；失败即停，不创建新密钥。
+      // 1. 旧版数据严格校验并逐条解密；失败即停，不创建新密钥、不改任何文件。
       const plain = this.readLegacyPlaintext()
-      // 2. 准备新数据密钥（已有合法包装密钥则复用，不覆盖原状态）。
-      const { key, meta } = this.ensureCredentialKey()
+
+      // 2. 准备新数据密钥（已有合法包装密钥则复用，不覆盖原状态），写入注册表。
+      const prepared = this.ensureCredentialKey()
+
+      // 3. 从磁盘重新读取 secret-keys.json，经系统保护重新解包，严格校验
+      //    用途/版本/标识/长度以及和刚写入密钥的一致性。
+      const recovered = this.verifyPersistedCredentialKey(prepared)
+      const meta = recovered.meta
+
+      // 4. 用重新解包得到的密钥（而不是内存里的原 key）逐条重加密到新数据文件。
       const entries: Record<string, string> = {}
-      for (const [id, value] of Object.entries(plain)) entries[id] = encryptEntry(key, value)
+      for (const [id, value] of Object.entries(plain)) {
+        entries[id] = encryptEntry(recovered.key, value)
+      }
       this.writeDataFile(meta, entries)
 
-      // 3. 重新从磁盘打开新版本并逐条核对值一致，未通过不切换指针。
+      // 5. 重新打开新版本并用重新解包的密钥逐条核对值一致，未通过不切换指针。
       const staged = readDataFile(join(this.dir, CREDENTIAL_DATA_FILE))
       if (staged.keyId !== meta.keyId || staged.keyVersion !== meta.keyVersion) {
         throw new MigrationError('新版本密文与密钥不匹配')
       }
-      if (!verifyEntries(key, staged.entries, plain)) {
+      if (!verifyEntries(recovered.key, staged.entries, plain)) {
         throw new MigrationError('重新打开新版本后逐条核对不一致')
       }
 
-      // 4. 原子切换版本指针（提交点）。
+      // 6. 原子切换版本指针（提交点）。
       this.writePointerFile(meta, 'legacy')
-      switched = true
 
-      // 5. 切换后按重启路径再验证一次：指针 + 密文 + 逐条值一致；失败不自动回退。
-      const pointer = readPointerFile(join(this.dir, CREDENTIAL_POINTER_FILE))
-      if (pointer.keyId !== meta.keyId || pointer.keyVersion !== meta.keyVersion) {
+      // 7. 切换后按正常启动路径（磁盘指针 + 注册表解包 + 数据文件）重新验证；
+      //    失败不自动回退，旧版文件仍然保留。
+      const active = this.loadActiveV2FromDisk()
+      if (active.meta.keyId !== meta.keyId || active.meta.keyVersion !== meta.keyVersion) {
         throw new MigrationError('切换后的版本指针与密钥不匹配')
       }
-      const afterSwitch = readDataFile(join(this.dir, CREDENTIAL_DATA_FILE))
-      if (!verifyEntries(key, afterSwitch.entries, plain)) {
+      if (!verifyEntries(active.key, active.entries, plain)) {
         throw new MigrationError('切换后重新读取的凭据不一致')
       }
 
-      // 6. 验证通过后才清理旧版密钥与密文；清理失败保留旧副本并提示风险。
-      this.finalizeActive(probe, key, meta, afterSwitch.entries, {
+      // 8. 完整验证通过后才清理旧版密钥与密文；清理失败保留旧副本并提示风险。
+      this.finalizeActive(probe, active.key, active.meta, active.entries, {
         activeVersion: 'v2',
         legacyBackup: this.hasLegacyFiles(),
       })
     } catch (error) {
       this.handleLoadError(error, probe, {
-        activeVersion: switched ? 'v2' : 'legacy',
+        activeVersion: this.activeVersionOnDisk(),
         legacyBackup: this.hasLegacyFiles(),
       })
     } finally {
@@ -1196,15 +1278,11 @@ export class CredentialStore implements SecretStore {
     entries: Record<string, string>,
     options: { activeVersion: CredentialActiveVersion; legacyBackup: boolean },
   ): void {
-    let nextEntries = { ...entries }
-    if (this.pending.length > 0) {
-      nextEntries = applyPendingOps(nextEntries, this.pending, key)
-      // 解锁前的会话内写入按顺序落到持久化存储；失败则保留 pending 等待重试。
-      this.writeDataFile(meta, nextEntries)
-      this.pending = []
-    }
+    // 异常期间填写的临时凭据只在本次会话有效：恢复可读后丢弃、不自动落盘，
+    // 避免未经用户确认覆盖既有持久化凭据（持久化数据重新成为唯一事实来源）。
     this.sessionValues.clear()
 
+    const nextEntries = { ...entries }
     const unreadableEntries = countUnreadableEntries(key, nextEntries)
     let legacyBackup = options.legacyBackup
     // 只有新版本全部条目可解密时才清理旧版密钥与密文。
@@ -1229,6 +1307,7 @@ export class CredentialStore implements SecretStore {
     for (const file of [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE]) {
       const path = join(this.dir, file)
       try {
+        this.hooks.beforeUnlinkLegacy?.(file, path)
         unlinkSync(path)
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue

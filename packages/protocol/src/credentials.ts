@@ -28,7 +28,7 @@ export interface CredentialProtectionStatus {
   backend: string
   /** 系统保护是否可用（Linux 上 basic_text 视为不可用）。 */
   available: boolean
-  /** 新填写的凭据是否只能保存在本次会话内存中（不落盘）。 */
+  /** 新填写的凭据是否只能保存在本次会话内存中（不写盘，恢复可读后也不会自动保存）。 */
   memoryOnly: boolean
   /** 既有持久化凭据当前是否可读。 */
   persistedReadable: boolean

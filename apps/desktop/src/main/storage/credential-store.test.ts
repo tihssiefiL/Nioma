@@ -20,8 +20,10 @@ import {
   CredentialStore,
   LEGACY_MASTER_KEY_FILE,
   LEGACY_SECRETS_FILE,
+  type CredentialStoreHooks,
   type SafeStorageAdapter,
 } from './credential-store'
+import { INDEX_KEY_ENTRY, SearchIndexKeyStore } from './search-index-key'
 
 interface TestProtection {
   adapter: SafeStorageAdapter
@@ -78,8 +80,41 @@ function tempDir(): string {
   return dir
 }
 
-function storeAt(dir: string, protection: TestProtection, platform: NodeJS.Platform = 'darwin'): CredentialStore {
-  return new CredentialStore({ dir, protection: protection.adapter, platform })
+function storeAt(
+  dir: string,
+  protection: TestProtection,
+  platform: NodeJS.Platform = 'darwin',
+  hooks?: CredentialStoreHooks,
+): CredentialStore {
+  return new CredentialStore({
+    dir,
+    protection: protection.adapter,
+    platform,
+    ...(hooks ? { hooks } : {}),
+  })
+}
+
+/** 用可控的 encrypt/decrypt 包装层构造测试用 protection（不拦截其他调用）。 */
+function protectionWithDecrypt(
+  protection: TestProtection,
+  decrypt: (blob: Buffer) => string,
+): TestProtection {
+  return {
+    adapter: {
+      isEncryptionAvailable: () => protection.adapter.isEncryptionAvailable(),
+      encryptString: (plain) => protection.adapter.encryptString(plain),
+      decryptString: (blob) => decrypt(blob),
+      getSelectedStorageBackend: () => protection.adapter.getSelectedStorageBackend?.() ?? 'gnome_libsecret',
+    },
+    state: protection.state,
+  }
+}
+
+function registryKeys(dir: string): Record<string, Record<string, unknown>> {
+  return readJson(join(dir, CREDENTIAL_KEY_REGISTRY_FILE)).keys as Record<
+    string,
+    Record<string, unknown>
+  >
 }
 
 function legacyEncrypt(key: Buffer, plain: string): string {
@@ -342,7 +377,7 @@ describe('CredentialStore', () => {
     }
   })
 
-  it('旧版缺 master.key 或长度错误：state key-missing，绝不自动生成替代密钥；恢复后重试可迁移并落盘会话值', () => {
+  it('旧版缺 master.key 或长度错误：state key-missing，绝不自动生成替代密钥；恢复后重试仅迁移旧数据，临时凭据不自动落盘', () => {
     for (const mode of ['missing', 'bad-length'] as const) {
       const dir = tempDir()
       const protection = createProtection()
@@ -360,6 +395,8 @@ describe('CredentialStore', () => {
       expect(status.memoryOnly).toBe(true)
       expect(status.persistedReadable).toBe(false)
       expect(status.message).toContain('CREDENTIAL_KEY_MISSING')
+      expect(status.hint).toContain('仅本次会话')
+      expect(status.hint).toContain('不会自动保存')
       expect(store.get('ch-1')).toBeNull()
       expect(existsSync(join(dir, CREDENTIAL_KEY_REGISTRY_FILE))).toBe(false)
       expect(existsSync(join(dir, CREDENTIAL_DATA_FILE))).toBe(false)
@@ -368,24 +405,25 @@ describe('CredentialStore', () => {
       store.set('ch-session', 'sk-session')
       store.retry()
       expectState(store.getStatus(), 'key-missing')
+      expect(store.get('ch-session')).toBe('sk-session')
 
-      // 恢复原密钥后重试：完成迁移，并在验证后落盘损坏期间保存的会话值。
+      // 恢复原密钥后重试：完成迁移；异常期间填写的临时凭据不会自动落盘。
       writeFileSync(join(dir, LEGACY_MASTER_KEY_FILE), originalKey)
       const retried = store.retry()
       expectState(retried, 'ready')
       expect(retried.activeVersion).toBe('v2')
       expect(retried.legacyBackup).toBe(false)
       expect(store.get('ch-1')).toBe('sk-legacy')
-      expect(store.get('ch-session')).toBe('sk-session')
+      expect(store.get('ch-session')).toBeNull()
       expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(false)
       expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(false)
       const reopened = storeAt(dir, protection)
       expect(reopened.get('ch-1')).toBe('sk-legacy')
-      expect(reopened.get('ch-session')).toBe('sk-session')
+      expect(reopened.get('ch-session')).toBeNull()
     }
   })
 
-  it('系统保护不可用（Linux basic_text）：不写盘、仅会话内存；切换为真实密钥环后重试落盘', () => {
+  it('系统保护不可用（Linux basic_text）：不写盘、仅会话内存；切换为真实密钥环后不自动落盘临时值', () => {
     const dir = tempDir()
     const protection = createProtection({ available: true, backend: 'basic_text' })
     const store = storeAt(dir, protection, 'linux')
@@ -399,6 +437,8 @@ describe('CredentialStore', () => {
     expect(initial.activeVersion).toBe('none')
     expect(initial.message).toContain('CREDENTIAL_STORE_UNAVAILABLE')
     expect(initial.hint).toContain('重试解锁')
+    expect(initial.hint).toContain('仅本次会话')
+    expect(initial.hint).toContain('不会自动保存')
     expect(readdirSync(dir)).toEqual([])
 
     store.set('ch-1', 'sk-session')
@@ -409,25 +449,30 @@ describe('CredentialStore', () => {
     expect(store.get('ch-1')).toBe('sk-session')
 
     protection.state.backend = 'gnome_libsecret'
-    const ready = store.retry()
-    expectState(ready, 'ready')
-    expect(ready.available).toBe(true)
-    expect(ready.backend).toBe('gnome_libsecret')
-    expect(ready.activeVersion).toBe('v2')
-    expect(ready.memoryOnly).toBe(false)
-    expect(store.get('ch-1')).toBe('sk-session')
+    // 恢复系统保护只解除限制：异常期间填写的临时凭据不会自动写盘。
+    const unlocked = store.retry()
+    expectState(unlocked, 'fresh')
+    expect(unlocked.available).toBe(true)
+    expect(unlocked.backend).toBe('gnome_libsecret')
+    expect(unlocked.activeVersion).toBe('none')
+    expect(unlocked.memoryOnly).toBe(false)
+    expect(store.get('ch-1')).toBeNull()
+    expect(readdirSync(dir)).toEqual([])
+
+    // 用户明确重新填写并保存后才落盘。
+    store.set('ch-1', 'sk-session')
+    expectState(store.getStatus(), 'ready')
     expect(readdirSync(dir).sort()).toEqual([
       CREDENTIAL_KEY_REGISTRY_FILE,
       CREDENTIAL_POINTER_FILE,
       CREDENTIAL_DATA_FILE,
     ])
-
     const reopened = storeAt(dir, protection, 'linux')
     expectState(reopened.getStatus(), 'ready')
     expect(reopened.get('ch-1')).toBe('sk-session')
   })
 
-  it('已有 v2 数据时系统保护不可用：读取失败但保留原文件，会话内改动在解锁后按顺序落盘', () => {
+  it('已有 v2 数据时系统保护不可用：保留原文件，解锁后丢弃会话临时改动、不覆盖原有持久化凭据', () => {
     const dir = tempDir()
     const protection = createProtection()
     const first = storeAt(dir, protection)
@@ -447,26 +492,67 @@ describe('CredentialStore', () => {
     expect(status.memoryOnly).toBe(true)
     expect(status.persistedReadable).toBe(false)
     expect(status.message).toContain('CREDENTIAL_STORE_UNAVAILABLE')
+    expect(status.hint).toContain('不会自动保存')
     expect(locked.get('ch-1')).toBeNull()
     expect(snapshotFiles(dir, Object.keys(before))).toEqual(before)
 
     locked.set('ch-2', 'sk-2')
+    locked.set('ch-keep', 'sk-temp-override')
     locked.delete('ch-1')
     expect(locked.get('ch-2')).toBe('sk-2')
+    expect(locked.get('ch-keep')).toBe('sk-temp-override')
     expect(locked.get('ch-1')).toBeNull()
     expect(snapshotFiles(dir, Object.keys(before))).toEqual(before)
 
     protection.state.available = true
     const ready = locked.retry()
     expectState(ready, 'ready')
-    expect(locked.get('ch-1')).toBeNull()
-    expect(locked.get('ch-2')).toBe('sk-2')
+    // 会话临时改动全部丢弃，磁盘上的既有持久化凭据重新成为唯一来源。
+    expect(locked.get('ch-1')).toBe('sk-1')
     expect(locked.get('ch-keep')).toBe('sk-keep')
+    expect(locked.get('ch-2')).toBeNull()
 
     const reopened = storeAt(dir, protection)
-    expect(reopened.get('ch-1')).toBeNull()
-    expect(reopened.get('ch-2')).toBe('sk-2')
+    expect(reopened.get('ch-1')).toBe('sk-1')
     expect(reopened.get('ch-keep')).toBe('sk-keep')
+    expect(reopened.get('ch-2')).toBeNull()
+  })
+
+  it('异常期间的 set / delete / deleteByPrefix 只影响本次会话视图，磁盘完全不变', () => {
+    const dir = tempDir()
+    const protection = createProtection()
+    const first = storeAt(dir, protection)
+    first.set('ch-1', 'sk-1')
+    first.set('ch-2', 'sk-2')
+    first.set('plugin.a.token', 'p-a')
+    first.set('plugin.b.token', 'p-b')
+    const before = snapshotFiles(dir, [
+      CREDENTIAL_KEY_REGISTRY_FILE,
+      CREDENTIAL_POINTER_FILE,
+      CREDENTIAL_DATA_FILE,
+    ])
+
+    protection.state.available = false
+    const locked = storeAt(dir, protection)
+    locked.set('ch-1', 'sk-temp')
+    expect(locked.get('ch-1')).toBe('sk-temp')
+    locked.delete('ch-2')
+    expect(locked.get('ch-2')).toBeNull()
+    locked.deleteByPrefix('plugin.a.')
+    expect(locked.get('plugin.a.token')).toBeNull()
+    expect(locked.get('plugin.b.token')).toBeNull()
+    locked.set('ch-new', 'sk-new')
+    expect(locked.get('ch-new')).toBe('sk-new')
+    expect(snapshotFiles(dir, Object.keys(before))).toEqual(before)
+
+    protection.state.available = true
+    expectState(locked.retry(), 'ready')
+    expect(locked.get('ch-1')).toBe('sk-1')
+    expect(locked.get('ch-2')).toBe('sk-2')
+    expect(locked.get('plugin.a.token')).toBe('p-a')
+    expect(locked.get('plugin.b.token')).toBe('p-b')
+    expect(locked.get('ch-new')).toBeNull()
+    expect(snapshotFiles(dir, Object.keys(before))).toEqual(before)
   })
 
   it('系统钥匙串锁定（可用性仍为 true 但无法解包）：保留数据，解锁后重试恢复', () => {
@@ -498,8 +584,8 @@ describe('CredentialStore', () => {
     const ready = locked.retry()
     expectState(ready, 'ready')
     expect(locked.get('ch-1')).toBe('sk-1')
-    expect(locked.get('ch-2')).toBe('sk-2')
-    expect(storeAt(dir, protection).get('ch-2')).toBe('sk-2')
+    expect(locked.get('ch-2')).toBeNull()
+    expect(storeAt(dir, protection).get('ch-2')).toBeNull()
   })
 
   it('复制目录到另一把系统密钥（另一 OS 用户 / 机器）无法解包，不改写原数据', () => {
@@ -557,15 +643,15 @@ describe('CredentialStore', () => {
     missing.retry()
     expectState(missing.getStatus(), 'key-missing')
 
-    // 恢复原包装密钥后重试：可读回原值，损坏期间会话值落盘。
+    // 恢复原包装密钥后重试：可读回原值；损坏期间的临时凭据不自动落盘。
     writeFileSync(join(dir, CREDENTIAL_KEY_REGISTRY_FILE), registryRaw)
     const ready = missing.retry()
     expectState(ready, 'ready')
     expect(missing.get('ch-1')).toBe('sk-1')
-    expect(missing.get('ch-2')).toBe('sk-session')
+    expect(missing.get('ch-2')).toBeNull()
     const reopened = storeAt(dir, protection)
     expect(reopened.get('ch-1')).toBe('sk-1')
-    expect(reopened.get('ch-2')).toBe('sk-session')
+    expect(reopened.get('ch-2')).toBeNull()
   })
 
   it('包装密钥文件损坏（无效 JSON / 无效 wrappedKey / 与版本指针不匹配）均不覆盖，报 key-missing', () => {
@@ -614,7 +700,7 @@ describe('CredentialStore', () => {
     }
   })
 
-  it('数据文件损坏：state corrupt 保留文件；修复后重试并落盘会话改动', () => {
+  it('数据文件损坏：state corrupt 保留文件；修复后重试恢复原值且不落盘会话改动', () => {
     const dir = tempDir()
     const protection = createProtection()
     const first = storeAt(dir, protection)
@@ -646,10 +732,10 @@ describe('CredentialStore', () => {
     const ready = store.retry()
     expectState(ready, 'ready')
     expect(store.get('ch-1')).toBe('sk-1')
-    expect(store.get('ch-2')).toBe('sk-session')
+    expect(store.get('ch-2')).toBeNull()
     const reopened = storeAt(dir, protection)
     expect(reopened.get('ch-1')).toBe('sk-1')
-    expect(reopened.get('ch-2')).toBe('sk-session')
+    expect(reopened.get('ch-2')).toBeNull()
   })
 
   it('损坏条目：其余条目可读，unreadableEntries 与提示可见，新写入不丢失坏条目原密文', () => {
@@ -852,5 +938,441 @@ describe('CredentialStore', () => {
     expect(serialized).not.toContain(readFileSync(join(dir, CREDENTIAL_KEY_REGISTRY_FILE), 'utf8'))
     unsubscribe()
     expect(CREDENTIALS_IPC.STATUS).toBe('credentials:status')
+  })
+
+  describe('密钥恢复验证与故障注入（P0）', () => {
+    it('迁移：包装成功后系统保护解包失败时停住，不写密文/指针且旧版文件不变，解锁后可重试完成', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      let decryptFails = true
+      const faulty = protectionWithDecrypt(protection, (blob) => {
+        if (decryptFails) throw new Error('keychain locked')
+        return protection.adapter.decryptString(blob)
+      })
+      writeLegacy(dir, { 'ch-1': 'sk-legacy-1', 'ch-2': 'sk-legacy-2' })
+      const legacyBefore = snapshotFiles(dir, [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE])
+
+      const store = storeAt(dir, faulty)
+      const status = store.getStatus()
+      expectState(status, 'unavailable')
+      expect(status.activeVersion).toBe('legacy')
+      expect(status.legacyBackup).toBe(true)
+      expect(status.memoryOnly).toBe(true)
+      expect(status.message).toContain('CREDENTIAL_STORE_UNAVAILABLE')
+      expect(store.get('ch-1')).toBeNull()
+      expect(snapshotFiles(dir, [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE])).toEqual(legacyBefore)
+      expect(existsSync(join(dir, CREDENTIAL_DATA_FILE))).toBe(false)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+      // 包装密钥已写入（encryptString 成功），解锁后重试会复用这把密钥。
+      const wrapped = registryKeys(dir).credentials?.wrappedKey
+      expect(typeof wrapped).toBe('string')
+
+      decryptFails = false
+      const ready = store.retry()
+      expectState(ready, 'ready')
+      expect(ready.activeVersion).toBe('v2')
+      expect(ready.legacyBackup).toBe(false)
+      expect(store.get('ch-1')).toBe('sk-legacy-1')
+      expect(store.get('ch-2')).toBe('sk-legacy-2')
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(false)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(false)
+      expect(registryKeys(dir).credentials?.wrappedKey).toBe(wrapped)
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-legacy-1')
+    })
+
+    it('迁移：包装密钥写入后损坏（JSON 损坏 / wrappedKey 损坏）不切换指针、不删旧文件，修复后可重试', () => {
+      for (const mode of ['invalid-json', 'bad-wrapped-key'] as const) {
+        const dir = tempDir()
+        const protection = createProtection()
+        writeLegacy(dir, { 'ch-1': 'sk-legacy' })
+        const legacyBefore = snapshotFiles(dir, [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE])
+        let corrupted = false
+        const store = storeAt(dir, protection, 'darwin', {
+          afterWrite: (file, path) => {
+            if (file !== 'registry' || corrupted) return
+            corrupted = true
+            if (mode === 'invalid-json') {
+              writeFileSync(path, '{corrupted')
+            } else {
+              const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
+                keys: Record<string, Record<string, unknown>>
+              }
+              parsed.keys.credentials!.wrappedKey = randomBytes(48).toString('base64')
+              writeFileSync(path, JSON.stringify(parsed))
+            }
+          },
+        })
+
+        const status = store.getStatus()
+        expect(corrupted).toBe(true)
+        expect(['key-missing', 'unavailable']).toContain(status.state)
+        expect(status.activeVersion).toBe('legacy')
+        expect(status.legacyBackup).toBe(true)
+        expect(status.memoryOnly).toBe(true)
+        expect(store.get('ch-1')).toBeNull()
+        expect(snapshotFiles(dir, [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE])).toEqual(legacyBefore)
+        expect(existsSync(join(dir, CREDENTIAL_DATA_FILE))).toBe(false)
+        expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+
+        // 人工修复：丢弃已损坏且无对应新版密文的注册表，重试会重新生成密钥并完成迁移。
+        rmSync(join(dir, CREDENTIAL_KEY_REGISTRY_FILE), { force: true })
+        const ready = store.retry()
+        expectState(ready, 'ready')
+        expect(ready.activeVersion).toBe('v2')
+        expect(ready.legacyBackup).toBe(false)
+        expect(store.get('ch-1')).toBe('sk-legacy')
+        expect(storeAt(dir, protection).get('ch-1')).toBe('sk-legacy')
+      }
+    })
+
+    it('迁移：解包得到等长但内容不同的密钥时拒绝继续，保留旧版文件，恢复正确解包后可重试', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      let wrongKey = true
+      const faulty = protectionWithDecrypt(protection, (blob) => {
+        if (wrongKey) return randomBytes(32).toString('base64')
+        return protection.adapter.decryptString(blob)
+      })
+      writeLegacy(dir, { 'ch-1': 'sk-legacy' })
+      const legacyBefore = snapshotFiles(dir, [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE])
+
+      const store = storeAt(dir, faulty)
+      const status = store.getStatus()
+      expectState(status, 'key-missing')
+      expect(status.activeVersion).toBe('legacy')
+      expect(status.legacyBackup).toBe(true)
+      expect(status.memoryOnly).toBe(true)
+      expect(store.get('ch-1')).toBeNull()
+      expect(snapshotFiles(dir, [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE])).toEqual(legacyBefore)
+      expect(existsSync(join(dir, CREDENTIAL_DATA_FILE))).toBe(false)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+
+      wrongKey = false
+      const ready = store.retry()
+      expectState(ready, 'ready')
+      expect(ready.activeVersion).toBe('v2')
+      expect(store.get('ch-1')).toBe('sk-legacy')
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-legacy')
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(false)
+    })
+
+    it('迁移：secret-keys.json 写入失败时保留旧版文件且不写密文，修复后可重试', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      writeLegacy(dir, { 'ch-1': 'sk-legacy' })
+      const legacyBefore = snapshotFiles(dir, [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE])
+      let fail = true
+      const store = storeAt(dir, protection, 'darwin', {
+        beforeWrite: (file) => {
+          if (fail && file === 'registry') throw new Error('disk full')
+        },
+      })
+
+      const status = store.getStatus()
+      expectState(status, 'corrupt')
+      expect(status.message).toContain('CREDENTIAL_STORE_WRITE_FAILED')
+      expect(status.activeVersion).toBe('legacy')
+      expect(status.legacyBackup).toBe(true)
+      expect(existsSync(join(dir, CREDENTIAL_KEY_REGISTRY_FILE))).toBe(false)
+      expect(existsSync(join(dir, CREDENTIAL_DATA_FILE))).toBe(false)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+      expect(snapshotFiles(dir, [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE])).toEqual(legacyBefore)
+
+      fail = false
+      const ready = store.retry()
+      expectState(ready, 'ready')
+      expect(ready.activeVersion).toBe('v2')
+      expect(ready.legacyBackup).toBe(false)
+      expect(store.get('ch-1')).toBe('sk-legacy')
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-legacy')
+    })
+
+    it('迁移：新密文写入失败时保留旧版文件与已写注册表，重试复用同一包装密钥完成迁移', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      writeLegacy(dir, { 'ch-1': 'sk-legacy' })
+      let fail = true
+      const store = storeAt(dir, protection, 'darwin', {
+        beforeWrite: (file) => {
+          if (fail && file === 'data') throw new Error('no space left')
+        },
+      })
+
+      const status = store.getStatus()
+      expectState(status, 'corrupt')
+      expect(status.message).toContain('CREDENTIAL_STORE_WRITE_FAILED')
+      expect(status.activeVersion).toBe('legacy')
+      expect(status.legacyBackup).toBe(true)
+      const wrapped = registryKeys(dir).credentials?.wrappedKey
+      expect(typeof wrapped).toBe('string')
+      expect(existsSync(join(dir, CREDENTIAL_DATA_FILE))).toBe(false)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(true)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(true)
+
+      fail = false
+      const ready = store.retry()
+      expectState(ready, 'ready')
+      expect(ready.legacyBackup).toBe(false)
+      expect(store.get('ch-1')).toBe('sk-legacy')
+      // 没有因为写入失败而另生成替代密钥覆盖已有条目。
+      expect(registryKeys(dir).credentials?.wrappedKey).toBe(wrapped)
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-legacy')
+    })
+
+    it('迁移：指针切换写入失败时保持旧版为权威版本，旧文件保留，重试可完成切换', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      writeLegacy(dir, { 'ch-1': 'sk-legacy' })
+      let fail = true
+      const store = storeAt(dir, protection, 'darwin', {
+        beforeWrite: (file) => {
+          if (fail && file === 'pointer') throw new Error('pointer write failed')
+        },
+      })
+
+      const status = store.getStatus()
+      expectState(status, 'corrupt')
+      expect(status.message).toContain('CREDENTIAL_STORE_WRITE_FAILED')
+      expect(status.activeVersion).toBe('legacy')
+      expect(status.legacyBackup).toBe(true)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(true)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(true)
+      // 新密文已暂存但尚未提交。
+      expect(existsSync(join(dir, CREDENTIAL_DATA_FILE))).toBe(true)
+
+      fail = false
+      const ready = store.retry()
+      expectState(ready, 'ready')
+      expect(ready.activeVersion).toBe('v2')
+      expect(ready.legacyBackup).toBe(false)
+      expect(store.get('ch-1')).toBe('sk-legacy')
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(false)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(false)
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-legacy')
+    })
+
+    it('迁移：指针切换后发生异常时不删旧文件、不自动降级；重试后恢复已验证状态并清理旧文件', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      writeLegacy(dir, { 'ch-1': 'sk-legacy' })
+      let explode = true
+      const store = storeAt(dir, protection, 'darwin', {
+        afterWrite: (file) => {
+          if (file === 'pointer' && explode) {
+            explode = false
+            throw new Error('post-switch crash')
+          }
+        },
+      })
+
+      const status = store.getStatus()
+      expectState(status, 'corrupt')
+      expect(status.message).toContain('CREDENTIAL_STORE_WRITE_FAILED')
+      expect(status.activeVersion).toBe('v2')
+      expect(status.legacyBackup).toBe(true)
+      // 指针与密文均已写入，旧版密钥与密文仍然保留。
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(true)
+      expect(existsSync(join(dir, CREDENTIAL_DATA_FILE))).toBe(true)
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(true)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(true)
+
+      const ready = store.retry()
+      expectState(ready, 'ready')
+      expect(ready.activeVersion).toBe('v2')
+      expect(ready.legacyBackup).toBe(false)
+      expect(store.get('ch-1')).toBe('sk-legacy')
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(false)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(false)
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-legacy')
+    })
+
+    it('迁移：验证通过但旧版文件清理失败时保留旧副本并提示风险，重试后清理', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      writeLegacy(dir, { 'ch-1': 'sk-legacy' })
+      let failCleanup = true
+      const store = storeAt(dir, protection, 'darwin', {
+        beforeUnlinkLegacy: () => {
+          if (failCleanup) throw new Error('EBUSY')
+        },
+      })
+
+      const status = store.getStatus()
+      expectState(status, 'ready')
+      expect(status.activeVersion).toBe('v2')
+      expect(status.legacyBackup).toBe(true)
+      expect(status.hint).toContain('CREDENTIAL_LEGACY_BACKUP')
+      expect(store.get('ch-1')).toBe('sk-legacy')
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(true)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(true)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(true)
+
+      failCleanup = false
+      const retried = store.retry()
+      expectState(retried, 'ready')
+      expect(retried.legacyBackup).toBe(false)
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(false)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(false)
+      expect(store.get('ch-1')).toBe('sk-legacy')
+    })
+
+    it('迁移后用全新 CredentialStore 实例恢复全部凭据（多前缀与多条目）', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      const legacyValues = {
+        'ch-1': 'sk-1',
+        'ch-2': 'sk-2',
+        'plugin.com.acme.token': 'plugin-token',
+        'worker-token-client-1': 'worker-token',
+      }
+      writeLegacy(dir, legacyValues)
+      expectState(storeAt(dir, protection).getStatus(), 'ready')
+
+      const reopened = new CredentialStore({
+        dir,
+        protection: protection.adapter,
+        platform: 'darwin',
+      })
+      const status = reopened.getStatus()
+      expectState(status, 'ready')
+      expect(status.activeVersion).toBe('v2')
+      expect(status.legacyBackup).toBe(false)
+      expect(status.unreadableEntries).toBe(0)
+      for (const [id, value] of Object.entries(legacyValues)) {
+        expect(reopened.get(id)).toBe(value)
+      }
+      expect(reopened.get('missing')).toBeNull()
+      expect(readdirSync(dir).sort()).toEqual([
+        CREDENTIAL_KEY_REGISTRY_FILE,
+        CREDENTIAL_POINTER_FILE,
+        CREDENTIAL_DATA_FILE,
+      ])
+    })
+
+    it('新装首次保存：包装密钥回读解包不一致时拒绝写数据/指针，不产生不可恢复状态，修复后可保存', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      let wrongKey = true
+      const faulty = protectionWithDecrypt(protection, (blob) => {
+        if (wrongKey) return randomBytes(32).toString('base64')
+        return protection.adapter.decryptString(blob)
+      })
+      const store = storeAt(dir, faulty)
+      expectState(store.getStatus(), 'fresh')
+
+      store.set('ch-1', 'sk-1')
+      const failed = store.getStatus()
+      expectState(failed, 'key-missing')
+      expect(failed.memoryOnly).toBe(true)
+      expect(failed.activeVersion).toBe('none')
+      // 失败时只能落到会话内存，不写密文/指针。
+      expect(store.get('ch-1')).toBe('sk-1')
+      expect(existsSync(join(dir, CREDENTIAL_KEY_REGISTRY_FILE))).toBe(true)
+      expect(existsSync(join(dir, CREDENTIAL_DATA_FILE))).toBe(false)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+      const wrapped = registryKeys(dir).credentials?.wrappedKey
+      expect(typeof wrapped).toBe('string')
+
+      wrongKey = false
+      // 恢复后重新检查为 fresh（不自动保存临时值），重新保存才落盘。
+      expectState(store.retry(), 'fresh')
+      expect(store.get('ch-1')).toBeNull()
+      store.set('ch-1', 'sk-1')
+      expectState(store.getStatus(), 'ready')
+      expect(store.get('ch-1')).toBe('sk-1')
+      expect(registryKeys(dir).credentials?.wrappedKey).toBe(wrapped)
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-1')
+    })
+
+    it('新装首次保存：初始密文写入失败不产生不可恢复状态，重试后正常保存', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      let fail = true
+      const store = storeAt(dir, protection, 'darwin', {
+        beforeWrite: (file) => {
+          if (fail && file === 'data') throw new Error('disk full')
+        },
+      })
+      expectState(store.getStatus(), 'fresh')
+
+      store.set('ch-1', 'sk-1')
+      const failed = store.getStatus()
+      expectState(failed, 'corrupt')
+      expect(failed.message).toContain('CREDENTIAL_STORE_WRITE_FAILED')
+      expect(failed.activeVersion).toBe('none')
+      expect(store.get('ch-1')).toBe('sk-1')
+      expect(existsSync(join(dir, CREDENTIAL_DATA_FILE))).toBe(false)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+
+      fail = false
+      expectState(store.retry(), 'fresh')
+      expect(store.get('ch-1')).toBeNull()
+      store.set('ch-1', 'sk-1')
+      expectState(store.getStatus(), 'ready')
+      expect(store.get('ch-1')).toBe('sk-1')
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-1')
+    })
+
+    it('与搜索索引共用 secret-keys.json：凭据初始化/迁移保留 keys.index，索引轮换保留 keys.credentials', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      const indexStore = new SearchIndexKeyStore({
+        dir,
+        protection: protection.adapter,
+        platform: 'darwin',
+      })
+      const created = indexStore.create()
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+      const indexEntry = registryKeys(dir)[INDEX_KEY_ENTRY]
+      expect(indexEntry).toBeTruthy()
+
+      // 旧版凭据迁移写入 credentials 条目时保留 index 条目。
+      writeLegacy(dir, { 'ch-1': 'sk-legacy' })
+      const migrated = storeAt(dir, protection)
+      expectState(migrated.getStatus(), 'ready')
+      expect(registryKeys(dir)[INDEX_KEY_ENTRY]).toEqual(indexEntry)
+      expect(migrated.get('ch-1')).toBe('sk-legacy')
+      const loaded = indexStore.load()
+      expect(loaded.status).toBe('ok')
+      if (loaded.status === 'ok') expect(loaded.key.equals(created.key)).toBe(true)
+
+      // 索引显式重建轮换密钥时保留 credentials 条目，凭据仍可读。
+      const credentialsEntry = registryKeys(dir).credentials
+      const rotated = indexStore.create()
+      expect(rotated.ok).toBe(true)
+      if (!rotated.ok) return
+      expect(registryKeys(dir).credentials).toEqual(credentialsEntry)
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-legacy')
+      const reloaded = indexStore.load()
+      expect(reloaded.status).toBe('ok')
+      if (reloaded.status === 'ok') expect(reloaded.key.equals(rotated.key)).toBe(true)
+    })
+
+    it('新装首次保存与搜索索引密钥共存：credentials 写入不覆盖已有 keys.index', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      const indexStore = new SearchIndexKeyStore({
+        dir,
+        protection: protection.adapter,
+        platform: 'darwin',
+      })
+      const created = indexStore.create()
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+      const indexEntry = registryKeys(dir)[INDEX_KEY_ENTRY]
+
+      const store = storeAt(dir, protection)
+      store.set('ch-1', 'sk-1')
+      expectState(store.getStatus(), 'ready')
+      expect(registryKeys(dir)[INDEX_KEY_ENTRY]).toEqual(indexEntry)
+      expect(store.get('ch-1')).toBe('sk-1')
+      const loaded = indexStore.load()
+      expect(loaded.status).toBe('ok')
+      if (loaded.status === 'ok') expect(loaded.key.equals(created.key)).toBe(true)
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-1')
+    })
   })
 })

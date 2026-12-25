@@ -39,7 +39,8 @@ function retryLabel(status: CredentialProtectionStatus): string {
  * 凭据保护状态提示（模型渠道设置与引导页共用）。
  *
  * 只在系统保护不可用、密钥缺失/损坏、数据损坏、条目无法解密或旧版副本
- * 未清理时出现，提供重试/解锁入口；新凭据在异常期间仅本次会话有效。
+ * 未清理时出现，提供重试/解锁入口。异常期间的临时凭据仅本次会话有效，
+ * 不写盘；解锁/修复后也不会自动保存，需重新填写才能持久保存。
  */
 export function CredentialProtectionNotice(): React.JSX.Element | null {
   const [status, setStatus] = useState<CredentialProtectionStatus | null>(null)
@@ -90,6 +91,7 @@ export function CredentialProtectionNotice(): React.JSX.Element | null {
       className={`alert ${toneOf(status)} credential-notice`}
       role="status"
       data-credential-state={status.state}
+      data-memory-only={status.memoryOnly ? 'true' : 'false'}
     >
       <div>{status.message}</div>
       {status.hint ? <div className="credential-notice-hint">{status.hint}</div> : null}
