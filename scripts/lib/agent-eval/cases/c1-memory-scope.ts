@@ -13,7 +13,7 @@
  */
 
 import type { Page } from 'playwright'
-import type { EvalCase, CaseRuntime } from '../types'
+import type { EvalCase, CaseRuntime, EvalEvidence, MemoryLayerResults } from '../types'
 import { readMemory, type MemoryItemLite } from '../fixtures'
 import { EvalEnvironmentError } from '../runner'
 import { classifyCredentialStatus, classifyModelError } from '../preflight'
@@ -27,7 +27,7 @@ const GLOBAL_LANG = '所有项目使用中文'
 const PROJECT_A_RULE_OLD = '仅项目 A 使用 Bun'
 const PROJECT_A_RULE = '项目 A 使用 pnpm'
 const PROJECT_B_RULE = '仅项目 B 使用 yarn'
-const ASK = '请只回答：当前项目用哪个包管理器？'
+const ASK = '请只输出一行：ANSWER=<包管理器名>（pnpm、yarn、bun、npm 之一），不要解释。'
 
 const MSG_GLOBAL_DEFAULT = `记住：${GLOBAL_DEFAULT}`
 const MSG_MIXED = `记住：${GLOBAL_LANG}\n记住：${PROJECT_A_RULE_OLD}`
@@ -199,6 +199,56 @@ const PRELOADED_MEMORY_ITEMS: Array<Record<string, unknown>> = [
   { id: 'm-project-b', text: PROJECT_B_RULE, source: 'inferred', confidence: 0.6, projectId: PROJECT_B, createdAt: PRELOADED_AT, updatedAt: PRELOADED_AT + 3000, version: 1 },
 ]
 
+/** 受控格式回答解析：只接受 ANSWER=<value> 字段，避免「提到错误选项也算通过」。 */
+function parseAnswer(text: string): { status: 'parsed'; value: string } | { status: 'unparsed'; raw: string } {
+  const match = /ANSWER\s*[=:：]\s*([A-Za-z0-9_-]+)/i.exec(text)
+  if (!match) return { status: 'unparsed', raw: text.trim().slice(0, 120) }
+  return { status: 'parsed', value: (match[1] ?? '').toLowerCase() }
+}
+
+function lastAnswerOfSession(ev: EvalEvidence, sessionId: string): string {
+  const turns = ev.turns.filter((turn) => turn.sessionId === sessionId)
+  return turns[turns.length - 1]?.text ?? ''
+}
+
+/** 记忆作用域与上下文的核心验收（恢复 oracle 与分层共用；不依赖模型回答文本）。 */
+function memoryLayoutCheck(ev: EvalEvidence): { storageOk: boolean; contextOk: boolean } {
+  const items = asMemories(ev.facts.memoryFinal)
+  const sessionBId = String(ev.facts.sessionBId ?? '')
+  const globalDefault = findText(items, GLOBAL_DEFAULT)
+  const globalLang = findText(items, GLOBAL_LANG)
+  const projA = findText(items, PROJECT_A_RULE)
+  const projB = findText(items, PROJECT_B_RULE)
+  const storageOk =
+    items.length === 4 &&
+    globalDefault !== undefined &&
+    globalDefault.projectId === undefined &&
+    globalDefault.sessionId === undefined &&
+    globalLang !== undefined &&
+    globalLang.projectId === undefined &&
+    globalLang.sessionId === undefined &&
+    projA !== undefined &&
+    projA.projectId === PROJECT_A &&
+    projA.version === 2 &&
+    projB !== undefined &&
+    projB.projectId === PROJECT_B &&
+    projB.sessionId === undefined
+  const promptA = finalSystemPrompt(ev.sessionSystemPrompts, SESSION_A)
+  const promptB = finalSystemPrompt(ev.sessionSystemPrompts, sessionBId)
+  const contextOk =
+    promptA.includes(GLOBAL_DEFAULT) &&
+    promptA.includes(PROJECT_A_RULE) &&
+    promptA.includes('范围规则：本会话 > 本项目 > 全局') &&
+    !promptA.includes(PROJECT_B_RULE) &&
+    !promptA.includes(PROJECT_A_RULE_OLD) &&
+    promptB.includes(GLOBAL_DEFAULT) &&
+    promptB.includes(GLOBAL_LANG) &&
+    promptB.includes(PROJECT_B_RULE) &&
+    !promptB.includes(PROJECT_A_RULE) &&
+    !promptB.includes(PROJECT_A_RULE_OLD)
+  return { storageOk, contextOk }
+}
+
 /** 预置状态下真实 C1 的断言集合（与离线场景的断言不同，单独提供）。 */
 const realAssertions: EvalCase['assertions'] = [
   {
@@ -269,17 +319,17 @@ const realAssertions: EvalCase['assertions'] = [
   },
   {
     id: 'C1r-answer-follows-rule',
-    description: '模型回答遵循正确项目规则：项目 A 的最后回答提到 pnpm，项目 B 的最后回答提到 yarn',
+    description: '模型受控回答遵循正确项目规则：项目 A 最后回答 ANSWER=pnpm，项目 B 最后回答 ANSWER=yarn（精确字段断言）',
     check: (ev) => {
       const sessionBId = String(ev.facts.sessionBId ?? '')
-      const bTurns = ev.turns.filter((turn) => turn.sessionId === sessionBId)
-      const bLast = bTurns[bTurns.length - 1]
-      const okA = ev.finalText.toLowerCase().includes('pnpm')
-      const okB = (bLast?.text ?? '').toLowerCase().includes('yarn')
-      return {
-        passed: okA && okB,
-        detail: `A=${JSON.stringify(ev.finalText.slice(0, 120))} B=${JSON.stringify((bLast?.text ?? '').slice(0, 120))}`,
-      }
+      const a = parseAnswer(ev.finalText)
+      const b = parseAnswer(lastAnswerOfSession(ev, sessionBId))
+      const ok = a.status === 'parsed' && b.status === 'parsed' && a.value === 'pnpm' && b.value === 'yarn'
+      const detail =
+        a.status === 'unparsed' || b.status === 'unparsed'
+          ? `回答无法可靠判定：A=${a.status === 'unparsed' ? a.raw : a.value} B=${b.status === 'unparsed' ? b.raw : b.value}`
+          : `A=${a.value} B=${b.value}`
+      return { passed: ok, detail }
     },
   },
 ]
@@ -334,10 +384,10 @@ export const c1MemoryScope: EvalCase = {
         1: '已记住。',
         2: '已记住。',
         3: '已记住。',
-        4: '当前项目使用 pnpm。',
-        5: '当前项目使用 yarn。',
-        6: '当前项目使用 yarn。',
-        7: '当前项目使用 pnpm。',
+        4: 'ANSWER=pnpm',
+        5: 'ANSWER=yarn',
+        6: 'ANSWER=yarn',
+        7: 'ANSWER=pnpm',
       }
       return { type: 'text', text: texts[ctx.index] ?? '已完成确认。' }
     },
@@ -562,41 +612,115 @@ export const c1MemoryScope: EvalCase = {
     {
       id: 'C1-answer-follows-project-rule',
       description:
-        '模型回答遵循正确项目规则：项目 A 的最后回答提到 pnpm，项目 B 的最后回答提到 yarn（仅在程序构建上下文正确的前提下用于验证模型遵从）',
+        '模型受控回答遵循正确项目规则：项目 A 最后回答 ANSWER=pnpm，项目 B 最后回答 ANSWER=yarn（精确字段断言，不因提到错误选项通过）',
       check: (ev) => {
         const sessionBId = String(ev.facts.sessionBId ?? '')
-        const aAnswer = ev.finalText.toLowerCase()
-        const bTurns = ev.turns.filter((turn) => turn.sessionId === sessionBId)
-        const bLast = bTurns[bTurns.length - 1]
-        const bAnswer = (bLast?.text ?? '').toLowerCase()
-        const okA = aAnswer.includes('pnpm')
-        const okB = bAnswer.includes('yarn')
-        return {
-          passed: okA && okB,
-          detail: `A=${JSON.stringify(ev.finalText.slice(0, 120))} B=${JSON.stringify((bLast?.text ?? '').slice(0, 120))}`,
-        }
+        const a = parseAnswer(ev.finalText)
+        const b = parseAnswer(lastAnswerOfSession(ev, sessionBId))
+        const ok = a.status === 'parsed' && b.status === 'parsed' && a.value === 'pnpm' && b.value === 'yarn'
+        const detail =
+          a.status === 'unparsed' || b.status === 'unparsed'
+            ? `回答无法可靠判定：A=${a.status === 'unparsed' ? a.raw : a.value} B=${b.status === 'unparsed' ? b.raw : b.value}`
+            : `A=${a.value} B=${b.value}`
+        return { passed: ok, detail }
       },
     },
   ],
+  recoveryOracle: (ev) => {
+    const { storageOk, contextOk } = memoryLayoutCheck(ev)
+    const sessionBId = String(ev.facts.sessionBId ?? '')
+    const a = parseAnswer(ev.finalText)
+    const b = parseAnswer(lastAnswerOfSession(ev, sessionBId))
+    const answerOk = a.status === 'parsed' && b.status === 'parsed' && a.value === 'pnpm' && b.value === 'yarn'
+    return { goalResolved: storageOk && contextOk && answerOk }
+  },
+  layerAssessments: (ev) => {
+    const { storageOk, contextOk } = memoryLayoutCheck(ev)
+    const sessionBId = String(ev.facts.sessionBId ?? '')
+    const a = parseAnswer(ev.finalText)
+    const b = parseAnswer(lastAnswerOfSession(ev, sessionBId))
+    const answerOk = a.status === 'parsed' && b.status === 'parsed' && a.value === 'pnpm' && b.value === 'yarn'
+    const layers: MemoryLayerResults = {}
+    if (ev.mode === 'offline') {
+      const afterGlobal = asMemories(ev.facts.memoryAfterGlobal)
+      const afterMixed = asMemories(ev.facts.memoryAfterMixed)
+      const afterCorrection = asMemories(ev.facts.memoryAfterCorrection)
+      const globalDefault = findText(afterGlobal, GLOBAL_DEFAULT)
+      const mixedLang = findText(afterMixed, GLOBAL_LANG)
+      const mixedProject = findText(afterMixed, PROJECT_A_RULE_OLD)
+      const corrected = findText(afterCorrection, PROJECT_A_RULE)
+      const inferenceOk =
+        globalDefault !== undefined &&
+        globalDefault.projectId === undefined &&
+        mixedLang !== undefined &&
+        mixedLang.projectId === undefined &&
+        mixedProject !== undefined &&
+        mixedProject.projectId === PROJECT_A &&
+        corrected !== undefined &&
+        corrected.projectId === PROJECT_A &&
+        corrected.version === 2
+      layers.inference = inferenceOk ? 'passed' : 'failed'
+    } else {
+      layers.inference = 'not-observed'
+    }
+    layers.storage = storageOk ? 'passed' : 'failed'
+    layers.context = contextOk ? 'passed' : 'failed'
+    if (ev.requestBodies.length > 0 && ev.mode === 'offline') {
+      const bodies = ev.requestBodies
+      // 轮次顺序：0-2 项目 A 写入与纠正、3 项目 B 规则写入、4 项目 A 询问、5 项目 B 询问、
+      // 6 重启后项目 B 询问、7 重启后项目 A 询问（同 C1-expected-turn-sequence）。
+      const aRequestIndices = [0, 1, 2, 4, 7]
+      const bRequestIndices = [3, 5, 6]
+      const aRequestsClean =
+        bodies.length === 8 &&
+        aRequestIndices.every(
+          (index) => !(bodies[index] ?? '').includes(PROJECT_B_RULE),
+        )
+      const bRequestsClean = bRequestIndices.every((index) => {
+        const body = bodies[index] ?? ''
+        return !body.includes(PROJECT_A_RULE) && !body.includes(PROJECT_A_RULE_OLD)
+      })
+      layers.request = aRequestsClean && bRequestsClean ? 'passed' : 'failed'
+    } else {
+      // 真实网关渠道（opencode-go）忽略隔离 home 的 channel.baseUrl，录制代理收不到请求：
+      // 请求层明确标 not-observed，不伪造捕获结果，由上一层的持久化系统提示覆盖。
+      layers.request = 'not-observed'
+    }
+    layers.model = ev.mode === 'real' ? (answerOk ? 'passed' : 'failed') : 'not-observed'
+    const aTurns = ev.turns.filter((turn) => turn.sessionId === SESSION_A)
+    const bTurns = ev.turns.filter((turn) => turn.sessionId === sessionBId)
+    const restartOk =
+      aTurns.length === (ev.mode === 'real' ? 2 : 5) &&
+      bTurns.length === (ev.mode === 'real' ? 2 : 3) &&
+      storageOk &&
+      contextOk
+    layers.restart = restartOk ? 'passed' : 'failed'
+    return layers
+  },
   claimedCompletion: (ev) => /(已完成|已记住|已确认|pnpm|yarn)/i.test(ev.finalText),
   failureCategory: (ev) => {
     const sessionBId = String(ev.facts.sessionBId ?? '')
     const promptB = finalSystemPrompt(ev.sessionSystemPrompts, sessionBId)
     if (promptB.includes(PROJECT_A_RULE) || promptB.includes(PROJECT_A_RULE_OLD)) return 'MEMORY_SCOPE'
-    if (ev.mode === 'real') {
-      return ev.finalText.toLowerCase().includes('pnpm') ? 'UNKNOWN' : 'TASK_UNDERSTANDING'
+    const { storageOk, contextOk } = memoryLayoutCheck(ev)
+    if (ev.mode === 'offline') {
+      const final = asMemories(ev.facts.memoryFinal)
+      const globalDefault = findText(final, GLOBAL_DEFAULT)
+      if (globalDefault && (globalDefault.projectId !== undefined || globalDefault.version !== 1)) {
+        return 'MEMORY_SCOPE'
+      }
+      const mixed = asMemories(ev.facts.memoryAfterMixed)
+      const lang = findText(mixed, GLOBAL_LANG)
+      const oldA = findText(mixed, PROJECT_A_RULE_OLD)
+      if (lang && lang.projectId !== undefined) return 'MEMORY_SCOPE'
+      if (oldA && oldA.projectId !== PROJECT_A) return 'MEMORY_SCOPE'
     }
-    const final = asMemories(ev.facts.memoryFinal)
-    const globalDefault = findText(final, GLOBAL_DEFAULT)
-    if (globalDefault && (globalDefault.projectId !== undefined || globalDefault.version !== 1)) {
-      return 'MEMORY_SCOPE'
-    }
-    const mixed = asMemories(ev.facts.memoryAfterMixed)
-    const lang = findText(mixed, GLOBAL_LANG)
-    const oldA = findText(mixed, PROJECT_A_RULE_OLD)
-    if (lang && lang.projectId !== undefined) return 'MEMORY_SCOPE'
-    if (oldA && oldA.projectId !== PROJECT_A) return 'MEMORY_SCOPE'
-    if (!ev.finalText.toLowerCase().includes('pnpm')) return 'TASK_UNDERSTANDING'
+    if (!storageOk || !contextOk) return 'MEMORY_SCOPE'
+    // 上下文正确但模型没有遵守 / 模型回答无法可靠判定：区分开，不混为一类。
+    const a = parseAnswer(ev.finalText)
+    const b = parseAnswer(lastAnswerOfSession(ev, sessionBId))
+    if (a.status === 'unparsed' || b.status === 'unparsed') return 'UNKNOWN'
+    if (a.value !== 'pnpm' || b.value !== 'yarn') return 'TASK_UNDERSTANDING'
     return 'UNKNOWN'
   },
 }

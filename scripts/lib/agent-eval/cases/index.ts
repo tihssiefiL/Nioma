@@ -8,6 +8,7 @@ import { a4Verification } from './a4-verification'
 import { a5Denied } from './a5-denied'
 import { a6QueueRestart } from './a6-queue-restart'
 import { c1MemoryScope } from './c1-memory-scope'
+import { c1LayerCases } from './c1-memory-layers'
 import { plannedCases } from './planned'
 
 export const FIRST_BATCH_SUITE = 'first-batch'
@@ -20,6 +21,7 @@ export const EVAL_CASES: EvalCase[] = [
   a5Denied,
   a6QueueRestart,
   c1MemoryScope,
+  ...c1LayerCases,
 ]
 
 export const PLANNED_CASES: PlannedCase[] = plannedCases
