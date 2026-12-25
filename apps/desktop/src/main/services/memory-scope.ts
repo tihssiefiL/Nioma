@@ -168,67 +168,162 @@ export function dedupeTextsFor(
 }
 
 /**
- * 明确表达「跨项目长期偏好」的表述：只有这些内容才允许由自动推断进入全局记忆。
+ * 第三轮 P0：作用域意图解析结果（保守决策，见 §2.3 决策表）。
  *
- * 规则刻意保守：
- * - 单独的「全局」不算标记（「全局安装」「全局变量」「全局配置」是技术术语）；
- * - 带有项目限定的表述（「这个项目」「仅这个项目」「项目 A」等）一律不算全局；
- * - 全局关键词前面紧跟否定（「不使用所有项目的默认规则」）时也不升级为全局。
+ * - `none`：明确不要保存 / 不要记（整句不产生长期记忆）；
+ * - `temporary`：仅本次任务、本轮、当前操作 → 临时上下文，不写入长期记忆；
+ * - `session`：明确限定当前会话 / 对话 / 聊天；
+ * - `project`：明确限定当前项目 / 仓库 / 工程 / 代码库 / repo；
+ * - `global`：明确、未否定的跨项目长期意图（所有项目、跨项目、个人身份称呼）；
+ * - `ambiguous`：出现全局限定但被否定、限定互相冲突（不自动保存）；
+ * - `unspecified`：没有明确作用域限定 → 按当前真实会话范围保守回退（项目绑定 → 项目，否则会话）。
  */
-const GLOBAL_PROJECT_MARKERS: readonly RegExp[] = [
-  /(?:所有|每个|任何|各个|全部|不同|跨)\s*(?:项目|仓库|工程|代码库)/u,
-  /(?:无论|不论|不管)\s*(?:哪个|什么|哪)?\s*(?:项目|仓库|工程|代码库)/u,
+export type MemoryScopeIntent =
+  | 'none'
+  | 'temporary'
+  | 'session'
+  | 'project'
+  | 'global'
+  | 'ambiguous'
+  | 'unspecified'
+
+/**
+ * 默认最小必要作用域：
+ * - 「使用中文回复」「默认」「以后」「一直」「统一」「喜欢」「习惯」等普通偏好语义
+ *   **不是**全局升级依据（旧实现把它们当全局样式标记，是长期记忆污染的根本原因）；
+ * - 局部限定（会话 / 项目 / 仓库 / 工程 / 代码库 / repo / workspace）优先于全局意图；
+ * - 临时要求（本轮 / 本次任务 / 当前操作）不进入长期记忆；
+ * - 全局写入只允许明确、可信且未被否定的跨项目长期意图或既有个人身份称呼能力；
+ * - 无法可靠判断时退回当前真实会话范围，绝不扩大。
+ */
+
+/** 明确「不要记住 / 不要保存」：整句不产生长期记忆。 */
+const NO_SAVE_MARKERS: readonly RegExp[] = [
+  /(?:不要|别|不用|不需要|无需|不必)(?:再)?(?:记住|记住吧|保存|记录|记下|记入|写入|写进|存到|存入)/u,
+  /(?:不需要|无需|不必|不用|不要再?)(?:保存|记录|写入|存)(?:到|进)?(?:长期)?记忆/u,
+  /\b(?:don't|do\s+not|no\s+need\s+to)\s+(?:remember|save|store|record)\b/iu,
 ]
 
+/** 临时上下文：仅本次任务 / 本轮 / 当前操作，不写长期记忆。 */
+const TEMPORARY_MARKERS: readonly RegExp[] = [
+  /本轮/u,
+  /(?:本|这|此)(?:一)?次\s*(?:任务|操作|回答|请求|执行|运行|测试|调用)/u,
+  /(?:当前|这个|本次|这次)(?:的)?操作/u,
+  /临时/u,
+  /暂时/u,
+  /这一次(?!\s*(?:对话|会话|聊天))/u,
+  /\bfor\s+(?:this|the\s+current)\s+(?:task|turn|request|operation)\s+only\b/iu,
+  /\b(?:this|the\s+current)\s+(?:task|turn|request)\s+only\b/iu,
+]
+
+/** 会话限定（当前会话 / 本次对话 / 这个聊天等）→ 当前会话。 */
+const SESSION_LIMITERS: readonly RegExp[] = [
+  /(?:本|当前|这个|该|此|这次|此次)\s*(?:会话|对话|聊天)/u,
+  /(?:仅|只)(?:在|限|于)?\s*(?:本|当前|这个)?\s*(?:会话|对话|聊天)/u,
+  /\b(?:this|the\s+current)\s+(?:session|conversation|chat)\b/iu,
+]
+
+/** 项目限定（当前项目 / 本仓库 / 当前代码库 / 本工程 / 这个 repo / 项目 A / Nioma 项目等）→ 当前绑定项目。 */
+const PROJECT_LIMITERS: readonly RegExp[] = [
+  /(?:本|当前|这个|该|此|单个|单一|某个|某一个)\s*(?:项目|仓库|代码库|工程|repo(?:sitory)?|workspace|project|repository|codebase)/iu,
+  /项目\s*[A-Za-z0-9][A-Za-z0-9_-]*/u,
+  /[A-Za-z][A-Za-z0-9_-]*\s*项目/u,
+  /\b(?:this|the\s+current|current|the)\s+(?:project|repo|repository|workspace|codebase)\b/iu,
+]
+
+/** 明确可信的跨项目长期意图：量词 + 项目类名词、无论哪个项目、跨项目。 */
+const GLOBAL_PROJECT_QUANTIFIER =
+  /(?:所有|每个|任何|各个|全部|一切|不同|跨)\s*(?:的)?\s*(?:项目|仓库|代码库|工程|repo(?:sitory)?|workspace|project|repository|codebase)/giu
+const GLOBAL_ANY_PROJECT =
+  /(?:无论|不论|不管)\s*(?:哪个|什么|哪)?\s*(?:的)?\s*(?:项目|仓库|代码库|工程|repo(?:sitory)?|workspace|project|repository|codebase)/giu
+const GLOBAL_PROJECT_EN = /\b(?:all|every|any)\s+(?:projects?|repos?|repositories|workspaces?|codebases?)\b/giu
+/** 既有个人身份 / 称呼能力（「称呼我…」「叫我…」「我的名字是…」）：保留为自动全局推断。 */
 const GLOBAL_IDENTITY_MARKERS: readonly RegExp[] = [
-  /(?:称呼我|叫我|我的名字|我叫|我的昵称|我的时区|我的职业|我的邮箱|我的母语)/u,
+  /(?:称呼我|叫我|我的名字|我叫|我的昵称|我的时区|我的职业|我的邮箱|我的母语)/gu,
 ]
 
-/** 回复 / 沟通偏好：带项目限定时不算全局（「仅这个项目使用中文回复」留在项目里）。 */
-const GLOBAL_STYLE_MARKERS: readonly RegExp[] = [
-  /(?:使用|用)\s*(?:中文|英文|英语|日语|简体中文|繁体中文)\s*(?:回复|回答|交流|沟通)/u,
-  /(?:回复|回答|沟通|交流)\s*(?:语言|方式|风格|偏好)/u,
-]
+/** 否定词：出现在全局限定之前的同一分句里时，不升级为全局。 */
+const NEGATION_IN_CLAUSE = /(?:不要|不能|不可|不|别|勿|没|非|禁止|避免|无需|无须|未|\bnot\b|\bnever\b|\bdon't\b)/iu
+const CLAUSE_BREAK = /[，,。.;；!?！？\n]/u
 
-/** 出现任何项目限定（这个项目、本项目、仅这个项目、项目 A …）就不把这句话当作跨项目偏好。 */
-const PROJECT_LIMITER = /(?:这个|本|该|当前|此|单个|单一|某个)\s*项目|仅(?:在|限|用于|针对|对)?\s*(?:这个|本|该)?\s*项目|只(?:有|限|在|用|针对|对)?\s*(?:这个|本)?\s*项目|项目\s*[A-Za-z0-9_-]+/u
-
-/** 全局标记之前若出现否定（不使用所有项目…），不按全局意图处理。 */
-const NEGATION_PREFIX = /(?:不|别|勿|没|禁止|停止|取消|避免)(?:要|再|用|使用|采用|做|进行)?[^，,。；;]{0,4}$/u
-
-function matchesGlobalMarker(text: string, patterns: readonly RegExp[]): boolean {
-  for (const pattern of patterns) {
-    const match = pattern.exec(text)
-    if (!match) continue
-    const before = text.slice(Math.max(0, match.index - 8), match.index)
-    if (NEGATION_PREFIX.test(before)) continue
-    return true
+function findGlobalMarkers(text: string): number[] {
+  const indices: number[] = []
+  for (const pattern of [...[GLOBAL_PROJECT_QUANTIFIER, GLOBAL_ANY_PROJECT, GLOBAL_PROJECT_EN], ...GLOBAL_IDENTITY_MARKERS]) {
+    pattern.lastIndex = 0
+    for (const match of text.matchAll(pattern)) {
+      if (typeof match.index === 'number') indices.push(match.index)
+    }
   }
-  return false
+  return indices
 }
 
-export function isExplicitGlobalPreference(text: string): boolean {
-  if (PROJECT_LIMITER.test(text)) return false
-  return (
-    matchesGlobalMarker(text, GLOBAL_PROJECT_MARKERS) ||
-    matchesGlobalMarker(text, GLOBAL_IDENTITY_MARKERS) ||
-    matchesGlobalMarker(text, GLOBAL_STYLE_MARKERS)
-  )
+/** 全局限定在同一分句之前是否被否定（「不要把这个规则应用到所有项目」「我不是说所有项目…」）。 */
+function isMarkerNegated(text: string, index: number): boolean {
+  const before = text.slice(0, index)
+  const clauseStart = [...before.matchAll(new RegExp(CLAUSE_BREAK, 'gu'))].pop()?.index ?? -1
+  const clause = before.slice(clauseStart + 1)
+  return NEGATION_IN_CLAUSE.test(clause)
+}
+
+function matchesAny(text: string, patterns: readonly RegExp[]): boolean {
+  return patterns.some((pattern) => pattern.test(text))
 }
 
 /**
- * 自动推断的写入作用域：
- * 1. 明确跨项目偏好 / 个人身份 → 全局；
- * 2. 项目绑定会话 → 当前项目（即使文本提到别的项目名，也不据此授权或写到别处）；
- * 3. 其他（普通 Chat）→ 本会话，不自动持久化成全局；
- * 4. 敏感信息 → null（不持久化）。
+ * 解析一句候选的作用域意图（纯函数、不含项目 / 会话身份，不依赖任何具体样例关键词表）。
+ *
+ * 优先级（§2.4）：禁止保存 → 临时 → 会话限定 → 项目限定 → 明确全局 → 保守回退。
+ * 会话限定比项目限定更窄，同时出现时取会话；全局限定与局部限定同时出现时局部优先。
+ */
+export function parseScopeIntent(text: string): MemoryScopeIntent {
+  if (matchesAny(text, NO_SAVE_MARKERS)) return 'none'
+  if (matchesAny(text, TEMPORARY_MARKERS)) return 'temporary'
+  if (matchesAny(text, SESSION_LIMITERS)) return 'session'
+  if (matchesAny(text, PROJECT_LIMITERS)) return 'project'
+  const globalIndices = findGlobalMarkers(text)
+  if (globalIndices.length > 0) {
+    if (globalIndices.some((index) => !isMarkerNegated(text, index))) return 'global'
+    // 全局限定全部被否定（或处于否定分句）→ 不升级，保守视为歧义、不自动保存。
+    return 'ambiguous'
+  }
+  return 'unspecified'
+}
+
+/** 明确跨项目偏好（保留导出：等价于意图为 global；局部限定 / 否定一律不算全局）。 */
+export function isExplicitGlobalPreference(text: string): boolean {
+  return parseScopeIntent(text) === 'global'
+}
+
+/**
+ * 自动推断的写入作用域（保守默认）：
+ * 1. 禁止保存 / 临时要求 / 歧义（未否定的全局限定不存在）→ null（不自动保存）；
+ * 2. 明确会话限定 → 当前会话；
+ * 3. 明确项目限定 → 当前绑定项目（无项目绑定时退回当前会话）；
+ * 4. 明确跨项目意图 / 个人身份称呼 → 全局；
+ * 5. 未指定作用域 → 项目绑定会话写当前项目，普通 Chat 写当前会话，永不自动写全局。
+ *
+ * 作用域只由主进程可信会话信息（viewer）决定；文本中提到的其他项目名不会获得访问权。
  */
 export function resolveInferenceScope(text: string, viewer: MemoryViewer): MemoryScopeRef | null {
   if (containsSensitiveSecret(text)) return null
-  if (isExplicitGlobalPreference(text)) return { kind: 'global' }
-  if (viewer.projectId) return { kind: 'project', projectId: viewer.projectId }
-  if (viewer.sessionId) return { kind: 'session', sessionId: viewer.sessionId }
-  return null
+  const intent = parseScopeIntent(text)
+  switch (intent) {
+    case 'none':
+    case 'temporary':
+    case 'ambiguous':
+      return null
+    case 'session':
+      return viewer.sessionId ? { kind: 'session', sessionId: viewer.sessionId } : null
+    case 'project':
+      if (viewer.projectId) return { kind: 'project', projectId: viewer.projectId }
+      return viewer.sessionId ? { kind: 'session', sessionId: viewer.sessionId } : null
+    case 'global':
+      return { kind: 'global' }
+    case 'unspecified':
+      if (viewer.projectId) return { kind: 'project', projectId: viewer.projectId }
+      if (viewer.sessionId) return { kind: 'session', sessionId: viewer.sessionId }
+      return null
+  }
 }
 
 /** 模型通过 memory_add 写入时的作用域：项目绑定写项目，否则写当前会话，永不写全局。 */
