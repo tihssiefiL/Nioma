@@ -134,3 +134,64 @@ describe('McpStore', () => {
     expect(() => store.save({ name: 'docs', transport: 'stdio', command: 'node' })).toThrow()
   })
 })
+
+describe('McpStore.saveMany', () => {
+  it('writes every entry at once and replaces a same-named server', () => {
+    const { store, path } = makeStore()
+    store.save({ name: 'docs', transport: 'http', url: 'https://old.example/mcp' })
+
+    store.saveMany([
+      { name: 'docs', transport: 'http', url: 'https://new.example/mcp' },
+      { name: 'memory', transport: 'stdio', command: 'npx' },
+    ])
+
+    const file = JSON.parse(readFileSync(path, 'utf8')) as { mcpServers: Record<string, unknown> }
+    expect(Object.keys(file.mcpServers).sort()).toEqual(['docs', 'memory'])
+    expect(store.list().map((server) => server.name)).toEqual(['docs', 'memory'])
+    expect(store.get('docs')?.url).toBe('https://new.example/mcp')
+  })
+
+  it('keeps the last entry when a batch repeats a name', () => {
+    const { store } = makeStore()
+    store.saveMany([
+      { name: 'docs', transport: 'http', url: 'https://a.example/mcp' },
+      { name: 'docs', transport: 'http', url: 'https://b.example/mcp' },
+    ])
+    expect(store.get('docs')?.url).toBe('https://b.example/mcp')
+  })
+
+  it('writes nothing when the batch clashes with itself or with a kept server', () => {
+    const { store, path } = makeStore()
+    store.save({ name: 'my-docs', transport: 'http', url: 'https://a.example/mcp' })
+    const before = readFileSync(path, 'utf8')
+
+    expect(() =>
+      store.saveMany([
+        { name: 'fresh', transport: 'stdio', command: 'node' },
+        { name: 'x-y', transport: 'stdio', command: 'node' },
+        { name: 'x_y', transport: 'stdio', command: 'node' },
+      ]),
+    ).toThrow('冲突')
+    expect(readFileSync(path, 'utf8')).toBe(before)
+    expect(store.list().map((server) => server.name)).toEqual(['my-docs'])
+
+    expect(() =>
+      store.saveMany([{ name: 'my_docs', transport: 'http', url: 'https://b.example/mcp' }]),
+    ).toThrow('冲突')
+    expect(store.list().map((server) => server.name)).toEqual(['my-docs'])
+  })
+
+  it('rejects an empty batch and respects a broken file', () => {
+    const { store } = makeStore()
+    expect(() => store.saveMany([])).toThrow('没有')
+
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-mcp-'))
+    const path = join(tempDir, 'mcp.json')
+    writeFileSync(path, '{ not json')
+    const broken = new McpStore(path)
+    expect(() =>
+      broken.saveMany([{ name: 'docs', transport: 'stdio', command: 'node' }]),
+    ).toThrow('停止写入')
+    expect(readFileSync(path, 'utf8')).toBe('{ not json')
+  })
+})

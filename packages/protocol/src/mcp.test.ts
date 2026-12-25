@@ -6,6 +6,7 @@ import {
   mcpToolNamespace,
   mcpToolPattern,
   normalizeMcpSessionChoice,
+  parseMcpServersJson,
   parseStoredMcpServer,
   sharesMcpToolNamespace,
   toStoredMcpServer,
@@ -163,6 +164,59 @@ describe('describeMcpServer', () => {
     expect(describeMcpServer({ name: 'b', transport: 'http', url: 'https://a/mcp' })).toBe(
       'https://a/mcp',
     )
+  })
+})
+
+describe('parseMcpServersJson', () => {
+  it('parses the portable mcpServers wrapper and keeps entry fields', () => {
+    const servers = parseMcpServersJson(
+      JSON.stringify({
+        mcpServers: {
+          memory: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] },
+          docs: { type: 'http', url: 'https://docs.example/mcp', headers: { Authorization: 'Bearer ${TOKEN}' } },
+        },
+      }),
+    )
+
+    expect(servers.map((server) => server.name)).toEqual(['memory', 'docs'])
+    expect(servers[0]).toMatchObject({ transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'], enabled: true })
+    expect(servers[1]).toMatchObject({
+      transport: 'http',
+      url: 'https://docs.example/mcp',
+      headers: { Authorization: 'Bearer ${TOKEN}' },
+    })
+  })
+
+  it('accepts a bare name→entry map and a single server object', () => {
+    expect(parseMcpServersJson('{ "local": { "command": "node" } }').map((s) => s.name)).toEqual(['local'])
+    expect(
+      parseMcpServersJson('{ "name": "solo", "url": "http://localhost:3000/mcp" }'),
+    ).toEqual([
+      expect.objectContaining({ name: 'solo', transport: 'http', url: 'http://localhost:3000/mcp' }),
+    ])
+  })
+
+  it('rejects blank, malformed and non-object input with user-facing messages', () => {
+    expect(() => parseMcpServersJson('   ')).toThrow('请粘贴')
+    expect(() => parseMcpServersJson('{ not json')).toThrow('JSON 解析失败')
+    expect(() => parseMcpServersJson('[]')).toThrow('对象')
+    expect(() => parseMcpServersJson('{ "mcpServers": [] }')).toThrow('mcpServers')
+    expect(() => parseMcpServersJson('{}')).toThrow('没有 MCP 服务器')
+  })
+
+  it('names the entry that failed and refuses a partially valid paste', () => {
+    expect(() =>
+      parseMcpServersJson('{ "mcpServers": { "good": { "command": "node" }, "broken": { "type": "stdio" } } }'),
+    ).toThrow('broken：stdio 服务器需要填写启动命令')
+    expect(() =>
+      parseMcpServersJson('{ "a": {}, "b": {} }'),
+    ).toThrow('有 2 项无法识别')
+  })
+
+  it('refuses two entries that would share one tool namespace', () => {
+    expect(() =>
+      parseMcpServersJson('{ "mcpServers": { "my-docs": { "command": "a" }, "my_docs": { "command": "b" } } }'),
+    ).toThrow('共享同一套工具命名')
   })
 })
 

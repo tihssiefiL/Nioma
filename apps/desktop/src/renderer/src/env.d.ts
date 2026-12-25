@@ -686,6 +686,8 @@ declare global {
         list(): Promise<McpServersSnapshot>
         save(config: McpServerConfig): Promise<McpServersSnapshot>
         remove(name: string): Promise<McpServersSnapshot>
+        /** 从粘贴的 JSON 批量添加/覆盖服务器；格式与 mcp.json 的 mcpServers 相同。 */
+        importJson(text: string): Promise<McpServersSnapshot>
         /** 真实连接一次并列出工具；表单未保存也能测。 */
         test(config: McpServerConfig): Promise<McpProbeResult>
       }

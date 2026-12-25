@@ -17,3 +17,21 @@ it('拒绝停用配置和未保存的重新启用，允许测试新服务器', a
   await test(null, { ...server, name: 'new', enabled: true })
   expect(probe).toHaveBeenCalledOnce()
 })
+
+it('从 JSON 批量导入服务器，无效内容不写入', () => {
+  handle.mockClear()
+  const saveMany = vi.fn()
+  const servers = [{ name: 'memory', transport: 'stdio', command: 'npx', enabled: true, timeout: 60 }]
+  registerMcpIpc({ list: () => servers, errors: () => [], saveMany } as unknown as McpStore)
+  const importHandler = handle.mock.calls.find(([channel]) => channel === MCP_IPC.IMPORT)![1]
+
+  expect(() => importHandler(null, 42)).toThrow('请粘贴')
+  expect(() => importHandler(null, '{ bad')).toThrow('JSON 解析失败')
+  expect(saveMany).not.toHaveBeenCalled()
+
+  const result = importHandler(null, '{"mcpServers":{"memory":{"command":"npx"}}}')
+  expect(saveMany).toHaveBeenCalledWith([
+    expect.objectContaining({ name: 'memory', transport: 'stdio', command: 'npx' }),
+  ])
+  expect(result).toEqual({ servers, errors: [] })
+})

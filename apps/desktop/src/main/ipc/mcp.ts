@@ -1,5 +1,5 @@
 import { ipcMain } from 'electron'
-import { MCP_IPC, validateMcpServerConfig } from '@nioma/protocol'
+import { MCP_IPC, parseMcpServersJson, validateMcpServerConfig } from '@nioma/protocol'
 import type { McpProbeResult, McpServersSnapshot } from '@nioma/protocol'
 import type { McpStore } from '../services/mcp-store'
 import { probeMcpServer } from '../services/mcp-probe'
@@ -20,6 +20,13 @@ export function registerMcpIpc(store: McpStore): void {
   ipcMain.handle(MCP_IPC.REMOVE, (_event, name: unknown): McpServersSnapshot => {
     if (typeof name !== 'string' || !name.trim()) throw new Error('服务器名称无效')
     store.remove(name.trim())
+    return snapshot(store)
+  })
+
+  // 主进程重新解析粘贴文本，不信任渲染层传回的配置对象。
+  ipcMain.handle(MCP_IPC.IMPORT, (_event, text: unknown): McpServersSnapshot => {
+    if (typeof text !== 'string') throw new Error('请粘贴 MCP 服务器 JSON')
+    store.saveMany(parseMcpServersJson(text))
     return snapshot(store)
   })
 

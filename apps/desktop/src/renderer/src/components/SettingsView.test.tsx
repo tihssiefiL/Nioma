@@ -184,6 +184,43 @@ describe('settings loading states', () => {
   })
 })
 
+it('mcp: adds servers from pasted JSON and shows them in the list', async () => {
+  const snapshot = {
+    servers: [
+      {
+        name: 'memory',
+        transport: 'stdio' as const,
+        command: 'npx',
+        args: ['-y', '@modelcontextprotocol/server-memory'],
+        enabled: true,
+        timeout: 60,
+      },
+    ],
+    errors: [],
+  }
+  const importJson = vi.fn(async () => snapshot)
+  installBridge({
+    mcp: { list: vi.fn(async () => ({ servers: [], errors: [] })), importJson },
+  })
+  getDefaultStore().set(settingsSectionAtom, 'mcp')
+  renderSettings()
+  await screen.findByText('还没有配置 MCP 服务器。')
+
+  fireEvent.click(screen.getByRole('button', { name: '从 JSON 添加' }))
+  const input = await screen.findByLabelText('MCP 服务器 JSON')
+  fireEvent.change(input, {
+    target: {
+      value: '{"mcpServers":{"memory":{"command":"npx","args":["-y","@modelcontextprotocol/server-memory"]}}}',
+    },
+  })
+  await screen.findByText('将添加 1 个服务器：')
+  fireEvent.click(screen.getByRole('button', { name: '添加 1 个服务器' }))
+
+  await waitFor(() => expect(importJson).toHaveBeenCalledOnce())
+  expect(await screen.findByText('memory')).toBeTruthy()
+  expect(screen.queryByLabelText('MCP 服务器 JSON')).toBeNull()
+})
+
 describe('unsaved form guard', () => {
   it('confirms before switching section; cancel keeps the draft, confirm discards it', async () => {
     installBridge()

@@ -1084,6 +1084,9 @@ const api = {
       ipcRenderer.invoke(MCP_IPC.SAVE, config),
     remove: (name: string): Promise<McpServersSnapshot> =>
       ipcRenderer.invoke(MCP_IPC.REMOVE, name),
+    /** 从粘贴的 JSON 批量添加/覆盖服务器；格式与 mcp.json 的 mcpServers 相同。 */
+    importJson: (text: string): Promise<McpServersSnapshot> =>
+      ipcRenderer.invoke(MCP_IPC.IMPORT, text),
     /** 真实连接一次并列出工具；表单未保存也能测。 */
     test: (config: McpServerConfig): Promise<McpProbeResult> =>
       ipcRenderer.invoke(MCP_IPC.TEST, config),

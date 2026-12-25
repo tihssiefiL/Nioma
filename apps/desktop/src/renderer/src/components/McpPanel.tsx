@@ -9,6 +9,7 @@ import {
 import { createEmptyMcpForm, formFromServer, type McpFormState } from '../lib/mcp-form'
 import { Button, Checkbox, confirm } from '../ui'
 import { McpServerForm } from './McpServerForm'
+import { McpJsonImport } from './McpJsonImport'
 import { settingsFormDirtyAtom } from '../atoms/app-view-atoms'
 import { formatIpcError } from '../lib/ipc-error'
 import { confirmDiscardUnsaved } from '../lib/settings-feedback'
@@ -24,6 +25,7 @@ export function McpPanel(): React.JSX.Element {
   const refreshMcp = useSetAtom(refreshMcpAtom)
   const applySnapshot = useSetAtom(applyMcpSnapshotAtom)
   const [form, setForm] = useState<McpFormState | null>(null)
+  const [importing, setImporting] = useState(false)
   const [error, setError] = useState('')
   const [testingName, setTestingName] = useState<string | null>(null)
   const [probes, setProbes] = useState<Record<string, McpProbeResult>>({})
@@ -43,13 +45,13 @@ export function McpPanel(): React.JSX.Element {
   }
 
   /** 子页返回/取消：脏表单先确认，不能静默丢草稿。 */
-  async function closeForm(): Promise<void> {
+  async function closeSubpage(close: () => void): Promise<void> {
     if (formDirty) {
       const ok = await confirmDiscardUnsaved()
       if (!ok) return
       setFormDirty(false)
     }
-    setForm(null)
+    close()
   }
 
   function clearProbe(name: string): void {
@@ -112,7 +114,7 @@ export function McpPanel(): React.JSX.Element {
             <button
               type="button"
               className="ghost settings-back-link"
-              onClick={() => void closeForm()}
+              onClick={() => void closeSubpage(() => setForm(null))}
             >
               ← MCP 服务器
             </button>
@@ -132,7 +134,41 @@ export function McpPanel(): React.JSX.Element {
             setForm(null)
             void refresh()
           }}
-          onCancel={() => void closeForm()}
+          onCancel={() => void closeSubpage(() => setForm(null))}
+          onDirtyChange={setFormDirty}
+        />
+      </section>
+    )
+  }
+
+  if (importing) {
+    return (
+      <section className="settings">
+        <header className="settings-header settings-subpage">
+          <div>
+            <button
+              type="button"
+              className="ghost settings-back-link"
+              onClick={() => void closeSubpage(() => setImporting(false))}
+            >
+              ← MCP 服务器
+            </button>
+            <h1>从 JSON 添加服务器</h1>
+            <p className="muted">
+              粘贴其他客户端（Claude Desktop、Cursor 等）的 mcpServers 配置，可以一次添加多个服务器；
+              同名服务器会被覆盖。
+            </p>
+          </div>
+        </header>
+
+        <McpJsonImport
+          existing={servers.map((server) => server.name)}
+          onImported={(snapshot) => {
+            applySnapshot(snapshot)
+            setFormDirty(false)
+            setImporting(false)
+          }}
+          onCancel={() => void closeSubpage(() => setImporting(false))}
           onDirtyChange={setFormDirty}
         />
       </section>
@@ -149,16 +185,27 @@ export function McpPanel(): React.JSX.Element {
             对话里「自动」会按需检索工具，「指定」只加载勾选的服务器，「关闭」则完全不加载。
           </p>
         </div>
-        <button
-          type="button"
-          className="primary"
-          onClick={() => {
-            setError('')
-            setForm(createEmptyMcpForm())
-          }}
-        >
-          添加服务器
-        </button>
+        <div className="settings-actions">
+          <button
+            type="button"
+            onClick={() => {
+              setError('')
+              setImporting(true)
+            }}
+          >
+            从 JSON 添加
+          </button>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              setError('')
+              setForm(createEmptyMcpForm())
+            }}
+          >
+            添加服务器
+          </button>
+        </div>
       </header>
 
       {error ? <div className="alert error">{error}</div> : null}

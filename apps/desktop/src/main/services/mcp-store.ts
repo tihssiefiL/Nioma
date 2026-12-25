@@ -62,20 +62,58 @@ export class McpStore {
   save(input: unknown): McpServerConfig[] {
     this.assertWritable()
     const config = validateMcpServerConfig(input)
-
-    // `a-b` and `a_b` would share one tool namespace, and Pi refuses a second
-    // server in that namespace at registration time — catch it while saving
-    // instead of failing the whole run later.
-    const clash = this.list().find(
-      (server) => server.name !== config.name && sharesMcpToolNamespace(server.name, config.name),
-    )
-    if (clash) {
-      throw new Error(`服务器名称与「${clash.name}」冲突：两者会共享同一套工具命名（- 和 _ 等价）`)
-    }
-
+    this.assertNoNamespaceClash([config])
     this.raw = { ...this.raw, [config.name]: toStoredMcpServer(config) }
     this.flush()
     return this.list()
+  }
+
+  /**
+   * Create or replace several servers in one write.
+   *
+   * Every entry is checked before anything is stored, so a name clash inside
+   * the batch or against a kept server leaves the file untouched. A name that
+   * appears twice in the batch keeps the last entry.
+   */
+  saveMany(configs: McpServerConfig[]): McpServerConfig[] {
+    this.assertWritable()
+    if (configs.length === 0) throw new Error('没有可添加的 MCP 服务器')
+
+    const incoming = new Map<string, McpServerConfig>()
+    for (const config of configs) incoming.set(config.name, config)
+    this.assertNoNamespaceClash([...incoming.values()])
+
+    const next = { ...this.raw }
+    for (const config of incoming.values()) next[config.name] = toStoredMcpServer(config)
+    this.raw = next
+    this.flush()
+    return this.list()
+  }
+
+  /**
+   * `a-b` and `a_b` would share one tool namespace, and Pi refuses a second
+   * server in that namespace at registration time — catch it while saving
+   * instead of failing the whole run later. Entries in `incoming` replace
+   * same-named servers, so only kept servers and siblings are compared.
+   */
+  private assertNoNamespaceClash(incoming: McpServerConfig[]): void {
+    const replaced = new Set(incoming.map((server) => server.name))
+    const kept = this.list().filter((server) => !replaced.has(server.name))
+
+    for (const [index, config] of incoming.entries()) {
+      const existing = kept.find((server) => sharesMcpToolNamespace(server.name, config.name))
+      if (existing) {
+        throw new Error(`服务器名称与「${existing.name}」冲突：两者会共享同一套工具命名（- 和 _ 等价）`)
+      }
+      const sibling = incoming
+        .slice(index + 1)
+        .find((server) => sharesMcpToolNamespace(server.name, config.name))
+      if (sibling) {
+        throw new Error(
+          `服务器「${config.name}」与「${sibling.name}」冲突：两者会共享同一套工具命名（- 和 _ 等价）`,
+        )
+      }
+    }
   }
 
   /** Remove one server; returns the new list. */

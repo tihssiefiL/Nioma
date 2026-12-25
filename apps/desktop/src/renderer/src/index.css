@@ -759,6 +759,24 @@ button.danger:hover {
   font-size: 12px;
 }
 
+.mcp-json-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.mcp-import-preview {
+  margin-bottom: 12px;
+}
+
+.mcp-import-preview p {
+  margin: 0;
+}
+
+.mcp-import-preview .key-warn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .channel-form {
   display: flex;
   flex-direction: column;

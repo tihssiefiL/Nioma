@@ -106,6 +106,8 @@ export const MCP_IPC = {
   REMOVE: 'mcp:remove',
   /** (config) → McpProbeResult */
   TEST: 'mcp:test',
+  /** (JSON text) → McpServersSnapshot；可一次添加多个服务器，整批校验后一次写入 */
+  IMPORT: 'mcp:import',
 } as const
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -236,6 +238,77 @@ export function validateMcpServerConfig(raw: unknown, fallbackName?: string): Mc
     enabled: record.enabled !== false,
     timeout: clampTimeout(record.timeout),
   }
+}
+
+/** Whether a bare object looks like one server entry rather than a name→entry map. */
+function isSingleServerEntry(record: Record<string, unknown>): boolean {
+  return ['command', 'url', 'type', 'transport'].some((key) => typeof record[key] === 'string')
+}
+
+/**
+ * Parse MCP server JSON pasted into the settings panel.
+ *
+ * Accepts the portable `{ "mcpServers": { ... } }` object other clients export,
+ * a bare `{ "<name>": { ... } }` map, or one server object. Every entry goes
+ * through {@link validateMcpServerConfig}; any unusable entry or a duplicate
+ * tool namespace fails the whole paste, so nothing is half-imported.
+ */
+export function parseMcpServersJson(text: string): McpServerConfig[] {
+  const trimmed = text.trim()
+  if (!trimmed) throw new Error('请粘贴 MCP 服务器 JSON')
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(`JSON 解析失败：${message}`)
+  }
+
+  const record = asRecord(parsed)
+  if (!record) throw new Error('JSON 需要是一个对象，例如 { "mcpServers": { ... } }')
+
+  let entries: Array<[string | undefined, unknown]>
+  if (record.mcpServers !== undefined) {
+    const servers = asRecord(record.mcpServers)
+    if (!servers) throw new Error('mcpServers 需要是一个对象')
+    entries = Object.entries(servers)
+  } else if (isSingleServerEntry(record)) {
+    entries = [[undefined, record]]
+  } else {
+    entries = Object.entries(record)
+  }
+
+  if (entries.length === 0) throw new Error('JSON 里没有 MCP 服务器')
+
+  const configs: McpServerConfig[] = []
+  const failures: string[] = []
+  for (const [fallbackName, value] of entries) {
+    try {
+      configs.push(validateMcpServerConfig(value, fallbackName))
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      failures.push(fallbackName ? `${fallbackName}：${reason}` : reason)
+    }
+  }
+  if (failures.length > 0) {
+    throw new Error(
+      failures.length === 1 ? failures[0]! : `有 ${failures.length} 项无法识别：${failures.join('；')}`,
+    )
+  }
+
+  for (let index = 0; index < configs.length; index++) {
+    const current = configs[index]!
+    for (const other of configs.slice(index + 1)) {
+      if (sharesMcpToolNamespace(current.name, other.name)) {
+        throw new Error(
+          `「${current.name}」与「${other.name}」会共享同一套工具命名（- 和 _ 等价），不能同时添加`,
+        )
+      }
+    }
+  }
+
+  return configs
 }
 
 /**

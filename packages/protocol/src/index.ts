@@ -476,6 +476,7 @@ export {
   mcpToolNamespace,
   mcpToolPattern,
   normalizeMcpSessionChoice,
+  parseMcpServersJson,
   parseStoredMcpServer,
   sharesMcpToolNamespace,
   toStoredMcpServer,
