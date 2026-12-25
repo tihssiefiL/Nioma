@@ -801,7 +801,7 @@ describe('SearchIndexService · 集成（进程内 worker + 真实引擎）', ()
 })
 
 describe('SearchIndexService · 超时与错误回退（脚本化 worker）', () => {
-  it('falls back to null on query timeout, restarts, and serves queries again', async () => {
+  it('falls back per request on a single timeout; two consecutive timeouts restart and recover', async () => {
     const h = createHarness()
     buildSimpleFixture(h)
     const protection = createProtection()
@@ -848,11 +848,19 @@ describe('SearchIndexService · 超时与错误回退（脚本化 worker）', ()
       result: { indexedSessions: 2, staleSessions: 0, pendingJobs: 0 },
     })
 
-    // 查询超时：本次返回 null、状态记录 QUERY_TIMEOUT、worker 被重启。
+    // 单次查询超时：本次返回 null，但 worker 保活、后续查询仍可继续走索引。
     const sessions = descriptorsFor(h)
     const pending = service.search({ query: '数据库迁移', options: {}, sessions })
     await waitFor(() => workers[0]!.find('query') !== undefined, 2000, 'query posted')
     expect(await pending).toBeNull()
+    expect(service.status().state).toBe('ready')
+    expect(service.status().lastErrorCode).toBe('INDEX_UNAVAILABLE')
+    expect(workers[0]!.terminated).toBe(false)
+
+    // 连续第二次超时才判定 worker 卡死：降级 QUERY_TIMEOUT 并重启。
+    const second = service.search({ query: '数据库迁移', options: {}, sessions })
+    await waitFor(() => workers[0]!.findAll('query').length === 2, 2000, 'second query posted')
+    expect(await second).toBeNull()
     expect(service.status().state).toBe('unavailable')
     expect(service.status().reasonCode).toBe('QUERY_TIMEOUT')
     expect(service.status().lastErrorCode).toBe('INDEX_UNAVAILABLE')

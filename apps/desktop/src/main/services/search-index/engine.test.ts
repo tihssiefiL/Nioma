@@ -257,7 +257,7 @@ describe('SearchIndexEngine · 打开、探测与加密', () => {
     expect(info.cipher.toLowerCase()).toContain('sqlcipher')
     expect(info.tempStore).toBe(2)
     expect(info.journalMode).toBe('wal')
-    expect(info.userVersion).toBe(1)
+    expect(info.userVersion).toBe(2)
     expect(info.ftsTokenizer).toBe('trigram')
     expect(info.keyId).toBe(TEST_KEY_ID)
     expect(info.wasCleanShutdown).toBe(false)
@@ -984,5 +984,60 @@ describe('SearchIndexEngine · 失效与一致性', () => {
     expect(result.hits).toHaveLength(1)
     expect(result.skipped).toBe(0)
     reopened.close()
+  })
+
+  it('runs one global FTS query per search instead of per-session MATCH loop', () => {
+    const h = createHarness()
+    buildRichFixture(h)
+    const engine = makeEngine(h)
+    indexAll(engine, h)
+
+    engine.counters.ftsQueries = 0
+    engine.counters.sourceScans = 0
+    expect(engineQuery(engine, h, '数据库')).toEqual(scan(h, '数据库'))
+    expect(engine.counters.ftsQueries).toBe(1)
+    expect(engine.counters.sourceScans).toBe(0)
+
+    engine.counters.ftsQueries = 0
+    expect(engineQuery(engine, h, '不存在词')).toEqual(scan(h, '不存在词'))
+    expect(engine.counters.ftsQueries).toBe(1)
+    engine.close()
+  })
+
+  it('skips full quick_check on clean-shutdown reopen and runs it after an unclean close', () => {
+    const h = createHarness()
+    buildRichFixture(h)
+    const first = makeEngine(h)
+    indexAll(first, h)
+    first.shutdown()
+
+    const countingDriver = (): { driver: SqliteDriver; counts: { quickChecks: number } } => {
+      const counts = { quickChecks: 0 }
+      const driver: SqliteDriver = (filename) => {
+        const real = new Database(filename) as unknown as SqliteDatabase
+        return {
+          pragma: (source, options) => {
+            if (/quick_check/i.test(source)) counts.quickChecks += 1
+            return real.pragma(source, options)
+          },
+          exec: (source) => real.exec(source),
+          prepare: (source) => real.prepare(source),
+          close: () => real.close(),
+        }
+      }
+      return { driver, counts }
+    }
+
+    const clean = countingDriver()
+    const reopened = makeEngine(h, { driver: clean.driver })
+    expect(clean.counts.quickChecks).toBe(0)
+    expect(engineQuery(reopened, h, '数据库')).toEqual(scan(h, '数据库'))
+    reopened.close()
+
+    // close() 不写 clean 标记（等同异常退出）：下次打开必须做完整性检查。
+    const unclean = countingDriver()
+    const afterCrash = makeEngine(h, { driver: unclean.driver })
+    expect(unclean.counts.quickChecks).toBe(1)
+    afterCrash.close()
   })
 })

@@ -5,12 +5,15 @@
  * 检索文档存原文 `text` 与 JS `toLowerCase()` 归一化后的 `text_norm`；FTS5
  * 用 `trigram case_sensitive 1`（与归一化后的文本同规则），候选最终仍由 JS
  * `text.toLowerCase().indexOf(needle)` 复核。
+ *
+ * v2：`usage_sources` 增加 `tail_hash` / `mtime_ms` / `ctime_ms` 锚点列，用于
+ * 账本分块增量读取的变更判定（旧库直接丢弃重建，派生数据可重同步）。
  */
 
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 
 /** 写入 `index_meta.engine` 的引擎标识；与当前实现不匹配就重建。 */
-export const ENGINE_TAG = 'better-sqlite3-multiple-ciphers/sqlcipher-legacy4/fts5-trigram/v1'
+export const ENGINE_TAG = 'better-sqlite3-multiple-ciphers/sqlcipher-legacy4/fts5-trigram/v2'
 
 export const FTS_TOKENIZER = 'trigram'
 
@@ -69,6 +72,9 @@ CREATE TABLE usage_sources (
   size             INTEGER NOT NULL,
   processed_offset INTEGER NOT NULL,
   prefix_hash      TEXT NOT NULL,
+  tail_hash        TEXT NOT NULL,
+  mtime_ms         REAL NOT NULL,
+  ctime_ms         REAL NOT NULL,
   updated_at       INTEGER NOT NULL
 );
 
@@ -117,25 +123,23 @@ DROP TABLE IF EXISTS usage_sources;
  * 单会话 FTS 候选查询：每轮只保留 field_rank 最小的命中候选（等价 scan 的
  * 「按候选顺序取首个匹配」），最多取 perSessionLimit + 1 条用于判断截断。
  */
+/**
+ * 单次全局 FTS 候选查询：不按会话逐个执行 `MATCH`（2000 会话语料下逐会话
+ * 查询会把整张 FTS 倒排表重复扫数千次，单次搜索超过 2 秒）。
+ * 只取候选元数据（doc_id/turn/field/rank），不取 text；最终命中所需文本在
+ * JS 逐会话组装时按 doc_id 只取一次。每轮字段优先级、每会话上限与截断仍在
+ * JS 里按会话顺序复刻 `searchSessions` 语义。
+ */
 export const FTS_QUERY_SQL = `
-WITH matched AS (
-  SELECT d.turn_id AS turn_id,
-         d.turn_index AS turn_index,
-         d.field AS field,
-         d.text AS text,
-         ROW_NUMBER() OVER (PARTITION BY d.turn_id ORDER BY d.field_rank) AS r_turn
-  FROM session_docs_fts
-  JOIN session_docs d ON d.doc_id = session_docs_fts.rowid
-  WHERE session_docs_fts MATCH ? AND d.session_id = ?
-), turn_hit AS (
-  SELECT * FROM matched WHERE r_turn = 1
-), capped AS (
-  SELECT *, ROW_NUMBER() OVER (ORDER BY turn_index) AS r_session FROM turn_hit
-)
-SELECT turn_id, turn_index, field, text
-FROM capped
-WHERE r_session <= ?
-ORDER BY turn_index
+SELECT d.doc_id AS doc_id,
+       d.session_id AS session_id,
+       d.turn_id AS turn_id,
+       d.turn_index AS turn_index,
+       d.field AS field,
+       d.field_rank AS field_rank
+FROM session_docs_fts
+JOIN session_docs d ON d.doc_id = session_docs_fts.rowid
+WHERE session_docs_fts MATCH ?
 `
 
 export const UPSERT_SESSION_SOURCE_SQL = `
@@ -169,12 +173,17 @@ INSERT OR REPLACE INTO usage_entries (
 `
 
 export const UPSERT_USAGE_SOURCE_SQL = `
-INSERT INTO usage_sources (source_key, file_id, size, processed_offset, prefix_hash, updated_at)
-VALUES (?,?,?,?,?,?)
+INSERT INTO usage_sources (
+  source_key, file_id, size, processed_offset, prefix_hash, tail_hash, mtime_ms, ctime_ms, updated_at
+)
+VALUES (?,?,?,?,?,?,?,?,?)
 ON CONFLICT(source_key) DO UPDATE SET
   file_id = excluded.file_id,
   size = excluded.size,
   processed_offset = excluded.processed_offset,
   prefix_hash = excluded.prefix_hash,
+  tail_hash = excluded.tail_hash,
+  mtime_ms = excluded.mtime_ms,
+  ctime_ms = excluded.ctime_ms,
   updated_at = excluded.updated_at
 `

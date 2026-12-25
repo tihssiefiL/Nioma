@@ -190,6 +190,8 @@ export class SearchIndexService {
 
   private restartTimer: ReturnType<typeof setTimeout> | null = null
   private restartAttempts = 0
+  /** 连续查询超时次数：单次慢查询仅本次回退，连续 2 次才重启 worker。 */
+  private consecutiveQueryTimeouts = 0
 
   private touchTimer: ReturnType<typeof setTimeout> | null = null
   private readonly pendingTouches = new Set<string>()
@@ -237,6 +239,7 @@ export class SearchIndexService {
     }
     this.active = true
     this.restartAttempts = 0
+    this.consecutiveQueryTimeouts = 0
     this.clearRestartTimer()
     this.setState({ state: 'starting', reasonCode: undefined, lastErrorCode: undefined })
     void this.launchWorker().catch(() => {
@@ -252,6 +255,7 @@ export class SearchIndexService {
   /** 应用退出前调用：worker 置 last_clean_shutdown=1、关连接并退出。 */
   async stop(): Promise<void> {
     this.active = false
+    this.consecutiveQueryTimeouts = 0
     this.clearRestartTimer()
     if (this.touchTimer) {
       clearTimeout(this.touchTimer)
@@ -357,6 +361,7 @@ export class SearchIndexService {
       () => this.handleQueryTimeout(),
     )
     if (!response) return null
+    this.consecutiveQueryTimeouts = 0
     if (!response.ok) {
       this.setState({ lastErrorCode: response.errorCode })
       return null
@@ -618,6 +623,7 @@ export class SearchIndexService {
       }
       this.workerReady = true
       this.restartAttempts = 0
+      this.consecutiveQueryTimeouts = 0
       this.setState({ state: 'ready', reasonCode: undefined, lastErrorCode: undefined })
       this.applyStats(response.result)
       this.afterReady()
@@ -707,6 +713,14 @@ export class SearchIndexService {
 
   private handleQueryTimeout(): void {
     if (!this.active) return
+    this.consecutiveQueryTimeouts += 1
+    if (this.consecutiveQueryTimeouts < 2) {
+      // 单次慢查询只让本次请求回退扫描：不丢弃 worker，也不让后续查询一起退化。
+      // 真实大库冷查询可能超过默认 2s；只有连续两次超时才认为 worker 卡死并重启。
+      this.setState({ lastErrorCode: 'INDEX_UNAVAILABLE' })
+      return
+    }
+    this.consecutiveQueryTimeouts = 0
     this.dropActiveWorker()
     this.setState({
       state: 'unavailable',

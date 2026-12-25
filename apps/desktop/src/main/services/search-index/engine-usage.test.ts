@@ -1,9 +1,25 @@
-import { appendFileSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  closeSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import Database from 'better-sqlite3-multiple-ciphers'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { UsageQuery } from '@nioma/protocol'
 import { aggregateUsage } from '../usage-aggregate'
-import type { UsageLedgerEntry } from '../usage-ledger'
+import {
+  parseUsageLedgerLine,
+  type UsageLedgerEntry,
+} from '../usage-ledger'
 import {
   TEST_KEY,
   TEST_KEY_ID,
@@ -76,6 +92,88 @@ function seedEntry(index: number): Omit<UsageLedgerEntry, 'version'> {
 
 function lineOf(entry: Omit<UsageLedgerEntry, 'version'>): string {
   return `${JSON.stringify({ version: 1, ...entry })}\n`
+}
+
+/** 行内带上较长 provider，便于把账本推到需要多个锚点窗口的大小。 */
+function paddedEntry(index: number): Omit<UsageLedgerEntry, 'version'> {
+  return {
+    ...seedEntry(index),
+    provider: `prov-${index % 3}-${'x'.repeat(160)}`,
+  }
+}
+
+/** 大型合成账本行（约 700+ 字节）：真实超过 64/128 MiB 阈值但控制行数。 */
+function bulkEntry(index: number): Omit<UsageLedgerEntry, 'version'> {
+  return {
+    turnId: `bulk-${index}`,
+    sessionId: `sess-${index % 61}`,
+    projectId: `proj-${index % 9}`,
+    mode: index % 2 === 0 ? 'agent' : 'chat',
+    source: index % 5 === 0 ? 'schedule' : 'user',
+    channelId: `ch-${index % 4}`,
+    provider: `prov-${index % 3}-${'p'.repeat(420)}`,
+    modelId: `model-${index % 6}`,
+    status: index % 23 === 0 ? 'failed' : 'done',
+    at: FIXED_NOW - (index % 200_000) * 60_000,
+    timings: [
+      {
+        firstTokenMs: 60 + (index % 500),
+        durationMs: 900 + (index % 2000),
+        output: 10 + (index % 90),
+      },
+      {
+        firstTokenMs: 40 + (index % 400),
+        durationMs: 700 + (index % 1500),
+        output: 5 + (index % 50),
+      },
+    ],
+    durationMs: 5000 + (index % 2000),
+    input: 50 + (index % 700),
+    output: 10 + (index % 150),
+    cacheRead: index % 17,
+    cacheWrite: index % 5,
+    toolCalls: 1 + (index % 6),
+    changedFiles: index % 4,
+    ...(index % 40 === 0 ? { estimated: true as const } : {}),
+  }
+}
+
+/**
+ * 按行流式写合成账本（每 1 MiB 一批，避免构造巨型字符串）；同时按
+ * `parseUsageLedgerLine` 收集期望条目，等价于 `UsageLedger.readAll()`。
+ */
+function writeSyntheticLedger(
+  path: string,
+  targetBytes: number,
+  entryFor: (index: number) => Omit<UsageLedgerEntry, 'version'>,
+): { entries: UsageLedgerEntry[]; size: number; lines: number } {
+  const fd = openSync(path, 'w')
+  const entries: UsageLedgerEntry[] = []
+  let bytes = 0
+  let batch = ''
+  let batchBytes = 0
+  let index = 0
+  try {
+    while (bytes < targetBytes) {
+      const line = lineOf(entryFor(index))
+      const lineBytes = Buffer.byteLength(line)
+      const parsed = parseUsageLedgerLine(line)
+      if (parsed) entries.push(parsed)
+      batch += line
+      batchBytes += lineBytes
+      bytes += lineBytes
+      index += 1
+      if (batchBytes >= 1024 * 1024) {
+        writeSync(fd, batch)
+        batch = ''
+        batchBytes = 0
+      }
+    }
+    if (batch) writeSync(fd, batch)
+  } finally {
+    closeSync(fd)
+  }
+  return { entries, size: statSync(path).size, lines: index }
 }
 
 function expectedSummary(
@@ -360,4 +458,477 @@ describe('SearchIndexEngine · 用量增量镜像', () => {
     assertMatchesLedger(reopened, h)
     reopened.close()
   })
+
+  it('stores boundary anchors and skips transactions when the ledger is unchanged', () => {
+    const h = createHarness()
+    h.ledger.append(seedEntry(0))
+    const engine = makeEngine(h)
+    engine.syncUsage()
+    const size = statSync(h.ledgerPath).size
+    const first = engine.usageSourceRecord()
+    expect(first).toBeDefined()
+    expect(first).toMatchObject({ processedOffset: size, size })
+    expect(first!.prefixHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(first!.tailHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(typeof first!.mtimeMs).toBe('number')
+    expect(typeof first!.ctimeMs).toBe('number')
+    expect(typeof first!.updatedAt).toBe('number')
+    expect(engine.counters.usageRebuilds).toBe(1)
+    expect(engine.counters.usageChunkCommits).toBe(1)
+
+    // 未变化：不写事务、不重建（mtime/ctime 快照需精确往返）。
+    engine.syncUsage()
+    engine.usageSummary({ range: 'all', now: FIXED_NOW }, LABELS)
+    expect(engine.counters.usageChunkCommits).toBe(1)
+    expect(engine.counters.usageRebuilds).toBe(1)
+
+    // 小于 4 KiB 的文件追加：边界相对的前缀锚点保持稳定，增量续读而不是重建。
+    h.ledger.append(seedEntry(1))
+    engine.syncUsage()
+    expect(engine.counters.usageRebuilds).toBe(1)
+    expect(engine.counters.usageChunkCommits).toBeGreaterThan(1)
+    const second = engine.usageSourceRecord()!
+    expect(second.processedOffset).toBe(statSync(h.ledgerPath).size)
+    expect(second.size).toBe(statSync(h.ledgerPath).size)
+    expect(engine.usageEntries()).toHaveLength(2)
+    assertMatchesLedger(engine, h)
+    engine.close()
+  })
+
+  it('splits JSONL on raw newline bytes across chunks: UTF-8, emoji, escapes and CRLF', () => {
+    const h = createHarness()
+    const tricky: Omit<UsageLedgerEntry, 'version'> = {
+      turnId: 't-中文🚀-"quoted"',
+      sessionId: '会话-αβγ-é',
+      projectId: '项目-一',
+      mode: 'agent',
+      source: 'user',
+      channelId: '渠道😀',
+      provider: '提供者\\反斜杠\t制表"引号"',
+      modelId: `模型-🚀-${'深'.repeat(30)}`,
+      status: 'done',
+      at: FIXED_NOW,
+      timings: [{ firstTokenMs: 12, durationMs: 345, output: 6 }],
+      durationMs: 400,
+      input: 10,
+      output: 20,
+      cacheRead: 3,
+      cacheWrite: 4,
+      toolCalls: 2,
+      changedFiles: 1,
+    }
+    writeFileSync(h.ledgerPath, `${lineOf(tricky)}${lineOf(seedEntry(2))}`, 'utf8')
+    expect(Buffer.byteLength(lineOf(tricky))).toBeGreaterThan(200)
+    // 11 字节块必然把多字节 UTF-8 字符/emoji 切在块边界上。
+    const engine = makeEngine(h, { usageChunkBytes: 11 })
+    engine.syncUsage()
+    expect(engine.usageEntries()).toEqual(h.ledger.readAll())
+    expect(engine.stats().usage?.processedOffset).toBe(statSync(h.ledgerPath).size)
+    assertMatchesLedger(engine, h)
+
+    // CRLF：\r 与 \n 分属相邻块时也按同一行语义解析。
+    appendFileSync(h.ledgerPath, lineOf(seedEntry(3)).replace('\n', '\r\n'), 'utf8')
+    engine.syncUsage()
+    expect(engine.usageEntries()).toEqual(h.ledger.readAll())
+    assertMatchesLedger(engine, h)
+    engine.close()
+  })
+
+  it('reads an overlong line spanning many chunks and skips an overlong corrupt line', () => {
+    const h = createHarness()
+    const long: Omit<UsageLedgerEntry, 'version'> = {
+      ...seedEntry(1),
+      provider: `长${'文'.repeat(600)}`,
+      modelId: `🚀${'emoji'.repeat(80)}`,
+    }
+    writeFileSync(h.ledgerPath, `${lineOf(long)}${lineOf(seedEntry(2))}`, 'utf8')
+    expect(Buffer.byteLength(lineOf(long))).toBeGreaterThan(1500)
+    const engine = makeEngine(h, { usageChunkBytes: 37 })
+    engine.syncUsage()
+    expect(engine.usageEntries()).toEqual(h.ledger.readAll())
+    expect(engine.stats().usage?.processedOffset).toBe(statSync(h.ledgerPath).size)
+
+    // 跨多块的坏行（无换行直到块后）被整行跳过，后续好行照常索引。
+    const broken = `{"turnId":${'x'.repeat(1600)}\n${lineOf(seedEntry(4))}`
+    writeFileSync(h.ledgerPath, broken, 'utf8')
+    engine.syncUsage()
+    expect(engine.usageEntries()).toEqual(h.ledger.readAll())
+    expect(engine.usageEntries()).toHaveLength(1)
+    assertMatchesLedger(engine, h)
+    engine.close()
+  })
+
+  it('handles a chunk-spanning half line, later completion and a valid tail without newline', () => {
+    const h = createHarness()
+    const first = seedEntry(1)
+    const second: Omit<UsageLedgerEntry, 'version'> = {
+      ...seedEntry(2),
+      provider: `中文🚀${'尾'.repeat(120)}`,
+    }
+    const line1 = Buffer.from(lineOf(first), 'utf8')
+    const line2 = Buffer.from(lineOf(second), 'utf8')
+    const cut = Math.floor(line2.length / 2)
+    writeFileSync(h.ledgerPath, Buffer.concat([line1, line2.subarray(0, cut)]))
+    const engine = makeEngine(h, { usageChunkBytes: 17 })
+    engine.syncUsage()
+    expect(engine.usageEntries()).toHaveLength(1)
+    expect(engine.stats().usage?.processedOffset).toBe(line1.length)
+    expect(engine.counters.usageRebuilds).toBe(1)
+
+    // 补齐半行（含换行）：只插入一次。
+    appendFileSync(h.ledgerPath, line2.subarray(cut))
+    engine.syncUsage()
+    expect(engine.usageEntries()).toEqual(h.ledger.readAll())
+    expect(engine.stats().usage?.processedOffset).toBe(statSync(h.ledgerPath).size)
+    expect(engine.counters.usageRebuilds).toBe(1)
+
+    // 追加跨多块的合法尾行（无换行）：计入一次，偏移到文件尾。
+    const third: Omit<UsageLedgerEntry, 'version'> = {
+      ...seedEntry(3),
+      provider: `尾行${'长'.repeat(300)}`,
+    }
+    const tailLine = lineOf(third).trimEnd()
+    expect(Buffer.byteLength(tailLine)).toBeGreaterThan(300)
+    appendFileSync(h.ledgerPath, tailLine, 'utf8')
+    engine.syncUsage()
+    expect(engine.usageEntries()).toHaveLength(3)
+    expect(engine.usageEntries()).toEqual(h.ledger.readAll())
+    expect(engine.stats().usage?.processedOffset).toBe(statSync(h.ledgerPath).size)
+
+    // 再追加换行 + 新行：不重复计入第三行。
+    appendFileSync(h.ledgerPath, `\n${lineOf(seedEntry(5))}`, 'utf8')
+    engine.syncUsage()
+    expect(engine.usageEntries()).toHaveLength(4)
+    expect(engine.usageEntries()).toEqual(h.ledger.readAll())
+    expect(engine.counters.usageRebuilds).toBe(1)
+    assertMatchesLedger(engine, h)
+    engine.close()
+  })
+
+  it('commits per chunk and resumes after an interrupted sync without gaps or duplicates', () => {
+    const h = createHarness()
+    const count = 48
+    const lines = Array.from({ length: count }, (_, index) => lineOf(seedEntry(index)))
+    writeFileSync(h.ledgerPath, lines.join(''), 'utf8')
+    const all = h.ledger.readAll()
+    let commitCalls = 0
+    const engine = makeEngine(h, {
+      usageChunkBytes: 128,
+      hooks: {
+        beforeUsageCommit: () => {
+          commitCalls += 1
+          if (commitCalls === 3) throw new Error('injected chunk failure')
+        },
+      },
+    })
+    expect(() => engine.syncUsage()).toThrow('injected chunk failure')
+    // 前两个块事务已提交，第三个块回滚：偏移与已提交行严格对应。
+    expect(engine.counters.usageChunkCommits).toBe(2)
+    expect(engine.counters.usageRebuilds).toBe(1)
+    const partial = engine.usageEntries()
+    expect(partial.length).toBeGreaterThan(0)
+    expect(partial.length).toBeLessThan(all.length)
+    expect(isDeepStrictEqual(partial, all.slice(0, partial.length))).toBe(true)
+    const expectedOffset = Buffer.byteLength(lines.slice(0, partial.length).join(''), 'utf8')
+    expect(engine.stats().usage?.processedOffset).toBe(expectedOffset)
+    expect(engine.usageSourceRecord()?.processedOffset).toBe(expectedOffset)
+    const fullSize = statSync(h.ledgerPath).size
+    expect(expectedOffset).toBeLessThan(fullSize)
+    engine.close()
+
+    // 重启（新引擎、无失败注入）从持久化偏移续读，不是重建。
+    const resumed = makeEngine(h, { usageChunkBytes: 128 })
+    resumed.syncUsage()
+    expect(resumed.counters.usageRebuilds).toBe(0)
+    expect(resumed.usageEntries()).toHaveLength(all.length)
+    expect(isDeepStrictEqual(resumed.usageEntries(), all)).toBe(true)
+    expect(resumed.stats().usage?.processedOffset).toBe(fullSize)
+    assertMatchesLedger(resumed, h)
+    resumed.close()
+  })
+
+  it('rolls back a full rebuild atomically when its first chunk commit fails', () => {
+    const h = createHarness()
+    for (let index = 0; index < 12; index += 1) h.ledger.append(paddedEntry(index))
+    let fail = false
+    const engine = makeEngine(h, {
+      usageChunkBytes: 512,
+      hooks: {
+        beforeUsageCommit: () => {
+          if (fail) throw new Error('injected rebuild failure')
+        },
+      },
+    })
+    engine.syncUsage()
+    const baselineEntries = engine.usageEntries()
+    const baselineRecord = engine.usageSourceRecord()
+    const baselineCommits = engine.counters.usageChunkCommits
+    expect(baselineEntries).toHaveLength(12)
+
+    // 头部改写（同长度）触发重建；第一块提交前失败 → 旧索引与旧元数据保持。
+    const original = readFileSync(h.ledgerPath, 'utf8')
+    const rewritten = original.replace('"turnId":"t1"', '"turnId":"t9"')
+    expect(rewritten.length).toBe(original.length)
+    expect(rewritten).not.toBe(original)
+    writeFileSync(h.ledgerPath, rewritten, 'utf8')
+    fail = true
+    expect(() => engine.syncUsage()).toThrow('injected rebuild failure')
+    expect(isDeepStrictEqual(engine.usageEntries(), baselineEntries)).toBe(true)
+    expect(engine.usageSourceRecord()).toEqual(baselineRecord)
+    expect(engine.counters.usageChunkCommits).toBe(baselineCommits)
+    expect(engine.counters.usageRebuilds).toBe(1)
+
+    fail = false
+    engine.syncUsage()
+    expect(isDeepStrictEqual(engine.usageEntries(), h.ledger.readAll())).toBe(true)
+    expect(engine.counters.usageRebuilds).toBe(2)
+    assertMatchesLedger(engine, h)
+    engine.close()
+  })
+
+  it('rebuilds on same-inode same-size in-place edits outside both anchor windows', () => {
+    const h = createHarness()
+    for (let index = 0; index < 60; index += 1) h.ledger.append(paddedEntry(index))
+    const engine = makeEngine(h)
+    engine.syncUsage()
+    expect(engine.counters.usageRebuilds).toBe(1)
+    const original = readFileSync(h.ledgerPath, 'utf8')
+    const size = statSync(h.ledgerPath).size
+    expect(size).toBeGreaterThan(16 * 1024)
+    let position = -1
+    let searchFrom = 0
+    while (searchFrom < original.length) {
+      const at = original.indexOf('"turnId":"t', searchFrom)
+      if (at < 0) break
+      if (at > 4096 && at + 32 < size - 4096) {
+        position = at
+        break
+      }
+      searchFrom = at + 1
+    }
+    expect(position).toBeGreaterThan(4096)
+    const valuePos = position + '"turnId":"'.length
+    const replacement = original[valuePos] === 'z' ? 'y' : 'z'
+    const rewritten = original.slice(0, valuePos) + replacement + original.slice(valuePos + 1)
+    expect(rewritten.length).toBe(original.length)
+    writeFileSync(h.ledgerPath, rewritten, 'utf8')
+    // 部分文件系统时间戳粒度较粗时显式推进 mtime，确保快照变化。
+    const future = new Date(Date.now() + 10_000)
+    utimesSync(h.ledgerPath, future, future)
+
+    engine.syncUsage()
+    expect(engine.counters.usageRebuilds).toBe(2)
+    expect(isDeepStrictEqual(engine.usageEntries(), h.ledger.readAll())).toBe(true)
+    assertMatchesLedger(engine, h)
+    engine.close()
+  })
+
+  it('uses the boundary tail anchor on growth: clean append continues, tail change rebuilds', () => {
+    const h = createHarness()
+    for (let index = 0; index < 60; index += 1) h.ledger.append(paddedEntry(index))
+    const engine = makeEngine(h)
+    engine.syncUsage()
+    expect(engine.counters.usageRebuilds).toBe(1)
+    const before = engine.usageSourceRecord()!
+    expect(before.processedOffset).toBe(statSync(h.ledgerPath).size)
+
+    // 正常追加：前缀/边界尾锚点匹配，增量读取而非重建。
+    h.ledger.append(paddedEntry(100))
+    engine.syncUsage()
+    expect(engine.counters.usageRebuilds).toBe(1)
+    expect(engine.usageEntries()).toHaveLength(61)
+    const afterAppend = engine.usageSourceRecord()!
+    expect(afterAppend.prefixHash).toBe(before.prefixHash)
+    expect(afterAppend.tailHash).not.toBe(before.tailHash)
+    expect(afterAppend.processedOffset).toBe(statSync(h.ledgerPath).size)
+    assertMatchesLedger(engine, h)
+
+    // 修改已提交区间尾部 4 KiB 窗口内的字节，再追加一行（走增长路径）→ 尾锚点不符重建。
+    const storedOffset = afterAppend.processedOffset
+    const original = readFileSync(h.ledgerPath, 'utf8')
+    const lastTurnId = original.lastIndexOf('"turnId":"t')
+    expect(lastTurnId).toBeGreaterThan(storedOffset - 4096)
+    const valuePos = lastTurnId + '"turnId":"'.length
+    const replacement = original[valuePos] === 'q' ? 'w' : 'q'
+    const rewritten = original.slice(0, valuePos) + replacement + original.slice(valuePos + 1)
+    expect(Buffer.byteLength(rewritten)).toBe(Buffer.byteLength(original))
+    writeFileSync(h.ledgerPath, rewritten, 'utf8')
+    h.ledger.append(paddedEntry(101))
+    engine.syncUsage()
+    expect(engine.counters.usageRebuilds).toBe(2)
+    expect(isDeepStrictEqual(engine.usageEntries(), h.ledger.readAll())).toBe(true)
+    assertMatchesLedger(engine, h)
+    engine.close()
+  })
+
+  it('uses the prefix anchor on growth: prefix change before append rebuilds', () => {
+    const h = createHarness()
+    for (let index = 0; index < 40; index += 1) h.ledger.append(paddedEntry(index))
+    const engine = makeEngine(h)
+    engine.syncUsage()
+    expect(engine.counters.usageRebuilds).toBe(1)
+    const original = readFileSync(h.ledgerPath, 'utf8')
+    const turnIdPos = original.indexOf('"turnId":"t')
+    expect(turnIdPos).toBeGreaterThan(-1)
+    expect(turnIdPos).toBeLessThan(4096)
+    const valuePos = turnIdPos + '"turnId":"'.length
+    const replacement = original[valuePos] === 'r' ? 'k' : 'r'
+    const rewritten = original.slice(0, valuePos) + replacement + original.slice(valuePos + 1)
+    expect(Buffer.byteLength(rewritten)).toBe(Buffer.byteLength(original))
+    writeFileSync(h.ledgerPath, rewritten, 'utf8')
+    h.ledger.append(paddedEntry(200))
+    engine.syncUsage()
+    expect(engine.counters.usageRebuilds).toBe(2)
+    expect(isDeepStrictEqual(engine.usageEntries(), h.ledger.readAll())).toBe(true)
+    assertMatchesLedger(engine, h)
+    engine.close()
+  })
+
+  it('documents the residual limitation: interior rewrite + append is invisible to boundary anchors', () => {
+    const h = createHarness()
+    for (let index = 0; index < 80; index += 1) h.ledger.append(paddedEntry(index))
+    const engine = makeEngine(h)
+    engine.syncUsage()
+    expect(engine.counters.usageRebuilds).toBe(1)
+    const storedOffset = engine.usageSourceRecord()!.processedOffset
+    const size = statSync(h.ledgerPath).size
+    const original = readFileSync(h.ledgerPath, 'utf8')
+    let position = -1
+    let from = 0
+    while (from < original.length) {
+      const at = original.indexOf('"turnId":"t', from)
+      if (at < 0) break
+      if (at > 4096 && at + 32 < storedOffset - 4096) {
+        position = at
+        break
+      }
+      from = at + 1
+    }
+    expect(position).toBeGreaterThan(0)
+    const valuePos = position + '"turnId":"'.length
+    const replacement = original[valuePos] === 'm' ? 'n' : 'm'
+    const rewritten = original.slice(0, valuePos) + replacement + original.slice(valuePos + 1)
+    expect(Buffer.byteLength(rewritten)).toBe(size)
+    writeFileSync(h.ledgerPath, rewritten, 'utf8')
+    h.ledger.append(paddedEntry(300))
+    engine.syncUsage()
+    // 已知残余限制：位于 [4 KiB, storedOffset-4 KiB) 中间区间的原地改写再加
+    // 追加增长时，前缀/尾锚点均不变，mtime/ctime 变化与正常追加无法区分；
+    // 本测试显式记录此时增量续读会保留旧行（不崩溃、不重复，但内容陈旧）。
+    expect(engine.counters.usageRebuilds).toBe(1)
+    expect(engine.usageEntries()).toHaveLength(81)
+    expect(isDeepStrictEqual(engine.usageEntries(), h.ledger.readAll())).toBe(false)
+    engine.close()
+  })
+
+  it('rebuilds when the ledger is truncated to empty after being indexed', () => {
+    const h = createHarness()
+    for (let index = 0; index < 5; index += 1) h.ledger.append(seedEntry(index))
+    const engine = makeEngine(h)
+    engine.syncUsage()
+    expect(engine.usageEntries()).toHaveLength(5)
+    writeFileSync(h.ledgerPath, '', 'utf8')
+    engine.syncUsage()
+    expect(engine.usageEntries()).toEqual([])
+    expect(engine.stats().usage).toMatchObject({ processedOffset: 0, entries: 0 })
+    expect(engine.counters.usageRebuilds).toBe(2)
+    assertMatchesLedger(engine, h)
+    engine.close()
+  })
+
+  it('drops and recreates a legacy schema v1 database on open', () => {
+    const h = createHarness()
+    for (let index = 0; index < 6; index += 1) h.ledger.append(seedEntry(index))
+    const seedEngine = makeEngine(h)
+    seedEngine.syncUsage()
+    expect(seedEngine.usageEntries()).toHaveLength(6)
+    seedEngine.close()
+
+    // 模拟第一版 schema：usage_sources 无 tail_hash/mtime_ms/ctime_ms，user_version=1。
+    const raw = new Database(h.dbPath)
+    try {
+      raw.pragma('temp_store = MEMORY')
+      raw.pragma("cipher='sqlcipher'")
+      raw.pragma('legacy=4')
+      raw.pragma(`key='${TEST_KEY.toString('base64').replaceAll("'", "''")}'`)
+      raw.exec('DROP TABLE usage_entries')
+      raw.exec('DROP TABLE usage_sources')
+      raw.exec(`CREATE TABLE usage_sources (
+        source_key TEXT PRIMARY KEY, file_id TEXT NOT NULL, size INTEGER NOT NULL,
+        processed_offset INTEGER NOT NULL, prefix_hash TEXT NOT NULL, updated_at INTEGER NOT NULL
+      )`)
+      raw.exec(`CREATE TABLE usage_entries (
+        row_id INTEGER PRIMARY KEY AUTOINCREMENT, source_key TEXT NOT NULL,
+        byte_offset INTEGER NOT NULL, turn_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        project_id TEXT, mode TEXT, source TEXT NOT NULL, channel_id TEXT, provider TEXT,
+        model_id TEXT, status TEXT NOT NULL, at INTEGER NOT NULL, timings TEXT,
+        duration_ms INTEGER, input INTEGER NOT NULL, output INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, tool_calls INTEGER,
+        changed_files INTEGER, estimated INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(source_key, byte_offset)
+      )`)
+      raw.pragma('user_version = 1')
+      raw.prepare("UPDATE index_meta SET value = '1' WHERE key = 'schema_version'").run()
+    } finally {
+      raw.close()
+    }
+
+    const upgraded = makeEngine(h)
+    expect(upgraded.describe().userVersion).toBe(2)
+    // 派生库整库重建：旧用量镜像清空，按账本重新同步后恢复一致。
+    expect(upgraded.usageEntries()).toEqual([])
+    upgraded.syncUsage()
+    expect(upgraded.counters.usageRebuilds).toBe(1)
+    expect(upgraded.usageEntries()).toHaveLength(6)
+    expect(isDeepStrictEqual(upgraded.usageEntries(), h.ledger.readAll())).toBe(true)
+    assertMatchesLedger(upgraded, h)
+    upgraded.close()
+  })
+
+  it('mirrors and aggregates a ledger larger than 64 MiB without a single-read limit', () => {
+    const h = createHarness()
+    const targetBytes = 65 * 1024 * 1024
+    const { entries: expected, size } = writeSyntheticLedger(h.ledgerPath, targetBytes, bulkEntry)
+    expect(size).toBeGreaterThan(64 * 1024 * 1024)
+    const engine = makeEngine(h)
+    engine.syncUsage()
+    expect(engine.counters.usageRebuilds).toBe(1)
+    expect(engine.counters.usageChunkCommits).toBeGreaterThan(1)
+    expect(engine.stats().usage).toMatchObject({ processedOffset: size, entries: expected.length })
+    const actual = engine.usageEntries()
+    expect(actual).toHaveLength(expected.length)
+    expect(isDeepStrictEqual(actual, expected)).toBe(true)
+
+    // 直接对 UsageLedger.readAll() 的原始聚合核对（65 MiB 规模可承受一次原读取）。
+    const rawEntries = h.ledger.readAll()
+    expect(isDeepStrictEqual(rawEntries, expected)).toBe(true)
+    const query: UsageQuery = { range: 'all', now: FIXED_NOW }
+    expect(engine.usageSummary(query, LABELS)).toEqual(expectedSummary(rawEntries, query, LABELS))
+
+    // 再次查询只做固定大小锚点读：不重建、不重复提交。
+    const commitsBefore = engine.counters.usageChunkCommits
+    const query30: UsageQuery = { range: '30d', now: FIXED_NOW }
+    expect(engine.usageSummary(query30, LABELS)).toEqual(expectedSummary(expected, query30, LABELS))
+    expect(engine.counters.usageChunkCommits).toBe(commitsBefore)
+    expect(engine.counters.usageRebuilds).toBe(1)
+    engine.close()
+  }, 180_000)
+
+  it('mirrors and aggregates a ledger larger than 128 MiB', () => {
+    const h = createHarness()
+    const targetBytes = 129 * 1024 * 1024
+    const { entries: expected, size } = writeSyntheticLedger(h.ledgerPath, targetBytes, bulkEntry)
+    expect(size).toBeGreaterThan(128 * 1024 * 1024)
+    const engine = makeEngine(h)
+    engine.syncUsage()
+    expect(engine.counters.usageRebuilds).toBe(1)
+    expect(engine.counters.usageChunkCommits).toBeGreaterThan(1)
+    expect(engine.stats().usage?.processedOffset).toBe(size)
+    const actual = engine.usageEntries()
+    expect(actual).toHaveLength(expected.length)
+    expect(isDeepStrictEqual(actual, expected)).toBe(true)
+    const query: UsageQuery = { range: 'all', now: FIXED_NOW }
+    expect(engine.usageSummary(query, LABELS)).toEqual(expectedSummary(expected, query, LABELS))
+    engine.close()
+  }, 300_000)
 })

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import {
   closeSync,
-  existsSync,
   fstatSync,
   mkdirSync,
   openSync,
@@ -16,6 +15,7 @@ import type {
   SearchField,
   SearchIndexStats,
   SearchIndexUsageStatus,
+  SessionSearchHit,
   SessionSearchResult,
   UsageQuery,
   UsageSource,
@@ -65,9 +65,11 @@ import {
  * - 一致性：每会话 `session_sources` 记录 `events.jsonl` 的 stat 快照与内容
  *   哈希、当前分支 turn id 序列哈希；查询时 stat 匹配才用 FTS，否则直接读
  *   来源并异步入队重建。
- * - 用量：`usage_sources` 记录账本文件标识、已处理字节偏移与前缀哈希；行解析
- *   复用 `parseUsageLedgerLine`，聚合复用 `aggregateUsage`，结果与
- *   `aggregateUsage(ledger.readAll(), ...)` 深等。
+ * - 用量：`usage_sources` 记录账本文件标识、已处理字节偏移与边界锚点
+ *   （4 KiB 前缀哈希 + 处理边界前 4 KiB 尾部哈希 + size/mtime/ctime 快照）；
+ *   账本按固定块大小流式读取（跨块行/UTF-8 按字节 `\n` 切分后再解码，
+ *   每块一个事务与偏移同事务提交）；行解析复用 `parseUsageLedgerLine`，
+ *   聚合复用 `aggregateUsage`，结果与 `aggregateUsage(ledger.readAll(), ...)` 深等。
  *
  * 主进程不 import 本模块（见 `search-index-service.ts`）；密钥只在内存里，
  * 不写日志、不派生明文库。
@@ -174,6 +176,8 @@ export interface SearchIndexEngineOptions {
   driver?: SqliteDriver
   hooks?: SearchIndexEngineHooks
   batchLimits?: SearchIndexBatchLimits
+  /** 用量账本分块读取的字节数（测试注入小值覆盖跨块边界）；默认 4 MiB。 */
+  usageChunkBytes?: number
 }
 
 interface StoredSourceRow {
@@ -182,11 +186,21 @@ interface StoredSourceRow {
   error_code: string | null
 }
 
-interface FtsRow {
+interface FtsCandidateRow {
+  doc_id: number
+  session_id: string
   turn_id: string
   turn_index: number
   field: string
-  text: string
+  field_rank: number
+}
+
+interface FtsCandidate {
+  docId: number
+  turnId: string
+  turnIndex: number
+  field: string
+  fieldRank: number
 }
 
 interface UsageSourceRow {
@@ -194,6 +208,10 @@ interface UsageSourceRow {
   size: number
   processed_offset: number
   prefix_hash: string
+  tail_hash: string
+  mtime_ms: number
+  ctime_ms: number
+  updated_at: number
 }
 
 interface UsageRow {
@@ -226,7 +244,8 @@ const DEFAULT_BATCH_LIMITS: Required<SearchIndexBatchLimits> = {
   maxDurationMs: 100,
 }
 const PREFIX_HASH_BYTES = 4096
-const USAGE_READ_CHUNK_LIMIT = 64 * 1024 * 1024
+const TAIL_HASH_BYTES = 4096
+const DEFAULT_USAGE_CHUNK_BYTES = 4 * 1024 * 1024
 
 function isErrno(error: unknown, code: string): boolean {
   return (
@@ -332,6 +351,16 @@ function readFully(fd: number, buffer: Buffer, length: number, position: number)
   return total
 }
 
+/** 计算文件 [start, start+length) 窗口的 sha256；读到的字节不足时只哈希实际读到的部分。 */
+function hashFileWindow(fd: number, start: number, length: number): string {
+  const hash = createHash('sha256')
+  if (length <= 0) return hash.digest('hex')
+  const buffer = Buffer.allocUnsafe(length)
+  const got = readFully(fd, buffer, length, start)
+  if (got > 0) hash.update(buffer.subarray(0, got))
+  return hash.digest('hex')
+}
+
 export class SearchIndexEngine {
   private readonly dbPath: string
   private readonly sessionsDir: string
@@ -340,6 +369,7 @@ export class SearchIndexEngine {
   private readonly driver: SqliteDriver
   private readonly hooks: SearchIndexEngineHooks
   private readonly batchLimits: Required<SearchIndexBatchLimits>
+  private readonly usageChunkBytes: number
 
   private key: Buffer
   private keyId: string
@@ -347,7 +377,7 @@ export class SearchIndexEngine {
   private statements: ReturnType<SearchIndexEngine['prepareStatements']> | null = null
 
   /** 测试/诊断计数：FTS 路径、来源扫描、跳过（failed）各触发了多少次。 */
-  readonly counters = { ftsQueries: 0, sourceScans: 0, skipped: 0 }
+  readonly counters = { ftsQueries: 0, sourceScans: 0, skipped: 0, usageRebuilds: 0, usageChunkCommits: 0 }
 
   private members = new Set<string>()
   private pendingOrder: string[] = []
@@ -365,6 +395,11 @@ export class SearchIndexEngine {
     this.driver = options.driver ?? defaultDriver
     this.hooks = options.hooks ?? {}
     this.batchLimits = { ...DEFAULT_BATCH_LIMITS, ...options.batchLimits }
+    const chunkBytes = options.usageChunkBytes
+    this.usageChunkBytes =
+      typeof chunkBytes === 'number' && Number.isFinite(chunkBytes) && chunkBytes >= 1
+        ? Math.floor(chunkBytes)
+        : DEFAULT_USAGE_CHUNK_BYTES
     this.key = Buffer.from(options.key)
     this.keyId = options.keyId
 
@@ -462,25 +497,54 @@ export class SearchIndexEngine {
         )
       }
 
-      let check: unknown
+      // 仅对非干净退出/未知状态的现有库做启动完整性检查：数百 MiB 的加密库
+      // 整库 quick_check 需要数秒，每次冷启动都扫描会明显拖慢启动；干净退出
+      // 的库直接打开，后续读写若遇到损坏错误仍按既有回退/显式重建路径处理。
+      let needsIntegrityCheck = true
       try {
-        check = db.pragma('quick_check', { simple: true })
-      } catch (error) {
-        check = error
+        const userVersion = Number(db.pragma('user_version', { simple: true }))
+        const hasMeta =
+          Number(
+            (
+              db
+                .prepare(
+                  "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'index_meta'",
+                )
+                .get() as { n: number }
+            ).n,
+          ) > 0
+        if (userVersion === SCHEMA_VERSION && hasMeta) {
+          const row = db
+            .prepare("SELECT value FROM index_meta WHERE key = 'last_clean_shutdown'")
+            .get() as { value?: unknown } | undefined
+          const priorClean = typeof row?.value === 'string' ? row.value : undefined
+          needsIntegrityCheck = priorClean !== '1'
+        }
+      } catch {
+        needsIntegrityCheck = true
       }
-      if (check !== 'ok') {
-        // 密钥已确认可用（sqlite_master 可读）但结构损坏：派生库允许删库重建。
+
+      if (needsIntegrityCheck) {
+        let check: unknown
         try {
-          db.close()
-        } catch {
-          // ignore
+          check = db.pragma('quick_check', { simple: true })
+        } catch (error) {
+          check = error
         }
-        closed = true
-        if (!allowCorruptReset) {
-          throw new SearchIndexEngineError('INIT_FAILED', '索引库完整性检查失败')
+        if (check !== 'ok') {
+          // 密钥已确认可用（sqlite_master 可读）但结构损坏：派生库允许删库重建。
+          try {
+            db.close()
+          } catch {
+            // ignore
+          }
+          closed = true
+          if (!allowCorruptReset) {
+            throw new SearchIndexEngineError('INIT_FAILED', '索引库完整性检查失败')
+          }
+          this.removeDbFiles()
+          return this.openAndInit(false)
         }
-        this.removeDbFiles()
-        return this.openAndInit(false)
       }
 
       db.pragma('journal_mode = WAL')
@@ -602,10 +666,13 @@ export class SearchIndexEngine {
         'SELECT stat, state, error_code FROM session_sources WHERE session_id = ?',
       ),
       selectSourceIds: db.prepare('SELECT session_id FROM session_sources'),
+      selectAllSources: db.prepare('SELECT session_id, stat, state, error_code FROM session_sources'),
       deleteSource: db.prepare('DELETE FROM session_sources WHERE session_id = ?'),
       ftsQuery: db.prepare(FTS_QUERY_SQL),
+      selectDocText: db.prepare('SELECT text FROM session_docs WHERE doc_id = ?'),
       selectUsageSource: db.prepare(
-        'SELECT file_id, size, processed_offset, prefix_hash FROM usage_sources WHERE source_key = ?',
+        `SELECT file_id, size, processed_offset, prefix_hash, tail_hash, mtime_ms, ctime_ms, updated_at
+         FROM usage_sources WHERE source_key = ?`,
       ),
       deleteUsageEntries: db.prepare('DELETE FROM usage_entries WHERE source_key = ?'),
       deleteUsageSource: db.prepare('DELETE FROM usage_sources WHERE source_key = ?'),
@@ -993,12 +1060,92 @@ export class SearchIndexEngine {
     const limit = input.options?.limit ?? HITS_TOTAL_DEFAULT
     const perSessionLimit = input.options?.perSessionLimit ?? HITS_PER_SESSION
     const short = [...needle].length < 3
+    const stmts = this.requireStatements()
+
+    // 来源版本行一次性取出只读快照，避免每个会话一次 SQL。
+    const sourceRows = new Map<string, StoredSourceRow>()
+    for (const raw of stmts.selectAllSources.all() as Array<{
+      session_id: string
+      stat: string | null
+      state: string
+      error_code: string | null
+    }>) {
+      sourceRows.set(raw.session_id, {
+        stat: raw.stat,
+        state: raw.state,
+        error_code: raw.error_code,
+      })
+    }
+    // 长查询只做一次全局 FTS 候选查询，避免按会话重复扫 FTS 倒排表。
+    const ftsCandidates = short ? null : this.loadFtsCandidates(needle)
 
     return assembleSearchResult(
       input.sessions,
-      (session) => this.sessionOutcome(session, needle, perSessionLimit, short),
+      (session) =>
+        this.sessionOutcome(
+          session,
+          needle,
+          perSessionLimit,
+          short,
+          sourceRows.get(session.id),
+          ftsCandidates,
+        ),
       { limit },
     )
+  }
+
+  private loadFtsCandidates(needle: string): Map<string, FtsCandidate[]> | null {
+    this.counters.ftsQueries += 1
+    const stmts = this.requireStatements()
+    let rawRows: unknown[]
+    try {
+      rawRows = stmts.ftsQuery.all(ftsPhrase(needle))
+    } catch {
+      this.lastErrorCode = 'FTS_ERROR'
+      return null
+    }
+    const bySession = new Map<string, Map<string, FtsCandidate>>()
+    for (const raw of rawRows) {
+      const row = raw as Partial<FtsCandidateRow>
+      if (
+        typeof row.doc_id !== 'number' ||
+        typeof row.session_id !== 'string' ||
+        typeof row.turn_id !== 'string' ||
+        typeof row.turn_index !== 'number' ||
+        !Number.isFinite(row.turn_index) ||
+        typeof row.field !== 'string' ||
+        typeof row.field_rank !== 'number' ||
+        !Number.isFinite(row.field_rank)
+      ) {
+        // 查询返回与 schema 不符（驱动注入/损坏）：整次退回来源扫描。
+        this.lastErrorCode = 'FTS_ERROR'
+        return null
+      }
+      let turns = bySession.get(row.session_id)
+      if (!turns) {
+        turns = new Map()
+        bySession.set(row.session_id, turns)
+      }
+      const existing = turns.get(row.turn_id)
+      // 一轮只保留 field_rank 最靠前的候选，复刻 searchSessions 的候选顺序。
+      if (!existing || row.field_rank < existing.fieldRank) {
+        turns.set(row.turn_id, {
+          docId: row.doc_id,
+          turnId: row.turn_id,
+          turnIndex: row.turn_index,
+          field: row.field,
+          fieldRank: row.field_rank,
+        })
+      }
+    }
+    const result = new Map<string, FtsCandidate[]>()
+    for (const [sessionId, turns] of bySession) {
+      result.set(
+        sessionId,
+        [...turns.values()].sort((a, b) => a.turnIndex - b.turnIndex),
+      )
+    }
+    return result
   }
 
   private sessionOutcome(
@@ -1006,9 +1153,9 @@ export class SearchIndexEngine {
     needle: string,
     perSessionLimit: number,
     short: boolean,
+    row: StoredSourceRow | undefined,
+    ftsCandidates: Map<string, FtsCandidate[]> | null,
   ): SessionSearchOutcome {
-    const stmts = this.requireStatements()
-    const row = stmts.selectSource.get(session.id) as StoredSourceRow | undefined
     if (row) {
       const stored = parseStoredStat(row.stat)
       const current = this.currentStat(session.id)
@@ -1026,7 +1173,7 @@ export class SearchIndexEngine {
         if (row.state === 'missing') return { kind: 'ok', hits: [], truncated: false }
         if (row.state === 'indexed') {
           if (short) return this.sourceScan(session, needle, perSessionLimit)
-          return this.ftsSessionOutcome(session, needle, perSessionLimit)
+          return this.ftsSessionOutcome(session, needle, perSessionLimit, ftsCandidates)
         }
       }
     }
@@ -1064,25 +1211,28 @@ export class SearchIndexEngine {
     session: SessionDescriptor,
     needle: string,
     perSessionLimit: number,
+    ftsCandidates: Map<string, FtsCandidate[]> | null,
   ): SessionSearchOutcome {
-    this.counters.ftsQueries += 1
+    if (ftsCandidates === null) return this.sourceScan(session, needle, perSessionLimit)
+    const candidates = ftsCandidates.get(session.id)
+    if (!candidates || candidates.length === 0) return { kind: 'ok', hits: [], truncated: false }
     const stmts = this.requireStatements()
-    let rows: FtsRow[]
-    try {
-      rows = stmts.ftsQuery.all(
-        ftsPhrase(needle),
-        session.id,
-        perSessionLimit + 1,
-      ) as unknown as FtsRow[]
-    } catch {
-      this.lastErrorCode = 'FTS_ERROR'
-      return this.sourceScan(session, needle, perSessionLimit)
-    }
-
-    const hits = []
-    let truncated = false
-    for (const row of rows) {
-      const at = row.text.toLowerCase().indexOf(needle)
+    let truncated = candidates.length > perSessionLimit
+    const hits: SessionSearchHit[] = []
+    // 与旧 SQL 的 per_session 窗口一致：只考虑按 turn_index 排序的前 limit+1 个轮次。
+    for (const candidate of candidates.slice(0, perSessionLimit + 1)) {
+      let text: unknown
+      try {
+        text = (stmts.selectDocText.get(candidate.docId) as { text?: unknown } | undefined)?.text
+      } catch {
+        this.lastErrorCode = 'FTS_ERROR'
+        return this.sourceScan(session, needle, perSessionLimit)
+      }
+      if (typeof text !== 'string') {
+        this.lastErrorCode = 'FTS_ERROR'
+        return this.sourceScan(session, needle, perSessionLimit)
+      }
+      const at = text.toLowerCase().indexOf(needle)
       if (at < 0) {
         // FTS 与扫描不一致（理论不应发生）：该会话整段回退来源扫描。
         this.lastErrorCode = 'FTS_ERROR'
@@ -1092,20 +1242,19 @@ export class SearchIndexEngine {
         truncated = true
         break
       }
-      const { snippet, matchStart } = makeSnippet(row.text, at, needle.length)
+      const { snippet, matchStart } = makeSnippet(text, at, needle.length)
       hits.push(
         buildSearchHit({
           session,
-          turnId: row.turn_id,
-          turnNumber: Number(row.turn_index),
-          field: row.field as SearchField,
+          turnId: candidate.turnId,
+          turnNumber: candidate.turnIndex,
+          field: candidate.field as SearchField,
           snippet,
           matchStart,
           matchLength: needle.length,
         }),
       )
     }
-    if (rows.length > perSessionLimit) truncated = true
     return { kind: 'ok', hits, truncated }
   }
 
@@ -1114,162 +1263,43 @@ export class SearchIndexEngine {
   /**
    * 把 `usage-ledger.jsonl` 的增量镜像到 `usage_entries`。
    *
-   * 状态行的更新与偏移推进同一事务：提交前崩溃则整批回滚（下次从旧偏移
-   * 重读，不重不漏）；提交后即幂等（按 byte_offset 唯一兜底）。
+   * 账本按固定大小块顺序读取（默认 4 MiB，可用 `usageChunkBytes` 注入小值
+   * 覆盖跨块边界），不一次性加载整个文件。每块只按原始字节里的 `0x0a`
+   * （UTF-8 多字节序列中不会出现该字节）切分，跨块行/中文字符/emoji 先拼接
+   * 原始字节再整体解码，末尾未完成行留在 pending 等后续块补齐或 EOF 处理，
+   * 行语义与 `UsageLedger.readAll()` 一致。
+   *
+   * 变更判定（只做固定大小读，不重读整个账本）：
+   * - 文件标识（inode/dev；inode 为 0 时用 dev:birthtime）、storedOffset 可读性；
+   * - 前缀锚点：`[0, min(4 KiB, storedOffset))` 的 sha256；
+   * - 边界尾锚点：`[max(0, storedOffset - 4 KiB), storedOffset)` 的 sha256；
+   * - size/mtime/ctime 快照。
+   * 锚点均匹配且 size/mtime/ctime 全等 → 未变化直接返回；仅在 `fileSize >
+   * storedOffset`（追加/中断续读）时从 storedOffset 续读；其余（同尺寸原地
+   * 改写、仅时间戳变化、截断到边界等）保守全量重建。
+   *
+   * 每个有进展的块单独一个事务：该块完成的行插入 + `usage_sources` 偏移与
+   * 锚点元数据同一事务提交。提交前崩溃/抛错只回滚该块，已提交块保留；下次
+   * 从持久化偏移继续（跨块半行未提交，从行首重读；`UNIQUE(source_key,
+   * byte_offset)` 兜底幂等），不重不漏。
    */
   syncUsage(): void {
-    const db = this.requireDb()
-    const stmts = this.requireStatements()
-
-    if (!existsSync(this.ledgerPath)) {
-      const row = stmts.selectUsageSource.get(LEDGER_SOURCE_KEY)
-      if (row !== undefined) {
-        db.exec('BEGIN IMMEDIATE')
-        try {
-          stmts.deleteUsageEntries.run(LEDGER_SOURCE_KEY)
-          stmts.deleteUsageSource.run(LEDGER_SOURCE_KEY)
-          db.exec('COMMIT')
-        } catch (error) {
-          try {
-            db.exec('ROLLBACK')
-          } catch {
-            // ignore
-          }
-          throw error
-        }
-      }
-      return
-    }
+    this.requireDb()
+    this.requireStatements()
 
     let fd: number
     try {
       fd = openSync(this.ledgerPath, 'r')
     } catch (error) {
-      if (isErrno(error, 'ENOENT')) return
+      if (isErrno(error, 'ENOENT') || isErrno(error, 'ENOTDIR')) {
+        this.clearUsageIndex()
+        return
+      }
       throw error
     }
 
     try {
-      const st = fstatSync(fd)
-      const fileSize = st.size
-      const fileId = st.ino === 0 ? `${st.dev}:bt:${st.birthtimeMs}` : `${st.dev}:${st.ino}`
-
-      const prefixLength = Math.min(PREFIX_HASH_BYTES, fileSize)
-      const prefixBuffer = Buffer.allocUnsafe(prefixLength)
-      const prefixRead = readFully(fd, prefixBuffer, prefixLength, 0)
-      const prefixHash = sha256Hex(prefixBuffer.subarray(0, prefixRead))
-
-      const sourceRow = stmts.selectUsageSource.get(LEDGER_SOURCE_KEY) as
-        | UsageSourceRow
-        | undefined
-      let offset = 0
-      let rebuild = true
-      if (
-        sourceRow !== undefined &&
-        sourceRow.file_id === fileId &&
-        fileSize >= Number(sourceRow.processed_offset) &&
-        sourceRow.prefix_hash === prefixHash
-      ) {
-        offset = Number(sourceRow.processed_offset)
-        rebuild = false
-      }
-      // 只追加且未变的常见路径：不读数据、不写事务。
-      if (!rebuild && offset === fileSize) return
-
-      const remaining = fileSize - offset
-      if (remaining > USAGE_READ_CHUNK_LIMIT) {
-        throw new Error('用量账本单次增量过大')
-      }
-      const buffer = Buffer.allocUnsafe(remaining)
-      const got = readFully(fd, buffer, remaining, offset)
-      const data = buffer.subarray(0, got)
-      const effectiveSize = offset + got
-
-      const toInsert: Array<{ byteOffset: number; entry: UsageLedgerEntry }> = []
-      let lineStart = offset
-      let cursor = 0
-      while (cursor < data.length) {
-        const newline = data.indexOf(0x0a, cursor)
-        if (newline < 0) break
-        const line = data
-          .subarray(cursor, newline)
-          .toString('utf8')
-          .replace(/\r$/, '')
-        const entry = parseUsageLedgerLine(line)
-        if (entry) toInsert.push({ byteOffset: lineStart, entry })
-        cursor = newline + 1
-        lineStart = offset + cursor
-      }
-
-      let newOffset: number
-      if (cursor < data.length) {
-        const tail = data
-          .subarray(cursor)
-          .toString('utf8')
-          .replace(/\r$/, '')
-        const tailEntry = tail.trim() ? parseUsageLedgerLine(tail) : null
-        if (tailEntry) {
-          toInsert.push({ byteOffset: lineStart, entry: tailEntry })
-          newOffset = effectiveSize
-        } else {
-          // 半行：不插入，偏移停在最后一个换行之后，下次从该处重读。
-          newOffset = lineStart
-        }
-      } else {
-        newOffset = lineStart
-      }
-
-      const updatedAt = this.now()
-      db.exec('BEGIN IMMEDIATE')
-      try {
-        if (rebuild) {
-          stmts.deleteUsageEntries.run(LEDGER_SOURCE_KEY)
-          stmts.deleteUsageSource.run(LEDGER_SOURCE_KEY)
-        }
-        for (const item of toInsert) {
-          const entry = item.entry
-          stmts.insertUsage.run(
-            LEDGER_SOURCE_KEY,
-            item.byteOffset,
-            entry.turnId,
-            entry.sessionId,
-            entry.projectId ?? null,
-            entry.mode ?? null,
-            entry.source,
-            entry.channelId ?? null,
-            entry.provider ?? null,
-            entry.modelId ?? null,
-            entry.status,
-            entry.at,
-            entry.timings === undefined ? null : JSON.stringify(entry.timings),
-            entry.durationMs ?? null,
-            entry.input,
-            entry.output,
-            entry.cacheRead,
-            entry.cacheWrite,
-            entry.toolCalls ?? null,
-            entry.changedFiles ?? null,
-            entry.estimated ? 1 : 0,
-          )
-        }
-        stmts.upsertUsageSource.run(
-          LEDGER_SOURCE_KEY,
-          fileId,
-          effectiveSize,
-          newOffset,
-          prefixHash,
-          updatedAt,
-        )
-        this.hooks.beforeUsageCommit?.()
-        db.exec('COMMIT')
-      } catch (error) {
-        try {
-          db.exec('ROLLBACK')
-        } catch {
-          // ignore
-        }
-        throw error
-      }
+      this.syncUsageFromFd(fd)
     } finally {
       try {
         closeSync(fd)
@@ -1279,11 +1309,327 @@ export class SearchIndexEngine {
     }
   }
 
+  /** 账本文件不存在：清掉镜像行与来源行（只在自己的事务里做）。 */
+  private clearUsageIndex(): void {
+    const db = this.requireDb()
+    const stmts = this.requireStatements()
+    const row = stmts.selectUsageSource.get(LEDGER_SOURCE_KEY)
+    if (row === undefined) return
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      stmts.deleteUsageEntries.run(LEDGER_SOURCE_KEY)
+      stmts.deleteUsageSource.run(LEDGER_SOURCE_KEY)
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
+  private syncUsageFromFd(fd: number): void {
+    const stmts = this.requireStatements()
+    const st = fstatSync(fd)
+    const fileSize = st.size
+    const fileId = st.ino === 0 ? `${st.dev}:bt:${st.birthtimeMs}` : `${st.dev}:${st.ino}`
+    const mtimeMs = st.mtimeMs
+    const ctimeMs = st.ctimeMs
+
+    const sourceRow = stmts.selectUsageSource.get(LEDGER_SOURCE_KEY) as
+      | UsageSourceRow
+      | undefined
+
+    let startOffset = 0
+    let rebuild = true
+
+    if (sourceRow !== undefined) {
+      const storedOffset = Number(sourceRow.processed_offset)
+      const storedSize = Number(sourceRow.size)
+      if (
+        sourceRow.file_id === fileId &&
+        Number.isFinite(storedOffset) &&
+        storedOffset >= 0 &&
+        storedOffset <= fileSize
+      ) {
+        // 锚点都相对已提交边界界定，只读两段固定大小窗口。
+        const prefixHash = hashFileWindow(fd, 0, Math.min(PREFIX_HASH_BYTES, storedOffset))
+        const tailHash = hashFileWindow(
+          fd,
+          Math.max(0, storedOffset - TAIL_HASH_BYTES),
+          Math.min(TAIL_HASH_BYTES, storedOffset),
+        )
+        if (prefixHash === sourceRow.prefix_hash && tailHash === sourceRow.tail_hash) {
+          const unchangedStat =
+            storedSize === fileSize &&
+            sourceRow.mtime_ms === mtimeMs &&
+            sourceRow.ctime_ms === ctimeMs
+          if (unchangedStat) {
+            // 大小、时间戳、边界锚点全等：没有变化（包括末尾半行仍未补齐）。
+            return
+          }
+          if (fileSize > storedOffset) {
+            // 追加增长，或上次块间中断（storedSize 记录了中间边界）：从边界续读。
+            startOffset = storedOffset
+            rebuild = false
+          }
+          // 其余情况（fileSize === storedOffset 且元数据有变、或 storedOffset >
+          // fileSize 的截断）保持 rebuild=true：同尺寸原地改写/触碰保守重建。
+          //
+          // 残余限制：已提交区间内部、距两端锚点窗口都超过 4 KiB 的原地改写，
+          // 若恰好随后又发生追加（fileSize > storedOffset，此时 mtime/ctime 变化
+          // 与正常追加不可区分），会被当作增量续读而保留旧行。append-only 账本
+          // 不会出现这种改写；外部篡改需截断/替换文件或显式 rebuild() 才能纠正。
+        }
+      }
+    }
+
+    const chunkBytes = this.usageChunkBytes
+    const snapshotSize = fileSize
+    let readPos = startOffset
+    let lineStart = startOffset
+    let boundary = startOffset
+    let committedBoundary = startOffset
+    let pendingParts: Buffer[] = []
+    let pendingLength = 0
+    let rebuildPending = rebuild
+    let finished = false
+
+    const commit = (
+      entries: Array<{ byteOffset: number; entry: UsageLedgerEntry }>,
+      isFinal: boolean,
+      effectiveEnd: number,
+    ): void => {
+      const prefixHash = hashFileWindow(fd, 0, Math.min(PREFIX_HASH_BYTES, boundary))
+      const tailHash = hashFileWindow(
+        fd,
+        Math.max(0, boundary - TAIL_HASH_BYTES),
+        Math.min(TAIL_HASH_BYTES, boundary),
+      )
+      this.commitUsageChunk({
+        rebuild: rebuildPending,
+        entries,
+        boundary,
+        fileId,
+        // 只有同步到快照末尾的提交才记录真实文件大小；中间块记录 boundary
+        // （与 processed_offset 相等），表示还有未读尾部，下次必须续读。
+        size: isFinal ? effectiveEnd : boundary,
+        mtimeMs,
+        ctimeMs,
+        prefixHash,
+        tailHash,
+      })
+      rebuildPending = false
+      committedBoundary = boundary
+    }
+
+    while (readPos < snapshotSize) {
+      const toRead = Math.min(chunkBytes, snapshotSize - readPos)
+      const chunk = Buffer.allocUnsafe(toRead)
+      const got = readFully(fd, chunk, toRead, readPos)
+      if (got <= 0) break
+      const chunkStart = readPos
+      const chunkEnd = chunkStart + got
+      const atEnd = got < toRead || chunkEnd >= snapshotSize
+      const entries: Array<{ byteOffset: number; entry: UsageLedgerEntry }> = []
+      let cursor = 0
+
+      while (cursor < got) {
+        const newline = chunk.indexOf(0x0a, cursor)
+        if (newline < 0) {
+          // 本块剩余字节是未完成行的一部分：保留原始字节，等跨块拼接。
+          if (got > cursor) {
+            pendingParts.push(chunk.subarray(cursor, got))
+            pendingLength += got - cursor
+          }
+          break
+        }
+        const headLength = newline - cursor
+        let lineBytes: Buffer
+        if (pendingParts.length === 0) {
+          lineBytes = chunk.subarray(cursor, newline)
+        } else {
+          pendingParts.push(chunk.subarray(cursor, newline))
+          pendingLength += headLength
+          lineBytes = Buffer.concat(pendingParts, pendingLength)
+          pendingParts = []
+          pendingLength = 0
+        }
+        const line = lineBytes.toString('utf8').replace(/\r$/, '')
+        const entry = parseUsageLedgerLine(line)
+        if (entry) entries.push({ byteOffset: lineStart, entry })
+        cursor = newline + 1
+        lineStart = chunkStart + cursor
+        boundary = lineStart
+      }
+
+      readPos = chunkEnd
+
+      if (atEnd) {
+        if (pendingLength > 0) {
+          const tailBytes =
+            pendingParts.length === 1
+              ? pendingParts[0]!
+              : Buffer.concat(pendingParts, pendingLength)
+          const tail = tailBytes.toString('utf8').replace(/\r$/, '')
+          const tailEntry = tail.trim() ? parseUsageLedgerLine(tail) : null
+          if (tailEntry) {
+            // 合法尾行（无换行）：计入一次并把偏移推进到文件尾；之后若追加
+            // 换行 + 新行，从文件尾续读不会重复计入。
+            entries.push({ byteOffset: lineStart, entry: tailEntry })
+            boundary = chunkEnd
+          } else {
+            // 半行/坏行：不插入，偏移停在最后一个完整行边界之后。
+            boundary = lineStart
+          }
+          pendingParts = []
+          pendingLength = 0
+        } else {
+          boundary = lineStart
+        }
+        commit(entries, true, chunkEnd)
+        finished = true
+        break
+      }
+
+      // 非末尾块：只提交本块完成的行与推进后的边界；无换行的块不写事务。
+      if (boundary !== committedBoundary) {
+        commit(entries, false, boundary)
+      }
+    }
+
+    if (!finished) {
+      // 空账本（snapshotSize === 0），或读取期间文件被截断（got <= 0）：
+      // 以当前边界收尾并持久化元数据。
+      const entries: Array<{ byteOffset: number; entry: UsageLedgerEntry }> = []
+      if (pendingLength > 0) {
+        const tailBytes =
+          pendingParts.length === 1
+            ? pendingParts[0]!
+            : Buffer.concat(pendingParts, pendingLength)
+        const tail = tailBytes.toString('utf8').replace(/\r$/, '')
+        const tailEntry = tail.trim() ? parseUsageLedgerLine(tail) : null
+        if (tailEntry) {
+          entries.push({ byteOffset: lineStart, entry: tailEntry })
+          boundary = readPos
+        } else {
+          boundary = lineStart
+        }
+        pendingParts = []
+        pendingLength = 0
+      } else {
+        boundary = lineStart
+      }
+      commit(entries, true, readPos)
+    }
+  }
+
+  private commitUsageChunk(input: {
+    rebuild: boolean
+    entries: ReadonlyArray<{ byteOffset: number; entry: UsageLedgerEntry }>
+    boundary: number
+    fileId: string
+    size: number
+    mtimeMs: number
+    ctimeMs: number
+    prefixHash: string
+    tailHash: string
+  }): void {
+    const db = this.requireDb()
+    const stmts = this.requireStatements()
+    const updatedAt = this.now()
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      if (input.rebuild) {
+        stmts.deleteUsageEntries.run(LEDGER_SOURCE_KEY)
+        stmts.deleteUsageSource.run(LEDGER_SOURCE_KEY)
+      }
+      for (const item of input.entries) {
+        const entry = item.entry
+        stmts.insertUsage.run(
+          LEDGER_SOURCE_KEY,
+          item.byteOffset,
+          entry.turnId,
+          entry.sessionId,
+          entry.projectId ?? null,
+          entry.mode ?? null,
+          entry.source,
+          entry.channelId ?? null,
+          entry.provider ?? null,
+          entry.modelId ?? null,
+          entry.status,
+          entry.at,
+          entry.timings === undefined ? null : JSON.stringify(entry.timings),
+          entry.durationMs ?? null,
+          entry.input,
+          entry.output,
+          entry.cacheRead,
+          entry.cacheWrite,
+          entry.toolCalls ?? null,
+          entry.changedFiles ?? null,
+          entry.estimated ? 1 : 0,
+        )
+      }
+      stmts.upsertUsageSource.run(
+        LEDGER_SOURCE_KEY,
+        input.fileId,
+        input.size,
+        input.boundary,
+        input.prefixHash,
+        input.tailHash,
+        input.mtimeMs,
+        input.ctimeMs,
+        updatedAt,
+      )
+      this.hooks.beforeUsageCommit?.()
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+    this.counters.usageChunkCommits += 1
+    if (input.rebuild) this.counters.usageRebuilds += 1
+  }
+
   /** 全量读回索引里的用量行（按 byte_offset 升序，等价于账本文件行序）。 */
   usageEntries(): UsageLedgerEntry[] {
     const stmts = this.requireStatements()
     const rows = stmts.selectUsageEntries.all(LEDGER_SOURCE_KEY) as unknown as UsageRow[]
     return rows.map((row) => this.toLedgerEntry(row))
+  }
+
+  /** 诊断：读取用量来源行的版本/锚点元数据（测试断言用）。 */
+  usageSourceRecord():
+    | {
+        fileId: string
+        size: number
+        processedOffset: number
+        prefixHash: string
+        tailHash: string
+        mtimeMs: number
+        ctimeMs: number
+        updatedAt: number
+      }
+    | undefined {
+    const stmts = this.requireStatements()
+    const row = stmts.selectUsageSource.get(LEDGER_SOURCE_KEY) as UsageSourceRow | undefined
+    if (!row) return undefined
+    return {
+      fileId: row.file_id,
+      size: Number(row.size),
+      processedOffset: Number(row.processed_offset),
+      prefixHash: row.prefix_hash,
+      tailHash: row.tail_hash,
+      mtimeMs: Number(row.mtime_ms),
+      ctimeMs: Number(row.ctime_ms),
+      updatedAt: Number(row.updated_at),
+    }
   }
 
   private toLedgerEntry(row: UsageRow): UsageLedgerEntry {
