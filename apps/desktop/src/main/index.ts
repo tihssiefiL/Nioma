@@ -116,6 +116,8 @@ import { registerDiskIpc } from './ipc/disk'
 import { registerUsageIpc } from './ipc/usage'
 import { ProjectWatcher } from './services/project-watcher'
 import { MemoryStore } from './services/memory-store'
+import { createMemoryHostHandler } from './services/memory-host'
+import { viewerOfSession } from './services/memory-scope'
 import { SkillStore } from './services/skill-store'
 import { UiPrefsStore } from './services/ui-prefs-store'
 import { AnalysisBudgetStore } from './services/analysis-budget-store'
@@ -611,59 +613,11 @@ app.whenReady().then(() => {
     return session?.mode === 'agent' ? session.projectId || undefined : undefined
   }
 
-  const handleMemoryTool = (
-    request: Extract<
-      HostRequest,
-      { method: 'memoryList' | 'memoryAdd' | 'memoryUpdate' | 'memoryRemove' }
-    >,
-  ): unknown => {
-    const scope = sessionScope(request.payload.sessionId)
-    // Read scope mirrors the prompt injection exactly: global entries plus the
-    // entries scoped to the current project.
-    const visible = (): MemoryItem[] =>
-      memoryStore.list(request.payload.sessionId).filter((item) => !item.projectId || item.projectId === scope)
-
-    switch (request.method) {
-      case 'memoryList':
-        return { items: visible() }
-      case 'memoryAdd': {
-        const text = request.payload.text.trim()
-        if (!text) throw new Error('记忆内容不能为空')
-        // Explicit "记住…" phrasing is also caught by the inference pass, so a
-        // second identical write would create a duplicate entry.
-        const normalized = text.replace(/\s+/g, ' ').toLowerCase()
-        const existing = visible().find(
-          (item) => item.text.replace(/\s+/g, ' ').toLowerCase() === normalized,
-        )
-        if (existing) return { item: existing, duplicated: true }
-        const item = memoryStore.add({
-          text,
-          source: 'inferred',
-          ...(scope ? { projectId: scope } : { sessionId: request.payload.sessionId }),
-        })
-        pushToRenderers(MEMORY_PUSH.CHANGED, { id: item.id })
-        return { item }
-      }
-      case 'memoryUpdate': {
-        const text = request.payload.text.trim()
-        if (!text) throw new Error('记忆内容不能为空')
-        if (!visible().some((item) => item.id === request.payload.id)) {
-          throw new Error('记忆条目不存在')
-        }
-        const item = memoryStore.update(request.payload.id, { text })
-        pushToRenderers(MEMORY_PUSH.CHANGED, { id: item.id })
-        return { item }
-      }
-      case 'memoryRemove': {
-        if (!visible().some((item) => item.id === request.payload.id)) {
-          return { removed: false }
-        }
-        memoryStore.remove(request.payload.id)
-        pushToRenderers(MEMORY_PUSH.CHANGED, { id: request.payload.id })
-        return { removed: true }
-      }
-    }
-  }
+  const handleMemoryTool = createMemoryHostHandler({
+    memory: memoryStore,
+    session: (sessionId) => projectStore.getSession(sessionId),
+    notify: (id) => pushToRenderers(MEMORY_PUSH.CHANGED, { id }),
+  })
 
   const handleTodoTool = (
     request: Extract<
@@ -2095,7 +2049,13 @@ app.whenReady().then(() => {
   }
 
   registerMediaProtocol(mediaResolver)
-  registerMemoryIpc(memoryStore)
+  // 记忆管理 IPC 的可见范围与会话绑定一致：项目范围只认会话里保存的 projectId。
+  registerMemoryIpc(memoryStore, {
+    resolveViewer: (sessionId) => {
+      const session = projectStore.getSession(sessionId)
+      return session ? viewerOfSession(session) : { sessionId }
+    },
+  })
   registerSkillIpc(skillStore, projectStore)
   registerPluginIpc(pluginManager, {
     listProjects: () =>

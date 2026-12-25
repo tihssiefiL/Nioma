@@ -578,9 +578,10 @@ declare global {
         add(input: MemoryInput): Promise<MemoryItem>
         update(
           id: string,
-          patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence' | 'projectId'>>,
+          patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence' | 'projectId' | 'legacyInferred'>>,
+          sessionId?: string,
         ): Promise<MemoryItem>
-        remove(id: string): Promise<void>
+        remove(id: string, sessionId?: string): Promise<void>
         onChanged(listener: () => void): () => void
       }
       analysis: {

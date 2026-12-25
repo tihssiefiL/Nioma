@@ -7,7 +7,7 @@ import type { AttachmentService } from './attachment-service'
 import type { ChannelService } from './channel-service'
 import { DelegationService, MAX_CHILDREN_PER_PARENT, sanitizeDiagnostic } from './delegation-service'
 import type { DelegationRuntime } from './delegation-service'
-import type { MemoryStore } from './memory-store'
+import { MemoryStore } from './memory-store'
 import { ProjectSessionStore } from './project-session-store'
 import type { ProjectTodoStore } from './project-todo-store'
 import { SessionLog } from './session-log'
@@ -28,6 +28,8 @@ interface Harness {
   service: DelegationService
   parentId: string
   chatId: string
+  projectId: string
+  memory: MemoryStore
   childId?: string
 }
 
@@ -39,6 +41,8 @@ interface StartCall {
   planApproval?: boolean
   rolePrompt?: string
   toolPolicy?: AgentToolPolicy
+  /** 实际传给运行时的上下文，用于断言注入给子会话的记忆范围。 */
+  memoryTexts?: string[]
 }
 
 interface FakeRuntime extends DelegationRuntime {
@@ -65,6 +69,7 @@ function fakeRuntime(): FakeRuntime {
         planApproval: input.planApproval,
         rolePrompt: input.rolePrompt,
         toolPolicy: input.toolPolicy,
+        memoryTexts: (input.context?.memory ?? []).map((entry) => entry.text),
       })
       return { runId: `run-${input.sessionId}` }
     },
@@ -97,6 +102,7 @@ function harness(): Harness {
   })
 
   const runtime = fakeRuntime()
+  const memory = new MemoryStore(join(tempRoot, 'memory.json'))
   let seq = 0
   const service = new DelegationService({
     store,
@@ -105,7 +111,7 @@ function harness(): Harness {
     channels: {
       getTarget: () => ({ provider: 'openai', baseUrl: 'https://x', models: ['m-1'], apiKey: 'k' }),
     } as unknown as ChannelService,
-    memory: { list: () => [] } as unknown as MemoryStore,
+    memory,
     skills: { catalogForSession: () => [] } as unknown as SkillStore,
     todos: { list: () => [] } as unknown as ProjectTodoStore,
     tasks: { list: () => [] } as unknown as SessionTaskStore,
@@ -113,7 +119,16 @@ function harness(): Harness {
     newId: () => `child-${++seq}`,
   })
 
-  return { store, log: new SessionLog(join(tempRoot, 'sessions')), runtime, service, parentId: parent.id, chatId: chat.id }
+  return {
+    store,
+    log: new SessionLog(join(tempRoot, 'sessions')),
+    runtime,
+    service,
+    parentId: parent.id,
+    chatId: chat.id,
+    projectId: project.id,
+    memory,
+  }
 }
 
 /** Let the fire-and-forget launch settle (startRun resolves in a microtask). */
@@ -599,5 +614,65 @@ describe('DelegationService auto mode inheritance', () => {
     await pending
 
     expect(synced).toHaveLength(0)
+  })
+})
+
+describe('DelegationService memory scope', () => {
+  it('子会话只继承父会话项目的记忆，不拿其他项目、父会话私有与待确认的历史条目', async () => {
+    const h = harness()
+    h.memory.add({ text: '所有项目都回复中文', source: 'user' })
+    h.memory.add({ text: '本项目使用 Bun', source: 'user', projectId: h.projectId })
+    h.memory.add({ text: '其他项目使用 pnpm', source: 'user', projectId: 'other-project' })
+    h.memory.add({ text: '父会话的临时要求', source: 'user', sessionId: h.parentId })
+    h.memory.add({ text: '旧版自动推断条目', source: 'inferred', legacyInferred: true })
+
+    const pending = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '统计 src 下的文件数', title: '文件统计' }],
+    })
+    await settle()
+
+    const texts = h.runtime.starts[0]?.memoryTexts ?? []
+    expect(texts).toContain('所有项目都回复中文')
+    expect(texts).toContain('本项目使用 Bun')
+    expect(texts).not.toContain('其他项目使用 pnpm')
+    expect(texts).not.toContain('父会话的临时要求')
+    expect(texts).not.toContain('旧版自动推断条目')
+
+    const start = h.runtime.starts[0]
+    h.service.handleRunFinished({
+      runId: `run-${start?.sessionId}`,
+      sessionId: start?.sessionId ?? '',
+      status: 'done',
+      text: '完成',
+    })
+    await pending
+  })
+
+  it('只读子会话的工具策略不含记忆写入工具（只保留 memory_list）', async () => {
+    const h = harness()
+    const pending = h.service.delegateWith({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '评估这个需求的工作量' }],
+      policy: { writeScope: 'readonly' },
+    })
+    await settle()
+
+    const deny = h.runtime.starts[0]?.toolPolicy?.deny ?? []
+    expect(deny).toEqual(
+      expect.arrayContaining(['memory_add', 'memory_update', 'memory_delete']),
+    )
+    expect(deny).not.toContain('memory_list')
+
+    const start = h.runtime.starts[0]
+    h.service.handleRunFinished({
+      runId: `run-${start?.sessionId}`,
+      sessionId: start?.sessionId ?? '',
+      status: 'done',
+      text: '完成',
+    })
+    await pending
   })
 })

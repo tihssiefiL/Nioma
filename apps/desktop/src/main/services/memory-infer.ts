@@ -1,7 +1,11 @@
 /**
  * Conservative, anchored inference of long-term memory candidates from a user
- * message. Only explicit remember/preference statements qualify; questions and
- * ordinary task text never produce entries. Pure module: no IO, no electron.
+ * message. Only explicit remember/preference/correction statements qualify;
+ * questions and ordinary task text never produce entries. Pure module: no IO,
+ * no electron.
+ *
+ * 作用域不在这里决定：本模块只判断「这句话是不是一条可长期保存的事实」，
+ * 归属哪个项目 / 会话 / 全局由 memory-scope 依据可信会话绑定推导。
  */
 
 const MAX_PER_MESSAGE = 2
@@ -38,6 +42,47 @@ function isQuestion(line: string): boolean {
   )
 }
 
+/**
+ * 明确可识别的敏感凭据：API Key、访问令牌、密码、私钥、授权头、
+ * 带口令的连接串、临时验证码。命中即不进入长期记忆，也不写日志。
+ * 规则刻意保守：宁可漏存一条规则，也不把秘密留在磁盘上。
+ */
+const SECRET_PATTERNS: readonly RegExp[] = [
+  // 常见厂商前缀令牌
+  /\b(?:sk|pk|rk)[-_](?:proj|ant|live|test)?[-_]?[A-Za-z0-9_-]{10,}/i,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/,
+  // 授权头与 Bearer 令牌
+  /\bbearer\s+[A-Za-z0-9._~+/-]{12,}/i,
+  /\bauthorization\s*[:=]/i,
+  // PEM 私钥
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  // key = value 形式的字段（password= / api_key: / token: / secret: 等）
+  /(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=]\s*["']?[^\s"']{4,}/i,
+  // 带口令的连接串：postgres://user:pass@host / mysql://...
+  /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i,
+  // 中文语境的显式凭据词
+  /(密码|口令|私钥|密钥|验证码|授权码|令牌)/u,
+]
+
+export function containsSensitiveSecret(text: string): boolean {
+  return SECRET_PATTERNS.some((pattern) => pattern.test(text))
+}
+
+/**
+ * 临时错误日志 / 工具输出的特征：堆栈帧、异常前缀。这类内容是一次性任务
+ * 信息，不是长期事实。
+ */
+function looksLikeEphemeralLog(line: string): boolean {
+  return (
+    /\b(?:Traceback \(most recent call last\)|at\s+\S+\s+\(.+:\d+:\d+\)|at\s+\S+:\d+:\d+)/.test(line) ||
+    /\b(?:TypeError|ReferenceError|SyntaxError|UnhandledPromiseRejection)\b/.test(line)
+  )
+}
+
 interface Pattern {
   regex: RegExp
   /** When true the captured group is the memory text; otherwise the whole line. */
@@ -54,6 +99,13 @@ const PATTERNS: Pattern[] = [
   { regex: /^i\s+(?:always\s+|usually\s+|prefer\s+to\s+)?(?:use|prefer)\b.+$/iu, capture: false },
   { regex: /^my\s+[a-z][a-z -]{0,23}\s+is\s+.+$/iu, capture: false },
 ]
+
+/** 明确纠正旧规则的开头：「不对，…」「错了，…」「其实…」。 */
+const CORRECTION_PREFIX = /^(?:不对|不是|错了|搞错了|纠正一下|更正一下|改一下|其实)[，,：:。\s]*(.+)$/u
+/** 「X 改成 Y」「X 改为 Y」「X 改用 Y」「X 换成 Y」。 */
+const CHANGED_TO = /^(.{2,}?)\s*(?:改成|改为|改用|换成)\s*([^，,。;；!！]+)/u
+/** 没有纠正前缀时，只有这些开头才把「改成」类句子当作持久规则。 */
+const DURABLE_STARTER = /^(?:以后|今后|往后|记住|始终|永远|统一|一律)/u
 
 function candidateFor(line: string): string | null {
   for (const pattern of PATTERNS) {
@@ -75,8 +127,64 @@ function candidateFor(line: string): string | null {
 }
 
 /**
+ * 用户纠正旧规则时产生的新规则文本。
+ *
+ * 只在两种情况下成立：句子以纠正词开头（「不对，…」），或以「以后/记住…」这类
+ * 持久化开头并包含「改成/改为/改用/换成」。普通对话里的「把它改成红色」不会被
+ * 当作记忆。
+ */
+function correctionCandidate(line: string): string | null {
+  const prefixed = CORRECTION_PREFIX.exec(line)
+  const body0 = prefixed ? (prefixed[1] ?? '').trim() : line
+  if (!prefixed && !DURABLE_STARTER.test(line)) return null
+
+  const changed = CHANGED_TO.exec(body0)
+  let body = body0
+  if (changed) {
+    const [, subject = '', value = ''] = changed
+    const cleanedValue = value.trim().replace(/^(?:使用|用)\s*/u, '')
+    body = `${subject.trim()} 使用 ${cleanedValue.trim()}`
+  } else if (prefixed) {
+    // 没有「改成」结构时，只接受明确像规则或偏好的句子。
+    if (!/(使用|用|采用|偏好|习惯|规则|约定|应该|不要再)/u.test(body0)) return null
+  }
+
+  const text = body.trim().replace(/\s+/g, ' ').replace(/[。.!！]+$/u, '')
+  if (text.length < MIN_TEXT_LENGTH || text.length > MAX_TEXT_LENGTH) return null
+  return text
+}
+
+const NEGATION_STOPWORDS = new Set(['了', '它', '这个', '那个', '这样', '那样', '这些', '那些'])
+/** 否定词后紧跟这些字时，抓到的是句子成分（「不要再在这个项目里…」），不是被否定的取值。 */
+const NEGATION_BAD_PREFIX = /^(?:在|把|这|那|它|该|此|一些|任何)/u
+
+/**
+ * 用户在同一条消息里明确否定的旧取值，例如「不再用 Bun」「别用 pnpm」。
+ * 只用于定位被纠正的旧条目，不参与候选生成。
+ */
+export function negatedTerms(input: string): string[] {
+  const terms: string[] = []
+  for (const rawLine of input.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || isQuestion(line)) continue
+    for (const match of line.matchAll(
+      /(?:不再|不要|别|不用|停止|取消)\s*(?:再)?\s*(?:使用|用|采用|选)?\s*([A-Za-z0-9][\w./+-]*|[\u4e00-\u9fa5]{2,8})/gu,
+    )) {
+      const term = (match[1] ?? '').trim()
+      if (term.length < 2 || NEGATION_STOPWORDS.has(term) || NEGATION_BAD_PREFIX.test(term)) continue
+      if (containsSensitiveSecret(term)) continue
+      terms.push(term)
+    }
+  }
+  return [...new Set(terms)]
+}
+
+/**
  * Extract up to MAX_PER_MESSAGE durable-fact candidates from a user message,
  * deduplicated (normalized) against existing memory texts and each other.
+ *
+ * `existingTexts` 必须是**同一目标作用域**内已有的条目文本：另一个项目的
+ * 同文记忆不能阻止当前项目保存自己的规则。
  */
 export function inferMemories(input: string, existingTexts: readonly string[]): string[] {
   const seen = new Set(existingTexts.map(normalize))
@@ -86,9 +194,12 @@ export function inferMemories(input: string, existingTexts: readonly string[]): 
     if (accepted.length >= MAX_PER_MESSAGE) break
     const line = rawLine.trim()
     if (!line || isQuestion(line)) continue
+    if (looksLikeEphemeralLog(line)) continue
 
-    const candidate = candidateFor(line)
+    const candidate = candidateFor(line) ?? correctionCandidate(line)
     if (!candidate) continue
+    // 敏感凭据与私钥不进入长期记忆，也不出现在任何返回值里。
+    if (containsSensitiveSecret(candidate)) continue
 
     const key = normalize(candidate)
     if (seen.has(key)) continue

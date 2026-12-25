@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { inferMemories } from './memory-infer'
+import { containsSensitiveSecret, inferMemories, negatedTerms } from './memory-infer'
 
 describe('inferMemories', () => {
   it('captures explicit 记住 statements without the prefix', () => {
@@ -65,5 +65,43 @@ describe('inferMemories', () => {
   it('scans multi-line messages line by line', () => {
     const input = '帮我改个 bug。\n记住：这个项目用 pnpm 管理依赖\n顺便看下日志。'
     expect(inferMemories(input, [])).toEqual(['这个项目用 pnpm 管理依赖'])
+  })
+})
+describe('inferMemories — 敏感信息与纠正', () => {
+  it('合成凭据不会成为候选', () => {
+    const inputs = [
+      '记住：我的 API Key 是 sk-live-abcdefghijklmnop1234',
+      '记住：token 是 ghp_abcdefghijklmnopqrstuvwx1234',
+      '记住：Authorization: Bearer synthetic-token-value-123456',
+      '记住：数据库连接 postgres://app:synthetic-pass@db.internal:5432/app',
+      '记住：私钥 -----BEGIN RSA PRIVATE KEY-----',
+      '记住：登录验证码 839201',
+      '以后密码都用 synthetic-password-9',
+    ]
+    for (const input of inputs) expect(inferMemories(input, [])).toEqual([])
+  })
+
+  it('普通规则句子不会被误判为敏感信息', () => {
+    expect(containsSensitiveSecret('这个项目用 pnpm 管理依赖')).toBe(false)
+    expect(containsSensitiveSecret('提交前必须跑全量门禁')).toBe(false)
+    expect(inferMemories('记住：提交前必须跑全量门禁', [])).toEqual(['提交前必须跑全量门禁'])
+  })
+
+  it('一次性错误日志不成为候选', () => {
+    expect(inferMemories('记住：TypeError: x is not a function', [])).toEqual([])
+    expect(inferMemories('记住：at Object.<anonymous> (/tmp/a.js:3:7)', [])).toEqual([])
+  })
+
+  it('纠正句产生新规则文本，普通「改成」句不会', () => {
+    expect(inferMemories('不对，项目 A 改成 pnpm，不再用 Bun', [])).toEqual(['项目 A 使用 pnpm'])
+    // 「以后…」句先被既有的兜底规则整句接住，同样是一条有效的新规则
+    expect(inferMemories('以后项目 A 改用 pnpm', [])).toEqual(['以后项目 A 改用 pnpm'])
+    expect(inferMemories('把它改成红色', [])).toEqual([])
+  })
+
+  it('negatedTerms 提取用户明确否定的旧取值', () => {
+    expect(negatedTerms('不对，项目 A 改成 pnpm，不再用 Bun')).toEqual(['Bun'])
+    expect(negatedTerms('记住：不要在这个项目里写死路径')).toEqual([])
+    expect(negatedTerms('以后都用 pnpm')).toEqual([])
   })
 })

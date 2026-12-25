@@ -4,6 +4,7 @@ import { pickChannelModel, sessionScopeOf, type AgentContext, type AgentGrant, t
 import type { RuntimePayloadMap } from '@nioma/protocol'
 import type { ChannelService } from './channel-service'
 import type { MemoryStore } from './memory-store'
+import { visibleMemories } from './memory-scope'
 import type { ProjectSessionStore } from './project-session-store'
 import { projectGrants } from './project-session-store'
 import type { ProjectTodoStore } from './project-todo-store'
@@ -85,9 +86,12 @@ export async function startScheduledRun(deps: ScheduledRunDeps, schedule: Schedu
 
   const context: AgentContext = {
     projectInstructions: project ? readProjectInstructions([project.root]) : undefined,
-    memory: deps.memoryStore
-      .list()
-      .filter((item) => !item.projectId || item.projectId === project?.id),
+    // 定时任务与会话一样的可见范围：全局 + 绑定项目 + 本次运行的会话；
+    // 未绑定项目的通用定时任务只有全局记忆。
+    memory: visibleMemories(deps.memoryStore.all(), {
+      sessionId: session.id,
+      ...(project ? { projectId: project.id } : {}),
+    }),
     todos: project ? deps.todoStore?.list(project.id) ?? [] : [],
     tasks: project && deps.taskStore ? deps.taskStore.list(session.id) : [],
     skills: mergePluginSkills(

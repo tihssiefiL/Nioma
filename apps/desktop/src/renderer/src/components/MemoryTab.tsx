@@ -45,11 +45,12 @@ export function MemoryTab({ sessionId, projectId }: {
     setBusy(true)
     setError('')
     try {
+      // 作用域只提交显式选择：项目范围由主进程按会话绑定推导，这里不传 projectId。
       await window.nioma.memory.add({
         text: value,
         source: 'user',
-        ...(scope === 'session' && sessionId ? { sessionId } : {}),
-        ...(scope === 'project' && project ? { projectId: project.id } : {}),
+        scope,
+        ...(sessionId ? { sessionId } : {}),
       })
       setText('')
       await refresh()
@@ -62,7 +63,23 @@ export function MemoryTab({ sessionId, projectId }: {
 
   async function remove(id: string): Promise<void> {
     try {
-      await window.nioma.memory.remove(id)
+      await window.nioma.memory.remove(id, sessionId ?? undefined)
+      await refresh()
+    } catch (cause) {
+      setError(formatIpcError(cause))
+    }
+  }
+
+  /** 旧版自动推断的全局条目：确认归属（归到当前项目）或确认保留为全局。 */
+  async function confirmLegacy(id: string, target: 'project' | 'global'): Promise<void> {
+    try {
+      await window.nioma.memory.update(
+        id,
+        target === 'project' && project
+          ? { projectId: project.id, legacyInferred: false }
+          : { legacyInferred: false },
+        sessionId ?? undefined,
+      )
       await refresh()
     } catch (cause) {
       setError(formatIpcError(cause))
@@ -71,7 +88,8 @@ export function MemoryTab({ sessionId, projectId }: {
 
   const sessionItems = items.filter((item) => sessionId && item.sessionId === sessionId)
   const projectItems = items.filter((item) => project && item.projectId === project.id)
-  const globalItems = items.filter((item) => !item.projectId && !item.sessionId)
+  const legacyItems = items.filter((item) => item.legacyInferred && !item.projectId && !item.sessionId)
+  const globalItems = items.filter((item) => !item.projectId && !item.sessionId && !item.legacyInferred)
 
   function renderItem(item: MemoryItem): React.JSX.Element {
     return (
@@ -140,6 +158,41 @@ export function MemoryTab({ sessionId, projectId }: {
           <section className="memory-group">
             <header className="memory-group-header">{project?.name} · 本项目</header>
             <ul className="memory-list">{projectItems.map(renderItem)}</ul>
+          </section>
+        ) : null}
+
+        {legacyItems.length > 0 ? (
+          <section className="memory-group">
+            <header className="memory-group-header">待确认的旧版推断记忆</header>
+            <p className="muted file-hint">
+              这些条目由旧版自动推断写入、没有记录所属项目；确认前不会进入模型上下文。
+            </p>
+            <ul className="memory-list">
+              {legacyItems.map((item) => (
+                <li key={item.id} className="memory-item">
+                  <div className="memory-main">
+                    <div className="memory-text">{item.text}</div>
+                    <div className="memory-meta">
+                      <span className="badge">旧版推断</span>
+                      <span>置信度 {item.confidence.toFixed(2)}</span>
+                    </div>
+                  </div>
+                  <div className="memory-actions">
+                    {project ? (
+                      <Button type="button" onClick={() => void confirmLegacy(item.id, 'project')}>
+                        归到本项目
+                      </Button>
+                    ) : null}
+                    <Button type="button" onClick={() => void confirmLegacy(item.id, 'global')}>
+                      保留为全局
+                    </Button>
+                    <Button type="button" onClick={() => void remove(item.id)}>
+                      删除
+                    </Button>
+                  </div>
+                </li>
+              ))}
+            </ul>
           </section>
         ) : null}
 

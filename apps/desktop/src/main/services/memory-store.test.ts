@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -121,4 +121,91 @@ it('isolates session memory across reloads and clears only the deleted session',
   restored.clearSession('a')
   expect(new MemoryStore(path).list('a')).toEqual([global])
   expect(new MemoryStore(path).list('b')).toContainEqual(other)
+})
+
+describe('MemoryStore legacy (v1) migration', () => {
+  it('marks unscoped inferred entries as legacy without touching text or scope, and backs up the file', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-mem-'))
+    const path = join(tempDir, 'memory.json')
+    // 1.x 的文件：版本字段缺省，自动推断条目没有作用域
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 1,
+        items: [
+          { id: 'u1', text: '称呼牛马', source: 'user', confidence: 1, createdAt: 1, updatedAt: 1, version: 1 },
+          { id: 'i1', text: '仅项目 A 使用 Bun', source: 'inferred', confidence: 0.6, createdAt: 1, updatedAt: 1, version: 1 },
+          { id: 'p1', text: '本项目使用 pnpm', source: 'inferred', confidence: 0.6, projectId: 'A', createdAt: 1, updatedAt: 1, version: 1 },
+          { id: 's1', text: '本会话要求', source: 'inferred', confidence: 0.6, sessionId: 'sess-1', createdAt: 1, updatedAt: 1, version: 1 },
+        ],
+      }),
+    )
+
+    const store = new MemoryStore(path)
+    const byId = new Map(store.all().map((item) => [item.id, item]))
+    expect(byId.get('u1')).toMatchObject({ text: '称呼牛马', source: 'user', legacyInferred: undefined })
+    expect(byId.get('i1')).toMatchObject({ text: '仅项目 A 使用 Bun', legacyInferred: true })
+    expect(byId.get('i1')?.projectId).toBeUndefined()
+    expect(byId.get('p1')).toMatchObject({ projectId: 'A', legacyInferred: undefined })
+    expect(byId.get('s1')).toMatchObject({ sessionId: 'sess-1', legacyInferred: undefined })
+    expect(store.all()).toHaveLength(4)
+
+    // 原文件保留可回退
+    expect(JSON.parse(readFileSync(`${path}.v1.bak`, 'utf8')).items).toHaveLength(4)
+    // 迁移结果可稳定重读，不会再次改动
+    const reloaded = new MemoryStore(path)
+    expect(reloaded.all().find((item) => item.id === 'i1')).toMatchObject({ legacyInferred: true })
+  })
+
+  it('keeps a v2 file untouched (no legacy flag invented for confirmed global entries)', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-mem-'))
+    const path = join(tempDir, 'memory.json')
+    const store = new MemoryStore(path)
+    const global = store.add({ text: '所有项目都回复中文', source: 'inferred' })
+
+    const reloaded = new MemoryStore(path)
+    expect(reloaded.all().find((item) => item.id === global.id)?.legacyInferred).toBeUndefined()
+  })
+
+  it('confirms or reassigns a legacy entry and persists it', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-mem-'))
+    const path = join(tempDir, 'memory.json')
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 1,
+        items: [
+          { id: 'i1', text: '仅项目 A 使用 Bun', source: 'inferred', confidence: 0.6, createdAt: 1, updatedAt: 1, version: 1 },
+          { id: 'i2', text: '仅项目 B 使用 pnpm', source: 'inferred', confidence: 0.6, createdAt: 1, updatedAt: 1, version: 1 },
+        ],
+      }),
+    )
+    const store = new MemoryStore(path)
+    const assigned = store.update('i1', { projectId: 'A' })
+    expect(assigned).toMatchObject({ projectId: 'A', legacyInferred: undefined })
+    const confirmed = store.update('i2', { legacyInferred: false })
+    expect(confirmed.legacyInferred).toBeUndefined()
+
+    const reloaded = new MemoryStore(path)
+    expect(reloaded.all().find((item) => item.id === 'i1')).toMatchObject({ projectId: 'A' })
+    expect(reloaded.all().find((item) => item.id === 'i2')?.legacyInferred).toBeUndefined()
+  })
+
+  it('survives a corrupt store file and keeps reading a valid v1 file with invalid scopes', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'nioma-mem-'))
+    const path = join(tempDir, 'memory.json')
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 1,
+        items: [
+          // 同时带 session 与 project 的坏数据：会话私有不认项目范围，丢弃该条
+          { id: 'bad', text: '无法确定范围', source: 'user', sessionId: 's', projectId: 'p' },
+          { id: 'ok', text: '正常条目', source: 'user', confidence: 1, createdAt: 1, updatedAt: 1, version: 1 },
+        ],
+      }),
+    )
+    const store = new MemoryStore(path)
+    expect(store.all().map((item) => item.id)).toEqual(['ok'])
+  })
 })

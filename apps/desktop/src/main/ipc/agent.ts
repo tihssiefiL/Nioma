@@ -29,7 +29,8 @@ import type { FileService } from '../services/file-service'
 import type { ChannelService } from '../services/channel-service'
 import type { SessionLog } from '../services/session-log'
 import type { MemoryStore } from '../services/memory-store'
-import { inferMemories } from '../services/memory-infer'
+import { recordInferredMemories } from '../services/memory-inference'
+import { canInferMemory, viewerOfSession, visibleMemories } from '../services/memory-scope'
 import type { SkillStore } from '../services/skill-store'
 import type { InteractionBroker } from '../services/interaction-broker'
 import type { AttachmentService } from '../services/attachment-service'
@@ -328,22 +329,23 @@ export function registerAgentIpc(
       grants.push(...sessionDirGrants.agentGrants(sessionId))
     }
 
+    // 可信身份只从会话绑定推导：项目 Agent 会话带 projectId，普通 Chat 与通用助手
+    // 只有 sessionId。自动推断、上下文注入与记忆工具都用这一份身份。
+    const memoryViewer = viewerOfSession(session)
+
     // Conservative auto-inference: explicit remember/preference statements
     // become low-confidence inferred entries before the run starts, so the
     // current turn already sees them in context.
-    // 通用助手不做自动记忆推断：临时检查结果与本机敏感信息不该被自动写进长期记忆。
-    if (!general) {
-      const existingMemory = memoryStore.list(sessionId)
-      for (const text of inferMemories(input, existingMemory.map((item) => item.text))) {
-        memoryStore.add({ text, source: 'inferred' })
-      }
+    // 作用域由 memory-inference 统一决定：项目绑定会话写当前项目，普通 Chat 写本会话，
+    // 只有明确跨项目偏好才写全局；通用助手不做自动推断（临时检查结果与本机敏感信息
+    // 不该被自动写进长期记忆）。
+    if (canInferMemory(session)) {
+      recordInferredMemories(memoryStore, input, memoryViewer)
     }
 
-    // list 只带入本会话的私有记忆，再按绑定项目过滤项目记忆。
-    const allMemory = memoryStore.list(sessionId)
-    const scopedMemory = allMemory.filter(
-      (item) => !item.projectId || (session.mode === 'agent' && item.projectId === session.projectId),
-    )
+    // 注入范围与记忆工具一致：全局 + 当前绑定项目 + 本会话；待确认的历史无作用域
+    // 条目不会进入模型上下文。
+    const scopedMemory = visibleMemories(memoryStore.all(), memoryViewer)
 
     // @-mentions only resolve in agent mode (no file grants in chat). Bare
     // tokens address the bound project root, `gen:` tokens address this

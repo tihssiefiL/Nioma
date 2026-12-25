@@ -77,7 +77,7 @@ describe('buildContextBlock', () => {
     expect(block).toContain('<project-instructions>')
     expect(block).toContain('内部版本号 3.2.1')
     expect(block).toContain('<memory>')
-    expect(block).toContain('- 称呼牛马')
+    expect(block).toContain('- [全局] 称呼牛马')
     expect(block).toContain('<available-skills>')
     expect(block).toContain('- demo: A demo')
   })
@@ -315,7 +315,7 @@ describe('buildSystemPreamble / buildTurnContext split', () => {
     expect(preamble).toContain('你是 Nioma')
     expect(preamble).toContain('<safety-and-process-rules>')
     expect(preamble).toContain('内部版本号 3.2.1')
-    expect(preamble).toContain('- 称呼牛马')
+    expect(preamble).toContain('- [全局] 称呼牛马')
     expect(preamble).toContain('- demo: A demo')
   })
 

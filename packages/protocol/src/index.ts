@@ -450,7 +450,7 @@ export type {
   CredentialsIpcChannel,
 } from './credentials'
 export { MEMORY_IPC, MEMORY_PUSH } from './memory'
-export type { MemoryInput, MemoryItem, MemorySource } from './memory'
+export type { MemoryInput, MemoryItem, MemoryScopeChoice, MemorySource } from './memory'
 export { SKILL_IPC } from './skill'
 export type {
   Skill,

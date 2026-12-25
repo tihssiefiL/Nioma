@@ -149,6 +149,7 @@ export function MemoryPanel(): React.JSX.Element {
                 <div className="memory-text">{item.text}</div>
                 <div className="memory-meta">
                   <span className="badge">{sourceLabel(item.source)}</span>
+                  {item.legacyInferred ? <span className="badge">旧版推断 · 待确认</span> : null}
                   <span>置信度 {item.confidence.toFixed(2)}</span>
                   <span>v{item.version}</span>
                 </div>

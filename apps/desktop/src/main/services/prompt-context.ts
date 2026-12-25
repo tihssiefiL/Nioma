@@ -7,6 +7,9 @@ import {
   type SessionScope,
   type SessionToolMode,
 } from '@nioma/protocol'
+import { scopeKindOf } from './memory-scope'
+
+const MEMORY_SCOPE_LABEL = { global: '全局', project: '本项目', session: '本会话' } as const
 
 const IDENTITY =
   '你是 Nioma，一个本地优先的桌面编程助手，运行在用户自己的电脑上。' +
@@ -191,8 +194,15 @@ export function buildSystemPreamble(
 
   const memory = context?.memory ?? []
   if (memory.length > 0) {
-    const lines = memory.map((item) => `- ${item.text}`)
-    sections.push(`<memory>\n以下是关于用户与项目的长期记忆，请据此个性化回应：\n${lines.join('\n')}\n</memory>`)
+    // 每条标注来源范围，按 全局 → 本项目 → 本会话 排列：范围越具体越靠后，
+    // 配合下面的优先级说明，让项目规则可以覆盖不适用的全局默认偏好。
+    const lines = memory.map((item) => `- [${MEMORY_SCOPE_LABEL[scopeKindOf(item)]}] ${item.text}`)
+    sections.push(
+      '<memory>\n以下是关于用户与项目的长期记忆，请据此个性化回应：\n' +
+        `${lines.join('\n')}\n` +
+        '范围规则：本会话 > 本项目 > 全局。同一事项如有冲突，以范围更具体的那条或用户最新纠正为准；' +
+        '与当前项目无关的条目不要套用，也不要把一个项目的规则用到另一个项目。\n</memory>',
+    )
   }
 
   const todos = context?.todos ?? []

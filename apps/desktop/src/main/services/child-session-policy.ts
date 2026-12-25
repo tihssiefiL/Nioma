@@ -24,6 +24,11 @@ export const READONLY_CHILD_TOOL_DENY: readonly string[] = [
   'bash_background',
   'shell_run',
   'shell_reset',
+  // 长期记忆的写入工具同样受只读档位约束：只读子会话不得通过记忆工具
+  // 绕过写入限制；读取（memory_list）仍然可用。
+  'memory_add',
+  'memory_update',
+  'memory_delete',
 ]
 
 /** 只读档位的工具策略：调用方只能追加禁用项，不能把默认禁列表划掉。 */

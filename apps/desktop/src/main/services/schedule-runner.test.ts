@@ -36,7 +36,7 @@ it('runs general Chat with no project grants and exports only the reply to a pic
     },
     sessionLog: { readSession: () => ({ turns: [] }), appendTurnStart: vi.fn() },
     channelService: { list: () => [{ id: 'c' }], getTarget: () => ({ models: ['model'] }) },
-    memoryStore: { list: () => [{ projectId: 'private' }] },
+    memoryStore: { list: () => [{ projectId: 'private' }], all: () => [{ projectId: 'private' }] },
     skillStore: { catalogForSession: () => [] }, runtime: { startRun },
   } as unknown as ScheduledRunDeps
   const result = await startScheduledRun(deps, { ...task, output: 'directory', directory, filename: 'news.md' })
