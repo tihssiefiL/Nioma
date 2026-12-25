@@ -18,10 +18,13 @@ const task: Schedule = {
 
 it('runs general Chat with no project grants and exports only the reply to a picked folder', async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'nioma-news-')))
-  const workspace = join(root, 'session')
-  const directory = join(root, 'reports')
+  let workspace = join(root, 'session')
+  let directory = join(root, 'reports')
   mkdirSync(workspace)
   mkdirSync(directory)
+  // Windows 上 realpathSync 会把 8.3 短路径展开为长路径，这里按同样口径规范化。
+  workspace = realpathSync(workspace)
+  directory = realpathSync(directory)
   vi.mocked(ensureGeneralWorkspace).mockReturnValue(workspace)
   const startRun = vi.fn(async () => ({ runId: 'r' }))
   const createSession = vi.fn(() => ({ id: 's', title: '新闻', scope: 'general', mode: 'agent', projectId: '' }))
