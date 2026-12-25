@@ -995,8 +995,30 @@ export class CredentialStore implements SecretStore {
         return
       }
 
+      // 版本指针与迁移状态都缺失，但旧版业务数据（secrets.json）与新版数据文件
+      // 同时存在：无法证明哪一份是权威来源，禁止直接 migrateLegacy() 覆盖新版。
+      // 仅当两份数据都能完整验证且逐条一致时才完成迁移，否则异常保护。
+      if (dataExists && existsSync(join(this.dir, LEGACY_SECRETS_FILE))) {
+        if (!probe.available) {
+          this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'v2', legacyBackup }))
+          return
+        }
+        this.reconcileLegacyAndStagedWithoutState(probe)
+        return
+      }
+
       // 没有迁移状态文件（历史 v2 用户，或旧版本未写状态的中断迁移）：
-      // 保持原有优先级兼容：旧版文件存在按旧版迁移，否则采纳暂存 v2。
+      // 仅有暂存 v2 时校验后采纳（仅残留旧版 master.key 不影响新版为权威）；
+      // 否则仅剩旧版时按旧版迁移。
+      if (dataExists) {
+        if (!probe.available) {
+          this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'v2', legacyBackup }))
+          return
+        }
+        this.adoptStagedStore(probe)
+        return
+      }
+
       if (legacyBackup) {
         if (!probe.available) {
           this.assignStatus(
@@ -1005,15 +1027,6 @@ export class CredentialStore implements SecretStore {
           return
         }
         this.migrateLegacy(probe)
-        return
-      }
-
-      if (dataExists) {
-        if (!probe.available) {
-          this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'v2', legacyBackup: false }))
-          return
-        }
-        this.adoptStagedStore(probe)
         return
       }
 
@@ -1536,6 +1549,71 @@ export class CredentialStore implements SecretStore {
     }
   }
 
+  /**
+   * 版本指针与迁移状态均缺失，但旧版文件与新版数据文件同时存在。
+   *
+   * 这是无法证明权威来源的历史兼容歧义（第四轮报告第 8 节）：
+   * - 两份数据都能完整验证且逐条完全一致：允许完成迁移（补写版本指针与
+   *   迁移提交状态，再清理旧副本），重复启动/retry 幂等；
+   * - 任何不一致、无法解密或文件损坏：进入异常保护，保留全部现有文件，
+   *   不自动迁移旧版、不覆盖新版、不删除恢复材料、不生成替代密钥。
+   */
+  private reconcileLegacyAndStagedWithoutState(
+    probe: { available: boolean; backend: string },
+  ): void {
+    try {
+      let legacyPlain: Record<string, string>
+      try {
+        legacyPlain = this.readLegacyPlaintext()
+      } catch (error) {
+        throw new MigrationError(
+          `旧版凭据无法完整读取（${errorDetail(error, '未知错误')}），且旧版与新版数据同时存在，保留全部文件`,
+        )
+      }
+      let key: Buffer
+      let meta: { keyId: string; keyVersion: number }
+      let entries: Record<string, string>
+      try {
+        const recovered = this.loadRegistryDataForRecovery()
+        key = recovered.key
+        meta = recovered.meta
+        entries = recovered.entries
+      } catch (error) {
+        throw new MigrationError(
+          `新版凭据数据无法可靠读取（${errorDetail(error, '未知错误')}），且旧版数据同时存在，保留全部文件`,
+        )
+      }
+      const decrypted = decryptAllEntries(key, entries)
+      if (!decrypted.ok) {
+        throw new MigrationError(
+          `新版凭据数据无法完整解密（${decrypted.detail}），且旧版数据同时存在，保留全部文件`,
+        )
+      }
+      if (!plaintextMapsEqual(decrypted.plain, legacyPlain)) {
+        throw new MigrationError(
+          '旧版与新版凭据数据同时存在且内容不一致，无法确认权威来源；保留全部文件，未自动迁移或覆盖',
+        )
+      }
+      // 内容逐条一致：迁移的数据已完整落到新版。先写版本指针（提交点），
+      // 再写迁移提交状态，最后才幂等清理旧副本。
+      this.writePointerFile(meta, 'legacy')
+      const active = this.loadActiveV2FromDisk()
+      if (active.meta.keyId !== meta.keyId || active.meta.keyVersion !== meta.keyVersion) {
+        throw new MigrationError('重建版本指针后密钥元数据不一致，保留现有文件')
+      }
+      this.writeMigrationState(this.committedMigrationState(active.meta))
+      this.finalizeActive(probe, active.key, active.meta, active.entries, {
+        activeVersion: 'v2',
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    } catch (error) {
+      this.handleLoadError(error, probe, {
+        activeVersion: 'v2',
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    }
+  }
+
   private initializeFresh(probe: { available: boolean; backend: string }): void {
     if (!probe.available) {
       this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'none', legacyBackup: false }))
@@ -1600,12 +1678,12 @@ export class CredentialStore implements SecretStore {
       }
       this.finalizeActive(probe, active.key, active.meta, active.entries, {
         activeVersion: 'v2',
-        legacyBackup: false,
+        legacyBackup: this.hasLegacyFiles(),
       })
     } catch (error) {
       this.handleLoadError(error, probe, {
         activeVersion: this.activeVersionOnDisk(),
-        legacyBackup: false,
+        legacyBackup: this.hasLegacyFiles(),
       })
     }
   }
