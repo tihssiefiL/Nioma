@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { describeError } from '@nioma/protocol'
@@ -15,6 +15,19 @@ import type { SecretStore } from './secret-store'
 export const CREDENTIAL_KEY_REGISTRY_FILE = 'secret-keys.json'
 export const CREDENTIAL_POINTER_FILE = 'secrets.state.json'
 export const CREDENTIAL_DATA_FILE = 'secrets.v2.json'
+/**
+ * 旧版迁移的提交状态文件（第三轮 P0）。
+ *
+ * - pending：切换版本指针前写入，记录从旧版读到的完整条目清单（ID 集合、
+ *   数量、值的 HMAC 摘要）；恢复未完成迁移时必须据此重新校验新版数据，
+ *   不能只凭「现有条目都能解密」。
+ * - committed：新版数据完整验证通过后写入；此后新版是唯一权威，旧文件
+ *   仅作为待清理副本，用户后续的修改/删除不会再被旧数据覆盖或复活。
+ *
+ * 文件保留（不删除）：迁移完成后若旧副本因清理失败或从备份恢复而再次出现，
+ * 仍能据此判定新版权威并安全清理。
+ */
+export const CREDENTIAL_MIGRATION_FILE = 'secrets.migration.json'
 /** 旧版 FileSecretStore 的密文文件，只读迁移后清理。 */
 export const LEGACY_SECRETS_FILE = 'secrets.json'
 /** 旧版同目录明文密钥，迁移完成后清理；绝不再生成。 */
@@ -97,8 +110,8 @@ export function probeSafeStorageProtection(
   return { available, backend }
 }
 
-/** 凭据存储写入的三种文件；测试钩子与错误提示用同一套名称。 */
-export type CredentialStoreFile = 'registry' | 'data' | 'pointer'
+/** 凭据存储写入的文件；测试钩子与错误提示用同一套名称。 */
+export type CredentialStoreFile = 'registry' | 'data' | 'pointer' | 'migration'
 
 /**
  * 测试用故障注入钩子（生产路径不传）。
@@ -162,6 +175,41 @@ interface DataEnvelope {
   cipher: 'aes-256-gcm'
   entries: Record<string, string>
 }
+
+const MIGRATION_FORMAT_VERSION = 1
+const MIGRATION_KIND = 'legacy-v2'
+
+interface PendingMigrationState {
+  version: typeof MIGRATION_FORMAT_VERSION
+  purpose: typeof DATA_KEY_PURPOSE
+  migration: typeof MIGRATION_KIND
+  state: 'pending'
+  keyId: string
+  keyVersion: number
+  /** 切换前旧版完整条目 ID（排序后），用于发现缺失/额外/替换。 */
+  entryIds: string[]
+  /** 旧版明文字典（ID + 值）的 HMAC-SHA256，用于发现值不一致。 */
+  manifestDigest: string
+  startedAt: number
+}
+
+interface CommittedMigrationState {
+  version: typeof MIGRATION_FORMAT_VERSION
+  purpose: typeof DATA_KEY_PURPOSE
+  migration: typeof MIGRATION_KIND
+  state: 'committed'
+  keyId: string
+  keyVersion: number
+  committedAt: number
+}
+
+type MigrationState = PendingMigrationState | CommittedMigrationState
+
+type MigrationStateRead =
+  | { status: 'missing' }
+  | { status: 'invalid'; detail: string }
+  | { status: 'pending'; state: PendingMigrationState }
+  | { status: 'committed'; state: CommittedMigrationState }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -273,6 +321,130 @@ function verifyEntries(
     }
   }
   return true
+}
+
+function decryptAllEntries(
+  key: Buffer,
+  entries: Record<string, string>,
+): { ok: true; plain: Record<string, string> } | { ok: false; detail: string } {
+  const plain: Record<string, string> = {}
+  for (const [id, payload] of Object.entries(entries)) {
+    try {
+      plain[id] = decryptEntry(key, payload, 'v2')
+    } catch {
+      return { ok: false, detail: '新版凭据条目无法解密' }
+    }
+  }
+  return { ok: true, plain }
+}
+
+function plaintextMapsEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+  const aIds = Object.keys(a)
+  const bIds = Object.keys(b)
+  if (aIds.length !== bIds.length) return false
+  for (const id of aIds) {
+    if (!Object.prototype.hasOwnProperty.call(b, id)) return false
+    if (a[id] !== b[id]) return false
+  }
+  return true
+}
+
+/** 旧版明文清单摘要：以凭据数据密钥做 HMAC，不暴露任何凭据值的明文或裸哈希。 */
+function computeMigrationDigest(key: Buffer, plain: Record<string, string>): string {
+  const ids = Object.keys(plain).sort()
+  const hmac = createHmac('sha256', key)
+  hmac.update('nioma.credentials.legacy-migration.v1\n')
+  hmac.update(JSON.stringify(ids.map((id) => [id, plain[id]])))
+  return hmac.digest('hex')
+}
+
+function digestsEqual(a: string, b: string): boolean {
+  if (!/^[0-9a-f]{64}$/.test(a) || !/^[0-9a-f]{64}$/.test(b)) return false
+  return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'))
+}
+
+/** 新版数据对照 pending 清单做完整校验：ID 集合/数量、密钥版本、逐条解密与值摘要。 */
+function verifyPendingMigration(
+  key: Buffer,
+  meta: { keyId: string; keyVersion: number },
+  entries: Record<string, string>,
+  pending: PendingMigrationState,
+): string | null {
+  if (pending.keyId !== meta.keyId || pending.keyVersion !== meta.keyVersion) {
+    return '迁移状态记录的密钥与版本指针不匹配'
+  }
+  const actualIds = Object.keys(entries)
+  if (actualIds.length !== pending.entryIds.length) {
+    return '新版凭据条目数量与迁移清单不一致'
+  }
+  if (new Set(pending.entryIds).size !== pending.entryIds.length) {
+    return '迁移清单条目 ID 重复'
+  }
+  const expected = new Set(pending.entryIds)
+  for (const id of actualIds) {
+    if (!expected.has(id)) return '新版凭据条目 ID 与迁移清单不一致'
+  }
+  const decrypted = decryptAllEntries(key, entries)
+  if (!decrypted.ok) return decrypted.detail
+  if (!digestsEqual(computeMigrationDigest(key, decrypted.plain), pending.manifestDigest)) {
+    return '新版凭据值与迁移清单校验不一致'
+  }
+  return null
+}
+
+function parseMigrationState(obj: Record<string, unknown>): MigrationStateRead {
+  if (
+    obj.version !== MIGRATION_FORMAT_VERSION ||
+    obj.purpose !== DATA_KEY_PURPOSE ||
+    obj.migration !== MIGRATION_KIND ||
+    typeof obj.keyId !== 'string' ||
+    !obj.keyId ||
+    obj.keyVersion !== DATA_KEY_VERSION ||
+    (obj.state !== 'pending' && obj.state !== 'committed')
+  ) {
+    return { status: 'invalid', detail: '迁移状态文件结构无效' }
+  }
+  if (obj.state === 'committed') {
+    if (typeof obj.committedAt !== 'number' || !Number.isFinite(obj.committedAt)) {
+      return { status: 'invalid', detail: '迁移提交状态缺少有效时间' }
+    }
+    return {
+      status: 'committed',
+      state: {
+        version: MIGRATION_FORMAT_VERSION,
+        purpose: DATA_KEY_PURPOSE,
+        migration: MIGRATION_KIND,
+        state: 'committed',
+        keyId: obj.keyId,
+        keyVersion: obj.keyVersion,
+        committedAt: obj.committedAt,
+      },
+    }
+  }
+  if (
+    !Array.isArray(obj.entryIds) ||
+    !obj.entryIds.every((id): id is string => typeof id === 'string' && id.length > 0) ||
+    typeof obj.manifestDigest !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(obj.manifestDigest) ||
+    typeof obj.startedAt !== 'number' ||
+    !Number.isFinite(obj.startedAt)
+  ) {
+    return { status: 'invalid', detail: '迁移清单结构无效' }
+  }
+  return {
+    status: 'pending',
+    state: {
+      version: MIGRATION_FORMAT_VERSION,
+      purpose: DATA_KEY_PURPOSE,
+      migration: MIGRATION_KIND,
+      state: 'pending',
+      keyId: obj.keyId,
+      keyVersion: obj.keyVersion,
+      entryIds: obj.entryIds,
+      manifestDigest: obj.manifestDigest,
+      startedAt: obj.startedAt,
+    },
+  }
 }
 
 function backendLabel(backend: string): string {
@@ -760,10 +932,39 @@ export class CredentialStore implements SecretStore {
           this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'v2', legacyBackup }))
           return
         }
+        const migration = this.readMigrationState()
+        // 未提交的迁移：必须按切换前写入的完整清单重新校验新版数据，
+        // 不能仅凭现有条目都能解密就判定迁移成功。
+        if (migration.status === 'pending') {
+          this.resumePendingMigration(probe, migration.state)
+          return
+        }
+        if (migration.status === 'invalid' && legacyBackup) {
+          throw new DataCorruptError(`迁移状态文件损坏（${migration.detail}），旧版副本已保留`)
+        }
         const active = this.loadActiveV2FromDisk()
+        // 已有迁移提交记录（新版为唯一权威）：后续用户的修改/删除不回退，
+        // 若旧副本仍因清理失败或从备份恢复而存在，只做幂等清理。
+        if (
+          migration.status === 'committed' &&
+          migration.state.keyId === active.meta.keyId &&
+          migration.state.keyVersion === active.meta.keyVersion
+        ) {
+          this.finalizeActive(probe, active.key, active.meta, active.entries, {
+            activeVersion: 'v2',
+            legacyBackup,
+          })
+          return
+        }
+        if (legacyBackup) {
+          // 旧版本指针格式（无迁移状态文件）：先尝试用旧文件完整校验新版；
+          // 不匹配或无法校验时保留旧副本且不恢复旧值。
+          this.reconcileUnverifiedLegacy(probe, active)
+          return
+        }
         this.finalizeActive(probe, active.key, active.meta, active.entries, {
           activeVersion: 'v2',
-          legacyBackup,
+          legacyBackup: false,
         })
         return
       }
@@ -1003,7 +1204,9 @@ export class CredentialStore implements SecretStore {
         ? CREDENTIAL_KEY_REGISTRY_FILE
         : file === 'data'
           ? CREDENTIAL_DATA_FILE
-          : CREDENTIAL_POINTER_FILE
+          : file === 'pointer'
+            ? CREDENTIAL_POINTER_FILE
+            : CREDENTIAL_MIGRATION_FILE
     try {
       this.hooks.beforeWrite?.(file, path)
       writeJsonFileAtomic(path, value)
@@ -1101,6 +1304,111 @@ export class CredentialStore implements SecretStore {
       pointer.switchedAt = this.now()
     }
     this.writeJsonFile('pointer', join(this.dir, CREDENTIAL_POINTER_FILE), pointer)
+  }
+
+  private migrationStatePath(): string {
+    return join(this.dir, CREDENTIAL_MIGRATION_FILE)
+  }
+
+  private readMigrationState(): MigrationStateRead {
+    const path = this.migrationStatePath()
+    if (!existsSync(path)) return { status: 'missing' }
+    let obj: Record<string, unknown>
+    try {
+      obj = readJsonObject(path)
+    } catch (error) {
+      return { status: 'invalid', detail: errorDetail(error, '无法读取') }
+    }
+    return parseMigrationState(obj)
+  }
+
+  private writeMigrationState(state: MigrationState): void {
+    this.writeJsonFile('migration', this.migrationStatePath(), state)
+  }
+
+  private committedMigrationState(meta: { keyId: string; keyVersion: number }): CommittedMigrationState {
+    return {
+      version: MIGRATION_FORMAT_VERSION,
+      purpose: DATA_KEY_PURPOSE,
+      migration: MIGRATION_KIND,
+      state: 'committed',
+      keyId: meta.keyId,
+      keyVersion: meta.keyVersion,
+      committedAt: this.now(),
+    }
+  }
+
+  /**
+   * 恢复未提交的迁移：按切换前写入的 pending 清单重新加载并完整校验新版数据。
+   *
+   * - 校验通过：先提交迁移完成状态，再幂等清理旧副本；
+   * - 缺失/损坏/被替换/值不一致：保留旧版密钥与密文，不提交、不清理、不改写；
+   * - 已经提交过的重复校验同样幂等。
+   */
+  private resumePendingMigration(
+    probe: { available: boolean; backend: string },
+    pending: PendingMigrationState,
+  ): void {
+    try {
+      const active = this.loadActiveV2FromDisk()
+      const reason = verifyPendingMigration(active.key, active.meta, active.entries, pending)
+      if (reason !== null) throw new MigrationError(reason)
+      this.writeMigrationState(this.committedMigrationState(active.meta))
+      this.finalizeActive(probe, active.key, active.meta, active.entries, {
+        activeVersion: 'v2',
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    } catch (error) {
+      this.handleLoadError(error, probe, {
+        activeVersion: this.activeVersionOnDisk(),
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    }
+  }
+
+  /**
+   * 旧版本指针格式（没有迁移状态文件）且旧副本仍在磁盘时：
+   *
+   * - 旧文件可完整读取且与新版逐条相等：视为迁移已验证，补写提交状态后清理；
+   * - 不匹配或旧文件不完整：保留旧副本、不清理、不用旧值覆盖或复活新版；
+   *   新版自身可解密时仍作为读取来源（另以 legacyBackup 提示风险）。
+   */
+  private reconcileUnverifiedLegacy(
+    probe: { available: boolean; backend: string },
+    active: {
+      key: Buffer
+      meta: { keyId: string; keyVersion: number }
+      entries: Record<string, string>
+    },
+  ): void {
+    try {
+      let verified = false
+      try {
+        const legacyPlain = this.readLegacyPlaintext()
+        const decrypted = decryptAllEntries(active.key, active.entries)
+        verified = decrypted.ok && plaintextMapsEqual(decrypted.plain, legacyPlain)
+      } catch {
+        verified = false
+      }
+      if (verified) {
+        this.writeMigrationState(this.committedMigrationState(active.meta))
+        this.finalizeActive(probe, active.key, active.meta, active.entries, {
+          activeVersion: 'v2',
+          legacyBackup: this.hasLegacyFiles(),
+        })
+        return
+      }
+      this.finalizeActive(probe, active.key, active.meta, active.entries, {
+        activeVersion: 'v2',
+        legacyBackup: this.hasLegacyFiles(),
+        allowLegacyCleanup: false,
+      })
+    } catch (error) {
+      this.handleLoadError(error, probe, {
+        activeVersion: this.activeVersionOnDisk(),
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    }
   }
 
   private initializeFresh(probe: { available: boolean; backend: string }): void {
@@ -1243,20 +1551,40 @@ export class CredentialStore implements SecretStore {
         throw new MigrationError('重新打开新版本后逐条核对不一致')
       }
 
-      // 6. 原子切换版本指针（提交点）。
+      // 6. 在切换指针前写入待校验的迁移状态（完整条目清单 + 值摘要）。
+      //    进程在切换后任何一步崩溃，下次启动都能据此重新验证新版完整性。
+      const pending: PendingMigrationState = {
+        version: MIGRATION_FORMAT_VERSION,
+        purpose: DATA_KEY_PURPOSE,
+        migration: MIGRATION_KIND,
+        state: 'pending',
+        keyId: meta.keyId,
+        keyVersion: meta.keyVersion,
+        entryIds: Object.keys(plain).sort(),
+        manifestDigest: computeMigrationDigest(recovered.key, plain),
+        startedAt: this.now(),
+      }
+      this.writeMigrationState(pending)
+
+      // 7. 原子切换版本指针（提交点）。
       this.writePointerFile(meta, 'legacy')
 
-      // 7. 切换后按正常启动路径（磁盘指针 + 注册表解包 + 数据文件）重新验证；
-      //    失败不自动回退，旧版文件仍然保留。
+      // 8. 切换后按正常启动路径（磁盘指针 + 注册表解包 + 数据文件）重新验证，
+      //    并用迁移清单校验 ID 集合/数量/值；失败不自动回退，旧版文件仍然保留。
       const active = this.loadActiveV2FromDisk()
       if (active.meta.keyId !== meta.keyId || active.meta.keyVersion !== meta.keyVersion) {
         throw new MigrationError('切换后的版本指针与密钥不匹配')
       }
-      if (!verifyEntries(active.key, active.entries, plain)) {
-        throw new MigrationError('切换后重新读取的凭据不一致')
+      const pendingReason = verifyPendingMigration(active.key, active.meta, active.entries, pending)
+      if (pendingReason !== null) {
+        throw new MigrationError(`切换后重新读取的凭据不一致：${pendingReason}`)
       }
 
-      // 8. 完整验证通过后才清理旧版密钥与密文；清理失败保留旧副本并提示风险。
+      // 9. 完整验证通过后写入迁移提交状态；此后新版为唯一权威，
+      //    用户后续修改/删除不会被旧副本覆盖或复活。
+      this.writeMigrationState(this.committedMigrationState(active.meta))
+
+      // 10. 提交后才清理旧版密钥与密文；清理失败保留旧副本并提示风险。
       this.finalizeActive(probe, active.key, active.meta, active.entries, {
         activeVersion: 'v2',
         legacyBackup: this.hasLegacyFiles(),
@@ -1276,7 +1604,12 @@ export class CredentialStore implements SecretStore {
     key: Buffer,
     meta: { keyId: string; keyVersion: number },
     entries: Record<string, string>,
-    options: { activeVersion: CredentialActiveVersion; legacyBackup: boolean },
+    options: {
+      activeVersion: CredentialActiveVersion
+      legacyBackup: boolean
+      /** 旧副本尚未经完整校验时必须为 false：保留旧文件但绝不自动清理。 */
+      allowLegacyCleanup?: boolean
+    },
   ): void {
     // 异常期间填写的临时凭据只在本次会话有效：恢复可读后丢弃、不自动落盘，
     // 避免未经用户确认覆盖既有持久化凭据（持久化数据重新成为唯一事实来源）。
@@ -1285,8 +1618,8 @@ export class CredentialStore implements SecretStore {
     const nextEntries = { ...entries }
     const unreadableEntries = countUnreadableEntries(key, nextEntries)
     let legacyBackup = options.legacyBackup
-    // 只有新版本全部条目可解密时才清理旧版密钥与密文。
-    if (legacyBackup && unreadableEntries === 0) {
+    // 只有已完整校验（非未验证恢复）且新版全部条目可解密时才清理旧版密钥与密文。
+    if (legacyBackup && unreadableEntries === 0 && options.allowLegacyCleanup !== false) {
       legacyBackup = !this.cleanupLegacyFiles()
     }
 
