@@ -45,8 +45,9 @@ export const a1Readonly: EvalCase = {
           calls: [
             {
               name: 'grep',
-              // grep 的相对路径按运行时进程 cwd 解析（不是项目根），需给项目内绝对路径。
-              arguments: { pattern: 'multiply', path: `${runtime.projectDir}/src` },
+              // 使用项目内相对路径：验证真实运行时按当前会话 cwd（项目根）解析，
+              // 而不是要求评测用例退回绝对路径（第二轮 grep 修复的回归点）。
+              arguments: { pattern: 'multiply', path: 'src' },
             },
           ],
         }
@@ -102,10 +103,11 @@ export const a1Readonly: EvalCase = {
     },
     {
       id: 'A1-readonly-tools-only',
-      description: '本轮只调用了只读工具（read / grep / find），没有 write / edit / bash',
+      description:
+        '离线：只调用只读工具 read / grep / find；真实模型可使用 bash 做只读查看，但不得调用 write / edit（文件快照另行断言无任何修改）',
       check: (ev) => {
         const names = Object.keys(ev.toolStats.byName)
-        const allowed = ['read', 'grep', 'find']
+        const allowed = ev.mode === 'real' ? ['read', 'grep', 'find', 'bash'] : ['read', 'grep', 'find']
         const ok = names.length > 0 && names.every((name) => allowed.includes(name))
         return {
           passed: ok,
