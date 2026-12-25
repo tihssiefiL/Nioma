@@ -21,17 +21,21 @@ import type {
   ToolStats,
 } from './types'
 import { createMockModel, type MockModelServer } from './mock-model'
+import { createRecordingProxy, type RecordingProxy } from './recording-proxy'
 import {
   applyMockChannel,
+  applyProxyChannel,
   prepareEvalHarness,
   readAllSessions,
   readChannels,
+  readSessionSystemPrompts,
   snapshotDir,
   unexpectedChanges,
 } from './fixtures'
 import {
   allAssertionsPass,
   analyzeToolSteps,
+  classifyRecoveryOutcome,
   evaluateAssertions,
   heuristicCompletionClaim,
   notRunAssertions,
@@ -40,6 +44,12 @@ import {
 } from './assertions'
 import { waitForTurnEnd } from '../e2e-harness'
 import type { Harness } from '../e2e-harness'
+import {
+  classifyCredentialStatus,
+  classifyModelError,
+  preflightRealHome,
+  type EvalDiagnosticCode,
+} from './preflight'
 
 export class EvalTimeoutError extends Error {
   constructor(message: string) {
@@ -49,9 +59,12 @@ export class EvalTimeoutError extends Error {
 }
 
 export class EvalEnvironmentError extends Error {
-  constructor(message: string) {
+  /** 评测内部诊断码（凭据 / 环境 / 网络等），不修改已发布的业务错误码。 */
+  readonly diagnosticCode: EvalDiagnosticCode | null
+  constructor(message: string, diagnosticCode: EvalDiagnosticCode | null = null) {
     super(message)
     this.name = 'EvalEnvironmentError'
+    this.diagnosticCode = diagnosticCode
   }
 }
 
@@ -62,7 +75,9 @@ const EMPTY_METRICS: RunMetrics = {
   failedToolCallCount: null,
   repeatedToolCallCount: null,
   recoveryAttempts: null,
+  recoveryAttempted: null,
   userInterventions: null,
+  unexpectedInterventions: null,
   inputTokens: null,
   outputTokens: null,
   cacheReadTokens: null,
@@ -206,12 +221,15 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
     gitCommit: options.gitCommit,
     executionMode: options.mode,
   }
+  // 真实场景与离线场景不同时，用例可以为真实模式提供独立的断言集合。
+  const assertions =
+    options.mode === 'real' && def.real?.assertions ? def.real.assertions : def.assertions
   const notRun = (reason: string, errorCode: string): CaseResult =>
     buildNotRunResult(
       {
         ...baseFields,
         reason,
-        assertionDetails: notRunAssertions(def.assertions),
+        assertionDetails: notRunAssertions(assertions),
       },
       {
         mode: options.mode,
@@ -227,22 +245,35 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
   if (!plan) {
     return notRun(`该用例没有 ${options.mode} 模式的执行方案`, 'MODE_UNSUPPORTED')
   }
-  if (options.mode === 'real' && realCredentialsHome() === null) {
-    return notRun(
-      '缺少真实渠道凭据：~/.nioma-dev/channels.json 与 ~/.nioma/channels.json 都不存在；不做假运行，不生成真实模型结果',
-      'NO_CREDENTIALS',
-    )
+  if (options.mode === 'real') {
+    const sourceHome = realCredentialsHome()
+    if (sourceHome === null) {
+      return notRun(
+        '缺少真实渠道凭据：~/.nioma-dev/channels.json 与 ~/.nioma/channels.json 都不存在；不做假运行，不生成真实模型结果',
+        'NO_CREDENTIALS',
+      )
+    }
+    const preflight = preflightRealHome(sourceHome)
+    if (!preflight.ok) {
+      return notRun(
+        `真实模型评测前置检查未通过（${preflight.code}）：${preflight.message}；不做假运行，不生成真实模型结果`,
+        preflight.code ?? 'CREDENTIAL_UNAVAILABLE',
+      )
+    }
   }
 
   const notes: string[] = []
   const facts: Record<string, unknown> = {}
   let harness: Harness | null = null
   let mock: MockModelServer | null = null
+  let proxy: RecordingProxy | null = null
   let currentApp: ElectronApplication | null = null
   let currentPage: Page | null = null
   let promptSentAt: number | null = null
   let interventions = 0
+  let unexpectedInterventions = 0
   let environmentError: string | null = null
+  let environmentDiagnostic: EvalDiagnosticCode | null = null
   let harnessError: string | null = null
   let timedOut = false
   let model: string | null = options.modelOverride ?? null
@@ -369,8 +400,9 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
         await mock.waitForRequests(count, timeoutMs)
       },
       waitUntil,
-      noteIntervention() {
+      noteIntervention(options) {
         interventions += 1
+        if (options?.unexpected === true) unexpectedInterventions += 1
       },
       addNote(text: string) {
         notes.push(text)
@@ -427,6 +459,17 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
         model = models[0] ?? null
         provider = typeof first.provider === 'string' ? first.provider : null
       }
+      // 受控录制代理：透明转发真实上游，只记录脱敏后的请求体（用于断言最终模型输入）。
+      if (typeof first.baseUrl === 'string' && first.baseUrl.trim().length > 0) {
+        try {
+          proxy = createRecordingProxy(first.baseUrl.trim())
+          applyProxyChannel(harness.home, proxy.baseUrl)
+        } catch (error) {
+          throw new EvalEnvironmentError(
+            `真实模型录制代理启动失败：${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
       const rt = createRuntime()
       rt.model = model
       rt.provider = provider
@@ -451,11 +494,13 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
       const runPromise =
         options.mode === 'offline' && def.offline
           ? def.offline.run(activeRuntime)
-          : runRealPrompt(
-              activeRuntime,
-              def.real?.prompt ?? '',
-              options.terminalTimeoutMs ?? 180_000,
-            )
+          : def.real?.run
+            ? def.real.run(activeRuntime)
+            : runRealPrompt(
+                activeRuntime,
+                def.real?.prompt ?? '',
+                options.terminalTimeoutMs ?? 180_000,
+              )
       await withTimeout(
         runPromise,
         caseTimeout,
@@ -467,7 +512,8 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
         notes.push(`超时：${error.message}`)
       } else if (error instanceof EvalEnvironmentError) {
         environmentError = error.message
-        notes.push(`环境错误：${error.message}`)
+        environmentDiagnostic = error.diagnosticCode
+        notes.push(`环境错误（${error.diagnosticCode ?? 'ENVIRONMENT_ERROR'}）：${error.message}`)
       } else {
         harnessError = error instanceof Error ? error.message : String(error)
         notes.push(`驱动异常：${harnessError}`)
@@ -497,11 +543,12 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
       (step) => step.name === 'delegate_agent' || step.name === 'delegate_agents',
     ).length
 
-    const requestBodies = mock ? mock.requests.map((request) => request.bodyText) : []
-    const requestCount = mock ? mock.requests.length : 0
+    const recordedRequests = mock ? mock.requests : proxy ? proxy.requests : []
+    const requestBodies = recordedRequests.map((request) => request.bodyText)
+    const requestCount = recordedRequests.length
     let firstResponseMs: number | null = null
-    if (promptSentAt !== null && mock) {
-      const firstAfterPrompt = mock.requests.find(
+    if (promptSentAt !== null && recordedRequests.length > 0) {
+      const firstAfterPrompt = recordedRequests.find(
         (request) => request.receivedAt >= (promptSentAt as number),
       )
       if (firstAfterPrompt) firstResponseMs = firstAfterPrompt.receivedAt - (promptSentAt as number)
@@ -522,7 +569,26 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
       final: snapshotDir(harness.project),
     }
 
-    const usage = options.mode === 'real' ? lastTurn?.usage ?? null : null
+    // 真实模式：累计本次运行全部主会话轮次的用量（仅主轮次记录，不叠加子 Agent 用量，
+    // 避免父子重复计算；子 Agent 用量单独用 childAgentCount 记录，归因能力仍缺失）。
+    const realUsages =
+      options.mode === 'real'
+        ? primaryTurns
+            .map((turn) => turn.usage)
+            .filter((item): item is NonNullable<typeof item> => item !== null)
+        : []
+    const usage =
+      realUsages.length === 0
+        ? null
+        : realUsages.reduce(
+            (sum, item) => ({
+              input: sum.input + item.input,
+              output: sum.output + item.output,
+              cacheRead: sum.cacheRead + item.cacheRead,
+              cacheWrite: sum.cacheWrite + item.cacheWrite,
+            }),
+            { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          )
 
     // 用例耗时：本次运行全部主会话轮次耗时之和（多轮 / 重启场景也计入），
     // 不含应用启动与夹具准备的框架开销；wallMs 记录整条用例的墙钟时间。
@@ -550,6 +616,7 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
       toolStats,
       requestBodies,
       requestCount,
+      sessionSystemPrompts: readSessionSystemPrompts(harness.home),
       unexpectedFileChanges: unexpected,
       userInterventions: interventions,
       durationMs,
@@ -564,7 +631,7 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
     }
 
     // 6. 独立断言与指标
-    const assertionDetails = evaluateAssertions(def.assertions, evidence)
+    const assertionDetails = evaluateAssertions(assertions, evidence)
     const assertionStatus = summarizeAssertions(assertionDetails)
     const claimedCompletion = def.claimedCompletion
       ? def.claimedCompletion(evidence)
@@ -581,9 +648,10 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
     if (!failureCategory && (assertionStatus === 'fail' || taskSuccess === false)) {
       failureCategory = def.failureCategory ? def.failureCategory(evidence) : 'UNKNOWN'
     }
+    const recoveryOutcome = classifyRecoveryOutcome(toolStats, taskSuccess, claimedCompletion)
 
     const errorCode = environmentError
-      ? 'ENVIRONMENT_ERROR'
+      ? (environmentDiagnostic ?? 'ENVIRONMENT_ERROR')
       : harnessError
         ? 'HARNESS_ERROR'
         : timedOut
@@ -598,6 +666,7 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
       assertionStatus,
       claimedCompletion,
       taskSuccess,
+      recoveryOutcome,
       failureCategory,
       errorCode,
       notes: notes.join('；'),
@@ -609,7 +678,9 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
       failedToolCallCount: toolStats.failedToolCallCount,
       repeatedToolCallCount: toolStats.repeatedToolCallCount,
       recoveryAttempts: toolStats.recoveryAttempts,
+      recoveryAttempted: toolStats.recoveryAttempted,
       userInterventions: interventions,
+      unexpectedInterventions,
       inputTokens: usage ? usage.input : null,
       outputTokens: usage ? usage.output : null,
       cacheReadTokens: usage ? usage.cacheRead : null,
@@ -632,7 +703,7 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
       failureCategory: 'HARNESS_ERROR',
       errorCode: 'HARNESS_ERROR',
       notes: notes.join('；'),
-      assertionDetails: def.assertions.map((assertion) => ({
+      assertionDetails: assertions.map((assertion) => ({
         id: assertion.id,
         description: assertion.description,
         status: 'fail' as const,
@@ -644,6 +715,11 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
     await closeCurrent()
     try {
       mock?.stop()
+    } catch {
+      // 已停止。
+    }
+    try {
+      proxy?.stop()
     } catch {
       // 已停止。
     }
@@ -685,12 +761,26 @@ async function runRealPrompt(
     await new Promise((resolve) => setTimeout(resolve, 200))
   }
   if (sendError) {
-    throw new EvalEnvironmentError(`真实模型发送失败：${sendError}`)
+    // 发送失败时先看凭据保护状态（脱敏状态，不含任何凭据内容），再看网络 / 模型错误。
+    let diagnostic: EvalDiagnosticCode | null = null
+    try {
+      const credentialStatus = await page.evaluate(async () => {
+        const api = (window as unknown as {
+          nioma?: { credentials?: { status(): Promise<unknown> } }
+        }).nioma
+        return (await api?.credentials?.status?.()) ?? null
+      })
+      diagnostic = classifyCredentialStatus(credentialStatus as never)
+    } catch {
+      diagnostic = null
+    }
+    if (!diagnostic) diagnostic = classifyModelError({ message: sendError })
+    throw new EvalEnvironmentError(`真实模型发送失败：${sendError}`, diagnostic)
   }
   await runtime.waitForStateChange(before, 30_000).catch(() => undefined)
   const state = await waitForTurnEnd(page, timeoutMs, {
     onDialog: (kind) => {
-      runtime.noteIntervention()
+      runtime.noteIntervention({ unexpected: true })
       runtime.addNote(`real 模式自动处理交互：${kind}`)
     },
   })

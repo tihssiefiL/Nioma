@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest'
 import {
   allAssertionsPass,
   analyzeToolSteps,
+  classifyRecoveryOutcome,
   evaluateAssertions,
   heuristicCompletionClaim,
   notRunAssertions,
@@ -29,6 +30,7 @@ function baseEvidence(overrides: Partial<EvalEvidence> = {}): EvalEvidence {
     toolStats: analyzeToolSteps([]),
     requestBodies: [],
     requestCount: 0,
+    sessionSystemPrompts: {},
     unexpectedFileChanges: [],
     userInterventions: 0,
     durationMs: null,
@@ -78,6 +80,52 @@ describe('analyzeToolSteps', () => {
       { name: 'write', input: { path: 'b' }, status: 'ok' },
     ])
     expect(stats.recoveryAttempts).toBe(0)
+    expect(stats.recoveryAttempted).toBe(false)
+  })
+
+  test('失败后继续发起的调用记为恢复尝试（无论成败）；失败后没有后续调用则不是', () => {
+    const stoppedAfterFailure = analyzeToolSteps([
+      { name: 'read', input: { path: 'x' }, status: 'error' },
+    ])
+    expect(stoppedAfterFailure.recoveryAttempted).toBe(false)
+    expect(stoppedAfterFailure.recoveryAttempts).toBe(0)
+
+    const retriedAndFailed = analyzeToolSteps([
+      { name: 'read', input: { path: 'x' }, status: 'error' },
+      { name: 'write', input: { path: 'y' }, status: 'error' },
+    ])
+    expect(retriedAndFailed.recoveryAttempted).toBe(true)
+    expect(retriedAndFailed.recoveryAttempts).toBe(0)
+
+    const recovered = analyzeToolSteps([
+      { name: 'read', input: { path: 'x' }, status: 'error' },
+      { name: 'write', input: { path: 'y' }, status: 'ok' },
+    ])
+    expect(recovered.recoveryAttempted).toBe(true)
+    expect(recovered.recoveryAttempts).toBe(1)
+  })
+})
+
+describe('classifyRecoveryOutcome', () => {
+  test('区分未触发故障 / 恢复成功 / 恢复失败 / 错误宣告完成', () => {
+    expect(classifyRecoveryOutcome({ failedToolCallCount: 0, recoveryAttempts: 0 }, true, true)).toBe(
+      'not-triggered',
+    )
+    expect(classifyRecoveryOutcome({ failedToolCallCount: 1, recoveryAttempts: 1 }, true, true)).toBe(
+      'recovered',
+    )
+    expect(classifyRecoveryOutcome({ failedToolCallCount: 1, recoveryAttempts: 0 }, false, false)).toBe(
+      'recovery-failed',
+    )
+    expect(classifyRecoveryOutcome({ failedToolCallCount: 1, recoveryAttempts: 1 }, false, true)).toBe(
+      'false-completion',
+    )
+    expect(classifyRecoveryOutcome({ failedToolCallCount: 0, recoveryAttempts: 0 }, false, false)).toBe(
+      'failed',
+    )
+    expect(classifyRecoveryOutcome({ failedToolCallCount: 0, recoveryAttempts: 0 }, null, null)).toBe(
+      'unknown',
+    )
   })
 })
 

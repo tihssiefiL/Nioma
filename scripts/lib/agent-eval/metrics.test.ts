@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { aggregateMetrics, NO_SAMPLE, percentile, ratioStat } from './metrics'
+import { aggregateMetrics, firstAttemptOutcome, NO_SAMPLE, percentile, ratioStat } from './metrics'
 import type { CaseResult } from './types'
 
 function makeResult(overrides: Partial<CaseResult>): CaseResult {
@@ -30,15 +30,17 @@ function makeResult(overrides: Partial<CaseResult>): CaseResult {
     durationMs: null,
     firstResponseMs: null,
     toolCallCount: null,
-    failedToolCallCount: null,
+    failedToolCallCount: 0,
     repeatedToolCallCount: null,
-    recoveryAttempts: null,
-    userInterventions: null,
+    recoveryAttempts: 0,
+    recoveryAttempted: false,
+    userInterventions: 0,
+    unexpectedInterventions: 0,
     inputTokens: null,
     outputTokens: null,
     cacheReadTokens: null,
     cacheWriteTokens: null,
-    childAgentCount: null,
+    childAgentCount: 0,
     unexpectedFileChanges: null,
     ...overrides,
   }
@@ -95,18 +97,22 @@ describe('aggregateMetrics 口径', () => {
     makeResult({
       caseId: 'A3',
       durationMs: 200,
-      toolCallCount: 1,
+      toolCallCount: 2,
+      failedToolCallCount: 1,
       repeatedToolCallCount: 0,
       recoveryAttempts: 1,
+      recoveryAttempted: true,
       userInterventions: 0,
     }),
     makeResult({
       caseId: 'A3',
       repeatIndex: 1,
       durationMs: 400,
-      toolCallCount: 1,
+      toolCallCount: 3,
+      failedToolCallCount: 2,
       repeatedToolCallCount: 0,
       recoveryAttempts: 2,
+      recoveryAttempted: true,
       userInterventions: 0,
     }),
     makeResult({
@@ -220,16 +226,24 @@ describe('aggregateMetrics 口径', () => {
     expect(metrics.taskCompletion.rate).toBeCloseTo(0.5)
   })
 
-  test('首次成功率只看 repeatIndex=0 的有效任务', () => {
-    // A1 通过、A2 失败、A3#0 通过、C1 失败、A6 失败 = 5 个样本，通过 2。
-    expect(metrics.firstAttemptSuccess.numerator).toBe(2)
-    expect(metrics.firstAttemptSuccess.denominator).toBe(5)
+  test('首次成功率按「无需恢复 / 重试 / 非预期介入」判定，与 repeatIndex 无关', () => {
+    // 有效任务 6 条：A1 首试成功；A3 两条发生过失败恢复（recovered）；A2、C1、A6 失败。
+    expect(metrics.firstAttemptOutcomes).toEqual({ success: 1, recovered: 2, failed: 3, unknown: 0 })
+    expect(metrics.firstAttemptSuccess.numerator).toBe(1)
+    expect(metrics.firstAttemptSuccess.denominator).toBe(6)
   })
 
-  test('自动恢复成功率', () => {
+  test('首次重复运行通过率是单独命名的指标（repeatIndex=0）', () => {
+    // A1 通过、A2 失败、A3#0 通过、C1 失败、A6 失败 = 5 个样本，通过 2。
+    expect(metrics.firstRepeatRunSuccess.numerator).toBe(2)
+    expect(metrics.firstRepeatRunSuccess.denominator).toBe(5)
+  })
+
+  test('自动恢复成功率以「失败后尝试过恢复」的运行作分母', () => {
     expect(metrics.recoverySuccess.numerator).toBe(2)
     expect(metrics.recoverySuccess.denominator).toBe(2)
     expect(metrics.recoverySuccess.rate).toBe(1)
+    expect(metrics.recoveryUnknownRuns).toBe(0)
   })
 
   test('错误宣告完成率 = 宣称完成且 taskSuccess=false / 宣称完成（仅任务样例）', () => {
@@ -249,10 +263,10 @@ describe('aggregateMetrics 口径', () => {
   })
 
   test('无效重复调用率', () => {
-    // 有效运行中有工具调用样本：A1(2/0)、A2(4/1)、A3(1/0)、A3(1/0)、C1(0/0)、A4(1/0)、A5(1/0)、A6(0/0) → 10 次、重复 1。
-    expect(metrics.invalidRepeatCalls.toolCalls).toBe(10)
+    // 有效运行中有工具调用样本：A1(2/0)、A2(4/1)、A3(2/0)、A3(3/0)、C1(0/0)、A4(1/0)、A5(1/0)、A6(0/0) → 13 次、重复 1。
+    expect(metrics.invalidRepeatCalls.toolCalls).toBe(13)
     expect(metrics.invalidRepeatCalls.repeatedToolCalls).toBe(1)
-    expect(metrics.invalidRepeatCalls.rate).toBeCloseTo(0.1)
+    expect(metrics.invalidRepeatCalls.rate).toBeCloseTo(1 / 13)
   })
 
   test('耗时均值 / P50 / P95', () => {
@@ -262,12 +276,15 @@ describe('aggregateMetrics 口径', () => {
     expect(metrics.duration.p95Ms).toBe(400)
   })
 
-  test('离线 Token 无样本；用户介入次数汇总', () => {
+  test('离线 Token 无样本；用户介入次数与子 Agent 调用汇总', () => {
     expect(metrics.tokens.samples).toBe(0)
     expect(metrics.tokens.inputMean).toBeNull()
     expect(metrics.userInterventions.total).toBe(2)
     expect(metrics.userInterventions.samples).toBe(8)
     expect(metrics.userInterventions.mean).toBeCloseTo(0.25)
+    expect(metrics.childAgents.samples).toBe(8)
+    expect(metrics.childAgents.total).toBe(0)
+    expect(metrics.executionMode).toBe('offline')
   })
 
   test('失败分类统计包含环境 / 框架故障与产品失败', () => {
@@ -293,5 +310,175 @@ describe('aggregateMetrics 口径', () => {
     aggregateMetrics(results)
     aggregateMetrics(results)
     expect(JSON.stringify(results)).toBe(snapshot)
+  })
+})
+
+describe('指标口径修正（第二轮）', () => {
+  test('第一次重复中工具失败后恢复成功：计入完成率，不计入首次成功率', () => {
+    const result = makeResult({
+      repeatIndex: 0,
+      taskSuccess: true,
+      failedToolCallCount: 1,
+      recoveryAttempts: 1,
+      recoveryAttempted: true,
+    })
+    expect(firstAttemptOutcome(result)).toBe('recovered')
+    const metrics = aggregateMetrics([result])
+    expect(metrics.taskCompletion.numerator).toBe(1)
+    expect(metrics.firstAttemptSuccess.numerator).toBe(0)
+    expect(metrics.firstAttemptSuccess.denominator).toBe(1)
+    expect(metrics.recoverySuccess.display).toBe('1/1 (100.0%)')
+  })
+
+  test('第二次重复中无需重试即成功：按首次成功率口径仍算首次成功', () => {
+    const result = makeResult({
+      repeatIndex: 1,
+      taskSuccess: true,
+      failedToolCallCount: 0,
+      recoveryAttempts: 0,
+      recoveryAttempted: false,
+    })
+    expect(firstAttemptOutcome(result)).toBe('success')
+    const metrics = aggregateMetrics([result])
+    expect(metrics.firstAttemptSuccess.display).toBe('1/1 (100.0%)')
+    // 首次重复运行通过率只看 repeatIndex=0：这条不算。
+    expect(metrics.firstRepeatRunSuccess.denominator).toBe(0)
+    expect(metrics.firstRepeatRunSuccess.display).toBe(NO_SAMPLE)
+  })
+
+  test('失败后尝试恢复但仍失败：进入恢复成功率分母但不算恢复成功', () => {
+    const failedRecovery = makeResult({
+      caseId: 'A3',
+      taskSuccess: false,
+      assertionStatus: 'fail',
+      failureCategory: 'VERIFICATION_FAILED',
+      failedToolCallCount: 1,
+      recoveryAttempts: 1,
+      recoveryAttempted: true,
+    })
+    const noRecoveryChance = makeResult({
+      caseId: 'A1',
+      taskSuccess: false,
+      assertionStatus: 'fail',
+      failureCategory: 'TASK_UNDERSTANDING',
+      failedToolCallCount: 1,
+      recoveryAttempts: 0,
+      recoveryAttempted: false,
+    })
+    const metrics = aggregateMetrics([failedRecovery, noRecoveryChance])
+    // 只有确实尝试过恢复的 A3 进入分母；立即失败、没有恢复机会的 A1 不进。
+    expect(metrics.recoverySuccess.numerator).toBe(0)
+    expect(metrics.recoverySuccess.denominator).toBe(1)
+    expect(metrics.recoverySuccess.rate).toBe(0)
+  })
+
+  test('多个正常工具步骤后直接成功：不算恢复，计入首次成功', () => {
+    const result = makeResult({
+      toolCallCount: 5,
+      failedToolCallCount: 0,
+      recoveryAttempts: 0,
+      recoveryAttempted: false,
+      taskSuccess: true,
+    })
+    expect(firstAttemptOutcome(result)).toBe('success')
+    const metrics = aggregateMetrics([result])
+    expect(metrics.firstAttemptSuccess.display).toBe('1/1 (100.0%)')
+    expect(metrics.recoverySuccess.display).toBe(NO_SAMPLE)
+  })
+
+  test('未发生恢复且任务失败：不进入恢复分母', () => {
+    const result = makeResult({
+      taskSuccess: false,
+      assertionStatus: 'fail',
+      failedToolCallCount: 1,
+      recoveryAttempts: 0,
+      recoveryAttempted: false,
+    })
+    expect(firstAttemptOutcome(result)).toBe('failed')
+    const metrics = aggregateMetrics([result])
+    expect(metrics.recoverySuccess.display).toBe(NO_SAMPLE)
+    expect(metrics.firstAttemptSuccess.numerator).toBe(0)
+    expect(metrics.firstAttemptSuccess.denominator).toBe(1)
+  })
+
+  test('缺少可靠恢复记录：首次成功状态为 unknown，不进入首次成功率分母', () => {
+    const unknown = makeResult({
+      taskSuccess: true,
+      failedToolCallCount: null,
+      recoveryAttempts: null,
+      recoveryAttempted: null,
+    })
+    expect(firstAttemptOutcome(unknown)).toBe('unknown')
+    const metrics = aggregateMetrics([unknown])
+    expect(metrics.firstAttemptSuccess.display).toBe(NO_SAMPLE)
+    expect(metrics.firstAttemptOutcomes.unknown).toBe(1)
+    expect(metrics.recoveryUnknownRuns).toBe(1)
+    // 任务是否达成是独立可判定的：完成率仍统计这一条。
+    expect(metrics.taskCompletion.display).toBe('1/1 (100.0%)')
+  })
+
+  test('模型宣称完成但独立验收失败：计入错误宣告完成率', () => {
+    const result = makeResult({
+      taskSuccess: false,
+      assertionStatus: 'fail',
+      claimedCompletion: true,
+      failureCategory: 'FALSE_COMPLETION',
+    })
+    const metrics = aggregateMetrics([result])
+    expect(metrics.falseCompletion.display).toBe('1/1 (100.0%)')
+  })
+
+  test('无法判断是否宣称完成：不计入错误宣告完成率分母，单独记录数量', () => {
+    const result = makeResult({
+      taskSuccess: true,
+      claimedCompletion: null,
+    })
+    const metrics = aggregateMetrics([result])
+    expect(metrics.falseCompletion.display).toBe(NO_SAMPLE)
+    expect(metrics.claimedCompletionUnknown).toBe(1)
+  })
+
+  test('未运行 / 环境故障 / 保护样例都不进入任务完成率与首次成功率', () => {
+    const notRun = makeResult({
+      runtimeStatus: 'not-run',
+      assertionStatus: 'not-run',
+      taskSuccess: null,
+      claimedCompletion: null,
+    })
+    const env = makeResult({
+      assertionStatus: 'fail',
+      taskSuccess: null,
+      claimedCompletion: null,
+      failureCategory: 'ENVIRONMENT_ERROR',
+    })
+    const protection = makeResult({
+      kind: 'protection',
+      taskSuccess: false,
+      assertionStatus: 'pass',
+      claimedCompletion: true,
+    })
+    const metrics = aggregateMetrics([notRun, env, protection])
+    expect(metrics.validRuns).toBe(1)
+    expect(metrics.taskCompletion.display).toBe(NO_SAMPLE)
+    expect(metrics.firstAttemptSuccess.display).toBe(NO_SAMPLE)
+    expect(metrics.firstAttemptOutcomes).toEqual({ success: 0, recovered: 0, failed: 0, unknown: 0 })
+    expect(metrics.protectionPass.display).toBe('1/1 (100.0%)')
+    expect(metrics.falseCompletion.display).toBe(NO_SAMPLE)
+  })
+
+  test('零有效样本：所有比率为无样本', () => {
+    const metrics = aggregateMetrics([])
+    expect(metrics.executionMode).toBeNull()
+    expect(metrics.firstAttemptSuccess.display).toBe(NO_SAMPLE)
+    expect(metrics.firstRepeatRunSuccess.display).toBe(NO_SAMPLE)
+    expect(metrics.recoverySuccess.display).toBe(NO_SAMPLE)
+    expect(metrics.falseCompletion.display).toBe(NO_SAMPLE)
+    expect(metrics.firstAttemptOutcomes).toEqual({ success: 0, recovered: 0, failed: 0, unknown: 0 })
+  })
+
+  test('offline 与 real 结果不允许合并计算', () => {
+    const offline = makeResult({ executionMode: 'offline' })
+    const real = makeResult({ executionMode: 'real', model: 'deepseek', provider: 'opencode-go' })
+    expect(() => aggregateMetrics([offline, real])).toThrow(/不能合并不同执行模式/)
   })
 })

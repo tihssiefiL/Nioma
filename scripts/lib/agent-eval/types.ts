@@ -44,6 +44,25 @@ export const FAILURE_CATEGORIES = [
 ] as const
 export type FailureCategory = (typeof FAILURE_CATEGORIES)[number]
 
+/**
+ * 恢复结果分类（与首次成功率口径配套）：
+ * - not-triggered：没有发生工具失败，一次完成（对 A3 而言即「未触发故障」）；
+ * - recovered：发生失败后恢复并最终通过独立验收；
+ * - recovery-failed：发生失败、尝试恢复后仍未通过验收；
+ * - failed：未通过验收且没有发生（或无法观察）恢复过程；
+ * - false-completion：未通过验收但模型宣称已完成；
+ * - unknown：缺少可靠记录。
+ */
+export const RECOVERY_OUTCOMES = [
+  'not-triggered',
+  'recovered',
+  'recovery-failed',
+  'failed',
+  'false-completion',
+  'unknown',
+] as const
+export type RecoveryOutcome = (typeof RECOVERY_OUTCOMES)[number]
+
 /** 断言结果。未运行（`not-run`）不计入通过数。 */
 export interface AssertionResult {
   id: string
@@ -64,8 +83,13 @@ export interface RunMetrics {
   toolCallCount: number | null
   failedToolCallCount: number | null
   repeatedToolCallCount: number | null
+  /** 失败片段之后首次成功的调用数（仅是「继续干活并恢复」的证据，不等于任务成功）。 */
   recoveryAttempts: number | null
+  /** 失败后是否继续尝试恢复（有失败并且失败之后还有工具调用）；恢复成功率的分母依据。 */
+  recoveryAttempted: boolean | null
   userInterventions: number | null
+  /** 设计之外的异常人工介入（弹窗被自动处理、审批被拒等非预期交互）；设计内的交互不计入。 */
+  unexpectedInterventions: number | null
   inputTokens: number | null
   outputTokens: number | null
   cacheReadTokens: number | null
@@ -98,6 +122,8 @@ export interface CaseResult extends RunMetrics {
   claimedCompletion: boolean | null
   /** 用户任务是否达成（外部判定）。保护样例按设计为 `false`。 */
   taskSuccess: boolean | null
+  /** 恢复结果分类；由运行器在判定 taskSuccess / claimedCompletion 后写入。 */
+  recoveryOutcome?: RecoveryOutcome | null
   failureCategory: FailureCategory | null
   errorCode: string | null
   notes: string
@@ -124,6 +150,8 @@ export interface EvalFixtureSpec {
   }>
   uiPrefs?: Record<string, unknown>
   enabledSkills?: string[]
+  /** 预置的 memory.json 原始条目（仅合成数据；用于真实模型模式下确定性设置记忆状态）。 */
+  memoryItems?: Array<Record<string, unknown>>
 }
 
 export interface MockToolCall {
@@ -201,8 +229,10 @@ export interface ToolStats {
   failedToolCallCount: number
   /** 同名且同参的重复调用次数（重复的第 2 次起计数；同名不同参不算）。 */
   repeatedToolCallCount: number
-  /** 在一次失败调用之后出现、且最终成功的工具调用数。 */
+  /** 每个失败片段之后第一次成功的调用数（失败 → 首次成功记 1 次；后续正常成功不累加）。 */
   recoveryAttempts: number
+  /** 失败之后是否还有后续工具调用（即是否曾尝试恢复）；没有失败时为 false。 */
+  recoveryAttempted: boolean
   successfulCallCount: number
   byName: Record<string, number>
 }
@@ -228,9 +258,11 @@ export interface EvalEvidence {
   finalText: string
   runtimeStatus: string
   toolStats: ToolStats
-  /** offline：每次模型请求的正文（index 对齐 mock 服务器请求序号）。 */
+  /** offline：每次模型请求的正文（index 对齐 mock 服务器请求序号）；real：录制代理捕获（网关渠道可能为空）。 */
   requestBodies: string[]
   requestCount: number
+  /** 每个会话持久化的系统提示（来自 Pi 会话记录的 system 消息，按出现顺序；最后一条是最终生效的系统提示）。 */
+  sessionSystemPrompts: Record<string, string[]>
   /** 允许范围外发生新增/删除/修改的路径（相对项目根；额外项目以 `<projectId>:` 前缀）。 */
   unexpectedFileChanges: string[]
   userInterventions: number
@@ -286,7 +318,8 @@ export interface CaseRuntime {
   waitForRequests(count: number, timeoutMs?: number): Promise<void>
   /** 通用轮询等待（超时抛 EvalTimeoutError）。 */
   waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs: number, label: string): Promise<void>
-  noteIntervention(): void
+  /** 记录一次人工介入；`unexpected` 表示设计之外的异常干预（如被自动拒绝的审批弹窗）。 */
+  noteIntervention(options?: { unexpected?: boolean }): void
   addNote(text: string): void
 }
 
@@ -302,9 +335,13 @@ export interface OfflineCasePlan {
 
 export interface RealCasePlan {
   fixture: EvalFixtureSpec
-  /** 真实模型模式使用的用户提示词（不依赖 mock 脚本）。 */
-  prompt: string
+  /** 单轮场景使用的用户提示词（不依赖 mock 脚本）；提供 run 时忽略。 */
+  prompt?: string
+  /** 真实模型模式的多轮 / 重启场景驱动；缺省用 prompt 发一条消息并等终态。 */
+  run?: (runtime: CaseRuntime) => Promise<void>
   allowedChanges?: string[]
+  /** 真实模式与离线场景不同时的独立断言集合；缺省沿用用例的 assertions。 */
+  assertions?: CaseAssertion[]
 }
 
 export interface EvalCase {

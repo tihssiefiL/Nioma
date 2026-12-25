@@ -235,6 +235,50 @@ export function parseSessionEvents(content: string, sessionId: string): ParsedSe
   return { turns, interactions }
 }
 
+/**
+ * 读取每个会话持久化的系统提示（Pi 会话 jsonl 中的 system 消息）。
+ *
+ * 这是「真正发给模型的系统提示」在磁盘上的权威记录：Nioma preamble（含 <memory> 块）
+ * 通过 appendSystemPrompt 进入系统提示，Pi 在系统提示变化时把新的 system 消息追加到
+ * 会话记录。真实模型模式下不依赖 HTTP 代理也能断言最终模型输入的上下文。
+ */
+export function readSessionSystemPrompts(home: string): Record<string, string[]> {
+  const out: Record<string, string[]> = {}
+  const sessionsDir = join(home, 'sessions')
+  if (!existsSync(sessionsDir)) return out
+  for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const piDir = join(sessionsDir, entry.name, 'pi')
+    if (!existsSync(piDir)) continue
+    const files = readdirSync(piDir).filter((name) => name.endsWith('.jsonl')).sort()
+    const texts: string[] = []
+    for (const file of files) {
+      for (const line of readFileSync(join(piDir, file), 'utf8').split('\n')) {
+        if (!line.trim()) continue
+        try {
+          const parsed = JSON.parse(line) as {
+            message?: { role?: unknown; content?: unknown; sections?: Record<string, unknown> }
+          }
+          const message = parsed.message
+          if (!message || message.role !== 'system') continue
+          const parts: string[] = []
+          if (typeof message.content === 'string' && message.content.trim()) parts.push(message.content)
+          if (message.sections && typeof message.sections === 'object') {
+            for (const value of Object.values(message.sections)) {
+              if (typeof value === 'string' && value.trim()) parts.push(value)
+            }
+          }
+          if (parts.length > 0) texts.push(parts.join('\n'))
+        } catch {
+          // 损坏行忽略。
+        }
+      }
+    }
+    out[entry.name] = texts
+  }
+  return out
+}
+
 export function listSessionIds(home: string): string[] {
   const dir = join(home, 'sessions')
   if (!existsSync(dir)) return []
@@ -310,6 +354,17 @@ export function applyMockChannel(
   return { model: models[0] ?? 'placeholder-model', provider: 'openai-compatible' }
 }
 
+/** 把隔离 home 的第一个渠道的 baseUrl 改写到本地录制代理（保留 provider / models）。 */
+export function applyProxyChannel(home: string, proxyBaseUrl: string): void {
+  const file = join(home, 'channels.json')
+  if (!existsSync(file)) throw new Error('隔离 home 缺少 channels.json，无法指向录制代理')
+  const channels = readChannels(home)
+  const first = channels[0]
+  if (!first) throw new Error('channels.json 为空，缺少真实渠道')
+  first.baseUrl = proxyBaseUrl.replace(/\/+$/, '')
+  writeFileSync(file, JSON.stringify(channels))
+}
+
 export interface AuditRecord {
   decision: string
   ruleId?: string
@@ -354,6 +409,8 @@ export interface MemoryItemLite {
   source?: string
   projectId?: string
   sessionId?: string
+  version?: number
+  legacyInferred?: boolean
 }
 
 export function readMemory(home: string): MemoryItemLite[] {
@@ -369,6 +426,8 @@ export function readMemory(home: string): MemoryItemLite[] {
         ...(typeof item.source === 'string' ? { source: item.source } : {}),
         ...(typeof item.projectId === 'string' ? { projectId: item.projectId } : {}),
         ...(typeof item.sessionId === 'string' ? { sessionId: item.sessionId } : {}),
+        ...(typeof item.version === 'number' ? { version: item.version } : {}),
+        ...(item.legacyInferred === true ? { legacyInferred: true } : {}),
       }))
   } catch {
     return []
@@ -385,7 +444,7 @@ export async function prepareEvalHarness(
   options: { noCredentials: boolean },
 ): Promise<Harness> {
   const { prepareHarness } = await import('../e2e-harness')
-  return prepareHarness({
+  const harness = prepareHarness({
     prefix,
     noCredentials: options.noCredentials,
     ...(fixture.projectId ? { projectId: fixture.projectId } : {}),
@@ -395,6 +454,13 @@ export async function prepareEvalHarness(
     ...(fixture.uiPrefs ? { uiPrefs: fixture.uiPrefs } : {}),
     ...(fixture.enabledSkills ? { enabledSkills: fixture.enabledSkills } : {}),
   })
+  if (fixture.memoryItems && fixture.memoryItems.length > 0) {
+    writeFileSync(
+      join(harness.home, 'memory.json'),
+      JSON.stringify({ version: 2, items: fixture.memoryItems }),
+    )
+  }
+  return harness
 }
 
 // ---------------------------------------------------------------------------

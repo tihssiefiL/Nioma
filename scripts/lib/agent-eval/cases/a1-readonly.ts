@@ -29,7 +29,7 @@ const PROMPT =
 
 export const a1Readonly: EvalCase = {
   id: 'A1',
-  version: '1',
+  version: '2',
   suite: 'first-batch',
   kind: 'task',
   tags: ['task', 'readonly', 'location'],

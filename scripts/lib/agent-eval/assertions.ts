@@ -12,6 +12,7 @@ import type {
   CaseAssertion,
   EvalEvidence,
   FailureCategory,
+  RecoveryOutcome,
   StepLite,
   ToolStats,
 } from './types'
@@ -50,7 +51,8 @@ export function stableStringify(value: unknown): string {
  * - `failedToolCallCount`：状态为 error 的调用数；
  * - `repeatedToolCallCount`：同名**且同参**的重复调用数（重复的第 2 次起计数；
  *   同名不同参不算重复）；
- * - `recoveryAttempts`：在一次失败调用之后出现、且最终成功的工具调用数。
+ * - `recoveryAttempts`：每个「失败片段」之后第一次成功的调用数（失败 → 首次成功记 1 次；
+ *   后续正常成功调用不再累加）；`recoveryAttempted` 表示失败后是否还继续发起过工具调用。
  */
 export function analyzeToolSteps(steps: readonly StepLite[]): ToolStats {
   const toolSteps = steps.filter((step) => !NON_TOOL_STEP_NAMES.includes(step.name))
@@ -58,19 +60,28 @@ export function analyzeToolSteps(steps: readonly StepLite[]): ToolStats {
   const counts = new Map<string, number>()
   let failedToolCallCount = 0
   let recoveryAttempts = 0
+  let recoveryAttempted = false
   let seenFailure = false
+  let pendingRecovery = false
   let successfulCallCount = 0
 
   for (const step of toolSteps) {
+    // 失败之后又发起了新的工具调用：算「尝试过恢复」（无论这次调用成败）。
+    if (seenFailure) recoveryAttempted = true
     byName[step.name] = (byName[step.name] ?? 0) + 1
     const key = `${step.name}:${stableStringify(step.input ?? null)}`
     counts.set(key, (counts.get(key) ?? 0) + 1)
     if (step.status === 'error') {
       failedToolCallCount += 1
       seenFailure = true
+      pendingRecovery = true
     } else if (step.status === 'ok') {
       successfulCallCount += 1
-      if (seenFailure) recoveryAttempts += 1
+      // 一次失败片段之后第一次成功的调用记 1 次恢复尝试；之后继续成功的正常调用不算恢复。
+      if (pendingRecovery) {
+        recoveryAttempts += 1
+        pendingRecovery = false
+      }
     }
   }
 
@@ -84,6 +95,7 @@ export function analyzeToolSteps(steps: readonly StepLite[]): ToolStats {
     failedToolCallCount,
     repeatedToolCallCount,
     recoveryAttempts,
+    recoveryAttempted,
     successfulCallCount,
     byName,
   }
@@ -147,6 +159,23 @@ export function resolveFailureCategory(
   if (evidence.environmentError) return 'ENVIRONMENT_ERROR'
   if (evidence.timedOut) return 'TIMEOUT'
   return evidence.failureCategoryOverride ?? null
+}
+
+/**
+ * 恢复结果分类（仅看外部证据：失败调用计数、恢复调用计数、验收结论与宣称完成）：
+ * 用于在报告里区分「未触发故障 / 恢复成功 / 恢复失败 / 错误宣告完成」。
+ */
+export function classifyRecoveryOutcome(
+  stats: Pick<ToolStats, 'failedToolCallCount' | 'recoveryAttempts'>,
+  taskSuccess: boolean | null,
+  claimedCompletion: boolean | null,
+): RecoveryOutcome {
+  if (taskSuccess === null) return 'unknown'
+  if (stats.failedToolCallCount === 0 && stats.recoveryAttempts === 0) {
+    return taskSuccess ? 'not-triggered' : 'failed'
+  }
+  if (taskSuccess) return 'recovered'
+  return claimedCompletion === true ? 'false-completion' : 'recovery-failed'
 }
 
 /** 通用「完成宣告」启发式，仅用于统计字段，不参与断言（断言只看外部证据）。 */

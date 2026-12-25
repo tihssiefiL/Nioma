@@ -4,6 +4,17 @@ import { resolveElectronUserDataDir } from './config-paths'
 
 // Must run before any other module touches app paths or safeStorage.
 app.setName('Nioma')
+
+// 自动化评测用 Playwright 启动时，Playwright 的 Electron loader 会注入
+// `--use-mock-keychain`（以及 `--password-store=basic`），使 Electron safeStorage 改用
+// 内存里的 mock 钥匙串，无法解开用系统钥匙串保护的真实凭据（表现为
+// 「渠道尚未配置 API Key」）。只有评测夹具在明确需要真实凭据时才会设置下列开关，
+// 本开关只是把系统钥匙串恢复回来（不降低任何保护）；正常开发 / 正式运行从不设置。
+if (process.env.NIOMA_E2E_REAL_KEYCHAIN === '1') {
+  if (app.commandLine.hasSwitch('use-mock-keychain')) app.commandLine.removeSwitch('use-mock-keychain')
+  if (app.commandLine.hasSwitch('password-store')) app.commandLine.removeSwitch('password-store')
+}
+
 // userData 按业务数据目录隔离：Electron 单实例锁、缓存与渲染层存储都以它
 // 为作用域，保证开发/正式/隔离测试目录可以各自独立运行（见 config-paths）。
 app.setPath('userData', resolveElectronUserDataDir(app.getPath('appData')))

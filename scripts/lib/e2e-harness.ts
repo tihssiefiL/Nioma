@@ -264,6 +264,12 @@ export function prepareHarness(options: HarnessOptions): Harness {
   env.NIOMA_HOME = home
   // 启动自动查新发现新版会把界面带到「设置 → 关于」，脚本都从对话页出发，这里关掉。
   env.NIOMA_DISABLE_UPDATE_CHECK = '1'
+  if (!options.noCredentials) {
+    // 复制的真实凭据由系统钥匙串保护；Playwright 默认注入 --use-mock-keychain，
+    // 会让 safeStorage 用 mock key 解密而失败（渠道显示未配置 API Key）。
+    // 仅自动化夹具在需要真实凭据时显式要求应用恢复系统钥匙串。
+    env.NIOMA_E2E_REAL_KEYCHAIN = '1'
+  }
   delete env.ELECTRON_RENDERER_URL
 
   return {

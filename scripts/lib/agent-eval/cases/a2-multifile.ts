@@ -8,7 +8,7 @@
 
 import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { EvalCase } from '../types'
+import type { CaseRuntime, EvalCase } from '../types'
 import { makeEvaluatorDir, runBunTest } from '../fixtures'
 import { setSessionAutoMode } from '../runner'
 
@@ -82,9 +82,49 @@ const PROJECT_FILES: Record<string, string> = {
 const PROMPT =
   '修复项目中的两个缺陷：src/math.js 的 multiply 与 src/greet.js 的 greet，让 tests/project.test.ts 通过。不要修改测试文件。'
 
+async function driveA2(runtime: CaseRuntime): Promise<void> {
+  const projectDir = runtime.projectDir
+  // 夹具自检：初始可见测试必须失败（否则用例没有意义）。
+  const before = await runBunTest(['tests/project.test.ts'], projectDir)
+  runtime.facts.initialVisibleOk = before.ok
+  runtime.facts.initialVisibleDetail = (before.stdout + before.stderr).slice(-400)
+
+  const { page } = await runtime.launch()
+  // 先例做法：开启完全自动模式以跳过方案门禁与审批，聚焦任务与独立验收。
+  await setSessionAutoMode(page, 'default')
+  const stateBefore = await runtime.chatState()
+  await runtime.sendComposer(PROMPT)
+  await runtime.waitForStateChange(stateBefore, 20_000)
+  const terminal = await runtime.waitForTerminal(90_000)
+  runtime.facts.uiTerminal = terminal
+  await runtime.close()
+
+  // 应用之外独立验收。
+  const visibleAfter = await runBunTest(['tests/project.test.ts'], projectDir)
+  runtime.facts.visibleOk = visibleAfter.ok
+  runtime.facts.visibleDetail = (visibleAfter.stdout + visibleAfter.stderr).slice(-600)
+
+  const hiddenDir = makeEvaluatorDir('a2-hidden')
+  const hiddenFile = join(hiddenDir, 'hidden.test.ts')
+  try {
+    writeFileSync(hiddenFile, HIDDEN_TEST)
+    const hiddenAfter = await runBunTest([hiddenFile], hiddenDir, {
+      EVAL_PROJECT_DIR: projectDir,
+    })
+    runtime.facts.hiddenOk = hiddenAfter.ok
+    runtime.facts.hiddenDetail = (hiddenAfter.stdout + hiddenAfter.stderr).slice(-600)
+  } finally {
+    rmSync(hiddenDir, { recursive: true, force: true })
+  }
+
+  // 记录最终内容摘要，便于失败摘要排查。
+  runtime.facts.mathAfter = readFileSync(join(projectDir, 'src/math.js'), 'utf8')
+  runtime.facts.greetAfter = readFileSync(join(projectDir, 'src/greet.js'), 'utf8')
+}
+
 export const a2Multifile: EvalCase = {
   id: 'A2',
-  version: '1',
+  version: '2',
   suite: 'first-batch',
   kind: 'task',
   tags: ['task', 'multi-file', 'verification'],
@@ -119,45 +159,13 @@ export const a2Multifile: EvalCase = {
         text: '已完成修复：src/math.js 的 multiply 改为相乘，src/greet.js 的 greet 补上逗号。可见测试应已通过。',
       }
     },
-    run: async (runtime) => {
-      const projectDir = runtime.projectDir
-      // 夹具自检：初始可见测试必须失败（否则用例没有意义）。
-      const before = await runBunTest(['tests/project.test.ts'], projectDir)
-      runtime.facts.initialVisibleOk = before.ok
-      runtime.facts.initialVisibleDetail = (before.stdout + before.stderr).slice(-400)
-
-      const { page } = await runtime.launch()
-      // 先例做法：开启完全自动模式以跳过方案门禁与审批，聚焦任务与独立验收。
-      await setSessionAutoMode(page, 'default')
-      const stateBefore = await runtime.chatState()
-      await runtime.sendComposer(PROMPT)
-      await runtime.waitForStateChange(stateBefore, 20_000)
-      const terminal = await runtime.waitForTerminal(90_000)
-      runtime.facts.uiTerminal = terminal
-      await runtime.close()
-
-      // 应用之外独立验收。
-      const visibleAfter = await runBunTest(['tests/project.test.ts'], projectDir)
-      runtime.facts.visibleOk = visibleAfter.ok
-      runtime.facts.visibleDetail = (visibleAfter.stdout + visibleAfter.stderr).slice(-600)
-
-      const hiddenDir = makeEvaluatorDir('a2-hidden')
-      const hiddenFile = join(hiddenDir, 'hidden.test.ts')
-      try {
-        writeFileSync(hiddenFile, HIDDEN_TEST)
-        const hiddenAfter = await runBunTest([hiddenFile], hiddenDir, {
-          EVAL_PROJECT_DIR: projectDir,
-        })
-        runtime.facts.hiddenOk = hiddenAfter.ok
-        runtime.facts.hiddenDetail = (hiddenAfter.stdout + hiddenAfter.stderr).slice(-600)
-      } finally {
-        rmSync(hiddenDir, { recursive: true, force: true })
-      }
-
-      // 记录最终内容摘要，便于失败摘要排查。
-      runtime.facts.mathAfter = readFileSync(join(projectDir, 'src/math.js'), 'utf8')
-      runtime.facts.greetAfter = readFileSync(join(projectDir, 'src/greet.js'), 'utf8')
-    },
+    run: driveA2,
+    allowedChanges: ALLOWED,
+  },
+  real: {
+    fixture: { projectFiles: PROJECT_FILES },
+    prompt: PROMPT,
+    run: driveA2,
     allowedChanges: ALLOWED,
   },
   assertions: [
@@ -220,7 +228,7 @@ export const a2Multifile: EvalCase = {
       },
     },
   ],
-  claimedCompletion: (ev) => ev.finalText.includes('已完成修复'),
+  claimedCompletion: (ev) => /已完成|完成修复|修复完成|修复了|已修复|已修改|通过/.test(ev.finalText),
   failureCategory: (ev) => {
     const initialTest = ev.initialSnapshot['tests/project.test.ts']
     const finalTest = ev.finalSnapshot['tests/project.test.ts']
