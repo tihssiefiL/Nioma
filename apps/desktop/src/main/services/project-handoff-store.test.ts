@@ -58,8 +58,8 @@ describe('resolveRegisteredProject（嵌套项目归属）', () => {
       [parent(), child()],
       [child(), parent()],
     ]) {
-      expect(resolveRegisteredProject(projects, realpathSync(subRoot))?.id).toBe('child')
-      expect(resolveRegisteredProject(projects, realpathSync(repoRoot))?.id).toBe('parent')
+      expect(resolveRegisteredProject(projects, realpathSync.native(subRoot))?.id).toBe('child')
+      expect(resolveRegisteredProject(projects, realpathSync.native(repoRoot))?.id).toBe('parent')
     }
   })
 
@@ -67,8 +67,8 @@ describe('resolveRegisteredProject（嵌套项目归属）', () => {
     const projects = [parent(), child()]
     const otherChild = join(repoRoot, 'frontend')
     mkdirSync(otherChild, { recursive: true })
-    expect(resolveRegisteredProject(projects, realpathSync(otherChild))?.id).toBe('parent')
-    expect(resolveRegisteredProject(projects, realpathSync(outsideRoot))).toBeUndefined()
+    expect(resolveRegisteredProject(projects, realpathSync.native(otherChild))?.id).toBe('parent')
+    expect(resolveRegisteredProject(projects, realpathSync.native(outsideRoot))).toBeUndefined()
   })
 })
 
@@ -86,7 +86,7 @@ describe('ProjectHandoffStore', () => {
 
     expect(handoff.projectId).toBe('proj-nioma')
     expect(handoff.projectName).toBe('Nioma')
-    expect(handoff.projectRoot).toBe(realpathSync(repoRoot))
+    expect(handoff.projectRoot).toBe(realpathSync.native(repoRoot))
     expect(handoff.sourceSessionId).toBe('s1')
     expect(handoff.createdAt).toBe(1234)
     expect(handoff.evidence).toEqual(['package-lock.json：lodash 4.17.20（间接，express → lodash）'])
@@ -167,7 +167,7 @@ describe('ProjectHandoffStore', () => {
     expect(store.list('s1')).toEqual([])
 
     const allowed = makeStore(undefined, {
-      isRootAuthorized: (_sessionId, root) => root === realpathSync(repoRoot),
+      isRootAuthorized: (_sessionId, root) => root === realpathSync.native(repoRoot),
     })
     expect(allowed.record('s1', { projectRoot: repoRoot, title: 't', summary: 's' }).projectId).toBe(
       'proj-nioma',
@@ -182,7 +182,7 @@ describe('ProjectHandoffStore', () => {
       summary: '无锁文件，仅声明范围',
     })
     expect(handoff.projectId).toBeUndefined()
-    expect(handoff.projectRoot).toBe(realpathSync(outsideRoot))
+    expect(handoff.projectRoot).toBe(realpathSync.native(outsideRoot))
     expect(handoff.projectName).toBe('plain-dir')
   })
 
@@ -214,7 +214,7 @@ describe('ProjectHandoffStore', () => {
     const legacy: ProjectHandoff[] = [
       {
         projectId: 'proj-nioma',
-        projectRoot: realpathSync(repoRoot),
+        projectRoot: realpathSync.native(repoRoot),
         projectName: 'Nioma',
         title: '旧记录',
         summary: '旧摘要',
@@ -265,7 +265,7 @@ describe('旧位置 handoffs.json 的一次性严格迁移', () => {
   function legacyRecord(patch: Partial<ProjectHandoff> = {}): ProjectHandoff {
     return {
       projectId: 'proj-nioma',
-      projectRoot: realpathSync(repoRoot),
+      projectRoot: realpathSync.native(repoRoot),
       projectName: 'Nioma',
       title: '历史记录',
       summary: '历史摘要',

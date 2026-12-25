@@ -37,7 +37,7 @@ describe('通用会话工作目录', () => {
 
   it('按需创建在 workspaces/general/<sessionId> 下，同一会话复用、不同会话隔离', () => {
     const home = setupHome()
-    const realHome = realpathSync(home)
+    const realHome = realpathSync.native(home)
     const a = ensureGeneralWorkspace('sess-a')
     const aAgain = ensureGeneralWorkspace('sess-a')
     const b = ensureGeneralWorkspace('sess-b')

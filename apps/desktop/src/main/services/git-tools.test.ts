@@ -31,7 +31,7 @@ beforeEach(() => {
   run('add', 'a.txt')
   run('commit', '-qm', 'base')
 })
-afterEach(() => rmSync(home, { recursive: true, force: true }))
+afterEach(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
 
 describe('Git operations', () => {
   it('retains staged, unstaged and untracked edits through undo and stash', async () => {
