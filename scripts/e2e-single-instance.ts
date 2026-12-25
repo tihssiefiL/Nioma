@@ -6,7 +6,8 @@
  * 2. 同一数据目录并发启动：只有一个主实例存活；
  * 3. 第二实例在退出前不执行凭据迁移 / 密钥生成 / 数据库写入；
  * 4. 主实例被强杀（崩溃）后可在同一数据目录重新启动（无永久失效锁）；
- * 5. 不同数据目录可同时启动，各自持有独立锁与密钥文件。
+ * 5. 同一物理数据目录的符号链接别名共用同一把锁（第二实例退出、窗口唤醒、无重复初始化）；
+ * 6. 不同数据目录可同时启动，各自持有独立锁与密钥文件。
  *
  * 不读取真实用户目录与真实 API Key：使用隔离 NIOMA_HOME 与占位渠道，
  * 使用 --use-mock-keychain 避免自动化触发系统钥匙串授权弹窗。
@@ -16,7 +17,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createCipheriv, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
@@ -397,6 +398,102 @@ async function scenarioCrashRecovery(): Promise<void> {
   }
 }
 
+/**
+ * 符号链接别名（同一物理数据目录的不同路径）必须共用同一把单实例锁：
+ * 实例 A 使用真实目录；实例 B 使用指向它的符号链接 NIOMA_HOME。
+ */
+async function scenarioSymlinkAliasSameDataDir(): Promise<void> {
+  const harness: Harness = prepareHarness({ prefix: 'single-symlink', noCredentials: true })
+  const aliasRoot = join(tmpdir(), `nioma-single-alias-${process.pid}-${Date.now()}`)
+  mkdirSync(aliasRoot, { recursive: true })
+  const aliasHome = join(aliasRoot, 'home-link')
+  symlinkSync(harness.home, aliasHome, process.platform === 'win32' ? 'junction' : 'dir')
+  const aliasEnv = { ...harness.env, NIOMA_HOME: aliasHome }
+  seedLegacyCredentials(harness.home, { 'ch-1': 'sk-legacy-1', 'ch-2': 'sk-legacy-2' })
+  let app: ElectronApplication | undefined
+  try {
+    trackUserData(aliasHome)
+    const launched = await launchPrimary(harness.env, harness.home)
+    app = launched.app
+    assert(!existsSync(join(harness.home, 'master.key')), '主实例应完成旧版凭据迁移')
+    assert(!existsSync(join(harness.home, 'secrets.json')), '主实例应完成旧版凭据迁移清理')
+    const implUserData = resolveElectronUserDataDir(appDataDir(), harness.home)
+    const aliasUserData = resolveElectronUserDataDir(appDataDir(), aliasHome)
+    assert(implUserData === aliasUserData, '真实目录与符号链接别名必须映射同一 userData')
+    const runtimeUserData = await app.evaluate(({ app: electronApp }) => electronApp.getPath('userData'))
+    assert(runtimeUserData === implUserData, '主实例 userData 应与真实目录映射一致')
+
+    const registryBefore = readJson(join(harness.home, 'secret-keys.json'))
+    const indexKeyBefore = JSON.stringify((registryBefore.keys as Record<string, unknown>).index)
+    const projectsPath = join(harness.home, 'projects.json')
+    const projectsBefore = readFileSync(projectsPath, 'utf8')
+    const indexDbPath = join(harness.home, 'index', 'index.db')
+    await waitUntil(() => existsSync(indexDbPath), 15_000, '主实例索引数据库创建')
+    await sleep(300)
+    const dbBefore = statSync(indexDbPath)
+    const dbSnapshotBefore = { ino: dbBefore.ino, size: dbBefore.size, mtimeMs: dbBefore.mtimeMs }
+
+    // 主实例就绪后放入「看起来需要迁移」的旧版文件：第二实例若错误获得独立锁
+    // 并初始化业务服务，会在这里迁移/清理或生成新密钥。
+    seedLegacyCredentials(harness.home, { 'alias-should-not-run': 'sk-alias-must-not-write' })
+    const beforeSecond = credentialSnapshot(harness.home)
+
+    await app.evaluate(({ BrowserWindow }) => {
+      BrowserWindow.getAllWindows()[0]?.hide()
+    })
+    await waitUntil(async () => !(await windowState(app!)).visible, 5000, '主实例窗口隐藏')
+
+    const spawned = spawnInstance(aliasEnv, aliasHome)
+    const exited = await Promise.race([
+      spawned.exit,
+      sleep(15_000).then(() => {
+        throw new Error('符号链接别名的第二实例 15s 内未退出（可能获得了不同锁）')
+      }),
+    ])
+    assert(
+      exited.code === 0,
+      `符号链接别名第二实例应以 0 退出，实际 code=${exited.code} signal=${exited.signal}`,
+    )
+    await waitUntil(async () => {
+      const state = await windowState(app!)
+      return state.visible && !state.minimized
+    }, 8000, '主实例窗口被别名第二实例唤醒')
+    await sleep(200)
+
+    const stateAfter = await windowState(app!)
+    assert(stateAfter.count === 1, '符号链接别名场景仍应只有一个窗口')
+    assert(
+      JSON.stringify(credentialSnapshot(harness.home)) === JSON.stringify(beforeSecond),
+      '第二实例不得改写/迁移/清理任何凭据文件或生成新密钥',
+    )
+    assert(readFileSync(projectsPath, 'utf8') === projectsBefore, '第二实例不得重复初始化项目文件')
+    const registryAfter = readJson(join(harness.home, 'secret-keys.json'))
+    assert(
+      JSON.stringify((registryAfter.keys as Record<string, unknown>).index) === indexKeyBefore,
+      '第二实例不得覆盖/轮换索引密钥',
+    )
+    const dbAfter = statSync(indexDbPath)
+    assert(
+      dbAfter.ino === dbSnapshotBefore.ino &&
+        dbAfter.size === dbSnapshotBefore.size &&
+        dbAfter.mtimeMs === dbSnapshotBefore.mtimeMs,
+      '第二实例不得打开/重整主实例的索引数据库',
+    )
+    record('symlink-alias-same-data-dir-single-writer', true, {
+      secondExitCode: exited.code,
+      secondDurationMs: exited.durationMs,
+      realUserData: implUserData,
+      aliasUserData,
+      windowState: stateAfter,
+      dbSize: dbSnapshotBefore.size,
+    })
+  } finally {
+    if (app) await closePrimary(app)
+    rmSync(aliasRoot, { recursive: true, force: true })
+    harness.cleanup()
+  }
+}
+
 async function scenarioDifferentDirs(): Promise<void> {
   const harnessA: Harness = prepareHarness({ prefix: 'single-dir-a', noCredentials: true })
   const harnessB: Harness = prepareHarness({ prefix: 'single-dir-b', noCredentials: true })
@@ -513,6 +610,7 @@ async function main(): Promise<void> {
     scenarioSequentialWakeAndNoSecondWrites,
     scenarioConcurrentSameDir,
     scenarioCrashRecovery,
+    scenarioSymlinkAliasSameDataDir,
     scenarioDifferentDirs,
     scenarioDevAndProdHome,
   ]

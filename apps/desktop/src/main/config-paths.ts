@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, parse, sep } from 'node:path'
 
 export function getConfigDir(): string {
   const override = process.env.NIOMA_HOME
@@ -11,27 +12,79 @@ export function getConfigDir(): string {
 }
 
 /**
+ * 解析数据目录的物理路径标识：符号链接、父目录链接、相对路径、`.`、`..`、
+ * 尾部斜杠以及 macOS `/tmp`→`/private/tmp` 等别名都归一到同一真实路径。
+ *
+ * - 已存在部分用 `realpathSync.native` 解析（Windows 同时解析 junction 与
+ *   实际大小写，并去掉 `\\?\` 前缀、归一化盘符大写）；
+ * - 目录尚未创建时，递归解析最近已存在的父目录真实路径再拼回缺失段，
+ *   使「首次创建前/后」得到同一标识；
+ * - 非「不存在」类错误（权限不足、链接循环、非法路径等）直接抛错，
+ *   绝不静默退回一个全新的锁作用域。
+ */
+export function canonicalizeDataDirPath(input: string): string {
+  if (!input) throw new Error('数据目录路径为空')
+  try {
+    return normalizeIdentityPath(realpathSync.native(input))
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw new Error(
+        `无法解析数据目录的真实路径：${input}（${code ?? (error instanceof Error ? error.message : 'unknown')}）`,
+      )
+    }
+  }
+  const trimmed = stripTrailingSeparators(input)
+  const parent = dirname(trimmed)
+  const base = basename(trimmed)
+  if (!base || parent === trimmed) {
+    throw new Error(`无法解析数据目录的真实路径：${input}`)
+  }
+  return normalizeIdentityPath(join(canonicalizeDataDirPath(parent), base))
+}
+
+function stripTrailingSeparators(input: string): string {
+  const root = parse(input).root
+  const separators = process.platform === 'win32' ? ['\\', '/'] : [sep]
+  let result = input
+  while (result.length > root.length && separators.includes(result[result.length - 1]!)) {
+    result = result.slice(0, -1)
+  }
+  return result
+}
+
+function normalizeIdentityPath(pathValue: string): string {
+  if (process.platform !== 'win32') return pathValue
+  let value = pathValue
+  if (value.startsWith('\\\\?\\UNC\\')) value = `\\\\${value.slice(8)}`
+  else if (value.startsWith('\\\\?\\')) value = value.slice(4)
+  if (/^[a-z]:/.test(value)) value = `${value[0]!.toUpperCase()}${value.slice(1)}`
+  return value
+}
+
+/**
  * Electron userData 目录：按业务数据目录隔离。
  *
  * Electron 的单实例锁（`app.requestSingleInstanceLock()`）作用域是 userData
  * 目录（Windows 还包含可执行文件名）。此前 userData 固定为 `appData/Nioma`，
  * 导致开发态 `~/.nioma-dev`、正式态 `~/.nioma` 与隔离测试目录不能同时运行。
  *
- * - 正式默认目录 `~/.nioma` 继续映射到旧的 `appData/Nioma`，保留既有浏览器
- *   存储（localStorage 等）不迁移；
- * - 其余数据目录（开发 `~/.nioma-dev`、NIOMA_HOME 隔离目录）按规范化绝对
- *   路径的 sha256 取 12 位十六进制，映射到独立目录，从而锁、缓存和渲染层
- *   存储都互不干扰。同一路径的显式 NIOMA_HOME 与默认路径映射同一目录。
+ * - 正式默认目录 `~/.nioma`（按物理路径比较，兼容其本身是链接的情况）继续
+ *   映射到旧的 `appData/Nioma`，保留既有浏览器存储（localStorage 等）不迁移；
+ * - 其余数据目录（开发 `~/.nioma-dev`、NIOMA_HOME 隔离目录、其符号链接别名）
+ *   按物理路径（`realpathSync.native`，未创建时解析最近父目录）的 sha256
+ *   取 12 位十六进制，同一物理目录的不同路径访问得到同一把单实例锁；不同
+ *   物理目录保持独立。
  */
 export function resolveElectronUserDataDir(
   appDataDir: string,
   configDir: string = getConfigDir(),
 ): string {
-  const normalized = resolve(configDir)
-  if (normalized === resolve(homedir(), '.nioma')) {
+  const canonical = canonicalizeDataDirPath(configDir)
+  if (canonical === canonicalizeDataDirPath(join(homedir(), '.nioma'))) {
     return join(appDataDir, 'Nioma')
   }
-  const digest = createHash('sha256').update(normalized).digest('hex').slice(0, 12)
+  const digest = createHash('sha256').update(canonical).digest('hex').slice(0, 12)
   return join(appDataDir, `Nioma-${digest}`)
 }
 
