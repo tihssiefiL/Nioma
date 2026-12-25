@@ -735,14 +735,16 @@ async function runIndexBuild(args: ParsedArgs): Promise<Record<string, unknown>>
   const usageFirstLoop = monitor.snapshot()
   monitor.reset()
 
-  // 等待 worker 推送 usage 状态（entries 数）。
+  // 等待 worker 推送最终 usage 状态：分步同步期间其它状态推送可能携带
+  // 中间 entries 数，必须等到与账本条目总数一致才是同步完成后的统计。
+  const expectedUsageEntries = ledger.readAll().length
   try {
     await waitFor(
       () => {
         const usage = service.status().usage
-        return usage !== undefined && usage.entries > 0
+        return usage !== undefined && usage.entries === expectedUsageEntries
       },
-      3000,
+      15000,
       'usage 状态推送',
       20,
     )
