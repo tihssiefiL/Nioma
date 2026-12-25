@@ -924,6 +924,7 @@ export class CredentialStore implements SecretStore {
     const pointerExists = existsSync(pointerPath)
     const dataExists = existsSync(dataPath)
     const legacyBackup = this.hasLegacyFiles()
+    const migration = this.readMigrationState()
 
     try {
       if (pointerExists) {
@@ -932,7 +933,6 @@ export class CredentialStore implements SecretStore {
           this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'v2', legacyBackup }))
           return
         }
-        const migration = this.readMigrationState()
         // 未提交的迁移：必须按切换前写入的完整清单重新校验新版数据，
         // 不能仅凭现有条目都能解密就判定迁移成功。
         if (migration.status === 'pending') {
@@ -945,11 +945,13 @@ export class CredentialStore implements SecretStore {
         const active = this.loadActiveV2FromDisk()
         // 已有迁移提交记录（新版为唯一权威）：后续用户的修改/删除不回退，
         // 若旧副本仍因清理失败或从备份恢复而存在，只做幂等清理。
-        if (
-          migration.status === 'committed' &&
-          migration.state.keyId === active.meta.keyId &&
-          migration.state.keyVersion === active.meta.keyVersion
-        ) {
+        if (migration.status === 'committed') {
+          if (
+            migration.state.keyId !== active.meta.keyId ||
+            migration.state.keyVersion !== active.meta.keyVersion
+          ) {
+            throw new MigrationError('迁移提交状态与当前版本指针/凭据密钥不一致，保留现有文件')
+          }
           this.finalizeActive(probe, active.key, active.meta, active.entries, {
             activeVersion: 'v2',
             legacyBackup,
@@ -969,6 +971,32 @@ export class CredentialStore implements SecretStore {
         return
       }
 
+      // 版本指针不存在。必须先看迁移状态，不能因为旧版文件仍在就直接
+      // migrateLegacy()：已提交迁移后新版才是唯一权威，旧文件只是待清理副本。
+      if (migration.status === 'invalid') {
+        throw new DataCorruptError(
+          `迁移状态文件损坏（${migration.detail}），保留现有文件且不自动执行旧版迁移`,
+        )
+      }
+      if (migration.status === 'pending') {
+        if (!probe.available) {
+          this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'v2', legacyBackup }))
+          return
+        }
+        this.recoverPendingWithoutPointer(probe, migration.state)
+        return
+      }
+      if (migration.status === 'committed') {
+        if (!probe.available) {
+          this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'v2', legacyBackup }))
+          return
+        }
+        this.recoverCommittedWithoutPointer(probe, migration.state)
+        return
+      }
+
+      // 没有迁移状态文件（历史 v2 用户，或旧版本未写状态的中断迁移）：
+      // 保持原有优先级兼容：旧版文件存在按旧版迁移，否则采纳暂存 v2。
       if (legacyBackup) {
         if (!probe.available) {
           this.assignStatus(
@@ -999,7 +1027,7 @@ export class CredentialStore implements SecretStore {
       this.assignStatus(this.freshStatus(probe))
     } catch (error) {
       this.handleLoadError(error, probe, {
-        activeVersion: pointerExists ? 'v2' : legacyBackup ? 'legacy' : dataExists ? 'v2' : 'none',
+        activeVersion: pointerExists || dataExists ? 'v2' : legacyBackup ? 'legacy' : 'none',
         legacyBackup,
       })
     }
@@ -1267,6 +1295,26 @@ export class CredentialStore implements SecretStore {
     }
   }
 
+  /**
+   * 版本指针丢失时的恢复读取：不依赖指针，直接从注册表解包密钥并读取数据文件，
+   * 校验 keyId/keyVersion 一致，返回密文条目（后续由调用方做完整性校验）。
+   */
+  private loadRegistryDataForRecovery(): {
+    key: Buffer
+    meta: { keyId: string; keyVersion: number }
+    entries: Record<string, string>
+  } {
+    const { key, entry } = this.loadCredentialKey()
+    const meta = { keyId: entry.keyId, keyVersion: entry.keyVersion }
+    const dataPath = join(this.dir, CREDENTIAL_DATA_FILE)
+    if (!existsSync(dataPath)) throw new DataCorruptError('凭据数据文件缺失')
+    const envelope = readDataFile(dataPath)
+    if (envelope.keyId !== meta.keyId || envelope.keyVersion !== meta.keyVersion) {
+      throw new KeyMissingError('包装密钥与凭据密文不匹配')
+    }
+    return { key, meta, entries: envelope.entries }
+  }
+
   /** 供错误状态使用：按 reload() 的优先级判断磁盘上当前权威版本。 */
   private activeVersionOnDisk(): CredentialActiveVersion {
     if (existsSync(join(this.dir, CREDENTIAL_POINTER_FILE))) return 'v2'
@@ -1353,6 +1401,83 @@ export class CredentialStore implements SecretStore {
       const active = this.loadActiveV2FromDisk()
       const reason = verifyPendingMigration(active.key, active.meta, active.entries, pending)
       if (reason !== null) throw new MigrationError(reason)
+      this.writeMigrationState(this.committedMigrationState(active.meta))
+      this.finalizeActive(probe, active.key, active.meta, active.entries, {
+        activeVersion: 'v2',
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    } catch (error) {
+      this.handleLoadError(error, probe, {
+        activeVersion: this.activeVersionOnDisk(),
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    }
+  }
+
+  /**
+   * 版本指针丢失但迁移状态为 committed：新版是唯一权威。
+   *
+   * - 只有注册表密钥、用途/版本/keyId 与数据文件一致，且全部条目可解密时，
+   *   才安全重建版本指针并（在提交有效的前提下）清理残留旧副本；
+   * - 新版数据缺失/损坏密钥不匹配/存在无法解密条目等无法证明完整时，
+   *   进入异常保护状态，保留现有一切文件，绝不回退旧版或重新导入旧凭据。
+   */
+  private recoverCommittedWithoutPointer(
+    probe: { available: boolean; backend: string },
+    committed: CommittedMigrationState,
+  ): void {
+    try {
+      const { key, meta, entries } = this.loadRegistryDataForRecovery()
+      if (committed.keyId !== meta.keyId || committed.keyVersion !== meta.keyVersion) {
+        throw new MigrationError('迁移提交状态与当前凭据密钥不一致，保留现有文件')
+      }
+      const decrypted = decryptAllEntries(key, entries)
+      if (!decrypted.ok) {
+        throw new MigrationError(
+          `迁移已提交但新版凭据无法完整解密：${decrypted.detail}，保留现有文件`,
+        )
+      }
+      this.writePointerFile(meta, 'legacy')
+      const active = this.loadActiveV2FromDisk()
+      if (active.meta.keyId !== meta.keyId || active.meta.keyVersion !== meta.keyVersion) {
+        throw new MigrationError('重建版本指针后密钥元数据不一致，保留现有文件')
+      }
+      if (countUnreadableEntries(active.key, active.entries) > 0) {
+        throw new MigrationError('重建版本指针后新版凭据完整性校验失败，保留现有文件')
+      }
+      this.finalizeActive(probe, active.key, active.meta, active.entries, {
+        activeVersion: 'v2',
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    } catch (error) {
+      this.handleLoadError(error, probe, {
+        activeVersion: 'v2',
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    }
+  }
+
+  /**
+   * 版本指针丢失但迁移状态为 pending：继续按待校验清单完整验证新版数据。
+   * 通过后先重建指针、再写 committed、最后清理旧文件；失败保留全部现有文件。
+   */
+  private recoverPendingWithoutPointer(
+    probe: { available: boolean; backend: string },
+    pending: PendingMigrationState,
+  ): void {
+    try {
+      const { key, meta, entries } = this.loadRegistryDataForRecovery()
+      const reason = verifyPendingMigration(key, meta, entries, pending)
+      if (reason !== null) throw new MigrationError(reason)
+      this.writePointerFile(meta, 'legacy')
+      const active = this.loadActiveV2FromDisk()
+      if (active.meta.keyId !== meta.keyId || active.meta.keyVersion !== meta.keyVersion) {
+        throw new MigrationError('重建版本指针后密钥元数据不一致，保留现有文件')
+      }
+      const reasonAfter = verifyPendingMigration(active.key, active.meta, active.entries, pending)
+      if (reasonAfter !== null) {
+        throw new MigrationError(`重建版本指针后重新校验失败：${reasonAfter}`)
+      }
       this.writeMigrationState(this.committedMigrationState(active.meta))
       this.finalizeActive(probe, active.key, active.meta, active.entries, {
         activeVersion: 'v2',

@@ -209,6 +209,31 @@ function startInterruptedMigration(
   })
 }
 
+/**
+ * 迁移成功（committed）但旧文件清理失败的均匀场景：旧副本残留，新版是权威。
+ */
+function migratedWithLegacyResidual(
+  dir: string,
+  protection: TestProtection,
+  values: Record<string, string>,
+): CredentialStore {
+  writeLegacy(dir, values)
+  return storeAt(dir, protection, 'darwin', {
+    beforeUnlinkLegacy: () => {
+      throw new Error('EBUSY')
+    },
+  })
+}
+
+const ALL_CREDENTIAL_FILES = [
+  LEGACY_MASTER_KEY_FILE,
+  LEGACY_SECRETS_FILE,
+  CREDENTIAL_KEY_REGISTRY_FILE,
+  CREDENTIAL_POINTER_FILE,
+  CREDENTIAL_DATA_FILE,
+  MIGRATION_FILE,
+]
+
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
@@ -1815,6 +1840,9 @@ describe('CredentialStore', () => {
         expect(store.get('ch-1')).toBeNull()
         if (deleteAll) expect(store.get('ch-2')).toBeNull()
 
+        // 第四轮 P0 复现：迁移已提交（committed）且旧文件因清理失败残留，
+        // 用户删除凭据后版本指针丢失；重启不得重新执行旧版迁移复活已删除凭据。
+        unlinkSync(join(dir, CREDENTIAL_POINTER_FILE))
         failCleanup = false
         const reopened = storeAt(dir, protection)
         expectState(reopened.getStatus(), 'ready')
@@ -1912,6 +1940,329 @@ describe('CredentialStore', () => {
       expect(upgraded.getStatus().activeVersion).toBe('v2')
       expect(upgraded.getStatus().legacyBackup).toBe(false)
       expect(upgraded.get('ch-1')).toBe('sk-existing')
+    })
+  })
+
+  describe('迁移提交与指针丢失恢复（第四轮 P0）', () => {
+    const values = {
+      'ch-1': 'sk-legacy-1',
+      'ch-2': 'sk-legacy-2',
+      'plugin.demo.token': 'tok-legacy',
+    }
+
+    it('committed + 旧文件残留 + 指针丢失 + 用户已修改凭据：保持修改后的值并重建指针', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      const store = migratedWithLegacyResidual(dir, protection, values)
+      expectState(store.getStatus(), 'ready')
+      expect(store.getStatus().legacyBackup).toBe(true)
+      store.set('ch-1', 'sk-user-modified')
+
+      const v2Before = snapshotFiles(dir, ALL_CREDENTIAL_FILES)
+      unlinkSync(join(dir, CREDENTIAL_POINTER_FILE))
+
+      const reopened = storeAt(dir, protection)
+      expectState(reopened.getStatus(), 'ready')
+      expect(reopened.getStatus().legacyBackup).toBe(false)
+      expect(reopened.get('ch-1')).toBe('sk-user-modified')
+      expect(reopened.get('ch-2')).toBe('sk-legacy-2')
+      expect(reopened.get('plugin.demo.token')).toBe('tok-legacy')
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(true)
+      expect(readJson(join(dir, CREDENTIAL_POINTER_FILE))).toMatchObject({
+        active: 'v2',
+        keyId: registryKeys(dir).credentials?.keyId,
+      })
+      // 新版数据、注册表、迁移状态均未被覆盖。
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual({
+        ...v2Before,
+        [LEGACY_MASTER_KEY_FILE]: null,
+        [LEGACY_SECRETS_FILE]: null,
+        [CREDENTIAL_POINTER_FILE]: expect.any(String),
+      })
+      expect(snapshotFiles(dir, [CREDENTIAL_KEY_REGISTRY_FILE, CREDENTIAL_DATA_FILE, MIGRATION_FILE])).toEqual(
+        {
+          [CREDENTIAL_KEY_REGISTRY_FILE]: v2Before[CREDENTIAL_KEY_REGISTRY_FILE],
+          [CREDENTIAL_DATA_FILE]: v2Before[CREDENTIAL_DATA_FILE],
+          [MIGRATION_FILE]: v2Before[MIGRATION_FILE],
+        },
+      )
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-user-modified')
+    })
+
+    it('committed + 旧文件残留 + 指针丢失 + 用户已新增凭据：新增凭据不丢失且不被旧版覆盖', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      const store = migratedWithLegacyResidual(dir, protection, values)
+      store.set('ch-added', 'sk-user-added')
+      store.delete('ch-2')
+
+      unlinkSync(join(dir, CREDENTIAL_POINTER_FILE))
+      const reopened = storeAt(dir, protection)
+      expectState(reopened.getStatus(), 'ready')
+      expect(reopened.getStatus().legacyBackup).toBe(false)
+      expect(reopened.get('ch-added')).toBe('sk-user-added')
+      expect(reopened.get('ch-1')).toBe('sk-legacy-1')
+      expect(reopened.get('ch-2')).toBeNull()
+      expect(reopened.get('plugin.demo.token')).toBe('tok-legacy')
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(false)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(false)
+    })
+
+    it('committed + 旧文件残留 + 指针丢失 + 用户已删除全部凭据：不复活任何旧凭据', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      const store = migratedWithLegacyResidual(dir, protection, values)
+      for (const id of Object.keys(values)) store.delete(id)
+      for (const id of Object.keys(values)) expect(store.get(id)).toBeNull()
+      const dataBefore = readFileSync(join(dir, CREDENTIAL_DATA_FILE), 'utf8')
+
+      unlinkSync(join(dir, CREDENTIAL_POINTER_FILE))
+      const reopened = storeAt(dir, protection)
+      expectState(reopened.getStatus(), 'ready')
+      expect(reopened.getStatus().legacyBackup).toBe(false)
+      for (const id of Object.keys(values)) expect(reopened.get(id)).toBeNull()
+      expect(readFileSync(join(dir, CREDENTIAL_DATA_FILE), 'utf8')).toBe(dataBefore)
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(false)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(false)
+      expect(readJson(join(dir, MIGRATION_FILE))).toMatchObject({ state: 'committed' })
+    })
+
+    it('committed + 指针丢失 + 新版数据缺失：不重新导入旧凭据，保留全部现有文件', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      migratedWithLegacyResidual(dir, protection, values)
+      unlinkSync(join(dir, CREDENTIAL_POINTER_FILE))
+      unlinkSync(join(dir, CREDENTIAL_DATA_FILE))
+      const before = snapshotFiles(dir, ALL_CREDENTIAL_FILES)
+
+      const reopened = storeAt(dir, protection)
+      const status = reopened.getStatus()
+      expectState(status, 'corrupt')
+      expect(status.message).toContain('CREDENTIAL_DATA_CORRUPT')
+      expect(status.activeVersion).toBe('v2')
+      expect(status.legacyBackup).toBe(true)
+      expect(status.memoryOnly).toBe(true)
+      expect(reopened.get('ch-1')).toBeNull()
+      // 原始文件全部保持未被覆盖：旧版副本未导入、未清理，指针/数据未生成。
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+      expect(existsSync(join(dir, CREDENTIAL_DATA_FILE))).toBe(false)
+      expect(reopened.retry().state).toBe('corrupt')
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+      expect(storeAt(dir, protection).get('ch-1')).toBeNull()
+    })
+
+    it('committed + 指针丢失 + 新版密文损坏：异常保护且不覆盖/不清理任何文件', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      migratedWithLegacyResidual(dir, protection, values)
+      unlinkSync(join(dir, CREDENTIAL_POINTER_FILE))
+      rewriteV2Entries(dir, protection, (entries) => {
+        const parts = entries['ch-1']!.split('.')
+        const tag = parts[2]!
+        parts[2] = `${tag[0] === 'A' ? 'B' : 'A'}${tag.slice(1)}`
+        entries['ch-1'] = parts.join('.')
+      })
+      const before = snapshotFiles(dir, ALL_CREDENTIAL_FILES)
+
+      const reopened = storeAt(dir, protection)
+      const status = reopened.getStatus()
+      expectState(status, 'corrupt')
+      expect(status.message).toContain('CREDENTIAL_MIGRATION_FAILED')
+      expect(status.legacyBackup).toBe(true)
+      expect(status.memoryOnly).toBe(true)
+      expect(reopened.get('ch-1')).toBeNull()
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+      expect(reopened.retry().state).toBe('corrupt')
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+      expect(storeAt(dir, protection).get('ch-1')).toBeNull()
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+    })
+
+    it('committed + 指针丢失 + 包装密钥损坏：保留全部文件；恢复原密钥后重建指针并清理旧文件', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      migratedWithLegacyResidual(dir, protection, values)
+      unlinkSync(join(dir, CREDENTIAL_POINTER_FILE))
+      const registryRaw = readFileSync(join(dir, CREDENTIAL_KEY_REGISTRY_FILE), 'utf8')
+      const registry = readJson(join(dir, CREDENTIAL_KEY_REGISTRY_FILE))
+      ;(registry.keys as Record<string, Record<string, unknown>>).credentials!.wrappedKey = '!!!bad!!!'
+      writeFileSync(join(dir, CREDENTIAL_KEY_REGISTRY_FILE), JSON.stringify(registry))
+      const before = snapshotFiles(dir, ALL_CREDENTIAL_FILES)
+
+      const reopened = storeAt(dir, protection)
+      const status = reopened.getStatus()
+      expectState(status, 'key-missing')
+      expect(status.message).toContain('CREDENTIAL_KEY_MISSING')
+      expect(status.legacyBackup).toBe(true)
+      expect(status.memoryOnly).toBe(true)
+      expect(reopened.get('ch-1')).toBeNull()
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+      expect(reopened.retry().state).toBe('key-missing')
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+
+      writeFileSync(join(dir, CREDENTIAL_KEY_REGISTRY_FILE), registryRaw)
+      const recovered = storeAt(dir, protection)
+      expectState(recovered.getStatus(), 'ready')
+      expect(recovered.getStatus().legacyBackup).toBe(false)
+      for (const [id, value] of Object.entries(values)) expect(recovered.get(id)).toBe(value)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(true)
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(false)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(false)
+    })
+
+    it('committed + 指针损坏 + 旧文件仍然存在：保留所有文件（含损坏指针）不覆盖不清理', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      migratedWithLegacyResidual(dir, protection, values)
+      writeFileSync(join(dir, CREDENTIAL_POINTER_FILE), '{broken-pointer')
+      const before = snapshotFiles(dir, ALL_CREDENTIAL_FILES)
+
+      const reopened = storeAt(dir, protection)
+      const status = reopened.getStatus()
+      expectState(status, 'corrupt')
+      expect(status.message).toContain('CREDENTIAL_DATA_CORRUPT')
+      expect(status.legacyBackup).toBe(true)
+      expect(status.memoryOnly).toBe(true)
+      expect(reopened.get('ch-1')).toBeNull()
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+      expect(readFileSync(join(dir, CREDENTIAL_POINTER_FILE), 'utf8')).toBe('{broken-pointer')
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(true)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(true)
+      expect(storeAt(dir, protection).get('ch-1')).toBeNull()
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+    })
+
+    it('pending + 指针丢失 + 新版完整：按待校验清单验证后重建指针、提交并清理旧文件', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      startInterruptedMigration(dir, protection, values)
+      expect(readJson(join(dir, MIGRATION_FILE))).toMatchObject({ state: 'pending' })
+      unlinkSync(join(dir, CREDENTIAL_POINTER_FILE))
+
+      const reopened = storeAt(dir, protection)
+      expectState(reopened.getStatus(), 'ready')
+      expect(reopened.getStatus().legacyBackup).toBe(false)
+      for (const [id, value] of Object.entries(values)) expect(reopened.get(id)).toBe(value)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(true)
+      expect(readJson(join(dir, CREDENTIAL_POINTER_FILE))).toMatchObject({
+        active: 'v2',
+        keyId: registryKeys(dir).credentials?.keyId,
+        migratedFrom: 'legacy',
+      })
+      expect(readJson(join(dir, MIGRATION_FILE))).toMatchObject({ state: 'committed' })
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(false)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(false)
+      expect(storeAt(dir, protection).get('ch-1')).toBe('sk-legacy-1')
+    })
+
+    it('pending + 指针丢失 + 新版数据不完整：保留全部文件不提交；恢复完整数据后可重试完成', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      startInterruptedMigration(dir, protection, values)
+      const originalData = readFileSync(join(dir, CREDENTIAL_DATA_FILE), 'utf8')
+      rewriteV2Entries(dir, protection, (entries) => {
+        delete entries['ch-2']
+      })
+      unlinkSync(join(dir, CREDENTIAL_POINTER_FILE))
+      const before = snapshotFiles(dir, ALL_CREDENTIAL_FILES)
+
+      const reopened = storeAt(dir, protection)
+      const status = reopened.getStatus()
+      expectState(status, 'corrupt')
+      expect(status.message).toContain('CREDENTIAL_MIGRATION_FAILED')
+      expect(status.legacyBackup).toBe(true)
+      expect(status.memoryOnly).toBe(true)
+      expect(reopened.get('ch-1')).toBeNull()
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+      expect(readJson(join(dir, MIGRATION_FILE))).toMatchObject({ state: 'pending' })
+      expect(reopened.retry().state).toBe('corrupt')
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+
+      // 恢复完整新版数据后重试：完整校验通过再重建指针、提交与清理。
+      writeFileSync(join(dir, CREDENTIAL_DATA_FILE), originalData)
+      const ready = reopened.retry()
+      expectState(ready, 'ready')
+      expect(ready.legacyBackup).toBe(false)
+      for (const [id, value] of Object.entries(values)) expect(reopened.get(id)).toBe(value)
+      expect(readJson(join(dir, MIGRATION_FILE))).toMatchObject({ state: 'committed' })
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(false)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(false)
+    })
+
+    it('迁移状态文件损坏 + 指针丢失 + 新旧文件同时存在：保留全部文件、不迁移不覆盖不清理', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      migratedWithLegacyResidual(dir, protection, values)
+      unlinkSync(join(dir, CREDENTIAL_POINTER_FILE))
+      writeFileSync(join(dir, MIGRATION_FILE), '{broken-migration')
+      const before = snapshotFiles(dir, ALL_CREDENTIAL_FILES)
+
+      const reopened = storeAt(dir, protection)
+      const status = reopened.getStatus()
+      expectState(status, 'corrupt')
+      expect(status.message).toContain('CREDENTIAL_DATA_CORRUPT')
+      expect(status.legacyBackup).toBe(true)
+      expect(status.memoryOnly).toBe(true)
+      expect(reopened.get('ch-1')).toBeNull()
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+      expect(existsSync(join(dir, CREDENTIAL_POINTER_FILE))).toBe(false)
+      expect(readFileSync(join(dir, MIGRATION_FILE), 'utf8')).toBe('{broken-migration')
+      expect(existsSync(join(dir, LEGACY_MASTER_KEY_FILE))).toBe(true)
+      expect(existsSync(join(dir, LEGACY_SECRETS_FILE))).toBe(true)
+      expect(storeAt(dir, protection).get('ch-1')).toBeNull()
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+    })
+
+    it('committed 指针丢失恢复反复重启与 retry 幂等：写入失败不覆盖，成功后不复活', () => {
+      const dir = tempDir()
+      const protection = createProtection()
+      const store = migratedWithLegacyResidual(dir, protection, values)
+      store.delete('ch-1')
+      unlinkSync(join(dir, CREDENTIAL_POINTER_FILE))
+      const before = snapshotFiles(dir, ALL_CREDENTIAL_FILES)
+
+      let fail = true
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const crashing = storeAt(dir, protection, 'darwin', {
+          beforeWrite: (file) => {
+            if (file === 'pointer' && fail) throw new Error('disk full')
+          },
+        })
+        const status = crashing.getStatus()
+        expectState(status, 'corrupt')
+        expect(status.message).toContain('CREDENTIAL_STORE_WRITE_FAILED')
+        expect(status.legacyBackup).toBe(true)
+        expect(crashing.get('ch-1')).toBeNull()
+        expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+        expect(crashing.retry().state).toBe('corrupt')
+        expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(before)
+      }
+
+      fail = false
+      const recovered = storeAt(dir, protection)
+      expectState(recovered.getStatus(), 'ready')
+      expect(recovered.getStatus().legacyBackup).toBe(false)
+      expect(recovered.get('ch-1')).toBeNull()
+      expect(recovered.get('ch-2')).toBe('sk-legacy-2')
+      const afterSuccess = snapshotFiles(dir, ALL_CREDENTIAL_FILES)
+      expect(afterSuccess[LEGACY_MASTER_KEY_FILE]).toBeNull()
+      expect(afterSuccess[LEGACY_SECRETS_FILE]).toBeNull()
+      expect(afterSuccess[CREDENTIAL_POINTER_FILE]).toBeTruthy()
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const next = storeAt(dir, protection)
+        expectState(next.getStatus(), 'ready')
+        expect(next.get('ch-1')).toBeNull()
+        expect(next.get('ch-2')).toBe('sk-legacy-2')
+        expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(afterSuccess)
+      }
+      expectState(recovered.retry(), 'ready')
+      expect(recovered.get('ch-1')).toBeNull()
+      expect(snapshotFiles(dir, ALL_CREDENTIAL_FILES)).toEqual(afterSuccess)
     })
   })
 })
