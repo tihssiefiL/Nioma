@@ -1,0 +1,148 @@
+/**
+ * 可脚本化的 OpenAI 兼容 SSE mock 模型服务器。
+ *
+ * 复用 scripts/e2e-turn-actions.ts 已验证的机制：临时 home 的渠道改成
+ * `provider: 'openai-compatible'` + 本地 `baseUrl`，真实 Electron 应用 +
+ * 真实 Agent 运行时 + 真实工具在不调用真实模型的情况下被脚本驱动。
+ *
+ * 这里只负责「记录每个请求体」和「按脚本回放响应」；不执行任何断言。
+ */
+
+import type { MockRequestRecord, MockResponder, MockStep } from './types'
+
+export type { MockRequestRecord }
+
+/** 生成一次模型响应的 SSE 文本（纯函数，便于单测）。 */
+export function buildSseBody(step: MockStep, index: number): string {
+  const chunk = (delta: Record<string, unknown>, finishReason: string | null): string =>
+    'data: ' +
+    JSON.stringify({
+      id: `chatcmpl-eval-${index}`,
+      object: 'chat.completion.chunk',
+      model: 'nioma-eval-mock',
+      created: 1,
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
+    }) +
+    '\n\n'
+
+  if (step.type === 'text') {
+    return (
+      chunk({ role: 'assistant', content: step.text }, null) +
+      chunk({}, 'stop') +
+      'data: [DONE]\n\n'
+    )
+  }
+
+  if (step.type === 'tool_calls') {
+    const toolCalls = step.calls.map((call, callIndex) => ({
+      index: callIndex,
+      id: call.id ?? `call_${index}_${callIndex}`,
+      type: 'function',
+      function: {
+        name: call.name,
+        arguments: JSON.stringify(call.arguments ?? {}),
+      },
+    }))
+    return (
+      chunk({ role: 'assistant', tool_calls: toolCalls }, null) +
+      chunk({}, 'tool_calls') +
+      'data: [DONE]\n\n'
+    )
+  }
+
+  throw new Error(`mock error 步骤不应走 SSE 渲染：${String(step.status ?? 500)}`)
+}
+
+export interface MockModelServer {
+  url: string
+  requests: MockRequestRecord[]
+  stop(): void
+  /** 等待已收到的模型请求数达到 count（超时抛错）。 */
+  waitForRequests(count: number, timeoutMs?: number): Promise<void>
+}
+
+const DEFAULT_WAIT_MS = 30_000
+
+async function waitUntil(predicate: () => boolean, timeoutMs: number, label: string): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  throw new Error(`等待超时：${label}`)
+}
+
+/**
+ * 启动 mock 服务器。responder 按请求序号（从 0 开始）决定怎么回答；
+ * 它可以返回 Promise（用例借此持有「闸门」阻塞某次响应）。
+ */
+export function createMockModel(responder: MockResponder): MockModelServer {
+  const requests: MockRequestRecord[] = []
+
+  // Bun.serve 在运行时（bun）提供；测试只导入 buildSseBody，不调用本函数。
+  const server = (globalThis as unknown as {
+    Bun: { serve: (options: { hostname: string; port: number; fetch: (req: Request) => Promise<Response> }) => {
+      url: URL
+      stop: (closeActiveConnections?: boolean) => void
+    } }
+  }).Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req: Request) {
+      const raw = await req.text()
+      const index = requests.length
+      let body: Record<string, unknown> | null = null
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>
+        }
+      } catch {
+        body = null
+      }
+      const bodyText = body ? JSON.stringify(body) : raw
+      requests.push({ index, raw, bodyText, body, receivedAt: Date.now() })
+
+      let step: MockStep
+      try {
+        step = await responder({ index, bodyText, body })
+      } catch (error) {
+        step = {
+          type: 'error',
+          status: 500,
+          message: error instanceof Error ? error.message : String(error),
+        }
+      }
+
+      if (step.type === 'error') {
+        return new Response(JSON.stringify({ error: { message: step.message ?? 'mock model error' } }), {
+          status: step.status ?? 500,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      try {
+        return new Response(buildSseBody(step, index), {
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      } catch {
+        // 客户端已离开（例如应用在闸门期间被关闭）：回一个占位响应即可。
+        return new Response('', { status: 499 })
+      }
+    },
+  })
+
+  return {
+    url: server.url.href,
+    requests,
+    stop() {
+      try {
+        server.stop(true)
+      } catch {
+        // 已停止 / 仍有挂起请求时忽略。
+      }
+    },
+    waitForRequests(count: number, timeoutMs = DEFAULT_WAIT_MS) {
+      return waitUntil(() => requests.length >= count, timeoutMs, `mock 模型请求数 >= ${count}（当前 ${requests.length}）`)
+    },
+  }
+}

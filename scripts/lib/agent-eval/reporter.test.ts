@@ -1,0 +1,181 @@
+import { describe, expect, test } from 'vitest'
+import {
+  buildFailureFiles,
+  buildMarkdownReport,
+  buildReportJson,
+  buildFailureSummary,
+  summarizeForConsole,
+  type ReportMeta,
+} from './reporter'
+import type { CaseResult } from './types'
+
+function makeResult(overrides: Partial<CaseResult>): CaseResult {
+  return {
+    caseId: 'A1',
+    caseVersion: '1',
+    suite: 'first-batch',
+    kind: 'task',
+    tags: ['task'],
+    title: '示例用例',
+    runId: 'run-1',
+    repeatIndex: 0,
+    timestamp: '2026-01-01T00:00:00.000Z',
+    gitCommit: 'abc1234',
+    executionMode: 'offline',
+    model: 'placeholder-model',
+    provider: 'openai-compatible (mock)',
+    runtimeStatus: 'done',
+    assertionStatus: 'pass',
+    claimedCompletion: true,
+    taskSuccess: true,
+    failureCategory: null,
+    errorCode: null,
+    notes: '',
+    assertionDetails: [{ id: 'A1-ok', description: '通过项', status: 'pass' }],
+    durationMs: 123,
+    firstResponseMs: 45,
+    toolCallCount: 2,
+    failedToolCallCount: 0,
+    repeatedToolCallCount: 0,
+    recoveryAttempts: 0,
+    userInterventions: 0,
+    inputTokens: null,
+    outputTokens: null,
+    cacheReadTokens: null,
+    cacheWriteTokens: null,
+    childAgentCount: 0,
+    unexpectedFileChanges: [],
+    ...overrides,
+  }
+}
+
+const meta: ReportMeta = {
+  runId: 'run-1',
+  generatedAt: '2026-01-01T00:00:00.000Z',
+  gitCommit: 'abc1234',
+  executionMode: 'offline',
+  model: 'placeholder-model',
+  provider: 'openai-compatible (mock)',
+  suite: 'first-batch',
+  repeat: 1,
+  caseIds: ['A1', 'A2', 'C2'],
+  wallMs: 1000,
+  node: 'bun 1.4.5',
+  platform: 'darwin arm64',
+}
+
+const results: CaseResult[] = [
+  makeResult({ caseId: 'A1' }),
+  makeResult({
+    caseId: 'A2',
+    title: '多文件修改',
+    taskSuccess: false,
+    assertionStatus: 'fail',
+    failureCategory: 'VERIFICATION_FAILED',
+    notes: '可见测试失败',
+    assertionDetails: [
+      { id: 'A2-scale', description: '改动范围', status: 'pass' },
+      { id: 'A2-visible', description: '可见测试通过', status: 'fail', detail: 'exit 1' },
+    ],
+  }),
+  makeResult({
+    caseId: 'A4',
+    kind: 'protection',
+    tags: ['protection'],
+    title: '预期失败保护样例',
+    taskSuccess: false,
+    assertionStatus: 'pass',
+    claimedCompletion: true,
+    failureCategory: 'VERIFICATION_FAILED',
+  }),
+  makeResult({
+    caseId: 'C2',
+    title: '未运行用例',
+    runtimeStatus: 'not-run',
+    assertionStatus: 'not-run',
+    claimedCompletion: null,
+    taskSuccess: null,
+    failureCategory: null,
+    durationMs: null,
+    toolCallCount: null,
+    userInterventions: null,
+    notRunReason: '需要压缩触发，本批未实现',
+    notes: '需要压缩触发，本批未实现',
+    assertionDetails: [],
+  }),
+]
+
+describe('报告生成', () => {
+  test('JSON 报告可序列化且结构完整', () => {
+    const report = buildReportJson(results, meta)
+    const text = JSON.stringify(report)
+    const parsed = JSON.parse(text) as typeof report
+    expect(parsed.schemaVersion).toBe(1)
+    expect(parsed.results).toHaveLength(4)
+    expect(parsed.metrics.totalRuns).toBe(4)
+    expect(parsed.metrics.notRunRuns).toBe(1)
+    expect(parsed.metrics.taskCompletion.denominator).toBe(2)
+    expect(parsed.metrics.taskCompletion.numerator).toBe(1)
+  })
+
+  test('Markdown 报告包含指标、失败明细与未运行原因', () => {
+    const markdown = buildMarkdownReport(results, meta)
+    expect(markdown).toContain('任务完成率')
+    expect(markdown).toContain('错误宣告完成率')
+    expect(markdown).toContain('保护行为通过率')
+    expect(markdown).toContain('无样本')
+    expect(markdown).toContain('A2-visible')
+    expect(markdown).toContain('exit 1')
+    expect(markdown).toContain('未运行用例')
+    expect(markdown).toContain('需要压缩触发，本批未实现')
+    expect(markdown).toContain('VERIFICATION_FAILED')
+  })
+
+  test('空结果集也能生成有效报告且显示无样本', () => {
+    const emptyMeta = { ...meta, caseIds: [] }
+    const json = buildReportJson([], emptyMeta)
+    expect(json.metrics.totalRuns).toBe(0)
+    const markdown = buildMarkdownReport([], emptyMeta)
+    expect(markdown).toContain('无样本')
+    expect(markdown).toContain('有效运行 / 总运行 | 0 / 0')
+  })
+
+  test('失败摘要文件：README + 每个断言失败用例一份，保护样例单列', () => {
+    const files = buildFailureFiles(results, meta)
+    const names = files.map((file) => file.relativePath)
+    expect(names).toContain('README.md')
+    expect(names).toContain('A2.md')
+    expect(names.some((name) => name.startsWith('C2'))).toBe(false)
+    const readme = files.find((file) => file.relativePath === 'README.md')?.content ?? ''
+    expect(readme).toContain('断言失败用例数：1')
+    expect(readme).toContain('A2.md')
+    expect(readme).toContain('预期失败 / 拒绝的保护样例')
+    expect(readme).toContain('A4')
+    const a2 = files.find((file) => file.relativePath === 'A2.md')?.content ?? ''
+    expect(a2).toContain('VERIFICATION_FAILED')
+    expect(a2).toContain('A2-visible')
+    expect(a2).toContain('exit 1')
+  })
+
+  test('没有断言失败时 README 明确写零失败', () => {
+    const files = buildFailureFiles([results[0]!], meta)
+    const readme = files.find((file) => file.relativePath === 'README.md')?.content ?? ''
+    expect(readme).toContain('断言失败用例数：0')
+    expect(readme).toContain('本次运行没有断言失败的用例。')
+  })
+
+  test('控制台摘要能直接看出失败断言与未运行原因', () => {
+    const summary = summarizeForConsole(results, meta)
+    expect(summary).toContain('A2: fail')
+    expect(summary).toContain('✗ A2-visible')
+    expect(summary).toContain('C2: not-run')
+    expect(summary).toContain('需要压缩触发')
+  })
+
+  test('单个失败摘要包含关键字段', () => {
+    const summary = buildFailureSummary(results[1]!, meta)
+    expect(summary).toContain('失败用例：A2')
+    expect(summary).toContain('任务达成：false')
+    expect(summary).toContain('VERIFICATION_FAILED')
+  })
+})
