@@ -12,6 +12,10 @@ files:
   - "!**/*.map"
   - "!**/*.d.ts"
   - "!**/node_modules/**/{test,tests,__tests__,docs,examples}/**"
+  # better-sqlite3-multiple-ciphers（b3mc）自带全平台 prebuilds 与 SQLite3MC 源码（约 34 MB），
+  # 运行时只需要当前目标平台的 .node。这里先排除 C 源码；各平台 prebuild 的裁剪写在
+  # mac / win / linux 段（不用 ${platform} 宏：它取的是宿主平台，mac 上 dist:win 会裁错）。
+  - "!**/node_modules/better-sqlite3-multiple-ciphers/{deps,src}/**"
 
 # 内置技能与内置插件（只读）随包分发到 resources/skills、resources/plugins。
 extraResources:
@@ -30,6 +34,9 @@ asarUnpack:
   # @number0/iroh 通过 NAPI 加载原生库（含 @number0/iroh-<platform> 子包），
   # 留在 app.asar 内无法 dlopen，必须解包到 app.asar.unpacked。
   - node_modules/@number0/**
+  # better-sqlite3-multiple-ciphers（b3mc）是搜索索引的加密 SQLite 驱动：
+  # 原生 .node 无法从 app.asar 内 dlopen，整包解包到 app.asar.unpacked。
+  - node_modules/better-sqlite3-multiple-ciphers/**
 
 win:
   target:
@@ -42,6 +49,9 @@ win:
   files:
     - from: node_modules/@number0/iroh-win32-${arch}-msvc
       to: node_modules/@number0/iroh-win32-${arch}-msvc
+    # b3mc 预编译只保留 Windows 的（x64/arm64 两个，按目标架构再裁剪收益有限）。
+    - "!**/node_modules/better-sqlite3-multiple-ciphers/prebuilds/darwin*"
+    - "!**/node_modules/better-sqlite3-multiple-ciphers/prebuilds/linux*"
 
 nsis:
   # 辅助式安装器：可选目录、能看到进度，便于在验证机上反复装卸。
@@ -55,6 +65,10 @@ mac:
   target:
     - dmg
   category: public.app-category.developer-tools
+  files:
+    # b3mc 预编译只保留 macOS 的（arm64/x64 两个）。
+    - "!**/node_modules/better-sqlite3-multiple-ciphers/prebuilds/linux*"
+    - "!**/node_modules/better-sqlite3-multiple-ciphers/prebuilds/win32*"
   # Ad-hoc 签名（identity: "-"）：不花钱买证书，但 Apple Silicon 上完全未签名的
   # 应用会被 Gatekeeper 直接报「已损坏」，ad-hoc 只报「无法验证开发者」，
   # 右键打开即可。真签名（Developer ID + 公证）留到买了证书之后。
@@ -74,3 +88,10 @@ publish:
   provider: github
   owner: tihssiefiL
   repo: Nioma
+
+linux:
+  files:
+    # b3mc 预编译只保留 glibc Linux 的（linuxmusl 暂不在打包目标内）。
+    - "!**/node_modules/better-sqlite3-multiple-ciphers/prebuilds/darwin*"
+    - "!**/node_modules/better-sqlite3-multiple-ciphers/prebuilds/win32*"
+    - "!**/node_modules/better-sqlite3-multiple-ciphers/prebuilds/linuxmusl*"

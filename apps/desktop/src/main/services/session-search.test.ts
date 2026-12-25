@@ -5,7 +5,14 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { SESSION_FORMAT_VERSION } from '@nioma/protocol'
 import { ProjectSessionStore } from './project-session-store'
 import { SessionLog } from './session-log'
-import { exportSessionJson, exportSessionMarkdown, makeSnippet, searchSessions } from './session-search'
+import type { SessionSearchOptions } from './session-search-core'
+import {
+  exportSessionJson,
+  exportSessionMarkdown,
+  makeSnippet,
+  searchSessions,
+  searchSessionsWithIndex,
+} from './session-search'
 
 let tempRoot: string | null = null
 
@@ -279,5 +286,70 @@ describe('searchSessions per-session cap', () => {
     expect(more.hits).toHaveLength(8)
     expect(more.truncated).toBe(false)
     expect(more.hits[0]?.mode).toBe(h.session.mode)
+  })
+})
+
+describe('searchSessionsWithIndex', () => {
+  it('passes the same filtered/sorted session snapshot and uses the index result', async () => {
+    const h = harness()
+    seed(h.log, h.session.id, [{ id: 't1', input: '索引命中词', text: '回答' }])
+    const calls: Array<{
+      query: string
+      options: SessionSearchOptions
+      sessions: unknown
+    }> = []
+    const indexed = { hits: [], scanned: 1, skipped: 0, truncated: false }
+    const result = await searchSessionsWithIndex(
+      {
+        store: h.store,
+        log: h.log,
+        index: {
+          search: async (input) => {
+            calls.push(input)
+            return indexed
+          },
+        },
+      },
+      '索引命中词',
+      { limit: 3, mode: 'agent' },
+    )
+
+    expect(result).toBe(indexed)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ query: '索引命中词', options: { limit: 3, mode: 'agent' } })
+    expect(calls[0]?.sessions).toEqual([
+      { id: h.session.id, title: '修复启动问题', projectId: h.project.id, mode: 'agent' },
+    ])
+  })
+
+  it('falls back to direct scanning with an identical result when the index returns null or throws', async () => {
+    const h = harness()
+    seed(h.log, h.session.id, [{ id: 't1', input: '回退关键词', text: '回答' }])
+    const expected = searchSessions({ store: h.store, log: h.log }, '回退关键词')
+
+    const nullIndex = await searchSessionsWithIndex(
+      { store: h.store, log: h.log, index: { search: async () => null } },
+      '回退关键词',
+    )
+    expect(nullIndex).toEqual(expected)
+
+    const failing = await searchSessionsWithIndex(
+      {
+        store: h.store,
+        log: h.log,
+        index: {
+          search: async () => {
+            throw new Error('index failed')
+          },
+        },
+      },
+      '回退关键词',
+    )
+    expect(failing).toEqual(expected)
+
+    // 未提供索引：与原有 searchSessions 完全一致。
+    expect(await searchSessionsWithIndex({ store: h.store, log: h.log }, '回退关键词')).toEqual(
+      expected,
+    )
   })
 })

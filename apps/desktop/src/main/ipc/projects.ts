@@ -27,6 +27,11 @@ export function registerProjectIpc(
   onProjectsChanged?: () => void,
   /** 终端关闭协调器：移除项目前先协调结束该项目终端。 */
   coordinator?: TerminalCloseCoordinator,
+  /**
+   * 项目移除后回调（P1 搜索索引）：参数为该项目名下被一并移除的会话 id。
+   * 索引是派生缓存，失败/异常不得影响项目移除本身。
+   */
+  onProjectRemoved?: (removedSessionIds: string[]) => void,
 ): void {
   /**
    * 「创建空白项目」中选择的项目文件夹。
@@ -115,7 +120,17 @@ export function registerProjectIpc(
         }
       }
     }
+    // removeProject 会一并移除该项目名下的会话索引：先收集 id，移除后通知搜索索引清行并同步成员。
+    const removedSessionIds = store
+      .listAllSessions()
+      .filter((session) => session.projectId === id)
+      .map((session) => session.id)
     store.removeProject(id)
+    try {
+      onProjectRemoved?.(removedSessionIds)
+    } catch {
+      // 索引失效通知失败不影响项目移除。
+    }
     onProjectsChanged?.()
     return { removed: true, released, failed }
   })

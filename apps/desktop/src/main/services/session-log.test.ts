@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -694,5 +694,53 @@ describe('SessionLog · selection quotes', () => {
     log.appendTurnEnd('default', { id: 't1', text: 'hi', status: 'done', changes: [] })
 
     expect(log.readTurns('default')[0]?.quotes).toBeUndefined()
+  })
+})
+
+describe('SessionLog.onAppend', () => {
+  it('notifies after every append path has landed on disk', () => {
+    const log = createLog()
+    const seen: Array<{ sessionId: string; onDisk: boolean }> = []
+    log.onAppend((sessionId) => {
+      // 通知发生在落盘之后：监听者看到的文件已经包含刚追加的事件。
+      seen.push({
+        sessionId,
+        onDisk: existsSync(join(tempDir!, sessionId, 'events.jsonl')),
+      })
+    })
+
+    log.appendTurnStart('s1', 't1', '开始')
+    log.appendTurnEnd('s1', { id: 't1', text: '完成', status: 'done', changes: [] })
+    log.appendBranch('s1', 't1', null)
+    log.appendRevert('s1', 't1', '/p/a.txt')
+    log.appendRecoveredChange('s1', 't1', { path: '/p/b.txt', added: 1, removed: 0 })
+    log.appendInteraction('s1', {
+      id: 'i1',
+      turnId: 't1',
+      kind: 'ask_user',
+      verdict: 'answered',
+      source: 'user',
+      at: 1,
+    })
+
+    expect(seen.map((item) => item.sessionId)).toEqual(['s1', 's1', 's1', 's1', 's1', 's1'])
+    expect(seen.every((item) => item.onDisk)).toBe(true)
+  })
+
+  it('keeps logging when a listener throws and stops after unsubscribe', () => {
+    const log = createLog()
+    const calls: string[] = []
+    log.onAppend(() => {
+      throw new Error('listener failed')
+    })
+    const off = log.onAppend((sessionId) => calls.push(sessionId))
+
+    expect(() => log.appendTurnStart('s1', 't1', 'hello')).not.toThrow()
+    log.appendTurnEnd('s1', { id: 't1', text: 'hi', status: 'done', changes: [] })
+    off()
+    log.appendBranch('s1', 't1', null)
+
+    expect(calls).toEqual(['s1', 's1'])
+    expect(log.readTurns('s1').map((turn) => turn.id)).toEqual(['t1'])
   })
 })

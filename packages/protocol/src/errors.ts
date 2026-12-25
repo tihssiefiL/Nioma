@@ -281,6 +281,13 @@ export const ERROR_CODES = {
   CREDENTIAL_LEGACY_BACKUP: '旧版凭据副本仍在磁盘，请勿复制配置目录',
   /** 凭据原子写入失败；原文件保持不变。 */
   CREDENTIAL_STORE_WRITE_FAILED: '凭据写入失败，原数据已保留',
+  // search index（P1 可重建搜索索引与用量索引）
+  /** 索引被禁用 / 未就绪 / 密钥或驱动不可用；本次已回退直接扫描会话日志。 */
+  INDEX_UNAVAILABLE: '搜索索引不可用，已回退直接扫描',
+  /** 显式重建索引失败；原查询路径不受影响。 */
+  INDEX_REBUILD_FAILED: '搜索索引重建失败（保留原查询）',
+  /** 用量索引不可用或同步失败；本次已回退读取账本。 */
+  USAGE_INDEX_UNAVAILABLE: '用量索引不可用，已回退读取账本',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

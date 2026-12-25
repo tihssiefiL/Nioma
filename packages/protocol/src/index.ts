@@ -642,6 +642,21 @@ export type {
 } from './terminal'
 export type { ProjectJob } from './agent'
 export { isUsageRange, isUsageSource, USAGE_IPC, USAGE_RANGES, USAGE_SOURCE_LABELS, USAGE_SOURCES } from './usage'
+export {
+  SEARCH_INDEX_IPC,
+  SEARCH_INDEX_PUSH,
+  SEARCH_INDEX_REASON_CODES,
+  SEARCH_INDEX_STATES,
+} from './search-index'
+export type {
+  SearchIndexIpcChannel,
+  SearchIndexPushChannel,
+  SearchIndexReasonCode,
+  SearchIndexState,
+  SearchIndexStats,
+  SearchIndexStatus,
+  SearchIndexUsageStatus,
+} from './search-index'
 export type {
   ModelTiming,
   UsageBreakdownRow,

@@ -257,6 +257,249 @@ function migrateSessionEvents(parsed: ParsedSessionLog): SessionEvent[] {
   return events
 }
 
+/** 日志路径：事件文件在会话目录下固定叫 `events.jsonl`。 */
+export function sessionEventsPath(sessionsDir: string, sessionId: string): string {
+  return join(sessionsDir, sessionId, 'events.jsonl')
+}
+
+/**
+ * 把整份日志文本解析并折叠为「当前分支 + 格式事实」。
+ *
+ * 纯函数版本供 `SessionLog.readSession` 与索引工作线程共用：扫描路径与索引
+ * 路径必须用同一套解析/折叠规则（header 版本检查、损坏行跳过、`turn/branch`
+ * 折叠、`interrupted` 合成），否则索引里的轮次会与直接扫描不一致。
+ * 版本高于当前程序时抛 `SESSION_FORMAT_UNSUPPORTED`。
+ */
+export function parseSessionLogText(
+  text: string,
+  options: ReadSessionOptions = {},
+): SessionLogView {
+  const parsed = parseSessionLog(text)
+  const events = migrateSessionEvents(parsed)
+  const { turns, branched } = foldSessionEvents(events, options)
+  return { turns, branched, formatVersion: parsed.formatVersion, damagedLines: parsed.damagedLines }
+}
+
+/** 从磁盘读一份日志；文件不存在返回空视图（与 `SessionLog.readSession` 一致）。 */
+export function readSessionLogView(path: string, options: ReadSessionOptions = {}): SessionLogView {
+  if (!existsSync(path)) {
+    return { turns: [], branched: false, formatVersion: SESSION_FORMAT_VERSION, damagedLines: 0 }
+  }
+  return parseSessionLogText(readFileSync(path, 'utf8'), options)
+}
+
+/** 判断错误是否来自「日志版本高于当前程序」；索引侧据此归为 failed。 */
+export function isSessionFormatUnsupportedError(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith('SESSION_FORMAT_UNSUPPORTED:')
+}
+
+/**
+ * 把当前版本的事件折叠成轮次。
+ *
+ * 遍历时维护一个 `visible` 序列：普通事件追加，`turn/branch` 把尾部截掉。
+ * 这样多次回退、回退后再发新消息都能自然叠加，不需要递归回溯。
+ *
+ * 只有 `turn/start` 没有 `turn/end` 的轮次（进程在运行中死了）会被补成
+ * `interrupted` 而非丢弃：丢掉它等于让用户发过的那句话在重启后消失。
+ * 补的是**读模型**，不往日志里写任何事件：日志层无法区分“这轮还在跑”
+ * 和“这轮已经死了”，只有调用方知道，所以是否当成中断由 `activeSession`
+ * 决定。
+ */
+export function foldSessionEvents(
+  events: SessionEvent[],
+  options: ReadSessionOptions,
+): { turns: TurnRecord[]; branched: boolean } {
+  const starts = new Map<
+    string,
+    {
+      input: string
+      attachments?: AttachmentInfo[]
+      pickedElements?: PickedElementRef[]
+      quotes?: SelectionQuote[]
+      modelId?: string
+      advisor?: { expertName: string; advice: string }
+      source?: 'worker' | 'schedule'
+      at: number
+    }
+  >()
+  const ends = new Map<string, Omit<TurnEndEvent, 'type' | 'turnId'>>()
+  const reverted = new Map<string, Set<string>>()
+  /** turnId → 异常退出后由写入日志补回的改动。 */
+  const recovered = new Map<string, ChangedFile[]>()
+  /** turnId → 这轮里结算过的交互（审批 / 提问）。 */
+  const interactions = new Map<string, TurnInteraction[]>()
+  /** 当前分支上的轮次（按发生顺序）。 */
+  const visible: string[] = []
+  const seen = new Set<string>()
+  let branched = false
+
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      starts.set(event.turnId, {
+        input: event.input,
+        ...(event.attachments ? { attachments: event.attachments } : {}),
+        ...(event.pickedElements ? { pickedElements: event.pickedElements } : {}),
+        ...(event.quotes ? { quotes: event.quotes } : {}),
+        ...(event.modelId ? { modelId: event.modelId } : {}),
+        ...(event.advisor ? { advisor: event.advisor } : {}),
+        ...(event.source ? { source: event.source } : {}),
+        at: event.at,
+      })
+      // A turn appears on the branch when it starts, even if its end event is
+      // still pending (the pane shows it as running).
+      if (!seen.has(event.turnId)) {
+        seen.add(event.turnId)
+        visible.push(event.turnId)
+      }
+    } else if (event.type === 'turn/end') {
+      ends.set(event.turnId, {
+        text: event.text,
+        status: event.status,
+        changes: event.changes,
+        steps: event.steps,
+        ...(Array.isArray(event.deliverables) && event.deliverables.length > 0
+          ? { deliverables: event.deliverables }
+          : {}),
+        ...(event.usage ? { usage: event.usage } : {}),
+        ...(typeof event.startedAt === 'number' ? { startedAt: event.startedAt } : {}),
+        ...(typeof event.durationMs === 'number' ? { durationMs: event.durationMs } : {}),
+        ...(typeof event.thinkingChars === 'number' ? { thinkingChars: event.thinkingChars } : {}),
+        ...(event.thinkingTruncated ? { thinkingTruncated: true } : {}),
+        ...(event.thinkingRedacted ? { thinkingRedacted: true } : {}),
+        ...(typeof event.piLeafId === 'string' ? { piLeafId: event.piLeafId } : {}),
+        ...(typeof event.piLeafIdBefore === 'string'
+          ? { piLeafIdBefore: event.piLeafIdBefore }
+          : {}),
+        at: event.at,
+      })
+    } else if (event.type === 'turn/revert') {
+      const set = reverted.get(event.turnId) ?? new Set<string>()
+      set.add(event.path)
+      reverted.set(event.turnId, set)
+    } else if (event.type === 'turn/recovered-change') {
+      const list = recovered.get(event.turnId) ?? []
+      list.push(event.change)
+      recovered.set(event.turnId, list)
+    } else if (event.type === 'interaction/settled') {
+      const list = interactions.get(event.turnId) ?? []
+      list.push({
+        id: event.interactionId,
+        kind: event.kind,
+        verdict: event.verdict,
+        source: event.source,
+        ...(event.tool ? { tool: event.tool } : {}),
+        ...(event.ruleId ? { ruleId: event.ruleId } : {}),
+        ...(event.ruleTitle ? { ruleTitle: event.ruleTitle } : {}),
+        ...(event.plan ? { plan: event.plan } : {}),
+        ...(event.answers && event.answers.length > 0 ? { answers: event.answers } : {}),
+        ...(event.remoteDevice ? { remoteDevice: event.remoteDevice } : {}),
+        ...(typeof event.waitedMs === 'number' ? { waitedMs: event.waitedMs } : {}),
+        at: event.at,
+      })
+      interactions.set(event.turnId, list)
+    } else if (event.type === 'turn/branch') {
+      branched = true
+      if (options.includeHidden) continue
+      if (event.fromTurnId === null) {
+        visible.length = 0
+        continue
+      }
+      const index = visible.indexOf(event.fromTurnId)
+      // 目标不在当前分支上（日志被手改、或引用了已回退的轮次）：忽略这条
+      // 分支事件，宁可少截也不要把用户看得见的对话误删。
+      if (index >= 0) visible.length = index + 1
+    }
+  }
+
+  const turns: TurnRecord[] = []
+
+  /** Interactions survive an unfinished turn too: a crash does not undo a decision. */
+  const withInteractions = (turnId: string): { interactions?: TurnInteraction[] } => {
+    const list = interactions.get(turnId)
+    return list && list.length > 0 ? { interactions: list } : {}
+  }
+
+  for (const turnId of visible) {
+    const end = ends.get(turnId)
+    const start = starts.get(turnId)
+    // A turn with no end event either is still running or died with the
+    // process. Report the latter as interrupted instead of hiding the user's
+    // own message; a session with a live run keeps its turn out of history
+    // because the live event stream is already rendering it.
+    if (!end) {
+      if (options.activeSession || !start) continue
+      turns.push({
+        id: turnId,
+        input: start.input,
+        attachments: start.attachments ?? [],
+        ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
+        ...(start.quotes ? { quotes: start.quotes } : {}),
+        ...(start.modelId ? { modelId: start.modelId } : {}),
+        ...(start.advisor ? { advisor: start.advisor } : {}),
+        ...(start.source ? { source: start.source } : {}),
+        text: '',
+        status: 'interrupted',
+        changes: recovered.get(turnId) ?? [],
+        steps: [],
+        startedAt: start.at,
+        // When it died is unknowable; reusing the start keeps the span at zero
+        // instead of inventing a duration.
+        finishedAt: start.at,
+        ...withInteractions(turnId),
+      })
+      continue
+    }
+    const revertedPaths = reverted.get(turnId) ?? new Set<string>()
+    const endChanges = Array.isArray(end.changes) ? end.changes : []
+    const knownPaths = new Set(endChanges.map((change) => change.path))
+    const changes = [
+      ...endChanges,
+      ...(recovered.get(turnId) ?? []).filter((change) => !knownPaths.has(change.path)),
+    ].map((change) => ({
+      ...change,
+      reverted: revertedPaths.has(change.path) ? true : change.reverted,
+    }))
+    // Prefer the runtime's own stamp so `startedAt + durationMs` stays
+    // self-consistent; legacy events only have the turn/start stamp.
+    const startedAt = end.startedAt ?? start?.at
+    // A turn logged without turn/start has no measurable start: report no
+    // duration instead of a misleading 0 ms.
+    const durationMs =
+      typeof end.durationMs === 'number'
+        ? end.durationMs
+        : startedAt !== undefined
+          ? Math.max(0, end.at - startedAt)
+          : undefined
+    turns.push({
+      id: turnId,
+      input: start?.input ?? '',
+      attachments: start?.attachments ?? [],
+      ...(start?.pickedElements ? { pickedElements: start.pickedElements } : {}),
+      ...(start?.quotes ? { quotes: start.quotes } : {}),
+      ...(start?.modelId ? { modelId: start.modelId } : {}),
+      ...(start?.advisor ? { advisor: start.advisor } : {}),
+      ...(start?.source ? { source: start.source } : {}),
+      text: end.text,
+      status: end.status,
+      changes,
+      steps: Array.isArray(end.steps) ? end.steps : [],
+      ...(end.deliverables ? { deliverables: end.deliverables } : {}),
+      ...(end.usage ? { usage: end.usage } : {}),
+      startedAt: startedAt ?? end.at,
+      finishedAt: end.at,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(typeof end.thinkingChars === 'number' ? { thinkingChars: end.thinkingChars } : {}),
+      ...(end.thinkingTruncated ? { thinkingTruncated: true } : {}),
+      ...(end.thinkingRedacted ? { thinkingRedacted: true } : {}),
+      ...(end.piLeafId ? { piLeafId: end.piLeafId } : {}),
+      ...(end.piLeafIdBefore ? { piLeafIdBefore: end.piLeafIdBefore } : {}),
+      ...withInteractions(turnId),
+    })
+  }
+
+  return { turns, branched }
+}
+
 /** 读日志时需要外部告知的事实。 */
 export interface ReadSessionOptions {
   /**
@@ -268,8 +511,26 @@ export interface ReadSessionOptions {
   includeHidden?: boolean
 }
 
+export type SessionLogAppendListener = (sessionId: string) => void
+
 export class SessionLog {
+  private readonly appendListeners = new Set<SessionLogAppendListener>()
+
   constructor(private readonly sessionsDir: string = join(getConfigDir(), 'sessions')) {}
+
+  /**
+   * 订阅事件落盘（turn/start、turn/end、turn/branch、turn/revert、
+   * turn/recovered-change、interaction/settled 全部经 {@link append}）。
+   *
+   * 通知只用于派生缓存失效（搜索索引 touch），监听者异常不影响日志写入；
+   * 返回取消订阅函数。
+   */
+  onAppend(listener: SessionLogAppendListener): () => void {
+    this.appendListeners.add(listener)
+    return () => {
+      this.appendListeners.delete(listener)
+    }
+  }
 
   appendTurnStart(
     sessionId: string,
@@ -459,222 +720,7 @@ export class SessionLog {
    * 而不是返回空列表：空列表会让“读不了”看起来像“没有对话”。
    */
   readSession(sessionId: string, options: ReadSessionOptions = {}): SessionLogView {
-    const path = this.pathFor(sessionId)
-    if (!existsSync(path)) {
-      return { turns: [], branched: false, formatVersion: SESSION_FORMAT_VERSION, damagedLines: 0 }
-    }
-
-    const parsed = parseSessionLog(readFileSync(path, 'utf8'))
-    const events = migrateSessionEvents(parsed)
-    const { turns, branched } = this.foldEvents(events, options)
-    return { turns, branched, formatVersion: parsed.formatVersion, damagedLines: parsed.damagedLines }
-  }
-
-  /**
-   * 把当前版本的事件折叠成轮次。
-   *
-   * 遍历时维护一个 `visible` 序列：普通事件追加，`turn/branch` 把尾部截掉。
-   * 这样多次回退、回退后再发新消息都能自然叠加，不需要递归回溯。
-   *
-   * 只有 `turn/start` 没有 `turn/end` 的轮次（进程在运行中死了）会被补成
-   * `interrupted` 而非丢弃：丢掉它等于让用户发过的那句话在重启后消失。
-   * 补的是**读模型**，不往日志里写任何事件：日志层无法区分“这轮还在跑”
-   * 和“这轮已经死了”，只有调用方知道，所以是否当成中断由 `activeSession`
-   * 决定。
-   */
-  private foldEvents(
-    events: SessionEvent[],
-    options: ReadSessionOptions,
-  ): { turns: TurnRecord[]; branched: boolean } {
-    const starts = new Map<
-      string,
-      {
-        input: string
-        attachments?: AttachmentInfo[]
-        pickedElements?: PickedElementRef[]
-        quotes?: SelectionQuote[]
-        modelId?: string
-        advisor?: { expertName: string; advice: string }
-        source?: 'worker' | 'schedule'
-        at: number
-      }
-    >()
-    const ends = new Map<string, Omit<TurnEndEvent, 'type' | 'turnId'>>()
-    const reverted = new Map<string, Set<string>>()
-    /** turnId → 异常退出后由写入日志补回的改动。 */
-    const recovered = new Map<string, ChangedFile[]>()
-    /** turnId → 这轮里结算过的交互（审批 / 提问）。 */
-    const interactions = new Map<string, TurnInteraction[]>()
-    /** 当前分支上的轮次（按发生顺序）。 */
-    const visible: string[] = []
-    const seen = new Set<string>()
-    let branched = false
-
-    for (const event of events) {
-      if (event.type === 'turn/start') {
-        starts.set(event.turnId, {
-          input: event.input,
-          ...(event.attachments ? { attachments: event.attachments } : {}),
-          ...(event.pickedElements ? { pickedElements: event.pickedElements } : {}),
-          ...(event.quotes ? { quotes: event.quotes } : {}),
-          ...(event.modelId ? { modelId: event.modelId } : {}),
-          ...(event.advisor ? { advisor: event.advisor } : {}),
-          ...(event.source ? { source: event.source } : {}),
-          at: event.at,
-        })
-        // A turn appears on the branch when it starts, even if its end event is
-        // still pending (the pane shows it as running).
-        if (!seen.has(event.turnId)) {
-          seen.add(event.turnId)
-          visible.push(event.turnId)
-        }
-      } else if (event.type === 'turn/end') {
-        ends.set(event.turnId, {
-          text: event.text,
-          status: event.status,
-          changes: event.changes,
-          steps: event.steps,
-          ...(Array.isArray(event.deliverables) && event.deliverables.length > 0
-            ? { deliverables: event.deliverables }
-            : {}),
-          ...(event.usage ? { usage: event.usage } : {}),
-          ...(typeof event.startedAt === 'number' ? { startedAt: event.startedAt } : {}),
-          ...(typeof event.durationMs === 'number' ? { durationMs: event.durationMs } : {}),
-          ...(typeof event.thinkingChars === 'number' ? { thinkingChars: event.thinkingChars } : {}),
-          ...(event.thinkingTruncated ? { thinkingTruncated: true } : {}),
-          ...(event.thinkingRedacted ? { thinkingRedacted: true } : {}),
-          ...(typeof event.piLeafId === 'string' ? { piLeafId: event.piLeafId } : {}),
-          ...(typeof event.piLeafIdBefore === 'string'
-            ? { piLeafIdBefore: event.piLeafIdBefore }
-            : {}),
-          at: event.at,
-        })
-      } else if (event.type === 'turn/revert') {
-        const set = reverted.get(event.turnId) ?? new Set<string>()
-        set.add(event.path)
-        reverted.set(event.turnId, set)
-      } else if (event.type === 'turn/recovered-change') {
-        const list = recovered.get(event.turnId) ?? []
-        list.push(event.change)
-        recovered.set(event.turnId, list)
-      } else if (event.type === 'interaction/settled') {
-        const list = interactions.get(event.turnId) ?? []
-        list.push({
-          id: event.interactionId,
-          kind: event.kind,
-          verdict: event.verdict,
-          source: event.source,
-          ...(event.tool ? { tool: event.tool } : {}),
-          ...(event.ruleId ? { ruleId: event.ruleId } : {}),
-          ...(event.ruleTitle ? { ruleTitle: event.ruleTitle } : {}),
-          ...(event.plan ? { plan: event.plan } : {}),
-          ...(event.answers && event.answers.length > 0 ? { answers: event.answers } : {}),
-          ...(event.remoteDevice ? { remoteDevice: event.remoteDevice } : {}),
-          ...(typeof event.waitedMs === 'number' ? { waitedMs: event.waitedMs } : {}),
-          at: event.at,
-        })
-        interactions.set(event.turnId, list)
-      } else if (event.type === 'turn/branch') {
-        branched = true
-        if (options.includeHidden) continue
-        if (event.fromTurnId === null) {
-          visible.length = 0
-          continue
-        }
-        const index = visible.indexOf(event.fromTurnId)
-        // 目标不在当前分支上（日志被手改、或引用了已回退的轮次）：忽略这条
-        // 分支事件，宁可少截也不要把用户看得见的对话误删。
-        if (index >= 0) visible.length = index + 1
-      }
-    }
-
-    const turns: TurnRecord[] = []
-
-    /** Interactions survive an unfinished turn too: a crash does not undo a decision. */
-    const withInteractions = (turnId: string): { interactions?: TurnInteraction[] } => {
-      const list = interactions.get(turnId)
-      return list && list.length > 0 ? { interactions: list } : {}
-    }
-
-    for (const turnId of visible) {
-      const end = ends.get(turnId)
-      const start = starts.get(turnId)
-      // A turn with no end event either is still running or died with the
-      // process. Report the latter as interrupted instead of hiding the user's
-      // own message; a session with a live run keeps its turn out of history
-      // because the live event stream is already rendering it.
-      if (!end) {
-        if (options.activeSession || !start) continue
-        turns.push({
-          id: turnId,
-          input: start.input,
-          attachments: start.attachments ?? [],
-          ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
-          ...(start.quotes ? { quotes: start.quotes } : {}),
-          ...(start.modelId ? { modelId: start.modelId } : {}),
-          ...(start.advisor ? { advisor: start.advisor } : {}),
-          ...(start.source ? { source: start.source } : {}),
-          text: '',
-          status: 'interrupted',
-          changes: recovered.get(turnId) ?? [],
-          steps: [],
-          startedAt: start.at,
-          // When it died is unknowable; reusing the start keeps the span at zero
-          // instead of inventing a duration.
-          finishedAt: start.at,
-          ...withInteractions(turnId),
-        })
-        continue
-      }
-      const revertedPaths = reverted.get(turnId) ?? new Set<string>()
-      const endChanges = Array.isArray(end.changes) ? end.changes : []
-      const knownPaths = new Set(endChanges.map((change) => change.path))
-      const changes = [
-        ...endChanges,
-        ...(recovered.get(turnId) ?? []).filter((change) => !knownPaths.has(change.path)),
-      ].map((change) => ({
-        ...change,
-        reverted: revertedPaths.has(change.path) ? true : change.reverted,
-      }))
-      // Prefer the runtime's own stamp so `startedAt + durationMs` stays
-      // self-consistent; legacy events only have the turn/start stamp.
-      const startedAt = end.startedAt ?? start?.at
-      // A turn logged without turn/start has no measurable start: report no
-      // duration instead of a misleading 0 ms.
-      const durationMs =
-        typeof end.durationMs === 'number'
-          ? end.durationMs
-          : startedAt !== undefined
-            ? Math.max(0, end.at - startedAt)
-            : undefined
-      turns.push({
-        id: turnId,
-        input: start?.input ?? '',
-        attachments: start?.attachments ?? [],
-        ...(start?.pickedElements ? { pickedElements: start.pickedElements } : {}),
-        ...(start?.quotes ? { quotes: start.quotes } : {}),
-        ...(start?.modelId ? { modelId: start.modelId } : {}),
-        ...(start?.advisor ? { advisor: start.advisor } : {}),
-        ...(start?.source ? { source: start.source } : {}),
-        text: end.text,
-        status: end.status,
-        changes,
-        steps: Array.isArray(end.steps) ? end.steps : [],
-        ...(end.deliverables ? { deliverables: end.deliverables } : {}),
-        ...(end.usage ? { usage: end.usage } : {}),
-        startedAt: startedAt ?? end.at,
-        finishedAt: end.at,
-        ...(durationMs !== undefined ? { durationMs } : {}),
-        ...(typeof end.thinkingChars === 'number' ? { thinkingChars: end.thinkingChars } : {}),
-        ...(end.thinkingTruncated ? { thinkingTruncated: true } : {}),
-        ...(end.thinkingRedacted ? { thinkingRedacted: true } : {}),
-        ...(end.piLeafId ? { piLeafId: end.piLeafId } : {}),
-        ...(end.piLeafIdBefore ? { piLeafIdBefore: end.piLeafIdBefore } : {}),
-        ...withInteractions(turnId),
-      })
-    }
-
-    return { turns, branched }
+    return readSessionLogView(this.pathFor(sessionId), options)
   }
 
   /**
@@ -688,6 +734,13 @@ export class SessionLog {
     mkdirSync(dirname(path), { recursive: true })
     this.ensureHeader(path)
     appendFileSync(path, `${JSON.stringify(event)}\n`, 'utf8')
+    for (const listener of [...this.appendListeners]) {
+      try {
+        listener(sessionId)
+      } catch {
+        // 派生缓存失效通知失败不影响日志本身。
+      }
+    }
   }
 
   /** 文件不存在或为空时写入当前格式版本，已有内容一律不动。 */

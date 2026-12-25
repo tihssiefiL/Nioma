@@ -28,6 +28,6 @@ function parseQuery(raw: unknown): UsageQuery {
 export function registerUsageIpc(service: UsageService): void {
   ipcMain.handle(USAGE_IPC.SUMMARY, async (_event, raw: unknown): Promise<UsageSummary> => {
     const query = parseQuery(raw)
-    return service.summary(query)
+    return await service.summary(query)
   })
 }

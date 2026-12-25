@@ -1,13 +1,19 @@
-import {
-  selectionQuoteSourceLabel,
-  type SearchField,
-  type SessionInfo,
-  type SessionSearchHit,
-  type SessionSearchResult,
-  type TurnRecord,
-} from '@nioma/protocol'
+import { selectionQuoteSourceLabel, type SessionSearchResult, type TurnRecord } from '@nioma/protocol'
 import type { ProjectSessionStore } from './project-session-store'
 import type { SessionLog } from './session-log'
+import {
+  HITS_PER_SESSION,
+  HITS_TOTAL_DEFAULT,
+  assembleSearchResult,
+  makeSnippet,
+  searchTurnsFromSource,
+  selectSearchSessions,
+  type SessionDescriptor,
+  type SessionSearchOptions,
+} from './session-search-core'
+
+export { makeSnippet }
+export type { SessionSearchOptions }
 
 /**
  * 会话检索与导出。
@@ -19,35 +25,63 @@ import type { SessionLog } from './session-log'
  *    的东西，比搜不到更糟。
  */
 
-export interface SessionSearchOptions {
-  /** 只搜这个项目；不传表示全部。 */
-  projectId?: string
-  /** 只搜这个模式；不传表示两者都搜。 */
-  mode?: 'agent' | 'chat'
-  /** 总命中上限，默认 60。 */
-  limit?: number
-  /** 每个会话的命中上限，默认 5。 */
-  perSessionLimit?: number
-}
-
 export interface SessionSearchDeps {
   store: ProjectSessionStore
   log: SessionLog
 }
 
-/** 每个会话最多贡献几条命中：再多也是同一个结论反复出现。 */
-const HITS_PER_SESSION = 5
-const HITS_TOTAL_DEFAULT = 60
-/** 片段两侧各保留的字符数。 */
-const SNIPPET_RADIUS = 48
-/** 工具输出只搜前这么多字符：一段 `ls` 或测试日志的尾部没有检索价值。 */
-const TOOL_SCAN_CHARS = 4_000
+/** 搜索索引的最小能力面（`SearchIndexService` 结构上满足；测试可注入假实现）。 */
+export interface SessionSearchIndex {
+  search(input: {
+    query: string
+    options: SessionSearchOptions
+    sessions: readonly SessionDescriptor[]
+  }): Promise<SessionSearchResult | null>
+  /** 日志/轮次变化（分叉等直接写盘后调用）；不传则不通知。 */
+  touch?(sessionId: string): void
+  /** 会话被删除：清索引行并更新成员集；不传则跳过。 */
+  remove?(sessionIds: readonly string[]): void
+}
+
+export interface SessionSearchWithIndexDeps extends SessionSearchDeps {
+  index?: SessionSearchIndex
+}
+
+/**
+ * 搜索入口：索引可用时优先走索引，任何失败（未启用、短查询、超时、报错、
+ * 返回 null）都回退到直接扫描，返回结果与 {@link searchSessions} 逐字段一致。
+ *
+ * 会话快照与扫描路径用同一个 `selectSearchSessions`（过滤 + updatedAt 降序），
+ * 传给索引的只有元数据，不缓存标题等项目信息。
+ */
+export async function searchSessionsWithIndex(
+  deps: SessionSearchWithIndexDeps,
+  query: string,
+  options: SessionSearchOptions = {},
+): Promise<SessionSearchResult> {
+  if (deps.index) {
+    try {
+      const sessions = selectSearchSessions(deps.store.listAllSessions(), options).map((session) => ({
+        id: session.id,
+        title: session.title,
+        projectId: session.projectId,
+        mode: session.mode,
+      }))
+      const result = await deps.index.search({ query, options, sessions })
+      if (result) return result
+    } catch {
+      // 索引失败不影响功能：回退现有扫描。
+    }
+  }
+  return searchSessions(deps, query, options)
+}
 
 /**
  * 在所有会话的当前分支里做大小写不敏感的子串检索。
  *
  * 刻意简单：逐文件读 JSONL、逐轮匹配。几十个会话量级完全够用；上千会话时
- * 再评估索引，而不是现在就引入一套需要同步维护的 FTS。
+ * 由 P1 加密索引（SearchIndexService）提供候选，但截断、排序与片段仍共用
+ * `session-search-core.ts` 的同一套纯函数，保证两条路径逐字段一致。
  */
 export function searchSessions(
   deps: SessionSearchDeps,
@@ -55,120 +89,27 @@ export function searchSessions(
   options: SessionSearchOptions = {},
 ): SessionSearchResult {
   const needle = query.trim().toLowerCase()
-  const limit = options.limit ?? HITS_TOTAL_DEFAULT
-  const perSessionLimit = options.perSessionLimit ?? HITS_PER_SESSION
   if (!needle) return { hits: [], scanned: 0, skipped: 0, truncated: false }
 
-  const sessions = deps.store
-    .listAllSessions()
-    .filter((session) => !options.mode || session.mode === options.mode)
-    .filter((session) => !options.projectId || session.projectId === options.projectId)
-    .sort((a, b) => b.updatedAt - a.updatedAt)
+  const limit = options.limit ?? HITS_TOTAL_DEFAULT
+  const perSessionLimit = options.perSessionLimit ?? HITS_PER_SESSION
+  const sessions = selectSearchSessions(deps.store.listAllSessions(), options)
 
-  const hits: SessionSearchHit[] = []
-  let scanned = 0
-  let skipped = 0
-  let truncated = false
-
-  for (const session of sessions) {
-    if (hits.length >= limit) {
-      truncated = true
-      break
-    }
-
-    let turns: TurnRecord[]
-    try {
-      turns = deps.log.readTurns(session.id)
-    } catch {
-      // 一份读不动的日志不该让整次搜索失败，但必须让它可见。
-      skipped += 1
-      continue
-    }
-    scanned += 1
-
-    const found = searchTurns(session, turns, needle, perSessionLimit)
-    if (found.truncated) truncated = true
-    for (const hit of found.hits) {
-      if (hits.length >= limit) {
-        truncated = true
-        break
+  return assembleSearchResult(
+    sessions,
+    (session) => {
+      let turns
+      try {
+        turns = deps.log.readTurns(session.id)
+      } catch {
+        // 一份读不动的日志不该让整次搜索失败，但必须让它可见。
+        return { kind: 'skipped' as const }
       }
-      hits.push(hit)
-    }
-  }
-
-  return { hits, scanned, skipped, truncated }
-}
-
-/** 单会话匹配：用户输入、最终回答、工具输出的前若干字符。 */
-function searchTurns(
-  session: SessionInfo,
-  turns: readonly TurnRecord[],
-  needle: string,
-  max: number,
-): { hits: SessionSearchHit[]; truncated: boolean } {
-  const hits: SessionSearchHit[] = []
-  let truncated = false
-
-  outer: for (const [index, turn] of turns.entries()) {
-    const candidates: Array<{ field: SearchField; text: string }> = [
-      { field: 'user', text: turn.input },
-      { field: 'assistant', text: turn.text },
-      ...turn.steps.flatMap((step) =>
-        typeof step.output === 'string' && step.output
-          ? [{ field: 'tool' as const, text: step.output.slice(0, TOOL_SCAN_CHARS) }]
-          : [],
-      ),
-    ]
-
-    for (const candidate of candidates) {
-      const at = candidate.text.toLowerCase().indexOf(needle)
-      if (at < 0) continue
-      if (hits.length >= max) {
-        // 已经达到单会话上限，且还有下一条命中：如实标记截断。
-        truncated = true
-        break outer
-      }
-      const { snippet, matchStart } = makeSnippet(candidate.text, at, needle.length)
-      hits.push({
-        sessionId: session.id,
-        sessionTitle: session.title,
-        projectId: session.projectId,
-        mode: session.mode,
-        turnId: turn.id,
-        field: candidate.field,
-        snippet,
-        matchStart,
-        matchLength: needle.length,
-        turnNumber: index + 1,
-      })
-      // 一条轮次里用户和回答都命中时，先报用户那句：提问比回答更能定位话题。
-      break
-    }
-  }
-
-  return { hits, truncated }
-}
-
-/** 折叠空白后截取匹配点附近的上下文，并换算出片段内的高亮位置。 */
-export function makeSnippet(
-  text: string,
-  index: number,
-  length: number,
-  radius = SNIPPET_RADIUS,
-): { snippet: string; matchStart: number } {
-  const flat = text.replace(/\s+/g, ' ')
-  // 折叠空白会改变坐标，所以按折叠前的窗口重新定位：先取窗口再折叠。
-  const start = Math.max(0, index - radius)
-  const end = Math.min(text.length, index + length + radius)
-  const raw = text.slice(start, end)
-  const snippet = `${start > 0 ? '…' : ''}${raw.replace(/\s+/g, ' ')}${end < text.length ? '…' : ''}`
-
-  // 窗口内部被折叠的空白会让位置前移，用原文前缀单独计算一次。
-  const prefix = text.slice(start, index).replace(/\s+/g, ' ')
-  const matchStart = (start > 0 ? 1 : 0) + prefix.length
-  void flat
-  return { snippet, matchStart }
+      const found = searchTurnsFromSource(session, turns, needle, perSessionLimit)
+      return { kind: 'ok' as const, hits: found.hits, truncated: found.truncated }
+    },
+    { limit },
+  )
 }
 
 /**

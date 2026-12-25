@@ -202,7 +202,10 @@ export interface RemoteServiceDeps {
   ) => unknown
   /** 等待电脑端处理的目录授权请求（只作展示，不允许远程回应）。 */
   hostConfirms?: () => RemoteHostConfirm[]
-  /** 检索电脑上的会话标题与已落盘正文（范围、项目、归档过滤后分页）。 */
+  /**
+   * 检索电脑上的会话标题与已落盘正文（范围、项目、归档过滤后分页）。
+   * 可返回 Promise：电脑端优先走搜索索引，失败时自行回退扫描。
+   */
   searchSessions?: (input: {
     query: string
     scope?: SessionScope
@@ -211,7 +214,7 @@ export interface RemoteServiceDeps {
     includeGeneral: boolean
     offset: number
     limit: number
-  }) => RemoteSessionSearchResult
+  }) => RemoteSessionSearchResult | Promise<RemoteSessionSearchResult>
   /** 会话排队（桌面与手机共用；主进程唯一调度）。 */
   turnQueue?: {
     snapshot(sessionId: string): {
@@ -655,6 +658,7 @@ export class RemoteService {
         throw error
       }
     }
+    if (request?.method === 'sessions/search') return this.handleSearchRpc(raw, peerId)
     if (request?.method !== 'sessions/send') return this.handleRpc(raw, peerId)
     const start = this.now()
     try {
@@ -852,8 +856,6 @@ export class RemoteService {
         return this.setConversationModel(envelope.params)
       case 'sessions/enqueue':
         return this.enqueueConversation(envelope.params)
-      case 'sessions/search':
-        return this.searchConversations(envelope.params)
       case 'sessions/setTools':
         return this.setConversationTools(envelope.params)
       case 'sessions/stop':
@@ -1123,8 +1125,48 @@ export class RemoteService {
     return this.requireConversationAfter(sessionId)
   }
 
+  /**
+   * `sessions/search` 的异步分派：`searchSessions` 依赖可返回 Promise（电脑端
+   * 优先走搜索索引），不能放进同步的 `handleRpc`。鉴权、开关校验与诊断记录
+   * 与 `handleRpc` 保持一致。
+   */
+  private async handleSearchRpc(raw: unknown, peerId?: string): Promise<RemoteRpcResponse> {
+    const startedAt = this.now()
+    const input = (raw ?? {}) as Record<string, unknown>
+    const method = typeof input.method === 'string' ? input.method.slice(0, 64) : 'unknown'
+    const deviceId = typeof input.deviceId === 'string' ? input.deviceId.slice(0, 128) : undefined
+    const device = deviceId ? { deviceId, ...this.deviceNameOf(deviceId) } : {}
+    try {
+      const envelope = this.parseEnvelope(raw)
+      this.authenticateDevice(envelope, peerId)
+      if (!this.deps.configStore.getConfig().enabled) throw new RemoteError('REMOTE_DISABLED')
+      const result = await this.searchConversations(envelope.params)
+      this.recordDiagnostic({
+        at: startedAt,
+        method,
+        ok: true,
+        ...device,
+        durationMs: Math.max(0, this.now() - startedAt),
+      })
+      return { ok: true, result }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const code = error instanceof RemoteError ? error.code : errorCodeOf(message)
+      this.recordDiagnostic({
+        at: startedAt,
+        method,
+        ok: false,
+        ...device,
+        errorCode: code,
+        errorMessage: message.slice(0, 200),
+        durationMs: Math.max(0, this.now() - startedAt),
+      })
+      return { ok: false, error: { code, message } }
+    }
+  }
+
   /** 会话搜索：只搜该设备可访问的会话标题与已落盘正文，按范围/项目/归档过滤并分页。 */
-  private searchConversations(params: unknown): RemoteSessionSearchResult {
+  private async searchConversations(params: unknown): Promise<RemoteSessionSearchResult> {
     const search = this.deps.searchSessions
     if (!search) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
     const input = (params ?? {}) as Partial<RemoteSessionSearchParams>

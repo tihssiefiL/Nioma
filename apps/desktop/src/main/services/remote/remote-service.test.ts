@@ -141,6 +141,7 @@ function makeService(
     models?: import('./remote-service').RemoteServiceDeps['models']
     setSessionModel?: import('./remote-service').RemoteServiceDeps['setSessionModel']
     turnQueue?: import('./remote-service').RemoteServiceDeps['turnQueue']
+    searchSessions?: import('./remote-service').RemoteServiceDeps['searchSessions']
   } = {},
 ) {
   dir = mkdtempSync(join(tmpdir(), 'nioma-remote-test-'))
@@ -202,6 +203,7 @@ function makeService(
     ...(options.models ? { models: options.models } : {}),
     ...(options.setSessionModel ? { setSessionModel: options.setSessionModel } : {}),
     ...(options.turnQueue ? { turnQueue: options.turnQueue } : {}),
+    ...(options.searchSessions ? { searchSessions: options.searchSessions } : {}),
     hostname: () => options.hostname ?? 'studio-mac.local',
     ...(options.now ? { now: options.now } : {}),
   })
@@ -2972,5 +2974,86 @@ describe('queue state gates model/tools and dedupes by real queue (review fixes)
     } finally {
       rig.cleanup()
     }
+  })
+})
+
+describe('remote session search (async index path)', () => {
+  const searchItem = {
+    sessionId: 's1',
+    title: '会话标题',
+    scope: 'project' as const,
+    projectId: 'p1',
+    turnId: 't1',
+    snippet: '命中片段',
+    updatedAt: 1,
+  }
+
+  function signedSearch(
+    service: RemoteService,
+    key: ReturnType<typeof phoneKeyPair>,
+    deviceId: string,
+    params: Record<string, unknown>,
+  ) {
+    const payload = {
+      requestId: `search-${Math.random().toString(36).slice(2, 8)}`,
+      deviceId,
+      method: 'sessions/search' as const,
+      params,
+      issuedAt: Date.now(),
+    }
+    return service.handleHttpRpc({
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
+      ...payload,
+      signature: key.sign(remoteSigningPayload(payload)),
+    })
+  }
+
+  it('awaits an async searchSessions dependency through handleHttpRpc', async () => {
+    const calls: unknown[] = []
+    const result = { items: [searchItem] }
+    const { service } = makeService({
+      searchSessions: async (input) => {
+        calls.push(input)
+        return result
+      },
+    })
+    const { key, deviceId } = pairDevice(service)
+    service.saveConfig({ enabled: true })
+
+    const response = await signedSearch(service, key, deviceId, { query: '  缓存  ', limit: 99 })
+    expect(response).toEqual({ ok: true, result })
+    expect(calls).toEqual([
+      { query: '缓存', archived: 'active', includeGeneral: false, offset: 0, limit: 50 },
+    ])
+  })
+
+  it('still supports a synchronous searchSessions result and reports async errors', async () => {
+    const sync = makeService({ searchSessions: () => ({ items: [] }) })
+    const syncDevice = pairDevice(sync.service)
+    sync.service.saveConfig({ enabled: true })
+    await expect(
+      signedSearch(sync.service, syncDevice.key, syncDevice.deviceId, { query: '缓存' }),
+    ).resolves.toEqual({ ok: true, result: { items: [] } })
+
+    const failing = makeService({
+      searchSessions: async () => {
+        throw new Error('index exploded')
+      },
+    })
+    const failDevice = pairDevice(failing.service)
+    failing.service.saveConfig({ enabled: true })
+    const failed = await signedSearch(failing.service, failDevice.key, failDevice.deviceId, {
+      query: '缓存',
+    })
+    expect(failed).toMatchObject({ ok: false, error: { message: 'index exploded' } })
+
+    // 参数校验（空 query）在异步路径里同样拒绝并记录诊断。
+    const invalid = await signedSearch(
+      sync.service,
+      syncDevice.key,
+      syncDevice.deviceId,
+      { query: '   ' },
+    )
+    expect(invalid).toMatchObject({ ok: false, error: { code: 'REMOTE_INVALID_INPUT' } })
   })
 })

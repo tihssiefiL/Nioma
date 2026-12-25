@@ -63,7 +63,9 @@ import { RemoteInteractionStore } from './services/remote/remote-interaction-sto
 import { RemoteIdentityStore } from './services/remote/remote-identity'
 import { RemoteService } from './services/remote/remote-service'
 import { TurnQueueService } from './services/turn-queue'
-import { searchSessions } from './services/session-search'
+import { searchSessionsWithIndex } from './services/session-search'
+import { SearchIndexService } from './services/search-index-service'
+import { registerSearchIndexIpc } from './ipc/search-index'
 import { buildRemoteSearchResult } from './services/remote/remote-search'
 import { hydrateLastRuns } from './services/remote/last-run'
 import { remoteSessionVisibility, remoteToolsLockedReason } from './services/remote/remote-session-scope'
@@ -455,12 +457,32 @@ app.whenReady().then(() => {
   const channelService = new ChannelService(secretStore)
   const projectStore = new ProjectSessionStore()
   const sessionLog = new SessionLog()
+  // P1 可重建搜索索引（派生缓存）：系统保护就绪后启动，任何失败静默回退
+  // 既有扫描与账本聚合，不阻塞启动。主进程只发消息，不碰数据库驱动。
+  const indexService = new SearchIndexService({
+    protection: electronSafeStorage,
+    sessionIds: () => projectStore.listAllSessions().map((session) => session.id),
+  })
+  // 所有经 SessionLog.append 落盘的事件（含回退/恢复/交互）都让索引失效（服务内防抖）。
+  sessionLog.onAppend((sessionId) => indexService.touch(sessionId))
+  // 密钥/系统保护就绪才启动（并拉一次成员同步）：保护不可用期间搜索/用量走原路径。
+  // 首次启动、重试解锁（secretStore.subscribe 状态变为 available）都走这里；重复调用幂等。
+  const syncIndex = (): void => {
+    if (!secretStore.getStatus().available) return
+    indexService.start()
+    indexService.sync()
+  }
+  syncIndex()
+  secretStore.subscribe((status) => {
+    if (status.available) syncIndex()
+  })
   // 用量账本：run.finished 记账 + 老会话回填，供设置页统计查询。放在这里
   // 以便 git 辅助调用等更早创建的服务也能注入记账回调。
   const usageService = new UsageService({
     store: projectStore,
     channels: channelService,
     log: sessionLog,
+    searchIndex: indexService,
   })
   // 异常退出后把已成功写入磁盘、但没赶在 turn/end 记下的改动补回轮次。
   recoverWriteJournals(join(getConfigDir(), 'backups'), sessionLog)
@@ -1082,6 +1104,8 @@ app.whenReady().then(() => {
         sessionId,
       )
       if (result.removed.length > 0) pushToRenderers(SESSION_PUSH.REMOVED, result)
+      // 手机删会话与桌面 REMOVE 同一套级联：同步清掉这些会话的索引行。
+      indexService.remove(result.removed)
       return result
     },
     renameProject: (projectId, name) => {
@@ -1276,11 +1300,14 @@ app.whenReady().then(() => {
       return turnQueue
     },
     // 会话搜索：只返回该设备可见（同一判定函数）的会话命中；标题与正文都搜。
-    searchSessions: (input) => {
-      const hits = searchSessions({ store: projectStore, log: sessionLog }, input.query, {
-        limit: 500,
-        perSessionLimit: 4,
-      }).hits.map((hit) => ({
+    // 索引可用时优先走索引（与 searchSessions 逐字段一致），失败/未启用回退原扫描。
+    searchSessions: async (input) => {
+      const result = await searchSessionsWithIndex(
+        { store: projectStore, log: sessionLog, index: indexService },
+        input.query,
+        { limit: 500, perSessionLimit: 4 },
+      )
+      const hits = result.hits.map((hit) => ({
         sessionId: hit.sessionId,
         sessionTitle: hit.sessionTitle,
         ...(hit.turnId ? { turnId: hit.turnId } : {}),
@@ -1792,7 +1819,16 @@ app.whenReady().then(() => {
     broadcastResult: (result) => pushToRenderers(TERMINAL_IPC.COORDINATOR_RESULT, result),
     projectName: (id) => projectStore.getProject(id)?.name,
   })
-  registerProjectIpc(projectStore, () => projectWatcher.sync(projectStore.listProjects()), terminalCoordinator)
+  registerProjectIpc(
+    projectStore,
+    () => projectWatcher.sync(projectStore.listProjects()),
+    terminalCoordinator,
+    (removedSessionIds) => {
+      // 项目移除会一并移除名下会话：清索引行并同步成员集。
+      indexService.remove(removedSessionIds)
+      indexService.sync()
+    },
+  )
   registerTerminalIpc(terminalService, terminalCoordinator, (focused, contents) => {
     if (contents.isDestroyed()) return
     if (terminalFocused === focused) return
@@ -1825,9 +1861,14 @@ app.whenReady().then(() => {
   )
   registerStoreRecoveryIpc(
     projectStore,
-    () => projectWatcher.sync(projectStore.listProjects()),
+    () => {
+      projectWatcher.sync(projectStore.listProjects())
+      // 备份还原 / 索引重建后成员集可能变化：重新同步索引。
+      indexService.sync()
+    },
     () => {
       terminalService.invalidateStale()
+      indexService.sync()
     },
   )
 
@@ -1849,6 +1890,15 @@ app.whenReady().then(() => {
       }
       await terminalService.dispose().catch(() => undefined)
       await runtime.stop().catch(() => undefined)
+      // 索引 worker 置 clean_shutdown 后退出；超时/失败都不阻塞退出。
+      let indexStopTimer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        indexService.stop().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          indexStopTimer = setTimeout(resolve, 2000)
+        }),
+      ])
+      if (indexStopTimer) clearTimeout(indexStopTimer)
       pageService.disposeAll()
       quitCleanupDone = true
       app.quit()
@@ -1882,6 +1932,8 @@ app.whenReady().then(() => {
     (sessionId) => remoteService?.conversationChanged(sessionId),
     // 有排队消息（含暂停）同样禁止切换工具开关。
     (sessionId) => turnQueue?.hasPending(sessionId) === true,
+    // P1 搜索索引：检索优先走索引、分叉/删除同步失效。
+    indexService,
   )
   // 定时任务：只在应用运行时触发，触发的是普通 Agent 轮次（授权仍来自项目）。
   const scheduler = new Scheduler({
@@ -1952,6 +2004,7 @@ app.whenReady().then(() => {
     })
   })
 
+  registerSearchIndexIpc(indexService)
   registerUsageIpc(usageService)
   registerDiskIpc(projectStore)
   registerFileIpc(projectStore, fileService)

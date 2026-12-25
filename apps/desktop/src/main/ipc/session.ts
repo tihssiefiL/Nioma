@@ -35,7 +35,9 @@ import type {
   TodoItem,
 } from '@nioma/protocol'
 import type { SessionLog } from '../services/session-log'
-import { exportSessionJson, exportSessionMarkdown, searchSessions } from '../services/session-search'
+import { exportSessionJson, exportSessionMarkdown, searchSessionsWithIndex } from '../services/session-search'
+import type { SessionSearchIndex } from '../services/session-search'
+import type { SessionSearchOptions } from '../services/session-search-core'
 import type { ProjectTodoStore } from '../services/project-todo-store'
 import type { SessionTaskStore } from '../services/session-task-store'
 import { RevertService } from '../services/revert-service'
@@ -126,6 +128,8 @@ export function registerSessionIpc(
   onSessionToolsChanged?: (sessionId: string) => void,
   /** 会话排队里是否还有未发出的消息（含暂停状态）：与运行中一样禁止切换工具。 */
   hasQueued?: (sessionId: string) => boolean,
+  /** P1 搜索索引（可选）：命中走索引、失败回退扫描；分叉/删除同步失效。 */
+  searchIndex?: SessionSearchIndex,
 ): void {
   /** Server names a session choice may point at, for pruning removed servers. */
   const knownMcpServers = (): string[] => mcpStore?.list().map((server) => server.name) ?? []
@@ -449,10 +453,11 @@ export function registerSessionIpc(
   )
 
   // 检索：只搜当前分支，命中带上轮次与片段，界面负责跳转与高亮。
-  ipcMain.handle(SESSION_IPC.SEARCH, (_event, input: unknown): SessionSearchResult => {
+  // 索引可用时优先走索引；未启用/短查询/失败/返回 null 时回退到直接扫描。
+  ipcMain.handle(SESSION_IPC.SEARCH, async (_event, input: unknown): Promise<SessionSearchResult> => {
     const record = (input ?? {}) as Partial<SessionSearchQuery>
     const query = typeof record.query === 'string' ? record.query.slice(0, 200) : ''
-    return searchSessions({ store, log: sessionLog }, query, {
+    const options: SessionSearchOptions = {
       ...(typeof record.projectId === 'string' && record.projectId
         ? { projectId: record.projectId }
         : {}),
@@ -463,7 +468,16 @@ export function registerSessionIpc(
       ...(typeof record.perSessionLimit === 'number'
         ? { perSessionLimit: Math.max(1, Math.min(100, Math.trunc(record.perSessionLimit))) }
         : {}),
-    })
+    }
+    return searchSessionsWithIndex(
+      {
+        store,
+        log: sessionLog,
+        ...(searchIndex ? { index: searchIndex } : {}),
+      },
+      query,
+      options,
+    )
   })
 
   // 导出：内容在本地生成，落盘走系统保存对话框；取消不算错误。
@@ -528,6 +542,8 @@ export function registerSessionIpc(
       id,
     )
     pushSessionRemoved(result.removed)
+    // 已删会话的索引行立即清掉；查询期也按当前成员过滤一次。
+    searchIndex?.remove?.(result.removed)
     return result
   })
 
@@ -546,7 +562,10 @@ export function registerSessionIpc(
     async (_event, input: unknown): Promise<SessionInfo> => {
       const request = assertForkInput(input)
       if (!runtime) throw new Error('会话分叉未启用')
-      return forkSession({ store, sessionLog, runtime }, request)
+      const forked = await forkSession({ store, sessionLog, runtime }, request)
+      // 分叉目录由复制直接写盘、不走 SessionLog.append：单独通知索引重建。
+      searchIndex?.touch?.(forked.id)
+      return forked
     },
   )
 

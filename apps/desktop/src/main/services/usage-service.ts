@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import type { SessionInfo, UsageQuery, UsageSource, UsageSummary } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 import type { SessionLog } from './session-log'
+import type { UsageLabels } from './search-index/messages'
 import { aggregateUsage } from './usage-aggregate'
 import {
   UsageLedger,
@@ -25,12 +26,19 @@ export interface UsageChannelSource {
   list(): ReadonlyArray<{ id: string; label: string }>
 }
 
+/** 用量索引的最小能力面（`SearchIndexService` 结构上满足；测试可注入假实现）。 */
+export interface UsageIndexSource {
+  usageSummary(input: { query: UsageQuery; labels: UsageLabels }): Promise<UsageSummary | null>
+}
+
 export interface UsageServiceOptions {
   ledger?: UsageLedger
   /** 老会话日志目录；缺省与 SessionLog 一致。 */
   sessionsDir?: string
   store: UsageProjectStore
   channels?: UsageChannelSource
+  /** 可重建的用量索引（P1）：不可用/失败时静默回退账本聚合。 */
+  searchIndex?: UsageIndexSource
   now?: () => number
 }
 
@@ -45,6 +53,7 @@ export class UsageService {
   private readonly now: () => number
   private readonly store: UsageProjectStore
   private readonly channels?: UsageChannelSource
+  private readonly searchIndex?: UsageIndexSource
   private readonly sessionsDir: string
   private readonly log: SessionLog
 
@@ -57,6 +66,7 @@ export class UsageService {
     this.now = options.now ?? (() => Date.now())
     this.store = options.store
     this.channels = options.channels
+    this.searchIndex = options.searchIndex
     this.sessionsDir = options.sessionsDir ?? join(getConfigDir(), 'sessions')
     this.log = options.log
   }
@@ -157,17 +167,37 @@ export class UsageService {
     this.ledger.markBackfilled(this.now())
   }
 
-  summary(query: UsageQuery): UsageSummary {
+  /**
+   * 统计摘要：先按现有逻辑回填账本，再优先走索引（worker 内复用
+   * `parseUsageLedgerLine` 与 `aggregateUsage`）；索引不可用/失败/返回 null
+   * 时回退读取账本就地聚合。两条路径结果逐字段一致。
+   */
+  async summary(query: UsageQuery): Promise<UsageSummary> {
     this.ensureBackfilled()
-    const entries = this.ledger.readAll()
-    const channelNames = new Map(
-      (this.channels?.list() ?? []).map((channel) => [channel.id, channel.label]),
-    )
+    const channelList = this.channels?.list() ?? []
+    const channelNames = new Map(channelList.map((channel) => [channel.id, channel.label]))
     const projectNames = new Map<string, string>()
     for (const session of this.store.listAllSessions()) {
       const project = this.store.getProject(session.projectId)
       if (project) projectNames.set(project.id, project.name)
     }
+
+    if (this.searchIndex) {
+      try {
+        const summary = await this.searchIndex.usageSummary({
+          query,
+          labels: {
+            channels: channelList.map((channel) => ({ id: channel.id, label: channel.label })),
+            projects: [...projectNames].map(([id, name]) => ({ id, name })),
+          },
+        })
+        if (summary) return summary
+      } catch {
+        // 索引失败不影响统计：回退读取账本聚合。
+      }
+    }
+
+    const entries = this.ledger.readAll()
     return aggregateUsage(entries, query, {
       labelFor: (kind, key) => {
         if (kind === 'channel') return channelNames.get(key)
