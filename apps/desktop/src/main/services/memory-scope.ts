@@ -169,18 +169,51 @@ export function dedupeTextsFor(
 
 /**
  * 明确表达「跨项目长期偏好」的表述：只有这些内容才允许由自动推断进入全局记忆。
- * 普通项目规则（「这个项目用 pnpm」「我用 Bun」）不算。
+ *
+ * 规则刻意保守：
+ * - 单独的「全局」不算标记（「全局安装」「全局变量」「全局配置」是技术术语）；
+ * - 带有项目限定的表述（「这个项目」「仅这个项目」「项目 A」等）一律不算全局；
+ * - 全局关键词前面紧跟否定（「不使用所有项目的默认规则」）时也不升级为全局。
  */
-const GLOBAL_PREFERENCE_MARKERS: readonly RegExp[] = [
-  /(?:所有|每个|任何|各个|全部|不同|跨)\s*(?:项目|仓库|工程)/u,
-  /全局/u,
-  /(?:无论|不论|不管)\s*(?:哪个|什么|哪)?\s*项目/u,
-  /(?:称呼我|叫我|我的名字|我叫|我的昵称|我的时区|我的职业|我的邮箱|我的母语)/u,
-  /(?:回复|回答|沟通|交流)(?:语言|方式|风格|偏好)/u,
+const GLOBAL_PROJECT_MARKERS: readonly RegExp[] = [
+  /(?:所有|每个|任何|各个|全部|不同|跨)\s*(?:项目|仓库|工程|代码库)/u,
+  /(?:无论|不论|不管)\s*(?:哪个|什么|哪)?\s*(?:项目|仓库|工程|代码库)/u,
 ]
 
+const GLOBAL_IDENTITY_MARKERS: readonly RegExp[] = [
+  /(?:称呼我|叫我|我的名字|我叫|我的昵称|我的时区|我的职业|我的邮箱|我的母语)/u,
+]
+
+/** 回复 / 沟通偏好：带项目限定时不算全局（「仅这个项目使用中文回复」留在项目里）。 */
+const GLOBAL_STYLE_MARKERS: readonly RegExp[] = [
+  /(?:使用|用)\s*(?:中文|英文|英语|日语|简体中文|繁体中文)\s*(?:回复|回答|交流|沟通)/u,
+  /(?:回复|回答|沟通|交流)\s*(?:语言|方式|风格|偏好)/u,
+]
+
+/** 出现任何项目限定（这个项目、本项目、仅这个项目、项目 A …）就不把这句话当作跨项目偏好。 */
+const PROJECT_LIMITER = /(?:这个|本|该|当前|此|单个|单一|某个)\s*项目|仅(?:在|限|用于|针对|对)?\s*(?:这个|本|该)?\s*项目|只(?:有|限|在|用|针对|对)?\s*(?:这个|本)?\s*项目|项目\s*[A-Za-z0-9_-]+/u
+
+/** 全局标记之前若出现否定（不使用所有项目…），不按全局意图处理。 */
+const NEGATION_PREFIX = /(?:不|别|勿|没|禁止|停止|取消|避免)(?:要|再|用|使用|采用|做|进行)?[^，,。；;]{0,4}$/u
+
+function matchesGlobalMarker(text: string, patterns: readonly RegExp[]): boolean {
+  for (const pattern of patterns) {
+    const match = pattern.exec(text)
+    if (!match) continue
+    const before = text.slice(Math.max(0, match.index - 8), match.index)
+    if (NEGATION_PREFIX.test(before)) continue
+    return true
+  }
+  return false
+}
+
 export function isExplicitGlobalPreference(text: string): boolean {
-  return GLOBAL_PREFERENCE_MARKERS.some((pattern) => pattern.test(text))
+  if (PROJECT_LIMITER.test(text)) return false
+  return (
+    matchesGlobalMarker(text, GLOBAL_PROJECT_MARKERS) ||
+    matchesGlobalMarker(text, GLOBAL_IDENTITY_MARKERS) ||
+    matchesGlobalMarker(text, GLOBAL_STYLE_MARKERS)
+  )
 }
 
 /**

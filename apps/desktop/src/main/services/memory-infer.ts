@@ -8,9 +8,11 @@
  * 归属哪个项目 / 会话 / 全局由 memory-scope 依据可信会话绑定推导。
  */
 
-const MAX_PER_MESSAGE = 2
 const MAX_TEXT_LENGTH = 120
 const MIN_TEXT_LENGTH = 4
+
+/** 单条用户消息最多保存的记忆条数（保留既有产品限制）。 */
+export const MAX_INFERRED_PER_MESSAGE = 2
 
 /** Subjects that make "我的X是Y" task-scoped chatter rather than a durable fact. */
 const MINE_ZH_EXCLUDED = new Set([
@@ -157,6 +159,33 @@ function correctionCandidate(line: string): string | null {
 const NEGATION_STOPWORDS = new Set(['了', '它', '这个', '那个', '这样', '那样', '这些', '那些'])
 /** 否定词后紧跟这些字时，抓到的是句子成分（「不要再在这个项目里…」），不是被否定的取值。 */
 const NEGATION_BAD_PREFIX = /^(?:在|把|这|那|它|该|此|一些|任何)/u
+const NEGATION_PATTERN =
+  /(?:不再|不要|别|不用|停止|取消)\s*(?:再)?\s*(?:使用|用|采用|选)?\s*([A-Za-z0-9][\w./+-]*|[\u4e00-\u9fa5]{2,8})/gu
+
+/**
+ * 把一条消息切成互相独立的语句（行、句号、分号、换行）。
+ *
+ * 作用域与纠正只能按语句分别判断：整段消息里出现一次「所有项目」，
+ * 不能把同一条消息里的其他规则也变成全局记忆（P0-2），
+ * 一句里的否定词也不能删掉另一句对应的记忆。
+ */
+export function splitMemoryStatements(input: string): string[] {
+  return input
+    .split(/[\r\n；;。]+/u)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+}
+
+function negatedTermsInStatement(statement: string): string[] {
+  const terms: string[] = []
+  for (const match of statement.matchAll(NEGATION_PATTERN)) {
+    const term = (match[1] ?? '').trim()
+    if (term.length < 2 || NEGATION_STOPWORDS.has(term) || NEGATION_BAD_PREFIX.test(term)) continue
+    if (containsSensitiveSecret(term)) continue
+    terms.push(term)
+  }
+  return [...new Set(terms)]
+}
 
 /**
  * 用户在同一条消息里明确否定的旧取值，例如「不再用 Bun」「别用 pnpm」。
@@ -164,23 +193,55 @@ const NEGATION_BAD_PREFIX = /^(?:在|把|这|那|它|该|此|一些|任何)/u
  */
 export function negatedTerms(input: string): string[] {
   const terms: string[] = []
-  for (const rawLine of input.split(/\r?\n/)) {
-    const line = rawLine.trim()
-    if (!line || isQuestion(line)) continue
-    for (const match of line.matchAll(
-      /(?:不再|不要|别|不用|停止|取消)\s*(?:再)?\s*(?:使用|用|采用|选)?\s*([A-Za-z0-9][\w./+-]*|[\u4e00-\u9fa5]{2,8})/gu,
-    )) {
-      const term = (match[1] ?? '').trim()
-      if (term.length < 2 || NEGATION_STOPWORDS.has(term) || NEGATION_BAD_PREFIX.test(term)) continue
-      if (containsSensitiveSecret(term)) continue
-      terms.push(term)
-    }
+  for (const statement of splitMemoryStatements(input)) {
+    if (isQuestion(statement)) continue
+    terms.push(...negatedTermsInStatement(statement))
   }
   return [...new Set(terms)]
 }
 
+/** 一句用户消息的结构化解析结果：候选文本、否定目标、是否为纠正、是否含敏感信息。 */
+export interface ParsedMemoryStatement {
+  /** 原始语句（行 / 分句）。 */
+  raw: string
+  /** 该句提取出的新规则文本；null 表示没有可保存的新规则。 */
+  candidate: string | null
+  /** 该句否定掉的旧取值（只来自本句）；含敏感信息时为空。 */
+  negated: string[]
+  /** 是否为显式纠正语句（纠正前缀或带持久化开头的「改成/改用」）。 */
+  correction: boolean
+  /** 整句是否含敏感凭据：含敏感内容的句子既不保存也不据此改动记忆。 */
+  sensitive: boolean
+}
+
 /**
- * Extract up to MAX_PER_MESSAGE durable-fact candidates from a user message,
+ * 逐句解析用户消息，作为自动推断的唯一入口。
+ *
+ * 每条语句分别保留自己的候选、否定目标与纠正语义，后续由 memory-scope
+ * 逐条判断作用域、逐条去重、逐条纠正，避免一条候选的作用域/否定影响另一条。
+ */
+export function parseMemoryStatements(input: string): ParsedMemoryStatement[] {
+  const statements: ParsedMemoryStatement[] = []
+  for (const raw of splitMemoryStatements(input)) {
+    if (isQuestion(raw) || looksLikeEphemeralLog(raw)) continue
+    const correctionText = correctionCandidate(raw)
+    const candidate = candidateFor(raw) ?? correctionText
+    const negated = negatedTermsInStatement(raw)
+    if (!candidate && negated.length === 0) continue
+    const sensitive = containsSensitiveSecret(raw)
+    statements.push({
+      raw,
+      candidate: sensitive ? null : candidate,
+      negated: sensitive ? [] : negated,
+      correction: correctionText !== null,
+      sensitive,
+    })
+  }
+  return statements
+}
+
+/**
+ * Extract up to MAX_INFERRED_PER_MESSAGE durable-fact candidates from a user message,
  * deduplicated (normalized) against existing memory texts and each other.
  *
  * `existingTexts` 必须是**同一目标作用域**内已有的条目文本：另一个项目的
@@ -190,21 +251,13 @@ export function inferMemories(input: string, existingTexts: readonly string[]): 
   const seen = new Set(existingTexts.map(normalize))
   const accepted: string[] = []
 
-  for (const rawLine of input.split(/\r?\n/)) {
-    if (accepted.length >= MAX_PER_MESSAGE) break
-    const line = rawLine.trim()
-    if (!line || isQuestion(line)) continue
-    if (looksLikeEphemeralLog(line)) continue
-
-    const candidate = candidateFor(line) ?? correctionCandidate(line)
-    if (!candidate) continue
-    // 敏感凭据与私钥不进入长期记忆，也不出现在任何返回值里。
-    if (containsSensitiveSecret(candidate)) continue
-
-    const key = normalize(candidate)
+  for (const statement of parseMemoryStatements(input)) {
+    if (accepted.length >= MAX_INFERRED_PER_MESSAGE) break
+    if (!statement.candidate) continue
+    const key = normalize(statement.candidate)
     if (seen.has(key)) continue
     seen.add(key)
-    accepted.push(candidate)
+    accepted.push(statement.candidate)
   }
 
   return accepted

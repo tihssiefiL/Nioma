@@ -89,6 +89,17 @@ describe('inference scope resolution', () => {
     expect(scope).toEqual({ kind: 'project', projectId: 'A' })
   })
 
+  it('技术术语「全局安装」与项目限定不被识别为全局偏好', () => {
+    expect(isExplicitGlobalPreference('这个项目不要使用全局安装')).toBe(false)
+    expect(isExplicitGlobalPreference('仅这个项目使用中文回复')).toBe(false)
+    expect(isExplicitGlobalPreference('项目 A 不使用所有项目的默认规则')).toBe(false)
+    expect(isExplicitGlobalPreference('所有项目使用中文')).toBe(true)
+    expect(isExplicitGlobalPreference('无论哪个项目都用中文回复')).toBe(true)
+    expect(resolveInferenceScope('记住：所有项目使用中文', { sessionId: 's', projectId: 'A' })).toEqual({
+      kind: 'global',
+    })
+  })
+
   it('没有项目绑定时退到当前会话，不自动写入全局', () => {
     expect(resolveInferenceScope('记住：以后都用 bun 跑测试', { sessionId: 's' })).toEqual({
       kind: 'session',

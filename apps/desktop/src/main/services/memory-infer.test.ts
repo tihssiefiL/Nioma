@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { containsSensitiveSecret, inferMemories, negatedTerms } from './memory-infer'
+import {
+  containsSensitiveSecret,
+  inferMemories,
+  negatedTerms,
+  parseMemoryStatements,
+  splitMemoryStatements,
+} from './memory-infer'
 
 describe('inferMemories', () => {
   it('captures explicit 记住 statements without the prefix', () => {
@@ -103,5 +109,35 @@ describe('inferMemories — 敏感信息与纠正', () => {
     expect(negatedTerms('不对，项目 A 改成 pnpm，不再用 Bun')).toEqual(['Bun'])
     expect(negatedTerms('记住：不要在这个项目里写死路径')).toEqual([])
     expect(negatedTerms('以后都用 pnpm')).toEqual([])
+  })
+})
+
+describe('parseMemoryStatements — 逐句解析', () => {
+  it('按行、分号、句号切分语句，每条语句独立保留候选与否定目标', () => {
+    expect(splitMemoryStatements('记住：所有项目使用中文；记住：仅项目 A 使用 Bun。')).toEqual([
+      '记住：所有项目使用中文',
+      '记住：仅项目 A 使用 Bun',
+    ])
+    const stmts = parseMemoryStatements('记住：所有项目使用中文\n记住：仅项目 A 使用 Bun')
+    expect(stmts.map((item) => item.candidate)).toEqual(['所有项目使用中文', '仅项目 A 使用 Bun'])
+    expect(stmts.map((item) => item.negated)).toEqual([[], []])
+
+    const correction = parseMemoryStatements('不对，项目 A 改成 pnpm，不再用 Bun')
+    expect(correction).toHaveLength(1)
+    expect(correction[0]).toMatchObject({
+      candidate: '项目 A 使用 pnpm',
+      negated: ['Bun'],
+      correction: true,
+      sensitive: false,
+    })
+  })
+
+  it('含敏感凭据的语句被标记并丢弃候选与否定目标（不影响其他语句）', () => {
+    const stmts = parseMemoryStatements(
+      '记住：所有项目使用中文；记住：我的 key 是 sk-proj-abcdefghijklmnop1234',
+    )
+    expect(stmts).toHaveLength(2)
+    expect(stmts[0]).toMatchObject({ candidate: '所有项目使用中文', sensitive: false })
+    expect(stmts[1]).toMatchObject({ candidate: null, sensitive: true, negated: [] })
   })
 })
