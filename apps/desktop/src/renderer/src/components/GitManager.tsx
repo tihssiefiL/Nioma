@@ -26,6 +26,7 @@ export function GitManager({ project, target, status, branches, log, prefs, clos
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [preview, setPreview] = useState('')
+  const [showLoading, setShowLoading] = useState(false)
   const [conflict, setConflict] = useState<GitConflict | null>(null)
   const [message, setMessage] = useState('')
   const [name, setName] = useState('')
@@ -45,15 +46,15 @@ export function GitManager({ project, target, status, branches, log, prefs, clos
   useEffect(() => {
     let cancelled = false
     async function load() {
-      const data = await api.overview(project)
+      const [data, file] = await Promise.all([
+        api.overview(project),
+        target.path && target.page === '解决冲突' ? api.conflict(project, target.path) : null,
+      ])
       if (cancelled) return
       setInfo(data)
       setFrom((old) => old || data.head)
       setTo((old) => old || data.head)
-      if (target.path && target.page === '解决冲突') {
-        const file = await api.conflict(project, target.path)
-        if (!cancelled) setConflict(file)
-      }
+      setConflict(file)
       if (target.path && target.page === '行历史') {
         const content = await api.inspect(project, { kind: 'blame', path: target.path })
         if (!cancelled) setPreview(content || '没有行历史')
@@ -62,6 +63,14 @@ export function GitManager({ project, target, status, branches, log, prefs, clos
     void load().catch((cause) => { if (!cancelled) setError(formatIpcError(cause)) })
     return () => { cancelled = true }
   }, [api, project, target, version])
+
+  // 快速读取直接显示完整编辑器，慢请求才展示可关闭的等高加载框。
+  const loadingConflict = page === '解决冲突' && !conflict && !error
+  useEffect(() => {
+    if (!loadingConflict) return
+    const timer = window.setTimeout(() => setShowLoading(true), 180)
+    return () => window.clearTimeout(timer)
+  }, [loadingConflict])
 
   async function inspect(input: GitInspection) {
     setBusy(true)
@@ -128,8 +137,9 @@ export function GitManager({ project, target, status, branches, log, prefs, clos
   const refs = log.map((item) => ({ label: item.short + ' · ' + item.subject, value: item.hash }))
   const canUndo = info?.branch && info.head && !status.repo.operation
   const operation = status.repo.operation
+  if (loadingConflict && !showLoading) return null
   const special = page === '解决冲突' || page === '行历史'
-  return <Modal open size="lg" title={special ? page : 'Git 管理 · ' + current}
+  return <Modal open size="lg" className={page === '解决冲突' ? 'git-merge-modal' : ''} title={special ? page : 'Git 管理 · ' + current}
     onClose={() => { if (!busy) close() }} footer={null} showClose={!busy}>
     <div className="git-tools">
       {!special && <div className="git-tools-row">
@@ -144,7 +154,7 @@ export function GitManager({ project, target, status, branches, log, prefs, clos
         {!special && <Button variant="ghost" onClick={() => setPreview('')}>返回列表</Button>}
         <pre className="git-inspection">{preview}</pre>
       </> : info && <>
-        {page === '解决冲突' && conflict && <GitConflictEditor file={conflict} project={project} busy={busy}
+        {page === '解决冲突' && conflict && <GitConflictEditor key={conflict.revision} operation={operation} file={conflict} project={project} busy={busy}
           save={(text) => void act({ kind: 'resolve', path: conflict.path, revision: conflict.revision, text },
             '写入并暂存合并结果？', conflict.path + ' 的工作区内容将被替换为当前预览。', true)} />}
         {page === '验收' && <>

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { conflictParts } from './GitConflictEditor'
+import { conflictParts, mergeBlocks } from './GitConflictEditor'
 import { reviewRows } from './GitReview'
 
 it('finds multiple merge and diff3 conflicts without consuming surrounding lines', () => {
@@ -21,4 +21,31 @@ it('marks only the changed characters of paired lines in both views', () => {
     expect(lines[1]?.range).toEqual([9, 10])
     expect(lines[2]?.range).toEqual([9, 11])
   }
+})
+
+const conflict = {
+  path: 'a', revision: 'r', base: '',
+  ours: 'pre\nlocal\npost\n', theirs: 'pre\nremote\npost\nextra\n',
+  working: 'pre\n<<<<<<< HEAD\nlocal\n=======\nremote\n>>>>>>> branch\npost\nextra\n',
+}
+
+it('keeps the actual side versions and preserves automatic merges in the result', () => {
+  const blocks = mergeBlocks(conflict, false)
+  expect(blocks.map(b => b.left).join('')).toBe(conflict.ours)
+  expect(blocks.map(b => b.right).join('')).toBe(conflict.theirs)
+  expect(blocks[1]).toMatchObject({ left: 'local\n', right: 'remote\n', conflict: true })
+  expect(blocks.map(b => b.conflict ? b.local : b.initial).join('')).toBe('pre\nlocal\npost\nextra\n')
+})
+
+it('puts the replayed commit on the left during rebase', () => {
+  expect(mergeBlocks(conflict, true)[1]).toMatchObject({
+    local: 'remote\n', left: 'remote\n', incoming: 'local\n', right: 'local\n',
+  })
+})
+
+it('aligns an empty side and preserves surrounding CRLF context', () => {
+  const blocks = mergeBlocks({ ...conflict, ours: 'a\r\nb', theirs: 'a\r\nx\r\nb',
+    working: 'a\r\n<<<<<<< HEAD\r\n=======\r\nx\r\n>>>>>>> other\r\nb' }, false)
+  expect(blocks[1]).toMatchObject({ left: '', right: 'x\r\n', local: '', incoming: 'x\r\n' })
+  expect(blocks.map(b => b.initial).join('')).toBe('a\r\nb')
 })

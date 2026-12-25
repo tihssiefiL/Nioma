@@ -125,6 +125,8 @@ export function UiKitPreview(): React.JSX.Element {
           <Button variant="primary">主要按钮</Button>
           <Button variant="danger">危险操作</Button>
           <Button variant="ghost">幽灵按钮</Button>
+          <Button variant="accent">蓝色调按钮</Button>
+          <Button variant="warn">琥珀色调按钮</Button>
           <Button disabled>禁用</Button>
         </div>
       </section>

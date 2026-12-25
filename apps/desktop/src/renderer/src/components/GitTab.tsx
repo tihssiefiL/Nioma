@@ -280,7 +280,7 @@ export function GitTab(): React.JSX.Element {
   const historyScope = useRef(allBranches)
   historyScope.current = allBranches
   const requestId = useRef(0)
-  const load = useCallback(async (): Promise<void> => {
+  const load = useCallback(async (revealConflicts = false): Promise<GitStatus | undefined> => {
     if (!projectId) return
     const request = ++requestId.current
     const next = await window.nioma.git.status(projectId)
@@ -288,6 +288,12 @@ export function GitTab(): React.JSX.Element {
     if (projectIdRef.current !== projectId || request !== requestId.current) return
     publishStatus({ project: projectId, status: next })
     setStatus(next)
+    if (revealConflicts && next.counts.conflicted) {
+      setPage('工作区')
+      setFilter(null)
+      setCollapsedDirs(new Set())
+      if (scrollRef.current) scrollRef.current.scrollTop = 0
+    }
     if (!next.repo.isRepo) {
       setLog([])
       setBranches(null)
@@ -300,7 +306,8 @@ export function GitTab(): React.JSX.Element {
     if (projectIdRef.current !== projectId || request !== requestId.current) return
     setLog(entries)
     setBranches(refs)
-  }, [projectId, publishStatus])
+    return next
+  }, [projectId, publishStatus, setPage, setFilter])
 
   /**
    * 回到「工作区」页时重读仓库状态。命令行 `git add/rm/reset` 只改 .git/index，
@@ -449,10 +456,32 @@ export function GitTab(): React.JSX.Element {
         setDetail(null)
       }
     } catch (cause) {
+      if (projectIdRef.current !== projectId) return
+      // pull 即使失败也可能已写入冲突索引，不能依赖工作区文件监听。
+      if (label === 'pull') {
+        const next = await load(true).catch(() => undefined)
+        if (projectIdRef.current !== projectId) return
+        // 只将本次拉取产生的冲突交给工作区提示，保留网络、权限等错误。
+        const message = formatIpcError(cause)
+        if (next?.counts.conflicted && !status?.counts.conflicted &&
+          (message.startsWith('GIT_COMMAND_FAILED:') || /\bCONFLICT\b/.test(message))) {
+          setOutput(message)
+          return
+        }
+      }
       if (projectIdRef.current === projectId) setError(formatIpcError(cause))
     } finally {
       if (projectIdRef.current === projectId) setBusy(null)
     }
+  }
+
+  async function pullOnce(strategy: 'merge' | 'rebase') {
+    if (!projectId || !await confirm({
+      title: strategy === 'merge' ? '本次拉取使用合并？' : '本次拉取使用变基？',
+      content: strategy === 'merge' ? '将远端更新合入当前分支，可能创建合并提交。' : '将在上游分支上重放本地提交，提交哈希会改变。',
+      okText: '拉取',
+    }) || projectIdRef.current !== projectId) return
+    void run('pull', () => window.nioma.git.pull(projectId, { strategy }))
   }
 
   function openDiff(file: GitFileChange, staged: boolean): void {
@@ -754,6 +783,9 @@ export function GitTab(): React.JSX.Element {
   }
 
   const repo = status.repo
+  const operationName = repo.operation && {
+    merge: '合并', rebase: '变基', 'cherry-pick': '拣选提交', revert: '还原提交', bisect: '二分查找',
+  }[repo.operation]
   const visible = scope ? status.files.filter((file) => scope.paths.has(file.path)) : status.files
   const groups = groupChanges(visible)
   const totalChanges = visible.length
@@ -1003,10 +1035,22 @@ export function GitTab(): React.JSX.Element {
             ))}
           </div>
         </div>
-        {repo.operation ? (
-          <div className="alert warn git-op-alert">
-            正在进行 {repo.operation} · 点击冲突文件处理
-            <Button variant="ghost" onClick={() => setManager({ page: '提交操作' })}>继续或中止</Button>
+        {!repo.operation && repo.upstream && repo.ahead > 0 && repo.behind > 0 && prefs.pullStrategy === 'ff-only' && (
+          <div className="alert warn git-op-alert git-tools-row">
+            分支已分叉，无法快进
+            <Button disabled={blocked} onClick={() => void pullOnce('merge')}>合并拉取</Button>
+            <Button disabled={blocked} onClick={() => void pullOnce('rebase')}>变基拉取</Button>
+          </div>
+        )}
+        {repo.operation || status.counts.conflicted > 0 ? (
+          <div className="alert warn git-op-alert git-tools-row" role="status">
+            <span>{status.counts.conflicted > 0
+              ? `${operationName ? operationName + '暂停，' : ''}${status.counts.conflicted} 个文件有冲突。点击文件逐个解决。`
+              : `${operationName}进行中`}</span>
+            {repo.operation && repo.operation !== 'bisect' &&
+              <Button variant="ghost" onClick={() => setManager({ page: '提交操作' })}>
+                {status.counts.conflicted ? '查看操作' : '继续或中止'}
+              </Button>}
           </div>
         ) : null}
       </header>

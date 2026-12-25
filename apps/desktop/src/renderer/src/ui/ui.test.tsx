@@ -38,6 +38,11 @@ describe('Button', () => {
     expect(markup).toContain('aria-label="复制配置"')
     expect(markup).toContain('disabled=""')
   })
+
+  it('renders tinted accent and warn variants as their own classes', () => {
+    expect(html(<Button variant="accent">采用本地</Button>)).toContain('ui-button ui-button-accent')
+    expect(html(<Button variant="warn">采用右侧</Button>)).toContain('ui-button ui-button-warn')
+  })
 })
 
 describe('Checkbox / Radio', () => {

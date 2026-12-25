@@ -1,7 +1,7 @@
 import type { ComponentProps } from 'react'
 
 export interface ButtonProps extends ComponentProps<'button'> {
-  variant?: 'primary' | 'danger' | 'ghost'
+  variant?: 'primary' | 'danger' | 'ghost' | 'accent' | 'warn'
 }
 
 /** 默认不提交所在表单。沿用组件库的键盘焦点、禁用态和主题样式。 */
