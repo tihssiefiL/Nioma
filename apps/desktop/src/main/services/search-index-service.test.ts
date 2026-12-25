@@ -429,6 +429,80 @@ describe('SearchIndexService · 集成（进程内 worker + 真实引擎）', ()
     void s2
   })
 
+  it('steps large usage sync in chunks so search interleaves and queued usage queries resolve', async () => {
+    const tasks: Array<() => void> = []
+    const fixture = createServiceFixture({
+      engineOptions: { usageChunkBytes: 1024 },
+      schedule: (task) => {
+        tasks.push(task)
+      },
+    })
+    const { h } = fixture
+    const { s1, s2 } = buildSimpleFixture(h)
+    const base = {
+      sessionId: s1,
+      source: 'user' as const,
+      status: 'done' as const,
+      at: new Date(2026, 5, 10, 10, 0, 0).getTime(),
+      input: 100,
+      output: 20,
+      cacheRead: 5,
+      cacheWrite: 1,
+      channelId: 'ch-1',
+      modelId: 'm1',
+      provider: `prov-${'p'.repeat(120)}`,
+    }
+    for (let i = 0; i < 24; i += 1) h.ledger.append({ ...base, turnId: `bulk-${i}` })
+    const service = fixture.createService()
+    service.start()
+    await waitFor(() => service.status().state === 'ready', 2000, 'ready')
+    const flushQueue = (): void => {
+      let guard = 0
+      while (tasks.length > 0 && guard < 10_000) {
+        guard += 1
+        tasks.shift()!()
+      }
+      expect(guard).toBeLessThan(10_000)
+    }
+    // 先让会话索引的 drain 任务完成，避免干扰后续断言。
+    flushQueue()
+    await waitFor(() => service.status().pendingJobs === 0, 2000, 'sessions indexed')
+    const worker = fixture.workers[0]!
+    const engine = worker.engine!
+
+    const query: UsageQuery = { range: 'all', now: new Date(2026, 5, 15, 12).getTime() }
+    const usagePromise = service.usageSummary({ query, labels: LABELS })
+    const usagePromise2 = service.usageSummary({ query, labels: LABELS })
+    expect(engine.usageSyncPending()).toBe(true)
+    // 推进一个分块（一次 step）后同步尚未完成。
+    tasks.shift()!()
+    expect(engine.counters.usageChunkCommits).toBeGreaterThan(0)
+    expect(engine.usageSyncPending()).toBe(true)
+
+    // 同步进行中：搜索请求仍能正常返回与原始扫描一致的结果。
+    const searchResult = await service.search({
+      query: '数据库',
+      options: {},
+      sessions: descriptorsFor(h),
+    })
+    expect(searchResult).toEqual(scan(h, '数据库', {}))
+
+    // 继续推进剩余分块直到完成；排队的两条用量查询都在完成后应答。
+    let guard = 0
+    while (engine.usageSyncPending() && guard < 10_000) {
+      guard += 1
+      tasks.shift()!()
+    }
+    expect(engine.usageSyncPending()).toBe(false)
+    const summary = await usagePromise
+    const summary2 = await usagePromise2
+    expect(summary).toEqual(expectedUsage(h.ledger.readAll(), query, LABELS))
+    expect(summary2).toEqual(summary)
+    flushQueue()
+    await service.stop()
+    void s2
+  })
+
   it('disables the index when system protection is unavailable and never creates a plaintext db', async () => {
     const fixture = createServiceFixture()
     fixture.protection.state.backend = 'basic_text'

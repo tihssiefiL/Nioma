@@ -145,6 +145,22 @@ import { resolveWorkspacePath } from './services/project-workspace'
 import { mediaKindFromMime, mediaKindFromPath, type UsageSource } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
 
+/**
+ * 单实例保护（P1，第三轮）：按数据目录隔离。
+ *
+ * Electron 的 `requestSingleInstanceLock()` 以 userData 目录为作用域，而
+ * bootstrap 已把 userData 按业务数据目录映射为独立路径，所以：
+ * - 同一数据目录（开发/正式/NIOMA_HOME 隔离目录）只允许一个主应用实例；
+ * - 开发态与正式态、不同隔离测试目录可以同时运行；
+ * - utilityProcess / 数据库 worker / Agent 子进程不走这里，不受影响；
+ * - 锁由 Electron/Chromium 维持，进程崩溃后自动释放，不靠锁文件存在性判断存活。
+ *
+ * 必须在 whenReady 之前取得；第二实例在此直接退出，不初始化任何可写服务，
+ * 不执行凭据迁移、密钥生成或数据库写入。
+ */
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) app.quit()
+
 const runtime = new AgentRuntimeClient()
 /** 终端宿主：按需启动，空闲 30 秒由 TerminalService 回收。 */
 const terminalRuntime = new TerminalRuntimeClient()
@@ -183,6 +199,9 @@ registerMediaScheme()
 registerPageScheme()
 
 let mainWindow: BrowserWindow | null = null
+/** whenReady 初始化是否已走到创建主窗口：未到时第二实例的唤醒请求先记下。 */
+let mainWindowInitialized = false
+let pendingWindowWake = false
 /**
  * 系统级唤起热键：当前真正注册成功的那一组，null 表示没注册上。
  * 键值本身来自偏好（`shortcuts.summon`），这里只记“实际生效的是什么”。
@@ -193,12 +212,24 @@ let uiPrefs: UiPrefsStore | null = null
 
 function summonWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!mainWindowInitialized) {
+      pendingWindowWake = true
+      return
+    }
     mainWindow = createWindow()
     return
   }
   if (mainWindow.isMinimized()) mainWindow.restore()
+  // 隐藏窗口（hide / 后台驻留）也需要显示后再聚焦。
   mainWindow.show()
   mainWindow.focus()
+}
+
+if (gotSingleInstanceLock) {
+  // 重复启动：唤醒已有实例的窗口（最小化先 restore，隐藏则 show）。
+  app.on('second-instance', () => {
+    summonWindow()
+  })
 }
 
 /** 偏好里生效的唤起热键；偏好还没就绪时回落到出厂键。 */
@@ -397,6 +428,9 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
+  // 第二实例（未取得按数据目录隔离的单实例锁）不进入初始化：
+  // 不创建 CredentialStore / 数据库 / 后台服务，不执行任何数据写入。
+  if (!gotSingleInstanceLock) return
   const uiPrefsStore = new UiPrefsStore()
   uiPrefs = uiPrefsStore
 
@@ -2076,6 +2110,11 @@ app.whenReady().then(() => {
   projectWatcher.sync(projectStore.listProjects())
 
   mainWindow = createWindow()
+  mainWindowInitialized = true
+  if (pendingWindowWake) {
+    pendingWindowWake = false
+    summonWindow()
+  }
   nativeTheme.on('updated', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.setBackgroundColor(windowBackgroundColor())

@@ -217,7 +217,9 @@ export class SearchIndexService {
     this.workerFactory = options.workerFactory ?? defaultWorkerFactory
     this.debounceMs = options.debounceMs ?? 500
     this.queryTimeoutMs = options.queryTimeoutMs ?? 2000
-    this.usageTimeoutMs = options.usageTimeoutMs ?? 5000
+    // 首次同步超大用量账本（如 129 MiB）在后台逐块完成，默认给足时间避免
+    // 退回到主进程同步 readAll 阻塞界面；期间搜索请求在分块之间正常响应。
+    this.usageTimeoutMs = options.usageTimeoutMs ?? 15000
     this.initTimeoutMs = options.initTimeoutMs ?? 15000
     this.rebuildTimeoutMs = options.rebuildTimeoutMs ?? 15000
     this.shutdownTimeoutMs = options.shutdownTimeoutMs ?? 1500

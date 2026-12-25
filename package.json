@@ -29,6 +29,8 @@
     "test": "vitest run",
     "smoke": "bun run scripts/smoke.ts",
     "benchmark:search-index": "bun run scripts/benchmark-search-index.ts",
+    "e2e:single-instance": "bun run scripts/e2e-single-instance.ts",
+    "verify:usage-sync": "bun run scripts/e2e-usage-ledger-sync.ts",
     "e2e": "bun run scripts/e2e.ts",
     "cold-start": "bun run scripts/cold-start.ts",
     "patch-dev-identity": "bun run scripts/patch-dev-electron-identity.ts",

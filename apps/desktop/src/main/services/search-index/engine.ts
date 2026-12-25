@@ -370,6 +370,8 @@ export class SearchIndexEngine {
   private readonly hooks: SearchIndexEngineHooks
   private readonly batchLimits: Required<SearchIndexBatchLimits>
   private readonly usageChunkBytes: number
+  /** 后台分步用量同步迭代器（worker runtime 在消息间推进，避免大账本首次同步阻塞搜索）。 */
+  private usageSyncIterator: Generator<void, void, void> | null = null
 
   private key: Buffer
   private keyId: string
@@ -1284,9 +1286,68 @@ export class SearchIndexEngine {
    * byte_offset)` 兜底幂等），不重不漏。
    */
   syncUsage(): void {
+    // 已有分步同步未完成时先同步驱动完成，保持公开同步 API 的语义。
+    if (this.usageSyncIterator) {
+      while (!this.stepUsageSync()) {
+        // continue
+      }
+      return
+    }
+    const task = this.usageSyncGenerator()
+    for (const _step of task) {
+      // 同步 API：连续推进所有分块，不让出事件循环。
+    }
+  }
+
+  /**
+   * 后台分步用量同步（供 worker runtime 使用）：
+   * - beginUsageSync() 打开账本文件并初始化一次同步（若已有任务则幂等）；
+   * - 每次 stepUsageSync() 处理并提交一个分块（默认 4 MiB 事务）；
+   * - 返回 true 表示同步已完成；抛错时迭代器会自动清理并关闭 fd。
+   *
+   * 调用者在 step 之间让出事件循环（worker runtime 的 schedule），因此大账本
+   * 首次同步期间同一 worker 上的搜索请求可在分块之间得到响应。
+   */
+  beginUsageSync(): void {
     this.requireDb()
     this.requireStatements()
+    if (!this.usageSyncIterator) this.usageSyncIterator = this.usageSyncGenerator()
+  }
 
+  stepUsageSync(): boolean {
+    const task = this.usageSyncIterator
+    if (!task) return true
+    try {
+      const step = task.next()
+      if (step.done) {
+        this.usageSyncIterator = null
+        return true
+      }
+      return false
+    } catch (error) {
+      this.usageSyncIterator = null
+      throw error
+    }
+  }
+
+  usageSyncPending(): boolean {
+    return this.usageSyncIterator !== null
+  }
+
+  cancelUsageSync(): void {
+    const task = this.usageSyncIterator
+    this.usageSyncIterator = null
+    if (!task) return
+    try {
+      task.return(undefined)
+    } catch {
+      // ignore
+    }
+  }
+
+  private *usageSyncGenerator(): Generator<void, void, void> {
+    this.requireDb()
+    this.requireStatements()
     let fd: number
     try {
       fd = openSync(this.ledgerPath, 'r')
@@ -1297,9 +1358,8 @@ export class SearchIndexEngine {
       }
       throw error
     }
-
     try {
-      this.syncUsageFromFd(fd)
+      yield* this.syncUsageFromFd(fd)
     } finally {
       try {
         closeSync(fd)
@@ -1330,7 +1390,7 @@ export class SearchIndexEngine {
     }
   }
 
-  private syncUsageFromFd(fd: number): void {
+  private *syncUsageFromFd(fd: number): Generator<void, void, void> {
     const stmts = this.requireStatements()
     const st = fstatSync(fd)
     const fileSize = st.size
@@ -1498,6 +1558,8 @@ export class SearchIndexEngine {
       if (boundary !== committedBoundary) {
         commit(entries, false, boundary)
       }
+      // 每个分块处理并提交后让出：worker runtime 可在此处理搜索 / 同步等消息。
+      yield
     }
 
     if (!finished) {
@@ -1813,6 +1875,7 @@ export class SearchIndexEngine {
   }
 
   private closeDb(): void {
+    this.cancelUsageSync()
     this.statements = null
     const db = this.db
     this.db = null

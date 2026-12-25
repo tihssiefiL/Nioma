@@ -49,6 +49,9 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions): WorkerRuntim
   let drainScheduled = false
   let disposed = false
   let lastStatusJson = ''
+  /** 用量账本分步同步：不阻塞同一 worker 上的搜索/同步请求。 */
+  let usageSyncActive = false
+  const pendingUsageQueries: Array<Extract<MainToWorker, { type: 'usageQuery' }>> = []
 
   const reply = (id: number, result: WorkerResult): void => {
     options.post({ id, ok: true, result })
@@ -89,6 +92,73 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions): WorkerRuntim
     })
   }
 
+  const failPendingUsageQueries = (errorCode: string, message: string): void => {
+    const pending = pendingUsageQueries.splice(0)
+    for (const item of pending) replyError(item.id, errorCode, message)
+  }
+
+  const flushPendingUsageQueries = (): void => {
+    if (!engine) return
+    const pending = pendingUsageQueries.splice(0)
+    if (pending.length === 0) return
+    for (const message of pending) {
+      try {
+        // 同步已到最新：usageSummary 内部的 syncUsage 只做固定大小锚点比较并直接返回。
+        reply(message.id, engine.usageSummary(message.query, message.labels))
+      } catch (error) {
+        replyError(
+          message.id,
+          errorCodeOf(error, 'USAGE_INDEX_UNAVAILABLE'),
+          errorMessage(error),
+        )
+      }
+    }
+    pushStatus()
+    scheduleDrain()
+  }
+
+  /** 逐块推进用量同步；每个分块后通过 schedule 让出，搜索请求可在块间插入。 */
+  const scheduleUsageSync = (): void => {
+    if (disposed || !engine || usageSyncActive) return
+    usageSyncActive = true
+    try {
+      engine.beginUsageSync()
+    } catch (error) {
+      usageSyncActive = false
+      failPendingUsageQueries(
+        errorCodeOf(error, 'USAGE_INDEX_UNAVAILABLE'),
+        errorMessage(error),
+      )
+      pushStatus()
+      return
+    }
+    const step = (): void => {
+      if (disposed || !engine) {
+        usageSyncActive = false
+        return
+      }
+      let done: boolean
+      try {
+        done = engine.stepUsageSync()
+      } catch (error) {
+        usageSyncActive = false
+        failPendingUsageQueries(
+          errorCodeOf(error, 'USAGE_INDEX_UNAVAILABLE'),
+          errorMessage(error),
+        )
+        pushStatus()
+        return
+      }
+      if (!done) {
+        schedule(step)
+        return
+      }
+      usageSyncActive = false
+      flushPendingUsageQueries()
+    }
+    schedule(step)
+  }
+
   const handle = (message: MainToWorker): void => {
     switch (message.type) {
       case 'init': {
@@ -109,6 +179,9 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions): WorkerRuntim
       case 'shutdown': {
         const stats = engine?.stats()
         try {
+          engine?.cancelUsageSync()
+          usageSyncActive = false
+          failPendingUsageQueries('USAGE_INDEX_UNAVAILABLE', '索引 worker 正在关闭')
           engine?.shutdown()
         } finally {
           reply(message.id, stats ?? null)
@@ -151,9 +224,16 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions): WorkerRuntim
           )
           break
         case 'usageQuery':
-          reply(message.id, engine.usageSummary(message.query, message.labels))
+          // 不在此同步读取大账本：排队并在后台逐块同步，完成后依次应答。
+          pendingUsageQueries.push(message)
+          scheduleUsageSync()
           break
         case 'rebuild':
+          if (usageSyncActive || engine.usageSyncPending()) {
+            engine.cancelUsageSync()
+            usageSyncActive = false
+            failPendingUsageQueries('USAGE_INDEX_UNAVAILABLE', '索引重建中断了用量同步')
+          }
           reply(
             message.id,
             engine.rebuild(

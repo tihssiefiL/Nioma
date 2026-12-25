@@ -885,6 +885,45 @@ describe('SearchIndexEngine · 用量增量镜像', () => {
     upgraded.close()
   })
 
+  it('advances usage sync one chunk per step: begin/step is re-entrant, idempotent and cancel closes cleanly', () => {
+    const h = createHarness()
+    const { entries: expected, size } = writeSyntheticLedger(h.ledgerPath, 21 * 1024, bulkEntry)
+    const engine = makeEngine(h, { usageChunkBytes: 4096 })
+    engine.beginUsageSync()
+    expect(engine.usageSyncPending()).toBe(true)
+    // 第一次 step 只完成第一个分块，尚未整本同步完。
+    expect(engine.stepUsageSync()).toBe(false)
+    expect(engine.counters.usageChunkCommits).toBeGreaterThanOrEqual(1)
+    expect(engine.stats().usage?.processedOffset).toBeLessThan(size)
+    let steps = 1
+    while (!engine.stepUsageSync()) {
+      steps += 1
+      if (steps > 1000) throw new Error('usage sync did not finish')
+    }
+    expect(steps).toBeGreaterThan(1)
+    expect(engine.usageSyncPending()).toBe(false)
+    expect(engine.counters.usageRebuilds).toBe(1)
+    expect(engine.stats().usage).toMatchObject({ processedOffset: size, entries: expected.length })
+    // 完成后再次 begin/step：固定大小锚点判定未变化，不发生新提交。
+    const commitsBefore = engine.counters.usageChunkCommits
+    engine.beginUsageSync()
+    expect(engine.stepUsageSync()).toBe(true)
+    expect(engine.counters.usageChunkCommits).toBe(commitsBefore)
+    expect(engine.usageSyncPending()).toBe(false)
+    engine.close()
+
+    // 中途取消：关闭 fd、清除进行中状态；重新打开后可从头恢复且结果一致。
+    const h2 = createHarness()
+    writeSyntheticLedger(h2.ledgerPath, 21 * 1024, bulkEntry)
+    const cancelled = makeEngine(h2, { usageChunkBytes: 4096 })
+    cancelled.beginUsageSync()
+    expect(cancelled.stepUsageSync()).toBe(false)
+    cancelled.cancelUsageSync()
+    expect(cancelled.usageSyncPending()).toBe(false)
+    cancelled.cancelUsageSync()
+    cancelled.close()
+  })
+
   it('mirrors and aggregates a ledger larger than 64 MiB without a single-read limit', () => {
     const h = createHarness()
     const targetBytes = 65 * 1024 * 1024
