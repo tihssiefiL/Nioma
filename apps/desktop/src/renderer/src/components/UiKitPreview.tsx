@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Button, Cascader, Checkbox, CheckboxGroup, Drawer, Input, KeyValueList, Menu, Modal, Popover, RadioGroup, Select, ShortcutInput, SortableList, StringList, Switch, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
+import { Button, Cascader, Checkbox, CheckboxGroup, Drawer, Icon, IconPicker, Input, KeyValueList, Menu, Modal, Popover, RadioGroup, Select, ShortcutInput, SortableList, StringList, Switch, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
 import type { CascaderOption, TreeNode } from '../ui'
 import { ResizeHandle } from './ResizeHandle'
 
@@ -83,6 +83,7 @@ const TREE: TreeNode[] = [
 ]
 
 export function UiKitPreview(): React.JSX.Element {
+  const [icon, setIcon] = useState('news')
   const [single, setSingle] = useState('apple')
   const [multi, setMulti] = useState<string[]>(['apple', 'cherry'])
   const [searched, setSearched] = useState('')
@@ -129,6 +130,15 @@ export function UiKitPreview(): React.JSX.Element {
           <Button variant="warn">琥珀色调按钮</Button>
           <Button disabled>禁用</Button>
         </div>
+      </section>
+
+      <section className="ui-kit-section">
+        <h2>图标（Icon / IconPicker）</h2>
+        <div className="ui-kit-row">
+          <Icon name={icon} badge size={20} />
+          <IconPicker value={icon} onChange={setIcon} />
+        </div>
+        <IconPicker label="禁用图标选择" value="chart" disabled onChange={() => {}} />
       </section>
 
       <section className="ui-kit-section">

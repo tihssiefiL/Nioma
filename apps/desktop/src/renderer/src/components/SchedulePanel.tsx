@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
 import {
   MIN_SCHEDULE_INTERVAL_MINUTES,
+  sessionScopeOf,
+  validateScheduleInput,
+  type SessionInfo,
   type Schedule,
   type ScheduleInput,
   type ScheduleRunStatus,
@@ -9,7 +12,7 @@ import {
 import { projectsAtom, activeProjectIdAtom } from '../atoms/project-atoms'
 import { appViewAtom } from '../atoms/app-view-atoms'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
-import { Button, Drawer, Input, Modal, Select, Textarea, confirm, notify } from '../ui'
+import { Button, Drawer, Icon, IconPicker, Input, Modal, Select, Textarea, confirm, notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
 
 const STATUS_LABEL: Record<ScheduleRunStatus, string> = {
@@ -46,13 +49,14 @@ export function SchedulePanel(): React.JSX.Element {
       // 设置页打开时侧栏已卸载，刚触发的任务会话可能还不在本地列表中。
       const list = await window.nioma.session.list()
       const session = list.find(item => item.id === sessionId)
-      if (!session?.projectId) {
+      if (!session || (sessionScopeOf(session) === 'project' && !session.projectId)) {
         notify.error({ title: '无法打开会话', description: '关联会话或项目已不存在。' })
         return
       }
       setSessions(list)
-      setMode('agent')
-      setActiveProject(session.projectId)
+      const general = sessionScopeOf(session) === 'general'
+      setMode(general ? 'chat' : 'agent')
+      if (!general) setActiveProject(session.projectId)
       setActiveSession(session.id)
       setHistoryId(null)
       setView('chat')
@@ -147,7 +151,7 @@ export function SchedulePanel(): React.JSX.Element {
         <div>
           <h2>定时任务</h2>
           <p className="muted">
-            只在 Nioma 运行时触发；触发的是普通 Agent 轮次，文件授权与手动发消息一致，不额外扩权。
+            仅在 Nioma 运行时触发。Chat 可独立运行，Agent 使用绑定项目的权限。
             会话正在运行时本次跳过，不排队补跑。
           </p>
         </div>
@@ -167,10 +171,12 @@ export function SchedulePanel(): React.JSX.Element {
             const latest = schedule.history[0]
             return (
               <li key={schedule.id} className={`schedule-row${schedule.enabled ? '' : ' paused'}`}>
+                <Icon name={schedule.icon} badge size={20} />
                 <div className="schedule-main">
                   <span className="schedule-title">{schedule.title}</span>
                   <span className="muted schedule-meta">
                     {(() => {
+                      if (schedule.mode === 'chat') return 'Chat · '
                       const project = projects.find((item) => item.id === schedule.projectId)
                       return project ? `项目：${project.name} · ` : '项目已缺失 · '
                     })()}
@@ -223,7 +229,9 @@ export function SchedulePanel(): React.JSX.Element {
         open={!!historyTask}
         onClose={() => setHistoryId(null)}
         title="执行记录"
-        description={historyTask?.title}
+        description={historyTask && <span className="schedule-identity">
+          <Icon name={historyTask.icon} badge size={16} />{historyTask.title}
+        </span>}
         size="min(460px, 100vw)"
       >
         <ol className="schedule-runs">
@@ -279,8 +287,28 @@ function ScheduleForm({
   onClose: () => void
   onSaved: () => void
 }): React.JSX.Element {
+  const [icon, setIcon] = useState(initial?.icon ?? 'clock')
   const [title, setTitle] = useState(initial?.title ?? '')
-  const [projectId, setProjectId] = useState(initial?.projectId ?? projects[0]?.value ?? '')
+  const [mode, setMode] = useState(initial ? initial.mode ?? 'agent' : 'chat')
+  const [projectId, setProjectId] = useState(initial?.projectId || projects[0]?.value || '')
+  const [sessionId, setSessionId] = useState(initial?.sessionId ?? '')
+  const [sessions, setSessions] = useState<SessionInfo[]>([])
+  const [output, setOutput] = useState(initial?.output ?? 'session')
+  const [directory, setDirectory] = useState(initial?.directory ?? '')
+  const [filename, setFilename] = useState(initial?.filename ?? '日报-{date}.md')
+  const general = mode === 'chat'
+  const candidates = sessions.filter(item =>
+    item.mode === 'agent' && !item.workerTaskId && !item.flow && item.origin !== 'child' &&
+    !item.childWriteScope && (!item.archived || item.id === sessionId) &&
+    sessionScopeOf(item) === (general ? 'general' : 'project') &&
+    item.projectId === (general ? '' : projectId))
+  useEffect(() => {
+    let cancelled = false
+    void window.nioma.session.list().then(list => {
+      if (!cancelled) setSessions(list)
+    }).catch(cause => { if (!cancelled) setError(formatIpcError(cause)) })
+    return () => { cancelled = true }
+  }, [])
   const [prompt, setPrompt] = useState(initial?.prompt ?? '')
   const [kind, setKind] = useState<'interval' | 'daily'>(initial?.kind ?? 'interval')
   const [intervalMinutes, setIntervalMinutes] = useState(String(initial?.intervalMinutes ?? 60))
@@ -294,7 +322,13 @@ function ScheduleForm({
     setError('')
     const input: ScheduleInput = {
       title,
-      projectId,
+      icon,
+      mode,
+      projectId: general ? '' : projectId,
+      sessionId,
+      output,
+      ...(output === 'directory' ? { directory } : {}),
+      ...(output !== 'session' ? { filename: filename.trim() } : {}),
       prompt,
       kind,
       ...(kind === 'interval'
@@ -302,6 +336,9 @@ function ScheduleForm({
         : { timeOfDay }),
     }
     try {
+      const issue = validateScheduleInput(input)
+      if (issue) throw new Error(issue)
+      if (sessionId && !candidates.some(item => item.id === sessionId)) throw new Error('请重新选择目标会话')
       if (initial) await window.nioma.schedule.update(initial.id, input)
       else await window.nioma.schedule.create(input)
       onSaved()
@@ -330,28 +367,70 @@ function ScheduleForm({
       }
     >
       <div className="schedule-form">
+        <div className="schedule-identity">
+          <Icon name={icon} badge size={20} />
+          <label>
+            <span>标题</span>
+            <Input value={title} onChange={setTitle} placeholder="例如：每天跑一遍测试" />
+          </label>
+        </div>
+        <IconPicker label="任务图标" value={icon} onChange={setIcon} disabled={busy} />
         <label>
-          <span>标题</span>
-          <Input value={title} onChange={setTitle} placeholder="例如：每天跑一遍测试" />
+          <span>执行模式</span>
+          <Select aria-label="执行模式" value={mode} options={[
+            { value: 'chat', label: 'Chat 通用助手' }, { value: 'agent', label: 'Agent 项目助手' },
+          ]} onChange={value => {
+            setMode(value === 'chat' ? 'chat' : 'agent')
+            setSessionId('')
+          }} />
         </label>
-        <label>
+        {!general && <label>
           <span>项目</span>
-          <Select
-            value={projectId}
-            onChange={(value) => setProjectId(typeof value === 'string' ? value : '')}
-            options={projects}
-            placeholder="选择项目"
-          />
+          <Select aria-label="项目" value={projectId} options={projects} placeholder="选择项目"
+            onChange={value => { setProjectId(value); setSessionId('') }} />
+        </label>}
+        <label>
+          <span>目标会话</span>
+          <Select aria-label="目标会话" searchable value={sessionId || '__new'}
+            options={[{ value: '__new', label: '首次运行时新建，之后复用' },
+              ...candidates.map(item => ({ value: item.id, label: item.title }))]}
+            onChange={value => setSessionId(value === '__new' ? '' : value)} />
         </label>
+        {general && candidates.some(item => item.id === sessionId && item.tools === 'off') &&
+          <p className="muted">此会话已关闭工具，无法联网搜索。请在会话里开启工具或更换会话。</p>}
         <label>
           <span>任务内容</span>
           <Textarea
             value={prompt}
             onChange={setPrompt}
             rows={4}
-            placeholder="交给 Agent 的一句话任务，例如：跑 bun run test，失败时说明原因"
+            placeholder={general ? '例如：搜索过去 24 小时的科技新闻，整理中文摘要并附来源链接' : '例如：运行 bun run test，失败时说明原因'}
           />
         </label>
+        <label>
+          <span>保存位置</span>
+          <Select aria-label="保存位置" value={output} onChange={value =>
+            setOutput(value === 'workspace' || value === 'directory' ? value : 'session')}
+            options={[
+              { value: 'session', label: '仅保留在会话中' },
+              { value: 'workspace', label: general ? '会话和会话工作目录' : '会话和项目根目录' },
+              { value: 'directory', label: '会话和指定目录' },
+            ]} />
+        </label>
+        {output === 'directory' && <div>
+          <Button disabled={busy} onClick={async () => {
+            try {
+              const path = await window.nioma.schedule.pickDirectory()
+              if (path) setDirectory(path)
+            } catch (cause) { setError(formatIpcError(cause)) }
+          }}>{directory ? '更换目录' : '选择目录'}</Button>
+          <p className="muted">{directory || '仅用于保存回复，不向模型开放该目录。'}</p>
+        </div>}
+        {output !== 'session' && <label>
+          <span>文件名</span>
+          <Input value={filename} onChange={setFilename} placeholder="新闻日报-{date}.md" />
+          <span className="muted">成功后保存最终回复。{'{date}'} 使用本地日期，同名文件自动加序号。</span>
+        </label>}
         <label>
           <span>触发方式</span>
           <Select
@@ -375,15 +454,8 @@ function ScheduleForm({
           </label>
         )}
         {error ? <div className="alert error">{error}</div> : null}
-        {initial && projectId !== initial.projectId ? (
-          <p className="muted">
-            换项目后，下一次触发会在新项目里新建会话；原会话与历史记录仍保留在旧项目。
-          </p>
-        ) : initial ? null : (
-          <p className="muted">
-            保存后立即生效。第一次触发会自动建立一条「⏱ 标题」的会话，之后复用同一段对话。
-          </p>
-        )}
+        <p className="muted">{sessionId ? '每次任务都会向所选会话追加一轮对话。' :
+          '首次运行会新建「⏱ 标题」会话，之后复用。原会话和历史记录会保留。'}</p>
       </div>
     </Modal>
   )

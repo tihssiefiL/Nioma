@@ -9,6 +9,9 @@ describe('通用助手的系统提示与实际注册一致', () => {
     })
     expect(text).toContain('通用助手')
     expect(text).toContain('不提供任意命令执行能力')
+    expect(text).toContain('内置浏览器')
+    expect(text).toContain('<browser-rules>')
+    expect(text).toContain('禁止通过 bash、shell_run')
     expect(text).not.toContain('<state-tools>')
     expect(text).not.toContain('<safety-and-process-rules>')
     expect(text).not.toContain('<plan-approval>')
@@ -20,7 +23,19 @@ describe('通用助手的系统提示与实际注册一致', () => {
       tools: 'off',
     })
     expect(text).toContain('纯对话模式（工具已关闭）')
+    expect(text).not.toContain('<browser-rules>')
     expect(text).not.toContain('<state-tools>')
+    expect(text).not.toContain('<available-skills>')
+  })
+
+  it('历史纯对话（general + chat + tools off）仍是零工具口径', () => {
+    const text = buildSystemPreamble(undefined, 'chat', false, undefined, {
+      scope: 'general',
+      tools: 'off',
+    })
+    expect(text).toContain('当前为纯对话模式')
+    expect(text).not.toContain('page_open')
+    expect(text).not.toContain('<browser-rules>')
     expect(text).not.toContain('<available-skills>')
   })
 
@@ -32,6 +47,8 @@ describe('通用助手的系统提示与实际注册一致', () => {
 
     const chat = buildSystemPreamble(undefined, 'chat', false, undefined, undefined)
     expect(chat).toContain('当前为纯对话模式：')
+    expect(chat).not.toContain('page_open')
+    expect(chat).not.toContain('<browser-rules>')
     expect(chat).not.toContain('<state-tools>')
   })
 

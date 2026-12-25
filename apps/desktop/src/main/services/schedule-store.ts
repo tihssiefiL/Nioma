@@ -2,6 +2,7 @@ import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, renameSyn
 import { dirname, join } from 'node:path'
 import {
   SCHEDULE_HISTORY_LIMIT,
+  isIconValue,
   nextRunAt,
   validateScheduleInput,
   type Schedule,
@@ -62,11 +63,12 @@ export class ScheduleStore {
 
     // 换项目：旧会话属于原项目，必须解绑，否则新指令仍会在旧项目的工作目录执行。
     const projectChanged =
-      typeof patch.projectId === 'string' && patch.projectId !== '' && patch.projectId !== current.projectId
+      (patch.projectId !== undefined && patch.projectId !== current.projectId) ||
+      (patch.mode !== undefined && patch.mode !== (current.mode ?? 'agent'))
     const merged: ScheduleInput = {
       ...current,
       ...patch,
-      ...(projectChanged ? { sessionId: undefined } : {}),
+      ...(projectChanged && patch.sessionId === undefined ? { sessionId: undefined } : {}),
     }
     const error = validateScheduleInput(merged)
     if (error) throw new Error(error)
@@ -86,7 +88,9 @@ export class ScheduleStore {
             : nextRunAt(merged, now),
     }
     // 换项目时清掉旧项目的会话绑定（normalize 省略字段，需要显式删除）。
-    if (projectChanged) delete next.sessionId
+    if (!merged.sessionId) delete next.sessionId
+    if (merged.output !== 'directory') delete next.directory
+    if (!merged.output || merged.output === 'session') delete next.filename
     if (!merged.channelId) delete next.channelId
     if (!merged.modelId) delete next.modelId
     this.items = this.items.map((item) => (item.id === id ? next : item))
@@ -223,7 +227,12 @@ function settleStaleRuns(history: unknown): Schedule['history'] {
 function normalize(input: ScheduleInput): ScheduleInput {
   return {
     title: input.title.trim().slice(0, 80),
+    icon: isIconValue(input.icon) ? input.icon : 'clock',
+    mode: input.mode === 'chat' ? 'chat' : 'agent',
     projectId: input.projectId,
+    output: input.output ?? 'session',
+    ...(input.output === 'directory' ? { directory: input.directory } : {}),
+    ...(input.output && input.output !== 'session' ? { filename: input.filename } : {}),
     prompt: input.prompt.trim().slice(0, 4000),
     kind: input.kind === 'daily' ? 'daily' : 'interval',
     ...(input.kind === 'daily'

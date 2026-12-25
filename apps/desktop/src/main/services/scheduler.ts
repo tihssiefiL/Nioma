@@ -4,7 +4,7 @@ import type { ScheduleStore } from './schedule-store'
 export interface SchedulerDeps {
   store: ScheduleStore
   /** 真正起一轮对话；抛错即视为本次失败。 */
-  run: (schedule: Schedule) => Promise<{ sessionId: string; runId: string }>
+  run: (schedule: Schedule) => Promise<{ sessionId: string; runId: string; saveReply?: (text: string) => string }>
   /** 该会话是否正在运行；忙时跳过，不排队（排队会让任务越积越多）。 */
   isBusy: (sessionId?: string) => boolean
   now?: () => number
@@ -31,6 +31,7 @@ export class Scheduler {
    * 与「立即运行」在这段时间里都可能各触发一次。用本地集合把窗口闭上，比让
    * 一个任务在同一秒跑两遍便宜得多。
    */
+  private readonly exports = new Map<string, { schedule: Schedule; save: (text: string) => string }>()
   private readonly starting = new Set<string>()
   private readonly now: () => number
 
@@ -89,7 +90,24 @@ export class Scheduler {
   }
 
   /** 运行结束后结算记录；由主进程在收到 run.finished 时调用。 */
-  settle(runId: string, ok: boolean, note?: string): void {
+  settle(runId: string, ok: boolean, note?: string, text = ''): void {
+    const pending = this.exports.get(runId)
+    this.exports.delete(runId)
+    if (ok && pending) {
+      const before = pending.schedule
+      const current = this.deps.store.get(before.id)
+      if (current) {
+        try {
+          if (current.output !== before.output || current.directory !== before.directory ||
+            current.projectId !== before.projectId || current.sessionId !== before.sessionId ||
+            current.filename !== before.filename) throw new Error('任务保存设置已更改')
+          note = '已保存至 ' + pending.save(text)
+        } catch (error) {
+          ok = false
+          note = '回复保留在会话中，文件保存失败：' + (error instanceof Error ? error.message : String(error))
+        }
+      }
+    }
     this.deps.store.settleRun(runId, ok ? 'done' : 'failed', note, this.now())
     this.deps.onChanged?.()
   }
@@ -149,9 +167,12 @@ export class Scheduler {
 
     const startedAt = now
     try {
-      const { sessionId, runId } = await this.deps.run(schedule)
+      const { sessionId, runId, saveReply } = await this.deps.run(schedule)
+      if (saveReply) this.exports.set(runId, { schedule: { ...schedule, sessionId }, save: saveReply })
       // 会话绑定单独写：手动运行期间排期可能已被扫描推进，不能写回旧的 nextRunAt。
-      if (sessionId !== schedule.sessionId) {
+      const current = this.deps.store.get(schedule.id)
+      if (sessionId !== schedule.sessionId && current && current.sessionId === schedule.sessionId &&
+          current.projectId === schedule.projectId && current.mode === schedule.mode) {
         this.deps.store.bindSession(schedule.id, sessionId, now)
       }
       this.deps.store.pushRun(schedule.id, {

@@ -9,12 +9,14 @@ import {
   UI_SCALE_STEP,
   NOTIFICATION_PLACEMENTS,
   NOTIFY_DURATION_PRESETS,
+  type LinkOpenMode,
   type NotificationPlacement,
   type ProfileId,
   type ThemeMode,
 } from '@nioma/protocol'
 import {
   DEFAULT_MESSAGE_NAV_MIN_COUNT,
+  linkOpenModeAtom,
   messageNavEnabledAtom,
   messageNavMinCountAtom,
   notifyDurationMsAtom,
@@ -75,6 +77,15 @@ const PLACEMENT_LABELS: Record<NotificationPlacement, string> = {
   'bottom-left': '左下角',
 }
 
+const LINK_OPEN_OPTIONS: ReadonlyArray<{
+  value: LinkOpenMode
+  label: string
+  hint: string
+}> = [
+  { value: 'in-app', label: 'Nioma 浏览器', hint: '在右侧「页面」面板中打开（默认）' },
+  { value: 'system', label: '系统默认浏览器', hint: '交给系统浏览器打开' },
+]
+
 export function AppearancePanel(): React.JSX.Element {
   const [themeMode, setThemeMode] = useAtom(themeModeAtom)
   const [scale, setScale] = useAtom(uiScaleAtom)
@@ -84,6 +95,7 @@ export function AppearancePanel(): React.JSX.Element {
   const [shellPrefs, setShellPrefs] = useAtom(terminalShellPrefsAtom)
   const [notifyPlacement, setNotifyPlacement] = useAtom(notifyPlacementAtom)
   const [notifyDurationMs, setNotifyDurationMs] = useAtom(notifyDurationMsAtom)
+  const [linkOpenMode, setLinkOpenMode] = useAtom(linkOpenModeAtom)
   const [shellProfiles, setShellProfiles] = useState<
     Array<{ id: ProfileId; label: string; available: boolean; reason?: string }>
   >([])
@@ -262,6 +274,36 @@ export function AppearancePanel(): React.JSX.Element {
               </button>
             </div>
           </div>
+        </div>
+      </section>
+
+      <section className="settings-block">
+        <header className="settings-block-header">
+          <div>
+            <h2>链接打开方式</h2>
+            <p className="muted">
+              Markdown 里的网页链接默认在哪里打开；鼠标悬停在链接上时会露出另一种方式的快捷按钮。没有会话时与 mailto 链接仍使用系统默认浏览器。
+            </p>
+          </div>
+        </header>
+
+        <div className="theme-options" role="radiogroup" aria-label="链接打开方式">
+          {LINK_OPEN_OPTIONS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              role="radio"
+              aria-checked={linkOpenMode === option.value}
+              className={linkOpenMode === option.value ? 'theme-option active' : 'theme-option'}
+              onClick={() => {
+                setLinkOpenMode(option.value)
+                notifySettingsSaved(`链接打开方式：${option.label}`)
+              }}
+            >
+              <span className="theme-option-label">{option.label}</span>
+              <span className="theme-option-hint">{option.hint}</span>
+            </button>
+          ))}
         </div>
       </section>
 

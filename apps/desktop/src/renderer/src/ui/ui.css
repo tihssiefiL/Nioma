@@ -2354,8 +2354,13 @@
 .service-mark[data-kind="Vite"] { color: var(--code-literal); }
 .service-mark[data-kind="Node"] { color: var(--code-string); }
 .service-info { flex: 1; min-width: 0; }
-.service-kind { width: 78px; font-weight: 600; }
-.service-kind, .service-panel .service-origin, .service-row-meta > span {
+.service-endpoint { flex-wrap: wrap; }
+.service-endpoint strong { overflow-wrap: anywhere; }
+.service-pid { margin-left: auto; color: var(--text-muted); }
+.service-endpoint .service-origin { color: var(--accent); }
+.service-info { line-height: 1.6; }
+.service-row + .service-row { border-top: 1px solid var(--border-soft); }
+.service-panel .service-origin, .service-row-meta > span {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -2372,9 +2377,8 @@
   flex: none;
   gap: 4px;
   margin-inline-start: auto;
-  opacity: 0;
+  color: var(--text-muted);
 }
-.service-row:is(:hover, :focus-within) .service-actions { opacity: 1; }
 .service-actions .service-icon:hover:not(:disabled) { color: var(--accent); }
 .service-row-meta { display: flex; align-items: center; gap: 4px; color: var(--text-muted); }
 .service-panel .service-origin {
@@ -2513,3 +2517,38 @@
 .merge-reset-confirm > strong { color: var(--danger-text); }
 .merge-reset-confirm p { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
 .merge-reset-confirm .git-tools-row { justify-content: flex-end; }
+
+/* Icon / IconPicker */
+.ui-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  vertical-align: middle;
+}
+.ui-icon-badge {
+  width: 1.9em;
+  height: 1.9em;
+  border-radius: 0.52em;
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+.ui-icon-picker, .ui-icon-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ui-icon-options { flex: 1 1 360px; gap: 3px; }
+.ui-icon-options .ui-button { width: 32px; height: 32px; padding: 0; }
+.ui-icon-options .ui-button[aria-checked="true"] {
+  background: var(--bg-accent-soft);
+  border-color: var(--accent);
+}
+.ui-icon-options .ui-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ui-icon-custom.ui-input { width: 68px; text-align: center; }
+.ui-icon-picker [role="alert"] { flex-basis: 100%; color: var(--danger); font-size: 12px; }
+.schedule-row .schedule-main { flex: 1; overflow-wrap: anywhere; }
+.schedule-identity { display: flex; gap: 10px; align-items: center; }
+.schedule-identity label { flex: 1; min-width: 0; }
+.schedule-identity:has(label) { align-items: flex-end; }

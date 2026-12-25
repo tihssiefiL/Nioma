@@ -404,6 +404,7 @@ declare global {
         onPush(listener: (push: UpdateDownloadPush) => void): () => void
       }
       schedule: {
+        pickDirectory(): Promise<string | null>
         list(): Promise<Schedule[]>
         create(input: ScheduleInput): Promise<Schedule>
         update(id: string, patch: Partial<ScheduleInput> & { enabled?: boolean }): Promise<Schedule>

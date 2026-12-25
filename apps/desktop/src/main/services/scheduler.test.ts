@@ -243,3 +243,27 @@ describe('Scheduler startup & collisions', () => {
     })
   })
 })
+
+it('only exports successful replies and reports a failed write without losing the session', async () => {
+  const { store } = setup()
+  const { id } = store.create(input)
+  const texts: string[] = []
+  let index = 0
+  const scheduler = new Scheduler({
+    store, isBusy: () => false,
+    run: async () => ({ sessionId: 's', runId: String(++index), saveReply: text => {
+      texts.push(text)
+      if (!text) throw new Error('empty')
+      return 'reports.md'
+    } }),
+  })
+  await scheduler.runNow(id)
+  scheduler.settle('1', false, undefined, 'partial')
+  await scheduler.runNow(id)
+  scheduler.settle('2', true, undefined, 'final')
+  expect(store.get(id)?.history[0]?.note).toContain('reports.md')
+  await scheduler.runNow(id)
+  scheduler.settle('3', true)
+  expect(texts).toEqual(['final', ''])
+  expect(store.get(id)?.history[0]).toMatchObject({ status: 'failed', sessionId: 's' })
+})

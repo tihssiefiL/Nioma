@@ -189,6 +189,13 @@ export function PagePanel(): React.JSX.Element {
     /** 发布一次布局；visible 由调用方决定（卸载时必须显式隐藏）。 */
     const publish = (visible: boolean): void => {
       const rect = element.getBoundingClientRect()
+      // 侧栏左缘的宽度拖拽手柄是 DOM 绝对定位的 6px 条：原生视图若从槽位左缘
+      // 开始贴，会把它和原生 tooltip 一起盖住，指针也落不到手柄上。左侧按手柄
+      // 宽度让出一条缝（紧凑布局没有手柄时即为 0），页面视口只让出这几像素。
+      const handle = element.closest('.side-panel')?.querySelector<HTMLElement>('.resize-handle')
+      const handleRight = handle?.getBoundingClientRect().right ?? 0
+      const gutter = Math.max(0, Math.min(handleRight - rect.left, rect.width))
+      const width = Math.max(0, rect.width - gutter)
       const booting = document.getElementById('boot-screen') !== null
       const next = {
         sessionId: state?.sessionId ?? '',
@@ -200,13 +207,13 @@ export function PagePanel(): React.JSX.Element {
           requested: visible,
           blocked,
           booting,
-          width: rect.width,
+          width,
           height: rect.height,
         }),
         bounds: {
-          x: Math.round(rect.x),
+          x: Math.round(rect.x + gutter),
           y: Math.round(rect.y),
-          width: Math.round(rect.width),
+          width: Math.round(width),
           height: Math.round(rect.height),
         },
       }

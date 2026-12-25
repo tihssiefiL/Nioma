@@ -232,6 +232,12 @@ export interface PageViewState {
   loading: boolean
   /** 该会话是否打开了页面；关闭后渲染层收起「页面」Tab。 */
   open: boolean
+  /**
+   * 页面聚焦信号：每次 page_open 成功后递增。
+   * 渲染层据此自动展开右侧内置浏览器、清掉预览并定位到激活标签；
+   * 即使打开的是已存在的同地址标签，也会重新聚焦一次。
+   */
+  focusToken?: number
   /** 最近一次加载失败的原因；地址栏重试成功后清空。 */
   error?: string | null
   /** 工具栏按钮的可用性（来自 WebContents 的历史栈）。 */

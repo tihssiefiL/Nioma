@@ -114,7 +114,7 @@ function PanelShortcuts({ session, active, toggle, terminal }: {
 
   return <nav className="workspace-shortcuts" aria-label="侧栏快捷入口">
     {shortcuts.map(({ id, label, path }) => {
-      if (chat && (id === 'shell' || id === 'page')) return null
+      if (chat && id === 'shell') return null
       if (!chat && id === 'memory') return null
       if (id === 'terminal' && !terminal) return null
       const hint = id === 'terminal' && terminal
@@ -313,7 +313,7 @@ export function WorkspaceStatusBar() {
     )}
     <PanelShortcuts terminal={terminalShortcut} key={session} session={session} active={active}
       toggle={(next) => active === next ? setCollapsed(true) : show(next)} />
-    {mode === 'agent' && <ServiceMenu />}
+    <ServiceMenu />
     <VersionButton />
   </div>
 }

@@ -59,3 +59,34 @@ it('keeps the drawer open if the session was removed', async () => {
   expect(store.get(appViewAtom)).toBe('settings')
   expect(screen.getByRole('dialog', { name: '执行记录' })).toBeTruthy()
 })
+
+it('creates a daily Chat report without a project and selects an existing general session', async () => {
+  const create = vi.fn()
+  vi.stubGlobal('nioma', {
+    schedule: { list: async () => [], create, onChanged: () => () => {}, pickDirectory: async () => '/reports' },
+    session: { list: async () => [
+      { id: 'chat', mode: 'agent', scope: 'general', title: '新闻会话', projectId: '' },
+      { id: 'project', mode: 'agent', title: '项目会话', projectId: 'p' },
+    ] },
+  })
+  render(<Provider store={createStore()}><SchedulePanel /></Provider>)
+  fireEvent.click(await screen.findByText('新建任务'))
+  fireEvent.click(await screen.findByRole('radio', { name: '新闻' }))
+  fireEvent.change(await screen.findByPlaceholderText('例如：每天跑一遍测试'), { target: { value: '新闻' } })
+  expect(screen.queryByText('项目')).toBeNull()
+  fireEvent.change(screen.getByPlaceholderText(/搜索过去/), { target: { value: '搜索新闻' } })
+  fireEvent.click(screen.getByLabelText('目标会话'))
+  expect(screen.queryByText('项目会话')).toBeNull()
+  fireEvent.click(await screen.findByText('新闻会话'))
+  fireEvent.click(screen.getByLabelText('保存位置'))
+  fireEvent.click(await screen.findByText('会话和指定目录'))
+  fireEvent.click(screen.getByText('选择目录'))
+  await screen.findByText('/reports')
+  fireEvent.click(screen.getByText('按间隔'))
+  fireEvent.click(await screen.findByText('每天定时'))
+  fireEvent.click(screen.getByText('保存'))
+  await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+    icon: 'news', mode: 'chat', projectId: '', sessionId: 'chat', output: 'directory', directory: '/reports',
+    filename: '日报-{date}.md', kind: 'daily', timeOfDay: '09:00',
+  })))
+})

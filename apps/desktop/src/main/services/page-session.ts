@@ -229,6 +229,8 @@ interface SessionPages {
 
 export class PageSessionService {
   private readonly sessions = new Map<string, SessionPages>()
+  /** 每个会话的页面聚焦信号；page_open 成功后递增。 */
+  private readonly focusTokens = new Map<string, number>()
   private disposed = false
 
   /**
@@ -293,6 +295,7 @@ export class PageSessionService {
       : undefined
     if (session && existingTab) {
       session.activePageId = existingTab.pageId
+      this.bumpFocusToken(sessionId)
       this.emitState(sessionId)
       return this.state(existingTab)
     }
@@ -323,8 +326,15 @@ export class PageSessionService {
       throw error
     }
     record.lastError = null
+    this.bumpFocusToken(sessionId)
     this.emitState(sessionId)
     return this.state(record)
+  }
+
+  private bumpFocusToken(sessionId: string): number {
+    const next = (this.focusTokens.get(sessionId) ?? 0) + 1
+    this.focusTokens.set(sessionId, next)
+    return next
   }
 
   /** 本地页面 → token URL；解析失败时不应留下半个窗口。 */
@@ -686,6 +696,7 @@ export class PageSessionService {
       loading: record.loading,
       open: true,
       error: record.lastError,
+      focusToken: this.focusTokens.get(sessionId) ?? 0,
     }
   }
 

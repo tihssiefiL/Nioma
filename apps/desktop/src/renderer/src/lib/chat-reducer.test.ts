@@ -1334,3 +1334,18 @@ describe('worker-sourced turns in history', () => {
     expect(state.messages[2]?.source).toBeUndefined()
   })
 })
+
+it('echoes each scheduled prompt once in an already loaded conversation', () => {
+  const prompt = '/research 今日新闻'
+  const event = { kind: 'event', type: 'run.started', sessionId: 'sess-a', runId: 'one',
+    scheduledInput: prompt, startedAt: 125, modelId: 'model' } as const
+  let state = applyEvent(applyHistory(createSessionChat(), []), event)
+  expect(state.messages[0]).toMatchObject({ text: prompt, role: 'user', startedAt: 125 })
+  state = applyEvent(state, delta('one', '内容'))
+  state = applyEvent(state, event)
+  expect(state.messages[1]?.text).toBe('内容')
+  state = applyEvent(state, finished('one', { text: '内容' }))
+  state = applyEvent(state, { ...event, runId: 'two' })
+  state = applyEvent(state, finished('two', { text: '第二次' }))
+  expect(state.messages.map(m => m.text)).toEqual([prompt, '内容', prompt, '第二次'])
+})

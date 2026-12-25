@@ -1560,7 +1560,7 @@ app.whenReady().then(() => {
       // Unknown runs have no session to attribute. 'default' is deletable
       // now, so dropping the turn-end beats writing into a phantom log.
       // 定时任务的那一轮也要结算，否则记录会永远停在“运行中”。
-      scheduler.settle(event.runId, event.status === 'done')
+      scheduler.settle(event.runId, event.status === 'done', undefined, event.text)
       // 外部接管任务：同一处结算，把结果写回任务记录并调度下一个排队任务。
       workerService?.settleRun(event)
 

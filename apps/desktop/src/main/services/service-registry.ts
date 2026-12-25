@@ -97,6 +97,8 @@ const KNOWN_SERVICE_KINDS = new Set([
   'Remix',
   'Webpack',
   'Storybook',
+  'Kotlin Daemon',
+  'Gradle Daemon',
   'Spring Boot',
   'Java',
   'Uvicorn',
@@ -326,6 +328,8 @@ export function detectServiceKind(commandLine: string, name = ''): string {
   const exe = (name || processNameFromCommandLine(commandLine)).toLowerCase().split('/').pop() ?? ''
   const match = (...patterns: RegExp[]): boolean => patterns.some((pattern) => pattern.test(line))
 
+  if (match(/\sorg\.jetbrains\.kotlin\.daemon\.kotlincompiledaemon(?:\s|$)/)) return 'Kotlin Daemon'
+  if (match(/\sorg\.gradle\.launcher\.daemon\.bootstrap\.gradledaemon(?:\s|$)/)) return 'Gradle Daemon'
   if (match(/(?:^|[\s/])vite(?:\.js)?(?=$|[\s/])/)) return 'Vite'
   if (match(/next\/dist\/bin\/next/, /(?:^|\s)next-server/, /(?:^|\s)next\s+(?:dev|start)/)) return 'Next.js'
   if (match(/(?:^|[\s/])nuxt(?:\.js)?(?=$|[\s/])/)) return 'Nuxt'
@@ -361,6 +365,22 @@ export function detectServiceKind(commandLine: string, name = ''): string {
   if (exe === 'mongod') return 'MongoDB'
   if (exe === 'docker-proxy' || /com\.docker\./.test(line)) return 'Docker'
   return name || processNameFromCommandLine(commandLine) || '进程'
+}
+
+export function serviceEntry(kind: string, line: string): string | undefined {
+  if (kind === 'Kotlin Daemon') {
+    return /kotlin-(?:compiler|daemon)(?:-embeddable)?-([\d.]+(?:-[\w.-]+)?)\.jar/i.exec(line)?.[1]
+  }
+  if (kind === 'Gradle Daemon') return /\.GradleDaemon\s+([\d.]+)/.exec(line)?.[1]
+  return /(?:^|\s)(?:-jar\s+)?(?:[^\s]+\/)?([\w.-]+\.(?:jar|[cm]?js|ts|py))(?=\s|$)/.exec(line)?.[1]
+}
+
+function serviceIdentity(kind: string, proc: ProcessInfo, parent?: ProcessInfo) {
+  const entry = serviceEntry(kind, proc.commandLine)
+  if (!parent || parent.pid <= 1) return { entry }
+  const parentKind = detectServiceKind(parent.commandLine, parent.name)
+  const version = parentKind === 'Gradle Daemon' ? serviceEntry(parentKind, parent.commandLine) : undefined
+  return { entry, parent: [parentKind, version, `(PID ${parent.pid})`].filter(Boolean).join(' ') }
 }
 
 /** 把同一 pid 的多个监听 cell 合并，端口去重升序。 */
@@ -789,6 +809,7 @@ export class ServiceScanner {
           address: externalAddress,
           command: externalCommand,
           kind: externalKind,
+          ...serviceIdentity(externalKind, proc, byPid.get(proc.ppid)),
           commandLine: externalCommandLine,
           pid,
           owner: resolved.owner,
@@ -803,6 +824,7 @@ export class ServiceScanner {
           ? `${rawCommandLine.slice(0, MAX_COMMAND_LINE - 1)}…`
           : rawCommandLine
       const command = proc.name || pidCells.find((cell) => cell.command)?.command || ''
+      const kind = detectServiceKind(rawCommandLine, command)
       const address = pidCells[0]?.address ?? '*'
       const id = `${pid}:${ports.join(',')}`
       services.push({
@@ -810,7 +832,8 @@ export class ServiceScanner {
         ports,
         address,
         command,
-        kind: detectServiceKind(rawCommandLine, command),
+        kind,
+        ...serviceIdentity(kind, proc, byPid.get(proc.ppid)),
         commandLine,
         pid,
         owner: resolved.owner,

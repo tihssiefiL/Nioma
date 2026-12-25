@@ -175,3 +175,32 @@ describe('ScheduleStore project migration', () => {
     }
   })
 })
+
+it('migrates project tasks and resets old session and output bindings', () => {
+  const { store: schedules, file } = store()
+  const old = schedules.create({ ...input, sessionId: 'old' })
+  expect(old.mode).toBe('agent')
+  schedules.update(old.id, { mode: 'chat', projectId: '', output: 'directory',
+    directory: '/reports', filename: '{date}.md', sessionId: 'general' })
+  const restored = new ScheduleStore(file)
+  expect(restored.get(old.id)).toMatchObject({ mode: 'chat', projectId: '', sessionId: 'general',
+    output: 'directory', filename: '{date}.md', directory: '/reports' })
+  const next = restored.update(old.id, { output: 'session', sessionId: undefined })
+  expect(next.directory).toBeUndefined()
+  expect(next.filename).toBeUndefined()
+  expect(next.sessionId).toBeUndefined()
+})
+
+it('persists preset and custom icons across edits and reloads', () => {
+  const { store: schedules, file } = store()
+  const task = schedules.create(input)
+  expect(task.icon).toBe('clock')
+  schedules.update(task.id, { icon: 'news' })
+  expect(new ScheduleStore(file).get(task.id)?.icon).toBe('news')
+  schedules.update(task.id, { icon: '👩🏽‍💻' })
+  schedules.update(task.id, { enabled: false })
+  expect(new ScheduleStore(file).get(task.id)?.icon).toBe('👩🏽‍💻')
+  for (const icon of ['<svg>', '🔥🔥', '../icon.png', 'abc']) {
+    expect(() => schedules.update(task.id, { icon })).toThrow('图标')
+  }
+})

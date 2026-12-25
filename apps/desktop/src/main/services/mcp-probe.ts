@@ -186,7 +186,7 @@ export async function probeMcpServer(
     ])
 
     const hasResources = Boolean(client.serverCapabilities?.resources)
-    const lines = [`已连接，发现 ${tools.length} 个工具`]
+    const lines = [`测试通过，发现 ${tools.length} 个工具`]
     if (hasResources) lines.push('该服务器还提供 resources（Nioma 暂未读取）')
     return {
       ok: true,

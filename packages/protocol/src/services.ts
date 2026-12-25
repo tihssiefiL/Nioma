@@ -29,6 +29,9 @@ export interface ListeningService {
   command: string
   /** 识别出的服务类型：`Vite` / `Next.js` / `Spring Boot` / `Node` / `Java` 等。 */
   kind: string
+  /** 从完整命令中提取的版本或入口文件名，以及直接父进程。 */
+  entry?: string
+  parent?: string
   /** 完整命令行（主进程已截断），用于区分同名进程与悬停说明。 */
   commandLine: string
   pid: number

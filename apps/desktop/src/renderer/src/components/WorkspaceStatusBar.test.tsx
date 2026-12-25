@@ -88,10 +88,10 @@ it('keeps Chat shortcuts usable without exposing Agent controls', async () => {
   const { store } = setup()
   await screen.findByLabelText('Git 同步')
   act(() => store.set(modeAtom, 'chat'))
-  for (const label of ['Git 同步', '终端', '页面', '执行记录']) {
+  for (const label of ['Git 同步', '终端', '执行记录']) {
     expect(screen.queryByLabelText(label)).toBeNull()
   }
-  for (const [label, tab] of [['文件', 'files'], ['会话改动', 'changes'], ['记忆', 'memory'], ['待办', 'todos']] as const) {
+  for (const [label, tab] of [['文件', 'files'], ['会话改动', 'changes'], ['记忆', 'memory'], ['待办', 'todos'], ['页面', 'page']] as const) {
     const button = screen.getByLabelText(label)
     fireEvent.click(button)
     expect(store.get(sidePanelTabAtom)).toBe(tab)

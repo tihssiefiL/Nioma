@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   detectServiceKind,
+  serviceEntry,
   parseEtimeSeconds,
   parseListenAddress,
   parseLsofListen,
@@ -232,6 +233,15 @@ describe('parseEtimeSeconds / parsePsTable', () => {
 })
 
 describe('detectServiceKind', () => {
+  it('recognizes compiler and build daemons beyond the display limit', () => {
+    const kotlin = 'java -cp /kotlin-compiler-embeddable-2.3.20.jar:' + 'x'.repeat(3000) + ' org.jetbrains.kotlin.daemon.KotlinCompileDaemon'
+    const gradle = 'java org.gradle.launcher.daemon.bootstrap.GradleDaemon 9.5.0'
+    expect(detectServiceKind(kotlin)).toBe('Kotlin Daemon')
+    expect(serviceEntry(detectServiceKind(kotlin), kotlin)).toBe('2.3.20')
+    expect(detectServiceKind(gradle)).toBe('Gradle Daemon')
+    expect(serviceEntry(detectServiceKind(gradle), gradle)).toBe('9.5.0')
+  })
+
   it('recognizes frameworks before falling back to the runtime', () => {
     expect(detectServiceKind('node /proj/node_modules/.bin/vite --port 5173')).toBe('Vite')
     expect(detectServiceKind('node /proj/node_modules/vite/bin/vite.js')).toBe('Vite')

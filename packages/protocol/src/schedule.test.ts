@@ -63,3 +63,13 @@ describe('validateScheduleInput', () => {
     expect(validateScheduleInput({ ...base, kind: 'daily', timeOfDay: '25:00' })).toContain('HH:MM')
   })
 })
+
+it('allows project-free Chat and accepts only plain Markdown export names', () => {
+  const chat = { ...base, mode: 'chat' as const, projectId: '', output: 'workspace' as const }
+  expect(validateScheduleInput({ ...chat, filename: '新闻-{date}.md' })).toBeNull()
+  for (const filename of ['../x.md', 'C:\\news.md', '.env.md', 'x.exe', '{unknown}.md', 'a/b.md']) {
+    expect(validateScheduleInput({ ...chat, filename })).toContain('文件名')
+  }
+  expect(validateScheduleInput({ ...chat, output: 'directory' })).toContain('目录')
+  expect(validateScheduleInput({ ...chat, projectId: 'p' })).toContain('项目')
+})

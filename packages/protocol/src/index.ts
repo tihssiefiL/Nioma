@@ -3,9 +3,11 @@ export type { IpcChannel, ShortcutState } from './channels'
 export {
   clampUiScale,
   DEFAULT_UI_SCALE,
+  DEFAULT_LINK_OPEN_MODE,
   isComposerDraftKey,
   isGitChangeView,
   isLayoutWidth,
+  isLinkOpenMode,
   isScrollTop,
   isSelectionRestore,
   isSidePanelTab,
@@ -58,7 +60,7 @@ export {
   parseMediaUrl,
 } from './media'
 export type { FileMedia, MediaKind, MediaReference } from './media'
-export type { DraftFileRef, GitChangeView, NotificationPlacement, PreviewTabRecord, QuitMode, SelectionRestore, SidePanelTab, TerminalPlatformKey, TerminalShellPrefs, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds, WindowState } from './ui'
+export type { DraftFileRef, GitChangeView, LinkOpenMode, NotificationPlacement, PreviewTabRecord, QuitMode, SelectionRestore, SidePanelTab, TerminalPlatformKey, TerminalShellPrefs, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds, WindowState } from './ui'
 export {
   isTerminalHeight,
   sanitizeTerminalShellPrefs,
@@ -362,6 +364,7 @@ export {
   SCHEDULE_IPC,
   SCHEDULE_PUSH,
   validateScheduleInput,
+  validScheduleFilename,
 } from './schedule'
 export type {
   Schedule,
@@ -707,3 +710,5 @@ export type {
   PluginSource,
   PluginStatus,
 } from './plugin'
+
+export { ICON_NAMES, isIconName, isIconEmoji, isIconValue, type IconName } from './icon'

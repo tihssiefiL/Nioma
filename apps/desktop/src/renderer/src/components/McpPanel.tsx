@@ -7,7 +7,7 @@ import {
   refreshMcpAtom,
 } from '../atoms/mcp-atoms'
 import { createEmptyMcpForm, formFromServer, type McpFormState } from '../lib/mcp-form'
-import { Checkbox, confirm } from '../ui'
+import { Button, Checkbox, confirm } from '../ui'
 import { McpServerForm } from './McpServerForm'
 import { settingsFormDirtyAtom } from '../atoms/app-view-atoms'
 import { formatIpcError } from '../lib/ipc-error'
@@ -52,10 +52,19 @@ export function McpPanel(): React.JSX.Element {
     setForm(null)
   }
 
+  function clearProbe(name: string): void {
+    setProbes((previous) => {
+      const next = { ...previous }
+      delete next[name]
+      return next
+    })
+  }
+
   async function toggle(server: McpServerConfig, enabled: boolean): Promise<void> {
     setError('')
     try {
       applySnapshot(await window.nioma.mcp.save({ ...server, enabled }))
+      clearProbe(server.name)
     } catch (cause) {
       setError(formatIpcError(cause))
     }
@@ -73,17 +82,14 @@ export function McpPanel(): React.JSX.Element {
     setError('')
     try {
       applySnapshot(await window.nioma.mcp.remove(server.name))
-      setProbes((previous) => {
-        const next = { ...previous }
-        delete next[server.name]
-        return next
-      })
+      clearProbe(server.name)
     } catch (cause) {
       setError(formatIpcError(cause))
     }
   }
 
   async function test(server: McpServerConfig): Promise<void> {
+    if (server.enabled === false) return
     setTestingName(server.name)
     try {
       const result = await window.nioma.mcp.test(server)
@@ -122,6 +128,7 @@ export function McpPanel(): React.JSX.Element {
           key={form.original ?? 'create'}
           initial={form}
           onSaved={() => {
+            if (form.original) clearProbe(form.original)
             setForm(null)
             void refresh()
           }}
@@ -179,7 +186,7 @@ export function McpPanel(): React.JSX.Element {
       ) : (
         <div className="channel-list">
           {servers.map((server) => {
-            const probe = probes[server.name]
+            const probe = server.enabled === false ? undefined : probes[server.name]
             return (
               <article className="channel-card mcp-card" key={server.name}>
                 <div className="channel-main">
@@ -226,13 +233,13 @@ export function McpPanel(): React.JSX.Element {
                   ) : null}
                 </div>
                 <div className="channel-actions mcp-actions">
-                  <button
-                    type="button"
+                  <Button
+                    title={server.enabled === false ? '请先启用服务器再测试' : undefined}
                     onClick={() => void test(server)}
-                    disabled={testingName === server.name}
+                    disabled={server.enabled === false || testingName === server.name}
                   >
-                    {testingName === server.name ? '测试中…' : '测试'}
-                  </button>
+                    {testingName === server.name ? '测试中…' : '测试连接'}
+                  </Button>
                   <button
                     type="button"
                     onClick={() => {

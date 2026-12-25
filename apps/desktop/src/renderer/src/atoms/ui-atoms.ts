@@ -3,9 +3,10 @@ import { dropTurnQueueAtom } from './turn-queues'
 import { atom } from 'jotai'
 import { activeSessionIdAtom } from './session-atoms'
 import { atomWithStorage } from 'jotai/utils'
-import { DEFAULT_NOTIFY_DURATION_MS, DEFAULT_QUIT_HOLD_MS, DEFAULT_UI_SCALE, isGitChangeView, isNotificationPlacement, isNotifyDurationMs, isSidePanelTab } from '@nioma/protocol'
+import { DEFAULT_LINK_OPEN_MODE, DEFAULT_NOTIFY_DURATION_MS, DEFAULT_QUIT_HOLD_MS, DEFAULT_UI_SCALE, isGitChangeView, isLinkOpenMode, isNotificationPlacement, isNotifyDurationMs, isSidePanelTab } from '@nioma/protocol'
 import type {
   GitChangeView,
+  LinkOpenMode,
   NotificationPlacement,
   PickedElement,
   PageViewState,
@@ -114,6 +115,23 @@ export function clampFilesSourceView(value: unknown): FilesSourceView {
 
 /** Git 改动列表的显示方式：平铺列表或按目录树。 */
 export const gitChangeViewAtom = atom<GitChangeView>(initialGitChangeView())
+
+/**
+ * Markdown 链接的默认打开方式：Nioma 内置浏览器（默认）或系统默认浏览器。
+ *
+ * 只是渲染层的交互偏好，主进程不需要知道；走 localStorage 与消息导航等显示偏好一致。
+ * 存储值被改坏时回落到出厂默认（Nioma 浏览器）。
+ */
+const rawLinkOpenModeAtom = atomWithStorage<string>('nioma.linkOpenMode', DEFAULT_LINK_OPEN_MODE)
+
+export const linkOpenModeAtom = atom(
+  (get) => clampLinkOpenMode(get(rawLinkOpenModeAtom)),
+  (_get, set, next: LinkOpenMode) => set(rawLinkOpenModeAtom, next),
+)
+
+export function clampLinkOpenMode(value: unknown): LinkOpenMode {
+  return isLinkOpenMode(value) ? value : DEFAULT_LINK_OPEN_MODE
+}
 
 /** 角落通知的展示位置：设置里可配，重启后保持；存储值被改坏时回落右下角。 */
 export const notifyPlacementAtom = atom<NotificationPlacement>(

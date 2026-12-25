@@ -34,7 +34,8 @@ const CAPABILITY: Record<SessionMode, string> = {
 const GENERAL_CAPABILITY = {
   auto:
     '当前为通用助手会话（未绑定项目）：你有本会话独立的工作目录，可在其中读写文件；' +
-    '可以查询本机已安装的运行环境（环境查询工具）、搜索和读取网页，并在缺少信息时向用户提问。' +
+    '可以查询本机已安装的运行环境（环境查询工具）、搜索和读取网页、用页面工具（page_open 等）' +
+    '在内置浏览器中打开和操作网页，并在缺少信息时向用户提问。' +
     '本会话不提供任意命令执行能力（没有 bash / 终端 / 后台作业）。普通问答直接回答即可，不必强行调用工具。',
   off: '当前为纯对话模式（工具已关闭）：你不具备读写文件或执行命令的能力，请直接通过回复解答问题；不要尝试调用工具，也不要输出任何工具调用标记。',
 }
@@ -57,6 +58,20 @@ const SAFETY_RULES =
   '- 构建、测试、dev server 这类可能跑很久的命令，用 bash_background 放后台再用 job_output 读结果，不要卡住整轮；启动的作业要自己用 job_cancel 收尾。\n' +
   '- 需要连续多条命令、且依赖 `cd` 或环境变量的工作，用 shell_run 在持久 shell 里做（状态跨轮保留）；它不是 TTY，不要在里面跑 vim、top 这类全屏程序。\n' +
   '</safety-and-process-rules>'
+
+/**
+ * 浏览器工具选择规则。
+ *
+ * 真实失败：通用助手加载了 browser-automation 技能，却用 shell 调 macOS open /
+ * Safari / Chrome 打开网址，页面没有进入内置浏览器，右侧面板也没有展开。
+ * 这里把「打开网址 → page_open」写成硬规则，配合运行时移除 shell 工具双保险。
+ */
+const BROWSER_RULES =
+  '<browser-rules>\n' +
+  '- 用户要求打开网址、访问网站、查看网页、在网页上操作或截图时，必须优先调用内置浏览器的页面工具：先用 page_open({url})（本地 HTML 用 page_open({path})），再按 page_observe / page_extract / page_act 等继续。\n' +
+  '- 禁止通过 bash、shell_run 或其他命令调用 macOS 的 open、osascript，或启动 Safari、Google Chrome、Firefox 等外部浏览器来打开网页；这些方式不会把页面显示在 Nioma 的内置浏览器里，也绕过了页面工具。\n' +
+  '- 只有用户明确要求用系统默认浏览器或其他外部浏览器打开时才例外；不确定时一律使用内置浏览器 page_open。\n' +
+  '</browser-rules>'
 
 /** Render one context file with a fenced block; dirs already carry a tree. */
 function renderContextFile(file: ContextFile): string {
@@ -127,18 +142,23 @@ export function buildSystemPreamble(
   options?: SystemPreambleOptions,
 ): string {
   const general = options?.scope === 'general'
-  // 工具关闭：纯对话，或通用会话明确关掉了工具。两者对外都必须看起来是「零工具」。
-  const toolsOff = mode === 'chat' || (general && options?.tools === 'off')
+  // 零工具语义：显式关闭工具，以及历史纯对话（mode=chat）都没有任何工具。
+  // 通用助手（general + agent + tools=auto）工具开启时保留页面工具。
+  const toolsOff = mode === 'chat' || options?.tools === 'off'
   // 完整 Agent 能力（带命令执行 / 方案审批）：只有项目 Agent，或显式通用工具模式。
   const agentic = mode === 'agent' && !general
-  const capability = general
-    ? toolsOff
-      ? GENERAL_CAPABILITY.off
-      : GENERAL_CAPABILITY.auto
-    : CAPABILITY[mode]
+  const capability =
+    mode === 'chat'
+      ? CAPABILITY.chat
+      : general
+        ? toolsOff
+          ? GENERAL_CAPABILITY.off
+          : GENERAL_CAPABILITY.auto
+        : CAPABILITY[mode]
   const sections: string[] = [IDENTITY, capability]
   if (agentic) sections.push(SAFETY_RULES)
   if (!toolsOff) sections.push(DELIVERY_RULES)
+  if (!toolsOff) sections.push(BROWSER_RULES)
   if (agentic && planApproval) sections.push(PLAN_RULES)
   // 角色定义紧跟在基础身份之后、项目上下文之前：它要对后面所有段落（项目约定、
   // 记忆、技能）起滤镜作用，放在末尾会被这些内容浸没。仅在传入时出现，
@@ -211,8 +231,7 @@ export function buildSystemPreamble(
   }
 
   const skills = context?.skills ?? []
-  // Chat mode registers no tools, so the skill catalog (which invites the
-  // model to invoke a "skill" tool) must stay out of its prompt too.
+  // 工具关闭 / 历史纯对话不注册 skill 工具，技能目录也不能进提示词。
   if (!toolsOff && skills.length > 0) {
     const render = (skill: (typeof skills)[number]): string =>
       `- ${skill.name}: ${skill.description || '（无描述）'}`

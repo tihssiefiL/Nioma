@@ -197,11 +197,13 @@ try {
   // 切到 Agent 标签：标签按 sessionScopeOf 分流，滑块要真的动而不是瞬移。
   await page.getByRole('button', { name: 'Agent', exact: true }).click()
   await page.getByText('项目会话').waitFor({ timeout: 10_000 })
+  // Chat 在右侧，Agent 在左侧。等滑块回到原点，避免读到切换前的正偏移。
   await page.waitForFunction(
     () => {
-      const t = getComputedStyle(document.querySelector('.mode-thumb')).transform
-      const m = /matrix\(([^)]+)\)/.exec(t)
-      return m ? Number(m[1].split(',')[4]) > 0 : false
+      const thumb = document.querySelector('.mode-switch[data-mode="agent"] .mode-thumb')
+      if (!thumb) return false
+      const transform = getComputedStyle(thumb).transform
+      return transform === 'none' || new DOMMatrixReadOnly(transform).m41 === 0
     },
     undefined,
     { timeout: 5_000 },

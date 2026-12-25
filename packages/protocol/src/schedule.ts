@@ -1,9 +1,11 @@
+import { isIconValue } from './icon'
+
 /**
  * 有限的本地定时任务。
  *
  * 刻意的边界：
  * - 只在应用运行时触发（主进程定时器），不装守护进程、不承诺重启补偿；
- * - 触发的是**普通 Agent 轮次**，授权来自绑定项目，不额外扩权；
+ * - 沿用项目或通用会话的工具边界，导出目录不授予模型；
  * - 不排期「需要即时判断」的任务：它是提醒与例行工作的补充，不是无人值守平台。
  */
 
@@ -11,7 +13,12 @@ export type ScheduleKind = 'interval' | 'daily'
 
 export interface ScheduleInput {
   title: string
-  /** 必须有项目：没有项目就没有文件授权，Agent 跑不了有意义的工作。 */
+  icon?: string
+  /** 旧任务默认 agent。Chat 使用通用助手，projectId 为空字符串。 */
+  mode?: 'agent' | 'chat'
+  output?: 'session' | 'workspace' | 'directory'
+  directory?: string
+  filename?: string
   projectId: string
   prompt: string
   kind: ScheduleKind
@@ -57,6 +64,7 @@ export interface Schedule extends ScheduleInput {
 
 export const SCHEDULE_IPC = {
   LIST: 'schedule:list',
+  PICK_DIRECTORY: 'schedule:pickDirectory',
   CREATE: 'schedule:create',
   UPDATE: 'schedule:update',
   REMOVE: 'schedule:remove',
@@ -104,8 +112,14 @@ export function nextRunAt(input: ScheduleInput, from: number): number {
 
 /** 校验用户输入；返回错误文案而不是抛异常，表单直接显示。 */
 export function validateScheduleInput(input: Partial<ScheduleInput>): string | null {
+  if (input.icon !== undefined && !isIconValue(input.icon)) return '请选择图标或输入一个 Emoji'
   if (!input.title?.trim()) return '标题不能为空'
-  if (!input.projectId) return '必须绑定一个项目'
+  if (input.mode === 'chat' ? !!input.projectId : !input.projectId)
+    return input.mode === 'chat' ? 'Chat 任务不能绑定项目' : '必须绑定一个项目'
+  if (input.output === 'directory' && !input.directory) return '请选择保存目录'
+  if (input.output === 'directory' || input.output === 'workspace') {
+    if (!input.filename || !validScheduleFilename(input.filename)) return '请填写有效的 Markdown 文件名，例如 新闻日报-{date}.md'
+  }
   if (!input.prompt?.trim()) return '任务内容不能为空'
   if (input.prompt.length > 4000) return '任务内容过长（上限 4000 字）'
   if (input.kind === 'interval') {
@@ -117,4 +131,11 @@ export function validateScheduleInput(input: Partial<ScheduleInput>): string | n
     return '时间格式应为 HH:MM'
   }
   return null
+}
+
+/** 只允许普通 Markdown 文件名，目录单独授权。 */
+export function validScheduleFilename(name: string): boolean {
+  return name.length <= 72 && /^[^ .][^\\/]*\.md$/i.test(name) &&
+    !/[<>:"/\\|?*{}\x00-\x1f]/.test(name.replaceAll('{date}', '')) &&
+    !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(name)
 }

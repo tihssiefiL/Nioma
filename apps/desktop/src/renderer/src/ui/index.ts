@@ -52,3 +52,4 @@ export type {
   NotificationTone,
   AppNotification,
 } from './Notification'
+export { Icon, IconPicker } from './Icon'

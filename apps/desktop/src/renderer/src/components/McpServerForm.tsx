@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { McpProbeResult } from '@nioma/protocol'
-import { Checkbox, Input, KeyValueList, Select, StringList } from '../ui'
+import { Button, Checkbox, Input, KeyValueList, Select, StringList } from '../ui'
 import { buildMcpConfig, type McpFormState } from '../lib/mcp-form'
 import { formatIpcError } from '../lib/ipc-error'
 
@@ -32,6 +32,7 @@ export function McpServerForm({ initial, onSaved, onCancel, onDirtyChange }: Mcp
   }, [dirty, onDirtyChange])
 
   const editing = Boolean(form.original)
+  const canTest = form.enabled && initial.enabled
 
   function patch(next: Partial<McpFormState>): void {
     setForm((previous) => ({ ...previous, ...next }))
@@ -41,6 +42,7 @@ export function McpServerForm({ initial, onSaved, onCancel, onDirtyChange }: Mcp
   }
 
   async function test(): Promise<void> {
+    if (!canTest) return
     setTesting(true)
     setError('')
     setProbe(null)
@@ -222,12 +224,14 @@ export function McpServerForm({ initial, onSaved, onCancel, onDirtyChange }: Mcp
       <Checkbox
         checked={form.enabled}
         onChange={(checked) => patch({ enabled: checked })}
-        description="停用后保留配置，但对话里不会注册这个服务器"
+        description={initial.enabled
+          ? '停用后保留配置，对话不会加载该服务器，也无法测试连接'
+          : '服务器已停用，请先启用并保存后再测试连接'}
       >
         启用
       </Checkbox>
 
-      {probe ? (
+      {canTest && probe ? (
         <div className={probe.ok ? 'test-ok mcp-probe' : 'test-fail mcp-probe'}>
           <p>{probe.message}</p>
           {probe.warnings && probe.warnings.length > 0 ? (
@@ -254,9 +258,9 @@ export function McpServerForm({ initial, onSaved, onCancel, onDirtyChange }: Mcp
         <button type="button" className="ghost" onClick={onCancel}>
           取消
         </button>
-        <button type="button" onClick={() => void test()} disabled={testing || saving}>
+        <Button onClick={() => void test()} disabled={!canTest || testing || saving}>
           {testing ? '测试中…' : '测试连接'}
-        </button>
+        </Button>
         <button type="submit" className="primary" disabled={saving || testing}>
           {saving ? '保存中…' : '保存'}
         </button>

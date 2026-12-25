@@ -425,8 +425,15 @@ function setBlockingOverlayCount(next: number): void {
   for (const listener of blockingOverlayListeners) listener(blockingOverlayCount)
 }
 
-/** 浮层打开期间占用一个计数；关闭或卸载时归还。 */
-export function useBlockingOverlay(active: boolean): void {
+/**
+ * 浮层打开期间占用一个计数；关闭或卸载时归还。
+ *
+ * `dismissPopovers: false` 用于「只是需要临时藏起原生页面视图」的交互（例如
+ * 悬停/拖动分隔条）：页面视图一样会盖住分隔条的描线与提示，但没必要顺手把
+ * 用户已经打开的下拉 / 菜单关掉。
+ */
+export function useBlockingOverlay(active: boolean, options: { dismissPopovers?: boolean } = {}): void {
+  const dismissPopovers = options.dismissPopovers !== false
   useEffect(() => {
     if (!active) return
     const wasEmpty = blockingOverlayCount === 0
@@ -434,9 +441,9 @@ export function useBlockingOverlay(active: boolean): void {
     // 新的模态浮层打开：先把仍开着的下拉 / 菜单关掉。否则它们（z-index 更高）会
     // 悬在模态上面，用户点菜单时实际点到遮罩，或反过来——这正是「弹框一来、
     // 点菜单就把正在等的授权/审批误判掉」的场景。
-    if (wasEmpty) dismissOpenPopovers()
+    if (wasEmpty && dismissPopovers) dismissOpenPopovers()
     return () => setBlockingOverlayCount(blockingOverlayCount - 1)
-  }, [active])
+  }, [active, dismissPopovers])
 }
 
 /** 仅测试用：把计数归零，避免用例之间互相污染。 */

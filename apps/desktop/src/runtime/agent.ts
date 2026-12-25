@@ -36,7 +36,8 @@ import {
   type WebSearchResult,
 } from '@nioma/protocol'
 import { CHANNEL_VENDORS, isProviderType } from '@nioma/protocol'
-import { buildRunOptions, withCommandAllowlistPolicy } from './run-options'
+import { buildRunOptions } from './run-options'
+import { buildSessionToolset, sessionToolFlags } from './tool-set'
 import {
   buildChannelRunModel,
   buildProviderRegistration,
@@ -178,31 +179,6 @@ const compacting = new Set<string>()
  * handful of children; anything beyond this is a runaway loop, not throughput.
  */
 const MAX_CONCURRENT_RUNS = 6
-
-/** 通用助手不注册的工具名：任意命令执行及其间接入口，以及依赖项目/会话状态的工具。 */
-const GENERAL_DENIED_TOOLS: ReadonlySet<string> = new Set([
-  'bash',
-  'bash_background',
-  'job_output',
-  'job_cancel',
-  'shell_run',
-  'shell_reset',
-  'memory_list',
-  'memory_add',
-  'memory_update',
-  'memory_delete',
-  'todo_list',
-  'todo_add',
-  'todo_toggle',
-  'todo_delete',
-  'task_plan',
-  'task_set_status',
-  'task_list',
-  'task_clear',
-  'delegate_agent',
-  'delegate_agents',
-  'propose_plan',
-])
 
 /** Pending reverse-RPC calls to the host (main process). */
 const hostPending = new Map<
@@ -436,16 +412,6 @@ type SessionBoundHostMethod =
  * 与 Pi 的 tools 白名单是两个不同的层：这里筛的是**注册到 Pi 的**自定义工具，
  * 白名单是 Pi 侧能不能调用，两者叠加生效。
  */
-function selectTools(
-  tools: ToolDefinition[],
-  policy: AgentToolPolicy | undefined,
-): ToolDefinition[] {
-  if (!policy) return tools
-  const allow = policy.allow ? new Set(policy.allow) : null
-  const deny = new Set(policy.deny ?? [])
-  return tools.filter((tool) => (allow === null || allow.has(tool.name)) && !deny.has(tool.name))
-}
-
 /**
  * Session-bound host call: memory and todo tools never see a session id, so it
  * is injected here exactly once for every call.
@@ -599,8 +565,9 @@ async function runAgent(
 
   // 通用助手（未绑定项目）与「工具关闭」都在这里定型：注册哪些工具、提示词
   // 说什么，都以这两个布尔量为准，避免提示词与实际注册结果各说一套。
-  const generalSession = options.scope === 'general'
-  const toolsOff = options.mode === 'chat' || options.tools === 'off'
+  // 历史纯对话（mode=chat）与显式关闭工具（tools=off）都保持零工具语义；
+  // 通用助手工具开启时保留内置浏览器页面工具，但不注册任意命令入口。
+  const { general: generalSession, toolsOff } = sessionToolFlags(options)
 
   try {
     const pi = await import('@earendil-works/pi-coding-agent')
@@ -798,7 +765,7 @@ async function runAgent(
         result?.message ?? describeError('PROJECT_PROTECTED', paths.join('、')),
       )
     }
-    let rawTools = [
+    const baseTools = [
       createGrantedReadTool(readGrants, pi),
       createGrantedGrepTool(readGrants, pi),
       createGrantedFindTool(readGrants, pi),
@@ -958,23 +925,14 @@ async function runAgent(
       }),
     ]
 
-    // 通用助手只保留可限制权限的工具：读写限工作目录与临时授权、搜索、网页读取、
-    // 交互、环境查询。任意命令执行（bash / 持久 shell / 后台作业）与它们的间接
-    // 入口（页面工具能跑页面脚本、委派能派生带工具的会话、记忆工具会把本机临时
-    // 结果写进长期记忆）一律不注册——模型看不到，也无法通过提示词或快捷指令打开。
-    if (generalSession) {
-      rawTools = rawTools.filter(
-        (tool) =>
-          !GENERAL_DENIED_TOOLS.has(tool.name) && !tool.name.startsWith('page_'),
-      )
-    }
-
-    // 后台作业复用同一个 bash 工具：授权、危险命令确认、沙箱与进程记账都走
-    // 既有那条路，这里只把输出转进作业缓冲，并让工具立刻返回。
-    const bashTool = rawTools.find((tool) => tool.name === 'bash')
-    if (bashTool) {
-      rawTools.push(
-        ...createBackgroundJobTools(pi, typebox, {
+    // 先完成全部工具注册（含后台作业、持久 shell），再统一做最终权限过滤。
+    // 通用会话不注册禁止的 Shell / 后台作业工具；即使未来有工具在过滤后被追加，
+    // 也会在这里的最终过滤里被拦下。
+    const toolset = buildSessionToolset(
+      {
+        base: baseTools,
+        background: (bashTool) =>
+          createBackgroundJobTools(pi, typebox, {
           store: backgroundJobs,
           sessionId,
           newId: () => `job-${randomUUID().slice(0, 8)}`,
@@ -1007,13 +965,8 @@ async function runAgent(
             if (finalText.length > seen) onChunk(finalText.slice(seen))
           },
         }),
-      )
-    }
-
-    // 持久 shell：cd / 环境变量跨轮保留。复用与前台 bash 同一套授权与沙箱，
-    // 只是把 shell 本身留在内存里；不引入 PTY，因此全屏 TUI 程序不支持。
-    rawTools.push(
-      ...createShellTools(pi, typebox, {
+        shell: () =>
+          createShellTools(pi, typebox, {
         context: { shell: winShell?.label ?? 'bash', sessionId, runId },
         authorize: winShell ? (command, cwd) => authorizeCommand(command, cwd, grants,
           governance, winShell.kind === 'powershell') : undefined,
@@ -1092,7 +1045,16 @@ async function runAgent(
           return shell
         },
       }),
+      },
+      {
+        mode: options.mode,
+        scope: options.scope,
+        tools: options.tools,
+        toolPolicy: options.toolPolicy,
+        commandAllowlist: options.commandAllowlist,
+      },
     )
+    const effectiveTools = toolset.effective
 
     // Resume this conversation's Pi transcript so earlier turns stay in
     // context; the static Nioma framing rides the system prompt instead of
@@ -1118,13 +1080,6 @@ async function runAgent(
       applyContinueLeaf(sessionManager as unknown as PiSessionTree, options.piStartLeafId)
     }
     piLeafIdBefore = sessionManager.getLeafId() ?? undefined
-    // Chat mode registers nothing at all, so a stale choice can never leak a
-    // tool into a conversation that promises to have none. The tool policy
-    // narrows what an agent run may reach; it never widens it.
-    const effectiveTools =
-      toolsOff
-        ? []
-        : selectTools(rawTools, withCommandAllowlistPolicy(options.toolPolicy, options.commandAllowlist))
     // 不变量：方案门禁开启时，解锁门禁的 propose_plan 必须对模型可见。
     // 门禁在 applyToolPipeline 里套在 write/edit 上，而工具可见性由白名单
     // 过滤决定——两者来源不同，白名单漏掉 propose_plan 的症状是子会话
@@ -1183,7 +1138,7 @@ async function runAgent(
                 // 覆盖校验看的是**注册**集合，不是过滤后的集合：白名单收窄
                 // 不应该把「某个工具没注册」这个错误掩盖成「本轮不需要」。
                 // 通用助手刻意只注册一个子集，不适用这份完整清单。
-                if (!generalSession) assertToolCoverage(rawTools.map((tool) => tool.name))
+                if (!generalSession) assertToolCoverage(toolset.registered.map((tool) => tool.name))
                 return effectiveTools.map((tool) => tool.name)
               })(),
               // `mcp__` entries make Pi filter MCP tools by this allowlist, so
@@ -1844,6 +1799,7 @@ function handleRequest(request: RuntimeRequest): void {
       emit({
         kind: 'event',
         type: 'run.started',
+        ...(request.payload.scheduledInput ? { scheduledInput: request.payload.scheduledInput } : {}),
         runId,
         sessionId: request.payload.sessionId,
         startedAt,

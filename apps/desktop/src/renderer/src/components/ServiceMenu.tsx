@@ -6,6 +6,8 @@ import { activeProjectIdAtom } from '../atoms/project-atoms'
 import { selectTerminalTab } from '../lib/terminal-manager'
 import { tabOfSession } from '../lib/session-tab'
 import { formatIpcError } from '../lib/ipc-error'
+import { addSessionQuoteDraftAtom } from '../atoms/quote-drafts'
+import { useLinkOpener } from '../lib/link-open'
 import { CopyIcon } from './ChatChrome'
 import { Button, Popover, Tooltip, confirm, notify } from '../ui'
 
@@ -18,6 +20,18 @@ export function serviceOrigin(service: ListeningService): string {
   if (owner.kind === 'session') return `Agent · 会话「${owner.title}」`
   if (owner.kind === 'terminal') return `终端 · ${owner.projectName}`
   return owner.app ? `外部 · ${owner.app}` : '外部程序'
+}
+
+const nonWeb = new Set(['Kotlin Daemon', 'Gradle Daemon', 'Redis', 'PostgreSQL', 'MongoDB', 'MySQL'])
+
+function purpose(kind: string): string {
+  if (kind === 'Kotlin Daemon') return 'Kotlin 后台编译 · 内部通信端口'
+  if (kind === 'Gradle Daemon') return 'Gradle 后台构建 · 内部通信端口'
+  if (nonWeb.has(kind)) return '数据库连接 · 非网页端口'
+  if (['Vite', 'Angular', 'Vue', 'React', 'Webpack', 'Storybook'].includes(kind)) return '前端开发与预览'
+  if (['Next.js', 'Nuxt', 'Astro', 'SvelteKit', 'Remix', 'Spring Boot', 'Flask', 'Django', 'FastAPI', 'Uvicorn', 'Gunicorn'].includes(kind)) return 'Web 应用或接口服务'
+  if (kind === 'Docker') return '容器端口转发 · 协议未知'
+  return '用途未识别 · 未确认是否支持 HTTP'
 }
 
 /** 一条服务的展示摘要：端口 · 类型 · 来源。 */
@@ -76,6 +90,20 @@ async function copyAddress(url: string): Promise<void> {
 }
 
 export function ServiceMenu(): React.JSX.Element | null {
+  const links = useLinkOpener()
+  const addQuote = useSetAtom(addSessionQuoteDraftAtom)
+  function quote(service: ListeningService): void {
+    const text = [
+      [service.kind, service.entry, purpose(service.kind)].filter(Boolean).join(' · '),
+      `监听 ${service.address} · 端口 ${service.ports.join('、')} · PID ${service.pid}`,
+      serviceOrigin(service),
+      service.parent && `父进程 ${service.parent}`,
+    ].filter(Boolean).join('\n')
+    const result = addQuote({ source: 'service', text })
+    if (result === 'added') setOpen(false)
+    else notify.warn({ title: result === 'duplicate' ? '已引用该服务' : '无法添加引用，请检查会话和引用数量' })
+  }
+
   const [snapshot, setSnapshot] = useState<ServicesSnapshot | null>(null)
   const [open, setOpen] = useState(false)
   const [busyPid, setBusyPid] = useState<number | null>(null)
@@ -199,7 +227,7 @@ export function ServiceMenu(): React.JSX.Element | null {
     <Popover
       label="正在运行的服务"
       placement="top"
-      maxWidth={380}
+      maxWidth={470}
       open={open}
       onOpenChange={setOpen}
       trigger={
@@ -245,31 +273,49 @@ export function ServiceMenu(): React.JSX.Element | null {
             <li key={service.id} className="service-row">
               <ServiceMark kind={service.kind} />
               <div className="service-info">
-                {service.ports.map((port, index) => {
+                <div className="service-endpoint">
+                  <strong>{service.kind} {service.entry}</strong>
+                  <span className="service-pid">PID {service.pid}</span>
+                  <Button variant="ghost" className="service-origin" disabled={!activeSession}
+                    title={activeSession ? '引用到对话' : '请先进入会话'} onClick={() => quote(service)}>引用到对话</Button>
+                </div>
+                <div>{purpose(service.kind)}</div>
+                {service.ports.map((port) => {
                   const address = `localhost:${port}`
                   const url = `http://${address}`
-                  const openAddress = () => window.open(url, '_blank', 'noopener,noreferrer')
+                  const openAddress = () => {
+                    if (links.plan(url).defaultMethod === 'in-app') setOpen(false)
+                    links.open(url)
+                  }
+                  const canBrowse = !nonWeb.has(service.kind)
                   return (
                     <div key={port} className="service-endpoint">
-                      <span className="service-kind">{index === 0 && service.kind}</span>
-                      <Button variant="ghost" className="service-address" onClick={openAddress}>
-                        {address}
-                      </Button>
+                      {canBrowse ? (
+                        <Button variant="ghost" className="service-address" onClick={openAddress}>
+                          {address}
+                        </Button>
+                      ) : <code>{address}</code>}
                       <div className="service-actions">
-                        <Tooltip label="在浏览器中打开">
-                          <Button variant="ghost" className="service-icon"
-                            aria-label={`在浏览器中打开 ${address}`} onClick={openAddress}>
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
-                              stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-                              <circle cx="12" cy="12" r="10" />
-                              <ellipse cx="12" cy="12" rx="4.5" ry="10" />
-                              <path d="M2 12h20" />
-                            </svg>
-                          </Button>
-                        </Tooltip>
+                        {canBrowse && activeSession && (
+                          <Button variant="ghost" aria-label={`在内置浏览器中打开 ${address}`}
+                            onClick={() => { setOpen(false); links.open(url, 'in-app') }}>内置浏览器</Button>
+                        )}
+                        {canBrowse && (
+                          <Tooltip label="在系统浏览器中打开">
+                            <Button variant="ghost" className="service-icon"
+                              aria-label={`在系统浏览器中打开 ${address}`} onClick={() => links.open(url, 'system')}>
+                              <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+                                stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                                <circle cx="12" cy="12" r="10" />
+                                <ellipse cx="12" cy="12" rx="4.5" ry="10" />
+                                <path d="M2 12h20" />
+                              </svg>
+                            </Button>
+                          </Tooltip>
+                        )}
                         <Tooltip label="复制地址">
                           <Button variant="ghost" className="service-icon"
-                            aria-label={`复制 ${address}`} onClick={() => void copyAddress(url)}>
+                            aria-label={`复制 ${address}`} onClick={() => void copyAddress(canBrowse ? url : address)}>
                             <CopyIcon />
                           </Button>
                         </Tooltip>
@@ -279,7 +325,7 @@ export function ServiceMenu(): React.JSX.Element | null {
                 })}
                 <div className="service-row-meta" title={serviceDetail(service)}>
                   {service.owner.kind === 'external' ? (
-                    <span>{service.owner.app || '未知来源'}</span>
+                    <span>{service.owner.app && service.owner.app !== service.command ? service.owner.app : service.parent ? '外部程序' : '未知来源'}</span>
                   ) : (
                     <Button variant="ghost" className="service-origin"
                       aria-label={`打开 ${serviceSummary(service)}`} onClick={() => openOrigin(service)}>
@@ -287,6 +333,7 @@ export function ServiceMenu(): React.JSX.Element | null {
                     </Button>
                   )}
                   <span> · {service.command}</span>
+                  {service.parent && <span> · 父进程 {service.parent}</span>}
                 </div>
               </div>
               {service.owner.kind !== 'external' && (

@@ -23,10 +23,13 @@ export function registerMcpIpc(store: McpStore): void {
     return snapshot(store)
   })
 
-  // Probing starts a real process (stdio) or opens a real connection (HTTP), so
-  // it runs on the saved definition the form is showing, before the user saves.
-  ipcMain.handle(MCP_IPC.TEST, (_event, input: unknown): Promise<McpProbeResult> => {
+  // 草稿可预先测试，但不能通过修改草稿绕过已保存的停用状态。
+  ipcMain.handle(MCP_IPC.TEST, async (_event, input: unknown): Promise<McpProbeResult> => {
     const config = validateMcpServerConfig(input)
+    const saved = store.list().find((server) => server.name === config.name)
+    if (config.enabled === false || saved?.enabled === false) {
+      return { ok: false, message: '服务器已停用，请先启用并保存后再测试', tools: [] }
+    }
     return probeMcpServer(config)
   })
 }

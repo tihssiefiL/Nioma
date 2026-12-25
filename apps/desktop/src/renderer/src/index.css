@@ -1869,6 +1869,47 @@ button.danger:hover {
   text-underline-offset: 2px;
 }
 
+/* Markdown 链接悬停时露出「另一种打开方式」按钮：默认隐藏不占位，
+   绝对定位贴链接右侧，避免悬停时正文发生折行抖动。 */
+.message-text.markdown .md-link-with-alt {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+}
+
+.md-link-alt {
+  position: absolute;
+  top: 50%;
+  right: -18px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--bg-button);
+  color: var(--text-secondary);
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease;
+}
+
+.md-link-with-alt:hover .md-link-alt,
+.md-link-with-alt:focus-within .md-link-alt {
+  opacity: 1;
+  visibility: visible;
+}
+
+.md-link-alt:hover,
+.md-link-alt:focus-visible {
+  color: var(--accent-hover);
+  background: var(--bg-button-hover);
+}
+
 .message-text.markdown :where(strong) {
   color: var(--text-active);
   font-weight: 600;
@@ -12850,7 +12891,7 @@ body.is-resizing .workspace {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: 340px;
+  width: 430px;
   max-width: 100%;
   font-size: 12px;
 }

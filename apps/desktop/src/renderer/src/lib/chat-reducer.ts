@@ -169,6 +169,7 @@ export function appendUserTurn(
   modelId?: string,
   /** 用户划词引用的原文；随乐观回显一起出现，历史恢复时也从 turn 记录还原。 */
   quotes?: SelectionQuote[],
+  startedAt = Date.now(),
 ): SessionChatState {
   const next = [...state.messages]
   next.push(
@@ -179,7 +180,7 @@ export function appendUserTurn(
       turnId,
       // 发送时刻：历史里这一轮记的是 turn.startedAt，这里先用本地当下时间，
       // 刷新前后看到的都是「这条消息什么时候发的」。
-      startedAt: Date.now(),
+      startedAt,
       ...(attachments.length > 0 ? { attachments } : {}),
       // 元素跟消息一起存：历史记录要能回答「当时指的是哪个元素」。
       ...(pickedElements && pickedElements.length > 0 ? { pickedElements } : {}),
@@ -194,7 +195,7 @@ export function appendUserTurn(
       ...(modelId ? { modelId } : {}),
       // Provisional: `run.started` replaces it with the runtime's own stamp a
       // few milliseconds later, and the final message keeps the authoritative one.
-      startedAt: Date.now(),
+      startedAt,
     },
   )
   return {
@@ -383,6 +384,11 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
   }
 
   if (event.type === 'run.started') {
+    // 定时触发和“立即运行”都没有输入框的乐观回显。按轮次建消息，保留相同内容的不同轮次。
+    if (event.scheduledInput !== undefined) {
+      if (state.messages.some(message => message.turnId === event.runId)) return state
+      state = appendUserTurn(state, event.scheduledInput, event.runId, [], undefined, event.modelId, undefined, event.startedAt)
+    }
     // A new turn begins: fresh step list, open the steps panel, mark streaming.
     // 模型取自 runtime 实际传入的 channel：既覆盖乐观回显里的发送时选择，
     // 也让本窗口没有发出、只收到事件的轮次同样能带上模型。

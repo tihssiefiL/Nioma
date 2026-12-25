@@ -1,4 +1,6 @@
-import { pickChannelModel, type AgentContext, type AgentGrant, type Schedule } from '@nioma/protocol'
+import { prepareScheduleOutput } from './schedule-output'
+import { ensureGeneralWorkspace } from './general-workspace'
+import { pickChannelModel, sessionScopeOf, type AgentContext, type AgentGrant, type Schedule } from '@nioma/protocol'
 import type { RuntimePayloadMap } from '@nioma/protocol'
 import type { ChannelService } from './channel-service'
 import type { MemoryStore } from './memory-store'
@@ -31,23 +33,17 @@ export interface ScheduledRunDeps {
   plugins?: PluginManager
 }
 
-/**
- * 定时任务触发的一轮对话。
- *
- * 刻意只支持 Agent 模式的一条纯文本请求：没有附件、没有 @ 引用、MCP 关闭。
- * 这三样都需要用户在场挑选，自动任务里替用户决定等于悄悄扩大授权面。文件授权
- * 仍然只来自绑定项目，和手动发消息完全一致。
- */
-export async function startScheduledRun(
-  deps: ScheduledRunDeps,
-  schedule: Schedule,
-): Promise<{ sessionId: string; runId: string }> {
-  const project = deps.store.getProject(schedule.projectId)
-  if (!project) throw new Error('绑定项目已不存在，请重新导入')
-
-  const cached = schedule.sessionId ? deps.store.getSession(schedule.sessionId) : undefined
-  // 防御：旧会话必须属于当前绑定项目，项目改过但残留旧会话时新建一段。
-  const existing = cached && cached.projectId === project.id ? cached : undefined
+export async function startScheduledRun(deps: ScheduledRunDeps, schedule: Schedule) {
+  const general = schedule.mode === 'chat'
+  const project = general ? undefined : deps.store.getProject(schedule.projectId)
+  if (!general && !project) throw new Error('绑定项目已不存在，请重新导入')
+  const existing = schedule.sessionId ? deps.store.getSession(schedule.sessionId) : undefined
+  if (schedule.sessionId && !existing) throw new Error('目标会话已删除，请重新选择会话')
+  if (existing && (existing.mode !== 'agent' || existing.origin === 'child' || existing.childWriteScope ||
+      existing.flow || existing.workerTaskId || existing.projectId !== (project?.id ?? '') ||
+      sessionScopeOf(existing) !== (general ? 'general' : 'project'))) {
+    throw new Error('会话与定时任务不匹配，请重新选择')
+  }
   const channelId = schedule.channelId ?? existing?.channelId ?? deps.channelService.list()[0]?.id
   if (!channelId) throw new Error('还没有配置模型渠道')
 
@@ -60,23 +56,27 @@ export async function startScheduledRun(
   const session =
     existing ??
     deps.store.createSession({
-      projectId: project.id,
+      projectId: project?.id ?? '',
+      scope: general ? 'general' : 'project',
       title: `⏱ ${schedule.title}`.slice(0, 80),
       channelId,
       modelId,
     })
 
-  const grants: AgentGrant[] = projectGrants(project).map((grant) => ({
-    root: grant.root,
-    mode: grant.mode,
-    source: 'project',
+  const workspace = project ? projectGrants(project) : [{
+    root: ensureGeneralWorkspace(session.id), mode: 'write' as const,
+    source: 'general-workspace' as const, grantedAt: Date.now(),
+  }]
+  const saveReply = prepareScheduleOutput(schedule, workspace[0]!)
+  const grants: AgentGrant[] = workspace.map(({ root, mode }) => ({
+    root, mode, source: general ? 'general-workspace' : 'project',
   }))
 
   // 插件运行计划：与手动发送同一套三级生效规则；定时任务没有会话级指定之外的
   // 交互，所以只带项目覆盖与会话记录里已存的指定。
   const pluginPlan = buildPluginRunPlan(deps.plugins, {
     mode: 'agent',
-    projectId: project.id,
+    projectId: project?.id,
     sessionPlugins: session.plugins ?? [],
   })
   // 快捷指令：定时任务的提示词也可以写成 `/weekly …`，命中即展开为模板正文。
@@ -84,16 +84,15 @@ export async function startScheduledRun(
   const pluginMcp = pluginOnlyMcpPlan(pluginPlan)
 
   const context: AgentContext = {
-    projectInstructions: readProjectInstructions([project.root]),
+    projectInstructions: project ? readProjectInstructions([project.root]) : undefined,
     memory: deps.memoryStore
       .list()
-      .filter((item) => !item.projectId || item.projectId === project.id),
-    todos: deps.todoStore?.list(project.id) ?? [],
-    tasks: deps.taskStore ? deps.taskStore.list(session.id) : [],
+      .filter((item) => !item.projectId || item.projectId === project?.id),
+    todos: project ? deps.todoStore?.list(project.id) ?? [] : [],
+    tasks: project && deps.taskStore ? deps.taskStore.list(session.id) : [],
     skills: mergePluginSkills(
       deps.skillStore.catalogForSession({
-        projectRoot: project.root,
-        skillRefs: project.skillRefs,
+        ...(project ? { projectRoot: project.root, skillRefs: project.skillRefs } : {}),
         skillPins: session.skillPins,
       }),
       pluginPlan,
@@ -101,9 +100,14 @@ export async function startScheduledRun(
     ...(pluginPlan.configs.length > 0 ? { pluginConfigs: pluginPlan.configs } : {}),
   }
 
+  const branch = deps.sessionLog.readSession(session.id)
+  const leaf = branch.turns.at(-1)?.piLeafId
   const { runId } = await deps.runtime.startRun({
     sessionId: session.id,
+    ...(general ? { scope: 'general' as const, tools: session.tools ?? 'auto' } : {}),
+    ...(branch.branched ? (leaf ? { piStartLeafId: leaf } : { piStartBeforeIndex: branch.turns.length }) : {}),
     input: expanded.input.trim() || schedule.prompt,
+    scheduledInput: schedule.prompt,
     channel: {
       provider: target.provider,
       baseUrl: target.baseUrl,
@@ -115,11 +119,11 @@ export async function startScheduledRun(
     mode: 'agent',
     // 插件声明的 MCP 服务器随计划加载；用户 MCP 在定时任务里仍然关闭。
     ...(pluginMcp ? { mcp: pluginMcp } : {}),
-    // 自动任务不替用户跳过方案审批：用户没在场，就不能替他点头。
-    planApproval: deps.isPlanBypassed?.(session.id) !== true,
+    // 与手动 Chat 一致：通用助手不注册 propose_plan，只有项目会话使用方案审批。
+    planApproval: !general && deps.isPlanBypassed?.(session.id) !== true,
   })
 
   deps.sessionLog.appendTurnStart(session.id, runId, schedule.prompt, [], [], { modelId, source: 'schedule' })
   deps.store.updateSession(session.id, { title: session.title })
-  return { sessionId: session.id, runId }
+  return { sessionId: session.id, runId, saveReply }
 }

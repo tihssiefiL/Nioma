@@ -6,6 +6,7 @@ import type { ListeningService, ServicesSnapshot, SessionInfo } from '@nioma/pro
 import { activeProjectIdAtom } from '../atoms/project-atoms'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
 import { ConfirmHost, NotificationHost, destroyNotifications } from '../ui'
+import { sessionQuoteDraftsAtom } from '../atoms/quote-drafts'
 import { ServiceMenu } from './ServiceMenu'
 
 afterEach(() => {
@@ -66,6 +67,33 @@ function setup(services: ListeningService[]) {
 }
 
 describe('ServiceMenu', () => {
+  it('quotes daemon metadata in Chat without arguments or browser actions', async () => {
+    const store = getDefaultStore()
+    store.set(modeAtom, 'chat')
+    store.set(activeSessionIdAtom, 'chat-test')
+    setup([{ ...terminalService, kind: 'Kotlin Daemon', entry: '2.3.20',
+      parent: 'Gradle Daemon 9.5.0 (PID 12)', commandLine: 'java --secret' }])
+    fireEvent.click(await screen.findByLabelText('正在运行的服务 · 1 个'))
+    expect(screen.queryByLabelText(/浏览器中打开/)).toBeNull()
+    fireEvent.click(await screen.findByText('引用到对话'))
+    const draft = store.get(sessionQuoteDraftsAtom)[0]
+    expect(draft?.source).toBe('service')
+    expect(draft?.text).toContain('Gradle Daemon 9.5.0')
+    expect(draft?.text).not.toContain('secret')
+  })
+
+  it('opens the selected port in the current Chat browser', async () => {
+    const store = getDefaultStore()
+    store.set(modeAtom, 'chat')
+    store.set(activeSessionIdAtom, 'chat-test')
+    setup([sessionService])
+    const navigate = vi.fn(async () => undefined)
+    Object.assign(window.nioma, { page: { navigate } })
+    fireEvent.click(await screen.findByLabelText('正在运行的服务 · 1 个'))
+    fireEvent.click(await screen.findByLabelText('在内置浏览器中打开 localhost:3000'))
+    expect(navigate).toHaveBeenCalledWith('chat-test', 'http://localhost:3000')
+  })
+
   it('lists services with kind, ports and whether Agent or the terminal started them', async () => {
     setup([sessionService, terminalService])
     const trigger = await screen.findByLabelText('正在运行的服务 · 2 个')
@@ -113,9 +141,9 @@ describe('ServiceMenu', () => {
     fireEvent.click(await screen.findByLabelText('正在运行的服务 · 1 个'))
     fireEvent.click(await screen.findByText('localhost:3001'))
     expect(open).toHaveBeenCalledWith('http://localhost:3001', '_blank', 'noopener,noreferrer')
-    const globe = screen.getByLabelText('在浏览器中打开 localhost:3000')
+    const globe = screen.getByLabelText('在系统浏览器中打开 localhost:3000')
     fireEvent.focus(globe)
-    expect(await screen.findByText('在浏览器中打开')).toBeTruthy()
+    expect(await screen.findByText('在系统浏览器中打开')).toBeTruthy()
     fireEvent.click(globe)
     expect(open).toHaveBeenLastCalledWith('http://localhost:3000', '_blank', 'noopener,noreferrer')
     fireEvent.click(screen.getByLabelText('复制 localhost:3000'))

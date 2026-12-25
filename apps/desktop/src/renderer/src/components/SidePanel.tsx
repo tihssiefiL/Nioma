@@ -62,6 +62,7 @@ import { notifyAttachmentsChanged, MAX_ATTACHMENT_BYTES, readFileAsBase64, subsc
 import { planDrop, type DropCandidate } from '../lib/reference-drop'
 import { formatIpcError } from '../lib/ipc-error'
 import { centerTabInStrip } from '../lib/tab-strip'
+import { resolvePagePanelFocus } from '../lib/page-panel-focus'
 import { fileManagerLabel, fileManagerName } from '../lib/file-manager'
 import { ChangesTab } from './ChangesTab'
 import { GitTab } from './GitTab'
@@ -99,6 +100,8 @@ const TABS: Array<{ id: SidePanelTab; label: string }> = [
   { id: 'git', label: 'Git' },
   { id: 'memory', label: '记忆' },
   { id: 'todos', label: '待办' },
+  /** 页面：内置浏览器，Chat 也能看网页；原生视图在 DOM 之上，这里只挖洞。 */
+  { id: 'page', label: '页面' },
 ]
 
 /**
@@ -111,8 +114,6 @@ const TABS: Array<{ id: SidePanelTab; label: string }> = [
 const AGENT_TABS: Array<{ id: SidePanelTab; label: string }> = [
   { id: 'skills', label: '技能' },
   { id: 'shell', label: '执行记录' },
-  /** 页面：看 Agent 正在操作什么。原生视图在 DOM 之上，这里只挖洞。 */
-  { id: 'page', label: '页面' },
 ]
 
 export function SidePanel(): React.JSX.Element | null {
@@ -185,13 +186,17 @@ export function SidePanel(): React.JSX.Element | null {
   const pageState = useAtomValue(pageViewStateAtom)
   const setPageState = useSetAtom(setPageViewStateAtom)
   /**
-   * 已经为哪个页面自动切过 Tab。
+   * 每个会话最近一次看到的页面事实（激活标签 + 聚焦信号）。
    *
-   * 自动切换只在「新页面打开」时做一次。之前是每收到一次状态推送就切，
-   * 结果用户切到 Shell 之后，页面只要刷新/加载完推一次状态就被强行拽回
-   * 「页面」Tab —— 看起来就是「切换 tab 被覆盖」。
+   * 自动切换只在「新页面打开」或 page_open 成功（focusToken 递增）时做一次。
+   * 之前是每收到一次状态推送就切，结果用户切到 Shell 之后，页面只要刷新/加载完
+   * 推一次状态就被强行拽回「页面」Tab —— 看起来就是「切换 tab 被覆盖」。
    */
-  const autoSwitchedPageRef = useRef<string | null>(null)
+  const pageFocusRef = useRef<{ pages: Map<string, string | null>; tokens: Map<string, number> }>({
+    pages: new Map(),
+    tokens: new Map(),
+  })
+  const clearPreview = useSetAtom(clearActivePreviewAtom)
 
   // 切会话时主动拉一次：主进程只在页面变化时推送，不会替我们推新会话的状态。
   // 少了这一步，从「有页面的会话」切到「也有页面的会话」会看不到后者。
@@ -202,7 +207,11 @@ export function SidePanel(): React.JSX.Element | null {
     void api
       .state(sessionId)
       .then((next) => {
-        if (!cancelled && next) setPageState(next)
+        if (cancelled || !next) return
+        setPageState(next)
+        // 只是切会话回来，不是新 page_open：记录基线，不触发自动展开。
+        pageFocusRef.current.pages.set(next.sessionId, next.open ? next.activePageId : null)
+        pageFocusRef.current.tokens.set(next.sessionId, next.open ? (next.focusToken ?? 0) : 0)
       })
       .catch(() => undefined)
     return () => {
@@ -216,17 +225,26 @@ export function SidePanel(): React.JSX.Element | null {
     if (typeof subscribe !== 'function') return
     const unsubscribe = subscribe((next) => {
       setPageState(next)
-      // 只在新页面出现时自动切过去；同一个页面后续的状态更新不再抢焦点。
-      const isNewPage = next.open && next.activePageId !== autoSwitchedPageRef.current
-      if (!next.open) autoSwitchedPageRef.current = null
-      if (next.open && next.sessionId === sessionId && isNewPage) {
-        autoSwitchedPageRef.current = next.activePageId
+      const tracker = pageFocusRef.current
+      const previousPageId = tracker.pages.get(next.sessionId) ?? null
+      const previousToken = tracker.tokens.get(next.sessionId) ?? 0
+      const decision = resolvePagePanelFocus({
+        next,
+        activeSessionId: sessionId,
+        previousPageId,
+        previousToken,
+      })
+      tracker.pages.set(next.sessionId, decision.pageId)
+      tracker.tokens.set(next.sessionId, decision.token)
+      if (decision.focus) {
+        // 预览标签会占满正文，不先清掉的话即使切到「页面」也看不到内置浏览器。
+        clearPreview()
         setCollapsed(false)
         setTab('page')
       }
     })
     return unsubscribe
-  }, [sessionId, setPageState, setCollapsed, setTab])
+  }, [sessionId, setPageState, clearPreview, setCollapsed, setTab])
 
   // Opening a referenced file from the composer must be visible: unfold the
   // panel and land on the files tab before FilesTab consumes the request.

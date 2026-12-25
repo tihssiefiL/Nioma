@@ -452,6 +452,17 @@ export function isNotifyDurationMs(value: unknown): value is number {
   )
 }
 
+/* --- 链接打开方式 ----------------------------------------------------- */
+
+/** Markdown 里的链接默认在哪里打开：Nioma 内置浏览器（右侧「页面」面板）或系统默认浏览器。 */
+export type LinkOpenMode = 'in-app' | 'system'
+
+export const DEFAULT_LINK_OPEN_MODE: LinkOpenMode = 'in-app'
+
+export function isLinkOpenMode(value: unknown): value is LinkOpenMode {
+  return value === 'in-app' || value === 'system'
+}
+
 /* --- 预览标签 --------------------------------------------------------- */
 
 /**

@@ -390,6 +390,7 @@ const api = {
     ): Promise<boolean> => ipcRenderer.invoke(AGENT_IPC.RESPOND, interactionId, payload),
   },
   schedule: {
+    pickDirectory: (): Promise<string | null> => ipcRenderer.invoke(SCHEDULE_IPC.PICK_DIRECTORY),
     list: (): Promise<Schedule[]> => ipcRenderer.invoke(SCHEDULE_IPC.LIST),
     create: (input: ScheduleInput): Promise<Schedule> =>
       ipcRenderer.invoke(SCHEDULE_IPC.CREATE, input),

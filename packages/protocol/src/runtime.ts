@@ -95,6 +95,8 @@ export interface RuntimePayloadMap {
     verification?: string[]
     sessionId: string
     input: string
+    /** 定时任务回显用户原文，不展示插件展开后的提示词。 */
+    scheduledInput?: string
     channel: AgentChannel
     grants: AgentGrant[]
     attachments?: RuntimeAttachment[]
@@ -205,6 +207,7 @@ export type RuntimeEvent =
   | {
       kind: 'event'
       type: 'run.started'
+      scheduledInput?: string
       runId: string
       sessionId: string
       /** Epoch ms the runtime accepted the turn; basis for the live clock. */

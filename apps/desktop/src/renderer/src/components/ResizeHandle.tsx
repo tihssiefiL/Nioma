@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useBlockingOverlay } from '../ui/hooks'
 
 /**
  * 容器边缘的尺寸拖拽手柄：左右两侧与底部面板的上边缘共用。
@@ -35,7 +36,13 @@ export function ResizeHandle({
   onChange: (width: number) => void
 }): React.JSX.Element {
   const [dragging, setDragging] = useState(false)
+  const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
   const vertical = edge === 'top'
+  // 右侧「页面」是原生 WebContentsView，永远压在 DOM 之上：不藏起来的话，
+  // 分隔条的悬停/拖动描线与原生 title 提示会被它盖掉半截。悬停、聚焦、拖动
+  // 期间临时隐藏页面视图；这里只为显示描线，不关闭已打开的下拉与菜单。
+  useBlockingOverlay(hovered || focused || dragging, { dismissPopovers: false })
 
   /** 指针位移换算成尺寸：手柄在右边界时同向，在左边界时反向，在上边界时向上变大。 */
   function sizeAt(startSize: number, deltaPrimary: number): number {
@@ -94,6 +101,10 @@ export function ResizeHandle({
       data-edge={edge}
       className={`resize-handle${vertical ? ' resize-handle-horizontal' : ''}${dragging ? ' dragging' : ''}`}
       title={`${label}，双击恢复默认`}
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
       onPointerDown={handlePointerDown}
       onKeyDown={handleKeyDown}
       onDragStart={(event) => event.preventDefault()}
