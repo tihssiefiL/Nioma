@@ -586,6 +586,24 @@ button.danger:hover {
   color: var(--warn-soft-text);
 }
 
+/* 凭据保护提示：仅在异常状态出现，正文 + 处理建议 + 重试入口。 */
+.credential-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.credential-notice-hint {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.credential-notice-actions {
+  display: flex;
+  gap: 8px;
+}
+
 .empty {
   padding: 36px 20px;
   border: 1px dashed var(--border);

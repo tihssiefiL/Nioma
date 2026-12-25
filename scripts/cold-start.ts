@@ -1,8 +1,9 @@
 /** Cold-start verification of the packaged app: real model turn from asar. */
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { _electron as electron } from 'playwright'
+import { copyCredentialFiles } from './lib/e2e-harness'
 
 const exe = resolve('apps/desktop/release/mac-arm64/Nioma.app/Contents/MacOS/Nioma')
 if (!existsSync(exe)) throw new Error('打包产物不存在，先跑 bun run dist:mac')
@@ -11,9 +12,7 @@ const realHome = join(homedir(), '.nioma')
 const home = mkdtempSync(join(tmpdir(), 'nioma-cold-home-'))
 const project = mkdtempSync(join(tmpdir(), 'nioma-cold-project-'))
 
-for (const file of ['channels.json', 'secrets.json', 'master.key']) {
-  copyFileSync(join(realHome, file), join(home, file))
-}
+copyCredentialFiles(realHome, home)
 writeFileSync(join(project, 'README.md'), '# 冷启动测试\n')
 writeFileSync(
   join(home, 'projects.json'),

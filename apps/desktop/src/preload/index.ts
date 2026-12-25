@@ -8,6 +8,7 @@ import {
   ANALYSIS_PUSH,
   ATTACHMENT_IPC,
   CHANNEL_IPC,
+  CREDENTIALS_IPC,
   FILE_IPC,
   FILE_PUSH,
   GIT_IPC,
@@ -71,6 +72,7 @@ import type {
   ChangeHistoryEntry,
   CheckpointRestoreResult,
   ContextUsage,
+  CredentialProtectionStatus,
   ExpertInput,
   ExpertProfile,
   ProjectStack,
@@ -908,6 +910,19 @@ const api = {
     test: (id: string): Promise<ChannelTestResult> => ipcRenderer.invoke(CHANNEL_IPC.TEST, id),
     models: (input: ChannelModelsRequest): Promise<ChannelModelsResult> =>
       ipcRenderer.invoke(CHANNEL_IPC.MODELS, input),
+  },
+  credentials: {
+    status: (): Promise<CredentialProtectionStatus> =>
+      ipcRenderer.invoke(CREDENTIALS_IPC.STATUS),
+    retry: (): Promise<CredentialProtectionStatus> => ipcRenderer.invoke(CREDENTIALS_IPC.RETRY),
+    onChanged: (listener: (status: CredentialProtectionStatus) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, status: CredentialProtectionStatus): void =>
+        listener(status)
+      ipcRenderer.on(CREDENTIALS_IPC.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(CREDENTIALS_IPC.CHANGED, handler)
+      }
+    },
   },
   memory: {
     list: (sessionId?: string): Promise<MemoryItem[]> => ipcRenderer.invoke(MEMORY_IPC.LIST, sessionId),

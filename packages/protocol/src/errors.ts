@@ -268,6 +268,19 @@ export const ERROR_CODES = {
   PROJECT_PROTECTED: '目标受已登记项目保护，Chat 对已登记项目最多只读',
   // 项目转交（ProjectHandoff）：结构化转交记录参数无效
   HANDOFF_INVALID: '项目转交内容无效',
+  // 凭据保护（P0）：系统保护密钥 + 独立数据密钥，原数据不可覆盖
+  /** 系统安全存储（钥匙串 / DPAPI / 密钥环）不可用或尚未解锁；Linux basic_text 视为不可用。 */
+  CREDENTIAL_STORE_UNAVAILABLE: '系统凭据保护不可用，请解锁系统钥匙串后重试',
+  /** 已有凭据密文，但包装密钥缺失、损坏或与密文/版本指针不匹配。 */
+  CREDENTIAL_KEY_MISSING: '凭据密钥缺失或损坏，原数据已保留',
+  /** 凭据数据文件、版本指针或旧版 secrets.json 校验失败。 */
+  CREDENTIAL_DATA_CORRUPT: '凭据数据损坏或校验失败，原数据已保留',
+  /** 旧版凭据迁移写入或重新打开校验失败；旧数据与旧密钥保留。 */
+  CREDENTIAL_MIGRATION_FAILED: '旧版凭据迁移失败，原数据已保留',
+  /** 旧版 master.key / secrets.json 清理未完成，副本仍在磁盘。 */
+  CREDENTIAL_LEGACY_BACKUP: '旧版凭据副本仍在磁盘，请勿复制配置目录',
+  /** 凭据原子写入失败；原文件保持不变。 */
+  CREDENTIAL_STORE_WRITE_FAILED: '凭据写入失败，原数据已保留',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

@@ -25,6 +25,7 @@ import type {
   ChangeHistoryEntry,
   CheckpointRestoreResult,
   ContextUsage,
+  CredentialProtectionStatus,
   ExpertInput,
   ExpertProfile,
   ProjectStack,
@@ -565,6 +566,12 @@ declare global {
         test(id: string): Promise<ChannelTestResult>
         /** Ask the endpoint for its model list (falls back to presets). */
         models(input: ChannelModelsRequest): Promise<ChannelModelsResult>
+      }
+      credentials: {
+        status(): Promise<CredentialProtectionStatus>
+        /** 重新探测系统保护、解锁密钥并继续未完成的迁移 / 清理。 */
+        retry(): Promise<CredentialProtectionStatus>
+        onChanged(listener: (status: CredentialProtectionStatus) => void): () => void
       }
       memory: {
         list(sessionId?: string): Promise<MemoryItem[]>

@@ -442,6 +442,13 @@ export type {
   UpdateDownloadPush,
 } from './diagnostics'
 export { CHANNEL_IPC } from './channel'
+export { CREDENTIAL_PROTECTION_STATES, CREDENTIALS_IPC } from './credentials'
+export type {
+  CredentialActiveVersion,
+  CredentialProtectionState,
+  CredentialProtectionStatus,
+  CredentialsIpcChannel,
+} from './credentials'
 export { MEMORY_IPC, MEMORY_PUSH } from './memory'
 export type { MemoryInput, MemoryItem, MemorySource } from './memory'
 export { SKILL_IPC } from './skill'

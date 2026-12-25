@@ -3,6 +3,7 @@ import { CHANNEL_VENDORS, type ChannelModelsResult, type ProviderType } from '@n
 import { CheckboxGroup, Input, Select } from '../ui'
 import { presetOf, PROVIDER_GROUPS, type ChannelFormState } from '../lib/channel-presets'
 import { formatIpcError } from '../lib/ipc-error'
+import { CredentialProtectionNotice } from './CredentialProtectionNotice'
 
 interface ChannelFormProps {
   initial: ChannelFormState
@@ -126,6 +127,8 @@ export function ChannelForm({ initial, title, onSaved, onCancel, onDirtyChange }
       }}
     >
       {title ? <h2>{title}</h2> : null}
+
+      <CredentialProtectionNotice />
 
       {error ? <div className="alert error">{error}</div> : null}
 

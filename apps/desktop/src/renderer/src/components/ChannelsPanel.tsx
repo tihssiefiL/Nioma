@@ -4,6 +4,7 @@ import { CHANNEL_VENDORS, providerLabel, providerRequiresKey } from '@nioma/prot
 import type { ChannelPublic, ChannelTestResult } from '@nioma/protocol'
 import { createEmptyForm, type ChannelFormState } from '../lib/channel-presets'
 import { ChannelForm } from './ChannelForm'
+import { CredentialProtectionNotice } from './CredentialProtectionNotice'
 import { confirm } from '../ui'
 import { settingsFormDirtyAtom } from '../atoms/app-view-atoms'
 import { formatIpcError } from '../lib/ipc-error'
@@ -139,13 +140,15 @@ export function ChannelsPanel(): React.JSX.Element {
         <div>
           <h2>模型渠道</h2>
           <p className="muted">
-            API Key 使用本地密钥加密保存在本机（AES-256-GCM，master.key 权限 600），不会上传，也不会回显。
+            API Key 用本机系统保护的密钥加密保存（AES-256-GCM），不会上传，也不会回显。
           </p>
         </div>
         <button type="button" className="primary" onClick={openCreate}>
           添加渠道
         </button>
       </header>
+
+      <CredentialProtectionNotice />
 
       {error ? <div className="alert error">{error}</div> : null}
 

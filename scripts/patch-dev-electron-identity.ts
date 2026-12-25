@@ -20,8 +20,9 @@ import { dirname, join, resolve } from 'node:path'
  * bun cache copy and other checkouts among them), so Launch Services can hand
  * back an untouched foreign bundle's atom logo. Giving the dev bundle its own
  * identifier makes that lookup unambiguous. Nothing keys user data, secrets or
- * the AES master key off the identifier: userData is pinned to appData/Nioma
- * in bootstrap.ts and secrets live in a FileSecretStore master.key.
+ * the safeStorage-wrapped data key off the identifier: userData is pinned to
+ * appData/Nioma in bootstrap.ts and the credential store protects its data key
+ * with Electron safeStorage (wrapped key + metadata in secret-keys.json).
  *
  * Editing sealed resources breaks the shipped code signature on arm64,
  * therefore the bundle is re-signed ad-hoc right after the patch. Safe to

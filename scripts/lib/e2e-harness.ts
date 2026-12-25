@@ -8,7 +8,7 @@
  * 这里只做「准备与读状态」，不涉及任何被验证的业务逻辑 —— 断言仍留在各脚本里。
  */
 
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { _electron as electron, type ElectronApplication, type Page } from 'playwright'
@@ -83,6 +83,65 @@ function credentialsHome(): string {
   throw new Error('缺少可用的渠道配置：请先在应用里保存渠道与 Key（~/.nioma-dev 或 ~/.nioma）')
 }
 
+/** 新版受保护凭据布局：独立数据密钥（safeStorage 包装）、版本指针、密文。 */
+const PROTECTED_CREDENTIAL_FILES = ['secret-keys.json', 'secrets.state.json', 'secrets.v2.json'] as const
+/** 旧版布局：明文 master.key 与 v1 密文，只用于来源尚未升级的机器。 */
+const LEGACY_CREDENTIAL_FILES = ['secrets.json', 'master.key'] as const
+
+/**
+ * 复制渠道与凭据到隔离 home。
+ *
+ * 新版包装密钥由 Electron safeStorage 保护，按 OS 用户（钥匙串 / DPAPI /
+ * 密钥环）而非配置目录绑定，所以同一用户下换 home 仍能解开。源目录还是旧版
+ * 时原样复制，由应用启动时自动迁移。
+ */
+export function copyCredentialFiles(sourceHome: string, targetHome: string): void {
+  const channels = join(sourceHome, 'channels.json')
+  if (!existsSync(channels)) {
+    throw new Error(`缺少 ${channels}，请先在应用里保存渠道与 Key`)
+  }
+  const hasProtected =
+    existsSync(join(sourceHome, 'secret-keys.json')) && existsSync(join(sourceHome, 'secrets.v2.json'))
+  const hasLegacy =
+    existsSync(join(sourceHome, 'secrets.json')) && existsSync(join(sourceHome, 'master.key'))
+  if (!hasProtected && !hasLegacy) {
+    throw new Error(
+      `缺少凭据文件：${sourceHome} 需要受保护凭据（${PROTECTED_CREDENTIAL_FILES.join('/')}）或旧版凭据（${LEGACY_CREDENTIAL_FILES.join('/')}）`,
+    )
+  }
+  copyFileSync(channels, join(targetHome, 'channels.json'))
+  for (const file of [...PROTECTED_CREDENTIAL_FILES, ...LEGACY_CREDENTIAL_FILES]) {
+    const from = join(sourceHome, file)
+    if (existsSync(from)) copyFileSync(from, join(targetHome, file))
+  }
+}
+
+/** 当前生效的密文文件：有版本指针时为新版 secrets.v2.json，否则为旧版 secrets.json。 */
+export interface StoredSecretFile {
+  file: 'secrets.json' | 'secrets.v2.json'
+  container: Record<string, unknown>
+  entries: Record<string, string>
+  formatPrefix: 'v1.' | 'v2.'
+}
+
+/** 读取隔离 home 的生效密文（用于检查前缀与克隆一个密文条目做第二渠道）。 */
+export function readStoredSecretFile(home: string): StoredSecretFile {
+  if (existsSync(join(home, 'secrets.state.json'))) {
+    const file = 'secrets.v2.json'
+    const container = JSON.parse(readFileSync(join(home, file), 'utf8')) as Record<string, unknown>
+    const entries = (container.entries ?? {}) as Record<string, string>
+    return { file, container, entries, formatPrefix: 'v2.' }
+  }
+  const file = 'secrets.json'
+  const container = JSON.parse(readFileSync(join(home, file), 'utf8')) as Record<string, unknown>
+  return { file, container, entries: container as Record<string, string>, formatPrefix: 'v1.' }
+}
+
+/** 把克隆后的密文写回生效密文文件（v2 的 entries 与 container.entries 同一对象）。 */
+export function writeStoredSecretFile(home: string, stored: StoredSecretFile): void {
+  writeFileSync(join(home, stored.file), JSON.stringify(stored.container))
+}
+
 /** 准备隔离环境：凭据复制、项目与会话预置、技能启用。 */
 export function prepareHarness(options: HarnessOptions): Harness {
   const home = mkdtempSync(join(tmpdir(), `nioma-${options.prefix}-home-`))
@@ -109,11 +168,7 @@ export function prepareHarness(options: HarnessOptions): Harness {
     )
   } else {
     const source = credentialsHome()
-    for (const file of ['channels.json', 'secrets.json', 'master.key']) {
-      const from = join(source, file)
-      if (!existsSync(from)) throw new Error(`缺少 ${from}，请先在应用里保存渠道与 Key`)
-      copyFileSync(from, join(home, file))
-    }
+    copyCredentialFiles(source, home)
   }
 
   for (const dir of options.projectDirs ?? []) {

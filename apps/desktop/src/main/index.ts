@@ -45,6 +45,7 @@ import { registerReferenceIpc } from './ipc/references'
 import { registerProjectIpc } from './ipc/projects'
 import { registerStoreRecoveryIpc } from './ipc/store-recovery'
 import { registerChannelIpc } from './ipc/channels'
+import { registerCredentialIpc } from './ipc/credentials'
 import { AgentRuntimeClient } from './runtime/agent-runtime-client'
 import { TerminalRuntimeClient } from './runtime/terminal-runtime-client'
 import { ChannelService } from './services/channel-service'
@@ -118,7 +119,8 @@ import { UiPrefsStore } from './services/ui-prefs-store'
 import { AnalysisBudgetStore } from './services/analysis-budget-store'
 import { resolveWindowPosition } from './services/window-placement'
 import { applyWindowState, readWindowState } from './services/window-state'
-import { FileSecretStore } from './storage/file-secret-store'
+import { CredentialStore } from './storage/credential-store'
+import { electronSafeStorage } from './storage/electron-safe-storage'
 import { webSearch } from './services/web-search'
 import { PageSessionService } from './services/page-session'
 import { installPageProtocol, registerPageScheme } from './services/page-protocol'
@@ -449,7 +451,7 @@ app.whenReady().then(() => {
   cleanSpillDirs(join(getConfigDir(), 'spill'))
   cleanProcessRegistries(join(getConfigDir(), 'processes'), SPILL_MAX_AGE_MS)
 
-  const secretStore = new FileSecretStore()
+  const secretStore = new CredentialStore({ protection: electronSafeStorage })
   const channelService = new ChannelService(secretStore)
   const projectStore = new ProjectSessionStore()
   const sessionLog = new SessionLog()
@@ -489,7 +491,7 @@ app.whenReady().then(() => {
   const builtinSkillsDir = resolveBuiltinSkillsDir(app.getAppPath(), app.isPackaged, process.resourcesPath)
   const skillStore = new SkillStore({ builtinDir: builtinSkillsDir })
   // 内置插件同样随应用分发（resources/plugins，只读）；用户导入的插件与配置
-  // 落在 ~/.nioma/plugins，凭据走 FileSecretStore。
+  // 落在 ~/.nioma/plugins，凭据走系统保护的 CredentialStore。
   const builtinPluginsDir = resolveBuiltinPluginsDir(app.getAppPath(), app.isPackaged, process.resourcesPath)
   const pluginManager = new PluginManager({
     builtinDir: builtinPluginsDir,
@@ -762,6 +764,7 @@ app.whenReady().then(() => {
       ? { ok: true, message: '已发送测试通知' }
       : { ok: false, message: '系统拒绝了通知，请在系统设置里允许 Nioma 或 Electron' }
   })
+  registerCredentialIpc(secretStore)
   registerChannelIpc(channelService)
   const agentEvents: RuntimeEvent[] = []
   /** 统一的入队口：运行时事件、宿主交互事件与恢复快照共用同一条有序队列。 */

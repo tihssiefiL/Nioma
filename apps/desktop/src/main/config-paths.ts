@@ -13,6 +13,7 @@ export function getChannelsPath(): string {
   return join(getConfigDir(), 'channels.json')
 }
 
+/** 凭据存储链路：旧版 FileSecretStore 的密文文件，只读迁移后清理。 */
 export function getSecretsPath(): string {
   return join(getConfigDir(), 'secrets.json')
 }

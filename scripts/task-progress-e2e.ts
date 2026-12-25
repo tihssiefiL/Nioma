@@ -11,22 +11,21 @@
  * task 工具名——customTools 只注册不够，不在白名单里会被 Pi 过滤，模型根本看不到。
  * 这个 bug 就是被本脚本抓到的，别把这段断言删了。
  *
- * 用真实渠道（复制 ~/.nioma 的 channels/secrets/master.key），只发一轮请求。
+ * 用真实渠道（复制 ~/.nioma 的渠道与凭据，兼容受保护新布局与旧版 master.key），只发一轮请求。
  * 运行：bun run build && bun run e2e:tasks
  */
-import { copyFileSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { _electron as electron } from 'playwright'
+import { copyCredentialFiles } from './lib/e2e-harness'
 
 const entry = resolve('apps/desktop/out/main/index.js')
 const realHome = join(homedir(), '.nioma')
 const home = mkdtempSync(join(tmpdir(), 'nioma-task-probe-'))
 const project = mkdtempSync(join(tmpdir(), 'nioma-task-proj-'))
 
-for (const file of ['channels.json', 'secrets.json', 'master.key']) {
-  copyFileSync(join(realHome, file), join(home, file))
-}
+copyCredentialFiles(realHome, home)
 
 writeFileSync(join(project, 'README.md'), '# 探针项目\n\n用来验证会话任务进度。\n')
 

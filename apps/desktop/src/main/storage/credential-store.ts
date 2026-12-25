@@ -1,0 +1,1239 @@
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
+import { describeError } from '@nioma/protocol'
+import type {
+  CredentialActiveVersion,
+  CredentialProtectionState,
+  CredentialProtectionStatus,
+  ErrorCode,
+} from '@nioma/protocol'
+import { getConfigDir } from '../config-paths'
+import { writeJsonFileAtomic } from './safe-file'
+import type { SecretStore } from './secret-store'
+
+export const CREDENTIAL_KEY_REGISTRY_FILE = 'secret-keys.json'
+export const CREDENTIAL_POINTER_FILE = 'secrets.state.json'
+export const CREDENTIAL_DATA_FILE = 'secrets.v2.json'
+/** 旧版 FileSecretStore 的密文文件，只读迁移后清理。 */
+export const LEGACY_SECRETS_FILE = 'secrets.json'
+/** 旧版同目录明文密钥，迁移完成后清理；绝不再生成。 */
+export const LEGACY_MASTER_KEY_FILE = 'master.key'
+
+const KEY_BYTES = 32
+const IV_BYTES = 12
+const TAG_BYTES = 16
+const DATA_KEY_PURPOSE = 'credentials'
+const DATA_FORMAT_VERSION = 2
+const POINTER_FORMAT_VERSION = 1
+const ENTRY_VERSION_V2 = 'v2'
+const ENTRY_VERSION_V1 = 'v1'
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
+
+/**
+ * Electron safeStorage 的最小适配面。凭据存储不直接 import electron，
+ * 便于单测注入可控的系统保护（可用性、锁定、不同系统密钥）。
+ */
+export interface SafeStorageAdapter {
+  isEncryptionAvailable(): boolean
+  encryptString(plainText: string): Buffer
+  decryptString(encrypted: Buffer): string
+  /** Linux 上显式检查 backend；basic_text 视为系统保护不可用。 */
+  getSelectedStorageBackend?(): string
+}
+
+/** 系统保护（safeStorage）当前可用性与后端名称。 */
+export interface SafeStorageProbe {
+  available: boolean
+  backend: string
+}
+
+/**
+ * 探测 Electron safeStorage 的系统保护可用性。
+ *
+ * CredentialStore 与搜索索引密钥存储共用同一判定（Linux 上只有真实密钥环
+ * 才算可用，basic_text / unknown 一律视为不可用），避免两处口径漂移。
+ */
+export function probeSafeStorageProtection(
+  protection: SafeStorageAdapter,
+  platform: NodeJS.Platform = process.platform,
+): SafeStorageProbe {
+  let backend = 'unknown'
+  if (platform === 'darwin') {
+    backend = 'keychain'
+  } else if (platform === 'win32') {
+    backend = 'dpapi'
+  } else if (platform === 'linux') {
+    try {
+      backend =
+        typeof protection.getSelectedStorageBackend === 'function'
+          ? protection.getSelectedStorageBackend()
+          : 'unknown'
+    } catch {
+      backend = 'unknown'
+    }
+  } else {
+    backend = 'safeStorage'
+  }
+
+  let available = false
+  try {
+    available = protection.isEncryptionAvailable()
+  } catch {
+    available = false
+  }
+  if (available && platform === 'linux') {
+    // Linux 只有真实钥匙环才算系统保护；basic_text / unknown 一律视为不可用。
+    available =
+      backend === 'gnome_libsecret' ||
+      backend === 'kwallet' ||
+      backend === 'kwallet5' ||
+      backend === 'kwallet6'
+  }
+  return { available, backend }
+}
+
+export interface CredentialStoreOptions {
+  dir?: string
+  protection: SafeStorageAdapter
+  platform?: NodeJS.Platform
+  now?: () => number
+  randomId?: () => string
+}
+
+class KeyUnavailableError extends Error {}
+class KeyMissingError extends Error {}
+class DataCorruptError extends Error {}
+class MigrationError extends Error {}
+class StoreWriteError extends Error {}
+
+type PendingOp =
+  | { type: 'set'; id: string; value: string }
+  | { type: 'delete'; id: string }
+  | { type: 'deleteByPrefix'; prefix: string }
+
+interface StoredCredentialKey {
+  purpose: typeof DATA_KEY_PURPOSE
+  keyId: string
+  keyVersion: number
+  algorithm: 'aes-256-gcm'
+  protection: 'safeStorage'
+  wrappedKey: string
+  createdAt: number
+}
+
+interface KeyRegistry {
+  version: 1
+  keys: Record<string, unknown>
+}
+
+interface StorePointer {
+  version: 1
+  purpose: typeof DATA_KEY_PURPOSE
+  active: 'v2'
+  file: typeof CREDENTIAL_DATA_FILE
+  keyId: string
+  keyVersion: number
+  migratedFrom?: 'legacy'
+}
+
+interface DataEnvelope {
+  version: 2
+  purpose: typeof DATA_KEY_PURPOSE
+  keyId: string
+  keyVersion: number
+  cipher: 'aes-256-gcm'
+  entries: Record<string, string>
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function errorDetail(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim()) return error.message.trim()
+  return fallback
+}
+
+/** 严格 base64：拒绝非法字符、错误补位与 Node 的宽松解码。 */
+function decodeBase64(value: string, allowEmpty: boolean): Buffer {
+  if (value.length === 0) {
+    if (allowEmpty) return Buffer.alloc(0)
+    throw new Error('空的 base64 字段')
+  }
+  if (value.length % 4 !== 0 || !BASE64_RE.test(value)) throw new Error('无效的 base64 字段')
+  const decoded = Buffer.from(value, 'base64')
+  if (decoded.toString('base64') !== value) throw new Error('无效的 base64 字段')
+  return decoded
+}
+
+function readJsonObject(path: string): Record<string, unknown> {
+  let raw: string
+  try {
+    raw = readFileSync(path, 'utf8')
+  } catch {
+    throw new DataCorruptError('文件不可读')
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new DataCorruptError('不是有效 JSON')
+  }
+  if (!isPlainObject(parsed)) throw new DataCorruptError('顶层结构不是对象')
+  return parsed
+}
+
+function splitEntry(
+  payload: string,
+  version: 'v1' | 'v2',
+): { iv: Buffer; tag: Buffer; data: Buffer } {
+  const parts = payload.split('.')
+  if (parts.length !== 4) throw new Error('未知的密文格式')
+  const entryVersion = parts[0]
+  const ivText = parts[1]
+  const tagText = parts[2]
+  const dataText = parts[3]
+  if (entryVersion !== version || ivText === undefined || tagText === undefined || dataText === undefined) {
+    throw new Error('未知的密文格式')
+  }
+  const iv = decodeBase64(ivText, false)
+  const tag = decodeBase64(tagText, false)
+  // 新格式允许空字符串明文（密文段为空）；旧版实现拒绝空密文段。
+  const data = decodeBase64(dataText, version === 'v2')
+  if (iv.length !== IV_BYTES || tag.length !== TAG_BYTES) throw new Error('密文长度无效')
+  return { iv, tag, data }
+}
+
+function decryptEntry(key: Buffer, payload: string, version: 'v1' | 'v2'): string {
+  const { iv, tag, data } = splitEntry(payload, version)
+  const decipher = createDecipheriv('aes-256-gcm', key, iv)
+  decipher.setAuthTag(tag)
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8')
+}
+
+function encryptEntry(key: Buffer, plain: string): string {
+  const iv = randomBytes(IV_BYTES)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
+  return [
+    ENTRY_VERSION_V2,
+    iv.toString('base64'),
+    cipher.getAuthTag().toString('base64'),
+    encrypted.toString('base64'),
+  ].join('.')
+}
+
+function countUnreadableEntries(key: Buffer, entries: Record<string, string>): number {
+  let count = 0
+  for (const payload of Object.values(entries)) {
+    try {
+      decryptEntry(key, payload, 'v2')
+    } catch {
+      count += 1
+    }
+  }
+  return count
+}
+
+function verifyEntries(
+  key: Buffer,
+  entries: Record<string, string>,
+  expected: Record<string, string>,
+): boolean {
+  const actualIds = Object.keys(entries)
+  const expectedIds = Object.keys(expected)
+  if (actualIds.length !== expectedIds.length) return false
+  for (const id of expectedIds) {
+    if (!Object.prototype.hasOwnProperty.call(entries, id)) return false
+    const payload = entries[id]
+    const expectedValue = expected[id]
+    if (payload === undefined || expectedValue === undefined) return false
+    try {
+      if (decryptEntry(key, payload, 'v2') !== expectedValue) return false
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+function backendLabel(backend: string): string {
+  switch (backend) {
+    case 'keychain':
+      return 'macOS 钥匙串'
+    case 'dpapi':
+      return 'Windows DPAPI'
+    case 'gnome_libsecret':
+      return 'Linux libsecret 密钥环'
+    case 'kwallet':
+    case 'kwallet5':
+    case 'kwallet6':
+      return 'KDE KWallet 密钥环'
+    case 'basic_text':
+      return 'Linux basic_text（明文）'
+    case 'unknown':
+      return '未知系统保护后端'
+    case 'safeStorage':
+      return 'Electron safeStorage'
+    default:
+      return backend || '系统保护'
+  }
+}
+
+function readPointerFile(path: string): StorePointer {
+  let obj: Record<string, unknown>
+  try {
+    obj = readJsonObject(path)
+  } catch (error) {
+    throw new DataCorruptError(`凭据版本指针${errorDetail(error, '损坏')}`)
+  }
+  if (
+    obj.version !== POINTER_FORMAT_VERSION ||
+    obj.purpose !== DATA_KEY_PURPOSE ||
+    obj.active !== 'v2' ||
+    obj.file !== CREDENTIAL_DATA_FILE ||
+    typeof obj.keyId !== 'string' ||
+    !obj.keyId ||
+    typeof obj.keyVersion !== 'number' ||
+    !Number.isInteger(obj.keyVersion) ||
+    obj.keyVersion < 1 ||
+    (obj.migratedFrom !== undefined && obj.migratedFrom !== 'legacy') ||
+    (obj.switchedAt !== undefined && typeof obj.switchedAt !== 'number')
+  ) {
+    throw new DataCorruptError('凭据版本指针结构无效')
+  }
+  return {
+    version: 1,
+    purpose: DATA_KEY_PURPOSE,
+    active: 'v2',
+    file: CREDENTIAL_DATA_FILE,
+    keyId: obj.keyId,
+    keyVersion: obj.keyVersion,
+    ...(obj.migratedFrom === 'legacy' ? { migratedFrom: 'legacy' as const } : {}),
+  }
+}
+
+function readDataFile(path: string): DataEnvelope {
+  let obj: Record<string, unknown>
+  try {
+    obj = readJsonObject(path)
+  } catch (error) {
+    throw new DataCorruptError(`凭据数据文件${errorDetail(error, '损坏')}`)
+  }
+  if (
+    obj.version !== DATA_FORMAT_VERSION ||
+    obj.purpose !== DATA_KEY_PURPOSE ||
+    obj.cipher !== 'aes-256-gcm' ||
+    typeof obj.keyId !== 'string' ||
+    !obj.keyId ||
+    typeof obj.keyVersion !== 'number' ||
+    !Number.isInteger(obj.keyVersion) ||
+    obj.keyVersion < 1 ||
+    !isPlainObject(obj.entries)
+  ) {
+    throw new DataCorruptError('凭据数据文件结构无效')
+  }
+  const entries: Record<string, string> = {}
+  for (const [id, value] of Object.entries(obj.entries)) {
+    if (!id || typeof value !== 'string') throw new DataCorruptError('凭据条目结构无效')
+    entries[id] = value
+  }
+  return {
+    version: 2,
+    purpose: DATA_KEY_PURPOSE,
+    keyId: obj.keyId,
+    keyVersion: obj.keyVersion,
+    cipher: 'aes-256-gcm',
+    entries,
+  }
+}
+
+function applyPendingOps(
+  base: Record<string, string>,
+  pending: readonly PendingOp[],
+  key: Buffer,
+): Record<string, string> {
+  const next = { ...base }
+  for (const op of pending) {
+    if (op.type === 'set') {
+      next[op.id] = encryptEntry(key, op.value)
+    } else if (op.type === 'delete') {
+      delete next[op.id]
+    } else {
+      for (const id of Object.keys(next)) {
+        if (id.startsWith(op.prefix)) delete next[id]
+      }
+    }
+  }
+  return next
+}
+
+interface StatusDetails {
+  activeVersion: CredentialActiveVersion
+  legacyBackup: boolean
+  unreadableEntries: number
+  memoryOnly: boolean
+  persistedReadable: boolean
+  message: string
+  hint?: string
+}
+
+/**
+ * 凭据的保护存储（P0）。
+ *
+ * 文件布局（配置目录）：
+ * - `secret-keys.json`：按用途保存的数据密钥。只存 safeStorage 包装后的密钥与
+ *   用途 / keyVersion / keyId 元数据；当前只写入 `credentials`，其余用途留待后续。
+ * - `secrets.v2.json`：AES-256-GCM 密文条目（`v2.<iv>.<tag>.<data>`）与 keyId/keyVersion。
+ * - `secrets.state.json`：版本指针，记录当前生效的新版数据文件与密钥标识。写入指针
+ *   是迁移的原子切换点。
+ * - 旧版 `master.key` / `secrets.json`：只读迁移，验证通过并切换指针后清理；
+ *   清理未完成时保留并给出风险提示，绝不自动生成替代密钥覆盖原密文。
+ *
+ * 系统保护不可用、密钥缺失/损坏、数据文件损坏时，读取既有持久化凭据返回 null
+ * 并保留原文件；新的 set/delete 只记录在内存（本次会话有效），等待 retry 解锁后
+ * 再按顺序落到持久化存储。
+ */
+export class CredentialStore implements SecretStore {
+  private readonly dir: string
+  private readonly protection: SafeStorageAdapter
+  private readonly platform: NodeJS.Platform
+  private readonly now: () => number
+  private readonly randomId: () => string
+
+  private status: CredentialProtectionStatus = {
+    state: 'fresh',
+    backend: 'unknown',
+    available: false,
+    memoryOnly: true,
+    persistedReadable: false,
+    activeVersion: 'none',
+    legacyBackup: false,
+    unreadableEntries: 0,
+    message: '尚未检查凭据保护',
+  }
+  private lastEmitted = ''
+  private key: Buffer | null = null
+  private keyId: string | null = null
+  private keyVersion: number | null = null
+  private entries: Record<string, string> = {}
+  private migrating = false
+  private pending: PendingOp[] = []
+  private sessionValues = new Map<string, string>()
+  private readonly listeners = new Set<(status: CredentialProtectionStatus) => void>()
+
+  constructor(options: CredentialStoreOptions) {
+    this.dir = options.dir ?? getConfigDir()
+    this.protection = options.protection
+    this.platform = options.platform ?? process.platform
+    this.now = options.now ?? Date.now
+    this.randomId = options.randomId ?? randomUUID
+    this.reload()
+    this.lastEmitted = JSON.stringify(this.status)
+  }
+
+  getStatus(): CredentialProtectionStatus {
+    return { ...this.status }
+  }
+
+  subscribe(listener: (status: CredentialProtectionStatus) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  /** 重试：重新探测系统保护、解锁密钥并继续未完成的迁移 / 清理。 */
+  retry(): CredentialProtectionStatus {
+    try {
+      this.reload()
+    } catch (error) {
+      this.handleLoadError(error, this.probeProtection(), {
+        activeVersion: this.status.activeVersion,
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    }
+    this.emitIfChanged()
+    return this.getStatus()
+  }
+
+  get(id: string): string | null {
+    if (this.status.memoryOnly) return this.sessionValues.get(id) ?? null
+    if (this.status.state !== 'ready' || !this.key) return null
+    const payload = this.entries[id]
+    if (payload === undefined) return null
+    try {
+      return decryptEntry(this.key, payload, 'v2')
+    } catch (error) {
+      console.warn(
+        '[CredentialStore] 条目解密失败，原密文保留:',
+        errorDetail(error, 'decrypt failed'),
+      )
+      this.refreshUnreadableEntries()
+      return null
+    }
+  }
+
+  set(id: string, value: string): void {
+    this.assertNotMigrating()
+    if (this.status.state === 'fresh' && !this.status.memoryOnly) {
+      this.initializeFresh(this.probeProtection())
+    }
+    if (this.status.memoryOnly || this.status.state !== 'ready' || !this.key) {
+      this.recordPending({ type: 'set', id, value })
+      this.sessionValues.set(id, value)
+      this.emitIfChanged()
+      return
+    }
+    const meta = this.activeMeta()
+    if (!meta) {
+      this.recordPending({ type: 'set', id, value })
+      this.sessionValues.set(id, value)
+      this.emitIfChanged()
+      return
+    }
+    const nextEntries = { ...this.entries, [id]: encryptEntry(this.key, value) }
+    try {
+      this.writeDataFile(meta, nextEntries)
+    } catch (error) {
+      throw new Error(
+        describeError('CREDENTIAL_STORE_WRITE_FAILED', errorDetail(error, '原子写入失败')),
+      )
+    }
+    this.entries = nextEntries
+    this.refreshUnreadableEntries()
+    this.emitIfChanged()
+  }
+
+  delete(id: string): void {
+    this.assertNotMigrating()
+    if (this.status.state === 'fresh' && !this.status.memoryOnly) return
+    if (this.status.memoryOnly || this.status.state !== 'ready' || !this.key) {
+      this.recordPending({ type: 'delete', id })
+      this.sessionValues.delete(id)
+      this.emitIfChanged()
+      return
+    }
+    if (!Object.prototype.hasOwnProperty.call(this.entries, id)) return
+    const meta = this.activeMeta()
+    if (!meta) return
+    const nextEntries = { ...this.entries }
+    delete nextEntries[id]
+    try {
+      this.writeDataFile(meta, nextEntries)
+    } catch (error) {
+      throw new Error(
+        describeError('CREDENTIAL_STORE_WRITE_FAILED', errorDetail(error, '原子写入失败')),
+      )
+    }
+    this.entries = nextEntries
+    this.refreshUnreadableEntries()
+    this.emitIfChanged()
+  }
+
+  deleteByPrefix(prefix: string): void {
+    this.assertNotMigrating()
+    if (this.status.state === 'fresh' && !this.status.memoryOnly) return
+    if (this.status.memoryOnly || this.status.state !== 'ready' || !this.key) {
+      this.recordPending({ type: 'deleteByPrefix', prefix })
+      for (const id of [...this.sessionValues.keys()]) {
+        if (id.startsWith(prefix)) this.sessionValues.delete(id)
+      }
+      this.emitIfChanged()
+      return
+    }
+    const meta = this.activeMeta()
+    if (!meta) return
+    const nextEntries = { ...this.entries }
+    let changed = false
+    for (const id of Object.keys(nextEntries)) {
+      if (id.startsWith(prefix)) {
+        delete nextEntries[id]
+        changed = true
+      }
+    }
+    if (!changed) return
+    try {
+      this.writeDataFile(meta, nextEntries)
+    } catch (error) {
+      throw new Error(
+        describeError('CREDENTIAL_STORE_WRITE_FAILED', errorDetail(error, '原子写入失败')),
+      )
+    }
+    this.entries = nextEntries
+    this.refreshUnreadableEntries()
+    this.emitIfChanged()
+  }
+
+  private assertNotMigrating(): void {
+    // 旧版迁移期间冻结写入：迁移同步执行，这里再守住任何后续重入入口。
+    if (this.migrating) {
+      throw new Error(describeError('CREDENTIAL_STORE_UNAVAILABLE', '正在迁移旧版凭据，请稍候重试'))
+    }
+  }
+
+  // ---------------------------------------------------------------- probing
+
+  private probeProtection(): { available: boolean; backend: string } {
+    return probeSafeStorageProtection(this.protection, this.platform)
+  }
+
+  // ------------------------------------------------------------------ status
+
+  private buildStatus(
+    state: CredentialProtectionState,
+    probe: { available: boolean; backend: string },
+    details: StatusDetails,
+  ): CredentialProtectionStatus {
+    const status: CredentialProtectionStatus = {
+      state,
+      backend: probe.backend,
+      available: probe.available,
+      memoryOnly: details.memoryOnly,
+      persistedReadable: details.persistedReadable,
+      activeVersion: details.activeVersion,
+      legacyBackup: details.legacyBackup,
+      unreadableEntries: details.unreadableEntries,
+      message: details.message,
+    }
+    if (details.hint !== undefined) status.hint = details.hint
+    return status
+  }
+
+  private freshStatus(probe: { available: boolean; backend: string }): CredentialProtectionStatus {
+    return this.buildStatus('fresh', probe, {
+      activeVersion: 'none',
+      legacyBackup: false,
+      unreadableEntries: 0,
+      memoryOnly: false,
+      persistedReadable: true,
+      message: '尚未保存凭据',
+    })
+  }
+
+  private readyStatus(
+    probe: { available: boolean; backend: string },
+    options: { activeVersion: CredentialActiveVersion; legacyBackup: boolean; unreadableEntries: number },
+  ): CredentialProtectionStatus {
+    const hints: string[] = []
+    if (options.legacyBackup) {
+      hints.push(
+        describeError('CREDENTIAL_LEGACY_BACKUP', '旧版 master.key / secrets.json 尚未清理，请勿复制或分享配置目录'),
+      )
+    }
+    if (options.unreadableEntries > 0) {
+      hints.push(
+        `有 ${options.unreadableEntries} 条凭据条目无法解密，原密文已保留，其余条目不受影响`,
+      )
+    }
+    return this.buildStatus('ready', probe, {
+      activeVersion: options.activeVersion,
+      legacyBackup: options.legacyBackup,
+      unreadableEntries: options.unreadableEntries,
+      memoryOnly: false,
+      persistedReadable: true,
+      message: `凭据由系统保护（${backendLabel(probe.backend)}）`,
+      ...(hints.length > 0 ? { hint: hints.join('；') } : {}),
+    })
+  }
+
+  private unavailableStatus(
+    probe: { available: boolean; backend: string },
+    options: { activeVersion: CredentialActiveVersion; legacyBackup: boolean; detail?: string },
+  ): CredentialProtectionStatus {
+    const reason =
+      options.detail ??
+      (probe.backend === 'basic_text'
+        ? 'Linux 当前密钥环为 basic_text，不提供系统级保护'
+        : `${backendLabel(probe.backend)} 不可用或尚未解锁`)
+    let hint = '新填写的凭据仅本次会话有效，不会写入磁盘；解锁后点击重试解锁。'
+    if (options.activeVersion === 'legacy') {
+      hint = '旧版凭据尚未迁移，原数据已保留；解锁系统钥匙串后点击重试解锁，会先迁移并清理旧密钥。'
+    } else if (options.activeVersion === 'v2') {
+      hint =
+        '已保存的凭据暂时无法读取，原数据不会被覆盖；新填写的凭据仅本次会话有效。解锁后点击重试解锁。'
+    }
+    if (options.legacyBackup && options.activeVersion === 'v2') {
+      hint += ' 旧版 master.key / secrets.json 仍留在磁盘。'
+    }
+    return this.buildStatus('unavailable', probe, {
+      activeVersion: options.activeVersion,
+      legacyBackup: options.legacyBackup,
+      unreadableEntries: 0,
+      memoryOnly: true,
+      persistedReadable: false,
+      message: describeError('CREDENTIAL_STORE_UNAVAILABLE', reason),
+      hint,
+    })
+  }
+
+  private keyMissingStatus(
+    probe: { available: boolean; backend: string },
+    options: { activeVersion: CredentialActiveVersion; legacyBackup: boolean; detail?: string },
+  ): CredentialProtectionStatus {
+    let hint =
+      '原数据已保留，不会自动生成替代密钥覆盖；恢复原密钥文件后点击重新检查。期间新填写的凭据仅本次会话有效。'
+    if (options.legacyBackup) hint += ' 旧版 master.key / secrets.json 仍留在磁盘。'
+    return this.buildStatus('key-missing', probe, {
+      activeVersion: options.activeVersion,
+      legacyBackup: options.legacyBackup,
+      unreadableEntries: 0,
+      memoryOnly: true,
+      persistedReadable: false,
+      message: describeError('CREDENTIAL_KEY_MISSING', options.detail),
+      hint,
+    })
+  }
+
+  private corruptStatus(
+    probe: { available: boolean; backend: string },
+    options: {
+      activeVersion: CredentialActiveVersion
+      legacyBackup: boolean
+      code: ErrorCode
+      detail?: string
+    },
+  ): CredentialProtectionStatus {
+    let hint =
+      '原文件已保留，不会被自动覆盖；修复后点击重新检查。期间新填写的凭据仅本次会话有效。'
+    if (options.legacyBackup) hint += ' 旧版 master.key / secrets.json 也保持原样。'
+    return this.buildStatus('corrupt', probe, {
+      activeVersion: options.activeVersion,
+      legacyBackup: options.legacyBackup,
+      unreadableEntries: 0,
+      memoryOnly: true,
+      persistedReadable: false,
+      message: describeError(options.code, options.detail),
+      hint,
+    })
+  }
+
+  private assignStatus(next: CredentialProtectionStatus): void {
+    this.status = next
+  }
+
+  private emitIfChanged(): void {
+    const serialized = JSON.stringify(this.status)
+    if (serialized === this.lastEmitted) return
+    this.lastEmitted = serialized
+    const snapshot = this.getStatus()
+    for (const listener of this.listeners) listener(snapshot)
+  }
+
+  private refreshUnreadableEntries(): void {
+    if (!this.key || this.status.state !== 'ready') return
+    const count = countUnreadableEntries(this.key, this.entries)
+    if (count === this.status.unreadableEntries) return
+    this.assignStatus(
+      this.readyStatus(
+        { available: this.status.available, backend: this.status.backend },
+        {
+          activeVersion: this.status.activeVersion,
+          legacyBackup: this.status.legacyBackup,
+          unreadableEntries: count,
+        },
+      ),
+    )
+    this.emitIfChanged()
+  }
+
+  // ------------------------------------------------------------------ loading
+
+  private hasLegacyFiles(): boolean {
+    return (
+      existsSync(join(this.dir, LEGACY_SECRETS_FILE)) ||
+      existsSync(join(this.dir, LEGACY_MASTER_KEY_FILE))
+    )
+  }
+
+  private activeMeta(): { keyId: string; keyVersion: number } | null {
+    if (!this.keyId || this.keyVersion === null) return null
+    return { keyId: this.keyId, keyVersion: this.keyVersion }
+  }
+
+  private recordPending(op: PendingOp): void {
+    // 同一会话内的多次变更按顺序重放；避免 set 后 delete 反复堆积同 id 的 set。
+    if (op.type === 'set' && this.sessionValues.get(op.id) === op.value) return
+    this.pending.push(op)
+  }
+
+  private reload(): void {
+    this.key = null
+    this.keyId = null
+    this.keyVersion = null
+    this.entries = {}
+
+    const probe = this.probeProtection()
+    const pointerPath = join(this.dir, CREDENTIAL_POINTER_FILE)
+    const dataPath = join(this.dir, CREDENTIAL_DATA_FILE)
+    const pointerExists = existsSync(pointerPath)
+    const dataExists = existsSync(dataPath)
+    const legacyBackup = this.hasLegacyFiles()
+
+    try {
+      if (pointerExists) {
+        const pointer = readPointerFile(pointerPath)
+        if (!probe.available) {
+          this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'v2', legacyBackup }))
+          return
+        }
+        const { key, entry } = this.loadCredentialKey()
+        if (entry.keyId !== pointer.keyId || entry.keyVersion !== pointer.keyVersion) {
+          throw new KeyMissingError('包装密钥与凭据版本指针不匹配')
+        }
+        const envelope = readDataFile(dataPath)
+        if (envelope.keyId !== entry.keyId || envelope.keyVersion !== entry.keyVersion) {
+          throw new KeyMissingError('包装密钥与凭据密文不匹配')
+        }
+        this.finalizeActive(
+          probe,
+          key,
+          { keyId: entry.keyId, keyVersion: entry.keyVersion },
+          envelope.entries,
+          { activeVersion: 'v2', legacyBackup },
+        )
+        return
+      }
+
+      if (legacyBackup) {
+        if (!probe.available) {
+          this.assignStatus(
+            this.unavailableStatus(probe, { activeVersion: 'legacy', legacyBackup: true }),
+          )
+          return
+        }
+        this.migrateLegacy(probe)
+        return
+      }
+
+      if (dataExists) {
+        if (!probe.available) {
+          this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'v2', legacyBackup: false }))
+          return
+        }
+        this.adoptStagedStore(probe)
+        return
+      }
+
+      if (!probe.available) {
+        this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'none', legacyBackup: false }))
+        return
+      }
+
+      if (this.pending.length > 0) {
+        this.initializeFresh(probe)
+        return
+      }
+      this.assignStatus(this.freshStatus(probe))
+    } catch (error) {
+      this.handleLoadError(error, probe, {
+        activeVersion: pointerExists ? 'v2' : legacyBackup ? 'legacy' : dataExists ? 'v2' : 'none',
+        legacyBackup,
+      })
+    }
+  }
+
+  private handleLoadError(
+    error: unknown,
+    probe: { available: boolean; backend: string },
+    context: { activeVersion: CredentialActiveVersion; legacyBackup: boolean },
+  ): void {
+    this.key = null
+    this.keyId = null
+    this.keyVersion = null
+    this.entries = {}
+
+    if (error instanceof KeyUnavailableError) {
+      this.assignStatus(
+        this.unavailableStatus(probe, {
+          activeVersion: context.activeVersion,
+          legacyBackup: context.legacyBackup,
+          detail: error.message,
+        }),
+      )
+      return
+    }
+    if (error instanceof KeyMissingError) {
+      this.assignStatus(
+        this.keyMissingStatus(probe, {
+          activeVersion: context.activeVersion,
+          legacyBackup: context.legacyBackup,
+          detail: error.message,
+        }),
+      )
+      return
+    }
+    if (error instanceof MigrationError) {
+      this.assignStatus(
+        this.corruptStatus(probe, {
+          activeVersion: context.activeVersion,
+          legacyBackup: context.legacyBackup,
+          code: 'CREDENTIAL_MIGRATION_FAILED',
+          detail: error.message,
+        }),
+      )
+      return
+    }
+    if (error instanceof StoreWriteError) {
+      this.assignStatus(
+        this.corruptStatus(probe, {
+          activeVersion: context.activeVersion,
+          legacyBackup: context.legacyBackup,
+          code: 'CREDENTIAL_STORE_WRITE_FAILED',
+          detail: error.message,
+        }),
+      )
+      return
+    }
+    if (error instanceof DataCorruptError) {
+      this.assignStatus(
+        this.corruptStatus(probe, {
+          activeVersion: context.activeVersion,
+          legacyBackup: context.legacyBackup,
+          code: 'CREDENTIAL_DATA_CORRUPT',
+          detail: error.message,
+        }),
+      )
+      return
+    }
+    this.assignStatus(
+      this.corruptStatus(probe, {
+        activeVersion: context.activeVersion,
+        legacyBackup: context.legacyBackup,
+        code: 'CREDENTIAL_DATA_CORRUPT',
+        detail: '无法读取凭据存储',
+      }),
+    )
+  }
+
+  private loadCredentialKey(): { key: Buffer; entry: StoredCredentialKey } {
+    const registry = this.readKeyRegistry()
+    if (!registry) throw new KeyMissingError('secret-keys.json 不存在')
+    const entry = this.readCredentialEntry(registry)
+    if (!entry) throw new KeyMissingError('secret-keys.json 中缺少 credentials 用途密钥')
+    const key = this.unwrapCredentialKey(entry)
+    return { key, entry }
+  }
+
+  private readKeyRegistry(): KeyRegistry | null {
+    const path = join(this.dir, CREDENTIAL_KEY_REGISTRY_FILE)
+    if (!existsSync(path)) return null
+    let obj: Record<string, unknown>
+    try {
+      obj = readJsonObject(path)
+    } catch (error) {
+      throw new KeyMissingError(`secret-keys.json ${errorDetail(error, '无法读取')}`)
+    }
+    if (obj.version !== 1 || !isPlainObject(obj.keys)) {
+      throw new KeyMissingError('secret-keys.json 结构无效')
+    }
+    return { version: 1, keys: obj.keys }
+  }
+
+  private readCredentialEntry(registry: KeyRegistry): StoredCredentialKey | null {
+    const raw = registry.keys[DATA_KEY_PURPOSE]
+    if (raw === undefined) return null
+    if (!isPlainObject(raw)) throw new KeyMissingError('credentials 密钥条目损坏')
+    const { purpose, keyId, keyVersion, algorithm, protection, wrappedKey, createdAt } = raw
+    if (
+      purpose !== DATA_KEY_PURPOSE ||
+      typeof keyId !== 'string' ||
+      !keyId ||
+      typeof keyVersion !== 'number' ||
+      !Number.isInteger(keyVersion) ||
+      keyVersion < 1 ||
+      algorithm !== 'aes-256-gcm' ||
+      protection !== 'safeStorage' ||
+      typeof wrappedKey !== 'string' ||
+      !wrappedKey ||
+      typeof createdAt !== 'number'
+    ) {
+      throw new KeyMissingError('credentials 密钥元数据无效')
+    }
+    return {
+      purpose: DATA_KEY_PURPOSE,
+      keyId,
+      keyVersion,
+      algorithm: 'aes-256-gcm',
+      protection: 'safeStorage',
+      wrappedKey,
+      createdAt,
+    }
+  }
+
+  private unwrapCredentialKey(entry: StoredCredentialKey): Buffer {
+    let wrapped: Buffer
+    try {
+      wrapped = decodeBase64(entry.wrappedKey, false)
+    } catch {
+      throw new KeyMissingError('包装密钥格式无效')
+    }
+    let plain: string
+    try {
+      plain = this.protection.decryptString(wrapped)
+    } catch {
+      // 系统保护可能暂时锁定或包装密钥已损坏；保留原数据，允许解锁后重试。
+      throw new KeyUnavailableError('系统保护无法解开包装密钥（钥匙串可能已锁定）')
+    }
+    let decoded: Buffer
+    try {
+      decoded = decodeBase64(plain, false)
+    } catch {
+      throw new KeyMissingError('包装密钥内容无效')
+    }
+    if (decoded.length !== KEY_BYTES) throw new KeyMissingError('包装密钥长度不正确')
+    return decoded
+  }
+
+  private wrapCredentialKey(key: Buffer): string {
+    try {
+      return this.protection.encryptString(key.toString('base64')).toString('base64')
+    } catch {
+      throw new KeyUnavailableError('系统保护无法包装新密钥（钥匙串可能已锁定）')
+    }
+  }
+
+  private ensureCredentialKey(): {
+    key: Buffer
+    meta: { keyId: string; keyVersion: number }
+  } {
+    const registry = this.readKeyRegistry()
+    if (registry) {
+      const existing = this.readCredentialEntry(registry)
+      if (existing) {
+        const key = this.unwrapCredentialKey(existing)
+        return { key, meta: { keyId: existing.keyId, keyVersion: existing.keyVersion } }
+      }
+    }
+    const key = randomBytes(KEY_BYTES)
+    const entry: StoredCredentialKey = {
+      purpose: DATA_KEY_PURPOSE,
+      keyId: this.randomId(),
+      keyVersion: 1,
+      algorithm: 'aes-256-gcm',
+      protection: 'safeStorage',
+      wrappedKey: this.wrapCredentialKey(key),
+      createdAt: this.now(),
+    }
+    const nextRegistry: KeyRegistry = {
+      version: 1,
+      keys: { ...(registry?.keys ?? {}), [DATA_KEY_PURPOSE]: entry },
+    }
+    try {
+      writeJsonFileAtomic(join(this.dir, CREDENTIAL_KEY_REGISTRY_FILE), nextRegistry)
+    } catch (error) {
+      throw new StoreWriteError(`写入 secret-keys.json 失败：${errorDetail(error, '未知错误')}`)
+    }
+    return { key, meta: { keyId: entry.keyId, keyVersion: entry.keyVersion } }
+  }
+
+  private writeDataFile(meta: { keyId: string; keyVersion: number }, entries: Record<string, string>): void {
+    const envelope: DataEnvelope = {
+      version: DATA_FORMAT_VERSION,
+      purpose: DATA_KEY_PURPOSE,
+      keyId: meta.keyId,
+      keyVersion: meta.keyVersion,
+      cipher: 'aes-256-gcm',
+      entries,
+    }
+    try {
+      writeJsonFileAtomic(join(this.dir, CREDENTIAL_DATA_FILE), envelope)
+    } catch (error) {
+      throw new StoreWriteError(`写入 ${CREDENTIAL_DATA_FILE} 失败：${errorDetail(error, '未知错误')}`)
+    }
+  }
+
+  private writePointerFile(
+    meta: { keyId: string; keyVersion: number },
+    migratedFrom?: 'legacy',
+  ): void {
+    const pointer: Record<string, unknown> = {
+      version: POINTER_FORMAT_VERSION,
+      purpose: DATA_KEY_PURPOSE,
+      active: 'v2',
+      file: CREDENTIAL_DATA_FILE,
+      keyId: meta.keyId,
+      keyVersion: meta.keyVersion,
+    }
+    if (migratedFrom) {
+      pointer.migratedFrom = migratedFrom
+      pointer.switchedAt = this.now()
+    }
+    try {
+      writeJsonFileAtomic(join(this.dir, CREDENTIAL_POINTER_FILE), pointer)
+    } catch (error) {
+      throw new StoreWriteError(`写入 ${CREDENTIAL_POINTER_FILE} 失败：${errorDetail(error, '未知错误')}`)
+    }
+  }
+
+  private initializeFresh(probe: { available: boolean; backend: string }): void {
+    if (!probe.available) {
+      this.assignStatus(this.unavailableStatus(probe, { activeVersion: 'none', legacyBackup: false }))
+      return
+    }
+    try {
+      const { key, meta } = this.ensureCredentialKey()
+      this.writeDataFile(meta, {})
+      this.writePointerFile(meta)
+      this.finalizeActive(probe, key, meta, {}, { activeVersion: 'v2', legacyBackup: false })
+    } catch (error) {
+      this.handleLoadError(error, probe, { activeVersion: 'none', legacyBackup: false })
+    }
+  }
+
+  private adoptStagedStore(probe: { available: boolean; backend: string }): void {
+    try {
+      const { key, entry } = this.loadCredentialKey()
+      const meta = { keyId: entry.keyId, keyVersion: entry.keyVersion }
+      const envelope = readDataFile(join(this.dir, CREDENTIAL_DATA_FILE))
+      if (envelope.keyId !== meta.keyId || envelope.keyVersion !== meta.keyVersion) {
+        throw new KeyMissingError('包装密钥与暂存密文不匹配')
+      }
+      if (countUnreadableEntries(key, envelope.entries) > 0) {
+        throw new DataCorruptError('暂存凭据密文存在无法解密的条目')
+      }
+      this.writePointerFile(meta)
+      this.finalizeActive(probe, key, meta, envelope.entries, {
+        activeVersion: 'v2',
+        legacyBackup: false,
+      })
+    } catch (error) {
+      this.handleLoadError(error, probe, { activeVersion: 'v2', legacyBackup: false })
+    }
+  }
+
+  private readLegacyPlaintext(): Record<string, string> {
+    const secretsPath = join(this.dir, LEGACY_SECRETS_FILE)
+    if (!existsSync(secretsPath)) return {}
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(readFileSync(secretsPath, 'utf8'))
+    } catch {
+      throw new DataCorruptError('旧版 secrets.json 不是有效 JSON')
+    }
+    if (!isPlainObject(parsed)) throw new DataCorruptError('旧版 secrets.json 顶层结构无效')
+    const payloads: Record<string, string> = {}
+    for (const [id, value] of Object.entries(parsed)) {
+      if (!id || typeof value !== 'string') throw new DataCorruptError('旧版 secrets.json 含非字符串条目')
+      payloads[id] = value
+    }
+    if (Object.keys(payloads).length === 0) return {}
+
+    let legacyKey: Buffer
+    try {
+      legacyKey = readFileSync(join(this.dir, LEGACY_MASTER_KEY_FILE))
+    } catch {
+      throw new KeyMissingError('旧版 master.key 缺失')
+    }
+    if (legacyKey.length !== KEY_BYTES) throw new KeyMissingError('旧版 master.key 长度不正确')
+
+    const plain: Record<string, string> = {}
+    for (const [id, payload] of Object.entries(payloads)) {
+      try {
+        plain[id] = decryptEntry(legacyKey, payload, 'v1')
+      } catch {
+        throw new DataCorruptError('旧版 secrets.json 条目无法解密或格式无效')
+      }
+    }
+    return plain
+  }
+
+  private migrateLegacy(probe: { available: boolean; backend: string }): void {
+    let switched = false
+    this.migrating = true
+    try {
+      // 1. 旧版数据严格校验并逐条解密；失败即停，不创建新密钥。
+      const plain = this.readLegacyPlaintext()
+      // 2. 准备新数据密钥（已有合法包装密钥则复用，不覆盖原状态）。
+      const { key, meta } = this.ensureCredentialKey()
+      const entries: Record<string, string> = {}
+      for (const [id, value] of Object.entries(plain)) entries[id] = encryptEntry(key, value)
+      this.writeDataFile(meta, entries)
+
+      // 3. 重新从磁盘打开新版本并逐条核对值一致，未通过不切换指针。
+      const staged = readDataFile(join(this.dir, CREDENTIAL_DATA_FILE))
+      if (staged.keyId !== meta.keyId || staged.keyVersion !== meta.keyVersion) {
+        throw new MigrationError('新版本密文与密钥不匹配')
+      }
+      if (!verifyEntries(key, staged.entries, plain)) {
+        throw new MigrationError('重新打开新版本后逐条核对不一致')
+      }
+
+      // 4. 原子切换版本指针（提交点）。
+      this.writePointerFile(meta, 'legacy')
+      switched = true
+
+      // 5. 切换后按重启路径再验证一次：指针 + 密文 + 逐条值一致；失败不自动回退。
+      const pointer = readPointerFile(join(this.dir, CREDENTIAL_POINTER_FILE))
+      if (pointer.keyId !== meta.keyId || pointer.keyVersion !== meta.keyVersion) {
+        throw new MigrationError('切换后的版本指针与密钥不匹配')
+      }
+      const afterSwitch = readDataFile(join(this.dir, CREDENTIAL_DATA_FILE))
+      if (!verifyEntries(key, afterSwitch.entries, plain)) {
+        throw new MigrationError('切换后重新读取的凭据不一致')
+      }
+
+      // 6. 验证通过后才清理旧版密钥与密文；清理失败保留旧副本并提示风险。
+      this.finalizeActive(probe, key, meta, afterSwitch.entries, {
+        activeVersion: 'v2',
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    } catch (error) {
+      this.handleLoadError(error, probe, {
+        activeVersion: switched ? 'v2' : 'legacy',
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    } finally {
+      this.migrating = false
+    }
+  }
+
+  private finalizeActive(
+    probe: { available: boolean; backend: string },
+    key: Buffer,
+    meta: { keyId: string; keyVersion: number },
+    entries: Record<string, string>,
+    options: { activeVersion: CredentialActiveVersion; legacyBackup: boolean },
+  ): void {
+    let nextEntries = { ...entries }
+    if (this.pending.length > 0) {
+      nextEntries = applyPendingOps(nextEntries, this.pending, key)
+      // 解锁前的会话内写入按顺序落到持久化存储；失败则保留 pending 等待重试。
+      this.writeDataFile(meta, nextEntries)
+      this.pending = []
+    }
+    this.sessionValues.clear()
+
+    const unreadableEntries = countUnreadableEntries(key, nextEntries)
+    let legacyBackup = options.legacyBackup
+    // 只有新版本全部条目可解密时才清理旧版密钥与密文。
+    if (legacyBackup && unreadableEntries === 0) {
+      legacyBackup = !this.cleanupLegacyFiles()
+    }
+
+    this.key = key
+    this.keyId = meta.keyId
+    this.keyVersion = meta.keyVersion
+    this.entries = nextEntries
+    this.assignStatus(
+      this.readyStatus(probe, {
+        activeVersion: options.activeVersion,
+        legacyBackup,
+        unreadableEntries,
+      }),
+    )
+  }
+
+  private cleanupLegacyFiles(): boolean {
+    for (const file of [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE]) {
+      const path = join(this.dir, file)
+      try {
+        unlinkSync(path)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue
+      }
+    }
+    return !this.hasLegacyFiles()
+  }
+}

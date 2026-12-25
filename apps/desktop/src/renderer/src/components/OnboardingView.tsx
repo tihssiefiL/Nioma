@@ -71,7 +71,7 @@ export function OnboardingView({ onDone }: OnboardingViewProps): React.JSX.Eleme
       {step === 1 ? (
         <div className="onboarding-step">
           <p className="muted">
-            先配置一个模型渠道。API Key 用本地密钥加密保存在本机，不会上传，也不会回显。
+            先配置一个模型渠道。API Key 用本机系统保护的密钥加密保存，不会上传，也不会回显。
           </p>
           <ChannelForm
             initial={createEmptyForm()}

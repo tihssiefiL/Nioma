@@ -25,15 +25,17 @@
  *        rows carry relative update times, 30-day-old talks auto-archive
  *   13. the default conversation is deletable and never resurrects on boot
  *
- * Requires: bun run build, and a saved API key (AES v1 format) in ~/.nioma or
- *        ~/.nioma-dev; override the source with NIOMA_E2E_HOME.
+ * Requires: bun run build, and a saved API key in ~/.nioma or ~/.nioma-dev;
+ *        override the source with NIOMA_E2E_HOME. Supports both the protected
+ *        credential layout and the legacy v1 files (migrated on boot).
  * Run: bun run e2e
  */
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { execSync } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { _electron as electron } from 'playwright'
+import { copyCredentialFiles, readStoredSecretFile, writeStoredSecretFile } from './lib/e2e-harness'
 
 const entry = resolve('apps/desktop/out/main/index.js')
 // 凭据来源：默认正式安装的 ~/.nioma，只在 dev 模式里填过 Key 时退回 ~/.nioma-dev，
@@ -52,14 +54,10 @@ const project = mkdtempSync(join(tmpdir(), 'nioma-e2e-project-'))
 const DAY = 86_400_000
 
 // --- isolated config: real credentials, temp project ----------------------
-for (const file of ['channels.json', 'secrets.json', 'master.key']) {
-  const src = join(realHome, file)
-  if (!existsSync(src)) throw new Error(`缺少 ${src}，请先在应用里保存渠道与 Key`)
-  copyFileSync(src, join(home, file))
-}
+copyCredentialFiles(realHome, home)
 
-const secret = JSON.parse(readFileSync(join(home, 'secrets.json'), 'utf8')) as Record<string, string>
-if (!Object.values(secret).some((v) => v.startsWith('v1.'))) {
+const secret = readStoredSecretFile(home)
+if (!Object.values(secret.entries).some((v) => v.startsWith(secret.formatPrefix))) {
   throw new Error('Key 仍是旧格式，请在设置里重新保存一次 Key')
 }
 
@@ -75,7 +73,7 @@ const storedChannels = JSON.parse(readFileSync(join(home, 'channels.json'), 'utf
   [key: string]: unknown
 }>
 const primaryChannel = storedChannels[0]
-if (!primaryChannel || !secret[primaryChannel.id]) {
+if (!primaryChannel || !secret.entries[primaryChannel.id]) {
   throw new Error('缺少可用于 e2e 的主渠道或其凭据')
 }
 if (!storedChannels.some((channel) => channel.id === secondaryChannelId)) {
@@ -86,9 +84,9 @@ if (!storedChannels.some((channel) => channel.id === secondaryChannelId)) {
     createdAt: Date.now(),
     updatedAt: Date.now(),
   })
-  secret[secondaryChannelId] = secret[primaryChannel.id]
+  secret.entries[secondaryChannelId] = secret.entries[primaryChannel.id]!
   writeFileSync(join(home, 'channels.json'), JSON.stringify(storedChannels))
-  writeFileSync(join(home, 'secrets.json'), JSON.stringify(secret))
+  writeStoredSecretFile(home, secret)
 }
 
 mkdirSync(join(project, 'src'), { recursive: true })
