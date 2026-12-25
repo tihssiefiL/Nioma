@@ -1,3 +1,5 @@
+import { lstatSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
 import { ipcMain, dialog } from 'electron'
 import { GIT_IPC } from '@nioma/protocol'
 import type {
@@ -39,10 +41,34 @@ export function registerGitIpc(
 ): void {
   function projectRoot(projectId: unknown): string {
     if (typeof projectId !== 'string' || !projectId) throw new Error('参数错误')
-    const project = store.getProject(projectId)
+    const [id, linkId, extra] = projectId.split('/')
+    if (!id || extra !== undefined) throw new Error('无效的仓库目标')
+    const project = store.getProject(id)
     if (!project) throw new Error('项目不存在')
-    return project.root
+    if (linkId === undefined) return project.root
+    // 每次调用重新检查授权。要求引用本身是仓库，避免 Git 向上查找到未授权的父目录。
+    const link = project.linkedRoots?.find((entry) => entry.id === linkId)
+    if (!link || link.kind !== 'dir' || link.mode !== 'write') throw new Error('引用已移除或未授权读写')
+    const marker = lstatSync(join(link.path, '.git'))
+    if (realpathSync(link.path) !== link.path || !(marker.isDirectory() || marker.isFile())) {
+      throw new Error('引用仓库路径已变化')
+    }
+    return link.path
   }
+
+  ipcMain.handle(GIT_IPC.REPOSITORIES, async (_event, id: string) => {
+    const project = store.getProject(assertText(id, '项目'))
+    if (!project) throw new Error('项目不存在')
+    const targets = [id, ...(project.linkedRoots ?? []).map((link) => id + '/' + link.id)]
+    const valid = await Promise.all(targets.map(async (target) => {
+      try {
+        return await git.isWorkTree(projectRoot(target))
+      } catch {
+        return false
+      }
+    }))
+    return targets.filter((_, i) => valid[i])
+  })
 
   function pathsArg(value: unknown): string[] {
     if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
@@ -72,7 +98,7 @@ export function registerGitIpc(
   ipcMain.handle(GIT_IPC.ACTION, async (_event, id: string, input: GitAction, head: string, branch: string) => {
     const root = projectRoot(id)
     if (!input || typeof input !== 'object') throw new Error('参数错误')
-    if (store.listSessions(id).some((s) => sessionRunning(s.id))) throw new Error('项目有运行中的会话，请等待任务结束')
+    if (store.listSessions(id.split('/')[0]!).some((s) => sessionRunning(s.id))) throw new Error('项目有运行中的会话，请等待任务结束')
     const result = await tools.action(root, input, head, branch, projects)
     if (input.kind === 'cleanup') {
       store.setProjectArchived(input.id, true)
@@ -179,7 +205,10 @@ export function registerGitIpc(
     return git.push(projectRoot(projectId), value, prefs.get())
   })
 
-  ipcMain.handle(GIT_IPC.INIT, (_event, projectId: unknown) => git.init(projectRoot(projectId)))
+  ipcMain.handle(GIT_IPC.INIT, (_event, projectId: unknown) => {
+    if (typeof projectId !== 'string' || projectId.includes('/')) throw new Error('只能初始化项目根目录')
+    return git.init(projectRoot(projectId))
+  })
 
   ipcMain.handle(GIT_IPC.GENERATE_MESSAGE, (_event, projectId: unknown, input: unknown) => {
     const value = (typeof input === 'object' && input !== null ? input : {}) as GitGenerateMessageInput

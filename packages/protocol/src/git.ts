@@ -423,6 +423,8 @@ export interface GitConflict {
 }
 
 export const GIT_IPC = {
+  /** 返回项目根或引用仓库的目标 ID。引用目标为 项目ID/引用ID，禁止传路径。 */
+  REPOSITORIES: 'git:repositories',
   OVERVIEW: 'git:overview',
   ACTION: 'git:action',
   INSPECT: 'git:inspect',

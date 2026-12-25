@@ -11,6 +11,7 @@ import {
   revealPreviewTabInFileManager,
 } from '../lib/preview-actions'
 import { useGeneratedRoot } from '../lib/use-generated-root'
+import { gitTargetsAtom } from '../atoms/git-atoms'
 import { gitReviewFilterAtom, sidePanelTabAtom } from '../atoms/ui-atoms'
 import { Button, confirm, notify, type MenuItem } from '../ui'
 import { subscribeAgentEvents } from '../lib/agent-events'
@@ -55,6 +56,7 @@ export function ChangesTab(): React.JSX.Element {
   const projectRoot = projects.find((item) => item.id === activeProjectId)?.root
   const generatedRoot = useGeneratedRoot(activeSessionId)
   const setTab = useSetAtom(sidePanelTabAtom)
+  const setTargets = useSetAtom(gitTargetsAtom)
   const setFilter = useSetAtom(gitReviewFilterAtom)
   const openPreview = useSetAtom(openPreviewTabAtom)
   const liveChanges = useAtomValue(liveChangesAtom)
@@ -265,6 +267,7 @@ export function ChangesTab(): React.JSX.Element {
       <Button variant="ghost" className="change-git-review" disabled={busy !== null}
         title="在 Git 中查看这些文件的当前差异，不自动暂存"
         onClick={() => {
+          setTargets((prev) => ({ ...prev, [activeProjectId]: activeProjectId }))
           setFilter({ projectId: activeProjectId, sessionId: activeSessionId, paths, label })
           setTab('git')
         }}>

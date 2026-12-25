@@ -283,6 +283,7 @@ declare global {
         inspect(id: string, input: GitInspection): Promise<string>
         conflict(id: string, path: string): Promise<GitConflict>
         suggestMerge(id: string, path: string, revision: string): Promise<GitReviewResult>
+        repositories(projectId: string): Promise<string[]>
         status(projectId: string): Promise<GitStatus>
         /** staged=true 看暂存区，否则看工作区。 */
         diff(projectId: string, path: string, staged: boolean): Promise<GitFileDiff>

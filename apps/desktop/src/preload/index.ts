@@ -548,6 +548,7 @@ const api = {
     getPathForFile: (file: File): string => webUtils.getPathForFile(file),
   },
   git: {
+    repositories: (id: string): Promise<string[]> => ipcRenderer.invoke(GIT_IPC.REPOSITORIES, id),
     overview: (id: string): Promise<GitOverview> => ipcRenderer.invoke(GIT_IPC.OVERVIEW, id),
     action: (id: string, input: GitAction, expectedHead: string, branch: string): Promise<GitCommandResult> =>
       ipcRenderer.invoke(GIT_IPC.ACTION, id, input, expectedHead, branch),

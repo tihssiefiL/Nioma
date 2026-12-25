@@ -476,6 +476,11 @@ function textHunks(patch: string): string[] | null {
  * 项目根：porcelain 路径因此也相对项目根，面板不需要做二次换算。
  */
 export class GitService {
+  async isWorkTree(directory: string): Promise<boolean> {
+    const result = await runGit(directory, ['rev-parse', '--is-inside-work-tree'])
+    return result.code === 0 && result.stdout.trim() === 'true'
+  }
+
   /** 判断项目是否在仓库里，并尽量给出仓库根。 */
   async inspect(projectRoot: string): Promise<GitRepoState> {
     return (await this.status(projectRoot)).repo

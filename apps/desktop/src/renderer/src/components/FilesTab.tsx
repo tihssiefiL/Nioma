@@ -662,7 +662,7 @@ export function FilesTab(): React.JSX.Element {
               { id: 'open', label: '用系统程序打开', onSelect: () => void openWithSystem(node.path) },
               {
                 id: 'blame', label: '查看行历史（Blame）',
-                disabled: !projectId || !git?.status.repo.isRepo || changes.get(node.path)?.state === 'untracked' || linkCtx !== undefined,
+                disabled: !projectId || git?.project !== projectId || !git.status.repo.isRepo || changes.get(node.path)?.state === 'untracked' || linkCtx !== undefined,
                 onSelect: async () => {
                   if (!projectId) return
                   try {

@@ -30,11 +30,11 @@ import { formatIpcError } from '../lib/ipc-error'
 import { formatRelativeTime } from '../lib/relative-time'
 import { usePrefsSync } from '../lib/use-prefs-sync'
 import { GitManager, type ManagerTarget } from './GitManager'
-import { gitBusyProjectAtom, gitPageAtom, gitShortcutAtom, repoStatusAtom } from '../atoms/git-atoms'
+import { gitTargetsAtom, gitBusyProjectAtom, gitPageAtom, gitShortcutAtom, repoStatusAtom } from '../atoms/git-atoms'
 import { GitHistory } from './GitHistory'
 import { GitSplitDialog } from './GitSplitDialog'
 import { GitReview } from './GitReview'
-import { Button, Checkbox, Input, Menu, Modal, Textarea, Tooltip, confirm, notify } from '../ui'
+import { Button, Checkbox, Select, Input, Menu, Modal, Textarea, Tooltip, confirm, notify } from '../ui'
 import type { MenuItem } from '../ui'
 import { ChevronDownIcon, ChevronRightIcon } from '../ui/icons'
 
@@ -194,8 +194,58 @@ export function groupChanges(files: GitFileChange[]): ChangeGroup[] {
  * `window.nioma.git` 走主进程，渲染层不拼命令，也不接触绝对路径。
  */
 export function GitTab(): React.JSX.Element {
-  const projects = useAtomValue(projectsAtom)
-  const [activeProjectId, setActiveProject] = useAtom(activeProjectIdAtom)
+  const id = useAtomValue(activeProjectIdAtom)
+  const project = useAtomValue(projectsAtom).find((item) => item.id === id)
+  const [targets, setTargets] = useAtom(gitTargetsAtom)
+  const busy = useAtomValue(gitBusyProjectAtom)
+  const links = project?.linkedRoots?.filter((link) => link.kind === 'dir') ?? []
+  const signature = JSON.stringify([id, links])
+  const [found, setFound] = useState<{ signature: string; ids: string[] }>()
+  const discover = links.some((link) => link.mode === 'write')
+  useEffect(() => {
+    if (!id || !discover) return
+    let cancelled = false
+    void window.nioma.git.repositories(id).then((ids) => {
+      if (!cancelled) setFound({ signature, ids })
+    }).catch((cause) => {
+      if (cancelled) return
+      setFound({ signature, ids: [] })
+      notify.error({ title: '读取引用仓库失败', description: formatIpcError(cause) })
+    })
+    return () => { cancelled = true }
+  }, [id, signature, discover])
+  const ids = discover && found?.signature === signature ? found.ids : []
+  const options = project ? [
+    { value: project.id, label: project.name + '（项目根目录）' },
+    ...links.filter((link) => ids.includes(id + '/' + link.id)).map((link) => ({
+      value: id + '/' + link.id,
+      label: links.some((other) => other !== link && other.name === link.name) ? link.path : link.name,
+    })),
+  ] : []
+  const preferred = id && targets[id]
+  const pending = discover && found?.signature !== signature
+  const target = preferred && options.some((item) => item.value === preferred) ? preferred : ids[0] ?? id
+  useEffect(() => {
+    if (id && target && !pending && target !== preferred && (preferred || target !== id)) {
+      setTargets((prev) => ({ ...prev, [id]: target }))
+    }
+  }, [id, target, preferred, pending, setTargets])
+  if (!project || !id || !target) return <p className="muted file-hint">选择一个项目后，可以在这里查看改动、提交、拉取和推送。</p>
+  if (pending) return <p className="muted file-hint">正在查找引用仓库…</p>
+  return <>
+    {options.length > 1 && <div style={{ padding: '8px 12px' }}>
+      <Select aria-label="Git 仓库" options={options} value={target} disabled={!!busy}
+        onChange={(value) => setTargets((prev) => ({ ...prev, [id]: value }))} />
+    </div>}
+    {links.some((link) => link.mode !== 'write') && <p className="muted file-hint">
+      如需管理只读引用中的仓库，请在文件面板中对相应文件夹选择「授权读写」。
+    </p>}
+    <RepositoryPanel key={target} projectId={target} ownerId={id} />
+  </>
+}
+
+function RepositoryPanel({ projectId, ownerId }: { projectId: string; ownerId: string }) {
+  const setActiveProject = useSetAtom(activeProjectIdAtom)
   const setMode = useSetAtom(modeAtom)
   const refreshProjects = useSetAtom(refreshProjectsAtom)
   const createSession = useSetAtom(createSessionAtom)
@@ -203,9 +253,6 @@ export function GitTab(): React.JSX.Element {
   const [worktreeError, setWorktreeError] = useState('')
   const [splitPlan, setSplitPlan] = useState<GitSplitPlan | null>(null)
   const [allBranches, setAllBranches] = useState(true)
-  const project = projects.find((item) => item.id === activeProjectId) ?? null
-  const projectId = project?.id ?? null
-
   const [manager, setManager] = useState<ManagerTarget | null>(null)
   const publishStatus = useSetAtom(repoStatusAtom)
   const [status, setStatus] = useState<GitStatus | null>(null)
@@ -271,7 +318,10 @@ export function GitTab(): React.JSX.Element {
   const draftRef = useRef<GitCommitDraft>({ message: '', stageAll: false, amend: false })
   /** 生成请求返回时用来确认仍在同一个项目，避免把结果写进刚切过去的仓库。 */
   const projectIdRef = useRef<string | null>(projectId)
-  projectIdRef.current = projectId
+  useEffect(() => {
+    projectIdRef.current = projectId
+    return () => { projectIdRef.current = null }
+  }, [projectId])
   /** 这个项目是否已经有草稿：有草稿时不被偏好里的默认值覆盖。 */
   const hasDraftRef = useRef(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -422,7 +472,7 @@ export function GitTab(): React.JSX.Element {
     if (!projectId) return
     let timer: number | null = null
     const off = window.nioma.files.onChanged((notice) => {
-      if (notice.projectId !== projectId) return
+      if (notice.projectId !== ownerId) return
       if (timer !== null) window.clearTimeout(timer)
       timer = window.setTimeout(() => {
         void load().catch(() => {})
@@ -432,7 +482,7 @@ export function GitTab(): React.JSX.Element {
       off()
       if (timer !== null) window.clearTimeout(timer)
     }
-  }, [projectId, load])
+  }, [projectId, ownerId, load])
 
   async function run(label: string, action: () => Promise<{ ok: boolean; output: string; message: string } | void>): Promise<void> {
     if (!projectId || busy) return
@@ -750,14 +800,11 @@ export function GitTab(): React.JSX.Element {
     }
   }, [shortcut, store, projectId, busy, status, error, refreshWorkspace])
 
-  if (!project) {
-    return <p className="muted file-hint">选择一个项目后，可以在这里查看改动、提交、拉取和推送。</p>
-  }
-
   if (!status) {
     return <p className="muted file-hint">{error || '正在读取仓库状态…'}</p>
   }
 
+  if (!status.repo.isRepo && ownerId !== projectId) return <p className="muted file-hint">引用仓库不可用</p>
   if (!status.repo.isRepo) {
     return (
       <>
@@ -771,7 +818,7 @@ export function GitTab(): React.JSX.Element {
             className="primary"
             disabled={busy !== null}
             onClick={() => void run('init', async () => {
-              const next = await window.nioma.git.init(project!.id)
+              const next = await window.nioma.git.init(projectId)
               setStatus(next)
             })}
           >
@@ -1110,7 +1157,7 @@ export function GitTab(): React.JSX.Element {
                       type="button"
                       className="ghost"
                       disabled={blocked || status.counts.unstaged + status.counts.untracked === 0}
-                      onClick={() => void run('stage-all', () => window.nioma.git.stageAll(project.id))}
+                      onClick={() => void run('stage-all', () => window.nioma.git.stageAll(projectId))}
                     >
                       全部暂存
                     </button>
@@ -1118,7 +1165,7 @@ export function GitTab(): React.JSX.Element {
                       type="button"
                       className="ghost"
                       disabled={busy !== null || status.counts.staged === 0}
-                      onClick={() => void run('unstage-all', () => window.nioma.git.unstageAll(project.id))}
+                      onClick={() => void run('unstage-all', () => window.nioma.git.unstageAll(projectId))}
                     >
                       全部取消
                     </button>
@@ -1379,7 +1426,7 @@ export function GitTab(): React.JSX.Element {
         </section>
       )}
 
-      {manager && <GitManager key={project.id} project={project.id} target={manager} status={status}
+      {manager && <GitManager key={projectId} project={projectId} target={manager} status={status}
         log={log} branches={branches?.local ?? []} prefs={prefs} close={() => setManager(null)}
         reload={async () => {
           setSelection(null)

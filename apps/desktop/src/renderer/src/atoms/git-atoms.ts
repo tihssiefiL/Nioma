@@ -11,3 +11,6 @@ export type GitShortcut =
 export const gitPageAtom = atom<'工作区' | '历史' | '分支'>('工作区')
 export const gitShortcutAtom = atom<{ project: string; target: GitShortcut } | null>(null)
 export const gitBusyProjectAtom = atom<string | null>(null)
+
+// 保留每个项目当前选择的 Git 目标，供面板与状态栏共用。
+export const gitTargetsAtom = atom<Record<string, string>>({})

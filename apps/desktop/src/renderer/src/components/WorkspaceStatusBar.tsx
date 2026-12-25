@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { GitBranches, GitStatus, SidePanelTab } from '@nioma/protocol'
 import { sessionScopeOf } from '@nioma/protocol'
-import { gitBusyProjectAtom, gitPageAtom, gitShortcutAtom, repoStatusAtom, type GitShortcut } from '../atoms/git-atoms'
+import { gitTargetsAtom, gitBusyProjectAtom, gitPageAtom, gitShortcutAtom, repoStatusAtom, type GitShortcut } from '../atoms/git-atoms'
 import { activeProjectIdAtom } from '../atoms/project-atoms'
 import { activePreviewIdAtom, clearActivePreviewAtom } from '../atoms/preview-atoms'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from '../atoms/session-atoms'
@@ -207,6 +207,8 @@ export function WorkspaceStatusBar() {
   /** 通用助手会话：不显示 Git 工作区与项目终端入口。 */
   const generalAgent =
     activeSession?.mode === 'agent' && sessionScopeOf(activeSession) === 'general'
+  const targets = useAtomValue(gitTargetsAtom)
+  const repository = project && (targets[project] ?? project)
   const [snapshot, setSnapshot] = useAtom(repoStatusAtom)
   const [tab, setTab] = useAtom(sidePanelTabAtom)
   const [collapsed, setCollapsed] = useAtom(sidePanelCollapsedAtom)
@@ -263,10 +265,10 @@ export function WorkspaceStatusBar() {
     let timer: number | undefined
     let version = 0
     function refresh() {
-      if (!project) return
+      if (!repository) return
       const seq = ++version
-      void window.nioma.git.status(project).then((status) => {
-        if (seq === version) setSnapshot({ project, status })
+      void window.nioma.git.status(repository).then((status) => {
+        if (seq === version) setSnapshot({ project: repository, status })
       }).catch(() => { if (seq === version) setSnapshot(null) })
     }
     function key(event: KeyboardEvent) {
@@ -292,7 +294,7 @@ export function WorkspaceStatusBar() {
       window.removeEventListener('focus', refresh)
       window.removeEventListener('keydown', key)
     }
-  }, [project, mode, show, setSnapshot, generalAgent])
+  }, [project, repository, mode, show, setSnapshot, generalAgent])
   // 面板在仓库信息返回前关闭时，丢弃本次请求，避免下次进入 Git 时执行。
   useEffect(() => {
     if (active !== 'git' || mode !== 'agent' || generalAgent) setShortcut(null)
@@ -300,14 +302,14 @@ export function WorkspaceStatusBar() {
   useEffect(() => () => setShortcut(null), [project, setShortcut])
   const workspaceOpen = active === 'git' && gitPage === '工作区'
   return <div className="git-statusbar">
-    {mode === 'agent' && !generalAgent && project && snapshot?.project === project && snapshot.status.repo.isRepo && (
-      <GitControls key={project} project={project} status={snapshot.status} active={workspaceOpen}
+    {mode === 'agent' && !generalAgent && repository && snapshot?.project === repository && snapshot.status.repo.isRepo && (
+      <GitControls key={repository} project={repository} status={snapshot.status} active={workspaceOpen}
         open={(target) => {
           if (target.kind === 'workspace' && workspaceOpen) {
             setCollapsed(true)
             return
           }
-          setShortcut({ project, target })
+          setShortcut({ project: repository, target })
           show('git')
         }} />
     )}
