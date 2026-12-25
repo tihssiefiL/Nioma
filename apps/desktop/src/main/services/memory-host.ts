@@ -11,6 +11,7 @@ import {
   canWriteMemory,
   findDuplicateInScope,
   resolveToolWriteScope,
+  sameScope,
   scopeFields,
   viewerOfSession,
   visibleMemories,
@@ -49,6 +50,14 @@ export function createMemoryHostHandler(deps: MemoryHostDeps): (request: MemoryT
     const viewer = viewerOfSession(session)
     const canWrite = canWriteMemory(session)
     const visible = (): MemoryItem[] => visibleMemories(memory.all(), viewer)
+    // 可见 ≠ 可管理：模型工具只能改 / 删当前会话的**可写作用域**（项目或本会话）内的条目。
+    // 全局记忆对项目会话可见，但模型不能用 memory_update / memory_delete 改写它
+    // （项目里的纠正应写项目级覆盖，不得扩大授权去改跨项目规则）。
+    const writableScope = resolveToolWriteScope(viewer)
+    const writableTarget = (id: string): MemoryItem | undefined =>
+      writableScope
+        ? visible().find((item) => item.id === id && sameScope(item, writableScope))
+        : undefined
 
     switch (request.method) {
       case 'memoryList':
@@ -73,8 +82,8 @@ export function createMemoryHostHandler(deps: MemoryHostDeps): (request: MemoryT
         const text = request.payload.text.trim()
         if (!text) throw new Error('记忆内容不能为空')
         if (containsSensitiveSecret(text)) throw new Error('内容包含敏感信息，不能保存为长期记忆')
-        // 只能改当前可见的条目：拿到其他项目的记忆 ID 也不能越过作用域。
-        const target = visible().find((item) => item.id === request.payload.id)
+        // 只能改当前可写作用域内的条目：其他项目、其他会话与全局记忆都不可改。
+        const target = writableTarget(request.payload.id)
         if (!target) throw new Error('记忆条目不存在')
         const item = memory.update(target.id, { text })
         deps.notify(item.id)
@@ -82,7 +91,8 @@ export function createMemoryHostHandler(deps: MemoryHostDeps): (request: MemoryT
       }
       case 'memoryRemove': {
         if (!canWrite) throw new Error('当前会话不能删除长期记忆（只读子会话与后台任务不写入）')
-        const target = visible().find((item) => item.id === request.payload.id)
+        // 只能删除当前可写作用域内的条目：全局记忆与其他作用域条目不在此列。
+        const target = writableTarget(request.payload.id)
         if (!target) return { removed: false }
         memory.remove(target.id)
         deps.notify(target.id)

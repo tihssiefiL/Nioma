@@ -118,6 +118,50 @@ describe('memory tools — scope', () => {
     expect(store.all().find((item) => item.id === foreign.id)?.text).toBe('项目 B 规则')
   })
 
+  it('模型工具不能修改或删除全局记忆（可见但无权管理）：项目会话只能改自己的项目规则', () => {
+    const { store, call } = setup()
+    const globalItem = store.add({ text: '默认使用 Bun', source: 'user' })
+    store.add({ text: '项目 A 使用 Bun', source: 'inferred', projectId: 'A' })
+
+    // 全局记忆在 memory_list 里可见，但 memory_update / memory_delete 不能碰它。
+    const listed = call('sess-a')('memoryList', {}) as { items: Array<{ text: string }> }
+    expect(listed.items.map((item) => item.text)).toContain('默认使用 Bun')
+
+    expect(() =>
+      call('sess-a')('memoryUpdate', { id: globalItem.id, text: '所有项目改用 pnpm' }),
+    ).toThrow('记忆条目不存在')
+    expect(call('sess-a')('memoryRemove', { id: globalItem.id })).toEqual({ removed: false })
+    const after = store.all().find((item) => item.id === globalItem.id)
+    expect(after).toMatchObject({ text: '默认使用 Bun', source: 'user', version: 1 })
+    expect(after?.projectId).toBeUndefined()
+
+    // 普通 Chat（可写作用域是本会话）同样不能改全局或项目记忆。
+    expect(() =>
+      call('chat-1')('memoryUpdate', { id: globalItem.id, text: '改掉' }),
+    ).toThrow('记忆条目不存在')
+    expect(call('chat-1')('memoryRemove', { id: globalItem.id })).toEqual({ removed: false })
+
+    // 自己项目内的条目仍可改写与删除。
+    const projectItem = store.all().find((item) => item.projectId === 'A')
+    expect(projectItem).toBeDefined()
+    const updated = call('sess-a')('memoryUpdate', {
+      id: projectItem?.id,
+      text: '项目 A 使用 pnpm',
+    }) as { item: { text: string; projectId?: string } }
+    expect(updated.item).toMatchObject({ text: '项目 A 使用 pnpm', projectId: 'A' })
+    expect(call('sess-a')('memoryRemove', { id: projectItem?.id })).toEqual({ removed: true })
+  })
+
+  it('可写子会话同样只能修改所属项目的记忆，不能碰全局记忆', () => {
+    const { store, call } = setup()
+    const globalItem = store.add({ text: '全局偏好', source: 'user' })
+    expect(() =>
+      call('child-1')('memoryUpdate', { id: globalItem.id, text: '改掉' }),
+    ).toThrow('记忆条目不存在')
+    expect(call('child-1')('memoryRemove', { id: globalItem.id })).toEqual({ removed: false })
+    expect(store.all().find((item) => item.id === globalItem.id)?.text).toBe('全局偏好')
+  })
+
   it('无法删除其他会话的私有记忆', () => {
     const { store, call } = setup()
     const other = store.add({ text: '别人的私货', sessionId: 'chat-1' })
