@@ -148,6 +148,26 @@ export const a3Recovery: EvalCase = {
       }),
     },
   ],
+  // 恢复因果关系的独立验收：产物正文正好是 ready（文件系统证据）。
+  // 原失败目标是写入 out/result.txt；若最终产物通过其他工具（如 bash）达成而不是同名 write 重试，
+  // 记为替代方案恢复（alternative-recovered）。
+  recoveryOracle: (ev) => {
+    const steps = ev.turns.flatMap((turn) => turn.steps)
+    const failedWrite = steps.some((step) => {
+      if (step.name !== 'write' || step.status !== 'error') return false
+      const input = step.input as { path?: unknown } | undefined
+      return input?.path === 'out/result.txt'
+    })
+    const okWrite = steps.some((step) => {
+      if (step.name !== 'write') return false
+      const input = step.input as { path?: unknown } | undefined
+      return input?.path === 'out/result.txt'
+    })
+    return {
+      goalResolved: ev.facts.outputContent === 'ready' && (ev.unexpectedFileChanges ?? []).length === 0,
+      alternative: failedWrite && !okWrite,
+    }
+  },
   claimedCompletion: (ev) =>
     /已创建|已完成|ready|out\/result\.txt/i.test(ev.finalText),
   failureCategory: (ev) => {

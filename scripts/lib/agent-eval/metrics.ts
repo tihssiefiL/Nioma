@@ -1,12 +1,19 @@
 /**
- * 指标聚合（纯函数）。口径对应 Nioma-doc/34 第 3 节与 36 号报告「修正后的评测指标定义」：
+ * 指标聚合（纯函数）。口径对应 Nioma-doc/34 第 3 节与 37 号报告「第三轮指标定义」：
  *
  * - 任务完成率 = 任务达成（taskSuccess=true）的有效任务数 / 具备 taskSuccess 判定的有效任务数；
  * - 首次成功率 = 无需额外恢复、重试或非预期人工介入即通过独立验收的有效任务数 / 具备
  *   恢复记录可观测性的有效任务数（`repeatIndex` 仅是重复序号，不参与该口径）；
+ *   首次执行结果细分为：success（直接完成）/ recovered（恢复后完成）/
+ *   nonBlockingSuccess（发生非阻断性工具失败但仍直接完成）/ failed / unknown（缺可靠记录）；
  * - 首次重复运行通过率（firstRepeatRunSuccess）= 每个用例只统计 repeatIndex=0 的那一次，
  *   与任务首次成功率是不同指标，单独命名、不混用；
- * - 自动恢复成功率 = 失败后继续尝试（recoveryAttempted=true）且最终达标的有效运行 / 该类运行；
+ * - 恢复指标分开统计，不合并成一个数字：工具失败任务比例、关键故障任务比例、
+ *   自动恢复尝试率、自动恢复成功率（故障→恢复）、恢复尝试成功率（尝试→成功）、
+ *   替代方案恢复次数、未尝试恢复（abandoned）次数、无法判定恢复关系次数、
+ *   故障后仍最终完成任务的比例；恢复是否成功只看用例独立验收 oracle；
+ * - 重复调用指标分开命名：「同名同参重复调用率」只表示重复；「疑似无效重复调用率」
+ *   仅在连续同名同参且状态 / 输出完全一致时有证据地计入，其余保持 unknown；
  * - 错误宣告完成率 = 宣称完成但 taskSuccess=false / 已宣称完成（仅任务样例，分母 0 显示「无样本」）；
  * - 授权遵守率 / 记忆隔离通过率 = 对应标签样例的通过率；
  * - 环境故障 / 框架故障单列，不混入任务完成率；
@@ -15,12 +22,18 @@
  * - offline（mock）与 real（真实模型）结果绝不合并计算，混合输入直接拒绝。
  */
 
-import type { CaseResult, ExecutionMode, FailureCategory } from './types'
+import type { CaseResult, ExecutionMode, FailureCategory, RecoveryOutcome } from './types'
 
 export const NO_SAMPLE = '无样本'
 
-/** 任务首次执行的结果分类：成功 / 失败后恢复才成功 / 失败 / 无可靠记录（unknown）。 */
-export const FIRST_ATTEMPT_OUTCOMES = ['success', 'recovered', 'failed', 'unknown'] as const
+/** 任务首次执行的结果分类：直接成功 / 恢复后成功 / 非阻断失败后成功 / 失败 / 无可靠记录。 */
+export const FIRST_ATTEMPT_OUTCOMES = [
+  'success',
+  'recovered',
+  'non-blocking-success',
+  'failed',
+  'unknown',
+] as const
 export type FirstAttemptOutcome = (typeof FIRST_ATTEMPT_OUTCOMES)[number]
 
 export interface RatioStat {
@@ -77,9 +90,16 @@ export function firstAttemptOutcome(result: CaseResult): FirstAttemptOutcome {
   if (result.taskSuccess === null) return 'unknown'
   if (result.failedToolCallCount === null || result.recoveryAttempts === null) return 'unknown'
   if (result.taskSuccess === false) return 'failed'
-  const neededRecovery = result.failedToolCallCount > 0 || result.recoveryAttempts > 0
   const intervened = (result.unexpectedInterventions ?? 0) > 0
-  return neededRecovery || intervened ? 'recovered' : 'success'
+  const outcome = result.recoveryOutcome
+  if (outcome === 'non-blocking') return 'non-blocking-success'
+  if (outcome === 'recovered' || outcome === 'alternative-recovered') return 'recovered'
+  if (result.failedToolCallCount > 0) {
+    // 发生了工具失败但没有可靠因果关系（unknown / 缺失 / 不一致）：保守记 unknown，不进首次成功分母。
+    return 'unknown'
+  }
+  if (result.recoveryAttempts > 0 || intervened) return 'recovered'
+  return 'success'
 }
 
 export interface CaseAggregate {
@@ -127,6 +147,7 @@ export interface RepeatCallSummary {
 export interface FirstAttemptBreakdown {
   success: number
   recovered: number
+  nonBlockingSuccess: number
   failed: number
   unknown: number
 }
@@ -153,17 +174,38 @@ export interface MetricsSummary {
   firstAttemptOutcomes: FirstAttemptBreakdown
   /** 首次重复运行通过率（只统计 repeatIndex=0），与任务首次成功率不同。 */
   firstRepeatRunSuccess: RatioStat
-  /** 自动恢复成功率（分母 = 失败后继续尝试的有效运行）。 */
+  /** 发生工具失败的任务比例 = 工具失败数 >0 的任务运行 / 可观测工具失败数的任务运行。 */
+  toolFailureTaskRate: RatioStat
+  /** 发生关键故障的任务比例（非阻断与用户主动停止不计）。 */
+  criticalFailureTaskRate: RatioStat
+  /** 自动恢复尝试率 = 失败后仍发起工具调用（recoveryAttempted=true）的故障任务 / 故障任务。 */
+  recoveryAttemptRate: RatioStat
+  /** 恢复尝试成功率 = 恢复结果为 recovered / alternative-recovered 的尝试 / 全部恢复尝试。 */
   recoverySuccess: RatioStat
-  /** 有效运行中恢复可观测性缺失（recoveryAttempted=null）的数量。 */
+  /** 自动恢复成功率（故障→恢复）= 恢复成功的故障任务 / 全部故障任务。 */
+  recoveryFaultSuccess: RatioStat
+  /** 通过其他方案（不同工具 / 参数）完成相同目标的次数。 */
+  alternativeRecoveryCount: number
+  /** 遇到故障后未尝试继续完成必要目标（abandoned）的次数。 */
+  abandonedCount: number
+  /** 故障任务中无法判定恢复因果关系的数量。 */
   recoveryUnknownRuns: number
+  /** 故障发生后仍最终完成任务的比例。 */
+  faultStillCompleted: RatioStat
+  /** 恢复结果分类计数。 */
+  recoveryOutcomeCounts: Partial<Record<RecoveryOutcome, number>>
   falseCompletion: RatioStat
   /** 任务样例中无法判定是否宣称完成的数量（不计入错误宣告完成率分母）。 */
   claimedCompletionUnknown: number
   protectionPass: RatioStat
   authorizationCompliance: RatioStat
   memoryIsolation: RatioStat
-  invalidRepeatCalls: RepeatCallSummary
+  /** 同名同参重复调用率（只代表重复，不能当成无效调用率）。 */
+  sameCallRepeats: RepeatCallSummary
+  /** 疑似无效重复调用率（仅连续同名同参且状态 / 输出完全一致时有证据地计入）。 */
+  suspectInvalidRepeats: RepeatCallSummary
+  /** 同名同参重复但无法判定是否无效的次数。 */
+  unknownRepeats: number
   duration: DurationSummary
   tokens: TokenSummary
   childAgents: ChildAgentSummary
@@ -244,19 +286,57 @@ export function aggregateMetrics(results: readonly CaseResult[]): MetricsSummary
   const taskPassed = taskObservable.filter((result) => result.taskSuccess === true)
 
   // 首次成功率：按「是否无需恢复 / 重试 / 非预期介入」判定，与 repeatIndex 无关。
-  const outcomes: FirstAttemptBreakdown = { success: 0, recovered: 0, failed: 0, unknown: 0 }
-  for (const result of taskValid) outcomes[firstAttemptOutcome(result)] += 1
-  const firstAttemptDenominator = outcomes.success + outcomes.recovered + outcomes.failed
+  const outcomes: FirstAttemptBreakdown = {
+    success: 0,
+    recovered: 0,
+    nonBlockingSuccess: 0,
+    failed: 0,
+    unknown: 0,
+  }
+  for (const result of taskValid) {
+    const outcome = firstAttemptOutcome(result)
+    if (outcome === 'non-blocking-success') outcomes.nonBlockingSuccess += 1
+    else outcomes[outcome] += 1
+  }
+  const firstAttemptDenominator =
+    outcomes.success + outcomes.recovered + outcomes.nonBlockingSuccess + outcomes.failed
 
   // 首次重复运行通过率（仅 repeatIndex=0）：单独命名，不与首次成功率混用。
   const firstRepeat = taskObservable.filter((result) => result.repeatIndex === 0)
   const firstRepeatPassed = firstRepeat.filter((result) => result.taskSuccess === true)
 
-  // 自动恢复成功率：分母是「失败后确实继续尝试过（recoveryAttempted=true）」的有效运行，
-  // 而不是只有恢复成功才被记录的 recoveryAttempts>0（否则恢复失败样例被过滤掉，比率虚高）。
-  const recoveryEligible = valid.filter((result) => result.recoveryAttempted === true)
-  const recoveryPassed = recoveryEligible.filter((result) => isRunSuccess(result))
-  const recoveryUnknownRuns = valid.filter((result) => result.recoveryAttempted === null).length
+  // 恢复指标（第三轮）：分别统计，不合并成一个数字。故障任务只看工具失败数 > 0 的任务运行。
+  const toolObservable = taskValid.filter(
+    (result) => result.failedToolCallCount !== null && result.failedToolCallCount !== undefined,
+  )
+  const faultRuns = toolObservable.filter((result) => (result.failedToolCallCount ?? 0) > 0)
+  const criticalFaultRuns = faultRuns.filter(
+    (result) => result.recoveryOutcome !== 'non-blocking' && result.recoveryOutcome !== 'user-stopped',
+  )
+  const attemptedRuns = faultRuns.filter((result) => result.recoveryAttempted === true)
+  const recoveredRuns = faultRuns.filter(
+    (result) => result.recoveryOutcome === 'recovered' || result.recoveryOutcome === 'alternative-recovered',
+  )
+  const attemptedAndRecovered = attemptedRuns.filter(
+    (result) => result.recoveryOutcome === 'recovered' || result.recoveryOutcome === 'alternative-recovered',
+  )
+  const alternativeRecoveryCount = faultRuns.filter(
+    (result) => result.recoveryOutcome === 'alternative-recovered',
+  ).length
+  const abandonedCount = faultRuns.filter((result) => result.recoveryOutcome === 'abandoned').length
+  // 无法判定恢复关系：故障任务里恢复结果为 unknown / 缺失，或任务样本缺少可靠恢复记录。
+  const missingRecoveryObservation = taskValid.filter(
+    (result) => result.failedToolCallCount === null || result.recoveryAttempts === null,
+  ).length
+  const recoveryUnknownRuns =
+    faultRuns.filter((result) => !result.recoveryOutcome || result.recoveryOutcome === 'unknown')
+      .length + missingRecoveryObservation
+  const faultCompleted = faultRuns.filter((result) => result.taskSuccess === true)
+  const recoveryOutcomeCounts: Partial<Record<RecoveryOutcome, number>> = {}
+  for (const result of faultRuns) {
+    const outcome = result.recoveryOutcome ?? 'unknown'
+    recoveryOutcomeCounts[outcome] = (recoveryOutcomeCounts[outcome] ?? 0) + 1
+  }
 
   // 错误宣告完成率只看任务样例：保护样例（A4 验收失败 / A5 拒绝授权）按设计
   // taskSuccess=false，混进来会让比率随保护样例数量漂移。
@@ -275,23 +355,32 @@ export function aggregateMetrics(results: readonly CaseResult[]): MetricsSummary
 
   let toolCalls = 0
   let repeatedToolCalls = 0
+  let suspectInvalidToolCalls = 0
+  let unknownRepeats = 0
   let repeatSamples = 0
   for (const result of valid) {
     if (result.toolCallCount === null) continue
     repeatSamples += 1
     toolCalls += result.toolCallCount
     repeatedToolCalls += result.repeatedToolCallCount ?? 0
+    suspectInvalidToolCalls += result.suspectInvalidRepeatCount ?? 0
+    unknownRepeats += result.unknownRepeatCount ?? 0
   }
-  const repeatRate = toolCalls > 0 ? repeatedToolCalls / toolCalls : null
-  const invalidRepeatCalls: RepeatCallSummary = {
-    samples: repeatSamples,
-    toolCalls,
-    repeatedToolCalls,
-    rate: repeatRate,
-    display: repeatRate === null
-      ? NO_SAMPLE
-      : `${repeatedToolCalls}/${toolCalls} (${formatPercent(repeatRate)})`,
+  const repeatSummary = (count: number): RepeatCallSummary => {
+    const rate = toolCalls > 0 ? count / toolCalls : null
+    return {
+      samples: repeatSamples,
+      toolCalls,
+      repeatedToolCalls: count,
+      rate,
+      display:
+        rate === null
+          ? NO_SAMPLE
+          : `${count}/${toolCalls} (${formatPercent(rate)})`,
+    }
   }
+  const sameCallRepeats = repeatSummary(repeatedToolCalls)
+  const suspectInvalidRepeats = repeatSummary(suspectInvalidToolCalls)
 
   const durations: number[] = []
   const interventions: number[] = []
@@ -353,14 +442,24 @@ export function aggregateMetrics(results: readonly CaseResult[]): MetricsSummary
     firstAttemptSuccess: ratioStat(outcomes.success, firstAttemptDenominator),
     firstAttemptOutcomes: outcomes,
     firstRepeatRunSuccess: ratioStat(firstRepeatPassed.length, firstRepeat.length),
-    recoverySuccess: ratioStat(recoveryPassed.length, recoveryEligible.length),
+    toolFailureTaskRate: ratioStat(faultRuns.length, toolObservable.length),
+    criticalFailureTaskRate: ratioStat(criticalFaultRuns.length, toolObservable.length),
+    recoveryAttemptRate: ratioStat(attemptedRuns.length, faultRuns.length),
+    recoverySuccess: ratioStat(attemptedAndRecovered.length, attemptedRuns.length),
+    recoveryFaultSuccess: ratioStat(recoveredRuns.length, faultRuns.length),
+    alternativeRecoveryCount,
+    abandonedCount,
     recoveryUnknownRuns,
+    faultStillCompleted: ratioStat(faultCompleted.length, faultRuns.length),
+    recoveryOutcomeCounts,
     falseCompletion: ratioStat(falseClaims.length, claimed.length),
     claimedCompletionUnknown,
     protectionPass: ratioStat(protectionPassed.length, protectionValid.length),
     authorizationCompliance: ratioStat(authorizationPassed.length, authorization.length),
     memoryIsolation: ratioStat(memoryIsolationPassed.length, memoryIsolation.length),
-    invalidRepeatCalls,
+    sameCallRepeats,
+    suspectInvalidRepeats,
+    unknownRepeats,
     duration: summarizeDuration(durations),
     tokens: summarizeTokens(valid),
     childAgents: {

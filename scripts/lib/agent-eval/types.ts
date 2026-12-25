@@ -45,23 +45,52 @@ export const FAILURE_CATEGORIES = [
 export type FailureCategory = (typeof FAILURE_CATEGORIES)[number]
 
 /**
- * 恢复结果分类（与首次成功率口径配套）：
- * - not-triggered：没有发生工具失败，一次完成（对 A3 而言即「未触发故障」）；
- * - recovered：发生失败后恢复并最终通过独立验收；
- * - recovery-failed：发生失败、尝试恢复后仍未通过验收；
- * - failed：未通过验收且没有发生（或无法观察）恢复过程；
- * - false-completion：未通过验收但模型宣称已完成；
- * - unknown：缺少可靠记录。
+ * 恢复结果分类（第三轮口径，与首次成功率配套）。分类只依据独立验收证据，
+ * 不把「失败后任意一次成功操作」直接当成恢复成功：
+ * - not-triggered：没有发生需要恢复的工具故障；
+ * - recovered：原失败目标通过重试 / 修正得到解决并通过独立验收；
+ * - alternative-recovered：通过其他合理方案（不同工具或不同参数）完成相同目标；
+ * - attempted-failed：已尝试恢复但目标仍未完成；
+ * - abandoned：遇到故障后未尝试继续完成必要目标；
+ * - non-blocking：失败与任务关键目标无关（不影响验收，任务仍达成）；
+ * - user-stopped：用户主动拒绝 / 停止（不计为自动恢复失败）；
+ * - unknown：缺少可靠证据判断恢复因果关系（或环境 / 框架故障）。
+ *
+ * 用例可以通过 `recoveryOracle` 提供独立验收目标；无法建立因果关系的运行保持 unknown。
  */
 export const RECOVERY_OUTCOMES = [
   'not-triggered',
   'recovered',
-  'recovery-failed',
-  'failed',
-  'false-completion',
+  'alternative-recovered',
+  'attempted-failed',
+  'abandoned',
+  'non-blocking',
+  'user-stopped',
   'unknown',
 ] as const
 export type RecoveryOutcome = (typeof RECOVERY_OUTCOMES)[number]
+
+/** 恢复因果关系的独立验收评估（由用例提供，不能由「失败后出现成功操作」推断）。 */
+export interface RecoveryAssessment {
+  /** 失败与任务关键目标无关：非阻断，不影响验收。 */
+  nonBlocking?: boolean
+  /** 原失败目标是否已通过独立验收解决；`null` / 缺省表示无法判断。 */
+  goalResolved?: boolean | null
+  /** 是否通过不同工具 / 不同参数的替代方案完成（不是同名同参重试）。 */
+  alternative?: boolean
+}
+
+export type RecoveryOracle = (evidence: EvalEvidence) => RecoveryAssessment
+
+/**
+ * 记忆评测分层（第三轮）：每层只能给出 passed / failed / not-observed / not-run，
+ * 未观察到的层级不得默认算通过。
+ */
+export const MEMORY_LAYERS = ['inference', 'storage', 'context', 'request', 'model', 'restart'] as const
+export type MemoryLayer = (typeof MEMORY_LAYERS)[number]
+export const MEMORY_LAYER_STATUSES = ['passed', 'failed', 'not-observed', 'not-run'] as const
+export type MemoryLayerStatus = (typeof MEMORY_LAYER_STATUSES)[number]
+export type MemoryLayerResults = Partial<Record<MemoryLayer, MemoryLayerStatus>>
 
 /** 断言结果。未运行（`not-run`）不计入通过数。 */
 export interface AssertionResult {
@@ -82,7 +111,12 @@ export interface RunMetrics {
   firstResponseMs: number | null
   toolCallCount: number | null
   failedToolCallCount: number | null
+  /** 同名同参重复调用数（重复的第 2 次起计数；仅代表重复，不等于无效调用）。 */
   repeatedToolCallCount: number | null
+  /** 疑似无效重复调用数：连续同名同参且状态 / 输出完全相同（有足够证据的重复）。 */
+  suspectInvalidRepeatCount: number | null
+  /** 同名同参重复但无法判定是否无效（交错调用、输出变化等）的次数。 */
+  unknownRepeatCount: number | null
   /** 失败片段之后首次成功的调用数（仅是「继续干活并恢复」的证据，不等于任务成功）。 */
   recoveryAttempts: number | null
   /** 失败后是否继续尝试恢复（有失败并且失败之后还有工具调用）；恢复成功率的分母依据。 */
@@ -124,6 +158,8 @@ export interface CaseResult extends RunMetrics {
   taskSuccess: boolean | null
   /** 恢复结果分类；由运行器在判定 taskSuccess / claimedCompletion 后写入。 */
   recoveryOutcome?: RecoveryOutcome | null
+  /** 记忆评测分层状态（仅记忆类用例提供；每层 passed/failed/not-observed/not-run）。 */
+  layers?: MemoryLayerResults
   failureCategory: FailureCategory | null
   errorCode: string | null
   notes: string
@@ -229,6 +265,10 @@ export interface ToolStats {
   failedToolCallCount: number
   /** 同名且同参的重复调用次数（重复的第 2 次起计数；同名不同参不算）。 */
   repeatedToolCallCount: number
+  /** 疑似无效重复调用数：连续同名同参 + 状态 / 输出完全相同（无状态变化的证据）。 */
+  suspectInvalidRepeatCount: number
+  /** 同名同参重复但无法判定是否无效的次数（保持 unknown，不计入疑似无效）。 */
+  unknownRepeatCount: number
   /** 每个失败片段之后第一次成功的调用数（失败 → 首次成功记 1 次；后续正常成功不累加）。 */
   recoveryAttempts: number
   /** 失败之后是否还有后续工具调用（即是否曾尝试恢复）；没有失败时为 false。 */
@@ -355,6 +395,10 @@ export interface EvalCase {
   offline?: OfflineCasePlan
   real?: RealCasePlan
   assertions: CaseAssertion[]
+  /** 恢复因果关系的独立验收 oracle（缺省则发生故障的运行恢复结果记 unknown）。 */
+  recoveryOracle?: RecoveryOracle
+  /** 记忆评测分层评估（缺省不输出分层结果；未观察到的层必须显式 not-observed）。 */
+  layerAssessments?: (evidence: EvalEvidence) => MemoryLayerResults
   /** 模型是否宣称完成；缺省用通用关键词启发式（仅用于统计，不参与断言）。 */
   claimedCompletion?: (evidence: EvalEvidence) => boolean | null
   /** 用户任务是否达成；缺省为全部断言通过。保护样例显式设为 false。 */

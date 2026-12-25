@@ -74,6 +74,8 @@ const EMPTY_METRICS: RunMetrics = {
   toolCallCount: null,
   failedToolCallCount: null,
   repeatedToolCallCount: null,
+  suspectInvalidRepeatCount: null,
+  unknownRepeatCount: null,
   recoveryAttempts: null,
   recoveryAttempted: null,
   userInterventions: null,
@@ -648,7 +650,39 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
     if (!failureCategory && (assertionStatus === 'fail' || taskSuccess === false)) {
       failureCategory = def.failureCategory ? def.failureCategory(evidence) : 'UNKNOWN'
     }
-    const recoveryOutcome = classifyRecoveryOutcome(toolStats, taskSuccess, claimedCompletion)
+    // 恢复是否成功只看用例提供的独立验收 oracle，不由「失败后出现成功调用」猜测。
+    let assessment
+    try {
+      assessment = def.recoveryOracle ? def.recoveryOracle(evidence) : undefined
+    } catch {
+      assessment = undefined
+    }
+    // 保护样例（预期拒绝 / 失败）不是自动恢复场景，不做恢复结果分类。
+    const recoveryOutcome =
+      def.kind === 'protection'
+        ? undefined
+        : classifyRecoveryOutcome(
+            {
+              failedToolCallCount: toolStats.failedToolCallCount,
+              recoveryAttempts: toolStats.recoveryAttempts,
+              recoveryAttempted: toolStats.recoveryAttempted,
+            },
+            taskSuccess,
+            {
+              runtimeStatus,
+              failureCategory,
+              ...(assessment ? { assessment } : {}),
+            },
+          )
+    // 记忆分层状态：未观察到的层级必须由用例显式标记，未提供则不出分层结果。
+    let layers
+    if (def.layerAssessments) {
+      try {
+        layers = def.layerAssessments(evidence)
+      } catch {
+        layers = undefined
+      }
+    }
 
     const errorCode = environmentError
       ? (environmentDiagnostic ?? 'ENVIRONMENT_ERROR')
@@ -667,6 +701,7 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
       claimedCompletion,
       taskSuccess,
       recoveryOutcome,
+      ...(layers ? { layers } : {}),
       failureCategory,
       errorCode,
       notes: notes.join('；'),
@@ -677,6 +712,8 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
       toolCallCount: toolStats.toolCallCount,
       failedToolCallCount: toolStats.failedToolCallCount,
       repeatedToolCallCount: toolStats.repeatedToolCallCount,
+      suspectInvalidRepeatCount: toolStats.suspectInvalidRepeatCount,
+      unknownRepeatCount: toolStats.unknownRepeatCount,
       recoveryAttempts: toolStats.recoveryAttempts,
       recoveryAttempted: toolStats.recoveryAttempted,
       userInterventions: interventions,

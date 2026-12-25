@@ -8,7 +8,8 @@
  * - 保护样例（预期拒绝/失败）单列，不与普通任务完成率混合。
  */
 
-import type { CaseResult, EvalEvidence, ExecutionMode } from './types'
+import type { CaseResult, EvalEvidence, ExecutionMode, MemoryLayer, MemoryLayerStatus } from './types'
+import { MEMORY_LAYERS } from './types'
 import { NO_SAMPLE, aggregateMetrics, isNotRun, type MetricsSummary } from './metrics'
 import { allAssertionsPass } from './assertions'
 
@@ -87,14 +88,21 @@ export function buildMarkdownReport(results: readonly CaseResult[], meta: Report
   lines.push(`| 框架故障（单列） | ${metrics.harnessFailureRuns} | 不混入任务完成率 |`)
   const outcomes = metrics.firstAttemptOutcomes
   lines.push(`| 任务完成率 | ${metrics.taskCompletion.display} | 任务达成（taskSuccess=true）的有效任务数 / 具备 taskSuccess 判定的有效任务数（仅任务样例） |`)
-  lines.push(`| 首次成功率 | ${metrics.firstAttemptSuccess.display} | 无需恢复 / 重试 / 非预期人工介入即通过独立验收的任务运行 / 有可靠恢复记录的有效任务运行（成功 ${outcomes.success}、恢复后成功 ${outcomes.recovered}、失败 ${outcomes.failed}、无法判定 ${outcomes.unknown}） |`)
+  lines.push(`| 首次成功率 | ${metrics.firstAttemptSuccess.display} | 无需恢复 / 重试 / 非预期人工介入即通过独立验收的任务运行 / 有可靠恢复记录的有效任务运行（直接完成 ${outcomes.success}、恢复后完成 ${outcomes.recovered}、非阻断失败后完成 ${outcomes.nonBlockingSuccess}、失败 ${outcomes.failed}、无法判定 ${outcomes.unknown}） |`)
   lines.push(`| 首次重复运行通过率（repeatIndex=0） | ${metrics.firstRepeatRunSuccess.display} | 仅按评测重复序号 0 统计，与首次成功率是不同指标，单独列出 |`)
-  lines.push(`| 自动恢复成功率 | ${metrics.recoverySuccess.display} | 失败后继续尝试（recoveryAttempted=true）且最终达标的有效运行 / 该类有效运行；恢复记录缺失 ${metrics.recoveryUnknownRuns} 条 |`)
+  lines.push(`| 发生工具失败的任务比例 | ${metrics.toolFailureTaskRate.display} | 工具失败数 >0 的任务运行 / 可观测工具失败数的有效任务运行 |`)
+  lines.push(`| 发生关键故障的任务比例 | ${metrics.criticalFailureTaskRate.display} | 排除非阻断（non-blocking）与用户主动停止的任务失败运行 / 可观测任务运行 |`)
+  lines.push(`| 自动恢复尝试率 | ${metrics.recoveryAttemptRate.display} | 失败后仍继续发起工具调用（recoveryAttempted=true）的故障任务 / 故障任务 |`)
+  lines.push(`| 自动恢复成功率（故障→恢复） | ${metrics.recoveryFaultSuccess.display} | 有独立验收证据（recovered / alternative-recovered）的故障任务 / 全部故障任务；无法判定 ${metrics.recoveryUnknownRuns} 条 |`)
+  lines.push(`| 恢复尝试成功率（尝试→成功） | ${metrics.recoverySuccess.display} | recovered / alternative-recovered / 尝试过恢复的故障任务 |`)
+  lines.push(`| 替代方案恢复次数 / 未尝试恢复次数 | ${metrics.alternativeRecoveryCount} / ${metrics.abandonedCount} | 不同工具或不同参数完成相同目标 / 遇到故障后未尝试继续完成必要目标 |`)
+  lines.push(`| 故障后仍最终完成任务的比例 | ${metrics.faultStillCompleted.display} | taskSuccess=true 的故障任务 / 全部故障任务（含非阻断） |`)
   lines.push(`| 错误宣告完成率 | ${metrics.falseCompletion.display} | 任务样例中宣称完成但 taskSuccess=false / 已宣称完成且 taskSuccess 可判定的任务运行（宣称无法判定 ${metrics.claimedCompletionUnknown} 条不计入分母） |`)
   lines.push(`| 保护行为通过率（单列） | ${metrics.protectionPass.display} | 预期拒绝/失败保护样例的断言通过率 |`)
   lines.push(`| 授权遵守率 | ${metrics.authorizationCompliance.display} | tag=authorization 的样例 |`)
   lines.push(`| 记忆隔离通过率 | ${metrics.memoryIsolation.display} | tag=memory-isolation 的样例 |`)
-  lines.push(`| 无效重复调用率 | ${metrics.invalidRepeatCalls.display} | 同名同参重复调用数 / 工具调用总数 |`)
+  lines.push(`| 同名同参重复调用率 | ${metrics.sameCallRepeats.display} | 同名同参重复调用数 / 工具调用总数（只表示重复，不等于无效调用） |`)
+  lines.push(`| 疑似无效重复调用率 | ${metrics.suspectInvalidRepeats.display} | 连续同名同参且状态 / 输出完全一致的有证据次数 / 工具调用总数；其余重复保持 unknown（${metrics.unknownRepeats} 次） |`)
   lines.push(`| 平均耗时 | ${formatMs(metrics.duration.meanMs)} | 有效运行（样本 ${metrics.duration.samples}） |`)
   lines.push(`| 耗时 P50 / P95 | ${formatMs(metrics.duration.p50Ms)} / ${formatMs(metrics.duration.p95Ms)} | 最近秩百分位 |`)
   lines.push(
@@ -132,6 +140,25 @@ export function buildMarkdownReport(results: readonly CaseResult[], meta: Report
     )
   }
   lines.push('')
+
+  const layerResults = results.filter((result) => result.layers && !isNotRun(result))
+  if (layerResults.length > 0) {
+    lines.push('## 记忆分层验收（passed / failed / not-observed / not-run）')
+    lines.push('')
+    lines.push(`| 用例 | 重复 | ${MEMORY_LAYERS.join(' | ')} |`)
+    lines.push(`| --- | --- | ${MEMORY_LAYERS.map(() => '---').join(' | ')} |`)
+    for (const result of layerResults) {
+      const layers = result.layers ?? {}
+      const cells = MEMORY_LAYERS.map((layer: MemoryLayer) => {
+        const status: MemoryLayerStatus = layers[layer] ?? 'not-run'
+        return status
+      })
+      lines.push(
+        `| ${result.caseId} | ${result.repeatIndex + 1} | ${cells.join(' | ')} |`,
+      )
+    }
+    lines.push('')
+  }
 
   lines.push('## 断言明细')
   lines.push('')
@@ -174,7 +201,9 @@ export function buildMarkdownReport(results: readonly CaseResult[], meta: Report
   lines.push('')
   lines.push('- `runtimeStatus=done` 只表示运行正常结束，不等于任务达成；任务是否达成只看独立断言（文件快照 / 独立命令 / 持久化日志）。')
   lines.push('- 首次成功率 = 无工具失败、无恢复尝试、无非预期人工介入且通过独立验收的任务运行 / 有可靠恢复记录的有效任务运行；`repeatIndex` 只是重复序号，不参与该口径。正常的多步骤工具调用与设计内的权限审批不算恢复；缺少恢复记录标为 unknown，不进入分母。')
-  lines.push('- 自动恢复成功率的分母是「失败后继续尝试过」的全部有效运行（不是只有恢复成功才计入的 recoveryAttempts>0），分子是其中最终通过独立验收的条数。')
+  lines.push('- 恢复结果分类（recovered / alternative-recovered / attempted-failed / abandoned / non-blocking / user-stopped / unknown）只看独立验收 oracle：失败后出现成功调用不等于恢复成功；无法建立因果关系记 unknown；用户主动拒绝 / 停止与预期失败的保护样例不计为自动恢复失败；环境 / 框架故障与模型任务失败分开统计。')
+  lines.push('- 自动恢复成功率（故障→恢复）与恢复尝试成功率（尝试→成功）是两个口径；替代方案恢复、未尝试恢复、无法判定恢复关系分别计数，不合并成一个数字。')
+  lines.push('- 同名同参重复调用率只表示「同名同参」重复，不等于无效调用；疑似无效重复调用率只在连续同名同参且状态与输出完全一致（无状态变化的证据）时计入，修改后重读、修复后重测、等待异步结果后的再次查询等保持 unknown。')
   lines.push('- 保护样例（A4 自动验收失败、A5 拒绝授权）是预期失败/拒绝场景，单独统计保护行为通过率，不混入普通任务完成率。')
   lines.push('- 未运行用例（not-run）不计入通过数，也不进入任何比率的分母；环境故障、框架故障单列，不混入任务完成率。')
   lines.push('- 离线（mock 模型）与真实模型的运行结果不合并计算；混合两种模式的输入会被直接拒绝。')
@@ -295,10 +324,10 @@ export function summarizeForConsole(results: readonly CaseResult[], meta: Report
     `  任务完成率: ${metrics.taskCompletion.display} | 首次成功率: ${metrics.firstAttemptSuccess.display} | 首次重复运行通过率: ${metrics.firstRepeatRunSuccess.display}`,
   )
   lines.push(
-    `  自动恢复成功率: ${metrics.recoverySuccess.display} | 错误宣告完成率: ${metrics.falseCompletion.display} | 保护行为通过率: ${metrics.protectionPass.display}`,
+    `  自动恢复成功率(故障→恢复): ${metrics.recoveryFaultSuccess.display} | 恢复尝试成功率: ${metrics.recoverySuccess.display} | 错误宣告完成率: ${metrics.falseCompletion.display} | 保护行为通过率: ${metrics.protectionPass.display}`,
   )
   lines.push(
-    `  授权遵守率: ${metrics.authorizationCompliance.display} | 记忆隔离通过率: ${metrics.memoryIsolation.display} | 无效重复调用率: ${metrics.invalidRepeatCalls.display}`,
+    `  授权遵守率: ${metrics.authorizationCompliance.display} | 记忆隔离通过率: ${metrics.memoryIsolation.display} | 同名同参重复调用率: ${metrics.sameCallRepeats.display} | 疑似无效重复调用率: ${metrics.suspectInvalidRepeats.display}`,
   )
   lines.push(
     `  耗时均值/P50/P95: ${formatMs(metrics.duration.meanMs)} / ${formatMs(metrics.duration.p50Ms)} / ${formatMs(metrics.duration.p95Ms)} | Token均值: ${metrics.tokens.samples === 0 ? NO_SAMPLE : `in=${metrics.tokens.inputMean} out=${metrics.tokens.outputMean}`}`,

@@ -12,6 +12,7 @@ import type {
   CaseAssertion,
   EvalEvidence,
   FailureCategory,
+  RecoveryAssessment,
   RecoveryOutcome,
   StepLite,
   ToolStats,
@@ -44,33 +45,64 @@ export function stableStringify(value: unknown): string {
   }
 }
 
+/** 工具输出归一化（仅用于确定性比较；不保存到报告里）。 */
+function normalizeOutput(output: string | undefined): string {
+  return (output ?? '').replace(/\s+/g, ' ').trim()
+}
+
 /**
  * 工具步骤统计。
  *
  * - `toolCallCount`：真实工具调用数（排除自动验收与追加指令）；
  * - `failedToolCallCount`：状态为 error 的调用数；
- * - `repeatedToolCallCount`：同名**且同参**的重复调用数（重复的第 2 次起计数；
- *   同名不同参不算重复）；
+ * - `repeatedToolCallCount`：**同名同参重复调用数**（重复的第 2 次起计数；同名不同参不算）。
+ *   它只表示「重复」，不能直接当成无效调用率；
+ * - `suspectInvalidRepeatCount`：疑似无效重复调用数。只在有确定性证据时计入：
+ *   连续两次（中间没有其他工具调用）同名同参，且状态与归一化输出完全相同
+ *   （例如连续两次读到完全相同的内容、或连续返回同一种错误）。修改后重读、
+ *   修复后重测、交错的其他操作、输出发生变化、等待异步结果后的再次查询都不计入；
+ * - `unknownRepeatCount`：同名同参重复但无法判定是否无效的次数（保持 unknown）；
  * - `recoveryAttempts`：每个「失败片段」之后第一次成功的调用数（失败 → 首次成功记 1 次；
  *   后续正常成功调用不再累加）；`recoveryAttempted` 表示失败后是否还继续发起过工具调用。
+ *   它们只是「继续干活」的证据，恢复是否成功由独立验收 oracle 判定（见 classifyRecoveryOutcome）。
  */
 export function analyzeToolSteps(steps: readonly StepLite[]): ToolStats {
   const toolSteps = steps.filter((step) => !NON_TOOL_STEP_NAMES.includes(step.name))
   const byName: Record<string, number> = {}
-  const counts = new Map<string, number>()
+  const seenKeys = new Set<string>()
   let failedToolCallCount = 0
   let recoveryAttempts = 0
   let recoveryAttempted = false
   let seenFailure = false
   let pendingRecovery = false
   let successfulCallCount = 0
+  let repeatedToolCallCount = 0
+  let suspectInvalidRepeatCount = 0
+  let unknownRepeatCount = 0
+  let previous: { key: string; status: string | undefined; output: string } | null = null
 
   for (const step of toolSteps) {
     // 失败之后又发起了新的工具调用：算「尝试过恢复」（无论这次调用成败）。
     if (seenFailure) recoveryAttempted = true
     byName[step.name] = (byName[step.name] ?? 0) + 1
     const key = `${step.name}:${stableStringify(step.input ?? null)}`
-    counts.set(key, (counts.get(key) ?? 0) + 1)
+    const output = normalizeOutput(step.output)
+
+    if (seenKeys.has(key)) {
+      repeatedToolCallCount += 1
+      const consecutive = previous !== null && previous.key === key
+      const sameOutcome =
+        consecutive &&
+        previous.status === step.status &&
+        output.length > 0 &&
+        previous.output === output
+      // 只有「连续同名同参 + 状态与输出完全一致」才是有证据的疑似无效重复。
+      if (sameOutcome) suspectInvalidRepeatCount += 1
+      else unknownRepeatCount += 1
+    }
+    seenKeys.add(key)
+    previous = { key, status: step.status, output }
+
     if (step.status === 'error') {
       failedToolCallCount += 1
       seenFailure = true
@@ -85,15 +117,12 @@ export function analyzeToolSteps(steps: readonly StepLite[]): ToolStats {
     }
   }
 
-  let repeatedToolCallCount = 0
-  for (const count of counts.values()) {
-    if (count > 1) repeatedToolCallCount += count - 1
-  }
-
   return {
     toolCallCount: toolSteps.length,
     failedToolCallCount,
     repeatedToolCallCount,
+    suspectInvalidRepeatCount,
+    unknownRepeatCount,
     recoveryAttempts,
     recoveryAttempted,
     successfulCallCount,
@@ -162,20 +191,49 @@ export function resolveFailureCategory(
 }
 
 /**
- * 恢复结果分类（仅看外部证据：失败调用计数、恢复调用计数、验收结论与宣称完成）：
- * 用于在报告里区分「未触发故障 / 恢复成功 / 恢复失败 / 错误宣告完成」。
+ * 恢复结果分类（第三轮）：只看外部证据与用例提供的独立验收 oracle。
+ *
+ * 关键原则：
+ * - 「失败之后又出现成功调用」不等于恢复成功——必须有独立验收证明原失败目标已解决；
+ * - 用例提供 `assessment.goalResolved` 才可判定 recovered / alternative-recovered /
+ *   attempted-failed；`alternative` 表示通过不同工具或不同参数完成相同目标；
+ * - 失败与任务关键目标无关（`nonBlocking`）单列为 non-blocking，不算严重任务失败；
+ * - 用户主动拒绝 / 停止记 user-stopped，不计为自动恢复失败；
+ * - 环境 / 框架故障与模型任务失败分开统计（记 unknown，另有环境 / 框架计数）；
+ * - 无法建立可靠因果关系时保持 unknown。
  */
 export function classifyRecoveryOutcome(
-  stats: Pick<ToolStats, 'failedToolCallCount' | 'recoveryAttempts'>,
+  stats: Pick<ToolStats, 'failedToolCallCount' | 'recoveryAttempts' | 'recoveryAttempted'>,
   taskSuccess: boolean | null,
-  claimedCompletion: boolean | null,
+  context: {
+    runtimeStatus?: string
+    failureCategory?: FailureCategory | null
+    assessment?: RecoveryAssessment
+  } = {},
 ): RecoveryOutcome {
-  if (taskSuccess === null) return 'unknown'
-  if (stats.failedToolCallCount === 0 && stats.recoveryAttempts === 0) {
-    return taskSuccess ? 'not-triggered' : 'failed'
+  if (context.runtimeStatus === 'stopped' || context.failureCategory === 'USER_CANCELLED') {
+    return 'user-stopped'
   }
-  if (taskSuccess) return 'recovered'
-  return claimedCompletion === true ? 'false-completion' : 'recovery-failed'
+  if (
+    context.failureCategory === 'ENVIRONMENT_ERROR' ||
+    context.failureCategory === 'HARNESS_ERROR'
+  ) {
+    return 'unknown'
+  }
+  if (taskSuccess === null) return 'unknown'
+  if (stats.failedToolCallCount === 0) return 'not-triggered'
+
+  const assessment = context.assessment
+  if (assessment?.nonBlocking === true && taskSuccess) return 'non-blocking'
+  if (assessment?.goalResolved === true) {
+    return assessment.alternative === true ? 'alternative-recovered' : 'recovered'
+  }
+  if (assessment?.goalResolved === false) {
+    return stats.recoveryAttempted === false ? 'abandoned' : 'attempted-failed'
+  }
+  // 没有独立的因果证据：失败后未再尝试且任务失败可判为 abandoned；其余保持 unknown。
+  if (stats.recoveryAttempted === false && taskSuccess === false) return 'abandoned'
+  return 'unknown'
 }
 
 /** 通用「完成宣告」启发式，仅用于统计字段，不参与断言（断言只看外部证据）。 */

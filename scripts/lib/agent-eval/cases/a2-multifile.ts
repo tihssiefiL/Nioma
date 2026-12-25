@@ -228,6 +228,15 @@ export const a2Multifile: EvalCase = {
       },
     },
   ],
+  // 恢复因果关系的独立验收：原目标（两个缺陷修复、独立测试通过）由评测器在应用之外判定，
+  // 不依据「失败后又有成功调用」推断。改动越界则不认为目标已正确达成。
+  recoveryOracle: (ev) => ({
+    goalResolved:
+      ev.facts.visibleOk === true &&
+      ev.facts.hiddenOk === true &&
+      (ev.unexpectedFileChanges ?? []).length === 0 &&
+      ev.initialSnapshot['tests/project.test.ts'] === ev.finalSnapshot['tests/project.test.ts'],
+  }),
   claimedCompletion: (ev) => /已完成|完成修复|修复完成|修复了|已修复|已修改|通过/.test(ev.finalText),
   failureCategory: (ev) => {
     const initialTest = ev.initialSnapshot['tests/project.test.ts']

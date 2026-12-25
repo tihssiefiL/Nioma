@@ -178,4 +178,34 @@ describe('报告生成', () => {
     expect(summary).toContain('任务达成：false')
     expect(summary).toContain('VERIFICATION_FAILED')
   })
+
+  test('报告区分同名同参重复调用率与疑似无效重复调用率，并输出恢复细分指标', () => {
+    const markdown = buildMarkdownReport(results, meta)
+    expect(markdown).toContain('同名同参重复调用率')
+    expect(markdown).toContain('疑似无效重复调用率')
+    expect(markdown).toContain('自动恢复尝试率')
+    expect(markdown).toContain('自动恢复成功率（故障→恢复）')
+    expect(markdown).toContain('替代方案恢复次数')
+    expect(markdown).toContain('故障后仍最终完成任务的比例')
+    // 不再把同名同参重复直接叫「无效重复调用率」
+    expect(markdown).not.toContain('| 无效重复调用率 |')
+  })
+
+  test('记忆分层结果按层输出 passed / failed / not-observed / not-run', () => {
+    const layered = makeResult({
+      caseId: 'C1e',
+      layers: {
+        inference: 'passed',
+        storage: 'passed',
+        context: 'passed',
+        request: 'passed',
+        model: 'not-observed',
+        restart: 'not-run',
+      },
+    })
+    const markdown = buildMarkdownReport([layered], meta)
+    expect(markdown).toContain('记忆分层验收')
+    expect(markdown).toContain('| 用例 | 重复 | inference | storage | context | request | model | restart |')
+    expect(markdown).toContain('| C1e | 1 | passed | passed | passed | passed | not-observed | not-run |')
+  })
 })

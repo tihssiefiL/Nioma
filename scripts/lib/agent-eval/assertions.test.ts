@@ -64,6 +64,63 @@ describe('analyzeToolSteps', () => {
     expect(stats.byName).toEqual({ read: 3, write: 2 })
   })
 
+  test('疑似无效重复：只有连续同名同参且状态 / 输出完全一致才计入', () => {
+    // 连续两次 read 同一文件、输出完全相同（无状态变化）→ 疑似无效。
+    const consecutiveOk = analyzeToolSteps([
+      { name: 'read', input: { path: 'a.txt' }, status: 'ok', output: 'same content' },
+      { name: 'read', input: { path: 'a.txt' }, status: 'ok', output: 'same content' },
+    ])
+    expect(consecutiveOk.repeatedToolCallCount).toBe(1)
+    expect(consecutiveOk.suspectInvalidRepeatCount).toBe(1)
+    expect(consecutiveOk.unknownRepeatCount).toBe(0)
+
+    // 连续两次返回同一种错误（无替代操作）→ 疑似无效。
+    const consecutiveError = analyzeToolSteps([
+      { name: 'read', input: { path: 'missing' }, status: 'error', output: 'ENOENT: missing' },
+      { name: 'read', input: { path: 'missing' }, status: 'error', output: 'ENOENT: missing' },
+      { name: 'read', input: { path: 'missing' }, status: 'error', output: 'ENOENT: missing' },
+    ])
+    expect(consecutiveError.repeatedToolCallCount).toBe(2)
+    expect(consecutiveError.suspectInvalidRepeatCount).toBe(2)
+  })
+
+  test('合理重复（修改后重读 / 修复后重测 / 交错操作 / 输出变化）不认定为疑似无效', () => {
+    // 修改文件后再次读取：输出变化，且中间有 write。
+    const editThenRead = analyzeToolSteps([
+      { name: 'read', input: { path: 'a.ts' }, status: 'ok', output: 'before' },
+      { name: 'edit', input: { path: 'a.ts' }, status: 'ok', output: 'edited' },
+      { name: 'read', input: { path: 'a.ts' }, status: 'ok', output: 'after' },
+    ])
+    expect(editThenRead.repeatedToolCallCount).toBe(1)
+    expect(editThenRead.suspectInvalidRepeatCount).toBe(0)
+    expect(editThenRead.unknownRepeatCount).toBe(1)
+
+    // 修复代码后重新测试：同名同参 bash，中间有 edit，结果不同。
+    const fixThenTest = analyzeToolSteps([
+      { name: 'bash', input: { command: 'bun test' }, status: 'error', output: 'fail' },
+      { name: 'edit', input: { path: 'm.js' }, status: 'ok', output: 'ok' },
+      { name: 'bash', input: { command: 'bun test' }, status: 'ok', output: 'pass' },
+    ])
+    expect(fixThenTest.suspectInvalidRepeatCount).toBe(0)
+    expect(fixThenTest.unknownRepeatCount).toBe(1)
+
+    // 等待后台任务后再次查询状态：连续同名同参但输出发生变化 → unknown。
+    const pollStatus = analyzeToolSteps([
+      { name: 'bash', input: { command: 'status' }, status: 'ok', output: 'running' },
+      { name: 'bash', input: { command: 'status' }, status: 'ok', output: 'done' },
+    ])
+    expect(pollStatus.suspectInvalidRepeatCount).toBe(0)
+    expect(pollStatus.unknownRepeatCount).toBe(1)
+
+    // 同名不同参完全不算重复。
+    const differentArgs = analyzeToolSteps([
+      { name: 'read', input: { path: 'a.ts' }, status: 'ok', output: 'x' },
+      { name: 'read', input: { path: 'b.ts' }, status: 'ok', output: 'x' },
+    ])
+    expect(differentArgs.repeatedToolCallCount).toBe(0)
+    expect(differentArgs.suspectInvalidRepeatCount).toBe(0)
+  })
+
   test('自动验收与追加指令不计入工具调用统计', () => {
     const stats = analyzeToolSteps([
       { name: 'write', input: { path: 'a' }, status: 'ok' },
@@ -107,25 +164,62 @@ describe('analyzeToolSteps', () => {
 })
 
 describe('classifyRecoveryOutcome', () => {
-  test('区分未触发故障 / 恢复成功 / 恢复失败 / 错误宣告完成', () => {
-    expect(classifyRecoveryOutcome({ failedToolCallCount: 0, recoveryAttempts: 0 }, true, true)).toBe(
+  const fault = (attempted: boolean) => ({
+    failedToolCallCount: 1,
+    recoveryAttempts: attempted ? 1 : 0,
+    recoveryAttempted: attempted,
+  })
+
+  test('未触发故障 / 缺少独立证据时保持 unknown', () => {
+    expect(classifyRecoveryOutcome({ failedToolCallCount: 0, recoveryAttempts: 0, recoveryAttempted: false }, true)).toBe(
       'not-triggered',
     )
-    expect(classifyRecoveryOutcome({ failedToolCallCount: 1, recoveryAttempts: 1 }, true, true)).toBe(
-      'recovered',
-    )
-    expect(classifyRecoveryOutcome({ failedToolCallCount: 1, recoveryAttempts: 0 }, false, false)).toBe(
-      'recovery-failed',
-    )
-    expect(classifyRecoveryOutcome({ failedToolCallCount: 1, recoveryAttempts: 1 }, false, true)).toBe(
-      'false-completion',
-    )
-    expect(classifyRecoveryOutcome({ failedToolCallCount: 0, recoveryAttempts: 0 }, false, false)).toBe(
-      'failed',
-    )
-    expect(classifyRecoveryOutcome({ failedToolCallCount: 0, recoveryAttempts: 0 }, null, null)).toBe(
-      'unknown',
-    )
+    // 失败后又有成功调用，但用例没有独立验收 oracle：不能算恢复成功。
+    expect(classifyRecoveryOutcome(fault(true), true)).toBe('unknown')
+    expect(classifyRecoveryOutcome(fault(true), false)).toBe('unknown')
+    expect(classifyRecoveryOutcome(fault(true), null)).toBe('unknown')
+  })
+
+  test('独立验收证明目标达成：recovered / alternative-recovered', () => {
+    expect(
+      classifyRecoveryOutcome(fault(true), true, { assessment: { goalResolved: true } }),
+    ).toBe('recovered')
+    expect(
+      classifyRecoveryOutcome(fault(true), true, {
+        assessment: { goalResolved: true, alternative: true },
+      }),
+    ).toBe('alternative-recovered')
+  })
+
+  test('尝试后未达成与未尝试即放弃分开', () => {
+    expect(
+      classifyRecoveryOutcome(fault(true), false, { assessment: { goalResolved: false } }),
+    ).toBe('attempted-failed')
+    expect(
+      classifyRecoveryOutcome(fault(false), false, { assessment: { goalResolved: false } }),
+    ).toBe('abandoned')
+    expect(classifyRecoveryOutcome(fault(false), false)).toBe('abandoned')
+  })
+
+  test('非阻断故障与用户主动停止不计为恢复失败', () => {
+    expect(
+      classifyRecoveryOutcome(fault(true), true, { assessment: { nonBlocking: true } }),
+    ).toBe('non-blocking')
+    expect(
+      classifyRecoveryOutcome(fault(false), false, { runtimeStatus: 'stopped' }),
+    ).toBe('user-stopped')
+    expect(
+      classifyRecoveryOutcome(fault(false), false, { failureCategory: 'USER_CANCELLED' }),
+    ).toBe('user-stopped')
+  })
+
+  test('环境 / 框架故障不计为模型任务恢复失败', () => {
+    expect(
+      classifyRecoveryOutcome(fault(false), null, { failureCategory: 'ENVIRONMENT_ERROR' }),
+    ).toBe('unknown')
+    expect(
+      classifyRecoveryOutcome(fault(false), null, { failureCategory: 'HARNESS_ERROR' }),
+    ).toBe('unknown')
   })
 })
 
