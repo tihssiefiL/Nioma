@@ -39,7 +39,7 @@ import {
 import { ChatView } from './components/ChatView'
 import { getBlockingOverlayCount } from './ui/hooks'
 import { AnalysisFlow } from './components/AnalysisFlow'
-import { pushRuntimeEvent } from './atoms/chat-atoms'
+import { pushRuntimeEvents, trimSessionChatCache } from './atoms/chat-atoms'
 import { InteractionOverlay } from './components/InteractionOverlay'
 import { DirectoryGrantDialog } from './components/DirectoryGrantDialog'
 import { SearchDialog } from './components/SearchDialog'
@@ -59,7 +59,7 @@ import { TerminalConfirmHost } from './components/TerminalConfirmHost'
 import { ResizeHandle } from './components/ResizeHandle'
 import { useAppCommands } from './lib/app-commands'
 import { startupUpdateTarget, useStartupUpdateCheck } from './lib/startup-update'
-import { subscribeAgentEvents } from './lib/agent-events'
+import { subscribeAgentEventBatches, subscribeAgentEvents } from './lib/agent-events'
 import { applyTheme, resolveTheme, systemPrefersDark, watchSystemTheme } from './lib/theme'
 import { ConfirmHost, NotificationHost, Tooltip } from './ui'
 import { playTaskCue, type TaskCue } from './lib/task-sound'
@@ -213,12 +213,14 @@ export function App(): React.JSX.Element {
     const screen = document.getElementById('boot-screen')
     if (!screen) return
     const bootStartedAt = (window as Window & { __niomaBootStartedAt?: number }).__niomaBootStartedAt
+    // 真实界面已经就绪：只保留极短的启动动画过渡，不再人为等待满 1.2s，
+    // 让用户更早获得可交互窗口（不是提前标记就绪，React 首屏已经挂载完成）。
     const elapsed = bootStartedAt === undefined ? 0 : performance.now() - bootStartedAt
-    const wait = Math.max(0, 1_200 - elapsed)
+    const wait = Math.max(0, 160 - elapsed)
     let removeTimer = 0
     const hideTimer = window.setTimeout(() => {
       screen.classList.add('is-leaving')
-      removeTimer = window.setTimeout(() => screen.remove(), 460)
+      removeTimer = window.setTimeout(() => screen.remove(), 180)
     }, wait)
     return () => {
       window.clearTimeout(hideTimer)
@@ -319,12 +321,13 @@ export function App(): React.JSX.Element {
       }
     }
 
-    const unsubscribe = subscribeAgentEvents((event) => {
+    const unsubscribeBatch = subscribeAgentEventBatches((events) => {
       // 聊天缓存是应用级状态：路由必须挂在常驻的 App 上，而不是某个视图里。
       // 放在 ChatView 时，一旦打开的是需求分析面板（ChatView 未挂载），子会话
       // 的 run.finished 就没人消费，侧栏会永远显示「执行中」。
-      pushRuntimeEvent(event)
-
+      pushRuntimeEvents(events)
+    })
+    const unsubscribe = subscribeAgentEvents((event) => {
       if (event.type === 'interaction.requested') {
         addInteraction(event.interaction)
         notifyTaskCue('waiting')
@@ -367,7 +370,10 @@ export function App(): React.JSX.Element {
       .pending()
       .then(mergeInteractions)
       .catch(() => undefined)
-    return unsubscribe
+    return () => {
+      unsubscribeBatch()
+      unsubscribe()
+    }
   }, [])
 
   // Opening a conversation (or coming back to a focused window) is what clears
@@ -459,6 +465,11 @@ export function App(): React.JSX.Element {
       cancelled = true
     }
   }, [])
+
+  // 会话聊天缓存有界：切换会话时按 LRU 清理旧的非活动会话，防止长会话把内存撑大。
+  useEffect(() => {
+    trimSessionChatCache(activeSessionId ?? null, 8)
+  }, [activeSessionId])
 
   // 红点角标：有新版时「设置」齿轮亮红点，进过一次关于页即熄灭（见 SettingsView）。
   const showUpdateBadge = useAtomValue(updateBadgeAtom)

@@ -154,6 +154,7 @@ import { resolveWorkspacePath } from './services/project-workspace'
 import { mediaKindFromMime, mediaKindFromPath, type UsageSource } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
 import { requestSerializedSingleInstanceLock } from './single-instance'
+import { RuntimeEventQueue } from './services/runtime-event-queue'
 
 /**
  * 单实例保护（P1，第三轮）：按数据目录隔离。
@@ -497,10 +498,6 @@ app.whenReady().then(() => {
   }
   rebuildMenu()
 
-  // Housekeeping: drop spill directories and process ledgers older than 7 days.
-  cleanSpillDirs(join(getConfigDir(), 'spill'))
-  cleanProcessRegistries(join(getConfigDir(), 'processes'), SPILL_MAX_AGE_MS)
-
   const secretStore = new CredentialStore({ protection: electronSafeStorage })
   const channelService = new ChannelService(secretStore)
   const projectStore = new ProjectSessionStore()
@@ -598,12 +595,6 @@ app.whenReady().then(() => {
     attachments: attachmentService,
     projects: projectStore,
   })
-  // 启动时复核孤儿资源；读取索引失败时内部会暂停回收，不会误清理。
-  try {
-    libraryService.sweepOrphans()
-  } catch {
-    // 清理失败不影响启动。
-  }
   // 远程附件分块上传的临时存储：启动时清空残留临时文件，与桌面附件库共用同一套校验。
   const remoteAttachmentStore = new RemoteAttachmentStore({
     dir: join(getConfigDir(), 'remote-uploads'),
@@ -839,12 +830,14 @@ app.whenReady().then(() => {
   })
   registerCredentialIpc(secretStore)
   registerChannelIpc(channelService)
-  const agentEvents: RuntimeEvent[] = []
-  /** 统一的入队口：运行时事件、宿主交互事件与恢复快照共用同一条有序队列。 */
+  const agentEvents = new RuntimeEventQueue()
+  /**
+   * 统一的入队口：运行时事件、宿主交互事件与恢复快照共用同一条有序队列。
+   * 合并/有界策略见 RuntimeEventQueue；原始落盘日志仍在 runtime 侧单独产生。
+   */
   const queueEvent = (event: RuntimeEvent): void => {
     remoteService?.conversationChanged(event.sessionId)
     agentEvents.push(event)
-    if (agentEvents.length > 1000) agentEvents.shift()
   }
   // 进行中轮次的累计快照：渲染层刷新后靠它重建 live 轮次（agent:recover）。
   const runSnapshots = new RunSnapshotStore()
@@ -1810,7 +1803,7 @@ app.whenReady().then(() => {
     channelService,
     projectStore,
     runtime,
-    () => agentEvents.splice(0),
+    () => agentEvents.drain(),
     sessionLog,
     memoryStore,
     skillStore,
@@ -2206,6 +2199,16 @@ app.whenReady().then(() => {
     pendingWindowWake = false
     summonWindow()
   }
+  // 非首屏必要的清理放到窗口创建之后：启动不再同步扫描目录/清理过期文件。
+  setImmediate(() => {
+    cleanSpillDirs(join(getConfigDir(), 'spill'))
+    cleanProcessRegistries(join(getConfigDir(), 'processes'), SPILL_MAX_AGE_MS)
+    try {
+      libraryService.sweepOrphans()
+    } catch {
+      // 清理失败不影响启动。
+    }
+  })
   nativeTheme.on('updated', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.setBackgroundColor(windowBackgroundColor())

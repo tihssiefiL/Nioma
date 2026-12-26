@@ -1,4 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
   SESSION_FORMAT_VERSION,
@@ -291,6 +292,23 @@ export function readSessionLogView(path: string, options: ReadSessionOptions = {
     return { turns: [], branched: false, formatVersion: SESSION_FORMAT_VERSION, damagedLines: 0 }
   }
   return parseSessionLogText(readFileSync(path, 'utf8'), options)
+}
+
+/** 异步版本：会话历史 IPC 使用，避免大日志同步读取阻塞主进程事件循环。 */
+export async function readSessionLogViewAsync(
+  path: string,
+  options: ReadSessionOptions = {},
+): Promise<SessionLogView> {
+  let text: string
+  try {
+    text = await readFile(path, 'utf8')
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOENT') {
+      return { turns: [], branched: false, formatVersion: SESSION_FORMAT_VERSION, damagedLines: 0 }
+    }
+    throw error
+  }
+  return parseSessionLogText(text, options)
 }
 
 /** 判断错误是否来自「日志版本高于当前程序」；索引侧据此归为 failed。 */
@@ -725,6 +743,12 @@ export class SessionLog {
 
   readTurns(sessionId: string, options?: ReadSessionOptions): TurnRecord[] {
     return this.readSession(sessionId, options).turns
+  }
+
+  /** 异步读取会话历史（主进程 IPC 大日志路径用，不阻塞事件循环）。 */
+  async readTurnsAsync(sessionId: string, options?: ReadSessionOptions): Promise<TurnRecord[]> {
+    const view = await readSessionLogViewAsync(this.pathFor(sessionId), options)
+    return view.turns
   }
 
   /**

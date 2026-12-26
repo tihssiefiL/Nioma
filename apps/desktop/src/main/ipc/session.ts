@@ -132,6 +132,8 @@ export function registerSessionIpc(
   searchIndex?: SessionSearchIndex,
   /** 会话删除联动：同步删除执行记录。 */
   onSessionsRemoved?: (removedSessionIds: string[]) => void,
+  /** 会话步骤计划变化后唤醒远控订阅（手机无需发消息即可刷新）。 */
+  onTasksChanged?: (sessionId: string) => void,
 ): void {
   /** Server names a session choice may point at, for pruning removed servers. */
   const knownMcpServers = (): string[] => mcpStore?.list().map((server) => server.name) ?? []
@@ -554,11 +556,11 @@ export function registerSessionIpc(
     return result
   })
 
-  ipcMain.handle(SESSION_IPC.HISTORY, (_event, sessionId: unknown) => {
+  ipcMain.handle(SESSION_IPC.HISTORY, async (_event, sessionId: unknown) => {
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
     // A dangling `turn/start` means either "still running" or "died mid-turn";
     // only this layer knows which, so the log cannot decide on its own.
-    return sessionLog.readTurns(sessionId, { activeSession: isRunning?.(sessionId) === true })
+    return sessionLog.readTurnsAsync(sessionId, { activeSession: isRunning?.(sessionId) === true })
   })
 
   // Copy a conversation up to a turn into a new session. The source is left
@@ -673,6 +675,7 @@ export function registerSessionIpc(
     // 而用户看到的文件已经回到改之前。
     if (tasks && tasks.rollbackTurn(sessionId, turnId) > 0) {
       pushTaskProgress(tasks.progress(sessionId))
+      onTasksChanged?.(sessionId)
     }
   }
 
@@ -787,6 +790,7 @@ export function registerSessionIpc(
         }
         const items = tasks.plan(id, steps as string[])
         pushTaskProgress(tasks.progress(id))
+        onTasksChanged?.(id)
         return items
       },
     )
@@ -813,6 +817,7 @@ export function registerSessionIpc(
           editedBy: 'user',
         })
         pushTaskProgress(tasks.progress(id))
+        onTasksChanged?.(id)
         return item
       },
     )
@@ -822,6 +827,7 @@ export function registerSessionIpc(
       assertIdle(id)
       const removed = tasks.clear(id)
       pushTaskProgress(tasks.progress(id))
+      onTasksChanged?.(id)
       return removed
     })
   }

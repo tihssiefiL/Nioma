@@ -120,8 +120,33 @@ export function updateSessionChat(
   const prev = store().get(sessionChatsAtom)
   const current = prev.get(sessionId) ?? createSessionChat()
   const next = new Map(prev)
+  // 重建键位置：Map 尾部代表最近访问，供有界缓存按 LRU 淘汰。
+  next.delete(sessionId)
   next.set(sessionId, updater(current))
   store().set(sessionChatsAtom, next)
+}
+
+/**
+ * 限制常驻会话聊天缓存大小（LRU，有界）。
+ *
+ * 只淘汰已完成加载且当前非活动/非运行中的旧会话；活动会话、加载中会话、
+ * 仍在流式输出的后台会话一律保留。被淘汰的会话再次打开时会按需重新读日志。
+ */
+export function trimSessionChatCache(activeSessionId: string | null, limit = 8): number {
+  const prev = store().get(sessionChatsAtom)
+  if (prev.size <= limit) return 0
+  const next = new Map(prev)
+  let removed = 0
+  for (const [sessionId, state] of prev) {
+    if (next.size <= limit) break
+    if (sessionId === activeSessionId) continue
+    if (!state.loaded) continue
+    if (state.status === 'streaming' || state.status === 'running') continue
+    next.delete(sessionId)
+    removed += 1
+  }
+  if (removed > 0) store().set(sessionChatsAtom, next)
+  return removed
 }
 
 /** Drop the cache when a session is deleted (index + log are already gone). */
@@ -141,4 +166,25 @@ export function evictSessionChat(sessionId: string): void {
 export function pushRuntimeEvent(event: RuntimeEvent): void {
   if (!event.sessionId) return
   updateSessionChat(event.sessionId, (state) => applyEvent(state, event))
+}
+
+/**
+ * 批量应用同一轮询批次的事件：按会话分组后每个会话只复制一次 Map 并只触发
+ * 一次订阅通知；事件顺序按原顺序依次 apply，语义与逐条调用完全一致。
+ */
+export function pushRuntimeEvents(events: readonly RuntimeEvent[]): void {
+  const batches = new Map<string, RuntimeEvent[]>()
+  for (const event of events) {
+    if (!event.sessionId) continue
+    const list = batches.get(event.sessionId)
+    if (list) list.push(event)
+    else batches.set(event.sessionId, [event])
+  }
+  for (const [sessionId, list] of batches) {
+    updateSessionChat(sessionId, (state) => {
+      let next = state
+      for (const event of list) next = applyEvent(next, event)
+      return next
+    })
+  }
 }
