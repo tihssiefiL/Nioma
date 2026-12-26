@@ -30,7 +30,7 @@
     "smoke": "bun run scripts/smoke.ts",
     "benchmark:search-index": "bun run scripts/benchmark-search-index.ts",
     "benchmark:context": "bun run scripts/benchmark-context.ts",
-    "eval:c2:offline": "bun run scripts/eval-c2-compaction.ts --out=../Nioma-doc/research/agent-eval/round6",
+    "eval:c2:offline": "bun run scripts/eval-c2-compaction.ts",
     "e2e:single-instance": "bun run scripts/e2e-single-instance.ts",
     "verify:usage-sync": "bun run scripts/e2e-usage-ledger-sync.ts",
     "e2e": "bun run scripts/e2e.ts",
@@ -42,7 +42,8 @@
     "export:worker-skill": "bun run scripts/export-worker-skill.ts",
     "eval:agent": "bun run scripts/agent-eval.ts --mode offline --suite first-batch",
     "eval:agent:offline": "bun run scripts/agent-eval.ts --mode offline --suite first-batch",
-    "eval:agent:real": "bun run scripts/agent-eval.ts --mode real"
+    "eval:agent:real": "bun run scripts/agent-eval.ts --mode real",
+    "eval:context:runtime": "bun run scripts/eval-context-runtime.ts"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",
