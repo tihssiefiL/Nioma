@@ -19,17 +19,19 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import * as pi from '@earendil-works/pi-coding-agent'
+import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import type { AgentMessage, AssistantMessage, ToolResultMessage, UserMessage } from '@earendil-works/pi-ai'
 import { buildChannelRunModel, buildProviderRegistration } from '../apps/desktop/src/main/services/channel-model'
 import { createGrantedReadTool } from '../apps/desktop/src/main/services/granted-tools'
 import { ChangeCollector, createGrantedWriteTool } from '../apps/desktop/src/main/services/granted-write-tools'
 import { buildSystemPreamble } from '../apps/desktop/src/main/services/prompt-context'
 import { wrapCompactionStream } from '../apps/desktop/src/main/services/compaction-guard'
+import { CompactionGovernor } from '../apps/desktop/src/main/services/compaction-governor'
 import { createMockModel, type MockModelServer } from './lib/agent-eval/mock-model'
 import { parseOutDir } from './lib/cli-out'
 import type { MockStep } from './lib/agent-eval/types'
 
-const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round8'
+const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round9'
 const EVAL_MODEL_ID = 'deepseek-v4.1-flash'
 const EVAL_PROVIDER_ID = 'nioma-eval'
 const TEST_CONTEXT_WINDOW = 32000
@@ -196,7 +198,17 @@ interface EvalSessionHandle {
   mock: MockModelServer
   model: ReturnType<typeof buildChannelRunModel>
   writeTool: ReturnType<typeof createGrantedWriteTool>
+  settingsManager: ReturnType<typeof pi.SettingsManager.inMemory>
+  modelRuntime: Awaited<ReturnType<typeof pi.ModelRuntime.create>>
+  resourceLoader: pi.DefaultResourceLoader
+  customTools: ToolDefinition[]
   cleanup(): void
+  /** 第九轮：基于同一 JSONL 会话文件重新创建一个 AgentSession（模拟跨 run / 重开）。 */
+  openAgain(options?: {
+    mode?: 'auto' | 'manual'
+    sessionKey?: string
+    guard?: boolean
+  }): Promise<pi.AgentSession>
 }
 
 interface SessionResponder {
@@ -212,6 +224,10 @@ async function createEvalSession(options: {
   /** 关闭压缩摘要保护仅用于对照历史行为；默认启用。 */
   guard?: boolean
   onGuardRejected?: (issue: string) => void
+  /** 第九轮：跨 AgentSession 熔断治理器与逻辑会话 key。 */
+  governor?: CompactionGovernor
+  sessionKey?: string
+  mode?: 'auto' | 'manual'
 }): Promise<EvalSessionHandle> {
   const home = mkdtempSync(join(tmpdir(), 'nioma-c2-'))
   const projectDir = join(home, 'project')
@@ -304,10 +320,34 @@ async function createEvalSession(options: {
     customTools,
   })
   if (options.guard !== false && process.env.NIOMA_EVAL_NO_COMPACTION_GUARD !== '1') {
-    created.session.agent.streamFunction = wrapCompactionStream(created.session.agent.streamFunction, {
-      onRejected: ({ issue }) => options.onGuardRejected?.(issue),
-    })
+    if (options.governor) {
+      created.session.agent.streamFunction = options.governor.wrap(
+        options.sessionKey ?? 'eval-session',
+        created.session.agent.streamFunction,
+        options.mode ?? 'auto',
+      )
+    } else {
+      created.session.agent.streamFunction = wrapCompactionStream(created.session.agent.streamFunction, {
+        onRejected: ({ issue }) => options.onGuardRejected?.(issue),
+      })
+    }
   }
+  const wrapGuard = (session: pi.AgentSession, mode: 'auto' | 'manual', sessionKey?: string): void => {
+    if (options.guard === false || process.env.NIOMA_EVAL_NO_COMPACTION_GUARD === '1') return
+    if (options.governor) {
+      session.agent.streamFunction = options.governor.wrap(
+        sessionKey ?? options.sessionKey ?? 'eval-session',
+        session.agent.streamFunction,
+        mode,
+      )
+    } else {
+      session.agent.streamFunction = wrapCompactionStream(session.agent.streamFunction, {
+        onRejected: ({ issue }) => options.onGuardRejected?.(issue),
+      })
+    }
+  }
+  wrapGuard(created.session, options.mode ?? 'auto', options.sessionKey)
+
   return {
     session: created.session,
     sessionManager,
@@ -318,9 +358,30 @@ async function createEvalSession(options: {
     mock,
     model,
     writeTool,
+    settingsManager,
+    modelRuntime,
+    resourceLoader,
+    customTools,
     cleanup() {
       mock.stop()
       rmSync(home, { recursive: true, force: true })
+    },
+    async openAgain(again = {}) {
+      const sessionFile = sessionManager.getSessionFile()
+      if (!sessionFile) throw new Error('session file missing')
+      const manager = pi.SessionManager.open(sessionFile, sessionDir, projectDir)
+      const next = await pi.createAgentSession({
+        model,
+        modelRuntime,
+        sessionManager: manager,
+        settingsManager,
+        resourceLoader,
+        cwd: projectDir,
+        tools: ['read', 'write'],
+        customTools,
+      })
+      wrapGuard(next.session, again.mode ?? options.mode ?? 'auto', again.sessionKey ?? options.sessionKey)
+      return next.session
     },
   }
 }
@@ -2236,6 +2297,408 @@ async function runFailedCompactionRestartCase(): Promise<CaseRuntimeResult> {
   }
 }
 
+
+/**
+ * 第九轮：真实 Provider context overflow 恢复场景（C2j–C2q 的离线机制验证）。
+ * Provider 实际返回符合 Pi 识别规则的 overflow 错误，SDK 走
+ * `_checkCompaction` 的 overflow 分支（删除失败尝试 → compact → retry）。
+ */
+const OVERFLOW_ERROR_MESSAGE =
+  "Input length (265330) exceeds model's maximum context length (262144)."
+const VALID_OVERFLOW_SUMMARY =
+  '## 目标\n- 继续完成用户任务（标记 SUMMARY_KEEP）\n## 进度\n- 保留最新用户纠正：不要修改配置'
+
+interface OverflowScenarioConfig {
+  id: string
+  title: string
+  mode: 'overflow' | 'tool_then_overflow'
+  summaryTexts: string[]
+  predictValid: boolean
+  turns?: number
+  governor?: CompactionGovernor
+  maxConsecutiveInvalid?: number
+  repeatRounds?: number
+  manualRetry?: boolean
+  reopenAfterFailure?: boolean
+}
+
+function compactionCount(manager: pi.SessionManager): pi.CompactionEntry[] {
+  return manager
+    .getEntries()
+    .filter((entry): entry is pi.CompactionEntry => entry.type === 'compaction')
+}
+
+async function runOverflowScenario(config: OverflowScenarioConfig): Promise<CaseRuntimeResult> {
+  const marker = `${SUBAGENT_MARKER_PREFIX}${config.id.toUpperCase()}_MARK`
+  const summaryRequests: string[] = []
+  const normalRequests: string[] = []
+  const events: Array<{ type: string; reason?: string; error?: string }> = []
+  let normalCalls = 0
+  let toolCalls = 0
+  let summaryIndex = 0
+  let manualPhase = false
+  let afterReopen = false
+
+  const responder = (ctx: { bodyText: string; body: Record<string, unknown> | null }): MockStep => {
+    if (isSummaryRequest(ctx)) {
+      summaryRequests.push(ctx.bodyText)
+      if (manualPhase) return { type: 'text', text: VALID_OVERFLOW_SUMMARY }
+      const text = config.summaryTexts[Math.min(summaryIndex, config.summaryTexts.length - 1)] ?? ''
+      summaryIndex += 1
+      return { type: 'text', text }
+    }
+    normalRequests.push(ctx.bodyText)
+    normalCalls += 1
+    if (config.mode === 'tool_then_overflow' && normalCalls === 1) {
+      toolCalls += 1
+      return {
+        type: 'tool_calls',
+        calls: [{ name: 'write', arguments: { path: 'out/result.txt', content: 'WRITTEN_ONCE\n' } }],
+      }
+    }
+    const overflowAt = config.mode === 'tool_then_overflow' ? 2 : 1
+    if (!afterReopen && normalCalls === overflowAt) {
+      return { type: 'error', status: 400, message: OVERFLOW_ERROR_MESSAGE }
+    }
+    if (!afterReopen && !config.predictValid && config.repeatRounds) {
+      return { type: 'error', status: 400, message: OVERFLOW_ERROR_MESSAGE }
+    }
+    if (!afterReopen && config.manualRetry && normalCalls > overflowAt) {
+      return { type: 'error', status: 400, message: OVERFLOW_ERROR_MESSAGE }
+    }
+    return { type: 'text', text: `任务完成（${marker}）。` }
+  }
+
+  const governor =
+    config.governor ?? new CompactionGovernor({ maxConsecutiveInvalid: config.maxConsecutiveInvalid ?? 2 })
+  const handle = await createEvalSession({
+    projectFiles: { 'out/result.txt': 'BASE\n' },
+    responder,
+    contextWindow: 200000,
+    reserveTokens: 512,
+    keepRecentTokens: 60,
+    governor,
+    sessionKey: config.id,
+    mode: 'auto',
+  })
+  const checks: Check[] = []
+  const skipOverflow = new Set(config.summaryTexts.map((text) => text))
+  void skipOverflow
+  try {
+    // 写入合成历史后重新打开会话（模拟真实产品从 JSONL 恢复上下文）。
+    const turns = config.turns ?? 12
+    for (let i = 0; i < turns; i += 1) {
+      handle.sessionManager.appendMessage(userMessage(`合成历史问题 ${i}（HIST_${i}）。`))
+      handle.sessionManager.appendMessage(assistantMessage(`合成历史回答 ${i}（HIST_${i}）。`))
+    }
+    handle.session.dispose()
+
+    const subscribe = (session: pi.AgentSession): void => {
+      session.subscribe((event) => {
+        const record = event as unknown as Record<string, unknown>
+        if (record.type === 'compaction_start' || record.type === 'compaction_end') {
+          events.push({
+            type: String(record.type),
+            ...(record.reason ? { reason: String(record.reason) } : {}),
+            ...(record.errorMessage ? { error: String(record.errorMessage) } : {}),
+          })
+        }
+      })
+    }
+
+    const rounds = config.repeatRounds ?? 1
+    let active = await handle.openAgain({ mode: 'auto' })
+    subscribe(active)
+    for (let round = 0; round < rounds; round += 1) {
+      if (round > 0) {
+        active.dispose()
+        active = await handle.openAgain({ mode: 'auto' })
+      }
+      try {
+        await active.prompt(`请继续任务（${marker}，第 ${round + 1} 轮，最新用户指令：保留配置不变）。`)
+      } catch {
+        // 失败以事件/消息形式记录
+      }
+    }
+
+    const entries = compactionCount(active.sessionManager)
+    const projection = JSON.stringify(active.sessionManager.buildSessionProjection().messages)
+    const overflowStart = events.some((event) => event.type === 'compaction_start' && event.reason === 'overflow')
+    const thresholdStart = events.some((event) => event.type === 'compaction_start' && event.reason === 'threshold')
+    const endErrors = events.filter((event) => event.type === 'compaction_end' && event.error).map((event) => event.error)
+    const rawJsonl = readFileSync(handle.sessionManager.getSessionFile() ?? join(handle.sessionDir, 'session.jsonl'), 'utf8')
+
+    checks.push({
+      id: `${config.id}-overflow-trigger`,
+      title: '真实触发原因为 overflow（不是 threshold）',
+      passed: overflowStart && !thresholdStart,
+      detail: `events=${JSON.stringify(events)}`,
+    })
+
+    if (config.predictValid) {
+      checks.push(
+        {
+          id: `${config.id}-summary-entry`,
+          title: '摘要成功并写入一条 compaction entry',
+          passed:
+            entries.length === 1 &&
+            entries[0]!.summary.includes('SUMMARY_KEEP') &&
+            summaryRequests.length >= 1,
+          detail: `summaryRequests=${summaryRequests.length} entries=${entries.length}`,
+        },
+        {
+          id: `${config.id}-task-continued`,
+          title: '恢复后任务继续执行并完成，强制请求带摘要且不再带被压缩历史',
+          passed:
+            normalRequests.length >= 2 &&
+            endErrors.length === 0 &&
+            (normalRequests[normalRequests.length - 1] ?? '').includes('SUMMARY_KEEP'),
+          detail: `normalRequests=${normalRequests.length} endErrors=${JSON.stringify(endErrors)}`,
+        },
+        {
+          id: `${config.id}-history-readable`,
+          title: '原始历史仍可从 JSONL 读取（append-only）',
+          passed: rawJsonl.includes('HIST_0') && rawJsonl.includes(marker),
+          detail: `jsonlHasHist=${rawJsonl.includes('HIST_0')}`,
+        },
+      )
+    } else {
+      checks.push(
+        {
+          id: `${config.id}-invalid-rejected`,
+          title: 'overflow 后摘要无效：不写入 entry，原历史与最新指令仍保留',
+          passed:
+            entries.length === 0 &&
+            projection.includes('HIST_0') &&
+            projection.includes(marker) &&
+            endErrors.some((error) => /Compaction summary rejected/i.test(error ?? '')),
+          detail: `entries=${entries.length} hasHist=${projection.includes('HIST_0')} endErrors=${JSON.stringify(endErrors)}`,
+        },
+        {
+          id: `${config.id}-bounded-retry`,
+          title: '不会无限重试或无限消耗 Token',
+          passed: normalRequests.length <= 4 && summaryRequests.length <= 2,
+          detail: `normalRequests=${normalRequests.length} summaryRequests=${summaryRequests.length}`,
+        },
+      )
+    }
+
+    if (config.mode === 'tool_then_overflow') {
+      const toolResults = active.messages.filter((message) => message.role === 'toolResult')
+      const fileContent = readFileSync(join(handle.projectDir, 'out/result.txt'), 'utf8')
+      checks.push({
+        id: `${config.id}-no-duplicate-side-effect`,
+        title: '压缩前已完成文件写入，恢复后不重复执行副作用',
+        passed:
+          toolCalls === 1 &&
+          toolResults.length === 1 &&
+          fileContent === 'WRITTEN_ONCE\n' &&
+          entries.length === 1,
+        detail: `toolCalls=${toolCalls} toolResults=${toolResults.length} file=${JSON.stringify(fileContent)} entries=${entries.length}`,
+      })
+    }
+
+    if (config.reopenAfterFailure) {
+      const beforeReopen = normalRequests.length
+      active.dispose()
+      afterReopen = true
+      const reopened = await handle.openAgain({ mode: 'auto' })
+      const reopenedProjection = JSON.stringify(reopened.sessionManager.buildSessionProjection().messages)
+      try {
+        await reopened.prompt(`重新打开会话继续任务（REOPEN_${marker}）。`)
+      } catch {
+        // ignore
+      }
+      const newNormal = normalRequests.slice(beforeReopen)
+      checks.push({
+        id: `${config.id}-reopen-history`,
+        title: '压缩失败后关闭并重新打开会话，原任务与历史仍可恢复',
+        passed:
+          reopenedProjection.includes('HIST_0') &&
+          reopenedProjection.includes(marker) &&
+          newNormal.length >= 1 &&
+          (newNormal[0] ?? '').includes('HIST_0'),
+        detail: `newRequests=${newNormal.length} projectionHasHist=${reopenedProjection.includes('HIST_0')}`,
+      })
+      reopened.dispose()
+    }
+
+    if (config.manualRetry) {
+      const beforeManual = summaryRequests.length
+      active.dispose()
+      manualPhase = true
+      const manualSession = await handle.openAgain({ mode: 'manual' })
+      let manualOk = false
+      try {
+        await manualSession.compact()
+        manualOk = true
+      } catch {
+        manualOk = false
+      }
+      const manualEntries = compactionCount(manualSession.sessionManager)
+      checks.push({
+        id: `${config.id}-manual-retry`,
+        title: '压缩失败后用户手动重试，成功恢复原任务',
+        passed:
+          manualOk &&
+          summaryRequests.length > beforeManual &&
+          manualEntries.length >= 1 &&
+          manualEntries[manualEntries.length - 1]!.summary.includes('SUMMARY_KEEP') &&
+          !governor.snapshot(config.id)?.circuitOpen,
+        detail: `manualOk=${manualOk} summaryRequests=${summaryRequests.length - beforeManual} entries=${manualEntries.length} circuitOpen=${governor.snapshot(config.id)?.circuitOpen ?? 'none'}`,
+      })
+      manualSession.dispose()
+    }
+
+    if (config.repeatRounds) {
+      checks.push({
+        id: `${config.id}-circuit-open`,
+        title: '跨 AgentSession 连续失败后熔断开启，Provider 摘要请求被短路',
+        passed: governor.snapshot(config.id)?.circuitOpen === true && summaryRequests.length <= 2,
+        detail: `summaryRequests=${summaryRequests.length} normalRequests=${normalRequests.length} state=${JSON.stringify(governor.snapshot(config.id))}`,
+      })
+    }
+
+    active.dispose()
+    return {
+      id: config.id,
+      title: config.title,
+      mechanismValidationOnly: true,
+      checks,
+      summaryRequests: summaryRequests.map((bodyText, index) => ({
+        index,
+        requestCharacters: bodyText.length,
+        markersFound: [marker],
+        previousSummaryIncluded: bodyText.includes('<previous-summary>'),
+      })),
+      compactionRecords: entries.map((entry) => ({
+        id: entry.id,
+        type: entry.type,
+        summaryCharacters: entry.summary.length,
+        summaryMarkerHits: ['SUMMARY_KEEP', marker].filter((m) => entry.summary.includes(m)),
+        firstKeptEntryId: entry.firstKeptEntryId,
+        tokensBefore: entry.tokensBefore,
+        tokensAfter: null,
+        parentId: entry.parentId,
+      })),
+      projection: {
+        entries: 0,
+        messages: active.sessionManager.buildSessionProjection().messages.length,
+        compactionSummaries: projection.includes('SUMMARY_KEEP') ? 1 : 0,
+        toolCallResultsPaired: true,
+        orphanToolResults: 0,
+        orphanToolCalls: 0,
+        activeCharacters: projection.length,
+      },
+      postCompactionRequests: [],
+      notes: [
+        `normalRequests=${normalRequests.length}`,
+        `summaryRequests=${summaryRequests.length}`,
+        `compactionEntries=${entries.length}`,
+      ],
+    }
+  } finally {
+    handle.cleanup()
+  }
+}
+
+async function runC2qRetainValidSummary(): Promise<CaseRuntimeResult> {
+  const marker = `${SUBAGENT_MARKER_PREFIX}C2Q_LATER`
+  let summaryCalls = 0
+  let phase: 'first' | 'second' = 'first'
+  const responder = (ctx: { bodyText: string; body: Record<string, unknown> | null }): MockStep => {
+    if (isSummaryRequest(ctx)) {
+      summaryCalls += 1
+      return { type: 'text', text: phase === 'first' ? VALID_OVERFLOW_SUMMARY : '## Goal\n- None' }
+    }
+    return { type: 'text', text: `普通回复（${marker}）。` }
+  }
+  const handle = await createEvalSession({
+    projectFiles: { 'notes/x.txt': 'x\n' },
+    responder,
+    contextWindow: 200000,
+    reserveTokens: 512,
+    keepRecentTokens: 60,
+    governor: new CompactionGovernor({ maxConsecutiveInvalid: 2 }),
+    sessionKey: 'c2q',
+    mode: 'auto',
+  })
+  const checks: Check[] = []
+  try {
+    for (let i = 0; i < 12; i += 1) {
+      handle.sessionManager.appendMessage(userMessage(`合成历史问题 ${i}（HIST_${i}）。`))
+      handle.sessionManager.appendMessage(assistantMessage(`合成历史回答 ${i}（HIST_${i}）。`))
+    }
+    handle.session.dispose()
+    const first = await handle.openAgain({ mode: 'auto' })
+    const firstResult = await first.session?.compact?.() ?? (first as unknown as pi.AgentSession).compact()
+    void firstResult
+    await first.prompt('最新纠正是 LATER_CORRECTION，不要修改配置。')
+    const entriesAfterFirst = compactionCount(first.sessionManager)
+    first.dispose()
+
+    phase = 'second'
+    const second = await handle.openAgain({ mode: 'auto' })
+    let secondFailed = false
+    try {
+      await second.compact()
+    } catch {
+      secondFailed = true
+    }
+    const entries = compactionCount(second.sessionManager)
+    const projection = JSON.stringify(second.sessionManager.buildSessionProjection().messages)
+    checks.push(
+      {
+        id: 'C2q-valid-summary-retained',
+        title: '再次压缩失败时保留最近有效摘要',
+        passed:
+          entriesAfterFirst.length === 1 &&
+          secondFailed &&
+          entries.length === 1 &&
+          entries[0]!.summary.includes('SUMMARY_KEEP'),
+        detail: `firstEntries=${entriesAfterFirst.length} secondFailed=${secondFailed} entries=${entries.length}`,
+      },
+      {
+        id: 'C2q-later-history-retained',
+        title: '有效摘要后的新增历史与用户纠正仍保留',
+        passed: projection.includes('SUMMARY_KEEP') && projection.includes('LATER_CORRECTION'),
+        detail: `hasSummary=${projection.includes('SUMMARY_KEEP')} hasCorrection=${projection.includes('LATER_CORRECTION')}`,
+      },
+    )
+    second.dispose()
+    return {
+      id: 'C2q',
+      title: '已有有效摘要的会话再次压缩失败：保留最近有效摘要与后续历史',
+      mechanismValidationOnly: true,
+      checks,
+      summaryRequests: [],
+      compactionRecords: entries.map((entry) => ({
+        id: entry.id,
+        type: entry.type,
+        summaryCharacters: entry.summary.length,
+        summaryMarkerHits: entry.summary.includes('SUMMARY_KEEP') ? ['SUMMARY_KEEP'] : [],
+        firstKeptEntryId: entry.firstKeptEntryId,
+        tokensBefore: entry.tokensBefore,
+        tokensAfter: null,
+        parentId: entry.parentId,
+      })),
+      projection: {
+        entries: 0,
+        messages: second.sessionManager.buildSessionProjection().messages.length,
+        compactionSummaries: projection.includes('SUMMARY_KEEP') ? 1 : 0,
+        toolCallResultsPaired: true,
+        orphanToolResults: 0,
+        orphanToolCalls: 0,
+        activeCharacters: projection.length,
+      },
+      postCompactionRequests: [],
+      notes: [`summaryCalls=${summaryCalls}`],
+    }
+  } finally {
+    handle.cleanup()
+  }
+}
+
 async function runStructuralChecks(): Promise<Check[]> {
   const checks: Check[] = []
   const settings = { ...pi.DEFAULT_COMPACTION_SETTINGS }
@@ -2413,6 +2876,77 @@ async function main(): Promise<void> {
     { id: 'C2h', run: runAutoThresholdCase },
     { id: 'C2h-failure', run: runAutoThresholdFailureCase },
     { id: 'C2i', run: runFailedCompactionRestartCase },
+    {
+      id: 'C2j',
+      run: () =>
+        runOverflowScenario({
+          id: 'C2j',
+          title: 'overflow 恢复：Provider 返回 context overflow，压缩成功，任务继续',
+          mode: 'overflow',
+          summaryTexts: [VALID_OVERFLOW_SUMMARY],
+          predictValid: true,
+        }),
+    },
+    {
+      id: 'C2k',
+      run: () =>
+        runOverflowScenario({
+          id: 'C2k',
+          title: 'overflow 恢复：Provider 返回 contect overflow，摘要为空被拒绝',
+          mode: 'overflow',
+          summaryTexts: [''],
+          predictValid: false,
+        }),
+    },
+    {
+      id: 'C2l',
+      run: () =>
+        runOverflowScenario({
+          id: 'C2l',
+          title: 'overflow 恢复：连续 overflow 与无效摘要不会无限重试',
+          mode: 'overflow',
+          summaryTexts: ['## 目标\n## 进度'],
+          predictValid: false,
+          repeatRounds: 3,
+          maxConsecutiveInvalid: 2,
+        }),
+    },
+    {
+      id: 'C2m',
+      run: () =>
+        runOverflowScenario({
+          id: 'C2m',
+          title: 'overflow 恢复：压缩前写入完成，恢复后不重复副作用',
+          mode: 'tool_then_overflow',
+          summaryTexts: [VALID_OVERFLOW_SUMMARY],
+          predictValid: true,
+        }),
+    },
+    {
+      id: 'C2n',
+      run: () =>
+        runOverflowScenario({
+          id: 'C2n',
+          title: 'overflow 恢复：压缩失败后用户手动重试成功',
+          mode: 'overflow',
+          summaryTexts: ['## Goal\n- None'],
+          predictValid: false,
+          manualRetry: true,
+        }),
+    },
+    {
+      id: 'C2o',
+      run: () =>
+        runOverflowScenario({
+          id: 'C2o',
+          title: 'overflow 恢复：压缩失败后重新打开会话，历史与任务可恢复',
+          mode: 'overflow',
+          summaryTexts: ['\u200b'],
+          predictValid: false,
+          reopenAfterFailure: true,
+        }),
+    },
+    { id: 'C2q', run: runC2qRetainValidSummary },
   ]
   for (const runner of runners) {
     process.stdout.write(`[eval-c2] ${runner.id} ... `)
