@@ -1,6 +1,10 @@
 import { join } from 'node:path'
 import { app } from 'electron'
-import { resolveElectronUserDataDir } from './config-paths'
+import {
+  resolveAutomationUserDataDir,
+  resolveElectronUserDataDir,
+  shouldRestoreRealKeychain,
+} from './config-paths'
 
 // Must run before any other module touches app paths or safeStorage.
 app.setName('Nioma')
@@ -10,7 +14,7 @@ app.setName('Nioma')
 // 内存里的 mock 钥匙串，无法解开用系统钥匙串保护的真实凭据（表现为
 // 「渠道尚未配置 API Key」）。只有评测夹具在明确需要真实凭据时才会设置下列开关，
 // 本开关只是把系统钥匙串恢复回来（不降低任何保护）；正常开发 / 正式运行从不设置。
-if (process.env.NIOMA_E2E_REAL_KEYCHAIN === '1') {
+if (shouldRestoreRealKeychain(process.env, app.isPackaged)) {
   if (app.commandLine.hasSwitch('use-mock-keychain')) app.commandLine.removeSwitch('use-mock-keychain')
   if (app.commandLine.hasSwitch('password-store')) app.commandLine.removeSwitch('password-store')
 }
@@ -19,7 +23,8 @@ if (process.env.NIOMA_E2E_REAL_KEYCHAIN === '1') {
 // 为作用域，保证开发/正式/隔离测试目录可以各自独立运行（见 config-paths）。
 // 自动化评测夹具可用 NIOMA_E2E_USER_DATA_DIR 显式指定隔离 userData 目录；
 // 未设置时完全沿用默认解析，不改变正式/开发用户数据位置。
-const evalUserDataDir = process.env.NIOMA_E2E_USER_DATA_DIR?.trim()
+// 打包正式版忽略该开关，避免普通环境变量误配置改变数据目录与单实例锁身份。
+const evalUserDataDir = resolveAutomationUserDataDir(process.env, app.isPackaged)
 app.setPath(
   'userData',
   evalUserDataDir || resolveElectronUserDataDir(app.getPath('appData')),

@@ -62,6 +62,30 @@ function normalizeIdentityPath(pathValue: string): string {
   return value
 }
 
+
+/**
+ * 自动化评测环境变量的生产边界（第九轮）。
+ *
+ * 打包后的正式安装版本必须忽略 NIOMA_E2E_* 隔离开关：普通环境变量误配置
+ * 不能切换 userData / 单实例锁身份，也不能恢复 Playwright 注入的 mock 钥匙串
+ * 行为。仅未打包的开发态与自动化评测夹具允许这些开关生效。
+ */
+export function resolveAutomationUserDataDir(
+  env: Record<string, string | undefined>,
+  packaged: boolean,
+): string | undefined {
+  if (packaged) return undefined
+  const value = env.NIOMA_E2E_USER_DATA_DIR?.trim()
+  return value || undefined
+}
+
+export function shouldRestoreRealKeychain(
+  env: Record<string, string | undefined>,
+  packaged: boolean,
+): boolean {
+  return !packaged && env.NIOMA_E2E_REAL_KEYCHAIN === '1'
+}
+
 /**
  * Electron userData 目录：按业务数据目录隔离。
  *

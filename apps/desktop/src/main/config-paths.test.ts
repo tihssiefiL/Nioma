@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   canonicalizeDataDirPath,
   getConfigDir,
+  resolveAutomationUserDataDir,
   resolveElectronUserDataDir,
+  shouldRestoreRealKeychain,
 } from './config-paths'
 
 const created: string[] = []
@@ -208,5 +210,25 @@ describe('resolveElectronUserDataDir', () => {
         /无法解析数据目录的真实路径/,
       )
     }
+  })
+})
+
+describe('自动化评测环境变量的生产边界', () => {
+  it('未打包时允许 NIOMA_E2E_USER_DATA_DIR 与真实钥匙串开关', () => {
+    const env = { NIOMA_E2E_USER_DATA_DIR: ' /tmp/isolated ', NIOMA_E2E_REAL_KEYCHAIN: '1' }
+    expect(resolveAutomationUserDataDir(env, false)).toBe('/tmp/isolated')
+    expect(shouldRestoreRealKeychain(env, false)).toBe(true)
+  })
+
+  it('打包正式版忽略 NIOMA_E2E_* 开关', () => {
+    const env = { NIOMA_E2E_USER_DATA_DIR: '/tmp/isolated', NIOMA_E2E_REAL_KEYCHAIN: '1' }
+    expect(resolveAutomationUserDataDir(env, true)).toBeUndefined()
+    expect(shouldRestoreRealKeychain(env, true)).toBe(false)
+  })
+
+  it('空值与未设置时不覆盖 userData', () => {
+    expect(resolveAutomationUserDataDir({ NIOMA_E2E_USER_DATA_DIR: '  ' }, false)).toBeUndefined()
+    expect(resolveAutomationUserDataDir({}, false)).toBeUndefined()
+    expect(shouldRestoreRealKeychain({}, false)).toBe(false)
   })
 })
