@@ -48,6 +48,7 @@ import { assertInsideGrant, markGrantRevoked, toReal, type WorkspaceGrant } from
 import { getConfigDir, getPiAgentDir } from '../main/config-paths'
 import { buildMcpRuntimePlan, type McpRuntimePlan } from '../main/services/mcp-plan'
 import { compactToolInput, extractText, summarizeToolResult } from '../main/services/tool-events'
+import { deriveToolExecutionFacts } from '../main/services/tool-execution-facts'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
 import { assertToolCoverage, buildToolAllowlist } from '../main/services/tool-catalog'
@@ -1293,6 +1294,8 @@ async function runAgent(
         // 工具可在 details.file 里声明产出文件（目前是 page_screenshot）；
         // 只认字符串，其他形状一律忽略，不让渲染层拿到不可信路径。
         const producedFile = readProducedFile(event.result)
+        // 第五轮 P1：命令类工具的可信结构化执行事实（退出码 / 超时 / 取消）。
+        const execution = deriveToolExecutionFacts(event.toolName, event.result)
         const step: ToolStep = {
           id: event.toolCallId,
           name: event.toolName,
@@ -1301,6 +1304,7 @@ async function runAgent(
           output: summarizeToolResult(event.result),
           durationMs: event.durationMs,
           ...(producedFile ? { file: producedFile } : {}),
+          ...(execution ? { execution } : {}),
         }
         steps.set(step.id, step)
         emit({ kind: 'event', type: 'run.tool', runId, sessionId, step })

@@ -53,6 +53,23 @@ export interface ToolCall {
   input: unknown
 }
 
+/**
+ * 命令类工具的可信结构化结果事实（第五轮 P1）。
+ *
+ * 只来自工具自身返回的退出码 / 状态行，**不含命令原文、输出正文、路径或凭据**。
+ * 无法可靠确定的字段必须用 null / 不写，不能猜。
+ */
+export interface ToolExecutionFacts {
+  /** 进程退出码；null 表示无可靠退出码（超时 / 被中止 / 信号终止 / 未执行）。 */
+  exitCode: number | null
+  /** 终止进程的信号名（如 SIGKILL）；无法确定时为 null。 */
+  terminationSignal: string | null
+  /** 是否因超时结束（true = 超时；false = 未超时；不确定时不写 execution）。 */
+  timedOut: boolean
+  /** 是否被用户 / 上游取消。 */
+  cancelled: boolean
+}
+
 /** A single tool invocation shown in the run's step timeline. */
 export interface ToolStep {
   id: string
@@ -67,6 +84,8 @@ export interface ToolStep {
    * 避免把 base64 写进对话正文（那会永久占上下文并每轮重发）。
    */
   file?: string
+  /** bash / shell_run 等命令类工具的可信执行结果事实（脱敏）。 */
+  execution?: ToolExecutionFacts
 }
 
 export interface ContextUsage {

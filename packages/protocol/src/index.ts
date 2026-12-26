@@ -587,6 +587,7 @@ export type {
   RuntimeRequest,
   RuntimeResponse,
   ToolCall,
+  ToolExecutionFacts,
   ToolStatus,
   ToolStep,
   TurnStatus,
