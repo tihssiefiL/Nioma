@@ -17,6 +17,8 @@ import {
   GRANT_PUSH,
   CLIPBOARD_IPC,
   IPC,
+  LIBRARY_IPC,
+  LIBRARY_PUSH,
   MCP_IPC,
   MEMORY_IPC,
   MEMORY_PUSH,
@@ -474,6 +476,15 @@ const api = {
         ipcRenderer.off(AGENT_PUSH.QUEUE, handler)
       }
     },
+    /** main → renderer：会话授权清单变化（手机或桌面切换完全自动模式后广播）。 */
+    onGrantsChanged: (listener: (notice: { sessionId: string }) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, notice: { sessionId: string }): void =>
+        listener(notice ?? { sessionId: '' })
+      ipcRenderer.on(AGENT_PUSH.GRANTS, handler)
+      return () => {
+        ipcRenderer.off(AGENT_PUSH.GRANTS, handler)
+      }
+    },
     /** 开关完全自动模式；返回开关后的状态。 */
     setAutoMode: (sessionId: string, enabled: boolean): Promise<boolean> =>
       ipcRenderer.invoke(AGENT_IPC.SET_AUTO_MODE, sessionId, enabled),
@@ -793,6 +804,75 @@ const api = {
       subPath?: string,
     ): Promise<void> =>
       ipcRenderer.invoke(REFERENCE_IPC.OPEN_IN_FILE_MANAGER, sessionId, referenceId, subPath ?? ''),
+  },
+  library: {
+    list: (
+      input: import('@nioma/protocol').LibraryListInput,
+    ): Promise<import('@nioma/protocol').LibraryEntrySummary[]> =>
+      ipcRenderer.invoke(LIBRARY_IPC.LIST, input),
+    get: (input: {
+      kind: import('@nioma/protocol').LibraryEntryKind
+      scope: import('@nioma/protocol').LibraryScopeKind
+      projectId?: string
+      id: string
+    }): Promise<import('@nioma/protocol').LibraryEntry> =>
+      ipcRenderer.invoke(LIBRARY_IPC.GET, input),
+    save: (
+      input: import('@nioma/protocol').LibrarySaveInput,
+    ): Promise<import('@nioma/protocol').LibraryEntry> =>
+      ipcRenderer.invoke(LIBRARY_IPC.SAVE, input),
+    remove: (input: {
+      kind: import('@nioma/protocol').LibraryEntryKind
+      scope: import('@nioma/protocol').LibraryScopeKind
+      projectId?: string
+      id: string
+    }): Promise<void> => ipcRenderer.invoke(LIBRARY_IPC.REMOVE, input),
+    restore: (input: { projectId: string; id: string }): Promise<import('@nioma/protocol').LibraryEntry> =>
+      ipcRenderer.invoke(LIBRARY_IPC.RESTORE, input),
+    setPinned: (input: {
+      kind: import('@nioma/protocol').LibraryEntryKind
+      scope: import('@nioma/protocol').LibraryScopeKind
+      projectId?: string
+      id: string
+      pinned: boolean
+    }): Promise<void> => ipcRenderer.invoke(LIBRARY_IPC.SET_PINNED, input),
+    setDone: (input: { projectId: string; id: string; done: boolean }): Promise<import('@nioma/protocol').LibraryEntry> =>
+      ipcRenderer.invoke(LIBRARY_IPC.SET_DONE, input),
+    reorder: (input: { projectId: string; ids: string[] }): Promise<void> =>
+      ipcRenderer.invoke(LIBRARY_IPC.REORDER, input),
+    previewAsset: (
+      input: import('@nioma/protocol').LibraryPreviewInput,
+    ): Promise<import('@nioma/protocol').LibraryPreviewResult> =>
+      ipcRenderer.invoke(LIBRARY_IPC.PREVIEW_ASSET, input),
+    materialize: (
+      input: import('@nioma/protocol').LibraryMaterializeInput,
+    ): Promise<import('@nioma/protocol').LibraryMaterializeResult> =>
+      ipcRenderer.invoke(LIBRARY_IPC.MATERIALIZE, input),
+    startRun: (input: {
+      projectId: string
+      taskId: string
+      requestId: string
+    }): Promise<import('@nioma/protocol').TaskRun> =>
+      ipcRenderer.invoke(LIBRARY_IPC.START_RUN, input),
+    finishRun: (input: {
+      projectId: string
+      taskId: string
+      runId: string
+      status: import('@nioma/protocol').TaskRunStatus
+      sessionId?: string
+      turnId?: string
+      error?: string
+    }): Promise<import('@nioma/protocol').TaskRun> =>
+      ipcRenderer.invoke(LIBRARY_IPC.FINISH_RUN, input),
+    /** main → renderer：任务库或模板发生变化（任一窗口改动或 Agent 工具）。 */
+    onChanged: (listener: (payload: { projectId?: string }) => void): (() => void) => {
+      const handler = (_event: IpcRendererEvent, payload: { projectId?: string }): void =>
+        listener(payload ?? {})
+      ipcRenderer.on(LIBRARY_PUSH.CHANGED, handler)
+      return () => {
+        ipcRenderer.off(LIBRARY_PUSH.CHANGED, handler)
+      }
+    },
   },
   session: {
     list: (): Promise<SessionInfo[]> => ipcRenderer.invoke(SESSION_IPC.LIST),

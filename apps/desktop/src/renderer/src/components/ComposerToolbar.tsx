@@ -87,6 +87,8 @@ export interface ComposerToolbarProps {
   lastCompaction?: CompactionSummary
   canCompact: boolean
   onPickAttachments: () => void
+  /** 打开提示词模板面板（列表、插入、保存当前输入、暂存为任务）。 */
+  onOpenPromptLibrary?: () => void
   onSend: () => void
   onStop: () => void
   onSelectMcp: (next: McpSessionChoice) => void
@@ -115,6 +117,21 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
           <AttachIcon />
         </button>
       </Tooltip>
+
+      {props.onOpenPromptLibrary ? (
+        <Tooltip label="提示词模板 · 也可在行首或空白后输入 // 唤起">
+          <button
+            type="button"
+            className="tool-icon prompt-tool"
+            aria-label="提示词模板"
+            onClick={props.onOpenPromptLibrary}
+          >
+            <span aria-hidden="true" className="prompt-tool-mark">
+              //
+            </span>
+          </button>
+        </Tooltip>
+      ) : null}
 
       {props.showAutoMode ? (
         <Tooltip

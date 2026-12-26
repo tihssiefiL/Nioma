@@ -10,6 +10,7 @@ import {
   FILE_PUSH,
   formatAccelerator,
   GRANT_PUSH,
+  LIBRARY_PUSH,
   MEMORY_PUSH,
   PROJECT_PUSH,
   SESSION_PUSH,
@@ -56,6 +57,7 @@ import { removeSessionWithChildren } from './services/session-removal'
 import { SessionLog } from './services/session-log'
 import { recoverWriteJournals } from './services/write-recovery'
 import { registerSessionIpc } from './ipc/session'
+import { registerLibraryIpc } from './ipc/library'
 import { registerScheduleIpc, broadcastSchedules } from './ipc/schedule'
 import { broadcastWorkerChanged, registerWorkerIpc } from './ipc/worker'
 import { broadcastRemoteChanged, registerRemoteIpc } from './ipc/remote'
@@ -88,6 +90,7 @@ import { ScheduleStore } from './services/schedule-store'
 import { Scheduler } from './services/scheduler'
 import { startScheduledRun } from './services/schedule-runner'
 import { ProjectTodoStore } from './services/project-todo-store'
+import { LibraryService } from './services/library-service'
 import { SessionTaskStore } from './services/session-task-store'
 import { DelegationService } from './services/delegation-service'
 import { buildDelegationBatchSummary, summarizeUsage } from './services/delegation-batch'
@@ -589,6 +592,18 @@ app.whenReady().then(() => {
   // 会话任务进度：跟会话目录走，删会话就一起没了；与项目待办刻意分开。
   const taskStore = new SessionTaskStore()
   const attachmentService = new AttachmentService()
+  // 任务库与提示词模板：任务落在 todoStore 的扩展字段上，模板与独立资源各落一份。
+  const libraryService = new LibraryService({
+    todos: todoStore,
+    attachments: attachmentService,
+    projects: projectStore,
+  })
+  // 启动时复核孤儿资源；读取索引失败时内部会暂停回收，不会误清理。
+  try {
+    libraryService.sweepOrphans()
+  } catch {
+    // 清理失败不影响启动。
+  }
   // 远程附件分块上传的临时存储：启动时清空残留临时文件，与桌面附件库共用同一套校验。
   const remoteAttachmentStore = new RemoteAttachmentStore({
     dir: join(getConfigDir(), 'remote-uploads'),
@@ -667,7 +682,17 @@ app.whenReady().then(() => {
       case 'todoList':
         // Drain a pre-existing per-session list before answering.
         todoStore.migrateSession(sessionId, scope)
-        return { items: todoStore.list(scope) }
+        // 工具只看摘要：正文与资源只留给库面板，避免把长文本塞进模型上下文。
+        return {
+          items: todoStore.list(scope).map((item) => ({
+            id: item.id,
+            text: item.text,
+            done: item.done,
+            ...(item.projectId ? { projectId: item.projectId } : {}),
+            createdAt: item.createdAt,
+            updatedAt: item.updatedAt,
+          })),
+        }
       case 'todoAdd': {
         const text = request.payload.text.trim()
         if (!text) throw new Error('待办内容不能为空')
@@ -1178,7 +1203,7 @@ app.whenReady().then(() => {
                   toolsLocked: lockedReason !== undefined,
                   ...(lockedReason ? { toolsLockedReason: lockedReason } : {}),
                 }
-              : {}),
+              : { autoMode: interactions.isAutoMode(id) }),
             ...(activeRunId ? { activeRunId } : {}),
             ...(starred ? { starred: true } : {}),
             ...(archived !== undefined ? { archived } : {}),
@@ -1268,6 +1293,13 @@ app.whenReady().then(() => {
         tools,
         options,
       )
+    },
+    // 项目会话完全自动模式：与桌面输入栏共用一个 broker 开关；手机切换后推给桌面窗口。
+    isSessionAutoMode: (sessionId) => interactions.isAutoMode(sessionId),
+    setSessionAutoMode: (sessionId, enabled) => {
+      const next = interactions.setAutoMode(sessionId, enabled)
+      pushToRenderers(AGENT_PUSH.GRANTS, { sessionId })
+      return next
     },
     // 停止普通会话当前轮次：sessionId 与 runId 同时匹配才停，不影响下一轮或另一个会话。
     stopSession: (sessionId, runId) => {
@@ -1800,6 +1832,10 @@ app.whenReady().then(() => {
     pluginManager,
     sessionDirGrants,
     memoryTurnScopes,
+    (sessionId) => {
+      pushToRenderers(AGENT_PUSH.GRANTS, { sessionId })
+      remoteService?.conversationChanged(sessionId)
+    },
   )
   turnQueue = new TurnQueueService({
     file: join(getConfigDir(), 'turn-queues.json'),
@@ -1984,6 +2020,9 @@ app.whenReady().then(() => {
         quitFlow = null
       })
   })
+  registerLibraryIpc(libraryService, (payload) =>
+    pushToRenderers(LIBRARY_PUSH.CHANGED, payload),
+  )
   registerAttachmentIpc(attachmentService, projectStore)
   registerReferenceIpc(referenceService, projectStore)
   registerGrantIpc(sessionDirGrants)

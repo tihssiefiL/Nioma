@@ -268,6 +268,8 @@ declare global {
         grants(sessionId: string): Promise<SessionGrant[]>
         /** 撤回一条授权；只影响后续询问，不回滚已执行的操作。 */
         revokeGrant(sessionId: string, signature: string): Promise<boolean>
+        /** main → renderer：会话授权清单变化（手机或桌面切换全自动模式后）。 */
+        onGrantsChanged(listener: (notice: { sessionId: string }) => void): () => void
         /** 开关完全自动模式；返回开关后的状态。 */
         setAutoMode(sessionId: string, enabled: boolean): Promise<boolean>
         /** 所有会话的排队快照（与手机追加共用同一队列，主进程唯一调度）。 */
@@ -578,6 +580,45 @@ declare global {
           onProgress(listener: (progress: SessionTaskProgress) => void): () => void
         }
       }
+          library: {
+            list(input: import('@nioma/protocol').LibraryListInput): Promise<import('@nioma/protocol').LibraryEntrySummary[]>
+            get(input: {
+              kind: import('@nioma/protocol').LibraryEntryKind
+              scope: import('@nioma/protocol').LibraryScopeKind
+              projectId?: string
+              id: string
+            }): Promise<import('@nioma/protocol').LibraryEntry>
+            save(input: import('@nioma/protocol').LibrarySaveInput): Promise<import('@nioma/protocol').LibraryEntry>
+            remove(input: {
+              kind: import('@nioma/protocol').LibraryEntryKind
+              scope: import('@nioma/protocol').LibraryScopeKind
+              projectId?: string
+              id: string
+            }): Promise<void>
+            restore(input: { projectId: string; id: string }): Promise<import('@nioma/protocol').LibraryEntry>
+            setPinned(input: {
+              kind: import('@nioma/protocol').LibraryEntryKind
+              scope: import('@nioma/protocol').LibraryScopeKind
+              projectId?: string
+              id: string
+              pinned: boolean
+            }): Promise<void>
+            setDone(input: { projectId: string; id: string; done: boolean }): Promise<import('@nioma/protocol').LibraryEntry>
+            reorder(input: { projectId: string; ids: string[] }): Promise<void>
+            previewAsset(input: import('@nioma/protocol').LibraryPreviewInput): Promise<import('@nioma/protocol').LibraryPreviewResult>
+            materialize(input: import('@nioma/protocol').LibraryMaterializeInput): Promise<import('@nioma/protocol').LibraryMaterializeResult>
+            startRun(input: { projectId: string; taskId: string; requestId: string }): Promise<import('@nioma/protocol').TaskRun>
+            finishRun(input: {
+              projectId: string
+              taskId: string
+              runId: string
+              status: import('@nioma/protocol').TaskRunStatus
+              sessionId?: string
+              turnId?: string
+              error?: string
+            }): Promise<import('@nioma/protocol').TaskRun>
+            onChanged(listener: (payload: { projectId?: string }) => void): () => void
+          }
       projects: {
         list(): Promise<ProjectInfo[]>
         /** 从已有文件夹创建：原生目录选择框，取消返回 null。 */

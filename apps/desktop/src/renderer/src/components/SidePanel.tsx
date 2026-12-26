@@ -100,7 +100,7 @@ const TABS: Array<{ id: SidePanelTab; label: string }> = [
   { id: 'changes', label: '改动' },
   { id: 'git', label: 'Git' },
   { id: 'memory', label: '记忆' },
-  { id: 'todos', label: '待办' },
+  { id: 'todos', label: '任务库' },
   /** 页面：内置浏览器，Chat 也能看网页；原生视图在 DOM 之上，这里只挖洞。 */
   { id: 'page', label: '页面' },
   /** 执行详情：本会话各轮执行记录的索引，点开看详情或定位回对应对话消息。 */

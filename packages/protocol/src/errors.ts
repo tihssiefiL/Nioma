@@ -309,6 +309,27 @@ export const ERROR_CODES = {
   INDEX_REBUILD_FAILED: '搜索索引重建失败（保留原查询）',
   /** 用量索引不可用或同步失败；本次已回退读取账本。 */
   USAGE_INDEX_UNAVAILABLE: '用量索引不可用，已回退读取账本',
+  // task library & prompt templates（任务库与提示词模板）
+  /** 条目不存在或已被清理。 */
+  LIBRARY_ENTRY_NOT_FOUND: '任务或提示词不存在',
+  /** 写入携带的版本已过期：保留编辑内容，允许另存。 */
+  LIBRARY_REVISION_CONFLICT: '内容已在别处更新，请另存或刷新后重试',
+  /** 条目不属于当前项目/范围。 */
+  LIBRARY_SCOPE_MISMATCH: '条目不属于当前项目，拒绝访问',
+  /** 提示词模板存储损坏：保留原文件，暂停写入与孤儿回收。 */
+  LIBRARY_STORE_CORRUPT: '提示词模板存储损坏，已保留原文件并停止写入',
+  /** 库内独立资源缺失或损坏；读取索引失败时暂停回收。 */
+  LIBRARY_ASSET_MISSING: '库内资源缺失或已损坏，请重新选择',
+  /** 库内资源超过单文件上限。 */
+  LIBRARY_ASSET_TOO_LARGE: '资源超过单文件容量上限',
+  /** 保存内容超过可恢复容量上限（不静默截断）。 */
+  LIBRARY_CONTENT_TOO_LARGE: '内容超过可保存容量上限，未保存',
+  /** 保存的引用/正文区间不一致，拒绝写入。 */
+  LIBRARY_REF_INVALID: '引用与正文不一致，拒绝保存',
+  /** 同一任务已有启动中请求，去重拒绝。 */
+  LIBRARY_RUN_DUPLICATE: '该任务正在启动，请稍候',
+  /** 启动请求缺少 taskId/requestId。 */
+  LIBRARY_RUN_INVALID: '任务启动请求无效',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

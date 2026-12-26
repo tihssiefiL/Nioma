@@ -68,6 +68,8 @@ export const REMOTE_CAPABILITIES = {
   QUEUE_APPEND: 'queue-append',
   /** 手机可检索电脑上的会话标题与已落盘正文（`sessions/search`）。 */
   SESSION_SEARCH: 'session-search',
+  /** 项目会话可远程开关完全自动模式（`sessions/setAutoMode`，摘要带 `autoMode`）。 */
+  AUTO_MODE: 'auto-mode',
 } as const
 
 /** 通用会话工具开关被锁定的原因（运行中 / 有待处理交互 / 有排队轮次）。 */
@@ -423,6 +425,11 @@ export interface RemoteConversation {
   toolsLocked?: boolean
   /** 工具开关被锁定的原因；未锁定时省略。 */
   toolsLockedReason?: RemoteToolsLockedReason
+  /**
+   * 完全自动模式当前是否开启（能力 `auto-mode`，仅项目会话）。
+   * 只取消「问人」：审批、方案门禁与 Agent 提问自动通过，WorkspaceGrant 仍生效。
+   */
+  autoMode?: boolean
   /** 当前正在运行的轮次 id；空闲时省略。`sessions/stop` 必须带上它做精确匹配。 */
   activeRunId?: string
   /** 会话绑定的模型渠道与模型（能力 `model-select`）。 */
@@ -629,6 +636,14 @@ export interface RemoteSessionSetToolsParams {
   expectedTools?: SessionToolMode
 }
 
+/** 远程切换项目会话的完全自动模式（幂等，按期望值校验，不扩大 WorkspaceGrant）。 */
+export interface RemoteSessionSetAutoModeParams {
+  sessionId: string
+  autoMode: boolean
+  /** 期望的当前值：与宿主状态不一致时返回 `REMOTE_STATE_CHANGED`，不写入。 */
+  expectedAutoMode?: boolean
+}
+
 /** 远程停止当前轮次：sessionId 与 runId 同时匹配才停止。 */
 export interface RemoteSessionStopParams {
   sessionId: string
@@ -692,6 +707,7 @@ export const REMOTE_RPC_METHODS = [
   'sessions/enqueue',
   'sessions/search',
   'sessions/setTools',
+  'sessions/setAutoMode',
   'sessions/stop',
   'sessions/rename',
   'sessions/setStarred',

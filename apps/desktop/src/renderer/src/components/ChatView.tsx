@@ -69,6 +69,8 @@ import {
   executionAnchorAtom,
 } from '../atoms/ui-atoms'
 import { sessionPickedDraftsAtom, removeSessionPickedElementAtom, updateSessionPickedNoteAtom } from '../atoms/picked-drafts'
+import { libraryRunRequestAtom, type LibraryRunRequest } from '../atoms/library-atoms'
+import { trackLibraryRun } from '../lib/library-run-tracker'
 import { addSessionQuoteDraftAtom, clearSessionQuoteDraftsAtom, quoteDraftsPayload, removeSessionQuoteDraftAtom, sessionQuoteDraftsAtom } from '../atoms/quote-drafts'
 import { MessageFiles } from './MessageFiles'
 import { folderTargetAtom } from '../lib/folder-reveal'
@@ -169,6 +171,8 @@ export function ChatView(): React.JSX.Element {
   const setActiveSessionId = useSetAtom(activeSessionIdAtom)
   const sessions = useAtomValue(sessionsAtom)
   const setSessions = useSetAtom(sessionsAtom)
+  const setMode = useSetAtom(modeAtom)
+  const [libraryRunRequest, setLibraryRunRequest] = useAtom(libraryRunRequestAtom)
   const activeSession = sessions.find((session) => session.id === activeSessionId)
   /**
    * 执行子会话不接受追加指令（与主进程的守卫同一条规则）。
@@ -1379,6 +1383,141 @@ export function ChatView(): React.JSX.Element {
    * 发送文本。`onlyDrafts` 用于单独发送某一条草稿：只带指定元素与批注，
    * 发送成功后也只从草稿列表里移除这几条，其余保留继续编辑。
    */
+  /**
+   * 任务库「新会话执行」：锁定任务版本、去重启动，在所属项目新建会话（失败重试优先复用
+   * 已有的空会话），准备内容后走同一条发送链路。模型正常结束不自动勾选业务完成。
+   */
+  async function executeLibraryTask(request: LibraryRunRequest): Promise<void> {
+    const requestId = `task-${request.seq}-${Date.now()}`
+    try {
+      const taskEntry = await window.nioma.library
+        .get({ kind: 'task', scope: 'project', projectId: request.projectId, id: request.taskId })
+        .catch(() => null)
+      const run = await window.nioma.library.startRun({
+        projectId: request.projectId,
+        taskId: request.taskId,
+        requestId,
+      })
+      if (run.status !== 'starting') {
+        if (run.sessionId) {
+          setMode('agent')
+          setActiveSessionId(run.sessionId)
+        }
+        notify.info({ title: '这条任务已经在启动或运行中' })
+        return
+      }
+
+      let sessionId: string | null = null
+      const previousSessionId = taskEntry?.run?.sessionId
+      // 上一次执行失败但留下了会话：复用这个空会话，不重复堆空白会话。
+      if (
+        previousSessionId &&
+        taskEntry?.run?.status === 'failed' &&
+        sessions.some((session) => session.id === previousSessionId)
+      ) {
+        sessionId = previousSessionId
+        setMode('agent')
+        setActiveSessionId(previousSessionId)
+      } else {
+        const session = await window.nioma.session.create({
+          mode: 'agent',
+          scope: 'project',
+          projectId: request.projectId,
+        })
+        sessionId = session.id
+        setSessions(await window.nioma.session.list())
+        setMode('agent')
+        setActiveSessionId(session.id)
+        updateSessionChat(session.id, markLoaded)
+      }
+      const targetSessionId = sessionId
+
+      const prepared = await window.nioma.library.materialize({
+        id: request.taskId,
+        kind: 'task',
+        scope: 'project',
+        projectId: request.projectId,
+        sessionId: targetSessionId,
+        targetMode: 'agent',
+        targetProjectId: request.projectId,
+      })
+      if (prepared.issues.length > 0) {
+        const summary = prepared.issues.map((issue) => issue.message).join('；')
+        await window.nioma.library
+          .finishRun({
+            projectId: request.projectId,
+            taskId: request.taskId,
+            runId: run.id,
+            status: 'failed',
+            sessionId: targetSessionId,
+            error: `引用失效：${summary}`,
+          })
+          .catch(() => undefined)
+        notify.warn({ title: '任务未执行：引用已失效', description: summary, durationMs: 8000 })
+        return
+      }
+
+      const attachments = prepared.refs.flatMap((ref) =>
+        ref.kind === 'attachment' && ref.attachment ? [ref.attachment] : [],
+      )
+      const attachmentIds = attachments.map((attachment) => attachment.id)
+      const pendingId = `pending-${++pendingTurnSeq}`
+      updateSessionChat(targetSessionId, (state) =>
+        appendUserTurn(state, prepared.text, pendingId, attachments),
+      )
+      const result = await window.nioma.agent.send(
+        prepared.text,
+        targetSessionId,
+        [],
+        attachmentIds,
+      )
+      if ('cancelled' in result) {
+        updateSessionChat(targetSessionId, (state) => cancelPendingTurn(state, pendingId))
+        await window.nioma.library
+          .finishRun({
+            projectId: request.projectId,
+            taskId: request.taskId,
+            runId: run.id,
+            status: 'cancelled',
+            sessionId: targetSessionId,
+          })
+          .catch(() => undefined)
+        return
+      }
+      updateSessionChat(targetSessionId, (state) =>
+        adoptPendingTurn(state, pendingId, result.runId),
+      )
+      trackLibraryRun({
+        projectId: request.projectId,
+        taskId: request.taskId,
+        runId: run.id,
+        sessionId: targetSessionId,
+        turnId: result.runId,
+      })
+      await window.nioma.library
+        .finishRun({
+          projectId: request.projectId,
+          taskId: request.taskId,
+          runId: run.id,
+          status: 'running',
+          sessionId: targetSessionId,
+          turnId: result.runId,
+        })
+        .catch(() => undefined)
+    } catch (cause) {
+      const message = formatIpcError(cause)
+      notify.error({ title: '任务启动失败', description: message, durationMs: 8000 })
+    }
+  }
+
+  useEffect(() => {
+    if (!libraryRunRequest) return
+    const request = libraryRunRequest
+    setLibraryRunRequest(null)
+    void executeLibraryTask(request)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [libraryRunRequest])
+
   async function sendText(
     text: string,
     options: {
@@ -1684,6 +1823,84 @@ export function ChatView(): React.JSX.Element {
       }
     }
   }, [])
+  /**
+   * 历史用户消息「另存为提示词」：保存前列出无法恢复的上下文（划词引用、元素引用、
+   * 文件引用），附件复制成库内独立副本，正文里的 `@"path"` 还原为项目/外部引用标记。
+   */
+  async function saveMessageAsTemplate(message: ChatMessage): Promise<void> {
+    const attachments = message.attachments ?? []
+    const unrecoverable: string[] = []
+    if (message.quotes?.length) unrecoverable.push('划词引用')
+    if (message.pickedElements?.length) unrecoverable.push('页面元素引用')
+    const isProject = scope === 'project' && Boolean(activeProjectId)
+    const ok = await confirm({
+      title: '将这条消息另存为提示词',
+      content:
+        unrecoverable.length > 0
+          ? `以下上下文无法从历史消息恢复，不会保存：${unrecoverable.join('、')}。其余正文与附件会保存为${isProject ? '当前项目的' : '全局'}提示词。`
+          : `正文与附件会保存为${isProject ? '当前项目的' : '全局'}提示词模板，之后可以继续编辑。`,
+      okText: '保存为提示词',
+    })
+    if (!ok) return
+    try {
+      let body = message.text
+      const inputs: Array<{ token: string; sessionId: string; attachmentId: string }> = []
+      const attachmentsForCopy = attachments.filter((item) => item.kind === 'image' || item.kind === 'file')
+      if (attachmentsForCopy.length > 0 && activeSessionId) {
+        const tokens: string[] = []
+        for (const item of attachmentsForCopy) {
+          // 同名附件在正文里用现有别名规则区分
+          let token = `@「${item.name.replace(/[「」\r\n]/g, '_')}」`
+          for (let n = 2; body.includes(token) || tokens.includes(token); n++) {
+            token = `@「${item.name.replace(/[「」\r\n]/g, '_')} · ${n}」`
+          }
+          tokens.push(token)
+          inputs.push({ token, sessionId: activeSessionId, attachmentId: item.id })
+        }
+        body = body.trimEnd() + '\n\n' + tokens.join(' ')
+      }
+      // 历史消息里项目/生成文件引用是展开后的 `@"path"` 形态：还原成正文标记。
+      const refs: Array<
+        | { source: 'project'; token: string; path: string; dir: boolean }
+        | { source: 'external'; token: string; path: string; dir: boolean }
+        | { source: 'generated'; token: string; path: string; sessionId: string }
+      > = []
+      body = body.replace(/@"([^"\n]+)"/g, (raw, rawPath: string) => {
+        const fullPath = rawPath
+        if (fullPath.startsWith('gen:')) {
+          // 历史会话的生成目录不在当前会话：作为纯文本保留，不静默授权。
+          unrecoverable.push(`生成文件 ${fullPath}`)
+          return raw
+        }
+        const token = fullPath.startsWith('/') ? raw : raw
+        const isExternal = fullPath.startsWith('/')
+        if (isProject) {
+          refs.push(
+            isExternal
+              ? { source: 'external', token, path: fullPath, dir: false }
+              : { source: 'project', token, path: fullPath, dir: false },
+          )
+        }
+        return token
+      })
+      if (!isProject && refs.length > 0) {
+        notify.warn({ title: '全局提示词不能携带项目路径引用', description: '已按纯文本保存正文。' })
+        refs.length = 0
+      }
+      await window.nioma.library.save({
+        kind: 'template',
+        scope: isProject ? 'project' : 'global',
+        ...(isProject && activeProjectId ? { projectId: activeProjectId } : {}),
+        body,
+        ...(refs.length ? { refs } : {}),
+        ...(inputs.length ? { attachments: inputs } : {}),
+      })
+      notify.success({ title: '已保存为提示词' })
+    } catch (cause) {
+      notify.error({ title: '保存失败', description: formatIpcError(cause), durationMs: 6000 })
+    }
+  }
+
   const historyRows = useMemo(() => {
     function renderMessageActions(message: ChatMessage): React.JSX.Element {
       const busy = status === 'streaming'
@@ -1718,6 +1935,17 @@ export function ChatView(): React.JSX.Element {
               {copied?.id === message.id ? (copied.ok ? <CheckIcon /> : <AlertIcon />) : <CopyIcon />}
             </button>
           </Tooltip>
+          {message.role === 'user' ? (
+            <Tooltip label="另存为提示词模板（保存前会列出无法恢复的上下文）">
+              <Button
+                variant="ghost"
+                className="message-save-template"
+                onClick={() => void saveMessageAsTemplate(message)}
+              >
+                存为提示词
+              </Button>
+            </Tooltip>
+          ) : null}
           <Tooltip label={canQuote ? '引用这条消息到输入框' : '这条消息没有可引用的文字'}>
             <button
               type="button"

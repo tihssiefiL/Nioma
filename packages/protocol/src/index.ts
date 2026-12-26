@@ -759,6 +759,7 @@ export type {
   UsageWeekdayHourBucket,
 } from './usage'
 export * from './disk'
+export * from './library'
 export * from './grant'
 export * from './system'
 export * from './dependency'

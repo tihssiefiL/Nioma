@@ -369,6 +369,20 @@ export interface TodoItem {
   projectId?: string
   createdAt: number
   updatedAt: number
+  /**
+   * 任务库扩展字段（全部可选，旧记录没有也能读）：
+   * 详情内容、标题、置顶与顺序、写入版本、最近一次执行记录、软删除时间。
+   * `text` 始终保留为一句话摘要，供旧的待办工具与列表读取。
+   */
+  title?: string
+  content?: import('./library').SavedContent
+  pinned?: boolean
+  rank?: number
+  revision?: number
+  run?: import('./library').TaskRun
+  /** 历次显式执行记录（最新在前），保留有限条数。 */
+  runs?: import('./library').TaskRun[]
+  deletedAt?: number
 }
 
 /**

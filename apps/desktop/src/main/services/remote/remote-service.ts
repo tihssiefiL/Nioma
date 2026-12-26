@@ -76,6 +76,7 @@ import {
   type RemoteSessionSearchParams,
   type RemoteSessionSearchResult,
   type RemoteSessionSetModelParams,
+  type RemoteSessionSetAutoModeParams,
   type RemoteSessionSetToolsParams,
   type RemoteSessionStarParams,
   type RemoteSessionStopParams,
@@ -189,6 +190,13 @@ export interface RemoteServiceDeps {
     tools: SessionToolMode,
     options: { expectedTools?: SessionToolMode },
   ) => unknown
+  /** 项目会话现在是否开启完全自动模式（InteractionBroker.isAutoMode）。 */
+  isSessionAutoMode?: (sessionId: string) => boolean
+  /**
+   * 切换项目会话的完全自动模式（InteractionBroker.setAutoMode）；返回开关后的状态。
+   * 未提供时 `sessions/setAutoMode` 不声明。
+   */
+  setSessionAutoMode?: (sessionId: string, enabled: boolean) => boolean
   /** 停止普通会话的当前轮次（sessionId + runId 精确匹配）；返回是否真的发起了停止。 */
   stopSession?: (sessionId: string, runId: string) => boolean
   /** 当前可用模型列表（只含渠道/模型展示信息，不含 Key 与完整配置）。 */
@@ -565,6 +573,7 @@ export class RemoteService {
     const queue = this.deps.turnQueue?.snapshot(session.id)
     return JSON.stringify([this.revisions.get(session.id), session.updatedAt, session.running,
       session.lastRunId, session.pendingInteractionId, session.scope, session.tools,
+      session.autoMode ?? false,
       session.toolsLocked ?? false, session.toolsLockedReason ?? '', session.activeRunId ?? '',
       session.channelId ?? '', session.modelId ?? '',
       queue ? [queue.items.map((item) => item.id), queue.paused, queue.sending] : null])
@@ -858,6 +867,8 @@ export class RemoteService {
         return this.enqueueConversation(envelope.params)
       case 'sessions/setTools':
         return this.setConversationTools(envelope.params)
+      case 'sessions/setAutoMode':
+        return this.setConversationAutoMode(envelope.params)
       case 'sessions/stop':
         return this.stopConversation(envelope.params)
       case 'sessions/rename':
@@ -1216,6 +1227,36 @@ export class RemoteService {
     return { sessionId, ...result }
   }
 
+  /**
+   * 项目会话完全自动模式：与桌面输入栏的「全自动」同一个 broker 开关。
+   * 只取消「问人」（审批 / 方案门禁 / 提问自动通过），不扩大 WorkspaceGrant；
+   * 运行中也可以切换（紧急免问正是在跑的时候需要）。
+   */
+  private setConversationAutoMode(params: unknown): RemoteConversation {
+    const apply = this.deps.setSessionAutoMode
+    if (!apply || !this.deps.isSessionAutoMode) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const input = (params ?? {}) as Partial<RemoteSessionSetAutoModeParams>
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
+    if (!sessionId) throw new RemoteError('REMOTE_INVALID_INPUT', 'sessionId')
+    if (typeof input.autoMode !== 'boolean') throw new RemoteError('REMOTE_INVALID_INPUT', 'autoMode')
+    if (input.expectedAutoMode !== undefined && typeof input.expectedAutoMode !== 'boolean') {
+      throw new RemoteError('REMOTE_INVALID_INPUT', 'expectedAutoMode')
+    }
+    const session = this.visibleConversations(true).find((item) => item.id === sessionId)
+    if (!session || session.workerTaskId) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+    if ((session.scope ?? 'project') !== 'project') {
+      throw new RemoteError('CAPABILITY_UNAVAILABLE', '只有项目会话可以切换全自动模式')
+    }
+    const current = session.autoMode ?? this.deps.isSessionAutoMode(sessionId)
+    if (input.expectedAutoMode !== undefined && input.expectedAutoMode !== current) {
+      // 不写入：把冲突当作状态已变返回，手机重新读一次宿主状态。
+      throw new RemoteError('REMOTE_STATE_CHANGED')
+    }
+    apply(sessionId, input.autoMode)
+    this.conversationChanged(sessionId)
+    return this.requireConversationAfter(sessionId)
+  }
+
   /** 通用会话工具开关：与桌面共用同一套服务，幂等设置目标值，冲突时返回最新状态提示刷新。 */
   private setConversationTools(params: unknown): RemoteConversation {
     const apply = this.deps.setSessionTools
@@ -1428,12 +1469,18 @@ export class RemoteService {
     if (this.deps.models && this.deps.setSessionModel) capabilities.push(REMOTE_CAPABILITIES.MODEL_SELECT)
     if (this.deps.turnQueue) capabilities.push(REMOTE_CAPABILITIES.QUEUE_APPEND)
     if (this.deps.searchSessions) capabilities.push(REMOTE_CAPABILITIES.SESSION_SEARCH)
+    if (this.deps.conversations && this.deps.setSessionAutoMode && this.deps.isSessionAutoMode) {
+      capabilities.push(REMOTE_CAPABILITIES.AUTO_MODE)
+    }
     // 未配置的能力不列出方法：老手机据此隐藏入口或提示升级。
     const methods = REMOTE_RPC_METHODS.filter((method) => {
       if (method === 'attachments/read') return canRead
       if (method.startsWith('attachments/')) return Boolean(this.deps.attachments)
       if (method.startsWith('changes/')) return Boolean(this.deps.conversations?.turnDetail)
       if (method === 'sessions/setTools') return Boolean(this.deps.conversations && this.deps.setSessionTools)
+      if (method === 'sessions/setAutoMode') {
+        return Boolean(this.deps.conversations && this.deps.setSessionAutoMode && this.deps.isSessionAutoMode)
+      }
       if (method === 'sessions/stop') return Boolean(this.deps.conversations && this.deps.stopSession)
       if (method === 'models/list') return Boolean(this.deps.models)
       if (method === 'sessions/setModel') return Boolean(this.deps.models && this.deps.setSessionModel)

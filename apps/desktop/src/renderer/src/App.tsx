@@ -1,4 +1,5 @@
 import { flushSync } from 'react-dom'
+import { settleLibraryRun } from './lib/library-run-tracker'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { sessionScopeOf, type ChannelPublic, type SelectionRestore } from '@nioma/protocol'
@@ -183,6 +184,13 @@ export function App(): React.JSX.Element {
     return grants.onChanged(() => bumpGrantsRevision())
   }, [])
 
+  // 会话级授权（含完全自动模式）被另一端（手机）切换后，桌面输入栏徽标同步刷新。
+  useEffect(() => {
+    const agent = window.nioma?.agent
+    if (!agent?.onGrantsChanged) return
+    return agent.onGrantsChanged(() => bumpGrantsRevision())
+  }, [])
+
   // 每次打开应用查一次新版本；有的话直接带到「设置 → 关于」——安装包就在那一页，
   // 让用户自己找到「关于」反而多两步。结论另存进 atom，关于面板不用再发一次请求。
   // 首次安装（还没配渠道、正停在引导页）不跳：那时该先配 Key，不是先升级。
@@ -334,6 +342,12 @@ export function App(): React.JSX.Element {
         return
       }
       if (event.type === 'run.finished') {
+        // 任务库发起的执行在这一轮结束时回写结果（与业务完成勾选无关）。
+        void settleLibraryRun({
+          sessionId: event.sessionId,
+          runId: event.runId,
+          status: event.status === 'running' ? 'done' : event.status,
+        })
         if (event.status === 'done' || event.status === 'failed' || event.status === 'stopped') {
           notifyTaskCue(event.status)
         }

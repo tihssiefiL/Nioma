@@ -136,6 +136,8 @@ function makeService(
     setSessionArchived?: (sessionId: string, archived: boolean) => unknown
     removeSession?: (sessionId: string) => { removed: string[] }
     setSessionTools?: import('./remote-service').RemoteServiceDeps['setSessionTools']
+    isSessionAutoMode?: import('./remote-service').RemoteServiceDeps['isSessionAutoMode']
+    setSessionAutoMode?: import('./remote-service').RemoteServiceDeps['setSessionAutoMode']
     stopSession?: import('./remote-service').RemoteServiceDeps['stopSession']
     hostConfirms?: import('./remote-service').RemoteServiceDeps['hostConfirms']
     models?: import('./remote-service').RemoteServiceDeps['models']
@@ -198,6 +200,8 @@ function makeService(
     ...(options.setSessionArchived ? { setSessionArchived: options.setSessionArchived } : {}),
     ...(options.removeSession ? { removeSession: options.removeSession } : {}),
     ...(options.setSessionTools ? { setSessionTools: options.setSessionTools } : {}),
+    ...(options.isSessionAutoMode ? { isSessionAutoMode: options.isSessionAutoMode } : {}),
+    ...(options.setSessionAutoMode ? { setSessionAutoMode: options.setSessionAutoMode } : {}),
     ...(options.stopSession ? { stopSession: options.stopSession } : {}),
     ...(options.hostConfirms ? { hostConfirms: options.hostConfirms } : {}),
     ...(options.models ? { models: options.models } : {}),
@@ -3055,5 +3059,157 @@ describe('remote session search (async index path)', () => {
       { query: '   ' },
     )
     expect(invalid).toMatchObject({ ok: false, error: { code: 'REMOTE_INVALID_INPUT' } })
+  })
+})
+
+describe('remote auto mode contract', () => {
+  function setup(autoModeSupported = true) {
+    const state = new Map<string, boolean>()
+    const items: RemoteConversation[] = [
+      { id: 'p-session', projectId: 'p1', scope: 'project', title: '项目会话', updatedAt: 1, running: false },
+      { id: 'g-session', projectId: '', scope: 'general', tools: 'auto', toolsLocked: false, title: '通用会话', updatedAt: 1, running: false },
+    ]
+    const applied: Array<{ sessionId: string; enabled: boolean }> = []
+    const made = makeService({
+      conversations: {
+        list: () =>
+          items.map((item) => ({
+            ...item,
+            ...(item.scope === 'project' ? { autoMode: state.get(item.id) ?? false } : {}),
+          })),
+        turns: () => [],
+        send: async () => ({ sessionId: 'p-session', runId: 'r-1' }),
+      },
+      ...(autoModeSupported
+        ? {
+            isSessionAutoMode: (sessionId: string) => state.get(sessionId) ?? false,
+            setSessionAutoMode: (sessionId: string, enabled: boolean) => {
+              applied.push({ sessionId, enabled })
+              if (enabled) state.set(sessionId, true)
+              else state.delete(sessionId)
+              return enabled
+            },
+          }
+        : {}),
+    })
+    made.service.saveConfig({ enabled: true })
+    const { key, deviceId } = pairDevice(made.service, '手机')
+    return { ...made, key, deviceId, state, applied }
+  }
+
+  it('advertises the auto-mode capability and setAutoMode method only when supported', () => {
+    const supported = setup()
+    const hello = rpc(supported.service, supported.key, supported.deviceId, 'hello')
+    expect(hello.ok).toBe(true)
+    if (hello.ok) {
+      const result = hello.result as { capabilities: string[]; methods: string[] }
+      expect(result.capabilities).toContain('auto-mode')
+      expect(result.methods).toContain('sessions/setAutoMode')
+    }
+    // 无宿主开关的旧电脑不声明能力也不列出方法
+    const bare = setup(false)
+    const legacy = rpc(bare.service, bare.key, bare.deviceId, 'hello')
+    if (legacy.ok) {
+      const result = legacy.result as { capabilities: string[]; methods: string[] }
+      expect(result.capabilities).not.toContain('auto-mode')
+      expect(result.methods).not.toContain('sessions/setAutoMode')
+    }
+    const rejected = rpc(bare.service, bare.key, bare.deviceId, 'sessions/setAutoMode', {
+      sessionId: 'p-session',
+      autoMode: true,
+    })
+    expect(rejected).toMatchObject({ ok: false, error: { code: 'REMOTE_METHOD_UNKNOWN' } })
+  })
+
+  it('lists autoMode on project sessions only', () => {
+    const { service, key, deviceId } = setup()
+    const response = rpc(service, key, deviceId, 'sessions/list', { includeGeneral: true })
+    expect(response.ok).toBe(true)
+    if (response.ok) {
+      const items = (response.result as { items: RemoteConversation[] }).items
+      const project = items.find((item) => item.id === 'p-session')
+      const general = items.find((item) => item.id === 'g-session')
+      expect(project?.autoMode).toBe(false)
+      expect(general).not.toHaveProperty('autoMode')
+    }
+  })
+
+  it('toggles auto mode idempotently and returns the updated conversation', () => {
+    const { service, key, deviceId, applied, state } = setup()
+    const on = rpc(service, key, deviceId, 'sessions/setAutoMode', {
+      sessionId: 'p-session',
+      autoMode: true,
+      expectedAutoMode: false,
+    })
+    expect(on.ok).toBe(true)
+    if (on.ok) expect((on.result as RemoteConversation).autoMode).toBe(true)
+    expect(applied).toEqual([{ sessionId: 'p-session', enabled: true }])
+    expect(state.get('p-session')).toBe(true)
+
+    // 幂等：重复写同一目标值仍成功且返回当前状态
+    const again = rpc(service, key, deviceId, 'sessions/setAutoMode', {
+      sessionId: 'p-session',
+      autoMode: true,
+      expectedAutoMode: true,
+    })
+    expect(again.ok).toBe(true)
+
+    const off = rpc(service, key, deviceId, 'sessions/setAutoMode', {
+      sessionId: 'p-session',
+      autoMode: false,
+    })
+    expect(off.ok).toBe(true)
+    if (off.ok) expect((off.result as RemoteConversation).autoMode).toBe(false)
+  })
+
+  it('rejects stale expected values, general sessions and invalid inputs', () => {
+    const { service, key, deviceId, applied } = setup()
+    const conflict = rpc(service, key, deviceId, 'sessions/setAutoMode', {
+      sessionId: 'p-session',
+      autoMode: true,
+      expectedAutoMode: true,
+    })
+    expect(conflict).toMatchObject({ ok: false, error: { code: 'REMOTE_STATE_CHANGED' } })
+
+    const general = rpc(service, key, deviceId, 'sessions/setAutoMode', {
+      sessionId: 'g-session',
+      autoMode: true,
+    })
+    expect(general).toMatchObject({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE' } })
+
+    const missing = rpc(service, key, deviceId, 'sessions/setAutoMode', {
+      sessionId: 'nope',
+      autoMode: true,
+    })
+    expect(missing).toMatchObject({ ok: false, error: { code: 'REMOTE_SESSION_UNAVAILABLE' } })
+
+    const invalid = rpc(service, key, deviceId, 'sessions/setAutoMode', {
+      sessionId: 'p-session',
+      autoMode: 'yes',
+    })
+    expect(invalid).toMatchObject({ ok: false, error: { code: 'REMOTE_INVALID_INPUT' } })
+    expect(applied).toEqual([])
+  })
+
+  it('refreshes the session detail cursor when auto mode changes', () => {
+    const { service, key, deviceId, state } = setup()
+    const first = rpc(service, key, deviceId, 'sessions/get', { sessionId: 'p-session' })
+    expect(first.ok).toBe(true)
+    const firstCursor = first.ok ? (first.result as { cursor: string }).cursor : ''
+    // 未变化：带旧游标返回 unchanged
+    const unchanged = rpc(service, key, deviceId, 'sessions/get', {
+      sessionId: 'p-session',
+      cursor: firstCursor,
+    })
+    expect(unchanged.ok && (unchanged.result as { unchanged?: boolean }).unchanged).toBe(true)
+    // 模拟桌面端开启全自动后，摘要与游标都变
+    state.set('p-session', true)
+    const changed = rpc(service, key, deviceId, 'sessions/get', { sessionId: 'p-session' })
+    expect(changed.ok).toBe(true)
+    if (changed.ok) {
+      const detail = changed.result as { cursor: string; session: RemoteConversation }
+      expect(detail.session.autoMode).toBe(true)
+      expect(detail.cursor).not.toBe(firstCursor)
+    }
   })
 })

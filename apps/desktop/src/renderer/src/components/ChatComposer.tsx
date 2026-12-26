@@ -3,8 +3,18 @@ import { projectDropPath } from '../lib/reference-drop'
 import { AutoChecks, TurnActions, useTurnQueue } from './TurnActions'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { atom, useStore, useAtom, useAtomValue, useSetAtom } from 'jotai'
-import type { AttachmentInfo, FileNode, ProjectInfo, SessionMode, TurnQueueItem } from '@nioma/protocol'
-import { Button, notify } from '../ui'
+import type {
+  AttachmentInfo,
+  FileNode,
+  LibraryEntryKind,
+  LibraryEntrySummary,
+  LibraryMaterializeResult,
+  LibraryScopeKind,
+  ProjectInfo,
+  SessionMode,
+  TurnQueueItem,
+} from '@nioma/protocol'
+import { Button, Modal, notify } from '../ui'
 import { isImeConfirmationKey } from '../lib/ime'
 import { draftsAtom, inlineFilesAtom, composerReferenceAtom, mergeComposerDraftAtom, sidePanelCollapsedAtom } from '../atoms/ui-atoms'
 import { attachmentPreviewTab, openPreviewTabAtom } from '../atoms/preview-atoms'
@@ -52,6 +62,10 @@ import { SearchIcon } from '../ui/icons'
 import { FileIcon } from './FileIcon'
 import { MentionPicker, type MentionPickMode } from './MentionPicker'
 import { activeExpertQuery } from '../lib/expert-mention'
+import { PromptLibraryMenu } from './PromptLibraryMenu'
+import { libraryInsertRequestAtom } from '../atoms/library-atoms'
+import { activePromptQuery, buildLibrarySaveInput, filterPromptTemplates, mergeMaterializedContent } from '../lib/library-content'
+import { sidePanelTabAtom } from '../atoms/ui-atoms'
 
 /** 没展开任何目录时的展开集：共用一份空集，避免每次重置都新建 Set。 */
 const EMPTY_EXPANDED: ReadonlySet<string> = new Set<string>()
@@ -119,6 +133,19 @@ export function ChatComposer({
   const selected = [...new Set(inline.flatMap(span => span.ref ? [span.ref] : []))]
   const pendingAttachments = selected.flatMap(ref => ref.item ? [ref.item] : [])
   const [dragging, setDragging] = useState(false)
+  /** `//` 触发的提示词搜索状态；行首或空白后输入双斜线打开。 */
+  const [promptQuery, setPromptQuery] = useState<{ query: string; at: number; end: number } | null>(null)
+  const [promptTemplates, setPromptTemplates] = useState<LibraryEntrySummary[]>([])
+  const [promptIndex, setPromptIndex] = useState(0)
+  const [promptMenuOpen, setPromptMenuOpen] = useState(false)
+  const [pendingMaterialize, setPendingMaterialize] = useState<{
+    result: LibraryMaterializeResult
+    target: { entryId: string; kind: LibraryEntryKind; scope: LibraryScopeKind; projectId?: string; replace?: { start: number; end: number } }
+    targetKey: string
+    sessionId: string
+  } | null>(null)
+  const [insertRequest, setInsertRequest] = useAtom(libraryInsertRequestAtom)
+  const setSidePanelTab = useSetAtom(sidePanelTabAtom)
   const pendingImages = useMemo(
     () => pendingAttachments.filter((attachment) => attachment.kind === 'image'),
     [pendingAttachments],
@@ -324,6 +351,11 @@ export function ChatComposer({
     const expertQuery = mode === 'agent' && text.includes('#') ? activeExpertQuery(text, caret) : null
     setHashMention(expertQuery ? { query: expertQuery.query, at: expertQuery.at, index: 0 } : null)
     const span = mentionEnabled && text.includes('@') ? spanningMention(text, caret) : null
+    // `//` 提示词搜索：与 `@`／`#` 互斥，避免同时弹出两个选择器。
+    const promptSpan =
+      !expertQuery && !span && text.includes('//') ? activePromptQuery(text, caret) : null
+    setPromptQuery(promptSpan ? { query: promptSpan.query, at: promptSpan.at, end: caret } : null)
+    setPromptIndex(0)
     if (!span) {
       setMention(null)
       escapedTokenRef.current = null
@@ -395,6 +427,204 @@ export function ChatComposer({
       else next.add(row.entry.token)
       return next
     })
+  }
+
+  const promptRows = useMemo(
+    () => (promptQuery ? filterPromptTemplates(promptTemplates, promptQuery.query).slice(0, 8) : []),
+    [promptQuery, promptTemplates],
+  )
+
+  async function loadPromptTemplates(): Promise<void> {
+    try {
+      const global = await window.nioma.library.list({ kind: 'template', scope: 'global' })
+      if (mode === 'agent' && activeProjectId) {
+        const project = await window.nioma.library.list({
+          kind: 'template',
+          scope: 'project',
+          projectId: activeProjectId,
+        })
+        setPromptTemplates([...project, ...global])
+      } else {
+        setPromptTemplates(global)
+      }
+    } catch {
+      setPromptTemplates([])
+    }
+  }
+
+  useEffect(() => {
+    if (!promptQuery && !promptMenuOpen) return
+    void loadPromptTemplates()
+  }, [promptQuery, promptMenuOpen, mode, activeProjectId])
+
+  /** 合并 materialize 结果到草稿；只替换触发查询/选区，不发送。 */
+  function applyMaterialized(
+    result: LibraryMaterializeResult,
+    targetKey: string,
+    replace?: { start: number; end: number },
+  ): void {
+    const draftText = store.get(draftsAtom)[targetKey] ?? ''
+    const draftRefs = store.get(inlineFilesAtom)[targetKey] ?? []
+    const merged = mergeMaterializedContent({
+      draftText,
+      draftRefs,
+      insertText: result.text,
+      preparedRefs: result.refs,
+      ...(replace ? { replaceRange: replace } : {}),
+    })
+    store.set(inlineFilesAtom, (previous) => ({ ...previous, [targetKey]: merged.refs }))
+    writeDraft(targetKey, merged.text)
+    setPromptQuery(null)
+    setMention(null)
+    setHashMention(null)
+    requestAnimationFrame(() => {
+      const node = textareaRef.current
+      if (!node) return
+      node.focus()
+      node.setSelectionRange(merged.caret, merged.caret)
+    })
+  }
+
+  async function materializeEntry(
+    target: { entryId: string; kind: LibraryEntryKind; scope: LibraryScopeKind; projectId?: string },
+    replace?: { start: number; end: number },
+  ): Promise<void> {
+    const sessionId = await ensureSession()
+    if (!sessionId) return
+    setAttachmentBusy(true)
+    try {
+      const scopeProject = target.scope === 'project' ? (target.projectId ?? activeProjectId ?? undefined) : undefined
+      const result = await window.nioma.library.materialize({
+        id: target.entryId,
+        kind: target.kind,
+        scope: target.scope,
+        ...(scopeProject ? { projectId: scopeProject } : {}),
+        sessionId,
+        targetMode: mode === 'agent' ? 'agent' : 'chat',
+        ...(mode === 'agent' && activeProjectId ? { targetProjectId: activeProjectId } : {}),
+      })
+      const targetKey = draftKey.startsWith('new:') ? sessionId : draftKey
+      if (result.issues.length > 0) {
+        setPendingMaterialize({
+          result,
+          target: { ...target, ...(replace ? { replace } : {}) },
+          targetKey,
+          sessionId,
+        })
+        return
+      }
+      applyMaterialized(result, targetKey, replace)
+    } catch (cause) {
+      notify.error({ title: '插入失败', description: formatIpcError(cause), durationMs: 6000 })
+    } finally {
+      setAttachmentBusy(false)
+    }
+  }
+
+  async function resolvePendingMaterialize(removeRefs: string[]): Promise<void> {
+    if (!pendingMaterialize) return
+    const { target, targetKey, sessionId } = pendingMaterialize
+    setPendingMaterialize(null)
+    setAttachmentBusy(true)
+    try {
+      const scopeProject = target.scope === 'project' ? (target.projectId ?? activeProjectId ?? undefined) : undefined
+      const result = await window.nioma.library.materialize({
+        id: target.entryId,
+        kind: target.kind,
+        scope: target.scope,
+        ...(scopeProject ? { projectId: scopeProject } : {}),
+        sessionId,
+        targetMode: mode === 'agent' ? 'agent' : 'chat',
+        ...(mode === 'agent' && activeProjectId ? { targetProjectId: activeProjectId } : {}),
+        removeRefs,
+      })
+      if (result.issues.length > 0) {
+        setPendingMaterialize({ result, target, targetKey, sessionId })
+        return
+      }
+      applyMaterialized(result, targetKey, target.replace)
+    } catch (cause) {
+      notify.error({ title: '插入失败', description: formatIpcError(cause), durationMs: 6000 })
+    } finally {
+      setAttachmentBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!insertRequest) return
+    const request = insertRequest
+    setInsertRequest(null)
+    if (childLocked || compacting) return
+    void materializeEntry(
+      {
+        entryId: request.entryId,
+        kind: request.kind,
+        scope: request.scope,
+        ...(request.projectId ? { projectId: request.projectId } : {}),
+      },
+      request.replace,
+    )
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [insertRequest])
+
+  function pickPrompt(entry: LibraryEntrySummary, replace: { start: number; end: number }): void {
+    setPromptQuery(null)
+    void materializeEntry(
+      {
+        entryId: entry.id,
+        kind: entry.kind,
+        scope: entry.scope,
+        ...(entry.scope === 'project' && activeProjectId ? { projectId: activeProjectId } : {}),
+      },
+      replace,
+    )
+  }
+
+  /** 保存当前输入为提示词，或暂存为任务（成功后只清空保存时那一版草稿）。 */
+  async function saveCurrentToLibrary(kind: LibraryEntryKind, scope: LibraryScopeKind): Promise<void> {
+    const snapshotText = input
+    const snapshotRefs = [...(store.get(inlineFilesAtom)[draftKey] ?? [])]
+    let sessionId = draftSessionId
+    if (snapshotRefs.some((ref) => ref.item) && !sessionId) sessionId = await ensureSession()
+    const { input: saveInput, blockers } = buildLibrarySaveInput({
+      kind,
+      scope,
+      ...(scope === 'project' && activeProjectId ? { projectId: activeProjectId } : {}),
+      text: snapshotText,
+      inlineFiles: snapshotRefs,
+      sessionId,
+      byPath,
+    })
+    if (blockers.length > 0) {
+      notify.warn({ title: '无法保存', description: blockers.join('；'), durationMs: 6000 })
+      throw new Error(blockers.join('；'))
+    }
+    await window.nioma.library.save(saveInput)
+    notify.success({ title: kind === 'task' ? '已暂存为任务' : '已保存为提示词' })
+    setPromptMenuOpen(false)
+    if (kind === 'task') {
+      const targetKey = draftKey.startsWith('new:') && sessionId ? sessionId : draftKey
+      const currentText = store.get(draftsAtom)[targetKey] ?? ''
+      const currentRefs = store.get(inlineFilesAtom)[targetKey] ?? []
+      const unchanged =
+        currentText === snapshotText &&
+        currentRefs.length === snapshotRefs.length &&
+        currentRefs.every((ref, index) => {
+          const other = snapshotRefs[index]
+          return (
+            other !== undefined &&
+            ref.token === other.token &&
+            ref.path === other.path &&
+            ref.item?.id === other.item?.id
+          )
+        })
+      if (unchanged) {
+        store.set(inlineFilesAtom, (previous) => ({ ...previous, [targetKey]: [] }))
+        writeDraft(targetKey, '')
+      } else {
+        notify.info({ title: '保存期间草稿有改动，已保留当前内容' })
+      }
+    }
   }
 
   function insertTokens(key: string, tokens: string[]): void {
@@ -689,6 +919,7 @@ export function ChatComposer({
   const canQueue = plain && !!input.trim() && !steering && !compacting && !attachmentBusy
   const controls = useMemo(() => (
     <ComposerToolbar {...toolbar} canSend={canSend} onSend={() => void sendRef.current()}
+      onOpenPromptLibrary={() => { setPromptMenuOpen(true); void loadPromptTemplates() }}
       turnButtons={showTurnButtons && (
         <div className="turn-actions">
           <Button variant="ghost" disabled={!canQueue} onClick={() => void steerRef.current()}>追加到本轮</Button>
@@ -765,6 +996,29 @@ export function ChatComposer({
               >
                 <span className="expert-mention-name">#{expert.name}</span>
                 <span className="expert-mention-tag">只读</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+
+        {promptQuery && promptRows.length > 0 ? (
+          <div className="mention-pop prompt-mention-pop" role="listbox" aria-label="插入提示词">
+            {promptRows.map((entry, index) => (
+              <button
+                key={`${entry.scope}:${entry.id}`}
+                type="button"
+                role="option"
+                aria-selected={index === Math.min(promptIndex, promptRows.length - 1)}
+                className={`prompt-mention-row${
+                  index === Math.min(promptIndex, promptRows.length - 1) ? ' is-active' : ''
+                }`}
+                onMouseDown={(event) => {
+                  event.preventDefault()
+                  if (promptQuery) pickPrompt(entry, { start: promptQuery.at, end: promptQuery.end })
+                }}
+              >
+                <span className="prompt-mention-title">{entry.title}</span>
+                <span className="prompt-mention-scope">{entry.scope === 'global' ? '全局' : '项目'}</span>
               </button>
             ))}
           </div>
@@ -879,6 +1133,34 @@ export function ChatComposer({
                 }
               }
 
+              if (promptQuery && promptRows.length > 0) {
+                const count = promptRows.length
+                const index = Math.min(promptIndex, count - 1)
+                if (event.key === 'ArrowDown') {
+                  event.preventDefault()
+                  setPromptIndex((index + 1) % count)
+                  return
+                }
+                if (event.key === 'ArrowUp') {
+                  event.preventDefault()
+                  setPromptIndex((index - 1 + count) % count)
+                  return
+                }
+                if (event.key === 'Enter' || event.key === 'Tab') {
+                  const picked = promptRows[index]
+                  if (picked) {
+                    event.preventDefault()
+                    pickPrompt(picked, { start: promptQuery.at, end: promptQuery.end })
+                    return
+                  }
+                }
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  setPromptQuery(null)
+                  return
+                }
+              }
+
               if (mention && mentionRowList.length > 0) {
                 const count = mentionRowList.length
                 if (event.key === 'ArrowDown') {
@@ -982,6 +1264,7 @@ export function ChatComposer({
             onBlur={() => {
               setSelectedTag(null)
               setMention(null)
+              setPromptQuery(null)
             }}
             onPaste={(event) => {
               alignSelection(event.currentTarget)
@@ -1030,6 +1313,64 @@ export function ChatComposer({
         {controls}
         {dragging ? <p className="composer-drop-hint">{mode === 'agent' ? '松开以添加文件或引用文件夹' : '松开以添加文件'}</p> : null}
       </div>
+      <PromptLibraryMenu
+        open={promptMenuOpen}
+        onClose={() => setPromptMenuOpen(false)}
+        mode={mode}
+        projectId={activeProjectId}
+        hasDraft={input.trim().length > 0}
+        onInsert={(entry) => {
+          setPromptMenuOpen(false)
+          void materializeEntry({
+            entryId: entry.id,
+            kind: entry.kind,
+            scope: entry.scope,
+            ...(entry.scope === 'project' && activeProjectId ? { projectId: activeProjectId } : {}),
+          })
+        }}
+        onSaveAsTemplate={(scope) => saveCurrentToLibrary('template', scope)}
+        onStashAsTask={() => saveCurrentToLibrary('task', 'project')}
+        onManage={() => {
+          setPromptMenuOpen(false)
+          setSidePanelTab('todos')
+          setSidePanelCollapsed(false)
+          void window.nioma.ui?.set?.({ sidePanelTab: 'todos', sidePanelCollapsed: false })?.catch?.(() => undefined)
+        }}
+      />
+
+      <Modal
+        open={pendingMaterialize !== null}
+        onClose={() => setPendingMaterialize(null)}
+        title="有引用已失效"
+        description="逐项确认后可以移除失效项继续插入；已插入的正文与附件不会写入其他会话。"
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setPendingMaterialize(null)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => {
+                const issues = pendingMaterialize?.result.issues ?? []
+                void resolvePendingMaterialize(issues.map((issue) => issue.refId ?? issue.token))
+              }}
+            >
+              移除失效项并继续
+            </Button>
+          </>
+        }
+      >
+        <ul className="library-issue-list">
+          {(pendingMaterialize?.result.issues ?? []).map((issue, index) => (
+            <li key={`${issue.refId ?? issue.token}:${index}`} className="library-issue-row">
+              <code>{issue.token}</code>
+              <span>{issue.message}</span>
+            </li>
+          ))}
+        </ul>
+      </Modal>
+
       <ComposerExtensions {...toolbar} />
     </div>
   )

@@ -134,6 +134,8 @@ export function registerAgentIpc(
   sessionDirGrants?: SessionDirGrantService,
   /** 运行级记忆写入上限（第四轮 P0）：按 runId 绑定，本轮模型的记忆工具不能越过用户限定。 */
   memoryTurnScopes?: MemoryTurnScopes,
+  /** 完全自动模式开关变化（桌面或手机任一端切换后通知其他入口）。 */
+  onAutoModeChanged?: (sessionId: string) => void,
 ) {
   /**
    * Snapshot the session's MCP choice into the run plan. `off`, chat mode and a
@@ -620,7 +622,9 @@ export function registerAgentIpc(
     (_event, sessionId: unknown, enabled: unknown): boolean => {
       if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
       if (typeof enabled !== 'boolean') throw new Error('开关状态无效')
-      return interactions.setAutoMode(sessionId, enabled)
+      const next = interactions.setAutoMode(sessionId, enabled)
+      onAutoModeChanged?.(sessionId)
+      return next
     },
   )
   ipcMain.handle(AGENT_IPC.RESPOND, (_event, interactionId: unknown, payload: unknown) => {

@@ -166,6 +166,60 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
         list: vi.fn(async () => []),
         onChanged: vi.fn(() => () => undefined),
       },
+      library: {
+        list: vi.fn(async (input: { kind?: string; scope: string }) =>
+          input.kind === 'template' && input.scope === 'project'
+            ? [
+                {
+                  id: 'tpl-project',
+                  kind: 'template',
+                  scope: 'project',
+                  projectId: 'p1',
+                  title: '项目修复流程',
+                  excerpt: '看日志再改代码',
+                  pinned: false,
+                  rank: 0,
+                  revision: 1,
+                  createdAt: 1,
+                  updatedAt: 2,
+                  attachmentCount: 0,
+                  refCount: 0,
+                },
+              ]
+            : [
+                {
+                  id: 'tpl-global',
+                  kind: 'template',
+                  scope: 'global',
+                  title: '全局周报',
+                  excerpt: '整理本周提交',
+                  pinned: true,
+                  rank: 0,
+                  revision: 1,
+                  createdAt: 1,
+                  updatedAt: 1,
+                  attachmentCount: 0,
+                  refCount: 0,
+                },
+              ],
+        ),
+        get: vi.fn(),
+        save: vi.fn(async () => ({ id: 'saved' })),
+        remove: vi.fn(async () => undefined),
+        restore: vi.fn(),
+        setPinned: vi.fn(async () => undefined),
+        setDone: vi.fn(),
+        reorder: vi.fn(),
+        previewAsset: vi.fn(),
+        materialize: vi.fn(async (input: { id: string }) => ({
+          text: input.id === 'tpl-global' ? '整理本周提交' : '看日志再改代码',
+          refs: [],
+          issues: [],
+        })),
+        startRun: vi.fn(),
+        finishRun: vi.fn(),
+        onChanged: vi.fn(() => () => undefined),
+      },
       diagnostics: { get: vi.fn(async () => null) },
       memory: { list: vi.fn(async () => []) },
       schedule: { onChanged: vi.fn(() => () => undefined) },
@@ -1161,5 +1215,38 @@ describe('ChatView 模型切换限制（与主进程同一套校验）', () => {
   it('keeps the model selector enabled when idle without queue or pending', async () => {
     const trigger = await renderWith({})
     expect(trigger.disabled).toBe(false)
+  })
+
+  it('opens the prompt picker on // and inserts the picked template without sending', async () => {
+    const { send } = installBridge()
+    getDefaultStore().set(projectsAtom, [
+      { id: 'p1', name: 'Demo', root: '/tmp/demo', createdAt: 1, updatedAt: 1 },
+    ])
+    getDefaultStore().set(activeProjectIdAtom, 'p1')
+    render(<ChatView />)
+    const input = (await screen.findByPlaceholderText(/输入任务/)) as HTMLTextAreaElement
+
+    fireEvent.change(input, { target: { value: '//周报' } })
+    const option = await screen.findByRole('option', { name: /全局周报/ })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    await waitFor(() =>
+      expect(getDefaultStore().get(draftsAtom).s1).toBe('整理本周提交'),
+    )
+    expect(option).toBeTruthy()
+    expect(send).not.toHaveBeenCalled()
+    expect(screen.queryByRole('listbox', { name: '插入提示词' })).toBeNull()
+  })
+
+  it('does not open the prompt picker inside urls or code fences', async () => {
+    installBridge()
+    render(<ChatView />)
+    const input = (await screen.findByPlaceholderText(/输入任务/)) as HTMLTextAreaElement
+
+    fireEvent.change(input, { target: { value: 'https://example.com/a' } })
+    expect(screen.queryByRole('listbox', { name: '插入提示词' })).toBeNull()
+
+    fireEvent.change(input, { target: { value: '```\n//周报' } })
+    expect(screen.queryByRole('listbox', { name: '插入提示词' })).toBeNull()
   })
 })

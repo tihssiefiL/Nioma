@@ -216,4 +216,31 @@ describe('28-A general sessions contract', () => {
     expect(sample.hostConfirmEntry).toMatchObject({ kind: 'host_confirm', projectId: '' })
     expect(isRemoteInteractionKind(sample.hostConfirmEntry.kind)).toBe(true)
   })
+
+})
+
+describe('remote auto mode contract', () => {
+  it('declares the auto-mode capability and setAutoMode method', () => {
+    expect(REMOTE_CAPABILITIES.AUTO_MODE).toBe('auto-mode')
+    expect(REMOTE_RPC_METHODS).toContain('sessions/setAutoMode')
+  })
+
+  it('accepts autoMode on a conversation summary and the setAutoMode params shape', () => {
+    const conv: import('./remote').RemoteConversation = {
+      id: 's-1',
+      projectId: 'p-1',
+      scope: 'project',
+      title: '修复登录',
+      updatedAt: 1,
+      running: false,
+      autoMode: true,
+    }
+    expect(conv.autoMode).toBe(true)
+    const params: import('./remote').RemoteSessionSetAutoModeParams = {
+      sessionId: 's-1',
+      autoMode: false,
+      expectedAutoMode: true,
+    }
+    expect(params.expectedAutoMode).toBe(true)
+  })
 })
