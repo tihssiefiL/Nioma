@@ -403,7 +403,7 @@ export function buildTurnContext(
 
   if (mode === 'agent' && generatedRoot) {
     sections.push(
-      `<generated-files>\n本轮需要新生成文件时，写入以下受控目录；不要写入上传附件目录：\n${generatedRoot}\n</generated-files>`,
+      `<generated-files>\n需要生成文件时写入（不要写入上传附件目录）：${generatedRoot}\n</generated-files>`,
     )
   }
 

@@ -39,11 +39,10 @@ export function createPresentTool(
   return pi.defineTool({
     name: 'present',
     label: '声明交付物',
-    description:
-      '任务完成后，逐项声明这次交付了什么：每个文件一项，一句话说明它交付了什么。' +
-      '只声明真正改过或新建的文件；宿主会把声明与实际改动对照。' +
-      '纯问答、只读调查不需要调用本工具。',
-    promptSnippet: 'present(items) — 声明本次交付的文件与一句话说明（宿主会与改动对账）',
+    // System <deliverables> already states when/how to call present; keep the
+    // tool description short to avoid duplicating the same rules in every turn.
+    description: '声明本次交付的文件与一句话说明；宿主会与实际改动对账（规则见系统 <deliverables>）。',
+    promptSnippet: 'present(items) — 声明交付物',
     parameters: Type.Object({
       items: Type.Array(
         Type.Object({
