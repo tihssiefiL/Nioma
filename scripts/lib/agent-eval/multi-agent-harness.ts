@@ -31,6 +31,16 @@ import {
   type OutcomeStepLike,
   type TurnOutcomeSummary,
 } from '../../../apps/desktop/src/main/services/completion-outcome'
+import {
+  collectEvidenceProbePaths,
+  createAuthorizedEvidenceSnapshot,
+} from '../../../apps/desktop/src/main/services/file-evidence'
+import { createGrantedBashTool } from '../../../apps/desktop/src/main/services/granted-bash'
+import {
+  FileWriteCoordinator,
+  createFileCoordination,
+  type FileCoordination,
+} from '../../../apps/desktop/src/main/services/file-coordination'
 import type { WorkspaceGrant } from '../../../apps/desktop/src/main/services/workspace'
 import type { DelegationRuntime } from '../../../apps/desktop/src/main/services/delegation-service'
 
@@ -51,6 +61,7 @@ export interface MockRequestRecord {
   tag: string | null
   stepIndex: number
   receivedAt: number
+  respondedAt?: number
 }
 
 interface ChatMessageLike {
@@ -125,6 +136,7 @@ export async function startScriptedModel(latencyMs = 30): Promise<ScriptedModel>
       const step = script?.[stepIndex] ??
         scripts.get('default')?.[stepIndex] ?? { text: '已完成。' }
       const respond = (): void => {
+        record.respondedAt = Date.now()
         if (step.error) {
           res.writeHead(step.error.status ?? 500, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ error: { message: step.error.message } }))
@@ -249,10 +261,14 @@ export function buildRecordedTools(args: {
   projectDir: string
   grants: WorkspaceGrant[]
   enableWrite: boolean
+  /** 需要暴露的工具名；缺省按 enableWrite 提供 read/write/edit。 */
+  toolNames?: string[]
   /** 额外工具（例如 delegate_agent 递归探针）。 */
   extras?: ToolDefinition[]
   extraNames?: string[]
-}): RecordedToolset {
+  /** 共享并发协调器（D2i 同文件并发测试用）。 */
+  coordination?: FileCoordination
+}): RecordedToolset & { collector: ChangeCollector } {
   const steps: OutcomeStepLike[] = []
   let count = 0
   const record = (tool: ToolDefinition): ToolDefinition => {
@@ -270,7 +286,7 @@ export function buildRecordedTools(args: {
             input: params ?? {},
             output: text,
           })
-          return result
+          return result as never
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           steps.push({ name: tool.name, status: 'error', input: params ?? {}, output: message })
@@ -280,23 +296,33 @@ export function buildRecordedTools(args: {
     }
     return wrapped
   }
+  const requested = args.toolNames ?? [
+    'read',
+    ...(args.enableWrite ? ['write', 'edit'] : []),
+  ]
   const tools: ToolDefinition[] = []
   const names: string[] = []
-  const read = createGrantedReadTool(args.grants, pi)
-  tools.push(record(read))
-  names.push('read')
-  if (args.enableWrite) {
-    const collector = new ChangeCollector()
-    tools.push(record(createGrantedWriteTool(args.grants, collector, pi)))
-    names.push('write')
-    tools.push(record(createGrantedEditTool(args.grants, collector, pi)))
-    names.push('edit')
+  const collector = new ChangeCollector()
+  for (const name of requested) {
+    if (name === 'read') {
+      tools.push(record(createGrantedReadTool(args.grants, pi, args.coordination?.tracker)))
+      names.push(name)
+    } else if (name === 'write' && args.enableWrite) {
+      tools.push(record(createGrantedWriteTool(args.grants, collector, pi, undefined, args.coordination)))
+      names.push(name)
+    } else if (name === 'edit' && args.enableWrite) {
+      tools.push(record(createGrantedEditTool(args.grants, collector, pi, undefined, args.coordination)))
+      names.push(name)
+    } else if (name === 'bash') {
+      tools.push(record(createGrantedBashTool(args.grants, pi)))
+      names.push(name)
+    }
   }
   for (const extra of args.extras ?? []) {
     tools.push(record(extra))
   }
   names.push(...(args.extraNames ?? []))
-  return { tools, names, steps, executions: () => count }
+  return { tools, names, steps, executions: () => count, collector }
 }
 
 export async function openScriptedSession(args: {
@@ -305,6 +331,8 @@ export async function openScriptedSession(args: {
   sessionDir: string
   tools: ToolDefinition[]
   toolNames: string[]
+  /** 覆盖默认系统提示（角色/子会话精简提示/项目规则）。 */
+  systemPrompt?: string
 }): Promise<pi.AgentSession> {
   mkdirSync(args.projectDir, { recursive: true })
   mkdirSync(args.sessionDir, { recursive: true })
@@ -313,7 +341,7 @@ export async function openScriptedSession(args: {
     cwd: args.projectDir,
     agentDir: args.env.agentDir,
     settingsManager: args.env.settingsManager,
-    appendSystemPrompt: [args.env.systemPreamble],
+    appendSystemPrompt: [args.systemPrompt ?? args.env.systemPreamble],
     noContextFiles: true,
     noSkills: true,
   })
@@ -340,6 +368,9 @@ export interface ChildRunRecord {
   readOnly: boolean
   steps: OutcomeStepLike[]
   executions: number
+  verification?: TurnOutcomeSummary['verification']
+  /** 子会话最终文字输出（评测核对结论用）。 */
+  text?: string
 }
 
 /**
@@ -359,6 +390,7 @@ export class OfflineDelegationRuntime implements DelegationRuntime {
     status: string
     text?: string
     outcome?: TurnOutcomeSummary
+    changes?: Array<{ path: string }>
   }): void } | null = null
   /** 子会话工具中可观察到的最大并发执行数。 */
   maxConcurrent = 0
@@ -376,7 +408,12 @@ export class OfflineDelegationRuntime implements DelegationRuntime {
       extraTools?: (childSessionId: string) => { tools: ToolDefinition[]; names: string[] }
       timeoutMs?: number
     },
-  ) {}
+  ) {
+    this.coordinator = new FileWriteCoordinator()
+  }
+
+  /** 进程内共享文件写协调器（同文件并发测试）。 */
+  readonly coordinator: FileWriteCoordinator
 
   attach(service: OfflineDelegationRuntime['service']): void {
     this.service = service
@@ -386,6 +423,12 @@ export class OfflineDelegationRuntime implements DelegationRuntime {
     sessionId: string
     input: string
     grants?: Array<{ root: string; mode: string; source: string; grantedAt?: number }>
+    context?: unknown
+    rolePrompt?: string
+    promptProfile?: 'default' | 'child'
+    toolPolicy?: { allow?: string[]; deny?: string[] }
+    commandAllowlist?: string[]
+    verification?: string[]
   }): Promise<{ runId: string }> {
     const runId = `child-run-${++this.seq}`
     const session = this.options.store.getSession(input.sessionId)
@@ -398,12 +441,22 @@ export class OfflineDelegationRuntime implements DelegationRuntime {
     }))
     const readOnly = session?.childWriteScope === 'readonly'
     const extras = this.options.extraTools?.(input.sessionId)
+    const candidates = ['read', ...(readOnly ? [] : ['write', 'edit']), ...(readOnly ? [] : ['bash'])]
+    const allow = input.toolPolicy?.allow ? new Set(input.toolPolicy.allow) : null
+    const deny = new Set(input.toolPolicy?.deny ?? [])
+    const requested = candidates.filter(
+      (name) => (allow === null || allow.has(name)) && !deny.has(name),
+    )
+    const coordination = createFileCoordination(runId, this.coordinator)
     const toolset = buildRecordedTools({
       projectDir: projectRoot,
       grants,
       enableWrite: !readOnly,
+      toolNames: requested,
+      coordination,
       ...(extras ? { extras: extras.tools, extraNames: extras.names } : {}),
     })
+    const toolNames = [...requested, ...(extras?.names ?? [])]
     const record: ChildRunRecord = {
       childRunId: runId,
       sessionId: input.sessionId,
@@ -417,15 +470,29 @@ export class OfflineDelegationRuntime implements DelegationRuntime {
     this.runs.set(runId, record)
     this.active += 1
     this.maxConcurrent = Math.max(this.maxConcurrent, this.active)
-    void this.runChild(runId, input, toolset, projectRoot)
+    const context = input.context as import('@nioma/protocol').AgentContext | undefined
+    const systemPrompt = buildSystemPreamble(
+      context,
+      'agent',
+      false,
+      input.rolePrompt,
+      {
+        ...(input.promptProfile ? { profile: input.promptProfile } : {}),
+        toolNames: new Set(toolNames),
+      },
+    )
+    void this.runChild(runId, input, toolset, projectRoot, grants, systemPrompt, toolNames)
     return { runId }
   }
 
   private async runChild(
     runId: string,
     input: { sessionId: string; input: string },
-    toolset: RecordedToolset,
+    toolset: RecordedToolset & { collector: ChangeCollector },
     projectRoot: string,
+    grants: WorkspaceGrant[],
+    systemPrompt: string,
+    toolNames: string[],
   ): Promise<void> {
     const record = this.runs.get(runId)!
     let text = ''
@@ -437,7 +504,8 @@ export class OfflineDelegationRuntime implements DelegationRuntime {
         projectDir: projectRoot,
         sessionDir,
         tools: toolset.tools,
-        toolNames: toolset.names,
+        toolNames,
+        systemPrompt,
       })
       this.sessions.set(runId, { session, record })
       if (record.status === 'stopped') {
@@ -482,24 +550,25 @@ export class OfflineDelegationRuntime implements DelegationRuntime {
       if (record.status === 'running') record.status = status
       this.active -= 1
       this.sessions.delete(runId)
-      const outcome = summarizeTurnOutcome(toolset.steps, {
-        probe: {
-          readFile: (path) => {
-            try {
-              const full = path.startsWith('/') ? path : join(projectRoot, path)
-              return readFileSync(full, 'utf8')
-            } catch {
-              return null
-            }
-          },
-        },
+      const snapshot = await createAuthorizedEvidenceSnapshot({
+        grants,
+        cwd: projectRoot,
+        paths: collectEvidenceProbePaths(toolset.steps),
       })
+      const outcome = summarizeTurnOutcome(toolset.steps, {
+        probe: snapshot.probe,
+        cwd: projectRoot,
+      })
+      record.verification = outcome.verification
+      record.text = text
+      const changes = toolset.collector.finalize().map((change) => ({ path: change.path }))
       this.service?.handleRunFinished({
         runId,
         sessionId: input.sessionId,
         status: record.status,
         text,
         outcome,
+        changes,
       })
     }
   }
