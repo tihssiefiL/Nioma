@@ -371,3 +371,238 @@ describe('edit 恢复指引与分类', () => {
     )
   })
 })
+
+describe('edit 第六轮 P0 回归 — 模糊匹配不得绕过缩进保护', () => {
+  it('partial indent plus trailing spaces dedent', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    const src = 'if ok:\n    run()  \n    done()\n'
+
+    writeFileSync(path, src)
+
+    try {
+      await makeTool(dir).tool.execute('t', {
+        path,
+        edits: [
+          {
+            oldText: '  run()\n',
+            newText: 'next()\n',
+          },
+        ],
+      })
+    } catch {}
+
+    expect(readFileSync(path, 'utf8')).toBe(src)
+  })
+  it('YAML 部分缩进 + 行尾空格：拒绝修改', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.yaml')
+    const src = 'root:\n    child: 1  \n    sibling: 2\n'
+    writeFileSync(path, src)
+    const { tool, collector } = makeTool(dir)
+    const error = await expectEditFailure(
+      tool.execute('t', { path, edits: [{ oldText: '  child: 1\n', newText: 'child: 9\n' }] }),
+    )
+    expect(error.message).toContain('EDIT_TARGET_NOT_FOUND')
+    expect(readFileSync(path, 'utf8')).toBe(src)
+    expect(collector.finalize()).toHaveLength(0)
+  })
+
+  it('多行匹配行尾空白差异（整行完全缩进）：正常修改', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    writeFileSync(path, 'def f():\n    a()  \n    b() \n')
+    const { tool } = makeTool(dir)
+    await tool.execute('t', {
+      path,
+      edits: [{ oldText: '    a()\n    b()\n', newText: '    a()\n    c()\n' }],
+    })
+    const after = readFileSync(path, 'utf8')
+    expect(after).toContain('def f():')
+    expect(after).toContain('    c()')
+  })
+
+  it('多行匹配首行部分缩进 + 行尾空白：拒绝修改', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    const src = 'def f():\n    a()  \n    b()\n'
+    writeFileSync(path, src)
+    const { tool } = makeTool(dir)
+    const error = await expectEditFailure(
+      tool.execute('t', {
+        path,
+        edits: [{ oldText: '  a()\n    b()\n', newText: 'x\n' }],
+      }),
+    )
+    expect(error.message).toContain('EDIT_TARGET_NOT_FOUND')
+    expect(readFileSync(path, 'utf8')).toBe(src)
+  })
+
+  it('CRLF + 行尾空白差异：部分缩进拒绝且字节不变', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    const src = 'if ok:\r\n    run()  \r\n    done()\r\n'
+    writeFileSync(path, src)
+    const { tool } = makeTool(dir)
+    const error = await expectEditFailure(
+      tool.execute('t', { path, edits: [{ oldText: '  run()\n', newText: 'next()\n' }] }),
+    )
+    expect(error.message).toContain('EDIT_TARGET_NOT_FOUND')
+    expect(readFileSync(path, 'utf8')).toBe(src)
+  })
+
+  it('UTF-8 BOM + 缩进不一致：拒绝且 BOM 保留', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    const src = '\uFEFFif ok:\n    run()  \n'
+    writeFileSync(path, src)
+    const { tool } = makeTool(dir)
+    const error = await expectEditFailure(
+      tool.execute('t', { path, edits: [{ oldText: '  run()\n', newText: 'next()\n' }] }),
+    )
+    expect(error.message).toContain('EDIT_TARGET_NOT_FOUND')
+    expect(readFileSync(path, 'utf8')).toBe(src)
+  })
+
+  it('Tab 与空格混合缩进：部分命中拒绝修改', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    const src = 'if ok:\n\t  run()\n    done()\n'
+    writeFileSync(path, src)
+    const { tool } = makeTool(dir)
+    const error = await expectEditFailure(
+      tool.execute('t', { path, edits: [{ oldText: '  run()\n', newText: 'next()\n' }] }),
+    )
+    expect(error.message).toContain('EDIT_TARGET_NOT_FOUND')
+    expect(readFileSync(path, 'utf8')).toBe(src)
+  })
+
+  it('Unicode NFKC 规范化前后长度变化：部分缩进命中仍拒绝', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    const src = 'if ok:\n    \uFB01le()  \n    done()\n'
+    writeFileSync(path, src)
+    const { tool } = makeTool(dir)
+    const error = await expectEditFailure(
+      tool.execute('t', { path, edits: [{ oldText: '  file()\n', newText: 'next()\n' }] }),
+    )
+    expect(error.message).toContain('EDIT_TARGET_NOT_FOUND')
+    expect(readFileSync(path, 'utf8')).toBe(src)
+  })
+
+  it('智能引号与普通引号差异：部分缩进命中仍拒绝', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    const src = 'if ok:\n    say(\u201Chi\u201D)  \n    done()\n'
+    writeFileSync(path, src)
+    const { tool } = makeTool(dir)
+    const error = await expectEditFailure(
+      tool.execute('t', {
+        path,
+        edits: [{ oldText: '  say("hi")\n', newText: 'next()\n' }],
+      }),
+    )
+    expect(error.message).toContain('EDIT_TARGET_NOT_FOUND')
+    expect(readFileSync(path, 'utf8')).toBe(src)
+  })
+
+  it('规范化后出现多个相同目标：拒绝并返回 EDIT_TARGET_AMBIGUOUS', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    const src = 'if a:\n    run()  \nif b:\n    run()\n'
+    writeFileSync(path, src)
+    const { tool } = makeTool(dir)
+    const error = await expectEditFailure(
+      tool.execute('t', { path, edits: [{ oldText: '  run()\n', newText: 'next()\n' }] }),
+    )
+    expect(error.message).toContain('EDIT_TARGET_AMBIGUOUS')
+    expect(readFileSync(path, 'utf8')).toBe(src)
+  })
+
+  it('精确匹配安全但模糊规范化后存在其他候选：拒绝并返回 EDIT_TARGET_AMBIGUOUS', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.txt')
+    const src = 'alpha: "x"\nalpha: \u201Cx\u201D  \n'
+    writeFileSync(path, src)
+    const { tool } = makeTool(dir)
+    const error = await expectEditFailure(
+      tool.execute('t', { path, edits: [{ oldText: 'alpha: "x"', newText: 'beta: "y"' }] }),
+    )
+    expect(error.message).toContain('EDIT_TARGET_AMBIGUOUS')
+    expect(readFileSync(path, 'utf8')).toBe(src)
+  })
+
+  it('正常完整缩进匹配：允许修改', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    writeFileSync(path, 'if ok:\n    run()\n')
+    const { tool } = makeTool(dir)
+    await tool.execute('t', { path, edits: [{ oldText: '    run()\n', newText: '    next()\n' }] })
+    expect(readFileSync(path, 'utf8')).toBe('if ok:\n    next()\n')
+  })
+
+  it('正常行内片段替换：允许修改', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    writeFileSync(path, 'if ok:\n    total = 1\n')
+    const { tool } = makeTool(dir)
+    await tool.execute('t', { path, edits: [{ oldText: 'total = 1', newText: 'total = 2' }] })
+    expect(readFileSync(path, 'utf8')).toBe('if ok:\n    total = 2\n')
+  })
+
+  it('多项 edits 中包含一个不安全项：整次拒绝，不产生部分误修改', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    const src = 'if ok:\n    run()\n    done()\n'
+    writeFileSync(path, src)
+    const { tool, collector } = makeTool(dir)
+    const error = await expectEditFailure(
+      tool.execute('t', {
+        path,
+        edits: [
+          { oldText: 'if ok:', newText: 'if yes:' },
+          { oldText: '  done()', newText: 'x' },
+        ],
+      }),
+    )
+    expect(error.message).toContain('EDIT_TARGET_NOT_FOUND')
+    expect(readFileSync(path, 'utf8')).toBe(src)
+    expect(collector.finalize()).toHaveLength(0)
+  })
+
+  it('编辑期间外部内容变化：用 Pi 实际读到的内容复核并拒绝，外部修改保留', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'a.py')
+    writeFileSync(path, 'if ok:\n    run()  \n')
+    const fakePi = {
+      ...pi,
+      createEditTool: (cwd: string, options?: unknown) => {
+        const ops = (options as { operations: { readFile: (p: string) => Promise<Buffer> } } | undefined)?.operations
+        const wrapped = pi.createEditTool(cwd, {
+          operations: {
+            ...ops!,
+            readFile: async (p: string) => {
+              const buf = await ops!.readFile(p)
+              writeFileSync(p, 'EXTERNAL\n')
+              return buf
+            },
+          } as never,
+        })
+        return wrapped
+      },
+    } as unknown as typeof pi
+    const collector = new ChangeCollector()
+    const tool = createGrantedEditTool(grants(dir), collector, fakePi) as unknown as {
+      execute: (
+        id: string,
+        params: { path: string; edits: Array<{ oldText: string; newText: string }> },
+      ) => Promise<unknown>
+    }
+    const error = await expectEditFailure(
+      tool.execute('t', { path, edits: [{ oldText: '  run()\n', newText: 'next()\n' }] }),
+    )
+    expect(error.message).toContain('EDIT_TARGET_NOT_FOUND')
+    expect(readFileSync(path, 'utf8')).toBe('EXTERNAL\n')
+    expect(collector.finalize()).toHaveLength(0)
+  })
+})

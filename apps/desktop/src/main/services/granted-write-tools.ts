@@ -310,29 +310,99 @@ function normalizeEditNewlines(text: string): string {
   return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
 }
 
-function stripLeadingBom(text: string): string {
-  return text.startsWith('\uFEFF') ? text.slice(1) : text
+function splitEditBom(text: string): { bom: string; text: string } {
+  return text.startsWith('\uFEFF') ? { bom: '\uFEFF', text: text.slice(1) } : { bom: '', text }
 }
 
 /**
- * 判断 oldText 是否只会命中了“某行行首缩进的内部”而不是行首/非空白文本。
- *
- * 只复现这一步判断（不走 Pi 的模糊归一化），用于拦截缩进不一致的误修改：
- * 例如文件行是 `    indented`，oldText 是 `  indented`，Pi 的 indexOf 会在
- * 偏移 2 处“精确”命中，结果把 4 空格缩进改成 2 空格。仅当旧文本在文件中
- * 恰好只有这一处命中时才拦截（多处命中交给 Pi 的重复目标拒绝）。
+ * 等价复刻 Pi SDK 1.10.0 `normalizeForFuzzyMatch`（按已安装版本 dist 源码核对）：
+ * NFKC → 每行 trimEnd → 智能引号 / 破折号 / 特殊空格归一。
+ * 仅用于预测 Pi 的匹配位置，不修改 Pi SDK 的匹配实现。
  */
-function matchesInsideLineIndentation(content: string, oldText: string): boolean {
-  // 只有 oldText 本身以空白开头时才可能把行首缩进截成两段（如 `    indented` 匹配
-  // `  indented`）。若 oldText 从行内正文开始（前面是完整行缩进，如 `return x`），
-  // 命中在缩进之后是正常匹配，不能拒绝。
-  if (!/^[ \t]/.test(oldText)) return false
-  const first = content.indexOf(oldText)
-  if (first === -1) return false
-  if (content.indexOf(oldText, first + 1) !== -1) return false
-  const lineStart = content.lastIndexOf('\n', first - 1) + 1
-  if (first === lineStart) return false
-  return /^[ \t]+$/.test(content.slice(lineStart, first))
+function normalizeForFuzzyMatch(text: string): string {
+  return text
+    .normalize('NFKC')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .join('\n')
+    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]/g, '-')
+    .replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g, ' ')
+}
+
+interface EditMatchPrediction {
+  found: boolean
+  index: number
+  matchLength: number
+  usedFuzzyMatch: boolean
+}
+
+/** 等价复刻 Pi SDK 1.10.0 `fuzzyFindText`：先精确 indexOf，失败再按 fuzzy 归一后的内容 indexOf。 */
+function predictEditMatch(content: string, oldText: string): EditMatchPrediction {
+  const exactIndex = content.indexOf(oldText)
+  if (exactIndex !== -1) {
+    return { found: true, index: exactIndex, matchLength: oldText.length, usedFuzzyMatch: false }
+  }
+  const fuzzyContent = normalizeForFuzzyMatch(content)
+  const fuzzyOldText = normalizeForFuzzyMatch(oldText)
+  const fuzzyIndex = fuzzyContent.indexOf(fuzzyOldText)
+  if (fuzzyIndex === -1) {
+    return { found: false, index: -1, matchLength: 0, usedFuzzyMatch: false }
+  }
+  return { found: true, index: fuzzyIndex, matchLength: fuzzyOldText.length, usedFuzzyMatch: true }
+}
+
+/** 等价复刻 Pi SDK 1.10.0 `countOccurrences`。 */
+function countFuzzyOccurrences(content: string, oldText: string): number {
+  return normalizeForFuzzyMatch(content).split(normalizeForFuzzyMatch(oldText)).length - 1
+}
+
+function collectEditOldTexts(edits: readonly unknown[]): string[] {
+  const oldTexts: string[] = []
+  for (const entry of edits) {
+    if (entry && typeof entry === 'object' && typeof (entry as { oldText?: unknown }).oldText === 'string') {
+      oldTexts.push((entry as { oldText: string }).oldText)
+    }
+  }
+  return oldTexts
+}
+
+/**
+ * 按 Pi SDK 1.10.0 的真实匹配顺序（BOM 剥离 → LF 规范化 → 精确 / 模糊 indexOf）预测每条编辑
+ * 的命中位置，返回第一条「只命中某行行首缩进内部」的危险 oldText；全部安全（或 Pi 会自行拒绝）
+ * 时返回 null。
+ *
+ * 复刻原因：原实现用原文做精确 indexOf，命中不了 Pi 的模糊路径（行尾空白 trimEnd、NFKC、
+ * 智能引号等），`  run()` 这样的 oldText 会在 `    run()  ` 上模糊命中到缩进内部并把缩进改坏。
+ * 这里直接在与 Pi 相同的 base 内容与匹配顺序上取位置，因此不会因规范化前后字符长度变化而错位。
+ */
+export function findUnsafeIndentationEdit(content: string, oldTexts: readonly string[]): string | null {
+  const { text } = splitEditBom(content)
+  const normalizedContent = normalizeEditNewlines(text)
+  const normalizedEdits = oldTexts.map(normalizeEditNewlines)
+  // oldText 为空时 Pi 直接抛参数错误，不会写盘。
+  if (normalizedEdits.some((oldText) => oldText.length === 0)) return null
+
+  const usedFuzzyMatch = normalizedEdits.some(
+    (oldText) => predictEditMatch(normalizedContent, oldText).usedFuzzyMatch,
+  )
+  // 与 Pi 一致：只要任一 edit 需要模糊路径，全部 edit 都在 fuzzy 归一后的 base 上匹配。
+  const base = usedFuzzyMatch ? normalizeForFuzzyMatch(normalizedContent) : normalizedContent
+
+  for (const oldText of normalizedEdits) {
+    const match = predictEditMatch(base, oldText)
+    if (!match.found) continue
+    // 多个候选由 Pi 的重复目标检查拒绝，不会写盘。
+    if (countFuzzyOccurrences(base, oldText) > 1) continue
+    // oldText 不以空白开头时，命中在缩进之后是正常匹配（行内片段替换），不能拒绝。
+    if (!/^[ \t]/.test(normalizeForFuzzyMatch(oldText))) continue
+    const first = match.index
+    const lineStart = base.lastIndexOf('\n', first - 1) + 1
+    if (first === lineStart) continue
+    if (/^[ \t]+$/.test(base.slice(lineStart, first))) return oldText
+  }
+  return null
 }
 
 export function editFailureMessage(code: EditFailureCode, original: string): string {
@@ -340,8 +410,10 @@ export function editFailureMessage(code: EditFailureCode, original: string): str
 }
 
 export interface EditGuardOptions {
-  /** 读取待编辑文件的当前内容（路径解析失败 / 无权限时返回 null，交给 Pi 走原有错误）。 */
-  readContent: (requestedPath: string, cwd: string | undefined) => Promise<string | null>
+  /** 兼容保留的前置读取通道：提供时在调用 Pi 前用磁盘内容预判一次缩进安全。 */
+  readContent?: (requestedPath: string, cwd: string | undefined) => Promise<string | null>
+  /** 可选：把本次 edit 输入交给工具实现，便于在真正写盘前用 Pi 实际读到的内容复核。 */
+  onEditInput?: (input: unknown, ctx: unknown) => void
 }
 
 async function assertSafeEditIndentation(
@@ -349,25 +421,16 @@ async function assertSafeEditIndentation(
   ctx: unknown,
   guard: EditGuardOptions,
 ): Promise<void> {
+  if (!guard.readContent) return
   const args = input as { path?: unknown; edits?: unknown } | null
   if (!args || typeof args.path !== 'string' || !Array.isArray(args.edits)) return
-  const edits = args.edits.filter(
-    (entry): entry is { oldText: string } =>
-      !!entry &&
-      typeof entry === 'object' &&
-      typeof (entry as { oldText?: unknown }).oldText === 'string',
-  )
-  if (edits.length === 0) return
+  const oldTexts = collectEditOldTexts(args.edits)
+  if (oldTexts.length === 0) return
   const cwd = (ctx as { cwd?: string } | undefined)?.cwd
   const raw = await guard.readContent(args.path, cwd).catch(() => null)
   if (raw === null) return
-  const content = normalizeEditNewlines(stripLeadingBom(raw))
-  for (const edit of edits) {
-    const oldText = normalizeEditNewlines(edit.oldText)
-    if (!oldText) continue
-    if (matchesInsideLineIndentation(content, oldText)) {
-      throw new Error(`${describeError('EDIT_TARGET_NOT_FOUND')}。${EDIT_INDENT_MISMATCH_DETAIL}`)
-    }
+  if (findUnsafeIndentationEdit(raw, oldTexts) !== null) {
+    throw new Error(`${describeError('EDIT_TARGET_NOT_FOUND')}。${EDIT_INDENT_MISMATCH_DETAIL}`)
   }
 }
 
@@ -386,7 +449,10 @@ export function withEditFailureGuidance<T extends ToolDefinition>(tool: T, guard
     promptGuidelines: [...(tool.promptGuidelines ?? []), EDIT_RETRY_GUIDELINE],
     async execute(toolCallId, input, signal, onUpdate, ctx) {
       try {
-        if (guard) await assertSafeEditIndentation(input, ctx, guard)
+        if (guard) {
+          guard.onEditInput?.(input, ctx)
+          await assertSafeEditIndentation(input, ctx, guard)
+        }
         return await base(toolCallId, input, signal, onUpdate, ctx)
       } catch (error) {
         if (error instanceof Error) {
@@ -405,27 +471,49 @@ export function createGrantedEditTool(
   pi: PiModule,
   guard?: WriteProtectionGuard,
 ): ToolDefinition {
-  const readContentForGuard = async (
-    requestedPath: string,
-    cwd: string | undefined,
-  ): Promise<string | null> => {
+  // Pi 通过 operations.readFile 实际读到的原文（按绝对路径）。缩进保护在 writeFile 前用这
+  // 同一份内容复核：不再额外读一次磁盘，也不存在「预检查读取 → Pi 再读」之间被外部修改
+  // 导致校验失效的空档（TOCTOU）。
+  const readContents = new Map<string, string>()
+  const editInputs = new Map<string, string[]>()
+
+  const resolveEditPath = (requestedPath: string, cwd: string | undefined): string | null => {
     const raw = requestedPath.trim()
     if (!raw) return null
-    const absolute = isAbsolute(raw) ? raw : resolve(cwd?.trim() ? cwd : '.', raw)
-    // 授权检查复用同一套 assertWriteGrant；拒绍时抛错，外层 catch 后返回 null
-    // （交给 Pi 的访问检查报原有错误，不在这里改变错误语义）。
-    assertWriteGrant(absolute, grants)
-    return readFile(absolute, 'utf8')
+    return isAbsolute(raw) ? raw : resolve(cwd?.trim() ? cwd : '.', raw)
   }
+
+  const rememberEditInput = (input: unknown, ctx: unknown): void => {
+    const args = input as { path?: unknown; edits?: unknown } | null
+    if (!args || typeof args.path !== 'string' || !Array.isArray(args.edits)) return
+    const absolute = resolveEditPath(args.path, (ctx as { cwd?: string } | undefined)?.cwd)
+    if (!absolute) return
+    const oldTexts = collectEditOldTexts(args.edits)
+    if (oldTexts.length === 0) return
+    editInputs.set(absolute, oldTexts)
+  }
+
+  const assertSafeAtWrite = (path: string): void => {
+    const oldTexts = editInputs.get(path)
+    const raw = readContents.get(path)
+    if (!oldTexts || raw === undefined) return
+    if (findUnsafeIndentationEdit(raw, oldTexts) !== null) {
+      throw new Error(`${describeError('EDIT_TARGET_NOT_FOUND')}。${EDIT_INDENT_MISMATCH_DETAIL}`)
+    }
+  }
+
   return withEditFailureGuidance(
     pi.createEditTool('.', {
       operations: {
         readFile: async (path) => {
           assertWriteGrant(path, grants)
-          return readFile(path)
+          const buffer = await readFile(path)
+          readContents.set(path, buffer.toString('utf8'))
+          return buffer
         },
         writeFile: async (path, content) => {
           assertWriteGrant(path, grants)
+          assertSafeAtWrite(path)
           await guard?.([path], 'edit')
           const before = existsSync(path) ? readFileSync(path, 'utf8') : null
           collector.prepareWrite(path, before, content)
@@ -438,6 +526,6 @@ export function createGrantedEditTool(
         },
       },
     }),
-    { readContent: (requestedPath, cwd) => readContentForGuard(requestedPath, cwd) },
+    { onEditInput: rememberEditInput },
   )
 }
