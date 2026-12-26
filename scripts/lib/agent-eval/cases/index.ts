@@ -9,6 +9,8 @@ import { a5Denied } from './a5-denied'
 import { a6QueueRestart } from './a6-queue-restart'
 import { c1MemoryScope } from './c1-memory-scope'
 import { c1LayerCases } from './c1-memory-layers'
+import { c1gMemoryToolReplay } from './c1g-memory-tool-replay'
+import { toolGovernanceCases } from './tool-governance'
 import { plannedCases } from './planned'
 
 export const FIRST_BATCH_SUITE = 'first-batch'
@@ -22,6 +24,8 @@ export const EVAL_CASES: EvalCase[] = [
   a6QueueRestart,
   c1MemoryScope,
   ...c1LayerCases,
+  c1gMemoryToolReplay,
+  ...toolGovernanceCases,
 ]
 
 export const PLANNED_CASES: PlannedCase[] = plannedCases
