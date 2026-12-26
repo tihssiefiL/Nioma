@@ -211,7 +211,7 @@ const compacting = new Set<string>()
  * Hard ceiling on concurrent runs. A desktop app has one foreground task plus a
  * handful of children; anything beyond this is a runaway loop, not throughput.
  */
-const MAX_CONCURRENT_RUNS = 6
+const MAX_CONCURRENT_RUNS = 8
 
 /** Pending reverse-RPC calls to the host (main process). */
 const hostPending = new Map<

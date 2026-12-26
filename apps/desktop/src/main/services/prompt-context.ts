@@ -136,6 +136,17 @@ const DELIVERY_RULES =
   '</deliverables>'
 
 /**
+ * Lightweight delegation guidance (round 12): soft guidance only, no extra model
+ * request. Runtime enforces hard limits (depth/concurrency/permissions).
+ */
+const DELEGATION_RULES =
+  '<delegation-guidance>\n' +
+  '- 适合委派：多个独立源码调查、独立模块实现、独立审查验证、独立信息收集、可划分的较大任务。\n' +
+  '- 不值得委派：简单问答、单文件小改、一次搜索、共享大量上下文的小任务、强依赖连续步骤、重复工作。\n' +
+  '- 独立任务用 delegate_agents 并行；有先后依赖或同文件写入时声明 taskId/dependsOn/readPaths/writePaths；子任务必须自包含；并发、深度、权限与重复由运行时约束。\n' +
+  '</delegation-guidance>'
+
+/**
  * Plan-approval rules.
  *
  * States the contract the write gate enforces; the gate is the hard boundary,
@@ -223,6 +234,9 @@ export function buildSystemPreambleSections(
   }
   if (mode === 'agent') {
     sections.push({ category: 'nioma_base', label: '完成真实性规则', text: COMPLETION_RULES })
+  }
+  if (mode === 'agent' && !child && hasAnyTool(['delegate_agent', 'delegate_agents'])) {
+    sections.push({ category: 'nioma_base', label: '委派指引', text: DELEGATION_RULES })
   }
   if (!toolsOff && (!child || hasAnyTool(['page_open', 'page_observe', 'page_act']))) {
     sections.push({ category: 'nioma_base', label: '浏览器规则', text: BROWSER_RULES })

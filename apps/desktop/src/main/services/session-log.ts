@@ -66,6 +66,8 @@ interface TurnEndEvent {
   thinkingChars?: number
   thinkingTruncated?: boolean
   thinkingRedacted?: boolean
+  /** 委派批次汇总（第十二轮：与 TurnRecord.delegation 一致，支持重开恢复展示）。 */
+  delegation?: import('@nioma/protocol').DelegationBatchSummary
   /** Pi leaf ids bracketing this turn; absent on turns logged before them. */
   piLeafId?: string
   piLeafIdBefore?: string
@@ -374,6 +376,7 @@ export function foldSessionEvents(
           ? { piLeafIdBefore: event.piLeafIdBefore }
           : {}),
         ...(event.outcome ? { outcome: event.outcome } : {}),
+        ...(event.delegation ? { delegation: event.delegation } : {}),
         at: event.at,
       })
     } else if (event.type === 'turn/revert') {
@@ -498,6 +501,7 @@ export function foldSessionEvents(
       ...(end.piLeafId ? { piLeafId: end.piLeafId } : {}),
       ...(end.piLeafIdBefore ? { piLeafIdBefore: end.piLeafIdBefore } : {}),
       ...(end.outcome ? { outcome: end.outcome } : {}),
+      ...(end.delegation ? { delegation: end.delegation } : {}),
       ...withInteractions(turnId),
     })
   }
@@ -584,6 +588,8 @@ export class SessionLog {
       piLeafIdBefore?: string
       /** 本轮结构化完成证据；缺省表示未提供（旧数据或非运行时路径）。 */
       outcome?: TurnOutcomeSummary
+      /** 委派批次汇总（父轮结束时由主进程传入）。 */
+      delegation?: import('@nioma/protocol').DelegationBatchSummary
     },
   ): void {
     const thinking = turn.thinking?.trim() ?? ''
@@ -613,6 +619,7 @@ export class SessionLog {
       ...(turn.piLeafId ? { piLeafId: turn.piLeafId } : {}),
       ...(turn.piLeafIdBefore ? { piLeafIdBefore: turn.piLeafIdBefore } : {}),
       ...(turn.outcome ? { outcome: turn.outcome } : {}),
+      ...(turn.delegation ? { delegation: turn.delegation } : {}),
       at: Date.now(),
     })
   }

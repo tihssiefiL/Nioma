@@ -10,6 +10,7 @@
  */
 
 import type {
+  DelegationDecisionValue,
   DelegationBatchChildSummary,
   DelegationBatchSummary,
   DelegationDelivery,
@@ -24,8 +25,14 @@ export interface BatchChildMeta {
   childSessionId: string
   childRunId?: string
   title: string
+  taskId?: string
+  dependsOn?: string[]
+  writePaths?: string[]
+  queueWaitMs?: number
+  queueReason?: string
+  blockedReason?: string
   role: DelegationRole
-  status: 'starting' | 'running' | 'done' | 'failed' | 'stopped' | 'timeout'
+  status: 'queued' | 'starting' | 'running' | 'done' | 'failed' | 'stopped' | 'timeout' | 'blocked'
   delivery?: DelegationDelivery
   usage?: DelegationUsageSummary
   startedAt: number
@@ -41,6 +48,9 @@ export interface BatchMeta {
   startedAt: number
   children: BatchChildMeta[]
   parentWaitMs?: number
+  /** 确定性委派决策与原因（诊断/可观测性）。 */
+  decision?: string
+  decisionReasons?: string[]
 }
 
 export function summarizeUsage(usage: Usage | undefined): DelegationUsageSummary {
@@ -132,6 +142,7 @@ function deliveryStatusFor(child: BatchChildMeta): DelegationDeliveryStatus | un
   if (child.delivery?.status) return child.delivery.status
   if (child.status === 'timeout') return 'timeout'
   if (child.status === 'stopped') return 'cancelled'
+  if (child.status === 'blocked') return 'blocked'
   if (child.status === 'failed') return 'failed'
   return undefined
 }
@@ -156,7 +167,15 @@ export function buildDelegationBatchSummary(input: {
           ? 'stopped'
           : child.status === 'done'
             ? 'done'
-            : 'failed',
+            : child.status === 'blocked'
+              ? 'blocked'
+              : 'failed',
+      ...(child.taskId ? { taskId: child.taskId } : {}),
+      ...(child.dependsOn && child.dependsOn.length > 0 ? { dependsOn: child.dependsOn } : {}),
+      ...(child.writePaths && child.writePaths.length > 0 ? { writePaths: child.writePaths } : {}),
+      ...(child.queueWaitMs !== undefined ? { queueWaitMs: child.queueWaitMs } : {}),
+      ...(child.queueReason ? { queueReason: child.queueReason } : {}),
+      ...(child.blockedReason ? { blockedReason: child.blockedReason } : {}),
       ...(deliveryStatus ? { deliveryStatus } : {}),
       ...(child.durationMs !== undefined ? { durationMs: child.durationMs } : {}),
       startedAt: child.startedAt,
@@ -177,6 +196,8 @@ export function buildDelegationBatchSummary(input: {
     conflictOrPartial: children.filter(
       (child) => child.deliveryStatus === 'conflict' || child.deliveryStatus === 'partial',
     ).length,
+    blocked: children.filter((child) => child.status === 'blocked').length,
+    queued: children.filter((child) => (child.status as string) === 'queued').length,
   }
 
   const starts = meta.children
@@ -210,6 +231,8 @@ export function buildDelegationBatchSummary(input: {
     childUsage,
     totalUsage,
     complete,
+    ...(meta.decision ? { decision: meta.decision as DelegationDecisionValue } : {}),
+    ...(meta.decisionReasons ? { decisionReasons: meta.decisionReasons } : {}),
     generatedAt: input.generatedAt ?? Date.now(),
   }
 }

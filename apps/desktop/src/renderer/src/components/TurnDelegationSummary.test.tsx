@@ -43,6 +43,8 @@ const base: DelegationBatchSummary = {
     verified: 1,
     unverified: 1,
     conflictOrPartial: 0,
+    blocked: 0,
+    queued: 0,
   },
   parallelWallClockMs: 1200,
   parentUsage: { available: true, totalTokens: 800, cost: 0.03, currency: 'CNY' },
@@ -73,6 +75,33 @@ describe('TurnDelegationSummary', () => {
     })
     expect(display.tone).toBe('danger')
     expect(display.label).toContain('失败')
+  })
+
+  it('展示排队/阻塞/依赖/队列原因，并兼容缺少新字段的历史汇总', () => {
+    const summary = {
+      ...base,
+      decision: 'sequential' as const,
+      decisionReasons: ['存在已知文件写入冲突提示'],
+      counts: { ...base.counts, blocked: 1, queued: 1 },
+      children: [
+        { ...base.children[0]!, taskId: 'A', dependsOn: ['T0'], queueReason: 'waiting-dependency', queueWaitMs: 1200, blockedReason: undefined },
+        { ...base.children[1]!, taskId: 'B', queueReason: 'file-write-conflict', status: 'failed' as const, blockedReason: '前置任务 A 未成功' },
+      ],
+    }
+    const display = describeDelegationSummary(summary)
+    expect(display.label).toContain('1 阻塞')
+    expect(display.label).toContain('1 排队')
+    expect(display.label).toContain('策略 sequential')
+    expect(display.detail).toContain('依赖 T0')
+    expect(display.detail).toContain('等待前置任务')
+    expect(display.detail).toContain('文件写入冲突')
+    expect(display.detail).toContain('前置任务 A 未成功')
+    expect(display.tone).toBe('danger')
+    // 历史会话没有 queued/blocked/decision 字段也不应崩溃
+    const legacy = { ...base, counts: { ...base.counts } } as typeof base
+    delete (legacy.counts as Partial<typeof legacy.counts>).queued
+    delete (legacy.counts as Partial<typeof legacy.counts>).blocked
+    expect(describeDelegationSummary(legacy).label).toContain('协作')
   })
 
   it('渲染为 role=status 的状态徽标', () => {

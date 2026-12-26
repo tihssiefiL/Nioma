@@ -233,20 +233,20 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   delegate_agent: {
     description:
-      '把独立子任务派发给子会话，完成后返回结论摘要。适合自包含、会产生大量工具输出或需要并行的任务；不要用于单文件阅读或一句话结论这类主会话直接能完成的事。',
+      '派发单个独立子任务取回摘要',
     parameterDescriptions: {
-      task: '子任务说明。必须自包含：目标、范围、禁止事项；子会话看不到本对话。',
-      title: '子会话标题，简短；缺省从任务推导',
-      expectedOutput: '希望子会话交付什么（结论格式、需要的文件或数据）',
+      task: '子任务说明（自包含：目标/范围/禁止事项）',
+      title: '标题',
+      expectedOutput: '期望产出',
     },
   },
   delegate_agents: {
     description:
-      '并行派发 1-4 个独立子任务给子会话，全部结束后返回摘要。只在任务可并行且互不依赖时使用；相互依赖步骤请串行。',
+      '派发1-4个独立子任务返回摘要；支持依赖/冲突排队与重复治理。',
     parameterDescriptions: {
-      'tasks[].task': '子任务说明。必须自包含：目标、范围、禁止事项；子会话看不到本对话。',
-      'tasks[].title': '子会话标题，简短；缺省从任务推导',
-      'tasks[].expectedOutput': '希望子会话交付什么（结论格式、需要的文件或数据）',
+      'tasks[].task': '子任务说明（自包含：目标/范围/禁止事项）',
+      'tasks[].title': '标题',
+      'tasks[].expectedOutput': '期望产出',
     },
   },
   propose_plan: {

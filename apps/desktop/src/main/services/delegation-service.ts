@@ -1,4 +1,6 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import {
   describeError,
   providerRequiresKey,
@@ -40,6 +42,18 @@ import {
 import { evaluateChildDelivery } from './delegation-delivery'
 import { trimChildMemories, trimChildSkills, trimChildTasks, trimChildTodos } from './child-context'
 import { summarizeUsage, type BatchChildMeta, type BatchMeta } from './delegation-batch'
+import {
+  DelegationConcurrencyGovernor,
+  type DelegationLimits,
+} from './delegation-governor'
+import {
+  batchHasDeclaredConflict,
+  decideDelegation,
+  delegationFingerprint,
+  normalizeDelegationPlan,
+  type DelegationDecision,
+  type NormalizedDelegationTask,
+} from './delegation-policy'
 
 /**
  * Delegation 只用到的交互 broker 切面。按结构类型声明，避免为传一个
@@ -82,6 +96,8 @@ export interface DelegationDeps {
   /** Injectable for tests; production uses UUIDs and the wall clock. */
   newId?: () => string
   now?: () => number
+  /** 并发/排队上限覆盖（测试用）；缺省用保守默认值。 */
+  limits?: Partial<DelegationLimits>
 }
 
 /** How many children one parent may run at once. */
@@ -91,7 +107,7 @@ export const DELEGATION_TIMEOUT_MS = 10 * 60_000
 /** Sidebar title budget, matching the auto-title rule for fresh sessions. */
 const TITLE_CHAR_LIMIT = 30
 
-type ChildStatus = 'starting' | 'running' | 'done' | 'failed' | 'stopped' | 'timeout'
+type ChildStatus = 'queued' | 'starting' | 'running' | 'done' | 'failed' | 'stopped' | 'timeout' | 'blocked'
 
 interface ChildRun {
   childSessionId: string
@@ -117,6 +133,60 @@ interface ChildRun {
   delivery?: DelegationDelivery
   projectRoot: string
   resolve: (outcome: DelegationOutcome) => void
+  taskId: string
+  dependsOn: string[]
+  readPaths: string[]
+  writePaths: string[]
+  queueWaitMs?: number
+  queueReason?: string
+  blockedReason?: string
+  recentKey?: string
+  launchArgs?: ChildLaunchArgs
+}
+
+interface ChildLaunchArgs {
+  prompt: string
+  channel: AgentChannel
+  projectRoot: string
+  projectId: string
+  parentSessionId: string
+  policy: ChildRunPolicy
+  roleConfig: EffectiveChildRole
+}
+
+interface RecentTaskRecord {
+  status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | 'blocked'
+  childSessionId: string
+  projectRoot: string
+  readPaths: string[]
+  writePaths: string[]
+  fileVersions?: string
+  at: number
+}
+
+function hashFileVersions(projectRoot: string, paths: readonly string[]): string | undefined {
+  if (paths.length === 0) return undefined
+  const root = resolve(projectRoot)
+  const hash = createHash('sha256')
+  for (const path of [...new Set(paths)].sort()) {
+    const absolute = resolve(path)
+    if (!absolute.startsWith(`${root}/`) && absolute !== root) {
+      hash.update(`${path}:outside\0`)
+      continue
+    }
+    try {
+      const buffer = readFileSync(absolute)
+      if (buffer.length > 1024 * 1024) {
+        hash.update(`${path}:large:${buffer.length}\0`)
+      } else {
+        hash.update(`${path}:${createHash('sha256').update(buffer).digest('hex')}\0`)
+      }
+    } catch (error) {
+      const code = (error as { code?: string }).code
+      hash.update(`${path}:${code === 'ENOENT' ? 'missing' : 'unreadable'}\0`)
+    }
+  }
+  return hash.digest('hex')
 }
 
 /**
@@ -166,8 +236,28 @@ export class DelegationService {
     string,
     { parentRunId: string; batchId: string; role: DelegationRole; childSessionId: string }
   >()
+  private readonly governor: DelegationConcurrencyGovernor
+  /** 完全一致的跨批次委派记录（有界）：用于重复委派治理与文件版本失效判断。 */
+  private readonly recentTasks = new Map<string, RecentTaskRecord>()
 
-  constructor(private readonly deps: DelegationDeps) {}
+  constructor(private readonly deps: DelegationDeps) {
+    this.governor = new DelegationConcurrencyGovernor(deps.limits ?? {})
+  }
+
+  /** 并发调度统计（诊断与评测用）。 */
+  concurrencyStats() {
+    return this.governor.stats()
+  }
+
+  /** 运行时异常退出/服务销毁时清理排队与占用（调用方应随后重建服务）。 */
+  resetRuntimeState(): void {
+    for (const child of [...this.children.values()]) {
+      if (child.status === 'queued' || child.status === 'starting' || child.status === 'running') {
+        this.settle(child, 'failed', { diagnostic: '运行时异常退出，已清理子任务占用' })
+      }
+    }
+    this.governor.reset('runtime-reset')
+  }
 
   /**
    * 后置注入交互 broker：broker 在本服务之后创建（主进程初始化顺序），
@@ -243,10 +333,12 @@ export class DelegationService {
     const project = this.deps.store.getProject(parent.projectId)
     if (!project) throw new Error(describeError('DELEGATION_UNAVAILABLE', '会话没有绑定项目'))
 
-    const tasks = input.items.slice(0, MAX_CHILDREN_PER_PARENT)
+    // 校验任务计划：taskId 唯一、依赖存在、无自依赖/循环依赖；生成规范化路径提示。
+    const rawTasks = Array.isArray(input.items) ? input.items : []
+    const tasks = normalizeDelegationPlan(rawTasks.slice(0, MAX_CHILDREN_PER_PARENT), project.root)
     if (tasks.length === 0) throw new Error(describeError('DELEGATION_UNAVAILABLE', '没有可派发的任务'))
 
-    const running = this.runningCount(parent.id)
+    const running = this.activeCountForParent(parent.id)
     if (running + tasks.length > MAX_CHILDREN_PER_PARENT) {
       throw new Error(
         describeError(
@@ -269,8 +361,56 @@ export class DelegationService {
     }
     const policyFor = (index: number): ChildRunPolicy => policies?.[index] ?? (input.policy as ChildRunPolicy)
 
-    const outcomes = tasks.map((task, index) => {
-      const pending = this.startChild({
+    // 确定性委派决策（仅记录/诊断；硬限制由运行时与实际排队执行）。
+    const governorStats = this.governor.stats()
+    const decision: DelegationDecision = decideDelegation({
+      taskCount: tasks.length,
+      hasDependencies: tasks.some((task) => task.dependsOn.length > 0),
+      hasPathConflict: batchHasDeclaredConflict(tasks),
+      activeForParent: running,
+      activeForProject: governorStats.activeByProject[project.id] ?? 0,
+      activeGlobal: governorStats.active,
+      maxPerParent: this.governor.limits.maxPerParent,
+      maxPerProject: this.governor.limits.maxPerProject,
+      maxGlobal: this.governor.limits.maxGlobal,
+      taskRoles: tasks.map((task) => task.role),
+    })
+
+    // 批次内完全重复治理：结构与目标完全一致的任务只执行一次，其余复用其结果。
+    const firstIndexByFingerprint = new Map<string, number>()
+    const firstEntries: Array<{
+      index: number
+      task: NormalizedDelegationTask
+      fingerprint: string
+      policy: ChildRunPolicy
+      child: ChildRun
+      done: Promise<DelegationOutcome>
+      launchArgs: ChildLaunchArgs
+    }> = []
+    const duplicateOf = new Map<number, number>()
+    for (const [index, task] of tasks.entries()) {
+      const fingerprint = delegationFingerprint(task)
+      const first = firstIndexByFingerprint.get(fingerprint)
+      if (first !== undefined) {
+        duplicateOf.set(index, first)
+      } else {
+        firstIndexByFingerprint.set(fingerprint, index)
+      }
+    }
+
+    // 跨批次重复治理：在创建任何子会话之前先检查，避免部分创建后失败泄漏。
+    for (const [index, task] of tasks.entries()) {
+      if (duplicateOf.has(index)) continue
+      const fingerprint = delegationFingerprint(task)
+      const duplicate = this.findRecentDuplicate(parent.id, fingerprint, task, project.root)
+      if (duplicate) throw new Error(describeError('DELEGATION_DUPLICATE', duplicate))
+    }
+
+    // 创建本批次子会话（尚未启动；由依赖满足 + 并发槽位决定何时 launch）。
+    for (const [index, task] of tasks.entries()) {
+      if (duplicateOf.has(index)) continue
+      const fingerprint = delegationFingerprint(task)
+      const created = this.createChildRun({
         parent,
         projectRoot: project.root,
         projectId: project.id,
@@ -279,9 +419,74 @@ export class DelegationService {
         index,
         parentRunId: input.runId,
         policy: policyFor(index),
+        fingerprint,
       })
-      if (!input.onSettled) return pending
-      return pending.then((outcome) => {
+      firstEntries.push({ index, task, fingerprint, policy: policyFor(index), ...created })
+    }
+
+    const batch = this.ensureBatch(input.runId, parent.id)
+    batch.decision = decision.decision
+    batch.decisionReasons = decision.reasons
+
+    const byTaskId = new Map<string, (typeof firstEntries)[number]>()
+    for (const entry of firstEntries) byTaskId.set(entry.task.taskId, entry)
+    // 重复请求的 taskId 也映射到首个真实执行条目，供依赖引用。
+    for (const [dupIndex, firstIndex] of duplicateOf) {
+      const firstEntry = firstEntries.find((entry) => entry.index === firstIndex)
+      if (firstEntry) byTaskId.set(tasks[dupIndex]!.taskId, firstEntry)
+    }
+
+    // 依赖调度：前置任务未成功则标记 blocked；无关任务继续并行/排队。
+    for (const entry of firstEntries) {
+      const deps = entry.task.dependsOn
+      if (deps.length === 0) {
+        void this.queueChild(entry.child, entry.launchArgs!)
+        continue
+      }
+      void (async () => {
+        let blockedReason: string | undefined
+        for (const depId of deps) {
+          const depEntry = byTaskId.get(depId)
+          if (!depEntry) {
+            blockedReason = `依赖任务不存在：${depId}`
+            break
+          }
+          const depOutcome = await depEntry.done
+          const depFailed =
+            depOutcome.status !== 'done' ||
+            (depOutcome.delivery &&
+              ['failed', 'cancelled', 'timeout', 'blocked', 'conflict'].includes(depOutcome.delivery.status))
+          if (depFailed) {
+            blockedReason = `前置任务 ${depId} 未成功（${depOutcome.status}${depOutcome.delivery ? `/${depOutcome.delivery.status}` : ''}）`
+            break
+          }
+        }
+        if (blockedReason) {
+          this.blockChild(entry.child, blockedReason)
+          return
+        }
+        await this.queueChild(entry.child, entry.launchArgs!)
+      })()
+    }
+
+    // 结果数组按输入下标对齐；批次内重复项复用首个执行项的结果并显式标注。
+    const outcomes: Promise<DelegationOutcome>[] = tasks.map((task, index) => {
+      const dupFirst = duplicateOf.get(index)
+      if (dupFirst !== undefined) {
+        const entry = firstEntries.find((item) => item.index === dupFirst)!
+        return entry.done.then((outcome) => ({
+          ...outcome,
+          taskId: task.taskId,
+          title: childTitle(task, index),
+          deduplicatedFrom: outcome.childSessionId,
+        }))
+      }
+      return firstEntries.find((item) => item.index === index)!.done
+    })
+
+    const withCallbacks = outcomes.map((promise, index) => {
+      if (!input.onSettled) return promise
+      return promise.then((outcome) => {
         try {
           input.onSettled?.(index, outcome)
         } catch {
@@ -292,7 +497,78 @@ export class DelegationService {
     })
 
     const deadline = input.timeoutMs ?? DELEGATION_TIMEOUT_MS
-    return this.awaitAll(outcomes, deadline, input.runId)
+    return this.awaitAll(withCallbacks, deadline, input.runId)
+  }
+
+  /** 当前父会话占用的子任务（排队/启动中/运行中）数量。 */
+  private activeCountForParent(parentSessionId: string): number {
+    let count = 0
+    for (const child of this.children.values()) {
+      if (
+        child.parentSessionId === parentSessionId &&
+        (child.status === 'queued' || child.status === 'starting' || child.status === 'running')
+      ) {
+        count += 1
+      }
+    }
+    return count
+  }
+
+  private recentKey(parentSessionId: string, fingerprint: string): string {
+    return `${parentSessionId}|${fingerprint}`
+  }
+
+  private findRecentDuplicate(
+    parentSessionId: string,
+    fingerprint: string,
+    task: NormalizedDelegationTask,
+    projectRoot: string,
+  ): string | null {
+    const record = this.recentTasks.get(this.recentKey(parentSessionId, fingerprint))
+    if (!record) return null
+    if (record.status === 'queued' || record.status === 'running') {
+      return `等价子任务正在${record.status === 'queued' ? '排队' : '运行'}（子会话 ${record.childSessionId}）；请等待其结束或复用已有结果，不要重复派发。`
+    }
+    // 已成功完成：仅当声明路径集合非空、文件版本与完成时一致，才判定为完全重复。
+    if (record.status === 'done' && (task.readPaths.length > 0 || task.writePaths.length > 0)) {
+      const current = hashFileVersions(projectRoot, [...task.readPaths, ...task.writePaths])
+      if (current && record.fileVersions && current === record.fileVersions) {
+        return `等价子任务已完成且声明文件未发生变化（子会话 ${record.childSessionId}）；请直接复用已有结论，不要重复执行。`
+      }
+    }
+    return null
+  }
+
+  private recordRecent(
+    key: string,
+    patch: Partial<RecentTaskRecord> & Pick<RecentTaskRecord, 'status' | 'childSessionId' | 'projectRoot' | 'readPaths' | 'writePaths'>,
+  ): void {
+    this.recentTasks.delete(key)
+    this.recentTasks.set(key, { at: this.now(), ...patch })
+    while (this.recentTasks.size > 512) {
+      const oldest = this.recentTasks.keys().next().value
+      if (oldest === undefined) break
+      this.recentTasks.delete(oldest)
+    }
+  }
+
+  private updateRecent(child: ChildRun, status: RecentTaskRecord['status']): void {
+    if (!child.recentKey) return
+    const existing = this.recentTasks.get(child.recentKey)
+    this.recordRecent(child.recentKey, {
+      status,
+      childSessionId: child.childSessionId,
+      projectRoot: child.projectRoot,
+      readPaths: child.readPaths,
+      writePaths: child.writePaths,
+      ...(status === 'done'
+        ? {
+            fileVersions: hashFileVersions(child.projectRoot, [...child.readPaths, ...child.writePaths]),
+          }
+        : existing?.fileVersions
+          ? { fileVersions: existing.fileVersions }
+          : {}),
+    })
   }
 
   /** Called for every `run.finished`; ignores runs that are not children. */
@@ -359,14 +635,16 @@ export class DelegationService {
     })
   }
 
-  /** Stop every child still running for this parent run. */
+  /** Stop every child still queued/running for this parent run. */
   async cancelForRun(parentRunId: string): Promise<void> {
     const ids = this.byParentRun.get(parentRunId)
     if (!ids) return
+    // 先取消所有排队任务：它们从未启动，取消后绝不能之后被重新启动。
+    this.governor.cancelParent(parentRunId, 'parent-cancelled')
     for (const childId of ids) {
       const child = this.children.get(childId)
       if (!child) continue
-      if (child.status === 'starting') {
+      if (child.status === 'queued' || child.status === 'starting') {
         // 还没拿到 runId 也要先标记：startRun 返回后 launch 会看到已停而收手。
         this.settle(child, 'stopped', { diagnostic: '批次被取消' })
         continue
@@ -382,14 +660,6 @@ export class DelegationService {
 
   // --- internals ---------------------------------------------------------
 
-  private runningCount(parentSessionId: string): number {
-    let count = 0
-    for (const child of this.children.values()) {
-      if (child.parentSessionId === parentSessionId && child.status === 'running') count += 1
-    }
-    return count
-  }
-
   private resolveChannel(channelId: string, modelId: string): AgentChannel {
     const target = this.deps.channels.getTarget(channelId)
     if (!target) throw new Error(describeError('DELEGATION_UNAVAILABLE', '模型渠道不可用'))
@@ -404,16 +674,17 @@ export class DelegationService {
     }
   }
 
-  private startChild(args: {
+  private createChildRun(args: {
     parent: { id: string; projectId: string; title: string }
     projectId: string
     projectRoot: string
     channel: AgentChannel
-    task: DelegationTask
+    task: NormalizedDelegationTask
     index: number
     parentRunId: string
     policy: ChildRunPolicy
-  }): Promise<DelegationOutcome> {
+    fingerprint: string
+  }): { child: ChildRun; done: Promise<DelegationOutcome>; launchArgs: ChildLaunchArgs } {
     const { parent, task, channel, parentRunId } = args
     const taskText = task.task.trim()
     const title = childTitle(task, args.index)
@@ -428,6 +699,16 @@ export class DelegationService {
       ...(args.policy.role ? { policyRole: args.policy.role } : {}),
       policy: args.policy,
     })
+
+    const launchArgs: ChildLaunchArgs = {
+      prompt: buildChildPrompt(task, taskText),
+      channel,
+      projectRoot: args.projectRoot,
+      projectId: args.projectId,
+      parentSessionId: parent.id,
+      policy: args.policy,
+      roleConfig,
+    }
 
     let childId = ''
     try {
@@ -444,20 +725,53 @@ export class DelegationService {
       })
       childId = record.id
     } catch (error) {
+      const failure: ChildRun = {
+        childSessionId: '',
+        parentSessionId: parent.id,
+        parentRunId,
+        title,
+        startedAt: this.now(),
+        status: 'failed',
+        role: roleConfig.role,
+        changedFiles: [],
+        outputTruncated: false,
+        projectRoot: args.projectRoot,
+        resolve,
+        taskId: task.taskId,
+        dependsOn: task.dependsOn,
+        readPaths: task.readPaths,
+        writePaths: task.writePaths,
+      }
+      const diagnostic = sanitizeDiagnostic(
+        describeError(
+          'DELEGATION_UNAVAILABLE',
+          error instanceof Error ? error.message : String(error),
+        ),
+      )
+      failure.diagnostic = diagnostic
+      const delivery = evaluateChildDelivery({
+        role: roleConfig.role,
+        runStatus: 'failed',
+        settledStatus: 'failed',
+        output: '',
+        changes: [],
+        projectRoot: args.projectRoot,
+        truncated: false,
+        diagnostic,
+      })
+      failure.delivery = delivery
       resolve({
         childSessionId: '',
         title,
         status: 'failed',
         output: '',
         durationMs: 0,
-        diagnostic: sanitizeDiagnostic(
-          describeError(
-            'DELEGATION_UNAVAILABLE',
-            error instanceof Error ? error.message : String(error),
-          ),
-        ),
+        diagnostic,
+        role: roleConfig.role,
+        delivery,
+        taskId: task.taskId,
       })
-      return done
+      return { child: failure, done, launchArgs }
     }
 
     const child: ChildRun = {
@@ -466,7 +780,7 @@ export class DelegationService {
       parentRunId,
       title,
       startedAt: this.now(),
-      status: 'starting',
+      status: 'queued',
       // 任务可以放宽自己的输出上限（如协调者的计划 JSON）；不填就用全局 4000 字。
       outputLimit:
         task.outputLimit !== undefined && task.outputLimit > 0 && task.outputLimit <= 64_000
@@ -478,43 +792,94 @@ export class DelegationService {
       outputTruncated: false,
       projectRoot: args.projectRoot,
       resolve,
+      taskId: task.taskId,
+      dependsOn: task.dependsOn,
+      readPaths: task.readPaths,
+      writePaths: task.writePaths,
+      ...(task.dependsOn.length > 0 ? { queueReason: 'waiting-dependency' } : {}),
+      recentKey: this.recentKey(parent.id, args.fingerprint),
     }
+    this.recordRecent(child.recentKey!, {
+      status: 'queued',
+      childSessionId: childId,
+      projectRoot: args.projectRoot,
+      readPaths: task.readPaths,
+      writePaths: task.writePaths,
+    })
     this.children.set(childId, child)
     this.ensureBatch(parentRunId, parent.id).children.push({
       childSessionId: childId,
       title,
+      taskId: task.taskId,
+      ...(task.dependsOn.length > 0 ? { dependsOn: task.dependsOn } : {}),
+      ...(task.writePaths.length > 0 ? { writePaths: task.writePaths } : {}),
       role: roleConfig.role,
-      status: 'starting',
+      status: 'queued',
+      ...(child.queueReason ? { queueReason: child.queueReason } : {}),
       startedAt: child.startedAt,
     })
     const siblings = this.byParentRun.get(parentRunId) ?? new Set<string>()
     siblings.add(childId)
     this.byParentRun.set(parentRunId, siblings)
-
-    void this.launch(child, {
-      prompt: buildChildPrompt(task, taskText),
-      channel,
-      projectRoot: args.projectRoot,
-      projectId: args.projectId,
-      parentSessionId: parent.id,
-      policy: args.policy,
-      roleConfig,
-    })
-    return done
+    return { child, done, launchArgs }
   }
 
-  private async launch(
-    child: ChildRun,
-    args: {
-      prompt: string
-      channel: AgentChannel
-      projectRoot: string
-      projectId: string
-      parentSessionId: string
-      policy: ChildRunPolicy
-      roleConfig: EffectiveChildRole
-    },
-  ): Promise<void> {
+  private blockChild(child: ChildRun, reason: string): void {
+    if (child.status !== 'queued' && child.status !== 'starting' && child.status !== 'running') return
+    child.blockedReason = reason
+    this.settle(child, 'blocked', { diagnostic: reason, output: '' })
+  }
+
+  private async queueChild(child: ChildRun, args: ChildLaunchArgs): Promise<void> {
+    if (child.status !== 'queued') return
+    if (!child.childSessionId) return
+    try {
+      const info = await this.governor.acquire(
+        {
+          childId: child.childSessionId,
+          parentRunId: child.parentRunId,
+          parentSessionId: child.parentSessionId,
+          projectId: args.projectId,
+          modelKey: args.channel.modelId,
+          readPaths: child.readPaths,
+          writePaths: child.writePaths,
+        },
+        {
+          onQueued: (reason) => {
+            if (child.status !== 'queued') return
+            child.queueReason = reason
+            this.updateBatchChild(child.parentRunId, child.childSessionId, { queueReason: reason })
+          },
+        },
+      )
+      child.queueWaitMs = info.queuedMs
+      if (info.queuedMs > 0) child.queueReason = info.queueReason
+      if (child.status !== 'queued') {
+        // 排队期间被取消/超时：释放刚拿到的槽位，绝不重新启动。
+        this.governor.release(child.childSessionId)
+        return
+      }
+      child.status = 'starting'
+      child.startedAt = this.now()
+      this.updateBatchChild(child.parentRunId, child.childSessionId, {
+        status: 'starting',
+        startedAt: child.startedAt,
+        ...(child.queueWaitMs !== undefined ? { queueWaitMs: child.queueWaitMs } : {}),
+        ...(child.queueReason ? { queueReason: child.queueReason } : {}),
+      })
+      await this.launch(child, args)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (child.status !== 'queued' && child.status !== 'starting') return
+      if (message.includes('DELEGATION_CANCELLED') || (error instanceof Error && error.name === 'AbortError')) {
+        this.settle(child, 'stopped', { diagnostic: '等待并发资源或依赖时被取消' })
+      } else {
+        this.settle(child, 'failed', { diagnostic: sanitizeDiagnostic(message) })
+      }
+    }
+  }
+
+  private async launch(child: ChildRun, args: ChildLaunchArgs): Promise<void> {
     const { roleConfig } = args
     // 在启动前关联，首个请求和后续请求都读取父会话当前状态。
     this.deps.interactions?.inheritAutoMode(child.childSessionId, args.parentSessionId)
@@ -565,6 +930,7 @@ export class DelegationService {
         return
       }
       child.status = 'running'
+      this.updateRecent(child, 'running')
       this.updateBatchChild(child.parentRunId, child.childSessionId, {
         childRunId: runId,
         status: 'running',
@@ -657,15 +1023,25 @@ export class DelegationService {
       delivery?: DelegationDelivery
     } = {},
   ): void {
-    if (child.status === 'done' || child.status === 'failed' || child.status === 'stopped') return
-    if (child.status === 'timeout') return
+    if (
+      child.status === 'done' ||
+      child.status === 'failed' ||
+      child.status === 'stopped' ||
+      child.status === 'timeout' ||
+      child.status === 'blocked'
+    ) {
+      return
+    }
     child.status = status
     child.finishedAt = this.now()
     if (fields.output !== undefined) child.output = fields.output
     if (fields.diagnostic !== undefined) child.diagnostic = fields.diagnostic
     if (fields.outcome !== undefined) child.outcome = fields.outcome
-    const settledStatus =
-      status === 'starting' || status === 'running' ? 'failed' : status
+    const normalizedStatus: 'done' | 'failed' | 'stopped' | 'timeout' | 'blocked' =
+      status === 'starting' || status === 'queued' || status === 'running'
+        ? 'failed'
+        : status
+    const settledStatus = normalizedStatus
     const delivery =
       fields.delivery ??
       evaluateChildDelivery({
@@ -689,19 +1065,40 @@ export class DelegationService {
       ...(child.finishedAt !== undefined ? { finishedAt: child.finishedAt } : {}),
       durationMs: Math.max(0, (child.finishedAt ?? this.now()) - child.startedAt),
       truncated: child.outputTruncated,
+      ...(child.queueWaitMs !== undefined ? { queueWaitMs: child.queueWaitMs } : {}),
+      ...(child.queueReason ? { queueReason: child.queueReason } : {}),
+      ...(child.blockedReason ? { blockedReason: child.blockedReason } : {}),
     })
-    child.resolve({
-      childSessionId: child.childSessionId,
-      title: child.title,
-      status: settledStatus,
-      output: child.output ?? '',
-      durationMs: Math.max(0, child.finishedAt - child.startedAt),
-      ...(child.diagnostic ? { diagnostic: child.diagnostic } : {}),
-      ...(child.outcome ? { outcome: child.outcome } : {}),
-      role: child.role,
-      delivery,
-      ...(child.usage ? { usage: child.usage } : {}),
-    })
+    // 先让排队中的同一子任务退出等待，再释放运行槽位（幂等）。
+    this.governor.cancelQueued(child.childSessionId, 'settled-before-start')
+    if (this.governor.isActive(child.childSessionId)) this.governor.release(child.childSessionId)
+    this.updateRecent(
+      child,
+      child.status === 'done'
+        ? 'done'
+        : child.status === 'blocked'
+          ? 'blocked'
+          : child.status === 'failed'
+            ? 'failed'
+            : 'cancelled',
+    )
+    if (child.childSessionId) {
+      child.resolve({
+        childSessionId: child.childSessionId,
+        title: child.title,
+        status: settledStatus,
+        output: child.output ?? '',
+        durationMs: Math.max(0, child.finishedAt - child.startedAt),
+        ...(child.diagnostic ? { diagnostic: child.diagnostic } : {}),
+        ...(child.outcome ? { outcome: child.outcome } : {}),
+        role: child.role,
+        delivery,
+        ...(child.usage ? { usage: child.usage } : {}),
+        taskId: child.taskId,
+        ...(child.queueWaitMs !== undefined ? { queueWaitMs: child.queueWaitMs } : {}),
+        ...(child.blockedReason ? { blockedReason: child.blockedReason } : {}),
+      })
+    }
     // 落定后释放子任务记录：否则 children / byParentRun 随运行次数无限增长，
     // 关闭会话或进程退出后也留着旧 runId。父会话已拿到 outcome，无需再保留。
     this.children.delete(child.childSessionId)
@@ -798,11 +1195,22 @@ export class DelegationService {
     }
   }
 
-  /** 仍在启动/运行中的子会话数量（资源释放与测试诊断用）。 */
+  /** 仍在排队/启动/运行中的子会话数量（资源释放、孤儿任务与测试诊断用）。 */
   activeChildCount(): number {
     let count = 0
     for (const child of this.children.values()) {
-      if (child.status === 'starting' || child.status === 'running') count += 1
+      if (child.status === 'queued' || child.status === 'starting' || child.status === 'running') {
+        count += 1
+      }
+    }
+    return count
+  }
+
+  /** 仍在等待依赖/并发资源的排队子任务数量。 */
+  queuedChildCount(): number {
+    let count = 0
+    for (const child of this.children.values()) {
+      if (child.status === 'queued') count += 1
     }
     return count
   }
@@ -830,7 +1238,16 @@ export class DelegationService {
       for (const childId of ids ?? []) {
         const child = this.children.get(childId)
         if (!child) continue
-        if (child.status !== 'running' && child.status !== 'starting') continue
+        if (
+          child.status !== 'running' &&
+          child.status !== 'starting' &&
+          child.status !== 'queued'
+        ) {
+          continue
+        }
+        if (child.status === 'queued') {
+          this.governor.cancelQueued(child.childSessionId, 'batch-timeout')
+        }
         if (child.runId) void this.deps.runtime.cancelRun(child.runId).catch(() => undefined)
         this.settle(child, 'timeout', {
           diagnostic: sanitizeDiagnostic(

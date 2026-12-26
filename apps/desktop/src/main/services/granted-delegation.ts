@@ -48,7 +48,8 @@ function isDelegationOutcome(value: unknown): value is DelegationOutcome {
     (item.status === 'done' ||
       item.status === 'failed' ||
       item.status === 'stopped' ||
-      item.status === 'timeout') &&
+      item.status === 'timeout' ||
+      item.status === 'blocked') &&
     typeof item.output === 'string' &&
     typeof item.durationMs === 'number' &&
     (item.diagnostic === undefined || typeof item.diagnostic === 'string') &&
@@ -117,13 +118,21 @@ export function createDelegationTools(
             ? '超时'
             : outcome.status === 'stopped'
               ? '已停止'
-              : '失败'
+              : outcome.status === 'blocked'
+                ? '已阻塞'
+                : '失败'
       const seconds = (outcome.durationMs / 1000).toFixed(1)
       const roleLabel = outcome.role ? `，角色 ${DELEGATION_ROLE_LABELS[outcome.role]}` : ''
       const deliveryLabel = outcome.delivery
         ? `，交付 ${deliveryStatusLabel(outcome.delivery.status)}`
         : ''
-      const head = `【${index + 1}】${outcome.title}（运行${statusLabel}${deliveryLabel}${roleLabel}，耗时 ${seconds} 秒，子会话 ${outcome.childSessionId || '未创建'}）`
+      const queueNote =
+        outcome.queueWaitMs && outcome.queueWaitMs > 0
+          ? `，排队 ${(outcome.queueWaitMs / 1000).toFixed(1)} 秒`
+          : ''
+      const blockedNote = outcome.blockedReason ? `，阻塞原因：${outcome.blockedReason}` : ''
+      const dedupNote = outcome.deduplicatedFrom ? `，复用子会话 ${outcome.deduplicatedFrom}` : ''
+      const head = `【${index + 1}】${outcome.title}（运行${statusLabel}${deliveryLabel}${roleLabel}${queueNote}${blockedNote}${dedupNote}，耗时 ${seconds} 秒，子会话 ${outcome.childSessionId || '未创建'}）`
       const body = outcome.output.trim() || '（没有产出文字结论）'
       // The diagnostic explains a stop the child could not explain itself. It is
       // kept apart from the output so the parent does not mistake a host-side
@@ -203,6 +212,10 @@ export function createDelegationTools(
     expectedFiles?: unknown
     changedFiles?: unknown
     requireReadOnly?: unknown
+    taskId?: unknown
+    dependsOn?: unknown
+    readPaths?: unknown
+    writePaths?: unknown
   }
 
   function toTask(item: TaskParam): DelegationTask | null {
@@ -219,12 +232,25 @@ export function createDelegationTools(
       if (files.length > 0) acceptance.changedFiles = files
     }
     if (typeof item.requireReadOnly === 'boolean') acceptance.requireReadOnly = item.requireReadOnly
+    const pathList = (value: unknown): string[] =>
+      Array.isArray(value)
+        ? value.map((entry) => String(entry).trim()).filter(Boolean).slice(0, 32)
+        : []
+    const dependsOn = Array.isArray(item.dependsOn)
+      ? item.dependsOn.map((entry) => String(entry).trim()).filter(Boolean).slice(0, 16)
+      : []
+    const readPaths = pathList(item.readPaths)
+    const writePaths = pathList(item.writePaths)
     return {
       task: taskText,
       ...(typeof item.title === 'string' && item.title.trim() ? { title: item.title.trim() } : {}),
       ...(typeof item.expectedOutput === 'string' && item.expectedOutput.trim()
         ? { expectedOutput: item.expectedOutput.trim() }
         : {}),
+      ...(typeof item.taskId === 'string' && item.taskId.trim() ? { taskId: item.taskId.trim() } : {}),
+      ...(dependsOn.length > 0 ? { dependsOn } : {}),
+      ...(readPaths.length > 0 ? { readPaths } : {}),
+      ...(writePaths.length > 0 ? { writePaths } : {}),
       ...(role ? { role } : {}),
       ...(Object.keys(acceptance).length > 0 ? { acceptance } : {}),
     }
@@ -256,29 +282,45 @@ export function createDelegationTools(
     }
   }
 
+  const roleSchema = Type.Optional(
+    Type.Union([
+      Type.Literal('general'),
+      Type.Literal('explore'),
+      Type.Literal('implement'),
+      Type.Literal('verify'),
+    ]),
+  )
+  const pathHintFields = {
+    readPaths: Type.Optional(Type.Array(Type.String())),
+    writePaths: Type.Optional(Type.Array(Type.String())),
+  }
+  const sharedFields = {
+    title: Type.Optional(Type.String()),
+    expectedOutput: Type.Optional(Type.String({ description: '期望产出' })),
+    role: roleSchema,
+  }
+  const batchFields = {
+    ...sharedFields,
+    ...pathHintFields,
+    taskId: Type.Optional(Type.String()),
+    dependsOn: Type.Optional(Type.Array(Type.String())),
+  }
+
+  const delegationGuide = '适合独立调查/实现、审查验证、较大可划分任务；不适合简单问答/单文件小改/一次搜索/重复工作。'
+
   return [
     pi.defineTool({
       name: 'delegate_agent',
       label: '派发子会话',
       description:
-        '把独立子任务派发给真实子会话并等结论摘要（自包含任务；不要用于单文件阅读或一句话结论）。',
-      promptSnippet: 'delegate_agent(task, title?, expectedOutput?, role?) — 派发子会话',
+        '把单个独立子任务派发给真实子会话并等结论摘要（自包含任务）。' +
+        delegationGuide,
+      promptSnippet: 'delegate_agent(task, role?, title?, expectedOutput?, taskId?, readPaths?, writePaths?) — 派发单个子会话',
       parameters: Type.Object({
         task: Type.String({
           description: '子任务说明（自包含：目标/范围/禁止事项）',
         }),
-        title: Type.Optional(Type.String()),
-        expectedOutput: Type.Optional(
-          Type.String({ description: '期望产出' }),
-        ),
-        role: Type.Optional(
-          Type.Union([
-            Type.Literal('general'),
-            Type.Literal('explore'),
-            Type.Literal('implement'),
-            Type.Literal('verify'),
-          ]),
-        ),
+        ...sharedFields,
       }),
       async execute(_toolCallId, params): Promise<DelegationToolResult> {
         const task = toTask(params as TaskParam)
@@ -291,26 +333,18 @@ export function createDelegationTools(
     pi.defineTool({
       name: 'delegate_agents',
       label: '批量派发子会话',
-      description: '并行派发 1-4 个独立子任务给子会话，全部结束后返回摘要；仅用于互不依赖任务。',
-      promptSnippet: 'delegate_agents(tasks[]) — 并行派发子任务并取回摘要',
+      description:
+        '派发 1-4 个互相独立的子任务给子会话，全部结束后返回摘要；互不依赖任务并行执行，' +
+        '声明 dependsOn 时前置成功后才启动；声明 readPaths/writePaths 时冲突任务会排队避免同时写入。' +
+        delegationGuide,
+      promptSnippet: 'delegate_agents(tasks[]) — 并行派发子任务并取回摘要（支持 taskId/dependsOn/readPaths/writePaths）',
       parameters: Type.Object({
         tasks: Type.Array(
           Type.Object({
             task: Type.String({
               description: '子任务说明（自包含：目标/范围/禁止事项）',
             }),
-            title: Type.Optional(Type.String()),
-            expectedOutput: Type.Optional(
-              Type.String({ description: '期望产出' }),
-            ),
-            role: Type.Optional(
-              Type.Union([
-                Type.Literal('general'),
-                Type.Literal('explore'),
-                Type.Literal('implement'),
-                Type.Literal('verify'),
-              ]),
-            ),
+            ...batchFields,
           }),
           { minItems: 1, maxItems: 4 },
         ),

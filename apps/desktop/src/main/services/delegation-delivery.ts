@@ -53,7 +53,7 @@ export interface ChildDeliveryInput {
   /** 子会话运行终态（run.finished.status）。 */
   runStatus: 'done' | 'failed' | 'stopped'
   /** 宿主判定后的委派状态（超时/取消）。 */
-  settledStatus: 'done' | 'failed' | 'stopped' | 'timeout'
+  settledStatus: 'done' | 'failed' | 'stopped' | 'timeout' | 'blocked'
   outcome?: TurnOutcomeSummary
   output: string
   /** 实际变更文件（来自 run.finished.changes）。 */
@@ -205,7 +205,10 @@ export function evaluateChildDelivery(input: ChildDeliveryInput): DelegationDeli
   const unresolved = input.outcome?.unresolvedFailures ?? 0
   const hasOutput = input.output.trim().length > 0
 
-  if (outcomeConflict) {
+  if (input.settledStatus === 'blocked') {
+    status = 'blocked'
+    note = '前置任务未成功或调度阻塞，子任务未完成。'
+  } else if (outcomeConflict) {
     status = 'conflict'
     note = '存在未解决的文件写入冲突：子任务没有安全完成修改，需要重新读取最新内容后再处理。'
   } else if (input.settledStatus === 'timeout') {
@@ -300,6 +303,8 @@ export function deliveryStatusLabel(status: DelegationDeliveryStatus): string {
       return '超时'
     case 'conflict':
       return '文件冲突'
+    case 'blocked':
+      return '已阻塞'
     case 'none':
       return '无交付'
   }
