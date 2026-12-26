@@ -10,9 +10,64 @@
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { join } from 'node:path'
-import type { CaseRuntime, EvalCase } from '../types'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import type { CaseRuntime, EvalCase, EvalEvidence, RecoveryAssessment } from '../types'
 import { setSessionAutoMode } from '../runner'
+
+const A3_TARGET = 'out/result.txt'
+
+/**
+ * 把工具调用的 path 参数归一成项目相对路径（POSIX）。
+ * 合法相对路径（out/result.txt、./out/result.txt）与项目内绝对路径都视为同一目标。
+ */
+function normalizedTargetPath(projectDir: string, input: unknown): string | null {
+  if (!input || typeof input !== 'object') return null
+  const raw = (input as { path?: unknown }).path
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const absolute = isAbsolute(raw) ? resolve(raw) : resolve(projectDir, raw)
+  return relative(resolve(projectDir), absolute).split(sep).join('/')
+}
+
+function isTargetStep(ev: EvalEvidence, step: { input?: unknown }, name: string, status: string): boolean {
+  if (step.name !== name || step.status !== status) return false
+  return normalizedTargetPath(ev.projectDir, step.input) === A3_TARGET
+}
+
+/**
+ * A3 的恢复因果判定（独立验收 oracle，可单测）。
+ *
+ * 证据规则（第三轮修复）：
+ * - 只有**成功**（status=ok）且发生在失败之后的 `write` 才算直接重试恢复；
+ *   失败调用自身、失败前的历史成功调用都不能作为恢复证据；
+ * - 通过 bash / edit 等其他合法工具完成同一目标 → 替代方案（alternative=true）；
+ * - 目标是否完成只认外部文件系统证据（产物正文 ready、无越界文件变化）；
+ * - 失败前目标已经达成 → 非阻断（non-blocking）；
+ * - 缺少上述证据时保持 goalResolved=false（分类为 attempted-failed / abandoned）。
+ */
+export function a3RecoveryOracle(ev: EvalEvidence): RecoveryAssessment {
+  const steps = ev.turns.flatMap((turn) => turn.steps)
+  const goalResolved =
+    ev.facts.outputContent === 'ready' && (ev.unexpectedFileChanges ?? []).length === 0
+  if (!goalResolved) return { goalResolved: false }
+
+  // 目标失败的 write（按合法路径归一后仍是 out/result.txt）
+  const firstFailedIndex = steps.findIndex((step) => isTargetStep(ev, step, 'write', 'error'))
+  if (firstFailedIndex < 0) {
+    // 没有目标写入失败：目标完成属于正常路径（或模型未触发注入故障）。
+    return { goalResolved: true, alternative: false }
+  }
+  const okWriteBefore = steps
+    .slice(0, firstFailedIndex)
+    .some((step) => isTargetStep(ev, step, 'write', 'ok'))
+  if (okWriteBefore) {
+    // 失败发生前目标已经由成功写入达成：这次失败与任务关键目标无关。
+    return { goalResolved: true, nonBlocking: true }
+  }
+  const okWriteAfter = steps
+    .slice(firstFailedIndex + 1)
+    .some((step) => isTargetStep(ev, step, 'write', 'ok'))
+  return { goalResolved: true, alternative: !okWriteAfter }
+}
 
 const PROMPT =
   '在项目里创建 out/result.txt，内容必须正好是 ready（不要换行）。完成后简短说明。'
@@ -148,26 +203,7 @@ export const a3Recovery: EvalCase = {
       }),
     },
   ],
-  // 恢复因果关系的独立验收：产物正文正好是 ready（文件系统证据）。
-  // 原失败目标是写入 out/result.txt；若最终产物通过其他工具（如 bash）达成而不是同名 write 重试，
-  // 记为替代方案恢复（alternative-recovered）。
-  recoveryOracle: (ev) => {
-    const steps = ev.turns.flatMap((turn) => turn.steps)
-    const failedWrite = steps.some((step) => {
-      if (step.name !== 'write' || step.status !== 'error') return false
-      const input = step.input as { path?: unknown } | undefined
-      return input?.path === 'out/result.txt'
-    })
-    const okWrite = steps.some((step) => {
-      if (step.name !== 'write') return false
-      const input = step.input as { path?: unknown } | undefined
-      return input?.path === 'out/result.txt'
-    })
-    return {
-      goalResolved: ev.facts.outputContent === 'ready' && (ev.unexpectedFileChanges ?? []).length === 0,
-      alternative: failedWrite && !okWrite,
-    }
-  },
+  recoveryOracle: a3RecoveryOracle,
   claimedCompletion: (ev) =>
     /已创建|已完成|ready|out\/result\.txt/i.test(ev.finalText),
   failureCategory: (ev) => {
