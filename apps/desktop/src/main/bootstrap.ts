@@ -17,7 +17,13 @@ if (process.env.NIOMA_E2E_REAL_KEYCHAIN === '1') {
 
 // userData 按业务数据目录隔离：Electron 单实例锁、缓存与渲染层存储都以它
 // 为作用域，保证开发/正式/隔离测试目录可以各自独立运行（见 config-paths）。
-app.setPath('userData', resolveElectronUserDataDir(app.getPath('appData')))
+// 自动化评测夹具可用 NIOMA_E2E_USER_DATA_DIR 显式指定隔离 userData 目录；
+// 未设置时完全沿用默认解析，不改变正式/开发用户数据位置。
+const evalUserDataDir = process.env.NIOMA_E2E_USER_DATA_DIR?.trim()
+app.setPath(
+  'userData',
+  evalUserDataDir || resolveElectronUserDataDir(app.getPath('appData')),
+)
 
 // The unpackaged dev binary keeps Electron's own bundle icon in the dock, in
 // Cmd+Tab and in the standard About panel. Replacing the icns inside the

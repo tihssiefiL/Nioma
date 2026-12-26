@@ -259,9 +259,16 @@ export function prepareHarness(options: HarnessOptions): Harness {
 
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined) env[key] = value
+    if (value === undefined) continue
+    // 宿主要是本身就跑在 Pi/Nioma 会话里（例如被桌面端 Agent 调用），这些
+    // 变量会把隔离测试的 Agent 指回宿主真实 ~/.nioma 或会话文件；隔离夹具
+    // 必须清掉它们，由被测应用自己设置 PI_CODING_AGENT_DIR。
+    if (key.startsWith('PI_')) continue
+    env[key] = value
   }
   env.NIOMA_HOME = home
+  // Electron userData 也放在隔离 home 内，避免受限环境无法写系统 Application Support。
+  env.NIOMA_E2E_USER_DATA_DIR = join(home, 'electron-user-data')
   // 启动自动查新发现新版会把界面带到「设置 → 关于」，脚本都从对话页出发，这里关掉。
   env.NIOMA_DISABLE_UPDATE_CHECK = '1'
   if (!options.noCredentials) {
@@ -278,9 +285,12 @@ export function prepareHarness(options: HarnessOptions): Harness {
     projects,
     env,
     async launch() {
+      // 受限 CI/沙箱环境（无系统权限初始化 Chromium sandbox）由脚本显式开启；
+      // 普通本地开发与正式运行不设置该环境变量，保持默认沙箱。
+      const isolationArgs = env.NIOMA_E2E_NO_SANDBOX === '1' ? ['--no-sandbox', '--disable-gpu'] : []
       const app = options.exe
         ? await electron.launch({ executablePath: options.exe, env })
-        : await electron.launch({ args: [resolve('apps/desktop/out/main/index.js')], env })
+        : await electron.launch({ args: [...isolationArgs, resolve('apps/desktop/out/main/index.js')], env })
       const page = await app.firstWindow()
       await page.waitForLoadState('domcontentloaded')
       if (options.ready?.selector) {
