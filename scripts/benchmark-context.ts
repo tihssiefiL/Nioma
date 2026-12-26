@@ -26,7 +26,7 @@ import { readonlyChildToolPolicy } from '../apps/desktop/src/main/services/child
 import { parseOutDir } from './lib/cli-out'
 import { buildRealToolSet, syntheticMcpTools, toAnalysisToolDefinitions } from './lib/real-tools'
 
-const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round7'
+const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round8'
 
 interface Scenario {
   id: string
@@ -641,7 +641,7 @@ function main(): void {
   const git = readGitHead()
   const meta = {
     version: 2,
-    round: 7,
+    round: 8,
     git,
     startedAt,
     finishedAt: new Date().toISOString(),

@@ -25,7 +25,7 @@ import { parseOutDir } from './lib/cli-out'
 import { buildRealToolSet } from './lib/real-tools'
 import { readonlyChildToolPolicy } from '../apps/desktop/src/main/services/child-session-policy'
 
-const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round7'
+const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round8'
 const TINY_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC'
 const MCP_SERVER_PATH = resolve('scripts/fixtures/mcp-eval-server.ts')
@@ -1199,7 +1199,7 @@ async function main(): Promise<void> {
   const build = computeBuildDigest(process.cwd())
   const meta = {
     version: 1,
-    round: 7,
+    round: 8,
     git,
     startedAt,
     finishedAt: new Date().toISOString(),
