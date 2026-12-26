@@ -40,3 +40,18 @@ it('follows streaming text until scrolled up and resumes at the bottom', () => {
   rerender(block('abcd'))
   expect(node.scrollTop).toBe(600)
 })
+
+it('大型工具输出先挂载预览并保留分页加载完整内容入口', () => {
+  const output = 'x'.repeat(100_000)
+  const steps = [{ id: 'big', name: 'bash', input: { command: 'cat big.log' }, status: 'ok' as const, output }]
+  const { container, getByText } = render(<ToolStepsBlock streaming={false} steps={steps} />)
+  const header = container.querySelector('.steps-header')!
+  fireEvent.click(header)
+  const pre = container.querySelector('.step-output')!
+  expect(pre.textContent?.length).toBe(64 * 1024)
+  expect(container.querySelector('.step-output-more')?.textContent).toContain('100,000')
+  expect(container.querySelector('.step-output-copy')?.textContent).toContain('复制完整内容')
+  fireEvent.click(getByText(/再显示/))
+  expect(container.querySelector('.step-output')?.textContent?.length).toBe(100_000)
+  expect(container.querySelector('.step-output-more')).toBeNull()
+})

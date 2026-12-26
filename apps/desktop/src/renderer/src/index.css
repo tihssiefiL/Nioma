@@ -1647,6 +1647,16 @@ button.danger:hover {
 }
 
 /* 保留正文 DOM 供搜索、选区和轮次跳转使用。首次实测后由浏览器记住最新高度。 */
+.history-more {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 10px;
+}
+
+.history-more-button {
+  font-size: 12px;
+}
+
 .messages > .message.measured-history {
   content-visibility: auto;
   contain-intrinsic-block-size: auto var(--message-height);
@@ -3342,6 +3352,21 @@ button.ghost:hover {
   word-break: break-word;
   max-height: 160px;
   overflow: auto;
+}
+
+.step-output-more {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.step-output-more .ghost {
+  font-size: 11px;
+  padding: 2px 8px;
 }
 
 /* 工具产出的截图缩略图：点开进侧栏预览，不把 base64 塞进对话正文。 */

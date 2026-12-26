@@ -21,8 +21,10 @@ import {
   createBenchEnvironment,
   createMockProvider,
   environmentInfo,
+  instrumentPoll,
   launchBenchApp,
   percentile,
+  readPollStats,
   readProcessMetrics,
   readRenderMetrics,
   summarize,
@@ -139,6 +141,17 @@ async function waitForMessages(page: Page, count: number, timeout = 60_000): Pro
   await page.waitForFunction(
     (expected) => document.querySelectorAll('.message').length >= expected,
     count,
+    { timeout },
+  )
+}
+
+async function waitLastAssistant(page: Page, marker: string, timeout = 90_000): Promise<void> {
+  await page.waitForFunction(
+    (expected) => {
+      const nodes = [...document.querySelectorAll('.message.assistant .message-text')]
+      return nodes.length > 0 && (nodes[nodes.length - 1]?.textContent ?? '').includes(expected)
+    },
+    marker,
     { timeout },
   )
 }
@@ -352,8 +365,10 @@ async function scrollMessages(page: Page): Promise<{ frameP50: number; frameP95:
     let last = performance.now()
     const max = Math.max(0, container.scrollHeight - container.clientHeight)
     const steps = 40
+    // 在已挂载窗口内往返滚动，避免触发「上滑到顶自动加载更早消息」改变测量对象。
     for (let i = 0; i <= steps; i += 1) {
-      container.scrollTop = (max * i) / steps
+      const progress = i <= steps / 2 ? i / (steps / 2) : 1 - (i - steps / 2) / (steps / 2)
+      container.scrollTop = Math.max(48, max * progress)
       await new Promise<void>((resolveFrame) => {
         requestAnimationFrame((now) => {
           frames.push(now - last)
@@ -381,6 +396,7 @@ async function runStartup(options: CliOptions): Promise<Record<string, unknown>>
     env: () => BenchEnvironment
     warm?: boolean
     expectMessages?: number
+    expectMarker?: string
   }> = [
     {
       id: 'cold-empty-project',
@@ -400,7 +416,7 @@ async function runStartup(options: CliOptions): Promise<Record<string, unknown>>
           sessions: [{ id: 'bench-history', title: '历史会话', updatedOffset: 1000, turns: 100 }],
           activeSessionId: 'bench-history',
         }),
-      expectMessages: 200,
+      expectMarker: '第 99 轮',
     },
     {
       id: 'warm-history-200',
@@ -411,7 +427,7 @@ async function runStartup(options: CliOptions): Promise<Record<string, unknown>>
           sessions: [{ id: 'bench-warm', title: '暖启动历史会话', updatedOffset: 1000, turns: 100 }],
           activeSessionId: 'bench-warm',
         }),
-      expectMessages: 200,
+      expectMarker: '第 99 轮',
     },
     {
       id: 'cold-many-sessions-100',
@@ -426,7 +442,7 @@ async function runStartup(options: CliOptions): Promise<Record<string, unknown>>
           })),
           activeSessionId: 'bench-many-0',
         }),
-      expectMessages: 10,
+      expectMarker: '第 4 轮',
     },
   ]
   const results: Record<string, unknown> = {}
@@ -437,10 +453,15 @@ async function runStartup(options: CliOptions): Promise<Record<string, unknown>>
       let app: ElectronApplication | null = null
       try {
         if (scenario.warm) {
-          const warm = await launchBenchApp(env, { expectMessages: scenario.expectMessages, interactiveCheck: false })
+          const warm = await launchBenchApp(env, {
+            ...(scenario.expectMarker ? { expectMarker: scenario.expectMarker } : {}),
+            expectMessages: scenario.expectMessages,
+            interactiveCheck: false,
+          })
           await closeApp(warm.app)
         }
         const launched = await launchBenchApp(env, {
+          ...(scenario.expectMarker ? { expectMarker: scenario.expectMarker } : {}),
           expectMessages: scenario.expectMessages,
           interactiveCheck: true,
         })
@@ -462,6 +483,8 @@ async function runStartup(options: CliOptions): Promise<Record<string, unknown>>
           heapTotalMB: render.heapTotal === null ? null : round(render.heapTotal / 1024 / 1024, 2),
           mainRssMB: round(proc.mainRss / 1024 / 1024, 2),
           rendererRssMB: round(proc.rendererRss / 1024 / 1024, 2),
+        utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
+          utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
           rendererCpuPercent: proc.rendererCpuPercent,
         })
       } finally {
@@ -537,7 +560,7 @@ async function runChat(options: CliOptions, provider: MockProvider): Promise<Rec
         collectors.start?.call(collectors)
         const t0 = performance.now()
         await page.locator(`.session-name[title*="长会话 ${messageCount}"]`).first().click()
-        await waitForMessages(page, messageCount, 120_000)
+        await waitLastAssistant(page, `第 ${turns - 1} 轮`, 120_000)
         const loadMs = performance.now() - t0
         await page.waitForTimeout(300)
         const afterOpen = await readRenderMetrics(page)
@@ -552,12 +575,35 @@ async function runChat(options: CliOptions, provider: MockProvider): Promise<Rec
         const afterNew = await readRenderMetrics(page)
         const newCount = await page.locator('.message').count()
         await collectors.stop()
+        // 验证分批历史可加载更早内容（首屏只挂载最近一批；完整数据仍保留在会话日志）
+        const moreButton = page.locator('.history-more-button')
+        const hiddenBefore = (await moreButton.count()) > 0 ? (await moreButton.innerText()) : null
+        let loadEarlierMs: number | null = null
+        let messagesAfterLoadEarlier = afterNew.messages
+        let allLoadedMs: number | null = null
+        if ((await moreButton.count()) > 0) {
+          const tEarlier = performance.now()
+          await moreButton.first().click()
+          await page.waitForTimeout(120)
+          loadEarlierMs = performance.now() - tEarlier
+          messagesAfterLoadEarlier = await page.locator('.message').count()
+          if (messageCount <= 500) {
+            const tAll = performance.now()
+            for (let i = 0; i < 20 && (await moreButton.count()) > 0; i += 1) {
+              await moreButton.first().click()
+              await page.waitForTimeout(40)
+            }
+            allLoadedMs = performance.now() - tAll
+          }
+        }
+        const messagesAfterLoadAll = await page.locator('.message').count()
         // 切回起始会话，测量非活动缓存/卸载
         await page.locator('.session-name[title*="起始会话"]').first().click()
         await page.waitForTimeout(250)
         const afterSwitch = await readRenderMetrics(page)
         samples.push({
           messageCount,
+          expectedMessageCount: messageCount,
           loadMs: round(loadMs),
           firstTextMs: collect.firstTextMs === null ? null : round(collect.firstTextMs),
           domNodesAfterOpen: afterOpen.domNodes,
@@ -579,6 +625,11 @@ async function runChat(options: CliOptions, provider: MockProvider): Promise<Rec
           scrollFrameMax: round(scroll.frameMax),
           newMessageMs: round(newMessageMs),
           newMessageAdded: newCount - beforeCount,
+          hiddenHistoryLabel: hiddenBefore,
+          loadEarlierMs: loadEarlierMs === null ? null : round(loadEarlierMs),
+          messagesAfterLoadEarlier,
+          allLoadedMs: allLoadedMs === null ? null : round(allLoadedMs),
+          messagesAfterLoadAll,
           domNodesAfterSwitchAway: afterSwitch.domNodes,
           messagesAfterSwitchAway: afterSwitch.messages,
         })
@@ -754,6 +805,7 @@ async function runStream(options: CliOptions, provider: MockProvider): Promise<R
         const launched = await launchBenchApp(env, { expectMessages: 20 })
         app = launched.app
         const page = launched.page
+        await instrumentPoll(page)
         const collectors = await installCollectors(page)
         await collectors.start()
         const before = await readRenderMetrics(page)
@@ -780,6 +832,7 @@ async function runStream(options: CliOptions, provider: MockProvider): Promise<R
         const collect = await collectors.read()
         await collectors.stop()
         const after = await readRenderMetrics(page)
+        const pollStats = await readPollStats(page)
         const proc = await readProcessMetrics(app)
         // 从会话日志核对最终文本（持久化一致性），取消场景核对不崩溃且状态为 stopped
         const persisted = await page.evaluate(async () => {
@@ -815,7 +868,11 @@ async function runStream(options: CliOptions, provider: MockProvider): Promise<R
           heapUsedAfterMB: after.heapUsed === null ? null : round(after.heapUsed / 1024 / 1024, 2),
           mainRssMB: round(proc.mainRss / 1024 / 1024, 2),
           rendererRssMB: round(proc.rendererRss / 1024 / 1024, 2),
+        utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
+          utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
           toolCalls,
+          pollBatches: pollStats?.installed ? pollStats.polls : null,
+          pollEvents: pollStats?.installed ? pollStats.events : null,
           status: last?.status ?? 'missing',
         })
       } catch (error) {
@@ -950,7 +1007,7 @@ async function runInput(options: CliOptions, provider: MockProvider): Promise<Re
     }
   })
   try {
-    const launched = await launchBenchApp(env, { expectMessages: 200 })
+    const launched = await launchBenchApp(env, { expectMarker: '第 99 轮' })
     app = launched.app
     const page = launched.page
     await installInputTracker(page)
@@ -1076,7 +1133,7 @@ async function runSession(options: CliOptions): Promise<Record<string, unknown>>
       })
       let app: ElectronApplication | null = null
       try {
-        const launched = await launchBenchApp(env, { expectMessages: 200 })
+        const launched = await launchBenchApp(env, { expectMarker: '第 99 轮' })
         app = launched.app
         const page = launched.page
         const listMetrics = await page.evaluate(() => ({
@@ -1090,7 +1147,7 @@ async function runSession(options: CliOptions): Promise<Record<string, unknown>>
           const title = target === 'bench-sess-1' ? '会话列表 1' : '会话列表 0'
           const t = performance.now()
           await page.locator(`.session-name[title*="${title}"]`).first().click()
-          await waitForMessages(page, 200, 30_000)
+          await waitLastAssistant(page, '第 99 轮', 30_000)
           switchTimes.push(performance.now() - t)
         }
         // 快速来回切换后最终显示目标 B，检查无串话
@@ -1098,7 +1155,7 @@ async function runSession(options: CliOptions): Promise<Record<string, unknown>>
           await page.locator('.session-name[title*="会话列表 0"]').first().click()
           await page.locator('.session-name[title*="会话列表 1"]').first().click()
         }
-        await waitForMessages(page, 200, 30_000)
+        await waitLastAssistant(page, '第 99 轮', 30_000)
         await page.waitForTimeout(250)
         const after = await readRenderMetrics(page)
         const proc = await readProcessMetrics(app)
@@ -1120,6 +1177,8 @@ async function runSession(options: CliOptions): Promise<Record<string, unknown>>
           heapUsedMB: after.heapUsed === null ? null : round(after.heapUsed / 1024 / 1024, 2),
           mainRssMB: round(proc.mainRss / 1024 / 1024, 2),
           rendererRssMB: round(proc.rendererRss / 1024 / 1024, 2),
+        utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
+          utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
         })
       } finally {
         await closeApp(app)
@@ -1141,29 +1200,38 @@ async function runSession(options: CliOptions): Promise<Record<string, unknown>>
 // ---------------------------------------------------------------------------
 
 async function runMarkdown(options: CliOptions): Promise<Record<string, unknown>> {
-  const scenarios: Array<{ id: string; build: (index: number) => Parameters<typeof buildAssistantText>[0] & Record<string, unknown>; turns: number }> = [
-    { id: 'M1-1000-lines-code', turns: 1, build: () => ({ index: 0, codeLines: 1000 }) },
-    { id: 'M2-5000-lines-code', turns: 1, build: () => ({ index: 0, codeLines: 5000 }) },
+  const scenarios: Array<{
+    id: string
+    build: (index: number) => Parameters<typeof buildAssistantText>[0] & Record<string, unknown>
+    turns: number
+    marker: string
+  }> = [
+    { id: 'M1-1000-lines-code', turns: 1, build: () => ({ index: 0, codeLines: 1000 }), marker: '代码审查 0' },
+    { id: 'M2-5000-lines-code', turns: 1, build: () => ({ index: 0, codeLines: 5000 }), marker: '代码审查 0' },
     {
       id: 'M3-many-code-blocks',
       turns: 20,
       build: (index) => ({ index, codeLines: 200 }),
+      marker: '代码审查 19',
     },
-    { id: 'M4-large-table', turns: 1, build: () => ({ index: 0, tableRows: 300 }) },
+    { id: 'M4-large-table', turns: 1, build: () => ({ index: 0, tableRows: 300 }), marker: '大表格 0' },
     {
       id: 'M5-1MB-tool-output',
       turns: 1,
       build: () => ({ index: 0, toolOutputBytes: 1024 * 1024, stepCount: 1 }),
+      marker: '第 0 轮',
     },
     {
       id: 'M6-5MB-log-stress',
       turns: 1,
       build: () => ({ index: 0, toolOutputBytes: 5 * 1024 * 1024, stepCount: 1 }),
+      marker: '第 0 轮',
     },
     {
       id: 'M7-many-collapsed-tool-cards',
       turns: 100,
       build: (index) => ({ index, stepCount: 5, mixed: true }),
+      marker: '第 99 轮',
     },
   ]
   const results: Record<string, unknown> = {}
@@ -1193,7 +1261,7 @@ async function runMarkdown(options: CliOptions): Promise<Record<string, unknown>
         const collectors = await installCollectors(page)
         const t0 = performance.now()
         await page.locator('.session-name[title*="Markdown 目标"]').first().click()
-        await waitForMessages(page, scenario.turns * 2, 120_000)
+        await waitLastAssistant(page, scenario.marker, 120_000)
         const openMs = performance.now() - t0
         await page.waitForTimeout(250)
         const metrics = await readRenderMetrics(page)
@@ -1271,7 +1339,7 @@ async function runMemory(options: CliOptions, provider: MockProvider): Promise<R
   const samples: Array<Record<string, unknown>> = []
   const results: Record<string, unknown> = {}
   try {
-    const launched = await launchBenchApp(env, { expectMessages: 300 })
+    const launched = await launchBenchApp(env, { expectMarker: '第 149 轮' })
     app = launched.app
     const page = launched.page
     const deadline = performance.now() + options.durationSec * 1000
@@ -1288,6 +1356,7 @@ async function runMemory(options: CliOptions, provider: MockProvider): Promise<R
         mainRssMB: round(proc.mainRss / 1024 / 1024, 2),
         mainHeapMB: round(proc.mainHeapUsed / 1024 / 1024, 2),
         rendererRssMB: round(proc.rendererRss / 1024 / 1024, 2),
+        utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
         rendererCpuPercent: proc.rendererCpuPercent,
       })
     }

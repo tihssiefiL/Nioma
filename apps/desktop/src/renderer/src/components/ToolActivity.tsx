@@ -66,46 +66,106 @@ export function ToolStepsBlock({
       {open ? (
         <ol className="steps-list">
           {steps.map((step) => (
-            <li key={step.id} className={`step-item ${step.status}`}>
-              <div className="step-line">
-                <span className="step-name">
-                  <ToolIcon name={step.name} />
-                  {step.name}
-                </span>
-                <span className="step-input" title={toolInputSummary(step)}>
-                  {toolInputSummary(step)}
-                </span>
-                <span className={`step-status ${step.status}`}>
-                  {toolStatusLabel(step.status)}
-                </span>
-                {typeof step.durationMs === 'number' ? (
-                  <span className="step-duration">{step.durationMs}ms</span>
-                ) : null}
-              </div>
-              {step.output ? <pre className="step-output">{step.output}</pre> : null}
-              {/*
-                截图缩略图：走 nioma-media:// 从会话生成目录加载，
-                不把 base64 写进对话正文（那会永久占上下文并每轮重发）。
-              */}
-              {step.file && sessionId ? (
-                <button
-                  type="button"
-                  className="step-thumb"
-                  onClick={() => onOpenFile?.(step.file as string)}
-                  title="在预览面板中打开"
-                >
-                  <img
-                    src={mediaUrlForGenerated(sessionId, step.file)}
-                    alt={`${step.name} 产出 ${step.file}`}
-                    loading="lazy"
-                  />
-                </button>
-              ) : null}
-            </li>
+            <ToolStepItem
+              key={step.id}
+              step={step}
+              sessionId={sessionId}
+              onOpenFile={onOpenFile}
+            />
           ))}
         </ol>
       ) : null}
     </div>
+  )
+}
+
+/** 单个工具步骤：大型输出只挂载有限字符，完整内容仍保留在状态里并可按需分页/复制。 */
+const STEP_OUTPUT_FIRST_CHARS = 64 * 1024
+const STEP_OUTPUT_PAGE_CHARS = 128 * 1024
+
+function ToolStepItem({
+  step,
+  sessionId,
+  onOpenFile,
+}: {
+  step: ToolStep
+  sessionId?: string
+  onOpenFile?: (file: string) => void
+}): React.JSX.Element {
+  const [visibleChars, setVisibleChars] = useState(STEP_OUTPUT_FIRST_CHARS)
+  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle')
+  const output = step.output ?? ''
+  const truncated = output.length > visibleChars
+
+  async function copyFullOutput(): Promise<void> {
+    try {
+      await window.nioma.clipboard.write(output)
+      setCopyState('ok')
+    } catch {
+      setCopyState('fail')
+    }
+  }
+
+  return (
+    <li className={`step-item ${step.status}`}>
+      <div className="step-line">
+        <span className="step-name">
+          <ToolIcon name={step.name} />
+          {step.name}
+        </span>
+        <span className="step-input" title={toolInputSummary(step)}>
+          {toolInputSummary(step)}
+        </span>
+        <span className={`step-status ${step.status}`}>
+          {toolStatusLabel(step.status)}
+        </span>
+        {typeof step.durationMs === 'number' ? (
+          <span className="step-duration">{step.durationMs}ms</span>
+        ) : null}
+      </div>
+      {output ? (
+        truncated ? (
+          <>
+            <pre className="step-output">{output.slice(0, visibleChars)}</pre>
+            <div className="step-output-more" role="status">
+              <span>
+                内容较长，已显示前 {visibleChars.toLocaleString()} / {output.length.toLocaleString()} 字符
+              </span>
+              <button
+                type="button"
+                className="ghost step-output-load"
+                onClick={() => setVisibleChars((current) => current + STEP_OUTPUT_PAGE_CHARS)}
+              >
+                再显示 {STEP_OUTPUT_PAGE_CHARS / 1024}K 字符
+              </button>
+              <button
+                type="button"
+                className="ghost step-output-copy"
+                onClick={() => void copyFullOutput()}
+              >
+                {copyState === 'ok' ? '已复制完整内容' : copyState === 'fail' ? '复制失败' : '复制完整内容'}
+              </button>
+            </div>
+          </>
+        ) : (
+          <pre className="step-output">{output}</pre>
+        )
+      ) : null}
+      {step.file && sessionId ? (
+        <button
+          type="button"
+          className="step-thumb"
+          onClick={() => onOpenFile?.(step.file as string)}
+          title="在预览面板中打开"
+        >
+          <img
+            src={mediaUrlForGenerated(sessionId, step.file)}
+            alt={`${step.name} 产出 ${step.file}`}
+            loading="lazy"
+          />
+        </button>
+      ) : null}
+    </li>
   )
 }
 

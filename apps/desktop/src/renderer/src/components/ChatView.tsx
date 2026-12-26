@@ -2,12 +2,16 @@ import { ExecutionDetails } from './ExecutionDetails'
 import { ChatComposer, type ComposerLock } from './ChatComposer'
 import { atomWithStorage } from 'jotai/utils'
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type Dispatch,
+  type MutableRefObject,
+  type SetStateAction,
 } from 'react'
 import { useStore, useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type {
@@ -22,7 +26,7 @@ import type {
   ToolStep,
 } from '@nioma/protocol'
 import { AUTO_ALL_SIGNATURE, clampSelectionQuoteText, MAX_SELECTION_QUOTES, MAX_SELECTION_QUOTE_CHARS, sessionScopeOf } from '@nioma/protocol'
-import { getSessionChat, updateSessionChat, type ChatMessage } from '../atoms/chat-atoms'
+import { getSessionChat, updateSessionChat, type ChatMessage, type ChatStatus } from '../atoms/chat-atoms'
 import { activeChatAtom } from '../atoms/active-chat'
 import { turnQueuesAtom } from '../atoms/turn-queues'
 import {
@@ -104,8 +108,8 @@ import { clampScrollTop, flushScroll, isNearBottom, rememberScrollPosition, scro
 import { formatIpcError } from '../lib/ipc-error'
 import { pushMessage } from '../atoms/message-atoms'
 import { notifyAttachmentsChanged, subscribeAttachmentsChanged } from '../lib/attachments'
-import { flattenTree, mergeMentionTrees, resolveMentions } from '../lib/mentions'
-import { Markdown } from './Markdown'
+import { flattenTree, mergeMentionTrees, resolveMentions, type FlatEntry } from '../lib/mentions'
+import { Markdown, StreamingMarkdown } from './Markdown'
 import { TurnDeliverables, TurnInteractions, statusLabel } from './TurnMeta'
 import { TurnOutcomeBadge } from './TurnOutcomeBadge'
 import { TurnDelegationSummary } from './TurnDelegationSummary'
@@ -132,6 +136,8 @@ import { formatDateTime, formatDurationMs } from '../lib/relative-time'
 
 const EMPTY_MESSAGES: ChatMessage[] = []
 const EMPTY_STEPS: ToolStep[] = []
+/** 长会话首屏只挂载最近一批历史消息；向上滚动或点击按钮按批加载更早内容。 */
+const INITIAL_HISTORY_MESSAGES = 80
 /**
  * 乐观回显的临时轮次号序号。
  *
@@ -149,17 +155,58 @@ export function ChatView(): React.JSX.Element {
   const chat = useAtomValue(activeChatAtom)
   const messages = chat?.messages ?? EMPTY_MESSAGES
   const status = chat?.status ?? 'idle'
+  /**
+   * 流式输出时只有最后一条助手消息在变化：把它与已完成历史分离，历史数组
+   * 引用在增量期间保持不变，历史列表组件因此完全跳过重渲染；已完成消息对象
+   * 由 reducer 保持引用不变，切片只在历史真正变化时更新。
+   */
+  const streamingLast =
+    messages.length > 0 && messages[messages.length - 1]?.status === 'streaming'
+      ? messages[messages.length - 1]!
+      : null
+  const historyCacheRef = useRef<{
+    length: number
+    last: ChatMessage | undefined
+    items: ChatMessage[]
+  }>({ length: -1, last: undefined, items: EMPTY_MESSAGES })
+  let historyMessages = messages
+  if (streamingLast) {
+    const completedLength = messages.length - 1
+    const cache = historyCacheRef.current
+    const lastCompleted = completedLength > 0 ? messages[completedLength - 1] : undefined
+    if (cache.length !== completedLength || cache.last !== lastCompleted) {
+      cache.items = messages.slice(0, completedLength)
+      cache.length = completedLength
+      cache.last = lastCompleted
+    }
+    historyMessages = cache.items
+  }
+  /**
+   * 历史窗口起点：null 表示跟随最新一批（随新消息自动滑动）；数字表示用户
+   * 已加载更早消息后的固定起点（新消息只追加，不挤掉顶部已读内容）。
+   */
+  const [historyStart, setHistoryStart] = useState<number | null>(null)
+  const effectiveStart =
+    historyStart === null
+      ? Math.max(0, historyMessages.length - INITIAL_HISTORY_MESSAGES)
+      : Math.min(Math.max(0, historyStart), historyMessages.length)
+  const visibleHistory = useMemo(
+    () => (effectiveStart === 0 ? historyMessages : historyMessages.slice(effectiveStart)),
+    [historyMessages, effectiveStart],
+  )
+  const hiddenHistoryCount = effectiveStart
   /** 每条消息所属的轮次序号（从 1 开始）；划词引用时随来源一起记下。 */
   const turnNumbers = useMemo(() => {
     const map = new Map<string, number>()
     let ordinal = 0
-    for (const message of messages) {
+    for (const message of historyMessages) {
       if (message.role !== 'user') continue
       ordinal += 1
       if (message.turnId) map.set(message.turnId, ordinal)
     }
     return map
-  }, [messages])
+    // streaming 助手不产生新的用户轮次；历史数组引用在流式期间保持不变。
+  }, [historyMessages])
   /** Manual or automatic summarization: the model is busy rewriting history,
    * so the composer is locked even when the run itself is idle. */
   const compacting = chat?.compacting ?? false
@@ -368,8 +415,8 @@ export function ChatView(): React.JSX.Element {
   const openPreview = useSetAtom(openPreviewTabAtom)
   const setSidePanelCollapsed = useSetAtom(sidePanelCollapsedAtom)
   const setFolder = useSetAtom(folderTargetAtom)
-  const externalTokens = useMemo(() => messages.filter(m => m.role === 'user' && m.text.includes('@"'))
-    .map(m => m.text).join('\n'), [messages])
+  const externalTokens = useMemo(() => historyMessages.filter(m => m.role === 'user' && m.text.includes('@"'))
+    .map(m => m.text).join('\n'), [historyMessages])
   const [external, setExternal] = useState(new Map<string, MessagePath>())
   useEffect(() => {
     setExternal(new Map())
@@ -891,12 +938,39 @@ export function ChatView(): React.JSX.Element {
   // The composer meter shows this conversation's context plus the cache/token
   // split of the last finished turn; the ring restores from the persisted
   // transcript, so it stays right across restarts and compactions.
-  const latestUsage = useMemo(() => [...messages].reverse().find(message => message.usage)?.usage, [messages])
+  const latestUsage = useMemo(() => {
+    for (let index = historyMessages.length - 1; index >= 0; index -= 1) {
+      const usage = historyMessages[index]?.usage
+      if (usage) return usage
+    }
+    return undefined
+  }, [historyMessages])
   // 右上角消息导航的显示条件：开关 + 消息数阈值，都在外观设置里配置。
   const messageNavEnabled = useAtomValue(messageNavEnabledAtom)
   const messageNavMinCount = clampMessageNavMinCount(useAtomValue(messageNavMinCountAtom))
   const scrollRef = useRef<HTMLDivElement>(null)
   const followOutputRef = useRef(true)
+  const pendingHistoryAnchor = useRef<{ top: number; height: number } | null>(null)
+  /** 加载更早一批历史消息并保持当前阅读位置（向上插入不跳动）。 */
+  function loadEarlierHistory(): void {
+    if (effectiveStart <= 0) return
+    const element = scrollRef.current
+    if (element) {
+      pendingHistoryAnchor.current = { top: element.scrollTop, height: element.scrollHeight }
+    }
+    setHistoryStart(Math.max(0, effectiveStart - INITIAL_HISTORY_MESSAGES))
+  }
+  useLayoutEffect(() => {
+    const anchor = pendingHistoryAnchor.current
+    if (!anchor) return
+    pendingHistoryAnchor.current = null
+    const element = scrollRef.current
+    if (!element) return
+    element.scrollTop = Math.max(0, element.scrollHeight - anchor.height + anchor.top)
+  }, [historyStart])
+  useEffect(() => {
+    setHistoryStart(null)
+  }, [activeSessionId])
   /** 已经按记忆定位过的会话：历史是异步到的，定位只能在 loaded 之后做一次。 */
   const restoredSessionRef = useRef<string | null>(null)
   const [showJump, setShowJump] = useState(false)
@@ -954,10 +1028,18 @@ export function ChatView(): React.JSX.Element {
         element.classList.add('turn-focus')
         window.setTimeout(() => element.classList.remove('turn-focus'), 1600)
         setFocusTurn(null)
+        return
+      }
+      const index = historyMessages.findIndex((message) => message.turnId === target)
+      if (index >= 0 && index < effectiveStart) {
+        setHistoryStart(Math.max(0, index - 4))
+      } else if (index >= 0) {
+        // 目标已挂载但当前 DOM 未命中，下一轮 effect 再尝试一次。
+        setHistoryStart((current) => (current === null ? effectiveStart : current))
       }
     }, 80)
     return () => window.clearTimeout(timer)
-  }, [focusTurn, activeSessionId, chat?.loaded, setFocusTurn, messages.length])
+  }, [focusTurn, activeSessionId, chat?.loaded, setFocusTurn, messages.length, historyStart, effectiveStart, historyMessages])
 
   // 执行记录定位：滚到对应助手消息并短暂高亮。与检索跳转分开，检索落到整轮起点，
   // 执行记录对应的是助手那一轮回复；同样只消费一次，读不到就放弃并清空。
@@ -978,10 +1060,15 @@ export function ChatView(): React.JSX.Element {
         element.classList.add('turn-focus')
         window.setTimeout(() => element.classList.remove('turn-focus'), 1600)
         setExecutionAnchor(null)
+        return
+      }
+      const index = historyMessages.findIndex((message) => message.turnId === target)
+      if (index >= 0 && index < effectiveStart) {
+        setHistoryStart(Math.max(0, index - 4))
       }
     }, 80)
     return () => window.clearTimeout(timer)
-  }, [executionAnchor, activeSessionId, chat?.loaded, messages.length, setExecutionAnchor])
+  }, [executionAnchor, activeSessionId, chat?.loaded, messages.length, setExecutionAnchor, historyStart, effectiveStart, historyMessages])
 
   // Load the MCP snapshot once; later changes arrive through the shared atom.
   useEffect(() => {
@@ -1047,15 +1134,27 @@ export function ChatView(): React.JSX.Element {
    * 强制回流，连续点同一条时动画才会重新播一遍，否则第二次点击毫无反应。
    */
   function jumpToMessage(id: string): void {
+    const perform = (): void => {
+      const root = scrollRef.current
+      if (!root) return
+      const element = root.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`)
+      if (!element) return
+      element.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      element.classList.remove('turn-focus')
+      void element.offsetWidth
+      element.classList.add('turn-focus')
+      window.setTimeout(() => element.classList.remove('turn-focus'), 1600)
+    }
     const root = scrollRef.current
-    if (!root) return
-    const element = root.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`)
-    if (!element) return
-    element.scrollIntoView({ block: 'center', behavior: 'smooth' })
-    element.classList.remove('turn-focus')
-    void element.offsetWidth
-    element.classList.add('turn-focus')
-    window.setTimeout(() => element.classList.remove('turn-focus'), 1600)
+    if (root?.querySelector(`[data-message-id="${CSS.escape(id)}"]`)) {
+      perform()
+      return
+    }
+    // 目标在尚未挂载的更早历史里：展开到能覆盖目标的窗口后再滚动定位。
+    const index = historyMessages.findIndex((message) => message.id === id)
+    if (index < 0) return
+    setHistoryStart(Math.max(0, index))
+    window.setTimeout(perform, 80)
   }
 
   function handleScroll(): void {
@@ -1065,6 +1164,13 @@ export function ChatView(): React.JSX.Element {
     if (followOutputRef.current !== nearBottom) {
       followOutputRef.current = nearBottom
       setShowJump(!nearBottom)
+      // 用户翻到历史区域时冻结当前窗口，后续新消息只追加不挤掉顶部已读内容。
+      if (!nearBottom && historyStart === null) {
+        setHistoryStart(effectiveStart)
+      }
+    }
+    if (!nearBottom && element.scrollTop <= 48 && effectiveStart > 0) {
+      loadEarlierHistory()
     }
     // 贴着底部时不记位置（下次启动自然回到底部）；只有用户往回翻了才记。
     if (activeSessionId) {
@@ -1114,8 +1220,13 @@ export function ChatView(): React.JSX.Element {
     const sessionId = activeSessionId
     if (!sessionId || !chat?.loaded) return
     if (restoredSessionRef.current === sessionId) return
-    restoredSessionRef.current = sessionId
     const remembered = scrollPositionFor(sessionId)
+    // 记住的位置可能落在早期历史里：先展开完整历史再按像素恢复，避免被夹到顶部。
+    if (remembered !== undefined && effectiveStart > 0) {
+      setHistoryStart(0)
+      return
+    }
+    restoredSessionRef.current = sessionId
     if (remembered === undefined) return
 
     let inner = 0
@@ -1133,7 +1244,7 @@ export function ChatView(): React.JSX.Element {
       cancelAnimationFrame(outer)
       cancelAnimationFrame(inner)
     }
-  }, [activeSessionId, chat?.loaded])
+  }, [activeSessionId, chat?.loaded, effectiveStart, historyStart])
 
   useEffect(() => {
     const element = scrollRef.current
@@ -1791,16 +1902,20 @@ export function ChatView(): React.JSX.Element {
 
   // 历史消息只随展示数据更新。点击时取最新提交的处理函数，避免重试等操作
   // 捕获旧的模型选择、草稿或会话状态。
-  const actions = {
-    copyMessage, quoteMessage, forkFrom, rewindFrom, loadThinking, openGeneratedFile,
-    openMessageFile, revert, revertTurn, openChangedFile, retry,
+  const actions: ChatActions = {
+    copyMessage, quoteMessage, saveMessageAsTemplate, forkFrom, rewindFrom, loadThinking,
+    openGeneratedFile, openMessageFile, revert, revertTurn, openChangedFile, retry,
   }
-  const historyActions = useRef(actions)
+  const historyActions = useRef<ChatActions>(actions)
   useLayoutEffect(() => { historyActions.current = actions }, [actions])
 
-  const messageState = useMemo(() => messages
+  // 历史状态串缓存前缀，流式增量只追加最后一条，避免每次增量遍历全部消息。
+  const historyState = useMemo(() => historyMessages
     .map((message) => `${message.role}:${message.text.length}:${message.status ?? 'none'}`)
-    .join(','), [messages])
+    .join(','), [historyMessages])
+  const messageState = streamingLast
+    ? `${historyState ? `${historyState},` : ''}${streamingLast.role}:${streamingLast.text.length}:${streamingLast.status ?? 'none'}`
+    : historyState
   // 首次排版后才允许跳过屏外内容，保证按像素恢复阅读位置时有真实行高。
   // 共用一个观察器，流式更新时不重新测量已完成的历史消息。
   const measureHistoryRow = useMemo(() => {
@@ -1901,270 +2016,6 @@ export function ChatView(): React.JSX.Element {
     }
   }
 
-  const historyRows = useMemo(() => {
-    function renderMessageActions(message: ChatMessage): React.JSX.Element {
-      const busy = status === 'streaming'
-      const canQuote = message.text.trim().length > 0
-      const timelineEnabled = typeof window.nioma.agent?.getExecutionTimeline === 'function'
-      const executionRun = timelineEnabled && message.role === 'assistant' && message.turnId &&
-        !message.turnId.startsWith('pending-') && activeSessionId
-        ? { sessionId: activeSessionId, runId: message.turnId } : null
-      const copyLabel =
-        copied?.id === message.id
-          ? copied.ok
-            ? '已复制'
-            : '复制失败'
-          : '复制这条消息全文'
-
-      return (
-        <div className="message-actions">
-          {executionRun ? (
-            <Button variant="ghost" className="inspect-prompt execution-details-entry"
-              onClick={() => setExecutionDetails(executionRun)}>
-              执行详情
-            </Button>
-          ) : null}
-          <Tooltip label={copyLabel}>
-            <button
-              type="button"
-              className="ghost message-copy"
-              disabled={message.status === 'streaming'}
-              onClick={() => void historyActions.current.copyMessage(message)}
-              aria-label={copied?.id === message.id ? (copied.ok ? '已复制' : '复制失败') : '复制'}
-            >
-              {copied?.id === message.id ? (copied.ok ? <CheckIcon /> : <AlertIcon />) : <CopyIcon />}
-            </button>
-          </Tooltip>
-          {message.role === 'user' ? (
-            <Tooltip label="另存为提示词模板（保存前会列出无法恢复的上下文）">
-              <Button
-                variant="ghost"
-                className="message-save-template"
-                onClick={() => void saveMessageAsTemplate(message)}
-              >
-                存为提示词
-              </Button>
-            </Tooltip>
-          ) : null}
-          <Tooltip label={canQuote ? '引用这条消息到输入框' : '这条消息没有可引用的文字'}>
-            <button
-              type="button"
-              className="ghost message-quote-action"
-              disabled={message.status === 'streaming' || !canQuote}
-              onClick={() => historyActions.current.quoteMessage(message)}
-              aria-label="引用这条消息"
-            >
-              <QuoteIcon />
-            </button>
-          </Tooltip>
-          {message.role === 'assistant' && message.turnId ? (
-            <>
-              <Tooltip label="从这轮分叉 · 复制成一条新会话，换方向继续">
-                <button
-                  type="button"
-                  className="ghost message-fork"
-                  disabled={busy || forking !== null}
-                  onClick={() => void historyActions.current.forkFrom(message)}
-                  aria-label="从这轮分叉"
-                >
-                  <ForkIcon />
-                </button>
-              </Tooltip>
-              <Tooltip label="重做这一轮 · 这轮及之后的对话移出当前分支，提问放回输入框">
-                <button
-                  type="button"
-                  className="ghost message-rewind"
-                  disabled={busy || rewinding !== null}
-                  onClick={() => void historyActions.current.rewindFrom(message)}
-                  aria-label="重做这一轮"
-                >
-                  <RewindIcon />
-                </button>
-              </Tooltip>
-            </>
-          ) : null}
-        </div>
-      )
-    }
-
-    return messages.map((message) => (
-      <article
-        key={message.id}
-        ref={message.status === 'streaming' ? undefined : measureHistoryRow}
-        className={`message ${message.role}`}
-        data-message-id={message.id}
-        data-message-role={message.role}
-        {...(message.turnId ? { 'data-turn-id': message.turnId } : {})}
-        {...(message.turnId && turnNumbers.get(message.turnId) !== undefined
-          ? { 'data-turn-number': turnNumbers.get(message.turnId) }
-          : {})}
-      >
-        <MessageAvatar role={message.role} />
-        <div className="message-body">
-          <div className="message-role">
-            {message.role === 'user' ? (
-              message.source === 'worker' ? (
-                <>
-                  外部下发
-                  <span className="worker-turn-tag">MCP</span>
-                </>
-              ) : (
-                '你'
-              )
-            ) : (
-              'Nioma'
-            )}
-          </div>
-          {message.role === 'assistant' ? (
-            <ThinkingStepsFlow
-              message={message}
-              toolSteps={message.status === 'streaming' ? toolSteps : (message.steps ?? EMPTY_STEPS)}
-              streaming={message.status === 'streaming'}
-              busy={thinkingBusyId === message.id}
-              onLoad={(item) => void historyActions.current.loadThinking(item)}
-              sessionId={activeSessionId ?? undefined}
-              onOpenFile={file => historyActions.current.openGeneratedFile(file)}
-            />
-          ) : null}
-          {message.role === 'user' && message.advisor ? (
-            <div className="message-advisor">
-              <div className="message-advisor-head">
-                <span className="message-advisor-tag">顾问建议</span>
-                <span className="message-advisor-name">{message.advisor.expertName}</span>
-              </div>
-              <div className="message-text markdown">
-                <Markdown text={message.advisor.advice} />
-              </div>
-            </div>
-          ) : null}
-          {message.role === 'user' ? <MessageQuotes quotes={message.quotes} /> : null}
-          <div className={`message-text${message.role === 'assistant' ? ' markdown' : ''}`}>
-            {message.role === 'assistant' ? (
-              message.text ? (
-                <Markdown text={message.text} />
-              ) : message.status === 'streaming' ? (
-                // With a reasoning block already visible, "思考中…" would say
-                // the same thing twice.
-                message.thinking ? (
-                  ''
-                ) : consulting ? (
-                  // 咨询跑在主 run 之前：这时模型还没开始答，写「思考中」
-                  // 会让人以为它在回答；写清在等谁，等待就有了确切原因。
-                  `正在征求 ${consulting.expertName} 的意见…`
-                ) : (
-                  '思考中…'
-                )
-              ) : (
-                ''
-              )
-            ) : message.text || message.attachments?.length ? (
-              <MessageFiles text={message.text} attachments={message.attachments}
-                sessionId={activeSessionId ?? ''} projectId={project?.id} byPath={byPath} external={external}
-                onOpen={file => historyActions.current.openMessageFile(file)} onPreview={setGallery} />
-            ) : (message.pickedElements?.length ?? 0) > 0 ? (
-              // 只选了元素没打字：气泡里给一句说明，别留一片空白。
-              <span className="message-text-muted">看这个元素</span>
-            ) : (message.quotes?.length ?? 0) > 0 ? (
-              <span className="message-text-muted">关于引用的内容</span>
-            ) : null}
-          </div>
-          {/* 用户消息里的点选元素：历史记录必须能回答「当时指的是哪个元素」，
-              否则回头看只剩一句「这是啥」。 */}
-          {(message.pickedElements ?? []).map((picked) => (
-            <div className="message-picked" key={picked.selector}>
-              <span className="message-picked-dot" aria-hidden="true" />
-              <span className="message-picked-label">{picked.label}</span>
-              <code className="message-picked-selector">{picked.selector}</code>
-              {picked.source ? (
-                <span className="message-picked-source">
-                  {picked.source.path.split('/').pop()}
-                  {picked.source.line > 0 ? `:${picked.source.line}` : ''}
-                </span>
-              ) : null}
-              {picked.note ? <span className="message-picked-note">{picked.note}</span> : null}
-            </div>
-          ))}
-          <TurnChanges
-            turnId={message.turnId}
-            changes={message.changes}
-            reverting={reverting}
-            disabled={status === 'streaming'}
-            onRevert={(turnId, path) => void historyActions.current.revert(turnId, path)}
-            onRevertTurn={(turnId) => void historyActions.current.revertTurn(turnId)}
-            rootPath={project?.root}
-            onOpenFile={file => historyActions.current.openChangedFile(file)}
-            onFileMenu={changedFileMenu}
-          />
-          <TurnDeliverables deliverables={message.deliverables} changes={message.changes ?? []} />
-          {message.role === 'assistant' && message.outcome ? (
-            <TurnOutcomeBadge outcome={message.outcome} />
-          ) : null}
-          {message.role === 'assistant' && message.delegation ? (
-            <TurnDelegationSummary summary={message.delegation} />
-          ) : null}
-          <TurnInteractions interactions={message.interactions} />
-          <div className="message-foot">
-            {/* 每轮标注自己用的模型：会话可以中途换模型，标题区只写一个
-                “当前模型”会跟历史里其它轮次对不上。 */}
-            {message.role === 'assistant' && message.modelId ? (
-              <span className="message-meta message-model" title={`本轮使用的模型：${message.modelId}`}>
-                {message.modelId}
-              </span>
-            ) : null}
-            {message.role === 'assistant' && message.status && message.status !== 'streaming' ? (
-              <div className={`message-status ${message.status}`}>
-                {statusLabel(message.status)}
-                {message.status === 'failed' ||
-                message.status === 'stopped' ||
-                message.status === 'interrupted' ? (
-                  <Tooltip label="重新发送这一轮的输入">
-                    <button
-                      type="button"
-                      className="ghost message-retry"
-                      disabled={status === 'streaming'}
-                      onClick={() => void historyActions.current.retry(message.id)}
-                    >
-                      重试
-                    </button>
-                  </Tooltip>
-                ) : null}
-              </div>
-            ) : null}
-            {message.role === 'assistant' && message.status === 'streaming' && message.startedAt ? (
-              <TurnClock startedAt={message.startedAt} tick={elapsedSeconds} />
-            ) : null}
-            {message.role === 'assistant' &&
-            message.status !== 'streaming' &&
-            typeof message.durationMs === 'number' ? (
-              <span className="message-meta">
-                耗时 {formatDurationMs(message.durationMs)}
-                {message.startedAt !== undefined ? (
-                  <span className="message-meta-clock">{formatDateTime(message.startedAt)}</span>
-                ) : null}
-              </span>
-            ) : null}
-            {/* 用户消息也标注发送时间，与助手气泡底部的轮次时间同一套写法：
-                显示完整的「年-月-日 时:分」，不靠「今天 / 昨天」推断。 */}
-            {message.role === 'user' &&
-            message.startedAt !== undefined &&
-            Number.isFinite(message.startedAt) ? (
-              <time
-                className="message-meta message-meta-sent"
-                dateTime={new Date(message.startedAt).toISOString()}
-              >
-                {formatDateTime(message.startedAt)}
-              </time>
-            ) : null}
-            {renderMessageActions(message)}
-          </div>
-        </div>
-      </article>
-    ))
-  }, [
-    messages, turnNumbers, toolSteps, thinkingBusyId, activeSessionId, consulting,
-    project, byPath, external, reverting, status, elapsedSeconds, copied, forking,
-    rewinding, changedFileMenu, measureHistoryRow,
-  ])
 
   /** 标题下的一句话状态：通用助手关闭工具后与 Chat 一样标注「纯对话」。 */
   const headerSummary =
@@ -2294,7 +2145,68 @@ export function ChatView(): React.JSX.Element {
             <ChatWelcome key={mode} mode={mode} hasProject={!!project} />
           )
         ) : (
-          historyRows
+          <>
+            {hiddenHistoryCount > 0 ? (
+              <div className="history-more">
+                <Button
+                  variant="ghost"
+                  className="history-more-button"
+                  onClick={loadEarlierHistory}
+                >
+                  加载更早的 {hiddenHistoryCount} 条消息
+                </Button>
+              </div>
+            ) : null}
+            <HistoryMessageList
+              messages={visibleHistory}
+              turnNumbers={turnNumbers}
+              activeSessionId={activeSessionId}
+              project={project}
+              byPath={byPath}
+              external={external}
+              status={status}
+              thinkingBusyId={thinkingBusyId}
+              copied={copied}
+              forkingBusy={forking !== null}
+              rewindingBusy={rewinding !== null}
+              reverting={reverting}
+              changedFileMenu={changedFileMenu}
+              measureHistoryRow={measureHistoryRow}
+              actionsRef={historyActions}
+              setExecutionDetails={setExecutionDetails}
+              setGallery={setGallery}
+            />
+            {streamingLast ? (
+              <MessageArticle
+                key={streamingLast.id}
+                message={streamingLast}
+                turnNumber={
+                  streamingLast.turnId ? turnNumbers.get(streamingLast.turnId) : undefined
+                }
+                streaming
+                liveToolSteps={toolSteps}
+                busy={thinkingBusyId === streamingLast.id}
+                consulting={consulting}
+                copyState={
+                  copied?.id === streamingLast.id ? (copied.ok ? 'ok' : 'fail') : null
+                }
+                forkingBusy={forking !== null}
+                rewindingBusy={rewinding !== null}
+                reverting={reverting}
+                runBusy={status === 'streaming'}
+                elapsedSeconds={elapsedSeconds}
+                activeSessionId={activeSessionId}
+                project={project}
+                byPath={byPath}
+                external={external}
+                changedFileMenu={changedFileMenu}
+                measureHistoryRow={measureHistoryRow}
+                actionsRef={historyActions}
+                setExecutionDetails={setExecutionDetails}
+                setGallery={setGallery}
+              />
+            ) : null}
+          </>
         )}
         </div>
 
@@ -2468,6 +2380,404 @@ export function ChatView(): React.JSX.Element {
     </section>
   )
 }
+
+interface ChatActions {
+  copyMessage: (message: ChatMessage) => Promise<void>
+  quoteMessage: (message: ChatMessage) => void
+  saveMessageAsTemplate: (message: ChatMessage) => Promise<void>
+  forkFrom: (message: ChatMessage) => Promise<void>
+  rewindFrom: (message: ChatMessage) => Promise<void>
+  loadThinking: (message: ChatMessage) => Promise<void>
+  openGeneratedFile: (file: string) => void
+  openMessageFile: (entry: MessagePath | AttachmentInfo) => void
+  revert: (turnId: string, path: string, strategy?: 'overwrite' | 'merge') => Promise<void>
+  revertTurn: (turnId: string, strategy?: 'overwrite' | 'merge') => Promise<void>
+  openChangedFile: (file: ChangedFile) => boolean
+  retry: (assistantMessageId: string) => Promise<void>
+}
+
+type GalleryState = { items: AttachmentInfo[]; index: number }
+
+interface MessageArticleProps {
+  message: ChatMessage
+  turnNumber?: number
+  streaming: boolean
+  liveToolSteps?: ToolStep[]
+  busy: boolean
+  consulting: { expertName: string } | null
+  copyState: 'ok' | 'fail' | null
+  forkingBusy: boolean
+  rewindingBusy: boolean
+  reverting: string | null
+  runBusy: boolean
+  elapsedSeconds: number
+  activeSessionId: string | null
+  project: { id: string; root: string } | null
+  byPath: Map<string, FlatEntry>
+  external: Map<string, MessagePath>
+  changedFileMenu: (file: ChangedFile) => MenuItem[]
+  measureHistoryRow?: (row: HTMLElement | null) => void
+  actionsRef: MutableRefObject<ChatActions>
+  setExecutionDetails: (value: { sessionId: string; runId: string } | null) => void
+  setGallery: Dispatch<SetStateAction<GalleryState | null>>
+}
+
+/**
+ * 单条消息的纯展示组件（memo）。
+ *
+ * key 为消息 id，历史消息对象引用在流式增量期间保持不变；只有流式最后一条
+ * 或当前消息自身状态变化时才会重渲染，历史消息里的 Markdown 解析、代码块
+ * 布局与工具卡片不再随每次 token 增量重复执行。
+ */
+const MessageArticle = memo(function MessageArticle({
+  message,
+  turnNumber,
+  streaming,
+  liveToolSteps,
+  busy,
+  consulting,
+  copyState,
+  forkingBusy,
+  rewindingBusy,
+  reverting,
+  runBusy,
+  elapsedSeconds,
+  activeSessionId,
+  project,
+  byPath,
+  external,
+  changedFileMenu,
+  measureHistoryRow,
+  actionsRef,
+  setExecutionDetails,
+  setGallery,
+}: MessageArticleProps): React.JSX.Element {
+  const actions = actionsRef
+  const toolSteps = streaming ? (liveToolSteps ?? EMPTY_STEPS) : (message.steps ?? EMPTY_STEPS)
+
+  function renderMessageActions(): React.JSX.Element {
+    const disabled = runBusy
+    const canQuote = message.text.trim().length > 0
+    const timelineEnabled = typeof window.nioma.agent?.getExecutionTimeline === 'function'
+    const executionRun =
+      timelineEnabled &&
+      message.role === 'assistant' &&
+      message.turnId &&
+      !message.turnId.startsWith('pending-') &&
+      activeSessionId
+        ? { sessionId: activeSessionId, runId: message.turnId }
+        : null
+    const copyLabel =
+      copyState === 'ok'
+        ? '已复制'
+        : copyState === 'fail'
+          ? '复制失败'
+          : '复制这条消息全文'
+
+    return (
+      <div className="message-actions">
+        {executionRun ? (
+          <Button
+            variant="ghost"
+            className="inspect-prompt execution-details-entry"
+            onClick={() => setExecutionDetails(executionRun)}
+          >
+            执行详情
+          </Button>
+        ) : null}
+        <Tooltip label={copyLabel}>
+          <button
+            type="button"
+            className="ghost message-copy"
+            disabled={message.status === 'streaming'}
+            onClick={() => void actions.current.copyMessage(message)}
+            aria-label={copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}
+          >
+            {copyState === 'ok' ? <CheckIcon /> : copyState === 'fail' ? <AlertIcon /> : <CopyIcon />}
+          </button>
+        </Tooltip>
+        {message.role === 'user' ? (
+          <Tooltip label="另存为提示词模板（保存前会列出无法恢复的上下文）">
+            <Button
+              variant="ghost"
+              className="message-save-template"
+              onClick={() => void actions.current.saveMessageAsTemplate(message)}
+            >
+              存为提示词
+            </Button>
+          </Tooltip>
+        ) : null}
+        <Tooltip label={canQuote ? '引用这条消息到输入框' : '这条消息没有可引用的文字'}>
+          <button
+            type="button"
+            className="ghost message-quote-action"
+            disabled={message.status === 'streaming' || !canQuote}
+            onClick={() => actions.current.quoteMessage(message)}
+            aria-label="引用这条消息"
+          >
+            <QuoteIcon />
+          </button>
+        </Tooltip>
+        {message.role === 'assistant' && message.turnId ? (
+          <>
+            <Tooltip label="从这轮分叉 · 复制成一条新会话，换方向继续">
+              <button
+                type="button"
+                className="ghost message-fork"
+                disabled={disabled || forkingBusy}
+                onClick={() => void actions.current.forkFrom(message)}
+                aria-label="从这轮分叉"
+              >
+                <ForkIcon />
+              </button>
+            </Tooltip>
+            <Tooltip label="重做这一轮 · 这轮及之后的对话移出当前分支，提问放回输入框">
+              <button
+                type="button"
+                className="ghost message-rewind"
+                disabled={disabled || rewindingBusy}
+                onClick={() => void actions.current.rewindFrom(message)}
+                aria-label="重做这一轮"
+              >
+                <RewindIcon />
+              </button>
+            </Tooltip>
+          </>
+        ) : null}
+      </div>
+    )
+  }
+
+  return (
+    <article
+      key={message.id}
+      ref={streaming ? undefined : measureHistoryRow}
+      className={`message ${message.role}`}
+      data-message-id={message.id}
+      data-message-role={message.role}
+      {...(message.turnId ? { 'data-turn-id': message.turnId } : {})}
+      {...(turnNumber !== undefined ? { 'data-turn-number': turnNumber } : {})}
+    >
+      <MessageAvatar role={message.role} />
+      <div className="message-body">
+        <div className="message-role">
+          {message.role === 'user' ? (
+            message.source === 'worker' ? (
+              <>
+                外部下发
+                <span className="worker-turn-tag">MCP</span>
+              </>
+            ) : (
+              '你'
+            )
+          ) : (
+            'Nioma'
+          )}
+        </div>
+        {message.role === 'assistant' ? (
+          <ThinkingStepsFlow
+            message={message}
+            toolSteps={toolSteps}
+            streaming={streaming}
+            busy={busy}
+            onLoad={(item) => void actions.current.loadThinking(item)}
+            sessionId={activeSessionId ?? undefined}
+            onOpenFile={(file) => actions.current.openGeneratedFile(file)}
+          />
+        ) : null}
+        {message.role === 'user' && message.advisor ? (
+          <div className="message-advisor">
+            <div className="message-advisor-head">
+              <span className="message-advisor-tag">顾问建议</span>
+              <span className="message-advisor-name">{message.advisor.expertName}</span>
+            </div>
+            <div className="message-text markdown">
+              <Markdown text={message.advisor.advice} />
+            </div>
+          </div>
+        ) : null}
+        {message.role === 'user' ? <MessageQuotes quotes={message.quotes} /> : null}
+        <div className={`message-text${message.role === 'assistant' ? ' markdown' : ''}`}>
+          {message.role === 'assistant' ? (
+            message.text ? (
+              <StreamingMarkdown text={message.text} />
+            ) : message.status === 'streaming' ? (
+              message.thinking ? (
+                ''
+              ) : consulting ? (
+                `正在征求 ${consulting.expertName} 的意见…`
+              ) : (
+                '思考中…'
+              )
+            ) : (
+              ''
+            )
+          ) : message.text || message.attachments?.length ? (
+            <MessageFiles
+              text={message.text}
+              attachments={message.attachments}
+              sessionId={activeSessionId ?? ''}
+              projectId={project?.id}
+              byPath={byPath}
+              external={external}
+              onOpen={(file) => actions.current.openMessageFile(file)}
+              onPreview={setGallery}
+            />
+          ) : (message.pickedElements?.length ?? 0) > 0 ? (
+            <span className="message-text-muted">看这个元素</span>
+          ) : (message.quotes?.length ?? 0) > 0 ? (
+            <span className="message-text-muted">关于引用的内容</span>
+          ) : null}
+        </div>
+        {(message.pickedElements ?? []).map((picked) => (
+          <div className="message-picked" key={picked.selector}>
+            <span className="message-picked-dot" aria-hidden="true" />
+            <span className="message-picked-label">{picked.label}</span>
+            <code className="message-picked-selector">{picked.selector}</code>
+            {picked.source ? (
+              <span className="message-picked-source">
+                {picked.source.path.split('/').pop()}
+                {picked.source.line > 0 ? `:${picked.source.line}` : ''}
+              </span>
+            ) : null}
+            {picked.note ? <span className="message-picked-note">{picked.note}</span> : null}
+          </div>
+        ))}
+        <TurnChanges
+          turnId={message.turnId}
+          changes={message.changes}
+          reverting={reverting}
+          disabled={runBusy}
+          onRevert={(turnId, path) => void actions.current.revert(turnId, path)}
+          onRevertTurn={(turnId) => void actions.current.revertTurn(turnId)}
+          rootPath={project?.root}
+          onOpenFile={(file) => actions.current.openChangedFile(file)}
+          onFileMenu={changedFileMenu}
+        />
+        <TurnDeliverables deliverables={message.deliverables} changes={message.changes ?? []} />
+        {message.role === 'assistant' && message.outcome ? (
+          <TurnOutcomeBadge outcome={message.outcome} />
+        ) : null}
+        {message.role === 'assistant' && message.delegation ? (
+          <TurnDelegationSummary summary={message.delegation} />
+        ) : null}
+        <TurnInteractions interactions={message.interactions} />
+        <div className="message-foot">
+          {message.role === 'assistant' && message.modelId ? (
+            <span className="message-meta message-model" title={`本轮使用的模型：${message.modelId}`}>
+              {message.modelId}
+            </span>
+          ) : null}
+          {message.role === 'assistant' && message.status && message.status !== 'streaming' ? (
+            <div className={`message-status ${message.status}`}>
+              {statusLabel(message.status)}
+              {message.status === 'failed' ||
+              message.status === 'stopped' ||
+              message.status === 'interrupted' ? (
+                <Tooltip label="重新发送这一轮的输入">
+                  <button
+                    type="button"
+                    className="ghost message-retry"
+                    disabled={runBusy}
+                    onClick={() => void actions.current.retry(message.id)}
+                  >
+                    重试
+                  </button>
+                </Tooltip>
+              ) : null}
+            </div>
+          ) : null}
+          {message.role === 'assistant' &&
+          message.status === 'streaming' &&
+          message.startedAt ? (
+            <TurnClock startedAt={message.startedAt} tick={elapsedSeconds} />
+          ) : null}
+          {message.role === 'assistant' &&
+          message.status !== 'streaming' &&
+          typeof message.durationMs === 'number' ? (
+            <span className="message-meta">
+              耗时 {formatDurationMs(message.durationMs)}
+              {message.startedAt !== undefined ? (
+                <span className="message-meta-clock">{formatDateTime(message.startedAt)}</span>
+              ) : null}
+            </span>
+          ) : null}
+          {message.role === 'user' &&
+          message.startedAt !== undefined &&
+          Number.isFinite(message.startedAt) ? (
+            <time
+              className="message-meta message-meta-sent"
+              dateTime={new Date(message.startedAt).toISOString()}
+            >
+              {formatDateTime(message.startedAt)}
+            </time>
+          ) : null}
+          {renderMessageActions()}
+        </div>
+      </div>
+    </article>
+  )
+})
+
+interface HistoryMessageListProps {
+  messages: ChatMessage[]
+  turnNumbers: Map<string, number>
+  activeSessionId: string | null
+  project: { id: string; root: string } | null
+  byPath: Map<string, FlatEntry>
+  external: Map<string, MessagePath>
+  status: ChatStatus
+  thinkingBusyId: string | null
+  copied: { id: string; ok: boolean } | null
+  forkingBusy: boolean
+  rewindingBusy: boolean
+  reverting: string | null
+  changedFileMenu: (file: ChangedFile) => MenuItem[]
+  measureHistoryRow?: (row: HTMLElement | null) => void
+  actionsRef: MutableRefObject<ChatActions>
+  setExecutionDetails: (value: { sessionId: string; runId: string } | null) => void
+  setGallery: Dispatch<SetStateAction<GalleryState | null>>
+}
+
+/**
+ * 已完成历史消息列表（memo）：流式增量期间 props 引用保持不变，
+ * 整个列表连 map 都不再执行。
+ */
+const HistoryMessageList = memo(function HistoryMessageList(
+  props: HistoryMessageListProps,
+): React.JSX.Element {
+  return (
+    <>
+      {props.messages.map((message) => (
+        <MessageArticle
+          key={message.id}
+          message={message}
+          turnNumber={message.turnId ? props.turnNumbers.get(message.turnId) : undefined}
+          streaming={false}
+          busy={props.thinkingBusyId === message.id}
+          consulting={null}
+          copyState={
+            props.copied?.id === message.id ? (props.copied.ok ? 'ok' : 'fail') : null
+          }
+          forkingBusy={props.forkingBusy}
+          rewindingBusy={props.rewindingBusy}
+          reverting={props.reverting}
+          runBusy={props.status === 'streaming'}
+          elapsedSeconds={0}
+          activeSessionId={props.activeSessionId}
+          project={props.project}
+          byPath={props.byPath}
+          external={props.external}
+          changedFileMenu={props.changedFileMenu}
+          measureHistoryRow={props.measureHistoryRow}
+          actionsRef={props.actionsRef}
+          setExecutionDetails={props.setExecutionDetails}
+          setGallery={props.setGallery}
+        />
+      ))}
+    </>
+  )
+})
 
 /**
  * 已选元素卡片：元素事实一行 + 批注/操作一行。

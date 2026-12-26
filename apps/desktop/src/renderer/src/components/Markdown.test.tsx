@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { Markdown } from './Markdown'
+import { Markdown, StreamingMarkdown, splitStableMarkdown } from './Markdown'
 
 function render(text: string): string {
   return renderToStaticMarkup(<Markdown text={text} />)
@@ -68,5 +68,56 @@ describe('Markdown', () => {
     expect(html).not.toContain('<img')
     expect(html).toContain('href="https://example.com/a.png"')
     expect(html).toContain('架构图')
+  })
+})
+
+describe('StreamingMarkdown 稳定块', () => {
+  const samples = [
+    [
+      '# 标题',
+      '',
+      '段落一，包含 `inline` 与 **强调**。',
+      '',
+      '| 列A | 列B |',
+      '| --- | --- |',
+      '| 1 | 2 |',
+      '',
+      '```ts',
+      'const a = 1',
+      '',
+      'const b = 2',
+      '```',
+      '',
+      '- 列表一',
+      '- 列表二',
+      '',
+      '> 引用第一段',
+      '>',
+      '> 引用第二段',
+      '',
+      '收尾段落。',
+    ].join('\n'),
+    Array.from({ length: 40 }, (_, i) =>
+      `## 小节 ${i}\n\n说明段落 ${i}，带 \`code\`。\n\n| a | b |\n| --- | --- |\n| ${i} | ${i + 1} |\n\n\`\`\`ts\nconst value${i} = ${i}\n\`\`\`\n`,
+    ).join('\n'),
+  ]
+  it('大文本切块渲染结果与完整 Markdown 渲染一致', () => {
+    for (const text of samples) {
+      const normalize = (html: string): string => html.replace(/>\n+</g, '><')
+      const full = normalize(render(text))
+      const split = normalize(renderToStaticMarkup(<StreamingMarkdown text={text} />))
+      expect(split).toBe(full)
+    }
+  })
+
+  it('仅在代码围栏外空行切分，列表/表格/引用保持在同一块', () => {
+    const result = splitStableMarkdown(samples[1]!)
+    expect(result.blocks.length).toBeGreaterThan(0)
+    const all = [...result.blocks.map((block) => block.text), result.tail].join('')
+    expect(all.replace(/\s+$/g, '')).toBe(samples[1]!.replace(/\s+$/g, ''))
+    for (const block of result.blocks) {
+      const fences = (block.text.match(/^\s*```/gm) ?? []).length
+      expect(fences % 2).toBe(0)
+    }
   })
 })

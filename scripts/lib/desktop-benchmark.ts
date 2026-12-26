@@ -314,7 +314,7 @@ export interface LaunchTiming {
 /** 启动隔离 Electron 并记录关键时间点（生产构建 out/main/index.js）。 */
 export async function launchBenchApp(
   env: BenchEnvironment,
-  options: { expectMessages?: number; interactiveCheck?: boolean; entry?: string } = {},
+  options: { expectMessages?: number; expectMarker?: string; interactiveCheck?: boolean; entry?: string } = {},
 ): Promise<LaunchTiming> {
   const entry = options.entry ?? resolve('apps/desktop/out/main/index.js')
   const args = [entry, '-ApplePersistenceIgnoreState', 'YES']
@@ -350,7 +350,17 @@ export async function launchBenchApp(
     interactiveMs = performance.now() - t0
   }
   let historyMs = interactiveMs
-  if (options.expectMessages && options.expectMessages > 0) {
+  if (options.expectMarker) {
+    await page.waitForFunction(
+      (marker) => {
+        const nodes = [...document.querySelectorAll('.message.assistant .message-text')]
+        return nodes.length > 0 && (nodes[nodes.length - 1]?.textContent ?? '').includes(marker)
+      },
+      options.expectMarker,
+      { timeout: 60_000 },
+    )
+    historyMs = performance.now() - t0
+  } else if (options.expectMessages && options.expectMessages > 0) {
     await page.waitForFunction(
       (count) => document.querySelectorAll('.message').length >= count,
       options.expectMessages,
@@ -505,6 +515,7 @@ export async function readProcessMetrics(app: ElectronApplication): Promise<{
   mainRss: number
   mainHeapUsed: number
   rendererRss: number
+  utilityRss: number
   rendererCpuPercent: number | null
 }> {
   const main = await app.evaluate(() => ({
@@ -522,14 +533,16 @@ export async function readProcessMetrics(app: ElectronApplication): Promise<{
       }))
     })
     const renderer = metrics.find((item) => item.type === 'Tab' || item.type === 'Renderer')
+    const utility = metrics.filter((item) => item.type === 'Utility').reduce((sum, item) => sum + (item.memory ?? 0), 0)
     return {
       mainRss: main.rss,
       mainHeapUsed: main.heapUsed,
       rendererRss: renderer?.memory ? renderer.memory * 1024 : 0,
+      utilityRss: utility * 1024,
       rendererCpuPercent: renderer?.cpu ?? null,
     }
   } catch {
-    return { mainRss: main.rss, mainHeapUsed: main.heapUsed, rendererRss: 0, rendererCpuPercent: null }
+    return { mainRss: main.rss, mainHeapUsed: main.heapUsed, rendererRss: 0, utilityRss: 0, rendererCpuPercent: null }
   }
 }
 
@@ -583,4 +596,40 @@ export function environmentInfo(): Record<string, unknown> {
     build: 'production (electron-vite build)',
   }
   return info
+}
+
+
+/** 尽力包装 renderer 的 agent.poll，统计 IPC 轮询批次数与事件数（失败则返回 null）。 */
+export async function instrumentPoll(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const target = window as unknown as {
+      __benchPoll?: { polls: number; events: number; installed: boolean }
+      nioma?: { agent?: { poll?: (...args: unknown[]) => Promise<unknown[]> } }
+    }
+    const state = { polls: 0, events: 0, installed: false }
+    target.__benchPoll = state
+    try {
+      const agent = target.nioma?.agent
+      if (!agent || typeof agent.poll !== 'function') return
+      const original = agent.poll.bind(agent)
+      agent.poll = async (...args: unknown[]) => {
+        const events = await original(...args)
+        state.polls += 1
+        state.events += Array.isArray(events) ? events.length : 0
+        return events
+      }
+      state.installed = true
+    } catch {
+      state.installed = false
+    }
+  })
+}
+
+export async function readPollStats(page: Page): Promise<{ installed: boolean; polls: number; events: number } | null> {
+  return page.evaluate(() => {
+    const state = (window as unknown as { __benchPoll?: { installed: boolean; polls: number; events: number } })
+      .__benchPoll
+    if (!state) return null
+    return { installed: state.installed, polls: state.polls, events: state.events }
+  })
 }
