@@ -20,8 +20,24 @@ import {
   deriveTurnMemoryCeiling,
   narrowerCeiling,
   writeScopeForCeiling,
+  type MemoryRunResolution,
   type MemoryWriteCeiling,
 } from './memory-turn-policy'
+
+/** 同时取本轮上限与文本自身限定的更窄者；任一缺失时用另一个，都没有则 undefined。 */
+function combineCeilings(
+  a: MemoryWriteCeiling | undefined,
+  b: MemoryWriteCeiling | undefined,
+): MemoryWriteCeiling | undefined {
+  if (a && b) return narrowerCeiling(a, b)
+  return a ?? b
+}
+
+/** 无效运行请求的拒绝文案；沿用既有记忆权限文案以保持诊断分类。 */
+function invalidRunMessage(method: 'add' | 'update' | 'remove'): string {
+  const action = method === 'add' ? '写入' : method === 'update' ? '修改' : '删除'
+  return `本轮运行已结束或无效，不能${action}长期记忆`
+}
 
 export type MemoryToolRequest = Extract<
   HostRequest,
@@ -44,10 +60,13 @@ export interface MemoryHostDeps {
   /** 记忆被工具改动后通知渲染层刷新面板。 */
   notify: (id: string) => void
   /**
-   * 本轮（runId）由主进程推导的记忆写入上限。缺省或未登记该 runId 时沿用
-   * 既有默认（项目会话写项目、会话写会话、永不写全局）。
+   * 本轮（runId）由主进程推导的记忆写入上限（显式状态）。
+   *
+   * 第五轮 P0：不再用 `undefined` 同时表示「没有 runId」与「runId 无效」。
+   * 缺省 resolver 时：显式 runId 一律视为无效（拒绝写入）；没有 runId 视为
+   * 旧路径兼容调用（沿用默认范围，永不写全局）。
    */
-  ceilingFor?: (sessionId: string, runId: string | undefined) => MemoryWriteCeiling | undefined
+  resolveRun?: (sessionId: string, runId: string | undefined) => MemoryRunResolution
 }
 
 export function createMemoryHostHandler(deps: MemoryHostDeps): (request: MemoryToolRequest) => unknown {
@@ -61,9 +80,20 @@ export function createMemoryHostHandler(deps: MemoryHostDeps): (request: MemoryT
     const canWrite = canWriteMemory(session)
     const visible = (): MemoryItem[] => visibleMemories(memory.all(), viewer)
     // 本轮写入上限（按 runId 绑定，由主进程在 send() 时推导；模型无法伪造）。
-    // 上限一旦收紧（仅本会话 / 禁止保存），任何 add / update / remove 都不能越界：
-    // 用户明确限定当前会话的内容，模型不能通过重新表达把它扩大成项目记忆。
-    const runCeiling = deps.ceilingFor?.(session.id, request.payload.runId)
+    // 第五轮 P0：显式 runId 必须先验证仍然有效；无效 / 已结束 / 跨会话 / 过期 /
+    // 容量淘汰 / 省略但会话仍有活跃运行，都拒绝写入（不退恢复到更宽的默认范围）。
+    // memoryList 是只读且只返回可信 viewer 可见的条目，不依赖运行上限，不阻断。
+    const resolveRun = (): MemoryRunResolution => {
+      if (deps.resolveRun) return deps.resolveRun(session.id, request.payload.runId)
+      return request.payload.runId
+        ? { status: 'invalid', reason: 'unknown' }
+        : { status: 'missing' }
+    }
+    const runCeilingOf = (method: 'add' | 'update' | 'remove'): MemoryWriteCeiling | undefined => {
+      const resolution = resolveRun()
+      if (resolution.status === 'invalid') throw new Error(invalidRunMessage(method))
+      return resolution.status === 'valid' ? resolution.ceiling : undefined
+    }
     const denyMessageFor = (ceiling: MemoryWriteCeiling | undefined): string | null =>
       ceiling === 'deny'
         ? '本轮用户要求不保存长期记忆（仅本次任务 / 明确不要记住），模型不能写入记忆'
@@ -72,20 +102,23 @@ export function createMemoryHostHandler(deps: MemoryHostDeps): (request: MemoryT
       const scope = canWrite ? writeScopeForCeiling(ceiling, viewer) : null
       return scope ? visible().find((item) => item.id === id && sameScope(item, scope)) : undefined
     }
+    /** 本轮上限与文本自身限定的更窄者：add 与 update 共用同一作用域约束。 */
+    const ceilingForText = (
+      runCeiling: MemoryWriteCeiling | undefined,
+      text: string,
+    ): MemoryWriteCeiling | undefined =>
+      combineCeilings(runCeiling, text ? deriveTurnMemoryCeiling(text, viewer) : undefined)
 
     switch (request.method) {
       case 'memoryList':
         return { items: visible() }
       case 'memoryAdd': {
         if (!canWrite) throw new Error('当前会话不能写入长期记忆（只读子会话与后台任务不写入）')
+        const runCeiling = runCeilingOf('add')
         const text = request.payload.text.trim()
         // 模型传入的文本自身若明确写了「仅本会话 / 仅本轮 / 不要记住」，即使没有本轮上限
         // 记录也绝不据此扩大到项目；有本轮上限时取两者更窄者（文本检查只是补充下界）。
-        const textCeiling = text ? deriveTurnMemoryCeiling(text, viewer) : undefined
-        const ceiling =
-          runCeiling && textCeiling
-            ? narrowerCeiling(runCeiling, textCeiling)
-            : (runCeiling ?? textCeiling)
+        const ceiling = ceilingForText(runCeiling, text)
         const denyMessage = denyMessageFor(ceiling)
         if (denyMessage) throw new Error(denyMessage)
         const writableScope = canWrite ? writeScopeForCeiling(ceiling, viewer) : null
@@ -105,14 +138,19 @@ export function createMemoryHostHandler(deps: MemoryHostDeps): (request: MemoryT
       }
       case 'memoryUpdate': {
         if (!canWrite) throw new Error('当前会话不能修改长期记忆（只读子会话与后台任务不写入）')
-        const denyMessage = denyMessageFor(runCeiling)
-        if (denyMessage) throw new Error(denyMessage)
+        const runCeiling = runCeilingOf('update')
         const text = request.payload.text.trim()
+        // 第五轮 P0-2：与 memory_add 收敛到同一作用域校验——新文本自身声明「仅本会话 /
+        // 仅本轮 / 不要记住」时，即使本轮上限更宽也不能把该文本写进项目条目；
+        // 于是判定可写目标时取本轮上限与文本限定的更窄者。
+        const ceiling = ceilingForText(runCeiling, text)
+        const denyMessage = denyMessageFor(ceiling)
+        if (denyMessage) throw new Error(denyMessage)
         if (!text) throw new Error('记忆内容不能为空')
         if (containsSensitiveSecret(text)) throw new Error('内容包含敏感信息，不能保存为长期记忆')
         // 只能改当前可写作用域内的条目：其他项目、其他会话、全局记忆，以及
         // 本轮上限之外（如会话限定本轮里的项目条目）都不可改。改写不改变条目原作用域。
-        const target = writableTarget(runCeiling, request.payload.id)
+        const target = writableTarget(ceiling, request.payload.id)
         if (!target) throw new Error('记忆条目不存在')
         const item = memory.update(target.id, { text })
         deps.notify(item.id)
@@ -120,6 +158,7 @@ export function createMemoryHostHandler(deps: MemoryHostDeps): (request: MemoryT
       }
       case 'memoryRemove': {
         if (!canWrite) throw new Error('当前会话不能删除长期记忆（只读子会话与后台任务不写入）')
+        const runCeiling = runCeilingOf('remove')
         const denyMessage = denyMessageFor(runCeiling)
         if (denyMessage) throw new Error(denyMessage)
         // 只能删除当前可写作用域内的条目：全局记忆与其他作用域条目不在此列。

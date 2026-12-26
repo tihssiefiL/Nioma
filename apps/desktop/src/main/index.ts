@@ -549,9 +549,12 @@ app.whenReady().then(() => {
     usageService.record(entry),
   )
   const memoryStore = new MemoryStore()
-  // 运行级记忆写入上限（第四轮 P0）：主进程内存表，按 runId 绑定本轮用户限定的
-  // 最大写入范围；模型工具（含子 Agent）不能越过，轮次结束 / 取消即清理。
+  // 运行级记忆写入上限（第四轮 P0，第五轮 P0 收紧）：主进程内存表，按 runId 绑定本轮
+  // 用户限定的最大写入范围；模型工具（含子 Agent）不能越过，轮次结束 / 取消 / 停止 /
+  // 运行时崩溃 / 会话删除即清理。查询返回显式状态：显式 runId 失效绝不放宽。
   const memoryTurnScopes = new MemoryTurnScopes()
+  // 运行时进程异常退出：它上面所有运行都不再可信，全部记录作废（之后一律 invalid）。
+  runtime.onExit(() => memoryTurnScopes.clearAll())
   // 内置技能随应用分发：打包后在 resources/skills，开发时在仓库 resources/skills。
   // 目录只读；首批内置内容 P2 定，机制先就位。
   const builtinSkillsDir = resolveBuiltinSkillsDir(app.getAppPath(), app.isPackaged, process.resourcesPath)
@@ -592,10 +595,13 @@ app.whenReady().then(() => {
     todos: todoStore,
     tasks: taskStore,
     attachments: attachmentService,
-    // 子 Agent 继承父 run 的记忆写入上限（收窄，不放宽）。
+    // 子 Agent 继承父 run 的记忆写入上限（收窄，不放宽）。只继承有效的父上限；
+    // 父 run 无效 / 过期时不登记 → 子 run 的写入被保守拒绝，绝不因此放宽。
     onChildRunStarted: (info) => {
-      const parentCeiling = memoryTurnScopes.ceilingFor(info.parentSessionId, info.parentRunId)
-      if (parentCeiling) memoryTurnScopes.register(info.childSessionId, info.childRunId, parentCeiling)
+      const parent = memoryTurnScopes.resolve(info.parentSessionId, info.parentRunId)
+      if (parent.status === 'valid') {
+        memoryTurnScopes.register(info.childSessionId, info.childRunId, parent.ceiling)
+      }
     },
   })
 
@@ -626,7 +632,7 @@ app.whenReady().then(() => {
     memory: memoryStore,
     session: (sessionId) => projectStore.getSession(sessionId),
     notify: (id) => pushToRenderers(MEMORY_PUSH.CHANGED, { id }),
-    ceilingFor: (sessionId, runId) => memoryTurnScopes.ceilingFor(sessionId, runId),
+    resolveRun: (sessionId, runId) => memoryTurnScopes.resolve(sessionId, runId),
   })
 
   const handleTodoTool = (
@@ -1726,7 +1732,12 @@ app.whenReady().then(() => {
     todoStore,
     mcpStore,
     taskStore,
-    (runId) => delegation.cancelForRun(runId),
+    // 用户主动停止（含 Esc 停全部）：立即作废运行级记忆上限，不等 run.finished；
+    // 停止后迟到的工具调用不能再用旧上限写入。
+    (runId) => {
+      memoryTurnScopes.expireRun(runId)
+      return delegation.cancelForRun(runId)
+    },
     runSnapshots,
     queueEvent,
     consultExpert,

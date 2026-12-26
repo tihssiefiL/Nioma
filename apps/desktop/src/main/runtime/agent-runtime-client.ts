@@ -32,6 +32,7 @@ export class AgentRuntimeClient {
   private readonly bootId = randomUUID()
   private eventHandler: ((event: RuntimeEvent) => void) | null = null
   private hostHandler: ((request: HostRequest) => Promise<unknown>) | null = null
+  private exitHandler: (() => void) | null = null
   /** Runs in flight, so a stop can target one conversation instead of "last". */
   private readonly runSessions = new Map<string, string>()
   private readonly sessionRuns = new Map<string, string>()
@@ -43,6 +44,15 @@ export class AgentRuntimeClient {
   /** Handle reverse RPC from the runtime (e.g. webSearch via hidden window). */
   onHostRequest(handler: (request: HostRequest) => Promise<unknown>): void {
     this.hostHandler = handler
+  }
+
+  /**
+   * 运行时进程异常退出（Worker 崩溃 / 被杀）：通知主进程作废依赖该进程的
+   * 运行级状态（如运行级记忆写入上限），避免旧 runId 仍被当作有效。
+   * 正常运行结束不走这里（由 run.finished 逐轮清理）。
+   */
+  onExit(handler: () => void): void {
+    this.exitHandler = handler
   }
 
   async start(): Promise<void> {
@@ -278,6 +288,7 @@ export class AgentRuntimeClient {
       console.error(`[AgentRuntime] exited with code ${code}`)
     }
     this.cleanup()
+    this.exitHandler?.()
   }
 
   private cleanup(): void {

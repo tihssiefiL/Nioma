@@ -13,8 +13,11 @@
  *   模型工具参数里没有 runId，运行时在工具闭包里注入；模型无法伪造或改写；
  * - `run.finished` / 停止 / 取消时清理；新的一轮使用新的 runId 重新推导，不残留；
  * - 只收窄、不放宽：`deny` < `session` < `project`。追加指令（steer）只能把上限
- *   收窄，不能扩大。未知 runId（例如单元测试或旧路径）沿用既有默认写范围
- *   （项目会话写项目 / 会话写会话，永不写全局），保持向后兼容。
+ *   收窄，不能扩大。
+ * - 第五轮 P0：显式 runId 必须仍然有效（已结束 / 取消 / 超时 / 未知 / 跨会话 /
+ *   容量淘汰 / 过期一律拒绝写入，不退恢复到更宽的默认范围）。只有**没有 runId 且该
+ *   会话没有任何活跃运行**时才视为旧路径 / 单元测试的合法兼容调用（沿用默认
+ *   范围，永不写全局）。
  */
 
 import {
@@ -75,6 +78,24 @@ interface TurnScopeEntry {
 const DEFAULT_MAX_ENTRIES = 4096
 const DEFAULT_TTL_MS = 6 * 60 * 60 * 1000
 
+/** 显式 runId 无效的原因（仅用于诊断与文案，不放宽权限）。 */
+export type MemoryRunInvalidReason = 'unknown' | 'session-mismatch' | 'identity-omitted'
+
+/**
+ * 一次运行级写入权限查询的明确结果（第五轮 P0）。
+ *
+ * 之前用 `undefined` 同时表达「没有 runId（合法兼容调用）」与「runId 无效」
+ * （未知 / 已结束 / 超时 / 跨会话 / 容量淘汰），导致迟到的工具请求退回项目默认
+ * 写权限。这里拆成三种状态：
+ * - `valid`：记录有效且未过期，按 ceiling 收窄；
+ * - `invalid`：显式 runId 无效，或会话仍有活跃运行时省略了 runId → 写入必须拒绝；
+ * - `missing`：没有 runId 且该会话没有任何活跃运行 → 旧路径 / 单元测试的合法兼容调用。
+ */
+export type MemoryRunResolution =
+  | { status: 'valid'; ceiling: MemoryWriteCeiling }
+  | { status: 'invalid'; reason: MemoryRunInvalidReason }
+  | { status: 'missing' }
+
 /**
  * 运行级记忆写入上限登记表（主进程内存，不落盘、不依赖进程级单例）。
  * 以 runId 为键并校验 sessionId：并发会话 / 并发 run 互不污染。
@@ -93,7 +114,15 @@ export class MemoryTurnScopes {
 
   register(sessionId: string, runId: string, ceiling: MemoryWriteCeiling): void {
     if (!sessionId || !runId) return
-    this.prune()
+    this.pruneExpired()
+    // 容量上限：只丢最早的记录（不写入任何永久 tombstone / 无限运行历史）。
+    // 被淘汰的旧 runId 之后查不到 → 归为 invalid 并拒绝写入，不会因此恢复或
+    // 放宽任何权限（要求：容量超限不得移除活跃记录导致权限恢复）。
+    while (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value
+      if (oldest === undefined) break
+      this.entries.delete(oldest)
+    }
     this.entries.set(runId, { sessionId, ceiling, at: this.now() })
   }
 
@@ -104,16 +133,40 @@ export class MemoryTurnScopes {
     existing.ceiling = narrowerCeiling(existing.ceiling, ceiling)
   }
 
-  ceilingFor(sessionId: string, runId: string | undefined): MemoryWriteCeiling | undefined {
-    if (!runId) return undefined
+  /**
+   * 解析一次 runId 的写入上限（显式状态，不做默认回落）。
+   *
+   * - 有效记录且未过期 → `valid`（刷新时间戳：活跃的长任务不会因为登记很久
+   *   而丢失权限；但过期本身永不放宽权限，过期即 `invalid`）；
+   * - 显式 runId 查不到 / 会话不匹配 / 已过期 → `invalid`；
+   * - 没有 runId：会话没有任何活跃运行时才是合法兼容调用（`missing`）；仍有
+   *   活跃运行时属于省略运行身份，同样 `invalid`（不能靠省略绕过运行级限制）。
+   */
+  resolve(sessionId: string, runId: string | undefined): MemoryRunResolution {
+    if (!sessionId) return { status: 'invalid', reason: 'unknown' }
+    if (!runId) {
+      return this.hasActiveRun(sessionId)
+        ? { status: 'invalid', reason: 'identity-omitted' }
+        : { status: 'missing' }
+    }
     const entry = this.entries.get(runId)
-    if (!entry) return undefined
-    if (entry.sessionId !== sessionId) return undefined
+    if (!entry) return { status: 'invalid', reason: 'unknown' }
+    if (entry.sessionId !== sessionId) return { status: 'invalid', reason: 'session-mismatch' }
     if (this.now() - entry.at > this.ttlMs) {
       this.entries.delete(runId)
-      return undefined
+      return { status: 'invalid', reason: 'unknown' }
     }
-    return entry.ceiling
+    entry.at = this.now()
+    return { status: 'valid', ceiling: entry.ceiling }
+  }
+
+  /** 会话当前是否有未过期的运行级权限记录（deny 也是限制，同样算活跃）。 */
+  hasActiveRun(sessionId: string): boolean {
+    this.pruneExpired()
+    for (const entry of this.entries.values()) {
+      if (entry.sessionId === sessionId) return true
+    }
+    return false
   }
 
   expireRun(runId: string): void {
@@ -126,20 +179,19 @@ export class MemoryTurnScopes {
     }
   }
 
+  /** 运行时进程异常退出：所有运行都不再可信，全部清空（之后一律 invalid）。 */
+  clearAll(): void {
+    this.entries.clear()
+  }
+
   size(): number {
     return this.entries.size
   }
 
-  private prune(): void {
+  private pruneExpired(): void {
     const cutoff = this.now() - this.ttlMs
     for (const [runId, entry] of this.entries) {
       if (entry.at < cutoff) this.entries.delete(runId)
-    }
-    // Map 保持插入顺序：超过容量时丢弃最早登记项（只丢上限记录，不影响记忆数据）。
-    while (this.entries.size >= this.maxEntries) {
-      const oldest = this.entries.keys().next().value
-      if (oldest === undefined) break
-      this.entries.delete(oldest)
     }
   }
 }

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -30,7 +30,11 @@ const SESSIONS: Record<string, FakeSession> = {
   'worker-1': { id: 'worker-1', mode: 'agent', projectId: 'A', scope: 'project', workerTaskId: 'task-1' },
 }
 
-function setup(): {
+function setup(options?: {
+  maxEntries?: number
+  ttlMs?: number
+  now?: () => number
+}): {
   store: MemoryStore
   call: (sessionId: string) => <M extends MemoryToolRequest['method']>(
     method: M,
@@ -44,12 +48,12 @@ function setup(): {
   const path = join(tempDir, 'memory.json')
   const store = new MemoryStore(path)
   const notified: string[] = []
-  const scopes = new MemoryTurnScopes()
+  const scopes = new MemoryTurnScopes(options)
   const handle = createMemoryHostHandler({
     memory: store,
     session: (id) => SESSIONS[id],
     notify: (id) => notified.push(id),
-    ceilingFor: (sessionId, runId) => scopes.ceilingFor(sessionId, runId),
+    resolveRun: (sessionId, runId) => scopes.resolve(sessionId, runId),
   })
   const call = (sessionId: string) => (method: string, payload: Record<string, unknown>) =>
     handle({ method, payload: { sessionId, ...payload } } as MemoryToolRequest)
@@ -60,6 +64,33 @@ afterEach(() => {
   if (tempDir) rmSync(tempDir, { recursive: true, force: true })
   tempDir = null
 })
+
+/** 权限拒绝前后对比：原始记忆文件内容、条目数、版本号、更新时间。 */
+function snapshot(store: MemoryStore, path: string) {
+  return {
+    file: existsSync(path) ? readFileSync(path, 'utf8') : null,
+    items: store.all().map((item) => ({
+      id: item.id,
+      text: item.text,
+      version: item.version,
+      updatedAt: item.updatedAt,
+      projectId: item.projectId,
+      sessionId: item.sessionId,
+    })),
+  }
+}
+
+type CallFn = ReturnType<typeof setup>['call']
+
+function callWithRun(
+  call: CallFn,
+  sessionId: string,
+  runId: string,
+  method: 'memoryAdd' | 'memoryUpdate' | 'memoryRemove',
+  payload: Record<string, unknown>,
+): unknown {
+  return call(sessionId)(method as never, { ...payload, runId })
+}
 
 describe('memory tools — scope', () => {
   it('memory_list 只返回当前会话可见的记忆（全局 + 绑定项目 + 本会话）', () => {
@@ -420,26 +451,45 @@ describe('memory tools — 第四轮 P0：写入上限与自动推断共享同�
     })
   })
 
-  it('memory_update 不能把条目改写成更大作用域（项目限定时项目条目仍是项目，不产生会话/全局）', () => {
-    const { store, call, scopes } = setup()
+  it('memory_update 新文本声明更窄作用域（仅本会话）时拒绝改写项目条目，原条目不变', () => {
+    const { store, call, scopes, notified, path } = setup()
     scopes.register('sess-a', 'run-p', 'project')
     const projectItem = store.add({ text: '项目 A 使用 Bun', source: 'inferred', projectId: 'A' })
+    const beforeFile = readFileSync(path, 'utf8')
+
+    expect(() =>
+      addWithRun(call, 'sess-a', 'run-p', 'memoryUpdate', {
+        id: projectItem.id,
+        text: '仅本会话使用中文回复',
+      }),
+    ).toThrow('记忆条目不存在')
+    // 拒绝无任何副作用：文件内容、条目版本/更新时间、通知次数都不变
+    expect(readFileSync(path, 'utf8')).toBe(beforeFile)
+    expect(store.all().find((item) => item.id === projectItem.id)).toMatchObject({
+      text: '项目 A 使用 Bun',
+      version: 1,
+      updatedAt: projectItem.updatedAt,
+      projectId: 'A',
+    })
+    expect(notified).toEqual([])
+
+    // 合法的同作用域（项目）更新仍正常：作用域不随改写改变
     const updated = addWithRun(call, 'sess-a', 'run-p', 'memoryUpdate', {
       id: projectItem.id,
-      text: '仅本会话使用中文回复',
-    }) as { item: { projectId?: string; sessionId?: string; version: number } }
-    expect(updated.item.projectId).toBe('A')
+      text: '项目 A 改用 pnpm',
+    }) as { item: { text: string; projectId?: string; sessionId?: string; version: number } }
+    expect(updated.item).toMatchObject({ text: '项目 A 改用 pnpm', projectId: 'A', version: 2 })
     expect(updated.item.sessionId).toBeUndefined()
-    expect(updated.item.version).toBe(2)
-    // 会话限定不能改写项目条目
+
+    // 会话限定的本轮（run-s）仍不能改项目条目
     scopes.register('sess-a', 'run-s', 'session')
     expect(() =>
       addWithRun(call, 'sess-a', 'run-s', 'memoryUpdate', { id: projectItem.id, text: '又改一次' }),
     ).toThrow('记忆条目不存在')
   })
 
-  it('同一会话连续两轮：按新 runId 切换上限，旧 runId 不残留；过期后回到默认', () => {
-    const { store, call, scopes } = setup()
+  it('同一会话连续两轮：按新 runId 切换上限，旧 runId 不残留；活跃运行中省略 runId 不绕过限制', () => {
+    const { store, call, scopes, notified } = setup()
     scopes.register('sess-a', 'run-1', deriveTurnMemoryCeiling('记住：仅项目 A 使用 Bun', VIEW_A))
     scopes.register('sess-a', 'run-2', deriveTurnMemoryCeiling('记住：仅本会话使用中文回复', VIEW_A))
 
@@ -454,16 +504,25 @@ describe('memory tools — 第四轮 P0：写入上限与自动推断共享同�
 
     // 模拟 run-1 结束（取消 / 完成都会走 expireRun）
     scopes.expireRun('run-1')
-    expect(scopes.ceilingFor('sess-a', 'run-1')).toBeUndefined()
-    // 已结束的 runId 不能被伪造重放（忽略 run-2 的限制也拿不到 run-1 的授权）
-    expect(scopes.ceilingFor('sess-a', 'run-2')).toBe('session')
-    expect(scopes.ceilingFor('sess-a', 'forged-run')).toBeUndefined()
-    expect(scopes.ceilingFor('sess-b', 'run-2')).toBeUndefined()
+    expect(scopes.resolve('sess-a', 'run-1').status).toBe('invalid')
+    // 已结束的 runId 不能被伪造重放（拿不到旧授权，也不退回默认）
+    expect(scopes.resolve('sess-a', 'run-2')).toEqual({ status: 'valid', ceiling: 'session' })
+    expect(scopes.resolve('sess-a', 'forged-run').status).toBe('invalid')
+    expect(scopes.resolve('sess-b', 'run-2')).toEqual({ status: 'invalid', reason: 'session-mismatch' })
 
-    const withoutRun = call('sess-a')('memoryAdd', { text: '默认范围的新项目规则' }) as {
+    // run-2 仍活跃且上限是 session：省略 runId 的写请求不能绕过它退回项目默认
+    const fileBefore = JSON.stringify(store.all())
+    const notifiedBefore = notified.length
+    expect(() => call('sess-a')('memoryAdd', { text: '默认范围的新项目规则' })).toThrow('长期记忆')
+    expect(JSON.stringify(store.all())).toBe(fileBefore)
+    expect(notified.length).toBe(notifiedBefore)
+
+    // run-2 也结束后，该会话没有任何活跃运行：合法的兼容调用回到默认（项目）
+    scopes.expireRun('run-2')
+    const compat = call('sess-a')('memoryAdd', { text: '默认范围的新项目规则' }) as {
       item: { projectId?: string; sessionId?: string }
     }
-    expect(withoutRun.item.projectId).toBe('A')
+    expect(compat.item.projectId).toBe('A')
     expect(store.all().every((item) => item.version === 1)).toBe(true)
   })
 
@@ -542,5 +601,306 @@ describe('deriveTurnMemoryCeiling — 用户原始输入决定模型工具最大
   it('会话身份与 viewer 一致性：viewerOfSession 是上限推导的可信输入', () => {
     const session = { id: 'sess-a', mode: 'agent' as const, projectId: 'A', scope: 'project' as const }
     expect(viewerOfSession(session)).toEqual(VIEW_A)
+  })
+})
+
+describe('memory tools — 第五轮 P0-1：过期 / 无效 runId 不得写入记忆', () => {
+  it('已结束 runId 的迟到 memoryAdd / memoryUpdate / memoryRemove 被拒绝且无副作用', () => {
+    const { store, call, scopes, notified, path } = setup()
+    scopes.register('sess-a', 'run-1', 'project')
+    const target = store.add({ text: '项目 A 使用 Bun', source: 'inferred', projectId: 'A' })
+    const before = snapshot(store, path)
+    const notifiedBefore = notified.length
+
+    scopes.expireRun('run-1')
+    expect(() => callWithRun(call, 'sess-a', 'run-1', 'memoryAdd', { text: '迟到写入' })).toThrow('长期记忆')
+    expect(() =>
+      callWithRun(call, 'sess-a', 'run-1', 'memoryUpdate', { id: target.id, text: '迟到修改' }),
+    ).toThrow('长期记忆')
+    expect(() => callWithRun(call, 'sess-a', 'run-1', 'memoryRemove', { id: target.id })).toThrow(
+      '长期记忆',
+    )
+    expect(snapshot(store, path)).toEqual(before)
+    expect(notified.length).toBe(notifiedBefore)
+  })
+
+  it('从未登记的 runId 与 sessionId 不匹配的 runId 都不能写入', () => {
+    const { store, call, scopes, path } = setup()
+    scopes.register('sess-a', 'run-a', 'project')
+    const before = snapshot(store, path)
+    expect(() => callWithRun(call, 'sess-a', 'never-registered', 'memoryAdd', { text: '伪造运行写入' })).toThrow(
+      '长期记忆',
+    )
+    expect(() => callWithRun(call, 'sess-b', 'run-a', 'memoryAdd', { text: '跨会话写入' })).toThrow(
+      '长期记忆',
+    )
+    expect(snapshot(store, path)).toEqual(before)
+    expect(store.all()).toEqual([])
+  })
+
+  it('模型请求缺失运行身份：会话仍有活跃运行时省略 runId 不能写入', () => {
+    const { store, call, scopes, path } = setup()
+    scopes.register('sess-a', 'run-s', 'session')
+    const before = snapshot(store, path)
+    expect(() => call('sess-a')('memoryAdd', { text: '省略运行的写入' })).toThrow('长期记忆')
+    expect(() => call('sess-a')('memoryUpdate', { id: 'any-id', text: '省略运行的修改' })).toThrow(
+      '长期记忆',
+    )
+    expect(() => call('sess-a')('memoryRemove', { id: 'any-id' })).toThrow('长期记忆')
+    expect(snapshot(store, path)).toEqual(before)
+  })
+
+  it('超过 TTL 的权限记录自动失效（不放宽）：过期后写入被拒绝', () => {
+    let now = 1000
+    const { store, call, scopes, path } = setup({ ttlMs: 100, now: () => now })
+    scopes.register('sess-a', 'run-p', 'project')
+    now = 1200
+    const before = snapshot(store, path)
+    expect(() => callWithRun(call, 'sess-a', 'run-p', 'memoryAdd', { text: '过期后写入' })).toThrow(
+      '长期记忆',
+    )
+    expect(scopes.resolve('sess-a', 'run-p').status).toBe('invalid')
+    expect(snapshot(store, path)).toEqual(before)
+    expect(store.all()).toEqual([])
+  })
+
+  it('容量清理后的旧运行：被淘汰的 runId 视为无效，不恢复权限', () => {
+    const { store, call, scopes, path } = setup({ maxEntries: 2 })
+    scopes.register('sess-a', 'run-1', 'session')
+    scopes.register('sess-a', 'run-2', 'project')
+    scopes.register('sess-a', 'run-3', 'project')
+    expect(scopes.resolve('sess-a', 'run-1').status).toBe('invalid')
+    const before = snapshot(store, path)
+    expect(() => callWithRun(call, 'sess-a', 'run-1', 'memoryAdd', { text: '被淘汰运行的迟到写入' })).toThrow(
+      '长期记忆',
+    )
+    expect(snapshot(store, path)).toEqual(before)
+    // 保留的新运行仍正常
+    expect(scopes.resolve('sess-a', 'run-2')).toEqual({ status: 'valid', ceiling: 'project' })
+    expect(scopes.resolve('sess-a', 'run-3').status).toBe('valid')
+  })
+
+  it('正常运行首次工具调用：有效 runId 按上限写入（项目）', () => {
+    const { store, call, scopes, notified } = setup()
+    scopes.register('sess-a', 'run-first', 'project')
+    const created = callWithRun(call, 'sess-a', 'run-first', 'memoryAdd', {
+      text: '项目 A 首次写入',
+    }) as { item: { projectId?: string; version: number } }
+    expect(created.item.projectId).toBe('A')
+    expect(created.item.version).toBe(1)
+    expect(store.all()).toHaveLength(1)
+    expect(notified.length).toBe(1)
+  })
+
+  it('用户停止 / 取消后迟到的工具调用被拒绝', () => {
+    const { store, call, scopes, path } = setup()
+    scopes.register('sess-a', 'run-stop', 'project')
+    const before = snapshot(store, path)
+    scopes.expireRun('run-stop')
+    expect(() => callWithRun(call, 'sess-a', 'run-stop', 'memoryAdd', { text: '停止后的迟到写入' })).toThrow(
+      '长期记忆',
+    )
+    expect(snapshot(store, path)).toEqual(before)
+  })
+
+  it('Worker 异常退出后：运行记录全部作废，迟到调用被拒绝', () => {
+    const { store, call, scopes, path } = setup()
+    scopes.register('sess-a', 'run-w1', 'project')
+    scopes.register('sess-b', 'run-w2', 'project')
+    const before = snapshot(store, path)
+    scopes.clearAll()
+    expect(() => callWithRun(call, 'sess-a', 'run-w1', 'memoryAdd', { text: '崩溃后的迟到写入' })).toThrow(
+      '长期记忆',
+    )
+    expect(() => callWithRun(call, 'sess-b', 'run-w2', 'memoryAdd', { text: '崩溃后的迟到写入' })).toThrow(
+      '长期记忆',
+    )
+    expect(snapshot(store, path)).toEqual(before)
+  })
+
+  it('同一会话新运行不继承旧运行上限', () => {
+    const { store, call, scopes } = setup()
+    scopes.register('sess-a', 'run-1', 'session')
+    scopes.expireRun('run-1')
+    scopes.register('sess-a', 'run-2', 'project')
+    expect(scopes.resolve('sess-a', 'run-1').status).toBe('invalid')
+    expect(scopes.resolve('sess-a', 'run-2')).toEqual({ status: 'valid', ceiling: 'project' })
+    const item = callWithRun(call, 'sess-a', 'run-2', 'memoryAdd', { text: '新运行的项目规则' }) as {
+      item: { projectId?: string; sessionId?: string }
+    }
+    expect(item.item.projectId).toBe('A')
+    expect(item.item.sessionId).toBeUndefined()
+  })
+
+  it('多项目、多会话并发运行互不污染', () => {
+    const { store, call, scopes } = setup()
+    scopes.register('sess-a', 'run-a', 'project')
+    scopes.register('sess-b', 'run-b', 'session')
+    scopes.register('chat-1', 'run-c', 'session')
+    const a = callWithRun(call, 'sess-a', 'run-a', 'memoryAdd', { text: '项目 A 规则' }) as {
+      item: { projectId?: string; sessionId?: string }
+    }
+    const b = callWithRun(call, 'sess-b', 'run-b', 'memoryAdd', { text: '项目 B 会话私有' }) as {
+      item: { projectId?: string; sessionId?: string }
+    }
+    const c = callWithRun(call, 'chat-1', 'run-c', 'memoryAdd', { text: '普通会话偏好' }) as {
+      item: { projectId?: string; sessionId?: string }
+    }
+    expect(a.item.projectId).toBe('A')
+    expect(a.item.sessionId).toBeUndefined()
+    expect(b.item.sessionId).toBe('sess-b')
+    expect(b.item.projectId).toBeUndefined()
+    expect(c.item.sessionId).toBe('chat-1')
+    expect(c.item.projectId).toBeUndefined()
+    expect(store.all().some((item) => item.projectId === 'B')).toBe(false)
+    const textsB = (call('sess-b')('memoryList', {}) as { items: Array<{ text: string }> }).items.map(
+      (item) => item.text,
+    )
+    expect(textsB).not.toContain('项目 A 规则')
+    const textsA = (call('sess-a')('memoryList', {}) as { items: Array<{ text: string }> }).items.map(
+      (item) => item.text,
+    )
+    expect(textsA).not.toContain('项目 B 会话私有')
+  })
+
+  it('子 Agent 不能扩大父运行授权：继承父上限，父 deny 则子也 deny', () => {
+    const { store, call, scopes } = setup()
+    scopes.register('sess-a', 'parent-run', 'session')
+    const parent = scopes.resolve('sess-a', 'parent-run')
+    expect(parent.status).toBe('valid')
+    scopes.register('child-1', 'child-run', parent.status === 'valid' ? parent.ceiling : 'deny')
+    const child = callWithRun(call, 'child-1', 'child-run', 'memoryAdd', { text: '子会话继承的规则' }) as {
+      item: { projectId?: string; sessionId?: string }
+    }
+    expect(child.item.sessionId).toBe('child-1')
+    expect(child.item.projectId).toBeUndefined()
+
+    scopes.register('sess-a', 'parent-deny', 'deny')
+    const parentDeny = scopes.resolve('sess-a', 'parent-deny')
+    expect(parentDeny.status).toBe('valid')
+    scopes.register('child-1', 'child-deny', parentDeny.status === 'valid' ? parentDeny.ceiling : 'deny')
+    expect(() =>
+      callWithRun(call, 'child-1', 'child-deny', 'memoryAdd', { text: '子会话不能越权' }),
+    ).toThrow('不保存长期记忆')
+    // 父运行无效 / 未登记时，子运行不会被登记 → 写入被保守拒绝
+    expect(() =>
+      callWithRun(call, 'child-1', 'child-unregistered', 'memoryAdd', { text: '子运行未登记' }),
+    ).toThrow('长期记忆')
+    expect(store.all().find((item) => item.sessionId === 'child-1')?.text).toBe('子会话继承的规则')
+  })
+
+  it('memoryList 不被失效运行阻断：只读、仅返回可信 viewer 可见条目，无写入副作用', () => {
+    const { store, call, scopes } = setup()
+    store.add({ text: '项目 A 规则', source: 'inferred', projectId: 'A' })
+    store.add({ text: '项目 B 规则', source: 'inferred', projectId: 'B' })
+    scopes.register('sess-a', 'run-x', 'project')
+    scopes.expireRun('run-x')
+    const listed = callWithRun(call, 'sess-a', 'run-x', 'memoryList', {}) as {
+      items: Array<{ text: string }>
+    }
+    expect(listed.items.map((item) => item.text)).toEqual(['项目 A 规则'])
+    expect(store.all()).toHaveLength(2)
+  })
+})
+
+describe('memory tools — 第五轮 P0-2：memory_update 与 memory_add 共用作用域约束', () => {
+  const VIEW_A = { projectId: 'A', sessionId: 'sess-a' }
+
+  it('项目条目不能更新为临时任务内容或明确禁止保存的内容（无副作用）', () => {
+    const { store, call, scopes, notified, path } = setup()
+    scopes.register('sess-a', 'run-p', 'project')
+    const projectItem = store.add({ text: '项目 A 使用 Bun', source: 'inferred', projectId: 'A' })
+    const before = snapshot(store, path)
+    expect(() =>
+      callWithRun(call, 'sess-a', 'run-p', 'memoryUpdate', { id: projectItem.id, text: '仅本轮使用英文' }),
+    ).toThrow('不保存长期记忆')
+    expect(() =>
+      callWithRun(call, 'sess-a', 'run-p', 'memoryUpdate', {
+        id: projectItem.id,
+        text: '本次任务暂时使用 npm',
+      }),
+    ).toThrow('不保存长期记忆')
+    expect(() =>
+      callWithRun(call, 'sess-a', 'run-p', 'memoryUpdate', {
+        id: projectItem.id,
+        text: '不要记住这个，也保存到长期记忆',
+      }),
+    ).toThrow('不保存长期记忆')
+    expect(snapshot(store, path)).toEqual(before)
+    expect(notified).toEqual([])
+  })
+
+  it('会话条目更新为同会话内容仍正常且不改变作用域', () => {
+    const { store, call, scopes } = setup()
+    scopes.register('sess-a', 'run-s', 'session')
+    const sessionItem = store.add({
+      text: '本会话使用中文回复',
+      source: 'inferred',
+      sessionId: 'sess-a',
+    })
+    const updated = callWithRun(call, 'sess-a', 'run-s', 'memoryUpdate', {
+      id: sessionItem.id,
+      text: '本会话使用英文回复',
+    }) as { item: { text: string; sessionId?: string; projectId?: string; version: number } }
+    expect(updated.item).toMatchObject({ text: '本会话使用英文回复', version: 2 })
+    expect(updated.item.sessionId).toBe('sess-a')
+    expect(updated.item.projectId).toBeUndefined()
+  })
+
+  it('用户要求仅当前会话、模型省略限定词后更新项目记忆：拒绝且不泄漏到其他会话', () => {
+    const { store, call, scopes, path } = setup()
+    const runCeiling = deriveTurnMemoryCeiling('记住：仅本会话使用中文回复', VIEW_A)
+    expect(runCeiling).toBe('session')
+    scopes.register('sess-a', 'run-s', runCeiling)
+    const projectItem = store.add({ text: '项目 A 使用 Bun', source: 'inferred', projectId: 'A' })
+    const before = snapshot(store, path)
+    expect(() =>
+      callWithRun(call, 'sess-a', 'run-s', 'memoryUpdate', { id: projectItem.id, text: '使用中文回复' }),
+    ).toThrow('记忆条目不存在')
+    expect(snapshot(store, path)).toEqual(before)
+    const visibleToChild = (
+      call('child-1')('memoryList', {}) as { items: Array<{ text: string }> }
+    ).items.map((item) => item.text)
+    expect(visibleToChild).not.toContain('使用中文回复')
+    expect(visibleToChild).not.toContain('仅本会话使用中文回复')
+  })
+
+  it('模型试图修改全局条目、已失效运行更新旧条目均被拒绝且文件不变', () => {
+    const { store, call, scopes, notified, path } = setup()
+    scopes.register('sess-a', 'run-p', 'project')
+    const globalItem = store.add({ text: '默认使用 Bun', source: 'user' })
+    const projectItem = store.add({ text: '项目 A 使用 Bun', source: 'inferred', projectId: 'A' })
+    const before = snapshot(store, path)
+    expect(() =>
+      callWithRun(call, 'sess-a', 'run-p', 'memoryUpdate', {
+        id: globalItem.id,
+        text: '所有项目改用 pnpm',
+      }),
+    ).toThrow('记忆条目不存在')
+    expect(snapshot(store, path)).toEqual(before)
+    scopes.expireRun('run-p')
+    expect(() =>
+      callWithRun(call, 'sess-a', 'run-p', 'memoryUpdate', {
+        id: projectItem.id,
+        text: '失效运行改旧条目',
+      }),
+    ).toThrow('长期记忆')
+    expect(snapshot(store, path)).toEqual(before)
+    expect(notified).toEqual([])
+  })
+
+  it('更新文本含敏感信息时拒绝且原条目与版本不变', () => {
+    const { store, call, scopes, notified, path } = setup()
+    scopes.register('sess-a', 'run-p', 'project')
+    const projectItem = store.add({ text: '项目 A 使用 Bun', source: 'inferred', projectId: 'A' })
+    const before = snapshot(store, path)
+    expect(() =>
+      callWithRun(call, 'sess-a', 'run-p', 'memoryUpdate', {
+        id: projectItem.id,
+        text: '数据库密码是 synthetic-password',
+      }),
+    ).toThrow('敏感信息')
+    expect(snapshot(store, path)).toEqual(before)
+    expect(notified).toEqual([])
   })
 })
