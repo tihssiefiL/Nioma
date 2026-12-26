@@ -1,4 +1,4 @@
-import type { AgentGrant, AgentToolPolicy, ChildWriteScope } from '@nioma/protocol'
+import type { AgentGrant, AgentToolPolicy, ChildRunPolicy, ChildWriteScope, DelegationRole } from '@nioma/protocol'
 
 /**
  * 子会话的授权档位要跟着**会话**走，而不是跟着某一轮派发。
@@ -97,4 +97,195 @@ export function childSendBlockReason(session: {
     '计划一经确认，任务边界与授权就固定了；在这里追加要求等于在未审阅的情况下改代码。',
     '需要调整请在需求分析里修改计划并重新确认，或重试该任务。',
   ].join('')
+}
+
+// ---------------------------------------------------------------------------
+// 子 Agent 确定性角色配置（第十一轮 P1）
+// ---------------------------------------------------------------------------
+
+/**
+ * 所有子会话都隐藏的递归委派工具。
+ *
+ * 宿主服务层已经拒绝「子会话再派发」（DELEGATION_DEPTH），这里只是把无法成功
+ * 的工具定义从子会话工具集中移除以减少上下文成本；溯源校验不依赖这层隐藏。
+ */
+export const CHILD_DENIED_TOOLS: readonly string[] = ['delegate_agent', 'delegate_agents']
+
+/** 只读分析型子会话的允许工具：只读代码检索与必要状态读取，不含命令/写入/委派。 */
+const EXPLORE_TOOLS: readonly string[] = [
+  'read',
+  'grep',
+  'find',
+  'skill',
+  'memory_list',
+  'todo_list',
+  'task_list',
+]
+
+/** 实现型子会话：读写代码 + 经授权的命令执行/验证，不含递归委派与页面/联网工具。 */
+const IMPLEMENT_TOOLS: readonly string[] = [
+  'read',
+  'grep',
+  'find',
+  'edit',
+  'write',
+  'bash',
+  'bash_background',
+  'job_output',
+  'job_cancel',
+  'shell_run',
+  'shell_reset',
+  'skill',
+  'memory_list',
+  'todo_list',
+  'task_list',
+  'propose_plan',
+  'present',
+]
+
+/**
+ * 验证型子会话：运行测试/构建/检查并读取结果。
+ *
+ * 注意：验证型不是「天然只读」——测试/构建命令可能产生文件变化。它不暴露
+ * edit/write，但保留 bash/bash_background 以执行验证命令；这些命令仍受宿主
+ * 命令授权、审批与 WorkspaceGrant 约束，同时给项目写授权以免在只读沙箱里
+ * 无法运行会写缓存的测试工具。
+ */
+const VERIFY_TOOLS: readonly string[] = [
+  'read',
+  'grep',
+  'find',
+  'bash',
+  'bash_background',
+  'job_output',
+  'job_cancel',
+  'skill',
+  'memory_list',
+  'todo_list',
+  'task_list',
+  'present',
+]
+
+const ROLE_PROMPTS: Record<Exclude<DelegationRole, 'general'>, string> = {
+  explore:
+    '本子任务是只读分析：只使用搜索与阅读工具定位/分析信息，不要尝试修改任何文件或执行命令。' +
+    '结论必须给出可核对证据（文件路径与关键片段/位置），信息不足时明确说明假设或未确认项，不要向用户提问。',
+  implement:
+    '本子任务是实现型：只修改任务范围内的文件，使用读写/编辑工具完成明确改动，不要在无关文件上扩大改动。' +
+    '需要验证时遵守命令授权与审批；无法完成的步骤如实说明，不要向用户提问。',
+  verify:
+    '本子任务是验证型：运行任务要求的测试/构建/检查并如实报告实际结果。你只能读取与执行验证命令，' +
+    '不要修改源码；测试命令可能产生文件变化，必须遵守命令授权与审批。不要向用户提问。',
+}
+
+export interface ChildRoleProfile {
+  role: DelegationRole
+  writeScope: ChildWriteScope
+  toolPolicy: AgentToolPolicy
+  /** 是否开启方案审批门禁（无 write/edit 工具的角色不需要）。 */
+  planApproval: boolean
+  rolePrompt?: string
+}
+
+export const CHILD_ROLE_PROFILES: Record<DelegationRole, ChildRoleProfile> = {
+  general: {
+    role: 'general',
+    writeScope: 'project-write',
+    toolPolicy: { deny: [...CHILD_DENIED_TOOLS] },
+    planApproval: true,
+  },
+  explore: {
+    role: 'explore',
+    writeScope: 'readonly',
+    toolPolicy: { allow: [...EXPLORE_TOOLS], deny: [...READONLY_CHILD_TOOL_DENY, ...CHILD_DENIED_TOOLS] },
+    planApproval: false,
+    rolePrompt: ROLE_PROMPTS.explore,
+  },
+  implement: {
+    role: 'implement',
+    writeScope: 'project-write',
+    toolPolicy: { allow: [...IMPLEMENT_TOOLS], deny: [...CHILD_DENIED_TOOLS] },
+    planApproval: true,
+    rolePrompt: ROLE_PROMPTS.implement,
+  },
+  verify: {
+    role: 'verify',
+    writeScope: 'project-write',
+    toolPolicy: { allow: [...VERIFY_TOOLS], deny: [...CHILD_DENIED_TOOLS] },
+    planApproval: false,
+    rolePrompt: ROLE_PROMPTS.verify,
+  },
+}
+
+export function resolveChildRole(...candidates: unknown[]): DelegationRole {
+  for (const candidate of candidates) {
+    if (candidate === 'general' || candidate === 'explore' || candidate === 'implement' || candidate === 'verify') {
+      return candidate
+    }
+  }
+  // 未知角色 / 旧调用兼容：保守回到 general。
+  return 'general'
+}
+
+/** 合并两层工具策略：只做收窄（allow 取交集，deny 取并集）。 */
+export function intersectToolPolicies(
+  a?: AgentToolPolicy,
+  b?: AgentToolPolicy,
+): AgentToolPolicy | undefined {
+  if (!a) return b
+  if (!b) return a
+  let allow: string[] | undefined
+  if (a.allow && b.allow) {
+    const bSet = new Set(b.allow)
+    allow = a.allow.filter((name) => bSet.has(name))
+  } else {
+    allow = a.allow ?? b.allow
+  }
+  const deny = [...new Set([...(a.deny ?? []), ...(b.deny ?? [])])]
+  return {
+    ...(allow ? { allow: [...new Set(allow)] } : {}),
+    ...(deny.length > 0 ? { deny } : {}),
+  }
+}
+
+export interface EffectiveChildRole {
+  role: DelegationRole
+  profile: ChildRoleProfile
+  writeScope: ChildWriteScope
+  toolPolicy: AgentToolPolicy
+  planApproval: boolean
+  rolePrompt?: string
+}
+
+/**
+ * 结合任务角色、宿主显式策略与调用方角色提示词得出子会话实际配置。
+ *
+ * - 权限只收窄：只读策略（角色只读或调用方 readonly）优先；工具策略取交集；
+ * - 所有角色默认 deny 递归委派工具；
+ * - 调用方 rolePrompt 与角色模板按顺序拼接，不丢弃调用方指令。
+ */
+export function resolveChildRoleConfig(input: {
+  taskRole?: DelegationRole
+  policyRole?: DelegationRole
+  policy: ChildRunPolicy
+}): EffectiveChildRole {
+  const role = resolveChildRole(input.taskRole, input.policyRole)
+  const profile = CHILD_ROLE_PROFILES[role]
+  const readonly = profile.writeScope === 'readonly' || input.policy.writeScope === 'readonly'
+  const writeScope: ChildWriteScope = readonly ? 'readonly' : 'project-write'
+  let toolPolicy = intersectToolPolicies(input.policy.toolPolicy, profile.toolPolicy)
+  if (readonly) toolPolicy = intersectToolPolicies(toolPolicy, readonlyChildToolPolicy())
+  toolPolicy = intersectToolPolicies(toolPolicy, { deny: [...CHILD_DENIED_TOOLS] }) ?? { deny: [...CHILD_DENIED_TOOLS] }
+  const planApproval = !readonly && profile.planApproval
+  if (planApproval) toolPolicy = withPlanGateTools(toolPolicy) ?? toolPolicy
+  const callerPrompt = input.policy.rolePrompt?.trim()
+  const rolePrompt = [callerPrompt, profile.rolePrompt].filter(Boolean).join('\n\n') || undefined
+  return {
+    role,
+    profile,
+    writeScope,
+    toolPolicy,
+    planApproval,
+    ...(rolePrompt ? { rolePrompt } : {}),
+  }
 }

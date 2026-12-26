@@ -8,10 +8,15 @@ import {
   type AgentToolPolicy,
   type ChildRunPolicy,
   type ChildWriteScope,
+  type DelegationAcceptance,
+  type DelegationDelivery,
   type DelegationOutcome,
+  type DelegationRole,
   type DelegationTask,
+  type DelegationUsageSummary,
   type RuntimePayloadMap,
   type TurnOutcomeSummary,
+  type Usage,
   DELEGATION_DIAGNOSTIC_CHAR_LIMIT,
   DELEGATION_OUTPUT_CHAR_LIMIT,
 } from '@nioma/protocol'
@@ -28,7 +33,13 @@ import type { SkillStore } from './skill-store'
 import type { PluginManager } from './plugins/plugin-manager'
 import { buildPluginRunPlan, mergePluginSkills, pluginOnlyMcpPlan } from './plugin-run'
 import type { ProjectTodoStore } from './project-todo-store'
-import { readonlyChildToolPolicy, withPlanGateTools } from './child-session-policy'
+import {
+  resolveChildRoleConfig,
+  type EffectiveChildRole,
+} from './child-session-policy'
+import { evaluateChildDelivery } from './delegation-delivery'
+import { trimChildMemories, trimChildSkills, trimChildTasks, trimChildTodos } from './child-context'
+import { summarizeUsage, type BatchChildMeta, type BatchMeta } from './delegation-batch'
 
 /**
  * Delegation 只用到的交互 broker 切面。按结构类型声明，避免为传一个
@@ -97,6 +108,14 @@ interface ChildRun {
   diagnostic?: string
   finishedAt?: number
   outcome?: TurnOutcomeSummary
+  role: DelegationRole
+  acceptance?: DelegationAcceptance
+  changedFiles: string[]
+  outputTruncated: boolean
+  runStatus?: 'done' | 'failed' | 'stopped'
+  usage?: DelegationUsageSummary
+  delivery?: DelegationDelivery
+  projectRoot: string
   resolve: (outcome: DelegationOutcome) => void
 }
 
@@ -140,6 +159,13 @@ export class DelegationService {
   private readonly children = new Map<string, ChildRun>()
   private readonly byRunId = new Map<string, string>()
   private readonly byParentRun = new Map<string, Set<string>>()
+  /** 批次元数据：父 run 结束前保留（有界），供费用/交付汇总消费。 */
+  private readonly batches = new Map<string, BatchMeta>()
+  /** 子 runId → 父批次归属（有界）：子 run.finished 记账时打上 parentRunId/batchId/role。 */
+  private readonly childRunMeta = new Map<
+    string,
+    { parentRunId: string; batchId: string; role: DelegationRole; childSessionId: string }
+  >()
 
   constructor(private readonly deps: DelegationDeps) {}
 
@@ -276,6 +302,10 @@ export class DelegationService {
     status: string
     text?: string
     outcome?: TurnOutcomeSummary
+    changes?: ReadonlyArray<{ path: string }>
+    usage?: Usage
+    durationMs?: number
+    startedAt?: number
   }): void {
     const childId = this.byRunId.get(event.runId)
     if (!childId) return
@@ -283,8 +313,9 @@ export class DelegationService {
     const child = this.children.get(childId)
     if (!child || child.status !== 'running') return
 
-    let status: ChildStatus =
+    const runStatus: 'done' | 'failed' | 'stopped' =
       event.status === 'done' ? 'done' : event.status === 'stopped' ? 'stopped' : 'failed'
+    let status: ChildStatus = runStatus
     const outcome = event.outcome
     // 子会话说「完成」不等于任务干净完成：结构化证据里有未解决失败或验收未通过时，
     // 不能按成功交回父会话，否则父 Agent 会把部分失败汇总成全部完成。
@@ -297,16 +328,34 @@ export class DelegationService {
       status = outcome.verification === 'cancelled' ? 'stopped' : 'failed'
       diagnostic = '子会话结束时存在未解决失败或验收未通过，已按未完成交回父会话。'
     }
-    const output = (event.text ?? '').trim()
+    const rawOutput = (event.text ?? '').trim()
+    const outputLimit = child.outputLimit ?? DELEGATION_OUTPUT_CHAR_LIMIT
     // A child that ended without text still owes the parent an answer, but the
     // fallback is read from its session log — never the failing run's error text,
     // which would hand the parent a stack trace instead of a conclusion.
+    const output = rawOutput ? truncate(rawOutput, outputLimit) : this.fallbackSummary(child)
+    child.outputTruncated = rawOutput.length > outputLimit
+    child.runStatus = runStatus
+    child.changedFiles = (event.changes ?? []).map((change) => change.path)
+    child.usage = summarizeUsage(event.usage)
+    const delivery = evaluateChildDelivery({
+      role: child.role,
+      ...(child.acceptance ? { acceptance: child.acceptance } : {}),
+      runStatus,
+      settledStatus: status,
+      ...(outcome ? { outcome } : {}),
+      output,
+      changes: event.changes ?? [],
+      projectRoot: child.projectRoot,
+      truncated: child.outputTruncated,
+      ...(diagnostic ? { diagnostic } : {}),
+    })
+    child.delivery = delivery
     this.settle(child, status, {
-      output: output
-        ? truncate(output, child.outputLimit ?? DELEGATION_OUTPUT_CHAR_LIMIT)
-        : this.fallbackSummary(child),
+      output,
       ...(outcome ? { outcome } : {}),
       ...(diagnostic ? { diagnostic } : {}),
+      delivery,
     })
   }
 
@@ -374,6 +423,12 @@ export class DelegationService {
       resolve = settle
     })
 
+    const roleConfig = resolveChildRoleConfig({
+      ...(task.role ? { taskRole: task.role } : {}),
+      ...(args.policy.role ? { policyRole: args.policy.role } : {}),
+      policy: args.policy,
+    })
+
     let childId = ''
     try {
       const record = this.deps.store.createSession({
@@ -385,7 +440,7 @@ export class DelegationService {
         parentSessionId: parent.id,
         origin: 'child',
         // 档位写进会话：用户之后在子会话里发言时，授权也要按它算。
-        childWriteScope: args.policy.writeScope,
+        childWriteScope: roleConfig.writeScope,
       })
       childId = record.id
     } catch (error) {
@@ -417,9 +472,21 @@ export class DelegationService {
         task.outputLimit !== undefined && task.outputLimit > 0 && task.outputLimit <= 64_000
           ? task.outputLimit
           : undefined,
+      role: roleConfig.role,
+      ...(task.acceptance ? { acceptance: task.acceptance } : {}),
+      changedFiles: [],
+      outputTruncated: false,
+      projectRoot: args.projectRoot,
       resolve,
     }
     this.children.set(childId, child)
+    this.ensureBatch(parentRunId, parent.id).children.push({
+      childSessionId: childId,
+      title,
+      role: roleConfig.role,
+      status: 'starting',
+      startedAt: child.startedAt,
+    })
     const siblings = this.byParentRun.get(parentRunId) ?? new Set<string>()
     siblings.add(childId)
     this.byParentRun.set(parentRunId, siblings)
@@ -431,6 +498,7 @@ export class DelegationService {
       projectId: args.projectId,
       parentSessionId: parent.id,
       policy: args.policy,
+      roleConfig,
     })
     return done
   }
@@ -444,17 +512,12 @@ export class DelegationService {
       projectId: string
       parentSessionId: string
       policy: ChildRunPolicy
+      roleConfig: EffectiveChildRole
     },
   ): Promise<void> {
-    const readonly = args.policy.writeScope === 'readonly'
+    const { roleConfig } = args
     // 在启动前关联，首个请求和后续请求都读取父会话当前状态。
     this.deps.interactions?.inheritAutoMode(child.childSessionId, args.parentSessionId)
-    // 只读档位总是带策略（即使调用方没给，也要拿掉写类工具）。
-    // 写档位开启方案门禁（下面 planApproval: !readonly），allow 白名单
-    // 必须包含 propose_plan，否则子会话被门禁拦住却拿不到解锁工具。
-    const toolPolicy = readonly
-      ? readonlyChildToolPolicy(args.policy.toolPolicy)
-      : withPlanGateTools(args.policy.toolPolicy)
     try {
       // 子会话与父会话共享同一套项目插件：只继承插件声明的 MCP 服务器，不继承用户级选择。
       const childPlan = buildPluginRunPlan(this.deps.plugins, {
@@ -467,21 +530,27 @@ export class DelegationService {
         sessionId: child.childSessionId,
         input: args.prompt,
         channel: args.channel,
-        grants: this.childGrants(child.childSessionId, args.projectRoot, args.policy.writeScope),
+        grants: this.childGrants(child.childSessionId, args.projectRoot, roleConfig.writeScope),
         context: this.childContext(args.projectId, args.parentSessionId, child.childSessionId),
         mode: 'agent',
+        promptProfile: 'child',
         ...(pluginMcp ? { mcp: pluginMcp } : {}),
-        // 只读子会话没有写入可拦截，再要求交方案只是多一轮无效弹层。
-        planApproval: !readonly,
-        ...(args.policy.rolePrompt ? { rolePrompt: args.policy.rolePrompt } : {}),
-        ...(toolPolicy ? { toolPolicy } : {}),
+        // 只读/无写工具角色不需要方案门禁；其余按角色配置保留。
+        planApproval: roleConfig.planApproval,
+        ...(roleConfig.rolePrompt ? { rolePrompt: roleConfig.rolePrompt } : {}),
+        toolPolicy: roleConfig.toolPolicy,
         // 命令白名单只在调用方显式给了才传：它是比工具策略更严的一层，
         // 缺省不启用，普通子会话的命令仍走风险评估与审批。
         ...(args.policy.commandAllowlist?.length
           ? { commandAllowlist: args.policy.commandAllowlist }
           : {}),
+        // 宿主配置的自动验收命令：不接受子任务输出/模型参数。
+        ...(args.policy.verificationCommands?.length
+          ? { verification: args.policy.verificationCommands }
+          : {}),
       })
       child.runId = runId
+      this.registerChildRun(runId, child)
       this.deps.onChildRunStarted?.({
         parentSessionId: args.parentSessionId,
         parentRunId: child.parentRunId,
@@ -496,6 +565,10 @@ export class DelegationService {
         return
       }
       child.status = 'running'
+      this.updateBatchChild(child.parentRunId, child.childSessionId, {
+        childRunId: runId,
+        status: 'running',
+      })
       this.byRunId.set(runId, child.childSessionId)
       // Same bookkeeping as a user-sent turn, so opening the child later shows
       // its input, steps, duration and changes instead of an empty pane.
@@ -553,21 +626,23 @@ export class DelegationService {
       projectId,
       sessionPlugins: child?.plugins ?? [],
     })
+    const skills = project
+      ? mergePluginSkills(
+          this.deps.skills.catalogForSession({
+            projectRoot: project.root,
+            skillRefs: project.skillRefs,
+            skillPins: child?.skillPins,
+          }),
+          pluginPlan,
+        )
+      : []
     return {
+      // 项目规则 / 安全规则完整保留，不因精简而删除。
       projectInstructions: project ? readProjectInstructions([project.root]) : '',
-      memory,
-      todos: this.deps.todos?.list(projectId) ?? [],
-      tasks: this.deps.tasks?.list(childSessionId) ?? [],
-      skills: project
-        ? mergePluginSkills(
-            this.deps.skills.catalogForSession({
-              projectRoot: project.root,
-              skillRefs: project.skillRefs,
-              skillPins: child?.skillPins,
-            }),
-            pluginPlan,
-          )
-        : [],
+      memory: trimChildMemories(memory),
+      todos: trimChildTodos(this.deps.todos?.list(projectId) ?? []),
+      tasks: trimChildTasks(this.deps.tasks?.list(childSessionId) ?? []),
+      skills: trimChildSkills(skills),
       ...(pluginPlan.configs.length > 0 ? { pluginConfigs: pluginPlan.configs } : {}),
     }
   }
@@ -575,7 +650,12 @@ export class DelegationService {
   private settle(
     child: ChildRun,
     status: ChildStatus,
-    fields: { output?: string; diagnostic?: string; outcome?: TurnOutcomeSummary } = {},
+    fields: {
+      output?: string
+      diagnostic?: string
+      outcome?: TurnOutcomeSummary
+      delivery?: DelegationDelivery
+    } = {},
   ): void {
     if (child.status === 'done' || child.status === 'failed' || child.status === 'stopped') return
     if (child.status === 'timeout') return
@@ -584,14 +664,43 @@ export class DelegationService {
     if (fields.output !== undefined) child.output = fields.output
     if (fields.diagnostic !== undefined) child.diagnostic = fields.diagnostic
     if (fields.outcome !== undefined) child.outcome = fields.outcome
+    const settledStatus =
+      status === 'starting' || status === 'running' ? 'failed' : status
+    const delivery =
+      fields.delivery ??
+      evaluateChildDelivery({
+        role: child.role,
+        ...(child.acceptance ? { acceptance: child.acceptance } : {}),
+        runStatus: child.runStatus ?? (settledStatus === 'stopped' ? 'stopped' : 'failed'),
+        settledStatus,
+        ...(child.outcome ? { outcome: child.outcome } : {}),
+        output: child.output ?? '',
+        changes: child.changedFiles.map((path) => ({ path })),
+        projectRoot: child.projectRoot,
+        truncated: child.outputTruncated,
+        ...(child.diagnostic ? { diagnostic: child.diagnostic } : {}),
+      })
+    child.delivery = delivery
+    this.updateBatchChild(child.parentRunId, child.childSessionId, {
+      ...(child.runId ? { childRunId: child.runId } : {}),
+      status: child.status,
+      delivery,
+      ...(child.usage ? { usage: child.usage } : {}),
+      ...(child.finishedAt !== undefined ? { finishedAt: child.finishedAt } : {}),
+      durationMs: Math.max(0, (child.finishedAt ?? this.now()) - child.startedAt),
+      truncated: child.outputTruncated,
+    })
     child.resolve({
       childSessionId: child.childSessionId,
       title: child.title,
-      status: status === 'starting' || status === 'running' ? 'failed' : status,
+      status: settledStatus,
       output: child.output ?? '',
       durationMs: Math.max(0, child.finishedAt - child.startedAt),
       ...(child.diagnostic ? { diagnostic: child.diagnostic } : {}),
       ...(child.outcome ? { outcome: child.outcome } : {}),
+      role: child.role,
+      delivery,
+      ...(child.usage ? { usage: child.usage } : {}),
     })
     // 落定后释放子任务记录：否则 children / byParentRun 随运行次数无限增长，
     // 关闭会话或进程退出后也留着旧 runId。父会话已拿到 outcome，无需再保留。
@@ -600,6 +709,92 @@ export class DelegationService {
     if (siblings) {
       siblings.delete(child.childSessionId)
       if (siblings.size === 0) this.byParentRun.delete(child.parentRunId)
+    }
+  }
+
+  /** 仍可查询的批次数量（诊断与泄漏检查用）。 */
+  activeBatchCount(): number {
+    return this.batches.size
+  }
+
+  /** 取走某个子 run 的归属信息（子 run.finished 记账用，取一次即删）。 */
+  takeChildRunMeta(runId: string): {
+    parentRunId: string
+    batchId: string
+    role: DelegationRole
+    childSessionId: string
+  } | null {
+    const meta = this.childRunMeta.get(runId)
+    if (!meta) return null
+    this.childRunMeta.delete(runId)
+    return meta
+  }
+
+  /** 取走父 run 结束时应合并的批次元数据（父 run.finished 调用一次）。 */
+  consumeBatch(parentRunId: string): BatchMeta | null {
+    const batch = this.batches.get(parentRunId)
+    if (!batch) return null
+    this.batches.delete(parentRunId)
+    // 清理该批次尚未取走的子 run 归属，避免无界残留。
+    for (const [runId, meta] of this.childRunMeta) {
+      if (meta.parentRunId === parentRunId) this.childRunMeta.delete(runId)
+    }
+    return batch
+  }
+
+  /** 不取走的批次查询（诊断/测试用）。 */
+  peekBatch(parentRunId: string): BatchMeta | undefined {
+    return this.batches.get(parentRunId)
+  }
+
+  private ensureBatch(parentRunId: string, parentSessionId: string): BatchMeta {
+    const existing = this.batches.get(parentRunId)
+    if (existing) return existing
+    const batch: BatchMeta = {
+      batchId: parentRunId,
+      parentSessionId,
+      parentRunId,
+      startedAt: this.now(),
+      children: [],
+    }
+    this.batches.delete(parentRunId)
+    this.batches.set(parentRunId, batch)
+    while (this.batches.size > 64) {
+      const oldest = this.batches.keys().next().value
+      if (oldest === undefined || oldest === parentRunId) break
+      this.batches.delete(oldest)
+    }
+    return batch
+  }
+
+  private updateBatchChild(
+    parentRunId: string,
+    childSessionId: string,
+    patch: Partial<BatchChildMeta>,
+  ): void {
+    const batch = this.batches.get(parentRunId)
+    if (!batch) return
+    const child = batch.children.find((item) => item.childSessionId === childSessionId)
+    if (!child) return
+    Object.assign(child, patch)
+  }
+
+  private registerChildRun(runId: string, child: ChildRun): void {
+    this.updateBatchChild(child.parentRunId, child.childSessionId, {
+      childRunId: runId,
+      status: 'running',
+    })
+    this.childRunMeta.delete(runId)
+    this.childRunMeta.set(runId, {
+      parentRunId: child.parentRunId,
+      batchId: child.parentRunId,
+      role: child.role,
+      childSessionId: child.childSessionId,
+    })
+    while (this.childRunMeta.size > 2048) {
+      const oldest = this.childRunMeta.keys().next().value
+      if (oldest === undefined) break
+      this.childRunMeta.delete(oldest)
     }
   }
 

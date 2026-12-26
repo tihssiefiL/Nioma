@@ -1,5 +1,12 @@
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import type { DelegationOutcome, DelegationTask } from '@nioma/protocol'
+import type {
+  DelegationAcceptance,
+  DelegationOutcome,
+  DelegationRole,
+  DelegationTask,
+} from '@nioma/protocol'
+import { DELEGATION_ROLE_LABELS, isDelegationRole } from '@nioma/protocol'
+import { deliveryStatusLabel } from './delegation-delivery'
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
 type TypeBoxModule = typeof import('typebox')
@@ -112,7 +119,11 @@ export function createDelegationTools(
               ? '已停止'
               : '失败'
       const seconds = (outcome.durationMs / 1000).toFixed(1)
-      const head = `【${index + 1}】${outcome.title}（${statusLabel}，耗时 ${seconds} 秒，子会话 ${outcome.childSessionId || '未创建'}）`
+      const roleLabel = outcome.role ? `，角色 ${DELEGATION_ROLE_LABELS[outcome.role]}` : ''
+      const deliveryLabel = outcome.delivery
+        ? `，交付 ${deliveryStatusLabel(outcome.delivery.status)}`
+        : ''
+      const head = `【${index + 1}】${outcome.title}（运行${statusLabel}${deliveryLabel}${roleLabel}，耗时 ${seconds} 秒，子会话 ${outcome.childSessionId || '未创建'}）`
       const body = outcome.output.trim() || '（没有产出文字结论）'
       // The diagnostic explains a stop the child could not explain itself. It is
       // kept apart from the output so the parent does not mistake a host-side
@@ -120,21 +131,103 @@ export function createDelegationTools(
       const diagnostic = outcome.diagnostic?.trim()
         ? `\n[宿主中止原因] ${outcome.diagnostic.trim()}`
         : ''
-      const evidence = outcome.outcome
-        ? `\n[结构化结果] 未解决失败 ${outcome.outcome.unresolvedFailures} 项；自动验收 ${outcome.outcome.verification}`
-        : ''
+      const evidenceLines: string[] = []
+      if (outcome.outcome) {
+        evidenceLines.push(
+          `未解决失败 ${outcome.outcome.unresolvedFailures} 项（${outcome.outcome.unresolvedTools.join('、') || '无'}）；自动验收 ${outcome.outcome.verification}`,
+        )
+      }
+      if (outcome.delivery) {
+        if (outcome.delivery.changedFiles.length > 0) {
+          evidenceLines.push(`实际修改：${outcome.delivery.changedFiles.slice(0, 12).join('、')}`)
+        }
+        if (outcome.delivery.acceptance.configured) {
+          const acceptance = outcome.delivery.acceptance
+          evidenceLines.push(
+            `结构化验收：${acceptance.passed === true ? '通过' : acceptance.passed === false ? '未通过' : '无法判定'}` +
+              (acceptance.missingExpectedFiles.length
+                ? `；缺少文件 ${acceptance.missingExpectedFiles.join('、')}`
+                : '') +
+              (acceptance.unchangedExpectedFiles.length
+                ? `；未变更 ${acceptance.unchangedExpectedFiles.join('、')}`
+                : '') +
+              (acceptance.readOnlyViolations.length
+                ? `；违规修改 ${acceptance.readOnlyViolations.join('、')}`
+                : ''),
+          )
+        }
+        if (outcome.delivery.failures.length > 0) {
+          evidenceLines.push(`关键失败：${outcome.delivery.failures.slice(0, 3).join('；')}`)
+        }
+        evidenceLines.push(outcome.delivery.note)
+        if (outcome.delivery.truncated) {
+          evidenceLines.push('注意：子任务输出已按上限截断；失败/验收证据仍保留在上方，不要把截断文本当成完整成功。')
+        }
+      }
+      const evidence = evidenceLines.length > 0 ? `\n[交付证据] ${evidenceLines.join('；')}` : ''
       return `${head}\n${body}${diagnostic}${evidence}`
     })
 
     const allFailed = outcomes.length > 0 && outcomes.every((item) => item.status !== 'done')
-    const unreported = outcomes.filter((item) => item.status !== 'done').length
-    // 部分失败时工具本身不算调用失败，但必须在结果文本里显式提醒，
-    // 避免父模型只读到成功那段就汇总成「全部完成」。
+    const actionable = outcomes.filter(
+      (item) =>
+        item.status !== 'done' ||
+        (item.delivery && item.delivery.status !== 'verified') ||
+        (item.role === 'explore' && item.delivery?.status === 'unverified'),
+    )
+    const failedCount = outcomes.filter((item) => item.status !== 'done').length
+    const unverifiedCount = outcomes.filter(
+      (item) => item.status === 'done' && item.delivery?.status === 'unverified',
+    ).length
+    const conflictCount = outcomes.filter(
+      (item) => item.delivery?.status === 'conflict' || item.delivery?.status === 'partial',
+    ).length
+    const noticeParts: string[] = []
+    if (failedCount > 0) noticeParts.push(`${failedCount} 个未成功`)
+    if (conflictCount > 0) noticeParts.push(`${conflictCount} 个存在冲突或部分交付`)
+    if (unverifiedCount > 0) noticeParts.push(`${unverifiedCount} 个未验证`)
+    // 部分失败 / 未验证 / 冲突时工具本身不算调用失败，但必须在结果文本里显式提醒，
+    // 避免父模型只读到成功那段就汇总成「全部完成」或把未验证写成已验证。
     const heading =
-      !allFailed && unreported > 0
-        ? `注意：${outcomes.length} 个子任务中有 ${unreported} 个未成功（见下方状态），请如实汇总，不要报告全部完成。\n\n`
+      !allFailed && actionable.length > 0
+        ? `注意：${outcomes.length} 个子任务中有 ${noticeParts.join('、')}（见下方交付状态），请如实汇总，不要报告全部完成或已验证。\n\n`
         : ''
     return { text: heading + blocks.join('\n\n---\n\n'), allFailed }
+  }
+
+  interface TaskParam {
+    task?: unknown
+    title?: unknown
+    expectedOutput?: unknown
+    role?: unknown
+    expectedFiles?: unknown
+    changedFiles?: unknown
+    requireReadOnly?: unknown
+  }
+
+  function toTask(item: TaskParam): DelegationTask | null {
+    const taskText = String(item?.task ?? '').trim()
+    if (!taskText) return null
+    const role: DelegationRole | undefined = isDelegationRole(item.role) ? item.role : undefined
+    const acceptance: DelegationAcceptance = {}
+    if (Array.isArray(item.expectedFiles)) {
+      const files = item.expectedFiles.map((value) => String(value).trim()).filter(Boolean).slice(0, 20)
+      if (files.length > 0) acceptance.expectedFiles = files
+    }
+    if (Array.isArray(item.changedFiles)) {
+      const files = item.changedFiles.map((value) => String(value).trim()).filter(Boolean).slice(0, 20)
+      if (files.length > 0) acceptance.changedFiles = files
+    }
+    if (typeof item.requireReadOnly === 'boolean') acceptance.requireReadOnly = item.requireReadOnly
+    return {
+      task: taskText,
+      ...(typeof item.title === 'string' && item.title.trim() ? { title: item.title.trim() } : {}),
+      ...(typeof item.expectedOutput === 'string' && item.expectedOutput.trim()
+        ? { expectedOutput: item.expectedOutput.trim() }
+        : {}),
+      ...(role ? { role } : {}),
+      ...(Object.keys(acceptance).length > 0 ? { acceptance } : {}),
+    }
   }
 
   function failureText(error: unknown): string {
@@ -168,55 +261,55 @@ export function createDelegationTools(
       name: 'delegate_agent',
       label: '派发子会话',
       description:
-        '把一个独立的子任务派发给真实子会话，等它完成后拿到结论摘要。' +
-        '适合：任务可自包含、会产生大量工具输出、或需要多方向并行，而主会话不希望被中间过程污染。' +
-        '子会话有独立上下文与自己的记录，完成后只回传摘要。不要用它做单文件阅读或一句话结论这类主会话直接就能完成的事。',
-      promptSnippet:
-        'delegate_agent(task, title?, expectedOutput?) — 把独立子任务派发给子会话并等结果',
+        '把独立子任务派发给真实子会话并等结论摘要（自包含任务；不要用于单文件阅读或一句话结论）。',
+      promptSnippet: 'delegate_agent(task, title?, expectedOutput?, role?) — 派发子会话',
       parameters: Type.Object({
         task: Type.String({
-          description: '子任务说明。必须自包含：目标、范围、禁止事项；子会话看不到本对话。',
+          description: '子任务说明（自包含：目标/范围/禁止事项）',
         }),
-        title: Type.Optional(Type.String({ description: '子会话标题，简短；缺省从任务推导' })),
+        title: Type.Optional(Type.String()),
         expectedOutput: Type.Optional(
-          Type.String({ description: '希望子会话交付什么（结论格式、需要的文件或数据）' }),
+          Type.String({ description: '期望产出' }),
+        ),
+        role: Type.Optional(
+          Type.Union([
+            Type.Literal('general'),
+            Type.Literal('explore'),
+            Type.Literal('implement'),
+            Type.Literal('verify'),
+          ]),
         ),
       }),
       async execute(_toolCallId, params): Promise<DelegationToolResult> {
-        const task = String(params.task ?? '').trim()
+        const task = toTask(params as TaskParam)
         if (!task) return result('task 不能为空。', { delegated: false }, true)
 
-        return runDelegation([
-          {
-            task,
-            ...(typeof params.title === 'string' && params.title.trim()
-              ? { title: params.title.trim() }
-              : {}),
-            ...(typeof params.expectedOutput === 'string' && params.expectedOutput.trim()
-              ? { expectedOutput: params.expectedOutput.trim() }
-              : {}),
-          },
-        ])
+        return runDelegation([task])
       },
     }),
 
     pi.defineTool({
       name: 'delegate_agents',
       label: '批量派发子会话',
-      description:
-        '并行派发 1-4 个独立子任务给各自独立的子会话，全部结束后一起返回结果摘要。' +
-        '只在任务确实可以并行、彼此不依赖时使用；相互依赖的步骤请串行执行。',
-      promptSnippet:
-        'delegate_agents(tasks[]) — 并行派发多个独立子任务，等全部完成后取回各自摘要',
+      description: '并行派发 1-4 个独立子任务给子会话，全部结束后返回摘要；仅用于互不依赖任务。',
+      promptSnippet: 'delegate_agents(tasks[]) — 并行派发子任务并取回摘要',
       parameters: Type.Object({
         tasks: Type.Array(
           Type.Object({
             task: Type.String({
-              description: '子任务说明。必须自包含：目标、范围、禁止事项；子会话看不到本对话。',
+              description: '子任务说明（自包含：目标/范围/禁止事项）',
             }),
-            title: Type.Optional(Type.String({ description: '子会话标题，简短；缺省从任务推导' })),
+            title: Type.Optional(Type.String()),
             expectedOutput: Type.Optional(
-              Type.String({ description: '希望子会话交付什么（结论格式、需要的文件或数据）' }),
+              Type.String({ description: '期望产出' }),
+            ),
+            role: Type.Optional(
+              Type.Union([
+                Type.Literal('general'),
+                Type.Literal('explore'),
+                Type.Literal('implement'),
+                Type.Literal('verify'),
+              ]),
             ),
           }),
           { minItems: 1, maxItems: 4 },
@@ -225,16 +318,8 @@ export function createDelegationTools(
       async execute(_toolCallId, params): Promise<DelegationToolResult> {
         const raw = Array.isArray(params.tasks) ? params.tasks : []
         const items: DelegationTask[] = raw
-          .map((item) => ({
-            task: String(item?.task ?? '').trim(),
-            ...(typeof item?.title === 'string' && item.title.trim()
-              ? { title: item.title.trim() }
-              : {}),
-            ...(typeof item?.expectedOutput === 'string' && item.expectedOutput.trim()
-              ? { expectedOutput: item.expectedOutput.trim() }
-              : {}),
-          }))
-          .filter((item) => item.task.length > 0)
+          .map((item) => toTask(item as TaskParam))
+          .filter((item): item is DelegationTask => item !== null)
           .slice(0, 4)
 
         if (items.length === 0) return result('tasks 至少要有一个非空 task。', { delegated: false }, true)
