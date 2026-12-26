@@ -641,6 +641,7 @@ export type {
   ToolExecutionFacts,
   ToolStatus,
   ToolStep,
+  TurnOutcomeSummary,
   TurnStatus,
   Usage,
 } from './runtime'

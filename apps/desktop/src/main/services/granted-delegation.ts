@@ -44,7 +44,12 @@ function isDelegationOutcome(value: unknown): value is DelegationOutcome {
       item.status === 'timeout') &&
     typeof item.output === 'string' &&
     typeof item.durationMs === 'number' &&
-    (item.diagnostic === undefined || typeof item.diagnostic === 'string')
+    (item.diagnostic === undefined || typeof item.diagnostic === 'string') &&
+    (item.outcome === undefined ||
+      (typeof item.outcome === 'object' &&
+        item.outcome !== null &&
+        typeof (item.outcome as Record<string, unknown>).unresolvedFailures === 'number' &&
+        typeof (item.outcome as Record<string, unknown>).verification === 'string'))
   )
 }
 
@@ -115,11 +120,21 @@ export function createDelegationTools(
       const diagnostic = outcome.diagnostic?.trim()
         ? `\n[宿主中止原因] ${outcome.diagnostic.trim()}`
         : ''
-      return `${head}\n${body}${diagnostic}`
+      const evidence = outcome.outcome
+        ? `\n[结构化结果] 未解决失败 ${outcome.outcome.unresolvedFailures} 项；自动验收 ${outcome.outcome.verification}`
+        : ''
+      return `${head}\n${body}${diagnostic}${evidence}`
     })
 
     const allFailed = outcomes.length > 0 && outcomes.every((item) => item.status !== 'done')
-    return { text: blocks.join('\n\n---\n\n'), allFailed }
+    const unreported = outcomes.filter((item) => item.status !== 'done').length
+    // 部分失败时工具本身不算调用失败，但必须在结果文本里显式提醒，
+    // 避免父模型只读到成功那段就汇总成「全部完成」。
+    const heading =
+      !allFailed && unreported > 0
+        ? `注意：${outcomes.length} 个子任务中有 ${unreported} 个未成功（见下方状态），请如实汇总，不要报告全部完成。\n\n`
+        : ''
+    return { text: heading + blocks.join('\n\n---\n\n'), allFailed }
   }
 
   function failureText(error: unknown): string {

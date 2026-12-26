@@ -40,6 +40,25 @@ describe('SessionLog', () => {
     })
   })
 
+  it('persists structured outcome and stays compatible with legacy turns without it', () => {
+    const log = createLog()
+    const outcome = {
+      toolFailureCount: 1,
+      unresolvedFailures: 1,
+      unresolvedTools: ['bash'],
+      unresolvedDetails: ['bash(bun test): failed'],
+      verification: 'failed' as const,
+    }
+    log.appendTurnStart('default', 't1', 'run tests')
+    log.appendTurnEnd('default', { id: 't1', text: 'done', status: 'done', changes: [], outcome })
+    log.appendTurnStart('default', 't2', 'legacy')
+    log.appendTurnEnd('default', { id: 't2', text: 'old', status: 'done', changes: [] })
+
+    const turns = log.readTurns('default')
+    expect(turns[0]?.outcome).toEqual(outcome)
+    expect(turns[1]?.outcome).toBeUndefined()
+  })
+
   it('skips malformed lines and surfaces a dangling start as interrupted', () => {
     const log = createLog()
     log.appendTurnStart('default', 't1', 'hello')

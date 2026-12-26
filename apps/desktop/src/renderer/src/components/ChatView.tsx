@@ -105,6 +105,7 @@ import { notifyAttachmentsChanged, subscribeAttachmentsChanged } from '../lib/at
 import { flattenTree, mergeMentionTrees, resolveMentions } from '../lib/mentions'
 import { Markdown } from './Markdown'
 import { TurnDeliverables, TurnInteractions, statusLabel } from './TurnMeta'
+import { TurnOutcomeBadge } from './TurnOutcomeBadge'
 import { ChangeItems, TurnChanges } from './ChangeItems'
 import { RevertConflictDialog } from './RevertConflictDialog'
 import { ThinkingStepsFlow, TurnClock } from './ToolActivity'
@@ -1866,6 +1867,9 @@ export function ChatView(): React.JSX.Element {
             onFileMenu={changedFileMenu}
           />
           <TurnDeliverables deliverables={message.deliverables} changes={message.changes ?? []} />
+          {message.role === 'assistant' && message.outcome ? (
+            <TurnOutcomeBadge outcome={message.outcome} />
+          ) : null}
           <TurnInteractions interactions={message.interactions} />
           <div className="message-foot">
             {/* 每轮标注自己用的模型：会话可以中途换模型，标题区只写一个

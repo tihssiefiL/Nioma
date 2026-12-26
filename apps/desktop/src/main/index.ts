@@ -1680,6 +1680,7 @@ app.whenReady().then(() => {
           ...(event.thinkingRedacted ? { thinkingRedacted: true } : {}),
           ...(event.piLeafId ? { piLeafId: event.piLeafId } : {}),
           ...(event.piLeafIdBefore ? { piLeafIdBefore: event.piLeafIdBefore } : {}),
+          ...(event.outcome ? { outcome: event.outcome } : {}),
         })
       }
     }

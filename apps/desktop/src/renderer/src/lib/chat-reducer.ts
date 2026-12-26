@@ -681,6 +681,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
       ...(event.deliverables?.length ? { deliverables: event.deliverables } : {}),
       usage: event.usage,
       steps: event.steps ?? [],
+      ...(event.outcome ? { outcome: event.outcome } : {}),
       ...reasoning,
       ...turnTiming(event),
     })
@@ -700,6 +701,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
       ...(event.deliverables?.length ? { deliverables: event.deliverables } : {}),
       usage: event.usage,
       ...(event.steps ? { steps: event.steps } : {}),
+      ...(event.outcome ? { outcome: event.outcome } : {}),
       ...reasoning,
       ...turnTiming(event),
     }
@@ -739,6 +741,7 @@ function turnsToMessages(turns: readonly TurnRecord[]): ChatMessage[] {
       ...(turn.deliverables?.length ? { deliverables: turn.deliverables } : {}),
       usage: turn.usage,
       steps: turn.steps,
+      ...(turn.outcome ? { outcome: turn.outcome } : {}),
       ...(turn.interactions?.length ? { interactions: turn.interactions } : {}),
       ...historyTiming(turn),
       // Only the size travels with history: the body is fetched when expanded.

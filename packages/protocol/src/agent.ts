@@ -319,6 +319,11 @@ export interface DelegationOutcome {
    */
   diagnostic?: string
   durationMs: number
+  /**
+   * 子会话本轮的结构化完成证据（M6.5）：未解决失败数、验收状态等。
+   * 父会话据此判断「子 Agent 说完成了」是否真的干净完成；旧宿主缺省。
+   */
+  outcome?: import('./runtime').TurnOutcomeSummary
 }
 
 /**

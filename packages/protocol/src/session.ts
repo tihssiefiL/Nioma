@@ -5,7 +5,7 @@ import type { PickedElementRef } from './page'
 import type { SelectionQuote } from './quote'
 import type { InteractionSource, RemoteApprovalDevice } from './interaction'
 import type { SessionMode, SessionScope } from './project'
-import type { ToolStep, Usage } from './runtime'
+import type { ToolStep, TurnOutcomeSummary, Usage } from './runtime'
 
 /**
  * 会话日志（`events.jsonl`）的当前格式版本。
@@ -108,6 +108,8 @@ export interface TurnRecord {
   piLeafId?: string
   /** Pi's leaf entry id before this turn was sent; used to rewind into a turn. */
   piLeafIdBefore?: string
+  /** 本轮运行的结构化真实性摘要（M6.5）；旧日志缺省，界面按「未知」处理而非宣称已验证。 */
+  outcome?: TurnOutcomeSummary
   /**
    * Interactions settled during this turn: approvals and `ask_user` questions.
    *

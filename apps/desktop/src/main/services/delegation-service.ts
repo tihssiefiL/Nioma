@@ -11,6 +11,7 @@ import {
   type DelegationOutcome,
   type DelegationTask,
   type RuntimePayloadMap,
+  type TurnOutcomeSummary,
   DELEGATION_DIAGNOSTIC_CHAR_LIMIT,
   DELEGATION_OUTPUT_CHAR_LIMIT,
 } from '@nioma/protocol'
@@ -95,6 +96,7 @@ interface ChildRun {
   output?: string
   diagnostic?: string
   finishedAt?: number
+  outcome?: TurnOutcomeSummary
   resolve: (outcome: DelegationOutcome) => void
 }
 
@@ -273,6 +275,7 @@ export class DelegationService {
     sessionId: string
     status: string
     text?: string
+    outcome?: TurnOutcomeSummary
   }): void {
     const childId = this.byRunId.get(event.runId)
     if (!childId) return
@@ -280,8 +283,20 @@ export class DelegationService {
     const child = this.children.get(childId)
     if (!child || child.status !== 'running') return
 
-    const status: ChildStatus =
+    let status: ChildStatus =
       event.status === 'done' ? 'done' : event.status === 'stopped' ? 'stopped' : 'failed'
+    const outcome = event.outcome
+    // 子会话说「完成」不等于任务干净完成：结构化证据里有未解决失败或验收未通过时，
+    // 不能按成功交回父会话，否则父 Agent 会把部分失败汇总成全部完成。
+    const outcomeProblem =
+      outcome &&
+      (outcome.unresolvedFailures > 0 ||
+        (outcome.verification !== 'passed' && outcome.verification !== 'not-run'))
+    let diagnostic: string | undefined
+    if (status === 'done' && outcomeProblem) {
+      status = outcome.verification === 'cancelled' ? 'stopped' : 'failed'
+      diagnostic = '子会话结束时存在未解决失败或验收未通过，已按未完成交回父会话。'
+    }
     const output = (event.text ?? '').trim()
     // A child that ended without text still owes the parent an answer, but the
     // fallback is read from its session log — never the failing run's error text,
@@ -290,6 +305,8 @@ export class DelegationService {
       output: output
         ? truncate(output, child.outputLimit ?? DELEGATION_OUTPUT_CHAR_LIMIT)
         : this.fallbackSummary(child),
+      ...(outcome ? { outcome } : {}),
+      ...(diagnostic ? { diagnostic } : {}),
     })
   }
 
@@ -558,7 +575,7 @@ export class DelegationService {
   private settle(
     child: ChildRun,
     status: ChildStatus,
-    fields: { output?: string; diagnostic?: string } = {},
+    fields: { output?: string; diagnostic?: string; outcome?: TurnOutcomeSummary } = {},
   ): void {
     if (child.status === 'done' || child.status === 'failed' || child.status === 'stopped') return
     if (child.status === 'timeout') return
@@ -566,6 +583,7 @@ export class DelegationService {
     child.finishedAt = this.now()
     if (fields.output !== undefined) child.output = fields.output
     if (fields.diagnostic !== undefined) child.diagnostic = fields.diagnostic
+    if (fields.outcome !== undefined) child.outcome = fields.outcome
     child.resolve({
       childSessionId: child.childSessionId,
       title: child.title,
@@ -573,7 +591,25 @@ export class DelegationService {
       output: child.output ?? '',
       durationMs: Math.max(0, child.finishedAt - child.startedAt),
       ...(child.diagnostic ? { diagnostic: child.diagnostic } : {}),
+      ...(child.outcome ? { outcome: child.outcome } : {}),
     })
+    // 落定后释放子任务记录：否则 children / byParentRun 随运行次数无限增长，
+    // 关闭会话或进程退出后也留着旧 runId。父会话已拿到 outcome，无需再保留。
+    this.children.delete(child.childSessionId)
+    const siblings = this.byParentRun.get(child.parentRunId)
+    if (siblings) {
+      siblings.delete(child.childSessionId)
+      if (siblings.size === 0) this.byParentRun.delete(child.parentRunId)
+    }
+  }
+
+  /** 仍在启动/运行中的子会话数量（资源释放与测试诊断用）。 */
+  activeChildCount(): number {
+    let count = 0
+    for (const child of this.children.values()) {
+      if (child.status === 'starting' || child.status === 'running') count += 1
+    }
+    return count
   }
 
   private async awaitAll(

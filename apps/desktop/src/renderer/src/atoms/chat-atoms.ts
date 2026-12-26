@@ -7,6 +7,7 @@ import type {
   RuntimeEvent,
   ToolStep,
   TurnDeliverable,
+  TurnOutcomeSummary,
   TurnInteraction,
   Usage,
 } from '@nioma/protocol'
@@ -77,6 +78,8 @@ export interface ChatMessage {
   thinkingBreaks?: ThinkingBreak[]
   /** Tool calls this turn made; restored with history so old turns stay inspectable. */
   steps?: ToolStep[]
+  /** 本轮结构化完成证据（M6.5）；旧历史缺省，界面不据此宣称已验证。 */
+  outcome?: TurnOutcomeSummary
   /**
    * Approvals and questions settled during this turn, restored with history.
    * Kept on the message so "why was this rejected" is answerable without

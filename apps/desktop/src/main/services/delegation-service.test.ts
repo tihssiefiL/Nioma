@@ -179,6 +179,85 @@ describe('DelegationService', () => {
     expect(outcomes[0]?.diagnostic).toBeUndefined()
   })
 
+  it('子会话声称完成但结构化证据有未解决失败时不按成功交回', async () => {
+    const h = harness()
+    const pending = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '修改文件', title: '修改' }],
+    })
+    await settle()
+    const childId = h.runtime.starts[0]?.sessionId ?? ''
+    const outcome = {
+      toolFailureCount: 1,
+      unresolvedFailures: 1,
+      unresolvedTools: ['write'],
+      unresolvedDetails: ['write(a.txt): EISDIR'],
+      verification: 'not-run' as const,
+    }
+    h.service.handleRunFinished({
+      runId: `run-${childId}`,
+      sessionId: childId,
+      status: 'done',
+      text: '已完成修改。',
+      outcome,
+    })
+    const [result] = await pending
+    expect(result?.status).toBe('failed')
+    expect(result?.outcome).toEqual(outcome)
+    expect(result?.diagnostic ?? '').toContain('未解决失败')
+  })
+
+  it('子会话干净完成时携带结构化证据且结果保持 done', async () => {
+    const h = harness()
+    const pending = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: '只读分析', title: '分析' }],
+    })
+    await settle()
+    const childId = h.runtime.starts[0]?.sessionId ?? ''
+    const outcome = {
+      toolFailureCount: 0,
+      unresolvedFailures: 0,
+      unresolvedTools: [],
+      unresolvedDetails: [],
+      verification: 'passed' as const,
+    }
+    h.service.handleRunFinished({
+      runId: `run-${childId}`,
+      sessionId: childId,
+      status: 'done',
+      text: '分析结论。',
+      outcome,
+    })
+    const [result] = await pending
+    expect(result?.status).toBe('done')
+    expect(result?.outcome).toEqual(outcome)
+    expect(result?.diagnostic).toBeUndefined()
+  })
+
+  it('批次落定后释放子任务记录（activeChildCount 归零）', async () => {
+    const h = harness()
+    const pending = h.service.delegate({
+      sessionId: h.parentId,
+      runId: 'parent-run',
+      items: [{ task: 'A' }, { task: 'B' }],
+    })
+    await settle()
+    expect(h.service.activeChildCount()).toBe(2)
+    for (const start of h.runtime.starts) {
+      h.service.handleRunFinished({
+        runId: `run-${start.sessionId}`,
+        sessionId: start.sessionId,
+        status: 'done',
+        text: 'ok',
+      })
+    }
+    await pending
+    expect(h.service.activeChildCount()).toBe(0)
+  })
+
   it('runs a batch concurrently and reports each child separately', async () => {
     const h = harness()
     const pending = h.service.delegate({

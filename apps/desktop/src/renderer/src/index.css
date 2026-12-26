@@ -1989,6 +1989,25 @@ button.danger:hover {
   color: var(--danger-text);
 }
 
+/* 结构化完成证据（M6.5）：只在有未解决失败/验收异常时出现，正常轮次不占位。 */
+.message-outcome {
+  display: inline-block;
+  margin: 4px 0 2px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.5;
+  border: 1px solid currentColor;
+}
+
+.message-outcome.warning {
+  color: var(--warn);
+}
+
+.message-outcome.danger {
+  color: var(--danger-text);
+}
+
 /* Turn timing in the footer: 11px, faint, tabular figures so the numbers do
    not jitter between renders. The answer stays the loudest thing in the bubble. */
 .message-meta {

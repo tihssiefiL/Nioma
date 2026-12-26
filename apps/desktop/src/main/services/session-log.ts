@@ -19,6 +19,7 @@ import {
   type RemoteApprovalDevice,
   type SelectionQuote,
   type TurnRecord,
+  type TurnOutcomeSummary,
   type TurnThinking,
   type Usage,
 } from '@nioma/protocol'
@@ -68,6 +69,8 @@ interface TurnEndEvent {
   /** Pi leaf ids bracketing this turn; absent on turns logged before them. */
   piLeafId?: string
   piLeafIdBefore?: string
+  /** 本轮结构化完成证据（M6.5）；旧事件缺省。 */
+  outcome?: TurnOutcomeSummary
   at: number
 }
 
@@ -370,6 +373,7 @@ export function foldSessionEvents(
         ...(typeof event.piLeafIdBefore === 'string'
           ? { piLeafIdBefore: event.piLeafIdBefore }
           : {}),
+        ...(event.outcome ? { outcome: event.outcome } : {}),
         at: event.at,
       })
     } else if (event.type === 'turn/revert') {
@@ -493,6 +497,7 @@ export function foldSessionEvents(
       ...(end.thinkingRedacted ? { thinkingRedacted: true } : {}),
       ...(end.piLeafId ? { piLeafId: end.piLeafId } : {}),
       ...(end.piLeafIdBefore ? { piLeafIdBefore: end.piLeafIdBefore } : {}),
+      ...(end.outcome ? { outcome: end.outcome } : {}),
       ...withInteractions(turnId),
     })
   }
@@ -577,6 +582,8 @@ export class SessionLog {
       /** Pi leaf ids bracketing this turn; used to anchor a fork. */
       piLeafId?: string
       piLeafIdBefore?: string
+      /** 本轮结构化完成证据；缺省表示未提供（旧数据或非运行时路径）。 */
+      outcome?: TurnOutcomeSummary
     },
   ): void {
     const thinking = turn.thinking?.trim() ?? ''
@@ -605,6 +612,7 @@ export class SessionLog {
       ...(turn.thinkingRedacted && !thinking ? { thinkingRedacted: true } : {}),
       ...(turn.piLeafId ? { piLeafId: turn.piLeafId } : {}),
       ...(turn.piLeafIdBefore ? { piLeafIdBefore: turn.piLeafIdBefore } : {}),
+      ...(turn.outcome ? { outcome: turn.outcome } : {}),
       at: Date.now(),
     })
   }
