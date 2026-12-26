@@ -1,4 +1,4 @@
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile } from 'node:fs/promises'
 import { constants, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
@@ -8,7 +8,16 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
 import { describeError, type ChangedFile, type ProtectedWriteOperation } from '@nioma/protocol'
-import { assertWriteGrant, type WorkspaceGrant } from './workspace'
+import { assertWriteGrant, resolveWorkspacePath, type WorkspaceGrant } from './workspace'
+import {
+  assertWriteVersion,
+  atomicWriteFile,
+  contentVersion,
+  coordinationKey,
+  fileConflictError,
+  readDiskVersion,
+  type FileCoordination,
+} from './file-coordination'
 
 /**
  * 写入前复核（B1.1）：在 grant 校验之后、真实落盘之前执行。
@@ -229,22 +238,72 @@ function describeChange(path: string, entry: ChangeEntry): ChangedFile | null {
   }
 }
 
+function wrapToolWithFileLock<T extends ToolDefinition>(
+  tool: T,
+  grants: WorkspaceGrant[],
+  coordination: FileCoordination | undefined,
+): T {
+  if (!coordination) return tool
+  const base = tool.execute
+  return {
+    ...tool,
+    async execute(toolCallId: unknown, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) {
+      const rawPath = (params as { path?: unknown } | null)?.path
+      if (typeof rawPath !== 'string' || !rawPath.trim()) {
+        return (base as (...args: unknown[]) => unknown)(toolCallId, params, signal, onUpdate, ctx)
+      }
+      const ctxCwd = (ctx as { cwd?: string } | undefined)?.cwd
+      const cwd = ctxCwd?.trim() ? ctxCwd : (grants[0]?.root ?? '.')
+      const key = coordinationKey(resolveWorkspacePath(rawPath, cwd))
+      return coordination.coordinator.withFileLock(
+        [key],
+        signal instanceof AbortSignal ? signal : undefined,
+        () =>
+          Promise.resolve(
+            (base as (...args: unknown[]) => unknown)(toolCallId, params, signal, onUpdate, ctx),
+          ),
+      )
+    },
+  } as T
+}
+
 export function createGrantedWriteTool(
   grants: WorkspaceGrant[],
   collector: ChangeCollector,
   pi: PiModule,
   guard?: WriteProtectionGuard,
+  coordination?: FileCoordination,
 ): ToolDefinition {
-  return pi.createWriteTool('.', {
+  const raw = pi.createWriteTool('.', {
     operations: {
       writeFile: async (path, content) => {
         assertWriteGrant(path, grants)
         await guard?.([path], 'write')
-        const before = existsSync(path) ? readFileSync(path, 'utf8') : null
+        const key = coordinationKey(path)
+        let beforeBuffer: Buffer | null = null
+        try {
+          beforeBuffer = await readFile(path)
+        } catch (error) {
+          if ((error as { code?: string }).code !== 'ENOENT') throw error
+        }
+        if (coordination) {
+          // 版本校验在锁内、写入前执行：读取后/本 run 启动后被其他会话修改则拒绝覆盖。
+          assertWriteVersion({
+            pathKey: key,
+            currentVersion: contentVersion(beforeBuffer),
+            nextContent: content,
+            coordination,
+          })
+        }
+        const before = beforeBuffer ? beforeBuffer.toString('utf8') : null
         // 备份与意图先落盘；这里失败会直接抛出，目标文件保持不变。
         collector.prepareWrite(path, before, content)
-        await writeFile(path, content, 'utf8')
+        await atomicWriteFile(path, content)
         collector.commitWrite(path)
+        if (coordination) {
+          coordination.tracker.observe(key, contentVersion(content))
+          coordination.coordinator.recordWrite(key, coordination.runId)
+        }
       },
       mkdir: async (dir) => {
         assertWriteGrant(dir, grants)
@@ -253,6 +312,7 @@ export function createGrantedWriteTool(
       },
     },
   })
+  return wrapToolWithFileLock(raw, grants, coordination)
 }
 
 /**
@@ -470,12 +530,15 @@ export function createGrantedEditTool(
   collector: ChangeCollector,
   pi: PiModule,
   guard?: WriteProtectionGuard,
+  coordination?: FileCoordination,
 ): ToolDefinition {
   // Pi 通过 operations.readFile 实际读到的原文（按绝对路径）。缩进保护在 writeFile 前用这
   // 同一份内容复核：不再额外读一次磁盘，也不存在「预检查读取 → Pi 再读」之间被外部修改
   // 导致校验失效的空档（TOCTOU）。
   const readContents = new Map<string, string>()
   const editInputs = new Map<string, string[]>()
+  /** 本次 edit 调用内 Pi 实际读取到的版本：写盘前再核对磁盘，挡住窗口期外部修改。 */
+  const readVersions = new Map<string, string | null>()
 
   const resolveEditPath = (requestedPath: string, cwd: string | undefined): string | null => {
     const raw = requestedPath.trim()
@@ -502,30 +565,44 @@ export function createGrantedEditTool(
     }
   }
 
-  return withEditFailureGuidance(
-    pi.createEditTool('.', {
-      operations: {
-        readFile: async (path) => {
-          assertWriteGrant(path, grants)
-          const buffer = await readFile(path)
-          readContents.set(path, buffer.toString('utf8'))
-          return buffer
-        },
-        writeFile: async (path, content) => {
-          assertWriteGrant(path, grants)
-          assertSafeAtWrite(path)
-          await guard?.([path], 'edit')
-          const before = existsSync(path) ? readFileSync(path, 'utf8') : null
-          collector.prepareWrite(path, before, content)
-          await writeFile(path, content, 'utf8')
-          collector.commitWrite(path)
-        },
-        access: async (path) => {
-          assertWriteGrant(path, grants)
-          await access(path, constants.R_OK | constants.W_OK)
-        },
+  const editTool = pi.createEditTool('.', {
+    operations: {
+      readFile: async (path) => {
+        assertWriteGrant(path, grants)
+        const buffer = await readFile(path)
+        readContents.set(path, buffer.toString('utf8'))
+        readVersions.set(path, contentVersion(buffer))
+        return buffer
       },
-    }),
-    { onEditInput: rememberEditInput },
-  )
+      writeFile: async (path, content) => {
+        assertWriteGrant(path, grants)
+        assertSafeAtWrite(path)
+        await guard?.([path], 'edit')
+        const key = coordinationKey(path)
+        if (coordination) {
+          const currentVersion = await readDiskVersion(path)
+          const readVersion = readVersions.get(path)
+          if (readVersion !== undefined && readVersion !== currentVersion) {
+            throw fileConflictError('文件在本次编辑读取之后、写盘之前被其他会话或外部修改')
+          }
+        }
+        const before = existsSync(path) ? readFileSync(path, 'utf8') : null
+        collector.prepareWrite(path, before, content)
+        await atomicWriteFile(path, content)
+        collector.commitWrite(path)
+        readVersions.delete(path)
+        if (coordination) {
+          coordination.tracker.observe(key, contentVersion(content))
+          coordination.coordinator.recordWrite(key, coordination.runId)
+        }
+      },
+      access: async (path) => {
+        assertWriteGrant(path, grants)
+        await access(path, constants.R_OK | constants.W_OK)
+      },
+    },
+  })
+  return withEditFailureGuidance(wrapToolWithFileLock(editTool, grants, coordination), {
+    onEditInput: rememberEditInput,
+  })
 }

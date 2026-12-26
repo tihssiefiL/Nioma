@@ -5,8 +5,8 @@ import type { BashGovernance } from '../main/services/granted-bash'
 import { currentWindowsShell } from '../main/services/windows-agent-shell'
 import { UiPrefsStore } from '../main/services/ui-prefs-store'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   createHostRequest,
   createRuntimeResponse,
@@ -59,6 +59,8 @@ import { deriveToolExecutionFacts } from '../main/services/tool-execution-facts'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
 import { summarizeTurnOutcome } from '../main/services/completion-outcome'
+import { collectEvidenceProbePaths, createAuthorizedEvidenceSnapshot } from '../main/services/file-evidence'
+import { createFileCoordination } from '../main/services/file-coordination'
 import { runAutomaticVerification, type VerificationOutcome } from '../main/services/turn-verification'
 import { assertToolCoverage, buildToolAllowlist } from '../main/services/tool-catalog'
 import {
@@ -152,6 +154,8 @@ export interface AgentRunOptions {
   rolePrompt?: string
   /** 本轮工具策略；只做收窄，不扩权。 */
   toolPolicy?: AgentToolPolicy
+  /** 系统提示档位：child 使用子 Agent 精简提示；缺省保持普通提示。 */
+  promptProfile?: 'default' | 'child'
   /**
    * 本轮命令白名单：只放行清单里的 bash 命令（独立验收子会话用）。
    *
@@ -736,6 +740,8 @@ async function runAgent(
       sessionId,
       runId,
     })
+    // 并发文件写入保护：本 run 独立观察记录 + 进程内共享协调器（按规范化路径串行化）。
+    const fileCoordination = createFileCoordination(runId)
     // 技能目录由宿主按会话解析（全局启用 ∪ 项目引用 ∪ 对话指定）随 context 传入；
     // 运行时只按名读取宿主给定的 location，不再自行扫描磁盘。这里留一个
     // SkillStore 实例仅用于使用统计记账（source+name）。
@@ -916,11 +922,11 @@ async function runAgent(
       )
     }
     const baseTools = [
-      createGrantedReadTool(readGrants, pi),
+      createGrantedReadTool(readGrants, pi, fileCoordination.tracker),
       createGrantedGrepTool(readGrants, pi),
       createGrantedFindTool(readGrants, pi),
-      createGrantedWriteTool(grants, collector, pi, writeGuard),
-      createGrantedEditTool(grants, collector, pi, writeGuard),
+      createGrantedWriteTool(grants, collector, pi, writeGuard, fileCoordination),
+      createGrantedEditTool(grants, collector, pi, writeGuard, fileCoordination),
       createGrantedBashTool(grants, pi, governance, options.commandAllowlist, winShell),
       createAskUserTool(pi, typebox, {
         ask: async (questions) => {
@@ -1241,7 +1247,11 @@ async function runAgent(
     // 过滤决定——两者来源不同，白名单漏掉 propose_plan 的症状是子会话
     // 反复收到 PLAN_REQUIRED 却没有任何解锁途径（真实故障：计划 JSON 的
     // allowedTools 不含它）。这里启动即报错，不静默跑一个注定卡死的会话。
-    if (!toolsOff && options.planApproval === true) {
+    if (
+      !toolsOff &&
+      options.planApproval === true &&
+      effectiveTools.some((tool) => tool.name === 'write' || tool.name === 'edit')
+    ) {
       const visible = new Set(effectiveTools.map((tool) => tool.name))
       if (!visible.has('propose_plan')) {
         throw new Error(
@@ -1256,7 +1266,12 @@ async function runAgent(
       options.mode,
       options.planApproval === true,
       options.rolePrompt,
-      { scope: options.scope, tools: options.tools },
+      {
+        scope: options.scope,
+        tools: options.tools,
+        ...(options.promptProfile ? { profile: options.promptProfile } : {}),
+        toolNames: new Set(effectiveTools.map((tool) => tool.name)),
+      },
     )
     const shellNote = winShell?.kind === 'powershell'
       ? '\nWindows：bash、bash_background、shell_run 工具实际使用 ' + winShell.label +
@@ -1737,7 +1752,15 @@ async function runAgent(
     const checks: string[] = []
     let status = outcome.status
     let verificationOutcome: VerificationOutcome = 'not-run'
-    if (active && options.interactive && options.mode === 'agent' && changes.length && status === 'done') {
+    const configuredVerification = (options.verification?.length ?? 0) > 0
+    // 用户交互轮保持原语义（有变更才自动验收）；宿主显式配置验收命令的子会话
+    // （如 verify 角色 / 验收子会话）即使没有文件变更也必须真实执行验收。
+    const shouldRunVerification =
+      options.mode === 'agent' &&
+      status === 'done' &&
+      ((options.interactive === true && changes.length > 0) ||
+        (options.interactive !== true && configuredVerification))
+    if (active && shouldRunVerification) {
       const bash = customTools.find(tool => tool.name === 'bash')
       active.verification = new AbortController()
       const pendingSteps = new Map<string, ToolStep>()
@@ -1784,6 +1807,20 @@ async function runAgent(
       finishedAt: finishTiming.finishedAt,
       ...(finalUsage ? { usage: finalUsage } : {}),
     })
+    // 结果汇总只使用「授权受限 + 任务 cwd 解析」的异步快照：未授权路径不会被读取，
+    // 结果汇总阶段不再产生任何直接文件 I/O（见 file-evidence.ts）。
+    const outcomeSteps = [...steps.values()]
+    const outcomeCwd = options.grants[0]?.root ?? '.'
+    const evidenceSnapshot = await createAuthorizedEvidenceSnapshot({
+      grants: readGrants,
+      cwd: outcomeCwd,
+      paths: collectEvidenceProbePaths(outcomeSteps),
+    })
+    const turnOutcome = summarizeTurnOutcome(outcomeSteps, {
+      verification: verificationOutcome,
+      cwd: outcomeCwd,
+      probe: evidenceSnapshot.probe,
+    })
     emit({
       kind: 'event',
       type: 'run.finished',
@@ -1804,18 +1841,7 @@ async function runAgent(
       ...(reasoning.redacted ? { thinkingRedacted: true } : {}),
       ...(piLeafId ? { piLeafId } : {}),
       ...(piLeafIdBefore ? { piLeafIdBefore } : {}),
-      outcome: summarizeTurnOutcome([...steps.values()], {
-        verification: verificationOutcome,
-        probe: {
-          readFile: (path) => {
-            try {
-              return readFileSync(resolve(path), 'utf8')
-            } catch {
-              return null
-            }
-          },
-        },
-      }),
+      outcome: turnOutcome,
       ...finishTiming,
     })
   } catch (error) {

@@ -133,6 +133,9 @@ export {
   DELEGATION_DIAGNOSTIC_CHAR_LIMIT,
   DELEGATION_OUTPUT_CHAR_LIMIT,
   DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT,
+  DELEGATION_ROLES,
+  DELEGATION_ROLE_LABELS,
+  isDelegationRole,
 } from './agent'
 export { MAX_LINKED_ROOTS, PROJECT_IPC, PROJECT_PUSH, STORE_RECOVERY_IPC } from './project'
 export type {
@@ -269,6 +272,15 @@ export type {
   AgentGrantSource,
   AgentSendResult,
   AgentToolPolicy,
+  DelegationRole,
+  DelegationDelivery,
+  DelegationDeliveryStatus,
+  DelegationAcceptance,
+  DelegationAcceptanceResult,
+  DelegationUsageSummary,
+  DelegationBatchSummary,
+  DelegationBatchChildSummary,
+  DelegationUsageTotals,
   ChangedFile,
   ChildRunPolicy,
   ChildWriteScope,

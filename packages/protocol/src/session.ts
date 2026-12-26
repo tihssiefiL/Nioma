@@ -110,6 +110,8 @@ export interface TurnRecord {
   piLeafIdBefore?: string
   /** 本轮运行的结构化真实性摘要（M6.5）；旧日志缺省，界面按「未知」处理而非宣称已验证。 */
   outcome?: TurnOutcomeSummary
+  /** 本轮为父任务且发生子会话委派时的批次成本与交付汇总（第十一轮）；旧记录缺省。 */
+  delegation?: import('./agent').DelegationBatchSummary
   /**
    * Interactions settled during this turn: approvals and `ask_user` questions.
    *

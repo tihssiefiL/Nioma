@@ -27,6 +27,7 @@ export function buildRunOptions(payload: RuntimePayloadMap['startRun']): AgentRu
     executionRecord: payload.executionRecord,
     rolePrompt: payload.rolePrompt,
     toolPolicy: payload.toolPolicy,
+    promptProfile: payload.promptProfile,
     commandAllowlist: payload.commandAllowlist,
     piStartLeafId: payload.piStartLeafId,
     piStartBeforeIndex: payload.piStartBeforeIndex,

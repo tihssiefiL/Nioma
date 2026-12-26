@@ -1,22 +1,28 @@
 /**
- * 任务完成真实性：从本轮真实工具步骤推导结构化运行结果（第九轮 / M6.5）。
+ * 任务完成真实性：从本轮真实工具步骤推导结构化运行结果（第九轮 / M6.5，第十一轮修正）。
  *
- * 只做确定性汇总，不做关键词过滤、不追加额外模型请求。
- * M6.5 修正：旧实现「同工具名 + 同路径后续成功 = 已解决」会把无关操作误判为恢复
- * （bun test 失败后 pwd 成功也被清掉）。现在按「操作目标 + 真实恢复证据」判断：
+ * 只做确定性汇总，不做关键词过滤、不追加额外模型请求、不在纯函数内直接访问文件系统。
+ * 第十一轮修正两类误判：
  *
- * - 命令类（bash / shell_run / 自动验收）：目标 = 规范化命令 + 工作目录。
- *   只有后续同一命令、同一目录真正成功才算恢复；含动态/复合 Shell 语法时不做
- *   归一化，必须原文完全一致。pwd/ls/typecheck 成功不能清除测试失败。
- * - edit：目标 = 路径 + 期望写入的新文本。后续成功编辑同一路径且写入同一目标文本
- *   （或磁盘上最终内容已包含目标文本）才算恢复；同文件无关修改不算。
- * - write：目标 = 路径 + 期望内容。后续成功写入同一路径且内容一致，或磁盘上最终
- *   内容与期望一致（其他合法方式落地），才算恢复。
- * - read：同路径后续成功读取视为已恢复。
- * - 权限/审批/取消等不可恢复失败（复用 tool-recovery 分类）永不自动清除。
- * - 无法找到明确目标的失败保守保留为未解决；不靠关键词猜测。
+ * 1. 文件证据授权边界：探针不再自行读盘，由调用方用 file-evidence 的授权受限
+ *    异步快照提供；路径解析统一基于任务工作目录（options.cwd 或步骤自带 cwd），
+ *    不再依赖进程 cwd。相对/绝对/../ 软链接与多授权由快照层复用 WorkspaceGrant。
+ *
+ * 2. 编辑恢复误判：旧实现「磁盘最终内容包含 newText 就算恢复」会把
+ *    「原文件别处本来就有 true」误判成编辑 a:false→true 已达成。现在：
+ *    - edit 只认结构化编辑证据：后续成功 edit 的 oldText/newText 必须与失败
+ *      意图对应（相同或扩大上下文后的同一替换），删除（newText 为空）同样匹配；
+ *    - write 只认最终内容与失败写入意图完全一致；后续其他写入/编辑覆盖后的
+ *      最终状态必须重新满足；
+ *    - 不同操作类型不互相冒充（edit 失败不能仅凭 write 或磁盘包含目标文本清除；
+ *      需要磁盘精确等值时只用于 write 的完整内容）；
+ *    - 命令恢复要求同工具、同规范化命令、同工作目录；引号内部空白不做归一化；
+ *    - 后续同名操作再次失败时，先前的成功不构成最终恢复；
+ *    - 证据不足时保守保留未解决。
  */
 
+import { homedir } from 'node:os'
+import { isAbsolute, resolve } from 'node:path'
 import { describeToolFailureRecovery } from './tool-recovery'
 
 export interface OutcomeStepLike {
@@ -27,7 +33,7 @@ export interface OutcomeStepLike {
 }
 
 export interface OutcomeProbe {
-  /** 读取目标文件当前内容；不存在/不可读返回 null。 */
+  /** 读取已授权快照中目标文件的最终内容；不在快照 / 未授权返回 null。不得在此处直接读盘。 */
   readFile?: (path: string) => string | null
 }
 
@@ -53,14 +59,17 @@ function recordOf(input: unknown): Record<string, unknown> | null {
   return input as Record<string, unknown>
 }
 
-function normalizePath(raw: string, cwd?: string): string {
+/** 纯路径解析（不触碰文件系统）：相对路径基于任务工作目录，而不是进程 cwd。 */
+function resolvePurePath(raw: string, base?: string): string {
   const trimmed = raw.trim()
   if (!trimmed) return ''
-  const joined = cwd && !trimmed.startsWith('/') ? `${cwd.replace(/\/+$/, '')}/${trimmed}` : trimmed
-  return joined.replace(/\/+/g, '/').replace(/\/\.\//g, '/').replace(/\/$/, '')
+  if (trimmed === '~') return homedir()
+  if (trimmed.startsWith('~/')) return resolve(homedir(), trimmed.slice(2))
+  if (isAbsolute(trimmed)) return resolve(trimmed)
+  return resolve(base && base.trim() ? base : '.', trimmed)
 }
 
-function pathOf(input: unknown): { path: string; cwd: string } | null {
+function pathOf(input: unknown, defaultCwd: string): { path: string; cwd: string } | null {
   const record = recordOf(input)
   if (!record) return null
   const raw =
@@ -70,23 +79,66 @@ function pathOf(input: unknown): { path: string; cwd: string } | null {
         ? record.file_path
         : null
   if (!raw) return null
-  const cwd = typeof record.cwd === 'string' ? record.cwd : undefined
-  const path = normalizePath(raw, cwd)
-  return path ? { path, cwd: cwd ?? '' } : null
+  const stepCwd = typeof record.cwd === 'string' && record.cwd.trim() ? record.cwd : undefined
+  const cwd = stepCwd?.startsWith('/') ? resolve(stepCwd) : resolve(defaultCwd)
+  const path = resolvePurePath(raw, stepCwd ? (stepCwd.startsWith('/') ? stepCwd : resolve(defaultCwd, stepCwd)) : defaultCwd)
+  return path ? { path, cwd } : null
 }
 
-function commandOf(input: unknown): { command: string; cwd: string } | null {
+/**
+ * 命令文本归一化：只折叠**引号外部**的空白，保留引号内部原始空格。
+ * 含动态/复合 Shell 语法（$ ` | & ; < > ( ) 换行）时不做归一化（原文精确比较）。
+ */
+export function normalizeCommandText(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (DYNAMIC_SHELL_PATTERN.test(trimmed)) return trimmed
+  let out = ''
+  let quote: '"' | "'" | null = null
+  let pendingSpace = false
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!
+    if (quote) {
+      out += ch
+      if (ch === '\\' && quote === '"' && i + 1 < trimmed.length) {
+        out += trimmed[i + 1]!
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      if (pendingSpace && out) {
+        out += ' '
+        pendingSpace = false
+      }
+      quote = ch
+      out += ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      pendingSpace = true
+      continue
+    }
+    if (pendingSpace && out) {
+      out += ' '
+      pendingSpace = false
+    }
+    out += ch
+  }
+  return out
+}
+
+function commandOf(input: unknown, defaultCwd: string): { command: string; cwd: string } | null {
   const record = recordOf(input)
   if (!record) return null
   const raw = typeof record.command === 'string' ? record.command : null
   if (raw === null) return null
-  const trimmed = raw.trim()
-  if (!trimmed) return null
-  const cwd = typeof record.cwd === 'string' ? normalizePath(record.cwd) : ''
-  // 复合/动态 Shell 语法不做空白归一化，避免 `a && b` 与 `a  && b` 或变量展开被当成同一命令。
-  const command = DYNAMIC_SHELL_PATTERN.test(trimmed)
-    ? trimmed
-    : trimmed.replace(/\s+/g, ' ')
+  const command = normalizeCommandText(raw)
+  if (!command) return null
+  const rawCwd = typeof record.cwd === 'string' && record.cwd.trim() ? record.cwd : ''
+  const cwd = rawCwd ? resolvePurePath(rawCwd, defaultCwd) : resolve(defaultCwd)
   return { command, cwd }
 }
 
@@ -96,22 +148,24 @@ function stringField(record: Record<string, unknown> | null, key: string): strin
   return typeof value === 'string' ? value : null
 }
 
-interface EditIntent {
-  newTexts: string[]
+interface EditPair {
+  oldText: string
+  newText: string
 }
 
-function editIntentOf(input: unknown): EditIntent | null {
+function editPairsOf(input: unknown): EditPair[] | null {
   const record = recordOf(input)
   const edits = record?.edits
   if (!Array.isArray(edits) || edits.length === 0) return null
-  const newTexts: string[] = []
+  const pairs: EditPair[] = []
   for (const edit of edits) {
     const item = recordOf(edit)
+    const oldText = stringField(item, 'oldText')
     const newText = stringField(item, 'newText')
-    if (newText === null) return null
-    if (newText.length > 0) newTexts.push(newText)
+    if (oldText === null || newText === null) return null
+    pairs.push({ oldText, newText })
   }
-  return { newTexts }
+  return pairs
 }
 
 function writeContentOf(input: unknown): string | null {
@@ -131,16 +185,77 @@ function outputText(output: unknown): string {
 }
 
 /**
- * 判断某个失败步骤是否被后续步骤（或最终磁盘内容）真实解决。
- * 返回 null 表示证据不足 / 不构成恢复证据，保守保留未解决。
+ * 后续成功 edit 是否覆盖了失败 edit 的意图。
+ * 允许的对应只有两种：完全相同的 oldText→newText，或 oldText 扩大上下文后
+ * （包含原 oldText）仍写入同一 newText。newText 不同的无关修改不算恢复，
+ * 删除（newText === ''）也走同一规则。
+ */
+function editPairCovers(failed: EditPair, later: EditPair): boolean {
+  if (later.newText !== failed.newText && !(failed.newText === '' && later.newText === '')) {
+    // 允许后续编辑把同一意图扩成包含目标文本？不：不同替换结果不能证明同一目标达成。
+    return false
+  }
+  if (later.oldText === failed.oldText) return true
+  // 重新读取后扩大 oldText 以唯一定位：必须保留原 oldText 的完整上下文。
+  return failed.oldText.length > 0 && later.oldText.includes(failed.oldText)
+}
+
+/** 失败编辑意图中的每一项都能在后续成功编辑里找到一一对应。 */
+function editIntentCovered(failed: readonly EditPair[], later: readonly EditPair[]): boolean {
+  const used = new Set<number>()
+  for (const pair of failed) {
+    const index = later.findIndex((candidate, candidateIndex) => {
+      if (used.has(candidateIndex)) return false
+      return editPairCovers(pair, candidate)
+    })
+    if (index < 0) return false
+    used.add(index)
+  }
+  return true
+}
+
+type LaterMutation =
+  | { kind: 'write'; content: string }
+  | { kind: 'edit'; pairs: EditPair[] | null }
+
+/** 后续对同一路径的成功修改里，最后一步是什么；read 等只读步骤不改变它。 */
+function lastMutationAfter(
+  failed: OutcomeStepLike,
+  later: readonly OutcomeStepLike[],
+  targetPath: string,
+  defaultCwd: string,
+): LaterMutation | null {
+  let last: LaterMutation | null = null
+  for (const step of later) {
+    if (step.status !== 'ok') continue
+    if (step.name !== 'edit' && step.name !== 'write') continue
+    const target = pathOf(step.input, defaultCwd)
+    if (!target || target.path !== targetPath) continue
+    if (step.name === 'write') {
+      const content = writeContentOf(step.input)
+      if (content === null) {
+        last = { kind: 'write', content: '' }
+      } else {
+        last = { kind: 'write', content }
+      }
+    } else {
+      last = { kind: 'edit', pairs: editPairsOf(step.input) }
+    }
+  }
+  return last
+}
+
+/**
+ * 判断某个失败步骤是否被后续步骤（或已授权快照的最终内容）真实解决。
+ * 返回 false 表示证据不足 / 不构成恢复证据，保守保留未解决。
  */
 function hasRecoveryEvidence(
   failed: OutcomeStepLike,
   later: readonly OutcomeStepLike[],
-  probe?: OutcomeProbe,
+  probe: OutcomeProbe | undefined,
+  cwd: string,
 ): boolean {
   const okLater = later.filter((step) => step.status === 'ok')
-  const failedRecord = recordOf(failed.input)
   // 审批拒绝 / 用户取消 / 权限边界等明确的不可恢复失败：即使后续有同名成功也不能清除。
   const recovery = describeToolFailureRecovery(failed.name, outputText(failed.output))
   if (
@@ -151,79 +266,81 @@ function hasRecoveryEvidence(
   }
 
   if (COMMAND_TOOLS.has(failed.name)) {
-    const target = commandOf(failed.input)
+    const target = commandOf(failed.input, cwd)
     if (!target) return false
-    return okLater.some((step) => {
-      if (!COMMAND_TOOLS.has(step.name)) return false
-      const laterTarget = commandOf(step.input)
-      if (!laterTarget) return false
-      return laterTarget.command === target.command && laterTarget.cwd === target.cwd
-    })
+    // 只看后续最后一次同工具、同目标命令的结果：先成功后失败说明目标未达成。
+    let lastMatch: OutcomeStepLike | null = null
+    for (const step of later) {
+      if (step.name !== failed.name) continue
+      const candidate = commandOf(step.input, cwd)
+      if (!candidate) continue
+      if (candidate.command === target.command && candidate.cwd === target.cwd) {
+        lastMatch = step
+      }
+    }
+    return lastMatch?.status === 'ok'
   }
 
   if (PATH_TOOLS.has(failed.name)) {
-    const target = pathOf(failed.input)
+    const target = pathOf(failed.input, cwd)
     if (!target) return false
 
     if (failed.name === 'read') {
-      return okLater.some((step) => {
-        if (step.name !== 'read') return false
-        const laterPath = pathOf(step.input)
-        return laterPath?.path === target.path
-      })
+      // 同工具、同路径的最后一次后续读取成功才算恢复。
+      let lastStatus: string | undefined
+      let matched = false
+      for (const step of later) {
+        if (step.name !== 'read') continue
+        const laterPath = pathOf(step.input, cwd)
+        if (laterPath?.path !== target.path) continue
+        matched = true
+        lastStatus = step.status
+      }
+      return matched && lastStatus === 'ok'
     }
 
     if (failed.name === 'edit') {
-      const intent = editIntentOf(failed.input)
-      const matched = okLater.some((step) => {
-        if (step.name !== 'edit' && step.name !== 'write') return false
-        const laterPath = pathOf(step.input)
-        if (laterPath?.path !== target.path) return false
-        if (!intent || intent.newTexts.length === 0) {
-          // 无可识别的目标文本：只有写入内容或编辑结果明确包含意图时才认定；
-          // 否则保守保留（同一文件的其他无关修改不能清除失败）。
-          return false
-        }
-        if (step.name === 'write') {
-          const content = writeContentOf(step.input)
-          return content !== null && intent.newTexts.every((text) => content.includes(text))
-        }
-        const laterIntent = editIntentOf(step.input)
-        if (!laterIntent) return false
-        return intent.newTexts.every((text) =>
-          laterIntent.newTexts.some((laterText) => laterText.includes(text)),
-        )
-      })
-      if (matched) return true
-      // 没有结构化编辑意图（例如 malformed 输入）：不能仅凭同路径成功编辑判定恢复。
-      if (!intent || intent.newTexts.length === 0) return false
-      const current = probe?.readFile?.(target.path) ?? null
-      return current !== null && intent.newTexts.every((text) => current.includes(text))
+      const intent = editPairsOf(failed.input)
+      if (!intent || intent.length === 0) return false
+      const last = lastMutationAfter(failed, later, target.path, cwd)
+      if (!last) return false
+      if (last.kind === 'write') {
+        // write 整文件覆盖不能证明「只改了这处意图」，除非内容与编辑意图完全等价——
+        // 缺少原文件基准时无法判定，保守保留未解决。
+        return false
+      }
+      if (!last.pairs) return false
+      return editIntentCovered(intent, last.pairs)
     }
 
-    // write
+    // write：目标 = 最终内容与期望内容完全一致。
     const intended = writeContentOf(failed.input)
     if (intended === null) return false
-    const matched = okLater.some((step) => {
-      if (step.name !== 'write') return false
-      const laterPath = pathOf(step.input)
-      return laterPath?.path === target.path && writeContentOf(step.input) === intended
-    })
-    if (matched) return true
-    // 其他合法方式（edit / bash 重定向等）是否真正落地：只认磁盘最终内容与服务端意图一致。
-    const current = probe?.readFile?.(target.path) ?? null
-    return current !== null && current === intended
+    const last = lastMutationAfter(failed, later, target.path, cwd)
+    // 提供探针时必须以已授权快照的最终内容为准：快照不可用说明证据不足，保守保留。
+    if (probe) {
+      const current = probe.readFile?.(target.path) ?? null
+      return current !== null && current === intended
+    }
+    if (last?.kind === 'write') return last.content === intended
+    if (last?.kind === 'edit') return false
+    return false
   }
 
   // 其他工具（grep/memory/todo 等）没有可靠的同目标证据链：保守保留未解决。
-  void failedRecord
   return false
 }
 
 export function summarizeTurnOutcome(
   steps: readonly OutcomeStepLike[],
-  options: { verification?: TurnOutcomeSummary['verification']; probe?: OutcomeProbe } = {},
+  options: {
+    verification?: TurnOutcomeSummary['verification']
+    probe?: OutcomeProbe
+    /** 任务工作目录（项目根 / 授权根）；相对路径基于它解析，缺省 '.' 仅用于兼容旧调用。 */
+    cwd?: string
+  } = {},
 ): TurnOutcomeSummary {
+  const cwd = options.cwd ?? '.'
   const failedIndices: number[] = []
   let toolFailureCount = 0
   for (let i = 0; i < steps.length; i += 1) {
@@ -237,9 +354,9 @@ export function summarizeTurnOutcome(
   for (const index of failedIndices) {
     const failed = steps[index]!
     const later = steps.slice(index + 1)
-    if (hasRecoveryEvidence(failed, later, options.probe)) continue
-    const target = pathOf(failed.input)
-    const command = commandOf(failed.input)
+    if (hasRecoveryEvidence(failed, later, options.probe, cwd)) continue
+    const target = pathOf(failed.input, cwd)
+    const command = commandOf(failed.input, cwd)
     const label = target?.path ?? command?.command ?? ''
     const message = outputText(failed.output).replace(/\s+/g, ' ').trim().slice(0, 160)
     unresolved.push({
@@ -256,4 +373,16 @@ export function summarizeTurnOutcome(
     unresolvedDetails: unresolved.slice(0, 3).map((item) => item.detail),
     verification: options.verification ?? 'not-run',
   }
+}
+
+/** 供运行时收集候选探针路径时复用同一路径解析（不读盘）。 */
+export function outcomeTargetPaths(steps: readonly OutcomeStepLike[], cwd: string): string[] {
+  const paths: string[] = []
+  for (const step of steps) {
+    if (step.status !== 'error') continue
+    if (step.name !== 'edit' && step.name !== 'write') continue
+    const target = pathOf(step.input, cwd)
+    if (target) paths.push(target.path)
+  }
+  return paths
 }

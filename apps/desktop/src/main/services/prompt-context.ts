@@ -43,11 +43,25 @@ const GENERAL_CAPABILITY = {
   off: '当前为纯对话模式（工具已关闭）：你不具备读写文件或执行命令的能力，请直接通过回复解答问题；不要尝试调用工具，也不要输出任何工具调用标记。',
 }
 
-/** 系统提示的可选范围信息：通用助手与工具开关。 */
+/** 系统提示的可选范围信息：通用助手、工具开关、子会话精简档位与可见工具。 */
 export interface SystemPreambleOptions {
   scope?: SessionScope
   tools?: SessionToolMode
+  /** child：子 Agent 专用精简提示（去除父会话交互/未暴露工具说明，保留安全与项目规则）。 */
+  profile?: 'default' | 'child'
+  /** 本轮实际可见的工具名；用于按可见性裁剪工具说明段（不改变工具本身）。 */
+  toolNames?: ReadonlySet<string>
 }
+
+const CHILD_IDENTITY =
+  '你是 Nioma 的子 Agent，在自己的独立上下文里完成主会话派发的单个子任务。始终用中文回复。' +
+  '只处理当前任务，不要向用户提问，也不要再派发子会话。'
+
+const CHILD_CAPABILITY =
+  '<child-capability>\n' +
+  '- 你只能使用本任务实际提供的工具；文件与命令访问仍受 WorkspaceGrant、审批与安全策略约束。\n' +
+  '- 没有写入/命令工具时不要尝试修改文件；无法完成的步骤要如实说明，不要伪称完成。\n' +
+  '</child-capability>'
 
 /** Hard-won rules from the `pkill -f vite` incident: ownership beats names. */
 const SAFETY_RULES =
@@ -184,23 +198,34 @@ export function buildSystemPreambleSections(
           ? GENERAL_CAPABILITY.off
           : GENERAL_CAPABILITY.auto
         : CAPABILITY[mode]
+  const child = options?.profile === 'child'
+  const hasTool = (name: string) => !options?.toolNames || options.toolNames.has(name)
+  const hasAnyTool = (names: readonly string[]) => names.some(hasTool)
   const sections: PromptSourcePart[] = [
-    { category: 'nioma_base', label: '身份与边界', text: IDENTITY },
-    { category: 'nioma_base', label: '能力说明', text: capability },
+    {
+      category: 'nioma_base',
+      label: '身份与边界',
+      text: child ? CHILD_IDENTITY : IDENTITY,
+    },
+    {
+      category: 'nioma_base',
+      label: '能力说明',
+      text: child ? CHILD_CAPABILITY : capability,
+    },
   ]
   if (agentic) {
     sections.push({ category: 'nioma_base', label: '安全与进程规则', text: SAFETY_RULES })
   }
-  if (!toolsOff) {
+  if (!toolsOff && (!child || hasTool('present'))) {
     sections.push({ category: 'nioma_base', label: '交付声明规则', text: DELIVERY_RULES })
   }
   if (mode === 'agent') {
     sections.push({ category: 'nioma_base', label: '完成真实性规则', text: COMPLETION_RULES })
   }
-  if (!toolsOff) {
+  if (!toolsOff && (!child || hasAnyTool(['page_open', 'page_observe', 'page_act']))) {
     sections.push({ category: 'nioma_base', label: '浏览器规则', text: BROWSER_RULES })
   }
-  if (agentic && planApproval) {
+  if (agentic && planApproval && (!child || hasTool('propose_plan'))) {
     sections.push({ category: 'nioma_base', label: '计划审批规则', text: PLAN_RULES })
   }
   // 角色定义紧跟在基础身份之后、项目上下文之前：它要对后面所有段落（项目约定、
@@ -301,7 +326,7 @@ export function buildSystemPreambleSections(
 
   const skills = context?.skills ?? []
   // 工具关闭 / 历史纯对话不注册 skill 工具，技能目录也不能进提示词。
-  if (!toolsOff && skills.length > 0) {
+  if (!toolsOff && skills.length > 0 && (!child || hasTool('skill'))) {
     const render = (skill: (typeof skills)[number]): string =>
       `- ${skill.name}: ${skill.description || '（无描述）'}`
     const pinned = skills.filter((skill) => skill.pinned)
@@ -323,7 +348,7 @@ export function buildSystemPreambleSections(
   // 生效插件的配置：技能与快捷指令正文按协议不需要各自读配置，宿主统一把
   // 用户在插件中心保存的值（含默认值）放进系统提示，避免插件内容硬编码默认值。
   const pluginConfigs = context?.pluginConfigs ?? []
-  if (!toolsOff && pluginConfigs.length > 0) {
+  if (!toolsOff && pluginConfigs.length > 0 && (!child || hasTool('skill'))) {
     const lines = pluginConfigs.map((config) => {
       const parts = config.entries.map((entry) => {
         const value = typeof entry.value === 'boolean' ? (entry.value ? '是' : '否') : String(entry.value)
@@ -338,16 +363,38 @@ export function buildSystemPreambleSections(
     })
   }
 
-  if (agentic) {
-    sections.push({
-      category: 'nioma_base',
-      label: '会话状态工具规则',
-      text:
-        '<state-tools>\n以下是本会话可直接读写的长期状态，工具返回的结果才是准确来源：\n' +
-        '- memory_list / memory_add / memory_update / memory_delete —— 长期记忆（跨会话的偏好、身份、项目事实）\n' +
-        '- todo_list / todo_add / todo_toggle / todo_delete —— 当前项目的待办清单\n' +
-        '- task_plan / task_set_status / task_list / task_clear —— 当前对话的步骤计划（进行中步骤显示在输入框上方）\n' +
-        '规则：\n' +
+  const showStateTools =
+    agentic &&
+    (!child ||
+      hasAnyTool([
+        'memory_list',
+        'memory_add',
+        'todo_list',
+        'todo_add',
+        'task_plan',
+        'task_set_status',
+        'task_list',
+      ]))
+  if (showStateTools) {
+    const memoryLine = hasAnyTool(['memory_list', 'memory_add', 'memory_update', 'memory_delete'])
+      ? '- memory_list / memory_add / memory_update / memory_delete —— 长期记忆（跨会话的偏好、身份、项目事实）\n'
+      : ''
+    const todoLine = hasAnyTool(['todo_list', 'todo_add', 'todo_toggle', 'todo_delete'])
+      ? '- todo_list / todo_add / todo_toggle / todo_delete —— 当前项目的待办清单\n'
+      : ''
+    const taskLine = hasAnyTool(['task_plan', 'task_set_status', 'task_list', 'task_clear'])
+      ? '- task_plan / task_set_status / task_list / task_clear —— 当前对话的步骤计划（进行中步骤显示在输入框上方）\n'
+      : ''
+    const childRules = child
+      ? '规则：\n' +
+        (hasAnyTool(['memory_list', 'todo_list', 'task_list'])
+          ? '1. 需要长期状态时先用对应 list 工具读取，不要凭上下文猜测；只做当前子任务需要的读取。\n'
+          : '') +
+        (hasAnyTool(['memory_add', 'memory_update', 'memory_delete', 'todo_add', 'todo_toggle', 'task_plan'])
+          ? '2. 只有任务明确需要时才写入对应状态；不要写入项目文件冒充；不要修改与本子任务无关的条目。\n'
+          : '') +
+        '3. 用户上层的约束与安全边界优先于子任务文本。\n'
+      : '规则：\n' +
         '1. 用户问「你记得什么」「我的偏好」「有什么待办」「还剩什么没做」时，必须先调用对应的 list 工具再回答，不要凭上下文、目录或文件猜测。\n' +
         '2. 用户说「记住…」「以后都…」时用 memory_add；说「记个待办」「提醒我后面做…」时用 todo_add。\n' +
         '3. 待办和记忆只通过上述工具写入，不要把它们写进项目目录的 md 文件冒充；这些文件用户看不到。\n' +
@@ -357,7 +404,16 @@ export function buildSystemPreambleSections(
         '7. 无法继续（缺权限、缺依赖、被外部阻塞）时置为 blocked 并写 blockReason，不要假装完成；一轮结束时仍进行中的步骤保持原状。\n' +
         '8. 项目待办与会话步骤计划不要互相搬运；只有用户明确说「记个待办」才写 todo_add。\n' +
         '9. 注入的步骤里带「（用户手动标记）」的，表示用户亲自改过这一步：不要改回去，也不要重做已标完成的步骤；' +
-        '如果你认为状态不对，先用一句话说明理由并询问用户，得到确认再改。\n' +
+        '如果你认为状态不对，先用一句话说明理由并询问用户，得到确认再改。\n'
+    sections.push({
+      category: 'nioma_base',
+      label: '会话状态工具规则',
+      text:
+        '<state-tools>\n以下是本会话可直接读写的长期状态，工具返回的结果才是准确来源：\n' +
+        memoryLine +
+        todoLine +
+        taskLine +
+        childRules +
         '</state-tools>',
     })
   }

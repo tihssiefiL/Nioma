@@ -1,11 +1,10 @@
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { globSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
-import { assertInsideGrant, toReal, type WorkspaceGrant } from './workspace'
+import { assertInsideGrant, resolveWorkspacePath, toReal, type WorkspaceGrant } from './workspace'
+import { contentVersion, coordinationKey, type FileAccessTracker } from './file-coordination'
 
 /**
  * 把工具参数里的路径解析成授权检查用的绝对路径。
@@ -14,38 +13,30 @@ import { assertInsideGrant, toReal, type WorkspaceGrant } from './workspace'
  * 项目根）解析，而不是运行时进程的 process.cwd()：多项目 / 多会话共用一个
  * utilityProcess 时，进程 cwd 与项目根无关，按它解析会把合法的项目内相对路径
  * 误报成 PATH_OUTSIDE_GRANT，也会让不同项目的相对路径解析错位。
+ * 规则统一在 workspace.resolveWorkspacePath，结果证据探针复用同一实现。
  */
-function resolveToolPath(requested: string, cwd: string): string {
-  const raw = requested.trim()
-  if (!raw || raw === '.') return cwd
-  if (raw === '~') return homedir()
-  if (raw.startsWith('~/') || raw.startsWith('~\\')) return join(homedir(), raw.slice(2))
-  return isAbsolute(raw) ? raw : resolve(cwd, raw)
-}
+const resolveToolPath = resolveWorkspacePath
 
-export function createGrantedReadTool(grants: WorkspaceGrant[], pi: PiModule): ToolDefinition {
+export function createGrantedReadTool(
+  grants: WorkspaceGrant[],
+  pi: PiModule,
+  tracker?: FileAccessTracker,
+): ToolDefinition {
   return pi.createReadTool('.', {
     operations: {
       readFile: async (path) => {
         assertInsideGrant(path, grants)
-        return readFileSync(path)
+        const buffer = readFileSync(path)
+        // 记录本运行观察到的文件版本：并发保护在 write 前据此判断是否已被他人修改。
+        tracker?.observe(coordinationKey(path), contentVersion(buffer))
+        return buffer
       },
       access: async (path) => {
         assertInsideGrant(path, grants)
         if (!existsSync(path)) throw new Error(`文件不存在: ${path}`)
       },
-      createReadStream: (path) => {
-        assertInsideGrant(path, grants)
-        const nodeStream = createReadStream(path)
-
-        async function* toChunks(): AsyncIterable<Uint8Array> {
-          for await (const chunk of nodeStream) {
-            yield chunk as Buffer
-          }
-        }
-
-        return toChunks()
-      },
+      // 不提供 createReadStream：Pi 的 read 工具在有流实现时会绕过 readFile，
+      // 这里必须走 readFile 才能在读取时记录版本快照（并发写保护依赖它）。
     },
   })
 }

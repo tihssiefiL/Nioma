@@ -30,6 +30,11 @@ export const ERROR_CODES = {
   EDIT_INVALID_ARGUMENT: '编辑参数无效',
   /** 文件存在但不能读写（EACCES / EPERM）。 */
   EDIT_PERMISSION_DENIED: '没有编辑该文件的权限',
+  /**
+   * 并发写入冲突：文件在读取/上次操作后被其他会话或外部修改，
+   * 本次写入被拒绝（不会静默覆盖）。模型需重新读取最新内容后重新生成修改。
+   */
+  FILE_WRITE_CONFLICT: '文件已被其他会话或外部修改，已拒绝覆盖；请重新读取最新内容后再修改',
   // session references（会话路径引用）
   REFERENCE_NOT_FOUND: '引用的路径不存在',
   REFERENCE_INVALID_TYPE: '只能引用普通文件或文件夹',

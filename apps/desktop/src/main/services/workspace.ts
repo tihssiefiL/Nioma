@@ -144,27 +144,56 @@ export function toReal(path: string): string {
   }
 }
 
-export function assertInsideGrant(
-  path: string,
-  grants: WorkspaceGrant[],
-): { grant: WorkspaceGrant; absolute: string; rel: string } {
+/**
+ * 解析工具参数的路径：相对路径一律基于**任务工作目录**（不是进程 cwd）。
+ *
+ * 读/写/编辑工具与结果证据检查共用同一套规则，避免两边对同一参数得出不同
+ * 路径（尤其是多项目共用 utilityProcess 时）。
+ */
+export function resolveWorkspacePath(requested: string, cwd: string): string {
+  const raw = requested.trim()
+  if (!raw || raw === '.') return cwd
+  if (raw === '~') return homedir()
+  if (raw.startsWith('~/') || raw.startsWith('~\\')) return join(homedir(), raw.slice(2))
+  return isAbsolute(raw) ? raw : resolve(cwd, raw)
+}
+
+export type GrantAccessCheck =
+  | { ok: true; grant: WorkspaceGrant; absolute: string; rel: string }
+  | { ok: false; reason: 'expired' | 'outside' }
+
+/**
+ * 纯查询版授权检查：与 assertInsideGrant 使用完全相同的包含/失效/文件集合规则，
+ * 但把结果返回给调用方（文件证据探针据此区分「未授权不读」与「已授权未命中」）。
+ * `path` 可以是尚未 realpath 的路径；这里统一规范化。
+ */
+export function checkGrantAccess(path: string, grants: WorkspaceGrant[]): GrantAccessCheck {
   const absolute = toReal(path)
   let expired = false
 
   for (const grant of grants) {
     const root = toReal(grant.root)
     if (!isInsideBase(absolute, root)) continue
-    // 失效的授权直接跳过：被撑销 / 过期的临时目录不能再用，也不允许
+    // 失效的授权直接跳过：被撤销 / 过期的临时目录不能再用，也不允许
     // 在同一个路径上降级成其他授权以外的例外。
     if (!isGrantLive(grant)) {
       expired = true
       continue
     }
     if (!grantAllowsPath(grant, root, absolute)) continue
-    return { grant, absolute, rel: relative(root, absolute) }
+    return { ok: true, grant, absolute, rel: relative(root, absolute) }
   }
 
-  if (expired) throw new Error(describeError('GRANT_EXPIRED', path))
+  return expired ? { ok: false, reason: 'expired' } : { ok: false, reason: 'outside' }
+}
+
+export function assertInsideGrant(
+  path: string,
+  grants: WorkspaceGrant[],
+): { grant: WorkspaceGrant; absolute: string; rel: string } {
+  const result = checkGrantAccess(path, grants)
+  if (result.ok) return { grant: result.grant, absolute: result.absolute, rel: result.rel }
+  if (result.reason === 'expired') throw new Error(describeError('GRANT_EXPIRED', path))
   throw new Error(describeError('PATH_OUTSIDE_GRANT', path))
 }
 

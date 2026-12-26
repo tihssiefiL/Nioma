@@ -185,6 +185,12 @@ export interface RuntimePayloadMap {
      */
     toolPolicy?: AgentToolPolicy
     /**
+     * 系统提示档位：'child' 时使用子 Agent 精简提示（去除父会话交互/未暴露
+     * 工具的说明段，保留安全规则、完成真实性规则、角色、项目规则与记忆）。
+     * 缺省保持普通会话提示，不影响主 Agent。
+     */
+    promptProfile?: 'default' | 'child'
+    /**
      * 本轮 bash 命令白名单（规范化文本精确匹配）。缺省不限。
      *
      * 启用时运行时同时拿掉持久 shell 工具：那条路径不经过 bash 的校验，
@@ -502,6 +508,8 @@ export type RuntimeEvent =
       piLeafIdBefore?: string
       /** 本轮失败/验证的结构化摘要，供宿主与评测核对完成真实性。 */
       outcome?: TurnOutcomeSummary
+      /** 本轮为父任务且发生子会话委派时的批次成本/交付汇总（第十一轮）。 */
+      delegation?: import('./agent').DelegationBatchSummary
     }
 
 /** 第九轮：本轮运行结果的结构化真实性摘要（不依赖模型自述文本）。 */

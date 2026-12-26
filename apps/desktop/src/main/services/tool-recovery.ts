@@ -38,6 +38,7 @@ const IS_DIRECTORY_PATTERN = /(?:EISDIR|is a directory|目录而不是文件|目
 const EDIT_NOT_FOUND_PATTERN = /(?:EDIT_TARGET_NOT_FOUND|Could not find the exact text)/i
 const EDIT_AMBIGUOUS_PATTERN = /(?:EDIT_TARGET_AMBIGUOUS|Found \d+ occurrences)/i
 const EDIT_NO_CHANGE_PATTERN = /(?:EDIT_NO_CHANGE|No changes made to)/i
+const FILE_WRITE_CONFLICT_PATTERN = /(?:FILE_WRITE_CONFLICT|文件已被其他会话或外部修改|已拒绝覆盖)/i
 const EDIT_OVERLAP_PATTERN = /(?:EDIT_OVERLAPPING_CHANGES|overlap in)/i
 const COMMAND_NOT_FOUND_PATTERN =
   /(?:command not found|CommandNotFoundException|not recognized|不是内部或外部命令|exit(?:ed with)? code 127|Command exited with code 127)/i
@@ -84,6 +85,14 @@ export function describeToolFailureRecovery(toolName: string, errorText: string)
       recoverable: false,
       kind: 'environment-missing',
       hint: '磁盘空间不足，属于环境问题；先告知用户清理空间，不要继续重复写入。',
+    }
+  }
+
+  if (FILE_WRITE_CONFLICT_PATTERN.test(text)) {
+    return {
+      recoverable: true,
+      kind: 'recoverable-retry-after-refresh',
+      hint: '文件在本次读取后已被其他会话或外部修改，写入被拒绝。先用 read 重新读取最新内容，再基于最新内容重新生成编辑/写入；不要原样重试或强制覆盖，也不要重复执行非幂等操作。',
     }
   }
 

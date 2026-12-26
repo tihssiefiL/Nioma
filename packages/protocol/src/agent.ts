@@ -206,6 +206,8 @@ export const AGENT_IPC = {
 /** main → renderer：排队快照变化（任一入口改动后广播；空队列不再列出）。 */
 export const AGENT_PUSH = {
   QUEUE: 'agent:queue',
+  /** 会话授权清单变化（手机或另一入口切了完全自动模式）：payload `{ sessionId }`。 */
+  GRANTS: 'agent:grantsChanged',
 } as const
 
 /** 排队中的一条消息（id 与手机会话追加的 queueId 对齐）。 */
@@ -269,6 +271,43 @@ export interface TurnQueueClearInput {
  * The child gets a fresh transcript and only this text as its task, so the task
  * must be self-contained: goal, scope, prohibitions and expected output.
  */
+/**
+ * 子 Agent 确定性角色（第十一轮）。
+ *
+ * 角色由父 Agent / 宿主显式声明，不调用模型进行分类：
+ * - general：向后兼容的默认配置（不裁剪大部分工具，但仍隐藏递归委派工具）；
+ * - explore：只读分析（搜索代码、阅读文件、定位问题），不提供写/编辑/命令；
+ * - implement：实现型（读写与验证所需的授权工具）；
+ * - verify：验证型（运行测试/构建/检查；注意测试命令也可能产生文件变化，
+ *   不属于天然只读，仍受命令授权、审批与 WorkspaceGrant 约束）。
+ */
+export const DELEGATION_ROLES = ['general', 'explore', 'implement', 'verify'] as const
+export type DelegationRole = (typeof DELEGATION_ROLES)[number]
+
+export const DELEGATION_ROLE_LABELS: Record<DelegationRole, string> = {
+  general: '通用',
+  explore: '只读分析',
+  implement: '实现',
+  verify: '验证',
+}
+
+export function isDelegationRole(value: unknown): value is DelegationRole {
+  return typeof value === 'string' && (DELEGATION_ROLES as readonly string[]).includes(value)
+}
+
+/**
+ * 有限的确定性验收条件（只做文件/只读/配置验证断言，不执行任意命令）。
+ * 路径必须是项目相对路径；越出授权目录或绝对路径一律判失败。
+ */
+export interface DelegationAcceptance {
+  /** 任务完成后这些文件必须存在（项目相对路径）。 */
+  expectedFiles?: string[]
+  /** 任务完成后这些文件必须实际被本子会话修改（出现在变更记录里）。 */
+  changedFiles?: string[]
+  /** 只读任务断言：本轮不得产生任何文件修改。 */
+  requireReadOnly?: boolean
+}
+
 export interface DelegationTask {
   task: string
   /** Sidebar title for the child; derived from `task` when absent. */
@@ -283,6 +322,10 @@ export interface DelegationTask {
    * 上限仍由宿主控制：不超过它就不会有不受限的回传。
    */
   outputLimit?: number
+  /** 子任务角色；缺省兼容旧调用（general）。 */
+  role?: DelegationRole
+  /** 有限的结构化验收条件；缺省不配置。不支持任意命令。 */
+  acceptance?: DelegationAcceptance
 }
 
 export type DelegationStatus = 'done' | 'failed' | 'stopped' | 'timeout'
@@ -324,6 +367,66 @@ export interface DelegationOutcome {
    * 父会话据此判断「子 Agent 说完成了」是否真的干净完成；旧宿主缺省。
    */
   outcome?: import('./runtime').TurnOutcomeSummary
+  /** 子任务角色（第十一轮）；旧记录缺省按 general 解释。 */
+  role?: DelegationRole
+  /** 结构化交付证据（第十一轮）：区分运行结束 / 工具成功 / 有交付物 / 通过验收 / 未验证。 */
+  delivery?: DelegationDelivery
+  /** 子任务的 Token / 费用事实（缺失时 available=false，不用 0 冒充）。 */
+  usage?: DelegationUsageSummary
+}
+
+export type DelegationDeliveryStatus =
+  | 'verified'
+  | 'unverified'
+  | 'partial'
+  | 'failed'
+  | 'cancelled'
+  | 'timeout'
+  | 'conflict'
+  | 'none'
+
+export interface DelegationAcceptanceResult {
+  configured: boolean
+  /** null：未配置或证据不足无法判定。 */
+  passed: boolean | null
+  checkedFiles: string[]
+  missingExpectedFiles: string[]
+  unchangedExpectedFiles: string[]
+  readOnlyViolations: string[]
+  verification: import('./runtime').TurnOutcomeSummary['verification']
+}
+
+export interface DelegationDelivery {
+  status: DelegationDeliveryStatus
+  role: DelegationRole
+  /** 子会话运行终态（不代表任务已通过验收）。 */
+  runStatus: 'done' | 'failed' | 'stopped' | 'timeout'
+  /** 子会话实际修改的文件（项目内相对路径，按变更记录）。 */
+  changedFiles: string[]
+  acceptance: DelegationAcceptanceResult
+  /** 关键失败/阻塞摘要（不伪造成功）。 */
+  failures: string[]
+  /** 回传文本是否发生截断（截断时保留失败证据与状态）。 */
+  truncated: boolean
+  /** 状态判定依据的一句话说明。 */
+  note: string
+}
+
+export interface DelegationUsageSummary {
+  /** usage 是否可用；缺失/未上报时 false，不用 0 冒充。 */
+  available: boolean
+  input?: number
+  output?: number
+  cacheRead?: number
+  cacheWrite?: number
+  totalTokens?: number
+  /** 费用金额；缺失不填（不用 0 冒充）。 */
+  cost?: number
+  currency?: 'CNY' | 'USD'
+  /** reported=渠道回报；official/catalog=按官方或目录单价估算。 */
+  costSource?: 'reported' | 'official' | 'catalog'
+  modelId?: string
+  incomplete?: boolean
 }
 
 /**
@@ -342,6 +445,8 @@ export type ChildWriteScope = 'readonly' | 'project-write'
  */
 export interface ChildRunPolicy {
   writeScope: ChildWriteScope
+  /** 宿主指定的子任务角色（task.role 优先）；缺省 general。 */
+  role?: DelegationRole
   /** 角色指令，追加进子会话的系统提示；专家数字员工等角色化会话用它。 */
   rolePrompt?: string
   /** 工具策略；只读档位会自动排除写类工具，这里列出的也会叠加收窄。 */
@@ -354,6 +459,11 @@ export interface ChildRunPolicy {
    * 持久 shell 不走这条校验，所以启用白名单时运行时会同时拿掉 shell 类工具。
    */
   commandAllowlist?: string[]
+  /**
+   * 宿主配置的自动验收命令（仅来自宿主策略，不接受子任务输出/模型参数）。
+   * 通过现有 turn-verification 在子会话轮末执行，结果进入 TurnOutcomeSummary.verification。
+   */
+  verificationCommands?: string[]
 }
 
 /** Diagnostic detail is a hint for the parent, never a transcript. */
@@ -364,3 +474,64 @@ export const DELEGATION_OUTPUT_CHAR_LIMIT = 4000
 
 /** 协调者等结构化输出任务的放宽上限：一份十项任务的紧凑 JSON 在这个量级。 */
 export const DELEGATION_STRUCTURED_OUTPUT_CHAR_LIMIT = 16_000
+
+
+export interface DelegationUsageTotals {
+  /** 是否至少有一条可用 usage 数据。 */
+  available: boolean
+  /** 有子任务/父任务缺失 usage 或成本数据（不能当作完整合计）。 */
+  incomplete: boolean
+  input?: number
+  output?: number
+  cacheRead?: number
+  cacheWrite?: number
+  totalTokens?: number
+  /** 仅统计已有成本数据；币种不一致时留空并标记 incomplete。 */
+  cost?: number
+  currency?: 'CNY' | 'USD'
+}
+
+export interface DelegationBatchChildSummary {
+  childSessionId: string
+  childRunId?: string
+  title: string
+  role: DelegationRole
+  status: 'done' | 'failed' | 'stopped' | 'timeout'
+  deliveryStatus?: DelegationDeliveryStatus
+  durationMs?: number
+  startedAt?: number
+  finishedAt?: number
+  usage: DelegationUsageSummary
+  truncated?: boolean
+}
+
+export interface DelegationBatchSummary {
+  /** 批次标识：沿用父 runId，便于与执行记录/日志一一对应。 */
+  batchId: string
+  parentSessionId: string
+  parentRunId: string
+  children: DelegationBatchChildSummary[]
+  counts: {
+    total: number
+    done: number
+    failed: number
+    cancelled: number
+    timeout: number
+    verified: number
+    unverified: number
+    conflictOrPartial: number
+  }
+  /** 子任务从最早开始到最晚结束的墙钟跨度（并行，不是逐个相加）。 */
+  parallelWallClockMs: number
+  /** 父任务从批次日开始到取回结果的等待时长（可用时）。 */
+  parentWaitMs?: number
+  /** 父 Agent 自身消耗。 */
+  parentUsage: DelegationUsageSummary
+  /** 子任务累计消耗（不含父）。 */
+  childUsage: DelegationUsageTotals
+  /** 父任务整体消耗 = 父自身 + 子任务累计（不重复累计）。 */
+  totalUsage: DelegationUsageTotals
+  /** 是否所有子任务都已有可用 usage 与成本（缺失时为 false）。 */
+  complete: boolean
+  generatedAt: number
+}
