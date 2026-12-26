@@ -279,11 +279,43 @@ export function batchHasDeclaredConflict(tasks: readonly NormalizedDelegationTas
   return false
 }
 
+export interface DelegationFingerprintContext {
+  /** 实际传给子会话的执行策略（含写档位、工具策略、命令白名单、验收命令）。 */
+  policy?: import('@nioma/protocol').ChildRunPolicy
+  /** 解析后的有效角色配置；缺省时从 task.role + policy 推导。 */
+  effective?: {
+    role?: string
+    writeScope?: string
+    planApproval?: boolean
+    toolPolicy?: import('@nioma/protocol').AgentToolPolicy
+    rolePrompt?: string
+  }
+  /** 实际使用的模型渠道；不同模型/渠道不得共享结果。 */
+  channel?: { provider?: string; baseUrl?: string; modelId?: string }
+}
+
+function normalizeToolPolicy(policy: import('@nioma/protocol').AgentToolPolicy | undefined) {
+  if (!policy) return null
+  return {
+    allow: policy.allow ? [...new Set(policy.allow)].sort() : null,
+    deny: policy.deny ? [...new Set(policy.deny)].sort() : null,
+  }
+}
+
 /**
- * 结构化委派指纹：只对完全一致的结构化请求判重（task 文本规范化空白 + role +
- * acceptance + 声明路径 + dependsOn）。不按自然语言相似度合并不同任务。
+ * 全结构委派指纹：只有结构化字段逐项等价时才可能判重。
+ *
+ * 关键点：
+ * - task 保留内部空白、换行与缩进（不压缩空白），避免把字符串/代码/换行语义不同的任务合并；
+ * - expectedOutput、outputLimit、角色、验收条件、声明路径、依赖全部参与；
+ * - 有效执行策略（写档位、工具策略、方案门禁、角色提示、命令白名单、验收命令）参与；
+ * - 模型渠道参与，换模型/渠道后重新判断；
+ * - 指纹不包含 taskId/title（仅批次标识/展示名，不影响结果语义）。
  */
-export function delegationFingerprint(task: NormalizedDelegationTask): string {
+export function delegationFingerprint(
+  task: NormalizedDelegationTask,
+  context: DelegationFingerprintContext = {},
+): string {
   const acceptance = task.acceptance
     ? {
         expectedFiles: [...(task.acceptance.expectedFiles ?? [])].sort(),
@@ -291,12 +323,41 @@ export function delegationFingerprint(task: NormalizedDelegationTask): string {
         requireReadOnly: task.acceptance.requireReadOnly === true,
       }
     : null
+  const policy = context.policy
+  const effective = context.effective
   return JSON.stringify({
-    task: task.task.trim().replace(/\s+/g, ' '),
-    role: task.role ?? 'general',
+    // 仅去掉首尾空白（规范化阶段已 trim）；内部空白/换行/缩进原样保留。
+    task: task.task.trim(),
+    expectedOutput: task.expectedOutput ?? null,
+    outputLimit: task.outputLimit ?? null,
+    role: effective?.role ?? task.role ?? policy?.role ?? 'general',
+    writeScope: effective?.writeScope ?? policy?.writeScope ?? null,
+    planApproval: effective?.planApproval ?? null,
+    toolPolicy: normalizeToolPolicy(effective?.toolPolicy ?? policy?.toolPolicy),
+    rolePrompt: effective?.rolePrompt ?? policy?.rolePrompt ?? null,
+    commandAllowlist: policy?.commandAllowlist ? [...policy.commandAllowlist] : null,
+    verificationCommands: policy?.verificationCommands ? [...policy.verificationCommands] : null,
+    model: context.channel
+      ? {
+          provider: context.channel.provider ?? null,
+          baseUrl: context.channel.baseUrl ?? null,
+          modelId: context.channel.modelId ?? null,
+        }
+      : null,
     dependsOn: [...task.dependsOn].sort(),
     readPaths: [...task.readPaths].sort(),
     writePaths: [...task.writePaths].sort(),
     acceptance,
   })
+}
+
+/**
+ * 用户/任务是否明确要求再次独立执行。
+ *
+ * 这类请求不能按重复任务合并或跨批次复用，否则会把用户要求的「再验证一次」
+ * 吞成「已有结果直接用」。宁可多执行一次，也不误合并。
+ */
+export function taskRequestsFreshRun(task: Pick<DelegationPlanTask, 'task' | 'expectedOutput' | 'title'>): boolean {
+  const text = [task.title ?? '', task.task ?? '', task.expectedOutput ?? ''].join('\n')
+  return /(?:再次|重新)\s*(?:独立)?\s*(?:验证|检查|执行|运行|测试|确认|复核|分析|生成|派发)|独立验证|(?:再跑|重跑|再执行|重新跑)\s*一次|执行两遍|各执行一次/.test(text)
 }

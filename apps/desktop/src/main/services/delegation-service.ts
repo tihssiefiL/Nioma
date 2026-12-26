@@ -1,6 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import {
   describeError,
   providerRequiresKey,
@@ -27,7 +25,8 @@ import type { ChannelService } from './channel-service'
 import type { MemoryStore } from './memory-store'
 import { visibleMemories } from './memory-scope'
 import type { ProjectSessionStore } from './project-session-store'
-import { projectGrants } from './project-session-store'
+import { hashFileVersions, type FileVersionIo, type FileVersionSnapshot } from './file-version'
+import type { WorkspaceGrant } from './workspace'
 import { readProjectInstructions } from './project-instructions'
 import type { SessionLog } from './session-log'
 import type { SessionTaskStore } from './session-task-store'
@@ -51,6 +50,7 @@ import {
   decideDelegation,
   delegationFingerprint,
   normalizeDelegationPlan,
+  taskRequestsFreshRun,
   type DelegationDecision,
   type NormalizedDelegationTask,
 } from './delegation-policy'
@@ -98,6 +98,8 @@ export interface DelegationDeps {
   now?: () => number
   /** 并发/排队上限覆盖（测试用）；缺省用保守默认值。 */
   limits?: Partial<DelegationLimits>
+  /** 文件版本探针 IO 覆盖（测试用于证明未授权路径从未被读取）。 */
+  fileVersionIo?: Partial<FileVersionIo>
 }
 
 /** How many children one parent may run at once. */
@@ -114,6 +116,8 @@ interface ChildRun {
   parentSessionId: string
   /** Run that asked for this child; stopping it stops the child. */
   parentRunId: string
+  /** 单次 delegateWith 批次的唯一键：超时/单批次取消只作用于本批次。 */
+  batchKey: string
   title: string
   startedAt: number
   status: ChildStatus
@@ -160,33 +164,11 @@ interface RecentTaskRecord {
   projectRoot: string
   readPaths: string[]
   writePaths: string[]
-  fileVersions?: string
+  /** 有效写档位是否为只读；仅只读且无写路径的任务允许完成后跨批次复用。 */
+  readOnly: boolean
+  /** 只读任务的入口版本快照（异步、授权受限）；await 前禁止复用判断。 */
+  versionPending?: Promise<FileVersionSnapshot>
   at: number
-}
-
-function hashFileVersions(projectRoot: string, paths: readonly string[]): string | undefined {
-  if (paths.length === 0) return undefined
-  const root = resolve(projectRoot)
-  const hash = createHash('sha256')
-  for (const path of [...new Set(paths)].sort()) {
-    const absolute = resolve(path)
-    if (!absolute.startsWith(`${root}/`) && absolute !== root) {
-      hash.update(`${path}:outside\0`)
-      continue
-    }
-    try {
-      const buffer = readFileSync(absolute)
-      if (buffer.length > 1024 * 1024) {
-        hash.update(`${path}:large:${buffer.length}\0`)
-      } else {
-        hash.update(`${path}:${createHash('sha256').update(buffer).digest('hex')}\0`)
-      }
-    } catch (error) {
-      const code = (error as { code?: string }).code
-      hash.update(`${path}:${code === 'ENOENT' ? 'missing' : 'unreadable'}\0`)
-    }
-  }
-  return hash.digest('hex')
 }
 
 /**
@@ -229,8 +211,13 @@ export class DelegationService {
   private readonly children = new Map<string, ChildRun>()
   private readonly byRunId = new Map<string, string>()
   private readonly byParentRun = new Map<string, Set<string>>()
-  /** 批次元数据：父 run 结束前保留（有界），供费用/交付汇总消费。 */
+  /** 批次内的子会话集合（按 batchKey 隔离单批次超时/取消）。 */
+  private readonly byBatchKey = new Map<string, Set<string>>()
+  private batchSeq = 0
+  /** 批次元数据：按唯一 batchKey 存放（父 run 结束前保留，有界），供费用/交付汇总消费。 */
   private readonly batches = new Map<string, BatchMeta>()
+  /** 父 run → 其下所有批次 key（用于父任务整体取消/汇总）。 */
+  private readonly batchKeysByParentRun = new Map<string, Set<string>>()
   /** 子 runId → 父批次归属（有界）：子 run.finished 记账时打上 parentRunId/batchId/role。 */
   private readonly childRunMeta = new Map<
     string,
@@ -360,6 +347,9 @@ export class DelegationService {
       )
     }
     const policyFor = (index: number): ChildRunPolicy => policies?.[index] ?? (input.policy as ChildRunPolicy)
+    // 同一父 run 可能并发/连续发起多次 delegate_* 调用：每次调用独立批次键，
+    // 单批次超时与单批次取消绝不能波及同父 run 的其他批次。
+    const batchKey = `${input.runId}#batch-${++this.batchSeq}`
 
     // 确定性委派决策（仅记录/诊断；硬限制由运行时与实际排队执行）。
     const governorStats = this.governor.stats()
@@ -376,7 +366,15 @@ export class DelegationService {
       taskRoles: tasks.map((task) => task.role),
     })
 
-    // 批次内完全重复治理：结构与目标完全一致的任务只执行一次，其余复用其结果。
+    // 全结构指纹：task 原始空白/换行/缩进 + expectedOutput/outputLimit +
+    // 实际角色/策略/工具授权 + 模型渠道 + 验收条件 + 声明路径 + 依赖。
+    const fingerprints = tasks.map((task, index) =>
+      this.fingerprintFor(task, policyFor(index), channel),
+    )
+    const freshRun = tasks.map((task) => taskRequestsFreshRun(task))
+
+    // 批次内完全重复治理：结构与目标完全一致且非「明确要求再次独立执行」的任务
+    // 只执行一次，其余复用其结果。
     const firstIndexByFingerprint = new Map<string, number>()
     const firstEntries: Array<{
       index: number
@@ -389,7 +387,8 @@ export class DelegationService {
     }> = []
     const duplicateOf = new Map<number, number>()
     for (const [index, task] of tasks.entries()) {
-      const fingerprint = delegationFingerprint(task)
+      if (freshRun[index]) continue
+      const fingerprint = fingerprints[index]!
       const first = firstIndexByFingerprint.get(fingerprint)
       if (first !== undefined) {
         duplicateOf.set(index, first)
@@ -401,15 +400,19 @@ export class DelegationService {
     // 跨批次重复治理：在创建任何子会话之前先检查，避免部分创建后失败泄漏。
     for (const [index, task] of tasks.entries()) {
       if (duplicateOf.has(index)) continue
-      const fingerprint = delegationFingerprint(task)
-      const duplicate = this.findRecentDuplicate(parent.id, fingerprint, task, project.root)
+      const duplicate = await this.findRecentDuplicate(
+        parent.id,
+        fingerprints[index]!,
+        task,
+        project.root,
+        { freshRun: freshRun[index] === true },
+      )
       if (duplicate) throw new Error(describeError('DELEGATION_DUPLICATE', duplicate))
     }
 
     // 创建本批次子会话（尚未启动；由依赖满足 + 并发槽位决定何时 launch）。
     for (const [index, task] of tasks.entries()) {
       if (duplicateOf.has(index)) continue
-      const fingerprint = delegationFingerprint(task)
       const created = this.createChildRun({
         parent,
         projectRoot: project.root,
@@ -418,13 +421,14 @@ export class DelegationService {
         task,
         index,
         parentRunId: input.runId,
+        batchKey,
         policy: policyFor(index),
-        fingerprint,
+        fingerprint: fingerprints[index]!,
       })
-      firstEntries.push({ index, task, fingerprint, policy: policyFor(index), ...created })
+      firstEntries.push({ index, task, fingerprint: fingerprints[index]!, policy: policyFor(index), ...created })
     }
 
-    const batch = this.ensureBatch(input.runId, parent.id)
+    const batch = this.ensureBatch(input.runId, parent.id, batchKey)
     batch.decision = decision.decision
     batch.decisionReasons = decision.reasons
 
@@ -497,7 +501,7 @@ export class DelegationService {
     })
 
     const deadline = input.timeoutMs ?? DELEGATION_TIMEOUT_MS
-    return this.awaitAll(withCallbacks, deadline, input.runId)
+    return this.awaitAll(withCallbacks, deadline, batchKey)
   }
 
   /** 当前父会话占用的子任务（排队/启动中/运行中）数量。 */
@@ -518,33 +522,100 @@ export class DelegationService {
     return `${parentSessionId}|${fingerprint}`
   }
 
-  private findRecentDuplicate(
+  private fingerprintFor(
+    task: NormalizedDelegationTask,
+    policy: ChildRunPolicy,
+    channel: AgentChannel,
+  ): string {
+    const roleConfig = resolveChildRoleConfig({
+      ...(task.role ? { taskRole: task.role } : {}),
+      ...(policy.role ? { policyRole: policy.role } : {}),
+      policy,
+    })
+    return delegationFingerprint(task, {
+      policy,
+      effective: {
+        role: roleConfig.role,
+        writeScope: roleConfig.writeScope,
+        planApproval: roleConfig.planApproval,
+        toolPolicy: roleConfig.toolPolicy,
+        ...(roleConfig.rolePrompt ? { rolePrompt: roleConfig.rolePrompt } : {}),
+      },
+      channel: {
+        provider: channel.provider,
+        baseUrl: channel.baseUrl,
+        modelId: channel.modelId,
+      },
+    })
+  }
+
+  /** 版本检查使用的授权：与子会话实际拿到的项目根 grant 对齐（只读即可验证版本）。 */
+  private versionGrants(projectRoot: string): WorkspaceGrant[] {
+    return [{ root: projectRoot, mode: 'read', source: 'project', grantedAt: 0 }]
+  }
+
+  /**
+   * 只读任务在入口处对声明路径建立受限版本基线与异步读取。
+   * 不遍历项目、不读取未声明路径；大文件/未授权/不可读会返回不可验证快照。
+   */
+  private versionBaseline(
+    task: NormalizedDelegationTask,
+    readOnly: boolean,
+    projectRoot: string,
+  ): Promise<FileVersionSnapshot> | undefined {
+    if (!readOnly || task.writePaths.length > 0) return undefined
+    const paths = [...task.readPaths]
+    if (paths.length === 0) return undefined
+    return hashFileVersions({
+      cwd: projectRoot,
+      paths,
+      grants: this.versionGrants(projectRoot),
+      ...(this.deps.fileVersionIo ? { io: this.deps.fileVersionIo } : {}),
+    })
+  }
+
+  private async findRecentDuplicate(
     parentSessionId: string,
     fingerprint: string,
     task: NormalizedDelegationTask,
     projectRoot: string,
-  ): string | null {
+    options: { freshRun?: boolean } = {},
+  ): Promise<string | null> {
+    if (options.freshRun) return null
     const record = this.recentTasks.get(this.recentKey(parentSessionId, fingerprint))
     if (!record) return null
     if (record.status === 'queued' || record.status === 'running') {
       return `等价子任务正在${record.status === 'queued' ? '排队' : '运行'}（子会话 ${record.childSessionId}）；请等待其结束或复用已有结果，不要重复派发。`
     }
-    // 已成功完成：仅当声明路径集合非空、文件版本与完成时一致，才判定为完全重复。
-    if (record.status === 'done' && (task.readPaths.length > 0 || task.writePaths.length > 0)) {
-      const current = hashFileVersions(projectRoot, [...task.readPaths, ...task.writePaths])
-      if (current && record.fileVersions && current === record.fileVersions) {
-        return `等价子任务已完成且声明文件未发生变化（子会话 ${record.childSessionId}）；请直接复用已有结论，不要重复执行。`
+    // 已成功完成：只允许「已证明只读 + 声明了读取路径 + 无写路径 + 版本可可靠确认且未变化」
+    // 的任务复用；副作用任务、未声明路径或版本无法确认时一律允许重新执行。
+    if (
+      record.status === 'done' &&
+      record.readOnly &&
+      task.writePaths.length === 0 &&
+      task.readPaths.length > 0
+    ) {
+      const baseline = await (record.versionPending ?? Promise.resolve(undefined)).catch(
+        () => undefined,
+      )
+      if (!baseline || !baseline.verifiable || !baseline.digest) return null
+      const current = await hashFileVersions({
+        cwd: projectRoot,
+        paths: task.readPaths,
+        grants: this.versionGrants(projectRoot),
+        ...(this.deps.fileVersionIo ? { io: this.deps.fileVersionIo } : {}),
+      }).catch(() => undefined)
+      if (!current || !current.verifiable || !current.digest) return null
+      if (current.digest === baseline.digest) {
+        return `等价只读子任务已完成且声明文件未发生变化（子会话 ${record.childSessionId}）；请直接复用已有结论，不要重复执行。`
       }
     }
     return null
   }
 
-  private recordRecent(
-    key: string,
-    patch: Partial<RecentTaskRecord> & Pick<RecentTaskRecord, 'status' | 'childSessionId' | 'projectRoot' | 'readPaths' | 'writePaths'>,
-  ): void {
+  private recordRecent(key: string, record: Omit<RecentTaskRecord, 'at'>): void {
     this.recentTasks.delete(key)
-    this.recentTasks.set(key, { at: this.now(), ...patch })
+    this.recentTasks.set(key, { at: this.now(), ...record })
     while (this.recentTasks.size > 512) {
       const oldest = this.recentTasks.keys().next().value
       if (oldest === undefined) break
@@ -555,19 +626,14 @@ export class DelegationService {
   private updateRecent(child: ChildRun, status: RecentTaskRecord['status']): void {
     if (!child.recentKey) return
     const existing = this.recentTasks.get(child.recentKey)
+    if (!existing) return
     this.recordRecent(child.recentKey, {
+      ...existing,
       status,
       childSessionId: child.childSessionId,
       projectRoot: child.projectRoot,
       readPaths: child.readPaths,
       writePaths: child.writePaths,
-      ...(status === 'done'
-        ? {
-            fileVersions: hashFileVersions(child.projectRoot, [...child.readPaths, ...child.writePaths]),
-          }
-        : existing?.fileVersions
-          ? { fileVersions: existing.fileVersions }
-          : {}),
     })
   }
 
@@ -682,6 +748,7 @@ export class DelegationService {
     task: NormalizedDelegationTask
     index: number
     parentRunId: string
+    batchKey: string
     policy: ChildRunPolicy
     fingerprint: string
   }): { child: ChildRun; done: Promise<DelegationOutcome>; launchArgs: ChildLaunchArgs } {
@@ -729,6 +796,7 @@ export class DelegationService {
         childSessionId: '',
         parentSessionId: parent.id,
         parentRunId,
+        batchKey: args.batchKey,
         title,
         startedAt: this.now(),
         status: 'failed',
@@ -778,6 +846,7 @@ export class DelegationService {
       childSessionId: childId,
       parentSessionId: parent.id,
       parentRunId,
+      batchKey: args.batchKey,
       title,
       startedAt: this.now(),
       status: 'queued',
@@ -799,15 +868,19 @@ export class DelegationService {
       ...(task.dependsOn.length > 0 ? { queueReason: 'waiting-dependency' } : {}),
       recentKey: this.recentKey(parent.id, args.fingerprint),
     }
+    const readOnly = roleConfig.writeScope === 'readonly'
+    const versionPending = this.versionBaseline(task, readOnly, args.projectRoot)
     this.recordRecent(child.recentKey!, {
       status: 'queued',
       childSessionId: childId,
       projectRoot: args.projectRoot,
       readPaths: task.readPaths,
       writePaths: task.writePaths,
+      readOnly,
+      ...(versionPending ? { versionPending } : {}),
     })
     this.children.set(childId, child)
-    this.ensureBatch(parentRunId, parent.id).children.push({
+    this.ensureBatch(parentRunId, parent.id, args.batchKey).children.push({
       childSessionId: childId,
       title,
       taskId: task.taskId,
@@ -821,6 +894,12 @@ export class DelegationService {
     const siblings = this.byParentRun.get(parentRunId) ?? new Set<string>()
     siblings.add(childId)
     this.byParentRun.set(parentRunId, siblings)
+    const batchSiblings = this.byBatchKey.get(args.batchKey) ?? new Set<string>()
+    batchSiblings.add(childId)
+    this.byBatchKey.set(args.batchKey, batchSiblings)
+    const keys = this.batchKeysByParentRun.get(parentRunId) ?? new Set<string>()
+    keys.add(args.batchKey)
+    this.batchKeysByParentRun.set(parentRunId, keys)
     return { child, done, launchArgs }
   }
 
@@ -848,7 +927,7 @@ export class DelegationService {
           onQueued: (reason) => {
             if (child.status !== 'queued') return
             child.queueReason = reason
-            this.updateBatchChild(child.parentRunId, child.childSessionId, { queueReason: reason })
+            this.updateBatchChild(child.batchKey, child.childSessionId, { queueReason: reason })
           },
         },
       )
@@ -861,7 +940,7 @@ export class DelegationService {
       }
       child.status = 'starting'
       child.startedAt = this.now()
-      this.updateBatchChild(child.parentRunId, child.childSessionId, {
+      this.updateBatchChild(child.batchKey, child.childSessionId, {
         status: 'starting',
         startedAt: child.startedAt,
         ...(child.queueWaitMs !== undefined ? { queueWaitMs: child.queueWaitMs } : {}),
@@ -931,7 +1010,7 @@ export class DelegationService {
       }
       child.status = 'running'
       this.updateRecent(child, 'running')
-      this.updateBatchChild(child.parentRunId, child.childSessionId, {
+      this.updateBatchChild(child.batchKey, child.childSessionId, {
         childRunId: runId,
         status: 'running',
       })
@@ -1057,7 +1136,7 @@ export class DelegationService {
         ...(child.diagnostic ? { diagnostic: child.diagnostic } : {}),
       })
     child.delivery = delivery
-    this.updateBatchChild(child.parentRunId, child.childSessionId, {
+    this.updateBatchChild(child.batchKey, child.childSessionId, {
       ...(child.runId ? { childRunId: child.runId } : {}),
       status: child.status,
       delivery,
@@ -1107,6 +1186,11 @@ export class DelegationService {
       siblings.delete(child.childSessionId)
       if (siblings.size === 0) this.byParentRun.delete(child.parentRunId)
     }
+    const batchSiblings = this.byBatchKey.get(child.batchKey)
+    if (batchSiblings) {
+      batchSiblings.delete(child.childSessionId)
+      if (batchSiblings.size === 0) this.byBatchKey.delete(child.batchKey)
+    }
   }
 
   /** 仍可查询的批次数量（诊断与泄漏检查用）。 */
@@ -1127,25 +1211,54 @@ export class DelegationService {
     return meta
   }
 
-  /** 取走父 run 结束时应合并的批次元数据（父 run.finished 调用一次）。 */
+  /** 取走父 run 结束时合并的批次元数据（同一父 run 的多个批次合并为一份）。 */
   consumeBatch(parentRunId: string): BatchMeta | null {
-    const batch = this.batches.get(parentRunId)
-    if (!batch) return null
-    this.batches.delete(parentRunId)
-    // 清理该批次尚未取走的子 run 归属，避免无界残留。
+    const keys = this.batchKeysByParentRun.get(parentRunId)
+    if (!keys || keys.size === 0) return null
+    const list: BatchMeta[] = []
+    for (const key of keys) {
+      const batch = this.batches.get(key)
+      if (batch) list.push(batch)
+      this.batches.delete(key)
+    }
+    this.batchKeysByParentRun.delete(parentRunId)
+    // 清理该父 run 尚未取走的子 run 归属，避免无界残留。
     for (const [runId, meta] of this.childRunMeta) {
       if (meta.parentRunId === parentRunId) this.childRunMeta.delete(runId)
     }
-    return batch
+    if (list.length === 0) return null
+    const [first] = list
+    if (list.length === 1) return first ?? null
+    // 多批次合并：保留对外 batchId=parentRunId，子任务按开始时间排列，
+    // 父任务结束摘要仍能覆盖同一父 run 内的全部委派调用。
+    const children = list.flatMap((batch) => batch.children)
+    const lastWithDecision = [...list].reverse().find((batch) => batch.decision)
+    return {
+      batchId: parentRunId,
+      parentSessionId: first!.parentSessionId,
+      parentRunId,
+      startedAt: Math.min(...list.map((batch) => batch.startedAt)),
+      children,
+      ...(lastWithDecision?.decision ? { decision: lastWithDecision.decision } : {}),
+      ...(lastWithDecision?.decisionReasons
+        ? { decisionReasons: lastWithDecision.decisionReasons }
+        : {}),
+    }
   }
 
-  /** 不取走的批次查询（诊断/测试用）。 */
-  peekBatch(parentRunId: string): BatchMeta | undefined {
-    return this.batches.get(parentRunId)
+  /** 不取走的批次查询（诊断/测试用）：支持按 batchKey 或父 runId（取最新一次批次）。 */
+  peekBatch(id: string): BatchMeta | undefined {
+    const direct = this.batches.get(id)
+    if (direct) return direct
+    let latest: BatchMeta | undefined
+    for (const batch of this.batches.values()) {
+      if (batch.batchId === id) latest = batch
+    }
+    return latest
   }
 
-  private ensureBatch(parentRunId: string, parentSessionId: string): BatchMeta {
-    const existing = this.batches.get(parentRunId)
+  private ensureBatch(parentRunId: string, parentSessionId: string, batchKey: string): BatchMeta {
+    const existing = this.batches.get(batchKey)
     if (existing) return existing
     const batch: BatchMeta = {
       batchId: parentRunId,
@@ -1154,22 +1267,31 @@ export class DelegationService {
       startedAt: this.now(),
       children: [],
     }
-    this.batches.delete(parentRunId)
-    this.batches.set(parentRunId, batch)
+    this.batches.delete(batchKey)
+    this.batches.set(batchKey, batch)
+    const keys = this.batchKeysByParentRun.get(parentRunId) ?? new Set<string>()
+    keys.add(batchKey)
+    this.batchKeysByParentRun.set(parentRunId, keys)
     while (this.batches.size > 64) {
       const oldest = this.batches.keys().next().value
-      if (oldest === undefined || oldest === parentRunId) break
+      if (oldest === undefined || oldest === batchKey) break
+      const evicted = this.batches.get(oldest)
       this.batches.delete(oldest)
+      if (evicted) {
+        const parentKeys = this.batchKeysByParentRun.get(evicted.parentRunId)
+        parentKeys?.delete(oldest)
+        if (parentKeys && parentKeys.size === 0) this.batchKeysByParentRun.delete(evicted.parentRunId)
+      }
     }
     return batch
   }
 
   private updateBatchChild(
-    parentRunId: string,
+    batchKey: string,
     childSessionId: string,
     patch: Partial<BatchChildMeta>,
   ): void {
-    const batch = this.batches.get(parentRunId)
+    const batch = this.batches.get(batchKey)
     if (!batch) return
     const child = batch.children.find((item) => item.childSessionId === childSessionId)
     if (!child) return
@@ -1177,7 +1299,7 @@ export class DelegationService {
   }
 
   private registerChildRun(runId: string, child: ChildRun): void {
-    this.updateBatchChild(child.parentRunId, child.childSessionId, {
+    this.updateBatchChild(child.batchKey, child.childSessionId, {
       childRunId: runId,
       status: 'running',
     })
@@ -1215,10 +1337,34 @@ export class DelegationService {
     return count
   }
 
+  /** 取消单个批次（超时/单批次停止）：只作用于本批次的子任务。 */
+  async cancelBatch(batchKey: string): Promise<void> {
+    const ids = this.byBatchKey.get(batchKey)
+    if (!ids) return
+    for (const childId of [...ids]) {
+      const child = this.children.get(childId)
+      if (!child) continue
+      if (child.status === 'queued' || child.status === 'starting') {
+        this.governor.cancelQueued(child.childSessionId, 'batch-cancelled')
+        this.settle(child, 'stopped', { diagnostic: '批次被取消' })
+        continue
+      }
+      if (child.status !== 'running' || !child.runId) continue
+      try {
+        await this.deps.runtime.cancelRun(child.runId)
+      } catch {
+        // 子任务可能刚好自然结束。
+      }
+      if (child.status === 'running') {
+        this.settle(child, 'stopped', { diagnostic: '批次被取消' })
+      }
+    }
+  }
+
   private async awaitAll(
     pending: Promise<DelegationOutcome>[],
     timeoutMs: number,
-    parentRunId: string,
+    batchKey: string,
   ): Promise<DelegationOutcome[]> {
     let timer: ReturnType<typeof setTimeout> | null = null
     const timeout = new Promise<'timeout'>((resolve) => {
@@ -1232,10 +1378,11 @@ export class DelegationService {
       // Deadline hit: stop whatever is still running and report honestly
       // instead of pretending the whole batch finished.
       //
-      // 只处理本批次的子会话：children 是全局 Map，不分批就会把一个慢批次
-      // 的超时传掤给其他会话正在跑的写任务。
-      const ids = this.byParentRun.get(parentRunId)
-      for (const childId of ids ?? []) {
+      // 只处理本批次（batchKey）的子会话：同一父 run 可能并发多个批次，
+      // 一个批次的超时绝不能取消/结算其他批次的子任务。
+      const ids = [...(this.byBatchKey.get(batchKey) ?? [])]
+      const cancellations: Array<Promise<void>> = []
+      for (const childId of ids) {
         const child = this.children.get(childId)
         if (!child) continue
         if (
@@ -1245,16 +1392,24 @@ export class DelegationService {
         ) {
           continue
         }
-        if (child.status === 'queued') {
+        const previousStatus = child.status
+        if (previousStatus === 'queued') {
           this.governor.cancelQueued(child.childSessionId, 'batch-timeout')
         }
-        if (child.runId) void this.deps.runtime.cancelRun(child.runId).catch(() => undefined)
+        // 先按「已超时」结算再做运行时取消：结算会同步释放 slot/队列并推进
+        // 依赖，竞态下自然完成的事件看到终态后不会重复结算。
         this.settle(child, 'timeout', {
           diagnostic: sanitizeDiagnostic(
             describeError('DELEGATION_TIMEOUT', `${Math.round(timeoutMs / 1000)} 秒内未完成`),
           ),
         })
+        if (previousStatus === 'running' && child.runId) {
+          cancellations.push(
+            Promise.resolve(this.deps.runtime.cancelRun(child.runId)).catch(() => undefined),
+          )
+        }
       }
+      await Promise.allSettled(cancellations)
       return await Promise.all(pending)
     } finally {
       if (timer !== null) clearTimeout(timer)
