@@ -227,11 +227,22 @@ export interface MockRequestRecord {
 export type FileSnapshot = Record<string, string>
 
 /** 轻量步骤（来自持久化的会话日志，而不是模型自述）。 */
+export interface StepExecutionFacts {
+  exitCode: number | null
+  terminationSignal: string | null
+  timedOut: boolean
+  cancelled: boolean
+}
+
 export interface StepLite {
   name: string
   input?: unknown
   status?: string
   output?: string
+  /** 步骤耗时（毫秒）——来自运行时实测，不参与断言。 */
+  durationMs?: number
+  /** 命令类工具的可信结构化执行结果事实（退出码 / 超时 / 取消）。 */
+  execution?: StepExecutionFacts
 }
 
 /** 从 `events.jsonl` 解析出的人工交互裁决（审批 / 提问 / 方案）。 */

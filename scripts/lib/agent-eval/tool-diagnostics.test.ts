@@ -4,6 +4,7 @@ import {
   aggregateDiagnostics,
   attachTaskRecoveryOutcome,
   buildToolDiagnostics,
+  classifyCommand,
   classifyToolFailure,
   serializeDiagnostics,
 } from './tool-diagnostics'
@@ -47,6 +48,10 @@ describe('classifyToolFailure — 确定性错误分类', () => {
       stage: 'execution',
     })
     expect(classifyToolFailure('Error: EISDIR: illegal operation on a directory, open out/result.txt')).toMatchObject({
+      category: 'TARGET_IS_DIRECTORY',
+      stage: 'execution',
+    })
+    expect(classifyToolFailure('Error: ENOTDIR: not a directory, open out/a.txt')).toMatchObject({
       category: 'NOT_A_DIRECTORY',
       stage: 'execution',
     })
@@ -72,18 +77,56 @@ describe('classifyToolFailure — 确定性错误分类', () => {
     expect(classifyToolFailure('Operation aborted')).toMatchObject({ category: 'USER_CANCELLED' })
   })
 
+  it('第五轮 edit 专用错误码：区分具体失败原因，同时保留既有 CONTENT_MISMATCH 类别', () => {
+    expect(
+      classifyToolFailure('EDIT_TARGET_NOT_FOUND: 未找到要替换的原文，请重新读取文件后重试。'),
+    ).toMatchObject({
+      category: 'CONTENT_MISMATCH',
+      stage: 'execution',
+      errorCode: 'EDIT_TARGET_NOT_FOUND',
+      retryable: true,
+    })
+    expect(classifyToolFailure('EDIT_TARGET_AMBIGUOUS: 要替换的原文出现多次')).toMatchObject({
+      category: 'CONTENT_MISMATCH',
+      errorCode: 'EDIT_TARGET_AMBIGUOUS',
+    })
+    expect(classifyToolFailure('EDIT_NO_CHANGE: 替换内容与原内容相同，无需修改')).toMatchObject({
+      category: 'CONTENT_MISMATCH',
+      errorCode: 'EDIT_NO_CHANGE',
+      retryable: false,
+    })
+    expect(classifyToolFailure('EDIT_OVERLAPPING_CHANGES: 多个编辑目标相互重叠')).toMatchObject({
+      category: 'CONTENT_MISMATCH',
+      errorCode: 'EDIT_OVERLAPPING_CHANGES',
+    })
+    expect(classifyToolFailure('EDIT_INVALID_ARGUMENT: 编辑参数无效')).toMatchObject({
+      category: 'INVALID_ARGUMENT',
+      errorCode: 'EDIT_INVALID_ARGUMENT',
+      stage: 'parameter',
+    })
+    expect(classifyToolFailure('EDIT_PERMISSION_DENIED: 没有编辑该文件的权限')).toMatchObject({
+      category: 'PERMISSION_DENIED',
+      errorCode: 'EDIT_PERMISSION_DENIED',
+      stage: 'permission',
+    })
+  })
+
   it('未知错误保持 UNKNOWN，不按关键词猜产品缺陷', () => {
     expect(classifyToolFailure('something odd happened')).toEqual({
       category: 'UNKNOWN',
       stage: 'unknown',
       errorCode: null,
       retryable: null,
+      expectedNonZeroExit: null,
+      diagnosticConfidence: 'unknown',
     })
     expect(classifyToolFailure('')).toEqual({
       category: 'UNKNOWN',
       stage: 'unknown',
       errorCode: null,
       retryable: null,
+      expectedNonZeroExit: null,
+      diagnosticConfidence: 'unknown',
     })
   })
 })
@@ -184,7 +227,7 @@ describe('buildToolDiagnostics — 脱敏、分类与恢复关系', () => {
       },
     ])
     expect(summary.calls[0]).toMatchObject({
-      errorCategory: 'NOT_A_DIRECTORY',
+      errorCategory: 'TARGET_IS_DIRECTORY',
       recoveryRelation: 'alternative-tool-succeeded',
     })
   })
@@ -256,5 +299,132 @@ describe('buildToolDiagnostics — 脱敏、分类与恢复关系', () => {
     expect(aggregate.byTool.read).toEqual({ calls: 2, failures: 2 })
     expect(aggregate.failureCategories.FILE_NOT_FOUND).toBe(1)
     expect(aggregate.failureCategories.UNKNOWN).toBe(1)
+  })
+})
+
+describe('classifyToolFailure — 命令失败语义与退出码细分（第五轮 P1）', () => {
+  it('grep 无匹配 / diff 有差异：预期非零，不属于命令失败；其它 exit 1 不乐观归类', () => {
+    expect(
+      classifyToolFailure('(no output)\n\nCommand exited with code 1', {
+        commandCategory: 'text-search',
+        command: 'grep -n missing src/a.ts',
+        exitCode: 1,
+      }),
+    ).toMatchObject({
+      category: 'NO_MATCH',
+      expectedNonZeroExit: true,
+      retryable: false,
+      diagnosticConfidence: 'high',
+    })
+    // 同样 exit 1，但不是搜索 / diff 命令 → 仍按失败处理
+    expect(
+      classifyToolFailure('Command exited with code 1', { commandCategory: 'other', exitCode: 1 }),
+    ).toMatchObject({ category: 'COMMAND_FAILED', expectedNonZeroExit: null })
+    expect(
+      classifyToolFailure('Command exited with code 1', {
+        commandCategory: 'file-view',
+        command: 'diff a.txt b.txt',
+        exitCode: 1,
+      }),
+    ).toMatchObject({ category: 'DIFF_FOUND', expectedNonZeroExit: true })
+    expect(
+      classifyToolFailure('Command exited with code 1', {
+        commandCategory: 'git-query',
+        command: 'git diff --quiet',
+        exitCode: 1,
+      }),
+    ).toMatchObject({ category: 'DIFF_FOUND', expectedNonZeroExit: true })
+  })
+
+  it('超时 / 取消 / 信号 / 测试 / 构建 / git / 网络 / 缺依赖各自细分', () => {
+    expect(classifyToolFailure('Command timed out after 5 seconds')).toMatchObject({
+      category: 'COMMAND_TIMEOUT',
+      stage: 'timeout',
+      retryable: true,
+    })
+    expect(classifyToolFailure('Command aborted')).toMatchObject({
+      category: 'COMMAND_CANCELLED',
+      retryable: false,
+    })
+    expect(classifyToolFailure('Command terminated without an exit code')).toMatchObject({
+      category: 'PROCESS_SIGNALLED',
+    })
+    expect(classifyToolFailure('Command exited with code 127')).toMatchObject({
+      category: 'COMMAND_NOT_FOUND',
+    })
+    expect(
+      classifyToolFailure('Command exited with code 1', { commandCategory: 'test', exitCode: 1 }),
+    ).toMatchObject({ category: 'TEST_FAILED' })
+    expect(
+      classifyToolFailure('Command exited with code 1', { commandCategory: 'build', exitCode: 1 }),
+    ).toMatchObject({ category: 'BUILD_FAILED' })
+    expect(
+      classifyToolFailure('fatal: not a git repository\n\nCommand exited with code 128', {
+        commandCategory: 'git-query',
+        exitCode: 128,
+      }),
+    ).toMatchObject({ category: 'GIT_ERROR' })
+    expect(
+      classifyToolFailure('fatal: unable to access: Could not resolve host: example.com'),
+    ).toMatchObject({ category: 'NETWORK_ERROR' })
+    expect(classifyToolFailure('Error: Cannot find module "leftpad"')).toMatchObject({
+      category: 'DEPENDENCY_MISSING',
+    })
+    // 输出被截断为空但有可信结构化退出码与命令类别
+    expect(classifyToolFailure('', { commandCategory: 'test', exitCode: 2 })).toMatchObject({
+      category: 'TEST_FAILED',
+    })
+  })
+
+  it('classifyCommand：固定枚举；复合 / 管道 / 重定向不乐观归类', () => {
+    expect(classifyCommand('grep -rn TODO src')).toBe('text-search')
+    expect(classifyCommand('rg foo')).toBe('text-search')
+    expect(classifyCommand('git status --short')).toBe('git-query')
+    expect(classifyCommand('git commit -m "x"')).toBe('git-modify')
+    expect(classifyCommand('git -C sub log -1')).toBe('git-query')
+    expect(classifyCommand('vitest run')).toBe('test')
+    expect(classifyCommand('bun test')).toBe('test')
+    expect(classifyCommand('bun run build')).toBe('build')
+    expect(classifyCommand('tsc --noEmit')).toBe('build')
+    expect(classifyCommand('bun install')).toBe('package-manager')
+    expect(classifyCommand('cat README.md')).toBe('file-view')
+    expect(classifyCommand('ls -la')).toBe('directory')
+    expect(classifyCommand('node --version')).toBe('environment-check')
+    expect(classifyCommand('rm -rf out && printf hi > a.txt')).toBe('other')
+    expect(classifyCommand('echo $PATH')).toBe('other')
+    expect(classifyCommand('unknown-tool foo')).toBe('other')
+  })
+
+  it('诊断输出不包含命令行原文 / 敏感参数；记录退出码、命令类别与耗时', () => {
+    const summary = buildToolDiagnostics([
+      {
+        id: 'b1',
+        steps: [
+          {
+            name: 'bash',
+            status: 'error',
+            input: { command: 'curl -H "Authorization: Bearer SECRET-TOKEN-XYZ" https://example.com' },
+            output: 'curl: (6) Could not resolve host: example.com\n\nCommand exited with code 6',
+            durationMs: 1234,
+            execution: { exitCode: 6, terminationSignal: null, timedOut: false, cancelled: false },
+          },
+        ],
+      },
+    ])
+    expect(summary.calls[0]).toMatchObject({
+      toolName: 'bash',
+      commandCategory: 'other',
+      exitCode: 6,
+      durationMs: 1234,
+      executionDurationMs: 1234,
+      timedOut: false,
+      cancelled: false,
+      diagnosticConfidence: 'medium',
+      errorCategory: 'NETWORK_ERROR',
+    })
+    const serialized = serializeDiagnostics(summary)
+    expect(serialized).not.toContain('SECRET-TOKEN-XYZ')
+    expect(serialized).not.toContain('curl')
+    expect(summary.expectedNonZeroExitCount).toBe(0)
   })
 })

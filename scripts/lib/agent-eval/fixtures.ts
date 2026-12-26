@@ -113,13 +113,43 @@ export interface ParsedSessionEvents {
 
 function toStepLite(raw: unknown): StepLite | null {
   if (!raw || typeof raw !== 'object') return null
-  const step = raw as { name?: unknown; input?: unknown; status?: unknown; output?: unknown }
+  const step = raw as {
+    name?: unknown
+    input?: unknown
+    status?: unknown
+    output?: unknown
+    durationMs?: unknown
+    execution?: unknown
+  }
   if (typeof step.name !== 'string') return null
+  const durationMs =
+    typeof step.durationMs === 'number' && Number.isFinite(step.durationMs)
+      ? step.durationMs
+      : undefined
+  const execution = toStepExecution(step.execution)
   return {
     name: step.name,
     input: step.input,
     status: typeof step.status === 'string' ? step.status : undefined,
     output: typeof step.output === 'string' ? step.output : undefined,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(execution ? { execution } : {}),
+  }
+}
+
+/** 只接受可信字段与类型；缺失 / 无效字段用 null / false，不猜。 */
+function toStepExecution(raw: unknown): StepLite['execution'] {
+  if (!raw || typeof raw !== 'object') return undefined
+  const record = raw as Record<string, unknown>
+  const exitCode =
+    typeof record.exitCode === 'number' && Number.isSafeInteger(record.exitCode)
+      ? record.exitCode
+      : null
+  return {
+    exitCode,
+    terminationSignal: typeof record.terminationSignal === 'string' ? record.terminationSignal : null,
+    timedOut: record.timedOut === true,
+    cancelled: record.cancelled === true,
   }
 }
 

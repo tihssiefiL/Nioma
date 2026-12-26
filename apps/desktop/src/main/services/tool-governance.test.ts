@@ -486,3 +486,68 @@ describe('applyToolPipeline', () => {
     expect(seen[0]).toContain('PLAN_REQUIRED')
   })
 })
+
+describe('createToolGuard — 重复失败诊断（第五轮 P1）', () => {
+  it('同一调用连续 3 次相同失败：追加停止原样重试的提示，保留原错误与 details', async () => {
+    const guard = createToolGuard()
+    const tool = guard(fakeTool('edit', 'Could not find the exact text in src/a.ts', { isError: true }))
+    await call(tool, 't1', { q: 'same' })
+    await call(tool, 't2', { q: 'same' })
+    const result = await call(tool, 't3', { q: 'same' })
+    const text = extractText(result.content)
+    expect(text).toContain('Could not find the exact text in src/a.ts')
+    expect(text).toContain('已连续失败 3 次')
+    expect(text).toContain('停止原样重试')
+    expect(result.isError).toBe(true)
+    expect(result.details).toEqual({ marker: 'edit' })
+  })
+
+  it('低于重复阈值（2 次）不追加提示', async () => {
+    const guard = createToolGuard()
+    const tool = guard(fakeTool('read', 'not found', { isError: true }))
+    await call(tool, 't1', { q: 'same' })
+    const second = await call(tool, 't2', { q: 'same' })
+    expect(extractText(second.content)).not.toContain('[系统提醒]')
+  })
+
+  it('参数相同但错误每次不同：不视为重复失败，不追加提示', async () => {
+    const guard = createToolGuard()
+    let n = 0
+    const tool = guard({
+      ...fakeTool('bash', 'x', { isError: true }),
+      execute: async () => ({
+        content: [{ type: 'text' as const, text: `error ${n++}` }],
+        details: { marker: 'bash' },
+        isError: true,
+      }),
+    })
+    await call(tool, 't1', { q: 'same' })
+    await call(tool, 't2', { q: 'same' })
+    const third = await call(tool, 't3', { q: 'same' })
+    expect(extractText(third.content)).not.toContain('[系统提醒]')
+  })
+
+  it('失败后恢复成功（文件变化后重新读取）：不把成功调用当成空转', async () => {
+    const guard = createToolGuard()
+    let n = 0
+    const tool = guard({
+      ...fakeTool('read', 'x'),
+      execute: async () => {
+        n += 1
+        if (n <= 2) {
+          return {
+            content: [{ type: 'text' as const, text: 'File not found' }],
+            details: {},
+            isError: true,
+          }
+        }
+        return { content: [{ type: 'text' as const, text: 'fresh content' }], details: {} }
+      },
+    })
+    await call(tool, 't1', { q: 'same' })
+    await call(tool, 't2', { q: 'same' })
+    const third = await call(tool, 't3', { q: 'same' })
+    expect(extractText(third.content)).toBe('fresh content')
+    expect(extractText(third.content)).not.toContain('[系统提醒]')
+  })
+})

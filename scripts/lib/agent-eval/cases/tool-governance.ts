@@ -6,7 +6,7 @@
  * - T3：第一次 edit 因 oldText 不匹配失败，重新读取目标文件后再次 edit 成功、
  *   独立验收通过 → 原失败目标确认恢复（recovered）；失败分类 CONTENT_MISMATCH。
  * - T4：write 因目标路径被预置同名空目录占用失败（EISDIR），改用 bash 完成相同
- *   产物 → 替代方案恢复（alternative-recovered）；失败分类 NOT_A_DIRECTORY。
+ *   产物 → 替代方案恢复（alternative-recovered）；失败分类 TARGET_IS_DIRECTORY（EISDIR）。
  *
  * T1（grep 合法相对路径）/ T6（连续同参同错疑似无效重复）/ T7（修改后重读不误判）/
  * T8（模型重复写入已推断记忆，见 C1g）/ T9（作用域受限写入拒绝，见 C1f）/ T10（缺参数）
@@ -269,7 +269,7 @@ export const t4WriteFailBashAlternative: EvalCase = {
   tags: ['task', 'tool-governance', 'tool-recovery'],
   title: 'T4 write 失败后 bash 完成目标（替代方案恢复）',
   description:
-    'out/result.txt 位置预置同名空目录：write 因 EISDIR 失败（NOT_A_DIRECTORY），改用 bash 写入相同产物。断言：产物 ready、失败分类 NOT_A_DIRECTORY、恢复结果 alternative-recovered、调用级恢复关系 alternative-tool-succeeded。',
+    'out/result.txt 位置预置同名空目录：write 因 EISDIR 失败（TARGET_IS_DIRECTORY，与 ENOTDIR 的 NOT_A_DIRECTORY 区分），改用 bash 写入相同产物。断言：产物 ready、失败分类 TARGET_IS_DIRECTORY、恢复结果 alternative-recovered、调用级恢复关系 alternative-tool-succeeded。',
   offline: {
     fixture: { projectFiles: { 'notes.txt': 'initial notes\n' }, projectDirs: ['out/result.txt'] },
     script: () => (ctx) => {
@@ -306,14 +306,14 @@ export const t4WriteFailBashAlternative: EvalCase = {
     },
     {
       id: 'T4-failure-classified-eisdir',
-      description: 'write 失败被分类为 NOT_A_DIRECTORY（execution 阶段，EISDIR 证据）',
+      description: 'write 失败被分类为 TARGET_IS_DIRECTORY（execution 阶段，EISDIR 证据）',
       check: (ev) => {
         const failed = ev.toolDiagnostics?.calls.find((call) => call.status === 'error')
         return {
           passed:
             ev.toolStats.failedToolCallCount === 1 &&
             failed?.toolName === 'write' &&
-            failed?.errorCategory === 'NOT_A_DIRECTORY' &&
+            failed?.errorCategory === 'TARGET_IS_DIRECTORY' &&
             failed?.failureStage === 'execution',
           detail: `failed=${ev.toolStats.failedToolCallCount}, category=${failed?.errorCategory ?? 'none'}, code=${failed?.errorCode ?? 'none'}`,
         }
