@@ -23,6 +23,10 @@
  */
 
 import type { CaseResult, ExecutionMode, FailureCategory, RecoveryOutcome } from './types'
+import {
+  aggregateDiagnostics,
+  type ToolDiagnosticsAggregate,
+} from './tool-diagnostics'
 
 export const NO_SAMPLE = '无样本'
 
@@ -174,6 +178,16 @@ export interface MetricsSummary {
   firstAttemptOutcomes: FirstAttemptBreakdown
   /** 首次重复运行通过率（只统计 repeatIndex=0），与任务首次成功率不同。 */
   firstRepeatRunSuccess: RatioStat
+  /** 未发生任何工具失败的任务比例 = 工具失败数 =0 的任务运行 / 可观测工具失败数的任务运行。 */
+  zeroToolFailureTaskRate: RatioStat
+  /** 工具调用失败率 = 失败的工具调用 / 全部工具调用（来自脱敏诊断聚合）。 */
+  toolCallFailureRate: RatioStat
+  /** 可归因工具失败比例 = 有确定错误类别（非 UNKNOWN）的失败调用 / 失败调用。 */
+  attributableToolFailureRate: RatioStat
+  /** 无法归因（UNKNOWN）的工具失败比例 = UNKNOWN 失败调用 / 失败调用。 */
+  unknownToolFailureRate: RatioStat
+  /** 工具调用诊断聚合（按工具 / 类别 / 阶段 / 恢复关系；全部来自脱敏诊断）。 */
+  toolDiagnostics: ToolDiagnosticsAggregate
   /** 发生工具失败的任务比例 = 工具失败数 >0 的任务运行 / 可观测工具失败数的任务运行。 */
   toolFailureTaskRate: RatioStat
   /** 发生关键故障的任务比例（非阻断与用户主动停止不计）。 */
@@ -331,6 +345,10 @@ export function aggregateMetrics(results: readonly CaseResult[]): MetricsSummary
   const recoveryUnknownRuns =
     faultRuns.filter((result) => !result.recoveryOutcome || result.recoveryOutcome === 'unknown')
       .length + missingRecoveryObservation
+  const zeroToolFailureRuns = toolObservable.filter(
+    (result) => (result.failedToolCallCount ?? 0) === 0,
+  ).length
+  const diagnostics = aggregateDiagnostics(valid.map((result) => result.toolDiagnostics))
   const faultCompleted = faultRuns.filter((result) => result.taskSuccess === true)
   const recoveryOutcomeCounts: Partial<Record<RecoveryOutcome, number>> = {}
   for (const result of faultRuns) {
@@ -442,6 +460,11 @@ export function aggregateMetrics(results: readonly CaseResult[]): MetricsSummary
     firstAttemptSuccess: ratioStat(outcomes.success, firstAttemptDenominator),
     firstAttemptOutcomes: outcomes,
     firstRepeatRunSuccess: ratioStat(firstRepeatPassed.length, firstRepeat.length),
+    zeroToolFailureTaskRate: ratioStat(zeroToolFailureRuns, toolObservable.length),
+    toolCallFailureRate: ratioStat(diagnostics.failureCount, diagnostics.callCount),
+    attributableToolFailureRate: ratioStat(diagnostics.attributableFailures, diagnostics.failureCount),
+    unknownToolFailureRate: ratioStat(diagnostics.unknownFailures, diagnostics.failureCount),
+    toolDiagnostics: diagnostics,
     toolFailureTaskRate: ratioStat(faultRuns.length, toolObservable.length),
     criticalFailureTaskRate: ratioStat(criticalFaultRuns.length, toolObservable.length),
     recoveryAttemptRate: ratioStat(attemptedRuns.length, faultRuns.length),

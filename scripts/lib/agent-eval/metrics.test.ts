@@ -553,6 +553,88 @@ describe('指标口径修正（第二轮）', () => {
     expect(metrics.faultStillCompleted.display).toBe('1/1 (100.0%)')
   })
 
+  test('工具调用级指标：零工具失败任务比例、工具调用失败率、可归因 / 无法归因比例', () => {
+    const failedFile = {
+      caseId: 'T2',
+      taskSuccess: true,
+      failedToolCallCount: 1,
+      toolDiagnostics: {
+        callCount: 2,
+        failureCount: 1,
+        byTool: { read: { calls: 1, failures: 1 }, edit: { calls: 1, failures: 0 } },
+        failureCategories: { FILE_NOT_FOUND: 1 },
+        failureStages: { execution: 1 },
+        recoveryRelations: { unknown: 1 },
+        attributableFailures: 1,
+        unknownFailures: 0,
+        repeatedCallCount: 0,
+        suspectedInvalidRepeatCount: 0,
+        calls: [],
+        taskRecoveryOutcome: 'non-blocking' as const,
+      },
+    }
+    const unknown = {
+      caseId: 'T9',
+      taskSuccess: true,
+      failedToolCallCount: 1,
+      toolDiagnostics: {
+        callCount: 1,
+        failureCount: 1,
+        byTool: { mystery: { calls: 1, failures: 1 } },
+        failureCategories: { UNKNOWN: 1 },
+        failureStages: { unknown: 1 },
+        recoveryRelations: { 'no-retry': 1 },
+        attributableFailures: 0,
+        unknownFailures: 1,
+        repeatedCallCount: 0,
+        suspectedInvalidRepeatCount: 0,
+        calls: [],
+        taskRecoveryOutcome: 'non-blocking' as const,
+      },
+    }
+    const clean = makeResult({
+      caseId: 'A1',
+      taskSuccess: true,
+      failedToolCallCount: 0,
+      toolDiagnostics: {
+        callCount: 2,
+        failureCount: 0,
+        byTool: { read: { calls: 2, failures: 0 } },
+        failureCategories: {},
+        failureStages: {},
+        recoveryRelations: {},
+        attributableFailures: 0,
+        unknownFailures: 0,
+        repeatedCallCount: 0,
+        suspectedInvalidRepeatCount: 0,
+        calls: [],
+        taskRecoveryOutcome: 'not-triggered' as const,
+      },
+    })
+    const metrics = aggregateMetrics([
+      makeResult(failedFile),
+      makeResult(unknown),
+      clean,
+    ])
+    expect(metrics.zeroToolFailureTaskRate.display).toBe('1/3 (33.3%)')
+    expect(metrics.toolFailureTaskRate.display).toBe('2/3 (66.7%)')
+    // 工具调用级：2 失败 / 5 次调用
+    expect(metrics.toolCallFailureRate.display).toBe('2/5 (40.0%)')
+    expect(metrics.attributableToolFailureRate.display).toBe('1/2 (50.0%)')
+    expect(metrics.unknownToolFailureRate.display).toBe('1/2 (50.0%)')
+    expect(metrics.toolDiagnostics.byTool.read).toEqual({ calls: 3, failures: 1 })
+    expect(metrics.toolDiagnostics.failureCategories.FILE_NOT_FOUND).toBe(1)
+    expect(metrics.toolDiagnostics.failureCategories.UNKNOWN).toBe(1)
+    expect(metrics.toolDiagnostics.failureStages.execution).toBe(1)
+    expect(metrics.toolDiagnostics.recoveryRelations.unknown).toBe(1)
+  })
+
+  test('没有诊断数据时工具级比率为无样本', () => {
+    const metrics = aggregateMetrics([makeResult({ taskSuccess: true })])
+    expect(metrics.toolCallFailureRate.display).toBe(NO_SAMPLE)
+    expect(metrics.toolDiagnostics.samples).toBe(0)
+  })
+
   test('offline 与 real 结果不允许合并计算', () => {
     const offline = makeResult({ executionMode: 'offline' })
     const real = makeResult({ executionMode: 'real', model: 'deepseek', provider: 'opencode-go' })

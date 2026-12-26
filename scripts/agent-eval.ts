@@ -25,9 +25,14 @@ import {
   buildFailureFiles,
   buildMarkdownReport,
   buildReportJson,
+  buildToolDiagnosticsMarkdown,
   summarizeForConsole,
   type ReportMeta,
 } from './lib/agent-eval/reporter'
+import {
+  collectEvalVersionInfo,
+  computeBuildDigest,
+} from './lib/agent-eval/version-info'
 
 interface CliOptions {
   mode: ExecutionMode
@@ -165,10 +170,33 @@ async function main(): Promise<void> {
     return
   }
 
+  const repoRoot = resolve(import.meta.dir, '..')
+  // 构建产物明显过期 / 缺失时停止生成正式基线（评测实际运行的是 out/ 里的构建产物）。
+  const buildCheck = computeBuildDigest(repoRoot)
+  if (!buildCheck.present || buildCheck.stale) {
+    console.error('[agent-eval] 构建产物缺失或已过期，停止生成正式评测结果：')
+    for (const reason of buildCheck.staleReasons) console.error(`  - ${reason}`)
+    console.error('  请先执行 `bun run build`，再重新运行评测。')
+    process.exitCode = 1
+    return
+  }
+
   const startedAt = Date.now()
+  const startedAtIso = new Date(startedAt).toISOString()
   const now = new Date(startedAt)
   const runId = newRunId(options.mode, now)
   const commit = gitCommit()
+  // 版本快照在运行开始时采集：HEAD / 分支 / 工作树状态 / 评测源码摘要 / 构建产物摘要。
+  const versionBase = collectEvalVersionInfo({
+    repoRoot,
+    startedAt: startedAtIso,
+    finishedAt: startedAtIso,
+    caseVersions: Object.fromEntries(selection.cases.map((item) => [item.id, item.version])),
+    params: {},
+  })
+  console.log(
+    `[agent-eval] 版本：HEAD ${versionBase.git.head}${versionBase.git.dirty ? '（工作树有未提交修改）' : ''}，评测源码摘要 ${versionBase.evalSourceDigest.slice(0, 12)}，构建产物摘要 ${versionBase.buildDigest?.slice(0, 12) ?? '缺失'}`,
+  )
 
   const results: CaseResult[] = []
   for (let repeatIndex = 0; repeatIndex < options.repeat; repeatIndex += 1) {
@@ -227,6 +255,19 @@ async function main(): Promise<void> {
   const firstRecorded = results.find((item) => item.model !== null)
   meta.model = firstRecorded?.model ?? options.model ?? null
   meta.provider = firstRecorded?.provider ?? null
+  meta.version = {
+    ...versionBase,
+    finishedAt: new Date().toISOString(),
+    params: {
+      suite,
+      repeat: options.repeat,
+      caseIds: selection.cases.map((item) => item.id),
+      mode: options.mode,
+      model: meta.model,
+      provider: meta.provider,
+      output: options.output ?? null,
+    },
+  }
 
   console.log('')
   console.log(summarizeForConsole(results, meta))
@@ -238,6 +279,10 @@ async function main(): Promise<void> {
     const reportFile = join(outDir, `${options.mode}-report.md`)
     writeFileSync(resultFile, `${JSON.stringify(buildReportJson(results, meta), null, 2)}\n`)
     writeFileSync(reportFile, `${buildMarkdownReport(results, meta)}\n`)
+    writeFileSync(
+      join(outDir, 'tool-diagnostics.md'),
+      `${buildToolDiagnosticsMarkdown(results, meta)}\n`,
+    )
     const failuresDir = join(outDir, 'failures')
     rmSync(failuresDir, { recursive: true, force: true })
     mkdirSync(failuresDir, { recursive: true })

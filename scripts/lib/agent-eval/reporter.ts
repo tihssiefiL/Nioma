@@ -12,9 +12,13 @@ import type { CaseResult, EvalEvidence, ExecutionMode, MemoryLayer, MemoryLayerS
 import { MEMORY_LAYERS } from './types'
 import { NO_SAMPLE, aggregateMetrics, isNotRun, type MetricsSummary } from './metrics'
 import { allAssertionsPass } from './assertions'
+import type { ToolDiagnosticsSummary } from './tool-diagnostics'
+import type { EvalVersionInfo } from './version-info'
 
 export interface ReportMeta {
   runId: string
+  /** 版本与构建产物可追溯信息（第四轮新增；旧归档结果没有该字段）。 */
+  version?: EvalVersionInfo
   generatedAt: string
   gitCommit: string
   executionMode: ExecutionMode
@@ -75,6 +79,21 @@ export function buildMarkdownReport(results: readonly CaseResult[], meta: Report
   lines.push(`- 执行模式：${meta.executionMode === 'offline' ? 'offline（脚本化 mock 模型，不调用真实模型）' : 'real（真实模型）'}`)
   lines.push(`- 模型 / 渠道：${meta.model ?? '未指定'} / ${meta.provider ?? '未指定'}`)
   lines.push(`- 任务集：\`${meta.suite}\`（${meta.caseIds.join('、')}），重复次数：${meta.repeat}`)
+  if (meta.version) {
+    const version = meta.version
+    lines.push(
+      `- 版本追溯：框架 v${version.frameworkVersion}；HEAD \`${version.git.head}\`（${version.git.branch ?? 'detached'}，dirty=${String(version.git.dirty)}，staged=${String(version.git.staged)}，未跟踪评测源码=${version.git.untrackedEvalSources.length > 0 ? version.git.untrackedEvalSources.join('、') : '无'}）`,
+    )
+    lines.push(
+      `- 评测源码摘要：\`${version.evalSourceDigest.slice(0, 16)}\`（${version.evalSourceFileCount} 个文件）；构建产物摘要：${version.buildDigest ? `\`${version.buildDigest.slice(0, 16)}\`` : '缺失'}（${version.buildArtifactCount} 个产物，fresh=${String(version.buildFresh)}）`,
+    )
+    lines.push(
+      `- 运行时：Electron ${version.electronVersion ?? 'unknown'} / Node ${version.nodeVersion} / ${version.bunVersion ?? 'bun unknown'} / ${version.platform} ${version.arch}；开始 ${version.startedAt}，结束 ${version.finishedAt}`,
+    )
+    lines.push(
+      `- 用例版本：${Object.entries(version.caseVersions).map(([id, ver]) => `${id}:v${ver}`).join('、')}`,
+    )
+  }
   if (meta.wallMs !== undefined && meta.wallMs !== null) lines.push(`- 套件墙钟耗时：${Math.round(meta.wallMs)} ms`)
   if (meta.platform) lines.push(`- 平台：${meta.platform}${meta.node ? `，Node/Bun：${meta.node}` : ''}`)
   lines.push('')
@@ -90,6 +109,9 @@ export function buildMarkdownReport(results: readonly CaseResult[], meta: Report
   lines.push(`| 任务完成率 | ${metrics.taskCompletion.display} | 任务达成（taskSuccess=true）的有效任务数 / 具备 taskSuccess 判定的有效任务数（仅任务样例） |`)
   lines.push(`| 首次成功率 | ${metrics.firstAttemptSuccess.display} | 无需恢复 / 重试 / 非预期人工介入即通过独立验收的任务运行 / 有可靠恢复记录的有效任务运行（直接完成 ${outcomes.success}、恢复后完成 ${outcomes.recovered}、非阻断失败后完成 ${outcomes.nonBlockingSuccess}、失败 ${outcomes.failed}、无法判定 ${outcomes.unknown}） |`)
   lines.push(`| 首次重复运行通过率（repeatIndex=0） | ${metrics.firstRepeatRunSuccess.display} | 仅按评测重复序号 0 统计，与首次成功率是不同指标，单独列出 |`)
+  lines.push(`| 未发生工具失败的任务比例 | ${metrics.zeroToolFailureTaskRate.display} | 工具失败数 =0 的任务运行 / 可观测工具失败数的有效任务运行 |`)
+  lines.push(`| 工具调用失败率 | ${metrics.toolCallFailureRate.display} | 失败的工具调用 / 全部工具调用（来自脱敏诊断） |`)
+  lines.push(`| 可归因 / 无法归因工具失败比例 | ${metrics.attributableToolFailureRate.display} / ${metrics.unknownToolFailureRate.display} | 有确定错误类别（非 UNKNOWN）/ 无法可靠归类的失败调用 / 失败调用 |`)
   lines.push(`| 发生工具失败的任务比例 | ${metrics.toolFailureTaskRate.display} | 工具失败数 >0 的任务运行 / 可观测工具失败数的有效任务运行 |`)
   lines.push(`| 发生关键故障的任务比例 | ${metrics.criticalFailureTaskRate.display} | 排除非阻断（non-blocking）与用户主动停止的任务失败运行 / 可观测任务运行 |`)
   lines.push(`| 自动恢复尝试率 | ${metrics.recoveryAttemptRate.display} | 失败后仍继续发起工具调用（recoveryAttempted=true）的故障任务 / 故障任务 |`)
@@ -140,6 +162,11 @@ export function buildMarkdownReport(results: readonly CaseResult[], meta: Report
     )
   }
   lines.push('')
+
+  const diagnosticSection = buildToolDiagnosticsSection(results)
+  if (diagnosticSection.length > 0) {
+    lines.push(...diagnosticSection)
+  }
 
   const layerResults = results.filter((result) => result.layers && !isNotRun(result))
   if (layerResults.length > 0) {
@@ -339,3 +366,136 @@ export function summarizeForConsole(results: readonly CaseResult[], meta: Report
 }
 
 export type { EvalEvidence }
+
+
+// ---------------------------------------------------------------------------
+// 工具调用诊断（脱敏）
+// ---------------------------------------------------------------------------
+
+function diagnosticRuns(results: readonly CaseResult[]): Array<{
+  result: CaseResult
+  summary: ToolDiagnosticsSummary
+}> {
+  const collected: Array<{ result: CaseResult; summary: ToolDiagnosticsSummary }> = []
+  for (const result of results) {
+    if (isNotRun(result)) continue
+    if (!result.toolDiagnostics) continue
+    collected.push({ result, summary: result.toolDiagnostics })
+  }
+  return collected
+}
+
+/** 报告中的「工具调用诊断」小节：按工具 / 错误类别 / 失败阶段 / 恢复关系。 */
+export function buildToolDiagnosticsSection(results: readonly CaseResult[]): string[] {
+  const runs = diagnosticRuns(results)
+  if (runs.length === 0) return []
+  const lines: string[] = []
+  lines.push('## 工具调用诊断（脱敏）')
+  lines.push('')
+  lines.push('诊断只记录工具名、错误类别 / 阶段与计数；不包含工具参数、输出原文、文件内容、用户输入或凭据。')
+  lines.push('')
+  let calls = 0
+  let failures = 0
+  let attributable = 0
+  let unknown = 0
+  const byTool: Record<string, { calls: number; failures: number }> = {}
+  const categories: Record<string, number> = {}
+  const stages: Record<string, number> = {}
+  const relations: Record<string, number> = {}
+  for (const { summary } of runs) {
+    calls += summary.callCount
+    failures += summary.failureCount
+    attributable += summary.attributableFailures
+    unknown += summary.unknownFailures
+    for (const [name, counts] of Object.entries(summary.byTool)) {
+      const entry = (byTool[name] ??= { calls: 0, failures: 0 })
+      entry.calls += counts.calls
+      entry.failures += counts.failures
+    }
+    for (const [category, count] of Object.entries(summary.failureCategories)) {
+      categories[category] = (categories[category] ?? 0) + (count ?? 0)
+    }
+    for (const [stage, count] of Object.entries(summary.failureStages)) {
+      stages[stage] = (stages[stage] ?? 0) + (count ?? 0)
+    }
+    for (const [relation, count] of Object.entries(summary.recoveryRelations)) {
+      relations[relation] = (relations[relation] ?? 0) + (count ?? 0)
+    }
+  }
+  lines.push(`- 工具调用总数：${calls}；失败调用：${failures}；可归因失败：${attributable}；无法归因（UNKNOWN）：${unknown}（样本运行 ${runs.length} 条）`)
+  lines.push('')
+  lines.push('### 按工具')
+  lines.push('')
+  lines.push('| 工具 | 调用次数 | 失败次数 |')
+  lines.push('| --- | --- | --- |')
+  for (const name of Object.keys(byTool).sort()) {
+    const entry = byTool[name]!
+    lines.push(`| ${cell(name)} | ${entry.calls} | ${entry.failures} |`)
+  }
+  lines.push('')
+  if (Object.keys(categories).length > 0) {
+    lines.push('### 错误类别分布')
+    lines.push('')
+    for (const [category, count] of Object.entries(categories).sort((a, b) => b[1] - a[1])) {
+      lines.push(`- ${category}：${count}`)
+    }
+    lines.push('')
+  }
+  if (Object.keys(stages).length > 0) {
+    lines.push('### 失败阶段分布')
+    lines.push('')
+    for (const [stage, count] of Object.entries(stages).sort((a, b) => b[1] - a[1])) {
+      lines.push(`- ${stage}：${count}`)
+    }
+    lines.push('')
+  }
+  if (Object.keys(relations).length > 0) {
+    lines.push('### 失败之后的恢复关系（调用级）')
+    lines.push('')
+    for (const [relation, count] of Object.entries(relations).sort((a, b) => b[1] - a[1])) {
+      lines.push(`- ${relation}：${count}`)
+    }
+    lines.push('')
+  }
+  lines.push('### 失败调用明细（脱敏）')
+  lines.push('')
+  const failedRows: string[] = []
+  for (const { result, summary } of runs) {
+    const failedCalls = summary.calls.filter((call) => call.status === 'error')
+    if (failedCalls.length === 0) continue
+    failedRows.push(
+      `| ${cell(result.caseId)}${result.repeatIndex > 0 ? ` #${result.repeatIndex + 1}` : ''} | ${failedCalls.length} | ${cell(failedCalls.map((call) => `${call.toolName}:${call.errorCategory ?? 'UNKNOWN'}/${call.failureStage ?? 'unknown'}`).join('；'))} | ${summary.taskRecoveryOutcome ?? 'unknown'} |`,
+    )
+  }
+  if (failedRows.length === 0) {
+    lines.push('本次运行没有失败的工具调用。')
+  } else {
+    lines.push('| 用例 | 失败调用数 | 工具:错误类别/阶段 | 任务级恢复结果 |')
+    lines.push('| --- | --- | --- | --- |')
+    lines.push(...failedRows)
+  }
+  lines.push('')
+  return lines
+}
+
+/** 独立的 `tool-diagnostics.md`（归档用）：包含脱敏诊断与可优先改进的工具。 */
+export function buildToolDiagnosticsMarkdown(results: readonly CaseResult[], meta: ReportMeta): string {
+  const lines: string[] = []
+  lines.push(`# 工具调用诊断（脱敏）· ${meta.executionMode === 'offline' ? '离线（mock 模型）' : '真实模型'}`)
+  lines.push('')
+  lines.push(`- 生成时间：${meta.generatedAt}`)
+  lines.push(`- runId：\`${meta.runId}\``)
+  lines.push(`- 模式：${meta.executionMode}；模型 / 渠道：${meta.model ?? '未指定'} / ${meta.provider ?? '未指定'}`)
+  lines.push(`- 范围：${results.filter((result) => !isNotRun(result)).length} 条已执行运行；任务集 \`${meta.suite}\`，重复 ${meta.repeat}`)
+  lines.push('')
+  lines.push('隐私约束：本文件只保存工具名、错误类别 / 阶段与计数；不含工具参数、输出原文、文件内容、用户输入、绝对路径或凭据。')
+  lines.push('')
+  lines.push(...buildToolDiagnosticsSection(results))
+  lines.push('## 说明与限制')
+  lines.push('')
+  lines.push('- 错误类别只来自确定性证据（协议错误码前缀、已知工具错误文案）；无法可靠归类时记为 UNKNOWN，不按关键词猜测产品缺陷。')
+  lines.push('- 调用级 `retried-succeeded` / `alternative-tool-succeeded` 只表示「失败后有同名同参成功 / 其他工具操作同一路径成功」这一事实；原目标是否真正解决由任务级独立验收 oracle 决定（见对应 report）。')
+  lines.push('- 样本量有限，不能据此对未出现的工具做绝对能力排名。')
+  lines.push('')
+  return lines.join('\n')
+}

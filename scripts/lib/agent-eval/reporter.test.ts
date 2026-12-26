@@ -4,6 +4,7 @@ import {
   buildMarkdownReport,
   buildReportJson,
   buildFailureSummary,
+  buildToolDiagnosticsMarkdown,
   summarizeForConsole,
   type ReportMeta,
 } from './reporter'
@@ -189,6 +190,86 @@ describe('报告生成', () => {
     expect(markdown).toContain('故障后仍最终完成任务的比例')
     // 不再把同名同参重复直接叫「无效重复调用率」
     expect(markdown).not.toContain('| 无效重复调用率 |')
+  })
+
+  test('工具调用诊断小节：按工具 / 类别 / 阶段 / 恢复关系输出，且不含工具参数原文', () => {
+    const withDiagnostics = makeResult({
+      caseId: 'T3',
+      failedToolCallCount: 1,
+      toolDiagnostics: {
+        callCount: 3,
+        failureCount: 1,
+        byTool: { edit: { calls: 2, failures: 1 }, read: { calls: 1, failures: 0 } },
+        failureCategories: { CONTENT_MISMATCH: 1 },
+        failureStages: { execution: 1 },
+        recoveryRelations: { 'retried-succeeded': 1 },
+        attributableFailures: 1,
+        unknownFailures: 0,
+        repeatedCallCount: 0,
+        suspectedInvalidRepeatCount: 0,
+        calls: [
+          {
+            callIndex: 0,
+            runId: 'turn-1',
+            toolName: 'edit',
+            status: 'error',
+            durationMs: null,
+            failureStage: 'execution',
+            errorCategory: 'CONTENT_MISMATCH',
+            errorCode: null,
+            retryable: true,
+            permissionDecision: null,
+            recoveryRelation: 'retried-succeeded',
+            repeatedCall: false,
+            suspectedInvalidRepeat: false,
+            recoveryOutcome: 'recovered',
+          },
+        ],
+        taskRecoveryOutcome: 'recovered',
+      },
+    })
+    const markdown = buildMarkdownReport([withDiagnostics], meta)
+    expect(markdown).toContain('## 工具调用诊断（脱敏）')
+    expect(markdown).toContain('| edit | 2 | 1 |')
+    expect(markdown).toContain('- CONTENT_MISMATCH：1')
+    expect(markdown).toContain('- execution：1')
+    expect(markdown).toContain('- retried-succeeded：1')
+    expect(markdown).toContain('edit:CONTENT_MISMATCH/execution')
+    expect(markdown).toContain('| T3 | 1 | edit:CONTENT_MISMATCH/execution | recovered |')
+    const standalone = buildToolDiagnosticsMarkdown([withDiagnostics], meta)
+    expect(standalone).toContain('# 工具调用诊断（脱敏）')
+    expect(standalone).toContain('隐私约束')
+  })
+
+  test('版本与构建可追溯信息出现在报告头部（HEAD / 摘要 / 构建新鲜度）', () => {
+    const versioned: ReportMeta = {
+      ...meta,
+      version: {
+        frameworkVersion: '4',
+        caseVersions: { A1: '2', C1g: '1' },
+        git: { head: 'abc1234', branch: 'main', dirty: false, staged: false, untrackedEvalSources: [] },
+        evalSourceDigest: 'a'.repeat(64),
+        evalSourceFileCount: 12,
+        buildDigest: 'b'.repeat(64),
+        buildPresent: true,
+        buildFresh: true,
+        buildStaleReasons: [],
+        buildArtifactCount: 7,
+        electronVersion: '45.0.0',
+        nodeVersion: 'v24.0.0',
+        bunVersion: 'bun 1.4.5',
+        platform: 'darwin',
+        arch: 'arm64',
+        startedAt: '2026-01-01T00:00:00.000Z',
+        finishedAt: '2026-01-01T00:10:00.000Z',
+        params: { suite: 'first-batch', repeat: 1 },
+      },
+    }
+    const markdown = buildMarkdownReport([makeResult({})], versioned)
+    expect(markdown).toContain('版本追溯：框架 v4；HEAD `abc1234`（main，dirty=false，staged=false')
+    expect(markdown).toContain('评测源码摘要：`aaaaaaaaaaaaaaaa`（12 个文件）')
+    expect(markdown).toContain('构建产物摘要：`bbbbbbbbbbbbbbbb`（7 个产物，fresh=true）')
+    expect(markdown).toContain('A1:v2、C1g:v1')
   })
 
   test('记忆分层结果按层输出 passed / failed / not-observed / not-run', () => {

@@ -12,6 +12,7 @@
 import type { ElectronApplication, Page } from 'playwright'
 import type { Harness } from '../e2e-harness'
 import type { MockModelServer } from './mock-model'
+import type { ToolDiagnosticsSummary } from './tool-diagnostics'
 
 export const EXECUTION_MODES = ['offline', 'real'] as const
 export type ExecutionMode = (typeof EXECUTION_MODES)[number]
@@ -160,6 +161,8 @@ export interface CaseResult extends RunMetrics {
   recoveryOutcome?: RecoveryOutcome | null
   /** 记忆评测分层状态（仅记忆类用例提供；每层 passed/failed/not-observed/not-run）。 */
   layers?: MemoryLayerResults
+  /** 工具调用诊断摘要（脱敏：只有工具名 / 分类 / 计数，不含参数、输出、路径、凭据）。 */
+  toolDiagnostics?: ToolDiagnosticsSummary
   failureCategory: FailureCategory | null
   errorCode: string | null
   notes: string
@@ -315,6 +318,8 @@ export interface EvalEvidence {
   environmentError: string | null
   timedOut: boolean
   failureCategoryOverride: FailureCategory | null
+  /** 脱敏工具调用诊断（runner 构建证据时填充；不含参数 / 输出 / 路径 / 凭据）。 */
+  toolDiagnostics?: ToolDiagnosticsSummary
 }
 
 export interface CaseAssertion {
@@ -397,6 +402,11 @@ export interface EvalCase {
   assertions: CaseAssertion[]
   /** 恢复因果关系的独立验收 oracle（缺省则发生故障的运行恢复结果记 unknown）。 */
   recoveryOracle?: RecoveryOracle
+  /**
+   * 对该用例恢复结果的额外校验（独立于任务达成判定）：运行器在分类完成后追加一条
+   * `recovery-outcome-expected` 断言，用于固定「失败与恢复关系」的回归。
+   */
+  expectedRecoveryOutcome?: RecoveryOutcome
   /** 记忆评测分层评估（缺省不输出分层结果；未观察到的层必须显式 not-observed）。 */
   layerAssessments?: (evidence: EvalEvidence) => MemoryLayerResults
   /** 模型是否宣称完成；缺省用通用关键词启发式（仅用于统计，不参与断言）。 */

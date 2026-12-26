@@ -43,6 +43,10 @@ import {
   summarizeAssertions,
 } from './assertions'
 import { waitForTurnEnd } from '../e2e-harness'
+import {
+  attachTaskRecoveryOutcome,
+  buildToolDiagnostics,
+} from './tool-diagnostics'
 import type { Harness } from '../e2e-harness'
 import {
   classifyCredentialStatus,
@@ -538,6 +542,7 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
 
     const allSteps = turns.flatMap((turn) => turn.steps)
     const toolStats: ToolStats = analyzeToolSteps(allSteps)
+    const diagnosticsBase = buildToolDiagnostics(turns)
     if (process.env.NIOMA_EVAL_DEBUG === '1') {
       console.error('[agent-eval:debug] steps', JSON.stringify(allSteps, null, 2))
     }
@@ -630,11 +635,12 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
       environmentError,
       timedOut,
       failureCategoryOverride: null,
+      toolDiagnostics: diagnosticsBase,
     }
 
     // 6. 独立断言与指标
     const assertionDetails = evaluateAssertions(assertions, evidence)
-    const assertionStatus = summarizeAssertions(assertionDetails)
+    let assertionStatus = summarizeAssertions(assertionDetails)
     const claimedCompletion = def.claimedCompletion
       ? def.claimedCompletion(evidence)
       : finalText.trim()
@@ -674,6 +680,17 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
               ...(assessment ? { assessment } : {}),
             },
           )
+    // 脱敏工具调用诊断：在内存中读取步骤并分类，只把分类 / 计数写入结果，绝不复制参数或输出。
+    const toolDiagnostics = attachTaskRecoveryOutcome(diagnosticsBase, recoveryOutcome ?? null)
+    if (def.expectedRecoveryOutcome) {
+      assertionDetails.push({
+        id: 'recovery-outcome-expected',
+        description: `用例声明的恢复结果应为 ${def.expectedRecoveryOutcome}`,
+        status: recoveryOutcome === def.expectedRecoveryOutcome ? 'pass' : 'fail',
+        detail: `expected=${def.expectedRecoveryOutcome}, actual=${recoveryOutcome}`,
+      })
+      assertionStatus = summarizeAssertions(assertionDetails)
+    }
     // 记忆分层状态：未观察到的层级必须由用例显式标记，未提供则不出分层结果。
     let layers
     if (def.layerAssessments) {
@@ -702,6 +719,7 @@ export async function runEvalCase(def: EvalCase, options: RunCaseOptions): Promi
       taskSuccess,
       recoveryOutcome,
       ...(layers ? { layers } : {}),
+      toolDiagnostics,
       failureCategory,
       errorCode,
       notes: notes.join('；'),
