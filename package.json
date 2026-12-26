@@ -45,7 +45,10 @@
     "eval:agent": "bun run scripts/agent-eval.ts --mode offline --suite first-batch",
     "eval:agent:offline": "bun run scripts/agent-eval.ts --mode offline --suite first-batch",
     "eval:agent:real": "bun run scripts/agent-eval.ts --mode real",
-    "eval:context:runtime": "bun run scripts/eval-context-runtime.ts"
+    "eval:context:runtime": "bun run scripts/eval-context-runtime.ts",
+    "eval:reliability": "bun run scripts/eval-reliability.ts",
+    "eval:multi-agent:offline": "bun run scripts/eval-multi-agent.ts --mode offline",
+    "eval:multi-agent:real": "bun run scripts/eval-multi-agent.ts --mode real"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",
