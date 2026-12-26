@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { describeError } from '@nioma/protocol'
 import { extractText } from './tool-events'
+import { recoveryHintText } from './tool-recovery'
 
 /** Tool outputs above this many characters are spilled to disk. */
 export const SPILL_THRESHOLD = 8000
@@ -117,16 +118,85 @@ export function createToolGuard(
   let total = tasks?.length ?? 0
   const completed = new Set(tasks?.filter(item => item.status === 'completed').map(item => item.id))
   let callsSinceUpdate = 0
+  // 第九轮：连续失败治理与非幂等操作去重（跨工具共享状态，按调用顺序串行更新）。
+  let lastCallKey: string | null = null
+  let consecutiveFailures = 0
+  let lastFailedOutcome: { kind: 'result'; result: Awaited<ReturnType<Execute>> } | { kind: 'throw'; message: string } | null = null
+  let lastSucceededKey: string | null = null
+  let lastSucceededResult: Awaited<ReturnType<Execute>> | null = null
 
   return (tool) => {
     const execute: Execute = async (toolCallId, args, signal, onUpdate, ctx) => {
       const key = `${tool.name}:${JSON.stringify(args ?? {})}`
-      const result = await tool.execute(toolCallId, args, signal, onUpdate, ctx)
-      // 第五轮 P1：只有同名同参、且结果状态与错误文本都一致时才算同一次重复。
-      // 参数或结果变化（改参数、修好后再测、文件变化后重新读取成功、换一种错误）
-      // 都会重置计数，不误伤合理轮询 / 修复后的重建。
+      const mutating = tool.name === 'edit' || tool.name === 'write'
+
+      // 1) 同一调用连续失败达到上限后短路：不再重复执行，返回上一份失败结果 + 提醒。
+      if (lastCallKey === key && consecutiveFailures >= REPEAT_LIMIT && lastFailedOutcome) {
+        consecutiveFailures += 1
+        repeats += 1
+        const reminder =
+          `\n\n[系统提醒] 同一调用（${tool.name}）已连续失败 ${consecutiveFailures} 次且参数与错误相同，已跳过重复执行以避免无效重试/重复副作用。` +
+          '请先重新读取最新状态、修正参数或换一种做法，或向用户说明当前阻塞。'
+        if (lastFailedOutcome.kind === 'throw') {
+          throw new Error(`${lastFailedOutcome.message}${reminder}`)
+        }
+        return appendContent(lastFailedOutcome.result, reminder)
+      }
+
+      // 2) 幂等性保护：非幂等写工具以相同参数连续成功调用时跳过重复执行。
+      if (mutating && lastCallKey === key && lastSucceededKey === key && lastSucceededResult) {
+        return appendContent(
+          lastSucceededResult,
+          `\n\n[系统提醒] ${tool.name} 已以相同参数成功执行过一次，已跳过重复执行以避免重复副作用；如需再次修改，请先读取文件最新内容。`,
+        )
+      }
+
+      let result: Awaited<ReturnType<Execute>>
+      try {
+        result = await tool.execute(toolCallId, args, signal, onUpdate, ctx)
+      } catch (error) {
+        // Pi 工具常见失败方式是 throw（edit/read/write），这里统一记录并追加恢复建议。
+        const rawMessage = error instanceof Error ? error.message : String(error)
+        consecutiveFailures = lastCallKey === key ? consecutiveFailures + 1 : 1
+        lastFailedOutcome = { kind: 'throw', message: rawMessage }
+        lastSucceededKey = null
+        lastSucceededResult = null
+        lastCallKey = key
+        let message = `${rawMessage}${recoveryHintText(tool.name, rawMessage)}`
+        if (consecutiveFailures >= REPEAT_LIMIT) {
+          message +=
+            `\n\n[系统提醒] 同一调用（${tool.name}）已连续失败 ${consecutiveFailures} 次，且参数与错误相同。` +
+            '请停止原样重试：按上面的错误信息更换做法（重新读取最新内容、修正参数或换工具），或向用户说明当前阻塞。'
+        }
+        throw new Error(message)
+      }
       const failed = result.isError === true
-      const signature = `${key}\u0000${failed ? 'error' : 'ok'}\u0000${extractText(result.content)}`
+
+      if (failed) {
+        consecutiveFailures = lastCallKey === key ? consecutiveFailures + 1 : 1
+        lastFailedOutcome = { kind: 'result', result }
+        lastSucceededKey = null
+        lastSucceededResult = null
+      } else {
+        consecutiveFailures = 0
+        lastFailedOutcome = null
+        if (mutating) {
+          lastSucceededKey = key
+          lastSucceededResult = result
+        } else {
+          lastSucceededKey = null
+          lastSucceededResult = null
+        }
+      }
+      lastCallKey = key
+
+      // 失败结果追加可操作恢复建议（不改变 isError / details，不改写原错误）。
+      const annotated = failed
+        ? appendContent(result, recoveryHintText(tool.name, extractText(result.content)))
+        : result
+
+      // 第五轮 P1：只有同名同参、且结果状态与错误文本都一致时才算同一次重复。
+      const signature = `${key}\u0000${failed ? 'error' : 'ok'}\u0000${extractText(annotated.content)}`
       if (signature === lastSignature) {
         repeats += 1
       } else {
@@ -136,7 +206,7 @@ export function createToolGuard(
 
       // 仅提醒模型核对，工具调用次数不能证明任何步骤已通过验证。
       if (tasks) {
-        const details = result.details as Record<string, unknown> | undefined
+        const details = annotated.details as Record<string, unknown> | undefined
         if (!failed && tool.name === 'task_plan' && details?.saved && typeof details.total === 'number') {
           total = details.total
           completed.clear()
@@ -150,28 +220,36 @@ export function createToolGuard(
           callsSinceUpdate = 0
         } else if (total > completed.size && ++callsSinceUpdate >= TASK_REMINDER_INTERVAL && repeats < REPEAT_LIMIT) {
           callsSinceUpdate = 0
-          return { ...result, content: [...result.content, {
-            type: 'text' as const,
-            text: '\n\n[系统提醒] 会话计划已有多次工具调用未更新。请用 task_list 核对，立即用 task_set_status 同步已验证完成的步骤和当前步骤，受阻时注明原因。回复前再次核对，未验证不要勾选。',
-          }] }
+          return appendContent(
+            annotated,
+            '\n\n[系统提醒] 会话计划已有多次工具调用未更新。请用 task_list 核对，立即用 task_set_status 同步已验证完成的步骤和当前步骤，受阻时注明原因。回复前再次核对，未验证不要勾选。',
+          )
         }
       }
 
-      if (repeats < REPEAT_LIMIT) return result
+      if (repeats < REPEAT_LIMIT) return annotated
 
       const reminder = failed
         ? `\n\n[系统提醒] 同一调用（${tool.name}）已连续失败 ${repeats} 次，且参数与错误相同。` +
           '请停止原样重试：按上面的错误信息更换做法（重新读取最新内容、修正参数或换工具），或向用户说明当前阻塞。'
         : `\n\n[系统提醒] 工具 ${tool.name} 已连续重复调用 ${repeats} 次（参数相同）。` +
           '请换一种方法，或基于已有结果继续，不要继续空转。'
-      const content = Array.isArray(result.content)
-        ? [...result.content, { type: 'text' as const, text: reminder }]
-        : [{ type: 'text' as const, text: reminder }]
-      return { ...result, content }
+      return appendContent(annotated, reminder)
     }
     return { ...tool, execute }
   }
 }
+
+function appendContent(
+  result: Awaited<ReturnType<Execute>>,
+  text: string,
+): Awaited<ReturnType<Execute>> {
+  const content = Array.isArray(result.content)
+    ? [...result.content, { type: 'text' as const, text }]
+    : [{ type: 'text' as const, text }]
+  return { ...result, content }
+}
+
 /**
  * Per-tool execution budgets, in milliseconds.
  *

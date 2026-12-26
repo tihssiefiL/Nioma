@@ -568,3 +568,72 @@ it('长任务跨工具提醒核对进度，完成后停止提醒', async () => {
   }) }), 'done')
   for (let i = 1; i <= TASK_REMINDER_INTERVAL; i++) expect(await step(i)).toBe('ok')
 })
+
+describe('createToolGuard — 第九轮失败恢复与重复副作用治理', () => {
+  it('失败结果追加可操作恢复建议（保留 isError 与 details）', async () => {
+    const guard = createToolGuard()
+    const tool = guard(fakeTool('edit', 'Could not find the exact text in src/a.ts', { isError: true }))
+    const result = await call(tool, 't1', { q: 'a' })
+    const text = extractText(result.content)
+    expect(text).toContain('Could not find the exact text in src/a.ts')
+    expect(text).toContain('[恢复建议]')
+    expect(text).toContain('read')
+    expect(result.isError).toBe(true)
+    expect(result.details).toEqual({ marker: 'edit' })
+  })
+
+  it('连续第 4 次相同失败短路：不再执行工具', async () => {
+    const guard = createToolGuard()
+    let executions = 0
+    const base = fakeTool('edit', 'Could not find the exact text in src/a.ts', { isError: true })
+    const tool = guard({
+      ...base,
+      execute: async (...args: Parameters<ToolDefinition['execute']>) => {
+        executions += 1
+        return base.execute(...args)
+      },
+    })
+    for (let i = 0; i < 3; i += 1) await call(tool, `t${i}`, { q: 'same' })
+    expect(executions).toBe(3)
+    const fourth = await call(tool, 't3', { q: 'same' })
+    expect(executions).toBe(3)
+    expect(extractText(fourth.content)).toContain('已跳过重复执行')
+    expect(fourth.isError).toBe(true)
+  })
+
+  it('重新读取后允许再次尝试同一 edit', async () => {
+    const guard = createToolGuard()
+    let executions = 0
+    const editBase = fakeTool('edit', 'Could not find the exact text', { isError: true })
+    const edit = guard({
+      ...editBase,
+      execute: async (...args: Parameters<ToolDefinition['execute']>) => {
+        executions += 1
+        return editBase.execute(...args)
+      },
+    })
+    const read = guard(fakeTool('read', 'file content'))
+    for (let i = 0; i < 3; i += 1) await call(edit, `e${i}`, { q: 'same' })
+    await call(read, 'r1', { q: 'same' })
+    await call(edit, 'e4', { q: 'same' })
+    expect(executions).toBe(4)
+  })
+
+  it('非幂等 write 以相同参数连续成功调用时不重复执行', async () => {
+    const guard = createToolGuard()
+    let executions = 0
+    const writeBase = fakeTool('write', 'wrote')
+    const write = guard({
+      ...writeBase,
+      execute: async (...args: Parameters<ToolDefinition['execute']>) => {
+        executions += 1
+        return writeBase.execute(...args)
+      },
+    })
+    const first = await call(write, 'w1', { q: 'same' })
+    const second = await call(write, 'w2', { q: 'same' })
+    expect(executions).toBe(1)
+    expect(extractText(first.content)).toBe('wrote')
+    expect(extractText(second.content)).toContain('已跳过重复执行')
+  })
+})
