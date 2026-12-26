@@ -8,6 +8,7 @@ import type {
   ToolStep,
   TurnDeliverable,
   TurnOutcomeSummary,
+  DelegationBatchSummary,
   TurnInteraction,
   Usage,
 } from '@nioma/protocol'
@@ -80,6 +81,8 @@ export interface ChatMessage {
   steps?: ToolStep[]
   /** 本轮结构化完成证据（M6.5）；旧历史缺省，界面不据此宣称已验证。 */
   outcome?: TurnOutcomeSummary
+  /** 本轮为父任务时的委派批次成本/交付汇总（第十一轮）。 */
+  delegation?: DelegationBatchSummary
   /**
    * Approvals and questions settled during this turn, restored with history.
    * Kept on the message so "why was this rejected" is answerable without

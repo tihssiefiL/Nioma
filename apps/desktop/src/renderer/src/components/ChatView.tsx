@@ -106,6 +106,7 @@ import { flattenTree, mergeMentionTrees, resolveMentions } from '../lib/mentions
 import { Markdown } from './Markdown'
 import { TurnDeliverables, TurnInteractions, statusLabel } from './TurnMeta'
 import { TurnOutcomeBadge } from './TurnOutcomeBadge'
+import { TurnDelegationSummary } from './TurnDelegationSummary'
 import { ChangeItems, TurnChanges } from './ChangeItems'
 import { RevertConflictDialog } from './RevertConflictDialog'
 import { ThinkingStepsFlow, TurnClock } from './ToolActivity'
@@ -1869,6 +1870,9 @@ export function ChatView(): React.JSX.Element {
           <TurnDeliverables deliverables={message.deliverables} changes={message.changes ?? []} />
           {message.role === 'assistant' && message.outcome ? (
             <TurnOutcomeBadge outcome={message.outcome} />
+          ) : null}
+          {message.role === 'assistant' && message.delegation ? (
+            <TurnDelegationSummary summary={message.delegation} />
           ) : null}
           <TurnInteractions interactions={message.interactions} />
           <div className="message-foot">

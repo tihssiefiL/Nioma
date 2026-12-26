@@ -90,6 +90,7 @@ import { startScheduledRun } from './services/schedule-runner'
 import { ProjectTodoStore } from './services/project-todo-store'
 import { SessionTaskStore } from './services/session-task-store'
 import { DelegationService } from './services/delegation-service'
+import { buildDelegationBatchSummary, summarizeUsage } from './services/delegation-batch'
 import { delegateAgentsHostResult } from './services/host-delegation'
 import { AnalysisService } from './services/analysis-service'
 import { AnalysisStore } from './services/analysis-store'
@@ -1613,8 +1614,22 @@ app.whenReady().then(() => {
       sessionDirGrants.cancelRun(event.runId)
       // 运行级记忆写入上限随本轮结束失效，避免下一轮 / 排队消息残留旧限制或旧授权。
       memoryTurnScopes.expireRun(event.runId)
+      // 子 run 的批次归属在子结果处理前取出，记账时打上 parentRunId/batchId/role。
+      const childRunMeta = delegation.takeChildRunMeta(event.runId)
       // 子会话的完成要先把结果交给等待中的父会话，再落盘这一轮。
       delegation.handleRunFinished(event)
+      // 父 run 结束时合并本批次子任务交付/消耗；不改写子会话自身记录，
+      // 父子消耗分别统计、不重复累计。
+      const batchMeta = delegation.consumeBatch(event.runId)
+      const batchSummary = batchMeta
+        ? buildDelegationBatchSummary({
+            meta: batchMeta,
+            parentUsage: summarizeUsage(event.usage),
+          })
+        : undefined
+      if (batchSummary) {
+        ;(event as { delegation?: typeof batchSummary }).delegation = batchSummary
+      }
       const sessionId = runSessions.get(event.runId)
       runSessions.delete(event.runId)
       if (sessionId) sessionDirGrants.expireTurn(sessionId, event.runId)
@@ -1644,6 +1659,13 @@ app.whenReady().then(() => {
             ...(session?.projectId ? { projectId: session.projectId } : {}),
             ...(session?.mode ? { mode: session.mode } : {}),
             source,
+            ...(childRunMeta
+              ? {
+                  parentRunId: childRunMeta.parentRunId,
+                  batchId: childRunMeta.batchId,
+                  delegationRole: childRunMeta.role,
+                }
+              : {}),
             ...(usageMeta?.channelId ? { channelId: usageMeta.channelId } : {}),
             ...(usageMeta?.provider ? { provider: usageMeta.provider } : {}),
             ...(usageMeta?.modelId ? { modelId: usageMeta.modelId } : {}),
@@ -1655,6 +1677,18 @@ app.whenReady().then(() => {
             output: event.usage.output,
             cacheRead: event.usage.cacheRead,
             cacheWrite: event.usage.cacheWrite,
+            ...(event.usage.billing && Number.isFinite(event.usage.billing.amount)
+              ? {
+                  cost: event.usage.billing.amount,
+                  costCurrency: event.usage.billing.currency,
+                  costSource:
+                    event.usage.billing.source === 'reported'
+                      ? 'reported'
+                      : event.usage.billing.source === 'official'
+                        ? 'official'
+                        : 'catalog',
+                }
+              : {}),
             ...(event.steps && event.steps.length > 0 ? { toolCalls: event.steps.length } : {}),
             ...(event.changes && event.changes.length > 0
               ? { changedFiles: event.changes.length }
@@ -1681,6 +1715,7 @@ app.whenReady().then(() => {
           ...(event.piLeafId ? { piLeafId: event.piLeafId } : {}),
           ...(event.piLeafIdBefore ? { piLeafIdBefore: event.piLeafIdBefore } : {}),
           ...(event.outcome ? { outcome: event.outcome } : {}),
+          ...(batchSummary ? { delegation: batchSummary } : {}),
         })
       }
     }

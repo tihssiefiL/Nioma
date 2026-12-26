@@ -33,8 +33,16 @@ export interface UsageLedgerEntry {
   output: number
   cacheRead: number
   cacheWrite: number
+  /** 本轮费用金额与来源（第十一轮：来自 usage.billing；缺失不填）。 */
+  cost?: number
+  costCurrency?: 'CNY' | 'USD'
+  costSource?: 'reported' | 'official' | 'catalog'
   toolCalls?: number
   changedFiles?: number
+  /** 子会话归属的父 run / 委派批次（第十一轮）；父自身记录无此字段。 */
+  parentRunId?: string
+  batchId?: string
+  delegationRole?: import('@nioma/protocol').DelegationRole
   /** 由老会话日志差分回填，不是运行时增量。 */
   estimated?: true
 }
@@ -139,11 +147,30 @@ export function parseUsageLedgerLine(line: string): UsageLedgerEntry | null {
       ? { durationMs: Math.max(0, value.durationMs) }
       : {}),
     ...usage,
+    ...(typeof value.cost === 'number' && Number.isFinite(value.cost) && value.cost >= 0
+      ? { cost: value.cost }
+      : {}),
+    ...(value.costCurrency === 'CNY' || value.costCurrency === 'USD'
+      ? { costCurrency: value.costCurrency }
+      : {}),
+    ...(value.costSource === 'reported' ||
+    value.costSource === 'official' ||
+    value.costSource === 'catalog'
+      ? { costSource: value.costSource }
+      : {}),
     ...(typeof value.toolCalls === 'number' && value.toolCalls > 0
       ? { toolCalls: Math.round(value.toolCalls) }
       : {}),
     ...(typeof value.changedFiles === 'number' && value.changedFiles > 0
       ? { changedFiles: Math.round(value.changedFiles) }
+      : {}),
+    ...(typeof value.parentRunId === 'string' && value.parentRunId
+      ? { parentRunId: value.parentRunId }
+      : {}),
+    ...(typeof value.batchId === 'string' && value.batchId ? { batchId: value.batchId } : {}),
+    ...(typeof value.delegationRole === 'string' &&
+    ['general', 'explore', 'implement', 'verify'].includes(value.delegationRole)
+      ? { delegationRole: value.delegationRole as import('@nioma/protocol').DelegationRole }
       : {}),
     ...(value.estimated === true ? { estimated: true } : {}),
   }
