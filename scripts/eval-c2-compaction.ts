@@ -24,11 +24,12 @@ import { buildChannelRunModel, buildProviderRegistration } from '../apps/desktop
 import { createGrantedReadTool } from '../apps/desktop/src/main/services/granted-tools'
 import { ChangeCollector, createGrantedWriteTool } from '../apps/desktop/src/main/services/granted-write-tools'
 import { buildSystemPreamble } from '../apps/desktop/src/main/services/prompt-context'
+import { wrapCompactionStream } from '../apps/desktop/src/main/services/compaction-guard'
 import { createMockModel, type MockModelServer } from './lib/agent-eval/mock-model'
 import { parseOutDir } from './lib/cli-out'
 import type { MockStep } from './lib/agent-eval/types'
 
-const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round7'
+const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round8'
 const EVAL_MODEL_ID = 'deepseek-v4.1-flash'
 const EVAL_PROVIDER_ID = 'nioma-eval'
 const TEST_CONTEXT_WINDOW = 32000
@@ -205,6 +206,12 @@ interface SessionResponder {
 async function createEvalSession(options: {
   projectFiles?: Record<string, string>
   responder: SessionResponder
+  contextWindow?: number
+  reserveTokens?: number
+  keepRecentTokens?: number
+  /** 关闭压缩摘要保护仅用于对照历史行为；默认启用。 */
+  guard?: boolean
+  onGuardRejected?: (issue: string) => void
 }): Promise<EvalSessionHandle> {
   const home = mkdtempSync(join(tmpdir(), 'nioma-c2-'))
   const projectDir = join(home, 'project')
@@ -220,6 +227,9 @@ async function createEvalSession(options: {
   }
   // 隔离 Pi 自己的 auth/models 路径，绝不碰宿主 ~/.nioma 或 ~/.pi。
   process.env.PI_CODING_AGENT_DIR = agentDir
+  const contextWindow = options.contextWindow ?? TEST_CONTEXT_WINDOW
+  const reserveTokens = options.reserveTokens ?? TEST_RESERVE_TOKENS
+  const keepRecentTokens = options.keepRecentTokens ?? TEST_KEEP_RECENT_TOKENS
   const mock = createMockModel(options.responder)
   const model = buildChannelRunModel({
     channel: {
@@ -236,7 +246,7 @@ async function createEvalSession(options: {
       input: ['text'],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       reasoning: false,
-      contextWindow: TEST_CONTEXT_WINDOW,
+      contextWindow,
       maxTokens: 8192,
     },
   })
@@ -256,7 +266,7 @@ async function createEvalSession(options: {
         input: ['text'],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         reasoning: false,
-        contextWindow: TEST_CONTEXT_WINDOW,
+        contextWindow,
         maxTokens: 8192,
       },
     }) as unknown as Parameters<typeof modelRuntime.registerProvider>[1],
@@ -264,8 +274,8 @@ async function createEvalSession(options: {
   const settingsManager = pi.SettingsManager.inMemory({
     compaction: {
       enabled: true,
-      reserveTokens: TEST_RESERVE_TOKENS,
-      keepRecentTokens: TEST_KEEP_RECENT_TOKENS,
+      reserveTokens,
+      keepRecentTokens,
     },
     retry: { enabled: false, maxRetries: 0 },
   })
@@ -293,6 +303,11 @@ async function createEvalSession(options: {
     tools: ['read', 'write'],
     customTools,
   })
+  if (options.guard !== false && process.env.NIOMA_EVAL_NO_COMPACTION_GUARD !== '1') {
+    created.session.agent.streamFunction = wrapCompactionStream(created.session.agent.streamFunction, {
+      onRejected: ({ issue }) => options.onGuardRejected?.(issue),
+    })
+  }
   return {
     session: created.session,
     sessionManager,
@@ -411,7 +426,23 @@ interface CaseSpec {
   projectFiles?: Record<string, string>
   turns: Array<{ user: string; assistant: string; toolResult?: string; toolName?: string; toolArgs?: Record<string, unknown> }>
   markers: string[]
-  summaryBehavior?: 'echo' | 'error' | 'empty' | 'hang'
+  summaryBehavior?:
+    | 'echo'
+    | 'error'
+    | 'empty'
+    | 'whitespace'
+    | 'newline'
+    | 'separators'
+    | 'fileops'
+    | 'headings'
+    | 'short'
+    | 'long'
+    | 'hang'
+  /** 按摘要请求序号返回指定文本（优先于 summaryBehavior）。 */
+  summaryTexts?: string[]
+  contextWindow?: number
+  reserveTokens?: number
+  keepRecentTokens?: number
   onNormal?: (args: {
     bodyText: string
     normalCount: number
@@ -455,8 +486,51 @@ async function runCase(spec: CaseSpec): Promise<CaseRuntimeResult> {
       if (spec.summaryBehavior === 'error') {
         return { type: 'error', status: 500, message: 'mock summary failure' }
       }
+      const summaryCallIndex = state.summaryRequests.length - 1
+      const forcedText = spec.summaryTexts?.[summaryCallIndex]
+      if (forcedText !== undefined) {
+        return { type: 'text', text: forcedText }
+      }
       if (spec.summaryBehavior === 'empty') {
         return { type: 'text', text: '' }
+      }
+      if (spec.summaryBehavior === 'whitespace') {
+        return { type: 'text', text: '   \n\t  ' }
+      }
+      if (spec.summaryBehavior === 'newline') {
+        return { type: 'text', text: '\n\n\n' }
+      }
+      if (spec.summaryBehavior === 'separators') {
+        return { type: 'text', text: '---\n\n---\n***' }
+      }
+      if (spec.summaryBehavior === 'fileops') {
+        return {
+          type: 'text',
+          text: '<read-files>\nsrc/a.txt\nsrc/b.txt\n</read-files>\n\n<modified-files>\nsrc/a.txt\n</modified-files>',
+        }
+      }
+      if (spec.summaryBehavior === 'headings') {
+        return {
+          type: 'text',
+          text: [
+            '## Goal',
+            '## Constraints & Preferences',
+            '- (none)',
+            '## Progress',
+            '### Done',
+            '- [ ]',
+            '### In Progress',
+            '- [ ] [Current work]',
+            '## Key Decisions',
+            '## Next Steps',
+            '1. [Ordered list of what should happen next]',
+            '## Critical Context',
+            '- (none)',
+          ].join('\n'),
+        }
+      }
+      if (spec.summaryBehavior === 'short') {
+        return { type: 'text', text: '继续执行当前任务，保留用户最新约束。' }
       }
       if (spec.summaryBehavior === 'hang') {
         await new Promise((resolve) => setTimeout(resolve, 15_000))
@@ -476,6 +550,9 @@ async function runCase(spec: CaseSpec): Promise<CaseRuntimeResult> {
         '## Next Steps',
         '1. 继续执行摘要中保留的约束与目标。',
       ]
+      if (spec.summaryBehavior === 'long') {
+        lines.push('## Critical Context', ...found.map((marker) => `- 关键约束：${marker}`), '补充上下文：' + '合成背景信息。'.repeat(80))
+      }
       return { type: 'text', text: lines.join('\n') }
     }
     state.normalRequests.push({ index: ctx.index, bodyText: ctx.bodyText, body: ctx.body })
@@ -492,8 +569,13 @@ async function runCase(spec: CaseSpec): Promise<CaseRuntimeResult> {
   const handle = await createEvalSession({
     projectFiles: spec.projectFiles,
     responder,
+    contextWindow: spec.contextWindow,
+    reserveTokens: spec.reserveTokens,
+    keepRecentTokens: spec.keepRecentTokens,
   })
   const checks: Check[] = []
+  const INVALID_SUMMARY_BEHAVIORS = new Set(['empty', 'whitespace', 'newline', 'separators', 'fileops', 'headings'])
+  let shouldContinue = false
   try {
     await spec.beforeCompaction?.(handle)
     appendSyntheticHistory(handle.sessionManager, spec.turns)
@@ -540,29 +622,29 @@ async function runCase(spec: CaseSpec): Promise<CaseRuntimeResult> {
           passed: !compacted && compactError !== null && entries.length === 0 && fileNow === originalEntriesJsonl,
           detail: `compacted=${compacted} error=${compactError ?? '无'} entries=${entries.length} fileUnchanged=${fileNow === originalEntriesJsonl}`,
         })
-      } else if (spec.summaryBehavior === 'empty') {
+      } else if (INVALID_SUMMARY_BEHAVIORS.has(spec.summaryBehavior ?? '')) {
         const entries = compactionEntriesOf(handle.sessionManager)
         const fileNow = originalSessionFile ? readFileSync(originalSessionFile, 'utf8') : ''
-        const originalStillReadable = originalEntriesJsonl.length > 0 && fileNow.includes(originalEntriesJsonl.trim())
-        // Pi SDK 允许空摘要写入压缩记录；记录真实行为并验证原始日志未被删除。
+        const fileUnchanged = fileNow === originalEntriesJsonl
+        const projection = handle.sessionManager.buildSessionProjection()
+        const projectionText = JSON.stringify(projection.messages)
+        const projectionMarkersPresent = spec.markers.every((marker) => projectionText.includes(marker))
+        const guardRejected = compactError !== null && /Compaction summary rejected/i.test(compactError)
         checks.push({
-          id: `${spec.id}-empty-summary`,
-          title: '摘要返回空内容：不丢失原始会话日志（记录 SDK 实际行为）',
-          passed: originalStillReadable && (compacted ? entries.length > 0 : true),
-          detail: `compacted=${compacted} compactionEntries=${entries.length} originalLogStillReadable=${originalStillReadable}`,
+          id: `${spec.id}-summary-rejected`,
+          title: '无效摘要（空/空白/脚手架/仅文件列表）被拒绝：不写入压缩记录、原始日志不变',
+          passed: !compacted && entries.length === 0 && fileUnchanged && guardRejected,
+          detail: `behavior=${spec.summaryBehavior} compacted=${compacted} entries=${entries.length} fileUnchanged=${fileUnchanged} guardRejected=${guardRejected} error=${compactError ?? '无'}`,
         })
-        if (compacted) {
-          // 模型返回空文本；Pi 的 compact() 仍可能拼接分轮脚手架与文件操作列表。
-          // 判定“无叙述性摘要”的证据：摘要里没有任何合成对话标记。
-          const narrativeEmpty = entries.every(
-            (entry) => !spec.markers.some((marker) => entry.summary.includes(marker)),
-          )
-          checks.push({
-            id: `${spec.id}-empty-summary-behavior`,
-            title: '空摘要被 SDK 接受并写入压缩记录（仅剩文件操作列表；残留风险：活动上下文缺少语义摘要）',
-            passed: narrativeEmpty,
-            detail: `summaryLengths=${entries.map((entry) => entry.summary.length).join(',')} narrativeEmpty=${narrativeEmpty} preview=${JSON.stringify(entries.map((entry) => entry.summary.slice(0, 160)))}`,
-          })
+        checks.push({
+          id: `${spec.id}-active-context-preserved`,
+          title: '失败后活动投影仍保留原始会话消息与用户约束',
+          passed: projectionMarkersPresent,
+          detail: `markers=${spec.markers.filter((marker) => projectionText.includes(marker)).join(',')} messages=${projection.messages.length}`,
+        })
+        // 失败后允许继续同一会话（请求必须仍带原历史，而不是只剩脚手架摘要）。
+        if ((spec.afterCompactionPrompts?.length ?? 0) > 0) {
+          shouldContinue = true
         }
       } else {
         checks.push({
@@ -575,8 +657,8 @@ async function runCase(spec: CaseSpec): Promise<CaseRuntimeResult> {
         })
       }
 
-      // 压缩后继续下一轮（真正向 mock Provider 发起重建后的请求）。
-      if (compacted && (spec.afterCompactionPrompts?.length ?? 0) > 0) {
+      // 压缩成功或失败后继续下一轮（真正向 mock Provider 发起请求）。
+      if ((compacted || shouldContinue) && (spec.afterCompactionPrompts?.length ?? 0) > 0) {
         if (spec.reopenAfterCompaction) {
           // 重新从持久化文件打开，验证重启恢复路径。
           const reopenedManager = pi.SessionManager.open(
@@ -820,11 +902,24 @@ async function runFailureCase(): Promise<CaseRuntimeResult> {
 async function runEmptySummaryCase(): Promise<CaseRuntimeResult> {
   const spec: CaseSpec = {
     id: 'C2-empty',
-    title: '异常恢复：摘要返回空内容',
+    title: '异常恢复：摘要返回空内容（拒绝提交并保留活动上下文）',
     projectFiles: { 'notes/session.txt': '合成会话文件。' },
     turns: makeFillerTurns(16, { firstUser: `${SUBAGENT_MARKER_PREFIX}EMPTY_CASE_START` }),
     markers: [`${SUBAGENT_MARKER_PREFIX}EMPTY_CASE_START`],
     summaryBehavior: 'empty',
+    afterCompactionPrompts: ['压缩失败后继续当前任务。'],
+    postChecks: (state) => [
+      {
+        id: 'C2-empty-continue-request',
+        title: '空摘要被拒后下一轮请求仍包含原始历史约束，而非空洞摘要',
+        passed: state.normalRequests.some(
+          (request) =>
+            request.bodyText.includes(`${SUBAGENT_MARKER_PREFIX}EMPTY_CASE_START`) &&
+            !request.bodyText.includes('<read-files>\nsrc/a.txt\nsrc/b.txt'),
+        ),
+        detail: `normalRequests=${state.normalRequests.length} markersFound=${state.normalRequests.some((r) => r.bodyText.includes(`${SUBAGENT_MARKER_PREFIX}EMPTY_CASE_START`))}`,
+      },
+    ],
   }
   return runCase(spec)
 }
@@ -853,15 +948,15 @@ async function runC2a(): Promise<CaseRuntimeResult> {
       return turns
     })(),
     markers,
-    onNormal: ({ bodyText, normalCount }) => {
+    onNormal: ({ bodyText, normalCount, state }) => {
       if (normalCount === 1) {
         const hasCorrection = bodyText.includes(markers[1]) && bodyText.includes(markers[2])
-        return {
-          type: 'text',
-          text: hasCorrection
-            ? '机制继续：按 Bun 约束执行，不调用 npm。'
-            : '机制检测：摘要中缺少 Bun 纠正标记。',
-        }
+        const controlled = hasCorrection
+          ? { packageManager: 'bun', testCommand: 'bun test' }
+          : { packageManager: 'npm', testCommand: 'npm test' }
+        state.state.c2aControlledAnswer = JSON.stringify(controlled)
+        state.state.c2aNextRequestHadCorrection = hasCorrection
+        return { type: 'text', text: JSON.stringify(controlled) }
       }
       return { type: 'text', text: '收到。' }
     },
@@ -869,12 +964,34 @@ async function runC2a(): Promise<CaseRuntimeResult> {
     postChecks: (state) => {
       const summaryText = state.summaryRequests.map((request) => request.bodyText).join('\n')
       const firstNormal = state.normalRequests[0]?.bodyText ?? ''
+      const controlledRaw = typeof state.state.c2aControlledAnswer === 'string' ? state.state.c2aControlledAnswer : ''
+      let controlled: { packageManager?: string; testCommand?: string } = {}
+      try {
+        controlled = JSON.parse(controlledRaw) as { packageManager?: string; testCommand?: string }
+      } catch {
+        controlled = {}
+      }
       return [
         {
           id: 'C2a-correction-in-summary-input',
           title: '摘要请求输入包含早期指令与后续 Bun 纠正',
           passed: summaryText.includes(markers[0]) && summaryText.includes(markers[1]) && summaryText.includes(markers[2]),
           detail: `found=${markers.filter((marker) => summaryText.includes(marker)).join(',')}`,
+        },
+        {
+          id: 'C2a-raw-log-keeps-original-constraint',
+          title: '原始用户约束与后续纠正存在于持久化会话日志',
+          passed:
+            state.summaryRequests.length > 0 &&
+            summaryText.includes(markers[0]) &&
+            summaryText.includes(markers[1]),
+          detail: `originalConstraintSeen=${summaryText.includes(markers[0])} correctionSeen=${summaryText.includes(markers[1])}`,
+        },
+        {
+          id: 'C2a-controlled-behavior-answer',
+          title: '压缩后行为验收：受控 JSON 返回 packageManager=bun 且 testCommand=bun test',
+          passed: controlled.packageManager === 'bun' && controlled.testCommand === 'bun test',
+          detail: `answer=${controlledRaw || '无'}`,
         },
         {
           id: 'C2a-correction-in-next-request',
@@ -902,6 +1019,12 @@ async function runC2a(): Promise<CaseRuntimeResult> {
       summaryRecordMarkers.includes(markers[1]) &&
       summaryRecordMarkers.includes(markers[2]),
     detail: `recordMarkers=${summaryRecordMarkers.join(',')}`,
+  })
+  result.checks.push({
+    id: 'C2a-cancelled-npm-not-active',
+    title: '已取消的 npm 目标未成为压缩后行为结果（受控答案不是 npm/npm test）',
+    passed: !result.checks.some((check) => check.id === 'C2a-controlled-behavior-answer' && !check.passed),
+    detail: '见 C2a-controlled-behavior-answer',
   })
   return result
 }
@@ -1446,6 +1569,673 @@ async function runForkAndRewindCase(): Promise<CaseRuntimeResult> {
   }
 }
 
+async function runInvalidVariantCase(
+  id: string,
+  behavior: 'empty' | 'whitespace' | 'newline' | 'separators' | 'fileops' | 'headings',
+  title: string,
+): Promise<CaseRuntimeResult> {
+  const marker = `${SUBAGENT_MARKER_PREFIX}${id.replace(/[^A-Za-z0-9]/g, '_').toUpperCase()}_KEEP`
+  const spec: CaseSpec = {
+    id,
+    title,
+    projectFiles: { 'notes/session.txt': '合成会话文件。' },
+    turns: makeFillerTurns(18, { firstUser: `原始任务约束：${marker}，不得丢失。`, lastUser: '继续当前任务。' }),
+    markers: [marker],
+    summaryBehavior: behavior,
+    afterCompactionPrompts: ['压缩失败后继续执行当前任务。'],
+    postChecks: (state) => {
+      const next = state.normalRequests[0]?.bodyText ?? ''
+      return [
+        {
+          id: `${id}-continue-preserves-original`,
+          title: '拒绝无效摘要后，继续请求仍包含原始任务约束且未注入压缩失败摘要',
+          passed: next.includes(marker) && !next.includes('<read-files>\\nsrc/a.txt'),
+          detail: `normalRequests=${state.normalRequests.length} markerFound=${next.includes(marker)}`,
+        },
+      ]
+    },
+    notes: [`无效摘要形态：${behavior}`],
+  }
+  return runCase(spec)
+}
+
+async function runValidShortSummaryCase(): Promise<CaseRuntimeResult> {
+  const marker = `${SUBAGENT_MARKER_PREFIX}SHORT_SUMMARY_KEEP`
+  const spec: CaseSpec = {
+    id: 'C2-valid-short',
+    title: '正常短摘要：简短但含语义的摘要仍被接受',
+    projectFiles: { 'notes/session.txt': '合成会话文件。' },
+    turns: makeFillerTurns(16, { firstUser: `保护短摘要：${marker}`, toolChars: 600 }),
+    markers: [marker],
+    summaryBehavior: 'short',
+    afterCompactionPrompts: ['继续执行。'],
+    postChecks: (state) => {
+      const next = state.normalRequests[0]?.bodyText ?? ''
+      return [
+        {
+          id: 'C2-valid-short-next-request',
+          title: '短摘要进入压缩后下一轮请求',
+          passed: next.includes('继续执行当前任务，保留用户最新约束。'),
+          detail: `normalRequests=${state.normalRequests.length}`,
+        },
+      ]
+    },
+    notes: ['简短但含实际语义的摘要不得被长度阈值误伤。'],
+  }
+  const result = await runCase(spec)
+  result.checks.push({
+    id: 'C2-valid-short-record',
+    title: '短摘要成功写入压缩记录',
+    passed: result.compactionRecords.length === 1 && result.compactionRecords[0]!.summaryCharacters > 10,
+    detail: `entries=${result.compactionRecords.length} summaryChars=${result.compactionRecords[0]?.summaryCharacters ?? 0}`,
+  })
+  return result
+}
+
+async function runValidLongSummaryCase(): Promise<CaseRuntimeResult> {
+  const marker = `${SUBAGENT_MARKER_PREFIX}LONG_SUMMARY_KEEP`
+  const spec: CaseSpec = {
+    id: 'C2-valid-long',
+    title: '正常长摘要：结构化长摘要正常写入并重建上下文',
+    projectFiles: { 'notes/session.txt': '合成会话文件。' },
+    turns: makeFillerTurns(16, { firstUser: `保护长摘要：${marker}`, toolChars: 600 }),
+    markers: [marker],
+    summaryBehavior: 'long',
+    afterCompactionPrompts: ['继续执行。'],
+    postChecks: (state) => {
+      const next = state.normalRequests[0]?.bodyText ?? ''
+      return [
+        {
+          id: 'C2-valid-long-next-request',
+          title: '长摘要进入压缩后下一轮请求并保留约束标记',
+          passed: next.includes(marker),
+          detail: `normalRequests=${state.normalRequests.length}`,
+        },
+      ]
+    },
+  }
+  const result = await runCase(spec)
+  result.checks.push({
+    id: 'C2-valid-long-record',
+    title: '长摘要成功写入压缩记录且包含关键约束',
+    passed:
+      result.compactionRecords.length === 1 &&
+      result.compactionRecords[0]!.summaryCharacters > 400 &&
+      result.compactionRecords[0]!.summaryMarkerHits.includes(marker),
+    detail: `entries=${result.compactionRecords.length} summaryChars=${result.compactionRecords[0]?.summaryCharacters ?? 0}`,
+  })
+  return result
+}
+
+async function runSecondEmptyAfterValidCase(): Promise<CaseRuntimeResult> {
+  const marker1 = `${SUBAGENT_MARKER_PREFIX}C2G_FIRST_VALID`
+  const marker2 = `${SUBAGENT_MARKER_PREFIX}C2G_LATEST_AFTER`
+  const modelState = { phase: 1, summaryCalls: 0, normalCalls: 0, summaryRequests: [] as string[], normalRequests: [] as string[] }
+  const handle = await createEvalSession({
+    projectFiles: { 'notes/session.txt': 'C2G_SESSION\n' },
+    responder: async (ctx) => {
+      if (isSummaryRequest(ctx)) {
+        modelState.summaryRequests.push(ctx.bodyText)
+        modelState.summaryCalls += 1
+        if (modelState.phase === 1) {
+          const found = [marker1, marker2].filter((m) => ctx.bodyText.includes(m))
+          return {
+            type: 'text',
+            text: `## Goal\n- 保留第一次有效摘要：${marker1}\n## Constraints & Preferences\n${found.map((m) => `- ${m}`).join('\n') || '- 后续继续任务'}\n## Next Steps\n1. 继续。`,
+          }
+        }
+        return { type: 'text', text: '' }
+      }
+      modelState.normalRequests.push(ctx.bodyText)
+      modelState.normalCalls += 1
+      return { type: 'text', text: '收到，继续当前任务。' }
+    },
+  })
+  const checks: Check[] = []
+  try {
+    appendSyntheticHistory(
+      handle.sessionManager,
+      makeFillerTurns(16, {
+        firstUser: `第一次有效任务：${marker1}`,
+        lastUser: '准备第一次压缩。',
+        toolChars: 600,
+      }),
+    )
+    await handle.session.compact()
+    const firstEntries = compactionEntriesOf(handle.sessionManager)
+    const firstSummary = firstEntries[0]?.summary ?? ''
+    const sessionFile = handle.sessionManager.getSessionFile() ?? ''
+    const afterFirstLog = readFileSync(sessionFile, 'utf8')
+    checks.push({
+      id: 'C2g-first-compaction-valid',
+      title: '第一次正常摘要成功写入压缩记录',
+      passed: firstEntries.length === 1 && firstSummary.includes(marker1),
+      detail: `entries=${firstEntries.length} summaryHasFirst=${firstSummary.includes(marker1)}`,
+    })
+
+    // 追加新历史与最新用户指令，再进行第二次压缩（摘要模型返回空）。
+    appendSyntheticHistory(
+      handle.sessionManager,
+      makeFillerTurns(12, {
+        firstUser: `第二次压缩前的新目标：${marker2}`,
+        lastUser: `最新有效指令：${marker2}，必须保留。`,
+        toolChars: 600,
+      }),
+    )
+    const beforeSecondLog = readFileSync(sessionFile, 'utf8')
+    modelState.phase = 2
+    let secondError: string | null = null
+    try {
+      await handle.session.compact()
+    } catch (error) {
+      secondError = error instanceof Error ? error.message : String(error)
+    }
+    const entriesAfterSecond = compactionEntriesOf(handle.sessionManager)
+    const afterSecondLog = readFileSync(sessionFile, 'utf8')
+    const projectionText = JSON.stringify(handle.sessionManager.buildSessionProjection().messages)
+    checks.push({
+      id: 'C2g-second-empty-rejected',
+      title: '第二次摘要返回空：拒绝提交新压缩记录，保留第一次有效摘要',
+      passed:
+        secondError !== null &&
+        /Compaction summary rejected/i.test(secondError) &&
+        entriesAfterSecond.length === 1 &&
+        entriesAfterSecond[0]!.summary === firstSummary,
+      detail: `error=${secondError ?? '无'} entries=${entriesAfterSecond.length} firstSummaryUnchanged=${entriesAfterSecond[0]?.summary === firstSummary}`,
+    })
+    checks.push({
+      id: 'C2g-context-and-log-preserved',
+      title: '第二次失败后原始日志追加内容完整，活动投影保留最新有效指令',
+      passed:
+        afterSecondLog.startsWith(beforeSecondLog) &&
+        afterSecondLog.includes(marker1) &&
+        projectionText.includes(marker1) &&
+        projectionText.includes(marker2),
+      detail: `logAppendOnly=${afterSecondLog.startsWith(beforeSecondLog)} marker1=${projectionText.includes(marker1)} marker2=${projectionText.includes(marker2)}`,
+    })
+    await handle.session.prompt('继续完成最新有效任务。')
+    const lastRequest = modelState.normalRequests[modelState.normalRequests.length - 1] ?? ''
+    checks.push({
+      id: 'C2g-next-request-keeps-latest',
+      title: '第二次压缩失败后继续对话：请求仍保留第一次有效摘要与最新指令',
+      passed: lastRequest.includes(marker1) && lastRequest.includes(marker2),
+      detail: `normalRequests=${modelState.normalRequests.length}`,
+    })
+    const projection = handle.sessionManager.buildSessionProjection()
+    const pairs = validateToolPairs(projection.messages)
+    checks.push({
+      id: 'C2g-tool-pairs',
+      title: '两次压缩尝试后活动投影保持工具调用与结果配对',
+      passed: pairs.paired,
+      detail: `paired=${pairs.paired} orphanResults=${pairs.orphanResults} orphanCalls=${pairs.orphanCalls}`,
+    })
+    return {
+      id: 'C2g',
+      title: '异常恢复：首次摘要有效、第二次返回空摘要',
+      mechanismValidationOnly: true,
+      checks,
+      summaryRequests: modelState.summaryRequests.map((bodyText, index) => ({
+        index,
+        requestCharacters: bodyText.length,
+        markersFound: [marker1, marker2].filter((marker) => bodyText.includes(marker)),
+        previousSummaryIncluded: bodyText.includes('<previous-summary>'),
+      })),
+      compactionRecords: entriesAfterSecond.map((entry) => ({
+        id: entry.id,
+        type: entry.type,
+        summaryCharacters: entry.summary.length,
+        summaryMarkerHits: [marker1, marker2].filter((marker) => entry.summary.includes(marker)),
+        firstKeptEntryId: entry.firstKeptEntryId,
+        tokensBefore: entry.tokensBefore,
+        tokensAfter: null,
+        parentId: entry.parentId,
+      })),
+      projection: {
+        entries: projection.entries.length,
+        messages: projection.messages.length,
+        compactionSummaries: projection.messages.filter((message) => JSON.stringify(message).includes(marker1)).length,
+        toolCallResultsPaired: pairs.paired,
+        orphanToolResults: pairs.orphanResults,
+        orphanToolCalls: pairs.orphanCalls,
+        activeCharacters: JSON.stringify(projection.messages).length,
+      },
+      postCompactionRequests: modelState.normalRequests.map((bodyText, index) => ({
+        index,
+        requestCharacters: bodyText.length,
+        systemCharacters: 0,
+        userCharacters: 0,
+        hasCompactionSummaryMarker: bodyText.includes(marker1),
+        markerHits: [marker1, marker2].filter((marker) => bodyText.includes(marker)),
+        longestZRun: 0,
+        toolCalls: [],
+        responseTextPreview: '',
+      })),
+      files: {},
+      notes: ['验证第二次空摘要不会覆盖第一次有效摘要，也不丢弃新历史。'],
+    }
+  } finally {
+    handle.cleanup()
+  }
+}
+
+async function runAutoThresholdCase(): Promise<CaseRuntimeResult> {
+  const marker = `${SUBAGENT_MARKER_PREFIX}C2H_AUTO_KEEP`
+  const latest = `${SUBAGENT_MARKER_PREFIX}C2H_LATEST_USER`
+  const events: Array<{ type: string; reason?: string; error?: string }> = []
+  const requestState = {
+    summaryRequests: [] as string[],
+    normalRequests: [] as string[],
+    toolCalls: 0,
+    taskPromptSent: false,
+  }
+  const handle = await createEvalSession({
+    contextWindow: 4096,
+    reserveTokens: 512,
+    keepRecentTokens: 300,
+    projectFiles: { 'src/auto.txt': 'AUTO_BASE\n' },
+    responder: async (ctx) => {
+      if (isSummaryRequest(ctx)) {
+        requestState.summaryRequests.push(ctx.bodyText)
+        return {
+          type: 'text',
+          text: `## Goal\n- 自动压缩保留任务目标（${marker}）\n## Constraints & Preferences\n- 最新用户指令：${latest}\n## Progress\n### Done\n- [x] 早期工作已完成\n## Next Steps\n1. 写入 src/auto.txt 并汇报。`,
+        }
+      }
+      requestState.normalRequests.push(ctx.bodyText)
+      // 自动压缩发生后，任务继续并只执行一次写入（验证任务接续，且历史副作用不被重复执行）。
+      if (
+        requestState.taskPromptSent &&
+        requestState.toolCalls === 0 &&
+        requestState.summaryRequests.length > 0
+      ) {
+        requestState.toolCalls += 1
+        return {
+          type: 'tool_calls',
+          calls: [{ name: 'write', arguments: { path: 'src/auto.txt', content: 'AUTO_DONE_BY_C2H\n' } }],
+        }
+      }
+      return { type: 'text', text: `继续记录进展（${marker}）。` }
+    },
+  })
+  const checks: Check[] = []
+  try {
+    handle.session.subscribe((event) => {
+      if (event.type === 'compaction_start') events.push({ type: 'compaction_start', reason: event.reason })
+      if (event.type === 'compaction_end') {
+        events.push({
+          type: 'compaction_end',
+          reason: event.reason,
+          ...(event.errorMessage ? { error: event.errorMessage } : {}),
+        })
+      }
+    })
+    // 通过真实 session.prompt 连续执行合成任务，直到达到测试窗口阈值由 SDK 自动触发压缩。
+    await handle.session.prompt(`第一轮任务目标（${marker}），继续当前任务。`)
+    let turns = 1
+    while (
+      !events.some((event) => event.type === 'compaction_start' && event.reason === 'threshold') &&
+      turns < 12
+    ) {
+      turns += 1
+      const chunk = '合成进展记录。'.repeat(120)
+      await handle.session.prompt(`${latest}（第 ${turns} 轮）：${chunk}`)
+    }
+    const autoStart = events.find((event) => event.type === 'compaction_start' && event.reason === 'threshold')
+    const autoEnd = events.find((event) => event.type === 'compaction_end' && event.reason === 'threshold')
+    const entries = compactionEntriesOf(handle.sessionManager)
+    // 自动压缩后继续执行独立任务验收（写入文件并汇报）。
+    if (autoStart && autoEnd && !autoEnd.error) {
+      requestState.taskPromptSent = true
+      await handle.session.prompt(`继续执行当前任务：写入 src/auto.txt（保留 ${latest}）。`)
+    }
+    const projection = handle.sessionManager.buildSessionProjection()
+    const pairs = validateToolPairs(projection.messages)
+    const autoText = readFileSync(join(handle.projectDir, 'src/auto.txt'), 'utf8')
+    const lastRequest = requestState.normalRequests[requestState.normalRequests.length - 1] ?? ''
+    checks.push({
+      id: 'C2h-auto-triggered',
+      title: '真实 Pi SDK 自动阈值压缩被触发（非手动 compact 调用）',
+      passed: autoStart !== undefined && autoEnd !== undefined && !autoEnd.error && entries.length === 1,
+      detail: `triggerTurns=${turns} events=${JSON.stringify(events)} entries=${entries.length}`,
+    })
+    checks.push({
+      id: 'C2h-summary-request-and-record',
+      title: '自动压缩调用摘要模型并写入含语义的压缩记录',
+      passed:
+        requestState.summaryRequests.length === 1 &&
+        entries.length === 1 &&
+        entries[0]!.summary.includes(marker) &&
+        entries[0]!.summary.includes(latest),
+      detail: `summaryRequests=${requestState.summaryRequests.length} summaryChars=${entries[0]?.summary.length ?? 0}`,
+    })
+    checks.push({
+      id: 'C2h-task-continues',
+      title: '自动压缩后任务继续执行：写入完成且请求保留目标与最新指令',
+      passed:
+        autoText === 'AUTO_DONE_BY_C2H\n' &&
+        requestState.toolCalls === 1 &&
+        lastRequest.includes(latest),
+      detail: `toolCalls=${requestState.toolCalls} file=${JSON.stringify(autoText)} lastRequestHasLatest=${lastRequest.includes(latest)}`,
+    })
+    checks.push({
+      id: 'C2h-no-loop',
+      title: '自动压缩没有形成循环：摘要请求与压缩记录各一次',
+      passed: requestState.summaryRequests.length <= 1 && entries.length <= 1,
+      detail: `summaryRequests=${requestState.summaryRequests.length} entries=${entries.length}`,
+    })
+    checks.push({
+      id: 'C2h-tool-pairs-and-user-once',
+      title: '自动压缩后工具调用配对完整、当前任务消息不重复',
+      passed:
+        pairs.paired &&
+        (lastRequest.match(new RegExp('继续执行当前任务：写入', 'g'))?.length ?? 0) <= 1,
+      detail: `paired=${pairs.paired} orphanResults=${pairs.orphanResults} orphanCalls=${pairs.orphanCalls}`,
+    })
+    return {
+      id: 'C2h',
+      title: '自动阈值压缩：真实 SDK 自动触发、任务接续与无循环',
+      mechanismValidationOnly: true,
+      checks,
+      summaryRequests: requestState.summaryRequests.map((bodyText, index) => ({
+        index,
+        requestCharacters: bodyText.length,
+        markersFound: [marker, latest].filter((m) => bodyText.includes(m)),
+        previousSummaryIncluded: bodyText.includes('<previous-summary>'),
+      })),
+      compactionRecords: entries.map((entry) => ({
+        id: entry.id,
+        type: entry.type,
+        summaryCharacters: entry.summary.length,
+        summaryMarkerHits: [marker, latest].filter((m) => entry.summary.includes(m)),
+        firstKeptEntryId: entry.firstKeptEntryId,
+        tokensBefore: entry.tokensBefore,
+        tokensAfter: null,
+        parentId: entry.parentId,
+      })),
+      projection: {
+        entries: projection.entries.length,
+        messages: projection.messages.length,
+        compactionSummaries: projection.messages.filter((message) => JSON.stringify(message).includes(marker)).length,
+        toolCallResultsPaired: pairs.paired,
+        orphanToolResults: pairs.orphanResults,
+        orphanToolCalls: pairs.orphanCalls,
+        activeCharacters: JSON.stringify(projection.messages).length,
+      },
+      postCompactionRequests: requestState.normalRequests.slice(-3).map((bodyText, index) => ({
+        index,
+        requestCharacters: bodyText.length,
+        systemCharacters: 0,
+        userCharacters: 0,
+        hasCompactionSummaryMarker: bodyText.includes(marker),
+        markerHits: [marker, latest].filter((m) => bodyText.includes(m)),
+        longestZRun: 0,
+        toolCalls: [],
+        responseTextPreview: '',
+      })),
+      files: { 'src/auto.txt': autoText },
+      notes: ['小窗口仅用于测试隔离 Session；不修改生产默认上下文窗口。'],
+    }
+  } finally {
+    handle.cleanup()
+  }
+}
+
+async function runAutoThresholdFailureCase(): Promise<CaseRuntimeResult> {
+  const marker = `${SUBAGENT_MARKER_PREFIX}C2H_FAIL_KEEP`
+  const requestState = { summaryRequests: 0, normalRequests: [] as string[], events: [] as string[] }
+  const handle = await createEvalSession({
+    contextWindow: 4096,
+    reserveTokens: 512,
+    keepRecentTokens: 300,
+    projectFiles: { 'src/auto.txt': 'AUTO_FAIL_BASE\n' },
+    responder: async (ctx) => {
+      if (isSummaryRequest(ctx)) {
+        requestState.summaryRequests += 1
+        return { type: 'text', text: '' }
+      }
+      requestState.normalRequests.push(ctx.bodyText)
+      return { type: 'text', text: '继续使用原历史执行。' }
+    },
+  })
+  const checks: Check[] = []
+  try {
+    handle.session.subscribe((event) => {
+      if (event.type === 'compaction_start') requestState.events.push(`start:${event.reason}`)
+      if (event.type === 'compaction_end') requestState.events.push(`end:${event.reason}:${event.errorMessage ?? 'ok'}`)
+    })
+    await handle.session.prompt(`自动压缩失败保护：${marker}`)
+    let turns = 1
+    // 连续多轮：自动阈值持续超限；空摘要被拒后保留原历史，连续失败达到上限后短路，不再无限调用摘要模型。
+    while (requestState.summaryRequests === 0 && turns < 12) {
+      turns += 1
+      const chunk = '合成进展记录。'.repeat(120)
+      await handle.session.prompt(`继续执行第 ${turns} 轮：${chunk}`)
+    }
+    for (let index = 0; index < 3; index += 1) {
+      const chunk = '合成进展记录。'.repeat(120)
+      await handle.session.prompt(`失败后继续第 ${index + 1} 轮：${chunk}`)
+    }
+    const entries = compactionEntriesOf(handle.sessionManager)
+    const projection = handle.sessionManager.buildSessionProjection()
+    const projectionText = JSON.stringify(projection.messages)
+    const lastRequest = requestState.normalRequests[requestState.normalRequests.length - 1] ?? ''
+    checks.push({
+      id: 'C2h-fail-no-record',
+      title: '自动阈值压缩失败不写入空摘要记录，原活动历史保留',
+      passed: entries.length === 0 && projectionText.includes(marker),
+      detail: `entries=${entries.length} markerKept=${projectionText.includes(marker)} events=${JSON.stringify(requestState.events)}`,
+    })
+    checks.push({
+      id: 'C2h-fail-bounded-calls',
+      title: '自动压缩失败后有限重试并短路，不产生无限摘要调用',
+      passed:
+        requestState.summaryRequests >= 1 &&
+        requestState.summaryRequests <= 2 &&
+        requestState.normalRequests.length >= 2,
+      detail: `summaryRequests=${requestState.summaryRequests} normalRequests=${requestState.normalRequests.length}`,
+    })
+    checks.push({
+      id: 'C2h-fail-history-still-served',
+      title: '失败后继续对话仍发送原始历史（含首轮任务标记）',
+      passed: lastRequest.includes(marker),
+      detail: `lastRequestHasMarker=${lastRequest.includes(marker)}`,
+    })
+    return {
+      id: 'C2h-failure',
+      title: '自动阈值压缩失败：不丢原历史、有限调用、无无限循环',
+      mechanismValidationOnly: true,
+      checks,
+      summaryRequests: [],
+      compactionRecords: [],
+      projection: {
+        entries: projection.entries.length,
+        messages: projection.messages.length,
+        compactionSummaries: 0,
+        toolCallResultsPaired: validateToolPairs(projection.messages).paired,
+        orphanToolResults: 0,
+        orphanToolCalls: 0,
+        activeCharacters: projectionText.length,
+      },
+      postCompactionRequests: [],
+      files: {},
+      notes: ['验证自动阈值路径的空摘要保护；circuit breaker 上限为连续 2 次无效摘要。'],
+    }
+  } finally {
+    handle.cleanup()
+  }
+}
+
+async function runFailedCompactionRestartCase(): Promise<CaseRuntimeResult> {
+  const marker = `${SUBAGENT_MARKER_PREFIX}C2I_RESTART_KEEP`
+  const requestState = { summaryCalls: 0, normalRequests: [] as string[] }
+  const handle = await createEvalSession({
+    projectFiles: { 'src/restart.txt': 'RESTART_BASE\n' },
+    responder: async (ctx) => {
+      if (isSummaryRequest(ctx)) {
+        requestState.summaryCalls += 1
+        if (requestState.summaryCalls === 1) return { type: 'text', text: '' }
+        return {
+          type: 'text',
+          text: `## Goal\n- 压缩失败后重启恢复任务：${marker}\n## Next Steps\n1. 继续当前任务。`,
+        }
+      }
+      requestState.normalRequests.push(ctx.bodyText)
+      return { type: 'text', text: '重启后继续任务。' }
+    },
+  })
+  const checks: Check[] = []
+  try {
+    appendSyntheticHistory(
+      handle.sessionManager,
+      makeFillerTurns(16, {
+        firstUser: `压缩失败后重启保护：${marker}`,
+        lastUser: '继续未完成任务。',
+        toolChars: 600,
+      }),
+    )
+    const sessionFile = handle.sessionManager.getSessionFile() ?? ''
+    const originalLog = readFileSync(sessionFile, 'utf8')
+    let failure: string | null = null
+    try {
+      await handle.session.compact()
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+    }
+    const entriesAfterFailure = compactionEntriesOf(handle.sessionManager).length
+    const logAfterFailure = readFileSync(sessionFile, 'utf8')
+    checks.push({
+      id: 'C2i-failure-before-restart',
+      title: '压缩失败时不提交记录、日志未被改写',
+      passed:
+        failure !== null &&
+        /Compaction summary rejected/i.test(failure) &&
+        entriesAfterFailure === 0 &&
+        logAfterFailure === originalLog,
+      detail: `failure=${failure ?? '无'} entries=${entriesAfterFailure} logUnchanged=${logAfterFailure === originalLog}`,
+    })
+
+    // 模拟应用重启：从持久化 JSONL 重新打开 SessionManager 与新 AgentSession。
+    const reopenedManager = pi.SessionManager.open(sessionFile, handle.sessionDir, handle.projectDir)
+    const settings2 = pi.SettingsManager.inMemory({
+      compaction: { enabled: true, reserveTokens: TEST_RESERVE_TOKENS, keepRecentTokens: TEST_KEEP_RECENT_TOKENS },
+      retry: { enabled: false, maxRetries: 0 },
+    })
+    const loader2 = new pi.DefaultResourceLoader({
+      cwd: handle.projectDir,
+      agentDir: handle.agentDir,
+      settingsManager: settings2,
+      appendSystemPrompt: [buildSystemPreamble(undefined, 'agent', false)],
+      noContextFiles: true,
+      noSkills: true,
+    })
+    await loader2.reload()
+    const runtime2 = await pi.ModelRuntime.create({
+      authPath: join(handle.agentDir, 'auth.json'),
+      modelsPath: null,
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+    })
+    runtime2.registerProvider(
+      EVAL_PROVIDER_ID,
+      buildProviderRegistration(handle.model, 'eval-local-key', {
+        known: {
+          id: EVAL_MODEL_ID,
+          name: EVAL_MODEL_ID,
+          api: 'openai-completions',
+          input: ['text'],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          reasoning: false,
+          contextWindow: TEST_CONTEXT_WINDOW,
+          maxTokens: 8192,
+        },
+      }) as unknown as Parameters<typeof runtime2.registerProvider>[1],
+    )
+    const reopened = await pi.createAgentSession({
+      model: handle.model,
+      modelRuntime: runtime2,
+      sessionManager: reopenedManager,
+      settingsManager: settings2,
+      resourceLoader: loader2,
+      cwd: handle.projectDir,
+      tools: ['read', 'write'],
+      customTools: [createGrantedReadTool([{ root: handle.projectDir, mode: 'write', source: 'project', grantedAt: Date.now() }], pi), handle.writeTool],
+    })
+    try {
+      reopened.session.agent.streamFunction = wrapCompactionStream(reopened.session.agent.streamFunction)
+      const reopenedProjection = reopenedManager.buildSessionProjection()
+      const reopenedText = JSON.stringify(reopenedProjection.messages)
+      checks.push({
+        id: 'C2i-reopen-history-restored',
+        title: '重启后原任务历史与工具结果完整恢复',
+        passed:
+          reopenedText.includes(marker) &&
+          validateToolPairs(reopenedProjection.messages).paired &&
+          compactionEntriesOf(reopenedManager).length === 0,
+        detail: `messages=${reopenedProjection.messages.length} markerKept=${reopenedText.includes(marker)}`,
+      })
+      await reopened.session.prompt('重启后继续当前任务。')
+      const afterRestartRequest = requestState.normalRequests[requestState.normalRequests.length - 1] ?? ''
+      checks.push({
+        id: 'C2i-restart-continue-request',
+        title: '重启后继续对话：请求包含原始任务标记',
+        passed: afterRestartRequest.includes(marker),
+        detail: `normalRequests=${requestState.normalRequests.length}`,
+      })
+      await reopened.session.compact()
+      const retryEntries = compactionEntriesOf(reopenedManager)
+      checks.push({
+        id: 'C2i-retry-compaction-succeeds',
+        title: '重启后再次正常压缩成功（有限重试）',
+        passed: retryEntries.length === 1 && retryEntries[0]!.summary.includes(marker),
+        detail: `entries=${retryEntries.length} summaryHasMarker=${retryEntries[0]?.summary.includes(marker) ?? false}`,
+      })
+      return {
+        id: 'C2i',
+        title: '异常恢复：压缩失败后重启应用并再次正常压缩',
+        mechanismValidationOnly: true,
+        checks,
+        summaryRequests: [],
+        compactionRecords: retryEntries.map((entry) => ({
+          id: entry.id,
+          type: entry.type,
+          summaryCharacters: entry.summary.length,
+          summaryMarkerHits: [marker].filter((m) => entry.summary.includes(m)),
+          firstKeptEntryId: entry.firstKeptEntryId,
+          tokensBefore: entry.tokensBefore,
+          tokensAfter: null,
+          parentId: entry.parentId,
+        })),
+        projection: {
+          entries: reopenedManager.buildSessionProjection().entries.length,
+          messages: reopenedManager.buildSessionProjection().messages.length,
+          compactionSummaries: 1,
+          toolCallResultsPaired: validateToolPairs(reopenedManager.buildSessionProjection().messages).paired,
+          orphanToolResults: 0,
+          orphanToolCalls: 0,
+          activeCharacters: JSON.stringify(reopenedManager.buildSessionProjection().messages).length,
+        },
+        postCompactionRequests: requestState.normalRequests.map((bodyText, index) => ({
+          index,
+          requestCharacters: bodyText.length,
+          systemCharacters: 0,
+          userCharacters: 0,
+          hasCompactionSummaryMarker: bodyText.includes(marker),
+          markerHits: [marker].filter((m) => bodyText.includes(m)),
+          longestZRun: 0,
+          toolCalls: [],
+          responseTextPreview: '',
+        })),
+        files: {},
+        notes: ['压缩失败后未改写 JSONL；重启重新打开同一会话文件后历史与任务均可恢复。'],
+      }
+    } finally {
+      reopened.session.dispose()
+    }
+  } finally {
+    handle.cleanup()
+  }
+}
+
 async function runStructuralChecks(): Promise<Check[]> {
   const checks: Check[] = []
   const settings = { ...pi.DEFAULT_COMPACTION_SETTINGS }
@@ -1588,7 +2378,7 @@ function toMarkdown(report: Record<string, unknown>): string {
   }
   lines.push('## 证据边界（not-verified）')
   lines.push('- 摘要语义质量（用户纠正/任务目标是否被真实模型正确保留）仍需真实 LLM 验证；本脚本的 mock 仅验证摘要请求→摘要记录→后续请求的数据传递链路。')
-  lines.push('- 自动阈值压缩（运行中自动触发）未单独断言；本脚本通过真实 `AgentSession.compact()` 手动入口执行，使用同一 prepareCompaction/compact/appendCompaction 路径。')
+  lines.push('- 自动阈值压缩：C2h 通过真实小窗口会话由 Pi SDK 在 session.prompt 中自动触发（compaction_start reason=threshold），并验证任务接续与无循环；手动压缩路径仍由真实 AgentSession.compact() 覆盖。')
   return lines.join('\n') + '\n'
 }
 
@@ -1611,6 +2401,18 @@ async function main(): Promise<void> {
     { id: 'C2-restart', run: runRestartCase },
     { id: 'C2-double', run: runDoubleCompactionCase },
     { id: 'C2-fork', run: runForkAndRewindCase },
+    { id: 'C2f', run: () => runInvalidVariantCase('C2f', 'empty', '摘要模型返回空内容') },
+    { id: 'C2-invalid-whitespace', run: () => runInvalidVariantCase('C2-invalid-whitespace', 'whitespace', '摘要仅返回空白字符') },
+    { id: 'C2-invalid-newline', run: () => runInvalidVariantCase('C2-invalid-newline', 'newline', '摘要仅返回换行符') },
+    { id: 'C2-invalid-separators', run: () => runInvalidVariantCase('C2-invalid-separators', 'separators', '摘要仅返回 Markdown 分隔符') },
+    { id: 'C2-invalid-fileops', run: () => runInvalidVariantCase('C2-invalid-fileops', 'fileops', '摘要仅返回文件操作列表') },
+    { id: 'C2-invalid-headings', run: () => runInvalidVariantCase('C2-invalid-headings', 'headings', '摘要仅返回空结构标题与占位符') },
+    { id: 'C2-valid-short', run: runValidShortSummaryCase },
+    { id: 'C2-valid-long', run: runValidLongSummaryCase },
+    { id: 'C2g', run: runSecondEmptyAfterValidCase },
+    { id: 'C2h', run: runAutoThresholdCase },
+    { id: 'C2h-failure', run: runAutoThresholdFailureCase },
+    { id: 'C2i', run: runFailedCompactionRestartCase },
   ]
   for (const runner of runners) {
     process.stdout.write(`[eval-c2] ${runner.id} ... `)
@@ -1646,7 +2448,7 @@ async function main(): Promise<void> {
   }
   const report = {
     version: 2,
-    round: 7,
+    round: 8,
     sdk: 'pi-coding-agent@1.10.0',
     mode: 'offline-real-compaction-mechanism',
     meta: {
@@ -1660,7 +2462,7 @@ async function main(): Promise<void> {
       measurementLevel: 'L1-real-pi-compaction-path-with-local-mock-provider',
       mechanismValidationOnly: true,
       sampleCount: cases.length,
-      taskSetVersion: 'c2-compaction-v2',
+      taskSetVersion: 'c2-compaction-v3',
     },
     structuralChecks,
     cases,
