@@ -14,6 +14,7 @@
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import type { AgentToolPolicy, SessionMode, SessionScope, SessionToolMode } from '@nioma/protocol'
 import { withCommandAllowlistPolicy } from './run-options'
+import { applyToolModelCopy } from '../main/services/tool-model-copy'
 
 /** 通用助手不注册的工具名：任意命令执行及其间接入口，以及依赖项目/会话状态的工具。 */
 export const GENERAL_DENIED_TOOLS: ReadonlySet<string> = new Set([
@@ -129,7 +130,7 @@ export function buildSessionToolset<T extends { name: string }>(
     : selectTools(
         filtered,
         withCommandAllowlistPolicy(policy.toolPolicy, policy.commandAllowlist),
-      )
+      ).map((tool) => applyToolModelCopy(tool))
 
   return { registered: raw, effective }
 }
