@@ -33,7 +33,7 @@ export function applyShellPush(history: ShellHistory, push: ShellCommandPush): S
     return {
       ...history,
       entries: history.entries.map((entry) =>
-        entry.id === push.id ? appendShellOutput(entry, push.chunk) : entry,
+        entry.id === push.id ? appendShellOutput(entry, push.chunk, undefined, push.lastOutputAt) : entry,
       ),
     }
   }

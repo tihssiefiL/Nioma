@@ -97,6 +97,7 @@ describe('appendShellOutput', () => {
     }
     const next = appendShellOutput(appendShellOutput(entry, 'a\n'), 'b\n')
     expect(next.output).toBe('a\nb\n')
+    expect(next.lastOutputAt).toBeTypeOf('number')
     expect(next.outputTruncated).toBe(false)
   })
 

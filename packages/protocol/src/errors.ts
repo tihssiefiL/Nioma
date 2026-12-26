@@ -13,6 +13,7 @@ export const ERROR_CODES = {
   USER_DENIED: '用户拒绝执行该命令',
   APPROVAL_TIMEOUT: '等待用户确认超时，命令未执行',
   /** 单次工具调用的执行预算用完，调用已被中止。 */
+  TOOL_LOOP: '检测到重复探查，已停止本轮执行',
   TOOL_TIMEOUT: '工具调用超时，已中止',
   USER_NO_ANSWER: '用户未回答问题',
   INTERACTION_INVALID: '确认请求不存在或应答无效',

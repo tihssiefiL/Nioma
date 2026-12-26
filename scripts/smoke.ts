@@ -49,7 +49,9 @@ async function clickMenuItem(app: ElectronApplication, label: string): Promise<v
   if (!clicked) throw new Error(`菜单项未找到：${label}`)
 }
 
-const app = await electron.launch({ args: [entry], env })
+// 独立测试实例不恢复 macOS 上次崩溃的窗口，避免 AppKit 在首窗前弹出阻塞对话框。
+const args = process.platform === 'darwin' ? [entry, '-ApplePersistenceIgnoreState', 'YES'] : [entry]
+const app = await electron.launch({ args, env })
 /** 退出后重新启动的实例：验证窗口状态记忆（最大化/全屏）真的跟着重启回来。 */
 let relaunchedApp: ElectronApplication | null = null
 
@@ -62,7 +64,7 @@ let relaunchedApp: ElectronApplication | null = null
  */
 async function checkColdBootQuit(): Promise<void> {
   const coldHome = mkdtempSync(join(tmpdir(), 'nioma-smoke-cold-'))
-  const cold = await electron.launch({ args: [entry], env: { ...env, NIOMA_HOME: coldHome } })
+  const cold = await electron.launch({ args, env: { ...env, NIOMA_HOME: coldHome } })
   try {
     const coldPage = await cold.firstWindow()
     await coldPage.waitForLoadState('domcontentloaded')
@@ -1365,7 +1367,7 @@ try {
   console.log('quit confirm exit: ok')
 
   // --- 重新启动：窗口应该直接回到最大化 ---------------------------------
-  relaunchedApp = await electron.launch({ args: [entry], env })
+  relaunchedApp = await electron.launch({ args, env })
   await relaunchedApp.firstWindow()
   let restoredMaximized = false
   for (let attempt = 0; attempt < 50; attempt += 1) {
@@ -1420,7 +1422,7 @@ try {
   await bar.waitFor({ timeout: 10_000 })
   const todosButton = bar.getByRole('button', { name: '待办', exact: true })
   await todosButton.click()
-  await review.getByRole('tab', { name: '待办', selected: true }).waitFor()
+  await review.getByRole('tab', { name: '任务库', selected: true }).waitFor()
   await todosButton.click()
   await review.getByLabel('侧栏已收起').waitFor()
   await bar.getByLabel('切换 Git 分支').click()

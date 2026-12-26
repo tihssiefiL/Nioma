@@ -216,7 +216,15 @@ function ShellRecord({
   onCopy: () => void
   onQuote: () => void
 }): React.JSX.Element {
-  const duration = formatShellDuration(entry.startedAt, entry.endedAt)
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (entry.status !== 'running') return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [entry.status])
+  const end = entry.endedAt ?? now
+  const duration = formatShellDuration(entry.startedAt, end)
+  const last = entry.lastOutputAt ?? (entry.output ? undefined : entry.startedAt)
   const lines = useMemo(() => entry.output.replace(/\s+$/, '').split('\n'), [entry.output])
   const collapsible = entry.output.length > AUTO_EXPAND_CHARS
 
@@ -237,6 +245,9 @@ function ShellRecord({
           {entry.status === 'running' ? <span className="shell-running-dot" aria-hidden="true" /> : null}
           {shellStatusLabel(entry)}
           {duration ? ` · ${duration}` : ''}
+          {last !== undefined && end - last >= 60_000
+            ? ` · ${entry.status === 'running' ? '已' : '结束前 '}${formatShellDuration(last, end)} 无输出`
+            : null}
         </span>
       </header>
 

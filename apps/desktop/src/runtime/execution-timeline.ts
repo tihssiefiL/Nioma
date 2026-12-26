@@ -1713,6 +1713,8 @@ export class ExecutionTimelineStore {
     info: {
       status: TurnStatus
       finishedAt: number
+      loopWarnings?: number
+      loopStopped?: boolean
       finishedAtExplicit?: number
       usage?: Usage
     },
@@ -1777,6 +1779,11 @@ export class ExecutionTimelineStore {
       }
       run.summary = {
         totalDurationMs: durationMs,
+        efficiency: {
+          ...executionDurations(run.events.map(event => event.summary)),
+          loopWarnings: info.loopWarnings ?? 0,
+          loopStopped: info.loopStopped ?? false,
+        },
         modelRequests: run.requests.length,
         toolCalls,
         inputTokens: input,
@@ -2391,7 +2398,7 @@ export class TimelineRunHandle {
     }
   }
 
-  finish(info: { status: TurnStatus; finishedAt: number; usage?: Usage }): void {
+  finish(info: { status: TurnStatus; finishedAt: number; usage?: Usage; loopWarnings?: number; loopStopped?: boolean }): void {
     try {
       const run = this.run()
       if (run) this.store.finish(run, info)
@@ -2402,3 +2409,23 @@ export class TimelineRunHandle {
 }
 
 export type { AgentContext }
+
+// 同类事件取时间区间并集。交互通常嵌在工具调用内，按交互、模型、工具顺序归属。
+export function executionDurations(events: Pick<TimelineEventSummary, 'kind' | 'startedAt' | 'endedAt'>[]) {
+  const edges: Array<{ at: number; index: number; delta: number }> = []
+  for (const { kind, startedAt, endedAt } of events) {
+    const index = ['interaction', 'model_request', 'tool_call'].indexOf(kind)
+    if (index < 0 || endedAt === undefined || endedAt <= startedAt) continue
+    edges.push({ at: startedAt, index, delta: 1 }, { at: endedAt, index, delta: -1 })
+  }
+  const active = [0, 0, 0]
+  const elapsed = [0, 0, 0]
+  let previous = 0
+  for (const { at, index, delta } of edges.sort((a, b) => a.at - b.at)) {
+    const owner = active.findIndex(count => count > 0)
+    if (owner >= 0) elapsed[owner] = elapsed[owner]! + at - previous
+    active[index] = active[index]! + delta
+    previous = at
+  }
+  return { interactionMs: elapsed[0]!, modelMs: elapsed[1]!, toolMs: elapsed[2]! }
+}

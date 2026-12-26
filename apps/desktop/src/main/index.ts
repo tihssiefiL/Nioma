@@ -1592,6 +1592,7 @@ app.whenReady().then(() => {
         kind: 'chunk',
         id: appended.entry.id,
         chunk: event.chunk,
+        lastOutputAt: appended.entry.lastOutputAt,
         outputTruncated: appended.entry.outputTruncated,
       })
       return

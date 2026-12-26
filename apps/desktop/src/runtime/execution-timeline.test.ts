@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { PromptAssemblyBasis } from '../main/services/execution-timeline-analysis'
-import { ExecutionTimelineStore } from './execution-timeline'
+import { executionDurations, ExecutionTimelineStore } from './execution-timeline'
 
 const basis: PromptAssemblyBasis = {
   preambleParts: [
@@ -381,4 +381,13 @@ describe('ExecutionTimelineStore', () => {
     expect(request.meta.hasPayload).toBe(false)
     expect(request.text).toContain('未保存')
   })
+})
+
+it('并行工具耗时合并并扣除交互等待，模型与工具不重复计时', () => {
+  expect(executionDurations([
+    { kind: 'tool_call', startedAt: 50, endedAt: 120 },
+    { kind: 'tool_call', startedAt: 40, endedAt: 100 },
+    { kind: 'model_request', startedAt: 0, endedAt: 40 },
+    { kind: 'interaction', startedAt: 70, endedAt: 90 },
+  ])).toEqual({ modelMs: 40, toolMs: 60, interactionMs: 20 })
 })

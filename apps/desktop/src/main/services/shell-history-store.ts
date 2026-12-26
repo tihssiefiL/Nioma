@@ -205,6 +205,7 @@ function normalize(sessionId: string, raw: unknown): ShellHistory {
           : // 进程已不在，重启后不可能还在跑：当成提前结束，而不是永远转圈。
             'cancelled',
       startedAt: typeof entry.startedAt === 'number' ? entry.startedAt : Date.now(),
+      ...(typeof entry.lastOutputAt === 'number' ? { lastOutputAt: entry.lastOutputAt } : {}),
       ...(typeof entry.endedAt === 'number' ? { endedAt: entry.endedAt } : {}),
       ...(entry.exitCode === null || typeof entry.exitCode === 'number'
         ? { exitCode: entry.exitCode }

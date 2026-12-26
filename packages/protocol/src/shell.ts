@@ -47,6 +47,7 @@ export interface ShellCommandEntry {
   status: ShellCommandStatus
   startedAt: number
   endedAt?: number
+  lastOutputAt?: number
   /** shell 报告的退出码；被信号杀掉或拿不到时为 null。 */
   exitCode?: number | null
   /** 命令结束后的工作目录（能拿到时才有）。 */
@@ -80,6 +81,7 @@ export type ShellCommandPush =
       kind: 'chunk'
       id: string
       chunk: string
+      lastOutputAt?: number
       outputTruncated: boolean
     }
   | { sessionId: string; kind: 'end'; entry: ShellCommandEntry }
@@ -151,12 +153,14 @@ export function appendShellOutput(
   entry: ShellCommandEntry,
   chunk: string,
   limit = SHELL_COMMAND_OUTPUT_LIMIT,
+  lastOutputAt = Date.now(),
 ): ShellCommandEntry {
   if (!chunk) return entry
   const combined = entry.output + chunk
-  if (combined.length <= limit) return { ...entry, output: combined }
+  if (combined.length <= limit) return { ...entry, lastOutputAt, output: combined }
   return {
     ...entry,
+    lastOutputAt,
     output: combined.slice(combined.length - limit),
     outputTruncated: true,
   }

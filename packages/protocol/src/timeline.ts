@@ -70,6 +70,8 @@ export interface TimelineEventSummary {
 
 export interface TimelineRunSummary {
   totalDurationMs: number
+  /** 按类型合并重叠时间，工具耗时扣除交互等待。 */
+  efficiency?: { modelMs: number; toolMs: number; interactionMs: number; loopWarnings: number; loopStopped: boolean }
   modelRequests: number
   toolCalls: number
   inputTokens: number

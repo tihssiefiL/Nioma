@@ -222,7 +222,8 @@ export function createToolGuard(
           callsSinceUpdate = 0
           return appendContent(
             annotated,
-            '\n\n[系统提醒] 会话计划已有多次工具调用未更新。请用 task_list 核对，立即用 task_set_status 同步已验证完成的步骤和当前步骤，受阻时注明原因。回复前再次核对，未验证不要勾选。',
+            `\n\n[系统提醒] 计划进度 ${completed.size}/${total}，已连续 ${TASK_REMINDER_INTERVAL} 次调用未同步。` +
+            '现在用 task_list 核对并用 task_set_status 更新当前步骤，已验证的才标为完成。不要等到最后批量更新。',
           )
         }
       }
@@ -273,6 +274,8 @@ const TOOL_TIMEOUT_MS: Record<string, number> = {
    * 外层预算必须比它大，否则会在命令结束前先被砍掉。
    */
   shell_run: 660_000,
+  // InteractionBroker 独占方案截止时间，含排队冻结和取消。
+  propose_plan: 0,
   ask_user: 660_000,
   delegate_agent: 660_000,
   delegate_agents: 660_000,

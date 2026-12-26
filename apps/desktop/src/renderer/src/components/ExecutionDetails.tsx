@@ -227,6 +227,14 @@ function SummaryBar({
           </span>
         ) : null}
       </div>
+      {summary?.efficiency ? (
+        <div className="exec-summary-input">
+          模型 {formatDuration(summary.efficiency.modelMs)} · 工具 {formatDuration(summary.efficiency.toolMs)}
+          {' · '}交互等待 {formatDuration(summary.efficiency.interactionMs)}
+          {summary.efficiency.loopWarnings > 0 ? ` · 重复探查提醒 ${summary.efficiency.loopWarnings} 次` : ''}
+          {summary.efficiency.loopStopped ? ' · 已停止重复探查' : ''}
+        </div>
+      ) : null}
       <div className="exec-summary-cards">
         {cards.map((card) => (
           <div className="exec-summary-card" key={card.label}>

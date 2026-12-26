@@ -13,6 +13,7 @@ import {
   isDeviceNode,
   isProtectedWriteRoot,
   primaryCommandWord,
+  preserveCheckExit,
   probeWritableInSandbox,
   wrapWithCwdGuard,
   writeProbeCandidates,
@@ -775,4 +776,20 @@ describe('granted bash command allowlist', () => {
       expect(JSON.stringify(result.content)).toContain('unrestricted')
     }
   })
+})
+
+itPosix('验证命令截取输出时保留失败码，普通管道不受影响', () => {
+  for (const command of [
+    'tsc --noEmit 2>&1 | head -20',
+    'cd . && tsc --noEmit | tail -n 10',
+    'echo start\ntsc --noEmit | head',
+  ]) {
+    const script = 'tsc() { echo bad; return 2; }\n' + preserveCheckExit(command)
+    expect(spawnSync('/bin/bash', ['-c', script]).status).toBe(2)
+  }
+  const original = '/opt/homebrew/bin/bunx tsc --noEmit -p tsconfig.json 2>&1 | head -20'
+  expect(preserveCheckExit(original)).toContain('set -o pipefail')
+  for (const command of ['grep x a | head', 'echo "tsc | head"', 'tsc --noEmit', 'cat <<EOF\ntsc | head\nEOF']) {
+    expect(preserveCheckExit(command)).toBe(command)
+  }
 })

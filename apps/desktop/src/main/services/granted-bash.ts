@@ -48,6 +48,16 @@ function guardPattern(path: string): string {
   return `${escapeCaseLiteral(path.replace(/[\\/]+$/, ''))}/`
 }
 
+// 只处理末行常见的验证输出截取。普通 grep | head 保留原有 Bash 语义。
+// 先按原命令授权，再在实际运行的内层 Bash 中启用，避免 sandbox-exec 丢失选项。
+export function preserveCheckExit(command: string): string {
+  const start = command.trimEnd().lastIndexOf('\n') + 1
+  const line = command.slice(start).trimEnd()
+  const check = /(?:^|&&|;)\s*(?:[\w./-]+\/)?(?:(?:bunx|npx|bun|npm|pnpm|yarn)\s+(?:run\s+)?)?(?:tsc|vitest|jest|typecheck|test|check(?::full)?|build)\b[^|;&]*?(?:2>&1\s*)?\|\s*(?:head|tail)(?:\s+-?n?\s*\d+)?$/
+  if (!check.test(line)) return command
+  return command.slice(0, start) + 'set -o pipefail; ' + command.slice(start)
+}
+
 /**
  * Wrap a command with a DEBUG-trap PWD guard: before every simple command
  * (including inside functions, subshells and command substitutions, via
@@ -168,7 +178,7 @@ export interface BashGovernance {
    * 退出码；`cancelled` 表示被取消信号打断。二者只影响记录的状态与颜色。
    */
   onCommandEnd?: (
-    info: { exitCode: number | null; failed?: boolean; cancelled?: boolean },
+    info: { exitCode: number | null; failed?: boolean; cancelled?: boolean; timedOut?: boolean },
     commandId?: string,
   ) => void
 }
@@ -372,7 +382,7 @@ export function createGrantedBashTool(
         const baseWriteLiterals: string[] = [...SANDBOX_LITERAL_WRITE_SINKS]
 
         const run = (writeRoots: string[], writeLiterals: string[]) => {
-          const guarded = wrapWithCwdGuard(command, grantedRoots)
+          const guarded = wrapWithCwdGuard(preserveCheckExit(command), grantedRoots)
           const inner = sandboxed
             ? wrapWithSandbox(guarded, writeRoots, writeLiterals)
             : guarded
@@ -424,7 +434,11 @@ export function createGrantedBashTool(
               const message = error instanceof Error ? error.message : ''
               if (message !== 'aborted') terminalIssue({ ...context,
                 code: message.startsWith('timeout:') ? 'TIMEOUT' : 'SHELL_EXEC_FAILED' })
-              governance?.onCommandEnd?.({ exitCode: null, failed: true }, commandId)
+              governance?.onCommandEnd?.({
+                exitCode: null,
+                ...(message === 'aborted' ? { cancelled: true }
+                  : message.startsWith('timeout:') ? { timedOut: true } : { failed: true }),
+              }, commandId)
               throw error
             },
           )

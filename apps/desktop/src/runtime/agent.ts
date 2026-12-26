@@ -1,3 +1,4 @@
+import { ToolLoop } from './tool-loop'
 import { ExecutionTimelineStore, type TimelineRunHandle } from './execution-timeline'
 import { LiveUsage } from './live-usage'
 import { createTurnBilling } from './turn-billing'
@@ -843,7 +844,7 @@ async function runAgent(
           sessionId,
           commandId: id,
           exitCode: info.exitCode,
-          status: info.failed
+          status: info.timedOut ? 'timeout' : info.failed
             ? 'failed'
             : info.cancelled
               ? 'cancelled'
@@ -1282,6 +1283,7 @@ async function runAgent(
     }
     promptBasis.preambleParts = preambleSections
     const preamble = preambleSections.map((section) => section.text).join('\n\n')
+    const loop = new ToolLoop(input)
     let compactionActive = false
     timeline?.setModelContext(model.contextWindow)
     const { resourceLoader, settingsManager } = await createContextLoader(
@@ -1290,7 +1292,9 @@ async function runAgent(
       preamble,
       mcp,
       generalSession,
-      timeline ? extension => {
+      extension => {
+        extension.on('context', event => ({ messages: loop.context(event.messages) }))
+        if (!timeline) return
         extension.on('before_agent_start', event => {
           try {
             const systemOptions = event.systemPromptOptions
@@ -1324,7 +1328,7 @@ async function runAgent(
             // ignore
           }
         })
-      } : undefined,
+      },
     )
     timeline?.contextBuilt({
       toolNames: effectiveTools.map(tool => tool.name),
@@ -1386,6 +1390,13 @@ async function runAgent(
     })
 
     session = created.session
+    // 在 Pi 已持久化本批所有结果后停止，不中断并行工具，也不额外发起模型请求。
+    const finishTurn = session.agent.finishTurn
+    session.agent.finishTurn = async (turn, signal) => {
+      const decision = await finishTurn?.(turn, signal)
+      if (!signal?.aborted) loop.observe(turn)
+      return loop.stopped ? { action: 'end' } : decision ?? undefined
+    }
     // 摘要模型返回空/脚手架内容时，Pi 默认仍会提交压缩记录。这里在摘要响应
     // 进入 SDK 的 appendCompaction 之前校验；无效则保持原活动历史不变。
     // 跨 AgentSession 的失败治理：状态按逻辑会话 ID 保存在 governor 中。
@@ -1731,6 +1742,7 @@ async function runAgent(
       active.steer = async (text) => {
         if (!current.isStreaming || active.cancelled) throw new Error('当前阶段不能追加，请改用排队')
         await current.steer(text)
+        loop.steer(text)
         if (!active.steer || active.cancelled) throw new Error('本轮已结束，请检查后重新发送')
         recordStep({ id: randomUUID(), name: '追加指令', input: { text }, status: 'ok', output: '已提交给运行中的 Agent' })
       }
@@ -1746,11 +1758,14 @@ async function runAgent(
     // 只取本轮（baseline 之后）的回复：getLastAssistantText 会扫全会话，
     // 异常收尾时把上一轮的回答回填进本轮，读起来就是答非所问。
     const rawFinalText = collectFinalText(session.messages, baseline) ?? ''
-    const finalText = dsmlFilter ? tidyStrippedText(stripDsmlBlocks(rawFinalText)) : rawFinalText
+    const interrupted = loop.stopped && !cancelled
+    const finalText = interrupted
+      ? describeError('TOOL_LOOP', '连续 8 次探查结果相同。已保留改动，可发送新指令继续。')
+      : dsmlFilter ? tidyStrippedText(stripDsmlBlocks(rawFinalText)) : rawFinalText
     const outcome = classifyRunOutcome(session.messages, baseline, cancelled)
     const changes = collector.finalize()
     const checks: string[] = []
-    let status = outcome.status
+    let status: typeof outcome.status = interrupted ? 'failed' : outcome.status
     let verificationOutcome: VerificationOutcome = 'not-run'
     const configuredVerification = (options.verification?.length ?? 0) > 0
     // 用户交互轮保持原语义（有变更才自动验收）；宿主显式配置验收命令的子会话
@@ -1805,6 +1820,8 @@ async function runAgent(
     timeline?.finish({
       status,
       finishedAt: finishTiming.finishedAt,
+      loopWarnings: loop.warnings,
+      loopStopped: interrupted,
       ...(finalUsage ? { usage: finalUsage } : {}),
     })
     // 结果汇总只使用「授权受限 + 任务 cwd 解析」的异步快照：未授权路径不会被读取，

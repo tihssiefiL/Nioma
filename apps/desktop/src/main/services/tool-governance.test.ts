@@ -354,6 +354,7 @@ describe('withTimeout', () => {
   })
 
   it('gives long-running and interactive tools more room than the default', () => {
+    expect(timeoutForTool('propose_plan')).toBe(0)
     expect(timeoutForTool('bash')).toBeGreaterThan(DEFAULT_TOOL_TIMEOUT_MS)
     // Must exceed the 600s answer window the broker enforces.
     expect(timeoutForTool('ask_user')).toBeGreaterThan(600_000)
@@ -636,4 +637,25 @@ describe('createToolGuard — 第九轮失败恢复与重复副作用治理', ()
     expect(extractText(first.content)).toBe('wrote')
     expect(extractText(second.content)).toContain('已跳过重复执行')
   })
+})
+
+it('在完整工具链中保留动态计划提醒，包括超长输出落盘和任务重新打开', async () => {
+  const tools = applyToolPipeline([
+    { ...fakeTool('task_plan', ''), execute: async () => ({
+      content: [], details: { saved: true, total: 1 },
+    }) },
+    { ...fakeTool('task_set_status', ''), execute: async (_id, args) => ({
+      content: [], details: { updated: true, id: 'a', status: (args as { status: string }).status },
+    }) },
+    fakeTool('bash', 'x'.repeat(SPILL_THRESHOLD + 1)),
+  ], { guard: createToolGuard([]), spillRoot: spillDir(), planApproval: false, approvedPlan: () => undefined })
+  await call(tools[0]!, 'plan')
+  await call(tools[1]!, 'done', { status: 'completed' })
+  await call(tools[1]!, 'again', { status: 'in_progress' })
+  let text = ''
+  for (let i = 0; i < TASK_REMINDER_INTERVAL; i++) {
+    text = extractText((await call(tools[2]!, 'bash-' + i, { command: 'cat ' + i })).content)
+  }
+  expect(text).toContain('计划进度 0/1')
+  expect(text).toContain('task_set_status')
 })
