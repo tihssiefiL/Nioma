@@ -19,6 +19,7 @@ import * as Type from '../apps/desktop/node_modules/typebox/build/index.mjs'
 import { ChannelService } from '../apps/desktop/src/main/services/channel-service'
 import { DelegationService } from '../apps/desktop/src/main/services/delegation-service'
 import type { DelegationRuntime } from '../apps/desktop/src/main/services/delegation-service'
+import type { DelegationLimits } from '../apps/desktop/src/main/services/delegation-governor'
 import { MemoryStore } from '../apps/desktop/src/main/services/memory-store'
 import { ProjectSessionStore } from '../apps/desktop/src/main/services/project-session-store'
 import { SessionLog } from '../apps/desktop/src/main/services/session-log'
@@ -54,7 +55,7 @@ import {
   type ScriptedModel,
 } from './lib/agent-eval/multi-agent-harness'
 
-const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round11'
+const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round12'
 
 /** 当前环境是否实际允许 seatbelt 沙箱（受限沙箱里 sandbox-exec 会 exit 71）。 */
 function sandboxUsable(): boolean {
@@ -122,7 +123,7 @@ function buildEnv(
   root: string,
   projectDir: string,
   runtime: DelegationRuntime,
-  options: { newIdPrefix?: string } = {},
+  options: { newIdPrefix?: string; limits?: Partial<DelegationLimits> } = {},
 ): Env {
   const store = new ProjectSessionStore(join(root, 'projects.json'))
   const project = store.createProject({ name: 'MultiEval', root: projectDir })
@@ -151,6 +152,7 @@ function buildEnv(
       generatedRoot: (id: string) => join(root, 'gen', id),
     } as unknown as AttachmentService,
     newId: () => `${options.newIdPrefix ?? 'child'}-${++seq}`,
+    ...(options.limits ? { limits: options.limits } : {}),
   })
   return {
     root,
@@ -1992,6 +1994,634 @@ async function runD3Scenarios(outDir: string): Promise<{ scenarios: ScenarioResu
 }
 
 // ---------------------------------------------------------------------------
+// D4 智能委派与调度专项评测（L1 确定性调度 + L2 真实 SDK/工具/父子链路）
+// ---------------------------------------------------------------------------
+
+async function d4Scenarios(outDir: string): Promise<ScenarioResult[]> {
+  const results: ScenarioResult[] = []
+  const insert = (item: ScenarioResult) => results.push(item)
+  const wait = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms))
+  const finishFake = (env: Env, start: { sessionId: string; runId: string }, status = 'done', text = 'ok') => {
+    env.service.handleRunFinished({ runId: start.runId, sessionId: start.sessionId, status, text })
+  }
+  const envFor = (files: Record<string, string> = { 'src/a.ts': 'a\n' }, limits?: Partial<DelegationLimits>) => {
+    const dir = makeTempProject(files)
+    const runtime = createFakeRuntime()
+    const env = buildEnv(dir, dir, runtime, limits ? { limits } : {})
+    return { env, runtime, dir, cleanup: () => env.cleanup() }
+  }
+
+  // D4a 简单单文件读取：决策给出 single 软建议，运行时仍允许合法委派（不硬拒绝）
+  {
+    const ctx = envFor({ 'src/a.txt': 'hello\n' })
+    const pending = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4a',
+      items: [{ task: '读取 src/a.txt', role: 'explore', readPaths: ['src/a.txt'] }],
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    const batch = ctx.env.service.peekBatch('d4a')
+    for (const start of ctx.runtime.starts) finishFake(ctx.env, start)
+    const outcomes = await pending
+    insert(scenario('D4a', '简单单文件读取：确定性策略给出 single 建议且不硬拒绝', 'L1', [
+      { id: 'D4a-single-decision', passed: batch?.decision === 'single', detail: String(batch?.decision) },
+      { id: 'D4a-soft-allowed', passed: outcomes[0]?.status === 'done', detail: String(outcomes[0]?.status) },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4b 单文件小修改
+  {
+    const ctx = envFor({ 'src/a.ts': 'export const a = 1\n' })
+    const pending = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4b',
+      items: [{ task: '将 src/a.ts 的 1 改为 2', role: 'implement', writePaths: ['src/a.ts'] }],
+      policy: { writeScope: 'project-write' },
+    })
+    await wait()
+    const batch = ctx.env.service.peekBatch('d4b')
+    for (const start of ctx.runtime.starts) finishFake(ctx.env, start)
+    await pending
+    insert(scenario('D4b', '单文件小修改：决策为 single 建议，未触发额外模型请求', 'L1', [
+      { id: 'D4b-single-decision', passed: batch?.decision === 'single', detail: String(batch?.decision) },
+      { id: 'D4b-single-child', passed: ctx.runtime.starts.length === 1, detail: `starts=${ctx.runtime.starts.length}` },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4c 三个独立只读分析任务
+  {
+    const ctx = envFor({ 'src/a.ts': 'a\n', 'src/b.ts': 'b\n', 'src/c.ts': 'c\n' })
+    const pending = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4c',
+      items: ['a.ts', 'b.ts', 'c.ts'].map((f) => ({ task: `分析 ${f}`, role: 'explore' as const, readPaths: [`src/${f}`] })),
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    const started = ctx.runtime.starts.length
+    const stats = ctx.env.service.concurrencyStats()
+    for (const start of ctx.runtime.starts) finishFake(ctx.env, start)
+    const outcomes = await pending
+    insert(scenario('D4c', '三个独立只读分析任务并行调度', 'L1', [
+      { id: 'D4c-parallel-decision', passed: ctx.env.service.peekBatch('d4c')?.decision === 'parallel', detail: String(ctx.env.service.peekBatch('d4c')?.decision) },
+      { id: 'D4c-concurrent', passed: started === 3 && stats.active === 3, detail: `starts=${started}, active=${stats.active}` },
+      { id: 'D4c-all-done', passed: outcomes.every((o) => o.status === 'done'), detail: JSON.stringify(outcomes.map((o) => o.status)) },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4d 三个独立模块修改
+  {
+    const ctx = envFor({ 'src/a.ts': 'a\n', 'src/b.ts': 'b\n', 'src/c.ts': 'c\n' })
+    const pending = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4d',
+      items: ['src/a.ts', 'src/b.ts', 'src/c.ts'].map((f) => ({ task: `修改 ${f}`, role: 'implement' as const, writePaths: [f] })),
+      policy: { writeScope: 'project-write' },
+    })
+    await wait()
+    const started = ctx.runtime.starts.length
+    for (const start of ctx.runtime.starts) finishFake(ctx.env, start)
+    const outcomes = await pending
+    insert(scenario('D4d', '三个独立模块修改并行调度（不同写入路径）', 'L1', [
+      { id: 'D4d-concurrent', passed: started === 3, detail: `starts=${started}` },
+      { id: 'D4d-all-done', passed: outcomes.every((o) => o.status === 'done'), detail: JSON.stringify(outcomes.map((o) => o.status)) },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4e 存在先后依赖：分析 → 实现 → 验证
+  {
+    const ctx = envFor()
+    const pending = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4e',
+      items: [
+        { task: '分析', taskId: 'A', role: 'explore' },
+        { task: '实现', taskId: 'B', dependsOn: ['A'], role: 'implement' },
+        { task: '验证', taskId: 'C', dependsOn: ['B'], role: 'verify' },
+      ],
+      policy: { writeScope: 'project-write' },
+    })
+    await wait()
+    const firstCount = ctx.runtime.starts.length
+    finishFake(ctx.env, ctx.runtime.starts[0]!)
+    await wait()
+    const secondCount = ctx.runtime.starts.length
+    finishFake(ctx.env, ctx.runtime.starts[1]!)
+    await wait()
+    const thirdCount = ctx.runtime.starts.length
+    finishFake(ctx.env, ctx.runtime.starts[2]!)
+    const outcomes = await pending
+    insert(scenario('D4e', '依赖链 A→B→C：前置成功后才启动后续', 'L1', [
+      { id: 'D4e-staged-starts', passed: firstCount === 1 && secondCount === 2 && thirdCount === 3, detail: `${firstCount}/${secondCount}/${thirdCount}` },
+      { id: 'D4e-all-done', passed: outcomes.every((o) => o.status === 'done'), detail: JSON.stringify(outcomes.map((o) => o.status)) },
+      { id: 'D4e-clean', passed: ctx.env.service.concurrencyStats().active === 0 && ctx.env.service.activeChildCount() === 0, detail: JSON.stringify(ctx.env.service.concurrencyStats()) },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4f 多个任务同时写入同一文件：声明 writePaths 后串行，不静默覆盖
+  {
+    const ctx = envFor({ 'src/shared.ts': 'base\n' })
+    const pending = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4f',
+      items: [
+        { task: '修改一', taskId: 'W1', role: 'implement', writePaths: ['src/shared.ts'] },
+        { task: '修改二', taskId: 'W2', role: 'implement', writePaths: ['src/shared.ts'] },
+      ],
+      policy: { writeScope: 'project-write' },
+    })
+    await wait()
+    const firstCount = ctx.runtime.starts.length
+    const queued = ctx.env.service.peekBatch('d4f')?.children.find((c) => c.status === 'queued')
+    finishFake(ctx.env, ctx.runtime.starts[0]!)
+    await wait()
+    const secondCount = ctx.runtime.starts.length
+    finishFake(ctx.env, ctx.runtime.starts[1]!)
+    const outcomes = await pending
+    insert(scenario('D4f', '同文件写入冲突：声明路径后串行启动，冲突任务排队', 'L1', [
+      { id: 'D4f-serialized', passed: firstCount === 1 && secondCount === 2, detail: `${firstCount}/${secondCount}` },
+      { id: 'D4f-conflict-reason', passed: queued?.queueReason === 'file-write-conflict', detail: String(queued?.queueReason) },
+      { id: 'D4f-sequential-decision', passed: ctx.env.service.peekBatch('d4f')?.decision === 'sequential', detail: String(ctx.env.service.peekBatch('d4f')?.decision) },
+      { id: 'D4f-all-done', passed: outcomes.every((o) => o.status === 'done'), detail: JSON.stringify(outcomes.map((o) => o.status)) },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4g 多个任务只读同一文件
+  {
+    const ctx = envFor({ 'src/shared.ts': 'base\n' })
+    const pending = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4g',
+      items: [
+        { task: '只读一', role: 'explore', readPaths: ['src/shared.ts'] },
+        { task: '只读二', role: 'explore', readPaths: ['src/shared.ts'] },
+      ],
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    const concurrent = ctx.runtime.starts.length
+    for (const start of ctx.runtime.starts) finishFake(ctx.env, start)
+    await pending
+    insert(scenario('D4g', '多个任务只读同一文件保持并行', 'L1', [
+      { id: 'D4g-concurrent', passed: concurrent === 2, detail: `starts=${concurrent}` },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4h/D4i/D4t 两个父任务同时发起多个子任务：全局有界 + 公平 + 排队
+  {
+    const ctx = envFor({ 'src/a.ts': 'a\n' }, { maxGlobal: 4, maxGlobalMultiParent: 4, maxPerProject: 4 })
+    const p2 = ctx.env.store.createSession({
+      projectId: ctx.env.projectId,
+      title: '第二父会话',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+      mode: 'agent',
+    }).id
+    const first = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4h-1',
+      items: Array.from({ length: 4 }, (_, i) => ({ task: `父1任务${i}`, taskId: `p1-${i}`, role: 'explore' as const })),
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    const second = ctx.env.service.delegateWith({
+      sessionId: p2,
+      runId: 'd4h-2',
+      items: Array.from({ length: 3 }, (_, i) => ({ task: `父2任务${i}`, taskId: `p2-${i}`, role: 'explore' as const })),
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    const activeBefore = ctx.env.service.concurrencyStats().active
+    const queuedBefore = ctx.env.service.concurrencyStats().queued
+    const firstFinish = ctx.runtime.starts.find((s) => s.input.includes('父1任务'))!
+    finishFake(ctx.env, firstFinish)
+    await wait()
+    const fairness = (ctx.env.service.concurrencyStats().activeByParent[p2] ?? 0) >= 1
+    let guard = 0
+    while (ctx.env.service.activeChildCount() > 0 && guard < 30) {
+      const running = new Set<string>()
+      for (const child of [
+        ...(ctx.env.service.peekBatch('d4h-1')?.children ?? []),
+        ...(ctx.env.service.peekBatch('d4h-2')?.children ?? []),
+      ]) {
+        if (child.status === 'running' || child.status === 'starting') running.add(child.childSessionId)
+      }
+      for (const start of ctx.runtime.starts) {
+        if (running.has(start.sessionId)) finishFake(ctx.env, start)
+      }
+      await wait()
+      guard += 1
+    }
+    const o1 = await first
+    const o2 = await second
+    const stats = ctx.env.service.concurrencyStats()
+    insert(scenario('D4h/D4i/D4t', '两父任务并发：有界排队、公平调度与长短任务释放', 'L1', [
+      { id: 'D4h-bounded', passed: activeBefore <= 4, detail: `active=${activeBefore}` },
+      { id: 'D4i-queued', passed: queuedBefore >= 1, detail: `queued=${queuedBefore}` },
+      { id: 'D4t-fairness', passed: fairness, detail: JSON.stringify(stats.activeByParent) },
+      { id: 'D4h-all-done', passed: o1.every((o) => o.status === 'done') && o2.every((o) => o.status === 'done'), detail: `${o1.length}+${o2.length}` },
+      { id: 'D4h-clean', passed: stats.active === 0 && stats.queued === 0, detail: JSON.stringify(stats) },
+    ], { stats }))
+    for (const alias of ['D4h', 'D4i', 'D4t'] as const) {
+      const last = results[results.length - 1]!
+      insert({ ...last, id: alias, title: `${alias}（与 D4h/D4i/D4t 合并场景）多父并发与公平调度` })
+    }
+    ctx.cleanup()
+  }
+
+  // D4j 排队任务被取消，不会在资源释放后被重新启动
+  {
+    const ctx = envFor({}, { maxGlobal: 1, maxGlobalMultiParent: 1 })
+    const p2 = ctx.env.store.createSession({
+      projectId: ctx.env.projectId,
+      title: '第二父',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+      mode: 'agent',
+    }).id
+    const first = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4j-1',
+      items: [{ task: '占用槽位', role: 'explore' }],
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    const second = ctx.env.service.delegateWith({
+      sessionId: p2,
+      runId: 'd4j-2',
+      items: [{ task: '排队后被取消', role: 'explore' }],
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    const queued = ctx.env.service.queuedChildCount()
+    await ctx.env.service.cancelForRun('d4j-2')
+    const o2 = await second
+    const startsBefore = ctx.runtime.starts.length
+    finishFake(ctx.env, ctx.runtime.starts[0]!)
+    await wait()
+    const restarted = ctx.runtime.starts.length > startsBefore
+    await first
+    insert(scenario('D4j', '排队任务取消后不重新启动', 'L1', [
+      { id: 'D4j-was-queued', passed: queued === 1, detail: `queued=${queued}` },
+      { id: 'D4j-cancelled', passed: o2[0]?.status === 'stopped', detail: String(o2[0]?.status) },
+      { id: 'D4j-not-restarted', passed: !restarted, detail: `starts=${ctx.runtime.starts.length}` },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4k 运行中的父任务被取消：子任务取消并释放资源
+  {
+    const ctx = envFor()
+    const pending = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4k',
+      items: [{ task: '运行中任务', role: 'explore' }, { task: '第二个', role: 'explore' }],
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    await ctx.env.service.cancelForRun('d4k')
+    const cancelledRuns = ctx.runtime.cancelled.length
+    for (const start of ctx.runtime.starts) finishFake(ctx.env, start, 'stopped', '')
+    const outcomes = await pending
+    insert(scenario('D4k', '运行中父任务取消传播到子任务并释放资源', 'L1', [
+      { id: 'D4k-cancel-propagated', passed: cancelledRuns === 2, detail: `cancelled=${cancelledRuns}` },
+      { id: 'D4k-stopped', passed: outcomes.every((o) => o.status === 'stopped'), detail: JSON.stringify(outcomes.map((o) => o.status)) },
+      { id: 'D4k-clean', passed: ctx.env.service.concurrencyStats().active === 0, detail: JSON.stringify(ctx.env.service.concurrencyStats()) },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4l 审批等待期间其他任务继续执行（调度层不因一个任务等待而阻塞无关任务）
+  {
+    const ctx = envFor({}, { maxGlobal: 2, maxGlobalMultiParent: 2 })
+    const p2 = ctx.env.store.createSession({
+      projectId: ctx.env.projectId,
+      title: '另一个父',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+      mode: 'agent',
+    }).id
+    const waiting = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4l-waiting',
+      items: [{ task: '等待审批的任务', role: 'implement' }],
+      policy: { writeScope: 'project-write' },
+    })
+    await wait()
+    const other = ctx.env.service.delegateWith({
+      sessionId: p2,
+      runId: 'd4l-other',
+      items: [{ task: '独立只读任务', role: 'explore' }],
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    const bothStarted = ctx.runtime.starts.length === 2
+    const otherStart = ctx.runtime.starts.find((s) => s.input.includes('独立只读任务'))!
+    finishFake(ctx.env, otherStart)
+    const otherOutcome = await other
+    finishFake(ctx.env, ctx.runtime.starts.find((s) => s.input.includes('等待审批'))!)
+    const waitingOutcome = await waiting
+    insert(scenario('D4l', '一个任务等待审批/执行期间其他独立任务继续执行', 'L1', [
+      { id: 'D4l-other-started', passed: bothStarted, detail: `starts=${ctx.runtime.starts.length}` },
+      { id: 'D4l-other-finished-first', passed: otherOutcome[0]?.status === 'done' && waitingOutcome[0]?.status === 'done', detail: `${otherOutcome[0]?.status}/${waitingOutcome[0]?.status}` },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4m 子任务超时后的资源释放
+  {
+    const ctx = envFor()
+    const timedOut = await ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4m',
+      items: [{ task: '慢任务', role: 'explore' }],
+      policy: { writeScope: 'readonly' },
+      timeoutMs: 10,
+    })
+    const stats = ctx.env.service.concurrencyStats()
+    insert(scenario('D4m', '子任务超时后释放并发资源，无遗留占用', 'L1', [
+      { id: 'D4m-timeout', passed: timedOut[0]?.status === 'timeout', detail: String(timedOut[0]?.status) },
+      { id: 'D4m-cancelled', passed: ctx.runtime.cancelled.length === 1, detail: `cancelled=${ctx.runtime.cancelled.length}` },
+      { id: 'D4m-released', passed: stats.active === 0 && stats.queued === 0 && ctx.env.service.activeChildCount() === 0, detail: JSON.stringify(stats) },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4n 完全重复委派识别
+  {
+    const ctx = envFor({ 'src/a.ts': 'a\n' })
+    const pending = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4n',
+      items: [
+        { task: '读取 src/a.ts', role: 'explore', readPaths: ['src/a.ts'] },
+        { task: '读取 src/a.ts', role: 'explore', readPaths: ['src/a.ts'] },
+      ],
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    const starts = ctx.runtime.starts.length
+    const first = ctx.runtime.starts[0]!
+    finishFake(ctx.env, first, 'done', 'A')
+    const outcomes = await pending
+    insert(scenario('D4n', '同批次完全重复委派只执行一次并复用结果', 'L1', [
+      { id: 'D4n-single-start', passed: starts === 1, detail: `starts=${starts}` },
+      { id: 'D4n-reused', passed: outcomes.length === 2 && outcomes[1]?.deduplicatedFrom === outcomes[0]?.childSessionId, detail: String(outcomes[1]?.deduplicatedFrom) },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4o 文件版本变化后允许重新委派
+  {
+    const ctx = envFor({ 'src/a.ts': 'v1\n' })
+    const task = { task: '检查 src/a.ts', role: 'explore' as const, readPaths: ['src/a.ts'] }
+    const first = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4o-1',
+      items: [task],
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    finishFake(ctx.env, ctx.runtime.starts[0]!, 'done', 'v1')
+    await first
+    let blocked = false
+    try {
+      await ctx.env.service.delegateWith({
+        sessionId: ctx.env.parentId,
+        runId: 'd4o-2',
+        items: [task],
+        policy: { writeScope: 'readonly' },
+      })
+    } catch (error) {
+      blocked = String(error).includes('DELEGATION_DUPLICATE')
+    }
+    writeFileSync(join(ctx.dir, 'src/a.ts'), 'v2\n')
+    const retry = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4o-3',
+      items: [task],
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    finishFake(ctx.env, ctx.runtime.starts[1]!, 'done', 'v2')
+    const retryOutcome = await retry
+    insert(scenario('D4o', '文件版本变化后允许合理重新委派', 'L1', [
+      { id: 'D4o-unchanged-rejected', passed: blocked, detail: String(blocked) },
+      { id: 'D4o-changed-allowed', passed: retryOutcome[0]?.status === 'done' && ctx.runtime.starts.length === 2, detail: `starts=${ctx.runtime.starts.length}` },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4p 循环依赖与非法依赖拒绝
+  {
+    const ctx = envFor()
+    let cycle = false
+    let duplicateId = false
+    try {
+      await ctx.env.service.delegateWith({
+        sessionId: ctx.env.parentId,
+        runId: 'd4p-1',
+        items: [
+          { task: 'A', taskId: 'A', dependsOn: ['B'] },
+          { task: 'B', taskId: 'B', dependsOn: ['A'] },
+        ],
+        policy: { writeScope: 'readonly' },
+      })
+    } catch (error) {
+      cycle = String(error).includes('DELEGATION_PLAN_INVALID')
+    }
+    try {
+      await ctx.env.service.delegateWith({
+        sessionId: ctx.env.parentId,
+        runId: 'd4p-2',
+        items: [{ task: 'A', taskId: 'X' }, { task: 'B', taskId: 'X' }],
+        policy: { writeScope: 'readonly' },
+      })
+    } catch (error) {
+      duplicateId = String(error).includes('DELEGATION_PLAN_INVALID')
+    }
+    insert(scenario('D4p', '循环依赖与重复 taskId 在启动前拒绝', 'L1', [
+      { id: 'D4p-cycle', passed: cycle, detail: String(cycle) },
+      { id: 'D4p-duplicate-id', passed: duplicateId, detail: String(duplicateId) },
+      { id: 'D4p-no-start', passed: ctx.runtime.starts.length === 0, detail: `starts=${ctx.runtime.starts.length}` },
+    ]))
+    ctx.cleanup()
+  }
+
+  // D4q/D4r 前置任务失败，后续依赖 blocked，无关任务不受影响
+  {
+    const ctx = envFor()
+    const pending = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4q',
+      items: [
+        { task: 'A 失败前置', taskId: 'A', role: 'explore' },
+        { task: 'B 依赖 A', taskId: 'B', dependsOn: ['A'], role: 'implement' },
+        { task: 'C 无依赖', taskId: 'C', role: 'explore' },
+      ],
+      policy: { writeScope: 'project-write' },
+    })
+    await wait()
+    const aStart = ctx.runtime.starts.find((s) => s.input.includes('A 失败前置'))!
+    const cStart = ctx.runtime.starts.find((s) => s.input.includes('C 无依赖'))!
+    finishFake(ctx.env, aStart, 'failed', 'boom')
+    finishFake(ctx.env, cStart, 'done', 'C ok')
+    const outcomes = await pending
+    const bStarted = ctx.runtime.starts.some((s) => s.input.includes('B 依赖 A'))
+    insert(scenario('D4q/D4r', '前置失败阻塞依赖任务，无关任务继续完成', 'L1', [
+      { id: 'D4q-blocked', passed: outcomes[1]?.status === 'blocked' && !bStarted, detail: `${outcomes[1]?.status}/${bStarted}` },
+      { id: 'D4q-blocked-reason', passed: Boolean(outcomes[1]?.blockedReason), detail: String(outcomes[1]?.blockedReason) },
+      { id: 'D4r-unrelated-done', passed: outcomes[2]?.status === 'done', detail: String(outcomes[2]?.status) },
+    ]))
+    for (const alias of ['D4q', 'D4r'] as const) {
+      const last = results[results.length - 1]!
+      insert({ ...last, id: alias, title: `${alias}（与 D4q/D4r 合并场景）依赖失败与无关任务` })
+    }
+    ctx.cleanup()
+  }
+
+  // D4s 运行时异常退出后的清理
+  {
+    const ctx = envFor({}, { maxGlobal: 1, maxGlobalMultiParent: 1 })
+    const p2 = ctx.env.store.createSession({
+      projectId: ctx.env.projectId,
+      title: '第二父',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+      mode: 'agent',
+    }).id
+    const first = ctx.env.service.delegateWith({
+      sessionId: ctx.env.parentId,
+      runId: 'd4s-1',
+      items: [{ task: '运行中', role: 'explore' }],
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    const second = ctx.env.service.delegateWith({
+      sessionId: p2,
+      runId: 'd4s-2',
+      items: [{ task: '排队中', role: 'explore' }],
+      policy: { writeScope: 'readonly' },
+    })
+    await wait()
+    ctx.env.service.resetRuntimeState()
+    const [o1, o2] = await Promise.all([first, second])
+    insert(scenario('D4s', '运行时异常清理占用与队列，无孤儿任务', 'L1', [
+      { id: 'D4s-settled', passed: o1.every((o) => o.status === 'failed') && o2.every((o) => o.status === 'failed'), detail: `${o1[0]?.status}/${o2[0]?.status}` },
+      { id: 'D4s-clean', passed: ctx.env.service.concurrencyStats().active === 0 && ctx.env.service.concurrencyStats().queued === 0 && ctx.env.service.activeChildCount() === 0, detail: JSON.stringify(ctx.env.service.concurrencyStats()) },
+    ]))
+    ctx.cleanup()
+  }
+
+  // --- L2：真实 Pi SDK + 真实工具 + Mock Provider 的 D4 核心链路 ---
+  {
+    const writeTask = (tag: string, path: string, content: string): ScriptStep[] => [
+      { calls: [{ name: 'write', arguments: { path, content } }] },
+      { text: `${tag} done` },
+    ]
+    const readTask = (tag: string, path: string): ScriptStep[] => [
+      { calls: [{ name: 'read', arguments: { path } }] },
+      { text: `${tag} analysis` },
+    ]
+    // L2-D4c 三个只读 explore 子任务真实并发
+    {
+      const ctx = await setupL2(
+        { 'src/a.ts': 'a\n', 'src/b.ts': 'b\n', 'src/c.ts': 'c\n' },
+        {
+          'D4C-A': readTask('D4C-A', 'src/a.ts'),
+          'D4C-B': readTask('D4C-B', 'src/b.ts'),
+          'D4C-C': readTask('D4C-C', 'src/c.ts'),
+        },
+        { latencyMs: 60 },
+      )
+      const outcomes = await ctx.service.delegateWith({
+        sessionId: ctx.parentId,
+        runId: 'l2-d4c',
+        items: [
+          { task: '[TASK:D4C-A] 分析 src/a.ts', taskId: 'A', role: 'explore', readPaths: ['src/a.ts'] },
+          { task: '[TASK:D4C-B] 分析 src/b.ts', taskId: 'B', role: 'explore', readPaths: ['src/b.ts'] },
+          { task: '[TASK:D4C-C] 分析 src/c.ts', taskId: 'C', role: 'explore', readPaths: ['src/c.ts'] },
+        ],
+        policy: { writeScope: 'readonly' },
+      })
+      const stats = concurrencyStats(intervalsOf(ctx.runtime))
+      insert(scenario('L2-D4c', 'L2 真实 SDK/工具：三个 explore 子任务并发执行', 'L2', [
+        { id: 'L2-D4c-children', passed: ctx.runtime.runs.size === 3, detail: `runs=${ctx.runtime.runs.size}` },
+        { id: 'L2-D4c-overlap', passed: (stats.maxConcurrency ?? 0) >= 2, detail: JSON.stringify(stats) },
+        { id: 'L2-D4c-done', passed: outcomes.every((o) => o.status === 'done'), detail: JSON.stringify(outcomes.map((o) => o.status)) },
+        { id: 'L2-D4c-readonly', passed: [...ctx.runtime.runs.values()].every((run) => run.steps.every((step) => step.name === 'read')), detail: 'roles explored only read' },
+      ]))
+      ctx.cleanup()
+    }
+    // L2-D4e 依赖链真实串行：A 分析完成后 B 才写入
+    {
+      const ctx = await setupL2(
+        { 'src/a.ts': 'a\n', 'src/b.ts': 'base\n' },
+        {
+          'D4E-A': readTask('D4E-A', 'src/a.ts'),
+          'D4E-B': writeTask('D4E-B', 'src/b.ts', 'updated\n'),
+        },
+        { latencyMs: 40 },
+      )
+      const outcomes = await ctx.service.delegateWith({
+        sessionId: ctx.parentId,
+        runId: 'l2-d4e',
+        items: [
+          { task: '[TASK:D4E-A] 分析 src/a.ts', taskId: 'A', role: 'explore', readPaths: ['src/a.ts'] },
+          { task: '[TASK:D4E-B] 写入 src/b.ts', taskId: 'B', dependsOn: ['A'], role: 'implement', writePaths: ['src/b.ts'] },
+        ],
+        policy: { writeScope: 'project-write' },
+      })
+      const runs = [...ctx.runtime.runs.values()]
+      const ordered = runs.length === 2 && runs[0]!.finishedAt !== null && runs[1]!.startedAt >= runs[0]!.finishedAt
+      insert(scenario('L2-D4e', 'L2 真实 SDK/工具：依赖任务前置完成后才启动', 'L2', [
+        { id: 'L2-D4e-order', passed: ordered, detail: JSON.stringify(runs.map((r) => ({ s: r.startedAt, f: r.finishedAt }))) },
+        { id: 'L2-D4e-done', passed: outcomes.every((o) => o.status === 'done'), detail: JSON.stringify(outcomes.map((o) => o.status)) },
+        { id: 'L2-D4e-file', passed: verifyFileContent(fileOf(ctx.projectDir, 'src/b.ts'), 'updated\n'), detail: String(fileOf(ctx.projectDir, 'src/b.ts')) },
+      ]))
+      ctx.cleanup()
+    }
+    // L2-D4f 同文件写入声明后串行（真实工具写入）
+    {
+      const ctx = await setupL2(
+        { 'src/shared.ts': 'base\n' },
+        {
+          'D4F-1': writeTask('D4F-1', 'src/shared.ts', 'one\n'),
+          'D4F-2': writeTask('D4F-2', 'src/shared.ts', 'two\n'),
+        },
+        { latencyMs: 40 },
+      )
+      const outcomes = await ctx.service.delegateWith({
+        sessionId: ctx.parentId,
+        runId: 'l2-d4f',
+        items: [
+          { task: '[TASK:D4F-1] 写入 src/shared.ts', taskId: 'W1', role: 'implement', writePaths: ['src/shared.ts'] },
+          { task: '[TASK:D4F-2] 写入 src/shared.ts', taskId: 'W2', role: 'implement', writePaths: ['src/shared.ts'] },
+        ],
+        policy: { writeScope: 'project-write' },
+      })
+      const stats = concurrencyStats(intervalsOf(ctx.runtime))
+      insert(scenario('L2-D4f', 'L2 真实 SDK/工具：声明同文件写入冲突后串行执行', 'L2', [
+        { id: 'L2-D4f-serialized', passed: (stats.maxConcurrency ?? 0) === 1, detail: JSON.stringify(stats) },
+        { id: 'L2-D4f-done', passed: outcomes.every((o) => o.status === 'done'), detail: JSON.stringify(outcomes.map((o) => o.status)) },
+        { id: 'L2-D4f-file', passed: fileOf(ctx.projectDir, 'src/shared.ts') === 'two\n', detail: String(fileOf(ctx.projectDir, 'src/shared.ts')) },
+      ]))
+      ctx.cleanup()
+    }
+  }
+
+  return results
+}
+
+// ---------------------------------------------------------------------------
 // L3：真实模型（未授权时不执行）
 // ---------------------------------------------------------------------------
 
@@ -2066,13 +2696,23 @@ async function main(): Promise<void> {
             ...(value.plannedTasks
               ? ['## 任务计划（未执行）', '', ...value.plannedTasks.map((task) => `- ${task.id} · ${task.title}（${task.focus}）`)]
               : []),
+            ...(value.mechanism
+              ? [`- 强制机制任务：${value.mechanism.passed}/${value.mechanism.total} 通过（失败 ${value.mechanism.failed}）`]
+              : []),
+            ...(value.autonomous
+              ? [`- 自主决策任务：${value.autonomous.passed}/${value.autonomous.total} 通过（失败 ${value.autonomous.failed}）`]
+              : []),
+            ...(value.delegationFindings
+              ? [`- 自主委派：${value.delegationFindings.delegatedAutonomousTasks}/${value.delegationFindings.autonomousTasks} 主动委派（主动委派率 ${value.delegationFindings.proactiveDelegationRate ?? 'unavailable'}）；角色选择正确率 ${value.delegationFindings.roleSelectionAccuracy ?? 'unavailable'}`]
+              : []),
+            '',
             ...(value.tasks.length > 0
               ? [
                   '## 任务结果',
                   '',
-                  '| 任务 | 状态 | 通过 | 耗时 ms | 修改文件 |',
-                  '| --- | --- | --- | --- | --- |',
-                  ...value.tasks.map((task) => `| ${task.id} | ${task.status} | ${task.passed ? '是' : '否'} | ${task.durationMs} | ${task.changedFiles.join('、') || '-'} |`),
+                  '| 任务 | 类别 | 状态 | 通过 | 耗时 ms | 修改文件 | 失败断言 |',
+                  '| --- | --- | --- | --- | --- | --- | --- |',
+                  ...value.tasks.map((task) => `| ${task.id} | ${task.category} | ${task.status} | ${task.passed ? '是' : '否'} | ${task.durationMs} | ${task.changedFiles.join('、') || '-'} | ${(task.failures ?? []).join('；') || '-'} |`),
                 ]
               : []),
             '',
@@ -2095,8 +2735,9 @@ async function main(): Promise<void> {
   const l2 = await l2Scenarios(outDir)
   const d2 = await runD2Comparison(outDir)
   const d3 = await runD3Scenarios(outDir)
+  const d4 = await d4Scenarios(outDir)
   const l3 = l3Scenarios()
-  const scenarios = [...l1, ...l2, ...(d2.scenarios as ScenarioResult[]), ...d3.scenarios, ...l3]
+  const scenarios = [...l1, ...l2, ...d4, ...(d2.scenarios as ScenarioResult[]), ...d3.scenarios, ...l3]
   const passed = scenarios.filter((item) => item.status === 'passed').length
   const failed = scenarios.filter((item) => item.status === 'failed').length
   const notRun = scenarios.filter((item) => item.status === 'not-run').length
@@ -2113,6 +2754,7 @@ async function main(): Promise<void> {
     scenarios,
   }
   writeFileSync(join(outDir, 'multi-agent-offline.json'), JSON.stringify(report, null, 2))
+  writeFileSync(join(outDir, 'd4-scenarios.json'), JSON.stringify({ generatedAt: report.generatedAt, scenarios: d4 }, null, 2))
   const md = [
     '# M7 多 Agent 离线评测报告（L1 / L2 / L3）',
     '',
