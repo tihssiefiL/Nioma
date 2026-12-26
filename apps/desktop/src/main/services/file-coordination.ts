@@ -22,9 +22,10 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { readFile, rename, stat, unlink, chmod, open } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { describeError } from '@nioma/protocol'
-import { toReal } from './workspace'
+import { assertLiteralWriteGrant, assertWriteGrant, toReal, type WorkspaceGrant } from './workspace'
 
 export function contentVersion(content: string | Buffer | null): string | null {
   if (content === null) return null
@@ -198,6 +199,8 @@ export class FileWriteCoordinator {
 export class FileAccessTracker {
   readonly startedAt: number
   private readonly observed = new Map<string, string | null>()
+  /** 字面请求路径 → 读取时的真实目标键（用于发现软链接在读取后切换目标）。 */
+  private readonly aliases = new Map<string, string>()
   private readonly maxEntries: number
 
   constructor(options: { startedAt?: number; maxEntries?: number } = {}) {
@@ -213,6 +216,25 @@ export class FileAccessTracker {
       if (oldest === undefined) break
       this.observed.delete(oldest)
     }
+  }
+
+  /** 记录「通过哪个字面路径读到了哪个真实目标」，用于检测链接切换。 */
+  observeAlias(requestedPathKey: string, targetPathKey: string): void {
+    if (requestedPathKey === targetPathKey) {
+      this.aliases.delete(requestedPathKey)
+      return
+    }
+    this.aliases.delete(requestedPathKey)
+    this.aliases.set(requestedPathKey, targetPathKey)
+    while (this.aliases.size > this.maxEntries) {
+      const oldest = this.aliases.keys().next().value
+      if (oldest === undefined) break
+      this.aliases.delete(oldest)
+    }
+  }
+
+  observedAliasTarget(requestedPathKey: string): string | undefined {
+    return this.aliases.get(requestedPathKey)
   }
 
   /** `undefined` 表示本运行从未观察到该路径；`null` 表示观察到「文件不存在」。 */
@@ -235,6 +257,204 @@ export function createFileCoordination(
   coordinator: FileWriteCoordinator = sharedFileCoordinator,
 ): FileCoordination {
   return { coordinator, tracker: new FileAccessTracker(), runId }
+}
+
+
+
+/** 写入目标解析后的三元组：请求路径 / 真实目标 / 是否经过软链接。 */
+export interface ResolvedWriteTarget {
+  /** 用户请求的字面绝对路径（可能是软链接路径）。 */
+  requestedPath: string
+  /** 去掉软链接后的真实写入目标（canonical）。 */
+  targetPath: string
+  /** 是否经过软链接（含目录软链接或多级链）。 */
+  viaSymlink: boolean
+  /** 经过的软链接路径链（诊断用，从请求路径到目标）。 */
+  linkChain: string[]
+}
+
+function unsafeTargetError(detail: string): Error {
+  return new Error(`${describeError('FILE_WRITE_TARGET_UNSAFE')}：${detail}`)
+}
+
+const MAX_SYMLINK_HOPS = 40
+
+/**
+ * 解析真实写入目标（同步，遵循 lstat/readlink，最多 40 层）。
+ *
+ * - 处理相对/绝对软链接、多级软链接、目录软链接与不存在的尾部（新建文件）；
+ * - 悬空软链接与循环软链接一律拒绝（FILE_WRITE_TARGET_UNSAFE），不静默替换链接；
+ * - 非软链接的已存在目标走 realpath 归一化，确保协调键/授权/记录一致。
+ */
+function resolveTargetPathSync(path: string): { path: string; exists: boolean; links: string[] } {
+  const seen = new Set<string>()
+  const links: string[] = []
+
+  const walk = (input: string, depth: number, followed: boolean): { path: string; exists: boolean } => {
+    const abs = resolve(input)
+    if (depth > MAX_SYMLINK_HOPS) throw unsafeTargetError('软链接层级超过 40 或存在循环')
+    let lst: ReturnType<typeof lstatSync> | null = null
+    try {
+      lst = lstatSync(abs)
+    } catch (error) {
+      const code = (error as { code?: string }).code
+      if (code === 'ELOOP') throw unsafeTargetError('检测到循环软链接')
+      if (code !== 'ENOENT') throw error
+    }
+    if (lst && lst.isSymbolicLink()) {
+      if (seen.has(abs)) throw unsafeTargetError('检测到循环软链接')
+      seen.add(abs)
+      links.push(abs)
+      let raw = ''
+      try {
+        raw = readlinkSync(abs)
+      } catch (error) {
+        const code = (error as { code?: string }).code
+        if (code === 'ELOOP') throw unsafeTargetError('检测到循环软链接')
+        throw error
+      }
+      const next = isAbsolute(raw) ? raw : resolve(dirname(abs), raw)
+      const resolved = walk(next, depth + 1, true)
+      if (!resolved.exists) {
+        throw unsafeTargetError(`软链接指向的目标不存在（悬空链接）：${abs}`)
+      }
+      return resolved
+    }
+    if (lst) {
+      try {
+        return { path: realpathSync.native(abs), exists: true }
+      } catch (error) {
+        const code = (error as { code?: string }).code
+        if (code === 'ELOOP') throw unsafeTargetError('检测到循环软链接')
+        throw error
+      }
+    }
+    // 不存在的路径：解析最近的存在祖先（包括目录软链接），保留未存在的尾部。
+    const parent = dirname(abs)
+    if (parent === abs) return { path: abs, exists: false }
+    if (followed) return { path: abs, exists: false }
+    const resolvedParent = walk(parent, depth + 1, false)
+    return { path: join(resolvedParent.path, basename(abs)), exists: false }
+  }
+
+  const result = walk(path, 0, false)
+  return { ...result, links }
+}
+
+/**
+ * 解析并校验写入目标：请求路径字面授权 + 软链接解析 + 真实目标授权。
+ *
+ * 任何一步失败都抛出明确错误，调用方不得回退到「直接替换请求路径」。
+ */
+export function resolveWriteTarget(requestedPath: string, grants: WorkspaceGrant[]): ResolvedWriteTarget {
+  const requested = resolve(requestedPath)
+  // 1) 请求路径本身必须位于「字面」写入授权内（防止授权目录外的软链接借道写入）。
+  assertLiteralWriteGrant(requested, grants)
+  const resolved = resolveTargetPathSync(requested)
+  let viaSymlink = resolved.links.length > 0
+  if (!viaSymlink) {
+    // 检查授权根之内的目录软链接（不把系统级 /var -> /private/var 别名算作用户软链接）。
+    for (const grant of grants) {
+      const root = resolve(grant.root)
+      const relativeStart = requested.startsWith(`${root}/`) ? root : null
+      if (!relativeStart) continue
+      const tail = requested.slice(root.length + 1).split('/')
+      let current = root
+      for (const segment of tail) {
+        current = join(current, segment)
+        try {
+          if (lstatSync(current).isSymbolicLink()) {
+            viaSymlink = true
+            break
+          }
+        } catch {
+          break
+        }
+      }
+      if (viaSymlink) break
+    }
+  }
+  if (resolved.exists) {
+    // 真实目标不能是目录（软链接到目录的写入应被拒绝，而不是替换目录）。
+    try {
+      if (statSync(resolved.path).isDirectory()) {
+        throw unsafeTargetError('真实目标是一个目录，不能用文件写入替换')
+      }
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'ENOENT') throw error
+    }
+  }
+  // 2) 真实目标必须重新通过 WorkspaceGrant 写授权检查（含 root/失效/files 限制）。
+  assertWriteGrant(resolved.path, grants)
+  return {
+    requestedPath: requested,
+    targetPath: resolved.path,
+    viaSymlink,
+    linkChain: resolved.links,
+  }
+}
+
+/**
+ * 带软链接一致性复核的原子写入：
+ * 临时文件写在与真实目标相同的目录（确保同文件系统 rename 原子）；
+ * rename 前重新解析请求路径与授权，确认链接/目标没有在检查后切换，并可选复核磁盘版本。
+ */
+export async function atomicWriteResolvedTarget(
+  target: ResolvedWriteTarget,
+  content: string,
+  options: {
+    grants?: WorkspaceGrant[]
+    expectedVersion?: string | null
+    signal?: AbortSignal
+  } = {},
+): Promise<void> {
+  const verified = await writeTempForTarget(target.targetPath, content)
+  try {
+    if (options.signal?.aborted) throw abortError(options.signal)
+    if (options.grants) {
+      const again = resolveWriteTarget(target.requestedPath, options.grants)
+      if (again.targetPath !== target.targetPath) {
+        throw fileConflictError('软链接在写入前切换了目标，已放弃本次写入')
+      }
+    }
+    if (options.expectedVersion !== undefined) {
+      const current = await readDiskVersion(target.targetPath)
+      if (current !== options.expectedVersion) {
+        throw fileConflictError('文件在写入落盘前被其他会话或外部修改')
+      }
+    }
+    await rename(verified.temp, target.targetPath)
+  } catch (error) {
+    await unlink(verified.temp).catch(() => undefined)
+    throw error
+  }
+}
+
+async function writeTempForTarget(
+  targetPath: string,
+  content: string,
+): Promise<{ temp: string; mode: number | undefined }> {
+  const dir = dirname(targetPath)
+  const temp = join(dir, `.${basename(targetPath)}.nioma-${randomUUID().slice(0, 8)}.tmp`)
+  let mode: number | undefined
+  try {
+    mode = (await stat(targetPath)).mode
+  } catch {
+    mode = undefined
+  }
+  try {
+    const handle = await open(temp, 'wx', mode ?? 0o666)
+    try {
+      await handle.writeFile(content, 'utf8')
+    } finally {
+      await handle.close()
+    }
+    if (mode !== undefined) await chmod(temp, mode)
+    return { temp, mode }
+  } catch (error) {
+    await unlink(temp).catch(() => undefined)
+    throw error
+  }
 }
 
 /** 原子写入：同目录临时文件 + rename；保留原文件权限；失败清理临时文件。 */
@@ -273,12 +493,20 @@ export async function atomicWriteFile(path: string, content: string): Promise<vo
  */
 export function assertWriteVersion(options: {
   pathKey: string
+  /** 本次写入请求的字面路径（未跟随软链接）；用于检测链接目标切换。 */
+  requestedPathKey?: string
   currentVersion: string | null
   nextContent: string
   coordination: FileCoordination
 }): void {
   const { pathKey, currentVersion, nextContent, coordination } = options
   const { tracker, coordinator, runId } = coordination
+  if (options.requestedPathKey) {
+    const aliasTarget = tracker.observedAliasTarget(options.requestedPathKey)
+    if (aliasTarget !== undefined && aliasTarget !== pathKey) {
+      throw fileConflictError('该软链接在本运行读取后切换了指向的目标，当前写入基于过期的链接目标')
+    }
+  }
   if (currentVersion !== null && contentVersion(nextContent) === currentVersion) return
 
   const observed = tracker.observedVersion(pathKey)

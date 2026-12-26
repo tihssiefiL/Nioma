@@ -36,6 +36,8 @@ export const ERROR_CODES = {
    * 本次写入被拒绝（不会静默覆盖）。模型需重新读取最新内容后重新生成修改。
    */
   FILE_WRITE_CONFLICT: '文件已被其他会话或外部修改，已拒绝覆盖；请重新读取最新内容后再修改',
+  /** 写入目标经过软链接后无法安全解析（悬空/循环/指向未授权目录或目标切换）。 */
+  FILE_WRITE_TARGET_UNSAFE: '写入目标无法安全解析（悬空或循环软链接/目标变化），已拒绝写入',
   // session references（会话路径引用）
   REFERENCE_NOT_FOUND: '引用的路径不存在',
   REFERENCE_INVALID_TYPE: '只能引用普通文件或文件夹',
@@ -117,6 +119,10 @@ export const ERROR_CODES = {
   DELEGATION_TIMEOUT: '子会话执行超时',
   /** 当前环境不支持派发（纯对话模式 / 未绑定项目 / 渠道不可用）。 */
   DELEGATION_UNAVAILABLE: '当前会话不能派发子会话',
+  /** 任务依赖图非法（重复 taskId / 不存在依赖 / 循环依赖）。 */
+  DELEGATION_PLAN_INVALID: '委派任务计划非法（依赖或任务标识不合法）',
+  /** 完全一致的等价子任务正在运行/排队或已完成且文件未变化。 */
+  DELEGATION_DUPLICATE: '检测到完全一致的重复子任务，已跳过重复执行',
   // in-session rewind
   REWIND_SESSION_RUNNING: '当前会话正在运行，结束后再回退',
   /** 要回退的轮次不在当前分支上（可能已被回退或被删）。 */

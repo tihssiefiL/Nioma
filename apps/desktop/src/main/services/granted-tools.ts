@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { globSync } from 'node:fs'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 
@@ -29,6 +30,8 @@ export function createGrantedReadTool(
         const buffer = readFileSync(path)
         // 记录本运行观察到的文件版本：并发保护在 write 前据此判断是否已被他人修改。
         tracker?.observe(coordinationKey(path), contentVersion(buffer))
+        // 记录请求字面路径与真实目标的对应关系，供写入时发现链接切换。
+        tracker?.observeAlias(resolve(path), coordinationKey(path))
         return buffer
       },
       access: async (path) => {

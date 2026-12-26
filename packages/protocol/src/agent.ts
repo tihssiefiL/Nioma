@@ -64,6 +64,8 @@ export interface ChangedFile {
   afterBackupPath?: string | null
   /** True once the user has reverted this change. */
   reverted?: boolean
+  /** 软链接写入时的真实目标路径（撤销/冲突检查按它定位，保留链接本身）。 */
+  targetPath?: string
 }
 
 /**
@@ -326,9 +328,17 @@ export interface DelegationTask {
   role?: DelegationRole
   /** 有限的结构化验收条件；缺省不配置。不支持任意命令。 */
   acceptance?: DelegationAcceptance
+  /** 批次内任务标识（第十二轮）；缺省按顺序生成 t1..tn。 */
+  taskId?: string
+  /** 依赖的 taskId 列表；前置成功后才会启动。 */
+  dependsOn?: string[]
+  /** 声明读取路径（仅调度提示，不作为安全授权依据）。 */
+  readPaths?: string[]
+  /** 声明写入路径（仅调度提示；未声明路径仍由底层文件冲突保护兜底）。 */
+  writePaths?: string[]
 }
 
-export type DelegationStatus = 'done' | 'failed' | 'stopped' | 'timeout'
+export type DelegationStatus = 'done' | 'failed' | 'stopped' | 'timeout' | 'blocked'
 
 /**
  * Default whole-batch deadline. Shared so the runtime's host-call timeout and
@@ -373,6 +383,14 @@ export interface DelegationOutcome {
   delivery?: DelegationDelivery
   /** 子任务的 Token / 费用事实（缺失时 available=false，不用 0 冒充）。 */
   usage?: DelegationUsageSummary
+  /** 任务标识（第十二轮）。 */
+  taskId?: string
+  /** 等待并发资源/依赖/冲突造成的排队时长。 */
+  queueWaitMs?: number
+  /** 未启动原因（依赖失败/并发取消等）。 */
+  blockedReason?: string
+  /** 同批次完全重复任务复用来源。 */
+  deduplicatedFrom?: string
 }
 
 export type DelegationDeliveryStatus =
@@ -383,6 +401,7 @@ export type DelegationDeliveryStatus =
   | 'cancelled'
   | 'timeout'
   | 'conflict'
+  | 'blocked'
   | 'none'
 
 export interface DelegationAcceptanceResult {
@@ -496,7 +515,13 @@ export interface DelegationBatchChildSummary {
   childRunId?: string
   title: string
   role: DelegationRole
-  status: 'done' | 'failed' | 'stopped' | 'timeout'
+  status: 'done' | 'failed' | 'stopped' | 'timeout' | 'blocked'
+  taskId?: string
+  dependsOn?: string[]
+  writePaths?: string[]
+  queueWaitMs?: number
+  queueReason?: string
+  blockedReason?: string
   deliveryStatus?: DelegationDeliveryStatus
   durationMs?: number
   startedAt?: number
@@ -504,6 +529,14 @@ export interface DelegationBatchChildSummary {
   usage: DelegationUsageSummary
   truncated?: boolean
 }
+
+export type DelegationDecisionValue =
+  | 'single'
+  | 'delegate'
+  | 'parallel'
+  | 'sequential'
+  | 'limited'
+  | 'blocked'
 
 export interface DelegationBatchSummary {
   /** 批次标识：沿用父 runId，便于与执行记录/日志一一对应。 */
@@ -520,6 +553,8 @@ export interface DelegationBatchSummary {
     verified: number
     unverified: number
     conflictOrPartial: number
+    blocked: number
+    queued: number
   }
   /** 子任务从最早开始到最晚结束的墙钟跨度（并行，不是逐个相加）。 */
   parallelWallClockMs: number
@@ -533,5 +568,8 @@ export interface DelegationBatchSummary {
   totalUsage: DelegationUsageTotals
   /** 是否所有子任务都已有可用 usage 与成本（缺失时为 false）。 */
   complete: boolean
+  /** 确定性委派决策与原因（第十二轮）。 */
+  decision?: DelegationDecisionValue
+  decisionReasons?: string[]
   generatedAt: number
 }

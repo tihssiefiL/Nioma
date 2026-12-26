@@ -204,4 +204,32 @@ export function assertWriteGrant(path: string, grants: WorkspaceGrant[]): void {
   }
 }
 
+/**
+ * 按「用户请求的字面路径」检查写授权（不跟随软链接）。
+ *
+ * 与 assertWriteGrant 的区别：后者通过 toReal 跟随软链接检查真实目标。
+ * 写入软链接时两者都必须通过——请求路径必须位于写授权目录内，且它指向的
+ * 真实目标也必须重新通过写授权检查；否则一个位于项目内、指向项目外的软链接
+ * 会让「按字面路径检查」看起来合法。
+ */
+export function assertLiteralWriteGrant(path: string, grants: WorkspaceGrant[]): void {
+  const literal = resolve(path)
+  let expired = false
+  for (const grant of grants) {
+    const root = resolve(grant.root)
+    const realRoot = toReal(grant.root)
+    if (!isInsideBase(literal, root) && !isInsideBase(literal, realRoot)) continue
+    if (!isGrantLive(grant)) {
+      expired = true
+      continue
+    }
+    if (grant.mode !== 'write') {
+      throw new Error(describeError('GRANT_READ_ONLY', path))
+    }
+    return
+  }
+  if (expired) throw new Error(describeError('GRANT_EXPIRED', path))
+  throw new Error(describeError('PATH_OUTSIDE_GRANT', path))
+}
+
 export { PATH_OUTSIDE_GRANT }

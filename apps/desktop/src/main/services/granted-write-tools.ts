@@ -1,22 +1,26 @@
 import { access, mkdir, readFile } from 'node:fs/promises'
-import { constants, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { constants, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join, resolve, dirname } from 'node:path'
 import { createTwoFilesPatch, diffLines } from 'diff'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
 import { describeError, type ChangedFile, type ProtectedWriteOperation } from '@nioma/protocol'
-import { assertWriteGrant, resolveWorkspacePath, type WorkspaceGrant } from './workspace'
+import { assertWriteGrant, resolveWorkspacePath, toReal, type WorkspaceGrant } from './workspace'
 import {
   assertWriteVersion,
   atomicWriteFile,
+  atomicWriteResolvedTarget,
   contentVersion,
   coordinationKey,
   fileConflictError,
   readDiskVersion,
+  resolveWriteTarget,
   type FileCoordination,
+  type ResolvedWriteTarget,
 } from './file-coordination'
 
 /**
@@ -38,6 +42,8 @@ export function hashContent(value: string | Buffer): string {
 }
 
 interface ChangeEntry {
+  /** 面向用户的路径（首次写入时的请求路径，可能是软链接）。 */
+  path: string
   before: string | null
   beforeHash: string | null
   after: string
@@ -47,12 +53,15 @@ interface ChangeEntry {
   afterBackupPath: string | null
   /** 增量推送是否已经报过这个版本；写入后置脏，推送后清掉。 */
   dirty: boolean
+  /** 经软链接写入时的真实目标路径（撤销按它定位，保留链接）。 */
+  targetPath?: string
 }
 
 interface WriteJournalLine {
   sessionId?: string
   runId?: string
   path: string
+  targetPath?: string
   isNew: boolean
   beforeHash: string | null
   afterHash: string
@@ -82,8 +91,15 @@ export class ChangeCollector {
    * 写入前：保存原始内容与写入意图、生成写入后的快照。
    * 这里抛错时调用方还没有动目标文件，原文件保持不变。
    */
-  prepareWrite(path: string, before: string | null, after: string): void {
-    const existing = this.entries.get(path)
+  prepareWrite(
+    path: string,
+    before: string | null,
+    after: string,
+    options: { targetPath?: string } = {},
+  ): void {
+    const targetPath = options.targetPath && options.targetPath !== path ? options.targetPath : undefined
+    const entryKey = targetPath ?? path
+    const existing = this.entries.get(entryKey)
     const beforeHash = existing ? existing.beforeHash : before === null ? null : hashContent(before)
     const afterHash = hashContent(after)
 
@@ -108,8 +124,10 @@ export class ChangeCollector {
         backupPath,
         afterBackupPath,
         at: Date.now(),
+        ...(targetPath ? { targetPath } : {}),
       })
       this.pending.set(path, {
+        path: existing?.path ?? path,
         before: existing ? existing.before : before,
         beforeHash,
         after,
@@ -117,12 +135,14 @@ export class ChangeCollector {
         isNew,
         backupPath,
         afterBackupPath,
+        ...(targetPath ? { targetPath } : {}),
         dirty: true,
       })
       return
     }
 
     this.pending.set(path, {
+      path: existing?.path ?? path,
       before: existing ? existing.before : before,
       beforeHash,
       after,
@@ -130,6 +150,7 @@ export class ChangeCollector {
       isNew,
       backupPath,
       afterBackupPath: null,
+      ...(targetPath ? { targetPath } : {}),
       dirty: true,
     })
   }
@@ -139,19 +160,26 @@ export class ChangeCollector {
     const staged = this.pending.get(path)
     if (!staged) return
     this.pending.delete(path)
-    const existing = this.entries.get(path)
+    const entryKey = staged.targetPath ?? staged.path
+    const existing = this.entries.get(entryKey)
     if (existing) {
-      // 同一轮多次写入：保留第一次的 before / 备份，只更新最终内容与摘要。
-      this.entries.set(path, {
+      // 同一轮多次写入（含经由不同软链接别名写同一真实目标）：
+      // 保留第一次的 before / 备份与展示路径，只更新最终内容与摘要。
+      this.entries.set(entryKey, {
         ...existing,
         after: staged.after,
         afterHash: staged.afterHash,
         afterBackupPath: staged.afterBackupPath,
+        ...(staged.targetPath
+          ? { targetPath: staged.targetPath }
+          : existing.targetPath
+            ? { targetPath: existing.targetPath }
+            : {}),
         dirty: true,
       })
       return
     }
-    this.entries.set(path, staged)
+    this.entries.set(entryKey, staged)
   }
 
   private appendJournal(line: WriteJournalLine): void {
@@ -163,14 +191,19 @@ export class ChangeCollector {
    * 直接记录一次已完成写入（测试与不需要分步的调用方）。
    * 有备份目录时仍先写备份与快照，再进入总账。
    */
-  track(path: string, before: string | null, after: string): void {
-    this.prepareWrite(path, before, after)
+  track(
+    path: string,
+    before: string | null,
+    after: string,
+    options: { targetPath?: string } = {},
+  ): void {
+    this.prepareWrite(path, before, after, options)
     this.commitWrite(path)
   }
 
   /** 某个文件本轮最初的原始内容（撤销时作为三方合并的 base）。 */
   beforeOf(path: string): string | null | undefined {
-    const entry = this.entries.get(path)
+    const entry = this.entries.get(path) ?? [...this.entries.values()].find((item) => item.path === path)
     if (!entry) return undefined
     return entry.before
   }
@@ -185,10 +218,10 @@ export class ChangeCollector {
   takeDelta(): ChangedFile[] {
     const files: ChangedFile[] = []
 
-    for (const [path, entry] of this.entries) {
+    for (const entry of this.entries.values()) {
       if (!entry.dirty) continue
       entry.dirty = false
-      const change = describeChange(path, entry)
+      const change = describeChange(entry.path, entry)
       if (change) files.push(change)
     }
 
@@ -198,8 +231,8 @@ export class ChangeCollector {
   finalize(): ChangedFile[] {
     const files: ChangedFile[] = []
 
-    for (const [path, entry] of this.entries) {
-      const change = describeChange(path, entry)
+    for (const entry of this.entries.values()) {
+      const change = describeChange(entry.path, entry)
       if (change) files.push(change)
     }
 
@@ -234,8 +267,22 @@ function describeChange(path: string, entry: ChangeEntry): ChangedFile | null {
     beforeHash: entry.beforeHash,
     afterHash: entry.afterHash,
     afterBackupPath: entry.afterBackupPath,
+    ...(entry.targetPath ? { targetPath: entry.targetPath } : {}),
     ...(diffTruncated ? { diffTruncated: true } : {}),
   }
+}
+
+/** 本次工具调用已锁定的真实写入目标；供 operations 核对链接未在加锁后被切换。 */
+const writeTargetContext = new AsyncLocalStorage<{ requestedPath: string; targetPath: string }>()
+
+function resolveLockTarget(
+  rawPath: string,
+  cwd: string,
+  grants: WorkspaceGrant[],
+): { requestedPath: string; targetPath: string } {
+  const requestedPath = resolve(resolveWorkspacePath(rawPath, cwd))
+  const resolved = resolveWriteTarget(requestedPath, grants)
+  return { requestedPath, targetPath: resolved.targetPath }
 }
 
 function wrapToolWithFileLock<T extends ToolDefinition>(
@@ -249,22 +296,33 @@ function wrapToolWithFileLock<T extends ToolDefinition>(
     ...tool,
     async execute(toolCallId: unknown, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) {
       const rawPath = (params as { path?: unknown } | null)?.path
-      if (typeof rawPath !== 'string' || !rawPath.trim()) {
-        return (base as (...args: unknown[]) => unknown)(toolCallId, params, signal, onUpdate, ctx)
-      }
       const ctxCwd = (ctx as { cwd?: string } | undefined)?.cwd
       const cwd = ctxCwd?.trim() ? ctxCwd : (grants[0]?.root ?? '.')
-      const key = coordinationKey(resolveWorkspacePath(rawPath, cwd))
+      const runBase = () =>
+        Promise.resolve((base as (...args: unknown[]) => unknown)(toolCallId, params, signal, onUpdate, ctx))
+      if (typeof rawPath !== 'string' || !rawPath.trim()) return runBase()
+      // 解析真实写入目标（软链接按目标加锁，保证 alias 与真实路径串行化）；
+      // 解析失败时仍先加请求路径的锁，让内部操作抛出准确错误。
+      // 解析失败（悬空/循环/未授权）直接抛出稳定错误码：不能交给 Pi SDK
+      // 的文件变更队列，它在遇到循环软链接时只会抛出原始 ELOOP。
+      const target = resolveLockTarget(rawPath, cwd, grants)
       return coordination.coordinator.withFileLock(
-        [key],
+        [target.targetPath],
         signal instanceof AbortSignal ? signal : undefined,
-        () =>
-          Promise.resolve(
-            (base as (...args: unknown[]) => unknown)(toolCallId, params, signal, onUpdate, ctx),
-          ),
+        () => writeTargetContext.run(target, runBase),
       )
     },
   } as T
+}
+
+/** 取当前调用锁定的目标并复核路径仍解析到同一真实目标。 */
+function currentWriteTarget(requested: string, grants: WorkspaceGrant[]): ResolvedWriteTarget {
+  const resolved = resolveWriteTarget(requested, grants)
+  const locked = writeTargetContext.getStore()
+  if (locked && locked.targetPath !== resolved.targetPath) {
+    throw fileConflictError('软链接在加锁后切换了目标，已拒绝写入')
+  }
+  return resolved
 }
 
 export function createGrantedWriteTool(
@@ -277,12 +335,17 @@ export function createGrantedWriteTool(
   const raw = pi.createWriteTool('.', {
     operations: {
       writeFile: async (path, content) => {
-        assertWriteGrant(path, grants)
-        await guard?.([path], 'write')
-        const key = coordinationKey(path)
+        // 区分请求路径 / 授权路径 / 协调键 / 真实写入目标：真实目标重新通过
+        // WorkspaceGrant 检查，写入落在真实目标上，软链接本身保持不变。
+        const target = currentWriteTarget(path, grants)
+        const key = target.targetPath
+        await guard?.(
+          target.viaSymlink ? [target.requestedPath, target.targetPath] : [target.requestedPath],
+          'write',
+        )
         let beforeBuffer: Buffer | null = null
         try {
-          beforeBuffer = await readFile(path)
+          beforeBuffer = await readFile(key)
         } catch (error) {
           if ((error as { code?: string }).code !== 'ENOENT') throw error
         }
@@ -290,6 +353,7 @@ export function createGrantedWriteTool(
           // 版本校验在锁内、写入前执行：读取后/本 run 启动后被其他会话修改则拒绝覆盖。
           assertWriteVersion({
             pathKey: key,
+            requestedPathKey: target.requestedPath,
             currentVersion: contentVersion(beforeBuffer),
             nextContent: content,
             coordination,
@@ -297,8 +361,13 @@ export function createGrantedWriteTool(
         }
         const before = beforeBuffer ? beforeBuffer.toString('utf8') : null
         // 备份与意图先落盘；这里失败会直接抛出，目标文件保持不变。
-        collector.prepareWrite(path, before, content)
-        await atomicWriteFile(path, content)
+        collector.prepareWrite(path, before, content, {
+          ...(target.viaSymlink ? { targetPath: target.targetPath } : {}),
+        })
+        await atomicWriteResolvedTarget(target, content, {
+          grants,
+          expectedVersion: contentVersion(beforeBuffer),
+        })
         collector.commitWrite(path)
         if (coordination) {
           coordination.tracker.observe(key, contentVersion(content))
@@ -568,37 +637,49 @@ export function createGrantedEditTool(
   const editTool = pi.createEditTool('.', {
     operations: {
       readFile: async (path) => {
-        assertWriteGrant(path, grants)
-        const buffer = await readFile(path)
+        const target = currentWriteTarget(path, grants)
+        const buffer = await readFile(target.targetPath)
         readContents.set(path, buffer.toString('utf8'))
         readVersions.set(path, contentVersion(buffer))
+        // 同时按真实目标记一份，避免 Pi 内部路径归一差异导致查不到。
+        readVersions.set(target.targetPath, contentVersion(buffer))
         return buffer
       },
       writeFile: async (path, content) => {
-        assertWriteGrant(path, grants)
+        const target = currentWriteTarget(path, grants)
+        const key = target.targetPath
         assertSafeAtWrite(path)
-        await guard?.([path], 'edit')
-        const key = coordinationKey(path)
+        await guard?.(
+          target.viaSymlink ? [target.requestedPath, target.targetPath] : [target.requestedPath],
+          'edit',
+        )
+        const readVersion =
+          readVersions.get(path) !== undefined ? readVersions.get(path) : readVersions.get(key)
         if (coordination) {
-          const currentVersion = await readDiskVersion(path)
-          const readVersion = readVersions.get(path)
+          const currentVersion = await readDiskVersion(key)
           if (readVersion !== undefined && readVersion !== currentVersion) {
             throw fileConflictError('文件在本次编辑读取之后、写盘之前被其他会话或外部修改')
           }
         }
-        const before = existsSync(path) ? readFileSync(path, 'utf8') : null
-        collector.prepareWrite(path, before, content)
-        await atomicWriteFile(path, content)
+        const before = existsSync(key) ? readFileSync(key, 'utf8') : null
+        collector.prepareWrite(path, before, content, {
+          ...(target.viaSymlink ? { targetPath: target.targetPath } : {}),
+        })
+        await atomicWriteResolvedTarget(target, content, {
+          grants,
+          expectedVersion: readVersion,
+        })
         collector.commitWrite(path)
         readVersions.delete(path)
+        readVersions.delete(key)
         if (coordination) {
           coordination.tracker.observe(key, contentVersion(content))
           coordination.coordinator.recordWrite(key, coordination.runId)
         }
       },
       access: async (path) => {
-        assertWriteGrant(path, grants)
-        await access(path, constants.R_OK | constants.W_OK)
+        const target = resolveWriteTarget(path, grants)
+        await access(target.targetPath, constants.R_OK | constants.W_OK)
       },
     },
   })

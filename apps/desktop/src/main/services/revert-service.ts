@@ -13,6 +13,7 @@ import type {
 import type { SessionLog } from './session-log'
 import { assertWriteGrant, type WorkspaceGrant } from './workspace'
 import { hashContent } from './granted-write-tools'
+import { resolveWriteTarget } from './file-coordination'
 import { mergeThreeWay } from './merge3'
 
 /**
@@ -48,7 +49,7 @@ export class RevertService {
     this.assertUsable(change)
     assertWriteGrant(path, grants)
     this.guard?.(sessionId, [path])
-    return { turnId: turn.id, files: [this.plan(change)] }
+    return { turnId: turn.id, files: [this.plan(change, grants)] }
   }
 
   previewTurn(sessionId: string, turnId: string, grants: WorkspaceGrant[]): RevertPreview {
@@ -58,7 +59,7 @@ export class RevertService {
       if (change.reverted) continue
       assertWriteGrant(change.path, grants)
       this.guard?.(sessionId, [change.path])
-      files.push(this.plan(change))
+      files.push(this.plan(change, grants))
     }
     return { turnId: turn.id, files }
   }
@@ -75,7 +76,7 @@ export class RevertService {
     assertWriteGrant(path, grants)
     this.guard?.(sessionId, [path])
 
-    const plan = this.plan(change)
+    const plan = this.plan(change, grants)
     if (plan.reason === 'backup-missing') throw new Error('备份缺失，无法撤销该改动')
     const strategy = options.strategy ?? 'abort'
 
@@ -98,9 +99,10 @@ export class RevertService {
       }
     }
 
-    const snapshotPath = this.snapshot(sessionId, turn.id, path)
+    const diskPath = this.targetOf(change, grants).path
+    const snapshotPath = this.snapshot(sessionId, turn.id, diskPath)
     if (change.isNew) {
-      if (existsSync(path)) rmSync(path, { force: true })
+      if (existsSync(diskPath)) rmSync(diskPath, { force: true })
     } else {
       const backupPath = change.backupPath
       if (!backupPath || !existsSync(backupPath)) {
@@ -110,7 +112,7 @@ export class RevertService {
         strategy === 'merge' && plan.mergeText !== undefined && plan.mergeText !== null
           ? plan.mergeText
           : readFileSync(backupPath, 'utf8')
-      writeFileSync(path, content, 'utf8')
+      writeFileSync(diskPath, content, 'utf8')
     }
 
     this.sessionLog.appendRevert(sessionId, turn.id, path)
@@ -154,7 +156,7 @@ export class RevertService {
       for (const change of entry.pending) {
         assertWriteGrant(change.path, grants)
         this.guard?.(sessionId, [change.path])
-        const plan = this.plan(change)
+        const plan = this.plan(change, grants)
         if (plan.reason === 'backup-missing') throw new Error('备份缺失，无法撤销该改动')
         plans.push(plan)
       }
@@ -218,7 +220,7 @@ export class RevertService {
     const plans = pending.map((change) => {
       assertWriteGrant(change.path, grants)
       this.guard?.(sessionId, [change.path])
-      return this.plan(change)
+      return this.plan(change, grants)
     })
     const blocking = plans.filter((plan) => plan.status !== 'clean')
     const strategy = options.strategy ?? 'abort'
@@ -272,10 +274,38 @@ export class RevertService {
     if (change.reverted) throw new Error('该改动已撤销')
   }
 
-  private plan(change: ChangedFile): RevertFilePlan {
+  /**
+   * 撤销实际作用的文件路径：软链接改动记录会带 targetPath（真实目标），
+   * 撤销写真实目标以保留链接本身；同时校验链接仍指向同一目标、且目标在授权内。
+   */
+  private targetOf(change: ChangedFile, grants: WorkspaceGrant[]): { path: string; changed: boolean } {
+    const target = change.targetPath && change.targetPath !== change.path ? change.targetPath : change.path
+    assertWriteGrant(target, grants)
+    if (target !== change.path) {
+      try {
+        const resolved = resolveWriteTarget(change.path, grants)
+        if (resolved.targetPath !== target) return { path: target, changed: true }
+      } catch {
+        return { path: target, changed: true }
+      }
+    }
+    return { path: target, changed: false }
+  }
+
+  private plan(change: ChangedFile, grants: WorkspaceGrant[] = []): RevertFilePlan {
     const path = change.path
-    const currentExists = existsSync(path)
-    const currentText = currentExists ? readFileSync(path, 'utf8') : null
+    const target = this.targetOf(change, grants)
+    if (target.changed) {
+      return {
+        path,
+        action: change.isNew ? 'delete' : 'restore',
+        status: 'conflict',
+        reason: 'target-changed',
+      }
+    }
+    const diskPath = target.path
+    const currentExists = existsSync(diskPath)
+    const currentText = currentExists ? readFileSync(diskPath, 'utf8') : null
     const targetText =
       change.isNew || !change.backupPath || !existsSync(change.backupPath)
         ? null

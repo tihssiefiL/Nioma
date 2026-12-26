@@ -256,7 +256,7 @@ export const SESSION_PUSH = {
   REMOVED: 'session:removed',
 } as const
 
-export type RevertConflictReason = 'modified' | 'missing' | 'unverified' | 'backup-missing'
+export type RevertConflictReason = 'modified' | 'missing' | 'unverified' | 'backup-missing' | 'target-changed'
 
 /** 单个文件撤销前的判定结果。 */
 export interface RevertFilePlan {

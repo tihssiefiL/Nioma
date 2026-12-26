@@ -273,6 +273,7 @@ export type {
   AgentSendResult,
   AgentToolPolicy,
   DelegationRole,
+  DelegationDecisionValue,
   DelegationDelivery,
   DelegationDeliveryStatus,
   DelegationAcceptance,
