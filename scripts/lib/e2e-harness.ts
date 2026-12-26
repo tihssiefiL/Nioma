@@ -346,11 +346,18 @@ export async function waitForTurnEnd(
     /** 提问弹窗的答案；给了就照答，没给才跳过。模拟真实用户，而不是逼模型猜。 */
     answer?: string
     onDialog?: (kind: 'approval' | 'ask') => void
+    /** 轮询期间回调（评测夹具用：观察到特定工具步骤后注入并发修改等）。 */
+    onPoll?: () => Promise<void> | void
   },
 ): Promise<string> {
   const onDialog = options?.onDialog
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
+    try {
+      await options?.onPoll?.()
+    } catch {
+      // 夹具回调不能中断等待终态
+    }
     const state = await page.evaluate(
       () => document.querySelector('.chat')?.getAttribute('data-state') ?? '',
     )
@@ -453,6 +460,8 @@ export async function ask(
   timeoutMs = 300_000,
   /** 模型提问时的答复；不给就跳过。 */
   reply?: string,
+  /** 轮询期间回调（评测夹具注入并发修改等）。 */
+  hooks?: { onPoll?: () => Promise<void> | void },
 ): Promise<TurnOutcome> {
   await waitForIdle(page)
   await expandLastSteps(page).catch(() => undefined)
@@ -468,6 +477,7 @@ export async function ask(
     onDialog: () => {
       dialogs += 1
     },
+    ...(hooks?.onPoll ? { onPoll: hooks.onPoll } : {}),
   })
 
   await expandLastSteps(page).catch(() => undefined)

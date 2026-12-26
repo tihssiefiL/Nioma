@@ -9,10 +9,33 @@ type CallUsage = Pick<Usage, 'input' | 'output' | 'cacheRead' | 'cacheWrite'> & 
 // https://api-docs.deepseek.com/zh-cn/quick_start/pricing
 // https://api-docs.deepseek.com/quick_start/pricing
 // 每百万 Token 空闲时段价格，依次为未命中、命中、输出。高峰价为两倍。
-const rates = {
+export const OFFICIAL_RATES = {
   flash: { CNY: [1, 0.02, 4], USD: [0.15, 0.003, 0.6] },
   pro: { CNY: [4.5, 0.15, 13.5], USD: [0.66, 0.022, 1.98] },
 } as const
+const rates = OFFICIAL_RATES
+
+/** 评测预算按人民币记账：渠道以 USD 回报时使用与生产一致的汇率口径。 */
+export const USD_TO_CNY = 7.2
+
+/**
+ * 缺失成本时的保守目录估算（人民币）：与生产官方单价一致；未知模型按 pro 计价；
+ * cacheWrite 无单独目录价，按未命中输入价计。仅用于估算并明确标注 estimated。
+ */
+export function estimateUsageCostCny(input: {
+  modelId?: string
+  input: number
+  cacheRead: number
+  cacheWrite: number
+  output: number
+}): number {
+  const model = input.modelId?.toLowerCase() ?? ''
+  const tier = /flash/.test(model) && !/pro/.test(model) ? OFFICIAL_RATES.flash.CNY : OFFICIAL_RATES.pro.CNY
+  const inputTokens = Math.max(0, input.input) + Math.max(0, input.cacheWrite)
+  const cacheRead = Math.max(0, input.cacheRead)
+  const output = Math.max(0, input.output)
+  return (inputTokens * tier[0] + cacheRead * tier[1] + output * tier[2]) / 1_000_000
+}
 
 function officialModel(channel: AgentChannel) {
   if (channel.provider !== 'deepseek' || !/^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/.test(channel.baseUrl)) return
