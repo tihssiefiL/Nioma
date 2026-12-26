@@ -31,6 +31,18 @@ try {
     await page.locator('.file-tree').first().screenshot({ path: '/tmp/nioma-file-hover.png' })
   }
   await page.mouse.move(4, 420)
+  const extensions = page.locator('.composer-extensions button')
+  for (const trigger of await extensions.all()) {
+    await trigger.click()
+    const popup = page.locator('.mcp-popover, .skill-popover, .plugin-popover').first()
+    await popup.waitFor({ timeout: 2500 })
+    const anchor = await trigger.boundingBox()
+    const panel = await popup.boundingBox()
+    if (!anchor || !panel || Math.abs(panel.x - anchor.x) > 2 || panel.y + panel.height > anchor.y) {
+      throw new Error('扩展弹框应在触发按钮上方左对齐')
+    }
+    await trigger.click()
+  }
   for (const [width, scale, empty] of [
     [1168, 1], [900, 1], [980, 1], [1080, 1], [1240, 1], [1380, 1], [1500, 1],
     [900, 1.1], [900, 1.25], [900, 1.5], [1080, 1, true], [900, 1, true],
@@ -49,12 +61,14 @@ try {
     const layout = await page.evaluate(() => {
       const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect()
       const toolbar = rect('.composer-toolbar')
-      const controls = [...document.querySelectorAll('.composer-toolbar button, .composer-toolbar .context-meter-main')]
+      const card = rect('.composer-card')
+      const meter = rect('.composer-meta .context-meter')
+      const controls = [...document.querySelectorAll('.composer-toolbar button, .composer-meta .context-meter-main, .composer-extensions button')]
         .filter((el) => !el.parentElement?.closest('.context-meter-main'))
         .map((el) => ({ name: el.className, rect: el.getBoundingClientRect() }))
       const issues: string[] = []
       for (const [i, { name, rect: r }] of controls.entries()) {
-        if (r.left < toolbar.left - 1 || r.right > toolbar.right + 1) issues.push(name + ' overflow')
+        if (r.left < card.left - 1 || r.right > card.right + 1) issues.push(name + ' overflow')
         for (const other of controls.slice(i + 1)) {
           if (Math.min(r.right, other.rect.right) - Math.max(r.left, other.rect.left) > 1 &&
               Math.min(r.bottom, other.rect.bottom) - Math.max(r.top, other.rect.top) > 1) issues.push(name + ' overlaps ' + other.name)
@@ -62,6 +76,9 @@ try {
       }
       const send = rect('.composer-send')
       const model = rect('.model-trigger')
+      if (Math.abs(model.left - meter.right - 8) > 1 || Math.abs(model.y + model.height / 2 - meter.y - meter.height / 2) > 1) {
+        issues.push('context detached from model')
+      }
       if (!send.width || Math.abs(send.y - model.y) > 2) issues.push('send detached from model')
       if (rect('.projects-header-actions').height > 30) issues.push('session header wrapped')
       if (rect('.project-name').width < 135) issues.push('project actions reserve space')

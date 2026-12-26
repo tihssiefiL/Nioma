@@ -41,8 +41,8 @@ function installBridge(seed: SessionTaskItem[]) {
 async function renderPanel(): Promise<HTMLElement> {
   render(<SessionTaskPanel sessionId="s1" />)
   // 计划是异步拉来的，等 chip 出现再断言。
-  await waitFor(() => expect(screen.getByRole('button', { name: /没有进行中的步骤|正在做/ })).toBeTruthy())
-  return screen.getByRole('button', { name: /没有进行中的步骤|正在做/ })
+  await waitFor(() => expect(screen.getByRole('button', { name: /没有进行中的步骤|上次进行到/ })).toBeTruthy())
+  return screen.getByRole('button', { name: /没有进行中的步骤|上次进行到/ })
 }
 
 describe('SessionTaskPanel', () => {
@@ -53,6 +53,13 @@ describe('SessionTaskPanel', () => {
   afterEach(() => {
     cleanup()
     vi.useRealTimers()
+  })
+
+  it('运行结束后不再显示正在做', async () => {
+    const view = render(<SessionTaskPanel sessionId="s1" busy />)
+    await screen.findByText(/正在做：写 e2e 配置/)
+    view.rerender(<SessionTaskPanel sessionId="s1" />)
+    expect(screen.getByText(/上次进行到：写 e2e 配置/)).toBeTruthy()
   })
 
   it('悬停 chip 展开，移出后收起', async () => {

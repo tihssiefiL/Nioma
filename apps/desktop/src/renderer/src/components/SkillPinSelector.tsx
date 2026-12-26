@@ -73,7 +73,7 @@ export function SkillPinSelector({
     open,
     triggerRef: rootRef,
     popupRef,
-    placement: 'bottom-end',
+    placement: 'bottom-start',
     gap: 8,
     minWidth: 296,
     maxWidth: 320,

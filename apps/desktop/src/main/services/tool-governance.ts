@@ -107,9 +107,16 @@ export function withSpill(tool: ToolDefinition, spillDir: string): ToolDefinitio
  * (tool name + args) REPEAT_LIMIT times in a row, append a reminder to the
  * result so it changes approach instead of burning tokens (DSH-style guard).
  */
-export function createToolGuard(): (tool: ToolDefinition) => ToolDefinition {
+export const TASK_REMINDER_INTERVAL = 12
+
+export function createToolGuard(
+  tasks?: readonly { id: string; status: string }[],
+): (tool: ToolDefinition) => ToolDefinition {
   let lastSignature: string | null = null
   let repeats = 0
+  let total = tasks?.length ?? 0
+  const completed = new Set(tasks?.filter(item => item.status === 'completed').map(item => item.id))
+  let callsSinceUpdate = 0
 
   return (tool) => {
     const execute: Execute = async (toolCallId, args, signal, onUpdate, ctx) => {
@@ -125,6 +132,29 @@ export function createToolGuard(): (tool: ToolDefinition) => ToolDefinition {
       } else {
         lastSignature = signature
         repeats = 1
+      }
+
+      // 仅提醒模型核对，工具调用次数不能证明任何步骤已通过验证。
+      if (tasks) {
+        const details = result.details as Record<string, unknown> | undefined
+        if (!failed && tool.name === 'task_plan' && details?.saved && typeof details.total === 'number') {
+          total = details.total
+          completed.clear()
+          callsSinceUpdate = 0
+        } else if (!failed && tool.name === 'task_clear') {
+          total = callsSinceUpdate = 0
+          completed.clear()
+        } else if (!failed && tool.name === 'task_set_status' && details?.updated && typeof details.id === 'string') {
+          if (details.status === 'completed') completed.add(details.id)
+          else completed.delete(details.id)
+          callsSinceUpdate = 0
+        } else if (total > completed.size && ++callsSinceUpdate >= TASK_REMINDER_INTERVAL && repeats < REPEAT_LIMIT) {
+          callsSinceUpdate = 0
+          return { ...result, content: [...result.content, {
+            type: 'text' as const,
+            text: '\n\n[系统提醒] 会话计划已有多次工具调用未更新。请用 task_list 核对，立即用 task_set_status 同步已验证完成的步骤和当前步骤，受阻时注明原因。回复前再次核对，未验证不要勾选。',
+          }] }
+        }
       }
 
       if (repeats < REPEAT_LIMIT) return result

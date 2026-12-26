@@ -1628,7 +1628,12 @@ export class RemoteService {
     for (const request of port.listPendingInteractions()) {
       const payload = request.kind === 'approval' ? request.approval
         : request.kind === 'plan' ? request.plan : request.askUser
-      const expiresAt = typeof payload.expiresAt === 'number' ? payload.expiresAt : now + payload.timeoutMs
+      // 未展示/暂停的交互没有 expiresAt，按主进程冻结的剩余预算显示，
+      // 不能用完整 timeoutMs 掩盖已消耗的时间。
+      const expiresAt =
+        typeof payload.expiresAt === 'number'
+          ? payload.expiresAt
+          : now + (typeof payload.remainingMs === 'number' ? payload.remainingMs : payload.timeoutMs)
       if (expiresAt <= now) continue
       const task = this.deps.worker.findTaskByRunId(payload.runId)
       let base: RemoteInteractionBase

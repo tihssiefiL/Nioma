@@ -308,6 +308,7 @@ function createWindow(): BrowserWindow {
     backgroundColor: windowBackgroundColor(),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
+      additionalArguments: process.env.NIOMA_DEV === '1' && !app.isPackaged ? ['--nioma-inspect-prompts'] : [],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,

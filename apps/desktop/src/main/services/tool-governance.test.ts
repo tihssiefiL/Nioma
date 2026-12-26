@@ -7,6 +7,7 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import * as Type from 'typebox'
 import {
   DEFAULT_TOOL_TIMEOUT_MS,
+  TASK_REMINDER_INTERVAL,
   REPEAT_LIMIT,
   SPILL_PREVIEW,
   SPILL_THRESHOLD,
@@ -550,4 +551,20 @@ describe('createToolGuard — 重复失败诊断（第五轮 P1）', () => {
     expect(extractText(third.content)).toBe('fresh content')
     expect(extractText(third.content)).not.toContain('[系统提醒]')
   })
+})
+
+it('长任务跨工具提醒核对进度，完成后停止提醒', async () => {
+  const guard = createToolGuard([])
+  const plan = guard({ ...fakeTool('task_plan', ''), execute: async () => ({
+    content: [], details: { saved: true, total: 1 },
+  }) })
+  const bash = guard(fakeTool('bash', 'ok'))
+  const step = async (i: number) => extractText((await call(bash, String(i), { q: String(i) })).content)
+  await call(plan, 'plan')
+  for (let i = 1; i < TASK_REMINDER_INTERVAL; i++) expect(await step(i)).toBe('ok')
+  expect(await step(TASK_REMINDER_INTERVAL)).toContain('task_set_status')
+  await call(guard({ ...fakeTool('task_set_status', ''), execute: async () => ({
+    content: [], details: { updated: true, id: 'a', status: 'completed' },
+  }) }), 'done')
+  for (let i = 1; i <= TASK_REMINDER_INTERVAL; i++) expect(await step(i)).toBe('ok')
 })

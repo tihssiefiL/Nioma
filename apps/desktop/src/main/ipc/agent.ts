@@ -1,4 +1,4 @@
-import { ipcMain } from 'electron'
+import { app, ipcMain } from 'electron'
 import {
   AGENT_IPC,
   normalizeMcpSessionChoice,
@@ -629,6 +629,13 @@ export function registerAgentIpc(
     }
     return interactions.respond(interactionId, payload)
   })
+  // 声明当前展示的交互：主进程据此只对这一条计时，未展示的排队项不消耗时间。
+  ipcMain.handle(AGENT_IPC.ACTIVATE, (_event, interactionId: unknown) => {
+    if (typeof interactionId !== 'string' || !interactionId) {
+      throw new Error('交互 ID 无效')
+    }
+    return interactions.activate(interactionId)
+  })
   ipcMain.handle(AGENT_IPC.POLL, () => drainEvents())
 
   // 渲染层刷新后的恢复：轮询队列是一次性消费的，刷新前已拖走的事件无法
@@ -648,6 +655,15 @@ export function registerAgentIpc(
     queueEvent(buildRunSnapshot(sessionId, start, live))
   }
   ipcMain.handle(AGENT_IPC.RECOVER, recover)
+
+  if (process.env.NIOMA_DEV === '1' && !app.isPackaged) {
+    ipcMain.handle(AGENT_IPC.PROMPT_INSPECT, (event, sessionId: unknown, runId: unknown, index?: number) => {
+      if (event.senderFrame !== event.sender.mainFrame || typeof sessionId !== 'string' ||
+          !store.getSession(sessionId) || typeof runId !== 'string' || !runId ||
+          (index !== undefined && !Number.isSafeInteger(index))) return { requests: [] }
+      return runtime.inspectPrompt({ sessionId, runId, index })
+    })
+  }
 
   // Context ring under the composer: read-only, no model call.
   ipcMain.handle(AGENT_IPC.CONTEXT, (_event, sessionId: unknown) => {

@@ -281,6 +281,10 @@ const api = {
       ipcRenderer.invoke(HANDOFF_IPC.LIST, sessionId),
   },
   agent: {
+    ...(process.argv.includes('--nioma-inspect-prompts') ? {
+      inspectPrompt: (sessionId: string, runId: string, index?: number): Promise<import('@nioma/protocol').PromptInspection> =>
+        ipcRenderer.invoke(AGENT_IPC.PROMPT_INSPECT, sessionId, runId, index),
+    } : {}),
     send: (
       input: string,
       sessionId: string,
@@ -390,6 +394,9 @@ const api = {
         answers?: string[][]
       },
     ): Promise<boolean> => ipcRenderer.invoke(AGENT_IPC.RESPOND, interactionId, payload),
+    /** 声明当前展示的交互：主进程只对该条计时并返回权威的剩余时间快照。 */
+    activate: (interactionId: string): Promise<import('@nioma/protocol').InteractionActivationResult> =>
+      ipcRenderer.invoke(AGENT_IPC.ACTIVATE, interactionId),
   },
   schedule: {
     pickDirectory: (): Promise<string | null> => ipcRenderer.invoke(SCHEDULE_IPC.PICK_DIRECTORY),
@@ -627,6 +634,12 @@ const api = {
       mimeType?: string,
     ): Promise<AttachmentInfo> =>
       ipcRenderer.invoke(ATTACHMENT_IPC.CREATE_IMAGE, sessionId, data, name, mimeType),
+    /** 从系统剪贴板读图并归一化为 PNG；剪贴板不是图片时返回 null。 */
+    createClipboardImage: (sessionId: string, name?: string): Promise<AttachmentInfo | null> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.CREATE_CLIPBOARD_IMAGE, sessionId, name),
+    /** 导入系统剪贴板里复制的本地文件。 */
+    createClipboardFiles: (sessionId: string): Promise<AttachmentInfo[]> =>
+      ipcRenderer.invoke(ATTACHMENT_IPC.CREATE_CLIPBOARD_FILES, sessionId),
     createFile: (
       sessionId: string,
       data: string,

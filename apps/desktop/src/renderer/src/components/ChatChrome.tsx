@@ -128,7 +128,7 @@ export function AttachIcon(): React.JSX.Element {
       strokeLinejoin="round"
       aria-hidden="true"
     >
-      <path d="M20 11.5 12 19.5a4.5 4.5 0 0 1-6.4-6.4l8.4-8.4a3 3 0 0 1 4.3 4.3l-8.4 8.4a1.5 1.5 0 0 1-2.2-2.2l7.7-7.7" />
+      <path d="M12 3v18M3 12h18" />
     </svg>
   )
 }

@@ -19,6 +19,10 @@ const CLOSE_DELAY = 260
 const RING_RADIUS = 7.5
 const RING_LENGTH = 2 * Math.PI * RING_RADIUS
 
+function formatAmount(value: number): string {
+  return value > 0 && value < 0.0001 ? value.toPrecision(3) : value.toFixed(4)
+}
+
 function percentOf(context: ContextUsage | undefined): number | null {
   if (!context) return null
   if (context.percent !== null) return Math.max(0, Math.min(100, context.percent))
@@ -119,7 +123,7 @@ export function ContextMeter({
     gap: 8,
     minWidth: 268,
     maxWidth: 280,
-    maxHeight: 360,
+    maxHeight: 440,
     viewportPadding: 12,
   })
 
@@ -199,6 +203,10 @@ export function ContextMeter({
     }
   }
 
+  // 旧日志只有 SDK 的美元金额。新日志用 null 明确标记无法可靠计价。
+  const billing = usage?.billing === undefined && usage?.cost && usage.cost > 0
+    ? { source: 'catalog', currency: 'USD', amount: usage.cost, upperBound: undefined }
+    : usage?.billing
   const promptTokens = usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0
   const hitRate = usage && promptTokens > 0 ? (usage.cacheRead / promptTokens) * 100 : null
   const tokensLabel =
@@ -279,7 +287,9 @@ export function ContextMeter({
             }}
           >
           <div className="context-pop-row context-pop-head">
-            <span>上下文窗口</span>            <span>
+            <span>上下文窗口{usage?.live ? ' · 实时' : ''}</span>
+            <span>
+              {usage?.live && context?.tokens != null ? '≈' : ''}
               {tokensLabel}
               {context ? ` / ${tokenFormatter.format(context.contextWindow)}` : ''}
               {percent === null ? '' : ` · ${percent.toFixed(1)}%`}
@@ -302,11 +312,11 @@ export function ContextMeter({
           {usage ? (
             <>
               <div className="context-pop-row">
-                <span>本轮输入</span>
+                <span>本轮输入{usage.estimated ? '（预估）' : ''}</span>
                 <span>{tokenFormatter.format(usage.input)}</span>
               </div>
               <div className="context-pop-row">
-                <span>本轮输出</span>
+                <span>本轮输出{usage.estimated ? '（预估）' : ''}</span>
                 <span>{tokenFormatter.format(usage.output)}</span>
               </div>
               <div className="context-pop-row">
@@ -321,12 +331,41 @@ export function ContextMeter({
                 <span>{tokenFormatter.format(usage.cacheWrite)}</span>
               </div>
               <div className="context-pop-row">
-                <span>本轮合计</span>
-                <span>
-                  {tokenFormatter.format(usage.total)}
-                  {usage.cost ? ` · $${usage.cost.toFixed(4)}` : ''}
-                </span>
+                <span>本轮合计{usage.estimated ? '（预估）' : ''}</span>
+                <span>{tokenFormatter.format(usage.total)}</span>
               </div>
+              {usage.reasoning !== undefined && (
+                <div className="context-pop-row muted">
+                  <span>思考输出</span>
+                  <span>{usage.reasoningEstimated ? '≈' : ''}{tokenFormatter.format(usage.reasoning)}</span>
+                </div>
+              )}
+              {usage.toolCallEstimate !== undefined && (
+                <div className="context-pop-row muted">
+                  <span>工具调用 · 输出</span>
+                  <span>≈{tokenFormatter.format(usage.toolCallEstimate)}</span>
+                </div>
+              )}
+              {usage.toolResultEstimate !== undefined && (
+                <div className="context-pop-row muted">
+                  <span>工具返回 · 内容量</span>
+                  <span>≈{tokenFormatter.format(usage.toolResultEstimate)}</span>
+                </div>
+              )}
+              {(usage.toolCallEstimate || usage.toolResultEstimate) ? (
+                <div className="context-pop-row muted">工具返回按原文估算一次，随请求计入输入。</div>
+              ) : null}
+              {billing && (
+                <div className="context-pop-row">
+                  <span>{billing.source === 'reported' ? '渠道返回费用' :
+                    billing.source === 'official' ? '官方价预估' : '目录价预估'}</span>
+                  <span>
+                    {formatAmount(billing.amount)}
+                    {billing.upperBound !== undefined && `–${formatAmount(billing.upperBound)}`}
+                    {' '}{billing.currency}
+                  </span>
+                </div>
+              )}
             </>
           ) : (
             <div className="context-pop-row muted">

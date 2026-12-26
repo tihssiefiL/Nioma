@@ -1,3 +1,4 @@
+import { PromptInspector } from './PromptInspector'
 import { ChatComposer, type ComposerLock } from './ChatComposer'
 import { atomWithStorage } from 'jotai/utils'
 import {
@@ -870,6 +871,7 @@ export function ChatView(): React.JSX.Element {
     path?: string
     plans: RevertFilePlan[]
   } | null>(null)
+  const [inspected, setInspected] = useState<{ sessionId: string; runId: string } | null>(null)
   const [copied, setCopied] = useState<{ id: string; ok: boolean } | null>(null)
   // 分叉中的消息 id：按钮要禁用，避免双击掉下两条一模一样的会话。
   const [forking, setForking] = useState<string | null>(null)
@@ -1304,7 +1306,7 @@ export function ChatView(): React.JSX.Element {
   }
 
   async function pickAttachments(): Promise<void> {
-    if (attachmentBusy || status === 'streaming' || compacting) return
+    if (attachmentBusy || compacting) return
     setAttachmentBusy(true)
     try {
       const sessionId = await ensureSession()
@@ -1658,6 +1660,9 @@ export function ChatView(): React.JSX.Element {
     function renderMessageActions(message: ChatMessage): React.JSX.Element {
       const busy = status === 'streaming'
       const canQuote = message.text.trim().length > 0
+      const promptRun = window.nioma.agent?.inspectPrompt && message.role === 'user' && message.turnId &&
+        !message.turnId.startsWith('pending-') && activeSessionId
+        ? { sessionId: activeSessionId, runId: message.turnId } : null
       const copyLabel =
         copied?.id === message.id
           ? copied.ok
@@ -1667,6 +1672,12 @@ export function ChatView(): React.JSX.Element {
 
       return (
         <div className="message-actions">
+          {promptRun ? (
+            <Button variant="ghost" className="inspect-prompt"
+              onClick={() => setInspected(promptRun)}>
+              查看提示词
+            </Button>
+          ) : null}
           <Tooltip label={copyLabel}>
             <button
               type="button"
@@ -1911,6 +1922,9 @@ export function ChatView(): React.JSX.Element {
       className="chat"
       data-state={messageState}
     >
+      {inspected && inspected.sessionId === activeSessionId && (
+        <PromptInspector {...inspected} close={() => setInspected(null)} />
+      )}
       <header className="chat-header">
         <div className="chat-heading">
           <h1>对话</h1>
@@ -2097,8 +2111,8 @@ export function ChatView(): React.JSX.Element {
           toolsBusy,
           toolsLocked,
           onSelectToolsMode: (next) => void changeToolsMode(next),
-          context: chat?.context,
-          usage: latestUsage,
+          context: chat?.liveUsage?.context ?? chat?.context,
+          usage: status === 'streaming' || status === 'running' ? chat?.liveUsage : latestUsage,
           contextNotice: chat?.contextNotice ?? '',
           contextError: chat?.contextError ?? '',
           lastCompaction: chat?.lastCompaction,

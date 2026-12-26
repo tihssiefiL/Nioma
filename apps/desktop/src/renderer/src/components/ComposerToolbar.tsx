@@ -21,6 +21,7 @@ import { PluginSelector } from './plugins/PluginSelector'
 import { AttachIcon, SendIcon, StopIcon } from './ChatChrome'
 
 export interface ComposerToolbarProps {
+  turnButtons?: React.ReactNode
   children?: React.ReactNode
   status: ChatStatus
   /**
@@ -92,7 +93,7 @@ export interface ComposerToolbarProps {
   onSelectModel: (channelId: string, modelId: string) => void
 }
 /**
- * 输入区工具栏：附件、上下文用量、MCP/模型选择、发送与停止。
+ * 输入区工具栏：附件、模型选择、发送与停止。
  *
  * 从 ChatView 抽出的第一块「有交互但无自有状态」的区域：所有状态仍由 ChatView
  * 持有，这里只负责渲染与回调。状态迁移留到有更完整的交互测试之后再谈。
@@ -107,7 +108,7 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
         <button
           type="button"
           className="tool-icon"
-          disabled={running || props.attachmentBusy || props.compacting}
+          disabled={props.attachmentBusy || props.compacting}
           onClick={props.onPickAttachments}
           aria-label="添加附件"
         >
@@ -181,25 +182,19 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
 
       {props.children}
 
-      {/* 压缩中不在这一行再报一次：圆环自己在转、旁边标签写着「压缩中…」，
-          再摆一个蓝色状态只会让这一行在 10px 提示与 11px 状态之间来回换高，
-          输入框跟着上下抽一下。 */}
-      {running && !props.compacting ? (
-        <span className="composer-status" aria-live="polite">
-          <span className="composer-status-dot" aria-hidden="true" />
-          {props.consulting ? `顾问咨询中 · ${props.consulting.expertName}` : '执行中'}
-          {props.toolSteps.length > 0 ? ` · 工具 ${props.toolSteps.length} 步` : ''}
-        </span>
-      ) : props.showToolsMode && props.toolsMode === 'off' ? (
-        <span className="composer-hint composer-tools-off-hint" role="status">
-          工具已关闭 · 纯对话（可在本会话重新开启）
-        </span>
-      ) : (
-        <span className="composer-hint">Enter 发送 · Shift+Enter 换行</span>
-      )}
-
-      {/* Right-hand cluster: usage ring, model, then the send/stop action,
-          so the ring never pushes the primary button away from the edge. */}
+      <div className="composer-info">
+        {running && !props.compacting ? (
+          <span className="composer-status" aria-live="polite">
+            <span className="composer-status-dot" aria-hidden="true" />
+            {props.consulting ? `顾问咨询中 · ${props.consulting.expertName}` : '执行中'}
+            {props.toolSteps.length > 0 ? ` · 工具 ${props.toolSteps.length} 步` : ''}
+          </span>
+        ) : props.showToolsMode && props.toolsMode === 'off' ? (
+          <span className="composer-hint composer-tools-off-hint" role="status">
+            工具已关闭 · 纯对话（可在本会话重新开启）
+          </span>
+        ) : null}
+      </div>
       <div className="composer-meta">
         <ContextMeter
           sessionId={props.sessionId}
@@ -212,38 +207,6 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
           disabled={running || props.attachmentBusy}
           canCompact={props.canCompact}
         />
-        {props.showMcp ? (
-          <McpSelector
-            servers={props.mcpServers}
-            choice={props.mcpChoice}
-            busy={props.mcpBusy}
-            onSelect={props.onSelectMcp}
-          />
-        ) : null}
-        {props.showSkills && props.onSelectSkillPins ? (
-          <SkillPinSelector
-            skills={props.skills ?? []}
-            pins={props.skillPins ?? []}
-            busy={props.skillsBusy}
-            onSelect={props.onSelectSkillPins}
-          />
-        ) : null}
-        {props.showPlugins && props.onSelectPluginPins ? (
-          <PluginSelector
-            plugins={props.plugins ?? []}
-            pins={props.pluginPins ?? []}
-            busy={props.pluginsBusy}
-            onSelect={props.onSelectPluginPins}
-            onInsertCommand={(name) => props.onInsertPluginCommand?.(name)}
-          />
-        ) : null}
-        {props.showExpert ? (
-          <ExpertSelector
-            experts={props.experts ?? []}
-            expertId={props.expertId ?? null}
-            onSelect={(expertId) => props.onSelectExpert?.(expertId)}
-          />
-        ) : null}
         <ModelSelector
           channels={props.channels}
           selectedChannelId={props.selectedChannelId}
@@ -252,6 +215,7 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
           disabledReason={props.modelLockedReason ?? (props.channelSaving ? '正在切换模型' : undefined)}
           onSelect={props.onSelectModel}
         />
+        {props.turnButtons}
         {running ? (
           <Tooltip label="停止当前运行 · Esc">
             {/* 停止按钮保持纯图标、与发送按钮同尺寸：运行时长由消息卡片的
@@ -279,6 +243,47 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
           </Tooltip>
         )}
       </div>
+    </div>
+  )
+}
+
+type ComposerOptions = Omit<ComposerToolbarProps, 'canSend' | 'onSend'>
+
+export function ComposerExtensions(props: ComposerOptions): React.JSX.Element {
+  return (
+    <div className="composer-extensions">
+      {props.showMcp ? (
+        <McpSelector
+          servers={props.mcpServers}
+          choice={props.mcpChoice}
+          busy={props.mcpBusy}
+          onSelect={props.onSelectMcp}
+        />
+      ) : null}
+      {props.showSkills && props.onSelectSkillPins ? (
+        <SkillPinSelector
+          skills={props.skills ?? []}
+          pins={props.skillPins ?? []}
+          busy={props.skillsBusy}
+          onSelect={props.onSelectSkillPins}
+        />
+      ) : null}
+      {props.showPlugins && props.onSelectPluginPins ? (
+        <PluginSelector
+          plugins={props.plugins ?? []}
+          pins={props.pluginPins ?? []}
+          busy={props.pluginsBusy}
+          onSelect={props.onSelectPluginPins}
+          onInsertCommand={(name) => props.onInsertPluginCommand?.(name)}
+        />
+      ) : null}
+      {props.showExpert ? (
+        <ExpertSelector
+          experts={props.experts ?? []}
+          expertId={props.expertId ?? null}
+          onSelect={(expertId) => props.onSelectExpert?.(expertId)}
+        />
+      ) : null}
     </div>
   )
 }

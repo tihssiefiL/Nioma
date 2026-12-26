@@ -186,6 +186,7 @@ declare global {
         onChanged(listener: (notice: { sessionId: string }) => void): () => void
       }
       agent: {
+        inspectPrompt?(sessionId: string, runId: string, index?: number): Promise<import('@nioma/protocol').PromptInspection>
         send(
           input: string,
           sessionId: string,
@@ -211,6 +212,10 @@ declare global {
         /** 刷新后恢复进行中轮次：快照经轮询队列以 run.snapshot 事件到达。 */
         recover(sessionId: string): Promise<void>
         pending(): Promise<InteractionRequest[]>
+        /** 声明当前展示的交互：主进程只对该条计时，并回传全部待处理项的权威计时。 */
+        activate?(
+          interactionId: string,
+        ): Promise<import('@nioma/protocol').InteractionActivationResult>
         /** 本会话仍然有效的“本会话”授权，供撤回列表读取。 */
         grants(sessionId: string): Promise<SessionGrant[]>
         /** 撤回一条授权；只影响后续询问，不回滚已执行的操作。 */
@@ -326,6 +331,10 @@ declare global {
           name?: string,
           mimeType?: string,
         ): Promise<AttachmentInfo>
+        /** 从系统剪贴板读图并归一化为 PNG；剪贴板不是图片时返回 null。 */
+        createClipboardImage(sessionId: string, name?: string): Promise<AttachmentInfo | null>
+        /** 导入系统剪贴板里复制的本地文件。 */
+        createClipboardFiles(sessionId: string): Promise<AttachmentInfo[]>
         createFile(
           sessionId: string,
           data: string,

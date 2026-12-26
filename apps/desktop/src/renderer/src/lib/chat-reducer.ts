@@ -7,6 +7,7 @@ import type {
   SelectionQuote,
   ToolStep,
   TurnRecord,
+  Usage,
 } from '@nioma/protocol'
 import type { ChatMessage, ChatStatus, ThinkingBreak } from '../atoms/chat-atoms'
 
@@ -92,6 +93,8 @@ export interface SessionChatState {
    * the persisted transcript. Drives the ring under the composer.
    */
   context?: ContextUsage
+  liveUsage?: Usage
+  liveRunId?: string
   /** A compaction is running: the manual button or Pi's automatic threshold. */
   compacting: boolean
   /**
@@ -201,6 +204,8 @@ export function appendUserTurn(
   return {
     ...state,
     messages: next,
+    liveUsage: undefined,
+    liveRunId: undefined,
     status: 'streaming',
     error: '',
     ...(modelId ? { runModelId: modelId } : {}),
@@ -398,6 +403,8 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
       // run 起来了，顾问咨询阶段结束：不管建议有没有到，等待的标识都不再成立。
       consulting: null,
       toolSteps: [],
+      liveRunId: event.runId,
+      liveUsage: undefined,
       liveChanges: [],
       status: 'streaming',
       startedAt: event.startedAt,
@@ -406,6 +413,11 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
         ? { messages: stampRunModel(state.messages, event.runId, event.modelId) }
         : {}),
     }
+  }
+
+  if (event.type === 'run.usage') {
+    if (state.liveRunId !== event.runId) return state
+    return { ...state, liveUsage: event.usage }
   }
 
   // Compaction is starting: manual (composer button, also set optimistically
@@ -529,6 +541,8 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
       status: 'streaming',
       error: '',
       consulting: null,
+      liveRunId: event.runId,
+      liveUsage: event.usage,
       toolSteps: event.steps,
       liveChanges: event.changes ?? [],
       startedAt: event.startedAt,
@@ -628,6 +642,8 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
   const state1: SessionChatState = {
     ...state,
     status,
+    liveUsage: undefined,
+    liveRunId: undefined,
     changes: event.changes ?? [],
     turnId: event.runId,
     toolSteps: event.steps ?? state.toolSteps,

@@ -1349,3 +1349,16 @@ it('echoes each scheduled prompt once in an already loaded conversation', () => 
   state = applyEvent(state, finished('two', { text: '第二次' }))
   expect(state.messages.map(m => m.text)).toEqual([prompt, '内容', prompt, '第二次'])
 })
+
+it('keeps progress out of history and rejects stale usage after final settlement', () => {
+  const usage = { input: 1, output: 2, total: 3, cacheRead: 0, cacheWrite: 0 }
+  const progress = { kind: 'event', type: 'run.usage', runId: 'r', sessionId: 'sess-a', usage: { ...usage, live: true } } as const
+  const running = applyEvent(appendUserTurn(createSessionChat(), '任务', 'r'), started('r'))
+  const live = applyEvent(running, progress)
+  expect(live.liveUsage).toEqual(progress.usage)
+  expect(live.messages).toBe(running.messages)
+  const done = applyEvent(live, finished('r', { usage }))
+  expect(done.liveUsage).toBeUndefined()
+  expect(done.messages.at(-1)?.usage).toEqual(usage)
+  expect(applyEvent(done, progress)).toBe(done)
+})

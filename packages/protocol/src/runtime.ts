@@ -16,6 +16,7 @@ export type RuntimeMethod =
   | 'cancelRun'
   | 'respondTool'
   | 'getState'
+  | 'inspectPrompt'
   /**
    * 运行时进程内的资源计数（后台作业、持久 shell）。
    *
@@ -103,11 +104,34 @@ export interface Usage {
   cacheRead: number
   cacheWrite: number
   total: number
+  /** Pi 的美元累计差值，保留旧日志兼容性。 */
   cost?: number
+  /** 仅流式快照使用。拆分项描述既有输入输出，不额外计入 total。 */
+  live?: boolean
+  estimated?: boolean
+  reasoning?: number
+  reasoningEstimated?: boolean
+  toolCallEstimate?: number
+  toolResultEstimate?: number
+  /** 面板展示的本轮费用。多次请求全部有渠道回报才标为 reported。 */
+  billing?: {
+    source: 'reported' | 'official' | 'catalog'
+    currency: 'CNY' | 'USD'
+    amount: number
+    upperBound?: number
+  } | null
   context?: ContextUsage
 }
 
+/** 仅供本地开发窗口按轮次读取，不进入 RuntimeEvent 和会话日志。 */
+export interface PromptInspection {
+  requests: { index: number; at: number; bytes: number }[]
+  selected?: number
+  json?: string
+}
+
 export interface RuntimePayloadMap {
+  inspectPrompt: { sessionId: string; runId: string; index?: number }
   handshake: { protocolVersion: number; clientId: string }
   startRun: {
     interactive?: boolean
@@ -302,6 +326,13 @@ export type RuntimeEvent =
     }
   | {
       kind: 'event'
+      type: 'run.usage'
+      runId: string
+      sessionId: string
+      usage: Usage
+    }
+  | {
+      kind: 'event'
       /**
        * 宿主生成的恢复事件（运行时进程不发）：渲染层刷新后请求恢复时，主进程
        * 把进行中轮次的累计快照推进同一条轮询队列。走同一队列保证它与前后
@@ -309,6 +340,7 @@ export type RuntimeEvent =
        * 状态机据此重建 live 轮次，而不是追加——重复应用必须幂等。
        */
       type: 'run.snapshot'
+      usage?: Usage
       runId: string
       sessionId: string
       /** 本轮用户输入与附件，来自会话日志的 turn/start。 */

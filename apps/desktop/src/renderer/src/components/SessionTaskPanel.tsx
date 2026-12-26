@@ -50,6 +50,13 @@ export function SessionTaskPanel({ sessionId, busy = false }: SessionTaskPanelPr
     void refresh()
   }, [sessionId, refresh])
 
+  // 运行结束时补拉一次，覆盖遗漏的进度推送。
+  const wasBusy = useRef(busy)
+  useEffect(() => {
+    if (wasBusy.current && !busy) void refresh()
+    wasBusy.current = busy
+  }, [busy, refresh])
+
   // 收起延迟一点：鼠标从 chip 移到浮层上的那一瞬会穿过一个不属于任何可点击
   // 元素的窄缝，立刻判成“移出”就会闪。留出一小段宽限，真的移开才收。
   const cancelClose = useCallback((): void => {
@@ -153,7 +160,7 @@ export function SessionTaskPanel({ sessionId, busy = false }: SessionTaskPanelPr
           {completed}/{items.length}
         </span>
         <span className="task-progress-current">
-          {current ? `正在做：${current.text}` : '没有进行中的步骤'}
+          {current ? `${busy ? '正在做' : '上次进行到'}：${current.text}` : '没有进行中的步骤'}
         </span>
         <span className="task-progress-caret" aria-hidden="true">
           {open ? '▴' : '▾'}
@@ -173,7 +180,7 @@ export function SessionTaskPanel({ sessionId, busy = false }: SessionTaskPanelPr
                 >
                   <span className="task-progress-text">{item.text}</span>
                   {item.status === 'in_progress' ? (
-                    <span className="task-progress-badge">进行中</span>
+                    <span className="task-progress-badge">{busy ? '进行中' : '上次进行到'}</span>
                   ) : null}
                   {item.status === 'blocked' ? (
                     <span className="task-progress-badge blocked">

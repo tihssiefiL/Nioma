@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { MessageChannelMain, utilityProcess } from 'electron'
+import { app, MessageChannelMain, utilityProcess } from 'electron'
 import type { MessagePortMain, UtilityProcess } from 'electron'
 import {
   createRuntimeRequest,
@@ -59,7 +59,8 @@ export class AgentRuntimeClient {
     if (this.child) return
 
     const entry = join(__dirname, 'agent-runtime.js')
-    const child = utilityProcess.fork(entry, [], { serviceName: 'Nioma Agent Runtime' })
+    const args = process.env.NIOMA_DEV === '1' && !app.isPackaged ? ['--nioma-inspect-prompts'] : []
+    const child = utilityProcess.fork(entry, args, { serviceName: 'Nioma Agent Runtime' })
     const { port1, port2 } = new MessageChannelMain()
 
     this.child = child
@@ -137,6 +138,11 @@ export class AgentRuntimeClient {
     // Only clear the session pointer when it still points at this run; a newer
     // run for the same session must keep its own mapping.
     if (this.sessionRuns.get(sessionId) === runId) this.sessionRuns.delete(sessionId)
+  }
+
+  async inspectPrompt(input: RuntimePayloadMap['inspectPrompt']): Promise<import('@nioma/protocol').PromptInspection> {
+    if (!this.child) return { requests: [] }
+    return await this.request('inspectPrompt', input) as import('@nioma/protocol').PromptInspection
   }
 
   /** Live context occupancy of one session (no model call). */

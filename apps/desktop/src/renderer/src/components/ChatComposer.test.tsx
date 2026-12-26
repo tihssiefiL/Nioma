@@ -18,6 +18,7 @@ import * as navigation from './MessageNav'
 import * as toolbar from './ComposerToolbar'
 import * as composerFiles from '../lib/composer-files'
 import { ChatView } from './ChatView'
+import { notificationsAtom } from '../ui'
 
 /**
  * 输入区的交互基线。
@@ -124,6 +125,26 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
       },
       attachments: {
         preview: vi.fn(async () => ({})),
+        createImage: vi.fn(async (_sessionId: string, _data: string, name?: string, mimeType?: string) => ({
+          id: 'img0',
+          name: name || 'pasted-image.png',
+          mimeType: mimeType || 'image/png',
+          size: 68,
+          kind: 'image',
+          source: 'paste',
+          createdAt: 1,
+        })),
+        createClipboardImage: vi.fn(async () => null),
+        createClipboardFiles: vi.fn(async () => []),
+        createText: vi.fn(async () => ({
+          id: 't0',
+          name: 'pasted-text.md',
+          mimeType: 'text/markdown',
+          size: 4001,
+          kind: 'file',
+          source: 'paste',
+          createdAt: 1,
+        })),
         // 改动文件点击开预览需要生成目录根；测试里给一个固定路径即可。
         generatedRoot: vi.fn(async () => '/tmp/generated'),
         generatedTree: vi.fn(async () => []),
@@ -328,6 +349,10 @@ describe('ChatView composer failure and run states', () => {
     const stopButton = await screen.findByLabelText('停止')
     expect(screen.queryByLabelText('发送')).toBeNull()
 
+    const card = stopButton.closest('.composer-card')!
+    expect(card.querySelector('.composer-toolbar .composer-status')).toBeTruthy()
+    expect(card.nextElementSibling?.querySelector('.mcp-picker')).toBeTruthy()
+    expect(stopButton.closest('.composer-meta')?.textContent).toContain('排队发送')
     fireEvent.click(stopButton)
     await waitFor(() => expect(stop).toHaveBeenCalled())
   })
@@ -733,6 +758,57 @@ describe('ChatView attachments', () => {
     await waitFor(() => expect(send).toHaveBeenCalledWith('@src/main.ts @.husky', 's1', ['src/main.ts', '.husky'], []))
   })
 
+  it('imports dropped files while a turn is streaming', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(draftsAtom, {})
+    const chat = createSessionChat()
+    chat.loaded = true
+    chat.status = 'streaming'
+    store.set(sessionChatsAtom, new Map([['s1', chat]]))
+    const createFile = vi.fn(async (_sessionId: string, _data: string, name?: string) => ({
+      id: 'f1',
+      name: name || 'dropped-file',
+      mimeType: 'text/plain',
+      size: 5,
+      kind: 'file' as const,
+      source: 'upload' as const,
+      createdAt: 1,
+    }))
+    window.nioma.attachments.createFile = createFile
+    const { container } = render(<ChatView />)
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    const file = new File(['hello'], 'notes.txt', { type: 'text/plain' })
+    fireEvent.drop(container.querySelector('.composer-card')!, {
+      dataTransfer: { types: ['Files'], files: [file], items: [{ kind: 'file' }] },
+    })
+    await waitFor(() => expect(input.value).toContain('@「notes.txt」'))
+    expect(createFile).toHaveBeenCalledTimes(1)
+    expect(screen.getByLabelText('添加附件').hasAttribute('disabled')).toBe(false)
+  })
+
+  it('explains when a drop is refused during context compaction', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(draftsAtom, {})
+    const chat = createSessionChat()
+    chat.loaded = true
+    chat.compacting = true
+    store.set(sessionChatsAtom, new Map([['s1', chat]]))
+    const createFile = vi.fn()
+    window.nioma.attachments.createFile = createFile
+    const { container } = render(<ChatView />)
+    await screen.findByPlaceholderText(/正在压缩上下文/)
+    const file = new File(['hello'], 'notes.txt', { type: 'text/plain' })
+    fireEvent.drop(container.querySelector('.composer-card')!, {
+      dataTransfer: { types: ['Files'], files: [file], items: [{ kind: 'file' }] },
+    })
+    await waitFor(() => expect(
+      store.get(notificationsAtom).some((item) => String(item.title).includes('正在压缩上下文，请稍后再添加文件或引用')),
+    ).toBe(true))
+    expect(createFile).not.toHaveBeenCalled()
+  })
+
   it('keeps folder paths from the drop notification and protects the token', async () => {
     installBridge()
     render(<ChatView />)
@@ -765,6 +841,136 @@ describe('ChatView attachments', () => {
     expect(input.value).toBe('阅读  并总结')
     fireEvent.click(await screen.findByLabelText('发送'))
     await waitFor(() => expect(window.nioma.agent.send).toHaveBeenCalledWith('阅读  并总结', 's1', [], []))
+  })
+
+  it('pastes a clipboard image exposed only through clipboard items', async () => {
+    installBridge()
+    const createImage = vi.fn(async (_sessionId: string, _data: string, name?: string, mimeType?: string) => ({
+      id: 'img1',
+      name: name || 'pasted-image.png',
+      mimeType: mimeType || 'image/png',
+      size: 68,
+      kind: 'image' as const,
+      source: 'paste' as const,
+      createdAt: 1,
+    }))
+    window.nioma.attachments.createImage = createImage
+    const { container } = render(<ChatView />)
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    const file = new File(['png-bytes'], 'clipboard.png', { type: 'image/png' })
+    fireEvent.paste(input, {
+      clipboardData: {
+        files: [],
+        items: [{ kind: 'file', type: 'image/png', getAsFile: () => file, webkitGetAsEntry: () => null }],
+        types: ['Files'],
+        getData: () => '',
+      },
+    })
+    await waitFor(() => expect(createImage).toHaveBeenCalledWith('s1', expect.any(String), 'clipboard.png', 'image/png'))
+    await waitFor(() => expect(container.querySelector('[data-attachment-id="img1"]')).toBeTruthy())
+  })
+
+  it('normalizes clipboard images with formats the renderer cannot verify', async () => {
+    installBridge()
+    const createClipboardImage = vi.fn(async () => ({
+      id: 'tif1',
+      name: 'shot.tiff',
+      mimeType: 'image/png',
+      size: 68,
+      kind: 'image' as const,
+      source: 'paste' as const,
+      createdAt: 1,
+    }))
+    window.nioma.attachments.createClipboardImage = createClipboardImage
+    const createImage = vi.fn()
+    window.nioma.attachments.createImage = createImage
+    const { container } = render(<ChatView />)
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    const file = new File(['tiff-bytes'], 'shot.tiff', { type: 'image/tiff' })
+    fireEvent.paste(input, {
+      clipboardData: {
+        files: [file],
+        items: [{ kind: 'file', type: 'image/tiff', getAsFile: () => file, webkitGetAsEntry: () => null }],
+        types: ['Files'],
+        getData: () => '',
+      },
+    })
+    await waitFor(() => expect(createClipboardImage).toHaveBeenCalledWith('s1', 'shot.tiff'))
+    expect(createImage).not.toHaveBeenCalled()
+    await waitFor(() => expect(container.querySelector('[data-attachment-id="tif1"]')).toBeTruthy())
+  })
+
+  it('pastes files copied from the system clipboard', async () => {
+    installBridge()
+    const createClipboardFiles = vi.fn(async () => [{
+      id: 'clip1',
+      name: 'report.pdf',
+      mimeType: 'application/pdf',
+      size: 12,
+      kind: 'file' as const,
+      source: 'upload' as const,
+      createdAt: 1,
+    }])
+    window.nioma.attachments.createClipboardFiles = createClipboardFiles as unknown as typeof window.nioma.attachments.createClipboardFiles
+    const { container } = render(<ChatView />)
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    fireEvent.paste(input, {
+      clipboardData: {
+        files: [],
+        items: [],
+        types: ['text/uri-list'],
+        getData: (type: string) => (type === 'text/uri-list' ? 'file:///tmp/report.pdf' : 'report.pdf'),
+      },
+    })
+    await waitFor(() => expect(createClipboardFiles).toHaveBeenCalledWith('s1'))
+    await waitFor(() => expect(container.querySelector('[data-attachment-id="clip1"]')).toBeTruthy())
+    expect(input.value).toContain('report.pdf')
+  })
+
+  it('falls back to the system clipboard image when paste data has no files or text', async () => {
+    installBridge()
+    const createClipboardImage = vi.fn(async () => ({
+      id: 'img2',
+      name: 'pasted-image.png',
+      mimeType: 'image/png',
+      size: 68,
+      kind: 'image' as const,
+      source: 'paste' as const,
+      createdAt: 1,
+    }))
+    window.nioma.attachments.createClipboardImage = createClipboardImage
+    const { container } = render(<ChatView />)
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    fireEvent.paste(input, {
+      clipboardData: { files: [], items: [], types: ['Files'], getData: () => '' },
+    })
+    await waitFor(() => expect(createClipboardImage).toHaveBeenCalledWith('s1'))
+    await waitFor(() => expect(container.querySelector('[data-attachment-id="img2"]')).toBeTruthy())
+  })
+
+  it('opens the matching pasted-text attachment preview when its composer pill is clicked', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(sidePanelCollapsedAtom, true)
+    const createText = vi.fn()
+      .mockResolvedValueOnce({
+        id: 't1', name: 'pasted-text.md', mimeType: 'text/markdown', size: 4001,
+        kind: 'file', source: 'paste', createdAt: 1,
+      })
+      .mockResolvedValueOnce({
+        id: 't2', name: 'pasted-text.md', mimeType: 'text/markdown', size: 5001,
+        kind: 'file', source: 'paste', createdAt: 2,
+      })
+    window.nioma.attachments.createText = createText
+    const { container } = render(<ChatView />)
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    fireEvent.paste(input, { clipboardData: { files: [], getData: () => 'a'.repeat(4001) } })
+    await waitFor(() => expect(container.querySelector('[data-attachment-id="t1"]')).toBeTruthy())
+    fireEvent.paste(input, { clipboardData: { files: [], getData: () => 'b'.repeat(5001) } })
+    await waitFor(() => expect(container.querySelector('[data-attachment-id="t2"]')).toBeTruthy())
+    fireEvent.click(container.querySelector('[data-attachment-id="t2"]')!)
+    expect(store.get(activePreviewIdAtom)).toBe('attachment\u0000s1\u0000t2')
+    expect(store.get(sidePanelCollapsedAtom)).toBe(false)
   })
 
   it('sends one attachment ID even when referenced in two instructions', async () => {

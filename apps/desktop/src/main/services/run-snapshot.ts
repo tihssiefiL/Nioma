@@ -1,4 +1,4 @@
-import { THINKING_CHAR_LIMIT, type ChangedFile, type RuntimeEvent, type ToolStep, type TurnRecord } from '@nioma/protocol'
+import { THINKING_CHAR_LIMIT, type ChangedFile, type RuntimeEvent, type ToolStep, type TurnRecord, type Usage } from '@nioma/protocol'
 
 /**
  * 一个进行中 run 的累计视图，只服务于「渲染层刷新后恢复」。
@@ -14,6 +14,7 @@ export interface LiveRunSnapshot {
   text: string
   thinking: string
   steps: ToolStep[]
+  usage?: Usage
   /** 已发生的改动（按路径去重，后来的快照覆盖前面的）；刷新后重建流式改动列表。 */
   changes: Map<string, ChangedFile>
   /** 该轮正处于上下文压缩中（自动或手动），恢复后 composer 仍要锁定。 */
@@ -45,6 +46,7 @@ export function buildRunSnapshot(
     startedAt: live?.startedAt ?? Date.now(),
     text: live?.text ?? '',
     ...(live?.thinking ? { thinking: live.thinking } : {}),
+    ...(live?.usage ? { usage: live.usage } : {}),
     steps: live ? [...live.steps] : [],
     ...(live?.changes.size ? { changes: [...live.changes.values()] } : {}),
     ...(live?.compacting ? { compacting: true } : {}),
@@ -93,6 +95,11 @@ export class RunSnapshotStore {
         // 思考正文有协议上限（与日志 sidecar 一致），防止超长推理撑爆内存。
         run.thinking = (run.thinking + event.delta.text).slice(0, THINKING_CHAR_LIMIT)
       }
+      return
+    }
+
+    if (event.type === 'run.usage') {
+      run.usage = event.usage
       return
     }
 

@@ -5,8 +5,10 @@ import type {
   AskUserPayload,
   AskUserQuestion,
   HostRequest,
+  InteractionActivationResult,
   InteractionRequest,
   InteractionSource,
+  InteractionTiming,
   RemoteInteractionResponse,
   PlanAnswer,
   PlanPayload,
@@ -77,8 +79,17 @@ interface PendingInteraction {
   request: InteractionRequest
   sessionId: string
   runId: string
-  timer: ReturnType<typeof setTimeout>
+  /** 本条审批的有效时间预算（ms），由请求方给出的 timeoutMs 与 broker 上限取小。 */
+  timeoutMs: number
+  /** 尚未消耗的有效时间：排队与暂停时冻结，active 时随倒计时递减。 */
+  remainingMs: number
+  /** active 时的绝对截止时间；排队/暂停时为 null。 */
+  deadlineAt: number | null
+  /** 仅 active 时存在的定时器；排队/暂停时清掉，不消耗用户时间。 */
+  timer: ReturnType<typeof setTimeout> | null
   resolve: (value: unknown) => void
+  /** 到期时的默认裁决（审批拒绝 / 方案不批准 / 提问空回答），由入队处给出。 */
+  timeoutAnswer?: () => ApprovalAnswer | AskUserAnswer | PlanAnswer
   /** When the dialog was raised; basis for `waitedMs`. */
   openedAt: number
 }
@@ -90,6 +101,13 @@ const DEFAULT_PLAN_TIMEOUT_MS = 900_000
 
 export class InteractionBroker {
   private readonly pending = new Map<string, PendingInteraction>()
+  /**
+   * 当前唯一在展示并计时的交互 id（主进程权威）。
+   *
+   * 队列是全局单弹层的顺序：新请求到达不抢占正在阅读的条目；上一条结算后
+   * 自动推进下一条并重新开始计时。未激活的条目不跑定时器。
+   */
+  private activeId: string | null = null
   /**
    * sessionId → signature → 授权记录。值带上人话信息（规则、命令、时刻），
    * 而不是只存签名：用户要能在事后看见、并逐条撤回自己给过什么。
@@ -325,10 +343,63 @@ export class InteractionBroker {
     return true
   }
 
+  /**
+   * 待处理交互快照：当前激活的那条排在最前，其余按到达顺序。
+   *
+   * 渲染层刷新后据此恢复弹层并直接展示主进程认定的当前条目；payload 上的
+   * `expiresAt` / `remainingMs` 也是主进程此刻的权威值。
+   */
   listPending(): InteractionRequest[] {
-    return [...this.pending.values()]
-      .sort((a, b) => (a.request.kind === 'approval' ? 0 : 1) - (b.request.kind === 'approval' ? 0 : 1))
-      .map((entry) => entry.request)
+    const entries = [...this.pending.values()]
+    const activeIndex = entries.findIndex(
+      (entry) => entry.request.interactionId === this.activeId,
+    )
+    if (activeIndex > 0) {
+      const [active] = entries.splice(activeIndex, 1)
+      if (active) entries.unshift(active)
+    }
+    return entries.map((entry) => entry.request)
+  }
+
+  /**
+   * 声明渲染层当前展示的那一条：暂停上一条（冻结剩余时间）并开始/恢复这一条。
+   *
+   * 重复激活同一条、或刷新后重新激活，都会返回已有截止时间而不会重置预算；
+   * 已失效的 id 不会改变当前激活项，渲染层可据此切回正确条目。
+   */
+  activate(interactionId: string): InteractionActivationResult {
+    const entry = this.pending.get(interactionId)
+    if (!entry) return this.activationResult()
+    if (this.activeId !== interactionId) {
+      const previous = this.activeId === null ? undefined : this.pending.get(this.activeId)
+      if (previous) this.pause(previous)
+      this.activeId = interactionId
+      this.start(entry)
+    }
+    return this.activationResult()
+  }
+
+  private activationResult(): InteractionActivationResult {
+    return {
+      activeId: this.activeId,
+      timings: [...this.pending.values()].map((entry) => this.timingOf(entry)),
+    }
+  }
+
+  private timingOf(entry: PendingInteraction): InteractionTiming {
+    const active = entry.request.interactionId === this.activeId
+    const expiresAt =
+      active && entry.deadlineAt !== null ? entry.deadlineAt : undefined
+    return {
+      interactionId: entry.request.interactionId,
+      active,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+      remainingMs:
+        active && entry.deadlineAt !== null
+          ? Math.max(0, entry.deadlineAt - this.now())
+          : entry.remainingMs,
+      timeoutMs: entry.timeoutMs,
+    }
   }
 
   hasPending(): boolean {
@@ -500,103 +571,132 @@ export class InteractionBroker {
       return Promise.resolve({ decision: 'once', source: 'session-allowlist' })
     }
 
-    const timeoutMs = this.timeoutFor(payload.timeoutMs, this.approvalTimeoutMs)
-    const request: InteractionRequest = {
-      interactionId: id,
-      kind: 'approval',
-      approval: {
-        ...payload,
-        timeoutMs,
-        expiresAt: this.now() + timeoutMs,
-      },
-    }
-
-    return new Promise<ApprovalAnswer>((resolveAnswer) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        this.emitResolved(request)
-        const answer: ApprovalAnswer = { decision: 'deny', source: 'timeout' }
-        this.reportSettled(request, answer, this.now())
-        resolveAnswer(answer)
-      }, timeoutMs)
-
-      this.pending.set(id, {
-        request,
-        sessionId: payload.sessionId,
-        runId: payload.runId,
-        timer,
-        openedAt: this.now(),
-        resolve: (value) => resolveAnswer(value as ApprovalAnswer),
-      })
-      this.emitRequested(request)
-    })
+    return this.enqueue<ApprovalAnswer>(
+      id,
+      payload.sessionId,
+      payload.runId,
+      payload.timeoutMs,
+      this.approvalTimeoutMs,
+      (timeoutMs) => ({
+        interactionId: id,
+        kind: 'approval',
+        approval: { ...payload, timeoutMs },
+      }),
+      () => ({ decision: 'deny', source: 'timeout' }),
+    )
   }
 
   private requestAskUser(id: string, payload: AskUserPayload): Promise<AskUserAnswer> {
-    const timeoutMs = this.timeoutFor(payload.timeoutMs, this.askUserTimeoutMs)
-    const request: InteractionRequest = {
-      interactionId: id,
-      kind: 'ask_user',
-      askUser: {
-        ...payload,
-        timeoutMs,
-        expiresAt: this.now() + timeoutMs,
-      },
-    }
+    return this.enqueue<AskUserAnswer>(
+      id,
+      payload.sessionId,
+      payload.runId,
+      payload.timeoutMs,
+      this.askUserTimeoutMs,
+      (timeoutMs) => ({
+        interactionId: id,
+        kind: 'ask_user',
+        askUser: { ...payload, timeoutMs },
+      }),
+      () => ({ answers: [], source: 'timeout' }),
+    )
+  }
 
-    return new Promise<AskUserAnswer>((resolveAnswer) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        this.emitResolved(request)
-        const answer: AskUserAnswer = { answers: [], source: 'timeout' }
-        this.reportSettled(request, answer, this.now())
-        resolveAnswer(answer)
-      }, timeoutMs)
+  private requestPlan(id: string, payload: PlanPayload): Promise<PlanAnswer> {
+    return this.enqueue<PlanAnswer>(
+      id,
+      payload.sessionId,
+      payload.runId,
+      payload.timeoutMs,
+      this.planTimeoutMs,
+      (timeoutMs) => ({
+        interactionId: id,
+        kind: 'plan',
+        plan: { ...payload, timeoutMs },
+      }),
+      // 超时视为“没有批准”：不把沉默当成同意。
+      () => ({ decision: 'reject', source: 'timeout' }),
+    )
+  }
 
-      this.pending.set(id, {
+  /**
+   * 交互的统一入队口：请求先进入主进程队列；队列为空时立即激活并开始计时，
+   * 否则只记剩余预算，等展示时（或被自动推进）才开始倒计时。
+   */
+  private enqueue<T>(
+    id: string,
+    sessionId: string,
+    runId: string,
+    requestedTimeoutMs: number,
+    fallbackTimeoutMs: number,
+    build: (timeoutMs: number) => InteractionRequest,
+    timeoutAnswer: () => ApprovalAnswer | AskUserAnswer | PlanAnswer,
+  ): Promise<T> {
+    const timeoutMs = this.timeoutFor(requestedTimeoutMs, fallbackTimeoutMs)
+    const request = build(timeoutMs)
+    return new Promise<T>((resolveAnswer) => {
+      const entry: PendingInteraction = {
         request,
-        sessionId: payload.sessionId,
-        runId: payload.runId,
-        timer,
+        sessionId,
+        runId,
+        timeoutMs,
+        remainingMs: timeoutMs,
+        deadlineAt: null,
+        timer: null,
         openedAt: this.now(),
-        resolve: (value) => resolveAnswer(value as AskUserAnswer),
-      })
+        resolve: (value) => resolveAnswer(value as T),
+        timeoutAnswer,
+      }
+      this.setPayloadTiming(entry, undefined, timeoutMs)
+      this.pending.set(id, entry)
+      if (this.activeId === null) {
+        this.activeId = id
+        this.start(entry)
+      }
       this.emitRequested(request)
     })
   }
 
-  private requestPlan(id: string, payload: PlanPayload): Promise<PlanAnswer> {
-    const timeoutMs = this.timeoutFor(payload.timeoutMs, this.planTimeoutMs)
-    const request: InteractionRequest = {
-      interactionId: id,
-      kind: 'plan',
-      plan: {
-        ...payload,
-        timeoutMs,
-        expiresAt: this.now() + timeoutMs,
-      },
+  /** 开始或恢复这一条的倒计时：从其剩余预算起算，绝不重置为完整时限。 */
+  private start(entry: PendingInteraction): void {
+    if (entry.timer) clearTimeout(entry.timer)
+    entry.deadlineAt = this.now() + entry.remainingMs
+    this.setPayloadTiming(entry, entry.deadlineAt, entry.remainingMs)
+    entry.timer = setTimeout(() => this.timeout(entry), entry.remainingMs)
+  }
+
+  /** 暂停这一条：清掉定时器并把剩余时间冻结在当前时刻。 */
+  private pause(entry: PendingInteraction): void {
+    if (entry.timer) clearTimeout(entry.timer)
+    entry.timer = null
+    if (entry.deadlineAt !== null) {
+      entry.remainingMs = Math.max(0, entry.deadlineAt - this.now())
     }
+    entry.deadlineAt = null
+    this.setPayloadTiming(entry, undefined, entry.remainingMs)
+  }
 
-    return new Promise<PlanAnswer>((resolveAnswer) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        this.emitResolved(request)
-        // 超时视为“没有批准”：不把沉默当成同意。
-        const answer: PlanAnswer = { decision: 'reject', source: 'timeout' }
-        this.reportSettled(request, answer, this.now())
-        resolveAnswer(answer)
-      }, timeoutMs)
+  private timeout(entry: PendingInteraction): void {
+    const id = entry.request.interactionId
+    if (this.pending.get(id) !== entry) return
+    const answer = entry.timeoutAnswer?.() ?? this.cancelledAnswer(entry)
+    this.finish(entry, answer)
+  }
 
-      this.pending.set(id, {
-        request,
-        sessionId: payload.sessionId,
-        runId: payload.runId,
-        timer,
-        openedAt: this.now(),
-        resolve: (value) => resolveAnswer(value as PlanAnswer),
-      })
-      this.emitRequested(request)
-    })
+  private setPayloadTiming(
+    entry: PendingInteraction,
+    expiresAt: number | undefined,
+    remainingMs: number,
+  ): void {
+    const payload =
+      entry.request.kind === 'approval'
+        ? entry.request.approval
+        : entry.request.kind === 'plan'
+          ? entry.request.plan
+          : entry.request.askUser
+    if (expiresAt === undefined) delete payload.expiresAt
+    else payload.expiresAt = expiresAt
+    payload.remainingMs = remainingMs
   }
 
   /** The allowlist answered instead of the user: same fact, different source. */
@@ -625,12 +725,30 @@ export class InteractionBroker {
     pending: PendingInteraction,
     answer: ApprovalAnswer | AskUserAnswer | PlanAnswer,
   ): void {
-    if (!this.pending.has(pending.request.interactionId)) return
-    clearTimeout(pending.timer)
-    this.pending.delete(pending.request.interactionId)
+    const id = pending.request.interactionId
+    // 同一请求只结算一次：重复响应、迟到响应与已失效的旧请求都不会再产生影响。
+    if (this.pending.get(id) !== pending) return
+    if (pending.timer) clearTimeout(pending.timer)
+    pending.timer = null
+    this.pending.delete(id)
+    const wasActive = this.activeId === id
+    if (wasActive) this.activeId = null
     this.emitResolved(pending.request)
     this.reportSettled(pending.request, answer, pending.openedAt)
     pending.resolve(answer)
+    // 结算的是当前展示项时，按到达顺序推进下一条并重新开始计时；
+    // 被取消/拒绝的是排队项时，当前展示项不受影响。
+    if (wasActive) this.promoteNext()
+  }
+
+  /** 队列推进：只激活一条，其余继续保持冻结。 */
+  private promoteNext(): void {
+    if (this.activeId !== null) return
+    for (const entry of this.pending.values()) {
+      this.activeId = entry.request.interactionId
+      this.start(entry)
+      return
+    }
   }
 
   /**

@@ -4731,6 +4731,7 @@ body.is-resizing .workspace {
 /* --- Composer: @ mention picker + inline reference pills --- */
 .composer {
   position: relative;
+  container: composer / inline-size;
 }
 
 .mention-pop {
@@ -5068,11 +5069,15 @@ body.is-resizing .workspace {
   margin-inline: 0;
 }
 
-.composer-mirror .mention-pill[data-image-id] {
+.composer-mirror .mention-pill[data-attachment-id] {
   --ref-color: var(--code-literal);
   /* 换行片段、内边距与子图标共用同一热区。 */
   z-index: 2;
   pointer-events: auto;
+}
+
+.composer-mirror .mention-pill[data-attachment-id]:not([data-image-id]) {
+  cursor: pointer;
 }
 
 /* 图片热区与叠在同一位置的编辑层共用光标。离开后交回 textarea 的文本光标。 */
@@ -5081,7 +5086,7 @@ body.is-resizing .workspace {
   cursor: url('./assets/zoom-in.svg') 9 9, zoom-in;
 }
 
-.composer-mirror .mention-pill[data-image-id] * {
+.composer-mirror .mention-pill[data-attachment-id] * {
   pointer-events: none;
 }
 
@@ -6114,52 +6119,79 @@ body.is-resizing .workspace {
 }
 .composer-toolbar .auto-checks.is-on { color: var(--accent); }
 
-.composer-meta > :is(.mcp-picker, .skill-picker, .plugin-picker, .context-meter) { flex: none; }
-.composer-meta .model-picker { min-width: 56px; }
-.composer-meta :is(.mcp-trigger-name, .skill-trigger-name, .plugin-trigger-name) { max-width: 72px; }
-.composer-status { min-width: 0; max-width: 18%; overflow: hidden; }
-
-@container composer (max-width: 820px) {
-  .composer-hint { display: none; }
-  .composer-meta .context-meter-label { display: none; }
-  .composer-meta :is(.mcp-trigger, .skill-trigger, .plugin-trigger, .model-trigger) { padding-inline: 5px; gap: 4px; }
-  .composer-meta :is(.mcp-trigger-name, .skill-trigger-name, .plugin-trigger-name) { max-width: 64px; }
+.composer-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 120px;
+  min-width: 0;
 }
 
-@container composer (max-width: 740px) {
+
+.composer:has(> .composer-extensions:not(:empty)) {
+  padding-bottom: 8px;
+}
+
+.composer-extensions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 4px;
+}
+
+.composer-info:empty,
+.composer-extensions:empty { display: none; }
+.composer-meta .context-meter { flex: none; margin-right: 4px; }
+.composer-info :is(.composer-status, .composer-hint) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-extensions { flex-wrap: wrap; row-gap: 2px; }
+.composer-extensions :is(.mcp-trigger-name, .skill-trigger-name, .plugin-trigger-name) {
+  max-width: 88px;
+}
+.composer-extensions :is(.mcp-trigger, .skill-trigger, .plugin-trigger) {
+  font-size: 11px;
+  height: 26px;
+}
+.composer-toolbar { flex-wrap: wrap; }
+.composer-toolbar .auto-mode-chip:not(.is-on),
+.composer-toolbar .ui-button.auto-checks { border-color: transparent; }
+.composer-meta .model-picker { min-width: 56px; }
+.composer-meta:not(:has(.turn-actions)) {
+  flex: 1 1 216px;
+  justify-content: flex-end;
+}
+.composer-meta .turn-actions { flex: none; }
+
+@container composer (max-width: 800px) {
+  .composer-meta:has(.turn-actions) .model-picker { display: none; }
+}
+
+@container composer (max-width: 620px) {
+  .composer-meta:not(:has(.turn-actions)) { flex-basis: 140px; }
+  .composer-meta .context-meter-label { display: none; }
   .composer-toolbar .auto-checks span { display: none; }
   .composer-toolbar .ui-button.auto-checks { padding-inline: 6px; }
-  .composer-toolbar .composer-status {
-    position: absolute;
-    width: 1px;
-    clip-path: inset(50%);
-  }
 }
 
-@container composer (max-width: 610px) {
-  .composer-meta :is(.mcp-trigger, .skill-trigger) .model-chevron,
-  .composer-meta .plugin-chevron { display: none; }
-  .composer-meta :is(.skill-trigger-name, .plugin-trigger-name) { max-width: 44px; }
+@container composer (max-width: 500px) {
+  .composer-extensions { gap: 2px; }
+  .composer-extensions :is(.mcp-trigger, .skill-trigger, .plugin-trigger) { padding-inline: 5px; gap: 4px; }
+  .composer-extensions :is(.model-chevron, .plugin-chevron) { display: none; }
+  .composer-extensions :is(.mcp-trigger-name, .skill-trigger-name, .plugin-trigger-name) { max-width: 54px; }
+  .composer-toolbar { gap: 2px; }
 }
 
-@container composer (max-width: 520px) {
-  /* 保留按钮的可访问名称和悬浮提示。 */
-  .composer-meta :is(.mcp-trigger-name, .skill-trigger-name, .plugin-trigger-name) {
+@container composer (max-width: 340px) {
+  .composer-extensions :is(.mcp-trigger-name, .skill-trigger-name, .plugin-trigger-name) {
     position: absolute;
     width: 1px;
     height: 1px;
     clip-path: inset(50%);
   }
-  .composer-meta :is(.mcp-trigger, .skill-trigger, .plugin-trigger) { justify-content: center; width: 28px; }
-  .composer-toolbar, .composer-toolbar .composer-meta { gap: 2px; }
-  .auto-mode-chip { padding-inline: 6px; }
-}
-
-@container composer (max-width: 360px) {
-  .composer-toolbar { flex-wrap: wrap; }
-  .composer-toolbar .composer-meta { display: contents; }
-  .composer-toolbar .model-picker { flex: 1 1 65%; }
-  .composer-meta .context-meter { margin-left: auto; }
+  .composer-meta .turn-actions { flex: 0 1 auto; justify-content: flex-end; }
 }
 
 .side-files {
@@ -7532,11 +7564,17 @@ body.is-resizing .workspace {
   text-transform: uppercase;
 }
 
-.interaction-preview ul {
+.interaction-preview ul,
+.interaction-preview ol {
   margin: 0;
   padding-left: 18px;
   max-height: 180px;
   overflow: auto;
+}
+
+/* 有序列表要给两位数的序号留位置，不然「10.」会被裁掉。 */
+.interaction-preview ol {
+  padding-left: 22px;
 }
 
 .interaction-preview li {
@@ -7668,6 +7706,43 @@ body.is-resizing .workspace {
 .ask-scroll .interaction-review { margin-top: 0; }
 .ask-scroll .interaction-question { min-inline-size: 0; }
 .interaction-card.ask .interaction-actions {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+/* 方案可能很长：头部、调整意见与操作栏固定，中间正文单独滚动，
+   不然长方案会把按钮顶出可视区。 */
+.interaction-card.plan {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.interaction-card.plan > :is(.interaction-head, .interaction-feedback, .interaction-actions) {
+  flex: none;
+}
+
+.plan-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  padding: 2px;
+}
+
+.plan-scroll .interaction-reason {
+  margin-top: 12px;
+}
+
+/* 外层已经在滚，预览列表不要再套一层自己的滚动条。 */
+.interaction-card.plan .interaction-preview :is(ul, ol) {
+  max-height: none;
+  overflow: visible;
+}
+
+.interaction-card.plan .interaction-actions {
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px solid var(--border-soft);
@@ -7847,19 +7922,12 @@ body.is-resizing .workspace {
   font-variant-numeric: tabular-nums;
 }
 
-/* In the composer toolbar the meter is one control among others: no rule above
-   it, no extra padding, and it sits before the model picker. */
 .composer-meta {
   display: flex;
   align-items: center;
   gap: 4px;
   margin-left: auto;
   min-width: 0;
-}
-
-.composer-meta .context-meter {
-  gap: 5px;
-  padding-right: 2px;
 }
 
 .context-meter-main {
@@ -8027,6 +8095,7 @@ body.is-resizing .workspace {
   flex-direction: column;
   gap: 4px;
   width: 268px;
+  overflow-y: auto;
   padding: 10px 12px;
   border: 1px solid var(--border-card);
   border-radius: 10px;
@@ -14549,4 +14618,136 @@ body.is-resizing .workspace {
 .link-candidate-reason {
   color: var(--danger-text, #dc2626);
   font-size: 12px;
+}
+
+
+/* --- 多会话审批队列与防误触（InteractionOverlay） --- */
+.interaction-source-sep {
+  color: var(--text-faint);
+}
+
+.interaction-queue {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--bg-input);
+}
+
+.interaction-queue-count {
+  flex: none;
+  color: var(--text-badge);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.interaction-queue-tabs {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.interaction-queue-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-inline-size: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.interaction-queue-tab:hover {
+  background: var(--bg-hover, var(--bg-active));
+}
+
+.interaction-queue-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.interaction-queue-tab.active {
+  border-color: var(--accent);
+  background: var(--bg-active);
+  color: var(--text);
+}
+
+.interaction-queue-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 16px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: var(--bg-active);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.interaction-queue-kind {
+  color: var(--text-muted);
+}
+
+.interaction-queue-session {
+  overflow: hidden;
+  max-inline-size: 140px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.interaction-queue-remaining {
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.interaction-countdown.paused {
+  color: var(--text-faint);
+}
+
+.message-actions .ui-button.inspect-prompt {
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 2px 5px;
+  min-height: 22px;
+  white-space: nowrap;
+}
+
+.prompt-inspector-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.prompt-inspector-block {
+  margin-top: 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.prompt-inspector-block pre {
+  padding: 12px;
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg-input);
+  color: var(--text-body);
 }

@@ -40,6 +40,8 @@ describe('AttachmentService', () => {
       PICK: 'attachments:pick',
       CREATE_TEXT: 'attachments:createText',
       CREATE_IMAGE: 'attachments:createImage',
+      CREATE_CLIPBOARD_IMAGE: 'attachments:createClipboardImage',
+      CREATE_CLIPBOARD_FILES: 'attachments:createClipboardFiles',
       CREATE_FILE: 'attachments:createFile',
       LIST: 'attachments:list',
       PREVIEW: 'attachments:preview',

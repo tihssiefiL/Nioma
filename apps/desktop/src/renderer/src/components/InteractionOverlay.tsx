@@ -1,21 +1,76 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { useAtomValue } from 'jotai'
 import { useBlockingOverlay } from '../ui/hooks'
-import type { ApprovalPayload, AskUserPayload, AskUserQuestion, PlanPayload } from '@nioma/protocol'
-import { pendingInteractionsAtom, removeInteraction } from '../atoms/interaction-atoms'
+import type {
+  ApprovalPayload,
+  AskUserPayload,
+  AskUserQuestion,
+  InteractionRequest,
+  InteractionTiming,
+  PlanPayload,
+} from '@nioma/protocol'
+import {
+  applyInteractionTimings,
+  interactionTimingsAtom,
+  pendingInteractionsAtom,
+  removeInteraction,
+} from '../atoms/interaction-atoms'
+import { projectsAtom } from '../atoms/project-atoms'
 import { sessionsAtom } from '../atoms/session-atoms'
+import {
+  clearInteractionDrafts,
+  getInteractionDraft,
+  type AskDraftMode,
+} from '../lib/interaction-drafts'
+import {
+  beginInteractionSubmit,
+  clearInteractionSubmits,
+  sendInteractionReply,
+} from '../lib/interaction-submit'
 
 /**
- * 交互来自哪个会话。
- *
- * 子会话的审批和提问会占用同一个弹层：不标出来，用户会以为主会话在问，
- * 而主会话其实正卡在等子会话。只在子会话时标注，主会话不增噪音。
+ * 上一条审批结束、下一条展示时的防误触窗口：约 400ms 内所有决策按钮禁用，
+ * 避免连续点击 / 键盘连发落到新弹窗上。首次正常展示不加这段延时。
  */
-function InteractionSource({ sessionId }: { sessionId: string }): React.JSX.Element | null {
+export const INTERACTION_SWITCH_GUARD_MS = 400
+/** 只有「紧接着上一条关闭」的切换才加防误触；空闲很久后的首次新请求不延迟。 */
+const INTERACTION_SWITCH_WINDOW_MS = 2_000
+
+function kindLabel(kind: InteractionRequest['kind']): string {
+  if (kind === 'approval') return '危险操作授权'
+  if (kind === 'plan') return '执行方案'
+  return '补充信息'
+}
+
+function payloadSessionId(request: InteractionRequest): string {
+  if (request.kind === 'approval') return request.approval.sessionId
+  if (request.kind === 'plan') return request.plan.sessionId
+  return request.askUser.sessionId
+}
+
+/**
+ * 交互来自哪个项目与会话。
+ *
+ * 多会话并发时同一个弹层会依次承载不同会话的审批：不标清楚归属，用户可能把
+ * A 会话的授权当成 B 会话的。子会话也在这里标出来。
+ */
+function InteractionTarget({ sessionId }: { sessionId: string }): React.JSX.Element {
   const sessions = useAtomValue(sessionsAtom)
+  const projects = useAtomValue(projectsAtom)
   const session = sessions.find((item) => item.id === sessionId)
-  if (!session || session.origin !== 'child') return null
-  return <p className="interaction-source">来自子会话「{session.title}」</p>
+  const project = session?.projectId
+    ? projects.find((item) => item.id === session.projectId)
+    : undefined
+  const title = session?.title?.trim() || '未命名会话'
+  return (
+    <p className="interaction-source">
+      <span>{project ? `项目「${project.name}」` : '未归属项目'}</span>
+      <span className="interaction-source-sep"> · </span>
+      <span>会话「{title}」</span>
+      {session?.origin === 'child' ? <span> · 子会话</span> : null}
+    </p>
+  )
 }
 
 function WarningIcon(): React.JSX.Element {
@@ -35,45 +90,164 @@ function formatRemaining(seconds: number): string {
   return `${minutes}:${String(rest).padStart(2, '0')}`
 }
 
-function useCountdown(expiresAt: number | undefined): number | null {
-  const initial = useMemo(
-    () => (expiresAt ? Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000)) : null),
-    [expiresAt],
-  )
-  const [remaining, setRemaining] = useState<number | null>(initial)
+/**
+ * 倒计时只展示主进程给的权威时间：
+ * - 激活时按 `expiresAt` 走表；
+ * - 排队/暂停时 `remainingMs` 是冻结值，只展示不递减；
+ * - 测试或兼容旧 payload 时回退到 payload 自带的 expiresAt。
+ */
+function useCountdown(
+  timing: InteractionTiming | undefined,
+  fallbackExpiresAt?: number,
+): { seconds: number | null; active: boolean } {
+  const deadline =
+    timing?.active && typeof timing.expiresAt === 'number'
+      ? timing.expiresAt
+      : timing === undefined && typeof fallbackExpiresAt === 'number'
+        ? fallbackExpiresAt
+        : null
+  const active = deadline !== null
+  const frozenSeconds =
+    !active && timing ? Math.max(0, Math.ceil(timing.remainingMs / 1000)) : null
+  const [seconds, setSeconds] = useState<number | null>(() => {
+    if (deadline !== null) return Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+    return frozenSeconds
+  })
 
   useEffect(() => {
-    setRemaining(initial)
-    if (initial === null) return
-    const timer = window.setInterval(() => {
-      setRemaining((current) => {
-        if (current === null) return null
-        const next = Math.max(0, current - 1)
-        return next
-      })
-    }, 1000)
+    if (deadline === null) {
+      setSeconds(frozenSeconds)
+      return
+    }
+    const update = (): void => {
+      setSeconds(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)))
+    }
+    update()
+    const timer = window.setInterval(update, 500)
     return () => window.clearInterval(timer)
-  }, [initial])
+  }, [deadline, frozenSeconds])
 
-  return remaining
+  return { seconds, active }
+}
+
+function CountdownBadge({
+  timing,
+  fallbackExpiresAt,
+  urgentBelow,
+  suffix,
+}: {
+  timing: InteractionTiming | undefined
+  fallbackExpiresAt?: number
+  urgentBelow: number
+  suffix: string
+}): React.JSX.Element | null {
+  const { seconds, active } = useCountdown(timing, fallbackExpiresAt)
+  if (seconds === null) return null
+  return (
+    <span
+      className={`interaction-countdown${active && seconds <= urgentBelow ? ' urgent' : ''}${active ? '' : ' paused'}`}
+    >
+      {active
+        ? `${formatRemaining(seconds)} ${suffix}`
+        : `已暂停 · 剩余 ${formatRemaining(seconds)}`}
+    </span>
+  )
+}
+
+/**
+ * 待处理队列条：显示当前是第几条、共几条，并可切换到其它待审批请求。
+ * 切换只改变展示（不提交裁决），各请求的输入与剩余时间由草稿/主进程计时保留。
+ */
+function InteractionQueueBar({
+  pending,
+  currentId,
+  timings,
+  onSelect,
+}: {
+  pending: InteractionRequest[]
+  currentId: string
+  timings: Record<string, InteractionTiming>
+  onSelect: (interactionId: string) => void
+}): React.JSX.Element {
+  const sessions = useAtomValue(sessionsAtom)
+  const index = Math.max(
+    0,
+    pending.findIndex((item) => item.interactionId === currentId),
+  )
+  const total = pending.length
+  const sessionTitle = (sessionId: string): string => {
+    const session = sessions.find((item) => item.id === sessionId)
+    return session?.title?.trim() || '未命名会话'
+  }
+
+  return (
+    <div className="interaction-queue">
+      <span className="interaction-queue-count">
+        待处理 {index + 1}/{total}
+      </span>
+      {total > 1 ? (
+        <div className="interaction-queue-tabs" role="tablist" aria-label="其它待处理请求">
+          {pending.map((item, position) => {
+            const selected = item.interactionId === currentId
+            const timing = timings[item.interactionId]
+            const remaining =
+              timing && !timing.active
+                ? ` · 剩余 ${formatRemaining(Math.max(0, Math.ceil(timing.remainingMs / 1000)))}`
+                : ''
+            return (
+              <button
+                key={item.interactionId}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                className={`interaction-queue-tab${selected ? ' active' : ''}`}
+                onClick={() => onSelect(item.interactionId)}
+                title={`${kindLabel(item.kind)} · ${sessionTitle(payloadSessionId(item))}${remaining}`}
+              >
+                <span className="interaction-queue-index">{position + 1}</span>
+                <span className="interaction-queue-kind">{kindLabel(item.kind)}</span>
+                <span className="interaction-queue-session">
+                  {sessionTitle(payloadSessionId(item))}
+                </span>
+                {remaining ? <span className="interaction-queue-remaining">{remaining}</span> : null}
+              </button>
+            )
+          })}
+        </div>
+      ) : null}
+    </div>
+  )
 }
 
 function ApprovalDialog({
   interactionId,
   payload,
+  timing,
+  guardLocked,
+  queueBar,
 }: {
   interactionId: string
   payload: ApprovalPayload
+  timing: InteractionTiming | undefined
+  guardLocked: boolean
+  queueBar: ReactNode
 }): React.JSX.Element {
-  const [feedback, setFeedback] = useState('')
+  const draft = getInteractionDraft(interactionId)
+  const [feedback, setFeedbackState] = useState(draft.feedback)
   const [busy, setBusy] = useState(false)
-  const remaining = useCountdown(payload.expiresAt)
+  const locked = guardLocked || busy
+
+  function setFeedback(value: string): void {
+    draft.feedback = value
+    setFeedbackState(value)
+  }
 
   async function answer(decision: 'once' | 'session' | 'deny'): Promise<void> {
-    if (busy) return
+    if (locked) return
+    if (!beginInteractionSubmit(interactionId)) return
     setBusy(true)
     try {
-      const ok = await window.nioma.agent.respond(interactionId, {
+      const ok = await sendInteractionReply(interactionId, {
         decision,
         feedback: feedback.trim() || undefined,
       })
@@ -110,14 +284,17 @@ function ApprovalDialog({
               {payload.rule.title}
               {isWriteScope ? ' · 目录授权' : ' · 高风险操作'}
             </p>
-            <InteractionSource sessionId={payload.sessionId} />
+            <InteractionTarget sessionId={payload.sessionId} />
           </div>
-          {remaining !== null ? (
-            <span className={`interaction-countdown${remaining <= 10 ? ' urgent' : ''}`}>
-              {formatRemaining(remaining)} 后自动拒绝
-            </span>
-          ) : null}
+          <CountdownBadge
+            timing={timing}
+            fallbackExpiresAt={payload.expiresAt}
+            urgentBelow={10}
+            suffix="后自动拒绝"
+          />
         </header>
+
+        {queueBar}
 
         <p className="interaction-reason">{payload.rule.reason}</p>
 
@@ -158,14 +335,14 @@ function ApprovalDialog({
         </label>
 
         <div className="interaction-actions">
-          <button type="button" className="danger" onClick={() => void answer('deny')} disabled={busy}>
+          <button type="button" className="danger" onClick={() => void answer('deny')} disabled={locked}>
             拒绝
           </button>
           <button
             type="button"
             className="ghost"
             onClick={() => void answer('session')}
-            disabled={busy}
+            disabled={locked}
             title={
               isWriteScope
                 ? '本会话期间，写入该目录不再询问'
@@ -174,7 +351,7 @@ function ApprovalDialog({
           >
             {isWriteScope ? '本会话允许该目录' : '本会话允许相同命令'}
           </button>
-          <button type="button" className="primary" onClick={() => void answer('once')} disabled={busy}>
+          <button type="button" className="primary" onClick={() => void answer('once')} disabled={locked}>
             仅本次允许
           </button>
         </div>
@@ -192,24 +369,59 @@ function ApprovalDialog({
 function AskUserDialog({
   interactionId,
   payload,
+  timing,
+  guardLocked,
+  queueBar,
 }: {
   interactionId: string
   payload: AskUserPayload
+  timing: InteractionTiming | undefined
+  guardLocked: boolean
+  queueBar: ReactNode
 }): React.JSX.Element {
-  const [selected, setSelected] = useState<Record<string, string[]>>({})
-  const [custom, setCustom] = useState<Record<string, string>>({})
+  const draft = getInteractionDraft(interactionId)
+  const [selected, setSelectedState] = useState<Record<string, string[]>>(() => ({
+    ...draft.selected,
+  }))
+  const [custom, setCustomState] = useState<Record<string, string>>(() => ({ ...draft.custom }))
   const [busy, setBusy] = useState(false)
+  const locked = guardLocked || busy
   /** 一次只显示一题：题多了堆在一个滚动区里，用户很难看出自己答了哪几题。 */
-  const [step, setStep] = useState(0)
+  const [step, setStepState] = useState(draft.step)
   /**
    * ask：逐题作答；review：提交前复核；skip：全部跳过的确认。
    *
    * 跳过与提交都是“交卷”，都先过一道确认。确认放在卡片内部而不是弹 ui 的
    * confirm：那个弹层的 z-index 低于本弹层的遮罩，会被盖住点不到。
    */
-  const [mode, setMode] = useState<'ask' | 'review' | 'skip'>('ask')
+  const [mode, setModeState] = useState<AskDraftMode>(draft.mode)
   const reviewing = mode === 'review'
-  const remaining = useCountdown(payload.expiresAt)
+
+  function setSelected(update: (current: Record<string, string[]>) => Record<string, string[]>): void {
+    setSelectedState((current) => {
+      const next = update(current)
+      draft.selected = next
+      return next
+    })
+  }
+
+  function setCustom(update: (current: Record<string, string>) => Record<string, string>): void {
+    setCustomState((current) => {
+      const next = update(current)
+      draft.custom = next
+      return next
+    })
+  }
+
+  function setStep(next: number): void {
+    draft.step = next
+    setStepState(next)
+  }
+
+  function setMode(next: AskDraftMode): void {
+    draft.mode = next
+    setModeState(next)
+  }
 
   const questions = payload.questions
   const total = questions.length
@@ -243,21 +455,17 @@ function AskUserDialog({
   }
 
   async function submit(rows: string[][]): Promise<void> {
-    if (busy) return
+    if (locked) return
+    if (!beginInteractionSubmit(interactionId)) return
     setBusy(true)
     try {
-      const ok = await window.nioma.agent.respond(interactionId, { answers: rows })
+      const ok = await sendInteractionReply(interactionId, { answers: rows })
       if (ok) removeInteraction(interactionId)
     } catch {
       // Keep the form visible on transport errors.
     } finally {
       setBusy(false)
     }
-  }
-
-  /** 全部跳过也是一次提交，同样先确认：跳过的含义是“一题都不答”。 */
-  function skipAll(): void {
-    setMode('skip')
   }
 
   return (
@@ -279,14 +487,17 @@ function AskUserDialog({
                   ? '跳过等于一题都不答，模型不会替你假设'
                   : '回答会直接进入模型的下一轮思考'}
             </p>
-            <InteractionSource sessionId={payload.sessionId} />
+            <InteractionTarget sessionId={payload.sessionId} />
           </div>
-          {remaining !== null ? (
-            <span className={`interaction-countdown${remaining <= 10 ? ' urgent' : ''}`}>
-              {formatRemaining(remaining)} 后自动跳过
-            </span>
-          ) : null}
+          <CountdownBadge
+            timing={timing}
+            fallbackExpiresAt={payload.expiresAt}
+            urgentBelow={10}
+            suffix="后自动跳过"
+          />
         </header>
+
+        {queueBar}
 
         {total > 1 ? (
           <nav className="interaction-steps" aria-label="问题进度">
@@ -416,7 +627,7 @@ function AskUserDialog({
                 type="button"
                 className="ghost"
                 onClick={() => setMode('ask')}
-                disabled={busy}
+                disabled={locked}
               >
                 返回修改
               </button>
@@ -424,7 +635,7 @@ function AskUserDialog({
                 type="button"
                 className="primary"
                 onClick={() => void submit(answers)}
-                disabled={busy}
+                disabled={locked}
               >
                 确认提交
               </button>
@@ -435,7 +646,7 @@ function AskUserDialog({
                 type="button"
                 className="ghost"
                 onClick={() => setMode('ask')}
-                disabled={busy}
+                disabled={locked}
               >
                 返回修改
               </button>
@@ -443,21 +654,26 @@ function AskUserDialog({
                 type="button"
                 className="primary"
                 onClick={() => void submit(questions.map(() => []))}
-                disabled={busy}
+                disabled={locked}
               >
                 确认跳过
               </button>
             </>
           ) : (
             <>
-              <button type="button" className="ghost" onClick={() => skipAll()} disabled={busy}>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setMode('skip')}
+                disabled={locked}
+              >
                 全部跳过
               </button>
               <button
                 type="button"
                 className="ghost"
                 onClick={() => setStep(index - 1)}
-                disabled={busy || index === 0}
+                disabled={locked || index === 0}
               >
                 上一题
               </button>
@@ -468,7 +684,7 @@ function AskUserDialog({
                   if (index < total - 1) setStep(index + 1)
                   else setMode('review')
                 }}
-                disabled={busy}
+                disabled={locked}
               >
                 {index < total - 1 ? '下一题' : '提交回答'}
               </button>
@@ -489,19 +705,32 @@ function AskUserDialog({
 function PlanDialog({
   interactionId,
   payload,
+  timing,
+  guardLocked,
+  queueBar,
 }: {
   interactionId: string
   payload: PlanPayload
+  timing: InteractionTiming | undefined
+  guardLocked: boolean
+  queueBar: ReactNode
 }): React.JSX.Element {
-  const [feedback, setFeedback] = useState('')
+  const draft = getInteractionDraft(interactionId)
+  const [feedback, setFeedbackState] = useState(draft.feedback)
   const [busy, setBusy] = useState(false)
-  const remaining = useCountdown(payload.expiresAt)
+  const locked = guardLocked || busy
+
+  function setFeedback(value: string): void {
+    draft.feedback = value
+    setFeedbackState(value)
+  }
 
   async function answer(decision: 'approve' | 'reject' | 'skip-session'): Promise<void> {
-    if (busy) return
+    if (locked) return
+    if (!beginInteractionSubmit(interactionId)) return
     setBusy(true)
     try {
-      const ok = await window.nioma.agent.respond(interactionId, {
+      const ok = await sendInteractionReply(interactionId, {
         decision,
         feedback: feedback.trim() || undefined,
       })
@@ -527,58 +756,64 @@ function PlanDialog({
           <div>
             <h2>先确认执行方案</h2>
             <p className="interaction-rule">批准后本轮才允许改文件 · 一次性批准</p>
-            <InteractionSource sessionId={payload.sessionId} />
+            <InteractionTarget sessionId={payload.sessionId} />
           </div>
-          {remaining !== null ? (
-            <span className={`interaction-countdown${remaining <= 30 ? ' urgent' : ''}`}>
-              {formatRemaining(remaining)} 后自动不批准
-            </span>
-          ) : null}
+          <CountdownBadge
+            timing={timing}
+            fallbackExpiresAt={payload.expiresAt}
+            urgentBelow={30}
+            suffix="后自动不批准"
+          />
         </header>
 
-        <p className="interaction-reason">{payload.goal}</p>
+        {queueBar}
 
-        <div className="interaction-preview">
-          <div className="interaction-preview-title">步骤</div>
-          <ol>
-            {payload.steps.map((step, index) => (
-              <li key={index}>{step}</li>
-            ))}
-          </ol>
+        {/* 方案正文独立滚动：长方案只滚动这一块，底部按钮始终留在可视区。 */}
+        <div className="plan-scroll">
+          <p className="interaction-reason">{payload.goal}</p>
+
+          <div className="interaction-preview">
+            <div className="interaction-preview-title">步骤</div>
+            <ol>
+              {payload.steps.map((step, index) => (
+                <li key={index}>{step}</li>
+              ))}
+            </ol>
+          </div>
+
+          {payload.scope.length > 0 ? (
+            <div className="interaction-preview">
+              <div className="interaction-preview-title">涉及范围</div>
+              <ul>
+                {payload.scope.map((item, index) => (
+                  <li key={index}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {payload.verification.length > 0 ? (
+            <div className="interaction-preview">
+              <div className="interaction-preview-title">验收方式</div>
+              <ul>
+                {payload.verification.map((item, index) => (
+                  <li key={index}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {payload.risks && payload.risks.length > 0 ? (
+            <div className="interaction-preview">
+              <div className="interaction-preview-title">风险与回滚</div>
+              <ul>
+                {payload.risks.map((item, index) => (
+                  <li key={index}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
         </div>
-
-        {payload.scope.length > 0 ? (
-          <div className="interaction-preview">
-            <div className="interaction-preview-title">涉及范围</div>
-            <ul>
-              {payload.scope.map((item, index) => (
-                <li key={index}>{item}</li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
-
-        {payload.verification.length > 0 ? (
-          <div className="interaction-preview">
-            <div className="interaction-preview-title">验收方式</div>
-            <ul>
-              {payload.verification.map((item, index) => (
-                <li key={index}>{item}</li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
-
-        {payload.risks && payload.risks.length > 0 ? (
-          <div className="interaction-preview">
-            <div className="interaction-preview-title">风险与回滚</div>
-            <ul>
-              {payload.risks.map((item, index) => (
-                <li key={index}>{item}</li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
 
         <label className="interaction-feedback">
           <span>调整意见（可选）</span>
@@ -592,19 +827,19 @@ function PlanDialog({
         </label>
 
         <div className="interaction-actions">
-          <button type="button" className="danger" onClick={() => void answer('reject')} disabled={busy}>
+          <button type="button" className="danger" onClick={() => void answer('reject')} disabled={locked}>
             调整后重来
           </button>
           <button
             type="button"
             className="ghost"
             onClick={() => void answer('skip-session')}
-            disabled={busy}
+            disabled={locked}
             title="本会话期间不再要求方案，直接改文件；危险命令仍会单独询问"
           >
             本会话不用再问
           </button>
-          <button type="button" className="primary" onClick={() => void answer('approve')} disabled={busy}>
+          <button type="button" className="primary" onClick={() => void answer('approve')} disabled={locked}>
             批准执行
           </button>
         </div>
@@ -619,10 +854,84 @@ function PlanDialog({
  */
 export function InteractionOverlay(): React.JSX.Element | null {
   const pending = useAtomValue(pendingInteractionsAtom)
-  const current = pending[0]
+  const timings = useAtomValue(interactionTimingsAtom)
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const current =
+    pending.find((item) => item.interactionId === selectedId) ?? pending[0]
+  const currentId = current?.interactionId
+
+  // 上一条结束、下一条展示时的防误触保护：之前展示过且刚刚结束/切换才加；
+  // 首次正常展示不加无意义的延时。覆盖所有弹窗类型的决策按钮。
+  const previousIdRef = useRef<string | null>(null)
+  const endedAtRef = useRef<number | null>(null)
+  const [guardLocked, setGuardLocked] = useState(false)
+
+  useEffect(() => {
+    if (!currentId) {
+      setGuardLocked(false)
+      return
+    }
+    const now = Date.now()
+    const previousId = previousIdRef.current
+    previousIdRef.current = currentId
+    if (previousId === currentId) return
+    const endedAt = endedAtRef.current
+    const recentlySwitched = endedAt !== null && now - endedAt <= INTERACTION_SWITCH_WINDOW_MS
+    if (!recentlySwitched) {
+      setGuardLocked(false)
+      return
+    }
+    setGuardLocked(true)
+    const timer = window.setTimeout(() => setGuardLocked(false), INTERACTION_SWITCH_GUARD_MS)
+    return () => window.clearTimeout(timer)
+  }, [currentId])
+
+  // 当前展示项变化（或卸载）时记录结束时刻，供下一条判断「是否紧接着切换」。
+  useEffect(() => {
+    return () => {
+      endedAtRef.current = Date.now()
+    }
+  }, [currentId])
+
+  // 向主进程声明当前展示的交互：只有这一条开始/恢复倒计时，其余冻结。
+  useEffect(() => {
+    if (!currentId) return
+    const agent = window.nioma?.agent
+    if (!agent || typeof agent.activate !== 'function') return
+    let cancelled = false
+    void agent
+      .activate(currentId)
+      .then((result) => {
+        // 旧弹窗的迟到回调不得覆盖新弹窗的权威计时。
+        if (!cancelled && result) applyInteractionTimings(result.timings)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [currentId])
+
+  // 整个弹层卸载（应用关闭 / 测试清理）时清空按请求暂存的前端状态。
+  useEffect(() => {
+    return () => {
+      clearInteractionDrafts()
+      clearInteractionSubmits()
+    }
+  }, [])
+
   // 审批/提问弹窗是全屏模态：原生页面视图必须让位（它永远绘制在 DOM 之上）。
   useBlockingOverlay(current !== undefined)
   if (!current) return null
+
+  const timing = timings[current.interactionId]
+  const queueBar = (
+    <InteractionQueueBar
+      pending={pending}
+      currentId={current.interactionId}
+      timings={timings}
+      onSelect={setSelectedId}
+    />
+  )
 
   if (current.kind === 'plan') {
     return (
@@ -630,6 +939,9 @@ export function InteractionOverlay(): React.JSX.Element | null {
         key={current.interactionId}
         interactionId={current.interactionId}
         payload={current.plan}
+        timing={timing}
+        guardLocked={guardLocked}
+        queueBar={queueBar}
       />
     )
   }
@@ -639,12 +951,18 @@ export function InteractionOverlay(): React.JSX.Element | null {
       key={current.interactionId}
       interactionId={current.interactionId}
       payload={current.approval}
+      timing={timing}
+      guardLocked={guardLocked}
+      queueBar={queueBar}
     />
   ) : (
     <AskUserDialog
       key={current.interactionId}
       interactionId={current.interactionId}
       payload={current.askUser}
+      timing={timing}
+      guardLocked={guardLocked}
+      queueBar={queueBar}
     />
   )
 }

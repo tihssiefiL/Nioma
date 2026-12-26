@@ -124,6 +124,18 @@ describe('宿主请求弹层不会被「关别的东西」顺手拒绝', () => {
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(respond).not.toHaveBeenCalled()
   })
+
+  it('方案很长时正文单独滚动，操作按钮留在滚动区外', () => {
+    const plan = planPayload()
+    plan.steps = Array.from({ length: 20 }, (_, index) => `第 ${index + 1} 步：改一处很长的说明`)
+    mountInteraction({ interactionId: 'i3', kind: 'plan', plan })
+
+    expect(screen.getByText(plan.steps[0]!).closest('.plan-scroll')).toBeTruthy()
+    expect(screen.getByText('src/routes.ts').closest('.plan-scroll')).toBeTruthy()
+    for (const name of ['调整后重来', '本会话不用再问', '批准执行']) {
+      expect(screen.getByRole('button', { name }).closest('.plan-scroll')).toBeNull()
+    }
+  })
 })
 
 describe('ask_user wizard', () => {

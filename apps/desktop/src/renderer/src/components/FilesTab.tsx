@@ -62,6 +62,24 @@ function ancestorsOf(path: string): string[] {
   return ancestors
 }
 
+/** 确认框里的待授权路径清单：每条路径独立成块，避免多条长路径挤成一段读不清。 */
+function AuthorizePathList({ paths }: { paths: string[] }): React.JSX.Element {
+  return (
+    <>
+      <p className="confirm-intro">
+        Agent 将可以创建、修改、删除以下{paths.length > 1 ? ` ${paths.length} 个` : ''}路径下的文件，改动会被记录并支持撤销：
+      </p>
+      <ul className="confirm-path-list">
+        {paths.map((path) => (
+          <li key={path}>
+            <code>{path}</code>
+          </li>
+        ))}
+      </ul>
+    </>
+  )
+}
+
 export function FilesTab(): React.JSX.Element {
   const projects = useAtomValue(projectsAtom)
   const activeId = useAtomValue(activeProjectIdAtom)
@@ -253,9 +271,8 @@ export function FilesTab(): React.JSX.Element {
     if (mode === 'write') {
       const confirmed = await confirm({
         title: '授权读写？',
-        content:
-          'Agent 将可以创建、修改、删除以下路径下的文件，改动会被记录并支持撤销：\n' +
-          paths.join('\n'),
+        content: <AuthorizePathList paths={paths} />,
+        size: paths.length > 1 ? 'md' : 'sm',
         okText: '授权读写',
       })
       if (!confirmed) return

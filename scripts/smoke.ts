@@ -371,7 +371,16 @@ try {
   const firstImageTag = inlineRefs.filter({ hasText: 'smoke-paste.png' })
   async function checkPreviewCursor(x: number): Promise<void> {
     // 每次都先回到正文，避免只验证第一次进入标签时的 CSS。
-    await composer.hover({ position: { x: 6, y: 40 } })
+    const textPoint = await composer.evaluate(field => {
+      const rect = field.getBoundingClientRect()
+      for (let y = 6; y < rect.height - 2; y += 8) {
+        for (let x = 6; x < rect.width - 2; x += 12) {
+          if (document.elementFromPoint(rect.left + x, rect.top + y) === field) return { x, y }
+        }
+      }
+      throw new Error('输入框内找不到可悬停的正文区域')
+    })
+    await composer.hover({ position: textPoint })
     await page.waitForFunction(() => {
       const field = document.querySelector('.composer textarea:hover')
       return field && getComputedStyle(field).cursor === 'text'

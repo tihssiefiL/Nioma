@@ -27,8 +27,10 @@ export interface ApprovalPayload {
   preview: string[]
   /** How long the dialog waits before auto-denying. */
   timeoutMs: number
-  /** Broker-filled absolute deadline (epoch ms) for UI countdowns. */
+  /** Broker-filled absolute deadline (epoch ms) while this dialog is on screen. */
   expiresAt?: number
+  /** Broker-filled remaining budget (ms); frozen while queued or paused. */
+  remainingMs?: number
   /**
    * 一次性审批：跳过完全自动模式、任务级自动裁决与会话级允许列表，
    * 且「本会话」答复按「仅本次」处理。系统操作（安装 / 启动服务）必须用它，
@@ -105,6 +107,7 @@ export interface AskUserPayload {
   questions: AskUserQuestion[]
   timeoutMs: number
   expiresAt?: number
+  remainingMs?: number
 }
 
 export interface AskUserAnswer {
@@ -136,8 +139,10 @@ export interface PlanPayload {
   risks?: string[]
   /** How long the dialog waits before auto-rejecting. */
   timeoutMs: number
-  /** Broker-filled absolute deadline (epoch ms) for UI countdowns. */
+  /** Broker-filled absolute deadline (epoch ms) while this dialog is on screen. */
   expiresAt?: number
+  /** Broker-filled remaining budget (ms); frozen while queued or paused. */
+  remainingMs?: number
 }
 
 /**
@@ -180,3 +185,25 @@ export type InteractionResponse =
   | { kind: 'approval'; approval: ApprovalAnswer }
   | { kind: 'ask_user'; askUser: AskUserAnswer }
   | { kind: 'plan'; plan: PlanAnswer }
+
+/**
+ * 一条待处理交互的权威计时状态（主进程 broker 持有，渲染层只读）。
+ *
+ * 同一时刻最多只有一条 `active`：排队与切走后的请求不计时，剩余时间冻结在
+ * `remainingMs`。真正展示后由主进程 starts/resumes 计时并给出 `expiresAt`。
+ */
+export interface InteractionTiming {
+  interactionId: string
+  active: boolean
+  /** 仅 active 时存在：绝对截止时间（epoch ms）。 */
+  expiresAt?: number
+  /** active 时为此刻剩余毫秒；暂停/排队时为冻结的剩余毫秒。 */
+  remainingMs: number
+  timeoutMs: number
+}
+
+/** `agent:activate` 的结果：主进程确认激活了哪一条，并回传全部待处理项的权威计时。 */
+export interface InteractionActivationResult {
+  activeId: string | null
+  timings: InteractionTiming[]
+}

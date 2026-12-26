@@ -1,3 +1,6 @@
+import { PromptInspector } from './prompt-inspector'
+import { LiveUsage } from './live-usage'
+import { createTurnBilling } from './turn-billing'
 import type { BashGovernance } from '../main/services/granted-bash'
 import { currentWindowsShell } from '../main/services/windows-agent-shell'
 import { UiPrefsStore } from '../main/services/ui-prefs-store'
@@ -154,6 +157,7 @@ export interface AgentRunOptions {
 }
 
 let port: Electron.MessagePortMain | null = null
+const inspector = process.argv.includes('--nioma-inspect-prompts') ? new PromptInspector() : undefined
 /**
  * Runs currently executing, keyed by runId.
  *
@@ -184,7 +188,11 @@ const MAX_CONCURRENT_RUNS = 6
 /** Pending reverse-RPC calls to the host (main process). */
 const hostPending = new Map<
   string,
-  { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
+  {
+    resolve: (value: unknown) => void
+    reject: (error: Error) => void
+    timer: ReturnType<typeof setTimeout> | null
+  }
 >()
 const HOST_REQUEST_TIMEOUT_MS = 45_000
 const APPROVAL_TIMEOUT_MS = 120_000
@@ -322,6 +330,7 @@ async function createContextLoader(
   mcp: McpRuntimePlan,
   /** 通用助手：不加载 cwd 向上的 AGENTS.md/CLAUDE.md 与 Pi 自带技能发现。 */
   isolate = false,
+  inspect?: ExtensionFactory,
 ) {
   const agentDir = pi.getAgentDir()
   const settingsManager = pi.SettingsManager.create(cwd, agentDir)
@@ -335,6 +344,7 @@ async function createContextLoader(
     if (mcp.needsToolSearch) extensionFactories.push(pi.createToolSearchExtension())
   }
 
+  if (inspect) extensionFactories.push(inspect)
   const resourceLoader = new pi.DefaultResourceLoader({
     cwd,
     agentDir,
@@ -360,10 +370,18 @@ function requestHost<M extends HostMethod>(
 
   const id = randomUUID()
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      hostPending.delete(id)
-      reject(new Error(`Host request timed out: ${method}`))
-    }, timeoutMs)
+    // timeoutMs <= 0 表示不设 runtime 本地定时器：交互类请求（审批 / 提问 / 方案）
+    // 由主进程 broker 统一计时，排队未展示期间不消耗时间，runtime 不能按
+    // 「发出时刻 + 超时」提前放弃，否则排在后面的请求会在展示前被误判超时。
+    // 主进程 broker 对每条 pending 都保证最终结算（超时默认拒绝 / 取消 / 清理），
+    // 这里不需要再叠一层会提前触发的兜底。
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            hostPending.delete(id)
+            reject(new Error(`Host request timed out: ${method}`))
+          }, timeoutMs)
+        : null
     hostPending.set(id, { resolve, reject, timer })
     currentPort.postMessage(createHostRequest(id, method, payload))
   })
@@ -373,7 +391,7 @@ function handleHostResponse(response: RuntimeResponse): void {
   const pending = hostPending.get(response.id)
   if (!pending) return
   hostPending.delete(response.id)
-  clearTimeout(pending.timer)
+  if (pending.timer) clearTimeout(pending.timer)
   if (response.ok) pending.resolve(response.result)
   else pending.reject(new Error(response.error?.message ?? 'Host request failed'))
 }
@@ -548,6 +566,16 @@ async function runAgent(
   // 本轮开跑前的会话累计用量快照。Pi 的 stats 是会话累计值，不是单轮值；
   // 收尾时与结束快照相减，turn/end.usage 才是本轮真实消耗。
   let usageBefore: Usage | undefined
+  let live: LiveUsage | undefined
+  const billing = createTurnBilling(channel)
+  function turnUsage(current: AgentSession): Usage | undefined {
+    const usage = collectTurnUsage(current, usageBefore)
+    if (usage) {
+      usage.billing = billing.resolve(usage) ?? null
+      Object.assign(usage, live?.breakdown())
+    }
+    return usage
+  }
   const timings: import('@nioma/protocol').ModelTiming[] = []
 
   // One measurement point for both the success and failure paths, so a failed
@@ -605,7 +633,6 @@ async function runAgent(
     // system read-grant), and consecutive identical calls get a reminder.
     // History compaction itself is handled by Pi's built-in threshold logic.
     const spillRoot = join(getConfigDir(), 'spill', runId)
-    const guard = createToolGuard()
     const readGrants: WorkspaceGrant[] = [
       ...grants,
       { root: toReal(spillRoot), mode: 'read', source: 'system', grantedAt: Date.now() },
@@ -723,7 +750,7 @@ async function runAgent(
               preview,
               timeoutMs: APPROVAL_TIMEOUT_MS,
             },
-            APPROVAL_TIMEOUT_MS + 15_000,
+            0,
           )
           return answer as ApprovalAnswer
         }
@@ -745,7 +772,7 @@ async function runAgent(
             preview,
             timeoutMs: APPROVAL_TIMEOUT_MS,
           },
-          APPROVAL_TIMEOUT_MS + 15_000,
+          0,
         )
         return answer as ApprovalAnswer
       },
@@ -778,7 +805,7 @@ async function runAgent(
           const answer = (await requestHost(
             'askUser',
             { sessionId, runId, questions, timeoutMs: ASK_USER_TIMEOUT_MS },
-            ASK_USER_TIMEOUT_MS + 15_000,
+            0,
           )) as AskUserAnswer
           // Pass the source through: the tool has to tell "user answered",
           // "user skipped" and "user was away" apart.
@@ -907,7 +934,7 @@ async function runAgent(
           const answer = (await requestHost(
             'planApproval',
             { sessionId, runId, ...plan, timeoutMs: PLAN_TIMEOUT_MS },
-            PLAN_TIMEOUT_MS + 15_000,
+            0,
           )) as PlanAnswer
           return answer ?? { decision: 'reject', source: 'cancelled' }
         },
@@ -1102,6 +1129,7 @@ async function runAgent(
       }
     }
     const mcp = buildMcpRuntimePlan(toolsOff ? undefined : options.mcp)
+    let requestIndex = 0
     const { resourceLoader, settingsManager } = await createContextLoader(
       pi,
       cwd,
@@ -1117,13 +1145,23 @@ async function runAgent(
         : winShell ? '\nWindows 命令环境：' + winShell.label : ''),
       mcp,
       generalSession,
+      inspector ? extension => {
+        extension.on('before_provider_request', event => {
+          inspector.capture(sessionId, runId, ++requestIndex, event.payload, channel.apiKey)
+        })
+      } : undefined,
     )
 
     const customTools = applyToolPipeline(effectiveTools, {
       spillRoot,
       planApproval: options.planApproval === true,
       approvedPlan: () => approvedPlanId,
-      guard,
+      guard: createToolGuard(
+        effectiveTools.some(tool => tool.name === 'task_set_status') &&
+        effectiveTools.some(tool => tool.name === 'task_list')
+          ? options.context?.tasks ?? []
+          : undefined,
+      ),
     })
     const created = await createAgentSession({
       model,
@@ -1165,12 +1203,18 @@ async function runAgent(
     turnBaseline = session.messages.length
     // 必须在 prompt 之前取基线；compaction 也可能产生用量，基线越早越完整。
     usageBefore = collectUsage(session)
+    void billing.loadCurrency()
+    const initialTokens = usageBefore?.context?.tokens || Math.ceil(session.systemPrompt.length / 4)
+    const meter = new LiveUsage(model.contextWindow, initialTokens, usage => {
+      emit({ kind: 'event', type: 'run.usage', runId, sessionId, usage })
+    })
+    live = meter
 
     // The host owns the extension lifecycle: `session_start` — the event that
     // makes the MCP extension read its registry and connect this run's servers —
     // only fires when the host binds the extensions. Runs without extensions
     // stay unbound, so nothing about a plain agent/chat turn changes.
-    if (mcp.registrations.length > 0) {
+    if (inspector || mcp.registrations.length > 0) {
       await created.session.bindExtensions({
         mode: 'print',
         onError: (failure) => {
@@ -1191,7 +1235,21 @@ async function runAgent(
     let started: number | undefined
     let first: number | undefined
     unsubscribe = session.subscribe((event) => {
+      if (event.type === 'message_end') {
+        const message = event.message
+        if (message.role === 'assistant') meter.finish(message)
+        if (message.role === 'user' || message.role === 'toolResult') {
+          meter.append(pi.estimateTokens(message), message.role === 'toolResult')
+        }
+      }
+      if (event.type === 'message_update') {
+        const part = event.assistantMessageEvent
+        if (part.type === 'text_delta' || part.type === 'thinking_delta' || part.type === 'toolcall_delta') {
+          meter.delta(part.type, part.delta.length, performance.now())
+        }
+      }
       if (event.type === 'turn_start') {
+        meter.start()
         started = performance.now()
         first = undefined
       } else if (event.type === 'message_update' && first === undefined) {
@@ -1200,6 +1258,7 @@ async function runAgent(
           part.type === 'toolcall_delta') && part.delta) first = performance.now()
       } else if (event.type === 'message_end' && event.message.role === 'assistant') {
         const { stopReason, usage } = event.message
+        billing.record(usage, event.message.timestamp)
         if (started !== undefined && first !== undefined &&
           stopReason !== 'error' && stopReason !== 'aborted') {
           timings.push({
@@ -1221,6 +1280,9 @@ async function runAgent(
 
       if (event.type === 'compaction_end') {
         const result = event.result
+        if (result?.estimatedTokensAfter != null && !event.aborted && !event.errorMessage) {
+          meter.compact(result.estimatedTokensAfter)
+        }
         emit({
           kind: 'event',
           type: 'context.compacted',
@@ -1419,7 +1481,7 @@ async function runAgent(
       steps: [...steps.values()],
       ...(deliverables.length > 0 ? { deliverables: deliverables.map((item) => ({ ...item })) } : {}),
       timings,
-      usage: collectTurnUsage(session, usageBefore),
+      usage: turnUsage(session),
       ...(reasoning.thinking ? { thinking: reasoning.thinking } : {}),
       ...(reasoning.redacted ? { thinkingRedacted: true } : {}),
       ...(piLeafId ? { piLeafId } : {}),
@@ -1450,7 +1512,7 @@ async function runAgent(
       ...(failureText ? { text: failureText } : {}),
       ...(thinkingBuffer.trim() ? { thinking: thinkingBuffer.trim() } : {}),
       timings,
-      usage: session ? collectTurnUsage(session, usageBefore) : undefined,
+      usage: session ? turnUsage(session) : undefined,
       ...(session ? { piLeafId: session.sessionManager.getLeafId() ?? undefined } : {}),
       ...(piLeafIdBefore ? { piLeafIdBefore } : {}),
       ...timing(),
@@ -1751,6 +1813,10 @@ function handleRequest(request: RuntimeRequest): void {
       )
       return
     }
+
+    case 'inspectPrompt':
+      respond(createRuntimeResponse(request.id, true, inspector?.read(request.payload) ?? { requests: [] }))
+      break
 
     case 'getContext':
       void readContext(request.payload).then(

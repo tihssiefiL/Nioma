@@ -75,9 +75,17 @@ export function TaskCenter({ projectId, name, sessions }: {
   }
 
   const scoped = sessions.filter(s => s.mode === 'agent' && s.projectId === projectId)
-  const attention = scoped.filter(s => indicators.get(s.id) === 'blocked').length
+  const sessionStatus = (session: SessionInfo): SessionIndicatorStatus | 'queued' | null =>
+    indicators.get(session.id) ?? (session.status === 'running' ? 'running' : queues[session.id] ? 'queued' : null)
+  const attention = scoped.filter(s => sessionStatus(s) === 'blocked').length
+  const running = scoped.filter(s => sessionStatus(s) === 'running').length
+  const badge = (count: number) => count > 99 ? '99+' : count
+  const summary = [
+    attention > 0 ? `${attention} 待处理` : '',
+    running > 0 ? `${running} 进行中` : '',
+  ].filter(Boolean).join('，')
   const entry = <Button variant="ghost" className="task-center-entry"
-    aria-label={attention ? `任务中心，${attention} 待处理` : '任务中心'}
+    aria-label={summary ? `任务中心，${summary}` : '任务中心'}
     aria-haspopup="dialog" onClick={() => {
     setFilter('all')
     setJobs([])
@@ -90,7 +98,8 @@ export function TaskCenter({ projectId, name, sessions }: {
       <path className="task-check" pathLength="1" d="M1.5 11l1.5 1.5 3-3" />
     </svg>
     任务中心
-    {attention > 0 && <span>{attention > 99 ? '99+' : attention}</span>}
+    {attention > 0 && <span>{badge(attention)}</span>}
+    {running > 0 && <span className="task-center-running">{badge(running)}</span>}
   </Button>
   if (!open) return entry
 
@@ -98,8 +107,7 @@ export function TaskCenter({ projectId, name, sessions }: {
   for (const session of scoped) {
     const { id, title, updatedAt } = session
     const queue = queues[id]
-    const indicator: SessionIndicatorStatus | undefined = indicators.get(id)
-    const status = indicator ?? (session.status === 'running' ? 'running' : queue ? 'queued' : null)
+    const status = sessionStatus(session)
     if (!status) continue
     const request = pending.find(item => interactionSessionId(item) === id)
     const details = [session.origin === 'child' ? '子会话' : '会话']

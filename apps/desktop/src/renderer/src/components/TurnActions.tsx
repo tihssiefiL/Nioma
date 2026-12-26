@@ -104,19 +104,13 @@ export function AutoChecks({ project, checks, save }: {
   </>
 }
 
-export function TurnActions({ state, busy, canSend, onQueue, onSteer }: {
-  state: ReturnType<typeof useTurnQueue>
-  busy: boolean
-  canSend: boolean
-  onQueue: () => void
-  onSteer: () => void
-}) {
+export function TurnActions({ state }: { state: ReturnType<typeof useTurnQueue> }) {
   const saveFailed = useAtomValue(queueSaveFailedAtom)
   const [editing, setEditing] = useState<string | null>(null)
   const [value, setValue] = useState('')
   const { queue, pending } = state
   const locked = pending || editing !== null
-  if (!saveFailed && !queue.items.length && !busy && editing === null) return null
+  if (!saveFailed && !queue.items.length && editing === null) return null
   return <div className="turn-actions">
     {saveFailed && <span role="alert">队列未能保存，重启后可能丢失或恢复旧消息。</span>}
     {queue.items.length > 0 && <div className="turn-queue">
@@ -130,10 +124,6 @@ export function TurnActions({ state, busy, canSend, onQueue, onSteer }: {
         <Button variant="ghost" disabled={locked} onClick={() => state.remove(item.id)}>移除</Button>
       </div>)}
     </div>}
-    {busy && <>
-      <Button variant="ghost" disabled={!canSend} onClick={onSteer}>追加到本轮</Button>
-      <Button disabled={!canSend} onClick={onQueue}>排队发送 ↵</Button>
-    </>}
     {editing !== null && <Modal open onClose={() => setEditing(null)}
       title="编辑排队消息"
       footer={<div className="ui-modal-actions">

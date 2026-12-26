@@ -164,7 +164,13 @@ export const AGENT_IPC = {
   PENDING: 'agent:pending',
   /** Answer one interaction: approval decision or ask-user answers. */
   RESPOND: 'agent:respond',
+  /**
+   * 声明当前正在展示的交互：主进程只对这一条计时，并冻结其它排队/暂停项的
+   * 剩余时间。刷新后重新声明同一条不会重置已消耗的时间。
+   */
+  ACTIVATE: 'agent:activate',
   /** Current context occupancy of one session (ring under the composer). */
+  PROMPT_INSPECT: 'agent:prompt-inspect',
   CONTEXT: 'agent:context',
   /** Manually compact one session's history; the result arrives as an event. */
   COMPACT: 'agent:compact',

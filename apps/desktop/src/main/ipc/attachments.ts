@@ -1,4 +1,6 @@
-import { dialog, ipcMain, shell } from 'electron'
+import { lstatSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import { ATTACHMENT_IPC } from '@nioma/protocol'
 import type { AttachmentInfo, AttachmentPreview, FileNode, FilePreview } from '@nioma/protocol'
 import type { AttachmentService } from '../services/attachment-service'
@@ -15,6 +17,39 @@ import { resolveWorkspacePath } from '../services/project-workspace'
 function assertText(value: unknown, message: string): string {
   if (typeof value !== 'string' || !value) throw new Error(message)
   return value
+}
+
+/** 从系统剪贴板的 file: URI（text/uri-list、file-url 等格式）里提取本地路径。 */
+async function clipboardFilePaths(): Promise<string[]> {
+  const paths: string[] = []
+  const seen = new Set<string>()
+  const add = (value: string) => {
+    const uri = value.trim()
+    if (!uri.startsWith('file:')) return
+    try {
+      const path = fileURLToPath(uri)
+      if (!path || seen.has(path)) return
+      seen.add(path)
+      paths.push(path)
+    } catch {
+      // 非法或非本地 URI 直接忽略。
+    }
+  }
+  const items = await clipboard.read()
+  for (const item of items) {
+    for (const type of item.types) {
+      if (type !== 'text/uri-list' && !type.includes('file-url')) continue
+      const value = await item.getType(type)
+      if (!(value instanceof Blob)) continue
+      const text = await value.text()
+      if (type === 'text/uri-list') {
+        for (const line of text.split(/\r?\n/)) add(line)
+      } else {
+        add(text)
+      }
+    }
+  }
+  return paths
 }
 
 /**
@@ -60,6 +95,51 @@ export function registerAttachmentIpc(
         typeof name === 'string' ? name : undefined,
         typeof mimeType === 'string' && mimeType ? mimeType : undefined,
       )
+    },
+  )
+
+  ipcMain.handle(
+    ATTACHMENT_IPC.CREATE_CLIPBOARD_IMAGE,
+    async (_event, sessionId: unknown, name: unknown): Promise<AttachmentInfo | null> => {
+      const id = assertSession(store, sessionId)
+      const items = await clipboard.read()
+      const preferred = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+      let blob: Blob | null = null
+      let mime = ''
+      for (const item of items) {
+        const type =
+          preferred.find((candidate) => item.types.includes(candidate)) ??
+          item.types.find((candidate) => candidate.startsWith('image/'))
+        if (!type) continue
+        const value = await item.getType(type)
+        if (!(value instanceof Blob)) continue
+        blob = value
+        mime = type
+        if (preferred.includes(type)) break
+      }
+      if (!blob) return null
+      const bytes = Buffer.from(await blob.arrayBuffer())
+      if (!bytes.length) return null
+      const png = mime === 'image/png' ? bytes : nativeImage.createFromBuffer(bytes).toPNG()
+      if (!png.length) return null
+      const safeName = typeof name === 'string' && name.trim() ? name : 'pasted-image.png'
+      return service.createImage(id, png.toString('base64'), safeName, 'image/png')
+    },
+  )
+
+  ipcMain.handle(
+    ATTACHMENT_IPC.CREATE_CLIPBOARD_FILES,
+    async (_event, sessionId: unknown): Promise<AttachmentInfo[]> => {
+      const id = assertSession(store, sessionId)
+      const paths = (await clipboardFilePaths()).filter((path) => {
+        try {
+          return lstatSync(path).isFile()
+        } catch {
+          return false
+        }
+      })
+      if (paths.length === 0) return []
+      return service.importPaths(id, paths)
     },
   )
 

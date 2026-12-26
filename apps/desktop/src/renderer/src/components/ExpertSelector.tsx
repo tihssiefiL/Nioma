@@ -51,7 +51,7 @@ export function ExpertSelector({
     open,
     triggerRef: rootRef,
     popupRef,
-    placement: 'bottom-end',
+    placement: 'bottom-start',
     gap: 8,
     minWidth: 280,
     maxWidth: 320,

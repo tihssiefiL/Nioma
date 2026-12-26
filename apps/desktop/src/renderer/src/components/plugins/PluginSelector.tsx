@@ -92,7 +92,7 @@ export function PluginSelector({
     open,
     triggerRef: rootRef,
     popupRef,
-    placement: 'bottom-end',
+    placement: 'bottom-start',
     gap: 8,
     minWidth: 310,
     maxWidth: 340,

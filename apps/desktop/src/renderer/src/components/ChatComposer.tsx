@@ -6,11 +6,13 @@ import { atom, useStore, useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type { AttachmentInfo, FileNode, ProjectInfo, SessionMode } from '@nioma/protocol'
 import { Button, notify } from '../ui'
 import { isImeConfirmationKey } from '../lib/ime'
-import { draftsAtom, inlineFilesAtom, composerReferenceAtom, mergeComposerDraftAtom } from '../atoms/ui-atoms'
+import { draftsAtom, inlineFilesAtom, composerReferenceAtom, mergeComposerDraftAtom, sidePanelCollapsedAtom } from '../atoms/ui-atoms'
+import { attachmentPreviewTab, openPreviewTabAtom } from '../atoms/preview-atoms'
 import { formatIpcError } from '../lib/ipc-error'
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_RUN_ATTACHMENTS,
+  clipboardFileHint,
   notifyAttachmentsChanged,
   readFileAsBase64,
   splitTransferFiles,
@@ -36,7 +38,7 @@ import {
   parentRowIndex,
   type MentionRow,
 } from '../lib/mention-tree'
-import { ComposerToolbar, type ComposerToolbarProps } from './ComposerToolbar'
+import { ComposerExtensions, ComposerToolbar, type ComposerToolbarProps } from './ComposerToolbar'
 import {
   type InlineFile,
   PANEL_TYPE,
@@ -53,6 +55,9 @@ import { activeExpertQuery } from '../lib/expert-mention'
 
 /** 没展开任何目录时的展开集：共用一份空集，避免每次重置都新建 Set。 */
 const EMPTY_EXPANDED: ReadonlySet<string> = new Set<string>()
+
+/** 主进程 createImage 能直接验签的图片格式；其余（如 TIFF）交给系统剪贴板转 PNG。 */
+const DIRECT_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 
 /** 锁定输入区时的说明与返回入口（由会话来源计算，输入区本身不判断归属）。 */
 export interface ComposerLock {
@@ -99,6 +104,8 @@ export function ChatComposer({
   const childLocked = Boolean(lock)
   const store = useStore()
   const mergeDraft = useSetAtom(mergeComposerDraftAtom)
+  const openPreview = useSetAtom(openPreviewTabAtom)
+  const setSidePanelCollapsed = useSetAtom(sidePanelCollapsedAtom)
   const { status, compacting, attachmentBusy, experts: expertOptions = [] } = toolbar
   const mentionEnabled = mode === 'agent' && activeProject !== null
   const draft = useMemo(() => atom(get => get(draftsAtom)[draftKey] ?? ''), [draftKey])
@@ -262,9 +269,9 @@ export function ChatComposer({
 
   const mirrorSegments = useMemo(() => {
     const spans = composerSpans
-    if (spans.length === 0) return [{ text: input, kind: 'text' as const, dir: false, imageId: undefined, start: undefined }]
+    if (spans.length === 0) return [{ text: input, kind: 'text' as const, dir: false, imageId: undefined, attachment: undefined, start: undefined }]
 
-    const parts: Array<{ text: string; kind: 'text' | 'ref' | 'broken'; dir?: boolean; imageId?: string; start?: number }> = []
+    const parts: Array<{ text: string; kind: 'text' | 'ref' | 'broken'; dir?: boolean; imageId?: string; attachment?: AttachmentInfo; start?: number }> = []
     let cursor = 0
 
     for (const span of spans) {
@@ -275,8 +282,9 @@ export function ChatComposer({
       const kind = span.known ? 'ref' : span.path.startsWith('「') || looksLikeStaleSelection(span.path) ? 'broken' : 'text'
       const ref = inline.find(item => item.start === span.start)?.ref
       const dir = ref ? ref.dir : byPath.get(span.path)?.type === 'dir'
-      const imageId = ref?.item?.kind === 'image' ? ref.item.id : undefined
-      parts.push({ text: input.slice(span.start, span.end), kind, dir, imageId, start: span.start })
+      const attachment = ref?.item
+      const imageId = attachment?.kind === 'image' ? attachment.id : undefined
+      parts.push({ text: input.slice(span.start, span.end), kind, dir, imageId, attachment, start: span.start })
       cursor = span.end
     }
 
@@ -295,6 +303,18 @@ export function ChatComposer({
   function previewInlineImage(id: string | undefined): void {
     const index = pendingImages.findIndex(image => image.id === id)
     if (index >= 0) setGallery({ items: pendingImages, index })
+  }
+
+  /** 点击输入框里的附件标签：图片开大图，其余附件在右侧栏打开对应文件的预览。 */
+  function openInlineAttachment(attachment: AttachmentInfo | undefined): void {
+    if (!attachment) return
+    if (attachment.kind === 'image') {
+      previewInlineImage(attachment.id)
+      return
+    }
+    if (!draftSessionId) return
+    setSidePanelCollapsed(false)
+    openPreview(attachmentPreviewTab(draftSessionId, attachment.id, attachment.name))
   }
 
   /** Re-evaluate the mention popup from raw text + caret position. */
@@ -455,8 +475,21 @@ export function ChatComposer({
     }
   }
 
+  /** 运行中也能把文件和引用放进草稿（与面板拖入一致）：只在压缩上下文或正在导入其他附件时拒绝并说明原因。 */
+  function importBlocked(): boolean {
+    if (compacting) {
+      notify.warn({ title: '正在压缩上下文，请稍后再添加文件或引用' })
+      return true
+    }
+    if (attachmentBusy) {
+      notify.warn({ title: '正在添加其他附件，请稍后再试' })
+      return true
+    }
+    return false
+  }
+
   async function pasteTextAttachment(text: string): Promise<void> {
-    if (attachmentBusy || status === 'streaming' || compacting) return
+    if (importBlocked()) return
     setAttachmentBusy(true)
     try {
       const sessionId = await ensureSession()
@@ -470,9 +503,30 @@ export function ChatComposer({
     }
   }
 
+  async function pasteSystemClipboard(): Promise<void> {
+    if (importBlocked()) return
+    setAttachmentBusy(true)
+    try {
+      const sessionId = await ensureSession()
+      if (!sessionId) return
+      const files = await window.nioma.attachments.createClipboardFiles(sessionId)
+      if (files.length > 0) {
+        notifyAttachmentsChanged(sessionId, files)
+        return
+      }
+      const attachment = await window.nioma.attachments.createClipboardImage(sessionId)
+      if (attachment) notifyAttachmentsChanged(sessionId, [attachment])
+    } catch (cause) {
+      notify.error({ title: cause instanceof Error ? cause.message : '读取剪贴板失败', durationMs: 6000 })
+    } finally {
+      setAttachmentBusy(false)
+    }
+  }
+
   async function importFiles(transfer: DataTransfer, origin: 'drop' | 'paste'): Promise<void> {
-    if (attachmentBusy || status === 'streaming' || compacting || !transfer.files.length) return
+    if (importBlocked()) return
     const incoming = splitTransferFiles(transfer)
+    if (!incoming.files.length && !incoming.directories.length) return
     const projectPaths = new Set<string>()
     const outside = (file: File) => {
       if (!mentionEnabled || !activeProject) return true
@@ -519,10 +573,22 @@ export function ChatComposer({
           continue
         }
         try {
-          const data = await readFileAsBase64(file)
-          const isImage = (file.type || '').startsWith('image/')
+          const mime = (file.type || '').toLowerCase()
+          const isImage = mime.startsWith('image/')
           const attachments = window.nioma.attachments
           const name = file.name || (isImage ? 'pasted-image' : 'dropped-file')
+          // 剪贴板里的图片可能是 TIFF/BMP 等主进程验签不收的格式：读系统剪贴板并归一化成 PNG。
+          const needsNormalize =
+            origin === 'paste' &&
+            (isImage ? !DIRECT_IMAGE_MIME_TYPES.has(mime) : !mime && /\.(?:png|jpe?g|gif|webp|bmp|tiff?|heic)$/i.test(name))
+          if (needsNormalize) {
+            const normalized = await attachments.createClipboardImage(sessionId, name)
+            if (normalized) {
+              created.push(normalized)
+              continue
+            }
+          }
+          const data = await readFileAsBase64(file)
           created.push(
             origin === 'paste' && isImage
               ? await attachments.createImage(sessionId, data, name, file.type || undefined)
@@ -604,11 +670,21 @@ export function ChatComposer({
   const sendRef = useRef(send)
   useLayoutEffect(() => { sendRef.current = send })
   const canSend = !childLocked && (input.trim().length > 0 || hasChips)
+  const steerRef = useRef(steer)
+  useLayoutEffect(() => { steerRef.current = steer })
+  const showTurnButtons = !childLocked && running && !!draftSessionId
+  const canQueue = plain && !!input.trim() && !steering && !compacting && !attachmentBusy
   const controls = useMemo(() => (
-    <ComposerToolbar {...toolbar} canSend={canSend} onSend={() => void sendRef.current()}>
+    <ComposerToolbar {...toolbar} canSend={canSend} onSend={() => void sendRef.current()}
+      turnButtons={showTurnButtons && (
+        <div className="turn-actions">
+          <Button variant="ghost" disabled={!canQueue} onClick={() => void steerRef.current()}>追加到本轮</Button>
+          <Button disabled={!canQueue} onClick={() => void sendRef.current()}>排队发送 ↵</Button>
+        </div>
+      )}>
       {!childLocked && projectName && <AutoChecks key={draftKey} project={projectName} checks={checks} save={saveChecks} />}
     </ComposerToolbar>
-  ), [toolbar, canSend, childLocked, projectName, draftKey, checks, saveChecks])
+  ), [toolbar, canSend, showTurnButtons, canQueue, childLocked, projectName, draftKey, checks, saveChecks])
 
   // 锁定时用简洁提示替换整个输入区：没有可聚焦的 input、附件入口、工具栏、
   // 发送/排队控件或拖放区；运行中仍保留停止操作，返回入口由上层给出。
@@ -710,12 +786,13 @@ export function ChatComposer({
                   <span
                     key={index}
                     data-image-id={part.imageId}
+                    data-attachment-id={part.attachment?.id}
                     data-selected={part.start === selectedTag || undefined}
-                    onMouseDown={part.imageId ? event => event.preventDefault() : undefined}
-                    onClick={part.imageId ? () => previewInlineImage(part.imageId) : undefined}
+                    onMouseDown={part.attachment ? event => event.preventDefault() : undefined}
+                    onClick={part.attachment ? () => openInlineAttachment(part.attachment) : undefined}
                     className={part.kind === 'broken' ? 'mention-pill is-broken' : /^@[「【]/.test(part.text) ? 'mention-pill is-quoted' : 'mention-pill is-plain'}
                   >
-                    {part.kind === 'broken' ? part.text : <InlineFileLabel text={part.text} dir={part.dir} preview={!!part.imageId} />}
+                    {part.kind === 'broken' ? part.text : <InlineFileLabel text={part.text} dir={part.dir} preview={!!part.attachment} />}
                   </span>
                 ),
               )}
@@ -894,15 +971,27 @@ export function ChatComposer({
             }}
             onPaste={(event) => {
               alignSelection(event.currentTarget)
-              if (event.clipboardData.files.length > 0) {
+              const pasted = splitTransferFiles(event.clipboardData)
+              if (pasted.files.length > 0 || pasted.directories.length > 0) {
                 event.preventDefault()
                 void importFiles(event.clipboardData, 'paste')
                 return
               }
               const text = event.clipboardData.getData('text/plain')
+              if (clipboardFileHint(event.clipboardData)) {
+                event.preventDefault()
+                void pasteSystemClipboard()
+                return
+              }
               if (shouldCreateTextAttachment(text)) {
                 event.preventDefault()
                 void pasteTextAttachment(text)
+                return
+              }
+              // 部分系统剪贴板内容（图片/文件）在 clipboardData 里看不到文件也没有文本：经主进程读取兜底。
+              if (!text && (event.clipboardData.types?.length ?? 0) > 0) {
+                event.preventDefault()
+                void pasteSystemClipboard()
               }
             }}
             onClick={event => {
@@ -924,12 +1013,11 @@ export function ChatComposer({
           />
         </div>
 
-        {!childLocked && <TurnActions key={draftKey} state={queueState} busy={running && !!draftSessionId}
-          canSend={plain && !!input.trim() && !steering && !compacting && !attachmentBusy}
-          onQueue={() => void send()} onSteer={() => void steer()} />}
+        {!childLocked && <TurnActions key={draftKey} state={queueState} />}
         {controls}
         {dragging ? <p className="composer-drop-hint">{mode === 'agent' ? '松开以添加文件或引用文件夹' : '松开以添加文件'}</p> : null}
       </div>
+      <ComposerExtensions {...toolbar} />
     </div>
   )
 }

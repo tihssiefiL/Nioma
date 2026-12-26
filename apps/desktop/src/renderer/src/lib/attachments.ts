@@ -84,11 +84,31 @@ export function subscribeAttachmentsChanged(
 // 在粘贴或拖放事件结束前读取 entry，不能用文件大小判断目录（空文件也是 0 B）。
 export function splitTransferFiles(transfer: DataTransfer): { files: File[]; directories: File[] } {
   const items = Array.from(transfer.items ?? []).filter((item) => item.kind === 'file')
+  const source = Array.from(transfer.files ?? [])
   const files: File[] = []
   const directories: File[] = []
-  Array.from(transfer.files).forEach((file, index) => {
-    if (items[index]?.webkitGetAsEntry?.()?.isDirectory) directories.push(file)
+  if (source.length > 0) {
+    source.forEach((file, index) => {
+      if (items[index]?.webkitGetAsEntry?.()?.isDirectory) directories.push(file)
+      else files.push(file)
+    })
+    return { files, directories }
+  }
+  // 部分剪贴板来源只在 items 里提供文件、files 为空：在事件结束前同步取回。
+  for (const item of items) {
+    const file = item.getAsFile?.()
+    if (!file) continue
+    if (item.webkitGetAsEntry?.()?.isDirectory) directories.push(file)
     else files.push(file)
-  })
+  }
   return { files, directories }
+}
+
+/** 剪贴板事件看起来带的是外部文件（可能只给出 file URL 或文件名文本）。 */
+export function clipboardFileHint(transfer: DataTransfer): boolean {
+  const types = Array.from(transfer.types ?? [])
+  if (types.some((type) => type === 'Files' || type.includes('file-url'))) return true
+  if (!types.includes('text/uri-list')) return false
+  const uriList = transfer.getData('text/uri-list')
+  return uriList.split(/\r?\n/).some((line) => line.trim().startsWith('file:'))
 }
