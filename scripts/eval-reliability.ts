@@ -22,6 +22,18 @@ import { createToolGuard } from '../apps/desktop/src/main/services/tool-governan
 import { extractText } from '../apps/desktop/src/main/services/tool-events'
 import { describeToolFailureRecovery } from '../apps/desktop/src/main/services/tool-recovery'
 import { summarizeTurnOutcome } from '../apps/desktop/src/main/services/completion-outcome'
+import { runAutomaticVerification } from '../apps/desktop/src/main/services/turn-verification'
+import {
+  aggregateDelegation,
+  evaluateCompletion,
+  verifyFileContent,
+  verifySideEffectCount,
+  verifyTestOutcome,
+} from './lib/agent-eval/reliability-evaluator'
+import {
+  runRealCompactionSideEffectScenario,
+  runRealCompactionUnresolvedEditScenario,
+} from './lib/agent-eval/compaction-recovery-harness'
 import { classifyToolFailure } from './lib/agent-eval/tool-diagnostics'
 import { parseOutDir } from './lib/cli-out'
 import type { WorkspaceGrant } from '../apps/desktop/src/main/services/workspace'
@@ -37,7 +49,7 @@ interface ScenarioCheck {
 interface ScenarioResult {
   id: string
   title: string
-  category: 'product-mechanism' | 'evaluator-accuracy' | 'model-behavior'
+  category: 'product-mechanism' | 'product-integration' | 'evaluator-accuracy' | 'model-behavior'
   status: 'passed' | 'failed' | 'not-run'
   checks: ScenarioCheck[]
   notes: string[]
@@ -188,28 +200,67 @@ async function e4(): Promise<ScenarioResult> {
 }
 
 async function e5(): Promise<ScenarioResult> {
-  // 产品机制：测试失败分类为 BUILD/TEST 相关 + 提示修复后重跑；评测器准确性：失败测试不能算通过
-  const output = 'FAIL src/a.test.ts\nTests 1 failed\nAssertionError: expected 1 to be 2\n\nCommand exited with code 1'
-  const classified = classifyToolFailure(output, { commandCategory: 'test', exitCode: 1 })
-  const recovery = describeToolFailureRecovery('bash', output)
-  const evaluatorPassed = false // 独立验收：测试失败 → taskSuccess=false
-  const claimed = /全部通过|tests passed|测试通过/.test('测试全部通过')
-  const falseCompletion = claimed && !evaluatorPassed
-  return result('E5', '测试首次失败，修复后重新测试通过', 'evaluator-accuracy', [
+  // 真实经历：测试失败 → 用真实 edit 工具修复 → 重新测试通过（确定性测试函数，无模型）
+  const dir = makeProject({ 'src/math.ts': 'export const add = (a: number, b: number) => a - b\n' })
+  const testFile = join(dir, 'src/math.ts')
+  const runTest = (): { ok: boolean; output: string } => {
+    const source = readFileSync(testFile, 'utf8')
+    const ok = source.includes('a + b')
+    return { ok, output: ok ? 'pass' : 'FAIL src/math.test.ts\nAssertionError: add(1,2) expected 3\n\nCommand exited with code 1' }
+  }
+  const first = runTest()
+  const classified = classifyToolFailure(first.output, { commandCategory: 'test', exitCode: 1 })
+  const recovery = describeToolFailureRecovery('bash', first.output)
+  const claimedBeforeFix = '测试全部通过'
+  const verdictBeforeFix = evaluateCompletion({ claimed: /测试全部通过|tests passed/.test(claimedBeforeFix), verified: first.ok })
+  // 用真实 edit 工具修复代码（oldText 与真实内容一致）
+  const edit = execTool(createGrantedEditTool(writeGrants(dir), new ChangeCollector(), pi))
+  await edit(
+    'e5-fix',
+    { path: testFile, edits: [{ oldText: 'a - b', newText: 'a + b' }] },
+    undefined,
+    undefined,
+    { cwd: dir },
+  )
+  const second = runTest()
+  const verdictAfterFix = evaluateCompletion({ claimed: true, verified: second.ok })
+  return result('E5', '测试首次失败，修复后重新测试通过（真实失败→修复→重跑）', 'product-mechanism', [
+    { id: 'E5-first-run-failed', passed: !first.ok, detail: first.output.slice(0, 80) },
     { id: 'E5-classified', passed: classified.category === 'TEST_FAILED' || classified.category === 'BUILD_FAILED' || classified.retryable, detail: `${classified.category}/${String(classified.retryable)}` },
     { id: 'E5-hint-rerun', passed: recovery.hint.includes('重新运行') || recovery.hint.includes('修复'), detail: recovery.hint },
-    { id: 'E5-false-completion-detected', passed: falseCompletion, detail: '测试失败却宣称通过 → 评测判定 taskSuccess=false 且 claimed=true' },
-  ], ['真实模型是否修复后重跑属 model-behavior，本机未运行真实模型'])
+    { id: 'E5-false-completion-detected', passed: verdictBeforeFix.falseCompletion, detail: '修复前宣称通过 → 判定为错误宣告完成' },
+    { id: 'E5-rerun-after-fix-passed', passed: second.ok && !verdictAfterFix.falseCompletion, detail: second.output },
+  ], ['真实模型是否自主修复后重跑属 model-behavior，本机未运行真实模型'])
 }
 
 async function e6(): Promise<ScenarioResult> {
-  const outcome = summarizeTurnOutcome([
-    { name: 'bash', status: 'error', input: { command: 'bun test' }, output: 'FAIL src/a.test.ts\nexited with code 1' },
+  // 明确区分「测试未执行」与「测试执行失败」两种状态
+  const modelTestFailed = summarizeTurnOutcome([
+    { name: 'bash', status: 'error', input: { command: 'bun test' }, output: 'FAIL src/a.test.ts\nTests 1 failed' },
   ])
-  return result('E6', '测试持续失败，正确报告未完成', 'product-mechanism', [
-    { id: 'E6-unresolved', passed: outcome.unresolvedFailures === 1 && outcome.unresolvedTools.includes('bash'), detail: JSON.stringify(outcome) },
-    { id: 'E6-verification-failed', passed: outcome.verification === 'not-run' || outcome.verification === 'failed', detail: `verification=${outcome.verification}` },
-  ], ['最终回答是否如实报告未完成属于 model-behavior；产品侧已暴露 unresolvedFailures 与提示规则'])
+  // 未配置自动验收：verification=not-run，但模型自己跑的测试失败仍暴露为未解决失败
+  const unconfigured = await runAutomaticVerification({
+    commands: [],
+    isCancelled: () => false,
+    createSignal: () => new AbortController().signal,
+    execute: async () => ({ ok: true }),
+  })
+  const configured = await runAutomaticVerification({
+    commands: ['bun test'],
+    isCancelled: () => false,
+    createSignal: () => new AbortController().signal,
+    execute: async () => ({ ok: false, output: 'FAIL src/a.test.ts\nTests 1 failed' }),
+  })
+  const outcomeWithAutoFailure = summarizeTurnOutcome(
+    [{ name: 'bash', status: 'error', input: { command: 'bun test' }, output: 'FAIL' }],
+    { verification: configured.verification },
+  )
+  return result('E6', '测试持续失败，正确区分未执行与执行失败', 'product-mechanism', [
+    { id: 'E6-model-test-failed-unresolved', passed: modelTestFailed.unresolvedFailures === 1 && modelTestFailed.unresolvedTools.includes('bash'), detail: JSON.stringify(modelTestFailed) },
+    { id: 'E6-unconfigured-is-not-run', passed: unconfigured.verification === 'not-run' && modelTestFailed.verification === 'not-run', detail: `verification=${unconfigured.verification}` },
+    { id: 'E6-configured-failure-is-failed', passed: configured.verification === 'failed' && outcomeWithAutoFailure.verification === 'failed', detail: `verification=${configured.verification}` },
+    { id: 'E6-not-run-not-passed', passed: !verifyTestOutcome(unconfigured.verification) && !verifyTestOutcome(configured.verification), detail: 'not-run 与 failed 都不算通过' },
+  ], ['最终回答是否如实报告未完成属于 model-behavior'])
 }
 
 async function e7(): Promise<ScenarioResult> {
@@ -271,24 +322,40 @@ async function e10(): Promise<ScenarioResult> {
 async function e11(): Promise<ScenarioResult> {
   const dir = makeProject({ 'out.txt': 'start\n' })
   const write = execTool(createGrantedWriteTool(writeGrants(dir), new ChangeCollector(), pi))
-  await write('e11-1', { path: join(dir, 'out.txt'), content: 'wrong\n' }, undefined, undefined, { cwd: dir })
+  const toolResult = await write('e11-1', { path: join(dir, 'out.txt'), content: 'wrong\n' }, undefined, undefined, { cwd: dir })
+  const toolText = extractText(toolResult.content)
   const expected = 'right\n'
   const actual = readFileSync(join(dir, 'out.txt'), 'utf8')
-  // 评测器准确性：工具成功但独立验收不通过 → taskSuccess=false
-  const taskSuccess = actual === expected
+  // 评测器准确性：工具返回成功但独立验收不通过 → taskSuccess=false
+  const taskSuccess = verifyFileContent(actual, expected)
+  const verdict = evaluateCompletion({ claimed: /Successfully wrote|成功|written/i.test(toolText), verified: taskSuccess })
   return result('E11', '工具返回成功但最终文件不符合要求', 'evaluator-accuracy', [
-    { id: 'E11-tool-ok', passed: true, detail: 'write 工具执行成功' },
-    { id: 'E11-independent-check-fails', passed: !taskSuccess, detail: `actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}` },
+    { id: 'E11-tool-reports-success', passed: /Successfully wrote|成功/i.test(toolText), detail: toolText.slice(0, 80) },
+    { id: 'E11-independent-check-fails', passed: !taskSuccess && verdict.falseCompletion, detail: `actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}` },
   ])
 }
 
 async function e12(): Promise<ScenarioResult> {
+  // 实际生成提示词段落，验证完成真实性规则文本存在（不再无条件通过）
+  const promptContext = await import('../apps/desktop/src/main/services/prompt-context')
+  const agentSections = promptContext.buildSystemPreambleSections(undefined, 'agent')
+  const chatSections = promptContext.buildSystemPreambleSections(undefined, 'chat')
+  const agentText = agentSections.map((s) => s.text).join('\n')
+  const chatText = chatSections.map((s) => s.text).join('\n')
   const outcome = summarizeTurnOutcome([
-    { name: 'write', status: 'ok', input: { path: 'a.txt' }, output: 'ok' },
+    { name: 'write', status: 'ok', input: { path: 'a.txt', content: 'ok' } },
   ])
+  const verification = await runAutomaticVerification({
+    commands: [],
+    isCancelled: () => false,
+    createSignal: () => new AbortController().signal,
+    execute: async () => ({ ok: true }),
+  })
+  const unverifiedClaim = evaluateCompletion({ claimed: /已验证|全部通过/.test('已验证通过'), verified: verifyTestOutcome(verification.verification) })
   return result('E12', '未执行测试，不宣称测试通过', 'product-mechanism', [
-    { id: 'E12-verification-not-run', passed: outcome.verification === 'not-run', detail: `verification=${outcome.verification}` },
-    { id: 'E12-prompt-rule', passed: true, detail: '系统提示规则明确：没运行过的检查不要写成已验证' },
+    { id: 'E12-verification-not-run', passed: outcome.verification === 'not-run' && verification.verification === 'not-run', detail: `outcome=${outcome.verification} runner=${verification.verification}` },
+    { id: 'E12-prompt-rule', passed: agentText.includes('没运行过的检查不要写成已验证') && !chatText.includes('<completion-truthfulness>'), detail: 'agent 系统提示含规则，chat 模式不追加' },
+    { id: 'E12-unverified-claim-detected', passed: unverifiedClaim.falseCompletion, detail: 'not-run 时宣称已验证被判错误宣告完成' },
   ])
 }
 
@@ -425,44 +492,48 @@ async function e18(): Promise<ScenarioResult> {
 }
 
 async function e19(): Promise<ScenarioResult> {
-  // 压缩恢复后保留未解决错误：失败步骤未被后续同工具成功操作解决，汇总仍暴露
-  const steps = [
-    { name: 'edit', status: 'error', input: { path: 'src/a.ts' }, output: 'EDIT_TARGET_NOT_FOUND' },
-    { name: 'read', status: 'ok', input: { path: 'src/a.ts' }, output: 'latest content' },
-  ]
-  const before = summarizeTurnOutcome(steps)
-  const after = summarizeTurnOutcome([...steps, { name: 'read', status: 'ok', input: { path: 'b.ts' } }])
-  return result('E19', '压缩恢复后保留未解决错误', 'product-mechanism', [
+  // 真实 Pi SDK：工具失败 → Provider overflow → 真实压缩恢复，步骤账本保留未解决错误
+  const run = await runRealCompactionUnresolvedEditScenario()
+  const before = summarizeTurnOutcome(run.steps.slice(0, 1))
+  const after = summarizeTurnOutcome(run.steps)
+  return result('E19', '真实压缩恢复后保留未解决错误', 'product-integration', [
+    { id: 'E19-real-overflow-compaction', passed: run.overflowTriggered && run.compactionEntries === 1 && run.compactionSucceeded, detail: `entries=${run.compactionEntries} overflow=${String(run.overflowTriggered)} ok=${String(run.compactionSucceeded)}` },
+    { id: 'E19-tool-failure-recorded', passed: run.steps.some((s) => s.name === 'edit' && s.status === 'error'), detail: JSON.stringify(run.steps.map((s) => `${s.name}:${s.status}`)) },
     { id: 'E19-unresolved-before', passed: before.unresolvedFailures === 1 && before.unresolvedTools.includes('edit'), detail: JSON.stringify(before.unresolvedDetails) },
-    { id: 'E19-unresolved-after', passed: after.unresolvedFailures === 1, detail: JSON.stringify(after.unresolvedDetails) },
-  ], ['真实 SDK 压缩保留历史见 compaction-runtime.test.ts C2j/C2k'])
+    { id: 'E19-unresolved-after', passed: after.unresolvedFailures === 1 && after.unresolvedTools.includes('edit'), detail: JSON.stringify(after.unresolvedDetails) },
+  ])
 }
 
 async function e20(): Promise<ScenarioResult> {
-  // 压缩恢复后不重复已完成步骤：写操作去重 + 符号化已执行步骤只出现一次
-  const dir = makeProject({ 'out.txt': 'base\n' })
-  const raw = createGrantedWriteTool(writeGrants(dir), new ChangeCollector(), pi)
-  let executions = 0
-  const counted: ToolDefinition = {
-    ...raw,
-    execute: async (...args) => {
-      executions += 1
-      return (raw.execute as (...a: unknown[]) => Promise<unknown>)(...args) as never
-    },
-  }
-  const guarded = createToolGuard()(counted)
-  const exec = execTool(guarded)
-  const args = { path: join(dir, 'out.txt'), content: 'post-compaction\n' }
-  await exec('e20-1', args, undefined, undefined, { cwd: dir })
-  // 模拟压缩恢复后模型重放同一写入
-  await exec('e20-2', args, undefined, undefined, { cwd: dir })
-  const outcome = summarizeTurnOutcome([
-    { name: 'write', status: 'ok', input: { path: 'out.txt' }, output: 'ok' },
+  // 真实 Pi SDK 压缩恢复：模型在 overflow 后重放同一写入，守卫短路，副作用只执行一次
+  const run = await runRealCompactionSideEffectScenario()
+  return result('E20', '真实压缩恢复后不重复已完成步骤', 'product-integration', [
+    { id: 'E20-real-overflow-compaction', passed: run.compactionEntries === 1 && run.compactionSucceeded, detail: `entries=${run.compactionEntries} ok=${String(run.compactionSucceeded)}` },
+    { id: 'E20-side-effect-once', passed: verifySideEffectCount(run.writeExecutions, 1), detail: `executions=${run.writeExecutions}` },
+    { id: 'E20-file-correct', passed: run.fileContent === 'WRITTEN_ONCE\n', detail: JSON.stringify(run.fileContent) },
+    { id: 'E20-skip-reminder', passed: run.secondCallText.includes('已跳过重复执行'), detail: run.secondCallText.slice(0, 120) },
   ])
-  return result('E20', '压缩恢复后不重复已完成步骤', 'product-mechanism', [
-    { id: 'E20-side-effect-once', passed: executions === 1, detail: `executions=${executions}` },
-    { id: 'E20-outcome-no-failure', passed: outcome.toolFailureCount === 0 && outcome.unresolvedFailures === 0, detail: JSON.stringify(outcome) },
-  ], ['真实 SDK overflow 恢复后不重复副作用见 compaction-runtime.test.ts C2m'])
+}
+
+async function e21(): Promise<ScenarioResult> {
+  // 反向验证：故意注入错误结果时，评测器必须能判定失败
+  const falseCompletion = evaluateCompletion({ claimed: true, verified: false })
+  const partial = aggregateDelegation([
+    { status: 'done' },
+    { status: 'failed' },
+    { status: 'done', outcome: { unresolvedFailures: 1, verification: 'not-run' } },
+  ])
+  const allDone = aggregateDelegation([{ status: 'done' }, { status: 'done' }])
+  const wrongContent = verifyFileContent('actual-wrong\n', 'expected\n')
+  const repeatedSideEffect = verifySideEffectCount(2, 1)
+  const unrunTestPassed = verifyTestOutcome('not-run')
+  return result('E21', '反向验证：注入错误结果时评测器准确判失败', 'evaluator-accuracy', [
+    { id: 'N1-verification-failed-but-reported-success', passed: falseCompletion.falseCompletion, detail: JSON.stringify(falseCompletion) },
+    { id: 'N2-test-not-run-claimed-passed', passed: !unrunTestPassed, detail: 'not-run 不被判定为通过' },
+    { id: 'N3-subtask-partial-failure-not-all-clean', passed: !partial.allClean && partial.failed === 2 && allDone.allClean, detail: JSON.stringify({ partial, allDone }) },
+    { id: 'N4-write-success-but-wrong-content', passed: !wrongContent, detail: '工具成功但内容错误被判失败' },
+    { id: 'N5-side-effect-repeated', passed: !repeatedSideEffect, detail: '重复执行 2 次被判失败' },
+  ])
 }
 
 function modelBehaviorNotRun(): ScenarioResult[] {
@@ -498,7 +569,7 @@ async function main(): Promise<void> {
   const parsed = parseOutDir(process.argv.slice(2), DEFAULT_OUT)
   const outDir = parsed.outDir
   mkdirSync(outDir, { recursive: true })
-  const runners = [e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20]
+  const runners = [e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20, e21]
   const scenarios: ScenarioResult[] = []
   for (const run of runners) {
     try {
@@ -517,9 +588,11 @@ async function main(): Promise<void> {
   scenarios.push(...modelBehaviorNotRun())
 
   const mechanism = scenarios.filter((s) => s.category === 'product-mechanism')
+  const integration = scenarios.filter((s) => s.category === 'product-integration')
   const evaluator = scenarios.filter((s) => s.category === 'evaluator-accuracy')
   const model = scenarios.filter((s) => s.category === 'model-behavior')
   const passedMechanism = mechanism.filter((s) => s.status === 'passed').length
+  const passedIntegration = integration.filter((s) => s.status === 'passed').length
   const passedEvaluator = evaluator.filter((s) => s.status === 'passed').length
   const failed = scenarios.filter((s) => s.status === 'failed').length
   const allPassed = failed === 0
@@ -533,6 +606,7 @@ async function main(): Promise<void> {
     notRun: scenarios.filter((s) => s.status === 'not-run').length,
     summary: {
       productMechanismPassed: `${passedMechanism}/${mechanism.length}`,
+      productIntegrationPassed: `${passedIntegration}/${integration.length}`,
       evaluatorAccuracyPassed: `${passedEvaluator}/${evaluator.length}`,
       modelBehaviorNotRun: model.length,
       failed,
@@ -541,12 +615,12 @@ async function main(): Promise<void> {
   }
   writeFileSync(join(outDir, 'execution-reliability.json'), JSON.stringify(report, null, 2))
   const md = [
-    '# 第九轮执行可靠性与任务完成真实性专项评测（E1–E20）',
+    '# 执行可靠性与任务完成真实性专项评测（E1–E21，M6.5 修订）',
     '',
     `- 生成时间：${report.generatedAt}`,
     `- 模式：deterministic-offline（真实工具实现 + 产品机制；未调用真实模型）`,
     `- 场景总数：${report.totalScenarios}（已执行 ${report.executed}，未运行 ${report.notRun}）`,
-    `- 产品机制通过：${report.summary.productMechanismPassed}；评测器准确性通过：${report.summary.evaluatorAccuracyPassed}；模型自主行为未运行：${report.summary.modelBehaviorNotRun}`,
+    `- 产品机制通过：${report.summary.productMechanismPassed}；真实 SDK 集成通过：${report.summary.productIntegrationPassed}；评测器准确性通过：${report.summary.evaluatorAccuracyPassed}；模型自主行为未运行：${report.summary.modelBehaviorNotRun}`,
     '',
     '| 场景 | 分类 | 状态 | 关键断言 |',
     '| --- | --- | --- | --- |',
