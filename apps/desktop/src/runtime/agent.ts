@@ -63,6 +63,10 @@ import {
   toUsage,
 } from '../main/services/turn-summary'
 import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
+import {
+  isInvalidCompactionSummaryError,
+  wrapCompactionStream,
+} from '../main/services/compaction-guard'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool, readSkillDirectoryResource } from '../main/services/granted-skill'
 import { createWebSearchTool } from '../main/services/granted-web-search'
@@ -1195,6 +1199,16 @@ async function runAgent(
     })
 
     session = created.session
+    // 摘要模型返回空/脚手架内容时，Pi 默认仍会提交压缩记录。这里在摘要响应
+    // 进入 SDK 的 appendCompaction 之前校验；无效则保持原活动历史不变。
+    session.agent.streamFunction = wrapCompactionStream(session.agent.streamFunction, {
+      onRejected: ({ issue }) => {
+        console.warn(`[AgentRuntime] compaction summary rejected (${issue}) session=${sessionId} run=${runId}`)
+      },
+      onCircuitOpen: ({ skippedCalls }) => {
+        console.warn(`[AgentRuntime] compaction summary circuit open, skipped=${skippedCalls} session=${sessionId} run=${runId}`)
+      },
+    })
     const active = runs.get(runId)
     if (active) {
       active.session = session
@@ -1293,7 +1307,15 @@ async function runAgent(
           reason: event.reason,
           ...(event.aborted ? { aborted: true } : {}),
           ...(event.errorMessage
-            ? { error: describeError('COMPACT_FAILED', stripCompactionPrefix(event.errorMessage)) }
+            ? (() => {
+                const detail = stripCompactionPrefix(event.errorMessage)
+                return {
+                  error: describeError(
+                    isInvalidCompactionSummaryError(detail) ? 'COMPACT_SUMMARY_INVALID' : 'COMPACT_FAILED',
+                    isInvalidCompactionSummaryError(detail) ? undefined : detail,
+                  ),
+                }
+              })()
             : {}),
           ...(result
             ? { tokensBefore: result.tokensBefore, tokensAfter: result.estimatedTokensAfter }
@@ -1631,6 +1653,11 @@ async function compactSession(payload: {
       customTools: [],
     })
     session = created.session
+    session.agent.streamFunction = wrapCompactionStream(session.agent.streamFunction, {
+      onRejected: ({ issue }) => {
+        console.warn(`[AgentRuntime] manual compaction summary rejected (${issue}) session=${sessionId}`)
+      },
+    })
 
     const result = await session.compact()
     const usage = collectUsage(session)
@@ -1652,11 +1679,13 @@ async function compactSession(payload: {
     // "Nothing to compact (session too small)" and "Already compacted" (the
     // newest entry is already a summary). Give each its own friendly code
     // instead of leaking the English reason through COMPACT_FAILED.
-    const failure = /already compacted/i.test(message)
-      ? describeError('COMPACT_ALREADY')
-      : /nothing to compact/i.test(message)
-        ? describeError('COMPACT_NOTHING')
-        : describeError('COMPACT_FAILED', message)
+    const failure = isInvalidCompactionSummaryError(message)
+      ? describeError('COMPACT_SUMMARY_INVALID')
+      : /already compacted/i.test(message)
+        ? describeError('COMPACT_ALREADY')
+        : /nothing to compact/i.test(message)
+          ? describeError('COMPACT_NOTHING')
+          : describeError('COMPACT_FAILED', message)
     emit({
       kind: 'event',
       type: 'context.compacted',

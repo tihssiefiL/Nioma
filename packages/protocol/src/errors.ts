@@ -48,6 +48,8 @@ export const ERROR_CODES = {
   // context meter & compaction
   CONTEXT_UNAVAILABLE: '读取上下文用量失败',
   COMPACT_FAILED: '上下文压缩失败',
+  /** 摘要模型返回空/仅脚手架内容；已拒绝提交压缩记录，原始历史保持不变。 */
+  COMPACT_SUMMARY_INVALID: '上下文摘要无效，已保留原始历史，请重试压缩',
   /** Pi refuses to compact a transcript that is still shorter than its keep window. */
   COMPACT_NOTHING: '对话还太短，没有可压缩的历史',
   /** Pi refuses a second compaction when the newest transcript entry is already a summary. */
