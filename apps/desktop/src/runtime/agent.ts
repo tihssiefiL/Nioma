@@ -5,8 +5,8 @@ import type { BashGovernance } from '../main/services/granted-bash'
 import { currentWindowsShell } from '../main/services/windows-agent-shell'
 import { UiPrefsStore } from '../main/services/ui-prefs-store'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import {
   createHostRequest,
   createRuntimeResponse,
@@ -59,6 +59,7 @@ import { deriveToolExecutionFacts } from '../main/services/tool-execution-facts'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
 import { summarizeTurnOutcome } from '../main/services/completion-outcome'
+import { runAutomaticVerification, type VerificationOutcome } from '../main/services/turn-verification'
 import { assertToolCoverage, buildToolAllowlist } from '../main/services/tool-catalog'
 import {
   classifyRunOutcome,
@@ -1735,32 +1736,44 @@ async function runAgent(
     const changes = collector.finalize()
     const checks: string[] = []
     let status = outcome.status
-    let verificationOutcome: 'passed' | 'failed' | 'not-run' = 'not-run'
+    let verificationOutcome: VerificationOutcome = 'not-run'
     if (active && options.interactive && options.mode === 'agent' && changes.length && status === 'done') {
       const bash = customTools.find(tool => tool.name === 'bash')
       active.verification = new AbortController()
-      for (const command of options.verification ?? []) {
-        if (active.cancelled) break
-        const id = randomUUID()
-        const started = Date.now()
-        const step: ToolStep = { id, name: '自动验收', input: { command }, status: 'running' }
-        recordStep(step)
-        try {
+      const pendingSteps = new Map<string, ToolStep>()
+      const verification = await runAutomaticVerification({
+        commands: options.verification ?? [],
+        // 本轮运行被取消，或运行控制器已进入取消状态，都意味着用户要求停止。
+        isCancelled: () => Boolean(active.cancelled || runs.get(runId)?.cancelled),
+        createSignal: () => active.verification?.signal ?? new AbortController().signal,
+        newStepId: () => randomUUID(),
+        onStepStart: (command, _index, id) => {
+          const step: ToolStep = { id, name: '自动验收', input: { command }, status: 'running' }
+          pendingSteps.set(id, step)
+          recordStep(step)
+        },
+        onStepFinish: ({ id, outcome: stepOutcome, output, durationMs }) => {
+          const step = pendingSteps.get(id)
+          if (!step) return
+          pendingSteps.delete(id)
+          recordStep({
+            ...step,
+            status: stepOutcome === 'passed' ? 'ok' : 'error',
+            durationMs,
+            output,
+          })
+        },
+        execute: async (command, signal, id) => {
           if (!bash) throw new Error('当前会话未授权命令工具')
-          const result = await bash.execute(id, { command } as never, active.verification.signal, undefined, undefined as never)
-          if (result.isError) throw new Error(summarizeToolResult(result))
-          recordStep({ ...step, status: 'ok', durationMs: Date.now() - started, output: summarizeToolResult(result) })
-          checks.push('通过')
-        } catch (error) {
-          status = active.cancelled ? 'stopped' : 'failed'
-          recordStep({ ...step, status: 'error', durationMs: Date.now() - started,
-            output: error instanceof Error ? error.message : String(error) })
-          checks.push(active.cancelled ? '已停止' : '失败')
-          break
-        }
-      }
+          const result = await bash.execute(id, { command } as never, signal, undefined, undefined as never)
+          const output = summarizeToolResult(result)
+          return { ok: !result.isError, output }
+        },
+      })
+      checks.push(...verification.checks)
+      verificationOutcome = verification.verification
+      if (verification.runStatus) status = verification.runStatus
       if (active.cancelled) status = 'stopped'
-      if (checks.length > 0) verificationOutcome = checks.includes('通过') ? 'passed' : 'failed'
     }
     const reasoning = collectThinking(session.messages, baseline, thinkingBuffer)
     piLeafId = sessionManager.getLeafId() ?? undefined
@@ -1791,7 +1804,18 @@ async function runAgent(
       ...(reasoning.redacted ? { thinkingRedacted: true } : {}),
       ...(piLeafId ? { piLeafId } : {}),
       ...(piLeafIdBefore ? { piLeafIdBefore } : {}),
-      outcome: summarizeTurnOutcome([...steps.values()], { verification: verificationOutcome }),
+      outcome: summarizeTurnOutcome([...steps.values()], {
+        verification: verificationOutcome,
+        probe: {
+          readFile: (path) => {
+            try {
+              return readFileSync(resolve(path), 'utf8')
+            } catch {
+              return null
+            }
+          },
+        },
+      }),
       ...finishTiming,
     })
   } catch (error) {

@@ -515,7 +515,7 @@ export interface TurnOutcomeSummary {
   /** 未解决失败的简短摘要（最多 3 条）。 */
   unresolvedDetails: string[]
   /** 本轮验收 / 测试是否实际运行及结果。 */
-  verification: 'passed' | 'failed' | 'not-run'
+  verification: 'passed' | 'failed' | 'not-run' | 'cancelled' | 'incomplete' | 'unavailable'
 }
 
 export function createRuntimeRequest<M extends RuntimeMethod>(
