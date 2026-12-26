@@ -108,25 +108,32 @@ export function withSpill(tool: ToolDefinition, spillDir: string): ToolDefinitio
  * result so it changes approach instead of burning tokens (DSH-style guard).
  */
 export function createToolGuard(): (tool: ToolDefinition) => ToolDefinition {
-  let lastKey: string | null = null
+  let lastSignature: string | null = null
   let repeats = 0
 
   return (tool) => {
     const execute: Execute = async (toolCallId, args, signal, onUpdate, ctx) => {
       const key = `${tool.name}:${JSON.stringify(args ?? {})}`
-      if (key === lastKey) {
+      const result = await tool.execute(toolCallId, args, signal, onUpdate, ctx)
+      // 第五轮 P1：只有同名同参、且结果状态与错误文本都一致时才算同一次重复。
+      // 参数或结果变化（改参数、修好后再测、文件变化后重新读取成功、换一种错误）
+      // 都会重置计数，不误伤合理轮询 / 修复后的重建。
+      const failed = result.isError === true
+      const signature = `${key}\u0000${failed ? 'error' : 'ok'}\u0000${extractText(result.content)}`
+      if (signature === lastSignature) {
         repeats += 1
       } else {
-        lastKey = key
+        lastSignature = signature
         repeats = 1
       }
 
-      const result = await tool.execute(toolCallId, args, signal, onUpdate, ctx)
       if (repeats < REPEAT_LIMIT) return result
 
-      const reminder =
-        `\n\n[系统提醒] 工具 ${tool.name} 已连续重复调用 ${repeats} 次（参数相同）。` +
-        '请换一种方法，或基于已有结果继续，不要继续空转。'
+      const reminder = failed
+        ? `\n\n[系统提醒] 同一调用（${tool.name}）已连续失败 ${repeats} 次，且参数与错误相同。` +
+          '请停止原样重试：按上面的错误信息更换做法（重新读取最新内容、修正参数或换工具），或向用户说明当前阻塞。'
+        : `\n\n[系统提醒] 工具 ${tool.name} 已连续重复调用 ${repeats} 次（参数相同）。` +
+          '请换一种方法，或基于已有结果继续，不要继续空转。'
       const content = Array.isArray(result.content)
         ? [...result.content, { type: 'text' as const, text: reminder }]
         : [{ type: 'text' as const, text: reminder }]

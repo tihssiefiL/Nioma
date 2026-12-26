@@ -2,12 +2,12 @@ import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { constants, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { createTwoFilesPatch, diffLines } from 'diff'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
-import type { ChangedFile, ProtectedWriteOperation } from '@nioma/protocol'
+import { describeError, type ChangedFile, type ProtectedWriteOperation } from '@nioma/protocol'
 import { assertWriteGrant, type WorkspaceGrant } from './workspace'
 
 /**
@@ -255,30 +255,185 @@ export function createGrantedWriteTool(
   })
 }
 
+/**
+ * edit 工具失败分类（第五轮 P1）：只认 Pi SDK 明确抛出的错误文案，
+ * 不改变 Pi SDK 的匹配算法、写盘时机与授权检查。未识别的错误原样抛出。
+ */
+export type EditFailureCode =
+  | 'EDIT_TARGET_NOT_FOUND'
+  | 'EDIT_TARGET_AMBIGUOUS'
+  | 'EDIT_NO_CHANGE'
+  | 'EDIT_OVERLAPPING_CHANGES'
+  | 'EDIT_INVALID_ARGUMENT'
+  | 'EDIT_PERMISSION_DENIED'
+
+export function classifyEditFailure(message: string): EditFailureCode | null {
+  if (/Could not find (?:the exact text|edits\[\d+\]) in /i.test(message)) return 'EDIT_TARGET_NOT_FOUND'
+  if (/Found \d+ occurrences of (?:the text|edits\[\d+\]) in /i.test(message)) {
+    return 'EDIT_TARGET_AMBIGUOUS'
+  }
+  if (/No changes made to /i.test(message)) return 'EDIT_NO_CHANGE'
+  if (/edits\[\d+\] and edits\[\d+\] overlap in /i.test(message)) return 'EDIT_OVERLAPPING_CHANGES'
+  if (/oldText must not be empty|Edit tool input is invalid/i.test(message)) {
+    return 'EDIT_INVALID_ARGUMENT'
+  }
+  if (/Could not edit file: .*Error code: (?:EACCES|EPERM)/i.test(message)) {
+    return 'EDIT_PERMISSION_DENIED'
+  }
+  return null
+}
+
+/** 每种 edit 失败给模型的可行动指引（模型看到的是带行动建议的错误），不是自动重试。 */
+const EDIT_FAILURE_GUIDANCE: Record<EditFailureCode, string> = {
+  EDIT_TARGET_NOT_FOUND:
+    '未在当前文件中找到 oldText。请用 read 重新读取该文件的最新内容，确认 oldText 与文件正文逐字符一致（包含空白与换行）后再调用 edit；不要原样重复这次失败的请求，也不要用 write 覆盖整个文件。',
+  EDIT_TARGET_AMBIGUOUS:
+    'oldText 在文件中出现多次。请补充相邻行作为上下文，使 oldText 在文件中唯一；不要猜测是哪一处。',
+  EDIT_NO_CHANGE:
+    'newText 与 oldText 相同，替换后内容没有变化，不需要重复执行。若要改别的文字，请提供不同的 oldText / newText。',
+  EDIT_OVERLAPPING_CHANGES:
+    '同一调用里的多个 edits 目标区域互相重叠。请把它们合并为一个编辑，或改为互不重叠的目标。',
+  EDIT_INVALID_ARGUMENT: 'edit 参数无效：edits 必须是非空数组，每项 oldText 与 newText 为非空字符串。',
+  EDIT_PERMISSION_DENIED: '没有编辑该文件的权限。请检查文件是否只读，或路径是否在授权范围内。',
+}
+
+/** 供系统提示词的最小 edit 使用指引（不强制每次编辑前都重新 read）。 */
+export const EDIT_RETRY_GUIDELINE =
+  'edit 匹配失败时，先用 read 重新读取文件最新内容再重试；不要原样重复失败的 edit，也不要因为局部编辑失败就用 write 覆盖整个文件。'
+
+/** 行首缩进内部子串命中（缩进不一致）被拒绝时的补充说明。 */
+const EDIT_INDENT_MISMATCH_DETAIL =
+  'oldText 只匹配到某一行行首缩进的内部（行首缩进不一致），会把缩进敏感内容（如 Python / YAML）改坏。' +
+  '已拒绝本次编辑；请重新 read 该文件并按真实缩进提供完整的行内容。'
+
+function normalizeEditNewlines(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+}
+
+function stripLeadingBom(text: string): string {
+  return text.startsWith('\uFEFF') ? text.slice(1) : text
+}
+
+/**
+ * 判断 oldText 是否只会命中了“某行行首缩进的内部”而不是行首/非空白文本。
+ *
+ * 只复现这一步判断（不走 Pi 的模糊归一化），用于拦截缩进不一致的误修改：
+ * 例如文件行是 `    indented`，oldText 是 `  indented`，Pi 的 indexOf 会在
+ * 偏移 2 处“精确”命中，结果把 4 空格缩进改成 2 空格。仅当旧文本在文件中
+ * 恰好只有这一处命中时才拦截（多处命中交给 Pi 的重复目标拒绝）。
+ */
+function matchesInsideLineIndentation(content: string, oldText: string): boolean {
+  const first = content.indexOf(oldText)
+  if (first === -1) return false
+  if (content.indexOf(oldText, first + 1) !== -1) return false
+  const lineStart = content.lastIndexOf('\n', first - 1) + 1
+  if (first === lineStart) return false
+  return /^[ \t]+$/.test(content.slice(lineStart, first))
+}
+
+export function editFailureMessage(code: EditFailureCode, original: string): string {
+  return `${describeError(code)}。${EDIT_FAILURE_GUIDANCE[code]}\n（原始错误：${original}）`
+}
+
+export interface EditGuardOptions {
+  /** 读取待编辑文件的当前内容（路径解析失败 / 无权限时返回 null，交给 Pi 走原有错误）。 */
+  readContent: (requestedPath: string, cwd: string | undefined) => Promise<string | null>
+}
+
+async function assertSafeEditIndentation(
+  input: unknown,
+  ctx: unknown,
+  guard: EditGuardOptions,
+): Promise<void> {
+  const args = input as { path?: unknown; edits?: unknown } | null
+  if (!args || typeof args.path !== 'string' || !Array.isArray(args.edits)) return
+  const edits = args.edits.filter(
+    (entry): entry is { oldText: string } =>
+      !!entry &&
+      typeof entry === 'object' &&
+      typeof (entry as { oldText?: unknown }).oldText === 'string',
+  )
+  if (edits.length === 0) return
+  const cwd = (ctx as { cwd?: string } | undefined)?.cwd
+  const raw = await guard.readContent(args.path, cwd).catch(() => null)
+  if (raw === null) return
+  const content = normalizeEditNewlines(stripLeadingBom(raw))
+  for (const edit of edits) {
+    const oldText = normalizeEditNewlines(edit.oldText)
+    if (!oldText) continue
+    if (matchesInsideLineIndentation(content, oldText)) {
+      throw new Error(`${describeError('EDIT_TARGET_NOT_FOUND')}。${EDIT_INDENT_MISMATCH_DETAIL}`)
+    }
+  }
+}
+
+/**
+ * 把 edit 的英文/内部匹配失败包装为稳定的业务错误码 + 中文恢复指引。
+ * 只翻译失败文案：授权/方案门禁等带协议码的错误（PATH_OUTSIDE_GRANT、
+ * GRANT_READ_ONLY、PROJECT_PROTECTED 等）不会被匹配，原样抛出。
+ *
+ * 额外在调用前拦一类确定的误修改：oldText 只命中行首缩进内部（缩进不一致）。
+ * 不改 Pi SDK 的匹配算法，不绕过授权检查，不改变写盘时机。
+ */
+export function withEditFailureGuidance<T extends ToolDefinition>(tool: T, guard?: EditGuardOptions): T {
+  const base = tool.execute
+  return {
+    ...tool,
+    promptGuidelines: [...(tool.promptGuidelines ?? []), EDIT_RETRY_GUIDELINE],
+    async execute(toolCallId, input, signal, onUpdate, ctx) {
+      try {
+        if (guard) await assertSafeEditIndentation(input, ctx, guard)
+        return await base(toolCallId, input, signal, onUpdate, ctx)
+      } catch (error) {
+        if (error instanceof Error) {
+          const code = classifyEditFailure(error.message)
+          if (code) throw new Error(editFailureMessage(code, error.message))
+        }
+        throw error
+      }
+    },
+  } as T
+}
+
 export function createGrantedEditTool(
   grants: WorkspaceGrant[],
   collector: ChangeCollector,
   pi: PiModule,
   guard?: WriteProtectionGuard,
 ): ToolDefinition {
-  return pi.createEditTool('.', {
-    operations: {
-      readFile: async (path) => {
-        assertWriteGrant(path, grants)
-        return readFile(path)
+  const readContentForGuard = async (
+    requestedPath: string,
+    cwd: string | undefined,
+  ): Promise<string | null> => {
+    const raw = requestedPath.trim()
+    if (!raw) return null
+    const absolute = isAbsolute(raw) ? raw : resolve(cwd?.trim() ? cwd : '.', raw)
+    // 授权检查复用同一套 assertWriteGrant；拒绍时抛错，外层 catch 后返回 null
+    // （交给 Pi 的访问检查报原有错误，不在这里改变错误语义）。
+    assertWriteGrant(absolute, grants)
+    return readFile(absolute, 'utf8')
+  }
+  return withEditFailureGuidance(
+    pi.createEditTool('.', {
+      operations: {
+        readFile: async (path) => {
+          assertWriteGrant(path, grants)
+          return readFile(path)
+        },
+        writeFile: async (path, content) => {
+          assertWriteGrant(path, grants)
+          await guard?.([path], 'edit')
+          const before = existsSync(path) ? readFileSync(path, 'utf8') : null
+          collector.prepareWrite(path, before, content)
+          await writeFile(path, content, 'utf8')
+          collector.commitWrite(path)
+        },
+        access: async (path) => {
+          assertWriteGrant(path, grants)
+          await access(path, constants.R_OK | constants.W_OK)
+        },
       },
-      writeFile: async (path, content) => {
-        assertWriteGrant(path, grants)
-        await guard?.([path], 'edit')
-        const before = existsSync(path) ? readFileSync(path, 'utf8') : null
-        collector.prepareWrite(path, before, content)
-        await writeFile(path, content, 'utf8')
-        collector.commitWrite(path)
-      },
-      access: async (path) => {
-        assertWriteGrant(path, grants)
-        await access(path, constants.R_OK | constants.W_OK)
-      },
-    },
-  })
+    }),
+    { readContent: (requestedPath, cwd) => readContentForGuard(requestedPath, cwd) },
+  )
 }

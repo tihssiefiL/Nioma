@@ -17,6 +17,19 @@ export const ERROR_CODES = {
   USER_NO_ANSWER: '用户未回答问题',
   INTERACTION_INVALID: '确认请求不存在或应答无效',
   NIOMA_PATH_GUARD: '命令试图离开授权目录，已被守卫终止',
+  // edit tool（精确文本替换失败：模型需要基于当前文件正文重新定位，而不是反复重试或覆盖整文件）
+  /** oldText 在文件中找不到（文件已被修改 / 空白与换行不一致）。 */
+  EDIT_TARGET_NOT_FOUND: '未找到要替换的原文，请重新读取文件后重试',
+  /** oldText 在文件中出现多次，需要更多上下文使其唯一。 */
+  EDIT_TARGET_AMBIGUOUS: '要替换的原文出现多次，请提供更多上下文使其唯一',
+  /** 替换结果与原文相同，不需要真正修改文件。 */
+  EDIT_NO_CHANGE: '替换内容与原内容相同，无需修改',
+  /** 同一调用的多个 edits 目标区域相互重叠。 */
+  EDIT_OVERLAPPING_CHANGES: '多个编辑目标相互重叠，请合并后重试',
+  /** edit 参数形状不合法（缺少 edits / oldText 为空）。 */
+  EDIT_INVALID_ARGUMENT: '编辑参数无效',
+  /** 文件存在但不能读写（EACCES / EPERM）。 */
+  EDIT_PERMISSION_DENIED: '没有编辑该文件的权限',
   // session references（会话路径引用）
   REFERENCE_NOT_FOUND: '引用的路径不存在',
   REFERENCE_INVALID_TYPE: '只能引用普通文件或文件夹',
