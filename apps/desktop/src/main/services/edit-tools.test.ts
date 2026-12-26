@@ -167,6 +167,18 @@ describe('edit E1-E18 — 精确匹配 / 换行与编码保留', () => {
     })
     expect(readFileSync(path, 'utf8')).toBe('def f():\n    return 2\n')
   })
+
+  it('E5b oldText 从行内正文开始（前面是完整行缩进）：正常匹配，不误拒', async () => {
+    const dir = makeDir()
+    const path = join(dir, 'greet.js')
+    writeFileSync(path, "export function greet(name) {\n  return 'Hello ' + name\n}\n")
+    const { tool } = makeTool(dir)
+    await tool.execute('t', {
+      path,
+      edits: [{ oldText: "return 'Hello ' + name", newText: "return 'Hello, ' + name" }],
+    })
+    expect(readFileSync(path, 'utf8')).toContain("return 'Hello, ' + name")
+  })
 })
 
 describe('edit E1-E18 — 拒绝误修改与可恢复失败', () => {

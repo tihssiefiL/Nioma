@@ -323,6 +323,10 @@ function stripLeadingBom(text: string): string {
  * 恰好只有这一处命中时才拦截（多处命中交给 Pi 的重复目标拒绝）。
  */
 function matchesInsideLineIndentation(content: string, oldText: string): boolean {
+  // 只有 oldText 本身以空白开头时才可能把行首缩进截成两段（如 `    indented` 匹配
+  // `  indented`）。若 oldText 从行内正文开始（前面是完整行缩进，如 `return x`），
+  // 命中在缩进之后是正常匹配，不能拒绝。
+  if (!/^[ \t]/.test(oldText)) return false
   const first = content.indexOf(oldText)
   if (first === -1) return false
   if (content.indexOf(oldText, first + 1) !== -1) return false

@@ -795,7 +795,7 @@ describe('memory tools — 第五轮 P0-1：过期 / 无效 runId 不得写入�
     store.add({ text: '项目 B 规则', source: 'inferred', projectId: 'B' })
     scopes.register('sess-a', 'run-x', 'project')
     scopes.expireRun('run-x')
-    const listed = callWithRun(call, 'sess-a', 'run-x', 'memoryList', {}) as {
+    const listed = call('sess-a')('memoryList', { runId: 'run-x' }) as {
       items: Array<{ text: string }>
     }
     expect(listed.items.map((item) => item.text)).toEqual(['项目 A 规则'])

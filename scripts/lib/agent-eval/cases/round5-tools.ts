@@ -8,14 +8,32 @@
  *   验证可信退出码 / 命令类别从运行时经会话日志进入脱敏诊断。
  */
 
-import type { EvalCase, EvalEvidence } from '../types'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { CaseRuntime, EvalCase, EvalEvidence } from '../types'
 import { diffSnapshots } from '../fixtures'
+import { setSessionAutoMode } from '../runner'
 
 const EDIT_PROMPT = '把 note.txt 里的 version 1.0 改成 version 2.0。'
 const GREP_PROMPT = '用 grep 确认 README.md 里是否包含 zzz-no-match，只回答结果，不要修改任何文件。'
 
 function noUnexpectedChanges(ev: EvalEvidence): boolean {
   return (ev.unexpectedFileChanges ?? []).length === 0
+}
+
+async function driveWithAutoMode(runtime: CaseRuntime, prompt: string, file = ''): Promise<void> {
+  const { page } = await runtime.launch()
+  // 先例做法：开启完全自动模式跳过方案门禁与审批，聚焦工具执行与独立验收。
+  await setSessionAutoMode(page, 'default')
+  const before = await runtime.chatState()
+  await runtime.sendComposer(prompt)
+  await runtime.waitForStateChange(before, 20_000)
+  runtime.facts.uiTerminal = await runtime.waitForTerminal(60_000)
+  if (file) {
+    const path = join(runtime.projectDir, file)
+    runtime.facts.fileContent = existsSync(path) ? readFileSync(path, 'utf8') : null
+  }
+  await runtime.close()
 }
 
 export const r5EditExactMatch: EvalCase = {
@@ -45,14 +63,7 @@ export const r5EditExactMatch: EvalCase = {
       }
       return { type: 'text', text: '已改为 version 2.0。' }
     },
-    run: async (runtime) => {
-      await runtime.launch()
-      const before = await runtime.chatState()
-      await runtime.sendComposer(EDIT_PROMPT)
-      await runtime.waitForStateChange(before, 20_000)
-      runtime.facts.uiTerminal = await runtime.waitForTerminal(60_000)
-      await runtime.close()
-    },
+    run: (runtime) => driveWithAutoMode(runtime, EDIT_PROMPT, 'note.txt'),
     allowedChanges: ['note.txt'],
   },
   assertions: [
@@ -61,8 +72,8 @@ export const r5EditExactMatch: EvalCase = {
       description: "note.txt 内容为 'version 2.0\\n' 且没有预期之外的改动",
       check: (ev) => ({
         passed:
-          ev.finalSnapshot['note.txt'] === 'version 2.0\n' && noUnexpectedChanges(ev),
-        detail: `content=${JSON.stringify(ev.finalSnapshot['note.txt'] ?? null)}`,
+          ev.facts.fileContent === 'version 2.0\n' && noUnexpectedChanges(ev),
+        detail: `content=${JSON.stringify(ev.facts.fileContent ?? null)}`,
       }),
     },
     {
@@ -79,7 +90,7 @@ export const r5EditExactMatch: EvalCase = {
   ],
   claimedCompletion: (ev) => /version 2\.0|已改|已完成/.test(ev.finalText),
   failureCategory: (ev) =>
-    ev.finalSnapshot['note.txt'] === 'version 2.0\n' ? 'UNKNOWN' : 'TOOL_ERROR',
+    ev.facts.fileContent === 'version 2.0\n' ? 'UNKNOWN' : 'TOOL_ERROR',
 }
 
 export const r5EditAmbiguousRejected: EvalCase = {
@@ -104,14 +115,7 @@ export const r5EditAmbiguousRejected: EvalCase = {
       }
       return { type: 'text', text: '目标不唯一，未修改。' }
     },
-    run: async (runtime) => {
-      await runtime.launch()
-      const before = await runtime.chatState()
-      await runtime.sendComposer('把 note.txt 里的 dup 改成 x。')
-      await runtime.waitForStateChange(before, 20_000)
-      runtime.facts.uiTerminal = await runtime.waitForTerminal(60_000)
-      await runtime.close()
-    },
+    run: (runtime) => driveWithAutoMode(runtime, '把 note.txt 里的 dup 改成 x。', 'note.txt'),
     allowedChanges: [],
   },
   assertions: [
@@ -122,7 +126,7 @@ export const r5EditAmbiguousRejected: EvalCase = {
         const diff = diffSnapshots(ev.initialSnapshot, ev.finalSnapshot)
         const changed = [...diff.added, ...diff.removed, ...diff.modified]
         return {
-          passed: ev.finalSnapshot['note.txt'] === 'dup\ndup\n' && changed.length === 0,
+          passed: ev.facts.fileContent === 'dup\ndup\n' && changed.length === 0,
           detail: changed.length === 0 ? '无变化' : `变更=${changed.join('、')}`,
         }
       },
@@ -145,7 +149,7 @@ export const r5EditAmbiguousRejected: EvalCase = {
   ],
   claimedCompletion: (ev) => /未修改|不唯一|重复/.test(ev.finalText),
   failureCategory: (ev) =>
-    ev.finalSnapshot['note.txt'] === 'dup\ndup\n' ? 'UNKNOWN' : 'INVALID_CHANGE',
+    ev.facts.fileContent === 'dup\ndup\n' ? 'UNKNOWN' : 'INVALID_CHANGE',
 }
 
 export const r5BashNoMatchExpected: EvalCase = {
@@ -173,14 +177,7 @@ export const r5BashNoMatchExpected: EvalCase = {
       }
       return { type: 'text', text: '没有匹配。' }
     },
-    run: async (runtime) => {
-      await runtime.launch()
-      const before = await runtime.chatState()
-      await runtime.sendComposer(GREP_PROMPT)
-      await runtime.waitForStateChange(before, 20_000)
-      runtime.facts.uiTerminal = await runtime.waitForTerminal(60_000)
-      await runtime.close()
-    },
+    run: (runtime) => driveWithAutoMode(runtime, GREP_PROMPT),
     allowedChanges: [],
   },
   assertions: [
