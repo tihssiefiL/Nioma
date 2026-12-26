@@ -30,6 +30,7 @@ import type { ChannelService } from '../services/channel-service'
 import type { SessionLog } from '../services/session-log'
 import type { MemoryStore } from '../services/memory-store'
 import { recordInferredMemories } from '../services/memory-inference'
+import { deriveTurnMemoryCeiling, type MemoryTurnScopes } from '../services/memory-turn-policy'
 import { canInferMemory, viewerOfSession, visibleMemories } from '../services/memory-scope'
 import type { SkillStore } from '../services/skill-store'
 import type { InteractionBroker } from '../services/interaction-broker'
@@ -131,6 +132,8 @@ export function registerAgentIpc(
   pluginManager?: PluginManager,
   /** 会话级临时目录授权（P0-B1）：每轮发送时重新计算，撤销 / 过期的不再带上。 */
   sessionDirGrants?: SessionDirGrantService,
+  /** 运行级记忆写入上限（第四轮 P0）：按 runId 绑定，本轮模型的记忆工具不能越过用户限定。 */
+  memoryTurnScopes?: MemoryTurnScopes,
 ) {
   /**
    * Snapshot the session's MCP choice into the run plan. `off`, chat mode and a
@@ -189,6 +192,12 @@ export function registerAgentIpc(
       throw new Error('无法追加指令，请检查会话和消息长度')
     }
     await runtime.steerRun(session.id, run, text.trim())
+    // 追加指令只能把本轮记忆写入上限收窄（例如中途补一句「仅本会话」），不能放宽。
+    memoryTurnScopes?.narrowForSteer(
+      session.id,
+      run,
+      deriveTurnMemoryCeiling(text, viewerOfSession(session)),
+    )
   })
   const remoteSend = Symbol('remoteSend')
   const send = async (
@@ -496,6 +505,14 @@ export function registerAgentIpc(
         : {}),
       ...startPoint,
     })
+
+    // 本轮模型记忆工具写入上限：由主进程按用户原始输入（不是模型生成的参数）推导，
+    // 绑定到这一轮的 runId；模型无法伪造或改写，run 结束 / 取消时清理。
+    memoryTurnScopes?.register(
+      sessionId,
+      result.runId,
+      deriveTurnMemoryCeiling(input, memoryViewer),
+    )
 
     // 建议在发送后才产出：推一条事件给渲染层补到本轮消息上。
     if (advisorAdvice) {

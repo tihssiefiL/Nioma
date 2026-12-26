@@ -860,10 +860,16 @@ async function runAgent(
       // Long-term memory and the project checklist live in the host, exactly
       // like the panel does; these tools are the Agent's only honest way in.
       ...createMemoryTools(pi, typebox, {
+        // runId 由运行时闭包注入（模型工具参数看不到它）：主进程按这一轮推导的
+        // 写入上限决定可写作用域，模型不能伪造，也不能跨轮残留。
         call: <M extends SessionBoundHostMethod>(
           method: M,
           payload: Omit<HostPayloadMap[M], 'sessionId'>,
-        ) => callSessionHost(sessionId, method, payload),
+        ) =>
+          callSessionHost(sessionId, method, {
+            ...payload,
+            ...(method.startsWith('memory') ? { runId } : {}),
+          } as Omit<HostPayloadMap[M], 'sessionId'>),
       }),
       ...createTodoTools(pi, typebox, {
         call: <M extends SessionBoundHostMethod>(

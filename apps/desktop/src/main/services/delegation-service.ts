@@ -58,6 +58,16 @@ export interface DelegationDeps {
   todos?: ProjectTodoStore
   tasks?: SessionTaskStore
   attachments?: AttachmentService
+  /**
+   * 子会话 run 启动后可选的登记钩子（第四轮）：让主进程把父 run 的记忆写入上限
+   * 继承给子 run——子 Agent 不能越过父轮的用户限定扩大记忆作用域。
+   */
+  onChildRunStarted?: (info: {
+    parentSessionId: string
+    parentRunId: string
+    childSessionId: string
+    childRunId: string
+  }) => void
   /** Injectable for tests; production uses UUIDs and the wall clock. */
   newId?: () => string
   now?: () => number
@@ -461,6 +471,12 @@ export class DelegationService {
           : {}),
       })
       child.runId = runId
+      this.deps.onChildRunStarted?.({
+        parentSessionId: args.parentSessionId,
+        parentRunId: child.parentRunId,
+        childSessionId: child.childSessionId,
+        childRunId: runId,
+      })
       // 等待期间批次可能已超时或已被取消：不要再把状态改回 running，
       // 否则父流程已拿到 timeout，这个子会话却在后台真实跑完（写任务会在
       // 无人等待的情况下改项目）。

@@ -116,6 +116,7 @@ import { registerDiskIpc } from './ipc/disk'
 import { registerUsageIpc } from './ipc/usage'
 import { ProjectWatcher } from './services/project-watcher'
 import { MemoryStore } from './services/memory-store'
+import { MemoryTurnScopes } from './services/memory-turn-policy'
 import { createMemoryHostHandler } from './services/memory-host'
 import { viewerOfSession } from './services/memory-scope'
 import { SkillStore } from './services/skill-store'
@@ -548,6 +549,9 @@ app.whenReady().then(() => {
     usageService.record(entry),
   )
   const memoryStore = new MemoryStore()
+  // 运行级记忆写入上限（第四轮 P0）：主进程内存表，按 runId 绑定本轮用户限定的
+  // 最大写入范围；模型工具（含子 Agent）不能越过，轮次结束 / 取消即清理。
+  const memoryTurnScopes = new MemoryTurnScopes()
   // 内置技能随应用分发：打包后在 resources/skills，开发时在仓库 resources/skills。
   // 目录只读；首批内置内容 P2 定，机制先就位。
   const builtinSkillsDir = resolveBuiltinSkillsDir(app.getAppPath(), app.isPackaged, process.resourcesPath)
@@ -588,6 +592,11 @@ app.whenReady().then(() => {
     todos: todoStore,
     tasks: taskStore,
     attachments: attachmentService,
+    // 子 Agent 继承父 run 的记忆写入上限（收窄，不放宽）。
+    onChildRunStarted: (info) => {
+      const parentCeiling = memoryTurnScopes.ceilingFor(info.parentSessionId, info.parentRunId)
+      if (parentCeiling) memoryTurnScopes.register(info.childSessionId, info.childRunId, parentCeiling)
+    },
   })
 
   // 需求分析：专家与协调者都是真实子会话，派发复用上面的 delegation；
@@ -617,6 +626,7 @@ app.whenReady().then(() => {
     memory: memoryStore,
     session: (sessionId) => projectStore.getSession(sessionId),
     notify: (id) => pushToRenderers(MEMORY_PUSH.CHANGED, { id }),
+    ceilingFor: (sessionId, runId) => memoryTurnScopes.ceilingFor(sessionId, runId),
   })
 
   const handleTodoTool = (
@@ -1089,6 +1099,7 @@ app.whenReady().then(() => {
           analysisBusy: (id) => analysisService.isRunning(id),
           cleanup: (removedId) => {
             memoryStore.clearSession(removedId)
+            memoryTurnScopes.clearSession(removedId)
             interactions.clearSession(removedId)
             void pageService.close(removedId).catch(() => undefined)
           },
@@ -1574,6 +1585,8 @@ app.whenReady().then(() => {
       interactions.cancelRun(event.runId)
       // 本轮（turn scope）的临时目录授权随轮次结束失效；挂起的授权请求按取消处理。
       sessionDirGrants.cancelRun(event.runId)
+      // 运行级记忆写入上限随本轮结束失效，避免下一轮 / 排队消息残留旧限制或旧授权。
+      memoryTurnScopes.expireRun(event.runId)
       // 子会话的完成要先把结果交给等待中的父会话，再落盘这一轮。
       delegation.handleRunFinished(event)
       const sessionId = runSessions.get(event.runId)
@@ -1719,6 +1732,7 @@ app.whenReady().then(() => {
     consultExpert,
     pluginManager,
     sessionDirGrants,
+    memoryTurnScopes,
   )
   turnQueue = new TurnQueueService({
     file: join(getConfigDir(), 'turn-queues.json'),

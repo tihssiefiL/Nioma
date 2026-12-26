@@ -95,10 +95,14 @@ export interface HostPayloadMap {
    * its project bucket and a chat session stays global. The model never picks
    * a scope of its own.
    */
-  memoryList: { sessionId: string }
-  memoryAdd: { sessionId: string; text: string }
-  memoryUpdate: { sessionId: string; id: string; text: string }
-  memoryRemove: { sessionId: string; id: string }
+  /**
+   * `runId` 由运行时注入（模型工具参数里拿不到），主进程据此取本轮写入上限；
+   * 可选以保持对旧调用方 / 单元测试的兼容。
+   */
+  memoryList: { sessionId: string; runId?: string }
+  memoryAdd: { sessionId: string; runId?: string; text: string }
+  memoryUpdate: { sessionId: string; runId?: string; id: string; text: string }
+  memoryRemove: { sessionId: string; runId?: string; id: string }
   todoList: { sessionId: string }
   todoAdd: { sessionId: string; text: string }
   todoToggle: { sessionId: string; id: string }

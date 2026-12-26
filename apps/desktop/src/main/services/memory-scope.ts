@@ -133,6 +133,44 @@ export function dedupeKey(text: string): string {
 }
 
 /**
+ * 会话限定词（「仅本会话」「只在当前对话中」等）。模型重述同一条会话级规则时
+ * 常省略这类限定词（如用户说「仅本会话使用中文回复」，模型写「使用中文回复」）——
+ * 在**同一目标作用域**内比较时去掉它，避免同一规则重复新建条目。
+ * 只用于比较，不改写任何记忆文本。
+ */
+const SESSION_SCOPE_PHRASE =
+  /(?:仅|只)?(?:在|限|于)?(?:本会话|当前会话|本次会话|这个会话|当前对话|本对话|这次对话|这个聊天|本聊天)(?:中|里|内)?/gu
+
+/** 去掉会话限定词后的比较键（仅用于同作用域去重，不用于展示或持久化）。 */
+export function memoryCoreKey(text: string): string {
+  return dedupeKey(text.replace(SESSION_SCOPE_PHRASE, ' '))
+}
+
+/** 同一目标作用域内判定两条记忆是否表达同一条规则（精确同文或核心文本相同）。 */
+export function sameMemoryText(a: string, b: string): boolean {
+  if (dedupeKey(a) === dedupeKey(b)) return true
+  const coreA = memoryCoreKey(a)
+  const coreB = memoryCoreKey(b)
+  return coreA.length >= 3 && coreA === coreB
+}
+
+/**
+ * 模型记忆工具写入时的同作用域去重：精确同文，或仅相差会话限定词的同义文本。
+ * 只在目标作用域内查找；更宽作用域（全局 / 项目）不参与，避免会话级写入被
+ * 项目级同文条目误挡，反之亦然。
+ */
+export function findMemoryDuplicate(
+  items: readonly MemoryItem[],
+  ref: MemoryScopeRef,
+  text: string,
+): MemoryItem | undefined {
+  return items.find(
+    (item) =>
+      sameScope(item, ref) && !isLegacyInferred(item) && sameMemoryText(item.text, text),
+  )
+}
+
+/**
  * 同作用域内查找同文条目。去重**只在目标作用域内**进行：项目 A 的同文记忆
  * 不能阻止项目 B 创建自己的项目记忆。
  */
