@@ -565,15 +565,13 @@ describe('sanitizeDiagnostic', () => {
 })
 
 describe('DelegationService auto mode inheritance', () => {
-  it('syncs the parent’s auto mode into the child session at launch', async () => {
+  it('links the child to its parent before starting the run', async () => {
     const h = harness()
-    const synced: Array<[string, boolean]> = []
+    const links: string[][] = []
     h.service.setInteractions({
-      // 父会话开着全自动，子会话没有。
-      isAutoMode: (id) => id === h.parentId,
-      setAutoMode: (id, enabled) => {
-        synced.push([id, enabled])
-        return enabled
+      inheritAutoMode(child, parent) {
+        expect(h.runtime.starts).toHaveLength(0)
+        links.push([child, parent])
       },
     })
 
@@ -587,33 +585,7 @@ describe('DelegationService auto mode inheritance', () => {
     h.service.handleRunFinished({ runId: `run-${childId}`, sessionId: childId, status: 'done', text: 'ok' })
     await pending
 
-    expect(synced).toHaveLength(1)
-    expect(synced[0]?.[1]).toBe(true)
-    expect(synced[0]?.[0]).not.toBe(h.parentId)
-  })
-
-  it('does not touch the child when the parent is not in auto mode', async () => {
-    const h = harness()
-    const synced: Array<[string, boolean]> = []
-    h.service.setInteractions({
-      isAutoMode: () => false,
-      setAutoMode: (id, enabled) => {
-        synced.push([id, enabled])
-        return enabled
-      },
-    })
-
-    const pending = h.service.delegate({
-      sessionId: h.parentId,
-      runId: 'parent-run',
-      items: [{ task: '统计文件数' }],
-    })
-    await settle()
-    const childId2 = h.runtime.starts[0]?.sessionId ?? ''
-    h.service.handleRunFinished({ runId: `run-${childId2}`, sessionId: childId2, status: 'done', text: 'ok' })
-    await pending
-
-    expect(synced).toHaveLength(0)
+    expect(links).toEqual([[childId, h.parentId]])
   })
 })
 

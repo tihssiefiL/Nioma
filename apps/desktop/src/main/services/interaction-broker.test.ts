@@ -589,6 +589,35 @@ describe('session grants', () => {
 })
 
 describe('完全自动模式', () => {
+  it('已派发的子会话跟随开关，单独撤销不会影响父会话', async () => {
+    const { broker } = setup()
+    broker.inheritAutoMode('session-1', 'parent')
+    expect(broker.isAutoMode('session-1')).toBe(false)
+    broker.setAutoMode('parent', true)
+    expect(broker.listGrants('session-1')).toEqual([expect.objectContaining({ kind: 'auto-all' })])
+    const answer = broker.handleHostRequest(createHostRequest('auto', 'approval', approvalPayload()))
+    expect(broker.hasPending()).toBe(false)
+    expect(await answer).toMatchObject({ source: 'auto' })
+    broker.setAutoMode('parent', false)
+    expect(broker.isAutoMode('session-1')).toBe(false)
+    broker.setAutoMode('parent', true)
+    expect(broker.revokeGrant('session-1', AUTO_ALL_SIGNATURE)).toBe(true)
+    expect(broker.isAutoMode('session-1')).toBe(false)
+    expect(broker.isAutoMode('parent')).toBe(true)
+  })
+
+  it('继承自动模式仍需本人确认一次性系统操作', async () => {
+    const { broker } = setup()
+    broker.setAutoMode('parent', true)
+    broker.inheritAutoMode('session-1', 'parent')
+    const pending = broker.handleHostRequest(createHostRequest('system', 'approval', {
+      ...approvalPayload(), noAuto: true,
+    }))
+    expect(broker.hasPending()).toBe(true)
+    broker.respond('system', { decision: 'deny' })
+    await pending
+  })
+
   it('自动批准命令审批，不建待处理项，但留下审计事实', async () => {
     const { broker, events, settled } = setup()
     expect(broker.setAutoMode('session-1', true)).toBe(true)

@@ -3,7 +3,7 @@ import { projectDropPath } from '../lib/reference-drop'
 import { AutoChecks, TurnActions, useTurnQueue } from './TurnActions'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { atom, useStore, useAtom, useAtomValue, useSetAtom } from 'jotai'
-import type { AttachmentInfo, FileNode, ProjectInfo, SessionMode } from '@nioma/protocol'
+import type { AttachmentInfo, FileNode, ProjectInfo, SessionMode, TurnQueueItem } from '@nioma/protocol'
 import { Button, notify } from '../ui'
 import { isImeConfirmationKey } from '../lib/ime'
 import { draftsAtom, inlineFilesAtom, composerReferenceAtom, mergeComposerDraftAtom, sidePanelCollapsedAtom } from '../atoms/ui-atoms'
@@ -621,6 +621,19 @@ export function ChatComposer({
   const plain = !inline.length && !hasChips && !referenced.length
   const [steering, setSteering] = useState(false)
   const queueState = useTurnQueue(draftSessionId, status)
+  /** 撤回待发送消息：从队列移除并把文本放回输入框，已有草稿保留在前面。 */
+  function recallQueued(item: TurnQueueItem): void {
+    const restored = input.trim().length > 0 ? `${input.replace(/\s+$/, '')}\n\n${item.text}` : item.text
+    updateInput(restored)
+    setMention(null)
+    const node = textareaRef.current
+    if (!node) return
+    window.requestAnimationFrame(() => {
+      node.focus()
+      const end = restored.length
+      node.setSelectionRange(end, end)
+    })
+  }
   async function steer() {
     const run = lastTurnId
     if (!draftSessionId || !run || steering || !plain || !input.trim()) return
@@ -776,6 +789,7 @@ export function ChatComposer({
           />
         ) : null}
 
+        {!childLocked && <TurnActions key={draftKey} state={queueState} onRecall={recallQueued} />}
         <div className="composer-input">
           {composerSpans.length > 0 ? (
             <div className="composer-mirror" ref={mirrorRef} aria-hidden="true">
@@ -1013,7 +1027,6 @@ export function ChatComposer({
           />
         </div>
 
-        {!childLocked && <TurnActions key={draftKey} state={queueState} />}
         {controls}
         {dragging ? <p className="composer-drop-hint">{mode === 'agent' ? '松开以添加文件或引用文件夹' : '松开以添加文件'}</p> : null}
       </div>

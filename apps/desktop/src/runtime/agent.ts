@@ -1,4 +1,4 @@
-import { PromptInspector } from './prompt-inspector'
+import { ExecutionTimelineStore, type TimelineRunHandle } from './execution-timeline'
 import { LiveUsage } from './live-usage'
 import { createTurnBilling } from './turn-billing'
 import type { BashGovernance } from '../main/services/granted-bash'
@@ -15,9 +15,12 @@ import {
   MAX_DELIVERABLES,
   isRuntimeRequest,
   isRuntimeResponse,
+  capturePolicyFromSettings,
+  DEFAULT_EXECUTION_RECORD_SETTINGS,
   type AgentChannel,
   type AgentContext,
   type AgentGrant,
+  type ExecutionCapturePolicy,
   type AgentToolPolicy,
   type ApprovalAnswer,
   type AskUserAnswer,
@@ -35,6 +38,7 @@ import {
   type RuntimeResponse,
   type ToolStep,
   type TurnDeliverable,
+  type TimelineRunDelta,
   type Usage,
   type WebSearchResult,
 } from '@nioma/protocol'
@@ -54,6 +58,7 @@ import { compactToolInput, extractText, summarizeToolResult } from '../main/serv
 import { deriveToolExecutionFacts } from '../main/services/tool-execution-facts'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
+import { summarizeTurnOutcome } from '../main/services/completion-outcome'
 import { assertToolCoverage, buildToolAllowlist } from '../main/services/tool-catalog'
 import {
   classifyRunOutcome,
@@ -62,11 +67,10 @@ import {
   subtractUsage,
   toUsage,
 } from '../main/services/turn-summary'
-import { buildSystemPreamble, buildTurnPrompt } from '../main/services/prompt-context'
-import {
-  isInvalidCompactionSummaryError,
-  wrapCompactionStream,
-} from '../main/services/compaction-guard'
+import { buildSystemPreambleSections, buildTurnPromptParts } from '../main/services/prompt-context'
+import type { PromptAssemblyBasis } from '../main/services/execution-timeline-analysis'
+import { isInvalidCompactionSummaryError } from '../main/services/compaction-guard'
+import { compactionGovernor } from '../main/services/compaction-governor'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool, readSkillDirectoryResource } from '../main/services/granted-skill'
 import { createWebSearchTool } from '../main/services/granted-web-search'
@@ -125,6 +129,8 @@ interface ActiveRun {
   sessionId: string
   /** 显式生命周期：启动中 / 运行中 / 停止中。 */
   state: 'starting' | 'running' | 'stopping'
+  /** 开发模式执行时间线句柄；仅 --nioma-inspect-prompts 时存在。 */
+  timeline?: TimelineRunHandle
 }
 
 export interface AgentRunOptions {
@@ -154,6 +160,8 @@ export interface AgentRunOptions {
   commandAllowlist?: string[]
   /** MCP servers this run may use; absent means none. */
   mcp?: McpRunPlan
+  /** 本轮执行记录的采集策略（来自主进程设置）。 */
+  executionRecord?: ExecutionCapturePolicy
   /** Branch position this turn continues from (see `startRun.piStartLeafId`). */
   piStartLeafId?: string | null
   /** Legacy branch position by user-message index. */
@@ -161,7 +169,17 @@ export interface AgentRunOptions {
 }
 
 let port: Electron.MessagePortMain | null = null
-const inspector = process.argv.includes('--nioma-inspect-prompts') ? new PromptInspector() : undefined
+const timelineStore = new ExecutionTimelineStore({
+  onDelta: (delta) => emitExecutionRecord(delta),
+})
+compactionGovernor.setEvents({
+  onRejected: ({ sessionKey, issue }) => {
+    console.warn(`[AgentRuntime] compaction summary rejected (${issue}) session=${sessionKey}`)
+  },
+  onCircuitOpen: ({ sessionKey, skippedCalls }) => {
+    console.warn(`[AgentRuntime] compaction summary circuit open, skipped=${skippedCalls} session=${sessionKey}`)
+  },
+})
 /**
  * Runs currently executing, keyed by runId.
  *
@@ -196,6 +214,7 @@ const hostPending = new Map<
     resolve: (value: unknown) => void
     reject: (error: Error) => void
     timer: ReturnType<typeof setTimeout> | null
+    timeline?: TimelineRunHandle
   }
 >()
 const HOST_REQUEST_TIMEOUT_MS = 45_000
@@ -364,6 +383,39 @@ async function createContextLoader(
   return { resourceLoader, settingsManager }
 }
 
+const INTERACTION_HOST_METHODS = new Set<HostMethod>([
+  'approval',
+  'askUser',
+  'planApproval',
+  'requestDirectoryGrant',
+])
+
+type TimelineInteractionKind = 'approval' | 'askUser' | 'planApproval' | 'directoryGrant' | 'other'
+
+function interactionKindOf(method: HostMethod): TimelineInteractionKind {
+  if (method === 'approval') return 'approval'
+  if (method === 'askUser') return 'askUser'
+  if (method === 'planApproval') return 'planApproval'
+  if (method === 'requestDirectoryGrant') return 'directoryGrant'
+  return 'other'
+}
+
+/** 找到交互所属的运行句柄：优先 payload.runId，其次同会话正在进行的一轮。 */
+function timelineForInteraction(payload: unknown): TimelineRunHandle | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const record = payload as { runId?: unknown; sessionId?: unknown }
+  if (typeof record.runId === 'string') {
+    const run = runs.get(record.runId)
+    if (run?.timeline) return run.timeline
+  }
+  if (typeof record.sessionId === 'string') {
+    for (const run of runs.values()) {
+      if (run.sessionId === record.sessionId && run.timeline) return run.timeline
+    }
+  }
+  return undefined
+}
+
 function requestHost<M extends HostMethod>(
   method: M,
   payload: HostPayloadMap[M],
@@ -373,6 +425,14 @@ function requestHost<M extends HostMethod>(
   if (!currentPort) return Promise.reject(new Error('Runtime port is not ready'))
 
   const id = randomUUID()
+  const interaction = INTERACTION_HOST_METHODS.has(method) ? timelineForInteraction(payload) : undefined
+  if (interaction) {
+    try {
+      interaction.interactionStart(id, interactionKindOf(method), payload, Date.now())
+    } catch {
+      // 时间线采集失败不能影响交互流程。
+    }
+  }
   return new Promise((resolve, reject) => {
     // timeoutMs <= 0 表示不设 runtime 本地定时器：交互类请求（审批 / 提问 / 方案）
     // 由主进程 broker 统一计时，排队未展示期间不消耗时间，runtime 不能按
@@ -383,10 +443,11 @@ function requestHost<M extends HostMethod>(
       timeoutMs > 0
         ? setTimeout(() => {
             hostPending.delete(id)
+            interaction?.interactionError(id, `等待交互超时（${method}）`, Date.now())
             reject(new Error(`Host request timed out: ${method}`))
           }, timeoutMs)
         : null
-    hostPending.set(id, { resolve, reject, timer })
+    hostPending.set(id, { resolve, reject, timer, ...(interaction ? { timeline: interaction } : {}) })
     currentPort.postMessage(createHostRequest(id, method, payload))
   })
 }
@@ -396,8 +457,17 @@ function handleHostResponse(response: RuntimeResponse): void {
   if (!pending) return
   hostPending.delete(response.id)
   if (pending.timer) clearTimeout(pending.timer)
-  if (response.ok) pending.resolve(response.result)
-  else pending.reject(new Error(response.error?.message ?? 'Host request failed'))
+  if (response.ok) {
+    pending.timeline?.interactionEnd(response.id, response.result, Date.now())
+    pending.resolve(response.result)
+  } else {
+    pending.timeline?.interactionError(
+      response.id,
+      response.error?.message ?? 'Host request failed',
+      Date.now(),
+    )
+    pending.reject(new Error(response.error?.message ?? 'Host request failed'))
+  }
 }
 
 /** Host methods whose scope is decided by the running session, not the model. */
@@ -499,6 +569,15 @@ function emit(event: RuntimeEvent): void {
   port?.postMessage(event)
 }
 
+/** 执行记录增量走独立消息类型，不进 RuntimeEvent、轮询队列或会话日志。 */
+function emitExecutionRecord(delta: TimelineRunDelta): void {
+  try {
+    port?.postMessage({ kind: 'execution-record', delta })
+  } catch {
+    // 采集失败不影响正常对话。
+  }
+}
+
 /** Snapshot Pi's per-run token totals separately from the live context size. */
 function collectUsage(session: AgentSession): Usage | undefined {
   try {
@@ -572,6 +651,27 @@ async function runAgent(
   let usageBefore: Usage | undefined
   let live: LiveUsage | undefined
   const billing = createTurnBilling(channel)
+  // 执行时间线：按主进程下发的策略采集；开关关闭时返回无操作句柄。
+  const timelineHandle = timelineStore.startRun({
+    sessionId,
+    runId,
+    startedAt,
+    input,
+    channel: { provider: channel.provider, modelId: channel.modelId },
+    ...(options.mode ? { mode: options.mode } : {}),
+    ...(options.scope ? { scope: options.scope } : {}),
+    ...(options.planApproval !== undefined ? { planApproval: options.planApproval } : {}),
+    capture: options.executionRecord ?? capturePolicyFromSettings(DEFAULT_EXECUTION_RECORD_SETTINGS),
+    attachments: (options.attachments ?? []).map((attachment) => ({
+      name: attachment.name,
+      kind: attachment.kind,
+    })),
+  }, channel.apiKey)
+  const timeline = timelineHandle.enabled ? timelineHandle : undefined
+  {
+    const activeRun = runs.get(runId)
+    if (activeRun) activeRun.timeline = timelineHandle
+  }
   function turnUsage(current: AgentSession): Usage | undefined {
     const usage = collectTurnUsage(current, usageBefore)
     if (usage) {
@@ -595,6 +695,23 @@ async function runAgent(
     source: grant.source ?? 'project',
     grantedAt: Date.now(),
   }))
+
+  // 本轮用户消息的组装结果（上下文分段 + 当前输入），请求钩子捕获时用它做来源归因。
+  const generatedRoot = options.grants.find(
+    (grant) => grant.source === 'session-attachment' && grant.mode === 'write',
+  )?.root
+  const turnParts = buildTurnPromptParts(
+    options.context,
+    input,
+    options.mode,
+    options.attachments ?? [],
+    generatedRoot,
+  )
+  const promptBasis: PromptAssemblyBasis = {
+    preambleParts: [],
+    turnParts,
+    piSystemKnown: false,
+  }
 
   // 通用助手（未绑定项目）与「工具关闭」都在这里定型：注册哪些工具、提示词
   // 说什么，都以这两个布尔量为准，避免提示词与实际注册结果各说一套。
@@ -1133,28 +1250,82 @@ async function runAgent(
       }
     }
     const mcp = buildMcpRuntimePlan(toolsOff ? undefined : options.mcp)
-    let requestIndex = 0
+    const preambleSections = buildSystemPreambleSections(
+      options.context,
+      options.mode,
+      options.planApproval === true,
+      options.rolePrompt,
+      { scope: options.scope, tools: options.tools },
+    )
+    const shellNote = winShell?.kind === 'powershell'
+      ? '\nWindows：bash、bash_background、shell_run 工具实际使用 ' + winShell.label +
+        '，请使用 PowerShell 语法，避免 && 和 Bash 命令。可用 Get-Command mvn.cmd 和 mvn.cmd -v 检查 Maven。'
+      : winShell ? '\nWindows 命令环境：' + winShell.label : ''
+    if (shellNote) {
+      preambleSections.push({ category: 'nioma_base', label: 'Windows 命令环境', text: shellNote })
+    }
+    promptBasis.preambleParts = preambleSections
+    const preamble = preambleSections.map((section) => section.text).join('\n\n')
+    let compactionActive = false
+    timeline?.setModelContext(model.contextWindow)
     const { resourceLoader, settingsManager } = await createContextLoader(
       pi,
       cwd,
-      buildSystemPreamble(
-        options.context,
-        options.mode,
-        options.planApproval === true,
-        options.rolePrompt,
-        { scope: options.scope, tools: options.tools },
-      ) + (winShell?.kind === 'powershell'
-        ? '\nWindows：bash、bash_background、shell_run 工具实际使用 ' + winShell.label +
-          '，请使用 PowerShell 语法，避免 && 和 Bash 命令。可用 Get-Command mvn.cmd 和 mvn.cmd -v 检查 Maven。'
-        : winShell ? '\nWindows 命令环境：' + winShell.label : ''),
+      preamble,
       mcp,
       generalSession,
-      inspector ? extension => {
+      timeline ? extension => {
+        extension.on('before_agent_start', event => {
+          try {
+            const systemOptions = event.systemPromptOptions
+            promptBasis.piSystemKnown = true
+            promptBasis.contextFiles = (systemOptions.contextFiles ?? []).map(file => ({
+              path: file.path,
+              content: file.content,
+            }))
+            promptBasis.skillNames = (systemOptions.skills ?? []).map(skill => skill.name)
+            if (systemOptions.sections && Object.keys(systemOptions.sections).length > 0) {
+              promptBasis.customSections = { ...systemOptions.sections }
+            }
+          } catch {
+            // 时间线采集失败不能影响正常对话。
+          }
+        })
         extension.on('before_provider_request', event => {
-          inspector.capture(sessionId, runId, ++requestIndex, event.payload, channel.apiKey)
+          try {
+            // 压缩摘要请求由 Pi 直接在会话外完成，没有 message_end 响应可配对；
+            // 记录在压缩事件里，不影响按轮次编号的模型请求列表。
+            if (compactionActive) return
+            timeline.captureRequest(event.payload, channel.apiKey, promptBasis)
+          } catch {
+            // 时间线采集失败不能影响正常对话。
+          }
+        })
+        extension.on('after_provider_response', event => {
+          try {
+            timeline.httpResponse(event.status, Date.now())
+          } catch {
+            // ignore
+          }
         })
       } : undefined,
     )
+    timeline?.contextBuilt({
+      toolNames: effectiveTools.map(tool => tool.name),
+      skillNames: (options.context?.skills ?? []).map(skill => skill.name),
+      memoryCount: options.context?.memory?.length ?? 0,
+      todoCount: options.context?.todos?.length ?? 0,
+      taskCount: options.context?.tasks?.length ?? 0,
+      hasProjectInstructions: Boolean(options.context?.projectInstructions?.trim()),
+      pluginCount: options.context?.pluginConfigs?.length ?? 0,
+      ...(options.context?.sessionFiles
+        ? { contextFiles: options.context.sessionFiles.map(file => file.path) }
+        : {}),
+      toolsOff,
+      ...(options.mcp ? { mcpMode: options.mcp.mode } : {}),
+      preambleChars: preamble.length,
+      turnContextChars: turnParts.context.reduce((sum, part) => sum + part.text.length, 0),
+    })
 
     const customTools = applyToolPipeline(effectiveTools, {
       spillRoot,
@@ -1201,14 +1372,8 @@ async function runAgent(
     session = created.session
     // 摘要模型返回空/脚手架内容时，Pi 默认仍会提交压缩记录。这里在摘要响应
     // 进入 SDK 的 appendCompaction 之前校验；无效则保持原活动历史不变。
-    session.agent.streamFunction = wrapCompactionStream(session.agent.streamFunction, {
-      onRejected: ({ issue }) => {
-        console.warn(`[AgentRuntime] compaction summary rejected (${issue}) session=${sessionId} run=${runId}`)
-      },
-      onCircuitOpen: ({ skippedCalls }) => {
-        console.warn(`[AgentRuntime] compaction summary circuit open, skipped=${skippedCalls} session=${sessionId} run=${runId}`)
-      },
-    })
+    // 跨 AgentSession 的失败治理：状态按逻辑会话 ID 保存在 governor 中。
+    session.agent.streamFunction = compactionGovernor.wrap(sessionId, session.agent.streamFunction, 'auto')
     const active = runs.get(runId)
     if (active) {
       active.session = session
@@ -1228,7 +1393,7 @@ async function runAgent(
     // makes the MCP extension read its registry and connect this run's servers —
     // only fires when the host binds the extensions. Runs without extensions
     // stay unbound, so nothing about a plain agent/chat turn changes.
-    if (inspector || mcp.registrations.length > 0) {
+    if (timeline || mcp.registrations.length > 0) {
       await created.session.bindExtensions({
         mode: 'print',
         onError: (failure) => {
@@ -1248,6 +1413,7 @@ async function runAgent(
     // Pi 每次模型调用前都会发 turn_start，包括工具返回后的下一次调用。
     let started: number | undefined
     let first: number | undefined
+    const toolArgsById = new Map<string, unknown>()
     unsubscribe = session.subscribe((event) => {
       if (event.type === 'message_end') {
         const message = event.message
@@ -1260,6 +1426,11 @@ async function runAgent(
         const part = event.assistantMessageEvent
         if (part.type === 'text_delta' || part.type === 'thinking_delta' || part.type === 'toolcall_delta') {
           meter.delta(part.type, part.delta.length, performance.now())
+          if (part.delta) {
+            const at = Date.now()
+            if (part.type === 'thinking_delta') timeline?.thinkingDelta(part.delta, at)
+            else timeline?.markFirstToken(at)
+          }
         }
       }
       if (event.type === 'turn_start') {
@@ -1271,8 +1442,9 @@ async function runAgent(
         if ((part.type === 'text_delta' || part.type === 'thinking_delta' ||
           part.type === 'toolcall_delta') && part.delta) first = performance.now()
       } else if (event.type === 'message_end' && event.message.role === 'assistant') {
-        const { stopReason, usage } = event.message
-        billing.record(usage, event.message.timestamp)
+        const assistant = event.message
+        const { stopReason, usage } = assistant
+        billing.record(usage, assistant.timestamp)
         if (started !== undefined && first !== undefined &&
           stopReason !== 'error' && stopReason !== 'aborted') {
           timings.push({
@@ -1282,20 +1454,73 @@ async function runAgent(
           })
         }
         started = undefined
+        try {
+          let text = ''
+          let thinking = ''
+          const toolCalls: Array<{ id: string; name: string; arguments: unknown }> = []
+          for (const part of assistant.content) {
+            if (part.type === 'text') text += part.text
+            else if (part.type === 'thinking') {
+              if (!part.redacted && part.thinking) thinking += part.thinking
+            } else if (part.type === 'toolCall') {
+              toolCalls.push({ id: part.id, name: part.name, arguments: part.arguments })
+            }
+          }
+          timeline?.completeResponse(
+            {
+              text,
+              thinking,
+              toolCalls,
+              ...(stopReason ? { stopReason } : {}),
+              ...(assistant.errorMessage ? { errorMessage: assistant.errorMessage } : {}),
+              usage,
+              provider: assistant.provider,
+              model: assistant.model,
+              ...(assistant.responseModel ? { responseModel: assistant.responseModel } : {}),
+              ...(assistant.responseId ? { responseId: assistant.responseId } : {}),
+              ...(assistant.durationMs !== undefined ? { durationMs: assistant.durationMs } : {}),
+            },
+            Date.now(),
+          )
+        } catch {
+          // 时间线采集失败不影响主流程。
+        }
       }
       // Automatic compaction only: the manual button runs through
       // compactSession(), which has its own session and reports its own
       // `context.compacted`. Pi pauses the run here to summarize, so the
       // renderer needs both edges to show (and lock) the compaction state.
       if (event.type === 'compaction_start') {
+        compactionActive = true
+        timeline?.compactionStart(event.reason, Date.now())
         emit({ kind: 'event', type: 'context.compacting', runId, sessionId, reason: event.reason })
         return
       }
 
       if (event.type === 'compaction_end') {
+        compactionActive = false
         const result = event.result
+        const compactOk = result !== undefined && !event.aborted && !event.errorMessage
         if (result?.estimatedTokensAfter != null && !event.aborted && !event.errorMessage) {
           meter.compact(result.estimatedTokensAfter)
+        }
+        try {
+          timeline?.compactionEnd(
+            {
+              ok: compactOk,
+              auto: true,
+              reason: event.reason,
+              ...(event.aborted ? { aborted: true } : {}),
+              ...(event.errorMessage ? { error: stripCompactionPrefix(event.errorMessage) } : {}),
+              ...(result
+                ? { tokensBefore: result.tokensBefore, tokensAfter: result.estimatedTokensAfter }
+                : {}),
+              ...(model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
+            },
+            Date.now(),
+          )
+        } catch {
+          // ignore
         }
         emit({
           kind: 'event',
@@ -1309,10 +1534,15 @@ async function runAgent(
           ...(event.errorMessage
             ? (() => {
                 const detail = stripCompactionPrefix(event.errorMessage)
+                const circuitOpen = /circuit open/i.test(detail)
                 return {
                   error: describeError(
-                    isInvalidCompactionSummaryError(detail) ? 'COMPACT_SUMMARY_INVALID' : 'COMPACT_FAILED',
-                    isInvalidCompactionSummaryError(detail) ? undefined : detail,
+                    circuitOpen
+                      ? 'COMPACT_CIRCUIT_OPEN'
+                      : isInvalidCompactionSummaryError(detail)
+                        ? 'COMPACT_SUMMARY_INVALID'
+                        : 'COMPACT_FAILED',
+                    /circuit open|Compaction summary/i.test(detail) ? undefined : detail,
                   ),
                 }
               })()
@@ -1323,6 +1553,28 @@ async function runAgent(
           ...(model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
         })
         return
+      }
+
+      if (event.type === 'auto_retry_start') {
+        timeline?.retryStart(
+          {
+            attempt: event.attempt,
+            maxAttempts: event.maxAttempts,
+            delayMs: event.delayMs,
+            errorMessage: event.errorMessage,
+          },
+          Date.now(),
+        )
+      }
+      if (event.type === 'auto_retry_end') {
+        timeline?.retryEnd(
+          {
+            success: event.success,
+            attempt: event.attempt,
+            ...(event.finalError ? { finalError: event.finalError } : {}),
+          },
+          Date.now(),
+        )
       }
 
       if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
@@ -1369,6 +1621,8 @@ async function runAgent(
           status: 'running',
         }
         steps.set(step.id, step)
+        toolArgsById.set(event.toolCallId, event.args)
+        timeline?.toolStart(event.toolCallId, event.toolName, event.args, Date.now())
         emit({ kind: 'event', type: 'run.tool', runId, sessionId, step })
         return
       }
@@ -1392,12 +1646,36 @@ async function runAgent(
         }
         steps.set(step.id, step)
         emit({ kind: 'event', type: 'run.tool', runId, sessionId, step })
+        try {
+          timeline?.toolEnd(
+            event.toolCallId,
+            event.toolName,
+            toolArgsById.get(event.toolCallId) ?? previous?.input ?? {},
+            {
+              isError: event.isError,
+              ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+              ...(step.output ? { outputSummary: step.output } : {}),
+              result: event.result,
+              ...(execution ? { execution } : {}),
+              ...(producedFile ? { producedFile } : {}),
+            },
+            Date.now(),
+          )
+        } catch {
+          // 时间线采集失败不影响工具执行。
+        }
+        toolArgsById.delete(event.toolCallId)
 
         // 改动增量随步骤一起出：写/编辑工具刚落的文件带真实增删行数与 diff，
         // 流式阶段的面板不必等到轮次结束才有内容。没有实际变化时为空数组，
         // 于是非写类工具（bash/read/grep…）不会产生多余事件。
         const delta = collector.takeDelta()
         if (delta.length > 0) {
+          try {
+            timeline?.fileChanged(delta)
+          } catch {
+            // ignore
+          }
           emit({ kind: 'event', type: 'run.change', runId, sessionId, changes: delta })
         }
       }
@@ -1407,6 +1685,13 @@ async function runAgent(
     // several assistant messages (one per tool-call segment).
     // 冷启动期间按下的停止：正式调用模型前再次检查取消意图，已取消就不发起模型请求。
     if (runs.get(runId)?.cancelled) {
+      const earlyTiming = timing()
+      const earlyUsage = session ? turnUsage(session) : undefined
+      timeline?.finish({
+        status: 'stopped',
+        finishedAt: earlyTiming.finishedAt,
+        ...(earlyUsage ? { usage: earlyUsage } : {}),
+      })
       emit({
         kind: 'event',
         type: 'run.finished',
@@ -1416,7 +1701,7 @@ async function runAgent(
         text: '',
         changes: collector.finalize(),
         steps: [...steps.values()],
-        ...timing(),
+        ...earlyTiming,
       })
       return
     }
@@ -1435,18 +1720,7 @@ async function runAgent(
       }
     }
     const baseline = turnBaseline
-    await session.prompt(
-      buildTurnPrompt(
-        options.context,
-        input,
-        options.mode,
-        options.attachments ?? [],
-        options.grants.find(
-          (grant) => grant.source === 'session-attachment' && grant.mode === 'write',
-        )?.root,
-      ),
-      { images: promptImages },
-    )
+    await session.prompt(turnParts.full, { images: promptImages })
 
     if (active) active.steer = undefined
     const cancelled = runs.get(runId)?.cancelled ?? false
@@ -1461,6 +1735,7 @@ async function runAgent(
     const changes = collector.finalize()
     const checks: string[] = []
     let status = outcome.status
+    let verificationOutcome: 'passed' | 'failed' | 'not-run' = 'not-run'
     if (active && options.interactive && options.mode === 'agent' && changes.length && status === 'done') {
       const bash = customTools.find(tool => tool.name === 'bash')
       active.verification = new AbortController()
@@ -1485,9 +1760,17 @@ async function runAgent(
         }
       }
       if (active.cancelled) status = 'stopped'
+      if (checks.length > 0) verificationOutcome = checks.includes('通过') ? 'passed' : 'failed'
     }
     const reasoning = collectThinking(session.messages, baseline, thinkingBuffer)
     piLeafId = sessionManager.getLeafId() ?? undefined
+    const finalUsage = turnUsage(session)
+    const finishTiming = timing()
+    timeline?.finish({
+      status,
+      finishedAt: finishTiming.finishedAt,
+      ...(finalUsage ? { usage: finalUsage } : {}),
+    })
     emit({
       kind: 'event',
       type: 'run.finished',
@@ -1503,12 +1786,13 @@ async function runAgent(
       steps: [...steps.values()],
       ...(deliverables.length > 0 ? { deliverables: deliverables.map((item) => ({ ...item })) } : {}),
       timings,
-      usage: turnUsage(session),
+      usage: finalUsage,
       ...(reasoning.thinking ? { thinking: reasoning.thinking } : {}),
       ...(reasoning.redacted ? { thinkingRedacted: true } : {}),
       ...(piLeafId ? { piLeafId } : {}),
       ...(piLeafIdBefore ? { piLeafIdBefore } : {}),
-      ...timing(),
+      outcome: summarizeTurnOutcome([...steps.values()], { verification: verificationOutcome }),
+      ...finishTiming,
     })
   } catch (error) {
     const cancelled = runs.get(runId)?.cancelled ?? false
@@ -1524,7 +1808,14 @@ async function runAgent(
     const partial = cancelled ? '' : (session ? (collectFinalText(session.messages, turnBaseline) ?? '') : '')
     const failureText =
       cancelled || partial.trim() ? undefined : describeError('RUN_FAILED', message)
-
+    if (!cancelled) timeline?.error(message, Date.now())
+    const failedUsage = session ? turnUsage(session) : undefined
+    const failedTiming = timing()
+    timeline?.finish({
+      status: cancelled ? 'stopped' : 'failed',
+      finishedAt: failedTiming.finishedAt,
+      ...(failedUsage ? { usage: failedUsage } : {}),
+    })
     emit({
       kind: 'event',
       type: 'run.finished',
@@ -1534,10 +1825,10 @@ async function runAgent(
       ...(failureText ? { text: failureText } : {}),
       ...(thinkingBuffer.trim() ? { thinking: thinkingBuffer.trim() } : {}),
       timings,
-      usage: session ? turnUsage(session) : undefined,
+      usage: failedUsage,
       ...(session ? { piLeafId: session.sessionManager.getLeafId() ?? undefined } : {}),
       ...(piLeafIdBefore ? { piLeafIdBefore } : {}),
-      ...timing(),
+      ...failedTiming,
     })
   } finally {
     unsubscribe?.()
@@ -1615,13 +1906,19 @@ async function compactSession(payload: {
 }): Promise<void> {
   const { sessionId, channel } = payload
   const runId = randomUUID()
+  const manualTimeline = timelineStore?.latestRunHandle(sessionId)
   let session: AgentSession | null = null
   compacting.add(sessionId)
+  manualTimeline?.compactionStart('manual', Date.now())
 
   try {
     const file = recordedPiSession(piSessionRoot(), sessionId)
     if (!file) {
       // No transcript yet: nothing has been said that could be summarized.
+      manualTimeline?.compactionEnd(
+        { ok: false, aborted: true, auto: false, reason: 'manual', error: describeError('COMPACT_NOTHING') },
+        Date.now(),
+      )
       emit({
         kind: 'event',
         type: 'context.compacted',
@@ -1653,14 +1950,22 @@ async function compactSession(payload: {
       customTools: [],
     })
     session = created.session
-    session.agent.streamFunction = wrapCompactionStream(session.agent.streamFunction, {
-      onRejected: ({ issue }) => {
-        console.warn(`[AgentRuntime] manual compaction summary rejected (${issue}) session=${sessionId}`)
-      },
-    })
+    // 手动压缩是用户的显式恢复路径：绕过熔断并清零失败计数。
+    session.agent.streamFunction = compactionGovernor.wrap(sessionId, session.agent.streamFunction, 'manual')
 
     const result = await session.compact()
     const usage = collectUsage(session)
+    manualTimeline?.compactionEnd(
+      {
+        ok: true,
+        auto: false,
+        reason: 'manual',
+        tokensBefore: result.tokensBefore,
+        tokensAfter: result.estimatedTokensAfter,
+        ...(usage?.context?.contextWindow ? { contextWindow: usage.context.contextWindow } : {}),
+      },
+      Date.now(),
+    )
     emit({
       kind: 'event',
       type: 'context.compacted',
@@ -1679,13 +1984,24 @@ async function compactSession(payload: {
     // "Nothing to compact (session too small)" and "Already compacted" (the
     // newest entry is already a summary). Give each its own friendly code
     // instead of leaking the English reason through COMPACT_FAILED.
-    const failure = isInvalidCompactionSummaryError(message)
-      ? describeError('COMPACT_SUMMARY_INVALID')
-      : /already compacted/i.test(message)
+    const failure = /circuit open/i.test(message)
+      ? describeError('COMPACT_CIRCUIT_OPEN')
+      : isInvalidCompactionSummaryError(message)
+        ? describeError('COMPACT_SUMMARY_INVALID')
+        : /already compacted/i.test(message)
         ? describeError('COMPACT_ALREADY')
         : /nothing to compact/i.test(message)
           ? describeError('COMPACT_NOTHING')
           : describeError('COMPACT_FAILED', message)
+    manualTimeline?.compactionEnd(
+      {
+        ok: false,
+        auto: false,
+        reason: 'manual',
+        error: message,
+      },
+      Date.now(),
+    )
     emit({
       kind: 'event',
       type: 'context.compacted',
@@ -1844,8 +2160,40 @@ function handleRequest(request: RuntimeRequest): void {
     }
 
     case 'inspectPrompt':
-      respond(createRuntimeResponse(request.id, true, inspector?.read(request.payload) ?? { requests: [] }))
+      respond(createRuntimeResponse(request.id, true, timelineStore?.inspectPrompt(request.payload) ?? { requests: [] }))
       break
+
+    case 'getExecutionTimeline':
+      respond(createRuntimeResponse(request.id, true, timelineStore?.snapshot(request.payload) ?? null))
+      break
+
+    case 'getTimelineEvent':
+      respond(createRuntimeResponse(request.id, true, timelineStore?.eventDetail(request.payload) ?? null))
+      break
+
+    case 'getTimelineRequest':
+      respond(createRuntimeResponse(request.id, true, timelineStore?.requestDetail(request.payload) ?? null))
+      break
+
+    case 'getTimelineDiff': {
+      try {
+        respond(createRuntimeResponse(request.id, true, timelineStore?.diff(request.payload) ?? null))
+      } catch (error) {
+        respond(
+          createRuntimeResponse(request.id, false, undefined, {
+            code: 'TIMELINE_ERROR',
+            message: error instanceof Error ? error.message : '请求对比失败',
+          }),
+        )
+      }
+      break
+    }
+
+    case 'setExecutionPolicy': {
+      timelineStore.applyPolicy(request.payload.policy)
+      respond(createRuntimeResponse(request.id, true, { ok: true }))
+      break
+    }
 
     case 'getContext':
       void readContext(request.payload).then(
@@ -1949,6 +2297,7 @@ function handleRequest(request: RuntimeRequest): void {
       const run = runs.get(request.payload.runId)
       if (run) {
         run.cancelled = true
+        run.timeline?.cancel(Date.now())
         run.verification?.abort()
         // 启动中的任务还没有 session：只记住取消意图，创建完成后由 runAgent 收尾。
         if (run.session) {

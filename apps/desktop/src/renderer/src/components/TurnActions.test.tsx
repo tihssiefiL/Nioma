@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { TurnQueueSnapshot } from '@nioma/protocol'
+import type { TurnQueueItem, TurnQueueSnapshot } from '@nioma/protocol'
 import { turnQueuesAtom } from '../atoms/turn-queues'
-import { useTurnQueue } from './TurnActions'
+import { TurnActions, useTurnQueue } from './TurnActions'
 import type { ChatStatus } from '../atoms/chat-atoms'
 
 afterEach(cleanup)
@@ -143,4 +143,48 @@ it('does nothing without a session id and reads snapshots from the shared atom',
   act(() => result.current.push('不应发生'))
   expect(bridge.calls).toEqual([])
   expect(turnQueuesAtom).toBeDefined()
+})
+
+
+/** 构造组件测试用的队列状态（方法与 useTurnQueue 的返回形状一致）。 */
+function queueState(items: TurnQueueItem[]) {
+  return {
+    queue: { items, paused: false, sending: false },
+    pending: false,
+    toggle: vi.fn(),
+    push: vi.fn(),
+    setPaused: vi.fn(),
+    move: vi.fn(),
+    edit: vi.fn(),
+    remove: vi.fn(),
+    clear: vi.fn(),
+  } as unknown as ReturnType<typeof useTurnQueue>
+}
+
+it('renders queued items with red remove button, recall, and long-text popover', () => {
+  const longText = '这是一条很长的排队消息'.repeat(8)
+  const state = queueState([
+    { id: 'q1', text: '短消息' },
+    { id: 'q2', text: longText },
+  ])
+  const onRecall = vi.fn()
+  render(<TurnActions state={state} onRecall={onRecall} />)
+
+  expect(screen.getByText('等待发送 · 2')).toBeTruthy()
+
+  // 长文本用按钮触发 popover，短文本保留普通 inline 显示。
+  expect(screen.queryByRole('button', { name: '短消息' })).toBeNull()
+  const longTrigger = screen.getByRole('button', { name: longText })
+  fireEvent.click(longTrigger)
+  expect(screen.getByRole('dialog', { name: '排队消息全文' }).textContent).toContain(longText)
+  fireEvent.keyDown(window, { key: 'Escape' })
+
+  // 移除按钮使用 danger 变体（红色）。
+  const removeButtons = screen.getAllByRole('button', { name: '移除' })
+  expect(removeButtons[0]?.className).toContain('ui-button-danger')
+
+  // 撤回：先从队列移除该条，再把文本交回输入区。
+  fireEvent.click(screen.getAllByRole('button', { name: '撤回' })[0]!)
+  expect(state.remove).toHaveBeenCalledWith('q1')
+  expect(onRecall).toHaveBeenCalledWith({ id: 'q1', text: '短消息' })
 })

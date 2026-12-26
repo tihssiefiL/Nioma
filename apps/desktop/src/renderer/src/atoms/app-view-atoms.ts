@@ -41,6 +41,7 @@ export type SettingsSection =
   | 'environment'
   | 'logs'
   | 'diagnostics'
+  | 'execution'
   | 'ui'
 
 export const settingsSectionAtom = atom<SettingsSection>('appearance')

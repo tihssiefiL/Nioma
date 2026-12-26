@@ -34,8 +34,7 @@ import { readonlyChildToolPolicy, withPlanGateTools } from './child-session-poli
  * “父会话全自动状态往下带”而引入对 InteractionBroker 实现的编译依赖。
  */
 export interface DelegationInteractions {
-  isAutoMode(sessionId: string): boolean
-  setAutoMode(sessionId: string, enabled: boolean): boolean
+  inheritAutoMode(childId: string, parentId: string): void
 }
 
 /** The slice of the runtime a delegation needs; tests substitute a fake. */
@@ -431,13 +430,8 @@ export class DelegationService {
     },
   ): Promise<void> {
     const readonly = args.policy.writeScope === 'readonly'
-    // 全自动继承：父会话开着“完全自动”时，子会话同享——否则长任务里的
-    // 审批/方案弹窗会绕过用户已经关掉问询的承诺。派发那一刻取快照：
-    // 之后父会话的开关变化不追改正在跑的子会话，用户也不会被“已经答过
-    // 不问”的会话突然重新问起。会话删除时 broker 的 clearSession 会一并清掉。
-    if (this.deps.interactions?.isAutoMode(args.parentSessionId)) {
-      this.deps.interactions.setAutoMode(child.childSessionId, true)
-    }
+    // 在启动前关联，首个请求和后续请求都读取父会话当前状态。
+    this.deps.interactions?.inheritAutoMode(child.childSessionId, args.parentSessionId)
     // 只读档位总是带策略（即使调用方没给，也要拿掉写类工具）。
     // 写档位开启方案门禁（下面 planApproval: !readonly），allow 白名单
     // 必须包含 propose_plan，否则子会话被门禁拦住却拿不到解锁工具。

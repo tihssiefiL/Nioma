@@ -187,6 +187,54 @@ declare global {
       }
       agent: {
         inspectPrompt?(sessionId: string, runId: string, index?: number): Promise<import('@nioma/protocol').PromptInspection>
+        getExecutionTimeline?(
+          sessionId: string,
+          runId?: string,
+          page?: { eventOffset?: number; eventLimit?: number },
+        ): Promise<import('@nioma/protocol').ExecutionTimeline | null>
+        getExecutionRecordStatus?(
+          sessionId: string,
+          runId: string,
+        ): Promise<import('@nioma/protocol').ExecutionRecordStatus>
+        listExecutionRecords?(
+          query?: import('@nioma/protocol').ExecutionRecordQuery,
+        ): Promise<import('@nioma/protocol').ExecutionRecordListResult>
+        getExecutionRecordSettings?(): Promise<import('@nioma/protocol').ExecutionRecordSettings>
+        setExecutionRecordSettings?(
+          input: import('@nioma/protocol').ExecutionRecordSettingsPatch,
+        ): Promise<import('@nioma/protocol').ExecutionRecordSettings>
+        getExecutionRecordStats?(): Promise<import('@nioma/protocol').ExecutionRecordStats>
+        cleanupExecutionRecords?(): Promise<{ expired: number; evicted: number; freedBytes: number; lastCleanupAt: number }>
+        clearExecutionRecordBodies?(): Promise<{ cleared: number; freedBytes: number }>
+        clearAllExecutionRecords?(): Promise<{ removed: number }>
+        deleteExecutionRecord?(sessionId: string, runId: string): Promise<boolean>
+        exportExecutionRecord?(
+          sessionId: string,
+          runId: string,
+          options: import('@nioma/protocol').ExecutionRecordExportOptions,
+        ): Promise<import('@nioma/protocol').ExecutionRecordExportResult>
+        saveExecutionRecordExport?(
+          sessionId: string,
+          runId: string,
+          options: import('@nioma/protocol').ExecutionRecordExportOptions,
+        ): Promise<{ saved: boolean; path?: string }>
+        getTimelineEvent?(
+          sessionId: string,
+          runId: string,
+          eventId: string,
+        ): Promise<import('@nioma/protocol').TimelineEventDetail | null>
+        getTimelineRequest?(
+          sessionId: string,
+          runId: string,
+          requestId: number,
+          view?: import('@nioma/protocol').TimelineRequestView,
+        ): Promise<import('@nioma/protocol').TimelineRequestDetail | null>
+        getTimelineDiff?(
+          sessionId: string,
+          runId: string,
+          fromRequestId: number,
+          toRequestId: number,
+        ): Promise<import('@nioma/protocol').TimelineRequestDiff>
         send(
           input: string,
           sessionId: string,

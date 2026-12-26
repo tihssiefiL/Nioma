@@ -7,11 +7,14 @@ import {
   createRuntimeResponse,
   isHostRequest,
   isRuntimeEvent,
+  isRuntimeExecutionRecordMessage,
   isRuntimeResponse,
   type AgentChannel,
+  type ExecutionCapturePolicy,
   type ContextUsage,
   type HostRequest,
   type RuntimeEvent,
+  type RuntimeExecutionRecordMessage,
   type RuntimeMethod,
   type RuntimePayloadMap,
   type RuntimeResponse,
@@ -31,6 +34,8 @@ export class AgentRuntimeClient {
   private readonly pending = new Map<string, PendingRequest>()
   private readonly bootId = randomUUID()
   private eventHandler: ((event: RuntimeEvent) => void) | null = null
+  private executionRecordHandler: ((message: RuntimeExecutionRecordMessage) => void) | null = null
+  private executionRecordPolicy: (() => ExecutionCapturePolicy | undefined) | null = null
   private hostHandler: ((request: HostRequest) => Promise<unknown>) | null = null
   private exitHandler: (() => void) | null = null
   /** Runs in flight, so a stop can target one conversation instead of "last". */
@@ -39,6 +44,19 @@ export class AgentRuntimeClient {
 
   onEvent(handler: (event: RuntimeEvent) => void): void {
     this.eventHandler = handler
+  }
+
+  /** 接收运行时执行记录增量（高频、可丢弃；绝不进渲染轮询队列）。 */
+  onExecutionRecord(handler: (message: RuntimeExecutionRecordMessage) => void): void {
+    this.executionRecordHandler = handler
+  }
+
+  /**
+   * 主进程执行记录策略提供者：所有 startRun 入口（对话、委派、定时任务）
+   * 无需各自传参，统一由这里注入当前设置与开发/正式模式差异。
+   */
+  setExecutionRecordPolicyProvider(provider: () => ExecutionCapturePolicy | undefined): void {
+    this.executionRecordPolicy = provider
   }
 
   /** Handle reverse RPC from the runtime (e.g. webSearch via hidden window). */
@@ -80,7 +98,9 @@ export class AgentRuntimeClient {
 
   /** The whole payload type comes from the protocol, so it cannot drift. */
   async startRun(input: RuntimePayloadMap['startRun']): Promise<{ runId: string }> {
-    const result = (await this.request('startRun', input)) as { runId: string }
+    const policy = input.executionRecord ?? this.executionRecordPolicy?.()
+    const payload = policy ? { ...input, executionRecord: policy } : input
+    const result = (await this.request('startRun', payload)) as { runId: string }
     this.runSessions.set(result.runId, input.sessionId)
     this.sessionRuns.set(input.sessionId, result.runId)
     return result
@@ -143,6 +163,41 @@ export class AgentRuntimeClient {
   async inspectPrompt(input: RuntimePayloadMap['inspectPrompt']): Promise<import('@nioma/protocol').PromptInspection> {
     if (!this.child) return { requests: [] }
     return await this.request('inspectPrompt', input) as import('@nioma/protocol').PromptInspection
+  }
+
+  /** 开发模式执行时间线：只在 runtime 进程内存中保留，重启即消失。 */
+  async getExecutionTimeline(
+    input: RuntimePayloadMap['getExecutionTimeline'],
+  ): Promise<import('@nioma/protocol').ExecutionTimeline | null> {
+    if (!this.child) return null
+    return await this.request('getExecutionTimeline', input) as import('@nioma/protocol').ExecutionTimeline | null
+  }
+
+  async getTimelineEvent(
+    input: RuntimePayloadMap['getTimelineEvent'],
+  ): Promise<import('@nioma/protocol').TimelineEventDetail | null> {
+    if (!this.child) return null
+    return await this.request('getTimelineEvent', input) as import('@nioma/protocol').TimelineEventDetail | null
+  }
+
+  async getTimelineRequest(
+    input: RuntimePayloadMap['getTimelineRequest'],
+  ): Promise<import('@nioma/protocol').TimelineRequestDetail | null> {
+    if (!this.child) return null
+    return await this.request('getTimelineRequest', input) as import('@nioma/protocol').TimelineRequestDetail | null
+  }
+
+  async getTimelineDiff(
+    input: RuntimePayloadMap['getTimelineDiff'],
+  ): Promise<import('@nioma/protocol').TimelineRequestDiff> {
+    if (!this.child) throw new Error('Agent 运行时尚未启动')
+    return await this.request('getTimelineDiff', input) as import('@nioma/protocol').TimelineRequestDiff
+  }
+
+  /** 设置变化后立刻同步到运行中任务；运行时未启动时忽略。 */
+  async setExecutionPolicy(policy: ExecutionCapturePolicy): Promise<void> {
+    if (!this.child) return
+    await this.request('setExecutionPolicy', { policy })
   }
 
   /** Live context occupancy of one session (no model call). */
@@ -247,6 +302,11 @@ export class AgentRuntimeClient {
 
     if (isHostRequest(value)) {
       void this.handleHostRequest(value)
+      return
+    }
+
+    if (isRuntimeExecutionRecordMessage(value)) {
+      this.executionRecordHandler?.(value)
       return
     }
 

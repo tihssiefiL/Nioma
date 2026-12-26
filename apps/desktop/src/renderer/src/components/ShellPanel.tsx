@@ -24,14 +24,14 @@ import {
 const AUTO_EXPAND_CHARS = 600
 
 /**
- * 执行记录面板：这个会话跑过的命令，按执行顺序一条一条摊开。
+ * 命令记录面板：这个会话跑过的命令，按执行顺序一条一条摊开。
  *
  * 与旧版「Shell 输出窗」的区别是记录按命令分条，而不是一条连续的字符流：
  * 连续几十条命令输出连在一起时，既看不出哪段属于哪条命令，也没法单独复制或
  * 引用其中一条。记录由主进程按会话落盘，重启后仍在这里。
  *
  * 仍然是只读视图：命令只能由模型发起，面板不回写输入，也不改变命令语义，
- * 所以它不是终端，只是终端旁边的执行记录本。
+ * 所以它不是终端，只是终端旁边的命令记录本。
  */
 export function ShellPanel(): React.JSX.Element {
   const sessionId = useAtomValue(activeSessionIdAtom)
@@ -154,7 +154,7 @@ export function ShellPanel(): React.JSX.Element {
               ]
                 .filter(Boolean)
                 .join(' · ')
-            : '还没有执行记录'}
+            : '还没有命令记录'}
         </span>
         <button
           type="button"

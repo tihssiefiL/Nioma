@@ -122,6 +122,7 @@ export class InteractionBroker {
    * 记录时刻是为了让它出现在授权清单里、能被逐条撤销。
    */
   private readonly autoMode = new Map<string, number>()
+  private readonly autoParents = new Map<string, string>()
   private readonly emit: (event: RuntimeEvent) => void
   private readonly approvalTimeoutMs: number
   private readonly askUserTimeoutMs: number
@@ -277,7 +278,24 @@ export class InteractionBroker {
    * 路径依然写不进去，全自动只取消“问人”，不取消边界。
    */
   isAutoMode(sessionId: string): boolean {
-    return this.autoMode.has(sessionId)
+    return this.autoModeSince(sessionId) !== undefined
+  }
+
+  /** 仅派发的子会话跟随父会话。单独操作子会话开关后以本地选择为准。 */
+  inheritAutoMode(childId: string, parentId: string): void {
+    this.autoParents.set(childId, parentId)
+  }
+
+  private autoModeSince(sessionId: string): number | undefined {
+    const seen = new Set<string>()
+    let id: string | undefined = sessionId
+    while (id && !seen.has(id)) {
+      seen.add(id)
+      const since = this.autoMode.get(id)
+      if (since !== undefined) return since
+      id = this.autoParents.get(id)
+    }
+    return undefined
   }
 
   /**
@@ -288,6 +306,7 @@ export class InteractionBroker {
    */
   setAutoMode(sessionId: string, enabled: boolean): boolean {
     if (!sessionId) return false
+    this.autoParents.delete(sessionId)
     if (!enabled) {
       this.autoMode.delete(sessionId)
       return false
@@ -314,7 +333,7 @@ export class InteractionBroker {
         grantedAt: bypassedAt,
       })
     }
-    const autoAt = this.autoMode.get(sessionId)
+    const autoAt = this.autoModeSince(sessionId)
     if (autoAt !== undefined) {
       grants.push({
         sessionId,
@@ -336,7 +355,11 @@ export class InteractionBroker {
    */
   revokeGrant(sessionId: string, signature: string): boolean {
     if (signature === PLAN_BYPASS_SIGNATURE) return this.planBypassed.delete(sessionId)
-    if (signature === AUTO_ALL_SIGNATURE) return this.autoMode.delete(sessionId)
+    if (signature === AUTO_ALL_SIGNATURE) {
+      if (!this.isAutoMode(sessionId)) return false
+      this.setAutoMode(sessionId, false)
+      return true
+    }
     const grants = this.allowed.get(sessionId)
     if (!grants?.delete(signature)) return false
     if (grants.size === 0) this.allowed.delete(sessionId)
@@ -555,6 +578,7 @@ export class InteractionBroker {
   clearSession(sessionId: string): void {
     this.allowed.delete(sessionId)
     this.planBypassed.delete(sessionId)
+    this.autoParents.delete(sessionId)
     this.autoMode.delete(sessionId)
     for (const pending of [...this.pending.values()]) {
       if (pending.sessionId === sessionId) {

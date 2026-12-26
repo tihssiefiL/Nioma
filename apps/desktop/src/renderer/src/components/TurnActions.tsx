@@ -3,7 +3,8 @@ import { useAtomValue, useSetAtom } from 'jotai'
 import { useRef } from 'react'
 import { useEffect } from 'react'
 import { useState } from 'react'
-import { Button, Modal, Textarea, Tooltip, notify } from '../ui'
+import { Button, Modal, Popover, Textarea, Tooltip, notify } from '../ui'
+import type { TurnQueueItem } from '@nioma/protocol'
 import {
   applyQueueListAtom,
   applyQueueSnapshotAtom,
@@ -14,6 +15,13 @@ import {
 import type { ChatStatus } from '../atoms/chat-atoms'
 
 const empty: Queue = { items: [], paused: false }
+
+/** 超过这个长度的排队文本折叠显示，点击用 popover 看全文（含换行）。 */
+const LONG_TEXT_LENGTH = 60
+
+function isLongQueueText(text: string): boolean {
+  return text.length > LONG_TEXT_LENGTH || text.includes('\n')
+}
 
 /**
  * 会话排队：队列与派发都归主进程（手机追加 `sessions/enqueue` 与桌面共用同一个队列）。
@@ -104,25 +112,64 @@ export function AutoChecks({ project, checks, save }: {
   </>
 }
 
-export function TurnActions({ state }: { state: ReturnType<typeof useTurnQueue> }) {
+export function TurnActions({
+  state,
+  onRecall,
+}: {
+  state: ReturnType<typeof useTurnQueue>
+  /** 撤回一条待发送消息：由输入区把文本放回草稿。 */
+  onRecall?: (item: TurnQueueItem) => void
+}) {
   const saveFailed = useAtomValue(queueSaveFailedAtom)
   const [editing, setEditing] = useState<string | null>(null)
   const [value, setValue] = useState('')
   const { queue, pending } = state
   const locked = pending || editing !== null
   if (!saveFailed && !queue.items.length && editing === null) return null
-  return <div className="turn-actions">
-    {saveFailed && <span role="alert">队列未能保存，重启后可能丢失或恢复旧消息。</span>}
+  return <div className="turn-queue-panel">
+    {saveFailed && <span role="alert" className="turn-queue-alert">队列未能保存，重启后可能丢失或恢复旧消息。</span>}
     {queue.items.length > 0 && <div className="turn-queue">
-      <div>等待发送 · {queue.items.length} · 仅当前会话打开时自动发送 {queue.paused && '（已暂停）'}
+      <div className="turn-queue-head">
+        <span className="turn-queue-title">等待发送 · {queue.items.length}</span>
+        <span className="turn-queue-hint">
+          {queue.paused ? '已暂停' : '仅当前会话打开时自动发送'}
+        </span>
         <Button variant="ghost" disabled={locked} onClick={state.toggle}>{queue.paused ? '继续' : '暂停'}</Button>
       </div>
-      {queue.items.map((item, i) => <div key={item.id}>
-        <span title={item.text}>{i + 1}. {item.text}</span>
-        <Button variant="ghost" disabled={locked || !i} onClick={() => state.move(item.id, i - 1)}>上移</Button>
-        <Button variant="ghost" disabled={locked} onClick={() => { state.setPaused(true); setEditing(item.id); setValue(item.text) }}>编辑</Button>
-        <Button variant="ghost" disabled={locked} onClick={() => state.remove(item.id)}>移除</Button>
-      </div>)}
+      <ol className="turn-queue-list">
+        {queue.items.map((item, i) => <li key={item.id} className="turn-queue-row">
+          <span className="turn-queue-order">{i + 1}.</span>
+          {isLongQueueText(item.text) ? (
+            <Popover
+              label="排队消息全文"
+              placement="top"
+              maxWidth={420}
+              trigger={
+                <button type="button" className="turn-queue-text turn-queue-text-button">
+                  {item.text}
+                </button>
+              }
+            >
+              <div className="turn-queue-popover">{item.text}</div>
+            </Popover>
+          ) : (
+            <span className="turn-queue-text">{item.text}</span>
+          )}
+          <div className="turn-queue-row-actions">
+            <Button variant="ghost" disabled={locked || !i} onClick={() => state.move(item.id, i - 1)}>上移</Button>
+            <Button variant="ghost" disabled={locked} onClick={() => { state.setPaused(true); setEditing(item.id); setValue(item.text) }}>编辑</Button>
+            <Button variant="ghost" disabled={locked} onClick={() => {
+              if (!onRecall) {
+                state.remove(item.id)
+                return
+              }
+              state.remove(item.id)
+              onRecall(item)
+            }}>撤回</Button>
+            <Button variant="danger" disabled={locked} onClick={() => state.remove(item.id)}>移除</Button>
+          </div>
+        </li>)}
+      </ol>
     </div>}
     {editing !== null && <Modal open onClose={() => setEditing(null)}
       title="编辑排队消息"

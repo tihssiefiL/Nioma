@@ -14,6 +14,13 @@ function fullPayload(): RuntimePayloadMap['startRun'] {
     mode: 'agent',
     mcp: { mode: 'auto', servers: [], toolEntries: [], registrations: [] } as never,
     planApproval: false,
+    executionRecord: {
+      recordTimeline: true,
+      requestBodies: false,
+      responseBodies: false,
+      toolDetails: false,
+      redactSensitive: true,
+    },
     rolePrompt: '你是前端专家',
     toolPolicy: { allow: ['read'], deny: ['bash'] },
     commandAllowlist: ['bun run test'],
@@ -30,6 +37,13 @@ describe('buildRunOptions', () => {
     expect(options.verification).toEqual(['bun test'])
     expect(options.grants).toHaveLength(1)
     expect(options.mode).toBe('agent')
+    expect(options.executionRecord).toEqual({
+      recordTimeline: true,
+      requestBodies: false,
+      responseBodies: false,
+      toolDetails: false,
+      redactSensitive: true,
+    })
     expect(options.rolePrompt).toBe('你是前端专家')
     expect(options.toolPolicy).toEqual({ allow: ['read'], deny: ['bash'] })
     // 验收子会话的命令白名单同样必须被带走：漏抄一行不会报错，只会让
@@ -58,6 +72,7 @@ describe('buildRunOptions', () => {
     expect(options.toolPolicy).toBeUndefined()
     expect(options.commandAllowlist).toBeUndefined()
     expect(options.planApproval).toBeUndefined()
+    expect(options.executionRecord).toBeUndefined()
   })
 })
 

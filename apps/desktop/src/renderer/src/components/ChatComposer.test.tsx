@@ -357,6 +357,27 @@ describe('ChatView composer failure and run states', () => {
     await waitFor(() => expect(stop).toHaveBeenCalled())
   })
 
+  it('recalls a queued message back into the composer input', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(turnQueuesAtom, () => ({
+      [session.id]: { items: [{ id: 'q1', text: '撤回这条' }], paused: true },
+    }))
+    const queueRemove = vi.fn(async () => ({ sessionId: session.id, items: [], paused: true, sending: false }))
+    ;(window as unknown as { nioma: { agent: Record<string, unknown> } }).nioma.agent.queueRemove = queueRemove
+    try {
+      const { container } = render(<ChatView />)
+      await screen.findByPlaceholderText(/输入任务/)
+      fireEvent.click(await screen.findByRole('button', { name: '撤回' }))
+      const input = container.querySelector('textarea') as HTMLTextAreaElement
+      expect(input.value).toBe('撤回这条')
+      expect(queueRemove).toHaveBeenCalledWith({ sessionId: session.id, queueId: 'q1' })
+    } finally {
+      store.set(turnQueuesAtom, () => ({}))
+      store.set(draftsAtom, {})
+    }
+  })
+
   it('does not send an empty input', async () => {
     const { send } = installBridge()
     const { container } = render(<ChatView />)

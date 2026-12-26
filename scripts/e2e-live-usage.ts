@@ -58,21 +58,32 @@ try {
     const settled = await panel.innerText()
     if (calls !== 2 || !/本轮合计\s*240/.test(settled) || !/思考输出\s*14/.test(settled) || !/工具返回/.test(settled)) throw new Error(settled)
     console.log('实时用量与最终统计通过')
-    const inspect = page.getByRole('button', { name: '查看提示词' })
+    const inspect = page.locator('.execution-details-entry')
     if (process.env.NIOMA_DEV === '1') {
-      await inspect.click({ timeout: 3000 })
-      const drawer = page.getByRole('dialog', { name: /模型请求/ })
-      await drawer.locator('.prompt-inspector-block').filter({ hasText: '读取 sample.txt' }).first().waitFor({ timeout: 3000 })
-      await drawer.getByRole('button', { name: '请求 JSON' }).click()
-      const json = drawer.locator('pre')
+      await inspect.last().click({ timeout: 3000 })
+      const drawer = page.getByRole('dialog', { name: /执行详情/ })
+      await drawer.locator('.exec-timeline').waitFor({ timeout: 5000 })
+      await drawer.getByRole('tab', { name: /模型请求/ }).click()
+      await drawer.locator('.exec-meta-grid').waitFor({ timeout: 5000 })
+      await drawer.getByRole('combobox', { name: '选择模型请求' }).click()
+      await page.getByRole('option', { name: /第 1 次/ }).click({ timeout: 3000 })
+      await drawer.getByRole('tab', { name: '原始 JSON' }).click()
+      const json = drawer.locator('.exec-request-view .exec-pre')
+      await json.filter({ hasText: '读取 sample.txt' }).waitFor({ timeout: 5000 })
       if (!isDeepStrictEqual(JSON.parse(await json.innerText()), bodies[0])) throw new Error('首轮请求体与渠道收到的内容不一致')
-      await drawer.getByRole('combobox').click()
+      await drawer.getByRole('combobox', { name: '选择模型请求' }).click()
       await page.getByRole('option', { name: /第 2 次/ }).click({ timeout: 3000 })
-      await json.filter({ hasText: 'sample text for the tool' }).waitFor({ timeout: 3000 })
+      await json.filter({ hasText: 'sample text for the tool' }).waitFor({ timeout: 5000 })
       if (!isDeepStrictEqual(JSON.parse(await json.innerText()), bodies[1])) throw new Error('工具返回后的请求体不一致')
       console.log('两次请求均与本地模型收到的 JSON 一致')
-    } else if (await inspect.count() || await page.evaluate(() => !!window.nioma.agent.inspectPrompt)) {
-      throw new Error('非开发模式不应暴露提示词查看入口')
+    } else if (
+      (await inspect.count()) ||
+      (await page.evaluate(() => {
+        const agent = (window as unknown as { nioma: { agent?: Record<string, unknown> } }).nioma.agent ?? {}
+        return typeof agent.inspectPrompt === 'function' || typeof agent.getExecutionTimeline === 'function'
+      }))
+    ) {
+      throw new Error('非开发模式不应暴露执行详情入口与接口')
     }
   } finally {
     release()

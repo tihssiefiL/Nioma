@@ -95,7 +95,7 @@ export function shellRecordText(entry: ShellCommandEntry): string {
  * 前几百行构建日志对对话没有帮助，还会挤掉真正的问题描述。
  */
 export function shellRecordQuote(entry: ShellCommandEntry): string {
-  const head = `> 执行记录 #${entry.seq} · ${shellRecordSummary(entry)}`
+  const head = `> 命令记录 #${entry.seq} · ${shellRecordSummary(entry)}`
   const command = `> $ ${entry.command}`
 
   const raw = entry.output.replace(/\s+$/, '')

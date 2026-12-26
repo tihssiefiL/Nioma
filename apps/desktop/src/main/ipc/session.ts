@@ -130,6 +130,8 @@ export function registerSessionIpc(
   hasQueued?: (sessionId: string) => boolean,
   /** P1 搜索索引（可选）：命中走索引、失败回退扫描；分叉/删除同步失效。 */
   searchIndex?: SessionSearchIndex,
+  /** 会话删除联动：同步删除执行记录。 */
+  onSessionsRemoved?: (removedSessionIds: string[]) => void,
 ): void {
   /** Server names a session choice may point at, for pruning removed servers. */
   const knownMcpServers = (): string[] => mcpStore?.list().map((server) => server.name) ?? []
@@ -542,6 +544,11 @@ export function registerSessionIpc(
       id,
     )
     pushSessionRemoved(result.removed)
+    try {
+      onSessionsRemoved?.(result.removed)
+    } catch {
+      // 执行记录清理失败不影响会话删除本身。
+    }
     // 已删会话的索引行立即清掉；查询期也按当前成员过滤一次。
     searchIndex?.remove?.(result.removed)
     return result

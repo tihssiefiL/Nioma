@@ -107,7 +107,7 @@ describe('record text', () => {
     const quote = shellRecordQuote(entry({ output: long, outputTruncated: true }))
     const lines = quote.split('\n')
 
-    expect(lines[0]).toBe('> 执行记录 #1 · bash · 成功 · 500ms')
+    expect(lines[0]).toBe('> 命令记录 #1 · bash · 成功 · 500ms')
     expect(lines[1]).toBe('> $ npm test')
     expect(quote).toContain('> …（只带出末尾一段输出）')
     expect(quote).toContain('> …（更早的输出已超出保留上限）')

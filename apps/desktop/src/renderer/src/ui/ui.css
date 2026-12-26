@@ -2265,9 +2265,67 @@
 
 .turn-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .turn-actions .ui-button { font-size: 12px; padding: 3px 8px; min-height: 26px; }
-.turn-queue { width: 100%; max-height: 150px; overflow: auto; font-size: 13px; }
-.turn-queue > div { display: flex; align-items: center; gap: 4px; }
-.turn-queue span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+/* 待发送队列：输入框上方的独立列表 */
+.turn-queue-panel { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.turn-queue-alert { font-size: 12px; color: var(--danger-text); }
+.turn-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--bg-card);
+  font-size: 13px;
+}
+.turn-queue-head { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
+.turn-queue-title { flex: none; color: var(--text-secondary); font-weight: 600; }
+.turn-queue-hint {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
+}
+.turn-queue-head .ui-button,
+.turn-queue-row-actions .ui-button { font-size: 12px; padding: 3px 8px; min-height: 24px; }
+.turn-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 132px;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.turn-queue-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.turn-queue-order { flex: none; color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.turn-queue-text { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.turn-queue-row .ui-popover-anchor { flex: 1; min-width: 0; display: flex; }
+.turn-queue-text-button {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.turn-queue-text-button:hover { color: var(--accent); }
+.turn-queue-popover {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.turn-queue-row-actions { display: flex; align-items: center; flex: none; gap: 2px; }
 
 .ui-button.task-center-entry {
   -webkit-app-region: no-drag;

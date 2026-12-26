@@ -171,6 +171,8 @@ export const AGENT_IPC = {
   ACTIVATE: 'agent:activate',
   /** Current context occupancy of one session (ring under the composer). */
   PROMPT_INSPECT: 'agent:prompt-inspect',
+  /** 执行记录/执行详情：快照、事件与请求详情、差异、设置、统计、清理、导出。 */
+  EXECUTION_TIMELINE: 'agent:execution-timeline',
   CONTEXT: 'agent:context',
   /** Manually compact one session's history; the result arrives as an event. */
   COMPACT: 'agent:compact',

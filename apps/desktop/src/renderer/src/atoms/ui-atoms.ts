@@ -421,6 +421,25 @@ export const searchQuerySeedAtom = atom<string | null>(null)
 export const focusTurnAtom = atom<string | null>(null)
 
 /**
+ * 执行详情抽屉的目标轮次。
+ *
+ * 消息底部的「执行详情」按钮和右侧「执行详情」Tab 共用同一个入口：谁点开都写这里，
+ * ChatView 据此渲染现有抽屉；关闭时清空。
+ */
+export const executionDetailTargetAtom = atom<{ sessionId: string; runId: string } | null>(null)
+
+/**
+ * 从执行记录定位到对应对话消息（助手回复）。
+ *
+ * 与 focusTurnAtom 分开：检索跳转想落到整轮起点，执行记录对应的是助手那一轮回复，
+ * 选择器与高亮都按助手消息来。
+ */
+export const executionAnchorAtom = atom<string | null>(null)
+
+/** 执行记录被删除/清理后递增，让右侧列表重新拉取。 */
+export const executionRecordsTickAtom = atom<number>(0)
+
+/**
  * 当前会话的页面状态（地址、标题、加载中）。
  *
  * 由主进程推送（PAGE_IPC.STATE），渲染层只读：它驱动「页面」Tab 的标签、

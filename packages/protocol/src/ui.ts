@@ -398,6 +398,7 @@ export type SidePanelTab =
   | 'skills'
   | 'shell'
   | 'page'
+  | 'execution'
 
 export const SIDE_PANEL_TABS: readonly SidePanelTab[] = [
   'files',
@@ -408,6 +409,7 @@ export const SIDE_PANEL_TABS: readonly SidePanelTab[] = [
   'skills',
   'shell',
   'page',
+  'execution',
 ]
 
 export function isSidePanelTab(value: unknown): value is SidePanelTab {

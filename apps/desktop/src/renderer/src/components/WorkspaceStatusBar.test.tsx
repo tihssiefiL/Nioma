@@ -67,7 +67,7 @@ it('toggles panels without a Git repository, clears previews', async () => {
   const { store } = setup(false)
   await screen.findByText('1')
   expect(screen.queryByLabelText('Git 同步')).toBeNull()
-  for (const [label, tab] of [['文件', 'files'], ['会话改动', 'changes'], ['待办', 'todos'], ['执行记录', 'shell'], ['页面', 'page']] as const) {
+  for (const [label, tab] of [['文件', 'files'], ['会话改动', 'changes'], ['待办', 'todos'], ['命令记录', 'shell'], ['页面', 'page']] as const) {
     const button = screen.getByLabelText(label)
     fireEvent.click(button)
     expect(store.get(sidePanelTabAtom)).toBe(tab)
@@ -88,7 +88,7 @@ it('keeps Chat shortcuts usable without exposing Agent controls', async () => {
   const { store } = setup()
   await screen.findByLabelText('Git 同步')
   act(() => store.set(modeAtom, 'chat'))
-  for (const label of ['Git 同步', '终端', '执行记录']) {
+  for (const label of ['Git 同步', '终端', '命令记录']) {
     expect(screen.queryByLabelText(label)).toBeNull()
   }
   for (const [label, tab] of [['文件', 'files'], ['会话改动', 'changes'], ['记忆', 'memory'], ['待办', 'todos'], ['页面', 'page']] as const) {
@@ -104,7 +104,7 @@ it('keeps Chat shortcuts usable without exposing Agent controls', async () => {
 it('updates pending and running indicators for the active session only', async () => {
   const { list, command, change } = setup()
   await screen.findByText('1')
-  const shell = screen.getByLabelText('执行记录')
+  const shell = screen.getByLabelText('命令记录')
   expect(shell.querySelector('.shell-running-dot')).toBeTruthy()
   list.mockResolvedValue([])
   act(() => {

@@ -17,6 +17,12 @@ export type RuntimeMethod =
   | 'respondTool'
   | 'getState'
   | 'inspectPrompt'
+  | 'getExecutionTimeline'
+  | 'getTimelineEvent'
+  | 'getTimelineRequest'
+  | 'getTimelineDiff'
+  /** 设置变化后立即更新运行中的采集策略（关闭时停止详细采集）。 */
+  | 'setExecutionPolicy'
   /**
    * 运行时进程内的资源计数（后台作业、持久 shell）。
    *
@@ -132,6 +138,21 @@ export interface PromptInspection {
 
 export interface RuntimePayloadMap {
   inspectPrompt: { sessionId: string; runId: string; index?: number }
+  getExecutionTimeline: { sessionId: string; runId?: string }
+  getTimelineEvent: { sessionId: string; runId: string; eventId: string }
+  getTimelineRequest: {
+    sessionId: string
+    runId: string
+    requestId: number
+    view?: import('./timeline').TimelineRequestView
+  }
+  getTimelineDiff: {
+    sessionId: string
+    runId: string
+    fromRequestId: number
+    toRequestId: number
+  }
+  setExecutionPolicy: { policy: import('./timeline').ExecutionCapturePolicy }
   handshake: { protocolVersion: number; clientId: string }
   startRun: {
     interactive?: boolean
@@ -175,6 +196,12 @@ export interface RuntimePayloadMap {
      * 获批前不可用。用户选择“本会话不用再问”后由宿主传 false。
      */
     planApproval?: boolean
+    /**
+     * 本轮执行记录的采集策略（来自主进程设置）。
+     *
+     * 未开启的详细正文在这里就不会被采集/保留，而不是采集后再隐藏。
+     */
+    executionRecord?: import('./timeline').ExecutionCapturePolicy
     /**
      * Where this run continues from, when the conversation is on a rewound
      * branch:
@@ -473,7 +500,23 @@ export type RuntimeEvent =
        */
       piLeafId?: string
       piLeafIdBefore?: string
+      /** 本轮失败/验证的结构化摘要，供宿主与评测核对完成真实性。 */
+      outcome?: TurnOutcomeSummary
     }
+
+/** 第九轮：本轮运行结果的结构化真实性摘要（不依赖模型自述文本）。 */
+export interface TurnOutcomeSummary {
+  /** 本轮失败工具调用总数（含已恢复的）。 */
+  toolFailureCount: number
+  /** 失败后没有被后续成功操作解决的调用数。 */
+  unresolvedFailures: number
+  /** 未解决失败的工具名（去重）。 */
+  unresolvedTools: string[]
+  /** 未解决失败的简短摘要（最多 3 条）。 */
+  unresolvedDetails: string[]
+  /** 本轮验收 / 测试是否实际运行及结果。 */
+  verification: 'passed' | 'failed' | 'not-run'
+}
 
 export function createRuntimeRequest<M extends RuntimeMethod>(
   id: string,
@@ -502,6 +545,28 @@ export function isRuntimeResponse(value: unknown): value is RuntimeResponse {
   if (typeof value !== 'object' || value === null) return false
   const record = value as Record<string, unknown>
   return record.kind === 'response' && typeof record.id === 'string' && typeof record.ok === 'boolean'
+}
+
+/**
+ * 运行时 → 主进程的执行记录增量消息。
+ *
+ * 独立于 `RuntimeEvent`：不进渲染轮询队列、不写会话日志，只交给执行记录服务。
+ */
+export interface RuntimeExecutionRecordMessage {
+  kind: 'execution-record'
+  delta: import('./timeline').TimelineRunDelta
+}
+
+export function isRuntimeExecutionRecordMessage(
+  value: unknown,
+): value is RuntimeExecutionRecordMessage {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  if (record.kind !== 'execution-record') return false
+  const delta = record.delta
+  if (typeof delta !== 'object' || delta === null) return false
+  const d = delta as Record<string, unknown>
+  return typeof d.sessionId === 'string' && typeof d.runId === 'string'
 }
 
 export function isRuntimeEvent(value: unknown): value is RuntimeEvent {

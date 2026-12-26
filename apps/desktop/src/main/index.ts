@@ -43,6 +43,8 @@ import { registerHandoffIpc } from './ipc/handoff'
 import { registerAttachmentIpc } from './ipc/attachments'
 import { registerReferenceIpc } from './ipc/references'
 import { registerProjectIpc } from './ipc/projects'
+import { registerExecutionRecordIpc } from './ipc/execution-records'
+import { ExecutionRecordService } from './services/execution-record-service'
 import { registerStoreRecoveryIpc } from './ipc/store-recovery'
 import { registerChannelIpc } from './ipc/channels'
 import { registerCredentialIpc } from './ipc/credentials'
@@ -499,6 +501,20 @@ app.whenReady().then(() => {
   const channelService = new ChannelService(secretStore)
   const projectStore = new ProjectSessionStore()
   const sessionLog = new SessionLog()
+  // 执行记录：正式用户可用的本地持久化时间线；开发态默认保留完整调试采集。
+  const executionRecordService = new ExecutionRecordService({
+    protection: electronSafeStorage,
+    devMode: process.env.NIOMA_DEV === '1' && !app.isPackaged,
+    projectIdOf: (sessionId) => projectStore.getSession(sessionId)?.projectId,
+    sessionExists: (sessionId) => Boolean(projectStore.getSession(sessionId)),
+    onPolicyChanged: (policy) => {
+      void runtime.setExecutionPolicy(policy).catch(() => undefined)
+    },
+  })
+  runtime.setExecutionRecordPolicyProvider(() => executionRecordService.capturePolicy())
+  runtime.onExecutionRecord((message) => executionRecordService.ingest(message.delta))
+  void executionRecordService.init().catch(() => undefined)
+  registerExecutionRecordIpc(executionRecordService, projectStore)
   // P1 可重建搜索索引（派生缓存）：系统保护就绪后启动，任何失败静默回退
   // 既有扫描与账本聚合，不阻塞启动。主进程只发消息，不碰数据库驱动。
   const indexService = new SearchIndexService({
@@ -1113,7 +1129,10 @@ app.whenReady().then(() => {
         },
         sessionId,
       )
-      if (result.removed.length > 0) pushToRenderers(SESSION_PUSH.REMOVED, result)
+      if (result.removed.length > 0) {
+        void executionRecordService.removeSessions(result.removed).catch(() => undefined)
+        pushToRenderers(SESSION_PUSH.REMOVED, result)
+      }
       // 手机删会话与桌面 REMOVE 同一套级联：同步清掉这些会话的索引行。
       indexService.remove(result.removed)
       return result
@@ -1841,10 +1860,11 @@ app.whenReady().then(() => {
     projectStore,
     () => projectWatcher.sync(projectStore.listProjects()),
     terminalCoordinator,
-    (removedSessionIds) => {
-      // 项目移除会一并移除名下会话：清索引行并同步成员集。
+    (removedSessionIds, projectId) => {
+      // 项目移除会一并移除名下会话：清索引行并同步成员集，同时清理执行记录。
       indexService.remove(removedSessionIds)
       indexService.sync()
+      void executionRecordService.removeProject(projectId, removedSessionIds).catch(() => undefined)
     },
   )
   registerTerminalIpc(terminalService, terminalCoordinator, (focused, contents) => {
@@ -1908,6 +1928,7 @@ app.whenReady().then(() => {
       }
       await terminalService.dispose().catch(() => undefined)
       await runtime.stop().catch(() => undefined)
+      await executionRecordService.dispose().catch(() => undefined)
       // 索引 worker 置 clean_shutdown 后退出；超时/失败都不阻塞退出。
       let indexStopTimer: ReturnType<typeof setTimeout> | undefined
       await Promise.race([
@@ -1952,6 +1973,10 @@ app.whenReady().then(() => {
     (sessionId) => turnQueue?.hasPending(sessionId) === true,
     // P1 搜索索引：检索优先走索引、分叉/删除同步失效。
     indexService,
+    // 会话删除同步清理对应执行记录。
+    (removedSessionIds) => {
+      void executionRecordService.removeSessions(removedSessionIds).catch(() => undefined)
+    },
   )
   // 定时任务：只在应用运行时触发，触发的是普通 Agent 轮次（授权仍来自项目）。
   const scheduler = new Scheduler({

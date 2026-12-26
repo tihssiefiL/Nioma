@@ -5,7 +5,7 @@ import { activeSessionIdAtom } from '../atoms/session-atoms'
 import { ShellPanel } from './ShellPanel'
 
 /**
- * 执行记录面板的渲染基线。
+ * 命令记录面板的渲染基线。
  *
  * 用 SSR 而不是交互测试：记录来自 useEffect 里的 IPC 拉取，SSR 不执行副作用，
  * 正好锁住「没会话 / 有会话但还没拉到记录」这两种初始态与类名契约。
@@ -22,7 +22,7 @@ describe('ShellPanel', () => {
     const html = renderToStaticMarkup(<ShellPanel />)
 
     // 副作用不在 SSR 里跑，所以这是「有会话、历史还没回来」的真实初始态。
-    expect(html).toContain('还没有执行记录')
+    expect(html).toContain('还没有命令记录')
     expect(html).toContain('shell-empty')
     expect(html).toContain('bash')
     expect(html).toContain('shell_run')

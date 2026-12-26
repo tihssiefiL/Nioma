@@ -285,6 +285,97 @@ const api = {
       inspectPrompt: (sessionId: string, runId: string, index?: number): Promise<import('@nioma/protocol').PromptInspection> =>
         ipcRenderer.invoke(AGENT_IPC.PROMPT_INSPECT, sessionId, runId, index),
     } : {}),
+    getExecutionTimeline: (
+      sessionId: string,
+      runId?: string,
+      page?: { eventOffset?: number; eventLimit?: number },
+    ): Promise<import('@nioma/protocol').ExecutionTimeline | null> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, {
+        action: 'snapshot',
+        sessionId,
+        ...(runId ? { runId } : {}),
+        ...(page?.eventOffset !== undefined ? { eventOffset: page.eventOffset } : {}),
+        ...(page?.eventLimit !== undefined ? { eventLimit: page.eventLimit } : {}),
+      }),
+    getExecutionRecordStatus: (
+      sessionId: string,
+      runId: string,
+    ): Promise<import('@nioma/protocol').ExecutionRecordStatus> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, { action: 'status', sessionId, runId }),
+    getTimelineEvent: (
+      sessionId: string,
+      runId: string,
+      eventId: string,
+    ): Promise<import('@nioma/protocol').TimelineEventDetail | null> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, { action: 'event', sessionId, runId, eventId }),
+    getTimelineRequest: (
+      sessionId: string,
+      runId: string,
+      requestId: number,
+      view?: import('@nioma/protocol').TimelineRequestView,
+    ): Promise<import('@nioma/protocol').TimelineRequestDetail | null> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, {
+        action: 'request',
+        sessionId,
+        runId,
+        requestId,
+        ...(view ? { view } : {}),
+      }),
+    getTimelineDiff: (
+      sessionId: string,
+      runId: string,
+      fromRequestId: number,
+      toRequestId: number,
+    ): Promise<import('@nioma/protocol').TimelineRequestDiff> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, {
+        action: 'diff',
+        sessionId,
+        runId,
+        fromRequestId,
+        toRequestId,
+      }),
+    listExecutionRecords: (
+      query?: import('@nioma/protocol').ExecutionRecordQuery,
+    ): Promise<import('@nioma/protocol').ExecutionRecordListResult> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, { action: 'list', ...(query ? { query } : {}) }),
+    getExecutionRecordSettings: (): Promise<import('@nioma/protocol').ExecutionRecordSettings> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, { action: 'settings' }),
+    setExecutionRecordSettings: (
+      input: import('@nioma/protocol').ExecutionRecordSettingsPatch,
+    ): Promise<import('@nioma/protocol').ExecutionRecordSettings> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, { action: 'set-settings', input }),
+    getExecutionRecordStats: (): Promise<import('@nioma/protocol').ExecutionRecordStats> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, { action: 'stats' }),
+    cleanupExecutionRecords: (): Promise<{ expired: number; evicted: number; freedBytes: number; lastCleanupAt: number }> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, { action: 'cleanup' }),
+    clearExecutionRecordBodies: (): Promise<{ cleared: number; freedBytes: number }> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, { action: 'clear-bodies' }),
+    clearAllExecutionRecords: (): Promise<{ removed: number }> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, { action: 'clear-all' }),
+    deleteExecutionRecord: (sessionId: string, runId: string): Promise<boolean> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, { action: 'delete-run', sessionId, runId }),
+    exportExecutionRecord: (
+      sessionId: string,
+      runId: string,
+      options: import('@nioma/protocol').ExecutionRecordExportOptions,
+    ): Promise<import('@nioma/protocol').ExecutionRecordExportResult> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, {
+        action: 'export',
+        sessionId,
+        runId,
+        options,
+      }),
+    saveExecutionRecordExport: (
+      sessionId: string,
+      runId: string,
+      options: import('@nioma/protocol').ExecutionRecordExportOptions,
+    ): Promise<{ saved: boolean; path?: string }> =>
+      ipcRenderer.invoke(AGENT_IPC.EXECUTION_TIMELINE, {
+        action: 'save-export',
+        sessionId,
+        runId,
+        options,
+      }),
     send: (
       input: string,
       sessionId: string,

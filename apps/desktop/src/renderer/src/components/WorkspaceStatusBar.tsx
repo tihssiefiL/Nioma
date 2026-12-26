@@ -43,7 +43,7 @@ const shortcuts = [
   { id: 'todos', label: '待办', path: 'M3 6l2 2 4-5M12 6h9M3 16l2 2 4-5m3 3h9' },
   { id: 'terminal', label: '终端', path: 'M4 5l7 7-7 7m9-1h7' },
   {
-    id: 'shell', label: '执行记录',
+    id: 'shell', label: '命令记录',
     path: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v4M7 7h8m-8 4h4m-4 4h1 M22 17a5 5 0 1 1-10 0 5 5 0 1 1 10 0 M17 14.5V17l1.5 1',
   },
   { id: 'page', label: '页面', path: 'M3 4h18v16H3zM3 9h18M6 6.5h.5m3 0h.5' },
@@ -120,7 +120,7 @@ function PanelShortcuts({ session, active, toggle, terminal }: {
       const hint = id === 'terminal' && terminal
         ? (terminal.visible ? '收起终端' : terminal.count ? `展开终端 · ${terminal.count} 个标签` : '打开终端')
         : id === 'todos' && pending ? `待办 · ${pending} 项未完成`
-        : id === 'shell' && running ? `执行记录 · ${running} 条执行中` : label
+        : id === 'shell' && running ? `命令记录 · ${running} 条执行中` : label
       return <Tooltip key={id} label={hint}>
         <Button variant="ghost" data-shortcut={id} aria-label={label} aria-description={hint !== label ? hint : undefined}
           aria-pressed={id === 'terminal' ? terminal?.visible : active === id}

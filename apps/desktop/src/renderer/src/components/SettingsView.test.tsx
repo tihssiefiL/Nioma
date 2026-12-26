@@ -83,6 +83,7 @@ describe('buildSectionGroups', () => {
       'analysis',
       'schedule',
       'plugins',
+      'execution',
       'usage',
       'disk',
       'environment',

@@ -34,6 +34,8 @@
     "e2e:single-instance": "bun run scripts/e2e-single-instance.ts",
     "verify:usage-sync": "bun run scripts/e2e-usage-ledger-sync.ts",
     "e2e": "bun run scripts/e2e.ts",
+    "e2e:timeline": "bun run scripts/e2e-execution-timeline.ts",
+    "e2e:execution-records": "bun run scripts/e2e-execution-records.ts",
     "cold-start": "bun run scripts/cold-start.ts",
     "patch-dev-identity": "bun run scripts/patch-dev-electron-identity.ts",
     "fix-node-pty-mode": "bun run scripts/fix-node-pty-mode.ts",

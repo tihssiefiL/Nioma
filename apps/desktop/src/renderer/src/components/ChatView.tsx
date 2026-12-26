@@ -1,4 +1,4 @@
-import { PromptInspector } from './PromptInspector'
+import { ExecutionDetails } from './ExecutionDetails'
 import { ChatComposer, type ComposerLock } from './ChatComposer'
 import { atomWithStorage } from 'jotai/utils'
 import {
@@ -65,6 +65,8 @@ import {
   searchOpenAtom,
   searchQuerySeedAtom,
   sidePanelCollapsedAtom,
+  executionDetailTargetAtom,
+  executionAnchorAtom,
 } from '../atoms/ui-atoms'
 import { sessionPickedDraftsAtom, removeSessionPickedElementAtom, updateSessionPickedNoteAtom } from '../atoms/picked-drafts'
 import { addSessionQuoteDraftAtom, clearSessionQuoteDraftsAtom, quoteDraftsPayload, removeSessionQuoteDraftAtom, sessionQuoteDraftsAtom } from '../atoms/quote-drafts'
@@ -871,7 +873,7 @@ export function ChatView(): React.JSX.Element {
     path?: string
     plans: RevertFilePlan[]
   } | null>(null)
-  const [inspected, setInspected] = useState<{ sessionId: string; runId: string } | null>(null)
+  const [executionDetails, setExecutionDetails] = useAtom(executionDetailTargetAtom)
   const [copied, setCopied] = useState<{ id: string; ok: boolean } | null>(null)
   // 分叉中的消息 id：按钮要禁用，避免双击掉下两条一模一样的会话。
   const [forking, setForking] = useState<string | null>(null)
@@ -950,6 +952,30 @@ export function ChatView(): React.JSX.Element {
     }, 80)
     return () => window.clearTimeout(timer)
   }, [focusTurn, activeSessionId, chat?.loaded, setFocusTurn, messages.length])
+
+  // 执行记录定位：滚到对应助手消息并短暂高亮。与检索跳转分开，检索落到整轮起点，
+  // 执行记录对应的是助手那一轮回复；同样只消费一次，读不到就放弃并清空。
+  const [executionAnchor, setExecutionAnchor] = useAtom(executionAnchorAtom)
+  useEffect(() => {
+    if (!executionAnchor) return
+    if (!activeSessionId || !chat?.loaded) return
+    const target = executionAnchor
+    const timer = window.setTimeout(() => {
+      const root = scrollRef.current ?? document
+      const element =
+        root.querySelector<HTMLElement>(`.message.assistant[data-turn-id="${CSS.escape(target)}"]`) ??
+        root.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(target)}"]`)
+      if (element) {
+        element.scrollIntoView({ block: 'center', behavior: 'smooth' })
+        element.classList.remove('turn-focus')
+        void element.offsetWidth
+        element.classList.add('turn-focus')
+        window.setTimeout(() => element.classList.remove('turn-focus'), 1600)
+        setExecutionAnchor(null)
+      }
+    }, 80)
+    return () => window.clearTimeout(timer)
+  }, [executionAnchor, activeSessionId, chat?.loaded, messages.length, setExecutionAnchor])
 
   // Load the MCP snapshot once; later changes arrive through the shared atom.
   useEffect(() => {
@@ -1660,7 +1686,8 @@ export function ChatView(): React.JSX.Element {
     function renderMessageActions(message: ChatMessage): React.JSX.Element {
       const busy = status === 'streaming'
       const canQuote = message.text.trim().length > 0
-      const promptRun = window.nioma.agent?.inspectPrompt && message.role === 'user' && message.turnId &&
+      const timelineEnabled = typeof window.nioma.agent?.getExecutionTimeline === 'function'
+      const executionRun = timelineEnabled && message.role === 'assistant' && message.turnId &&
         !message.turnId.startsWith('pending-') && activeSessionId
         ? { sessionId: activeSessionId, runId: message.turnId } : null
       const copyLabel =
@@ -1672,10 +1699,10 @@ export function ChatView(): React.JSX.Element {
 
       return (
         <div className="message-actions">
-          {promptRun ? (
-            <Button variant="ghost" className="inspect-prompt"
-              onClick={() => setInspected(promptRun)}>
-              查看提示词
+          {executionRun ? (
+            <Button variant="ghost" className="inspect-prompt execution-details-entry"
+              onClick={() => setExecutionDetails(executionRun)}>
+              执行详情
             </Button>
           ) : null}
           <Tooltip label={copyLabel}>
@@ -1922,8 +1949,13 @@ export function ChatView(): React.JSX.Element {
       className="chat"
       data-state={messageState}
     >
-      {inspected && inspected.sessionId === activeSessionId && (
-        <PromptInspector {...inspected} close={() => setInspected(null)} />
+      {executionDetails && executionDetails.sessionId === activeSessionId && (
+        <ExecutionDetails
+          key={`${executionDetails.sessionId}:${executionDetails.runId}`}
+          sessionId={executionDetails.sessionId}
+          runId={executionDetails.runId}
+          close={() => setExecutionDetails(null)}
+        />
       )}
       <header className="chat-header">
         <div className="chat-heading">

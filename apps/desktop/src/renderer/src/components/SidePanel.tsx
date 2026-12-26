@@ -72,6 +72,7 @@ import { FilesTab } from './FilesTab'
 import { FilesSourceSwitch } from './FilesSourceSwitch'
 import { ProjectSkills } from './ProjectSkills'
 import { ShellPanel } from './ShellPanel'
+import { ExecutionDetailsPanel } from './ExecutionDetailsPanel'
 import { PagePanel } from './PagePanel'
 import { ConversationFiles } from './ConversationFiles'
 import { FileIcon } from './FileIcon'
@@ -102,18 +103,20 @@ const TABS: Array<{ id: SidePanelTab; label: string }> = [
   { id: 'todos', label: '待办' },
   /** 页面：内置浏览器，Chat 也能看网页；原生视图在 DOM 之上，这里只挖洞。 */
   { id: 'page', label: '页面' },
+  /** 执行详情：本会话各轮执行记录的索引，点开看详情或定位回对应对话消息。 */
+  { id: 'execution', label: '执行详情' },
 ]
 
 /**
  * 只在 Agent 模式出现的 Tab。
  *
  * 技能：Chat 不注入技能目录，项目技能配置只对 Agent 会话有意义。
- * 执行记录：按命令分条展示 Agent 跑过什么（只读，不接受输入，
- * 叫成终端会让人以为能跑 vim）。
+ * 命令记录：按命令分条展示 Agent 跑过什么（只读，不接受输入，
+ * 叫成终端会让人以为能跑 vim；叫「命令记录」以区别于设置里的「执行详情」）。
  */
 const AGENT_TABS: Array<{ id: SidePanelTab; label: string }> = [
   { id: 'skills', label: '技能' },
-  { id: 'shell', label: '执行记录' },
+  { id: 'shell', label: '命令记录' },
 ]
 
 export function SidePanel(): React.JSX.Element | null {
@@ -460,6 +463,11 @@ export function SidePanel(): React.JSX.Element | null {
         {!activePreview && activeTab === 'shell' ? (
           <div className="side-pane">
             <ShellPanel />
+          </div>
+        ) : null}
+        {!activePreview && activeTab === 'execution' ? (
+          <div className="side-pane">
+            <ExecutionDetailsPanel />
           </div>
         ) : null}
         {/* 只在激活时挂载：原生视图不认 CSS，切走必须卸载才能隐藏。 */}
