@@ -567,8 +567,8 @@ async function runNavigationSuite(options: Options): Promise<Record<string, unkn
         app = launched.app
         const page = launched.page
         const shellMs = performance.now() - t0
-        const listCount = await page.locator('.project-list > li').count()
-        const domNodes = await page.locator('.projects').first().evaluate((el) => el.querySelectorAll('*').length)
+        const listCount = await page.locator('.session-groups .project-list > li').count()
+        const domNodes = await page.locator('.session-groups').last().evaluate((el) => el.querySelectorAll('*').length)
         const scroll = await page.locator('.session-groups').first().evaluate((el) => {
           const t = performance.now()
           el.scrollTop = el.scrollHeight
@@ -576,7 +576,7 @@ async function runNavigationSuite(options: Options): Promise<Record<string, unkn
           return new Promise<number>((resolve) => requestAnimationFrame(() => resolve(performance.now() - t)))
         })
         await page.waitForTimeout(80)
-        const afterScrollRows = await page.locator('.project-list > li').count()
+        const afterScrollRows = await page.locator('.session-groups .project-list > li').count()
         samples.push({
           shellMs: round(shellMs),
           sessionCount: count,
