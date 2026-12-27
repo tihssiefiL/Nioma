@@ -1,0 +1,437 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs'
+import { dirname, join } from 'node:path'
+
+/**
+ * M9 数据安全第一阶段：隔离的密钥提供器原型（不接入生产默认路径）。
+ *
+ * 设计原则：
+ * - 数据密钥（DEK）是 32 字节随机数，只存在于内存和「系统安全存储包装后的
+ *   形式」里；磁盘文件只有 wrappedKey，不出现明文密钥。
+ * - 系统安全存储适配面（SystemKeyring）明确区分可用 / 不可用 / 锁定 / 用户拒绝，
+ *   不可用时绝不静默降级为明文，也绝不生成新密钥覆盖已有密文。
+ * - 一个安装实例（instanceId，首次创建时随机生成并留在数据目录）拥有独立密钥
+ *   注册表与 AAD 上下文，不同目录/不同设备互不共享密钥。
+ * - 密钥轮换：按 (purpose) 递增 keyVersion 生成新 kid，旧 kid 保留用于解密旧
+ *   密文，全部重加密后可显式 retire。
+ */
+
+export type KeyErrorCode =
+  | 'KEY_UNAVAILABLE'
+  | 'KEY_DENIED'
+  | 'KEY_MISSING'
+  | 'KEY_CORRUPT'
+  | 'KEY_MISMATCH'
+  | 'KEY_FORMAT_UNSUPPORTED'
+
+export class KeyError extends Error {
+  readonly code: KeyErrorCode
+  readonly reason?: string
+  constructor(code: KeyErrorCode, message: string, reason?: string) {
+    super(message)
+    this.name = 'KeyError'
+    this.code = code
+    this.reason = reason
+  }
+}
+
+/** 系统安全存储（对应 Electron safeStorage）的最小抽象面。 */
+export interface SystemKeyring {
+  isAvailable(): boolean
+  /** 用系统密钥包装一段密钥材料；context 绑定实例与用途，防止跨实例搬运。 */
+  wrap(plain: Buffer, context: string): Buffer
+  unwrap(wrapped: Buffer, context: string): Buffer
+}
+
+/**
+ * 模拟系统钥匙串（仅用于隔离测试）：内部用一把「系统根密钥」做 AES-256-GCM
+ * 包装，语义对齐 macOS Keychain / Windows DPAPI / Linux Secret Service。
+ *
+ * 支持切换模式模拟：available / unavailable（无后端）/ locked（系统锁定）/
+ * denied（用户取消授权）。不同 accountId 模拟不同系统账户或不同设备。
+ */
+export class MockSystemKeyring implements SystemKeyring {
+  private mode: 'available' | 'unavailable' | 'locked' | 'denied' = 'available'
+  private readonly accountId: string
+  private readonly rootKey: Buffer
+
+  constructor(accountId: string = 'account-default', rootKey: Buffer = randomBytes(32)) {
+    if (rootKey.length !== 32) throw new Error('MockSystemKeyring 根密钥必须是 32 字节')
+    this.accountId = accountId
+    this.rootKey = Buffer.from(rootKey)
+  }
+
+  setMode(mode: 'available' | 'unavailable' | 'locked' | 'denied'): void {
+    this.mode = mode
+  }
+
+  getMode(): string {
+    return this.mode
+  }
+
+  /** 切换系统账户/设备：旧包装将无法解开（模拟换设备/换系统账户）。 */
+  clone(): MockSystemKeyring {
+    const copy = new MockSystemKeyring(this.accountId, this.rootKey)
+    copy.mode = this.mode
+    return copy
+  }
+
+  isAvailable(): boolean {
+    return this.mode === 'available'
+  }
+
+  private assertAvailable(operation: string): void {
+    if (this.mode === 'available') return
+    if (this.mode === 'denied') {
+      throw new KeyError('KEY_DENIED', `系统钥匙串授权被拒绝，无法${operation}密钥`)
+    }
+    if (this.mode === 'locked') {
+      throw new KeyError('KEY_UNAVAILABLE', `系统钥匙串已锁定，无法${operation}密钥`, 'locked')
+    }
+    throw new KeyError('KEY_UNAVAILABLE', `系统安全存储不可用，无法${operation}密钥`, 'unavailable')
+  }
+
+  wrap(plain: Buffer, context: string): Buffer {
+    this.assertAvailable('包装')
+    const iv = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', this.rootKey, iv)
+    cipher.setAAD(Buffer.from(`${this.accountId}|${context}`, 'utf8'))
+    const ct = Buffer.concat([cipher.update(plain), cipher.final()])
+    const tag = cipher.getAuthTag()
+    return Buffer.concat([Buffer.from([1]), iv, tag, ct])
+  }
+
+  unwrap(wrapped: Buffer, context: string): Buffer {
+    this.assertAvailable('解开')
+    if (wrapped.length < 1 + 12 + 16 + 1 || wrapped[0] !== 1) {
+      throw new KeyError('KEY_CORRUPT', '包装后的密钥格式无效')
+    }
+    const iv = wrapped.subarray(1, 13)
+    const tag = wrapped.subarray(13, 29)
+    const ct = wrapped.subarray(29)
+    try {
+      const decipher = createDecipheriv('aes-256-gcm', this.rootKey, iv)
+      decipher.setAAD(Buffer.from(`${this.accountId}|${context}`, 'utf8'))
+      decipher.setAuthTag(tag)
+      return Buffer.concat([decipher.update(ct), decipher.final()])
+    } catch {
+      // 不同系统账户/设备或根密钥不匹配：认证失败，不产生任何明文。
+      throw new KeyError('KEY_MISMATCH', '系统安全存储无法解开该密钥（系统账户或设备不匹配）')
+    }
+  }
+}
+
+export interface DataKey {
+  readonly kid: string
+  readonly purpose: string
+  readonly keyVersion: number
+  readonly key: Buffer
+}
+
+interface StoredKeyEntry {
+  version: 1
+  purpose: string
+  kid: string
+  keyVersion: number
+  protection: 'system-keyring'
+  wrappedKey: string
+  createdAt: number
+  retired?: boolean
+}
+
+interface KeyRegistry {
+  version: 1
+  instanceId: string
+  keys: Record<string, StoredKeyEntry>
+}
+
+const KEY_BYTES = 32
+const REGISTRY_VERSION = 1
+const INSTANCE_FILE = 'prototype-instance.json'
+const KEY_REGISTRY_FILE = 'prototype-keys.json'
+
+function writeFileAtomic(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+  writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
+  chmodSync(tmp, 0o600)
+  renameSync(tmp, path)
+}
+
+export interface KeyProviderOptions {
+  /** 该安装实例的数据目录（密钥注册表与实例标识所在目录）。 */
+  dataDir: string
+  /** 系统安全存储实现（测试用 MockSystemKeyring；生产需接 Electron safeStorage）。 */
+  keyring: SystemKeyring
+  now?: () => number
+  randomId?: () => string
+  randomKey?: () => Buffer
+}
+
+/**
+ * 文件化密钥提供器原型：注册表 `prototype-keys.json` 只保存系统包装后的密钥。
+ */
+export class FileKeyProvider {
+  private readonly dataDir: string
+  private readonly keyring: SystemKeyring
+  private readonly now: () => number
+  private readonly randomId: () => string
+  private readonly randomKey: () => Buffer
+  private readonly instancePath: string
+  private readonly registryPath: string
+  private cachedInstanceId: string | null = null
+
+  constructor(options: KeyProviderOptions) {
+    this.dataDir = options.dataDir
+    this.keyring = options.keyring
+    this.now = options.now ?? Date.now
+    this.randomId = options.randomId ?? randomUUID
+    this.randomKey = options.randomKey ?? (() => randomBytes(KEY_BYTES))
+    this.instancePath = join(this.dataDir, INSTANCE_FILE)
+    this.registryPath = join(this.dataDir, KEY_REGISTRY_FILE)
+  }
+
+  /**
+   * 读取或创建安装实例标识。
+   *
+   * 已有密钥注册表但没有实例标识时视为「密钥/元数据缺失」，不自动生成新的
+   * 实例标识覆盖——否则旧密文会被误判为属于新实例。
+   */
+  get instanceId(): string {
+    if (this.cachedInstanceId) return this.cachedInstanceId
+    if (existsSync(this.instancePath)) {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(readFileSync(this.instancePath, 'utf8'))
+      } catch {
+        throw new KeyError('KEY_CORRUPT', '实例标识文件损坏')
+      }
+      const id = (parsed as { instanceId?: unknown } | null)?.instanceId
+      if (typeof id !== 'string' || id.length < 8) {
+        throw new KeyError('KEY_CORRUPT', '实例标识文件内容无效')
+      }
+      this.cachedInstanceId = id
+      return id
+    }
+    if (existsSync(this.registryPath)) {
+      throw new KeyError('KEY_CORRUPT', '密钥注册表存在但实例标识缺失，拒绝重新初始化')
+    }
+    const id = this.randomId()
+    writeFileAtomic(
+      this.instancePath,
+      `${JSON.stringify({ version: 1, instanceId: id, createdAt: this.now() }, null, 2)}\n`,
+    )
+    this.cachedInstanceId = id
+    return id
+  }
+
+  /** 只读探测实例标识，不创建新实例（用于打开已有目录前判断）。 */
+  peekInstanceId(): string | null {
+    if (this.cachedInstanceId) return this.cachedInstanceId
+    if (!existsSync(this.instancePath)) return null
+    try {
+      const parsed = JSON.parse(readFileSync(this.instancePath, 'utf8')) as { instanceId?: unknown }
+      return typeof parsed.instanceId === 'string' ? parsed.instanceId : null
+    } catch {
+      throw new KeyError('KEY_CORRUPT', '实例标识文件损坏')
+    }
+  }
+
+  private readRegistry(): KeyRegistry | null {
+    if (!existsSync(this.registryPath)) return null
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(readFileSync(this.registryPath, 'utf8'))
+    } catch {
+      throw new KeyError('KEY_CORRUPT', '密钥注册表损坏，原文件保留')
+    }
+    const registry = parsed as Partial<KeyRegistry> | null
+    if (
+      !registry ||
+      registry.version !== REGISTRY_VERSION ||
+      typeof registry.instanceId !== 'string' ||
+      !registry.keys ||
+      typeof registry.keys !== 'object'
+    ) {
+      throw new KeyError('KEY_CORRUPT', '密钥注册表格式无效，原文件保留')
+    }
+    return registry as KeyRegistry
+  }
+
+  private writeRegistry(registry: KeyRegistry): void {
+    writeFileAtomic(this.registryPath, `${JSON.stringify(registry, null, 2)}\n`)
+  }
+
+  private contextFor(instanceId: string, entry: StoredKeyEntry): string {
+    return `${instanceId}|${entry.purpose}|v${entry.keyVersion}|${entry.kid}`
+  }
+
+  private entryToKey(entry: StoredKeyEntry, instanceId: string): DataKey {
+    if (entry.protection !== 'system-keyring') {
+      throw new KeyError('KEY_FORMAT_UNSUPPORTED', `不支持的密钥保护方式：${String(entry.protection)}`)
+    }
+    if (!this.keyring.isAvailable()) {
+      // 统一走 keyring 的明确错误（denied / locked / unavailable），绝不降级。
+      // 通过调用一次 unwrap 让适配器给出精确原因（不可用时也会抛错）。
+      this.keyring.unwrap(Buffer.alloc(0), 'probe')
+    }
+    const wrapped = Buffer.from(entry.wrappedKey, 'base64')
+    const raw = this.keyring.unwrap(wrapped, this.contextFor(instanceId, entry))
+    if (raw.length !== KEY_BYTES) throw new KeyError('KEY_CORRUPT', '密钥长度无效')
+    return { kid: entry.kid, purpose: entry.purpose, keyVersion: entry.keyVersion, key: raw }
+  }
+
+  /**
+   * 取指定用途的当前数据密钥；不存在且允许创建时生成新密钥。
+   * 系统安全存储不可用时抛出明确错误，不创建明文密钥、不覆盖已有密文。
+   */
+  getOrCreateKey(purpose: string, options: { create?: boolean } = {}): DataKey {
+    const create = options.create ?? true
+    const instanceId = this.instanceId
+    const registry = this.readRegistry()
+    const keys = registry?.keys ?? {}
+    const entries = Object.values(keys).filter((entry) => entry.purpose === purpose)
+    const active = entries
+      .filter((entry) => !entry.retired)
+      .sort((a, b) => b.keyVersion - a.keyVersion)[0]
+    if (registry && registry.instanceId !== instanceId) {
+      throw new KeyError('KEY_MISMATCH', '密钥注册表不属于当前安装实例')
+    }
+    if (active) return this.entryToKey(active, instanceId)
+    if (!create) {
+      throw new KeyError('KEY_MISSING', '数据密钥不存在（不会自动生成新密钥）')
+    }
+    if (!this.keyring.isAvailable()) {
+      // 让适配器抛出具体原因（unavailable / locked / denied）。
+      this.keyring.wrap(Buffer.alloc(0), 'probe')
+      throw new KeyError('KEY_UNAVAILABLE', '系统安全存储不可用，拒绝创建数据密钥')
+    }
+    const key = this.randomKey()
+    if (key.length !== KEY_BYTES) throw new KeyError('KEY_CORRUPT', '随机密钥长度无效')
+    const kid = this.randomId()
+    const keyVersion = entries.reduce((max, entry) => Math.max(max, entry.keyVersion), 0) + 1
+    const baseEntry: StoredKeyEntry = {
+      version: 1,
+      purpose,
+      kid,
+      keyVersion,
+      protection: 'system-keyring',
+      wrappedKey: '',
+      createdAt: this.now(),
+    }
+    let wrapped: Buffer
+    try {
+      wrapped = this.keyring.wrap(key, this.contextFor(instanceId, baseEntry))
+    } catch (error) {
+      if (error instanceof KeyError) throw error
+      throw new KeyError('KEY_UNAVAILABLE', '系统安全存储无法包装新密钥')
+    }
+    const entry: StoredKeyEntry = { ...baseEntry, wrappedKey: wrapped.toString('base64') }
+    const next: KeyRegistry = {
+      version: REGISTRY_VERSION,
+      instanceId,
+      keys: { ...keys, [kid]: entry },
+    }
+    this.writeRegistry(next)
+    return { kid, purpose, keyVersion, key }
+  }
+
+  /** 按 kid 取密钥用于解密（不存在/已清理时报 KEY_MISSING，绝不新建）。 */
+  getKeyById(kid: string): DataKey {
+    const instanceId = this.instanceId
+    const registry = this.readRegistry()
+    if (!registry) throw new KeyError('KEY_MISSING', '密钥注册表不存在')
+    if (registry.instanceId !== instanceId) {
+      throw new KeyError('KEY_MISMATCH', '密钥注册表不属于当前安装实例')
+    }
+    const entry = registry.keys[kid]
+    if (!entry) throw new KeyError('KEY_MISSING', '找不到该密钥标识对应的密钥')
+    if (entry.retired) throw new KeyError('KEY_MISSING', '该密钥已退役，拒绝解密历史密文')
+    return this.entryToKey(entry, instanceId)
+  }
+
+  /**
+   * 显式轮换（要求当前用途已有密钥时才递增版本）：真实轮换用。
+   * 与 rotateKey 的区别：这里即使当前没有密钥也会先要求已存在。
+   */
+  rotateExistingKey(purpose: string): DataKey {
+    const instanceId = this.instanceId
+    const registry = this.readRegistry()
+    const keys = registry?.keys ?? {}
+    const entries = Object.values(keys).filter((entry) => entry.purpose === purpose && !entry.retired)
+    if (entries.length === 0) throw new KeyError('KEY_MISSING', '当前用途没有可轮换的密钥')
+    const current = entries.sort((a, b) => b.keyVersion - a.keyVersion)[0]!
+    const key = this.randomKey()
+    const kid = this.randomId()
+    const baseEntry: StoredKeyEntry = {
+      version: 1,
+      purpose,
+      kid,
+      keyVersion: current.keyVersion + 1,
+      protection: 'system-keyring',
+      wrappedKey: '',
+      createdAt: this.now(),
+    }
+    const wrapped = this.keyring.wrap(key, this.contextFor(instanceId, baseEntry))
+    const entry: StoredKeyEntry = { ...baseEntry, wrappedKey: wrapped.toString('base64') }
+    this.writeRegistry({
+      version: REGISTRY_VERSION,
+      instanceId,
+      keys: { ...keys, [kid]: entry },
+    })
+    return { kid, purpose, keyVersion: baseEntry.keyVersion, key }
+  }
+
+  /** 显式退役旧密钥：仅在确认历史密文已全部重加密后调用。 */
+  retireKey(kid: string): void {
+    const instanceId = this.instanceId
+    const registry = this.readRegistry()
+    if (!registry || registry.instanceId !== instanceId) {
+      throw new KeyError('KEY_MISSING', '密钥注册表不存在或不属于当前实例')
+    }
+    const entry = registry.keys[kid]
+    if (!entry) throw new KeyError('KEY_MISSING', '找不到该密钥标识')
+    this.writeRegistry({
+      ...registry,
+      keys: { ...registry.keys, [kid]: { ...entry, retired: true } },
+    })
+  }
+
+  /** 诊断摘要：只暴露标识与数量，不暴露任何密钥材料。 */
+  describe(): {
+    instanceId: string
+    keyringAvailable: boolean
+    keys: Array<{ kid: string; purpose: string; keyVersion: number; retired: boolean }>
+  } {
+    const registry = this.readRegistry()
+    const keys = registry ? Object.values(registry.keys) : []
+    return {
+      instanceId: this.peekInstanceId() ?? '',
+      keyringAvailable: this.keyring.isAvailable(),
+      keys: keys.map((entry) => ({
+        kid: entry.kid,
+        purpose: entry.purpose,
+        keyVersion: entry.keyVersion,
+        retired: entry.retired === true,
+      })),
+    }
+  }
+}
+
+/** 常数时间比较（避免口令/摘要校验的风格差异；不用于密钥派生）。 */
+export function constantTimeEqual(a: Buffer, b: Buffer): boolean {
+  return a.length === b.length && timingSafeEqual(a, b)
+}

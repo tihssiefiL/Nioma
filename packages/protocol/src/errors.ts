@@ -337,6 +337,35 @@ export const ERROR_CODES = {
   LIBRARY_RUN_DUPLICATE: '该任务正在启动，请稍候',
   /** 启动请求缺少 taskId/requestId。 */
   LIBRARY_RUN_INVALID: '任务启动请求无效',
+  // 数据安全（M9 第一阶段：加密、密钥管理、迁移、备份恢复的错误语义）
+  /** 系统安全存储（钥匙串 / DPAPI / 密钥环）暂不可用或已锁定；原数据保留。 */
+  STORAGE_KEY_UNAVAILABLE: '系统安全存储暂不可用，已保留原数据；解锁后请重试',
+  /** 用户取消了系统钥匙串授权；原数据保留，可稍后重试。 */
+  STORAGE_UNLOCK_CANCELLED: '已取消解锁，原数据仍保留在本地',
+  /** 已有加密数据但找不到对应密钥；不会自动生成新密钥覆盖。 */
+  STORAGE_KEY_MISSING: '找不到解密密钥，原数据已保留；请恢复密钥或从备份恢复',
+  /** 密钥或数据格式校验失败（损坏 / 被篡改 / 与当前实例不匹配）。 */
+  STORAGE_INTEGRITY_FAILED: '数据完整性校验失败，原数据已保留，请检查备份或重试',
+  /** 数据或加密格式版本高于当前应用支持范围。 */
+  STORAGE_FORMAT_UNSUPPORTED: '数据格式版本不受支持，已停止操作并保留原数据',
+  /** 数据库文件损坏或无法打开。 */
+  STORAGE_DB_CORRUPT: '数据库文件损坏或无法打开，原文件已保留',
+  /** 数据迁移中断（应用退出 / 崩溃 / 用户取消），可安全续跑。 */
+  STORAGE_MIGRATION_INTERRUPTED: '数据迁移被中断，原数据未改动，可安全重试续跑',
+  /** 数据迁移失败；原始明文数据保持不变。 */
+  STORAGE_MIGRATION_FAILED: '数据迁移失败，原始数据已保留',
+  /** 备份版本不受当前应用支持。 */
+  STORAGE_BACKUP_VERSION_UNSUPPORTED: '备份文件版本不受支持，未做任何修改',
+  /** 恢复凭据（口令）错误或备份文件损坏。 */
+  STORAGE_BACKUP_CREDENTIAL_INVALID: '恢复凭据错误或备份文件已损坏，原数据未改动',
+  /** 磁盘空间不足，无法完成迁移或恢复。 */
+  STORAGE_DISK_FULL: '磁盘空间不足，已中止操作并保留原数据',
+  /** 恢复目标已有数据，拒绝覆盖。 */
+  STORAGE_RESTORE_CONFLICT: '目标目录已有数据，已拒绝覆盖；请选择空目录或先备份',
+  /** 恢复失败；原有安装数据保持不变。 */
+  STORAGE_RESTORE_FAILED: '恢复失败，原有数据未改动',
+  /** 恢复完成后需要用户重新填写或授权凭据（API Key / 远程配对 / MCP 配置）。 */
+  STORAGE_REAUTH_REQUIRED: '已恢复数据；API Key 与远程配对等凭据需要重新填写或授权',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES
