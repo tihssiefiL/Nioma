@@ -17,6 +17,80 @@ import { FileKeyProvider, KeyError, type DataKey, type SystemKeyring } from './k
 export const SAFE_STORAGE_WRAP_VERSION = 1
 export const BUSINESS_STORAGE_KEY_PURPOSE = 'storage'
 export const BUSINESS_STORAGE_KEY_NAMESPACE = 'storage'
+/**
+ * 各业务用途使用独立的 purpose（同一安装实例下互不复用密钥材料）：
+ * 会话事件 / 项目会话元数据 / 长期记忆 / 文件变更备份。
+ */
+export const BUSINESS_KEY_PURPOSES = {
+  sessionEvents: 'session-events',
+  sessionMeta: 'session-meta',
+  memory: 'memory',
+  changeBackups: 'change-backups',
+} as const
+
+export interface SystemKeyringCapability {
+  available: boolean
+  backend: string
+  code: 'OK' | 'KEY_UNAVAILABLE' | 'KEY_DENIED' | 'PROBE_FAILED'
+  retryable: boolean
+  /** 面向用户/诊断的非敏感提示：不会自动降级明文或重新生成密钥。 */
+  guidance: string
+  platform: string
+}
+
+/**
+ * 系统安全存储能力探测（只读，不写钥匙串、不生成/读取任何密钥）：
+ * 区分暂时不可用（可重试：解锁钥匙串/授权后重试）与永久拒绝，
+ * 明确不会自动降级为明文存储，也不会在密钥不可用时自动重新生成密钥。
+ */
+export function probeSystemKeyringCapability(options: {
+  protection: SafeStorageAdapter
+  platform?: NodeJS.Platform
+}): SystemKeyringCapability {
+  const platform = options.platform ?? process.platform
+  try {
+    const probe = probeSafeStorageProtection(options.protection, platform)
+    if (probe.available) {
+      return {
+        available: true,
+        backend: probe.backend,
+        code: 'OK',
+        retryable: false,
+        guidance: '系统安全存储可用',
+        platform,
+      }
+    }
+    return {
+      available: false,
+      backend: probe.backend,
+      code: 'KEY_UNAVAILABLE',
+      retryable: true,
+      guidance:
+        '系统安全存储暂时不可用（例如钥匙串已锁定或 Secret Service 未启动）；请解锁/授权后重试。不会自动降级明文，也不会重新生成密钥覆盖旧密文。',
+      platform,
+    }
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error)
+    if (/denied|cancel|拒绝|取消/i.test(text)) {
+      return {
+        available: false,
+        backend: 'unknown',
+        code: 'KEY_DENIED',
+        retryable: true,
+        guidance: '用户拒绝了系统安全存储访问授权；确认授权后重试，不会降级明文或重新生成密钥。',
+        platform,
+      }
+    }
+    return {
+      available: false,
+      backend: 'unknown',
+      code: 'PROBE_FAILED',
+      retryable: true,
+      guidance: `系统安全存储能力探测失败（${text.slice(0, 120)}）；不会降级明文或重新生成密钥。`,
+      platform,
+    }
+  }
+}
 const MAX_CONTEXT_LENGTH = 512
 
 export interface SafeStorageKeyringOptions {

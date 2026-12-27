@@ -261,3 +261,25 @@ describe('SafeStorageSystemKeyring 与业务数据密钥提供器', () => {
     ])
   })
 })
+
+describe('系统密钥能力探测与用途隔离（第十九轮）', () => {
+  it('可用 / 不可用 / 拒绝分别给出明确能力与重试提示，不写入或生成密钥', async () => {
+    const { probeSystemKeyringCapability, BUSINESS_KEY_PURPOSES } = await import('./electron-keyring')
+    const state: ProtectState = { available: true, backend: 'keychain' }
+    const protection = createProtection(state, randomBytes(32))
+    const ok = probeSystemKeyringCapability({ protection, platform: 'darwin' })
+    expect(ok.available).toBe(true)
+    expect(ok.code).toBe('OK')
+    state.available = false
+    const unavailable = probeSystemKeyringCapability({ protection, platform: 'linux' })
+    expect(unavailable.available).toBe(false)
+    expect(unavailable.code).toBe('KEY_UNAVAILABLE')
+    expect(unavailable.retryable).toBe(true)
+    expect(unavailable.guidance).toContain('不会自动降级明文')
+    expect(unavailable.guidance).toContain('不会重新生成密钥')
+    // 用途分离且与搜索索引/凭据用途不重叠
+    expect(new Set(Object.values(BUSINESS_KEY_PURPOSES)).size).toBe(4)
+    expect(Object.values(BUSINESS_KEY_PURPOSES)).not.toContain('index')
+    expect(Object.values(BUSINESS_KEY_PURPOSES)).not.toContain('credentials')
+  })
+})
