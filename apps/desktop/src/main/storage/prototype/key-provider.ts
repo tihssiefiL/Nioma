@@ -179,6 +179,12 @@ export interface KeyProviderOptions {
   now?: () => number
   randomId?: () => string
   randomKey?: () => Buffer
+  /**
+   * 文件命名空间：不同用途/安装使用独立实例标识与密钥注册表文件，
+   * 避免与生产凭据（secret-keys.json）或搜索索引密钥混用。
+   * 默认 prototype（兼容既有测试/原型）。
+   */
+  namespace?: string
 }
 
 /**
@@ -200,8 +206,14 @@ export class FileKeyProvider {
     this.now = options.now ?? Date.now
     this.randomId = options.randomId ?? randomUUID
     this.randomKey = options.randomKey ?? (() => randomBytes(KEY_BYTES))
-    this.instancePath = join(this.dataDir, INSTANCE_FILE)
-    this.registryPath = join(this.dataDir, KEY_REGISTRY_FILE)
+    const namespace = options.namespace ?? 'prototype'
+    if (!/^[a-z0-9-]{1,32}$/.test(namespace)) {
+      throw new Error('密钥命名空间名称无效')
+    }
+    const instanceFile = namespace === 'prototype' ? INSTANCE_FILE : `${namespace}-instance.json`
+    const registryFile = namespace === 'prototype' ? KEY_REGISTRY_FILE : `${namespace}-keys.json`
+    this.instancePath = join(this.dataDir, instanceFile)
+    this.registryPath = join(this.dataDir, registryFile)
   }
 
   /**
@@ -236,6 +248,28 @@ export class FileKeyProvider {
     )
     this.cachedInstanceId = id
     return id
+  }
+
+  /**
+   * 只读探测密钥目录的现状（不创建实例文件、不读取/解密密钥材料）。
+   * 用于区分「真正首次安装」与「已有密钥但数据目录缺失/丢失」。
+   */
+  peekPresence(): {
+    instanceFile: boolean
+    registryFile: boolean
+    keyCount: number | null
+  } {
+    const instanceFile = existsSync(this.instancePath)
+    const registryFile = existsSync(this.registryPath)
+    let keyCount: number | null = null
+    if (registryFile) {
+      try {
+        keyCount = Object.keys(this.readRegistry()?.keys ?? {}).length
+      } catch {
+        keyCount = null
+      }
+    }
+    return { instanceFile, registryFile, keyCount }
   }
 
   /** 只读探测实例标识，不创建新实例（用于打开已有目录前判断）。 */
