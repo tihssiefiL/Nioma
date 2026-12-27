@@ -369,8 +369,9 @@ export function ChatView(): React.JSX.Element {
   const lastAnchorRef = useRef<{ messageId: string; offset: number; index: number } | null>(null)
   const lastPersistedAnchorRef = useRef<string>('')
   const scrollRafRef = useRef<number | null>(null)
-  /** 程序化 scrollTop 校正后的那次 scroll 事件不回写锚点/窗口，避免自触发覆盖锚点。 */
-  const skipScrollSyncRef = useRef<number | null>(null)
+  /** 程序化 scrollTop 校正期间忽略随之而来的 scroll 事件，避免多步重排中间态回写锚点。 */
+  const suppressScrollSyncRef = useRef(false)
+  const suppressScrollRafRef = useRef<number | null>(null)
   const measuredVersionRef = useRef(heightVersion)
   const lastLayoutVersionRef = useRef(layoutVersion)
   const restoreDiagnosticsRef = useRef<{
@@ -1124,6 +1125,7 @@ export function ChatView(): React.JSX.Element {
     () => () => {
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
       if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
+      if (suppressScrollRafRef.current !== null) cancelAnimationFrame(suppressScrollRafRef.current)
       // 关掉对话区（切视图、退出）时把最后一段滚动位置落盘。
       flushScroll()
     },
@@ -1356,7 +1358,15 @@ export function ChatView(): React.JSX.Element {
     const clamped = Math.max(0, Math.min(next, max))
     if (Math.abs(clamped - element.scrollTop) < 0.5) return
     element.scrollTop = clamped
-    skipScrollSyncRef.current = element.scrollTop
+    suppressScrollSyncRef.current = true
+    if (suppressScrollRafRef.current !== null) cancelAnimationFrame(suppressScrollRafRef.current)
+    // scroll 事件在下一帧渲染步骤派发；跨两帧再恢复，覆盖连续重排/测量产生的多步校正。
+    suppressScrollRafRef.current = requestAnimationFrame(() => {
+      suppressScrollRafRef.current = requestAnimationFrame(() => {
+        suppressScrollRafRef.current = null
+        suppressScrollSyncRef.current = false
+      })
+    })
   }
 
   /**
@@ -1367,11 +1377,7 @@ export function ChatView(): React.JSX.Element {
     const element = scrollRef.current
     const sessionId = activeSessionIdRef.current
     if (!element || !sessionId) return
-    if (skipScrollSyncRef.current !== null) {
-      const expected = skipScrollSyncRef.current
-      skipScrollSyncRef.current = null
-      if (Math.abs(element.scrollTop - expected) < 1) return
-    }
+    if (suppressScrollSyncRef.current) return
     const nearBottom = isNearBottom(element.scrollTop, element.scrollHeight, element.clientHeight)
     if (followOutputRef.current !== nearBottom) {
       followOutputRef.current = nearBottom
