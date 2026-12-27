@@ -27,12 +27,16 @@ import {
   readPollStats,
   readProcessMetrics,
   readRenderMetrics,
+  readRenderedMessages,
+  readAgentResources,
+  readRendererCdpMetrics,
   summarize,
   writeSyntheticSessionLog,
   type BenchEnvironment,
   type MockProvider,
   type MockStreamContext,
 } from './lib/desktop-benchmark'
+import { sessionMarker, verifyFinalText, verifySessionTranscript } from './lib/benchmark-assertions'
 
 const ENTRY = resolve('apps/desktop/out/main/index.js')
 const DEFAULT_OUT = resolve('../Nioma-doc/research/desktop-performance/round13')
@@ -45,6 +49,15 @@ interface CliOptions {
   label: string
   durationSec: number
   scenarios: string[] | null
+}
+
+function parseDurationSeconds(raw: string): number {
+  const match = /^(\d+(?:\.\d+)?)([smh]?)$/i.exec(raw.trim())
+  if (!match) return 30
+  const value = Number(match[1])
+  const unit = (match[2] ?? 's').toLowerCase()
+  const seconds = unit === 'h' ? value * 3600 : unit === 'm' ? value * 60 : value
+  return Number.isFinite(seconds) ? Math.max(5, seconds) : 30
 }
 
 function parseArgs(argv: string[]): CliOptions {
@@ -70,7 +83,7 @@ function parseArgs(argv: string[]): CliOptions {
     else if (arg.startsWith('--sizes=') || arg === '--sizes') options.sizes = (arg.includes('=') ? arg.split('=')[1]! : next()).split(',').map((value) => Number(value.trim())).filter((value) => value > 0)
     else if (arg.startsWith('--out=') || arg === '--out') options.out = arg.includes('=') ? arg.slice('--out='.length) : next()
     else if (arg.startsWith('--label=') || arg === '--label') options.label = arg.includes('=') ? arg.slice('--label='.length) : next()
-    else if (arg.startsWith('--duration=') || arg === '--duration') options.durationSec = Math.max(5, Number(arg.includes('=') ? arg.split('=')[1] : next()) || 30)
+    else if (arg.startsWith('--duration=') || arg === '--duration') options.durationSec = parseDurationSeconds(arg.includes('=') ? arg.split('=')[1]! : next())
     else if (arg.startsWith('--scenarios=') || arg === '--scenarios') options.scenarios = (arg.includes('=') ? arg.split('=')[1]! : next()).split(',').map((value) => value.trim()).filter(Boolean)
   }
   return options
@@ -169,17 +182,36 @@ async function sendPrompt(page: Page, prompt: string, marker: string, timeout = 
   const before = await page.locator('.message.assistant').count()
   await page.locator('.composer textarea').fill(prompt)
   await page.locator('.composer-send').click({ timeout: 10_000 })
-  await page.waitForFunction(
-    ({ prev, expected }) => {
-      const nodes = [...document.querySelectorAll('.message.assistant .message-text')]
-      if (nodes.length <= prev) return false
-      const text = nodes[nodes.length - 1]?.textContent ?? ''
-      const state = document.querySelector('.chat')?.getAttribute('data-state') ?? ''
-      return text.includes(expected) && !state.includes(':streaming')
-    },
-    { prev: before, expected: marker },
-    { timeout },
-  )
+  try {
+    await page.waitForFunction(
+      ({ prev, expected }) => {
+        const nodes = [...document.querySelectorAll('.message.assistant .message-text')]
+        // 有界历史窗口会随新消息回收最旧消息，节点数量不一定增加；
+        // 改为要求「最后一条助手消息包含目标标记」且窗口至少不减少。
+        if (nodes.length < Math.min(prev, 1)) return false
+        const text = nodes[nodes.length - 1]?.textContent ?? ''
+        const state = document.querySelector('.chat')?.getAttribute('data-state') ?? ''
+        return text.includes(expected) && !state.includes(':streaming')
+      },
+      { prev: before, expected: marker },
+      { timeout },
+    )
+  } catch (error) {
+    const diag = await page.evaluate(() => ({
+      assistantCount: document.querySelectorAll('.message.assistant').length,
+      lastTexts: [...document.querySelectorAll('.message.assistant .message-text')].slice(-3).map((node) => node.textContent),
+      streaming: (document.querySelector('.chat')?.getAttribute('data-state') ?? '').includes(':streaming'),
+      error: document.querySelector('.alert.error')?.textContent ?? null,
+      textarea: document.querySelector<HTMLTextAreaElement>('.composer textarea')?.value ?? null,
+      mounted: document.querySelectorAll('.message[data-message-id]').length,
+      win: (window as unknown as { __benchHistoryWindow?: unknown }).__benchHistoryWindow,
+    }))
+    console.log(
+      '[sendPrompt timeout]',
+      JSON.stringify({ before, ...diag, lastTexts: diag.lastTexts.map((text) => (text ?? '').slice(0, 40)) }),
+    )
+    throw error
+  }
 }
 
 interface RendererCollector {
@@ -484,7 +516,6 @@ async function runStartup(options: CliOptions): Promise<Record<string, unknown>>
           mainRssMB: round(proc.mainRss / 1024 / 1024, 2),
           rendererRssMB: round(proc.rendererRss / 1024 / 1024, 2),
         utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
-          utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
           rendererCpuPercent: proc.rendererCpuPercent,
         })
       } finally {
@@ -506,18 +537,35 @@ async function runStartup(options: CliOptions): Promise<Record<string, unknown>>
 // Chat long-session
 // ---------------------------------------------------------------------------
 
+async function waitForHistoryRestore(page: Page, sessionId: string, total: number, timeout = 60_000): Promise<void> {
+  await page.waitForFunction(
+    ({ id, expected }) => {
+      const w = (window as unknown as { __benchHistoryWindow?: { total?: number } }).__benchHistoryWindow
+      const restored = (window as unknown as { __benchScrollRestore?: { sessionId?: string; ok?: boolean } }).__benchScrollRestore
+      return Boolean(w && w.total === expected && restored && restored.sessionId === id)
+    },
+    { id: sessionId, expected: total },
+    { timeout },
+  )
+}
+
+async function readScrollRestore(page: Page): Promise<unknown> {
+  return page.evaluate(() => (window as unknown as { __benchScrollRestore?: unknown }).__benchScrollRestore ?? null)
+}
+
 async function runChat(options: CliOptions, provider: MockProvider): Promise<Record<string, unknown>> {
   const results: Record<string, unknown> = {}
   for (const messageCount of options.sizes) {
     const samples: Array<Record<string, unknown>> = []
     for (let sample = 0; sample < options.samples; sample += 1) {
       const turns = Math.floor(messageCount / 2)
+      const sessionId = `bench-long-${messageCount}`
       const env = createBenchEnvironment({
         prefix: `bench-chat-${messageCount}`,
         sessions: [
           { id: 'bench-start', title: '起始会话', updatedOffset: 0, turns: 0 },
           {
-            id: `bench-long-${messageCount}`,
+            id: sessionId,
             title: `长会话 ${messageCount}`,
             updatedOffset: 1000,
             turns,
@@ -532,7 +580,7 @@ async function runChat(options: CliOptions, provider: MockProvider): Promise<Rec
         activeSessionId: 'bench-start',
       })
       applyMockChannel(env.home, provider.url)
-      provider.setHandler(({ res, body }) => {
+      provider.setHandler(({ res }) => {
         const write = (delta: Record<string, unknown>, finish: string | null = null): void => {
           res.write(
             `data: ${JSON.stringify({
@@ -564,56 +612,396 @@ async function runChat(options: CliOptions, provider: MockProvider): Promise<Rec
         const loadMs = performance.now() - t0
         await page.waitForTimeout(300)
         const afterOpen = await readRenderMetrics(page)
+        const cdpAfterOpen = await readRendererCdpMetrics(page)
         const procAfter = await readProcessMetrics(app)
         const collect = await collectors.read()
+        const hasBoundedWindow = await page.evaluate(() =>
+          Boolean((window as unknown as { __benchHistoryWindow?: unknown }).__benchHistoryWindow),
+        )
+
+        if (!hasBoundedWindow) {
+          // 旧实现（b06ac73 及之前）没有有界窗口/锚点恢复机制：走兼容测量路径，
+          // 避免把旧实现牵进全量挂载数千条消息的数分钟渲染。仍记录其真实的
+          // 首次打开、重新进入（无记忆滚动）与「有记忆滚动」时的全量挂载行为。
+          const scroll = await scrollMessages(page)
+          const tNew = performance.now()
+          const beforeCount = await page.locator('.message').count()
+          await sendPrompt(page, '新增一条消息', 'CHAT-NEW-END', 20_000)
+          const newMessageMs = performance.now() - tNew
+          await page.waitForTimeout(100)
+          const afterNew = await readRenderMetrics(page)
+          const newCount = await page.locator('.message').count()
+          // 回到底部后切走再回来（无记忆像素位置，旧实现保持 80 条挂载）
+          await page.evaluate(() => {
+            const el = document.querySelector<HTMLElement>('.messages')
+            if (el) el.scrollTop = el.scrollHeight
+          })
+          await page.waitForTimeout(120)
+          await page.locator('.session-name[title*="起始会话"]').first().click()
+          await page.waitForTimeout(150)
+          const tClean = performance.now()
+          await page.locator(`.session-name[title*="长会话 ${messageCount}"]`).first().click()
+          await page.waitForFunction(
+            () =>
+              document.querySelectorAll('.message.assistant .message-text').length > 0 &&
+              !(document.querySelector('.chat')?.getAttribute('data-state') ?? '').includes(':streaming'),
+            undefined,
+            { timeout: 30_000 },
+          )
+          const reenterCleanMs = performance.now() - tClean
+          await page.waitForTimeout(100)
+          const afterReenter = await readRenderMetrics(page)
+          // 有记忆像素位置时旧实现会 setHistoryStart(0) 全量挂载：每个规模只跑一次，
+          // 10000 条规模跳过以避免旧实现全量渲染拖垮基线运行。
+          let rememberedScrollReenter: Record<string, unknown> | null = null
+          if (sample === 0 && messageCount <= 3000) {
+            await page.evaluate(() => {
+              const el = document.querySelector<HTMLElement>('.messages')
+              if (el) el.scrollTop = (el.scrollHeight - el.clientHeight) * 0.3
+            })
+            await page.waitForTimeout(150)
+            await page.locator('.session-name[title*="起始会话"]').first().click()
+            await page.waitForTimeout(150)
+            const tRemembered = performance.now()
+            await page.locator(`.session-name[title*="长会话 ${messageCount}"]`).first().click()
+            await page
+              .waitForFunction(
+                (expected) => document.querySelectorAll('.message[data-message-id]').length >= expected,
+                messageCount,
+                { timeout: 45_000 },
+              )
+              .catch(() => undefined)
+            await page.waitForTimeout(200)
+            const mountedAfter = await readRenderMetrics(page)
+            rememberedScrollReenter = {
+              reenterMs: round(performance.now() - tRemembered),
+              mountedMessages: mountedAfter.mountedMessageIds.length,
+              messages: mountedAfter.messages,
+              domNodes: mountedAfter.domNodes,
+            }
+          }
+          await collectors.stop()
+          await page.locator('.session-name[title*="起始会话"]').first().click()
+          await page.waitForTimeout(150)
+          const afterSwitch = await readRenderMetrics(page)
+          const procEnd = await readProcessMetrics(app)
+          samples.push({
+            messageCount,
+            expectedMessageCount: messageCount,
+            legacyBaseline: true,
+            hasBoundedWindow: false,
+            loadMs: round(loadMs),
+            reenterMs: round(reenterCleanMs),
+            reenterCleanMs: round(reenterCleanMs),
+            rememberedScrollReenter,
+            firstTextMs: collect.firstTextMs === null ? null : round(collect.firstTextMs),
+            domNodesAfterOpen: afterOpen.domNodes,
+            domNodesBeforeOpen: before.domNodes,
+            messages: afterOpen.messages,
+            mountedAfterOpen: afterOpen.mountedMessageIds.length,
+            domNodesAfterReenter: afterReenter.domNodes,
+            mountedAfterReenter: afterReenter.mountedMessageIds.length,
+            mainRssMB: round(procAfter.mainRss / 1024 / 1024, 2),
+            rendererRssMB: round(procAfter.rendererRss / 1024 / 1024, 2),
+            mainRssEndMB: round(procEnd.mainRss / 1024 / 1024, 2),
+            longTasks: collect.longTasks,
+            longTaskTotalMs: round(collect.longTaskTotalMs),
+            longTaskMaxMs: round(collect.longTaskMaxMs),
+            mutations: collect.mutations,
+            childMutations: collect.childMutations,
+            charMutations: collect.charMutations,
+            scrollFrameP50: round(scroll.frameP50),
+            scrollFrameP95: round(scroll.frameP95),
+            scrollFrameMax: round(scroll.frameMax),
+            newMessageMs: round(newMessageMs),
+            newMessageAdded: newCount - beforeCount,
+            afterNewMounted: afterNew.mountedMessageIds.length,
+            afterNewDom: afterNew.domNodes,
+            navJumpMs: null,
+            navJumpRestored: false,
+            backToBottomMs: null,
+            resizeAnchorErrorPx: null,
+            resizeBottomStayedPinned: null,
+            domNodesAfterSwitchAway: afterSwitch.domNodes,
+            messagesAfterSwitchAway: afterSwitch.messages,
+          })
+        } else {
         const scroll = await scrollMessages(page)
-        // 新增一条消息（本地 Mock 短回复）
+
+        // V4：滚动到历史中段 → 切走 → 重新进入，检查锚点恢复与重复进入性能。
+        await page.evaluate(() => {
+          const el = document.querySelector<HTMLElement>('.messages')!
+          el.scrollTop = (el.scrollHeight - el.clientHeight) * 0.45
+        })
+        await page.waitForTimeout(200)
+        const midAnchor = await page.evaluate(() => {
+          const el = document.querySelector<HTMLElement>('.messages')
+          if (!el) return null
+          const box = el.getBoundingClientRect()
+          for (const row of document.querySelectorAll<HTMLElement>('.message[data-message-id]')) {
+            const rect = row.getBoundingClientRect()
+            if (rect.bottom <= box.top + 1) continue
+            if (rect.top >= box.bottom - 1) return null
+            return {
+              id: row.getAttribute('data-message-id'),
+              offset: rect.top - box.top,
+              scrollTop: el.scrollTop,
+            }
+          }
+          return null
+        })
+        await page.locator('.session-name[title*="起始会话"]').first().click()
+        await page.waitForTimeout(200)
+        await page.evaluate(() => {
+          delete (window as unknown as { __benchScrollRestore?: unknown }).__benchScrollRestore
+          const w = window as unknown as { __benchHistoryWindow?: unknown }
+          w.__benchHistoryWindow = null
+        })
+        const tReenter = performance.now()
+        await page.locator(`.session-name[title*="长会话 ${messageCount}"]`).first().click()
+        await waitForHistoryRestore(page, sessionId, messageCount, 60_000)
+        const reenterMs = performance.now() - tReenter
+        await page.waitForTimeout(120)
+        const afterReenter = await readRenderMetrics(page)
+        const restoreMid = await readScrollRestore(page)
+        const midAnchorMounted = midAnchor?.id
+          ? afterReenter.mountedMessageIds.includes(midAnchor.id)
+          : false
+
+        // V6：完整浏览（从当前中段 → 顶部 → 底部），采样峰值挂载/ DOM 与回收结果。
+        const browseTop = await page.evaluate(async () => {
+          const el = document.querySelector<HTMLElement>('.messages')!
+          const frames = () =>
+            new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+          let peakMounted = 0
+          let peakDom = 0
+          const measure = (): void => {
+            peakMounted = Math.max(peakMounted, document.querySelectorAll('.message[data-message-id]').length)
+            peakDom = Math.max(peakDom, document.querySelectorAll('*').length)
+          }
+          const start = el.scrollTop
+          const steps = 40
+          for (let i = 1; i <= steps; i += 1) {
+            el.scrollTop = Math.max(0, start * (1 - i / steps))
+            await frames()
+            measure()
+          }
+          el.scrollTop = 0
+          await frames()
+          await frames()
+          measure()
+          const first = document.querySelector<HTMLElement>('.message[data-message-id]')
+          return {
+            peakMounted,
+            peakDom,
+            mounted: document.querySelectorAll('.message[data-message-id]').length,
+            domNodes: document.querySelectorAll('*').length,
+            firstId: first?.getAttribute('data-message-id') ?? null,
+            firstVisible:
+              first !== null && first.getBoundingClientRect().top < el.getBoundingClientRect().bottom,
+            hiddenLabel: document.querySelector('.history-more-button')?.textContent ?? null,
+          }
+        })
+        const browseBottom = await page.evaluate(async () => {
+          const el = document.querySelector<HTMLElement>('.messages')!
+          const frames = () =>
+            new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+          let peakMounted = 0
+          let peakDom = 0
+          const sample = (): void => {
+            peakMounted = Math.max(peakMounted, document.querySelectorAll('.message[data-message-id]').length)
+            peakDom = Math.max(peakDom, document.querySelectorAll('*').length)
+          }
+          const steps = 40
+          for (let i = 1; i <= steps; i += 1) {
+            const max = el.scrollHeight - el.clientHeight
+            el.scrollTop = max * (i / steps)
+            await frames()
+            sample()
+          }
+          el.scrollTop = el.scrollHeight
+          await frames()
+          await frames()
+          sample()
+          const max = el.scrollHeight - el.clientHeight
+          const rows = [...document.querySelectorAll<HTMLElement>('.message[data-message-id]')]
+          const last = rows[rows.length - 1]
+          return {
+            peakMounted,
+            peakDom,
+            mounted: rows.length,
+            domNodes: document.querySelectorAll('*').length,
+            nearBottom: el.scrollHeight - el.scrollTop - el.clientHeight <= 80,
+            lastId: last?.getAttribute('data-message-id') ?? null,
+            lastVisible: last ? last.getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom + 80 : false,
+          }
+        })
+
+        // 新增一条消息（本地 Mock 短回复）；位于底部时继续跟随且 DOM 有界。
         const t1 = performance.now()
         const beforeCount = await page.locator('.message').count()
         await sendPrompt(page, '新增一条消息', 'CHAT-NEW-END', 20_000)
         const newMessageMs = performance.now() - t1
+        await page.waitForTimeout(120)
         const afterNew = await readRenderMetrics(page)
         const newCount = await page.locator('.message').count()
-        await collectors.stop()
-        // 验证分批历史可加载更早内容（首屏只挂载最近一批；完整数据仍保留在会话日志）
-        const moreButton = page.locator('.history-more-button')
-        const hiddenBefore = (await moreButton.count()) > 0 ? (await moreButton.innerText()) : null
-        let loadEarlierMs: number | null = null
-        let messagesAfterLoadEarlier = afterNew.messages
-        let allLoadedMs: number | null = null
-        if ((await moreButton.count()) > 0) {
-          const tEarlier = performance.now()
-          await moreButton.first().click()
-          await page.waitForTimeout(120)
-          loadEarlierMs = performance.now() - tEarlier
-          messagesAfterLoadEarlier = await page.locator('.message').count()
-          if (messageCount <= 500) {
-            const tAll = performance.now()
-            for (let i = 0; i < 20 && (await moreButton.count()) > 0; i += 1) {
-              await moreButton.first().click()
-              await page.waitForTimeout(40)
-            }
-            allLoadedMs = performance.now() - tAll
+
+        // V13：MessageNav 跳转到未挂载的最早消息，再回到底部。
+        // 旧版本（b06ac73 及之前）没有有界窗口标记；跳转到最早消息会触发全量挂载，
+        // 基线对比时跳过此新能力场景，避免把旧实现拖入数分钟全量渲染。
+        let navJumpMs: number | null = null
+        let navJumpRestored = false
+        let navJumpMountedAfter = 0
+        let backToBottomMs: number | null = null
+        let backToBottomDom = afterNew.domNodes
+        try {
+          if (!hasBoundedWindow) throw new Error('legacy-baseline-skip-nav')
+          await page.locator('.message-nav-trigger').hover({ timeout: 5000 })
+          await page.locator('.message-nav-item').first().waitFor({ timeout: 5000 })
+          const tNav = performance.now()
+          await page.locator('.message-nav-item').first().click({ timeout: 5000 })
+          await page.waitForFunction(
+            (expectedId) => Boolean(document.querySelector(`[data-message-id="${expectedId}"]`)),
+            `u-${sessionId}-t0`,
+            { timeout: 20_000 },
+          )
+          navJumpMs = performance.now() - tNav
+          await page.waitForTimeout(150)
+          navJumpRestored = await page.evaluate((expectedId) => {
+            const el = document.querySelector<HTMLElement>('.messages')
+            const row = document.querySelector<HTMLElement>(`[data-message-id="${expectedId}"]`)
+            if (!el || !row) return false
+            const r = row.getBoundingClientRect()
+            const c = el.getBoundingClientRect()
+            return r.top < c.bottom && r.bottom > c.top
+          }, `u-${sessionId}-t0`)
+          navJumpMountedAfter = await page.evaluate(
+            () => document.querySelectorAll('.message[data-message-id]').length,
+          )
+          const jumpLatest = page.locator('.jump-latest')
+          if ((await jumpLatest.count()) > 0) {
+            const tBottom = performance.now()
+            await jumpLatest.first().click({ timeout: 5000 })
+            await page.waitForFunction(
+              (expectedId) => Boolean(document.querySelector(`[data-message-id="${expectedId}"]`)),
+              `a-${sessionId}-t${turns - 1}`,
+              { timeout: 20_000 },
+            )
+            await page.waitForTimeout(120)
+            backToBottomMs = performance.now() - tBottom
+            backToBottomDom = await page.evaluate(() => document.querySelectorAll('*').length)
           }
+        } catch {
+          navJumpRestored = false
         }
-        const messagesAfterLoadAll = await page.locator('.message').count()
+
+        // V15：窗口尺寸变化后重新测量并保持阅读位置（在中段阅读位置测试，底部的跟随状态另行验证）。
+        let resizeAnchorErrorPx: number | null = null
+        let resizeBottomStayedPinned: boolean | null = null
+        try {
+          if (!hasBoundedWindow) throw new Error('legacy-baseline-skip-resize')
+          await page.evaluate(() => {
+            const el = document.querySelector<HTMLElement>('.messages')!
+            el.scrollTop = (el.scrollHeight - el.clientHeight) * 0.4
+          })
+          await page.waitForTimeout(180)
+          const anchorBefore = await page.evaluate(() => {
+            const el = document.querySelector<HTMLElement>('.messages')
+            if (!el) return null
+            const box = el.getBoundingClientRect()
+            for (const row of document.querySelectorAll<HTMLElement>('.message[data-message-id]')) {
+              const rect = row.getBoundingClientRect()
+              if (rect.bottom <= box.top + 1) continue
+              if (rect.top >= box.bottom - 1) return null
+              return { id: row.getAttribute('data-message-id'), offset: rect.top - box.top }
+            }
+            return null
+          })
+          if (anchorBefore) {
+            await app.evaluate(({ BrowserWindow }) => {
+              const win = BrowserWindow.getAllWindows()[0]
+              if (!win) return
+              const [width, height] = win.getSize()
+              win.setSize(width - 180, height)
+            })
+            await page.waitForTimeout(350)
+            resizeAnchorErrorPx = await page.evaluate(({ id, offset }) => {
+              const el = document.querySelector<HTMLElement>('.messages')
+              const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)
+              if (!el || !row) return null
+              const actual = row.getBoundingClientRect().top - el.getBoundingClientRect().top
+              return Math.round(Math.abs(actual - offset) * 10) / 10
+            }, anchorBefore)
+            await app.evaluate(({ BrowserWindow }) => {
+              const win = BrowserWindow.getAllWindows()[0]
+              if (!win) return
+              const [width, height] = win.getSize()
+              win.setSize(width + 180, height)
+            })
+            await page.waitForTimeout(200)
+            // 滚回底部后改变窗口尺寸：跟随状态应保持在底部。
+            await page.evaluate(() => {
+              const el = document.querySelector<HTMLElement>('.messages')!
+              el.scrollTop = el.scrollHeight
+            })
+            await page.waitForTimeout(180)
+            await app.evaluate(({ BrowserWindow }) => {
+              const win = BrowserWindow.getAllWindows()[0]
+              if (!win) return
+              const [width, height] = win.getSize()
+              win.setSize(width - 120, height)
+            })
+            await page.waitForTimeout(300)
+            resizeBottomStayedPinned = await page.evaluate(() => {
+              const el = document.querySelector<HTMLElement>('.messages')
+              if (!el) return false
+              return el.scrollHeight - el.scrollTop - el.clientHeight <= 80
+            })
+            await app.evaluate(({ BrowserWindow }) => {
+              const win = BrowserWindow.getAllWindows()[0]
+              if (!win) return
+              const [width, height] = win.getSize()
+              win.setSize(width + 120, height)
+            })
+            await page.waitForTimeout(150)
+          }
+        } catch {
+          resizeAnchorErrorPx = null
+        }
+
+        await collectors.stop()
         // 切回起始会话，测量非活动缓存/卸载
         await page.locator('.session-name[title*="起始会话"]').first().click()
         await page.waitForTimeout(250)
         const afterSwitch = await readRenderMetrics(page)
+        const procEnd = await readProcessMetrics(app)
+        const agentResources = await readAgentResources(page)
         samples.push({
           messageCount,
           expectedMessageCount: messageCount,
           loadMs: round(loadMs),
+          reenterMs: round(reenterMs),
+          scrollRestoreMid: restoreMid,
+          midAnchorId: midAnchor?.id ?? null,
+          midAnchorMounted,
           firstTextMs: collect.firstTextMs === null ? null : round(collect.firstTextMs),
           domNodesAfterOpen: afterOpen.domNodes,
           domNodesBeforeOpen: before.domNodes,
           messages: afterOpen.messages,
+          mountedAfterOpen: afterOpen.mountedMessageIds.length,
+          domNodesAfterReenter: afterReenter.domNodes,
+          mountedAfterReenter: afterReenter.mountedMessageIds.length,
+          rendererJsHeapUsedMB: cdpAfterOpen.jsHeapUsed === null ? null : round(cdpAfterOpen.jsHeapUsed / 1024 / 1024, 2),
+          rendererJsHeapTotalMB: cdpAfterOpen.jsHeapTotal === null ? null : round(cdpAfterOpen.jsHeapTotal / 1024 / 1024, 2),
+          rendererDomNodesCdp: cdpAfterOpen.nodes,
           heapUsedAfterMB: afterOpen.heapUsed === null ? null : round(afterOpen.heapUsed / 1024 / 1024, 2),
           heapUsedAfterNewMB: afterNew.heapUsed === null ? null : round(afterNew.heapUsed / 1024 / 1024, 2),
           mainRssMB: round(procAfter.mainRss / 1024 / 1024, 2),
           rendererRssMB: round(procAfter.rendererRss / 1024 / 1024, 2),
           mainRssBeforeMB: round(procBefore.mainRss / 1024 / 1024, 2),
+          mainRssEndMB: round(procEnd.mainRss / 1024 / 1024, 2),
+          utilityRssEndMB: round(procEnd.utilityRss / 1024 / 1024, 2),
+          agentResources,
           longTasks: collect.longTasks,
           longTaskTotalMs: round(collect.longTaskTotalMs),
           longTaskMaxMs: round(collect.longTaskMaxMs),
@@ -623,32 +1011,50 @@ async function runChat(options: CliOptions, provider: MockProvider): Promise<Rec
           scrollFrameP50: round(scroll.frameP50),
           scrollFrameP95: round(scroll.frameP95),
           scrollFrameMax: round(scroll.frameMax),
+          browseTop,
+          browseBottom,
+          hasBoundedWindow,
+          maxMountedDuringBrowse: Math.max(
+            Number(browseTop.peakMounted ?? 0),
+            Number(browseBottom.peakMounted ?? 0),
+          ),
+          maxDomDuringBrowse: Math.max(Number(browseTop.peakDom ?? 0), Number(browseBottom.peakDom ?? 0)),
           newMessageMs: round(newMessageMs),
           newMessageAdded: newCount - beforeCount,
-          hiddenHistoryLabel: hiddenBefore,
-          loadEarlierMs: loadEarlierMs === null ? null : round(loadEarlierMs),
-          messagesAfterLoadEarlier,
-          allLoadedMs: allLoadedMs === null ? null : round(allLoadedMs),
-          messagesAfterLoadAll,
+          afterNewMounted: afterNew.mountedMessageIds.length,
+          afterNewDom: afterNew.domNodes,
+          navJumpMs: navJumpMs === null ? null : round(navJumpMs),
+          navJumpRestored,
+          navJumpMountedAfter,
+          backToBottomMs: backToBottomMs === null ? null : round(backToBottomMs),
+          backToBottomDom,
+          resizeAnchorErrorPx,
+          resizeBottomStayedPinned,
+          hiddenHistoryLabel: null,
+          loadEarlierMs: null,
+          messagesAfterLoadEarlier: null,
+          allLoadedMs: null,
+          messagesAfterLoadAll: null,
           domNodesAfterSwitchAway: afterSwitch.domNodes,
           messagesAfterSwitchAway: afterSwitch.messages,
         })
+        }
       } finally {
         await closeApp(app)
         cleanupEnv(env)
       }
     }
     results[`C-${messageCount}`] = { samples, summary: summarizeObject(samples) }
-    console.log(`[chat] ${messageCount} messages: load median=${(
+    console.log(`[chat] ${messageCount} messages: load median=${
       (results[`C-${messageCount}`] as { summary: { loadMs?: { median: number } } }).summary.loadMs?.median ?? 0
-    ).toFixed(1)}ms`)
+    }ms reenter=${
+      (results[`C-${messageCount}`] as { summary: { reenterMs?: { median: number } } }).summary.reenterMs?.median ?? 0
+    }ms mounted=${
+      (results[`C-${messageCount}`] as { summary: { mountedAfterOpen?: { median: number } } }).summary.mountedAfterOpen?.median ?? 0
+    }`)
   }
   return results
 }
-
-// ---------------------------------------------------------------------------
-// Stream
-// ---------------------------------------------------------------------------
 
 function repeatToLength(seed: string, length: number): string {
   if (length <= 0) return ''
@@ -837,19 +1243,38 @@ async function runStream(options: CliOptions, provider: MockProvider): Promise<R
         // 从会话日志核对最终文本（持久化一致性），取消场景核对不崩溃且状态为 stopped
         const persisted = await page.evaluate(async () => {
           const history = await window.nioma.session.history('bench-stream')
-          return history.map((turn) => ({ id: turn.id, text: turn.text, status: turn.status }))
+          return history.map((turn) => ({
+            id: turn.id,
+            text: turn.text,
+            status: turn.status,
+            steps: (turn.steps ?? []).map((step) => ({ id: step.id, name: step.name, status: step.status })),
+            interactions: (turn.interactions ?? []).length,
+          }))
         })
         const last = persisted[persisted.length - 1]
         const finalText = last?.text ?? ''
+        const compare = verifyFinalText(finalText, expected, 'allow-difference')
+        const toolStepOk = scenario.tool
+          ? toolCalls >= 1 && (last?.steps ?? []).some((step) => step.name === 'read' && step.status === 'ok')
+          : true
+        const cancelTextOk = scenario.cancelAfterMs
+          ? !finalText.includes('T10-END') && finalText.length < expected.length
+          : true
         const consistent = scenario.cancelAfterMs
-          ? last?.status === 'stopped'
-          : finalText === expected || `${finalText}\n` === expected
+          ? last?.status === 'stopped' && cancelTextOk
+          : compare.ok && toolStepOk
         samples.push({
           scenario: scenario.id,
           chunks: Math.ceil(expected.length / scenario.chunkSize),
           expectedChars: expected.length,
           finalChars: finalText.length,
           consistent,
+          rawConsistent: scenario.cancelAfterMs ? last?.status === 'stopped' : compare.rawEqual,
+          normalizedConsistent: scenario.cancelAfterMs ? last?.status === 'stopped' : compare.normalizedEqual,
+          newlinePolicy: compare.policy,
+          ...(compare.reason ? { mismatchReason: compare.reason } : {}),
+          toolStepOk,
+          cancelTextOk,
           cancelled: scenario.cancelAfterMs ? true : false,
           cancelMs: cancelMs === null ? null : round(cancelMs),
           durationMs: round(durationMs),
@@ -989,16 +1414,47 @@ async function runInput(options: CliOptions, provider: MockProvider): Promise<Re
   const env = createBenchEnvironment({
     prefix: 'bench-input',
     sessions: [
-      { id: 'bench-input', title: '输入测试会话', updatedOffset: 1000, turns: 100 },
+      { id: 'bench-input', title: '输入测试会话', updatedOffset: 100, turns: 100 },
       { id: 'bench-input-bg', title: '后台会话', updatedOffset: 2000, turns: 20 },
+      { id: 'bench-input-bg2', title: '后台会话 2', updatedOffset: 2100, turns: 10 },
+      { id: 'bench-input-bg3', title: '后台会话 3', updatedOffset: 2200, turns: 10 },
+      { id: 'bench-input-bg4', title: '后台会话 4', updatedOffset: 2300, turns: 10 },
     ],
     activeSessionId: 'bench-input',
+    projectFiles: { 'README.md': '# benchmark background project\n' },
   })
   applyMockChannel(env.home, provider.url)
   const slowText = repeatToLength('后台持续流式输出文本，用于输入期间刷新与后台会话测试。', 1200)
+  const slowBgText = repeatToLength(
+    '后台会话持续流式输出用于前台输入隔离测量，包含 Markdown **强调**、`code` 与列表项。\n\n',
+    9000,
+  )
   provider.setHandler(async (ctx) => {
     const text = lastUserText(ctx.body)
-    if (text.includes('SLOW-BG')) {
+    const body = ctx.body as { messages?: Array<{ role?: string }> } | null
+    const hasToolResult = (body?.messages ?? []).some((message) => message?.role === 'tool')
+    if (text.includes('BG-TOOL') && !hasToolResult) {
+      ctx.writeChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: `call_bg_tool_${ctx.requestIndex}`,
+            type: 'function',
+            function: { name: 'read', arguments: JSON.stringify({ path: 'README.md' }) },
+          },
+        ],
+      })
+      ctx.writeChunk({}, 'tool_calls')
+      ctx.res.write('data: [DONE]\n\n')
+      ctx.res.end()
+      return
+    }
+    if (text.includes('BG-STREAM')) {
+      await streamTextChunks(ctx, `${slowBgText}BG-STREAM-END`, 30, 18)
+    } else if (text.includes('BG-TOOL')) {
+      await streamTextChunks(ctx, `${slowBgText}BG-TOOL-END`, 60, 4)
+    } else if (text.includes('SLOW-BG')) {
       await streamTextChunks(ctx, `${slowText}SLOW-BG-END`, 20, 40)
     } else if (text.includes('SLOW-SAME')) {
       await streamTextChunks(ctx, `${slowText}SLOW-SAME-END`, 20, 40)
@@ -1011,6 +1467,7 @@ async function runInput(options: CliOptions, provider: MockProvider): Promise<Re
     app = launched.app
     const page = launched.page
     await installInputTracker(page)
+    await instrumentPoll(page)
 
     // I1 普通连续输入
     await page.locator('.composer textarea').click()
@@ -1098,9 +1555,108 @@ async function runInput(options: CliOptions, provider: MockProvider): Promise<Re
     await page.locator('.session-name[title*="输入测试会话"]').first().click()
     await page.locator('.composer-stop').click().catch(() => undefined)
     await waitIdle(page, 15_000).catch(() => undefined)
+
+    // I7 前台输入与三个后台会话（流式 + 工具 + 时间线/费用统计）隔离
+    await page.locator('.session-name[title*="输入测试会话"]').first().click()
+    await waitIdle(page, 15_000).catch(() => undefined)
+    const backgroundSessions = [
+      { title: '后台会话 2', prompt: 'BG-STREAM 后台流式 A', marker: 'BG-STREAM-END' },
+      { title: '后台会话 3', prompt: 'BG-STREAM 后台流式 B', marker: 'BG-STREAM-END' },
+      { title: '后台会话 4', prompt: 'BG-TOOL 读取项目文件', marker: 'BG-TOOL-END' },
+    ]
+    const bgStart = performance.now()
+    for (const bg of backgroundSessions) {
+      await page.locator(`.session-name[title*="${bg.title}"]`).first().click()
+      await page.locator('.composer textarea').fill(bg.prompt)
+      await page.locator('.composer-send').click({ timeout: 10_000 })
+      await page.waitForTimeout(120)
+    }
+    await page.locator('.session-name[title*="输入测试会话"]').first().click()
+    await page.waitForTimeout(350)
+    await page.evaluate(() => {
+      const target = document.querySelector<HTMLElement>('.messages')
+      const state = { foregroundMutations: 0, foregroundChildMutations: 0, installed: false }
+      ;(window as unknown as { __benchIsolation?: typeof state }).__benchIsolation = state
+      if (!target) return
+      const observer = new MutationObserver((records) => {
+        for (const record of records) {
+          state.foregroundMutations += 1
+          if (record.type === 'childList') state.foregroundChildMutations += 1
+        }
+      })
+      observer.observe(target, { childList: true, subtree: true, characterData: true })
+      ;(window as unknown as { __benchIsolationObserver?: MutationObserver }).__benchIsolationObserver = observer
+      state.installed = true
+    })
+    await page.locator('.composer textarea').click()
+    await resetInputTracker(page)
+    const diagBefore = await page.evaluate(() => {
+      const fn = (window as unknown as { __niomaDiag?: () => unknown }).__niomaDiag
+      return fn ? fn() : null
+    })
+    await page.keyboard.type('foreground-input-with-three-background-agents', { delay: 8 })
+    await page.waitForTimeout(120)
+    const bgInputSamples = await readInputSamples(page)
+    const isolation = await page.evaluate(() => {
+      const state = (window as unknown as { __benchIsolation?: { foregroundMutations: number; foregroundChildMutations: number; installed: boolean } }).__benchIsolation
+      ;(window as unknown as { __benchIsolationObserver?: MutationObserver }).__benchIsolationObserver?.disconnect()
+      return state ?? null
+    })
+    await page
+      .waitForFunction(
+        () => {
+          const fn = (window as unknown as { __niomaDiag?: () => { chatCache?: { sessions?: Array<{ id: string; status: string; loaded: boolean }> } } }).__niomaDiag
+          if (!fn) return true
+          const diag = fn()
+          const sessions = diag.chatCache?.sessions ?? []
+          const bg = sessions.filter((session) => session.id.startsWith('bench-input-bg'))
+          return bg.length >= 3 && bg.every((session) => session.loaded && session.status !== 'streaming' && session.status !== 'running')
+        },
+        undefined,
+        { timeout: 90_000 },
+      )
+      .catch(() => undefined)
+    const backgroundElapsedMs = performance.now() - bgStart
+    const diagAfter = await page.evaluate(() => {
+      const fn = (window as unknown as { __niomaDiag?: () => unknown }).__niomaDiag
+      return fn ? fn() : null
+    })
+    const queueStats = await page.evaluate(() =>
+      window.nioma.agent.queueStats ? window.nioma.agent.queueStats() : null,
+    )
+    const pollStats = await readPollStats(page)
+    await page.locator('.session-name[title*="后台会话 3"]').first().click()
+    await waitLastAssistant(page, 'BG-STREAM-END', 20_000).catch(() => undefined)
+    const bg3Text = await page.evaluate(() => {
+      const nodes = [...document.querySelectorAll('.message.assistant .message-text')]
+      return nodes[nodes.length - 1]?.textContent ?? ''
+    })
+    const bg3Verified = bg3Text.includes('BG-STREAM-END')
+    await page.locator('.session-name[title*="后台会话 4"]').first().click()
+    await waitLastAssistant(page, 'BG-TOOL-END', 20_000).catch(() => undefined)
+    const bg4Text = await page.evaluate(() => {
+      const nodes = [...document.querySelectorAll('.message.assistant .message-text')]
+      return nodes[nodes.length - 1]?.textContent ?? ''
+    })
+    const bg4Verified = bg4Text.includes('BG-TOOL-END')
+    results.I7 = {
+      ...bgInputSamples,
+      foregroundMutations: isolation?.foregroundMutations ?? null,
+      foregroundChildMutations: isolation?.foregroundChildMutations ?? null,
+      isolationInstalled: isolation?.installed ?? false,
+      backgroundElapsedMs: round(backgroundElapsedMs),
+      backgroundSessions: backgroundSessions.length,
+      queueStats,
+      pollStats,
+      diagBefore,
+      diagAfter,
+      bg3Verified,
+      bg4Verified,
+    }
     results.notes = {
       ime: 'I2 为合成 composition 事件，不能替代真实系统中文输入法人工复核',
-      sizes: 'I1 连续输入、I5/I6 流式期间输入均使用真实 Electron 键盘事件与捕获监听',
+      sizes: 'I1 连续输入、I5/I6/I7 流式期间输入均使用真实 Electron 键盘事件与捕获监听',
+      isolation: 'I7 后台 3 个会话同时流式/工具执行，前台输入期间统计前景 DOM 变更与队列状态',
     }
   } finally {
     await closeApp(app)
@@ -1114,8 +1670,12 @@ async function runInput(options: CliOptions, provider: MockProvider): Promise<Re
 // Session switching / list scale
 // ---------------------------------------------------------------------------
 
-async function runSession(options: CliOptions): Promise<Record<string, unknown>> {
+async function runSession(options: CliOptions, provider: MockProvider): Promise<Record<string, unknown>> {
   const results: Record<string, unknown> = {}
+  let verifyMarker = '会话验证回复'
+  provider.setHandler(async (ctx) => {
+    await streamTextChunks(ctx, verifyMarker, 4, 1)
+  })
   for (const sessionCount of [10, 50, 200, 1000]) {
     const samples: Array<Record<string, unknown>> = []
     const runs = Math.min(options.samples, 2)
@@ -1127,10 +1687,12 @@ async function runSession(options: CliOptions): Promise<Record<string, unknown>>
           title: `会话列表 ${i}`,
           updatedOffset: (i + 1) * 100,
           turns: i < 2 ? 100 : 5,
-          build: (index) => ({ index, mixed: index % 10 === 0 }),
+          build: (index: number) => ({ index, mixed: index % 10 === 0 }),
         })),
         activeSessionId: 'bench-sess-0',
       })
+      applyMockChannel(env.home, provider.url)
+      verifyMarker = sessionMarker(`sess-${sessionCount}-${sample}-${Date.now()}`, 'bench-sess-1')
       let app: ElectronApplication | null = null
       try {
         const launched = await launchBenchApp(env, { expectMarker: '第 99 轮' })
@@ -1140,7 +1702,6 @@ async function runSession(options: CliOptions): Promise<Record<string, unknown>>
           sessionRows: document.querySelectorAll('.session-name').length,
           domNodes: document.querySelectorAll('*').length,
         }))
-        // W5 连续切换 20 次 + W6 两个长会话快速来回切换
         const switchTimes: number[] = []
         for (let i = 0; i < 20; i += 1) {
           const target = i % 2 === 0 ? 'bench-sess-1' : 'bench-sess-0'
@@ -1150,19 +1711,47 @@ async function runSession(options: CliOptions): Promise<Record<string, unknown>>
           await waitLastAssistant(page, '第 99 轮', 30_000)
           switchTimes.push(performance.now() - t)
         }
-        // 快速来回切换后最终显示目标 B，检查无串话
         for (let i = 0; i < 10; i += 1) {
           await page.locator('.session-name[title*="会话列表 0"]').first().click()
           await page.locator('.session-name[title*="会话列表 1"]').first().click()
         }
         await waitLastAssistant(page, '第 99 轮', 30_000)
         await page.waitForTimeout(250)
+
+        const syntheticRendered = await readRenderedMessages(page)
+        const syntheticTargetId = 'a-bench-sess-1-t99'
+        const syntheticTarget = syntheticRendered.find((message) => message.id === syntheticTargetId)
+        const syntheticOwnership = syntheticRendered.every(
+          (message) => message.sessionId === undefined || message.sessionId === 'bench-sess-1',
+        )
+        const noForeignSynthetic = !syntheticRendered.some(
+          (message) => message.sessionId === 'bench-sess-0' || message.id.includes('bench-sess-0-'),
+        )
+
+        const beforeSend = await readRenderMetrics(page)
+        await sendPrompt(page, `会话严格校验 ${sample}`, verifyMarker, 30_000)
+        await page.waitForTimeout(120)
+        const rendered = await readRenderedMessages(page)
+        const persisted = await page.evaluate(async () => {
+          const turns = await window.nioma.session.history('bench-sess-1')
+          const last = turns[turns.length - 1]
+          return last ? { id: last.id, text: last.text, status: last.status, turns: turns.length } : null
+        })
+        const targetMessageId = persisted ? `a-${persisted.id}` : ''
+        const verification = verifySessionTranscript(rendered, {
+          activeSessionId: 'bench-sess-1',
+          targetMessageId,
+          expectedFinalText: verifyMarker,
+          newlinePolicy: 'exact',
+          foreignMarkers: ['bench-sess-0'],
+        })
+        const persistedExact = persisted
+          ? verifyFinalText(persisted.text, verifyMarker, 'exact')
+          : null
         const after = await readRenderMetrics(page)
         const proc = await readProcessMetrics(app)
-        const finalText = await page.evaluate(() => {
-          const nodes = [...document.querySelectorAll('.message.assistant .message-text')]
-          return nodes[nodes.length - 1]?.textContent ?? ''
-        })
+        const cdp = await readRendererCdpMetrics(page)
+        const agentResources = await readAgentResources(page)
         samples.push({
           sessionCount,
           sessionRows: listMetrics.sessionRows,
@@ -1173,12 +1762,35 @@ async function runSession(options: CliOptions): Promise<Record<string, unknown>>
           switchMaxMs: round(Math.max(...switchTimes)),
           finalMessages: after.messages,
           finalDomNodes: after.domNodes,
-          finalTextConsistent: finalText.includes('第 199 轮') || finalText.length > 0,
+          mountedMessageCount: after.mountedMessageIds.length,
+          finalTextConsistent: verification.ok && Boolean(persistedExact?.ok) && Boolean(syntheticTarget) && syntheticOwnership && noForeignSynthetic,
+          verification: {
+            ok: verification.ok,
+            checks: verification.checks,
+            reasons: verification.reasons,
+            rawEqual: verification.text.rawEqual,
+            normalizedEqual: verification.text.normalizedEqual,
+            newlinePolicy: verification.text.policy,
+            persistedRawEqual: persistedExact?.rawEqual ?? false,
+            persistedNormalizedEqual: persistedExact?.normalizedEqual ?? false,
+            syntheticTargetPresent: Boolean(syntheticTarget),
+            syntheticOwnership,
+            noForeignSynthetic,
+          },
+          ...(verification.reasons.length > 0 ? { verificationReasons: verification.reasons } : {}),
+          markerLength: verifyMarker.length,
+          renderedBeforeSend: beforeSend.messages,
           heapUsedMB: after.heapUsed === null ? null : round(after.heapUsed / 1024 / 1024, 2),
+          rendererJsHeapUsedMB: cdp.jsHeapUsed === null ? null : round(cdp.jsHeapUsed / 1024 / 1024, 2),
+          rendererJsHeapTotalMB: cdp.jsHeapTotal === null ? null : round(cdp.jsHeapTotal / 1024 / 1024, 2),
+          rendererDomNodesCdp: cdp.nodes,
+          rendererLayoutCount: cdp.layoutCount,
           mainRssMB: round(proc.mainRss / 1024 / 1024, 2),
+          mainHeapMB: round(proc.mainHeapUsed / 1024 / 1024, 2),
           rendererRssMB: round(proc.rendererRss / 1024 / 1024, 2),
-        utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
           utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
+          gpuRssMB: round(proc.gpuRss / 1024 / 1024, 2),
+          agentResources,
         })
       } finally {
         await closeApp(app)
@@ -1186,10 +1798,11 @@ async function runSession(options: CliOptions): Promise<Record<string, unknown>>
       }
     }
     results[`W-${sessionCount}`] = { samples, summary: summarizeObject(samples) }
+    const verified = samples.filter((sample) => sample.finalTextConsistent === true).length
     console.log(
       `[session] ${sessionCount} sessions: switch median=${(
         (results[`W-${sessionCount}`] as { summary: { switchMedianMs?: { median: number } } }).summary.switchMedianMs?.median ?? 0
-      ).toFixed(1)}ms`,
+      ).toFixed(1)}ms verified=${verified}/${samples.length}`,
     )
   }
   return results
@@ -1317,97 +1930,411 @@ async function runMemory(options: CliOptions, provider: MockProvider): Promise<R
       {
         id: 'bench-mem-a',
         title: '内存压力 A',
-        updatedOffset: 1000,
-        turns: 150,
-        build: (index) => ({ index, mixed: index % 6 === 0, stepCount: 3 }),
+        updatedOffset: 100,
+        turns: 1500,
+        build: (index) => ({ index, mixed: index % 20 === 0, stepCount: 3 }),
       },
       {
         id: 'bench-mem-b',
         title: '内存压力 B',
         updatedOffset: 2000,
-        turns: 100,
-        build: (index) => ({ index, mixed: index % 5 === 0, stepCount: 3 }),
+        turns: 500,
+        build: (index) => ({ index, mixed: index % 10 === 0, stepCount: 3 }),
       },
+      { id: 'bench-bg-1', title: '后台 1', updatedOffset: 3000, turns: 20 },
+      { id: 'bench-bg-2', title: '后台 2', updatedOffset: 3100, turns: 20 },
+      { id: 'bench-bg-3', title: '后台 3', updatedOffset: 3200, turns: 20 },
     ],
     activeSessionId: 'bench-mem-a',
+    projectFiles: { 'README.md': '# soak project\n' },
   })
   applyMockChannel(env.home, provider.url)
+  const longBgText = repeatToLength('长测后台流式文本，用于并发输出与事件队列压力。', 24_000)
+  const markdownText = repeatToLength(
+    '## 长测 Markdown 段落\n\n- 列表项 1：渲染与解析\n- 列表项 2：代码块与表格\n\n```ts\nconst value = 42 // 长测代码块\nfunction verify() { return value }\n```\n\n| 列 | 值 |\n| --- | --- |\n| a | 1 |\n\n',
+    40_000,
+  )
   provider.setHandler(async (ctx) => {
-    await streamTextChunks(ctx, '内存压力短回复-OK', 6, 1)
+    const text = lastUserText(ctx.body)
+    const body = ctx.body as { messages?: Array<{ role?: string }> } | null
+    const hasToolResult = (body?.messages ?? []).some((message) => message?.role === 'tool')
+    if (text.includes('SOAK-TOOL') && !hasToolResult) {
+      ctx.writeChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: `call_soak_tool_${ctx.requestIndex}`,
+            type: 'function',
+            function: { name: 'read', arguments: JSON.stringify({ path: 'README.md' }) },
+          },
+        ],
+      })
+      ctx.writeChunk({}, 'tool_calls')
+      ctx.res.write('data: [DONE]\n\n')
+      ctx.res.end()
+      return
+    }
+    if (text.includes('SOAK-CANCEL')) {
+      await streamTextChunks(ctx, `${longBgText}SOAK-CANCEL-END`, 80, 35)
+    } else if (text.includes('SOAK-LONG')) {
+      await streamTextChunks(ctx, `${longBgText}SOAK-LONG-END`, 120, 25)
+    } else if (text.includes('SOAK-MD')) {
+      await streamTextChunks(ctx, `${markdownText}\n\nSOAK-MD-END`, 220, 2)
+    } else if (text.includes('SOAK-TOOL')) {
+      await streamTextChunks(ctx, '长测工具调用完成 SOAK-TOOL-END', 8, 2)
+    } else {
+      await streamTextChunks(ctx, '内存压力短回复-OK', 6, 1)
+    }
   })
   let app: ElectronApplication | null = null
   const samples: Array<Record<string, unknown>> = []
   const results: Record<string, unknown> = {}
+  const ops: Record<string, number> = {
+    switches: 0,
+    scrolls: 0,
+    stepsToggles: 0,
+    navJumps: 0,
+    sends: 0,
+    cancels: 0,
+    draftSwitches: 0,
+    backgroundStarts: 0,
+    resizes: 0,
+    minimizeRestore: 0,
+  }
   try {
-    const launched = await launchBenchApp(env, { expectMarker: '第 149 轮' })
+    const launched = await launchBenchApp(env, { expectMarker: '第 1499 轮' })
     app = launched.app
     const page = launched.page
-    const deadline = performance.now() + options.durationSec * 1000
+    await instrumentPoll(page)
+    const startedAt = performance.now()
+    const durationMs = options.durationSec * 1000
+    const sampleIntervalMs = options.durationSec >= 600 ? 10_000 : 5_000
+    const deadline = startedAt + durationMs
     let iteration = 0
+    let lastSampleAt = 0
+    let lastBgStartAt = 0
+    let lastCancelAt = 0
+    let lastNavAt = 0
+
+    const diagSnapshot = async (): Promise<unknown> =>
+      page.evaluate(() => {
+        const fn = (window as unknown as { __niomaDiag?: () => unknown }).__niomaDiag
+        return fn ? fn() : null
+      })
+    const queueStats = async (): Promise<unknown> =>
+      page.evaluate(() => (window.nioma.agent?.queueStats ? window.nioma.agent.queueStats() : null))
+    const sessionStatus = async (): Promise<Record<string, string>> =>
+      page.evaluate(() => {
+        const fn = (window as unknown as { __niomaDiag?: () => { chatCache?: { sessions?: Array<{ id: string; status: string }> } } }).__niomaDiag
+        const sessions = fn?.().chatCache?.sessions ?? []
+        const out: Record<string, string> = {}
+        for (const session of sessions) out[session.id] = session.status
+        return out
+      })
+
     const sample = async (phase: string): Promise<void> => {
       const render = await readRenderMetrics(page)
+      const cdp = await readRendererCdpMetrics(page)
       const proc = await readProcessMetrics(app!)
+      const agent = await readAgentResources(page)
+      const queue = await queueStats()
+      const diag = await diagSnapshot()
+      const poll = await readPollStats(page)
+      lastSampleAt = performance.now()
       samples.push({
         phase,
         iteration,
-        atMs: round(performance.now()),
+        tSec: round((performance.now() - startedAt) / 1000, 1),
         domNodes: render.domNodes,
-        heapUsedMB: render.heapUsed === null ? null : round(render.heapUsed / 1024 / 1024, 2),
-        mainRssMB: round(proc.mainRss / 1024 / 1024, 2),
-        mainHeapMB: round(proc.mainHeapUsed / 1024 / 1024, 2),
-        rendererRssMB: round(proc.rendererRss / 1024 / 1024, 2),
-        utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
+        mountedMessages: render.mountedMessageIds.length,
+        perfMemoryHeapUsedMB: render.heapUsed === null ? null : round(render.heapUsed / 1024 / 1024, 2),
+        rendererJsHeapUsedMB: cdp.jsHeapUsed === null ? null : round(cdp.jsHeapUsed / 1024 / 1024, 2),
+        rendererJsHeapTotalMB: cdp.jsHeapTotal === null ? null : round(cdp.jsHeapTotal / 1024 / 1024, 2),
+        rendererNodesCdp: cdp.nodes,
+        rendererDocumentsCdp: cdp.documents,
+        rendererListenersCdp: cdp.jsEventListeners,
+        rendererLayoutCount: cdp.layoutCount,
+        rendererRecalcStyleCount: cdp.recalcStyleCount,
         rendererCpuPercent: proc.rendererCpuPercent,
+        mainRssMB: round(proc.mainRss / 1024 / 1024, 2),
+        mainHeapUsedMB: round(proc.mainHeapUsed / 1024 / 1024, 2),
+        mainHeapTotalMB: round(proc.mainHeapTotal / 1024 / 1024, 2),
+        mainExternalMB: round(proc.mainExternal / 1024 / 1024, 2),
+        mainArrayBuffersMB: round(proc.mainArrayBuffers / 1024 / 1024, 2),
+        mainActiveResources: proc.mainActiveResources,
+        rendererRssMB: round(proc.rendererRss / 1024 / 1024, 2),
+        gpuRssMB: round(proc.gpuRss / 1024 / 1024, 2),
+        utilityRssMB: round(proc.utilityRss / 1024 / 1024, 2),
+        processCounts: proc.processCounts,
+        processes: proc.processes,
+        agentResources: agent,
+        queueStats: queue,
+        pollStats: poll,
+        diag,
       })
     }
+
+    const clickSession = async (title: string): Promise<void> => {
+      try {
+        await page.locator(`.session-name[title*="${title}"]`).first().click({ timeout: 5000 })
+        ops.switches += 1
+      } catch {
+        /* ignore */
+      }
+    }
+    const scrollSession = async (fraction: number): Promise<void> => {
+      try {
+        await page.evaluate((ratio) => {
+          const el = document.querySelector<HTMLElement>('.messages')
+          if (!el) return
+          el.scrollTop = Math.max(0, (el.scrollHeight - el.clientHeight) * ratio)
+        }, fraction)
+        await page.waitForTimeout(40)
+        ops.scrolls += 1
+      } catch {
+        /* ignore */
+      }
+    }
+    const toggleSteps = async (): Promise<void> => {
+      try {
+        const headers = page.locator('.steps-header')
+        const count = await headers.count()
+        if (count === 0) return
+        const target = headers.nth(Math.min(count - 1, 3))
+        await target.click({ timeout: 2000 })
+        ops.stepsToggles += 1
+      } catch {
+        /* ignore */
+      }
+    }
+    const sendInSession = async (title: string, prompt: string, waitDone: boolean): Promise<boolean> => {
+      try {
+        await clickSession(title)
+        const textarea = page.locator('.composer textarea')
+        if (await textarea.isDisabled().catch(() => true)) return false
+        await textarea.fill(prompt)
+        await page.locator('.composer-send').click({ timeout: 5000 })
+        ops.sends += 1
+        if (waitDone) {
+          await waitIdle(page, 20_000).catch(() => undefined)
+        }
+        return true
+      } catch {
+        return false
+      }
+    }
+
     await sample('baseline')
     while (performance.now() < deadline) {
       iteration += 1
-      const targetA = iteration % 2 === 0
-      await page.locator(`.session-name[title*="${targetA ? '内存压力 A' : '内存压力 B'}"]`).first().click()
-      await page.waitForTimeout(40)
-      const headers = page.locator('.steps-header')
-      if ((await headers.count()) > 0) {
-        await headers.last().click().catch(() => undefined)
-        await headers.last().click().catch(() => undefined)
+      const elapsed = performance.now() - startedAt
+      const fraction = elapsed / durationMs
+      const phase =
+        fraction < 0.1
+          ? 'warmup'
+          : fraction < 0.55
+            ? 'sustained'
+            : fraction < 0.75
+              ? 'peak-concurrency'
+              : fraction < 0.9
+                ? 'drain'
+                : 'settle'
+
+      if (phase === 'drain' || phase === 'settle') {
+        await page.waitForTimeout(1500)
+        if (performance.now() - lastSampleAt >= sampleIntervalMs) await sample(phase)
+        continue
       }
-      if (iteration % 10 === 0) {
-        const beforeCount = await page.locator('.message').count()
-        await page.locator('.composer textarea').fill(`内存压力消息 ${iteration}`)
-        await page.locator('.composer-send').click().catch(() => undefined)
-        await page
-          .waitForFunction((count) => document.querySelectorAll('.message').length > count, beforeCount, {
-            timeout: 15_000,
-          })
-          .catch(() => undefined)
-        await waitIdle(page, 15_000).catch(() => undefined)
+
+      const foreground = iteration % 2 === 0 ? '内存压力 A' : '内存压力 B'
+      const longSession = foreground === '内存压力 A' ? '内存压力 A' : '内存压力 B'
+      try {
+        if (iteration % 3 === 0) await clickSession(longSession)
+        if (iteration % 4 === 0) await scrollSession([0.15, 0.4, 0.65, 0.9, 1][iteration % 5] ?? 0.5)
+        if (iteration % 7 === 0) await toggleSteps()
+        if (iteration % 53 === 0 && elapsed - lastNavAt > 30_000) {
+          lastNavAt = elapsed
+          try {
+            await page.locator('.message-nav-trigger').hover({ timeout: 2000 })
+            await page.locator('.message-nav-item').nth(Math.min(50, iteration % 200)).click({ timeout: 3000 })
+            ops.navJumps += 1
+            await page.waitForTimeout(60)
+            await page.keyboard.press('Escape')
+          } catch {
+            /* ignore */
+          }
+        }
+        if (iteration % 60 === 0) {
+          // 周期性发送普通/大型 Markdown 消息（不等待完成，随后切走模拟后台完成）
+          const prompt =
+            iteration % 180 === 0
+              ? 'SOAK-MD 长测大型 Markdown'
+              : iteration % 120 === 0
+                ? 'SOAK-TOOL 长测工具调用'
+                : '长测普通消息'
+          const sent = await sendInSession(foreground, prompt, false)
+          if (sent) {
+            await page.waitForTimeout(250)
+            await clickSession(foreground === '内存压力 A' ? '内存压力 B' : '内存压力 A')
+          }
+        }
+        if (iteration % 97 === 0 && elapsed - lastCancelAt > 20_000) {
+          lastCancelAt = elapsed
+          const sent = await sendInSession('内存压力 B', 'SOAK-CANCEL 长测取消', false)
+          if (sent) {
+            await page.waitForTimeout(260)
+            await page.locator('.composer-stop').click({ timeout: 3000 }).catch(() => undefined)
+            ops.cancels += 1
+            await waitIdle(page, 10_000).catch(() => undefined)
+          }
+        }
+        if (phase === 'peak-concurrency' && elapsed - lastBgStartAt > 3500) {
+          lastBgStartAt = elapsed
+          const status = await sessionStatus()
+          const backgrounds = ['bench-bg-1', 'bench-bg-2', 'bench-bg-3']
+          const idleBg = backgrounds.find((id) => status[id] !== 'streaming' && status[id] !== 'running')
+          if (idleBg) {
+            const title = idleBg === 'bench-bg-1' ? '后台 1' : idleBg === 'bench-bg-2' ? '后台 2' : '后台 3'
+            const sent = await sendInSession(title, 'SOAK-LONG 长测后台流式', false)
+            if (sent) ops.backgroundStarts += 1
+          }
+          // 模拟在后台输出期间前台打字/切换草稿
+          await clickSession(foreground)
+          await page.locator('.composer textarea').click({ timeout: 3000 }).catch(() => undefined)
+          await page.keyboard.type('草稿输入-', { delay: 12 }).catch(() => undefined)
+          ops.draftSwitches += 1
+          await page.locator('.composer textarea').fill('').catch(() => undefined)
+        }
+        if (phase === 'warmup' && fraction > 0.04 && fraction < 0.06) {
+          try {
+            await app!.evaluate(({ BrowserWindow }) => {
+              const win = BrowserWindow.getAllWindows()[0]
+              if (!win) return
+              win.minimize()
+            })
+            await page.waitForTimeout(1200)
+            await app!.evaluate(({ BrowserWindow }) => {
+              const win = BrowserWindow.getAllWindows()[0]
+              if (!win) return
+              win.restore()
+              win.show()
+            })
+            await page.waitForTimeout(1200)
+            ops.minimizeRestore += 1
+          } catch {
+            /* environment may disallow minimize */
+          }
+        }
+        if (iteration % 400 === 0) {
+          try {
+            await app!.evaluate(({ BrowserWindow }) => {
+              const win = BrowserWindow.getAllWindows()[0]
+              if (!win) return
+              const [width, height] = win.getSize()
+              win.setSize(width - 160, height)
+            })
+            await page.waitForTimeout(400)
+            await app!.evaluate(({ BrowserWindow }) => {
+              const win = BrowserWindow.getAllWindows()[0]
+              if (!win) return
+              const [width, height] = win.getSize()
+              win.setSize(width + 160, height)
+            })
+            await page.waitForTimeout(300)
+            ops.resizes += 1
+          } catch {
+            /* ignore */
+          }
+        }
+      } catch {
+        /* 单个操作失败不中止长测 */
       }
-      if (iteration % 25 === 0) await sample('during')
+      if (performance.now() - lastSampleAt >= sampleIntervalMs) await sample(phase)
+      await page.waitForTimeout(120)
     }
-    // 静置恢复
-    await page.waitForTimeout(2000)
-    await sample('after-idle')
+
+    // 结束后等待未完成任务收敛（最多 45s）再取最终样本
+    const drainDeadline = performance.now() + 45_000
+    while (performance.now() < drainDeadline) {
+      const status = await sessionStatus()
+      const active = Object.values(status).some((value) => value === 'streaming' || value === 'running')
+      if (!active) break
+      await page.waitForTimeout(1000)
+    }
+    await page.waitForTimeout(6000)
+    await sample('after-settle')
+    const finalDiag = await diagSnapshot()
+    const finalQueue = await queueStats()
+    const finalAgent = await readAgentResources(page)
+    const finalProc = await readProcessMetrics(app)
+    const finalCdp = await readRendererCdpMetrics(page)
+    const finalRender = await readRenderMetrics(page)
     const first = samples[0]!
     const last = samples[samples.length - 1]!
+    const numeric = (sample: Record<string, unknown>, key: string): number => {
+      const value = sample[key]
+      return typeof value === 'number' ? value : 0
+    }
+    const during = samples.filter((item) => String(item.phase).includes('sustained') || String(item.phase).includes('peak'))
+    const firstDuring = during[0] ?? first
+    const lastDuring = during[during.length - 1] ?? last
     results.summary = {
-      durationSec: options.durationSec,
+      durationSec: round((performance.now() - startedAt) / 1000, 1),
+      requestedDurationSec: options.durationSec,
       iterations: iteration,
       sampleCount: samples.length,
-      domNodesDelta: Number(last.domNodes) - Number(first.domNodes),
-      heapDeltaMB:
-        typeof first.heapUsedMB === 'number' && typeof last.heapUsedMB === 'number'
-          ? round(Number(last.heapUsedMB) - Number(first.heapUsedMB), 2)
-          : null,
-      mainRssDeltaMB: round(Number(last.mainRssMB) - Number(first.mainRssMB), 2),
-      rendererRssDeltaMB: round(Number(last.rendererRssMB) - Number(first.rendererRssMB), 2),
-      note: 'RSS 不立即下降不等于内存泄漏；结合多次采样趋势与静置后状态判断',
+      ops,
+      mainRssDeltaMB: round(numeric(last, 'mainRssMB') - numeric(first, 'mainRssMB'), 2),
+      mainHeapDeltaMB: round(numeric(last, 'mainHeapUsedMB') - numeric(first, 'mainHeapUsedMB'), 2),
+      rendererJsHeapDeltaMB: round(
+        numeric(last, 'rendererJsHeapUsedMB') - numeric(first, 'rendererJsHeapUsedMB'),
+        2,
+      ),
+      rendererRssDeltaMB: round(numeric(last, 'rendererRssMB') - numeric(first, 'rendererRssMB'), 2),
+      domNodesDelta: numeric(last, 'domNodes') - numeric(first, 'domNodes'),
+      duringTrend: {
+        mainRssDeltaMB: round(numeric(lastDuring, 'mainRssMB') - numeric(firstDuring, 'mainRssMB'), 2),
+        rendererJsHeapDeltaMB: round(
+          numeric(lastDuring, 'rendererJsHeapUsedMB') - numeric(firstDuring, 'rendererJsHeapUsedMB'),
+          2,
+        ),
+        rendererRssDeltaMB: round(numeric(lastDuring, 'rendererRssMB') - numeric(firstDuring, 'rendererRssMB'), 2),
+      },
+      final: {
+        main: {
+          rssMB: round(finalProc.mainRss / 1024 / 1024, 2),
+          heapUsedMB: round(finalProc.mainHeapUsed / 1024 / 1024, 2),
+          heapTotalMB: round(finalProc.mainHeapTotal / 1024 / 1024, 2),
+          externalMB: round(finalProc.mainExternal / 1024 / 1024, 2),
+          arrayBuffersMB: round(finalProc.mainArrayBuffers / 1024 / 1024, 2),
+          activeResources: finalProc.mainActiveResources,
+        },
+        renderer: {
+          rssMB: round(finalProc.rendererRss / 1024 / 1024, 2),
+          jsHeapUsedMB: finalCdp.jsHeapUsed === null ? null : round(finalCdp.jsHeapUsed / 1024 / 1024, 2),
+          jsHeapTotalMB: finalCdp.jsHeapTotal === null ? null : round(finalCdp.jsHeapTotal / 1024 / 1024, 2),
+          nodes: finalCdp.nodes,
+          documents: finalCdp.documents,
+          listeners: finalCdp.jsEventListeners,
+          domNodes: finalRender.domNodes,
+          mountedMessages: finalRender.mountedMessageIds.length,
+        },
+        gpuRssMB: round(finalProc.gpuRss / 1024 / 1024, 2),
+        utilityRssMB: round(finalProc.utilityRss / 1024 / 1024, 2),
+        processCounts: finalProc.processCounts,
+        agentResources: finalAgent,
+        queueStats: finalQueue,
+        diag: finalDiag,
+      },
+      note: 'RSS 不立即下降不等于内存泄漏；区分 JS Heap、Chromium 缓存、原生内存与 V8 保留内存。',
     }
   } finally {
     await closeApp(app)
     cleanupEnv(env)
   }
   console.log(
-    `[memory] iterations=${(results.summary as { iterations: number }).iterations} mainRssDelta=${(results.summary as { mainRssDeltaMB: number }).mainRssDeltaMB}MB`,
+    `[memory] duration=${(results.summary as { durationSec: number }).durationSec}s iterations=${(results.summary as { iterations: number }).iterations}`,
   )
   return { ...results, samples }
 }
@@ -1439,7 +2366,7 @@ async function main(): Promise<void> {
     if (suite === 'chat' || suite === 'all') results.chat = await runChat(options, provider)
     if (suite === 'stream' || suite === 'all') results.stream = await runStream(options, provider)
     if (suite === 'input' || suite === 'all') results.input = await runInput(options, provider)
-    if (suite === 'session' || suite === 'all') results.session = await runSession(options)
+    if (suite === 'session' || suite === 'all') results.session = await runSession(options, provider)
     if (suite === 'markdown' || suite === 'all') results.markdown = await runMarkdown(options)
     if (suite === 'memory' || suite === 'all') results.memory = await runMemory(options, provider)
   } finally {

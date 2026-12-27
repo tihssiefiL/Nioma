@@ -318,7 +318,12 @@ export async function launchBenchApp(
 ): Promise<LaunchTiming> {
   const entry = options.entry ?? resolve('apps/desktop/out/main/index.js')
   const args = [entry, '-ApplePersistenceIgnoreState', 'YES']
-  if (env.harness.env.NIOMA_E2E_NO_SANDBOX === '1') args.unshift('--no-sandbox', '--disable-gpu')
+  if (env.harness.env.NIOMA_E2E_NO_SANDBOX === '1') {
+    // 隔离测试环境需要 --no-sandbox；GPU 模式可用 NIOMA_E2E_DISABLE_GPU=0 单独切换，
+    // 正常 GPU 与禁用 GPU 的测量结果分开归档，不混合比较。
+    args.unshift('--no-sandbox')
+    if (env.harness.env.NIOMA_E2E_DISABLE_GPU !== '0') args.unshift('--disable-gpu')
+  }
   const t0 = performance.now()
   const app = await electron.launch({ args, env: env.harness.env })
   const launchMs = performance.now() - t0
@@ -490,59 +495,184 @@ export async function createMockProvider(): Promise<MockProvider> {
 export async function readRenderMetrics(page: Page): Promise<{
   domNodes: number
   messages: number
+  mountedMessageIds: string[]
   heapUsed: number | null
   heapTotal: number | null
   scrollTop: number
   scrollHeight: number
+  historyWindow?: { start: number; end: number; total: number } | null
 }> {
   return page.evaluate(() => {
     const perf = performance as Performance & {
       memory?: { usedJSHeapSize: number; totalJSHeapSize: number }
     }
     const messages = document.querySelector<HTMLElement>('.messages')
+    const mounted = [...document.querySelectorAll<HTMLElement>('.message[data-message-id]')].map(
+      (node) => node.getAttribute('data-message-id') ?? '',
+    )
+    const windowState = (window as unknown as {
+      __benchHistoryWindow?: { start: number; end: number; total: number } | null
+    }).__benchHistoryWindow
     return {
       domNodes: document.querySelectorAll('*').length,
       messages: document.querySelectorAll('.message').length,
+      mountedMessageIds: mounted,
       heapUsed: perf.memory ? perf.memory.usedJSHeapSize : null,
       heapTotal: perf.memory ? perf.memory.totalJSHeapSize : null,
       scrollTop: messages?.scrollTop ?? 0,
       scrollHeight: messages?.scrollHeight ?? 0,
+      historyWindow: windowState ?? null,
     }
   })
 }
 
-export async function readProcessMetrics(app: ElectronApplication): Promise<{
+/** 读取当前渲染的消息及其会话归属、文本（用于断言校验）。 */
+export async function readRenderedMessages(
+  page: Page,
+): Promise<Array<{ id: string; role: string; text: string; sessionId?: string }>> {
+  return page.evaluate(() =>
+    [...document.querySelectorAll<HTMLElement>('.message[data-message-id]')].map((node) => ({
+      id: node.getAttribute('data-message-id') ?? '',
+      role: node.getAttribute('data-message-role') ?? '',
+      ...(node.getAttribute('data-session-id')
+        ? { sessionId: node.getAttribute('data-session-id') ?? undefined }
+        : {}),
+      text: node.querySelector('.message-text')?.textContent ?? '',
+    })),
+  )
+}
+
+/**
+ * Chromium CDP 的真实 Renderer 堆与 DOM 指标。
+ *
+ * performance.memory 的数值在本项目里长期不变，不能据此判断内存趋势；CDP
+ * Performance.getMetrics / Runtime.getHeapUsage 给出 Chromium 自己统计的
+ * JSHeapUsedSize/TotalSize、DOM 节点数、文档数、监听器与布局计数。
+ */
+export async function readRendererCdpMetrics(page: Page): Promise<{
+  jsHeapUsed: number | null
+  jsHeapTotal: number | null
+  nodes: number | null
+  documents: number | null
+  jsEventListeners: number | null
+  layoutCount: number | null
+  recalcStyleCount: number | null
+  taskDurationSec: number | null
+  runtimeHeapUsed: number | null
+  runtimeHeapTotal: number | null
+}> {
+  const cdp = await page.context().newCDPSession(page)
+  try {
+    await cdp.send('Performance.enable')
+    const perf = await cdp.send('Performance.getMetrics')
+    const byName = new Map(perf.metrics.map((metric) => [metric.name, metric.value]))
+    let heap: { usedSize: number; totalSize: number } | null = null
+    try {
+      heap = await cdp.send('Runtime.getHeapUsage')
+    } catch {
+      heap = null
+    }
+    return {
+      jsHeapUsed: heap?.usedSize ?? byName.get('JSHeapUsedSize') ?? null,
+      jsHeapTotal: heap?.totalSize ?? byName.get('JSHeapTotalSize') ?? null,
+      nodes: byName.get('Nodes') ?? null,
+      documents: byName.get('Documents') ?? null,
+      jsEventListeners: byName.get('JSEventListeners') ?? null,
+      layoutCount: byName.get('LayoutCount') ?? null,
+      recalcStyleCount: byName.get('RecalcStyleCount') ?? null,
+      taskDurationSec: byName.get('TaskDuration') ?? null,
+      runtimeHeapUsed: heap?.usedSize ?? null,
+      runtimeHeapTotal: heap?.totalSize ?? null,
+    }
+  } finally {
+    await cdp.detach().catch(() => undefined)
+  }
+}
+
+/** 读取 Agent utilityProcess 的资源与堆计数。 */
+export async function readAgentResources(page: Page): Promise<unknown> {
+  return page
+    .evaluate(async () => {
+      const agent = (window as unknown as { nioma?: { agent?: { resources?: () => Promise<unknown> } } }).nioma?.agent
+      if (!agent?.resources) return null
+      return await agent.resources()
+    })
+    .catch(() => null)
+}
+
+export interface ProcessMetrics {
   mainRss: number
   mainHeapUsed: number
+  mainHeapTotal: number
+  mainExternal: number
+  mainArrayBuffers: number
+  mainActiveResources: number
   rendererRss: number
+  gpuRss: number
   utilityRss: number
   rendererCpuPercent: number | null
-}> {
-  const main = await app.evaluate(() => ({
-    rss: process.memoryUsage().rss,
-    heapUsed: process.memoryUsage().heapUsed,
-  }))
+  processes: Array<{ type: string; pid: number; memoryKb: number; cpu: number; name?: string }>
+  processCounts: Record<string, number>
+}
+
+export async function readProcessMetrics(app: ElectronApplication): Promise<ProcessMetrics> {
+  const main = await app.evaluate(() => {
+    const usage = process.memoryUsage()
+    const resources = typeof process.getActiveResourcesInfo === 'function' ? process.getActiveResourcesInfo() : []
+    return {
+      rss: usage.rss,
+      heapUsed: usage.heapUsed,
+      heapTotal: usage.heapTotal,
+      external: usage.external,
+      arrayBuffers: usage.arrayBuffers,
+      activeResources: resources.length,
+    }
+  })
   try {
     const metrics = await app.evaluate(({ app: electronApp }) => {
       const list = electronApp.getAppMetrics()
       return list.map((item) => ({
         type: item.type,
-        memory: item.memory.workingSetSize,
+        memoryKb: item.memory.workingSetSize,
         cpu: item.cpu.percentCPUUsage,
         pid: item.pid,
+        ...(item.serviceName ? { name: item.serviceName } : {}),
       }))
     })
     const renderer = metrics.find((item) => item.type === 'Tab' || item.type === 'Renderer')
-    const utility = metrics.filter((item) => item.type === 'Utility').reduce((sum, item) => sum + (item.memory ?? 0), 0)
+    const gpu = metrics.filter((item) => item.type === 'GPU').reduce((sum, item) => sum + (item.memoryKb ?? 0), 0)
+    const utility = metrics.filter((item) => item.type === 'Utility').reduce((sum, item) => sum + (item.memoryKb ?? 0), 0)
+    const processCounts: Record<string, number> = {}
+    for (const item of metrics) processCounts[item.type] = (processCounts[item.type] ?? 0) + 1
     return {
       mainRss: main.rss,
       mainHeapUsed: main.heapUsed,
-      rendererRss: renderer?.memory ? renderer.memory * 1024 : 0,
+      mainHeapTotal: main.heapTotal,
+      mainExternal: main.external,
+      mainArrayBuffers: main.arrayBuffers,
+      mainActiveResources: main.activeResources,
+      rendererRss: renderer?.memoryKb ? renderer.memoryKb * 1024 : 0,
+      gpuRss: gpu * 1024,
       utilityRss: utility * 1024,
       rendererCpuPercent: renderer?.cpu ?? null,
+      processes: metrics,
+      processCounts,
     }
   } catch {
-    return { mainRss: main.rss, mainHeapUsed: main.heapUsed, rendererRss: 0, utilityRss: 0, rendererCpuPercent: null }
+    return {
+      mainRss: main.rss,
+      mainHeapUsed: main.heapUsed,
+      mainHeapTotal: main.heapTotal,
+      mainExternal: main.external,
+      mainArrayBuffers: main.arrayBuffers,
+      mainActiveResources: main.activeResources,
+      rendererRss: 0,
+      gpuRss: 0,
+      utilityRss: 0,
+      rendererCpuPercent: null,
+      processes: [],
+      processCounts: {},
+    }
   }
 }
 
