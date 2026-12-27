@@ -1,8 +1,11 @@
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
 import { createTwoFilesPatch, diffLines } from 'diff'
 import type { ChangedFile } from '@nioma/protocol'
 import { hashContent } from './granted-write-tools'
+import {
+  createPlaintextChangeBackupStore,
+  type ChangeBackupStore,
+} from '../storage/change-backup'
 import type { SessionLog } from './session-log'
 
 interface JournalLine {
@@ -24,22 +27,19 @@ interface JournalLine {
  * 只补哈希匹配的条目：写入失败或之后又被改过的文件不臆造成改动。幂等——
  * 已经记录过的路径会跳过。
  */
-export function recoverWriteJournals(backupsDir: string, sessionLog: SessionLog): number {
-  if (!existsSync(backupsDir)) return 0
+export function recoverWriteJournals(
+  backupsDir: string,
+  sessionLog: SessionLog,
+  store: ChangeBackupStore = createPlaintextChangeBackupStore(),
+): number {
+  if (store.mode === 'blocked') return 0
   let recoveredCount = 0
 
-  for (const runDir of safeReaddir(backupsDir)) {
-    const journal = join(backupsDir, runDir, 'journal.jsonl')
-    if (!existsSync(journal)) continue
-    const lines = readFileSync(journal, 'utf8').split('\n')
-    for (const line of lines) {
-      if (!line.trim()) continue
-      let entry: JournalLine
-      try {
-        entry = JSON.parse(line) as JournalLine
-      } catch {
-        continue
-      }
+  for (const journal of store.listJournals(backupsDir)) {
+    const entries = store.readJournal(journal)
+    for (const raw of entries) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const entry = raw as JournalLine
       if (!entry.sessionId || !entry.runId || typeof entry.path !== 'string' || !entry.afterHash) continue
       if (!existsSync(entry.path)) continue
 
@@ -51,6 +51,14 @@ export function recoverWriteJournals(backupsDir: string, sessionLog: SessionLog)
       }
       if (hashContent(current) !== entry.afterHash) continue
 
+      // 保存的前内容读不出来（密钥不可用/损坏/缺失）时跳过，不猜空内容。
+      let before: string | null = null
+      if (entry.backupPath) {
+        const read = store.readText(entry.backupPath)
+        if (read.state === 'ok') before = read.text
+        else if (entry.beforeHash) continue
+      }
+
       // 会话日志暂时不可读（缺失/密钥锁定/损坏）时：保留 journal 与磁盘现状，
       // 不因为启动对账把主进程带崩，也不误写恢复事件覆盖缺失日志。
       let turn: ReturnType<typeof sessionLog.getTurn>
@@ -61,10 +69,6 @@ export function recoverWriteJournals(backupsDir: string, sessionLog: SessionLog)
       }
       if (turn?.changes.some((change) => change.path === entry.path)) continue
 
-      const before =
-        entry.backupPath && existsSync(entry.backupPath)
-          ? readFileSync(entry.backupPath, 'utf8')
-          : null
       let added = 0
       let removed = 0
       for (const part of diffLines(before ?? '', current)) {
@@ -97,12 +101,4 @@ export function recoverWriteJournals(backupsDir: string, sessionLog: SessionLog)
   }
 
   return recoveredCount
-}
-
-function safeReaddir(dir: string): string[] {
-  try {
-    return readdirSync(dir)
-  } catch {
-    return []
-  }
 }

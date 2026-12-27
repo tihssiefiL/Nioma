@@ -628,6 +628,8 @@ export interface SessionLogStorage {
   readTurnById?(sessionId: string, turnId: string, options?: ReadSessionOptions): TurnRecord | null
   /** 可选资源治理：释放某会话的写句柄（删除会话/关闭项目时）。 */
   releaseSession?(sessionId: string): { released: boolean; error?: string }
+  /** 可选显式删除会话日志与存在性标记（仅显式删除语义使用；普通删会话不调用）。 */
+  deleteSession?(sessionId: string): void
 }
 
 export class SessionLog {
@@ -993,6 +995,12 @@ export class SessionLog {
   /** 释放某会话的存储句柄（删除会话 / 项目关闭）；明文实现无操作。 */
   releaseSession(sessionId: string): { released: boolean; error?: string } {
     return this.storage?.releaseSession?.(sessionId) ?? { released: false }
+  }
+
+  /** 显式删除该会话的日志与存在性标记（普通删会话保留日志，不走这里）。 */
+  deleteSession(sessionId: string): void {
+    if (!this.storage?.deleteSession) return
+    this.storage.deleteSession(sessionId)
   }
 
   /** 应用退出时释放所有存储句柄并返回诊断（不吞掉 flush/close 失败）。 */

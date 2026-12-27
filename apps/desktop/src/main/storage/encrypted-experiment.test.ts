@@ -72,13 +72,14 @@ describe('有限生产加密接入的隔离开关边界', () => {
       configDir: home,
     })
     expect(res.enabled).toBe(true)
+    // 真实启动顺序：先有项目/会话元数据，再有会话事件日志。
+    const store = res.projectStoreFactory!(home)
+    const project = store.createProject({ name: 'M9_EXPERIMENT_PROJECT', root: home })
+    store.createSession({ projectId: project.id, id: 's1', title: 'x', channelId: '', modelId: '', mode: 'agent' })
     const sessionLog = res.sessionLog!
     sessionLog.appendTurnStart('s1', 't1', '合成明文标记 M9_EXPERIMENT_MARKER')
     sessionLog.appendTurnEnd('s1', { id: 't1', text: '回答标记', status: 'done', changes: [] })
     expect(sessionLog.readSession('s1').turns).toHaveLength(1)
-    const store = res.projectStoreFactory!(home)
-    const project = store.createProject({ name: 'M9_EXPERIMENT_PROJECT', root: home })
-    store.createSession({ projectId: project.id, id: 's1', title: 'x', channelId: '', modelId: '', mode: 'agent' })
     expect(store.listProjects()[0]!.name).toBe('M9_EXPERIMENT_PROJECT')
     expect(res.storage!.getSessionHealth('s1').state).toBe('available')
     res.storage!.close()

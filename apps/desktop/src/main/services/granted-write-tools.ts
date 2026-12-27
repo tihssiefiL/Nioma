@@ -9,6 +9,10 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
 import { describeError, type ChangedFile, type ProtectedWriteOperation } from '@nioma/protocol'
+import {
+  createPlaintextChangeBackupStore,
+  type ChangeBackupStore,
+} from '../storage/change-backup'
 import { assertWriteGrant, resolveWorkspacePath, toReal, type WorkspaceGrant } from './workspace'
 import {
   assertWriteVersion,
@@ -82,10 +86,17 @@ export class ChangeCollector {
    *   the target byte-for-byte untouched and a crash stays traceable.
    * @param meta Session/turn identifiers written into the run journal.
    */
+  /** 本轮写入日志的累计行（用于一次性写入加密日志文件）。 */
+  private journalLines: unknown[] = []
+  private readonly backupStore: ChangeBackupStore
+
   constructor(
     private readonly backupDir: string | null = null,
     private readonly meta: { sessionId?: string; runId?: string } = {},
-  ) {}
+    options: { backupStore?: ChangeBackupStore } = {},
+  ) {
+    this.backupStore = options.backupStore ?? createPlaintextChangeBackupStore()
+  }
 
   /**
    * 写入前：保存原始内容与写入意图、生成写入后的快照。
@@ -107,13 +118,19 @@ export class ChangeCollector {
     let isNew = existing ? existing.isNew : before === null
 
     if (this.backupDir) {
-      mkdirSync(this.backupDir, { recursive: true })
+      // 备份写入失败（含密钥不可用/启动门禁阻塞）时抛出，调用方尚未修改目标文件。
       if (!existing && before !== null) {
-        backupPath = join(this.backupDir, `${this.backupSeq++}.bak`)
-        writeFileSync(backupPath, before, 'utf8')
+        backupPath = this.backupStore.writeFile(
+          this.backupDir,
+          `${this.backupSeq++}.bak`,
+          before,
+        )
       }
-      const afterBackupPath = join(this.backupDir, `${this.backupSeq++}.after.bak`)
-      writeFileSync(afterBackupPath, after, 'utf8')
+      const afterBackupPath = this.backupStore.writeFile(
+        this.backupDir,
+        `${this.backupSeq++}.after.bak`,
+        after,
+      )
       this.appendJournal({
         ...(this.meta.sessionId ? { sessionId: this.meta.sessionId } : {}),
         ...(this.meta.runId ? { runId: this.meta.runId } : {}),
@@ -184,7 +201,8 @@ export class ChangeCollector {
 
   private appendJournal(line: WriteJournalLine): void {
     if (!this.backupDir) return
-    appendFileSync(join(this.backupDir, 'journal.jsonl'), `${JSON.stringify(line)}\n`, 'utf8')
+    this.journalLines.push(line)
+    this.backupStore.writeJournal(this.backupDir, this.journalLines)
   }
 
   /**

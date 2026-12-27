@@ -13,7 +13,9 @@ function DiffBlock({ plan }: { plan: RevertFilePlan }): React.JSX.Element {
             ? '文件已被移动或删除'
             : plan.reason === 'backup-missing'
               ? '备份缺失，无法还原'
-              : plan.reason === 'unverified'
+              : plan.reason === 'backup-unavailable'
+                ? '备份暂时无法解开（密钥不可用或备份损坏），无法还原'
+                : plan.reason === 'unverified'
                 ? '旧记录没有内容指纹，需确认后再撤销'
                 : '文件在 Agent 修改后又被编辑过'}
         </span>

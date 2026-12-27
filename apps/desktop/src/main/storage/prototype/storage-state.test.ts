@@ -403,13 +403,16 @@ describe('S12–S14 搜索索引瞬时失败保留与恢复，项目元数据加
     restores.push(() => fx.keyring.setMode('available'))
     const broken = new ProjectSessionStore(join(fx.dir, 'projects.json'), { persistence })
     const status = broken.getRecoveryStatus()
-    expect(status.health).toBe('corrupt')
+    // 第十九轮：密钥不可用有独立于 corrupt 的可重试只读状态（仍绝不返回可写空存储）。
+    expect(status.health).toBe('unavailable')
+    expect(status.retryable).toBe(true)
+    expect(status.readOnly).toBe(true)
     expect(status.message).toContain('钥匙串')
     expect(broken.listAllSessions()).toEqual([])
     mkdirSync(join(fx.dir, 'x'), { recursive: true })
     expect(() =>
       broken.createProject({ name: '不应写入', root: join(fx.dir, 'x') }),
-    ).toThrowError(/损坏/)
+    ).toThrowError(/只读|损坏/)
     expect(readFileSync(metaPath).equals(before)).toBe(true)
   })
 

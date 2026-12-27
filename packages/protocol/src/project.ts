@@ -284,8 +284,22 @@ export interface ProjectCreateInput {
   token?: string
 }
 
-/** 项目/会话索引（projects.json）的健康状态。 */
-export type StoreHealth = 'ok' | 'recovered' | 'corrupt'
+/**
+ * 项目/会话索引（projects.json）的健康状态。
+ *
+ * - ok / recovered：正常可读写；
+ * - corrupt：格式损坏或解密校验失败，保留原件并只读；
+ * - missing：存储已初始化但项目元数据缺失（只读，需显式恢复）；
+ * - unavailable：密钥不可用、权限不足或状态文件缺失（只读/可重试）；
+ * - unsupported：元数据格式版本不支持（只读）。
+ */
+export type StoreHealth =
+  | 'ok'
+  | 'recovered'
+  | 'corrupt'
+  | 'missing'
+  | 'unavailable'
+  | 'unsupported'
 
 export interface StoreRecoveryStatus {
   health: StoreHealth
@@ -296,6 +310,14 @@ export interface StoreRecoveryStatus {
   /** 副本的写入时间（毫秒）。 */
   backupAt?: number
   message?: string
+  /** 明确错误码（如 STORE_METADATA_MISSING / KEY_UNAVAILABLE）。 */
+  code?: string
+  /** 是否必须经显式恢复流程才能继续写入。 */
+  recoveryRequired?: boolean
+  /** 暂时性错误（例如系统密钥暂不可用）是否可重试。 */
+  retryable?: boolean
+  /** 当前索引是否处于只读状态（任何业务写入都会被拒绝）。 */
+  readOnly?: boolean
 }
 
 /** 从会话日志重建索引的候选结果，应用前由用户确认。 */

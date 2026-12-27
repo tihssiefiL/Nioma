@@ -49,6 +49,8 @@ import type { AttachmentService } from '../services/attachment-service'
 import type { McpStore } from '../services/mcp-store'
 import { forkSession, type ForkRuntime } from '../services/session-fork'
 import { removeSessionWithChildren } from '../services/session-removal'
+import { getConfigDir } from '../config-paths'
+import { resolveChangeBackupStore } from '../storage/change-backup'
 import { setGeneralTools } from '../services/session-tools'
 import { setSessionModel } from '../services/session-model'
 import { ensureGeneralWorkspace, generalWorkspacePath } from '../services/general-workspace'
@@ -139,6 +141,7 @@ export function registerSessionIpc(
   const knownMcpServers = (): string[] => mcpStore?.list().map((server) => server.name) ?? []
   // B1.1 写入前复核：撤销 / 检查点恢复也是真实写入，按最新项目登记表再判一次。
   // 项目会话可以撤销自己项目的改动；通用（Chat）会话对已登记项目只能读。
+  const backupStore = resolveChangeBackupStore({ env: process.env, configDir: getConfigDir() })
   const revertService = new RevertService(sessionLog, (sessionId, paths) => {
     const session = store.getSession(sessionId)
     const ownProjectId =
@@ -154,7 +157,7 @@ export function registerSessionIpc(
     if (!decision.allowed) {
       throw new Error(decision.message ?? '目标受已登记项目保护，拒绝写入')
     }
-  })
+  }, { backupStore })
 
   // Todos belong to the bound project, so the session only decides the bucket.
   const todoScope = (sessionId: string): string | undefined =>
@@ -165,7 +168,7 @@ export function registerSessionIpc(
   // persisted latch keeps it from resurrecting, which is what makes the
   // default conversation deletable like any other row.
   // 索引损坏时进入只读恢复流程：绝不能在空数据上补默认会话或落盘覆盖原件。
-  if (!store.isCorrupt()) {
+  if (!store.isReadOnly()) {
     if (store.listAllSessions().length === 0 && !store.isLegacyMigrated()) {
       const firstChannel = channelService.list()[0]
       store.createSession({
@@ -528,7 +531,11 @@ export function registerSessionIpc(
         ...(analysisBusy ? { analysisBusy } : {}),
         cleanup: (removedId) => {
           // Session-scoped "allow this command" grants die with the session.
-          memoryStore?.clearSession(removedId)
+          try {
+            memoryStore?.clearSession(removedId)
+          } catch {
+            /* 记忆存储处于只读异常态时不影响会话删除 */
+          }
           interactions?.clearSession(removedId)
           sessionDirGrants?.clearSession(removedId)
           // 会话名下的隐藏页面同样随之销毁，不能留到空闲回收才发现主语已删。

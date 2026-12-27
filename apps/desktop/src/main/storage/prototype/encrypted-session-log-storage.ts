@@ -1,4 +1,16 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { SESSION_FORMAT_VERSION } from '@nioma/protocol'
 import {
@@ -79,6 +91,11 @@ export interface EncryptedSessionLogStorageOptions {
   now?: () => number
   /** 写句柄缓存上限（按会话），默认 8；空闲句柄按 LRU 关闭并释放锁。 */
   maxOpenWriteLogs?: number
+  /**
+   * 外部业务证据：项目/会话元数据里是否登记过该会话（例如 ProjectSessionStore）。
+   * 标记文件与注册表都丢失时，它仍能证明「这个会话曾经存在」，避免误判为空会话。
+   */
+  knownSession?: (sessionId: string) => boolean
 }
 
 export interface SessionStorageDiagnostics {
@@ -88,6 +105,35 @@ export interface SessionStorageDiagnostics {
   activeWrites: number
   evictions: number
   releaseErrors: string[]
+  /** 存在性标记相关诊断（写入/激活/损坏等），绝不包含业务内容或密钥。 */
+  markerErrors: string[]
+  /** 当前仍处于待激活（初始化未完成）的会话数。 */
+  pendingActivations: number
+}
+
+const MARKER_FORMAT = 'nioma-session-generation'
+const MARKER_VERSION = 2
+
+type MarkerRead =
+  | { kind: 'none' }
+  | { kind: 'pending'; createdAt: number }
+  | { kind: 'active'; createdAt: number; activatedAt?: number }
+  | { kind: 'corrupt'; message: string }
+  | { kind: 'mismatch'; message: string }
+  | { kind: 'unsupported'; message: string }
+  | { kind: 'unavailable'; message: string }
+
+function isSafeSessionId(sessionId: string): boolean {
+  return (
+    typeof sessionId === 'string' &&
+    sessionId.length > 0 &&
+    sessionId.length <= 256 &&
+    sessionId !== '.' &&
+    sessionId !== '..' &&
+    !sessionId.includes('/') &&
+    !sessionId.includes('\\') &&
+    !/[\u0000-\u001f\u007f]/.test(sessionId)
+  )
 }
 
 export class EncryptedSessionLogStorage implements SessionLogStorage {
@@ -105,6 +151,9 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
   private peakReadHandles = 0
   private evictions = 0
   private readonly releaseErrors: string[] = []
+  private readonly markerErrors: string[] = []
+  private readonly pendingActivations = new Set<string>()
+  private readonly knownSession: ((sessionId: string) => boolean) | undefined
   private closed = false
 
   constructor(options: EncryptedSessionLogStorageOptions) {
@@ -114,6 +163,7 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
     this.syncMode = options.syncMode ?? 'each'
     this.now = options.now ?? Date.now
     this.maxOpenWriteLogs = Math.max(1, Math.floor(options.maxOpenWriteLogs ?? 8))
+    this.knownSession = options.knownSession
   }
 
   private sessionDir(sessionId: string): string {
@@ -125,32 +175,215 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
   }
 
   /**
-   * 会话日志存在性标记（放在会话目录之外，只含 sessionId/格式版本/创建时间等
+   * 会话日志存在性标记（放在会话目录之外，只含 sessionId/格式版本/状态/时间等
    * 非敏感元数据）。用于区分「从未写入过的新会话」与「已有会话日志被删除」，
    * 否则整目录丢失会被误判为合法的空会话。
+   *
+   * 第十九轮起采用两阶段协议：
+   * - 首次创建日志前先持久化 `pending` 标记（失败则整体失败，不创建日志、不报成功）；
+   * - 日志记录成功提交后再原子替换为 `active` 并写入注册表（附加存在性证据）。
+   * 标记丢失/损坏、目录不可访问都不会被静默视为 fresh。
    */
+  private markerDir(): string {
+    return join(this.rootDir, '.session-generations')
+  }
+
   private markerPath(sessionId: string): string {
-    return join(this.rootDir, '.session-generations', `${encodeURIComponent(sessionId)}.json`)
+    return join(this.markerDir(), `${encodeURIComponent(sessionId)}.json`)
   }
 
-  private hasMarker(sessionId: string): boolean {
-    return existsSync(this.markerPath(sessionId))
+  private registryPath(): string {
+    return join(this.markerDir(), 'registry.jsonl')
   }
 
-  private recordGeneration(sessionId: string): void {
-    const path = this.markerPath(sessionId)
-    if (existsSync(path)) return
+  private readMarker(sessionId: string): MarkerRead {
+    const dir = this.markerDir()
     try {
-      mkdirSync(join(this.rootDir, '.session-generations'), { recursive: true, mode: 0o700 })
-      writeFileAtomicDurable(
-        path,
-        `${JSON.stringify({ sessionId, format: 'nioma-encrypted-append', createdAt: this.now() })}\n`,
-        { mode: 0o600 },
-      )
+      const st = statSync(dir)
+      if (!st.isDirectory()) {
+        return { kind: 'unavailable', message: '会话存在性标记目录被非目录占用' }
+      }
     } catch (error) {
-      this.releaseErrors.push(
-        `写入会话 generation 标记失败（${sessionId}）：${error instanceof Error ? error.message : String(error)}`,
-      )
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') return { kind: 'none' }
+      return { kind: 'unavailable', message: `无法访问会话存在性标记目录（${code ?? 'unknown'}）` }
+    }
+    let text: string
+    try {
+      text = readFileSync(this.markerPath(sessionId), 'utf8')
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') return { kind: 'none' }
+      return { kind: 'unavailable', message: `无法读取会话存在性标记（${code ?? 'unknown'}）` }
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      return { kind: 'corrupt', message: '会话存在性标记 JSON 损坏' }
+    }
+    const record = parsed as {
+      format?: unknown
+      version?: unknown
+      sessionId?: unknown
+      state?: unknown
+      createdAt?: unknown
+      activatedAt?: unknown
+    } | null
+    if (!record || record.format !== MARKER_FORMAT) {
+      return { kind: 'corrupt', message: '会话存在性标记格式无效' }
+    }
+    if (record.version !== MARKER_VERSION) {
+      return { kind: 'unsupported', message: `会话存在性标记版本不支持：${String(record.version)}` }
+    }
+    if (record.sessionId !== sessionId) {
+      return { kind: 'mismatch', message: '会话存在性标记与 sessionId 不一致' }
+    }
+    if (typeof record.createdAt !== 'number' || !Number.isFinite(record.createdAt)) {
+      return { kind: 'corrupt', message: '会话存在性标记缺少创建时间' }
+    }
+    if (record.state === 'pending') return { kind: 'pending', createdAt: record.createdAt }
+    if (record.state === 'active') {
+      return {
+        kind: 'active',
+        createdAt: record.createdAt,
+        ...(typeof record.activatedAt === 'number' ? { activatedAt: record.activatedAt } : {}),
+      }
+    }
+    return { kind: 'corrupt', message: '会话存在性标记状态无效' }
+  }
+
+  /**
+   * 注册表是标记之外的第二存在性证据：追加式 JSONL，按 (sessionId, event) 记录
+   * created / deleted。无法读取时返回 unavailable，不让调用方误判 fresh。
+   */
+  private registryState(sessionId: string): 'yes' | 'no' | 'unavailable' {
+    let text: string
+    try {
+      text = readFileSync(this.registryPath(), 'utf8')
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') return 'no'
+      return 'unavailable'
+    }
+    let found = false
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue
+      try {
+        const record = JSON.parse(line) as { sessionId?: unknown; event?: unknown }
+        if (record.sessionId !== sessionId) continue
+        found = record.event === 'deleted' ? false : true
+      } catch {
+        // 追加式注册表可能因崩溃留下半行；已解析记录仍有效。
+      }
+    }
+    return found ? 'yes' : 'no'
+  }
+
+  private priorEvidence(sessionId: string): 'yes' | 'no' | 'unavailable' {
+    const registry = this.registryState(sessionId)
+    if (registry === 'unavailable') return 'unavailable'
+    if (registry === 'yes') return 'yes'
+    if (this.knownSession) {
+      try {
+        if (this.knownSession(sessionId)) return 'yes'
+      } catch {
+        return 'unavailable'
+      }
+    }
+    return 'no'
+  }
+
+  private recordMarkerError(sessionId: string, action: string, error: unknown): string {
+    const message = `${action}（${sessionId}）：${error instanceof Error ? error.message : String(error)}`
+    this.markerErrors.push(message)
+    this.releaseErrors.push(message)
+    return message
+  }
+
+  /** 首次创建日志前，确保 pending 存在性标记已可靠落盘；失败直接抛错。 */
+  private ensureMarkerBeforeCreate(sessionId: string): 'active' | 'pending' {
+    const marker = this.readMarker(sessionId)
+    if (marker.kind === 'active') return 'active'
+    if (marker.kind === 'pending') return 'pending'
+    if (marker.kind === 'unavailable') {
+      throw new SessionStorageError('SESSION_MARKER_UNAVAILABLE', 'unavailable', marker.message, {
+        retryable: true,
+      })
+    }
+    if (marker.kind === 'corrupt' || marker.kind === 'mismatch') {
+      throw new SessionStorageError('SESSION_MARKER_CORRUPT', 'corrupted', marker.message, {
+        recoveryRequired: true,
+      })
+    }
+    if (marker.kind === 'unsupported') {
+      throw new SessionStorageError('SESSION_MARKER_UNSUPPORTED', 'format-unsupported', marker.message)
+    }
+    try {
+      mkdirSync(this.markerDir(), { recursive: true, mode: 0o700 })
+      const record = {
+        format: MARKER_FORMAT,
+        version: MARKER_VERSION,
+        sessionId,
+        state: 'pending',
+        createdAt: this.now(),
+      }
+      writeFileAtomicDurable(this.markerPath(sessionId), `${JSON.stringify(record)}\n`, { mode: 0o600 })
+    } catch (error) {
+      const message = this.recordMarkerError(sessionId, '写入会话存在性标记失败', error)
+      throw new SessionStorageError('SESSION_MARKER_WRITE_FAILED', 'incomplete', message, {
+        retryable: true,
+      })
+    }
+    return 'pending'
+  }
+
+  private appendRegistry(sessionId: string, event: 'created' | 'deleted'): void {
+    try {
+      mkdirSync(this.markerDir(), { recursive: true, mode: 0o700 })
+      const line = `${JSON.stringify({ event, sessionId, at: this.now() })}\n`
+      const fd = openSync(this.registryPath(), 'a', 0o600)
+      try {
+        writeSync(fd, line)
+        fsyncSync(fd)
+      } finally {
+        closeSync(fd)
+      }
+    } catch (error) {
+      this.recordMarkerError(sessionId, '写入会话注册表失败', error)
+    }
+  }
+
+  /** 日志提交后把 pending 标记原子替换为 active；失败不破坏已提交记录。 */
+  private activateMarker(sessionId: string): void {
+    const marker = this.readMarker(sessionId)
+    if (marker.kind === 'active') {
+      this.pendingActivations.delete(sessionId)
+      this.appendRegistry(sessionId, 'created')
+      return
+    }
+    if (marker.kind !== 'pending' && marker.kind !== 'none') {
+      this.recordMarkerError(sessionId, `激活会话存在性标记失败（${marker.kind}）`, marker.kind === 'corrupt' || marker.kind === 'mismatch' || marker.kind === 'unsupported' ? marker.message : marker.kind)
+      this.pendingActivations.add(sessionId)
+      return
+    }
+    const createdAt = marker.kind === 'pending' ? marker.createdAt : this.now()
+    try {
+      mkdirSync(this.markerDir(), { recursive: true, mode: 0o700 })
+      const record = {
+        format: MARKER_FORMAT,
+        version: MARKER_VERSION,
+        sessionId,
+        state: 'active',
+        createdAt,
+        activatedAt: this.now(),
+      }
+      writeFileAtomicDurable(this.markerPath(sessionId), `${JSON.stringify(record)}\n`, { mode: 0o600 })
+      this.pendingActivations.delete(sessionId)
+      this.appendRegistry(sessionId, 'created')
+    } catch (error) {
+      this.recordMarkerError(sessionId, '激活会话存在性标记失败', error)
+      this.pendingActivations.add(sessionId)
     }
   }
 
@@ -162,6 +395,8 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
       activeWrites: this.activeWrites.size,
       evictions: this.evictions,
       releaseErrors: [...this.releaseErrors],
+      markerErrors: [...this.markerErrors],
+      pendingActivations: this.pendingActivations.size,
     }
   }
 
@@ -215,6 +450,11 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
   }
 
   private fileState(sessionId: string): SessionStorageState | 'exists' {
+    const marker = this.readMarker(sessionId)
+    if (marker.kind === 'unavailable') return 'unavailable'
+    if (marker.kind === 'corrupt' || marker.kind === 'mismatch') return 'corrupted'
+    if (marker.kind === 'unsupported') return 'format-unsupported'
+    const prior = this.priorEvidence(sessionId)
     const dir = this.sessionDir(sessionId)
     let dirStat
     try {
@@ -222,10 +462,13 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code === 'ENOENT' || code === 'ENOTDIR') {
-        // 目录不存在但 generation 标记存在：已有会话日志被删除，不能当作新会话。
-        return this.hasMarker(sessionId) ? 'missing' : 'fresh'
+        if (marker.kind === 'active') return 'missing'
+        if (prior === 'unavailable') return 'unavailable'
+        if (prior === 'yes') return 'missing'
+        // pending 标记但尚未提交任何记录：初始化中断，可重试恢复，但绝不视为 fresh。
+        if (marker.kind === 'pending') return 'incomplete'
+        return 'fresh'
       }
-      if (code === 'EACCES' || code === 'EPERM') return 'unavailable'
       return 'unavailable'
     }
     if (!dirStat.isDirectory()) return 'unavailable'
@@ -237,17 +480,66 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code === 'ENOENT') {
-        // 已有会话目录：若目录里有任何持久化内容，缺失日志属于异常而非新会话。
         try {
           const entries = readdirSync(dir).filter((name) => !name.endsWith('.lock'))
           if (entries.length > 0) return 'missing'
-          return this.hasMarker(sessionId) ? 'missing' : 'fresh'
         } catch {
           return 'unavailable'
         }
+        if (marker.kind === 'active') return 'missing'
+        if (prior === 'unavailable') return 'unavailable'
+        if (prior === 'yes') return 'missing'
+        if (marker.kind === 'pending') return 'incomplete'
+        return 'fresh'
       }
       return 'unavailable'
     }
+  }
+
+  private probeError(sessionId: string, probe: SessionStorageState): SessionStorageError {
+    if (probe === 'missing') {
+      return new SessionStorageError(
+        'SESSION_LOG_MISSING',
+        'missing',
+        `会话 ${sessionId} 的加密日志缺失（会话目录或存在性证据仍存在），拒绝视为空会话`,
+        { recoveryRequired: true },
+      )
+    }
+    if (probe === 'incomplete') {
+      return new SessionStorageError(
+        'SESSION_INIT_INCOMPLETE',
+        'incomplete',
+        `会话 ${sessionId} 初始化未完成（存在性标记为 pending，尚无已提交日志），可重试`,
+        { retryable: true },
+      )
+    }
+    if (probe === 'corrupted') {
+      return new SessionStorageError(
+        'SESSION_MARKER_CORRUPT',
+        'corrupted',
+        `会话 ${sessionId} 的存在性标记损坏或与 sessionId 不一致，拒绝当作新会话`,
+        { recoveryRequired: true },
+      )
+    }
+    if (probe === 'format-unsupported') {
+      return new SessionStorageError(
+        'SESSION_MARKER_UNSUPPORTED',
+        'format-unsupported',
+        `会话 ${sessionId} 的存在性标记版本不支持`,
+      )
+    }
+    const marker = this.readMarker(sessionId)
+    if (marker.kind === 'unavailable') {
+      return new SessionStorageError('SESSION_MARKER_UNAVAILABLE', 'unavailable', marker.message, {
+        retryable: true,
+      })
+    }
+    return new SessionStorageError(
+      'SESSION_LOG_UNAVAILABLE',
+      'unavailable',
+      `会话 ${sessionId} 的加密日志不可访问`,
+      { retryable: true },
+    )
   }
 
   private errorResult(error: SessionStorageError): SessionStorageResult {
@@ -269,14 +561,7 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
     const probe = this.fileState(sessionId)
     if (probe === 'fresh') return { fresh: true }
     if (probe !== 'exists') {
-      throw new SessionStorageError(
-        probe === 'missing' ? 'SESSION_LOG_MISSING' : 'SESSION_LOG_UNAVAILABLE',
-        probe,
-        probe === 'missing'
-          ? `会话 ${sessionId} 的加密日志缺失（会话目录仍存在），拒绝视为空会话`
-          : `会话 ${sessionId} 的加密日志不可访问`,
-        { retryable: probe === 'unavailable', recoveryRequired: probe === 'missing' },
-      )
+      throw this.probeError(sessionId, probe)
     }
     let log: EncryptedAppendLog | null = null
     this.openReadHandles += 1
@@ -295,6 +580,14 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
         })
       } catch (error) {
         throw this.mapOpenError(error)
+      }
+      if (log.info.recordCount === 0 && this.readMarker(sessionId).kind === 'pending') {
+        throw new SessionStorageError(
+          'SESSION_INIT_INCOMPLETE',
+          'incomplete',
+          `会话 ${sessionId} 初始化未完成（存在性标记为 pending，尚无已提交记录），可重试`,
+          { retryable: true },
+        )
       }
       return { fresh: false, value: fn(log) }
     } finally {
@@ -381,17 +674,12 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
   }
 
   private validateNewSessionWritable(sessionId: string): void {
+    if (!isSafeSessionId(sessionId)) {
+      throw new SessionStorageError('SESSION_ID_INVALID', 'unavailable', '会话 ID 无效')
+    }
     const probe = this.fileState(sessionId)
-    if (probe === 'exists') return
-    if (probe === 'fresh') return
-    throw new SessionStorageError(
-      probe === 'missing' ? 'SESSION_LOG_MISSING' : 'SESSION_LOG_UNAVAILABLE',
-      probe,
-      probe === 'missing'
-        ? `会话 ${sessionId} 的加密日志缺失，拒绝自动创建空日志覆盖恢复路径`
-        : `会话 ${sessionId} 的加密日志目录不可用`,
-      { retryable: probe === 'unavailable', recoveryRequired: probe === 'missing' },
-    )
+    if (probe === 'exists' || probe === 'fresh' || probe === 'incomplete') return
+    throw this.probeError(sessionId, probe)
   }
 
   private evictOneWrite(): void {
@@ -436,13 +724,17 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
     this.validateNewSessionWritable(sessionId)
     const fileExists = existsSync(this.eventsPath(sessionId))
     if (!fileExists) {
-      // 新建日志前先确认密钥可用/可创建，避免系统钥匙串不可用时留下空日志文件。
+      // 新建日志前先确认密钥可用/可创建，避免系统钥匙串不可用时留下空日志/标记。
       try {
         this.provider.getOrCreateKey(this.purpose, { create: true })
       } catch (error) {
         throw this.mapOpenError(error)
       }
     }
+    // 关键：先可靠落盘 pending 存在性标记，再创建日志；标记失败则整体失败，
+    // 不创建日志、不缓存句柄、不向调用方报告追加成功。
+    const markerState = this.ensureMarkerBeforeCreate(sessionId)
+    if (markerState === 'pending') this.pendingActivations.add(sessionId)
     if (this.logs.size >= this.maxOpenWriteLogs) this.evictOneWrite()
     let log: EncryptedAppendLog
     try {
@@ -458,7 +750,6 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
     } catch (error) {
       throw this.mapOpenError(error)
     }
-    if (!fileExists) this.recordGeneration(sessionId)
     this.logs.set(sessionId, log)
     this.peakWriteLogs = Math.max(this.peakWriteLogs, this.logs.size)
     return log
@@ -467,6 +758,7 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
   appendEvent(sessionId: string, event: unknown): void {
     const log = this.openWriteLog(sessionId)
     this.activeWrites.add(sessionId)
+    let committed = false
     try {
       if (log.info.recordCount === 0) {
         log.append({
@@ -476,11 +768,40 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
         })
       }
       log.append(event as Record<string, unknown>)
+      committed = true
     } catch (error) {
       throw this.mapOpenError(error)
     } finally {
       this.activeWrites.delete(sessionId)
     }
+    if (committed && this.pendingActivations.has(sessionId)) {
+      this.activateMarker(sessionId)
+      if (this.pendingActivations.has(sessionId)) {
+        // 激活失败：不让下一次写入复用这个未完成初始化的实例；
+        // 已提交记录保持在日志中，绝不回滚。
+        this.evictUnactivated(sessionId)
+      }
+    }
+  }
+
+  private evictUnactivated(sessionId: string): void {
+    if (this.activeWrites.has(sessionId)) return
+    const log = this.logs.get(sessionId)
+    if (!log) return
+    this.logs.delete(sessionId)
+    try {
+      log.flush()
+    } catch (error) {
+      this.recordMarkerError(sessionId, 'flush 未完成初始化的会话失败', error)
+    }
+    try {
+      log.close()
+      const failure = log.closeFailureReason
+      if (failure) this.recordMarkerError(sessionId, '关闭未完成初始化的会话失败', failure)
+    } catch (error) {
+      this.recordMarkerError(sessionId, '关闭未完成初始化的会话失败', error)
+    }
+    this.evictions += 1
   }
 
   private thinkingStore(sessionId: string): EncryptedStore {
@@ -516,21 +837,8 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
       stat: (sessionId: string): SourceStat | null => {
         const probe = this.fileState(sessionId)
         if (probe === 'fresh') return null
-        if (probe === 'missing') {
-          throw new SessionStorageError(
-            'SESSION_LOG_MISSING',
-            'missing',
-            `会话 ${sessionId} 的加密日志缺失`,
-            { recoveryRequired: true },
-          )
-        }
         if (probe !== 'exists') {
-          throw new SessionStorageError(
-            'SESSION_LOG_UNAVAILABLE',
-            probe,
-            `会话 ${sessionId} 的加密日志不可访问`,
-            { retryable: true },
-          )
+          throw this.probeError(sessionId, probe)
         }
         try {
           const st = statSync(this.eventsPath(sessionId))
@@ -566,14 +874,7 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
     const probe = this.fileState(sessionId)
     if (probe === 'fresh') return null
     if (probe !== 'exists') {
-      throw new SessionStorageError(
-        probe === 'missing' ? 'SESSION_LOG_MISSING' : 'SESSION_LOG_UNAVAILABLE',
-        probe,
-        probe === 'missing'
-          ? `会话 ${sessionId} 的加密日志缺失（会话目录仍存在），拒绝视为空会话`
-          : `会话 ${sessionId} 的加密日志不可访问`,
-        { retryable: probe === 'unavailable', recoveryRequired: probe === 'missing' },
-      )
+      throw this.probeError(sessionId, probe)
     }
     try {
       const log = EncryptedAppendLog.open({
@@ -847,6 +1148,42 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
       this.releaseErrors.push(`close 会话 ${sessionId} 失败：${message}`)
       return { released: true, error: message }
     }
+  }
+
+  /**
+   * 明确删除某会话的加密日志与存在性标记（仅用于显式删除语义，例如测试或
+   * 明确的清理操作；普通「删除会话」只删索引、日志保留）。删除后同一 ID 再次
+   * 创建视为新会话，注册表记录 deleted 事件。
+   */
+  deleteSession(sessionId: string): void {
+    if (!isSafeSessionId(sessionId)) {
+      throw new SessionStorageError('SESSION_ID_INVALID', 'unavailable', '会话 ID 无效')
+    }
+    if (this.activeWrites.has(sessionId)) {
+      throw new SessionStorageError('LOCKED', 'locked', '会话正在写入，稍后重试删除', {
+        retryable: true,
+      })
+    }
+    const log = this.logs.get(sessionId)
+    if (log) {
+      this.logs.delete(sessionId)
+      try {
+        log.close()
+      } catch {
+        /* 删除场景忽略关闭失败 */
+      }
+    }
+    this.pendingActivations.delete(sessionId)
+    const dir = this.sessionDir(sessionId)
+    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
+    const markerPath = this.markerPath(sessionId)
+    try {
+      unlinkSync(markerPath)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT') this.recordMarkerError(sessionId, '删除会话存在性标记失败', error)
+    }
+    this.appendRegistry(sessionId, 'deleted')
   }
 
   /** 纯逻辑分叉：把源会话截至指定事件序号（含）的记录以新会话 ID 重新加密写入。 */

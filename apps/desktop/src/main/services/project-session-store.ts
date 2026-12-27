@@ -81,6 +81,8 @@ export interface SessionRecord {
   expertId?: string
   /** 外部接管任务创建的会话：对应任务 id。 */
   workerTaskId?: string
+  /** 加密会话日志是否已成功落盘过首条事件（仅用于存在性证据，不参与排序）。 */
+  logInitialized?: boolean
 }
 
 interface StoreShape {
@@ -94,10 +96,32 @@ interface StoreShape {
   sessions: SessionRecord[]
 }
 
+/**
+ * 持久化后端的结构化读取结果。
+ *
+ * `fresh` 只允许用于「确认是真正的新安装 / 尚未写入过元数据」；
+ * 已有存储但元数据文件缺失必须是 `missing`，不能当作 `fresh`。
+ */
+export type PersistenceReadState =
+  | { kind: 'ok'; text: string }
+  | { kind: 'fresh' }
+  | { kind: 'missing'; message?: string }
+  | {
+      kind: 'unavailable'
+      code?: string
+      message?: string
+      retryable?: boolean
+      recoveryRequired?: boolean
+    }
+  | { kind: 'unsupported'; message?: string }
+  | { kind: 'corrupt'; message?: string }
+
 /** 可选：项目/会话索引的持久化后端抽象（缺省沿用明文 projects.json）。 */
 export interface ProjectSessionStorePersistence {
   read(): string | null
   write(text: string): void
+  /** 结构化状态读取（加密元数据适配器必须提供）；缺省回退旧的 read() 语义。 */
+  readState?(): PersistenceReadState
 }
 
 export class ProjectSessionStore {
@@ -110,6 +134,9 @@ export class ProjectSessionStore {
   private health: StoreHealth = 'ok'
   private corruptPath: string | undefined
   private loadError: string | undefined
+  private stateCode: string | undefined
+  private recoveryRequired = false
+  private retryable = false
 
   constructor(
     storePath: string = join(getConfigDir(), 'projects.json'),
@@ -122,6 +149,11 @@ export class ProjectSessionStore {
     this.data = this.load()
   }
 
+  /** 索引是否处于只读（不可写）状态；缺失/不可用/不支持/损坏都拒绝写入。 */
+  isReadOnly(): boolean {
+    return this.health !== 'ok' && this.health !== 'recovered'
+  }
+
   /** 索引是否处于损坏只读状态（此时任何写入都会被拒绝）。 */
   isCorrupt(): boolean {
     return this.health === 'corrupt'
@@ -129,16 +161,25 @@ export class ProjectSessionStore {
 
   getRecoveryStatus(): StoreRecoveryStatus {
     const backup = this.backupInfo()
+    const readOnly = this.isReadOnly()
     return {
       health: this.health,
       ...(this.corruptPath ? { corruptPath: this.corruptPath } : {}),
       ...(backup ? { backupPath: this.backupPath, backupAt: backup } : {}),
       ...(this.loadError ? { message: this.loadError } : {}),
+      ...(this.stateCode ? { code: this.stateCode } : {}),
+      ...(this.recoveryRequired ? { recoveryRequired: true } : {}),
+      ...(this.retryable ? { retryable: true } : {}),
+      ...(readOnly ? { readOnly: true } : {}),
     }
   }
 
   /** 用上一次正常副本覆盖当前索引；原损坏文件已另存，不会被删。 */
   restoreFromBackup(): StoreRecoveryStatus {
+    if (this.persistence) {
+      // 加密元数据模式绝不混用明文 projects.json.bak 恢复入口。
+      throw new Error('加密存储模式不支持从明文备份副本恢复，请使用加密恢复流程')
+    }
     if (!existsSync(this.backupPath)) throw new Error('没有可用的上次正常副本')
     let parsed: unknown
     try {
@@ -152,12 +193,24 @@ export class ProjectSessionStore {
     this.health = 'ok'
     this.corruptPath = undefined
     this.loadError = undefined
+    this.stateCode = undefined
+    this.recoveryRequired = false
+    this.retryable = false
     this.writeDirect()
     return this.getRecoveryStatus()
   }
 
   /** 从会话目录与 Pi transcript 的 cwd 重建项目/会话索引（仅预览，不写盘）。 */
   previewRebuild(): StoreRebuildCandidate {
+    if (this.persistence) {
+      // 加密模式下 sessionsDir 中是密文而非 events.jsonl；按明文扫描会得到空候选
+      // 并在应用时覆盖旧关联，因此在错误/未知状态下明确拒绝直接重建。
+      throw new Error(
+        this.isReadOnly()
+          ? '项目索引处于只读异常状态，禁止直接重建索引（请先恢复元数据或密钥）'
+          : '加密存储模式尚未支持从明文会话目录重建项目索引',
+      )
+    }
     const projects = new Map<string, ProjectRecord>()
     const sessions: SessionRecord[] = []
     const unresolvedSessionIds: string[] = []
@@ -223,6 +276,13 @@ export class ProjectSessionStore {
 
   /** 应用用户确认的重建结果。 */
   applyRebuild(candidate: StoreRebuildCandidate): StoreRecoveryStatus {
+    if (this.persistence) {
+      throw new Error(
+        this.isReadOnly()
+          ? '项目索引处于只读异常状态，禁止应用重建结果覆盖旧关联'
+          : '加密存储模式尚未支持应用明文重建结果',
+      )
+    }
     this.data = {
       version: 1,
       legacyMigrated: true,
@@ -232,6 +292,9 @@ export class ProjectSessionStore {
     this.health = 'ok'
     this.corruptPath = undefined
     this.loadError = undefined
+    this.stateCode = undefined
+    this.recoveryRequired = false
+    this.retryable = false
     this.writeDirect()
     return this.getRecoveryStatus()
   }
@@ -270,6 +333,7 @@ export class ProjectSessionStore {
 
   /** Latch the one-shot legacy migration; idempotent and persisted. */
   markLegacyMigrated(): void {
+    this.assertWritable()
     if (this.data.legacyMigrated) return
     this.data = { ...this.data, legacyMigrated: true }
     this.flush()
@@ -279,7 +343,25 @@ export class ProjectSessionStore {
     return this.data.sessions.find((session) => session.id === id)
   }
 
+  /**
+   * 记录该会话的加密日志已成功落盘过（第十九轮存在性证据）。
+   * 不修改 updatedAt（避免影响侧栏排序），只落一个布尔标记；只读状态下安全忽略。
+   */
+  markSessionLogInitialized(id: string): void {
+    if (this.isReadOnly()) return
+    const session = this.getSession(id)
+    if (!session || session.logInitialized === true) return
+    this.data = {
+      ...this.data,
+      sessions: this.data.sessions.map((item) =>
+        item.id === id ? { ...item, logInitialized: true } : item,
+      ),
+    }
+    this.flush()
+  }
+
   createProject(input: { name: string; root: string }): ProjectRecord {
+    this.assertWritable()
     const name = input.name.trim() || input.root.split('/').pop() || '未命名项目'
     // 盘符根/文件系统根不是项目：整盘扫描会撞上读不了的系统目录，整盘写授权也超出
     // 项目边界。与会话引用（REFERENCE_ROOT_FORBIDDEN）保持同一口径。
@@ -336,6 +418,7 @@ export class ProjectSessionStore {
     /** 外部接管任务创建的会话。 */
     workerTaskId?: string
   }): SessionRecord {
+    this.assertWritable()
     const project = this.getProject(input.projectId)
     if (input.projectId && !project) throw new Error('项目不存在')
     if (input.id && this.getSession(input.id)) return this.getSession(input.id) as SessionRecord
@@ -389,6 +472,7 @@ export class ProjectSessionStore {
   }
 
   removeProject(id: string): void {
+    this.assertWritable()
     const project = this.getProject(id)
     if (!project) return
 
@@ -412,6 +496,7 @@ export class ProjectSessionStore {
    * 崩溃就只剩半棵树，下次启动还会把孤儿当正常会话列出来。
    */
   removeSessions(ids: readonly string[]): void {
+    this.assertWritable()
     if (ids.length === 0) return
     const drop = new Set(ids)
     this.data = {
@@ -425,6 +510,7 @@ export class ProjectSessionStore {
    *  记的是会话活动与项目配置，不是最后一次点按钮。归档也不解除目录绑定，
    *  目录监听、文件授权、会话索引全部保持原样。 */
   setProjectArchived(id: string, archived: boolean): ProjectRecord {
+    this.assertWritable()
     const project = this.getProject(id)
     if (!project) throw new Error('项目不存在')
 
@@ -444,6 +530,7 @@ export class ProjectSessionStore {
    * 「最后一次真实活动」（决定默认选中哪个项目），改个名字不该让它变新。
    */
   renameProject(id: string, name: string): ProjectRecord {
+    this.assertWritable()
     const project = this.getProject(id)
     if (!project) throw new Error('项目不存在')
     const next: ProjectRecord = { ...project, name: normalizeDisplayName(name, PROJECT_NAME_MAX, '项目名称') }
@@ -473,6 +560,7 @@ export class ProjectSessionStore {
       >
     >,
   ): SessionRecord {
+    this.assertWritable()
     const session = this.getSession(id)
     if (!session) throw new Error('会话不存在')
 
@@ -501,6 +589,7 @@ export class ProjectSessionStore {
    * 分叉出来的分支改名后不再自动带序号，下次分叉按已有标题编号（见 session-fork）。
    */
   renameSession(id: string, title: string): SessionRecord {
+    this.assertWritable()
     const session = this.getSession(id)
     if (!session) throw new Error('会话不存在')
     const next: SessionRecord = {
@@ -518,6 +607,7 @@ export class ProjectSessionStore {
   /** 手动归档 / 取消归档。只改标记，不碰 updatedAt：侧栏时间和顺序记的是
    *  最后一次对话活动，不是最后一次点按钮。星标是纯标记，归档不动它。 */
   setSessionArchived(id: string, archived: boolean): SessionRecord {
+    this.assertWritable()
     const session = this.getSession(id)
     if (!session) throw new Error('会话不存在')
 
@@ -535,6 +625,7 @@ export class ProjectSessionStore {
    * 用户拿它当「这条我要回头看」的记号，没有置顶含义：列表始终按最近活动排。
    */
   setSessionStarred(id: string, starred: boolean): SessionRecord {
+    this.assertWritable()
     const session = this.getSession(id)
     if (!session) throw new Error('会话不存在')
 
@@ -549,6 +640,7 @@ export class ProjectSessionStore {
 
   /** 替换项目的库技能引用列表（按名引用，不复制实体）。 */
   setSkillRefs(projectId: string, names: string[]): ProjectRecord {
+    this.assertWritable()
     const project = this.getProject(projectId)
     if (!project) throw new Error('项目不存在')
 
@@ -564,6 +656,7 @@ export class ProjectSessionStore {
 
   /** 替换项目引用工作区列表（只改引用记录，不碰磁盘文件）。 */
   setLinkedRoots(projectId: string, linkedRoots: ProjectLinkedRoot[]): ProjectRecord {
+    this.assertWritable()
     const project = this.getProject(projectId)
     if (!project) throw new Error('项目不存在')
 
@@ -581,34 +674,89 @@ export class ProjectSessionStore {
   }
 
   load(): StoreShape {
+    const empty = (): StoreShape => ({ version: 1, legacyMigrated: false, projects: [], sessions: [] })
     if (this.persistence) {
       let raw: string | null
-      try {
-        raw = this.persistence.read()
-      } catch (error) {
-        this.markCorrupt(error)
-        return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
-      }
-      if (raw === null) {
-        return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
+      if (this.persistence.readState) {
+        let result: PersistenceReadState
+        try {
+          result = this.persistence.readState()
+        } catch (error) {
+          // 适配器自身异常：按不可用处理，绝不当成新安装。
+          this.markStateError('unavailable', 'STORE_READ_FAILED', error, { retryable: true })
+          return empty()
+        }
+        if (result.kind === 'fresh') return empty()
+        if (result.kind === 'missing') {
+          this.markStateError('missing', 'STORE_METADATA_MISSING', result.message ?? '项目元数据文件缺失')
+          return empty()
+        }
+        if (result.kind === 'unsupported') {
+          this.markStateError(
+            'unsupported',
+            'STORE_FORMAT_UNSUPPORTED',
+            result.message ?? '项目元数据格式版本不支持',
+          )
+          return empty()
+        }
+        if (result.kind === 'unavailable') {
+          this.markStateError('unavailable', result.code ?? 'STORE_UNAVAILABLE', result.message ?? '项目元数据读取不可用', {
+            retryable: result.retryable,
+            recoveryRequired: result.recoveryRequired,
+          })
+          return empty()
+        }
+        if (result.kind === 'corrupt') {
+          this.markStateError('corrupt', 'STORE_CORRUPT', result.message ?? '项目元数据损坏')
+          return empty()
+        }
+        raw = result.text
+      } else {
+        try {
+          raw = this.persistence.read()
+        } catch (error) {
+          this.markStateError('unavailable', 'STORE_READ_FAILED', error, { retryable: true })
+          return empty()
+        }
+        if (raw === null) {
+          return empty()
+        }
       }
       try {
         const parsed: unknown = JSON.parse(raw)
+        const unknownVersion = unsupportedStoreVersion(parsed)
+        if (unknownVersion !== null) {
+          this.markStateError(
+            'unsupported',
+            'STORE_FORMAT_UNSUPPORTED',
+            `项目索引格式版本不支持：${unknownVersion}`,
+          )
+          return empty()
+        }
         const data = this.sanitize(parsed)
         if (!data) {
-          this.markCorrupt(new Error('项目索引格式异常'))
-          return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
+          this.markStateError('corrupt', 'STORE_CORRUPT', '项目索引格式异常')
+          return empty()
         }
         return data
       } catch (error) {
-        this.markCorrupt(error)
-        return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
+        this.markStateError('corrupt', 'STORE_CORRUPT', error)
+        return empty()
       }
     }
     if (!existsSync(this.storePath)) return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
 
     try {
       const parsed: unknown = JSON.parse(readFileSync(this.storePath, 'utf8'))
+      const unknownVersion = unsupportedStoreVersion(parsed)
+      if (unknownVersion !== null) {
+        this.markStateError(
+          'unsupported',
+          'STORE_FORMAT_UNSUPPORTED',
+          `项目索引格式版本不支持：${unknownVersion}`,
+        )
+        return empty()
+      }
       const data = this.sanitize(parsed)
       if (!data) {
         this.markCorrupt(new Error('项目索引格式异常'))
@@ -623,8 +771,7 @@ export class ProjectSessionStore {
 
   /** 解析失败：保留原件副本并进入只读降级，绝不用空数据覆盖。 */
   private markCorrupt(error: unknown): void {
-    this.health = 'corrupt'
-    this.loadError = error instanceof Error ? error.message : String(error)
+    this.markStateError('corrupt', 'STORE_CORRUPT', error)
     if (this.persistence) {
       this.corruptPath = this.storePath
       return
@@ -636,6 +783,29 @@ export class ProjectSessionStore {
       // 兜底再留一份同名后缀：即使后续有代码误写，也有独立副本。
     } catch {
       this.corruptPath = this.storePath
+    }
+  }
+
+  /** 进入明确的只读异常状态（不回退明文、不用空数据覆盖旧文件）。 */
+  private markStateError(
+    health: StoreHealth,
+    code: string,
+    error: unknown,
+    options: { retryable?: boolean; recoveryRequired?: boolean } = {},
+  ): void {
+    this.health = health
+    this.stateCode = code
+    this.loadError = error instanceof Error ? error.message : String(error)
+    this.recoveryRequired = options.recoveryRequired ?? health !== 'unavailable'
+    this.retryable = options.retryable ?? health === 'unavailable'
+    if (health === 'corrupt' && this.persistence) this.corruptPath = this.storePath
+  }
+
+  private assertWritable(): void {
+    if (this.isReadOnly()) {
+      const code = this.stateCode ?? 'STORE_READ_ONLY'
+      const prefix = this.health === 'corrupt' ? '项目索引已损坏' : '项目索引处于只读状态'
+      throw new Error(`${prefix}（${this.health}/${code}），拒绝写入：${this.loadError ?? ''}`.trim())
     }
   }
 
@@ -712,15 +882,14 @@ export class ProjectSessionStore {
             typeof session.workerTaskId === 'string' && session.workerTaskId
               ? session.workerTaskId
               : undefined,
+          ...(session.logInitialized === true ? { logInitialized: true } : {}),
         }
       }),
     }
   }
 
   private flush(): void {
-    if (this.health === 'corrupt') {
-      throw new Error('项目索引已损坏，请先在恢复向导中恢复')
-    }
+    this.assertWritable()
     if (this.persistence) {
       this.persistence.write(`${JSON.stringify(this.data, null, 2)}\n`)
       return
@@ -739,6 +908,7 @@ export class ProjectSessionStore {
 
   /** 恢复流程专用：直接把给定内容写回索引，不给损坏文件生成备份。 */
   private writeDirect(): void {
+    this.assertWritable()
     if (this.persistence) {
       this.persistence.write(`${JSON.stringify(this.data, null, 2)}\n`)
       return
@@ -746,6 +916,15 @@ export class ProjectSessionStore {
     mkdirSync(dirname(this.storePath), { recursive: true })
     writeJsonFileAtomic(this.storePath, this.data)
   }
+}
+
+/** 未知格式版本：只有缺省或 version=1 可读，其余明确返回 unsupported。 */
+function unsupportedStoreVersion(parsed: unknown): number | null {
+  if (typeof parsed !== 'object' || parsed === null) return null
+  const version = (parsed as { version?: unknown }).version
+  if (version === undefined) return null
+  if (typeof version !== 'number') return Number.NaN
+  return version === 1 ? null : version
 }
 
 function safeMtime(path: string): number {

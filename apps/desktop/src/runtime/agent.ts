@@ -737,10 +737,16 @@ async function runAgent(
       '../main/services/granted-write-tools'
     )
     const typebox = await import('typebox')
-    const collector = new ChangeCollector(join(getConfigDir(), 'backups', runId), {
-      sessionId,
-      runId,
+    const { resolveChangeBackupStore } = await import('../main/storage/change-backup')
+    const changeBackupStore = resolveChangeBackupStore({
+      env: process.env,
+      configDir: getConfigDir(),
     })
+    const collector = new ChangeCollector(
+      join(getConfigDir(), 'backups', runId),
+      { sessionId, runId },
+      { backupStore: changeBackupStore },
+    )
     // 并发文件写入保护：本 run 独立观察记录 + 进程内共享协调器（按规范化路径串行化）。
     const fileCoordination = createFileCoordination(runId)
     // 技能目录由宿主按会话解析（全局启用 ∪ 项目引用 ∪ 对话指定）随 context 传入；

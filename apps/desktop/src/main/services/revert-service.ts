@@ -15,6 +15,10 @@ import { assertWriteGrant, type WorkspaceGrant } from './workspace'
 import { hashContent } from './granted-write-tools'
 import { resolveWriteTarget } from './file-coordination'
 import { mergeThreeWay } from './merge3'
+import {
+  createPlaintextChangeBackupStore,
+  type ChangeBackupStore,
+} from '../storage/change-backup'
 
 /**
  * Restores file changes made by an agent turn without silently clobbering
@@ -30,6 +34,8 @@ import { mergeThreeWay } from './merge3'
  * revert itself can be undone or inspected after a restart.
  */
 export class RevertService {
+  private readonly backupStore: ChangeBackupStore
+
   constructor(
     private readonly sessionLog: SessionLog,
     /**
@@ -37,7 +43,10 @@ export class RevertService {
      * 项目登记表判断目标是否受保护；拒绝时抛出带 PROJECT_PROTECTED 码的错误。
      */
     private readonly guard?: (sessionId: string, paths: readonly string[]) => void,
-  ) {}
+    options: { backupStore?: ChangeBackupStore } = {},
+  ) {
+    this.backupStore = options.backupStore ?? createPlaintextChangeBackupStore()
+  }
 
   preview(
     sessionId: string,
@@ -78,6 +87,9 @@ export class RevertService {
 
     const plan = this.plan(change, grants)
     if (plan.reason === 'backup-missing') throw new Error('备份缺失，无法撤销该改动')
+    if (plan.reason === 'backup-unavailable') {
+      throw new Error('备份暂时无法解开（密钥不可用或备份损坏），无法撤销该改动')
+    }
     const strategy = options.strategy ?? 'abort'
 
     if (plan.status !== 'clean' && strategy === 'abort') {
@@ -105,13 +117,16 @@ export class RevertService {
       if (existsSync(diskPath)) rmSync(diskPath, { force: true })
     } else {
       const backupPath = change.backupPath
-      if (!backupPath || !existsSync(backupPath)) {
-        throw new Error('备份缺失，无法撤销该改动')
+      if (!backupPath) throw new Error('备份缺失，无法撤销该改动')
+      const backupRead = this.backupStore.readText(backupPath)
+      if (backupRead.state === 'missing') throw new Error('备份缺失，无法撤销该改动')
+      if (backupRead.state !== 'ok') {
+        throw new Error('备份暂时无法解开（密钥不可用或备份损坏），无法撤销该改动')
       }
       const content =
         strategy === 'merge' && plan.mergeText !== undefined && plan.mergeText !== null
           ? plan.mergeText
-          : readFileSync(backupPath, 'utf8')
+          : backupRead.text
       writeFileSync(diskPath, content, 'utf8')
     }
 
@@ -158,6 +173,9 @@ export class RevertService {
         this.guard?.(sessionId, [change.path])
         const plan = this.plan(change, grants)
         if (plan.reason === 'backup-missing') throw new Error('备份缺失，无法撤销该改动')
+        if (plan.reason === 'backup-unavailable') {
+          throw new Error('备份暂时无法解开（密钥不可用或备份损坏），无法撤销该改动')
+        }
         plans.push(plan)
       }
     }
@@ -306,10 +324,19 @@ export class RevertService {
     const diskPath = target.path
     const currentExists = existsSync(diskPath)
     const currentText = currentExists ? readFileSync(diskPath, 'utf8') : null
-    const targetText =
-      change.isNew || !change.backupPath || !existsSync(change.backupPath)
-        ? null
-        : readFileSync(change.backupPath, 'utf8')
+    let targetText: string | null = null
+    let backupMissing = false
+    let backupUnavailable = false
+    if (!change.isNew) {
+      if (!change.backupPath) {
+        backupMissing = true
+      } else {
+        const backupRead = this.backupStore.readText(change.backupPath)
+        if (backupRead.state === 'ok') targetText = backupRead.text
+        else if (backupRead.state === 'missing') backupMissing = true
+        else backupUnavailable = true
+      }
+    }
 
     const base: RevertFilePlan = {
       path,
@@ -319,8 +346,11 @@ export class RevertService {
       targetText,
     }
 
-    if (!change.isNew && targetText === null) {
+    if (!change.isNew && backupMissing) {
       return { ...base, status: 'conflict', reason: 'backup-missing' }
+    }
+    if (!change.isNew && backupUnavailable) {
+      return { ...base, status: 'conflict', reason: 'backup-unavailable' }
     }
 
     if (!change.afterHash) {
@@ -349,12 +379,14 @@ export class RevertService {
       }),
     }
 
-    if (!change.isNew && change.afterBackupPath && existsSync(change.afterBackupPath)) {
-      const agentText = readFileSync(change.afterBackupPath, 'utf8')
-      const merged = mergeThreeWay(agentText, currentText, targetText ?? '')
-      if (merged) {
-        plan.mergeText = merged.text
-        plan.canMerge = true
+    if (!change.isNew && change.afterBackupPath) {
+      const afterRead = this.backupStore.readText(change.afterBackupPath)
+      if (afterRead.state === 'ok') {
+        const merged = mergeThreeWay(afterRead.text, currentText, targetText ?? '')
+        if (merged) {
+          plan.mergeText = merged.text
+          plan.canMerge = true
+        }
       }
     }
     return plan
@@ -367,8 +399,11 @@ export class RevertService {
       const content = readFileSync(path)
       const dir = join(this.sessionLog.dirFor(sessionId), 'revert-snapshots')
       mkdirSync(dir, { recursive: true })
-      const file = join(dir, `${turnId}-${hashContent(path).slice(0, 10)}-${Date.now()}.bak`)
-      writeFileSync(file, content)
+      const file = this.backupStore.writeFile(
+        dir,
+        `${turnId}-${hashContent(path).slice(0, 10)}-${Date.now()}.bak`,
+        content,
+      )
       return file
     } catch {
       // 快照失败不应阻断撤销本身，但返回结果里就不声称有快照。
