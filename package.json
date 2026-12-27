@@ -65,7 +65,12 @@
     "test:storage-crash": "vitest run apps/desktop/src/main/storage/prototype/crash-injection.test.ts",
     "test:storage-backup": "vitest run apps/desktop/src/main/storage/prototype/backup-restore.test.ts apps/desktop/src/main/storage/prototype/backup-concurrency.test.ts apps/desktop/src/main/storage/prototype/backup-cross-install.test.ts",
     "test:storage-append": "vitest run apps/desktop/src/main/storage/prototype/encrypted-append-store.test.ts apps/desktop/src/main/storage/prototype/product-compat.test.ts",
-    "benchmark:storage-append": "bun run scripts/benchmark-storage-append.ts"
+    "benchmark:storage-append": "bun run scripts/benchmark-storage-append.ts",
+    "probe:storage-runtime": "bun run scripts/probe-storage-runtime.ts",
+    "repro:lock-race": "bun run scripts/repro-lock-race.ts",
+    "measure:storage-handles": "bun run scripts/measure-handle-pressure-round18.ts",
+    "benchmark:storage-r18": "bun run scripts/benchmark-storage-round18.ts",
+    "e2e:encrypted-storage": "bun run scripts/e2e-encrypted-storage.ts"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",
