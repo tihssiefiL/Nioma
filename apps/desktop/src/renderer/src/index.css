@@ -5060,6 +5060,14 @@ body.is-resizing .workspace {
   min-width: 0;
 }
 
+/* 超大粘贴（>4 万字符）：跳过逐行自动高度测量，固定为最大高度并用内部滚动，
+   避免 Chromium 为几十万字符计算 field-sizing 内容高度造成单帧卡顿。 */
+.composer-input[data-large-input='true'] > textarea {
+  field-sizing: fixed;
+  height: 200px;
+  max-height: 200px;
+}
+
 .composer-mirror {
   position: absolute;
   inset: 0;
@@ -15887,4 +15895,72 @@ body.is-resizing .workspace {
   color: var(--text-faint);
   font-size: 10.5px;
   line-height: 16px;
+}
+
+/* 大型 Markdown / 代码 / 表格 / 列表弹性分页（第十五轮）。 */
+.md-code-block,
+.md-table-scroll {
+  max-width: 100%;
+}
+
+.md-table-scroll > .md-table-wrap {
+  margin: 10px 0 0;
+}
+
+.md-block-more,
+.md-elastic-more {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin: 8px 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg-button);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.md-block-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.md-more-btn {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: var(--bg-elevated, transparent);
+  color: var(--accent-hover);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.md-more-btn:hover {
+  background: var(--bg-hover, var(--bg-button));
+}
+
+.md-more-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.md-list-more {
+  list-style: none;
+  margin-left: -1.2em;
+}
+
+.md-block-more-inline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
 }

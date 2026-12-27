@@ -433,15 +433,52 @@ function capped(content: string, tokens: SyntaxToken[]): SyntaxToken[] {
 }
 
 /**
- * 把源码切成带类型的片段。
- *
- * 未知语言、超出长度或 token 数上限时返回单个 plain 片段，调用方无需分支判断。
+ * 高亮结果 LRU 缓存（第十五轮）：切换文件/会话或重复渲染同一段代码时避免
+ * 重复扫描。键包含完整内容的 FNV-1a 哈希（避免采样碰撞导致显示错误代码），
+ * 只缓存中等体量内容并有条数上限，防止长期占用内存。
  */
-export function highlightSyntax(content: string, language: string | null): SyntaxToken[] {
-  if (!content) return []
-  if (!language) return [{ text: content, kind: 'plain' }]
-  if (content.length > MAX_HIGHLIGHT_CHARS) return [{ text: content, kind: 'plain' }]
+export const MAX_HIGHLIGHT_CACHE_CHARS = 128_000
+export const MAX_HIGHLIGHT_CACHE_ENTRIES = 24
+const highlightCache = new Map<string, SyntaxToken[]>()
 
+function contentHash(content: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < content.length; i += 1) {
+    hash ^= content.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return `${content.length}:${(hash >>> 0).toString(36)}`
+}
+
+function readCache(key: string): SyntaxToken[] | null {
+  const hit = highlightCache.get(key)
+  if (!hit) return null
+  // 刷新 LRU 顺序。
+  highlightCache.delete(key)
+  highlightCache.set(key, hit)
+  return hit
+}
+
+function writeCache(key: string, tokens: SyntaxToken[]): void {
+  highlightCache.set(key, tokens)
+  while (highlightCache.size > MAX_HIGHLIGHT_CACHE_ENTRIES) {
+    const oldest = highlightCache.keys().next().value as string | undefined
+    if (oldest === undefined) break
+    highlightCache.delete(oldest)
+  }
+}
+
+/** 仅测试/诊断：清空高亮缓存。 */
+export function clearHighlightCache(): void {
+  highlightCache.clear()
+}
+
+/** 仅测试/诊断：当前缓存条目数。 */
+export function highlightCacheSize(): number {
+  return highlightCache.size
+}
+
+function computeHighlight(content: string, language: string): SyntaxToken[] {
   if (language === 'html') return capped(content, scanHtml(content))
   if (language === 'markdown') return capped(content, scanMarkdown(content))
 
@@ -450,6 +487,27 @@ export function highlightSyntax(content: string, language: string | null): Synta
 
   const compiled = compiledCache.get(language) ?? compile(language, spec)
   return capped(content, scan(content, compiled))
+}
+
+/**
+ * 把源码切成带类型的片段。
+ *
+ * 未知语言、超出长度、超出 token 数上限或命中缓存时按结果返回；
+ * 调用方无需分支判断。
+ */
+export function highlightSyntax(content: string, language: string | null): SyntaxToken[] {
+  if (!content) return []
+  if (!language) return [{ text: content, kind: 'plain' }]
+  if (content.length > MAX_HIGHLIGHT_CHARS) return [{ text: content, kind: 'plain' }]
+  const cacheable = content.length <= MAX_HIGHLIGHT_CACHE_CHARS
+  const key = cacheable ? `${language}:${contentHash(content)}` : ''
+  if (cacheable) {
+    const hit = readCache(key)
+    if (hit) return hit
+  }
+  const result = computeHighlight(content, language)
+  if (cacheable) writeCache(key, result)
+  return result
 }
 
 /** 供测试与调试：当前支持高亮的语言列表。 */

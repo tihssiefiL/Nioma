@@ -249,3 +249,27 @@ describe('highlightSyntax', () => {
     }
   })
 })
+
+describe('高亮结果缓存（第十五轮）', () => {
+  it('相同语言与内容返回缓存结果，清空后仍可重新计算', async () => {
+    const { highlightSyntax, clearHighlightCache, highlightCacheSize } = await import('./syntax-highlight')
+    clearHighlightCache()
+    const code = 'const value = 42 // cache\n'.repeat(20)
+    const first = highlightSyntax(code, 'ts')
+    const second = highlightSyntax(code, 'ts')
+    expect(second).toBe(first)
+    expect(highlightCacheSize()).toBe(1)
+    clearHighlightCache()
+    expect(highlightCacheSize()).toBe(0)
+    const again = highlightSyntax(code, 'ts')
+    expect(again.map((t) => t.text).join('')).toBe(code)
+  })
+
+  it('不缓存超大内容，避免长期占用内存', async () => {
+    const { highlightSyntax, clearHighlightCache, highlightCacheSize } = await import('./syntax-highlight')
+    clearHighlightCache()
+    const big = 'const x = 1\n'.repeat(12_000) // > 128KB
+    highlightSyntax(big, 'ts')
+    expect(highlightCacheSize()).toBe(0)
+  })
+})

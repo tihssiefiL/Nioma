@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { detectLanguage, highlightSyntax } from '../lib/syntax-highlight'
 import { Markdown } from './Markdown'
 
@@ -14,6 +14,9 @@ import { Markdown } from './Markdown'
  * 每个片段都用 span 包一层；`plain` 片段直接输出文本，避免为了高亮给整页
  * 每个字符都塞 DOM 节点。
  */
+/** 超过该长度的代码先以纯文本立即显示，再延后一帧做词法高亮（避免打开大文件冻结）。 */
+export const DEFER_HIGHLIGHT_CHARS = 30_000
+
 export function CodeBlock({
   content,
   name,
@@ -23,10 +26,39 @@ export function CodeBlock({
   name: string
 }): React.JSX.Element {
   const language = detectLanguage(name)
-  const tokens = useMemo(() => highlightSyntax(content, language), [content, language])
+  const deferred = content.length > DEFER_HIGHLIGHT_CHARS
+  const syncTokens = useMemo(
+    () => (deferred ? null : highlightSyntax(content, language)),
+    [deferred, content, language],
+  )
+  const [deferredTokens, setDeferredTokens] = useState<ReturnType<typeof highlightSyntax> | null>(null)
+
+  useEffect(() => {
+    if (!deferred) {
+      setDeferredTokens(null)
+      return
+    }
+    // 大文件：先让界面把纯文本画出来，再在下一轮空闲时着色；取消旧任务的过期结果。
+    setDeferredTokens(null)
+    let cancelled = false
+    const timer = setTimeout(() => {
+      if (cancelled) return
+      setDeferredTokens(highlightSyntax(content, language))
+    }, 16)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [deferred, content, language])
+
+  const tokens = syncTokens ?? deferredTokens ?? [{ text: content, kind: 'plain' as const }]
 
   return (
-    <pre className="file-preview-body" data-language={language ?? undefined}>
+    <pre
+      className="file-preview-body"
+      data-language={language ?? undefined}
+      data-highlighting={deferred && deferredTokens === null ? 'pending' : 'ready'}
+    >
       {tokens.map((token, index) =>
         token.kind === 'plain' ? (
           <Fragment key={index}>{token.text}</Fragment>
