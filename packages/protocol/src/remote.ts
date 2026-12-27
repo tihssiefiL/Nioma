@@ -9,7 +9,7 @@
 import type { AttachmentInfo } from './attachment'
 import type { AskUserQuestion } from './interaction'
 import type { SessionScope, SessionToolMode } from './project'
-import type { PersistedTurnStatus } from './session'
+import type { PersistedTurnStatus, SessionTaskStatus } from './session'
 import type { WorkerTaskStatus } from './worker'
 
 export const REMOTE_PROTOCOL_VERSION = 1
@@ -70,6 +70,8 @@ export const REMOTE_CAPABILITIES = {
   SESSION_SEARCH: 'session-search',
   /** 项目会话可远程开关完全自动模式（`sessions/setAutoMode`，摘要带 `autoMode`）。 */
   AUTO_MODE: 'auto-mode',
+  /** 会话步骤计划：`sessions/get` 附带 `tasks`，`sessions/setTaskStatus` 可切换完成状态。 */
+  SESSION_TASKS: 'session-tasks',
 } as const
 
 /** 通用会话工具开关被锁定的原因（运行中 / 有待处理交互 / 有排队轮次）。 */
@@ -487,11 +489,43 @@ export interface RemoteConversationListParams {
   includeGeneral?: boolean
 }
 
+/** 会话工具步骤：包含手机端可展示的安全输入摘要与输出摘要。 */
+export interface RemoteConversationStep extends RemoteTaskProgressStep {
+  durationMs?: number
+  /** 工具参数摘要（命令 / 路径 / 模式等）；不返回原始参数对象。 */
+  inputSummary?: string
+  /** 工具输出摘要（已截断）；运行中尚无输出时缺省。 */
+  output?: string
+}
+
 export interface RemoteConversationActivity {
   thinking?: string
   phase?: 'thinking' | 'writing' | 'tool' | 'waiting_approval' | 'idle'
-  steps?: Array<RemoteTaskProgressStep & { durationMs?: number }>
+  steps?: RemoteConversationStep[]
   decisions?: Array<{ title: string; approved: boolean }>
+}
+
+/** 当前会话的步骤计划项（`sessions/get.tasks`，能力 `session-tasks`）。 */
+export interface RemoteSessionTaskItem {
+  id: string
+  text: string
+  status: SessionTaskStatus
+  order: number
+  /** 仅 `blocked` 时有值。 */
+  blockReason?: string
+}
+
+export interface RemoteSessionSetTaskStatusParams {
+  sessionId: string
+  taskId: string
+  /** 手机端只允许勾选完成 / 取消完成；进行中与受阻由 Agent 更新。 */
+  status: 'pending' | 'completed'
+  /** 期望当前状态：与桌面记录不一致时返回 `REMOTE_STATE_CHANGED`，不写入。 */
+  expectedStatus?: SessionTaskStatus
+}
+
+export interface RemoteSessionSetTaskStatusResult {
+  item: RemoteSessionTaskItem
 }
 
 export interface RemoteConversationTurn extends RemoteConversationActivity {
@@ -708,6 +742,7 @@ export const REMOTE_RPC_METHODS = [
   'sessions/search',
   'sessions/setTools',
   'sessions/setAutoMode',
+  'sessions/setTaskStatus',
   'sessions/stop',
   'sessions/rename',
   'sessions/setStarred',

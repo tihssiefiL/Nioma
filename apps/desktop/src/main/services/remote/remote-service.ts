@@ -77,11 +77,16 @@ import {
   type RemoteSessionSearchResult,
   type RemoteSessionSetModelParams,
   type RemoteSessionSetAutoModeParams,
+  type RemoteSessionSetTaskStatusParams,
+  type RemoteSessionSetTaskStatusResult,
+  type RemoteSessionTaskItem,
   type RemoteSessionSetToolsParams,
   type RemoteSessionStarParams,
   type RemoteSessionStopParams,
   type RemoteSessionStopResult,
   type SessionScope,
+  type SessionTaskItem,
+  type SessionTaskStatus,
   type SessionToolMode,
   type RemoteRequestDiagnostic,
   type RemoteRequestEnvelope,
@@ -105,6 +110,7 @@ import { fingerprintOfPublicKey, isValidDevicePublicKey, publicKeyHex, verifyDev
 import type { RemoteInteractionStore } from './remote-interaction-store'
 import type { RemoteRequestStore } from './remote-request-store'
 import { RemoteError } from './remote-error'
+import { toRemoteConversationSteps } from './remote-steps'
 import type { RemoteAttachmentStore } from './remote-attachments'
 
 export { RemoteError } from './remote-error'
@@ -190,6 +196,12 @@ export interface RemoteServiceDeps {
     tools: SessionToolMode,
     options: { expectedTools?: SessionToolMode },
   ) => unknown
+  /** 当前会话的步骤计划（与桌面 SessionTaskPanel 同一份存储）。 */
+  sessionTasks?: {
+    list(sessionId: string): SessionTaskItem[]
+    /** 用户手动切换完成状态（调用方需已校验空闲与期望状态）。 */
+    setStatus(sessionId: string, taskId: string, status: 'pending' | 'completed'): SessionTaskItem
+  }
   /** 项目会话现在是否开启完全自动模式（InteractionBroker.isAutoMode）。 */
   isSessionAutoMode?: (sessionId: string) => boolean
   /**
@@ -571,11 +583,18 @@ export class RemoteService {
     // 变化标识覆盖范围、工具开关、锁定状态、待处理状态、活跃轮次与排队：
     // 手机或电脑任一端切换后，不需要再发消息也能刷新。
     const queue = this.deps.turnQueue?.snapshot(session.id)
+    const tasks = this.deps.sessionTasks?.list(session.id)
+    const taskFingerprint = tasks
+      ? createHash('sha256')
+          .update(JSON.stringify(tasks.map((item) => [item.id, item.status, item.order, item.text, item.blockReason ?? ''])))
+          .digest('hex')
+          .slice(0, 16)
+      : null
     return JSON.stringify([this.revisions.get(session.id), session.updatedAt, session.running,
       session.lastRunId, session.pendingInteractionId, session.scope, session.tools,
       session.autoMode ?? false,
       session.toolsLocked ?? false, session.toolsLockedReason ?? '', session.activeRunId ?? '',
-      session.channelId ?? '', session.modelId ?? '',
+      session.channelId ?? '', session.modelId ?? '', taskFingerprint,
       queue ? [queue.items.map((item) => item.id), queue.paused, queue.sending] : null])
   }
 
@@ -642,7 +661,13 @@ export class RemoteService {
           })),
         }
       : undefined
-    const base = { session, cursor, interactions, ...(remoteQueue ? { queue: remoteQueue } : {}) }
+    const base = {
+      session,
+      cursor,
+      interactions,
+      ...(remoteQueue ? { queue: remoteQueue } : {}),
+      ...(this.deps.sessionTasks ? { tasks: this.sessionTasksOf(session) } : {}),
+    }
     if (!live?.runId) return { ...base, turns: port.turns(session.id) }
     const phase: RemoteConversationActivity['phase'] = interactions.length ? 'waiting_approval'
       : live.steps.some((s) => s.status === 'running') ? 'tool'
@@ -650,7 +675,7 @@ export class RemoteService {
     const update = {
       id: live.runId, text: live.text, status: 'running' as const, phase,
       thinking: live.thinking.slice(-12000),
-      steps: live.steps.slice(-40).map(({ name, status, durationMs }) => ({ name, status, durationMs })),
+      steps: toRemoteConversationSteps(live.steps),
     }
     if (params.cursor && params.liveRunId === live.runId) return { ...base, update }
     const turns = port.turns(session.id).map((t) => t.id === live.runId ? { ...t, ...update } : t)
@@ -869,6 +894,8 @@ export class RemoteService {
         return this.setConversationTools(envelope.params)
       case 'sessions/setAutoMode':
         return this.setConversationAutoMode(envelope.params)
+      case 'sessions/setTaskStatus':
+        return this.setSessionTaskStatus(envelope.params)
       case 'sessions/stop':
         return this.stopConversation(envelope.params)
       case 'sessions/rename':
@@ -1257,6 +1284,41 @@ export class RemoteService {
     return this.requireConversationAfter(sessionId)
   }
 
+  private sessionTasksOf(session: RemoteConversation): RemoteSessionTaskItem[] {
+    if (!this.deps.sessionTasks || (session.scope ?? 'project') === 'general') return []
+    return this.deps.sessionTasks.list(session.id).map(toRemoteSessionTaskItem)
+  }
+
+  /** 手机端切换步骤完成状态：仅空闲会话与待办/完成之间切换，冲突时提示刷新。 */
+  private setSessionTaskStatus(params: unknown): RemoteSessionSetTaskStatusResult {
+    const store = this.deps.sessionTasks
+    if (!store) throw new RemoteError('REMOTE_METHOD_UNKNOWN')
+    const input = (params ?? {}) as Partial<RemoteSessionSetTaskStatusParams>
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
+    const taskId = typeof input.taskId === 'string' ? input.taskId.trim() : ''
+    if (!sessionId || !taskId) throw new RemoteError('REMOTE_INVALID_INPUT')
+    if (input.status !== 'pending' && input.status !== 'completed') {
+      throw new RemoteError('REMOTE_INVALID_INPUT', 'status')
+    }
+    const expected = input.expectedStatus
+    if (expected !== undefined && !['pending', 'in_progress', 'completed', 'blocked'].includes(expected)) {
+      throw new RemoteError('REMOTE_INVALID_INPUT', 'expectedStatus')
+    }
+    const session = this.visibleConversations(true).find((item) => item.id === sessionId)
+    if (!session) throw new RemoteError('REMOTE_SESSION_UNAVAILABLE')
+    if ((session.scope ?? 'project') === 'general') {
+      throw new RemoteError('CAPABILITY_UNAVAILABLE', '通用会话没有步骤计划')
+    }
+    // 运行中的 turn 已经按旧计划在动作，改状态会和它抢状态（与桌面面板一致）。
+    if (session.running) throw new RemoteError('REMOTE_STATE_CHANGED', '这一轮还在运行，等结束再改步骤')
+    const current = store.list(sessionId).find((item) => item.id === taskId)
+    if (!current) throw new RemoteError('REMOTE_STATE_CHANGED', '任务步骤不存在或计划已被替换')
+    if (expected !== undefined && current.status !== expected) throw new RemoteError('REMOTE_STATE_CHANGED')
+    const updated = store.setStatus(sessionId, taskId, input.status)
+    this.conversationChanged(sessionId)
+    return { item: toRemoteSessionTaskItem(updated) }
+  }
+
   /** 通用会话工具开关：与桌面共用同一套服务，幂等设置目标值，冲突时返回最新状态提示刷新。 */
   private setConversationTools(params: unknown): RemoteConversation {
     const apply = this.deps.setSessionTools
@@ -1472,6 +1534,9 @@ export class RemoteService {
     if (this.deps.conversations && this.deps.setSessionAutoMode && this.deps.isSessionAutoMode) {
       capabilities.push(REMOTE_CAPABILITIES.AUTO_MODE)
     }
+    if (this.deps.conversations && this.deps.sessionTasks) {
+      capabilities.push(REMOTE_CAPABILITIES.SESSION_TASKS)
+    }
     // 未配置的能力不列出方法：老手机据此隐藏入口或提示升级。
     const methods = REMOTE_RPC_METHODS.filter((method) => {
       if (method === 'attachments/read') return canRead
@@ -1481,6 +1546,7 @@ export class RemoteService {
       if (method === 'sessions/setAutoMode') {
         return Boolean(this.deps.conversations && this.deps.setSessionAutoMode && this.deps.isSessionAutoMode)
       }
+      if (method === 'sessions/setTaskStatus') return Boolean(this.deps.conversations && this.deps.sessionTasks)
       if (method === 'sessions/stop') return Boolean(this.deps.conversations && this.deps.stopSession)
       if (method === 'models/list') return Boolean(this.deps.models)
       if (method === 'sessions/setModel') return Boolean(this.deps.models && this.deps.setSessionModel)
@@ -1993,6 +2059,16 @@ function hashSessionSend(input: {
   tools?: SessionToolMode
 }): string {
   return createHash('sha256').update(stableStringify(input)).digest('base64url')
+}
+
+function toRemoteSessionTaskItem(item: SessionTaskItem): RemoteSessionTaskItem {
+  return {
+    id: item.id,
+    text: item.text,
+    status: item.status,
+    order: item.order,
+    ...(item.blockReason ? { blockReason: item.blockReason } : {}),
+  }
 }
 
 /** 桌面自动验收命令在轮次步骤里的工具名（见 runtime/agent.ts）。 */

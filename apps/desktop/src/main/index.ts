@@ -73,6 +73,7 @@ import { registerSearchIndexIpc } from './ipc/search-index'
 import { buildRemoteSearchResult } from './services/remote/remote-search'
 import { hydrateLastRuns } from './services/remote/last-run'
 import { remoteSessionVisibility, remoteToolsLockedReason } from './services/remote/remote-session-scope'
+import { toRemoteConversationSteps } from './services/remote/remote-steps'
 import { currentToolsOf, setGeneralTools } from './services/session-tools'
 import { setSessionModel } from './services/session-model'
 import { RemoteAttachmentStore } from './services/remote/remote-attachments'
@@ -764,8 +765,10 @@ app.whenReady().then(() => {
   ): unknown => {
     const { sessionId } = request.payload
     // 推聚合值而不是整张表：chip 只需要 N/M 和当前步骤，展开时再拉全量。
-    const changed = (): void =>
+    const changed = (): void => {
       pushToRenderers(SESSION_PUSH.TASK_PROGRESS, taskStore.progress(sessionId))
+      remoteService?.conversationChanged(sessionId)
+    }
 
     switch (request.method) {
       case 'taskList':
@@ -1185,6 +1188,15 @@ app.whenReady().then(() => {
     network: () => mobileNetwork.snapshot(),
     onRevoked: (id) => mobileNetwork.revoke(id),
     attachments: remoteAttachmentStore,
+    // 会话步骤计划：与桌面 SessionTaskPanel 同一份存储；手机勾选后也推给桌面刷新。
+    sessionTasks: {
+      list: (sessionId) => taskStore.list(sessionId),
+      setStatus: (sessionId, taskId, status) => {
+        const item = taskStore.setStatus(sessionId, taskId, status, { editedBy: 'user' })
+        pushToRenderers(SESSION_PUSH.TASK_PROGRESS, taskStore.progress(sessionId))
+        return item
+      },
+    },
     // 手机改名 / 星标 / 归档 / 删除：写桌面存储，同时推给桌面窗口；两端立即一致。
     renameSession: (sessionId, title) => {
       const updated = projectStore.renameSession(sessionId, title)
@@ -1284,7 +1296,7 @@ app.whenReady().then(() => {
           return {
             id, input, text, status, startedAt,
             ...(thinking ? { thinking } : {}),
-            steps: steps.slice(-40).map(({ name, status, durationMs }) => ({ name, status, durationMs })),
+            steps: toRemoteConversationSteps(steps),
             decisions: (interactions ?? []).filter((item) => item.kind === 'approval').map((item) => ({
               title: item.ruleTitle ?? item.tool ?? '操作', approved: item.verdict === 'approved',
             })),
@@ -2125,6 +2137,8 @@ app.whenReady().then(() => {
     (removedSessionIds) => {
       void executionRecordService.removeSessions(removedSessionIds).catch(() => undefined)
     },
+    // 电脑端手动改步骤或撤销轮次回退步骤后，唤醒手机的长轮询订阅。
+    (sessionId) => remoteService?.conversationChanged(sessionId),
   )
   // 定时任务：只在应用运行时触发，触发的是普通 Agent 轮次（授权仍来自项目）。
   const scheduler = new Scheduler({

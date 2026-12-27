@@ -99,6 +99,11 @@ describe('remote capabilities and attachment limits', () => {
     expect(REMOTE_ATTACHMENT_LIMITS.maxPendingUploads).toBeLessThanOrEqual(REMOTE_ATTACHMENT_LIMITS.maxPerTurn)
   })
 
+  it('declares the session-tasks capability and task status method', () => {
+    expect(REMOTE_CAPABILITIES.SESSION_TASKS).toBe('session-tasks')
+    expect(REMOTE_RPC_METHODS).toContain('sessions/setTaskStatus')
+  })
+
   it('signs attachment chunk requests with stable params', () => {
     const a = remoteSigningPayload({
       requestId: 'r-chunk',

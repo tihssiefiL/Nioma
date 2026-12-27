@@ -18,6 +18,7 @@ import {
   type RemotePairStatusResult,
   type RemoteRpcMethod,
   type RemoteRpcResponse,
+  type SessionTaskItem,
   type ToolStep,
   type WorkerTask,
   type WorkerTaskInput,
@@ -144,6 +145,7 @@ function makeService(
     setSessionModel?: import('./remote-service').RemoteServiceDeps['setSessionModel']
     turnQueue?: import('./remote-service').RemoteServiceDeps['turnQueue']
     searchSessions?: import('./remote-service').RemoteServiceDeps['searchSessions']
+    sessionTasks?: import('./remote-service').RemoteServiceDeps['sessionTasks']
   } = {},
 ) {
   dir = mkdtempSync(join(tmpdir(), 'nioma-remote-test-'))
@@ -208,6 +210,7 @@ function makeService(
     ...(options.setSessionModel ? { setSessionModel: options.setSessionModel } : {}),
     ...(options.turnQueue ? { turnQueue: options.turnQueue } : {}),
     ...(options.searchSessions ? { searchSessions: options.searchSessions } : {}),
+    ...(options.sessionTasks ? { sessionTasks: options.sessionTasks } : {}),
     hostname: () => options.hostname ?? 'studio-mac.local',
     ...(options.now ? { now: options.now } : {}),
   })
@@ -1040,6 +1043,44 @@ describe('remote rpc authorization and sharing', () => {
       ok: false,
       error: { code: 'REMOTE_DEVICE_UNKNOWN' },
     })
+  })
+
+  it('returns every live tool step with safe summaries and outputs', () => {
+    const live: RemoteRunSnapshot = {
+      runId: 'run-steps',
+      text: '',
+      thinking: '',
+      steps: [],
+    }
+    for (let i = 0; i < 55; i += 1) {
+      live.steps.push({
+        id: `step-${i}`,
+        name: 'bash',
+        status: i === 54 ? 'running' : 'ok',
+        input: { command: `echo ${i}`, secret: 'private' },
+        output: `out-${i}`,
+        durationMs: i,
+      })
+    }
+    const { service } = makeService({
+      runSnapshot: () => live,
+      conversations: {
+        list: () => [{ id: 's-1', projectId: 'p1', title: '对话', updatedAt: 1, running: true }],
+        turns: () => [{ id: 'run-steps', input: '执行', text: '', status: 'running' }],
+        send: async () => ({ sessionId: 's-1', runId: 'run-steps' }),
+      },
+    })
+    const { key, deviceId } = pairDevice(service)
+    service.saveConfig({ enabled: true, port: 17891 })
+    const reply = rpc(service, key, deviceId, 'sessions/get', { sessionId: 's-1' })
+    expect(reply).toMatchObject({ ok: true })
+    if (!reply.ok) throw new Error('missing live conversation')
+    const result = reply.result as { turns: Array<{ steps?: Array<Record<string, unknown>> }> }
+    const steps = result.turns[0]?.steps ?? []
+    expect(steps).toHaveLength(55)
+    expect(steps[0]).toMatchObject({ name: 'bash', status: 'ok', inputSummary: 'echo 0', output: 'out-0', durationMs: 0 })
+    expect(steps[54]).toMatchObject({ name: 'bash', status: 'running', inputSummary: 'echo 54', output: 'out-54', durationMs: 54 })
+    expect(JSON.stringify(reply)).not.toContain('private')
   })
 })
 
@@ -3211,5 +3252,203 @@ describe('remote auto mode contract', () => {
       expect(detail.session.autoMode).toBe(true)
       expect(detail.cursor).not.toBe(firstCursor)
     }
+  })
+})
+
+describe('remote session task plan', () => {
+  function makeTask(overrides: Partial<SessionTaskItem> = {}): SessionTaskItem {
+    return {
+      id: 't1',
+      sessionId: 's1',
+      text: '读代码',
+      status: 'in_progress',
+      order: 0,
+      createdAt: 1,
+      updatedAt: 2,
+      completedInTurnId: 'run-1',
+      ...overrides,
+    }
+  }
+
+  function setup(running = false) {
+    const tasks = [
+      makeTask(),
+      makeTask({
+        id: 't2',
+        text: '跑测试',
+        status: 'blocked',
+        order: 1,
+        blockReason: '缺少凭据',
+      }),
+    ]
+    const writes: Array<{ sessionId: string; taskId: string; status: string }> = []
+    const { service } = makeService({
+      sessionTasks: {
+        list: () => tasks,
+        setStatus: (sessionId, taskId, status) => {
+          writes.push({ sessionId, taskId, status })
+          const index = tasks.findIndex((item) => item.id === taskId)
+          if (index < 0) throw new Error('任务步骤不存在')
+          const updated = { ...tasks[index]!, sessionId, status, updatedAt: 3 }
+          tasks[index] = updated
+          return updated
+        },
+      },
+      conversations: {
+        list: () => [
+          {
+            id: 's1',
+            projectId: 'p1',
+            title: '任务对话',
+            updatedAt: 1,
+            running,
+          },
+          {
+            id: 'g1',
+            projectId: '',
+            scope: 'general',
+            title: 'Chat',
+            updatedAt: 1,
+            running: false,
+          },
+        ],
+        turns: () => [],
+        send: async () => ({ sessionId: 's1', runId: 'run-2' }),
+      },
+    })
+    const { key, deviceId } = pairDevice(service, '手机')
+    service.saveConfig({ enabled: true, port: 17891 })
+    return { service, key, deviceId, tasks, writes }
+  }
+
+  it('declares the session-tasks capability and returns trimmed tasks on sessions/get', () => {
+    const { service, key, deviceId } = setup()
+    const hello = rpc(service, key, deviceId, 'hello')
+    expect(hello).toMatchObject({
+      ok: true,
+      result: {
+        capabilities: expect.arrayContaining(['session-tasks']),
+        methods: expect.arrayContaining(['sessions/setTaskStatus']),
+      },
+    })
+
+    const detail = rpc(service, key, deviceId, 'sessions/get', { sessionId: 's1' })
+    expect(detail).toMatchObject({
+      ok: true,
+      result: {
+        tasks: [
+          { id: 't1', text: '读代码', status: 'in_progress', order: 0 },
+          { id: 't2', text: '跑测试', status: 'blocked', order: 1, blockReason: '缺少凭据' },
+        ],
+      },
+    })
+    if (!detail.ok) throw new Error('missing detail')
+    const tasks = (detail.result as { tasks: Array<Record<string, unknown>> }).tasks
+    expect(tasks[0]).not.toHaveProperty('completedInTurnId')
+    expect(tasks[0]).not.toHaveProperty('createdAt')
+
+    const general = rpc(service, key, deviceId, 'sessions/get', {
+      sessionId: 'g1',
+      includeGeneral: true,
+    })
+    expect(general).toMatchObject({ ok: true, result: { tasks: [] } })
+  })
+
+  it('changes the cursor when tasks change even without an explicit conversationChanged', () => {
+    const { service, key, deviceId, tasks } = setup()
+    const first = rpc(service, key, deviceId, 'sessions/get', { sessionId: 's1' })
+    if (!first.ok) throw new Error('missing initial detail')
+    const cursor = (first.result as { cursor: string }).cursor
+
+    tasks[0] = { ...tasks[0]!, status: 'completed' }
+    const next = rpc(service, key, deviceId, 'sessions/get', { sessionId: 's1', cursor })
+    expect(next).toMatchObject({
+      ok: true,
+      result: {
+        tasks: [{ id: 't1', status: 'completed' }, { id: 't2', status: 'blocked' }],
+      },
+    })
+    if (!next.ok) throw new Error('missing changed detail')
+    const detail = next.result as { cursor: string; unchanged?: boolean }
+    expect(detail.unchanged).toBeUndefined()
+    expect(detail.cursor).not.toBe(cursor)
+  })
+
+  it('toggles task status when idle and rejects stale, running, general or invalid requests', () => {
+    const { service, key, deviceId, writes } = setup()
+    const toggled = rpc(service, key, deviceId, 'sessions/setTaskStatus', {
+      sessionId: 's1',
+      taskId: 't1',
+      status: 'completed',
+      expectedStatus: 'in_progress',
+    })
+    expect(toggled).toEqual({
+      ok: true,
+      result: { item: { id: 't1', text: '读代码', status: 'completed', order: 0 } },
+    })
+    expect(writes).toEqual([{ sessionId: 's1', taskId: 't1', status: 'completed' }])
+
+    const stale = rpc(service, key, deviceId, 'sessions/setTaskStatus', {
+      sessionId: 's1',
+      taskId: 't1',
+      status: 'pending',
+      expectedStatus: 'in_progress',
+    })
+    expect(stale).toMatchObject({ ok: false, error: { code: 'REMOTE_STATE_CHANGED' } })
+
+    const invalid = rpc(service, key, deviceId, 'sessions/setTaskStatus', {
+      sessionId: 's1',
+      taskId: 't1',
+      status: 'in_progress',
+    })
+    expect(invalid).toMatchObject({ ok: false, error: { code: 'REMOTE_INVALID_INPUT' } })
+
+    const missing = rpc(service, key, deviceId, 'sessions/setTaskStatus', {
+      sessionId: 's1',
+      taskId: 'missing',
+      status: 'completed',
+    })
+    expect(missing).toMatchObject({ ok: false, error: { code: 'REMOTE_STATE_CHANGED' } })
+
+    const general = rpc(service, key, deviceId, 'sessions/setTaskStatus', {
+      sessionId: 'g1',
+      taskId: 't1',
+      status: 'completed',
+    })
+    expect(general).toMatchObject({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE' } })
+    expect(writes).toHaveLength(1)
+
+    const running = setup(true)
+    const busy = rpc(running.service, running.key, running.deviceId, 'sessions/setTaskStatus', {
+      sessionId: 's1',
+      taskId: 't1',
+      status: 'completed',
+    })
+    expect(busy).toMatchObject({ ok: false, error: { code: 'REMOTE_STATE_CHANGED' } })
+    expect(running.writes).toEqual([])
+  })
+
+  it('does not expose task fields or methods when the desktop has no task store', () => {
+    const { service } = makeService({
+      conversations: {
+        list: () => [{ id: 's1', projectId: 'p1', title: '对话', updatedAt: 1, running: false }],
+        turns: () => [],
+        send: async () => ({ sessionId: 's1', runId: 'r1' }),
+      },
+    })
+    const { key, deviceId } = pairDevice(service)
+    service.saveConfig({ enabled: true, port: 17891 })
+    const hello = rpc(service, key, deviceId, 'hello')
+    if (!hello.ok) throw new Error('hello failed')
+    const result = hello.result as { capabilities: string[]; methods: string[] }
+    expect(result.capabilities).not.toContain('session-tasks')
+    expect(result.methods).not.toContain('sessions/setTaskStatus')
+    expect(
+      rpc(service, key, deviceId, 'sessions/setTaskStatus', {
+        sessionId: 's1',
+        taskId: 't1',
+        status: 'completed',
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'REMOTE_METHOD_UNKNOWN' } })
   })
 })
