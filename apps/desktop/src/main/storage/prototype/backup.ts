@@ -80,6 +80,7 @@ export type BackupErrorCode =
   | 'RESTORE_IN_PROGRESS'
   | 'RESTORE_IO_FAILED'
   | 'RESTORE_INCOMPLETE'
+  | 'CANCELLED'
 
 export class BackupError extends Error {
   readonly code: BackupErrorCode
@@ -1361,4 +1362,805 @@ export function describeBackupFile(backupFile: string): {
   const raw = readFileSync(backupFile, 'utf8')
   const header = parseHeader(raw)
   return { format: header.format, version: header.version, bytes: statSync(backupFile).size }
+}
+
+/* ------------------------------------------------------------------ */
+/* 流式归档（第二十四轮）：有界内存的写入与读取                          */
+/* ------------------------------------------------------------------ */
+
+export interface StreamArchiveEntry {
+  path: string
+  bytes: number
+  sha256: string
+  /** 读取该文件的完整内容；调用方保证一次只读取一个文件并及时释放。 */
+  read: () => Buffer
+}
+
+export interface StreamArchiveSummary {
+  fileCount: number
+  totalBytes: number
+  hasCjkText: boolean
+}
+
+/**
+ * 计算恢复归档（逻辑路径集合）的语义摘要。归档逻辑路径不使用 legacy
+ * projects.json/sessions/... 路径，因此摘要中除文件数/总大小/中文标记外的
+ * 字段恒为初始值；流式写出与流式读取使用同一函数，确保可逐项比对。
+ */
+export function computeStreamArchiveSummary(
+  fileCount: number,
+  totalBytes: number,
+  hasCjkText: boolean,
+): StorageSummary {
+  return {
+    fileCount,
+    totalBytes,
+    damagedLines: 0,
+    projects: 0,
+    sessions: 0,
+    messages: 0,
+    messageOrderHash: createHash('sha256').digest('hex'),
+    toolRecords: 0,
+    taskLinks: [],
+    memoryEntries: 0,
+    usageRecords: 0,
+    usageInput: 0,
+    usageOutput: 0,
+    fileRefs: 0,
+    libraryTemplates: 0,
+    schedules: 0,
+    hasCjkText,
+    binaryAttachmentSha: createHash('sha256').digest('hex'),
+  }
+}
+
+/** 流式写出归档：逐个读取源文件、逐块加密写出，不在内存中驻留完整文件集合。 */
+export function createEncryptedArchiveStreamed(options: {
+  entries: StreamArchiveEntry[]
+  outputFile: string
+  passphrase: string
+  sourceInstanceId: string
+  summary: StreamArchiveSummary
+  now?: () => number
+  limits?: BackupLimits
+}): { bytes: number; fileCount: number; manifest: BackupManifest } {
+  if ([...options.passphrase].length < 8) {
+    throw new BackupError('WEAK_PASSPHRASE', '备份口令至少需要 8 个字符')
+  }
+  const limits = resolvedLimits(options.limits)
+  const entries = options.entries
+  if (entries.length > limits.maxFiles) {
+    throw new BackupError('LIMITS_EXCEEDED', '备份文件数量超过限制')
+  }
+  const seen = new Set<string>()
+  let totalBytes = 0
+  const manifestFiles: BackupFileEntry[] = []
+  for (const entry of [...entries].sort((a, b) => a.path.localeCompare(b.path))) {
+    assertManifestPath(entry.path, manifestFiles.length + 1)
+    if (seen.has(entry.path)) {
+      throw new BackupError('PATH_INVALID', `备份路径重复：${entry.path}`)
+    }
+    seen.add(entry.path)
+    if (!Number.isInteger(entry.bytes) || entry.bytes < 0) {
+      throw new BackupError('INTEGRITY_FAILED', '备份条目大小无效')
+    }
+    if (typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(entry.sha256)) {
+      throw new BackupError('INTEGRITY_FAILED', '备份条目摘要无效')
+    }
+    totalBytes += entry.bytes
+    if (totalBytes > limits.maxTotalBytes) {
+      throw new BackupError('LIMITS_EXCEEDED', '备份总大小超过限制')
+    }
+    manifestFiles.push({ path: entry.path, bytes: entry.bytes, sha256: entry.sha256 })
+  }
+  if (options.summary.fileCount !== entries.length || options.summary.totalBytes !== totalBytes) {
+    throw new BackupError('INTEGRITY_FAILED', '备份摘要与条目清单不一致')
+  }
+  const manifest: BackupManifest = {
+    createdAt: (options.now ?? Date.now)(),
+    formatVersion: BACKUP_FORMAT_VERSION,
+    sourceInstanceId: options.sourceInstanceId,
+    files: manifestFiles,
+    summary: computeStreamArchiveSummary(
+      entries.length,
+      totalBytes,
+      options.summary.hasCjkText,
+    ),
+    excluded: [...EXCLUDED_PATTERNS],
+    sensitivityNotice: '备份包含用户对话、项目记录与附件内容，请妥善保管，不要随意外传。',
+  }
+  const salt = randomBytes(16)
+  const kdf = { name: 'scrypt' as const, ...DEFAULT_KDF, salt: salt.toString('base64') }
+  const key = deriveKey(options.passphrase, salt, kdf.N, kdf.r, kdf.p)
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  cipher.setAAD(backupAad(BACKUP_FORMAT_VERSION, kdf))
+
+  const dir = dirname(options.outputFile)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const suffix = `${process.pid}.${randomUUID()}`
+  const rawTmp = `${options.outputFile}.${suffix}.payload.tmp`
+  const outTmp = `${options.outputFile}.${suffix}.tmp`
+  const STREAM_CHUNK = 3 * 1024 * 1024
+  const writeAll = (fd: number, buf: Buffer): void => {
+    let offset = 0
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset)
+    }
+  }
+  let rawFd = -1
+  let outFd = -1
+  let readFd = -1
+  try {
+    rawFd = openSync(rawTmp, 'w', 0o600)
+    const cipherWrite = (text: string | Buffer): void => {
+      const out = typeof text === 'string' ? cipher.update(text, 'utf8') : cipher.update(text)
+      if (out.length > 0) writeAll(rawFd, out)
+    }
+    cipherWrite(`{"manifest":${JSON.stringify(manifest)},"files":[`)
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!
+      cipherWrite(`${i > 0 ? ',' : ''}{"path":${JSON.stringify(entry.path)},"data":"`)
+      let data: Buffer
+      try {
+        data = entry.read()
+      } catch (error) {
+        if (error instanceof BackupError) throw error
+        throw new BackupError('SOURCE_CHANGED', `导出期间读取源文件失败：${entry.path}`)
+      }
+      if (data.length !== entry.bytes) {
+        throw new BackupError('SOURCE_CHANGED', `导出期间源文件大小变化：${entry.path}`)
+      }
+      const digest = createHash('sha256')
+      for (let off = 0; off < data.length; off += STREAM_CHUNK) {
+        const piece = data.subarray(off, Math.min(data.length, off + STREAM_CHUNK))
+        digest.update(piece)
+        cipherWrite(piece.toString('base64'))
+      }
+      if (digest.digest('hex') !== entry.sha256) {
+        throw new BackupError('SOURCE_CHANGED', `导出期间源文件内容变化：${entry.path}`)
+      }
+      cipherWrite('"}')
+    }
+    cipherWrite(']}')
+    const finalBytes = cipher.final()
+    if (finalBytes.length > 0) writeAll(rawFd, finalBytes)
+    fsyncSync(rawFd)
+    closeSync(rawFd)
+    rawFd = -1
+    const tag = cipher.getAuthTag()
+    const header = {
+      format: BACKUP_FORMAT,
+      version: BACKUP_FORMAT_VERSION,
+      kdf,
+      cipher: { alg: 'aes-256-gcm', iv: iv.toString('base64'), tag: tag.toString('base64') },
+    }
+    outFd = openSync(outTmp, 'w', 0o600)
+    const prefix = `${JSON.stringify(header).slice(0, -1)},"ciphertext":"`
+    writeAll(outFd, Buffer.from(prefix, 'utf8'))
+    readFd = openSync(rawTmp, 'r')
+    const buffer = Buffer.alloc(STREAM_CHUNK)
+    for (;;) {
+      const read = readSync(readFd, buffer, 0, STREAM_CHUNK, null)
+      if (read <= 0) break
+      const b64 = buffer.subarray(0, read).toString('base64')
+      if (b64.length > 0) writeAll(outFd, Buffer.from(b64, 'ascii'))
+    }
+    closeSync(readFd)
+    readFd = -1
+    writeAll(outFd, Buffer.from('"}\n', 'utf8'))
+    fsyncSync(outFd)
+    closeSync(outFd)
+    outFd = -1
+    renameSync(outTmp, options.outputFile)
+    try {
+      fsyncDirectory(dir)
+    } catch {
+      /* ignore */
+    }
+    return {
+      bytes: statSync(options.outputFile).size,
+      fileCount: entries.length,
+      manifest,
+    }
+  } finally {
+    if (readFd >= 0) {
+      try {
+        closeSync(readFd)
+      } catch {
+        /* ignore */
+      }
+    }
+    if (rawFd >= 0) {
+      try {
+        closeSync(rawFd)
+      } catch {
+        /* ignore */
+      }
+    }
+    if (outFd >= 0) {
+      try {
+        closeSync(outFd)
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const tmp of [rawTmp, outTmp]) {
+      try {
+        if (existsSync(tmp)) unlinkSync(tmp)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+export interface StreamArchiveHandlers {
+  onManifest?: (manifest: BackupManifest) => void
+  onFileStart?: (path: string, index: number) => void
+  onFileChunk?: (path: string, chunk: Buffer) => void
+  onFileEnd?: (path: string, bytes: number, sha256: string) => void
+}
+
+interface DeclaredStreamEntry {
+  path: string
+  bytes: number
+  sha256: string
+}
+
+/**
+ * 流式读取归档：逐块解密、增量解析 JSON、逐个文件回调，不在内存中保留完整
+ * 归档或全部文件。校验范围与原 readEncryptedBackup 一致：GCM 认证、清单文件
+ * 集合/大小/逐文件 SHA-256、总大小限制、语义摘要。
+ */
+export function readEncryptedArchiveStreamed(
+  backupFile: string,
+  passphrase: string,
+  handlers: StreamArchiveHandlers,
+  limits?: BackupLimits,
+): { manifest: BackupManifest; fileCount: number; totalBytes: number } {
+  const maxLimits = resolvedLimits(limits)
+  const fileSize = statSync(backupFile).size
+  const fd = openSync(backupFile, 'r')
+  try {
+    // 1) 读取头部直到 `"ciphertext":"` 标记
+    const marker = Buffer.from('"ciphertext":"', 'utf8')
+    let headerBuf = Buffer.alloc(Math.min(fileSize, 64 * 1024))
+    let headerRead = readSync(fd, headerBuf, 0, headerBuf.length, 0)
+    let headerText = headerBuf.subarray(0, headerRead).toString('utf8')
+    while (headerRead < fileSize && headerText.indexOf('"ciphertext":"') < 0 && headerBuf.length < 4 * 1024 * 1024) {
+      const nextSize = Math.min(fileSize, headerBuf.length * 2)
+      const next = Buffer.alloc(nextSize)
+      headerBuf.copy(next, 0, 0, headerRead)
+      const read = readSync(fd, next, headerRead, nextSize - headerRead, headerRead)
+      headerRead += read
+      headerBuf = next
+      headerText = headerBuf.subarray(0, headerRead).toString('utf8')
+    }
+    const markerIdx = headerBuf.subarray(0, headerRead).indexOf(marker)
+    if (markerIdx < 0) {
+      throw new BackupError('FORMAT_UNSUPPORTED', '备份文件格式无效')
+    }
+    const valueStart = markerIdx + marker.length
+    const prefix = headerBuf.subarray(0, markerIdx).toString('utf8').trimEnd()
+    const stripped = prefix.endsWith(',') ? prefix.slice(0, -1) : prefix
+    const header = parseHeader(`${stripped},"ciphertext":""}`)
+    const salt = Buffer.from(header.kdf.salt, 'base64')
+    const iv = Buffer.from(header.cipher.iv, 'base64')
+    const tag = Buffer.from(header.cipher.tag, 'base64')
+    if (salt.length !== 16 || iv.length !== 12 || tag.length !== 16) {
+      throw new BackupError('FORMAT_UNSUPPORTED', '备份密码学参数长度无效')
+    }
+    const key = deriveKey(passphrase, salt, header.kdf.N, header.kdf.r, header.kdf.p)
+    const decipher = createDecipheriv('aes-256-gcm', key, iv)
+    decipher.setAAD(backupAad(header.version, header.kdf))
+    decipher.setAuthTag(tag)
+
+    let declared: Map<string, DeclaredStreamEntry> | null = null
+    let manifestFiles: BackupFileEntry[] = []
+    let manifest: BackupManifest | null = null
+    let seen = new Set<string>()
+    let fileCount = 0
+    let totalBytes = 0
+    let hasCjkText = false
+    const cjkMarker = Buffer.from('中文消息', 'utf8')
+    let cjkCarry: Buffer = Buffer.alloc(0)
+
+    // 状态机
+    type ParserState =
+      | 'payload-start'
+      | 'expect-manifest-key'
+      | 'expect-manifest-colon'
+      | 'manifest-value'
+      | 'after-manifest'
+      | 'expect-files-key'
+      | 'expect-files-colon'
+      | 'expect-array-start'
+      | 'file-or-end'
+      | 'file-start'
+      | 'expect-path-key'
+      | 'expect-path-colon'
+      | 'path-value'
+      | 'after-path-value'
+      | 'expect-data-key'
+      | 'expect-data-colon'
+      | 'data-start'
+      | 'file-data'
+      | 'after-data'
+      | 'file-end-or-next'
+      | 'payload-end'
+      | 'done'
+    let state: ParserState = 'payload-start'
+    let pending = ''
+    let manifestCharBuf = ''
+    let manifestStarted = false
+    let manifestDepthCount = 0
+    let inValueString = false
+    let valueEscape = false
+    let pathBuf = ''
+    let currentPath = ''
+    let currentHash: ReturnType<typeof createHash> | null = null
+    let currentBytes = 0
+    let currentDeclared: DeclaredStreamEntry | null = null
+    let b64Carry = ''
+    const MAX_MANIFEST_BYTES = 128 * 1024 * 1024
+
+    const scanCjk = (chunk: Buffer): void => {
+      if (hasCjkText || chunk.length === 0) return
+      const combined = cjkCarry.length > 0 ? Buffer.concat([cjkCarry, chunk]) : chunk
+      if (combined.includes(cjkMarker)) {
+        hasCjkText = true
+        cjkCarry = Buffer.alloc(0)
+        return
+      }
+      cjkCarry = combined.subarray(Math.max(0, combined.length - (cjkMarker.length - 1)))
+    }
+
+    const finishFile = (): void => {
+      if (!currentDeclared) throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
+      const digest = currentHash!.digest('hex')
+      if (currentBytes !== currentDeclared.bytes) {
+        throw new BackupError('INTEGRITY_FAILED', `备份文件校验失败：${currentPath}`)
+      }
+      if (digest !== currentDeclared.sha256) {
+        throw new BackupError('INTEGRITY_FAILED', `备份文件校验失败：${currentPath}`)
+      }
+      totalBytes += currentBytes
+      if (totalBytes > maxLimits.maxTotalBytes) {
+        throw new BackupError('LIMITS_EXCEEDED', '备份解压后总大小超过限制')
+      }
+      fileCount += 1
+      handlers.onFileEnd?.(currentPath, currentBytes, digest)
+      currentDeclared = null
+      currentHash = null
+      currentBytes = 0
+    }
+
+    const b64Decode = (str: string, final: boolean): Buffer[] => {
+      if (str.length === 0) return []
+      let combined = b64Carry + str
+      const usable = final ? combined.length : combined.length - (combined.length % 4)
+      const out: Buffer[] = []
+      if (final) {
+        if (combined.length % 4 !== 0) {
+          throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+        }
+      }
+      if (usable > 0) {
+        const encoded = combined.slice(0, usable)
+        combined = combined.slice(usable)
+        if (encoded.length > 0) out.push(Buffer.from(encoded, 'base64'))
+      }
+      b64Carry = final ? '' : combined
+      return out
+    }
+
+    const feedPlaintext = (text: string): void => {
+      const s = pending + text
+      let p = 0
+      const skipWs = (c: string): boolean => c === ' ' || c === '\n' || c === '\r' || c === '\t'
+      for (;;) {
+        if ((state as ParserState) === 'done') break
+        if (state === 'file-data') {
+          const quote = s.indexOf('"', p)
+          if (quote >= 0) {
+            const dataPart = s.slice(p, quote)
+            p = quote + 1
+            for (const chunk of b64Decode(dataPart, true)) {
+              if (chunk.length > 0) {
+                scanCjk(chunk)
+                currentHash!.update(chunk)
+                currentBytes += chunk.length
+                handlers.onFileChunk?.(currentPath, chunk)
+              }
+            }
+            finishFile()
+            state = 'after-data'
+            continue
+          }
+          const dataPart = s.slice(p)
+          p = s.length
+          for (const chunk of b64Decode(dataPart, false)) {
+            scanCjk(chunk)
+            currentHash!.update(chunk)
+            currentBytes += chunk.length
+            handlers.onFileChunk?.(currentPath, chunk)
+          }
+          break
+        }
+        if (p >= s.length) break
+        const ch = s[p]!
+        switch (state) {
+          case 'payload-start':
+            p += 1
+            if (skipWs(ch)) break
+            if (ch !== '{') throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+            state = 'expect-manifest-key'
+            break
+          case 'expect-manifest-key':
+          case 'expect-files-key': {
+            if (skipWs(ch)) {
+              p += 1
+              break
+            }
+            if (ch !== '"') throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+            const end = s.indexOf('"', p + 1)
+            if (end < 0) break
+            const rawKey = s.slice(p, end + 1)
+            p = end + 1
+            let key: string
+            try {
+              key = JSON.parse(rawKey) as string
+            } catch {
+              throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+            }
+            if (state === 'expect-manifest-key') {
+              if (key !== 'manifest') throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+              state = 'expect-manifest-colon'
+            } else {
+              if (key !== 'files') throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+              state = 'expect-files-colon'
+            }
+            break
+          }
+          case 'expect-manifest-colon':
+          case 'expect-files-colon':
+          case 'expect-path-colon':
+          case 'expect-data-colon': {
+            p += 1
+            if (skipWs(ch)) break
+            if (ch !== ':') throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+            if (state === 'expect-manifest-colon') state = 'manifest-value'
+            else if (state === 'expect-files-colon') state = 'expect-array-start'
+            else if (state === 'expect-path-colon') {
+              inValueString = false
+              valueEscape = false
+              pathBuf = ''
+              state = 'path-value'
+            } else state = 'data-start'
+            break
+          }
+          case 'manifest-value': {
+            if (!manifestStarted) {
+              p += 1
+              if (skipWs(ch)) break
+              if (ch !== '{') throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+              manifestStarted = true
+              manifestDepthCount = 1
+              inValueString = false
+              valueEscape = false
+              manifestCharBuf = '{'
+              break
+            }
+            // 逐字符扫描 manifest 对象（通常 < 数 MB），保持深度计数
+            p += 1
+            manifestCharBuf += ch
+            if (manifestCharBuf.length > MAX_MANIFEST_BYTES) {
+              throw new BackupError('LIMITS_EXCEEDED', '备份清单过大')
+            }
+            if (inValueString) {
+              if (valueEscape) valueEscape = false
+              else if (ch === '\\') valueEscape = true
+              else if (ch === '"') inValueString = false
+            } else if (ch === '"') {
+              inValueString = true
+            } else if (ch === '{') {
+              manifestDepthCount += 1
+            } else if (ch === '}') {
+              manifestDepthCount -= 1
+            }
+            if (!inValueString && manifestDepthCount === 0) {
+              let parsed: unknown
+              try {
+                parsed = JSON.parse(manifestCharBuf)
+              } catch {
+                throw new BackupError('INTEGRITY_FAILED', '备份清单无效')
+              }
+              manifest = validateStreamManifest(parsed, maxLimits)
+              manifestFiles = manifest.files
+              declared = new Map()
+              for (const entry of manifestFiles) declared.set(entry.path, entry)
+              handlers.onManifest?.(manifest)
+              state = 'after-manifest'
+            }
+            break
+          }
+          case 'after-manifest': {
+            p += 1
+            if (skipWs(ch)) break
+            if (ch !== ',') throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+            state = 'expect-files-key'
+            break
+          }
+          case 'expect-array-start': {
+            p += 1
+            if (skipWs(ch)) break
+            if (ch !== '[') throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+            state = 'file-or-end'
+            break
+          }
+          case 'file-or-end':
+          case 'file-start': {
+            if (skipWs(ch)) {
+              p += 1
+              break
+            }
+            if (state === 'file-or-end' && ch === ']') {
+              p += 1
+              state = 'payload-end'
+              break
+            }
+            if (ch !== '{') throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
+            p += 1
+            state = state === 'file-start' ? 'expect-path-key' : 'expect-path-key'
+            break
+          }
+          case 'expect-path-key': {
+            if (skipWs(ch)) {
+              p += 1
+              break
+            }
+            if (ch !== '"') throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
+            const end = s.indexOf('"', p + 1)
+            if (end < 0) break
+            const rawKey = s.slice(p, end + 1)
+            p = end + 1
+            if (rawKey !== '"path"') throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
+            state = 'expect-path-colon'
+            break
+          }
+          case 'path-value': {
+            if (!inValueString) {
+              p += 1
+              if (skipWs(ch)) break
+              if (ch !== '"') throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
+              inValueString = true
+              pathBuf = ''
+              break
+            }
+            p += 1
+            if (valueEscape) {
+              pathBuf += ch
+              valueEscape = false
+              break
+            }
+            if (ch === '\\') {
+              pathBuf += ch
+              valueEscape = true
+              break
+            }
+            if (ch === '"') {
+              inValueString = false
+              try {
+                currentPath = JSON.parse(`"${pathBuf}"`) as string
+              } catch {
+                throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
+              }
+              assertManifestPath(currentPath, fileCount + 1)
+              if (!declared || !declared.has(currentPath)) {
+                throw new BackupError('INTEGRITY_FAILED', `备份包含清单外文件：${currentPath}`)
+              }
+              const declaredAgain = declared as Map<string, DeclaredStreamEntry>
+              if (seen.has(currentPath)) {
+                throw new BackupError('INTEGRITY_FAILED', `备份文件条目重复：${currentPath}`)
+              }
+              seen.add(currentPath)
+              currentDeclared = declaredAgain.get(currentPath)!
+              currentHash = createHash('sha256')
+              currentBytes = 0
+              handlers.onFileStart?.(currentPath, fileCount)
+              state = 'after-path-value'
+              break
+            }
+            pathBuf += ch
+            if (pathBuf.length > DEFAULT_MAX_PATH_LENGTH + 16) {
+              throw new BackupError('PATH_INVALID', '备份文件路径过长')
+            }
+            break
+          }
+          case 'after-path-value': {
+            p += 1
+            if (skipWs(ch)) break
+            if (ch !== ',') throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
+            state = 'expect-data-key'
+            break
+          }
+          case 'expect-data-key': {
+            if (skipWs(ch)) {
+              p += 1
+              break
+            }
+            if (ch !== '"') throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
+            const end = s.indexOf('"', p + 1)
+            if (end < 0) break
+            const rawKey = s.slice(p, end + 1)
+            p = end + 1
+            if (rawKey !== '"data"') throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
+            state = 'expect-data-colon'
+            break
+          }
+          case 'data-start': {
+            p += 1
+            if (skipWs(ch)) break
+            if (ch !== '"') throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
+            b64Carry = ''
+            state = 'file-data'
+            break
+          }
+          case 'after-data': {
+            p += 1
+            if (skipWs(ch)) break
+            if (ch !== '}') throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
+            state = 'file-end-or-next'
+            break
+          }
+          case 'file-end-or-next': {
+            p += 1
+            if (skipWs(ch)) break
+            if (ch === ',') state = 'file-start'
+            else if (ch === ']') state = 'payload-end'
+            else throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+            break
+          }
+          case 'payload-end': {
+            p += 1
+            if (skipWs(ch)) break
+            if (ch !== '}') throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+            state = 'done'
+            break
+          }
+        }
+      }
+      pending = s.slice(p)
+    }
+
+    // 2) 流式读取 ciphertext（base64）→ 解密 → 解析
+    const READ_CHUNK = 3 * 1024 * 1024 // 3MB：base64 分组对齐
+    const fileStartOffset = valueStart
+    let offset = fileStartOffset
+    let b64FileCarry = ''
+    const decoder = new StringDecoder('utf8')
+    let sawQuote = false
+    let deferredParseError: unknown = null
+    const buffer = Buffer.alloc(READ_CHUNK)
+    while (offset < fileSize && !sawQuote) {
+      const toRead = Math.min(READ_CHUNK, fileSize - offset)
+      const read = readSync(fd, buffer, 0, toRead, offset)
+      if (read <= 0) break
+      offset += read
+      let slice = buffer.subarray(0, read)
+      const quoteIdx = slice.indexOf(34)
+      if (quoteIdx >= 0) {
+        slice = slice.subarray(0, quoteIdx)
+        sawQuote = true
+      }
+      const b64Text = b64FileCarry + slice.toString('ascii')
+      const usable = b64Text.length - (b64Text.length % 4)
+      b64FileCarry = sawQuote ? '' : b64Text.slice(usable)
+      if (sawQuote && b64Text.length % 4 !== 0) {
+        throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+      }
+      if (usable > 0) {
+        let decoded: Buffer
+        try {
+          decoded = Buffer.from(b64Text.slice(0, usable), 'base64')
+        } catch {
+          throw new BackupError('CREDENTIAL_INVALID', '恢复凭据错误或备份文件已损坏，原数据未改动')
+        }
+        let plain: Buffer
+        try {
+          plain = decipher.update(decoded)
+        } catch {
+          throw new BackupError('CREDENTIAL_INVALID', '恢复凭据错误或备份文件已损坏，原数据未改动')
+        }
+        if (plain.length > 0 && deferredParseError === null) {
+          try {
+            feedPlaintext(decoder.write(plain))
+          } catch (parseError) {
+            deferredParseError = parseError
+          }
+        }
+      }
+    }
+    if (!sawQuote) throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+    let finalPlain: Buffer
+    try {
+      finalPlain = decipher.final()
+    } catch {
+      throw new BackupError('CREDENTIAL_INVALID', '恢复凭据错误或备份文件已损坏，原数据未改动')
+    }
+    if (deferredParseError !== null) throw deferredParseError
+    if (finalPlain.length > 0) feedPlaintext(decoder.write(finalPlain))
+    feedPlaintext(decoder.end())
+    const finalState = state as ParserState
+    if (finalState !== 'done') throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+    // 末尾只允许空白/换行
+    if (pending.trim() !== '') throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
+    const finalManifest = manifest as BackupManifest | null
+    const finalDeclared = declared as Map<string, DeclaredStreamEntry> | null
+    if (!finalManifest || !finalDeclared) throw new BackupError('INTEGRITY_FAILED', '备份清单无效')
+    if (seen.size !== finalDeclared.size) {
+      throw new BackupError('INTEGRITY_FAILED', '备份文件清单与实际内容不一致（缺少或多出条目）')
+    }
+    const summary = computeStreamArchiveSummary(fileCount, totalBytes, hasCjkText)
+    if (JSON.stringify(summary) !== JSON.stringify(finalManifest.summary)) {
+      throw new BackupError('INTEGRITY_FAILED', '备份语义校验失败')
+    }
+    return { manifest: finalManifest, fileCount, totalBytes }
+  } finally {
+    try {
+      closeSync(fd)
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function manifestDepth(json: string): number {
+  let depth = 0
+  let inString = false
+  let escape = false
+  for (let i = 0; i < json.length; i += 1) {
+    const ch = json[i]!
+    if (inString) {
+      if (escape) escape = false
+      else if (ch === '\\') escape = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') inString = true
+    else if (ch === '{') depth += 1
+    else if (ch === '}') depth -= 1
+  }
+  return depth
+}
+
+function validateStreamManifest(raw: unknown, limits: Required<BackupLimits>): BackupManifest {
+  const manifest = raw as Partial<BackupManifest> | null
+  if (
+    !manifest ||
+    manifest.formatVersion !== BACKUP_FORMAT_VERSION ||
+    !Array.isArray(manifest.files) ||
+    !Array.isArray(manifest.excluded) ||
+    typeof manifest.summary !== 'object' ||
+    manifest.summary === null
+  ) {
+    throw new BackupError('INTEGRITY_FAILED', '备份清单无效')
+  }
+  const paths: string[] = []
+  for (const entry of manifest.files) {
+    if (
+      !entry ||
+      typeof entry.path !== 'string' ||
+      typeof entry.bytes !== 'number' ||
+      !Number.isInteger(entry.bytes) ||
+      entry.bytes < 0 ||
+      typeof entry.sha256 !== 'string'
+    ) {
+      throw new BackupError('INTEGRITY_FAILED', '备份清单条目无效')
+    }
+    paths.push(entry.path)
+  }
+  validatePathSet(paths, limits)
+  return manifest as BackupManifest
 }

@@ -212,7 +212,34 @@ export function createEncryptedChangeBackupStore(options: {
 
   const dirFor = (logicalDir: string): string => mapEncryptedDir(rootDir, configDir, logicalDir)
 
+  /**
+   * 跨安装恢复后，会话记录里的 backupPath 仍携带源安装的绝对 rootDir。
+   * 若原路径不可用，则按 change-backups/ 之后的相对后缀在本安装 rootDir 下重定位，
+   * 只允许落在本安装加密 change-backups 根内，不跟随任意外部路径。
+   */
+  const rebaseStoredPath = (storedPath: string): string => {
+    const canonicalRoot = resolve(rootDir)
+    const resolvedStored = resolve(storedPath)
+    if (resolvedStored === canonicalRoot || resolvedStored.startsWith(`${canonicalRoot}/`)) {
+      return storedPath
+    }
+    const normalized = storedPath.split('\\').join('/')
+    const markerPos = normalized.lastIndexOf('/change-backups/')
+    if (markerPos < 0) return storedPath
+    const suffix = normalized.slice(markerPos + '/change-backups/'.length)
+    const segments = suffix.split('/')
+    if (
+      segments.length === 0 ||
+      segments.some((seg) => seg === '' || seg === '.' || seg === '..' || seg.includes('\0'))
+    ) {
+      return storedPath
+    }
+    const candidate = join(rootDir, 'change-backups', ...segments)
+    return existsSync(candidate) ? candidate : storedPath
+  }
+
   const readBackupText = (storedPath: string): BackupReadResult => {
+    storedPath = rebaseStoredPath(storedPath)
     if (!existsSync(storedPath)) return { state: 'missing' }
     try {
       const dir = dirname(storedPath)
@@ -272,7 +299,7 @@ export function createEncryptedChangeBackupStore(options: {
         )
       }
     },
-    exists: (storedPath) => existsSync(storedPath),
+    exists: (storedPath) => existsSync(rebaseStoredPath(storedPath)),
     readText: readBackupText,
     writeJournal: (logicalDir, lines) => {
       const dir = dirFor(logicalDir)
@@ -297,6 +324,7 @@ export function createEncryptedChangeBackupStore(options: {
       }
     },
     readJournal: (storedPath) => {
+      storedPath = rebaseStoredPath(storedPath)
       if (!existsSync(storedPath)) return []
       try {
         const dir = dirname(storedPath)

@@ -34,6 +34,7 @@ import {
   finalizeCommittedRestoreJournal,
   hasIncompleteRestore,
   inspectExperimentRestoreState,
+  recoverCommittedRestore,
   restoreExperimentRecoveryArchive,
 } from './experiment-recovery'
 import { cleanupOrphanStagingDirs, restoreLockPath } from './experiment-restore-journal'
@@ -1101,18 +1102,32 @@ describe('round23 backup/restore integrity', () => {
     )
     expect(result.status).toBe(86)
     expect(existsSync(committed.root)).toBe(true)
+    // 第二十四轮：发布后、最终验证前被终止不能视为健康安装（状态为 verification-pending）
     const inspection = inspectExperimentRestoreState(committed.root)
-    expect(inspection.target).toBe('committed-pending-cleanup')
+    expect(inspection.target).toBe('verification-pending')
+    expect(hasIncompleteRestore(committed.root)).toBe(true)
+    // 显式恢复路径：重新最终验证后变为健康（与崩溃子进程相同的系统钥匙串账户）
+    const crashProvider = new FileKeyProvider({
+      dataDir: join(committed.root, 'keys'),
+      keyring: new MockSystemKeyring('r23-crash-account', Buffer.from(rootKey)),
+      namespace: 'experiment',
+    })
+    const recovered = recoverCommittedRestore({
+      rootDir: committed.root,
+      provider: crashProvider,
+      archiveFile: archive,
+      passphrase: PASSPHRASE,
+      now,
+    })
+    expect(recovered.recovered).toBe(true)
     expect(hasIncompleteRestore(committed.root)).toBe(false)
-    // 健康安装可正常打开读取
     const openBundle = createEncryptedExperimentStorage({
       rootDir: committed.root,
-      provider: committed.provider,
+      provider: crashProvider,
       now,
     })
     expect(openBundle.taskPersistence.read(sessionId).kind).not.toBe('error')
-    // 收尾清理事务日志
-    expect(finalizeCommittedRestoreJournal(committed.root, now)).toBe(true)
+    expect(finalizeCommittedRestoreJournal(committed.root, now)).toBe(false)
     expect(inspectExperimentRestoreState(committed.root).target).toBe('healthy')
     expect(existsSync(join(committed.root, 'state', 'restore-journal.json'))).toBe(false)
   }, 120_000)

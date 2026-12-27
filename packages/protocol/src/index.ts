@@ -828,3 +828,19 @@ export type {
 } from './plugin'
 
 export { ICON_NAMES, isIconName, isIconEmoji, isIconValue, type IconName } from './icon'
+export {
+  BACKUP_TASK_IPC,
+  isBackupTaskKind,
+  isBackupTaskCancelOutcome,
+  isCancelRejectedOutcome,
+} from './backup-task'
+export type {
+  BackupTaskIpcChannel,
+  BackupTaskKind,
+  BackupTaskStatus,
+  BackupTaskPhase,
+  BackupTaskCancelOutcome,
+  BackupTaskProgress,
+  BackupTaskResultSummary,
+  BackupTaskSnapshot,
+} from './backup-task'
