@@ -533,6 +533,13 @@ export function registerSessionIpc(
           sessionDirGrants?.clearSession(removedId)
           // 会话名下的隐藏页面同样随之销毁，不能留到空闲回收才发现主语已删。
           void pages?.close(removedId).catch(() => undefined)
+          // 释放该会话在加密存储中的写句柄/锁（文件本身保留）。
+          try {
+            const released = sessionLog.releaseSession(removedId)
+            if (released.error) console.warn(`[storage] ${released.error}`)
+          } catch {
+            /* 释放失败不阻断会话索引删除 */
+          }
           // 通用会话自己的产物目录只属于它：永久删除时一并清理
           // (workspaces/general/<sessionId>)。绝不动用户授权过的目录。
           try {

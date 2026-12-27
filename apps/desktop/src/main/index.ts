@@ -153,6 +153,7 @@ import { registerMediaProtocol, registerMediaScheme, type MediaResolver } from '
 import { resolveWorkspacePath } from './services/project-workspace'
 import { mediaKindFromMime, mediaKindFromPath, type UsageSource } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
+import { resolveEncryptedStorageExperiment } from './storage/encrypted-experiment'
 import { requestSerializedSingleInstanceLock } from './single-instance'
 import { RuntimeEventQueue } from './services/runtime-event-queue'
 
@@ -500,8 +501,23 @@ app.whenReady().then(() => {
 
   const secretStore = new CredentialStore({ protection: electronSafeStorage })
   const channelService = new ChannelService(secretStore)
-  const projectStore = new ProjectSessionStore()
-  const sessionLog = new SessionLog()
+  // M9 第十八轮：有限加密存储实验接入，默认关闭。只有显式隔离测试环境才启用；
+  // 普通用户/正式安装仍使用既有明文项目存储与会话日志，不迁移任何现有数据。
+  const configDir = getConfigDir()
+  const encryptionExperiment = resolveEncryptedStorageExperiment({ env: process.env, configDir })
+  if (encryptionExperiment.enabled && encryptionExperiment.reason === undefined) {
+    console.info('[storage] 隔离测试加密存储已启用（isolated-test，仅限独立 NIOMA_HOME）')
+  } else if (process.env.NIOMA_ENCRYPTION_EXPERIMENT === '1') {
+    console.warn(`[storage] 加密存储实验未启用：${encryptionExperiment.reason ?? 'unknown'}`)
+  }
+  const projectStore =
+    encryptionExperiment.enabled && encryptionExperiment.projectStoreFactory
+      ? encryptionExperiment.projectStoreFactory(configDir)
+      : new ProjectSessionStore()
+  const sessionLog =
+    encryptionExperiment.enabled && encryptionExperiment.sessionLog
+      ? encryptionExperiment.sessionLog
+      : new SessionLog()
   // 执行记录：正式用户可用的本地持久化时间线；开发态默认保留完整调试采集。
   const executionRecordService = new ExecutionRecordService({
     protection: electronSafeStorage,
@@ -527,6 +543,9 @@ app.whenReady().then(() => {
   // 密钥/系统保护就绪才启动（并拉一次成员同步）：保护不可用期间搜索/用量走原路径。
   // 首次启动、重试解锁（secretStore.subscribe 状态变为 available）都走这里；重复调用幂等。
   const syncIndex = (): void => {
+    // 隔离实验加密模式下搜索索引 worker 尚未接入加密来源，禁用派生索引并回退
+    // 到加密会话日志扫描，避免索引 worker 读取明文目录把成员误判为 missing。
+    if (encryptionExperiment.enabled) return
     if (!secretStore.getStatus().available) return
     indexService.start()
     indexService.sync()
@@ -1373,7 +1392,11 @@ app.whenReady().then(() => {
     // 索引可用时优先走索引（与 searchSessions 逐字段一致），失败/未启用回退原扫描。
     searchSessions: async (input) => {
       const result = await searchSessionsWithIndex(
-        { store: projectStore, log: sessionLog, index: indexService },
+        {
+          store: projectStore,
+          log: sessionLog,
+          ...(encryptionExperiment.enabled ? {} : { index: indexService }),
+        },
         input.query,
         { limit: 500, perSessionLimit: 4 },
       )
@@ -2020,6 +2043,14 @@ app.whenReady().then(() => {
       ])
       if (indexStopTimer) clearTimeout(indexStopTimer)
       pageService.disposeAll()
+      try {
+        const storageClosed = sessionLog.closeStorage()
+        if (storageClosed.errors.length > 0) {
+          console.error(`[storage] 关闭会话存储存在释放失败：${storageClosed.errors.join('; ')}`)
+        }
+      } catch (error) {
+        console.error(`[storage] 关闭会话存储失败：${error instanceof Error ? error.message : String(error)}`)
+      }
       quitCleanupDone = true
       app.quit()
     })()
@@ -2055,8 +2086,8 @@ app.whenReady().then(() => {
     (sessionId) => remoteService?.conversationChanged(sessionId),
     // 有排队消息（含暂停）同样禁止切换工具开关。
     (sessionId) => turnQueue?.hasPending(sessionId) === true,
-    // P1 搜索索引：检索优先走索引、分叉/删除同步失效。
-    indexService,
+    // P1 搜索索引：检索优先走索引、分叉/删除同步失效；隔离实验模式回退扫描。
+    encryptionExperiment.enabled ? undefined : indexService,
     // 会话删除同步清理对应执行记录。
     (removedSessionIds) => {
       void executionRecordService.removeSessions(removedSessionIds).catch(() => undefined)
