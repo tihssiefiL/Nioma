@@ -257,6 +257,10 @@ declare global {
         /** Ask the runtime to compact this session's history now. */
         compact(sessionId: string): Promise<{ accepted: boolean }>
         poll(): Promise<RuntimeEvent[]>
+        /** 运行时事件队列统计（诊断/基准）：只读，不消费事件。 */
+        queueStats(): Promise<import('@nioma/protocol').RuntimeEventQueueStats>
+        /** Agent utilityProcess 资源与堆内存（诊断/基准）。 */
+        resources(): Promise<import('@nioma/protocol').RuntimeResourceSnapshot>
         /** 刷新后恢复进行中轮次：快照经轮询队列以 run.snapshot 事件到达。 */
         recover(sessionId: string): Promise<void>
         pending(): Promise<InteractionRequest[]>

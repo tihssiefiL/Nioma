@@ -577,6 +577,52 @@ export function isRuntimeExecutionRecordMessage(
   return typeof d.sessionId === 'string' && typeof d.runId === 'string'
 }
 
+/**
+ * 主进程运行时事件队列的运行统计（诊断/基准用）。
+ *
+ * `droppedEvents` / `criticalDropped` 只在磁盘 spool 文件损坏等异常时增加；
+ * 队列正常路径保证不静默丢事件。
+ */
+export interface RuntimeEventQueueStats {
+  inputEvents: number
+  outputEvents: number
+  mergedEvents: number
+  replacedSnapshots: number
+  spilledEvents: number
+  droppedEvents: number
+  criticalInput: number
+  criticalOutput: number
+  criticalSpilled: number
+  criticalDropped: number
+  peakEntries: number
+  peakBytes: number
+  pendingEntries: number
+  pendingBytes: number
+  spoolEvents: number
+  drainCalls: number
+  totalDrained: number
+  maxDrainBatch: number
+}
+
+/**
+ * Agent utilityProcess 的资源与堆内存快照（诊断/基准用）。
+ * 只包含计数与内存字节数，不包含命令、文件或提示词内容。
+ */
+export interface RuntimeResourceSnapshot {
+  backgroundJobs: { total: number; running: number }
+  shells: number
+  activeRuns?: number
+  pendingHostRequests?: number
+  processRegistries?: number
+  memory?: {
+    rss: number
+    heapTotal: number
+    heapUsed: number
+    external: number
+    arrayBuffers: number
+  }
+}
+
 export function isRuntimeEvent(value: unknown): value is RuntimeEvent {
   if (typeof value !== 'object' || value === null) return false
   const record = value as Record<string, unknown>

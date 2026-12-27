@@ -418,6 +418,12 @@ const api = {
     compact: (sessionId: string): Promise<{ accepted: boolean }> =>
       ipcRenderer.invoke(AGENT_IPC.COMPACT, sessionId),
     poll: (): Promise<RuntimeEvent[]> => ipcRenderer.invoke(AGENT_IPC.POLL),
+    /** 运行时事件队列统计（不消费事件，只读诊断/基准）。 */
+    queueStats: (): Promise<import('@nioma/protocol').RuntimeEventQueueStats> =>
+      ipcRenderer.invoke(AGENT_IPC.QUEUE_STATS),
+    /** Agent utilityProcess 资源与堆内存（诊断/基准）。 */
+    resources: (): Promise<import('@nioma/protocol').RuntimeResourceSnapshot> =>
+      ipcRenderer.invoke(AGENT_IPC.RESOURCES),
     /** 刷新后恢复进行中轮次：快照经轮询队列以 run.snapshot 事件到达。 */
     recover: (sessionId: string): Promise<void> => ipcRenderer.invoke(AGENT_IPC.RECOVER, sessionId),
     pending: (): Promise<InteractionRequest[]> => ipcRenderer.invoke(AGENT_IPC.PENDING),

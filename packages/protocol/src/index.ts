@@ -644,8 +644,10 @@ export type {
 export type {
   ContextUsage,
   RuntimeEvent,
+  RuntimeEventQueueStats,
   RuntimeExecutionRecordMessage,
   RuntimeMethod,
+  RuntimeResourceSnapshot,
   PromptInspection,
   RuntimePayloadMap,
   RuntimeRequest,

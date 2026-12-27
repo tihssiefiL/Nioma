@@ -2217,10 +2217,21 @@ function handleRequest(request: RuntimeRequest): void {
     case 'getResources': {
       // 只报数字，不报命令与输出：诊断摘要不该携带用户内容。
       const jobs = backgroundJobs.stats()
+      const memory = process.memoryUsage()
       respond(
         createRuntimeResponse(request.id, true, {
           backgroundJobs: jobs,
           shells: shells.size,
+          activeRuns: runs.size,
+          pendingHostRequests: hostPending.size,
+          processRegistries: registries.size,
+          memory: {
+            rss: memory.rss,
+            heapTotal: memory.heapTotal,
+            heapUsed: memory.heapUsed,
+            external: memory.external,
+            arrayBuffers: memory.arrayBuffers,
+          },
         }),
       )
       return

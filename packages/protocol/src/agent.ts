@@ -157,6 +157,10 @@ export const AGENT_IPC = {
   STOP: 'agent:stop',
   EVENT: 'agent:event',
   POLL: 'agent:poll',
+  /** 运行时事件队列统计（诊断/基准）：只读，不消费事件。 */
+  QUEUE_STATS: 'agent:queueStats',
+  /** 运行时进程（Agent utilityProcess）资源与堆内存计数。 */
+  RESOURCES: 'agent:resources',
   /**
    * 渲染层刷新后的进行中轮次恢复：主进程把该会话当前 run 的累计快照作为
    * `run.snapshot` 事件推进轮询队列；没有进行中的 run 则什么都不发。

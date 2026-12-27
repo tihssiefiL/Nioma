@@ -830,7 +830,14 @@ app.whenReady().then(() => {
   })
   registerCredentialIpc(secretStore)
   registerChannelIpc(channelService)
-  const agentEvents = new RuntimeEventQueue()
+  // 高并发事件队列：按会话合并增量 + 事件数/字节双上限 + 溢出落盘（不静默丢事件）。
+  const agentEvents = new RuntimeEventQueue({
+    limit: 2048,
+    byteLimit: 4 * 1024 * 1024,
+    spoolPath: join(app.getPath('userData'), 'runtime-event-spool', 'events.jsonl'),
+  })
+  ipcMain.handle(AGENT_IPC.QUEUE_STATS, () => agentEvents.statsSnapshot())
+  ipcMain.handle(AGENT_IPC.RESOURCES, () => runtime.getResources())
   /**
    * 统一的入队口：运行时事件、宿主交互事件与恢复快照共用同一条有序队列。
    * 合并/有界策略见 RuntimeEventQueue；原始落盘日志仍在 runtime 侧单独产生。

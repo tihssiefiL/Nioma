@@ -234,11 +234,8 @@ export class AgentRuntimeClient {
     await this.request('cancelJob', { sessionId, id })
   }
 
-  async getResources(): Promise<{ backgroundJobs: { total: number; running: number }; shells: number }> {
-    return (await this.request('getResources', {} as never)) as {
-      backgroundJobs: { total: number; running: number }
-      shells: number
-    }
+  async getResources(): Promise<import('@nioma/protocol').RuntimeResourceSnapshot> {
+    return (await this.request('getResources', {} as never)) as import('@nioma/protocol').RuntimeResourceSnapshot
   }
 
   async getState(): Promise<{ status: string; pid: number }> {
