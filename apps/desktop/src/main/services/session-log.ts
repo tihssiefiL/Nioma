@@ -540,10 +540,31 @@ export interface ReadSessionOptions {
 
 export type SessionLogAppendListener = (sessionId: string) => void
 
+/**
+ * 会话日志的最小存储后端抽象（可选；缺省沿用现有明文文件布局）。
+ *
+ * 仅覆盖日志读写所需的三个操作：读全文、追加事件、读写推理旁路文件。
+ * 生产默认路径不传该参数，行为与既有实现逐字节一致；加密存储适配原型通过
+ * 实现该接口接入真实 SessionLog / 历史读取 / 索引链路。
+ */
+export interface SessionLogStorage {
+  readText(sessionId: string): string | null
+  appendEvent(sessionId: string, event: unknown): void
+  readThinking(sessionId: string, turnId: string): string | null
+  writeThinking(sessionId: string, turnId: string, text: string): void
+  dirFor(sessionId: string): string
+}
+
 export class SessionLog {
   private readonly appendListeners = new Set<SessionLogAppendListener>()
+  private readonly storage: SessionLogStorage | undefined
 
-  constructor(private readonly sessionsDir: string = join(getConfigDir(), 'sessions')) {}
+  constructor(
+    private readonly sessionsDir: string = join(getConfigDir(), 'sessions'),
+    storage?: SessionLogStorage,
+  ) {
+    this.storage = storage
+  }
 
   /**
    * 订阅事件落盘（turn/start、turn/end、turn/branch、turn/revert、
@@ -647,6 +668,10 @@ export class SessionLog {
    * the turn never persisted reasoning (non-reasoning model, or an old turn).
    */
   readThinking(sessionId: string, turnId: string): TurnThinking | null {
+    if (this.storage) {
+      const text = this.storage.readThinking(sessionId, turnId)
+      return text === null ? null : { text }
+    }
     const path = this.thinkingPathFor(sessionId, turnId)
     if (!existsSync(path)) return null
     return { text: readFileSync(path, 'utf8') }
@@ -663,6 +688,10 @@ export class SessionLog {
   ): { chars: number; truncated: boolean } {
     const truncated = text.length > THINKING_CHAR_LIMIT
     const stored = truncated ? text.slice(0, THINKING_CHAR_LIMIT) : text
+    if (this.storage) {
+      this.storage.writeThinking(sessionId, turnId, stored)
+      return { chars: stored.length, truncated }
+    }
     const path = this.thinkingPathFor(sessionId, turnId)
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, stored, 'utf8')
@@ -747,6 +776,7 @@ export class SessionLog {
 
   /** 异步读取会话历史（主进程 IPC 大日志路径用，不阻塞事件循环）。 */
   async readTurnsAsync(sessionId: string, options?: ReadSessionOptions): Promise<TurnRecord[]> {
+    if (this.storage) return this.readTurns(sessionId, options)
     const view = await readSessionLogViewAsync(this.pathFor(sessionId), options)
     return view.turns
   }
@@ -759,6 +789,18 @@ export class SessionLog {
    * 而不是返回空列表：空列表会让“读不了”看起来像“没有对话”。
    */
   readSession(sessionId: string, options: ReadSessionOptions = {}): SessionLogView {
+    if (this.storage) {
+      const text = this.storage.readText(sessionId)
+      if (text === null) {
+        return {
+          turns: [],
+          branched: false,
+          formatVersion: SESSION_FORMAT_VERSION,
+          damagedLines: 0,
+        }
+      }
+      return parseSessionLogText(text, options)
+    }
     return readSessionLogView(this.pathFor(sessionId), options)
   }
 
@@ -769,10 +811,14 @@ export class SessionLog {
    * 否则要么在末尾插一条中段 header（读取侧会当损坏行忽略），要么重写整份大文件。
    */
   private append(sessionId: string, event: SessionEvent): void {
-    const path = this.pathFor(sessionId)
-    mkdirSync(dirname(path), { recursive: true })
-    this.ensureHeader(path)
-    appendFileSync(path, `${JSON.stringify(event)}\n`, 'utf8')
+    if (this.storage) {
+      this.storage.appendEvent(sessionId, event)
+    } else {
+      const path = this.pathFor(sessionId)
+      mkdirSync(dirname(path), { recursive: true })
+      this.ensureHeader(path)
+      appendFileSync(path, `${JSON.stringify(event)}\n`, 'utf8')
+    }
     for (const listener of [...this.appendListeners]) {
       try {
         listener(sessionId)
@@ -803,6 +849,7 @@ export class SessionLog {
    * this log writes to instead of recomputing it.
    */
   dirFor(sessionId: string): string {
+    if (this.storage) return this.storage.dirFor(sessionId)
     return join(this.sessionsDir, sessionId)
   }
 

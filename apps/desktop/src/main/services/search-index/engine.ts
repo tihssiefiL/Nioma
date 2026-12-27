@@ -166,6 +166,15 @@ export interface SearchIndexBatchLimits {
   maxDurationMs?: number
 }
 
+/**
+ * 会话来源最小读取抽象（可选；缺省读取 sessionsDir 下的 events.jsonl）。
+ * 加密存储适配原型通过它让真实索引引擎从加密权威数据重建索引，而不落明文。
+ */
+export interface SessionSourceReader {
+  stat(sessionId: string): SourceStat | null
+  read(sessionId: string): Buffer | null
+}
+
 export interface SearchIndexEngineOptions {
   dbPath: string
   sessionsDir: string
@@ -178,6 +187,8 @@ export interface SearchIndexEngineOptions {
   batchLimits?: SearchIndexBatchLimits
   /** 用量账本分块读取的字节数（测试注入小值覆盖跨块边界）；默认 4 MiB。 */
   usageChunkBytes?: number
+  /** 可选：从非明文文件来源读取会话事件（默认沿用 sessionsDir 明文文件）。 */
+  sessionSource?: SessionSourceReader
 }
 
 interface StoredSourceRow {
@@ -364,6 +375,7 @@ function hashFileWindow(fd: number, start: number, length: number): string {
 export class SearchIndexEngine {
   private readonly dbPath: string
   private readonly sessionsDir: string
+  private readonly sessionSource: SessionSourceReader | undefined
   private readonly ledgerPath: string
   private readonly now: () => number
   private readonly driver: SqliteDriver
@@ -392,6 +404,7 @@ export class SearchIndexEngine {
   constructor(options: SearchIndexEngineOptions) {
     this.dbPath = options.dbPath
     this.sessionsDir = options.sessionsDir
+    this.sessionSource = options.sessionSource
     this.ledgerPath = options.ledgerPath
     this.now = options.now ?? (() => Date.now())
     this.driver = options.driver ?? defaultDriver
@@ -819,9 +832,14 @@ export class SearchIndexEngine {
     }
   }
 
+  private sessionStat(sessionId: string): SourceStat | null {
+    if (this.sessionSource) return this.sessionSource.stat(sessionId)
+    return statSourceFile(sessionEventsPath(this.sessionsDir, sessionId))
+  }
+
   private currentStat(sessionId: string): { ok: boolean; stat: SourceStat | null } {
     try {
-      return { ok: true, stat: statSourceFile(sessionEventsPath(this.sessionsDir, sessionId)) }
+      return { ok: true, stat: this.sessionStat(sessionId) }
     } catch {
       return { ok: false, stat: null }
     }
@@ -857,10 +875,9 @@ export class SearchIndexEngine {
   }
 
   private prepareSession(sessionId: string): PreparedSession {
-    const filePath = sessionEventsPath(this.sessionsDir, sessionId)
     let stat: SourceStat | null
     try {
-      stat = statSourceFile(filePath)
+      stat = this.sessionStat(sessionId)
     } catch {
       return {
         kind: 'failed',
@@ -877,7 +894,15 @@ export class SearchIndexEngine {
     const statJson = JSON.stringify(stat)
     let bytes: Buffer
     try {
-      bytes = readFileSync(filePath)
+      if (this.sessionSource) {
+        const fromSource = this.sessionSource.read(sessionId)
+        if (fromSource === null) {
+          return { kind: 'missing', sessionId, stat: null, statJson: null, readBytes: 0 }
+        }
+        bytes = fromSource
+      } else {
+        bytes = readFileSync(sessionEventsPath(this.sessionsDir, sessionId))
+      }
     } catch {
       return { kind: 'failed', sessionId, stat, statJson, errorCode: 'READ_FAILED', readBytes: 0 }
     }
@@ -935,7 +960,7 @@ export class SearchIndexEngine {
   private stillFresh(item: PreparedSession): boolean {
     if (item.kind === 'missing') {
       try {
-        return statSourceFile(sessionEventsPath(this.sessionsDir, item.sessionId)) === null
+        return this.sessionStat(item.sessionId) === null
       } catch {
         return false
       }
@@ -1198,10 +1223,16 @@ export class SearchIndexEngine {
     perSessionLimit: number,
   ): SessionSearchOutcome {
     this.counters.sourceScans += 1
-    const filePath = sessionEventsPath(this.sessionsDir, session.id)
     let turns
     try {
-      turns = readSessionLogView(filePath).turns
+      if (this.sessionSource) {
+        const bytes = this.sessionSource.read(session.id)
+        if (bytes === null) return { kind: 'skipped' }
+        turns = parseSessionLogText(bytes.toString('utf8')).turns
+      } else {
+        const filePath = sessionEventsPath(this.sessionsDir, session.id)
+        turns = readSessionLogView(filePath).turns
+      }
     } catch {
       return { kind: 'skipped' }
     }

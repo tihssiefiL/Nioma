@@ -94,23 +94,31 @@ interface StoreShape {
   sessions: SessionRecord[]
 }
 
+/** 可选：项目/会话索引的持久化后端抽象（缺省沿用明文 projects.json）。 */
+export interface ProjectSessionStorePersistence {
+  read(): string | null
+  write(text: string): void
+}
+
 export class ProjectSessionStore {
   private data: StoreShape
   private readonly storePath: string
   /** 上一次成功写入的副本；损坏时可据此恢复。 */
   private readonly backupPath: string
   private readonly sessionsDir: string
+  private readonly persistence: ProjectSessionStorePersistence | undefined
   private health: StoreHealth = 'ok'
   private corruptPath: string | undefined
   private loadError: string | undefined
 
   constructor(
     storePath: string = join(getConfigDir(), 'projects.json'),
-    options: { sessionsDir?: string } = {},
+    options: { sessionsDir?: string; persistence?: ProjectSessionStorePersistence } = {},
   ) {
     this.storePath = storePath
     this.backupPath = `${storePath}.bak`
     this.sessionsDir = options.sessionsDir ?? join(dirname(storePath), 'sessions')
+    this.persistence = options.persistence
     this.data = this.load()
   }
 
@@ -229,6 +237,7 @@ export class ProjectSessionStore {
   }
 
   private backupInfo(): number | undefined {
+    if (this.persistence) return undefined
     try {
       if (!existsSync(this.backupPath)) return undefined
       return statSync(this.backupPath).mtimeMs
@@ -572,6 +581,30 @@ export class ProjectSessionStore {
   }
 
   load(): StoreShape {
+    if (this.persistence) {
+      let raw: string | null
+      try {
+        raw = this.persistence.read()
+      } catch (error) {
+        this.markCorrupt(error)
+        return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
+      }
+      if (raw === null) {
+        return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
+      }
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        const data = this.sanitize(parsed)
+        if (!data) {
+          this.markCorrupt(new Error('项目索引格式异常'))
+          return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
+        }
+        return data
+      } catch (error) {
+        this.markCorrupt(error)
+        return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
+      }
+    }
     if (!existsSync(this.storePath)) return { version: 1, legacyMigrated: false, projects: [], sessions: [] }
 
     try {
@@ -592,6 +625,10 @@ export class ProjectSessionStore {
   private markCorrupt(error: unknown): void {
     this.health = 'corrupt'
     this.loadError = error instanceof Error ? error.message : String(error)
+    if (this.persistence) {
+      this.corruptPath = this.storePath
+      return
+    }
     try {
       const preserved = `${this.storePath}.corrupt-${Date.now()}`
       copyFileSync(this.storePath, preserved)
@@ -684,6 +721,10 @@ export class ProjectSessionStore {
     if (this.health === 'corrupt') {
       throw new Error('项目索引已损坏，请先在恢复向导中恢复')
     }
+    if (this.persistence) {
+      this.persistence.write(`${JSON.stringify(this.data, null, 2)}\n`)
+      return
+    }
     mkdirSync(dirname(this.storePath), { recursive: true })
     // 保留上一次成功内容作为副本：先备份上一份，再原子写入新内容。
     if (existsSync(this.storePath)) {
@@ -698,6 +739,10 @@ export class ProjectSessionStore {
 
   /** 恢复流程专用：直接把给定内容写回索引，不给损坏文件生成备份。 */
   private writeDirect(): void {
+    if (this.persistence) {
+      this.persistence.write(`${JSON.stringify(this.data, null, 2)}\n`)
+      return
+    }
     mkdirSync(dirname(this.storePath), { recursive: true })
     writeJsonFileAtomic(this.storePath, this.data)
   }
