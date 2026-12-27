@@ -1591,6 +1591,9 @@ button.danger:hover {
   gap: 14px;
   padding: 20px 32px;
   overflow: auto;
+  /* 历史窗口/动态高度用显式消息锚点校正 scrollTop；关闭 Chromium 原生滚动锚定，
+     避免窗口尺寸变化或行高重排时两套锚定互相干扰。 */
+  overflow-anchor: none;
 }
 
 .messages .empty {
