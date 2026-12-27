@@ -99,6 +99,20 @@ describe('createDraftWriter', () => {
     expect(saved).toHaveLength(1)
   })
 
+  it('preserves a 500k paste without silent truncation (limit is 1M)', () => {
+    const saved: Array<[string, string]> = []
+    const writer = createDraftWriter((key, text) => saved.push([key, text]))
+    const huge = '长'.repeat(500_000)
+    writer.write('new:project:p1', huge)
+    writer.write('sess-other', '另一个会话草稿')
+    writer.flush()
+    expect(saved).toEqual([
+      ['new:project:p1', huge],
+      ['sess-other', '另一个会话草稿'],
+    ])
+    expect(saved[0]?.[1].length).toBe(500_000)
+  })
+
   it('truncates a paste that exceeds the stored limit', () => {
     const saved: Array<[string, string]> = []
     const writer = createDraftWriter((key, text) => saved.push([key, text]))

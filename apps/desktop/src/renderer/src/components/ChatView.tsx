@@ -431,6 +431,8 @@ export function ChatView(): React.JSX.Element {
   // Blocks a second send while the start-run IPC is still in flight and the
   // session status has not flipped to 'streaming' yet.
   const sendingRef = useRef(false)
+  const [sending, setSending] = useState(false)
+  const [stopping, setStopping] = useState(false)
   // Composer draft follows the conversation: the text shares its bucket key
   // with the attachment chips below, so switching panes never carries a
   // half-written prompt — or an @reference that only exists in the previous
@@ -2122,6 +2124,14 @@ export function ChatView(): React.JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [libraryRunRequest])
 
+  // 运行终态到达或切换会话后，清掉本地「发送中/停止中」反馈。
+  useEffect(() => {
+    if (status !== 'streaming' && status !== 'running') setStopping(false)
+  }, [status])
+  useEffect(() => {
+    setStopping(false)
+  }, [activeSessionId])
+
   async function sendText(
     text: string,
     options: {
@@ -2140,9 +2150,22 @@ export function ChatView(): React.JSX.Element {
     const quotesForTurn: SelectionQuote[] = quotesOverride ?? quoteDraftsPayload(quoteDrafts)
     if ((!text && drafts.length === 0 && quotesForTurn.length === 0) || status === 'streaming' || compacting || sendingRef.current || attachmentBusy) return
 
-    const sessionId = await ensureSession()
+    setSending(true)
+    let sessionId: string | null = null
+    try {
+      sessionId = await ensureSession()
+    } catch (cause) {
+      setSending(false)
+      notify.error({
+        title: '会话创建失败',
+        description: cause instanceof Error ? cause.message : String(cause),
+      })
+    }
     // 首次建会话失败：草稿还在原桶里（没有提前清空），直接返回。
-    if (!sessionId) return
+    if (!sessionId) {
+      setSending(false)
+      return
+    }
 
     const targetDraftKey = composerDraftKey(sessionId, scope, activeProjectId)
     // 会话已建好，草稿已随 createSessionAtom 迁到会话桶；从这里开始把它当作待恢复对象。
@@ -2286,6 +2309,7 @@ export function ChatView(): React.JSX.Element {
       }
     } finally {
       sendingRef.current = false
+      setSending(false)
     }
   }
 
@@ -2312,13 +2336,16 @@ export function ChatView(): React.JSX.Element {
   }
 
   async function stop(): Promise<void> {
-    if (status !== 'streaming') return
+    if (status !== 'streaming' || stopping) return
+    // 立即反馈：停止请求已发出，按钮进入「正在停止」并禁用，不等终态事件到达。
+    setStopping(true)
     try {
       // 带上会话 id：多 run 之后“最后一个 run”不再等于“我看的这个会话”，
       // 停止必须精确到当前会话（并连带它的子会话）。
       await window.nioma.agent.stop(activeSessionId ?? undefined)
     } catch {
-      // Runtime may already be idle.
+      // Runtime may already be idle：恢复按钮，终态由事件/状态收敛。
+      setStopping(false)
     }
   }
 
@@ -2829,6 +2856,8 @@ export function ChatView(): React.JSX.Element {
           canCompact: Boolean(activeSessionId) && messages.length > 0,
           onPickAttachments: () => void pickAttachments(),
           onStop: () => void stop(),
+          sending,
+          stopping,
           onSelectMcp: (next) => void changeMcp(next),
           onSelectModel: (channelId, modelId) => void changeChannel(channelId, modelId),
         }}

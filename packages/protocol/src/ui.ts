@@ -644,7 +644,7 @@ export function isThemeMode(value: unknown): value is ThemeMode {
 /* --- 输入框草稿 --------------------------------------------------------- */
 
 /** 单个草稿的字符上限：再长就不像“没发出去的草稿”，截断比整份丢掉好。 */
-export const MAX_DRAFT_CHARS = 64_000
+export const MAX_DRAFT_CHARS = 1_000_000
 /** 一个工作区最多保留几个草稿桶，避免 ui.json 无界增长。 */
 export const MAX_DRAFT_BUCKETS = 100
 
@@ -652,7 +652,7 @@ export const MAX_DRAFT_BUCKETS = 100
  * 草稿桶键：一个真实会话 id（UUID）或还没成会话的 `new:agent` / `new:chat`。
  * 只接受这两类形状，防止脏数据把 ui.json 当任意键值库用。
  */
-const DRAFT_KEY_PATTERN = /^(?:new:(?:agent|chat)|[A-Za-z0-9-]{1,64})$/
+const DRAFT_KEY_PATTERN = /^(?:new:(?:agent|chat|general|project:[A-Za-z0-9_-]{1,64})|[A-Za-z0-9-]{1,64})$/
 
 export function isComposerDraftKey(value: unknown): value is string {
   return typeof value === 'string' && DRAFT_KEY_PATTERN.test(value)

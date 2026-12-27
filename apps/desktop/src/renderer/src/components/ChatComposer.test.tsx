@@ -1250,3 +1250,65 @@ describe('ChatView 模型切换限制（与主进程同一套校验）', () => {
     expect(screen.queryByRole('listbox', { name: '插入提示词' })).toBeNull()
   })
 })
+
+
+describe('ChatView 大型粘贴 / IME / 停止反馈（第十五轮）', () => {
+  it('粘贴 10 万字符不截断、草稿完整并在切换会话后恢复', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    store.set(sessionsAtom, [session, second])
+    store.set(activeSessionIdAtom, 's1')
+    render(<ChatView />)
+    const input = (await screen.findByPlaceholderText(/输入任务/)) as HTMLTextAreaElement
+    const huge = '长文本测试内容'.repeat(15_000) + 'END-MARK' // > 100k 字符
+    expect(huge.length).toBeGreaterThan(100_000)
+    fireEvent.change(input, { target: { value: huge } })
+    await waitFor(() => expect(input.value).toBe(huge))
+    await waitFor(() => expect(store.get(draftsAtom).s1).toBe(huge))
+    // 切到另一个会话再切回来：原文完整保留，不被截断或覆盖。
+    store.set(activeSessionIdAtom, 's2')
+    await waitFor(() => expect(input.value).toBe(''))
+    store.set(activeSessionIdAtom, 's1')
+    await waitFor(() => expect(input.value).toBe(huge))
+    expect(input.value.length).toBe(huge.length)
+  })
+
+  it('中文输入法组合期间按 Enter 不发送，组合结束正文进入草稿', async () => {
+    const { send } = installBridge()
+    render(<ChatView />)
+    const input = (await screen.findByPlaceholderText(/输入任务/)) as HTMLTextAreaElement
+    fireEvent.compositionStart(input)
+    fireEvent.change(input, { target: { value: 'ni' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(send).not.toHaveBeenCalled()
+    fireEvent.compositionEnd(input, { data: '你' })
+    fireEvent.change(input, { target: { value: '你好' } })
+    await waitFor(() => expect(getDefaultStore().get(draftsAtom).s1).toBe('你好'))
+    expect(input.value).toBe('你好')
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('点击停止立即禁用按钮并显示停止中，不等终态事件', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    const chat = createSessionChat()
+    chat.loaded = true
+    chat.status = 'streaming'
+    store.set(sessionChatsAtom, new Map([['s1', chat]]))
+    let release: () => void = () => undefined
+    const stopPending = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const stop = vi.mocked(window.nioma.agent.stop)
+    stop.mockImplementationOnce(() => stopPending)
+    render(<ChatView />)
+    const stopButton = await screen.findByLabelText('停止')
+    fireEvent.click(stopButton)
+    await waitFor(() => expect(stop).toHaveBeenCalled())
+    // 立即反馈：按钮禁用、aria 标签变为正在停止。
+    const stopping = await screen.findByLabelText('正在停止')
+    expect((stopping as HTMLButtonElement).disabled).toBe(true)
+    expect(stopping.getAttribute('aria-busy')).toBe('true')
+    release()
+  })
+})

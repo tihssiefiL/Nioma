@@ -91,6 +91,10 @@ export interface ComposerToolbarProps {
   onOpenPromptLibrary?: () => void
   onSend: () => void
   onStop: () => void
+  /** 发送 IPC 等待中：禁用重复发送并给出状态反馈。 */
+  sending?: boolean
+  /** 已点击停止，等待运行时终态：立即禁用并显示停止中。 */
+  stopping?: boolean
   onSelectMcp: (next: McpSessionChoice) => void
   onSelectModel: (channelId: string, modelId: string) => void
 }
@@ -234,26 +238,35 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
         />
         {props.turnButtons}
         {running ? (
-          <Tooltip label="停止当前运行 · Esc">
+          <Tooltip label={props.stopping ? '正在停止当前运行…' : '停止当前运行 · Esc'}>
             {/* 停止按钮保持纯图标、与发送按钮同尺寸：运行时长由消息卡片的
                 「执行中 m:ss」承担，输入区不再重复一份计时。 */}
             <button
               type="button"
-              className="composer-stop"
+              className={`composer-stop${props.stopping ? ' is-stopping' : ''}`}
               onClick={props.onStop}
-              aria-label="停止"
+              disabled={props.stopping}
+              aria-busy={props.stopping || undefined}
+              aria-label={props.stopping ? '正在停止' : '停止'}
             >
               <StopIcon />
             </button>
           </Tooltip>
         ) : (
-          <Tooltip label={props.modelReady ? '发送 · Enter' : '先配置模型渠道'}>
+          <Tooltip label={props.sending ? '正在发送…' : props.modelReady ? '发送 · Enter' : '先配置模型渠道'}>
             <button
               type="button"
-              className="composer-send"
+              className={`composer-send${props.sending ? ' is-sending' : ''}`}
               onClick={props.onSend}
-              disabled={!props.canSend || !props.modelReady || props.attachmentBusy || props.compacting}
-              aria-label="发送"
+              disabled={
+                !props.canSend ||
+                !props.modelReady ||
+                props.attachmentBusy ||
+                props.compacting ||
+                props.sending
+              }
+              aria-busy={props.sending || undefined}
+              aria-label={props.sending ? '正在发送' : '发送'}
             >
               <SendIcon />
             </button>

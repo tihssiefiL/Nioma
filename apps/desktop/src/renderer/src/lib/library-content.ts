@@ -33,32 +33,55 @@ export interface ComposerLibrarySaveResult {
  * 判定正文里某个区间是否落在代码块/行内代码内：
  * 双斜线触发与提示词搜索都必须避开代码，避免写代码时被弹层打断。
  */
-function insideCode(textBefore: string): boolean {
-  const fences = (textBefore.match(/```/g) ?? []).length
+function insideCode(text: string, end: number): boolean {
+  // 只扫描到光标为止，且不复制整段长文本（直接统计围栏与当前行反引号）。
+  let fences = 0
+  let from = 0
+  while (true) {
+    const index = text.indexOf('```', from)
+    if (index < 0 || index >= end) break
+    fences += 1
+    from = index + 3
+  }
   if (fences % 2 === 1) return true
-  const lineStart = textBefore.lastIndexOf('\n') + 1
-  const line = textBefore.slice(lineStart)
-  return (line.match(/`/g) ?? []).length % 2 === 1
+  const lineStart = text.lastIndexOf('\n', Math.max(0, end - 1)) + 1
+  let ticks = 0
+  for (let i = lineStart; i < end; i += 1) {
+    if (text.charCodeAt(i) === 96) ticks += 1
+  }
+  return ticks % 2 === 1
 }
 
 /**
  * 光标前是否是「行首或空白后的 `//查询`」。
  * 排除网址（`http://` 前不是空白）、代码块/行内代码与带空白的查询。
  */
+const PROMPT_SCAN_WINDOW = 512
+
 export function activePromptQuery(
   text: string,
   caret: number,
 ): { at: number; query: string } | null {
   if (caret <= 0 || caret > text.length) return null
-  const before = text.slice(0, caret)
-  const lineStart = before.lastIndexOf('\n') + 1
-  const line = before.slice(lineStart)
+  // 只取光标前一小段（额外保留一个前导字符，避免窗口起点被误当成 `^`）。
+  const windowStart = Math.max(0, caret - PROMPT_SCAN_WINDOW)
+  const scanStart = Math.max(0, windowStart - 1)
+  const lineStartInText = text.lastIndexOf('\n', caret - 1) + 1
+  const lineStart = Math.max(lineStartInText, scanStart)
+  const line = text.slice(lineStart, caret)
   const match = /(^|\s)\/\/(\S*)$/.exec(line)
   if (!match) return null
   const slashIndex = match.index + match[1]!.length
-  if (insideCode(before.slice(0, lineStart + slashIndex))) return null
+  const at = lineStart + slashIndex
+  // 窗口起点若不是真正的行首且前面不是空白，`^` 不能作为 token 边界。
+  if (lineStart > lineStartInText && match.index === 0) return null
+  if (at > 0 && at !== lineStartInText) {
+    const prev = text.charCodeAt(at - 1)
+    if (prev !== 32 && prev !== 9 && prev !== 10 && prev !== 13) return null
+  }
+  if (insideCode(text, at)) return null
   const query = match[2] ?? ''
-  return { at: lineStart + slashIndex, query }
+  return { at, query }
 }
 
 /** 搜索模板：匹配标题、正文摘要与附件名（摘要里已含正文）。 */

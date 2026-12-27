@@ -86,15 +86,22 @@ export function activeMentionQuery(text: string, caret: number): string | null {
 }
 
 /** Locate the `@token` that ends exactly at `caret`; `at` is the @ offset. */
+/** 只看光标前一小段：长文本粘贴后逐键扫描全文会明显卡顿；token 本身有界。 */
+const MENTION_SCAN_WINDOW = 512
+
 export function spanningMention(
   text: string,
   caret: number,
 ): { at: number; query: string } | null {
-  const before = text.slice(0, caret)
+  if (caret <= 0 || caret > text.length) return null
+  const windowStart = Math.max(0, caret - MENTION_SCAN_WINDOW)
+  const before = text.slice(windowStart, caret)
   const match = MENTION_BEFORE_CARET.exec(before)
   if (!match) return null
   const query = match[1] ?? ''
-  return { at: caret - query.length - 1, query }
+  const at = caret - query.length - 1
+  if (query.length >= MENTION_SCAN_WINDOW) return null
+  return { at, query }
 }
 
 export function looksLikeStaleSelection(token: string): boolean {

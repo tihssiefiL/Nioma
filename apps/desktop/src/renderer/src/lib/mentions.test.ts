@@ -8,6 +8,7 @@ import {
   removeMention,
   resolveMentions,
   stripDanglingMention,
+  spanningMention,
 } from './mentions'
 import type { FileNode } from '@nioma/protocol'
 
@@ -219,4 +220,19 @@ it('resolves a quoted project path including spaces and Chinese characters', () 
   expect(resolveMentions(text, byPath).resolved.map(entry => entry.path)).toEqual([path])
   const span = mentionSpans(text, byPath)[0]!
   expect(text.slice(span.start, span.end)).toBe('@【说明 文档/demo.ts】')
+})
+
+
+describe('长文本输入窗口（第十五轮）', () => {
+  it('50 万字符前缀后仍能定位 caret 处的 @ 查询', () => {
+    const prefix = '普通长文本内容。'.repeat(62_500)
+    const text = `${prefix} @src/index.ts`
+    const caret = text.length
+    // 传入 prefix 后 @ token：按需窗口扫描仍返回正确位置。
+    const span = spanningMention(`${prefix} @src/index`, `${prefix} @src/index`.length)
+    expect(span?.query).toBe('src/index')
+    expect(span?.at).toBe(prefix.length + 1)
+    expect(spanningMention(text, caret)?.query).toBe('src/index.ts')
+    expect(spanningMention('plain@example.com', 'plain@example.com'.length)).toBeNull()
+  })
 })

@@ -203,8 +203,8 @@ describe('UiPrefsStore', () => {
 
   it('truncates an oversized draft before it reaches the disk', () => {
     const store = new UiPrefsStore(storePath())
-    store.setComposerDraft('new:chat', 'x'.repeat(200_000))
-    expect(store.get().composerDrafts?.['new:chat']?.length).toBe(64_000)
+    store.setComposerDraft('new:chat', 'x'.repeat(1_200_000))
+    expect(store.get().composerDrafts?.['new:chat']?.length).toBe(1_000_000)
   })
 
   it('rejects an unknown draft key', () => {

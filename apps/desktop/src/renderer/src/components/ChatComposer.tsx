@@ -67,6 +67,9 @@ import { libraryInsertRequestAtom } from '../atoms/library-atoms'
 import { activePromptQuery, buildLibrarySaveInput, filterPromptTemplates, mergeMaterializedContent } from '../lib/library-content'
 import { sidePanelTabAtom } from '../atoms/ui-atoms'
 
+/** 超过该字符数走轻量输入路径：跳过镜像 DOM 与全文正则扫描，发送时再解析引用。 */
+export const LARGE_COMPOSER_CHARS = 40_000
+
 /** 没展开任何目录时的展开集：共用一份空集，避免每次重置都新建 Set。 */
 const EMPTY_EXPANDED: ReadonlySet<string> = new Set<string>()
 
@@ -129,7 +132,12 @@ export function ChatComposer({
   }
 
   const inlineFiles = useAtomValue(inlineFilesAtom)[draftKey] ?? []
-  const inline = input.includes('@「') ? inlineSpans(input, inlineFiles) : []
+  /** 超大输入（50 万字符粘贴等）跳过逐键镜像/正则扫描，保持输入帧轻量；发送时再解析引用。 */
+  const largeInput = input.length > LARGE_COMPOSER_CHARS
+  const inline = useMemo(
+    () => (!largeInput && input.includes('@「') ? inlineSpans(input, inlineFiles) : []),
+    [largeInput, input, inlineFiles],
+  )
   const selected = [...new Set(inline.flatMap(span => span.ref ? [span.ref] : []))]
   const pendingAttachments = selected.flatMap(ref => ref.item ? [ref.item] : [])
   const [dragging, setDragging] = useState(false)
@@ -254,17 +262,20 @@ export function ChatComposer({
     ? Math.min(mention.index, Math.max(0, mentionRowList.length - 1))
     : 0
   const { resolved: referenced } = useMemo(() => {
-    if (!input.includes('@')) return { resolved: [] }
+    if (largeInput || !input.includes('@')) return { resolved: [] }
     if (!mention) return resolveMentions(input, byPath)
     const settled = `${input.slice(0, mention.at)}${input.slice(mention.end)}`
     return resolveMentions(settled, byPath)
-  }, [input, mention, byPath])
+  }, [input, mention, byPath, largeInput])
 
   // 引用的标记字符保留原始字宽，镜像层在相同位置显示文件图标。
   const composerSpans = useMemo(
-    () => [...inline, ...(mentionEnabled && input.includes('@') ? mentionSpans(input, byPath) : [])]
-      .sort((a, b) => a.start - b.start),
-    [inline, input, byPath, mentionEnabled],
+    () =>
+      largeInput
+        ? []
+        : [...inline, ...(mentionEnabled && input.includes('@') ? mentionSpans(input, byPath) : [])]
+            .sort((a, b) => a.start - b.start),
+    [inline, input, byPath, mentionEnabled, largeInput],
   )
   const atomicSpans = composerSpans.filter(span =>
     (span.known || span.path.startsWith('「') || looksLikeStaleSelection(span.path)) &&
@@ -848,7 +859,9 @@ export function ChatComposer({
   }
 
   const running = status === 'streaming' || status === 'running'
-  const plain = !inline.length && !hasChips && !referenced.length
+  const plain = largeInput
+    ? !hasChips && (store.get(inlineFilesAtom)[draftKey]?.length ?? 0) === 0 && !input.includes('@')
+    : !inline.length && !hasChips && !referenced.length
   const [steering, setSteering] = useState(false)
   const queueState = useTurnQueue(draftSessionId, status)
   /** 撤回待发送消息：从队列移除并把文本放回输入框，已有草稿保留在前面。 */
@@ -897,22 +910,29 @@ export function ChatComposer({
       setMention(null)
       return
     }
-    if (inline.some(span => !span.known)) {
+    const effectiveInline = largeInput
+      ? inlineSpans(input, store.get(inlineFilesAtom)[draftKey] ?? [])
+      : inline
+    if (effectiveInline.some(span => !span.known)) {
       notify.warn({ title: '有引用已失效，请从文件面板重新拖入或移除该引用' })
       return
     }
-    const references = referenced.map((entry) => entry.token)
+    const effectiveReferenced = largeInput ? resolveMentions(input, byPath).resolved : referenced
+    const effectiveSelected = largeInput
+      ? [...new Set(effectiveInline.flatMap(span => (span.ref ? [span.ref] : [])))]
+      : selected
+    const references = effectiveReferenced.map((entry) => entry.token)
     setMention(null)
     escapedTokenRef.current = null
     // 不在发送前清空草稿：会话创建成功后再切到会话桶并清空，失败时正文仍在；
     // 发送被拒时由 sendText 合并恢复，避免用户等待期间新写的内容被覆盖。
-    await submit(text, references, pendingAttachments, selected)
+    await submit(text, references, pendingAttachments, effectiveSelected)
   }
 
   // 保持按钮回调稳定，点击时始终发送最后一次提交的内容。
   const sendRef = useRef(send)
   useLayoutEffect(() => { sendRef.current = send })
-  const canSend = !childLocked && (input.trim().length > 0 || hasChips)
+  const canSend = !childLocked && !toolbar.sending && (input.trim().length > 0 || hasChips)
   const steerRef = useRef(steer)
   useLayoutEffect(() => { steerRef.current = steer })
   const showTurnButtons = !childLocked && running && !!draftSessionId
@@ -1044,7 +1064,7 @@ export function ChatComposer({
         ) : null}
 
         {!childLocked && <TurnActions key={draftKey} state={queueState} onRecall={recallQueued} />}
-        <div className="composer-input">
+        <div className="composer-input" data-large-input={largeInput ? 'true' : undefined}>
           {composerSpans.length > 0 ? (
             <div className="composer-mirror" ref={mirrorRef} aria-hidden="true">
               {mirrorSegments.map((part, index) =>

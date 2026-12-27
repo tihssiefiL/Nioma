@@ -43,13 +43,18 @@ export function resolveExpertMention(
  * 只在行首或空白后触发，避免把 `a#b`、URL 里的 `#` 当成引用；
  * `at` 是 `#` 在正文里的下标，供替换使用。
  */
+const EXPERT_SCAN_WINDOW = 256
+
 export function activeExpertQuery(
   text: string,
   caret: number,
 ): { query: string; at: number } | null {
-  const before = text.slice(0, caret)
+  if (caret <= 0 || caret > text.length) return null
+  const windowStart = Math.max(0, caret - EXPERT_SCAN_WINDOW)
+  const before = text.slice(windowStart, caret)
   const match = /(?:^|\s)#([^\s#]*)$/.exec(before)
   if (!match) return null
   const query = match[1] ?? ''
+  if (query.length >= EXPERT_SCAN_WINDOW) return null
   return { query, at: caret - query.length - 1 }
 }

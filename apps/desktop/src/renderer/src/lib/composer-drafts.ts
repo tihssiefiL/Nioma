@@ -80,7 +80,8 @@ export function createDraftWriter(
   }
 
   function write(draftKey: string, text: string, files?: DraftFileRef[]): void {
-    pending.set(draftKey, { text: text.slice(0, MAX_DRAFT_CHARS), files: files ?? pending.get(draftKey)?.files })
+    const textToSave = text.length > MAX_DRAFT_CHARS ? text.slice(0, MAX_DRAFT_CHARS) : text
+    pending.set(draftKey, { text: textToSave, files: files ?? pending.get(draftKey)?.files })
     if (timer !== null) clearTimeout(timer)
     timer = setTimeout(flush, delayMs)
   }
