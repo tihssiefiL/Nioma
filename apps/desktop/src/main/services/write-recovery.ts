@@ -51,7 +51,14 @@ export function recoverWriteJournals(backupsDir: string, sessionLog: SessionLog)
       }
       if (hashContent(current) !== entry.afterHash) continue
 
-      const turn = sessionLog.getTurn(entry.sessionId, entry.runId)
+      // 会话日志暂时不可读（缺失/密钥锁定/损坏）时：保留 journal 与磁盘现状，
+      // 不因为启动对账把主进程带崩，也不误写恢复事件覆盖缺失日志。
+      let turn: ReturnType<typeof sessionLog.getTurn>
+      try {
+        turn = sessionLog.getTurn(entry.sessionId, entry.runId)
+      } catch {
+        continue
+      }
       if (turn?.changes.some((change) => change.path === entry.path)) continue
 
       const before =

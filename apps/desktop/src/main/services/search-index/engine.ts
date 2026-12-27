@@ -1012,7 +1012,9 @@ export class SearchIndexEngine {
               indexedAt,
             )
           } else if (item.kind === 'failed') {
-            stmts.deleteDocs.run(item.sessionId)
+            // 瞬时读取失败（密钥不可用/文件不可访问/锁冲突/尾部不完整）必须保留
+            // 既有有效索引文档：误删会让恢复后整段历史从索引中消失。只更新来源
+            // 状态为 failed；来源恢复后下次 touch/重建会以新内容覆盖。
             stmts.upsertSource.run(
               item.sessionId,
               item.statJson,

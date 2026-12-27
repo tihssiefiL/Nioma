@@ -83,8 +83,9 @@ function populateWorld(world: World, projectRoot: string): {
 } {
   // 固定时间，保证 A/B 两个世界的业务记录逐字段可比。
   const now = 1_700_000_000_000
-  let tick = 0
-  vi.spyOn(Date, 'now').mockImplementation(() => now + tick++)
+  // 固定时间且不随调用次数漂移：明文/加密两条路径内部调用 Date.now 的次数不同，
+  // 若使用递增 tick 会导致同一事件在两侧得到不同时间戳。
+  vi.spyOn(Date, 'now').mockReturnValue(now)
   const project = world.store.createProject({
     name: '合成项目',
     root: projectRoot,

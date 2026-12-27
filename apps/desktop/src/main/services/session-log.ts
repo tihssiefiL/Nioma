@@ -286,6 +286,59 @@ export function parseSessionLogText(
   return { turns, branched, formatVersion: parsed.formatVersion, damagedLines: parsed.damagedLines }
 }
 
+/**
+ * 由已解析的记录对象（例如加密日志按索引解密出的窗口）走与明文完全相同的
+ * 版本校验 / 迁移 / 折叠逻辑；用于分页读取避免重新构造整份 JSONL。
+ */
+export function parseSessionLogRecords(
+  records: unknown[],
+  options: ReadSessionOptions = {},
+): SessionLogView {
+  const events: SessionEvent[] = []
+  let formatVersion = LEGACY_SESSION_FORMAT_VERSION
+  let damagedLines = 0
+  let sawContent = false
+  for (const raw of records) {
+    if (typeof raw !== 'object' || raw === null) {
+      damagedLines += 1
+      continue
+    }
+    const event = raw as { type?: unknown; formatVersion?: unknown }
+    if (typeof event.type !== 'string') {
+      damagedLines += 1
+      continue
+    }
+    if (event.type === 'session/header') {
+      if (sawContent) {
+        damagedLines += 1
+        continue
+      }
+      const version = event.formatVersion
+      if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) {
+        damagedLines += 1
+        continue
+      }
+      if (version > SESSION_FORMAT_VERSION) {
+        throw new Error(
+          describeError(
+            'SESSION_FORMAT_UNSUPPORTED',
+            `日志版本 v${version}，当前最高支持 v${SESSION_FORMAT_VERSION}`,
+          ),
+        )
+      }
+      formatVersion = version
+      sawContent = true
+      continue
+    }
+    sawContent = true
+    events.push(event as SessionEvent)
+  }
+  const parsed: ParsedSessionLog = { formatVersion, damagedLines, events }
+  const migrated = migrateSessionEvents(parsed)
+  const { turns, branched } = foldSessionEvents(migrated, options)
+  return { turns, branched, formatVersion, damagedLines }
+}
+
 /** 从磁盘读一份日志；文件不存在返回空视图（与 `SessionLog.readSession` 一致）。 */
 export function readSessionLogView(path: string, options: ReadSessionOptions = {}): SessionLogView {
   if (!existsSync(path)) {
@@ -547,12 +600,34 @@ export type SessionLogAppendListener = (sessionId: string) => void
  * 生产默认路径不传该参数，行为与既有实现逐字节一致；加密存储适配原型通过
  * 实现该接口接入真实 SessionLog / 历史读取 / 索引链路。
  */
+export interface SessionTurnsPage {
+  turns: TurnRecord[]
+  /** 结果之前是否还有更多历史轮次（未全量解密即可判定）。 */
+  hasMore: boolean
+  branched: boolean
+  formatVersion: number
+  damagedLines: number
+}
+
 export interface SessionLogStorage {
   readText(sessionId: string): string | null
   appendEvent(sessionId: string, event: unknown): void
   readThinking(sessionId: string, turnId: string): string | null
   writeThinking(sessionId: string, turnId: string, text: string): void
   dirFor(sessionId: string): string
+  /** 可选分页接口：按完整轮次边界读取最近 N 轮，不要求全量解密历史。 */
+  readRecentTurns?(sessionId: string, limit: number, options?: ReadSessionOptions): SessionTurnsPage
+  /** 可选分页接口：读取指定轮次之前的 N 轮；游标不可见时返回 null。 */
+  readTurnsBefore?(
+    sessionId: string,
+    cursorTurnId: string,
+    limit: number,
+    options?: ReadSessionOptions,
+  ): SessionTurnsPage | null
+  /** 可选按 turnId 定位当前分支上的可见轮次；隐藏/缺失返回 null。 */
+  readTurnById?(sessionId: string, turnId: string, options?: ReadSessionOptions): TurnRecord | null
+  /** 可选资源治理：释放某会话的写句柄（删除会话/关闭项目时）。 */
+  releaseSession?(sessionId: string): { released: boolean; error?: string }
 }
 
 export class SessionLog {
@@ -782,6 +857,68 @@ export class SessionLog {
   }
 
   /**
+   * 读取最近 limit 个完整轮次（分页读取真实业务入口）。
+   * 加密存储走只读按需解密；明文存储沿用现有全量解析再切片。
+   */
+  readRecentTurns(
+    sessionId: string,
+    limit: number,
+    options: ReadSessionOptions = {},
+  ): SessionTurnsPage {
+    const safeLimit = Math.max(1, Math.floor(limit))
+    if (this.storage?.readRecentTurns) {
+      return this.storage.readRecentTurns(sessionId, safeLimit, options)
+    }
+    const view = this.readSession(sessionId, options)
+    const start = Math.max(0, view.turns.length - safeLimit)
+    return {
+      turns: view.turns.slice(start),
+      hasMore: start > 0,
+      branched: view.branched,
+      formatVersion: view.formatVersion,
+      damagedLines: view.damagedLines,
+    }
+  }
+
+  /** 读取 cursorTurnId 之前的 limit 个完整轮次；游标不可见返回 null。 */
+  readTurnsBefore(
+    sessionId: string,
+    cursorTurnId: string,
+    limit: number,
+    options: ReadSessionOptions = {},
+  ): SessionTurnsPage | null {
+    const safeLimit = Math.max(1, Math.floor(limit))
+    if (this.storage?.readTurnsBefore) {
+      return this.storage.readTurnsBefore(sessionId, cursorTurnId, safeLimit, options)
+    }
+    const view = this.readSession(sessionId, options)
+    const index = view.turns.findIndex((turn) => turn.id === cursorTurnId)
+    if (index < 0) return null
+    const end = index
+    const start = Math.max(0, end - safeLimit)
+    return {
+      turns: view.turns.slice(start, end),
+      hasMore: start > 0,
+      branched: view.branched,
+      formatVersion: view.formatVersion,
+      damagedLines: view.damagedLines,
+    }
+  }
+
+  /** 按 turnId 定位一轮（供 MessageNav / 搜索定位）；未找到或不在当前分支返回 null。 */
+  readTurnById(
+    sessionId: string,
+    turnId: string,
+    options: ReadSessionOptions = {},
+  ): TurnRecord | null {
+    if (this.storage?.readTurnById) {
+      return this.storage.readTurnById(sessionId, turnId, options)
+    }
+    const view = this.readSession(sessionId, options)
+    return view.turns.find((turn) => turn.id === turnId) ?? null
+  }
+
+  /**
    * 解析日志为“当前分支 + 分支标记 + 格式事实”。
    *
    * 读取分三步：先逐行解析并确认版本（见 {@link parseSessionLog}），再把旧版本
@@ -851,6 +988,20 @@ export class SessionLog {
   dirFor(sessionId: string): string {
     if (this.storage) return this.storage.dirFor(sessionId)
     return join(this.sessionsDir, sessionId)
+  }
+
+  /** 释放某会话的存储句柄（删除会话 / 项目关闭）；明文实现无操作。 */
+  releaseSession(sessionId: string): { released: boolean; error?: string } {
+    return this.storage?.releaseSession?.(sessionId) ?? { released: false }
+  }
+
+  /** 应用退出时释放所有存储句柄并返回诊断（不吞掉 flush/close 失败）。 */
+  closeStorage(): { released: number; errors: string[] } {
+    const closable = this.storage as unknown as
+      | { close?: () => { released: number; errors: string[] } }
+      | undefined
+    if (closable?.close) return closable.close()
+    return { released: 0, errors: [] }
   }
 
   /** Reasoning sidecar: one file per turn, named by the turn id. */
