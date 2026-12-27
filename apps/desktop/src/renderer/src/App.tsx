@@ -39,7 +39,7 @@ import {
 import { ChatView } from './components/ChatView'
 import { getBlockingOverlayCount } from './ui/hooks'
 import { AnalysisFlow } from './components/AnalysisFlow'
-import { pushRuntimeEvents, trimSessionChatCache } from './atoms/chat-atoms'
+import { pruneSessionChatsOutsideProject, pushRuntimeEvents, trimSessionChatCache } from './atoms/chat-atoms'
 import { InteractionOverlay } from './components/InteractionOverlay'
 import { DirectoryGrantDialog } from './components/DirectoryGrantDialog'
 import { SearchDialog } from './components/SearchDialog'
@@ -345,6 +345,13 @@ export function App(): React.JSX.Element {
         return
       }
       if (event.type === 'run.finished') {
+        // 后台任务完成：延迟一小段合并多次完成，再按容量/预算回收旧会话缓存。
+        if (trimTimerRef.current === null) {
+          trimTimerRef.current = setTimeout(() => {
+            trimTimerRef.current = null
+            trimSessionChatCache(activeSessionRef.current ?? null)
+          }, 250)
+        }
         // 任务库发起的执行在这一轮结束时回写结果（与业务完成勾选无关）。
         void settleLibraryRun({
           sessionId: event.sessionId,
@@ -466,10 +473,27 @@ export function App(): React.JSX.Element {
     }
   }, [])
 
-  // 会话聊天缓存有界：切换会话时按 LRU 清理旧的非活动会话，防止长会话把内存撑大。
+  // 会话聊天缓存有界：切换会话时按真实访问时间 LRU + 体量预算清理旧的非活动会话。
   useEffect(() => {
-    trimSessionChatCache(activeSessionId ?? null, 8)
+    trimSessionChatCache(activeSessionId ?? null)
   }, [activeSessionId])
+  // 切换/关闭项目时释放其他项目已加载的空闲会话缓存（通用会话与运行中会话保留）。
+  useEffect(() => {
+    const projectBySession = new Map(sessions.map((session) => [session.id, session.projectId]))
+    pruneSessionChatsOutsideProject(
+      activeProjectId ?? null,
+      (sessionId) => projectBySession.get(sessionId),
+      activeSessionId ?? null,
+    )
+  }, [activeProjectId, sessions, activeSessionId])
+  // 后台任务结束后重新评估缓存容量（合并同一批完成的多个任务，避免逐条事件全量遍历）。
+  const trimTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(
+    () => () => {
+      if (trimTimerRef.current !== null) clearTimeout(trimTimerRef.current)
+    },
+    [],
+  )
 
   // 红点角标：有新版时「设置」齿轮亮红点，进过一次关于页即熄灭（见 SettingsView）。
   const showUpdateBadge = useAtomValue(updateBadgeAtom)
