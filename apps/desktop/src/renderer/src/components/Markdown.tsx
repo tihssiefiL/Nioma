@@ -1,9 +1,11 @@
-import { createContext, memo, useContext, useMemo } from 'react'
+import { createContext, memo, useContext, useRef } from 'react'
 import type { ReactNode } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
 import { useLinkOpener, type LinkOpener } from '../lib/link-open'
+import { IncrementalMarkdownSplitter, splitStableMarkdown } from '../lib/streaming-markdown'
+export { splitStableMarkdown }
 import { Tooltip } from '../ui'
 
 /** Model output may only link to the web or a mail client. */
@@ -127,127 +129,36 @@ export const Markdown = memo(function Markdown({ text }: { text: string }): Reac
 })
 
 
-interface StableBlock {
-  key: number
-  text: string
-}
-
-function isListStart(line: string): boolean {
-  return /^\s{0,3}(?:[-*+]|\d+[.)])\s+/.test(line)
-}
-
-/**
- * 把流式 Markdown 切成已闭合的稳定块与尾部未完成块。
- *
- * 只在代码围栏之外的空行处切分，并避免把列表/表格/引用连续块切断：
- * 已闭合块按 key 缓存渲染结果，后续增量只重新解析尾部，避免每次 token
- * 都全量重新解析 5 万/10 万字符 Markdown；最终轮次结束仍由完整 Markdown
- * 渲染一次，保证最终文档结构与历史恢复一致。
- */
-export function splitStableMarkdown(text: string): { blocks: StableBlock[]; tail: string } {
-  if (text.length < 2048) return { blocks: [], tail: text }
-  const lines = text.split('\n')
-  const blocks: StableBlock[] = []
-  let current: string[] = []
-  let inFence = false
-  let fenceChar = ''
-  let fenceLength = 0
-  let key = 0
-  let lastNonBlank = ''
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? ''
-    if (!inFence) {
-      const opening = line.match(/^\s{0,3}(`{3,}|~{3,})/)
-      if (opening?.[1]) {
-        inFence = true
-        fenceChar = opening[1][0] ?? '`'
-        fenceLength = opening[1].length
-      }
-    } else {
-      const closing = new RegExp(`^\\s{0,3}${fenceChar}{${fenceLength},}\\s*$`)
-      if (closing.test(line)) inFence = false
-    }
-    current.push(line)
-    if (line.trim()) lastNonBlank = line.trim()
-    if (!inFence && line.trim() === '') {
-      let next = index + 1
-      while (next < lines.length && (lines[next] ?? '').trim() === '') next += 1
-      if (next >= lines.length) continue
-      const nextLine = lines[next] ?? ''
-      const nextTrimmed = nextLine.trim()
-      const keepTogether =
-        isListStart(nextLine) ||
-        nextTrimmed.startsWith('|') ||
-        nextTrimmed.startsWith('>') ||
-        (isListStart(lastNonBlank) && /^\s{2,}/.test(nextLine))
-      if (!keepTogether) {
-        // 把连续空行并入当前块，保持块拼接后可无损还原原文本（Markdown 语义不变）。
-        for (let extra = index + 1; extra < next; extra += 1) current.push(lines[extra] ?? '')
-        index = next - 1
-        const candidateLength = current.reduce((sum, item) => sum + item.length + 1, 0)
-        // 多个短块合并成约 4KB 的稳定分段：避免每段一个 ReactMarkdown 实例的固定开销，
-        // 同时保证后续增量只需重解析最后一个分段（尾部）而不是整篇长 Markdown。
-        if (candidateLength >= 2048) {
-          const block = `${current.join('\n')}\n`
-          if (block.trim()) blocks.push({ key: key++, text: block })
-          current = []
-          lastNonBlank = ''
-        }
-      }
-    }
-  }
-  return { blocks, tail: current.join('\n') }
-}
-
-/** 未闭合代码围栏先按纯代码块显示，避免持续增长时反复做完整 Markdown 解析。 */
-function openFenceCode(tail: string): { language: string; code: string } | null {
-  const lines = tail.split('\n')
-  let start = -1
-  let char = ''
-  let length = 0
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? ''
-    if (start < 0) {
-      const opening = line.match(/^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)/)
-      if (opening?.[1]) {
-        start = index
-        char = opening[1][0] ?? '`'
-        length = opening[1].length
-      }
-    } else if (new RegExp(`^\\s{0,3}${char}{${length},}\\s*$`).test(line)) {
-      return null
-    }
-  }
-  if (start < 0 || start > 0) return null
-  const first = lines[0] ?? ''
-  const language = (first.match(/^\s{0,3}(?:`{3,}|~{3,})\s*([^\s`]*)/)?.[1] ?? '').trim()
-  return { language, code: lines.slice(1).join('\n') }
-}
-
 const StableMarkdownBlock = memo(function StableMarkdownBlock({ text }: { text: string }): React.JSX.Element {
   return <Markdown text={text} />
 })
 
-/** 流式 Markdown：已闭合块复用渲染结果，仅尾部随增量重解析；完成后由调用方切回完整 Markdown。 */
+/** 流式 Markdown：持久化增量解析器只扫描新增字符；已闭合块复用渲染结果，完成后由调用方切回完整 Markdown。 */
 export const StreamingMarkdown = memo(function StreamingMarkdown({
   text,
 }: {
   text: string
 }): React.JSX.Element {
-  const split = useMemo(() => splitStableMarkdown(text), [text])
-  const openFence = useMemo(() => openFenceCode(split.tail), [split.tail])
+  const splitterRef = useRef<IncrementalMarkdownSplitter | null>(null)
+  if (splitterRef.current === null) splitterRef.current = new IncrementalMarkdownSplitter()
+  const split = splitterRef.current.update(text)
+  const openFence = split.openFence
   return (
     <>
       {split.blocks.map((block) => (
         <StableMarkdownBlock key={block.key} text={block.text} />
       ))}
       {openFence ? (
-        <pre>
-          <code className={openFence.language ? `language-${openFence.language}` : undefined}>
-            {openFence.code}
-          </code>
-        </pre>
+        <>
+          {openFence.prefix.trim() ? (
+            <StableMarkdownBlock key={`fence-prefix-${split.blocks.length}`} text={openFence.prefix} />
+          ) : null}
+          <pre>
+            <code className={openFence.language ? `language-${openFence.language}` : undefined}>
+              {openFence.code}
+            </code>
+          </pre>
+        </>
       ) : split.tail ? (
         <StableMarkdownBlock text={split.tail} />
       ) : null}
