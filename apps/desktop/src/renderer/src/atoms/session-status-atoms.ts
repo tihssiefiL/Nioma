@@ -40,14 +40,27 @@ export const analysisAttentionAtom = atom<
 >(new Map())
 
 /** Every session that needs a sidebar indicator; idle sessions are absent. */
-export const sessionIndicatorAtom = atom<Map<string, SessionIndicatorStatus>>((get) =>
-  deriveSessionIndicators({
+let cachedIndicator: Map<string, SessionIndicatorStatus> | null = null
+let cachedIndicatorSignature = ''
+
+/**
+ * 状态映射按内容签名缓存：后台会话流式增量只改变消息文本，不改变侧栏状态；
+ * 仍返回同一个 Map 引用，避免 SessionList 因每个事件批次整体重渲染。
+ */
+export const sessionIndicatorAtom = atom<Map<string, SessionIndicatorStatus>>((get) => {
+  const next = deriveSessionIndicators({
     chats: get(sessionChatsAtom),
     pending: get(pendingInteractionsAtom),
     unviewed: get(unviewedSessionsAtom),
     analysis: get(analysisAttentionAtom),
-  }),
-)
+  })
+  let signature = ''
+  for (const [sessionId, status] of next) signature += `${sessionId}\u0000${status}\u0001`
+  if (cachedIndicator && signature === cachedIndicatorSignature) return cachedIndicator
+  cachedIndicator = next
+  cachedIndicatorSignature = signature
+  return next
+})
 
 /** 更新一个分析会话的注意力阶段；传 null 表示它不再需要提醒。 */
 export function setAnalysisAttention(
