@@ -585,7 +585,11 @@ export function isRuntimeExecutionRecordMessage(
  */
 export interface RuntimeEventQueueStats {
   inputEvents: number
+  /** 进入队列的运行时事件估算字节数（含合并前输入，仅用于诊断/基准）。 */
+  inputBytes: number
   outputEvents: number
+  /** 已交付给渲染层的事件估算字节数（仅用于诊断/基准）。 */
+  deliveredBytes: number
   mergedEvents: number
   replacedSnapshots: number
   spilledEvents: number

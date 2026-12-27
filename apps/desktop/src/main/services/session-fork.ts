@@ -2,12 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import {
-  SESSION_FORMAT_VERSION,
+  ERROR_CODES,
   describeError,
   type AttachmentInfo,
   type SessionForkInput,
   type SessionInfo,
-  type SessionLogHeader,
   type TurnRecord,
 } from '@nioma/protocol'
 import type { ProjectSessionStore } from './project-session-store'
@@ -25,7 +24,7 @@ export interface ForkRuntime {
     leafId?: string
     beforeIndex?: number
     cwd?: string
-  }): Promise<{ file?: string }>
+  }): Promise<{ file?: string; transcript?: 'encrypted' }>
 }
 
 export interface ForkDeps {
@@ -93,7 +92,7 @@ export async function forkSession(
     .map((session) => session.title)
 
   try {
-    const { file } = await runtime.forkSession({
+    const { file, transcript } = await runtime.forkSession({
       sessionId: parent.id,
       targetSessionId: newId,
       ...(leafId
@@ -107,9 +106,18 @@ export async function forkSession(
     // Turns without a transcript mean the Pi file was deleted by hand. Copying
     // the visible history anyway would produce a session whose model context is
     // empty — say so instead.
-    if (!file) throw new Error(describeError('FORK_NO_TRANSCRIPT', '对话记录文件已丢失'))
+    if (!file && transcript !== 'encrypted') {
+      throw new Error(describeError('FORK_NO_TRANSCRIPT', '对话记录文件已丢失'))
+    }
 
-    copySessionFiles({ sourceDir, targetDir, kept })
+    copySessionFiles({
+      sessionLog,
+      sourceSessionId: parent.id,
+      targetSessionId: newId,
+      sourceDir,
+      targetDir,
+      kept,
+    })
 
     return store.createSession({
       id: newId,
@@ -173,9 +181,11 @@ function branchNumber(base: string, title: string): number | null {
   return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1
 }
 
-/** Already carries a stable `CODE:` prefix; wrapping it again would nest codes. */
+/** Already carries a stable Nioma `CODE:` prefix; wrapping it again would nest codes. */
 function isCodedError(error: unknown): boolean {
-  return error instanceof Error && /^[A-Z_]+: /.test(error.message)
+  if (!(error instanceof Error)) return false
+  const match = /^([A-Z][A-Z0-9_]+): /.exec(error.message)
+  return match?.[1] !== undefined && match[1] in ERROR_CODES
 }
 
 /**
@@ -186,73 +196,89 @@ function isCodedError(error: unknown): boolean {
  * so the fork has to own its own copies instead of referencing the parent's.
  */
 function copySessionFiles(args: {
+  sessionLog: SessionLog
+  sourceSessionId: string
+  targetSessionId: string
   sourceDir: string
   targetDir: string
   kept: TurnRecord[]
 }): void {
-  const { sourceDir, targetDir, kept } = args
+  const { sessionLog, sourceSessionId, targetSessionId, sourceDir, targetDir, kept } = args
   const keptIds = new Set(kept.map((turn) => turn.id))
-  // The runtime already created `pi/` here; this keeps the copy independent of
-  // that detail (and covers an in-memory transcript).
-  mkdirSync(targetDir, { recursive: true })
-  mkdirSync(join(targetDir, 'thinking'), { recursive: true })
-
-  const sourceGenerated = join(sourceDir, 'generated')
-  const targetGenerated = join(targetDir, 'generated')
-  copyEventLog(sourceDir, targetDir, keptIds, sourceGenerated, targetGenerated)
-  copyThinking(sourceDir, targetDir, keptIds)
+  // 事件日志走 SessionLog 抽象：明文写 events.jsonl，加密模式写加密追加日志，
+  // 不再在加密实验目录下生成明文 events.jsonl / thinking 目录。
+  copyEventLog(sessionLog, sourceSessionId, targetSessionId, keptIds, sourceDir, targetDir)
+  sessionLog.copyThinkingTo(sourceSessionId, targetSessionId, keptIds)
   copyGenerated(sourceDir, targetDir, kept)
   copyAttachments(sourceDir, targetDir, kept)
+  mkdirSync(targetDir, { recursive: true })
 }
 
 /** The append-only turn log, filtered to the kept turns. */
 function copyEventLog(
+  sessionLog: SessionLog,
+  sourceSessionId: string,
+  targetSessionId: string,
+  keptIds: Set<string>,
   sourceDir: string,
   targetDir: string,
-  keptIds: Set<string>,
-  sourceGenerated: string,
-  targetGenerated: string,
 ): void {
-  const path = join(sourceDir, 'events.jsonl')
-  if (!existsSync(path)) return
-
-  const lines = readFileSync(path, 'utf8').split('\n')
-  const kept: string[] = []
-  for (const line of lines) {
-    if (!line.trim()) continue
-    let event: { type?: unknown; turnId?: unknown; changes?: unknown; deliverables?: unknown }
-    try {
-      event = JSON.parse(line) as typeof event
-    } catch {
-      // A corrupt row is not worth carrying into a fresh session.
-      continue
-    }
+  const rawEvents = sessionLog.readRawEvents(sourceSessionId)
+  if (!rawEvents) return
+  const sourceGenerated = join(sourceDir, 'generated')
+  const targetGenerated = join(targetDir, 'generated')
+  const kept: Array<Record<string, unknown>> = []
+  for (const event of rawEvents) {
     if (typeof event.type !== 'string' || !FORKABLE_EVENTS.has(event.type)) continue
     if (typeof event.turnId !== 'string' || !keptIds.has(event.turnId)) continue
-    kept.push(rewriteEventPaths(line, event, sourceGenerated, targetGenerated))
+    kept.push(rewriteEventPaths(event, sourceGenerated, targetGenerated))
   }
-
-  // The copy is a new log written by this version, so it gets its own header
-  // instead of inheriting the source's (which may be an unversioned legacy log).
-  const header: SessionLogHeader = {
-    type: 'session/header',
-    formatVersion: SESSION_FORMAT_VERSION,
-    createdAt: Date.now(),
-  }
-  writeFileSync(
-    join(targetDir, 'events.jsonl'),
-    `${JSON.stringify(header)}\n${kept.map((line) => `${line}\n`).join('')}`,
-    'utf8',
-  )
+  // 新分支自己写一份当前格式 header（appendRawEvents 在明文/加密实现里分别处理）。
+  sessionLog.appendRawEvents(targetSessionId, kept)
 }
 
-/** Reasoning sidecars: one file per turn, only for the turns that travelled. */
-function copyThinking(sourceDir: string, targetDir: string, keptIds: Set<string>): void {
-  for (const turnId of keptIds) {
-    const from = join(sourceDir, 'thinking', `${turnId}.md`)
-    if (!existsSync(from)) continue
-    cpSync(from, join(targetDir, 'thinking', `${turnId}.md`))
+/** 改动路径在源会话生成目录内时返回相对路径，否则返回 null。 */
+function generatedRelative(sourceGenerated: string, filePath: string): string | null {
+  if (filePath !== sourceGenerated && !filePath.startsWith(`${sourceGenerated}${sep}`)) return null
+  const rel = relative(sourceGenerated, filePath)
+  if (!rel || rel.startsWith('..')) return null
+  return rel
+}
+
+/** 把事件里指向源会话生成目录的路径重写到新会话目录，保持分支内预览/撤销一致。 */
+function rewriteEventPaths(
+  input: Record<string, unknown>,
+  sourceGenerated: string,
+  targetGenerated: string,
+): Record<string, unknown> {
+  const event: { type?: unknown; changes?: unknown; deliverables?: unknown } = { ...input }
+  const rewritePath = (value: unknown): unknown => {
+    if (typeof value !== 'string') return value
+    const rel = generatedRelative(sourceGenerated, value)
+    if (!rel) return value
+    return join(targetGenerated, rel)
   }
+
+  if (event.type === 'turn/end' && Array.isArray(event.changes)) {
+    event.changes = event.changes.map((raw) => {
+      if (typeof raw !== 'object' || raw === null) return raw
+      const change = { ...(raw as Record<string, unknown>) }
+      change.path = rewritePath(change.path)
+      if (typeof change.diff === 'string' && change.diff.includes(sourceGenerated)) {
+        change.diff = change.diff.split(sourceGenerated).join(targetGenerated)
+      }
+      return change
+    })
+  }
+  if (event.type === 'turn/end' && Array.isArray(event.deliverables)) {
+    event.deliverables = event.deliverables.map((raw) => {
+      if (typeof raw !== 'object' || raw === null) return raw
+      const item = { ...(raw as Record<string, unknown>) }
+      item.path = rewritePath(item.path)
+      return item
+    })
+  }
+  return event as Record<string, unknown>
 }
 
 /** Files the agent wrote into the session directory (previews and revert need them). */
@@ -276,53 +302,6 @@ function copyGenerated(sourceDir: string, targetDir: string, kept: TurnRecord[])
     mkdirSync(join(to, '..'), { recursive: true })
     cpSync(from, to)
   }
-}
-
-/** 改动路径在源会话生成目录内时返回相对路径，否则返回 null。 */
-function generatedRelative(sourceGenerated: string, filePath: string): string | null {
-  if (filePath !== sourceGenerated && !filePath.startsWith(`${sourceGenerated}${sep}`)) return null
-  const rel = relative(sourceGenerated, filePath)
-  if (!rel || rel.startsWith('..')) return null
-  return rel
-}
-
-/** 把事件里指向源会话生成目录的路径重写到新会话目录，保持分支内预览/撤销一致。 */
-function rewriteEventPaths(
-  line: string,
-  event: { type?: unknown; changes?: unknown; deliverables?: unknown },
-  sourceGenerated: string,
-  targetGenerated: string,
-): string {
-  let changed = false
-  const rewritePath = (value: unknown): unknown => {
-    if (typeof value !== 'string') return value
-    const rel = generatedRelative(sourceGenerated, value)
-    if (!rel) return value
-    changed = true
-    return join(targetGenerated, rel)
-  }
-
-  if (event.type === 'turn/end' && Array.isArray(event.changes)) {
-    event.changes = event.changes.map((raw) => {
-      if (typeof raw !== 'object' || raw === null) return raw
-      const change = { ...(raw as Record<string, unknown>) }
-      change.path = rewritePath(change.path)
-      if (typeof change.diff === 'string' && change.diff.includes(sourceGenerated)) {
-        change.diff = change.diff.split(sourceGenerated).join(targetGenerated)
-        changed = true
-      }
-      return change
-    })
-  }
-  if (event.type === 'turn/end' && Array.isArray(event.deliverables)) {
-    event.deliverables = event.deliverables.map((raw) => {
-      if (typeof raw !== 'object' || raw === null) return raw
-      const item = { ...(raw as Record<string, unknown>) }
-      item.path = rewritePath(item.path)
-      return item
-    })
-  }
-  return changed ? JSON.stringify(event) : line
 }
 
 /**

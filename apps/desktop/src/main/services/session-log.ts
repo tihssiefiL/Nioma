@@ -1003,6 +1003,81 @@ export class SessionLog {
     this.storage.deleteSession(sessionId)
   }
 
+  /**
+   * 读取会话日志的原始事件对象列表（存储实现透明；不含损坏行）。
+   * 仅用于分叉复制等需要原样搬运事件的显式管理操作，不作为常规读取路径。
+   */
+  readRawEvents(sessionId: string): Array<Record<string, unknown>> | null {
+    if (this.storage) {
+      const text = this.storage.readText(sessionId)
+      if (text === null) return null
+      const events: Array<Record<string, unknown>> = []
+      for (const line of text.split('\n')) {
+        if (!line.trim()) continue
+        try {
+          const parsed = JSON.parse(line) as unknown
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            events.push(parsed as Record<string, unknown>)
+          }
+        } catch {
+          // 损坏行不搬运（与明文分叉读取口径一致）
+        }
+      }
+      return events
+    }
+    const path = this.pathFor(sessionId)
+    if (!existsSync(path)) return null
+    const events: Array<Record<string, unknown>> = []
+    for (const line of readFileSync(path, 'utf8').split('\n')) {
+      if (!line.trim()) continue
+      try {
+        const parsed = JSON.parse(line) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          events.push(parsed as Record<string, unknown>)
+        }
+      } catch {
+        // 单行损坏不影响其余事件搬运
+      }
+    }
+    return events
+  }
+
+  /**
+   * 把一批事件写入一个新建会话（分叉专用）：明文写 header + 事件行；
+   * 加密存储按事件逐条加密追加（其内部自动写入 header 记录）。
+   */
+  appendRawEvents(sessionId: string, events: Array<Record<string, unknown>>): void {
+    const filtered = events.filter((event) => event.type !== 'session/header')
+    if (this.storage) {
+      for (const event of filtered) this.storage.appendEvent(sessionId, event)
+      return
+    }
+    const path = this.pathFor(sessionId)
+    mkdirSync(dirname(path), { recursive: true })
+    const header: SessionLogHeader = {
+      type: 'session/header',
+      formatVersion: SESSION_FORMAT_VERSION,
+      createdAt: Date.now(),
+    }
+    writeFileSync(
+      path,
+      `${JSON.stringify(header)}\n${filtered.map((event) => `${JSON.stringify(event)}\n`).join('')}`,
+      'utf8',
+    )
+  }
+
+  /** 把源会话若干轮次的思考旁路复制到新会话（明文/加密存储透明）。 */
+  copyThinkingTo(sourceSessionId: string, targetSessionId: string, turnIds: Iterable<string>): number {
+    let copied = 0
+    for (const turnId of turnIds) {
+      const thinking = this.readThinking(sourceSessionId, turnId)
+      if (!thinking?.text) continue
+      this.appendThinking(targetSessionId, turnId, thinking.text)
+      copied += 1
+    }
+    return copied
+  }
+
   /** 应用退出时释放所有存储句柄并返回诊断（不吞掉 flush/close 失败）。 */
   closeStorage(): { released: number; errors: string[] } {
     const closable = this.storage as unknown as

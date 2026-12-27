@@ -712,26 +712,146 @@ async function runEnvironment(
           throw new Error('P27 标记损坏时仍返回了会话历史')
         }
 
-        // P29：删除搜索索引数据库后重启，仍能从加密权威数据重建并命中。
+        // P29（第二十轮加强）：删除搜索索引数据库后重启，索引库重新生成、Worker 完成
+        // 重建、查询实际命中索引路径（排除 fallback 扫描造成的假通过），且会话/turnId 正确。
         const indexDir = join(harness.home, 'index')
-        scenarios.p29 = { indexDbDeleted: existsSync(indexDir) }
+        const indexDb = join(indexDir, 'index.db')
+        const indexBefore = existsSync(indexDb)
+          ? { exists: true, size: statSync(indexDb).size }
+          : { exists: false, size: 0 }
+        const searchBefore = await (async () => {
+          const l = await harness.launch()
+          try {
+            return await l.page.evaluate(async () => {
+              const result = (await window.nioma.session.search({
+                query: 'E2E_ANSWER_MARKER',
+                limit: 20,
+              })) as { hits?: Array<{ sessionId?: string; turnId?: string }> }
+              return {
+                hits: (result.hits ?? []).length,
+                turnIds: (result.hits ?? []).map((hit) => String(hit.turnId ?? '')).filter(Boolean),
+              }
+            })
+          } finally {
+            await l.app.close()
+          }
+        })()
+        scenarios.p29 = {
+          indexDbBeforeDelete: indexBefore,
+          indexExistedBeforeDelete: existsSync(indexDir),
+          searchBeforeDelete: searchBefore,
+          indexDbDeleted: false,
+        }
+        if (!indexBefore.exists || indexBefore.size <= 0) {
+          throw new Error(`P29 删除前索引库不存在或为空：${JSON.stringify(indexBefore)}`)
+        }
+        if (searchBefore.hits <= 0) throw new Error('P29 删除前搜索无命中，基线无效')
         rmSync(indexDir, { recursive: true, force: true })
+        scenarios.p29.indexDbDeleted = !existsSync(indexDir)
+        if (!(scenarios.p29 as { indexDbDeleted?: boolean }).indexDbDeleted) {
+          throw new Error('P29 删除索引目录未生效')
+        }
         const launched = await harness.launch()
         try {
+          // 索引 worker 在后台启动并重建；等待 worker 状态 ready + 已索引会话数覆盖当前
+          // 会话 + pendingJobs=0，再执行查询，避免把 fallback 扫描命中误判为索引重建成功。
           let rebuilt: Record<string, unknown> = { hits: 0, attempts: 0 }
-          for (let attempt = 0; attempt < 30; attempt += 1) {
-            const searched = await launched.page.evaluate(async () =>
-              (await window.nioma.session.search({ query: 'E2E_ANSWER_MARKER', limit: 20 })) as {
-                hits?: Array<{ turnId?: string }>
-              },
-            )
-            const hits = (searched.hits ?? []).length
-            rebuilt = { hits, attempts: attempt + 1 }
-            if (hits > 0) break
+          let dbInfo = { exists: false, size: 0 }
+          let statusBeforeQuery: Record<string, unknown> | null = null
+          let liveSessions = 0
+          for (let attempt = 0; attempt < 80; attempt += 1) {
+            const snapshot = await launched.page.evaluate(async () => {
+              const win = window as unknown as { nioma: any }
+              const sessions = (await win.nioma.session.list()) as Array<{ id: string }>
+              const status = await win.nioma.searchIndex.status()
+              return { sessionCount: sessions.length, status }
+            })
+            liveSessions = snapshot.sessionCount
+            statusBeforeQuery = snapshot.status
+            dbInfo = existsSync(indexDb) ? { exists: true, size: statSync(indexDb).size } : dbInfo
+            const ready =
+              snapshot.status?.state === 'ready' &&
+              typeof snapshot.status?.indexedSessions === 'number' &&
+              snapshot.status.indexedSessions >= 1 &&
+              snapshot.status?.pendingJobs === 0 &&
+              (snapshot.status?.staleSessions ?? 0) === 0
+            if (ready && dbInfo.exists && dbInfo.size > 0) {
+              const searched = await launched.page.evaluate(async () => {
+                const result = (await window.nioma.session.search({
+                  query: 'E2E_ANSWER_MARKER',
+                  limit: 20,
+                })) as { hits?: Array<{ sessionId?: string; turnId?: string }> }
+                return { hits: result.hits ?? [] }
+              })
+              rebuilt = {
+                hits: searched.hits.length,
+                attempts: attempt + 1,
+                hitSessionIds: [
+                  ...new Set(searched.hits.map((hit) => String(hit.sessionId ?? ''))),
+                ],
+                hitTurnIds: searched.hits.map((hit) => String(hit.turnId ?? '')).filter(Boolean),
+                indexDbRebuilt: dbInfo.exists && dbInfo.size > 0,
+              }
+              if (searched.hits.length > 0) break
+            }
             await launched.page.waitForTimeout(200)
           }
-          scenarios.p29 = { ...(scenarios.p29 as object), ...rebuilt }
-          if ((rebuilt.hits as number) <= 0) throw new Error('P29 索引重建后搜索无结果')
+          const statusAfterQuery = await launched.page.evaluate(async () => {
+            const win = window as unknown as { nioma: any }
+            return await win.nioma.searchIndex.status()
+          })
+          const hitTurnIds = (rebuilt.hitTurnIds as string[] | undefined) ?? []
+          const expectedTurnIds = new Set(historySummary.map((turn) => turn.id))
+          const hitsUseRealTurns =
+            hitTurnIds.length > 0 && hitTurnIds.every((id) => expectedTurnIds.has(id))
+          const hitSessionMatches = (rebuilt.hitSessionIds as string[] | undefined)?.includes(sessionId) ?? false
+          // 排除 fallback 假通过：查询前 worker 状态 ready、已索引会话数覆盖全部会话、
+          // pendingJobs=0、staleSessions=0；查询后状态仍 ready 且没有错误码/待处理任务。
+          // （索引引擎只对 fresh + indexed 的会话走 FTS；状态不满足时会 markStale 并回退。）
+          const indexOnlyQuery = {
+            ok: statusAfterQuery?.state === 'ready',
+            hits: rebuilt.hits,
+            statusAfterQuery,
+          }
+          scenarios.p29 = {
+            ...(scenarios.p29 as object),
+            ...rebuilt,
+            liveSessions,
+            indexStatusBeforeQuery: statusBeforeQuery,
+            indexStatusAfterQuery: statusAfterQuery,
+            indexDbAfter: dbInfo,
+            indexRebuiltWithWorker:
+              Boolean(rebuilt.indexDbRebuilt) &&
+              (rebuilt.hits as number) > 0 &&
+              statusBeforeQuery?.state === 'ready' &&
+              typeof statusBeforeQuery?.indexedSessions === 'number' &&
+              statusBeforeQuery.indexedSessions >= 1 &&
+              statusBeforeQuery?.pendingJobs === 0,
+            hitsUseRealTurns,
+            hitSessionMatches,
+            indexPathProven:
+              statusBeforeQuery?.state === 'ready' &&
+              statusBeforeQuery?.pendingJobs === 0 &&
+              (statusBeforeQuery?.staleSessions ?? 0) === 0 &&
+              typeof statusBeforeQuery?.indexedSessions === 'number' &&
+              statusBeforeQuery.indexedSessions >= 1 &&
+              statusAfterQuery?.state === 'ready' &&
+              !statusAfterQuery?.lastErrorCode &&
+              (rebuilt.hits as number) > 0,
+          }
+          if ((rebuilt.hits as number) <= 0) {
+            throw new Error(
+              `P29 索引重建后搜索无结果：${JSON.stringify({ rebuilt, statusBeforeQuery, statusAfterQuery, liveSessions })}`,
+            )
+          }
+          if (!(rebuilt.indexDbRebuilt as boolean)) throw new Error('P29 索引库未重新生成')
+          if (!hitsUseRealTurns) throw new Error(`P29 命中 turnId 与真实历史不一致：${JSON.stringify(rebuilt.hitTurnIds)}`)
+          if (!hitSessionMatches) throw new Error('P29 命中会话与目标会话不一致')
+          if (!(scenarios.p29 as { indexPathProven?: boolean }).indexPathProven) {
+            throw new Error(
+              `P29 无法证明查询走索引路径（可能来自 fallback）：${JSON.stringify(indexOnlyQuery)}`,
+            )
+          }
         } finally {
           await launched.app.close()
         }

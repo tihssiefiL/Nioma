@@ -394,6 +394,14 @@ export class FileKeyProvider {
   getOrCreateKey(purpose: string, options: { create?: boolean } = {}): DataKey {
     const create = options.create ?? true
     if (!options.create) return this.getOrCreateKeyUnlocked(purpose, options)
+    // 已存在的密钥读取无需独占注册表锁：主进程与 utilityProcess 各自追加会话/
+    // 事件记录时频繁读取同一用途密钥，若每次都抢占注册表锁会互相拒绝（busy）。
+    // 只有真正需要创建新密钥时才进入独占锁路径，并在锁内重新检查。
+    try {
+      return this.getOrCreateKeyUnlocked(purpose, { create: false })
+    } catch (error) {
+      if (!(error instanceof KeyError) || error.code !== 'KEY_MISSING') throw error
+    }
     return this.withRegistryLock('key-create', () => this.getOrCreateKeyUnlocked(purpose, options))
   }
 

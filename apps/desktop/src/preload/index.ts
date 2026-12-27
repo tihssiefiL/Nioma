@@ -27,6 +27,7 @@ import {
   REFERENCE_IPC,
   DIAGNOSTICS_IPC,
   USAGE_IPC,
+  SEARCH_INDEX_IPC,
   DISK_IPC,
   UPDATE_IPC,
   SCHEDULE_IPC,
@@ -594,6 +595,11 @@ const api = {
   usage: {
     summary: (query: UsageQuery): Promise<UsageSummary> =>
       ipcRenderer.invoke(USAGE_IPC.SUMMARY, query),
+  },
+  /** 搜索索引状态（只读诊断；不包含用户内容）。 */
+  searchIndex: {
+    status: (): Promise<import('@nioma/protocol').SearchIndexStatus> =>
+      ipcRenderer.invoke(SEARCH_INDEX_IPC.STATUS),
   },
   diagnostics: {
     logs: (): Promise<TerminalLogSnapshot> => ipcRenderer.invoke(DIAGNOSTICS_IPC.LOGS),

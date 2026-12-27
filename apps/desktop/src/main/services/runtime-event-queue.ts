@@ -233,7 +233,9 @@ export class RuntimeEventQueue {
 
   private stats: RuntimeEventQueueStats = {
     inputEvents: 0,
+    inputBytes: 0,
     outputEvents: 0,
+    deliveredBytes: 0,
     mergedEvents: 0,
     replacedSnapshots: 0,
     spilledEvents: 0,
@@ -283,6 +285,7 @@ export class RuntimeEventQueue {
     if (this.disposed) return
     const reliability = runtimeEventReliability(event)
     this.stats.inputEvents += 1
+    this.stats.inputBytes += estimateBytes(event)
     if (reliability === 'critical') this.stats.criticalInput += 1
 
     const key = mergeKey(event)
@@ -911,6 +914,7 @@ export class RuntimeEventQueue {
   private accountDrained(drained: RuntimeEvent[]): void {
     this.stats.outputEvents += drained.length
     for (const event of drained) {
+      this.stats.deliveredBytes += estimateBytes(event)
       if (runtimeEventReliability(event) === 'critical') this.stats.criticalOutput += 1
     }
     this.stats.totalDrained += drained.length

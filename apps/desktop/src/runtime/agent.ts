@@ -6,7 +6,6 @@ import type { BashGovernance } from '../main/services/granted-bash'
 import { currentWindowsShell } from '../main/services/windows-agent-shell'
 import { UiPrefsStore } from '../main/services/ui-prefs-store'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   createHostRequest,
@@ -99,13 +98,15 @@ import { createShellTools } from '../main/services/persistent-shell-tools'
 import { createDelegationTools, validateDelegationOutcomes } from '../main/services/granted-delegation'
 import { ProcessRegistry, processRegistryPath } from '../main/services/process-registry'
 import { appendAudit } from '../main/services/audit-log'
+import { PiTranscriptError } from '../main/storage/pi-session-encryption'
 import {
-  openPiSessionManager,
-  piSessionDir,
-  piSessionRoot,
-  recordedPiSession,
-  recordPiSession,
-} from '../main/services/pi-session-store'
+  describeTranscriptError,
+  forkPiTranscript,
+  openPiTranscriptForCompact,
+  openPiTranscriptForContext,
+  openPiTranscriptRun,
+  type PiTranscriptRunHandle,
+} from './pi-transcript'
 
 /**
  * Nioma owns its Pi runtime home. Pi's own `~/.pi/agent` holds the CLI's
@@ -244,14 +245,6 @@ function registryFor(sessionId: string): ProcessRegistry {
 }
 
 type PiModule = typeof import('@earendil-works/pi-coding-agent')
-
-/** Pi session API bound to Nioma's own per-session transcript directory. */
-function piSessions(pi: PiModule) {
-  return {
-    open: (path: string, dir: string, cwd: string) => pi.SessionManager.open(path, dir, cwd),
-    create: (cwd: string, dir: string) => pi.SessionManager.create(cwd, dir),
-  }
-}
 
 /** Provider id Nioma registers for the current channel inside Pi's runtime. */
 const NIOMA_PROVIDER_ID = 'nioma'
@@ -642,7 +635,8 @@ async function runAgent(
 ): Promise<void> {
   let session: AgentSession | null = null
   let unsubscribe: (() => void) | null = null
-  let sessionFile: string | undefined
+  let transcript: PiTranscriptRunHandle | null = null
+  let transcriptFailure: PiTranscriptError | null = null
   let seq = 0
   let thinkingBuffer = ''
   // 本轮在会话消息里的起点：正常收尾与异常收尾都要用它限定范围，
@@ -1229,13 +1223,11 @@ async function runAgent(
     // context; the static Nioma framing rides the system prompt instead of
     // being re-sent inside every user turn.
     const cwd = options.grants[0]?.root ?? '.'
-    const opened = openPiSessionManager(piSessions(pi), {
-      root: piSessionRoot(),
-      sessionId,
-      cwd,
-    })
+    // 明文模式：与既有文件型 transcript 行为一致；隔离加密实验模式：由内存
+    // SessionManager + Nioma 加密追加存储接管（不写明文 JSONL）。
+    const opened = openPiTranscriptRun({ pi, sessionId, cwd })
+    transcript = opened
     const sessionManager = opened.manager
-    sessionFile = opened.file
     // A rewound conversation continues from the recorded branch point instead of
     // the transcript's last entry; a normal turn leaves the leaf alone.
     if (options.piStartBeforeIndex !== undefined) {
@@ -1249,6 +1241,16 @@ async function runAgent(
       applyContinueLeaf(sessionManager as unknown as PiSessionTree, options.piStartLeafId)
     }
     piLeafIdBefore = sessionManager.getLeafId() ?? undefined
+    // 应用异常退出后可能留下未配对的工具调用：只在上下文补一条“结果未知且未
+    // 自动重试”的合成 toolResult，绝不重放有副作用的工具，也不改写已有历史。
+    const toolRecovery = opened.recoverUnfinishedTools()
+    if (toolRecovery.syntheticResults > 0) {
+      console.warn(
+        `[AgentRuntime] 恢复未完成的工具调用 ${toolRecovery.syntheticResults} 个（未自动重试）：` +
+          toolRecovery.calls.map((call) => `${call.name}#${call.id}`).join(', '),
+      )
+    }
+    if (opened.failure) throw opened.failure
     // 不变量：方案门禁开启时，解锁门禁的 propose_plan 必须对模型可见。
     // 门禁在 applyToolPipeline 里套在 write/edit 上，而工具可见性由白名单
     // 过滤决定——两者来源不同，白名单漏掉 propose_plan 的症状是子会话
@@ -1396,6 +1398,8 @@ async function runAgent(
     })
 
     session = created.session
+    // 加密会话记录：订阅会话事件，在微任务中增量同步新增 entries（不重写历史）。
+    transcript?.attachSession(session)
     // 在 Pi 已持久化本批所有结果后停止，不中断并行工具，也不额外发起模型请求。
     const finishTurn = session.agent.finishTurn
     session.agent.finishTurn = async (turn, signal) => {
@@ -1718,6 +1722,8 @@ async function runAgent(
     // several assistant messages (one per tool-call segment).
     // 冷启动期间按下的停止：正式调用模型前再次检查取消意图，已取消就不发起模型请求。
     if (runs.get(runId)?.cancelled) {
+      // 取消发生在发起模型请求之前：仍要把已写入的会话记录落到确认点。
+      transcript?.flushTurn()
       const earlyTiming = timing()
       const earlyUsage = session ? turnUsage(session) : undefined
       timeline?.finish({
@@ -1755,6 +1761,9 @@ async function runAgent(
     }
     const baseline = turnBaseline
     await session.prompt(turnParts.full, { images: promptImages })
+    // 本轮消息/工具结果写入确认点（checkpoint + fsync + 锚点）必须发生在
+    // 报告本轮成功之前；失败则进入 catch 并如实标记 failed，不报告成功。
+    transcript?.flushTurn()
 
     if (active) active.steer = undefined
     const cancelled = runs.get(runId)?.cancelled ?? false
@@ -1869,23 +1878,48 @@ async function runAgent(
     })
   } catch (error) {
     const cancelled = runs.get(runId)?.cancelled ?? false
-    const message = error instanceof Error ? error.message : String(error)
-    if (!cancelled) {
+    // 异步同步失败可能已记录在 transcript.failure；这里再尝试最后一次提交，
+    // 任一失败都必须让本轮报告 failed（即使同时被取消，也不能报告成功）。
+    let persistenceFailure: PiTranscriptError | null = transcript?.failure ?? null
+    try {
+      transcript?.flushTurn()
+    } catch (flushError) {
+      const mapped =
+        flushError instanceof PiTranscriptError
+          ? flushError
+          : new PiTranscriptError(
+              'PI_TRANSCRIPT_WRITE_FAILED',
+              flushError instanceof Error ? flushError.message : String(flushError),
+            )
+      if (!persistenceFailure) persistenceFailure = mapped
+    }
+    const baseMessage =
+      error instanceof PiTranscriptError
+        ? describeTranscriptError(error)
+        : error instanceof Error
+          ? error.message
+          : String(error)
+    const message = persistenceFailure ? describeTranscriptError(persistenceFailure) : baseMessage
+    if (!cancelled || persistenceFailure) {
       console.error('[AgentRuntime] run failed:', message)
     }
 
-    // A failure with no output used to leave an empty bubble labelled "失败",
+    // A failure with no output used to leave an empty bubble labelled 失败,
     // which hides the reason (bad channel, unknown gateway model, no key…).
     // Surface it in the turn itself; streamed partial text already shown by
     // the renderer wins over it.
     const partial = cancelled ? '' : (session ? (collectFinalText(session.messages, turnBaseline) ?? '') : '')
-    const failureText =
-      cancelled || partial.trim() ? undefined : describeError('RUN_FAILED', message)
-    if (!cancelled) timeline?.error(message, Date.now())
+    const failureText = persistenceFailure
+      ? describeError('RUN_FAILED', message)
+      : cancelled || partial.trim()
+        ? undefined
+        : describeError('RUN_FAILED', message)
+    const finalStatus = persistenceFailure ? 'failed' : cancelled ? 'stopped' : 'failed'
+    if (!cancelled || persistenceFailure) timeline?.error(message, Date.now())
     const failedUsage = session ? turnUsage(session) : undefined
     const failedTiming = timing()
     timeline?.finish({
-      status: cancelled ? 'stopped' : 'failed',
+      status: finalStatus,
       finishedAt: failedTiming.finishedAt,
       ...(failedUsage ? { usage: failedUsage } : {}),
     })
@@ -1894,7 +1928,7 @@ async function runAgent(
       type: 'run.finished',
       runId,
       sessionId,
-      status: cancelled ? 'stopped' : 'failed',
+      status: finalStatus,
       ...(failureText ? { text: failureText } : {}),
       ...(thinkingBuffer.trim() ? { thinking: thinkingBuffer.trim() } : {}),
       timings,
@@ -1906,11 +1940,7 @@ async function runAgent(
   } finally {
     unsubscribe?.()
     session?.dispose()
-    // Keep the pointer only once the transcript actually hit disk; a run that
-    // failed before the first message leaves no file to resume.
-    if (sessionFile && existsSync(sessionFile)) {
-      recordPiSession(piSessionRoot(), sessionId, sessionFile)
-    }
+    transcript?.closeQuietly()
     runs.delete(runId)
   }
 }
@@ -1927,40 +1957,38 @@ async function readContext(payload: {
   channel: AgentChannel
   cwd?: string
 }): Promise<{ context?: Usage['context'] }> {
-  const file = recordedPiSession(piSessionRoot(), payload.sessionId)
-  if (!file) return {}
-
   const pi = await import('@earendil-works/pi-coding-agent')
   const { createAgentSession } = pi
-  const { model, modelRuntime } = await resolveModel(payload.channel, pi, false, payload.sessionId)
   const cwd = payload.cwd ?? '.'
-  const sessionManager = pi.SessionManager.open(
-    file,
-    piSessionDir(piSessionRoot(), payload.sessionId),
-    cwd,
-  )
-  const created = await createAgentSession({
-    model,
-    modelRuntime,
-    sessionManager,
-    cwd,
-    tools: [],
-    customTools: [],
-  })
-
+  // 加密实验模式下从加密记录恢复到内存会话（只读，不写回）；明文模式沿用文件。
+  const opened = openPiTranscriptForContext({ pi, sessionId: payload.sessionId, cwd })
+  if (!opened) return {}
   try {
-    const usage = created.session.getContextUsage()
-    return usage
-      ? {
-          context: {
-            tokens: usage.tokens,
-            contextWindow: usage.contextWindow,
-            percent: usage.percent,
-          },
-        }
-      : {}
+    const { model, modelRuntime } = await resolveModel(payload.channel, pi, false, payload.sessionId)
+    const created = await createAgentSession({
+      model,
+      modelRuntime,
+      sessionManager: opened.manager,
+      cwd,
+      tools: [],
+      customTools: [],
+    })
+    try {
+      const usage = created.session.getContextUsage()
+      return usage
+        ? {
+            context: {
+              tokens: usage.tokens,
+              contextWindow: usage.contextWindow,
+              percent: usage.percent,
+            },
+          }
+        : {}
+    } finally {
+      created.session.dispose()
+    }
   } finally {
-    created.session.dispose()
+    opened.close()
   }
 }
 
@@ -1981,12 +2009,17 @@ async function compactSession(payload: {
   const runId = randomUUID()
   const manualTimeline = timelineStore?.latestRunHandle(sessionId)
   let session: AgentSession | null = null
+  let compactTranscript: ReturnType<typeof openPiTranscriptForCompact> = null
   compacting.add(sessionId)
   manualTimeline?.compactionStart('manual', Date.now())
 
   try {
-    const file = recordedPiSession(piSessionRoot(), sessionId)
-    if (!file) {
+    const pi = await import('@earendil-works/pi-coding-agent')
+    const { createAgentSession } = pi
+    const cwd = payload.cwd ?? '.'
+    // 加密实验模式：从加密记录恢复到内存会话，压缩成功后再增量回写；明文模式沿用文件会话
+    compactTranscript = openPiTranscriptForCompact({ pi, sessionId, cwd })
+    if (!compactTranscript) {
       // No transcript yet: nothing has been said that could be summarized.
       manualTimeline?.compactionEnd(
         { ok: false, aborted: true, auto: false, reason: 'manual', error: describeError('COMPACT_NOTHING') },
@@ -2003,17 +2036,10 @@ async function compactSession(payload: {
       return
     }
 
-    const pi = await import('@earendil-works/pi-coding-agent')
-    const { createAgentSession } = pi
     const { model, modelRuntime } = await resolveModel(channel, pi, false, sessionId)
-    const cwd = payload.cwd ?? '.'
     // The summary call runs on Pi's own summarization prompt, not ours, so
     // this session needs neither tools nor the Nioma preamble.
-    const sessionManager = pi.SessionManager.open(
-      file,
-      piSessionDir(piSessionRoot(), sessionId),
-      cwd,
-    )
+    const sessionManager = compactTranscript.manager
     const created = await createAgentSession({
       model,
       modelRuntime,
@@ -2027,6 +2053,8 @@ async function compactSession(payload: {
     session.agent.streamFunction = compactionGovernor.wrap(sessionId, session.agent.streamFunction, 'manual')
 
     const result = await session.compact()
+    // 先持久化压缩记录（含 checkpoint/锚点），成功后才向界面报告压缩成功。
+    compactTranscript.commitAfterCompact()
     const usage = collectUsage(session)
     manualTimeline?.compactionEnd(
       {
@@ -2051,13 +2079,20 @@ async function compactSession(payload: {
       usage,
     })
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
+    const message =
+      error instanceof PiTranscriptError
+        ? describeTranscriptError(error)
+        : error instanceof Error
+          ? error.message
+          : String(error)
     console.error('[AgentRuntime] compaction failed:', message)
     // Pi refuses two ways, both normal early/again cases rather than failures:
     // "Nothing to compact (session too small)" and "Already compacted" (the
     // newest entry is already a summary). Give each its own friendly code
     // instead of leaking the English reason through COMPACT_FAILED.
-    const failure = /circuit open/i.test(message)
+    const failure = error instanceof PiTranscriptError
+      ? describeTranscriptError(error)
+      : /circuit open/i.test(message)
       ? describeError('COMPACT_CIRCUIT_OPEN')
       : isInvalidCompactionSummaryError(message)
         ? describeError('COMPACT_SUMMARY_INVALID')
@@ -2084,6 +2119,7 @@ async function compactSession(payload: {
       error: failure,
     })
   } finally {
+    compactTranscript?.close()
     session?.dispose()
     compacting.delete(sessionId)
   }
@@ -2157,36 +2193,18 @@ async function forkSessionTranscript(payload: {
   leafId?: string
   beforeIndex?: number
   cwd?: string
-}): Promise<{ file?: string }> {
-  const root = piSessionRoot()
-  const source = recordedPiSession(root, payload.sessionId)
-  if (!source) return {}
-
+}): Promise<{ file?: string; transcript?: 'encrypted' }> {
   const pi = await import('@earendil-works/pi-coding-agent')
-  const dir = piSessionDir(root, payload.targetSessionId)
-  mkdirSync(dir, { recursive: true })
-
-  // The cwd argument only overrides the header's cwd; the tree still loads
-  // from `source`, so a project that moved on disk cannot break the copy. Chat
-  // sessions pass none and keep whatever the source recorded.
-  const manager = payload.cwd
-    ? pi.SessionManager.open(source, dir, payload.cwd)
-    : pi.SessionManager.open(source, dir)
-
-  const leaf = resolveContinueLeaf(manager as unknown as PiSessionTree, {
+  // 明文模式：Pi 文件模式 createBranchedSession 写新文件；隔离加密模式：内存
+  // 模式分叉后由 Nioma 写入目标会话的加密记录（不产生明文 JSONL）。
+  return forkPiTranscript({
+    pi,
+    sessionId: payload.sessionId,
+    targetSessionId: payload.targetSessionId,
     ...(payload.leafId ? { leafId: payload.leafId } : {}),
     ...(payload.beforeIndex !== undefined ? { beforeIndex: payload.beforeIndex } : {}),
+    ...(payload.cwd ? { cwd: payload.cwd } : {}),
   })
-
-  // A null parent means "before the first message": a session with no history.
-  if (leaf === null) return {}
-  if (!leaf) return {}
-
-  const file = manager.createBranchedSession(leaf)
-  if (!file) return {}
-
-  recordPiSession(root, payload.targetSessionId, file)
-  return { file }
 }
 
 function handleRequest(request: RuntimeRequest): void {

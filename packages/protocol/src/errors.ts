@@ -130,6 +130,25 @@ export const ERROR_CODES = {
   // session log format
   /** 日志由更新版的 Nioma 写入；降级打开时必须拒绝，不能当成空会话。 */
   SESSION_FORMAT_UNSUPPORTED: '会话记录版本过新，请升级 Nioma 后再打开',
+  // encrypted Pi transcript (round20, isolated experiment)
+  /** 加密 Pi 会话记录写入失败；本轮不报告成功，避免已确认数据丢失。 */
+  PI_TRANSCRIPT_WRITE_FAILED: '加密会话记录写入失败，已停止操作以避免数据丢失',
+  /** 加密 Pi 会话记录读取/解密失败。 */
+  PI_TRANSCRIPT_READ_FAILED: '加密会话记录读取失败',
+  /** 加密 Pi 会话记录的密钥不可用或不匹配。 */
+  PI_TRANSCRIPT_KEY_UNAVAILABLE: '加密会话记录的密钥不可用，无法读写会话记录',
+  /** 加密 Pi 会话记录完整性校验失败（密文损坏/校验链不匹配）。 */
+  PI_TRANSCRIPT_CORRUPT: '加密会话记录已损坏或校验失败，已拒绝继续',
+  /** 存在性标记表明会话有记录，但加密记录文件缺失。 */
+  PI_TRANSCRIPT_MISSING: '加密会话记录缺失，拒绝按空会话继续',
+  /** 已提交记录被截断；拒绝按不完整历史继续。 */
+  PI_TRANSCRIPT_TRUNCATED: '加密会话记录被截断，拒绝按不完整历史继续',
+  /** 同一会话的加密记录正被其他写入者占用。 */
+  PI_TRANSCRIPT_LOCKED: '加密会话记录正被其他写入者占用，请稍后重试',
+  /** 加密存储启动门禁处于阻塞状态，拒绝以明文读写会话记录。 */
+  PI_TRANSCRIPT_MODE_BLOCKED: '加密存储处于阻塞状态，拒绝以明文读写会话记录',
+  /** 加密 Pi 会话记录格式版本不支持。 */
+  PI_TRANSCRIPT_FORMAT_UNSUPPORTED: '加密会话记录格式版本不支持',
   // persistent shell
   /** 持久 shell 启动失败（沙箱不可用、spawn 失败等）。 */
   SHELL_UNAVAILABLE: '持久 shell 启动失败',

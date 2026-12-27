@@ -256,7 +256,10 @@ export class AgentRuntimeClient {
     cwd?: string
   }): Promise<{ file?: string }> {
     if (!this.child) await this.start()
-    return (await this.request('forkSession', input, 30_000)) as { file?: string }
+    return (await this.request('forkSession', input, 30_000)) as {
+      file?: string
+      transcript?: 'encrypted'
+    }
   }
 
   async stop(): Promise<void> {

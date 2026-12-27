@@ -333,6 +333,7 @@ export class EncryptedAppendLog {
 
       let entries: { count: number; lastEnd: number; overlapTail?: { offset: number; bytes: number } }
       let rebuiltEntries: IndexEntry[] | null = null
+      let rebuiltIncompleteTail: { offset: number; bytes: number } | undefined
       const existingIndex = inspectIndex(indexPath, mainSize, header.headerBytes)
       if (existingIndex.status === 'valid') {
         entries = { count: existingIndex.count, lastEnd: existingIndex.lastEnd }
@@ -352,6 +353,7 @@ export class EncryptedAppendLog {
               throw new AppendLogError('CORRUPT', '加密追加日志帧结构损坏')
             }
             rebuiltEntries = full.entries
+            rebuiltIncompleteTail = full.incompleteTail
           } else if (tail.incompleteTail) {
             entries = { ...entries, overlapTail: tail.incompleteTail }
           }
@@ -365,6 +367,7 @@ export class EncryptedAppendLog {
           )
         }
         rebuiltEntries = full.entries
+        rebuiltIncompleteTail = full.incompleteTail
         entries = {
           count: full.entries.length,
           lastEnd:
@@ -391,6 +394,9 @@ export class EncryptedAppendLog {
                 FRAME_LENGTH_BYTES +
                 rebuiltEntries[rebuiltEntries.length - 1]!.length
               : header.headerBytes,
+          // 崩溃恢复：索引重建时仍保留主文件尾部的不完整帧信息，避免后续追加
+          // 覆盖残留字节（文件大小校验失败）或误把不完整帧当已提交记录。
+          ...(rebuiltIncompleteTail ? { overlapTail: rebuiltIncompleteTail } : {}),
         }
       }
       idxFd = openSync(indexPath, 'r+')
