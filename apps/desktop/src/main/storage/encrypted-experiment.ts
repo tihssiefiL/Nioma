@@ -37,6 +37,7 @@ import {
   createSchedulePersistence,
   createTodoPersistence,
 } from './service-persistence'
+import { hasIncompleteRestore } from './experiment-restore-journal.ts'
 import {
   EncryptedSessionLogStorage,
   SessionStorageError,
@@ -823,6 +824,19 @@ export function assessEncryptedStorageStartup(
       requiresRecovery: true,
       retryable: false,
       encryptedDataPresent: true,
+    }
+  }
+  if (hasIncompleteRestore(rootDir)) {
+    return {
+      decision: 'storage-error',
+      mode: 'blocked',
+      writable: false,
+      rootDir,
+      reason: '检测到未完成的加密存储恢复事务，拒绝将目标目录视为健康安装',
+      requiresRecovery: true,
+      retryable: false,
+      encryptedDataPresent: dataPresent,
+      code: 'RESTORE_INCOMPLETE',
     }
   }
   return {

@@ -1,15 +1,21 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto'
 import {
+  closeSync,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   readdirSync,
   renameSync,
   rmdirSync,
   statSync,
   unlinkSync,
+  writeSync,
 } from 'node:fs'
+import { StringDecoder } from 'node:string_decoder'
 import { basename, dirname, join, resolve } from 'node:path'
 import { acquireOwnershipLock, OwnershipLockError } from './lock-ownership.ts'
 import { EncryptedStore } from './encrypted-store.ts'
@@ -18,6 +24,7 @@ import { StorageMigrator, MIGRATION_STATE_VERSION } from './migration.ts'
 import {
   assertGenerationName,
   assertSafeRelativePath,
+  fsyncDirectory,
   pathKind,
   sha256Hex,
   writeFileAtomicDurable,
@@ -63,6 +70,16 @@ export type BackupErrorCode =
   | 'PATH_INVALID'
   | 'LIMITS_EXCEEDED'
   | 'KEY_UNAVAILABLE'
+  | 'ATTACHMENT_BLOB_MISSING'
+  | 'ATTACHMENT_ID_INVALID'
+  | 'ATTACHMENT_META_INVALID'
+  | 'ATTACHMENT_CONTENT_MISMATCH'
+  | 'MANIFEST_INVALID'
+  | 'DATA_INVALID'
+  | 'SOURCE_CHANGED'
+  | 'RESTORE_IN_PROGRESS'
+  | 'RESTORE_IO_FAILED'
+  | 'RESTORE_INCOMPLETE'
 
 export class BackupError extends Error {
   readonly code: BackupErrorCode
@@ -259,13 +276,12 @@ function buildAndWriteBackup(options: {
     throw new BackupError('WEAK_PASSPHRASE', '备份口令至少需要 8 个字符')
   }
   const files = options.files
+  const rels = Object.keys(files).sort()
   const manifestFiles: BackupFileEntry[] = []
-  const payloadFiles: Array<{ path: string; data: string }> = []
-  for (const rel of Object.keys(files).sort()) {
+  for (const rel of rels) {
     assertManifestPath(rel, manifestFiles.length + 1)
     const data = files[rel]!
     manifestFiles.push({ path: rel, bytes: data.length, sha256: sha256(data) })
-    payloadFiles.push({ path: rel, data: data.toString('base64') })
   }
   const manifest: BackupManifest = {
     createdAt: (options.now ?? Date.now)(),
@@ -279,26 +295,109 @@ function buildAndWriteBackup(options: {
       : {}),
     sensitivityNotice: '备份包含用户对话、项目记录与附件内容，请妥善保管，不要随意外传。',
   }
-  const payload = JSON.stringify({ manifest, files: payloadFiles })
   const salt = randomBytes(16)
   const kdf = { name: 'scrypt' as const, ...DEFAULT_KDF, salt: salt.toString('base64') }
   const key = deriveKey(options.passphrase, salt, kdf.N, kdf.r, kdf.p)
   const iv = randomBytes(12)
   const cipher = createCipheriv('aes-256-gcm', key, iv)
   cipher.setAAD(backupAad(BACKUP_FORMAT_VERSION, kdf))
-  const ct = Buffer.concat([cipher.update(Buffer.from(payload, 'utf8')), cipher.final()])
-  const tag = cipher.getAuthTag()
-  const header: BackupHeader = {
-    format: BACKUP_FORMAT,
-    version: BACKUP_FORMAT_VERSION,
-    kdf,
-    cipher: { alg: 'aes-256-gcm', iv: iv.toString('base64'), tag: tag.toString('base64') },
-    ciphertext: ct.toString('base64'),
+
+  // 流式加密与流式写出：避免把整份 payload / base64 字符串同时放在内存中
+  // （大备份时的内存放大主要来源）。归档格式与字段顺序保持不变。
+  const dir = dirname(options.outputFile)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const suffix = `${process.pid}.${randomUUID()}`
+  const rawTmp = `${options.outputFile}.${suffix}.payload.tmp`
+  const outTmp = `${options.outputFile}.${suffix}.tmp`
+  const STREAM_CHUNK = 3 * 1024 * 1024 // 3MB：可被 3 整除，base64 分组对齐
+  const writeAll = (fd: number, buf: Buffer): void => {
+    let offset = 0
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset)
+    }
   }
-  const serialized = `${JSON.stringify(header)}\n`
-  mkdirSync(dirname(options.outputFile), { recursive: true, mode: 0o700 })
-  writeFileAtomicDurable(options.outputFile, serialized, { mode: 0o600 })
-  return { manifest, bytes: Buffer.byteLength(serialized, 'utf8') }
+  let rawFd = -1
+  let outFd = -1
+  try {
+    rawFd = openSync(rawTmp, 'w', 0o600)
+    const cipherWrite = (text: string | Buffer): void => {
+      const out = typeof text === 'string' ? cipher.update(text, 'utf8') : cipher.update(text)
+      if (out.length > 0) writeAll(rawFd, out)
+    }
+    cipherWrite(`{"manifest":${JSON.stringify(manifest)},"files":[`)
+    for (let i = 0; i < rels.length; i += 1) {
+      const rel = rels[i]!
+      const data = files[rel]!
+      cipherWrite(`${i > 0 ? ',' : ''}{"path":${JSON.stringify(rel)},"data":"`)
+      for (let off = 0; off < data.length; off += STREAM_CHUNK) {
+        const piece = data.subarray(off, Math.min(data.length, off + STREAM_CHUNK))
+        cipherWrite(piece.toString('base64'))
+      }
+      cipherWrite('"}')
+    }
+    cipherWrite(']}')
+    const finalBytes = cipher.final()
+    if (finalBytes.length > 0) writeAll(rawFd, finalBytes)
+    fsyncSync(rawFd)
+    closeSync(rawFd)
+    rawFd = -1
+    const tag = cipher.getAuthTag()
+    const header = {
+      format: BACKUP_FORMAT,
+      version: BACKUP_FORMAT_VERSION,
+      kdf,
+      cipher: { alg: 'aes-256-gcm', iv: iv.toString('base64'), tag: tag.toString('base64') },
+    }
+    outFd = openSync(outTmp, 'w', 0o600)
+    const prefix = `${JSON.stringify(header).slice(0, -1)},"ciphertext":"`
+    writeAll(outFd, Buffer.from(prefix, 'utf8'))
+    const rawReadFd = openSync(rawTmp, 'r')
+    try {
+      const buffer = Buffer.alloc(STREAM_CHUNK)
+      for (;;) {
+        const read = readSync(rawReadFd, buffer, 0, STREAM_CHUNK, null)
+        if (read <= 0) break
+        const b64 = buffer.subarray(0, read).toString('base64')
+        if (b64.length > 0) writeAll(outFd, Buffer.from(b64, 'utf8'))
+      }
+    } finally {
+      closeSync(rawReadFd)
+    }
+    writeAll(outFd, Buffer.from('"}\n', 'utf8'))
+    fsyncSync(outFd)
+    closeSync(outFd)
+    outFd = -1
+    renameSync(outTmp, options.outputFile)
+    try {
+      fsyncDirectory(dir)
+    } catch {
+      /* 平台不支持目录 fsync 时依赖 rename 原子性 */
+    }
+    const bytes = statSync(options.outputFile).size
+    return { manifest, bytes }
+  } finally {
+    if (rawFd >= 0) {
+      try {
+        closeSync(rawFd)
+      } catch {
+        /* ignore */
+      }
+    }
+    if (outFd >= 0) {
+      try {
+        closeSync(outFd)
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const tmp of [rawTmp, outTmp]) {
+      try {
+        if (existsSync(tmp)) unlinkSync(tmp)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 export function createEncryptedBackup(options: CreateBackupOptions): {
@@ -445,6 +544,38 @@ function parseHeader(raw: string): BackupHeader {
   return header as BackupHeader
 }
 
+function parseHeaderFromBuffer(raw: Buffer): {
+  header: BackupHeader
+  ciphertextSpan?: { start: number; end: number }
+} {
+  // 快速路径：从字节缓冲定位极大 ciphertext 字段，避免把整份归档先转成字符串
+  // 并 JSON.parse 出第二份大字符串；字段顺序与写出一致（ciphertext 最后）。
+  const marker = Buffer.from('"ciphertext":"', 'utf8')
+  const idx = raw.indexOf(marker)
+  if (idx >= 0) {
+    const valueStart = idx + marker.length
+    let end = raw.length - 1
+    const isSpace = (byte: number): boolean =>
+      byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d
+    while (end > valueStart && isSpace(raw[end]!)) end -= 1
+    if (raw[end] === 0x7d) {
+      let p = end - 1
+      while (p > valueStart && isSpace(raw[p]!)) p -= 1
+      if (raw[p] === 0x22) {
+        const prefix = raw.subarray(0, idx).toString('utf8').trimEnd()
+        const stripped = prefix.endsWith(',') ? prefix.slice(0, -1) : prefix
+        try {
+          const header = parseHeader(`${stripped},"ciphertext":""}`)
+          return { header, ciphertextSpan: { start: valueStart, end: p } }
+        } catch {
+          /* 落回完整解析以保持错误码语义 */
+        }
+      }
+    }
+  }
+  return { header: parseHeader(raw.toString('utf8')) }
+}
+
 function validatePathSet(paths: string[], limits: Required<BackupLimits>): void {
   if (paths.length > limits.maxFiles) {
     throw new BackupError(
@@ -495,8 +626,9 @@ export function readEncryptedBackup(
   limits?: BackupLimits,
 ): { manifest: BackupManifest; files: LegacyFileMap } {
   const maxLimits = resolvedLimits(limits)
-  const raw = readFileSync(backupFile, 'utf8')
-  const header = parseHeader(raw)
+  let rawBuffer: Buffer | null = readFileSync(backupFile)
+  const parsedHeader = parseHeaderFromBuffer(rawBuffer)
+  const header = parsedHeader.header
   const salt = Buffer.from(header.kdf.salt, 'base64')
   const iv = Buffer.from(header.cipher.iv, 'base64')
   const tag = Buffer.from(header.cipher.tag, 'base64')
@@ -504,15 +636,34 @@ export function readEncryptedBackup(
     throw new BackupError('FORMAT_UNSUPPORTED', '备份密码学参数长度无效')
   }
   const key = deriveKey(passphrase, salt, header.kdf.N, header.kdf.r, header.kdf.p)
-  let payloadText: string
+  let payloadText = ''
   try {
     const decipher = createDecipheriv('aes-256-gcm', key, iv)
     decipher.setAAD(backupAad(header.version, header.kdf))
     decipher.setAuthTag(tag)
-    payloadText = Buffer.concat([
-      decipher.update(Buffer.from(header.ciphertext, 'base64')),
-      decipher.final(),
-    ]).toString('utf8')
+    if (parsedHeader.ciphertextSpan) {
+      const span = parsedHeader.ciphertextSpan
+      const decoder = new StringDecoder('utf8')
+      const parts: string[] = []
+      const B64_CHUNK = 3 * 1024 * 1024
+      for (let off = span.start; off < span.end; off += B64_CHUNK) {
+        const end = Math.min(span.end, off + B64_CHUNK)
+        const b64 = rawBuffer.toString('ascii', off, end)
+        const out = decipher.update(Buffer.from(b64, 'base64'))
+        if (out.length > 0) parts.push(decoder.write(out))
+      }
+      const fin = decipher.final()
+      if (fin.length > 0) parts.push(decoder.write(fin))
+      parts.push(decoder.end())
+      payloadText = parts.join('')
+      rawBuffer = null
+    } else {
+      payloadText = Buffer.concat([
+        decipher.update(Buffer.from(header.ciphertext, 'base64')),
+        decipher.final(),
+      ]).toString('utf8')
+      rawBuffer = null
+    }
   } catch {
     throw new BackupError('CREDENTIAL_INVALID', '恢复凭据错误或备份文件已损坏，原数据未改动')
   }
@@ -525,6 +676,7 @@ export function readEncryptedBackup(
   } catch {
     throw new BackupError('INTEGRITY_FAILED', '备份内容校验失败')
   }
+  payloadText = ''
   const manifest = parsed.manifest
   if (
     !manifest ||

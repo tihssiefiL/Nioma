@@ -194,6 +194,7 @@ export interface KeyProviderOptions {
  */
 export class FileKeyProvider {
   private readonly dataDir: string
+  private readonly namespace: string
   private readonly keyring: SystemKeyring
   private readonly now: () => number
   private readonly randomId: () => string
@@ -216,6 +217,7 @@ export class FileKeyProvider {
     if (!/^[a-z0-9-]{1,32}$/.test(namespace)) {
       throw new Error('密钥命名空间名称无效')
     }
+    this.namespace = namespace
     const instanceFile = namespace === 'prototype' ? INSTANCE_FILE : `${namespace}-instance.json`
     const registryFile = namespace === 'prototype' ? KEY_REGISTRY_FILE : `${namespace}-keys.json`
     this.instancePath = join(this.dataDir, instanceFile)
@@ -334,6 +336,27 @@ export class FileKeyProvider {
       }
     }
     return { instanceFile, registryFile, keyCount }
+  }
+
+  /** 该提供器数据目录（密钥注册表与实例标识所在目录）。 */
+  get dataDirPath(): string {
+    return this.dataDir
+  }
+
+  /**
+   * 在另一个数据目录上创建共享同一系统钥匙串与命名空间的提供器。
+   * 恢复事务用它在 staging 目录生成新安装身份与密钥，提交后再由原
+   * provider 在目标目录读取同一份密钥状态（不复制源安装密钥）。
+   */
+  relocate(dataDir: string): FileKeyProvider {
+    return new FileKeyProvider({
+      dataDir,
+      keyring: this.keyring,
+      now: this.now,
+      randomId: this.randomId,
+      randomKey: this.randomKey,
+      namespace: this.namespace,
+    })
   }
 
   /** 只读探测实例标识，不创建新实例（用于打开已有目录前判断）。 */

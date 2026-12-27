@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
@@ -614,6 +614,8 @@ export interface SessionLogStorage {
   appendEvent(sessionId: string, event: unknown): void
   readThinking(sessionId: string, turnId: string): string | null
   writeThinking(sessionId: string, turnId: string, text: string): void
+  /** 可选：列出该会话已持久化思考旁路的 turnId（备份/恢复用）。 */
+  listThinkingTurnIds?(sessionId: string): string[]
   dirFor(sessionId: string): string
   /** 可选分页接口：按完整轮次边界读取最近 N 轮，不要求全量解密历史。 */
   readRecentTurns?(sessionId: string, limit: number, options?: ReadSessionOptions): SessionTurnsPage
@@ -1001,6 +1003,68 @@ export class SessionLog {
   deleteSession(sessionId: string): void {
     if (!this.storage?.deleteSession) return
     this.storage.deleteSession(sessionId)
+  }
+
+  /**
+   * 严格读取原始事件：损坏行不静默丢弃，返回明确状态供备份校验使用。
+   * missing 表示该会话从未写入事件日志（与空数组区分）。
+   */
+  readRawEventsStrict(
+    sessionId: string,
+  ):
+    | { kind: 'ok'; events: Array<Record<string, unknown>> }
+    | { kind: 'missing' }
+    | { kind: 'damaged'; damagedLines: number[]; totalLines: number } {
+    let text: string | null
+    if (this.storage) {
+      text = this.storage.readText(sessionId)
+    } else {
+      const path = this.pathFor(sessionId)
+      if (!existsSync(path)) return { kind: 'missing' }
+      text = readFileSync(path, 'utf8')
+    }
+    if (text === null) return { kind: 'missing' }
+    const events: Array<Record<string, unknown>> = []
+    const damagedLines: number[] = []
+    let lineNo = 0
+    for (const line of text.split('\n')) {
+      lineNo += 1
+      if (!line.trim()) continue
+      try {
+        const parsed = JSON.parse(line) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          events.push(parsed as Record<string, unknown>)
+        } else {
+          damagedLines.push(lineNo)
+        }
+      } catch {
+        damagedLines.push(lineNo)
+      }
+    }
+    if (damagedLines.length > 0) return { kind: 'damaged', damagedLines, totalLines: lineNo }
+    return { kind: 'ok', events }
+  }
+
+  /** 列出该会话已持久化的思考旁路 turnId（备份/恢复用）。 */
+  listThinkingTurnIds(sessionId: string): string[] {
+    if (this.storage?.listThinkingTurnIds) return this.storage.listThinkingTurnIds(sessionId)
+    const dir = join(this.sessionsDir, sessionId, 'thinking')
+    if (!existsSync(dir)) return []
+    return readdirSync(dir)
+      .filter((name) => name.endsWith('.md'))
+      .map((name) => name.slice(0, -3))
+      .sort()
+  }
+
+  /** 恢复时原样写回思考旁路（不重新生成、不截断）。 */
+  appendThinkingForRecovery(sessionId: string, turnId: string, text: string): void {
+    if (this.storage) {
+      this.storage.writeThinking(sessionId, turnId, text)
+      return
+    }
+    const path = this.thinkingPathFor(sessionId, turnId)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, text, 'utf8')
   }
 
   /**

@@ -822,6 +822,15 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
     this.thinkingStore(sessionId).writeFile(`${turnId}.md.enc`, Buffer.from(text, 'utf8'))
   }
 
+  listThinkingTurnIds(sessionId: string): string[] {
+    const dir = join(this.rootDir, sessionId, 'thinking-enc')
+    if (!existsSync(dir)) return []
+    return readdirSync(dir)
+      .filter((name) => name.endsWith('.md.enc'))
+      .map((name) => name.slice(0, -'.md.enc'.length))
+      .sort()
+  }
+
   dirFor(sessionId: string): string {
     return join(this.rootDir, sessionId)
   }
