@@ -8,6 +8,7 @@ import {
   readFileSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeSync,
 } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
@@ -39,7 +40,13 @@ export function writeFileAtomicDurable(
     const buffer = typeof data === 'string' ? Buffer.from(data, 'utf8') : data
     let offset = 0
     while (offset < buffer.length) {
-      offset += writeSync(fd, buffer, offset, buffer.length - offset)
+      const written = writeSync(fd, buffer, offset, buffer.length - offset)
+      if (!Number.isFinite(written) || written <= 0) {
+        const error = new Error('短写：writeSync 未写入任何字节') as NodeJS.ErrnoException
+        error.code = 'EIO'
+        throw error
+      }
+      offset += written
     }
     fsyncSync(fd)
     closeSync(fd)
@@ -53,6 +60,11 @@ export function writeFileAtomicDurable(
       } catch {
         /* ignore */
       }
+    }
+    try {
+      unlinkSync(tmp)
+    } catch {
+      /* 临时文件可能尚未创建；清理失败不覆盖原始错误 */
     }
     throw error
   }

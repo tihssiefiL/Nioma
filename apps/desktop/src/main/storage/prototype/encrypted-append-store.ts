@@ -473,18 +473,37 @@ export class EncryptedAppendLog {
 
   private resolveKey(kid: string): DataKey {
     const cached = this.keyCache.get(kid)
-    if (cached) return cached
+    if (cached) {
+      // 每次使用缓存 DEK 解密前重新确认系统钥匙串可用：系统重新锁定后
+      // 立即拒绝继续解密，不依赖“内存密钥自然失效”的假设。
+      this.provider.assertKeyringAvailable()
+      this.provider.assertKeyActive(this.purpose, kid)
+      return cached
+    }
     const key = this.provider.getKeyById(kid)
     this.keyCache.set(kid, key)
     return key
   }
 
   private keyForAppend(): DataKey {
-    if (this.activeKey) return this.activeKey
+    if (this.activeKey) {
+      this.provider.assertKeyringAvailable()
+      this.provider.assertKeyActive(this.purpose, this.activeKey.kid)
+      return this.activeKey
+    }
     const key = this.provider.getOrCreateKey(this.purpose, { create: true })
     this.activeKey = key
     this.keyCache.set(key.kid, key)
     return key
+  }
+
+  /**
+   * 主动锁定/会话结束：丢弃实例内缓存的 DEK 引用（不承诺覆盖 GC 前内存副本），
+   * 之后的操作必须重新经过 KeyProvider（并受钥匙串可用性与密钥有效性守卫约束）。
+   */
+  invalidateKeyCache(): void {
+    this.activeKey = null
+    this.keyCache.clear()
   }
 
   private ensureOpen(): void {
@@ -563,7 +582,11 @@ export class EncryptedAppendLog {
     const position = INDEX_HEADER_BYTES + entry.index * INDEX_ENTRY_BYTES
     let written = 0
     while (written < buf.length) {
-      written += writeSync(this.idxFd, buf, written, buf.length - written, position + written)
+      const n = writeSync(this.idxFd, buf, written, buf.length - written, position + written)
+      if (!Number.isFinite(n) || n <= 0) {
+        throw new AppendLogError('CORRUPT', '短写：索引写入未写入任何字节')
+      }
+      written += n
     }
   }
 
@@ -694,13 +717,33 @@ export class EncryptedAppendLog {
     // 加密后、真正写入前再确认一次所有权与文件位置，缩小检查与写入之间的窗口。
     this.assertWriteOwnership()
     const beforeIndexBytes = INDEX_HEADER_BYTES + this.count * INDEX_ENTRY_BYTES
-    let written = 0
-    while (written < frame.length) {
-      written += writeSync(this.mainFd, frame, written, frame.length - written, offset + written)
+    try {
+      let written = 0
+      while (written < frame.length) {
+        const n = writeSync(this.mainFd, frame, written, frame.length - written, offset + written)
+        if (!Number.isFinite(n) || n <= 0) {
+          throw new AppendLogError('CORRUPT', '短写：日志追加未写入任何字节')
+        }
+        written += n
+      }
+      if (this.syncMode === 'each') fsyncSync(this.mainFd)
+      this.writeIndexEntry({ offset, length: payload.length, index })
+      if (this.syncMode === 'each') fsyncSync(this.idxFd)
+    } catch (error) {
+      // 写入/fsync/索引任一步失败都不能把未确认记录留在可扫描位置：尽力回滚
+      // 本次帧与索引项；回滚也失败时保留原失败并明确抛错（由恢复流程处理）。
+      try {
+        ftruncateSync(this.mainFd, offset)
+        ftruncateSync(this.idxFd, beforeIndexBytes)
+        if (this.syncMode === 'each') {
+          fsyncSync(this.mainFd)
+          fsyncSync(this.idxFd)
+        }
+      } catch {
+        /* 回滚失败不掩盖原始错误 */
+      }
+      throw error
     }
-    if (this.syncMode === 'each') fsyncSync(this.mainFd)
-    this.writeIndexEntry({ offset, length: payload.length, index })
-    if (this.syncMode === 'each') fsyncSync(this.idxFd)
     this.mainBytes += frame.length
     this.count += 1
     try {
@@ -834,6 +877,7 @@ export class EncryptedAppendLog {
   close(): void {
     if (this.closed) return
     this.closed = true
+    this.invalidateKeyCache()
     const failures: string[] = []
     try {
       if (!this.readOnly && this.syncMode === 'close') {

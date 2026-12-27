@@ -1,13 +1,45 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type {
-  AnalysisProposal,
   AnalysisState,
   ExpertBrief,
   RetiredExpert,
 } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
+
+export type AnalysisReadResult =
+  | { kind: 'ok'; state: unknown }
+  | { kind: 'missing' }
+  | {
+      kind: 'error'
+      code: string
+      message: string
+      retryable: boolean
+      recoveryRequired: boolean
+    }
+
+export interface AnalysisPersistence {
+  read(sessionId: string): AnalysisReadResult
+  write(state: AnalysisState): void
+}
+
+export class AnalysisStoreError extends Error {
+  readonly code: string
+  readonly retryable: boolean
+  readonly recoveryRequired: boolean
+  constructor(
+    code: string,
+    message: string,
+    options: { retryable?: boolean; recoveryRequired?: boolean } = {},
+  ) {
+    super(message)
+    this.name = 'AnalysisStoreError'
+    this.code = code
+    this.retryable = options.retryable ?? false
+    this.recoveryRequired = options.recoveryRequired ?? false
+  }
+}
 
 function assertSessionId(sessionId: string): string {
   const trimmed = sessionId.trim()
@@ -16,6 +48,13 @@ function assertSessionId(sessionId: string): string {
     throw new Error('会话 ID 无效')
   }
   return trimmed
+}
+
+/** 校验解密后的分析状态文档形状；不符合时返回 null（由调用方按损坏处理）。 */
+export function isValidAnalysisDocument(value: unknown): value is AnalysisState {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const record = value as Partial<AnalysisState>
+  return typeof record.sessionId === 'string' && typeof record.stage === 'string'
 }
 
 /**
@@ -27,14 +66,23 @@ function assertSessionId(sessionId: string): string {
  * 既不会被新的会话读到，也不会出现在会话列表里。需要清整棵树的文件就另外做一次
  * 按目录的清理，不要指望会话删除顺手带走它。
  *
+ * 未注入加密持久化时保持既有明文行为（兼容旧数据、损坏当无记录）。
+ * 隔离加密实验注入 persistence 后：密钥不可用/数据损坏/读取失败一律显式抛错，
+ * 绝不返回空状态让上层重新初始化并覆盖已有数据。
+ *
  * 与 `SessionTaskStore` 刻意分开：那边是「这次对话做到第几步」的线性清单，
  * 这边是带版本、审批、提案与派发关系的编排状态，两者语义和生命周期都不同。
  */
 export class AnalysisStore {
   private readonly sessionsDir: string
+  private readonly persistence: AnalysisPersistence | null
 
-  constructor(sessionsDir: string = join(getConfigDir(), 'sessions')) {
+  constructor(
+    sessionsDir: string = join(getConfigDir(), 'sessions'),
+    options: { persistence?: AnalysisPersistence } = {},
+  ) {
     this.sessionsDir = sessionsDir
+    this.persistence = options.persistence ?? null
   }
 
   private pathFor(sessionId: string): string {
@@ -42,19 +90,52 @@ export class AnalysisStore {
   }
 
   get(sessionId: string): AnalysisState | undefined {
-    const file = this.pathFor(sessionId)
+    const id = assertSessionId(sessionId)
+    if (this.persistence) {
+      const result = this.persistence.read(id)
+      if (result.kind === 'missing') return undefined
+      if (result.kind === 'error') {
+        throw new AnalysisStoreError(result.code, result.message, {
+          retryable: result.retryable,
+          recoveryRequired: result.recoveryRequired,
+        })
+      }
+      if (!isValidAnalysisDocument(result.state)) {
+        throw new AnalysisStoreError('ANALYSIS_DATA_CORRUPT', '加密分析状态数据结构无效，拒绝按空状态覆盖', {
+          recoveryRequired: true,
+        })
+      }
+      return normalize(result.state)
+    }
+    const file = this.pathFor(id)
     if (!existsSync(file)) return undefined
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<AnalysisState>
       if (typeof parsed.sessionId !== 'string' || typeof parsed.stage !== 'string') return undefined
       return normalize(parsed as AnalysisState)
     } catch {
-      // 损坏时当作「没有记录」：界面会提示重新开始，而不是抛一个看不懂的错。
+      // 明文模式兼容旧行为：损坏时当作「没有记录」。
       return undefined
     }
   }
 
   save(state: AnalysisState): AnalysisState {
+    if (this.persistence) {
+      try {
+        this.persistence.write(state)
+      } catch (error) {
+        const code =
+          typeof (error as { code?: unknown } | null)?.code === 'string'
+            ? (error as { code: string }).code
+            : 'ANALYSIS_WRITE_FAILED'
+        const message = error instanceof Error ? error.message : String(error)
+        throw new AnalysisStoreError(code, `分析状态写入失败：${message}`, {
+          retryable: true,
+          recoveryRequired: false,
+        })
+      }
+      return state
+    }
     writeJsonFileAtomic(this.pathFor(state.sessionId), state)
     return state
   }

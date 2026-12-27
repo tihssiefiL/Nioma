@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto'
 import {
   appendFileSync,
   chmodSync,
@@ -6,11 +5,11 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  renameSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
+import { writeFileAtomicDurable } from './durable-fs.ts'
 import {
   decryptRecord,
   encryptRecord,
@@ -78,11 +77,9 @@ export class EncryptedStore {
 
   private writeEnvelope(relativePath: string, envelope: EncryptedEnvelope): void {
     const target = this.toPath(relativePath)
-    mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
-    const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-    writeFileSync(tmp, `${JSON.stringify(envelope)}\n`, { encoding: 'utf8', mode: 0o600 })
-    chmodSync(tmp, 0o600)
-    renameSync(tmp, target)
+    // 统一走带 fsync 的原子写入：临时文件写失败/fsync 失败/rename 失败都会
+    // 清理临时文件并抛错，原文件保持不变（密文临时文件也只在失败前短暂存在）。
+    writeFileAtomicDurable(target, `${JSON.stringify(envelope)}\n`, { mode: 0o600 })
   }
 
   writeJson(relativePath: string, value: unknown): void {
@@ -125,11 +122,7 @@ export class EncryptedStore {
       lines.push(JSON.stringify(envelope))
     })
     const target = this.toPath(relativePath)
-    mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
-    const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-    writeFileSync(tmp, `${lines.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 })
-    chmodSync(tmp, 0o600)
-    renameSync(tmp, target)
+    writeFileAtomicDurable(target, `${lines.join('\n')}\n`, { mode: 0o600 })
   }
 
   private jsonlContext(relativePath: string, index: number): EnvelopeContext {

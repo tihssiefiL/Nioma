@@ -333,9 +333,9 @@ describe('搜索索引 Worker 加密会话来源', () => {
     const before = engine.query({ query: 'DELTA_WORD', options: {}, sessions: [descriptor('s1')] })
     expect(before.hits.length).toBeGreaterThan(0)
     const beforeDocs = docCount()
-    // 密钥锁定：源读取失败，旧索引文档必须保留（不被误删），错误码可区分。
+    // 新内容在锁定前已加密写入；锁定后源读取必须失败并保留旧索引文档（错误码可区分）。
+    seedTurn(env, 's1', 't2', '解锁后恢复读取的新内容 EPSILON_WORD', '回答')
     env.keyring.setMode('locked')
-    seedTurn(env, 's1', 't2', '锁定期间的新内容 EPSILON_WORD', '回答')
     engine.touch(['s1'])
     drain(engine)
     expect(docCount()).toBe(beforeDocs)

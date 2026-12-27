@@ -19,6 +19,29 @@ import { writeJsonFileAtomic } from '../storage/safe-file'
 /** 输出流式追加时的落盘间隔：连续行不会每来一行就写一次盘。 */
 const FLUSH_DELAY_MS = 300
 
+export type ShellHistoryReadResult =
+  | { kind: 'ok'; value: unknown }
+  | { kind: 'missing' }
+  | { kind: 'error'; code: string; message: string; retryable: boolean; recoveryRequired: boolean }
+
+export interface ShellHistoryPersistence {
+  read(sessionId: string): ShellHistoryReadResult
+  write(sessionId: string, history: ShellHistory): void
+}
+
+export class ShellHistoryStoreError extends Error {
+  readonly code: string
+  readonly retryable: boolean
+  readonly recoveryRequired: boolean
+  constructor(code: string, message: string, options: { retryable?: boolean; recoveryRequired?: boolean } = {}) {
+    super(message)
+    this.name = 'ShellHistoryStoreError'
+    this.code = code
+    this.retryable = options.retryable ?? false
+    this.recoveryRequired = options.recoveryRequired ?? false
+  }
+}
+
 function assertSessionId(sessionId: string): string {
   const trimmed = sessionId.trim()
   // The id becomes a directory name: refuse anything that could escape it.
@@ -39,11 +62,22 @@ function assertSessionId(sessionId: string): string {
  */
 export class ShellHistoryStore {
   private readonly sessionsDir: string
+  private readonly persistence: ShellHistoryPersistence | null
   private readonly cache = new Map<string, ShellHistory>()
   private readonly timers = new Map<string, NodeJS.Timeout>()
+  private readonly lastWriteErrors = new Map<string, Error>()
 
-  constructor(sessionsDir: string = join(getConfigDir(), 'sessions')) {
+  constructor(
+    sessionsDir: string = join(getConfigDir(), 'sessions'),
+    options: { persistence?: ShellHistoryPersistence } = {},
+  ) {
     this.sessionsDir = sessionsDir
+    this.persistence = options.persistence ?? null
+  }
+
+  /** 加密模式下最近一次防抖落盘失败（显式可查询，不静默吞掉）。 */
+  lastWriteError(sessionId: string): Error | undefined {
+    return this.lastWriteErrors.get(sessionId)
   }
 
   private pathFor(sessionId: string): string {
@@ -136,7 +170,11 @@ export class ShellHistoryStore {
     if (existing) clearTimeout(existing)
     const timer = setTimeout(() => {
       this.timers.delete(sessionId)
-      this.write(sessionId)
+      try {
+        this.write(sessionId)
+      } catch {
+        // 错误已记录在 lastWriteErrors；下一次显式操作/flush 会再次显式抛错。
+      }
     }, FLUSH_DELAY_MS)
     // 主进程不需要这个计时器顶住事件循环。
     timer.unref?.()
@@ -151,20 +189,55 @@ export class ShellHistoryStore {
     }
     const history = this.cache.get(sessionId)
     if (!history) return
+    if (this.persistence) {
+      try {
+        this.persistence.write(sessionId, history)
+        this.lastWriteErrors.delete(sessionId)
+      } catch (error) {
+        const code =
+          typeof (error as { code?: unknown } | null)?.code === 'string'
+            ? (error as { code: string }).code
+            : 'SHELL_HISTORY_WRITE_FAILED'
+        const wrapped = new ShellHistoryStoreError(
+          code,
+          `执行记录写入失败：${error instanceof Error ? error.message : String(error)}`,
+          { retryable: true },
+        )
+        this.lastWriteErrors.set(sessionId, wrapped)
+        throw wrapped
+      }
+      return
+    }
     try {
       writeJsonFileAtomic(this.pathFor(sessionId), history)
     } catch {
-      // 落盘失败只影响重启后能否看到历史，不该打断正在跑的命令。
+      // 明文模式保持旧行为：落盘失败只影响重启后能否看到历史，不打断命令。
     }
   }
 
   private load(sessionId: string): ShellHistory {
+    if (this.persistence) {
+      const result = this.persistence.read(sessionId)
+      if (result.kind === 'missing') return emptyShellHistory(sessionId)
+      if (result.kind === 'error') {
+        throw new ShellHistoryStoreError(result.code, result.message, {
+          retryable: result.retryable,
+          recoveryRequired: result.recoveryRequired,
+        })
+      }
+      if (typeof result.value !== 'object' || result.value === null || !Array.isArray((result.value as { entries?: unknown }).entries)) {
+        throw new ShellHistoryStoreError('SHELL_HISTORY_CORRUPT', '加密执行记录结构无效，拒绝按空记录覆盖', {
+          recoveryRequired: true,
+        })
+      }
+      return normalize(sessionId, result.value)
+    }
     const file = this.pathFor(sessionId)
     if (!existsSync(file)) return emptyShellHistory(sessionId)
     try {
       return normalize(sessionId, JSON.parse(readFileSync(file, 'utf8')))
     } catch {
-      // 损坏时当作没有记录：界面会提示重新执行，而不是抛一个看不懂的错。
+      // 明文模式兼容旧行为：损坏时当作没有记录。
       return emptyShellHistory(sessionId)
     }
   }

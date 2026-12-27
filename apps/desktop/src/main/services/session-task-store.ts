@@ -6,6 +6,44 @@ import { isSessionTaskStatus } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 
+export interface SessionTaskStoreShape {
+  version: 1
+  items: SessionTaskItem[]
+}
+
+export type SessionTaskReadResult =
+  | { kind: 'ok'; value: unknown }
+  | { kind: 'missing' }
+  | {
+      kind: 'error'
+      code: string
+      message: string
+      retryable: boolean
+      recoveryRequired: boolean
+    }
+
+export interface SessionTaskPersistence {
+  read(sessionId: string): SessionTaskReadResult
+  write(sessionId: string, data: SessionTaskStoreShape): void
+}
+
+export class SessionTaskStoreError extends Error {
+  readonly code: string
+  readonly retryable: boolean
+  readonly recoveryRequired: boolean
+  constructor(
+    code: string,
+    message: string,
+    options: { retryable?: boolean; recoveryRequired?: boolean } = {},
+  ) {
+    super(message)
+    this.name = 'SessionTaskStoreError'
+    this.code = code
+    this.retryable = options.retryable ?? false
+    this.recoveryRequired = options.recoveryRequired ?? false
+  }
+}
+
 interface StoreShape {
   version: 1
   items: SessionTaskItem[]
@@ -29,6 +67,26 @@ function normalizeText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
 
+export function validateSessionTaskDocument(sessionId: string, value: unknown): SessionTaskItem[] | null {
+  if (typeof value !== 'object' || value === null) return null
+  const items = (value as Partial<StoreShape>).items
+  if (!Array.isArray(items)) return null
+  if (items.length > MAX_STEPS) return null
+  const result: SessionTaskItem[] = []
+  for (const item of items) {
+    if (
+      typeof item?.id !== 'string' ||
+      typeof item?.text !== 'string' ||
+      typeof item?.order !== 'number' ||
+      !isSessionTaskStatus(item?.status)
+    ) {
+      return null
+    }
+    result.push({ ...item, sessionId })
+  }
+  return result
+}
+
 /**
  * Session-scoped step plan for the conversation the user is currently in.
  *
@@ -38,13 +96,22 @@ function normalizeText(value: unknown): string {
  * them would push one-off execution steps into the long-lived project list.
  *
  * Files live beside the session's event log (`sessions/<id>/tasks.json`) so
- * deleting a session cleans its plan up without extra cascade logic.
+ * deleting a session cleans its plan up without extra cascade logic. In the
+ * isolated encryption experiment a persistence adapter stores the same document
+ * encrypted (no plaintext tasks.json or plaintext temp file is created), and
+ * read/write failures are reported explicitly instead of being treated as an
+ * empty plan that could overwrite damaged data.
  */
 export class SessionTaskStore {
   private readonly sessionsDir: string
+  private readonly persistence: SessionTaskPersistence | null
 
-  constructor(sessionsDir: string = join(getConfigDir(), 'sessions')) {
+  constructor(
+    sessionsDir: string = join(getConfigDir(), 'sessions'),
+    options: { persistence?: SessionTaskPersistence } = {},
+  ) {
     this.sessionsDir = sessionsDir
+    this.persistence = options.persistence ?? null
   }
 
   list(sessionId: string): SessionTaskItem[] {
@@ -58,6 +125,8 @@ export class SessionTaskStore {
    */
   plan(sessionId: string, steps: string[]): SessionTaskItem[] {
     const id = assertSessionId(sessionId)
+    // 加密模式下先确认已有计划可读，避免把损坏/密钥不可用的旧计划当成空计划覆盖。
+    if (this.persistence) this.load(id)
     const texts = steps
       .map(normalizeText)
       .filter((text) => text.length > 0)
@@ -179,7 +248,25 @@ export class SessionTaskStore {
   }
 
   private load(sessionId: string): SessionTaskItem[] {
-    const path = this.storePath(sessionId)
+    const id = assertSessionId(sessionId)
+    if (this.persistence) {
+      const result = this.persistence.read(id)
+      if (result.kind === 'missing') return []
+      if (result.kind === 'error') {
+        throw new SessionTaskStoreError(result.code, result.message, {
+          retryable: result.retryable,
+          recoveryRequired: result.recoveryRequired,
+        })
+      }
+      const items = validateSessionTaskDocument(id, result.value)
+      if (items === null) {
+        throw new SessionTaskStoreError('TASK_DATA_CORRUPT', '加密任务计划数据结构无效，拒绝按空计划覆盖', {
+          recoveryRequired: true,
+        })
+      }
+      return items
+    }
+    const path = this.storePath(id)
     if (!existsSync(path)) return []
 
     try {
@@ -195,16 +282,33 @@ export class SessionTaskStore {
             typeof item?.order === 'number' &&
             isSessionTaskStatus(item?.status),
         )
-        .map((item) => ({ ...item, sessionId }))
+        .map((item) => ({ ...item, sessionId: id }))
     } catch {
-      // A corrupt file must not brick the conversation; the plan is cheap to
-      // rebuild with task_plan, unlike the event log next to it.
+      // A corrupt plaintext file must not brick the conversation; the plan is
+      // cheap to rebuild with task_plan, unlike the event log next to it.
+      // (Encrypted mode never reaches this branch: it fails closed above.)
       return []
     }
   }
 
   private persist(sessionId: string, items: SessionTaskItem[]): void {
     const data: StoreShape = { version: 1, items }
+    if (this.persistence) {
+      try {
+        this.persistence.write(sessionId, data)
+      } catch (error) {
+        const code =
+          typeof (error as { code?: unknown } | null)?.code === 'string'
+            ? (error as { code: string }).code
+            : 'TASK_WRITE_FAILED'
+        const message = error instanceof Error ? error.message : String(error)
+        throw new SessionTaskStoreError(code, `任务计划写入失败：${message}`, {
+          retryable: true,
+          recoveryRequired: false,
+        })
+      }
+      return
+    }
     writeJsonFileAtomic(this.storePath(sessionId), data)
   }
 }

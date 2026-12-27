@@ -155,6 +155,9 @@ export interface EncryptedDataSignals {
   keyRegistry: boolean
   backups: boolean
   memory: boolean
+  tasks: boolean
+  analysis: boolean
+  spool: boolean
 }
 
 /** 探测加密根目录内是否已存在任何业务数据/初始化痕迹（不读取内容）。 */
@@ -174,14 +177,29 @@ export function detectEncryptedData(rootDir: string): EncryptedDataSignals {
   }
   const backups = nonEmptyDirEntry(join(rootDir, 'backups'))
   const memory = nonEmptyDirEntry(join(rootDir, 'memory'))
+  const tasks = nonEmptyDirEntry(join(rootDir, 'tasks'))
+  const analysis = nonEmptyDirEntry(join(rootDir, 'analysis'))
+  const spool = nonEmptyDirEntry(join(rootDir, 'spool'))
   return {
-    any: metaFiles || sessionData || generationMarkers || keyRegistry || backups || memory,
+    any:
+      metaFiles ||
+      sessionData ||
+      generationMarkers ||
+      keyRegistry ||
+      backups ||
+      memory ||
+      tasks ||
+      analysis ||
+      spool,
     metaFiles,
     sessionData,
     generationMarkers,
     keyRegistry,
     backups,
     memory,
+    tasks,
+    analysis,
+    spool,
   }
 }
 

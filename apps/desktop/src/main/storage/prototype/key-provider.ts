@@ -456,6 +456,34 @@ export class FileKeyProvider {
     return { kid, purpose, keyVersion, key }
   }
 
+  /**
+   * 密钥生命周期守卫：确认系统安全存储当前可用。
+   * 已缓存 DEK 的长期写实例在每次追加/提交前应调用，避免系统钥匙串重新锁定后
+   * 仍凭内存缓存继续读写；不可用时抛出明确的 KEY_UNAVAILABLE/KEY_DENIED。
+   */
+  assertKeyringAvailable(): void {
+    if (this.keyring.isAvailable()) return
+    // 由适配器给出精确原因（locked/unavailable/denied）。
+    this.keyring.wrap(Buffer.alloc(0), 'availability-probe')
+    throw new KeyError('KEY_UNAVAILABLE', '系统安全存储不可用')
+  }
+
+  /** 确认某个 kid 仍是该用途下未退役的有效密钥（防止已撤销密钥继续写入）。 */
+  assertKeyActive(purpose: string, kid: string): void {
+    const instanceId = this.instanceId
+    const registry = this.readRegistry()
+    if (!registry) throw new KeyError('KEY_MISSING', '密钥注册表不存在')
+    if (registry.instanceId !== instanceId) {
+      throw new KeyError('KEY_MISMATCH', '密钥注册表不属于当前安装实例')
+    }
+    const entry = registry.keys[kid]
+    if (!entry) throw new KeyError('KEY_MISSING', '找不到该密钥标识对应的密钥')
+    if (entry.retired) throw new KeyError('KEY_MISSING', '该密钥已退役，拒绝继续使用')
+    if (entry.purpose !== purpose) {
+      throw new KeyError('KEY_MISMATCH', '密钥用途与当前操作不一致')
+    }
+  }
+
   /** 按 kid 取密钥用于解密（不存在/已清理时报 KEY_MISSING，绝不新建）。 */
   getKeyById(kid: string): DataKey {
     const instanceId = this.instanceId

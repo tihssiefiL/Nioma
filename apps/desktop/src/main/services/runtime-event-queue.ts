@@ -115,6 +115,16 @@ export interface RuntimeEventQueueOptions {
   maxSpoolBytes?: number
   /** 进程启动标识：区分同进程重建队列与跨进程遗留 spool。 */
   bootId?: string
+  /**
+   * 加密实验模式下的 spool 编解码。提供后每行以加密信封落盘（t=2），
+   * 加密失败只退回有界内存溢出，绝不写入明文 spool，也不接受明文行。
+   */
+  spoolCipher?: RuntimeEventSpoolCipher | null
+}
+
+export interface RuntimeEventSpoolCipher {
+  encryptRecord(plaintext: string, context: { bootId: string; order: number }): unknown
+  decryptRecord(payload: unknown, context: { bootId: string; order: number }): string
 }
 
 export interface RuntimeEventPollResult {
@@ -171,6 +181,12 @@ interface ParsedSpool {
   totalBytes: number
 }
 
+interface ParsedBlock {
+  events: OrderedEvent[]
+  consumedBytes: number
+  blocked: boolean
+}
+
 interface PendingLine {
   line: string
   bytes: number
@@ -199,6 +215,7 @@ export class RuntimeEventQueue {
   private readonly lowEntries: number
   private readonly lowBytes: number
   private readonly spoolPath: string | null
+  private readonly spoolCipher: RuntimeEventSpoolCipher | null
   private readonly writeMode: 'sync' | 'async'
   private readonly maxMemorySpillBytes: number
   private readonly maxSpoolBytes: number
@@ -275,6 +292,7 @@ export class RuntimeEventQueue {
     this.lowEntries = Math.max(1, Math.floor(this.maxEntries * 0.75))
     this.lowBytes = Math.max(1024, Math.floor(this.maxBytes * 0.75))
     this.spoolPath = options.spoolPath ?? null
+    this.spoolCipher = options.spoolCipher ?? null
     this.writeMode = options.writeMode ?? 'sync'
     this.maxMemorySpillBytes = Math.max(16 * 1024, Math.floor(options.maxMemorySpillBytes ?? 8 * 1024 * 1024))
     this.maxSpoolBytes = Math.max(512, Math.floor(options.maxSpoolBytes ?? 64 * 1024 * 1024))
@@ -385,6 +403,14 @@ export class RuntimeEventQueue {
 
   private serializeLine(order: number, event: RuntimeEvent): string {
     // 每行带协议版本、进程 bootId 与队列全局序号，便于跨进程清理与有序归并。
+    if (this.spoolCipher) {
+      // t=2：事件正文只以加密信封出现；外层仅含非敏感 bootId/序号/信封元数据。
+      const envelope = this.spoolCipher.encryptRecord(JSON.stringify(event), {
+        bootId: this.bootId,
+        order,
+      })
+      return `${JSON.stringify({ t: 2, b: this.bootId, o: order, env: envelope })}\n`
+    }
     return `${JSON.stringify({ t: 1, b: this.bootId, o: order, e: event })}\n`
   }
 
@@ -394,7 +420,15 @@ export class RuntimeEventQueue {
       this.pushMemorySpill(order, event, bytes, critical)
       return
     }
-    const line = this.serializeLine(order, event)
+    let line: string
+    try {
+      line = this.serializeLine(order, event)
+    } catch {
+      // 加密失败（密钥不可用/锁定/包装失败）：退回有界内存溢出，绝不写明文行。
+      this.stats.spoolWriteFailures += 1
+      this.pushMemorySpill(order, event, bytes, critical)
+      return
+    }
     const lineBytes = Buffer.byteLength(line, 'utf8')
     if (this.diskBytes + lineBytes > this.maxSpoolBytes) {
       // 磁盘超过硬上限：明确降级到有界内存缓冲。
@@ -580,7 +614,7 @@ export class RuntimeEventQueue {
     text: string,
     baseOffset: number,
     watermark: number | null,
-  ): { events: OrderedEvent[]; consumedBytes: number } {
+  ): ParsedBlock {
     const events: OrderedEvent[] = []
     let consumedBytes = baseOffset
     let legacyIndex = 0
@@ -590,6 +624,11 @@ export class RuntimeEventQueue {
       this.stats.incompleteSpoolLines += 1
     }
     const limit = watermark ?? Number.POSITIVE_INFINITY
+    const failClosed = (): ParsedBlock => {
+      // 加密模式下任何无法解密/格式不符的行都不消费、不交付后续事件：
+      // 保留原文件等待密钥恢复或人工诊断，避免把关键事件静默丢弃。
+      return { events: [], consumedBytes: baseOffset, blocked: true }
+    }
     for (const line of lines) {
       const lineBytes = Buffer.byteLength(line, 'utf8') + 1
       if (line.trim() === '') {
@@ -604,9 +643,59 @@ export class RuntimeEventQueue {
         parsed = null
       }
       if (parsed === null) {
+        if (this.spoolCipher) {
+          this.stats.corruptSpoolLines += 1
+          return failClosed()
+        }
         this.stats.corruptSpoolLines += 1
         consumedBytes += lineBytes
         continue
+      }
+      if (parsed.t === 2) {
+        // 加密 spool 行：外层只信任 bootId/序号，正文由信封认证加密保护。
+        if (!this.spoolCipher) {
+          this.stats.corruptSpoolLines += 1
+          consumedBytes += lineBytes
+          continue
+        }
+        if (typeof parsed.b !== 'string' || typeof parsed.o !== 'number') {
+          this.stats.corruptSpoolLines += 1
+          return failClosed()
+        }
+        if (parsed.b !== this.bootId) {
+          // 旧进程遗留：无需解密即可安全清理，不误投递到新实例。
+          this.stats.staleSpoolEvents += 1
+          consumedBytes += lineBytes
+          continue
+        }
+        if (parsed.o > limit) {
+          // 水位之后的事件（本次 poll 开始后才写入磁盘）：保留给后续 poll。
+          break
+        }
+        try {
+          const plaintext = this.spoolCipher.decryptRecord(parsed.env, {
+            bootId: parsed.b,
+            order: parsed.o,
+          })
+          const event = JSON.parse(plaintext) as RuntimeEvent
+          if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
+            this.stats.corruptSpoolLines += 1
+            return failClosed()
+          }
+          events.push({ order: parsed.o, event, bytes: estimateBytes(event) })
+        } catch {
+          // 密钥不可用、密文被篡改或明文损坏：阻塞交付且不消费该行。
+          this.stats.corruptSpoolLines += 1
+          this.stats.spoolReadFailures += 1
+          return failClosed()
+        }
+        consumedBytes += lineBytes
+        continue
+      }
+      if (this.spoolCipher) {
+        // 加密模式下拒绝明文/旧格式行，绝不把明文事件当正常事件交付。
+        this.stats.corruptSpoolLines += 1
+        return failClosed()
       }
       if (
         parsed.t === 1 &&
@@ -644,7 +733,7 @@ export class RuntimeEventQueue {
       this.stats.corruptSpoolLines += 1
       consumedBytes += lineBytes
     }
-    return { events, consumedBytes }
+    return { events, consumedBytes, blocked: false }
   }
 
   private readSpoolSync(watermark: number | null = null): ParsedSpool {
@@ -677,6 +766,9 @@ export class RuntimeEventQueue {
       fd = null
       const text = Buffer.concat(chunks).toString('utf8')
       const parsed = this.parseSpoolBlock(text, this.spoolOffset, watermark)
+      if (parsed.blocked) {
+        return { ...empty, blocked: true }
+      }
       // 完整读取并解析后才更新偏移/尝试压缩；读取异常不会提前消费。
       this.spoolOffset = parsed.consumedBytes
       this.finishSpoolReadSync(size)
@@ -709,7 +801,7 @@ export class RuntimeEventQueue {
         return empty
       }
       const handle = await open(this.spoolPath, 'r')
-      let parsed: { events: OrderedEvent[]; consumedBytes: number }
+      let parsed: ParsedBlock
       let totalRead = 0
       try {
         const chunks: Buffer[] = []
@@ -727,6 +819,9 @@ export class RuntimeEventQueue {
         parsed = this.parseSpoolBlock(text, this.spoolOffset, watermark)
       } finally {
         await handle.close()
+      }
+      if (parsed.blocked) {
+        return { ...empty, blocked: true }
       }
       this.spoolOffset = parsed.consumedBytes
       await this.finishSpoolReadAsync(info.size)

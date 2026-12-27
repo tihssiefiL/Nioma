@@ -229,7 +229,13 @@ function tryCreateLockFile(lockPath: string, info: OwnershipLockInfo): string | 
       const payload = Buffer.from(JSON.stringify(info), 'utf8')
       let written = 0
       while (written < payload.length) {
-        written += writeSync(fd, payload, written, payload.length - written)
+        const n = writeSync(fd, payload, written, payload.length - written)
+        if (!Number.isFinite(n) || n <= 0) {
+          const error = new Error('短写：锁文件未写入任何字节') as NodeJS.ErrnoException
+          error.code = 'EIO'
+          throw error
+        }
+        written += n
       }
       fsyncSync(fd)
     } finally {

@@ -3,6 +3,20 @@ import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { ProjectSessionStore, type ProjectSessionStorePersistence } from '../services/project-session-store'
 import { MemoryStore, type MemoryPersistence } from '../services/memory-store'
+import { SessionTaskStore, type SessionTaskPersistence } from '../services/session-task-store'
+import { AnalysisStore, type AnalysisPersistence } from '../services/analysis-store'
+import {
+  ShellHistoryStore,
+  type ShellHistoryPersistence,
+} from '../services/shell-history-store'
+import {
+  createBlockedAnalysisPersistence,
+  createBlockedSessionTaskPersistence,
+  createBlockedShellHistoryPersistence,
+  createEncryptedAnalysisPersistence,
+  createEncryptedSessionTaskPersistence,
+  createEncryptedShellHistoryPersistence,
+} from './session-document-encryption'
 import {
   createBlockedMemoryPersistence,
   createEncryptedMemoryPersistence,
@@ -87,6 +101,12 @@ export interface EncryptedExperimentResolution {
   projectStoreFactory?: (configDir: string) => ProjectSessionStore
   memoryPersistence?: MemoryPersistence
   memoryStoreFactory?: (configDir: string) => MemoryStore
+  taskPersistence?: SessionTaskPersistence
+  taskStoreFactory?: () => SessionTaskStore
+  analysisPersistence?: AnalysisPersistence
+  analysisStoreFactory?: () => AnalysisStore
+  shellHistoryPersistence?: ShellHistoryPersistence
+  shellHistoryStoreFactory?: () => ShellHistoryStore
   /** 权威状态摘要（只含非敏感初始化信息）；用于启动决策与诊断。 */
   storageState?: ExperimentStorageStateSummary
 }
@@ -121,6 +141,12 @@ export interface EncryptedExperimentStorageBundle {
   projectStoreFactory: (configDir: string) => ProjectSessionStore
   memoryPersistence: MemoryPersistence
   memoryStoreFactory: (configDir: string) => MemoryStore
+  taskPersistence: SessionTaskPersistence
+  taskStoreFactory: () => SessionTaskStore
+  analysisPersistence: AnalysisPersistence
+  analysisStoreFactory: () => AnalysisStore
+  shellHistoryPersistence: ShellHistoryPersistence
+  shellHistoryStoreFactory: () => ShellHistoryStore
   getStateSummary: () => ExperimentStorageStateSummary
 }
 
@@ -347,6 +373,14 @@ export function createEncryptedExperimentStorage(
     provider,
     ...(options.now ? { now: options.now } : {}),
   })
+  const documentOptions = {
+    rootDir,
+    provider,
+    ...(options.now ? { now: options.now } : {}),
+  }
+  const taskPersistence = createEncryptedSessionTaskPersistence(documentOptions)
+  const analysisPersistence = createEncryptedAnalysisPersistence(documentOptions)
+  const shellHistoryPersistence = createEncryptedShellHistoryPersistence(documentOptions)
 
   return {
     rootDir,
@@ -365,6 +399,15 @@ export function createEncryptedExperimentStorage(
     memoryPersistence,
     memoryStoreFactory: (configDir: string) =>
       new MemoryStore(join(configDir, 'memory.json'), { persistence: memoryPersistence }),
+    taskPersistence,
+    taskStoreFactory: () =>
+      new SessionTaskStore(join(rootDir, 'tasks'), { persistence: taskPersistence }),
+    analysisPersistence,
+    analysisStoreFactory: () =>
+      new AnalysisStore(join(rootDir, 'analysis'), { persistence: analysisPersistence }),
+    shellHistoryPersistence,
+    shellHistoryStoreFactory: () =>
+      new ShellHistoryStore(join(rootDir, 'shell'), { persistence: shellHistoryPersistence }),
     getStateSummary,
   }
 }
@@ -443,6 +486,9 @@ function blockedResolution(
     code,
     assessment.retryable,
   )
+  const taskPersistence = createBlockedSessionTaskPersistence(assessment.reason)
+  const analysisPersistence = createBlockedAnalysisPersistence(assessment.reason)
+  const shellHistoryPersistence = createBlockedShellHistoryPersistence(assessment.reason)
   return {
     enabled: false,
     blocked: true,
@@ -461,6 +507,15 @@ function blockedResolution(
     memoryPersistence: blockedMemory,
     memoryStoreFactory: (configDir: string) =>
       new MemoryStore(join(configDir, 'memory.json'), { persistence: blockedMemory }),
+    taskPersistence,
+    taskStoreFactory: () =>
+      new SessionTaskStore(join(assessment.rootDir, 'tasks'), { persistence: taskPersistence }),
+    analysisPersistence,
+    analysisStoreFactory: () =>
+      new AnalysisStore(join(assessment.rootDir, 'analysis'), { persistence: analysisPersistence }),
+    shellHistoryPersistence,
+    shellHistoryStoreFactory: () =>
+      new ShellHistoryStore(join(assessment.rootDir, 'shell'), { persistence: shellHistoryPersistence }),
   }
 }
 
@@ -849,6 +904,12 @@ export function resolveEncryptedStorageExperiment(
     projectStoreFactory: bundle.projectStoreFactory,
     memoryPersistence: bundle.memoryPersistence,
     memoryStoreFactory: bundle.memoryStoreFactory,
+    taskPersistence: bundle.taskPersistence,
+    taskStoreFactory: bundle.taskStoreFactory,
+    analysisPersistence: bundle.analysisPersistence,
+    analysisStoreFactory: bundle.analysisStoreFactory,
+    shellHistoryPersistence: bundle.shellHistoryPersistence,
+    shellHistoryStoreFactory: bundle.shellHistoryStoreFactory,
     storageState: summary,
     storageMode: 'encrypted',
     startup: assessment,

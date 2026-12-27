@@ -155,6 +155,7 @@ import { resolveWorkspacePath } from './services/project-workspace'
 import { mediaKindFromMime, mediaKindFromPath, type UsageSource } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
 import { resolveEncryptedStorageExperiment } from './storage/encrypted-experiment'
+import { createRuntimeEventSpoolCipher } from './storage/runtime-spool-encryption'
 import { resolveChangeBackupStore } from './storage/change-backup'
 import { requestSerializedSingleInstanceLock } from './single-instance'
 import { RuntimeEventQueue } from './services/runtime-event-queue'
@@ -640,7 +641,11 @@ app.whenReady().then(() => {
   })
   const todoStore = new ProjectTodoStore()
   // 会话任务进度：跟会话目录走，删会话就一起没了；与项目待办刻意分开。
-  const taskStore = new SessionTaskStore()
+  // 隔离加密模式下走统一加密持久化（不产生明文 tasks.json），blocked 模式显式失败。
+  const taskStore =
+    useEncryptedStorage && encryptionExperiment.taskStoreFactory
+      ? encryptionExperiment.taskStoreFactory()
+      : new SessionTaskStore()
   const attachmentService = new AttachmentService()
   // 任务库与提示词模板：任务落在 todoStore 的扩展字段上，模板与独立资源各落一份。
   const libraryService = new LibraryService({
@@ -689,7 +694,10 @@ app.whenReady().then(() => {
   const analysisBudgetStore = new AnalysisBudgetStore()
   const analysisService = new AnalysisService({
     store: projectStore,
-    analysis: new AnalysisStore(),
+    analysis:
+      useEncryptedStorage && encryptionExperiment.analysisStoreFactory
+        ? encryptionExperiment.analysisStoreFactory()
+        : new AnalysisStore(),
     experts: expertStore,
     delegation,
     channels: channelService,
@@ -886,10 +894,23 @@ app.whenReady().then(() => {
   registerCredentialIpc(secretStore)
   registerChannelIpc(channelService)
   // 高并发事件队列：按会话合并增量 + 事件数/字节双上限 + 溢出落盘（不静默丢事件）。
+  // 隔离加密实验：溢出 spool 使用既有信封加密，文件放在加密根目录；
+  // 启动门禁 blocked 时不落盘（只走有界内存），绝不在加密模式下写明文 spool。
+  const spoolCipher =
+    encryptedStorageMode === 'encrypted' && encryptionExperiment.provider
+      ? createRuntimeEventSpoolCipher(encryptionExperiment.provider)
+      : null
+  const spoolPath =
+    encryptedStorageMode === 'encrypted' && encryptionExperiment.rootDir
+      ? join(encryptionExperiment.rootDir, 'spool', 'events.spool.enc')
+      : encryptedStorageMode === 'plaintext'
+        ? join(app.getPath('userData'), 'runtime-event-spool', 'events.jsonl')
+        : null
   const agentEvents = new RuntimeEventQueue({
     limit: 2048,
     byteLimit: 4 * 1024 * 1024,
-    spoolPath: join(app.getPath('userData'), 'runtime-event-spool', 'events.jsonl'),
+    spoolPath,
+    ...(spoolCipher ? { spoolCipher } : {}),
     // 生产用异步批量落盘，避免每条溢出事件同步写盘；读取分块进行。
     writeMode: 'async',
   })
@@ -913,7 +934,10 @@ app.whenReady().then(() => {
    * 刻意不进 `agentEvents`：那份队列由渲染层 150ms 轮询拖走，把逐行输出塞进去
    * 会让轮询变成拉日志。这里直接推送 + 单独存一份有界快照，打开面板时能补历史。
    */
-  const shellHistory = new ShellHistoryStore()
+  const shellHistory =
+    useEncryptedStorage && encryptionExperiment.shellHistoryStoreFactory
+      ? encryptionExperiment.shellHistoryStoreFactory()
+      : new ShellHistoryStore()
   // 退出前把防抖中的输出刷出去：最后几百毫秒的日志不该丢。
   app.on('will-quit', () => shellHistory.dispose())
   // 退出时收尾事件队列：丢弃未落盘缓冲并清理 spool 文件，不遗留半截明文事件。
