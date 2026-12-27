@@ -60,6 +60,12 @@ import {
   type ConsistentSnapshotHandle,
 } from './prototype/snapshot-coordinator.ts'
 import { StorageWriteLockError } from './prototype/write-coordinator.ts'
+import { createEncryptedFileStorage } from './protected-file-storage.ts'
+import {
+  iterateChangeBackupChunksAt,
+  readChangeBackupBufferAt,
+  writeChangeBackupFileAt,
+} from './change-backup.ts'
 
 /**
  * 加密实验目录的跨安装备份/恢复（第二十三轮）。
@@ -510,30 +516,14 @@ function collectPiTranscripts(
 function collectChangeBackups(
   rootDir: string,
   provider: FileKeyProvider,
-  add: (path: string, read: () => Buffer) => { bytes: number; sha256: string },
+  addStream: (
+    path: string,
+    openChunks: () => Iterable<Buffer>,
+  ) => { bytes: number; sha256: string },
 ): RecoveryManifestChangeBackup[] {
   const base = join(rootDir, 'change-backups')
   if (!existsSync(base)) return []
   const result: RecoveryManifestChangeBackup[] = []
-  const readFile = (dir: string, name: string): Buffer => {
-    const store = new EncryptedStore({ dir, provider, purpose: 'change-backups' })
-    let data: Buffer | null
-    try {
-      data = store.readFileOrNull(name)
-    } catch (error) {
-      if (error instanceof KeyError) {
-        throw new BackupError('KEY_UNAVAILABLE', `读取变更备份失败：${error.code}`)
-      }
-      throw new BackupError(
-        'DATA_INVALID',
-        `变更备份密文不可读：${error instanceof Error ? error.name : 'unknown'}`,
-      )
-    }
-    if (data === null) {
-      throw new BackupError('DATA_INVALID', '变更备份密文缺失')
-    }
-    return data
-  }
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name)
@@ -546,7 +536,28 @@ function collectChangeBackups(
       const rel = relative(base, full).split(sep).join('/')
       validateStoreRel(rel)
       const path = `change-backups/${rel}`
-      add(path, () => readFile(dir, entry.name))
+      // 变更备份可能是分块密文（大文件流式）或旧版整信封格式：统一按块迭代读取，
+      // 不在导出第一遍把单个超大备份整体读进内存。
+      addStream(path, () =>
+        (function* () {
+          try {
+            yield* iterateChangeBackupChunksAt({
+              rootDir,
+              provider,
+              storedPath: full,
+            })
+          } catch (error) {
+            if (error instanceof KeyError) {
+              throw new BackupError('KEY_UNAVAILABLE', `读取变更备份失败：${error.code}`)
+            }
+            if (error instanceof BackupError) throw error
+            throw new BackupError(
+              'DATA_INVALID',
+              `变更备份密文不可读：${error instanceof Error ? error.message : 'unknown'}`,
+            )
+          }
+        })(),
+      )
       result.push({ path, bytes: 0, sha256: '' })
     }
   }
@@ -911,7 +922,7 @@ function collectSnapshot(
 
   // Pi transcript 与文件撤销备份（惰性读取）
   const piTranscripts = collectPiTranscripts(rootDir, provider, now, sessions, add)
-  const changeBackups = collectChangeBackups(rootDir, provider, add)
+  const changeBackups = collectChangeBackups(rootDir, provider, addStream)
 
   // 回填 Pi transcript / 变更备份的字节数与摘要（由 entries 映射）
   const byPath = new Map(entries.map((e) => [e.path, e]))
@@ -2147,7 +2158,6 @@ function restoreArchiveEntriesToStaging(
     provider: stagingProvider,
     now,
   })
-  const changeStoreCache = new Map<string, EncryptedStore>()
   const attachmentMetaParsed = new Map<
     string,
     { items: Array<{ id: string; size: number; kind: string; source: string }> }
@@ -2324,14 +2334,22 @@ function restoreArchiveEntriesToStaging(
     if (path.startsWith('change-backups/')) {
       const rel = path.slice('change-backups/'.length)
       const full = join(stagingDir, 'change-backups', ...rel.split('/'))
-      const dir = dirname(full)
-      mkdirSync(dir, { recursive: true, mode: 0o700 })
-      let store = changeStoreCache.get(dir)
-      if (!store) {
-        store = new EncryptedStore({ dir, provider: stagingProvider, purpose: 'change-backups' })
-        changeStoreCache.set(dir, store)
+      mkdirSync(dirname(full), { recursive: true, mode: 0o700 })
+      if (rel === 'journal.json' || rel.endsWith('/journal.json')) {
+        const legacyStore = new EncryptedStore({
+          dir: dirname(full),
+          provider: stagingProvider,
+          purpose: 'change-backups',
+        })
+        legacyStore.writeFile(basename(full), data)
+      } else {
+        writeChangeBackupFileAt({
+          rootDir: stagingDir,
+          provider: stagingProvider,
+          targetPath: full,
+          content: data,
+        })
       }
-      store.writeFile(basename(full), data)
       return
     }
     throw new BackupError('DATA_INVALID', `归档包含未识别的业务文件路径：${path}`)
@@ -2370,6 +2388,30 @@ function restoreArchiveEntriesToStaging(
             const rel = validateStoreRel(storeMatch[2]!)
             const sink = stores[area].createBlobSink(rel)
             blobSinkState.current = { kind: 'store', sessionId: area, attachmentId: rel, sink }
+            chunks = null
+            return
+          }
+          if (path.startsWith('change-backups/')) {
+            const rel = validateStoreRel(path.slice('change-backups/'.length))
+            if (rel === 'journal.json' || rel.endsWith('/journal.json')) {
+              chunks = []
+              return
+            }
+            const full = join(stagingDir, 'change-backups', ...rel.split('/'))
+            const dir = dirname(full)
+            mkdirSync(dir, { recursive: true, mode: 0o700 })
+            const sink = createEncryptedFileStorage({
+              rootDir: stagingDir,
+              dir,
+              provider: stagingProvider,
+              purpose: 'change-backups',
+            }).createBlobSink(basename(full))
+            blobSinkState.current = {
+              kind: 'store',
+              sessionId: 'change-backups',
+              attachmentId: rel,
+              sink,
+            }
             chunks = null
             return
           }
@@ -2839,8 +2881,18 @@ function verifyRestoredInstallation(
       if (!existsSync(full)) {
         throw new BackupError('INTEGRITY_FAILED', '恢复后缺少文件撤销备份')
       }
-      const store = new EncryptedStore({ dir: dirname(full), provider, purpose: 'change-backups' })
-      const actual = store.readFileOrNull(basename(full))
+      let actual: Buffer | null
+      try {
+        actual = readChangeBackupBufferAt({ rootDir, provider, storedPath: full })
+      } catch (error) {
+        if (error instanceof KeyError) {
+          throw new BackupError('KEY_UNAVAILABLE', '恢复后文件撤销备份密钥不可用')
+        }
+        throw new BackupError(
+          'INTEGRITY_FAILED',
+          `恢复后文件撤销备份不可读：${error instanceof Error ? error.message : 'unknown'}`,
+        )
+      }
       if (
         actual === null ||
         actual.length !== expected.bytes ||
@@ -3171,6 +3223,55 @@ function writeRestoreFailureEvidence(
     fsyncDirectory(dirname(path))
   } catch {
     /* ignore */
+  }
+}
+
+export interface ExperimentRecoveryInspectionOptions {
+  archiveFile: string
+  passphrase: string
+  limits?: { maxFiles?: number; maxTotalBytes?: number }
+}
+
+export interface ExperimentRecoveryInspection {
+  formatVersion: number
+  storageSchemaVersion: number
+  createdAt: number
+  sourceInstanceId: string
+  fileCount: number
+  totalBytes: number
+  sessions: string[]
+  attachments: number
+  piTranscripts: number
+  changeBackups: number
+  dataCategories: RecoveryManifest['dataCategories']
+  verified: true
+}
+
+/**
+ * 只读检查恢复材料：验证口令、归档完整性、manifest 与文件哈希，不写入任何位置。
+ * 读取恢复材料信息（恢复范围/会话/附件数量）时使用，不把业务正文留在内存。
+ */
+export function inspectExperimentRecoveryArchive(
+  options: ExperimentRecoveryInspectionOptions,
+): ExperimentRecoveryInspection {
+  const plan = scanRecoveryArchivePlan(
+    resolve(options.archiveFile),
+    options.passphrase,
+    options.limits,
+  )
+  return {
+    formatVersion: plan.manifest.version,
+    storageSchemaVersion: plan.manifest.storageSchemaVersion,
+    createdAt: plan.manifest.createdAt,
+    sourceInstanceId: plan.manifest.sourceInstanceId,
+    fileCount: plan.manifest.fileCount,
+    totalBytes: plan.manifest.totalBytes,
+    sessions: [...plan.manifest.sessions],
+    attachments: plan.manifest.attachments.length,
+    piTranscripts: plan.manifest.piTranscripts.length,
+    changeBackups: plan.manifest.changeBackups.length,
+    dataCategories: plan.manifest.dataCategories,
+    verified: true,
   }
 }
 

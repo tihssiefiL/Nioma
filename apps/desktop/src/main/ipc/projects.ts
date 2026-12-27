@@ -16,7 +16,7 @@ import {
   setLinkedRootMode,
 } from '../services/project-workspace'
 import { openInFileManager } from '../services/file-manager'
-import { workspaceRootOf } from '../services/workspace-authorization'
+import { assertWorkspaceReadable, workspaceRootOf } from '../services/workspace-authorization'
 import type { ProjectSessionStore, ProjectRecord } from '../services/project-session-store'
 
 /** 选中的位置一次有效 15 分钟：够用户慢慢想名字，又不至于长期留着一个可写位置。 */
@@ -100,16 +100,29 @@ export function registerProjectIpc(
   // 重新绑定 / 重新授权：只在当前安装由用户明确动作触发；取消不改变待授权状态。
   ipcMain.handle(PROJECT_IPC.REBIND_WORKSPACE, (_event, id: unknown, input: unknown) => {
     const project = requireProject(id)
-    if (project.workspaceBinding?.status !== 'requires-rebind') {
-      throw new Error('当前项目工作区已绑定；重新绑定仅用于跨安装恢复后的待授权项目')
-    }
     if (typeof input !== 'object' || input === null) throw new Error('参数错误')
     const raw = input as { token?: unknown; useOriginal?: unknown; mode?: unknown }
     if (raw.mode !== 'read' && raw.mode !== 'write') throw new Error('无效的权限参数')
+    const pending = project.workspaceBinding?.status === 'requires-rebind'
+    const upgradeReadToWrite =
+      !pending &&
+      project.workspaceBinding?.status === 'active' &&
+      project.workspaceBinding?.rootMode === 'read' &&
+      raw.mode === 'write' &&
+      raw.useOriginal === true
+    if (!pending && !upgradeReadToWrite) {
+      throw new Error(
+        project.workspaceBinding?.rootMode === 'read'
+          ? '当前项目工作区为只读授权；重新授予读写请显式使用原目录升级权限'
+          : '当前项目工作区已绑定；重新绑定仅用于跨安装恢复后的待授权项目',
+      )
+    }
     prunePickedParents()
     let candidate: string
     if (raw.useOriginal === true) {
-      candidate = project.workspaceBinding?.originalRoot ?? project.root
+      candidate = pending
+        ? (project.workspaceBinding?.originalRoot ?? project.root)
+        : (project.workspaceBinding?.boundRoot ?? project.root)
     } else {
       if (typeof raw.token !== 'string' || !raw.token) {
         throw new Error('已取消重新绑定或未选择目录')
@@ -213,6 +226,7 @@ export function registerProjectIpc(
     if (typeof id !== 'string') throw new Error('参数错误')
     const project = store.getProject(id)
     if (!project) throw new Error('项目不存在')
+    assertWorkspaceReadable(project, '打开项目目录')
     await openInFileManager(workspaceRootOf(project))
     return true
   })

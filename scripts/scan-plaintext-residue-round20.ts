@@ -532,6 +532,10 @@ async function main(): Promise<void> {
   harness.env.NIOMA_ENCRYPTION_EXPERIMENT = '1'
   harness.env.NIOMA_ENCRYPTION_EXPERIMENT_MODE = 'isolated-test'
   harness.env.NIOMA_ENCRYPTION_EXPERIMENT_TEST_KEY = testKey
+  // 第二十六轮：明文历史未迁移时不会静默创建加密权威；本脚本模拟全新加密安装，
+  // 清掉 harness 预置的明文元数据后再初始化。
+  rmSync(join(harness.home, 'projects.json'), { force: true })
+  rmSync(join(harness.home, 'sessions'), { recursive: true, force: true })
   mkdirSync(join(harness.home, 'pi'), { recursive: true })
   writeFileSync(
     join(harness.home, 'pi', 'settings.json'),

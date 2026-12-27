@@ -848,3 +848,29 @@ export type {
   BackupTaskStartInput,
   BackupTaskTestInfo,
 } from './backup-task'
+
+export {
+  DATA_SECURITY_IPC,
+  isWeakBackupPassphrase,
+} from './data-security'
+export type {
+  DataSecurityStorageMode,
+  DataSecurityCapabilityId,
+  DataSecurityCapability,
+  SystemKeyringHealthState,
+  DataSecurityKeyringStatus,
+  DataSecurityLastBackup,
+  DataSecurityMissionStep,
+  DataSecurityMigrationSummary,
+  DataSecurityChecks,
+  DataSecurityStatus,
+  DataSecurityTaskSnapshot,
+  DataSecurityBackupStartInput,
+  DataSecurityRestoreStartInput,
+  DataSecurityRestoreInspectInput,
+  DataSecurityInspection,
+  DataSecurityMigrationPreflight,
+  DataSecurityMigrationStartInput,
+  DataSecurityMigrationProgressEvent,
+  DataSecurityDiagnostics,
+} from './data-security'

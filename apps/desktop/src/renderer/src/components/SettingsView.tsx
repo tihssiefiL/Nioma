@@ -32,6 +32,7 @@ import { TerminalLogsPanel } from './TerminalLogsPanel'
 import { EnvironmentPanel } from './EnvironmentPanel'
 import { UiKitPreview } from './UiKitPreview'
 import { AboutPanel } from './AboutPanel'
+import { DataSecurityPanel } from './DataSecurityPanel'
 
 type Section = SettingsSection
 
@@ -80,6 +81,7 @@ const SECTION_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: 
       { id: 'environment', label: '环境检查' },
       { id: 'logs', label: '日志管理' },
       { id: 'diagnostics', label: '诊断' },
+      { id: 'data-security', label: '数据与安全' },
       { id: 'ui', label: '界面组件' },
       { id: 'about', label: '关于' },
     ],
@@ -210,6 +212,7 @@ export function SettingsView({ onBack }: SettingsViewProps): React.JSX.Element {
           {section === 'environment' ? <EnvironmentPanel /> : null}
           {section === 'logs' ? <TerminalLogsPanel /> : null}
           {section === 'diagnostics' ? <DiagnosticsPanel /> : null}
+          {section === 'data-security' ? <DataSecurityPanel /> : null}
           {section === 'ui' && import.meta.env.DEV ? <UiKitPreview /> : null}
         </div>
       </div>

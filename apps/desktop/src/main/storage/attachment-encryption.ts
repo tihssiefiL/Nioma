@@ -52,6 +52,7 @@ function mapError(error: unknown): ProtectedStorageError {
  */
 export function createAttachmentPersistence(storage: ProtectedFileStorage): AttachmentPersistence {
   return {
+    rootDir: storage.rootDir,
     readMetadata(sessionId: string): AttachmentMetadataReadResult {
       try {
         const value = storage.readJsonOrNull<AttachmentStoreShape>(metaPath(sessionId))

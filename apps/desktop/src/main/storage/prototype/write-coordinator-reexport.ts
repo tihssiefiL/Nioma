@@ -8,4 +8,5 @@ export {
   setStorageCoordinationTestHooks,
   withRootWriteLock,
   withStorageWriteTransaction,
+  withStorageTransactionAt,
 } from './write-coordinator.ts'

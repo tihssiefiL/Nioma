@@ -18,7 +18,7 @@ import type { PluginManager } from '../services/plugins/plugin-manager'
 import { discoverProjectPlugins, type DiscoverProject } from '../services/plugins/discover'
 import { clonePluginArchiveToProject } from '../services/plugins/clone'
 import {
-  assertWorkspaceActive,
+  assertWorkspaceWritable,
   isWorkspacePending,
   workspaceRootOf,
 } from '../services/workspace-authorization'
@@ -184,7 +184,8 @@ export function registerPluginIpc(manager: PluginManager, options: PluginIpcOpti
     if (typeof input.projectId !== 'string' || !input.projectId) throw new Error('项目 ID 无效')
     const project = options.listProjects?.().find((item) => item.id === input.projectId)
     if (!project) throw new Error('项目不存在，请刷新项目列表')
-    assertWorkspaceActive(project as never, '复制插件到项目')
+    // 复制插件会写入项目 plugins/ 目录：必须取得项目根写授权（只读项目拒绝）。
+    assertWorkspaceWritable(project as never, '复制插件到项目')
     const payload: PluginCloneInput = { id: input.id, projectId: project.id }
     const { data } = manager.exportArchive(payload.id)
     const takenIds = manager.list().plugins.map((item) => item.manifest.id)

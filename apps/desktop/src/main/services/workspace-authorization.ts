@@ -54,6 +54,165 @@ export function assertWorkspaceActive(
   )
 }
 
+export type WorkspacePermission = 'read' | 'write'
+
+export type WorkspaceLinkAuthorizationState =
+  | 'authorized-read'
+  | 'authorized-write'
+  | 'pending'
+  | 'missing'
+
+export interface WorkspaceAuthorizationSnapshot {
+  /** 项目根是否处于当前安装的 active 绑定。 */
+  bound: boolean
+  /** 跨安装恢复后待重新绑定/授权。 */
+  pending: boolean
+  /** 项目根是否可读。 */
+  readable: boolean
+  /** 项目根是否可写。 */
+  writable: boolean
+  /** 当前安装可见的项目根（pending 时可能为历史原始路径）。 */
+  root: string
+  /** 项目根授权档位。 */
+  rootMode: LinkedRootMode
+  /** 项目根目录是否真实存在且为目录。 */
+  rootAvailable: boolean
+}
+
+/**
+ * 统一授权判定：所有业务入口都从这里回答「是否已绑定 / 是否可读 / 是否可写」，
+ * 不复用相邻模块各自拼装的布尔判断。
+ */
+export function workspaceAuthorization(
+  project: WorkspaceAuthorityProject,
+): WorkspaceAuthorizationSnapshot {
+  const binding = project.workspaceBinding
+  const pending = isWorkspacePending(project)
+  const bound = !pending && Boolean(binding?.status === 'active' || binding === undefined)
+  const root = workspaceRootOf(project)
+  const rootMode = workspaceRootModeOf(project)
+  let rootAvailable = false
+  if (bound && root) {
+    try {
+      rootAvailable = existsSync(root) && lstatSync(root).isDirectory()
+    } catch {
+      rootAvailable = false
+    }
+  }
+  return {
+    bound,
+    pending,
+    readable: bound && rootAvailable,
+    writable: bound && rootAvailable && rootMode === 'write',
+    root,
+    rootMode,
+    rootAvailable,
+  }
+}
+
+export function isWorkspaceBound(project: WorkspaceAuthorityProject): boolean {
+  return workspaceAuthorization(project).bound
+}
+
+export function canReadWorkspace(project: WorkspaceAuthorityProject): boolean {
+  return workspaceAuthorization(project).readable
+}
+
+export function canWriteWorkspace(project: WorkspaceAuthorityProject): boolean {
+  return workspaceAuthorization(project).writable
+}
+
+/** 需要读取工作区时的统一断言。 */
+export function assertWorkspaceReadable(
+  project: WorkspaceAuthorityProject,
+  action?: string,
+): void {
+  assertWorkspaceActive(project, action)
+  const auth = workspaceAuthorization(project)
+  if (!auth.rootAvailable) {
+    throw new Error(
+      describeError(
+        'WORKSPACE_DIR_MISSING',
+        action ? `无法${action}：项目目录不存在` : undefined,
+      ),
+    )
+  }
+}
+
+/** 需要修改工作区（或执行会产生工作区副作用的操作）时的统一断言。 */
+export function assertWorkspaceWritable(
+  project: WorkspaceAuthorityProject,
+  action?: string,
+): void {
+  assertWorkspaceActive(project, action)
+  const auth = workspaceAuthorization(project)
+  if (auth.rootMode !== 'write') {
+    throw new Error(
+      describeError(
+        'WORKSPACE_READ_ONLY',
+        action ? `无法${action}：项目工作区当前为只读授权` : undefined,
+      ),
+    )
+  }
+  if (!auth.rootAvailable) {
+    throw new Error(
+      describeError(
+        'WORKSPACE_DIR_MISSING',
+        action ? `无法${action}：项目目录不存在` : undefined,
+      ),
+    )
+  }
+}
+
+/** 单条外部引用在给定权限需求下的统一授权判定。 */
+export function isWorkspacePathAllowed(
+  project: WorkspaceAuthorityProject,
+  path: string,
+  need: WorkspacePermission,
+): boolean {
+  const auth = workspaceAuthorization(project)
+  if (!auth.readable) return false
+  const root = auth.root
+  if (!root) return false
+  let insideRoot = false
+  let insideLink: ProjectLinkedRoot | undefined
+  try {
+    const real = toReal(path)
+    insideRoot = isInsideBase(real, toReal(root))
+    if (!insideRoot) {
+      insideLink = effectiveLinkedRoots(project).find((link) => {
+        try {
+          return isInsideBase(real, toReal(link.path))
+        } catch {
+          return false
+        }
+      })
+    }
+  } catch {
+    return false
+  }
+  if (insideRoot) return need === 'read' || auth.rootMode === 'write'
+  if (!insideLink) return false
+  if (need === 'read') return true
+  return insideLink.mode === 'write'
+}
+
+/** 外部引用的授权状态（含待授权/不存在）。 */
+export function linkedRootAuthorizationState(
+  project: WorkspaceAuthorityProject,
+  linkId: string,
+): WorkspaceLinkAuthorizationState {
+  const link = (project.linkedRoots ?? []).find((item) => item.id === linkId)
+  if (!link) return 'missing'
+  if (
+    isWorkspacePending(project) ||
+    !isLinkedRootAuthorized(link, project.workspaceBinding)
+  ) {
+    return 'pending'
+  }
+  return link.mode === 'write' ? 'authorized-write' : 'authorized-read'
+}
+
 /** 一条外部引用在当前安装是否有效（已明确授权且安装实例匹配）。 */
 export function isLinkedRootAuthorized(
   link: ProjectLinkedRoot,

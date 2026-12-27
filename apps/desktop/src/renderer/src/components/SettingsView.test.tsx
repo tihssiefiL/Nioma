@@ -89,6 +89,7 @@ describe('buildSectionGroups', () => {
       'environment',
       'logs',
       'diagnostics',
+      'data-security',
       'about',
     ])
     const dev = buildSectionGroups(true)

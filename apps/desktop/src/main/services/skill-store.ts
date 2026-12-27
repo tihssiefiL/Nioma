@@ -25,6 +25,7 @@ import type {
 import { describeError } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 import type { ProtectedFileStorage } from '../storage/protected-file-storage'
+import { withStorageTransactionAt } from '../storage/prototype/write-coordinator'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 
 export interface SkillUsage {
@@ -530,7 +531,23 @@ export class SkillStore {
    * `resources` 缺省 = 单 md 安装：只替换 SKILL.md，保留目录内已有资源；
    * `resources` 给出（含空数组）= 整目录安装（zip）：暂存目录写全量后原子替换。
    */
+  private withTx<T>(label: string, fn: () => T): T {
+    if (!this.storage) return fn()
+    return withStorageTransactionAt(join(this.storage.rootDir, '.skill-tx-anchor'), label, fn)
+  }
+
   installUserSkill(
+    name: string,
+    content: string,
+    opts: { global?: boolean; category?: string; tags?: string[] } = {},
+    resources?: Array<{ path: string; data: Uint8Array }>,
+  ): SkillInfo {
+    return this.withTx('skill-install-user', () =>
+      this.installUserSkillImpl(name, content, opts, resources),
+    )
+  }
+
+  private installUserSkillImpl(
     name: string,
     content: string,
     opts: { global?: boolean; category?: string; tags?: string[] } = {},
@@ -625,6 +642,10 @@ export class SkillStore {
 
   /** 删除用户技能（目录 + 索引）。内置只读；遗留技能不归库管。 */
   remove(name: string): void {
+    this.withTx('skill-remove-user', () => this.removeImpl(name))
+  }
+
+  private removeImpl(name: string): void {
     const meta = this.list().find((item) => item.name === name)
     if (!meta) throw new Error(describeError('SKILL_NOT_FOUND', name))
     if (meta.source === 'builtin') throw new Error(describeError('SKILL_BUILTIN_RESERVED'))

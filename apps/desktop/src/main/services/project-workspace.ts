@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, lstatSync } from 'node:fs'
 import { basename, isAbsolute, join, relative } from 'node:path'
-import { MAX_LINKED_ROOTS } from '@nioma/protocol'
+import { MAX_LINKED_ROOTS, describeError } from '@nioma/protocol'
 import type {
   FileNode,
   LinkedRootCandidate,
@@ -20,6 +20,7 @@ import {
 } from './workspace'
 import {
   assertWorkspaceActive,
+  assertWorkspaceReadable,
   effectiveLinkedRoots,
   isWorkspacePending,
   workspaceRootModeOf,
@@ -116,7 +117,7 @@ export function resolveWorkspacePath(
     throw new Error('请输入有效的文件路径')
   }
 
-  assertWorkspaceActive(project, '访问工作区文件')
+  assertWorkspaceReadable(project, '访问工作区文件')
   const raw = inputPath.trim()
   const projectRoot = toReal(workspaceRootOf(project))
   const grants = workspaceGrants(project)
@@ -132,7 +133,10 @@ export function resolveWorkspacePath(
     })
     if (pendingLink) {
       throw new Error(
-        `WORKSPACE_REAUTH_REQUIRED: 引用「${pendingLink.name}」待重新授权后才能访问`,
+        describeError(
+          'WORKSPACE_REAUTH_REQUIRED',
+          `引用「${pendingLink.name}」待重新授权后才能访问`,
+        ),
       )
     }
   }
@@ -145,7 +149,9 @@ export function resolveWorkspacePath(
 
   if (need === 'write' && grant.mode !== 'write') {
     throw new Error(
-      link ? `引用「${link.name}」为只读，请先授权读写` : '该路径为只读，无法写入',
+      link
+        ? describeError('LINK_READ_ONLY', `引用「${link.name}」为只读，请先授权读写`)
+        : describeError('WORKSPACE_READ_ONLY', '项目工作区为只读，请先重新授权为读写'),
     )
   }
 
@@ -208,7 +214,7 @@ export function listWorkspaceTree(
   project: WorkspaceProject,
   files: FileService = new FileService(),
 ): FileNode[] {
-  assertWorkspaceActive(project, '浏览项目文件')
+  assertWorkspaceReadable(project, '浏览项目文件')
   const projectNodes = files.list(workspaceRootOf(project))
   // 已授权引用正常列出；待重新授权/拒绝的引用只返回元数据节点，不读取目录内容。
   const linkedNodes = (project.linkedRoots ?? []).map((link) => {

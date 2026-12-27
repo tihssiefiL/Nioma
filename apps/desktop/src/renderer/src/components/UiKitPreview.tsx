@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Button, Cascader, Checkbox, CheckboxGroup, Drawer, Icon, IconPicker, Input, KeyValueList, Menu, Modal, Popover, RadioGroup, Select, ShortcutInput, SortableList, StringList, Switch, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
+import { Button, Cascader, Checkbox, CheckboxGroup, Drawer, Icon, IconPicker, Input, KeyValueList, Menu, Modal, Popover, Progress, RadioGroup, Select, ShortcutInput, SortableList, StringList, Switch, Textarea, Tooltip, TreeSelect, Upload, alert, confirm, notify } from '../ui'
 import type { CascaderOption, TreeNode } from '../ui'
 import { ResizeHandle } from './ResizeHandle'
 
@@ -759,6 +759,11 @@ function ResizeHandleDemo(): React.JSX.Element {
         />
         <span>高度 {Math.round(clampHeight(height))}px</span>
       </div>
+      <section className="ui-kit-section">
+        <h2>进度条</h2>
+        <Progress label="确定的真实进度" value={62} description="由后台任务真实 processedBytes / totalBytes 计算" />
+        <Progress label="尚未可计算进度" busy description="只显示进行中状态，不伪造百分比" />
+      </section>
     </div>
   )
 }

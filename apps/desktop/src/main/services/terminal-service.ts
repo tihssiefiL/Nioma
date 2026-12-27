@@ -47,6 +47,7 @@ import { toReal } from './workspace'
 import {
   assertWorkspaceActive,
   isWorkspacePending,
+  workspaceRootModeOf,
   workspaceRootOf,
 } from './workspace-authorization'
 import { buildTerminalEnv } from './terminal-environment'
@@ -282,6 +283,7 @@ export class TerminalService {
       const valid =
         project !== undefined &&
         !isWorkspacePending(project) &&
+        workspaceRootModeOf(project) === 'write' &&
         toReal(workspaceRootOf(project)) === record.rootReal
       if (valid) continue
       affected += 1
@@ -444,6 +446,13 @@ export class TerminalService {
     if (toReal(workspaceRootOf(project)) !== record.rootReal) {
       this.failRecord(record, 'TERMINAL_CWD_INVALID')
       throw new TerminalServiceError('TERMINAL_CWD_INVALID', '项目目录已变化，请重新选择')
+    }
+    if (workspaceRootModeOf(project) !== 'write') {
+      this.failRecord(record, 'WORKSPACE_READ_ONLY')
+      throw new TerminalServiceError(
+        'WORKSPACE_READ_ONLY',
+        'WORKSPACE_READ_ONLY: 项目工作区已变为只读授权，不能启动项目终端',
+      )
     }
     try {
       const cwd = this.resolveCwd(
@@ -907,42 +916,46 @@ export class TerminalService {
    */
   private resolveCwd(project: WorkspaceProject, cwdRel?: string): { absolute: string; rel: string } {
     assertWorkspaceActive(project, '使用项目终端')
-    const rootReal = toReal(workspaceRootOf(project))
+    const requested = !cwdRel || cwdRel === '.' ? '.' : cwdRel
     let target: { absolute: string; rel: string; insideProject: boolean }
 
-    if (!cwdRel || cwdRel === '.') {
-      target = { absolute: rootReal, rel: '', insideProject: true }
-    } else {
-      if (cwdRel.includes('\0')) {
-        throw new TerminalServiceError('TERMINAL_CWD_INVALID', '路径包含非法字符')
+    if (requested !== '.' && requested.includes('\0')) {
+      throw new TerminalServiceError('TERMINAL_CWD_INVALID', '路径包含非法字符')
+    }
+    const absoluteLike =
+      isAbsolute(requested) ||
+      /^[a-zA-Z]:/.test(requested) ||
+      requested.startsWith('\\\\') ||
+      requested.startsWith('//')
+    if (requested !== '.' && !absoluteLike) {
+      const segments = requested.split(/[\\/]+/)
+      if (segments.includes('..')) {
+        throw new TerminalServiceError('TERMINAL_CWD_INVALID', '拒绝父级跳转')
       }
-      const absoluteLike =
-        isAbsolute(cwdRel) ||
-        /^[a-zA-Z]:/.test(cwdRel) ||
-        cwdRel.startsWith('\\\\') ||
-        cwdRel.startsWith('//')
-      if (!absoluteLike) {
-        const segments = cwdRel.split(/[\\/]+/)
-        if (segments.includes('..')) {
-          throw new TerminalServiceError('TERMINAL_CWD_INVALID', '拒绝父级跳转')
-        }
+    }
+    try {
+      // 终端可以执行任意命令，必须取得目标目录的写授权：只读项目/引用不能打开终端。
+      // 默认目录（项目根）同样走统一解析，不能用 root 字符串绕过只读判定。
+      const resolved = resolveWorkspacePath(project, requested, 'write')
+      target = {
+        absolute: resolved.absolute,
+        // 项目内仍存相对路径；引用工作区存绝对路径，重启后可按同一入口重新解析。
+        rel: resolved.link ? resolved.absolute : resolved.rel,
+        insideProject: !resolved.link,
       }
-      try {
-        const resolved = resolveWorkspacePath(project, cwdRel, 'write')
-        target = {
-          absolute: resolved.absolute,
-          // 项目内仍存相对路径；引用工作区存绝对路径，重启后可按同一入口重新解析。
-          rel: resolved.link ? resolved.absolute : resolved.rel,
-          insideProject: !resolved.link,
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : ''
-        if (/只读/.test(message)) throw new TerminalServiceError('TERMINAL_CWD_INVALID', message)
-        if (absoluteLike) {
-          throw new TerminalServiceError('TERMINAL_CWD_INVALID', '只接受项目内相对路径或已授权读写的引用路径')
-        }
-        throw new TerminalServiceError('PATH_OUTSIDE_GRANT', cwdRel)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : ''
+      if (/只读/.test(message)) {
+        const code = message.startsWith('LINK_READ_ONLY') ? 'LINK_READ_ONLY' : 'WORKSPACE_READ_ONLY'
+        throw new TerminalServiceError(code, message)
       }
+      if (/WORKSPACE_REAUTH_REQUIRED/.test(message)) {
+        throw new TerminalServiceError('WORKSPACE_REAUTH_REQUIRED', message)
+      }
+      if (absoluteLike) {
+        throw new TerminalServiceError('TERMINAL_CWD_INVALID', '只接受项目内相对路径或已授权读写的引用路径')
+      }
+      throw new TerminalServiceError('PATH_OUTSIDE_GRANT', cwdRel ?? '.')
     }
 
     try {

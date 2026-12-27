@@ -97,6 +97,7 @@ import { createBackgroundJobTools } from '../main/services/background-job-tools'
 import { PersistentShell } from '../main/services/persistent-shell'
 import { createShellTools } from '../main/services/persistent-shell-tools'
 import { createDelegationTools, validateDelegationOutcomes } from '../main/services/granted-delegation'
+import { projectScopeToolPolicy } from '../main/services/child-session-policy'
 import { ProcessRegistry, processRegistryPath } from '../main/services/process-registry'
 import { appendAudit, configureAuditLogSink } from '../main/services/audit-log'
 import { configureTerminalLogSink } from '../main/services/terminal-log'
@@ -1182,6 +1183,11 @@ async function runAgent(
       }),
     ]
 
+    // 只读项目工作区：项目根只有 read 授权时必须同时移除写类与命令类工具。
+    // 光给 `mode: 'read'` 的 grant 不够：`assertInsideGrant` 只看路径前缀不看 mode，
+    // bash/terminal 可以在只读目录里直接写入；这里按最终工具策略统一拦下。
+    const effectiveToolPolicy = projectScopeToolPolicy(grants, options.toolPolicy)
+
     // 先完成全部工具注册（含后台作业、持久 shell），再统一做最终权限过滤。
     // 通用会话不注册禁止的 Shell / 后台作业工具；即使未来有工具在过滤后被追加，
     // 也会在这里的最终过滤里被拦下。
@@ -1307,7 +1313,7 @@ async function runAgent(
         mode: options.mode,
         scope: options.scope,
         tools: options.tools,
-        toolPolicy: options.toolPolicy,
+        toolPolicy: effectiveToolPolicy,
         commandAllowlist: options.commandAllowlist,
       },
     )

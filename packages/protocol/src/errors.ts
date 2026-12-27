@@ -389,6 +389,14 @@ export const ERROR_CODES = {
   WORKSPACE_REAUTH_REQUIRED: '工作区需要重新绑定或授权后才能访问，历史会话与内部数据仍可查看',
   /** 重新绑定的项目目录无效（不存在、类型不符、受限根路径或路径校验失败）。 */
   WORKSPACE_BINDING_INVALID: '所选项目目录无效，无法绑定为工作区',
+  /** 项目工作区只授予了只读权限；写操作需要用户显式重新授权读写。 */
+  WORKSPACE_READ_ONLY: '工作区为只读授权，无法写入或执行会产生副作用的操作；请先将项目重新授权为读写',
+  /** 项目工作区目录不存在、被移动或类型变化，需要重新绑定。 */
+  WORKSPACE_DIR_MISSING: '项目工作区目录不存在或已移动，请重新绑定项目目录',
+  /** 外部引用处于待逐项授权状态，拒绝访问。 */
+  LINK_AUTHORIZATION_PENDING: '外部引用等待重新授权，请逐项选择只读或读写权限',
+  /** 外部引用只有只读授权，写操作必须由用户重新授权为读写。 */
+  LINK_READ_ONLY: '外部引用为只读授权，无法写入；请先授权该引用为读写',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

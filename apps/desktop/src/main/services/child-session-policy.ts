@@ -72,6 +72,27 @@ export function childScopeToolPolicy(
   return scope === 'readonly' ? readonlyChildToolPolicy(policy) : policy
 }
 
+/**
+ * 项目工作区本身只授予只读时的工具策略判定（第二十六轮 P0）。
+ *
+ * 会话/子会话/Worker/定时任务/Remote 最终都在运行时共用同一份 grant 集合：
+ * 只要项目 grant 全部为 read，就按只读档位移除写类与命令类工具，避免
+ * bash/terminal 在只读目录里绕过 grant.mode 写入。
+ */
+export function isReadOnlyProjectGrants(
+  grants: readonly { source?: string; mode: 'read' | 'write' }[],
+): boolean {
+  const projectGrants = grants.filter((grant) => grant.source === 'project')
+  return projectGrants.length > 0 && projectGrants.every((grant) => grant.mode === 'read')
+}
+
+export function projectScopeToolPolicy(
+  grants: readonly { source?: string; mode: 'read' | 'write' }[],
+  policy?: AgentToolPolicy,
+): AgentToolPolicy | undefined {
+  return isReadOnlyProjectGrants(grants) ? readonlyChildToolPolicy(policy) : policy
+}
+
 /** 把项目授权降为只读；附件上传/生成目录的授权原样保留。 */
 export function restrictGrantsToRead(grants: AgentGrant[]): AgentGrant[] {
   return grants.map((grant) =>

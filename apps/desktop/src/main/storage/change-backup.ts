@@ -5,6 +5,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   writeFileSync,
 } from 'node:fs'
@@ -14,6 +15,8 @@ import { EncryptedStore } from './prototype/encrypted-store.ts'
 import { EnvelopeError } from './prototype/envelope.ts'
 import { fsyncDirectory } from './prototype/durable-fs.ts'
 import { KeyError, type FileKeyProvider } from './prototype/key-provider.ts'
+import { createEncryptedFileStorage, isProtectedStorageError } from './protected-file-storage.ts'
+import { readStorageState } from './prototype/storage-state.ts'
 import { resolveExperimentRuntimeContext } from './encrypted-experiment'
 
 /**
@@ -64,6 +67,117 @@ export interface ChangeBackupStore {
   readJournal(storedPath: string): unknown[]
   /** 列出某逻辑根目录下所有可恢复的写入日志路径。 */
   listJournals(logicalRoot: string): string[]
+}
+
+const BLOB_MARKER = 'nioma-encrypted-blob'
+
+/** 判断该变更备份是否是第二十六轮分块密文格式（大文件流式）。 */
+export function isChunkedChangeBackupFile(path: string): boolean {
+  try {
+    const fd = openSync(path, 'r')
+    try {
+      const buf = Buffer.alloc(256)
+      const n = readSync(fd, buf, 0, buf.length, 0)
+      return n > 0 && buf.subarray(0, n).toString('utf8').includes(BLOB_MARKER)
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return false
+  }
+}
+
+function mapBlobError(error: unknown): never {
+  if (isProtectedStorageError(error)) {
+    if (error.code === 'KEY_UNAVAILABLE' || error.code === 'KEY_DENIED' || error.code === 'KEY_MISSING' || error.code === 'KEY_MISMATCH') {
+      throw new KeyError(error.code as never, error.message)
+    }
+    throw error
+  }
+  throw error
+}
+
+function blobStorage(rootDir: string, dir: string, provider: FileKeyProvider) {
+  return createEncryptedFileStorage({ rootDir, dir, provider, purpose: 'change-backups' })
+}
+
+/** 写入单个变更备份密文（分块 blob 格式，流式读取/校验不整文件驻留内存）。 */
+export function writeChangeBackupFileAt(options: {
+  rootDir: string
+  provider: FileKeyProvider
+  targetPath: string
+  content: Buffer | string
+}): void {
+  const dir = dirname(options.targetPath)
+  const name = basename(options.targetPath)
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    // 仅在已初始化的加密存储根下使用统一分块格式；独立/遗留目录保持旧信封格式兼容。
+    if (readStorageState(options.rootDir).kind === 'ok') {
+      blobStorage(options.rootDir, dir, options.provider).writeBlob(
+        name,
+        typeof options.content === 'string' ? Buffer.from(options.content, 'utf8') : options.content,
+      )
+    } else {
+      new EncryptedStore({ dir, provider: options.provider, purpose: 'change-backups' }).writeFile(
+        name,
+        typeof options.content === 'string' ? Buffer.from(options.content, 'utf8') : options.content,
+      )
+    }
+  } catch (error) {
+    mapBlobError(error)
+  }
+}
+
+export function readChangeBackupBufferAt(options: {
+  rootDir: string
+  provider: FileKeyProvider
+  storedPath: string
+}): Buffer | null {
+  if (!existsSync(options.storedPath)) return null
+  if (isChunkedChangeBackupFile(options.storedPath)) {
+    try {
+      return blobStorage(options.rootDir, dirname(options.storedPath), options.provider).readBlob(
+        basename(options.storedPath),
+      )
+    } catch (error) {
+      mapBlobError(error)
+    }
+  }
+  const store = new EncryptedStore({
+    dir: dirname(options.storedPath),
+    provider: options.provider,
+    purpose: 'change-backups',
+  })
+  return store.readFileOrNull(basename(options.storedPath))
+}
+
+export function* iterateChangeBackupChunksAt(options: {
+  rootDir: string
+  provider: FileKeyProvider
+  storedPath: string
+}): Iterable<Buffer> {
+  if (!existsSync(options.storedPath)) {
+    throw new Error('变更备份文件不存在')
+  }
+  if (isChunkedChangeBackupFile(options.storedPath)) {
+    try {
+      yield* blobStorage(options.rootDir, dirname(options.storedPath), options.provider).iterateBlobChunks(
+        basename(options.storedPath),
+      )
+    } catch (error) {
+      mapBlobError(error)
+    }
+    return
+  }
+  const store = new EncryptedStore({
+    dir: dirname(options.storedPath),
+    provider: options.provider,
+    purpose: 'change-backups',
+  })
+  const data = store.readFileOrNull(basename(options.storedPath))
+  if (data === null) throw new Error('变更备份文件不存在')
+  yield data
 }
 
 function encryptedFileName(name: string): string {
@@ -242,12 +356,11 @@ export function createEncryptedChangeBackupStore(options: {
     storedPath = rebaseStoredPath(storedPath)
     if (!existsSync(storedPath)) return { state: 'missing' }
     try {
-      const dir = dirname(storedPath)
       const file = basename(storedPath)
       if (!file.endsWith('.enc')) {
         return { state: 'corrupt', message: '加密模式下备份文件缺少加密后缀' }
       }
-      const raw = storeFor(dir).readFileOrNull(file)
+      const raw = readChangeBackupBufferAt({ rootDir, provider, storedPath })
       if (raw === null) return { state: 'missing' }
       return { state: 'ok', text: raw.toString('utf8') }
     } catch (error) {
@@ -278,10 +391,12 @@ export function createEncryptedChangeBackupStore(options: {
       try {
         provider.getOrCreateKey(purpose, { create: true })
         mkdirSync(dir, { recursive: true, mode: 0o700 })
-        storeFor(dir).writeFile(
-          fileName,
-          typeof content === 'string' ? Buffer.from(content, 'utf8') : content,
-        )
+        writeChangeBackupFileAt({
+          rootDir,
+          provider,
+          targetPath: join(dir, fileName),
+          content,
+        })
         const path = join(dir, fileName)
         syncFile(dir, path)
         return path
@@ -292,6 +407,9 @@ export function createEncryptedChangeBackupStore(options: {
               ? '系统安全存储暂时不可用，无法写入加密变更备份'
               : `备份密钥不可用（${error.code}）`
           throw new ChangeBackupError('BACKUP_UNAVAILABLE', message)
+        }
+        if (isProtectedStorageError(error) && error.code.startsWith('KEY_')) {
+          throw new ChangeBackupError('BACKUP_UNAVAILABLE', `备份密钥不可用（${error.code}）`)
         }
         throw new ChangeBackupError(
           'BACKUP_WRITE_FAILED',

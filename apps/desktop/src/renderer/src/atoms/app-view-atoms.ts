@@ -41,6 +41,7 @@ export type SettingsSection =
   | 'environment'
   | 'logs'
   | 'diagnostics'
+  | 'data-security'
   | 'execution'
   | 'ui'
 

@@ -44,6 +44,8 @@ import { registerHandoffIpc } from './ipc/handoff'
 import { registerAttachmentIpc } from './ipc/attachments'
 import { registerReferenceIpc } from './ipc/references'
 import { registerProjectIpc } from './ipc/projects'
+import { broadcastDataSecurityEvent, registerDataSecurityIpc } from './ipc/data-security'
+import { DataSecurityService } from './services/data-security-service'
 import {
   backupTaskTestModeEnabled,
   broadcastBackupTaskEvent,
@@ -2189,6 +2191,19 @@ app.whenReady().then(() => {
         }),
     }),
   )
+  // 第二十六轮：数据与安全设置页（状态/诊断/真实后台备份恢复/迁移编排）。
+  // 正式模式下生产准入门禁禁用加密操作；隔离实验模式可完整操作。
+  const dataSecurityService = new DataSecurityService({
+    configDir,
+    env: process.env,
+    protection: electronSafeStorage,
+    platform: process.platform,
+    appVersion: app.getVersion(),
+    onEvent: (event) => broadcastDataSecurityEvent(event),
+  })
+  registerDataSecurityIpc(dataSecurityService)
+  app.on('will-quit', () => dataSecurityService.dispose())
+
   registerStoreRecoveryIpc(
     projectStore,
     () => {
@@ -2468,12 +2483,9 @@ app.whenReady().then(() => {
   })
   registerSkillIpc(skillStore, projectStore)
   registerPluginIpc(pluginManager, {
-    listProjects: () =>
-      projectStore.listProjects().map((project) => ({
-        id: project.id,
-        name: project.name,
-        root: project.root,
-      })),
+    // 保留完整项目记录（含 workspaceBinding/linkedRoots）：插件发现过滤待授权项目，
+    // 复制插件到项目必须按当前安装的写授权校验，不能用裁剪后的记录绕过只读。
+    listProjects: () => projectStore.listProjects(),
   })
   registerAnalysisIpc(analysisService, expertStore, analysisBudgetStore, projectStore)
   // 启动对账：主进程重启意味着所有子会话都已结束，把「运行中」的任务标成阻塞，

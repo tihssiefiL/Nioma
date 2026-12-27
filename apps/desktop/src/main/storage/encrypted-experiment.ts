@@ -840,6 +840,24 @@ export function assessEncryptedStorageStartup(
       code: 'RESTORE_INCOMPLETE',
     }
   }
+  // 第二十六轮：配置完整但尚未迁移的明文安装不能静默创建空加密权威覆盖旧数据；
+  // 保持明文模式运行，由「数据与安全」迁移服务显式完成迁移后再切换权威。
+  if (
+    stateInfo.kind === 'absent' &&
+    !dataPresent &&
+    hasPlaintextInstall(canonicalConfig)
+  ) {
+    return {
+      decision: 'plaintext-existing',
+      mode: 'plaintext',
+      writable: true,
+      rootDir,
+      reason: '检测到未迁移的明文业务数据；请先在「数据与安全」中完成加密迁移',
+      requiresRecovery: false,
+      retryable: false,
+      encryptedDataPresent: false,
+    }
+  }
   return {
     decision: 'encrypted-ready',
     mode: 'encrypted',
@@ -896,6 +914,18 @@ export function resolveEncryptedStorageExperiment(
       encryptedDataPresent: dataPresent,
       code: 'STORAGE_PATH_UNSAFE',
     })
+  }
+  if (
+    !dataPresent &&
+    readStorageState(rootDir).kind === 'absent' &&
+    hasPlaintextInstall(canonicalConfig)
+  ) {
+    return {
+      enabled: false,
+      reason: '检测到未迁移的明文业务数据；请先在「数据与安全」中完成加密迁移',
+      storageMode: 'plaintext',
+      startup: assessEncryptedStorageStartup(options),
+    }
   }
   const rootKeyHex = env.NIOMA_ENCRYPTION_EXPERIMENT_TEST_KEY ?? ''
   const keyring = new MockSystemKeyring('nioma-encryption-experiment', Buffer.from(rootKeyHex, 'hex'))
@@ -1126,6 +1156,17 @@ export function resolveExperimentRuntimeContext(
       mode: 'blocked',
       rootDir,
       reason: '检测到已有加密数据但初始化状态缺失，拒绝按新安装处理',
+    }
+  }
+  if (
+    stateInfo.kind === 'absent' &&
+    !dataPresent &&
+    hasPlaintextInstall(canonicalConfig)
+  ) {
+    return {
+      mode: 'plaintext',
+      rootDir,
+      reason: '检测到未迁移的明文业务数据；保持明文权威直到完成迁移',
     }
   }
   const rootKeyHex = env.NIOMA_ENCRYPTION_EXPERIMENT_TEST_KEY ?? ''

@@ -683,7 +683,44 @@ declare global {
         testInfo(taskId: string): Promise<import('@nioma/protocol').BackupTaskTestInfo | null>
         onEvent(listener: (snapshot: import('@nioma/protocol').BackupTaskSnapshot) => void): () => void
       }
-      storeRecovery: {
+      dataSecurity: {
+      status(): Promise<import('@nioma/protocol').DataSecurityStatus>
+      diagnostics(): Promise<import('@nioma/protocol').DataSecurityDiagnostics>
+      pickBackupSave(): Promise<string | null>
+      pickBackupOpen(): Promise<string | null>
+      pickMigrationBackupSave(): Promise<string | null>
+      backupStart(
+        input: import('@nioma/protocol').DataSecurityBackupStartInput,
+      ): Promise<import('@nioma/protocol').DataSecurityTaskSnapshot>
+      backupCancel(
+        taskId: string,
+      ): Promise<import('@nioma/protocol').BackupTaskCancelOutcome>
+      backupList(): Promise<import('@nioma/protocol').DataSecurityTaskSnapshot[]>
+      inspectRestore(
+        input: import('@nioma/protocol').DataSecurityRestoreInspectInput,
+      ): Promise<import('@nioma/protocol').DataSecurityInspection>
+      restoreStart(
+        input: import('@nioma/protocol').DataSecurityRestoreStartInput,
+      ): Promise<import('@nioma/protocol').DataSecurityTaskSnapshot>
+      restoreCancel(
+        taskId: string,
+      ): Promise<import('@nioma/protocol').BackupTaskCancelOutcome>
+      migrationPreflight(): Promise<import('@nioma/protocol').DataSecurityMigrationPreflight>
+      migrationStart(
+        input: import('@nioma/protocol').DataSecurityMigrationStartInput,
+      ): Promise<import('@nioma/protocol').DataSecurityMigrationSummary | null>
+      migrationResume(
+        input: import('@nioma/protocol').DataSecurityMigrationStartInput,
+      ): Promise<import('@nioma/protocol').DataSecurityMigrationSummary | null>
+      migrationCancel(): Promise<boolean>
+      migrationRollback(): Promise<import('@nioma/protocol').DataSecurityMigrationSummary>
+      migrationStatus(): Promise<import('@nioma/protocol').DataSecurityMigrationSummary | null>
+      cleanupLegacy(confirm: boolean): Promise<{ removed: number }>
+      onEvent(
+        listener: (event: import('@nioma/protocol').DataSecurityMigrationProgressEvent) => void,
+      ): () => void
+    }
+    storeRecovery: {
         status(): Promise<StoreRecoveryStatus>
         restoreBackup(): Promise<StoreRecoveryStatus>
         previewRebuild(): Promise<StoreRebuildCandidate>

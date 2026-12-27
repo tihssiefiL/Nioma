@@ -222,9 +222,28 @@ export function ProjectList(): React.JSX.Element {
     await createProjectSession(project.id)
   }
 
+  async function grantWrite(project: ProjectInfo): Promise<void> {
+    const ok = await confirm({
+      title: '将项目工作区升级为读写授权？',
+      tone: 'warn',
+      okText: '授予读写',
+      content: '授予读写后，Agent、文件导入、Git 写入与插件复制可以修改该项目目录。',
+    })
+    if (!ok) return
+    try {
+      await window.nioma.projects.rebindWorkspace(project.id, { useOriginal: true, mode: 'write' })
+      await refreshProjects()
+      notify.success({ title: '已授予工作区读写权限' })
+    } catch (cause) {
+      notify.error({ title: '授权失败', description: formatIpcError(cause) })
+    }
+  }
+
   function renderRow(project: ProjectInfo): React.JSX.Element {
     const archived = project.archived === true
     const pendingWorkspace = project.workspaceBinding?.status === 'requires-rebind'
+    const readOnlyWorkspace =
+      project.workspaceBinding?.status === 'active' && project.workspaceBinding?.rootMode === 'read'
     const indicator = projectIndicators.get(project.id)
     const status = indicator?.status
     const blockedCount = indicator?.blockedCount ?? 0
@@ -276,6 +295,13 @@ export function ProjectList(): React.JSX.Element {
                   id: 'rebind',
                   label: '重新绑定工作区…',
                   onSelect: () => setRebinding(project),
+                }]
+              : []),
+            ...(readOnlyWorkspace
+              ? [{
+                  id: 'grant-write',
+                  label: '授予工作区读写权限…',
+                  onSelect: () => void grantWrite(project),
                 }]
               : []),
             ...(generalSessionActive || pendingWorkspace ? [] : [{

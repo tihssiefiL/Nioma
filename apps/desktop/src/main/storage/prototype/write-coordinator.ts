@@ -179,6 +179,28 @@ export function withStorageWriteCoordination<T>(
 }
 
 /**
+ * 多文件业务事务（按目标路径自动发现加密存储根）：用于业务服务层把
+ * 「正文/资源写入 + 索引更新」包成一个原子快照单位；非加密存储直接执行。
+ */
+export function withStorageTransactionAt<T>(
+  targetPath: string,
+  label: string,
+  fn: () => T,
+  options: RootWriteOptions = {},
+): T {
+  const root = discoverStorageRoot(targetPath)
+  if (!root) return fn()
+  return withRootWriteLock(
+    root,
+    () => {
+      testHooks?.onWriteLockAcquired?.({ rootDir: root, target: label })
+      return fn()
+    },
+    options,
+  )
+}
+
+/**
  * 多文件业务事务：整个回调期间持有根写锁，使一致性快照只能观察到事务前或
  * 事务后的已提交状态，不会捕获事务中间态。
  */

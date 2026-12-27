@@ -53,3 +53,6 @@ export type {
   AppNotification,
 } from './Notification'
 export { Icon, IconPicker } from './Icon'
+
+export { Progress } from './Progress'
+export type { ProgressProps } from './Progress'

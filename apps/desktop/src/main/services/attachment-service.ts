@@ -27,6 +27,7 @@ import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 import { FileService } from './file-service'
 import { assertInsideGrant } from './workspace'
+import { withStorageTransactionAt } from '../storage/prototype/write-coordinator'
 
 const MAX_ATTACHMENTS = 8
 const MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -120,6 +121,8 @@ export type AttachmentMetadataReadResult =
  * 加密模式下不提供明文物理路径，内容通过 Buffer / Stream / 区间读取 / 媒体协议提供。
  */
 export interface AttachmentPersistence {
+  /** 加密存储根（存在时用于多文件业务事务发现加密根）；明文/旧实现可缺省。 */
+  readonly rootDir?: string
   readMetadata(sessionId: string): AttachmentMetadataReadResult
   writeMetadata(sessionId: string, value: AttachmentStoreShape): void
   blobExists(sessionId: string, attachmentId: string): boolean
@@ -338,6 +341,12 @@ export class AttachmentService {
   }
 
   importPaths(sessionId: string, sourcePaths: string[]): AttachmentInfo[] {
+    return this.withTx(sessionId, 'attachment-import-paths', () =>
+      this.importPathsImpl(sessionId, sourcePaths),
+    )
+  }
+
+  private importPathsImpl(sessionId: string, sourcePaths: string[]): AttachmentInfo[] {
     validateSessionId(sessionId)
     if (!Array.isArray(sourcePaths) || sourcePaths.length > MAX_ATTACHMENTS) {
       throw new Error('每次最多导入 8 个附件')
@@ -386,6 +395,10 @@ export class AttachmentService {
   }
 
   createText(sessionId: string, text: string): AttachmentInfo {
+    return this.withTx(sessionId, 'attachment-create-text', () => this.createTextImpl(sessionId, text))
+  }
+
+  private createTextImpl(sessionId: string, text: string): AttachmentInfo {
     validateSessionId(sessionId)
     if (typeof text !== 'string' || !text.trim()) throw new Error('粘贴文本不能为空')
 
@@ -422,6 +435,12 @@ export class AttachmentService {
   }
 
   createImage(sessionId: string, value: string, name?: string, mimeType?: string): AttachmentInfo {
+    return this.withTx(sessionId, 'attachment-create-image', () =>
+      this.createImageImpl(sessionId, value, name, mimeType),
+    )
+  }
+
+  private createImageImpl(sessionId: string, value: string, name?: string, mimeType?: string): AttachmentInfo {
     validateSessionId(sessionId)
     const data = decodeBase64Image(value)
     this.assertSize(data.length, 'image')
@@ -490,6 +509,12 @@ export class AttachmentService {
    * 名称、MIME 与大小限制与 {@link createFile} 完全一致。
    */
   importBytes(sessionId: string, data: Buffer, name?: string, mimeType?: string): AttachmentInfo {
+    return this.withTx(sessionId, 'attachment-import-bytes', () =>
+      this.importBytesImpl(sessionId, data, name, mimeType),
+    )
+  }
+
+  private importBytesImpl(sessionId: string, data: Buffer, name?: string, mimeType?: string): AttachmentInfo {
     validateSessionId(sessionId)
     const incoming = this.classifyIncoming(data, name, mimeType)
     const attachment: AttachmentInfo = {
@@ -513,6 +538,17 @@ export class AttachmentService {
    * renderer would turn this endpoint into an arbitrary file-read primitive.
    */
   createFile(
+    sessionId: string,
+    value: string,
+    name?: string,
+    mimeType?: string,
+  ): AttachmentInfo {
+    return this.withTx(sessionId, 'attachment-create-file', () =>
+      this.createFileImpl(sessionId, value, name, mimeType),
+    )
+  }
+
+  private createFileImpl(
     sessionId: string,
     value: string,
     name?: string,
@@ -698,6 +734,10 @@ export class AttachmentService {
   }
 
   remove(sessionId: string, id: string): void {
+    this.withTx(sessionId, 'attachment-remove', () => this.removeImpl(sessionId, id))
+  }
+
+  private removeImpl(sessionId: string, id: string): void {
     validateSessionId(sessionId)
     if (typeof id !== 'string' || !id) throw new Error('附件 ID 无效')
     const records = this.load(sessionId)
@@ -721,6 +761,16 @@ export class AttachmentService {
 
   /** 会话分叉：仅复制保留轮次引用到的附件（密文重新加密到目标会话上下文）。 */
   copySessionAttachments(
+    sourceSessionId: string,
+    targetSessionId: string,
+    usedIds: ReadonlySet<string>,
+  ): void {
+    this.withTx(targetSessionId, 'attachment-copy-session', () =>
+      this.copySessionAttachmentsImpl(sourceSessionId, targetSessionId, usedIds),
+    )
+  }
+
+  private copySessionAttachmentsImpl(
     sourceSessionId: string,
     targetSessionId: string,
     usedIds: ReadonlySet<string>,
@@ -763,6 +813,12 @@ export class AttachmentService {
 
   /** 会话移除时清理该会话附件索引与密文正文。 */
   removeSessionAttachments(sessionId: string): void {
+    this.withTx(sessionId, 'attachment-remove-session', () =>
+      this.removeSessionAttachmentsImpl(sessionId),
+    )
+  }
+
+  private removeSessionAttachmentsImpl(sessionId: string): void {
     validateSessionId(sessionId)
     if (this.persistence) {
       try {
@@ -962,6 +1018,13 @@ export class AttachmentService {
     } catch {
       return []
     }
+  }
+
+  private withTx<T>(sessionId: string, label: string, fn: () => T): T {
+    const anchor = this.persistence?.rootDir
+      ? join(this.persistence.rootDir, '.attachment-tx-anchor')
+      : this.metadataPath(sessionId)
+    return withStorageTransactionAt(anchor, label, fn)
   }
 
   private persist(sessionId: string, items: AttachmentInfo[]): void {

@@ -51,6 +51,7 @@ import {
   PLUGIN_IPC,
   UI_IPC,
   BACKUP_TASK_IPC,
+  DATA_SECURITY_IPC,
 } from '@nioma/protocol'
 import type {
   AnalysisAskInput,
@@ -1135,6 +1136,70 @@ const api = {
       ipcRenderer.on(BACKUP_TASK_IPC.EVENT, handler)
       return () => {
         ipcRenderer.off(BACKUP_TASK_IPC.EVENT, handler)
+      }
+    },
+  },
+  /**
+   * 数据与安全（第二十六轮）：状态/诊断/真实后台备份恢复/历史迁移。
+   * 口令只经 IPC 传给主进程/后台 worker，不落盘、不写日志、不回传。
+   */
+  dataSecurity: {
+    status: (): Promise<import('@nioma/protocol').DataSecurityStatus> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.STATUS),
+    diagnostics: (): Promise<import('@nioma/protocol').DataSecurityDiagnostics> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.DIAGNOSTICS),
+    pickBackupSave: (): Promise<string | null> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.PICK_BACKUP_SAVE),
+    pickBackupOpen: (): Promise<string | null> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.PICK_BACKUP_OPEN),
+    pickMigrationBackupSave: (): Promise<string | null> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.MIGRATION_PICK_BACKUP_SAVE),
+    backupStart: (
+      input: import('@nioma/protocol').DataSecurityBackupStartInput,
+    ): Promise<import('@nioma/protocol').DataSecurityTaskSnapshot> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.BACKUP_START, input),
+    backupCancel: (taskId: string): Promise<import('@nioma/protocol').BackupTaskCancelOutcome> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.BACKUP_CANCEL, taskId),
+    backupList: (): Promise<import('@nioma/protocol').DataSecurityTaskSnapshot[]> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.BACKUP_LIST),
+    inspectRestore: (
+      input: import('@nioma/protocol').DataSecurityRestoreInspectInput,
+    ): Promise<import('@nioma/protocol').DataSecurityInspection> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.RESTORE_INSPECT, input),
+    restoreStart: (
+      input: import('@nioma/protocol').DataSecurityRestoreStartInput,
+    ): Promise<import('@nioma/protocol').DataSecurityTaskSnapshot> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.RESTORE_START, input),
+    restoreCancel: (taskId: string): Promise<import('@nioma/protocol').BackupTaskCancelOutcome> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.RESTORE_CANCEL, taskId),
+    migrationPreflight: (): Promise<import('@nioma/protocol').DataSecurityMigrationPreflight> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.MIGRATION_PREFLIGHT),
+    migrationStart: (
+      input: import('@nioma/protocol').DataSecurityMigrationStartInput,
+    ): Promise<import('@nioma/protocol').DataSecurityMigrationSummary | null> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.MIGRATION_START, input),
+    migrationResume: (
+      input: import('@nioma/protocol').DataSecurityMigrationStartInput,
+    ): Promise<import('@nioma/protocol').DataSecurityMigrationSummary | null> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.MIGRATION_RESUME, input),
+    migrationCancel: (): Promise<boolean> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.MIGRATION_CANCEL),
+    migrationRollback: (): Promise<import('@nioma/protocol').DataSecurityMigrationSummary> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.MIGRATION_ROLLBACK),
+    migrationStatus: (): Promise<import('@nioma/protocol').DataSecurityMigrationSummary | null> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.MIGRATION_STATUS),
+    cleanupLegacy: (confirm: boolean): Promise<{ removed: number }> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.CLEANUP_LEGACY, confirm),
+    onEvent: (
+      listener: (event: import('@nioma/protocol').DataSecurityMigrationProgressEvent) => void,
+    ): (() => void) => {
+      const handler = (
+        _event: IpcRendererEvent,
+        payload: import('@nioma/protocol').DataSecurityMigrationProgressEvent,
+      ): void => listener(payload)
+      ipcRenderer.on(DATA_SECURITY_IPC.EVENT, handler)
+      return () => {
+        ipcRenderer.off(DATA_SECURITY_IPC.EVENT, handler)
       }
     },
   },

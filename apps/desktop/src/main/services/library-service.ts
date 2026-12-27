@@ -54,6 +54,7 @@ import {
   isProtectedStorageError,
   type ProtectedFileStorage,
 } from '../storage/protected-file-storage'
+import { withStorageTransactionAt } from '../storage/prototype/write-coordinator'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 import type { AttachmentService } from './attachment-service'
 import type { ProjectTodoStore } from './project-todo-store'
@@ -276,7 +277,16 @@ export class LibraryService {
     return entry
   }
 
+  private withTx<T>(label: string, fn: () => T): T {
+    if (!this.storage) return fn()
+    return withStorageTransactionAt(join(this.storage.rootDir, '.library-tx-anchor'), label, fn)
+  }
+
   save(input: LibrarySaveInput): LibraryEntry {
+    return this.withTx('library-save', () => this.saveImpl(input))
+  }
+
+  private saveImpl(input: LibrarySaveInput): LibraryEntry {
     const scope = normalizeLibraryScope({ scope: input.scope, projectId: input.projectId })
     if (input.kind === 'task' && scope.scope !== 'project') {
       throw new Error(describeError('LIBRARY_SCOPE_MISMATCH', '任务必须归属项目'))
@@ -530,6 +540,10 @@ export class LibraryService {
   }
 
   remove(input: { kind: LibraryEntryKind; scope: LibraryScopeRef['scope']; projectId?: string; id: string }): void {
+    this.withTx('library-remove', () => this.removeImpl(input))
+  }
+
+  private removeImpl(input: { kind: LibraryEntryKind; scope: LibraryScopeRef['scope']; projectId?: string; id: string }): void {
     const scope = normalizeLibraryScope({ scope: input.scope, projectId: input.projectId })
     if (input.kind === 'task') {
       if (scope.scope !== 'project') throw new Error(describeError('LIBRARY_SCOPE_MISMATCH'))
