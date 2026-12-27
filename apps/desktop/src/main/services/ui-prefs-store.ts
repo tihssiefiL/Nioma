@@ -22,7 +22,9 @@ import {
   MAX_SCROLL_BUCKETS,
   sanitizeComposerDrafts,
   sanitizePreviewTabs,
+  sanitizeScrollAnchors,
   sanitizeScrollPositions,
+  type ScrollAnchorRecord,
   sanitizeShortcuts,
   sanitizeTerminalShellPrefs,
   type DraftFileRef,
@@ -124,6 +126,8 @@ export class UiPrefsStore {
       if (previewTabs.length > 0) prefs.previewTabs = previewTabs
       const scrollPositions = sanitizeScrollPositions(stored.scrollPositions)
       if (Object.keys(scrollPositions).length > 0) prefs.scrollPositions = scrollPositions
+      const scrollAnchors = sanitizeScrollAnchors(stored.scrollAnchors)
+      if (Object.keys(scrollAnchors).length > 0) prefs.scrollAnchors = scrollAnchors
       if (isTerminalHeight(stored.terminalHeight)) prefs.terminalHeight = stored.terminalHeight
       const terminalShell = sanitizeTerminalShellPrefs(stored.terminalShell)
       if (Object.keys(terminalShell).length > 0) prefs.terminalShell = terminalShell
@@ -238,6 +242,14 @@ export class UiPrefsStore {
         else delete next.scrollPositions
       }
     }
+    if (patch.scrollAnchors !== undefined) {
+      if (patch.scrollAnchors === null) delete next.scrollAnchors
+      else {
+        const anchors = sanitizeScrollAnchors(patch.scrollAnchors)
+        if (Object.keys(anchors).length > 0) next.scrollAnchors = anchors
+        else delete next.scrollAnchors
+      }
+    }
     if (patch.terminalHeight !== undefined) {
       if (!isTerminalHeight(patch.terminalHeight)) throw new Error('无效的终端面板高度')
       next.terminalHeight = patch.terminalHeight
@@ -276,6 +288,32 @@ export class UiPrefsStore {
    * 也就是再也不打开的老会话。非法偏移直接忽略而不是报错——滚动位置丢了
    * 只会让下次从顶部开始读，不值得打断用户。
    */
+  /**
+   * 单个会话的阅读锚点（消息 id + 视口偏移）；`null` 删除。容量与像素位置共用
+   * MAX_SCROLL_BUCKETS，超出时丢最早写入的会话，写入成功的重新排到末尾。
+   */
+  setScrollAnchor(sessionId: string, anchor: ScrollAnchorRecord | null): void {
+    if (!isComposerDraftKey(sessionId) || sessionId.startsWith('new:')) {
+      throw new Error('无效的会话 id')
+    }
+    const anchors = { ...(this.get().scrollAnchors ?? {}) }
+    if (anchor === null) {
+      if (!(sessionId in anchors)) return
+      delete anchors[sessionId]
+    } else {
+      const sanitized = sanitizeScrollAnchors({ [sessionId]: anchor })
+      const clean = sanitized[sessionId]
+      if (!clean) return
+      delete anchors[sessionId]
+      anchors[sessionId] = clean
+      const ids = Object.keys(anchors)
+      for (const stale of ids.slice(0, Math.max(0, ids.length - MAX_SCROLL_BUCKETS))) {
+        delete anchors[stale]
+      }
+    }
+    this.set({ scrollAnchors: anchors })
+  }
+
   setScrollPosition(sessionId: string, top: number | null): void {
     if (!isComposerDraftKey(sessionId) || sessionId.startsWith('new:')) {
       throw new Error('无效的会话 id')

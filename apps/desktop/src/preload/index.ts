@@ -1295,6 +1295,11 @@ const api = {
     /** 某个会话的阅读位置落盘；`null` 删除这条记录。 */
     setScroll: (sessionId: string, top: number | null): Promise<void> =>
       ipcRenderer.invoke(UI_IPC.SET_SCROLL, sessionId, top),
+    /** 某个会话的阅读锚点（消息 id + 视口偏移）落盘；`null` 删除。 */
+    setScrollAnchor: (
+      sessionId: string,
+      anchor: import('@nioma/protocol').ScrollAnchorRecord | null,
+    ): Promise<void> => ipcRenderer.invoke(UI_IPC.SET_SCROLL_ANCHOR, sessionId, anchor),
     /** 主进程改了偏好（菜单栏 ⌘+ / ⌘-）后推送；返回取消订阅。 */
     onChanged: (listener: (prefs: UiPrefs) => void): (() => void) => {
       const handler = (_event: IpcRendererEvent, prefs: UiPrefs): void => listener(prefs)

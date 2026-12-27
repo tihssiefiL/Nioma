@@ -137,6 +137,11 @@ export interface UiPrefs {
    * 最早的条目（近似“最近读过的会话留下”）。
    */
   scrollPositions?: Record<string, number>
+  /**
+   * 每个会话的阅读锚点（第十四轮）：消息 id + 相对视口偏移 + 是否贴底。
+   * 与旧的像素 scrollPositions 并存：旧数据继续可读，新会话优先写锚点。
+   */
+  scrollAnchors?: Record<string, ScrollAnchorRecord>
   /** 底部终端面板高度（px）；缺省按 TERMINAL_DEFAULT_HEIGHT。 */
   terminalHeight?: number
   /** 按平台区分的默认 Shell 偏好；缺省按平台自动探测。 */
@@ -170,6 +175,8 @@ export interface UiPrefsPatch {
   previewTabs?: PreviewTabRecord[] | null
   /** `null` 表示清掉所有会话的阅读位置。 */
   scrollPositions?: Record<string, number> | null
+  /** `null` 表示清掉所有会话的阅读锚点。 */
+  scrollAnchors?: Record<string, ScrollAnchorRecord> | null
   terminalHeight?: number
   /** `null` 表示清掉全部平台的默认 Shell 偏好。 */
   terminalShell?: TerminalShellPrefs | null
@@ -209,6 +216,8 @@ export interface UiBootstrap {
   previewTabs?: PreviewTabRecord[]
   /** 各会话的阅读位置，直接带下去避免挂载后异步读一次。 */
   scrollPositions?: Record<string, number>
+  /** 各会话的阅读锚点（新格式，优先于像素位置）。 */
+  scrollAnchors?: Record<string, ScrollAnchorRecord>
   /** 底部终端面板高度与按平台的默认 Shell。 */
   terminalHeight?: number
   terminalShell?: TerminalShellPrefs
@@ -367,6 +376,8 @@ export const UI_IPC = {
   SET_DRAFT: 'ui:setDraft',
   /** 单个会话的阅读位置写入；主进程自己合并，渲染层不必回传整张表。 */
   SET_SCROLL: 'ui:setScroll',
+  /** 单个会话的阅读锚点写入（消息 id + 视口偏移）；null 表示删除。 */
+  SET_SCROLL_ANCHOR: 'ui:setScrollAnchor',
   /** ipcRenderer.sendSync channel used before first paint to avoid a flash. */
   GET_SYNC: 'ui:getSync',
   /** 主进程改了偏好（例如菜单栏 ⌘+）后推给渲染层，让设置页保持同步。 */
@@ -545,6 +556,58 @@ export function sanitizePreviewTabs(value: unknown): PreviewTabRecord[] {
 export const MAX_SCROLL_BUCKETS = 100
 /** 再长的对话也滚不到这么远（像素）；超出就当脏数据丢掉。 */
 export const MAX_SCROLL_TOP = 5_000_000
+
+/** 会话阅读锚点：恢复时优先挂载锚点登录附近消息并还原相对视口偏移。 */
+export interface ScrollAnchorRecord {
+  messageId: string
+  /** 锚点消息顶部相对滚动容器顶部的像素偏移（可为负，例如消息已滚过容器顶）。 */
+  offset: number
+  nearBottom: boolean
+  /** 容器宽度/缩放/字体组成的布局版本；变化后只作为近似参考。 */
+  layoutVersion: string
+  /** 兼容回退：记录时的像素 scrollTop。 */
+  scrollTop: number
+  updatedAt: number
+}
+
+export function isScrollAnchor(value: unknown): value is ScrollAnchorRecord {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.messageId === 'string' &&
+    record.messageId.length > 0 &&
+    record.messageId.length <= 256 &&
+    typeof record.offset === 'number' &&
+    Number.isFinite(record.offset) &&
+    Math.abs(record.offset) <= MAX_SCROLL_TOP &&
+    typeof record.nearBottom === 'boolean' &&
+    typeof record.layoutVersion === 'string' &&
+    record.layoutVersion.length <= 128 &&
+    isScrollTop(record.scrollTop) &&
+    typeof record.updatedAt === 'number' &&
+    Number.isFinite(record.updatedAt)
+  )
+}
+
+export function sanitizeScrollAnchors(value: unknown): Record<string, ScrollAnchorRecord> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  const anchors: Record<string, ScrollAnchorRecord> = {}
+  let buckets = 0
+  for (const [sessionId, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (buckets >= MAX_SCROLL_BUCKETS) break
+    if (!ID_SHAPE_PATTERN.test(sessionId) || !isScrollAnchor(raw)) continue
+    anchors[sessionId] = {
+      messageId: raw.messageId,
+      offset: Math.round(raw.offset),
+      nearBottom: raw.nearBottom,
+      layoutVersion: raw.layoutVersion,
+      scrollTop: Math.round(raw.scrollTop),
+      updatedAt: Math.round(raw.updatedAt),
+    }
+    buckets += 1
+  }
+  return anchors
+}
 
 export function isScrollTop(value: unknown): value is number {
   return (

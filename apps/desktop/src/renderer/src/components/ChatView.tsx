@@ -26,7 +26,15 @@ import type {
   ToolStep,
 } from '@nioma/protocol'
 import { AUTO_ALL_SIGNATURE, clampSelectionQuoteText, MAX_SELECTION_QUOTES, MAX_SELECTION_QUOTE_CHARS, sessionScopeOf } from '@nioma/protocol'
-import { getSessionChat, updateSessionChat, type ChatMessage, type ChatStatus } from '../atoms/chat-atoms'
+import {
+  getSessionChat,
+  sessionChatEpoch,
+  touchSessionChat,
+  updateSessionChat,
+  updateSessionChatIfCurrent,
+  type ChatMessage,
+  type ChatStatus,
+} from '../atoms/chat-atoms'
 import { activeChatAtom } from '../atoms/active-chat'
 import { turnQueuesAtom } from '../atoms/turn-queues'
 import {
@@ -104,7 +112,27 @@ import { MessageAvatar } from './MessageAvatar'
 import { composerDraftKey, persistDraft } from '../lib/composer-drafts'
 import { scopeInTab, scopeOfTab, tabOfSession, toolsModeOf, toolsOnFor } from '../lib/session-tab'
 import { interactionSessionId } from '../lib/session-status'
-import { clampScrollTop, flushScroll, isNearBottom, rememberScrollPosition, scrollPositionFor } from '../lib/session-scroll'
+import {
+  flushScroll,
+  hasLegacyScrollPosition,
+  isNearBottom,
+  rememberScrollAnchor,
+  scrollAnchorFor,
+  scrollPositionFor,
+} from '../lib/session-scroll'
+import {
+  DEFAULT_MESSAGE_HEIGHT,
+  HISTORY_MAX_MOUNTED,
+  approximateIndexForScrollTop,
+  clampWindow,
+  planScrollRestore,
+  slideWindowForAnchor,
+  tailWindow,
+  windowAroundIndex,
+  type WindowRange,
+} from '../lib/history-window'
+import { messageHeightCache } from '../lib/message-height-cache'
+import type { ScrollAnchorRecord } from '@nioma/protocol'
 import { formatIpcError } from '../lib/ipc-error'
 import { pushMessage } from '../atoms/message-atoms'
 import { notifyAttachmentsChanged, subscribeAttachmentsChanged } from '../lib/attachments'
@@ -136,8 +164,47 @@ import { formatDateTime, formatDurationMs } from '../lib/relative-time'
 
 const EMPTY_MESSAGES: ChatMessage[] = []
 const EMPTY_STEPS: ToolStep[] = []
-/** 长会话首屏只挂载最近一批历史消息；向上滚动或点击按钮按批加载更早内容。 */
-const INITIAL_HISTORY_MESSAGES = 80
+/**
+ * 历史消息行间距（与 index.css 中 `.messages { gap: 14px }` 保持一致）。
+ * 占位高度按「消息高度 + 行间距」累计，避免占位与真实布局差出一个 gap。
+ */
+const HISTORY_ROW_GAP = 14
+/** 尚无可信高度测量时，每条隐藏消息的默认估值。 */
+const HISTORY_ESTIMATE = DEFAULT_MESSAGE_HEIGHT
+
+type PendingScroll =
+  | {
+      kind: 'anchor'
+      messageId?: string
+      turnId?: string
+      assistantOnly?: boolean
+      /** 非居中定位时：目标消息顶部相对滚动容器顶部的期望偏移。 */
+      offset: number
+      /** 居中滚动（导航/搜索跳转）。 */
+      center?: boolean
+      smooth?: boolean
+      highlight?: boolean
+      onDone?: () => void
+    }
+  | { kind: 'bottom'; onDone?: () => void }
+  | { kind: 'top'; top: number; onDone?: () => void }
+
+function computeLayoutVersion(container?: HTMLElement | null): string {
+  if (typeof window === 'undefined') return '0:0:1'
+  const width = container?.clientWidth ?? 0
+  const inner = window.innerWidth
+  const dpr = Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1
+  const fontSize =
+    typeof document !== 'undefined' ? getComputedStyle(document.documentElement).fontSize : ''
+  return `${width}:${inner}:${dpr.toFixed(2)}:${fontSize}`
+}
+
+function highlightMessageRow(row: HTMLElement): void {
+  row.classList.remove('turn-focus')
+  void row.offsetWidth
+  row.classList.add('turn-focus')
+  window.setTimeout(() => row.classList.remove('turn-focus'), 1600)
+}
 /**
  * 乐观回显的临时轮次号序号。
  *
@@ -181,20 +248,6 @@ export function ChatView(): React.JSX.Element {
     }
     historyMessages = cache.items
   }
-  /**
-   * 历史窗口起点：null 表示跟随最新一批（随新消息自动滑动）；数字表示用户
-   * 已加载更早消息后的固定起点（新消息只追加，不挤掉顶部已读内容）。
-   */
-  const [historyStart, setHistoryStart] = useState<number | null>(null)
-  const effectiveStart =
-    historyStart === null
-      ? Math.max(0, historyMessages.length - INITIAL_HISTORY_MESSAGES)
-      : Math.min(Math.max(0, historyStart), historyMessages.length)
-  const visibleHistory = useMemo(
-    () => (effectiveStart === 0 ? historyMessages : historyMessages.slice(effectiveStart)),
-    [historyMessages, effectiveStart],
-  )
-  const hiddenHistoryCount = effectiveStart
   /** 每条消息所属的轮次序号（从 1 开始）；划词引用时随来源一起记下。 */
   const turnNumbers = useMemo(() => {
     const map = new Map<string, number>()
@@ -215,6 +268,123 @@ export function ChatView(): React.JSX.Element {
   const consulting = chat?.consulting ?? null
   const toolSteps = chat?.toolSteps ?? EMPTY_STEPS
   const activeSessionId = useAtomValue(activeSessionIdAtom)
+  /* --- 长会话有界历史窗口（第十四轮） ---------------------------------
+   * 历史数据完整保留在 chat state；渲染层只挂载 resolvedWindow 范围内的
+   * 消息（最多 HISTORY_MAX_MOUNTED 条），上下用占位高度撑住滚动条。
+   * 窗口滑动/恢复用「消息锚点 + 相对视口偏移」校正 scrollTop，不依赖完整 DOM。
+   */
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const followOutputRef = useRef(true)
+  const [showJump, setShowJump] = useState(false)
+  const restoredSessionRef = useRef<string | null>(null)
+  const [layoutVersion, setLayoutVersion] = useState<string>(() => computeLayoutVersion(null))
+  const layoutVersionRef = useRef(layoutVersion)
+  layoutVersionRef.current = layoutVersion
+  const [heightVersion, setHeightVersion] = useState(0)
+  const [layoutEpoch, setLayoutEpoch] = useState(0)
+  const bumpLayout = useCallback(() => setLayoutEpoch((value) => value + 1), [])
+  const [windowState, setWindowState] = useState<{
+    sessionId: string | null
+    start: number
+    end: number
+  }>({ sessionId: null, start: -1, end: -1 })
+  const historyTotal = historyMessages.length
+  const windowSessionId = activeSessionId ?? ''
+  const resolvedWindow = useMemo<WindowRange>(() => {
+    if (historyTotal <= 0) return { start: 0, end: 0 }
+    if (historyTotal <= HISTORY_MAX_MOUNTED) return { start: 0, end: historyTotal }
+    if (
+      windowState.sessionId !== activeSessionId ||
+      windowState.start < 0 ||
+      windowState.end <= windowState.start
+    ) {
+      return followOutputRef.current
+        ? tailWindow(historyTotal)
+        : clampWindow(0, historyTotal)
+    }
+    const start = Math.min(Math.max(0, windowState.start), historyTotal - HISTORY_MAX_MOUNTED)
+    const end = Math.min(
+      historyTotal,
+      Math.max(start + 1, Math.min(windowState.end, start + HISTORY_MAX_MOUNTED)),
+    )
+    return { start, end }
+  }, [windowState, historyTotal, activeSessionId])
+  const visibleHistory = useMemo(
+    () => historyMessages.slice(resolvedWindow.start, resolvedWindow.end),
+    [historyMessages, resolvedWindow.start, resolvedWindow.end],
+  )
+  const hiddenHistoryCount = resolvedWindow.start
+  const averageMessageHeight =
+    messageHeightCache.average(windowSessionId, layoutVersion) ?? HISTORY_ESTIMATE
+  const messageHeightAt = useCallback(
+    (index: number): number => {
+      const message = historyMessages[index]
+      if (!message) return averageMessageHeight
+      return (
+        messageHeightCache.get(windowSessionId, layoutVersion, message.id) ?? averageMessageHeight
+      )
+    },
+    [historyMessages, windowSessionId, layoutVersion, averageMessageHeight, heightVersion],
+  )
+  // 前缀高度包含行间距：占位 = 隐藏消息高度之和 + 对应 gap - 一个 gap（由 flex gap 补齐）。
+  const prefixHeights = useMemo(() => {
+    const prefix = new Float64Array(historyTotal + 1)
+    for (let index = 0; index < historyTotal; index += 1) {
+      prefix[index + 1] = (prefix[index] ?? 0) + Math.max(1, messageHeightAt(index)) + HISTORY_ROW_GAP
+    }
+    return prefix
+  }, [historyTotal, messageHeightAt, heightVersion])
+  const topSpacerHeight =
+    resolvedWindow.start > 0
+      ? Math.max(0, (prefixHeights[resolvedWindow.start] ?? 0) - HISTORY_ROW_GAP)
+      : 0
+  const bottomSpacerHeight =
+    resolvedWindow.end < historyTotal
+      ? Math.max(0, (prefixHeights[historyTotal] ?? 0) - (prefixHeights[resolvedWindow.end] ?? 0) - HISTORY_ROW_GAP)
+      : 0
+  const historyIndex = useMemo(() => {
+    const map = new Map<string, number>()
+    historyMessages.forEach((message, index) => map.set(message.id, index))
+    return map
+  }, [historyMessages])
+
+  const activeSessionIdRef = useRef(activeSessionId)
+  activeSessionIdRef.current = activeSessionId
+  const historyIndexRef = useRef(historyIndex)
+  historyIndexRef.current = historyIndex
+  const historyMessagesRef = useRef(historyMessages)
+  historyMessagesRef.current = historyMessages
+  const historyTotalRef = useRef(historyTotal)
+  historyTotalRef.current = historyTotal
+  const resolvedWindowRef = useRef(resolvedWindow)
+  resolvedWindowRef.current = resolvedWindow
+  const prefixHeightsRef = useRef(prefixHeights)
+  prefixHeightsRef.current = prefixHeights
+  const averageHeightRef = useRef(averageMessageHeight)
+  averageHeightRef.current = averageMessageHeight
+  const visibleHistoryRef = useRef(visibleHistory)
+  visibleHistoryRef.current = visibleHistory
+  const pendingScrollRef = useRef<PendingScroll | null>(null)
+  const pendingRetriesRef = useRef(0)
+  const lastAnchorRef = useRef<{ messageId: string; offset: number; index: number } | null>(null)
+  const lastPersistedAnchorRef = useRef<string>('')
+  const scrollRafRef = useRef<number | null>(null)
+  const measuredVersionRef = useRef(heightVersion)
+  const lastLayoutVersionRef = useRef(layoutVersion)
+  const restoreDiagnosticsRef = useRef<{
+    sessionId: string
+    method: string
+    targetMessageId: string | null
+    expectedOffset: number
+    startedAt: number
+  } | null>(null)
+  const setWindowForSession = useCallback((sessionId: string | null, range: WindowRange) => {
+    setWindowState((previous) =>
+      previous.sessionId === sessionId && previous.start === range.start && previous.end === range.end
+        ? previous
+        : { sessionId, start: range.start, end: range.end },
+    )
+  }, [])
   const setActiveSessionId = useSetAtom(activeSessionIdAtom)
   const sessions = useAtomValue(sessionsAtom)
   const setSessions = useSetAtom(sessionsAtom)
@@ -948,36 +1118,10 @@ export function ChatView(): React.JSX.Element {
   // 右上角消息导航的显示条件：开关 + 消息数阈值，都在外观设置里配置。
   const messageNavEnabled = useAtomValue(messageNavEnabledAtom)
   const messageNavMinCount = clampMessageNavMinCount(useAtomValue(messageNavMinCountAtom))
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const followOutputRef = useRef(true)
-  const pendingHistoryAnchor = useRef<{ top: number; height: number } | null>(null)
-  /** 加载更早一批历史消息并保持当前阅读位置（向上插入不跳动）。 */
-  function loadEarlierHistory(): void {
-    if (effectiveStart <= 0) return
-    const element = scrollRef.current
-    if (element) {
-      pendingHistoryAnchor.current = { top: element.scrollTop, height: element.scrollHeight }
-    }
-    setHistoryStart(Math.max(0, effectiveStart - INITIAL_HISTORY_MESSAGES))
-  }
-  useLayoutEffect(() => {
-    const anchor = pendingHistoryAnchor.current
-    if (!anchor) return
-    pendingHistoryAnchor.current = null
-    const element = scrollRef.current
-    if (!element) return
-    element.scrollTop = Math.max(0, element.scrollHeight - anchor.height + anchor.top)
-  }, [historyStart])
-  useEffect(() => {
-    setHistoryStart(null)
-  }, [activeSessionId])
-  /** 已经按记忆定位过的会话：历史是异步到的，定位只能在 loaded 之后做一次。 */
-  const restoredSessionRef = useRef<string | null>(null)
-  const [showJump, setShowJump] = useState(false)
-
   useEffect(
     () => () => {
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
       // 关掉对话区（切视图、退出）时把最后一段滚动位置落盘。
       flushScroll()
     },
@@ -1014,61 +1158,68 @@ export function ChatView(): React.JSX.Element {
     }
   }
 
-  // 检索结果跳转：滚到目标轮次并短暂高亮。只消费一次，读不到就放弃并清空，
-  // 避免切回会话时又莫名跳一次。
+  /** 会话切换时把上一个会话的待写位置落盘，并重置窗口/锚点状态。 */
+  useEffect(() => {
+    restoredSessionRef.current = null
+    pendingScrollRef.current = null
+    pendingRetriesRef.current = 0
+    lastAnchorRef.current = null
+    lastPersistedAnchorRef.current = ''
+    setShowJump(false)
+    followOutputRef.current = true
+    setWindowState({ sessionId: activeSessionId, start: -1, end: -1 })
+    return () => {
+      flushScroll()
+    }
+  }, [activeSessionId])
+
+  // 容器尺寸/页面缩放变化 → 布局版本变化 → 高度缓存按版本失效并重新测量。
+  useEffect(() => {
+    const element = scrollRef.current
+    if (!element || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      const next = computeLayoutVersion(element)
+      setLayoutVersion((previous) => (previous === next ? previous : next))
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
+  // 检索结果跳转：滚动到目标轮次并短暂高亮；目标在未挂载历史里时先移窗再定位。
   useEffect(() => {
     if (!focusTurn) return
-    // 跨项目/跨会话跳转时历史还没读完：等当前会话 loaded 再定位，不能立刻放弃。
     if (!activeSessionId || !chat?.loaded) return
+    if (pendingScrollRef.current) return
     const target = focusTurn
-    const timer = window.setTimeout(() => {
-      const element = document.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(target)}"]`)
-      if (element) {
-        element.scrollIntoView({ block: 'center', behavior: 'smooth' })
-        element.classList.add('turn-focus')
-        window.setTimeout(() => element.classList.remove('turn-focus'), 1600)
+    const found = revealMessage(
+      { turnId: target },
+      { smooth: true, highlight: true, onDone: () => setFocusTurn(null) },
+    )
+    if (!found) {
+      // 目标已不在当前分支（删除/回退）时清空，避免反复尝试。
+      if (!historyMessagesRef.current.some((message) => message.turnId === target)) {
         setFocusTurn(null)
-        return
       }
-      const index = historyMessages.findIndex((message) => message.turnId === target)
-      if (index >= 0 && index < effectiveStart) {
-        setHistoryStart(Math.max(0, index - 4))
-      } else if (index >= 0) {
-        // 目标已挂载但当前 DOM 未命中，下一轮 effect 再尝试一次。
-        setHistoryStart((current) => (current === null ? effectiveStart : current))
-      }
-    }, 80)
-    return () => window.clearTimeout(timer)
-  }, [focusTurn, activeSessionId, chat?.loaded, setFocusTurn, messages.length, historyStart, effectiveStart, historyMessages])
+    }
+  }, [focusTurn, activeSessionId, chat?.loaded, historyMessages, setFocusTurn, layoutEpoch])
 
-  // 执行记录定位：滚到对应助手消息并短暂高亮。与检索跳转分开，检索落到整轮起点，
-  // 执行记录对应的是助手那一轮回复；同样只消费一次，读不到就放弃并清空。
+  // 执行记录定位：滚到对应助手消息并短暂高亮。
   const [executionAnchor, setExecutionAnchor] = useAtom(executionAnchorAtom)
   useEffect(() => {
     if (!executionAnchor) return
     if (!activeSessionId || !chat?.loaded) return
+    if (pendingScrollRef.current) return
     const target = executionAnchor
-    const timer = window.setTimeout(() => {
-      const root = scrollRef.current ?? document
-      const element =
-        root.querySelector<HTMLElement>(`.message.assistant[data-turn-id="${CSS.escape(target)}"]`) ??
-        root.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(target)}"]`)
-      if (element) {
-        element.scrollIntoView({ block: 'center', behavior: 'smooth' })
-        element.classList.remove('turn-focus')
-        void element.offsetWidth
-        element.classList.add('turn-focus')
-        window.setTimeout(() => element.classList.remove('turn-focus'), 1600)
+    const found = revealMessage(
+      { turnId: target, assistantOnly: true },
+      { smooth: true, highlight: true, onDone: () => setExecutionAnchor(null) },
+    )
+    if (!found) {
+      if (!historyMessagesRef.current.some((message) => message.turnId === target)) {
         setExecutionAnchor(null)
-        return
       }
-      const index = historyMessages.findIndex((message) => message.turnId === target)
-      if (index >= 0 && index < effectiveStart) {
-        setHistoryStart(Math.max(0, index - 4))
-      }
-    }, 80)
-    return () => window.clearTimeout(timer)
-  }, [executionAnchor, activeSessionId, chat?.loaded, messages.length, setExecutionAnchor, historyStart, effectiveStart, historyMessages])
+    }
+  }, [executionAnchor, activeSessionId, chat?.loaded, historyMessages, setExecutionAnchor, layoutEpoch])
 
   // Load the MCP snapshot once; later changes arrive through the shared atom.
   useEffect(() => {
@@ -1089,13 +1240,11 @@ export function ChatView(): React.JSX.Element {
   // picture (first open after launch). applyHistory merges persisted turns
   // with whatever live state already accumulated; it never wipes live turns.
   // 刷新恢复：先请求主进程把进行中轮次的快照推进轮询队列，再读历史。
-  // 日志对运行中的轮次只有 turn/start，历史接口会跳过它；快照事件经同一条
-  // 有序队列到达，重建 live 轮次后后续增量自然衔接。两种到达顺序都成立：
-  // 快照先到则 applyHistory 把它当 live-only 轮次保留；历史先到则快照随后重建。
   useEffect(() => {
     if (!activeSessionId) return
     if (getSessionChat(activeSessionId)?.loaded) return
     const sessionId = activeSessionId
+    const epoch = sessionChatEpoch(sessionId)
     void (async () => {
       try {
         await window.nioma.agent.recover(sessionId)
@@ -1104,11 +1253,10 @@ export function ChatView(): React.JSX.Element {
       }
       try {
         const turns = await window.nioma.session.history(sessionId)
-        updateSessionChat(sessionId, (state) => applyHistory(state, turns))
+        // 迟到的历史请求：若会话缓存已被淘汰/删除（代数变化），丢弃结果避免污染缓存。
+        updateSessionChatIfCurrent(sessionId, epoch, (state) => applyHistory(state, turns))
       } catch (cause) {
-        // A log from a newer version (or an unreadable one) must not look like an
-        // empty conversation: say why the pane has no history, then unlock it.
-        updateSessionChat(sessionId, markLoaded)
+        if (!updateSessionChatIfCurrent(sessionId, epoch, markLoaded)) return
         notify.error({
           title: '会话记录读取失败',
           description: formatIpcError(cause, '无法读取这段对话的历史'),
@@ -1117,134 +1265,458 @@ export function ChatView(): React.JSX.Element {
     })()
   }, [activeSessionId])
 
-  function scrollToLatest(): void {
-    followOutputRef.current = true
-    setShowJump(false)
-    const element = scrollRef.current
-    if (!element) return
-    element.scrollTop = element.scrollHeight
-    // 贴底不需要记位置：下次打开就该在底部。
-    if (activeSessionId) rememberScrollPosition(activeSessionId, null)
+  /** 记录/返回当前视口顶部第一条历史消息作为阅读锚点。 */
+  function captureViewportAnchor(
+    container: HTMLElement,
+  ): { messageId: string; offset: number; index: number } | null {
+    const containerRect = container.getBoundingClientRect()
+    const containerTop = containerRect.top
+    const containerBottom = containerRect.bottom
+    const rows = container.querySelectorAll<HTMLElement>('.message[data-message-id]')
+    for (const row of rows) {
+      const rect = row.getBoundingClientRect()
+      // 视口上方的行跳过；一旦行在视口下方（中间是占位空白区），说明当前窗口
+      // 没有消息可见，需要走近似下标滑窗而不是把远在视口外的行当成锚点。
+      if (rect.bottom <= containerTop + 1) continue
+      if (rect.top >= containerBottom - 1) break
+      const id = row.getAttribute('data-message-id')
+      if (!id) continue
+      const index = historyIndexRef.current.get(id)
+      if (index === undefined) continue
+      const offset = rect.top - containerTop
+      const previous = lastAnchorRef.current
+      if (!previous || previous.messageId !== id || Math.abs(previous.offset - offset) > 0.5) {
+        lastAnchorRef.current = { messageId: id, offset, index }
+      }
+      return { messageId: id, offset, index }
+    }
+    return null
+  }
+
+  function persistCurrentAnchor(container: HTMLElement, anchor: { messageId: string; offset: number } | null): void {
+    const sessionId = activeSessionIdRef.current
+    if (!sessionId) return
+    const nearBottom = isNearBottom(container.scrollTop, container.scrollHeight, container.clientHeight)
+    if (nearBottom) {
+      if (lastPersistedAnchorRef.current !== `${sessionId}:bottom`) {
+        lastPersistedAnchorRef.current = `${sessionId}:bottom`
+        rememberScrollAnchor(sessionId, null)
+      }
+      return
+    }
+    if (!anchor) return
+    const key = `${sessionId}:${anchor.messageId}:${Math.round(anchor.offset)}:${layoutVersionRef.current}`
+    // 偏移每变化超过 1px 也更新（内存表很便宜，落盘由 writer 防抖）。
+    const previous = lastAnchorRef.current
+    if (
+      lastPersistedAnchorRef.current.startsWith(`${sessionId}:${anchor.messageId}:`) &&
+      Math.abs(Number(lastPersistedAnchorRef.current.split(':')[2] ?? 0) - Math.round(anchor.offset)) < 1 &&
+      lastPersistedAnchorRef.current.endsWith(`:${layoutVersionRef.current}`)
+    ) {
+      return
+    }
+    void previous
+    lastPersistedAnchorRef.current = key
+    rememberScrollAnchor(sessionId, {
+      messageId: anchor.messageId,
+      offset: anchor.offset,
+      nearBottom: false,
+      layoutVersion: layoutVersionRef.current,
+      scrollTop: container.scrollTop,
+    })
+  }
+
+  /** 通过前缀高度估算 scrollTop 处的消息下标（独占占位空白区时使用）。 */
+  function approximateIndexAtTop(scrollTop: number): number {
+    const prefix = prefixHeightsRef.current
+    const total = historyTotalRef.current
+    if (total <= 0) return 0
+    let low = 0
+    let high = total - 1
+    while (low < high) {
+      const mid = (low + high) >> 1
+      if ((prefix[mid + 1] ?? 0) >= scrollTop) high = mid
+      else low = mid + 1
+    }
+    return Math.min(total - 1, Math.max(0, low))
+  }
+
+  function scheduleScrollSync(): void {
+    if (scrollRafRef.current !== null) return
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null
+      handleScroll()
+    })
   }
 
   /**
-   * 跳到某条消息：右上角消息导航点进来时用。
-   *
-   * 与检索结果的 turn-focus 共用同一套反馈：居中滚过去 + 短暂高亮。先摘类再
-   * 强制回流，连续点同一条时动画才会重新播一遍，否则第二次点击毫无反应。
+   * 滚动处理（rAF 合并）：更新跟随/跳转按钮、记录阅读锚点、按需滑动窗口。
+   * 不在这里同步读取大量 DOM 属性；只在已挂载窗口内找到视口顶部锚点。
    */
-  function jumpToMessage(id: string): void {
-    const perform = (): void => {
-      const root = scrollRef.current
-      if (!root) return
-      const element = root.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`)
-      if (!element) return
-      element.scrollIntoView({ block: 'center', behavior: 'smooth' })
-      element.classList.remove('turn-focus')
-      void element.offsetWidth
-      element.classList.add('turn-focus')
-      window.setTimeout(() => element.classList.remove('turn-focus'), 1600)
-    }
-    const root = scrollRef.current
-    if (root?.querySelector(`[data-message-id="${CSS.escape(id)}"]`)) {
-      perform()
-      return
-    }
-    // 目标在尚未挂载的更早历史里：展开到能覆盖目标的窗口后再滚动定位。
-    const index = historyMessages.findIndex((message) => message.id === id)
-    if (index < 0) return
-    setHistoryStart(Math.max(0, index))
-    window.setTimeout(perform, 80)
-  }
-
   function handleScroll(): void {
     const element = scrollRef.current
-    if (!element) return
+    const sessionId = activeSessionIdRef.current
+    if (!element || !sessionId) return
     const nearBottom = isNearBottom(element.scrollTop, element.scrollHeight, element.clientHeight)
     if (followOutputRef.current !== nearBottom) {
       followOutputRef.current = nearBottom
       setShowJump(!nearBottom)
-      // 用户翻到历史区域时冻结当前窗口，后续新消息只追加不挤掉顶部已读内容。
-      if (!nearBottom && historyStart === null) {
-        setHistoryStart(effectiveStart)
+    }
+    if (pendingScrollRef.current) return
+    const total = historyTotalRef.current
+    if (nearBottom) {
+      persistCurrentAnchor(element, null)
+      if (total > 0) {
+        const tail = tailWindow(total)
+        const currentWindow = resolvedWindowRef.current
+        if (tail.start !== currentWindow.start || tail.end !== currentWindow.end) {
+          // 回到底部时把窗口收回到尾部，回收早期历史 DOM。
+          setWindowForSession(sessionId, tail)
+        }
+      }
+      lastAnchorRef.current = null
+      return
+    }
+    if (total <= 0) return
+    let anchor = captureViewportAnchor(element)
+    // 视口落在上下占位空白区（常见于快速拖动滚动条）：按前缀高度估算当前消息，
+    // 并把「视口在该消息内的偏移」作为校正目标，避免停留在空白区。
+    let pendingTarget: { messageId: string; offset: number } | null = null
+    if (!anchor) {
+      const approxIndex = approximateIndexAtTop(element.scrollTop)
+      const approxMessage = historyMessagesRef.current[approxIndex]
+      if (approxMessage) {
+        const within = Math.max(
+          0,
+          element.scrollTop - (prefixHeightsRef.current[approxIndex] ?? 0),
+        )
+        anchor = { messageId: approxMessage.id, offset: -within, index: approxIndex }
+        pendingTarget = { messageId: approxMessage.id, offset: -within }
+        lastAnchorRef.current = anchor
       }
     }
-    if (!nearBottom && element.scrollTop <= 48 && effectiveStart > 0) {
-      loadEarlierHistory()
+    if (anchor) {
+      persistCurrentAnchor(element, anchor)
     }
-    // 贴着底部时不记位置（下次启动自然回到底部）；只有用户往回翻了才记。
-    if (activeSessionId) {
-      rememberScrollPosition(activeSessionId, nearBottom ? null : element.scrollTop)
+    const anchorIndex = anchor ? anchor.index : approximateIndexAtTop(element.scrollTop)
+    const currentWindow = resolvedWindowRef.current
+    const next = slideWindowForAnchor(currentWindow, anchorIndex, total)
+    if (next && (next.start !== currentWindow.start || next.end !== currentWindow.end)) {
+      if (pendingTarget) {
+        pendingScrollRef.current = { kind: 'anchor', ...pendingTarget }
+      } else if (anchor) {
+        pendingScrollRef.current = {
+          kind: 'anchor',
+          messageId: anchor.messageId,
+          offset: anchor.offset,
+        }
+      }
+      setWindowForSession(sessionId, next)
     }
   }
 
-  /**
-   * 切会话：离开前把上一个会话的阅读位置刷盘，再按记下的位置恢复。
-   *
-   * 没记过（新会话、或从未滚动过）就贴到底，与之前的行为一致。
-   */
-  useEffect(() => {
-    const sessionId = activeSessionId
-    const remembered = sessionId ? scrollPositionFor(sessionId) : undefined
-    // 历史是异步到的，真正的定位在 loaded 之后那一步；这里先把跟随状态摆对，
-    // 避免历史回填时又贴到底。
-    restoredSessionRef.current = null
-    followOutputRef.current = remembered === undefined
-    setShowJump(false)
-    const frame = requestAnimationFrame(() => {
-      const element = scrollRef.current
-      if (!element) return
-      if (remembered === undefined) {
-        element.scrollTop = element.scrollHeight
-        return
-      }
-      element.scrollTop = clampScrollTop(remembered, element.scrollHeight, element.clientHeight)
-      const nearBottom = isNearBottom(element.scrollTop, element.scrollHeight, element.clientHeight)
-      followOutputRef.current = nearBottom
-      setShowJump(!nearBottom)
-    })
-    return () => {
-      cancelAnimationFrame(frame)
-      // 跳走前把待写的位置落盘：靠防抖的话这次切换就丢了。
-      flushScroll()
+  /** 加载更早一批历史（滑动窗口向上移动，不累计挂载）。 */
+  function loadEarlierHistory(): void {
+    const element = scrollRef.current
+    const sessionId = activeSessionIdRef.current
+    const total = historyTotalRef.current
+    const current = resolvedWindowRef.current
+    if (!element || !sessionId || total <= 0) return
+    if (current.start <= 0) return
+    const anchor = captureViewportAnchor(element)
+    const nextStart = Math.max(0, current.start - Math.ceil(HISTORY_MAX_MOUNTED / 2))
+    const next = clampWindow(nextStart, total)
+    if (anchor) {
+      pendingScrollRef.current = { kind: 'anchor', messageId: anchor.messageId, offset: anchor.offset }
     }
+    followOutputRef.current = false
+    setShowJump(true)
+    setWindowForSession(sessionId, next)
+  }
+
+  function scrollToLatest(): void {
+    followOutputRef.current = true
+    setShowJump(false)
+    const sessionId = activeSessionIdRef.current
+    if (sessionId) {
+      lastPersistedAnchorRef.current = `${sessionId}:bottom`
+      rememberScrollAnchor(sessionId, null)
+    }
+    lastAnchorRef.current = null
+    pendingScrollRef.current = { kind: 'bottom' }
+    if (sessionId && historyTotalRef.current > 0) {
+      setWindowForSession(sessionId, tailWindow(historyTotalRef.current))
+    }
+    const element = scrollRef.current
+    if (element) element.scrollTop = element.scrollHeight
+  }
+
+  /**
+   * 让某条消息进入挂载窗口并定位：支持 MessageNav、搜索、执行记录跳转到
+   * 尚未挂载的早期历史消息。
+   */
+  function revealMessage(
+    target: { messageId?: string; turnId?: string; assistantOnly?: boolean },
+    options: { smooth?: boolean; highlight?: boolean; onDone?: () => void } = {},
+  ): boolean {
+    const sessionId = activeSessionIdRef.current
+    if (!sessionId) return false
+    const messages = historyMessagesRef.current
+    const total = messages.length
+    if (total <= 0) return false
+    let index = target.messageId ? historyIndexRef.current.get(target.messageId) : undefined
+    if (index === undefined && target.turnId) {
+      index = messages.findIndex(
+        (message) =>
+          message.turnId === target.turnId && (!target.assistantOnly || message.role === 'assistant'),
+      )
+    }
+    if (index === undefined || index < 0) return false
+    followOutputRef.current = false
+    setShowJump(true)
+    const current = resolvedWindowRef.current
+    const inWindow = index >= current.start && index < current.end
+    if (!inWindow) {
+      setWindowForSession(sessionId, windowAroundIndex(index, total))
+    }
+    pendingScrollRef.current = {
+      kind: 'anchor',
+      ...(target.messageId ? { messageId: target.messageId } : {}),
+      ...(target.turnId ? { turnId: target.turnId } : {}),
+      ...(target.assistantOnly ? { assistantOnly: true } : {}),
+      offset: 0,
+      center: true,
+      // 跨未挂载历史跳转直接定位（不做长距离平滑滚动动画），避免目标迟迟不可见。
+      smooth: inWindow && (options.smooth ?? true),
+      highlight: options.highlight ?? true,
+      ...(options.onDone ? { onDone: options.onDone } : {}),
+    }
+    pendingRetriesRef.current = 0
+    bumpLayout()
+    return true
+  }
+
+  function jumpToMessage(id: string): void {
+    revealMessage({ messageId: id }, { smooth: true, highlight: true })
+  }
+
+  // 打开/切到前台即刷新会话 LRU 的真实访问时间。
+  useEffect(() => {
+    touchSessionChat(activeSessionId)
   }, [activeSessionId])
 
-  /**
-   * 历史到齐后按记忆定位。
-   *
-   * 切会话那一刻消息列表还是空的（历史在异步读），scrollHeight 撑不起来，
-   * 位置会被夹成 0；所以等 `loaded` 之后再来一次，并且等两帧让消息完成布局。
-   */
+  // 历史到齐后按锚点恢复阅读位置（锚点优先，旧像素数据回退）。
+  useEffect(() => {
+    if (!activeSessionId || !chat?.loaded) return
+    if (restoredSessionRef.current === activeSessionId) return
+    restoredSessionRef.current = activeSessionId
+    const sessionId = activeSessionId
+    const messages = historyMessagesRef.current
+    const total = messages.length
+    const startedAt = performance.now()
+    const anchor = scrollAnchorFor(sessionId)
+    const legacyTop = hasLegacyScrollPosition(sessionId) ? scrollPositionFor(sessionId) : undefined
+    pendingScrollRef.current = null
+    pendingRetriesRef.current = 0
+    lastAnchorRef.current = null
+    const plan = planScrollRestore({
+      ...(anchor ? { anchor } : {}),
+      ...(legacyTop !== undefined ? { legacyTop } : {}),
+      messageIds: messages.map((message) => message.id),
+      averageHeight: averageHeightRef.current,
+      currentLayoutVersion: layoutVersionRef.current,
+    })
+    restoreDiagnosticsRef.current = {
+      sessionId,
+      method: plan.method,
+      targetMessageId: plan.messageId,
+      expectedOffset: plan.offset,
+      startedAt,
+    }
+    if (plan.mode === 'bottom') {
+      followOutputRef.current = true
+      setShowJump(false)
+      if (total > 0) setWindowForSession(sessionId, plan.window)
+      pendingScrollRef.current = { kind: 'bottom' }
+    } else {
+      followOutputRef.current = false
+      setShowJump(true)
+      setWindowForSession(sessionId, plan.window)
+      pendingScrollRef.current = plan.messageId
+        ? { kind: 'anchor', messageId: plan.messageId, offset: plan.offset }
+        : { kind: 'bottom' }
+    }
+    bumpLayout()
+  }, [activeSessionId, chat?.loaded, bumpLayout, setWindowForSession])
+
+  // 窗口位置随消息总数变化：跟随底部时贴尾；阅读历史时只做边界 clamp。
   useEffect(() => {
     const sessionId = activeSessionId
-    if (!sessionId || !chat?.loaded) return
-    if (restoredSessionRef.current === sessionId) return
-    const remembered = scrollPositionFor(sessionId)
-    // 记住的位置可能落在早期历史里：先展开完整历史再按像素恢复，避免被夹到顶部。
-    if (remembered !== undefined && effectiveStart > 0) {
-      setHistoryStart(0)
+    if (!sessionId || historyTotal <= 0) return
+    if (followOutputRef.current) {
+      setWindowForSession(sessionId, tailWindow(historyTotal))
       return
     }
-    restoredSessionRef.current = sessionId
-    if (remembered === undefined) return
-
-    let inner = 0
-    const outer = requestAnimationFrame(() => {
-      inner = requestAnimationFrame(() => {
-        const element = scrollRef.current
-        if (!element) return
-        element.scrollTop = clampScrollTop(remembered, element.scrollHeight, element.clientHeight)
-        const nearBottom = isNearBottom(element.scrollTop, element.scrollHeight, element.clientHeight)
-        followOutputRef.current = nearBottom
-        setShowJump(!nearBottom)
-      })
+    setWindowState((previous) => {
+      if (previous.sessionId !== sessionId || previous.start < 0) return previous
+      const maxStart = Math.max(0, historyTotal - HISTORY_MAX_MOUNTED)
+      const start = Math.min(previous.start, maxStart)
+      const end = Math.min(historyTotal, Math.max(start + 1, Math.min(previous.end, start + HISTORY_MAX_MOUNTED)))
+      if (start === previous.start && end === previous.end) return previous
+      return { sessionId, start, end }
     })
-    return () => {
-      cancelAnimationFrame(outer)
-      cancelAnimationFrame(inner)
+  }, [historyTotal, activeSessionId, setWindowForSession])
+
+  // 统一的布局后校正：处理窗口滑动/恢复/跳转的锚点定位，以及高度/布局变化后的阅读位置稳定。
+  useLayoutEffect(() => {
+    const element = scrollRef.current
+    if (!element) return
+    const sessionId = activeSessionIdRef.current
+    ;(window as unknown as { __benchHistoryWindow?: unknown }).__benchHistoryWindow = {
+      start: resolvedWindow.start,
+      end: resolvedWindow.end,
+      total: historyTotal,
+      mounted: resolvedWindow.end - resolvedWindow.start,
     }
-  }, [activeSessionId, chat?.loaded, effectiveStart, historyStart])
+    const pending = pendingScrollRef.current
+    if (pending) {
+      if (pending.kind === 'bottom') {
+        element.scrollTop = element.scrollHeight
+        pendingScrollRef.current = null
+        pendingRetriesRef.current = 0
+        lastAnchorRef.current = null
+        const diagnostics = restoreDiagnosticsRef.current
+        if (diagnostics && diagnostics.sessionId === sessionId) {
+          restoreDiagnosticsRef.current = null
+          ;(window as unknown as { __benchScrollRestore?: unknown }).__benchScrollRestore = {
+            sessionId,
+            method: diagnostics.method,
+            targetMessageId: diagnostics.targetMessageId,
+            expectedOffset: diagnostics.expectedOffset,
+            actualOffset: 0,
+            errorPx: 0,
+            elapsedMs: Math.round((performance.now() - diagnostics.startedAt) * 10) / 10,
+            ok: true,
+          }
+        }
+        pending.onDone?.()
+        return
+      }
+      if (pending.kind === 'top') {
+        element.scrollTop = pending.top
+        pendingScrollRef.current = null
+        pending.onDone?.()
+        return
+      }
+      let target: HTMLElement | null = null
+      if (pending.messageId) {
+        target = element.querySelector<HTMLElement>(
+          `.message[data-message-id="${CSS.escape(pending.messageId)}"]`,
+        )
+      }
+      if (!target && pending.turnId) {
+        const selector = pending.assistantOnly
+          ? `.message.assistant[data-turn-id="${CSS.escape(pending.turnId)}"]`
+          : `.message[data-turn-id="${CSS.escape(pending.turnId)}"]`
+        target = element.querySelector<HTMLElement>(selector)
+      }
+      if (!target) {
+        if (pendingRetriesRef.current < 4) {
+          pendingRetriesRef.current += 1
+          requestAnimationFrame(() => bumpLayout())
+        } else {
+          pendingRetriesRef.current = 0
+          pendingScrollRef.current = null
+          const diagnostics = restoreDiagnosticsRef.current
+          if (diagnostics && diagnostics.sessionId === sessionId) {
+            restoreDiagnosticsRef.current = null
+            ;(window as unknown as { __benchScrollRestore?: unknown }).__benchScrollRestore = {
+              sessionId,
+              method: diagnostics.method,
+              targetMessageId: diagnostics.targetMessageId,
+              expectedOffset: diagnostics.expectedOffset,
+              actualOffset: null,
+              errorPx: null,
+              elapsedMs: Math.round((performance.now() - diagnostics.startedAt) * 10) / 10,
+              ok: false,
+            }
+          }
+          pending.onDone?.()
+        }
+        return
+      }
+      pendingRetriesRef.current = 0
+      pendingScrollRef.current = null
+      if (pending.center) {
+        target.scrollIntoView({ block: 'center', behavior: pending.smooth ? 'smooth' : 'auto' })
+        if (pending.highlight) highlightMessageRow(target)
+        pending.onDone?.()
+        return
+      }
+      const containerTop = element.getBoundingClientRect().top
+      const actualOffset = target.getBoundingClientRect().top - containerTop
+      const delta = actualOffset - pending.offset
+      if (Math.abs(delta) > 0.5) {
+        element.scrollTop = Math.max(0, element.scrollTop + delta)
+      }
+      const settled = target.getBoundingClientRect().top - element.getBoundingClientRect().top
+      const targetId = target.getAttribute('data-message-id') ?? ''
+      const targetIndex = historyIndexRef.current.get(targetId)
+      if (targetIndex !== undefined) {
+        lastAnchorRef.current = { messageId: targetId, offset: settled, index: targetIndex }
+        persistCurrentAnchor(element, { messageId: targetId, offset: settled })
+      }
+      if (pending.highlight) highlightMessageRow(target)
+      const diagnostics = restoreDiagnosticsRef.current
+      if (diagnostics && diagnostics.sessionId === sessionId) {
+        restoreDiagnosticsRef.current = null
+        ;(window as unknown as { __benchScrollRestore?: unknown }).__benchScrollRestore = {
+          sessionId,
+          method: diagnostics.method,
+          targetMessageId: diagnostics.targetMessageId,
+          expectedOffset: diagnostics.expectedOffset,
+          actualOffset: Math.round(settled * 10) / 10,
+          errorPx: Math.round(Math.abs(settled - diagnostics.expectedOffset) * 10) / 10,
+          elapsedMs: Math.round((performance.now() - diagnostics.startedAt) * 10) / 10,
+          ok: Math.abs(settled - diagnostics.expectedOffset) <= 2,
+        }
+      }
+      pending.onDone?.()
+      return
+    }
+    const layoutChanged = lastLayoutVersionRef.current !== layoutVersion
+    const heightsChanged = measuredVersionRef.current !== heightVersion
+    lastLayoutVersionRef.current = layoutVersion
+    measuredVersionRef.current = heightVersion
+    if (layoutChanged || heightsChanged) {
+      if (followOutputRef.current) {
+        // 贴底阅读时布局/高度变化（窗口缩放、图片加载）继续保持贴底。
+        element.scrollTop = element.scrollHeight
+      } else {
+        const anchor = lastAnchorRef.current
+        if (anchor) {
+          const row = element.querySelector<HTMLElement>(
+            `.message[data-message-id="${CSS.escape(anchor.messageId)}"]`,
+          )
+          if (row) {
+            const delta =
+              row.getBoundingClientRect().top - element.getBoundingClientRect().top - anchor.offset
+            if (Math.abs(delta) > 0.5) {
+              element.scrollTop = Math.max(0, element.scrollTop + delta)
+            }
+          }
+        }
+      }
+    }
+  }, [
+    layoutEpoch,
+    resolvedWindow.start,
+    resolvedWindow.end,
+    historyTotal,
+    layoutVersion,
+    heightVersion,
+    bumpLayout,
+  ])
 
   useEffect(() => {
     const element = scrollRef.current
@@ -1916,16 +2388,39 @@ export function ChatView(): React.JSX.Element {
   const messageState = streamingLast
     ? `${historyState ? `${historyState},` : ''}${streamingLast.role}:${streamingLast.text.length}:${streamingLast.status ?? 'none'}`
     : historyState
-  // 首次排版后才允许跳过屏外内容，保证按像素恢复阅读位置时有真实行高。
-  // 共用一个观察器，流式更新时不重新测量已完成的历史消息。
+  // 高度追踪：持续观察已挂载的历史消息（代码块展开、图片加载、工具输出分页都会
+  // 改变高度），把高度写入按会话+布局版本隔离的有界缓存，并触发占位/位置校正。
   const measureHistoryRow = useMemo(() => {
     if (typeof ResizeObserver === 'undefined') return undefined
-    const observer = new ResizeObserver(entries => {
-      for (const { target, contentRect } of entries) {
-        if (!(target instanceof HTMLElement) || contentRect.height <= 0) continue
-        observer.unobserve(target)
-        target.style.setProperty('--message-height', `${contentRect.height}px`)
+    let raf = 0
+    let pending = false
+    const scheduleFlush = (): void => {
+      pending = true
+      if (raf) return
+      raf = requestAnimationFrame(() => {
+        raf = 0
+        if (!pending) return
+        pending = false
+        setHeightVersion((value) => value + 1)
+      })
+    }
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const target = entry.target
+        if (!(target instanceof HTMLElement)) continue
+        const borderBox = entry.borderBoxSize?.[0]
+        const height = borderBox ? borderBox.blockSize : entry.contentRect.height
+        if (!(height > 0)) continue
+        const id = target.getAttribute('data-message-id')
+        const sessionId = target.getAttribute('data-session-id') ?? activeSessionIdRef.current
+        if (!id || !sessionId) continue
+        const version = layoutVersionRef.current
+        const previous = messageHeightCache.get(sessionId, version, id)
+        if (previous !== undefined && Math.abs(previous - height) < 0.5) continue
+        messageHeightCache.set(sessionId, version, id, height)
+        target.style.setProperty('--message-height', `${Math.round(height)}px`)
         target.classList.add('measured-history')
+        scheduleFlush()
       }
     })
     return (row: HTMLElement | null) => {
@@ -2132,7 +2627,7 @@ export function ChatView(): React.JSX.Element {
       ) : null}
 
       <div className="messages-wrap">
-        <div className="messages" ref={scrollRef} onScroll={handleScroll}>
+        <div className="messages" ref={scrollRef} onScroll={scheduleScrollSync}>
         {messages.length === 0 ? (
           activeSessionId && (!chat || !chat.loaded) ? (
             // First open after launch while the log is still being read;
@@ -2146,6 +2641,13 @@ export function ChatView(): React.JSX.Element {
           )
         ) : (
           <>
+            {topSpacerHeight > 0 ? (
+              <div
+                className="history-spacer history-spacer-top"
+                style={{ height: `${Math.round(topSpacerHeight)}px` }}
+                aria-hidden="true"
+              />
+            ) : null}
             {hiddenHistoryCount > 0 ? (
               <div className="history-more">
                 <Button
@@ -2176,6 +2678,13 @@ export function ChatView(): React.JSX.Element {
               setExecutionDetails={setExecutionDetails}
               setGallery={setGallery}
             />
+            {bottomSpacerHeight > 0 ? (
+              <div
+                className="history-spacer history-spacer-bottom"
+                style={{ height: `${Math.round(bottomSpacerHeight)}px` }}
+                aria-hidden="true"
+              />
+            ) : null}
             {streamingLast ? (
               <MessageArticle
                 key={streamingLast.id}
@@ -2555,6 +3064,7 @@ const MessageArticle = memo(function MessageArticle({
       className={`message ${message.role}`}
       data-message-id={message.id}
       data-message-role={message.role}
+      {...(activeSessionId ? { 'data-session-id': activeSessionId } : {})}
       {...(message.turnId ? { 'data-turn-id': message.turnId } : {})}
       {...(turnNumber !== undefined ? { 'data-turn-number': turnNumber } : {})}
     >
@@ -2600,7 +3110,11 @@ const MessageArticle = memo(function MessageArticle({
         <div className={`message-text${message.role === 'assistant' ? ' markdown' : ''}`}>
           {message.role === 'assistant' ? (
             message.text ? (
-              <StreamingMarkdown text={message.text} />
+              streaming ? (
+                <StreamingMarkdown text={message.text} />
+              ) : (
+                <Markdown text={message.text} />
+              )
             ) : message.status === 'streaming' ? (
               message.thinking ? (
                 ''

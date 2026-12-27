@@ -1653,6 +1653,13 @@ button.danger:hover {
   padding: 4px 0 10px;
 }
 
+/* 长会话历史窗口的上下占位：只撑滚动条高度，不渲染隐藏消息 DOM。 */
+.messages > .history-spacer {
+  flex: none;
+  width: 100%;
+  pointer-events: none;
+}
+
 .history-more-button {
   font-size: 12px;
 }

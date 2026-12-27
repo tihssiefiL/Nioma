@@ -44,6 +44,7 @@ export {
   QUIT_MODES,
   sanitizeComposerDrafts,
   sanitizePreviewTabs,
+  sanitizeScrollAnchors,
   sanitizeScrollPositions,
   SIDE_PANEL_TABS,
   THEME_MODES,
@@ -60,7 +61,7 @@ export {
   parseMediaUrl,
 } from './media'
 export type { FileMedia, MediaKind, MediaReference } from './media'
-export type { DraftFileRef, GitChangeView, LinkOpenMode, NotificationPlacement, PreviewTabRecord, QuitMode, SelectionRestore, SidePanelTab, TerminalPlatformKey, TerminalShellPrefs, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds, WindowState } from './ui'
+export type { DraftFileRef, GitChangeView, LinkOpenMode, NotificationPlacement, PreviewTabRecord, QuitMode, ScrollAnchorRecord, SelectionRestore, SidePanelTab, TerminalPlatformKey, TerminalShellPrefs, ThemeMode, UiBootstrap, UiPrefs, UiPrefsPatch, WindowBounds, WindowState } from './ui'
 export {
   isTerminalHeight,
   sanitizeTerminalShellPrefs,

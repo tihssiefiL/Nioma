@@ -803,6 +803,11 @@ declare global {
         setDraft(draftKey: string, text: string, files?: DraftFileRef[]): Promise<void>
         /** 某个会话的阅读位置落盘；`null` 删除这条记录。 */
         setScroll(sessionId: string, top: number | null): Promise<void>
+        /** 阅读锚点（消息 id + 视口偏移）落盘；null 删除该会话记录。 */
+        setScrollAnchor(
+          sessionId: string,
+          anchor: import('@nioma/protocol').ScrollAnchorRecord | null,
+        ): Promise<void>
         /** 主进程改了偏好（菜单栏 ⌘+ / ⌘-）后推送；返回取消订阅。 */
         onChanged(listener: (prefs: UiPrefs) => void): () => void
         /** 菜单栏/快捷键触发的命令；返回取消订阅。 */

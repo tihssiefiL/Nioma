@@ -3,6 +3,7 @@ import {
   clampUiScale,
   DEFAULT_UI_SCALE,
   isComposerDraftKey,
+  sanitizeScrollAnchors,
   UI_IPC,
 } from '@nioma/protocol'
 import type { UiBootstrap, UiPrefs, UiPrefsPatch } from '@nioma/protocol'
@@ -112,6 +113,7 @@ export function registerUiIpc(store: UiPrefsStore, hooks: UiIpcHooks = {}): void
       ...(prefs.gitChangeView !== undefined ? { gitChangeView: prefs.gitChangeView } : {}),
       ...(prefs.previewTabs !== undefined ? { previewTabs: prefs.previewTabs } : {}),
       ...(prefs.scrollPositions !== undefined ? { scrollPositions: prefs.scrollPositions } : {}),
+      ...(prefs.scrollAnchors !== undefined ? { scrollAnchors: prefs.scrollAnchors } : {}),
       ...(prefs.terminalHeight !== undefined ? { terminalHeight: prefs.terminalHeight } : {}),
       ...(prefs.terminalShell !== undefined ? { terminalShell: prefs.terminalShell } : {}),
       ...(prefs.notifyPlacement !== undefined ? { notifyPlacement: prefs.notifyPlacement } : {}),
@@ -150,5 +152,17 @@ export function registerUiIpc(store: UiPrefsStore, hooks: UiIpcHooks = {}): void
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('无效的会话 id')
     if (top !== null && typeof top !== 'number') throw new Error('无效的阅读位置')
     store.setScrollPosition(sessionId, top)
+  })
+
+  // 阅读锚点（消息 id + 视口偏移）：切会话/重新进入优先恢复锚点，旧像素位置作回退。
+  ipcMain.handle(UI_IPC.SET_SCROLL_ANCHOR, (_event, sessionId: unknown, anchor: unknown): void => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('无效的会话 id')
+    if (anchor === null) {
+      store.setScrollAnchor(sessionId, null)
+      return
+    }
+    const clean = sanitizeScrollAnchors({ [sessionId]: anchor })[sessionId]
+    if (!clean) throw new Error('无效的阅读锚点')
+    store.setScrollAnchor(sessionId, clean)
   })
 }
