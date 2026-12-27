@@ -369,6 +369,8 @@ export function ChatView(): React.JSX.Element {
   const lastAnchorRef = useRef<{ messageId: string; offset: number; index: number } | null>(null)
   const lastPersistedAnchorRef = useRef<string>('')
   const scrollRafRef = useRef<number | null>(null)
+  /** 程序化 scrollTop 校正后的那次 scroll 事件不回写锚点/窗口，避免自触发覆盖锚点。 */
+  const skipScrollSyncRef = useRef<number | null>(null)
   const measuredVersionRef = useRef(heightVersion)
   const lastLayoutVersionRef = useRef(layoutVersion)
   const restoreDiagnosticsRef = useRef<{
@@ -1349,6 +1351,14 @@ export function ChatView(): React.JSX.Element {
     })
   }
 
+  function setScrollTopProgrammatically(element: HTMLElement, next: number): void {
+    const max = Math.max(0, element.scrollHeight - element.clientHeight)
+    const clamped = Math.max(0, Math.min(next, max))
+    if (Math.abs(clamped - element.scrollTop) < 0.5) return
+    element.scrollTop = clamped
+    skipScrollSyncRef.current = element.scrollTop
+  }
+
   /**
    * 滚动处理（rAF 合并）：更新跟随/跳转按钮、记录阅读锚点、按需滑动窗口。
    * 不在这里同步读取大量 DOM 属性；只在已挂载窗口内找到视口顶部锚点。
@@ -1357,6 +1367,11 @@ export function ChatView(): React.JSX.Element {
     const element = scrollRef.current
     const sessionId = activeSessionIdRef.current
     if (!element || !sessionId) return
+    if (skipScrollSyncRef.current !== null) {
+      const expected = skipScrollSyncRef.current
+      skipScrollSyncRef.current = null
+      if (Math.abs(element.scrollTop - expected) < 1) return
+    }
     const nearBottom = isNearBottom(element.scrollTop, element.scrollHeight, element.clientHeight)
     if (followOutputRef.current !== nearBottom) {
       followOutputRef.current = nearBottom
@@ -1448,7 +1463,7 @@ export function ChatView(): React.JSX.Element {
       setWindowForSession(sessionId, tailWindow(historyTotalRef.current))
     }
     const element = scrollRef.current
-    if (element) element.scrollTop = element.scrollHeight
+    if (element) setScrollTopProgrammatically(element, element.scrollHeight)
   }
 
   /**
@@ -1581,7 +1596,7 @@ export function ChatView(): React.JSX.Element {
     const pending = pendingScrollRef.current
     if (pending) {
       if (pending.kind === 'bottom') {
-        element.scrollTop = element.scrollHeight
+        setScrollTopProgrammatically(element, element.scrollHeight)
         pendingScrollRef.current = null
         pendingRetriesRef.current = 0
         lastAnchorRef.current = null
@@ -1603,7 +1618,7 @@ export function ChatView(): React.JSX.Element {
         return
       }
       if (pending.kind === 'top') {
-        element.scrollTop = pending.top
+        setScrollTopProgrammatically(element, pending.top)
         pendingScrollRef.current = null
         pending.onDone?.()
         return
@@ -1657,7 +1672,7 @@ export function ChatView(): React.JSX.Element {
       const actualOffset = target.getBoundingClientRect().top - containerTop
       const delta = actualOffset - pending.offset
       if (Math.abs(delta) > 0.5) {
-        element.scrollTop = Math.max(0, element.scrollTop + delta)
+        setScrollTopProgrammatically(element, element.scrollTop + delta)
       }
       const settled = target.getBoundingClientRect().top - element.getBoundingClientRect().top
       const targetId = target.getAttribute('data-message-id') ?? ''
@@ -1691,7 +1706,7 @@ export function ChatView(): React.JSX.Element {
     if (layoutChanged || heightsChanged) {
       if (followOutputRef.current) {
         // 贴底阅读时布局/高度变化（窗口缩放、图片加载）继续保持贴底。
-        element.scrollTop = element.scrollHeight
+        setScrollTopProgrammatically(element, element.scrollHeight)
       } else {
         const anchor = lastAnchorRef.current
         if (anchor) {
@@ -1702,7 +1717,7 @@ export function ChatView(): React.JSX.Element {
             const delta =
               row.getBoundingClientRect().top - element.getBoundingClientRect().top - anchor.offset
             if (Math.abs(delta) > 0.5) {
-              element.scrollTop = Math.max(0, element.scrollTop + delta)
+              setScrollTopProgrammatically(element, element.scrollTop + delta)
             }
           }
         }
