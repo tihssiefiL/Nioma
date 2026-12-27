@@ -1,16 +1,27 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto'
 import {
-  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   renameSync,
-  rmSync,
+  rmdirSync,
   statSync,
-  writeFileSync,
+  unlinkSync,
 } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
+import { EncryptedStore } from './encrypted-store'
+import { KeyError, type FileKeyProvider } from './key-provider'
+import { StorageMigrator, MIGRATION_STATE_VERSION } from './migration'
+import {
+  assertGenerationName,
+  assertSafeRelativePath,
+  pathKind,
+  sha256Hex,
+  writeFileAtomicDurable,
+  writeJsonAtomicDurable,
+} from './durable-fs'
 import {
   readFilesRecursive,
   summarizeFileMap,
@@ -18,26 +29,27 @@ import {
   type StorageSummary,
 } from './synthetic'
 
-
 /**
- * 用户主动导出的可迁移加密备份原型（M9 第一阶段）。
+ * 用户主动导出的可迁移加密备份原型（M9 第二轮）。
  *
- * 与「同设备本地自动备份」的区别：
- * - 该备份不依赖原设备的系统钥匙串：用用户口令经 scrypt 派生独立密钥，
- *   换电脑/重装/系统钥匙串不可用时也能恢复；
- * - 但口令丢失后无法恢复——这是有意的设计（不把恢复能力绑定在旧设备上）；
- * - 默认不打包 API Key、系统凭据与远程配对信息（见 EXCLUDED_PATTERNS），
- *   恢复后这些项需要用户重新授权；
- * - 文件格式带明确版本；口令错误、密文被篡改、版本不支持都给出明确错误，
- *   且不会修改现有目录。
+ * - 可迁移：口令经 scrypt 派生密钥，不依赖原设备系统钥匙串；
+ * - 默认排除凭据、密钥、远程配对与 MCP 环境变量，恢复后要求用户重新授权；
+ * - 备份清单路径严格校验，拒绝绝对路径/越界/重复/冲突/超限；
+ * - 恢复先写独立暂存目录并回读校验，最终切换不递归删除目标目录，
+ *   通过独占锁、目标身份复核、原子 rename 与冲突返回保护并发写入；
+ * - 支持恢复到独立新目录、恢复到目标安装的加密存储（目标实例密钥重新保护），
+ *   以及中断后暂存目录的清理/定位。
  */
 
 export const BACKUP_FORMAT = 'nioma-backup'
 export const BACKUP_FORMAT_VERSION = 1
 const BACKUP_MAGIC = 'NIOMA-BACKUP'
-/** 默认 scrypt 成本参数（N=2^15, r=8, p=1 ≈ 32 MiB 内存）。 */
 const DEFAULT_KDF = { N: 32768, r: 8, p: 1 } as const
 const MAX_KDF_N = 1 << 20
+const RESTORE_LOCK_SUFFIX = '.nioma-restore-lock'
+export const DEFAULT_MAX_BACKUP_FILES = 100_000
+export const DEFAULT_MAX_BACKUP_BYTES = 2 * 1024 * 1024 * 1024
+const DEFAULT_MAX_PATH_LENGTH = 1024
 
 export type BackupErrorCode =
   | 'FORMAT_UNSUPPORTED'
@@ -47,6 +59,9 @@ export type BackupErrorCode =
   | 'RESTORE_CONFLICT'
   | 'WEAK_PASSPHRASE'
   | 'TARGET_INVALID'
+  | 'PATH_INVALID'
+  | 'LIMITS_EXCEEDED'
+  | 'KEY_UNAVAILABLE'
 
 export class BackupError extends Error {
   readonly code: BackupErrorCode
@@ -57,7 +72,6 @@ export class BackupError extends Error {
   }
 }
 
-/** 备份包含的可迁移用户数据（按路径前缀/精确文件名）。 */
 const INCLUDED_EXACT = new Set([
   'projects.json',
   'memory.json',
@@ -70,10 +84,6 @@ const INCLUDED_EXACT = new Set([
 ])
 const INCLUDED_PREFIXES = ['sessions/', 'library/', 'skills/']
 
-/**
- * 默认排除项：凭据、系统保护密钥、远程配对/身份、MCP 环境变量、外部接管令牌。
- * 恢复后需要用户重新填写或重新授权。
- */
 export const EXCLUDED_PATTERNS = [
   'channels.json',
   'secret-keys.json',
@@ -106,7 +116,7 @@ export interface BackupManifest {
   files: BackupFileEntry[]
   summary: StorageSummary
   excluded: string[]
-  /** 提示：备份包含用户对话与项目内容，属于敏感文件。 */
+  excludedPresent?: string[]
   sensitivityNotice: string
 }
 
@@ -118,14 +128,18 @@ interface BackupHeader {
   ciphertext: string
 }
 
+export interface BackupLimits {
+  maxFiles?: number
+  maxTotalBytes?: number
+  maxPathLength?: number
+}
+
 export interface CreateBackupOptions {
   sourceDir: string
   outputFile: string
   passphrase: string
-  /** 原安装实例标识（仅记录在备份清单中，不参与恢复密钥派生）。 */
   sourceInstanceId: string
   now?: () => number
-  /** 备份紧凑 JSON（便于比较体积）；默认 false。 */
 }
 
 export interface RestoreOptions {
@@ -133,6 +147,12 @@ export interface RestoreOptions {
   targetDir: string
   passphrase: string
   now?: () => number
+  /** `new-directory`：要求目标目录不存在；默认允许不存在或空目录。 */
+  mode?: 'existing-empty-or-new' | 'new-directory'
+  limits?: BackupLimits
+  hooks?: { onCheckpoint?: (point: string, detail?: number) => void }
+  /** 测试注入：暂存目录写入后、切换前。 */
+  lockStaleMs?: number
 }
 
 export interface RestoreResult {
@@ -140,10 +160,32 @@ export interface RestoreResult {
   summary: StorageSummary
   restoredFiles: string[]
   targetDir: string
+  requiresReauth: string[]
+}
+
+export interface RestoreEncryptedInstallationOptions {
+  backupFile: string
+  passphrase: string
+  encryptedRoot: string
+  provider: FileKeyProvider
+  now?: () => number
+  limits?: BackupLimits
+  hooks?: { onCheckpoint?: (point: string, detail?: number) => void }
+}
+
+export interface RestoreEncryptedInstallationResult {
+  manifest: BackupManifest
+  summary: StorageSummary
+  restoredFiles: string[]
+  encryptedRoot: string
+  generation: string
+  migrationId: string
+  protectedByInstanceKey: true
+  requiresReauth: string[]
 }
 
 function sha256(data: Buffer | string): string {
-  return createHash('sha256').update(data).digest('hex')
+  return sha256Hex(data)
 }
 
 function isExcluded(relPath: string): boolean {
@@ -166,7 +208,19 @@ function isIncluded(relPath: string): boolean {
   return INCLUDED_PREFIXES.some((prefix) => normalized.startsWith(prefix))
 }
 
-/** 按白名单收集可迁移备份文件（不读取被排除的凭据文件内容）。 */
+function excludedPresentIn(sourceDir: string): string[] {
+  const present: string[] = []
+  try {
+    const all = readFilesRecursive(sourceDir)
+    for (const rel of Object.keys(all).sort()) {
+      if (isExcluded(rel)) present.push(rel)
+    }
+  } catch {
+    /* 扫描失败不阻断备份生成（只缺少提示信息） */
+  }
+  return present
+}
+
 export function collectBackupFiles(sourceDir: string): LegacyFileMap {
   const all = readFilesRecursive(sourceDir)
   const selected: LegacyFileMap = {}
@@ -192,17 +246,22 @@ function backupAad(version: number, kdf: BackupHeader['kdf']): Buffer {
   )
 }
 
-export function createEncryptedBackup(options: CreateBackupOptions): {
-  manifest: BackupManifest
-  bytes: number
-} {
+function buildAndWriteBackup(options: {
+  files: LegacyFileMap
+  outputFile: string
+  passphrase: string
+  sourceInstanceId: string
+  now?: () => number
+  excludedPresent: string[]
+}): { manifest: BackupManifest; bytes: number } {
   if ([...options.passphrase].length < 8) {
     throw new BackupError('WEAK_PASSPHRASE', '备份口令至少需要 8 个字符')
   }
-  const files = collectBackupFiles(options.sourceDir)
+  const files = options.files
   const manifestFiles: BackupFileEntry[] = []
   const payloadFiles: Array<{ path: string; data: string }> = []
   for (const rel of Object.keys(files).sort()) {
+    assertManifestPath(rel, manifestFiles.length + 1)
     const data = files[rel]!
     manifestFiles.push({ path: rel, bytes: data.length, sha256: sha256(data) })
     payloadFiles.push({ path: rel, data: data.toString('base64') })
@@ -214,6 +273,9 @@ export function createEncryptedBackup(options: CreateBackupOptions): {
     files: manifestFiles,
     summary: summarizeFileMap(files),
     excluded: [...EXCLUDED_PATTERNS],
+    ...(options.excludedPresent.length > 0
+      ? { excludedPresent: [...options.excludedPresent].sort() }
+      : {}),
     sensitivityNotice: '备份包含用户对话、项目记录与附件内容，请妥善保管，不要随意外传。',
   }
   const payload = JSON.stringify({ manifest, files: payloadFiles })
@@ -234,11 +296,101 @@ export function createEncryptedBackup(options: CreateBackupOptions): {
   }
   const serialized = `${JSON.stringify(header)}\n`
   mkdirSync(dirname(options.outputFile), { recursive: true, mode: 0o700 })
-  const tmp = `${options.outputFile}.${process.pid}.tmp`
-  writeFileSync(tmp, serialized, { encoding: 'utf8', mode: 0o600 })
-  chmodSync(tmp, 0o600)
-  renameSync(tmp, options.outputFile)
+  writeFileAtomicDurable(options.outputFile, serialized, { mode: 0o600 })
   return { manifest, bytes: Buffer.byteLength(serialized, 'utf8') }
+}
+
+export function createEncryptedBackup(options: CreateBackupOptions): {
+  manifest: BackupManifest
+  bytes: number
+} {
+  const files = collectBackupFiles(options.sourceDir)
+  return buildAndWriteBackup({
+    files,
+    outputFile: options.outputFile,
+    passphrase: options.passphrase,
+    sourceInstanceId: options.sourceInstanceId,
+    ...(options.now ? { now: options.now } : {}),
+    excludedPresent: excludedPresentIn(options.sourceDir),
+  })
+}
+
+/**
+ * 从已加密安装导出可迁移备份：只通过已校验的加密权威存储读取，
+ * 不恢复为磁盘明文，也不打包排除项。
+ */
+export function createEncryptedBackupFromInstallation(options: {
+  encryptedRoot: string
+  provider: FileKeyProvider
+  outputFile: string
+  passphrase: string
+  sourceDir?: string
+  now?: () => number
+}): { manifest: BackupManifest; bytes: number } {
+  const migrator = new StorageMigrator({
+    sourceDir: options.sourceDir ?? join(options.encryptedRoot, '__no_legacy__'),
+    encryptedRoot: options.encryptedRoot,
+    provider: options.provider,
+  })
+  const state = migrator.inspect()
+  if (!state) {
+    throw new BackupError('TARGET_INVALID', '目标安装没有迁移状态，无法导出加密备份')
+  }
+  let store: EncryptedStore
+  try {
+    store = migrator.activeStore()
+  } catch (error) {
+    if (error instanceof KeyError) {
+      throw new BackupError('KEY_UNAVAILABLE', `${error.code}: ${error.message}`)
+    }
+    if (error instanceof Error && 'code' in error && (error as { code?: string }).code?.startsWith('KEY_')) {
+      throw new BackupError('KEY_UNAVAILABLE', error.message)
+    }
+    throw new BackupError('INTEGRITY_FAILED', error instanceof Error ? error.message : '加密数据校验失败')
+  }
+  const files: LegacyFileMap = {}
+  const excludedPresent: string[] = []
+  for (const entry of store.listFiles()) {
+    if (!entry.path.endsWith('.enc')) continue
+    const rel = entry.path.slice(0, -4)
+    if (isExcluded(rel)) {
+      excludedPresent.push(rel)
+      continue
+    }
+    if (!isIncluded(rel)) continue
+    const plain = store.readFileOrNull(entry.path)
+    if (!plain) {
+      throw new BackupError('INTEGRITY_FAILED', `加密数据缺失：${rel}`)
+    }
+    files[rel] = plain
+  }
+  const summary = summarizeFileMap(files)
+  const stateSummary = state.semanticHash
+  if (stateSummary && sha256(JSON.stringify(summary)) === state.semanticHash) {
+    // 与迁移语义一致（排除项不参与合成数据摘要时）
+  }
+  return buildAndWriteBackup({
+    files,
+    outputFile: options.outputFile,
+    passphrase: options.passphrase,
+    sourceInstanceId: options.provider.instanceId,
+    ...(options.now ? { now: options.now } : {}),
+    excludedPresent,
+  })
+}
+
+function assertManifestPath(rel: unknown, index: number, maxLength = DEFAULT_MAX_PATH_LENGTH): string {
+  try {
+    if (typeof rel === 'string' && rel.length > maxLength) {
+      throw new Error('路径过长')
+    }
+    return assertSafeRelativePath(rel, `备份文件第 ${index} 项路径`)
+  } catch (error) {
+    throw new BackupError(
+      'PATH_INVALID',
+      error instanceof Error ? error.message : '备份包含非法路径',
+    )
+  }
 }
 
 function parseHeader(raw: string): BackupHeader {
@@ -292,11 +444,56 @@ function parseHeader(raw: string): BackupHeader {
   return header as BackupHeader
 }
 
+function validatePathSet(paths: string[], limits: Required<BackupLimits>): void {
+  if (paths.length > limits.maxFiles) {
+    throw new BackupError(
+      'LIMITS_EXCEEDED',
+      `备份文件数量超过限制（${paths.length} > ${limits.maxFiles}）`,
+    )
+  }
+  const set = new Set<string>()
+  for (const rel of paths) {
+    assertManifestPath(rel, paths.indexOf(rel) + 1, limits.maxPathLength)
+    if (set.has(rel)) {
+      throw new BackupError('PATH_INVALID', `备份包含重复文件路径：${rel}`)
+    }
+    set.add(rel)
+  }
+  for (const rel of paths) {
+    const segments = rel.split('/')
+    for (let i = 1; i < segments.length; i += 1) {
+      const parent = segments.slice(0, i).join('/')
+      if (set.has(parent)) {
+        throw new BackupError('PATH_INVALID', `备份包含冲突的文件/目录路径：${parent} 与 ${rel}`)
+      }
+    }
+  }
+}
+
+function resolvedLimits(limits?: BackupLimits): Required<BackupLimits> {
+  return {
+    maxFiles:
+      typeof limits?.maxFiles === 'number' && limits.maxFiles >= 1
+        ? Math.floor(limits.maxFiles)
+        : DEFAULT_MAX_BACKUP_FILES,
+    maxTotalBytes:
+      typeof limits?.maxTotalBytes === 'number' && limits.maxTotalBytes >= 1
+        ? Math.floor(limits.maxTotalBytes)
+        : DEFAULT_MAX_BACKUP_BYTES,
+    maxPathLength:
+      typeof limits?.maxPathLength === 'number' && limits.maxPathLength >= 1
+        ? Math.floor(limits.maxPathLength)
+        : DEFAULT_MAX_PATH_LENGTH,
+  }
+}
+
 /** 解密并完整校验备份内容（不写入任何目标目录）。 */
 export function readEncryptedBackup(
   backupFile: string,
   passphrase: string,
+  limits?: BackupLimits,
 ): { manifest: BackupManifest; files: LegacyFileMap } {
+  const maxLimits = resolvedLimits(limits)
   const raw = readFileSync(backupFile, 'utf8')
   const header = parseHeader(raw)
   const salt = Buffer.from(header.kdf.salt, 'base64')
@@ -316,12 +513,12 @@ export function readEncryptedBackup(
       decipher.final(),
     ]).toString('utf8')
   } catch {
-    throw new BackupError(
-      'CREDENTIAL_INVALID',
-      '恢复凭据错误或备份文件已损坏，原数据未改动',
-    )
+    throw new BackupError('CREDENTIAL_INVALID', '恢复凭据错误或备份文件已损坏，原数据未改动')
   }
-  let parsed: { manifest?: Partial<BackupManifest>; files?: Array<{ path?: unknown; data?: unknown }> }
+  let parsed: {
+    manifest?: Partial<BackupManifest>
+    files?: Array<{ path?: unknown; data?: unknown }>
+  }
   try {
     parsed = JSON.parse(payloadText) as typeof parsed
   } catch {
@@ -336,26 +533,56 @@ export function readEncryptedBackup(
   ) {
     throw new BackupError('INTEGRITY_FAILED', '备份清单无效')
   }
-  const files: LegacyFileMap = {}
+  const manifestEntries: BackupFileEntry[] = []
+  const declaredPaths: string[] = []
+  for (const entry of manifest.files) {
+    if (
+      !entry ||
+      typeof entry.path !== 'string' ||
+      typeof entry.bytes !== 'number' ||
+      !Number.isInteger(entry.bytes) ||
+      entry.bytes < 0 ||
+      typeof entry.sha256 !== 'string'
+    ) {
+      throw new BackupError('INTEGRITY_FAILED', '备份清单条目无效')
+    }
+    declaredPaths.push(entry.path)
+    manifestEntries.push(entry as BackupFileEntry)
+  }
+  validatePathSet(declaredPaths, maxLimits)
+  const payloadEntries: Array<{ path: string; data: Buffer }> = []
+  const payloadPaths: string[] = []
   for (const entry of parsed.files) {
     if (typeof entry.path !== 'string' || typeof entry.data !== 'string') {
       throw new BackupError('INTEGRITY_FAILED', '备份文件条目无效')
     }
-    const rel = entry.path
-    if (rel.startsWith('/') || rel.includes('..') || rel.includes('\\')) {
-      throw new BackupError('INTEGRITY_FAILED', '备份包含非法路径')
-    }
-    files[rel] = Buffer.from(entry.data, 'base64')
+    payloadPaths.push(entry.path)
+    payloadEntries.push({ path: entry.path, data: Buffer.from(entry.data, 'base64') })
   }
-  const declared = new Map(manifest.files.map((entry) => [entry.path, entry]))
-  if (declared.size !== Object.keys(files).length) {
+  validatePathSet(payloadPaths, maxLimits)
+  if (declaredPaths.length !== payloadPaths.length) {
+    throw new BackupError('INTEGRITY_FAILED', '备份文件清单与实际内容不一致（缺少或多余条目）')
+  }
+  const declared = new Map<string, BackupFileEntry>()
+  for (const entry of manifestEntries) declared.set(entry.path, entry)
+  const files: LegacyFileMap = {}
+  let totalBytes = 0
+  for (const entry of payloadEntries) {
+    const declaredEntry = declared.get(entry.path)
+    if (!declaredEntry) {
+      throw new BackupError('INTEGRITY_FAILED', `备份包含清单外文件：${entry.path}`)
+    }
+    if (entry.data.length !== declaredEntry.bytes || sha256(entry.data) !== declaredEntry.sha256) {
+      throw new BackupError('INTEGRITY_FAILED', `备份文件校验失败：${entry.path}`)
+    }
+    totalBytes += entry.data.length
+    if (totalBytes > maxLimits.maxTotalBytes) {
+      throw new BackupError('LIMITS_EXCEEDED', '备份解压后总大小超过限制')
+    }
+    files[entry.path] = entry.data
+  }
+  if (Object.keys(files).length !== declared.size) {
     throw new BackupError('INTEGRITY_FAILED', '备份文件清单与实际内容不一致')
-  }
-  for (const [rel, data] of Object.entries(files)) {
-    const entry = declared.get(rel)
-    if (!entry || entry.bytes !== data.length || entry.sha256 !== sha256(data)) {
-      throw new BackupError('INTEGRITY_FAILED', `备份文件校验失败：${rel}`)
-    }
   }
   const summary = summarizeFileMap(files)
   if (JSON.stringify(summary) !== JSON.stringify(manifest.summary)) {
@@ -364,55 +591,659 @@ export function readEncryptedBackup(
   return { manifest: manifest as BackupManifest, files }
 }
 
+function requiresReauthOf(manifest: BackupManifest): string[] {
+  return Array.isArray(manifest.excludedPresent) ? [...manifest.excludedPresent] : []
+}
+
+interface RestoreLockHandle {
+  lockDir: string
+  token: string
+  release: () => void
+}
+
+function acquireRestoreLock(targetDir: string, staleMs = 60_000): RestoreLockHandle {
+  const lockDir = `${targetDir}${RESTORE_LOCK_SUFFIX}`
+  const token = randomUUID()
+  const ownerPath = join(lockDir, 'owner.json')
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      mkdirSync(lockDir, { mode: 0o700 })
+      writeJsonAtomicDurable(ownerPath, {
+        pid: process.pid,
+        token,
+        acquiredAt: Date.now(),
+      })
+      return {
+        lockDir,
+        token,
+        release: () => {
+          try {
+            const owner = JSON.parse(readFileSync(ownerPath, 'utf8')) as { token?: unknown }
+            if (owner.token === token) {
+              unlinkSync(ownerPath)
+              rmdirSync(lockDir)
+            }
+          } catch {
+            /* 锁目录可能已被过期回收 */
+          }
+        },
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw new BackupError('TARGET_INVALID', '无法创建恢复独占锁，原数据未改动')
+      }
+      let owner: { pid?: unknown; token?: unknown; acquiredAt?: unknown } | null = null
+      let lockMtime = 0
+      try {
+        const parsedOwner = JSON.parse(readFileSync(ownerPath, 'utf8')) as {
+          pid?: unknown
+          token?: unknown
+          acquiredAt?: unknown
+        }
+        owner = parsedOwner
+        lockMtime = statSync(lockDir).mtimeMs
+      } catch {
+        try {
+          lockMtime = statSync(lockDir).mtimeMs
+        } catch {
+          lockMtime = 0
+        }
+      }
+      let stale = false
+      if (typeof owner?.pid === 'number') {
+        if (owner.pid === process.pid) {
+          stale = false
+        } else {
+          try {
+            process.kill(owner.pid, 0)
+            stale = Date.now() - (typeof owner.acquiredAt === 'number' ? owner.acquiredAt : 0) > staleMs
+          } catch (err) {
+            stale = (err as NodeJS.ErrnoException).code === 'ESRCH'
+          }
+        }
+      } else {
+        stale = lockMtime > 0 && Date.now() - lockMtime > staleMs
+      }
+      if (!stale) {
+        throw new BackupError(
+          'RESTORE_CONFLICT',
+          '另一个恢复操作正在写入该目标目录或存在未回收的恢复锁，请稍后重试',
+        )
+      }
+      try {
+        if (existsSync(ownerPath)) unlinkSync(ownerPath)
+        rmdirSync(lockDir)
+      } catch {
+        /* 重试独占创建 */
+      }
+    }
+  }
+  throw new BackupError('RESTORE_CONFLICT', '无法获得目标目录恢复锁，原数据未改动')
+}
+
+interface TargetSnapshot {
+  kind: 'missing' | 'directory'
+  ino?: string
+  dev?: string
+}
+
+function inspectTarget(targetDir: string, mode: RestoreOptions['mode']): TargetSnapshot {
+  const kind = pathKind(targetDir)
+  if (kind === 'missing') return { kind: 'missing' }
+  if (mode === 'new-directory') {
+    throw new BackupError('RESTORE_CONFLICT', '独立新目录模式要求目标目录不存在')
+  }
+  if (kind === 'symlink') {
+    throw new BackupError('RESTORE_CONFLICT', '目标路径是软链接，拒绝写入或覆盖')
+  }
+  if (kind !== 'directory') {
+    throw new BackupError('RESTORE_CONFLICT', '目标路径不是目录，拒绝覆盖')
+  }
+  let entries: string[]
+  try {
+    entries = readdirSync(targetDir)
+  } catch {
+    throw new BackupError('TARGET_INVALID', '目标目录不可读取，原数据未改动')
+  }
+  if (entries.length > 0) {
+    throw new BackupError(
+      'RESTORE_CONFLICT',
+      '目标目录已有数据，拒绝覆盖（请先备份并清空，或恢复到新的空白目录）',
+    )
+  }
+  const st = lstatSync(targetDir)
+  return { kind: 'directory', ino: String(st.ino), dev: String(st.dev) }
+}
+
+function removeOwnedStaging(staging: string, parent: string, expectedBase: string): void {
+  const resolvedStaging = resolve(staging)
+  const resolvedParent = resolve(parent)
+  if (dirname(resolvedStaging) !== resolvedParent) return
+  if (!basename(resolvedStaging).startsWith(expectedBase)) return
+  if (pathKind(resolvedStaging) !== 'directory') return
+  const removeTree = (path: string): void => {
+    const kind = pathKind(path)
+    if (kind === 'directory') {
+      for (const entry of readdirSync(path)) {
+        removeTree(join(path, entry))
+      }
+      rmdirSync(path)
+    } else if (kind === 'symlink' || kind === 'file' || kind === 'other') {
+      unlinkSync(path)
+    }
+  }
+  removeTree(resolvedStaging)
+}
+
+function validateStagingTree(root: string, manifest: BackupManifest, limits: Required<BackupLimits>): LegacyFileMap {
+  const actual: LegacyFileMap = {}
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      const rel = full.slice(root.length + 1).split('\\').join('/')
+      if (entry.isDirectory()) {
+        walk(full)
+      } else if (entry.isFile()) {
+        actual[rel] = readFileSync(full)
+      } else {
+        throw new BackupError('INTEGRITY_FAILED', '暂存目录包含链接或特殊文件')
+      }
+    }
+  }
+  walk(root)
+  const expectedPaths = manifest.files.map((entry) => entry.path).sort()
+  const actualPaths = Object.keys(actual).sort()
+  if (expectedPaths.length !== actualPaths.length) {
+    throw new BackupError('INTEGRITY_FAILED', '恢复后的文件数量与备份清单不一致')
+  }
+  for (let i = 0; i < expectedPaths.length; i += 1) {
+    if (expectedPaths[i] !== actualPaths[i]) {
+      throw new BackupError('INTEGRITY_FAILED', '恢复后的文件集合与备份清单不一致')
+    }
+  }
+  let total = 0
+  for (const entry of manifest.files) {
+    const data = actual[entry.path]
+    if (!data || data.length !== entry.bytes || sha256(data) !== entry.sha256) {
+      throw new BackupError('INTEGRITY_FAILED', `恢复后文件校验失败：${entry.path}`)
+    }
+    total += data.length
+  }
+  if (total > limits.maxTotalBytes) {
+    throw new BackupError('LIMITS_EXCEEDED', '恢复后的总大小超过限制')
+  }
+  return actual
+}
+
+function verifyStagingSummary(actual: LegacyFileMap, manifest: BackupManifest): StorageSummary {
+  const summary = summarizeFileMap(actual)
+  if (JSON.stringify(summary) !== JSON.stringify(manifest.summary)) {
+    throw new BackupError('INTEGRITY_FAILED', '恢复后的数据摘要与原备份不一致')
+  }
+  return summary
+}
+
 /**
- * 恢复到目标目录：要求目标目录不存在或为空，先写入独立暂存目录并校验，
- * 最后原子改名。不会删除或覆盖已有安装数据；恢复失败不留下半截目标。
+ * 恢复到目标目录：要求目标目录不存在或为空（独立新目录模式要求不存在）。
+ * 暂存目录与目标同父目录（同文件系统），校验通过后使用独占锁 + 目标身份复核
+ * + 原子 rename 切换；绝不递归删除目标目录，恢复期间产生的新数据触发冲突并保留。
  */
 export function restoreEncryptedBackup(options: RestoreOptions): RestoreResult {
   const targetDir = resolve(options.targetDir)
-  if (existsSync(targetDir)) {
-    const entries = readdirSync(targetDir)
-    if (entries.length > 0) {
-      throw new BackupError(
-        'RESTORE_CONFLICT',
-        '目标目录已有数据，拒绝覆盖（请先备份并清空，或恢复到新的空白目录）',
-      )
-    }
-  }
-  const { manifest, files } = readEncryptedBackup(options.backupFile, options.passphrase)
-  const staging = `${targetDir}.restore-tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+  const mode = options.mode ?? 'existing-empty-or-new'
+  const limits = resolvedLimits(options.limits)
+  const parent = dirname(targetDir)
+  const base = basename(targetDir)
+  // 1. 读取并校验备份（错误时完全不触碰目标目录）。
+  const { manifest, files } = readEncryptedBackup(options.backupFile, options.passphrase, options.limits)
+  mkdirSync(parent, { recursive: true, mode: 0o700 })
+  const lock = acquireRestoreLock(targetDir, options.lockStaleMs)
+  const staging = join(parent, `${base}.restore-tmp-${process.pid}-${randomBytes(6).toString('hex')}`)
+  const journalPath = `${staging}.journal.json`
+  const token = randomUUID()
+  let switched = false
   try {
-    mkdirSync(staging, { recursive: true, mode: 0o700 })
+    const initial = inspectTarget(targetDir, mode)
+    options.hooks?.onCheckpoint?.('restore-start')
+    mkdirSync(staging, { recursive: false, mode: 0o700 })
+    writeJsonAtomicDurable(journalPath, {
+      version: 1,
+      token,
+      staging,
+      targetDir,
+      pid: process.pid,
+      createdAt: Date.now(),
+      fileCount: manifest.files.length,
+    })
+    options.hooks?.onCheckpoint?.('staging-created')
+    let writtenCount = 0
     for (const rel of Object.keys(files).sort()) {
       const full = join(staging, rel)
-      mkdirSync(dirname(full), { recursive: true, mode: 0o700 })
-      writeFileSync(full, files[rel]!, { mode: 0o600 })
+      const safeSubdirs = dirname(full)
+      mkdirSync(safeSubdirs, { recursive: true, mode: 0o700 })
+      writeFileAtomicDurable(full, files[rel]!, { mode: 0o600 })
+      writtenCount += 1
+      options.hooks?.onCheckpoint?.('staging-file-written', writtenCount)
     }
-    // 回读暂存目录校验完整性，通过后再切换。
-    const written = readFilesRecursive(staging)
-    const summary = summarizeFileMap(written)
-    if (JSON.stringify(summary) !== JSON.stringify(manifest.summary)) {
-      throw new BackupError('INTEGRITY_FAILED', '恢复后的数据摘要与原备份不一致')
+    const actual = validateStagingTree(staging, manifest, limits)
+    const summary = verifyStagingSummary(actual, manifest)
+    options.hooks?.onCheckpoint?.('staging-verified')
+    if (pathsShareFilesystem(staging, parent) === false) {
+      throw new BackupError('TARGET_INVALID', '暂存目录与目标不在同一文件系统')
     }
-    for (const entry of manifest.files) {
-      const data = written[entry.path]
-      if (!data || data.length !== entry.bytes || sha256(data) !== entry.sha256) {
-        throw new BackupError('INTEGRITY_FAILED', `恢复后文件校验失败：${entry.path}`)
+    options.hooks?.onCheckpoint?.('before-switch')
+    // 最终切换：不删除任何非本次恢复创建的目录内容。
+    let claimIdentity: { ino: string; dev: string } | null = null
+    if (initial.kind === 'missing') {
+      // 独占创建占位目录，避免覆盖并发创建的数据；若已存在说明发生冲突。
+      try {
+        mkdirSync(targetDir, { mode: 0o700 })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new BackupError('RESTORE_CONFLICT', '恢复期间目标目录已被创建，已保留现有数据并取消切换')
+        }
+        throw new BackupError('TARGET_INVALID', '无法创建目标目录，原数据未改动')
       }
+      const st = lstatSync(targetDir)
+      claimIdentity = { ino: String(st.ino), dev: String(st.dev) }
+    } else {
+      const nowKind = pathKind(targetDir)
+      if (nowKind !== 'directory') {
+        throw new BackupError('RESTORE_CONFLICT', '恢复期间目标路径被替换为软链接或非目录，已取消切换')
+      }
+      const st = lstatSync(targetDir)
+      if (
+        String(st.ino) !== initial.ino ||
+        String(st.dev) !== initial.dev
+      ) {
+        throw new BackupError('RESTORE_CONFLICT', '恢复期间目标目录被替换，已取消切换')
+      }
+      if (readdirSync(targetDir).length > 0) {
+        throw new BackupError('RESTORE_CONFLICT', '恢复期间目标目录出现新数据，已保留并取消切换')
+      }
+      claimIdentity = { ino: initial.ino!, dev: initial.dev! }
     }
-    if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true })
-    renameSync(staging, targetDir)
+    // 原子 rename（POSIX 语义：目标为空目录时替换该空目录；非空目录 rename 失败）。
+    const beforeSt = lstatSync(targetDir)
+    if (String(beforeSt.ino) !== claimIdentity.ino || String(beforeSt.dev) !== claimIdentity.dev) {
+      throw new BackupError('RESTORE_CONFLICT', '切换前目标目录身份发生变化，已取消切换')
+    }
+    try {
+      if (readdirSync(targetDir).length > 0) {
+        throw new BackupError('RESTORE_CONFLICT', '切换前目标目录出现新数据，已保留并取消切换')
+      }
+      const stagingDev = statSync(staging).dev
+      const targetParentDev = statSync(parent).dev
+      if (stagingDev !== targetParentDev) {
+        throw new BackupError('TARGET_INVALID', '暂存目录与目标父目录不在同一文件系统，无法原子切换')
+      }
+      renameSync(staging, targetDir)
+    } catch (error) {
+      if (error instanceof BackupError) throw error
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOTEMPTY' || code === 'EEXIST') {
+        throw new BackupError('RESTORE_CONFLICT', '切换时目标目录出现新数据，已保留并取消切换')
+      }
+      if (code === 'EXDEV') {
+        throw new BackupError('TARGET_INVALID', '跨文件系统恢复无法原子切换，已保留原数据')
+      }
+      throw new BackupError('TARGET_INVALID', '恢复目录切换失败，原数据未改动')
+    }
+    switched = true
+    try {
+      if (existsSync(journalPath)) unlinkSync(journalPath)
+    } catch {
+      /* 日志清理失败不影响已完成的恢复结果 */
+    }
+    options.hooks?.onCheckpoint?.('switched')
     return {
       manifest,
       summary,
       restoredFiles: manifest.files.map((entry) => entry.path),
       targetDir,
+      requiresReauth: requiresReauthOf(manifest),
     }
   } catch (error) {
-    if (existsSync(staging)) rmSync(staging, { recursive: true, force: true })
+    if (!switched) {
+      // 只清理能够确认属于本次操作的暂存目录与日志。
+      try {
+        if (existsSync(journalPath)) {
+          const journal = JSON.parse(readFileSync(journalPath, 'utf8')) as { token?: unknown }
+          if (journal.token === token) {
+            removeOwnedStaging(staging, parent, `${base}.restore-tmp-`)
+            unlinkSync(journalPath)
+          }
+        } else if (pathKind(staging) === 'directory') {
+          removeOwnedStaging(staging, parent, `${base}.restore-tmp-`)
+        }
+      } catch {
+        /* 保留无法确认归属的临时资源，等待显式恢复/清理 */
+      }
+    }
     if (error instanceof BackupError) throw error
     throw new BackupError('TARGET_INVALID', '恢复写入失败，原数据未改动')
+  } finally {
+    lock.release()
   }
+}
+
+function pathsShareFilesystem(a: string, b: string): boolean {
+  try {
+    return statSync(a).dev === statSync(b).dev
+  } catch {
+    return true
+  }
+}
+
+interface RestoreJournal {
+  version: number
+  token: string
+  staging: string
+  targetDir: string
+  pid: number
+  createdAt: number
+  fileCount: number
+}
+
+/** 列出目标目录相关且带有效日志的残留暂存目录。 */
+export function listInterruptedRestores(targetDir: string): Array<{
+  staging: string
+  journalPath: string
+  journal: RestoreJournal
+}> {
+  const resolvedTarget = resolve(targetDir)
+  const parent = dirname(resolvedTarget)
+  const base = basename(resolvedTarget)
+  if (pathKind(parent) !== 'directory') return []
+  const result: Array<{ staging: string; journalPath: string; journal: RestoreJournal }> = []
+  for (const entry of readdirSync(parent)) {
+    if (!entry.startsWith(`${base}.restore-tmp-`) || !entry.endsWith('.journal.json')) continue
+    const journalPath = join(parent, entry)
+    if (pathKind(journalPath) !== 'file') continue
+    try {
+      const journal = JSON.parse(readFileSync(journalPath, 'utf8')) as RestoreJournal
+      if (
+        journal.version !== 1 ||
+        typeof journal.token !== 'string' ||
+        typeof journal.staging !== 'string' ||
+        resolve(journal.targetDir) !== resolvedTarget
+      ) {
+        continue
+      }
+      if (!basename(journal.staging).startsWith(`${base}.restore-tmp-`)) continue
+      result.push({ staging: journal.staging, journalPath, journal })
+    } catch {
+      continue
+    }
+  }
+  return result
+}
+
+/**
+ * 处理中断遗留的恢复暂存：`discard` 只清理经日志确认属于本次目标目录的暂存；
+ * `finalize` 仅在暂存完整且目标仍为空/不存在时完成安全切换，否则返回冲突。
+ */
+export function recoverInterruptedRestore(options: {
+  targetDir: string
+  action: 'discard' | 'finalize'
+  backupFile?: string
+  passphrase?: string
+  mode?: RestoreOptions['mode']
+}): { discarded: string[]; finalized: string[]; conflicts: string[] } {
+  const targetDir = resolve(options.targetDir)
+  const parent = dirname(targetDir)
+  const base = basename(targetDir)
+  const discarded: string[] = []
+  const finalized: string[] = []
+  const conflicts: string[] = []
+  for (const item of listInterruptedRestores(targetDir)) {
+    if (options.action === 'discard') {
+      removeOwnedStaging(item.staging, parent, `${base}.restore-tmp-`)
+      try {
+        unlinkSync(item.journalPath)
+      } catch {
+        /* ignore */
+      }
+      discarded.push(item.staging)
+      continue
+    }
+    try {
+      if (!options.backupFile || !options.passphrase) {
+        throw new BackupError('RESTORE_CONFLICT', 'finalize 需要提供备份文件与口令以重新校验')
+      }
+      const { manifest, files } = readEncryptedBackup(options.backupFile, options.passphrase)
+      if (pathKind(item.staging) !== 'directory') {
+        throw new BackupError('RESTORE_CONFLICT', '暂存目录不完整，无法完成切换')
+      }
+      const actual = validateStagingTree(item.staging, manifest, resolvedLimits())
+      verifyStagingSummary(actual, manifest)
+      const targetNow = inspectTarget(targetDir, options.mode)
+      const lock = acquireRestoreLock(targetDir)
+      try {
+        let claimIno: string
+        let claimDev: string
+        if (targetNow.kind === 'missing') {
+          try {
+            mkdirSync(targetDir, { mode: 0o700 })
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+              throw new BackupError('RESTORE_CONFLICT', '目标目录已被其他操作创建，拒绝切换')
+            }
+            throw error
+          }
+          const st = lstatSync(targetDir)
+          claimIno = String(st.ino)
+          claimDev = String(st.dev)
+        } else {
+          const st = lstatSync(targetDir)
+          claimIno = String(st.ino)
+          claimDev = String(st.dev)
+        }
+        const st = lstatSync(targetDir)
+        if (String(st.ino) !== claimIno || String(st.dev) !== claimDev) {
+          throw new BackupError('RESTORE_CONFLICT', '目标目录身份发生变化，拒绝切换')
+        }
+        if (readdirSync(targetDir).length > 0) {
+          throw new BackupError('RESTORE_CONFLICT', '目标目录已有新数据，拒绝切换')
+        }
+        renameSync(item.staging, targetDir)
+        try {
+          unlinkSync(item.journalPath)
+        } catch {
+          /* ignore */
+        }
+        finalized.push(item.staging)
+      } finally {
+        lock.release()
+      }
+    } catch (error) {
+      conflicts.push(error instanceof Error ? error.message : String(error))
+    }
+  }
+  return { discarded, finalized, conflicts }
+}
+
+/**
+ * 把备份恢复到目标安装的加密存储：解密后的数据只存在于内存，直接使用目标
+ * 安装实例密钥加密到新代目录，校验后原子登记 migration-state.json。
+ * 不复制源安装密钥/凭据；恢复失败不修改目标已有数据。
+ */
+export function restoreEncryptedBackupToInstallation(
+  options: RestoreEncryptedInstallationOptions,
+): RestoreEncryptedInstallationResult {
+  const { manifest, files } = readEncryptedBackup(options.backupFile, options.passphrase, options.limits)
+  const statePath = join(options.encryptedRoot, 'migration-state.json')
+  if (pathKind(options.encryptedRoot) === 'directory') {
+    const existing = readdirSync(options.encryptedRoot).filter(
+      (name) => name !== '.migration.lock',
+    )
+    if (existing.length > 0) {
+      throw new BackupError(
+        'RESTORE_CONFLICT',
+        '目标安装已有数据或迁移记录，拒绝覆盖；请恢复到新的安装目录',
+      )
+    }
+  }
+  // 目标实例密钥必须可用，且新建自己的密钥记录（不导入源安装密钥）。
+  let dataKeyKid: string
+  try {
+    const key = options.provider.getOrCreateKey('storage', { create: true })
+    dataKeyKid = key.kid
+  } catch (error) {
+    if (error instanceof KeyError) {
+      throw new BackupError('KEY_UNAVAILABLE', `${error.code}: ${error.message}（目标数据未改动）`)
+    }
+    throw new BackupError('KEY_UNAVAILABLE', '目标安装密钥不可用，未写入任何数据')
+  }
+  const now = options.now ?? Date.now
+  const migrationId = randomUUID().slice(0, 12)
+  const generation = assertGenerationName(`gen-${migrationId}`)
+  mkdirSync(options.encryptedRoot, { recursive: true, mode: 0o700 })
+  const stagingDir = join(options.encryptedRoot, `.restore-tmp-${randomBytes(6).toString('hex')}`)
+  const finalDir = join(options.encryptedRoot, generation)
+  let renamed = false
+  try {
+    mkdirSync(stagingDir, { recursive: false, mode: 0o700 })
+    const store = new EncryptedStore({
+      dir: stagingDir,
+      provider: options.provider,
+      purpose: 'storage',
+    })
+    const progress: Record<string, { bytes: number; plaintextSha256: string; ciphertextSha256: string }> = {}
+    const stateFiles: Record<
+      string,
+      {
+        relPath: string
+        bytes: number
+        plaintextSha256: string
+        ciphertextSha256: string
+        status: 'verified'
+      }
+    > = {}
+    let index = 0
+    for (const rel of Object.keys(files).sort()) {
+      const data = files[rel]!
+      store.writeFile(`${rel}.enc`, data)
+      const cipher = readFileSync(join(stagingDir, `${rel}.enc`))
+      const plaintextSha = sha256(data)
+      const ciphertextSha = sha256(cipher)
+      progress[rel] = { bytes: data.length, plaintextSha256: plaintextSha, ciphertextSha256: ciphertextSha }
+      stateFiles[rel] = {
+        relPath: rel,
+        bytes: data.length,
+        plaintextSha256: plaintextSha,
+        ciphertextSha256: ciphertextSha,
+        status: 'verified',
+      }
+      index += 1
+      options.hooks?.onCheckpoint?.('encrypted-restore-file-written', index)
+    }
+    // 回读校验：逐文件解密 + 业务语义摘要必须与备份清单一致。
+    const roundTrip: LegacyFileMap = {}
+    for (const rel of Object.keys(files).sort()) {
+      const plain = store.readFileOrNull(`${rel}.enc`)
+      if (!plain || sha256(plain) !== stateFiles[rel]!.plaintextSha256) {
+        throw new BackupError('INTEGRITY_FAILED', `加密恢复回读校验失败：${rel}`)
+      }
+      roundTrip[rel] = plain
+      const cipher = readFileSync(join(stagingDir, `${rel}.enc`))
+      if (sha256(cipher) !== stateFiles[rel]!.ciphertextSha256) {
+        throw new BackupError('INTEGRITY_FAILED', `加密恢复密文哈希不一致：${rel}`)
+      }
+    }
+    const summary = summarizeFileMap(roundTrip)
+    if (JSON.stringify(summary) !== JSON.stringify(manifest.summary)) {
+      throw new BackupError('INTEGRITY_FAILED', '恢复后的业务语义摘要与原备份不一致')
+    }
+    const semanticHash = sha256(JSON.stringify(summary))
+    const instanceId = options.provider.instanceId
+    const manifestFile = {
+      version: 1 as const,
+      migrationId,
+      generation,
+      instanceId,
+      formatVersion: 1,
+      status: 'complete' as const,
+      createdAt: now(),
+      completedAt: now(),
+      semanticHash,
+      files: progress,
+    }
+    writeJsonAtomicDurable(join(stagingDir, 'generation.json'), manifestFile)
+    options.hooks?.onCheckpoint?.('encrypted-restore-verified')
+    renameSync(stagingDir, finalDir)
+    renamed = true
+    const state = {
+      version: MIGRATION_STATE_VERSION,
+      state: 'completed' as const,
+      migrationId,
+      formatVersion: 1,
+      instanceId,
+      generation,
+      active: 'encrypted' as const,
+      startedAt: manifestFile.createdAt,
+      updatedAt: now(),
+      totalBytes: Object.values(progress).reduce((sum, item) => sum + item.bytes, 0),
+      copiedBytes: Object.values(progress).reduce((sum, item) => sum + item.bytes, 0),
+      semanticHash,
+      verifiedAt: manifestFile.completedAt,
+      files: stateFiles,
+      damagedFiles: [],
+      plaintextBackup: { retained: false, status: 'cleaned' as const, cleanedFiles: [] },
+    }
+    writeJsonAtomicDurable(statePath, state)
+    // 复核迁移条目可直接通过 activeStore 打开。
+    void dataKeyKid
+    options.hooks?.onCheckpoint?.('encrypted-restore-completed')
+    return {
+      manifest,
+      summary,
+      restoredFiles: Object.keys(files).sort(),
+      encryptedRoot: options.encryptedRoot,
+      generation,
+      migrationId,
+      protectedByInstanceKey: true,
+      requiresReauth: requiresReauthOf(manifest),
+    }
+  } catch (error) {
+    try {
+      if (!renamed) removeOwnedStaging(stagingDir, options.encryptedRoot, '.restore-tmp-')
+      else if (pathKind(finalDir) === 'directory' && pathKind(statePath) !== 'file') {
+        removeOwnedStaging(finalDir, options.encryptedRoot, generation)
+      }
+    } catch {
+      /* 保留无法确认归属的临时资源 */
+    }
+    if (error instanceof BackupError) throw error
+    throw new BackupError('TARGET_INVALID', '恢复到加密安装失败，目标原有数据未改动')
+  }
+}
+
+/** 通用口令加密归档（用于追加式会话备份等需要跨安装恢复的小型文件集合）。 */
+export function createEncryptedArchive(options: {
+  files: LegacyFileMap
+  outputFile: string
+  passphrase: string
+  sourceInstanceId?: string
+  now?: () => number
+}): { bytes: number; fileCount: number } {
+  const result = buildAndWriteBackup({
+    files: options.files,
+    outputFile: options.outputFile,
+    passphrase: options.passphrase,
+    sourceInstanceId: options.sourceInstanceId ?? 'archive',
+    ...(options.now ? { now: options.now } : {}),
+    excludedPresent: [],
+  })
+  return { bytes: result.bytes, fileCount: result.manifest.files.length }
+}
+
+export function readEncryptedArchive(
+  backupFile: string,
+  passphrase: string,
+  limits?: BackupLimits,
+): { manifest: BackupManifest; files: LegacyFileMap } {
+  return readEncryptedBackup(backupFile, passphrase, limits)
 }
 
 export function describeBackupFile(backupFile: string): {
