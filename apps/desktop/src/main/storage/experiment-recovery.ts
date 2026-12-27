@@ -34,6 +34,10 @@ import {
   type EncryptedExperimentStorageBundle,
 } from './encrypted-experiment.ts'
 import type { ProtectedFileStorage } from './protected-file-storage.ts'
+import {
+  markRestoredProjectsMetaForReauthorization,
+} from '../services/workspace-authorization.ts'
+import { prepareRestoredScheduleFile } from '../services/schedule-restore-protection.ts'
 import { EncryptedPiTranscriptStore } from './pi-session-encryption.ts'
 import {
   RESTORE_JOURNAL_FORMAT,
@@ -51,6 +55,11 @@ import {
   type RestoreJournalRecord,
   type RestoreJournalStatus,
 } from './experiment-restore-journal.ts'
+import {
+  captureConsistentStorageSnapshot,
+  type ConsistentSnapshotHandle,
+} from './prototype/snapshot-coordinator.ts'
+import { StorageWriteLockError } from './prototype/write-coordinator.ts'
 
 /**
  * 加密实验目录的跨安装备份/恢复（第二十三轮）。
@@ -375,7 +384,8 @@ interface CollectedEntry {
   path: string
   bytes: number
   sha256: string
-  read: () => Buffer
+  read?: () => Buffer
+  openChunks?: () => Iterable<Buffer>
 }
 
 /**
@@ -563,6 +573,67 @@ function collectSnapshot(
   let totalBytes = 0
   let hasCjkText = false
 
+  const scanChunkCjk = (
+    chunk: Buffer,
+    carry: Buffer,
+  ): { found: boolean; carry: Buffer } => {
+    if (hasCjkText) return { found: true, carry: Buffer.alloc(0) as Buffer }
+    const combined = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk
+    if (combined.includes(CJK_MESSAGE_MARKER)) return { found: true, carry: Buffer.alloc(0) }
+    const keep = Math.max(0, CJK_MESSAGE_MARKER.length - 1)
+    return {
+      found: false,
+      carry: keep > 0 && combined.length > keep ? Buffer.from(combined.subarray(combined.length - keep)) : Buffer.from(combined),
+    }
+  }
+  const addStream = (
+    path: string,
+    openChunks: () => Iterable<Buffer>,
+  ): { bytes: number; sha256: string } => {
+    assertNotCancelled(cancel)
+    if (seen.has(path)) throw new BackupError('INTEGRITY_FAILED', '导出内容出现重复路径')
+    if (entries.length + 1 > limits.maxFiles) {
+      throw new BackupError('LIMITS_EXCEEDED', '备份文件数量超过限制')
+    }
+    const digest = createHash('sha256')
+    let bytes = 0
+    let cjkCarry: Buffer = Buffer.alloc(0)
+    try {
+      for (const raw of openChunks()) {
+        assertNotCancelled(cancel)
+        const piece = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
+        if (piece.length === 0) continue
+        bytes += piece.length
+        if (bytes > limits.maxFileBytes) {
+          throw new BackupError('LIMITS_EXCEEDED', '单个备份文件超过大小限制')
+        }
+        if (bytes > limits.maxTotalBytes - totalBytes) {
+          throw new BackupError('LIMITS_EXCEEDED', '备份总大小超过限制')
+        }
+        digest.update(piece)
+        if (!hasCjkText) {
+          const scanned = scanChunkCjk(piece, cjkCarry)
+          cjkCarry = scanned.carry
+          if (scanned.found) hasCjkText = true
+        }
+      }
+    } catch (error) {
+      if (error instanceof BackupError) throw error
+      mapKeyError(error, `读取 ${path}`)
+    }
+    totalBytes += bytes
+    const sha = digest.digest('hex')
+    seen.add(path)
+    entries.push({ path, bytes, sha256: sha, openChunks })
+    requiredFiles.push({ path, bytes, sha256: sha })
+    progress?.({
+      phase: 'export-collecting',
+      processedFiles: entries.length,
+      processedBytes: totalBytes,
+    })
+    return { bytes, sha256: sha }
+  }
+
   const add = (path: string, read: () => Buffer): { bytes: number; sha256: string } => {
     assertNotCancelled(cancel)
     if (seen.has(path)) throw new BackupError('INTEGRITY_FAILED', '导出内容出现重复路径')
@@ -599,6 +670,13 @@ function collectSnapshot(
   // 项目/会话元数据
   const metaState = bundle.metaPersistence.readState?.()
   if (metaState && metaState.kind !== 'ok') {
+    if (
+      metaState.kind === 'unavailable' &&
+      typeof metaState.code === 'string' &&
+      metaState.code.startsWith('KEY_')
+    ) {
+      throw new BackupError('KEY_UNAVAILABLE', `项目元数据因密钥不可用无法读取（${metaState.code}）`)
+    }
     throw new BackupError('INTEGRITY_FAILED', `项目元数据不可读：${metaState.kind}`)
   }
   const meta = bundle.metaPersistence.read()
@@ -760,22 +838,35 @@ function collectSnapshot(
           `必需附件正文缺失（会话 ${sessionId}，附件 ${item.id}），拒绝导出不完整备份`,
         )
       }
-      const readBlob = (): Buffer => {
-        let data: Buffer
-        try {
-          data = bundle.attachmentsPersistence.readBlob(sessionId, item.id)
-        } catch (error) {
-          mapKeyError(error, '读取附件正文')
-        }
-        if (data.length !== item.size) {
+      const blobPath = `attachments/blob/${sessionId}/${item.id}.bin`
+      let added: { bytes: number; sha256: string }
+      if (bundle.attachmentsPersistence.iterateBlobChunks) {
+        const iterate = bundle.attachmentsPersistence.iterateBlobChunks
+        added = addStream(blobPath, () => iterate.call(bundle.attachmentsPersistence, sessionId, item.id))
+        if (added.bytes !== item.size) {
           throw new BackupError(
             'ATTACHMENT_CONTENT_MISMATCH',
             `附件正文长度与登记不一致（会话 ${sessionId}，附件 ${item.id}）`,
           )
         }
-        return data
+      } else {
+        const readBlob = (): Buffer => {
+          let data: Buffer
+          try {
+            data = bundle.attachmentsPersistence.readBlob(sessionId, item.id)
+          } catch (error) {
+            mapKeyError(error, '读取附件正文')
+          }
+          if (data.length !== item.size) {
+            throw new BackupError(
+              'ATTACHMENT_CONTENT_MISMATCH',
+              `附件正文长度与登记不一致（会话 ${sessionId}，附件 ${item.id}）`,
+            )
+          }
+          return data
+        }
+        added = add(blobPath, readBlob)
       }
-      const added = add(`attachments/blob/${sessionId}/${item.id}.bin`, readBlob)
       attachments.push({
         sessionId,
         attachmentId: item.id,
@@ -802,14 +893,19 @@ function collectSnapshot(
       const rel = validateStoreRel(relRaw)
       if (rel.endsWith('.tmp')) continue
       const kind = isDocPath(area, rel) ? 'doc' : 'blob'
-      const readStoreFile = (): Buffer => {
-        try {
-          return kind === 'doc' ? storage.read(rel) : storage.readBlob(rel)
-        } catch (error) {
-          mapKeyError(error, `导出 ${area}/${rel}`)
+      if (kind === 'blob') {
+        const iterate = storage.iterateBlobChunks
+        addStream(`stores/${area}/${kind}/${rel}`, () => iterate.call(storage, rel))
+      } else {
+        const readStoreFile = (): Buffer => {
+          try {
+            return storage.read(rel)
+          } catch (error) {
+            mapKeyError(error, `导出 ${area}/${rel}`)
+          }
         }
+        add(`stores/${area}/${kind}/${rel}`, readStoreFile)
       }
-      add(`stores/${area}/${kind}/${rel}`, readStoreFile)
     }
   }
 
@@ -896,9 +992,25 @@ export function exportExperimentRecoveryArchive(
     mapKeyError(error, '源安装密钥不可用')
   }
   const now = options.now ?? Date.now
+  let consistentSnapshot: ConsistentSnapshotHandle
+  try {
+    // 短写锁内建立一致快照目录（只做硬链接/写时复制克隆，不做解密或哈希），
+    // 随后整个导出只读取快照：Agent 可继续流式写入，不会捕获跨文件事务中间态。
+    consistentSnapshot = captureConsistentStorageSnapshot(rootDir)
+  } catch (error) {
+    if (error instanceof StorageWriteLockError) {
+      throw new BackupError(
+        'SOURCE_CHANGED',
+        '源存储正在执行写入事务，无法在限定时间内建立一致快照，请稍后重试',
+      )
+    }
+    mapKeyError(error, '建立一致存储快照')
+  }
+  const exportRootDir = consistentSnapshot!.snapshotRoot
+  try {
   let bundle: EncryptedExperimentStorageBundle
   try {
-    bundle = createEncryptedExperimentStorage({ rootDir, provider: options.provider, now })
+    bundle = createEncryptedExperimentStorage({ rootDir: exportRootDir, provider: options.provider, now })
   } catch (error) {
     mapKeyError(error, '打开源加密存储')
   }
@@ -908,7 +1020,7 @@ export function exportExperimentRecoveryArchive(
     options.progress?.({ phase: 'export-preparing' })
     assertNotCancelled(options.cancel)
     snapshot = collectSnapshot(
-      rootDir,
+      exportRootDir,
       options.provider,
       bundle,
       now,
@@ -1012,6 +1124,26 @@ export function exportExperimentRecoveryArchive(
     emitWriteProgress()
     return data
   }
+  const wrapStreamChunks = (
+    path: string,
+    openChunks: () => Iterable<Buffer>,
+  ): (() => Iterable<Buffer>) => {
+    return function* () {
+      writtenFiles += 1
+      let sinceProgress = 0
+      for (const piece of openChunks()) {
+        assertNotCancelled(options.cancel)
+        writtenBytes += piece.length
+        sinceProgress += piece.length
+        if (sinceProgress >= 1024 * 1024) {
+          sinceProgress = 0
+          emitWriteProgress()
+        }
+        yield piece
+      }
+      emitWriteProgress()
+    }
+  }
   const streamEntries = [
     {
       path: 'manifest.json',
@@ -1025,12 +1157,21 @@ export function exportExperimentRecoveryArchive(
       sha256: sha256(formatBytes),
       read: wrapLoader({ path: 'format.json', bytes: formatBytes.length, read: () => formatBytes }),
     },
-    ...businessEntries.map((entry) => ({
-      path: entry.path,
-      bytes: entry.bytes,
-      sha256: entry.sha256,
-      read: wrapLoader(entry),
-    })),
+    ...businessEntries.map((entry) =>
+      entry.openChunks
+        ? {
+            path: entry.path,
+            bytes: entry.bytes,
+            sha256: entry.sha256,
+            openChunks: wrapStreamChunks(entry.path, entry.openChunks),
+          }
+        : {
+            path: entry.path,
+            bytes: entry.bytes,
+            sha256: entry.sha256,
+            read: wrapLoader({ ...entry, read: entry.read! }),
+          },
+    ),
   ]
 
   const outputFile = resolve(options.outputFile)
@@ -1099,6 +1240,9 @@ export function exportExperimentRecoveryArchive(
     sessions: snapshot.sessions,
     formatVersion: EXPERIMENT_RECOVERY_VERSION,
     manifest,
+  }
+  } finally {
+    consistentSnapshot?.dispose()
   }
 }
 
@@ -1989,9 +2133,10 @@ function restoreArchiveEntriesToStaging(
   stagingProvider: FileKeyProvider,
   bundle: EncryptedExperimentStorageBundle,
   now: () => number,
+  restoredAt: number,
   progress?: (progress: RecoveryProgress) => void,
   cancel?: RecoveryCancelToken,
-): void {
+): { restoredHashes: Record<string, string> } {
   const hasChangeBackups = plan.changeBackups.size > 0
   if (hasChangeBackups) {
     stagingProvider.getOrCreateKey('change-backups', { create: true })
@@ -2008,8 +2153,17 @@ function restoreArchiveEntriesToStaging(
     { items: Array<{ id: string; size: number; kind: string; source: string }> }
   >()
   const blobSizes = new Map<string, number>()
+  const restoredHashes: Record<string, string> = {}
   let currentPath = ''
   let chunks: Buffer[] | null = null
+  const blobSinkState: {
+    current: {
+      kind: 'attachment' | 'store'
+      sessionId: string
+      attachmentId: string
+      sink: { write(chunk: Buffer): void; finish(): void; abort(): void }
+    } | null
+  } = { current: null }
   let seenFiles = 0
   let processedStagingBytes = 0
 
@@ -2023,7 +2177,17 @@ function restoreArchiveEntriesToStaging(
         throw new BackupError('DATA_INVALID', '项目元数据格式无效')
       }
       if (!isPlainObject(parsed)) throw new BackupError('DATA_INVALID', '项目元数据格式无效')
-      bundle.metaPersistence.write(text)
+      // 跨安装恢复：保留历史项目记录与业务数据，但项目根与外部引用全部降级为
+      // 待重新绑定/待逐项重新授权（当前安装身份重新保护，不继承旧设备授权）。
+      const transformed = markRestoredProjectsMetaForReauthorization(text, {
+        targetInstallationId: stagingProvider.instanceId,
+        restoredAt,
+      })
+      const transformedBuf = Buffer.from(transformed, 'utf8')
+      bundle.metaPersistence.write(transformed)
+      // 验证阶段比较的是恢复后实际写入内容（授权降级后的元数据），而非归档原文。
+      plan.metaSha = sha256(transformedBuf)
+      restoredHashes['meta/projects.json'] = plan.metaSha
       return
     }
     if (path === 'memory/memory.json') {
@@ -2041,7 +2205,14 @@ function restoreArchiveEntriesToStaging(
       return
     }
     if (path === 'schedules/schedules.json') {
-      bundle.schedulePersistence.write(parseJsonData(data, path) as never)
+      const raw = parseJsonData(data, path)
+      // 跨安装恢复后定时任务一律暂停并标记需确认/重新授权，不自动补跑旧任务。
+      const prepared = prepareRestoredScheduleFile(raw, { restoredAt })
+      bundle.schedulePersistence.write(prepared.value as never)
+      if (prepared.changed) {
+        plan.schedulesSha = sha256(json(prepared.value))
+        restoredHashes['schedules/schedules.json'] = plan.schedulesSha
+      }
       return
     }
     let match: RegExpMatchArray | null
@@ -2166,50 +2337,118 @@ function restoreArchiveEntriesToStaging(
     throw new BackupError('DATA_INVALID', `归档包含未识别的业务文件路径：${path}`)
   }
 
-  readEncryptedArchiveStreamed(
-    archiveFile,
-    passphrase,
-    {
-      onFileStart(path) {
-        assertNotCancelled(cancel)
-        currentPath = path
-        chunks = CONTROL_FILES.has(path) ? null : []
-      },
-      onFileChunk(path, chunk) {
-        if (path !== currentPath) throw new BackupError('INTEGRITY_FAILED', '备份文件流顺序异常')
-        if (chunks !== null) chunks.push(chunk)
-      },
-      onFileEnd(path, bytes, digest) {
-        assertNotCancelled(cancel)
-        seenFiles += 1
-        processedStagingBytes += bytes
-        progress?.({
-          phase: 'restore-staging',
-          processedFiles: seenFiles,
-          totalFiles: plan.filePaths.size,
-          processedBytes: processedStagingBytes,
-        })
-        const entry = plan.requiredByPath.get(path)
-        if (entry) {
-          if (bytes !== entry.bytes || digest !== entry.sha256) {
-            throw new BackupError('INTEGRITY_FAILED', `归档文件完整性校验失败：${path}`)
+  try {
+    readEncryptedArchiveStreamed(
+      archiveFile,
+      passphrase,
+      {
+        onFileStart(path) {
+          assertNotCancelled(cancel)
+          currentPath = path
+          blobSinkState.current = null
+          if (CONTROL_FILES.has(path)) {
+            chunks = null
+            return
           }
-        } else if (!CONTROL_FILES.has(path)) {
-          throw new BackupError('INTEGRITY_FAILED', `归档包含清单外文件：${path}`)
-        }
-        if (chunks !== null) {
-          const data = Buffer.concat(chunks)
-          chunks = null
-          dispatch(path, data)
-        }
+          const attachmentMatch = path.match(/^attachments\/blob\/([^/]+)\/([^/]+)\.bin$/)
+          if (
+            attachmentMatch &&
+            bundle.attachmentsPersistence.createBlobSink &&
+            SAFE_SESSION_ID.test(attachmentMatch[1]!) &&
+            SAFE_ATTACHMENT_ID.test(attachmentMatch[2]!)
+          ) {
+            const sessionId = attachmentMatch[1]!
+            const attachmentId = attachmentMatch[2]!
+            const sink = bundle.attachmentsPersistence.createBlobSink(sessionId, attachmentId)
+            blobSinkState.current = { kind: 'attachment', sessionId, attachmentId, sink }
+            chunks = null
+            return
+          }
+          const storeMatch = path.match(/^stores\/([^/]+)\/blob\/(.+)$/)
+          if (storeMatch && STORE_AREAS.includes(storeMatch[1] as StoreArea)) {
+            const area = storeMatch[1] as StoreArea
+            const rel = validateStoreRel(storeMatch[2]!)
+            const sink = stores[area].createBlobSink(rel)
+            blobSinkState.current = { kind: 'store', sessionId: area, attachmentId: rel, sink }
+            chunks = null
+            return
+          }
+          chunks = []
+        },
+        onFileChunk(path, chunk) {
+          if (path !== currentPath) throw new BackupError('INTEGRITY_FAILED', '备份文件流顺序异常')
+          assertNotCancelled(cancel)
+          if (blobSinkState.current) {
+            blobSinkState.current.sink.write(chunk)
+            return
+          }
+          if (chunks !== null) chunks.push(chunk)
+        },
+        onFileEnd(path, bytes, digest) {
+          assertNotCancelled(cancel)
+          seenFiles += 1
+          processedStagingBytes += bytes
+          progress?.({
+            phase: 'restore-staging',
+            processedFiles: seenFiles,
+            totalFiles: plan.filePaths.size,
+            processedBytes: processedStagingBytes,
+          })
+          const entry = plan.requiredByPath.get(path)
+          if (entry) {
+            if (bytes !== entry.bytes || digest !== entry.sha256) {
+              blobSinkState.current?.sink.abort()
+              blobSinkState.current = null
+              throw new BackupError('INTEGRITY_FAILED', `归档文件完整性校验失败：${path}`)
+            }
+          } else if (!CONTROL_FILES.has(path)) {
+            blobSinkState.current?.sink.abort()
+            blobSinkState.current = null
+            throw new BackupError('INTEGRITY_FAILED', `归档包含清单外文件：${path}`)
+          }
+          if (blobSinkState.current) {
+            try {
+              blobSinkState.current.sink.finish()
+            } catch (error) {
+              blobSinkState.current.sink.abort()
+              blobSinkState.current = null
+              if (error instanceof BackupError) throw error
+              throw new BackupError(
+                'RESTORE_IO_FAILED',
+                `流式写入 ${path} 失败：${error instanceof Error ? error.message : String(error)}`,
+              )
+            }
+            if (blobSinkState.current.kind === 'attachment') {
+              blobSizes.set(`${blobSinkState.current.sessionId}/${blobSinkState.current.attachmentId}`, bytes)
+            }
+            blobSinkState.current = null
+            chunks = null
+            return
+          }
+          if (chunks !== null) {
+            const data = Buffer.concat(chunks)
+            chunks = null
+            dispatch(path, data)
+          }
+        },
       },
-    },
-    {
-      maxFiles: RECOVERY_DEFAULT_MAX_FILES,
-      maxTotalBytes: RECOVERY_DEFAULT_MAX_TOTAL_BYTES,
-      maxPathLength: 1024,
-    },
-  )
+      {
+        maxFiles: RECOVERY_DEFAULT_MAX_FILES,
+        maxTotalBytes: RECOVERY_DEFAULT_MAX_TOTAL_BYTES,
+        maxPathLength: 1024,
+      },
+    )
+  } catch (error) {
+    if (blobSinkState.current) {
+      try {
+        blobSinkState.current.sink.abort()
+      } catch {
+        /* ignore */
+      }
+      blobSinkState.current = null
+    }
+    throw error
+  }
 
   // 附件引用交叉校验（manifest ↔ 元数据 ↔ 正文）
   const manifestAttachmentKeys = new Set<string>()
@@ -2250,6 +2489,7 @@ function restoreArchiveEntriesToStaging(
       }
     }
   }
+  return { restoredHashes }
 }
 
 function verifyRestoredInstallation(
@@ -2283,6 +2523,15 @@ function verifyRestoredInstallation(
       const entry = plan.requiredByPath.get(path)
       if (!entry) throw new BackupError('INTEGRITY_FAILED', `恢复校验缺少清单条目：${path}`)
       return entry.sha256
+    }
+    const hashStream = (chunks: Iterable<Buffer>): { bytes: number; sha256: string } => {
+      const digest = createHash('sha256')
+      let bytes = 0
+      for (const piece of chunks) {
+        bytes += piece.length
+        digest.update(piece)
+      }
+      return { bytes, sha256: digest.digest('hex') }
     }
 
     const metaState = bundle.metaPersistence.readState?.()
@@ -2439,10 +2688,7 @@ function verifyRestoredInstallation(
     }
     if (plan.schedulesSha !== undefined) {
       const result = bundle.schedulePersistence.read()
-      if (
-        result.kind !== 'ok' ||
-        sha256(json(result.value)) !== requiredSha('schedules/schedules.json')
-      ) {
+      if (result.kind !== 'ok' || sha256(json(result.value)) !== plan.schedulesSha) {
         throw new BackupError('INTEGRITY_FAILED', '恢复后定时任务内容不一致')
       }
       counts.schedules = true
@@ -2483,15 +2729,27 @@ function verifyRestoredInstallation(
         ) {
           throw new BackupError('ATTACHMENT_META_INVALID', '恢复后附件索引与归档不一致')
         }
-        let restored: Buffer
+        let restoredBytes: number
+        let restoredSha: string
         try {
-          restored = bundle.attachmentsPersistence.readBlob(sessionId, item.id)
+          const iterate = bundle.attachmentsPersistence.iterateBlobChunks
+          if (iterate) {
+            const hashed = hashStream(
+              iterate.call(bundle.attachmentsPersistence, sessionId, item.id),
+            )
+            restoredBytes = hashed.bytes
+            restoredSha = hashed.sha256
+          } else {
+            const restored = bundle.attachmentsPersistence.readBlob(sessionId, item.id)
+            restoredBytes = restored.length
+            restoredSha = sha256(restored)
+          }
         } catch {
           throw new BackupError('ATTACHMENT_BLOB_MISSING', '恢复后附件正文不可读取')
         }
         if (
-          restored.length !== item.size ||
-          sha256(restored) !== requiredSha(`attachments/blob/${sessionId}/${item.id}.bin`)
+          restoredBytes !== item.size ||
+          restoredSha !== requiredSha(`attachments/blob/${sessionId}/${item.id}.bin`)
         ) {
           throw new BackupError('ATTACHMENT_CONTENT_MISMATCH', '恢复后附件正文内容不一致')
         }
@@ -2506,15 +2764,17 @@ function verifyRestoredInstallation(
     // 业务存储逐文件回读比对
     for (const storeFile of plan.storeFiles) {
       const storage = stores[storeFile.area]
-      let actual: Buffer
+      let actualSha: string
       try {
-        actual = storeFile.doc
-          ? storage.read(storeFile.rel)
-          : storage.readBlob(storeFile.rel)
+        if (storeFile.doc) {
+          actualSha = sha256(storage.read(storeFile.rel))
+        } else {
+          actualSha = hashStream(storage.iterateBlobChunks(storeFile.rel)).sha256
+        }
       } catch {
         throw new BackupError('INTEGRITY_FAILED', '恢复后业务存储内容不可读')
       }
-      if (sha256(actual) !== storeFile.sha256) {
+      if (actualSha !== storeFile.sha256) {
         throw new BackupError('INTEGRITY_FAILED', '恢复后业务存储内容不一致')
       }
       counts.storeFiles += 1
@@ -2703,7 +2963,7 @@ export function restoreExperimentRecoveryArchive(
     writeJournal(stagingDir, { ...journalBase, status: 'writing', step: 'writing-data' }, now)
 
     // 第二遍流式读取：逐文件解密写入 staging（内存只保留当前文件）
-    restoreArchiveEntriesToStaging(
+    const restoreOutcome = restoreArchiveEntriesToStaging(
       plan,
       options.archiveFile,
       options.passphrase,
@@ -2711,9 +2971,16 @@ export function restoreExperimentRecoveryArchive(
       stagingProvider,
       bundle,
       now,
+      journalBase.createdAt,
       options.progress,
       options.cancel,
     )
+    if (Object.keys(restoreOutcome.restoredHashes).length > 0) {
+      journalBase = {
+        ...journalBase,
+        expectedRestoredHashes: restoreOutcome.restoredHashes,
+      }
+    }
     assertNotCancelled(options.cancel)
     hook('meta-written')
     hook('sessions-written')
@@ -2968,6 +3235,12 @@ export function recoverCommittedRestore(
       maxFiles: RECOVERY_DEFAULT_MAX_FILES,
       maxTotalBytes: RECOVERY_DEFAULT_MAX_TOTAL_BYTES,
     })
+    if (record.expectedRestoredHashes?.['meta/projects.json']) {
+      plan.metaSha = record.expectedRestoredHashes['meta/projects.json']!
+    }
+    if (record.expectedRestoredHashes?.['schedules/schedules.json'] && plan.schedulesSha !== undefined) {
+      plan.schedulesSha = record.expectedRestoredHashes['schedules/schedules.json']!
+    }
     const base = { ...record, updatedAt: now() }
     try {
       writeJournal(rootDir, { ...base, status: 'final-verifying', step: 'recovery-reverify' }, now)

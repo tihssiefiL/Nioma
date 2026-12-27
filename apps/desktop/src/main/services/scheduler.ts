@@ -7,6 +7,11 @@ export interface SchedulerDeps {
   run: (schedule: Schedule) => Promise<{ sessionId: string; runId: string; saveReply?: (text: string) => string }>
   /** 该会话是否正在运行；忙时跳过，不排队（排队会让任务越积越多）。 */
   isBusy: (sessionId?: string) => boolean
+  /**
+   * 工作区待重新绑定/授权时的阻塞原因；返回非空时暂停该任务且不执行。
+   * 缺省视为工作区可用（兼容既有测试与通用任务）。
+   */
+  workspaceBlockedReason?: (schedule: Schedule) => string | null
   now?: () => number
   tickMs?: number
   onChanged?: () => void
@@ -185,11 +190,47 @@ export class Scheduler {
     }
   }
 
+  /** 跨安装恢复/工作区待授权保护：暂停而不是反复失败重试。 */
+  private pauseForAuthorization(
+    schedule: Schedule,
+    note: string,
+    now: number,
+  ): ScheduleRunNowResult {
+    try {
+      // 明确写入暂停与待授权原因，等待用户重新绑定/授权后明确重新启用任务。
+      const reason = schedule.mode === 'chat' ? 'restore-confirmation' : 'workspace-reauth'
+      this.deps.store.suspendForAuthorization(schedule.id, reason, now)
+    } catch {
+      /* 存储不可用时至少不执行 */
+    }
+    try {
+      this.deps.store.pushRun(schedule.id, skipped(note, now))
+    } catch {
+      /* ignore */
+    }
+    this.deps.onChanged?.()
+    return { status: 'skipped', note }
+  }
+
+  private authorizationBlock(schedule: Schedule): string | null {
+    if (schedule.authorizationRequired) {
+      return schedule.authorizationRequired === 'workspace-reauth'
+        ? '该任务来自跨安装恢复且依赖工作区权限：请先重新绑定/授权项目，再明确重新启用任务'
+        : '该任务来自跨安装恢复：请确认后明确重新启用任务'
+    }
+    const blocked = this.deps.workspaceBlockedReason?.(schedule)
+    return blocked ?? null
+  }
+
   private async runOnce(
     schedule: Schedule,
     next: number | null,
     now: number,
   ): Promise<ScheduleRunNowResult> {
+    const block = this.authorizationBlock(schedule)
+    if (block) {
+      return this.pauseForAuthorization(schedule, block, now)
+    }
     if (next !== null) this.deps.store.advance(schedule.id, next, undefined, now)
 
     if (this.deps.isBusy(schedule.sessionId)) {

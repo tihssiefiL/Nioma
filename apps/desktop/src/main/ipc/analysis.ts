@@ -24,6 +24,7 @@ import { renderPlanMarkdown } from '../services/analysis-text'
 import type { ExpertStore } from '../services/expert-store'
 import { detectProjectStack } from '../services/project-stack'
 import type { ProjectSessionStore } from '../services/project-session-store'
+import { assertWorkspaceActive, workspaceRootOf } from '../services/workspace-authorization'
 
 function assertString(value: unknown, message: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(message)
@@ -59,7 +60,8 @@ export function registerAnalysisIpc(
   ipcMain.handle(EXPERT_IPC.PROJECT_STACK, (_event, projectId: unknown): ProjectStack => {
     const project = projects.getProject(assertString(projectId, '项目 ID 无效'))
     if (!project) throw new Error('项目不存在，请先导入项目')
-    return detectProjectStack(project.root)
+    assertWorkspaceActive(project, '扫描项目技术栈')
+    return detectProjectStack(workspaceRootOf(project))
   })
 
   ipcMain.handle(EXPERT_IPC.SAVE, (_event, input: unknown): ExpertProfile => {

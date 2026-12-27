@@ -11,11 +11,16 @@ import type {
 import type { SkillStore } from '../services/skill-store'
 import { installSkillImport, parseSkillImport } from '../services/skill-import'
 import type { ProjectSessionStore } from '../services/project-session-store'
+import { isWorkspacePending, workspaceRootOf } from '../services/workspace-authorization'
 
 export function registerSkillIpc(store: SkillStore, projects: ProjectSessionStore): void {
   // 库管理页：用户 + 内置 + 所有项目的遗留技能（过渡期只读展示，供一键迁库）。
   ipcMain.handle(SKILL_IPC.LIST, (): SkillInfo[] => {
-    const roots = projects.listProjects().map((project) => project.root)
+    // 待重新绑定的项目不扫描原工作区技能目录（不自动读取原工作区文件）。
+    const roots = projects
+      .listProjects()
+      .filter((project) => !isWorkspacePending(project))
+      .map((project) => workspaceRootOf(project))
     return store.withProjects(roots).listInfo()
   })
 

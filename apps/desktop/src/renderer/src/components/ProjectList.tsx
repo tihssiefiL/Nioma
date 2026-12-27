@@ -12,6 +12,7 @@ import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel } from '../lib/file-manager'
 import { ProjectCreateDialog } from './ProjectCreateDialog'
 import { RenameDialog } from './RenameDialog'
+import { WorkspaceRebindDialog } from './WorkspaceRebindDialog'
 import { ArchiveNotice, type ArchiveNoticeData } from './ArchiveNotice'
 import { pickActiveProject, splitProjects } from '../lib/project-groups'
 import { resolveRestoredProject } from '../lib/startup-restore'
@@ -73,6 +74,8 @@ export function ProjectList(): React.JSX.Element {
   const [createOpen, setCreateOpen] = useState(false)
   /** 正在改名的项目；null 表示对话框关着。 */
   const [renaming, setRenaming] = useState<ProjectInfo | null>(null)
+  /** 待重新绑定工作区的项目；null 表示对话框关着。 */
+  const [rebinding, setRebinding] = useState<ProjectInfo | null>(null)
   // 会话指示器本来就是全局派生的（后台会话的缓存持续更新），这里只是把同一份
   // 状态按项目汇总一层：切走项目后「执行中 / 待回复」依然在项目行上可见。
   const sessions = useAtomValue(sessionsAtom)
@@ -221,6 +224,7 @@ export function ProjectList(): React.JSX.Element {
 
   function renderRow(project: ProjectInfo): React.JSX.Element {
     const archived = project.archived === true
+    const pendingWorkspace = project.workspaceBinding?.status === 'requires-rebind'
     const indicator = projectIndicators.get(project.id)
     const status = indicator?.status
     const blockedCount = indicator?.blockedCount ?? 0
@@ -249,7 +253,14 @@ export function ProjectList(): React.JSX.Element {
               <span className={`session-tag is-${status}`}>{statusText}</span>
             </span>
           ) : (
-            project.name
+            <>
+              {project.name}
+              {pendingWorkspace ? (
+                <span className="project-rebind-badge" title="工作区待重新绑定/授权">
+                  待授权
+                </span>
+              ) : null}
+            </>
           )}
         </button>
         <Menu
@@ -260,7 +271,14 @@ export function ProjectList(): React.JSX.Element {
           triggerContent={<ActionMenuIcon />}
           items={[
             { id: 'new', label: '新建项目会话', icon: <PlusIcon />, onSelect: () => void newSessionIn(project) },
-            ...(generalSessionActive ? [] : [{
+            ...(pendingWorkspace
+              ? [{
+                  id: 'rebind',
+                  label: '重新绑定工作区…',
+                  onSelect: () => setRebinding(project),
+                }]
+              : []),
+            ...(generalSessionActive || pendingWorkspace ? [] : [{
               id: 'terminal', label: '打开项目终端', icon: <TerminalIcon />,
               onSelect: () => void createTerminalTab(project.id),
             }]),
@@ -371,6 +389,12 @@ export function ProjectList(): React.JSX.Element {
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         onCreated={(project) => void handleCreated(project)}
+      />
+      <WorkspaceRebindDialog
+        open={rebinding !== null}
+        project={rebinding}
+        onClose={() => setRebinding(null)}
+        onDone={() => void refreshProjects()}
       />
       <RenameDialog
         open={renaming !== null}

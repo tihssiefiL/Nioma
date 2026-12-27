@@ -9,6 +9,7 @@ import {
 } from '@nioma/protocol'
 import type { Scheduler } from '../services/scheduler'
 import type { ScheduleStore } from '../services/schedule-store'
+import { describeError } from '@nioma/protocol'
 
 function assertId(id: unknown): string {
   if (typeof id !== 'string' || !id) throw new Error('定时任务 ID 无效')
@@ -26,7 +27,19 @@ export function registerScheduleIpc(
   store: ScheduleStore,
   scheduler: Scheduler,
   broadcast: () => void = broadcastSchedules,
+  /** 项目工作区是否已在当前安装重新绑定/授权（缺省不做额外拦截）。 */
+  isProjectAuthorized?: (projectId: string) => boolean,
 ): void {
+  function assertScheduleProjectAuthorized(input: { mode?: string; projectId?: string }, current?: Schedule) {
+    const mode = input.mode ?? current?.mode ?? 'agent'
+    const projectId = input.projectId ?? current?.projectId ?? ''
+    if (mode === 'chat' || !projectId) return
+    if (isProjectAuthorized && !isProjectAuthorized(projectId)) {
+      throw new Error(
+        describeError('WORKSPACE_REAUTH_REQUIRED', '定时任务依赖的项目工作区待重新绑定/授权'),
+      )
+    }
+  }
   // 原生选择器只授权这次配置的回复导出，不能通过渲染层直接提交任意路径。
   const picked = new Map<number, string>()
   ipcMain.handle(SCHEDULE_IPC.PICK_DIRECTORY, async ({ sender }) => {
@@ -49,6 +62,7 @@ export function registerScheduleIpc(
   ipcMain.handle(SCHEDULE_IPC.CREATE, ({ sender }, input: unknown): Schedule => {
     const fields = asInput(input)
     authorize(sender.id, fields)
+    assertScheduleProjectAuthorized(fields)
     const created = store.create(fields)
     picked.delete(sender.id)
     broadcast()
@@ -57,7 +71,11 @@ export function registerScheduleIpc(
 
   ipcMain.handle(SCHEDULE_IPC.UPDATE, ({ sender }, id: unknown, patch: unknown): Schedule => {
     const fields = asPatch(patch)
-    authorize(sender.id, fields, store.get(assertId(id)))
+    const current = store.get(assertId(id))
+    authorize(sender.id, fields, current)
+    if (fields.enabled === true) {
+      assertScheduleProjectAuthorized(fields, current)
+    }
     const updated = store.update(assertId(id), fields)
     if (fields.output) picked.delete(sender.id)
     broadcast()

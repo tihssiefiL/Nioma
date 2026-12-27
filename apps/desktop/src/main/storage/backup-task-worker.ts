@@ -25,6 +25,9 @@ export interface BackupTaskSpec {
   keyringAccount: string
   /** 隔离测试根密钥（十六进制）；仅经主进程→worker 私有通道传递，不写日志。 */
   rootKeyHex: string
+  /** 仅 isolated-test：在指定阶段暂停，用于验证取消/提交竞态。 */
+  testPauseAtPhase?: BackupTaskPhase
+  testPauseMs?: number
 }
 
 export type BackupTaskWorkerInbound =
@@ -90,11 +93,20 @@ export function runBackupTaskRequest(
   const phaseState: { lastCancelRelevant: BackupTaskPhase } = { lastCancelRelevant: 'preparing' }
   let lastEmittedPhase: BackupTaskPhase | null = null
 
+  const maybeTestPause = (next: BackupTaskPhase): void => {
+    if (process.env.NIOMA_ENCRYPTION_EXPERIMENT_MODE !== 'isolated-test') return
+    if (!spec.testPauseAtPhase || spec.testPauseAtPhase !== next) return
+    const ms = Math.max(0, Math.min(30_000, Math.floor(spec.testPauseMs ?? 0)))
+    if (ms <= 0) return
+    const sab = new SharedArrayBuffer(4)
+    Atomics.wait(new Int32Array(sab), 0, 0, ms)
+  }
   const emitPhase = (next: BackupTaskPhase): void => {
     if (next === lastEmittedPhase) return
     lastEmittedPhase = next
     phase = next
     emit({ type: 'phase', taskId, phase: next })
+    maybeTestPause(next)
   }
   const emitProgress = (next: BackupTaskPhase, progress: BackupTaskProgress): void => {
     if (!published) phaseState.lastCancelRelevant = next

@@ -7,6 +7,10 @@ import type { MemoryStore } from './memory-store'
 import { visibleMemories } from './memory-scope'
 import type { ProjectSessionStore } from './project-session-store'
 import { projectGrants } from './project-session-store'
+import {
+  assertWorkspaceActive,
+  workspaceRootOf,
+} from './workspace-authorization'
 import type { ProjectTodoStore } from './project-todo-store'
 import type { SessionLog } from './session-log'
 import type { SessionTaskStore } from './session-task-store'
@@ -38,6 +42,7 @@ export async function startScheduledRun(deps: ScheduledRunDeps, schedule: Schedu
   const general = schedule.mode === 'chat'
   const project = general ? undefined : deps.store.getProject(schedule.projectId)
   if (!general && !project) throw new Error('绑定项目已不存在，请重新导入')
+  if (project) assertWorkspaceActive(project, '执行定时任务')
   const existing = schedule.sessionId ? deps.store.getSession(schedule.sessionId) : undefined
   if (schedule.sessionId && !existing) throw new Error('目标会话已删除，请重新选择会话')
   if (existing && (existing.mode !== 'agent' || existing.origin === 'child' || existing.childWriteScope ||
@@ -68,6 +73,9 @@ export async function startScheduledRun(deps: ScheduledRunDeps, schedule: Schedu
     root: ensureGeneralWorkspace(session.id), mode: 'write' as const,
     source: 'general-workspace' as const, grantedAt: Date.now(),
   }]
+  if (workspace.length === 0) {
+    throw new Error('WORKSPACE_REAUTH_REQUIRED: 工作区待重新绑定/授权，拒绝执行定时任务')
+  }
   const saveReply = prepareScheduleOutput(schedule, workspace[0]!)
   const grants: AgentGrant[] = workspace.map(({ root, mode }) => ({
     root, mode, source: general ? 'general-workspace' : 'project',
@@ -85,7 +93,7 @@ export async function startScheduledRun(deps: ScheduledRunDeps, schedule: Schedu
   const pluginMcp = pluginOnlyMcpPlan(pluginPlan)
 
   const context: AgentContext = {
-    projectInstructions: project ? readProjectInstructions([project.root]) : undefined,
+    projectInstructions: project ? readProjectInstructions([workspaceRootOf(project)]) : undefined,
     // 定时任务与会话一样的可见范围：全局 + 绑定项目 + 本次运行的会话；
     // 未绑定项目的通用定时任务只有全局记忆。
     memory: visibleMemories(deps.memoryStore.all(), {
@@ -96,7 +104,7 @@ export async function startScheduledRun(deps: ScheduledRunDeps, schedule: Schedu
     tasks: project && deps.taskStore ? deps.taskStore.list(session.id) : [],
     skills: mergePluginSkills(
       deps.skillStore.catalogForSession({
-        ...(project ? { projectRoot: project.root, skillRefs: project.skillRefs } : {}),
+        ...(project ? { projectRoot: workspaceRootOf(project), skillRefs: project.skillRefs } : {}),
         skillPins: session.skillPins,
       }),
       pluginPlan,

@@ -514,6 +514,7 @@ export function createEncryptedExperimentStorage(
       const store = new ProjectSessionStore(join(configDir, 'projects.json'), {
         persistence: metaPersistence,
         sessionsDir,
+        installationId: provider.instanceId,
       })
       projectStoreRef = store
       return store

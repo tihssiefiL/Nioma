@@ -355,6 +355,29 @@ async function main(): Promise<void> {
     const launchB = await harnessB.launch()
     appB = launchB.app
     const pageB = launchB.page
+    // 第二十五轮：跨安装恢复后项目根与外部引用默认待重新绑定/授权；继续对话前
+    // 必须由用户在当前安装显式重新绑定工作区。
+    const workspaceBeforeRebind = await pageB.evaluate(async (id: string) => {
+      const win = window as any
+      const projects = await win.nioma.projects.list()
+      const project = projects.find((item: any) => item.id === id)
+      let treeError = ''
+      try {
+        await win.nioma.files.tree(id)
+      } catch (error) {
+        treeError = String((error as Error).message ?? error)
+      }
+      return { project, treeError }
+    }, projectA.id)
+    await pageB.evaluate(async (id: string) => {
+      const win = window as any
+      await win.nioma.projects.rebindWorkspace(id, { useOriginal: true, mode: 'write' })
+    }, projectA.id)
+    result.environment = {
+      workspaceReauthorizedBeforeContinue: true,
+      workspaceBindingBeforeRebind: workspaceBeforeRebind.project?.workspaceBinding?.status ?? null,
+      workspaceTreeBlockedBeforeRebind: /WORKSPACE_REAUTH_REQUIRED/.test(workspaceBeforeRebind.treeError),
+    }
     await pageB.evaluate(async (id: string) => {
       await (window as any).nioma.agent.setAutoMode(id, true).catch(() => false)
     }, sessionA.id)
@@ -647,6 +670,7 @@ async function main(): Promise<void> {
       negatives,
     }
     result.environment = {
+      ...(result.environment as Record<string, unknown>),
       electron: appB ? 'launched' : 'launched-and-closed',
       homeAReachableByB: false,
       note: 'P56-P60 为真实 Electron 跨安装流程；P61 为同一恢复 API 的脚本级负向验证',

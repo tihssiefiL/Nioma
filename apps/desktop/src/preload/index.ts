@@ -50,6 +50,7 @@ import {
   SKILL_IPC,
   PLUGIN_IPC,
   UI_IPC,
+  BACKUP_TASK_IPC,
 } from '@nioma/protocol'
 import type {
   AnalysisAskInput,
@@ -1091,6 +1092,51 @@ const api = {
     /** 移除引用（不删除磁盘文件）。 */
     removeLink: (id: string, linkId: string): Promise<ProjectInfo> =>
       ipcRenderer.invoke(PROJECT_IPC.REMOVE_LINK, id, linkId),
+    /** 重新绑定第一步：选项目目录（原生选择框），取消返回 null。 */
+    pickWorkspace: (): Promise<ProjectParentPick | null> =>
+      ipcRenderer.invoke(PROJECT_IPC.PICK_WORKSPACE),
+    /** 在当前安装重新绑定项目根并授予只读/读写权限。 */
+    rebindWorkspace: (
+      id: string,
+      input: { token?: string; useOriginal?: boolean; mode: LinkedRootMode },
+    ): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.REBIND_WORKSPACE, id, input),
+    /** 恢复后的外部引用逐项重新授权。 */
+    authorizeLink: (id: string, linkId: string, mode: LinkedRootMode): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.AUTHORIZE_LINK, id, linkId, mode),
+    /** 拒绝恢复后的外部引用（保留记录但不授予访问）。 */
+    denyLink: (id: string, linkId: string): Promise<ProjectInfo> =>
+      ipcRenderer.invoke(PROJECT_IPC.DENY_LINK, id, linkId),
+  },
+  /**
+   * 后台备份/恢复任务（第二十五轮）。仅隔离实验测试入口在未打包 + isolated-test
+   * 模式注册 handler；正式安装调用会被拒绝，不构成正式用户任务入口。
+   */
+  backupTask: {
+    list: (): Promise<import('@nioma/protocol').BackupTaskSnapshot[]> =>
+      ipcRenderer.invoke(BACKUP_TASK_IPC.LIST),
+    status: (taskId: string): Promise<import('@nioma/protocol').BackupTaskSnapshot | null> =>
+      ipcRenderer.invoke(BACKUP_TASK_IPC.STATUS, taskId),
+    cancel: (taskId: string): Promise<import('@nioma/protocol').BackupTaskCancelOutcome> =>
+      ipcRenderer.invoke(BACKUP_TASK_IPC.CANCEL, taskId),
+    start: (
+      input: import('@nioma/protocol').BackupTaskStartInput,
+    ): Promise<import('@nioma/protocol').BackupTaskSnapshot> =>
+      ipcRenderer.invoke(BACKUP_TASK_IPC.START, input),
+    testKill: (taskId: string): Promise<boolean> =>
+      ipcRenderer.invoke(BACKUP_TASK_IPC.TEST_KILL, taskId),
+    testInfo: (taskId: string): Promise<import('@nioma/protocol').BackupTaskTestInfo | null> =>
+      ipcRenderer.invoke(BACKUP_TASK_IPC.TEST_INFO, taskId),
+    onEvent: (listener: (snapshot: import('@nioma/protocol').BackupTaskSnapshot) => void): (() => void) => {
+      const handler = (
+        _event: IpcRendererEvent,
+        snapshot: import('@nioma/protocol').BackupTaskSnapshot,
+      ): void => listener(snapshot)
+      ipcRenderer.on(BACKUP_TASK_IPC.EVENT, handler)
+      return () => {
+        ipcRenderer.off(BACKUP_TASK_IPC.EVENT, handler)
+      }
+    },
   },
   storeRecovery: {
     status: (): Promise<StoreRecoveryStatus> => ipcRenderer.invoke(STORE_RECOVERY_IPC.STATUS),

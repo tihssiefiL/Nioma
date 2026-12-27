@@ -18,6 +18,7 @@ import { decryptRecord, encryptRecord, validateEnvelopeShape, type EnvelopeConte
 import { KeyError, type DataKey, type FileKeyProvider } from './key-provider.ts'
 import { writeFileAtomicDurable } from './durable-fs.ts'
 import { acquireOwnershipLock, OwnershipLockError, type OwnershipLock } from './lock-ownership.ts'
+import { withStorageWriteCoordination } from './write-coordinator.ts'
 import type { LegacyFileMap } from './synthetic.ts'
 import {
   createEncryptedArchive,
@@ -683,6 +684,10 @@ export class EncryptedAppendLog {
   }
 
   append(record: Record<string, unknown>): AppendResult {
+    return withStorageWriteCoordination(this.filePath, () => this.appendFrame(record))
+  }
+
+  private appendFrame(record: Record<string, unknown>): AppendResult {
     this.ensureOpen()
     this.ensureWritable('追加')
     if (this.incompleteTail) {

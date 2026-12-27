@@ -24,6 +24,10 @@ import type { TurnRecord } from '@nioma/protocol'
 import { EncryptedAppendLog, AppendLogError } from './encrypted-append-store.ts'
 import { EncryptedStore } from './encrypted-store.ts'
 import { writeFileAtomicDurable } from './durable-fs.ts'
+import {
+  withStorageWriteCoordination,
+  withStorageWriteTransaction,
+} from './write-coordinator.ts'
 import { KeyError, type FileKeyProvider } from './key-provider.ts'
 
 /**
@@ -342,13 +346,15 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
     try {
       mkdirSync(this.markerDir(), { recursive: true, mode: 0o700 })
       const line = `${JSON.stringify({ event, sessionId, at: this.now() })}\n`
-      const fd = openSync(this.registryPath(), 'a', 0o600)
-      try {
-        writeSync(fd, line)
-        fsyncSync(fd)
-      } finally {
-        closeSync(fd)
-      }
+      withStorageWriteCoordination(this.registryPath(), () => {
+        const fd = openSync(this.registryPath(), 'a', 0o600)
+        try {
+          writeSync(fd, line)
+          fsyncSync(fd)
+        } finally {
+          closeSync(fd)
+        }
+      })
     } catch (error) {
       this.recordMarkerError(sessionId, '写入会话注册表失败', error)
     }
@@ -756,6 +762,26 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
   }
 
   appendEvent(sessionId: string, event: unknown): void {
+    // 首次创建会话日志的 pending 标记 → header/事件追加 → active 标记激活作为一个
+    // 根写事务执行，避免一致快照落在「pending 标记已写但尚无已提交记录」的瞬态。
+    let entered = false
+    try {
+      withStorageWriteTransaction(this.rootDir, `session-log-append:${sessionId}`, () => {
+        entered = true
+        this.appendEventLocked(sessionId, event)
+      })
+    } catch (error) {
+      if (!entered) {
+        // 协调锁本身无法建立（只读目录/磁盘故障等）：交回既有写入路径给出
+        // 精确的 SessionStorageError（例如 SESSION_MARKER_WRITE_FAILED）。
+        this.appendEventLocked(sessionId, event)
+        return
+      }
+      throw error
+    }
+  }
+
+  private appendEventLocked(sessionId: string, event: unknown): void {
     const log = this.openWriteLog(sessionId)
     this.activeWrites.add(sessionId)
     let committed = false

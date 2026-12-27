@@ -128,13 +128,22 @@ export class SafeStorageSystemKeyring implements SystemKeyring {
 
   private assertAvailable(operation: string): void {
     const probe = this.probe()
-    if (!probe.available) {
+    if (probe.available) return
+    if (
+      this.platform === 'linux' &&
+      !['gnome_libsecret', 'kwallet', 'kwallet5', 'kwallet6'].includes(probe.backend)
+    ) {
       throw new KeyError(
         'KEY_UNAVAILABLE',
-        `系统安全存储不可用（后端：${probe.backend}），无法${operation}业务数据密钥`,
-        probe.backend,
+        `Linux 当前密钥环为 ${probe.backend}，拒绝使用不安全后端替代系统安全存储（无法${operation}业务数据密钥）`,
+        'insecure-backend',
       )
     }
+    throw new KeyError(
+      'KEY_UNAVAILABLE',
+      `系统安全存储不可用（平台：${this.platform}，后端：${probe.backend}），无法${operation}业务数据密钥`,
+      probe.backend,
+    )
   }
 
   private validateContext(context: string): void {

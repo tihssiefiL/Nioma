@@ -145,12 +145,36 @@ export class ScheduleStore {
             ? current.nextRunAt
             : nextRunAt(merged, now),
     }
+    // 用户显式重新启用恢复后的任务：视为已确认恢复调度，清除挂起标记。
+    if (patch.enabled === true) delete next.authorizationRequired
     // 换项目时清掉旧项目的会话绑定（normalize 省略字段，需要显式删除）。
     if (!merged.sessionId) delete next.sessionId
     if (merged.output !== 'directory') delete next.directory
     if (!merged.output || merged.output === 'session') delete next.filename
     if (!merged.channelId) delete next.channelId
     if (!merged.modelId) delete next.modelId
+    this.items = this.items.map((item) => (item.id === id ? next : item))
+    this.save()
+    return { ...next, history: [...next.history] }
+  }
+
+  /** 由调度器在跨安装恢复/工作区待授权时调用：暂停并标记需用户明确确认。 */
+  suspendForAuthorization(
+    id: string,
+    reason: 'workspace-reauth' | 'restore-confirmation',
+    now = Date.now(),
+  ): Schedule {
+    this.ensureUsable()
+    const current = this.items.find((item) => item.id === id)
+    if (!current) throw new Error('定时任务不存在，请刷新列表')
+    const next: Schedule = {
+      ...current,
+      enabled: false,
+      authorizationRequired: reason,
+      updatedAt: now,
+      // 恢复调度时按「现在」重算，避免暂停期间积压的旧时间点被补跑。
+      nextRunAt: nextRunAt(current, now),
+    }
     this.items = this.items.map((item) => (item.id === id ? next : item))
     this.save()
     return { ...next, history: [...next.history] }
@@ -264,6 +288,10 @@ export class ScheduleStore {
           nextRunAt: item.nextRunAt ?? nextRunAt(item, Date.now()),
           ...(typeof item.lastRunAt === 'number' ? { lastRunAt: item.lastRunAt } : {}),
           history: settleStaleRuns(item.history),
+          ...(item.authorizationRequired === 'workspace-reauth' ||
+          item.authorizationRequired === 'restore-confirmation'
+            ? { authorizationRequired: item.authorizationRequired }
+            : {}),
         }))
       return
     }
@@ -282,6 +310,10 @@ export class ScheduleStore {
           nextRunAt: item.nextRunAt ?? nextRunAt(item, Date.now()),
           ...(typeof item.lastRunAt === 'number' ? { lastRunAt: item.lastRunAt } : {}),
           history: settleStaleRuns(item.history),
+          ...(item.authorizationRequired === 'workspace-reauth' ||
+          item.authorizationRequired === 'restore-confirmation'
+            ? { authorizationRequired: item.authorizationRequired }
+            : {}),
         }))
       this.backupRequired = this.items.length !== parsed.items.length
     } catch {

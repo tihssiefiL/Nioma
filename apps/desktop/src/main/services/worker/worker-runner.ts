@@ -16,6 +16,10 @@ import type { MemoryStore } from '../memory-store'
 import { visibleMemories } from '../memory-scope'
 import type { ProjectSessionStore } from '../project-session-store'
 import { projectGrants } from '../project-session-store'
+import {
+  assertWorkspaceActive,
+  workspaceRootOf,
+} from '../workspace-authorization'
 import { readProjectInstructions } from '../project-instructions'
 import type { SessionLog } from '../session-log'
 import type { SessionTaskStore } from '../session-task-store'
@@ -80,6 +84,9 @@ export async function startWorkerTaskRun(
   const config = deps.config()
   const project = deps.store.getProject(task.projectId)
   if (!project) throw new Error('绑定的项目已不存在，请重新导入')
+  // 跨安装恢复后未重新授权的工作区不得被后台任务间接使用。
+  assertWorkspaceActive(project, '执行后台任务')
+  const projectRoot = workspaceRootOf(project)
 
   const cached = task.sessionId ? deps.store.getSession(task.sessionId) : undefined
   const existing = cached && cached.projectId === project.id ? cached : undefined
@@ -116,6 +123,9 @@ export async function startWorkerTaskRun(
     mode: grant.mode,
     source: 'project',
   }))
+  if (baseGrants.length === 0) {
+    throw new Error('WORKSPACE_REAUTH_REQUIRED: 工作区待重新绑定/授权，拒绝执行后台任务')
+  }
   const grants = readonly ? restrictGrantsToRead(baseGrants) : baseGrants
 
   const deny = workerToolDenyList(config, mode)
@@ -144,14 +154,14 @@ export async function startWorkerTaskRun(
     mergeMcpPlanWithPlugins(baseMcp, pluginPlan.mcpServers) ?? { mode: 'off', servers: [] }
 
   const context: AgentContext = {
-    projectInstructions: readProjectInstructions([project.root]),
+    projectInstructions: readProjectInstructions([projectRoot]),
     // 后台任务只拿到所属项目允许的记忆（全局 + 本项目 + 本次运行会话）。
     memory: visibleMemories(deps.memoryStore.all(), { sessionId: session.id, projectId: project.id }),
     todos: deps.todoStore?.list(project.id) ?? [],
     tasks: deps.taskStore ? deps.taskStore.list(session.id) : [],
     skills: mergePluginSkills(
       deps.skillStore.catalogForSession({
-        projectRoot: project.root,
+        projectRoot,
         skillRefs: project.skillRefs,
         skillPins: session.skillPins,
       }),

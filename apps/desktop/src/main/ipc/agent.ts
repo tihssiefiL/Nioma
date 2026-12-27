@@ -21,6 +21,12 @@ import type {
 import type { AgentRuntimeClient } from '../runtime/agent-runtime-client'
 import { projectGrants, deriveSessionTitle, ProjectSessionStore } from '../services/project-session-store'
 import {
+  assertWorkspaceActive,
+  effectiveLinkedRoots,
+  isWorkspacePending,
+  workspaceRootOf,
+} from '../services/workspace-authorization'
+import {
   childScopeToolPolicy,
   childSendBlockReason,
   restrictGrantsToRead,
@@ -82,6 +88,8 @@ function resolveSessionTarget(
   if (!modelId) throw new Error('该渠道还没有添加模型，请先在设置里补充')
 
   const project = session.mode === 'agent' ? store.getProject(session.projectId) : undefined
+  // 待重新绑定的项目不把历史路径交给上下文/压缩链路作为 cwd（不读取原工作区）。
+  const contextRoot = project && !isWorkspacePending(project) ? workspaceRootOf(project) : undefined
 
   return {
     sessionId,
@@ -91,7 +99,7 @@ function resolveSessionTarget(
       modelId,
       apiKey: target.apiKey ?? '',
     },
-    ...(project ? { projectRoot: project.root } : {}),
+    ...(contextRoot ? { projectRoot: contextRoot } : {}),
   }
 }
 
@@ -242,6 +250,15 @@ export function registerAgentIpc(
 
     const session = store.getSession(sessionId)
     if (!session) throw new Error('会话不存在，请刷新会话列表')
+    // 工作区待重新绑定/授权必须在其它运行条件（渠道/模型）之前拦截：历史会话与
+    // 内部数据仍可查看，但不得启动项目 Agent 或读取原工作区。
+    if (session.mode === 'agent' && sessionScopeOf(session) !== 'general') {
+      const projectForGuard = store.getProject(session.projectId)
+      if (!projectForGuard) {
+        throw new Error('会话绑定的项目已不存在，请重新导入项目或新建会话')
+      }
+      assertWorkspaceActive(projectForGuard, '运行项目会话')
+    }
 
     // 执行子会话不接受追加指令：那等于在已审阅的计划之外改代码。
     // 只读子会话（专家评估）可以追问，但授权仍按它的档位降级（见下）。
@@ -273,6 +290,7 @@ export function registerAgentIpc(
     if (session.mode === 'agent' && !general && !boundProject) {
       throw new Error('会话绑定的项目已不存在，请重新导入项目或新建会话')
     }
+    if (boundProject) assertWorkspaceActive(boundProject, '运行项目会话')
     const scopeProjects = boundProject ? [boundProject] : []
     // 插件运行计划：按全局启停、项目覆盖与会话指定解析；Chat 恒为空计划。
     const pluginPlan = buildPluginRunPlan(pluginManager, {
@@ -298,6 +316,9 @@ export function registerAgentIpc(
     const projectScopeGrants: AgentGrant[] = scopeProjects
       .flatMap((project) => projectGrants(project))
       .map((grant) => ({ root: grant.root, mode: grant.mode, source: 'project' }))
+    if (!general && session.mode === 'agent' && projectScopeGrants.length === 0) {
+      throw new Error('WORKSPACE_REAUTH_REQUIRED: 工作区待重新绑定/授权，拒绝启动项目会话')
+    }
     const grants: AgentGrant[] = general
       ? []
       : session.childWriteScope === 'readonly'
@@ -366,7 +387,7 @@ export function registerAgentIpc(
       session.mode === 'agent' && boundProject && mentions.length > 0
         ? loadMentionFiles(
             {
-              projectRoot: boundProject.root,
+              projectRoot: workspaceRootOf(boundProject),
               generatedRoot: attachmentService.generatedRoot(sessionId),
             },
             mentions,
@@ -378,8 +399,12 @@ export function registerAgentIpc(
     // 尝试调用不存在的 read。不可读的引用也不声明，避免模型反复重试必然失败的路径。
     const referencePaths = session.mode === 'agent' ? referenceService.readablePaths(sessionId) : []
 
+    const boundRoot = boundProject ? workspaceRootOf(boundProject) : undefined
+    const activeLinks = boundProject ? effectiveLinkedRoots(boundProject) : []
     const context: AgentContext = {
-      projectInstructions: readProjectInstructions(scopeProjects.map((project) => project.root)),
+      projectInstructions: boundRoot
+        ? readProjectInstructions([boundRoot])
+        : '',
       memory: scopedMemory,
       todos: boundProject ? projectTodos(boundProject.id, sessionId) : [],
       // 会话步骤计划只对当前会话成立，不进项目桶，也不跨会话继承。
@@ -388,8 +413,8 @@ export function registerAgentIpc(
         session.mode === 'agent' && (boundProject || general)
           ? mergePluginSkills(
               skillStore.catalogForSession({
-                ...(boundProject
-                  ? { projectRoot: boundProject.root, skillRefs: boundProject.skillRefs }
+                ...(boundProject && boundRoot
+                  ? { projectRoot: boundRoot, skillRefs: boundProject.skillRefs }
                   : {}),
                 skillPins: session.skillPins,
               }),
@@ -399,7 +424,7 @@ export function registerAgentIpc(
       ...(pluginPlan.configs.length > 0 ? { pluginConfigs: pluginPlan.configs } : {}),
       ...(sessionFiles.length > 0 ? { sessionFiles } : {}),
       ...(referencePaths.length > 0 ? { referencePaths } : {}),
-      ...(boundProject?.linkedRoots?.length ? { linkedRoots: boundProject.linkedRoots } : {}),
+      ...(activeLinks.length ? { linkedRoots: activeLinks } : {}),
       // 点选的元素只对这一轮成立：它是「我说的就是这个」的强信号。
       ...(selectedElements.length > 0 ? { selectedElements } : {}),
       ...(selectionQuotes.length > 0 ? { selectedQuotes: selectionQuotes } : {}),
@@ -426,7 +451,7 @@ export function registerAgentIpc(
           // 它才知道自己是在什么上下文里提建议。
           question: [
             '【本次对话】',
-            ...(boundProject ? [`- 项目：${boundProject.name}（${boundProject.root}）`] : []),
+            ...(boundProject ? [`- 项目：${boundProject.name}（${workspaceRootOf(boundProject)}）`] : []),
             `- 会话：${session.title}`,
             ...(selectionQuotes.length > 0
               ? [
@@ -684,6 +709,7 @@ export function registerAgentIpc(
   // Context ring under the composer: read-only, no model call.
   ipcMain.handle(AGENT_IPC.CONTEXT, (_event, sessionId: unknown) => {
     const target = resolveSessionTarget(service, store, sessionId)
+    // resolveSessionTarget 在待重新绑定项目上不返回 cwd；此处仍允许读取内部上下文占用。
     return runtime.getContext({
       sessionId: target.sessionId,
       channel: target.channel,
@@ -695,6 +721,9 @@ export function registerAgentIpc(
   // summary outcome through a context.compacted event.
   ipcMain.handle(AGENT_IPC.COMPACT, (_event, sessionId: unknown) => {
     const target = resolveSessionTarget(service, store, sessionId)
+    const bound = store.getSession(target.sessionId)
+    const project = bound?.mode === 'agent' ? store.getProject(bound.projectId) : undefined
+    if (project) assertWorkspaceActive(project, '整理项目会话上下文')
     return runtime.compactContext({
       sessionId: target.sessionId,
       channel: target.channel,

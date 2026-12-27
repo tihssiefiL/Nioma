@@ -119,6 +119,20 @@ export function createAttachmentPersistence(storage: ProtectedFileStorage): Atta
         throw mapError(error)
       }
     },
+    iterateBlobChunks(sessionId: string, attachmentId: string): Iterable<Buffer> {
+      try {
+        return storage.iterateBlobChunks(blobPath(sessionId, attachmentId))
+      } catch (error) {
+        throw mapError(error)
+      }
+    },
+    createBlobSink(sessionId: string, attachmentId: string) {
+      try {
+        return storage.createBlobSink(blobPath(sessionId, attachmentId))
+      } catch (error) {
+        throw mapError(error)
+      }
+    },
     deleteBlob(sessionId: string, attachmentId: string): void {
       try {
         storage.deleteBlob(blobPath(sessionId, attachmentId))
@@ -192,6 +206,8 @@ export function createBlockedAttachmentPersistence(
     readBlob: fail,
     readBlobRange: fail,
     createBlobStream: fail,
+    iterateBlobChunks: fail,
+    createBlobSink: fail,
     deleteBlob: fail,
     copyBlob: fail,
     deleteSession: fail,

@@ -16,6 +16,7 @@ import {
   setLinkedRootMode,
 } from '../services/project-workspace'
 import { openInFileManager } from '../services/file-manager'
+import { workspaceRootOf } from '../services/workspace-authorization'
 import type { ProjectSessionStore, ProjectRecord } from '../services/project-session-store'
 
 /** 选中的位置一次有效 15 分钟：够用户慢慢想名字，又不至于长期留着一个可写位置。 */
@@ -81,6 +82,78 @@ export function registerProjectIpc(
     return { token, path: parent }
   })
 
+  // 重新绑定工作区第一步：选新目录（原生选择框），只回传展示路径与一次性 token。
+  ipcMain.handle(PROJECT_IPC.PICK_WORKSPACE, async (): Promise<ProjectParentPick | null> => {
+    const result = await dialog.showOpenDialog({
+      properties: ['openDirectory', 'createDirectory'],
+      title: '重新绑定项目工作区目录',
+      buttonLabel: '使用此文件夹',
+    })
+    const parent = result.filePaths[0]
+    if (result.canceled || !parent) return null
+    prunePickedParents()
+    const token = randomUUID()
+    pickedParents.set(token, { path: parent, pickedAt: Date.now() })
+    return { token, path: parent }
+  })
+
+  // 重新绑定 / 重新授权：只在当前安装由用户明确动作触发；取消不改变待授权状态。
+  ipcMain.handle(PROJECT_IPC.REBIND_WORKSPACE, (_event, id: unknown, input: unknown) => {
+    const project = requireProject(id)
+    if (project.workspaceBinding?.status !== 'requires-rebind') {
+      throw new Error('当前项目工作区已绑定；重新绑定仅用于跨安装恢复后的待授权项目')
+    }
+    if (typeof input !== 'object' || input === null) throw new Error('参数错误')
+    const raw = input as { token?: unknown; useOriginal?: unknown; mode?: unknown }
+    if (raw.mode !== 'read' && raw.mode !== 'write') throw new Error('无效的权限参数')
+    prunePickedParents()
+    let candidate: string
+    if (raw.useOriginal === true) {
+      candidate = project.workspaceBinding?.originalRoot ?? project.root
+    } else {
+      if (typeof raw.token !== 'string' || !raw.token) {
+        throw new Error('已取消重新绑定或未选择目录')
+      }
+      const pick = pickedParents.get(raw.token)
+      if (!pick) throw new Error('选择的位置已失效，请重新选择位置')
+      candidate = pick.path
+    }
+    const updated = store.rebindWorkspace(project.id, { root: candidate, mode: raw.mode })
+    if (typeof raw.token === 'string') pickedParents.delete(raw.token)
+    onProjectsChanged?.()
+    return updated
+  })
+
+  ipcMain.handle(
+    PROJECT_IPC.AUTHORIZE_LINK,
+    (_event, id: unknown, linkId: unknown, mode: unknown) => {
+      const project = requireProject(id)
+      if (typeof linkId !== 'string' || !linkId) throw new Error('参数错误')
+      if (mode !== 'read' && mode !== 'write') throw new Error('无效的权限参数')
+      const target = project.linkedRoots?.find((item) => item.id === linkId)
+      if (!target) throw new Error('引用不存在')
+      if (target.authorizationPending !== true) {
+        throw new Error('该引用已授权；修改权限请使用普通引用权限操作')
+      }
+      const updated = store.authorizeLinkedRoot(project.id, linkId, mode)
+      onProjectsChanged?.()
+      return updated
+    },
+  )
+
+  ipcMain.handle(PROJECT_IPC.DENY_LINK, (_event, id: unknown, linkId: unknown) => {
+    const project = requireProject(id)
+    if (typeof linkId !== 'string' || !linkId) throw new Error('参数错误')
+    const target = project.linkedRoots?.find((item) => item.id === linkId)
+    if (!target) throw new Error('引用不存在')
+    if (target.authorizationPending !== true) {
+      throw new Error('该引用未处于待重新授权状态')
+    }
+    const updated = store.denyRestoredLinkedRoot(project.id, linkId)
+    onProjectsChanged?.()
+    return updated
+  })
+
   // 第二步：登记项目。选了位置（带 token）时直接使用所选文件夹作为项目目录；
   // 不选位置才在默认目录下新建同名文件夹。失败（位置被删、默认位置同名已存在）
   // 时 token 保留，用户改个名称就能重试。
@@ -140,7 +213,7 @@ export function registerProjectIpc(
     if (typeof id !== 'string') throw new Error('参数错误')
     const project = store.getProject(id)
     if (!project) throw new Error('项目不存在')
-    await openInFileManager(project.root)
+    await openInFileManager(workspaceRootOf(project))
     return true
   })
 
@@ -236,8 +309,13 @@ export function registerProjectIpc(
       const project = requireProject(id)
       if (typeof linkId !== 'string' || !linkId) throw new Error('参数错误')
       if (mode !== 'read' && mode !== 'write') throw new Error('无效的权限参数')
-      const roots = setLinkedRootMode(project.linkedRoots, linkId, mode as LinkedRootMode)
-      const updated = store.setLinkedRoots(project.id, roots)
+      const target = project.linkedRoots?.find((item) => item.id === linkId)
+      const updated = target?.authorizationPending
+        ? store.authorizeLinkedRoot(project.id, linkId, mode as LinkedRootMode)
+        : store.setLinkedRoots(
+            project.id,
+            setLinkedRootMode(project.linkedRoots, linkId, mode as LinkedRootMode),
+          )
       onProjectsChanged?.()
       return updated
     },

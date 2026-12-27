@@ -49,6 +49,12 @@ export interface RestoreJournalRecord {
   step?: string
   ownerPid?: number
   failure?: RestoreJournalFailure
+  /**
+   * 恢复时按当前安装重新绑定/降级授权后的文件内容哈希（目前是
+   * meta/projects.json 与 schedules/schedules.json）。最终验证/恢复复查
+   * 用它与恢复后实际内容比对，而不是与归档原文哈希比对。
+   */
+  expectedRestoredHashes?: Record<string, string>
 }
 
 export type RestoreJournalReadResult =

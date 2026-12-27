@@ -1,7 +1,12 @@
 import { watch, type FSWatcher } from 'node:fs'
-import type { FileChangeNotice, ProjectLinkedRoot } from '@nioma/protocol'
+import type { FileChangeNotice, ProjectLinkedRoot, ProjectWorkspaceBinding } from '@nioma/protocol'
 import { IGNORED_DIRS } from './file-service'
 import { isFilesystemRoot } from './workspace'
+import {
+  effectiveLinkedRoots,
+  isWorkspacePending,
+  workspaceRootOf,
+} from './workspace-authorization'
 
 /**
  * 监听项目根目录（以及项目引用工作区的目录），把磁盘上的变化（文件管理器删除/
@@ -29,6 +34,7 @@ export interface WatchedProject {
   root: string
   /** 引用工作区：只监听目录引用；文件引用不产生目录变化通知。 */
   linkedRoots?: ProjectLinkedRoot[]
+  workspaceBinding?: ProjectWorkspaceBinding
 }
 
 interface WatchEntry {
@@ -74,8 +80,11 @@ export class ProjectWatcher {
     const wanted = new Map<string, { id: string; root: string }>()
 
     for (const project of projects) {
-      wanted.set(this.key(project.id, project.root), { id: project.id, root: project.root })
-      for (const link of project.linkedRoots ?? []) {
+      // 待重新绑定/授权的工作区不建立目录监听（不自动监视原工作区文件变化）。
+      if (isWorkspacePending(project)) continue
+      const root = workspaceRootOf(project)
+      wanted.set(this.key(project.id, root), { id: project.id, root })
+      for (const link of effectiveLinkedRoots(project)) {
         if (link.kind !== 'dir') continue
         wanted.set(this.key(project.id, link.path), { id: project.id, root: link.path })
       }

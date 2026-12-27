@@ -1373,7 +1373,12 @@ export interface StreamArchiveEntry {
   bytes: number
   sha256: string
   /** 读取该文件的完整内容；调用方保证一次只读取一个文件并及时释放。 */
-  read: () => Buffer
+  read?: () => Buffer
+  /**
+   * 分块读取源内容（超大文件流式导出）：每次产生一个块，总字节与 SHA-256
+   * 必须与条目声明一致；与 read 二选一。
+   */
+  openChunks?: () => Iterable<Buffer>
 }
 
 export interface StreamArchiveSummary {
@@ -1501,21 +1506,53 @@ export function createEncryptedArchiveStreamed(options: {
     for (let i = 0; i < entries.length; i += 1) {
       const entry = entries[i]!
       cipherWrite(`${i > 0 ? ',' : ''}{"path":${JSON.stringify(entry.path)},"data":"`)
-      let data: Buffer
+      const digest = createHash('sha256')
+      let writtenBytes = 0
+      // 流式 base64：只在 3 字节整数倍处编码输出，最后一段才允许补位，
+      // 避免逐块 toString('base64') 产生中间 '=' 破坏归档内容。
+      let b64Carry: Buffer = Buffer.alloc(0)
+      const writeBase64 = (piece: Buffer): void => {
+        if (piece.length === 0) return
+        let data = b64Carry.length > 0 ? Buffer.concat([b64Carry, piece]) : piece
+        const usable = data.length - (data.length % 3)
+        if (usable > 0) cipherWrite(data.subarray(0, usable).toString('base64'))
+        b64Carry = usable < data.length ? Buffer.from(data.subarray(usable)) : Buffer.alloc(0)
+      }
       try {
-        data = entry.read()
+        if (entry.openChunks) {
+          for (const rawPiece of entry.openChunks()) {
+            const piece = Buffer.isBuffer(rawPiece) ? rawPiece : Buffer.from(rawPiece)
+            if (piece.length === 0) continue
+            writtenBytes += piece.length
+            if (writtenBytes > entry.bytes) {
+              throw new BackupError('SOURCE_CHANGED', `导出期间源文件大小变化：${entry.path}`)
+            }
+            digest.update(piece)
+            writeBase64(piece)
+          }
+        } else if (entry.read) {
+          const data = entry.read()
+          if (data.length !== entry.bytes) {
+            throw new BackupError('SOURCE_CHANGED', `导出期间源文件大小变化：${entry.path}`)
+          }
+          writtenBytes = data.length
+          digest.update(data)
+          for (let off = 0; off < data.length; off += STREAM_CHUNK) {
+            writeBase64(data.subarray(off, Math.min(data.length, off + STREAM_CHUNK)))
+          }
+        } else {
+          throw new BackupError('SOURCE_CHANGED', `备份条目缺少读取方式：${entry.path}`)
+        }
       } catch (error) {
         if (error instanceof BackupError) throw error
         throw new BackupError('SOURCE_CHANGED', `导出期间读取源文件失败：${entry.path}`)
       }
-      if (data.length !== entry.bytes) {
+      if (writtenBytes !== entry.bytes) {
         throw new BackupError('SOURCE_CHANGED', `导出期间源文件大小变化：${entry.path}`)
       }
-      const digest = createHash('sha256')
-      for (let off = 0; off < data.length; off += STREAM_CHUNK) {
-        const piece = data.subarray(off, Math.min(data.length, off + STREAM_CHUNK))
-        digest.update(piece)
-        cipherWrite(piece.toString('base64'))
+      if (b64Carry.length > 0) {
+        cipherWrite(b64Carry.toString('base64'))
+        b64Carry = Buffer.alloc(0)
       }
       if (digest.digest('hex') !== entry.sha256) {
         throw new BackupError('SOURCE_CHANGED', `导出期间源文件内容变化：${entry.path}`)

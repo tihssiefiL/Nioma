@@ -543,10 +543,51 @@ export function FilesTab(): React.JSX.Element {
     }
   }
 
+  async function authorizeRestoredLink(
+    linkId: string,
+    mode: 'read' | 'write',
+    name: string,
+  ): Promise<void> {
+    if (!project || fileBusy) return
+    if (mode === 'write') {
+      const confirmed = await confirm({
+        title: '重新授权读写？',
+        content: `Agent 将可以在当前安装读写引用「${name || linkId}」下的文件，改动会被记录并支持撤销。`,
+        okText: '授权读写',
+      })
+      if (!confirmed) return
+    }
+    setFileBusy(true)
+    try {
+      await window.nioma.projects.authorizeLink(project.id, linkId, mode)
+      await refreshProjects()
+      setRefreshAt(Date.now())
+    } catch (cause) {
+      notify.error({ title: '重新授权引用失败', description: formatIpcError(cause) })
+    } finally {
+      setFileBusy(false)
+    }
+  }
+
+  async function denyRestoredLink(linkId: string, name: string): Promise<void> {
+    if (!project || fileBusy) return
+    setFileBusy(true)
+    try {
+      await window.nioma.projects.denyLink(project.id, linkId)
+      await refreshProjects()
+      setRefreshAt(Date.now())
+      notify.info({ title: '已拒绝引用授权', description: `引用「${name || linkId}」保持不可访问。` })
+    } catch (cause) {
+      notify.error({ title: '拒绝引用授权失败', description: formatIpcError(cause) })
+    } finally {
+      setFileBusy(false)
+    }
+  }
+
   function renderNodes(
     nodes: FileNode[],
     depth: number,
-    linkRoot?: { id: string; mode: 'read' | 'write'; name: string; available: boolean },
+    linkRoot?: { id: string; mode: 'read' | 'write'; name: string; available: boolean; pending?: boolean },
   ): React.JSX.Element[] {
     return nodes.map((node) => {
       const linkCtx = node.linkId
@@ -555,24 +596,59 @@ export function FilesTab(): React.JSX.Element {
             mode: node.linkMode ?? 'read',
             name: node.name,
             available: node.linkAvailable !== false,
+            pending: node.linkAuthorizationPending === true,
           }
         : linkRoot
-      const readOnlyLink = linkCtx?.mode === 'read' || linkCtx?.available === false
+      const readOnlyLink =
+        linkCtx?.mode === 'read' || linkCtx?.available === false || linkCtx?.pending === true
+      const pendingLink = node.linkAuthorizationPending === true
 
       const linkBadge = node.linkId ? (
         <span
           className={[
             'tree-link-badge',
-            node.linkAvailable === false ? 'missing' : node.linkMode === 'write' ? 'write' : 'read',
+            pendingLink ? 'pending' : node.linkAvailable === false ? 'missing' : node.linkMode === 'write' ? 'write' : 'read',
           ].join(' ')}
-          title={node.linkAvailable === false ? '引用路径不存在' : node.linkMode === 'write' ? '已授权读写' : '只读引用'}
+          title={
+            pendingLink
+              ? '引用待重新授权（当前安装不可访问）'
+              : node.linkAvailable === false
+                ? '引用路径不存在'
+                : node.linkMode === 'write'
+                  ? '已授权读写'
+                  : '只读引用'
+          }
         >
-          {node.linkAvailable === false ? '路径不存在' : node.linkMode === 'write' ? '读写' : '只读'}
+          {pendingLink ? '待授权' : node.linkAvailable === false ? '路径不存在' : node.linkMode === 'write' ? '读写' : '只读'}
         </span>
       ) : null
 
       const linkMenuItems = node.linkId
-        ? [
+        ? pendingLink
+          ? [
+              {
+                id: 'link-authorize-read',
+                label: '授权只读',
+                onSelect: () => void authorizeRestoredLink(node.linkId as string, 'read', node.name),
+              },
+              {
+                id: 'link-authorize-write',
+                label: '授权读写…',
+                onSelect: () => void authorizeRestoredLink(node.linkId as string, 'write', node.name),
+              },
+              {
+                id: 'link-deny',
+                label: '拒绝访问',
+                onSelect: () => void denyRestoredLink(node.linkId as string, node.name),
+              },
+              {
+                id: 'link-remove',
+                label: '移除引用',
+                danger: true,
+                onSelect: () => void removeLink(node.linkId as string, node.name, node.path),
+              },
+            ]
+          : [
             ...(node.linkMode === 'write'
               ? [
                   {

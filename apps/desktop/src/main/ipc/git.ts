@@ -20,6 +20,12 @@ import type { GitDraftStore } from '../services/git-draft-store'
 import { GitTools } from '../services/git-tools'
 import type { GitService } from '../services/git-service'
 import type { ProjectSessionStore } from '../services/project-session-store'
+import {
+  assertWorkspaceActive,
+  effectiveLinkedRoots,
+  isLinkedRootAuthorized,
+  workspaceRootOf,
+} from '../services/workspace-authorization'
 
 function assertText(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${field}不能为空`)
@@ -47,10 +53,14 @@ export function registerGitIpc(
     if (!id || extra !== undefined) throw new Error('无效的仓库目标')
     const project = store.getProject(id)
     if (!project) throw new Error('项目不存在')
-    if (linkId === undefined) return project.root
+    // 跨安装恢复后待重新绑定/授权的工作区不得通过 Git 面板读取或执行命令。
+    assertWorkspaceActive(project, '使用 Git')
+    if (linkId === undefined) return workspaceRootOf(project)
     // 每次调用重新检查授权。要求引用本身是仓库，避免 Git 向上查找到未授权的父目录。
     const link = project.linkedRoots?.find((entry) => entry.id === linkId)
-    if (!link || link.kind !== 'dir' || link.mode !== 'write') throw new Error('引用已移除或未授权读写')
+    if (!link || link.kind !== 'dir' || link.mode !== 'write' || !isLinkedRootAuthorized(link, project.workspaceBinding)) {
+      throw new Error('引用已移除或未授权读写')
+    }
     const marker = lstatSync(join(link.path, '.git'))
     if (realpathSync(link.path) !== link.path || !(marker.isDirectory() || marker.isFile())) {
       throw new Error('引用仓库路径已变化')
@@ -61,7 +71,8 @@ export function registerGitIpc(
   ipcMain.handle(GIT_IPC.REPOSITORIES, async (_event, id: string) => {
     const project = store.getProject(assertText(id, '项目'))
     if (!project) throw new Error('项目不存在')
-    const targets = [id, ...(project.linkedRoots ?? []).map((link) => id + '/' + link.id)]
+    assertWorkspaceActive(project, '查看 Git 仓库')
+    const targets = [id, ...effectiveLinkedRoots(project).map((link) => id + '/' + link.id)]
     const valid = await Promise.all(targets.map(async (target) => {
       try {
         return await git.isWorkTree(projectRoot(target))
@@ -84,7 +95,7 @@ export function registerGitIpc(
     return store.listProjects().map((p) => {
       const sessions = store.listSessions(p.id)
       const active = sessions.find((s) => sessionRunning(s.id))
-      return { id: p.id, root: p.root, running: !!active, sessionId: active?.id ?? p.lastSessionId ?? sessions[0]?.id }
+      return { id: p.id, root: workspaceRootOf(p), running: !!active, sessionId: active?.id ?? p.lastSessionId ?? sessions[0]?.id }
     })
   }
 

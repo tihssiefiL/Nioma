@@ -112,11 +112,33 @@ describe('round24 concurrent snapshot consistency', () => {
       thrown = error
     }
     expect(mutated).toBe(true)
-    expect(thrown).toBeInstanceOf(BackupError)
-    expect((thrown as BackupError).code).toBe('SOURCE_CHANGED')
-    expect(existsSync(archive)).toBe(false)
+    // 第二十五轮起导出使用一致快照：写出期间对实时存储的修改不会混入本次归档，
+    // 导出成功得到的是快照时刻（修改前）的完整已提交状态。
+    expect(thrown).toBeNull()
+    expect(existsSync(archive)).toBe(true)
+    const oldTarget = freshTarget('nioma-r24-conc-old-', randomBytes(32))
+    restoreExperimentRecoveryArchive({
+      archiveFile: archive,
+      passphrase: PASSPHRASE,
+      rootDir: oldTarget.root,
+      provider: oldTarget.provider,
+      now,
+    })
+    const oldVerify = createEncryptedExperimentStorage({
+      rootDir: oldTarget.root,
+      provider: oldTarget.provider,
+      now,
+    })
+    const oldTodos = oldVerify.todoPersistence.read()
+    expect(oldTodos.kind).toBe('ok')
+    if (oldTodos.kind === 'ok') {
+      expect((oldTodos.value as { todos: Array<{ text: string }> }).todos[0]!.text).toBe(
+        'initial-todo',
+      )
+    }
+    oldVerify.storage.close?.()
 
-    // 数据稳定后重试：获得一致快照并可完整恢复
+    // 数据稳定后重试：获得一致快照并可完整恢复（包含修改后的状态）
     const retried = exportExperimentRecoveryArchive({
       rootDir: src.root,
       provider: src.provider,
@@ -210,7 +232,10 @@ describe('round24 concurrent snapshot consistency', () => {
           successes += 1
         } catch (error) {
           expect(error).toBeInstanceOf(BackupError)
-          expect((error as BackupError).code).toBe('SOURCE_CHANGED')
+          expect(
+            (error as BackupError).code,
+            `并发导出/恢复失败信息：${error instanceof Error ? error.message : String(error)}`,
+          ).toBe('SOURCE_CHANGED')
           sourceChanged += 1
         }
       }
@@ -219,7 +244,9 @@ describe('round24 concurrent snapshot consistency', () => {
       await writerExited
     }
     expect(successes + sourceChanged).toBe(4)
-    // 活跃写入期间允许全部安全失败（明确 SOURCE_CHANGED），但禁止混杂备份成功
-    expect(sourceChanged).toBeGreaterThanOrEqual(1)
+    // 第二十五轮起采用统一一致快照：活跃写入期间导出仍应成功并产生可完整恢复的
+    // 点时刻快照（不再依赖源数据变化导致整体失败）；所有成功导出均已通过完整恢复校验。
+    expect(successes).toBe(4)
+    expect(sourceChanged).toBe(0)
   }, 120_000)
 })

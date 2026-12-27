@@ -28,6 +28,7 @@ import type { SessionLog } from '../session-log'
 import type { SessionTaskStore } from '../session-task-store'
 import type { SkillStore } from '../skill-store'
 import type { PluginManager } from '../plugins/plugin-manager'
+import { isWorkspacePending, workspaceRootOf } from '../workspace-authorization'
 import { WorkerAuth } from './worker-auth'
 import type { WorkerConfigStore } from './worker-config-store'
 import { pickNextQueued } from './worker-queue'
@@ -209,15 +210,17 @@ export class WorkerService {
     const config = this.getConfig()
     return this.deps.store
       .listProjects()
-      .filter((project) => config.allowedProjectIds.includes(project.id))
-      .map((project) => ({ id: project.id, name: project.name, root: project.root }))
+      .filter(
+        (project) => config.allowedProjectIds.includes(project.id) && !isWorkspacePending(project),
+      )
+      .map((project) => ({ id: project.id, name: project.name, root: workspaceRootOf(project) }))
   }
 
   /** 电脑上的所有项目（含之后新增的）：供已配对手机共享项目与对话，不受外部接管授权限制。 */
   listProjects(): Array<{ id: string; name: string; root: string }> {
     return this.deps.store
       .listProjects()
-      .map((project) => ({ id: project.id, name: project.name, root: project.root }))
+      .map((project) => ({ id: project.id, name: project.name, root: workspaceRootOf(project) }))
   }
 
   listTasks(filter: { status?: string; projectId?: string; limit?: number } = {}): WorkerTask[] {
@@ -580,8 +583,14 @@ export class WorkerService {
     if (!config.allowedProjectIds.includes(projectId)) {
       throw new Error(describeError('WORKER_PROJECT_NOT_ALLOWED', projectId))
     }
-    if (!this.deps.store.getProject(projectId)) {
+    const project = this.deps.store.getProject(projectId)
+    if (!project) {
       throw new Error(describeError('WORKER_PROJECT_NOT_ALLOWED', '项目不存在'))
+    }
+    if (isWorkspacePending(project)) {
+      throw new Error(
+        describeError('WORKSPACE_REAUTH_REQUIRED', '外部接管任务不能使用待重新授权的工作区'),
+      )
     }
   }
 

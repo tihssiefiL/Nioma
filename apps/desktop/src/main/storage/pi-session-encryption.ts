@@ -38,6 +38,7 @@ import {
   type AppendLogCheckpointHooks,
 } from './prototype/encrypted-append-store'
 import { writeJsonAtomicDurable, sha256Hex } from './prototype/durable-fs'
+import { withStorageWriteTransaction } from './prototype/write-coordinator'
 import { EnvelopeError } from './prototype/envelope'
 import { FileKeyProvider, KeyError, MockSystemKeyring, type KeyProviderOptions } from './prototype/key-provider'
 import { assessEncryptedStorageStartup } from './encrypted-experiment'
@@ -1197,6 +1198,12 @@ export class EncryptedPiTranscriptWriter {
   commit(leafId: string | null = null): void {
     this.assertOpen()
     if (this.headerId === null) return
+    withStorageWriteTransaction(this.store.rootDir, 'pi-transcript-commit', () =>
+      this.commitInner(leafId),
+    )
+  }
+
+  private commitInner(leafId: string | null): void {
     if (
       this.marker.state === 'active' &&
       this.committedEntriesValue === this.entryCountValue &&

@@ -14,6 +14,11 @@ export function createElectronBackupTaskSpawner(workerEntry?: string): BackupTas
   return ({ taskId, spec, cancelFile }): BackupTaskWorkerHandle => {
     const entry = workerEntry ?? join(__dirname, 'backup-task.js')
     const child = utilityProcess.fork(entry, [], { serviceName: 'Nioma Backup Task' })
+    let cachedPid: number | undefined =
+      typeof child.pid === 'number' ? child.pid : undefined
+    child.once('spawn', () => {
+      if (typeof child.pid === 'number') cachedPid = child.pid
+    })
     const { port1, port2 } = new MessageChannelMain()
     const messageHandlers: Array<(message: BackupTaskWorkerOutbound) => void> = []
     const exitHandlers: Array<(code: number | null) => void> = []
@@ -37,6 +42,9 @@ export function createElectronBackupTaskSpawner(workerEntry?: string): BackupTas
     child.postMessage({ type: 'bootstrap', taskId }, [port2])
 
     return {
+      get pid(): number | undefined {
+        return typeof child.pid === 'number' ? child.pid : cachedPid
+      },
       send(message: BackupTaskWorkerInbound) {
         if (exited) return
         port1.postMessage(message)

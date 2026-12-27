@@ -44,6 +44,12 @@ import { registerHandoffIpc } from './ipc/handoff'
 import { registerAttachmentIpc } from './ipc/attachments'
 import { registerReferenceIpc } from './ipc/references'
 import { registerProjectIpc } from './ipc/projects'
+import {
+  backupTaskTestModeEnabled,
+  broadcastBackupTaskEvent,
+  createBackupTaskTestManager,
+  registerBackupTaskTestIpc,
+} from './ipc/backup-task'
 import { registerExecutionRecordIpc } from './ipc/execution-records'
 import { ExecutionRecordService } from './services/execution-record-service'
 import { registerStoreRecoveryIpc } from './ipc/store-recovery'
@@ -123,6 +129,7 @@ import { UsageService } from './services/usage-service'
 import { registerDiskIpc } from './ipc/disk'
 import { registerUsageIpc } from './ipc/usage'
 import { ProjectWatcher } from './services/project-watcher'
+import { isWorkspacePending } from './services/workspace-authorization'
 import { MemoryStore } from './services/memory-store'
 import { MemoryTurnScopes } from './services/memory-turn-policy'
 import { createMemoryHostHandler } from './services/memory-host'
@@ -2298,10 +2305,38 @@ app.whenReady().then(() => {
     // 首次触发还没确定会话时，只要有任何一轮在跑就跳过：忙时不排队，排队
     // 只会让任务积压到用户不在场时集中爆发。
     isBusy: (sessionId) => (sessionId ? sessionRunning(sessionId) : runSessions.size > 0),
+    workspaceBlockedReason: (schedule) => {
+      if (schedule.mode === 'chat') return null
+      const project = projectStore.getProject(schedule.projectId)
+      if (!project) return '定时任务绑定的项目已不存在，已暂停调度'
+      if (isWorkspacePending(project)) return '定时任务绑定的项目工作区待重新绑定/授权，已暂停调度'
+      return null
+    },
     onChanged: () => broadcastSchedules(),
   })
-  registerScheduleIpc(scheduleStore, scheduler)
+  registerScheduleIpc(
+    scheduleStore,
+    scheduler,
+    broadcastSchedules,
+    (projectId) => {
+      const project = projectStore.getProject(projectId)
+      return project !== undefined && !isWorkspacePending(project)
+    },
+  )
   app.on('will-quit', () => scheduler.stop())
+
+  // 第二十五轮：真实 Electron utilityProcess 后台备份/恢复任务。
+  // 正式环境（打包后或非 isolated-test）不注册任何任务执行入口。
+  if (
+    encryptedStorageMode === 'encrypted' &&
+    backupTaskTestModeEnabled(process.env, app.isPackaged)
+  ) {
+    const backupTaskManager = createBackupTaskTestManager({
+      onEvent: (snapshot) => broadcastBackupTaskEvent(snapshot),
+    })
+    registerBackupTaskTestIpc(backupTaskManager)
+    app.on('will-quit', () => backupTaskManager.dispose())
+  }
 
   // 外部接管：IPC 与 HTTP MCP 服务；启动时按已保存配置决定是否监听。
   registerWorkerIpc(workerService, syncWorkerServer)

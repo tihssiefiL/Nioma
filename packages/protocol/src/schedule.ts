@@ -51,6 +51,8 @@ export type ScheduleRunNowResult =
   | { status: 'skipped'; note: string }
   | { status: 'failed'; note: string }
 
+export type ScheduleSuspensionReason = 'workspace-reauth' | 'restore-confirmation'
+
 export interface Schedule extends ScheduleInput {
   id: string
   enabled: boolean
@@ -60,6 +62,11 @@ export interface Schedule extends ScheduleInput {
   nextRunAt: number
   lastRunAt?: number
   history: ScheduleRun[]
+  /**
+   * 跨安装恢复后需要用户明确确认/重新授权才能恢复调度；缺省表示无挂起。
+   * 用户显式重新启用任务时清除该标记。
+   */
+  authorizationRequired?: ScheduleSuspensionReason
 }
 
 export const SCHEDULE_IPC = {

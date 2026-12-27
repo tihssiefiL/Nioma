@@ -11,6 +11,8 @@ export interface FileNode {
   linkMode?: 'read' | 'write'
   /** 引用根当前是否可达；false 时没有 children。 */
   linkAvailable?: boolean
+  /** 引用待重新授权（跨安装恢复后）：不读取目录内容，需用户逐项授权。 */
+  linkAuthorizationPending?: boolean
 }
 
 export interface FilePreview {

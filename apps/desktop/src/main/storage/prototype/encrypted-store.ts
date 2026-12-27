@@ -10,6 +10,7 @@ import {
 } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { writeFileAtomicDurable } from './durable-fs.ts'
+import { withStorageWriteCoordination } from './write-coordinator.ts'
 import {
   decryptRecord,
   encryptRecord,
@@ -192,7 +193,9 @@ export class EncryptedStore {
           JSON.stringify(record),
           this.jsonlContext(relativePath, index),
         )
-        appendFileSync(target, `${JSON.stringify(envelope)}\n`, { encoding: 'utf8', mode: 0o600 })
+        withStorageWriteCoordination(target, () => {
+          appendFileSync(target, `${JSON.stringify(envelope)}\n`, { encoding: 'utf8', mode: 0o600 })
+        })
         index += 1
       },
       count: () => index,

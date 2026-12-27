@@ -8,6 +8,7 @@ import type {
   LinkedRootKind,
   LinkedRootMode,
   ProjectLinkedRoot,
+  ProjectWorkspaceBinding,
 } from '@nioma/protocol'
 import { FileService } from './file-service'
 import {
@@ -17,6 +18,13 @@ import {
   toReal,
   type WorkspaceGrant,
 } from './workspace'
+import {
+  assertWorkspaceActive,
+  effectiveLinkedRoots,
+  isWorkspacePending,
+  workspaceRootModeOf,
+  workspaceRootOf,
+} from './workspace-authorization'
 
 /**
  * 项目工作区：项目根 + 引用工作区（linked roots）。
@@ -31,6 +39,7 @@ export interface WorkspaceProject {
   root: string
   createdAt?: number
   linkedRoots?: ProjectLinkedRoot[]
+  workspaceBinding?: ProjectWorkspaceBinding
 }
 
 export interface WorkspaceTarget {
@@ -65,16 +74,20 @@ export function isLinkedRootAvailable(link: ProjectLinkedRoot): boolean {
  * 失效引用不产出 grant；只读引用恒为 read，写授权引用与项目根同等。
  */
 export function workspaceGrants(project: WorkspaceProject): WorkspaceGrant[] {
+  // 跨安装恢复后、当前安装尚未重新绑定/授权前不产生任何 grant（包括只读）。
+  if (isWorkspacePending(project)) return []
+  const root = workspaceRootOf(project)
+  if (!root) return []
   const grants: WorkspaceGrant[] = [
     {
-      root: toReal(project.root),
-      mode: 'write',
+      root: toReal(root),
+      mode: workspaceRootModeOf(project),
       source: 'project',
-      grantedAt: project.createdAt ?? Date.now(),
+      grantedAt: project.workspaceBinding?.boundAt ?? project.createdAt ?? Date.now(),
     },
   ]
 
-  for (const link of project.linkedRoots ?? []) {
+  for (const link of effectiveLinkedRoots(project)) {
     if (!isLinkedRootAvailable(link)) continue
     grants.push({
       root: toReal(link.path),
@@ -103,15 +116,31 @@ export function resolveWorkspacePath(
     throw new Error('请输入有效的文件路径')
   }
 
+  assertWorkspaceActive(project, '访问工作区文件')
   const raw = inputPath.trim()
-  const projectRoot = toReal(project.root)
+  const projectRoot = toReal(workspaceRootOf(project))
   const grants = workspaceGrants(project)
   const candidate = isAbsolute(raw) ? raw : join(projectRoot, raw)
+  if (isAbsolute(raw)) {
+    const pendingLink = (project.linkedRoots ?? []).find((link) => {
+      if (link.authorizationPending !== true) return false
+      try {
+        return isInsideBase(toReal(candidate), toReal(link.path))
+      } catch {
+        return false
+      }
+    })
+    if (pendingLink) {
+      throw new Error(
+        `WORKSPACE_REAUTH_REQUIRED: 引用「${pendingLink.name}」待重新授权后才能访问`,
+      )
+    }
+  }
   const matched = assertInsideGrant(candidate, grants)
   const grant = matched.grant
   const link =
     grant.source === 'project-link'
-      ? (project.linkedRoots ?? []).find((item) => toReal(item.path) === toReal(grant.root))
+      ? effectiveLinkedRoots(project).find((item) => toReal(item.path) === toReal(grant.root))
       : undefined
 
   if (need === 'write' && grant.mode !== 'write') {
@@ -137,13 +166,26 @@ function withAbsolutePaths(nodes: FileNode[], prefix: string): FileNode[] {
   }))
 }
 
-function buildLinkedNode(link: ProjectLinkedRoot, files: FileService): FileNode {
+function buildLinkedNode(
+  link: ProjectLinkedRoot,
+  files: FileService,
+  options: { pendingAuthorization?: boolean } = {},
+): FileNode {
   const base: FileNode = {
     name: link.name,
     path: link.path,
     type: link.kind,
     linkId: link.id,
     linkMode: link.mode,
+  }
+  if (options.pendingAuthorization) {
+    // 待重新授权：只回传引用元数据供用户逐项授权，绝不读取原外部目录内容。
+    return {
+      ...base,
+      linkAvailable: false,
+      linkAuthorizationPending: true,
+      ...(link.kind === 'dir' ? { children: [] } : {}),
+    }
   }
 
   if (!isLinkedRootAvailable(link)) {
@@ -166,8 +208,13 @@ export function listWorkspaceTree(
   project: WorkspaceProject,
   files: FileService = new FileService(),
 ): FileNode[] {
-  const projectNodes = files.list(project.root)
-  const linkedNodes = (project.linkedRoots ?? []).map((link) => buildLinkedNode(link, files))
+  assertWorkspaceActive(project, '浏览项目文件')
+  const projectNodes = files.list(workspaceRootOf(project))
+  // 已授权引用正常列出；待重新授权/拒绝的引用只返回元数据节点，不读取目录内容。
+  const linkedNodes = (project.linkedRoots ?? []).map((link) => {
+    const authorized = effectiveLinkedRoots(project).some((item) => item.id === link.id)
+    return buildLinkedNode(link, files, { pendingAuthorization: !authorized })
+  })
   return [...projectNodes, ...linkedNodes]
 }
 
@@ -179,7 +226,7 @@ export function listWorkspaceTree(
 export function inspectLinkPaths(project: WorkspaceProject, rawPaths: unknown): LinkedRootCandidate[] {
   if (!Array.isArray(rawPaths)) throw new Error('参数错误')
   const existing = project.linkedRoots ?? []
-  const projectRoot = toReal(project.root)
+  const projectRoot = toReal(workspaceRootOf(project))
   const seen = new Set(existing.map((link) => toReal(link.path)))
   let accepted = existing.length
 
@@ -247,6 +294,7 @@ export function addLinkedRoots(
   rawPaths: unknown,
   mode: LinkedRootMode,
 ): ProjectLinkedRoot[] {
+  assertWorkspaceActive(project, '添加外部引用')
   if (mode !== 'read' && mode !== 'write') throw new Error('无效的权限参数')
   const candidates = inspectLinkPaths(project, rawPaths)
   if (candidates.length === 0) throw new Error('没有可引用的路径')

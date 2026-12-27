@@ -10,6 +10,13 @@ export const BACKUP_TASK_IPC = {
   STATUS: 'backup-task:status',
   CANCEL: 'backup-task:cancel',
   EVENT: 'backup-task:event',
+  /**
+   * 仅限隔离实验测试入口（主进程只在未打包 + isolated-test 模式下注册；
+   * 正式环境不存在这些 handler，不是正式任务执行入口）。
+   */
+  START: 'backup-task:start',
+  TEST_KILL: 'backup-task:testKill',
+  TEST_INFO: 'backup-task:testInfo',
 } as const
 
 export type BackupTaskIpcChannel = (typeof BACKUP_TASK_IPC)[keyof typeof BACKUP_TASK_IPC]
@@ -60,6 +67,32 @@ export interface BackupTaskResultSummary {
   restoredFiles?: number
   sessions?: number
   formatVersion?: number
+}
+
+/** 隔离测试入口启动参数（正式环境不可用）。 */
+export interface BackupTaskStartInput {
+  kind: BackupTaskKind
+  /** 导出为源安装根目录；恢复为目标安装根目录。 */
+  rootDir: string
+  archiveFile: string
+  passphrase: string
+  /** 仅隔离测试：在指定阶段暂停，用于验证取消/退出竞态。 */
+  testPauseAtPhase?: BackupTaskPhase
+  testPauseMs?: number
+  /** 仅隔离测试：覆盖测试根密钥（验证密钥不可用）。 */
+  testRootKeyHex?: string
+}
+
+export interface BackupTaskTestInfo {
+  taskId: string
+  workerPid?: number
+  workDirExists: boolean
+  finished: boolean
+  activeCount: number
+  status: BackupTaskStatus
+  phase: BackupTaskPhase
+  /** 仅隔离测试：任务控制目录路径（退出清理验证）。 */
+  workDir?: string
 }
 
 export interface BackupTaskSnapshot {

@@ -223,8 +223,10 @@ function describeOwnerState(
 }
 
 function tryCreateLockFile(lockPath: string, info: OwnershipLockInfo): string | null {
+  let created = false
   try {
     const fd = openSync(lockPath, 'wx', 0o600)
+    created = true
     try {
       const payload = Buffer.from(JSON.stringify(info), 'utf8')
       let written = 0
@@ -245,6 +247,15 @@ function tryCreateLockFile(lockPath: string, info: OwnershipLockInfo): string | 
     return fileIdentity(st)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') return null
+    // 创建锁文件过程中失败（ENOSPC/EIO 等）：清理本次创建的空/残缺锁文件，
+    // 否则残留文件会阻塞后续写入直到保守回收窗口。
+    if (created) {
+      try {
+        unlinkSync(lockPath)
+      } catch {
+        /* ignore */
+      }
+    }
     throw error
   }
 }

@@ -44,6 +44,11 @@ import {
 } from '@nioma/protocol'
 import { resolveWorkspacePath, type WorkspaceProject } from './project-workspace'
 import { toReal } from './workspace'
+import {
+  assertWorkspaceActive,
+  isWorkspacePending,
+  workspaceRootOf,
+} from './workspace-authorization'
 import { buildTerminalEnv } from './terminal-environment'
 import {
   defaultProfileEnvironment,
@@ -274,7 +279,10 @@ export class TerminalService {
     let affected = 0
     for (const record of [...this.records.values()]) {
       const project = this.store.getProject(record.info.projectId)
-      const valid = project !== undefined && toReal(project.root) === record.rootReal
+      const valid =
+        project !== undefined &&
+        !isWorkspacePending(project) &&
+        toReal(workspaceRootOf(project)) === record.rootReal
       if (valid) continue
       affected += 1
       if (record.info.state === 'running' || record.info.state === 'starting') {
@@ -313,6 +321,12 @@ export class TerminalService {
     }
     if (this.isFrozenProject(create.projectId)) {
       throw new TerminalServiceError('TERMINAL_CLOSED', '项目正在清理终端，请稍后再试')
+    }
+    if (isWorkspacePending(project)) {
+      throw new TerminalServiceError(
+        'TERMINAL_CWD_INVALID',
+        'WORKSPACE_REAUTH_REQUIRED: 工作区待重新绑定/授权，不能打开项目终端',
+      )
     }
 
     const profile = resolveShellProfile(create.profileId, this.profilesEnv)
@@ -360,7 +374,7 @@ export class TerminalService {
       requestId: create.requestId,
       paramsKey,
       cwdAbsolute: cwd.absolute,
-      rootReal: toReal(project.root),
+      rootReal: toReal(workspaceRootOf(project)),
       lastSeq: 0,
       reserveTimer: null,
       startPromise: null,
@@ -420,7 +434,14 @@ export class TerminalService {
       this.failRecord(record, 'TERMINAL_CWD_INVALID')
       throw new TerminalServiceError('TERMINAL_CWD_INVALID', '项目已移除')
     }
-    if (toReal(project.root) !== record.rootReal) {
+    if (isWorkspacePending(project)) {
+      this.failRecord(record, 'TERMINAL_CWD_INVALID')
+      throw new TerminalServiceError(
+        'TERMINAL_CWD_INVALID',
+        'WORKSPACE_REAUTH_REQUIRED: 工作区待重新绑定/授权，不能启动项目终端',
+      )
+    }
+    if (toReal(workspaceRootOf(project)) !== record.rootReal) {
       this.failRecord(record, 'TERMINAL_CWD_INVALID')
       throw new TerminalServiceError('TERMINAL_CWD_INVALID', '项目目录已变化，请重新选择')
     }
@@ -885,7 +906,8 @@ export class TerminalService {
    * 且真实路径仍在工作区授权范围内（防止符号链接逃出）。
    */
   private resolveCwd(project: WorkspaceProject, cwdRel?: string): { absolute: string; rel: string } {
-    const rootReal = toReal(project.root)
+    assertWorkspaceActive(project, '使用项目终端')
+    const rootReal = toReal(workspaceRootOf(project))
     let target: { absolute: string; rel: string; insideProject: boolean }
 
     if (!cwdRel || cwdRel === '.') {

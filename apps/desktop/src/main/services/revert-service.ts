@@ -35,6 +35,10 @@ import {
  */
 export class RevertService {
   private readonly backupStore: ChangeBackupStore
+  private readonly resolveChangePath?: (
+    sessionId: string,
+    change: { path: string; targetPath?: string },
+  ) => string
 
   constructor(
     private readonly sessionLog: SessionLog,
@@ -43,9 +47,37 @@ export class RevertService {
      * 项目登记表判断目标是否受保护；拒绝时抛出带 PROJECT_PROTECTED 码的错误。
      */
     private readonly guard?: (sessionId: string, paths: readonly string[]) => void,
-    options: { backupStore?: ChangeBackupStore } = {},
+    options: {
+      backupStore?: ChangeBackupStore
+      /** 项目移动后把录制路径映射到当前绑定根（映射后仍走写授权检查）。 */
+      resolveChangePath?: (
+        sessionId: string,
+        change: { path: string; targetPath?: string },
+      ) => string
+    } = {},
   ) {
     this.backupStore = options.backupStore ?? createPlaintextChangeBackupStore()
+    this.resolveChangePath = options.resolveChangePath
+  }
+
+  private effectiveChange(sessionId: string, change: ChangedFile): ChangedFile {
+    if (!this.resolveChangePath) return change
+    const mappedPath = this.resolveChangePath(sessionId, {
+      path: change.path,
+      ...(change.targetPath ? { targetPath: change.targetPath } : {}),
+    })
+    const mappedTarget =
+      change.targetPath && change.targetPath !== change.path
+        ? this.resolveChangePath(sessionId, { path: change.targetPath })
+        : undefined
+    if (mappedPath === change.path && (!mappedTarget || mappedTarget === change.targetPath)) {
+      return change
+    }
+    return {
+      ...change,
+      path: mappedPath,
+      ...(mappedTarget ? { targetPath: mappedTarget } : {}),
+    }
   }
 
   preview(
@@ -56,9 +88,10 @@ export class RevertService {
   ): RevertPreview {
     const { turn, change } = this.locate(sessionId, turnId, path)
     this.assertUsable(change)
-    assertWriteGrant(path, grants)
-    this.guard?.(sessionId, [path])
-    return { turnId: turn.id, files: [this.plan(change, grants)] }
+    const effective = this.effectiveChange(sessionId, change)
+    assertWriteGrant(effective.path, grants)
+    this.guard?.(sessionId, [effective.path])
+    return { turnId: turn.id, files: [this.plan(effective, grants)] }
   }
 
   previewTurn(sessionId: string, turnId: string, grants: WorkspaceGrant[]): RevertPreview {
@@ -66,9 +99,10 @@ export class RevertService {
     const files: RevertFilePlan[] = []
     for (const change of turn.changes) {
       if (change.reverted) continue
-      assertWriteGrant(change.path, grants)
-      this.guard?.(sessionId, [change.path])
-      files.push(this.plan(change, grants))
+      const effective = this.effectiveChange(sessionId, change)
+      assertWriteGrant(effective.path, grants)
+      this.guard?.(sessionId, [effective.path])
+      files.push(this.plan(effective, grants))
     }
     return { turnId: turn.id, files }
   }
@@ -82,10 +116,11 @@ export class RevertService {
   ): RevertResult {
     const { turn, change } = this.locate(sessionId, turnId, path)
     this.assertUsable(change)
-    assertWriteGrant(path, grants)
-    this.guard?.(sessionId, [path])
+    const effective = this.effectiveChange(sessionId, change)
+    assertWriteGrant(effective.path, grants)
+    this.guard?.(sessionId, [effective.path])
 
-    const plan = this.plan(change, grants)
+    const plan = this.plan(effective, grants)
     if (plan.reason === 'backup-missing') throw new Error('备份缺失，无法撤销该改动')
     if (plan.reason === 'backup-unavailable') {
       throw new Error('备份暂时无法解开（密钥不可用或备份损坏），无法撤销该改动')
@@ -111,9 +146,9 @@ export class RevertService {
       }
     }
 
-    const diskPath = this.targetOf(change, grants).path
+    const diskPath = this.targetOf(effective, grants).path
     const snapshotPath = this.snapshot(sessionId, turn.id, diskPath)
-    if (change.isNew) {
+    if (effective.isNew) {
       if (existsSync(diskPath)) rmSync(diskPath, { force: true })
     } else {
       const backupPath = change.backupPath
@@ -169,9 +204,10 @@ export class RevertService {
     const plans: RevertFilePlan[] = []
     for (const entry of targets) {
       for (const change of entry.pending) {
-        assertWriteGrant(change.path, grants)
-        this.guard?.(sessionId, [change.path])
-        const plan = this.plan(change, grants)
+        const effective = this.effectiveChange(sessionId, change)
+        assertWriteGrant(effective.path, grants)
+        this.guard?.(sessionId, [effective.path])
+        const plan = this.plan(effective, grants)
         if (plan.reason === 'backup-missing') throw new Error('备份缺失，无法撤销该改动')
         if (plan.reason === 'backup-unavailable') {
           throw new Error('备份暂时无法解开（密钥不可用或备份损坏），无法撤销该改动')
@@ -236,9 +272,10 @@ export class RevertService {
     }
 
     const plans = pending.map((change) => {
-      assertWriteGrant(change.path, grants)
-      this.guard?.(sessionId, [change.path])
-      return this.plan(change, grants)
+      const effective = this.effectiveChange(sessionId, change)
+      assertWriteGrant(effective.path, grants)
+      this.guard?.(sessionId, [effective.path])
+      return this.plan(effective, grants)
     })
     const blocking = plans.filter((plan) => plan.status !== 'clean')
     const strategy = options.strategy ?? 'abort'

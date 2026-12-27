@@ -128,6 +128,10 @@ export interface AttachmentPersistence {
   readBlob(sessionId: string, attachmentId: string): Buffer
   readBlobRange(sessionId: string, attachmentId: string, offset: number, length: number): Buffer
   createBlobStream(sessionId: string, attachmentId: string): import('node:stream').Readable
+  /** 同步分块读取（流式备份/校验；缺省时调用方可回退整块读取）。 */
+  iterateBlobChunks?(sessionId: string, attachmentId: string): Iterable<Buffer>
+  /** 同步分块写入器（流式恢复；finish 原子替换目标）。 */
+  createBlobSink?(sessionId: string, attachmentId: string): import('../storage/protected-file-storage.ts').ProtectedBlobSink
   deleteBlob(sessionId: string, attachmentId: string): void
   copyBlob(sourceSessionId: string, sourceAttachmentId: string, targetSessionId: string, targetAttachmentId: string): void
   deleteSession(sessionId: string): void

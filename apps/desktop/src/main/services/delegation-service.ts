@@ -25,9 +25,14 @@ import type { ChannelService } from './channel-service'
 import type { MemoryStore } from './memory-store'
 import { visibleMemories } from './memory-scope'
 import type { ProjectSessionStore } from './project-session-store'
+import { projectGrants } from './project-session-store'
 import { hashFileVersions, type FileVersionIo, type FileVersionSnapshot } from './file-version'
 import type { WorkspaceGrant } from './workspace'
 import { readProjectInstructions } from './project-instructions'
+import {
+  assertWorkspaceActive,
+  workspaceRootOf,
+} from './workspace-authorization'
 import type { SessionLog } from './session-log'
 import type { SessionTaskStore } from './session-task-store'
 import type { SkillStore } from './skill-store'
@@ -319,10 +324,13 @@ export class DelegationService {
 
     const project = this.deps.store.getProject(parent.projectId)
     if (!project) throw new Error(describeError('DELEGATION_UNAVAILABLE', '会话没有绑定项目'))
+    // 待重新绑定/授权的工作区不得通过子 Agent 间接获取权限或执行命令。
+    assertWorkspaceActive(project, '派发子任务')
+    const projectRoot = workspaceRootOf(project)
 
     // 校验任务计划：taskId 唯一、依赖存在、无自依赖/循环依赖；生成规范化路径提示。
     const rawTasks = Array.isArray(input.items) ? input.items : []
-    const tasks = normalizeDelegationPlan(rawTasks.slice(0, MAX_CHILDREN_PER_PARENT), project.root)
+    const tasks = normalizeDelegationPlan(rawTasks.slice(0, MAX_CHILDREN_PER_PARENT), projectRoot)
     if (tasks.length === 0) throw new Error(describeError('DELEGATION_UNAVAILABLE', '没有可派发的任务'))
 
     const running = this.activeCountForParent(parent.id)
@@ -404,7 +412,7 @@ export class DelegationService {
         parent.id,
         fingerprints[index]!,
         task,
-        project.root,
+        projectRoot,
         { freshRun: freshRun[index] === true },
       )
       if (duplicate) throw new Error(describeError('DELEGATION_DUPLICATE', duplicate))
@@ -415,7 +423,7 @@ export class DelegationService {
       if (duplicateOf.has(index)) continue
       const created = this.createChildRun({
         parent,
-        projectRoot: project.root,
+        projectRoot,
         projectId: project.id,
         channel,
         task,
@@ -549,8 +557,19 @@ export class DelegationService {
     })
   }
 
-  /** 版本检查使用的授权：与子会话实际拿到的项目根 grant 对齐（只读即可验证版本）。 */
-  private versionGrants(projectRoot: string): WorkspaceGrant[] {
+  /** 版本检查使用的授权：来自当前项目真实授权（只读验证版本，不绕过绑定状态）。 */
+  private versionGrants(projectRoot: string, projectId?: string): WorkspaceGrant[] {
+    if (projectId) {
+      const project = this.deps.store.getProject(projectId)
+      if (project) {
+        assertWorkspaceActive(project, '校验子任务文件版本')
+        const rootGrant = projectGrants(project).find((grant) => grant.source === 'project')
+        if (rootGrant) {
+          return [{ root: rootGrant.root, mode: 'read', source: 'project', grantedAt: 0 }]
+        }
+        return []
+      }
+    }
     return [{ root: projectRoot, mode: 'read', source: 'project', grantedAt: 0 }]
   }
 
@@ -974,7 +993,12 @@ export class DelegationService {
         sessionId: child.childSessionId,
         input: args.prompt,
         channel: args.channel,
-        grants: this.childGrants(child.childSessionId, args.projectRoot, roleConfig.writeScope),
+        grants: this.childGrants(
+          child.childSessionId,
+          args.projectId,
+          args.projectRoot,
+          roleConfig.writeScope,
+        ),
         context: this.childContext(args.projectId, args.parentSessionId, child.childSessionId),
         mode: 'agent',
         promptProfile: 'child',
@@ -1028,18 +1052,27 @@ export class DelegationService {
 
   private childGrants(
     childSessionId: string,
+    projectId: string,
     projectRoot: string,
     writeScope: ChildWriteScope,
   ): AgentGrant[] {
+    const project = this.deps.store.getProject(projectId)
+    if (!project) throw new Error(describeError('DELEGATION_UNAVAILABLE', '会话没有绑定项目'))
+    assertWorkspaceActive(project, '启动子 Agent')
+    const projectGrant = projectGrants(project).find((grant) => grant.source === 'project')
+    if (!projectGrant) {
+      throw new Error('WORKSPACE_REAUTH_REQUIRED: 工作区待重新绑定/授权，拒绝启动子 Agent')
+    }
     const grants: AgentGrant[] = [
       {
-        root: projectRoot,
-        // 只读档位给读授权：即使写类工具因策略被筛掉，grant 也不该先给出
-        // 一个自己不需要的写权限——上层一旦加回工具，就成了静默提权。
-        mode: writeScope === 'readonly' ? 'read' : 'write',
+        root: projectGrant.root,
+        // 只读档位或项目根仅授权只读时，子会话不得提权到写。
+        mode:
+          writeScope === 'readonly' || projectGrant.mode === 'read' ? 'read' : 'write',
         source: 'project',
       },
     ]
+    void projectRoot
     // Its own generated directory: the turn prompt points the model here, and
     // the path is derived from the child's id, so it must be granted explicitly.
     if (this.deps.attachments) {
@@ -1074,7 +1107,7 @@ export class DelegationService {
     const skills = project
       ? mergePluginSkills(
           this.deps.skills.catalogForSession({
-            projectRoot: project.root,
+            projectRoot: workspaceRootOf(project),
             skillRefs: project.skillRefs,
             skillPins: child?.skillPins,
           }),
@@ -1083,7 +1116,7 @@ export class DelegationService {
       : []
     return {
       // 项目规则 / 安全规则完整保留，不因精简而删除。
-      projectInstructions: project ? readProjectInstructions([project.root]) : '',
+      projectInstructions: project ? readProjectInstructions([workspaceRootOf(project)]) : '',
       memory: trimChildMemories(memory),
       todos: trimChildTodos(this.deps.todos?.list(projectId) ?? []),
       tasks: trimChildTasks(this.deps.tasks?.list(childSessionId) ?? []),

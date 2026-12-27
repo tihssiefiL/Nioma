@@ -11,6 +11,7 @@ import {
 } from '@nioma/protocol'
 import type { ProjectSessionStore } from './project-session-store'
 import type { SessionLog } from './session-log'
+import { assertWorkspaceActive, workspaceRootOf } from './workspace-authorization'
 
 /**
  * The slice of the runtime a fork needs. Kept as an interface so tests can fork
@@ -86,6 +87,7 @@ export async function forkSession(
   const sourceDir = sessionLog.dirFor(parent.id)
   const targetDir = sessionLog.dirFor(newId)
   const project = parent.mode === 'agent' ? store.getProject(parent.projectId) : undefined
+  if (project) assertWorkspaceActive(project, '分叉项目会话')
   // 同名分支要有序号才分得清：范围限定在同一项目、同一模式的会话里，
   // 两个项目各有一条「修复 · 分支 1」互不影响。
   const siblingTitles = store
@@ -103,7 +105,7 @@ export async function forkSession(
           ? // 旧日志没有 leaf id：按“第 N 条用户消息之前”定位（Pi 每轮一条）。
             { beforeIndex: kept.length }
           : {}),
-      ...(project ? { cwd: project.root } : {}),
+      ...(project ? { cwd: workspaceRootOf(project) } : {}),
     })
     // Turns without a transcript mean the Pi file was deleted by hand. Copying
     // the visible history anyway would produce a session whose model context is

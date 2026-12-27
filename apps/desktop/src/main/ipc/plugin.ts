@@ -17,6 +17,11 @@ import type {
 import type { PluginManager } from '../services/plugins/plugin-manager'
 import { discoverProjectPlugins, type DiscoverProject } from '../services/plugins/discover'
 import { clonePluginArchiveToProject } from '../services/plugins/clone'
+import {
+  assertWorkspaceActive,
+  isWorkspacePending,
+  workspaceRootOf,
+} from '../services/workspace-authorization'
 
 export interface PluginIpcOptions {
   /** 可发现的插件项目列表（扫描各项目 plugins/ 下的插件目录）；缺省不发现。 */
@@ -165,7 +170,10 @@ export function registerPluginIpc(manager: PluginManager, options: PluginIpcOpti
   // 项目里发现的插件目录（Agent 用插件创建器生成到 plugins/<slug>/）：只读发现，
   // 导入仍走 previewImport → 用户确认。
   ipcMain.handle(PLUGIN_IPC.DISCOVER, (): PluginDiscoveredSource[] => {
-    return discoverProjectPlugins(options.listProjects?.() ?? [])
+    const projects = (options.listProjects?.() ?? []).filter((project) => !isWorkspacePending(project))
+    return discoverProjectPlugins(
+      projects.map((project) => ({ ...project, root: workspaceRootOf(project) })),
+    )
   })
 
   // 复制为自定义插件：把白名单导出内容写到项目 plugins/<dir>/ 作为本地副本，
@@ -176,6 +184,7 @@ export function registerPluginIpc(manager: PluginManager, options: PluginIpcOpti
     if (typeof input.projectId !== 'string' || !input.projectId) throw new Error('项目 ID 无效')
     const project = options.listProjects?.().find((item) => item.id === input.projectId)
     if (!project) throw new Error('项目不存在，请刷新项目列表')
+    assertWorkspaceActive(project as never, '复制插件到项目')
     const payload: PluginCloneInput = { id: input.id, projectId: project.id }
     const { data } = manager.exportArchive(payload.id)
     const takenIds = manager.list().plugins.map((item) => item.manifest.id)
@@ -183,7 +192,7 @@ export function registerPluginIpc(manager: PluginManager, options: PluginIpcOpti
       archive: data,
       sourceId: payload.id,
       projectId: project.id,
-      projectRoot: project.root,
+      projectRoot: workspaceRootOf(project as never),
       takenIds,
     })
   })

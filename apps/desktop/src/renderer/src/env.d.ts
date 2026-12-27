@@ -662,6 +662,26 @@ declare global {
         setLinkMode(id: string, linkId: string, mode: LinkedRootMode): Promise<ProjectInfo>
         /** 移除引用（不删除磁盘文件）。 */
         removeLink(id: string, linkId: string): Promise<ProjectInfo>
+        /** 重新绑定第一步：选项目目录（原生选择框），取消返回 null。 */
+        pickWorkspace(): Promise<ProjectParentPick | null>
+        /** 在当前安装重新绑定项目根并授予只读/读写权限。 */
+        rebindWorkspace(
+          id: string,
+          input: { token?: string; useOriginal?: boolean; mode: LinkedRootMode },
+        ): Promise<ProjectInfo>
+        /** 恢复后的外部引用逐项重新授权。 */
+        authorizeLink(id: string, linkId: string, mode: LinkedRootMode): Promise<ProjectInfo>
+        /** 拒绝恢复后的外部引用（保留记录但不授予访问）。 */
+        denyLink(id: string, linkId: string): Promise<ProjectInfo>
+      }
+      backupTask: {
+        list(): Promise<import('@nioma/protocol').BackupTaskSnapshot[]>
+        status(taskId: string): Promise<import('@nioma/protocol').BackupTaskSnapshot | null>
+        cancel(taskId: string): Promise<import('@nioma/protocol').BackupTaskCancelOutcome>
+        start(input: import('@nioma/protocol').BackupTaskStartInput): Promise<import('@nioma/protocol').BackupTaskSnapshot>
+        testKill(taskId: string): Promise<boolean>
+        testInfo(taskId: string): Promise<import('@nioma/protocol').BackupTaskTestInfo | null>
+        onEvent(listener: (snapshot: import('@nioma/protocol').BackupTaskSnapshot) => void): () => void
       }
       storeRecovery: {
         status(): Promise<StoreRecoveryStatus>

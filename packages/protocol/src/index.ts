@@ -145,6 +145,8 @@ export type {
   LinkedRootKind,
   LinkedRootMode,
   ProjectLinkedRoot,
+  ProjectWorkspaceBinding,
+  ProjectWorkspaceBindingStatus,
   StoreHealth,
   StoreRebuildCandidate,
   StoreRecoveryStatus,
@@ -843,4 +845,6 @@ export type {
   BackupTaskProgress,
   BackupTaskResultSummary,
   BackupTaskSnapshot,
+  BackupTaskStartInput,
+  BackupTaskTestInfo,
 } from './backup-task'

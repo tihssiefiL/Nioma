@@ -13,6 +13,7 @@ import {
   resolveWorkspacePath,
   type WorkspaceTarget,
 } from '../services/project-workspace'
+import { assertWorkspaceActive, workspaceRootOf } from '../services/workspace-authorization'
 
 export function registerFileIpc(store: ProjectSessionStore, files: FileService): void {
   function requireProject(projectId: unknown): ProjectRecord {
@@ -92,24 +93,26 @@ export function registerFileIpc(store: ProjectSessionStore, files: FileService):
 
   ipcMain.handle(FILE_IPC.IMPORT, async (_event, projectId: unknown) => {
     const project = requireProject(projectId)
+    assertWorkspaceActive(project, '导入项目文件')
     const result = await dialog.showOpenDialog({
       title: '导入项目文件',
       buttonLabel: '导入',
       properties: ['openFile', 'multiSelections'],
     })
     if (result.canceled || result.filePaths.length === 0) return []
-    return files.importPaths(project.root, result.filePaths)
+    return files.importPaths(workspaceRootOf(project), result.filePaths)
   })
 
   ipcMain.handle(FILE_IPC.IMPORT_DIR, async (_event, projectId: unknown) => {
     const project = requireProject(projectId)
+    assertWorkspaceActive(project, '导入项目文件夹')
     const result = await dialog.showOpenDialog({
       title: '导入文件夹',
       buttonLabel: '导入',
       properties: ['openDirectory', 'multiSelections'],
     })
     if (result.canceled || result.filePaths.length === 0) return []
-    return files.importFolders(project.root, result.filePaths)
+    return files.importFolders(workspaceRootOf(project), result.filePaths)
   })
 
   ipcMain.handle(FILE_IPC.IMPORT_PATHS, (_event, projectId: unknown, paths: unknown) => {
@@ -117,6 +120,7 @@ export function registerFileIpc(store: ProjectSessionStore, files: FileService):
       throw new Error('参数错误')
     }
     const project = requireProject(projectId)
-    return files.importDropped(project.root, paths as string[])
+    assertWorkspaceActive(project, '导入项目文件')
+    return files.importDropped(workspaceRootOf(project), paths as string[])
   })
 }

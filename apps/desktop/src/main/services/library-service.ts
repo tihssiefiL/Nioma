@@ -12,6 +12,11 @@ import {
 } from 'node:fs'
 import { basename, join, relative, resolve as resolvePath, sep } from 'node:path'
 import {
+  assertWorkspaceActive,
+  isWorkspacePending,
+  workspaceRootOf,
+} from './workspace-authorization'
+import {
   describeError,
   findTokenSpans,
   isRefSpanValid,
@@ -69,7 +74,13 @@ interface TemplatesShape {
 }
 
 interface ProjectLookup {
-  getProject(id: string): { id: string; root: string } | undefined
+  getProject(id: string):
+    | {
+        id: string
+        root: string
+        workspaceBinding?: import('@nioma/protocol').ProjectWorkspaceBinding
+      }
+    | undefined
 }
 
 export interface LibraryServiceOptions {
@@ -958,7 +969,8 @@ export class LibraryService {
   private copyProjectAsset(projectId: string, path: string): LibraryAsset {
     const project = this.projects?.getProject(projectId)
     if (!project) throw new Error(describeError('LIBRARY_SCOPE_MISMATCH', '来源项目不存在'))
-    const file = this.resolveInsideRoot(project.root, path)
+    assertWorkspaceActive(project, '读取项目文件')
+    const file = this.resolveInsideRoot(workspaceRootOf(project), path)
     if (!file) throw new Error(describeError('LIBRARY_REF_INVALID', `路径不在项目内：${path}`))
     const stat = lstatSync(file)
     if (!stat.isFile()) throw new Error(describeError('LIBRARY_REF_INVALID', `只能复制普通文件：${path}`))
@@ -1017,7 +1029,10 @@ export class LibraryService {
   ): { code: LibraryResolveIssue['code']; message: string } | null {
     const project = this.projects?.getProject(projectId)
     if (!project) return { code: 'FORBIDDEN', message: `项目不存在，无法解析引用：${path}` }
-    const absolute = this.resolveInsideRoot(project.root, path)
+    if (isWorkspacePending(project)) {
+      return { code: 'FORBIDDEN', message: `工作区待重新绑定/授权，无法解析引用：${path}` }
+    }
+    const absolute = this.resolveInsideRoot(workspaceRootOf(project), path)
     if (!absolute) return { code: 'OUTSIDE', message: `引用超出项目目录：${path}` }
     if (!existsSync(absolute)) return { code: 'MISSING', message: `引用的路径已不存在：${path}` }
     try {

@@ -12,11 +12,18 @@ import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 import { isFilesystemRoot, isInsideBase, toReal, type WorkspaceGrant } from './workspace'
 import { workspaceGrants } from './project-workspace'
+import {
+  isWorkspacePending,
+  normalizeProjectWorkspaceBinding,
+  validateBindableWorkspaceRoot,
+  workspaceRootOf,
+} from './workspace-authorization'
 import { describeError, normalizeMcpSessionChoice } from '@nioma/protocol'
 import type {
   ChildWriteScope,
   McpSessionChoice,
   ProjectLinkedRoot,
+  ProjectWorkspaceBinding,
   SessionFlow,
   SessionInfo,
   SessionMode,
@@ -41,6 +48,8 @@ export interface ProjectRecord {
   linkedRoots?: ProjectLinkedRoot[]
   /** 手动归档标记；缺省等同未归档（项目不走自动归档规则）。 */
   archived?: boolean
+  /** 当前安装的工作区绑定与授权状态（缺省按同安装旧记录 active 兼容）。 */
+  workspaceBinding?: ProjectWorkspaceBinding
 }
 
 export interface SessionRecord {
@@ -131,6 +140,8 @@ export class ProjectSessionStore {
   private readonly backupPath: string
   private readonly sessionsDir: string
   private readonly persistence: ProjectSessionStorePersistence | undefined
+  /** 加密实验安装实例 id；用于把项目工作区授权绑定到当前安装（跨安装恢复后不继承）。 */
+  private readonly installationId: string | undefined
   private health: StoreHealth = 'ok'
   private corruptPath: string | undefined
   private loadError: string | undefined
@@ -140,12 +151,17 @@ export class ProjectSessionStore {
 
   constructor(
     storePath: string = join(getConfigDir(), 'projects.json'),
-    options: { sessionsDir?: string; persistence?: ProjectSessionStorePersistence } = {},
+    options: {
+      sessionsDir?: string
+      persistence?: ProjectSessionStorePersistence
+      installationId?: string
+    } = {},
   ) {
     this.storePath = storePath
     this.backupPath = `${storePath}.bak`
     this.sessionsDir = options.sessionsDir ?? join(dirname(storePath), 'sessions')
     this.persistence = options.persistence
+    this.installationId = options.installationId
     this.data = this.load()
   }
 
@@ -380,6 +396,13 @@ export class ProjectSessionStore {
       root: input.root,
       createdAt: now,
       updatedAt: now,
+      workspaceBinding: {
+        status: 'active',
+        ...(this.installationId ? { installationId: this.installationId } : {}),
+        boundRoot: input.root,
+        rootMode: 'write',
+        boundAt: now,
+      },
     }
 
     this.data = { ...this.data, projects: [...this.data.projects, record] }
@@ -660,9 +683,21 @@ export class ProjectSessionStore {
     const project = this.getProject(projectId)
     if (!project) throw new Error('项目不存在')
 
+    const normalizedLinks = linkedRoots.map((link) =>
+      link.authorizationPending === true
+        ? link
+        : {
+            ...link,
+            ...(this.installationId && !link.authorizedInstallationId
+              ? { authorizedInstallationId: this.installationId }
+              : {}),
+          },
+    )
     const record: ProjectRecord = {
       ...project,
-      ...(linkedRoots.length > 0 ? { linkedRoots } : { linkedRoots: undefined }),
+      ...(normalizedLinks.length > 0
+        ? { linkedRoots: normalizedLinks }
+        : { linkedRoots: undefined }),
       updatedAt: Date.now(),
     }
     this.data = {
@@ -671,6 +706,135 @@ export class ProjectSessionStore {
     }
     this.flush()
     return record
+  }
+
+  /**
+   * 当前安装重新绑定项目根并授予只读/读写权限。
+   *
+   * 只有用户在当前安装明确选择目录后才会调用；路径按真实路径规范化并校验。
+   * 传入 `original: true` 时复用历史原始路径（同样必须真实存在且通过校验）。
+   */
+  rebindWorkspace(
+    projectId: string,
+    input: { root?: string; useOriginal?: boolean; mode: 'read' | 'write' },
+  ): ProjectRecord {
+    this.assertWritable()
+    if (input.mode !== 'read' && input.mode !== 'write') throw new Error('无效的权限参数')
+    const project = this.getProject(projectId)
+    if (!project) throw new Error('项目不存在')
+    const candidate = input.useOriginal
+      ? (project.workspaceBinding?.originalRoot ?? project.root)
+      : input.root
+    if (typeof candidate !== 'string' || !candidate) {
+      throw new Error('请选择要绑定的项目目录')
+    }
+    const { real } = validateBindableWorkspaceRoot(candidate)
+    const now = Date.now()
+    const originalRoot =
+      project.workspaceBinding?.originalRoot ??
+      (project.workspaceBinding?.status === 'requires-rebind' ? project.root : undefined) ??
+      project.root
+    const record: ProjectRecord = {
+      ...project,
+      root: real,
+      updatedAt: now,
+      workspaceBinding: {
+        status: 'active',
+        ...(this.installationId ? { installationId: this.installationId } : {}),
+        boundRoot: real,
+        rootMode: input.mode,
+        boundAt: now,
+        originalRoot,
+      },
+      // 重新绑定项目根不会顺带授权历史外部引用：它们仍需逐项重新授权。
+      linkedRoots: (project.linkedRoots ?? []).map((link) =>
+        link.authorizationPending === true
+          ? link
+          : link.authorizedInstallationId === this.installationId || !this.installationId
+            ? link
+            : { ...link, authorizationPending: true, authorizedAt: undefined },
+      ),
+    }
+    this.data = {
+      ...this.data,
+      projects: this.data.projects.map((item) => (item.id === projectId ? record : item)),
+    }
+    this.flush()
+    return record
+  }
+
+  /** 对恢复后的外部引用逐项明确授权（只读或读写）；项目本身需已绑定。 */
+  authorizeLinkedRoot(
+    projectId: string,
+    linkId: string,
+    mode: 'read' | 'write',
+  ): ProjectRecord {
+    this.assertWritable()
+    if (mode !== 'read' && mode !== 'write') throw new Error('无效的权限参数')
+    const project = this.getProject(projectId)
+    if (!project) throw new Error('项目不存在')
+    if (isWorkspacePending(project)) {
+      throw new Error('WORKSPACE_REAUTH_REQUIRED: 请先重新绑定项目工作区，再授权外部引用')
+    }
+    const target = (project.linkedRoots ?? []).find((link) => link.id === linkId)
+    if (!target) throw new Error('引用不存在')
+    const { real } = validateBindableWorkspaceRoot(target.path)
+    if (real !== toReal(target.path)) throw new Error('引用路径校验失败')
+    const now = Date.now()
+    const linkedRoots = (project.linkedRoots ?? []).map((link) => {
+      if (link.id !== linkId) return link
+      const next: ProjectLinkedRoot = {
+        ...link,
+        path: real,
+        mode,
+        addedAt: link.addedAt,
+        ...(this.installationId ? { authorizedInstallationId: this.installationId } : {}),
+        ...(mode === 'write' ? { authorizedAt: now } : {}),
+      }
+      delete next.authorizationPending
+      if (mode === 'read') delete next.authorizedAt
+      return next
+    })
+    const record: ProjectRecord = {
+      ...project,
+      linkedRoots,
+      updatedAt: now,
+    }
+    this.data = {
+      ...this.data,
+      projects: this.data.projects.map((item) => (item.id === projectId ? record : item)),
+    }
+    this.flush()
+    return record
+  }
+
+  /** 记录某条外部引用被用户拒绝重新授权（保持不可用，但不删引用记录）。 */
+  denyRestoredLinkedRoot(projectId: string, linkId: string): ProjectRecord {
+    this.assertWritable()
+    const project = this.getProject(projectId)
+    if (!project) throw new Error('项目不存在')
+    const target = (project.linkedRoots ?? []).find((link) => link.id === linkId)
+    if (!target) throw new Error('引用不存在')
+    const linkedRoots = (project.linkedRoots ?? []).map((link) => {
+      if (link.id !== linkId) return link
+      const next: ProjectLinkedRoot = { ...link, authorizationPending: true }
+      delete next.authorizedAt
+      delete next.authorizedInstallationId
+      return next
+    })
+    const record: ProjectRecord = { ...project, linkedRoots, updatedAt: Date.now() }
+    this.data = {
+      ...this.data,
+      projects: this.data.projects.map((item) => (item.id === projectId ? record : item)),
+    }
+    this.flush()
+    return record
+  }
+
+  /** 当前绑定根（pending 时回退历史路径，仅用于展示；授权判定走 projectGrants）。 */
+  workspaceRoot(projectId: string): string | undefined {
+    const project = this.getProject(projectId)
+    return project ? workspaceRootOf(project) : undefined
   }
 
   load(): StoreShape {
@@ -820,11 +984,16 @@ export class ProjectSessionStore {
       version: 1,
       legacyMigrated: record.legacyMigrated === true,
       projects: Array.isArray(raw.projects)
-        ? raw.projects.map((project) => ({
-            ...project,
-            skillRefs: sanitizeNameList((project as ProjectRecord).skillRefs),
-            linkedRoots: sanitizeLinkedRoots((project as ProjectRecord).linkedRoots),
-          }))
+        ? raw.projects.map((project) =>
+            normalizeProjectWorkspaceBinding(
+              {
+                ...project,
+                skillRefs: sanitizeNameList((project as ProjectRecord).skillRefs),
+                linkedRoots: sanitizeLinkedRoots((project as ProjectRecord).linkedRoots),
+              },
+              { installationId: this.installationId ?? null },
+            ),
+          )
         : [],
       sessions: (Array.isArray(raw.sessions) ? raw.sessions : []).map((session) => {
         const mode: SessionMode = session.mode === 'chat' ? 'chat' : 'agent'
@@ -1098,6 +1267,10 @@ function sanitizeLinkedRoots(value: unknown): ProjectLinkedRoot[] | undefined {
       mode: raw.mode,
       addedAt: raw.addedAt,
       ...(raw.authorizedAt !== undefined ? { authorizedAt: raw.authorizedAt } : {}),
+      ...(raw.authorizationPending === true ? { authorizationPending: true } : {}),
+      ...(typeof raw.authorizedInstallationId === 'string' && raw.authorizedInstallationId
+        ? { authorizedInstallationId: raw.authorizedInstallationId }
+        : {}),
     })
   }
 

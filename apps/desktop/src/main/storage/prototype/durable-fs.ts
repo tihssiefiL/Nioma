@@ -31,6 +31,8 @@ export function writeFileAtomicDurable(
   data: Buffer | string,
   options: { mode?: number } = {},
 ): void {
+  // 单文件原子替换（写临时文件 + fsync + rename）本身对一致快照可见的只有
+  // 旧版本或新版本完整文件；跨文件事务由 withStorageWriteTransaction 单独持锁。
   const mode = options.mode ?? 0o600
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`

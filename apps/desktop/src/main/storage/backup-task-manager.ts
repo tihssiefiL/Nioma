@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type {
   BackupTaskCancelOutcome,
   BackupTaskKind,
@@ -20,6 +20,8 @@ export interface BackupTaskWorkerHandle {
   onMessage(handler: (message: BackupTaskWorkerOutbound) => void): void
   onExit(handler: (code: number | null) => void): void
   kill(): void
+  /** 仅隔离测试：真实 utilityProcess/子进程 PID（用于验证异常退出与清理）。 */
+  readonly pid?: number
 }
 
 export type BackupTaskSpawner = (context: {
@@ -43,6 +45,8 @@ interface TaskRecord {
   cancelRequested: boolean
   workDir: string
   cancelFile: string
+  archiveFile?: string
+  workerPid?: number
   handle: BackupTaskWorkerHandle
   finished: boolean
   onEvent?: (snapshot: BackupTaskSnapshot) => void
@@ -95,6 +99,9 @@ export class BackupTaskManager {
       cancelRequested: false,
       workDir,
       cancelFile,
+      ...(typeof (spec as { archiveFile?: unknown }).archiveFile === 'string'
+        ? { archiveFile: (spec as { archiveFile: string }).archiveFile }
+        : {}),
       handle: {
         send() {},
         onMessage() {},
@@ -107,6 +114,7 @@ export class BackupTaskManager {
     try {
       const handle = this.options.spawn({ taskId, spec, cancelFile })
       record.handle = handle
+      if (typeof handle.pid === 'number') record.workerPid = handle.pid
       handle.onMessage((message) => this.handleWorkerMessage(record, message))
       handle.onExit((code) => this.handleWorkerExit(record, code))
       handle.send({ type: 'run', taskId, spec, cancelFile })
@@ -179,6 +187,42 @@ export class BackupTaskManager {
     return outcome
   }
 
+  /** 仅隔离测试入口：强制终止某个任务的 worker，模拟后台进程异常退出。 */
+  testKillWorker(taskId: string): boolean {
+    const record = this.tasks.get(taskId)
+    if (!record) return false
+    record.handle.kill()
+    return true
+  }
+
+  /** 仅隔离测试入口：观察 worker PID、任务控制目录与活动计数。 */
+  testInspect(taskId: string): {
+    taskId: string
+    workerPid?: number
+    workDirExists: boolean
+    finished: boolean
+    activeCount: number
+    status: BackupTaskStatus
+    phase: BackupTaskPhase
+    workDir: string
+  } | null {
+    const record = this.tasks.get(taskId)
+    if (!record) return null
+    if (record.workerPid === undefined && typeof record.handle.pid === 'number') {
+      record.workerPid = record.handle.pid
+    }
+    return {
+      taskId: record.taskId,
+      ...(typeof record.workerPid === 'number' ? { workerPid: record.workerPid } : {}),
+      workDirExists: existsSync(record.workDir),
+      workDir: record.workDir,
+      finished: record.finished,
+      activeCount: [...this.tasks.values()].filter((item) => !item.finished).length,
+      status: record.status,
+      phase: record.phase,
+    }
+  }
+
   /** 应用退出/测试收尾：终止所有仍在运行的 worker 并清理任务控制目录。 */
   dispose(): void {
     for (const record of this.tasks.values()) {
@@ -196,6 +240,9 @@ export class BackupTaskManager {
 
   private handleWorkerMessage(record: TaskRecord, message: BackupTaskWorkerOutbound): void {
     if (message.taskId !== record.taskId) return
+    if (record.workerPid === undefined && typeof record.handle.pid === 'number') {
+      record.workerPid = record.handle.pid
+    }
     if (message.type === 'phase') {
       record.phase = message.phase
       record.progress = { ...record.progress, phase: message.phase }
@@ -256,6 +303,24 @@ export class BackupTaskManager {
       }
     } catch {
       /* 清理失败不影响任务结果 */
+    }
+    // worker 被强制终止时不会执行 finally：由主进程清理该任务的归档临时文件，
+    // 不触碰已原子 rename 的最终归档或其他任务文件。
+    if (record.archiveFile) {
+      try {
+        const dir = dirname(record.archiveFile)
+        const base = basename(record.archiveFile)
+        const prefix = `${base}.partial-`
+        if (existsSync(dir)) {
+          for (const name of readdirSync(dir)) {
+            if (name.startsWith(prefix)) {
+              rmSync(join(dir, name), { force: true })
+            }
+          }
+        }
+      } catch {
+        /* ignore */
+      }
     }
   }
 

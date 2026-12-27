@@ -385,6 +385,10 @@ export const ERROR_CODES = {
   STORAGE_RESTORE_FAILED: '恢复失败，原有数据未改动',
   /** 恢复完成后需要用户重新填写或授权凭据（API Key / 远程配对 / MCP 配置）。 */
   STORAGE_REAUTH_REQUIRED: '已恢复数据；API Key 与远程配对等凭据需要重新填写或授权',
+  /** 跨安装恢复后尚未在当前安装重新绑定/授权工作区；拒绝访问原工作区。 */
+  WORKSPACE_REAUTH_REQUIRED: '工作区需要重新绑定或授权后才能访问，历史会话与内部数据仍可查看',
+  /** 重新绑定的项目目录无效（不存在、类型不符、受限根路径或路径校验失败）。 */
+  WORKSPACE_BINDING_INVALID: '所选项目目录无效，无法绑定为工作区',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

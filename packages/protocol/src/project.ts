@@ -8,6 +8,29 @@ export type LinkedRootMode = 'read' | 'write'
 export type LinkedRootKind = 'dir' | 'file'
 
 /**
+ * 当前安装对项目工作区的绑定与授权状态（第二十五轮）。
+ *
+ * - `active`：当前安装已明确绑定项目根并按 rootMode 授权；
+ * - `requires-rebind`：跨安装恢复后保留历史项目记录，但项目根与引用工作区都
+ *   需要用户在**当前安装**重新绑定/重新授权，未授权前不产生任何 WorkspaceGrant。
+ */
+export type ProjectWorkspaceBindingStatus = 'active' | 'requires-rebind'
+
+export interface ProjectWorkspaceBinding {
+  status: ProjectWorkspaceBindingStatus
+  /** 绑定所属安装实例标识（与当前安装密钥提供器对齐，仅用于校验，不是授权凭据）。 */
+  installationId?: string
+  /** 当前设备上绑定的项目根真实路径（realpath）；仅 active 时有效。 */
+  boundRoot?: string
+  /** 项目根授权级别；缺省按 write 兼容旧记录。 */
+  rootMode?: LinkedRootMode
+  /** 最近一次明确绑定/授权时间。 */
+  boundAt?: number
+  /** 历史恢复前的原始项目路径（仅供展示/提示，绝不作为授权依据）。 */
+  originalRoot?: string
+}
+
+/**
  * 项目引用工作区：外部文件/文件夹以引用方式加入项目，不复制内容。
  *
  * `mode === 'write'` 表示用户已人工授权读写（`authorizedAt` 记录授权时间），
@@ -23,6 +46,13 @@ export interface ProjectLinkedRoot {
   addedAt: number
   /** 最近一次人工授权读写的时间；mode === 'write' 时必有。 */
   authorizedAt?: number
+  /**
+   * 待重新授权：跨安装恢复后默认 true。为 true 时不产生任何授权（即使历史
+   * mode 为 read/write），直到用户在当前安装逐项明确重新授权。
+   */
+  authorizationPending?: boolean
+  /** 授权所属安装实例标识；与当前安装不一致时不产生授权。 */
+  authorizedInstallationId?: string
 }
 
 /** `projects:inspectLinks` 的候选状态。 */
@@ -61,6 +91,8 @@ export interface ProjectInfo {
    * 技能目录；悬空名（技能已删/改名）运行时跳过、UI 标缺失。
    */
   skillRefs?: string[]
+  /** 当前设备上的工作区绑定与授权状态；缺省按同一安装旧记录兼容为 active。 */
+  workspaceBinding?: ProjectWorkspaceBinding
   /**
    * Manual archive flag: `true` means the row lives in the sidebar's collapsed
    * archive group. There is deliberately no automatic rule and no third state
@@ -366,6 +398,14 @@ export const PROJECT_IPC = {
   SET_LINK_MODE: 'projects:setLinkMode',
   /** 移除引用（不删除磁盘文件）。 */
   REMOVE_LINK: 'projects:removeLink',
+  /** 选择用于重新绑定的项目目录（原生选择框，返回一次性 token）。 */
+  PICK_WORKSPACE: 'projects:pickWorkspace',
+  /** 在当前安装重新绑定项目根并授予只读或读写权限。 */
+  REBIND_WORKSPACE: 'projects:rebindWorkspace',
+  /** 对恢复后的外部引用逐项重新授权（或拒绝，保持待授权）。 */
+  AUTHORIZE_LINK: 'projects:authorizeLink',
+  /** 拒绝某条待重新授权的外部引用（保留记录但不授予访问）。 */
+  DENY_LINK: 'projects:denyLink',
 } as const
 
 /** main → renderer 推送：项目列表在别处被改动（例如已配对手机改名）。 */

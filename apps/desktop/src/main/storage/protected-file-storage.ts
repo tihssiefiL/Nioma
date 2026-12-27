@@ -31,6 +31,7 @@ import {
 } from './prototype/envelope.ts'
 import { KeyError, type DataKey, type FileKeyProvider } from './prototype/key-provider.ts'
 import { writeFileAtomicDurable, fsyncDirectory } from './prototype/durable-fs.ts'
+import { withStorageWriteCoordination } from './prototype/write-coordinator.ts'
 import { bumpStorageGeneration, readStorageState } from './prototype/storage-state.ts'
 
 /**
@@ -185,6 +186,10 @@ export interface ProtectedFileStorage {
   readBlob(rel: string): Buffer
   readBlobOrNull(rel: string): Buffer | null
   readBlobStream(rel: string): Readable
+  /** 同步分块迭代读取（大文件分块验证/流式备份，不整块载入内存）。 */
+  iterateBlobChunks(rel: string): Iterable<Buffer>
+  /** 同步分块流式写入器：逐块加密写入临时文件，finish 时原子替换目标。 */
+  createBlobSink(rel: string): ProtectedBlobSink
   readBlobRange(rel: string, offset: number, length: number): Buffer
   blobSize(rel: string): number
   verifyBlob(rel: string): boolean
@@ -192,9 +197,17 @@ export interface ProtectedFileStorage {
   listBlobPaths(prefix?: string): string[]
 }
 
+export interface ProtectedBlobSink {
+  write(chunk: Buffer): void
+  finish(): void
+  abort(): void
+}
+
 const BLOB_FORMAT = 'nioma-encrypted-blob'
 const BLOB_VERSION = 1
-export const BLOB_CHUNK_SIZE = 256 * 1024
+// 分块密文大小：从 256KB 调整为 2MB，使 512MB 单文件仅需 ~256 个偏移
+// 即可完整放入固定 8KB 文件头（旧文件头自带 chunkSize/offsets，读取兼容）。
+export const BLOB_CHUNK_SIZE = 2 * 1024 * 1024
 const BLOB_HEADER_BYTES = 8192
 
 interface BlobHeader {
@@ -816,24 +829,168 @@ class EncryptedFileStorage implements ProtectedFileStorage {
     const envelope = encryptRecord(key, data, this.blobContext(safe, index))
     const line = `${JSON.stringify(envelope)}\n`
     try {
-      mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
-      if (!existsSync(target)) {
-        const header = encodeBlobHeader({
-          format: BLOB_FORMAT,
-          v: BLOB_VERSION,
-          chunkSize: BLOB_CHUNK_SIZE,
-          indexed: false,
-        })
-        writeFileAtomicDurable(target, Buffer.concat([header, Buffer.from(line, 'utf8')]), {
-          mode: 0o600,
-        })
-      } else {
-        appendFileSync(target, line, { encoding: 'utf8', mode: 0o600 })
-        chmodSync(target, 0o600)
-      }
+      withStorageWriteCoordination(target, () => {
+        mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
+        if (!existsSync(target)) {
+          const header = encodeBlobHeader({
+            format: BLOB_FORMAT,
+            v: BLOB_VERSION,
+            chunkSize: BLOB_CHUNK_SIZE,
+            indexed: false,
+          })
+          writeFileAtomicDurable(target, Buffer.concat([header, Buffer.from(line, 'utf8')]), {
+            mode: 0o600,
+          })
+        } else {
+          appendFileSync(target, line, { encoding: 'utf8', mode: 0o600 })
+          chmodSync(target, 0o600)
+        }
+      })
       this.bump()
     } catch (error) {
       throw mapError(error)
+    }
+  }
+
+  *iterateBlobChunks(rel: string): Iterable<Buffer> {
+    yield* this.readBlobChunks(rel)
+  }
+
+  createBlobSink(rel: string): ProtectedBlobSink {
+    this.assertStateWritable()
+    const safe = assertSafeRelative(rel)
+    this.verifyExistingBlob(safe)
+    const key = this.key()
+    const target = this.path(safe)
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
+    const tmp = `${target}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+    let fd: number | null = openSync(tmp, 'wx', 0o600)
+    try {
+      writeAll(fd, Buffer.alloc(BLOB_HEADER_BYTES, 0x20))
+    } catch (error) {
+      try {
+        closeSync(fd)
+      } catch {
+        /* ignore */
+      }
+      try {
+        unlinkSync(tmp)
+      } catch {
+        /* ignore */
+      }
+      throw mapError(error)
+    }
+    let position = BLOB_HEADER_BYTES
+    const offsets: number[] = []
+    let totalSize = 0
+    let index = 0
+    let pending: Buffer | null = null
+    let pendingBytes = 0
+    let finished = false
+    let aborted = false
+    const fail = (error: unknown): never => {
+      aborted = true
+      if (fd !== null) {
+        try {
+          closeSync(fd)
+        } catch {
+          /* ignore */
+        }
+        fd = null
+      }
+      try {
+        unlinkSync(tmp)
+      } catch {
+        /* ignore */
+      }
+      throw mapError(error)
+    }
+    const flushChunk = (chunk: Buffer): void => {
+      const envelope = encryptRecord(key, chunk, this.blobContext(safe, index))
+      const line = Buffer.from(`${JSON.stringify(envelope)}\n`, 'utf8')
+      offsets.push(position)
+      writeAll(fd!, line, position)
+      position += line.length
+      totalSize += chunk.length
+      index += 1
+    }
+    return {
+      write: (chunk: Buffer): void => {
+        if (finished || aborted) {
+          throw new ProtectedStorageError('STORE_INVALID_INPUT', '流式写入器已结束或已中止')
+        }
+        try {
+          let part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          if (pendingBytes > 0 && part.length > 0) {
+            const take = Math.min(BLOB_CHUNK_SIZE - pendingBytes, part.length)
+            const piece = part.subarray(0, take)
+            pending = pending ? Buffer.concat([pending, piece]) : Buffer.from(piece)
+            pendingBytes += piece.length
+            part = part.subarray(take)
+            if (pendingBytes >= BLOB_CHUNK_SIZE) {
+              flushChunk(pending!)
+              pending = null
+              pendingBytes = 0
+            }
+          }
+          let offset = 0
+          while (part.length - offset >= BLOB_CHUNK_SIZE) {
+            flushChunk(part.subarray(offset, offset + BLOB_CHUNK_SIZE))
+            offset += BLOB_CHUNK_SIZE
+          }
+          if (offset < part.length) {
+            const rest = Buffer.from(part.subarray(offset))
+            pending = pending ? Buffer.concat([pending, rest]) : rest
+            pendingBytes += rest.length
+          }
+        } catch (error) {
+          fail(error)
+        }
+      },
+      finish: (): void => {
+        if (finished) return
+        if (aborted) throw new ProtectedStorageError('STORE_INVALID_INPUT', '流式写入器已中止')
+        try {
+          if (pendingBytes > 0 && pending) flushChunk(pending)
+          pending = null
+          pendingBytes = 0
+          const header = encodeBlobHeader({
+            format: BLOB_FORMAT,
+            v: BLOB_VERSION,
+            chunkSize: BLOB_CHUNK_SIZE,
+            indexed: true,
+            size: totalSize,
+            offsets,
+          })
+          writeAll(fd!, header, 0)
+          fsyncSync(fd!)
+          closeSync(fd!)
+          fd = null
+          renameSync(tmp, target)
+          fsyncDirectory(dirname(target))
+          finished = true
+          this.bump()
+        } catch (error) {
+          fail(error)
+        }
+      },
+      abort: (): void => {
+        if (aborted || finished) return
+        aborted = true
+        if (fd !== null) {
+          try {
+            closeSync(fd)
+          } catch {
+            /* ignore */
+          }
+          fd = null
+        }
+        try {
+          unlinkSync(tmp)
+        } catch {
+          /* ignore */
+        }
+      },
     }
   }
 
@@ -1262,6 +1419,79 @@ class PlaintextFileStorage implements ProtectedFileStorage {
     appendFileSync(target, data, { mode: 0o600 })
   }
 
+  *iterateBlobChunks(rel: string): Iterable<Buffer> {
+    const target = this.path(rel)
+    const fd = openSync(target, 'r')
+    try {
+      const buffer = Buffer.alloc(BLOB_CHUNK_SIZE)
+      for (;;) {
+        const read = readSync(fd, buffer, 0, buffer.length, null)
+        if (read <= 0) break
+        yield Buffer.from(buffer.subarray(0, read))
+      }
+    } finally {
+      closeSync(fd)
+    }
+  }
+
+  createBlobSink(rel: string): ProtectedBlobSink {
+    const safe = assertSafeRelative(rel)
+    const target = this.path(safe)
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
+    const tmp = `${target}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+    let fd: number | null = openSync(tmp, 'wx', 0o600)
+    let finished = false
+    let aborted = false
+    const cleanup = (): void => {
+      if (fd !== null) {
+        try {
+          closeSync(fd)
+        } catch {
+          /* ignore */
+        }
+        fd = null
+      }
+      try {
+        unlinkSync(tmp)
+      } catch {
+        /* ignore */
+      }
+    }
+    return {
+      write: (chunk: Buffer): void => {
+        if (finished || aborted || fd === null) {
+          throw new ProtectedStorageError('STORE_INVALID_INPUT', '流式写入器已结束或已中止')
+        }
+        try {
+          writeAll(fd, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+        } catch (error) {
+          aborted = true
+          cleanup()
+          throw mapError(error)
+        }
+      },
+      finish: (): void => {
+        if (finished || aborted || fd === null) return
+        try {
+          fsyncSync(fd)
+          closeSync(fd)
+          fd = null
+          renameSync(tmp, target)
+          fsyncDirectory(dirname(target))
+          finished = true
+        } catch (error) {
+          cleanup()
+          throw mapError(error)
+        }
+      },
+      abort: (): void => {
+        if (finished || aborted) return
+        aborted = true
+        cleanup()
+      },
+    }
+  }
+
   readBlob(rel: string): Buffer {
     return this.read(rel)
   }
@@ -1385,6 +1615,12 @@ class BlockedFileStorage implements ProtectedFileStorage {
     return this.fail()
   }
   readBlobStream(): Readable {
+    return this.fail()
+  }
+  iterateBlobChunks(): Iterable<Buffer> {
+    return this.fail()
+  }
+  createBlobSink(): ProtectedBlobSink {
     return this.fail()
   }
   readBlobRange(): Buffer {

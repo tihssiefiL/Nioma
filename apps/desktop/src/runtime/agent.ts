@@ -722,6 +722,15 @@ async function runAgent(
     source: grant.source ?? 'project',
     grantedAt: Date.now(),
   }))
+  // 纵深防御：项目会话不得在没有任何项目/工作区授权的情况下启动（跨安装恢复后
+  // 工作区必须先在当前安装重新绑定/授权；通用助手使用自己的 general-workspace）。
+  if (
+    options.mode === 'agent' &&
+    options.scope !== 'general' &&
+    !options.grants.some((grant) => grant.source === 'project')
+  ) {
+    throw new Error('WORKSPACE_REAUTH_REQUIRED: 工作区待重新绑定/授权，拒绝启动项目会话')
+  }
 
   // 本轮用户消息的组装结果（上下文分段 + 当前输入），请求钩子捕获时用它做来源归因。
   const generatedRoot = options.grants.find(

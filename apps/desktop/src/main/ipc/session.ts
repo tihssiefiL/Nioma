@@ -43,6 +43,11 @@ import type { SessionTaskStore } from '../services/session-task-store'
 import { RevertService } from '../services/revert-service'
 import { evaluateWriteProtection } from '../services/project-protection'
 import { projectGrants, type ProjectSessionStore } from '../services/project-session-store'
+import {
+  assertWorkspaceActive,
+  remapWorkspacePath,
+  workspaceRootOf,
+} from '../services/workspace-authorization'
 import type { ChannelService } from '../services/channel-service'
 import type { InteractionBroker } from '../services/interaction-broker'
 import type { AttachmentService } from '../services/attachment-service'
@@ -159,7 +164,18 @@ export function registerSessionIpc(
     if (!decision.allowed) {
       throw new Error(decision.message ?? '目标受已登记项目保护，拒绝写入')
     }
-  }, { backupStore })
+  }, {
+    backupStore,
+    resolveChangePath: (sessionId, change) => {
+      const session = store.getSession(sessionId)
+      const project = session?.mode === 'agent' ? store.getProject(session.projectId) : undefined
+      if (!project) return change.path
+      const original = project.workspaceBinding?.originalRoot
+      const bound = workspaceRootOf(project)
+      if (!original || original === bound) return change.path
+      return remapWorkspacePath(change.path, original, bound) ?? change.path
+    },
+  })
 
   // Todos belong to the bound project, so the session only decides the bucket.
   const todoScope = (sessionId: string): string | undefined =>
@@ -683,6 +699,7 @@ export function registerSessionIpc(
   const revertGrants = (sessionId: string): ReturnType<typeof projectGrants> => {
     const session = store.getSession(sessionId)
     const project = session?.mode === 'agent' ? store.getProject(session.projectId) : undefined
+    if (project) assertWorkspaceActive(project, '撤销或恢复项目文件')
     const grants = project ? projectGrants(project) : []
     // 通用会话的改动落在它自己的工作目录里：撤销 / 检查点恢复需要这份授权。
     if (session && session.mode === 'agent' && sessionScopeOf(session) === 'general') {
