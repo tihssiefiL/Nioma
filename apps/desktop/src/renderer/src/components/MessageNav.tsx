@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ChatMessage } from '../atoms/chat-atoms'
 
 export interface MessageNavProps {
@@ -14,6 +14,12 @@ export interface MessageNavProps {
 
 /** 单行摘要上限：导航只用来定位，不搬运正文。 */
 const EXCERPT_MAX = 56
+/** 固定虚拟行高（px）：与 `.message-nav-item` 的单行高度匹配。 */
+export const MESSAGE_NAV_ROW_HEIGHT = 32
+/** 视口上下多挂几行，避免快速滚动白屏。 */
+const OVERSCAN_ROWS = 6
+/** 拿不到布局高度时的视口估算（也用于 jsdom/首帧）。 */
+const FALLBACK_VIEWPORT_HEIGHT = 480
 
 /**
  * 一条消息在导航里的标签。
@@ -61,6 +67,9 @@ function clip(text: string): string {
  *
  * 浮层是绝对定位的，不参与布局：展开时不能把对话推下去，阅读位置一移动，
  * 用户回头就找不到自己刚才看到的那句了。
+ *
+ * 第十五轮：列表行级虚拟化（固定行高 + overscan），只挂载视口附近的行；
+ * 摘要文本只为可见行计算，5000 条消息导航打开时也不会一次性创建 DOM/扫描全文。
  */
 export function MessageNav({
   messages,
@@ -69,6 +78,9 @@ export function MessageNav({
   onJump,
 }: MessageNavProps): React.JSX.Element | null {
   const [open, setOpen] = useState(false)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(FALLBACK_VIEWPORT_HEIGHT)
+  const activeIndexRef = useRef(-1)
   const panelId = useId()
   const closeTimer = useRef<number | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
@@ -98,6 +110,36 @@ export function MessageNav({
     if (empty) setOpen(false)
   }, [empty])
 
+  // 打开时测量可视高度（面板有 max-height）；滚动位置重置到顶部，避免沿用旧会话位置。
+  useLayoutEffect(() => {
+    if (!open) return
+    setScrollTop(0)
+    if (listRef.current) listRef.current.scrollTop = 0
+    const measured = listRef.current?.clientHeight ?? 0
+    setViewportHeight(measured > 0 ? measured : FALLBACK_VIEWPORT_HEIGHT)
+  }, [open])
+
+  const total = messages.length
+  const range = useMemo(() => {
+    if (total === 0) return { start: 0, end: 0 }
+    const firstVisible = Math.floor(Math.max(0, scrollTop) / MESSAGE_NAV_ROW_HEIGHT)
+    const visibleRows = Math.ceil(viewportHeight / MESSAGE_NAV_ROW_HEIGHT)
+    const start = Math.max(0, firstVisible - OVERSCAN_ROWS)
+    const end = Math.min(total, firstVisible + visibleRows + OVERSCAN_ROWS)
+    return { start, end }
+  }, [total, scrollTop, viewportHeight])
+
+  // 只对可见行计算摘要（CLI 长消息全文 replace 很贵）。
+  const rows = useMemo(() => {
+    const list: Array<{ index: number; id: string; full: string; role: ChatMessage['role'] }> = []
+    for (let index = range.start; index < range.end; index += 1) {
+      const message = messages[index]
+      if (!message) continue
+      list.push({ index, id: message.id, full: excerptOf(message), role: message.role })
+    }
+    return list
+  }, [messages, range.start, range.end])
+
   if (!enabled || messages.length <= minCount) return null
 
   function jump(id: string): void {
@@ -107,19 +149,49 @@ export function MessageNav({
     onJump(id)
   }
 
+  /** 滚到某一行并聚焦它（虚拟化后目标行可能尚未挂载）。 */
+  function focusRow(index: number): void {
+    const clamped = Math.min(Math.max(index, 0), total - 1)
+    if (clamped < 0) return
+    activeIndexRef.current = clamped
+    const list = listRef.current
+    if (list) {
+      const top = clamped * MESSAGE_NAV_ROW_HEIGHT
+      const bottom = top + MESSAGE_NAV_ROW_HEIGHT
+      const viewTop = list.scrollTop
+      const viewBottom = viewTop + (list.clientHeight || viewportHeight)
+      if (top < viewTop) {
+        list.scrollTop = top
+        setScrollTop(top)
+      } else if (bottom > viewBottom) {
+        const next = bottom - (list.clientHeight || viewportHeight)
+        list.scrollTop = next
+        setScrollTop(next)
+      }
+    }
+    window.requestAnimationFrame(() => {
+      const target = listRef.current?.querySelector<HTMLButtonElement>(
+        `[data-nav-index="${clamped}"]`,
+      )
+      target?.focus()
+    })
+  }
+
   /** 在列表里移动焦点：列表本身就是按钮序列，Tab 之外的键只在打开时补。 */
   function moveFocus(step: 1 | -1 | 'first' | 'last'): void {
-    const list = listRef.current
-    if (!list) return
-    const items = Array.from(list.querySelectorAll<HTMLButtonElement>('button'))
-    if (items.length === 0) return
-    const current = items.findIndex((item) => item === document.activeElement)
+    if (total <= 0) return
+    let current = activeIndexRef.current
+    const focused = document.activeElement
+    if (focused instanceof HTMLElement) {
+      const raw = focused.getAttribute('data-nav-index')
+      if (raw !== null && Number.isFinite(Number(raw))) current = Number(raw)
+    }
     let next: number
     if (step === 'first') next = 0
-    else if (step === 'last') next = items.length - 1
-    else if (current === -1) next = step === 1 ? 0 : items.length - 1
+    else if (step === 'last') next = total - 1
+    else if (current < 0) next = step === 1 ? 0 : total - 1
     else next = current + step
-    items[Math.min(Math.max(next, 0), items.length - 1)]?.focus()
+    focusRow(next)
   }
 
   return (
@@ -186,6 +258,13 @@ export function MessageNav({
           <ul
             className="message-nav-list"
             ref={listRef}
+            style={{
+              height: total * MESSAGE_NAV_ROW_HEIGHT + 8,
+              maxHeight: 'min(56vh, 480px)',
+              position: 'relative',
+              overflowY: 'auto',
+            }}
+            onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
             onKeyDown={(event) => {
               if (event.key === 'ArrowDown') {
                 event.preventDefault()
@@ -202,25 +281,33 @@ export function MessageNav({
               }
             }}
           >
-            {messages.map((message, index) => {
-              const full = excerptOf(message)
-              return (
-                <li key={message.id}>
-                  <button
-                    type="button"
-                    className={`message-nav-item is-${message.role}`}
-                    title={full}
-                    onClick={() => jump(message.id)}
-                  >
-                    <span className="message-nav-index" aria-hidden="true">
-                      {index + 1}
-                    </span>
-                    <span className="message-nav-role">{message.role === 'user' ? '你' : 'Nioma'}</span>
-                    <span className="message-nav-text">{clip(full)}</span>
-                  </button>
-                </li>
-              )
-            })}
+            {rows.map(({ index, id, full, role }) => (
+              <li
+                key={id}
+                style={{
+                  position: 'absolute',
+                  top: 4 + index * MESSAGE_NAV_ROW_HEIGHT,
+                  left: 4,
+                  right: 4,
+                  height: MESSAGE_NAV_ROW_HEIGHT,
+                }}
+              >
+                <button
+                  type="button"
+                  className={`message-nav-item is-${role}`}
+                  data-nav-index={index}
+                  title={full}
+                  style={{ height: MESSAGE_NAV_ROW_HEIGHT }}
+                  onClick={() => jump(id)}
+                >
+                  <span className="message-nav-index" aria-hidden="true">
+                    {index + 1}
+                  </span>
+                  <span className="message-nav-role">{role === 'user' ? '你' : 'Nioma'}</span>
+                  <span className="message-nav-text">{clip(full)}</span>
+                </button>
+              </li>
+            ))}
           </ul>
         </div>
       ) : null}

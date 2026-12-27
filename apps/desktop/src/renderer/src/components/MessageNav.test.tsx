@@ -107,6 +107,25 @@ describe('MessageNav', () => {
     expect(document.activeElement).toBe(trigger)
   })
 
+  it('5000 条消息只挂载视口附近的行，滚动后按需切换（第十五轮）', async () => {
+    render(<MessageNav messages={manyMessages(5000)} enabled minCount={10} onJump={() => undefined} />)
+    const trigger = screen.getByRole('button', { name: /消息导航（共 5000 条）/ })
+    fireEvent.pointerOver(trigger, { relatedTarget: document.body })
+    const panel = document.querySelector('.message-nav-panel')!
+    const mountedRows = panel.querySelectorAll('.message-nav-item')
+    expect(mountedRows.length).toBeGreaterThan(0)
+    expect(mountedRows.length).toBeLessThanOrEqual(40)
+    // 初始只挂载靠近顶部的行。
+    expect(panel.textContent).toContain('第 1 条')
+    expect(panel.textContent).not.toContain('第 2500 条')
+    const list = panel.querySelector('.message-nav-list') as HTMLUListElement
+    list.scrollTop = 32 * 2500
+    fireEvent.scroll(list)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(panel.textContent).toContain('回复 2500')
+    expect(panel.querySelectorAll('.message-nav-item').length).toBeLessThanOrEqual(40)
+  })
+
   it('正文为空时用可辨识的标签占位', () => {
     const messages = [
       ...manyMessages(10),

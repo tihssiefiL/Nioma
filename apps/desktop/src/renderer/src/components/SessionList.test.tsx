@@ -323,3 +323,33 @@ describe('SessionList · 父子层级（树线与分组）', () => {
     expect(row.querySelector('.session-group-divider')).toBeNull()
   })
 })
+
+
+describe('SessionList · 大量会话虚拟化（第十五轮）', () => {
+  it('1000 个会话只挂载视口附近的行，滚动后可定位到后面的会话', async () => {
+    const many = Array.from({ length: 1000 }, (_, index) =>
+      session({
+        id: `bulk-${index}`,
+        title: `批量会话 ${index}`,
+        mode: 'agent',
+        scope: 'general',
+        updatedAt: NOW - index * 1000,
+        createdAt: NOW - index * 1000,
+      }),
+    )
+    installBridge(many)
+    const store = getDefaultStore()
+    store.set(modeAtom, 'chat')
+    const { container } = render(<SessionList />)
+    await waitFor(() => expect(container.querySelectorAll('.project-list > li').length).toBeGreaterThan(0))
+    const mounted = container.querySelectorAll('.project-list > li')
+    expect(mounted.length).toBeLessThanOrEqual(60)
+    expect(container.textContent).toContain('批量会话 0')
+    expect(container.textContent).not.toContain('批量会话 500')
+    const scroller = container.querySelector('.session-groups') as HTMLDivElement
+    scroller.scrollTop = 46 * 500
+    fireEvent.scroll(scroller)
+    await waitFor(() => expect(container.textContent).toContain('批量会话 500'))
+    expect(container.querySelectorAll('.project-list > li').length).toBeLessThanOrEqual(60)
+  })
+})

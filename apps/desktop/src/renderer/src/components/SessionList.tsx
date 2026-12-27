@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai'
 import { collectChildSessionIds, sessionScopeOf, type SessionInfo } from '@nioma/protocol'
 import { activeProjectIdAtom, addProjectAtom, projectsAtom } from '../atoms/project-atoms'
@@ -45,6 +45,11 @@ import { AnalysisStartModal } from './AnalysisStartModal'
 import { RenameDialog } from './RenameDialog'
 import { ArchiveNotice, type ArchiveNoticeData } from './ArchiveNotice'
 import { useDismissLayer } from '../ui/hooks'
+
+/** 超过该行数启用行级虚拟化（小列表保持原有完整 DOM 与交互）。 */
+export const VIRTUAL_SESSION_THRESHOLD = 150
+/** 虚拟行的统一高度（px）：与 `.project-item` 两行布局匹配。 */
+export const SESSION_ROW_HEIGHT = 46
 
 /** 单个分析会话的任务进度与最新时间；由 SessionList 顶层统一拉取。 */
 interface AnalysisSessionMeta {
@@ -140,6 +145,9 @@ export function SessionList(): React.JSX.Element {
   const activeProject = projects.find((item) => item.id === activeProjectId) ?? null
   /** 是否在“归档视图”：归档列表铺满整个会话区，带返回入口。 */
   const [archiveView, setArchiveView] = useState(false)
+  /** 侧栏会话滚动容器状态（虚拟化窗口计算用）。 */
+  const listScrollRef = useRef<HTMLDivElement | null>(null)
+  const [listScroll, setListScroll] = useState({ top: 0, height: 0 })
   const [analysisOpen, setAnalysisOpen] = useAtom(analysisStartOpenAtom)
   /**
    * 刚刚发生的归档操作，在列表顶部留一条说明。
@@ -190,6 +198,36 @@ export function SessionList(): React.JSX.Element {
     { mode, projectId: activeProjectId },
     now,
   )
+
+  // 侧栏滚动只更新窗口起止（rAF 节流），不触发整棵侧栏的重排。
+  useEffect(() => {
+    const element = listScrollRef.current
+    if (!element) return
+    let frame = 0
+    const update = (): void => {
+      if (frame) return
+      frame = window.requestAnimationFrame(() => {
+        frame = 0
+        setListScroll((current) => {
+          const next = { top: element.scrollTop, height: element.clientHeight }
+          return current.top === next.top && current.height === next.height ? current : next
+        })
+      })
+    }
+    update()
+    element.addEventListener('scroll', update, { passive: true })
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(update)
+      observer.observe(element)
+    }
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame)
+      element.removeEventListener('scroll', update)
+      observer?.disconnect()
+    }
+  }, [archiveView, visible.length, recent.length, archivedList.length])
+
 
   async function refresh(): Promise<void> {
     try {
@@ -572,6 +610,15 @@ export function SessionList(): React.JSX.Element {
   /** 一组会话行（调用方已决定它属于哪段）：子会话折叠与行视觉一致。 */
   function renderList(list: SessionInfo[], inArchive: boolean): React.JSX.Element {
     const rows = visibleRows(list)
+    const virtual = rows.length > VIRTUAL_SESSION_THRESHOLD
+    const viewportHeight = listScroll.height || 640
+    const scrollTop = Math.max(0, listScroll.top - (mode === 'agent' ? 24 : 0))
+    const windowStart = virtual
+      ? Math.max(0, Math.floor(scrollTop / SESSION_ROW_HEIGHT) - 8)
+      : 0
+    const windowEnd = virtual
+      ? Math.min(rows.length, Math.ceil((scrollTop + viewportHeight) / SESSION_ROW_HEIGHT) + 8)
+      : rows.length
     // 组内连接：子会话行紧跟父行（nestChildren 保证顺序）。只给同一组里的
     // 子会话画树线，孤立子项（父行不在本段）不跨组连线。
     const connectedChildIds = new Set<string>()
@@ -600,15 +647,38 @@ export function SessionList(): React.JSX.Element {
       groupLastIds.add(last.id)
     }
 
+    const renderedRows = virtual ? rows.slice(windowStart, windowEnd) : rows
     return (
-      <ul className="project-list">
-        {rows.map((session) => {
+      <ul
+        className="project-list"
+        style={
+          virtual
+            ? { position: 'relative', height: rows.length * SESSION_ROW_HEIGHT, overflow: 'visible' }
+            : undefined
+        }
+      >
+        {renderedRows.map((session, offset) => {
+          const index = virtual ? windowStart + offset : offset
           const classes = [rowClassName(session)]
           if (connectedChildIds.has(session.id)) classes.push('tree-child')
           if (lastChildIds.has(session.id)) classes.push('is-last-child')
           if (groupLastIds.has(session.id)) classes.push('group-last')
           return (
-            <li key={session.id} className={classes.join(' ')}>
+            <li
+              key={session.id}
+              className={classes.join(' ')}
+              style={
+                virtual
+                  ? {
+                      position: 'absolute',
+                      top: index * SESSION_ROW_HEIGHT,
+                      left: 0,
+                      right: 0,
+                      height: SESSION_ROW_HEIGHT - 2,
+                    }
+                  : undefined
+              }
+            >
               {renderRowContent(session, inArchive)}
               {/* 有子会话的组只画一条更清楚的底部分割线。 */}
               {groupLastIds.has(session.id) ? (
@@ -695,7 +765,7 @@ export function SessionList(): React.JSX.Element {
             </button>
             <span className="muted archive-view-count">已归档对话 · {archivedList.length}</span>
           </div>
-          <div className="session-groups">
+          <div className="session-groups" ref={listScrollRef}>
             {archivedList.length === 0 ? (
               <p className="muted projects-empty">暂无已归档对话。</p>
             ) : (
@@ -724,7 +794,7 @@ export function SessionList(): React.JSX.Element {
           ) : null}
         </div>
       ) : (
-        <div className="session-groups">
+        <div className="session-groups" ref={listScrollRef}>
           {recent.length === 0 ? (
             <p className="muted projects-empty">
               {archivedList.length > 0
