@@ -835,7 +835,11 @@ app.whenReady().then(() => {
     limit: 2048,
     byteLimit: 4 * 1024 * 1024,
     spoolPath: join(app.getPath('userData'), 'runtime-event-spool', 'events.jsonl'),
+    // 生产用异步批量落盘，避免每条溢出事件同步写盘；读取分块进行。
+    writeMode: 'async',
   })
+  // 启动时清理旧进程遗留 spool（同进程重建的队列仍可读回），避免旧事件误投递。
+  agentEvents.purgeStaleSpool()
   ipcMain.handle(AGENT_IPC.QUEUE_STATS, () => agentEvents.statsSnapshot())
   ipcMain.handle(AGENT_IPC.RESOURCES, () => runtime.getResources())
   /**
@@ -1810,7 +1814,7 @@ app.whenReady().then(() => {
     channelService,
     projectStore,
     runtime,
-    () => agentEvents.drain(),
+    (ackBatchId, clientId) => agentEvents.pollAsync(ackBatchId, clientId),
     sessionLog,
     memoryStore,
     skillStore,

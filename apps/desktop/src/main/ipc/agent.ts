@@ -16,6 +16,7 @@ import type {
   McpRunPlan,
   SelectedElementRequest,
   RuntimeEvent,
+  RuntimeEventPollResult,
 } from '@nioma/protocol'
 import type { AgentRuntimeClient } from '../runtime/agent-runtime-client'
 import { projectGrants, deriveSessionTitle, ProjectSessionStore } from '../services/project-session-store'
@@ -98,7 +99,7 @@ export function registerAgentIpc(
   service: ChannelService,
   store: ProjectSessionStore,
   runtime: AgentRuntimeClient,
-  drainEvents: () => RuntimeEvent[],
+  drainEvents: (ackBatchId?: number, clientId?: string) => RuntimeEvent[] | RuntimeEventPollResult | Promise<RuntimeEvent[] | RuntimeEventPollResult>,
   sessionLog: SessionLog,
   memoryStore: MemoryStore,
   skillStore: SkillStore,
@@ -640,7 +641,18 @@ export function registerAgentIpc(
     }
     return interactions.activate(interactionId)
   })
-  ipcMain.handle(AGENT_IPC.POLL, () => drainEvents())
+  ipcMain.handle(
+    AGENT_IPC.POLL,
+    async (_event, ackBatchId: unknown, clientId: unknown): Promise<RuntimeEventPollResult> => {
+      const ack = typeof ackBatchId === 'number' && Number.isSafeInteger(ackBatchId) && ackBatchId >= 0
+        ? ackBatchId
+        : undefined
+      const client = typeof clientId === 'string' && clientId ? clientId : undefined
+      const result = await drainEvents(ack, client)
+      if (Array.isArray(result)) return { batchId: 0, events: result }
+      return result
+    },
+  )
 
   // 渲染层刷新后的恢复：轮询队列是一次性消费的，刷新前已拖走的事件无法
   // 重放；而会话日志对进行中的轮次只有 turn/start。这里把累计快照作为

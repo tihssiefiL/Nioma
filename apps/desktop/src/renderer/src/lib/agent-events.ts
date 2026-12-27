@@ -1,4 +1,4 @@
-import type { RuntimeEvent } from '@nioma/protocol'
+import type { RuntimeEvent, RuntimeEventPollResult } from '@nioma/protocol'
 
 type Listener = (event: RuntimeEvent) => void
 type BatchListener = (events: RuntimeEvent[]) => void
@@ -53,9 +53,26 @@ export interface AgentEventPollerStats {
   inFlight: boolean
   lastPollMs: number
   maxPollMs: number
+  /** 确认过的交付批次数量（ack/cursor 协议）。 */
+  ackedBatches: number
+  /** 主进程重放同一批次的次数。 */
+  replayedBatches: number
+  /** 批次监听器抛错导致未确认、等待重试的次数。 */
+  failedDispatches: number
+  /** 已确认的应用批次游标（最近一次成功应用的 batchId）。 */
+  appliedBatchId: number | null
 }
 
-export type AgentEventSource = { poll: () => Promise<RuntimeEvent[]> }
+export interface AgentEventPollRequest {
+  ackBatchId?: number
+  clientId?: string
+}
+
+export type AgentEventSource = {
+  poll: (
+    request?: AgentEventPollRequest,
+  ) => Promise<RuntimeEvent[] | RuntimeEventPollResult>
+}
 
 /**
  * 事件轮询器：单飞（同一时刻最多一个 poll 在途）、顺序消费、防过期回调。
@@ -75,6 +92,14 @@ export class AgentEventPoller {
   private generation = 0
   private disposed = false
   private deferred: RuntimeEvent[] = []
+  /** 每个页面生命周期唯一的 clientId：页面刷新后新 clientId 让主进程作废旧 inflight。 */
+  private readonly clientId: string =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `client-${Math.random().toString(36).slice(2)}-${Date.now()}`
+  /** 最近一次成功收到并应用的批次号；下一次 poll 携带它作为确认。 */
+  private ackBatchId: number | null = null
+  private lastAppliedBatchId: number | null = null
   private readonly intervalMs: number
   private readonly minDelayMs: number
   private statsState: AgentEventPollerStats = {
@@ -89,6 +114,10 @@ export class AgentEventPoller {
     inFlight: false,
     lastPollMs: 0,
     maxPollMs: 0,
+    ackedBatches: 0,
+    replayedBatches: 0,
+    failedDispatches: 0,
+    appliedBatchId: null,
   }
 
   constructor(
@@ -197,8 +226,19 @@ export class AgentEventPoller {
     const generation = this.generation
     const startedAt = performance.now()
     let events: RuntimeEvent[] | null = null
+    let batchId: number | null = null
+    let replayed = false
     try {
-      events = await this.source.poll()
+      const request: AgentEventPollRequest = { clientId: this.clientId }
+      if (this.ackBatchId !== null) request.ackBatchId = this.ackBatchId
+      const result = await this.source.poll(request)
+      if (Array.isArray(result)) {
+        events = result
+      } else {
+        events = result.events
+        batchId = typeof result.batchId === 'number' ? result.batchId : null
+        replayed = result.replay === true
+      }
     } catch {
       this.statsState.failedPolls += 1
     }
@@ -212,16 +252,40 @@ export class AgentEventPoller {
     if (events && events.length > 0) {
       this.statsState.polls += 1
       this.statsState.eventsReceived += events.length
-      if (generation !== this.generation) {
+      if (replayed) this.statsState.replayedBatches += 1
+      // 同一批次被重放且已成功应用过：只确认，不重复应用（幂等）。
+      if (batchId !== null && batchId > 0 && batchId === this.lastAppliedBatchId) {
+        this.ackBatchId = batchId
+        this.statsState.ackedBatches += 1
+      } else if (generation !== this.generation) {
         // 订阅已退订或发生代际变化：不回调旧监听器，合并暂存等待新订阅者。
         this.statsState.staleResponses += 1
         this.deferred = coalesceRuntimeEvents([...this.deferred, ...events])
         this.statsState.deferredEvents = this.deferred.length
+        if (batchId !== null && batchId > 0) {
+          this.ackBatchId = batchId
+          this.lastAppliedBatchId = batchId
+        }
       } else if (this.listeners.size + this.batchListeners.size > 0) {
-        this.dispatch(events)
+        const ok = this.dispatch(events)
+        if (ok) {
+          if (batchId !== null && batchId > 0) {
+            this.ackBatchId = batchId
+            this.lastAppliedBatchId = batchId
+            this.statsState.appliedBatchId = batchId
+            this.statsState.ackedBatches += 1
+          }
+        } else {
+          // 应用失败：不推进确认游标，主进程下次 poll 会重放同一批次。
+          this.statsState.failedDispatches += 1
+        }
       } else {
         this.deferred = coalesceRuntimeEvents([...this.deferred, ...events])
         this.statsState.deferredEvents = this.deferred.length
+        if (batchId !== null && batchId > 0) {
+          this.ackBatchId = batchId
+          this.lastAppliedBatchId = batchId
+        }
       }
     } else if (events) {
       this.statsState.polls += 1
@@ -236,33 +300,40 @@ export class AgentEventPoller {
     this.schedule(this.intervalMs)
   }
 
-  private dispatch(raw: readonly RuntimeEvent[]): void {
+  /** 分发给批次监听器与事件监听器；批次监听器抛错返回 false 以触发可靠重试。 */
+  private dispatch(raw: readonly RuntimeEvent[]): boolean {
     if (this.listeners.size + this.batchListeners.size === 0) {
       this.deferred = coalesceRuntimeEvents([...this.deferred, ...raw])
       this.statsState.deferredEvents = this.deferred.length
-      return
+      return true
     }
     const merged = coalesceRuntimeEvents(raw)
-    this.statsState.batches += 1
-    this.statsState.eventsDispatched += merged.length
+    let ok = true
     for (const batch of [...this.batchListeners]) {
       if (!this.batchListeners.has(batch)) continue
       try {
         batch(merged)
       } catch {
-        /* 单个订阅者失败不影响其他监听器 */
+        // 主状态应用失败：标记未确认，让主进程重放该批次；其它监听器本轮不派发，
+        // 避免同批次被应用一半、重试时重复展示文本或重复触发审批。
+        ok = false
+        break
       }
     }
+    if (!ok) return false
+    this.statsState.batches += 1
+    this.statsState.eventsDispatched += merged.length
     for (const event of merged) {
       for (const item of [...this.listeners]) {
         if (!this.listeners.has(item)) continue
         try {
           item(event)
         } catch {
-          /* 同上 */
+          /* 单个展示侧监听器失败不回滚已确认的批次状态 */
         }
       }
     }
+    return true
   }
 }
 
@@ -274,11 +345,11 @@ let resumeListenersAttached = false
 function poller(): AgentEventPoller {
   if (!defaultPoller) {
     defaultPoller = new AgentEventPoller({
-      poll: () => {
+      poll: (request) => {
         if (typeof window === 'undefined' || !window.nioma?.agent?.poll) {
           return Promise.resolve([])
         }
-        return window.nioma.agent.poll()
+        return window.nioma.agent.poll(request?.ackBatchId, request?.clientId)
       },
     })
   }

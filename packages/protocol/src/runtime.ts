@@ -602,6 +602,34 @@ export interface RuntimeEventQueueStats {
   drainCalls: number
   totalDrained: number
   maxDrainBatch: number
+  /** 已交付未确认的事件数（ack/cursor 协议）。 */
+  inflightEvents: number
+  /** 已确认消费的事件数。 */
+  ackedEvents: number
+  /** 未确认而重放同一批次的次数。 */
+  replayedBatches: number
+  /** 页面生命周期切换作废的旧 inflight 事件数。 */
+  staleInflightDiscarded: number
+  spoolReadFailures: number
+  spoolWriteFailures: number
+  corruptSpoolLines: number
+  incompleteSpoolLines: number
+  staleSpoolEvents: number
+  diskCapReached: boolean
+  degradedDroppedEvents: number
+  memorySpillBytes: number
+  degraded: boolean
+  degradedReason: string
+}
+
+/** poll 批次的交付信封：batchId 用于确认已收到并应用。 */
+export interface RuntimeEventPollResult {
+  batchId: number
+  events: RuntimeEvent[]
+  replay?: boolean
+  blocked?: boolean
+  /** 旧渲染生命周期的迟到请求：已忽略，不影响新生命周期 inflight。 */
+  staleClient?: boolean
 }
 
 /**

@@ -417,7 +417,11 @@ const api = {
       ipcRenderer.invoke(AGENT_IPC.CONTEXT, sessionId),
     compact: (sessionId: string): Promise<{ accepted: boolean }> =>
       ipcRenderer.invoke(AGENT_IPC.COMPACT, sessionId),
-    poll: (): Promise<RuntimeEvent[]> => ipcRenderer.invoke(AGENT_IPC.POLL),
+    poll: (
+      ackBatchId?: number,
+      clientId?: string,
+    ): Promise<import('@nioma/protocol').RuntimeEventPollResult> =>
+      ipcRenderer.invoke(AGENT_IPC.POLL, ackBatchId, clientId),
     /** 运行时事件队列统计（不消费事件，只读诊断/基准）。 */
     queueStats: (): Promise<import('@nioma/protocol').RuntimeEventQueueStats> =>
       ipcRenderer.invoke(AGENT_IPC.QUEUE_STATS),

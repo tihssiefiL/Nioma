@@ -256,7 +256,10 @@ declare global {
         context(sessionId: string): Promise<{ context?: ContextUsage }>
         /** Ask the runtime to compact this session's history now. */
         compact(sessionId: string): Promise<{ accepted: boolean }>
-        poll(): Promise<RuntimeEvent[]>
+        poll(
+          ackBatchId?: number,
+          clientId?: string,
+        ): Promise<import('@nioma/protocol').RuntimeEventPollResult>
         /** 运行时事件队列统计（诊断/基准）：只读，不消费事件。 */
         queueStats(): Promise<import('@nioma/protocol').RuntimeEventQueueStats>
         /** Agent utilityProcess 资源与堆内存（诊断/基准）。 */

@@ -161,6 +161,99 @@ describe('AgentEventPoller 单飞轮询与恢复', () => {
     unsubscribe()
     poller.dispose()
   })
+
+  it('交付信封：成功应用后携带 ack 游标；重放同一批次不重复应用（ack/重试幂等）', async () => {
+    const requests: Array<{ ackBatchId?: number; clientId?: string }> = []
+    const responses: Array<{ batchId: number; events: RuntimeEvent[]; replay?: boolean }> = [
+      { batchId: 1, events: [delta('s1', 'r1', 'once')] },
+      // 模拟「确认请求未到达主进程」：再次返回同一批次 1（重放）。
+      { batchId: 1, events: [delta('s1', 'r1', 'once')], replay: true },
+      { batchId: 2, events: [delta('s1', 'r1', '-twice')] },
+      { batchId: 2, events: [] },
+    ]
+    const source = {
+      poll: async (request?: { ackBatchId?: number; clientId?: string }) => {
+        requests.push(request ?? {})
+        const item = responses.shift()
+        return item ?? { batchId: 2, events: [] }
+      },
+    }
+    const poller = new AgentEventPoller(source, { intervalMs: 5 })
+    const received: string[] = []
+    const unsubscribe = poller.subscribe((event) => {
+      if (event.type === 'run.delta') received.push(event.delta.text)
+    })
+    await wait(100)
+    expect(received).toEqual(['once', '-twice'])
+    expect(requests[0]?.ackBatchId).toBeUndefined()
+    expect(requests[0]?.clientId).toBeTruthy()
+    expect(requests[1]?.ackBatchId).toBe(1)
+    expect(requests[1]?.clientId).toBe(requests[0]?.clientId)
+    expect(requests[2]?.ackBatchId).toBe(1)
+    expect(requests[3]?.ackBatchId).toBe(2)
+    const stats = poller.stats()
+    expect(stats.replayedBatches).toBeGreaterThanOrEqual(1)
+    expect(stats.failedDispatches).toBe(0)
+    expect(stats.appliedBatchId).toBe(2)
+    unsubscribe()
+    poller.dispose()
+  })
+
+  it('应用失败（批次监听器抛错）不推进 ack，后续重试同一批次成功（可靠重试）', async () => {
+    const requests: Array<{ ackBatchId?: number; clientId?: string }> = []
+    let attempts = 0
+    const source = {
+      poll: async (request?: { ackBatchId?: number; clientId?: string }) => {
+        requests.push(request ?? {})
+        // 在 ack 到达前一直重放批次 7；ack=7 后返回空。
+        if (request?.ackBatchId === 7) return { batchId: 7, events: [] }
+        attempts += 1
+        return { batchId: 7, events: [delta('s1', 'r1', 'retry-me')] }
+      },
+    }
+    const poller = new AgentEventPoller(source, { intervalMs: 5 })
+    let shouldFail = true
+    const applied: string[] = []
+    const unsubscribe = poller.subscribeBatches((events) => {
+      if (shouldFail) {
+        shouldFail = false
+        throw new Error('renderer apply failed')
+      }
+      for (const event of events) if (event.type === 'run.delta') applied.push(event.delta.text)
+    })
+    await wait(100)
+    expect(applied).toEqual(['retry-me'])
+    expect(attempts).toBeGreaterThanOrEqual(2)
+    expect(requests[1]?.ackBatchId).toBeUndefined()
+    const stats = poller.stats()
+    expect(stats.failedDispatches).toBe(1)
+    expect(stats.appliedBatchId).toBe(7)
+    unsubscribe()
+    poller.dispose()
+  })
+
+  it('页面生命周期 clientId 每个 Poller 唯一；旧生命周期确认不混入新生命周期', async () => {
+    const clients: Array<string | undefined> = []
+    const makeSource = () => ({
+      poll: async (request?: { ackBatchId?: number; clientId?: string }) => {
+        clients.push(request?.clientId)
+        return { batchId: 1, events: [] }
+      },
+    })
+    const p1 = new AgentEventPoller(makeSource(), { intervalMs: 5 })
+    const u1 = p1.subscribe(() => undefined)
+    await wait(30)
+    p1.dispose()
+    u1()
+    const p2 = new AgentEventPoller(makeSource(), { intervalMs: 5 })
+    const u2 = p2.subscribe(() => undefined)
+    await wait(30)
+    p2.dispose()
+    u2()
+    expect(clients.length).toBeGreaterThanOrEqual(2)
+    expect(clients[0]).toBeTruthy()
+    expect(clients[0]).not.toBe(clients[clients.length - 1])
+  })
 })
 
 describe('coalesceRuntimeEvents 批次合并', () => {

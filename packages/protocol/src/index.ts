@@ -645,6 +645,7 @@ export type {
 export type {
   ContextUsage,
   RuntimeEvent,
+  RuntimeEventPollResult,
   RuntimeEventQueueStats,
   RuntimeExecutionRecordMessage,
   RuntimeMethod,
