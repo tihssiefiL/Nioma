@@ -861,6 +861,10 @@ app.whenReady().then(() => {
   const shellHistory = new ShellHistoryStore()
   // 退出前把防抖中的输出刷出去：最后几百毫秒的日志不该丢。
   app.on('will-quit', () => shellHistory.dispose())
+  // 退出时收尾事件队列：丢弃未落盘缓冲并清理 spool 文件，不遗留半截明文事件。
+  app.on('will-quit', () => {
+    void agentEvents.dispose()
+  })
   /**
    * 可见页面：渲染层挖洞报矩形，主进程把原生 WebContentsView 贴上去。
    *

@@ -40,6 +40,14 @@ import type { RuntimeEvent, RuntimeEventQueueStats } from '@nioma/protocol'
  * - poll(ack) 消费确认：取出的批次保存在 inflight，渲染层确认后才释放；
  *   确认前重试返回同一批次（同一 batchId）；页面生命周期（clientId）变化时
  *   旧 inflight 作废并计数，旧确认不会误清理新生命周期事件。
+ * - 一致性边界（第十六轮）：每次 poll/drain 开始时先取「水位」（当前全局序号）
+ *   并把活动队列（entries / memorySpill / 待写缓冲）整体切换为快照，之后生产的
+ *   事件进入全新的活动队列，只能被后续 poll 取走。spool 文件操作（追加、读取、
+ *   截断）经同一条串行链排队；读取只消费水位以内的前缀行，水位之后的记录留在
+ *   文件中。因此消费期间继续生产不会让较晚事件越过较早事件，也不会出现
+ *   「异步写盘未完成时读空」造成的顺序反转。
+ * - 批次确认记录有界：nextBatchId 单调递增，确认/作废只推进单调游标并保留
+ *   最近少量批次号用于诊断与幂等，不再无界累积已确认批次集合。
  */
 
 export type RuntimeEventReliability = 'critical' | 'delta' | 'snapshot'
@@ -130,6 +138,8 @@ let globalOrder = 1
 export const RUNTIME_EVENT_SPOOL_BOOT_ID = randomUUID()
 /** 无序号旧格式 spool 行的基准序号（排在正常序号之前，保持文件内顺序）。 */
 const LEGACY_ORDER_BASE = -1_000_000_000
+/** 已确认批次号的有界保留数量（只用于诊断与幂等；分配本身单调递增）。 */
+const MAX_RETAINED_BATCH_IDS = 128
 
 function eventText(event: RuntimeEvent): string | null {
   if (event.type === 'run.delta') return event.delta.text
@@ -168,6 +178,17 @@ interface PendingLine {
   event: RuntimeEvent
 }
 
+/**
+ * 一次 poll/drain 的一致性边界：水位以内、已从活动队列切出的数据。
+ * 快照之后新生产的事件留在新的活动队列中，只能被后续 poll 取走。
+ */
+interface QueueSnapshot {
+  watermark: number
+  entries: Entry[]
+  memorySpill: OrderedEvent[]
+  pendingLines: PendingLine[]
+}
+
 export class RuntimeEventQueue {
   private entries: Entry[] = []
   private readonly lastBySession = new Map<string, Entry>()
@@ -188,8 +209,12 @@ export class RuntimeEventQueue {
   /** 异步模式下待写入 spool 的行。 */
   private pendingLines: PendingLine[] = []
   private pendingBytes = 0
-  private flushChain: Promise<void> = Promise.resolve()
+  /** 串行化 spool 文件的追加、读取与截断，避免读写互相踩踏。 */
+  private spoolChain: Promise<void> = Promise.resolve()
   private flushScheduled = false
+  /** pollAsync / drainAsync 串行队列：主进程同时到达多个 poll 时按到达顺序处理。 */
+  private pollChain: Promise<void> = Promise.resolve()
+  private disposed = false
   /** 已从 spool 消费的字节偏移（unlink 失败/分段读取时避免重复投递）。 */
   private spoolOffset = 0
   /** 当前 spool 文件已写入的近似字节数（磁盘上限）。 */
@@ -199,7 +224,10 @@ export class RuntimeEventQueue {
   private inflight: { id: number; clientId: string | null; events: RuntimeEvent[] } | null = null
   private nextBatchId = 1
   private lastAckId = 0
-  private completedBatchIds = new Set<number>()
+  private lastCompletedBatchId = 0
+  private completedBatchCount = 0
+  private recentCompletedBatchIds: number[] = []
+  private recentCompletedSet = new Set<number>()
   /** 当前活跃的渲染层生命周期 id（页面刷新/新页面第一次无 ack 轮询时切换）。 */
   private activeClientId: string | null = null
 
@@ -252,6 +280,7 @@ export class RuntimeEventQueue {
   }
 
   push(event: RuntimeEvent): void {
+    if (this.disposed) return
     const reliability = runtimeEventReliability(event)
     this.stats.inputEvents += 1
     if (reliability === 'critical') this.stats.criticalInput += 1
@@ -396,12 +425,22 @@ export class RuntimeEventQueue {
   }
 
   private scheduleFlush(): void {
-    if (this.flushScheduled || this.pendingLines.length === 0) return
+    if (this.disposed || this.flushScheduled || this.pendingLines.length === 0) return
     this.flushScheduled = true
-    this.flushChain = this.flushChain.then(async () => {
+    void this.enqueueSpoolOp(async () => {
       this.flushScheduled = false
       await this.flushAsync()
-    })
+    }).catch(() => undefined)
+  }
+
+  /** 把一次 spool 文件操作排进串行链；前一个操作结束后才开始。 */
+  private enqueueSpoolOp<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.spoolChain.then(op, op)
+    this.spoolChain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
   }
 
   /** 把异步写队列里最旧的一批转到内存溢出缓冲，保持整体内存有界。 */
@@ -419,7 +458,7 @@ export class RuntimeEventQueue {
   }
 
   private async flushAsync(): Promise<void> {
-    if (!this.spoolPath || this.pendingLines.length === 0) return
+    if (!this.spoolPath || this.disposed || this.pendingLines.length === 0) return
     const batch = this.pendingLines
     this.pendingLines = []
     this.pendingBytes = 0
@@ -433,33 +472,6 @@ export class RuntimeEventQueue {
     } catch {
       this.stats.spoolWriteFailures += 1
       // 整批退回内存（保留原顺序），绝不丢事件。
-      for (const item of batch) {
-        this.pushMemorySpill(
-          item.order,
-          item.event,
-          estimateBytes(item.event),
-          runtimeEventReliability(item.event) === 'critical',
-        )
-      }
-    }
-  }
-
-  /** 同步把待写队列刷到磁盘（drain/poll 前调用，保证顺序与完整性）。 */
-  private flushSync(): void {
-    if (!this.spoolPath) return
-    const batch = this.pendingLines
-    if (batch.length === 0) return
-    this.pendingLines = []
-    this.pendingBytes = 0
-    try {
-      this.ensureSpoolDir()
-      const payload = batch.map((item) => item.line).join('')
-      appendFileSync(this.spoolPath, payload, { encoding: 'utf8', mode: 0o600 })
-      this.spoolTouched = true
-      this.diskBytes += Buffer.byteLength(payload, 'utf8')
-      this.restrictFileMode()
-    } catch {
-      this.stats.spoolWriteFailures += 1
       for (const item of batch) {
         this.pushMemorySpill(
           item.order,
@@ -554,64 +566,85 @@ export class RuntimeEventQueue {
   }
 
   // -------------------------------------------------------------------------
-  // Spool 读取（分块 + 按序号归并）
+  // Spool 读取（分块 + 水位前缀消费 + 按序号归并）
   // -------------------------------------------------------------------------
 
-  private parseSpoolLines(lines: string[], incompleteTail: boolean, baseOffset: number): {
-    events: OrderedEvent[]
-    consumedBytes: number
-  } {
+  /**
+   * 解析一段 spool 文本。watermark 非空时只消费序号 ≤ watermark 的前缀行；
+   * 遇到水位之后的记录立即停止，其后的字节原样保留给后续 poll。
+   */
+  private parseSpoolBlock(
+    text: string,
+    baseOffset: number,
+    watermark: number | null,
+  ): { events: OrderedEvent[]; consumedBytes: number } {
     const events: OrderedEvent[] = []
     let consumedBytes = baseOffset
     let legacyIndex = 0
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i]!
+    const lines = text.split('\n')
+    if (!text.endsWith('\n')) {
+      lines.pop()
+      this.stats.incompleteSpoolLines += 1
+    }
+    const limit = watermark ?? Number.POSITIVE_INFINITY
+    for (const line of lines) {
       const lineBytes = Buffer.byteLength(line, 'utf8') + 1
       if (line.trim() === '') {
         consumedBytes += lineBytes
         continue
       }
+      let parsed: Record<string, unknown> | null = null
       try {
-        const parsed = JSON.parse(line) as Record<string, unknown>
-        if (
-          parsed.t === 1 &&
-          typeof parsed.o === 'number' &&
-          typeof parsed.b === 'string' &&
-          parsed.e &&
-          typeof parsed.e === 'object'
-        ) {
-          if (parsed.b !== this.bootId) {
-            // 旧进程遗留事件：不误投递到新实例，安全清理并计数。
-            this.stats.staleSpoolEvents += 1
-            consumedBytes += lineBytes
-            continue
-          }
-          const event = parsed.e as RuntimeEvent
-          events.push({ order: parsed.o, event, bytes: estimateBytes(event) })
-        } else if (parsed.kind === 'event' && typeof parsed.type === 'string') {
-          // 兼容旧格式（无序号）：按文件内顺序排在最前。
-          const event = parsed as unknown as RuntimeEvent
-          events.push({
-            order: LEGACY_ORDER_BASE + legacyIndex++,
-            event,
-            bytes: estimateBytes(event),
-          })
-        } else {
-          this.stats.corruptSpoolLines += 1
-        }
+        const json = JSON.parse(line) as unknown
+        if (json && typeof json === 'object') parsed = json as Record<string, unknown>
       } catch {
-        if (i === lines.length - 1 && incompleteTail) {
-          this.stats.incompleteSpoolLines += 1
-        } else {
-          this.stats.corruptSpoolLines += 1
-        }
+        parsed = null
       }
+      if (parsed === null) {
+        this.stats.corruptSpoolLines += 1
+        consumedBytes += lineBytes
+        continue
+      }
+      if (
+        parsed.t === 1 &&
+        typeof parsed.o === 'number' &&
+        typeof parsed.b === 'string' &&
+        parsed.e &&
+        typeof parsed.e === 'object'
+      ) {
+        if (parsed.b !== this.bootId) {
+          // 旧进程遗留事件：不误投递到新实例，安全清理并计数。
+          this.stats.staleSpoolEvents += 1
+          consumedBytes += lineBytes
+          continue
+        }
+        if (parsed.o > limit) {
+          // 水位之后的事件（本次 poll 开始后才写入磁盘）：保留给后续 poll。
+          break
+        }
+        const event = parsed.e as RuntimeEvent
+        events.push({ order: parsed.o, event, bytes: estimateBytes(event) })
+        consumedBytes += lineBytes
+        continue
+      }
+      if (parsed.kind === 'event' && typeof parsed.type === 'string') {
+        // 兼容旧格式（无序号）：按文件内顺序排在最前。
+        const event = parsed as unknown as RuntimeEvent
+        events.push({
+          order: LEGACY_ORDER_BASE + legacyIndex++,
+          event,
+          bytes: estimateBytes(event),
+        })
+        consumedBytes += lineBytes
+        continue
+      }
+      this.stats.corruptSpoolLines += 1
       consumedBytes += lineBytes
     }
     return { events, consumedBytes }
   }
 
-  private readSpoolSync(): ParsedSpool {
+  private readSpoolSync(watermark: number | null = null): ParsedSpool {
     const empty: ParsedSpool = { events: [], blocked: false, consumedBytes: 0, totalBytes: 0 }
     if (!this.spoolPath || !existsSync(this.spoolPath)) {
       this.spoolOffset = 0
@@ -640,13 +673,10 @@ export class RuntimeEventQueue {
       closeSync(fd)
       fd = null
       const text = Buffer.concat(chunks).toString('utf8')
-      const incompleteTail = !text.endsWith('\n')
-      const lines = text.split('\n')
-      if (incompleteTail) lines.pop()
-      const parsed = this.parseSpoolLines(lines, incompleteTail, this.spoolOffset)
-      // 完整读取并解析后才更新偏移/尝试删除；读取异常不会提前消费。
+      const parsed = this.parseSpoolBlock(text, this.spoolOffset, watermark)
+      // 完整读取并解析后才更新偏移/尝试压缩；读取异常不会提前消费。
       this.spoolOffset = parsed.consumedBytes
-      this.finishSpoolRead(size)
+      this.finishSpoolReadSync(size)
       return {
         events: parsed.events,
         blocked: false,
@@ -666,7 +696,7 @@ export class RuntimeEventQueue {
     }
   }
 
-  private async readSpoolAsync(): Promise<ParsedSpool> {
+  private async readSpoolAsync(watermark: number | null = null): Promise<ParsedSpool> {
     const empty: ParsedSpool = { events: [], blocked: false, consumedBytes: 0, totalBytes: 0 }
     if (!this.spoolPath) return empty
     try {
@@ -676,10 +706,11 @@ export class RuntimeEventQueue {
         return empty
       }
       const handle = await open(this.spoolPath, 'r')
+      let parsed: { events: OrderedEvent[]; consumedBytes: number }
+      let totalRead = 0
       try {
         const chunks: Buffer[] = []
         let position = this.spoolOffset
-        let totalRead = 0
         while (position < info.size) {
           const size = Math.min(READ_CHUNK_BYTES, info.size - position)
           const buffer = Buffer.allocUnsafe(size)
@@ -690,20 +721,17 @@ export class RuntimeEventQueue {
           totalRead += bytesRead
         }
         const text = Buffer.concat(chunks).toString('utf8')
-        const incompleteTail = !text.endsWith('\n')
-        const lines = text.split('\n')
-        if (incompleteTail) lines.pop()
-        const parsed = this.parseSpoolLines(lines, incompleteTail, this.spoolOffset)
-        this.spoolOffset = parsed.consumedBytes
-        await this.finishSpoolReadAsync(info.size)
-        return {
-          events: parsed.events,
-          blocked: false,
-          consumedBytes: parsed.consumedBytes,
-          totalBytes: totalRead,
-        }
+        parsed = this.parseSpoolBlock(text, this.spoolOffset, watermark)
       } finally {
         await handle.close()
+      }
+      this.spoolOffset = parsed.consumedBytes
+      await this.finishSpoolReadAsync(info.size)
+      return {
+        events: parsed.events,
+        blocked: false,
+        consumedBytes: parsed.consumedBytes,
+        totalBytes: totalRead,
       }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code
@@ -741,20 +769,21 @@ export class RuntimeEventQueue {
     }
   }
 
-  private finishSpoolRead(size: number): void {
+  /** 读取后压缩 spool：全部消费则删除；只消费部分时把未消费尾部写回文件。 */
+  private finishSpoolReadSync(size: number): void {
     if (!this.spoolPath) return
     if (this.spoolOffset >= size) {
       this.cleanupSpoolFile()
-    } else {
-      // 只消费了部分：截断已消费内容；失败则保留偏移避免重复投递。
-      try {
-        const content = readFileSync(this.spoolPath)
-        writeFileSync(this.spoolPath, content.subarray(this.spoolOffset), { mode: 0o600 })
-        this.diskBytes = content.length - this.spoolOffset
-        this.spoolOffset = 0
-      } catch {
-        this.diskBytes = Math.max(0, size - this.spoolOffset)
-      }
+      return
+    }
+    if (this.spoolOffset === 0) return
+    try {
+      const content = readFileSync(this.spoolPath)
+      writeFileSync(this.spoolPath, content.subarray(this.spoolOffset), { mode: 0o600 })
+      this.diskBytes = content.length - this.spoolOffset
+      this.spoolOffset = 0
+    } catch {
+      this.diskBytes = Math.max(0, size - this.spoolOffset)
     }
   }
 
@@ -762,30 +791,31 @@ export class RuntimeEventQueue {
     if (!this.spoolPath) return
     if (this.spoolOffset >= size) {
       await this.cleanupSpoolFileAsync()
-    } else {
+      return
+    }
+    if (this.spoolOffset === 0) return
+    try {
+      const handle = await open(this.spoolPath, 'r')
+      let content: Buffer
       try {
-        const handle = await open(this.spoolPath, 'r')
-        let content: Buffer
-        try {
-          const buffer = Buffer.allocUnsafe(size - this.spoolOffset)
-          const { bytesRead } = await handle.read(buffer, 0, buffer.length, this.spoolOffset)
-          content = Buffer.from(buffer.subarray(0, bytesRead))
-        } finally {
-          await handle.close()
-        }
-        await writeFile(this.spoolPath, content, { mode: 0o600 })
-        this.diskBytes = content.length
-        this.spoolOffset = 0
-      } catch {
-        this.diskBytes = Math.max(0, size - this.spoolOffset)
+        const buffer = Buffer.allocUnsafe(size - this.spoolOffset)
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, this.spoolOffset)
+        content = Buffer.from(buffer.subarray(0, bytesRead))
+      } finally {
+        await handle.close()
       }
+      await writeFile(this.spoolPath, content, { mode: 0o600 })
+      this.diskBytes = content.length
+      this.spoolOffset = 0
+    } catch {
+      this.diskBytes = Math.max(0, size - this.spoolOffset)
     }
   }
 
   /** 清理跨进程遗留 spool（启动时调用；同 bootId 的事件保留待投递）。 */
   purgeStaleSpool(): void {
     if (!this.spoolPath || !existsSync(this.spoolPath)) return
-    const result = this.readSpoolSync()
+    const result = this.readSpoolSync(null)
     if (!result.blocked) {
       for (const item of result.events) {
         this.memorySpill.push(item)
@@ -795,38 +825,87 @@ export class RuntimeEventQueue {
     }
   }
 
-  private collectSync(): { events: RuntimeEvent[]; blocked: boolean } {
-    this.flushSync()
-    const parsed = this.readSpoolSync()
-    if (parsed.blocked) return { events: [], blocked: true }
-    return { events: this.mergeOrdered(parsed), blocked: false }
-  }
+  // -------------------------------------------------------------------------
+  // 一致性快照（水位隔离）
+  // -------------------------------------------------------------------------
 
-  private async collectAsync(): Promise<{ events: RuntimeEvent[]; blocked: boolean }> {
-    if (this.writeMode === 'async') {
-      await this.flushChain
-      await this.flushAsync()
-    } else {
-      this.flushSync()
+  /** 同步建立水位并切走当前活动数据；之后入队的事件只能被后续 poll 取走。 */
+  private beginSnapshot(): QueueSnapshot {
+    const snapshot: QueueSnapshot = {
+      watermark: globalOrder - 1,
+      entries: this.entries,
+      memorySpill: this.memorySpill,
+      pendingLines: this.pendingLines,
     }
-    const parsed = await this.readSpoolAsync()
-    if (parsed.blocked) return { events: [], blocked: true }
-    return { events: this.mergeOrdered(parsed), blocked: false }
-  }
-
-  private mergeOrdered(parsed: ParsedSpool): RuntimeEvent[] {
-    const combined: OrderedEvent[] = [...parsed.events, ...this.memorySpill]
-    for (const entry of this.entries) {
-      combined.push({ order: entry.order, event: entry.event, bytes: entry.bytes })
-    }
-    // 全局序号归并：磁盘失败/恢复、内存回退交替后仍等价于入队顺序。
-    combined.sort((a, b) => a.order - b.order)
-    this.memorySpill = []
-    this.memorySpillBytes = 0
     this.entries = []
     this.lastBySession.clear()
     this.totalBytes = 0
+    this.memorySpill = []
+    this.memorySpillBytes = 0
+    this.pendingLines = []
+    this.pendingBytes = 0
+    return snapshot
+  }
+
+  /** 读取失败时把快照原样放回（快照条目在时间上更早，放回队首保持全局顺序）。 */
+  private restoreSnapshot(snapshot: QueueSnapshot): void {
+    if (snapshot.entries.length > 0) {
+      this.entries = [...snapshot.entries, ...this.entries]
+      for (const entry of snapshot.entries) this.totalBytes += entry.bytes
+      this.lastBySession.clear()
+      for (const entry of this.entries) this.lastBySession.set(entry.sessionId, entry)
+    }
+    if (snapshot.memorySpill.length > 0) {
+      this.memorySpill = [...snapshot.memorySpill, ...this.memorySpill]
+      for (const item of snapshot.memorySpill) this.memorySpillBytes += item.bytes
+    }
+    if (snapshot.pendingLines.length > 0) {
+      this.pendingLines = [...snapshot.pendingLines, ...this.pendingLines]
+      for (const item of snapshot.pendingLines) this.pendingBytes += item.bytes
+    }
+  }
+
+  /** 快照内各来源（磁盘前缀、内存回退、活动队列、待写缓冲）按全局序号归并。 */
+  private buildBatch(snapshot: QueueSnapshot, spoolEvents: OrderedEvent[]): RuntimeEvent[] {
+    const combined: OrderedEvent[] = [...spoolEvents, ...snapshot.memorySpill]
+    for (const entry of snapshot.entries) {
+      combined.push({ order: entry.order, event: entry.event, bytes: entry.bytes })
+    }
+    for (const line of snapshot.pendingLines) {
+      combined.push({ order: line.order, event: line.event, bytes: estimateBytes(line.event) })
+    }
+    combined.sort((a, b) => a.order - b.order)
     return combined.map((item) => item.event)
+  }
+
+  private collectSync(): { events: RuntimeEvent[]; blocked: boolean } {
+    const snapshot = this.beginSnapshot()
+    const parsed = this.readSpoolSync(snapshot.watermark)
+    if (parsed.blocked) {
+      this.restoreSnapshot(snapshot)
+      return { events: [], blocked: true }
+    }
+    return { events: this.buildBatch(snapshot, parsed.events), blocked: false }
+  }
+
+  private async collectAsync(): Promise<{ events: RuntimeEvent[]; blocked: boolean }> {
+    const snapshot = this.beginSnapshot()
+    if (this.writeMode === 'sync') {
+      const parsed = this.readSpoolSync(snapshot.watermark)
+      if (parsed.blocked) {
+        this.restoreSnapshot(snapshot)
+        return { events: [], blocked: true }
+      }
+      return { events: this.buildBatch(snapshot, parsed.events), blocked: false }
+    }
+    // 排在前面的写盘操作会先执行完；本次 poll 只消费水位以内的磁盘前缀。
+    // 快照中的待写缓冲直接从内存交付，不必等待也不触发新的磁盘写入。
+    const parsed = await this.enqueueSpoolOp(() => this.readSpoolAsync(snapshot.watermark))
+    if (parsed.blocked) {
+      this.restoreSnapshot(snapshot)
+      return { events: [], blocked: true }
+    }
+    return { events: this.buildBatch(snapshot, parsed.events), blocked: false }
   }
 
   private accountDrained(drained: RuntimeEvent[]): void {
@@ -851,10 +930,22 @@ export class RuntimeEventQueue {
   }
 
   async drainAsync(): Promise<RuntimeEvent[]> {
-    this.stats.drainCalls += 1
-    const { events: drained } = await this.collectAsync()
-    this.accountDrained(drained)
-    return drained
+    return this.runPollExclusive(async () => {
+      this.stats.drainCalls += 1
+      const { events: drained } = await this.collectAsync()
+      this.accountDrained(drained)
+      return drained
+    })
+  }
+
+  /** 串行化异步消费：多个 pollAsync/drainAsync 同时到达时按到达顺序逐个执行。 */
+  private runPollExclusive<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.pollChain.then(task, task)
+    this.pollChain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
   }
 
   /**
@@ -884,6 +975,22 @@ export class RuntimeEventQueue {
     return { stale: false, discardsInflight }
   }
 
+  /**
+   * 记录一个已完成（确认或作废）的批次：单调游标 + 有界近期环。
+   * 内存占用与运行时长无关；重复记录同一批次不增加计数。
+   */
+  private markBatchCompleted(id: number): void {
+    if (id > this.lastCompletedBatchId) this.lastCompletedBatchId = id
+    this.completedBatchCount += 1
+    if (this.recentCompletedSet.has(id)) return
+    this.recentCompletedSet.add(id)
+    this.recentCompletedBatchIds.push(id)
+    while (this.recentCompletedBatchIds.length > MAX_RETAINED_BATCH_IDS) {
+      const evicted = this.recentCompletedBatchIds.shift()
+      if (evicted !== undefined) this.recentCompletedSet.delete(evicted)
+    }
+  }
+
   private settleAck(ackBatchId: number | undefined, clientId: string | undefined): RuntimeEvent[] | null {
     if (this.inflight && ackBatchId === this.inflight.id) {
       // 只接受当前活跃生命周期（或未携带 clientId 的兼容调用）的确认。
@@ -894,7 +1001,7 @@ export class RuntimeEventQueue {
       if (sameClient) {
         this.stats.ackedEvents += this.inflight.events.length
         this.lastAckId = this.inflight.id
-        this.completedBatchIds.add(this.inflight.id)
+        this.markBatchCompleted(this.inflight.id)
         this.inflight = null
       }
     }
@@ -917,7 +1024,7 @@ export class RuntimeEventQueue {
     }
     if (clientState?.discardsInflight && this.inflight) {
       this.stats.staleInflightDiscarded += this.inflight.events.length
-      this.completedBatchIds.add(this.inflight.id)
+      this.markBatchCompleted(this.inflight.id)
       this.inflight = null
     }
     const replay = this.settleAck(ackBatchId, clientId)
@@ -937,9 +1044,9 @@ export class RuntimeEventQueue {
       this.stats.inflightEvents = 0
       return { batchId: this.lastAckId, events: [] }
     }
-    // 跳过已确认的 batchId（防御异常重放导致重复序号）。
-    let id = this.nextBatchId++
-    while (this.completedBatchIds.has(id)) id = this.nextBatchId++
+    // batchId 单调递增分配：已确认/作废的批次号只保存在有界近期记录里，
+    // 不会与新分配的批次号碰撞，也不再无限累积历史集合。
+    const id = this.nextBatchId++
     this.inflight = { id, clientId: clientId ?? null, events }
     this.stats.inflightEvents = events.length
     return { batchId: id, events }
@@ -967,20 +1074,76 @@ export class RuntimeEventQueue {
   }
 
   poll(ackBatchId?: number, clientId?: string): RuntimeEventPollResult {
+    if (this.disposed) return { batchId: this.lastAckId, events: [] }
     const clientState = this.acceptClient(ackBatchId, clientId)
     if (!this.inflightWillRelease(ackBatchId, clientId, clientState)) {
       return this.finishPoll({ events: [], blocked: false }, ackBatchId, clientId, clientState)
     }
-    const drained = clientState.discardsInflight ? this.collectSync() : this.collectSync()
-    return this.finishPoll(drained, ackBatchId, clientId, clientState)
+    return this.finishPoll(this.collectSync(), ackBatchId, clientId, clientState)
   }
 
-  async pollAsync(ackBatchId?: number, clientId?: string): Promise<RuntimeEventPollResult> {
-    const clientState = this.acceptClient(ackBatchId, clientId)
-    if (!this.inflightWillRelease(ackBatchId, clientId, clientState)) {
-      return this.finishPoll({ events: [], blocked: false }, ackBatchId, clientId, clientState)
+  pollAsync(ackBatchId?: number, clientId?: string): Promise<RuntimeEventPollResult> {
+    if (this.disposed) return Promise.resolve({ batchId: this.lastAckId, events: [] })
+    // 串行执行：鉴权/生命周期判断与取数、批次分配在同一临界区内完成，
+    // 多个并发 pollAsync 不会互相覆盖 inflight 或交付乱序。
+    return this.runPollExclusive(async () => {
+      if (this.disposed) return { batchId: this.lastAckId, events: [] }
+      const clientState = this.acceptClient(ackBatchId, clientId)
+      if (!this.inflightWillRelease(ackBatchId, clientId, clientState)) {
+        return this.finishPoll({ events: [], blocked: false }, ackBatchId, clientId, clientState)
+      }
+      const drained = await this.collectAsync()
+      return this.finishPoll(drained, ackBatchId, clientId, clientState)
+    })
+  }
+
+  /** 批次确认状态诊断：用于验证确认记录有界与旧确认幂等。 */
+  ackState(): {
+    completedBatchCount: number
+    retainedBatchIds: number
+    lastAckId: number
+    lastCompletedBatchId: number
+    nextBatchId: number
+    inflightBatchId: number | null
+  } {
+    return {
+      completedBatchCount: this.completedBatchCount,
+      retainedBatchIds: this.recentCompletedBatchIds.length,
+      lastAckId: this.lastAckId,
+      lastCompletedBatchId: this.lastCompletedBatchId,
+      nextBatchId: this.nextBatchId,
+      inflightBatchId: this.inflight?.id ?? null,
     }
-    return this.finishPoll(await this.collectAsync(), ackBatchId, clientId, clientState)
+  }
+
+  /**
+   * 正常退出收尾：停止接受新事件，等待已开始的 spool 操作结束，丢弃未落盘的
+   * 待写缓冲并清理本进程的 spool 文件，保证退出后不遗留半截明文事件文件。
+   */
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    await this.pollChain.catch(() => undefined)
+    await this.spoolChain.catch(() => undefined)
+    this.flushScheduled = false
+    this.pendingLines = []
+    this.pendingBytes = 0
+    this.entries = []
+    this.lastBySession.clear()
+    this.totalBytes = 0
+    this.memorySpill = []
+    this.memorySpillBytes = 0
+    this.inflight = null
+    if (this.spoolPath) {
+      try {
+        if (existsSync(this.spoolPath)) unlinkSync(this.spoolPath)
+      } catch {
+        /* 退出清理失败不改变数据语义，下次启动 purgeStaleSpool 继续清理 */
+      }
+    }
+    this.spoolOffset = 0
+    this.diskBytes = 0
+    this.spoolTouched = false
   }
 
   size(): number {
