@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { acquireOwnershipLock, OwnershipLockError } from './lock-ownership.ts'
 
 /**
  * M9 数据安全第一阶段：隔离的密钥提供器原型（不接入生产默认路径）。
@@ -222,6 +223,30 @@ export class FileKeyProvider {
    * 已有密钥注册表但没有实例标识时视为「密钥/元数据缺失」，不自动生成新的
    * 实例标识覆盖——否则旧密文会被误判为属于新实例。
    */
+  private withRegistryLock<T>(purpose: string, fn: () => T): T {
+    let lock
+    try {
+      lock = acquireOwnershipLock(`${this.registryPath}.lock`, {
+        purpose,
+        now: () => this.now(),
+      })
+    } catch (error) {
+      if (error instanceof OwnershipLockError) {
+        throw new KeyError(
+          'KEY_UNAVAILABLE',
+          `密钥注册表正被其他进程使用（${error.message}），拒绝并发修改`,
+          'key-registry-busy',
+        )
+      }
+      throw error
+    }
+    try {
+      return fn()
+    } finally {
+      lock.release()
+    }
+  }
+
   get instanceId(): string {
     if (this.cachedInstanceId) return this.cachedInstanceId
     if (existsSync(this.instancePath)) {
@@ -241,13 +266,47 @@ export class FileKeyProvider {
     if (existsSync(this.registryPath)) {
       throw new KeyError('KEY_CORRUPT', '密钥注册表存在但实例标识缺失，拒绝重新初始化')
     }
-    const id = this.randomId()
-    writeFileAtomic(
-      this.instancePath,
-      `${JSON.stringify({ version: 1, instanceId: id, createdAt: this.now() }, null, 2)}\n`,
-    )
-    this.cachedInstanceId = id
-    return id
+    // 多进程首次启动协调：拿到实例锁后重新检查，避免并发生成两个实例标识。
+    let lock
+    try {
+      lock = acquireOwnershipLock(`${this.instancePath}.lock`, {
+        purpose: 'key-instance-init',
+        now: () => this.now(),
+      })
+    } catch (error) {
+      if (error instanceof OwnershipLockError) {
+        throw new KeyError(
+          'KEY_UNAVAILABLE',
+          `安装实例初始化正被其他进程占用：${error.message}`,
+          'instance-init-busy',
+        )
+      }
+      throw error
+    }
+    try {
+      if (existsSync(this.instancePath)) {
+        const parsed = JSON.parse(readFileSync(this.instancePath, 'utf8')) as {
+          instanceId?: unknown
+        }
+        if (typeof parsed.instanceId !== 'string' || parsed.instanceId.length < 8) {
+          throw new KeyError('KEY_CORRUPT', '实例标识文件内容无效')
+        }
+        this.cachedInstanceId = parsed.instanceId
+        return parsed.instanceId
+      }
+      if (existsSync(this.registryPath)) {
+        throw new KeyError('KEY_CORRUPT', '密钥注册表存在但实例标识缺失，拒绝重新初始化')
+      }
+      const id = this.randomId()
+      writeFileAtomic(
+        this.instancePath,
+        `${JSON.stringify({ version: 1, instanceId: id, createdAt: this.now() }, null, 2)}\n`,
+      )
+      this.cachedInstanceId = id
+      return id
+    } finally {
+      lock.release()
+    }
   }
 
   /**
@@ -334,6 +393,12 @@ export class FileKeyProvider {
    */
   getOrCreateKey(purpose: string, options: { create?: boolean } = {}): DataKey {
     const create = options.create ?? true
+    if (!options.create) return this.getOrCreateKeyUnlocked(purpose, options)
+    return this.withRegistryLock('key-create', () => this.getOrCreateKeyUnlocked(purpose, options))
+  }
+
+  private getOrCreateKeyUnlocked(purpose: string, options: { create?: boolean } = {}): DataKey {
+    const create = options.create ?? true
     const instanceId = this.instanceId
     const registry = this.readRegistry()
     const keys = registry?.keys ?? {}
@@ -402,6 +467,10 @@ export class FileKeyProvider {
    * 与 rotateKey 的区别：这里即使当前没有密钥也会先要求已存在。
    */
   rotateExistingKey(purpose: string): DataKey {
+    return this.withRegistryLock('key-rotate', () => this.rotateExistingKeyUnlocked(purpose))
+  }
+
+  private rotateExistingKeyUnlocked(purpose: string): DataKey {
     const instanceId = this.instanceId
     const registry = this.readRegistry()
     const keys = registry?.keys ?? {}
@@ -431,6 +500,10 @@ export class FileKeyProvider {
 
   /** 显式退役旧密钥：仅在确认历史密文已全部重加密后调用。 */
   retireKey(kid: string): void {
+    this.withRegistryLock('key-retire', () => this.retireKeyUnlocked(kid))
+  }
+
+  private retireKeyUnlocked(kid: string): void {
     const instanceId = this.instanceId
     const registry = this.readRegistry()
     if (!registry || registry.instanceId !== instanceId) {

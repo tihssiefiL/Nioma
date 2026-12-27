@@ -139,7 +139,7 @@ describe('旧数据迁移与异常恢复原型（隔离合成数据）', () => {
     expect(raw).toContain('{"broken":')
   })
 
-  it('数据量较大（60 会话 / 900 条消息）：完整性一致、耗时可用', async () => {
+  it('数据量较大（60 会话 / 900 条消息）：完整性一致、耗时可用', { timeout: 120_000 }, async () => {
     const fx = fixture(60, 15)
     const before = summarizeDirectory(fx.sourceDir)
     const startedAt = Date.now()

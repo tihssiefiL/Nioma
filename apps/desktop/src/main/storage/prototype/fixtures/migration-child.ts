@@ -1,5 +1,5 @@
-import { FileKeyProvider, MockSystemKeyring } from '../key-provider'
-import { StorageMigrator } from '../migration'
+import { FileKeyProvider, MockSystemKeyring } from '../key-provider.ts'
+import { StorageMigrator } from '../migration.ts'
 
 /**
  * 隔离迁移/清理/恢复子进程夹具：

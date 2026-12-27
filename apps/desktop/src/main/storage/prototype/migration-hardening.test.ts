@@ -13,7 +13,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { spawnSync } from 'node:child_process'
+import { runInlineSync } from './fixture-runtime'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -665,7 +665,7 @@ describe('R23–R34 明文备份清理安全', () => {
           const script = `require('node:fs').appendFileSync(${JSON.stringify(
             join(fx.sourceDir, touchedRel),
           )}, '\\n{"concurrent":true}\\n')`
-          const child = spawnSync(process.execPath, ['-e', script], { stdio: 'ignore' })
+          const child = runInlineSync(script)
           expect(child.status).toBe(0)
         }
       },

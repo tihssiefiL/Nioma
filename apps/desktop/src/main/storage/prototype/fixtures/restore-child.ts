@@ -1,5 +1,5 @@
 import { existsSync, writeFileSync } from 'node:fs'
-import { restoreEncryptedBackup } from '../backup'
+import { restoreEncryptedBackup } from '../backup.ts'
 
 /**
  * 隔离恢复子进程夹具：仅操作测试传入的临时目录，用于真实进程退出与并发锁测试。

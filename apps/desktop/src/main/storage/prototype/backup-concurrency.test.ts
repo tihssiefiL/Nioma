@@ -12,7 +12,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { spawn, spawnSync } from 'node:child_process'
+import { fixturePath, runFixtureSync, spawnFixture } from './fixture-runtime'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -82,15 +82,11 @@ function stagingEntries(root: string): string[] {
 }
 
 function childFixture(): string {
-  return join(__dirname, 'fixtures', 'restore-child.ts')
+  return fixturePath('restore-child.ts')
 }
 
-function runChild(args: string[], wait = true): ReturnType<typeof spawnSync> {
-  return spawnSync(process.execPath, [childFixture(), ...args], {
-    encoding: 'utf8',
-    timeout: 30_000,
-    ...(wait ? {} : {}),
-  })
+function runChild(args: string[]) {
+  return runFixtureSync(childFixture(), args)
 }
 
 describe('B1–B10 备份恢复目标并发安全', () => {
@@ -392,17 +388,12 @@ describe('B1–B10 备份恢复目标并发安全', () => {
     const targetDir = join(root, 'target')
     const readyFile = join(root, 'child-ready')
     const goFile = join(root, 'child-go')
-    const child = spawn(
-      process.execPath,
-      [
-        childFixture(),
-        backupFile,
-        targetDir,
-        PASSPHRASE,
-        JSON.stringify({ holdAt: 'staging-verified', readyFile, goFile }),
-      ],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
-    )
+    const { child } = spawnFixture(childFixture(), [
+      backupFile,
+      targetDir,
+      PASSPHRASE,
+      JSON.stringify({ holdAt: 'staging-verified', readyFile, goFile }),
+    ])
     const childExit = new Promise<number | null>((resolveExit) => {
       child.on('exit', (code) => resolveExit(code))
     })

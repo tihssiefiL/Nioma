@@ -8,7 +8,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { spawnSync } from 'node:child_process'
+import { fixturePath, parseFixtureJson, runFixtureSync } from './fixture-runtime'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -77,7 +77,7 @@ function migrator(fx: Fixture): StorageMigrator {
 }
 
 function childFixture(): string {
-  return join(__dirname, 'fixtures', 'migration-child.ts')
+  return fixturePath('migration-child.ts')
 }
 
 function runChild(
@@ -85,29 +85,24 @@ function runChild(
   fx: Fixture,
   extra: Record<string, unknown> = {},
 ): { status: number | null; json: Record<string, unknown> | null; stdout: string; stderr: string } {
-  const child = spawnSync(
-    process.execPath,
-    [
-      childFixture(),
-      action,
-      JSON.stringify({
-        dataDir: fx.dataDir,
-        sourceDir: fx.sourceDir,
-        encryptedRoot: fx.encryptedRoot,
-        keyringAccount: fx.keyringAccount,
-        rootKeyHex: fx.rootKey.toString('hex'),
-        ...extra,
-      }),
-    ],
-    { encoding: 'utf8', timeout: 30_000 },
-  )
+  const result = runFixtureSync(childFixture(), [
+    action,
+    JSON.stringify({
+      dataDir: fx.dataDir,
+      sourceDir: fx.sourceDir,
+      encryptedRoot: fx.encryptedRoot,
+      keyringAccount: fx.keyringAccount,
+      rootKeyHex: fx.rootKey.toString('hex'),
+      ...extra,
+    }),
+  ])
   let json: Record<string, unknown> | null = null
   try {
-    json = JSON.parse(child.stdout) as Record<string, unknown>
+    json = JSON.parse(result.stdout) as Record<string, unknown>
   } catch {
     json = null
   }
-  return { status: child.status, json, stdout: child.stdout, stderr: child.stderr }
+  return { status: result.status, json, stdout: result.stdout, stderr: result.stderr }
 }
 
 function tmpFilesUnder(dir: string): string[] {
@@ -239,18 +234,13 @@ describe('C1–C10 迁移关键检查点真实进程退出恢复', () => {
     })
     const { manifest } = readEncryptedBackup(backupFile, 'synthetic-pass-123')
     const target = join(fx.dataDir, 'restore-target')
-    const restoreChild = join(__dirname, 'fixtures', 'restore-child.ts')
-    const child = spawnSync(
-      process.execPath,
-      [
-        restoreChild,
-        backupFile,
-        target,
-        'synthetic-pass-123',
-        JSON.stringify({ exitAt: 'staging-file-written', exitDetail: 3 }),
-      ],
-      { encoding: 'utf8', timeout: 30_000 },
-    )
+    const restoreChild = fixturePath('restore-child.ts')
+    const child = runFixtureSync(restoreChild, [
+      backupFile,
+      target,
+      'synthetic-pass-123',
+      JSON.stringify({ exitAt: 'staging-file-written', exitDetail: 3 }),
+    ])
     expect(child.status).toBe(70)
     expect(existsSync(target)).toBe(false)
     const leftovers = readdirSync(fx.dataDir).filter((n) => n.includes('.restore-tmp-'))

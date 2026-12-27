@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
-import { FileKeyProvider, MockSystemKeyring } from '../key-provider'
-import { EncryptedAppendLog } from '../encrypted-append-store'
+import { FileKeyProvider, MockSystemKeyring } from '../key-provider.ts'
+import { EncryptedAppendLog } from '../encrypted-append-store.ts'
 
 /**
  * 追加加密日志子进程夹具（隔离临时目录 + 模拟钥匙串）：

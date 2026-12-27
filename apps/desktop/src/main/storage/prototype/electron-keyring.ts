@@ -1,6 +1,6 @@
 import type { SafeStorageAdapter } from '../credential-store'
 import { probeSafeStorageProtection } from '../credential-store'
-import { FileKeyProvider, KeyError, type DataKey, type SystemKeyring } from './key-provider'
+import { FileKeyProvider, KeyError, type DataKey, type SystemKeyring } from './key-provider.ts'
 
 /**
  * 真实 Electron safeStorage 的系统密钥环适配层（M9 第二轮）。

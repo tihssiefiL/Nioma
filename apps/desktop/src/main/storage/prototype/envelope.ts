@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
-import { KeyError, type DataKey } from './key-provider'
+import { KeyError, type DataKey } from './key-provider.ts'
 
 /**
  * 版本化加密信封（M9 第一阶段隔离原型）。

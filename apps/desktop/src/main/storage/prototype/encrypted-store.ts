@@ -17,8 +17,8 @@ import {
   validateEnvelopeShape,
   type EncryptedEnvelope,
   type EnvelopeContext,
-} from './envelope'
-import type { DataKey, FileKeyProvider } from './key-provider'
+} from './envelope.ts'
+import type { DataKey, FileKeyProvider } from './key-provider.ts'
 
 /**
  * 隔离的加密文件存储原型（M9 第一阶段，不接入生产默认路径）。

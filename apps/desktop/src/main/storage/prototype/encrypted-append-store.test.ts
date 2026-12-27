@@ -16,7 +16,7 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs'
-import { spawn, spawnSync } from 'node:child_process'
+import { fixturePath, parseFixtureJson, runFixtureSync, spawnFixture } from './fixture-runtime'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -150,7 +150,7 @@ describe('E1–E10 基础记录类型、重开、分页与中间区间', () => {
     log.close()
   })
 
-  it('E7 连续追加 10000 条记录：不重写历史文件，顺序与可读性完整', () => {
+  it('E7 连续追加 10000 条记录：不重写历史文件，顺序与可读性完整', { timeout: 120_000 }, () => {
     const fx = fixture()
     const log = openLog(fx, 's0001', { syncMode: 'close' })
     const started = Date.now()
@@ -421,21 +421,16 @@ describe('E11–E18 密钥、损坏、尾部中断与并发', () => {
     // 独立进程持锁：父进程写入被拒绝；进程关闭后父进程可继续并读到其记录。
     const readyFile = join(fx.dataDir, 'child-ready')
     const goFile = join(fx.dataDir, 'child-go')
-    const child = spawn(
-      process.execPath,
-      [
-        join(__dirname, 'fixtures', 'append-child.ts'),
-        JSON.stringify({
-          dataDir: fx.dataDir,
-          filePath: fx.filePath,
-          sessionId: 's0001',
-          keyringAccount: fx.keyringAccount,
-          rootKeyHex: fx.rootKey.toString('hex'),
-          hold: { readyFile, goFile },
-        }),
-      ],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
-    )
+    const { child } = spawnFixture(fixturePath('append-child.ts'), [
+      JSON.stringify({
+        dataDir: fx.dataDir,
+        filePath: fx.filePath,
+        sessionId: 's0001',
+        keyringAccount: fx.keyringAccount,
+        rootKeyHex: fx.rootKey.toString('hex'),
+        hold: { readyFile, goFile },
+      }),
+    ])
     const childExit = new Promise<number | null>((resolveExit) => child.on('exit', resolveExit))
     const sleep = (ms: number) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms))
     const deadline = Date.now() + 10_000
@@ -454,10 +449,9 @@ describe('E11–E18 密钥、损坏、尾部中断与并发', () => {
   it('E18 应用进程中断后恢复：残留锁回收、残缺尾部可修复、完整记录保留', () => {
     const fx = fixture()
     const records = Array.from({ length: 5 }, (_, i) => record(i))
-    const child = spawnSync(
-      process.execPath,
+    const child = runFixtureSync(
+      fixturePath('append-child.ts'),
       [
-        join(__dirname, 'fixtures', 'append-child.ts'),
         JSON.stringify({
           dataDir: fx.dataDir,
           filePath: fx.filePath,
@@ -469,7 +463,6 @@ describe('E11–E18 密钥、损坏、尾部中断与并发', () => {
           partialTailBytes: 18,
         }),
       ],
-      { encoding: 'utf8', timeout: 30_000 },
     )
     expect(child.status).toBe(70)
     expect(existsSync(`${fx.filePath}.lock`)).toBe(true)

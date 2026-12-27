@@ -13,8 +13,9 @@ import {
 } from 'node:fs'
 import { join, relative } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { EncryptedStore } from './encrypted-store'
-import { KeyError, type FileKeyProvider } from './key-provider'
+import { acquireOwnershipLock, OwnershipLockError, type OwnershipLock } from './lock-ownership.ts'
+import { EncryptedStore } from './encrypted-store.ts'
+import { KeyError, type FileKeyProvider } from './key-provider.ts'
 import {
   assertGenerationName,
   assertSafeRelativePath,
@@ -22,13 +23,13 @@ import {
   sha256Hex,
   writeJsonAtomicDurable,
   writeFileAtomicDurable,
-} from './durable-fs'
+} from './durable-fs.ts'
 import {
   readFilesRecursive,
   summarizeFileMap,
   type LegacyFileMap,
   type StorageSummary,
-} from './synthetic'
+} from './synthetic.ts'
 
 /**
  * 旧数据迁移原型（M9 第二轮：可靠性、异常恢复与状态机治理）。
@@ -427,91 +428,28 @@ export class StorageMigrator {
 
   private async withLock<T>(fn: () => Promise<T>): Promise<T> {
     mkdirSync(this.encryptedRoot, { recursive: true, mode: 0o700 })
-    const token = randomUUID()
-    const staleMs = this.options.lockStaleMs ?? 60_000
-    let acquired = false
-    // 独占创建锁文件（wx）；已存在则判定存活/过期。
-    for (let attempt = 0; attempt < 3 && !acquired; attempt += 1) {
-      try {
-        const fd = openSync(this.lockPath, 'wx', 0o600)
-        try {
-          const payload = Buffer.from(
-            JSON.stringify({ pid: process.pid, token, acquiredAt: this.now() }),
-            'utf8',
-          )
-          writeSync(fd, payload)
-          fsyncSync(fd)
-        } finally {
-          closeSync(fd)
-        }
-        acquired = true
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-        const existing = this.readLockInfo()
-        if (!existing || this.isStaleLock(existing, staleMs)) {
-          try {
-            // 只删除仍然是同一份过期锁；避免误删刚被别的进程替换的新锁。
-            const currentRaw = existsSync(this.lockPath)
-              ? readFileSync(this.lockPath, 'utf8')
-              : ''
-            if (existing && currentRaw !== existing.raw) continue
-            if (currentRaw === '' || existing) unlinkSync(this.lockPath)
-          } catch {
-            /* 另一个进程可能已释放锁，重试独占创建 */
-          }
-          continue
-        }
+    let lock: OwnershipLock
+    try {
+      lock = acquireOwnershipLock(this.lockPath, {
+        purpose: 'storage-migration',
+        now: () => this.now(),
+        corruptGraceMs: Math.max(0, Math.min(2000, this.options.lockStaleMs ?? 60_000)),
+      })
+    } catch (error) {
+      if (error instanceof OwnershipLockError) {
         throw new StorageMigrationError(
           'LOCKED',
-          `已有迁移或清理操作正在进行（pid=${existing.pid}），请稍后重试`,
+          error.ownerPid
+            ? `已有迁移或清理操作正在进行（pid=${error.ownerPid}）：${error.message}`
+            : `无法获得迁移锁：${error.message}`,
         )
       }
-    }
-    if (!acquired) {
-      throw new StorageMigrationError('LOCKED', '无法获得迁移锁，请稍后重试')
+      throw error
     }
     try {
       return await fn()
     } finally {
-      try {
-        const current = this.readLockInfo()
-        if (current && current.token === token) unlinkSync(this.lockPath)
-      } catch {
-        /* 锁可能已被判定过期并回收 */
-      }
-    }
-  }
-
-  private readLockInfo(): { pid: number; token: string; acquiredAt: number; raw: string } | null {
-    try {
-      const raw = readFileSync(this.lockPath, 'utf8')
-      const parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown; acquiredAt?: unknown }
-      if (
-        typeof parsed.pid !== 'number' ||
-        typeof parsed.token !== 'string' ||
-        typeof parsed.acquiredAt !== 'number'
-      ) {
-        return null
-      }
-      return { pid: parsed.pid, token: parsed.token, acquiredAt: parsed.acquiredAt, raw }
-    } catch {
-      return null
-    }
-  }
-
-  private isStaleLock(
-    lock: { pid: number; token: string; acquiredAt: number },
-    staleMs: number,
-  ): boolean {
-    if (lock.pid === process.pid) return false
-    try {
-      process.kill(lock.pid, 0)
-      return this.now() - lock.acquiredAt > staleMs
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ESRCH') return true
-      // EPERM 表示进程存在但无权发信号：仍视为存活。
-      return this.now() - lock.acquiredAt > staleMs
+      lock.release()
     }
   }
 

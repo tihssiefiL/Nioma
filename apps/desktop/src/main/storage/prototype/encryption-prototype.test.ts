@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { runFixtureSync } from './fixture-runtime'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
@@ -201,7 +201,7 @@ describe('加密信封原型（版本化格式、认证、错误处理）', () =
 import { createDecipheriv } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-const input = JSON.parse(readFileSync(0, 'utf8'))
+const input = JSON.parse(readFileSync(process.argv[2], 'utf8'))
 const dir = input.dataDir
 const rootKey = Buffer.from(input.rootKey, 'base64')
 const accountId = input.accountId
@@ -244,12 +244,11 @@ try {
       purpose: 'storage',
       recordId: 'file:cross',
     })
-    const runChild = (input: string) =>
-      spawnSync(process.execPath, [childScript], {
-        input,
-        encoding: 'utf8',
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-      })
+    const runChild = (input: string) => {
+      const scriptPath = join(dir, 'child-input.json')
+      writeFileSync(scriptPath, input)
+      return runFixtureSync(childScript, [scriptPath])
+    }
     const okRun = runChild(payload)
     expect(okRun.status).toBe(0)
     expect(JSON.parse(okRun.stdout.trim())).toEqual({

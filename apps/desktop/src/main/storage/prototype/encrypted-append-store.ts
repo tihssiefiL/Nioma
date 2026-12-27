@@ -7,7 +7,6 @@ import {
   ftruncateSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readSync,
   renameSync,
   statSync,
@@ -15,14 +14,15 @@ import {
   writeSync,
 } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { decryptRecord, encryptRecord, validateEnvelopeShape, type EnvelopeContext } from './envelope'
-import { KeyError, type DataKey, type FileKeyProvider } from './key-provider'
-import { writeFileAtomicDurable } from './durable-fs'
-import type { LegacyFileMap } from './synthetic'
+import { decryptRecord, encryptRecord, validateEnvelopeShape, type EnvelopeContext } from './envelope.ts'
+import { KeyError, type DataKey, type FileKeyProvider } from './key-provider.ts'
+import { writeFileAtomicDurable } from './durable-fs.ts'
+import { acquireOwnershipLock, OwnershipLockError, type OwnershipLock } from './lock-ownership.ts'
+import type { LegacyFileMap } from './synthetic.ts'
 import {
   createEncryptedArchive,
   readEncryptedArchive,
-} from './backup'
+} from './backup.ts'
 
 /**
  * 追加式会话记录加密原型（M9 第二轮，隔离验证；未接入生产默认路径）。
@@ -61,6 +61,7 @@ export type AppendLogErrorCode =
   | 'INTEGRITY_FAILED'
   | 'FORMAT_UNSUPPORTED'
   | 'RESTORE_CONFLICT'
+  | 'OWNERSHIP_LOST'
 
 export class AppendLogError extends Error {
   readonly code: AppendLogErrorCode
@@ -84,6 +85,8 @@ export interface EncryptedAppendLogOptions {
   now?: () => number
   maxFrameBytes?: number
   lockStaleMs?: number
+  /** 只读打开：不获取写锁、不创建文件、不修复索引，适合搜索/归档扫描。 */
+  access?: 'write' | 'read'
   create?: boolean
   hooks?: AppendLogCheckpointHooks
 }
@@ -152,6 +155,10 @@ function readExact(fd: number, length: number, position: number): Buffer | null 
   return buf
 }
 
+function fileKey(stats: { dev: number | bigint; ino: number | bigint }): string {
+  return `${String(stats.dev)}:${String(stats.ino)}`
+}
+
 export class EncryptedAppendLog {
   private readonly filePath: string
   private readonly indexPath: string
@@ -162,10 +169,17 @@ export class EncryptedAppendLog {
   private readonly syncMode: 'each' | 'close'
   private readonly maxFrameBytes: number
   private readonly lockToken: string
+  private readonly lock: OwnershipLock | null
+  private readonly readOnly: boolean
   private readonly hooks: AppendLogCheckpointHooks | undefined
   private readonly headerBytes: number
   private readonly mainFd: number
+  private readonly mainIdentity: string
   private idxFd: number
+  private idxIdentity = ''
+  private readonly indexEntries: IndexEntry[] | null
+  private readonly filePathForIdentity: string
+  private readonly indexPathForIdentity: string
   private readonly keyCache = new Map<string, DataKey>()
   private activeKey: DataKey | null = null
   private count: number
@@ -173,6 +187,7 @@ export class EncryptedAppendLog {
   private incompleteTail: { offset: number; bytes: number } | undefined
   private ownerVerified = false
   private closed = false
+  private closeFailure: string | null = null
 
   private constructor(init: {
     filePath: string
@@ -184,10 +199,15 @@ export class EncryptedAppendLog {
     syncMode: 'each' | 'close'
     maxFrameBytes: number
     lockToken: string
+    lock: OwnershipLock | null
+    readOnly: boolean
     hooks?: AppendLogCheckpointHooks
     headerBytes: number
     mainFd: number
+    mainIdentity: string
     idxFd: number
+    idxIdentity: string
+    indexEntries: IndexEntry[] | null
     count: number
     mainBytes: number
     incompleteTail?: { offset: number; bytes: number }
@@ -201,10 +221,17 @@ export class EncryptedAppendLog {
     this.syncMode = init.syncMode
     this.maxFrameBytes = init.maxFrameBytes
     this.lockToken = init.lockToken
+    this.lock = init.lock
+    this.readOnly = init.readOnly
     this.hooks = init.hooks
     this.headerBytes = init.headerBytes
     this.mainFd = init.mainFd
+    this.mainIdentity = init.mainIdentity
     this.idxFd = init.idxFd
+    this.idxIdentity = init.idxIdentity
+    this.indexEntries = init.indexEntries
+    this.filePathForIdentity = init.filePath
+    this.indexPathForIdentity = init.indexPath
     this.count = init.count
     this.mainBytes = init.mainBytes
     this.incompleteTail = init.incompleteTail
@@ -220,14 +247,33 @@ export class EncryptedAppendLog {
     const purpose = options.purpose ?? DEFAULT_PURPOSE
     const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES
     const syncMode = options.syncMode ?? 'each'
-    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
-    const lockToken = acquireFileLock(lockPath, options.lockStaleMs ?? 60_000)
+    const readOnly = options.access === 'read'
+    if (!readOnly) mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
+
+    let lock: OwnershipLock | null = null
     let mainFd: number | null = null
     let idxFd: number | null = null
     let createdMain = false
+    if (!readOnly) {
+      try {
+        lock = acquireOwnershipLock(lockPath, {
+          purpose: 'append-log',
+          now: options.now ?? Date.now,
+          ...(options.lockStaleMs !== undefined
+            ? { corruptGraceMs: Math.max(0, Math.min(2000, options.lockStaleMs)) }
+            : {}),
+        })
+      } catch (error) {
+        if (error instanceof OwnershipLockError) {
+          throw new AppendLogError('LOCKED', error.message)
+        }
+        throw error
+      }
+    }
+    const lockToken = lock?.token ?? ''
     try {
       if (!existsSync(filePath)) {
-        if (options.create === false) {
+        if (readOnly || options.create === false) {
           throw new AppendLogError('CORRUPT', '加密追加日志不存在')
         }
         const header = {
@@ -241,9 +287,49 @@ export class EncryptedAppendLog {
         createdMain = true
       }
       const header = readHeader(filePath, options.sessionId)
-      mainFd = openSync(filePath, 'r+')
+      mainFd = openSync(filePath, readOnly ? 'r' : 'r+')
       const mainStat = fstatSync(mainFd)
+      const mainIdentity = `${String(mainStat.dev)}:${String(mainStat.ino)}`
       const mainSize = mainStat.size
+
+      if (readOnly) {
+        // 只读句柄不获取写锁、不改动索引；按主文件帧结构得到一致快照。
+        const scan = scanFramesFrom(mainFd, mainSize, header.headerBytes, maxFrameBytes)
+        if (scan.corruptAt !== null) {
+          throw new AppendLogError(
+            'CORRUPT',
+            `加密追加日志在偏移 ${scan.corruptAt} 处长度字段损坏`,
+          )
+        }
+        return new EncryptedAppendLog({
+          filePath,
+          indexPath,
+          lockPath,
+          sessionId: options.sessionId,
+          provider: options.provider,
+          purpose,
+          syncMode,
+          maxFrameBytes,
+          lockToken,
+          lock: null,
+          readOnly: true,
+          ...(options.hooks ? { hooks: options.hooks } : {}),
+          headerBytes: header.headerBytes,
+          mainFd,
+          mainIdentity,
+          idxFd: -1,
+          idxIdentity: '',
+          indexEntries: scan.entries,
+          count: scan.entries.length,
+          mainBytes:
+            scan.entries.length > 0
+              ? scan.entries[scan.entries.length - 1]!.offset +
+                FRAME_LENGTH_BYTES +
+                scan.entries[scan.entries.length - 1]!.length
+              : header.headerBytes,
+          ...(scan.incompleteTail ? { incompleteTail: scan.incompleteTail } : {}),
+        })
+      }
 
       let entries: { count: number; lastEnd: number; overlapTail?: { offset: number; bytes: number } }
       let rebuiltEntries: IndexEntry[] | null = null
@@ -281,7 +367,12 @@ export class EncryptedAppendLog {
         rebuiltEntries = full.entries
         entries = {
           count: full.entries.length,
-          lastEnd: full.entries.length > 0 ? full.entries[full.entries.length - 1]!.offset + FRAME_LENGTH_BYTES + full.entries[full.entries.length - 1]!.length : header.headerBytes,
+          lastEnd:
+            full.entries.length > 0
+              ? full.entries[full.entries.length - 1]!.offset +
+                FRAME_LENGTH_BYTES +
+                full.entries[full.entries.length - 1]!.length
+              : header.headerBytes,
           ...(full.incompleteTail ? { overlapTail: full.incompleteTail } : {}),
         }
       }
@@ -303,6 +394,8 @@ export class EncryptedAppendLog {
         }
       }
       idxFd = openSync(indexPath, 'r+')
+      const idxStat = fstatSync(idxFd)
+      const idxIdentity = `${String(idxStat.dev)}:${String(idxStat.ino)}`
       const log = new EncryptedAppendLog({
         filePath,
         indexPath,
@@ -313,10 +406,15 @@ export class EncryptedAppendLog {
         syncMode,
         maxFrameBytes,
         lockToken,
+        lock,
+        readOnly: false,
         ...(options.hooks ? { hooks: options.hooks } : {}),
         headerBytes: header.headerBytes,
         mainFd,
+        mainIdentity,
         idxFd,
+        idxIdentity,
+        indexEntries: null,
         count: entries.count,
         mainBytes: entries.lastEnd,
         ...(entries.overlapTail ? { incompleteTail: entries.overlapTail } : {}),
@@ -340,9 +438,13 @@ export class EncryptedAppendLog {
           /* ignore */
         }
       }
-      releaseFileLock(lockPath, lockToken)
+      if (lock) lock.release()
       throw error
     }
+  }
+
+  get closeFailureReason(): string | null {
+    return this.closeFailure
   }
 
   get info(): AppendInfo {
@@ -383,6 +485,64 @@ export class EncryptedAppendLog {
     if (this.closed) throw new AppendLogError('CORRUPT', '加密追加日志已关闭')
   }
 
+  /** 只读实例与写实例的能力边界。 */
+  private ensureWritable(operation: string): void {
+    if (this.readOnly) {
+      throw new AppendLogError('CORRUPT', `只读加密追加日志实例不允许${operation}`)
+    }
+  }
+
+  /**
+   * 写前所有权检查：锁 token/身份 + 主文件/索引文件身份与大小必须与实例
+   * 缓存一致。任何一项不符都说明发生了所有权变化、文件替换或外部追加，
+   * 旧实例必须拒绝继续按过期位置写入。
+   */
+  private assertWriteOwnership(allowIncompleteTail = false): void {
+    this.ensureOpen()
+    this.ensureWritable('写入')
+    const lock = this.lock
+    if (!lock) throw new AppendLogError('OWNERSHIP_LOST', '实例未持有写入所有权锁')
+    try {
+      lock.assertOwned()
+    } catch (error) {
+      if (error instanceof OwnershipLockError) {
+        throw new AppendLogError('OWNERSHIP_LOST', error.message)
+      }
+      throw error
+    }
+    let mainStat
+    let idxStat
+    try {
+      mainStat = statSync(this.filePathForIdentity)
+      idxStat = statSync(this.indexPathForIdentity)
+    } catch {
+      throw new AppendLogError('OWNERSHIP_LOST', '日志或索引文件已不可访问（可能被移动或删除）')
+    }
+    if (fileKey(mainStat) !== this.mainIdentity) {
+      throw new AppendLogError('OWNERSHIP_LOST', '日志文件已被替换（inode 变化），旧实例拒绝写入')
+    }
+    if (fileKey(idxStat) !== this.idxIdentity) {
+      throw new AppendLogError('OWNERSHIP_LOST', '索引文件已被替换（inode 变化），旧实例拒绝写入')
+    }
+    const expectedMainBytes =
+      allowIncompleteTail && this.incompleteTail
+        ? this.mainBytes + this.incompleteTail.bytes
+        : this.mainBytes
+    if (mainStat.size !== expectedMainBytes) {
+      throw new AppendLogError(
+        'OWNERSHIP_LOST',
+        `日志文件大小与当前实例位置不一致（实例 ${expectedMainBytes}，磁盘 ${mainStat.size}），拒绝覆盖其他写入`,
+      )
+    }
+    const expectedIndexBytes = INDEX_HEADER_BYTES + this.count * INDEX_ENTRY_BYTES
+    if (idxStat.size !== expectedIndexBytes) {
+      throw new AppendLogError(
+        'OWNERSHIP_LOST',
+        `索引文件与记录数不一致（期望 ${expectedIndexBytes}，磁盘 ${idxStat.size}）`,
+      )
+    }
+  }
+
   private ensureIndexHeader(): void {
     const stat = fstatSync(this.idxFd)
     if (stat.size < INDEX_HEADER_BYTES) {
@@ -402,15 +562,22 @@ export class EncryptedAppendLog {
   }
 
   private readIndexEntry(index: number): IndexEntry {
-    const buf = Buffer.alloc(INDEX_ENTRY_BYTES)
-    const position = INDEX_HEADER_BYTES + index * INDEX_ENTRY_BYTES
-    let got = 0
-    while (got < buf.length) {
-      const n = readSync(this.idxFd, buf, got, buf.length - got, position + got)
-      if (n <= 0) throw new AppendLogError('CORRUPT', `索引条目缺失：#${index}`)
-      got += n
+    let entry: IndexEntry
+    if (this.indexEntries) {
+      const found = this.indexEntries[index]
+      if (!found) throw new AppendLogError('CORRUPT', `索引条目缺失：#${index}`)
+      entry = found
+    } else {
+      const buf = Buffer.alloc(INDEX_ENTRY_BYTES)
+      const position = INDEX_HEADER_BYTES + index * INDEX_ENTRY_BYTES
+      let got = 0
+      while (got < buf.length) {
+        const n = readSync(this.idxFd, buf, got, buf.length - got, position + got)
+        if (n <= 0) throw new AppendLogError('CORRUPT', `索引条目缺失：#${index}`)
+        got += n
+      }
+      entry = decodeIndexEntry(buf)
     }
-    const entry = decodeIndexEntry(buf)
     if (entry.index !== index) {
       throw new AppendLogError('CORRUPT', `索引条目序号不匹配：#${index}`)
     }
@@ -488,6 +655,7 @@ export class EncryptedAppendLog {
 
   append(record: Record<string, unknown>): AppendResult {
     this.ensureOpen()
+    this.ensureWritable('追加')
     if (this.incompleteTail) {
       throw new AppendLogError(
         'INCOMPLETE_TAIL',
@@ -517,15 +685,42 @@ export class EncryptedAppendLog {
     frame.writeUInt32BE(payload.length, 0)
     payload.copy(frame, FRAME_LENGTH_BYTES)
     const offset = this.mainBytes
+    // 加密后、真正写入前再确认一次所有权与文件位置，缩小检查与写入之间的窗口。
+    this.assertWriteOwnership()
+    const beforeIndexBytes = INDEX_HEADER_BYTES + this.count * INDEX_ENTRY_BYTES
     let written = 0
     while (written < frame.length) {
       written += writeSync(this.mainFd, frame, written, frame.length - written, offset + written)
     }
-    this.mainBytes += frame.length
     if (this.syncMode === 'each') fsyncSync(this.mainFd)
     this.writeIndexEntry({ offset, length: payload.length, index })
-    this.count += 1
     if (this.syncMode === 'each') fsyncSync(this.idxFd)
+    this.mainBytes += frame.length
+    this.count += 1
+    try {
+      this.assertWriteOwnership()
+    } catch (error) {
+      // 写入过程中所有权丢失：不要把未经确认的记录当作成功；若磁盘仍停在
+      // 本次写入后的状态则安全回滚本次帧与索引项，否则保留数据并明确失败。
+      try {
+        const mStat = statSync(this.filePathForIdentity)
+        const iStat = statSync(this.indexPathForIdentity)
+        if (
+          mStat.size === offset + frame.length &&
+          iStat.size === beforeIndexBytes + INDEX_ENTRY_BYTES
+        ) {
+          ftruncateSync(this.mainFd, offset)
+          fsyncSync(this.mainFd)
+          ftruncateSync(this.idxFd, beforeIndexBytes)
+          fsyncSync(this.idxFd)
+          this.mainBytes = offset
+          this.count = index
+        }
+      } catch {
+        /* 回滚条件不满足时保留磁盘现状并如实失败 */
+      }
+      throw error
+    }
     this.hooks?.onCheckpoint?.('appended', this.count)
     return { index, offset, bytes: frame.length }
   }
@@ -570,6 +765,8 @@ export class EncryptedAppendLog {
 
   repairIncompleteTail(): { truncatedBytes: number; removedOffset: number | null } {
     this.ensureOpen()
+    this.ensureWritable('修复尾部')
+    this.assertWriteOwnership(true)
     if (!this.incompleteTail) return { truncatedBytes: 0, removedOffset: null }
     if (this.incompleteTail.bytes <= 0) {
       this.incompleteTail = undefined
@@ -586,6 +783,8 @@ export class EncryptedAppendLog {
 
   rebuildIndex(): { count: number } {
     this.ensureOpen()
+    this.ensureWritable('重建索引')
+    this.assertWriteOwnership(true)
     const fd = openSync(this.filePath, 'r')
     try {
       const stat = fstatSync(fd)
@@ -602,6 +801,8 @@ export class EncryptedAppendLog {
       // 重新打开索引 fd（旧 fd 可能指向被替换的旧 inode）。
       closeSync(this.idxFd)
       this.idxFd = openSync(this.indexPath, 'r+')
+      const newStat = fstatSync(this.idxFd)
+      this.idxIdentity = fileKey(newStat)
       this.count = entries.length
       this.mainBytes =
         entries.length > 0
@@ -618,6 +819,8 @@ export class EncryptedAppendLog {
 
   flush(): void {
     this.ensureOpen()
+    if (this.readOnly) return
+    this.assertWriteOwnership()
     fsyncSync(this.mainFd)
     fsyncSync(this.idxFd)
   }
@@ -625,27 +828,45 @@ export class EncryptedAppendLog {
   close(): void {
     if (this.closed) return
     this.closed = true
+    const failures: string[] = []
     try {
-      if (this.syncMode === 'close') {
+      if (!this.readOnly && this.syncMode === 'close') {
         try {
           fsyncSync(this.mainFd)
+        } catch (error) {
+          failures.push(`main fsync 失败：${error instanceof Error ? error.message : String(error)}`)
+        }
+        try {
           fsyncSync(this.idxFd)
-        } catch {
-          /* ignore */
+        } catch (error) {
+          failures.push(`index fsync 失败：${error instanceof Error ? error.message : String(error)}`)
         }
       }
     } finally {
       try {
         closeSync(this.mainFd)
-      } catch {
-        /* ignore */
+      } catch (error) {
+        failures.push(`main fd 关闭失败：${error instanceof Error ? error.message : String(error)}`)
       }
-      try {
-        closeSync(this.idxFd)
-      } catch {
-        /* ignore */
+      if (this.idxFd >= 0) {
+        try {
+          closeSync(this.idxFd)
+        } catch (error) {
+          failures.push(`index fd 关闭失败：${error instanceof Error ? error.message : String(error)}`)
+        }
       }
-      releaseFileLock(this.lockPath, this.lockToken)
+      if (this.lock) {
+        try {
+          const released = this.lock.release()
+          if (!released) {
+            // 锁已被替换或移除：不是本实例的锁，记录诊断但不误删新锁。
+            failures.push('锁文件已不属于当前实例，未删除')
+          }
+        } catch (error) {
+          failures.push(`锁释放失败：${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      if (failures.length > 0) this.closeFailure = failures.join('；')
     }
   }
 }
@@ -781,87 +1002,6 @@ function inspectIndex(
   }
 }
 
-function acquireFileLock(lockPath: string, staleMs: number): string {
-  const token = randomUUID()
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const fd = openSync(lockPath, 'wx', 0o600)
-      try {
-        const payload = Buffer.from(
-          JSON.stringify({ pid: process.pid, token, acquiredAt: Date.now() }),
-          'utf8',
-        )
-        writeSync(fd, payload)
-        fsyncSync(fd)
-      } finally {
-        closeSync(fd)
-      }
-      return token
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      let info: { pid?: unknown; token?: unknown; acquiredAt?: unknown; raw?: string } | null = null
-      try {
-        const raw = readFileSync(lockPath, 'utf8') as string
-        const parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown; acquiredAt?: unknown }
-        info = { ...parsed, raw }
-      } catch {
-        info = null
-      }
-      if (info && typeof info.pid === 'number') {
-        if (info.pid !== process.pid) {
-          let alive = false
-          try {
-            process.kill(info.pid, 0)
-            alive = true
-          } catch (err) {
-            alive = (err as NodeJS.ErrnoException).code !== 'ESRCH'
-          }
-          const expired =
-            typeof info.acquiredAt === 'number' && Date.now() - info.acquiredAt > staleMs
-          if (alive && !expired) {
-            throw new AppendLogError(
-              'LOCKED',
-              `会话日志正被其他进程写入（pid=${info.pid}），请稍后重试`,
-            )
-          }
-        } else {
-          throw new AppendLogError('LOCKED', '会话日志已在当前进程中打开')
-        }
-      } else {
-        // 锁文件损坏/残留：超过过期时间后回收，避免永久阻塞恢复。
-        try {
-          const stat = statSync(lockPath)
-          if (Date.now() - stat.mtimeMs <= staleMs) {
-            throw new AppendLogError('LOCKED', '会话日志存在未回收的锁文件')
-          }
-        } catch (err) {
-          if (err instanceof AppendLogError) throw err
-        }
-      }
-      try {
-        const currentRaw = existsSync(lockPath)
-          ? (readFileSync(lockPath, 'utf8') as string)
-          : null
-        if (currentRaw === null) continue
-        if (info?.raw !== undefined && currentRaw !== info.raw) continue
-        unlinkSync(lockPath)
-      } catch {
-        /* 重试独占创建 */
-      }
-    }
-  }
-  throw new AppendLogError('LOCKED', '无法获得会话日志文件锁')
-}
-
-function releaseFileLock(lockPath: string, token: string): void {
-  try {
-    const raw = readFileSync(lockPath, 'utf8') as string
-    const parsed = JSON.parse(raw) as { token?: unknown }
-    if (parsed.token === token) unlinkSync(lockPath)
-  } catch {
-    /* 锁可能已被判定过期回收 */
-  }
-}
 
 export interface AppendBackupMeta {
   formatVersion: 1

@@ -11,9 +11,10 @@ import {
   unlinkSync,
 } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { EncryptedStore } from './encrypted-store'
-import { KeyError, type FileKeyProvider } from './key-provider'
-import { StorageMigrator, MIGRATION_STATE_VERSION } from './migration'
+import { acquireOwnershipLock, OwnershipLockError } from './lock-ownership.ts'
+import { EncryptedStore } from './encrypted-store.ts'
+import { KeyError, type FileKeyProvider } from './key-provider.ts'
+import { StorageMigrator, MIGRATION_STATE_VERSION } from './migration.ts'
 import {
   assertGenerationName,
   assertSafeRelativePath,
@@ -21,13 +22,13 @@ import {
   sha256Hex,
   writeFileAtomicDurable,
   writeJsonAtomicDurable,
-} from './durable-fs'
+} from './durable-fs.ts'
 import {
   readFilesRecursive,
   summarizeFileMap,
   type LegacyFileMap,
   type StorageSummary,
-} from './synthetic'
+} from './synthetic.ts'
 
 /**
  * 用户主动导出的可迁移加密备份原型（M9 第二轮）。
@@ -596,89 +597,43 @@ function requiresReauthOf(manifest: BackupManifest): string[] {
 }
 
 interface RestoreLockHandle {
-  lockDir: string
+  lockPath: string
   token: string
   release: () => void
 }
 
 function acquireRestoreLock(targetDir: string, staleMs = 60_000): RestoreLockHandle {
-  const lockDir = `${targetDir}${RESTORE_LOCK_SUFFIX}`
-  const token = randomUUID()
-  const ownerPath = join(lockDir, 'owner.json')
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      mkdirSync(lockDir, { mode: 0o700 })
-      writeJsonAtomicDurable(ownerPath, {
-        pid: process.pid,
-        token,
-        acquiredAt: Date.now(),
-      })
-      return {
-        lockDir,
-        token,
-        release: () => {
-          try {
-            const owner = JSON.parse(readFileSync(ownerPath, 'utf8')) as { token?: unknown }
-            if (owner.token === token) {
-              unlinkSync(ownerPath)
-              rmdirSync(lockDir)
-            }
-          } catch {
-            /* 锁目录可能已被过期回收 */
-          }
-        },
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
-        throw new BackupError('TARGET_INVALID', '无法创建恢复独占锁，原数据未改动')
-      }
-      let owner: { pid?: unknown; token?: unknown; acquiredAt?: unknown } | null = null
-      let lockMtime = 0
-      try {
-        const parsedOwner = JSON.parse(readFileSync(ownerPath, 'utf8')) as {
-          pid?: unknown
-          token?: unknown
-          acquiredAt?: unknown
-        }
-        owner = parsedOwner
-        lockMtime = statSync(lockDir).mtimeMs
-      } catch {
-        try {
-          lockMtime = statSync(lockDir).mtimeMs
-        } catch {
-          lockMtime = 0
-        }
-      }
-      let stale = false
-      if (typeof owner?.pid === 'number') {
-        if (owner.pid === process.pid) {
-          stale = false
-        } else {
-          try {
-            process.kill(owner.pid, 0)
-            stale = Date.now() - (typeof owner.acquiredAt === 'number' ? owner.acquiredAt : 0) > staleMs
-          } catch (err) {
-            stale = (err as NodeJS.ErrnoException).code === 'ESRCH'
-          }
-        }
-      } else {
-        stale = lockMtime > 0 && Date.now() - lockMtime > staleMs
-      }
-      if (!stale) {
-        throw new BackupError(
-          'RESTORE_CONFLICT',
-          '另一个恢复操作正在写入该目标目录或存在未回收的恢复锁，请稍后重试',
-        )
-      }
-      try {
-        if (existsSync(ownerPath)) unlinkSync(ownerPath)
-        rmdirSync(lockDir)
-      } catch {
-        /* 重试独占创建 */
-      }
-    }
+  const lockPath = `${targetDir}${RESTORE_LOCK_SUFFIX}`
+  try {
+    mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 })
+  } catch {
+    throw new BackupError('TARGET_INVALID', '无法创建恢复独占锁，原数据未改动')
   }
-  throw new BackupError('RESTORE_CONFLICT', '无法获得目标目录恢复锁，原数据未改动')
+  let lock
+  try {
+    lock = acquireOwnershipLock(lockPath, {
+      purpose: 'backup-restore',
+      corruptGraceMs: Math.max(0, Math.min(2000, staleMs)),
+    })
+  } catch (error) {
+    if (error instanceof OwnershipLockError) {
+      throw new BackupError(
+        error.code === 'LOCKED' ? 'RESTORE_CONFLICT' : 'TARGET_INVALID',
+        `另一个恢复操作正在写入该目标目录或存在未回收的恢复锁：${error.message}`,
+      )
+    }
+    throw new BackupError('TARGET_INVALID', '无法创建恢复独占锁，原数据未改动')
+  }
+  let released = false
+  return {
+    lockPath,
+    token: lock.token,
+    release: () => {
+      if (released) return
+      released = true
+      lock.release()
+    },
+  }
 }
 
 interface TargetSnapshot {
