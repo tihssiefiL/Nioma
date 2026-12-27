@@ -260,6 +260,7 @@ interface EnvResult {
   experimentMarkerFiles?: string[]
   restartOk?: boolean
   missingLogBehavior?: unknown
+  securityScenarios?: Record<string, unknown>
 }
 
 async function runEnvironment(
@@ -493,6 +494,13 @@ async function runEnvironment(
       const thinkingPlain = join(sessionDir, 'thinking')
       fileChecks.thinkingEncryptedExists = existsSync(thinkingDir)
       fileChecks.thinkingPlaintextExists = existsSync(thinkingPlain)
+      fileChecks.indexDbExists = existsSync(join(harness.home, 'index', 'index.db'))
+      fileChecks.memoryPlaintextExists = existsSync(join(harness.home, 'memory.json'))
+      fileChecks.backupsPlaintextDirExists = existsSync(join(harness.home, 'backups'))
+      fileChecks.encryptedMemoryExists = existsSync(
+        join(experimentRoot, 'memory', 'memory.json.enc'),
+      )
+      fileChecks.encryptedBackupsExist = existsSync(join(experimentRoot, 'change-backups'))
     }
     result.fileChecks = fileChecks
     if (kind === 'encrypted') {
@@ -578,6 +586,193 @@ async function runEnvironment(
       } finally {
         if (existsSync(backup)) renameSync(backup, logPath)
       }
+    }
+
+    // 第十九轮新增：真实 Electron 下的安全场景（隔离临时 home + 合成数据）。
+    if (kind === 'encrypted') {
+      const scenarios: Record<string, unknown> = {}
+      const env = harness.env
+      const origFlag = env.NIOMA_ENCRYPTION_EXPERIMENT
+      const origMode = env.NIOMA_ENCRYPTION_EXPERIMENT_MODE
+      const origKey = env.NIOMA_ENCRYPTION_EXPERIMENT_TEST_KEY
+      const restoreEnv = (): void => {
+        if (origFlag === undefined) delete env.NIOMA_ENCRYPTION_EXPERIMENT
+        else env.NIOMA_ENCRYPTION_EXPERIMENT = origFlag
+        if (origMode === undefined) delete env.NIOMA_ENCRYPTION_EXPERIMENT_MODE
+        else env.NIOMA_ENCRYPTION_EXPERIMENT_MODE = origMode
+        if (origKey === undefined) delete env.NIOMA_ENCRYPTION_EXPERIMENT_TEST_KEY
+        else env.NIOMA_ENCRYPTION_EXPERIMENT_TEST_KEY = origKey
+      }
+      let blockedCounter = 0
+      const probeBlocked = async (): Promise<Record<string, unknown>> => {
+        blockedCounter += 1
+        const uniqueName = `SHOULD_NOT_CREATE_${blockedCounter}`
+        const launched = await harness.launch()
+        try {
+          const outcome = await launched.page.evaluate(async (name: string) => {
+            const win = window as unknown as { nioma: any }
+            const projects = await win.nioma.projects.list()
+            let createError = ''
+            try {
+              await win.nioma.projects.create({ name })
+            } catch (error) {
+              createError = String((error as { message?: string })?.message ?? error)
+            }
+            return { projects: projects.length, createError }
+          }, uniqueName)
+          return outcome
+        } finally {
+          await launched.app.close()
+        }
+      }
+      try {
+        // P26：加密项目元数据整体移走后重启 => 不得健康显示空项目/不得回退明文。
+        const metaPath = join(experimentRoot, 'meta', 'projects.json.enc')
+        const moved = `${metaPath}.scenario-moved`
+        renameSync(metaPath, moved)
+        try {
+          scenarios.p26 = await probeBlocked()
+          scenarios.p26.noNewMeta = !existsSync(metaPath)
+          scenarios.p26.noPlaintextFallback = !existsSync(join(harness.home, 'projects.json'))
+          if (scenarios.p26.projects !== 0 || !scenarios.p26.noNewMeta) {
+            throw new Error(`P26 元数据缺失场景异常：${JSON.stringify(scenarios.p26)}`)
+          }
+        } finally {
+          renameSync(moved, metaPath)
+        }
+
+        // P23：测试密钥不匹配（等价钥匙串不可解开数据密钥）=> 阻塞且不覆盖。
+        env.NIOMA_ENCRYPTION_EXPERIMENT_TEST_KEY = randomBytes(32).toString('hex')
+        scenarios.p23 = await probeBlocked()
+        scenarios.p23.noPlaintextFallback = !existsSync(join(harness.home, 'projects.json'))
+        if (!String(scenarios.p23.createError).includes('只读')) {
+          throw new Error(`P23 未进入只读阻塞：${JSON.stringify(scenarios.p23)}`)
+        }
+        restoreEnv()
+
+        // P30/P31：加密数据存在但实验配置缺失/模式开关关闭 => 阻塞，不静默切回明文。
+        delete env.NIOMA_ENCRYPTION_EXPERIMENT
+        scenarios.p30 = await probeBlocked()
+        scenarios.p30.noPlaintextFallback = !existsSync(join(harness.home, 'projects.json'))
+        if (!String(scenarios.p30.createError).includes('只读')) {
+          throw new Error(`P30 未进入只读阻塞：${JSON.stringify(scenarios.p30)}`)
+        }
+        restoreEnv()
+        env.NIOMA_ENCRYPTION_EXPERIMENT = '0'
+        scenarios.p31 = await probeBlocked()
+        scenarios.p31.noPlaintextFallback = !existsSync(join(harness.home, 'projects.json'))
+        if (!String(scenarios.p31.createError).includes('只读')) {
+          throw new Error(`P31 未进入只读阻塞：${JSON.stringify(scenarios.p31)}`)
+        }
+        restoreEnv()
+
+        // P24：迁移状态异常（未完成状态文件存在）=> 阻塞写入。
+        const migrationState = join(experimentRoot, 'migration-state.json')
+        writeFileSync(migrationState, JSON.stringify({ state: 'copying' }), 'utf8')
+        try {
+          scenarios.p24 = await probeBlocked()
+          if (!String(scenarios.p24.createError).includes('只读')) {
+            throw new Error(`P24 未进入只读阻塞：${JSON.stringify(scenarios.p24)}`)
+          }
+        } finally {
+          rmSync(migrationState, { force: true })
+        }
+
+        // P27：会话存在性标记损坏 => 历史读取明确报错，不返回空会话。
+        const markerPath = join(
+          sessionsRoot,
+          '.session-generations',
+          `${encodeURIComponent(sessionId)}.json`,
+        )
+        const markerOriginal = existsSync(markerPath) ? readFileSync(markerPath, 'utf8') : null
+        writeFileSync(markerPath, '{corrupt-marker', 'utf8')
+        try {
+          const launched = await harness.launch()
+          try {
+            scenarios.p27 = await launched.page.evaluate(async (id: string) => {
+              const win = window as unknown as { nioma: any }
+              try {
+                const turns = await win.nioma.session.history(id)
+                return { ok: true, count: Array.isArray(turns) ? turns.length : -1 }
+              } catch (error) {
+                return {
+                  ok: false,
+                  error: String((error as { message?: string })?.message ?? error),
+                }
+              }
+            }, sessionId)
+          } finally {
+            await launched.app.close()
+          }
+        } finally {
+          if (markerOriginal === null) rmSync(markerPath, { force: true })
+          else writeFileSync(markerPath, markerOriginal, 'utf8')
+        }
+        if (scenarios.p27 && (scenarios.p27 as { ok?: boolean }).ok === true) {
+          throw new Error('P27 标记损坏时仍返回了会话历史')
+        }
+
+        // P29：删除搜索索引数据库后重启，仍能从加密权威数据重建并命中。
+        const indexDir = join(harness.home, 'index')
+        scenarios.p29 = { indexDbDeleted: existsSync(indexDir) }
+        rmSync(indexDir, { recursive: true, force: true })
+        const launched = await harness.launch()
+        try {
+          let rebuilt: Record<string, unknown> = { hits: 0, attempts: 0 }
+          for (let attempt = 0; attempt < 30; attempt += 1) {
+            const searched = await launched.page.evaluate(async () =>
+              (await window.nioma.session.search({ query: 'E2E_ANSWER_MARKER', limit: 20 })) as {
+                hits?: Array<{ turnId?: string }>
+              },
+            )
+            const hits = (searched.hits ?? []).length
+            rebuilt = { hits, attempts: attempt + 1 }
+            if (hits > 0) break
+            await launched.page.waitForTimeout(200)
+          }
+          scenarios.p29 = { ...(scenarios.p29 as object), ...rebuilt }
+          if ((rebuilt.hits as number) <= 0) throw new Error('P29 索引重建后搜索无结果')
+        } finally {
+          await launched.app.close()
+        }
+
+        // P32：会话元数据与加密历史在多次启动后保持可读（多会话创建 + 重启）。
+        const createdExtra = await (async () => {
+          const l = await harness.launch()
+          try {
+            return await l.page.evaluate(async (ownerProjectId: string) => {
+              const win = window as unknown as { nioma: any }
+              const extra = await win.nioma.session.create({
+                mode: 'agent',
+                projectId: ownerProjectId,
+                title: 'E2E_MULTI_SESSION_MARKER',
+              })
+              return { sessionId: String(extra.id) }
+            }, created.projectId)
+          } finally {
+            await l.app.close()
+          }
+        })()
+        const restarted = await harness.launch()
+        try {
+          scenarios.p32 = await restarted.page.evaluate(async (extraId: string) => {
+            const win = window as unknown as { nioma: any }
+            const sessions = (await win.nioma.session.list()) as Array<{ id: string }>
+            return {
+              sessionCount: sessions.length,
+              extraRestored: sessions.some((session) => session.id === extraId),
+            }
+          }, createdExtra.sessionId)
+          if (!(scenarios.p32 as { extraRestored?: boolean }).extraRestored) {
+            throw new Error('P32 新会话在重启后丢失')
+          }
+        } finally {
+          await restarted.app.close()
+        }
+      } finally {
+        restoreEnv()
+      }
+      result.securityScenarios = scenarios
     }
 
     result.ok = true
