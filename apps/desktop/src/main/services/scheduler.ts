@@ -24,6 +24,8 @@ const DEFAULT_TICK_MS = 30_000
 export class Scheduler {
   private timer: ReturnType<typeof setInterval> | null = null
   private ticking = false
+  /** 记录存储曾因密钥不可用/损坏不可读；恢复后先跳过错过触发，不补跑有副作用任务。 */
+  private storeUnavailableSeen = false
   /**
    * 正在启动中的任务。
    *
@@ -51,18 +53,23 @@ export class Scheduler {
    * 但必须留下记录并把排期推进到下一次。
    */
   private sweepMissedOnStart(): void {
-    const now = this.now()
-    let changed = false
-    for (const schedule of this.deps.store.list()) {
-      if (!schedule.enabled || schedule.nextRunAt > now) continue
-      this.deps.store.advance(schedule.id, nextRunAt(schedule, now), undefined, now)
-      this.deps.store.pushRun(
-        schedule.id,
-        skipped('应用关闭期间错过触发，本次跳过', now),
-      )
-      changed = true
+    try {
+      const now = this.now()
+      let changed = false
+      for (const schedule of this.deps.store.list()) {
+        if (!schedule.enabled || schedule.nextRunAt > now) continue
+        this.deps.store.advance(schedule.id, nextRunAt(schedule, now), undefined, now)
+        this.deps.store.pushRun(
+          schedule.id,
+          skipped('应用关闭期间错过触发，本次跳过', now),
+        )
+        changed = true
+      }
+      if (changed) this.deps.onChanged?.()
+    } catch {
+      // 存储不可用（密钥锁定/损坏/blocked）：不补跑、不当作空列表。
+      this.storeUnavailableSeen = true
     }
-    if (changed) this.deps.onChanged?.()
   }
 
   stop(): void {
@@ -77,13 +84,35 @@ export class Scheduler {
     if (this.ticking) return
     this.ticking = true
     try {
+      let schedules: Schedule[]
+      try {
+        schedules = this.deps.store.list()
+      } catch {
+        this.storeUnavailableSeen = true
+        return
+      }
+      if (this.storeUnavailableSeen) {
+        // 存储恢复可用：先把不可用期间错过的触发记为 skipped 并推进排期，
+        // 不未经确认补跑有副作用的定时任务。
+        this.storeUnavailableSeen = false
+        this.sweepMissedOnStart()
+        try {
+          schedules = this.deps.store.list()
+        } catch {
+          this.storeUnavailableSeen = true
+          return
+        }
+      }
       const now = this.now()
       // 前一个任务启动期间，后续任务可能已被删除、暂停或改期。
-      for (const { id } of this.deps.store.list()) {
+      for (const { id } of schedules) {
         const schedule = this.deps.store.get(id)
         if (!schedule?.enabled || schedule.nextRunAt > now) continue
         await this.fire(schedule, now)
       }
+    } catch {
+      // 存储中途不可用：停止本轮，下一次 tick 重试；恢复后走错过跳过逻辑。
+      this.storeUnavailableSeen = true
     } finally {
       this.ticking = false
     }
@@ -93,23 +122,28 @@ export class Scheduler {
   settle(runId: string, ok: boolean, note?: string, text = ''): void {
     const pending = this.exports.get(runId)
     this.exports.delete(runId)
-    if (ok && pending) {
-      const before = pending.schedule
-      const current = this.deps.store.get(before.id)
-      if (current) {
-        try {
-          if (current.output !== before.output || current.directory !== before.directory ||
-            current.projectId !== before.projectId || current.sessionId !== before.sessionId ||
-            current.filename !== before.filename) throw new Error('任务保存设置已更改')
-          note = '已保存至 ' + pending.save(text)
-        } catch (error) {
-          ok = false
-          note = '回复保留在会话中，文件保存失败：' + (error instanceof Error ? error.message : String(error))
+    try {
+      if (ok && pending) {
+        const before = pending.schedule
+        const current = this.deps.store.get(before.id)
+        if (current) {
+          try {
+            if (current.output !== before.output || current.directory !== before.directory ||
+              current.projectId !== before.projectId || current.sessionId !== before.sessionId ||
+              current.filename !== before.filename) throw new Error('任务保存设置已更改')
+            note = '已保存至 ' + pending.save(text)
+          } catch (error) {
+            ok = false
+            note = '回复保留在会话中，文件保存失败：' + (error instanceof Error ? error.message : String(error))
+          }
         }
       }
+      this.deps.store.settleRun(runId, ok ? 'done' : 'failed', note, this.now())
+      this.deps.onChanged?.()
+    } catch {
+      // 存储不可用（密钥锁定/损坏/blocked）：保留会话回复，不因结算失败打断主流程。
+      this.storeUnavailableSeen = true
     }
-    this.deps.store.settleRun(runId, ok ? 'done' : 'failed', note, this.now())
-    this.deps.onChanged?.()
   }
 
   /** 手动“立即运行”：不推进既定排期，只多一条运行记录，并返回真实启动结果。 */

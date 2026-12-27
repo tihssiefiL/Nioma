@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   isComposerDraftKey,
@@ -32,6 +32,7 @@ import {
   type UiPrefsPatch,
 } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
+import type { ProtectedFileStorage } from '../storage/protected-file-storage'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 
 // 只保留正文仍在使用的标识。路径在恢复时还要对照会话的只读引用重新核对。
@@ -72,17 +73,55 @@ const DEFAULT_PREFS: UiPrefs = { theme: 'dark' }
  */
 export class UiPrefsStore {
   private readonly storePath: string
+  private readonly storage: ProtectedFileStorage | undefined
+  private loadError: Error | null = null
 
-  constructor(storePath: string = join(getConfigDir(), 'ui.json')) {
+  constructor(
+    storePath: string = join(getConfigDir(), 'ui.json'),
+    storage?: ProtectedFileStorage,
+  ) {
     this.storePath = storePath
+    this.storage = storage
+  }
+
+  /**
+   * 加密模式下读取失败（密钥不可用/损坏/blocked）记录错误并返回空，
+   * 后续 set 显式拒绝，绝不把默认值覆盖回原密文。
+   * 隔离实验首次启动若只有旧明文 ui.json，仅在密钥可用时导入为密文并清理明文文件。
+   */
+  private readRaw(): unknown {
+    if (this.storage) {
+      try {
+        let parsed = this.storage.readJsonOrNull<unknown>('ui.json')
+        if (parsed === null && this.storage.mode === 'encrypted' && existsSync(this.storePath)) {
+          const legacy = JSON.parse(readFileSync(this.storePath, 'utf8')) as unknown
+          this.storage.writeJson('ui.json', legacy)
+          try {
+            unlinkSync(this.storePath)
+          } catch {
+            /* 明文旧文件删除失败不改变已写入的密文权威 */
+          }
+          parsed = legacy
+        }
+        this.loadError = null
+        return parsed
+      } catch (error) {
+        this.loadError = error instanceof Error ? error : new Error(String(error))
+        return null
+      }
+    }
+    if (!existsSync(this.storePath)) return null
+    try {
+      return JSON.parse(readFileSync(this.storePath, 'utf8')) as unknown
+    } catch {
+      return null
+    }
   }
 
   get(): UiPrefs {
-    if (!existsSync(this.storePath)) return { ...DEFAULT_PREFS }
-
+    const parsed = this.readRaw()
+    if (typeof parsed !== 'object' || parsed === null) return { ...DEFAULT_PREFS }
     try {
-      const parsed: unknown = JSON.parse(readFileSync(this.storePath, 'utf8'))
-      if (typeof parsed !== 'object' || parsed === null) return { ...DEFAULT_PREFS }
       const stored = parsed as Partial<UiPrefs>
       const prefs: UiPrefs = {
         theme: isThemeMode(stored.theme) ? stored.theme : DEFAULT_PREFS.theme,
@@ -263,7 +302,14 @@ export class UiPrefsStore {
       }
     }
 
-    writeJsonFileAtomic(this.storePath, next)
+    if (this.storage) {
+      if (this.loadError) {
+        throw new Error(`无法保存界面设置：${this.loadError.message}`)
+      }
+      this.storage.writeJson('ui.json', next)
+    } else {
+      writeJsonFileAtomic(this.storePath, next)
+    }
     return next
   }
 

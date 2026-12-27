@@ -33,6 +33,8 @@ export interface ForkDeps {
   runtime: ForkRuntime
   /** Injectable id generator; tests pin it, production uses a UUID. */
   newId?: () => string
+  /** 加密模式：由 AttachmentService 把保留轮次引用到的附件密文重新加密到目标会话。 */
+  copyAttachments?: (sourceSessionId: string, targetSessionId: string, usedIds: Set<string>) => void
 }
 
 /** Event rows a fork carries over; anything else stays with the source. */
@@ -117,6 +119,7 @@ export async function forkSession(
       sourceDir,
       targetDir,
       kept,
+      ...(deps.copyAttachments ? { copyAttachments: deps.copyAttachments } : {}),
     })
 
     return store.createSession({
@@ -202,6 +205,7 @@ function copySessionFiles(args: {
   sourceDir: string
   targetDir: string
   kept: TurnRecord[]
+  copyAttachments?: (sourceSessionId: string, targetSessionId: string, usedIds: Set<string>) => void
 }): void {
   const { sessionLog, sourceSessionId, targetSessionId, sourceDir, targetDir, kept } = args
   const keptIds = new Set(kept.map((turn) => turn.id))
@@ -210,7 +214,15 @@ function copySessionFiles(args: {
   copyEventLog(sessionLog, sourceSessionId, targetSessionId, keptIds, sourceDir, targetDir)
   sessionLog.copyThinkingTo(sourceSessionId, targetSessionId, keptIds)
   copyGenerated(sourceDir, targetDir, kept)
-  copyAttachments(sourceDir, targetDir, kept)
+  if (args.copyAttachments) {
+    const usedIds = new Set<string>()
+    for (const turn of kept) {
+      for (const attachment of turn.attachments ?? []) usedIds.add(attachment.id)
+    }
+    if (usedIds.size > 0) args.copyAttachments(sourceSessionId, targetSessionId, usedIds)
+  } else {
+    copyAttachments(sourceDir, targetDir, kept)
+  }
   mkdirSync(targetDir, { recursive: true })
 }
 

@@ -11,6 +11,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -200,6 +201,10 @@ export class FileKeyProvider {
   private readonly instancePath: string
   private readonly registryPath: string
   private cachedInstanceId: string | null = null
+  /** 注册表解析缓存（按 stat 指纹失效；仍每次读目录状态以感知跨进程轮换/退役）。 */
+  private registryCache: { signature: string; registry: KeyRegistry } | null = null
+  /** 热路径解的 DEK 内存缓存：每次使用前仍校验钥匙串可用与密钥未退役。 */
+  private readonly hotKeyCache = new Map<string, DataKey>()
 
   constructor(options: KeyProviderOptions) {
     this.dataDir = options.dataDir
@@ -344,7 +349,21 @@ export class FileKeyProvider {
   }
 
   private readRegistry(): KeyRegistry | null {
-    if (!existsSync(this.registryPath)) return null
+    let signature: string
+    try {
+      const st = statSync(this.registryPath)
+      signature = `${st.ino}:${st.size}:${st.mtimeMs}`
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        this.registryCache = null
+        return null
+      }
+      throw new KeyError('KEY_UNAVAILABLE', '无法读取密钥注册表状态')
+    }
+    if (this.registryCache && this.registryCache.signature === signature) {
+      return this.registryCache.registry
+    }
     let parsed: unknown
     try {
       parsed = JSON.parse(readFileSync(this.registryPath, 'utf8'))
@@ -361,11 +380,13 @@ export class FileKeyProvider {
     ) {
       throw new KeyError('KEY_CORRUPT', '密钥注册表格式无效，原文件保留')
     }
+    this.registryCache = { signature, registry: registry as KeyRegistry }
     return registry as KeyRegistry
   }
 
   private writeRegistry(registry: KeyRegistry): void {
     writeFileAtomic(this.registryPath, `${JSON.stringify(registry, null, 2)}\n`)
+    this.registryCache = null
   }
 
   private contextFor(instanceId: string, entry: StoredKeyEntry): string {
@@ -496,6 +517,61 @@ export class FileKeyProvider {
     if (!entry) throw new KeyError('KEY_MISSING', '找不到该密钥标识对应的密钥')
     if (entry.retired) throw new KeyError('KEY_MISSING', '该密钥已退役，拒绝解密历史密文')
     return this.entryToKey(entry, instanceId)
+  }
+
+  /**
+   * 热路径（如逐事件 spool 加密）：缓存已解包 DEK 的内存副本，但每次调用仍：
+   * 1) 检查系统钥匙串当前可用（锁定/不可用时显式失败，不继续用缓存）；
+   * 2) 按注册表 stat 指纹校验密钥仍存在、未退役、用途一致。
+   * 这不是绕过钥匙串的旁路，只是避免每个事件重复 unwrap 与整文件解析。
+   */
+  getOrCreateCachedKey(purpose: string): DataKey {
+    this.assertKeyringAvailable()
+    const registry = this.readRegistry()
+    if (!registry) return this.getOrCreateKey(purpose, { create: true })
+    if (registry.instanceId !== this.instanceId) {
+      throw new KeyError('KEY_MISMATCH', '密钥注册表不属于当前安装实例')
+    }
+    const entries = Object.values(registry.keys).filter(
+      (entry) => entry.purpose === purpose && !entry.retired,
+    )
+    if (entries.length === 0) return this.getOrCreateKey(purpose, { create: true })
+    const current = entries.sort((a, b) => b.keyVersion - a.keyVersion)[0]!
+    return this.cachedEntryToKey(current, registry.instanceId)
+  }
+
+  getKeyByIdCached(kid: string): DataKey {
+    this.assertKeyringAvailable()
+    const instanceId = this.instanceId
+    const registry = this.readRegistry()
+    if (!registry) throw new KeyError('KEY_MISSING', '密钥注册表不存在')
+    if (registry.instanceId !== instanceId) {
+      throw new KeyError('KEY_MISMATCH', '密钥注册表不属于当前安装实例')
+    }
+    const entry = registry.keys[kid]
+    if (!entry) throw new KeyError('KEY_MISSING', '找不到该密钥标识对应的密钥')
+    if (entry.retired) throw new KeyError('KEY_MISSING', '该密钥已退役，拒绝解密历史密文')
+    return this.cachedEntryToKey(entry, instanceId)
+  }
+
+  /** 丢弃热路径内存中的 DEK 副本（应用主动锁定/关闭时调用）。 */
+  invalidateKeyCache(): void {
+    this.hotKeyCache.clear()
+  }
+
+  private cachedEntryToKey(entry: StoredKeyEntry, instanceId: string): DataKey {
+    const cached = this.hotKeyCache.get(entry.kid)
+    if (
+      cached &&
+      cached.purpose === entry.purpose &&
+      cached.keyVersion === entry.keyVersion &&
+      cached.key.length === KEY_BYTES
+    ) {
+      return cached
+    }
+    const key = this.entryToKey(entry, instanceId)
+    this.hotKeyCache.set(entry.kid, key)
+    return key
   }
 
   /**

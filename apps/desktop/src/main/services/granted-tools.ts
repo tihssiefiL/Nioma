@@ -18,15 +18,29 @@ import { contentVersion, coordinationKey, type FileAccessTracker } from './file-
  */
 const resolveToolPath = resolveWorkspacePath
 
+export interface GrantedReadVirtualOperations {
+  /** 返回 null 表示不是虚拟受控路径，走正常磁盘校验。 */
+  readFile?: (path: string) => Promise<Buffer | null>
+  access?: (path: string) => Promise<boolean | null>
+}
+
 export function createGrantedReadTool(
   grants: WorkspaceGrant[],
   pi: PiModule,
   tracker?: FileAccessTracker,
+  virtual?: GrantedReadVirtualOperations,
 ): ToolDefinition {
   return pi.createReadTool('.', {
     operations: {
       readFile: async (path) => {
         assertInsideGrant(path, grants)
+        if (virtual?.readFile) {
+          const resolved = await virtual.readFile(path)
+          if (resolved !== null) {
+            tracker?.observe(coordinationKey(path), contentVersion(resolved))
+            return resolved
+          }
+        }
         const buffer = readFileSync(path)
         // 记录本运行观察到的文件版本：并发保护在 write 前据此判断是否已被他人修改。
         tracker?.observe(coordinationKey(path), contentVersion(buffer))
@@ -36,6 +50,13 @@ export function createGrantedReadTool(
       },
       access: async (path) => {
         assertInsideGrant(path, grants)
+        if (virtual?.access) {
+          const handled = await virtual.access(path)
+          if (handled !== null) {
+            if (!handled) throw new Error(`文件不存在: ${path}`)
+            return
+          }
+        }
         if (!existsSync(path)) throw new Error(`文件不存在: ${path}`)
       },
       // 不提供 createReadStream：Pi 的 read 工具在有流实现时会绕过 readFile，

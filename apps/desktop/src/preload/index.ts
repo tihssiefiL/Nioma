@@ -740,6 +740,12 @@ const api = {
     setPrefs: (patch: Partial<GitPreferences>): Promise<GitPreferences> =>
       ipcRenderer.invoke(GIT_IPC.PREFS_SET, patch),
   },
+  gitDrafts: {
+    getAll: (): Record<string, unknown> => ipcRenderer.sendSync(GIT_IPC.DRAFTS_GET_SYNC) as Record<string, unknown>,
+    set: (projectId: string, draft: unknown): void => {
+      ipcRenderer.sendSync(GIT_IPC.DRAFT_SET_SYNC, projectId, draft)
+    },
+  },
   attachments: {
     pick: (sessionId: string): Promise<AttachmentInfo[]> =>
       ipcRenderer.invoke(ATTACHMENT_IPC.PICK, sessionId),

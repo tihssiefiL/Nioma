@@ -136,6 +136,8 @@ export function registerSessionIpc(
   onSessionsRemoved?: (removedSessionIds: string[]) => void,
   /** 会话步骤计划变化后唤醒远控订阅（手机无需发消息即可刷新）。 */
   onTasksChanged?: (sessionId: string) => void,
+  /** 会话级加密业务数据清理（引用等）。 */
+  onSessionDataCleanup?: (sessionId: string) => void,
 ): void {
   /** Server names a session choice may point at, for pruning removed servers. */
   const knownMcpServers = (): string[] => mcpStore?.list().map((server) => server.name) ?? []
@@ -540,6 +542,13 @@ export function registerSessionIpc(
           sessionDirGrants?.clearSession(removedId)
           // 会话名下的隐藏页面同样随之销毁，不能留到空闲回收才发现主语已删。
           void pages?.close(removedId).catch(() => undefined)
+          // 加密附件/引用等会话级索引与正文随会话移除清理（明文模式为 no-op）。
+          try {
+            attachments?.removeSessionAttachments(removedId)
+            onSessionDataCleanup?.(removedId)
+          } catch {
+            /* 会话删除不因附加清理失败而回滚 */
+          }
           // 释放该会话在加密存储中的写句柄/锁（文件本身保留）。
           try {
             const released = sessionLog.releaseSession(removedId)
@@ -585,7 +594,20 @@ export function registerSessionIpc(
     async (_event, input: unknown): Promise<SessionInfo> => {
       const request = assertForkInput(input)
       if (!runtime) throw new Error('会话分叉未启用')
-      const forked = await forkSession({ store, sessionLog, runtime }, request)
+      const forked = await forkSession(
+        {
+          store,
+          sessionLog,
+          runtime,
+          ...(attachments?.isEncryptedPersistence()
+            ? {
+                copyAttachments: (sourceSessionId: string, targetSessionId: string, usedIds: Set<string>) =>
+                  attachments.copySessionAttachments(sourceSessionId, targetSessionId, usedIds),
+              }
+            : {}),
+        },
+        request,
+      )
       // 分叉目录由复制直接写盘、不走 SessionLog.append：单独通知索引重建。
       searchIndex?.touch?.(forked.id)
       return forked

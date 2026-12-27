@@ -11,6 +11,7 @@ import type {
   SessionReference,
 } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
+import type { ProtectedFileStorage } from '../storage/protected-file-storage'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 import { FileService, readDirEntries } from './file-service'
 import { assertInsideGrant, isForbiddenRootPath, toReal } from './workspace'
@@ -76,6 +77,7 @@ export class ReferenceService {
   constructor(
     private readonly sessionsDir: string = join(getConfigDir(), 'sessions'),
     private readonly fileService: FileService = new FileService(),
+    private readonly storage?: ProtectedFileStorage,
   ) {}
 
   /**
@@ -272,6 +274,25 @@ export class ReferenceService {
   }
 
   private load(sessionId: string): SessionReference[] {
+    if (this.storage) {
+      // 加密模式：读取/校验失败显式抛出，绝不当作空引用列表覆盖磁盘数据。
+      const parsed = this.storage.readJsonOrNull<unknown>(`${sessionId}.json`)
+      if (parsed === null) return []
+      if (typeof parsed !== 'object' || parsed === null) {
+        throw new Error('加密会话引用结构无效，拒绝按空列表覆盖')
+      }
+      const items = (parsed as Partial<StoreShape>).items
+      if (!Array.isArray(items)) {
+        throw new Error('加密会话引用列表无效，拒绝按空列表覆盖')
+      }
+      return items.filter(isSessionReference).map((item) => ({
+        id: item.id,
+        path: item.path,
+        name: item.name,
+        kind: item.kind,
+        createdAt: item.createdAt,
+      }))
+    }
     const path = this.storePath(sessionId)
     if (!existsSync(path)) return []
     try {
@@ -303,6 +324,16 @@ export class ReferenceService {
         createdAt: item.createdAt,
       })),
     }
+    if (this.storage) {
+      this.storage.writeJson(`${sessionId}.json`, payload)
+      return
+    }
     writeJsonFileAtomic(this.storePath(sessionId), payload)
+  }
+
+  /** 会话移除时清理加密引用索引（明文模式仍由会话目录清理）。 */
+  removeSession(sessionId: string): void {
+    validateSessionId(sessionId)
+    if (this.storage) this.storage.delete(`${sessionId}.json`)
   }
 }

@@ -24,6 +24,7 @@ import type {
 } from '@nioma/protocol'
 import { describeError } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
+import type { ProtectedFileStorage } from '../storage/protected-file-storage'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 
 export interface SkillUsage {
@@ -251,6 +252,8 @@ export interface SkillStoreOptions {
   builtinDir?: string
   /** 遗留 `项目根/.nioma/skills` 扫描根（过渡期只读展示）。 */
   projectRoots?: readonly string[]
+  /** 加密实验模式：用户技能本体/资源/索引/使用记录全部落密文；内置与遗留仍只读扫描。 */
+  storage?: ProtectedFileStorage
 }
 
 /**
@@ -268,6 +271,7 @@ export class SkillStore {
   private readonly indexPath: string
   private readonly builtinDir: string | undefined
   private readonly projectRoots: readonly string[]
+  private readonly storage: ProtectedFileStorage | undefined
 
   constructor(options: SkillStoreOptions = {}) {
     this.options = options
@@ -276,6 +280,62 @@ export class SkillStore {
     this.indexPath = options.indexPath ?? join(getConfigDir(), 'skills-index.json')
     this.builtinDir = options.builtinDir
     this.projectRoots = options.projectRoots ?? []
+    this.storage = options.storage
+  }
+
+  private userPrefix(name: string): string {
+    if (!name || name.includes('/') || name.includes('\\') || name === '.' || name === '..') {
+      throw new Error(describeError('SKILL_NOT_FOUND', name))
+    }
+    return `users/${name}/`
+  }
+
+  private userSkillLocation(name: string): string {
+    return this.storage ? `nioma-encrypted-skill://${encodeURIComponent(name)}/SKILL.md` : join(this.skillsDir, name, 'SKILL.md')
+  }
+
+  private listUserResourcePaths(name: string): string[] {
+    if (!this.storage) return listSkillResources(join(this.skillsDir, name))
+    const prefix = this.userPrefix(name)
+    const out: string[] = []
+    for (const rel of this.storage.list(prefix)) {
+      const sub = rel.slice(prefix.length)
+      if (!sub || sub === 'SKILL.md') continue
+      if (isSkippedSkillResource(sub)) continue
+      out.push(sub)
+      if (out.length >= RESOURCE_LIST_MAX) break
+    }
+    return out.sort().slice(0, RESOURCE_LIST_MAX)
+  }
+
+  private scanUserSkills(): SkillMeta[] {
+    if (!this.storage) return scanSkillsDir(this.skillsDir, 'user')
+    const metas: SkillMeta[] = []
+    const names = new Set<string>()
+    for (const rel of this.storage.list('users/')) {
+      if (!rel.endsWith('/SKILL.md')) continue
+      const name = rel.slice('users/'.length, -'/SKILL.md'.length)
+      if (name && !name.includes('/')) names.add(name)
+    }
+    for (const name of [...names].sort()) {
+      const text = this.storage.readText(`users/${name}/SKILL.md`)
+      const parsed = parseSkillMarkdown(text, this.userSkillLocation(name))
+      if (!parsed) continue
+      const resources = this.listUserResourcePaths(name)
+      metas.push({
+        ...parsed.meta,
+        source: 'user',
+        ...(resources.length > 0 ? { resources } : {}),
+      })
+    }
+    return metas
+  }
+
+  private readUserSkillContent(meta: SkillMeta): string {
+    if (this.storage && meta.source === 'user') {
+      return this.storage.readText(`${this.userPrefix(meta.name)}SKILL.md`)
+    }
+    return readFileSync(meta.location, 'utf8')
   }
 
   /** Same library, but also scans the given project roots for legacy skills. */
@@ -292,7 +352,7 @@ export class SkillStore {
     this.ensureIndex()
     const index = this.readIndex()
     const metas = [
-      ...scanSkillsDir(this.skillsDir, 'user'),
+      ...this.scanUserSkills(),
       ...(this.builtinDir ? scanSkillsDir(this.builtinDir, 'builtin') : []),
       ...this.projectRoots.flatMap((root) =>
         scanSkillsDir(join(root, '.nioma', 'skills'), 'project-legacy'),
@@ -351,7 +411,7 @@ export class SkillStore {
     for (const meta of [
       ...legacy,
       ...(this.builtinDir ? scanSkillsDir(this.builtinDir, 'builtin') : []),
-      ...scanSkillsDir(this.skillsDir, 'user'),
+      ...this.scanUserSkills(),
     ]) {
       byName.set(meta.name, meta)
     }
@@ -389,7 +449,7 @@ export class SkillStore {
     if (!meta) return null
 
     try {
-      const parsed = parseSkillMarkdown(readFileSync(meta.location, 'utf8'), meta.location)
+      const parsed = parseSkillMarkdown(this.readUserSkillContent(meta), meta.location)
       if (!parsed) return null
       return { ...meta, body: parsed.body }
     } catch {
@@ -408,23 +468,41 @@ export class SkillStore {
 
     let content: string
     try {
-      content = readFileSync(info.location, 'utf8')
+      content = this.readUserSkillContent(info)
     } catch {
       throw new Error(describeError('SKILL_IMPORT_READ', info.location))
     }
-    const dir = dirname(info.location)
-    const resources = listSkillResources(dir).map((path) => {
-      const absolute = join(dir, path)
-      let size = 0
-      try {
-        size = statSync(absolute).size
-      } catch {
-        // 文件在读取瞬间消失时记 0，不阻断详情。
-      }
-      // 二进制资源仍然列出（它是技能的一部分，用户需要知道它有），
-      // 但不能给一个铁定报错的「查看」。
-      return { path, size, binary: !isTextResource(absolute) }
-    })
+    const resources =
+      this.storage && info.source === 'user'
+        ? this.listUserResourcePaths(info.name).map((path) => {
+            const rel = `${this.userPrefix(info.name)}${path}`
+            let size = 0
+            try {
+              size = this.storage!.blobSize(rel)
+            } catch {
+              /* 与明文路径一致：读取瞬间消失记 0 */
+            }
+            let binary = false
+            try {
+              const head = this.storage!.readBlobRange(rel, 0, Math.min(RESOURCE_SNIFF_BYTES, size))
+              binary = head.includes(0)
+            } catch {
+              binary = true
+            }
+            return { path, size, binary }
+          })
+        : listSkillResources(dirname(info.location)).map((path) => {
+            const absolute = join(dirname(info.location), path)
+            let size = 0
+            try {
+              size = statSync(absolute).size
+            } catch {
+              // 文件在读取瞬间消失时记 0，不阻断详情。
+            }
+            // 二进制资源仍然列出（它是技能的一部分，用户需要知道它有），
+            // 但不能给一个铁定报错的「查看」。
+            return { path, size, binary: !isTextResource(absolute) }
+          })
     const body = parseSkillMarkdown(content, info.location)?.body ?? content
     return { info, content, body, resources }
   }
@@ -459,7 +537,34 @@ export class SkillStore {
     resources?: Array<{ path: string; data: Uint8Array }>,
   ): SkillInfo {
     const dir = join(this.skillsDir, name)
-    if (resources === undefined) {
+    if (this.storage) {
+      const prefix = this.userPrefix(name)
+      if (resources === undefined) {
+        this.storage.writeText(`${prefix}SKILL.md`, content)
+      } else {
+        for (const resource of resources) {
+          if (!validateResourcePath(resource.path)) {
+            throw new Error(describeError('SKILL_ZIP_UNSAFE', resource.path))
+          }
+          if (resource.data.length > SKILL_RESOURCE_MAX_BYTES) {
+            throw new Error(describeError('SKILL_ZIP_TOO_LARGE', resource.path))
+          }
+        }
+        const existing = new Set(this.storage.list(prefix))
+        const keep = new Set<string>([`${prefix}SKILL.md`])
+        for (const resource of resources) {
+          if (isSkippedSkillResource(resource.path)) continue
+          const rel = `${prefix}${resource.path}`
+          keep.add(rel)
+          this.storage.writeBlob(rel, Buffer.from(resource.data))
+        }
+        this.storage.writeText(`${prefix}SKILL.md`, content)
+        for (const rel of existing) {
+          if (rel === `${prefix}SKILL.md`) continue
+          if (!keep.has(rel)) this.storage.deleteBlob(rel)
+        }
+      }
+    } else if (resources === undefined) {
       mkdirSync(dir, { recursive: true })
       // 原子性够用：先写临时文件再改名，避免半截 SKILL.md 被扫描到。
       const tmp = join(dir, 'SKILL.md.tmp')
@@ -527,7 +632,12 @@ export class SkillStore {
       throw new Error(describeError('SKILL_NOT_FOUND', '遗留项目技能请在项目内管理或先迁入库'))
     }
 
-    rmSync(join(this.skillsDir, name), { recursive: true, force: true })
+    if (this.storage) {
+      const prefix = this.userPrefix(name)
+      for (const rel of this.storage.list(prefix)) this.storage.deleteBlob(rel)
+    } else {
+      rmSync(join(this.skillsDir, name), { recursive: true, force: true })
+    }
     const index = this.readIndex()
     index.entries = index.entries.filter((item) => !(item.name === name && item.source === 'user'))
     this.writeIndex(index)
@@ -550,6 +660,9 @@ export class SkillStore {
       throw new Error(describeError('SKILL_RESOURCE_INVALID', resource))
     }
 
+    if (this.storage && meta.source === 'user') {
+      throw new Error('加密模式下技能资源不提供明文物理路径；请通过受控读取接口查看')
+    }
     const dir = dirname(meta.location)
     let realDir: string
     let realTarget: string
@@ -576,6 +689,28 @@ export class SkillStore {
    * 防符号链接逃逸；仅文本、单文件限大小。不开放任意文件访问。
    */
   loadResource(name: string, resource: string): string {
+    if (this.storage) {
+      const meta = this.list().find((item) => item.name === name && item.source === 'user')
+      if (meta) {
+        if (!validateResourcePath(resource)) {
+          throw new Error(describeError('SKILL_RESOURCE_INVALID', resource))
+        }
+        const rel = `${this.userPrefix(name)}${resource}`
+        let data: Buffer
+        try {
+          data = this.storage.readBlob(rel)
+        } catch {
+          throw new Error(describeError('SKILL_RESOURCE_NOT_FOUND', resource))
+        }
+        if (data.length > SKILL_RESOURCE_MAX_BYTES) {
+          throw new Error(describeError('SKILL_RESOURCE_TOO_LARGE', `${data.length} 字节`))
+        }
+        if (data.includes(0)) {
+          throw new Error(describeError('SKILL_RESOURCE_INVALID', '不是文本文件'))
+        }
+        return data.toString('utf8')
+      }
+    }
     const realTarget = this.resolveResourcePath(name, resource)
     const size = statSync(realTarget).size
     if (size > SKILL_RESOURCE_MAX_BYTES) {
@@ -625,8 +760,12 @@ export class SkillStore {
   }
 
   recordUsage(source: SkillSource, name: string): void {
-    mkdirSync(dirname(this.usagePath), { recursive: true })
     const event: UsageEvent = { source, name, at: Date.now() }
+    if (this.storage) {
+      this.storage.appendText('skill-usage.jsonl', `${JSON.stringify(event)}\n`)
+      return
+    }
+    mkdirSync(dirname(this.usagePath), { recursive: true })
     appendFileSync(this.usagePath, `${JSON.stringify(event)}\n`, 'utf8')
   }
 
@@ -636,7 +775,14 @@ export class SkillStore {
    */
   usageStats(library?: SkillMeta[]): Map<string, SkillUsage> {
     const stats = new Map<string, SkillUsage>()
-    if (!existsSync(this.usagePath)) return stats
+    let usageText: string | null
+    if (this.storage) {
+      usageText = this.storage.readTextOrNull('skill-usage.jsonl')
+      if (usageText === null) return stats
+    } else {
+      if (!existsSync(this.usagePath)) return stats
+      usageText = readFileSync(this.usagePath, 'utf8')
+    }
 
     const metas = library ?? this.list()
     const sourceByName = new Map<string, SkillSource>()
@@ -651,7 +797,7 @@ export class SkillStore {
       }
     }
 
-    for (const line of readFileSync(this.usagePath, 'utf8').split('\n')) {
+    for (const line of usageText.split('\n')) {
       if (!line.trim()) continue
       let event: UsageEvent
       try {
@@ -688,7 +834,7 @@ export class SkillStore {
   ensureIndex(): void {
     const index = this.readIndex()
     const discovered = [
-      ...scanSkillsDir(this.skillsDir, 'user'),
+      ...this.scanUserSkills(),
       ...(this.builtinDir ? scanSkillsDir(this.builtinDir, 'builtin') : []),
     ]
     const discoveredKeys = new Set(discovered.map((meta) => `${meta.source}:${meta.name}`))
@@ -717,28 +863,41 @@ export class SkillStore {
   }
 
   private readIndex(): IndexShape {
-    if (!existsSync(this.indexPath)) return { version: 1, entries: [] }
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(this.indexPath, 'utf8'))
+    let parsed: unknown
+    if (this.storage) {
+      parsed = this.storage.readJsonOrNull<unknown>('skills-index.json')
+      if (parsed === null) return { version: 1, entries: [] }
+      if (typeof parsed !== 'object' || parsed === null || !Array.isArray((parsed as Partial<IndexShape>).entries)) {
+        throw new Error('加密技能索引结构无效，拒绝按空索引覆盖')
+      }
+    } else {
+      if (!existsSync(this.indexPath)) return { version: 1, entries: [] }
+      try {
+        parsed = JSON.parse(readFileSync(this.indexPath, 'utf8')) as unknown
+      } catch {
+        return { version: 1, entries: [] }
+      }
       if (typeof parsed !== 'object' || parsed === null) return { version: 1, entries: [] }
-      const record = parsed as Partial<IndexShape>
-      const entries = Array.isArray(record.entries)
-        ? record.entries.filter(
-            (entry): entry is SkillIndexEntry =>
-              typeof entry === 'object' &&
-              entry !== null &&
-              typeof entry.name === 'string' &&
-              (entry.source === 'user' || entry.source === 'builtin') &&
-              typeof entry.global === 'boolean',
-          )
-        : []
-      return { version: 1, entries }
-    } catch {
-      return { version: 1, entries: [] }
     }
+    const record = parsed as Partial<IndexShape>
+    const entries = Array.isArray(record.entries)
+      ? record.entries.filter(
+          (entry): entry is SkillIndexEntry =>
+            typeof entry === 'object' &&
+            entry !== null &&
+            typeof entry.name === 'string' &&
+            (entry.source === 'user' || entry.source === 'builtin') &&
+            typeof entry.global === 'boolean',
+        )
+      : []
+    return { version: 1, entries }
   }
 
   private writeIndex(index: IndexShape): void {
+    if (this.storage) {
+      this.storage.writeJson('skills-index.json', index)
+      return
+    }
     writeJsonFileAtomic(this.indexPath, index)
   }
 }

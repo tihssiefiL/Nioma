@@ -458,7 +458,8 @@ async function main(): Promise<void> {
   scanHome('afterRestart')
 
   // ---------------------------------------------------------------- P45/P46：事件队列强制溢出 + 崩溃/写失败/锁定
-  const spoolDir = join(experimentRoot, 'spool')
+  // 组件级队列测试使用独立 spool 路径，避免与正在运行的真实主进程队列共用同一文件。
+  const spoolDir = join(experimentRoot, 'spool-e2e-r21')
   const spoolPath = join(spoolDir, 'events.spool.enc')
   const keyring = new MockSystemKeyring('nioma-encryption-experiment', Buffer.from(testKey, 'hex'))
   const provider = new FileKeyProvider({

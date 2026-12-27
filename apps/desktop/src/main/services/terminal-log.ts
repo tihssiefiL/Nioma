@@ -3,7 +3,8 @@ import { open, readdir } from 'node:fs/promises'
 import { ERROR_CODES, type TerminalLogEntry, type TerminalLogSnapshot } from '@nioma/protocol'
 import { join } from 'node:path'
 import { getConfigDir } from '../config-paths'
-import { auditFilePath } from './audit-log'
+import type { ProtectedFileStorage } from '../storage/protected-file-storage'
+import { auditDateStamp, auditFilePath } from './audit-log'
 
 interface TerminalIssue {
   source: 'terminal' | 'bash' | 'shell_run' | 'resolver'
@@ -30,11 +31,41 @@ export function terminalLogDir(): string {
   return join(getConfigDir(), 'logs', 'terminal')
 }
 
+let terminalStorage: ProtectedFileStorage | null = null
+let terminalSink: ((issue: TerminalIssue) => void) | null = null
+
+/** 加密实验模式：终端诊断日志写密文（logs/terminal/* 不再落明文）。 */
+export function configureTerminalLogStorage(storage: ProtectedFileStorage | null): void {
+  terminalStorage = storage
+}
+
+/** runtime 反向 RPC 上报通道（仅 utilityProcess 侧配置）。 */
+export function configureTerminalLogSink(sink: ((issue: TerminalIssue) => void) | null): void {
+  terminalSink = sink
+}
+
 export function terminalIssue(issue: TerminalIssue, dir = terminalLogDir()): void {
+  if (terminalSink) {
+    try {
+      terminalSink(issue)
+    } catch {
+      /* ignore */
+    }
+    return
+  }
+  const ts = Date.now()
+  const line = JSON.stringify({ ts, platform: process.platform, ...issue }) + '\n'
+  if (terminalStorage) {
+    try {
+      terminalStorage.appendText(`${auditDateStamp(ts)}.jsonl`, line)
+    } catch {
+      // 加密不可用时拒绝写明文。
+    }
+    return
+  }
   try {
-    const ts = Date.now()
     mkdirSync(dir, { recursive: true })
-    appendFileSync(auditFilePath(ts, dir), JSON.stringify({ ts, platform: process.platform, ...issue }) + '\n', { mode: 0o600 })
+    appendFileSync(auditFilePath(ts, dir), line, { mode: 0o600 })
   } catch {
     // 日志写入失败不能影响命令或覆盖原始异常。
   }
@@ -81,6 +112,41 @@ function parseEntry(line: string, refs: Map<string, string>): TerminalLogEntry |
 export async function readTerminalLogs(dir = terminalLogDir()): Promise<TerminalLogSnapshot> {
   const snapshot: TerminalLogSnapshot = { entries: [], truncated: false, skipped: 0 }
   const refs = new Map<string, string>()
+  if (terminalStorage) {
+    const files = terminalStorage
+      .list('')
+      .filter((name) => /^\d{4}-\d\d-\d\d\.jsonl$/.test(name))
+      .sort()
+      .reverse()
+    let budget = 4 * 1024 * 1024
+    for (const name of files) {
+      if (snapshot.entries.length >= 500 || budget <= 0) {
+        snapshot.truncated = true
+        break
+      }
+      const text = terminalStorage.readTextOrNull(name)
+      if (text === null) continue
+      const buffer = Buffer.from(text, 'utf8')
+      const length = Math.min(buffer.length, budget)
+      budget -= length
+      const lines = buffer.subarray(buffer.length - length).toString('utf8').split('\n')
+      if (buffer.length > length) {
+        lines.shift()
+        snapshot.truncated = true
+      }
+      for (const line of lines.reverse()) {
+        if (!line.trim()) continue
+        if (snapshot.entries.length === 500) {
+          snapshot.truncated = true
+          break
+        }
+        const entry = parseEntry(line, refs)
+        if (entry) snapshot.entries.push(entry)
+        else snapshot.skipped++
+      }
+    }
+    return snapshot
+  }
   const files = (await readdir(dir, { withFileTypes: true }).catch(error => {
     if (error.code === 'ENOENT') return []
     throw error

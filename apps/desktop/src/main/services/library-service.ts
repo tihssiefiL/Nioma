@@ -45,6 +45,10 @@ import type {
   TodoItem,
 } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
+import {
+  isProtectedStorageError,
+  type ProtectedFileStorage,
+} from '../storage/protected-file-storage'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 import type { AttachmentService } from './attachment-service'
 import type { ProjectTodoStore } from './project-todo-store'
@@ -74,6 +78,8 @@ export interface LibraryServiceOptions {
   projects?: ProjectLookup
   templatesPath?: string
   assetsDir?: string
+  /** 加密实验模式：模板与库资源落密文（不写明文 library-templates/library-assets）。 */
+  storage?: ProtectedFileStorage
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -196,11 +202,13 @@ export class LibraryService {
   private readonly projects?: ProjectLookup
   private readonly templatesPath: string
   private readonly assetsDir: string
+  private readonly storage: ProtectedFileStorage | undefined
 
   constructor(options: LibraryServiceOptions) {
     this.todos = options.todos
     this.attachments = options.attachments
     this.projects = options.projects
+    this.storage = options.storage
     const base = getConfigDir()
     this.templatesPath = options.templatesPath ?? join(base, 'library-templates.json')
     this.assetsDir = options.assetsDir ?? join(base, 'library-assets')
@@ -815,6 +823,30 @@ export class LibraryService {
 
   /** 启动时复核孤儿资源：只清理没有被任何存活/回收站条目或模板引用的文件。 */
   sweepOrphans(): number {
+    if (this.storage) {
+      const healthy = this.templatesReadable()
+      if (!healthy) return 0
+      const referenced = new Set<string>()
+      for (const item of this.todos.allItems()) {
+        for (const asset of item.content?.attachments ?? []) referenced.add(asset.id)
+      }
+      for (const entry of this.loadTemplates()) {
+        for (const asset of entry.content.attachments) referenced.add(asset.id)
+      }
+      let removed = 0
+      for (const rel of this.storage.listBlobPaths('assets/')) {
+        const name = rel.slice('assets/'.length)
+        if (!ASSET_ID_PATTERN.test(name)) continue
+        if (referenced.has(name)) continue
+        try {
+          this.storage.deleteBlob(rel)
+          removed += 1
+        } catch {
+          // 清理失败不影响主流程，下次启动再试。
+        }
+      }
+      return removed
+    }
     if (!existsSync(this.assetsDir)) return 0
     const healthy = this.templatesReadable()
     if (!healthy) return 0
@@ -846,13 +878,40 @@ export class LibraryService {
     return join(this.assetsDir, id)
   }
 
+  private assetRelPath(id: string): string {
+    safeAssetId(id)
+    return `assets/${id}`
+  }
+
   private writeAsset(data: Buffer, meta: Omit<LibraryAsset, 'id' | 'size' | 'createdAt'>): LibraryAsset {
     if (data.length === 0) throw new Error(describeError('LIBRARY_ASSET_MISSING', '资源内容为空'))
     if (data.length > MAX_LIBRARY_ASSET_BYTES) {
       throw new Error(describeError('LIBRARY_ASSET_TOO_LARGE', `${data.length} 字节`))
     }
-    mkdirSync(this.assetsDir, { recursive: true })
     const id = randomUUID()
+    if (this.storage) {
+      const rel = this.assetRelPath(id)
+      this.storage.writeBlob(rel, data)
+      const size = this.storage.blobSize(rel)
+      if (size !== data.length) {
+        try {
+          this.storage.deleteBlob(rel)
+        } catch {
+          /* ignore */
+        }
+        throw new Error(describeError('LIBRARY_ASSET_MISSING', '写入校验失败'))
+      }
+      return {
+        id,
+        name: meta.name,
+        mimeType: meta.mimeType,
+        size: data.length,
+        kind: meta.kind,
+        source: meta.source,
+        createdAt: Date.now(),
+      }
+    }
+    mkdirSync(this.assetsDir, { recursive: true })
     const target = this.assetFilePath(id)
     const temp = `${target}.tmp-${randomUUID()}`
     writeFileSync(temp, data, { flag: 'wx' })
@@ -874,12 +933,14 @@ export class LibraryService {
   }
 
   private copyAttachmentAsset(input: LibraryAttachmentInput): LibraryAsset {
-    const { path, mimeType } = this.attachments.fileFor(input.sessionId, input.attachmentId)
-    const data = readFileSync(path)
-    const info = this.attachments
-      .list(input.sessionId)
-      .find((item) => item.id === input.attachmentId)
-    if (!info) throw new Error(describeError('LIBRARY_ASSET_MISSING', '附件不存在'))
+    let content: { attachment: import('@nioma/protocol').AttachmentInfo; data: Buffer }
+    try {
+      content = this.attachments.readContent(input.sessionId, input.attachmentId)
+    } catch {
+      throw new Error(describeError('LIBRARY_ASSET_MISSING', '附件不存在'))
+    }
+    const { attachment: info, data } = content
+    const mimeType = info.mimeType
     const kind: LibraryAsset['kind'] =
       info.kind === 'image'
         ? 'image'
@@ -930,6 +991,18 @@ export class LibraryService {
   }
 
   private readAsset(asset: LibraryAsset): Buffer {
+    if (this.storage) {
+      try {
+        const data = this.storage.readBlobOrNull(this.assetRelPath(asset.id))
+        if (data === null) throw new Error(describeError('LIBRARY_ASSET_MISSING', asset.name))
+        return data
+      } catch (error) {
+        if (isProtectedStorageError(error) && error.code === 'STORE_NOT_FOUND') {
+          throw new Error(describeError('LIBRARY_ASSET_MISSING', asset.name))
+        }
+        throw error
+      }
+    }
     const path = this.assetFilePath(asset.id)
     if (!existsSync(path)) throw new Error(describeError('LIBRARY_ASSET_MISSING', asset.name))
     return readFileSync(path)
@@ -990,7 +1063,20 @@ export class LibraryService {
 
   /* --- 内部：模板文件 ---------------------------------------------------- */
 
+  private readTemplatesRawEncrypted(): unknown {
+    return this.storage!.readJsonOrNull<unknown>('templates.json')
+  }
+
   private templatesReadable(): boolean {
+    if (this.storage) {
+      try {
+        const parsed = this.readTemplatesRawEncrypted()
+        if (parsed === null) return true
+        return isObject(parsed) && Array.isArray(parsed.entries)
+      } catch {
+        return false
+      }
+    }
     if (!existsSync(this.templatesPath)) return true
     try {
       const parsed: unknown = JSON.parse(readFileSync(this.templatesPath, 'utf8'))
@@ -1002,6 +1088,12 @@ export class LibraryService {
 
   /** 写入前读取：文件损坏时拒绝写入，避免用空列表覆盖已有模板。 */
   private loadTemplatesForWrite(): LibraryEntry[] {
+    if (this.storage) {
+      if (!this.templatesReadable()) {
+        throw new Error(describeError('LIBRARY_STORE_CORRUPT'))
+      }
+      return this.loadTemplatesRaw()
+    }
     if (!existsSync(this.templatesPath)) return []
     if (!this.templatesReadable()) {
       throw new Error(describeError('LIBRARY_STORE_CORRUPT'))
@@ -1010,6 +1102,16 @@ export class LibraryService {
   }
 
   private loadTemplatesRaw(): LibraryEntry[] {
+    if (this.storage) {
+      const parsed = this.readTemplatesRawEncrypted()
+      if (parsed === null) return []
+      if (!isObject(parsed) || !Array.isArray(parsed.entries)) {
+        throw new Error(describeError('LIBRARY_STORE_CORRUPT'))
+      }
+      return parsed.entries
+        .map(sanitizeEntry)
+        .filter((entry): entry is LibraryEntry => entry !== null)
+    }
     if (!existsSync(this.templatesPath)) return []
     try {
       const parsed: unknown = JSON.parse(readFileSync(this.templatesPath, 'utf8'))
@@ -1028,7 +1130,12 @@ export class LibraryService {
   }
 
   private writeTemplates(entries: LibraryEntry[]): void {
-    writeJsonFileAtomic(this.templatesPath, { version: 1, entries } satisfies TemplatesShape)
+    const payload: TemplatesShape = { version: 1, entries }
+    if (this.storage) {
+      this.storage.writeJson('templates.json', payload)
+      return
+    }
+    writeJsonFileAtomic(this.templatesPath, payload)
   }
 
   private findTemplate(scope: LibraryScopeRef, id: string): LibraryEntry {

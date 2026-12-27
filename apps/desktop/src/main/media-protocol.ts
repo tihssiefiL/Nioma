@@ -20,9 +20,13 @@ import { parseByteRange } from './media-range'
  */
 
 export interface ResolvedMedia {
-  /** 已校验、确认在允许根目录内的绝对路径。 */
-  path: string
+  /** 已校验、确认在允许根目录内的绝对路径（明文模式/生成文件/工作区文件）。 */
+  path?: string
   mimeType: string
+  /** 加密附件：不提供明文物理路径，通过受控区间/流式读取返回内容。 */
+  size?: number
+  readRange?: (start: number, endExclusive: number) => Buffer
+  createReadStream?: () => Readable
 }
 
 export type MediaResolver = (reference: MediaReference) => ResolvedMedia | null
@@ -55,42 +59,76 @@ export function registerMediaProtocol(resolve: MediaResolver): void {
     const resolved = resolve(reference)
     if (!resolved) return errorResponse(404, '文件不存在或不在允许范围内')
 
-    let size = 0
-    try {
-      const stat = statSync(resolved.path)
-      if (!stat.isFile()) return errorResponse(404, '不是文件')
-      size = stat.size
-    } catch {
-      // 文件可能在标签打开后被删掉：明确 404，让 <img>/<video> 走 onError。
-      return errorResponse(404, '文件不存在')
-    }
-
     const headers: Record<string, string> = {
       'Content-Type': resolved.mimeType,
       'Accept-Ranges': 'bytes',
       'Cache-Control': 'no-store',
     }
 
-    const range = parseByteRange(request.headers.get('Range'), size)
-    if (!range) {
+    if (typeof resolved.path === 'string') {
+      let size = 0
+      try {
+        const stat = statSync(resolved.path)
+        if (!stat.isFile()) return errorResponse(404, '不是文件')
+        size = stat.size
+      } catch {
+        // 文件可能在标签打开后被删掉：明确 404，让 <img>/<video> 走 onError。
+        return errorResponse(404, '文件不存在')
+      }
+      const range = parseByteRange(request.headers.get('Range'), size)
+      if (!range) {
+        return new Response(
+          Readable.toWeb(createReadStream(resolved.path)) as ReadableStream,
+          { status: 200, headers: { ...headers, 'Content-Length': String(size) } },
+        )
+      }
+      const chunkSize = range.end - range.start + 1
       return new Response(
-        Readable.toWeb(createReadStream(resolved.path)) as ReadableStream,
-        { status: 200, headers: { ...headers, 'Content-Length': String(size) } },
+        Readable.toWeb(createReadStream(resolved.path, { start: range.start, end: range.end })) as ReadableStream,
+        {
+          status: 206,
+          headers: {
+            ...headers,
+            'Content-Range': `bytes ${range.start}-${range.end}/${size}`,
+            'Content-Length': String(chunkSize),
+          },
+        },
       )
     }
 
-    const chunkSize = range.end - range.start + 1
-    return new Response(
-      Readable.toWeb(createReadStream(resolved.path, { start: range.start, end: range.end })) as ReadableStream,
-      {
+    const size = resolved.size
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) {
+      return errorResponse(404, '文件不存在')
+    }
+    const range = parseByteRange(request.headers.get('Range'), size)
+    try {
+      if (!range) {
+        if (resolved.createReadStream) {
+          return new Response(
+            Readable.toWeb(resolved.createReadStream()) as ReadableStream,
+            { status: 200, headers: { ...headers, 'Content-Length': String(size) } },
+          )
+        }
+        if (!resolved.readRange) return errorResponse(500, '读取失败')
+        return new Response(new Uint8Array(resolved.readRange(0, size)), {
+          status: 200,
+          headers: { ...headers, 'Content-Length': String(size) },
+        })
+      }
+      if (!resolved.readRange) return errorResponse(500, '读取失败')
+      const chunkSize = range.end - range.start + 1
+      const data = resolved.readRange(range.start, range.end + 1)
+      return new Response(new Uint8Array(data), {
         status: 206,
         headers: {
           ...headers,
           'Content-Range': `bytes ${range.start}-${range.end}/${size}`,
           'Content-Length': String(chunkSize),
         },
-      },
-    )
+      })
+    } catch {
+      return errorResponse(404, '文件不存在或无法解密')
+    }
   })
 }
 

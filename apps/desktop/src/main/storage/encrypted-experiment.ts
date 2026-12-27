@@ -9,6 +9,9 @@ import {
   ShellHistoryStore,
   type ShellHistoryPersistence,
 } from '../services/shell-history-store'
+import { ProjectTodoStore, type TodoPersistence } from '../services/project-todo-store'
+import { ScheduleStore, type SchedulePersistence } from '../services/schedule-store'
+import type { AttachmentPersistence } from '../services/attachment-service'
 import {
   createBlockedAnalysisPersistence,
   createBlockedSessionTaskPersistence,
@@ -22,6 +25,18 @@ import {
   createEncryptedMemoryPersistence,
 } from './memory-encryption'
 import { SessionLog, type SessionLogStorage } from '../services/session-log'
+import {
+  createBlockedFileStorage,
+  createEncryptedFileStorage,
+  type ProtectedFileStorage,
+} from './protected-file-storage'
+import { createAttachmentPersistence, createBlockedAttachmentPersistence } from './attachment-encryption'
+import {
+  createBlockedSchedulePersistence,
+  createBlockedTodoPersistence,
+  createSchedulePersistence,
+  createTodoPersistence,
+} from './service-persistence'
 import {
   EncryptedSessionLogStorage,
   SessionStorageError,
@@ -107,6 +122,19 @@ export interface EncryptedExperimentResolution {
   analysisStoreFactory?: () => AnalysisStore
   shellHistoryPersistence?: ShellHistoryPersistence
   shellHistoryStoreFactory?: () => ShellHistoryStore
+  attachmentsPersistence?: AttachmentPersistence
+  remoteAttachmentsStorage?: ProtectedFileStorage
+  todoPersistence?: TodoPersistence
+  todoStoreFactory?: () => ProjectTodoStore
+  schedulePersistence?: SchedulePersistence
+  scheduleStoreFactory?: () => ScheduleStore
+  referenceStorage?: ProtectedFileStorage
+  libraryStorage?: ProtectedFileStorage
+  uiPrefsStorage?: ProtectedFileStorage
+  skillStorage?: ProtectedFileStorage
+  terminalLogStorage?: ProtectedFileStorage
+  auditLogStorage?: ProtectedFileStorage
+  gitDraftsStorage?: ProtectedFileStorage
   /** 权威状态摘要（只含非敏感初始化信息）；用于启动决策与诊断。 */
   storageState?: ExperimentStorageStateSummary
 }
@@ -147,6 +175,19 @@ export interface EncryptedExperimentStorageBundle {
   analysisStoreFactory: () => AnalysisStore
   shellHistoryPersistence: ShellHistoryPersistence
   shellHistoryStoreFactory: () => ShellHistoryStore
+  attachmentsPersistence: AttachmentPersistence
+  remoteAttachmentsStorage: ProtectedFileStorage
+  todoPersistence: TodoPersistence
+  todoStoreFactory: () => ProjectTodoStore
+  schedulePersistence: SchedulePersistence
+  scheduleStoreFactory: () => ScheduleStore
+  referenceStorage: ProtectedFileStorage
+  libraryStorage: ProtectedFileStorage
+  uiPrefsStorage: ProtectedFileStorage
+  skillStorage: ProtectedFileStorage
+  terminalLogStorage: ProtectedFileStorage
+  auditLogStorage: ProtectedFileStorage
+  gitDraftsStorage: ProtectedFileStorage
   getStateSummary: () => ExperimentStorageStateSummary
 }
 
@@ -185,6 +226,85 @@ function mapKeyError(error: KeyError): PersistenceReadState {
     message: error.message,
     retryable: false,
     recoveryRequired: true,
+  }
+}
+
+function createEncryptedServiceStorages(
+  rootDir: string,
+  provider: FileKeyProvider,
+  now: () => number,
+): {
+  attachmentsPersistence: AttachmentPersistence
+  remoteAttachmentsStorage: ProtectedFileStorage
+  todoPersistence: TodoPersistence
+  schedulePersistence: SchedulePersistence
+  referenceStorage: ProtectedFileStorage
+  libraryStorage: ProtectedFileStorage
+  uiPrefsStorage: ProtectedFileStorage
+  skillStorage: ProtectedFileStorage
+  terminalLogStorage: ProtectedFileStorage
+  auditLogStorage: ProtectedFileStorage
+  gitDraftsStorage: ProtectedFileStorage
+} {
+  const make = (name: string, purpose: string): ProtectedFileStorage =>
+    createEncryptedFileStorage({
+      rootDir,
+      dir: join(rootDir, name),
+      provider,
+      purpose,
+      now,
+    })
+  const todoStorage = make('todos', 'project-todos')
+  const scheduleStorage = make('schedules', 'schedules')
+  return {
+    attachmentsPersistence: createAttachmentPersistence(make('attachments', 'attachments')),
+    remoteAttachmentsStorage: make('remote-uploads', 'remote-attachments'),
+    todoPersistence: createTodoPersistence(todoStorage),
+    schedulePersistence: createSchedulePersistence(scheduleStorage),
+    referenceStorage: make('references', 'session-references'),
+    libraryStorage: make('library', 'library'),
+    uiPrefsStorage: make('ui', 'ui-prefs'),
+    skillStorage: make('skills', 'user-skills'),
+    terminalLogStorage: make('logs-terminal', 'terminal-logs'),
+    auditLogStorage: make('audit', 'audit-logs'),
+    gitDraftsStorage: make('git-drafts', 'git-drafts'),
+  }
+}
+
+function createBlockedServiceStorages(
+  rootDir: string,
+  reason: string,
+  code: string,
+): {
+  attachmentsPersistence: AttachmentPersistence
+  remoteAttachmentsStorage: ProtectedFileStorage
+  todoPersistence: TodoPersistence
+  schedulePersistence: SchedulePersistence
+  referenceStorage: ProtectedFileStorage
+  libraryStorage: ProtectedFileStorage
+  uiPrefsStorage: ProtectedFileStorage
+  skillStorage: ProtectedFileStorage
+  terminalLogStorage: ProtectedFileStorage
+  auditLogStorage: ProtectedFileStorage
+  gitDraftsStorage: ProtectedFileStorage
+} {
+  const make = (name: string, purpose: string): ProtectedFileStorage =>
+    createBlockedFileStorage(join(rootDir, name), reason, code, purpose)
+  const attachmentsStorage = make('attachments', 'attachments')
+  const todoStorage = make('todos', 'project-todos')
+  const scheduleStorage = make('schedules', 'schedules')
+  return {
+    attachmentsPersistence: createBlockedAttachmentPersistence(attachmentsStorage),
+    remoteAttachmentsStorage: make('remote-uploads', 'remote-attachments'),
+    todoPersistence: createBlockedTodoPersistence(todoStorage),
+    schedulePersistence: createBlockedSchedulePersistence(scheduleStorage),
+    referenceStorage: make('references', 'session-references'),
+    libraryStorage: make('library', 'library'),
+    uiPrefsStorage: make('ui', 'ui-prefs'),
+    skillStorage: make('skills', 'user-skills'),
+    terminalLogStorage: make('logs-terminal', 'terminal-logs'),
+    auditLogStorage: make('audit', 'audit-logs'),
+    gitDraftsStorage: make('git-drafts', 'git-drafts'),
   }
 }
 
@@ -381,6 +501,7 @@ export function createEncryptedExperimentStorage(
   const taskPersistence = createEncryptedSessionTaskPersistence(documentOptions)
   const analysisPersistence = createEncryptedAnalysisPersistence(documentOptions)
   const shellHistoryPersistence = createEncryptedShellHistoryPersistence(documentOptions)
+  const serviceStores = createEncryptedServiceStorages(rootDir, provider, now)
 
   return {
     rootDir,
@@ -408,6 +529,11 @@ export function createEncryptedExperimentStorage(
     shellHistoryPersistence,
     shellHistoryStoreFactory: () =>
       new ShellHistoryStore(join(rootDir, 'shell'), { persistence: shellHistoryPersistence }),
+    ...serviceStores,
+    todoStoreFactory: () =>
+      new ProjectTodoStore(join(rootDir, 'todos', 'todos.json'), sessionsDir, serviceStores.todoPersistence),
+    scheduleStoreFactory: () =>
+      new ScheduleStore(join(rootDir, 'schedules', 'schedules.json'), serviceStores.schedulePersistence),
     getStateSummary,
   }
 }
@@ -489,6 +615,7 @@ function blockedResolution(
   const taskPersistence = createBlockedSessionTaskPersistence(assessment.reason)
   const analysisPersistence = createBlockedAnalysisPersistence(assessment.reason)
   const shellHistoryPersistence = createBlockedShellHistoryPersistence(assessment.reason)
+  const serviceStores = createBlockedServiceStorages(assessment.rootDir, assessment.reason, code)
   return {
     enabled: false,
     blocked: true,
@@ -516,6 +643,18 @@ function blockedResolution(
     shellHistoryPersistence,
     shellHistoryStoreFactory: () =>
       new ShellHistoryStore(join(assessment.rootDir, 'shell'), { persistence: shellHistoryPersistence }),
+    ...serviceStores,
+    todoStoreFactory: () =>
+      new ProjectTodoStore(
+        join(assessment.rootDir, 'todos', 'todos.json'),
+        join(assessment.rootDir, 'sessions'),
+        serviceStores.todoPersistence,
+      ),
+    scheduleStoreFactory: () =>
+      new ScheduleStore(
+        join(assessment.rootDir, 'schedules', 'schedules.json'),
+        serviceStores.schedulePersistence,
+      ),
   }
 }
 
@@ -910,6 +1049,19 @@ export function resolveEncryptedStorageExperiment(
     analysisStoreFactory: bundle.analysisStoreFactory,
     shellHistoryPersistence: bundle.shellHistoryPersistence,
     shellHistoryStoreFactory: bundle.shellHistoryStoreFactory,
+    attachmentsPersistence: bundle.attachmentsPersistence,
+    remoteAttachmentsStorage: bundle.remoteAttachmentsStorage,
+    todoPersistence: bundle.todoPersistence,
+    todoStoreFactory: bundle.todoStoreFactory,
+    schedulePersistence: bundle.schedulePersistence,
+    scheduleStoreFactory: bundle.scheduleStoreFactory,
+    referenceStorage: bundle.referenceStorage,
+    libraryStorage: bundle.libraryStorage,
+    uiPrefsStorage: bundle.uiPrefsStorage,
+    skillStorage: bundle.skillStorage,
+    terminalLogStorage: bundle.terminalLogStorage,
+    auditLogStorage: bundle.auditLogStorage,
+    gitDraftsStorage: bundle.gitDraftsStorage,
     storageState: summary,
     storageMode: 'encrypted',
     startup: assessment,

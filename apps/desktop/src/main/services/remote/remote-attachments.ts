@@ -24,7 +24,7 @@ import {
   type RemoteAttachmentFinishResult,
 } from '@nioma/protocol'
 import type { AttachmentService } from '../attachment-service'
-import { assertInsideGrant } from '../workspace'
+import type { ProtectedFileStorage } from '../../storage/protected-file-storage'
 import { RemoteError } from './remote-error'
 
 /** 上传会话（未完成）：只存在于内存，进程重启即丢弃并清理临时文件。 */
@@ -72,6 +72,11 @@ export interface RemoteAttachmentStoreOptions {
   maxPendingBytes?: number
   /** 草稿附件在 finish 后的保留时间（等用户点发送）。 */
   draftTtlMs?: number
+  /**
+   * 加密模式临时存储（Remote 上传分块与草稿附件）。提供后不再读写明文
+   * `dir/uploads` 与 `dir/drafts`，所有临时内容立即以密文落盘。
+   */
+  storage?: ProtectedFileStorage
 }
 
 const MAX_NAME_LENGTH = 160
@@ -99,6 +104,8 @@ export class RemoteAttachmentStore {
   private readonly draftTtlMs: number
   private readonly uploadsDir: string
   private readonly draftsDir: string
+  private readonly storage: ProtectedFileStorage | undefined
+  private storageInitError: unknown = null
 
   constructor(private readonly options: RemoteAttachmentStoreOptions) {
     this.now = options.now ?? (() => Date.now())
@@ -109,6 +116,19 @@ export class RemoteAttachmentStore {
     this.maxPendingUploads = options.maxPendingUploads ?? REMOTE_ATTACHMENT_LIMITS.maxPendingUploads
     this.maxPendingBytes = options.maxPendingBytes ?? REMOTE_ATTACHMENT_LIMITS.maxPendingBytes
     this.draftTtlMs = options.draftTtlMs ?? 30 * 60 * 1000
+    this.storage = options.storage
+    if (this.storage) {
+      // 加密模式：不触碰/不创建明文临时目录；启动时清理上次残留的密文临时文件。
+      this.uploadsDir = ''
+      this.draftsDir = ''
+      try {
+        this.clearEncryptedTempFiles()
+      } catch (error) {
+        // blocked 模式允许应用继续启动，但上传/草稿操作显式失败。
+        this.storageInitError = error
+      }
+      return
+    }
     this.uploadsDir = join(options.dir, 'uploads')
     this.draftsDir = join(options.dir, 'drafts')
     // 进程重启后内存状态已丢失，磁盘上的残留临时文件都是孤立的。
@@ -116,6 +136,47 @@ export class RemoteAttachmentStore {
     rmSync(this.draftsDir, { recursive: true, force: true })
     mkdirSync(this.uploadsDir, { recursive: true })
     mkdirSync(this.draftsDir, { recursive: true })
+  }
+
+  private partPath(uploadId: string): string {
+    return this.storage ? `uploads/${uploadId}.part` : join(this.uploadsDir, `${uploadId}.part`)
+  }
+
+  private draftPath(uploadId: string): string {
+    return this.storage ? `drafts/${uploadId}.blob` : join(this.draftsDir, `${uploadId}.bin`)
+  }
+
+  private mapStorageError(error: unknown): RemoteError {
+    if (error instanceof RemoteError) return error
+    const message = error instanceof Error ? error.message : String(error)
+    return new RemoteError('REMOTE_ATTACHMENT_INVALID', `加密临时附件存储不可用：${message}`)
+  }
+
+  private assertStorageReady(): void {
+    if (!this.storage) return
+    if (this.storageInitError) throw this.mapStorageError(this.storageInitError)
+  }
+
+  private clearEncryptedTempFiles(): void {
+    if (!this.storage) return
+    this.storageInitError = null
+    for (const prefix of ['uploads/', 'drafts/']) {
+      for (const rel of this.storage.list(prefix)) {
+        this.storage.deleteBlob(rel)
+      }
+    }
+  }
+
+  private deleteTempPath(path: string): void {
+    if (this.storage) {
+      try {
+        this.storage.deleteBlob(path)
+      } catch {
+        /* 清理失败不影响内存状态回收 */
+      }
+      return
+    }
+    rmSync(path, { force: true })
   }
 
   limits() {
@@ -174,9 +235,18 @@ export class RemoteAttachmentStore {
     }
 
     const uploadId = `ra-${this.now().toString(36)}-${randomBytes(6).toString('hex')}`
-    const path = join(this.uploadsDir, `${uploadId}.part`)
+    const path = this.partPath(uploadId)
     const now = this.now()
-    writeFileSync(path, Buffer.alloc(0), { flag: 'wx' })
+    if (this.storage) {
+      try {
+        this.assertStorageReady()
+        this.storage.createAppendBlob(path)
+      } catch (error) {
+        throw this.mapStorageError(error)
+      }
+    } else {
+      writeFileSync(path, Buffer.alloc(0), { flag: 'wx' })
+    }
     this.pending.set(uploadId, {
       uploadId,
       deviceId: device.id,
@@ -225,7 +295,15 @@ export class RemoteAttachmentStore {
     if (data.length < this.chunkSize && data.length < remaining) {
       throw new RemoteError('REMOTE_ATTACHMENT_INVALID', '分块长度不足')
     }
-    appendFileSync(upload.path, data)
+    if (this.storage) {
+      try {
+        this.storage.appendBlobChunk(upload.path, index, data)
+      } catch (error) {
+        throw this.mapStorageError(error)
+      }
+    } else {
+      appendFileSync(upload.path, data)
+    }
     upload.hash.update(data)
     upload.received += data.length
     upload.nextIndex += 1
@@ -241,7 +319,12 @@ export class RemoteAttachmentStore {
     if (upload.received !== upload.size) {
       throw new RemoteError('REMOTE_ATTACHMENT_INVALID', '附件尚未上传完成')
     }
-    const data = readFileSync(upload.path)
+    let data: Buffer
+    try {
+      data = this.storage ? this.storage.readBlob(upload.path) : readFileSync(upload.path)
+    } catch (error) {
+      throw this.mapStorageError(error)
+    }
     if (data.length !== upload.size) throw new RemoteError('REMOTE_ATTACHMENT_INVALID', '附件长度不一致')
     if (input.sha256 !== undefined) {
       const expected = typeof input.sha256 === 'string' ? normalizeSha256(input.sha256) : undefined
@@ -269,8 +352,16 @@ export class RemoteAttachmentStore {
       source: 'upload',
       createdAt: this.now(),
     }
-    const draftPath = join(this.draftsDir, `${upload.uploadId}.bin`)
-    writeFileSync(draftPath, data, { flag: 'wx' })
+    const draftPath = this.draftPath(upload.uploadId)
+    if (this.storage) {
+      try {
+        this.storage.writeBlob(draftPath, data)
+      } catch (error) {
+        throw this.mapStorageError(error)
+      }
+    } else {
+      writeFileSync(draftPath, data, { flag: 'wx' })
+    }
     this.drafts.set(upload.uploadId, {
       id: upload.uploadId,
       deviceId: upload.deviceId,
@@ -319,21 +410,10 @@ export class RemoteAttachmentStore {
     }
     const service = this.options.attachmentService
     try {
-      const root = service.uploadRoot(sessionId)
-      const path = service.filePathFor(sessionId, item.id)
-      assertInsideGrant(path, [{ root, mode: 'read', source: 'session-attachment', grantedAt: Date.now() }])
-      if (!lstatSync(path).isFile()) throw new Error()
-      const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
-      try {
-        const stat = fstatSync(fd)
-        if (!stat.isFile() || stat.size !== item.size) throw new Error()
-        const bytes = Buffer.alloc(Math.min(this.chunkSize, item.size - offset))
-        const count = readSync(fd, bytes, 0, bytes.length, offset)
-        if (!count) throw new Error()
-        return { offset, size: item.size, data: bytes.subarray(0, count).toString('base64') }
-      } finally {
-        closeSync(fd)
-      }
+      const length = Math.min(this.chunkSize, item.size - offset)
+      const bytes = service.readRange(sessionId, item.id, offset, length)
+      if (bytes.length !== length) throw new Error()
+      return { offset, size: item.size, data: bytes.toString('base64') }
     } catch {
       throw new RemoteError('REMOTE_ATTACHMENT_MISSING')
     }
@@ -366,7 +446,12 @@ export class RemoteAttachmentStore {
         result.push(id)
         continue
       }
-      const data = readFileSync(draft.path)
+      let data: Buffer
+      try {
+        data = this.storage ? this.storage.readBlob(draft.path) : readFileSync(draft.path)
+      } catch (error) {
+        throw this.mapStorageError(error)
+      }
       const attachment = this.importIntoSession(sessionId, data, draft.info.name, draft.info.mimeType)
       this.dropDraft(draft)
       result.push(attachment.id)
@@ -409,6 +494,14 @@ export class RemoteAttachmentStore {
   dispose(): void {
     for (const upload of [...this.pending.values()]) this.dropPending(upload)
     for (const draft of [...this.drafts.values()]) this.dropDraft(draft)
+    if (this.storage) {
+      try {
+        this.clearEncryptedTempFiles()
+      } catch {
+        /* 退出清理失败不影响内存回收，下次启动继续清理 */
+      }
+      return
+    }
     rmSync(this.uploadsDir, { recursive: true, force: true })
     rmSync(this.draftsDir, { recursive: true, force: true })
   }
@@ -462,12 +555,12 @@ export class RemoteAttachmentStore {
 
   private dropPending(upload: PendingUpload): void {
     this.pending.delete(upload.uploadId)
-    rmSync(upload.path, { force: true })
+    this.deleteTempPath(upload.path)
   }
 
   private dropDraft(draft: DraftAttachment): void {
     this.drafts.delete(draft.id)
-    rmSync(draft.path, { force: true })
+    this.deleteTempPath(draft.path)
   }
 }
 

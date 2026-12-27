@@ -6,10 +6,46 @@ import type { SavedContent, TaskRun, TodoItem } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 
-interface StoreShape {
+export interface TodoStoreShape {
   version: 1
   items: TodoItem[]
 }
+
+export interface TodoPersistenceError {
+  code: string
+  message: string
+  retryable: boolean
+  recoveryRequired: boolean
+}
+
+export type TodoPersistenceReadResult =
+  | { kind: 'ok'; value: unknown }
+  | { kind: 'missing' }
+  | { kind: 'error'; error: TodoPersistenceError }
+
+export interface TodoPersistence {
+  read(): TodoPersistenceReadResult
+  write(value: TodoStoreShape): void
+}
+
+export class ProjectTodoStoreError extends Error {
+  readonly code: string
+  readonly retryable: boolean
+  readonly recoveryRequired: boolean
+  constructor(
+    code: string,
+    message: string,
+    options: { retryable?: boolean; recoveryRequired?: boolean } = {},
+  ) {
+    super(message)
+    this.name = 'ProjectTodoStoreError'
+    this.code = code
+    this.retryable = options.retryable ?? false
+    this.recoveryRequired = options.recoveryRequired ?? false
+  }
+}
+
+interface StoreShape extends TodoStoreShape {}
 
 interface LegacyShape {
   items?: unknown
@@ -113,15 +149,26 @@ export class ProjectTodoStore {
   private data: StoreShape
   private readonly storePath: string
   private readonly sessionsDir: string
+  private readonly persistence: TodoPersistence | undefined
+  private loadError: ProjectTodoStoreError | null = null
 
   constructor(
     storePath: string = join(getConfigDir(), 'todos.json'),
     sessionsDir: string = join(getConfigDir(), 'sessions'),
+    persistence?: TodoPersistence,
   ) {
     this.storePath = storePath
     this.sessionsDir = sessionsDir
-    this.backupBeforeUpgrade()
+    this.persistence = persistence
+    if (!persistence) this.backupBeforeUpgrade()
     this.data = this.load()
+  }
+
+  /** 加密模式读取失败后所有业务入口显式失败，绝不当作空清单覆盖原数据。 */
+  private ensureReadable(): void {
+    if (this.loadError) {
+      throw new ProjectTodoStoreError(this.loadError.code, this.loadError.message, this.loadError)
+    }
   }
 
   /**
@@ -140,6 +187,7 @@ export class ProjectTodoStore {
   }
 
   list(scope: Scope): TodoItem[] {
+    this.ensureReadable()
     return this.data.items
       .filter((item) => sameScope(item, scope) && isLive(item))
       .sort((a, b) => a.createdAt - b.createdAt)
@@ -147,16 +195,19 @@ export class ProjectTodoStore {
 
   /** 回收站中的条目（软删除），按删除时间倒序。 */
   listDeleted(scope: Scope): TodoItem[] {
+    this.ensureReadable()
     return this.data.items
       .filter((item) => sameScope(item, scope) && !isLive(item))
       .sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0))
   }
 
   get(scope: Scope, id: string): TodoItem | undefined {
+    this.ensureReadable()
     return this.data.items.find((item) => item.id === id && sameScope(item, scope) && isLive(item))
   }
 
   add(scope: Scope, text: string): TodoItem {
+    this.ensureReadable()
     const trimmed = text.trim()
     if (!trimmed) throw new Error('待办内容不能为空')
 
@@ -181,6 +232,7 @@ export class ProjectTodoStore {
    * 磁盘上的其他窗口写入；`asCopy` 时生成新 ID 忽略原版本。
    */
   save(scope: Scope, input: TodoDetailInput): TodoItem {
+    this.ensureReadable()
     const now = Date.now()
     const title = input.title.trim() || input.content.body.trim().split(/\r?\n/)[0]?.trim() || '未命名任务'
     const text = (input.text?.trim() || title).slice(0, 500)
@@ -224,6 +276,7 @@ export class ProjectTodoStore {
   }
 
   toggle(scope: Scope, id: string): TodoItem {
+    this.ensureReadable()
     const existing = this.findInScope(scope, id)
     const next: TodoItem = { ...existing, done: !existing.done, updatedAt: Date.now() }
     this.replace(next)
@@ -231,6 +284,7 @@ export class ProjectTodoStore {
   }
 
   setDone(scope: Scope, id: string, done: boolean): TodoItem {
+    this.ensureReadable()
     const existing = this.findInScope(scope, id)
     if (existing.done === done) return existing
     const next: TodoItem = { ...existing, done, updatedAt: Date.now() }
@@ -239,6 +293,7 @@ export class ProjectTodoStore {
   }
 
   setPinned(scope: Scope, id: string, pinned: boolean): TodoItem {
+    this.ensureReadable()
     const existing = this.findInScope(scope, id)
     const next: TodoItem = { ...existing, pinned, updatedAt: Date.now() }
     this.replace(next)
@@ -247,6 +302,7 @@ export class ProjectTodoStore {
 
   /** 批量写入手动顺序：传入的 id 按顺序赋 rank，其余条目不动。 */
   setRanks(scope: Scope, ids: string[]): void {
+    this.ensureReadable()
     const rankById = new Map(ids.map((id, index) => [id, index]))
     let changed = false
     const items = this.data.items.map((item) => {
@@ -263,6 +319,7 @@ export class ProjectTodoStore {
   }
 
   setRun(scope: Scope, id: string, run: TaskRun, runs?: TaskRun[]): TodoItem {
+    this.ensureReadable()
     const existing = this.findInScope(scope, id)
     const next: TodoItem = {
       ...existing,
@@ -276,6 +333,7 @@ export class ProjectTodoStore {
 
   /** 所有范围内的条目（含回收站），仅用于资源引用计数与孤儿清理。 */
   allItems(): TodoItem[] {
+    this.ensureReadable()
     return [...this.data.items]
   }
 
@@ -284,6 +342,7 @@ export class ProjectTodoStore {
    * 普通纯文本待办保持硬删除（旧行为与测试不变）。
    */
   remove(scope: Scope, id: string): void {
+    this.ensureReadable()
     const existing = this.findInScope(scope, id)
     if (!existing.content) {
       this.data = { ...this.data, items: this.data.items.filter((item) => item.id !== id) }
@@ -295,6 +354,7 @@ export class ProjectTodoStore {
   }
 
   restore(scope: Scope, id: string): TodoItem {
+    this.ensureReadable()
     const existing = this.findInScope(scope, id, true)
     if (isLive(existing)) return existing
     const next: TodoItem = { ...existing, updatedAt: Date.now() }
@@ -309,7 +369,10 @@ export class ProjectTodoStore {
    * their list the moment the panel stops reading per-session files.
    */
   migrateSession(sessionId: string, scope: Scope): number {
+    this.ensureReadable()
     if (!sessionId) return 0
+    // 加密模式不读取/回写旧明文会话 todo.json，避免把明文副本重新落盘。
+    if (this.persistence) return 0
     const legacyPath = join(this.sessionsDir, sessionId, 'todo.json')
     if (!existsSync(legacyPath)) return 0
 
@@ -370,6 +433,46 @@ export class ProjectTodoStore {
   }
 
   private load(): StoreShape {
+    if (this.persistence) {
+      let result: TodoPersistenceReadResult
+      try {
+        result = this.persistence.read()
+      } catch (error) {
+        this.loadError = new ProjectTodoStoreError(
+          'TODO_READ_FAILED',
+          `项目待办读取失败：${error instanceof Error ? error.message : String(error)}`,
+          { retryable: true },
+        )
+        return { version: 1, items: [] }
+      }
+      if (result.kind === 'missing') return { version: 1, items: [] }
+      if (result.kind === 'error') {
+        this.loadError = new ProjectTodoStoreError(result.error.code, result.error.message, result.error)
+        return { version: 1, items: [] }
+      }
+      const parsed = result.value
+      if (typeof parsed !== 'object' || parsed === null) {
+        this.loadError = new ProjectTodoStoreError(
+          'TODO_STORE_CORRUPT',
+          '加密项目待办结构无效，拒绝按空清单覆盖',
+          { recoveryRequired: true },
+        )
+        return { version: 1, items: [] }
+      }
+      const items = (parsed as Partial<StoreShape>).items
+      if (!Array.isArray(items)) {
+        this.loadError = new ProjectTodoStoreError(
+          'TODO_STORE_CORRUPT',
+          '加密项目待办列表无效，拒绝按空清单覆盖',
+          { recoveryRequired: true },
+        )
+        return { version: 1, items: [] }
+      }
+      return {
+        version: 1,
+        items: items.map(normalizeItem).filter((item): item is TodoItem => item !== null),
+      }
+    }
     if (!existsSync(this.storePath)) return { version: 1, items: [] }
 
     try {
@@ -389,6 +492,22 @@ export class ProjectTodoStore {
   }
 
   private flush(): void {
+    if (this.persistence) {
+      try {
+        this.persistence.write(this.data)
+      } catch (error) {
+        const code =
+          typeof (error as { code?: unknown } | null)?.code === 'string'
+            ? (error as { code: string }).code
+            : 'TODO_WRITE_FAILED'
+        throw new ProjectTodoStoreError(
+          code,
+          `项目待办写入失败：${error instanceof Error ? error.message : String(error)}`,
+          { retryable: true },
+        )
+      }
+      return
+    }
     writeJsonFileAtomic(this.storePath, this.data)
   }
 }

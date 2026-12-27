@@ -11,9 +11,43 @@ import {
 } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 
-interface ScheduleFile {
+export interface ScheduleFile {
   version: 1
   items: Schedule[]
+}
+
+export interface SchedulePersistenceError {
+  code: string
+  message: string
+  retryable: boolean
+  recoveryRequired: boolean
+}
+
+export type SchedulePersistenceReadResult =
+  | { kind: 'ok'; value: unknown }
+  | { kind: 'missing' }
+  | { kind: 'error'; error: SchedulePersistenceError }
+
+export interface SchedulePersistence {
+  read(): SchedulePersistenceReadResult
+  write(value: ScheduleFile): void
+}
+
+export class ScheduleStoreError extends Error {
+  readonly code: string
+  readonly retryable: boolean
+  readonly recoveryRequired: boolean
+  constructor(
+    code: string,
+    message: string,
+    options: { retryable?: boolean; recoveryRequired?: boolean } = {},
+  ) {
+    super(message)
+    this.name = 'ScheduleStoreError'
+    this.code = code
+    this.retryable = options.retryable ?? false
+    this.recoveryRequired = options.recoveryRequired ?? false
+  }
 }
 
 /**
@@ -25,21 +59,44 @@ interface ScheduleFile {
 export class ScheduleStore {
   private backupRequired = false
   private items: Schedule[] = []
+  private loadError: ScheduleStoreError | null = null
+  private readonly file: string
+  private readonly persistence: SchedulePersistence | undefined
 
-  constructor(private readonly file: string = join(getConfigDir(), 'schedules.json')) {
+  constructor(
+    file: string = join(getConfigDir(), 'schedules.json'),
+    persistence?: SchedulePersistence,
+  ) {
+    this.file = file
+    this.persistence = persistence
     this.load()
   }
 
+  /** 加密模式读取失败（密钥不可用/损坏）时显式失败，不返回空列表。 */
+  private ensureUsable(): void {
+    if (this.loadError) {
+      throw new ScheduleStoreError(this.loadError.code, this.loadError.message, this.loadError)
+    }
+  }
+
+  /** 供调度器判断读取是否可用（不吞掉错误）。 */
+  isUsable(): boolean {
+    return this.loadError === null
+  }
+
   list(): Schedule[] {
+    this.ensureUsable()
     return this.items.map((item) => ({ ...item, history: [...item.history] }))
   }
 
   get(id: string): Schedule | undefined {
+    this.ensureUsable()
     const found = this.items.find((item) => item.id === id)
     return found ? { ...found, history: [...found.history] } : undefined
   }
 
   create(input: ScheduleInput, now = Date.now()): Schedule {
+    this.ensureUsable()
     const error = validateScheduleInput(input)
     if (error) throw new Error(error)
 
@@ -58,6 +115,7 @@ export class ScheduleStore {
   }
 
   update(id: string, patch: Partial<ScheduleInput> & { enabled?: boolean }, now = Date.now()): Schedule {
+    this.ensureUsable()
     const current = this.items.find((item) => item.id === id)
     if (!current) throw new Error('定时任务不存在，请刷新列表')
 
@@ -99,12 +157,14 @@ export class ScheduleStore {
   }
 
   remove(id: string): void {
+    this.ensureUsable()
     this.items = this.items.filter((item) => item.id !== id)
     this.save()
   }
 
   /** 触发后推进下一次时间；顺带记住目标会话。 */
   advance(id: string, next: number, sessionId?: string, now = Date.now()): void {
+    this.ensureUsable()
     this.patch(id, (item) => ({
       ...item,
       nextRunAt: next,
@@ -120,6 +180,7 @@ export class ScheduleStore {
    * 手动“立即运行”启动期间若定时扫描已经推进过排期，这里绝不能把旧时间写回去。
    */
   bindSession(id: string, sessionId: string, now = Date.now()): void {
+    this.ensureUsable()
     this.patch(id, (item) => ({
       ...item,
       sessionId,
@@ -129,6 +190,7 @@ export class ScheduleStore {
 
   /** 追加一条运行记录，并把仍在 running 的记录按 id 结算。 */
   pushRun(id: string, run: ScheduleRun): void {
+    this.ensureUsable()
     this.patch(id, (item) => ({
       ...item,
       history: [run, ...item.history].slice(0, SCHEDULE_HISTORY_LIMIT),
@@ -136,6 +198,7 @@ export class ScheduleStore {
   }
 
   settleRun(runId: string, status: 'done' | 'failed', note?: string, now = Date.now()): void {
+    this.ensureUsable()
     let touched = false
     this.items = this.items.map((item) => {
       const index = item.history.findIndex((run) => run.runId === runId && run.status === 'running')
@@ -164,6 +227,46 @@ export class ScheduleStore {
   }
 
   private load(): void {
+    if (this.persistence) {
+      let result: SchedulePersistenceReadResult
+      try {
+        result = this.persistence.read()
+      } catch (error) {
+        this.loadError = new ScheduleStoreError(
+          'SCHEDULE_READ_FAILED',
+          `定时任务读取失败：${error instanceof Error ? error.message : String(error)}`,
+          { retryable: true },
+        )
+        return
+      }
+      if (result.kind === 'missing') return
+      if (result.kind === 'error') {
+        this.loadError = new ScheduleStoreError(result.error.code, result.error.message, result.error)
+        return
+      }
+      const parsed = result.value as Partial<ScheduleFile> | null
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.items)) {
+        this.loadError = new ScheduleStoreError(
+          'SCHEDULE_STORE_CORRUPT',
+          '加密定时任务结构无效，拒绝按空列表覆盖',
+          { recoveryRequired: true },
+        )
+        return
+      }
+      this.items = parsed.items
+        .filter((item): item is Schedule => typeof item?.id === 'string')
+        .map((item) => ({
+          ...normalize(item),
+          id: item.id,
+          enabled: item.enabled !== false,
+          createdAt: item.createdAt ?? Date.now(),
+          updatedAt: item.updatedAt ?? item.createdAt ?? Date.now(),
+          nextRunAt: item.nextRunAt ?? nextRunAt(item, Date.now()),
+          ...(typeof item.lastRunAt === 'number' ? { lastRunAt: item.lastRunAt } : {}),
+          history: settleStaleRuns(item.history),
+        }))
+      return
+    }
     if (!existsSync(this.file)) return
     try {
       const parsed = JSON.parse(readFileSync(this.file, 'utf8')) as Partial<ScheduleFile>
@@ -188,13 +291,29 @@ export class ScheduleStore {
   }
 
   private save(): void {
+    const payload: ScheduleFile = { version: 1, items: this.items }
+    if (this.persistence) {
+      try {
+        this.persistence.write(payload)
+      } catch (error) {
+        const code =
+          typeof (error as { code?: unknown } | null)?.code === 'string'
+            ? (error as { code: string }).code
+            : 'SCHEDULE_WRITE_FAILED'
+        throw new ScheduleStoreError(
+          code,
+          `定时任务写入失败：${error instanceof Error ? error.message : String(error)}`,
+          { retryable: true },
+        )
+      }
+      return
+    }
     mkdirSync(dirname(this.file), { recursive: true })
     // 仅在将要覆盖时备份，备份失败则保留原文件。
     if (this.backupRequired) {
       copyFileSync(this.file, `${this.file}.corrupt-${Date.now()}`, constants.COPYFILE_EXCL)
       this.backupRequired = false
     }
-    const payload: ScheduleFile = { version: 1, items: this.items }
     const temp = `${this.file}.tmp`
     writeFileSync(temp, JSON.stringify(payload, null, 2), 'utf8')
     renameSync(temp, this.file)

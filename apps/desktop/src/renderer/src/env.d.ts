@@ -379,6 +379,12 @@ declare global {
         prefs(): Promise<GitPreferences>
         setPrefs(patch: Partial<GitPreferences>): Promise<GitPreferences>
       }
+      gitDrafts: {
+        /** 同步读取主进程保存的提交信息草稿（首帧恢复）。 */
+        getAll(): Record<string, unknown>
+        /** 写入/删除一个项目的草稿；null 表示删除。 */
+        set(projectId: string, draft: unknown): void
+      }
       attachments: {
         pick(sessionId: string): Promise<AttachmentInfo[]>
         createText(sessionId: string, text: string): Promise<AttachmentInfo>

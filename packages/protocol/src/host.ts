@@ -80,6 +80,11 @@ export const HOST_METHODS = [
    * 项目时，下一次写入会立刻被挡住。
    */
   'projectWriteCheck',
+  /** utilityProcess 侧日志上报（加密模式经主进程写密文，runtime 不直接落盘）。 */
+  'auditLog',
+  'terminalLog',
+  /** 加密附件受控读取：按虚拟路径只返回当前会话内附件内容，不暴露物理路径。 */
+  'attachmentRead',
 ] as const
 export type HostMethod = (typeof HOST_METHODS)[number]
 
@@ -174,6 +179,9 @@ export interface HostPayloadMap {
     operation: ProtectedWriteOperation
     paths: string[]
   }
+  auditLog: { entry: Record<string, unknown> }
+  terminalLog: { issue: Record<string, unknown> }
+  attachmentRead: { sessionId: string; attachmentId: string }
 }
 
 /** Return shapes for the host-only tools, kept next to their payloads. */
@@ -218,6 +226,9 @@ export interface HostResultMap {
     /** 命中的受保护项目（用于界面与模型展示）。 */
     projects?: Array<{ id: string; name: string; root: string; relation: 'root' | 'child' | 'ancestor' }>
   }
+  auditLog: { ok: true }
+  terminalLog: { ok: true }
+  attachmentRead: { data: string; size: number; name: string; mimeType: string }
 }
 
 

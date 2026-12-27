@@ -221,6 +221,8 @@ export class RuntimeEventQueue {
   private readonly maxSpoolBytes: number
   private readonly bootId: string
   private spoolTouched = false
+  /** 近似维护 spool 文件是否存在的状态，避免每次 push 都 existsSync。 */
+  private spoolFilePresent = false
   private totalBytes = 0
 
   /** 异步模式下待写入 spool 的行。 */
@@ -297,6 +299,7 @@ export class RuntimeEventQueue {
     this.maxMemorySpillBytes = Math.max(16 * 1024, Math.floor(options.maxMemorySpillBytes ?? 8 * 1024 * 1024))
     this.maxSpoolBytes = Math.max(512, Math.floor(options.maxSpoolBytes ?? 64 * 1024 * 1024))
     this.bootId = options.bootId ?? RUNTIME_EVENT_SPOOL_BOOT_ID
+    this.spoolFilePresent = Boolean(this.spoolPath && existsSync(this.spoolPath))
   }
 
   push(event: RuntimeEvent): void {
@@ -452,6 +455,7 @@ export class RuntimeEventQueue {
       this.ensureSpoolDir()
       appendFileSync(this.spoolPath, line, { encoding: 'utf8', mode: 0o600 })
       this.spoolTouched = true
+      this.spoolFilePresent = true
       this.diskBytes += lineBytes
       this.restrictFileMode()
     } catch {
@@ -504,6 +508,7 @@ export class RuntimeEventQueue {
       const payload = batch.map((item) => item.line).join('')
       await appendFile(this.spoolPath, payload, { encoding: 'utf8', mode: 0o600 })
       this.spoolTouched = true
+      this.spoolFilePresent = true
       this.diskBytes += Buffer.byteLength(payload, 'utf8')
       await this.restrictFileModeAsync()
     } catch {
@@ -595,11 +600,7 @@ export class RuntimeEventQueue {
   }
 
   private spoolCountApprox(): number {
-    return (
-      this.memorySpill.length +
-      this.pendingLines.length +
-      (this.spoolPath && existsSync(this.spoolPath) ? 1 : 0)
-    )
+    return this.memorySpill.length + this.pendingLines.length + (this.spoolFilePresent ? 1 : 0)
   }
 
   // -------------------------------------------------------------------------
@@ -850,6 +851,7 @@ export class RuntimeEventQueue {
       this.spoolOffset = 0
       this.diskBytes = 0
       this.spoolTouched = false
+      this.spoolFilePresent = false
     } catch {
       /* 下一次读取按偏移跳过已消费内容 */
     }
@@ -862,6 +864,7 @@ export class RuntimeEventQueue {
       this.spoolOffset = 0
       this.diskBytes = 0
       this.spoolTouched = false
+      this.spoolFilePresent = false
     } catch {
       /* 同上 */
     }
@@ -1236,6 +1239,7 @@ export class RuntimeEventQueue {
     if (this.spoolPath) {
       try {
         if (existsSync(this.spoolPath)) unlinkSync(this.spoolPath)
+        this.spoolFilePresent = false
       } catch {
         /* 退出清理失败不改变数据语义，下次启动 purgeStaleSpool 继续清理 */
       }

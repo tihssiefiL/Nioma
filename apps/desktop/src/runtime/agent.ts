@@ -6,7 +6,8 @@ import type { BashGovernance } from '../main/services/granted-bash'
 import { currentWindowsShell } from '../main/services/windows-agent-shell'
 import { UiPrefsStore } from '../main/services/ui-prefs-store'
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { createEncryptedFileStorage } from '../main/storage/protected-file-storage'
 import {
   createHostRequest,
   createRuntimeResponse,
@@ -97,7 +98,8 @@ import { PersistentShell } from '../main/services/persistent-shell'
 import { createShellTools } from '../main/services/persistent-shell-tools'
 import { createDelegationTools, validateDelegationOutcomes } from '../main/services/granted-delegation'
 import { ProcessRegistry, processRegistryPath } from '../main/services/process-registry'
-import { appendAudit } from '../main/services/audit-log'
+import { appendAudit, configureAuditLogSink } from '../main/services/audit-log'
+import { configureTerminalLogSink } from '../main/services/terminal-log'
 import { PiTranscriptError } from '../main/storage/pi-session-encryption'
 import {
   describeTranscriptError,
@@ -106,6 +108,7 @@ import {
   openPiTranscriptForContext,
   openPiTranscriptRun,
   type PiTranscriptRunHandle,
+  runtimePiTranscriptConfig,
 } from './pi-transcript'
 
 /**
@@ -173,6 +176,30 @@ export interface AgentRunOptions {
   piStartLeafId?: string | null
   /** Legacy branch position by user-message index. */
   piStartBeforeIndex?: number
+}
+
+const encryptedRuntimeLogRouting =
+  process.env.NIOMA_ENCRYPTION_EXPERIMENT === '1' &&
+  process.env.NIOMA_ENCRYPTION_EXPERIMENT_MODE === 'isolated-test'
+if (encryptedRuntimeLogRouting) {
+  configureAuditLogSink((entry) => {
+    void requestHost('auditLog', { entry: entry as unknown as Record<string, unknown> }).catch(() => undefined)
+  })
+  configureTerminalLogSink((issue) => {
+    void requestHost('terminalLog', { issue: issue as unknown as Record<string, unknown> }).catch(() => undefined)
+  })
+}
+
+const ENCRYPTED_ATTACHMENT_PREFIX = '/__nioma_encrypted_attachments__/'
+function parseEncryptedAttachmentPath(path: string): { sessionId: string; attachmentId: string } | null {
+  if (!path.startsWith(ENCRYPTED_ATTACHMENT_PREFIX)) return null
+  const rest = path.slice(ENCRYPTED_ATTACHMENT_PREFIX.length).split('/')
+  if (rest.length < 2) return null
+  const [sessionId, attachmentId] = rest
+  if (!sessionId || !attachmentId) return null
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sessionId)) return null
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(attachmentId)) return null
+  return { sessionId, attachmentId }
 }
 
 let port: Electron.MessagePortMain | null = null
@@ -760,8 +787,37 @@ async function runAgent(
 
     // Context governance: oversized outputs spill to disk (readable via a
     // system read-grant), and consecutive identical calls get a reminder.
-    // History compaction itself is handled by Pi's built-in threshold logic.
-    const spillRoot = join(getConfigDir(), 'spill', runId)
+    // 加密实验模式：spill 落在加密实验根目录并复用统一受保护存储加密，
+    // 模型 read 工具经虚拟拦截解密读取，不产生明文临时文件。
+    const transcriptEnc = runtimePiTranscriptConfig()
+    const encryptedSpill =
+      transcriptEnc.mode === 'encrypted' && transcriptEnc.provider ? transcriptEnc : null
+    const spillDirRoot = encryptedSpill
+      ? join(transcriptEnc.rootDir, 'spill')
+      : join(getConfigDir(), 'spill')
+    const spillStorage = encryptedSpill
+      ? createEncryptedFileStorage({
+          rootDir: transcriptEnc.rootDir,
+          dir: spillDirRoot,
+          provider: encryptedSpill.provider!,
+          purpose: 'context-spill',
+        })
+      : null
+    const spillRoot = join(spillDirRoot, runId)
+    const spillRelative = (path: string): string | null => {
+      const rel = relative(spillDirRoot, resolve(path))
+      if (!rel || rel.startsWith('..') || rel.startsWith(sep) || rel.startsWith('/') || isAbsolute(rel)) {
+        return null
+      }
+      return rel.split(sep).join('/')
+    }
+    const spillWriter = spillStorage
+      ? (path: string, text: string): void => {
+          const rel = spillRelative(path)
+          if (!rel) throw new Error('spill 路径越界')
+          spillStorage.writeText(rel, text)
+        }
+      : undefined
     const readGrants: WorkspaceGrant[] = [
       ...grants,
       { root: toReal(spillRoot), mode: 'read', source: 'system', grantedAt: Date.now() },
@@ -923,7 +979,36 @@ async function runAgent(
       )
     }
     const baseTools = [
-      createGrantedReadTool(readGrants, pi, fileCoordination.tracker),
+      createGrantedReadTool(readGrants, pi, fileCoordination.tracker, {
+        readFile: async (path) => {
+          if (spillStorage) {
+            const rel = spillRelative(path)
+            if (rel) return Buffer.from(spillStorage.readText(rel), 'utf8')
+          }
+          const virtual = parseEncryptedAttachmentPath(path)
+          if (!virtual) return null
+          const result = await requestHost('attachmentRead', virtual)
+          const payload = result as { data?: unknown }
+          if (typeof payload?.data !== 'string') throw new Error('附件读取失败')
+          return Buffer.from(payload.data, 'base64')
+        },
+        access: async (path) => {
+          if (spillStorage) {
+            const rel = spillRelative(path)
+            if (rel) {
+              try {
+                return spillStorage.exists(rel)
+              } catch {
+                return false
+              }
+            }
+          }
+          const virtual = parseEncryptedAttachmentPath(path)
+          if (!virtual) return null
+          await requestHost('attachmentRead', virtual)
+          return true
+        },
+      }),
       createGrantedGrepTool(readGrants, pi),
       createGrantedFindTool(readGrants, pi),
       createGrantedWriteTool(grants, collector, pi, writeGuard, fileCoordination),
@@ -1357,6 +1442,7 @@ async function runAgent(
 
     const customTools = applyToolPipeline(effectiveTools, {
       spillRoot,
+      ...(spillWriter ? { spillWriter } : {}),
       planApproval: options.planApproval === true,
       approvedPlan: () => approvedPlanId,
       guard: createToolGuard(

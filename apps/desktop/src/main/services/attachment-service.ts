@@ -1,10 +1,15 @@
 import { isUtf8 } from 'node:buffer'
 import { createHash, randomUUID } from 'node:crypto'
 import {
+  closeSync,
+  constants,
+  createReadStream,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   unlinkSync,
   writeFileSync,
@@ -87,15 +92,85 @@ const TEXTUAL_MIME_TYPES = new Set([
   'application/x-sh',
 ])
 
-interface Fingerprint {
+export interface Fingerprint {
   sha256: string
   ctimeMs: number
 }
 
-interface StoreShape {
+export interface AttachmentStoreShape {
   fingerprints?: Record<string, Fingerprint>
   version: 1
   items: AttachmentInfo[]
+}
+
+export interface AttachmentPersistenceError {
+  code: string
+  message: string
+  retryable: boolean
+  recoveryRequired: boolean
+}
+
+export type AttachmentMetadataReadResult =
+  | { kind: 'ok'; value: unknown }
+  | { kind: 'missing' }
+  | { kind: 'error'; error: AttachmentPersistenceError }
+
+/**
+ * 附件存储抽象（明文默认路径保持原样；加密实验模式写入密文索引与分块密文）。
+ * 加密模式下不提供明文物理路径，内容通过 Buffer / Stream / 区间读取 / 媒体协议提供。
+ */
+export interface AttachmentPersistence {
+  readMetadata(sessionId: string): AttachmentMetadataReadResult
+  writeMetadata(sessionId: string, value: AttachmentStoreShape): void
+  blobExists(sessionId: string, attachmentId: string): boolean
+  blobSize(sessionId: string, attachmentId: string): number
+  writeBlob(sessionId: string, attachmentId: string, data: Buffer): void
+  readBlob(sessionId: string, attachmentId: string): Buffer
+  readBlobRange(sessionId: string, attachmentId: string, offset: number, length: number): Buffer
+  createBlobStream(sessionId: string, attachmentId: string): import('node:stream').Readable
+  deleteBlob(sessionId: string, attachmentId: string): void
+  copyBlob(sourceSessionId: string, sourceAttachmentId: string, targetSessionId: string, targetAttachmentId: string): void
+  deleteSession(sessionId: string): void
+}
+
+export const ENCRYPTED_ATTACHMENT_ROOT = '/__nioma_encrypted_attachments__'
+
+export class AttachmentStorageError extends Error {
+  readonly code: string
+  readonly retryable: boolean
+  readonly recoveryRequired: boolean
+  constructor(
+    code: string,
+    message: string,
+    options: { retryable?: boolean; recoveryRequired?: boolean } = {},
+  ) {
+    super(message)
+    this.name = 'AttachmentStorageError'
+    this.code = code
+    this.retryable = options.retryable ?? false
+    this.recoveryRequired = options.recoveryRequired ?? false
+  }
+}
+
+function isPersistenceError(value: unknown): value is AttachmentPersistenceError {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as AttachmentPersistenceError).code === 'string' &&
+    typeof (value as AttachmentPersistenceError).message === 'string'
+  )
+}
+
+function persistenceError(error: unknown): AttachmentStorageError {
+  if (error instanceof AttachmentStorageError) return error
+  if (isPersistenceError(error)) {
+    return new AttachmentStorageError(error.code, error.message, error)
+  }
+  return new AttachmentStorageError(
+    'ATTACHMENT_STORAGE_FAILED',
+    `附件存储操作失败：${error instanceof Error ? error.message : String(error)}`,
+    { retryable: true },
+  )
 }
 
 interface SourceCandidate {
@@ -244,7 +319,19 @@ export class AttachmentService {
   constructor(
     private readonly sessionsDir: string = join(getConfigDir(), 'sessions'),
     private readonly fileService: FileService = new FileService(),
+    private readonly persistence?: AttachmentPersistence,
   ) {}
+
+  /** 是否处于加密持久化模式（不向渲染层/第三方工具提供明文物理路径）。 */
+  isEncryptedPersistence(): boolean {
+    return this.persistence !== undefined
+  }
+
+  private ensurePersistenceReadable(result: AttachmentMetadataReadResult): void {
+    if (result.kind === 'error') {
+      throw new AttachmentStorageError(result.error.code, result.error.message, result.error)
+    }
+  }
 
   importPaths(sessionId: string, sourcePaths: string[]): AttachmentInfo[] {
     validateSessionId(sessionId)
@@ -313,7 +400,19 @@ export class AttachmentService {
       createdAt: Date.now(),
     }
 
-    writeFileSync(this.uploadPath(sessionId, attachment), data, { flag: 'wx' })
+    if (this.persistence) {
+      try {
+        this.persistence.writeBlob(sessionId, attachment.id, data)
+      } catch (error) {
+        throw persistenceError(error)
+      }
+      this.fingerprints.set(attachment, {
+        sha256: createHash('sha256').update(data).digest('hex'),
+        ctimeMs: Date.now(),
+      })
+    } else {
+      writeFileSync(this.uploadPath(sessionId, attachment), data, { flag: 'wx' })
+    }
     this.persist(sessionId, [...existing, attachment])
     return attachment
   }
@@ -466,6 +565,84 @@ export class AttachmentService {
     }
   }
 
+  /** 读取区间内容（明文/加密通用；供媒体协议、Remote 分块下发与受控读取使用）。 */
+  readRange(sessionId: string, id: string, offset: number, length: number): Buffer {
+    validateSessionId(sessionId)
+    const attachment = this.load(sessionId).find((item) => item.id === id)
+    if (!attachment) throw new Error('附件不存在或不属于当前会话')
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) {
+      throw new Error('附件读取区间无效')
+    }
+    if (offset > attachment.size) throw new Error('附件读取区间超出文件大小')
+    const wanted = Math.min(length, attachment.size - offset)
+    if (wanted === 0) return Buffer.alloc(0)
+    if (this.persistence) {
+      try {
+        const data = this.persistence.readBlobRange(sessionId, attachment.id, offset, wanted)
+        if (data.length !== wanted) throw new AttachmentStorageError('ATTACHMENT_SIZE_MISMATCH', '附件长度不一致')
+        return data
+      } catch (error) {
+        throw persistenceError(error)
+      }
+    }
+    const path = this.uploadPath(sessionId, attachment)
+    const stat = lstatSync(path)
+    if (!stat.isFile()) throw new Error('附件落盘文件不是普通文件')
+    if (stat.size !== attachment.size) throw new Error('附件文件大小与登记不一致')
+    const fd = openSyncCompat(path)
+    try {
+      const bytes = Buffer.alloc(wanted)
+      const count = readSyncCompat(fd, bytes, 0, wanted, offset)
+      if (count !== wanted) throw new Error('附件读取不完整')
+      return bytes
+    } finally {
+      closeSyncCompat(fd)
+    }
+  }
+
+  /** 创建附件内容的只读流（加密模式按密文分块解密为明文流，不落明文临时文件）。 */
+  createReadStream(sessionId: string, id: string): import('node:stream').Readable {
+    validateSessionId(sessionId)
+    const attachment = this.load(sessionId).find((item) => item.id === id)
+    if (!attachment) throw new Error('附件不存在或不属于当前会话')
+    if (this.persistence) {
+      try {
+        return this.persistence.createBlobStream(sessionId, attachment.id)
+      } catch (error) {
+        throw persistenceError(error)
+      }
+    }
+    const path = this.uploadPath(sessionId, attachment)
+    if (!existsSync(path)) throw new Error('附件文件不存在')
+    return createReadStream(path)
+  }
+
+  /** 返回完整附件内容（受控 Buffer；供库导入/模型/AI 读取路径使用）。 */
+  readContent(sessionId: string, id: string): { attachment: AttachmentInfo; data: Buffer } {
+    validateSessionId(sessionId)
+    const attachment = this.load(sessionId).find((item) => item.id === id)
+    if (!attachment) throw new Error('附件不存在或不属于当前会话')
+    if (this.persistence) {
+      try {
+        const data = this.persistence.readBlob(sessionId, attachment.id)
+        if (data.length !== attachment.size) throw new AttachmentStorageError('ATTACHMENT_SIZE_MISMATCH', '附件长度不一致')
+        return { attachment, data }
+      } catch (error) {
+        throw persistenceError(error)
+      }
+    }
+    const path = this.uploadPath(sessionId, attachment)
+    const stat = lstatSync(path)
+    if (!stat.isFile()) throw new Error('附件落盘文件不是普通文件')
+    if (stat.size !== attachment.size) throw new Error('附件文件大小与登记不一致')
+    return { attachment, data: readFileSync(path) }
+  }
+
+  /** 加密模式下给受控读取工具使用的虚拟路径（不是磁盘明文路径）。 */
+  virtualPathFor(sessionId: string, attachment: AttachmentInfo): string {
+    return join(ENCRYPTED_ATTACHMENT_ROOT, sessionId, attachment.id, safeFileName(attachment.name))
+  }
+
   filePathFor(sessionId: string, id: string): string {
     return this.fileFor(sessionId, id).path
   }
@@ -473,6 +650,12 @@ export class AttachmentService {
   /** 先校验会话归属，再返回落盘路径和附件登记的媒体类型。 */
   fileFor(sessionId: string, id: string): { path: string; mimeType: string } {
     validateSessionId(sessionId)
+    if (this.persistence) {
+      throw new AttachmentStorageError(
+        'ATTACHMENT_PATH_UNAVAILABLE',
+        '加密模式下附件不提供明文物理路径；请使用预览、媒体协议或受控读取',
+      )
+    }
     const attachment = this.load(sessionId).find((item) => item.id === id)
     if (!attachment) throw new Error('附件不存在或不属于当前会话')
     const path = this.uploadPath(sessionId, attachment)
@@ -495,6 +678,10 @@ export class AttachmentService {
   }
 
   uploadRoot(sessionId: string): string {
+    if (this.persistence) {
+      validateSessionId(sessionId)
+      return join(ENCRYPTED_ATTACHMENT_ROOT, sessionId)
+    }
     return this.createRoot(sessionId, 'uploads')
   }
 
@@ -513,9 +700,75 @@ export class AttachmentService {
     const attachment = records.find((item) => item.id === id)
     if (!attachment) throw new Error('附件不存在或不属于当前会话')
 
+    if (this.persistence) {
+      this.persist(sessionId, records.filter((item) => item.id !== id))
+      try {
+        this.persistence.deleteBlob(sessionId, attachment.id)
+      } catch (error) {
+        throw persistenceError(error)
+      }
+      this.fingerprints.delete(attachment)
+      return
+    }
     const path = this.uploadPath(sessionId, attachment)
     if (existsSync(path)) unlinkSync(path)
     this.persist(sessionId, records.filter((item) => item.id !== id))
+  }
+
+  /** 会话分叉：仅复制保留轮次引用到的附件（密文重新加密到目标会话上下文）。 */
+  copySessionAttachments(
+    sourceSessionId: string,
+    targetSessionId: string,
+    usedIds: ReadonlySet<string>,
+  ): void {
+    validateSessionId(sourceSessionId)
+    validateSessionId(targetSessionId)
+    if (usedIds.size === 0) return
+    const records = this.load(sourceSessionId)
+    const items = records.filter((item) => usedIds.has(item.id))
+    if (items.length === 0) return
+    if (this.persistence) {
+      const fingerprints: Record<string, Fingerprint> = {}
+      for (const item of items) {
+        try {
+          if (!this.persistence.blobExists(sourceSessionId, item.id)) continue
+          this.persistence.copyBlob(sourceSessionId, item.id, targetSessionId, item.id)
+        } catch (error) {
+          throw persistenceError(error)
+        }
+        const cached = this.fingerprints.get(item)
+        if (cached) fingerprints[item.id] = cached
+      }
+      this.persist(targetSessionId, items)
+      void fingerprints
+      return
+    }
+    // 明文模式沿用旧复制逻辑由 session-fork 自行处理；这里提供兼容实现。
+    const uploadsFrom = this.uploadRoot(sourceSessionId)
+    const uploadsTo = this.uploadRoot(targetSessionId)
+    for (const item of items) {
+      const from = this.uploadPath(sourceSessionId, item)
+      if (!existsSync(from)) continue
+      const to = this.uploadPath(targetSessionId, item)
+      writeFileSync(to, readFileSync(from), { flag: 'wx' })
+    }
+    void uploadsFrom
+    void uploadsTo
+    this.persist(targetSessionId, items)
+  }
+
+  /** 会话移除时清理该会话附件索引与密文正文。 */
+  removeSessionAttachments(sessionId: string): void {
+    validateSessionId(sessionId)
+    if (this.persistence) {
+      try {
+        this.persistence.deleteSession(sessionId)
+      } catch (error) {
+        throw persistenceError(error)
+      }
+      return
+    }
+    // 明文模式不改变原语义（会话目录由上层清理）。
   }
 
   removeGenerated(sessionId: string, path: string): void {
@@ -560,6 +813,24 @@ export class AttachmentService {
     for (const item of items) {
       if (item.name !== incoming.name || item.size !== data.length || item.kind !== incoming.kind) continue
       try {
+        if (this.persistence) {
+          if (!this.persistence.blobExists(sessionId, item.id)) continue
+          const storedSize = this.persistence.blobSize(sessionId, item.id)
+          if (storedSize !== data.length) continue
+          let cached = this.fingerprints.get(item)
+          if (!cached || cached.sha256 !== sha256) {
+            // 仅当内容确实相同才复用旧附件；读失败按不存在处理。
+            const stored = this.persistence.readBlob(sessionId, item.id)
+            if (stored.length !== data.length) continue
+            cached = {
+              sha256: createHash('sha256').update(stored).digest('hex'),
+              ctimeMs: Date.now(),
+            }
+            this.fingerprints.set(item, cached)
+          }
+          if (cached.sha256 === sha256) return item
+          continue
+        }
         const path = this.uploadPath(sessionId, item)
         const stat = lstatSync(path)
         if (!stat.isFile() || stat.size !== data.length) continue
@@ -577,28 +848,52 @@ export class AttachmentService {
         continue
       }
     }
-    const path = this.uploadPath(sessionId, incoming)
-    writeFileSync(path, data, { flag: 'wx' })
-    this.fingerprints.set(incoming, { sha256, ctimeMs: lstatSync(path).ctimeMs })
+    if (this.persistence) {
+      try {
+        this.persistence.writeBlob(sessionId, incoming.id, data)
+      } catch (error) {
+        throw persistenceError(error)
+      }
+      this.fingerprints.set(incoming, { sha256, ctimeMs: Date.now() })
+    } else {
+      const path = this.uploadPath(sessionId, incoming)
+      writeFileSync(path, data, { flag: 'wx' })
+      this.fingerprints.set(incoming, { sha256, ctimeMs: lstatSync(path).ctimeMs })
+    }
     items.push(incoming)
     return incoming
   }
 
   private materialize(sessionId: string, attachment: AttachmentInfo): RuntimeAttachment {
-    const path = this.uploadPath(sessionId, attachment)
-    const stat = lstatSync(path)
-    if (!stat.isFile()) throw new Error('附件落盘文件不是普通文件')
-    this.assertSize(
-      stat.size,
-      attachment.kind === 'image' ? 'image' : attachment.source === 'paste' ? 'paste' : 'file',
-    )
-
-    const data = readFileSync(path)
+    let data: Buffer
+    let runtimePath: string
+    if (this.persistence) {
+      try {
+        if (!this.persistence.blobExists(sessionId, attachment.id)) {
+          throw new AttachmentStorageError('ATTACHMENT_MISSING', '附件密文不存在')
+        }
+        data = this.persistence.readBlob(sessionId, attachment.id)
+      } catch (error) {
+        throw persistenceError(error)
+      }
+      if (data.length !== attachment.size) throw new Error('附件密文长度与登记不一致')
+      runtimePath = this.virtualPathFor(sessionId, attachment)
+    } else {
+      const path = this.uploadPath(sessionId, attachment)
+      const stat = lstatSync(path)
+      if (!stat.isFile()) throw new Error('附件落盘文件不是普通文件')
+      this.assertSize(
+        stat.size,
+        attachment.kind === 'image' ? 'image' : attachment.source === 'paste' ? 'paste' : 'file',
+      )
+      data = readFileSync(path)
+      runtimePath = path
+    }
     this.assertSize(
       data.length,
       attachment.kind === 'image' ? 'image' : attachment.source === 'paste' ? 'paste' : 'file',
     )
-    const runtime: RuntimeAttachment = { ...attachment, path }
+    const runtime: RuntimeAttachment = { ...attachment, path: runtimePath }
 
     if (attachment.kind === 'image') return { ...runtime, data: data.toString('base64') }
     if (!isTextAttachment(attachment, data)) return runtime
@@ -612,15 +907,47 @@ export class AttachmentService {
   }
 
   private load(sessionId: string): AttachmentInfo[] {
+    if (this.persistence) {
+      let result: AttachmentMetadataReadResult
+      try {
+        result = this.persistence.readMetadata(sessionId)
+      } catch (error) {
+        throw persistenceError(error)
+      }
+      if (result.kind === 'missing') return []
+      if (result.kind === 'error') {
+        throw new AttachmentStorageError(result.error.code, result.error.message, result.error)
+      }
+      const parsed = result.value
+      if (typeof parsed !== 'object' || parsed === null) {
+        throw new AttachmentStorageError('ATTACHMENT_METADATA_CORRUPT', '附件索引结构无效', {
+          recoveryRequired: true,
+        })
+      }
+      const items = (parsed as Partial<AttachmentStoreShape>).items
+      if (!Array.isArray(items)) {
+        throw new AttachmentStorageError('ATTACHMENT_METADATA_CORRUPT', '附件索引列表无效', {
+          recoveryRequired: true,
+        })
+      }
+      const fingerprints = (parsed as AttachmentStoreShape).fingerprints
+      return items.filter(isAttachmentInfo).map((item) => {
+        const cached = fingerprints?.[item.id]
+        if (cached && typeof cached.ctimeMs === 'number' && /^[a-f0-9]{64}$/.test(cached.sha256)) {
+          this.fingerprints.set(item, cached)
+        }
+        return item
+      })
+    }
     const path = this.metadataPath(sessionId)
     if (!existsSync(path)) return []
 
     try {
       const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
       if (typeof parsed !== 'object' || parsed === null) return []
-      const items = (parsed as Partial<StoreShape>).items
+      const items = (parsed as Partial<AttachmentStoreShape>).items
       if (!Array.isArray(items)) return []
-      const fingerprints = (parsed as StoreShape).fingerprints
+      const fingerprints = (parsed as AttachmentStoreShape).fingerprints
       return items.filter(isAttachmentInfo).map(item => {
         const cached = fingerprints?.[item.id]
         if (cached && typeof cached.ctimeMs === 'number' && /^[a-f0-9]{64}$/.test(cached.sha256)) {
@@ -634,7 +961,30 @@ export class AttachmentService {
   }
 
   private persist(sessionId: string, items: AttachmentInfo[]): void {
-    const fingerprints = Object.fromEntries(items.map(item => [item.id, this.fingerprints.get(item)]))
-    writeJsonFileAtomic(this.metadataPath(sessionId), { version: 1, items, fingerprints })
+    const fingerprints: Record<string, Fingerprint> = {}
+    for (const item of items) {
+      const cached = this.fingerprints.get(item)
+      if (cached) fingerprints[item.id] = cached
+    }
+    const shape: AttachmentStoreShape = { version: 1, items, fingerprints }
+    if (this.persistence) {
+      try {
+        this.persistence.writeMetadata(sessionId, shape)
+      } catch (error) {
+        throw persistenceError(error)
+      }
+      return
+    }
+    writeJsonFileAtomic(this.metadataPath(sessionId), shape)
   }
+}
+
+function openSyncCompat(path: string): number {
+  return openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+}
+function readSyncCompat(fd: number, buffer: Buffer, offset: number, length: number, position: number): number {
+  return readSync(fd, buffer, offset, length, position)
+}
+function closeSyncCompat(fd: number): void {
+  closeSync(fd)
 }

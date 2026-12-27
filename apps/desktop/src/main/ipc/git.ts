@@ -16,6 +16,7 @@ import type {
 } from '@nioma/protocol'
 import type { GitMessageService } from '../services/git-message'
 import type { GitPrefsStore } from '../services/git-prefs-store'
+import type { GitDraftStore } from '../services/git-draft-store'
 import { GitTools } from '../services/git-tools'
 import type { GitService } from '../services/git-service'
 import type { ProjectSessionStore } from '../services/project-session-store'
@@ -38,6 +39,7 @@ export function registerGitIpc(
   prefs: GitPrefsStore,
   onProjectsChanged: () => void,
   sessionRunning: (id: string) => boolean,
+  drafts?: GitDraftStore,
 ): void {
   function projectRoot(projectId: unknown): string {
     if (typeof projectId !== 'string' || !projectId) throw new Error('参数错误')
@@ -221,4 +223,23 @@ export function registerGitIpc(
     if (typeof patch !== 'object' || patch === null) throw new Error('参数错误')
     return prefs.set(patch as Partial<GitPreferences>)
   })
+
+  if (typeof ipcMain.on === 'function') {
+    ipcMain.on(GIT_IPC.DRAFTS_GET_SYNC, (event) => {
+      try {
+        event.returnValue = drafts?.all() ?? {}
+      } catch {
+        event.returnValue = {}
+      }
+    })
+    ipcMain.on(GIT_IPC.DRAFT_SET_SYNC, (event, projectId: unknown, draft: unknown) => {
+      try {
+        if (!drafts) return void (event.returnValue = { ok: false })
+        drafts.set(typeof projectId === 'string' ? projectId : '', draft)
+        event.returnValue = { ok: true }
+      } catch (error) {
+        event.returnValue = { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+  }
 }

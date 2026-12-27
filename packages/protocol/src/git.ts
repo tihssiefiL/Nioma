@@ -459,6 +459,9 @@ export const GIT_IPC = {
   GENERATE_MESSAGE: 'git:generate-message',
   PREFS_GET: 'git:prefs-get',
   PREFS_SET: 'git:prefs-set',
+  /** Git 提交信息草稿：主进程统一存储（替换 renderer localStorage）。 */
+  DRAFTS_GET_SYNC: 'git:drafts-get-sync',
+  DRAFT_SET_SYNC: 'git:draft-set-sync',
 } as const
 
 export type GitIpcChannel = (typeof GIT_IPC)[keyof typeof GIT_IPC]

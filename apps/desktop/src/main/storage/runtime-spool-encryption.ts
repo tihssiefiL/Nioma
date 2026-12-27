@@ -31,14 +31,14 @@ export function createRuntimeEventSpoolCipher(
     encryptRecord(plaintext, context) {
       // 首次写入才创建用途密钥；钥匙串不可用/锁定时显式抛出 KeyError，由队列
       // 决定退回有界内存，不生成任何明文落盘。
-      const key = provider.getOrCreateKey(purpose, { create: true })
+      const key = provider.getOrCreateCachedKey(purpose)
       return encryptRecord(key, plaintext, contextFor(context))
     },
     decryptRecord(payload, context) {
       const envelope = validateEnvelopeShape(payload)
       const buffer = decryptRecord(
         envelope,
-        (kid) => provider.getKeyById(kid),
+        (kid) => provider.getKeyByIdCached(kid),
         contextFor(context),
       )
       return buffer.toString('utf8')

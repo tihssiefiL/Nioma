@@ -51,6 +51,21 @@ export function sanitizeGitCommitDrafts(value: unknown): Record<string, GitCommi
 
 let cache: Map<string, GitCommitDraft> | null = null
 let flushTimer: ReturnType<typeof setTimeout> | null = null
+const dirtyProjects = new Set<string>()
+
+interface MainDraftBridge {
+  getAll(): Record<string, unknown>
+  set(projectId: string, draft: unknown): void
+}
+
+function mainBridge(): MainDraftBridge | null {
+  try {
+    const api = (globalThis as { window?: { nioma?: { gitDrafts?: MainDraftBridge } } }).window?.nioma?.gitDrafts
+    return api && typeof api.getAll === 'function' && typeof api.set === 'function' ? api : null
+  } catch {
+    return null
+  }
+}
 
 function storage(): Storage | null {
   try {
@@ -63,6 +78,37 @@ function storage(): Storage | null {
 function readAll(): Map<string, GitCommitDraft> {
   if (cache) return cache
   cache = new Map()
+  const bridge = mainBridge()
+  if (bridge) {
+    try {
+      const stored = sanitizeGitCommitDrafts(bridge.getAll())
+      for (const [projectId, draft] of Object.entries(stored)) cache.set(projectId, draft)
+    } catch {
+      // 主进程读取失败按无草稿处理；后续写入仍走主进程，不回退 localStorage。
+    }
+    // 一次性迁移旧版 renderer localStorage 草稿到主进程受控存储。
+    try {
+      const legacyRaw = storage()?.getItem(GIT_DRAFT_STORAGE_KEY)
+      if (legacyRaw) {
+        const legacy = sanitizeGitCommitDrafts(JSON.parse(legacyRaw))
+        let migrated = true
+        for (const [projectId, draft] of Object.entries(legacy)) {
+          if (!cache.has(projectId)) {
+            cache.set(projectId, draft)
+            try {
+              bridge.set(projectId, draft)
+            } catch {
+              migrated = false
+            }
+          }
+        }
+        if (migrated) storage()?.removeItem(GIT_DRAFT_STORAGE_KEY)
+      }
+    } catch {
+      // 旧 localStorage 损坏或清理失败不阻断面板。
+    }
+    return cache
+  }
   try {
     const raw = storage()?.getItem(GIT_DRAFT_STORAGE_KEY)
     if (raw) {
@@ -80,10 +126,29 @@ function flush(): void {
     clearTimeout(flushTimer)
     flushTimer = null
   }
-  const store = storage()
   const drafts = readAll()
-  if (!store) return
   const entries = [...drafts.entries()].slice(-MAX_GIT_DRAFTS)
+  const bridge = mainBridge()
+  if (bridge) {
+    for (const projectId of dirtyProjects) {
+      const draft = drafts.get(projectId)
+      try {
+        bridge.set(projectId, draft ?? null)
+      } catch {
+        // 主进程不可写时不回退写 localStorage（避免敏感草稿重新落 Chromium 目录）。
+      }
+    }
+    dirtyProjects.clear()
+    // 主进程裁剪后同步本地缓存，避免展示已被淘汰的旧桶。
+    const kept = new Set(entries.map(([projectId]) => projectId))
+    for (const projectId of [...drafts.keys()]) {
+      if (!kept.has(projectId)) drafts.delete(projectId)
+    }
+    return
+  }
+  const store = storage()
+  if (!store) return
+  dirtyProjects.clear()
   try {
     if (entries.length === 0) store.removeItem(GIT_DRAFT_STORAGE_KEY)
     else store.setItem(GIT_DRAFT_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)))
@@ -117,14 +182,17 @@ export function writeGitCommitDraft(projectId: string, draft: GitCommitDraft): v
       const oldest = drafts.keys().next().value
       if (oldest === undefined) break
       drafts.delete(oldest)
+      dirtyProjects.add(oldest)
     }
   }
+  dirtyProjects.add(projectId)
   scheduleFlush()
 }
 
 export function clearGitCommitDraft(projectId: string): void {
   const drafts = readAll()
   if (!drafts.delete(projectId)) return
+  dirtyProjects.add(projectId)
   scheduleFlush()
 }
 
@@ -140,4 +208,5 @@ export function resetGitCommitDraftCacheForTests(): void {
     flushTimer = null
   }
   cache = null
+  dirtyProjects.clear()
 }

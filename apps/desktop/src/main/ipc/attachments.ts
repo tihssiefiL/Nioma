@@ -225,6 +225,10 @@ export function registerAttachmentIpc(
     ATTACHMENT_IPC.OPEN,
     async (_event, sessionId: unknown, attachmentId: unknown): Promise<void> => {
       const id = assertSession(store, sessionId)
+      assertText(attachmentId, '附件 ID 无效')
+      if (service.isEncryptedPersistence()) {
+        throw new Error('加密模式下附件不落明文物理文件；请使用预览或受控导出')
+      }
       const path = service.filePathFor(id, assertText(attachmentId, '附件 ID 无效'))
       const message = await shell.openPath(path)
       if (message) throw new Error(message)
@@ -257,6 +261,10 @@ export function registerAttachmentIpc(
     ATTACHMENT_IPC.OPEN_IN_FILE_MANAGER,
     async (_event, sessionId: unknown, attachmentId: unknown): Promise<void> => {
       const id = assertSession(store, sessionId)
+      assertText(attachmentId, '附件 ID 无效')
+      if (service.isEncryptedPersistence()) {
+        throw new Error('加密模式下附件不落明文物理文件；无法在文件管理器中定位')
+      }
       const path = service.filePathFor(id, assertText(attachmentId, '附件 ID 无效'))
       await openInFileManager(path)
     },

@@ -80,7 +80,11 @@ export function spillPreview(text: string, path: string): string {
  * A failed write keeps the original inline result: losing the spill is an
  * acceptable degradation, turning a successful call into a failed one is not.
  */
-export function withSpill(tool: ToolDefinition, spillDir: string): ToolDefinition {
+export function withSpill(
+  tool: ToolDefinition,
+  spillDir: string,
+  writeSpill?: (path: string, text: string) => void,
+): ToolDefinition {
   const execute: Execute = async (toolCallId, args, signal, onUpdate, ctx) => {
     const result = await tool.execute(toolCallId, args, signal, onUpdate, ctx)
     const text = extractText(result.content)
@@ -89,8 +93,12 @@ export function withSpill(tool: ToolDefinition, spillDir: string): ToolDefinitio
     const safeId = toolCallId.replace(/[^A-Za-z0-9_-]/g, '_')
     const path = join(spillDir, `${safeId}.txt`)
     try {
-      mkdirSync(spillDir, { recursive: true })
-      writeFileSync(path, text, 'utf8')
+      if (writeSpill) {
+        writeSpill(path, text)
+      } else {
+        mkdirSync(spillDir, { recursive: true })
+        writeFileSync(path, text, 'utf8')
+      }
     } catch {
       return result
     }
@@ -414,6 +422,8 @@ export function withPlanGate(tool: ToolDefinition, options: PlanGateOptions): To
 export interface ToolPipelineOptions {
   /** 超长输出落盘目录（每个 run 一个）。 */
   spillRoot: string
+  /** 加密模式：由宿主的受保护存储写 spill 内容（不落明文临时文件）。 */
+  spillWriter?: (path: string, text: string) => void
   /** 本轮是否要求先交方案；false 时不加写入门禁。 */
   planApproval: boolean
   /** 本轮已批准的计划 id；门禁据此放行。 */
@@ -443,7 +453,10 @@ export function applyToolPipeline(
   options: ToolPipelineOptions,
 ): ToolDefinition[] {
   return tools.map((tool) => {
-    const timed = withTimeout(withSpill(tool, options.spillRoot), timeoutForTool(tool.name))
+    const timed = withTimeout(
+      withSpill(tool, options.spillRoot, options.spillWriter),
+      timeoutForTool(tool.name),
+    )
     const gated =
       options.planApproval === true
         ? withPlanGate(timed, { approvedPlan: options.approvedPlan })

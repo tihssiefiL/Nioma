@@ -116,6 +116,7 @@ import { TerminalService } from './services/terminal-service'
 import { TerminalCloseCoordinator } from './services/terminal-close-coordinator'
 import { FileService } from './services/file-service'
 import { GitPrefsStore } from './services/git-prefs-store'
+import { GitDraftStore } from './services/git-draft-store'
 import { GitService } from './services/git-service'
 import { GitMessageService } from './services/git-message'
 import { UsageService } from './services/usage-service'
@@ -149,6 +150,8 @@ import { runDependencyScan } from './services/dependency-scan-host'
 import { runSystemOperation } from './services/system-operation'
 import { RunSnapshotStore } from './services/run-snapshot'
 import { AttachmentService } from './services/attachment-service'
+import { appendAudit, configureAuditLogStorage } from './services/audit-log'
+import { configureTerminalLogStorage, terminalIssue } from './services/terminal-log'
 import { ReferenceService } from './services/reference-service'
 import { registerMediaProtocol, registerMediaScheme, type MediaResolver } from './media-protocol'
 import { resolveWorkspacePath } from './services/project-workspace'
@@ -450,7 +453,35 @@ app.whenReady().then(() => {
   // 第二实例（未取得按数据目录隔离的单实例锁）不进入初始化：
   // 不创建 CredentialStore / 数据库 / 后台服务，不执行任何数据写入。
   if (!gotSingleInstanceLock) return
-  const uiPrefsStore = new UiPrefsStore()
+  // M9 第十八轮：有限加密存储实验接入，默认关闭。只有显式隔离测试环境才启用；
+  // 普通用户/正式安装仍使用既有明文项目存储与会话日志，不迁移任何现有数据。
+  // 先于界面偏好解析：隔离实验模式下 ui.json（含草稿）也走统一加密存储。
+  const configDir = getConfigDir()
+  const encryptionExperiment = resolveEncryptedStorageExperiment({ env: process.env, configDir })
+  const encryptedStorageMode =
+    encryptionExperiment.storageMode ?? (encryptionExperiment.enabled ? 'encrypted' : 'plaintext')
+  if (encryptedStorageMode === 'encrypted') {
+    console.info('[storage] 隔离测试加密存储已启用（isolated-test，仅限独立 NIOMA_HOME）')
+  } else if (encryptedStorageMode === 'blocked') {
+    // 只记录非敏感状态摘要；不回退明文、不自动创建空权威数据。
+    console.warn(
+      `[storage] 加密存储启动门禁阻止写入：${encryptionExperiment.startup?.decision ?? 'blocked'}（${encryptionExperiment.startup?.code ?? 'UNKNOWN'}）`,
+    )
+  } else if (process.env.NIOMA_ENCRYPTION_EXPERIMENT === '1') {
+    console.warn(`[storage] 加密存储实验未启用：${encryptionExperiment.reason ?? 'unknown'}`)
+  }
+  const useEncryptedStorage = encryptedStorageMode !== 'plaintext'
+  if (useEncryptedStorage) {
+    configureAuditLogStorage(encryptionExperiment.auditLogStorage ?? null)
+    configureTerminalLogStorage(encryptionExperiment.terminalLogStorage ?? null)
+  } else {
+    configureAuditLogStorage(null)
+    configureTerminalLogStorage(null)
+  }
+  const uiPrefsStore = new UiPrefsStore(
+    join(configDir, 'ui.json'),
+    useEncryptedStorage ? encryptionExperiment.uiPrefsStorage : undefined,
+  )
   uiPrefs = uiPrefsStore
 
   /**
@@ -504,23 +535,6 @@ app.whenReady().then(() => {
 
   const secretStore = new CredentialStore({ protection: electronSafeStorage })
   const channelService = new ChannelService(secretStore)
-  // M9 第十八轮：有限加密存储实验接入，默认关闭。只有显式隔离测试环境才启用；
-  // 普通用户/正式安装仍使用既有明文项目存储与会话日志，不迁移任何现有数据。
-  const configDir = getConfigDir()
-  const encryptionExperiment = resolveEncryptedStorageExperiment({ env: process.env, configDir })
-  const encryptedStorageMode =
-    encryptionExperiment.storageMode ?? (encryptionExperiment.enabled ? 'encrypted' : 'plaintext')
-  if (encryptedStorageMode === 'encrypted') {
-    console.info('[storage] 隔离测试加密存储已启用（isolated-test，仅限独立 NIOMA_HOME）')
-  } else if (encryptedStorageMode === 'blocked') {
-    // 只记录非敏感状态摘要；不回退明文、不自动创建空权威数据。
-    console.warn(
-      `[storage] 加密存储启动门禁阻止写入：${encryptionExperiment.startup?.decision ?? 'blocked'}（${encryptionExperiment.startup?.code ?? 'UNKNOWN'}）`,
-    )
-  } else if (process.env.NIOMA_ENCRYPTION_EXPERIMENT === '1') {
-    console.warn(`[storage] 加密存储实验未启用：${encryptionExperiment.reason ?? 'unknown'}`)
-  }
-  const useEncryptedStorage = encryptedStorageMode !== 'plaintext'
   const projectStore =
     useEncryptedStorage && encryptionExperiment.projectStoreFactory
       ? encryptionExperiment.projectStoreFactory(configDir)
@@ -596,7 +610,10 @@ app.whenReady().then(() => {
   // 异常退出后把已成功写入磁盘、但没赶在 turn/end 记下的改动补回轮次。
   const changeBackupStore = resolveChangeBackupStore({ env: process.env, configDir })
   recoverWriteJournals(join(getConfigDir(), 'backups'), sessionLog, changeBackupStore)
-  const scheduleStore = new ScheduleStore()
+  const scheduleStore =
+    useEncryptedStorage && encryptionExperiment.scheduleStoreFactory
+      ? encryptionExperiment.scheduleStoreFactory()
+      : new ScheduleStore()
   const workerConfigStore = new WorkerConfigStore()
   const workerTaskStore = new WorkerTaskStore()
   const workerAuth = new WorkerAuth(secretStore)
@@ -613,6 +630,10 @@ app.whenReady().then(() => {
   const fileService = new FileService()
   // Git 面板：服务只碰项目根，偏好独立落在 git.json，提交信息生成复用已有渠道。
   const gitPrefs = new GitPrefsStore()
+  const gitDraftStore = new GitDraftStore(
+    join(configDir, 'git-drafts.json'),
+    useEncryptedStorage ? encryptionExperiment.gitDraftsStorage : undefined,
+  )
   const gitService = new GitService()
   const gitMessages = new GitMessageService(gitService, channelService, fetch, (entry) =>
     usageService.record(entry),
@@ -630,7 +651,12 @@ app.whenReady().then(() => {
   // 内置技能随应用分发：打包后在 resources/skills，开发时在仓库 resources/skills。
   // 目录只读；首批内置内容 P2 定，机制先就位。
   const builtinSkillsDir = resolveBuiltinSkillsDir(app.getAppPath(), app.isPackaged, process.resourcesPath)
-  const skillStore = new SkillStore({ builtinDir: builtinSkillsDir })
+  const skillStore = new SkillStore({
+    builtinDir: builtinSkillsDir,
+    ...(useEncryptedStorage && encryptionExperiment.skillStorage
+      ? { storage: encryptionExperiment.skillStorage }
+      : {}),
+  })
   // 内置插件同样随应用分发（resources/plugins，只读）；用户导入的插件与配置
   // 落在 ~/.nioma/plugins，凭据走系统保护的 CredentialStore。
   const builtinPluginsDir = resolveBuiltinPluginsDir(app.getAppPath(), app.isPackaged, process.resourcesPath)
@@ -639,31 +665,50 @@ app.whenReady().then(() => {
     secrets: secretStore,
     appVersion: app.getVersion(),
   })
-  const todoStore = new ProjectTodoStore()
+  const todoStore =
+    useEncryptedStorage && encryptionExperiment.todoStoreFactory
+      ? encryptionExperiment.todoStoreFactory()
+      : new ProjectTodoStore()
   // 会话任务进度：跟会话目录走，删会话就一起没了；与项目待办刻意分开。
   // 隔离加密模式下走统一加密持久化（不产生明文 tasks.json），blocked 模式显式失败。
   const taskStore =
     useEncryptedStorage && encryptionExperiment.taskStoreFactory
       ? encryptionExperiment.taskStoreFactory()
       : new SessionTaskStore()
-  const attachmentService = new AttachmentService()
+  const attachmentService =
+    useEncryptedStorage && encryptionExperiment.attachmentsPersistence
+      ? new AttachmentService(
+          join(configDir, 'sessions'),
+          new FileService(),
+          encryptionExperiment.attachmentsPersistence,
+        )
+      : new AttachmentService()
   // 任务库与提示词模板：任务落在 todoStore 的扩展字段上，模板与独立资源各落一份。
   const libraryService = new LibraryService({
     todos: todoStore,
     attachments: attachmentService,
     projects: projectStore,
+    ...(useEncryptedStorage && encryptionExperiment.libraryStorage
+      ? { storage: encryptionExperiment.libraryStorage }
+      : {}),
   })
   // 远程附件分块上传的临时存储：启动时清空残留临时文件，与桌面附件库共用同一套校验。
   const remoteAttachmentStore = new RemoteAttachmentStore({
     dir: join(getConfigDir(), 'remote-uploads'),
     attachmentService,
+    ...(useEncryptedStorage && encryptionExperiment.remoteAttachmentsStorage
+      ? { storage: encryptionExperiment.remoteAttachmentsStorage }
+      : {}),
   })
   // 页面截图落盘：与生成文件同一目录、同一预览/删除链路。
   // pageService 是模块级实例，attachmentService 在 ready 后才建，所以后置注入。
   pageService.setScreenshotSaver((sessionId, png) =>
     savePageScreenshot(attachmentService, sessionId, png),
   )
-  const referenceService = new ReferenceService()
+  const referenceService =
+    useEncryptedStorage && encryptionExperiment.referenceStorage
+      ? new ReferenceService(join(configDir, 'sessions'), new FileService(), encryptionExperiment.referenceStorage)
+      : new ReferenceService()
   const mcpStore = new McpStore()
   // 子会话派发：子会话是真实会话（自己的记录与 transcript），主会话只拿摘要。
   const delegation = new DelegationService({
@@ -922,9 +967,48 @@ app.whenReady().then(() => {
    * 统一的入队口：运行时事件、宿主交互事件与恢复快照共用同一条有序队列。
    * 合并/有界策略见 RuntimeEventQueue；原始落盘日志仍在 runtime 侧单独产生。
    */
+  // 严格受限的 isolated-test 观察钩子（禁止事件注入）：仅用于真实 Electron E2E
+  // 对照队列入队与最终交付顺序/数量；未显式设置测试钩子环境变量时完全不启用。
+  const e2eQueueHook =
+    encryptedStorageMode === 'encrypted' &&
+    process.env.NIOMA_ENCRYPTION_EXPERIMENT_MODE === 'isolated-test' &&
+    process.env.NIOMA_E2E_ENCRYPTED_HOOK === '1'
+  type E2EEventSummary = { type: string; toolId?: string; status?: string; runId?: string }
+  const e2eEnqueued: E2EEventSummary[] = []
+  const e2eDelivered: E2EEventSummary[] = []
+  const summarizeE2EEvent = (event: RuntimeEvent): E2EEventSummary => ({
+    type: event.type,
+    ...(event.type === 'run.tool' ? { toolId: event.step.id } : {}),
+    ...(event.type === 'run.finished' ? { status: event.status } : {}),
+    ...('runId' in event && typeof event.runId === 'string' ? { runId: event.runId } : {}),
+  })
   const queueEvent = (event: RuntimeEvent): void => {
+    if (e2eQueueHook && e2eEnqueued.length < 50_000) e2eEnqueued.push(summarizeE2EEvent(event))
     remoteService?.conversationChanged(event.sessionId)
     agentEvents.push(event)
+  }
+  const pollAgentEvents = async (
+    ackBatchId?: number,
+    clientId?: string,
+  ): Promise<import('@nioma/protocol').RuntimeEventPollResult> => {
+    const result = await agentEvents.pollAsync(ackBatchId, clientId)
+    if (e2eQueueHook && result && 'events' in result) {
+      for (const event of result.events) {
+        if (e2eDelivered.length < 50_000) e2eDelivered.push(summarizeE2EEvent(event))
+      }
+    }
+    return result
+  }
+  if (e2eQueueHook) {
+    ;(globalThis as Record<string, unknown>).__niomaE2EQueueProbe = {
+      reset: () => {
+        e2eEnqueued.length = 0
+        e2eDelivered.length = 0
+      },
+      stats: () => agentEvents.statsSnapshot(),
+      enqueued: () => [...e2eEnqueued],
+      delivered: () => [...e2eDelivered],
+    }
   }
   // 进行中轮次的累计快照：渲染层刷新后靠它重建 live 轮次（agent:recover）。
   const runSnapshots = new RunSnapshotStore()
@@ -1247,6 +1331,12 @@ app.whenReady().then(() => {
             memoryTurnScopes.clearSession(removedId)
             interactions.clearSession(removedId)
             void pageService.close(removedId).catch(() => undefined)
+            try {
+              attachmentService.removeSessionAttachments(removedId)
+              referenceService.removeSession(removedId)
+            } catch {
+              /* 附加清理失败不阻断会话删除 */
+            }
           },
         },
         sessionId,
@@ -1664,6 +1754,28 @@ app.whenReady().then(() => {
         return handleTaskTool(request)
       case 'delegateAgents':
         return delegateAgentsHostResult(delegation, request.payload)
+      case 'auditLog': {
+        const entry = request.payload.entry
+        if (!entry || typeof entry !== 'object') throw new Error('无效审计事件')
+        appendAudit(entry as unknown as Parameters<typeof appendAudit>[0])
+        return { ok: true }
+      }
+      case 'terminalLog': {
+        const issue = request.payload.issue
+        if (!issue || typeof issue !== 'object') throw new Error('无效终端日志事件')
+        terminalIssue(issue as unknown as Parameters<typeof terminalIssue>[0])
+        return { ok: true }
+      }
+      case 'attachmentRead': {
+        const { sessionId, attachmentId } = request.payload
+        const { attachment, data } = attachmentService.readContent(sessionId, attachmentId)
+        return {
+          data: data.toString('base64'),
+          size: data.length,
+          name: attachment.name,
+          mimeType: attachment.mimeType,
+        }
+      }
     }
   })
   runtime.onEvent((event) => {
@@ -1910,7 +2022,7 @@ app.whenReady().then(() => {
     channelService,
     projectStore,
     runtime,
-    (ackBatchId, clientId) => agentEvents.pollAsync(ackBatchId, clientId),
+    pollAgentEvents,
     sessionLog,
     memoryStore,
     skillStore,
@@ -2163,6 +2275,10 @@ app.whenReady().then(() => {
     },
     // 电脑端手动改步骤或撤销轮次回退步骤后，唤醒手机的长轮询订阅。
     (sessionId) => remoteService?.conversationChanged(sessionId),
+    // 会话级加密业务数据清理（引用索引）。
+    (sessionId) => {
+      referenceService.removeSession(sessionId)
+    },
   )
   // 定时任务：只在应用运行时触发，触发的是普通 Agent 轮次（授权仍来自项目）。
   const scheduler = new Scheduler({
@@ -2237,7 +2353,15 @@ app.whenReady().then(() => {
   registerUsageIpc(usageService)
   registerDiskIpc(projectStore)
   registerFileIpc(projectStore, fileService)
-  registerGitIpc(projectStore, gitService, gitMessages, gitPrefs, () => projectWatcher.sync(projectStore.listProjects()), sessionRunning)
+  registerGitIpc(
+    projectStore,
+    gitService,
+    gitMessages,
+    gitPrefs,
+    () => projectWatcher.sync(projectStore.listProjects()),
+    sessionRunning,
+    gitDraftStore,
+  )
 
   const mediaResolver: MediaResolver = (reference) => {
     const [ownerId, ...rest] = reference.segments
@@ -2276,6 +2400,20 @@ app.whenReady().then(() => {
       // scope === 'attachment'：segments 已被解析成 [sessionId, attachmentId]
       const attachmentId = rest[0]
       if (!attachmentId) return null
+      if (attachmentService.isEncryptedPersistence()) {
+        const item = attachmentService.list(ownerId).find((entry) => entry.id === attachmentId)
+        if (!item) return null
+        const media =
+          mediaKindFromMime(item.mimeType) ??
+          mediaKindFromPath(item.name) ?? { mimeType: item.mimeType || 'application/octet-stream' }
+        return {
+          mimeType: media.mimeType,
+          size: item.size,
+          createReadStream: () => attachmentService.createReadStream(ownerId, attachmentId),
+          readRange: (start, endExclusive) =>
+            attachmentService.readRange(ownerId, attachmentId, start, endExclusive - start),
+        }
+      }
       const { path: absolute, mimeType } = attachmentService.fileFor(ownerId, attachmentId)
       const media = mediaKindFromMime(mimeType) ?? mediaKindFromPath(absolute) ?? { mimeType: 'application/octet-stream' }
       return { path: absolute, mimeType: media.mimeType }
@@ -2319,6 +2457,7 @@ app.whenReady().then(() => {
   // 非首屏必要的清理放到窗口创建之后：启动不再同步扫描目录/清理过期文件。
   setImmediate(() => {
     cleanSpillDirs(join(getConfigDir(), 'spill'))
+    if (encryptionExperiment.rootDir) cleanSpillDirs(join(encryptionExperiment.rootDir, 'spill'))
     cleanProcessRegistries(join(getConfigDir(), 'processes'), SPILL_MAX_AGE_MS)
     try {
       libraryService.sweepOrphans()
