@@ -31,6 +31,8 @@ export interface SyntheticTurnOptions {
   toolOutputBytes?: number
   /** 工具步骤数。 */
   stepCount?: number
+  /** 直接指定助手回复 Markdown（大型内容压力场景用）。 */
+  markdownText?: string
   /** 是否写入变更记录。 */
   changes?: boolean
   /** 是否写入委派汇总。 */
@@ -167,7 +169,7 @@ export function writeSyntheticSessionLog(
       JSON.stringify({
         type: 'turn/end',
         turnId,
-        text: buildAssistantText(spec),
+        text: spec.markdownText ?? buildAssistantText(spec),
         status: 'done',
         changes,
         steps,
