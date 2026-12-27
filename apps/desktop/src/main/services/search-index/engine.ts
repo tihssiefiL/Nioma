@@ -146,7 +146,7 @@ type PreparedSession =
       sessionId: string
       stat: SourceStat | null
       statJson: string | null
-      errorCode: 'SESSION_FORMAT_UNSUPPORTED' | 'READ_FAILED'
+      errorCode: string
       readBytes: number
     }
   | { kind: 'missing'; sessionId: string; stat: null; statJson: null; readBytes: 0 }
@@ -370,6 +370,12 @@ function hashFileWindow(fd: number, start: number, length: number): string {
   const got = readFully(fd, buffer, length, start)
   if (got > 0) hash.update(buffer.subarray(0, got))
   return hash.digest('hex')
+}
+
+function sourceFailureCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code
+  if (typeof code === 'string' && /^[A-Z][A-Z0-9_]{2,63}$/.test(code)) return code
+  return 'READ_FAILED'
 }
 
 export class SearchIndexEngine {
@@ -878,13 +884,13 @@ export class SearchIndexEngine {
     let stat: SourceStat | null
     try {
       stat = this.sessionStat(sessionId)
-    } catch {
+    } catch (error) {
       return {
         kind: 'failed',
         sessionId,
         stat: null,
         statJson: null,
-        errorCode: 'READ_FAILED',
+        errorCode: sourceFailureCode(error),
         readBytes: 0,
       }
     }
@@ -903,8 +909,15 @@ export class SearchIndexEngine {
       } else {
         bytes = readFileSync(sessionEventsPath(this.sessionsDir, sessionId))
       }
-    } catch {
-      return { kind: 'failed', sessionId, stat, statJson, errorCode: 'READ_FAILED', readBytes: 0 }
+    } catch (error) {
+      return {
+        kind: 'failed',
+        sessionId,
+        stat,
+        statJson,
+        errorCode: sourceFailureCode(error),
+        readBytes: 0,
+      }
     }
     const contentHash = sha256Hex(bytes)
     let turns

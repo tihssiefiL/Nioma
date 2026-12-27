@@ -81,6 +81,8 @@ export interface SearchIndexServiceOptions {
   ledgerPath?: string
   /** 当前 store 成员快照（`listAllSessions().map(s => s.id)`），sync 与命中过滤用。 */
   sessionIds?: () => readonly string[]
+  /** 加密实验会话来源（第十九轮）：worker 只读读取加密日志，不碰明文目录。 */
+  sessionSource?: { kind: 'encrypted-append'; rootDir: string }
   /** worker 入口路径；默认 `join(__dirname, 'search-index-worker.js')`。 */
   workerPath?: string
   workerFactory?: SearchIndexWorkerFactory
@@ -177,6 +179,7 @@ export class SearchIndexService {
   private readonly restartBaseDelayMs: number
   private readonly restartMaxDelayMs: number
   private readonly maxRestartAttempts: number
+  private readonly sessionSource: { kind: 'encrypted-append'; rootDir: string } | undefined
 
   private currentStatus: SearchIndexStatus = { ...INACTIVE_STATUS }
   private lastEmitted = ''
@@ -227,6 +230,7 @@ export class SearchIndexService {
     this.restartBaseDelayMs = options.restartBaseDelayMs ?? 500
     this.restartMaxDelayMs = options.restartMaxDelayMs ?? 30000
     this.maxRestartAttempts = options.maxRestartAttempts ?? 5
+    this.sessionSource = options.sessionSource
   }
 
   // ------------------------------------------------------------- lifecycle
@@ -581,6 +585,7 @@ export class SearchIndexService {
         keyId: material.keyId,
         sessionsDir: this.sessionsDir,
         ledgerPath: this.ledgerPath,
+        ...(this.sessionSource ? { sessionSource: this.sessionSource } : {}),
       }),
       this.initTimeoutMs,
       () => {

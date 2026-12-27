@@ -21,6 +21,12 @@ export interface UsageLabels {
   projects: ReadonlyArray<{ id: string; name: string }>
 }
 
+export interface EncryptedSessionSourceInit {
+  kind: 'encrypted-append'
+  /** 加密实验根目录（包含 keys/ 与 sessions/）。 */
+  rootDir: string
+}
+
 export interface InitRequest {
   id: number
   type: 'init'
@@ -29,6 +35,11 @@ export interface InitRequest {
   keyId: string
   sessionsDir: string
   ledgerPath: string
+  /**
+   * 会话来源（第十九轮）：缺省读取明文 events.jsonl；加密模式由 worker 只读
+   * 打开加密日志，不落盘明文副本，也不接收业务主密钥。
+   */
+  sessionSource?: EncryptedSessionSourceInit
 }
 
 export type MainToWorker =

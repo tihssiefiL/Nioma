@@ -154,6 +154,7 @@ import { resolveWorkspacePath } from './services/project-workspace'
 import { mediaKindFromMime, mediaKindFromPath, type UsageSource } from '@nioma/protocol'
 import { getConfigDir } from './config-paths'
 import { resolveEncryptedStorageExperiment } from './storage/encrypted-experiment'
+import { resolveChangeBackupStore } from './storage/change-backup'
 import { requestSerializedSingleInstanceLock } from './single-instance'
 import { RuntimeEventQueue } from './services/runtime-event-queue'
 
@@ -505,17 +506,25 @@ app.whenReady().then(() => {
   // 普通用户/正式安装仍使用既有明文项目存储与会话日志，不迁移任何现有数据。
   const configDir = getConfigDir()
   const encryptionExperiment = resolveEncryptedStorageExperiment({ env: process.env, configDir })
-  if (encryptionExperiment.enabled && encryptionExperiment.reason === undefined) {
+  const encryptedStorageMode =
+    encryptionExperiment.storageMode ?? (encryptionExperiment.enabled ? 'encrypted' : 'plaintext')
+  if (encryptedStorageMode === 'encrypted') {
     console.info('[storage] 隔离测试加密存储已启用（isolated-test，仅限独立 NIOMA_HOME）')
+  } else if (encryptedStorageMode === 'blocked') {
+    // 只记录非敏感状态摘要；不回退明文、不自动创建空权威数据。
+    console.warn(
+      `[storage] 加密存储启动门禁阻止写入：${encryptionExperiment.startup?.decision ?? 'blocked'}（${encryptionExperiment.startup?.code ?? 'UNKNOWN'}）`,
+    )
   } else if (process.env.NIOMA_ENCRYPTION_EXPERIMENT === '1') {
     console.warn(`[storage] 加密存储实验未启用：${encryptionExperiment.reason ?? 'unknown'}`)
   }
+  const useEncryptedStorage = encryptedStorageMode !== 'plaintext'
   const projectStore =
-    encryptionExperiment.enabled && encryptionExperiment.projectStoreFactory
+    useEncryptedStorage && encryptionExperiment.projectStoreFactory
       ? encryptionExperiment.projectStoreFactory(configDir)
       : new ProjectSessionStore()
   const sessionLog =
-    encryptionExperiment.enabled && encryptionExperiment.sessionLog
+    useEncryptedStorage && encryptionExperiment.sessionLog
       ? encryptionExperiment.sessionLog
       : new SessionLog()
   // 执行记录：正式用户可用的本地持久化时间线；开发态默认保留完整调试采集。
@@ -537,15 +546,35 @@ app.whenReady().then(() => {
   const indexService = new SearchIndexService({
     protection: electronSafeStorage,
     sessionIds: () => projectStore.listAllSessions().map((session) => session.id),
+    ...(encryptedStorageMode === 'encrypted' && encryptionExperiment.rootDir
+      ? {
+          sessionSource: {
+            kind: 'encrypted-append' as const,
+            rootDir: encryptionExperiment.rootDir,
+          },
+        }
+      : {}),
   })
   // 所有经 SessionLog.append 落盘的事件（含回退/恢复/交互）都让索引失效（服务内防抖）。
   sessionLog.onAppend((sessionId) => indexService.touch(sessionId))
+  if (encryptedStorageMode === 'encrypted') {
+    // 加密会话首条事件成功落盘后，把存在性证据记入会话元数据（只读状态安全忽略）。
+    sessionLog.onAppend((sessionId) => {
+      try {
+        if (projectStore.getSession(sessionId)?.logInitialized !== true) {
+          projectStore.markSessionLogInitialized(sessionId)
+        }
+      } catch {
+        /* 元数据写入失败不影响已落盘日志；标记文件与注册表仍提供存在性证据 */
+      }
+    })
+  }
   // 密钥/系统保护就绪才启动（并拉一次成员同步）：保护不可用期间搜索/用量走原路径。
   // 首次启动、重试解锁（secretStore.subscribe 状态变为 available）都走这里；重复调用幂等。
   const syncIndex = (): void => {
-    // 隔离实验加密模式下搜索索引 worker 尚未接入加密来源，禁用派生索引并回退
-    // 到加密会话日志扫描，避免索引 worker 读取明文目录把成员误判为 missing。
-    if (encryptionExperiment.enabled) return
+    // 启动门禁 blocked 时禁用派生索引；加密模式使用 worker 的加密会话来源
+    // （只读打开加密日志，不读取明文目录，不落明文副本）。
+    if (encryptedStorageMode === 'blocked') return
     if (!secretStore.getStatus().available) return
     indexService.start()
     indexService.sync()
@@ -563,7 +592,8 @@ app.whenReady().then(() => {
     searchIndex: indexService,
   })
   // 异常退出后把已成功写入磁盘、但没赶在 turn/end 记下的改动补回轮次。
-  recoverWriteJournals(join(getConfigDir(), 'backups'), sessionLog)
+  const changeBackupStore = resolveChangeBackupStore({ env: process.env, configDir })
+  recoverWriteJournals(join(getConfigDir(), 'backups'), sessionLog, changeBackupStore)
   const scheduleStore = new ScheduleStore()
   const workerConfigStore = new WorkerConfigStore()
   const workerTaskStore = new WorkerTaskStore()
@@ -585,7 +615,10 @@ app.whenReady().then(() => {
   const gitMessages = new GitMessageService(gitService, channelService, fetch, (entry) =>
     usageService.record(entry),
   )
-  const memoryStore = new MemoryStore()
+  const memoryStore =
+    useEncryptedStorage && encryptionExperiment.memoryStoreFactory
+      ? encryptionExperiment.memoryStoreFactory(configDir)
+      : new MemoryStore()
   // 运行级记忆写入上限（第四轮 P0，第五轮 P0 收紧）：主进程内存表，按 runId 绑定本轮
   // 用户限定的最大写入范围；模型工具（含子 Agent）不能越过，轮次结束 / 取消 / 停止 /
   // 运行时崩溃 / 会话删除即清理。查询返回显式状态：显式 runId 失效绝不放宽。
@@ -1395,7 +1428,7 @@ app.whenReady().then(() => {
         {
           store: projectStore,
           log: sessionLog,
-          ...(encryptionExperiment.enabled ? {} : { index: indexService }),
+          ...(encryptedStorageMode === 'blocked' ? {} : { index: indexService }),
         },
         input.query,
         { limit: 500, perSessionLimit: 4 },
@@ -2087,7 +2120,7 @@ app.whenReady().then(() => {
     // 有排队消息（含暂停）同样禁止切换工具开关。
     (sessionId) => turnQueue?.hasPending(sessionId) === true,
     // P1 搜索索引：检索优先走索引、分叉/删除同步失效；隔离实验模式回退扫描。
-    encryptionExperiment.enabled ? undefined : indexService,
+    encryptedStorageMode === 'blocked' ? undefined : indexService,
     // 会话删除同步清理对应执行记录。
     (removedSessionIds) => {
       void executionRecordService.removeSessions(removedSessionIds).catch(() => undefined)
