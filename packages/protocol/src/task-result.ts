@@ -17,6 +17,7 @@
 
 import { checkDeliverables, type TurnDeliverable } from './deliverable'
 import type { TurnOutcomeSummary } from './runtime'
+import type { SessionTaskStatus } from './session'
 
 export type TaskResultLifecycle = 'running' | 'done' | 'stopped' | 'failed'
 
@@ -29,6 +30,10 @@ export type TaskResultKind =
   | 'unconfirmed'
   | 'cancelled'
   | 'interrupted'
+  /** 任务计划仍有 pending / in_progress 步骤，不能按全部完成结算（第十八轮）。 */
+  | 'plan-incomplete'
+  /** 任务计划只剩被阻塞步骤（需要外部条件/用户处理），不能算完成。 */
+  | 'blocked'
 
 export const TASK_RESULT_LABELS: Record<TaskResultKind, string> = {
   completed: '已完成',
@@ -39,6 +44,88 @@ export const TASK_RESULT_LABELS: Record<TaskResultKind, string> = {
   unconfirmed: '结果待确认',
   cancelled: '已取消',
   interrupted: '异常中断',
+  'plan-incomplete': '任务计划未完成',
+  blocked: '任务被阻塞',
+}
+
+/** 任务计划步骤（用于交付判定的最小结构）。 */
+export interface TaskPlanStepInput {
+  id?: string
+  text: string
+  status: SessionTaskStatus
+  blockReason?: string
+}
+
+/**
+ * 任务计划的结构化闭环摘要：区分完成 / 未完成 / 阻塞 / 取消 / 跳过 / 不再适用。
+ * 未完成只统计 pending / in_progress / blocked；取消与跳过不永久阻塞任务。
+ */
+export interface TaskPlanSummary {
+  total: number
+  completed: number
+  inProgress: number
+  pending: number
+  blocked: number
+  cancelled: number
+  skipped: number
+  notApplicable: number
+  /** 仍需要完成/处理的步骤数（pending + in_progress + blocked）。 */
+  open: number
+  /** 剩余未完成步骤（最多 10 条，供界面与判定说明）。 */
+  openSteps: TaskPlanStepInput[]
+  /** 计划绑定的用户目标原文（若有）。 */
+  goal?: string
+}
+
+export function summarizeTaskPlan(
+  steps: readonly TaskPlanStepInput[] | undefined,
+  goal?: string,
+): TaskPlanSummary | undefined {
+  if (!steps || steps.length === 0) return undefined
+  const summary: TaskPlanSummary = {
+    total: steps.length,
+    completed: 0,
+    inProgress: 0,
+    pending: 0,
+    blocked: 0,
+    cancelled: 0,
+    skipped: 0,
+    notApplicable: 0,
+    open: 0,
+    openSteps: [],
+  }
+  if (goal?.trim()) summary.goal = goal.trim()
+  for (const step of steps) {
+    switch (step.status) {
+      case 'completed':
+        summary.completed += 1
+        break
+      case 'in_progress':
+        summary.inProgress += 1
+        summary.open += 1
+        break
+      case 'blocked':
+        summary.blocked += 1
+        summary.open += 1
+        break
+      case 'cancelled':
+        summary.cancelled += 1
+        break
+      case 'skipped':
+        summary.skipped += 1
+        break
+      case 'not_applicable':
+        summary.notApplicable += 1
+        break
+      default:
+        summary.pending += 1
+        summary.open += 1
+    }
+    if (step.status === 'pending' || step.status === 'in_progress' || step.status === 'blocked') {
+      if (summary.openSteps.length < 10) summary.openSteps.push(step)
+    }
+  }
+  return summary
 }
 
 export interface TaskResultChangeLike {
@@ -60,6 +147,12 @@ export interface TaskResultInput {
   deliverables?: readonly TurnDeliverable[]
   /** 异常/取消的可读原因（优先于默认文案）。 */
   failureReason?: string
+  /**
+   * 与本次运行绑定的任务计划（第十八轮）：只有本轮建立/更新/访问过的计划才传入，
+   * 上一轮遗留的旧计划不会污染新的独立问题。
+   */
+  taskPlan?: readonly TaskPlanStepInput[]
+  taskPlanGoal?: string
 }
 
 export interface TaskResult {
@@ -75,6 +168,10 @@ export interface TaskResult {
   unresolvedFailures: number
   /** 声明了但本轮没有实际改动记录的交付物数量。 */
   unmatchedDeliverables: number
+  /** 参与本次判定的任务计划摘要（未绑定计划时缺省）。 */
+  taskPlan?: TaskPlanSummary
+  /** 子任务未完成/未验证交付的数量（父任务闭环判定）。 */
+  childUndelivered?: number
   /** 可读判定依据（用于调度历史 note、Worker error、界面提示）。 */
   reason: string
 }
@@ -121,6 +218,8 @@ export function resolveTaskResult(input: TaskResultInput): TaskResult {
   const hasOutput = text.length > 0
   const changes = input.changes ?? []
   const deliverables = input.deliverables ?? []
+  const taskPlanSummary =
+    summarizeTaskPlan(input.taskPlan, input.taskPlanGoal) ?? input.outcome?.taskPlan
   const deliverableReport =
     deliverables.length > 0
       ? checkDeliverables(
@@ -142,6 +241,7 @@ export function resolveTaskResult(input: TaskResultInput): TaskResult {
     verificationConfigured,
     unresolvedFailures: unresolved,
     unmatchedDeliverables,
+    ...(taskPlanSummary ? { taskPlan: taskPlanSummary } : {}),
   }
 
   if (input.status === 'running') {
@@ -240,6 +340,66 @@ export function resolveTaskResult(input: TaskResultInput): TaskResult {
       reason: `部分交付：声明的交付物有 ${unmatchedDeliverables} 项没有实际改动记录${
         missing && missing.length > 0 ? `（${missing.join('、')}）` : ''
       }`,
+    }
+  }
+
+  if (taskPlanSummary && taskPlanSummary.open > 0) {
+    const openText = taskPlanSummary.openSteps
+      .map((step) =>
+        `「${step.text}」${
+          step.status === 'blocked'
+            ? step.blockReason
+              ? `（受阻：${step.blockReason}）`
+              : '（受阻）'
+            : step.status === 'in_progress'
+              ? '（进行中）'
+              : ''
+        }`,
+      )
+      .slice(0, 4)
+      .join('、')
+    if (taskPlanSummary.blocked > 0 && taskPlanSummary.blocked === taskPlanSummary.open) {
+      return {
+        ...base,
+        kind: 'blocked',
+        succeeded: false,
+        verified: verification === 'passed',
+        reason: `任务被阻塞：计划 ${taskPlanSummary.total} 步中已完成 ${taskPlanSummary.completed} 步，剩余步骤受阻（${openText}）`,
+      }
+    }
+    return {
+      ...base,
+      kind: 'plan-incomplete',
+      succeeded: false,
+      verified: verification === 'passed',
+      reason: `任务计划未完成：计划 ${taskPlanSummary.total} 步中已完成 ${taskPlanSummary.completed} 步，仍有 ${taskPlanSummary.open} 步未完成（${openText}）`,
+    }
+  }
+
+  const childUndelivered = input.outcome?.childUndelivered ?? 0
+  if (childUndelivered > 0) {
+    return {
+      ...base,
+      kind: 'partial',
+      succeeded: false,
+      verified: verification === 'passed',
+      reason: `部分完成：有 ${childUndelivered} 个子任务未完成、未验证交付或存在交付冲突`,
+      childUndelivered,
+    }
+  }
+
+  if (
+    taskPlanSummary &&
+    taskPlanSummary.total > 0 &&
+    taskPlanSummary.completed === 0 &&
+    taskPlanSummary.cancelled === taskPlanSummary.total
+  ) {
+    return {
+      ...base,
+      kind: 'cancelled',
+      succeeded: false,
+      verified: false,
+      reason: '任务计划的所有步骤已被取消',
     }
   }
 

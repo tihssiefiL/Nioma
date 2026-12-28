@@ -21,6 +21,9 @@ const STATUS_LABEL: Record<SessionTaskStatus, string> = {
   in_progress: '进行中',
   completed: '已完成',
   blocked: '受阻',
+  cancelled: '已取消',
+  skipped: '已跳过',
+  not_applicable: '不再适用',
 }
 
 function renderTask(item: SessionTaskItem): string {
@@ -62,7 +65,8 @@ export function createTaskTools(
     label: '建立步骤计划',
     description:
       '为当前对话里这次需求建立步骤计划（覆盖旧计划）。需求包含 3 个及以上可独立验证的步骤时使用；' +
-      '单步需求不要建计划。建好后第一步自动置为进行中，之后用 task_set_status 推进。',
+      '单步/普通问答不要建计划。建好后第一步自动置为进行中，之后用 task_set_status 推进；' +
+      '计划会自动绑定当前用户目标，用于压缩后保留与最终交付判定。',
     promptSnippet: 'task_plan(steps[]) — 为本次需求列出步骤，覆盖旧计划',
     parameters: Type.Object({
       steps: Type.Array(Type.String({ description: '一句话一步' }), {
@@ -94,8 +98,9 @@ export function createTaskTools(
     label: '更新步骤状态',
     description:
       '迁移一个步骤的状态。开始做某步前置为 in_progress（同一时刻只有一步进行中）；' +
-      '该步产物落地且验证通过后立即置为 completed；无法继续时置为 blocked 并写原因。' +
-      '一轮结束时仍进行中的步骤保持原状，不要为了收尾把它标成完成。先用 task_list 取得 id。',
+      '该步产物落地且验证通过后立即置为 completed；无法继续时置为 blocked 并写原因；' +
+      '用户取消/不再需要时置为 cancelled / skipped / not_applicable（用 blockReason 写原因）。' +
+      '计划仍有未完成步骤时不要声称全部完成。先用 task_list 取得 id。',
     promptSnippet: 'task_set_status(id, status, blockReason?) — 推进当前会话的步骤状态',
     parameters: Type.Object({
       id: Type.String({ description: '步骤 id（来自 task_plan / task_list）' }),
@@ -103,25 +108,40 @@ export function createTaskTools(
         SESSION_TASK_STATUSES.map((status) => Type.Literal(status)),
         { description: '目标状态' },
       ),
-      blockReason: Type.Optional(Type.String({ description: '仅 blocked 时需要：卡住的原因' })),
+      blockReason: Type.Optional(
+        Type.String({ description: 'blocked 的阻塞原因；cancelled/skipped/not_applicable 可写原因' }),
+      ),
     }),
     async execute(_toolCallId, params) {
       const id = typeof params.id === 'string' ? params.id.trim() : ''
       if (!id) return result('缺少步骤 id，请先调用 task_list。', { updated: false }, true)
       const status = params.status
-      if (status !== 'pending' && status !== 'in_progress' && status !== 'completed' && status !== 'blocked') {
+      if (!(SESSION_TASK_STATUSES as readonly string[]).includes(status)) {
         return result('任务状态无效。', { updated: false }, true)
       }
 
       try {
-        const { item } = await options.call('taskSetStatus', {
+        const { item, items } = await options.call('taskSetStatus', {
           id,
           status,
           ...(typeof params.blockReason === 'string' && params.blockReason.trim()
             ? { blockReason: params.blockReason.trim() }
             : {}),
         })
-        return result(`${STATUS_LABEL[item.status]}：${renderTask(item)}`, {
+        const remaining = items
+          ? items.filter(
+              (entry) =>
+                entry.status === 'pending' ||
+                entry.status === 'in_progress' ||
+                entry.status === 'blocked',
+            )
+          : []
+        const tail = items
+          ? remaining.length > 0
+            ? `\n${renderProgress(items)}\n仍有 ${remaining.length} 步未完成，不要声称全部完成；继续推进或如实说明。`
+            : `\n${renderProgress(items)}`
+          : ''
+        return result(`${STATUS_LABEL[item.status]}：${renderTask(item)}${tail}`, {
           updated: true,
           id: item.id,
           status: item.status,

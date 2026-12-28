@@ -215,7 +215,7 @@ export type {
   AttachmentSource,
   RuntimeAttachment,
 } from './attachment'
-export { isSessionTaskStatus, SESSION_FORMAT_VERSION, SESSION_IPC, SESSION_PUSH, SESSION_TASK_STATUSES, THINKING_CHAR_LIMIT } from './session'
+export { isSessionTaskStatus, isSessionTaskTerminalStatus, SESSION_FORMAT_VERSION, SESSION_IPC, SESSION_PUSH, SESSION_TASK_STATUSES, SESSION_TASK_TERMINAL_STATUSES, THINKING_CHAR_LIMIT } from './session'
 export type {
   ChangeHistoryEntry,
   CheckpointRestoreResult,
@@ -651,7 +651,8 @@ export type {
   TaskResultKind,
   TaskResultLifecycle,
 } from './task-result'
-export { resolveTaskResult, taskResultLabel, TASK_RESULT_LABELS } from './task-result'
+export { resolveTaskResult, summarizeTaskPlan, taskResultLabel, TASK_RESULT_LABELS } from './task-result'
+export type { TaskPlanStepInput, TaskPlanSummary } from './task-result'
 export type {
   ContextUsage,
   RuntimeEvent,

@@ -1,3 +1,4 @@
+import { generalScriptTools } from '../main/services/general-script'
 import { ToolLoop } from './tool-loop'
 import { ExecutionTimelineStore, type TimelineRunHandle } from './execution-timeline'
 import { LiveUsage } from './live-usage'
@@ -40,6 +41,7 @@ import {
   type RuntimeResponse,
   type ToolStep,
   type TurnDeliverable,
+  type SessionTaskItem,
   type TimelineRunDelta,
   type Usage,
   type WebSearchResult,
@@ -94,7 +96,16 @@ import {
   subtractUsage,
   toUsage,
 } from '../main/services/turn-summary'
-import { buildSystemPreambleSections, buildTurnPromptParts } from '../main/services/prompt-context'
+import {
+  buildSystemPreambleSections,
+  buildTurnPromptParts,
+  formatTaskContinuityReminder,
+} from '../main/services/prompt-context'
+import {
+  detectPrematureFinish,
+  prematureContinueEnabled,
+} from '../main/services/completion-guard'
+import { summarizeTaskPlan } from '@nioma/protocol'
 import type { PromptAssemblyBasis } from '../main/services/execution-timeline-analysis'
 import { isInvalidCompactionSummaryError } from '../main/services/compaction-guard'
 import { compactionGovernor } from '../main/services/compaction-governor'
@@ -1011,6 +1022,13 @@ async function runAgent(
         result?.message ?? describeError('PROJECT_PROTECTED', paths.join('、')),
       )
     }
+    // 第十八轮：运行时镜像本次运行内建立/访问的任务计划（来自本轮 task_* 工具的
+    // 结构化结果），用于压缩后的任务连续性提醒与受控提前结束续跑。
+    // 初始为空：上一轮遗留计划不进入本轮上下文提醒（避免污染新的独立问题）；
+    // 跨轮计划仍由系统提示中的会话步骤计划呈现。
+    let taskSnapshot: SessionTaskItem[] = []
+    const prematureContinueBudget = prematureContinueEnabled() ? 1 : 0
+    let prematureReminderPending: string | undefined
     const baseTools = [
       createGrantedReadTool(readGrants, pi, fileCoordination.tracker, {
         readFile: async (path) => {
@@ -1076,6 +1094,7 @@ async function runAgent(
       }),
       // 通用助手的结构化环境查询：固定探测项与固定参数，不接受任意命令。
       ...(generalSession ? [createEnvQueryTool(pi, typebox)] : []),
+      ...(generalSession && !options.commandAllowlist ? generalScriptTools(pi, typebox, grants) : []),
       // 通用助手的受控能力：申请临时目录授权（模型只能发起请求）、受控系统操作
       // （固定参数 + 审批）、依赖清单只读解析。三者都经宿主执行，模型拿不到
       // 任何直接权限；工具关闭（toolsOff）时整组不注册。
@@ -1157,7 +1176,47 @@ async function runAgent(
         call: <M extends SessionBoundHostMethod>(
           method: M,
           payload: Omit<HostPayloadMap[M], 'sessionId'>,
-        ) => callSessionHost(sessionId, method, payload),
+        ) => {
+          // 第十八轮：计划绑定当前运行与用户目标；taskList 标记本轮访问了该计划。
+          const bound = { ...payload } as Record<string, unknown>
+          if (method === 'taskPlan') {
+            bound.runId = runId
+            bound.goal = input.slice(0, 2000)
+          } else if (method === 'taskSetStatus') {
+            bound.runId = runId
+            bound.turnId = runId
+          } else if (method === 'taskList' || method === 'taskClear') {
+            bound.runId = runId
+          }
+          const pending = callSessionHost(
+            sessionId,
+            method,
+            bound as Omit<HostPayloadMap[M], 'sessionId'>,
+          )
+          // 运行时镜像最新计划（含本轮通过 task_plan/status 的更新），用于上下文连续性
+          // 提醒与（仅隔离测试启用的）有界提前结束续跑。
+          if (method === 'taskPlan' || method === 'taskList') {
+            return pending.then((response) => {
+              const items = (response as { items?: unknown }).items
+              if (Array.isArray(items)) taskSnapshot = items as typeof taskSnapshot
+              return response
+            }) as typeof pending
+          }
+          if (method === 'taskSetStatus') {
+            return pending.then((response) => {
+              const items = (response as { items?: unknown }).items
+              if (Array.isArray(items)) taskSnapshot = items as typeof taskSnapshot
+              return response
+            }) as typeof pending
+          }
+          if (method === 'taskClear') {
+            return pending.then((response) => {
+              taskSnapshot = []
+              return response
+            }) as typeof pending
+          }
+          return pending
+        },
       }),
       // 子会话派发：真正的子会话由宿主创建并运行，这里只阻塞等结果。
       // 多等一分钟，让宿主的超时先到、能如实报"超时并已中止"而不是丢一个
@@ -1424,7 +1483,45 @@ async function runAgent(
       mcp,
       generalSession,
       extension => {
-        extension.on('context', event => ({ messages: loop.context(event.messages) }))
+        extension.on('context', event => {
+          const messages = loop.context(event.messages)
+          const extras: string[] = []
+          if (prematureReminderPending) {
+            extras.push(prematureReminderPending)
+            prematureReminderPending = undefined
+          }
+          const continuity = formatTaskContinuityReminder(taskSnapshot)
+          if (continuity) extras.push(continuity)
+          if (extras.length === 0) return { messages }
+          // 附加到最后一条用户消息而不是新增消息：保持「最后一条用户消息」仍是
+          // 用户原话（含原始需求标记），不累积消息条数；只在发往模型的上下文生效，
+          // 不写入会话历史，也不当作系统指令。
+          const extraText = extras.join('\n\n')
+          let userIndex = -1
+          for (let i = messages.length - 1; i >= 0; i -= 1) {
+            if (messages[i]?.role === 'user') {
+              userIndex = i
+              break
+            }
+          }
+          if (userIndex < 0) return { messages }
+          return {
+            messages: messages.map((message, index) => {
+              if (index !== userIndex) return message
+              const content = (message as { content?: unknown }).content
+              if (typeof content === 'string') {
+                return { ...message, content: `${content}\n\n${extraText}` } as never
+              }
+              if (Array.isArray(content)) {
+                return {
+                  ...message,
+                  content: [...content, { type: 'text', text: extraText }],
+                } as never
+              }
+              return message
+            }),
+          }
+        })
         // 稳定工具失败语义（第十七轮 P0）：参数校验失败、工具名不存在等在 Pi 进入
         // 工具 execute 前就返回的错误绕过 custom tool guard，这里在 tool_result 统一
         // 追回简洁结构化恢复建议（已有 [恢复建议] 的不重复追加）。
@@ -1586,11 +1683,38 @@ async function runAgent(
     // 加密会话记录：订阅会话事件，在微任务中增量同步新增 entries（不重写历史）。
     transcript?.attachSession(session)
     // 在 Pi 已持久化本批所有结果后停止，不中断并行工具，也不额外发起模型请求。
+    let remainingPrematureBudget = prematureContinueBudget
     const finishTurn = session.agent.finishTurn
     session.agent.finishTurn = async (turn, signal) => {
       const decision = await finishTurn?.(turn, signal)
       if (!signal?.aborted) loop.observe(turn)
-      return loop.stopped ? { action: 'end' } : decision ?? undefined
+      if (loop.stopped) return { action: 'end' }
+      if (decision?.action === 'end') return decision
+      // 第十八轮 P0：默认关闭的有界提前结束续跑（仅隔离测试开关启用，最多 1 次）。
+      // 只依据结构化计划证据；用户停止/取消/循环治理终止时不续跑，不额外修改需求。
+      if (
+        remainingPrematureBudget > 0 &&
+        !signal?.aborted &&
+        !runs.get(runId)?.cancelled &&
+        !compactionActive
+      ) {
+        try {
+          const list = (await callSessionHost(sessionId, 'taskList', {})) as {
+            items?: SessionTaskItem[]
+          }
+          if (Array.isArray(list.items)) taskSnapshot = list.items
+          const summary = summarizeTaskPlan(taskSnapshot)
+          const finding = detectPrematureFinish({ status: 'done', taskPlan: summary })
+          if (finding.premature && finding.reminder) {
+            remainingPrematureBudget -= 1
+            prematureReminderPending = finding.reminder
+            return { action: 'continue' }
+          }
+        } catch {
+          // 查询失败不影响正常结束流程。
+        }
+      }
+      return decision ?? undefined
     }
     // 摘要模型返回空/脚手架内容时，Pi 默认仍会提交压缩记录。这里在摘要响应
     // 进入 SDK 的 appendCompaction 之前校验；无效则保持原活动历史不变。

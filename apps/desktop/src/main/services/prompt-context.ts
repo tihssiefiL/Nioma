@@ -5,6 +5,7 @@ import {
   type RuntimeAttachment,
   type SessionMode,
   type SessionScope,
+  type SessionTaskItem,
   type SessionToolMode,
 } from '@nioma/protocol'
 import { scopeKindOf } from './memory-scope'
@@ -39,7 +40,7 @@ const GENERAL_CAPABILITY = {
     '当前为通用助手会话（未绑定项目）：你有本会话独立的工作目录，可在其中读写文件；' +
     '可以查询本机已安装的运行环境（环境查询工具）、搜索和读取网页、用页面工具（page_open 等）' +
     '在内置浏览器中打开和操作网页，并在缺少信息时向用户提问。' +
-    '本会话不提供任意命令执行能力（没有 bash / 终端 / 后台作业）。普通问答直接回答即可，不必强行调用工具。',
+    '若工具列表包含 run_script，可在 generated 内运行受限 Python 或 Node.js 脚本生成并验证文件。本会话不提供任意命令执行能力（没有 bash / 终端 / 后台作业）。普通问答直接回答即可，不必强行调用工具。',
   off: '当前为纯对话模式（工具已关闭）：你不具备读写文件或执行命令的能力，请直接通过回复解答问题；不要尝试调用工具，也不要输出任何工具调用标记。',
 }
 
@@ -323,15 +324,45 @@ export function buildSystemPreambleSections(
   if (tasks.length > 0) {
     const completed = tasks.filter((item) => item.status === 'completed').length
     const current = tasks.find((item) => item.status === 'in_progress')
+    const open = tasks.filter(
+      (item) =>
+        item.status === 'pending' || item.status === 'in_progress' || item.status === 'blocked',
+    )
+    const goal = tasks.find((item) => item.goal?.trim())?.goal?.trim()
     const lines = [
-      `进度 ${completed}/${tasks.length}${current ? `，正在做：${current.text}` : ''}`,
+      ...(goal ? [`本次任务目标（原始需求，压缩后仍以这里为准）：${goal}`] : []),
+      `进度 ${completed}/${tasks.length}${current ? `，正在做：${current.text}` : ''}${
+        open.length > 0 ? `；仍有 ${open.length} 步未完成` : '；计划已全部收尾'
+      }`,
       ...tasks.map((item) => {
         const marker =
-          item.status === 'completed' ? '[x]' : item.status === 'in_progress' ? '[>]' : '[ ]'
-        const reason = item.blockReason ? `（受阻：${item.blockReason}）` : ''
+          item.status === 'completed'
+            ? '[x]'
+            : item.status === 'in_progress'
+              ? '[>]'
+              : item.status === 'blocked'
+                ? '[!]'
+                : item.status === 'cancelled' || item.status === 'skipped' || item.status === 'not_applicable'
+                  ? '[-]'
+                  : '[ ]'
+        const statusLabel =
+          item.status === 'cancelled'
+            ? '已取消'
+            : item.status === 'skipped'
+              ? '已跳过'
+              : item.status === 'not_applicable'
+                ? '不再适用'
+                : ''
+        const reasonText =
+          item.status === 'blocked'
+            ? `（受阻：${item.blockReason ?? '未说明'}）`
+            : statusLabel
+              ? `（${statusLabel}${item.blockReason ? `：${item.blockReason}` : ''}）`
+              : ''
         const manual = item.editedBy === 'user' ? '（用户手动标记）' : ''
-        return `${marker} ${item.order + 1}. ${item.text}${reason}${manual}`
+        return `${marker} ${item.order + 1}. ${item.text}${reasonText}${manual}`
       }),
+      '规则：计划仍有未完成步骤时必须在最终回答中如实说明，或继续完成；不要把未完成步骤标成完成。',
     ]
     sections.push({
       category: 'project_context',
@@ -596,6 +627,34 @@ export interface TurnPromptParts {
 }
 
 /** 本轮用户消息的组装结果：上下文分段 + 分隔符 + 当前用户输入。 */
+/**
+ * 第十八轮：任务连续性提醒（每次模型请求由 runtime 作为上下文消息附加）。
+ * 只保留目标、进度与未完成步骤（有界长度），保证自动压缩/多次压缩后仍能看到
+ * 原始目标与剩余任务；不写入会话历史、不进入长期记忆。
+ */
+export function formatTaskContinuityReminder(tasks: readonly SessionTaskItem[] | undefined): string | undefined {
+  if (!tasks || tasks.length === 0) return undefined
+  const completed = tasks.filter((item) => item.status === 'completed').length
+  const open = tasks.filter(
+    (item) =>
+      item.status === 'pending' || item.status === 'in_progress' || item.status === 'blocked',
+  )
+  const goal = tasks.find((item) => item.goal?.trim())?.goal?.trim()
+  const parts: string[] = ['（会话任务状态，来自任务计划存储）']
+  if (goal) parts.push(`目标：${goal.slice(0, 160)}`)
+  parts.push(`进度：${completed}/${tasks.length}`)
+  if (open.length > 0) {
+    const list = open
+      .slice(0, 6)
+      .map((item) => `${item.status === 'blocked' ? '受阻：' : ''}${item.text.slice(0, 60)}`)
+      .join('；')
+    parts.push(`未完成 ${open.length} 步：${list}${open.length > 6 ? '…' : ''}`)
+  } else {
+    parts.push('计划已无未完成步骤')
+  }
+  return `<task-continuity>${parts.join(' | ')}</task-continuity>`
+}
+
 export function buildTurnPromptParts(
   context: AgentContext | undefined,
   userInput: string,

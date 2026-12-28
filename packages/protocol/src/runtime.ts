@@ -546,6 +546,13 @@ export interface TurnOutcomeSummary {
    * 缺省表示旧数据/未配置，不能据此声称已验收。
    */
   verificationConfigured?: boolean
+  /**
+   * 本轮任务计划闭环摘要（第十八轮）：与 resolveTaskResult 共用同一份判定依据，
+   * 随 run.finished 进入 SessionLog 与渲染层，保证界面与主进程口径一致。
+   */
+  taskPlan?: import('./task-result').TaskPlanSummary
+  /** 子任务中未完成/未验证交付/冲突/失败/停止的数量（第十八轮父任务闭环）。 */
+  childUndelivered?: number
 }
 
 export function createRuntimeRequest<M extends RuntimeMethod>(

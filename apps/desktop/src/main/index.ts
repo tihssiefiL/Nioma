@@ -2,7 +2,7 @@ import './bootstrap'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
-import { AGENT_IPC, AGENT_PUSH, IPC, describeError, pickChannelModel, providerRequiresKey, resolveTaskResult, toRemoteTaskResult } from '@nioma/protocol'
+import { AGENT_IPC, AGENT_PUSH, IPC, describeError, pickChannelModel, providerRequiresKey, resolveTaskResult, summarizeTaskPlan, toRemoteTaskResult } from '@nioma/protocol'
 import {
   ANALYSIS_PUSH,
   DEFAULT_SHORTCUTS,
@@ -75,6 +75,7 @@ import { RemoteInteractionStore } from './services/remote/remote-interaction-sto
 import { RemoteIdentityStore } from './services/remote/remote-identity'
 import { RemoteService } from './services/remote/remote-service'
 import { TurnQueueService } from './services/turn-queue'
+import { sessionSendBlockReason } from './services/session-dispatch-guard'
 import { searchSessionsWithIndex } from './services/session-search'
 import { SearchIndexService } from './services/search-index-service'
 import { registerSearchIndexIpc } from './ipc/search-index'
@@ -835,19 +836,31 @@ app.whenReady().then(() => {
 
     switch (request.method) {
       case 'taskList':
-        return { items: taskStore.list(sessionId) }
+        return {
+          items: request.payload.runId
+            ? taskStore.touch(sessionId, request.payload.runId)
+            : taskStore.list(sessionId),
+        }
       case 'taskPlan': {
-        const items = taskStore.plan(sessionId, request.payload.steps)
+        const items = taskStore.plan(sessionId, request.payload.steps, {
+          ...(request.payload.runId ? { runId: request.payload.runId } : {}),
+          ...(request.payload.goal ? { goal: request.payload.goal } : {}),
+        })
         changed()
         return { items }
       }
       case 'taskSetStatus': {
         const item = taskStore.setStatus(sessionId, request.payload.id, request.payload.status, {
           ...(request.payload.blockReason ? { blockReason: request.payload.blockReason } : {}),
-          ...(request.payload.turnId ? { turnId: request.payload.turnId } : {}),
+          ...(request.payload.turnId
+            ? { turnId: request.payload.turnId }
+            : request.payload.runId
+              ? { turnId: request.payload.runId }
+              : {}),
+          ...(request.payload.runId ? { runId: request.payload.runId } : {}),
         })
         changed()
-        return { item }
+        return { item, items: taskStore.list(sessionId) }
       }
       case 'taskClear': {
         const removed = taskStore.clear(sessionId)
@@ -1379,9 +1392,12 @@ app.whenReady().then(() => {
         onRunFinished: (sessionId, status, options) =>
           turnQueue?.onRunFinished(sessionId, status, options),
         captureReleaseToken: (sessionId) => turnQueue?.captureReleaseToken(sessionId) ?? 0,
+        // 第十八轮 P0：结算真正完成后释放被阻塞的队列（含补偿成功路径）。
+        notifySettled: (sessionId) => turnQueue?.notifySettled(sessionId),
       },
       lastRemoteRuns,
       resolveTaskResult,
+      resolveTaskPlan: (sessionId, runId) => taskStore.planForRun(sessionId, runId),
       // 无论首次结算、自动补偿、手动补偿还是重复终态补偿，只要真正进入 settled
       // 就统一同步运行进度（不依赖 renderer 推测结算状态）。
       onSettled: (runId) => runProgress.markSettled(runId),
@@ -1913,12 +1929,34 @@ app.whenReady().then(() => {
     // 终态进入结算状态机：只有首次接收才向渲染层/队列投递；重复或冲突不再重复投递。
     if (event.type === 'run.finished') {
       runProgress.markSettling(event.runId)
-      const finished = runSettlement.handle(event)
+      // 第十八轮：把与本次运行绑定的任务计划闭环摘要并入 outcome，使结算、
+      // SessionLog 与渲染层（TurnOutcomeBadge）使用同一份结构化判定依据。
+      const boundTasks = taskStore.planForRun(event.sessionId, event.runId)
+      const planSummary = summarizeTaskPlan(
+        boundTasks.map((item) => ({ id: item.id, text: item.text, status: item.status, ...(item.blockReason ? { blockReason: item.blockReason } : {}) })),
+        boundTasks.find((item) => item.goal?.trim())?.goal,
+      )
+      const finishedEvent =
+        planSummary === undefined
+          ? event
+          : {
+              ...event,
+              outcome: {
+                toolFailureCount: 0,
+                unresolvedFailures: 0,
+                unresolvedTools: [],
+                unresolvedDetails: [],
+                verification: 'not-run' as const,
+                ...(event.outcome ?? {}),
+                taskPlan: planSummary,
+              },
+            }
+      const finished = runSettlement.handle(finishedEvent)
       // 结算真正完成（含自动/手动/重复终态补偿）时由 settlement.onSettled 统一通知
       // runProgress.markSettled；这里不再自行标记，避免补偿成功却漏同步进度。
       if (finished.notify) {
-        runSnapshots.observe(event)
-        queueEvent(event)
+        runSnapshots.observe(finishedEvent)
+        queueEvent(finishedEvent)
       }
       return
     }
@@ -2069,6 +2107,9 @@ app.whenReady().then(() => {
     // 停止后迟到的工具调用不能再用旧上限写入。
     (runId) => {
       memoryTurnScopes.expireRun(runId)
+      // 用户主动停止：作废该会话延迟补偿的自动派发资格（Q9）。
+      const stoppedSession = runSessions.get(runId)
+      if (stoppedSession) turnQueue?.markUserStopped(stoppedSession)
       return delegation.cancelForRun(runId)
     },
     runSnapshots,
@@ -2081,11 +2122,14 @@ app.whenReady().then(() => {
       pushToRenderers(AGENT_PUSH.GRANTS, { sessionId })
       remoteService?.conversationChanged(sessionId)
     },
+    (sessionId) => sessionSendBlockReason(runSettlement.sessionSettlementState(sessionId)),
   )
   turnQueue = new TurnQueueService({
     file: join(getConfigDir(), 'turn-queues.json'),
     isRunning: sessionRunning,
     sessionExists: (sessionId) => !!projectStore.getSession(sessionId),
+    // 第十八轮 P0：统一调度资格判断，结算待补偿期间任何入口都不得提前派发。
+    settlementState: (sessionId) => runSettlement.sessionSettlementState(sessionId),
     // 主进程唯一调度入口：桌面与手机的排队都经这里发出；回显走 run.snapshot 事件。
     send: (sessionId, text) => sendDesktopMessage(sessionId, text),
     onChanged: (sessionId) => {

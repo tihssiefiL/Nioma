@@ -65,6 +65,7 @@ import {
 } from './lib/agent-eval/compaction-recovery-harness'
 import { classifyToolFailure } from './lib/agent-eval/tool-diagnostics'
 import { parseOutDir } from './lib/cli-out'
+import { longTaskRunners } from './lib/agent-eval/long-task-scenarios'
 import type { WorkspaceGrant } from '../apps/desktop/src/main/services/workspace'
 import type { ChannelService } from '../apps/desktop/src/main/services/channel-service'
 
@@ -2607,6 +2608,7 @@ async function main(): Promise<void> {
     e22, e23, e24, e25, e26, e27, e28, e29, e30, e31, e32, e33, e34, e35, e36, e37, e38, e39, e40,
     e41, e42, e43, e44, e45, e46, e47, e48, e49, e50, e51, e52, e53, e54, e55, e56, e57, e58, e59, e60,
     e61, e62, e63, e64, e65, e66, e67, e68, e69, e70, e71, e72, e73, e74, e75, e76, e77, e78, e79, e80,
+    ...longTaskRunners,
   ]
   const scenarios: ScenarioResult[] = []
   for (const run of runners) {
@@ -2660,7 +2662,7 @@ async function main(): Promise<void> {
   }
   writeFileSync(join(outDir, 'execution-reliability.json'), JSON.stringify(report, null, 2))
   const md = [
-    '# 执行可靠性与任务完成真实性专项评测（E1–E80，第十七轮）',
+    '# 执行可靠性与任务完成真实性专项评测（E1–E100，第十八轮）',
     '',
     `- 生成时间：${report.generatedAt}`,
     `- 模式：deterministic-offline（真实工具实现 + 产品机制；未调用真实模型）`,

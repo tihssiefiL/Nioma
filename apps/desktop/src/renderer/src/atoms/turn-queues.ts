@@ -7,6 +7,9 @@ export interface Queue {
   paused: boolean
   /** 主进程正在发出队首这一条（渲染层只读）。 */
   sending?: boolean
+  /** 统一调度资格状态与阻塞原因（第十八轮：待结算补偿期间不派发）。 */
+  dispatchState?: string
+  blockedReason?: string
 }
 type Queues = Record<string, Queue>
 
@@ -31,6 +34,8 @@ function toQueue(snapshot: TurnQueueSnapshot): Queue {
     items: snapshot.items.map((item) => ({ id: item.id, text: item.text })),
     paused: snapshot.paused,
     sending: snapshot.sending,
+    ...(snapshot.dispatchState ? { dispatchState: snapshot.dispatchState } : {}),
+    ...(snapshot.blockedReason ? { blockedReason: snapshot.blockedReason } : {}),
   }
 }
 

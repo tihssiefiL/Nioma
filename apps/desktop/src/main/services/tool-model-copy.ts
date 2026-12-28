@@ -197,7 +197,7 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   todo_list: {
     description:
-      '读取当前项目的待办清单（侧栏「待办」同一份）。用户询问“有什么待办”“还剩什么没做”时必须先调用本工具，不要凭猜测回答。',
+      '读取当前项目待办清单。用户问「有什么待办」「还剩什么没做」时必须先调用，不要猜测。',
   },
   todo_add: {
     description:
@@ -213,23 +213,23 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   task_plan: {
     description:
-      '为当前对话需求建立步骤计划（覆盖旧计划）。包含 3 个及以上可独立验证的步骤时使用；单步需求不要建计划。建好后第一步自动置为进行中，之后用 task_set_status 推进。',
+      '建立当前对话步骤计划（覆盖旧计划）。3 个以上可独立验证步骤用；单步/问答不建。首步自动进行中。',
   },
   task_set_status: {
     description:
-      '迁移步骤状态：开始做某步前置 in_progress（同一时刻只有一步进行中）；产物落地且验证通过后立即置 completed；无法继续时置 blocked 并写原因。一轮结束时仍进行中的步骤保持原状，不要为收尾标成完成。先用 task_list 取得 id。',
+      '迁移步骤状态：开始 in_progress；验证通过 completed；阻塞 blocked 写原因；取消/跳过/不再适用 cancelled/skipped/not_applicable。先 task_list 取 id。',
     parameterDescriptions: {
       id: '步骤 id（来自 task_plan / task_list）',
       status: '目标状态',
-      blockReason: '仅 blocked 时需要：卡住的原因',
+      blockReason: 'blocked/取消/跳过的原因',
     },
   },
   task_list: {
-    description: '读取当前对话的步骤计划（输入框上方同一份）。不确定做到第几步时先调用它。',
+    description: '读取步骤计划（含 id）。',
   },
   task_clear: {
     description:
-      '清空当前对话的步骤计划。用户明确说计划作废、或需求整体改变时使用；不要用它代替完成步骤。',
+      '清空步骤计划（作废/需求整体改变时），不要代替完成步骤。',
   },
   delegate_agent: {
     description:

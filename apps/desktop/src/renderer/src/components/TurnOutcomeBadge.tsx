@@ -85,6 +85,15 @@ export function describeTurnOutcome(
       detail: outcome.unresolvedDetails.join('；') || outcome.unresolvedTools.join('、'),
     }
   }
+  if (delivery?.kind === 'plan-incomplete') {
+    return { tone: 'warning', label: '任务计划未完成', detail: delivery.reason }
+  }
+  if (delivery?.kind === 'blocked') {
+    return { tone: 'warning', label: '任务被阻塞', detail: delivery.reason }
+  }
+  if (delivery?.kind === 'cancelled') {
+    return { tone: 'warning', label: '任务已取消', detail: delivery.reason }
+  }
   if (delivery?.kind === 'unconfirmed') {
     return { tone: 'warning', label: '结果待确认', detail: delivery.reason }
   }

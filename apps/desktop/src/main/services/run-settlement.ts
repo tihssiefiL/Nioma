@@ -584,15 +584,25 @@ export interface RunFinishedSettlementDeps {
     onRunFinished(
       sessionId: string,
       status: string,
-      options?: { runId?: string; releaseToken?: number },
+      options?: { runId?: string; releaseToken?: number; receivedAt?: number },
     ): void
     /** 捕获用户取消/修改队列前的代次，用于阻止延迟补偿派发已取消的队列。 */
     captureReleaseToken?(sessionId: string): number
+    /** 结算真正完成后释放队列（统一由 onSettled 驱动）。 */
+    notifySettled?(sessionId: string): void
   }
   lastRemoteRuns: Map<string, string>
   resolveTaskResult: typeof import('@nioma/protocol').resolveTaskResult
+  /**
+   * 第十八轮：读取与本次运行绑定的任务计划（本轮建立/访问过的计划）。
+   * 返回空数组表示本轮没有计划或只剩上一轮的旧计划，不参与交付判定。
+   */
+  resolveTaskPlan?: (
+    sessionId: string,
+    runId: string,
+  ) => readonly import('@nioma/protocol').SessionTaskItem[]
   /** 终态真正进入 settled 时回调（首次/自动补偿/手动补偿/重复终态补偿统一入口）。 */
-  onSettled?: (runId: string) => void
+  onSettled?: (runId: string, sessionId?: string) => void
   /** 可选：结算步骤之外的自定义扩展（测试/诊断用）。 */
   onDiagnostic?: (entry: SettlementDiagnostic) => void
 }
@@ -622,6 +632,8 @@ interface RunFinishedContext {
   turnStatus: 'done' | 'stopped' | 'failed'
   /** 首次接收终态时的队列代次：用户中途暂停/取消/移除后，延迟补偿不得自动派发。 */
   queueReleaseToken?: number
+  /** 终态首次接收时间：用于阻止旧运行的延迟补偿覆盖更新运行的队列状态（Q10）。 */
+  receivedAt?: number
   event: RunFinishedEvent
 }
 
@@ -643,6 +655,11 @@ export class RunFinishedSettlement {
     { sessionId?: string; usageMeta?: UsageMetaLike; queueReleaseToken?: number }
   >()
   private readonly pendingEvents = new Map<string, RunFinishedEvent>()
+  /**
+   * 正在同步执行结算步骤的 runId → sessionId：结算期间 runSessions 已移除，
+   * 但队列调度资格判断必须看到「settling」，不能在结算步骤尚未完成时放行。
+   */
+  private readonly inFlightSessions = new Map<string, string>()
   private recoveryTimer: ReturnType<typeof setTimeout> | null = null
   private readonly autoRecoveryDelayMs: number
   private readonly maxAutoRecoveryRounds: number
@@ -670,6 +687,7 @@ export class RunFinishedSettlement {
       this.contextHints.delete(runId)
       this.pendingEvents.delete(runId)
       this.recoveryRounds.delete(runId)
+      this.inFlightSessions.delete(runId)
     }
     this.coordinator =
       options.coordinator ??
@@ -695,6 +713,14 @@ export class RunFinishedSettlement {
     ) {
       return { action: decision.action, notify: false }
     }
+    if (event.runId) {
+      const knownSession =
+        this.deps.runSessions.get(event.runId) ??
+        this.contextHints.get(event.runId)?.sessionId ??
+        event.sessionId
+      if (knownSession) this.inFlightSessions.set(event.runId, knownSession)
+    }
+    try {
     // 首次接收即取出会话/归因快照并清掉活跃登记（即使后续上下文构建失败，
     // 补偿重试仍能从 hints 还原会话与记账归因）。
     if (decision.action === 'process' && event.runId) {
@@ -743,11 +769,16 @@ export class RunFinishedSettlement {
     const result = this.coordinator.runSteps(event.runId, steps)
     if (result.status === 'settled') {
       if (event.runId) {
+        const settledSession = this.sessionOf(event.runId)
         this.contexts.delete(event.runId)
         this.contextHints.delete(event.runId)
         this.pendingEvents.delete(event.runId)
         this.recoveryRounds.delete(event.runId)
-        this.deps.onSettled?.(event.runId)
+        // 先解除结算中标记，再通知队列释放：否则 notifySettled 仍看到 settling。
+        this.inFlightSessions.delete(event.runId)
+        this.deps.onSettled?.(event.runId, settledSession)
+        // 结算真正完成后才释放被阻塞的队列（统一入口，首次/补偿/手动均覆盖）。
+        if (settledSession) this.deps.turnQueue?.notifySettled?.(settledSession)
       }
     } else if (event.runId) {
       this.rememberPendingEvent(event)
@@ -761,6 +792,29 @@ export class RunFinishedSettlement {
       failedOptional: result.failedOptional,
       ...(result.blockedCritical ? { blockedCritical: result.blockedCritical } : {}),
     }
+    } finally {
+      if (event.runId) this.inFlightSessions.delete(event.runId)
+    }
+  }
+
+  /** 某会话当前的终态结算状态（队列调度资格判断使用）。 */
+  sessionSettlementState(sessionId: string): 'idle' | 'settling' | 'pending-recovery' {
+    for (const pending of this.pendingEvents.values()) {
+      if (pending.sessionId === sessionId) return 'pending-recovery'
+    }
+    for (const session of this.inFlightSessions.values()) {
+      if (session === sessionId) return 'settling'
+    }
+    return 'idle'
+  }
+
+  /** 由 runId 还原所属会话（结算回调/诊断用）。 */
+  sessionOf(runId: string): string | undefined {
+    return (
+      this.contexts.get(runId)?.sessionId ??
+      this.contextHints.get(runId)?.sessionId ??
+      this.pendingEvents.get(runId)?.sessionId
+    )
   }
 
   /** 待恢复队列诊断（有界内存检查/测试用）。 */
@@ -892,25 +946,58 @@ export class RunFinishedSettlement {
         at: Date.now(),
       })
     }
+    if (batchSummary) {
+      const c = batchSummary.counts
+      const undelivered =
+        c.unverified + c.conflictOrPartial + c.failed + c.cancelled + c.timeout + c.blocked
+      if (undelivered > 0) {
+        // 回写事件 outcome，让渲染层与 SessionLog 看到同一份子任务未完成证据。
+        event.outcome = { ...(event.outcome ?? {
+          toolFailureCount: 0,
+          unresolvedFailures: 0,
+          unresolvedTools: [],
+          unresolvedDetails: [],
+          verification: 'not-run' as const,
+        }), childUndelivered: undelivered }
+      }
+    }
     const lifecycleStatus: 'done' | 'stopped' | 'failed' =
       event.status === 'done' ? 'done' : event.status === 'stopped' ? 'stopped' : 'failed'
     const turnStatus = event.status === 'running' ? 'failed' : event.status
+    const boundTasks =
+      sessionId && event.runId && this.deps.resolveTaskPlan
+        ? this.deps.resolveTaskPlan(sessionId, event.runId)
+        : []
+    const planGoal = boundTasks.find((item) => item.goal?.trim())?.goal
     const delivery = this.deps.resolveTaskResult({
       status: lifecycleStatus,
       ...(event.outcome ? { outcome: event.outcome } : {}),
       text: event.text ?? '',
       changes: event.changes ?? [],
       ...(event.deliverables ? { deliverables: event.deliverables } : {}),
+      ...(boundTasks.length > 0
+        ? {
+            taskPlan: boundTasks.map((item) => ({
+              id: item.id,
+              text: item.text,
+              status: item.status,
+              ...(item.blockReason ? { blockReason: item.blockReason } : {}),
+            })),
+            ...(planGoal ? { taskPlanGoal: planGoal } : {}),
+          }
+        : {}),
       // 异常失败保留可读原因（例如运行时崩溃 text），避免调度/Worker 只看到泛化文案。
       ...(lifecycleStatus === 'failed' && event.text?.trim()
         ? { failureReason: event.text.trim() }
         : {}),
     })
+    const record = event.runId ? this.coordinator.get(event.runId) : undefined
     const context: RunFinishedContext = {
       ...(sessionId ? { sessionId } : {}),
       ...(session ? { session } : {}),
       ...(usageMeta ? { usageMeta } : {}),
       ...(hint?.queueReleaseToken !== undefined ? { queueReleaseToken: hint.queueReleaseToken } : {}),
+      ...(record?.receivedAt !== undefined ? { receivedAt: record.receivedAt } : {}),
       childRunMeta,
       ...(batchSummary ? { batchSummary } : {}),
       delivery,
@@ -1040,6 +1127,7 @@ export class RunFinishedSettlement {
               ...(context.queueReleaseToken !== undefined
                 ? { releaseToken: context.queueReleaseToken }
                 : {}),
+              ...(context.receivedAt !== undefined ? { receivedAt: context.receivedAt } : {}),
             },
           )
         },

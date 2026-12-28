@@ -229,6 +229,13 @@ export interface TurnQueueSnapshot {
   paused: boolean
   /** 电脑端正在发出队首这一条。 */
   sending: boolean
+  /**
+   * 当前会话调度状态（第十八轮统一资格判断）：idle / running / settling /
+   * pending-recovery / paused / stopped / failed / ready-for-next-turn。
+   */
+  dispatchState?: string
+  /** 队列被阻塞时的可读原因（例如终态历史待补偿、等待用户继续）。 */
+  blockedReason?: string
 }
 
 /**

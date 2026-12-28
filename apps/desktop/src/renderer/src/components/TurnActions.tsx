@@ -131,8 +131,16 @@ export function TurnActions({
     {queue.items.length > 0 && <div className="turn-queue">
       <div className="turn-queue-head">
         <span className="turn-queue-title">等待发送 · {queue.items.length}</span>
-        <span className="turn-queue-hint">
-          {queue.paused ? '已暂停' : '仅当前会话打开时自动发送'}
+        <span
+          className="turn-queue-hint"
+          title={queue.blockedReason ?? undefined}
+          data-dispatch-state={queue.dispatchState ?? undefined}
+        >
+          {queue.paused
+            ? '已暂停'
+            : queue.blockedReason
+              ? '等待结算补偿，暂不发送'
+              : '仅当前会话打开时自动发送'}
         </span>
         <Button variant="ghost" disabled={locked} onClick={state.toggle}>{queue.paused ? '继续' : '暂停'}</Button>
       </div>

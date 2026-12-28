@@ -395,8 +395,21 @@ export interface TodoItem {
  * 会话内步骤状态。四态而不是布尔：`in_progress` 让「现在做到第几步」可读，
  * `blocked` 记录卡住的原因，`completed` 才计入进度分子。
  */
-export const SESSION_TASK_STATUSES = ['pending', 'in_progress', 'completed', 'blocked'] as const
+export const SESSION_TASK_STATUSES = [
+  'pending',
+  'in_progress',
+  'completed',
+  'blocked',
+  'cancelled',
+  'skipped',
+  'not_applicable',
+] as const
 export type SessionTaskStatus = (typeof SESSION_TASK_STATUSES)[number]
+/** 非阻塞的终态步骤：用户取消 / 条件变化跳过 / 不再适用，不参与「未完成」判定。 */
+export const SESSION_TASK_TERMINAL_STATUSES = ['completed', 'cancelled', 'skipped', 'not_applicable'] as const
+export function isSessionTaskTerminalStatus(status: SessionTaskStatus): boolean {
+  return (SESSION_TASK_TERMINAL_STATUSES as readonly string[]).includes(status)
+}
 
 export function isSessionTaskStatus(value: unknown): value is SessionTaskStatus {
   return typeof value === 'string' && (SESSION_TASK_STATUSES as readonly string[]).includes(value)
@@ -426,6 +439,12 @@ export interface SessionTaskItem {
    * 下一轮注入会把它标成「用户手动标记」，模型据此调整而不是默默改回去。
    */
   editedBy?: 'agent' | 'user'
+  /** 本计划绑定的用户需求原文（第十八轮）：压缩后仍随计划注入，保留原始目标。 */
+  goal?: string
+  /** 建立本计划的运行 id：用于区分当前任务与上一轮遗留计划。 */
+  originRunId?: string
+  /** 最近一次在当前运行中被模型访问/更新的运行 id：仅被「接管」的计划参与本轮交付判定。 */
+  lastAccessedRunId?: string
 }
 
 /** 推给渲染层的聚合值：chip 只需要 N/M 和当前步骤，展开再走 TASK_LIST。 */

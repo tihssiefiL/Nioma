@@ -116,16 +116,24 @@ export interface HostPayloadMap {
    * 会话任务进度。作用域就是会话本身（不像待办要落到项目桶），
    * 所以这里带 sessionId 是真实的归属，不是用来换算作用域的键。
    */
-  taskList: { sessionId: string }
-  taskPlan: { sessionId: string; steps: string[] }
+  taskList: { sessionId: string; runId?: string }
+  taskPlan: { sessionId: string; steps: string[]; runId?: string; goal?: string }
   taskSetStatus: {
     sessionId: string
     id: string
-    status: 'pending' | 'in_progress' | 'completed' | 'blocked'
+    status:
+      | 'pending'
+      | 'in_progress'
+      | 'completed'
+      | 'blocked'
+      | 'cancelled'
+      | 'skipped'
+      | 'not_applicable'
     blockReason?: string
     turnId?: string
+    runId?: string
   }
-  taskClear: { sessionId: string }
+  taskClear: { sessionId: string; runId?: string }
   /**
    * Spawn child sessions for these sub-tasks and wait until every one of them
    * finishes. The host owns child creation, permissions and cancellation; the
@@ -196,7 +204,7 @@ export interface HostResultMap {
   todoRemove: { removed: boolean }
   taskList: { items: SessionTaskItem[] }
   taskPlan: { items: SessionTaskItem[] }
-  taskSetStatus: { item: SessionTaskItem }
+  taskSetStatus: { item: SessionTaskItem; items?: SessionTaskItem[] }
   taskClear: { removed: number }
   delegateAgents: { results: DelegationOutcome[] }
   pageOpen: PageState

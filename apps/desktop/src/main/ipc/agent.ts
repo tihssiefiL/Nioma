@@ -145,6 +145,11 @@ export function registerAgentIpc(
   memoryTurnScopes?: MemoryTurnScopes,
   /** 完全自动模式开关变化（桌面或手机任一端切换后通知其他入口）。 */
   onAutoModeChanged?: (sessionId: string) => void,
+  /**
+   * 第十八轮 P0：终态结算未完成（settling / pending-recovery）时阻止直接启动
+   * 新任务，返回可读阻塞原因；队列追加（QUEUE_APPEND / Remote enqueue）不经过这里。
+   */
+  sessionSendBlockReason?: (sessionId: string) => string | undefined,
 ) {
   /**
    * Snapshot the session's MCP choice into the run plan. `off`, chat mode and a
@@ -250,6 +255,9 @@ export function registerAgentIpc(
 
     const session = store.getSession(sessionId)
     if (!session) throw new Error('会话不存在，请刷新会话列表')
+    // P0：上一轮历史尚未完成结算（待补偿）时不启动新运行，明确告知原因。
+    const sendBlocked = sessionSendBlockReason?.(sessionId)
+    if (sendBlocked) throw new Error(sendBlocked)
     // 工作区待重新绑定/授权必须在其它运行条件（渠道/模型）之前拦截：历史会话与
     // 内部数据仍可查看，但不得启动项目 Agent 或读取原工作区。
     if (session.mode === 'agent' && sessionScopeOf(session) !== 'general') {

@@ -53,6 +53,8 @@ interface StoreShape {
 const MAX_STEPS = 50
 /** One step is a sentence, not a spec. */
 const MAX_TEXT_CHARS = 500
+/** 任务目标原文上限（随计划保存，压缩后仍可注入）。 */
+const MAX_GOAL_CHARS = 2000
 
 function assertSessionId(sessionId: string): string {
   const trimmed = sessionId.trim()
@@ -123,7 +125,11 @@ export class SessionTaskStore {
    * wrote right before its first action should show what it is doing now, not
    * an empty "nothing started" state.
    */
-  plan(sessionId: string, steps: string[]): SessionTaskItem[] {
+  plan(
+    sessionId: string,
+    steps: string[],
+    options: { runId?: string; goal?: string } = {},
+  ): SessionTaskItem[] {
     const id = assertSessionId(sessionId)
     // 加密模式下先确认已有计划可读，避免把损坏/密钥不可用的旧计划当成空计划覆盖。
     if (this.persistence) this.load(id)
@@ -136,6 +142,7 @@ export class SessionTaskStore {
     if (texts.length > MAX_STEPS) throw new Error(`计划最多 ${MAX_STEPS} 步`)
 
     const now = Date.now()
+    const goal = options.goal?.trim().slice(0, MAX_GOAL_CHARS)
     const items: SessionTaskItem[] = texts.map((text, index) => ({
       id: randomUUID(),
       sessionId: id,
@@ -144,6 +151,8 @@ export class SessionTaskStore {
       order: index,
       createdAt: now + index,
       updatedAt: now + index,
+      ...(goal ? { goal } : {}),
+      ...(options.runId ? { originRunId: options.runId, lastAccessedRunId: options.runId } : {}),
     }))
 
     this.persist(id, items)
@@ -159,7 +168,12 @@ export class SessionTaskStore {
     sessionId: string,
     taskId: string,
     status: SessionTaskStatus,
-    options: { blockReason?: string; turnId?: string; editedBy?: 'agent' | 'user' } = {},
+    options: {
+      blockReason?: string
+      turnId?: string
+      runId?: string
+      editedBy?: 'agent' | 'user'
+    } = {},
   ): SessionTaskItem {
     const id = assertSessionId(sessionId)
     if (!isSessionTaskStatus(status)) throw new Error('任务状态无效')
@@ -177,11 +191,18 @@ export class SessionTaskStore {
         } else {
           delete updated.completedInTurnId
         }
-        if (status === 'blocked' && options.blockReason?.trim()) {
+        // 非完成终态/阻塞时保留原因：blocked/cancelled/skipped/not_applicable。
+        const keepReason =
+          status === 'blocked' ||
+          status === 'cancelled' ||
+          status === 'skipped' ||
+          status === 'not_applicable'
+        if (keepReason && options.blockReason?.trim()) {
           updated.blockReason = options.blockReason.trim().slice(0, MAX_TEXT_CHARS)
         } else {
           delete updated.blockReason
         }
+        if (options.runId) updated.lastAccessedRunId = options.runId
         // 只有用户通道留下的标记会保留：Agent 一旦自己改过这一步，就说明它已经
         // 接管了这个状态，再挂着「用户手动标记」会让模型误判。
         if (options.editedBy === 'user') updated.editedBy = 'user'
@@ -210,6 +231,41 @@ export class SessionTaskStore {
     const removed = this.load(id).length
     this.persist(id, [])
     return removed
+  }
+
+  /**
+   * 标记当前运行「接管/访问」了这份计划：task_list / task_set_status 会调用。
+   * 只有本轮建立或访问过的计划才参与本轮最终交付判定，旧计划不会污染新的独立问题。
+   */
+  touch(sessionId: string, runId: string): SessionTaskItem[] {
+    const id = assertSessionId(sessionId)
+    if (!runId) return this.list(id)
+    const items = this.load(id)
+    if (items.length === 0) return items
+    const now = Date.now()
+    let changed = false
+    const next = items.map((item): SessionTaskItem => {
+      if (item.lastAccessedRunId === runId) return item
+      changed = true
+      return { ...item, lastAccessedRunId: runId, updatedAt: now }
+    })
+    if (changed) this.persist(id, next)
+    return next
+  }
+
+  /**
+   * 本轮绑定/应参与交付判定的计划步骤：
+   * - 本轮 task_plan 建立的（originRunId === runId）；
+   * - 本轮通过 task_list / task_set_status 访问/更新过的（lastAccessedRunId === runId）。
+   * 其他情况返回空，表示旧计划与本轮独立问题无关。
+   */
+  planForRun(sessionId: string, runId: string): SessionTaskItem[] {
+    const items = this.list(sessionId)
+    if (!runId) return items
+    const bound = items.some(
+      (item) => item.originRunId === runId || item.lastAccessedRunId === runId,
+    )
+    return bound ? items : []
   }
 
   progress(sessionId: string): SessionTaskProgress {

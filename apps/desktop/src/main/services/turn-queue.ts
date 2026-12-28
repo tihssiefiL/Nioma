@@ -2,10 +2,17 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { TurnQueueItem, TurnQueueSnapshot } from '@nioma/protocol'
+import {
+  resolveSessionDispatch,
+  type SessionDispatchDecision,
+  type SessionSettlementState,
+} from './session-dispatch-guard'
 
 interface StoredItem extends TurnQueueItem {
   /** 手机追加时的请求标识（重复请求返回同一队列项，位置按真实队列计算）。 */
   requestId?: string
+  /** 入队时的取消代次：用于区分「取消前遗留条目」与用户取消后重新追加的新消息（Q5/Q9）。 */
+  generation?: number
 }
 
 interface StoredQueue {
@@ -34,6 +41,11 @@ export interface TurnQueueDeps {
   send: (sessionId: string, text: string) => Promise<unknown>
   /** 排队快照变化后广播给渲染层与远控。 */
   onChanged?: (sessionId: string) => void
+  /**
+   * 该会话终态结算状态（第十八轮 P0）：settling / pending-recovery 时任何入口
+   * 都不得派发下一轮或启动新任务；由主进程绑定 RunFinishedSettlement。
+   */
+  settlementState?: (sessionId: string) => SessionSettlementState
   now?: () => number
 }
 
@@ -79,6 +91,8 @@ export class TurnQueueService {
   private readonly sending = new Set<string>()
   /** 每个会话最近一次轮次终态（'done' | 'failed' | 'stopped' | 'interrupted'）。 */
   private readonly lastStatus = new Map<string, string>()
+  /** 终态接收时间：旧运行的延迟补偿不得覆盖更新运行的终态（Q10）。 */
+  private readonly lastStatusAt = new Map<string, number>()
   /** 用户主动暂停/取消/移除/清空队列的代次：延迟补偿不得越过用户取消。 */
   private readonly cancelGeneration = new Map<string, number>()
   private readonly now: () => number
@@ -91,11 +105,16 @@ export class TurnQueueService {
   /** 某会话的排队快照（队列项带 id，渲染层用 id 定位增量操作）。 */
   snapshot(sessionId: string): TurnQueueSnapshot {
     const queue = this.queues.get(sessionId)
+    const decision = this.dispatchDecision(sessionId, queue)
     return {
       sessionId,
       items: queue ? queue.items.map(({ id, text }) => ({ id, text })) : [],
       paused: queue?.paused ?? false,
       sending: this.sending.has(sessionId),
+      dispatchState: decision.state,
+      ...(decision.reason && queue && queue.items.length > 0
+        ? { blockedReason: decision.reason }
+        : {}),
     }
   }
 
@@ -132,7 +151,12 @@ export class TurnQueueService {
     }
     const outcome = this.outcomes.get(`${sessionId}:${requestId}`)
     if (outcome) return { queueId: outcome.queueId, position: 0, status: outcome.outcome }
-    const item: StoredItem = { id: `q-${randomUUID()}`, text, requestId }
+    const item: StoredItem = {
+      id: `q-${randomUUID()}`,
+      text,
+      requestId,
+      generation: this.cancelGeneration.get(sessionId) ?? 0,
+    }
     queue ? queue.items.push(item) : this.queues.set(sessionId, { items: [item], paused: false })
     const position = this.queues.get(sessionId)!.items.length
     this.persist()
@@ -145,7 +169,11 @@ export class TurnQueueService {
     const trimmed = text.trim()
     if (!trimmed) return this.snapshot(sessionId)
     const queue = this.queues.get(sessionId)
-    const item: StoredItem = { id: `q-${randomUUID()}`, text: trimmed }
+    const item: StoredItem = {
+      id: `q-${randomUUID()}`,
+      text: trimmed,
+      generation: this.cancelGeneration.get(sessionId) ?? 0,
+    }
     if (queue) queue.items.push(item)
     else this.queues.set(sessionId, { items: [item], paused: false })
     this.persist()
@@ -258,16 +286,32 @@ export class TurnQueueService {
   onRunFinished(
     sessionId: string,
     status: string,
-    options?: { runId?: string; releaseToken?: number },
+    options?: { runId?: string; releaseToken?: number; receivedAt?: number },
   ): void {
-    this.lastStatus.set(sessionId, status)
     const queue = this.queues.get(sessionId)
+    const receivedAt = options?.receivedAt ?? this.now()
+    const previousAt = this.lastStatusAt.get(sessionId)
+    // Q10：旧运行的延迟补偿终态（receivedAt 更早）不得覆盖更新运行的终态/队列状态；
+    // 新运行仍在进行时由 pump 的运行态判断兜底。
+    if (previousAt !== undefined && receivedAt < previousAt) {
+      if (options?.releaseToken !== undefined && options.releaseToken !== this.captureReleaseToken(sessionId)) {
+        return
+      }
+      this.pumpIfIdle(sessionId)
+      return
+    }
+    this.lastStatus.set(sessionId, status)
+    this.lastStatusAt.set(sessionId, receivedAt)
     if (
       options?.releaseToken !== undefined &&
       options.releaseToken !== this.captureReleaseToken(sessionId)
     ) {
-      // 用户取消/干预优先于补偿成功后的自动派发。
-      if (queue && queue.items.length > 0) {
+      // 用户取消/干预优先于补偿成功后的自动派发：取消代次之前遗留的条目不再自动
+      // 派发；用户取消后重新追加的新消息（代次更新）或显式 resume 仍可在结算
+      // 完成后按统一资格判断释放。
+      const staleItem =
+        queue?.items.some((item) => (item.generation ?? 0) <= options.releaseToken!) === true
+      if (queue && queue.items.length > 0 && staleItem && queue.resume !== true) {
         queue.paused = true
         queue.resume = undefined
         this.persist()
@@ -283,6 +327,46 @@ export class TurnQueueService {
       this.emit(sessionId)
       return
     }
+    // 结算尚未完成时 pump 会被统一资格判断拦住；真正 settled 后由 notifySettled 释放。
+    this.pump(sessionId)
+  }
+
+  /** 终态结算真正完成（首次/补偿/重复终态）后由主进程调用：此时才允许释放队列。 */
+  notifySettled(sessionId: string): void {
+    this.pumpIfIdle(sessionId)
+  }
+
+  /**
+   * 用户主动停止运行：作废延迟补偿的自动派发资格并暂停队列，
+   * 之后即使待恢复的历史补偿成功也不会自动启动下一轮（Q9）。
+   */
+  markUserStopped(sessionId: string): void {
+    this.bumpCancelGeneration(sessionId)
+    const queue = this.queues.get(sessionId)
+    if (!queue) return
+    if (queue.paused && queue.resume === undefined) {
+      this.emit(sessionId)
+      return
+    }
+    queue.paused = true
+    queue.resume = undefined
+    this.persist()
+    this.emit(sessionId)
+  }
+
+  /** 当前统一调度资格判断（诊断/测试/界面共用）。 */
+  dispatchDecision(sessionId: string, queue = this.queues.get(sessionId)): SessionDispatchDecision {
+    const settlement = this.deps.settlementState?.(sessionId) ?? 'idle'
+    return resolveSessionDispatch({
+      running: this.deps.isRunning(sessionId),
+      settlement,
+      queuePaused: queue?.paused ?? false,
+      ...(this.lastStatus.get(sessionId) !== undefined ? { lastStatus: this.lastStatus.get(sessionId)! } : {}),
+      resume: queue?.resume === true,
+    })
+  }
+
+  private pumpIfIdle(sessionId: string): void {
     this.pump(sessionId)
   }
 
@@ -299,12 +383,22 @@ export class TurnQueueService {
   pump(sessionId: string): void {
     const queue = this.queues.get(sessionId)
     if (!queue || queue.items.length === 0) return
-    if (queue.paused || this.sending.has(sessionId)) return
-    if (!this.deps.sessionExists(sessionId) || this.deps.isRunning(sessionId)) return
-    if (!queue.resume && this.lastStatus.get(sessionId) !== 'done') {
-      queue.paused = true
-      this.persist()
-      this.emit(sessionId)
+    if (this.sending.has(sessionId)) return
+    if (!this.deps.sessionExists(sessionId)) return
+    const decision = this.dispatchDecision(sessionId, queue)
+    if (!decision.canAutoDispatch) {
+      // 终态结算未完成 / 运行中：保留队列与用户「继续」意图，等待结算/结束；
+      // 只有上一轮停止/失败/需显式继续时才暂停队列（沿用既有语义）。
+      if (
+        (decision.code === 'last-stopped' ||
+          decision.code === 'last-failed' ||
+          decision.code === 'needs-resume') &&
+        !queue.paused
+      ) {
+        queue.paused = true
+        this.persist()
+        this.emit(sessionId)
+      }
       return
     }
     const first = queue.items[0]
