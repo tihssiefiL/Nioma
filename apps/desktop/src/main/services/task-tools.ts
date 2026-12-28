@@ -159,17 +159,59 @@ export function createTaskTools(
   const list = pi.defineTool({
     name: 'task_list',
     label: '读取步骤计划',
-    description: '读取当前对话的步骤计划（用户在输入框上方看到的同一份）。不确定做到第几步时先调用它。',
-    promptSnippet: 'task_list() — 读取本次需求的步骤与状态（含 id）',
-    parameters: Type.Object({}),
-    async execute() {
-      const { items } = await options.call('taskList', {})
+    description:
+      '读取当前对话的步骤计划（用户在输入框上方看到的同一份）。只读查看不会把旧计划绑定到本轮：' +
+      '仅查看进度、回答“之前做到哪了”时不传参数。' +
+      '仅在用户明确要求继续旧任务时传 mode：resume=沿用当前会话旧计划；' +
+      'history=列出同项目历史任务摘要；resumeFrom:<会话ID>=显式接入历史会话计划。',
+    promptSnippet: 'task_list(mode?) — 读取步骤计划（含 id）；mode 仅继续旧任务时用',
+    parameters: Type.Object({
+      mode: Type.Optional(
+        Type.String({
+          description: '仅用户明确继续旧任务时：resume / history / resumeFrom:<会话ID>；查看进度不传',
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const mode = typeof params.mode === 'string' ? params.mode.trim() : ''
+      if (mode.startsWith('resumeFrom:')) {
+        const resumeFrom = mode.slice('resumeFrom:'.length).trim()
+        const { items } = await options.call('taskList', { resumeFrom })
+        if (items.length === 0) {
+          return result('该历史会话没有可继续的任务计划。', { count: 0, resumed: false }, true)
+        }
+        return result(
+          `${renderProgress(items)}（已从历史会话显式接入并继续；已完成步骤不会重复执行）\n${items.map(renderTask).join('\n')}`,
+          { count: items.length, resumed: true },
+        )
+      }
+      const resume = mode === 'resume'
+      const history = mode === 'history'
+      const response = await options.call('taskList', {
+        ...(resume ? { mode: 'resume' as const } : {}),
+        ...(history ? { history: true as const } : {}),
+      })
+      const { items } = response
+      const projectHistory = 'projectHistory' in response ? response.projectHistory ?? [] : []
+      if (history) {
+        const lines = projectHistory.map(
+          (entry) =>
+            `- ${entry.sessionId}${entry.title ? `「${entry.title}」` : ''}：进度 ${entry.completed}/${entry.total}，未完成 ${entry.open} 步${entry.goal ? `，目标：${entry.goal.slice(0, 80)}` : ''}`,
+        )
+        return result(
+          lines.length > 0
+            ? `同项目可继续的历史任务：\n${lines.join('\n')}\n如需继续，调用 task_list({ mode: "resumeFrom:对应会话ID" })。`
+            : '同项目没有其他可继续的历史任务计划。',
+          { count: items.length, historyCount: projectHistory.length },
+        )
+      }
       if (items.length === 0) {
         return result('当前对话没有步骤计划。多步骤需求可以先用 task_plan 建立。', { count: 0 })
       }
-      return result(`${renderProgress(items)}\n${items.map(renderTask).join('\n')}`, {
-        count: items.length,
-      })
+      return result(
+        `${renderProgress(items)}${resume ? '（已接管旧计划，继续推进）' : '（仅查看，未接管旧计划）'}\n${items.map(renderTask).join('\n')}`,
+        { count: items.length, resumed: resume },
+      )
     },
   })
 

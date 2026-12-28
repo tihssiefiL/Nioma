@@ -129,6 +129,8 @@ export function recordInferredMemories(
   viewer: MemoryViewer,
 ): InferredWriteResult {
   const result = emptyResult()
+  // 用户禁用记忆后不能继续后台写入。
+  if (typeof store.isEnabled === 'function' && !store.isEnabled()) return result
   const statements = parseMemoryStatements(input)
   let candidateCount = 0
 

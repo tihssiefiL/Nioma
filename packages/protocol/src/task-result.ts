@@ -34,6 +34,10 @@ export type TaskResultKind =
   | 'plan-incomplete'
   /** 任务计划只剩被阻塞步骤（需要外部条件/用户处理），不能算完成。 */
   | 'blocked'
+  /** 计划步骤全部不再适用/已明确无需执行：没有实际交付，但也不属于失败。 */
+  | 'not-applicable'
+  /** 计划步骤全部跳过/关闭但没有任何已完成交付，也没有可核实的无需执行依据。 */
+  | 'no-delivery'
 
 export const TASK_RESULT_LABELS: Record<TaskResultKind, string> = {
   completed: '已完成',
@@ -46,6 +50,8 @@ export const TASK_RESULT_LABELS: Record<TaskResultKind, string> = {
   interrupted: '异常中断',
   'plan-incomplete': '任务计划未完成',
   blocked: '任务被阻塞',
+  'not-applicable': '无需执行',
+  'no-delivery': '无有效交付',
 }
 
 /** 任务计划步骤（用于交付判定的最小结构）。 */
@@ -388,18 +394,63 @@ export function resolveTaskResult(input: TaskResultInput): TaskResult {
     }
   }
 
-  if (
-    taskPlanSummary &&
-    taskPlanSummary.total > 0 &&
-    taskPlanSummary.completed === 0 &&
-    taskPlanSummary.cancelled === taskPlanSummary.total
-  ) {
-    return {
-      ...base,
-      kind: 'cancelled',
-      succeeded: false,
-      verified: false,
-      reason: '任务计划的所有步骤已被取消',
+  // 计划已关闭（open === 0）并不等于有实际交付：必须检查 completed 与非完成终态
+  // 的组合（第十九轮 P0）。旧实现只在「全部 cancelled」时特判，导致全部 skipped /
+  // not_applicable 或取消+跳过混合在 open === 0 时被误判为 completed。
+  if (taskPlanSummary && taskPlanSummary.total > 0 && taskPlanSummary.open === 0) {
+    const closedSteps = input.taskPlan
+    // 能拿到步骤级输入时才检查跳过原因；只有摘要计数时保守视为未说明原因。
+    const unexplainedSkipped = closedSteps
+      ? closedSteps.filter((step) => step.status === 'skipped' && !step.blockReason?.trim()).length
+      : taskPlanSummary.skipped
+    const cancelledCount = taskPlanSummary.cancelled
+    const skippedCount = taskPlanSummary.skipped
+    const notApplicableCount = taskPlanSummary.notApplicable
+    const completedCount = taskPlanSummary.completed
+
+    if (completedCount === 0) {
+      if (cancelledCount > 0) {
+        return {
+          ...base,
+          kind: 'cancelled',
+          succeeded: false,
+          verified: false,
+          reason:
+            cancelledCount === taskPlanSummary.total
+              ? '任务计划的所有步骤已被取消'
+              : `任务计划没有完成任何步骤：${cancelledCount} 步用户取消${
+                  skippedCount + notApplicableCount > 0
+                    ? `，${skippedCount + notApplicableCount} 步跳过/不再适用`
+                    : ''
+                }`,
+        }
+      }
+      if (notApplicableCount > 0 && unexplainedSkipped === 0) {
+        return {
+          ...base,
+          kind: 'not-applicable',
+          succeeded: false,
+          verified: false,
+          reason: `任务计划 ${taskPlanSummary.total} 步均无需执行（跳过/不再适用），没有实际交付`,
+        }
+      }
+      return {
+        ...base,
+        kind: 'no-delivery',
+        succeeded: false,
+        verified: false,
+        reason: `任务计划 ${taskPlanSummary.total} 步均被跳过且没有明确无需执行依据，没有有效交付`,
+      }
+    }
+
+    if (unexplainedSkipped > 0) {
+      return {
+        ...base,
+        kind: 'partial',
+        succeeded: false,
+        verified: verification === 'passed',
+        reason: `部分完成：${completedCount} 步已完成，另有 ${unexplainedSkipped} 步无明确原因被跳过`,
+      }
     }
   }
 

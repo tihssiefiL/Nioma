@@ -15,6 +15,16 @@ export interface MemoryItem {
    * 缺少可靠出处，不能猜归属；在用户确认前不进入模型上下文与记忆工具。
    */
   legacyInferred?: boolean
+  /** 用户最近一次显式确认/编辑该条目的时间（用于「当前用户指令优先」判定）。 */
+  confirmedAt?: number
+  /** 被更新记忆替代/失效的时间：仍保留在记忆面板，但不进入模型上下文与记忆工具。 */
+  invalidatedAt?: number
+  /** 替代它的新记忆 id（失效原因可追溯到具体条目）。 */
+  supersededBy?: string
+  /** 存在客观冲突、等待用户确认：保留原条目，但暂不注入模型上下文。 */
+  needsConfirmation?: boolean
+  /** 用户单独停用该条记忆：不注入模型，但仍保留以便恢复。 */
+  disabled?: boolean
   createdAt: number
   updatedAt: number
   version: number
@@ -33,6 +43,9 @@ export interface MemoryInput {
   scope?: MemoryScopeChoice
   /** 面板确认历史无作用域条目时清除待确认标记。 */
   legacyInferred?: boolean
+  /** 用户显式确认/停用等治理字段（面板使用）。 */
+  disabled?: boolean
+  needsConfirmation?: boolean
 }
 
 export const MEMORY_IPC = {
@@ -40,6 +53,8 @@ export const MEMORY_IPC = {
   ADD: 'memory:add',
   UPDATE: 'memory:update',
   REMOVE: 'memory:remove',
+  STATUS: 'memory:status',
+  SET_ENABLED: 'memory:setEnabled',
 } as const
 
 /** main → renderer push: the Agent changed memory through its own tools. */

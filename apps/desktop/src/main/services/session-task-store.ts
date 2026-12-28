@@ -234,8 +234,9 @@ export class SessionTaskStore {
   }
 
   /**
-   * 标记当前运行「接管/访问」了这份计划：task_list / task_set_status 会调用。
-   * 只有本轮建立或访问过的计划才参与本轮最终交付判定，旧计划不会污染新的独立问题。
+   * 标记当前运行「接管」了这份计划：仅在用户明确要求继续旧任务、模型显式
+   * task_list({ mode: 'resume' }) 或 task_set_status 更新步骤时调用。
+   * 只读查看（task_list 默认 mode='view'）不会调用它，避免查看进度污染新问题。
    */
   touch(sessionId: string, runId: string): SessionTaskItem[] {
     const id = assertSessionId(sessionId)
@@ -254,9 +255,52 @@ export class SessionTaskStore {
   }
 
   /**
+   * 显式跨会话恢复：把源会话的计划复制到当前会话并绑定当前运行（第十九轮）。
+   * 保留已完成/已取消步骤（避免重复执行已确认副作用），开放步骤继续推进；
+   * 原会话计划保持不变。只有在用户明确选择/要求继续历史任务时由宿主调用。
+   */
+  resumeFrom(
+    fromSessionId: string,
+    toSessionId: string,
+    options: { runId?: string; goal?: string } = {},
+  ): SessionTaskItem[] {
+    const fromId = assertSessionId(fromSessionId)
+    const toId = assertSessionId(toSessionId)
+    if (fromId === toId) return options.runId ? this.touch(toId, options.runId) : this.list(toId)
+    const source = this.list(fromId)
+    if (source.length === 0) throw new Error('该会话没有可继续的任务计划')
+    const now = Date.now()
+    const goal = source.find((item) => item.goal?.trim())?.goal?.trim() ?? options.goal?.trim().slice(0, MAX_GOAL_CHARS)
+    const items: SessionTaskItem[] = source.map((item, index) => ({
+      ...item,
+      id: randomUUID(),
+      sessionId: toId,
+      order: index,
+      updatedAt: now,
+      ...(goal ? { goal } : {}),
+      ...(options.runId ? { originRunId: options.runId, lastAccessedRunId: options.runId } : {}),
+    }))
+    this.persist(toId, items)
+    return items
+  }
+
+  /**
+   * 读取会话计划：默认只读查看（不改变任何运行绑定）；只有显式 mode='resume'
+   * 且带 runId 时才把旧计划接管到本轮。
+   */
+  listForRun(
+    sessionId: string,
+    runId: string | undefined,
+    mode: 'view' | 'resume' = 'view',
+  ): SessionTaskItem[] {
+    if (mode === 'resume' && runId) return this.touch(sessionId, runId)
+    return this.list(sessionId)
+  }
+
+  /**
    * 本轮绑定/应参与交付判定的计划步骤：
    * - 本轮 task_plan 建立的（originRunId === runId）；
-   * - 本轮通过 task_list / task_set_status 访问/更新过的（lastAccessedRunId === runId）。
+   * - 本轮显式接管（task_list resume）或 task_set_status 更新过的（lastAccessedRunId === runId）。
    * 其他情况返回空，表示旧计划与本轮独立问题无关。
    */
   planForRun(sessionId: string, runId: string): SessionTaskItem[] {

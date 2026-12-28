@@ -116,7 +116,19 @@ export interface HostPayloadMap {
    * 会话任务进度。作用域就是会话本身（不像待办要落到项目桶），
    * 所以这里带 sessionId 是真实的归属，不是用来换算作用域的键。
    */
-  taskList: { sessionId: string; runId?: string }
+  /**
+   * mode='resume' 才把旧计划绑定到本轮；缺省 view 只读查看，不接管旧任务。
+   * history=true 列出同项目其他会话的可继续任务摘要（仅用户明确要求继续历史任务时调用）；
+   * resumeFrom=源会话 ID 把那份旧计划显式接入当前会话并绑定本轮（第十九轮）。
+   */
+  taskList: {
+    sessionId: string
+    runId?: string
+    mode?: 'view' | 'resume'
+    history?: boolean
+    resumeFrom?: string
+    goal?: string
+  }
   taskPlan: { sessionId: string; steps: string[]; runId?: string; goal?: string }
   taskSetStatus: {
     sessionId: string
@@ -192,6 +204,17 @@ export interface HostPayloadMap {
   attachmentRead: { sessionId: string; attachmentId: string }
 }
 
+/** 同一项目里可继续的历史任务摘要（不包含完整消息正文）。 */
+export interface TaskHistorySummary {
+  sessionId: string
+  title?: string
+  goal?: string
+  total: number
+  completed: number
+  open: number
+  updatedAt: number
+}
+
 /** Return shapes for the host-only tools, kept next to their payloads. */
 export interface HostResultMap {
   memoryList: { items: MemoryItem[] }
@@ -202,7 +225,7 @@ export interface HostResultMap {
   todoAdd: { item: TodoItem }
   todoToggle: { item: TodoItem }
   todoRemove: { removed: boolean }
-  taskList: { items: SessionTaskItem[] }
+  taskList: { items: SessionTaskItem[]; projectHistory?: TaskHistorySummary[] }
   taskPlan: { items: SessionTaskItem[] }
   taskSetStatus: { item: SessionTaskItem; items?: SessionTaskItem[] }
   taskClear: { removed: number }

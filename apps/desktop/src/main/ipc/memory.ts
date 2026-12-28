@@ -11,6 +11,8 @@ export interface MemoryIpcOptions {
    * 渲染进程传来的 projectId 只是它自己的声明，不作为授权依据。
    */
   resolveViewer?: (sessionId: string) => MemoryViewer | undefined
+  /** 记忆发生变更（含启用/禁用切换）后通知渲染层刷新。 */
+  onChanged?: () => void
 }
 
 function validateId(value: unknown): string {
@@ -32,6 +34,17 @@ export function registerMemoryIpc(store: MemoryStore, options: MemoryIpcOptions 
     if (typeof sessionId !== 'string' || !sessionId) return undefined
     return options.resolveViewer?.(sessionId) ?? { sessionId }
   }
+
+  const notify = (): void => options.onChanged?.()
+
+  ipcMain.handle(MEMORY_IPC.STATUS, (): { enabled: boolean } => ({ enabled: store.isEnabled() }))
+
+  ipcMain.handle(MEMORY_IPC.SET_ENABLED, (_event, enabled: unknown): { enabled: boolean } => {
+    if (typeof enabled !== 'boolean') throw new Error('启用状态无效')
+    store.setEnabled(enabled)
+    notify()
+    return { enabled: store.isEnabled() }
+  })
 
   ipcMain.handle(MEMORY_IPC.LIST, (_event, sessionId?: unknown): MemoryItem[] => {
     const viewer = resolveViewer(sessionId)
@@ -56,17 +69,23 @@ export function registerMemoryIpc(store: MemoryStore, options: MemoryIpcOptions 
 
     if (requested === 'session') {
       if (!viewer?.sessionId) throw new Error('缺少会话，无法写入会话记忆')
-      return store.add({ text, source, ...(confidence !== undefined ? { confidence } : {}), sessionId: viewer.sessionId })
+      const item = store.add({ text, source, ...(confidence !== undefined ? { confidence } : {}), sessionId: viewer.sessionId })
+      notify()
+      return item
     }
     if (requested === 'project') {
       if (!viewer?.projectId) throw new Error('当前会话未绑定项目，无法写入项目记忆')
       if (payload.projectId && payload.projectId !== viewer.projectId) {
         throw new Error('无权写入该项目的记忆')
       }
-      return store.add({ text, source, ...(confidence !== undefined ? { confidence } : {}), projectId: viewer.projectId })
+      const item = store.add({ text, source, ...(confidence !== undefined ? { confidence } : {}), projectId: viewer.projectId })
+      notify()
+      return item
     }
     // 全局：用户在记忆面板里显式选择的跨项目范围。
-    return store.add({ text, source, ...(confidence !== undefined ? { confidence } : {}) })
+    const item = store.add({ text, source, ...(confidence !== undefined ? { confidence } : {}) })
+    notify()
+    return item
   })
 
   ipcMain.handle(
@@ -82,7 +101,12 @@ export function registerMemoryIpc(store: MemoryStore, options: MemoryIpcOptions 
       const viewer = resolveViewer(sessionId)
       if (viewer && !isVisibleToPanel(item, viewer)) throw new Error('记忆条目不存在')
 
-      const next: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence' | 'projectId' | 'legacyInferred'>> = {}
+      const next: Partial<
+        Pick<
+          MemoryItem,
+          'text' | 'source' | 'confidence' | 'projectId' | 'legacyInferred' | 'disabled' | 'needsConfirmation'
+        >
+      > & { confirmed?: boolean } = {}
       if (raw.text !== undefined) {
         if (typeof raw.text !== 'string' || !raw.text.trim()) throw new Error('记忆内容不能为空')
         next.text = raw.text
@@ -107,8 +131,27 @@ export function registerMemoryIpc(store: MemoryStore, options: MemoryIpcOptions 
         }
         next.projectId = raw.projectId
       }
+      if (raw.disabled !== undefined) {
+        if (typeof raw.disabled !== 'boolean') throw new Error('停用参数无效')
+        next.disabled = raw.disabled
+      }
+      if (raw.needsConfirmation !== undefined) {
+        if (typeof raw.needsConfirmation !== 'boolean') throw new Error('冲突确认参数无效')
+        next.needsConfirmation = raw.needsConfirmation
+      }
+      // 面板编辑/确认属于当前用户的明确指令：记录确认时间，触发冲突收敛。
+      if (
+        raw.text !== undefined ||
+        raw.legacyInferred === false ||
+        raw.needsConfirmation === false ||
+        raw.projectId !== undefined
+      ) {
+        next.confirmed = true
+      }
 
-      return store.update(itemId, next)
+      const updated = store.update(itemId, next)
+      notify()
+      return updated
     },
   )
 
@@ -119,5 +162,6 @@ export function registerMemoryIpc(store: MemoryStore, options: MemoryIpcOptions 
     const viewer = resolveViewer(sessionId)
     if (viewer && !isVisibleToPanel(item, viewer)) throw new Error('记忆条目不存在')
     store.remove(itemId)
+    notify()
   })
 }

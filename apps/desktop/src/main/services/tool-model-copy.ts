@@ -109,7 +109,7 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   page_open: {
     description:
-      '打开页面（每次新开标签；同地址已打开则切到已有标签，超出上限回收最久未用；回到旧页面用 page_tabs）。url 与 path 二选一：url 支持 http/https，裸域名按 https，localhost:端口按 http（本地 dev server）；path 为项目内已授权 HTML 文件或含 index.html 的目录（走 nioma-page:// token）。打开后先 page_observe 看结构。',
+      '打开页面（新开标签；同地址切已有标签；回到旧页面用 page_tabs）。url/path 二选一：url 支持 http/https（裸域名 https，localhost 按 http）；path 为项目内已授权 HTML 文件或含 index.html 目录。打开后先 page_observe 看结构。',
     parameterDescriptions: {
       url: '页面地址；裸域名按 https，localhost 按 http',
       path: '项目内 HTML 文件或含 index.html 的目录（绝对路径，需已授权）',
@@ -119,7 +119,7 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   page_observe: {
     description:
-      '读取当前页面紧凑结构快照：可交互元素优先（约 2/3 预算），返回 ref + role + name。ref 仅本次代际有效；任何观察、查找或导航都会使旧 ref 失效。页面无响应会快速失败，稍后重试即可。',
+      '读取当前页面紧凑结构快照：可交互元素优先（约 2/3 预算），返回 ref + role + name。ref 仅本次代际有效；观察、查找或导航会使旧 ref 失效。无响应会快速失败，稍后重试。',
   },
   page_find: {
     description:
@@ -127,11 +127,11 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   page_act: {
     description:
-      '对当前页面执行操作：click/fill/press/hover/scroll/select。优先传 ref（原生输入事件，走完整渲染管线）；ref 失效时改用 selector。fill 为整段替换，不是追加。',
+      '对当前页面执行操作：click/fill/press/hover/scroll/select。优先传 ref（原生输入事件）；ref 失效时改用 selector。fill 为整段替换，不是追加。',
     parameterDescriptions: {
       action: '操作类型',
       ref: 'page_observe / page_find 返回的引用',
-      selector: 'CSS 选择器兜底（无 ref 时使用）',
+      selector: 'CSS 选择器兜底',
       text: 'fill 的整段文本',
       key: 'press 键名：Enter / Tab / Escape / ArrowDown 等',
       deltaY: 'scroll 纵向距离，正数向下',
@@ -225,7 +225,10 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
     },
   },
   task_list: {
-    description: '读取步骤计划（含 id）。',
+    description: '读取步骤计划（含 id）；仅继续旧任务时传 mode。',
+    parameterDescriptions: {
+      mode: 'resume / history / resumeFrom:<ID>',
+    },
   },
   task_clear: {
     description:

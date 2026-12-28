@@ -23,7 +23,7 @@ import {
 import type { AttachmentService } from './attachment-service'
 import type { ChannelService } from './channel-service'
 import type { MemoryStore } from './memory-store'
-import { visibleMemories } from './memory-scope'
+import { contextMemories } from './memory-retrieval'
 import type { ProjectSessionStore } from './project-session-store'
 import { projectGrants } from './project-session-store'
 import { hashFileVersions, type FileVersionIo, type FileVersionSnapshot } from './file-version'
@@ -1099,10 +1099,11 @@ export class DelegationService {
     const child = this.deps.store.getSession(childSessionId)
     // 子会话只看到父会话所属项目允许的记忆（全局 + 本项目），看不到父会话的
     // 会话私有记忆，也看不到其他项目的条目；待确认的历史无作用域条目不注入。
-    const memory = visibleMemories(this.deps.memory.all(), {
-      sessionId: childSessionId,
-      projectId,
-    })
+    const memory = contextMemories(
+      this.deps.memory,
+      { sessionId: childSessionId, projectId },
+      child?.title ?? '',
+    ).items
 
     const pluginPlan = buildPluginRunPlan(this.deps.plugins, {
       mode: 'agent',

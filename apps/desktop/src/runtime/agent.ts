@@ -100,6 +100,7 @@ import {
   buildSystemPreambleSections,
   buildTurnPromptParts,
   formatTaskContinuityReminder,
+  formatFailureContinuityReminder,
 } from '../main/services/prompt-context'
 import {
   detectPrematureFinish,
@@ -1027,6 +1028,9 @@ async function runAgent(
     // 初始为空：上一轮遗留计划不进入本轮上下文提醒（避免污染新的独立问题）；
     // 跨轮计划仍由系统提示中的会话步骤计划呈现。
     let taskSnapshot: SessionTaskItem[] = []
+    // 第十九轮：追踪未解决工具失败（同名工具后续成功则视为已恢复），在每次
+    // 模型请求（含多次压缩后）作为有界上下文提醒附加，避免压缩摘要丢失错误证据。
+    const unresolvedToolFailures = new Map<string, string>()
     const prematureContinueBudget = prematureContinueEnabled() ? 1 : 0
     let prematureReminderPending: string | undefined
     const baseTools = [
@@ -1185,7 +1189,15 @@ async function runAgent(
           } else if (method === 'taskSetStatus') {
             bound.runId = runId
             bound.turnId = runId
-          } else if (method === 'taskList' || method === 'taskClear') {
+          } else if (method === 'taskList') {
+            // 只读查看不接管：宿主仅在 mode='resume' / resumeFrom 时绑定本轮。
+            bound.runId = runId
+            if (payload && (payload as { mode?: unknown }).mode === 'resume') bound.mode = 'resume'
+            if (payload && typeof (payload as { resumeFrom?: unknown }).resumeFrom === 'string') {
+              bound.mode = 'resume'
+              bound.goal = input.slice(0, 2000)
+            }
+          } else if (method === 'taskClear') {
             bound.runId = runId
           }
           const pending = callSessionHost(
@@ -1195,7 +1207,10 @@ async function runAgent(
           )
           // 运行时镜像最新计划（含本轮通过 task_plan/status 的更新），用于上下文连续性
           // 提醒与（仅隔离测试启用的）有界提前结束续跑。
-          if (method === 'taskPlan' || method === 'taskList') {
+          if (
+            method === 'taskPlan' ||
+            (method === 'taskList' && (bound.mode === 'resume' || typeof bound.resumeFrom === 'string'))
+          ) {
             return pending.then((response) => {
               const items = (response as { items?: unknown }).items
               if (Array.isArray(items)) taskSnapshot = items as typeof taskSnapshot
@@ -1492,6 +1507,10 @@ async function runAgent(
           }
           const continuity = formatTaskContinuityReminder(taskSnapshot)
           if (continuity) extras.push(continuity)
+          const failureReminder = formatFailureContinuityReminder(
+            [...unresolvedToolFailures.entries()].map(([toolName, message]) => ({ toolName, message })),
+          )
+          if (failureReminder) extras.push(failureReminder)
           if (extras.length === 0) return { messages }
           // 附加到最后一条用户消息而不是新增消息：保持「最后一条用户消息」仍是
           // 用户原话（含原始需求标记），不累积消息条数；只在发往模型的上下文生效，
@@ -1526,9 +1545,14 @@ async function runAgent(
         // 工具 execute 前就返回的错误绕过 custom tool guard，这里在 tool_result 统一
         // 追回简洁结构化恢复建议（已有 [恢复建议] 的不重复追加）。
         extension.on('tool_result', (event) => {
-          if (!event.isError) return undefined
           try {
             const text = extractText(event.content ?? [])
+            if (event.isError) {
+              unresolvedToolFailures.set(event.toolName, text || '工具返回错误')
+            } else {
+              unresolvedToolFailures.delete(event.toolName)
+            }
+            if (!event.isError) return undefined
             if (text.includes('[恢复建议]')) return undefined
             const hint = recoveryHintText(event.toolName, text)
             return { content: [...(event.content ?? []), { type: 'text' as const, text: hint }] }

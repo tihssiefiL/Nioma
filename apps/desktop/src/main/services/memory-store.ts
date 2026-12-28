@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import type { MemoryInput, MemoryItem, MemorySource } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
+import { reconcileConflicts } from './memory-conflict'
 
 /**
  * 存储格式版本。
@@ -17,6 +18,8 @@ const STORE_VERSION = 2
 interface StoreShape {
   version: number
   items: MemoryItem[]
+  /** 用户总开关：false 时停止注入、自动推断与模型工具写入（面板仍可查看/管理）。 */
+  enabled?: boolean
 }
 
 /** 加密持久化后端的结构化读取结果（第十九轮）。 */
@@ -133,6 +136,39 @@ export class MemoryStore {
     return [...this.data.items].sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
+  /** 记忆功能总开关（缺省启用；禁用后停止注入与后台写入）。 */
+  isEnabled(): boolean {
+    return this.data.enabled !== false
+  }
+
+  setEnabled(enabled: boolean): void {
+    this.assertWritable()
+    if ((this.data.enabled !== false) === enabled) return
+    this.data = { ...this.data, ...(enabled ? { enabled: undefined } : { enabled: false }) }
+    this.flush()
+  }
+
+  /** 把一条记忆标记为失效（保留原条目供面板查看，不再注入模型）。 */
+  invalidate(id: string, supersededBy?: string): MemoryItem {
+    this.assertWritable()
+    const existing = this.data.items.find((item) => item.id === id)
+    if (!existing) throw new Error('记忆条目不存在')
+    const now = Date.now()
+    const next: MemoryItem = {
+      ...existing,
+      invalidatedAt: existing.invalidatedAt ?? now,
+      ...(supersededBy ? { supersededBy } : {}),
+      updatedAt: now,
+      version: existing.version + 1,
+    }
+    this.data = {
+      ...this.data,
+      items: this.data.items.map((item) => (item.id === id ? next : item)),
+    }
+    this.flush()
+    return next
+  }
+
   list(sessionId?: string): MemoryItem[] {
     this.assertReadable()
     return this.data.items
@@ -168,19 +204,33 @@ export class MemoryStore {
       ...(sessionId ? { sessionId } : {}),
       ...(projectId ? { projectId } : {}),
       ...(input.legacyInferred ? { legacyInferred: true } : {}),
+      ...(input.disabled ? { disabled: true } : {}),
+      ...(source === 'user' ? { confirmedAt: now } : {}),
       createdAt: now,
       updatedAt: now,
       version: 1,
     }
 
     this.data = { ...this.data, items: [...this.data.items, item] }
+    this.reconcile(item.id, now)
     this.flush()
-    return item
+    return this.data.items.find((entry) => entry.id === item.id) ?? item
   }
 
   update(
     id: string,
-    patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence' | 'projectId' | 'legacyInferred'>>,
+    patch: Partial<
+      Pick<
+        MemoryItem,
+        | 'text'
+        | 'source'
+        | 'confidence'
+        | 'projectId'
+        | 'legacyInferred'
+        | 'disabled'
+        | 'needsConfirmation'
+      >
+    > & { confirmed?: boolean },
   ): MemoryItem {
     this.assertWritable()
     const existing = this.data.items.find((item) => item.id === id)
@@ -207,6 +257,8 @@ export class MemoryStore {
           ? undefined
           : existing.legacyInferred
 
+    const now = Date.now()
+    const textChanged = patch.text !== undefined && patch.text.trim() !== existing.text
     const next: MemoryItem = {
       ...existing,
       text,
@@ -215,7 +267,16 @@ export class MemoryStore {
         patch.confidence !== undefined ? clampConfidence(patch.confidence) : existing.confidence,
       ...(nextProjectId ? { projectId: nextProjectId } : { projectId: undefined }),
       ...(legacyInferred ? { legacyInferred: true } : { legacyInferred: undefined }),
-      updatedAt: Date.now(),
+      ...(patch.disabled !== undefined ? { disabled: patch.disabled || undefined } : {}),
+      ...(patch.needsConfirmation !== undefined
+        ? { needsConfirmation: patch.needsConfirmation || undefined }
+        : {}),
+      // 编辑/确认会把条目变成当前用户明确指令：清除失效状态并记录确认时间。
+      ...(textChanged
+        ? { invalidatedAt: undefined, supersededBy: undefined, needsConfirmation: undefined }
+        : {}),
+      ...(patch.confirmed || textChanged ? { confirmedAt: now } : {}),
+      updatedAt: now,
       version: existing.version + 1,
     }
 
@@ -223,8 +284,14 @@ export class MemoryStore {
       ...this.data,
       items: this.data.items.map((item) => (item.id === id ? next : item)),
     }
+    if (textChanged) this.reconcile(id, now)
     this.flush()
-    return next
+    return this.data.items.find((item) => item.id === id) ?? next
+  }
+
+  private reconcile(changedId: string, now: number): void {
+    const result = reconcileConflicts(this.data.items, changedId, now)
+    this.data = { ...this.data, items: result.items }
   }
 
   remove(id: string): void {
@@ -278,8 +345,9 @@ export class MemoryStore {
     }
 
     const items = this.parseItems(record)
+    const enabledFlag = record.enabled === false ? { enabled: false as const } : {}
     const version = record.version === STORE_VERSION ? STORE_VERSION : 1
-    if (version === STORE_VERSION) return { version: STORE_VERSION, items }
+    if (version === STORE_VERSION) return { version: STORE_VERSION, items, ...enabledFlag }
 
     // 1.x → 2：把「自动推断、且没有任何作用域」的全局条目标成待确认。
     // 只加标记：文本、置信度、来源都不动，也绝不猜测它属于哪个项目。
@@ -289,7 +357,7 @@ export class MemoryStore {
         : item,
     )
     this.backupLegacyFile()
-    const data: StoreShape = { version: STORE_VERSION, items: migrated }
+    const data: StoreShape = { version: STORE_VERSION, items: migrated, ...enabledFlag }
     // 迁移失败不能带走已有记忆：写盘失败时仍以内存中的条目继续服务。
     try {
       writeJsonFileAtomic(this.storePath, data)
@@ -360,14 +428,15 @@ export class MemoryStore {
       )
     }
     const items = this.parseItems(record)
-    if (version === STORE_VERSION) return { version: STORE_VERSION, items }
+    const enabledFlag = record.enabled === false ? { enabled: false as const } : {}
+    if (version === STORE_VERSION) return { version: STORE_VERSION, items, ...enabledFlag }
     // 1.x → 2：只在加密存储内迁移，不产生明文备份副本。
     const migrated = items.map((item) =>
       item.source === 'inferred' && !item.projectId && !item.sessionId && item.legacyInferred !== true
         ? { ...item, legacyInferred: true as const }
         : item,
     )
-    const data: StoreShape = { version: STORE_VERSION, items: migrated }
+    const data: StoreShape = { version: STORE_VERSION, items: migrated, ...enabledFlag }
     try {
       this.persistence!.write(`${JSON.stringify(data, null, 2)}\n`)
     } catch {

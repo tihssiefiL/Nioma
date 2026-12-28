@@ -112,8 +112,8 @@ describe('任务计划与最终交付结果闭环', () => {
       text: '已完成剩余范围',
       taskPlan: [
         { text: '核心功能', status: 'completed' },
-        { text: '可选优化', status: 'cancelled' },
-        { text: '旧兼容层', status: 'skipped' },
+        { text: '可选优化', status: 'cancelled', blockReason: '用户取消' },
+        { text: '旧兼容层', status: 'skipped', blockReason: '条件变化，不再需要兼容层' },
         { text: '废弃接口', status: 'not_applicable' },
       ],
     })
@@ -447,5 +447,191 @@ describe('结算与任务计划闭环（真实 RunFinishedSettlement + SessionTa
     expect(result.status).toBe('settled')
     expect(observed.resultKind).toBe('completed')
     expect(observed.queueStatus).toBe('done')
+  })
+})
+
+
+describe('第十九轮 P0：零有效交付与任务计划终态组合（P1–P12）', () => {
+  const base = { status: 'done' as const, outcome: okOutcome, text: '步骤已跳过' }
+
+  it('P1：所有步骤 skipped（无原因）不再判定 completed', () => {
+    const result = resolveTaskResult({
+      ...base,
+      taskPlan: [
+        { text: '实现', status: 'skipped' },
+        { text: '测试', status: 'skipped' },
+      ],
+    })
+    expect(result.succeeded).toBe(false)
+    expect(result.kind).toBe('no-delivery')
+    expect(result.taskPlan?.total).toBe(2)
+    expect(result.taskPlan?.completed).toBe(0)
+    expect(result.taskPlan?.skipped).toBe(2)
+    expect(result.taskPlan?.open).toBe(0)
+  })
+
+  it('P2：所有步骤 not_applicable → 无需执行，但不算实际完成', () => {
+    const result = resolveTaskResult({
+      ...base,
+      taskPlan: [
+        { text: '迁移旧接口', status: 'not_applicable' },
+        { text: '兼容旧数据', status: 'not_applicable' },
+      ],
+    })
+    expect(result.succeeded).toBe(false)
+    expect(result.kind).toBe('not-applicable')
+    expect(result.taskPlan?.notApplicable).toBe(2)
+  })
+
+  it('P3：所有步骤 cancelled → 用户取消', () => {
+    const result = resolveTaskResult({
+      ...base,
+      taskPlan: [
+        { text: 'a', status: 'cancelled' },
+        { text: 'b', status: 'cancelled' },
+      ],
+    })
+    expect(result.succeeded).toBe(false)
+    expect(result.kind).toBe('cancelled')
+    expect(result.reason).toContain('取消')
+  })
+
+  it('P4：cancelled + skipped 混合且无有效交付 → cancelled', () => {
+    const result = resolveTaskResult({
+      ...base,
+      taskPlan: [
+        { text: 'a', status: 'cancelled', blockReason: '用户取消' },
+        { text: 'b', status: 'skipped' },
+      ],
+    })
+    expect(result.succeeded).toBe(false)
+    expect(result.kind).toBe('cancelled')
+    expect(result.reason).toContain('取消')
+  })
+
+  it('P5：skipped + not_applicable 混合且无交付；有明确原因时归为无需执行', () => {
+    const unexplained = resolveTaskResult({
+      ...base,
+      taskPlan: [
+        { text: 'a', status: 'skipped' },
+        { text: 'b', status: 'not_applicable' },
+      ],
+    })
+    expect(unexplained.succeeded).toBe(false)
+    expect(unexplained.kind).toBe('no-delivery')
+
+    const explained = resolveTaskResult({
+      ...base,
+      taskPlan: [
+        { text: 'a', status: 'skipped', blockReason: '需求已删除该范围' },
+        { text: 'b', status: 'not_applicable' },
+      ],
+    })
+    expect(explained.succeeded).toBe(false)
+    expect(explained.kind).toBe('not-applicable')
+  })
+
+  it('P6：部分完成，其余被用户取消 → 有交付证据，按用户收窄范围完成', () => {
+    const result = resolveTaskResult({
+      ...base,
+      text: '完成了核心部分，其余按你的要求取消',
+      taskPlan: [
+        { text: '核心功能', status: 'completed' },
+        { text: '可选优化', status: 'cancelled', blockReason: '用户取消' },
+      ],
+    })
+    expect(result.succeeded).toBe(true)
+    expect(result.kind).toBe('completed')
+    expect(result.taskPlan?.completed).toBe(1)
+    expect(result.taskPlan?.cancelled).toBe(1)
+  })
+
+  it('P7：部分完成，其余不再适用 → completed（有实际交付且无未解释跳过）', () => {
+    const result = resolveTaskResult({
+      ...base,
+      text: '完成了所需部分，其余不再适用',
+      taskPlan: [
+        { text: '核心功能', status: 'completed' },
+        { text: '旧兼容层', status: 'not_applicable' },
+      ],
+    })
+    expect(result.succeeded).toBe(true)
+    expect(result.kind).toBe('completed')
+    expect(result.taskPlan?.completed).toBe(1)
+    expect(result.taskPlan?.notApplicable).toBe(1)
+  })
+
+  it('P8：部分完成，其余无明确原因跳过 → partial 而不是 completed', () => {
+    const result = resolveTaskResult({
+      ...base,
+      text: '完成了第一步',
+      taskPlan: [
+        { text: '实现', status: 'completed' },
+        { text: '测试', status: 'skipped' },
+      ],
+    })
+    expect(result.succeeded).toBe(false)
+    expect(result.kind).toBe('partial')
+    expect(result.reason).toContain('无明确原因被跳过')
+  })
+
+  it('P9：计划已清空但存在未解决工具失败 → unresolved-failures', () => {
+    const result = resolveTaskResult({
+      status: 'done',
+      outcome: { ...okOutcome, unresolvedFailures: 1, unresolvedTools: ['edit'] },
+      text: '已完成',
+      taskPlan: [],
+    })
+    expect(result.succeeded).toBe(false)
+    expect(result.kind).toBe('unresolved-failures')
+    expect(result.taskPlan).toBeUndefined()
+  })
+
+  it('P10：计划全部 completed 但验收失败 → verification-failed', () => {
+    const result = resolveTaskResult({
+      status: 'done',
+      outcome: { ...okOutcome, verification: 'failed', verificationConfigured: true },
+      text: '已完成',
+      taskPlan: [{ text: '实现', status: 'completed' }],
+    })
+    expect(result.succeeded).toBe(false)
+    expect(result.kind).toBe('verification-failed')
+    expect(result.verified).toBe(false)
+  })
+
+  it('P11：没有任务计划的普通问答正常 completed', () => {
+    const result = resolveTaskResult({
+      status: 'done',
+      outcome: okOutcome,
+      text: '这是一个概念解释。',
+    })
+    expect(result.succeeded).toBe(true)
+    expect(result.kind).toBe('completed')
+    expect(result.taskPlan).toBeUndefined()
+  })
+
+  it('P12：用户明确要求取消全部剩余操作（stopped 或全部 cancelled）都不是完成', () => {
+    const stopped = resolveTaskResult({
+      status: 'stopped',
+      outcome: okOutcome,
+      text: '已停止',
+      failureReason: '用户停止',
+    })
+    expect(stopped.succeeded).toBe(false)
+    expect(stopped.kind).toBe('cancelled')
+
+    const allCancelled = resolveTaskResult({
+      status: 'done',
+      outcome: okOutcome,
+      text: '已按用户要求取消全部剩余步骤',
+      taskPlan: [
+        { text: 'a', status: 'completed' },
+        { text: 'b', status: 'cancelled', blockReason: '用户要求取消全部剩余' },
+        { text: 'c', status: 'cancelled', blockReason: '用户要求取消全部剩余' },
+      ],
+    })
+    // 已有真实交付的部分保留，但取消的剩余步骤不会被计为完成步骤。
+    expect(allCancelled.taskPlan?.cancelled).toBe(2)
+    expect(allCancelled.taskPlan?.completed).toBe(1)
   })
 })

@@ -835,12 +835,54 @@ app.whenReady().then(() => {
     }
 
     switch (request.method) {
-      case 'taskList':
-        return {
-          items: request.payload.runId
-            ? taskStore.touch(sessionId, request.payload.runId)
-            : taskStore.list(sessionId),
+      case 'taskList': {
+        // 第十九轮：查看计划本身不接管旧任务；只有显式 resume / resumeFrom 才绑定本轮。
+        if (request.payload.resumeFrom) {
+          return {
+            items: taskStore.resumeFrom(request.payload.resumeFrom, sessionId, {
+              ...(request.payload.runId ? { runId: request.payload.runId } : {}),
+              ...(request.payload.goal ? { goal: request.payload.goal } : {}),
+            }),
+          }
         }
+        const items = taskStore.listForRun(
+          sessionId,
+          request.payload.runId,
+          request.payload.mode === 'resume' ? 'resume' : 'view',
+        )
+        if (!request.payload.history) return { items }
+        const currentSession = projectStore.getSession(sessionId)
+        const projectId = currentSession?.projectId
+        const projectHistory = projectId
+          ? projectStore
+              .listSessions(projectId)
+              .filter((candidate) => candidate.id !== sessionId)
+              .map((candidate) => {
+                const plan = taskStore.list(candidate.id)
+                if (plan.length === 0) return null
+                const completed = plan.filter((step) => step.status === 'completed').length
+                const open = plan.filter(
+                  (step) =>
+                    step.status === 'pending' ||
+                    step.status === 'in_progress' ||
+                    step.status === 'blocked',
+                ).length
+                return {
+                  sessionId: candidate.id,
+                  ...(candidate.title ? { title: candidate.title } : {}),
+                  ...(plan.find((step) => step.goal?.trim())?.goal
+                    ? { goal: plan.find((step) => step.goal?.trim())!.goal! }
+                    : {}),
+                  total: plan.length,
+                  completed,
+                  open,
+                  updatedAt: Math.max(...plan.map((step) => step.updatedAt)),
+                }
+              })
+              .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+          : []
+        return { items, projectHistory }
+      }
       case 'taskPlan': {
         const items = taskStore.plan(sessionId, request.payload.steps, {
           ...(request.payload.runId ? { runId: request.payload.runId } : {}),
@@ -2643,6 +2685,7 @@ app.whenReady().then(() => {
       const session = projectStore.getSession(sessionId)
       return session ? viewerOfSession(session) : { sessionId }
     },
+    onChanged: () => pushToRenderers(MEMORY_PUSH.CHANGED, {}),
   })
   registerSkillIpc(skillStore, projectStore)
   registerPluginIpc(pluginManager, {

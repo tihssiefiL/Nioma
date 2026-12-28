@@ -38,7 +38,8 @@ import type { SessionLog } from '../services/session-log'
 import type { MemoryStore } from '../services/memory-store'
 import { recordInferredMemories } from '../services/memory-inference'
 import { deriveTurnMemoryCeiling, type MemoryTurnScopes } from '../services/memory-turn-policy'
-import { canInferMemory, viewerOfSession, visibleMemories } from '../services/memory-scope'
+import { canInferMemory, viewerOfSession } from '../services/memory-scope'
+import { contextMemories } from '../services/memory-retrieval'
 import type { SkillStore } from '../services/skill-store'
 import type { InteractionBroker } from '../services/interaction-broker'
 import type { AttachmentService } from '../services/attachment-service'
@@ -380,13 +381,13 @@ export function registerAgentIpc(
     // 作用域由 memory-inference 统一决定：项目绑定会话写当前项目，普通 Chat 写本会话，
     // 只有明确跨项目偏好才写全局；通用助手不做自动推断（临时检查结果与本机敏感信息
     // 不该被自动写进长期记忆）。
-    if (canInferMemory(session)) {
+    if (canInferMemory(session) && memoryStore.isEnabled()) {
       recordInferredMemories(memoryStore, input, memoryViewer)
     }
 
-    // 注入范围与记忆工具一致：全局 + 当前绑定项目 + 本会话；待确认的历史无作用域
-    // 条目不会进入模型上下文。
-    const scopedMemory = visibleMemories(memoryStore.all(), memoryViewer)
+    // 注入范围与记忆工具一致：全局 + 当前绑定项目 + 本会话；待确认的历史无作用域、
+    // 已失效/停用/冲突待确认条目不进入模型上下文；按本轮输入做有界相关性 Top-K。
+    const scopedMemory = contextMemories(memoryStore, memoryViewer, input).items
 
     // @-mentions only resolve in agent mode (no file grants in chat). Bare
     // tokens address the bound project root, `gen:` tokens address this

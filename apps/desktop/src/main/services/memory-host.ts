@@ -109,10 +109,16 @@ export function createMemoryHostHandler(deps: MemoryHostDeps): (request: MemoryT
     ): MemoryWriteCeiling | undefined =>
       combineCeilings(runCeiling, text ? deriveTurnMemoryCeiling(text, viewer) : undefined)
 
+    const ensureEnabled = (action: string): void => {
+      if (!memory.isEnabled()) throw new Error(`长期记忆功能已禁用，不能${action}`)
+    }
+
     switch (request.method) {
       case 'memoryList':
+        if (!memory.isEnabled()) return { items: [] }
         return { items: visible() }
       case 'memoryAdd': {
+        ensureEnabled('写入记忆')
         if (!canWrite) throw new Error('当前会话不能写入长期记忆（只读子会话与后台任务不写入）')
         const runCeiling = runCeilingOf('add')
         const text = request.payload.text.trim()
@@ -137,6 +143,7 @@ export function createMemoryHostHandler(deps: MemoryHostDeps): (request: MemoryT
         return { item }
       }
       case 'memoryUpdate': {
+        ensureEnabled('修改记忆')
         if (!canWrite) throw new Error('当前会话不能修改长期记忆（只读子会话与后台任务不写入）')
         const runCeiling = runCeilingOf('update')
         const text = request.payload.text.trim()
@@ -157,6 +164,7 @@ export function createMemoryHostHandler(deps: MemoryHostDeps): (request: MemoryT
         return { item }
       }
       case 'memoryRemove': {
+        ensureEnabled('删除记忆')
         if (!canWrite) throw new Error('当前会话不能删除长期记忆（只读子会话与后台任务不写入）')
         const runCeiling = runCeilingOf('remove')
         const denyMessage = denyMessageFor(runCeiling)

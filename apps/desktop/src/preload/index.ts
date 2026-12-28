@@ -1253,12 +1253,21 @@ const api = {
     add: (input: MemoryInput): Promise<MemoryItem> => ipcRenderer.invoke(MEMORY_IPC.ADD, input),
     update: (
       id: string,
-      patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence' | 'projectId' | 'legacyInferred'>>,
+      patch: Partial<
+        Pick<
+          MemoryItem,
+          'text' | 'source' | 'confidence' | 'projectId' | 'legacyInferred' | 'disabled' | 'needsConfirmation'
+        >
+      > & { confirmed?: boolean },
       sessionId?: string,
     ): Promise<MemoryItem> => ipcRenderer.invoke(MEMORY_IPC.UPDATE, id, patch, sessionId),
     remove: (id: string, sessionId?: string): Promise<void> =>
       ipcRenderer.invoke(MEMORY_IPC.REMOVE, id, sessionId),
-    /** main → renderer：Agent 工具改动了记忆（面板需要重新拉取）。 */
+    /** 记忆功能总开关（禁用后停止注入与后台写入）。 */
+    status: (): Promise<{ enabled: boolean }> => ipcRenderer.invoke(MEMORY_IPC.STATUS),
+    setEnabled: (enabled: boolean): Promise<{ enabled: boolean }> =>
+      ipcRenderer.invoke(MEMORY_IPC.SET_ENABLED, enabled),
+    /** main → renderer：记忆发生变更（面板需要重新拉取）。 */
     onChanged: (listener: () => void): (() => void) => {
       const handler = (): void => listener()
       ipcRenderer.on(MEMORY_PUSH.CHANGED, handler)

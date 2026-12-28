@@ -13,7 +13,7 @@ import {
 import type { ChannelService } from '../channel-service'
 import type { McpStore } from '../mcp-store'
 import type { MemoryStore } from '../memory-store'
-import { visibleMemories } from '../memory-scope'
+import { contextMemories } from '../memory-retrieval'
 import type { ProjectSessionStore } from '../project-session-store'
 import { projectGrants } from '../project-session-store'
 import {
@@ -156,7 +156,11 @@ export async function startWorkerTaskRun(
   const context: AgentContext = {
     projectInstructions: readProjectInstructions([projectRoot]),
     // 后台任务只拿到所属项目允许的记忆（全局 + 本项目 + 本次运行会话）。
-    memory: visibleMemories(deps.memoryStore.all(), { sessionId: session.id, projectId: project.id }),
+    memory: contextMemories(
+      deps.memoryStore,
+      { sessionId: session.id, projectId: project.id },
+      `${task.input.title}\n${task.input.description ?? ''}`,
+    ).items,
     todos: deps.todoStore?.list(project.id) ?? [],
     tasks: deps.taskStore ? deps.taskStore.list(session.id) : [],
     skills: mergePluginSkills(

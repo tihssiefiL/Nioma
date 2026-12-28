@@ -750,10 +750,17 @@ declare global {
         add(input: MemoryInput): Promise<MemoryItem>
         update(
           id: string,
-          patch: Partial<Pick<MemoryItem, 'text' | 'source' | 'confidence' | 'projectId' | 'legacyInferred'>>,
+          patch: Partial<
+            Pick<
+              MemoryItem,
+              'text' | 'source' | 'confidence' | 'projectId' | 'legacyInferred' | 'disabled' | 'needsConfirmation'
+            >
+          > & { confirmed?: boolean },
           sessionId?: string,
         ): Promise<MemoryItem>
         remove(id: string, sessionId?: string): Promise<void>
+        status(): Promise<{ enabled: boolean }>
+        setEnabled(enabled: boolean): Promise<{ enabled: boolean }>
         onChanged(listener: () => void): () => void
       }
       analysis: {

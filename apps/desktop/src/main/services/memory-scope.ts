@@ -89,8 +89,21 @@ export function isLegacyInferred(item: MemoryItem): boolean {
 
 /** 模型上下文与记忆工具可见的记忆：全局 + 当前绑定项目 + 本会话，排除待确认的历史条目。 */
 export function isVisibleToModel(item: MemoryItem, viewer: MemoryViewer): boolean {
-  if (isLegacyInferred(item)) return false
+  if (!isActiveMemory(item)) return false
   return matchesViewer(item, viewer)
+}
+
+/**
+ * 是否仍然作为有效依据（可注入模型 / 记忆工具）：排除待确认历史条目、
+ * 已失效/被替代条目、冲突待确认条目与用户单独停用的条目（第十九轮）。
+ * 这些条目仍保留在存储与记忆面板里供用户查看/恢复。
+ */
+export function isActiveMemory(item: MemoryItem): boolean {
+  if (isLegacyInferred(item)) return false
+  if (item.invalidatedAt !== undefined || item.supersededBy !== undefined) return false
+  if (item.needsConfirmation === true) return false
+  if (item.disabled === true) return false
+  return true
 }
 
 /** 记忆管理界面可见的记忆：与模型可见范围相同，但保留待确认的历史条目供用户处理。 */
