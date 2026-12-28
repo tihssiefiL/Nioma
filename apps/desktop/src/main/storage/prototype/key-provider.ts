@@ -16,7 +16,7 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { acquireOwnershipLock, OwnershipLockError } from './lock-ownership.ts'
-import { notifyWriteCommitted } from '../transaction-write-observer.ts'
+import { notifyWriteCommitted, type TransactionWriteContext } from '../transaction-write-observer.ts'
 
 /**
  * M9 数据安全第一阶段：隔离的密钥提供器原型（不接入生产默认路径）。
@@ -166,13 +166,17 @@ const REGISTRY_VERSION = 1
 const INSTANCE_FILE = 'prototype-instance.json'
 const KEY_REGISTRY_FILE = 'prototype-keys.json'
 
-function writeFileAtomic(path: string, content: string): void {
+function writeFileAtomic(
+  path: string,
+  content: string,
+  writeContext?: TransactionWriteContext | null,
+): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
   writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
   chmodSync(tmp, 0o600)
   renameSync(tmp, path)
-  notifyWriteCommitted(path)
+  notifyWriteCommitted(path, writeContext)
 }
 
 export interface KeyProviderOptions {
@@ -189,6 +193,8 @@ export interface KeyProviderOptions {
    * 默认 prototype（兼容既有测试/原型）。
    */
   namespace?: string
+  /** 仅迁移事务传入：将本提供器实例的真实写入归属到该事务上下文。 */
+  writeContext?: TransactionWriteContext | null
 }
 
 /**
@@ -201,6 +207,7 @@ export class FileKeyProvider {
   private readonly now: () => number
   private readonly randomId: () => string
   private readonly randomKey: () => Buffer
+  private readonly writeContext: TransactionWriteContext | null
   private readonly instancePath: string
   private readonly registryPath: string
   private cachedInstanceId: string | null = null
@@ -215,6 +222,7 @@ export class FileKeyProvider {
     this.now = options.now ?? Date.now
     this.randomId = options.randomId ?? randomUUID
     this.randomKey = options.randomKey ?? (() => randomBytes(KEY_BYTES))
+    this.writeContext = options.writeContext ?? null
     const namespace = options.namespace ?? 'prototype'
     if (!/^[a-z0-9-]{1,32}$/.test(namespace)) {
       throw new Error('密钥命名空间名称无效')
@@ -310,6 +318,7 @@ export class FileKeyProvider {
       writeFileAtomic(
         this.instancePath,
         `${JSON.stringify({ version: 1, instanceId: id, createdAt: this.now() }, null, 2)}\n`,
+        this.writeContext,
       )
       this.cachedInstanceId = id
       return id
@@ -358,6 +367,7 @@ export class FileKeyProvider {
       randomId: this.randomId,
       randomKey: this.randomKey,
       namespace: this.namespace,
+      writeContext: this.writeContext,
     })
   }
 
@@ -410,7 +420,11 @@ export class FileKeyProvider {
   }
 
   private writeRegistry(registry: KeyRegistry): void {
-    writeFileAtomic(this.registryPath, `${JSON.stringify(registry, null, 2)}\n`)
+    writeFileAtomic(
+      this.registryPath,
+      `${JSON.stringify(registry, null, 2)}\n`,
+      this.writeContext,
+    )
     this.registryCache = null
   }
 

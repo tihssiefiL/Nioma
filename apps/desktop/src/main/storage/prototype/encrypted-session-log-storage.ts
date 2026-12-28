@@ -25,6 +25,10 @@ import { EncryptedAppendLog, AppendLogError } from './encrypted-append-store.ts'
 import { EncryptedStore } from './encrypted-store.ts'
 import { writeFileAtomicDurable } from './durable-fs.ts'
 import {
+  notifyWriteCommitted,
+  type TransactionWriteContext,
+} from '../transaction-write-observer.ts'
+import {
   withStorageWriteCoordination,
   withStorageWriteTransaction,
 } from './write-coordinator.ts'
@@ -100,6 +104,8 @@ export interface EncryptedSessionLogStorageOptions {
    * 标记文件与注册表都丢失时，它仍能证明「这个会话曾经存在」，避免误判为空会话。
    */
   knownSession?: (sessionId: string) => boolean
+  /** 仅迁移事务传入的实例级写入归属上下文。 */
+  writeContext?: TransactionWriteContext | null
 }
 
 export interface SessionStorageDiagnostics {
@@ -158,6 +164,7 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
   private readonly markerErrors: string[] = []
   private readonly pendingActivations = new Set<string>()
   private readonly knownSession: ((sessionId: string) => boolean) | undefined
+  private readonly writeContext: TransactionWriteContext | null
   private closed = false
 
   constructor(options: EncryptedSessionLogStorageOptions) {
@@ -168,6 +175,7 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
     this.now = options.now ?? Date.now
     this.maxOpenWriteLogs = Math.max(1, Math.floor(options.maxOpenWriteLogs ?? 8))
     this.knownSession = options.knownSession
+    this.writeContext = options.writeContext ?? null
   }
 
   private sessionDir(sessionId: string): string {
@@ -332,7 +340,10 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
         state: 'pending',
         createdAt: this.now(),
       }
-      writeFileAtomicDurable(this.markerPath(sessionId), `${JSON.stringify(record)}\n`, { mode: 0o600 })
+      writeFileAtomicDurable(this.markerPath(sessionId), `${JSON.stringify(record)}\n`, {
+        mode: 0o600,
+        writeContext: this.writeContext,
+      })
     } catch (error) {
       const message = this.recordMarkerError(sessionId, '写入会话存在性标记失败', error)
       throw new SessionStorageError('SESSION_MARKER_WRITE_FAILED', 'incomplete', message, {
@@ -354,6 +365,7 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
         } finally {
           closeSync(fd)
         }
+        notifyWriteCommitted(this.registryPath(), this.writeContext)
       })
     } catch (error) {
       this.recordMarkerError(sessionId, '写入会话注册表失败', error)
@@ -384,7 +396,10 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
         createdAt,
         activatedAt: this.now(),
       }
-      writeFileAtomicDurable(this.markerPath(sessionId), `${JSON.stringify(record)}\n`, { mode: 0o600 })
+      writeFileAtomicDurable(this.markerPath(sessionId), `${JSON.stringify(record)}\n`, {
+        mode: 0o600,
+        writeContext: this.writeContext,
+      })
       this.pendingActivations.delete(sessionId)
       this.appendRegistry(sessionId, 'created')
     } catch (error) {
@@ -583,6 +598,7 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
           access: 'read',
           create: false,
           ...(this.now ? { now: this.now } : {}),
+          ...(this.writeContext ? { writeContext: this.writeContext } : {}),
         })
       } catch (error) {
         throw this.mapOpenError(error)
@@ -752,6 +768,7 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
         syncMode: this.syncMode,
         create: fileExists ? false : true,
         ...(this.now ? { now: this.now } : {}),
+        ...(this.writeContext ? { writeContext: this.writeContext } : {}),
       })
     } catch (error) {
       throw this.mapOpenError(error)
@@ -921,6 +938,7 @@ export class EncryptedSessionLogStorage implements SessionLogStorage {
         access: 'read',
         create: false,
         ...(this.now ? { now: this.now } : {}),
+        ...(this.writeContext ? { writeContext: this.writeContext } : {}),
       })
       if (log.info.incompleteTail) {
         const offset = log.info.incompleteTail.offset

@@ -53,9 +53,9 @@ import {
   type TransactionOwnershipManifest,
 } from './transaction-owned-cleanup.ts'
 import {
-  installWriteObserver,
+  createTransactionWriteContext,
   notifyWriteCommitted,
-  pauseWriteObservation,
+  type TransactionWriteContext,
 } from './transaction-write-observer.ts'
 
 const MIGRATION_FORMAT = 'nioma-experiment-migration'
@@ -231,12 +231,16 @@ function sha256(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex')
 }
 
-function writeJsonAtomic(path: string, value: unknown): void {
+function writeJsonAtomic(
+  path: string,
+  value: unknown,
+  writeContext?: TransactionWriteContext | null,
+): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
   writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
   renameSync(tmp, path)
-  notifyWriteCommitted(path)
+  notifyWriteCommitted(path, writeContext)
 }
 
 function readJsonFile<T>(path: string): T | null {
@@ -539,7 +543,11 @@ export function readMigrationReport(configDir: string): MigrationReport | null {
   return readJsonFile<MigrationReport>(migrationReportPath(configDir))
 }
 
-export function createMigrationProvider(testRootKeyHex: string, rootDir: string): FileKeyProvider {
+export function createMigrationProvider(
+  testRootKeyHex: string,
+  rootDir: string,
+  writeContext?: TransactionWriteContext | null,
+): FileKeyProvider {
   if (!/^[0-9a-fA-F]{64}$/.test(testRootKeyHex)) {
     throw new ExperimentMigrationError(
       'KEY_UNAVAILABLE',
@@ -551,6 +559,7 @@ export function createMigrationProvider(testRootKeyHex: string, rootDir: string)
     dataDir: join(rootDir, 'keys'),
     keyring,
     namespace: 'experiment',
+    writeContext,
   })
 }
 
@@ -699,8 +708,8 @@ async function yieldLoop(): Promise<void> {
 }
 
 function assertNotCancelled(cancel: MigrationCancelToken | undefined): void {
-  // 取消令牌属于外部回调：其内部产生的写入不属于本事务，暂停写入观察。
-  const cancelled = cancel ? pauseWriteObservation(() => cancel.isCancelled()) : false
+  // 取消令牌属于外部回调：未携带本事务写入上下文的写入不会被认领。
+  const cancelled = cancel ? cancel.isCancelled() : false
   if (cancelled) {
     throw new ExperimentMigrationError('USER_CANCELLED', '迁移已被用户取消，源数据保持不变')
   }
@@ -785,21 +794,36 @@ export async function runExperimentMigration(
 
   const startedAt = resuming && existingReport ? existingReport.startedAt : now()
   const migrationId = resuming && existingReport ? existingReport.migrationId : randomUUID().slice(0, 12)
-  // 密钥提供器首次初始化会写出 keys/<instance>.json：先捕获这些真实写入，
-  // 待归属清单就绪后按「实际写入」登记（仍不是目录扫描认领）。
-  const preProviderWrites: string[] = []
-  const stopPreObserver = installWriteObserver((abs) => preProviderWrites.push(abs))
+  // 第二十九轮：每个迁移事务创建独立的显式写入归属上下文（能力对象）。
+  // 只有通过本事务专属存储实例/直接写入传入该上下文的写入才能登记归属；
+  // 初始化阶段清单尚未就绪时先缓冲，待归属记录器就绪后按实际写入重放。
+  const pendingCommittedWrites: string[] = []
+  let routeCommittedWrite: ((abs: string) => void) | null = null
+  const writeContext = createTransactionWriteContext({
+    transactionId: migrationId,
+    onCommittedWrite: (abs) => {
+      if (routeCommittedWrite) routeCommittedWrite(abs)
+      else pendingCommittedWrites.push(abs)
+    },
+  })
   let provider: FileKeyProvider
   let providerInstanceId: string
   try {
-    provider = createMigrationProvider(options.testRootKeyHex, targetRoot)
+    provider = createMigrationProvider(options.testRootKeyHex, targetRoot, writeContext)
     // 触发实例标识延迟初始化（首次会写出 keys/<namespace>-instance.json）。
     providerInstanceId = provider.instanceId
-  } finally {
-    stopPreObserver()
+  } catch (error) {
+    writeContext.close()
+    try {
+      lock.release()
+    } catch {
+      /* ignore */
+    }
+    throw error
   }
   const existingManifestRead = readOwnershipManifest(configDir)
   if (existingManifestRead.kind === 'corrupt' && (resuming || existsSync(targetRoot))) {
+    writeContext.close()
     try {
       lock.release()
     } catch {
@@ -965,13 +989,14 @@ export async function runExperimentMigration(
       /* 观察器不破坏写入路径；后续检查点会重试持久化，最终化仍失败则迁移失败 */
     }
   }
-  const uninstallWriteObserver = installWriteObserver(recordOwnedTargetPath)
-  try {
-    for (const abs of preProviderWrites) recordOwnedTargetPath(abs)
-  } catch {
-    /* 预写入归属重放失败不阻断启动；对应文件将在清理时按未确认归属保留 */
+  routeCommittedWrite = recordOwnedTargetPath
+  for (const abs of pendingCommittedWrites.splice(0)) {
+    try {
+      recordOwnedTargetPath(abs)
+    } catch {
+      /* 预写入归属重放失败不阻断启动；对应文件将在清理时按未确认归属保留 */
+    }
   }
-  preProviderWrites.length = 0
   /** 检查点刷新：只刷新清单既有归属的状态，不扫描/认领目录中新出现的未知文件。 */
   const refreshTargetOwnership = (options2: { verified: boolean }): void => {
     if (options2.verified) {
@@ -1026,7 +1051,7 @@ export async function runExperimentMigration(
   const persistReport = (): void => {
     report.updatedAt = now()
     writeJsonAtomic(reportPath, report)
-    writeJsonAtomic(gatePath, report)
+    writeJsonAtomic(gatePath, report, writeContext)
   }
   const setStep = (id: string, status: MigrationStepRecord['status'], patch?: Partial<MigrationStepRecord>): void => {
     const step = report.steps.find((item) => item.id === id)
@@ -1035,17 +1060,15 @@ export async function runExperimentMigration(
   }
   const emit = (phase: MigrationPhase, extra: Partial<{ step: string }> = {}): void => {
     if (!progress) return
-    // 外部进度回调（测试/UI）中的写入不是本迁移事务的写入：暂停归属观察。
-    pauseWriteObservation(() => {
-      progress({
-        phase,
-        state: report.state,
-        processedFiles: report.progress.processedFiles,
-        totalFiles: report.progress.totalFiles,
-        processedBytes: report.progress.processedBytes,
-        totalBytes: report.progress.totalBytes,
-        ...extra,
-      })
+    // 外部进度回调未持有本事务写入上下文：回调内及其派生的异步写入不会被认领。
+    progress({
+      phase,
+      state: report.state,
+      processedFiles: report.progress.processedFiles,
+      totalFiles: report.progress.totalFiles,
+      processedBytes: report.progress.processedBytes,
+      totalBytes: report.progress.totalBytes,
+      ...extra,
     })
   }
   const fail = (code: string, message: string): never => {
@@ -1168,18 +1191,29 @@ export async function runExperimentMigration(
     }
     if (!resuming || readStorageState(targetRoot).kind === 'absent') {
       mkdirSync(targetRoot, { recursive: true, mode: 0o700 })
-      createInitialStorageState({ rootDir: targetRoot, installationId: provider.instanceId, now })
+      createInitialStorageState({
+        rootDir: targetRoot,
+        installationId: provider.instanceId,
+        now,
+        writeContext,
+      })
     }
     safeRefreshTargetOwnership(false)
     if (options.testHooks?.afterTargetInitialized) {
       await options.testHooks.afterTargetInitialized()
     }
-    const bundle = createEncryptedExperimentStorage({ rootDir: targetRoot, provider, now })
+    const bundle = createEncryptedExperimentStorage({
+      rootDir: targetRoot,
+      provider,
+      now,
+      writeContext,
+    })
     openBundle = bundle
     const encryptedChangeStore = createEncryptedChangeBackupStore({
       rootDir: targetRoot,
       configDir,
       provider,
+      writeContext,
     })
 
     // ---- 2a. 变更备份与写入日志（先迁移以便重写事件中的 backupPath） ----
@@ -1246,6 +1280,7 @@ export async function runExperimentMigration(
       rootDir: targetRoot,
       provider,
       now,
+      writeContext,
     })
     for (const sessionId of sessionIds) {
       assertNotCancelled(cancel)
@@ -1604,6 +1639,7 @@ export async function runExperimentMigration(
       sessionIds,
       metaRawText: meta.rawText,
       now,
+      writeContext,
     })
     report.verification = { classes: verifyResult, verifiedAt: now() }
     const failedClass = Object.entries(verifyResult).find(([, value]) => !value.ok)
@@ -1720,7 +1756,8 @@ export async function runExperimentMigration(
     emit('failed')
     throw new ExperimentMigrationError('MIGRATION_FAILED', message)
   } finally {
-    uninstallWriteObserver()
+    // 事务结束关闭写入上下文：之后任何延迟异步写入都不再归属本事务。
+    writeContext.close()
     try {
       openBundle?.storage.close?.()
     } catch {
@@ -1741,12 +1778,14 @@ function verifyMigratedInstallation(input: {
   sessionIds: string[]
   metaRawText: string | null
   now: () => number
+  writeContext?: TransactionWriteContext | null
 }): Record<string, { ok: boolean; count: number }> {
   const { configDir, targetRoot, provider, sessionIds } = input
   const bundle = createEncryptedExperimentStorage({
     rootDir: targetRoot,
     provider,
     now: input.now,
+    ...(input.writeContext ? { writeContext: input.writeContext } : {}),
   })
   const classes: Record<string, { ok: boolean; count: number }> = {}
   const check = (name: string, count: number, fn: () => boolean): void => {
@@ -1889,7 +1928,12 @@ function verifyMigratedInstallation(input: {
               return jsonl.length > 0 ? join(piDir, jsonl.at(-1)!) : null
             })()
       if (!transcript) return true
-      const piStore = new EncryptedPiTranscriptStore({ rootDir: targetRoot, provider, now: input.now })
+      const piStore = new EncryptedPiTranscriptStore({
+        rootDir: targetRoot,
+        provider,
+        now: input.now,
+        ...(input.writeContext ? { writeContext: input.writeContext } : {}),
+      })
       const loaded = piStore.readTranscript(sessionId)
       if (!loaded) return false
       const expectedLines = readFileSync(transcript, 'utf8')

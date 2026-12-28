@@ -17,6 +17,7 @@ import { EncryptedStore } from './prototype/encrypted-store.ts'
 import { EnvelopeError } from './prototype/envelope.ts'
 import { KeyError, type DataKey, type FileKeyProvider } from './prototype/key-provider.ts'
 import { bumpStorageGeneration, readStorageState } from './prototype/storage-state.ts'
+import type { TransactionWriteContext } from './transaction-write-observer.ts'
 
 /**
  * 会话文档（任务计划 / 多 Agent 分析状态）的隔离加密持久化（第二十一轮）。
@@ -95,6 +96,7 @@ interface DocumentContext {
   rootDir: string
   provider: FileKeyProvider
   now: () => number
+  writeContext?: TransactionWriteContext | null
 }
 
 function stateCheck(
@@ -211,7 +213,7 @@ function writeDocument(
     throw makeError(mapped.code, mapped.message)
   }
   try {
-    bumpStorageGeneration(ctx.rootDir, ctx.now)
+    bumpStorageGeneration(ctx.rootDir, ctx.now, ctx.writeContext)
   } catch {
     // generation 仅用于诊断，失败不影响已成功写入的业务数据。
   }
@@ -221,6 +223,7 @@ export interface EncryptedSessionDocumentOptions {
   rootDir: string
   provider: FileKeyProvider
   now?: () => number
+  writeContext?: TransactionWriteContext | null
 }
 
 function assertSafeSessionId(sessionId: string): string {
@@ -238,11 +241,13 @@ export function createEncryptedSessionTaskPersistence(
     rootDir: resolve(options.rootDir),
     provider: options.provider,
     now: options.now ?? Date.now,
+    writeContext: options.writeContext,
   }
   const store = new EncryptedStore({
     dir: join(ctx.rootDir, TASK_DIR),
     provider: ctx.provider,
     purpose: SESSION_TASK_PURPOSE,
+    writeContext: ctx.writeContext,
   })
   return {
     read(sessionId: string): SessionTaskReadResult {
@@ -263,11 +268,13 @@ export function createEncryptedAnalysisPersistence(
     rootDir: resolve(options.rootDir),
     provider: options.provider,
     now: options.now ?? Date.now,
+    writeContext: options.writeContext,
   }
   const store = new EncryptedStore({
     dir: join(ctx.rootDir, ANALYSIS_DIR),
     provider: ctx.provider,
     purpose: SESSION_ANALYSIS_PURPOSE,
+    writeContext: ctx.writeContext,
   })
   return {
     read(sessionId: string): AnalysisReadResult {
@@ -290,11 +297,13 @@ export function createEncryptedShellHistoryPersistence(
     rootDir: resolve(options.rootDir),
     provider: options.provider,
     now: options.now ?? Date.now,
+    writeContext: options.writeContext,
   }
   const store = new EncryptedStore({
     dir: join(ctx.rootDir, SHELL_DIR),
     provider: ctx.provider,
     purpose: SHELL_HISTORY_PURPOSE,
+    writeContext: ctx.writeContext,
   })
   return {
     read(sessionId: string): ShellHistoryReadResult {

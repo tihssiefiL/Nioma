@@ -1,5 +1,8 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { notifyWriteCommitted } from './transaction-write-observer.ts'
+import {
+  notifyWriteCommitted,
+  type TransactionWriteContext,
+} from './transaction-write-observer.ts'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { ProjectSessionStore, type ProjectSessionStorePersistence } from '../services/project-session-store'
@@ -160,6 +163,8 @@ export interface CreateEncryptedExperimentStorageOptions {
   rootDir: string
   provider: FileKeyProvider
   now?: () => number
+  /** 仅迁移事务传入的实例级写入归属上下文。 */
+  writeContext?: TransactionWriteContext | null
 }
 
 export interface EncryptedExperimentStorageBundle {
@@ -235,6 +240,7 @@ function createEncryptedServiceStorages(
   rootDir: string,
   provider: FileKeyProvider,
   now: () => number,
+  writeContext?: TransactionWriteContext | null,
 ): {
   attachmentsPersistence: AttachmentPersistence
   remoteAttachmentsStorage: ProtectedFileStorage
@@ -255,6 +261,7 @@ function createEncryptedServiceStorages(
       provider,
       purpose,
       now,
+      ...(writeContext ? { writeContext } : {}),
     })
   const todoStorage = make('todos', 'project-todos')
   const scheduleStorage = make('schedules', 'schedules')
@@ -319,10 +326,11 @@ export function createEncryptedExperimentStorage(
 ): EncryptedExperimentStorageBundle {
   const rootDir = resolve(options.rootDir)
   const sessionsDir = join(rootDir, 'sessions')
+  const writeContext = options.writeContext ?? null
   mkdirSync(join(rootDir, 'keys'), { recursive: true, mode: 0o700 })
-  notifyWriteCommitted(join(rootDir, 'keys'))
+  notifyWriteCommitted(join(rootDir, 'keys'), writeContext)
   mkdirSync(sessionsDir, { recursive: true, mode: 0o700 })
-  notifyWriteCommitted(sessionsDir)
+  notifyWriteCommitted(sessionsDir, writeContext)
   const provider = options.provider
   const now = options.now ?? Date.now
   let projectStoreRef: ProjectSessionStore | null = null
@@ -334,11 +342,13 @@ export function createEncryptedExperimentStorage(
     syncMode: 'each',
     knownSession: (sessionId) => projectStoreRef?.getSession(sessionId)?.logInitialized === true,
     ...(options.now ? { now: options.now } : {}),
+    ...(writeContext ? { writeContext } : {}),
   })
   const metaStore = new EncryptedStore({
     dir: join(rootDir, 'meta'),
     provider,
     purpose: META_PURPOSE,
+    writeContext,
   })
 
   const keyringAvailable = (): boolean => {
@@ -366,7 +376,7 @@ export function createEncryptedExperimentStorage(
       // 真正空白安装：写入唯一切始化状态（projectIndex.initialized=false）。
       try {
         const installationId = provider.peekInstanceId() ?? provider.instanceId
-        createInitialStorageState({ rootDir, installationId, now })
+        createInitialStorageState({ rootDir, installationId, now, writeContext })
       } catch (error) {
         return {
           kind: 'unavailable',
@@ -464,11 +474,16 @@ export function createEncryptedExperimentStorage(
       // 先确认密钥可用（不可用时不会写文件，也不会把状态误标为已初始化）。
       provider.getOrCreateKey(META_PURPOSE, { create: true })
       if (!stateInfo.state.projectIndex.initialized) {
-        markProjectIndexInitialized(rootDir, stateInfo.state.installationId, now)
+        markProjectIndexInitialized(
+          rootDir,
+          stateInfo.state.installationId,
+          now,
+          writeContext,
+        )
       }
       metaStore.writeFile(META_FILE, Buffer.from(text, 'utf8'))
       try {
-        bumpStorageGeneration(rootDir, now)
+        bumpStorageGeneration(rootDir, now, writeContext)
       } catch {
         // generation 仅用于诊断，失败不覆盖已成功写入的业务元数据。
       }
@@ -496,16 +511,18 @@ export function createEncryptedExperimentStorage(
     rootDir,
     provider,
     ...(options.now ? { now: options.now } : {}),
+    ...(writeContext ? { writeContext } : {}),
   })
   const documentOptions = {
     rootDir,
     provider,
     ...(options.now ? { now: options.now } : {}),
+    ...(writeContext ? { writeContext } : {}),
   }
   const taskPersistence = createEncryptedSessionTaskPersistence(documentOptions)
   const analysisPersistence = createEncryptedAnalysisPersistence(documentOptions)
   const shellHistoryPersistence = createEncryptedShellHistoryPersistence(documentOptions)
-  const serviceStores = createEncryptedServiceStorages(rootDir, provider, now)
+  const serviceStores = createEncryptedServiceStorages(rootDir, provider, now, writeContext)
 
   return {
     rootDir,

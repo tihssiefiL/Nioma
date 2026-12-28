@@ -17,7 +17,10 @@ import { dirname, resolve } from 'node:path'
 import { decryptRecord, encryptRecord, validateEnvelopeShape, type EnvelopeContext } from './envelope.ts'
 import { KeyError, type DataKey, type FileKeyProvider } from './key-provider.ts'
 import { writeFileAtomicDurable } from './durable-fs.ts'
-import { notifyWriteCommitted } from '../transaction-write-observer.ts'
+import {
+  notifyWriteCommitted,
+  type TransactionWriteContext,
+} from '../transaction-write-observer.ts'
 import { acquireOwnershipLock, OwnershipLockError, type OwnershipLock } from './lock-ownership.ts'
 import { withStorageWriteCoordination } from './write-coordinator.ts'
 import type { LegacyFileMap } from './synthetic.ts'
@@ -91,6 +94,8 @@ export interface EncryptedAppendLogOptions {
   access?: 'write' | 'read'
   create?: boolean
   hooks?: AppendLogCheckpointHooks
+  /** 仅迁移事务传入的实例级写入归属上下文。 */
+  writeContext?: TransactionWriteContext | null
 }
 
 export interface AppendInfo {
@@ -174,6 +179,7 @@ export class EncryptedAppendLog {
   private readonly lock: OwnershipLock | null
   private readonly readOnly: boolean
   private readonly hooks: AppendLogCheckpointHooks | undefined
+  private readonly writeContext: TransactionWriteContext | null
   private readonly headerBytes: number
   private readonly mainFd: number
   private readonly mainIdentity: string
@@ -204,6 +210,7 @@ export class EncryptedAppendLog {
     lock: OwnershipLock | null
     readOnly: boolean
     hooks?: AppendLogCheckpointHooks
+    writeContext?: TransactionWriteContext | null
     headerBytes: number
     mainFd: number
     mainIdentity: string
@@ -226,6 +233,7 @@ export class EncryptedAppendLog {
     this.lock = init.lock
     this.readOnly = init.readOnly
     this.hooks = init.hooks
+    this.writeContext = init.writeContext ?? null
     this.headerBytes = init.headerBytes
     this.mainFd = init.mainFd
     this.mainIdentity = init.mainIdentity
@@ -285,7 +293,10 @@ export class EncryptedAppendLog {
           createdAt: (options.now ?? Date.now)(),
           purpose,
         }
-        writeFileAtomicDurable(filePath, `${JSON.stringify(header)}\n`, { mode: 0o600 })
+        writeFileAtomicDurable(filePath, `${JSON.stringify(header)}\n`, {
+          mode: 0o600,
+          writeContext: options.writeContext,
+        })
         createdMain = true
       }
       const header = readHeader(filePath, options.sessionId)
@@ -316,6 +327,7 @@ export class EncryptedAppendLog {
           lock: null,
           readOnly: true,
           ...(options.hooks ? { hooks: options.hooks } : {}),
+          ...(options.writeContext ? { writeContext: options.writeContext } : {}),
           headerBytes: header.headerBytes,
           mainFd,
           mainIdentity,
@@ -387,7 +399,10 @@ export class EncryptedAppendLog {
           encodeIndexHeader(),
           ...rebuiltEntries.map((entry) => encodeIndexEntry(entry)),
         ])
-        writeFileAtomicDurable(indexPath, bytes, { mode: 0o600 })
+        writeFileAtomicDurable(indexPath, bytes, {
+          mode: 0o600,
+          writeContext: options.writeContext,
+        })
         entries = {
           count: rebuiltEntries.length,
           lastEnd:
@@ -417,6 +432,7 @@ export class EncryptedAppendLog {
         lock,
         readOnly: false,
         ...(options.hooks ? { hooks: options.hooks } : {}),
+        ...(options.writeContext ? { writeContext: options.writeContext } : {}),
         headerBytes: header.headerBytes,
         mainFd,
         mainIdentity,
@@ -752,8 +768,8 @@ export class EncryptedAppendLog {
     }
     this.mainBytes += frame.length
     this.count += 1
-    notifyWriteCommitted(this.filePathForIdentity)
-    notifyWriteCommitted(this.indexPathForIdentity)
+    notifyWriteCommitted(this.filePathForIdentity, this.writeContext)
+    notifyWriteCommitted(this.indexPathForIdentity, this.writeContext)
     try {
       this.assertWriteOwnership()
     } catch (error) {
@@ -854,7 +870,10 @@ export class EncryptedAppendLog {
         encodeIndexHeader(),
         ...entries.map((entry) => encodeIndexEntry(entry)),
       ])
-      writeFileAtomicDurable(this.indexPath, bytes, { mode: 0o600 })
+      writeFileAtomicDurable(this.indexPath, bytes, {
+        mode: 0o600,
+        writeContext: this.writeContext,
+      })
       // 重新打开索引 fd（旧 fd 可能指向被替换的旧 inode）。
       closeSync(this.idxFd)
       this.idxFd = openSync(this.indexPath, 'r+')
@@ -1110,6 +1129,7 @@ export function restoreEncryptedAppendBackup(options: {
   purpose?: string
   now?: () => number
   hooks?: AppendLogCheckpointHooks
+  writeContext?: TransactionWriteContext | null
 }): { recordCount: number; sessionId: string } {
   const { files } = readEncryptedArchive(options.backupFile, options.passphrase)
   const metaBuf = files['meta.json']
@@ -1161,6 +1181,7 @@ export function restoreEncryptedAppendBackup(options: {
       ...(options.purpose ? { purpose: options.purpose } : {}),
       ...(options.now ? { now: options.now } : {}),
       ...(options.hooks ? { hooks: options.hooks } : {}),
+      ...(options.writeContext ? { writeContext: options.writeContext } : {}),
     })
     for (let i = 0; i < records.length; i += 1) {
       log.append(records[i]!)
@@ -1170,8 +1191,8 @@ export function restoreEncryptedAppendBackup(options: {
     log = null
     renameSync(temp, target)
     renameSync(`${temp}.idx`, `${target}.idx`)
-    notifyWriteCommitted(target)
-    notifyWriteCommitted(`${target}.idx`)
+    notifyWriteCommitted(target, options.writeContext)
+    notifyWriteCommitted(`${target}.idx`, options.writeContext)
     const verify = EncryptedAppendLog.open({
       filePath: target,
       sessionId: options.sessionId,

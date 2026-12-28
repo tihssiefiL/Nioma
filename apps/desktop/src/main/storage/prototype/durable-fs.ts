@@ -12,7 +12,7 @@ import {
   writeSync,
 } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
-import { notifyWriteCommitted } from '../transaction-write-observer.ts'
+import { notifyWriteCommitted, type TransactionWriteContext } from '../transaction-write-observer.ts'
 
 /**
  * 原型层持久化与路径安全工具（M9 第二轮）。
@@ -27,10 +27,16 @@ export function sha256Hex(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex')
 }
 
+export interface DurableWriteOptions {
+  mode?: number
+  /** 仅迁移事务传入的显式写入上下文；默认存储不传。 */
+  writeContext?: TransactionWriteContext | null
+}
+
 export function writeFileAtomicDurable(
   path: string,
   data: Buffer | string,
-  options: { mode?: number } = {},
+  options: DurableWriteOptions = {},
 ): void {
   // 单文件原子替换（写临时文件 + fsync + rename）本身对一致快照可见的只有
   // 旧版本或新版本完整文件；跨文件事务由 withStorageWriteTransaction 单独持锁。
@@ -56,8 +62,8 @@ export function writeFileAtomicDurable(
     fd = null
     renameSync(tmp, path)
     fsyncDirectory(dirname(path))
-    // 第二十八轮：原子替换提交后才通知事务写入观察器（实际写入 → 事务归属）。
-    notifyWriteCommitted(path)
+    // 第二十九轮：原子替换提交后只向调用方显式传入的事务上下文报告归属。
+    notifyWriteCommitted(path, options.writeContext)
   } catch (error) {
     if (fd !== null) {
       try {
@@ -94,8 +100,12 @@ export function fsyncDirectory(dir: string): void {
   }
 }
 
-export function writeJsonAtomicDurable(path: string, value: unknown): void {
-  writeFileAtomicDurable(path, `${JSON.stringify(value, null, 2)}\n`)
+export function writeJsonAtomicDurable(
+  path: string,
+  value: unknown,
+  options: DurableWriteOptions = {},
+): void {
+  writeFileAtomicDurable(path, `${JSON.stringify(value, null, 2)}\n`, options)
 }
 
 export type PathKind = 'missing' | 'file' | 'directory' | 'symlink' | 'other'

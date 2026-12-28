@@ -38,6 +38,7 @@ import {
   type AppendLogCheckpointHooks,
 } from './prototype/encrypted-append-store'
 import { writeJsonAtomicDurable, sha256Hex } from './prototype/durable-fs'
+import type { TransactionWriteContext } from './transaction-write-observer.ts'
 import { withStorageWriteTransaction } from './prototype/write-coordinator'
 import { EnvelopeError } from './prototype/envelope'
 import { FileKeyProvider, KeyError, MockSystemKeyring, type KeyProviderOptions } from './prototype/key-provider'
@@ -152,6 +153,8 @@ export interface PiTranscriptStoreOptions {
   checkpointEvery?: number
   hooks?: AppendLogCheckpointHooks
   maxFrameBytes?: number
+  /** 仅迁移事务传入的实例级写入归属上下文。 */
+  writeContext?: TransactionWriteContext | null
 }
 
 export interface PiSessionEncryptionConfig {
@@ -539,8 +542,13 @@ function readMarker(rootDir: string, sessionId: string): MarkerRead {
 function writeMarker(
   rootDir: string,
   marker: PiTranscriptMarkerRecord,
+  writeContext?: TransactionWriteContext | null,
 ): void {
-  writeJsonAtomicDurable(transcriptMarkerPath(rootDir, marker.sessionId), marker)
+  writeJsonAtomicDurable(
+    transcriptMarkerPath(rootDir, marker.sessionId),
+    marker,
+    writeContext ? { writeContext } : {},
+  )
 }
 
 
@@ -705,6 +713,7 @@ export class EncryptedPiTranscriptStore {
   readonly checkpointEvery: number
   readonly hooks: AppendLogCheckpointHooks | undefined
   readonly maxFrameBytes: number | undefined
+  readonly writeContext: TransactionWriteContext | null
 
   constructor(options: PiTranscriptStoreOptions) {
     this.rootDir = resolve(options.rootDir)
@@ -715,6 +724,7 @@ export class EncryptedPiTranscriptStore {
     this.checkpointEvery = Math.max(0, Math.floor(options.checkpointEvery ?? DEFAULT_CHECKPOINT_EVERY))
     this.hooks = options.hooks
     this.maxFrameBytes = options.maxFrameBytes
+    this.writeContext = options.writeContext ?? null
   }
 
   transcriptPath(sessionId: string): string {
@@ -798,6 +808,7 @@ export class EncryptedPiTranscriptStore {
         create,
         ...(this.hooks ? { hooks: this.hooks } : {}),
         ...(this.maxFrameBytes !== undefined ? { maxFrameBytes: this.maxFrameBytes } : {}),
+        ...(this.writeContext ? { writeContext: this.writeContext } : {}),
       })
     } catch (error) {
       throw mapError(error, access === 'write' ? 'write' : 'read')
@@ -987,7 +998,7 @@ export class EncryptedPiTranscriptStore {
         committedChain: null,
       }
       try {
-        writeMarker(this.rootDir, marker)
+        writeMarker(this.rootDir, marker, this.writeContext)
       } catch (error) {
         throw mapError(error, 'write')
       }
@@ -1240,7 +1251,7 @@ export class EncryptedPiTranscriptWriter {
       committedChain: this.chainValue,
     }
     try {
-      writeMarker(this.store.rootDir, next)
+      writeMarker(this.store.rootDir, next, this.store.writeContext)
     } catch (error) {
       throw mapError(error, 'write')
     }

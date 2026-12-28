@@ -13,7 +13,10 @@ import { EncryptedStore } from './prototype/encrypted-store.ts'
 import { EnvelopeError, decryptRecord, validateEnvelopeShape } from './prototype/envelope.ts'
 import { KeyError, type FileKeyProvider } from './prototype/key-provider.ts'
 import { writeFileAtomicDurable } from './prototype/durable-fs.ts'
-import { notifyWriteCommitted } from './transaction-write-observer.ts'
+import {
+  notifyWriteCommitted,
+  type TransactionWriteContext,
+} from './transaction-write-observer.ts'
 
 /**
  * 长期记忆的隔离加密持久化（第十九轮，仅实验模式接入）。
@@ -63,6 +66,8 @@ export interface EncryptedMemoryOptions {
   rootDir: string
   provider: FileKeyProvider
   now?: () => number
+  /** 仅迁移事务传入的实例级写入归属上下文。 */
+  writeContext?: TransactionWriteContext | null
 }
 
 export function createEncryptedMemoryPersistence(
@@ -75,6 +80,7 @@ export function createEncryptedMemoryPersistence(
     dir: join(rootDir, 'memory'),
     provider,
     purpose: MEMORY_FORMAT_PURPOSE,
+    writeContext: options.writeContext,
   })
 
   const keyringAvailable = (): boolean => {
@@ -102,6 +108,7 @@ export function createEncryptedMemoryPersistence(
           rootDir,
           installationId: provider.peekInstanceId() ?? provider.instanceId,
           now,
+          writeContext: options.writeContext,
         })
         stateInfo = readStorageState(rootDir)
       } catch (error) {
@@ -182,11 +189,16 @@ export function createEncryptedMemoryPersistence(
       // 先确认密钥可用，避免把状态误标为已初始化。
       provider.getOrCreateKey(MEMORY_FORMAT_PURPOSE, { create: true })
       if (!stateInfo.state.memory?.initialized) {
-        markMemoryInitialized(rootDir, stateInfo.state.installationId, now)
+        markMemoryInitialized(
+          rootDir,
+          stateInfo.state.installationId,
+          now,
+          options.writeContext,
+        )
       }
       store.writeFile(MEMORY_RELATIVE, Buffer.from(text, 'utf8'))
       try {
-        bumpStorageGeneration(rootDir, now)
+        bumpStorageGeneration(rootDir, now, options.writeContext)
       } catch {
         // generation 仅诊断用。
       }
@@ -234,7 +246,7 @@ export function createEncryptedMemoryBackup(
   const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
   copyFileSync(source, tmp)
   renameSync(tmp, target)
-  notifyWriteCommitted(target)
+  notifyWriteCommitted(target, options.writeContext)
   return { path: target, bytes: statSync(target).size }
 }
 
@@ -273,9 +285,12 @@ export function restoreEncryptedMemoryBackup(
     },
   )
   mkdirSync(join(rootDir, 'memory'), { recursive: true, mode: 0o700 })
-  writeFileAtomicDurable(target, text, { mode: 0o600 })
+  writeFileAtomicDurable(target, text, {
+    mode: 0o600,
+    writeContext: options.writeContext,
+  })
   try {
-    bumpStorageGeneration(rootDir, options.now ?? Date.now)
+    bumpStorageGeneration(rootDir, options.now ?? Date.now, options.writeContext)
   } catch {
     // ignore
   }

@@ -31,7 +31,10 @@ import {
 } from './prototype/envelope.ts'
 import { KeyError, type DataKey, type FileKeyProvider } from './prototype/key-provider.ts'
 import { writeFileAtomicDurable, fsyncDirectory } from './prototype/durable-fs.ts'
-import { notifyWriteCommitted } from './transaction-write-observer.ts'
+import {
+  notifyWriteCommitted,
+  type TransactionWriteContext,
+} from './transaction-write-observer.ts'
 import { withStorageWriteCoordination } from './prototype/write-coordinator.ts'
 import { bumpStorageGeneration, readStorageState } from './prototype/storage-state.ts'
 
@@ -368,6 +371,8 @@ interface EncryptedOptions {
   dir: string
   purpose?: string
   now?: () => number
+  /** 仅迁移事务传入的实例级写入归属上下文。 */
+  writeContext?: TransactionWriteContext | null
 }
 
 class EncryptedFileStorage implements ProtectedFileStorage {
@@ -378,6 +383,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
   private readonly provider: FileKeyProvider
   private readonly now: () => number
   private readonly store: EncryptedStore
+  private readonly writeContext: TransactionWriteContext | null
 
   constructor(options: EncryptedOptions) {
     this.rootDir = resolve(options.rootDir)
@@ -385,7 +391,13 @@ class EncryptedFileStorage implements ProtectedFileStorage {
     this.purpose = options.purpose ?? PROTECTED_STORAGE_PURPOSE
     this.provider = options.provider
     this.now = options.now ?? Date.now
-    this.store = new EncryptedStore({ dir: this.dir, provider: this.provider, purpose: this.purpose })
+    this.writeContext = options.writeContext ?? null
+    this.store = new EncryptedStore({
+      dir: this.dir,
+      provider: this.provider,
+      purpose: this.purpose,
+      writeContext: this.writeContext,
+    })
   }
 
   private path(rel: string): string {
@@ -458,7 +470,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
 
   private bump(): void {
     try {
-      bumpStorageGeneration(this.rootDir, this.now)
+      bumpStorageGeneration(this.rootDir, this.now, this.writeContext)
     } catch {
       /* generation 仅诊断用 */
     }
@@ -553,7 +565,10 @@ class EncryptedFileStorage implements ProtectedFileStorage {
       })
       const target = this.path(safe)
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
-      writeFileAtomicDurable(target, `${JSON.stringify(envelope)}\n`, { mode: 0o600 })
+      writeFileAtomicDurable(target, `${JSON.stringify(envelope)}\n`, {
+        mode: 0o600,
+        writeContext: this.writeContext,
+      })
       this.bump()
     } catch (error) {
       throw mapError(error)
@@ -711,7 +726,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
       fd = null
       renameSync(tmp, target)
       fsyncDirectory(dirname(target))
-      notifyWriteCommitted(target)
+      notifyWriteCommitted(target, this.writeContext)
       this.bump()
     } catch (error) {
       if (fd !== null) {
@@ -744,7 +759,10 @@ class EncryptedFileStorage implements ProtectedFileStorage {
       indexed: false,
     })
     try {
-      writeFileAtomicDurable(target, header, { mode: 0o600 })
+      writeFileAtomicDurable(target, header, {
+        mode: 0o600,
+        writeContext: this.writeContext,
+      })
       this.bump()
     } catch (error) {
       throw mapError(error)
@@ -802,7 +820,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
       fd = null
       renameSync(tmp, target)
       fsyncDirectory(dirname(target))
-      notifyWriteCommitted(target)
+      notifyWriteCommitted(target, this.writeContext)
       this.bump()
     } catch (error) {
       if (fd !== null) {
@@ -843,11 +861,12 @@ class EncryptedFileStorage implements ProtectedFileStorage {
           })
           writeFileAtomicDurable(target, Buffer.concat([header, Buffer.from(line, 'utf8')]), {
             mode: 0o600,
+            writeContext: this.writeContext,
           })
         } else {
           appendFileSync(target, line, { encoding: 'utf8', mode: 0o600 })
           chmodSync(target, 0o600)
-          notifyWriteCommitted(target)
+          notifyWriteCommitted(target, this.writeContext)
         }
       })
       this.bump()
@@ -972,7 +991,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
           fd = null
           renameSync(tmp, target)
           fsyncDirectory(dirname(target))
-          notifyWriteCommitted(target)
+          notifyWriteCommitted(target, this.writeContext)
           finished = true
           this.bump()
         } catch (error) {

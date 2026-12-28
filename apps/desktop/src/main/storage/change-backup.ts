@@ -14,7 +14,10 @@ import { getConfigDir } from '../config-paths'
 import { EncryptedStore } from './prototype/encrypted-store.ts'
 import { EnvelopeError } from './prototype/envelope.ts'
 import { fsyncDirectory } from './prototype/durable-fs.ts'
-import { notifyWriteCommitted } from './transaction-write-observer.ts'
+import {
+  notifyWriteCommitted,
+  type TransactionWriteContext,
+} from './transaction-write-observer.ts'
 import { KeyError, type FileKeyProvider } from './prototype/key-provider.ts'
 import { createEncryptedFileStorage, isProtectedStorageError } from './protected-file-storage.ts'
 import { readStorageState } from './prototype/storage-state.ts'
@@ -98,8 +101,19 @@ function mapBlobError(error: unknown): never {
   throw error
 }
 
-function blobStorage(rootDir: string, dir: string, provider: FileKeyProvider) {
-  return createEncryptedFileStorage({ rootDir, dir, provider, purpose: 'change-backups' })
+function blobStorage(
+  rootDir: string,
+  dir: string,
+  provider: FileKeyProvider,
+  writeContext?: TransactionWriteContext | null,
+) {
+  return createEncryptedFileStorage({
+    rootDir,
+    dir,
+    provider,
+    purpose: 'change-backups',
+    ...(writeContext ? { writeContext } : {}),
+  })
 }
 
 /** 写入单个变更备份密文（分块 blob 格式，流式读取/校验不整文件驻留内存）。 */
@@ -108,6 +122,7 @@ export function writeChangeBackupFileAt(options: {
   provider: FileKeyProvider
   targetPath: string
   content: Buffer | string
+  writeContext?: TransactionWriteContext | null
 }): void {
   const dir = dirname(options.targetPath)
   const name = basename(options.targetPath)
@@ -115,12 +130,17 @@ export function writeChangeBackupFileAt(options: {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     // 仅在已初始化的加密存储根下使用统一分块格式；独立/遗留目录保持旧信封格式兼容。
     if (readStorageState(options.rootDir).kind === 'ok') {
-      blobStorage(options.rootDir, dir, options.provider).writeBlob(
+      blobStorage(options.rootDir, dir, options.provider, options.writeContext).writeBlob(
         name,
         typeof options.content === 'string' ? Buffer.from(options.content, 'utf8') : options.content,
       )
     } else {
-      new EncryptedStore({ dir, provider: options.provider, purpose: 'change-backups' }).writeFile(
+      new EncryptedStore({
+        dir,
+        provider: options.provider,
+        purpose: 'change-backups',
+        writeContext: options.writeContext,
+      }).writeFile(
         name,
         typeof options.content === 'string' ? Buffer.from(options.content, 'utf8') : options.content,
       )
@@ -321,11 +341,17 @@ export function createEncryptedChangeBackupStore(options: {
   rootDir: string
   configDir: string
   provider: FileKeyProvider
+  writeContext?: TransactionWriteContext | null
 }): ChangeBackupStore {
   const purpose = 'change-backups'
-  const { rootDir, configDir, provider } = options
+  const { rootDir, configDir, provider, writeContext } = options
   const storeFor = (dir: string): EncryptedStore =>
-    new EncryptedStore({ dir, provider, purpose })
+    new EncryptedStore({
+      dir,
+      provider,
+      purpose,
+      ...(writeContext ? { writeContext } : {}),
+    })
 
   const dirFor = (logicalDir: string): string => mapEncryptedDir(rootDir, configDir, logicalDir)
 
@@ -399,6 +425,7 @@ export function createEncryptedChangeBackupStore(options: {
           provider,
           targetPath: join(dir, fileName),
           content,
+          writeContext,
         })
         const path = join(dir, fileName)
         syncFile(dir, path)

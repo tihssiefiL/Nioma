@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonAtomicDurable } from './durable-fs.ts'
+import type { TransactionWriteContext } from '../transaction-write-observer.ts'
 
 /**
  * 加密业务存储的初始化状态（唯一权威来源，第十九轮）。
@@ -133,8 +134,16 @@ export function readStorageState(rootDir: string): StorageStateReadResult {
   return validateStateRecord(parsed)
 }
 
-export function writeStorageState(rootDir: string, state: StorageStateRecord): void {
-  writeJsonAtomicDurable(storageStatePath(rootDir), state)
+export function writeStorageState(
+  rootDir: string,
+  state: StorageStateRecord,
+  writeContext?: TransactionWriteContext | null,
+): void {
+  writeJsonAtomicDurable(
+    storageStatePath(rootDir),
+    state,
+    writeContext ? { writeContext } : {},
+  )
 }
 
 function nonEmptyDirEntry(dir: string, ignore: (name: string) => boolean = () => false): boolean {
@@ -207,6 +216,7 @@ export interface CreateInitialStorageStateOptions {
   rootDir: string
   installationId: string
   now?: () => number
+  writeContext?: TransactionWriteContext | null
 }
 
 /**
@@ -233,7 +243,7 @@ export function createInitialStorageState(options: CreateInitialStorageStateOpti
     createdAt: ts,
     updatedAt: ts,
   }
-  writeStorageState(options.rootDir, state)
+  writeStorageState(options.rootDir, state, options.writeContext)
   return state
 }
 
@@ -242,6 +252,7 @@ export function markProjectIndexInitialized(
   rootDir: string,
   installationId: string,
   now: () => number = Date.now,
+  writeContext?: TransactionWriteContext | null,
 ): StorageStateRecord {
   const existing = readStorageState(rootDir)
   if (existing.kind !== 'ok') {
@@ -256,7 +267,7 @@ export function markProjectIndexInitialized(
     projectIndex: { ...existing.state.projectIndex, initialized: true },
     updatedAt: now(),
   }
-  writeStorageState(rootDir, next)
+  writeStorageState(rootDir, next, writeContext)
   return next
 }
 
@@ -264,6 +275,7 @@ export function markProjectIndexInitialized(
 export function bumpStorageGeneration(
   rootDir: string,
   now: () => number = Date.now,
+  writeContext?: TransactionWriteContext | null,
 ): StorageStateRecord | null {
   const existing = readStorageState(rootDir)
   if (existing.kind !== 'ok') return null
@@ -272,7 +284,7 @@ export function bumpStorageGeneration(
     generation: existing.state.generation + 1,
     updatedAt: now(),
   }
-  writeStorageState(rootDir, next)
+  writeStorageState(rootDir, next, writeContext)
   return next
 }
 
@@ -281,6 +293,7 @@ export function markMemoryInitialized(
   rootDir: string,
   installationId: string,
   now: () => number = Date.now,
+  writeContext?: TransactionWriteContext | null,
 ): StorageStateRecord {
   const existing = readStorageState(rootDir)
   if (existing.kind !== 'ok') {
@@ -295,6 +308,6 @@ export function markMemoryInitialized(
     memory: { initialized: true, schemaVersion: 1 },
     updatedAt: now(),
   }
-  writeStorageState(rootDir, next)
+  writeStorageState(rootDir, next, writeContext)
   return next
 }

@@ -19,7 +19,10 @@ import {
   type EnvelopeContext,
 } from './envelope.ts'
 import type { DataKey, FileKeyProvider } from './key-provider.ts'
-import { notifyWriteCommitted } from '../transaction-write-observer.ts'
+import {
+  notifyWriteCommitted,
+  type TransactionWriteContext,
+} from '../transaction-write-observer.ts'
 
 /**
  * 隔离的加密文件存储原型（M9 第一阶段，不接入生产默认路径）。
@@ -43,17 +46,21 @@ export interface EncryptedStoreOptions {
   dir: string
   provider: FileKeyProvider
   purpose?: string
+  /** 仅迁移事务传入的实例级写入归属上下文。 */
+  writeContext?: TransactionWriteContext | null
 }
 
 export class EncryptedStore {
   readonly dir: string
   readonly purpose: string
   private readonly provider: FileKeyProvider
+  private readonly writeContext: TransactionWriteContext | null
 
   constructor(options: EncryptedStoreOptions) {
     this.dir = resolve(options.dir)
     this.provider = options.provider
     this.purpose = options.purpose ?? 'storage'
+    this.writeContext = options.writeContext ?? null
   }
 
   private toPath(relativePath: string): string {
@@ -81,7 +88,10 @@ export class EncryptedStore {
     const target = this.toPath(relativePath)
     // 统一走带 fsync 的原子写入：临时文件写失败/fsync 失败/rename 失败都会
     // 清理临时文件并抛错，原文件保持不变（密文临时文件也只在失败前短暂存在）。
-    writeFileAtomicDurable(target, `${JSON.stringify(envelope)}\n`, { mode: 0o600 })
+    writeFileAtomicDurable(target, `${JSON.stringify(envelope)}\n`, {
+      mode: 0o600,
+      writeContext: this.writeContext,
+    })
   }
 
   writeJson(relativePath: string, value: unknown): void {
@@ -124,7 +134,10 @@ export class EncryptedStore {
       lines.push(JSON.stringify(envelope))
     })
     const target = this.toPath(relativePath)
-    writeFileAtomicDurable(target, `${lines.join('\n')}\n`, { mode: 0o600 })
+    writeFileAtomicDurable(target, `${lines.join('\n')}\n`, {
+      mode: 0o600,
+      writeContext: this.writeContext,
+    })
   }
 
   private jsonlContext(relativePath: string, index: number): EnvelopeContext {
@@ -182,7 +195,7 @@ export class EncryptedStore {
     if (!existsSync(target)) {
       writeFileSync(target, `${JSON.stringify(JSONL_HEADER)}\n`, { encoding: 'utf8', mode: 0o600 })
       chmodSync(target, 0o600)
-      notifyWriteCommitted(target)
+      notifyWriteCommitted(target, this.writeContext)
     }
     const existing = readFileSync(target, 'utf8').split('\n').filter((line) => line.trim() !== '')
     const nextIndex = Math.max(0, existing.length - 1)
@@ -197,7 +210,7 @@ export class EncryptedStore {
         )
         withStorageWriteCoordination(target, () => {
           appendFileSync(target, `${JSON.stringify(envelope)}\n`, { encoding: 'utf8', mode: 0o600 })
-          notifyWriteCommitted(target)
+          notifyWriteCommitted(target, this.writeContext)
         })
         index += 1
       },
