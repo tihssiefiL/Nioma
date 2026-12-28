@@ -344,3 +344,109 @@ describe('WorkerService', () => {
     expect(ctx.service.verifyToken(rotated!.token)).toBeUndefined()
   })
 })
+
+describe('WorkerService 任务完成真实性（W1–W8）', () => {
+  const clean = {
+    toolFailureCount: 0,
+    unresolvedFailures: 0,
+    unresolvedTools: [],
+    unresolvedDetails: [],
+    verification: 'not-run' as const,
+  }
+
+  it('W1 运行 done 但存在未解决工具失败 → failed 而不是 completed', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    ctx.service.settleRun(
+      finished(ctx.runs[0]!, {
+        text: '全部完成',
+        outcome: {
+          ...clean,
+          toolFailureCount: 1,
+          unresolvedFailures: 1,
+          unresolvedTools: ['edit'],
+          unresolvedDetails: ['edit(a.ts): EDIT_TARGET_NOT_FOUND'],
+        },
+      }),
+    )
+    const task = ctx.service.getTask(created.id)
+    expect(task.status).toBe('failed')
+    expect(task.error).toContain('未解决')
+    expect(() => ctx.service.getResult(created.id)).toThrow()
+  })
+
+  it('W2 自动验收失败 → failed，不返回完成结果', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    ctx.service.settleRun(finished(ctx.runs[0]!, { outcome: { ...clean, verification: 'failed' } }))
+    const task = ctx.service.getTask(created.id)
+    expect(task.status).toBe('failed')
+    expect(task.error).toContain('验收')
+  })
+
+  it('W3 配置验收但未执行 → failed', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    ctx.service.settleRun(
+      finished(ctx.runs[0]!, { outcome: { ...clean, verificationConfigured: true } as never }),
+    )
+    const task = ctx.service.getTask(created.id)
+    expect(task.status).toBe('failed')
+    expect(task.error).toContain('验收')
+  })
+
+  it('W4 模型输出为空 → failed', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    ctx.service.settleRun(finished(ctx.runs[0]!, { text: '  ', outcome: clean }))
+    expect(ctx.service.getTask(created.id).status).toBe('failed')
+  })
+
+  it('W5 用户停止事件 → cancelled 而非 completed/failed 混淆', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    ctx.service.settleRun(finished(ctx.runs[0]!, { status: 'stopped', text: '' }))
+    const task = ctx.service.getTask(created.id)
+    expect(task.status).toBe('cancelled')
+    expect(task.error).toContain('停止')
+  })
+
+  it('W6 重复 run.finished 不会重复结算或改写已完成任务', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    const event = finished(ctx.runs[0]!, { outcome: clean })
+    ctx.service.settleRun(event)
+    const first = ctx.service.getTask(created.id)
+    expect(first.status).toBe('completed')
+    ctx.service.settleRun({ ...event, status: 'failed', text: '重复失败事件' })
+    const second = ctx.service.getTask(created.id)
+    expect(second.status).toBe('completed')
+    expect(second.result?.summary).toBe(first.result?.summary)
+  })
+
+  it('W7 正常完成时结果附带结构化交付判定', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    ctx.service.settleRun(
+      finished(ctx.runs[0]!, {
+        text: '实现完成',
+        outcome: { ...clean, verification: 'passed' },
+      }),
+    )
+    const task = ctx.service.getTask(created.id)
+    expect(task.status).toBe('completed')
+    expect(task.result?.delivery).toMatchObject({
+      kind: 'completed',
+      succeeded: true,
+      verified: true,
+      verification: 'passed',
+    })
+  })
+})

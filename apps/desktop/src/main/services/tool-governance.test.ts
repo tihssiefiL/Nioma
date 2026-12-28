@@ -659,3 +659,45 @@ it('在完整工具链中保留动态计划提醒，包括超长输出落盘和�
   expect(text).toContain('计划进度 0/1')
   expect(text).toContain('task_set_status')
 })
+
+describe('用户拒绝授权后的同一轮重复请求治理（第十五轮）', () => {
+  it('同一调用被拒绝后，同一轮内重复请求不再执行也不再触发授权', async () => {
+    const guard = createToolGuard()
+    let executions = 0
+    const base = fakeTool('bash', 'APPROVAL_REJECTED: 用户拒绝')
+    const guarded = guard({
+      ...base,
+      execute: async () => {
+        executions += 1
+        return {
+          content: [{ type: 'text' as const, text: 'APPROVAL_REJECTED: 用户拒绝' }],
+          details: { marker: 'denied' },
+          isError: true,
+        }
+      },
+    })
+    await call(guarded, 'u1', { q: 'rm -rf /' })
+    const second = await call(guarded, 'u2', { q: 'rm -rf /' })
+    expect(executions).toBe(1)
+    expect(extractText(second.content)).toContain('不会再次请求同一授权')
+    await call(guarded, 'u3', { q: 'pwd' })
+    expect(executions).toBe(2)
+  })
+
+  it('审批拒绝抛出错误时同样短路，且不接受参数变更后的等价绕过', async () => {
+    const guard = createToolGuard()
+    let executions = 0
+    const guarded = guard({
+      ...fakeTool('bash', ''),
+      execute: async () => {
+        executions += 1
+        throw new Error('APPROVAL_REJECTED: 用户拒绝')
+      },
+    })
+    await expect(call(guarded, 't1', { q: 'same' })).rejects.toThrow('APPROVAL_REJECTED')
+    await expect(call(guarded, 't2', { q: 'same' })).rejects.toThrow('不会再次请求同一授权')
+    expect(executions).toBe(1)
+    await expect(call(guarded, 't3', { q: 'other' })).rejects.toThrow('APPROVAL_REJECTED')
+    expect(executions).toBe(2)
+  })
+})

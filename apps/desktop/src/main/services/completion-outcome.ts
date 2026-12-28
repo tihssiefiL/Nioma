@@ -23,7 +23,10 @@
 
 import { homedir } from 'node:os'
 import { isAbsolute, resolve } from 'node:path'
+import type { TurnOutcomeSummary } from '@nioma/protocol'
 import { describeToolFailureRecovery } from './tool-recovery'
+
+export type { TurnOutcomeSummary } from '@nioma/protocol'
 
 export interface OutcomeStepLike {
   name: string
@@ -37,18 +40,7 @@ export interface OutcomeProbe {
   readFile?: (path: string) => string | null
 }
 
-export interface TurnOutcomeSummary {
-  /** 本轮失败工具调用总数。 */
-  toolFailureCount: number
-  /** 尚未被后续成功操作解决的失败数。 */
-  unresolvedFailures: number
-  /** 未解决失败的工具名（去重，按出现顺序）。 */
-  unresolvedTools: string[]
-  /** 未解决失败的可操作摘要（最多 3 条，供最终结果与评测核对）。 */
-  unresolvedDetails: string[]
-  /** 本轮验收/测试命令是否运行及结果（仅指宿主自动验收，不含模型自行执行的测试）。 */
-  verification: 'passed' | 'failed' | 'not-run' | 'cancelled' | 'incomplete' | 'unavailable'
-}
+
 
 const PATH_TOOLS = new Set(['read', 'edit', 'write'])
 const COMMAND_TOOLS = new Set(['bash', 'shell_run', '自动验收'])
@@ -310,7 +302,41 @@ function hasRecoveryEvidence(
         return false
       }
       if (!last.pairs) return false
-      return editIntentCovered(intent, last.pairs)
+      if (editIntentCovered(intent, last.pairs)) return true
+      // 重新读取后的修正：edit 因旧 oldText 失效失败 → 模型成功 read 同一文件重新
+      // 获取最新内容 → 后续成功 edit 写入了相同的 newText（内容已变化，oldText 自然
+      // 会不同）。要求 read 发生在最后一次同文件修改之前，且删除类（newText 为空）
+      // 仍按严格 oldText 匹配，避免把无关修改误判为恢复。
+      let lastMutationIndex = -1
+      for (let i = 0; i < later.length; i += 1) {
+        const step = later[i]!
+        if (step.status !== 'ok') continue
+        if (step.name !== 'edit' && step.name !== 'write') continue
+        const stepPath = pathOf(step.input, cwd)
+        if (stepPath?.path === target.path) lastMutationIndex = i
+      }
+      if (lastMutationIndex <= 0) return false
+      const refreshed = later
+        .slice(0, lastMutationIndex)
+        .some(
+          (step) =>
+            step.name === 'read' &&
+            step.status === 'ok' &&
+            pathOf(step.input, cwd)?.path === target.path,
+        )
+      if (!refreshed) return false
+      const used = new Set<number>()
+      for (const pair of intent) {
+        const index = last.pairs.findIndex((candidate, candidateIndex) => {
+          if (used.has(candidateIndex)) return false
+          return pair.newText.length > 0
+            ? candidate.newText === pair.newText
+            : editPairCovers(pair, candidate)
+        })
+        if (index < 0) return false
+        used.add(index)
+      }
+      return true
     }
 
     // write：目标 = 最终内容与期望内容完全一致。
@@ -335,6 +361,8 @@ export function summarizeTurnOutcome(
   steps: readonly OutcomeStepLike[],
   options: {
     verification?: TurnOutcomeSummary['verification']
+    /** 本轮是否配置了自动验收命令（区分未配置与配置未执行）。 */
+    verificationConfigured?: boolean
     probe?: OutcomeProbe
     /** 任务工作目录（项目根 / 授权根）；相对路径基于它解析，缺省 '.' 仅用于兼容旧调用。 */
     cwd?: string
@@ -372,6 +400,9 @@ export function summarizeTurnOutcome(
     unresolvedTools: [...new Set(unresolved.map((item) => item.name))],
     unresolvedDetails: unresolved.slice(0, 3).map((item) => item.detail),
     verification: options.verification ?? 'not-run',
+    ...(options.verificationConfigured !== undefined
+      ? { verificationConfigured: options.verificationConfigured }
+      : {}),
   }
 }
 

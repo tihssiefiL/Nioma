@@ -212,6 +212,9 @@ export interface WorkerTaskResult {
   verification: WorkerVerificationCheck[]
   durationSeconds: number
   usage?: { inputTokens?: number; outputTokens?: number }
+  /** 本轮结构化完成证据与统一交付判定（第十五轮）。 */
+  delivery?: import('./task-result').TaskResult
+  outcome?: import('./runtime').TurnOutcomeSummary
 }
 
 export interface WorkerAwaitingApproval {

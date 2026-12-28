@@ -10,7 +10,7 @@
  * - 延迟由 Mock Provider 注入固定时延，仅用于观察并行区间是否重叠，不代表真实模型速度。
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as pi from '@earendil-works/pi-coding-agent'
@@ -589,7 +589,9 @@ export class OfflineDelegationRuntime implements DelegationRuntime {
 
 /** 供 L2 场景创建隔离项目/会话的轻量辅助。 */
 export function makeTempProject(files: Record<string, string>): string {
-  const dir = mkdtempSync(join(tmpdir(), 'nioma-r10-multi-'))
+  // macOS 上 /var 是指向 /private/var 的软链接：项目授权根已规范化为 real path，
+  // 夹具 cwd 必须使用同一真实路径，否则写工具的字面授权检查会把临时项目判成越界。
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nioma-r10-multi-')))
   for (const [relative, content] of Object.entries(files)) {
     const full = join(dir, relative)
     mkdirSync(join(full, '..'), { recursive: true })

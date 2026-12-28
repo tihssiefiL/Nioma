@@ -3220,7 +3220,13 @@ const MessageArticle = memo(function MessageArticle({
         />
         <TurnDeliverables deliverables={message.deliverables} changes={message.changes ?? []} />
         {message.role === 'assistant' && message.outcome ? (
-          <TurnOutcomeBadge outcome={message.outcome} />
+          <TurnOutcomeBadge
+            outcome={message.outcome}
+            status={message.status}
+            text={message.text}
+            changes={message.changes}
+            deliverables={message.deliverables}
+          />
         ) : null}
         {message.role === 'assistant' && message.delegation ? (
           <TurnDelegationSummary summary={message.delegation} />

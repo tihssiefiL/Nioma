@@ -2,7 +2,7 @@ import { flushSync } from 'react-dom'
 import { settleLibraryRun } from './lib/library-run-tracker'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
-import { sessionScopeOf, type ChannelPublic, type SelectionRestore } from '@nioma/protocol'
+import { resolveTaskResult, sessionScopeOf, type ChannelPublic, type SelectionRestore } from '@nioma/protocol'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from './atoms/session-atoms'
 import { activeProjectIdAtom, projectsAtom } from './atoms/project-atoms'
 import { selectionMemoryAtom } from './atoms/selection-atoms'
@@ -353,13 +353,22 @@ export function App(): React.JSX.Element {
           }, 250)
         }
         // 任务库发起的执行在这一轮结束时回写结果（与业务完成勾选无关）。
+        // 第十五轮：统一用结构化结果判定，运行结束但任务未成功时不能写为已结束。
+        const taskResult = resolveTaskResult({
+          status: event.status,
+          ...(event.outcome ? { outcome: event.outcome } : {}),
+          text: event.text ?? '',
+          changes: event.changes ?? [],
+          ...(event.deliverables ? { deliverables: event.deliverables } : {}),
+        })
         void settleLibraryRun({
           sessionId: event.sessionId,
           runId: event.runId,
           status: event.status === 'running' ? 'done' : event.status,
+          result: taskResult,
         })
         if (event.status === 'done' || event.status === 'failed' || event.status === 'stopped') {
-          notifyTaskCue(event.status)
+          notifyTaskCue(event.status === 'done' && !taskResult.succeeded ? 'failed' : event.status)
         }
         // Unread means "finished where the user cannot see it": another
         // session, an unfocused window, or the settings page covering the

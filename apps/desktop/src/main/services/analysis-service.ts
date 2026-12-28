@@ -1638,10 +1638,26 @@ export class AnalysisService {
       if (!outcome) {
         return { ...task, status: 'failed', reason: '没有拿到这个任务的执行结果', updatedAt: settledAt }
       }
-      const reason = outcome.status === 'done' ? outcome.output : outcome.diagnostic || outcome.output
+      // 第十五轮：运行终态 done 不等于任务成功；交付验收为失败/部分/冲突/阻塞
+      // 时必须按失败落库，不能只看 outcome.status。
+      const deliveryStatus = outcome.delivery?.status
+      const deliveryBlocked =
+        deliveryStatus === 'failed' ||
+        deliveryStatus === 'partial' ||
+        deliveryStatus === 'cancelled' ||
+        deliveryStatus === 'timeout' ||
+        deliveryStatus === 'blocked' ||
+        deliveryStatus === 'conflict'
+      const succeeded = outcome.status === 'done' && !deliveryBlocked
+      const reason = succeeded
+        ? outcome.output
+        : outcome.delivery?.failures.join('；') ||
+          outcome.delivery?.note ||
+          outcome.diagnostic ||
+          outcome.output
       return {
         ...task,
-        status: outcome.status === 'done' ? 'succeeded' : 'failed',
+        status: succeeded ? 'succeeded' : 'failed',
         childSessionId: outcome.childSessionId || task.childSessionId,
         ...(reason ? { reason: trimReason(reason) } : {}),
         updatedAt: settledAt,

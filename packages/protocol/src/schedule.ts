@@ -43,6 +43,10 @@ export interface ScheduleRun {
   note?: string
   sessionId?: string
   runId?: string
+  /** 本轮任务交付结果类别（第十五轮）；旧记录缺省。 */
+  resultKind?: import('./task-result').TaskResultKind
+  /** 本轮结构化结果摘要（第十五轮）；用于历史恢复后的结果核对。 */
+  outcome?: import('./runtime').TurnOutcomeSummary
 }
 
 /** “立即运行”的真实结果：区分已启动、已跳过和启动失败。 */

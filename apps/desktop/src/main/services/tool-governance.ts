@@ -132,11 +132,28 @@ export function createToolGuard(
   let lastFailedOutcome: { kind: 'result'; result: Awaited<ReturnType<Execute>> } | { kind: 'throw'; message: string } | null = null
   let lastSucceededKey: string | null = null
   let lastSucceededResult: Awaited<ReturnType<Execute>> | null = null
+  // 用户/审批明确拒绝过的调用：同一轮内不再执行，也不再重复弹同一授权。
+  // 参数/目标不同的调用不受影响；新一轮 guard 重建后失效（用户可重新决定）。
+  const deniedOutcomes = new Map<
+    string,
+    | { kind: 'result'; result: Awaited<ReturnType<Execute>> }
+    | { kind: 'throw'; message: string }
+  >()
+  const DENIED_PATTERN = /(?:APPROVAL_REJECTED|审批被拒绝|用户拒绝|方案被拒绝)/i
 
   return (tool) => {
     const execute: Execute = async (toolCallId, args, signal, onUpdate, ctx) => {
       const key = `${tool.name}:${JSON.stringify(args ?? {})}`
       const mutating = tool.name === 'edit' || tool.name === 'write'
+
+      const denied = deniedOutcomes.get(key)
+      if (denied) {
+        const reminder =
+          `\n\n[系统提醒] 该调用（${tool.name}）已被用户/审批明确拒绝，同一轮内不会再次请求同一授权，已跳过重复执行。` +
+          '请停止原样重试或换等价方式绕过；向用户说明阻塞，或询问是否调整要求。'
+        if (denied.kind === 'throw') throw new Error(`${denied.message}${reminder}`)
+        return appendContent(denied.result, reminder)
+      }
 
       // 1) 同一调用连续失败达到上限后短路：不再重复执行，返回上一份失败结果 + 提醒。
       if (lastCallKey === key && consecutiveFailures >= REPEAT_LIMIT && lastFailedOutcome) {
@@ -170,6 +187,7 @@ export function createToolGuard(
         lastSucceededKey = null
         lastSucceededResult = null
         lastCallKey = key
+        if (DENIED_PATTERN.test(rawMessage)) deniedOutcomes.set(key, { kind: 'throw', message: rawMessage })
         let message = `${rawMessage}${recoveryHintText(tool.name, rawMessage)}`
         if (consecutiveFailures >= REPEAT_LIMIT) {
           message +=
@@ -185,6 +203,9 @@ export function createToolGuard(
         lastFailedOutcome = { kind: 'result', result }
         lastSucceededKey = null
         lastSucceededResult = null
+        if (DENIED_PATTERN.test(extractText(result.content))) {
+          deniedOutcomes.set(key, { kind: 'result', result })
+        }
       } else {
         consecutiveFailures = 0
         lastFailedOutcome = null

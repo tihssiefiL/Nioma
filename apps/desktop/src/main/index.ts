@@ -2,7 +2,7 @@ import './bootstrap'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
-import { AGENT_IPC, AGENT_PUSH, IPC, describeError, pickChannelModel, providerRequiresKey } from '@nioma/protocol'
+import { AGENT_IPC, AGENT_PUSH, IPC, describeError, pickChannelModel, providerRequiresKey, resolveTaskResult } from '@nioma/protocol'
 import {
   ANALYSIS_PUSH,
   DEFAULT_SHORTCUTS,
@@ -134,6 +134,8 @@ import { ProjectWatcher } from './services/project-watcher'
 import { isWorkspacePending } from './services/workspace-authorization'
 import { MemoryStore } from './services/memory-store'
 import { MemoryTurnScopes } from './services/memory-turn-policy'
+import { RunFinishGuard } from './services/run-finish-guard'
+import { buildRuntimeCrashEvents } from './services/runtime-crash'
 import { createMemoryHostHandler } from './services/memory-host'
 import { viewerOfSession } from './services/memory-scope'
 import { SkillStore } from './services/skill-store'
@@ -655,8 +657,6 @@ app.whenReady().then(() => {
   // 用户限定的最大写入范围；模型工具（含子 Agent）不能越过，轮次结束 / 取消 / 停止 /
   // 运行时崩溃 / 会话删除即清理。查询返回显式状态：显式 runId 失效绝不放宽。
   const memoryTurnScopes = new MemoryTurnScopes()
-  // 运行时进程异常退出：它上面所有运行都不再可信，全部记录作废（之后一律 invalid）。
-  runtime.onExit(() => memoryTurnScopes.clearAll())
   // 内置技能随应用分发：打包后在 resources/skills，开发时在仓库 resources/skills。
   // 目录只读；首批内置内容 P2 定，机制先就位。
   const builtinSkillsDir = resolveBuiltinSkillsDir(app.getAppPath(), app.isPackaged, process.resourcesPath)
@@ -1127,6 +1127,8 @@ app.whenReady().then(() => {
     return shellHistory.get(sessionId)
   })
   const runSessions = new Map<string, string>()
+  // 同一 runId 的终态事件只消费一次：重复 run.finished 不得重复写会话/用量/任务状态。
+  const runFinishGuard = new RunFinishGuard()
   // 每次 run 的归因信息：渠道/模型/来源在启动时确定，run.finished 写账本时使用。
   const runUsageMeta = new Map<
     string,
@@ -1787,7 +1789,9 @@ app.whenReady().then(() => {
       }
     }
   })
-  runtime.onEvent((event) => {
+  const handleRuntimeEvent = (event: RuntimeEvent): void => {
+    // 重复到达的 run.finished（重连补发/异常重放）直接丢弃：首次已经完整结算。
+    if (event.type === 'run.finished' && !runFinishGuard.markFinished(event.runId)) return
     // 执行记录只用于展示：不进轮询队列，直接推给渲染层并写入本会话的落盘记录。
     if (event.type === 'shell.command.start') {
       const started = shellHistory.begin(event.sessionId, {
@@ -1889,8 +1893,23 @@ app.whenReady().then(() => {
       if (sessionId) sessionDirGrants.expireTurn(sessionId, event.runId)
       // Unknown runs have no session to attribute. 'default' is deletable
       // now, so dropping the turn-end beats writing into a phantom log.
+      // 统一任务结果判定：生命周期 status 保持原值，交付是否成功由结构化结果决定。
+      const lifecycleStatus = event.status === 'done' ? 'done' : event.status === 'stopped' ? 'stopped' : 'failed'
+      const delivery = resolveTaskResult({
+        status: lifecycleStatus,
+        ...(event.outcome ? { outcome: event.outcome } : {}),
+        text: event.text ?? '',
+        changes: event.changes ?? [],
+        ...(event.deliverables ? { deliverables: event.deliverables } : {}),
+      })
       // 定时任务的那一轮也要结算，否则记录会永远停在“运行中”。
-      scheduler.settle(event.runId, event.status === 'done', undefined, event.text)
+      scheduler.settle(event.runId, event.status === 'done', undefined, event.text, {
+        status: lifecycleStatus,
+        ...(event.outcome ? { outcome: event.outcome } : {}),
+        ...(event.changes ? { changes: event.changes } : {}),
+        ...(event.deliverables ? { deliverables: event.deliverables } : {}),
+        result: delivery,
+      })
       // 外部接管任务：同一处结算，把结果写回任务记录并调度下一个排队任务。
       workerService?.settleRun(event)
 
@@ -1950,8 +1969,11 @@ app.whenReady().then(() => {
           })
         }
         if (session) lastRemoteRuns.set(sessionId, event.runId)
-        // 运行中追加：本轮结束后按结果决定是否派发队列里的下一条（失败/停止即暂停）。
-        turnQueue?.onRunFinished(sessionId, turnStatus)
+        // 运行中追加：本轮结束后按结果决定是否派发队列里的下一条（失败/停止/未真实完成即暂停）。
+        turnQueue?.onRunFinished(
+          sessionId,
+          event.status === 'done' && !delivery.succeeded ? delivery.kind : turnStatus,
+        )
         sessionLog.appendTurnEnd(sessionId, {
           id: event.runId,
           text: event.text ?? '',
@@ -1973,7 +1995,8 @@ app.whenReady().then(() => {
         })
       }
     }
-  })
+  }
+  runtime.onEvent(handleRuntimeEvent)
   // `#专家` 单轮引用：派一个只读子会话拿建议；它不改文件，实施仍由主 Agent 做。
   let expertAdviceSeq = 0
   const consultExpert = async (input: {
@@ -2339,6 +2362,25 @@ app.whenReady().then(() => {
     },
   )
   app.on('will-quit', () => scheduler.stop())
+
+  // 第十五轮：utilityProcess 异常退出时，为所有活跃 run 合成 failed 终态并走同一
+  // 结算链路（会话日志/用量/调度历史/Worker/委托批次），再清理排队子任务占用。
+  // 否则这些 run 会长期停在「运行中」，直到重启或超时。
+  runtime.onExit((activeRuns) => {
+    memoryTurnScopes.clearAll()
+    try {
+      const seen = new Set(activeRuns.map((ref) => ref.runId))
+      const merged = [...activeRuns]
+      for (const [runId, sessionId] of runSessions) {
+        if (seen.has(runId)) continue
+        seen.add(runId)
+        merged.push({ runId, sessionId })
+      }
+      for (const event of buildRuntimeCrashEvents(merged)) handleRuntimeEvent(event)
+    } finally {
+      delegation.resetRuntimeState()
+    }
+  })
 
   // 第二十五轮：真实 Electron utilityProcess 后台备份/恢复任务。
   // 正式环境（打包后或非 isolated-test）不注册任何任务执行入口。

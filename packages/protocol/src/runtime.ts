@@ -524,6 +524,11 @@ export interface TurnOutcomeSummary {
   unresolvedDetails: string[]
   /** 本轮验收 / 测试是否实际运行及结果。 */
   verification: 'passed' | 'failed' | 'not-run' | 'cancelled' | 'incomplete' | 'unavailable'
+  /**
+   * 本轮是否配置了自动验收命令。用于区分「未配置验收」与「配置了但没有执行」；
+   * 缺省表示旧数据/未配置，不能据此声称已验收。
+   */
+  verificationConfigured?: boolean
 }
 
 export function createRuntimeRequest<M extends RuntimeMethod>(

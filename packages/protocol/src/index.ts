@@ -645,6 +645,14 @@ export type {
   TimelineStoredDetail,
 } from './timeline'
 export type {
+  TaskResult,
+  TaskResultChangeLike,
+  TaskResultInput,
+  TaskResultKind,
+  TaskResultLifecycle,
+} from './task-result'
+export { resolveTaskResult, taskResultLabel, TASK_RESULT_LABELS } from './task-result'
+export type {
   ContextUsage,
   RuntimeEvent,
   RuntimeEventPollResult,

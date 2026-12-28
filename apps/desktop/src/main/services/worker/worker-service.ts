@@ -2,11 +2,13 @@ import {
   WORKER_MESSAGE_LIMIT,
   describeError,
   isTerminalWorkerStatus,
+  resolveTaskResult,
   isWorkerClientKind,
   validateWorkerTaskInput,
   type ChangedFile,
   type RuntimeEvent,
   type RuntimePayloadMap,
+  type TaskResult,
   type ToolStep,
   type WorkerAccessEntry,
   type WorkerClient,
@@ -104,6 +106,7 @@ export function buildWorkerResult(
   event: Extract<RuntimeEvent, { type: 'run.finished' }>,
   task: WorkerTask,
   finishedAt: number,
+  delivery?: TaskResult,
 ): WorkerTaskResult {
   const summary = (event.text ?? '').trim().slice(0, MAX_SUMMARY_CHARS)
   const changedFiles = (event.changes ?? [])
@@ -120,6 +123,8 @@ export function buildWorkerResult(
     changedFiles,
     verification: extractVerification(event.steps),
     durationSeconds: Math.round(durationMs / 1000),
+    ...(delivery ? { delivery } : {}),
+    ...(event.outcome ? { outcome: event.outcome } : {}),
     ...(event.usage
       ? {
           usage: {
@@ -422,9 +427,21 @@ export class WorkerService {
       this.emitChanged()
       return true
     }
+    // 每个 runId 只结算一次：重复 run.finished 不能改写已完成/已失败任务。
+    if (task.status === 'completed' || task.status === 'failed') return true
     const finishedAt = this.now()
-    if (event.status === 'done') {
-      const result = buildWorkerResult(event, task, finishedAt)
+    const lifecycle =
+      event.status === 'done' ? 'done' : event.status === 'stopped' ? 'stopped' : 'failed'
+    const delivery = resolveTaskResult({
+      status: lifecycle,
+      ...(event.outcome ? { outcome: event.outcome } : {}),
+      text: event.text ?? '',
+      ...(event.changes ? { changes: event.changes } : {}),
+      ...(event.deliverables ? { deliverables: event.deliverables } : {}),
+      ...(event.status === 'failed' && event.text ? { failureReason: event.text } : {}),
+    })
+    if (lifecycle === 'done' && delivery.succeeded) {
+      const result = buildWorkerResult(event, task, finishedAt, delivery)
       const nextAttempt = task.attempt + 1
       const hasPendingRework = task.messages.some((message) => message.attempt >= nextAttempt)
       if (hasPendingRework) {
@@ -449,11 +466,13 @@ export class WorkerService {
       }
     } else {
       const note =
-        event.status === 'stopped'
+        lifecycle === 'stopped'
           ? '运行已被停止'
-          : (event.text ?? '').trim().slice(0, 500) || '运行失败'
+          : lifecycle === 'done'
+            ? delivery.reason
+            : (event.text ?? '').trim().slice(0, 500) || '运行失败'
       this.deps.tasks.update(task.id, {
-        status: 'failed',
+        status: lifecycle === 'stopped' ? 'cancelled' : 'failed',
         finishedAt,
         error: note,
         awaitingApproval: undefined,

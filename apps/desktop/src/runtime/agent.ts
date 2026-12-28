@@ -1552,6 +1552,11 @@ async function runAgent(
     let started: number | undefined
     let first: number | undefined
     const toolArgsById = new Map<string, unknown>()
+    // 结果汇总需要的原始工具参数（step.input 为界面/日志做了 compact，会丢失
+    // edit 的 oldText/newText、write 的 content、bash 的 cwd 等恢复证据；
+    // 这里只在进程内保留到本轮结束用于 summarizeTurnOutcome，不进入日志/事件）。
+    const outcomeArgsById = new Map<string, unknown>()
+    const outcomeInputTools = new Set(['edit', 'write', 'read', 'bash', 'shell_run'])
     unsubscribe = session.subscribe((event) => {
       if (event.type === 'message_end') {
         const message = event.message
@@ -1760,6 +1765,9 @@ async function runAgent(
         }
         steps.set(step.id, step)
         toolArgsById.set(event.toolCallId, event.args)
+        if (outcomeInputTools.has(event.toolName)) {
+          outcomeArgsById.set(event.toolCallId, event.args)
+        }
         timeline?.toolStart(event.toolCallId, event.toolName, event.args, Date.now())
         emit({ kind: 'event', type: 'run.tool', runId, sessionId, step })
         return
@@ -1942,7 +1950,10 @@ async function runAgent(
     })
     // 结果汇总只使用「授权受限 + 任务 cwd 解析」的异步快照：未授权路径不会被读取，
     // 结果汇总阶段不再产生任何直接文件 I/O（见 file-evidence.ts）。
-    const outcomeSteps = [...steps.values()]
+    const outcomeSteps = [...steps.values()].map((step) => {
+      const rawInput = outcomeArgsById.get(step.id)
+      return rawInput !== undefined ? { ...step, input: rawInput } : step
+    })
     const outcomeCwd = options.grants[0]?.root ?? '.'
     const evidenceSnapshot = await createAuthorizedEvidenceSnapshot({
       grants: readGrants,
@@ -1951,6 +1962,7 @@ async function runAgent(
     })
     const turnOutcome = summarizeTurnOutcome(outcomeSteps, {
       verification: verificationOutcome,
+      verificationConfigured: configuredVerification,
       cwd: outcomeCwd,
       probe: evidenceSnapshot.probe,
     })

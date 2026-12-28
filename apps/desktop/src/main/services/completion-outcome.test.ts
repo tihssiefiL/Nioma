@@ -507,3 +507,67 @@ describe('summarizeTurnOutcome（操作目标与恢复证据）', () => {
     expect(summarizeTurnOutcome(steps, { probe: emptyProbe }).unresolvedFailures).toBe(1)
   })
 })
+
+describe('召回配置透传（第十五轮）', () => {
+  it('透传 verificationConfigured，用于区分未配置验收与配置但未执行', () => {
+    const outcome = summarizeTurnOutcome([], { verification: 'not-run', verificationConfigured: true })
+    expect(outcome.verificationConfigured).toBe(true)
+    const defaulted = summarizeTurnOutcome([])
+    expect(defaulted.verificationConfigured).toBeUndefined()
+  })
+})
+
+describe('重新读取后的编辑恢复证据（第十五轮）', () => {
+  it('外部修改导致 oldText 失效 → read 最新内容 → 同目标 newText 编辑成功，视为恢复', () => {
+    const outcome = summarizeTurnOutcome([
+      {
+        name: 'edit',
+        status: 'error',
+        input: { path: 'a.txt', edits: [{ oldText: 'beta\n', newText: 'beta2\n' }] },
+        output: 'EDIT_TARGET_NOT_FOUND',
+      },
+      { name: 'read', status: 'ok', input: { path: 'a.txt' } },
+      {
+        name: 'edit',
+        status: 'ok',
+        input: { path: 'a.txt', edits: [{ oldText: 'beta-changed\n', newText: 'beta2\n' }] },
+      },
+    ])
+    expect(outcome.unresolvedFailures).toBe(0)
+  })
+
+  it('没有重新读取时，oldText 不同但仍写相同 newText 不算恢复', () => {
+    const outcome = summarizeTurnOutcome([
+      {
+        name: 'edit',
+        status: 'error',
+        input: { path: 'a.txt', edits: [{ oldText: 'beta\n', newText: 'beta2\n' }] },
+        output: 'EDIT_TARGET_NOT_FOUND',
+      },
+      {
+        name: 'edit',
+        status: 'ok',
+        input: { path: 'a.txt', edits: [{ oldText: 'other\n', newText: 'beta2\n' }] },
+      },
+    ])
+    expect(outcome.unresolvedFailures).toBe(1)
+  })
+
+  it('重新读取后写入不同 newText 仍不算恢复', () => {
+    const outcome = summarizeTurnOutcome([
+      {
+        name: 'edit',
+        status: 'error',
+        input: { path: 'a.txt', edits: [{ oldText: 'beta\n', newText: 'beta2\n' }] },
+        output: 'EDIT_TARGET_NOT_FOUND',
+      },
+      { name: 'read', status: 'ok', input: { path: 'a.txt' } },
+      {
+        name: 'edit',
+        status: 'ok',
+        input: { path: 'a.txt', edits: [{ oldText: 'other\n', newText: 'unrelated\n' }] },
+      },
+    ])
+    expect(outcome.unresolvedFailures).toBe(1)
+  })
+})

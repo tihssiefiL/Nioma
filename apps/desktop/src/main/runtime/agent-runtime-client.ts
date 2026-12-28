@@ -37,7 +37,7 @@ export class AgentRuntimeClient {
   private executionRecordHandler: ((message: RuntimeExecutionRecordMessage) => void) | null = null
   private executionRecordPolicy: (() => ExecutionCapturePolicy | undefined) | null = null
   private hostHandler: ((request: HostRequest) => Promise<unknown>) | null = null
-  private exitHandler: (() => void) | null = null
+  private exitHandler: ((activeRuns: Array<{ runId: string; sessionId: string }>) => void) | null = null
   /** Runs in flight, so a stop can target one conversation instead of "last". */
   private readonly runSessions = new Map<string, string>()
   private readonly sessionRuns = new Map<string, string>()
@@ -69,7 +69,7 @@ export class AgentRuntimeClient {
    * 运行级状态（如运行级记忆写入上限），避免旧 runId 仍被当作有效。
    * 正常运行结束不走这里（由 run.finished 逐轮清理）。
    */
-  onExit(handler: () => void): void {
+  onExit(handler: (activeRuns: Array<{ runId: string; sessionId: string }>) => void): void {
     this.exitHandler = handler
   }
 
@@ -353,13 +353,21 @@ export class AgentRuntimeClient {
     if (code !== 0) {
       console.error(`[AgentRuntime] exited with code ${code}`)
     }
+    // 进程异常退出时，仍在途的 run 不会再有 run.finished：把活跃 run 列表交给
+    // 主进程合成失败终态并清理会话/调度/Worker/子 Agent 状态。
+    const activeRuns = [...this.runSessions.entries()].map(([runId, sessionId]) => ({
+      runId,
+      sessionId,
+    }))
     this.cleanup()
-    this.exitHandler?.()
+    this.exitHandler?.(activeRuns)
   }
 
   private cleanup(): void {
     this.child = null
     this.port = null
+    this.runSessions.clear()
+    this.sessionRuns.clear()
 
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer)

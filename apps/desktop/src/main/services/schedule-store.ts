@@ -8,6 +8,8 @@ import {
   type Schedule,
   type ScheduleInput,
   type ScheduleRun,
+  type TaskResultKind,
+  type TurnOutcomeSummary,
 } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
 
@@ -221,7 +223,13 @@ export class ScheduleStore {
     }))
   }
 
-  settleRun(runId: string, status: 'done' | 'failed', note?: string, now = Date.now()): void {
+  settleRun(
+    runId: string,
+    status: 'done' | 'failed',
+    note?: string,
+    now = Date.now(),
+    extra: { resultKind?: TaskResultKind; outcome?: TurnOutcomeSummary } = {},
+  ): void {
     this.ensureUsable()
     let touched = false
     this.items = this.items.map((item) => {
@@ -234,6 +242,8 @@ export class ScheduleStore {
         status,
         finishedAt: now,
         ...(note ? { note } : {}),
+        ...(extra.resultKind ? { resultKind: extra.resultKind } : {}),
+        ...(extra.outcome ? { outcome: extra.outcome } : {}),
       }
       return { ...item, history }
     })

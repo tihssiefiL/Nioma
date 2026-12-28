@@ -1,4 +1,14 @@
-import { nextRunAt, type Schedule, type ScheduleRun, type ScheduleRunNowResult } from '@nioma/protocol'
+import {
+  nextRunAt,
+  resolveTaskResult,
+  type Schedule,
+  type ScheduleRun,
+  type ScheduleRunNowResult,
+  type TaskResult,
+  type TaskResultChangeLike,
+  type TurnDeliverable,
+  type TurnOutcomeSummary,
+} from '@nioma/protocol'
 import type { ScheduleStore } from './schedule-store'
 
 export interface SchedulerDeps {
@@ -123,11 +133,53 @@ export class Scheduler {
     }
   }
 
-  /** 运行结束后结算记录；由主进程在收到 run.finished 时调用。 */
-  settle(runId: string, ok: boolean, note?: string, text = ''): void {
+  /**
+   * 运行结束后结算记录；由主进程在收到 run.finished 时调用。
+   *
+   * 第十五轮：不再仅凭 ok/生命周期 done 判定任务完成，统一通过 resolveTaskResult
+   * 消费结构化 outcome / 交付物对账结果；旧调用不传 details 时仍保持二元语义兼容。
+   */
+  settle(
+    runId: string,
+    ok: boolean,
+    note?: string,
+    text = '',
+    details: {
+      status?: 'done' | 'stopped' | 'failed'
+      outcome?: TurnOutcomeSummary
+      changes?: readonly TaskResultChangeLike[]
+      deliverables?: readonly TurnDeliverable[]
+      /** 调用方已计算的统一结果，优先使用。 */
+      result?: TaskResult
+    } = {},
+  ): void {
     const pending = this.exports.get(runId)
     this.exports.delete(runId)
     try {
+      const lifecycleStatus = details.status ?? (ok ? 'done' : 'failed')
+      // 旧调用（测试 / 老入口）没有结构化 details 时保持二元语义兼容；
+      // 生产链路（main/index.ts）总会传入 result 或 outcome。
+      const hasStructured =
+        details.result !== undefined ||
+        details.status !== undefined ||
+        details.outcome !== undefined ||
+        details.changes !== undefined ||
+        details.deliverables !== undefined
+      const result = hasStructured
+        ? (details.result ??
+          resolveTaskResult({
+            status: lifecycleStatus,
+            ...(details.outcome ? { outcome: details.outcome } : {}),
+            text,
+            ...(details.changes ? { changes: details.changes } : {}),
+            ...(details.deliverables ? { deliverables: details.deliverables } : {}),
+            ...(note ? { failureReason: note } : {}),
+          }))
+        : undefined
+      if (result && (lifecycleStatus !== 'done' || !result.succeeded)) {
+        ok = false
+        if (!note?.trim()) note = result.reason
+      }
       if (ok && pending) {
         const before = pending.schedule
         const current = this.deps.store.get(before.id)
@@ -143,7 +195,10 @@ export class Scheduler {
           }
         }
       }
-      this.deps.store.settleRun(runId, ok ? 'done' : 'failed', note, this.now())
+      this.deps.store.settleRun(runId, ok ? 'done' : 'failed', note, this.now(), {
+        ...(result ? { resultKind: result.kind } : {}),
+        ...(details.outcome ? { outcome: details.outcome } : {}),
+      })
       this.deps.onChanged?.()
     } catch {
       // 存储不可用（密钥锁定/损坏/blocked）：保留会话回复，不因结算失败打断主流程。

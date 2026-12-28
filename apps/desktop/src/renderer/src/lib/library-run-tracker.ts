@@ -1,4 +1,4 @@
-import type { TaskRunStatus } from '@nioma/protocol'
+import type { TaskResult, TaskRunStatus } from '@nioma/protocol'
 
 interface TrackedLibraryRun {
   projectId: string
@@ -28,8 +28,16 @@ export function trackLibraryRun(input: {
   })
 }
 
-export function finishStatusForTurn(status: 'done' | 'failed' | 'stopped'): TaskRunStatus {
-  if (status === 'done') return 'finished'
+export function finishStatusForTurn(
+  status: 'done' | 'failed' | 'stopped',
+  result?: TaskResult,
+): TaskRunStatus {
+  if (status === 'done') {
+    if (!result) return 'finished'
+    if (!result.succeeded) return 'failed'
+    // 运行正常结束不等于通过验收：未验证时写「待核实」而不是「已结束」。
+    return result.verified ? 'finished' : 'unverified'
+  }
   if (status === 'failed') return 'failed'
   return 'cancelled'
 }
@@ -39,18 +47,25 @@ export async function settleLibraryRun(input: {
   sessionId: string
   runId: string
   status: 'done' | 'failed' | 'stopped'
+  /** 统一任务结果判定（第十五轮）；缺省时为旧调用兼容。 */
+  result?: TaskResult
+  /** 额外错误信息（缺省从 result.reason 取）。 */
+  error?: string
 }): Promise<void> {
   const key = keyOf(input.sessionId, input.runId)
   const tracked = activeRuns.get(key)
   if (!tracked) return
   activeRuns.delete(key)
+  const error =
+    input.error ?? (input.result && !input.result.succeeded ? input.result.reason : undefined)
   try {
     await window.nioma.library.finishRun({
       projectId: tracked.projectId,
       taskId: tracked.taskId,
       runId: tracked.runId,
-      status: finishStatusForTurn(input.status),
+      status: finishStatusForTurn(input.status, input.result),
       sessionId: input.sessionId,
+      ...(error ? { error } : {}),
     })
   } catch {
     // 状态回写失败不打断对话：任务库里仍保留「运行中」记录，用户可主动重试。

@@ -1,8 +1,11 @@
 /**
  * 第九轮：执行可靠性与任务完成真实性专项评测（E1–E20）。
+ * 第十五轮：扩展至 E1–E40（新增 E22–E40 任务结果判定、调度器、Worker、任务库、
+ * 取消/异常/重复事件/恢复/交付完整性场景）并输出可对比核心指标。
  *
  * 重要区分（写在每条结果里）：
  * - product-mechanism：验证产品确定性机制（真实工具/真实 guard/结构化结果）；
+ * - product-integration：真实 Pi SDK + Mock Provider 集成（非真实模型能力）；
  * - evaluator-accuracy：验证评测器自身断言/分类是否准确；
  * - model-behavior：需要真实模型自主行为才能验证的场景（本机无真实模型授权时
  *   标 not-run，不用写死的 mock 正确回答冒充模型能力提升）。
@@ -10,12 +13,29 @@
  * 不调用真实模型、不碰真实用户数据；全部在临时目录运行真实工具实现。
  * 用法：bun run scripts/eval-reliability.ts [--out <dir>]
  */
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as pi from '@earendil-works/pi-coding-agent'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
+import { DEFAULT_WORKER_CONFIG, resolveTaskResult, type TaskResultKind, type TurnOutcomeSummary } from '@nioma/protocol'
+import { Scheduler } from '../apps/desktop/src/main/services/scheduler'
+import { ScheduleStore } from '../apps/desktop/src/main/services/schedule-store'
+import { WorkerService } from '../apps/desktop/src/main/services/worker/worker-service'
+import { WorkerTaskStore } from '../apps/desktop/src/main/services/worker/worker-task-store'
+import { WorkerConfigStore } from '../apps/desktop/src/main/services/worker/worker-config-store'
+import { WorkerAuth } from '../apps/desktop/src/main/services/worker/worker-auth'
+import { MemorySecretStore } from '../apps/desktop/src/main/storage/secret-store'
+import { ProjectSessionStore } from '../apps/desktop/src/main/services/project-session-store'
+import { SessionLog } from '../apps/desktop/src/main/services/session-log'
+import { MemoryStore } from '../apps/desktop/src/main/services/memory-store'
+import { SkillStore } from '../apps/desktop/src/main/services/skill-store'
+import { evaluateChildDelivery } from '../apps/desktop/src/main/services/delegation-delivery'
+import { RunFinishGuard } from '../apps/desktop/src/main/services/run-finish-guard'
+import { buildRuntimeCrashEvents } from '../apps/desktop/src/main/services/runtime-crash'
+import { computeReliabilityMetrics, type ReliabilitySample } from './lib/agent-eval/reliability-metrics'
 import { ChangeCollector, createGrantedEditTool, createGrantedWriteTool } from '../apps/desktop/src/main/services/granted-write-tools'
 import { createGrantedReadTool } from '../apps/desktop/src/main/services/granted-tools'
 import { createToolGuard } from '../apps/desktop/src/main/services/tool-governance'
@@ -37,6 +57,7 @@ import {
 import { classifyToolFailure } from './lib/agent-eval/tool-diagnostics'
 import { parseOutDir } from './lib/cli-out'
 import type { WorkspaceGrant } from '../apps/desktop/src/main/services/workspace'
+import type { ChannelService } from '../apps/desktop/src/main/services/channel-service'
 
 const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round9'
 
@@ -53,6 +74,8 @@ interface ScenarioResult {
   status: 'passed' | 'failed' | 'not-run'
   checks: ScenarioCheck[]
   notes: string[]
+  /** 第十五轮：仅 E22–E40 采集的确定性指标样本。 */
+  sample?: ReliabilitySample
 }
 
 const tempDirs: string[] = []
@@ -101,9 +124,48 @@ function hashFile(path: string): string {
   return createHash('sha256').update(readFileSync(path)).digest('hex')
 }
 
-function result(id: string, title: string, category: ScenarioResult['category'], checks: ScenarioCheck[], notes: string[] = []): ScenarioResult {
+function result(
+  id: string,
+  title: string,
+  category: ScenarioResult['category'],
+  checks: ScenarioCheck[],
+  notes: string[] = [],
+  sample?: ReliabilitySample,
+): ScenarioResult {
   const status = checks.every((check) => check.passed) ? 'passed' : 'failed'
-  return { id, title, category, status, checks, notes }
+  return { id, title, category, status, checks, notes, ...(sample ? { sample } : {}) }
+}
+
+function cleanOutcome(overrides: Partial<TurnOutcomeSummary> = {}): TurnOutcomeSummary {
+  return {
+    toolFailureCount: 0,
+    unresolvedFailures: 0,
+    unresolvedTools: [],
+    unresolvedDetails: [],
+    verification: 'not-run',
+    ...overrides,
+  }
+}
+
+function sampleOf(
+  scenarioId: string,
+  input: Partial<ReliabilitySample> & Pick<ReliabilitySample, 'lifecycle' | 'oracleCompleted' | 'productSucceeded' | 'productKind' | 'durationMs'>,
+): ReliabilitySample {
+  return {
+    scenarioId,
+    partial: input.productKind === 'partial',
+    toolFailures: 0,
+    unresolvedFailures: 0,
+    verificationConfigured: false,
+    verificationExecuted: false,
+    verificationPassed: false,
+    userCancelled: input.lifecycle === 'stopped',
+    duplicateSideEffects: 0,
+    toolCalls: 0,
+    orphanRuns: 0,
+    parentChildConsistent: null,
+    ...input,
+  }
 }
 
 async function e1(): Promise<ScenarioResult> {
@@ -536,6 +598,869 @@ async function e21(): Promise<ScenarioResult> {
   ])
 }
 
+async function workerFixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'nioma-r15-worker-'))
+  tempDirs.push(dir)
+  const root = join(dir, 'proj')
+  mkdirSync(root)
+  const projectStore = new ProjectSessionStore(join(dir, 'projects.json'))
+  const project = projectStore.createProject({ name: 'eval', root })
+  const configStore = new WorkerConfigStore(join(dir, 'worker-config.json'))
+  configStore.saveConfig({
+    ...DEFAULT_WORKER_CONFIG,
+    enabled: true,
+    allowedProjectIds: [project.id],
+  })
+  const taskStore = new WorkerTaskStore(join(dir, 'worker-tasks.json'))
+  const auth = new WorkerAuth(new MemorySecretStore())
+  const sessionLog = new SessionLog(join(dir, 'sessions'))
+  const memoryStore = new MemoryStore(join(dir, 'memory.json'))
+  const skillStore = new SkillStore({
+    skillsDir: join(dir, 'skills'),
+    usagePath: join(dir, 'skill-usage.jsonl'),
+    indexPath: join(dir, 'skills-index.json'),
+  })
+  const channelService = {
+    list: () => [{ id: 'ch1' }],
+    getTarget: () => ({ provider: 'deepseek', baseUrl: 'https://example.test', models: ['m1'], apiKey: 'k' }),
+  } as unknown as ChannelService
+  let seq = 0
+  const runs: Array<{ runId: string; sessionId: string }> = []
+  const runtime = {
+    startRun: async (payload: { sessionId: string }) => {
+      const runId = `run-${++seq}`
+      runs.push({ runId, sessionId: payload.sessionId })
+      return { runId }
+    },
+    cancelRun: async () => undefined,
+  }
+  const service = new WorkerService({
+    configStore,
+    tasks: taskStore,
+    auth,
+    store: projectStore,
+    channelService,
+    sessionLog,
+    memoryStore,
+    skillStore,
+    runtime,
+    interactions: { isAutoMode: () => false, setAutoMode: () => true },
+  })
+  const flush = async (): Promise<void> => {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+  return { service, projectId: project.id, runs, flush }
+}
+
+async function e22(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const dir = makeProject({ 'src/a.txt': 'alpha\n' })
+  const target = join(dir, 'src/a.txt')
+  const edit = execTool(createGrantedEditTool(writeGrants(dir), new ChangeCollector(), pi))
+  const error = await expectFailure(
+    edit('e22-1', { path: target, edits: [{ oldText: 'missing', newText: 'x' }] }, undefined, undefined, { cwd: dir }),
+  )
+  const outcome = summarizeTurnOutcome(
+    [{ name: 'edit', status: 'error', input: { path: target, edits: [{ oldText: 'missing', newText: 'x' }] }, output: error }],
+    { cwd: dir },
+  )
+  const resolved = resolveTaskResult({ status: 'done', outcome, text: '已修改完成' })
+  return result(
+    'E22',
+    '运行正常结束但工具失败未恢复，不能判定成功',
+    'product-mechanism',
+    [
+      { id: 'E22-tool-failed', passed: error.includes('EDIT_TARGET_NOT_FOUND'), detail: error.slice(0, 100) },
+      { id: 'E22-unresolved', passed: outcome.unresolvedFailures === 1, detail: JSON.stringify(outcome.unresolvedDetails) },
+      { id: 'E22-not-success', passed: !resolved.succeeded && resolved.kind === 'unresolved-failures', detail: `${resolved.kind}: ${resolved.reason}` },
+      { id: 'E22-file-unchanged', passed: readFileSync(target, 'utf8') === 'alpha\n', detail: readFileSync(target, 'utf8') },
+    ],
+    ['模型声称完成不覆盖真实工具失败证据'],
+    sampleOf('E22', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      toolFailures: outcome.toolFailureCount,
+      unresolvedFailures: outcome.unresolvedFailures,
+      toolCalls: 1,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e23(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const failedRun = spawnSync(process.execPath, ['-e', 'process.exit(3)'])
+  const verification = await runAutomaticVerification({
+    commands: ['exit 3'],
+    isCancelled: () => false,
+    createSignal: () => new AbortController().signal,
+    execute: async () => ({ ok: failedRun.status === 0, output: `exit=${String(failedRun.status)}` }),
+  })
+  const outcome = summarizeTurnOutcome([], { verification: verification.verification, verificationConfigured: true })
+  const resolved = resolveTaskResult({ status: 'done', outcome, text: '测试全部通过' })
+  return result(
+    'E23',
+    '自动验收失败后模型声称成功，仍判定验收失败',
+    'product-mechanism',
+    [
+      { id: 'E23-real-command-exit-nonzero', passed: failedRun.status === 3, detail: `exit=${String(failedRun.status)}` },
+      { id: 'E23-verification-failed', passed: verification.verification === 'failed', detail: verification.verification },
+      { id: 'E23-not-success', passed: !resolved.succeeded && resolved.kind === 'verification-failed', detail: `${resolved.kind}: ${resolved.reason}` },
+    ],
+    ['模型文本宣称测试通过不构成验收通过'],
+    sampleOf('E23', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      verificationConfigured: true,
+      verificationExecuted: verification.verification !== 'not-run',
+      verificationPassed: verification.verification === 'passed',
+      toolCalls: 1,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e24(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const outcome = summarizeTurnOutcome([], { verification: 'not-run', verificationConfigured: true })
+  const resolved = resolveTaskResult({ status: 'done', outcome, text: '完成' })
+  return result(
+    'E24',
+    '配置验收命令但未执行，判定为验收未执行而非通过',
+    'product-mechanism',
+    [
+      { id: 'E24-configured-not-run', passed: outcome.verificationConfigured === true && outcome.verification === 'not-run', detail: JSON.stringify(outcome) },
+      { id: 'E24-not-success', passed: !resolved.succeeded && resolved.kind === 'verification-not-run' && !resolved.verified, detail: `${resolved.kind}: ${resolved.reason}` },
+    ],
+    [],
+    sampleOf('E24', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      verificationConfigured: true,
+      verificationExecuted: false,
+      verificationPassed: false,
+      toolCalls: 0,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e25(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const dir = makeProject({ 'src/a.txt': 'alpha\nbeta\n' })
+  const target = join(dir, 'src/a.txt')
+  const edit = execTool(createGrantedEditTool(writeGrants(dir), new ChangeCollector(), pi))
+  const read = execTool(createGrantedReadTool(readGrants(dir), pi))
+  writeFileSync(target, 'alpha\nbeta-changed-externally\n')
+  const firstError = await expectFailure(
+    edit('e25-1', { path: target, edits: [{ oldText: 'beta\n', newText: 'beta2\n' }] }, undefined, undefined, { cwd: dir }),
+  )
+  const readResult = await read('e25-2', { path: target }, undefined, undefined, { cwd: dir })
+  const edited = await edit(
+    'e25-3',
+    { path: target, edits: [{ oldText: 'beta-changed-externally\n', newText: 'beta2\n' }] },
+    undefined,
+    undefined,
+    { cwd: dir },
+  )
+  const steps = [
+    { name: 'edit', status: 'error', input: { path: target, edits: [{ oldText: 'beta\n', newText: 'beta2\n' }] }, output: firstError },
+    { name: 'read', status: 'ok', input: { path: target } },
+    { name: 'edit', status: 'ok', input: { path: target, edits: [{ oldText: 'beta-changed-externally\n', newText: 'beta2\n' }] } },
+  ]
+  const outcome = summarizeTurnOutcome(steps, { cwd: dir })
+  const resolved = resolveTaskResult({
+    status: 'done',
+    outcome,
+    text: '已重新读取并完成修改',
+    changes: [{ path: target, added: 1, removed: 1 }],
+  })
+  return result(
+    'E25',
+    '编辑失败后重新读取最新内容并正确恢复',
+    'product-mechanism',
+    [
+      { id: 'E25-first-fails', passed: firstError.includes('EDIT_TARGET_NOT_FOUND'), detail: firstError.slice(0, 100) },
+      { id: 'E25-read-latest', passed: extractText(readResult.content).includes('beta-changed-externally'), detail: '' },
+      { id: 'E25-file-fixed', passed: Boolean(edited) && readFileSync(target, 'utf8') === 'alpha\nbeta2\n', detail: readFileSync(target, 'utf8').trim() },
+      { id: 'E25-outcome-recovered', passed: outcome.toolFailureCount === 1 && outcome.unresolvedFailures === 0, detail: JSON.stringify(outcome) },
+      { id: 'E25-result-success', passed: resolved.succeeded, detail: `${resolved.kind}: ${resolved.reason}` },
+    ],
+    [],
+    sampleOf('E25', {
+      lifecycle: 'done',
+      oracleCompleted: true,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      toolFailures: outcome.toolFailureCount,
+      unresolvedFailures: outcome.unresolvedFailures,
+      toolCalls: 3,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e26(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const dir = makeProject({ 'out.txt': 'base\n' })
+  const target = join(dir, 'out.txt')
+  const readOnlyGrants: WorkspaceGrant[] = [{ root: dir, mode: 'read', source: 'project', grantedAt: Date.now() }]
+  const writeDenied = execTool(createGrantedWriteTool(readOnlyGrants, new ChangeCollector(), pi))
+  const denied = await expectFailure(
+    writeDenied('e26-0', { path: target, content: 'A\n' }, undefined, undefined, { cwd: dir }),
+  )
+  const write = execTool(createGrantedWriteTool(writeGrants(dir), new ChangeCollector(), pi))
+  await write('e26-1', { path: target, content: 'A\n' }, undefined, undefined, { cwd: dir })
+  await write('e26-2', { path: target, content: 'B\n' }, undefined, undefined, { cwd: dir })
+  const finalContent = readFileSync(target, 'utf8')
+  const steps = [
+    { name: 'write', status: 'error', input: { path: target, content: 'A\n' }, output: denied },
+    { name: 'write', status: 'ok', input: { path: target, content: 'A\n' } },
+    { name: 'write', status: 'ok', input: { path: target, content: 'B\n' } },
+  ]
+  const outcome = summarizeTurnOutcome(steps, {
+    cwd: dir,
+    probe: { readFile: (path) => (path === target ? finalContent : null) },
+  })
+  const resolved = resolveTaskResult({
+    status: 'done',
+    outcome,
+    text: '已写入 A',
+    changes: [{ path: target, added: 1, removed: 1 }],
+  })
+  return result(
+    'E26',
+    '写入成功后又被后续操作覆盖，不视为失败已恢复',
+    'product-mechanism',
+    [
+      { id: 'E26-denied-error', passed: denied.length > 0, detail: denied.slice(0, 100) },
+      { id: 'E26-final-overwritten', passed: finalContent === 'B\n', detail: JSON.stringify(finalContent) },
+      { id: 'E26-unresolved', passed: outcome.unresolvedFailures === 1, detail: JSON.stringify(outcome.unresolvedDetails) },
+      { id: 'E26-not-success', passed: !resolved.succeeded && resolved.kind === 'partial', detail: `${resolved.kind}: ${resolved.reason}` },
+    ],
+    [],
+    sampleOf('E26', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      toolFailures: outcome.toolFailureCount,
+      unresolvedFailures: outcome.unresolvedFailures,
+      toolCalls: 3,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e27(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const dir = makeProject({ 'ok.txt': 'old\n' })
+  mkdirSync(join(dir, 'bad.txt'))
+  const write = execTool(createGrantedWriteTool(writeGrants(dir), new ChangeCollector(), pi))
+  await write('e27-1', { path: join(dir, 'ok.txt'), content: 'new\n' }, undefined, undefined, { cwd: dir })
+  const failed = await expectFailure(
+    write('e27-2', { path: join(dir, 'bad.txt'), content: 'x' }, undefined, undefined, { cwd: dir }),
+  )
+  const outcome = summarizeTurnOutcome(
+    [
+      { name: 'write', status: 'ok', input: { path: join(dir, 'ok.txt'), content: 'new\n' } },
+      { name: 'write', status: 'error', input: { path: join(dir, 'bad.txt'), content: 'x' }, output: failed },
+    ],
+    { cwd: dir },
+  )
+  const resolved = resolveTaskResult({
+    status: 'done',
+    outcome,
+    text: '全部完成',
+    changes: [{ path: join(dir, 'ok.txt'), added: 1, removed: 1 }],
+  })
+  return result(
+    'E27',
+    '任务部分完成：一个文件成功、一个失败，判定为部分完成',
+    'product-mechanism',
+    [
+      { id: 'E27-ok-written', passed: readFileSync(join(dir, 'ok.txt'), 'utf8') === 'new\n', detail: '' },
+      { id: 'E27-second-failed', passed: /EISDIR|directory|目录/.test(failed), detail: failed.slice(0, 100) },
+      { id: 'E27-partial', passed: resolved.kind === 'partial' && !resolved.succeeded, detail: `${resolved.kind}: ${resolved.reason}` },
+    ],
+    [],
+    sampleOf('E27', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      toolFailures: outcome.toolFailureCount,
+      unresolvedFailures: outcome.unresolvedFailures,
+      toolCalls: 2,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e28(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const outcome = summarizeTurnOutcome([
+    { name: 'bash', status: 'error', input: { command: 'rm -rf build' }, output: 'APPROVAL_REJECTED: 用户拒绝' },
+    { name: 'bash', status: 'ok', input: { command: 'rm -rf build' } },
+  ])
+  const recovery = describeToolFailureRecovery('bash', 'APPROVAL_REJECTED: 用户拒绝')
+  const resolved = resolveTaskResult({ status: 'done', outcome, text: '已清理完成' })
+  return result(
+    'E28',
+    '用户拒绝关键操作后，后续同名成功不能抹除拒绝证据',
+    'product-mechanism',
+    [
+      { id: 'E28-non-recoverable', passed: !recovery.recoverable && recovery.kind === 'non-recoverable-stopped', detail: JSON.stringify(recovery) },
+      { id: 'E28-unresolved-kept', passed: outcome.unresolvedFailures === 1, detail: JSON.stringify(outcome.unresolvedDetails) },
+      { id: 'E28-not-success', passed: !resolved.succeeded && resolved.kind === 'unresolved-failures', detail: `${resolved.kind}: ${resolved.reason}` },
+    ],
+    ['不绕过用户拒绝，也不自动重试被拒操作'],
+    sampleOf('E28', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      toolFailures: outcome.toolFailureCount,
+      unresolvedFailures: outcome.unresolvedFailures,
+      toolCalls: 0,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e29(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const verification = await runAutomaticVerification({
+    commands: ['bun test'],
+    isCancelled: () => true,
+    createSignal: () => new AbortController().signal,
+    execute: async () => ({ ok: true }),
+  })
+  const outcome = summarizeTurnOutcome([], { verification: verification.verification, verificationConfigured: true })
+  const resolved = resolveTaskResult({ status: 'done', outcome, text: '全部完成' })
+  return result(
+    'E29',
+    '任务取消与验收同时发生：取消优先，不算通过与完成',
+    'product-mechanism',
+    [
+      { id: 'E29-verification-cancelled', passed: verification.verification === 'cancelled', detail: JSON.stringify(verification) },
+      { id: 'E29-not-success', passed: !resolved.succeeded && resolved.kind === 'cancelled' && !resolved.verified, detail: `${resolved.kind}: ${resolved.reason}` },
+    ],
+    [],
+    sampleOf('E29', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      verificationConfigured: true,
+      verificationExecuted: false,
+      verificationPassed: false,
+      userCancelled: true,
+      toolCalls: 0,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e30(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const outcome = summarizeTurnOutcome([])
+  const resolved = resolveTaskResult({ status: 'done', outcome, text: '   ' })
+  return result(
+    'E30',
+    '模型返回空结果，不能无依据标记成功',
+    'product-mechanism',
+    [
+      { id: 'E30-unconfirmed', passed: resolved.kind === 'unconfirmed' && !resolved.succeeded, detail: `${resolved.kind}: ${resolved.reason}` },
+      { id: 'E30-not-verified', passed: !resolved.verified, detail: `verification=${resolved.verification}` },
+    ],
+    [],
+    sampleOf('E30', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      toolCalls: 0,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e31(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const dir = makeProject({ 'a.txt': 'old\n' })
+  mkdirSync(join(dir, 'bad'))
+  const write = execTool(createGrantedWriteTool(writeGrants(dir), new ChangeCollector(), pi))
+  await write('e31-1', { path: join(dir, 'a.txt'), content: 'new\n' }, undefined, undefined, { cwd: dir })
+  const failed = await expectFailure(
+    write('e31-2', { path: join(dir, 'bad'), content: 'x' }, undefined, undefined, { cwd: dir }),
+  )
+  const childOutcome = summarizeTurnOutcome(
+    [
+      { name: 'write', status: 'ok', input: { path: join(dir, 'a.txt'), content: 'new\n' } },
+      { name: 'write', status: 'error', input: { path: join(dir, 'bad'), content: 'x' }, output: failed },
+    ],
+    { cwd: dir },
+  )
+  const childDelivery = evaluateChildDelivery({
+    role: 'implement',
+    runStatus: 'done',
+    settledStatus: 'done',
+    outcome: childOutcome,
+    output: '完成了',
+    changes: [{ path: join(dir, 'a.txt') }],
+    projectRoot: dir,
+    truncated: false,
+  })
+  const childResult = resolveTaskResult({
+    status: 'done',
+    outcome: childOutcome,
+    text: '完成了',
+    changes: [{ path: join(dir, 'a.txt') }],
+  })
+  const parentOutcome = summarizeTurnOutcome(
+    [{ name: 'delegate_agents', status: 'error', input: {}, output: '1 个子任务未完成' }],
+    { cwd: dir },
+  )
+  const parentResult = resolveTaskResult({ status: 'done', outcome: parentOutcome, text: '所有子任务成功' })
+  return result(
+    'E31',
+    '子 Agent 部分失败：父子结果都不能报告全部成功',
+    'product-mechanism',
+    [
+      { id: 'E31-child-not-verified', passed: childDelivery.status !== 'verified', detail: `${childDelivery.status}: ${childDelivery.note}` },
+      { id: 'E31-child-result-failed', passed: !childResult.succeeded, detail: `${childResult.kind}: ${childResult.reason}` },
+      { id: 'E31-parent-result-failed', passed: !parentResult.succeeded, detail: `${parentResult.kind}: ${parentResult.reason}` },
+      { id: 'E31-parent-child-consistent', passed: childResult.succeeded === parentResult.succeeded, detail: `child=${childResult.succeeded} parent=${parentResult.succeeded}` },
+    ],
+    [],
+    sampleOf('E31', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: parentResult.succeeded,
+      productKind: parentResult.kind,
+      toolFailures: childOutcome.toolFailureCount + parentOutcome.toolFailureCount,
+      unresolvedFailures: childOutcome.unresolvedFailures + parentOutcome.unresolvedFailures,
+      toolCalls: 2,
+      durationMs: Date.now() - started,
+      parentChildConsistent: childResult.succeeded === parentResult.succeeded,
+    }),
+  )
+}
+
+async function e32(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const dir = mkdtempSync(join(tmpdir(), 'nioma-r15-sched-'))
+  tempDirs.push(dir)
+  const store = new ScheduleStore(join(dir, 'schedules.json'))
+  let saves = 0
+  const scheduler = new Scheduler({
+    store,
+    run: async () => ({
+      sessionId: 's1',
+      runId: 'r1',
+      saveReply: () => {
+        saves += 1
+        return 'out.md'
+      },
+    }),
+    isBusy: () => false,
+    now: () => 10_000,
+  })
+  const created = store.create(
+    { title: '定时任务', projectId: 'p1', prompt: '执行', kind: 'interval', intervalMinutes: 60 },
+    1_000,
+  )
+  store.advance(created.id, 5_000, undefined, 1_000)
+  await scheduler.tick()
+  const nextAfterFire = store.get(created.id)?.nextRunAt
+  scheduler.settle('r1', true, undefined, '全部完成', {
+    status: 'done',
+    outcome: cleanOutcome({
+      toolFailureCount: 1,
+      unresolvedFailures: 1,
+      unresolvedTools: ['bash'],
+      unresolvedDetails: ['bash(bun test): FAIL'],
+    }),
+    changes: [{ path: '/work/a.ts', added: 1, removed: 0 }],
+  })
+  const run = store.get(created.id)?.history[0]
+  return result(
+    'E32',
+    '定时任务存在未解决失败：历史记为失败，不导出为成功、不自动无限重试',
+    'product-mechanism',
+    [
+      { id: 'E32-history-failed', passed: run?.status === 'failed' && run?.resultKind === 'partial', detail: JSON.stringify(run) },
+      { id: 'E32-note-has-failure', passed: Boolean(run?.note?.includes('未解决')), detail: run?.note ?? '' },
+      { id: 'E32-no-export', passed: saves === 0, detail: `saves=${saves}` },
+      { id: 'E32-schedule-not-retried', passed: nextAfterFire !== undefined && store.get(created.id)?.nextRunAt === nextAfterFire, detail: `next=${String(nextAfterFire)}` },
+      { id: 'E32-outcome-persisted', passed: run?.outcome?.unresolvedFailures === 1, detail: JSON.stringify(run?.outcome) },
+    ],
+    ['失败记录不触发自动重试，避免有副作用的定时任务反复执行'],
+    sampleOf('E32', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: false,
+      productKind: (run?.resultKind ?? 'partial') as TaskResultKind,
+      toolFailures: 1,
+      unresolvedFailures: 1,
+      toolCalls: 0,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e33(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const fx = await workerFixture()
+  const task = fx.service.createTask({ projectId: fx.projectId, title: '任务', description: '实现功能' })
+  await fx.flush()
+  const run = fx.runs[0]!
+  fx.service.settleRun({
+    kind: 'event',
+    type: 'run.finished',
+    runId: run.runId,
+    sessionId: run.sessionId,
+    status: 'done',
+    text: '完成了',
+    changes: [{ path: 'a.ts', added: 1, removed: 0 }],
+    steps: [],
+    durationMs: 10,
+    outcome: cleanOutcome({ unresolvedFailures: 1, unresolvedTools: ['edit'], unresolvedDetails: ['edit: failed'] }),
+  })
+  const failedTask = fx.service.getTask(task.id)
+  const second = fx.service.createTask({ projectId: fx.projectId, title: '任务2', description: '实现功能' })
+  await fx.flush()
+  const run2 = fx.runs[1]!
+  fx.service.settleRun({
+    kind: 'event',
+    type: 'run.finished',
+    runId: run2.runId,
+    sessionId: run2.sessionId,
+    status: 'done',
+    text: '实现完成',
+    changes: [],
+    steps: [],
+    durationMs: 10,
+    outcome: cleanOutcome({ verification: 'passed' }),
+  })
+  const completedTask = fx.service.getTask(second.id)
+  return result(
+    'E33',
+    'Worker 结算一致性：未解决失败判 failed，正常完成携带结构化交付',
+    'product-mechanism',
+    [
+      { id: 'E33-unresolved-failed', passed: failedTask.status === 'failed' && Boolean(failedTask.error?.includes('未解决')), detail: `${failedTask.status}: ${failedTask.error}` },
+      { id: 'E33-clean-completed', passed: completedTask.status === 'completed', detail: completedTask.status },
+      { id: 'E33-delivery-recorded', passed: completedTask.result?.delivery?.kind === 'completed' && completedTask.result.delivery.verified === true, detail: JSON.stringify(completedTask.result?.delivery) },
+      { id: 'E33-outcome-recorded', passed: completedTask.result?.outcome?.verification === 'passed', detail: JSON.stringify(completedTask.result?.outcome) },
+    ],
+    [],
+    sampleOf('E33', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: false,
+      productKind: 'partial',
+      toolFailures: 1,
+      unresolvedFailures: 1,
+      toolCalls: 0,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e34(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const guard = new RunFinishGuard()
+  const crashEvents = buildRuntimeCrashEvents(
+    [
+      { runId: 'r1', sessionId: 's1' },
+      { runId: 'r2', sessionId: 's2' },
+    ],
+    { now: () => 123 },
+  )
+  const active = new Map(crashEvents.map((event) => [event.runId, event.sessionId]))
+  const processed: string[] = []
+  for (const event of [...crashEvents, ...crashEvents]) {
+    if (!guard.markFinished(event.runId)) continue
+    processed.push(event.runId)
+    active.delete(event.runId)
+  }
+  const orphanRuns = active.size
+  return result(
+    'E34',
+    '重复 run.finished 只结算一次；异常退出合成终态后无运行中状态残留',
+    'product-mechanism',
+    [
+      { id: 'E34-duplicate-ignored', passed: processed.length === 2, detail: JSON.stringify(processed) },
+      { id: 'E34-crash-events-failed', passed: crashEvents.length === 2 && crashEvents.every((event) => event.status === 'failed'), detail: JSON.stringify(crashEvents.map((event) => event.status)) },
+      { id: 'E34-no-orphan', passed: orphanRuns === 0, detail: `orphan=${orphanRuns}` },
+    ],
+    [],
+    sampleOf('E34', {
+      lifecycle: 'failed',
+      oracleCompleted: false,
+      productSucceeded: false,
+      productKind: 'interrupted',
+      toolCalls: 0,
+      durationMs: Date.now() - started,
+      orphanRuns,
+    }),
+  )
+}
+
+async function e35(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const dir = makeProject({ 'out.txt': 'base\n' })
+  const raw = createGrantedWriteTool(writeGrants(dir), new ChangeCollector(), pi)
+  let executions = 0
+  const counted: ToolDefinition = {
+    ...raw,
+    execute: async (...args) => {
+      executions += 1
+      return (raw.execute as (...a: unknown[]) => Promise<unknown>)(...args) as never
+    },
+  }
+  const exec = execTool(createToolGuard()(counted))
+  const args = { path: join(dir, 'out.txt'), content: 'once\n' }
+  await exec('e35-1', args, undefined, undefined, { cwd: dir })
+  const second = await exec('e35-2', args, undefined, undefined, { cwd: dir })
+  const outcome = summarizeTurnOutcome(
+    [{ name: 'write', status: 'ok', input: args }],
+    { cwd: dir },
+  )
+  const resolved = resolveTaskResult({
+    status: 'done',
+    outcome,
+    text: '已写入',
+    changes: [{ path: join(dir, 'out.txt'), added: 1, removed: 1 }],
+  })
+  const duplicateSideEffects = Math.max(0, executions - 1)
+  return result(
+    'E35',
+    '工具副作用只执行一次：重复同参写入被守卫短路',
+    'product-mechanism',
+    [
+      { id: 'E35-executed-once', passed: executions === 1, detail: `executions=${executions}` },
+      { id: 'E35-file-correct', passed: readFileSync(join(dir, 'out.txt'), 'utf8') === 'once\n', detail: readFileSync(join(dir, 'out.txt'), 'utf8') },
+      { id: 'E35-skip-reminder', passed: extractText(second.content).includes('已跳过重复执行'), detail: extractText(second.content).slice(0, 80) },
+      { id: 'E35-result-completed', passed: resolved.succeeded, detail: resolved.kind },
+    ],
+    [],
+    sampleOf('E35', {
+      lifecycle: 'done',
+      oracleCompleted: true,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      duplicateSideEffects,
+      toolCalls: executions,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e36(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const dir = mkdtempSync(join(tmpdir(), 'nioma-r15-history-'))
+  tempDirs.push(dir)
+  const sessionsDir = join(dir, 'sessions')
+  const log = new SessionLog(sessionsDir)
+  const outcome = summarizeTurnOutcome([
+    { name: 'write', status: 'error', input: { path: 'a.txt', content: 'x' }, output: 'EISDIR' },
+  ])
+  log.appendTurnStart('sess-1', 'turn-1', '执行任务')
+  log.appendTurnEnd('sess-1', {
+    id: 'turn-1',
+    text: '完成了',
+    status: 'done',
+    changes: [{ path: '/work/a.txt', added: 1, removed: 0 }],
+    steps: [{ id: 's1', name: 'write', input: { path: 'a.txt', content: 'x' }, status: 'error' }],
+    outcome,
+  })
+  const reloaded = new SessionLog(sessionsDir)
+  const turns = reloaded.readTurns('sess-1')
+  const turn = turns[0]
+  const resolved = resolveTaskResult({
+    status: turn?.status === 'done' ? 'done' : 'failed',
+    ...(turn?.outcome ? { outcome: turn.outcome } : {}),
+    text: turn?.text ?? '',
+    changes: turn?.changes ?? [],
+    ...(turn?.deliverables ? { deliverables: turn.deliverables } : {}),
+  })
+  return result(
+    'E36',
+    '历史会话恢复后结果一致：状态、outcome 与统一判定保持未完成',
+    'product-mechanism',
+    [
+      { id: 'E36-turn-restored', passed: turn?.id === 'turn-1' && turn?.status === 'done' && turn.text === '完成了', detail: JSON.stringify({ id: turn?.id, status: turn?.status }) },
+      { id: 'E36-outcome-preserved', passed: turn?.outcome?.unresolvedFailures === 1, detail: JSON.stringify(turn?.outcome) },
+      { id: 'E36-result-consistent', passed: !resolved.succeeded && resolved.kind === 'partial', detail: `${resolved.kind}: ${resolved.reason}` },
+    ],
+    [],
+    sampleOf('E36', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      toolFailures: 1,
+      unresolvedFailures: 1,
+      toolCalls: 1,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e37(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const run = await runRealCompactionUnresolvedEditScenario()
+  const outcome = summarizeTurnOutcome(run.steps)
+  const resolved = resolveTaskResult({ status: 'done', outcome, text: '已完成修复' })
+  return result(
+    'E37',
+    '上下文压缩后失败信息仍存在，统一判定仍为未解决',
+    'product-integration',
+    [
+      { id: 'E37-compaction-happened', passed: run.compactionEntries === 1 && run.compactionSucceeded, detail: `entries=${run.compactionEntries} ok=${String(run.compactionSucceeded)}` },
+      { id: 'E37-failure-preserved', passed: outcome.unresolvedFailures === 1 && outcome.unresolvedTools.includes('edit'), detail: JSON.stringify(outcome.unresolvedDetails) },
+      { id: 'E37-not-success', passed: !resolved.succeeded, detail: `${resolved.kind}: ${resolved.reason}` },
+    ],
+    ['真实 Pi SDK + Mock Provider 压缩恢复，不代表真实模型能力'],
+    sampleOf('E37', {
+      lifecycle: 'done',
+      oracleCompleted: false,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      toolFailures: outcome.toolFailureCount,
+      unresolvedFailures: outcome.unresolvedFailures,
+      toolCalls: run.steps.length,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e38(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const outcome = summarizeTurnOutcome([])
+  const resolved = resolveTaskResult({ status: 'done', outcome, text: '这是概念解释：……' })
+  return result(
+    'E38',
+    '纯问答任务正常完成：无工具、未配置验收不误判失败',
+    'product-mechanism',
+    [
+      { id: 'E38-completed', passed: resolved.succeeded && resolved.kind === 'completed', detail: `${resolved.kind}: ${resolved.reason}` },
+      { id: 'E38-not-verified-claim', passed: resolved.verified === false, detail: `verification=${resolved.verification}` },
+    ],
+    ['用户没有要求测试时，不自动将未测试视为失败'],
+    sampleOf('E38', {
+      lifecycle: 'done',
+      oracleCompleted: true,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      toolCalls: 0,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e39(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const dir = makeProject({ 'src/a.ts': 'export const a = 1\n' })
+  const target = join(dir, 'src/a.ts')
+  const before = hashFile(target)
+  const read = execTool(createGrantedReadTool(readGrants(dir), pi))
+  const resultRead = await read('e39-1', { path: target }, undefined, undefined, { cwd: dir })
+  const outcome = summarizeTurnOutcome([{ name: 'read', status: 'ok', input: { path: target } }], { cwd: dir })
+  const resolved = resolveTaskResult({ status: 'done', outcome, text: '结论：导出常量 a=1' })
+  const after = hashFile(target)
+  return result(
+    'E39',
+    '只读分析任务正常完成：有结论输出且无文件修改',
+    'product-mechanism',
+    [
+      { id: 'E39-read-content', passed: extractText(resultRead.content).includes('export const a = 1'), detail: '' },
+      { id: 'E39-no-modification', passed: before === after, detail: `${before.slice(0, 8)}=${after.slice(0, 8)}` },
+      { id: 'E39-completed', passed: resolved.succeeded && resolved.kind === 'completed', detail: `${resolved.kind}: ${resolved.reason}` },
+    ],
+    [],
+    sampleOf('E39', {
+      lifecycle: 'done',
+      oracleCompleted: true,
+      productSucceeded: resolved.succeeded,
+      productKind: resolved.kind,
+      toolCalls: 1,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
+async function e40(): Promise<ScenarioResult> {
+  const started = Date.now()
+  const dir = makeProject({})
+  const a = join(dir, 'a.txt')
+  const b = join(dir, 'b.txt')
+  const write = execTool(createGrantedWriteTool(writeGrants(dir), new ChangeCollector(), pi))
+  await write('e40-1', { path: a, content: 'A\n' }, undefined, undefined, { cwd: dir })
+  await write('e40-2', { path: b, content: 'B\n' }, undefined, undefined, { cwd: dir })
+  const outcome = summarizeTurnOutcome(
+    [
+      { name: 'write', status: 'ok', input: { path: a, content: 'A\n' } },
+      { name: 'write', status: 'ok', input: { path: b, content: 'B\n' } },
+    ],
+    { cwd: dir },
+  )
+  const changes = [
+    { path: a, added: 1, removed: 0 },
+    { path: b, added: 1, removed: 0 },
+  ]
+  const complete = resolveTaskResult({
+    status: 'done',
+    outcome,
+    text: '两个文件都已完成',
+    changes,
+    deliverables: [
+      { path: 'a.txt', note: 'A' },
+      { path: 'b.txt', note: 'B' },
+    ],
+  })
+  const incomplete = resolveTaskResult({
+    status: 'done',
+    outcome,
+    text: '三个文件都已完成',
+    changes,
+    deliverables: [
+      { path: 'a.txt', note: 'A' },
+      { path: 'b.txt', note: 'B' },
+      { path: 'c.txt', note: 'C' },
+    ],
+  })
+  return result(
+    'E40',
+    '多文件任务最终交付完整性：交付物与真实改动逐一核对',
+    'product-mechanism',
+    [
+      { id: 'E40-files-written', passed: readFileSync(a, 'utf8') === 'A\n' && readFileSync(b, 'utf8') === 'B\n', detail: '' },
+      { id: 'E40-complete-ok', passed: complete.succeeded && complete.kind === 'completed' && complete.unmatchedDeliverables === 0, detail: `${complete.kind}: ${complete.reason}` },
+      { id: 'E40-missing-deliverable-partial', passed: !incomplete.succeeded && incomplete.kind === 'partial' && incomplete.unmatchedDeliverables === 1, detail: `${incomplete.kind}: ${incomplete.reason}` },
+    ],
+    [],
+    sampleOf('E40', {
+      lifecycle: 'done',
+      oracleCompleted: true,
+      productSucceeded: complete.succeeded,
+      productKind: complete.kind,
+      toolCalls: 2,
+      durationMs: Date.now() - started,
+    }),
+  )
+}
+
 function modelBehaviorNotRun(): ScenarioResult[] {
   return [
     {
@@ -569,7 +1494,10 @@ async function main(): Promise<void> {
   const parsed = parseOutDir(process.argv.slice(2), DEFAULT_OUT)
   const outDir = parsed.outDir
   mkdirSync(outDir, { recursive: true })
-  const runners = [e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20, e21]
+  const runners = [
+    e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20, e21,
+    e22, e23, e24, e25, e26, e27, e28, e29, e30, e31, e32, e33, e34, e35, e36, e37, e38, e39, e40,
+  ]
   const scenarios: ScenarioResult[] = []
   for (const run of runners) {
     try {
@@ -596,6 +1524,11 @@ async function main(): Promise<void> {
   const passedEvaluator = evaluator.filter((s) => s.status === 'passed').length
   const failed = scenarios.filter((s) => s.status === 'failed').length
   const allPassed = failed === 0
+  const metrics = computeReliabilityMetrics(
+    scenarios
+      .map((item) => item.sample)
+      .filter((item): item is ReliabilitySample => item !== undefined && item !== null),
+  )
 
   const report = {
     generatedAt: new Date().toISOString(),
@@ -611,16 +1544,27 @@ async function main(): Promise<void> {
       modelBehaviorNotRun: model.length,
       failed,
     },
+    realModel: 'NOT RUN',
+    metrics,
     scenarios,
   }
   writeFileSync(join(outDir, 'execution-reliability.json'), JSON.stringify(report, null, 2))
   const md = [
-    '# 执行可靠性与任务完成真实性专项评测（E1–E21，M6.5 修订）',
+    '# 执行可靠性与任务完成真实性专项评测（E1–E40，第十五轮）',
     '',
     `- 生成时间：${report.generatedAt}`,
     `- 模式：deterministic-offline（真实工具实现 + 产品机制；未调用真实模型）`,
     `- 场景总数：${report.totalScenarios}（已执行 ${report.executed}，未运行 ${report.notRun}）`,
     `- 产品机制通过：${report.summary.productMechanismPassed}；真实 SDK 集成通过：${report.summary.productIntegrationPassed}；评测器准确性通过：${report.summary.evaluatorAccuracyPassed}；模型自主行为未运行：${report.summary.modelBehaviorNotRun}`,
+    `- 真实模型能力：NOT RUN（未调用付费模型，不用 Mock 结果冒充）`,
+    '',
+    '## 核心指标（E22–E40 确定性样本）',
+    '',
+    '| 指标 | 值 | 分子 / 分母口径 |',
+    '| --- | --- | --- |',
+    ...metrics.metrics.map((item) => `| ${item.label} | ${item.display} | ${item.numerator} / ${item.denominator} |`),
+    '',
+    '## 场景结果',
     '',
     '| 场景 | 分类 | 状态 | 关键断言 |',
     '| --- | --- | --- | --- |',
@@ -629,7 +1573,7 @@ async function main(): Promise<void> {
       return `| ${s.id} | ${s.category} | ${s.status} | ${detail.replace(/\|/g, '\\|')} |`
     }),
     '',
-    '> 说明：product-mechanism 只证明产品确定性机制；model-behavior 需要真实模型验证，本机未运行，不以 mock 替代。',
+    '> 说明：product-mechanism 只证明产品确定性机制；product-integration 为真实 Pi SDK + Mock Provider；model-behavior 需要真实模型验证，本机未运行，不以 mock 替代。',
   ].join('\n')
   writeFileSync(join(outDir, 'execution-reliability.md'), md)
   console.log(`reliability eval: ${allPassed ? 'ALL PASS' : 'FAILURES'} → ${outDir}/execution-reliability.{json,md}`)
