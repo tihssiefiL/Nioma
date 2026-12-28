@@ -9,6 +9,7 @@ import type {
   TurnRecord,
   Usage,
 } from '@nioma/protocol'
+import { deriveTurnError, parseLegacyRunFailedText } from '@nioma/protocol'
 import type { ChatMessage, ChatStatus, ThinkingBreak } from '../atoms/chat-atoms'
 
 /**
@@ -173,6 +174,7 @@ export function appendUserTurn(
   /** 用户划词引用的原文；随乐观回显一起出现，历史恢复时也从 turn 记录还原。 */
   quotes?: SelectionQuote[],
   startedAt = Date.now(),
+  recovery?: { fromTurnId: string; auto?: boolean },
 ): SessionChatState {
   const next = [...state.messages]
   next.push(
@@ -188,6 +190,7 @@ export function appendUserTurn(
       // 元素跟消息一起存：历史记录要能回答「当时指的是哪个元素」。
       ...(pickedElements && pickedElements.length > 0 ? { pickedElements } : {}),
       ...(quotes && quotes.length > 0 ? { quotes } : {}),
+      ...(recovery ? { recovery } : {}),
     },
     {
       id: `a-${turnId}`,
@@ -389,10 +392,22 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
   }
 
   if (event.type === 'run.started') {
-    // 定时触发和“立即运行”都没有输入框的乐观回显。按轮次建消息，保留相同内容的不同轮次。
-    if (event.scheduledInput !== undefined) {
+    // 定时触发、“立即运行”和“继续任务”没有输入框的乐观回显。
+    // 按轮次建消息，保留相同内容的不同轮次。
+    const hostInput = event.visibleInput ?? event.scheduledInput
+    if (hostInput !== undefined) {
       if (state.messages.some(message => message.turnId === event.runId)) return state
-      state = appendUserTurn(state, event.scheduledInput, event.runId, [], undefined, event.modelId, undefined, event.startedAt)
+      state = appendUserTurn(
+        state,
+        hostInput,
+        event.runId,
+        [],
+        undefined,
+        event.modelId,
+        undefined,
+        event.startedAt,
+        event.recovery,
+      )
     }
     // A new turn begins: fresh step list, open the steps panel, mark streaming.
     // 模型取自 runtime 实际传入的 channel：既覆盖乐观回显里的发送时选择，
@@ -683,6 +698,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
       usage: event.usage,
       steps: event.steps ?? [],
       ...(event.outcome ? { outcome: event.outcome } : {}),
+      ...(event.error ? { error: event.error } : {}),
       ...(event.delegation ? { delegation: event.delegation } : {}),
       ...reasoning,
       ...turnTiming(event),
@@ -692,6 +708,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
 
   // No final text (stopped/failed): settle and keep whichever streamed
   // fragment exists for this run — partial output must not be dropped.
+  // 首轮直接失败（从未流式输出）时也要有承载错误提示的助手消息。
   const messages = [...state1.messages]
   const last = messages[messages.length - 1]
   if (last?.role === 'assistant' && last.turnId === event.runId) {
@@ -704,10 +721,29 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
       usage: event.usage,
       ...(event.steps ? { steps: event.steps } : {}),
       ...(event.outcome ? { outcome: event.outcome } : {}),
+      ...(event.error ? { error: event.error } : {}),
       ...(event.delegation ? { delegation: event.delegation } : {}),
       ...reasoning,
       ...turnTiming(event),
     }
+  } else {
+    messages.push({
+      id: `a-${event.runId}`,
+      role: 'assistant',
+      text: '',
+      status,
+      turnId: event.runId,
+      ...(runModelId ? { modelId: runModelId } : {}),
+      changes: event.changes ?? [],
+      ...(event.deliverables?.length ? { deliverables: event.deliverables } : {}),
+      usage: event.usage,
+      steps: event.steps ?? [],
+      ...(event.outcome ? { outcome: event.outcome } : {}),
+      ...(event.error ? { error: event.error } : {}),
+      ...(event.delegation ? { delegation: event.delegation } : {}),
+      ...reasoning,
+      ...turnTiming(event),
+    })
   }
   return { ...state1, messages }
 }
@@ -720,42 +756,50 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
  */
 /** 把持久化轮次摊成「你 / Nioma」两条消息。 */
 function turnsToMessages(turns: readonly TurnRecord[]): ChatMessage[] {
-  return turns.flatMap((turn) => [
-    {
-      id: `u-${turn.id}`,
-      role: 'user' as const,
-      text: turn.input,
-      turnId: turn.id,
-      ...(typeof turn.startedAt === 'number' ? { startedAt: turn.startedAt } : {}),
-      ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
-      ...(turn.pickedElements?.length ? { pickedElements: turn.pickedElements } : {}),
-      ...(turn.quotes?.length ? { quotes: turn.quotes } : {}),
-      ...(turn.advisor ? { advisor: turn.advisor } : {}),
-      ...(turn.source === 'worker' ? { source: 'worker' as const } : {}),
-    },
-    {
-      id: `a-${turn.id}`,
-      role: 'assistant' as const,
-      text: turn.text,
-      status: turn.status,
-      turnId: turn.id,
-      ...(turn.modelId ? { modelId: turn.modelId } : {}),
-      changes: turn.changes,
-      ...(turn.deliverables?.length ? { deliverables: turn.deliverables } : {}),
-      usage: turn.usage,
-      steps: turn.steps,
-      ...(turn.outcome ? { outcome: turn.outcome } : {}),
-      ...(turn.delegation ? { delegation: turn.delegation } : {}),
-      ...(turn.interactions?.length ? { interactions: turn.interactions } : {}),
-      ...historyTiming(turn),
-      // Only the size travels with history: the body is fetched when expanded.
-      ...(typeof turn.thinkingChars === 'number'
-        ? { thinkingChars: turn.thinkingChars }
-        : {}),
-      ...(turn.thinkingTruncated ? { thinkingTruncated: true } : {}),
-      ...(turn.thinkingRedacted ? { thinkingRedacted: true } : {}),
-    },
-  ])
+  return turns.flatMap((turn) => {
+    const legacy = !turn.error ? parseLegacyRunFailedText(turn.text) : null
+    const error =
+      turn.error ?? (legacy ? deriveTurnError({ status: turn.status, text: turn.text }) : undefined)
+    const bodyText = legacy ? legacy.body : turn.text
+    return [
+      {
+        id: `u-${turn.id}`,
+        role: 'user' as const,
+        text: turn.input,
+        turnId: turn.id,
+        ...(typeof turn.startedAt === 'number' ? { startedAt: turn.startedAt } : {}),
+        ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
+        ...(turn.pickedElements?.length ? { pickedElements: turn.pickedElements } : {}),
+        ...(turn.quotes?.length ? { quotes: turn.quotes } : {}),
+        ...(turn.advisor ? { advisor: turn.advisor } : {}),
+        ...(turn.source === 'worker' ? { source: 'worker' as const } : {}),
+        ...(turn.recovery ? { recovery: turn.recovery } : {}),
+      },
+      {
+        id: `a-${turn.id}`,
+        role: 'assistant' as const,
+        text: bodyText,
+        status: turn.status,
+        turnId: turn.id,
+        ...(turn.modelId ? { modelId: turn.modelId } : {}),
+        changes: turn.changes,
+        ...(turn.deliverables?.length ? { deliverables: turn.deliverables } : {}),
+        usage: turn.usage,
+        steps: turn.steps,
+        ...(turn.outcome ? { outcome: turn.outcome } : {}),
+        ...(error ? { error } : {}),
+        ...(turn.delegation ? { delegation: turn.delegation } : {}),
+        ...(turn.interactions?.length ? { interactions: turn.interactions } : {}),
+        ...historyTiming(turn),
+        // Only the size travels with history: the body is fetched when expanded.
+        ...(typeof turn.thinkingChars === 'number'
+          ? { thinkingChars: turn.thinkingChars }
+          : {}),
+        ...(turn.thinkingTruncated ? { thinkingTruncated: true } : {}),
+        ...(turn.thinkingRedacted ? { thinkingRedacted: true } : {}),
+      },
+    ]
+  })
 }
 
 export function applyHistory(state: SessionChatState, turns: TurnRecord[]): SessionChatState {

@@ -11,6 +11,7 @@ import type {
   DelegationBatchSummary,
   TurnInteraction,
   Usage,
+  RunErrorInfo,
 } from '@nioma/protocol'
 import { applyEvent, createSessionChat, type SessionChatState } from '../lib/chat-reducer'
 import { messageHeightCache } from '../lib/message-height-cache'
@@ -84,6 +85,13 @@ export interface ChatMessage {
   steps?: ToolStep[]
   /** 本轮结构化完成证据（M6.5）；旧历史缺省，界面不据此宣称已验证。 */
   outcome?: TurnOutcomeSummary
+  /**
+   * 本轮中断的结构化错误（第二十一轮）：Provider 重复生成/输出截断/网络中断等。
+   * 与正文分离展示；旧历史缺省时由 RUN_FAILED 文本兼容推导。
+   */
+  error?: RunErrorInfo
+  /** 本轮为“继续任务”的恢复轮次：来源轮次与是否自动恢复。 */
+  recovery?: { fromTurnId: string; auto?: boolean }
   /** 本轮为父任务时的委派批次成本/交付汇总（第十一轮）。 */
   delegation?: DelegationBatchSummary
   /**

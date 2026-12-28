@@ -15,12 +15,15 @@ import {
   createRuntimeResponse,
   DELEGATION_DEFAULT_TIMEOUT_MS,
   describeError,
+  classifyRunError,
+  withPreservedChangesNotice,
   MAX_DELIVERABLES,
   isRuntimeRequest,
   isRuntimeResponse,
   capturePolicyFromSettings,
   DEFAULT_EXECUTION_RECORD_SETTINGS,
   type AgentChannel,
+  type ChangedFile,
   type AgentContext,
   type AgentGrant,
   type ExecutionCapturePolicy,
@@ -39,6 +42,8 @@ import {
   type RuntimeAttachment,
   type RuntimeRequest,
   type RuntimeResponse,
+  type IncompleteToolCall,
+  type RunErrorInfo,
   type ToolStep,
   type TurnDeliverable,
   type SessionTaskItem,
@@ -63,6 +68,12 @@ import { deriveToolExecutionFacts } from '../main/services/tool-execution-facts'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
 import { recoveryHintText } from '../main/services/tool-recovery'
+import {
+  buildRunErrorInfo,
+  collectIncompleteToolCalls,
+  finalizeInterruptedSteps,
+  toolLoopRunError,
+} from './run-error-helpers'
 import { summarizeTurnOutcome } from '../main/services/completion-outcome'
 import { collectEvidenceProbePaths, createAuthorizedEvidenceSnapshot } from '../main/services/file-evidence'
 import { createFileCoordination } from '../main/services/file-coordination'
@@ -212,6 +223,10 @@ export interface AgentRunOptions {
   piStartLeafId?: string | null
   /** Legacy branch position by user-message index. */
   piStartBeforeIndex?: number
+  /** 本轮是“继续任务”恢复轮次（来源轮次 / 是否自动恢复）；仅用于标注。 */
+  recovery?: { fromTurnId: string; auto?: boolean }
+  /** 面向用户显示的输入（与模型提示词分离时使用）。 */
+  visibleInput?: string
 }
 
 const encryptedRuntimeLogRouting =
@@ -688,6 +703,7 @@ function fail(request: RuntimeRequest, code: string, message: string): void {
   respond(createRuntimeResponse(request.id, false, undefined, { code, message }))
 }
 
+
 async function runAgent(
   runId: string,
   sessionId: string,
@@ -790,6 +806,9 @@ async function runAgent(
   // 历史纯对话（mode=chat）与显式关闭工具（tools=off）都保持零工具语义；
   // 通用助手工具开启时保留内置浏览器页面工具，但不注册任意命令入口。
   const { general: generalSession, toolsOff } = sessionToolFlags(options)
+  // 异常收尾也要保留已完成步骤/文件改动（此前 catch 分支只报状态，会丢失事实）。
+  let activeCollector: { finalize(): ChangedFile[] } | null = null
+  let activeSteps: Map<string, ToolStep> | null = null
 
   try {
     const pi = await import('@earendil-works/pi-coding-agent')
@@ -828,6 +847,8 @@ async function runAgent(
       return skillUsage.loadResource(name, resource)
     }
     const steps = new Map<string, ToolStep>()
+    activeCollector = collector
+    activeSteps = steps
     const registry = registryFor(sessionId)
 
     // Context governance: oversized outputs spill to disk (readable via a
@@ -2143,9 +2164,9 @@ async function runAgent(
     // 异常收尾时把上一轮的回答回填进本轮，读起来就是答非所问。
     const rawFinalText = collectFinalText(session.messages, baseline) ?? ''
     const interrupted = loop.stopped && !cancelled
-    const finalText = interrupted
-      ? describeError('TOOL_LOOP', '连续 8 次探查结果相同。已保留改动，可发送新指令继续。')
-      : dsmlFilter ? tidyStrippedText(stripDsmlBlocks(rawFinalText)) : rawFinalText
+    // 有效助手正文与运行错误分离：中断轮次只保留已经生成的部分回答，
+    // 不再把 `RUN_FAILED: ...` 这类技术错误塞进助手正文。
+    const finalText = dsmlFilter ? tidyStrippedText(stripDsmlBlocks(rawFinalText)) : rawFinalText
     const outcome = classifyRunOutcome(session.messages, baseline, cancelled)
     const changes = collector.finalize()
     const checks: string[] = []
@@ -2230,9 +2251,33 @@ async function runAgent(
       loopStopped: interrupted,
       ...(finalUsage ? { usage: finalUsage } : {}),
     })
+    // 第二十一轮：结构化错误（独立于助手正文）+ 中断时的步骤收口。
+    const finishedSteps = finalizeInterruptedSteps(steps)
+    let runError: RunErrorInfo | undefined
+    if (interrupted) {
+      runError = toolLoopRunError()
+    } else if (outcome.status === 'failed' && !cancelled) {
+      runError = buildRunErrorInfo({
+        ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
+        ...(outcome.rawStopReason ? { rawStopReason: outcome.rawStopReason } : {}),
+      })
+    }
+    if (runError) {
+      const incompleteToolCalls = collectIncompleteToolCalls(session.messages, baseline)
+      runError = withPreservedChangesNotice(
+        {
+          ...runError,
+          ...(incompleteToolCalls.length > 0 ? { incompleteToolCalls } : {}),
+          ...(finishedSteps.unknownSideEffects.length > 0
+            ? { unknownSideEffects: finishedSteps.unknownSideEffects }
+            : {}),
+        },
+        { changedFiles: changes.length },
+      )
+    }
     // 结果汇总只使用「授权受限 + 任务 cwd 解析」的异步快照：未授权路径不会被读取，
     // 结果汇总阶段不再产生任何直接文件 I/O（见 file-evidence.ts）。
-    const outcomeSteps = [...steps.values()].map((step) => {
+    const outcomeSteps = finishedSteps.steps.map((step) => {
       const rawInput = outcomeArgsById.get(step.id)
       return rawInput !== undefined ? { ...step, input: rawInput } : step
     })
@@ -2254,13 +2299,12 @@ async function runAgent(
       runId,
       sessionId,
       status,
-      text: checks.length ? [finalText, '自动验收（按配置顺序）：' + checks.join('、')].filter(Boolean).join('\n\n') :
-        finalText ||
-        (outcome.status === 'failed'
-          ? describeError('RUN_FAILED', outcome.errorMessage ?? '模型返回错误')
-          : ''),
+      text: checks.length
+        ? [finalText, '自动验收（按配置顺序）：' + checks.join('、')].filter(Boolean).join('\n\n')
+        : finalText,
       changes,
-      steps: [...steps.values()],
+      steps: finishedSteps.steps,
+      ...(runError ? { error: runError } : {}),
       ...(deliverables.length > 0 ? { deliverables: deliverables.map((item) => ({ ...item })) } : {}),
       timings,
       usage: finalUsage,
@@ -2304,12 +2348,33 @@ async function runAgent(
     // Surface it in the turn itself; streamed partial text already shown by
     // the renderer wins over it.
     const partial = cancelled ? '' : (session ? (collectFinalText(session.messages, turnBaseline) ?? '') : '')
-    const failureText = persistenceFailure
-      ? describeError('RUN_FAILED', message)
-      : cancelled || partial.trim()
-        ? undefined
-        : describeError('RUN_FAILED', message)
+    // 技术错误不再作为助手正文；有效正文（若有）保留，错误走结构化 error 字段。
+    const failureText = cancelled || !partial.trim() ? undefined : partial
     const finalStatus = persistenceFailure ? 'failed' : cancelled ? 'stopped' : 'failed'
+    let failedChanges: ChangedFile[] = []
+    try {
+      failedChanges = activeCollector?.finalize() ?? []
+    } catch {
+      failedChanges = []
+    }
+    const failedSteps = activeSteps ? finalizeInterruptedSteps(activeSteps) : { steps: [], unknownSideEffects: [] }
+    let failedError: RunErrorInfo | undefined
+    if (!cancelled || persistenceFailure) {
+      failedError = buildRunErrorInfo({ errorMessage: message, thrown: true })
+      const incompleteToolCalls = session
+        ? collectIncompleteToolCalls(session.messages, turnBaseline)
+        : []
+      failedError = withPreservedChangesNotice(
+        {
+          ...failedError,
+          ...(incompleteToolCalls.length > 0 ? { incompleteToolCalls } : {}),
+          ...(failedSteps.unknownSideEffects.length > 0
+            ? { unknownSideEffects: failedSteps.unknownSideEffects }
+            : {}),
+        },
+        { changedFiles: failedChanges.length },
+      )
+    }
     if (!cancelled || persistenceFailure) timeline?.error(message, Date.now())
     const failedUsage = session ? turnUsage(session) : undefined
     const failedTiming = timing()
@@ -2325,6 +2390,9 @@ async function runAgent(
       sessionId,
       status: finalStatus,
       ...(failureText ? { text: failureText } : {}),
+      changes: failedChanges,
+      steps: failedSteps.steps,
+      ...(failedError ? { error: failedError } : {}),
       ...(thinkingBuffer.trim() ? { thinking: thinkingBuffer.trim() } : {}),
       timings,
       usage: failedUsage,
@@ -2754,6 +2822,8 @@ function handleRequest(request: RuntimeRequest): void {
         kind: 'event',
         type: 'run.started',
         ...(request.payload.scheduledInput ? { scheduledInput: request.payload.scheduledInput } : {}),
+        ...(request.payload.visibleInput ? { visibleInput: request.payload.visibleInput } : {}),
+        ...(request.payload.recovery ? { recovery: request.payload.recovery } : {}),
         runId,
         sessionId: request.payload.sessionId,
         startedAt,

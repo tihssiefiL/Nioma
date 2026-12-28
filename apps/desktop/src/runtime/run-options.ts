@@ -31,6 +31,8 @@ export function buildRunOptions(payload: RuntimePayloadMap['startRun']): AgentRu
     commandAllowlist: payload.commandAllowlist,
     piStartLeafId: payload.piStartLeafId,
     piStartBeforeIndex: payload.piStartBeforeIndex,
+    recovery: payload.recovery,
+    visibleInput: payload.visibleInput,
   }
 }
 

@@ -2009,6 +2009,118 @@ button.danger:hover {
   color: var(--danger-text);
 }
 
+/* 第二十一轮：结构化运行错误提示区（与助手正文分离，可展开详情/继续任务）。 */
+.turn-error {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-danger);
+  border-radius: 10px;
+  background: var(--bg-danger-soft);
+  color: var(--text);
+  white-space: normal;
+}
+
+.turn-error-head {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.turn-error-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 999px;
+  background: var(--danger-text);
+  color: var(--bg);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.turn-error-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.turn-error-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--danger-text);
+}
+
+.turn-error-message {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.turn-error-work {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-dim);
+}
+
+.turn-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.turn-error-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft);
+  font-size: 12px;
+}
+
+.turn-error-detail dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 12px;
+  margin: 0;
+}
+
+.turn-error-detail dl > div {
+  display: contents;
+}
+
+.turn-error-detail dt {
+  color: var(--text-dim);
+}
+
+.turn-error-detail dd {
+  margin: 0;
+  word-break: break-all;
+}
+
+.turn-error-raw {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--bg-code);
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* 结构化完成证据（M6.5）：只在有未解决失败/验收异常时出现，正常轮次不占位。 */
 .message-outcome {
   display: inline-block;

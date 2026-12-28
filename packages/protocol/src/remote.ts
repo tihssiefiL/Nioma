@@ -483,6 +483,7 @@ export function toRemoteTaskResult(turn: {
   outcome?: TurnOutcomeSummary
   changes?: ReadonlyArray<{ path: string; added?: number; removed?: number }>
   deliverables?: ReadonlyArray<TurnDeliverable>
+  error?: import('./run-error').RunErrorInfo
 }): RemoteTaskResult {
   const result = resolveTaskResult({
     status: turn.status === 'interrupted' ? 'failed' : turn.status,
@@ -490,7 +491,8 @@ export function toRemoteTaskResult(turn: {
     text: turn.text,
     ...(turn.changes ? { changes: turn.changes } : {}),
     ...(turn.deliverables ? { deliverables: turn.deliverables } : {}),
-    ...(turn.status === 'interrupted' ? { failureReason: '上次运行异常中断' } : {}),
+    ...(turn.error ? { error: turn.error } : {}),
+    ...(turn.status === 'interrupted' && !turn.error ? { failureReason: '上次运行异常中断' } : {}),
   })
   return {
     kind: result.kind,
@@ -501,6 +503,20 @@ export function toRemoteTaskResult(turn: {
     unresolvedFailures: result.unresolvedFailures,
     // 原因文案可能包含路径/工具错误片段；手机端只用到分类与计数，这里做保守裁剪。
     reason: result.reason.replace(/[（(][^）)]*[）)]/g, '').slice(0, 120),
+  }
+}
+
+/** 把结构化运行错误裁剪成手机端可见的脱敏版本（不含 raw / 工具参数）。 */
+export function toRemoteRunError(
+  error: import('./run-error').RunErrorInfo | undefined,
+): RemoteRunError | undefined {
+  if (!error) return undefined
+  return {
+    category: error.category,
+    code: error.code,
+    title: error.title,
+    message: error.message.slice(0, 200),
+    resumable: error.resumable,
   }
 }
 
@@ -601,6 +617,20 @@ export interface RemoteConversationTurn extends RemoteConversationActivity {
   attachments?: AttachmentInfo[]
   /** 本轮改动的轻量摘要（文件数与增删行数）；完整差异走 `changes/list`。 */
   changes?: RemoteTurnChangeSummary[]
+  /**
+   * 本轮中断的结构化原因（第二十一轮）：与桌面错误提示同源，手机端据此区分
+   * 重复生成/输出截断/网络中断与是否可继续；不含原始错误与敏感细节。
+   */
+  error?: RemoteRunError
+}
+
+/** 手机端可见的脱敏中断信息：只有分类与用户可读文案，不含原始 Provider 细节。 */
+export interface RemoteRunError {
+  category: string
+  code: string
+  title: string
+  message: string
+  resumable: boolean
 }
 
 /** 一轮改动摘要：手机在每轮回复下展示文件数与增删行数。 */

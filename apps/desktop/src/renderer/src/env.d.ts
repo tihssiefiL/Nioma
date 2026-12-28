@@ -247,6 +247,10 @@ declare global {
           selectedQuotes?: SelectionQuote[],
           verification?: string[],
         ): Promise<AgentSendResult>
+        /** 继续被 Provider 中断的轮次：同一会话新 runId，原失败轮次保留。 */
+        continueTurn?(
+          input: import('@nioma/protocol').AgentContinueInput,
+        ): Promise<{ runId: string; fromTurnId: string }>
         /** 停止一个会话的运行（连带它的子会话）；不传则停全部。 */
         jobs(projectId: string): Promise<import('@nioma/protocol').ProjectJob[]>
         cancelJob(projectId: string, sessionId: string, id: string): Promise<void>

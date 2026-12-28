@@ -409,6 +409,11 @@ const api = {
       if (verification) args.push(verification)
       return ipcRenderer.invoke(...(args as [string, ...unknown[]]))
     },
+    /** 继续被 Provider 中断的轮次（第二十一轮）：同一会话新 runId，原失败轮次保留。 */
+    continueTurn: (
+      input: import('@nioma/protocol').AgentContinueInput,
+    ): Promise<{ runId: string; fromTurnId: string }> =>
+      ipcRenderer.invoke(AGENT_IPC.CONTINUE, input),
     jobs: (projectId: string): Promise<import('@nioma/protocol').ProjectJob[]> =>
       ipcRenderer.invoke(AGENT_IPC.JOBS, projectId),
     cancelJob: (projectId: string, sessionId: string, id: string): Promise<void> =>

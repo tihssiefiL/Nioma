@@ -577,6 +577,8 @@ export interface RunFinishedSettlementDeps {
         piLeafIdBefore?: string
         outcome?: TurnOutcomeSummary
         delegation?: DelegationBatchSummary
+        /** 本轮中断的结构化错误（第二十一轮）。 */
+        error?: import('@nioma/protocol').RunErrorInfo
       },
     ): void
   }
@@ -986,9 +988,15 @@ export class RunFinishedSettlement {
             ...(planGoal ? { taskPlanGoal: planGoal } : {}),
           }
         : {}),
-      // 异常失败保留可读原因（例如运行时崩溃 text），避免调度/Worker 只看到泛化文案。
-      ...(lifecycleStatus === 'failed' && event.text?.trim()
-        ? { failureReason: event.text.trim() }
+      // 结构化错误（Provider 重复生成/输出截断/网络中断）优先于正文：失败原因
+      // 不再依赖被清空的技术错误文本，也不把中断误判为任务成功。
+      ...(event.error ? { error: event.error } : {}),
+      // 异常失败保留可读原因（例如运行时崩溃 text / 中断原因），避免调度/Worker 只看到泛化文案。
+      ...(lifecycleStatus === 'failed'
+        ? {
+            failureReason:
+              event.error?.message ?? (event.text?.trim() || undefined),
+          }
         : {}),
     })
     const record = event.runId ? this.coordinator.get(event.runId) : undefined
@@ -1104,6 +1112,7 @@ export class RunFinishedSettlement {
             ...(event.piLeafId ? { piLeafId: event.piLeafId } : {}),
             ...(event.piLeafIdBefore ? { piLeafIdBefore: event.piLeafIdBefore } : {}),
             ...(event.outcome ? { outcome: event.outcome } : {}),
+            ...(event.error ? { error: event.error } : {}),
             ...(context.batchSummary ? { delegation: context.batchSummary } : {}),
           })
         },
@@ -1186,6 +1195,14 @@ function boundPendingEvent(event: RunFinishedEvent, maxChars: number): RunFinish
             : change,
         )
       : event.changes
+    const boundedError = event.error
+      ? {
+          ...event.error,
+          ...(event.error.raw && event.error.raw.length > Math.max(512, Math.floor(maxChars * 0.2))
+            ? { raw: truncateChars(event.error.raw, Math.max(512, Math.floor(maxChars * 0.2))) }
+            : {}),
+        }
+      : undefined
     const bounded: RunFinishedEvent = {
       ...event,
       ...(typeof event.text === 'string' && event.text.length > textLimit
@@ -1193,6 +1210,7 @@ function boundPendingEvent(event: RunFinishedEvent, maxChars: number): RunFinish
         : {}),
       ...(Array.isArray(changes) ? { changes } : {}),
       ...(Array.isArray(steps) ? { steps } : {}),
+      ...(boundedError ? { error: boundedError } : {}),
     }
     delete (bounded as { thinking?: string }).thinking
     return bounded
@@ -1220,5 +1238,9 @@ function boundPendingEvent(event: RunFinishedEvent, maxChars: number): RunFinish
     ...(event.startedAt !== undefined ? { startedAt: event.startedAt } : {}),
     ...(event.finishedAt !== undefined ? { finishedAt: event.finishedAt } : {}),
     ...(event.outcome ? { outcome: event.outcome } : {}),
+    // 结构化错误是结算/恢复的必要依据：即使极端裁剪也保留（raw 会被去掉）。
+    ...(event.error
+      ? { error: { ...event.error, ...(event.error.raw ? { raw: truncateChars(event.error.raw, 256) } : {}) } }
+      : {}),
   }
 }

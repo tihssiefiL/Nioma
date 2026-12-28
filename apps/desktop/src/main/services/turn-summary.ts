@@ -156,6 +156,8 @@ function roundToken(value: number): number {
 export interface RunOutcome {
   status: 'done' | 'failed' | 'stopped'
   errorMessage?: string
+  /** Provider 原始 finish_reason（Pi assistant 消息的 rawStopReason）。 */
+  rawStopReason?: string
 }
 
 /**
@@ -172,7 +174,7 @@ export function classifyRunOutcome(
   if (cancelled) return { status: 'stopped' }
   for (let i = messages.length - 1; i >= fromIndex; i -= 1) {
     const message = messages[i] as
-      | { role?: string; stopReason?: string; errorMessage?: string }
+      | { role?: string; stopReason?: string; errorMessage?: string; rawStopReason?: string }
       | undefined
     if (!message || message.role !== 'assistant') continue
     if (message.stopReason === 'error') {
@@ -182,6 +184,9 @@ export function classifyRunOutcome(
           typeof message.errorMessage === 'string' && message.errorMessage.trim()
             ? message.errorMessage
             : '模型返回错误',
+        ...(typeof message.rawStopReason === 'string' && message.rawStopReason.trim()
+          ? { rawStopReason: message.rawStopReason.trim() }
+          : {}),
       }
     }
     if (message.stopReason === 'aborted') return { status: 'stopped' }

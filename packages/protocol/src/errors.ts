@@ -49,6 +49,20 @@ export const ERROR_CODES = {
   REVEAL_FAILED: '系统文件管理器没能打开该路径',
   // runtime & host RPC
   RUN_FAILED: '本轮运行失败',
+  /** 模型检测到重复生成后主动中断（Provider finish_reason: repetition）。 */
+  PROVIDER_REPETITION: '模型检测到重复生成，本次运行已中断',
+  /** 模型输出达到长度上限被截断（Provider finish_reason: length）。 */
+  PROVIDER_OUTPUT_LIMIT: '模型输出达到长度上限，本次运行已中断',
+  /** 与模型服务的网络连接异常中断。 */
+  PROVIDER_NETWORK_ERROR: '模型服务网络异常，本次运行已中断',
+  /** Provider 返回未识别或内容策略等终止原因。 */
+  PROVIDER_INTERRUPTED: '模型生成意外中断',
+  /** 工具参数解析或校验失败，该调用没有执行。 */
+  INVALID_TOOL_ARGUMENTS: '工具调用参数不完整或格式无效，该调用未执行',
+  /** “继续任务”时找不到可继续的中断轮次。 */
+  RUN_RECOVERY_UNAVAILABLE: '当前没有可继续的中断任务',
+  /** 会话有运行或结算在进行，暂时不能继续任务。 */
+  RUN_RECOVERY_BLOCKED: '当前会话状态不允许继续任务，请稍后重试',
   RUN_IN_PROGRESS: '已有会话正在运行，请等待完成或先停止',
   /** 同时运行的会话数已达上限（一个父会话 + 若干子会话）。 */
   RUN_LIMIT_REACHED: '同时运行的会话数已达上限',

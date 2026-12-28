@@ -129,6 +129,7 @@ export type {
   ServiceStopResult,
 } from './services'
 export { AGENT_IPC, AGENT_PUSH } from './agent'
+export type { AgentContinueInput } from './agent'
 export {
   DELEGATION_DEFAULT_TIMEOUT_MS,
   DELEGATION_DIAGNOSTIC_CHAR_LIMIT,
@@ -538,6 +539,24 @@ export type {
 } from './interaction'
 export { AUTO_ALL_SIGNATURE } from './interaction'
 export { describeError, ERROR_CODES } from './errors'
+export {
+  classifyRunError,
+  deriveTurnError,
+  formatRunErrorDiagnostic,
+  interruptedWorkText,
+  parseLegacyRunFailedText,
+  redactDiagnosticText,
+  RUN_ERROR_RAW_LIMIT,
+  stripLegacyRunFailedText,
+  summarizeInterruptedWork,
+  withPreservedChangesNotice,
+} from './run-error'
+export type {
+  IncompleteToolCall,
+  RunErrorCategory,
+  RunErrorInfo,
+  RunErrorSummaryInput,
+} from './run-error'
 export type { ErrorCode } from './errors'
 export { PAGE_DEFAULT_VIEWPORT, PAGE_IPC, PAGE_LIMITS, PAGE_NAV_IPC, PAGE_PICK_IPC } from './page'
 export type {

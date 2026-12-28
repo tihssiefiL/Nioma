@@ -6,6 +6,7 @@ import type { SelectionQuote } from './quote'
 import type { InteractionSource, RemoteApprovalDevice } from './interaction'
 import type { SessionMode, SessionScope } from './project'
 import type { ToolStep, TurnOutcomeSummary, Usage } from './runtime'
+import type { RunErrorInfo } from './run-error'
 
 /**
  * 会话日志（`events.jsonl`）的当前格式版本。
@@ -112,6 +113,13 @@ export interface TurnRecord {
   outcome?: TurnOutcomeSummary
   /** 本轮为父任务且发生子会话委派时的批次成本与交付汇总（第十一轮）；旧记录缺省。 */
   delegation?: import('./agent').DelegationBatchSummary
+  /**
+   * 本轮中断的结构化错误（第二十一轮）：Provider 终止原因分类、原始码、
+   * 可恢复标记与未完成工具调用。旧日志缺省，读取侧从 RUN_FAILED 文本兼容推导。
+   */
+  error?: RunErrorInfo
+  /** 本轮是“继续任务”的恢复轮次：记录来源轮次与是否自动恢复。 */
+  recovery?: { fromTurnId: string; auto?: boolean }
   /**
    * Interactions settled during this turn: approvals and `ask_user` questions.
    *

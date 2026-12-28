@@ -47,6 +47,8 @@ interface TurnStartEvent {
   advisor?: { expertName: string; advice: string }
   /** 自动发起的轮次来源；缺省为用户本人发言。 */
   source?: 'worker' | 'schedule'
+  /** 本轮是“继续任务”的恢复轮次：来源轮次与是否自动恢复（第二十一轮）。 */
+  recovery?: { fromTurnId: string; auto?: boolean }
   at: number
 }
 
@@ -74,6 +76,8 @@ interface TurnEndEvent {
   piLeafIdBefore?: string
   /** 本轮结构化完成证据（M6.5）；旧事件缺省。 */
   outcome?: TurnOutcomeSummary
+  /** 本轮中断的结构化错误（第二十一轮）；旧事件缺省。 */
+  error?: import('@nioma/protocol').RunErrorInfo
   at: number
 }
 
@@ -395,6 +399,7 @@ export function foldSessionEvents(
       modelId?: string
       advisor?: { expertName: string; advice: string }
       source?: 'worker' | 'schedule'
+      recovery?: { fromTurnId: string; auto?: boolean }
       at: number
     }
   >()
@@ -419,6 +424,7 @@ export function foldSessionEvents(
         ...(event.modelId ? { modelId: event.modelId } : {}),
         ...(event.advisor ? { advisor: event.advisor } : {}),
         ...(event.source ? { source: event.source } : {}),
+        ...(event.recovery ? { recovery: event.recovery } : {}),
         at: event.at,
       })
       // A turn appears on the branch when it starts, even if its end event is
@@ -448,6 +454,7 @@ export function foldSessionEvents(
           : {}),
         ...(event.outcome ? { outcome: event.outcome } : {}),
         ...(event.delegation ? { delegation: event.delegation } : {}),
+        ...(event.error ? { error: event.error } : {}),
         at: event.at,
       })
     } else if (event.type === 'turn/revert') {
@@ -557,6 +564,7 @@ export function foldSessionEvents(
       ...(start?.modelId ? { modelId: start.modelId } : {}),
       ...(start?.advisor ? { advisor: start.advisor } : {}),
       ...(start?.source ? { source: start.source } : {}),
+      ...(start?.recovery ? { recovery: start.recovery } : {}),
       text: end.text,
       status: end.status,
       changes,
@@ -573,6 +581,7 @@ export function foldSessionEvents(
       ...(end.piLeafIdBefore ? { piLeafIdBefore: end.piLeafIdBefore } : {}),
       ...(end.outcome ? { outcome: end.outcome } : {}),
       ...(end.delegation ? { delegation: end.delegation } : {}),
+      ...(end.error ? { error: end.error } : {}),
       ...withInteractions(turnId),
     })
   }
@@ -672,6 +681,7 @@ export class SessionLog {
       advisor?: { expertName: string; advice: string }
       source?: 'worker' | 'schedule'
       quotes?: SelectionQuote[]
+      recovery?: { fromTurnId: string; auto?: boolean }
     } = {},
   ): void {
     this.append(sessionId, {
@@ -684,6 +694,7 @@ export class SessionLog {
       ...(meta.modelId ? { modelId: meta.modelId } : {}),
       ...(meta.advisor ? { advisor: meta.advisor } : {}),
       ...(meta.source ? { source: meta.source } : {}),
+      ...(meta.recovery ? { recovery: meta.recovery } : {}),
       at: Date.now(),
     })
   }
@@ -710,6 +721,8 @@ export class SessionLog {
       outcome?: TurnOutcomeSummary
       /** 委派批次汇总（父轮结束时由主进程传入）。 */
       delegation?: import('@nioma/protocol').DelegationBatchSummary
+      /** 本轮中断的结构化错误（第二十一轮）；缺省表示正常结束/旧调用。 */
+      error?: import('@nioma/protocol').RunErrorInfo
     },
   ): void {
     const endKey = `${sessionId}:${turn.id}`
@@ -742,6 +755,7 @@ export class SessionLog {
       ...(turn.piLeafIdBefore ? { piLeafIdBefore: turn.piLeafIdBefore } : {}),
       ...(turn.outcome ? { outcome: turn.outcome } : {}),
       ...(turn.delegation ? { delegation: turn.delegation } : {}),
+      ...(turn.error ? { error: turn.error } : {}),
       at: Date.now(),
     })
     this.endedTurns.add(endKey)

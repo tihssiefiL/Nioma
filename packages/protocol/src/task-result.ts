@@ -18,6 +18,7 @@
 import { checkDeliverables, type TurnDeliverable } from './deliverable'
 import type { TurnOutcomeSummary } from './runtime'
 import type { SessionTaskStatus } from './session'
+import type { RunErrorInfo } from './run-error'
 
 export type TaskResultLifecycle = 'running' | 'done' | 'stopped' | 'failed'
 
@@ -159,6 +160,12 @@ export interface TaskResultInput {
    */
   taskPlan?: readonly TaskPlanStepInput[]
   taskPlanGoal?: string
+  /**
+   * 结构化运行错误（第二十一轮）：Provider 重复生成/输出截断/网络中断等。
+   * 与 `failureReason` 一起决定中断类别：有真实交付且错误可恢复时归为“部分完成”，
+   * 否则仍是“异常中断”，绝不把中断判为成功。
+   */
+  error?: RunErrorInfo
 }
 
 export interface TaskResult {
@@ -178,6 +185,10 @@ export interface TaskResult {
   taskPlan?: TaskPlanSummary
   /** 子任务未完成/未验证交付的数量（父任务闭环判定）。 */
   childUndelivered?: number
+  /** 结构化错误分类（运行中断时存在；旧判定无此字段）。 */
+  errorCategory?: RunErrorInfo['category']
+  /** 该中断是否提供安全的“继续任务”操作。 */
+  resumable?: boolean
   /** 可读判定依据（用于调度历史 note、Worker error、界面提示）。 */
   reason: string
 }
@@ -280,6 +291,23 @@ export function resolveTaskResult(input: TaskResultInput): TaskResult {
         succeeded: false,
         verified: false,
         reason: verificationFailureReason(verification),
+      }
+    }
+    if (input.error) {
+      const error = input.error
+      // 有真实交付（文件改动/匹配的交付物）且错误可安全恢复：归为“部分完成”，
+      // 保留中断原因；仍然 succeeded=false，绝不伪装成任务成功。
+      const partial = hasConcreteDelivery && error.resumable && unresolved === 0
+      return {
+        ...base,
+        kind: partial ? 'partial' : 'interrupted',
+        succeeded: false,
+        verified: false,
+        errorCategory: error.category,
+        resumable: error.resumable,
+        reason: partial
+          ? `部分完成：${error.message}`
+          : input.failureReason?.trim() || error.message || '运行异常结束，结果不可视为完成',
       }
     }
     return {

@@ -153,6 +153,12 @@ export const AGENT_IPC = {
   JOBS: 'agent:jobs',
   CANCEL_JOB: 'agent:cancelJob',
   SEND: 'agent:send',
+  /**
+   * 继续被模型生成中断的轮次（第二十一轮）：校验会话状态后基于原目标、计划、
+   * 已完成步骤、文件改动与未解决失败生成有界恢复上下文，开一个新 runId 的新轮次，
+   * 原失败轮次保持不变。不会重发原始用户消息，也不重放残缺工具参数。
+   */
+  CONTINUE: 'agent:continue',
   STEER: 'agent:steer',
   STOP: 'agent:stop',
   EVENT: 'agent:event',
@@ -208,6 +214,13 @@ export const AGENT_IPC = {
   /** 会话被删除：去掉该会话的排队。 */
   QUEUE_DROP: 'agent:queueDrop',
 } as const
+
+/** “继续任务”入参（桌面）：缺省继续最近一个可恢复的中断轮次。 */
+export interface AgentContinueInput {
+  sessionId: string
+  /** 指定要继续的中断轮次；缺省取最后一个失败/中断轮次。 */
+  turnId?: string
+}
 
 /** main → renderer：排队快照变化（任一入口改动后广播；空队列不再列出）。 */
 export const AGENT_PUSH = {

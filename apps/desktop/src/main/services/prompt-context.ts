@@ -182,6 +182,18 @@ const COMPLETION_RULES =
   '- 普通问答、解释与只读分析不需要额外执行验证命令。\n' +
   '</completion-truthfulness>'
 
+/**
+ * 长任务重复生成预防（第二十一轮）：保持短小、静态，不随任务长度增长。
+ * 只提醒工作方式，不截断有效代码、不降低模型输出上限、不改写用户原始要求。
+ */
+const LONG_TASK_RULES =
+  '<long-task-guidance>\n' +
+  '- 长任务先用任务计划拆分步骤并逐步推进，完成一步就更新状态，避免反复重做已确认完成的步骤。\n' +
+  '- 大型文件优先用有界 edit 或分多次写入；确需整文件写入时拆成有界片段，避免一次输出超长文件内容。\n' +
+  '- 读取/探查先合并，已有证据足够就直接实施；不要重复读取未变化的文件或重复执行已确认完成的命令。\n' +
+  '- 上下文压缩或运行中断后，以任务计划、已完成工具结果与文件改动为准继续，不重复已完成的副作用。\n' +
+  '</long-task-guidance>'
+
 export interface PromptSourcePart {
   category: import('@nioma/protocol').PromptSourceCategory
   label: string
@@ -236,6 +248,9 @@ export function buildSystemPreambleSections(
   }
   if (mode === 'agent') {
     sections.push({ category: 'nioma_base', label: '完成真实性规则', text: COMPLETION_RULES })
+  }
+  if (mode === 'agent' && !toolsOff && (!child || hasAnyTool(['write', 'edit', 'read']))) {
+    sections.push({ category: 'nioma_base', label: '长任务规则', text: LONG_TASK_RULES })
   }
   if (mode === 'agent' && !child && hasAnyTool(['delegate_agent', 'delegate_agents'])) {
     sections.push({ category: 'nioma_base', label: '委派指引', text: DELEGATION_RULES })
@@ -336,10 +351,13 @@ export function buildSystemPreambleSections(
     const closedStatuses = new Set(['completed', 'cancelled', 'skipped', 'not_applicable'])
     const openTasks = tasks.filter((item) => !closedStatuses.has(item.status))
     const closedTasks = tasks.filter((item) => closedStatuses.has(item.status))
+    // 第二十一轮：超长计划同时限制未完成项的列出数量（每条 20 步 + 最近 10 条
+    // 已收尾），避免上百步的长任务把系统提示撑大并诱发重复生成；完整计划仍可
+    // 通过 task_list 查看，进度计数与未完成总数保持准确。
     const listedTasks =
       tasks.length <= 20
         ? tasks
-        : [...openTasks, ...closedTasks.slice(-10)].sort((a, b) => a.order - b.order)
+        : [...openTasks.slice(0, 20), ...closedTasks.slice(-10)].sort((a, b) => a.order - b.order)
     const omittedTasks = tasks.length - listedTasks.length
     const lines = [
       ...(goal ? [`本次任务目标（原始需求，压缩后仍以这里为准）：${goal}`] : []),

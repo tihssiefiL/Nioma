@@ -343,6 +343,45 @@ function currentWriteTarget(requested: string, grants: WorkspaceGrant[]): Resolv
   return resolved
 }
 
+
+/**
+ * 参数落盘前的最后一道防线（第二十一轮）：模型生成的参数可能因输出截断/解析
+ * 失败残缺（Pi 的 arguments 会退化成 `{}` 并带 argumentsError）。即使上层校验
+ * 被绕过，有副作用的 write/edit 也绝不使用残缺参数创建空文件或覆盖文件。
+ */
+export function withStrictArgumentGuard<T extends ToolDefinition>(tool: T): T {
+  const base = tool.execute
+  return {
+    ...tool,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const args = params as Record<string, unknown> | null | undefined
+      const invalid = (reason: string): never => {
+        throw new Error(`${describeError('INVALID_TOOL_ARGUMENTS', `${tool.name}: ${reason}`)}`)
+      }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        invalid('参数不是 JSON 对象')
+      }
+      const record = args as Record<string, unknown>
+      if (typeof record.path !== 'string' || !record.path.trim()) {
+        invalid('缺少 path')
+      }
+      if (tool.name === 'write') {
+        if (typeof record.content !== 'string') invalid('缺少 content')
+      } else if (tool.name === 'edit') {
+        const edits = record.edits
+        if (!Array.isArray(edits) || edits.length === 0) invalid('缺少 edits')
+        for (const edit of edits as unknown[]) {
+          if (!edit || typeof edit !== 'object') invalid('edit 项不是对象')
+          const item = edit as { oldText?: unknown; newText?: unknown }
+          if (typeof item.oldText !== 'string' || item.oldText.length === 0) invalid('oldText 为空')
+          if (typeof item.newText !== 'string') invalid('newText 不是字符串')
+        }
+      }
+      return (base as (...args: unknown[]) => unknown)(toolCallId, params, signal, onUpdate, ctx) as never
+    },
+  } as T
+}
+
 export function createGrantedWriteTool(
   grants: WorkspaceGrant[],
   collector: ChangeCollector,
@@ -399,7 +438,7 @@ export function createGrantedWriteTool(
       },
     },
   })
-  return wrapToolWithFileLock(raw, grants, coordination)
+  return withStrictArgumentGuard(wrapToolWithFileLock(raw, grants, coordination))
 }
 
 /**
@@ -701,7 +740,9 @@ export function createGrantedEditTool(
       },
     },
   })
-  return withEditFailureGuidance(wrapToolWithFileLock(editTool, grants, coordination), {
-    onEditInput: rememberEditInput,
-  })
+  return withStrictArgumentGuard(
+    withEditFailureGuidance(wrapToolWithFileLock(editTool, grants, coordination), {
+      onEditInput: rememberEditInput,
+    }),
+  )
 }

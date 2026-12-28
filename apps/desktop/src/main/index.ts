@@ -2,7 +2,7 @@ import './bootstrap'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
-import { AGENT_IPC, AGENT_PUSH, IPC, describeError, pickChannelModel, providerRequiresKey, resolveTaskResult, summarizeTaskPlan, toRemoteTaskResult } from '@nioma/protocol'
+import { AGENT_IPC, AGENT_PUSH, IPC, deriveTurnError, describeError, pickChannelModel, providerRequiresKey, resolveTaskResult, summarizeTaskPlan, toRemoteRunError, toRemoteTaskResult } from '@nioma/protocol'
 import {
   ANALYSIS_PUSH,
   DEFAULT_SHORTCUTS,
@@ -76,6 +76,7 @@ import { RemoteIdentityStore } from './services/remote/remote-identity'
 import { RemoteService } from './services/remote/remote-service'
 import { TurnQueueService } from './services/turn-queue'
 import { sessionSendBlockReason } from './services/session-dispatch-guard'
+import { canAutoRecover } from './services/turn-recovery'
 import { searchSessionsWithIndex } from './services/session-search'
 import { SearchIndexService } from './services/search-index-service'
 import { registerSearchIndexIpc } from './ipc/search-index'
@@ -1351,6 +1352,10 @@ app.whenReady().then(() => {
   // 关键步骤失败保留 pending-recovery 并自动/重复终态补偿，重复/冲突终态不重复投递。
   // 运行进度/无响应诊断：只被动消费既有事件，不额外模型调用/轮询/自动中止。
   const runProgress = new RunProgressTracker()
+  // 第二十一轮：终态结算完成后的自动恢复（默认关闭，仅隔离测试显式开启）。
+  // 只保存最近若干条终态事件，供 onSettled 判定一次受控恢复机会。
+  const finishedEventsForAutoRecovery = new Map<string, RunFinishedEvent>()
+  let maybeAutoRecover: ((runId: string) => void) | undefined
   // 仅隔离测试（NIOMA_E2E_RUNTIME_CRASH_HOOK）可通过 fixture 注入一次/多次
   // 终态历史写入失败，用于真实 Electron 验证结算阻断队列与补偿。
   let settlementSessionLogFaultRemaining = 0
@@ -1442,7 +1447,10 @@ app.whenReady().then(() => {
       resolveTaskPlan: (sessionId, runId) => taskStore.planForRun(sessionId, runId),
       // 无论首次结算、自动补偿、手动补偿还是重复终态补偿，只要真正进入 settled
       // 就统一同步运行进度（不依赖 renderer 推测结算状态）。
-      onSettled: (runId) => runProgress.markSettled(runId),
+      onSettled: (runId) => {
+        runProgress.markSettled(runId)
+        maybeAutoRecover?.(runId)
+      },
       onDiagnostic: (entry) => {
         if (entry.type === 'conflict') {
           console.error(
@@ -1583,20 +1591,44 @@ app.whenReady().then(() => {
             ...(lastRunId ? { lastRunId } : {}),
             ...(lastTurn ? { lastRunStatus: lastTurn.status } : {}),
             // 结构化任务结果（向后兼容：旧客户端忽略；不含工具输出/敏感路径）。
-            ...(lastTurn ? { lastTaskResult: toRemoteTaskResult(lastTurn) } : {}),
+            ...(lastTurn
+              ? {
+                  lastTaskResult: toRemoteTaskResult({
+                    ...lastTurn,
+                    ...(lastTurn.error
+                      ? { error: lastTurn.error }
+                      : deriveTurnError({ status: lastTurn.status, text: lastTurn.text })
+                        ? {
+                            error: deriveTurnError({
+                              status: lastTurn.status,
+                              text: lastTurn.text,
+                            })!,
+                          }
+                        : {}),
+                  }),
+                }
+              : {}),
           }
         })
       },
       turns: (sessionId) => {
         const root = projectStore.getProject(projectStore.getSession(sessionId)?.projectId ?? '')?.root
         const turns = sessionLog.readTurns(sessionId)
-        return turns.map(({ id, input, text, status, startedAt, steps, thinkingChars, thinkingRedacted, interactions, attachments, changes }, index) => {
+        return turns.map(({ id, input, text, status, startedAt, steps, thinkingChars, thinkingRedacted, interactions, attachments, changes, error }, index) => {
           // 历史只附带最近几轮可见思考，避免重复加载整个会话的 sidecar。
           const thinking = index >= turns.length - 3 && thinkingChars && !thinkingRedacted
             ? sessionLog.readThinking(sessionId, id)?.text.slice(-12000) : undefined
+          const runError = toRemoteRunError(
+            error ??
+              deriveTurnError({
+                status,
+                text,
+              }),
+          )
           return {
             id, input, text, status, startedAt,
             ...(thinking ? { thinking } : {}),
+            ...(runError ? { error: runError } : {}),
             steps: toRemoteConversationSteps(steps),
             decisions: (interactions ?? []).filter((item) => item.kind === 'approval').map((item) => ({
               title: item.ruleTitle ?? item.tool ?? '操作', approved: item.verdict === 'approved',
@@ -1641,7 +1673,7 @@ app.whenReady().then(() => {
         try {
           // 草稿附件在会话创建后才落入会话附件库；已有会话的 id 原样返回。
           const resolved = attachmentIds?.length ? remoteAttachmentStore.materialize(id, attachmentIds) : []
-          const runId = await sendDesktopMessage(id, content, resolved)
+          const runId = await agentIpc.send(id, content, resolved)
           return { sessionId: id, runId }
         } catch (error) {
           if (!sessionId && !sessionRunning(id) && !sessionLog.readTurns(id).length) projectStore.removeSession(id)
@@ -1993,6 +2025,13 @@ app.whenReady().then(() => {
                 taskPlan: planSummary,
               },
             }
+      // 必须在 handle 之前登记：onSettled 在 handle 内同步触发，自动恢复
+      // 需要按 runId 取到本次终态事件。
+      if (finishedEventsForAutoRecovery.size > 32) {
+        const oldest = finishedEventsForAutoRecovery.keys().next().value
+        if (typeof oldest === 'string') finishedEventsForAutoRecovery.delete(oldest)
+      }
+      finishedEventsForAutoRecovery.set(event.runId, finishedEvent)
       const finished = runSettlement.handle(finishedEvent)
       // 结算真正完成（含自动/手动/重复终态补偿）时由 settlement.onSettled 统一通知
       // runProgress.markSettled；这里不再自行标记，避免补偿成功却漏同步进度。
@@ -2130,7 +2169,7 @@ app.whenReady().then(() => {
     }
   }
 
-  const sendDesktopMessage = registerAgentIpc(
+  const agentIpc = registerAgentIpc(
     channelService,
     projectStore,
     runtime,
@@ -2166,6 +2205,63 @@ app.whenReady().then(() => {
     },
     (sessionId) => sessionSendBlockReason(runSettlement.sessionSettlementState(sessionId)),
   )
+  // 第二十一轮 P1：一次受控自动恢复。只在隔离测试模式 + 显式允许时启用，
+  // 正式环境默认不产生任何额外付费请求；同一故障链最多一次，用户可随时停止。
+  maybeAutoRecover = (runId: string): void => {
+    if (process.env.NIOMA_AUTO_RECOVERY_MODE !== 'isolated-test') return
+    if (process.env.NIOMA_AUTO_RECOVERY_ALLOW !== '1') return
+    if (app.isPackaged) return
+    const event = finishedEventsForAutoRecovery.get(runId)
+    if (!event || event.status === 'stopped' || event.status === 'done') return
+    const sessionId = event.sessionId
+    if (!projectStore.getSession(sessionId)) return
+    if (sessionRunning(sessionId) || runSettlement.sessionSettlementState(sessionId) !== 'idle') return
+    const turns = sessionLog.readTurns(sessionId)
+    const target = turns.find((turn) => turn.id === runId) ?? turns[turns.length - 1]
+    if (!target || target.id !== runId) return
+    const planSteps = taskStore.list(sessionId)
+    const source = { turn: target, turns, planSteps }
+    const denied =
+      (target.interactions ?? []).some((item) => item.verdict === 'denied') ||
+      (event.steps ?? []).some(
+        (step) =>
+          step.status === 'error' &&
+          /(USER_DENIED|APPROVAL_REQUIRED|APPROVAL_TIMEOUT|BLOCKED_COMMAND|SANDBOX_WRITE_DENIED|PATH_OUTSIDE_GRANT)/.test(
+            step.output ?? '',
+          ),
+      )
+    const maxTokens = Number(process.env.NIOMA_AUTO_RECOVERY_MAX_TOKENS ?? 400_000)
+    const maxMs = Number(process.env.NIOMA_AUTO_RECOVERY_MAX_MS ?? 600_000)
+    const overBudget =
+      (Number.isFinite(maxTokens) && (event.usage?.total ?? 0) > maxTokens) ||
+      (Number.isFinite(maxMs) && (event.durationMs ?? 0) > maxMs)
+    const decision = canAutoRecover({
+      source,
+      userStopped: false,
+      approvalDenied: denied,
+      securityBlocked: false,
+      authFailed: event.error?.rawCode === 'auth',
+      overBudget,
+      autoRecoveryEnabled: true,
+      isIsolatedTest: true,
+    })
+    if (!decision.ok) {
+      if (target.error) {
+        console.info(`[AutoRecovery] 跳过 run=${runId}: ${decision.reason}`)
+      }
+      return
+    }
+    void agentIpc
+      .continueTurn(sessionId, runId, { auto: true })
+      .then(() => {
+        console.info(`[AutoRecovery] 已对 run=${runId} 发起一次受控恢复`)
+      })
+      .catch((error: unknown) => {
+        console.warn(
+          `[AutoRecovery] 恢复失败 run=${runId}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      })
+  }
   turnQueue = new TurnQueueService({
     file: join(getConfigDir(), 'turn-queues.json'),
     isRunning: sessionRunning,
@@ -2173,7 +2269,7 @@ app.whenReady().then(() => {
     // 第十八轮 P0：统一调度资格判断，结算待补偿期间任何入口都不得提前派发。
     settlementState: (sessionId) => runSettlement.sessionSettlementState(sessionId),
     // 主进程唯一调度入口：桌面与手机的排队都经这里发出；回显走 run.snapshot 事件。
-    send: (sessionId, text) => sendDesktopMessage(sessionId, text),
+    send: (sessionId, text) => agentIpc.send(sessionId, text),
     onChanged: (sessionId) => {
       const service = turnQueue
       if (!service) return

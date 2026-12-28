@@ -203,6 +203,14 @@ export interface MockToolCall {
 export type MockStep =
   | { type: 'text'; text: string }
   | { type: 'tool_calls'; calls: MockToolCall[] }
+  /**
+   * 自定义原始 SSE 增量（第二十一轮）：用于模拟 Provider 以 repetition / length /
+   * content_filter 等 finish_reason 结束，以及参数被截断的残缺工具调用。
+   */
+  | {
+      type: 'raw'
+      deltas: Array<{ delta: Record<string, unknown>; finishReason?: string | null }>
+    }
   | { type: 'error'; status?: number; message?: string }
 
 export interface MockStepContext {

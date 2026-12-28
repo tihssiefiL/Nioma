@@ -140,6 +140,7 @@ import { flattenTree, mergeMentionTrees, resolveMentions, type FlatEntry } from 
 import { Markdown, StreamingMarkdown } from './Markdown'
 import { TurnDeliverables, TurnInteractions, statusLabel } from './TurnMeta'
 import { TurnOutcomeBadge } from './TurnOutcomeBadge'
+import { TurnErrorPanel } from './TurnErrorPanel'
 import { TurnDelegationSummary } from './TurnDelegationSummary'
 import { ChangeItems, TurnChanges } from './ChangeItems'
 import { RevertConflictDialog } from './RevertConflictDialog'
@@ -432,6 +433,7 @@ export function ChatView(): React.JSX.Element {
   // session status has not flipped to 'streaming' yet.
   const sendingRef = useRef(false)
   const [sending, setSending] = useState(false)
+  const [continuing, setContinuing] = useState<string | null>(null)
   const [stopping, setStopping] = useState(false)
   // Composer draft follows the conversation: the text shares its bucket key
   // with the attachment chips below, so switching panes never carries a
@@ -2422,9 +2424,29 @@ export function ChatView(): React.JSX.Element {
 
   // 历史消息只随展示数据更新。点击时取最新提交的处理函数，避免重试等操作
   // 捕获旧的模型选择、草稿或会话状态。
+  async function continueTask(turnId: string): Promise<void> {
+    if (!activeSessionId) return
+    if (status === 'streaming' || status === 'running') {
+      notify.warn({ title: '当前会话正在运行，结束后再继续任务' })
+      return
+    }
+    setContinuing(turnId)
+    try {
+      const result = await window.nioma.agent?.continueTurn?.({
+        sessionId: activeSessionId,
+        turnId,
+      })
+      if (!result) throw new Error('当前版本不支持继续任务')
+    } catch (cause) {
+      notify.error({ title: '无法继续任务', description: formatIpcError(cause, '继续任务失败') })
+    } finally {
+      setContinuing(null)
+    }
+  }
+
   const actions: ChatActions = {
     copyMessage, quoteMessage, saveMessageAsTemplate, forkFrom, rewindFrom, loadThinking,
-    openGeneratedFile, openMessageFile, revert, revertTurn, openChangedFile, retry,
+    openGeneratedFile, openMessageFile, revert, revertTurn, openChangedFile, retry, continueTask,
   }
   const historyActions = useRef<ChatActions>(actions)
   useLayoutEffect(() => { historyActions.current = actions }, [actions])
@@ -2709,6 +2731,7 @@ export function ChatView(): React.JSX.Element {
             ) : null}
             <HistoryMessageList
               messages={visibleHistory}
+              continuingTurnId={continuing}
               turnNumbers={turnNumbers}
               activeSessionId={activeSessionId}
               project={project}
@@ -2761,6 +2784,7 @@ export function ChatView(): React.JSX.Element {
                 actionsRef={historyActions}
                 setExecutionDetails={setExecutionDetails}
                 setGallery={setGallery}
+                continuingTurnId={continuing}
               />
             ) : null}
           </>
@@ -2953,6 +2977,7 @@ interface ChatActions {
   revertTurn: (turnId: string, strategy?: 'overwrite' | 'merge') => Promise<void>
   openChangedFile: (file: ChangedFile) => boolean
   retry: (assistantMessageId: string) => Promise<void>
+  continueTask: (turnId: string) => Promise<void>
 }
 
 type GalleryState = { items: AttachmentInfo[]; index: number }
@@ -2979,6 +3004,7 @@ interface MessageArticleProps {
   actionsRef: MutableRefObject<ChatActions>
   setExecutionDetails: (value: { sessionId: string; runId: string } | null) => void
   setGallery: Dispatch<SetStateAction<GalleryState | null>>
+  continuingTurnId?: string | null
 }
 
 /**
@@ -3010,6 +3036,7 @@ const MessageArticle = memo(function MessageArticle({
   actionsRef,
   setExecutionDetails,
   setGallery,
+  continuingTurnId,
 }: MessageArticleProps): React.JSX.Element {
   const actions = actionsRef
   const toolSteps = streaming ? (liveToolSteps ?? EMPTY_STEPS) : (message.steps ?? EMPTY_STEPS)
@@ -3107,6 +3134,7 @@ const MessageArticle = memo(function MessageArticle({
     )
   }
 
+  // 追加指令属于当前轮，单独展示但不增加可回退的轮次。
   return (
     <article
       key={message.id}
@@ -3118,6 +3146,20 @@ const MessageArticle = memo(function MessageArticle({
       {...(message.turnId ? { 'data-turn-id': message.turnId } : {})}
       {...(turnNumber !== undefined ? { 'data-turn-number': turnNumber } : {})}
     >
+      {message.role === 'assistant' && toolSteps.map(step => {
+        if (step.name !== '追加指令' || step.status !== 'ok') return null
+        const text = (step.input as { text?: unknown } | null)?.text
+        if (typeof text !== 'string' || !text.trim()) return null
+        return (
+          <article key={step.id} className="message user steer-message" data-message-role="user">
+            <MessageAvatar role="user" />
+            <div className="message-body">
+              <div className="message-role">你 · 追加到本轮</div>
+              <div className="message-text">{text}</div>
+            </div>
+          </article>
+        )
+      })}
       <MessageAvatar role={message.role} />
       <div className="message-body">
         <div className="message-role">
@@ -3133,6 +3175,11 @@ const MessageArticle = memo(function MessageArticle({
           ) : (
             'Nioma'
           )}
+          {message.recovery ? (
+            <span className="worker-turn-tag">
+              {message.recovery.auto ? '自动恢复' : '继续任务'}
+            </span>
+          ) : null}
         </div>
         {message.role === 'assistant' ? (
           <ThinkingStepsFlow
@@ -3219,6 +3266,15 @@ const MessageArticle = memo(function MessageArticle({
           onFileMenu={changedFileMenu}
         />
         <TurnDeliverables deliverables={message.deliverables} changes={message.changes ?? []} />
+        {message.role === 'assistant' ? (
+          <TurnErrorPanel
+            message={message}
+            sessionId={activeSessionId}
+            runBusy={runBusy}
+            continuing={continuingTurnId === message.turnId}
+            onContinue={(turnId) => actions.current.continueTask(turnId)}
+          />
+        ) : null}
         {message.role === 'assistant' && message.outcome ? (
           <TurnOutcomeBadge
             outcome={message.outcome}
@@ -3291,6 +3347,7 @@ const MessageArticle = memo(function MessageArticle({
 
 interface HistoryMessageListProps {
   messages: ChatMessage[]
+  continuingTurnId?: string | null
   turnNumbers: Map<string, number>
   activeSessionId: string | null
   project: { id: string; root: string } | null
@@ -3343,6 +3400,7 @@ const HistoryMessageList = memo(function HistoryMessageList(
           actionsRef={props.actionsRef}
           setExecutionDetails={props.setExecutionDetails}
           setGallery={props.setGallery}
+          continuingTurnId={props.continuingTurnId}
         />
       ))}
     </>

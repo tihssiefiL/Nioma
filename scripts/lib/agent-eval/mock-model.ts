@@ -33,6 +33,14 @@ export function buildSseBody(step: MockStep, index: number): string {
     )
   }
 
+  if (step.type === 'raw') {
+    let body = ''
+    for (const item of step.deltas) {
+      body += chunk(item.delta, item.finishReason ?? null)
+    }
+    return body + 'data: [DONE]\n\n'
+  }
+
   if (step.type === 'tool_calls') {
     const toolCalls = step.calls.map((call, callIndex) => ({
       index: callIndex,

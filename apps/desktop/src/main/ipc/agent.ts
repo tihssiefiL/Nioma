@@ -1,6 +1,7 @@
 import { app, ipcMain } from 'electron'
 import {
   AGENT_IPC,
+  describeError,
   normalizeMcpSessionChoice,
   pickChannelModel,
   sessionScopeOf,
@@ -59,6 +60,11 @@ import {
   mergeMcpPlanWithPlugins,
   mergePluginSkills,
 } from '../services/plugin-run'
+import {
+  buildRecoveryPrompt,
+  recoveryEligibility,
+  recoveryVisibleInput,
+} from '../services/turn-recovery'
 
 /**
  * Channel + model + working directory for a session's model calls. Shared by
@@ -217,6 +223,7 @@ export function registerAgentIpc(
     )
   })
   const remoteSend = Symbol('remoteSend')
+  const continueOrigin = Symbol('continueOrigin')
   const send = async (
       origin: unknown,
       input: unknown,
@@ -227,6 +234,8 @@ export function registerAgentIpc(
       expertId?: unknown,
       selectedQuotes?: unknown,
       verification?: unknown,
+      /** “继续任务”恢复上下文（内部参数：渲染层不会直接传）。 */
+      recovery?: { prompt: string; fromTurnId: string; auto?: boolean },
     ) => {
     if (typeof input !== 'string') throw new Error('消息不能为空')
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
@@ -278,6 +287,16 @@ export function registerAgentIpc(
         !verification.every(c => typeof c === 'string' && c.trim() && c.length <= 1000 && !/[\r\n\0]/.test(c)))) {
       throw new Error('自动验收仅支持普通项目会话，最多 10 条单行命令，每条最多 1000 字')
     }
+    if (
+      recovery !== undefined &&
+      (typeof recovery.prompt !== 'string' ||
+        !recovery.prompt.trim() ||
+        recovery.prompt.length > 8000 ||
+        typeof recovery.fromTurnId !== 'string' ||
+        !recovery.fromTurnId)
+    ) {
+      throw new Error('恢复上下文无效')
+    }
 
     // Legacy sessions without a binding use the first configured channel;
     // once bound, a deleted channel must be reselected explicitly instead of
@@ -310,7 +329,8 @@ export function registerAgentIpc(
     // 快捷指令：输入以 `/name 参数` 命中生效插件的指令时，用模板正文作为本轮提示词；
     // 会话记录里仍保留用户原样输入的文本。
     const expandedInput = expandPluginInput(pluginPlan, input)
-    const runInput = expandedInput.input.trim()
+    // “继续任务”时给模型的是有界恢复上下文，界面/日志显示的是简短继续指令。
+    const runInput = recovery ? recovery.prompt : expandedInput.input.trim()
     const attachments = attachmentService.resolve(sessionId, selectedAttachmentIds)
     const attachmentInfo: AttachmentInfo[] = attachments.map((item) => ({
       id: item.id,
@@ -381,7 +401,7 @@ export function registerAgentIpc(
     // 作用域由 memory-inference 统一决定：项目绑定会话写当前项目，普通 Chat 写本会话，
     // 只有明确跨项目偏好才写全局；通用助手不做自动推断（临时检查结果与本机敏感信息
     // 不该被自动写进长期记忆）。
-    if (canInferMemory(session) && memoryStore.isEnabled()) {
+    if (!recovery && canInferMemory(session) && memoryStore.isEnabled()) {
       recordInferredMemories(memoryStore, input, memoryViewer)
     }
 
@@ -449,7 +469,7 @@ export function registerAgentIpc(
     let advisorAdvice: { expertName: string; advice: string } | null = null
     // 只有 Agent 会话能派子会话：Chat 模式没有任何工具，咨询必然失败，
     // 提前拦下也就不会推一条空的「咨询中」。
-    if (session.mode === 'agent' && effectiveExpertId && consultExpert) {
+    if (!recovery && session.mode === 'agent' && effectiveExpertId && consultExpert) {
       const controller = new AbortController()
       consulting.set(sessionId, controller)
       try {
@@ -540,6 +560,15 @@ export function registerAgentIpc(
       ...(childScopeToolPolicy(session.childWriteScope)
         ? { toolPolicy: childScopeToolPolicy(session.childWriteScope) }
         : {}),
+      ...(recovery
+        ? {
+            recovery: {
+              fromTurnId: recovery.fromTurnId,
+              ...(recovery.auto ? { auto: true } : {}),
+            },
+            visibleInput: input.trim(),
+          }
+        : {}),
       ...startPoint,
     })
 
@@ -586,6 +615,15 @@ export function registerAgentIpc(
         ...(advisorAdvice ? { advisor: advisorAdvice } : {}),
         // 引用随轮次落盘：刷新后仍能看出这一轮引用了哪段原文。
         ...(selectionQuotes.length > 0 ? { quotes: selectionQuotes } : {}),
+        // 恢复轮次来源随轮次落盘：重启后仍能识别“继续任务”的恢复链。
+        ...(recovery
+          ? {
+              recovery: {
+                fromTurnId: recovery.fromTurnId,
+                ...(recovery.auto ? { auto: true } : {}),
+              },
+            }
+          : {}),
       },
     )
 
@@ -599,7 +637,7 @@ export function registerAgentIpc(
       }, runSnapshots?.forSession(sessionId)))
     }
 
-    const title = deriveSessionTitle(session.title, input)
+    const title = recovery ? '' : deriveSessionTitle(session.title, input)
     // Every send refreshes the session: sidebar ordering, the relative
     // "X 天前" stamp and the 30-day archive split all read updatedAt.
     // The title patch is optional; the timestamp bump is the point.
@@ -739,9 +777,73 @@ export function registerAgentIpc(
       ...(target.projectRoot ? { cwd: target.projectRoot } : {}),
     })
   })
-  return async (sessionId: string, content: string, attachmentIds: string[] = []) => {
-    const result = await send(remoteSend, content, sessionId, [], attachmentIds)
-    if (!('runId' in result)) throw new Error('发送已取消')
-    return result.runId
+  /**
+   * 继续被 Provider 中断的轮次（第二十一轮）：构建有界恢复上下文并在同一会话
+   * 开一个新 runId 的新轮次；原失败轮次保持不动，权限沿用会话当前授权，
+   * 不扩权、不重发原始用户消息、不重放残缺工具参数。
+   */
+  const continueTurn = async (
+    sessionId: string,
+    turnId?: string,
+    options: { auto?: boolean } = {},
+  ): Promise<{ runId: string; fromTurnId: string }> => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    const session = store.getSession(sessionId)
+    if (!session) throw new Error('会话不存在，请刷新会话列表')
+    const blocked = sessionSendBlockReason?.(sessionId)
+    if (blocked) throw new Error(describeError('RUN_RECOVERY_BLOCKED', blocked))
+    const turns = sessionLog.readTurns(sessionId)
+    if (turns.length === 0) {
+      throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', '这段对话还没有可继续的轮次'))
+    }
+    const target = turnId ? turns.find((turn) => turn.id === turnId) : turns[turns.length - 1]
+    if (!target) {
+      throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', '找不到要继续的轮次'))
+    }
+    const planSteps = taskStore?.list(sessionId) ?? []
+    const source = { turn: target, turns, planSteps }
+    const eligibility = recoveryEligibility(source)
+    if (!eligibility.ok) {
+      throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', eligibility.reason))
+    }
+    const prompt = buildRecoveryPrompt(source)
+    const visibleInput = recoveryVisibleInput(source)
+    const result = await send(
+      continueOrigin,
+      visibleInput,
+      sessionId,
+      [],
+      [],
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { prompt, fromTurnId: target.id, ...(options.auto ? { auto: true } : {}) },
+    )
+    if (!('runId' in result)) {
+      throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', '会话已停在发送前'))
+    }
+    return { runId: result.runId, fromTurnId: target.id }
+  }
+  ipcMain.handle(AGENT_IPC.CONTINUE, (_event, input: unknown) => {
+    if (!input || typeof input !== 'object') throw new Error('继续任务参数无效')
+    const record = input as { sessionId?: unknown; turnId?: unknown }
+    if (typeof record.sessionId !== 'string' || !record.sessionId) throw new Error('会话 ID 无效')
+    if (record.turnId !== undefined && typeof record.turnId !== 'string') {
+      throw new Error('轮次 ID 无效')
+    }
+    return continueTurn(
+      record.sessionId,
+      typeof record.turnId === 'string' && record.turnId ? record.turnId : undefined,
+    )
+  })
+
+  return {
+    send: async (sessionId: string, content: string, attachmentIds: string[] = []) => {
+      const result = await send(remoteSend, content, sessionId, [], attachmentIds)
+      if (!('runId' in result)) throw new Error('发送已取消')
+      return result.runId
+    },
+    continueTurn,
   }
 }

@@ -6,6 +6,7 @@ import type { PickedElementRef } from './page'
 import type { SelectionQuote } from './quote'
 import type { SessionMode, SessionScope, SessionToolMode } from './project'
 import type { ShellCommandEndStatus, ShellCommandSource } from './shell'
+import type { RunErrorInfo } from './run-error'
 
 export const RUNTIME_PROTOCOL_VERSION = 1
 
@@ -209,6 +210,16 @@ export interface RuntimePayloadMap {
      */
     executionRecord?: import('./timeline').ExecutionCapturePolicy
     /**
+     * 这一轮是用户点击“继续任务”发起的恢复轮次（第二十一轮）。
+     * 只用于记录来源与界面标注，不授予任何新权限，也不改变系统提示档位。
+     */
+    recovery?: { fromTurnId: string; auto?: boolean }
+    /**
+     * 面向用户显示的本轮输入（与 `input` 不同时才传：例如“继续任务”时
+     * `input` 是给模型的有界恢复上下文，界面/日志只显示这句简短指令）。
+     */
+    visibleInput?: string
+    /**
      * Where this run continues from, when the conversation is on a rewound
      * branch:
      * - a string: continue after that Pi entry;
@@ -284,6 +295,10 @@ export type RuntimeEvent =
       kind: 'event'
       type: 'run.started'
       scheduledInput?: string
+      /** “继续任务”等由宿主生成的可见输入；与模型实际提示词分离。 */
+      visibleInput?: string
+      /** 本轮是恢复轮次：来源轮次与是否自动恢复。 */
+      recovery?: { fromTurnId: string; auto?: boolean }
       runId: string
       sessionId: string
       /** Epoch ms the runtime accepted the turn; basis for the live clock. */
@@ -525,6 +540,11 @@ export type RuntimeEvent =
       piLeafIdBefore?: string
       /** 本轮失败/验证的结构化摘要，供宿主与评测核对完成真实性。 */
       outcome?: TurnOutcomeSummary
+      /**
+       * 结构化运行错误（第二十一轮）：Provider 终止原因分类、原始码与可恢复标记。
+       * 与助手正文分离：`text` 只保留已经生成的有效回答片段，技术错误不再塞进正文。
+       */
+      error?: RunErrorInfo
       /** 本轮为父任务且发生子会话委派时的批次成本/交付汇总（第十一轮）。 */
       delegation?: import('./agent').DelegationBatchSummary
     }

@@ -438,7 +438,13 @@ export class WorkerService {
       text: event.text ?? '',
       ...(event.changes ? { changes: event.changes } : {}),
       ...(event.deliverables ? { deliverables: event.deliverables } : {}),
-      ...(event.status === 'failed' && event.text ? { failureReason: event.text } : {}),
+      ...(event.error ? { error: event.error } : {}),
+      ...(event.status === 'failed'
+        ? {
+            failureReason:
+              event.error?.message ?? (event.text?.trim() || undefined),
+          }
+        : {}),
     })
     if (lifecycle === 'done' && delivery.succeeded) {
       const result = buildWorkerResult(event, task, finishedAt, delivery)

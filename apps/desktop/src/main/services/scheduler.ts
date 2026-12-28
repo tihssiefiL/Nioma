@@ -152,6 +152,8 @@ export class Scheduler {
       outcome?: TurnOutcomeSummary
       changes?: readonly TaskResultChangeLike[]
       deliverables?: readonly TurnDeliverable[]
+      /** 结构化运行错误（第二十一轮）：让调度记录得到可读中断原因。 */
+      error?: import('@nioma/protocol').RunErrorInfo
       /** 调用方已计算的统一结果，优先使用。 */
       result?: TaskResult
     } = {},
@@ -175,6 +177,7 @@ export class Scheduler {
             text,
             ...(details.changes ? { changes: details.changes } : {}),
             ...(details.deliverables ? { deliverables: details.deliverables } : {}),
+            ...(details.error ? { error: details.error } : {}),
             ...(note ? { failureReason: note } : {}),
           }))
         : undefined
