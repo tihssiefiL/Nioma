@@ -714,8 +714,12 @@ declare global {
       ): Promise<import('@nioma/protocol').DataSecurityMigrationSummary | null>
       migrationCancel(): Promise<boolean>
       migrationRollback(): Promise<import('@nioma/protocol').DataSecurityMigrationSummary>
+      migrationRollbackPreview(): Promise<import('@nioma/protocol').DataSecurityRollbackPreview>
       migrationStatus(): Promise<import('@nioma/protocol').DataSecurityMigrationSummary | null>
-      cleanupLegacy(confirm: boolean): Promise<{ removed: number }>
+      cleanupLegacyPreflight(): Promise<import('@nioma/protocol').DataSecurityCleanupPreflight>
+      cleanupLegacy(
+        confirm: boolean,
+      ): Promise<import('@nioma/protocol').DataSecurityCleanupResult>
       onEvent(
         listener: (event: import('@nioma/protocol').DataSecurityMigrationProgressEvent) => void,
       ): () => void

@@ -306,14 +306,20 @@ export class BackupTaskManager {
     }
     // worker 被强制终止时不会执行 finally：由主进程清理该任务的归档临时文件，
     // 不触碰已原子 rename 的最终归档或其他任务文件。
+    // 第二十七轮审计修复：不再按宽泛的名称前缀删除，只匹配备份写出临时文件
+    // 的精确模式 `${archiveFile}.${pid}.${uuid}(.payload)?.tmp`，避免误删用户
+    // 同名目录里的其他文件。
     if (record.archiveFile) {
       try {
         const dir = dirname(record.archiveFile)
         const base = basename(record.archiveFile)
-        const prefix = `${base}.partial-`
+        const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const tmpPattern = new RegExp(
+          `^${escaped}\\.\\d+\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\\.payload)?\\.tmp$`,
+        )
         if (existsSync(dir)) {
           for (const name of readdirSync(dir)) {
-            if (name.startsWith(prefix)) {
+            if (tmpPattern.test(name)) {
               rmSync(join(dir, name), { force: true })
             }
           }

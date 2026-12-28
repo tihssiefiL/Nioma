@@ -21,7 +21,6 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
-  rmSync,
   statSync,
   statfsSync,
   writeFileSync,
@@ -38,6 +37,20 @@ import { createEncryptedChangeBackupStore } from './change-backup.ts'
 import { EncryptedPiTranscriptStore } from './pi-session-encryption.ts'
 import { createEncryptedBackup, readEncryptedBackup } from './prototype/backup.ts'
 import { acquireOwnershipLock, OwnershipLockError } from './prototype/lock-ownership.ts'
+import {
+  cleanupOwnedEntries,
+  fingerprintFile,
+  readOwnershipManifest,
+  writeOwnershipManifest,
+  OWNERSHIP_MANIFEST_FORMAT,
+  OWNERSHIP_MANIFEST_VERSION,
+  type CleanupRetainedEntry,
+  type OwnedCleanupOptions,
+  type OwnedCleanupResult,
+  type OwnershipEntry,
+  type OwnershipScope,
+  type TransactionOwnershipManifest,
+} from './transaction-owned-cleanup.ts'
 
 const MIGRATION_FORMAT = 'nioma-experiment-migration'
 const MIGRATION_VERSION = 1
@@ -71,6 +84,8 @@ export type ExperimentMigrationState =
   | 'interrupted'
   | 'rollback-required'
   | 'rolled-back'
+  /** 回滚已执行但仍有无法确认归属/已变化的内容保留（不能声称完整回滚，可重试）。 */
+  | 'rollback-partial'
 
 export interface MigrationStepRecord {
   id: string
@@ -96,6 +111,16 @@ export interface MigrationVerificationRecord {
   verifiedAt: number
 }
 
+export interface MigrationRollbackRecord {
+  at: number
+  complete: boolean
+  removedFiles: string[]
+  retained: Array<{ rel: string; reason: string; detail?: string }>
+  directoriesRemoved: number
+  rootRemoved: boolean
+  errors: Array<{ rel: string; code: string; message: string }>
+}
+
 export interface MigrationReport {
   format: typeof MIGRATION_FORMAT
   version: typeof MIGRATION_VERSION
@@ -114,6 +139,10 @@ export interface MigrationReport {
   failure?: { code: string; message: string; at: number }
   verification?: MigrationVerificationRecord
   resumedCount?: number
+  /** 本次迁移涉及的会话 ID（清理/回滚前用于重新验证加密权威可读性）。 */
+  sessions?: string[]
+  /** 最近一次回滚的诊断结果（不声称成功除非 complete）。 */
+  rollback?: MigrationRollbackRecord
 }
 
 export class ExperimentMigrationError extends Error {
@@ -300,6 +329,262 @@ function availableDiskBytes(dir: string): number {
       current = parent
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// 第二十七轮：迁移事务归属清单（仅适用于当前事务明确覆盖的文件）
+// ---------------------------------------------------------------------------
+
+const SOURCE_TOP_LEVEL_FILES = [
+  'projects.json',
+  'memory.json',
+  'todos.json',
+  'schedules.json',
+  'skills-index.json',
+  'library-templates.json',
+  'ui.json',
+  'git-drafts.json',
+  'skill-usage.jsonl',
+] as const
+
+const SOURCE_DIR_SCOPES = ['sessions', 'skills', 'library-assets', 'backups', 'audit', 'logs/terminal'] as const
+
+const TARGET_CONTROL_PREFIXES = ['keys/', 'state/'] as const
+const TARGET_CONTROL_FILES = new Set(['migration-state.json', 'migration.lock'])
+
+function isTargetControlFile(rel: string): boolean {
+  if (TARGET_CONTROL_FILES.has(rel)) return true
+  return TARGET_CONTROL_PREFIXES.some((prefix) => rel.startsWith(prefix))
+}
+
+export interface SourceCoverage {
+  /** 本次迁移明确覆盖的源文件（相对配置目录 POSIX 路径）。 */
+  files: string[]
+  /** 覆盖文件所在（及其祖先）目录，仅用于「确认属于本次迁移且为空时」回收。 */
+  dirs: string[]
+}
+
+/**
+ * 枚举本次迁移实际覆盖的旧明文文件集合（与迁移写入路径严格对应）。
+ * 仅用于归属清单与安全清理；不删除任何内容，也不假设未列入者为可清。
+ */
+export function collectSourceCoverage(configDir: string, sessionIds: string[]): SourceCoverage {
+  const files = new Set<string>()
+  const dirs = new Set<string>()
+  const addDirChain = (rel: string): void => {
+    const parts = rel.split('/')
+    parts.pop()
+    while (parts.length > 0) {
+      dirs.add(parts.join('/'))
+      parts.pop()
+    }
+  }
+  const addFile = (rel: string): void => {
+    const abs = join(configDir, rel)
+    let st
+    try {
+      st = lstatSync(abs)
+    } catch {
+      return
+    }
+    if (st.isSymbolicLink() || !st.isFile()) return
+    files.add(rel)
+    addDirChain(rel)
+  }
+  for (const rel of SOURCE_TOP_LEVEL_FILES) addFile(rel)
+
+  for (const sessionId of sessionIds) {
+    const dir = join(configDir, 'sessions', sessionId)
+    if (!existsSync(dir)) continue
+    for (const name of [
+      'events.jsonl',
+      'tasks.json',
+      'analysis.json',
+      'shell.json',
+      'references.json',
+      'attachments.json',
+    ]) {
+      addFile(`sessions/${sessionId}/${name}`)
+    }
+    const thinkingDir = join(dir, 'thinking')
+    if (existsSync(thinkingDir)) {
+      for (const name of readdirSync(thinkingDir)) {
+        if (name.endsWith('.md')) addFile(`sessions/${sessionId}/thinking/${name}`)
+      }
+    }
+    const piDir = join(dir, 'pi')
+    if (existsSync(piDir)) {
+      if (existsSync(join(piDir, 'current.json'))) addFile(`sessions/${sessionId}/pi/current.json`)
+      let transcriptFile: string | null = null
+      const pointer = readJsonFile<{ path?: unknown }>(join(piDir, 'current.json'))
+      if (typeof pointer?.path === 'string' && existsSync(pointer.path)) {
+        transcriptFile = pointer.path
+      } else {
+        const last = readdirSync(piDir)
+          .filter((name) => name.endsWith('.jsonl'))
+          .sort()
+          .at(-1)
+        if (last) transcriptFile = join(piDir, last)
+      }
+      if (transcriptFile) {
+        const relInPi = relative(piDir, transcriptFile)
+        if (relInPi && !relInPi.startsWith('..') && !relInPi.includes(sep)) {
+          addFile(`sessions/${sessionId}/pi/${relInPi}`)
+        }
+      }
+    }
+    const attachmentsPath = join(dir, 'attachments.json')
+    const uploadsDir = join(dir, 'uploads')
+    if (existsSync(attachmentsPath) && existsSync(uploadsDir)) {
+      try {
+        const shape = JSON.parse(readFileSync(attachmentsPath, 'utf8')) as {
+          items?: Array<{ id?: unknown }>
+        }
+        const uploadNames = readdirSync(uploadsDir)
+        for (const item of shape.items ?? []) {
+          const itemId = typeof item?.id === 'string' ? item.id : ''
+          if (!itemId) continue
+          const file = uploadNames.find((name) => name.startsWith(`${itemId}-`) || name === itemId)
+          if (file) addFile(`sessions/${sessionId}/uploads/${file}`)
+        }
+      } catch {
+        /* 索引损坏时该会话附件不进入可清理清单（默认保留） */
+      }
+    }
+  }
+
+  const skillsDir = join(configDir, 'skills')
+  if (existsSync(skillsDir)) {
+    for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || !safeSessionId(entry.name)) continue
+      const root = join(skillsDir, entry.name)
+      if (!existsSync(join(root, 'SKILL.md'))) continue
+      for (const resource of listFilesRecursive(root)) {
+        addFile(`skills/${entry.name}/${resource.rel}`)
+      }
+    }
+  }
+  const assetsDir = join(configDir, 'library-assets')
+  if (existsSync(assetsDir)) {
+    for (const name of readdirSync(assetsDir)) {
+      const abs = join(assetsDir, name)
+      try {
+        if (lstatSync(abs).isFile() && !lstatSync(abs).isSymbolicLink()) addFile(`library-assets/${name}`)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  const backupsRoot = join(configDir, 'backups')
+  if (existsSync(backupsRoot)) {
+    for (const entry of readdirSync(backupsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      for (const file of listFilesRecursive(join(backupsRoot, entry.name))) {
+        addFile(`backups/${entry.name}/${file.rel}`)
+      }
+    }
+  }
+  const auditDir = join(configDir, 'audit')
+  if (existsSync(auditDir)) {
+    for (const name of readdirSync(auditDir)) {
+      if (name.endsWith('.jsonl')) addFile(`audit/${name}`)
+    }
+  }
+  const terminalDir = join(configDir, 'logs', 'terminal')
+  if (existsSync(terminalDir)) {
+    for (const name of readdirSync(terminalDir)) {
+      if (name.endsWith('.jsonl')) addFile(`logs/terminal/${name}`)
+    }
+  }
+  return { files: [...files].sort(), dirs: [...dirs].sort() }
+}
+
+function buildOwnershipScopes(): OwnershipScope[] {
+  const scopes: OwnershipScope[] = []
+  for (const rel of SOURCE_TOP_LEVEL_FILES) scopes.push({ root: 'source', rel })
+  for (const rel of SOURCE_DIR_SCOPES) scopes.push({ root: 'source', rel })
+  scopes.push({ root: 'target', rel: '' })
+  return scopes
+}
+
+/** 目标加密根下的文件归属快照（只记录普通文件/目录；符号链接不入清单）。 */
+function collectTargetOwnershipEntries(
+  targetRoot: string,
+  previous: Map<string, OwnershipEntry>,
+  options: { verified: boolean; at: number },
+): OwnershipEntry[] {
+  const out: OwnershipEntry[] = []
+  if (!existsSync(targetRoot)) return out
+  const walk = (absDir: string, relDir: string): void => {
+    let names: string[]
+    try {
+      names = readdirSync(absDir).sort()
+    } catch {
+      return
+    }
+    for (const name of names) {
+      const abs = join(absDir, name)
+      const rel = relDir ? `${relDir}/${name}` : name
+      let st
+      try {
+        st = lstatSync(abs)
+      } catch {
+        continue
+      }
+      if (st.isSymbolicLink()) continue
+      if (st.isDirectory()) {
+        out.push({
+          root: 'target',
+          rel,
+          kind: 'directory',
+          category: 'control',
+          mutable: true,
+          migrated: true,
+          verified: true,
+          recordedAt: previous.get(rel)?.recordedAt ?? options.at,
+        })
+        walk(abs, rel)
+        continue
+      }
+      if (!st.isFile()) continue
+      if (isTargetControlFile(rel)) {
+        out.push({
+          root: 'target',
+          rel,
+          kind: 'file',
+          category: 'control',
+          mutable: true,
+          migrated: true,
+          bytes: st.size,
+          recordedAt: previous.get(rel)?.recordedAt ?? options.at,
+        })
+        continue
+      }
+      let fp
+      try {
+        fp = fingerprintFile(abs)
+      } catch {
+        fp = null
+      }
+      if (!fp) continue
+      const prev = previous.get(rel)
+      const prevVerified = prev?.kind === 'file' && prev.sha256 === fp.sha256 && prev.verified === true
+      out.push({
+        root: 'target',
+        rel,
+        kind: 'file',
+        category: 'migrated-data',
+        bytes: fp.bytes,
+        sha256: fp.sha256,
+        identity: fp.identity,
+        migrated: true,
+        verified: options.verified || prevVerified,
+        recordedAt: prev?.recordedAt ?? options.at,
+      })
+    }
+  }
+  walk(targetRoot, '')
+  return out
 }
 
 export function migrationReportPath(configDir: string): string {
@@ -544,6 +829,72 @@ export async function runExperimentMigration(
   const startedAt = resuming && existingReport ? existingReport.startedAt : now()
   const migrationId = resuming && existingReport ? existingReport.migrationId : randomUUID().slice(0, 12)
   const provider = createMigrationProvider(options.testRootKeyHex, targetRoot)
+  const existingManifestRead = readOwnershipManifest(configDir)
+  if (existingManifestRead.kind === 'corrupt' && (resuming || existsSync(targetRoot))) {
+    try {
+      lock.release()
+    } catch {
+      /* ignore */
+    }
+    throw new ExperimentMigrationError(
+      'OWNERSHIP_CONFLICT',
+      `迁移事务归属清单损坏，无法确认目标目录归属，拒绝继续（${existingManifestRead.message}）`,
+    )
+  }
+  const resumedManifest =
+    resuming &&
+    existingManifestRead.kind === 'ok' &&
+    existingManifestRead.manifest.transactionId === migrationId &&
+    existingManifestRead.manifest.installationId === provider.instanceId &&
+    resolve(existingManifestRead.manifest.sourceRoot) === configDir &&
+    resolve(existingManifestRead.manifest.targetRoot) === resolve(targetRoot)
+      ? existingManifestRead.manifest
+      : null
+  let ownershipManifest: TransactionOwnershipManifest = resumedManifest
+    ? { ...resumedManifest, updatedAt: now() }
+    : {
+        format: OWNERSHIP_MANIFEST_FORMAT,
+        version: OWNERSHIP_MANIFEST_VERSION,
+        transactionId: migrationId,
+        installationId: provider.instanceId,
+        storageGeneration: null,
+        operation: 'plaintext-to-encrypted-migration',
+        sourceRoot: configDir,
+        targetRoot,
+        createdAt: startedAt,
+        updatedAt: now(),
+        scopes: buildOwnershipScopes(),
+        entries: [],
+      }
+  const persistOwnershipManifest = (): void => {
+    ownershipManifest.updatedAt = now()
+    writeOwnershipManifest(configDir, ownershipManifest)
+  }
+  /** 刷新目标加密根的文件归属（只记录当前实际存在的普通文件/目录）。 */
+  const refreshTargetOwnership = (options2: { verified: boolean }): void => {
+    const previous = new Map<string, OwnershipEntry>()
+    for (const entry of ownershipManifest.entries) {
+      if (entry.root === 'target') previous.set(entry.rel, entry)
+    }
+    const entries = collectTargetOwnershipEntries(targetRoot, previous, {
+      verified: options2.verified,
+      at: now(),
+    })
+    ownershipManifest.entries = [
+      ...ownershipManifest.entries.filter((entry) => entry.root !== 'target'),
+      ...entries,
+    ]
+    const stateInfo = readStorageState(targetRoot)
+    if (stateInfo.kind === 'ok') ownershipManifest.storageGeneration = stateInfo.state.generation
+    persistOwnershipManifest()
+  }
+  const safeRefreshTargetOwnership = (verified: boolean): void => {
+    try {
+      refreshTargetOwnership({ verified })
+    } catch {
+      /* 清理/取消路径不因归属快照失败而丢失原始错误 */
+    }
+  }
   const report: MigrationReport = {
     format: MIGRATION_FORMAT,
     version: MIGRATION_VERSION,
@@ -556,6 +907,7 @@ export async function runExperimentMigration(
     updatedAt: now(),
     steps: buildSteps(),
     progress: { processedFiles: 0, totalFiles: 0, processedBytes: 0, totalBytes: 0 },
+    ...(resuming && existingReport?.sessions ? { sessions: existingReport.sessions } : {}),
     ...(resuming && existingReport?.backup ? { backup: existingReport.backup } : {}),
     ...(resuming && existingReport?.resumedCount !== undefined
       ? { resumedCount: existingReport.resumedCount + 1 }
@@ -608,6 +960,7 @@ export async function runExperimentMigration(
 
     const meta = readProjectMeta(configDir)
     const sessionIds = meta.sessionIds
+    report.sessions = sessionIds
     const sourceStats = estimateSource(configDir)
     report.progress.totalFiles = sourceStats.files + 10
     report.progress.totalBytes = sourceStats.bytes
@@ -676,24 +1029,34 @@ export async function runExperimentMigration(
     await yieldLoop()
     assertNotCancelled(cancel)
 
+    // 第二十七轮：迁移开始前快照源文件身份与哈希（用于清理前校验内容未被修改）。
+    const sourceCoverage = collectSourceCoverage(configDir, sessionIds)
+    const sourceStartFingerprints = new Map<string, ReturnType<typeof fingerprintFile>>()
+    for (const rel of sourceCoverage.files) {
+      sourceStartFingerprints.set(rel, fingerprintFile(join(configDir, rel)))
+    }
+
     // ---- 2. 创建/打开目标加密存储 ----
     setStep('backups', 'running')
     report.state = 'copying'
     emit('copying', { step: 'backups' })
-    // 续跑前清理上一次未完成迁移写入的半成品数据（保留 keys/state 与迁移门禁），
-    // 保证逐文件迁移可重复执行且不会向会话日志重复追加事件。
+    // 续跑前清理上一次未完成迁移写入的半成品数据：仅删除归属清单内、内容复核一致的
+    // 本事务文件；keys/state/门禁与清单之外的未知内容一律保留（不再递归删除目标根内容）。
     if (resuming && existsSync(targetRoot)) {
-      for (const entry of readdirSync(targetRoot, { withFileTypes: true })) {
-        if (entry.name === 'keys' || entry.name === 'state' || entry.name === 'migration-state.json') {
-          continue
-        }
-        rmSync(join(targetRoot, entry.name), { recursive: true, force: true })
-      }
+      cleanupOwnedEntries({
+        rootDir: targetRoot,
+        manifest: ownershipManifest,
+        rootKind: 'target',
+        allowControl: false,
+        requireVerified: false,
+        pruneEmptyDirs: true,
+      })
     }
     if (!resuming || readStorageState(targetRoot).kind === 'absent') {
       mkdirSync(targetRoot, { recursive: true, mode: 0o700 })
       createInitialStorageState({ rootDir: targetRoot, installationId: provider.instanceId, now })
     }
+    safeRefreshTargetOwnership(false)
     const bundle = createEncryptedExperimentStorage({ rootDir: targetRoot, provider, now })
     openBundle = bundle
     const encryptedChangeStore = createEncryptedChangeBackupStore({
@@ -744,6 +1107,7 @@ export async function runExperimentMigration(
       totalFiles: report.progress.totalFiles,
     })
     persistReport()
+    safeRefreshTargetOwnership(false)
 
     // ---- 2b. 项目与会话元数据 ----
     assertNotCancelled(cancel)
@@ -878,6 +1242,7 @@ export async function runExperimentMigration(
     }
     setStep('sessions', 'done')
     persistReport()
+    safeRefreshTargetOwnership(false)
 
     // ---- 2d. 任务 / 分析 / 执行记录 / 引用 ----
     assertNotCancelled(cancel)
@@ -926,6 +1291,7 @@ export async function runExperimentMigration(
     }
     setStep('documents', 'done')
     persistReport()
+    safeRefreshTargetOwnership(false)
 
     // ---- 2e. 附件索引与分块密文正文 ----
     assertNotCancelled(cancel)
@@ -963,6 +1329,7 @@ export async function runExperimentMigration(
     }
     setStep('attachments', 'done')
     persistReport()
+    safeRefreshTargetOwnership(false)
 
     // ---- 2f. 记忆 / 待办 / 定时任务 / 技能 / 模板资源 / UI 偏好 / 日志 ----
     assertNotCancelled(cancel)
@@ -1064,6 +1431,7 @@ export async function runExperimentMigration(
     }
     setStep('stores', 'done')
     persistReport()
+    safeRefreshTargetOwnership(false)
     await yieldLoop()
     assertNotCancelled(cancel)
 
@@ -1103,6 +1471,47 @@ export async function runExperimentMigration(
     if (stateInfo.kind !== 'ok' || stateInfo.state.installationId !== provider.instanceId) {
       fail('VERIFY_FAILED', '目标存储初始化状态与迁移安装不一致')
     }
+    // 第二十七轮：在切换权威前记录完整的事务归属清单（目标已写入文件 + 源文件覆盖）。
+    // 源文件仅在「迁移前后内容与身份均未变化」时才标记为 verified（可清理）。
+    const finalCoverage = collectSourceCoverage(configDir, sessionIds)
+    const sourceEntries: OwnershipEntry[] = []
+    for (const rel of finalCoverage.files) {
+      const start = sourceStartFingerprints.get(rel) ?? null
+      const end = fingerprintFile(join(configDir, rel))
+      if (!end) continue
+      const unchanged = start !== null && start !== undefined && start.sha256 === end.sha256
+      sourceEntries.push({
+        root: 'source',
+        rel,
+        kind: 'file',
+        category: 'migrated-data',
+        bytes: end.bytes,
+        sha256: unchanged && start ? start.sha256 : end.sha256,
+        identity: start?.identity ?? end.identity,
+        migrated: true,
+        verified: unchanged,
+        recordedAt: now(),
+      })
+    }
+    for (const rel of finalCoverage.dirs) {
+      sourceEntries.push({
+        root: 'source',
+        rel,
+        kind: 'directory',
+        category: 'migrated-data',
+        migrated: true,
+        verified: true,
+        recordedAt: now(),
+      })
+    }
+    ownershipManifest.entries = [
+      ...ownershipManifest.entries.filter((entry) => entry.root !== 'source'),
+      ...sourceEntries,
+    ]
+    refreshTargetOwnership({ verified: true })
+    ownershipManifest.completedAt = now()
+    persistOwnershipManifest()
+
     report.state = 'completed'
     report.completedAt = now()
     setStep('switch', 'done')
@@ -1110,6 +1519,8 @@ export async function runExperimentMigration(
     emit('completed', { step: 'switch' })
     return report
   } catch (error) {
+    // 失败/取消路径也刷新目标归属快照（仅记录当前实际存在的内容），供后续安全回滚使用。
+    safeRefreshTargetOwnership(false)
     if (error instanceof ExperimentMigrationError) {
       if (error.code === 'USER_CANCELLED') {
         report.state = 'interrupted'
@@ -1404,10 +1815,152 @@ function verifyMigratedInstallation(input: {
   return classes
 }
 
-/** 显式回滚未完成的迁移（只删除本次创建的加密目标目录，源数据不变）。 */
+function manifestMatchesReport(
+  manifest: TransactionOwnershipManifest,
+  report: MigrationReport,
+  configDir: string,
+  targetRoot: string,
+): string | null {
+  if (manifest.transactionId !== report.migrationId) return '归属清单事务编号与迁移报告不一致'
+  if (manifest.installationId !== report.installationId) return '归属清单安装实例与迁移报告不一致'
+  if (resolve(manifest.sourceRoot) !== resolve(configDir)) return '归属清单源目录与当前安装不一致'
+  if (resolve(manifest.targetRoot) !== resolve(targetRoot)) return '归属清单目标目录与当前安装不一致'
+  return null
+}
+
+function badReadKind(result: unknown): string | null {
+  if (!result || typeof result !== 'object') return null
+  const kind = (result as { kind?: unknown }).kind
+  if (typeof kind !== 'string') return null
+  if (['corrupt', 'unavailable', 'unsupported', 'error', 'missing'].includes(kind)) return kind
+  return null
+}
+
+/**
+ * 清理/回滚前重新验证加密权威仍然可读（防止「目标数据验证失败时清理旧数据」）。
+ * 只读校验，不修改任何内容。
+ */
+export function verifyEncryptedAuthorityIntact(input: {
+  configDir: string
+  report: MigrationReport
+  manifest: TransactionOwnershipManifest
+  testRootKeyHex?: string
+  now?: () => number
+}): { ok: boolean; issues: string[]; message: string } {
+  const issues: string[] = []
+  const targetRoot = join(input.configDir, ROOT_DIR_NAME)
+  const stateInfo = readStorageState(targetRoot)
+  if (stateInfo.kind !== 'ok') {
+    issues.push('目标加密存储初始化状态不可用或损坏')
+  } else if (stateInfo.state.installationId !== input.report.installationId) {
+    issues.push('目标加密存储安装实例与迁移报告不一致')
+  }
+  if (input.manifest.storageGeneration !== null) {
+    if (stateInfo.kind === 'ok' && stateInfo.state.generation < input.manifest.storageGeneration) {
+      issues.push('目标加密存储代数低于迁移完成时记录')
+    }
+  }
+  if (!input.testRootKeyHex || !/^[0-9a-fA-F]{64}$/.test(input.testRootKeyHex)) {
+    issues.push('缺少隔离测试根密钥，无法验证加密数据可读性')
+    return { ok: false, issues, message: issues.join('；') }
+  }
+  let bundle: ReturnType<typeof createEncryptedExperimentStorage> | undefined
+  try {
+    const provider = createMigrationProvider(input.testRootKeyHex, targetRoot)
+    if (provider.instanceId !== input.report.installationId) {
+      issues.push('密钥提供器安装实例与迁移报告不一致')
+    }
+    bundle = createEncryptedExperimentStorage({
+      rootDir: targetRoot,
+      provider,
+      ...(input.now ? { now: input.now } : {}),
+    })
+    // 只校验本次迁移实际覆盖过的数据类（未迁移的类别允许缺失，不应阻断清理）。
+    const sourceFiles = new Set(
+      input.manifest.entries
+        .filter((entry) => entry.root === 'source' && entry.kind === 'file')
+        .map((entry) => entry.rel),
+    )
+    const metaState = bundle.metaPersistence.readState?.() ?? { kind: 'ok' as const, text: '' }
+    if (sourceFiles.has('projects.json') || metaState.kind !== 'fresh') {
+      const metaBad = badReadKind(metaState)
+      if (metaBad) issues.push(`项目元数据不可读（${metaBad}）`)
+      else if (metaState.kind === 'ok' && metaState.text) {
+        try {
+          JSON.parse(metaState.text)
+        } catch {
+          issues.push('项目元数据无法解析')
+        }
+      }
+    }
+    const storeChecks: Array<[string, string, unknown]> = [
+      ['长期记忆', 'memory.json', bundle.memoryPersistence.readState()],
+      ['待办', 'todos.json', bundle.todoPersistence.read()],
+      ['定时任务', 'schedules.json', bundle.schedulePersistence.read()],
+    ]
+    for (const [name, rel, result] of storeChecks) {
+      if (!sourceFiles.has(rel)) continue
+      const bad = badReadKind(result)
+      if (bad) issues.push(`${name}密文不可读（${bad}）`)
+    }
+    for (const sessionId of input.report.sessions ?? []) {
+      if (sourceFiles.has(`sessions/${sessionId}/events.jsonl`)) {
+        const health = bundle.storage.getSessionHealth(sessionId).state
+        if (!['available', 'empty', 'fresh'].includes(health)) {
+          issues.push(`会话 ${sessionId} 事件日志不可读（${health}）`)
+        }
+      }
+      if (
+        sourceFiles.has(`sessions/${sessionId}/tasks.json`) &&
+        badReadKind(bundle.taskPersistence.read(sessionId))
+      ) {
+        issues.push(`会话 ${sessionId} 任务计划不可读`)
+      }
+      if (
+        sourceFiles.has(`sessions/${sessionId}/analysis.json`) &&
+        badReadKind(bundle.analysisPersistence.read(sessionId))
+      ) {
+        issues.push(`会话 ${sessionId} 需求分析不可读`)
+      }
+      if (sourceFiles.has(`sessions/${sessionId}/attachments.json`)) {
+        const meta = bundle.attachmentsPersistence.readMetadata(sessionId)
+        const metaBad = badReadKind(meta)
+        if (metaBad) {
+          issues.push(`会话 ${sessionId} 附件索引不可读（${metaBad}）`)
+        } else if (meta.kind === 'ok') {
+          const items = (meta.value as { items?: Array<{ id?: unknown }> } | undefined)?.items ?? []
+          for (const item of items) {
+            const id = typeof item?.id === 'string' ? item.id : ''
+            if (!id || !bundle.attachmentsPersistence.blobExists(sessionId, id)) {
+              issues.push(`会话 ${sessionId} 附件 ${id || '?'} 正文缺失`)
+            }
+          }
+        }
+      }
+    }
+  } catch (error) {
+    issues.push(`加密权威校验异常：${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    try {
+      bundle?.storage.close?.()
+    } catch {
+      /* ignore */
+    }
+  }
+  return { ok: issues.length === 0, issues, message: issues.join('；') }
+}
+
+/**
+ * 回滚未完成的迁移：仅删除归属清单内、属于本事务的加密目标内容。
+ * - 清单缺失/损坏/与报告不一致 → OWNERSHIP_CONFLICT（安全停止，不删除任何内容）；
+ * - 清单外文件、已变化文件、符号链接等一律保留并在 report.rollback 中报告；
+ * - 部分完成时状态为 rollback-partial（可安全重试，不声称完整回滚）；
+ * - 完成后目标根仅在为空时用非递归 rmdir 回收。
+ */
 export function rollbackExperimentMigration(options: {
   configDir: string
   now?: () => number
+  hooks?: OwnedCleanupOptions['hooks']
 }): MigrationReport {
   const configDir = canonical(options.configDir)
   const now = options.now ?? Date.now
@@ -1431,22 +1984,355 @@ export function rollbackExperimentMigration(options: {
   if (!existsSync(join(configDir, 'projects.json')) && !existsSync(join(configDir, 'sessions'))) {
     throw new ExperimentMigrationError('ROLLBACK_UNAVAILABLE', '源明文数据缺失，拒绝回滚删除迁移目标')
   }
-  rmSync(targetRoot, { recursive: true, force: true })
-  const next: MigrationReport = {
-    ...report,
-    state: 'rolled-back',
-    rolledBackAt: now(),
-    updatedAt: now(),
+  const manifestRead = readOwnershipManifest(configDir)
+  if (manifestRead.kind === 'absent') {
+    throw new ExperimentMigrationError(
+      'OWNERSHIP_CONFLICT',
+      '缺少迁移事务归属清单，无法确认目标目录内容归属，拒绝回滚（未删除任何内容）',
+    )
   }
-  writeJsonAtomic(migrationReportPath(configDir), next)
-  return next
+  if (manifestRead.kind === 'corrupt') {
+    throw new ExperimentMigrationError(
+      'OWNERSHIP_CONFLICT',
+      `迁移事务归属清单损坏，拒绝回滚（未删除任何内容）：${manifestRead.message}`,
+    )
+  }
+  const manifest = manifestRead.manifest
+  const mismatch = manifestMatchesReport(manifest, report, configDir, targetRoot)
+  if (mismatch) {
+    throw new ExperimentMigrationError('OWNERSHIP_CONFLICT', `${mismatch}，拒绝回滚（未删除任何内容）`)
+  }
+  const stateInfo = readStorageState(targetRoot)
+  if (stateInfo.kind === 'ok' && stateInfo.state.installationId !== report.installationId) {
+    throw new ExperimentMigrationError('OWNERSHIP_CONFLICT', '目标加密存储属于其他安装实例，拒绝回滚')
+  }
+  let lock
+  try {
+    lock = acquireOwnershipLock(join(configDir, STATE_DIR_NAME, LOCK_FILE), {
+      purpose: 'experiment-migration-rollback',
+      // 2 次尝试：首次发现已退出进程遗留的陈旧锁时回收，再创建新锁（活跃持锁者直接拒绝）。
+      maxAttempts: 2,
+      ...(options.now ? { now: options.now } : {}),
+    })
+  } catch (error) {
+    if (error instanceof OwnershipLockError) {
+      throw new ExperimentMigrationError(
+        'ACTIVE_WRITES',
+        '检测到活跃写入或其他迁移/清理任务正在运行，无法执行回滚，请稍后重试',
+      )
+    }
+    throw error
+  }
+  try {
+    const result = cleanupOwnedEntries({
+      rootDir: targetRoot,
+      manifest,
+      rootKind: 'target',
+      allowControl: true,
+      requireVerified: false,
+      pruneEmptyDirs: true,
+      removeRootWhenEmpty: true,
+      ...(options.hooks ? { hooks: options.hooks } : {}),
+    })
+    const rooted = !existsSync(targetRoot)
+    const complete = result.complete && (rooted || result.rootRemoved)
+    const at = now()
+    const next: MigrationReport = {
+      ...report,
+      state: complete ? 'rolled-back' : 'rollback-partial',
+      updatedAt: at,
+      ...(complete ? { rolledBackAt: at } : {}),
+      rollback: {
+        at,
+        complete,
+        removedFiles: result.removed,
+        retained: result.retained.map((item) => ({
+          rel: item.rel,
+          reason: item.reason,
+          ...(item.detail ? { detail: item.detail } : {}),
+        })),
+        directoriesRemoved: result.directoriesRemoved.length,
+        rootRemoved: result.rootRemoved,
+        errors: result.errors,
+      },
+      ...(complete
+        ? {}
+        : {
+            failure: {
+              code: 'ROLLBACK_INCOMPLETE',
+              message: `回滚未完成：仅清理了归属本事务的内容，保留 ${result.retained.length} 项（变化/未识别/清理失败），可安全重试`,
+              at,
+            },
+          }),
+    }
+    writeJsonAtomic(migrationReportPath(configDir), next)
+    return next
+  } finally {
+    try {
+      lock.release()
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
-/** 显式清理迁移后的旧明文数据（需要明确确认；不在迁移完成时自动执行）。 */
+export interface LegacyCleanupDetail {
+  rel: string
+  action: 'remove' | 'retain'
+  reason?: string
+  bytes?: number
+}
+
+export interface LegacyCleanupPreflight {
+  status: 'ready' | 'nothing-to-clean' | 'blocked'
+  blockedReasons: string[]
+  migrationId: string
+  migratedFiles: number
+  verifiedFiles: number
+  safeToCleanFiles: number
+  reclaimableBytes: number
+  retainFiles: number
+  changedFiles: number
+  notVerifiedFiles: number
+  unrecognizedFiles: number
+  ownershipConflictFiles: number
+  directoriesRemovable: number
+  recoveryMaterial: { present: boolean; verified: boolean; path?: string; message: string }
+  storageHealth: { ok: boolean; message: string }
+  details: LegacyCleanupDetail[]
+}
+
+export interface LegacyCleanupResult {
+  status: 'cleaned' | 'partial' | 'nothing-to-clean' | 'blocked' | 'failed'
+  retryable: boolean
+  blockedReasons: string[]
+  /** 兼容原有字段：本次清理的路径数量（文件 + 目录）。 */
+  removed: number
+  removedFiles: string[]
+  removedDirectories: string[]
+  bytesFreed: number
+  retained: CleanupRetainedEntry[]
+  changedFiles: number
+  notVerifiedFiles: number
+  unrecognizedFiles: number
+  errors: Array<{ rel: string; code: string; message: string }>
+  message: string
+}
+
+interface CleanupContext {
+  report: MigrationReport
+  manifest: TransactionOwnershipManifest
+  targetRoot: string
+}
+
+function resolveCleanupContext(
+  options: { configDir: string; testRootKeyHex?: string; now?: () => number },
+  mode: 'preflight' | 'cleanup',
+): { ok: true; context: CleanupContext } | { ok: false; blockedReasons: string[]; report?: MigrationReport } {
+  const configDir = canonical(options.configDir)
+  const report = readMigrationReport(configDir)
+  if (!report) {
+    if (mode === 'preflight') return { ok: false, blockedReasons: ['缺少迁移报告'] }
+    throw new ExperimentMigrationError('NO_MIGRATION', '没有可清理的迁移记录')
+  }
+  if (report.state !== 'completed') {
+    if (mode === 'preflight') return { ok: false, blockedReasons: ['迁移尚未完成，禁止清理旧明文数据'], report }
+    throw new ExperimentMigrationError('MIGRATION_NOT_COMPLETED', '迁移尚未完成，拒绝清理明文数据')
+  }
+  const targetRoot = join(configDir, ROOT_DIR_NAME)
+  const manifestRead = readOwnershipManifest(configDir)
+  if (manifestRead.kind === 'absent') {
+    if (mode === 'preflight') return { ok: false, blockedReasons: ['缺少迁移事务归属清单，无法确认可清理范围'], report }
+    throw new ExperimentMigrationError(
+      'OWNERSHIP_UNAVAILABLE',
+      '缺少迁移事务归属清单，无法确认哪些旧明文文件属于本次迁移，拒绝清理',
+    )
+  }
+  if (manifestRead.kind === 'corrupt') {
+    if (mode === 'preflight') return { ok: false, blockedReasons: [`归属清单损坏：${manifestRead.message}`], report }
+    throw new ExperimentMigrationError(
+      'OWNERSHIP_CONFLICT',
+      `迁移事务归属清单损坏，拒绝清理：${manifestRead.message}`,
+    )
+  }
+  const manifest = manifestRead.manifest
+  const mismatch = manifestMatchesReport(manifest, report, configDir, targetRoot)
+  if (mismatch) {
+    if (mode === 'preflight') return { ok: false, blockedReasons: [mismatch], report }
+    throw new ExperimentMigrationError('OWNERSHIP_CONFLICT', `${mismatch}，拒绝清理`)
+  }
+  const blockedReasons: string[] = []
+  if (!report.backup || report.backup.verified !== true) {
+    blockedReasons.push('迁移前恢复材料未记录为已验证，拒绝清理旧明文数据')
+  } else if (!existsSync(report.backup.path)) {
+    blockedReasons.push('迁移前恢复材料文件缺失，拒绝清理旧明文数据')
+  }
+  const health = verifyEncryptedAuthorityIntact({
+    configDir,
+    report,
+    manifest,
+    ...(options.testRootKeyHex ? { testRootKeyHex: options.testRootKeyHex } : {}),
+    ...(options.now ? { now: options.now } : {}),
+  })
+  if (!health.ok) {
+    blockedReasons.push(`加密权威校验未通过：${health.message}`)
+  }
+  if (blockedReasons.length > 0) {
+    if (mode === 'preflight') return { ok: false, blockedReasons, report }
+    return { ok: false, blockedReasons, report }
+  }
+  return { ok: true, context: { report, manifest, targetRoot } }
+}
+
+function buildCleanupPreflight(
+  configDir: string,
+  context: CleanupContext,
+  now: () => number,
+): LegacyCleanupPreflight {
+  const sourceEntries = context.manifest.entries.filter(
+    (entry) => entry.root === 'source' && entry.kind === 'file',
+  )
+  const migratedFiles = sourceEntries.filter((entry) => entry.migrated === true).length
+  const verifiedFiles = sourceEntries.filter(
+    (entry) => entry.migrated === true && entry.verified === true,
+  ).length
+  const scan = cleanupOwnedEntries({
+    rootDir: configDir,
+    manifest: context.manifest,
+    rootKind: 'source',
+    allowControl: false,
+    requireVerified: true,
+    pruneEmptyDirs: false,
+    dryRun: true,
+  })
+  const count = (reason: string): number =>
+    scan.retained.filter((item) => item.reason === reason).length
+  const changedFiles = count('changed')
+  const notVerifiedFiles = count('not-verified')
+  const unrecognizedFiles = count('unrecognized')
+  const ownershipConflictFiles =
+    count('ownership-conflict') + count('type-changed') + count('scope-unsafe')
+  const details: LegacyCleanupDetail[] = [
+    ...scan.removed.map((rel) => ({ rel, action: 'remove' as const })),
+    ...scan.retained.map((item) => ({
+      rel: item.rel,
+      action: 'retain' as const,
+      reason: item.detail ? `${item.reason}: ${item.detail}` : item.reason,
+    })),
+  ].sort((a, b) => a.rel.localeCompare(b.rel))
+  const backup = context.report.backup
+  const recoveryMaterial = {
+    present: Boolean(backup && existsSync(backup.path)),
+    verified: Boolean(backup && backup.verified === true && existsSync(backup.path)),
+    ...(backup ? { path: backup.path } : {}),
+    message: !backup
+      ? '缺少迁移前恢复材料记录'
+      : !existsSync(backup.path)
+        ? '恢复材料文件缺失（可能被移动或删除），清理已被阻断'
+        : backup.verified === true
+          ? '恢复材料存在且已回读验证通过'
+          : '恢复材料存在但未记录为已验证',
+  }
+  const health = { ok: true, message: '加密权威可读（由清理入口再次验证）' }
+  const status: LegacyCleanupPreflight['status'] =
+    scan.removed.length === 0 && scan.retained.length === 0 ? 'nothing-to-clean' : 'ready'
+  return {
+    status,
+    blockedReasons: [],
+    migrationId: context.report.migrationId,
+    migratedFiles,
+    verifiedFiles,
+    safeToCleanFiles: scan.removed.length,
+    reclaimableBytes: scan.bytesFreed,
+    retainFiles: scan.retained.length,
+    changedFiles,
+    notVerifiedFiles,
+    unrecognizedFiles,
+    ownershipConflictFiles,
+    directoriesRemovable: 0,
+    recoveryMaterial,
+    storageHealth: { ok: true, message: '加密权威可读（由清理入口再次验证）' },
+    details,
+  }
+}
+
+/** 清理旧明文前的只读预检（不删除任何内容）。 */
+export function preflightLegacyCleanup(options: {
+  configDir: string
+  testRootKeyHex?: string
+  now?: () => number
+}): LegacyCleanupPreflight {
+  const configDir = canonical(options.configDir)
+  const now = options.now ?? Date.now
+  const resolved = resolveCleanupContext(options, 'preflight')
+  if (!resolved.ok) {
+    const report = resolved.report
+    const manifestRead = readOwnershipManifest(configDir)
+    const backup = report?.backup
+    const recoveryMaterial = {
+      present: Boolean(backup && existsSync(backup.path)),
+      verified: Boolean(backup && backup.verified === true && existsSync(backup.path)),
+      ...(backup ? { path: backup.path } : {}),
+      message: backup ? '恢复材料状态请检查目标文件' : '缺少迁移前恢复材料记录',
+    }
+    const health = report
+      ? manifestRead.kind === 'ok'
+        ? verifyEncryptedAuthorityIntact({
+            configDir,
+            report,
+            manifest: manifestRead.manifest,
+            ...(options.testRootKeyHex ? { testRootKeyHex: options.testRootKeyHex } : {}),
+            now,
+          })
+        : { ok: false, issues: ['归属清单不可用'], message: '归属清单不可用' }
+      : { ok: false, issues: ['缺少迁移报告'], message: '缺少迁移报告' }
+    return {
+      status: 'blocked',
+      blockedReasons: resolved.blockedReasons,
+      migrationId: report?.migrationId ?? '',
+      migratedFiles: 0,
+      verifiedFiles: 0,
+      safeToCleanFiles: 0,
+      reclaimableBytes: 0,
+      retainFiles: 0,
+      changedFiles: 0,
+      notVerifiedFiles: 0,
+      unrecognizedFiles: 0,
+      ownershipConflictFiles: 0,
+      directoriesRemovable: 0,
+      recoveryMaterial,
+      storageHealth: { ok: health.ok, message: health.message || '未验证' },
+      details: [],
+    }
+  }
+  const preflight = buildCleanupPreflight(configDir, resolved.context, now)
+  const manifestRead = readOwnershipManifest(configDir)
+  const health =
+    manifestRead.kind === 'ok'
+      ? verifyEncryptedAuthorityIntact({
+          configDir,
+          report: resolved.context.report,
+          manifest: manifestRead.manifest,
+          ...(options.testRootKeyHex ? { testRootKeyHex: options.testRootKeyHex } : {}),
+          now,
+        })
+      : { ok: false, issues: ['归属清单不可用'], message: '归属清单不可用' }
+  preflight.storageHealth = { ok: health.ok, message: health.ok ? '加密权威可读' : health.message }
+  return preflight
+}
+
+/**
+ * 显式清理迁移后的旧明文业务数据（需要明确确认；不在迁移完成时自动执行）。
+ * 仅删除归属清单内、迁移时已验证、内容与身份未发生变化的旧文件；
+ * 变化/未识别/未验证文件保留并报告，不声称完成全部明文清理。
+ */
 export function cleanupLegacyPlaintext(options: {
   configDir: string
   confirm: boolean
-}): { removed: number } {
+  testRootKeyHex?: string
+  now?: () => number
+  hooks?: OwnedCleanupOptions['hooks']
+}): LegacyCleanupResult {
   if (options.confirm !== true) {
     throw new ExperimentMigrationError(
       'CONFIRM_REQUIRED',
@@ -1454,58 +2340,114 @@ export function cleanupLegacyPlaintext(options: {
     )
   }
   const configDir = canonical(options.configDir)
-  const report = readMigrationReport(configDir)
-  if (!report || report.state !== 'completed') {
-    throw new ExperimentMigrationError('MIGRATION_NOT_COMPLETED', '迁移尚未完成，拒绝清理明文数据')
-  }
-  let removed = 0
-  // 只清理迁移覆盖的明文业务文件，保留凭据/远程/配置与非业务文件。
-  const purgePaths = [
-    'projects.json',
-    'memory.json',
-    'todos.json',
-    'schedules.json',
-    'skills-index.json',
-    'library-templates.json',
-    'ui.json',
-    'git-drafts.json',
-    'skill-usage.jsonl',
-  ]
-  for (const rel of purgePaths) {
-    const abs = join(configDir, rel)
-    if (existsSync(abs)) {
-      rmSync(abs, { force: true })
-      removed += 1
+  const now = options.now ?? Date.now
+  const resolved = resolveCleanupContext(options, 'cleanup')
+  if (!resolved.ok) {
+    return {
+      status: 'blocked',
+      retryable: true,
+      blockedReasons: resolved.blockedReasons,
+      removed: 0,
+      removedFiles: [],
+      removedDirectories: [],
+      bytesFreed: 0,
+      retained: [],
+      changedFiles: 0,
+      notVerifiedFiles: 0,
+      unrecognizedFiles: 0,
+      errors: [],
+      message: `清理被阻断：${resolved.blockedReasons.join('；')}`,
     }
   }
-  const sessionDirs = join(configDir, 'sessions')
-  if (existsSync(sessionDirs)) {
-    for (const id of listSessionDirs(configDir)) {
-      const dir = join(sessionDirs, id)
-      for (const name of ['events.jsonl', 'tasks.json', 'analysis.json', 'shell.json', 'references.json', 'attachments.json']) {
-        const abs = join(dir, name)
-        if (existsSync(abs)) {
-          rmSync(abs, { force: true })
-          removed += 1
-        }
+  const { manifest } = resolved.context
+  let cleanupLock
+  try {
+    cleanupLock = acquireOwnershipLock(join(configDir, STATE_DIR_NAME, LOCK_FILE), {
+      purpose: 'legacy-plaintext-cleanup',
+      // 2 次尝试：允许回收已退出进程遗留的陈旧锁（活跃持锁者直接拒绝）。
+      maxAttempts: 2,
+      now,
+    })
+  } catch (error) {
+    if (error instanceof OwnershipLockError) {
+      return {
+        status: 'blocked',
+        retryable: true,
+        blockedReasons: ['检测到活跃写入或其他迁移/回滚/清理任务正在运行'],
+        removed: 0,
+        removedFiles: [],
+        removedDirectories: [],
+        bytesFreed: 0,
+        retained: [],
+        changedFiles: 0,
+        notVerifiedFiles: 0,
+        unrecognizedFiles: 0,
+        errors: [],
+        message: '清理被阻断：存在活跃锁',
       }
-      if (existsSync(dir)) {
-        rmSync(dir, { recursive: true, force: true })
-        removed += 1
-      }
+    }
+    throw error
+  }
+  let result: OwnedCleanupResult
+  try {
+    result = cleanupOwnedEntries({
+      rootDir: configDir,
+      manifest,
+      rootKind: 'source',
+      allowControl: false,
+      requireVerified: true,
+      pruneEmptyDirs: true,
+      ...(options.hooks ? { hooks: options.hooks } : {}),
+    })
+  } finally {
+    try {
+      cleanupLock.release()
+    } catch {
+      /* ignore */
     }
   }
-  for (const dirName of ['skills', 'library-assets', 'backups', 'audit', 'logs/terminal']) {
-    const dir = join(configDir, dirName)
-    if (existsSync(dir)) {
-      rmSync(dir, { recursive: true, force: true })
-      removed += 1
+  const count = (reason: string): number =>
+    result.retained.filter((item) => item.reason === reason).length
+  const changedFiles = count('changed')
+  const notVerifiedFiles = count('not-verified')
+  const unrecognizedFiles = count('unrecognized')
+  const failedDeletes = count('delete-failed')
+  const retainedCount = result.retained.length
+  const removedCount = result.removed.length + result.directoriesRemoved.length
+  let status: LegacyCleanupResult['status']
+  let message: string
+  if (retainedCount === 0 && result.errors.length === 0) {
+    if (removedCount === 0) {
+      status = 'nothing-to-clean'
+      message = '没有需要清理的旧明文文件（可能已清理）'
+    } else {
+      status = 'cleaned'
+      message = `已安全清理 ${result.removed.length} 个旧明文文件`
     }
+  } else if (result.removed.length === 0 && failedDeletes > 0) {
+    status = 'failed'
+    message = `清理失败：${failedDeletes} 个文件无法删除（可安全重试）`
+  } else {
+    status = 'partial'
+    message =
+      `部分清理完成：已清理 ${result.removed.length} 个文件；保留 ${retainedCount} 项` +
+      `（变化 ${changedFiles}、未验证 ${notVerifiedFiles}、未识别 ${unrecognizedFiles}）`
   }
-  const sessionsRoot = join(configDir, 'sessions')
-  if (existsSync(sessionsRoot)) {
-    rmSync(sessionsRoot, { recursive: true, force: true })
-    removed += 1
+  return {
+    status,
+    retryable: status !== 'cleaned' && status !== 'nothing-to-clean',
+    blockedReasons: [],
+    removed: removedCount,
+    removedFiles: result.removed,
+    removedDirectories: result.directoriesRemoved,
+    bytesFreed: result.bytesFreed,
+    retained: result.retained,
+    changedFiles,
+    notVerifiedFiles,
+    unrecognizedFiles,
+    errors: result.errors,
+    message,
   }
-  return { removed }
 }
+
+export type { OwnedCleanupResult, OwnedCleanupOptions }

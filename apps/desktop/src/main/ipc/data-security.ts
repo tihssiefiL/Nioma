@@ -130,6 +130,8 @@ export function registerDataSecurityIpc(service: DataSecurityService): void {
   )
   ipcMain.handle(DATA_SECURITY_IPC.MIGRATION_CANCEL, () => service.cancelMigration())
   ipcMain.handle(DATA_SECURITY_IPC.MIGRATION_ROLLBACK, () => service.rollbackMigration())
+  ipcMain.handle(DATA_SECURITY_IPC.MIGRATION_ROLLBACK_PREVIEW, () => service.rollbackMigrationPreview())
+  ipcMain.handle(DATA_SECURITY_IPC.CLEANUP_PREFLIGHT, () => service.cleanupLegacyPreflight())
   ipcMain.handle(DATA_SECURITY_IPC.CLEANUP_LEGACY, (_event, confirm: unknown) => {
     if (confirm !== true) throw new Error('清理旧明文数据需要用户明确确认')
     return service.cleanupLegacy(true)

@@ -21,9 +21,11 @@ export const DATA_SECURITY_IPC = {
   MIGRATION_CANCEL: 'dataSecurity:migrationCancel',
   MIGRATION_RESUME: 'dataSecurity:migrationResume',
   MIGRATION_ROLLBACK: 'dataSecurity:migrationRollback',
+  MIGRATION_ROLLBACK_PREVIEW: 'dataSecurity:migrationRollbackPreview',
   MIGRATION_STATUS: 'dataSecurity:migrationStatus',
   MIGRATION_PICK_BACKUP_SAVE: 'dataSecurity:migrationPickBackupSave',
   CLEANUP_LEGACY: 'dataSecurity:cleanupLegacy',
+  CLEANUP_PREFLIGHT: 'dataSecurity:cleanupPreflight',
   EVENT: 'dataSecurity:event',
 } as const
 
@@ -101,6 +103,77 @@ export interface DataSecurityMigrationSummary {
   failure?: { code: string; message: string; at: number }
   verificationOk?: boolean
   resumedCount?: number
+  /** 最近一次回滚的真实结果（complete=false 时不能视为完整回滚）。 */
+  rollback?: {
+    complete: boolean
+    removedFiles: number
+    retained: number
+    at: number
+  }
+}
+
+export interface DataSecurityCleanupDetail {
+  rel: string
+  action: 'remove' | 'retain'
+  reason?: string
+}
+
+export interface DataSecurityRecoveryMaterialStatus {
+  present: boolean
+  verified: boolean
+  path?: string
+  message: string
+}
+
+export interface DataSecurityCleanupPreflight {
+  status: 'ready' | 'nothing-to-clean' | 'blocked'
+  blockedReasons: string[]
+  migrationId: string
+  migratedFiles: number
+  verifiedFiles: number
+  safeToCleanFiles: number
+  reclaimableBytes: number
+  retainFiles: number
+  changedFiles: number
+  notVerifiedFiles: number
+  unrecognizedFiles: number
+  ownershipConflictFiles: number
+  recoveryMaterial: DataSecurityRecoveryMaterialStatus
+  storageHealth: { ok: boolean; message: string }
+  details: DataSecurityCleanupDetail[]
+}
+
+export interface DataSecurityCleanupResult {
+  status: 'cleaned' | 'partial' | 'nothing-to-clean' | 'blocked' | 'failed'
+  retryable: boolean
+  blockedReasons: string[]
+  removed: number
+  removedDirectories: number
+  bytesFreed: number
+  retained: Array<{ rel: string; reason: string; detail?: string }>
+  changedFiles: number
+  notVerifiedFiles: number
+  unrecognizedFiles: number
+  errors: Array<{ rel: string; code: string; message: string }>
+  message: string
+}
+
+export interface DataSecurityRollbackPreview {
+  allowed: boolean
+  reasons: string[]
+  migrationId: string
+  state: string
+  targetRoot: string
+  /** 本次迁移创建、可安全删除的目标文件数量/字节数。 */
+  createdFiles: number
+  createdBytes: number
+  /** 回滚会保留的原始明文源文件数量。 */
+  preservedSourceFiles: number
+  /** 归属冲突（变化/未识别/符号链接等）数量与明细。 */
+  conflicts: number
+  conflictDetails: Array<{ rel: string; reason: string; detail?: string }>
+  ownershipManifestOk: boolean
+  ownershipManifestMessage?: string
 }
 
 export interface DataSecurityChecks {

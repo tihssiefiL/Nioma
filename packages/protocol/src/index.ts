@@ -873,4 +873,9 @@ export type {
   DataSecurityMigrationStartInput,
   DataSecurityMigrationProgressEvent,
   DataSecurityDiagnostics,
+  DataSecurityCleanupDetail,
+  DataSecurityRecoveryMaterialStatus,
+  DataSecurityCleanupPreflight,
+  DataSecurityCleanupResult,
+  DataSecurityRollbackPreview,
 } from './data-security'

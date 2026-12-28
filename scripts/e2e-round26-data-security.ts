@@ -1068,7 +1068,7 @@ async function main(): Promise<void> {
     }, { sessionId: plainSession.id, projectId: plainProject.id })
     await openDataSecurity(pageC2)
     await pageC2.getByRole('button', { name: '清理旧明文数据' }).click()
-    await pageC2.getByRole('button', { name: '确认清理旧明文' }).click()
+    await pageC2.getByRole('button', { name: '确认清理可安全清理的文件' }).click()
     await pageC2.waitForFunction(() => {
       const node = document.querySelector('[data-testid="data-security-panel"]')
       return node?.textContent?.includes('已清理') || !document.querySelector('[data-testid="ds-migration-result"]')?.textContent?.includes('清理旧明文数据')

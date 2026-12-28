@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
+  DataSecurityCleanupPreflight,
+  DataSecurityCleanupResult,
   DataSecurityDiagnostics,
   DataSecurityInspection,
   DataSecurityMigrationPreflight,
   DataSecurityMigrationProgressEvent,
   DataSecurityMigrationSummary,
+  DataSecurityRollbackPreview,
   DataSecurityStatus,
   DataSecurityTaskSnapshot,
 } from '@nioma/protocol'
@@ -81,6 +84,26 @@ const MIGRATION_STATE_LABEL: Record<string, string> = {
   interrupted: '已中断（可续跑）',
   'rollback-required': '需要回滚',
   'rolled-back': '已回滚',
+  'rollback-partial': '部分回滚（需处理保留项）',
+}
+
+const CLEANUP_STATUS_LABEL: Record<string, string> = {
+  cleaned: '全部安全清理完成',
+  partial: '部分清理完成（保留变化或未识别文件）',
+  'nothing-to-clean': '没有需要清理的旧明文',
+  blocked: '清理被阻断',
+  failed: '清理失败（可安全重试）',
+}
+
+const CLEANUP_RETAIN_LABEL: Record<string, string> = {
+  unrecognized: '清单外/未识别文件',
+  changed: '内容或身份已变化',
+  'not-verified': '迁移未验证',
+  'ownership-conflict': '归属冲突',
+  'type-changed': '类型变化（符号链接等）',
+  'not-eligible': '不在清理范围',
+  'delete-failed': '删除失败',
+  'scope-unsafe': '扫描范围无法安全解析',
 }
 
 function percentOf(progress: {
@@ -169,6 +192,9 @@ export function DataSecurityPanel(): React.JSX.Element {
   const [migrationAck, setMigrationAck] = useState(false)
 
   const [busy, setBusy] = useState<string | null>(null)
+  const [cleanupPreflight, setCleanupPreflight] = useState<DataSecurityCleanupPreflight | null>(null)
+  const [cleanupResult, setCleanupResult] = useState<DataSecurityCleanupResult | null>(null)
+  const [rollbackPreview, setRollbackPreview] = useState<DataSecurityRollbackPreview | null>(null)
   const [initialLoaded, setInitialLoaded] = useState(false)
   const busyRef = useRef(false)
   const migrationRef = useRef<HTMLElement | null>(null)
@@ -361,14 +387,37 @@ export function DataSecurityPanel(): React.JSX.Element {
   }
 
   async function rollbackMigration(): Promise<void> {
+    // 回滚前展示真实预检：本次迁移创建的数据、将保留的原始数据、归属冲突。
+    let previewRaw: DataSecurityRollbackPreview | null = null
+    await runAction('rollback-preview', async () => {
+      previewRaw = await window.nioma.dataSecurity.migrationRollbackPreview()
+      setRollbackPreview(previewRaw as DataSecurityRollbackPreview)
+    })
+    const preview = previewRaw as DataSecurityRollbackPreview | null
+    if (!preview) return
+    if (!preview.allowed) {
+      notify.error({
+        title: '当前不允许执行安全回滚',
+        description: preview.reasons.join('；') || '存在归属冲突或缺少归属清单',
+      })
+      return
+    }
     const ok = await confirm({
       title: '回滚未完成的迁移？',
       tone: 'danger',
-      okText: '确认回滚',
+      okText: '确认安全回滚',
       content: (
-        <div>
-          <p>将删除本次迁移创建的加密存储目录，原始明文数据保持不变。</p>
-          <p>已完成的迁移不能自动回滚；请确认当前迁移尚未完成。</p>
+        <div data-testid="ds-rollback-preview">
+          <p>仅删除本次迁移事务创建、且归属清单校验通过的加密目标文件；原始明文数据保持不变。</p>
+          <ul>
+            <li>本次迁移创建的目标文件：{preview.createdFiles} 个（{formatFileSize(preview.createdBytes)}）</li>
+            <li>将保留的原始明文源文件：{preview.preservedSourceFiles} 个</li>
+            <li>归属冲突（变化/未识别/符号链接等）：{preview.conflicts} 项</li>
+            <li>归属清单：{preview.ownershipManifestOk ? '可用' : preview.ownershipManifestMessage}</li>
+          </ul>
+          {preview.conflicts > 0 ? (
+            <p>存在归属冲突时回滚只会部分完成，冲突内容会被保留并报告，可稍后重试。</p>
+          ) : null}
         </div>
       ),
     })
@@ -376,27 +425,76 @@ export function DataSecurityPanel(): React.JSX.Element {
     await runAction('rollback', async () => {
       const summary = await window.nioma.dataSecurity.migrationRollback()
       setMigration(summary as typeof migration)
-      notify.success({ title: '已回滚未完成的迁移', description: '源明文数据保持不变。' })
+      const rb = summary.rollback
+      if (rb && !rb.complete) {
+        notify.warn({
+          title: '回滚部分完成',
+          description: `已清理 ${rb.removedFiles} 个文件，保留 ${rb.retained} 项归属冲突/变化内容；可安全重试。`,
+        })
+      } else {
+        notify.success({ title: '已回滚未完成的迁移', description: '源明文数据保持不变。' })
+      }
       await refresh()
     })
   }
 
   async function cleanupLegacy(): Promise<void> {
+    // 清理前真实预检：展示数量、可释放空间、变化/未识别文件、恢复材料与存储健康。
+    let preflightRaw: DataSecurityCleanupPreflight | null = null
+    await runAction('cleanup-preflight', async () => {
+      preflightRaw = await window.nioma.dataSecurity.cleanupLegacyPreflight()
+      setCleanupPreflight(preflightRaw as DataSecurityCleanupPreflight)
+    })
+    const preflight = preflightRaw as DataSecurityCleanupPreflight | null
+    if (!preflight) return
+    const pf: DataSecurityCleanupPreflight = preflight
+    if (pf.status === 'blocked') {
+      notify.error({
+        title: '清理已被阻断',
+        description: pf.blockedReasons.join('；') || '当前状态不允许清理旧明文数据',
+      })
+      return
+    }
+    if (pf.status === 'nothing-to-clean') {
+      notify.info({ title: '没有需要清理的旧明文文件', description: '已迁移且可清理的旧明文文件不存在。' })
+      return
+    }
     const ok = await confirm({
       title: '清理旧明文数据？',
       tone: 'danger',
-      okText: '确认清理旧明文',
+      okText: '确认清理可安全清理的文件',
       content: (
-        <div>
-          <p>迁移已完成，加密存储是唯一权威。清理后旧明文副本将不可恢复。</p>
-          <p>请确认你已经保留并验证了迁移前恢复材料。</p>
+        <div data-testid="ds-cleanup-preflight">
+          <p>迁移已完成，加密存储是唯一权威。只清理归属清单内、迁移已验证且内容未变化的旧文件。</p>
+          <ul>
+            <li>已迁移文件：{pf.migratedFiles} 个（已验证 {pf.verifiedFiles} 个）</li>
+            <li>可安全清理文件：{pf.safeToCleanFiles} 个（可释放 {formatFileSize(pf.reclaimableBytes)}）</li>
+            <li>需要保留的文件：{pf.retainFiles} 个（变化 {pf.changedFiles}、未验证 {pf.notVerifiedFiles}、未识别 {pf.unrecognizedFiles}）</li>
+            <li>当前恢复材料：{pf.recoveryMaterial.message}</li>
+            <li>加密存储健康：{pf.storageHealth.ok ? '可读' : pf.storageHealth.message}</li>
+          </ul>
+          {pf.retainFiles > 0 ? (
+            <p>保留的文件不会被删除，并会在清理结果中报告。</p>
+          ) : null}
         </div>
       ),
     })
     if (!ok) return
     await runAction('cleanup', async () => {
+      // 用户确认后重新校验状态（避免预检结果过期）：主进程执行前会再次验证恢复材料与加密权威。
+      const latest = await window.nioma.dataSecurity.cleanupLegacyPreflight()
+      setCleanupPreflight(latest)
       const result = await window.nioma.dataSecurity.cleanupLegacy(true)
-      notify.success({ title: '已清理旧明文业务数据', description: `移除 ${result.removed} 项旧明文数据；加密存储仍然完整。` })
+      setCleanupResult(result)
+      const label = CLEANUP_STATUS_LABEL[result.status] ?? result.status
+      if (result.status === 'cleaned' || result.status === 'nothing-to-clean') {
+        notify.success({ title: label, description: result.message })
+      } else {
+        notify.warn({
+          title: label,
+          description: `${result.message}${result.retryable ? '（可安全重试）' : ''}`,
+        })
+      }
       await refresh()
     })
   }
@@ -1095,6 +1193,60 @@ export function DataSecurityPanel(): React.JSX.Element {
                     <span className="muted">{cap('cleanupLegacy').reason}</span>
                   )}
                 </div>
+              </div>
+            ) : null}
+            {migration.state === 'rolled-back' || migration.state === 'rollback-partial' ? (
+              <div
+                className={`alert ${migration.state === 'rolled-back' ? 'info' : 'warn'}`}
+                role="status"
+                data-testid="ds-rollback-result"
+              >
+                {migration.state === 'rolled-back'
+                  ? '回滚已完成：本次迁移创建的加密目标内容已全部清理，原始明文数据保持不变。'
+                  : `回滚部分完成：已清理 ${migration.rollback?.removedFiles ?? 0} 个文件，保留 ${migration.rollback?.retained ?? 0} 项归属冲突/变化内容（保留内容不会被删除，可安全重试）。`}
+                {rollbackPreview && rollbackPreview.conflictDetails.length > 0 ? (
+                  <ul>
+                    {rollbackPreview.conflictDetails.slice(0, 10).map((item) => (
+                      <li key={item.rel}>
+                        {item.rel}：{item.reason}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            {cleanupResult ? (
+              <div
+                className={`alert ${cleanupResult.status === 'cleaned' || cleanupResult.status === 'nothing-to-clean' ? 'info' : cleanupResult.status === 'partial' ? 'warn' : 'error'}`}
+                role="status"
+                data-testid="ds-cleanup-result"
+                data-cleanup-status={cleanupResult.status}
+              >
+                <strong>{CLEANUP_STATUS_LABEL[cleanupResult.status] ?? cleanupResult.status}</strong>
+                <div>{cleanupResult.message}</div>
+                <ul>
+                  <li>已清理文件：{cleanupResult.removed} 个（目录 {cleanupResult.removedDirectories} 个，释放 {formatFileSize(cleanupResult.bytesFreed)}）</li>
+                  <li>保留文件：{cleanupResult.retained.length} 个</li>
+                  <li>发生变化的文件：{cleanupResult.changedFiles} 个</li>
+                  <li>未识别文件：{cleanupResult.unrecognizedFiles} 个</li>
+                  <li>清理失败（可安全重试）：{cleanupResult.retryable ? '是' : '否'}</li>
+                </ul>
+                {cleanupResult.retained.length > 0 ? (
+                  <ul data-testid="ds-cleanup-retained">
+                    {cleanupResult.retained.slice(0, 20).map((item) => (
+                      <li key={`${item.rel}-${item.reason}`}>
+                        {item.rel}：{CLEANUP_RETAIN_LABEL[item.reason] ?? item.reason}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            {cleanupPreflight && !cleanupResult ? (
+              <div className="alert info" role="status" data-testid="ds-cleanup-preflight-summary">
+                清理预检：可安全清理 {cleanupPreflight.safeToCleanFiles} 个 / 需保留 {cleanupPreflight.retainFiles} 个
+                （变化 {cleanupPreflight.changedFiles}、未验证 {cleanupPreflight.notVerifiedFiles}、未识别{' '}
+                {cleanupPreflight.unrecognizedFiles}）
               </div>
             ) : null}
           </div>

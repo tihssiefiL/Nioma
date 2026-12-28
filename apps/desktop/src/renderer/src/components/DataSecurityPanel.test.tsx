@@ -70,8 +70,10 @@ function installBridge(overrides: Record<string, unknown> = {}) {
     migrationResume: vi.fn(),
     migrationCancel: vi.fn(async () => true),
     migrationRollback: vi.fn(),
+    migrationRollbackPreview: vi.fn(async () => rollbackPreview()),
     migrationStatus: vi.fn(async () => null),
-    cleanupLegacy: vi.fn(async () => ({ removed: 2 })),
+    cleanupLegacyPreflight: vi.fn(async () => cleanupPreflight()),
+    cleanupLegacy: vi.fn(async () => cleanupResult()),
     onEvent: vi.fn((listener: (event: DataSecurityMigrationProgressEvent) => void) => {
       listeners.push(listener)
       return () => {
@@ -132,6 +134,70 @@ function preflight(): DataSecurityMigrationPreflight {
       { id: 'preflight', title: '1. 迁移前检查', detail: '检查模式与空间' },
       { id: 'backup', title: '2. 创建恢复材料', detail: '生成并验证备份' },
     ],
+  }
+}
+
+function cleanupPreflight(overrides: Record<string, unknown> = {}) {
+  return {
+    status: 'ready' as const,
+    blockedReasons: [],
+    migrationId: 'm1',
+    migratedFiles: 6,
+    verifiedFiles: 6,
+    safeToCleanFiles: 4,
+    reclaimableBytes: 2048,
+    retainFiles: 2,
+    changedFiles: 1,
+    notVerifiedFiles: 0,
+    unrecognizedFiles: 1,
+    ownershipConflictFiles: 0,
+    recoveryMaterial: { present: true, verified: true, path: '/tmp/r.niomabak', message: '恢复材料存在且已回读验证通过' },
+    storageHealth: { ok: true, message: '加密权威可读' },
+    details: [
+      { rel: 'projects.json', action: 'remove' as const },
+      { rel: 'ui.json', action: 'retain' as const, reason: 'changed: 文件内容与迁移时不一致' },
+      { rel: 'sessions/after-migration.txt', action: 'retain' as const, reason: 'unrecognized: 不在本次事务清单内' },
+    ],
+    ...overrides,
+  }
+}
+
+function cleanupResult(overrides: Record<string, unknown> = {}) {
+  return {
+    status: 'partial' as const,
+    retryable: true,
+    blockedReasons: [],
+    removed: 4,
+    removedDirectories: 1,
+    bytesFreed: 2048,
+    retained: [
+      { rel: 'ui.json', reason: 'changed', detail: '文件内容与迁移时不一致' },
+      { rel: 'sessions/after-migration.txt', reason: 'unrecognized' },
+    ],
+    changedFiles: 1,
+    notVerifiedFiles: 0,
+    unrecognizedFiles: 1,
+    errors: [],
+    message: '部分清理完成：已清理 4 个文件；保留 2 项',
+    ...overrides,
+  }
+}
+
+function rollbackPreview(overrides: Record<string, unknown> = {}) {
+  return {
+    allowed: true,
+    reasons: [],
+    migrationId: 'm1',
+    state: 'interrupted',
+    targetRoot: '/tmp/encrypted-experiment',
+    createdFiles: 3,
+    createdBytes: 1024,
+    preservedSourceFiles: 6,
+    conflicts: 0,
+    conflictDetails: [],
+    ownershipManifestOk: true,
+    ownershipManifestMessage: '归属清单可用',
+    ...overrides,
   }
 }
 
@@ -370,5 +436,121 @@ describe('DataSecurityPanel', () => {
     })
     expect(await screen.findByTestId('ds-migration-result')).toBeTruthy()
     expect(screen.getByTestId('ds-migration-result').textContent).toContain('加密存储已是唯一权威')
+  })
+
+  it('shows a real cleanup preflight before deleting and distinguishes partial cleanup results', async () => {
+    const { bridge } = installBridge({
+      status: vi.fn(async () =>
+        isolatedStatus({
+          storageMode: 'encrypted',
+          encryptionActive: true,
+          authority: 'encrypted-experiment',
+          capabilities: {
+            enableEncryption: { allowed: false, reason: '已加密' },
+            backup: { allowed: true },
+            restore: { allowed: true },
+            migrate: { allowed: false, reason: '已加密' },
+            cleanupLegacy: { allowed: true },
+          },
+          lastMigration: { migrationId: 'm1', state: 'completed', startedAt: 1, updatedAt: 2, completedAt: 2 },
+        }),
+      ),
+      migrationStatus: vi.fn(async () => ({
+        migrationId: 'm1',
+        state: 'completed',
+        startedAt: 1,
+        updatedAt: 2,
+        completedAt: 2,
+        verificationOk: true,
+        backupPath: '/tmp/r.niomabak',
+        backupVerified: true,
+      })),
+    })
+    renderPanel()
+    const cleanupButton = await screen.findByRole('button', { name: '清理旧明文数据' })
+    fireEvent.click(cleanupButton)
+    const preflightDialog = await screen.findByTestId('ds-cleanup-preflight')
+    expect(preflightDialog.textContent).toContain('可安全清理文件：4 个')
+    expect(preflightDialog.textContent).toContain('需要保留的文件：2 个')
+    expect(preflightDialog.textContent).toContain('变化 1')
+    expect(preflightDialog.textContent).toContain('未识别 1')
+    expect(preflightDialog.textContent).toContain('恢复材料存在且已回读验证通过')
+    expect(preflightDialog.textContent).toContain('加密存储健康：可读')
+    expect(bridge.cleanupLegacy).not.toHaveBeenCalled()
+    // 确认后重新拉取预检再执行清理
+    const confirmButton = screen.getByRole('button', { name: '确认清理可安全清理的文件' })
+    fireEvent.click(confirmButton)
+    await waitFor(() => expect(bridge.cleanupLegacy).toHaveBeenCalledWith(true))
+    expect(bridge.cleanupLegacyPreflight.mock.calls.length).toBeGreaterThanOrEqual(2)
+    const result = await screen.findByTestId('ds-cleanup-result')
+    expect(result.getAttribute('data-cleanup-status')).toBe('partial')
+    expect(result.textContent).toContain('部分清理完成')
+    expect(result.textContent).toContain('ui.json')
+    expect(screen.getByTestId('ds-cleanup-retained').textContent).toContain('内容或身份已变化')
+  })
+
+  it('blocks deletion when preflight is blocked', async () => {
+    const { bridge } = installBridge({
+      status: vi.fn(async () =>
+        isolatedStatus({
+          storageMode: 'encrypted',
+          lastMigration: { migrationId: 'm1', state: 'completed', startedAt: 1, updatedAt: 2, completedAt: 2 },
+          capabilities: {
+            enableEncryption: { allowed: false, reason: '已加密' },
+            backup: { allowed: true },
+            restore: { allowed: true },
+            migrate: { allowed: false, reason: '已加密' },
+            cleanupLegacy: { allowed: true },
+          },
+        }),
+      ),
+      cleanupLegacyPreflight: vi.fn(async () =>
+        cleanupPreflight({ status: 'blocked', blockedReasons: ['加密权威校验未通过：项目元数据不可读'] }),
+      ),
+      migrationStatus: vi.fn(async () => ({
+        migrationId: 'm1',
+        state: 'completed',
+        startedAt: 1,
+        updatedAt: 2,
+        completedAt: 2,
+      })),
+    })
+    renderPanel()
+    const cleanupButton = await screen.findByRole('button', { name: '清理旧明文数据' })
+    fireEvent.click(cleanupButton)
+    expect(await screen.findByText('清理已被阻断')).toBeTruthy()
+    expect(bridge.cleanupLegacy).not.toHaveBeenCalled()
+  })
+
+  it('shows rollback preview counts before confirming rollback', async () => {
+    installBridge({
+      status: vi.fn(async () =>
+        isolatedStatus({
+          storageMode: 'blocked',
+          lastMigration: { migrationId: 'm1', state: 'interrupted', startedAt: 1, updatedAt: 2 },
+          capabilities: {
+            enableEncryption: { allowed: true },
+            backup: { allowed: false, reason: '未加密' },
+            restore: { allowed: true },
+            migrate: { allowed: false, reason: '阻断' },
+            cleanupLegacy: { allowed: false, reason: '迁移尚未完成' },
+          },
+        }),
+      ),
+      migrationRollbackPreview: vi.fn(async () => rollbackPreview()),
+      migrationStatus: vi.fn(async () => ({
+        migrationId: 'm1',
+        state: 'interrupted',
+        startedAt: 1,
+        updatedAt: 2,
+      })),
+    })
+    renderPanel()
+    const rollbackButton = await screen.findByRole('button', { name: '回滚未完成迁移' })
+    fireEvent.click(rollbackButton)
+    const preview = await screen.findByTestId('ds-rollback-preview')
+    expect(preview.textContent).toContain('本次迁移创建的目标文件：3 个')
+    expect(preview.textContent).toContain('将保留的原始明文源文件：6 个')
+    expect(preview.textContent).toContain('归属冲突（变化/未识别/符号链接等）：0 项')
   })
 })

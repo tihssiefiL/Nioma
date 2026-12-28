@@ -336,8 +336,8 @@ describe('round26 production migration service (isolated synthetic data)', () =>
     expect(readMigrationReport(fx.home)?.state).toBe('completed')
 
     // 显式清理旧明文数据需要 confirm；清理后加密数据仍完整可读。
-    expect(() => cleanupLegacyPlaintext({ configDir: fx.home, confirm: false })).toThrow(/CONFIRM_REQUIRED/)
-    const cleaned = cleanupLegacyPlaintext({ configDir: fx.home, confirm: true })
+    expect(() => cleanupLegacyPlaintext({ configDir: fx.home, confirm: false, testRootKeyHex: KEY_HEX })).toThrow(/CONFIRM_REQUIRED/)
+    const cleaned = cleanupLegacyPlaintext({ configDir: fx.home, confirm: true, testRootKeyHex: KEY_HEX })
     expect(cleaned.removed).toBeGreaterThan(0)
     expect(existsSync(join(fx.home, 'projects.json'))).toBe(false)
     expect(existsSync(join(fx.home, 'encrypted-experiment', 'meta', 'projects.json.enc'))).toBe(true)
@@ -450,6 +450,61 @@ describe('round26 production migration service (isolated synthetic data)', () =>
       now: NOW,
     })
     expect(retried.state).toBe('completed')
+  })
+
+  // 第二十七轮 P0 永久回归：迁移完成后新增的无关文件与子目录不得被清理误删。
+  it('keeps unrelated files added after migration when cleaning legacy plaintext', async () => {
+    const fx = buildPlaintextFixture('nioma-r27-cleanup-foreign-')
+    const backupFile = join(tempDir('nioma-r27-cleanup-foreign-bak-'), 'recovery.niomabak')
+    await runExperimentMigration({
+      configDir: fx.home,
+      passphrase: PASSPHRASE,
+      backupFile,
+      testRootKeyHex: KEY_HEX,
+      now: NOW,
+    })
+    const extra = join(fx.home, 'sessions', 'after-migration.txt')
+    writeFileSync(extra, 'keep')
+    const extraDir = join(fx.home, 'sessions', fx.sessionId, 'new-module')
+    mkdirSync(extraDir, { recursive: true })
+    writeFileSync(join(extraDir, 'data.bin'), 'keep-dir')
+    const extraRoot = join(fx.home, 'new-business')
+    mkdirSync(extraRoot, { recursive: true })
+    writeFileSync(join(extraRoot, 'x.json'), '{}')
+
+    cleanupLegacyPlaintext({ configDir: fx.home, confirm: true, testRootKeyHex: KEY_HEX })
+
+    expect(existsSync(extra)).toBe(true)
+    expect(existsSync(join(extraDir, 'data.bin'))).toBe(true)
+    expect(existsSync(join(extraRoot, 'x.json'))).toBe(true)
+    // 迁移覆盖的旧业务文件仍被清理。
+    expect(existsSync(join(fx.home, 'projects.json'))).toBe(false)
+  })
+
+  // 第二十七轮 P0 永久回归：回滚不得删除迁移目标目录中并发新增的无关文件。
+  it('keeps unrelated files in the migration target added after cancelling when rolling back', async () => {
+    const fx2 = buildPlaintextFixture('nioma-r27-rollback-foreign-')
+    const backup2 = join(tempDir('nioma-r27-rollback-foreign-bak-'), 'recovery.niomabak')
+    let cancel2 = false
+    await expect(
+      runExperimentMigration({
+        configDir: fx2.home,
+        passphrase: PASSPHRASE,
+        backupFile: backup2,
+        testRootKeyHex: KEY_HEX,
+        now: NOW,
+        cancel: { isCancelled: () => cancel2 },
+        progress: (event) => {
+          if (event.phase === 'copying') cancel2 = true
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'USER_CANCELLED' })
+    const extra = join(fx2.home, 'encrypted-experiment', 'unrelated.txt')
+    writeFileSync(extra, 'keep')
+
+    rollbackExperimentMigration({ configDir: fx2.home, now: NOW })
+
+    expect(existsSync(extra)).toBe(true)
   })
 
   it('releases migration lock on cancel so immediate resume succeeds', async () => {

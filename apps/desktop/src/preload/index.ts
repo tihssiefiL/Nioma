@@ -1186,9 +1186,15 @@ const api = {
       ipcRenderer.invoke(DATA_SECURITY_IPC.MIGRATION_CANCEL),
     migrationRollback: (): Promise<import('@nioma/protocol').DataSecurityMigrationSummary> =>
       ipcRenderer.invoke(DATA_SECURITY_IPC.MIGRATION_ROLLBACK),
+    migrationRollbackPreview: (): Promise<import('@nioma/protocol').DataSecurityRollbackPreview> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.MIGRATION_ROLLBACK_PREVIEW),
     migrationStatus: (): Promise<import('@nioma/protocol').DataSecurityMigrationSummary | null> =>
       ipcRenderer.invoke(DATA_SECURITY_IPC.MIGRATION_STATUS),
-    cleanupLegacy: (confirm: boolean): Promise<{ removed: number }> =>
+    cleanupLegacyPreflight: (): Promise<import('@nioma/protocol').DataSecurityCleanupPreflight> =>
+      ipcRenderer.invoke(DATA_SECURITY_IPC.CLEANUP_PREFLIGHT),
+    cleanupLegacy: (
+      confirm: boolean,
+    ): Promise<import('@nioma/protocol').DataSecurityCleanupResult> =>
       ipcRenderer.invoke(DATA_SECURITY_IPC.CLEANUP_LEGACY, confirm),
     onEvent: (
       listener: (event: import('@nioma/protocol').DataSecurityMigrationProgressEvent) => void,

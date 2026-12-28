@@ -18,6 +18,8 @@ import {
   type DataSecurityBackupStartInput,
   type DataSecurityCapability,
   type DataSecurityCapabilityId,
+  type DataSecurityCleanupPreflight,
+  type DataSecurityCleanupResult,
   type DataSecurityDiagnostics,
   type DataSecurityInspection,
   type DataSecurityKeyringStatus,
@@ -28,6 +30,7 @@ import {
   type DataSecurityMigrationSummary,
   type DataSecurityRestoreInspectInput,
   type DataSecurityRestoreStartInput,
+  type DataSecurityRollbackPreview,
   type DataSecurityStatus,
   type DataSecurityStorageMode,
   type DataSecurityTaskSnapshot,
@@ -51,14 +54,20 @@ import {
 import {
   ExperimentMigrationError,
   cleanupLegacyPlaintext,
+  collectSourceCoverage,
   createMigrationProvider,
   migrationReportPath,
   preflightExperimentMigration,
+  preflightLegacyCleanup,
   readMigrationReport,
   rollbackExperimentMigration,
   runExperimentMigration,
   type MigrationReport,
 } from '../storage/experiment-migration'
+import {
+  cleanupOwnedEntries,
+  readOwnershipManifest,
+} from '../storage/transaction-owned-cleanup'
 
 const KEYRING_ACCOUNT = 'nioma-encryption-experiment'
 const HEX_KEY = /^[0-9a-fA-F]{64}$/
@@ -300,6 +309,16 @@ export class DataSecurityService {
       ...(report.failure ? { failure: report.failure } : {}),
       ...(verificationOk !== undefined ? { verificationOk } : {}),
       ...(report.resumedCount ? { resumedCount: report.resumedCount } : {}),
+      ...(report.rollback
+        ? {
+            rollback: {
+              complete: report.rollback.complete,
+              removedFiles: report.rollback.removedFiles.length,
+              retained: report.rollback.retained.length,
+              at: report.rollback.at,
+            },
+          }
+        : {}),
     }
   }
 
@@ -461,7 +480,9 @@ export class DataSecurityService {
     if (!context.isolated) {
       return { allowed: false, reason: productionBlocked }
     }
-    if (this.restartRequired) {
+    if (this.restartRequired && id !== 'cleanupLegacy') {
+      // 清理旧明文只作用于迁移覆盖的旧数据（并重新校验新权威），不写入新权威，
+      // 因此不要求先重启；其余涉及新权威的读写操作必须先重启加载新存储。
       return {
         allowed: false,
         reason: '存储权威已变更：请先重启应用以加载新的存储，再继续备份/恢复/迁移操作',
@@ -994,9 +1015,124 @@ export class DataSecurityService {
     return summary
   }
 
-  cleanupLegacy(confirm: boolean): { removed: number } {
+  /** 清理旧明文前的真实预检（只读）：展示可安全清理/需保留文件、变化与未识别文件、恢复材料与存储健康。 */
+  cleanupLegacyPreflight(): DataSecurityCleanupPreflight {
+    if (!this.isolatedTestMode()) throw new Error('正式模式下未开放清理旧数据预检')
+    const testKey = this.env.NIOMA_ENCRYPTION_EXPERIMENT_TEST_KEY ?? ''
+    return preflightLegacyCleanup({
+      configDir: this.configDir,
+      ...(HEX_KEY.test(testKey) ? { testRootKeyHex: testKey } : {}),
+      now: this.now,
+    })
+  }
+
+  cleanupLegacy(confirm: boolean): DataSecurityCleanupResult {
     if (!this.isolatedTestMode()) throw new Error('正式模式下未开放清理旧数据')
-    return cleanupLegacyPlaintext({ configDir: this.configDir, confirm })
+    const testKey = this.env.NIOMA_ENCRYPTION_EXPERIMENT_TEST_KEY ?? ''
+    const result = cleanupLegacyPlaintext({
+      configDir: this.configDir,
+      confirm,
+      ...(HEX_KEY.test(testKey) ? { testRootKeyHex: testKey } : {}),
+      now: this.now,
+    })
+    return {
+      status: result.status,
+      retryable: result.retryable,
+      blockedReasons: result.blockedReasons,
+      removed: result.removedFiles.length,
+      removedDirectories: result.removedDirectories.length,
+      bytesFreed: result.bytesFreed,
+      retained: result.retained.map((item) => ({
+        rel: item.rel,
+        reason: item.reason,
+        ...(item.detail ? { detail: item.detail } : {}),
+      })),
+      changedFiles: result.changedFiles,
+      notVerifiedFiles: result.notVerifiedFiles,
+      unrecognizedFiles: result.unrecognizedFiles,
+      errors: result.errors,
+      message: result.message,
+    }
+  }
+
+  /** 回滚前的真实预检：本次迁移创建的数据、将保留的原始数据、归属冲突与是否允许安全回滚。 */
+  rollbackMigrationPreview(): DataSecurityRollbackPreview {
+    const report = readMigrationReport(this.configDir)
+    const reasons: string[] = []
+    if (!this.isolatedTestMode()) reasons.push('正式模式下未开放迁移回滚')
+    if (!report) {
+      return {
+        allowed: false,
+        reasons: [...reasons, '没有可回滚的迁移记录'],
+        migrationId: '',
+        state: 'none',
+        targetRoot: this.rootDir(),
+        createdFiles: 0,
+        createdBytes: 0,
+        preservedSourceFiles: 0,
+        conflicts: 0,
+        conflictDetails: [],
+        ownershipManifestOk: false,
+        ownershipManifestMessage: '缺少迁移报告',
+      }
+    }
+    const manifestRead = readOwnershipManifest(this.configDir)
+    const ownershipManifestOk = manifestRead.kind === 'ok'
+    const ownershipManifestMessage =
+      manifestRead.kind === 'ok'
+        ? '归属清单可用'
+        : manifestRead.kind === 'absent'
+          ? '缺少迁移事务归属清单'
+          : `归属清单损坏：${manifestRead.message}`
+    if (!ownershipManifestOk) reasons.push(ownershipManifestMessage)
+    if (manifestRead.kind === 'ok') {
+      const manifest = manifestRead.manifest
+      if (manifest.transactionId !== report.migrationId) reasons.push('归属清单事务编号与迁移报告不一致')
+      if (manifest.installationId !== report.installationId) reasons.push('归属清单安装实例与迁移报告不一致')
+    }
+    if (report.state === 'completed') reasons.push('迁移已完成并切换为加密权威，不能自动回滚')
+    else if (report.state === 'rolled-back') reasons.push('该迁移已经回滚')
+    if (!existsSync(join(this.configDir, 'projects.json')) && !existsSync(join(this.configDir, 'sessions'))) {
+      reasons.push('源明文数据缺失，拒绝回滚删除迁移目标')
+    }
+    if (this.migrationPromise) reasons.push('迁移正在进行中')
+    let createdFiles = 0
+    let createdBytes = 0
+    let conflictDetails: Array<{ rel: string; reason: string; detail?: string }> = []
+    if (manifestRead.kind === 'ok' && existsSync(this.rootDir())) {
+      const preview = cleanupOwnedEntries({
+        rootDir: this.rootDir(),
+        manifest: manifestRead.manifest,
+        rootKind: 'target',
+        allowControl: true,
+        requireVerified: false,
+        pruneEmptyDirs: false,
+        dryRun: true,
+      })
+      createdFiles = preview.removed.length
+      createdBytes = preview.bytesFreed
+      conflictDetails = preview.retained.map((item) => ({
+        rel: item.rel,
+        reason: item.reason,
+        ...(item.detail ? { detail: item.detail } : {}),
+      }))
+    }
+    const sourceCoverage = collectSourceCoverage(this.configDir, report.sessions ?? [])
+    const preservedSourceFiles = sourceCoverage.files.length
+    return {
+      allowed: reasons.length === 0,
+      reasons,
+      migrationId: report.migrationId,
+      state: report.state,
+      targetRoot: report.targetRoot,
+      createdFiles,
+      createdBytes,
+      preservedSourceFiles,
+      conflicts: conflictDetails.length,
+      conflictDetails: conflictDetails.slice(0, 200),
+      ownershipManifestOk,
+      ownershipManifestMessage,
+    }
   }
 
   dispose(): void {
