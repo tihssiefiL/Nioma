@@ -514,6 +514,8 @@ export type {
   HostPayloadMap,
   HostRequest,
   HostResultMap,
+  TaskHistorySummary,
+  TaskResumeOutcome,
   WebSearchResult,
 } from './host'
 export type {

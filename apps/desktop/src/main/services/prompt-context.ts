@@ -8,9 +8,7 @@ import {
   type SessionTaskItem,
   type SessionToolMode,
 } from '@nioma/protocol'
-import { scopeKindOf } from './memory-scope'
-
-const MEMORY_SCOPE_LABEL = { global: '全局', project: '本项目', session: '本会话' } as const
+import { renderMemoryLine } from './memory-retrieval'
 
 const IDENTITY =
   '你是 Nioma，一个本地优先的桌面编程助手，运行在用户自己的电脑上。' +
@@ -306,7 +304,8 @@ export function buildSystemPreambleSections(
   if (memory.length > 0) {
     // 每条标注来源范围，按 全局 → 本项目 → 本会话 排列：范围越具体越靠后，
     // 配合下面的优先级说明，让项目规则可以覆盖不适用的全局默认偏好。
-    const lines = memory.map((item) => `- [${MEMORY_SCOPE_LABEL[scopeKindOf(item)]}] ${item.text}`)
+    // 与 memory-retrieval 的字符预算度量共用同一渲染函数，避免「量的」与「印的」不一致。
+    const lines = memory.map((item) => renderMemoryLine(item))
     sections.push({
       category: 'memory',
       label: '长期记忆',
@@ -716,14 +715,20 @@ export function formatTaskContinuityReminder(tasks: readonly SessionTaskItem[] |
   return `<task-continuity>${parts.join(' | ')}</task-continuity>`
 }
 
-/** 第十九轮：压缩后仍需保留的未解决工具失败证据（有界）。 */
+/**
+ * 第十九轮：压缩后仍需保留的未解决工具失败证据（有界）。
+ * 第二十轮：带上调用目标（文件/命令等），同名工具不同目标的失败不再互相混淆。
+ */
 export function formatFailureContinuityReminder(
-  failures: readonly { toolName: string; message: string }[] | undefined,
+  failures: readonly { toolName: string; target?: string; message: string }[] | undefined,
 ): string | undefined {
   if (!failures || failures.length === 0) return undefined
   const parts = failures
     .slice(0, 4)
-    .map((item) => `${item.toolName}：${item.message.replace(/\s+/g, ' ').slice(0, 120)}`)
+    .map((item) => {
+      const label = item.target ? `${item.toolName}（${item.target}）` : item.toolName
+      return `${label}：${item.message.replace(/\s+/g, ' ').slice(0, 120)}`
+    })
   return `<unresolved-tool-failures>未解决工具失败（压缩后仍需处理）：${parts.join('；')}</unresolved-tool-failures>`
 }
 

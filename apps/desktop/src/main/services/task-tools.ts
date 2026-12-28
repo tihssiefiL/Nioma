@@ -176,9 +176,24 @@ export function createTaskTools(
       const mode = typeof params.mode === 'string' ? params.mode.trim() : ''
       if (mode.startsWith('resumeFrom:')) {
         const resumeFrom = mode.slice('resumeFrom:'.length).trim()
-        const { items } = await options.call('taskList', { resumeFrom })
+        const response = await options.call('taskList', { resumeFrom })
+        const { items } = response
+        const resume = response.resume
+        if (resume && resume.ok === false) {
+          return result(resume.message ?? '无法恢复历史任务计划。', {
+            count: 0,
+            resumed: false,
+            ...(resume.code ? { code: resume.code } : {}),
+          }, true)
+        }
         if (items.length === 0) {
           return result('该历史会话没有可继续的任务计划。', { count: 0, resumed: false }, true)
+        }
+        if (resume?.alreadyResumed) {
+          return result(
+            `${renderProgress(items)}（同一来源已恢复过：保留目标会话现有进度，未重复复制${resume.sourceChanged ? '；注意源计划已变化，以当前目标计划为准' : ''}）\n${items.map(renderTask).join('\n')}`,
+            { count: items.length, resumed: true, alreadyResumed: true },
+          )
         }
         return result(
           `${renderProgress(items)}（已从历史会话显式接入并继续；已完成步骤不会重复执行）\n${items.map(renderTask).join('\n')}`,

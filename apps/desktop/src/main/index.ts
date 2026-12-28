@@ -140,6 +140,7 @@ import { buildRuntimeCrashEvents, dispatchRuntimeCrashEvents } from './services/
 import { RunFinishedSettlement, type RunFinishedEvent } from './services/run-settlement'
 import { RunProgressTracker } from './services/run-progress'
 import { createMemoryHostHandler } from './services/memory-host'
+import { createTaskHostHandler } from './services/task-host'
 import { viewerOfSession } from './services/memory-scope'
 import { SkillStore } from './services/skill-store'
 import { UiPrefsStore } from './services/ui-prefs-store'
@@ -822,96 +823,15 @@ app.whenReady().then(() => {
     }
   }
 
-  const handleTaskTool = (
-    request: Extract<
-      HostRequest,
-      { method: 'taskList' | 'taskPlan' | 'taskSetStatus' | 'taskClear' }
-    >,
-  ): unknown => {
-    const { sessionId } = request.payload
+  const handleTaskTool = createTaskHostHandler({
+    projectStore,
+    taskStore,
     // 推聚合值而不是整张表：chip 只需要 N/M 和当前步骤，展开时再拉全量。
-    const changed = (): void => {
+    notify: (sessionId) => {
       pushToRenderers(SESSION_PUSH.TASK_PROGRESS, taskStore.progress(sessionId))
       remoteService?.conversationChanged(sessionId)
-    }
-
-    switch (request.method) {
-      case 'taskList': {
-        // 第十九轮：查看计划本身不接管旧任务；只有显式 resume / resumeFrom 才绑定本轮。
-        if (request.payload.resumeFrom) {
-          return {
-            items: taskStore.resumeFrom(request.payload.resumeFrom, sessionId, {
-              ...(request.payload.runId ? { runId: request.payload.runId } : {}),
-              ...(request.payload.goal ? { goal: request.payload.goal } : {}),
-            }),
-          }
-        }
-        const items = taskStore.listForRun(
-          sessionId,
-          request.payload.runId,
-          request.payload.mode === 'resume' ? 'resume' : 'view',
-        )
-        if (!request.payload.history) return { items }
-        const currentSession = projectStore.getSession(sessionId)
-        const projectId = currentSession?.projectId
-        const projectHistory = projectId
-          ? projectStore
-              .listSessions(projectId)
-              .filter((candidate) => candidate.id !== sessionId)
-              .map((candidate) => {
-                const plan = taskStore.list(candidate.id)
-                if (plan.length === 0) return null
-                const completed = plan.filter((step) => step.status === 'completed').length
-                const open = plan.filter(
-                  (step) =>
-                    step.status === 'pending' ||
-                    step.status === 'in_progress' ||
-                    step.status === 'blocked',
-                ).length
-                return {
-                  sessionId: candidate.id,
-                  ...(candidate.title ? { title: candidate.title } : {}),
-                  ...(plan.find((step) => step.goal?.trim())?.goal
-                    ? { goal: plan.find((step) => step.goal?.trim())!.goal! }
-                    : {}),
-                  total: plan.length,
-                  completed,
-                  open,
-                  updatedAt: Math.max(...plan.map((step) => step.updatedAt)),
-                }
-              })
-              .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
-          : []
-        return { items, projectHistory }
-      }
-      case 'taskPlan': {
-        const items = taskStore.plan(sessionId, request.payload.steps, {
-          ...(request.payload.runId ? { runId: request.payload.runId } : {}),
-          ...(request.payload.goal ? { goal: request.payload.goal } : {}),
-        })
-        changed()
-        return { items }
-      }
-      case 'taskSetStatus': {
-        const item = taskStore.setStatus(sessionId, request.payload.id, request.payload.status, {
-          ...(request.payload.blockReason ? { blockReason: request.payload.blockReason } : {}),
-          ...(request.payload.turnId
-            ? { turnId: request.payload.turnId }
-            : request.payload.runId
-              ? { turnId: request.payload.runId }
-              : {}),
-          ...(request.payload.runId ? { runId: request.payload.runId } : {}),
-        })
-        changed()
-        return { item, items: taskStore.list(sessionId) }
-      }
-      case 'taskClear': {
-        const removed = taskStore.clear(sessionId)
-        changed()
-        return { removed }
-      }
-    }
-  }
+    },
+  })
 
   // 项目目录在磁盘上变了就推给渲染层：文件管理器里删掉的文件必须从目录树里消失。
   const projectWatcher = new ProjectWatcher((notice) => {
@@ -2204,6 +2124,7 @@ app.whenReady().then(() => {
       remoteService?.conversationChanged(sessionId)
     },
     (sessionId) => sessionSendBlockReason(runSettlement.sessionSettlementState(sessionId)),
+    sessionRunning,
   )
   // 第二十一轮 P1：一次受控自动恢复。只在隔离测试模式 + 显式允许时启用，
   // 正式环境默认不产生任何额外付费请求；同一故障链最多一次，用户可随时停止。

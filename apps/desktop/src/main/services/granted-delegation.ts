@@ -191,10 +191,26 @@ export function createDelegationTools(
     const conflictCount = outcomes.filter(
       (item) => item.delivery?.status === 'conflict' || item.delivery?.status === 'partial',
     ).length
+    // 第二十轮：运行状态为 done、但结构化交付验收判定失败/取消/超时/阻塞时，
+    // 之前没有单独的计数，父母提醒可能变成「中有 （见下方…）」的空列表；
+    // 这里单独统计并写入提醒，保证父侧不会把交付失败当成全部完成。
+    const deliveryFailedCount = outcomes.filter(
+      (item) =>
+        item.status === 'done' &&
+        item.delivery !== undefined &&
+        (item.delivery.status === 'failed' ||
+          item.delivery.status === 'cancelled' ||
+          item.delivery.status === 'timeout' ||
+          item.delivery.status === 'blocked'),
+    ).length
     const noticeParts: string[] = []
     if (failedCount > 0) noticeParts.push(`${failedCount} 个未成功`)
+    if (deliveryFailedCount > 0) noticeParts.push(`${deliveryFailedCount} 个交付失败`)
     if (conflictCount > 0) noticeParts.push(`${conflictCount} 个存在冲突或部分交付`)
     if (unverifiedCount > 0) noticeParts.push(`${unverifiedCount} 个未验证`)
+    if (noticeParts.length === 0 && actionable.length > 0) {
+      noticeParts.push(`${actionable.length} 个交付未验证`)
+    }
     // 部分失败 / 未验证 / 冲突时工具本身不算调用失败，但必须在结果文本里显式提醒，
     // 避免父模型只读到成功那段就汇总成「全部完成」或把未验证写成已验证。
     const heading =

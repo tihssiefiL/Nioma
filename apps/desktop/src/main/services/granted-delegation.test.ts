@@ -198,4 +198,34 @@ describe('createDelegationTools', () => {
     expect(result.isError).toBe(true)
     expect((result.content as Array<{ text: string }>)[0]?.text).toContain('派发失败')
   })
+
+  it('R20 运行 done 但交付验收失败：父提醒列出交付失败数量且不出现空列表', async () => {
+    const text = await runSingle([
+      outcome({
+        delivery: {
+          status: 'failed',
+          role: 'implement',
+          runStatus: 'done',
+          changedFiles: [],
+          acceptance: {
+            configured: true,
+            passed: false,
+            checkedFiles: [],
+            missingExpectedFiles: ['missing.txt'],
+            unchangedExpectedFiles: [],
+            readOnlyViolations: [],
+            verification: 'not-run',
+          },
+          failures: ['缺少预期文件：missing.txt'],
+          truncated: false,
+          note: '结构化验收条件未通过。',
+        },
+      }),
+    ])
+
+    expect(text).toContain('1 个交付失败')
+    expect(text).toContain('交付 失败')
+    expect(text).not.toContain('中有 （')
+    expect(text).toContain('请如实汇总，不要报告全部完成')
+  })
 })

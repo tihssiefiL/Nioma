@@ -215,6 +215,30 @@ export interface TaskHistorySummary {
   updatedAt: number
 }
 
+/** 跨会话恢复的结构化结果（第二十轮）：成功或拒绝都带机器可读 code。 */
+export interface TaskResumeOutcome {
+  ok: boolean
+  code?: string
+  message?: string
+  sourceSessionId?: string
+  resumed?: boolean
+  /** 目标计划已由同一来源恢复过：幂等返回现有计划，不覆盖进度。 */
+  alreadyResumed?: boolean
+  /** 源计划在首次恢复后发生了变化（仍不静默覆盖目标进度）。 */
+  sourceChanged?: boolean
+  conflict?: {
+    kind: 'target-open-plan' | 'target-completed-plan'
+    total: number
+    open: number
+    completed: number
+  }
+  source?: {
+    total: number
+    completed: number
+    open: number
+  }
+}
+
 /** Return shapes for the host-only tools, kept next to their payloads. */
 export interface HostResultMap {
   memoryList: { items: MemoryItem[] }
@@ -225,7 +249,7 @@ export interface HostResultMap {
   todoAdd: { item: TodoItem }
   todoToggle: { item: TodoItem }
   todoRemove: { removed: boolean }
-  taskList: { items: SessionTaskItem[]; projectHistory?: TaskHistorySummary[] }
+  taskList: { items: SessionTaskItem[]; projectHistory?: TaskHistorySummary[]; resume?: TaskResumeOutcome }
   taskPlan: { items: SessionTaskItem[] }
   taskSetStatus: { item: SessionTaskItem; items?: SessionTaskItem[] }
   taskClear: { removed: number }

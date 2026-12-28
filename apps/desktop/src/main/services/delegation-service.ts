@@ -1099,10 +1099,13 @@ export class DelegationService {
     const child = this.deps.store.getSession(childSessionId)
     // 子会话只看到父会话所属项目允许的记忆（全局 + 本项目），看不到父会话的
     // 会话私有记忆，也看不到其他项目的条目；待确认的历史无作用域条目不注入。
+    // 第二十轮 P0：子任务标题不是检索查询，这里按作用域/预算继承，
+    // 不做查询相关性过滤（否则全局行为偏好与项目约定会被误删）。
     const memory = contextMemories(
       this.deps.memory,
       { sessionId: childSessionId, projectId },
       child?.title ?? '',
+      { scopeOnly: true },
     ).items
 
     const pluginPlan = buildPluginRunPlan(this.deps.plugins, {

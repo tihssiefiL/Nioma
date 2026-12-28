@@ -18,11 +18,11 @@ import { selectMemoriesForInjection } from '../apps/desktop/src/main/services/me
 import { parseOutDir } from './lib/cli-out'
 
 const DEFAULT_OUT = '../Nioma-doc/research/agent-eval/round19'
-const FIXED_NOW = Date.UTC(2026, 11, 28, 12, 0, 0)
-const K = 10
+export const FIXED_NOW = Date.UTC(2026, 11, 28, 12, 0, 0)
+export const K = 10
 
-type Tag = string
-interface CoreSpec {
+export type Tag = string
+export interface CoreSpec {
   id: string
   text: string
   tags: Tag[]
@@ -37,7 +37,7 @@ interface CoreSpec {
   ageDays?: number
 }
 
-const CORE: CoreSpec[] = [
+export const CORE: CoreSpec[] = [
   // 全局偏好
   { id: 'g-style-short', text: '回答风格要简洁', tags: ['style-short', 'style'], scope: {}, source: 'user', ageDays: 2 },
   { id: 'g-lang-zh', text: '始终使用中文回复', tags: ['lang-zh', 'lang'], scope: {}, source: 'user', ageDays: 3 },
@@ -122,7 +122,7 @@ function makeItem(spec: CoreSpec, updatedAt: number): MemoryItem {
   }
 }
 
-function buildDataset(size: number): { items: MemoryItem[]; tagged: Map<string, Tag[]> } {
+export function buildDataset(size: number): { items: MemoryItem[]; tagged: Map<string, Tag[]> } {
   const items: MemoryItem[] = []
   const tagged = new Map<string, Tag[]>()
   for (const spec of CORE) {
@@ -160,7 +160,7 @@ function buildDataset(size: number): { items: MemoryItem[]; tagged: Map<string, 
   return { items, tagged }
 }
 
-interface QuerySpec {
+export interface QuerySpec {
   query: string
   tags: Tag[]
   viewer: MemoryViewer
@@ -171,7 +171,7 @@ const VIEWER_P1_OTHER_SESSION: MemoryViewer = { sessionId: 's2', projectId: 'p1'
 const VIEWER_P2: MemoryViewer = { sessionId: 's9', projectId: 'p2' }
 const VIEWER_CHAT: MemoryViewer = { sessionId: 's1' }
 
-const QUERIES: QuerySpec[] = [
+export const QUERIES: QuerySpec[] = [
   { query: '回答应该详细还是简洁？', tags: ['style-short', 'style'], viewer: VIEWER_P1 },
   { query: '默认用什么语言回复？', tags: ['lang-zh', 'lang'], viewer: VIEWER_P1 },
   { query: '提交信息语言要求', tags: ['commit-zh', 'commit'], viewer: VIEWER_P1 },
@@ -224,7 +224,7 @@ const QUERIES: QuerySpec[] = [
   { query: '依赖安装限制和测试命令', tags: ['no-npm', 'p1-pkg', 'p1-bun', 'p1-test', 'vitest'], viewer: VIEWER_P1 },
 ]
 
-interface QueryMetric {
+export interface QueryMetric {
   query: string
   viewer: string
   relevant: number
@@ -240,7 +240,7 @@ interface QueryMetric {
   latencyMs: number
 }
 
-interface Aggregated {
+export interface Aggregated {
   count: number
   recallAtK: number
   precisionAtK: number
@@ -255,7 +255,7 @@ interface Aggregated {
   p95LatencyMs: number
 }
 
-function percentile(values: number[], p: number): number {
+export function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0
   const sorted = [...values].sort((a, b) => a - b)
   const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
@@ -266,17 +266,17 @@ function viewerKey(viewer: MemoryViewer): string {
   return `${viewer.projectId ?? '-'}:${viewer.sessionId ?? '-'}`
 }
 
-function isStaleCandidate(item: MemoryItem): boolean {
+export function isStaleCandidate(item: MemoryItem): boolean {
   return item.invalidatedAt !== undefined || item.disabled === true || item.needsConfirmation === true || item.legacyInferred === true
 }
 
-function isWrongScope(item: MemoryItem, viewer: MemoryViewer): boolean {
+export function isWrongScope(item: MemoryItem, viewer: MemoryViewer): boolean {
   if (item.sessionId) return item.sessionId !== viewer.sessionId
   if (item.projectId) return item.projectId !== viewer.projectId
   return false
 }
 
-function computeRelevant(
+export function computeRelevant(
   items: MemoryItem[],
   tagged: Map<string, Tag[]>,
   query: QuerySpec,
@@ -293,7 +293,7 @@ function computeRelevant(
   return result
 }
 
-function evaluate(
+export function evaluate(
   algorithm: 'baseline' | 'optimized',
   items: MemoryItem[],
   tagged: Map<string, Tag[]>,
@@ -475,4 +475,4 @@ function main(): void {
   }
 }
 
-main()
+if (process.argv[1] && process.argv[1].endsWith('benchmark-memory-retrieval-round19.ts')) main()

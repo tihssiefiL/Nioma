@@ -92,4 +92,56 @@ describe('记忆检索相关性', () => {
     }
     expect(contextMemories(store, { sessionId: 's1', projectId: 'p1' }, '规则').items).toEqual([])
   })
+
+  it('R20 小集合保留作用域内记忆；大集合才启用相关性闸门', () => {
+    const small = [
+      mem({ id: 'session', text: '会话私有临时要求', sessionId: 's1' }),
+      mem({ id: 'project', text: '项目约定 A', projectId: 'p1' }),
+    ]
+    const kept = selectMemoriesForInjection(small, { sessionId: 's1', projectId: 'p1' }, '完全无关的问题')
+    expect(kept.items.map((i) => i.id)).toEqual(expect.arrayContaining(['session', 'project']))
+    expect(kept.stats.budget.filteredByRelevance).toBe(0)
+
+    const large = [
+      mem({ id: 'target', text: '项目使用 Bun', projectId: 'p1' }),
+      ...Array.from({ length: 12 }, (_, i) =>
+        mem({ id: `filler-${i}`, text: `窗口标题样式填充条目 ${i}`, projectId: 'p1' }),
+      ),
+    ]
+    const gated = selectMemoriesForInjection(large, { sessionId: 's1', projectId: 'p1' }, '今天天气怎么样')
+    expect(gated.items).toEqual([])
+    expect(gated.stats.budget.filteredByRelevance).toBeGreaterThan(8)
+  })
+
+  it('R20 子 Agent 继承：scopeOnly 跳过相关性但保留作用域/预算隔离', () => {
+    const items = [
+      mem({ id: 'global', text: '所有项目都回复中文', source: 'user', confirmedAt: 1 }),
+      mem({ id: 'project', text: '本项目使用 Bun', projectId: 'p1' }),
+      mem({ id: 'other', text: '其他项目使用 pnpm', projectId: 'p2' }),
+      mem({ id: 'private', text: '父会话临时要求', sessionId: 'parent' }),
+      mem({ id: 'legacy', text: '旧版推断条目', legacyInferred: true }),
+      ...Array.from({ length: 10 }, (_, i) =>
+        mem({ id: `noise-${i}`, text: `窗口样式填充条目 ${i}`, projectId: 'p1' }),
+      ),
+    ]
+    // 大集合默认行为：标题无关时不能把无关项目偏好填充进上下文
+    const normal = selectMemoriesForInjection(items, { sessionId: 'child', projectId: 'p1' }, '文件统计')
+    expect(normal.items.map((i) => i.id)).not.toContain('project')
+    // 子会话继承：按作用域/预算完整选取
+    const inherited = selectMemoriesForInjection(items, { sessionId: 'child', projectId: 'p1' }, '文件统计', {
+      scopeOnly: true,
+    })
+    expect(inherited.items.map((i) => i.id)).toContain('global')
+    expect(inherited.items.map((i) => i.id)).toContain('project')
+    expect(inherited.items.map((i) => i.id)).not.toContain('other')
+    expect(inherited.items.map((i) => i.id)).not.toContain('private')
+    expect(inherited.items.map((i) => i.id)).not.toContain('legacy')
+    // 预算仍然生效
+    const bounded = selectMemoriesForInjection(items, { sessionId: 'child', projectId: 'p1' }, '文件统计', {
+      scopeOnly: true,
+      maxChars: 8,
+    })
+    expect(bounded.items).toEqual([])
+    expect(bounded.stats.budget.skippedOverChars).toBeGreaterThan(0)
+  })
 })

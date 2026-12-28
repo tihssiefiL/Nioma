@@ -453,6 +453,15 @@ export interface SessionTaskItem {
   originRunId?: string
   /** 最近一次在当前运行中被模型访问/更新的运行 id：仅被「接管」的计划参与本轮交付判定。 */
   lastAccessedRunId?: string
+  /**
+   * 跨会话恢复来源（第二十轮）：本步骤由哪个会话的计划复制而来。
+   * 只记录来源关联，不授予源会话的工作区 / 目录 / 记忆权限；原计划保持不动。
+   */
+  resumedFromSessionId?: string
+  /** 跨会话恢复发生的时间（毫秒）。 */
+  resumedAt?: number
+  /** 源计划中对应步骤的 id（用于识别「同一来源的重复恢复」与源计划变化）。 */
+  sourceTaskId?: string
 }
 
 /** 推给渲染层的聚合值：chip 只需要 N/M 和当前步骤，展开再走 TASK_LIST。 */

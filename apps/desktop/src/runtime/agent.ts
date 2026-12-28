@@ -113,6 +113,7 @@ import {
   formatTaskContinuityReminder,
   formatFailureContinuityReminder,
 } from '../main/services/prompt-context'
+import { ToolFailureTracker } from '../main/services/tool-failure-tracker'
 import {
   detectPrematureFinish,
   prematureContinueEnabled,
@@ -1051,7 +1052,9 @@ async function runAgent(
     let taskSnapshot: SessionTaskItem[] = []
     // 第十九轮：追踪未解决工具失败（同名工具后续成功则视为已恢复），在每次
     // 模型请求（含多次压缩后）作为有界上下文提醒附加，避免压缩摘要丢失错误证据。
-    const unresolvedToolFailures = new Map<string, string>()
+    // 第二十轮 P0：按「工具名 + 调用目标」键控。同名工具操作不同目标时，
+    // 后一次成功不能清除另一个目标尚未解决的失败（如 edit A 失败后 edit B 成功）。
+    const unresolvedToolFailures = new ToolFailureTracker(8)
     const prematureContinueBudget = prematureContinueEnabled() ? 1 : 0
     let prematureReminderPending: string | undefined
     const baseTools = [
@@ -1233,6 +1236,10 @@ async function runAgent(
             (method === 'taskList' && (bound.mode === 'resume' || typeof bound.resumeFrom === 'string'))
           ) {
             return pending.then((response) => {
+              // 恢复被拒绝（跨项目/子会话/目标已有计划）时 items 为空，绝不能把
+              // 本轮快照清空，也不能把拒绝当作已接管。
+              const resume = (response as { resume?: { ok?: unknown } }).resume
+              if (resume && resume.ok === false) return response
               const items = (response as { items?: unknown }).items
               if (Array.isArray(items)) taskSnapshot = items as typeof taskSnapshot
               return response
@@ -1528,9 +1535,7 @@ async function runAgent(
           }
           const continuity = formatTaskContinuityReminder(taskSnapshot)
           if (continuity) extras.push(continuity)
-          const failureReminder = formatFailureContinuityReminder(
-            [...unresolvedToolFailures.entries()].map(([toolName, message]) => ({ toolName, message })),
-          )
+          const failureReminder = formatFailureContinuityReminder(unresolvedToolFailures.entries())
           if (failureReminder) extras.push(failureReminder)
           if (extras.length === 0) return { messages }
           // 附加到最后一条用户消息而不是新增消息：保持「最后一条用户消息」仍是
@@ -1568,11 +1573,13 @@ async function runAgent(
         extension.on('tool_result', (event) => {
           try {
             const text = extractText(event.content ?? [])
-            if (event.isError) {
-              unresolvedToolFailures.set(event.toolName, text || '工具返回错误')
-            } else {
-              unresolvedToolFailures.delete(event.toolName)
-            }
+            // 只清除「同一工具 + 同一目标」的失败；同名工具其他目标的失败证据保留。
+            unresolvedToolFailures.apply({
+              toolName: event.toolName,
+              input: event.input,
+              isError: event.isError,
+              message: text,
+            })
             if (!event.isError) return undefined
             if (text.includes('[恢复建议]')) return undefined
             const hint = recoveryHintText(event.toolName, text)

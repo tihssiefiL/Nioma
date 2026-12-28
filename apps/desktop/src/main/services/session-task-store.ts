@@ -269,17 +269,51 @@ export class SessionTaskStore {
     if (fromId === toId) return options.runId ? this.touch(toId, options.runId) : this.list(toId)
     const source = this.list(fromId)
     if (source.length === 0) throw new Error('该会话没有可继续的任务计划')
+    // 第二十轮 P0：store 层再守一道——目标已有计划时绝不静默覆盖。
+    // 主进程入口还会做完整的项目/会话类型/归档/子会话校验（task-resume-policy）。
+    const existing = this.list(toId)
+    if (existing.length > 0) {
+      const sameSource = existing.every((item) => item.resumedFromSessionId === fromId)
+      if (sameSource) {
+        // 同一来源的重复恢复：幂等返回已有计划（保留已推进的进度），只把运行绑定到本轮。
+        return options.runId ? this.touch(toId, options.runId) : existing
+      }
+      const open = existing.filter(
+        (item) => item.status === 'pending' || item.status === 'in_progress' || item.status === 'blocked',
+      ).length
+      if (open > 0) {
+        throw new SessionTaskStoreError(
+          'TASK_RESUME_TARGET_HAS_OPEN_PLAN',
+          `目标会话已有未完成任务计划（未完成 ${open} 步），拒绝静默覆盖。`,
+          { retryable: false, recoveryRequired: false },
+        )
+      }
+      throw new SessionTaskStoreError(
+        'TASK_RESUME_TARGET_HAS_COMPLETED_PLAN',
+        '目标会话已有已结束的计划，拒绝静默覆盖历史交付记录。',
+        { retryable: false, recoveryRequired: false },
+      )
+    }
     const now = Date.now()
     const goal = source.find((item) => item.goal?.trim())?.goal?.trim() ?? options.goal?.trim().slice(0, MAX_GOAL_CHARS)
-    const items: SessionTaskItem[] = source.map((item, index) => ({
-      ...item,
-      id: randomUUID(),
-      sessionId: toId,
-      order: index,
-      updatedAt: now,
-      ...(goal ? { goal } : {}),
-      ...(options.runId ? { originRunId: options.runId, lastAccessedRunId: options.runId } : {}),
-    }))
+    const items: SessionTaskItem[] = source.map((item, index) => {
+      const next: SessionTaskItem = {
+        ...item,
+        id: randomUUID(),
+        sessionId: toId,
+        order: index,
+        updatedAt: now,
+        resumedFromSessionId: fromId,
+        resumedAt: now,
+        sourceTaskId: item.id,
+        ...(goal ? { goal } : {}),
+        ...(options.runId ? { originRunId: options.runId, lastAccessedRunId: options.runId } : {}),
+      }
+      // 源会话的 turn 归属与人工标记属于源会话，不复制到目标会话。
+      delete next.completedInTurnId
+      delete next.editedBy
+      return next
+    })
     this.persist(toId, items)
     return items
   }

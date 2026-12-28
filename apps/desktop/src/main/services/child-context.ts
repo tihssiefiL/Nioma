@@ -47,7 +47,8 @@ export function trimChildMemories<T extends ChildMemoryLike>(
   for (const item of ordered) {
     if (kept.length >= maxEntries) break
     const cost = item.text.length + 8
-    if (kept.length > 0 && chars + cost > maxChars) continue
+    // 第二十轮：第一条同样受预算约束，不因 kept.length===0 而突破上限。
+    if (chars + cost > maxChars) continue
     kept.push(item)
     chars += cost
   }

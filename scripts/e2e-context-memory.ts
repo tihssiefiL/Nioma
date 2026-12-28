@@ -81,6 +81,19 @@ const M = {
   tempDelete: 'E2E_TEMP_DELETE 待删除记忆',
 }
 
+/**
+ * 当前用户输入（去掉运行时追加的 <task-continuity>/<memory> 等提醒块）。
+ * 提醒块里包含历史目标文本（如 E2E_PLAN_CREATE），如果直接对整段文本做
+ * includes 匹配，会错误命中上一个场景的分支（第二十轮 Electron 验收发现）。
+ */
+function currentInputText(text: string): string {
+  return text
+    .replace(/<task-continuity>[\s\S]*?<\/task-continuity>/g, ' ')
+    .replace(/<unresolved-tool-failures>[\s\S]*?<\/unresolved-tool-failures>/g, ' ')
+    .replace(/<memory>[\s\S]*?<\/memory>/g, ' ')
+    .trim()
+}
+
 const responder: MockResponder = async ({ body, bodyText }): Promise<MockStep> => {
   if (isSummaryRequest(bodyText)) {
     return {
@@ -88,7 +101,8 @@ const responder: MockResponder = async ({ body, bodyText }): Promise<MockStep> =
       text: '## 目标\n- 保留当前任务目标与未完成步骤（E2E_SUMMARY_MARK）\n## 约束\n- 保留项目约定与工具调用配对',
     }
   }
-  const { text, toolCount } = lastUserInfo(body)
+  const { text: rawText, toolCount } = lastUserInfo(body)
+  const text = currentInputText(rawText)
   const ids = extractIds(body)
   if (text.includes('E2E_CHILD_TASK')) return { type: 'text', text: '子任务已完成' }
   if (text.includes('E2E_DELEGATE_PARENT')) {
@@ -292,13 +306,19 @@ try {
     const tasksAfterView = await page.evaluate(() => window.nioma.session.tasks.list('default'))
     const continueTurn = await sendAndWait(page, 'default', 'E2E_CONTINUE_PLAN 继续之前的任务')
     const tasksAfterContinue = await page.evaluate(() => window.nioma.session.tasks.list('default'))
+    // 第十九轮 P0 语义：mode=view（缺省）只读不接管，把旧计划绑定到本轮；
+    // 因此查看轮次的 outcome 不包含 taskPlan（不污染本轮结算），验收改为检查
+    // 查看前后的计划状态不变，以及显式 resume 轮次才完成剩余步骤。
     check(
       'E2E-CM7-plan-view-vs-continue',
-      planView.outcome?.taskPlan?.open === 1 &&
+      planView.status === 'done' &&
+        !planView.outcome?.taskPlan &&
+        tasksAfterView.length === 2 &&
         tasksAfterView.filter((t) => t.status === 'completed').length === 1 &&
+        tasksAfterView.filter((t) => t.status !== 'completed').length === 1 &&
         continueTurn.outcome?.taskPlan?.completed === 2 &&
         tasksAfterContinue.every((t) => t.status === 'completed'),
-      `viewOpen=${planView.outcome?.taskPlan?.open} continueCompleted=${continueTurn.outcome?.taskPlan?.completed}`,
+      `viewStatus=${planView.status} viewBoundPlan=${Boolean(planView.outcome?.taskPlan)} completedAfterView=${tasksAfterView.filter((t) => t.status === 'completed').length} continueCompleted=${continueTurn.outcome?.taskPlan?.completed}`,
     )
   }
 
