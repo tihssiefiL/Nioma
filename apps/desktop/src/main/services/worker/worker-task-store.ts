@@ -71,6 +71,7 @@ export class WorkerTaskStore {
   }
 
   update(id: string, patch: Partial<WorkerTask>): WorkerTask | undefined {
+    const previous = this.tasks
     let updated: WorkerTask | undefined
     this.tasks = this.tasks.map((task) => {
       if (task.id !== id) return task
@@ -78,7 +79,13 @@ export class WorkerTaskStore {
       return updated
     })
     if (!updated) return undefined
-    this.save()
+    try {
+      this.save()
+    } catch (error) {
+      // 落盘失败回滚内存，保证终态结算失败补偿时任务仍可被重新结算。
+      this.tasks = previous
+      throw error
+    }
     return cloneTask(updated)
   }
 
@@ -129,8 +136,10 @@ export class WorkerTaskStore {
             ...(task.result ? { result: task.result } : {}),
           }
           if (!ACTIVE_STATUSES.has(base.status)) return base
+          // 旧审批/交互请求随进程退出失效：不能跨重启继续等待或自动通过。
+          const { awaitingApproval: _staleApproval, ...rest } = base
           return {
-            ...base,
+            ...rest,
             status: 'interrupted' as const,
             finishedAt: base.finishedAt ?? base.startedAt ?? base.createdAt,
             error: '应用重启，任务中断',

@@ -75,6 +75,11 @@ export interface BackfillSession {
 export interface UsageLedgerOptions {
   ledgerPath?: string
   metaPath?: string
+  /**
+   * 追加时按 turnId 幂等（生产记账开启，用于终态结算补偿不重复记账）。
+   * 缺省关闭：直接读取账本原始视图（如索引/审计）仍按原始行计数。
+   */
+  dedupeByTurnId?: boolean
 }
 
 interface SanitizedUsage {
@@ -179,10 +184,14 @@ export function parseUsageLedgerLine(line: string): UsageLedgerEntry | null {
 export class UsageLedger {
   private readonly ledgerPath: string
   private readonly metaPath: string
+  private readonly dedupeByTurnId: boolean
+  /** 已记账 turnId 缓存：保证同一轮终态补偿重试时不会重复记账。 */
+  private seenTurnIds: Set<string> | null = null
 
   constructor(options: UsageLedgerOptions = {}) {
     this.ledgerPath = options.ledgerPath ?? join(getConfigDir(), 'usage-ledger.jsonl')
     this.metaPath = options.metaPath ?? join(getConfigDir(), 'usage-ledger.meta.json')
+    this.dedupeByTurnId = options.dedupeByTurnId === true
   }
 
   /** 账本文件是否存在。 */
@@ -207,11 +216,28 @@ export class UsageLedger {
     return entries
   }
 
+  private ensureSeenTurnIds(): Set<string> {
+    if (!this.seenTurnIds) {
+      this.seenTurnIds = new Set(this.readAll().map((entry) => entry.turnId))
+    }
+    return this.seenTurnIds
+  }
+
   /**
    * 追加一条记录。写入失败不抛错：统计不是主流程，不能影响 turn 落盘。
+   *
+   * 按 turnId 幂等：同一轮终态重复投递或失败补偿重试只记一次账。
    */
   append(entry: Omit<UsageLedgerEntry, 'version'>): boolean {
     try {
+      if (this.dedupeByTurnId) {
+        const seen = this.ensureSeenTurnIds()
+        if (seen.has(entry.turnId)) return true
+        mkdirSync(dirname(this.ledgerPath), { recursive: true })
+        appendFileSync(this.ledgerPath, `${JSON.stringify({ version: 1, ...entry })}\n`, 'utf8')
+        seen.add(entry.turnId)
+        return true
+      }
       mkdirSync(dirname(this.ledgerPath), { recursive: true })
       appendFileSync(this.ledgerPath, `${JSON.stringify({ version: 1, ...entry })}\n`, 'utf8')
       return true
@@ -220,16 +246,20 @@ export class UsageLedger {
     }
   }
 
-  /** 批量追加（回填时一次写盘，避免逐行 open/close）。 */
+  /** 批量追加（回填时一次写盘，避免逐行 open/close）；同样按 turnId 去重。 */
   appendMany(entries: ReadonlyArray<Omit<UsageLedgerEntry, 'version'>>): void {
     if (entries.length === 0) return
     try {
+      const seen = this.dedupeByTurnId ? this.ensureSeenTurnIds() : null
+      const fresh = seen ? entries.filter((entry) => !seen.has(entry.turnId)) : entries
+      if (fresh.length === 0) return
       mkdirSync(dirname(this.ledgerPath), { recursive: true })
       appendFileSync(
         this.ledgerPath,
-        entries.map((entry) => JSON.stringify({ version: 1, ...entry })).join('\n') + '\n',
+        fresh.map((entry) => JSON.stringify({ version: 1, ...entry })).join('\n') + '\n',
         'utf8',
       )
+      if (seen) for (const entry of fresh) seen.add(entry.turnId)
     } catch {
       // 回填失败下次打开统计页会重试。
     }

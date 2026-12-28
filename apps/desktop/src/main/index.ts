@@ -2,7 +2,7 @@ import './bootstrap'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
-import { AGENT_IPC, AGENT_PUSH, IPC, describeError, pickChannelModel, providerRequiresKey, resolveTaskResult } from '@nioma/protocol'
+import { AGENT_IPC, AGENT_PUSH, IPC, describeError, pickChannelModel, providerRequiresKey, resolveTaskResult, toRemoteTaskResult } from '@nioma/protocol'
 import {
   ANALYSIS_PUSH,
   DEFAULT_SHORTCUTS,
@@ -134,8 +134,9 @@ import { ProjectWatcher } from './services/project-watcher'
 import { isWorkspacePending } from './services/workspace-authorization'
 import { MemoryStore } from './services/memory-store'
 import { MemoryTurnScopes } from './services/memory-turn-policy'
-import { RunFinishGuard } from './services/run-finish-guard'
-import { buildRuntimeCrashEvents } from './services/runtime-crash'
+import { buildRuntimeCrashEvents, dispatchRuntimeCrashEvents } from './services/runtime-crash'
+import { RunFinishedSettlement, type RunFinishedEvent } from './services/run-settlement'
+import { RunProgressTracker } from './services/run-progress'
 import { createMemoryHostHandler } from './services/memory-host'
 import { viewerOfSession } from './services/memory-scope'
 import { SkillStore } from './services/skill-store'
@@ -1127,8 +1128,6 @@ app.whenReady().then(() => {
     return shellHistory.get(sessionId)
   })
   const runSessions = new Map<string, string>()
-  // 同一 runId 的终态事件只消费一次：重复 run.finished 不得重复写会话/用量/任务状态。
-  const runFinishGuard = new RunFinishGuard()
   // 每次 run 的归因信息：渠道/模型/来源在启动时确定，run.finished 写账本时使用。
   const runUsageMeta = new Map<
     string,
@@ -1293,6 +1292,99 @@ app.whenReady().then(() => {
       readTurns: (sessionId) => sessionLog.readTurns(sessionId),
     })].map(([sessionId, info]) => [sessionId, info.id] as const),
   )
+  // 第十六轮：终态结算状态机。区分终态接收/处理中/完整结算/待补偿，按步骤幂等补做；
+  // 关键步骤失败保留 pending-recovery 并自动/重复终态补偿，重复/冲突终态不重复投递。
+  // 运行进度/无响应诊断：只被动消费既有事件，不额外模型调用/轮询/自动中止。
+  const runProgress = new RunProgressTracker()
+  const runSettlement = new RunFinishedSettlement(
+    {
+      runSessions,
+      runUsageMeta,
+      interactions,
+      sessionDirGrants,
+      memoryTurnScopes,
+      delegation,
+      buildBatchSummary: (input) => buildDelegationBatchSummary(input),
+      summarizeUsage,
+      scheduler: {
+        settle: (runId, ok, note, text, details) =>
+          scheduler.settle(runId, ok, note, text, details),
+      },
+      worker: { settleRun: (event) => workerService?.settleRun(event) },
+      recordUsage: ({ event, sessionId, session, usageMeta, childRunMeta }) => {
+        if (!event.usage) return true
+        const source: UsageSource =
+          usageMeta?.source ??
+          (session.workerTaskId
+            ? 'worker'
+            : session.flow === 'analysis' || session.origin === 'child' || session.parentSessionId
+              ? 'child'
+              : 'user')
+        return usageService.record({
+          turnId: event.runId,
+          sessionId,
+          ...(session.projectId ? { projectId: session.projectId } : {}),
+          ...(session.mode ? { mode: session.mode } : {}),
+          source,
+          ...(childRunMeta
+            ? {
+                parentRunId: childRunMeta.parentRunId,
+                batchId: childRunMeta.batchId,
+                delegationRole: childRunMeta.role,
+              }
+            : {}),
+          ...(usageMeta?.channelId ? { channelId: usageMeta.channelId } : {}),
+          ...(usageMeta?.provider ? { provider: usageMeta.provider } : {}),
+          ...(usageMeta?.modelId ? { modelId: usageMeta.modelId } : {}),
+          timings: event.timings,
+          status: event.status === 'running' ? 'failed' : event.status,
+          at: event.startedAt ?? Date.now(),
+          ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+          input: event.usage.input,
+          output: event.usage.output,
+          cacheRead: event.usage.cacheRead,
+          cacheWrite: event.usage.cacheWrite,
+          ...(event.usage.billing && Number.isFinite(event.usage.billing.amount)
+            ? {
+                cost: event.usage.billing.amount,
+                costCurrency: event.usage.billing.currency,
+                costSource:
+                  event.usage.billing.source === 'reported'
+                    ? 'reported'
+                    : event.usage.billing.source === 'official'
+                      ? 'official'
+                      : 'catalog',
+              }
+            : {}),
+          ...(event.steps && event.steps.length > 0 ? { toolCalls: event.steps.length } : {}),
+          ...(event.changes && event.changes.length > 0
+            ? { changedFiles: event.changes.length }
+            : {}),
+        })
+      },
+      projectStore,
+      sessionLog,
+      turnQueue: { onRunFinished: (sessionId, status) => turnQueue?.onRunFinished(sessionId, status) },
+      lastRemoteRuns,
+      resolveTaskResult,
+      onDiagnostic: (entry) => {
+        if (entry.type === 'conflict') {
+          console.error(
+            `[RunSettlement] 冲突终态已忽略 run=${entry.runId} expected=${entry.expected} received=${entry.received}`,
+          )
+        } else if (entry.type === 'step-failed') {
+          console.error(
+            `[RunSettlement] 结算步骤失败 run=${entry.runId} step=${entry.stepId} critical=${entry.critical} attempt=${entry.attempt}: ${entry.error}`,
+          )
+        } else if (entry.type === 'recovered') {
+          console.info(`[RunSettlement] 补偿结算成功 run=${entry.runId}`)
+        }
+      },
+    },
+    // 关键历史写入失败时自动做有限轮补偿（只补未完成步骤）；仍失败则留在
+    // pending-recovery 供重复终态/诊断处理，不静默吞掉。
+    { autoRecoveryDelayMs: 400, maxAutoRecoveryRounds: 2 },
+  )
   remoteService = new RemoteService({
     configStore: remoteConfigStore,
     requests: remoteRequestStore,
@@ -1408,6 +1500,8 @@ app.whenReady().then(() => {
             ...(pendingId ? { pendingInteractionId: pendingId } : {}),
             ...(lastRunId ? { lastRunId } : {}),
             ...(lastTurn ? { lastRunStatus: lastTurn.status } : {}),
+            // 结构化任务结果（向后兼容：旧客户端忽略；不含工具输出/敏感路径）。
+            ...(lastTurn ? { lastTaskResult: toRemoteTaskResult(lastTurn) } : {}),
           }
         })
       },
@@ -1790,8 +1884,19 @@ app.whenReady().then(() => {
     }
   })
   const handleRuntimeEvent = (event: RuntimeEvent): void => {
-    // 重复到达的 run.finished（重连补发/异常重放）直接丢弃：首次已经完整结算。
-    if (event.type === 'run.finished' && !runFinishGuard.markFinished(event.runId)) return
+    runProgress.markRuntimeAlive()
+    runProgress.observe(event)
+    // 终态进入结算状态机：只有首次接收才向渲染层/队列投递；重复或冲突不再重复投递。
+    if (event.type === 'run.finished') {
+      runProgress.markSettling(event.runId)
+      const finished = runSettlement.handle(event)
+      if (finished.status === 'settled') runProgress.markSettled(event.runId)
+      if (finished.notify) {
+        runSnapshots.observe(event)
+        queueEvent(event)
+      }
+      return
+    }
     // 执行记录只用于展示：不进轮询队列，直接推给渲染层并写入本会话的落盘记录。
     if (event.type === 'shell.command.start') {
       const started = shellHistory.begin(event.sessionId, {
@@ -1865,136 +1970,6 @@ app.whenReady().then(() => {
       }
     }
 
-    if (event.type === 'run.finished') {
-      // Nothing may keep waiting on a dialog after its run ended.
-      interactions.cancelRun(event.runId)
-      // 本轮（turn scope）的临时目录授权随轮次结束失效；挂起的授权请求按取消处理。
-      sessionDirGrants.cancelRun(event.runId)
-      // 运行级记忆写入上限随本轮结束失效，避免下一轮 / 排队消息残留旧限制或旧授权。
-      memoryTurnScopes.expireRun(event.runId)
-      // 子 run 的批次归属在子结果处理前取出，记账时打上 parentRunId/batchId/role。
-      const childRunMeta = delegation.takeChildRunMeta(event.runId)
-      // 子会话的完成要先把结果交给等待中的父会话，再落盘这一轮。
-      delegation.handleRunFinished(event)
-      // 父 run 结束时合并本批次子任务交付/消耗；不改写子会话自身记录，
-      // 父子消耗分别统计、不重复累计。
-      const batchMeta = delegation.consumeBatch(event.runId)
-      const batchSummary = batchMeta
-        ? buildDelegationBatchSummary({
-            meta: batchMeta,
-            parentUsage: summarizeUsage(event.usage),
-          })
-        : undefined
-      if (batchSummary) {
-        ;(event as { delegation?: typeof batchSummary }).delegation = batchSummary
-      }
-      const sessionId = runSessions.get(event.runId)
-      runSessions.delete(event.runId)
-      if (sessionId) sessionDirGrants.expireTurn(sessionId, event.runId)
-      // Unknown runs have no session to attribute. 'default' is deletable
-      // now, so dropping the turn-end beats writing into a phantom log.
-      // 统一任务结果判定：生命周期 status 保持原值，交付是否成功由结构化结果决定。
-      const lifecycleStatus = event.status === 'done' ? 'done' : event.status === 'stopped' ? 'stopped' : 'failed'
-      const delivery = resolveTaskResult({
-        status: lifecycleStatus,
-        ...(event.outcome ? { outcome: event.outcome } : {}),
-        text: event.text ?? '',
-        changes: event.changes ?? [],
-        ...(event.deliverables ? { deliverables: event.deliverables } : {}),
-      })
-      // 定时任务的那一轮也要结算，否则记录会永远停在“运行中”。
-      scheduler.settle(event.runId, event.status === 'done', undefined, event.text, {
-        status: lifecycleStatus,
-        ...(event.outcome ? { outcome: event.outcome } : {}),
-        ...(event.changes ? { changes: event.changes } : {}),
-        ...(event.deliverables ? { deliverables: event.deliverables } : {}),
-        result: delivery,
-      })
-      // 外部接管任务：同一处结算，把结果写回任务记录并调度下一个排队任务。
-      workerService?.settleRun(event)
-
-      if (sessionId) {
-        const usageMeta = runUsageMeta.get(event.runId)
-        runUsageMeta.delete(event.runId)
-        const session = projectStore.getSession(sessionId)
-        const turnStatus = event.status === 'running' ? 'failed' : event.status
-        if (event.usage) {
-          const source: UsageSource =
-            usageMeta?.source ??
-            (session?.workerTaskId
-              ? 'worker'
-              : session?.flow === 'analysis' || session?.origin === 'child' || session?.parentSessionId
-                ? 'child'
-                : 'user')
-          usageService.record({
-            turnId: event.runId,
-            sessionId,
-            ...(session?.projectId ? { projectId: session.projectId } : {}),
-            ...(session?.mode ? { mode: session.mode } : {}),
-            source,
-            ...(childRunMeta
-              ? {
-                  parentRunId: childRunMeta.parentRunId,
-                  batchId: childRunMeta.batchId,
-                  delegationRole: childRunMeta.role,
-                }
-              : {}),
-            ...(usageMeta?.channelId ? { channelId: usageMeta.channelId } : {}),
-            ...(usageMeta?.provider ? { provider: usageMeta.provider } : {}),
-            ...(usageMeta?.modelId ? { modelId: usageMeta.modelId } : {}),
-            timings: event.timings,
-            status: turnStatus,
-            at: event.startedAt ?? Date.now(),
-            ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-            input: event.usage.input,
-            output: event.usage.output,
-            cacheRead: event.usage.cacheRead,
-            cacheWrite: event.usage.cacheWrite,
-            ...(event.usage.billing && Number.isFinite(event.usage.billing.amount)
-              ? {
-                  cost: event.usage.billing.amount,
-                  costCurrency: event.usage.billing.currency,
-                  costSource:
-                    event.usage.billing.source === 'reported'
-                      ? 'reported'
-                      : event.usage.billing.source === 'official'
-                        ? 'official'
-                        : 'catalog',
-                }
-              : {}),
-            ...(event.steps && event.steps.length > 0 ? { toolCalls: event.steps.length } : {}),
-            ...(event.changes && event.changes.length > 0
-              ? { changedFiles: event.changes.length }
-              : {}),
-          })
-        }
-        if (session) lastRemoteRuns.set(sessionId, event.runId)
-        // 运行中追加：本轮结束后按结果决定是否派发队列里的下一条（失败/停止/未真实完成即暂停）。
-        turnQueue?.onRunFinished(
-          sessionId,
-          event.status === 'done' && !delivery.succeeded ? delivery.kind : turnStatus,
-        )
-        sessionLog.appendTurnEnd(sessionId, {
-          id: event.runId,
-          text: event.text ?? '',
-          status: turnStatus,
-          changes: event.changes ?? [],
-          steps: event.steps ?? [],
-          ...(event.deliverables && event.deliverables.length > 0
-            ? { deliverables: event.deliverables }
-            : {}),
-          usage: event.usage,
-          ...(event.startedAt !== undefined ? { startedAt: event.startedAt } : {}),
-          ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-          ...(event.thinking ? { thinking: event.thinking } : {}),
-          ...(event.thinkingRedacted ? { thinkingRedacted: true } : {}),
-          ...(event.piLeafId ? { piLeafId: event.piLeafId } : {}),
-          ...(event.piLeafIdBefore ? { piLeafIdBefore: event.piLeafIdBefore } : {}),
-          ...(event.outcome ? { outcome: event.outcome } : {}),
-          ...(batchSummary ? { delegation: batchSummary } : {}),
-        })
-      }
-    }
   }
   runtime.onEvent(handleRuntimeEvent)
   // `#专家` 单轮引用：派一个只读子会话拿建议；它不改文件，实施仍由主 Agent 做。
@@ -2362,12 +2337,15 @@ app.whenReady().then(() => {
     },
   )
   app.on('will-quit', () => scheduler.stop())
+  app.on('will-quit', () => runSettlement.dispose())
 
   // 第十五轮：utilityProcess 异常退出时，为所有活跃 run 合成 failed 终态并走同一
   // 结算链路（会话日志/用量/调度历史/Worker/委托批次），再清理排队子任务占用。
   // 否则这些 run 会长期停在「运行中」，直到重启或超时。
   runtime.onExit((activeRuns) => {
     memoryTurnScopes.clearAll()
+    runProgress.markRuntimeLost()
+    let crashEvents: RunFinishedEvent[] = []
     try {
       const seen = new Set(activeRuns.map((ref) => ref.runId))
       const merged = [...activeRuns]
@@ -2376,9 +2354,41 @@ app.whenReady().then(() => {
         seen.add(runId)
         merged.push({ runId, sessionId })
       }
-      for (const event of buildRuntimeCrashEvents(merged)) handleRuntimeEvent(event)
+      crashEvents = buildRuntimeCrashEvents(merged).map((event) => {
+        // 保留崩溃前已确认产生的文件改动/步骤与错误原因，不能让有效业务数据随进程退出丢失。
+        const snapshot = runSnapshots.snapshotOf(event.runId)
+        return {
+          ...event,
+          ...(snapshot && snapshot.changes.length > 0 ? { changes: snapshot.changes } : {}),
+          ...(snapshot && snapshot.steps.length > 0 ? { steps: snapshot.steps } : {}),
+        }
+      }) as RunFinishedEvent[]
     } finally {
-      delegation.resetRuntimeState()
+      // 单个 run 的崩溃结算异常不得阻止其余 run 收尾，也不得跳过状态清理。
+      try {
+        delegation.resetRuntimeState()
+      } catch (error) {
+        console.error(`[RuntimeCrash] 清理委托状态失败: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    const dispatch = dispatchRuntimeCrashEvents(crashEvents, handleRuntimeEvent, (event, error) => {
+      // 兜底隔离：即使事件处理本身抛错，也继续处理剩余 run，并清掉内存活跃登记。
+      console.error(
+        `[RuntimeCrash] run=${event.runId} 结算异常（已隔离，继续其他运行）: ${error instanceof Error ? error.stack ?? error.message : String(error)}`,
+      )
+      runSessions.delete(event.runId)
+      runUsageMeta.delete(event.runId)
+    })
+    for (const event of crashEvents) {
+      const record = runSettlement.coordinator.get(event.runId)
+      if (record && record.status !== 'settled') {
+        console.error(
+          `[RuntimeCrash] run=${event.runId} 崩溃结算待补偿 steps=${record.failedSteps.join(',') || 'none'}`,
+        )
+      }
+    }
+    if (dispatch.failed.length > 0) {
+      console.error(`[RuntimeCrash] 结算异常已隔离: ${dispatch.failed.join(',')}`)
     }
   })
 
@@ -2408,6 +2418,41 @@ app.whenReady().then(() => {
   app.on('will-quit', () => {
     void mobileNetwork.sync(mobileService, false)
   })
+
+  // 第十六轮真实 Electron + utilityProcess 崩溃 E2E 的严格隔离测试钩子：
+  // 仅在非打包 + 隔离 NIOMA_HOME + 显式环境变量下注册；只能终止本应用自己
+  // 创建并持有的 Agent utilityProcess，不按进程名/外部 pid 杀进程。
+  if (
+    process.env.NIOMA_E2E_RUNTIME_CRASH_HOOK === '1' &&
+    !app.isPackaged &&
+    typeof process.env.NIOMA_HOME === 'string' &&
+    process.env.NIOMA_HOME.length > 0
+  ) {
+    const fixtureInfo = () => ({
+      pid: runtime.getChildPid() ?? null,
+      activeRunIds: [...runSessions.keys()],
+      activeSessions: [...new Set(runSessions.values())],
+      pendingInteractions: interactions.listPending().length,
+      settlement: runSettlement.coordinator.snapshot(),
+      workerRunning: (workerService?.snapshot().queue.running ?? 0),
+      workerQueued: (workerService?.snapshot().queue.queued ?? 0),
+      progress: runProgress.snapshots(true),
+      stalledRuns: runProgress.diagnoseAll(),
+    })
+    const killRuntime = () => {
+      const pid = runtime.killFixtureChildForTest()
+      return { pid: pid ?? null, killed: pid !== undefined }
+    }
+    const retrySettlement = () => runSettlement.retryPending()
+    ipcMain.handle('round16:fixture-info', () => fixtureInfo())
+    ipcMain.handle('round16:kill-runtime', () => killRuntime())
+    ipcMain.handle('round16:retry-settlement', () => retrySettlement())
+    ;(globalThis as Record<string, unknown>).__niomaRound16Fixture = {
+      info: fixtureInfo,
+      killRuntime,
+      retrySettlement,
+    }
+  }
 
   // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。
   registerUpdateIpc()

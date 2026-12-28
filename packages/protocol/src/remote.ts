@@ -10,6 +10,9 @@ import type { AttachmentInfo } from './attachment'
 import type { AskUserQuestion } from './interaction'
 import type { SessionScope, SessionToolMode } from './project'
 import type { PersistedTurnStatus, SessionTaskStatus } from './session'
+import { resolveTaskResult, type TaskResult, type TaskResultKind, type TaskResultLifecycle } from './task-result'
+import type { TurnOutcomeSummary } from './runtime'
+import type { TurnDeliverable } from './deliverable'
 import type { WorkerTaskStatus } from './worker'
 
 export const REMOTE_PROTOCOL_VERSION = 1
@@ -72,6 +75,8 @@ export const REMOTE_CAPABILITIES = {
   AUTO_MODE: 'auto-mode',
   /** 会话步骤计划：`sessions/get` 附带 `tasks`，`sessions/setTaskStatus` 可切换完成状态。 */
   SESSION_TASKS: 'session-tasks',
+  /** 会话摘要附带结构化任务结果（TaskResult）；旧手机忽略未知字段。 */
+  TASK_RESULT: 'task-result',
 } as const
 
 /** 通用会话工具开关被锁定的原因（运行中 / 有待处理交互 / 有排队轮次）。 */
@@ -451,7 +456,61 @@ export interface RemoteConversation {
    * 旧版电脑不返回该字段，手机退回按「有新回复」提示。
    */
   lastRunStatus?: PersistedTurnStatus
+  /**
+   * `lastRunId` 对应轮次的结构化任务结果（能力 `task-result`）。
+   * 不包含完整工具输出与文件路径；只提供区分完成/部分完成/失败/未验收/取消/中断的确定性字段。
+   * 旧版电脑不返回，手机继续退回 `lastRunStatus`。
+   */
+  lastTaskResult?: RemoteTaskResult
   workerTaskId?: string
+}
+
+export interface RemoteTaskResult {
+  kind: TaskResultKind
+  lifecycle: TaskResultLifecycle
+  succeeded: boolean
+  verified: boolean
+  verification: TurnOutcomeSummary['verification']
+  unresolvedFailures: number
+  /** 简短中文判定依据（不含工具输出正文/敏感路径）。 */
+  reason: string
+}
+
+/** 将一轮已落盘记录转换为手机可见的结构化结果（不含路径/工具输出）。 */
+export function toRemoteTaskResult(turn: {
+  status: PersistedTurnStatus | 'running'
+  text: string
+  outcome?: TurnOutcomeSummary
+  changes?: ReadonlyArray<{ path: string; added?: number; removed?: number }>
+  deliverables?: ReadonlyArray<TurnDeliverable>
+}): RemoteTaskResult {
+  const result = resolveTaskResult({
+    status: turn.status === 'interrupted' ? 'failed' : turn.status,
+    ...(turn.outcome ? { outcome: turn.outcome } : {}),
+    text: turn.text,
+    ...(turn.changes ? { changes: turn.changes } : {}),
+    ...(turn.deliverables ? { deliverables: turn.deliverables } : {}),
+    ...(turn.status === 'interrupted' ? { failureReason: '上次运行异常中断' } : {}),
+  })
+  return {
+    kind: result.kind,
+    lifecycle: result.lifecycle,
+    succeeded: result.succeeded,
+    verified: result.verified,
+    verification: result.verification,
+    unresolvedFailures: result.unresolvedFailures,
+    // 原因文案可能包含路径/工具错误片段；手机端只用到分类与计数，这里做保守裁剪。
+    reason: result.reason.replace(/[（(][^）)]*[）)]/g, '').slice(0, 120),
+  }
+}
+
+/** 兼容旧客户端的判定辅助：优先结构化结果，缺失时退回生命周期状态。 */
+export function remoteRunSucceeded(input: {
+  lastRunStatus?: PersistedTurnStatus
+  lastTaskResult?: RemoteTaskResult
+}): boolean {
+  if (input.lastTaskResult) return input.lastTaskResult.succeeded
+  return input.lastRunStatus === 'done'
 }
 
 export interface RemoteConversationGetParams {

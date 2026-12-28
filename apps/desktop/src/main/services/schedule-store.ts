@@ -231,6 +231,7 @@ export class ScheduleStore {
     extra: { resultKind?: TaskResultKind; outcome?: TurnOutcomeSummary } = {},
   ): void {
     this.ensureUsable()
+    const previous = this.items
     let touched = false
     this.items = this.items.map((item) => {
       const index = item.history.findIndex((run) => run.runId === runId && run.status === 'running')
@@ -247,17 +248,33 @@ export class ScheduleStore {
       }
       return { ...item, history }
     })
-    if (touched) this.save()
+    if (touched) {
+      try {
+        this.save()
+      } catch (error) {
+        // 落盘失败回滚内存，避免「内存已结算、磁盘仍 running」导致补偿重试无效。
+        this.items = previous
+        throw error
+      }
+    }
   }
 
   private patch(id: string, update: (item: Schedule) => Schedule): void {
+    const previous = this.items
     let touched = false
     this.items = this.items.map((item) => {
       if (item.id !== id) return item
       touched = true
       return update(item)
     })
-    if (touched) this.save()
+    if (touched) {
+      try {
+        this.save()
+      } catch (error) {
+        this.items = previous
+        throw error
+      }
+    }
   }
 
   private load(): void {
@@ -378,6 +395,8 @@ function settleStaleRuns(history: unknown): Schedule['history'] {
             ...run,
             status: 'failed' as const,
             finishedAt: run.finishedAt ?? run.startedAt,
+            // 明确区分异常中断，避免恢复后只看到 failed 无法解释原因。
+            resultKind: 'interrupted' as const,
             note: '应用重启，本次运行中断',
           }
         : run,

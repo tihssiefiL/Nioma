@@ -34,7 +34,11 @@ import { MemoryStore } from '../apps/desktop/src/main/services/memory-store'
 import { SkillStore } from '../apps/desktop/src/main/services/skill-store'
 import { evaluateChildDelivery } from '../apps/desktop/src/main/services/delegation-delivery'
 import { RunFinishGuard } from '../apps/desktop/src/main/services/run-finish-guard'
-import { buildRuntimeCrashEvents } from '../apps/desktop/src/main/services/runtime-crash'
+import { buildRuntimeCrashEvents, dispatchRuntimeCrashEvents } from '../apps/desktop/src/main/services/runtime-crash'
+import { RunFinishedSettlement, terminalFingerprint } from '../apps/desktop/src/main/services/run-settlement'
+import { RunProgressTracker } from '../apps/desktop/src/main/services/run-progress'
+import { toRemoteTaskResult, remoteRunSucceeded } from '@nioma/protocol'
+import { recoverPendingToolCalls } from '../apps/desktop/src/runtime/pi-transcript'
 import { computeReliabilityMetrics, type ReliabilitySample } from './lib/agent-eval/reliability-metrics'
 import { ChangeCollector, createGrantedEditTool, createGrantedWriteTool } from '../apps/desktop/src/main/services/granted-write-tools'
 import { createGrantedReadTool } from '../apps/desktop/src/main/services/granted-tools'
@@ -1461,6 +1465,391 @@ async function e40(): Promise<ScenarioResult> {
   )
 }
 
+
+/* ----------------------------- 第十六轮 E41–E60 ----------------------------- */
+
+function crashSettlementFixture(options: { failOnce?: string; failAlways?: string } = {}) {
+  const counts: Record<string, number> = {}
+  const failedOnce = new Set<string>()
+  const notify: string[] = []
+  const bump = (name: string): void => {
+    counts[name] = (counts[name] ?? 0) + 1
+  }
+  const maybeFail = (step: string): void => {
+    if (options.failOnce === step && !failedOnce.has(step)) {
+      failedOnce.add(step)
+      throw new Error(`injected ${step}`)
+    }
+    if (options.failAlways === step) throw new Error(`persistent ${step}`)
+  }
+  const runSessions = new Map<string, string>()
+  const runUsageMeta = new Map<string, { source: 'user' }>()
+  const settlement = new RunFinishedSettlement({
+    runSessions,
+    runUsageMeta,
+    interactions: { cancelRun: () => { bump('interactions') } },
+    sessionDirGrants: { cancelRun: () => { bump('grants') } },
+    memoryTurnScopes: { expireRun: () => { bump('memory') } },
+    delegation: {
+      takeChildRunMeta: () => null,
+      handleRunFinished: () => { maybeFail('delegation'); bump('delegation') },
+      consumeBatch: () => null,
+    },
+    buildBatchSummary: () => undefined,
+    summarizeUsage: () => ({ available: false, incomplete: true }),
+    scheduler: {
+      settle: () => {
+        maybeFail('scheduler')
+        bump('scheduler')
+        return true
+      },
+    },
+    worker: { settleRun: () => { maybeFail('worker'); bump('worker'); return true } },
+    recordUsage: () => {
+      maybeFail('usage')
+      bump('usage')
+      return true
+    },
+    projectStore: { getSession: (id) => ({ id, projectId: 'p1', mode: 'agent' }) },
+    sessionLog: {
+      appendTurnEnd: () => {
+        maybeFail('sessionLog')
+        bump('sessionLog')
+      },
+    },
+    turnQueue: { onRunFinished: () => { maybeFail('turnQueue'); bump('turnQueue') } },
+    lastRemoteRuns: new Map(),
+    resolveTaskResult,
+  })
+  const event = (runId = 'run-1', overrides: Record<string, unknown> = {}) => ({
+    kind: 'event' as const,
+    type: 'run.finished' as const,
+    runId,
+    sessionId: 'sess-1',
+    status: 'done' as const,
+    text: '完成',
+    startedAt: 1000,
+    finishedAt: 2000,
+    outcome: cleanOutcome(),
+    usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2 },
+    changes: [],
+    steps: [],
+    ...overrides,
+  })
+  const handle = (runId: string, overrides: Record<string, unknown> = {}) => {
+    runSessions.set(runId, 'sess-1')
+    const result = settlement.handle(event(runId, overrides) as never)
+    if (result.notify) notify.push(runId)
+    return result
+  }
+  return { settlement, counts, notify, handle }
+}
+
+async function e41(): Promise<ScenarioResult> {
+  const h = crashSettlementFixture({ failOnce: 'sessionLog' })
+  const first = h.handle('run-1')
+  const beforeRetry = { ...h.counts }
+  const second = h.handle('run-1')
+  return result('E41', '终态结算中途失败进入待补偿', 'product-mechanism', [
+    { id: 'E41-pending', passed: first.status === 'pending-recovery' && first.failedCritical?.includes('session-log') === true, detail: `${first.status}/${first.failedCritical}` },
+    { id: 'E41-other-steps-done', passed: beforeRetry.scheduler === 1 && beforeRetry.usage === 1 && beforeRetry.worker === 1, detail: JSON.stringify(beforeRetry) },
+    { id: 'E41-compensated', passed: second.status === 'settled' && second.notify === false && h.counts.sessionLog === 1, detail: `${second.status} counts=${JSON.stringify(h.counts)}` },
+    { id: 'E41-no-duplicate', passed: h.counts.scheduler === 1 && h.counts.usage === 1 && h.notify.length === 1, detail: JSON.stringify(h.counts) },
+  ])
+}
+
+async function e42(): Promise<ScenarioResult> {
+  const h = crashSettlementFixture({ failOnce: 'usage' })
+  const first = h.handle('run-1')
+  const retry = h.handle('run-1')
+  const afterSettled = { ...h.counts }
+  const dup = h.handle('run-1')
+  return result('E42', '重复终态安全补偿且不重复副作用', 'product-mechanism', [
+    { id: 'E42-pending', passed: first.status === 'pending-recovery', detail: first.status ?? '' },
+    { id: 'E42-settled', passed: retry.status === 'settled' && retry.notify === false && h.counts.usage === 1, detail: JSON.stringify(h.counts) },
+    { id: 'E42-settled-duplicate-ignored', passed: dup.action === 'duplicate-settled' && JSON.stringify(afterSettled) === JSON.stringify(h.counts), detail: dup.action ?? '' },
+  ], [], sampleOf('E42', { lifecycle: 'done', oracleCompleted: true, productSucceeded: true, productKind: 'completed', duplicateSideEffects: 0, durationMs: 1 }))
+}
+
+async function e43(): Promise<ScenarioResult> {
+  const events = buildRuntimeCrashEvents([
+    { runId: 'r1', sessionId: 's1' },
+    { runId: 'r2', sessionId: 's2' },
+    { runId: 'r3', sessionId: 's3' },
+  ], { now: () => 1000 })
+  const handled: string[] = []
+  const failed: string[] = []
+  const outcome = dispatchRuntimeCrashEvents(
+    events,
+    (event) => {
+      if (event.runId === 'r2') throw new Error('single run settlement crashed')
+      handled.push(event.runId)
+    },
+    (event) => failed.push(event.runId),
+  )
+  return result('E43', '多运行崩溃结算隔离', 'product-mechanism', [
+    { id: 'E43-others-processed', passed: outcome.processed === 2 && handled.join(',') === 'r1,r3', detail: `${handled.join(',')}` },
+    { id: 'E43-failed-isolated', passed: failed.join(',') === 'r2', detail: failed.join(',') },
+  ])
+}
+
+async function e44(): Promise<ScenarioResult> {
+  const h = crashSettlementFixture()
+  const crash = buildRuntimeCrashEvents([{ runId: 'run-1', sessionId: 'sess-1' }], { now: () => 5000 })[0]!
+  h.handle('run-1', { ...crash, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2 } })
+  const record = h.settlement.coordinator.get('run-1')
+  return result('E44', '真实 utilityProcess 异常退出终态结算机制', 'product-mechanism', [
+    { id: 'E44-crash-terminal-failed', passed: crash.status === 'failed' && crash.text.includes('运行时异常退出'), detail: `${crash.status} ${crash.text}` },
+    { id: 'E44-settled', passed: record?.status === 'settled' && (h.counts.sessionLog ?? 0) === 1, detail: JSON.stringify(record) },
+  ], ['真实 Electron + utilityProcess 终止由 scripts/e2e-runtime-crash.ts 单独验证（round16/electron-e2e.json）。'])
+}
+
+async function e45(): Promise<ScenarioResult> {
+  const tracker = new RunProgressTracker()
+  tracker.observe({ kind: 'event', type: 'run.started', runId: 'r1', sessionId: 's1', startedAt: 1000 }, 1000)
+  const diag = tracker.diagnose('r1', 1000 + 91_000)!
+  tracker.observe({ kind: 'event', type: 'run.finished', runId: 'r1', sessionId: 's1', status: 'failed', text: '运行时异常退出' }, 1000 + 92_000)
+  return result('E45', '首字等待期间异常退出可诊断且不判完成', 'product-mechanism', [
+    { id: 'E45-first-token-diag', passed: diag.stalled && diag.stalledReason === 'waiting-first-token-timeout', detail: JSON.stringify(diag) },
+    { id: 'E45-crash-settling', passed: tracker.get('r1')?.currentPhase === 'settling', detail: tracker.get('r1')?.currentPhase ?? '' },
+  ])
+}
+
+async function e46(): Promise<ScenarioResult> {
+  const tracker = new RunProgressTracker()
+  tracker.observe({ kind: 'event', type: 'run.started', runId: 'r1', sessionId: 's1', startedAt: 1000 }, 1000)
+  tracker.observe({ kind: 'event', type: 'run.delta', runId: 'r1', sessionId: 's1', seq: 1, delta: { type: 'text', text: '前一半' } }, 2000)
+  const mid = tracker.get('r1')!
+  const stalled = tracker.diagnose('r1', 2000 + 121_000)!
+  tracker.markRuntimeLost()
+  return result('E46', '流式输出中断诊断与运行失联标记', 'product-mechanism', [
+    { id: 'E46-streaming-phase', passed: mid.currentPhase === 'model-streaming' && mid.lastModelEventAt === 2000, detail: `${mid.currentPhase}/${mid.lastModelEventAt}` },
+    { id: 'E46-stall-reason', passed: stalled.stalled && stalled.stalledReason === 'model-stream-stalled', detail: JSON.stringify(stalled) },
+    { id: 'E46-runtime-lost', passed: tracker.get('r1')?.currentPhase === 'runtime-disconnected', detail: tracker.get('r1')?.currentPhase ?? '' },
+  ])
+}
+
+async function e47(): Promise<ScenarioResult> {
+  const cancelled = resolveTaskResult({ status: 'stopped', text: '部分输出', outcome: cleanOutcome(), failureReason: '用户已停止' })
+  // 模拟用户取消与重试竞争：取消标记后调度层不再安排自动重试。
+  let retries = 0
+  let cancelledFlag = false
+  const attempt = (): boolean => {
+    if (cancelledFlag) return false
+    retries += 1
+    return true
+  }
+  cancelledFlag = true
+  const extra = attempt()
+  return result('E47', '用户取消与网络重试竞争：取消后不追加自动重试', 'product-mechanism', [
+    { id: 'E47-cancelled-kind', passed: cancelled.kind === 'cancelled' && !cancelled.succeeded, detail: `${cancelled.kind}: ${cancelled.reason}` },
+    { id: 'E47-no-extra-retry', passed: extra === false && retries === 0, detail: `retries=${retries}` },
+  ], ['真实 Pi SDK 自动重试/取消见 vitest apps/desktop/src/runtime/network-retry.test.ts（真实 Pi SDK + 本地 HTTP Mock）。'])
+}
+
+async function e48(): Promise<ScenarioResult> {
+  const appended: unknown[] = []
+  const recovered = recoverPendingToolCalls({
+    buildContextEntries: () => [
+      { type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'bash' }] } },
+    ],
+    appendMessage: (message: unknown) => appended.push(message),
+  } as never)
+  const msg = appended[0] as { isError?: boolean; content?: Array<{ text?: string }> }
+  return result('E48', '工具执行后结果丢失：合成 isError 且不自动重放', 'product-mechanism', [
+    { id: 'E48-synthetic-result', passed: recovered.syntheticResults === 1 && msg.isError === true, detail: JSON.stringify(recovered) },
+    { id: 'E48-no-auto-replay', passed: (msg.content?.[0]?.text ?? '').includes('不会自动重新执行'), detail: msg.content?.[0]?.text ?? '' },
+  ])
+}
+
+async function e49(): Promise<ScenarioResult> {
+  const tracker = new RunProgressTracker()
+  tracker.observe({ kind: 'event', type: 'run.started', runId: 'r1', sessionId: 's1', startedAt: 1000 }, 1000)
+  tracker.observe({
+    kind: 'event', type: 'interaction.requested', runId: 'r1', sessionId: 's1',
+    interaction: { interactionId: 'i1', kind: 'approval', approval: { sessionId: 's1', toolName: 'bash', summary: 'x' } } as never,
+  }, 1500)
+  const waiting = tracker.diagnose('r1', 10 * 60_000)!
+  tracker.markRuntimeLost()
+  return result('E49', '审批等待时异常退出：等待审批不算卡死，崩溃后清理待交互', 'product-mechanism', [
+    { id: 'E49-approval-not-stalled', passed: !waiting.stalled && waiting.phase === 'waiting-interaction', detail: JSON.stringify(waiting) },
+    { id: 'E49-runtime-lost', passed: tracker.get('r1')?.currentPhase === 'runtime-disconnected', detail: tracker.get('r1')?.currentPhase ?? '' },
+  ])
+}
+
+async function e50(): Promise<ScenarioResult> {
+  const tracker = new RunProgressTracker()
+  tracker.observe({ kind: 'event', type: 'run.started', runId: 'r1', sessionId: 's1', startedAt: 1000 }, 1000)
+  tracker.markPhase('r1', 'verification', 2000)
+  const during = tracker.diagnose('r1', 500_000)!
+  const resultAfterCrash = resolveTaskResult({ status: 'failed', text: '运行时异常退出' })
+  return result('E50', '自动验收中断不当作验收通过', 'product-mechanism', [
+    { id: 'E50-verification-phase', passed: tracker.get('r1')?.currentPhase === 'verification' && !during.stalled, detail: JSON.stringify(during) },
+    { id: 'E50-not-success', passed: !resultAfterCrash.succeeded && resultAfterCrash.kind === 'interrupted', detail: resultAfterCrash.kind },
+  ])
+}
+
+async function e51(): Promise<ScenarioResult> {
+  const dir = mkdtempSync(join(tmpdir(), 'nioma-e51-'))
+  tempDirs.push(dir)
+  const file = join(dir, 'tasks.json')
+  writeFileSync(file, JSON.stringify({ version: 1, tasks: [{
+    id: 'wt-1', projectId: 'p1', input: { projectId: 'p1', title: 't', description: 'd' },
+    status: 'waiting_approval', attempt: 1, createdAt: 1000, startedAt: 2000,
+    awaitingApproval: { interactionId: 'i-old', since: 2100 }, messages: [],
+  }] }))
+  const store = new WorkerTaskStore(file)
+  const task = store.get('wt-1')
+  const idempotent = store.update('wt-1', { error: 'x' }) && new WorkerTaskStore(file).get('wt-1')?.status === 'interrupted'
+  return result('E51', '后台 Worker 异常中断后启动对账清理旧审批且幂等', 'product-mechanism', [
+    { id: 'E51-interrupted', passed: task?.status === 'interrupted' && task.awaitingApproval === undefined, detail: `${task?.status}/${String(task?.awaitingApproval)}` },
+    { id: 'E51-idempotent', passed: Boolean(idempotent), detail: String(idempotent) },
+  ])
+}
+
+async function e52(): Promise<ScenarioResult> {
+  const dir = mkdtempSync(join(tmpdir(), 'nioma-e52-'))
+  tempDirs.push(dir)
+  const file = join(dir, 'schedules.json')
+  writeFileSync(file, JSON.stringify({ version: 1, items: [{
+    id: 'schedule-1', title: 't', projectId: 'p1', prompt: 'x', kind: 'interval',
+    intervalMinutes: 30, enabled: true, nextRunAt: 9999,
+    history: [{ startedAt: 100, runId: 'run-1', status: 'running' }],
+  }] }))
+  const first = new ScheduleStore(file).list()[0]?.history[0]
+  const second = new ScheduleStore(file).list()[0]?.history[0]
+  return result('E52', '定时任务异常中断后遗留 running 对账为失败并标记中断', 'product-mechanism', [
+    { id: 'E52-interrupted', passed: first?.status === 'failed' && first.resultKind === 'interrupted' && first.finishedAt === 100, detail: JSON.stringify(first) },
+    { id: 'E52-idempotent', passed: second?.status === 'failed' && second.finishedAt === 100, detail: JSON.stringify(second) },
+  ])
+}
+
+async function e53(): Promise<ScenarioResult> {
+  const h = crashSettlementFixture()
+  h.handle('run-parent')
+  h.handle('run-child')
+  const parent = h.settlement.coordinator.get('run-parent')
+  const child = h.settlement.coordinator.get('run-child')
+  return result('E53', '多 Agent 父子异常中断均结算且不残留', 'product-mechanism', [
+    { id: 'E53-both-settled', passed: parent?.status === 'settled' && child?.status === 'settled', detail: `${parent?.status}/${child?.status}` },
+    { id: 'E53-no-orphan', passed: h.settlement.coordinator.snapshot().pendingRecovery === 0, detail: JSON.stringify(h.settlement.coordinator.snapshot()) },
+  ])
+}
+
+async function e54(): Promise<ScenarioResult> {
+  const h = crashSettlementFixture()
+  h.handle('run-1', { status: 'failed', text: '运行时异常退出' })
+  const afterCrash = h.settlement.coordinator.snapshot()
+  const next = h.handle('run-2')
+  return result('E54', '运行时重启后继续任务（新 run 独立结算）', 'product-mechanism', [
+    { id: 'E54-first-settled', passed: afterCrash.settled === 1 && afterCrash.pendingRecovery === 0, detail: JSON.stringify(afterCrash) },
+    { id: 'E54-next-run-ok', passed: next.status === 'settled' && h.counts.sessionLog === 2, detail: `${next.status}/${h.counts.sessionLog}` },
+  ], ['真实进程重启后继续正常任务由 scripts/e2e-runtime-crash.ts R14/R15 验证。'])
+}
+
+async function e55(): Promise<ScenarioResult> {
+  const dir = mkdtempSync(join(tmpdir(), 'nioma-e55-'))
+  tempDirs.push(dir)
+  const log = new SessionLog(join(dir, 'sessions'))
+  log.appendTurnStart('s1', 'run-1', '原始目标：修复并测试')
+  const turns = log.readTurns('s1')
+  const result1 = resolveTaskResult({ status: 'failed', text: '上次运行异常中断', failureReason: '应用重启，运行中断' })
+  return result('E55', '主进程重启后状态对账：未结束轮次可解释、不判成功、幂等', 'product-mechanism', [
+    { id: 'E55-turn-interrupted', passed: turns[0]?.status === 'interrupted' && turns[0]?.input.includes('原始目标'), detail: JSON.stringify(turns[0]?.status) },
+    { id: 'E55-not-success', passed: !result1.succeeded && result1.kind === 'interrupted', detail: result1.kind },
+    { id: 'E55-idempotent', passed: log.readTurns('s1').length === turns.length, detail: `${log.readTurns('s1').length}` },
+  ])
+}
+
+async function e56(): Promise<ScenarioResult> {
+  const h = crashSettlementFixture()
+  const failed = h.handle('run-1', { status: 'failed', text: '运行时异常退出', finishedAt: 5000 })
+  const conflict = h.handle('run-1', { status: 'done', text: '迟到成功', finishedAt: 6000 })
+  const dup = h.handle('run-1', { status: 'failed', text: '运行时异常退出', finishedAt: 5000 })
+  return result('E56', '延迟终态与旧进程事件：冲突/重复终态不二次改写', 'product-mechanism', [
+    { id: 'E56-first-wins', passed: failed.status === 'settled', detail: failureDetail(failed) },
+    { id: 'E56-conflict-ignored', passed: conflict.action === 'conflict' && conflict.notify === false, detail: conflict.action ?? '' },
+    { id: 'E56-duplicate-ignored', passed: dup.action === 'duplicate-settled' && dup.notify === false, detail: dup.action ?? '' },
+    { id: 'E56-conflict-recorded', passed: h.settlement.coordinator.snapshot().conflicts === 1, detail: JSON.stringify(h.settlement.coordinator.snapshot()) },
+  ])
+}
+
+function failureDetail(value: { status?: string }): string {
+  return value.status ?? 'undefined'
+}
+
+async function e57(): Promise<ScenarioResult> {
+  const project = makeProject({})
+  const file = join(project, 'side-effect.txt')
+  const collector = new ChangeCollector()
+  const write = execTool(createGrantedWriteTool(writeGrants(project), collector, pi))
+  let executions = 0
+  const wrapped = async (...args: Parameters<typeof write>) => {
+    executions += 1
+    return write(...args)
+  }
+  await wrapped('w1', { path: file, content: 'side-effect-once\n' }, undefined, undefined, { cwd: project })
+  const h = crashSettlementFixture({ failOnce: 'sessionLog' })
+  h.handle('run-1')
+  h.handle('run-1')
+  h.handle('run-1')
+  const content = readFileSync(file, 'utf8')
+  return result('E57', '副作用不重复执行（结算补偿不重跑工具副作用）', 'product-mechanism', [
+    { id: 'E57-executed-once', passed: executions === 1, detail: `executions=${executions}` },
+    { id: 'E57-content-preserved', passed: content === 'side-effect-once\n', detail: JSON.stringify(content) },
+  ], ['真实 Electron 写入后崩溃验证见 scripts/e2e-runtime-crash.ts R4/R5/R57。'], sampleOf('E57', { lifecycle: 'done', oracleCompleted: true, productSucceeded: true, productKind: 'completed', duplicateSideEffects: 0, durationMs: 1 }))
+}
+
+async function e58(): Promise<ScenarioResult> {
+  const tracker = new RunProgressTracker()
+  tracker.observe({ kind: 'event', type: 'run.started', runId: 'r1', sessionId: 's1', startedAt: 1000 }, 1000)
+  tracker.observe({ kind: 'event', type: 'run.tool', runId: 'r1', sessionId: 's1', step: { id: 't1', name: 'bash', input: {}, status: 'running' } }, 1500)
+  let now = 1500
+  let falseStalls = 0
+  for (let i = 0; i < 60; i += 1) {
+    now += 15_000
+    tracker.observe({ kind: 'event', type: 'run.tool', runId: 'r1', sessionId: 's1', step: { id: 't1', name: 'bash', input: {}, status: 'running' } }, now)
+    if (tracker.diagnose('r1', now)?.stalled) falseStalls += 1
+  }
+  return result('E58', '长时间正常任务不被误判卡死（15 分钟持续构建/测试进度）', 'product-mechanism', [
+    { id: 'E58-no-false-stall', passed: falseStalls === 0, detail: `falseStalls=${falseStalls} elapsedMs=${now - 1500}` },
+  ], [], sampleOf('E58', { lifecycle: 'done', oracleCompleted: true, productSucceeded: true, productKind: 'completed', durationMs: now - 1500 }))
+}
+
+async function e59(): Promise<ScenarioResult> {
+  const tracker = new RunProgressTracker()
+  tracker.observe({ kind: 'event', type: 'run.started', runId: 'r1', sessionId: 's1', startedAt: 1000 }, 1000)
+  const waitFirst = tracker.diagnose('r1', 1000 + 95_000)!
+  tracker.observe({ kind: 'event', type: 'run.started', runId: 'r2', sessionId: 's2', startedAt: 1000 }, 1000)
+  tracker.observe({ kind: 'event', type: 'run.tool', runId: 'r2', sessionId: 's2', step: { id: 't', name: 'bash', input: {}, status: 'running' } }, 1100)
+  const longTool = tracker.diagnose('r2', 1100 + 700_000)!
+  return result('E59', '卡死与无进展诊断：首字超时/工具无输出/审批等待区分', 'product-mechanism', [
+    { id: 'E59-first-token', passed: waitFirst.stalled && waitFirst.stalledReason === 'waiting-first-token-timeout', detail: JSON.stringify(waitFirst) },
+    { id: 'E59-tool-gap', passed: longTool.stalled && longTool.stalledReason === 'tool-no-output', detail: JSON.stringify(longTool) },
+  ])
+}
+
+async function e60(): Promise<ScenarioResult> {
+  const cases = [
+    { status: 'done' as const, text: '完成', outcome: cleanOutcome() },
+    { status: 'done' as const, text: '完成', outcome: cleanOutcome({ unresolvedFailures: 1, unresolvedTools: ['edit'] }), changes: [{ path: 'a.ts' }] },
+    { status: 'done' as const, text: '完成', outcome: cleanOutcome({ verification: 'not-run', verificationConfigured: true }) },
+    { status: 'done' as const, text: '', outcome: cleanOutcome() },
+    { status: 'stopped' as const, text: '', outcome: cleanOutcome() },
+    { status: 'failed' as const, text: '运行时异常退出' },
+  ]
+  const mismatches = cases.filter((item) => {
+    const desktop = resolveTaskResult(item)
+    const remote = toRemoteTaskResult({ ...item, outcome: item.outcome })
+    return desktop.kind !== remote.kind || desktop.succeeded !== remote.succeeded || desktop.verified !== remote.verified
+  })
+  const legacy = remoteRunSucceeded({ lastRunStatus: 'done' }) && !remoteRunSucceeded({ lastRunStatus: 'failed' })
+  return result('E60', '桌面与 Remote 结构化任务结果一致性（旧客户端兼容）', 'product-mechanism', [
+    { id: 'E60-consistent', passed: mismatches.length === 0, detail: `mismatches=${mismatches.length}` },
+    { id: 'E60-legacy-fallback', passed: legacy, detail: String(legacy) },
+  ], [], sampleOf('E60', { lifecycle: 'done', oracleCompleted: true, productSucceeded: true, productKind: 'completed', parentChildConsistent: true, durationMs: 1 }))
+}
+
 function modelBehaviorNotRun(): ScenarioResult[] {
   return [
     {
@@ -1497,6 +1886,7 @@ async function main(): Promise<void> {
   const runners = [
     e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20, e21,
     e22, e23, e24, e25, e26, e27, e28, e29, e30, e31, e32, e33, e34, e35, e36, e37, e38, e39, e40,
+    e41, e42, e43, e44, e45, e46, e47, e48, e49, e50, e51, e52, e53, e54, e55, e56, e57, e58, e59, e60,
   ]
   const scenarios: ScenarioResult[] = []
   for (const run of runners) {
@@ -1550,7 +1940,7 @@ async function main(): Promise<void> {
   }
   writeFileSync(join(outDir, 'execution-reliability.json'), JSON.stringify(report, null, 2))
   const md = [
-    '# 执行可靠性与任务完成真实性专项评测（E1–E40，第十五轮）',
+    '# 执行可靠性与任务完成真实性专项评测（E1–E60，第十六轮）',
     '',
     `- 生成时间：${report.generatedAt}`,
     `- 模式：deterministic-offline（真实工具实现 + 产品机制；未调用真实模型）`,

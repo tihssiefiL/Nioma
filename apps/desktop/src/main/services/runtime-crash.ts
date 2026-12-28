@@ -41,3 +41,26 @@ export function buildRuntimeCrashEvents(
   }
   return events
 }
+
+/**
+ * 逐个投递崩溃终态事件：单个 run 的结算抛错不得中断其余 run 的收尾。
+ * 返回失败 runId 列表供上层诊断/补偿，调用方不会被异常打断。
+ */
+export function dispatchRuntimeCrashEvents<T extends { runId: string }>(
+  events: readonly T[],
+  handler: (event: T) => void,
+  onError?: (event: T, error: unknown) => void,
+): { processed: number; failed: string[] } {
+  let processed = 0
+  const failed: string[] = []
+  for (const event of events) {
+    try {
+      handler(event)
+      processed += 1
+    } catch (error) {
+      failed.push(event.runId)
+      onError?.(event, error)
+    }
+  }
+  return { processed, failed }
+}

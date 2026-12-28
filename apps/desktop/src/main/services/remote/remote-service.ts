@@ -1521,7 +1521,7 @@ export class RemoteService {
   }
 
   private hello(): RemoteHelloResult {
-    const capabilities: string[] = [REMOTE_CAPABILITIES.RUN_STATUS]
+    const capabilities: string[] = [REMOTE_CAPABILITIES.RUN_STATUS, REMOTE_CAPABILITIES.TASK_RESULT]
     if (this.deps.attachments) capabilities.push(REMOTE_CAPABILITIES.ATTACHMENTS)
     const canRead = Boolean(this.deps.attachments && this.deps.conversations?.turnDetail)
     if (canRead) capabilities.push(REMOTE_CAPABILITIES.ATTACHMENT_READ)

@@ -125,6 +125,13 @@ export class RunSnapshotStore {
     }
   }
 
+  /** 异常退出结算用：取该 run 已累积的改动与工具步骤（不删除快照）。 */
+  snapshotOf(runId: string): { changes: ChangedFile[]; steps: ToolStep[] } | undefined {
+    const run = this.runs.get(runId)
+    if (!run) return undefined
+    return { changes: [...run.changes.values()], steps: [...run.steps] }
+  }
+
   /** 该会话当前进行中的 run；没有则 undefined。 */
   forSession(sessionId: string): LiveRunSnapshot | undefined {
     for (const run of this.runs.values()) {

@@ -670,9 +670,11 @@ export class DelegationService {
   }): void {
     const childId = this.byRunId.get(event.runId)
     if (!childId) return
-    this.byRunId.delete(event.runId)
     const child = this.children.get(childId)
-    if (!child || child.status !== 'running') return
+    if (!child || child.status !== 'running') {
+      this.byRunId.delete(event.runId)
+      return
+    }
 
     const runStatus: 'done' | 'failed' | 'stopped' =
       event.status === 'done' ? 'done' : event.status === 'stopped' ? 'stopped' : 'failed'
@@ -718,6 +720,9 @@ export class DelegationService {
       ...(diagnostic ? { diagnostic } : {}),
       delivery,
     })
+    // 只有 settle 成功后才解除 runId → child 映射；若中途抛错，补结算重试仍能
+    // 定位到该子任务，而不是把它永久丢在半完成状态。
+    this.byRunId.delete(event.runId)
   }
 
   /** Stop every child still queued/running for this parent run. */

@@ -48,7 +48,10 @@ export class Scheduler {
    * 与「立即运行」在这段时间里都可能各触发一次。用本地集合把窗口闭上，比让
    * 一个任务在同一秒跑两遍便宜得多。
    */
-  private readonly exports = new Map<string, { schedule: Schedule; save: (text: string) => string }>()
+  private readonly exports = new Map<
+    string,
+    { schedule: Schedule; save: (text: string) => string; savedNote?: string }
+  >()
   private readonly starting = new Set<string>()
   private readonly now: () => number
 
@@ -152,9 +155,8 @@ export class Scheduler {
       /** 调用方已计算的统一结果，优先使用。 */
       result?: TaskResult
     } = {},
-  ): void {
+  ): boolean {
     const pending = this.exports.get(runId)
-    this.exports.delete(runId)
     try {
       const lifecycleStatus = details.status ?? (ok ? 'done' : 'failed')
       // 旧调用（测试 / 老入口）没有结构化 details 时保持二元语义兼容；
@@ -188,7 +190,11 @@ export class Scheduler {
             if (current.output !== before.output || current.directory !== before.directory ||
               current.projectId !== before.projectId || current.sessionId !== before.sessionId ||
               current.filename !== before.filename) throw new Error('任务保存设置已更改')
-            note = '已保存至 ' + pending.save(text)
+            // 导出文件写入成功后缓存结果：结算落盘失败补偿时不得重复生成报告。
+            if (pending.savedNote === undefined) {
+              pending.savedNote = '已保存至 ' + pending.save(text)
+            }
+            note = pending.savedNote
           } catch (error) {
             ok = false
             note = '回复保留在会话中，文件保存失败：' + (error instanceof Error ? error.message : String(error))
@@ -199,10 +205,14 @@ export class Scheduler {
         ...(result ? { resultKind: result.kind } : {}),
         ...(details.outcome ? { outcome: details.outcome } : {}),
       })
+      this.exports.delete(runId)
       this.deps.onChanged?.()
+      return true
     } catch {
-      // 存储不可用（密钥锁定/损坏/blocked）：保留会话回复，不因结算失败打断主流程。
+      // 存储不可用（密钥锁定/损坏/blocked）：保留会话回复，但向上返回失败，
+      // 由终态结算状态机保留 pending-recovery 并在后续补偿，不静默吞掉。
       this.storeUnavailableSeen = true
+      return false
     }
   }
 

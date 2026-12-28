@@ -637,6 +637,8 @@ export interface SessionLogStorage {
 export class SessionLog {
   private readonly appendListeners = new Set<SessionLogAppendListener>()
   private readonly storage: SessionLogStorage | undefined
+  /** 已落盘 turn/end 的 turnId 缓存：终态补偿重试不得重复追加同一轮结束事件。 */
+  private readonly endedTurns = new Set<string>()
 
   constructor(
     private readonly sessionsDir: string = join(getConfigDir(), 'sessions'),
@@ -710,6 +712,8 @@ export class SessionLog {
       delegation?: import('@nioma/protocol').DelegationBatchSummary
     },
   ): void {
+    const endKey = `${sessionId}:${turn.id}`
+    if (this.endedTurns.has(endKey)) return
     const thinking = turn.thinking?.trim() ?? ''
     const stored = thinking ? this.appendThinking(sessionId, turn.id, thinking) : undefined
 
@@ -740,6 +744,11 @@ export class SessionLog {
       ...(turn.delegation ? { delegation: turn.delegation } : {}),
       at: Date.now(),
     })
+    this.endedTurns.add(endKey)
+    if (this.endedTurns.size > 4096) {
+      const oldest = this.endedTurns.values().next().value
+      if (typeof oldest === 'string') this.endedTurns.delete(oldest)
+    }
   }
 
   /**

@@ -62,7 +62,7 @@ export class UsageService {
       log: SessionLog
     },
   ) {
-    this.ledger = options.ledger ?? new UsageLedger()
+    this.ledger = options.ledger ?? new UsageLedger({ dedupeByTurnId: true })
     this.now = options.now ?? (() => Date.now())
     this.store = options.store
     this.channels = options.channels
@@ -71,9 +71,9 @@ export class UsageService {
     this.log = options.log
   }
 
-  /** 供 run.finished / git 记账调用。 */
-  record(entry: Omit<UsageLedgerEntry, 'version'>): void {
-    this.ledger.append(entry)
+  /** 供 run.finished / git 记账调用；返回 false 表示账本写入失败（由终态结算补偿处理）。 */
+  record(entry: Omit<UsageLedgerEntry, 'version'>): boolean {
+    return this.ledger.append(entry)
   }
 
   private sourceFor(

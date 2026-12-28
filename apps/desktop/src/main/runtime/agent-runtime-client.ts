@@ -30,6 +30,8 @@ const REQUEST_TIMEOUT_MS = 10_000
 
 export class AgentRuntimeClient {
   private child: UtilityProcess | null = null
+  /** 单飞启动：并发 startRun / start 不会 fork 出两个 utilityProcess。 */
+  private starting: Promise<void> | null = null
   private port: MessagePortMain | null = null
   private readonly pending = new Map<string, PendingRequest>()
   private readonly bootId = randomUUID()
@@ -75,7 +77,14 @@ export class AgentRuntimeClient {
 
   async start(): Promise<void> {
     if (this.child) return
+    if (this.starting) return this.starting
+    this.starting = this.doStart().finally(() => {
+      this.starting = null
+    })
+    return this.starting
+  }
 
+  private async doStart(): Promise<void> {
     const entry = join(__dirname, 'agent-runtime.js')
     const args = process.env.NIOMA_DEV === '1' && !app.isPackaged ? ['--nioma-inspect-prompts'] : []
     const child = utilityProcess.fork(entry, args, { serviceName: 'Nioma Agent Runtime' })
@@ -87,17 +96,48 @@ export class AgentRuntimeClient {
     port1.on('message', (event) => this.handleMessage(event.data))
     port1.start()
 
-    child.on('exit', (code) => this.handleExit(code))
+    // 只接受当前子进程的退出事件：stop() 后旧 child 的迟到 exit 不得清掉重启后的新进程。
+    child.on('exit', (code) => {
+      if (this.child === child) this.handleExit(code)
+    })
     child.postMessage({ type: 'bootstrap', bootId: this.bootId }, [port2])
 
-    await this.request('handshake', {
-      protocolVersion: 1,
-      clientId: this.bootId,
-    })
+    try {
+      await this.request('handshake', {
+        protocolVersion: 1,
+        clientId: this.bootId,
+      })
+    } catch (error) {
+      // 握手失败时清掉半启动状态，下一次 startRun 可重新拉起运行时。
+      if (this.child === child) {
+        this.cleanup()
+        child.kill()
+      }
+      throw error
+    }
+  }
+
+  /** 本次测试夹具创建的 runtime 进程 pid；仅供严格隔离的 E2E 钩子读取。 */
+  getChildPid(): number | undefined {
+    return this.child?.pid
+  }
+
+  /**
+   * 严格隔离测试入口：只终止本实例自己创建并持有的 utilityProcess，
+   * 不按进程名匹配、不影响其他进程。
+   */
+  killFixtureChildForTest(): number | undefined {
+    const child = this.child
+    const pid = child?.pid
+    if (!child) return undefined
+    child.kill()
+    return pid
   }
 
   /** The whole payload type comes from the protocol, so it cannot drift. */
   async startRun(input: RuntimePayloadMap['startRun']): Promise<{ runId: string }> {
+    // 第十六轮：异常退出后运行时按需自恢复（R14/R15），避免下一轮永久报 not started。
+    if (!this.child) await this.start()
     const policy = input.executionRecord ?? this.executionRecordPolicy?.()
     const payload = policy ? { ...input, executionRecord: policy } : input
     const result = (await this.request('startRun', payload)) as { runId: string }

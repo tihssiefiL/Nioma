@@ -1856,7 +1856,7 @@ describe('remote capabilities and hello limits', () => {
     const { key, deviceId } = pairDevice(service)
     service.saveConfig({ enabled: true })
     const hello = rpc(service, key, deviceId, 'hello')
-    expect(hello).toMatchObject({ ok: true, result: { capabilities: ['run-status', 'attachments'] } })
+    expect(hello).toMatchObject({ ok: true, result: { capabilities: ['run-status', 'task-result', 'attachments'] } })
     const result = (hello as { ok: true; result: { methods: string[]; limits: { attachments?: unknown } } }).result
     expect(result.methods).toContain('attachments/begin')
     expect(result.methods).not.toContain('changes/list')
@@ -1868,7 +1868,7 @@ describe('remote capabilities and hello limits', () => {
     legacy.service.saveConfig({ enabled: true })
     const legacyHello = rpc(legacy.service, legacyPair.key, legacyPair.deviceId, 'hello')
     const legacyResult = (legacyHello as { ok: true; result: { methods: string[]; capabilities: string[]; limits: Record<string, unknown> } }).result
-    expect(legacyResult.capabilities).toEqual(['run-status'])
+    expect(legacyResult.capabilities).toEqual(['run-status', 'task-result'])
     expect(legacyResult.methods).not.toContain('attachments/begin')
     expect(legacyResult.methods).not.toContain('changes/list')
     expect(legacyResult.limits.attachments).toBeUndefined()
