@@ -38,9 +38,11 @@ export type SettlementState = 'received' | 'processing' | 'settled' | 'pending-r
 export interface SettlementStepOutcome {
   id: string
   critical: boolean
-  status: 'done' | 'failed'
+  status: 'done' | 'failed' | 'blocked'
   attempts: number
   lastError?: string
+  /** 被依赖步骤阻塞时记录的未完成依赖 stepId（不执行、不计尝试次数）。 */
+  blockedBy?: string
 }
 
 export interface SettlementConflict {
@@ -61,7 +63,7 @@ export interface RunSettlementRecord {
 }
 
 export interface SettlementDiagnostic {
-  type: 'step-failed' | 'conflict' | 'duplicate' | 'recovered'
+  type: 'step-failed' | 'step-blocked' | 'conflict' | 'duplicate' | 'recovered' | 'evicted'
   runId: string
   stepId?: string
   critical?: boolean
@@ -112,12 +114,20 @@ export interface SettlementStep {
   id: string
   critical: boolean
   run: () => void
+  /**
+   * 依赖的结算步骤 id：只有依赖步骤成功（done）后本步骤才允许执行。
+   * 依赖未完成时本步骤记为 blocked（不执行、不计尝试次数），等待补偿重试。
+   * 用于表达真实先后关系（例如下一轮自动派发必须晚于会话历史持久化成功）。
+   */
+  dependsOn?: readonly string[]
 }
 
 export interface ExecuteStepsResult {
   status: 'settled' | 'pending-recovery'
   failedCritical: string[]
   failedOptional: string[]
+  /** 因依赖未完成而被跳过的关键步骤（不执行，等待依赖补偿成功后重试）。 */
+  blockedCritical?: string[]
 }
 
 /** 终态指纹：用于区分「同一终态重复投递」与「互相冲突的终态」。 */
@@ -131,20 +141,30 @@ export function terminalFingerprint(event: RunFinishedEvent): string {
 
 export interface RunSettlementCoordinatorOptions {
   limit?: number
+  /** 待恢复/处理中记录的独立上限，避免长期失败记录无限占用内存。 */
+  pendingLimit?: number
   now?: () => number
   onDiagnostic?: (entry: SettlementDiagnostic) => void
+  /** 记录被有界淘汰时通知上层清理关联上下文（contexts/contextHints/pendingEvents 等）。 */
+  onEvict?: (runId: string, status: SettlementState) => void
 }
 
 export class RunSettlementCoordinator {
   private readonly records = new Map<string, RunSettlementRecord>()
+  /** 已淘汰记录的最小墓碑（指纹），防止重复终态把已淘汰运行当全新任务再结算一次。 */
+  private readonly tombstones = new Map<string, { fingerprint: string; at: number }>()
   private readonly limit: number
+  private readonly pendingLimit: number
   private readonly now: () => number
   private readonly onDiagnostic: ((entry: SettlementDiagnostic) => void) | undefined
+  private readonly onEvict: ((runId: string, status: SettlementState) => void) | undefined
 
   constructor(options: RunSettlementCoordinatorOptions = {}) {
     this.limit = Math.max(16, options.limit ?? 2048)
+    this.pendingLimit = Math.max(1, options.pendingLimit ?? Math.min(this.limit, 256))
     this.now = options.now ?? Date.now
     this.onDiagnostic = options.onDiagnostic
+    this.onEvict = options.onEvict
   }
 
   /**
@@ -158,6 +178,23 @@ export class RunSettlementCoordinator {
   accept(runId: string, fingerprint: string): AcceptDecision {
     if (!runId) return { action: 'process' }
     const existing = this.records.get(runId)
+    if (!existing) {
+      const tombstone = this.tombstones.get(runId)
+      if (tombstone) {
+        if (tombstone.fingerprint !== fingerprint) {
+          this.emit({
+            type: 'conflict',
+            runId,
+            expected: tombstone.fingerprint,
+            received: fingerprint,
+            at: this.now(),
+          })
+          return { action: 'conflict' }
+        }
+        this.emit({ type: 'duplicate', runId, at: this.now() })
+        return { action: 'duplicate-settled' }
+      }
+    }
     if (existing) {
       if (existing.fingerprint !== fingerprint) {
         const conflict: SettlementConflict = {
@@ -209,15 +246,48 @@ export class RunSettlementCoordinator {
   /** 执行一组结算步骤；已成功的步骤直接跳过，失败步骤继续保留以便安全补偿。 */
   runSteps(runId: string, steps: readonly SettlementStep[]): ExecuteStepsResult {
     const record = runId ? this.records.get(runId) : undefined
+    // 已淘汰记录的墓碑：绝不被当作全新任务重新执行结算步骤。
+    if (runId && !record && this.tombstones.has(runId)) {
+      return { status: 'settled', failedCritical: [], failedOptional: [] }
+    }
     // 空 runId 不进入去重表，但仍按相同语义执行并收集失败。
     const stepOutcomes = new Map<string, SettlementStepOutcome>()
+    const blockedCritical: string[] = []
+    const outcomeOf = (id: string): SettlementStepOutcome | undefined =>
+      stepOutcomes.get(id) ?? record?.steps.get(id)
     for (const step of steps) {
-      const existing = record?.steps.get(step.id)
+      const existing = outcomeOf(step.id)
       if (existing?.status === 'done') continue
-      if (existing?.status === 'failed') {
-        if (!record) stepOutcomes.set(step.id, existing)
+      // 依赖的步骤尚未成功完成：本步骤不执行（不增加尝试次数、不产生副作用），
+      // 记为 blocked 等待依赖补偿成功后再次处理。这比仅调整数组顺序更可靠：
+      // 即使数组中前一步失败后仍继续遍历，后续步骤也不会越过依赖执行。
+      const missingDependency = (step.dependsOn ?? []).find(
+        (depId) => outcomeOf(depId)?.status !== 'done',
+      )
+      if (missingDependency !== undefined) {
+        const blocked: SettlementStepOutcome = {
+          id: step.id,
+          critical: step.critical,
+          status: 'blocked',
+          attempts: existing?.attempts ?? 0,
+          lastError: `等待依赖步骤完成: ${missingDependency}`,
+          blockedBy: missingDependency,
+        }
+        if (record) record.steps.set(step.id, blocked)
+        stepOutcomes.set(step.id, blocked)
+        if (step.critical) blockedCritical.push(step.id)
+        this.emit({
+          type: 'step-blocked',
+          runId,
+          stepId: step.id,
+          critical: step.critical,
+          error: blocked.lastError,
+          attempt: blocked.attempts,
+          at: this.now(),
+        })
+        continue
       }
-      const attempts = (record?.steps.get(step.id)?.attempts ?? 0) + 1
+      const attempts = (existing?.attempts ?? 0) + 1
       try {
         step.run()
         const outcome: SettlementStepOutcome = {
@@ -254,20 +324,20 @@ export class RunSettlementCoordinator {
     const failedCritical: string[] = []
     const failedOptional: string[] = []
     for (const step of steps) {
-      const outcome = stepOutcomes.get(step.id) ?? record?.steps.get(step.id)
+      const outcome = outcomeOf(step.id)
       if (!outcome || outcome.status !== 'failed') continue
       if (outcome.critical) failedCritical.push(step.id)
       else failedOptional.push(step.id)
     }
     const status: ExecuteStepsResult['status'] =
-      failedCritical.length > 0 ? 'pending-recovery' : 'settled'
+      failedCritical.length > 0 || blockedCritical.length > 0 ? 'pending-recovery' : 'settled'
     if (record) {
       if (status === 'settled') {
         // 重试成功时清理不属于本次步骤集合的历史失败占位（如上下文构建失败）。
         for (const [id, outcome] of [...record.steps.entries()]) {
           if (
             outcome.critical &&
-            outcome.status === 'failed' &&
+            outcome.status !== 'done' &&
             !steps.some((step) => step.id === id)
           ) {
             record.steps.delete(id)
@@ -280,12 +350,19 @@ export class RunSettlementCoordinator {
       const firstFailed = failedCritical[0]
       record.lastError = firstFailed
         ? record.steps.get(firstFailed)?.lastError
-        : undefined
+        : blockedCritical[0]
+          ? record.steps.get(blockedCritical[0])?.lastError
+          : undefined
       if (wasPending && status === 'settled') {
         this.emit({ type: 'recovered', runId, at: this.now() })
       }
     }
-    return { status, failedCritical, failedOptional }
+    return {
+      status,
+      failedCritical,
+      failedOptional,
+      ...(blockedCritical.length > 0 ? { blockedCritical } : {}),
+    }
   }
 
   get(runId: string): SettlementRecordSnapshot | undefined {
@@ -338,7 +415,18 @@ export class RunSettlementCoordinator {
     this.onDiagnostic?.(entry)
   }
 
+  private rememberTombstone(runId: string, fingerprint: string): void {
+    this.tombstones.set(runId, { fingerprint, at: this.now() })
+    const maxTombstones = Math.max(64, this.limit * 4)
+    while (this.tombstones.size > maxTombstones) {
+      const oldest = this.tombstones.keys().next().value
+      if (typeof oldest !== 'string') break
+      this.tombstones.delete(oldest)
+    }
+  }
+
   private evictIfNeeded(): void {
+    // 先淘汰已完整结算的最旧记录；淘汰时保留最小墓碑，避免重复终态重新结算。
     while (this.records.size > this.limit) {
       let victim: string | undefined
       for (const [runId, record] of this.records) {
@@ -347,8 +435,38 @@ export class RunSettlementCoordinator {
           break
         }
       }
-      if (!victim) break // 不淘汰待恢复/处理中的记录
+      if (!victim) break
+      const record = this.records.get(victim)!
       this.records.delete(victim)
+      this.rememberTombstone(victim, record.fingerprint)
+      this.onEvict?.(victim, 'settled')
+    }
+    // 待恢复/处理中记录单独有界：只淘汰最早的待恢复记录（处理中的不淘汰），
+    // 同样保留墓碑防止被当作全新任务重放；淘汰有诊断。
+    for (;;) {
+      let active = 0
+      for (const record of this.records.values()) {
+        if (record.status !== 'settled') active += 1
+      }
+      if (active <= this.pendingLimit) break
+      let victim: string | undefined
+      for (const [runId, record] of this.records) {
+        if (record.status === 'pending-recovery') {
+          victim = runId
+          break
+        }
+      }
+      if (!victim) break
+      const record = this.records.get(victim)!
+      this.records.delete(victim)
+      this.rememberTombstone(victim, record.fingerprint)
+      this.onEvict?.(victim, 'pending-recovery')
+      this.emit({
+        type: 'evicted',
+        runId: victim,
+        error: '待恢复结算记录超过容量上限，已保留墓碑防止重复结算',
+        at: this.now(),
+      })
     }
   }
 }
@@ -462,9 +580,19 @@ export interface RunFinishedSettlementDeps {
       },
     ): void
   }
-  turnQueue?: { onRunFinished(sessionId: string, status: string): void }
+  turnQueue?: {
+    onRunFinished(
+      sessionId: string,
+      status: string,
+      options?: { runId?: string; releaseToken?: number },
+    ): void
+    /** 捕获用户取消/修改队列前的代次，用于阻止延迟补偿派发已取消的队列。 */
+    captureReleaseToken?(sessionId: string): number
+  }
   lastRemoteRuns: Map<string, string>
   resolveTaskResult: typeof import('@nioma/protocol').resolveTaskResult
+  /** 终态真正进入 settled 时回调（首次/自动补偿/手动补偿/重复终态补偿统一入口）。 */
+  onSettled?: (runId: string) => void
   /** 可选：结算步骤之外的自定义扩展（测试/诊断用）。 */
   onDiagnostic?: (entry: SettlementDiagnostic) => void
 }
@@ -492,6 +620,8 @@ interface RunFinishedContext {
   delivery: TaskResult
   lifecycleStatus: 'done' | 'stopped' | 'failed'
   turnStatus: 'done' | 'stopped' | 'failed'
+  /** 首次接收终态时的队列代次：用户中途暂停/取消/移除后，延迟补偿不得自动派发。 */
+  queueReleaseToken?: number
   event: RunFinishedEvent
 }
 
@@ -502,6 +632,7 @@ export interface HandleRunFinishedResult {
   status?: 'settled' | 'pending-recovery'
   failedCritical?: string[]
   failedOptional?: string[]
+  blockedCritical?: string[]
 }
 
 export class RunFinishedSettlement {
@@ -509,7 +640,7 @@ export class RunFinishedSettlement {
   private readonly contexts = new Map<string, RunFinishedContext>()
   private readonly contextHints = new Map<
     string,
-    { sessionId?: string; usageMeta?: UsageMetaLike }
+    { sessionId?: string; usageMeta?: UsageMetaLike; queueReleaseToken?: number }
   >()
   private readonly pendingEvents = new Map<string, RunFinishedEvent>()
   private recoveryTimer: ReturnType<typeof setTimeout> | null = null
@@ -517,12 +648,15 @@ export class RunFinishedSettlement {
   private readonly maxAutoRecoveryRounds: number
   private readonly recoveryRounds = new Map<string, number>()
   private disposed = false
+  private readonly pendingEventMaxChars: number
 
   constructor(
     private readonly deps: RunFinishedSettlementDeps,
     options: {
       coordinator?: RunSettlementCoordinator
       limit?: number
+      pendingLimit?: number
+      maxPendingEventChars?: number
       autoRecoveryDelayMs?: number
       maxAutoRecoveryRounds?: number
       now?: () => number
@@ -531,15 +665,24 @@ export class RunFinishedSettlement {
     const onDiagnostic = (entry: SettlementDiagnostic): void => {
       deps.onDiagnostic?.(entry)
     }
+    const onEvict = (runId: string, _status: SettlementState): void => {
+      this.contexts.delete(runId)
+      this.contextHints.delete(runId)
+      this.pendingEvents.delete(runId)
+      this.recoveryRounds.delete(runId)
+    }
     this.coordinator =
       options.coordinator ??
       new RunSettlementCoordinator({
         ...(options.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options.pendingLimit !== undefined ? { pendingLimit: options.pendingLimit } : {}),
         ...(options.now ? { now: options.now } : {}),
         onDiagnostic,
+        onEvict,
       })
     this.autoRecoveryDelayMs = options.autoRecoveryDelayMs ?? 0
     this.maxAutoRecoveryRounds = Math.max(0, options.maxAutoRecoveryRounds ?? 2)
+    this.pendingEventMaxChars = Math.max(1024, options.maxPendingEventChars ?? 256_000)
   }
 
   handle(event: RunFinishedEvent): HandleRunFinishedResult {
@@ -557,9 +700,13 @@ export class RunFinishedSettlement {
     if (decision.action === 'process' && event.runId) {
       const sessionId = this.deps.runSessions.get(event.runId)
       const usageMeta = this.deps.runUsageMeta.get(event.runId)
+      const queueReleaseToken = sessionId
+        ? this.deps.turnQueue?.captureReleaseToken?.(sessionId)
+        : undefined
       this.contextHints.set(event.runId, {
         ...(sessionId ? { sessionId } : {}),
         ...(usageMeta ? { usageMeta } : {}),
+        ...(queueReleaseToken !== undefined ? { queueReleaseToken } : {}),
       })
       this.deps.runSessions.delete(event.runId)
       this.deps.runUsageMeta.delete(event.runId)
@@ -569,7 +716,7 @@ export class RunFinishedSettlement {
       context = this.contextFor(event)
     } catch (error) {
       // 上下文构建异常（例如读取会话/委派元数据抛错）也纳入待补偿，而不是让
-      // 终态永久卡在 processing 或拖垓其余运行。
+      // 终态永久卡在 processing 或拖垮其余运行。
       const failed = this.coordinator.runSteps(event.runId, [
         {
           id: SETTLEMENT_STEP_IDS.context,
@@ -580,7 +727,7 @@ export class RunFinishedSettlement {
         },
       ])
       if (event.runId) {
-        this.pendingEvents.set(event.runId, event)
+        this.rememberPendingEvent(event)
         this.scheduleRecovery()
       }
       return {
@@ -589,6 +736,7 @@ export class RunFinishedSettlement {
         status: failed.status,
         failedCritical: failed.failedCritical,
         failedOptional: failed.failedOptional,
+        ...(failed.blockedCritical ? { blockedCritical: failed.blockedCritical } : {}),
       }
     }
     const steps = this.buildSteps(event, context)
@@ -599,9 +747,10 @@ export class RunFinishedSettlement {
         this.contextHints.delete(event.runId)
         this.pendingEvents.delete(event.runId)
         this.recoveryRounds.delete(event.runId)
+        this.deps.onSettled?.(event.runId)
       }
     } else if (event.runId) {
-      this.pendingEvents.set(event.runId, event)
+      this.rememberPendingEvent(event)
       this.scheduleRecovery()
     }
     return {
@@ -610,6 +759,26 @@ export class RunFinishedSettlement {
       status: result.status,
       failedCritical: result.failedCritical,
       failedOptional: result.failedOptional,
+      ...(result.blockedCritical ? { blockedCritical: result.blockedCritical } : {}),
+    }
+  }
+
+  /** 待恢复队列诊断（有界内存检查/测试用）。 */
+  pendingStats(): {
+    count: number
+    totalChars: number
+    maxChars: number
+    rounds: Record<string, number>
+  } {
+    let totalChars = 0
+    for (const event of this.pendingEvents.values()) {
+      totalChars += pendingEventChars(event)
+    }
+    return {
+      count: this.pendingEvents.size,
+      totalChars,
+      maxChars: this.pendingEventMaxChars,
+      rounds: Object.fromEntries(this.recoveryRounds),
     }
   }
 
@@ -618,6 +787,10 @@ export class RunFinishedSettlement {
     const outcomes: Array<{ runId: string; status?: 'settled' | 'pending-recovery' }> = []
     for (const [runId, event] of [...this.pendingEvents.entries()]) {
       if (this.disposed) break
+      if (!this.coordinator.has(runId)) {
+        this.pruneOrphan(runId)
+        continue
+      }
       const result = this.handle(event)
       outcomes.push({
         runId,
@@ -633,13 +806,43 @@ export class RunFinishedSettlement {
     this.recoveryTimer = null
   }
 
+  private rememberPendingEvent(event: RunFinishedEvent): void {
+    if (!event.runId) return
+    if (this.disposed) return
+    this.pendingEvents.set(event.runId, boundPendingEvent(event, this.pendingEventMaxChars))
+  }
+
+  private pruneOrphan(runId: string): void {
+    this.contexts.delete(runId)
+    this.contextHints.delete(runId)
+    this.pendingEvents.delete(runId)
+    this.recoveryRounds.delete(runId)
+  }
+
+  /** 存在仍可自动重试的待恢复运行时才安排下一次定时器。 */
+  private hasRecoverablePending(): boolean {
+    if (this.maxAutoRecoveryRounds <= 0) return false
+    for (const runId of this.pendingEvents.keys()) {
+      if (!this.coordinator.has(runId)) continue
+      if ((this.recoveryRounds.get(runId) ?? 0) < this.maxAutoRecoveryRounds) return true
+    }
+    return false
+  }
+
   private scheduleRecovery(): void {
     if (this.disposed || this.autoRecoveryDelayMs <= 0) return
     if (this.recoveryTimer) return
+    if (!this.hasRecoverablePending()) return
     this.recoveryTimer = setTimeout(() => {
       this.recoveryTimer = null
       if (this.disposed) return
       for (const runId of [...this.pendingEvents.keys()]) {
+        if (this.disposed) break
+        if (!this.coordinator.has(runId)) {
+          this.pruneOrphan(runId)
+          continue
+        }
+        if (!this.hasRecoverablePending()) break
         const rounds = this.recoveryRounds.get(runId) ?? 0
         if (rounds >= this.maxAutoRecoveryRounds) continue
         this.recoveryRounds.set(runId, rounds + 1)
@@ -648,7 +851,10 @@ export class RunFinishedSettlement {
         const result = this.handle(event)
         if (result.status === 'settled') this.recoveryRounds.delete(runId)
       }
-      if (this.pendingEvents.size > 0) this.scheduleRecovery()
+      // 只有仍有未耗尽重试预算的记录时才继续调度；全部耗尽/已恢复/已取消后
+      // 不再空转定时器（待恢复记录仍保留在 coordinator.pendingRecovery() 可诊断，
+      // 手动 retryPending() 仍然可用）。
+      if (!this.disposed && this.hasRecoverablePending()) this.scheduleRecovery()
     }, this.autoRecoveryDelayMs)
     this.recoveryTimer.unref?.()
   }
@@ -704,6 +910,7 @@ export class RunFinishedSettlement {
       ...(sessionId ? { sessionId } : {}),
       ...(session ? { session } : {}),
       ...(usageMeta ? { usageMeta } : {}),
+      ...(hint?.queueReleaseToken !== undefined ? { queueReleaseToken: hint.queueReleaseToken } : {}),
       childRunMeta,
       ...(batchSummary ? { batchSummary } : {}),
       delivery,
@@ -789,19 +996,6 @@ export class RunFinishedSettlement {
         },
       },
       {
-        id: SETTLEMENT_STEP_IDS.turnQueue,
-        critical: true,
-        run: () => {
-          if (!context.sessionId) return
-          this.deps.turnQueue?.onRunFinished(
-            context.sessionId,
-            event.status === 'done' && !context.delivery.succeeded
-              ? context.delivery.kind
-              : context.turnStatus,
-          )
-        },
-      },
-      {
         id: SETTLEMENT_STEP_IDS.sessionLog,
         critical: true,
         run: () => {
@@ -827,6 +1021,116 @@ export class RunFinishedSettlement {
           })
         },
       },
+      {
+        id: SETTLEMENT_STEP_IDS.turnQueue,
+        critical: true,
+        // 关键依赖：会话历史（turn/end）必须先持久化成功，才能释放下一轮自动派发。
+        // 仅调换数组顺序不能保证这一点：runSteps 在步骤失败后仍会继续遍历独立步骤，
+        // 这里用显式依赖让未满足依赖的步骤被 blocked 而不是提前执行。
+        dependsOn: [SETTLEMENT_STEP_IDS.sessionLog],
+        run: () => {
+          if (!context.sessionId) return
+          this.deps.turnQueue?.onRunFinished(
+            context.sessionId,
+            event.status === 'done' && !context.delivery.succeeded
+              ? context.delivery.kind
+              : context.turnStatus,
+            {
+              runId: event.runId,
+              ...(context.queueReleaseToken !== undefined
+                ? { releaseToken: context.queueReleaseToken }
+                : {}),
+            },
+          )
+        },
+      },
     ]
+  }
+}
+
+const MAX_PENDING_STEPS = 200
+const MAX_PENDING_STEP_OUTPUT_CHARS = 2000
+const MAX_PENDING_TEXT_CHARS = 64_000
+const MAX_PENDING_CHANGE_DIFF_CHARS = 8000
+const TRUNCATED_MARK = '\n…[待恢复事件已截断]'
+
+function pendingEventChars(event: RunFinishedEvent): number {
+  try {
+    return JSON.stringify(event).length
+  } catch {
+    return 0
+  }
+}
+
+function truncateChars(value: string, limit: number): string {
+  return value.length > limit ? `${value.slice(0, Math.max(0, limit))}${TRUNCATED_MARK}` : value
+}
+
+/**
+ * 有界保留待恢复终态事件：长期失败记录不保存无限增长的正文/步骤输出。
+ * 只在超过上限时做保底裁剪（保留结算必需的 runId/sessionId/status/outcome 等），
+ * 并通过逐级收紧确保最终序列化长度受 maxChars 约束。
+ */
+function boundPendingEvent(event: RunFinishedEvent, maxChars: number): RunFinishedEvent {
+  if (pendingEventChars(event) <= maxChars) return event
+  const build = (textLimit: number, stepOutputLimit: number, stepLimit: number, diffLimit: number): RunFinishedEvent => {
+    const steps = Array.isArray(event.steps)
+      ? event.steps.slice(-stepLimit).map((step) => {
+          const next: typeof step = { ...step }
+          if (typeof step.output === 'string' && step.output.length > stepOutputLimit) {
+            next.output = truncateChars(step.output, stepOutputLimit)
+          }
+          try {
+            const inputText = JSON.stringify(step.input)
+            if (typeof inputText === 'string' && inputText.length > stepOutputLimit) {
+              next.input = truncateChars(inputText, stepOutputLimit)
+            }
+          } catch {
+            // 不可序列化的输入不参与裁剪判断。
+          }
+          return next
+        })
+      : event.steps
+    const changes = Array.isArray(event.changes)
+      ? event.changes.map((change) =>
+          typeof change.diff === 'string' && change.diff.length > diffLimit
+            ? { ...change, diff: truncateChars(change.diff, diffLimit) }
+            : change,
+        )
+      : event.changes
+    const bounded: RunFinishedEvent = {
+      ...event,
+      ...(typeof event.text === 'string' && event.text.length > textLimit
+        ? { text: truncateChars(event.text, textLimit) }
+        : {}),
+      ...(Array.isArray(changes) ? { changes } : {}),
+      ...(Array.isArray(steps) ? { steps } : {}),
+    }
+    delete (bounded as { thinking?: string }).thinking
+    return bounded
+  }
+  // 逐级收缩直到满足上限；即使仍无法满足，最后一档只保留最小结算必需字段。
+  const scales: Array<[number, number, number, number]> = [
+    [MAX_PENDING_TEXT_CHARS, MAX_PENDING_STEP_OUTPUT_CHARS, MAX_PENDING_STEPS, MAX_PENDING_CHANGE_DIFF_CHARS],
+    [Math.max(512, Math.floor(maxChars * 0.35)), 512, Math.min(60, MAX_PENDING_STEPS), 1024],
+    [Math.max(256, Math.floor(maxChars * 0.15)), 128, 12, 256],
+    [Math.max(128, Math.floor(maxChars * 0.05)), 32, 2, 64],
+  ]
+  let bounded = event
+  for (const [textLimit, outputLimit, stepLimit, diffLimit] of scales) {
+    bounded = build(textLimit, outputLimit, stepLimit, diffLimit)
+    if (pendingEventChars(bounded) <= maxChars) return bounded
+  }
+  // 极端情况（超大 outcome/usage 之外的自定义字段）：抛弃步骤与改动明细，仅保留核心字段。
+  return {
+    kind: event.kind,
+    type: event.type,
+    runId: event.runId,
+    sessionId: event.sessionId,
+    status: event.status,
+    ...(event.text ? { text: truncateChars(event.text, Math.max(64, Math.floor(maxChars * 0.2))) } : {}),
+    ...(event.startedAt !== undefined ? { startedAt: event.startedAt } : {}),
+    ...(event.finishedAt !== undefined ? { finishedAt: event.finishedAt } : {}),
+    ...(event.outcome ? { outcome: event.outcome } : {}),
   }
 }

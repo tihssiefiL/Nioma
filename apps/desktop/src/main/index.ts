@@ -1296,6 +1296,9 @@ app.whenReady().then(() => {
   // 关键步骤失败保留 pending-recovery 并自动/重复终态补偿，重复/冲突终态不重复投递。
   // 运行进度/无响应诊断：只被动消费既有事件，不额外模型调用/轮询/自动中止。
   const runProgress = new RunProgressTracker()
+  // 仅隔离测试（NIOMA_E2E_RUNTIME_CRASH_HOOK）可通过 fixture 注入一次/多次
+  // 终态历史写入失败，用于真实 Electron 验证结算阻断队列与补偿。
+  let settlementSessionLogFaultRemaining = 0
   const runSettlement = new RunFinishedSettlement(
     {
       runSessions,
@@ -1363,10 +1366,25 @@ app.whenReady().then(() => {
         })
       },
       projectStore,
-      sessionLog,
-      turnQueue: { onRunFinished: (sessionId, status) => turnQueue?.onRunFinished(sessionId, status) },
+      sessionLog: {
+        appendTurnEnd: (sessionId, turn) => {
+          if (settlementSessionLogFaultRemaining > 0) {
+            settlementSessionLogFaultRemaining -= 1
+            throw new Error('injected settlement session log failure')
+          }
+          return sessionLog.appendTurnEnd(sessionId, turn)
+        },
+      },
+      turnQueue: {
+        onRunFinished: (sessionId, status, options) =>
+          turnQueue?.onRunFinished(sessionId, status, options),
+        captureReleaseToken: (sessionId) => turnQueue?.captureReleaseToken(sessionId) ?? 0,
+      },
       lastRemoteRuns,
       resolveTaskResult,
+      // 无论首次结算、自动补偿、手动补偿还是重复终态补偿，只要真正进入 settled
+      // 就统一同步运行进度（不依赖 renderer 推测结算状态）。
+      onSettled: (runId) => runProgress.markSettled(runId),
       onDiagnostic: (entry) => {
         if (entry.type === 'conflict') {
           console.error(
@@ -1376,6 +1394,12 @@ app.whenReady().then(() => {
           console.error(
             `[RunSettlement] 结算步骤失败 run=${entry.runId} step=${entry.stepId} critical=${entry.critical} attempt=${entry.attempt}: ${entry.error}`,
           )
+        } else if (entry.type === 'step-blocked') {
+          console.warn(
+            `[RunSettlement] 结算步骤等待依赖 run=${entry.runId} step=${entry.stepId}: ${entry.error}`,
+          )
+        } else if (entry.type === 'evicted') {
+          console.warn(`[RunSettlement] 待恢复记录超过上限已淘汰 run=${entry.runId}: ${entry.error}`)
         } else if (entry.type === 'recovered') {
           console.info(`[RunSettlement] 补偿结算成功 run=${entry.runId}`)
         }
@@ -1890,7 +1914,8 @@ app.whenReady().then(() => {
     if (event.type === 'run.finished') {
       runProgress.markSettling(event.runId)
       const finished = runSettlement.handle(event)
-      if (finished.status === 'settled') runProgress.markSettled(event.runId)
+      // 结算真正完成（含自动/手动/重复终态补偿）时由 settlement.onSettled 统一通知
+      // runProgress.markSettled；这里不再自行标记，避免补偿成功却漏同步进度。
       if (finished.notify) {
         runSnapshots.observe(event)
         queueEvent(event)
@@ -2444,13 +2469,20 @@ app.whenReady().then(() => {
       return { pid: pid ?? null, killed: pid !== undefined }
     }
     const retrySettlement = () => runSettlement.retryPending()
+    const armSettlementFault = (count: unknown) => {
+      const n = typeof count === 'number' && Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0
+      settlementSessionLogFaultRemaining = n
+      return n
+    }
     ipcMain.handle('round16:fixture-info', () => fixtureInfo())
     ipcMain.handle('round16:kill-runtime', () => killRuntime())
     ipcMain.handle('round16:retry-settlement', () => retrySettlement())
+    ipcMain.handle('round16:arm-settlement-fault', (_event, count: unknown) => armSettlementFault(count))
     ;(globalThis as Record<string, unknown>).__niomaRound16Fixture = {
       info: fixtureInfo,
       killRuntime,
       retrySettlement,
+      armSettlementFault,
     }
   }
 

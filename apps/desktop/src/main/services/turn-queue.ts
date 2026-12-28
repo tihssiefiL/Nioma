@@ -79,6 +79,8 @@ export class TurnQueueService {
   private readonly sending = new Set<string>()
   /** 每个会话最近一次轮次终态（'done' | 'failed' | 'stopped' | 'interrupted'）。 */
   private readonly lastStatus = new Map<string, string>()
+  /** 用户主动暂停/取消/移除/清空队列的代次：延迟补偿不得越过用户取消。 */
+  private readonly cancelGeneration = new Map<string, number>()
   private readonly now: () => number
 
   constructor(private readonly deps: TurnQueueDeps) {
@@ -156,6 +158,7 @@ export class TurnQueueService {
   setPaused(sessionId: string, paused: boolean, resume?: boolean): TurnQueueSnapshot {
     const queue = this.queues.get(sessionId)
     if (!queue) return this.snapshot(sessionId)
+    if (paused) this.bumpCancelGeneration(sessionId)
     queue.paused = paused
     if (paused) queue.resume = undefined
     else if (resume) queue.resume = true
@@ -200,6 +203,7 @@ export class TurnQueueService {
     const queue = this.queues.get(sessionId)
     const index = queue ? queue.items.findIndex((item) => item.id === queueId) : -1
     if (!queue || index < 0 || this.isLockedHead(sessionId, index)) return this.snapshot(sessionId)
+    this.bumpCancelGeneration(sessionId)
     const [removed] = queue.items.splice(index, 1)
     if (removed?.requestId) this.rememberOutcome(sessionId, removed.requestId, removed.id, 'removed')
     if (queue.items.length === 0) this.queues.delete(sessionId)
@@ -212,6 +216,7 @@ export class TurnQueueService {
   clear(sessionId: string): TurnQueueSnapshot {
     const queue = this.queues.get(sessionId)
     if (!queue) return this.snapshot(sessionId)
+    this.bumpCancelGeneration(sessionId)
     const keepHead = this.sending.has(sessionId) ? queue.items.slice(0, 1) : []
     const dropped = this.sending.has(sessionId) ? queue.items.slice(1) : queue.items
     for (const item of dropped) {
@@ -228,6 +233,7 @@ export class TurnQueueService {
   drop(sessionId: string): void {
     const queue = this.queues.get(sessionId)
     if (!queue) return
+    this.bumpCancelGeneration(sessionId)
     for (const item of queue.items) {
       if (item.requestId) this.rememberOutcome(sessionId, item.requestId, item.id, 'removed')
     }
@@ -244,10 +250,31 @@ export class TurnQueueService {
   /**
    * 轮次结束回调：成功（done）才允许自动派发下一条；失败 / 停止 / 中断会暂停队列，
    * 等用户显式「继续」，不自动重试。
+   *
+   * options.releaseToken 是终态首次接收时的队列代次：结算进入 pending-recovery
+   * 等待补偿期间若用户主动暂停/取消/移除/清空队列，代次变化，补偿成功后的
+   * 延迟释放不会自动派发已取消/受干预的队列（恢复需用户显式继续）。
    */
-  onRunFinished(sessionId: string, status: string): void {
+  onRunFinished(
+    sessionId: string,
+    status: string,
+    options?: { runId?: string; releaseToken?: number },
+  ): void {
     this.lastStatus.set(sessionId, status)
     const queue = this.queues.get(sessionId)
+    if (
+      options?.releaseToken !== undefined &&
+      options.releaseToken !== this.captureReleaseToken(sessionId)
+    ) {
+      // 用户取消/干预优先于补偿成功后的自动派发。
+      if (queue && queue.items.length > 0) {
+        queue.paused = true
+        queue.resume = undefined
+        this.persist()
+        this.emit(sessionId)
+      }
+      return
+    }
     if (!queue || queue.items.length === 0) return
     if (status !== 'done') {
       queue.paused = true
@@ -257,6 +284,15 @@ export class TurnQueueService {
       return
     }
     this.pump(sessionId)
+  }
+
+  /** 当前用户队列取消代次（结算首次接收时捕获，补偿释放时比对）。 */
+  captureReleaseToken(sessionId: string): number {
+    return this.cancelGeneration.get(sessionId) ?? 0
+  }
+
+  private bumpCancelGeneration(sessionId: string): void {
+    this.cancelGeneration.set(sessionId, (this.cancelGeneration.get(sessionId) ?? 0) + 1)
   }
 
   /** 主进程唯一调度：空闲且未暂停时发出队首一条；失败即暂停，等待用户处理。 */

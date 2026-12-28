@@ -112,6 +112,8 @@ export class RunProgressTracker {
     if (!('runId' in event) || typeof event.runId !== 'string' || !event.runId) return
     const run = this.runs.get(event.runId)
     if (!run) return
+    // 已完整结算的运行不再被重复终态/后续事件污染。
+    if (run.settledAt !== undefined) return
     run.lastProgressAt = now
     run.lastRuntimeHeartbeat = now
     this.heartbeatAt = now
@@ -127,6 +129,17 @@ export class RunProgressTracker {
           run.currentPhase = 'tool-running'
         } else if (event.step.status === 'ok' || event.step.status === 'error') {
           // 工具结束回到等待模型下一段输出；当前工具保留用于诊断最近一次工具。
+          run.currentPhase = 'waiting-first-token'
+        }
+        break
+      }
+      case 'run.retry': {
+        if (event.phase === 'start') {
+          run.retryCount = Math.max(run.retryCount, event.attempt)
+          run.currentPhase = 'network-retrying'
+        } else if (run.currentPhase === 'network-retrying') {
+          // 重试结束（成功继续输出或最终失败）：回到等待模型阶段，
+          // 后续 delta/run.finished 会继续推进真实阶段。
           run.currentPhase = 'waiting-first-token'
         }
         break
@@ -162,6 +175,7 @@ export class RunProgressTracker {
   markSettling(runId: string, now: number = Date.now()): void {
     const run = this.runs.get(runId)
     if (!run) return
+    if (run.settledAt !== undefined) return
     run.currentPhase = 'settling'
     run.lastProgressAt = now
   }
@@ -169,6 +183,8 @@ export class RunProgressTracker {
   markSettled(runId: string, now: number = Date.now()): void {
     const run = this.runs.get(runId)
     if (!run) return
+    // 幂等：重复终态/重复补偿不得改写首次结算完成时间，也不重新污染已结算状态。
+    if (run.settledAt !== undefined) return
     run.currentPhase = 'settling'
     run.settledAt = now
     run.lastProgressAt = now
@@ -178,14 +194,14 @@ export class RunProgressTracker {
 
   markPhase(runId: string, phase: RunProgressPhase, now: number = Date.now()): void {
     const run = this.runs.get(runId)
-    if (!run) return
+    if (!run || run.settledAt !== undefined) return
     run.currentPhase = phase
     run.lastProgressAt = now
   }
 
   markRetrying(runId: string, attempt: number, now: number = Date.now()): void {
     const run = this.runs.get(runId)
-    if (!run) return
+    if (!run || run.settledAt !== undefined) return
     run.retryCount = Math.max(run.retryCount, attempt)
     run.currentPhase = 'network-retrying'
     run.lastProgressAt = now

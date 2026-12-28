@@ -433,7 +433,7 @@ export function classifyEditFailure(message: string): EditFailureCode | null {
 /** 每种 edit 失败给模型的可行动指引（模型看到的是带行动建议的错误），不是自动重试。 */
 const EDIT_FAILURE_GUIDANCE: Record<EditFailureCode, string> = {
   EDIT_TARGET_NOT_FOUND:
-    '未在当前文件中找到 oldText。请用 read 重新读取该文件的最新内容，确认 oldText 与文件正文逐字符一致（包含空白与换行）后再调用 edit；不要原样重复这次失败的请求，也不要用 write 覆盖整个文件。',
+    '未在当前文件中找到 oldText。若目标内容已经生效（原文已被改为 newText），无需重复编辑；否则请用 read 重新读取该文件的最新内容，确认 oldText 与文件正文逐字符一致（包含空白与换行）后再调用 edit；不要原样重复这次失败的请求，也不要用 write 覆盖整个文件。',
   EDIT_TARGET_AMBIGUOUS:
     'oldText 在文件中出现多次。请补充相邻行作为上下文，使 oldText 在文件中唯一；不要猜测是哪一处。',
   EDIT_NO_CHANGE:

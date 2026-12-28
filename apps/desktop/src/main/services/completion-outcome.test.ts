@@ -570,4 +570,70 @@ describe('重新读取后的编辑恢复证据（第十五轮）', () => {
     ])
     expect(outcome.unresolvedFailures).toBe(1)
   })
+
+  it('单元测试通过但构建失败：不得声称全部验收通过', () => {
+    const outcome = summarizeTurnOutcome(
+      [
+        { name: 'bash', status: 'ok', input: { command: 'bun test' }, output: 'pass 10' },
+        { name: 'bash', status: 'error', input: { command: 'bun run build' }, output: 'build failed: TS2322' },
+      ],
+      { verification: 'failed', verificationConfigured: true, cwd: '/repo' },
+    )
+    expect(outcome.unresolvedFailures).toBe(1)
+    expect(outcome.unresolvedTools).toContain('bash')
+    expect(outcome.verification).toBe('failed')
+  })
+
+  it('部分子 Agent 成功不能清除其他子 Agent 未完成结果', () => {
+    const outcome = summarizeTurnOutcome([
+      { name: 'delegate_agent', status: 'error', input: { task: '子任务 A' }, output: '子会话超时未完成' },
+      { name: 'delegate_agent', status: 'ok', input: { task: '子任务 B' }, output: '已交付' },
+    ])
+    expect(outcome.unresolvedFailures).toBe(1)
+    expect(outcome.unresolvedTools).toContain('delegate_agent')
+  })
+
+  it('工具被用户拒绝后没有实际执行，不得声明已经完成操作', () => {
+    const outcome = summarizeTurnOutcome([
+      { name: 'bash', status: 'error', input: { command: 'rm -rf build' }, output: 'APPROVAL_REJECTED: 用户拒绝' },
+      { name: 'bash', status: 'ok', input: { command: 'rm -rf build' }, output: 'done' },
+    ])
+    // 明确拒绝（不可恢复）即使后续有同名成功也不能清除。
+    expect(outcome.unresolvedFailures).toBe(1)
+    expect(outcome.unresolvedDetails[0]).toContain('APPROVAL_REJECTED')
+  })
+
+  it('命令失败后执行无关成功命令，原命令仍未解决', () => {
+    const outcome = summarizeTurnOutcome([
+      { name: 'bash', status: 'error', input: { command: 'bun run build' }, output: 'exited with code 2' },
+      { name: 'bash', status: 'ok', input: { command: 'git status' }, output: 'clean' },
+    ])
+    expect(outcome.unresolvedFailures).toBe(1)
+  })
+
+  it('文件版本冲突后重新读取并成功写入新内容，按最新证据视为已恢复', () => {
+    const steps: OutcomeStepLike[] = [
+      {
+        name: 'write',
+        status: 'error',
+        input: { path: 'a.txt', content: 'agent-1\n' },
+        output: 'FILE_WRITE_CONFLICT: 文件已被其他会话或外部修改',
+      },
+      { name: 'read', status: 'ok', input: { path: 'a.txt' } },
+      { name: 'write', status: 'ok', input: { path: 'a.txt', content: 'user-edit\nagent-2\n' } },
+    ]
+    expect(summarizeTurnOutcome(steps, { cwd: '/repo' }).unresolvedFailures).toBe(0)
+    expect(
+      summarizeTurnOutcome(steps, {
+        cwd: '/repo',
+        probe: probeWith({ '/repo/a.txt': 'user-edit\nagent-2\n' }, '/repo'),
+      }).unresolvedFailures,
+    ).toBe(0)
+    // 没有重新读取就写新内容不能清除冲突失败。
+    const noRefresh = summarizeTurnOutcome([
+      steps[0]!,
+      { name: 'write', status: 'ok', input: { path: 'a.txt', content: 'changed\n' } },
+    ], { cwd: '/repo' })
+    expect(noRefresh.unresolvedFailures).toBe(1)
+  })
 })

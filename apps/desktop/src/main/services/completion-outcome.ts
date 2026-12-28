@@ -343,6 +343,36 @@ function hasRecoveryEvidence(
     const intended = writeContentOf(failed.input)
     if (intended === null) return false
     const last = lastMutationAfter(failed, later, target.path, cwd)
+    // 文件版本冲突后的刷新恢复：失败写入被拒（无副作用）后，模型重新 read 最新内容
+    // 再完成新的成功写入，最终以最后一次成功写入（及证据快照）为准。
+    const conflictRecovery =
+      describeToolFailureRecovery('write', outputText(failed.output)).code === 'FILE_WRITE_CONFLICT'
+    if (conflictRecovery && last?.kind === 'write') {
+      let lastMutationIndex = -1
+      for (let i = 0; i < later.length; i += 1) {
+        const step = later[i]!
+        if (step.status !== 'ok') continue
+        if (step.name !== 'edit' && step.name !== 'write') continue
+        if (pathOf(step.input, cwd)?.path === target.path) lastMutationIndex = i
+      }
+      const refreshed =
+        lastMutationIndex > 0 &&
+        later
+          .slice(0, lastMutationIndex)
+          .some(
+            (step) =>
+              step.name === 'read' &&
+              step.status === 'ok' &&
+              pathOf(step.input, cwd)?.path === target.path,
+          )
+      if (refreshed) {
+        if (probe) {
+          const current = probe.readFile?.(target.path) ?? null
+          return current !== null && current === last.content
+        }
+        return true
+      }
+    }
     // 提供探针时必须以已授权快照的最终内容为准：快照不可用说明证据不足，保守保留。
     if (probe) {
       const current = probe.readFile?.(target.path) ?? null

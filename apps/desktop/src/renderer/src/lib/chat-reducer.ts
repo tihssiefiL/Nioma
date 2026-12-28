@@ -607,7 +607,8 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
   if (
     event.type === 'shell.output' ||
     event.type === 'shell.command.start' ||
-    event.type === 'shell.command.end'
+    event.type === 'shell.command.end' ||
+    event.type === 'run.retry'
   ) {
     return state
   }

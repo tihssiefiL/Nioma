@@ -9,7 +9,7 @@
  *   夹具应用自己创建的 Agent utilityProcess，不按进程名/外部 pid 杀进程；
  * - 不构造 run.finished 冒充进程退出，全部由真实 utilityProcess 被终止触发。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createNetServer } from 'node:net'
 import { join } from 'node:path'
 import type { ElectronApplication, Page } from 'playwright'
@@ -29,9 +29,6 @@ const checks: E2ECheck[] = []
 function check(id: string, passed: boolean, detail: string): void {
   checks.push({ id, passed, detail, status: passed ? 'passed' : 'failed' })
   if (!passed) console.warn(`FAIL ${id}: ${detail}`)
-}
-function notRun(id: string, reason: string): void {
-  checks.push({ id, passed: false, status: 'not-run', detail: reason })
 }
 
 function messageText(message: Record<string, unknown>): string {
@@ -158,6 +155,40 @@ const server = (globalThis as unknown as {
         )
       }
       return sse({ type: 'text', text: '审批后完成' }, index)
+    }
+    if (text.includes('R16_TOOL_PREP_PAUSE')) {
+      if (toolCount === 0) {
+        return sse(
+          {
+            type: 'tool_calls',
+            calls: [
+              {
+                name: 'write',
+                arguments: { path: 'r17-tool-prep.txt', content: 'R16_TOOL_PREP_PAUSE\n' },
+              },
+            ],
+          },
+          index,
+        )
+      }
+      return sse({ type: 'text', text: '工具准备阶段不应继续' }, index)
+    }
+    if (text.includes('R16_VERIFY_R7')) {
+      if (toolCount === 0) {
+        return sse(
+          {
+            type: 'tool_calls',
+            calls: [
+              {
+                name: 'write',
+                arguments: { path: 'r17-verification.txt', content: 'changed-before-verify\n' },
+              },
+            ],
+          },
+          index,
+        )
+      }
+      return sse({ type: 'text', text: '已修改，等待自动验收' }, index)
     }
     if (text.includes('R16_FILE_THEN_HOLD')) {
       if (toolCount === 0) {
@@ -654,10 +685,87 @@ try {
     await verifyNextRoundWorks(page!, 'default', 'after-stop-crash')
   }
 
-  // 未能在本机确定性暂停的阶段：如实标记 NOT RUN，不用合成事件冒充。
-  notRun('R3-tool-preparation-crash', '本机没有确定性的「模型已返回 tool_calls、工具尚未开始」暂停点；需要 runtime 级测试钩子，未伪造验证。')
-  notRun('R7-verification-crash', '本机 sandbox-exec 对命令执行返回 exit 71，无法保持验收命令运行并中途杀进程；未伪造验证。')
-  notRun('R11-compaction-crash', '本机确定性夹具无法在上下文压缩窗口精确暂停并杀进程；未伪造验证。')
+  // R3 工具调用准备阶段（模型已返回 tool_calls、工具尚未执行）异常退出
+  {
+    const before = (await historyOf(page!, 'default')).length
+    const marker = join(harness.project, '.nioma-r17-tool-prep-paused')
+    const targetFile = join(harness.project, 'r17-tool-prep.txt')
+    rmSync(marker, { force: true })
+    await send(page!, 'default', 'R16_TOOL_PREP_PAUSE 工具准备阶段暂停')
+    await waitFor('tool preparation paused', async () => existsSync(marker), (ready) => ready, 20_000)
+    const killed = await fixture.kill()
+    const turns = await waitTurnCount(page!, 'default', before + 1)
+    const turn = turns[turns.length - 1]!
+    await waitNoActiveRuntime()
+    const latest = await historyOf(page!, 'default')
+    check(
+      'R3-tool-preparation-crash',
+      killed.killed &&
+        turn.status === 'failed' &&
+        turn.text.includes('运行时异常退出') &&
+        !existsSync(targetFile) &&
+        turns.length === before + 1 &&
+        !latest.some((t) => t.status === 'running'),
+      `killed=${killed.killed} status=${turn.status} text=${turn.text.slice(0, 50)} fileExists=${existsSync(targetFile)}`,
+    )
+    rmSync(marker, { force: true })
+    await verifyNextRoundWorks(page!, 'default', 'after-tool-prep')
+  }
+
+  // R7 自动验收期间异常退出（受控本地验收夹具：暂停钩子不调用真实 Bash 命令）
+  {
+    const before = (await historyOf(page!, 'default')).length
+    const marker = join(harness.project, '.nioma-r17-verification-paused')
+    const changedFile = join(harness.project, 'r17-verification.txt')
+    rmSync(marker, { force: true })
+    await send(page!, 'default', 'R16_VERIFY_R7 修改文件后等待自动验收', ['R16_VERIFY_PAUSE'])
+    await waitFor('verification paused', async () => existsSync(marker), (ready) => ready, 20_000)
+    const killed = await fixture.kill()
+    const turns = await waitTurnCount(page!, 'default', before + 1)
+    const turn = turns[turns.length - 1]!
+    const after = await waitNoActiveRuntime().then(() => fixture.info())
+    const content = existsSync(changedFile) ? readFileSync(changedFile, 'utf8') : ''
+    check(
+      'R7-verification-crash',
+      killed.killed &&
+        turn.status === 'failed' &&
+        turn.text.includes('运行时异常退出') &&
+        content === 'changed-before-verify\n' &&
+        after.activeRunIds.length === 0 &&
+        after.pendingInteractions === 0,
+      `killed=${killed.killed} status=${turn.status} content=${JSON.stringify(content)} text=${turn.text.slice(0, 50)}`,
+    )
+    rmSync(marker, { force: true })
+    await verifyNextRoundWorks(page!, 'default', 'after-verification-crash')
+  }
+
+  // R11 上下文压缩期间异常退出（手动压缩窗口确定性暂停夹具）
+  {
+    const armed = join(harness.project, '.nioma-r17-compact-pause-armed')
+    const marker = join(harness.project, '.nioma-r17-compaction-paused')
+    rmSync(armed, { force: true })
+    rmSync(marker, { force: true })
+    writeFileSync(armed, 'armed', 'utf8')
+    const beforeTurns = await historyOf(page!, 'default')
+    const accepted = await page!.evaluate(() => window.nioma.agent.compact('default'))
+    await waitFor('compaction paused', async () => existsSync(marker), (ready) => ready, 20_000)
+    const killed = await fixture.kill()
+    const after = await waitNoActiveRuntime().then(() => fixture.info())
+    const turnsAfter = await historyOf(page!, 'default')
+    check(
+      'R11-compaction-crash',
+      killed.killed &&
+        accepted?.accepted === true &&
+        after.activeRunIds.length === 0 &&
+        after.pendingInteractions === 0 &&
+        turnsAfter.length === beforeTurns.length &&
+        turnsAfter.every((t) => t.status !== 'running'),
+      `killed=${killed.killed} accepted=${JSON.stringify(accepted)} beforeTurns=${beforeTurns.length} afterTurns=${turnsAfter.length} active=${after.activeRunIds.length}`,
+    )
+    rmSync(armed, { force: true })
+    rmSync(marker, { force: true })
+    await verifyNextRoundWorks(page!, 'default', 'after-compaction-crash')
+  }
 
   const last = await fixture.info()
   check(

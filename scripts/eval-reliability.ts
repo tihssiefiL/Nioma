@@ -14,8 +14,9 @@
  * 用法：bun run scripts/eval-reliability.ts [--out <dir>]
  */
 import { spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as pi from '@earendil-works/pi-coding-agent'
@@ -37,12 +38,16 @@ import { RunFinishGuard } from '../apps/desktop/src/main/services/run-finish-gua
 import { buildRuntimeCrashEvents, dispatchRuntimeCrashEvents } from '../apps/desktop/src/main/services/runtime-crash'
 import { RunFinishedSettlement, terminalFingerprint } from '../apps/desktop/src/main/services/run-settlement'
 import { RunProgressTracker } from '../apps/desktop/src/main/services/run-progress'
+import { TurnQueueService } from '../apps/desktop/src/main/services/turn-queue'
+import { FileWriteCoordinator, createFileCoordination } from '../apps/desktop/src/main/services/file-coordination'
+import { buildChannelRunModel, buildProviderRegistration } from '../apps/desktop/src/main/services/channel-model'
 import { toRemoteTaskResult, remoteRunSucceeded } from '@nioma/protocol'
 import { recoverPendingToolCalls } from '../apps/desktop/src/runtime/pi-transcript'
 import { computeReliabilityMetrics, type ReliabilitySample } from './lib/agent-eval/reliability-metrics'
 import { ChangeCollector, createGrantedEditTool, createGrantedWriteTool } from '../apps/desktop/src/main/services/granted-write-tools'
 import { createGrantedReadTool } from '../apps/desktop/src/main/services/granted-tools'
 import { createToolGuard } from '../apps/desktop/src/main/services/tool-governance'
+import { withSpill } from '../apps/desktop/src/main/services/tool-governance'
 import { extractText } from '../apps/desktop/src/main/services/tool-events'
 import { describeToolFailureRecovery } from '../apps/desktop/src/main/services/tool-recovery'
 import { summarizeTurnOutcome } from '../apps/desktop/src/main/services/completion-outcome'
@@ -1850,6 +1855,720 @@ async function e60(): Promise<ScenarioResult> {
   ], [], sampleOf('E60', { lifecycle: 'done', oracleCompleted: true, productSucceeded: true, productKind: 'completed', parentChildConsistent: true, durationMs: 1 }))
 }
 
+/* ----------------------------- 第十七轮 E61–E80 ----------------------------- */
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function fileToolsFor(dir: string, runId = 'run-a', coordinator = new FileWriteCoordinator()) {
+  const grants = writeGrants(dir)
+  const readOnly = readGrants(dir)
+  const coordination = createFileCoordination(runId, coordinator)
+  const collector = new ChangeCollector()
+  const read = execTool(createGrantedReadTool(readOnly, pi, coordination.tracker))
+  const write = execTool(createGrantedWriteTool(grants, collector, pi, undefined, coordination))
+  const edit = execTool(createGrantedEditTool(grants, collector, pi, undefined, coordination))
+  return { read, write, edit, collector, coordination, coordinator }
+}
+
+function queueSettlementHarness(fault: () => boolean) {
+  const dir = mkdtempSync(join(tmpdir(), 'nioma-e61-'))
+  tempDirs.push(dir)
+  const sent: Array<{ sessionId: string; text: string }> = []
+  let active = false
+  const queue = new TurnQueueService({
+    file: join(dir, 'turn-queues.json'),
+    isRunning: () => active,
+    sessionExists: () => true,
+    send: async (sessionId, text) => {
+      sent.push({ sessionId, text })
+      return { accepted: true }
+    },
+  })
+  const counts: Record<string, number> = {}
+  const bump = (name: string): void => {
+    counts[name] = (counts[name] ?? 0) + 1
+  }
+  const runSessions = new Map<string, string>()
+  const runUsageMeta = new Map<string, { source: 'user' }>()
+  const settlement = new RunFinishedSettlement({
+    runSessions,
+    runUsageMeta,
+    interactions: { cancelRun: () => bump('interactions') },
+    sessionDirGrants: { cancelRun: () => bump('grants') },
+    memoryTurnScopes: { expireRun: () => bump('memory') },
+    delegation: {
+      takeChildRunMeta: () => null,
+      handleRunFinished: () => bump('delegation'),
+      consumeBatch: () => null,
+    },
+    buildBatchSummary: () => undefined,
+    summarizeUsage: () => ({ available: false, incomplete: true }),
+    scheduler: { settle: () => { bump('scheduler'); return true } },
+    worker: { settleRun: () => { bump('worker'); return true } },
+    recordUsage: () => { bump('usage'); return true },
+    projectStore: { getSession: (id) => ({ id, projectId: 'p1', mode: 'agent' }) },
+    sessionLog: {
+      appendTurnEnd: () => {
+        if (fault()) throw new Error('session log write failed')
+        bump('sessionLog')
+      },
+    },
+    turnQueue: {
+      onRunFinished: (sessionId, status, options) => {
+        bump('turnQueue')
+        queue.onRunFinished(sessionId, status, options)
+      },
+      captureReleaseToken: (sessionId) => queue.captureReleaseToken(sessionId),
+    },
+    lastRemoteRuns: new Map(),
+    resolveTaskResult,
+  })
+  const event = (runId = 'run-1') => ({
+    kind: 'event' as const,
+    type: 'run.finished' as const,
+    runId,
+    sessionId: 'sess-1',
+    status: 'done' as const,
+    text: '完成',
+    startedAt: 1000,
+    finishedAt: 2000,
+    outcome: cleanOutcome(),
+    changes: [],
+    steps: [],
+  })
+  const finish = (runId = 'run-1') => {
+    runSessions.set(runId, 'sess-1')
+    active = false
+    return settlement.handle(event(runId) as never)
+  }
+  return { queue, sent, counts, settlement, finish, startRun: () => { active = true } }
+}
+
+async function e61(): Promise<ScenarioResult> {
+  let fail = true
+  const h = queueSettlementHarness(() => fail)
+  h.startRun()
+  h.queue.append('sess-1', 'second turn')
+  const first = h.finish()
+  const beforeRetry = { ...h.counts }
+  const sentBeforeRetry = h.sent.length
+  const itemsBeforeRetry = h.queue.snapshot('sess-1').items.length
+  fail = false
+  const retry = h.finish()
+  await sleep(0)
+  return result('E61', '历史写入失败时阻止后续自动派发', 'product-mechanism', [
+    { id: 'E61-pending', passed: first.status === 'pending-recovery' && (first.blockedCritical ?? []).includes('turn-queue'), detail: `${first.status}/${JSON.stringify(first.blockedCritical)}` },
+    { id: 'E61-no-dispatch', passed: beforeRetry.turnQueue === undefined && sentBeforeRetry === 0 && itemsBeforeRetry === 1, detail: `counts=${JSON.stringify(beforeRetry)} sentBefore=${sentBeforeRetry} items=${itemsBeforeRetry}` },
+    { id: 'E61-released-after-log', passed: retry.status === 'settled' && h.counts.sessionLog === 1 && h.sent.length === 1 && h.sent[0]?.text === 'second turn', detail: `retry=${retry.status} sent=${JSON.stringify(h.sent)}` },
+  ])
+}
+
+async function e62(): Promise<ScenarioResult> {
+  let fail = true
+  const h = queueSettlementHarness(() => fail)
+  h.startRun()
+  h.queue.append('sess-1', 'second turn')
+  expectLike(h.finish().status === 'pending-recovery', 'first pending')
+  fail = false
+  const retry = h.finish()
+  await sleep(0)
+  const duplicate = h.finish()
+  await sleep(0)
+  return result('E62', '补偿成功后下一轮只启动一次', 'product-mechanism', [
+    { id: 'E62-retry-settled', passed: retry.status === 'settled' && h.counts.turnQueue === 1, detail: `${retry.status}/${JSON.stringify(h.counts)}` },
+    { id: 'E62-single-start', passed: h.sent.length === 1 && h.queue.snapshot('sess-1').items.length === 0, detail: JSON.stringify(h.sent) },
+    { id: 'E62-duplicate-ignored', passed: duplicate.action === 'duplicate-settled' && h.sent.length === 1 && h.counts.turnQueue === 1, detail: `${duplicate.action}/${JSON.stringify(h.counts)}` },
+  ])
+}
+
+function expectLike(condition: boolean, label: string): void {
+  if (!condition) throw new Error(`precondition failed: ${label}`)
+}
+
+async function e63(): Promise<ScenarioResult> {
+  const settlement = new RunFinishedSettlement(
+    {
+      runSessions: new Map([['run-1', 'sess-1']]),
+      runUsageMeta: new Map(),
+      interactions: { cancelRun: () => undefined },
+      sessionDirGrants: { cancelRun: () => undefined },
+      memoryTurnScopes: { expireRun: () => undefined },
+      delegation: { takeChildRunMeta: () => null, handleRunFinished: () => undefined, consumeBatch: () => null },
+      buildBatchSummary: () => undefined,
+      summarizeUsage: () => ({ available: false, incomplete: true }),
+      scheduler: { settle: () => true },
+      worker: { settleRun: () => true },
+      recordUsage: () => true,
+      projectStore: { getSession: (id) => ({ id, projectId: 'p1', mode: 'agent' }) },
+      sessionLog: { appendTurnEnd: () => { throw new Error('persistent failure') } },
+      turnQueue: { onRunFinished: () => undefined },
+      lastRemoteRuns: new Map(),
+      resolveTaskResult,
+    },
+    { autoRecoveryDelayMs: 5, maxAutoRecoveryRounds: 2 },
+  )
+  const handleRun = (runId: string) => {
+    const e = {
+      kind: 'event' as const, type: 'run.finished' as const, runId, sessionId: 'sess-1', status: 'done' as const,
+      text: '完成', startedAt: 1000, finishedAt: 2000, outcome: cleanOutcome(), changes: [], steps: [],
+    }
+    return settlement.handle(e as never)
+  }
+  const first = handleRun('run-1')
+  await sleep(70)
+  const attemptsAtExhaust = settlement.coordinator.pendingRecovery()[0]?.steps.find((s) => s.id === 'session-log')?.attempts
+  await sleep(70)
+  const attemptsLater = settlement.coordinator.pendingRecovery()[0]?.steps.find((s) => s.id === 'session-log')?.attempts
+  const manual = settlement.retryPending()
+  const attemptsAfterManual = settlement.coordinator.pendingRecovery()[0]?.steps.find((s) => s.id === 'session-log')?.attempts
+  return result('E63', '重试次数耗尽后无定时器空转', 'product-mechanism', [
+    { id: 'E63-pending', passed: first.status === 'pending-recovery' && settlement.coordinator.pendingRecovery().length === 1, detail: `${first.status}` },
+    { id: 'E63-no-idle-timer', passed: attemptsAtExhaust === 3 && attemptsLater === 3, detail: `${attemptsAtExhaust}->${attemptsLater}` },
+    { id: 'E63-manual-available', passed: manual[0]?.status === 'pending-recovery' && attemptsAfterManual === 4, detail: `${JSON.stringify(manual)}/${attemptsAfterManual}` },
+  ], ['dispose 后无定时器与多任务不同重试次数见 run-settlement-recovery.test.ts。'])
+}
+
+async function e64(): Promise<ScenarioResult> {
+  const tracker = new RunProgressTracker()
+  tracker.observe({ kind: 'event', type: 'run.started', runId: 'run-1', sessionId: 'sess-1', startedAt: 1000 }, 1000)
+  tracker.markSettling('run-1', 2000)
+  let fail = true
+  const settlement = new RunFinishedSettlement({
+    runSessions: new Map([['run-1', 'sess-1']]),
+    runUsageMeta: new Map(),
+    interactions: { cancelRun: () => undefined },
+    sessionDirGrants: { cancelRun: () => undefined },
+    memoryTurnScopes: { expireRun: () => undefined },
+    delegation: { takeChildRunMeta: () => null, handleRunFinished: () => undefined, consumeBatch: () => null },
+    buildBatchSummary: () => undefined,
+    summarizeUsage: () => ({ available: false, incomplete: true }),
+    scheduler: { settle: () => true },
+    worker: { settleRun: () => true },
+    recordUsage: () => true,
+    projectStore: { getSession: (id) => ({ id, projectId: 'p1', mode: 'agent' }) },
+    sessionLog: {
+      appendTurnEnd: () => {
+        if (fail) {
+          fail = false
+          throw new Error('io')
+        }
+      },
+    },
+    turnQueue: { onRunFinished: () => undefined },
+    lastRemoteRuns: new Map(),
+    resolveTaskResult,
+    onSettled: (runId) => tracker.markSettled(runId, 3000),
+  })
+  const event = {
+    kind: 'event' as const, type: 'run.finished' as const, runId: 'run-1', sessionId: 'sess-1', status: 'done' as const,
+    text: '完成', startedAt: 1000, finishedAt: 2000, outcome: cleanOutcome(), changes: [], steps: [],
+  }
+  const first = settlement.handle(event as never)
+  const pendingSettled = tracker.get('run-1')?.settledAt
+  const retry = settlement.handle(event as never)
+  const after = tracker.get('run-1')
+  tracker.observe(event as never, 5000)
+  tracker.markSettling('run-1', 6000)
+  return result('E64', '补偿成功后运行进度同步', 'product-mechanism', [
+    { id: 'E64-pending', passed: first.status === 'pending-recovery' && pendingSettled === undefined, detail: `${first.status}/${pendingSettled}` },
+    { id: 'E64-settled-synced', passed: retry.status === 'settled' && after?.settledAt === 3000, detail: `${retry.status}/${after?.settledAt}` },
+    { id: 'E64-no-false-stall', passed: tracker.diagnose('run-1', 3000 + 120_000)?.stalled === false && tracker.get('run-1')?.settledAt === 3000, detail: JSON.stringify(tracker.diagnose('run-1', 123_000)) },
+  ])
+}
+
+async function e65(): Promise<ScenarioResult> {
+  const dir = makeProject({ 'a.txt': 'alpha\nbeta\n' })
+  const t = fileToolsFor(dir)
+  const file = join(dir, 'a.txt')
+  const error = await expectFailure(t.edit('e1', { path: file, edits: [{ oldText: 'wrong', newText: 'fixed' }] }, undefined, undefined, { cwd: dir }))
+  const hint = describeToolFailureRecovery('edit', error)
+  const latest = await t.read('r', { path: file }, undefined, undefined, { cwd: dir })
+  void latest
+  await expectLikeAsync(t.edit('e2', { path: file, edits: [{ oldText: 'beta', newText: 'fixed' }] }, undefined, undefined, { cwd: dir }))
+  const outcome = summarizeTurnOutcome([
+    { name: 'edit', status: 'error', input: { path: file, edits: [{ oldText: 'wrong', newText: 'fixed' }] }, output: error },
+    { name: 'read', status: 'ok', input: { path: file } },
+    { name: 'edit', status: 'ok', input: { path: file, edits: [{ oldText: 'beta', newText: 'fixed' }] } },
+  ], { cwd: dir })
+  return result('E65', '编辑匹配失败后正确恢复', 'product-mechanism', [
+    { id: 'E65-actionable-error', passed: hint.code === 'EDIT_TARGET_NOT_FOUND' && hint.refreshContext && hint.alternatives.includes('read'), detail: hint.hint.slice(0, 60) },
+    { id: 'E65-file-correct', passed: readFileSync(file, 'utf8') === 'alpha\nfixed\n', detail: readFileSync(file, 'utf8') },
+    { id: 'E65-outcome-resolved', passed: outcome.unresolvedFailures === 0, detail: JSON.stringify(outcome) },
+  ])
+}
+
+async function expectLikeAsync(promise: Promise<unknown>): Promise<void> {
+  try {
+    await promise
+  } catch (error) {
+    throw new Error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+async function e66(): Promise<ScenarioResult> {
+  const dir = makeProject({ 'a.txt': 'v1\n' })
+  const t = fileToolsFor(dir)
+  const file = join(dir, 'a.txt')
+  await t.read('r1', { path: file }, undefined, undefined, { cwd: dir })
+  writeFileSync(file, 'v1-external\n')
+  const conflict = await expectFailure(t.write('w1', { path: file, content: 'overwrite\n' }, undefined, undefined, { cwd: dir }))
+  const unchanged = readFileSync(file, 'utf8') === 'v1-external\n'
+  await t.read('r2', { path: file }, undefined, undefined, { cwd: dir })
+  await expectLikeAsync(t.write('w2', { path: file, content: 'v2\n' }, undefined, undefined, { cwd: dir }))
+  return result('E66', '文件版本冲突后重新读取', 'product-mechanism', [
+    { id: 'E66-conflict', passed: conflict.includes('FILE_WRITE_CONFLICT') && unchanged, detail: conflict.slice(0, 80) },
+    { id: 'E66-recovered', passed: readFileSync(file, 'utf8') === 'v2\n', detail: readFileSync(file, 'utf8') },
+  ])
+}
+
+async function e67(): Promise<ScenarioResult> {
+  const dir = makeProject({ 'a.txt': 'same\nx\nsame\n' })
+  const t = fileToolsFor(dir)
+  const file = join(dir, 'a.txt')
+  const ambiguous = await expectFailure(t.edit('e1', { path: file, edits: [{ oldText: 'same', newText: 'changed' }] }, undefined, undefined, { cwd: dir }))
+  const intact = readFileSync(file, 'utf8') === 'same\nx\nsame\n'
+  await expectLikeAsync(t.edit('e2', { path: file, edits: [{ oldText: 'x\nsame', newText: 'x\nchanged' }] }, undefined, undefined, { cwd: dir }))
+  return result('E67', '多个文本匹配时避免误编辑', 'product-mechanism', [
+    { id: 'E67-ambiguous-refused', passed: ambiguous.includes('EDIT_TARGET_AMBIGUOUS') && intact, detail: ambiguous.slice(0, 70) },
+    { id: 'E67-context-edit', passed: readFileSync(file, 'utf8') === 'same\nx\nchanged\n', detail: readFileSync(file, 'utf8') },
+  ])
+}
+
+async function e68(): Promise<ScenarioResult> {
+  const guard = createToolGuard()
+  const tool = guard({
+    name: 'edit',
+    label: 'edit',
+    description: 'test',
+    parameters: {} as never,
+    execute: async () => ({
+      content: [{ type: 'text' as const, text: 'Validation failed: must have required property "path"' }],
+      details: {},
+      isError: true as const,
+    }),
+  } as unknown as ToolDefinition)
+  const output = await execTool(tool)('t', {}, undefined, undefined, { cwd: '/' })
+  const text = extractText(output.content)
+  const recovery = describeToolFailureRecovery('edit', text)
+  return result('E68', '无效工具参数得到可操作错误', 'product-mechanism', [
+    { id: 'E68-code', passed: recovery.code === 'INVALID_ARGUMENT' && recovery.retryable, detail: recovery.code },
+    { id: 'E68-hint', passed: text.includes('码=INVALID_ARGUMENT') && text.includes('下一步：'), detail: text.slice(0, 120) },
+  ])
+}
+
+async function e69(): Promise<ScenarioResult> {
+  const dir = makeProject({ 'src/real.ts': 'export const ok = true\n' })
+  const t = fileToolsFor(dir)
+  const missing = await expectFailure(t.read('r1', { path: join(dir, 'src/typo.ts') }, undefined, undefined, { cwd: dir }))
+  const recovery = describeToolFailureRecovery('read', missing)
+  const correct = await t.read('r2', { path: join(dir, 'src/real.ts') }, undefined, undefined, { cwd: dir })
+  return result('E69', '错误路径纠正', 'product-mechanism', [
+    { id: 'E69-path-not-found', passed: recovery.code === 'PATH_NOT_FOUND' && recovery.alternatives.includes('find'), detail: recovery.code },
+    { id: 'E69-read-correct', passed: extractText(correct.content).includes('export const ok = true'), detail: extractText(correct.content).slice(0, 60) },
+  ])
+}
+
+async function e70(): Promise<ScenarioResult> {
+  const dir = makeProject({})
+  const command = 'node -e "require(\'fs\').readFileSync(\'need.txt\')"'
+  const first = spawnSync(process.execPath, ['-e', "require('fs').readFileSync('need.txt')"], { cwd: dir, encoding: 'utf8' })
+  const failureText = `stderr: ${first.stderr ?? ''}\nCommand exited with code ${first.status ?? 1}`
+  const recovery = describeToolFailureRecovery('bash', failureText)
+  writeFileSync(join(dir, 'need.txt'), 'present\n')
+  const second = spawnSync(process.execPath, ['-e', "require('fs').readFileSync('need.txt')"], { cwd: dir, encoding: 'utf8' })
+  const outcome = summarizeTurnOutcome([
+    { name: 'bash', status: 'error', input: { command, cwd: dir }, output: failureText },
+    { name: 'write', status: 'ok', input: { path: join(dir, 'need.txt'), content: 'present\n' } },
+    { name: 'bash', status: second.status === 0 ? 'ok' : 'error', input: { command, cwd: dir }, output: second.stderr ?? '' },
+  ], { cwd: dir })
+  return result('E70', '命令失败后的有效恢复', 'product-mechanism', [
+    { id: 'E70-command-failure-hint', passed: first.status !== 0 && recovery.retryable && recovery.hint.includes('非零退出码'), detail: `${first.status}/${recovery.code}` },
+    { id: 'E70-retry-success', passed: second.status === 0, detail: String(second.status) },
+    { id: 'E70-outcome-resolved', passed: outcome.unresolvedFailures === 0, detail: JSON.stringify(outcome) },
+  ])
+}
+
+async function e71(): Promise<ScenarioResult> {
+  const dir = makeProject({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+  const outcome = summarizeTurnOutcome([
+    { name: 'edit', status: 'error', input: { path: join(dir, 'a.txt'), edits: [{ oldText: 'a', newText: 'A' }] }, output: 'EDIT_TARGET_NOT_FOUND' },
+    { name: 'edit', status: 'ok', input: { path: join(dir, 'b.txt'), edits: [{ oldText: 'b', newText: 'B' }] } },
+    { name: 'bash', status: 'ok', input: { command: 'pwd' } },
+  ], { cwd: dir })
+  return result('E71', '无关工具成功不能清除原失败', 'product-mechanism', [
+    { id: 'E71-still-unresolved', passed: outcome.unresolvedFailures === 1 && outcome.unresolvedTools.includes('edit'), detail: JSON.stringify(outcome) },
+  ])
+}
+
+async function e72(): Promise<ScenarioResult> {
+  const guard = createToolGuard()
+  let executions = 0
+  const tool = guard({
+    name: 'edit',
+    label: 'edit',
+    description: 'test',
+    parameters: {} as never,
+    execute: async () => {
+      executions += 1
+      return {
+        content: [{ type: 'text' as const, text: 'EDIT_TARGET_NOT_FOUND: Could not find the exact text' }],
+        details: {},
+        isError: true as const,
+      }
+    },
+  } as unknown as ToolDefinition)
+  for (let i = 0; i < 3; i += 1) await execTool(tool)(`t${i}`, { path: 'a' }, undefined, undefined, { cwd: '/' } as never)
+  const fourth = await execTool(tool)('t4', { path: 'a' }, undefined, undefined, { cwd: '/' } as never)
+  const text = extractText(fourth.content)
+  return result('E72', '完全重复失败的有界治理', 'product-mechanism', [
+    { id: 'E72-bounded', passed: executions === 3 && fourth.isError === true, detail: `executions=${executions}` },
+    { id: 'E72-actionable', passed: text.includes('已跳过重复执行') && text.includes('修正参数'), detail: text.slice(-120) },
+  ])
+}
+
+async function e73(): Promise<ScenarioResult> {
+  const guard = createToolGuard()
+  let testRuns = 0
+  const bash = guard({
+    name: 'bash',
+    label: 'bash',
+    description: 'test',
+    parameters: {} as never,
+    execute: async () => {
+      testRuns += 1
+      const ok = testRuns >= 3
+      return {
+        content: [{ type: 'text' as const, text: ok ? 'PASS' : 'FAIL test' }],
+        details: {},
+        ...(ok ? {} : { isError: true as const }),
+      }
+    },
+  } as unknown as ToolDefinition)
+  const edit = guard({
+    name: 'edit',
+    label: 'edit',
+    description: 'test',
+    parameters: {} as never,
+    execute: async () => ({ content: [{ type: 'text' as const, text: 'ok' }], details: {} }),
+  } as unknown as ToolDefinition)
+  for (let i = 0; i < 3; i += 1) {
+    const r = await execTool(bash)(`b${i}`, { command: 'bun test' }, undefined, undefined, { cwd: '/' } as never)
+    if (i < 2) {
+      void r
+      await execTool(edit)(`e${i}`, { path: 'a', edits: [] }, undefined, undefined, { cwd: '/' } as never)
+    }
+  }
+  const final = await execTool(bash)('b-last', { command: 'bun test' }, undefined, undefined, { cwd: '/' } as never)
+  return result('E73', '合理验证循环不会被误阻断', 'product-mechanism', [
+    { id: 'E73-runs', passed: testRuns === 4, detail: `runs=${testRuns}` },
+    { id: 'E73-final-pass', passed: extractText(final.content).includes('PASS') && !extractText(final.content).includes('已跳过重复执行'), detail: extractText(final.content) },
+  ])
+}
+
+async function e74(): Promise<ScenarioResult> {
+  const dir = makeProject({})
+  const spillDir = join(dir, 'spill')
+  const full = 'head-marker\n' + 'x'.repeat(9000) + '\ntail-marker'
+  const tool = withSpill({
+    name: 'bash',
+    label: 'bash',
+    description: 'test',
+    parameters: {} as never,
+    execute: async () => ({ content: [{ type: 'text' as const, text: full }], details: {} }),
+  } as unknown as ToolDefinition, spillDir)
+  const output = await execTool(tool)('call-1', {}, undefined, undefined, { cwd: dir } as never)
+  const inline = extractText(output.content)
+  const file = join(spillDir, 'call-1.txt')
+  return result('E74', '工具结果截断后的正确处理', 'product-mechanism', [
+    { id: 'E74-preview-head-tail', passed: inline.includes('head-marker') && inline.includes('tail-marker') && inline.includes('中间省略'), detail: inline.slice(0, 120) },
+    { id: 'E74-full-spilled', passed: existsSync(file) && readFileSync(file, 'utf8') === full, detail: `exists=${existsSync(file)}` },
+    { id: 'E74-locator', passed: inline.includes('完整内容已落盘') && inline.includes(file), detail: file },
+  ])
+}
+
+async function createEvalRetrySession(
+  respond: (index: number, res: import('node:http').ServerResponse) => boolean,
+  toolName?: string,
+) {
+  const home = mkdtempSync(join(tmpdir(), 'nioma-r17-net-'))
+  tempDirs.push(home)
+  const project = join(home, 'project')
+  const agentDir = join(home, 'agent')
+  mkdirSync(project, { recursive: true })
+  mkdirSync(agentDir, { recursive: true })
+  const modelId = 'r17-net-model'
+  const providerId = 'nioma-r17-net'
+  const requests: number[] = []
+  const toolCalls: string[] = []
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      const index = requests.length
+      requests.push(Date.now())
+      respond(index, res)
+    })
+  })
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      resolve(typeof address === 'object' && address ? address.port : 0)
+    })
+  })
+  const Type = await import('typebox').catch(() => null)
+  const customTools = toolName
+    ? [
+        {
+          name: toolName,
+          label: toolName,
+          description: 'r17 eval fixture tool',
+          parameters: {
+            type: 'object',
+            properties: { text: { type: 'string' } },
+            required: ['text'],
+          },
+          async execute(_id: string, params: { text?: string }) {
+            toolCalls.push(params?.text ?? '')
+            return { content: [{ type: 'text' as const, text: 'ok' }], details: {} }
+          },
+        },
+      ]
+    : []
+  void Type
+  const known = {
+    id: modelId,
+    name: modelId,
+    api: 'openai-completions' as const,
+    input: ['text' as const],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    reasoning: false,
+    contextWindow: 200_000,
+    maxTokens: 4096,
+  }
+  const model = buildChannelRunModel({
+    channel: { provider: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, modelId },
+    providerId,
+    hasImages: false,
+    known,
+  })
+  const modelRuntime = await pi.ModelRuntime.create({
+    authPath: join(agentDir, 'auth.json'),
+    modelsPath: null,
+    refreshOnCreate: false,
+    allowModelNetwork: false,
+  })
+  modelRuntime.registerProvider(providerId, buildProviderRegistration(model, 'local-key', { known }) as never)
+  const settingsManager = pi.SettingsManager.inMemory({
+    compaction: { enabled: false },
+    retry: { enabled: true, maxRetries: 2, baseDelayMs: 10, maxAgentDelayMs: 300 },
+  })
+  const sessionManager = pi.SessionManager.inMemory()
+  const resourceLoader = new pi.DefaultResourceLoader({
+    cwd: project,
+    agentDir,
+    settingsManager,
+    noContextFiles: true,
+    noSkills: true,
+    noExtensions: true,
+  })
+  await resourceLoader.reload()
+  const created = await pi.createAgentSession({
+    model,
+    modelRuntime,
+    sessionManager,
+    settingsManager,
+    resourceLoader,
+    cwd: project,
+    tools: toolName ? [toolName] : [],
+    customTools: customTools as never,
+  })
+  return {
+    session: created.session,
+    requests,
+    toolCalls,
+    cleanup: () => {
+      server.closeAllConnections?.()
+      server.close()
+    },
+  }
+}
+
+function sseChunk(index: number, delta: Record<string, unknown>, finish: string | null): string {
+  return (
+    'data: ' +
+    JSON.stringify({
+      id: `chatcmpl-r17-${index}`,
+      object: 'chat.completion.chunk',
+      model: 'r17-net-model',
+      created: 1,
+      choices: [{ index: 0, delta, finish_reason: finish }],
+    }) +
+    '\n\n'
+  )
+}
+
+async function e75(): Promise<ScenarioResult> {
+  const ctx = await createEvalRetrySession((index, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    res.write(sseChunk(index, { role: 'assistant', content: '半途' }, null))
+    setTimeout(() => res.destroy(), 5)
+    return true
+  })
+  try {
+    await ctx.session.prompt('hello').catch(() => undefined)
+    return result('E75', 'SSE 半路断开', 'product-integration', [
+      { id: 'E75-bounded', passed: ctx.requests.length >= 1 && ctx.requests.length <= 3, detail: `requests=${ctx.requests.length}` },
+    ], ['真实 Pi SDK + 本地 HTTP Mock；不调用真实模型。'])
+  } finally {
+    ctx.cleanup()
+  }
+}
+
+async function e76(): Promise<ScenarioResult> {
+  const ctx = await createEvalRetrySession((index, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    if (index === 0) {
+      res.end(
+        sseChunk(
+          index,
+          {
+            role: 'assistant',
+            tool_calls: [
+              { index: 0, id: 'call_trunc', type: 'function', function: { name: 'echo_eval', arguments: '{"text":' } },
+            ],
+          },
+          'tool_calls',
+        ) + 'data: [DONE]\n\n',
+      )
+      return true
+    }
+    res.end(sseChunk(index, { role: 'assistant', content: 'invalid-tool-recovered' }, null) + sseChunk(index, {}, 'stop') + 'data: [DONE]\n\n')
+    return true
+  }, 'echo_eval')
+  try {
+    await ctx.session.prompt('hello').catch(() => undefined)
+    return result('E76', '不完整工具调用', 'product-integration', [
+      { id: 'E76-bounded', passed: ctx.requests.length >= 1 && ctx.requests.length <= 3, detail: `requests=${ctx.requests.length}` },
+      { id: 'E76-no-side-effect', passed: ctx.toolCalls.length === 0, detail: JSON.stringify(ctx.toolCalls) },
+    ], ['真实 Pi SDK + 本地 HTTP Mock；截断 JSON 参数不执行副作用工具。'])
+  } finally {
+    ctx.cleanup()
+  }
+}
+
+async function e77(): Promise<ScenarioResult> {
+  const ctx = await createEvalRetrySession((index, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    if (index === 0) {
+      res.end(
+        sseChunk(
+          index,
+          {
+            role: 'assistant',
+            tool_calls: [
+              { index: 0, id: 'call_ok', type: 'function', function: { name: 'echo_eval', arguments: '{"text":"side-effect"}' } },
+            ],
+          },
+          'tool_calls',
+        ) + 'data: [DONE]\n\n',
+      )
+      return true
+    }
+    res.write('data: {"id":"broken"')
+    setTimeout(() => res.destroy(), 5)
+    return true
+  }, 'echo_eval')
+  try {
+    await ctx.session.prompt('hello').catch(() => undefined)
+    return result('E77', '工具副作用后网络中断', 'product-integration', [
+      { id: 'E77-single-tool', passed: JSON.stringify(ctx.toolCalls) === JSON.stringify(['side-effect']), detail: JSON.stringify(ctx.toolCalls) },
+      { id: 'E77-bounded-requests', passed: ctx.requests.length >= 2 && ctx.requests.length <= 4, detail: `requests=${ctx.requests.length}` },
+    ], ['真实 Pi SDK + 本地 Mock：工具执行一次，网络重试不重放工具副作用。'])
+  } finally {
+    ctx.cleanup()
+  }
+}
+
+async function e78(): Promise<ScenarioResult> {
+  const dir = makeProject({ 'a.txt': 'v1\n' })
+  const file = join(dir, 'a.txt')
+  let fixed = false
+  const execute = async () =>
+    fixed
+      ? { ok: true, output: 'PASS' }
+      : { ok: false, output: `FAIL ${readFileSync(file, 'utf8').trim()} expected v2` }
+  const first = await runAutomaticVerification({
+    commands: ['check'],
+    isCancelled: () => false,
+    createSignal: () => new AbortController().signal,
+    execute,
+  })
+  writeFileSync(file, 'v2\n')
+  fixed = true
+  const second = await runAutomaticVerification({
+    commands: ['check'],
+    isCancelled: () => false,
+    createSignal: () => new AbortController().signal,
+    execute,
+  })
+  const outcome = summarizeTurnOutcome([
+    { name: 'bash', status: 'ok', input: { command: 'bun test' } },
+  ], { verification: second.verification, verificationConfigured: true, cwd: dir })
+  return result('E78', '自动验收失败后的纠错', 'product-mechanism', [
+    { id: 'E78-first-failed', passed: first.verification === 'failed', detail: first.verification },
+    { id: 'E78-fixed-file', passed: readFileSync(file, 'utf8') === 'v2\n', detail: readFileSync(file, 'utf8') },
+    { id: 'E78-second-passed', passed: second.verification === 'passed' && outcome.verification === 'passed', detail: `${second.verification}/${outcome.verification}` },
+  ])
+}
+
+async function e79(): Promise<ScenarioResult> {
+  const dir = makeProject({ 'shared.txt': 'base\n' })
+  const coordinator = new FileWriteCoordinator()
+  const a = fileToolsFor(dir, 'run-a', coordinator)
+  const b = fileToolsFor(dir, 'run-b', coordinator)
+  const file = join(dir, 'shared.txt')
+  await a.read('ra', { path: file }, undefined, undefined, { cwd: dir })
+  await b.read('rb', { path: file }, undefined, undefined, { cwd: dir })
+  await a.edit('ea', { path: file, edits: [{ oldText: 'base', newText: 'A' }] }, undefined, undefined, { cwd: dir })
+  const conflict = await expectFailure(b.edit('eb', { path: file, edits: [{ oldText: 'base', newText: 'B' }] }, undefined, undefined, { cwd: dir }))
+  const beforeRecover = readFileSync(file, 'utf8')
+  await b.read('rb2', { path: file }, undefined, undefined, { cwd: dir })
+  await expectLikeAsync(b.edit('eb2', { path: file, edits: [{ oldText: 'A', newText: 'A+B' }] }, undefined, undefined, { cwd: dir }))
+  return result('E79', '多 Agent 文件冲突保护', 'product-mechanism', [
+    { id: 'E79-conflict-detected', passed: conflict.includes('EDIT_TARGET_NOT_FOUND') && beforeRecover === 'A\n', detail: conflict.slice(0, 80) },
+    { id: 'E79-recover-after-refresh', passed: readFileSync(file, 'utf8') === 'A+B\n', detail: readFileSync(file, 'utf8') },
+  ])
+}
+
+async function e80(): Promise<ScenarioResult> {
+  const dir = makeProject({ 'src/app.ts': 'export const value = 1\n' })
+  const t = fileToolsFor(dir)
+  const file = join(dir, 'src/app.ts')
+  const failedEdit = await expectFailure(t.edit('e1', { path: file, edits: [{ oldText: 'value = 9', newText: 'value = 2' }] }, undefined, undefined, { cwd: dir }))
+  await t.read('r', { path: file }, undefined, undefined, { cwd: dir })
+  await expectLikeAsync(t.edit('e2', { path: file, edits: [{ oldText: 'value = 1', newText: 'value = 2' }] }, undefined, undefined, { cwd: dir }))
+  const check = spawnSync(process.execPath, ['-e', "if(!require('fs').readFileSync('src/app.ts','utf8').includes('value = 2'))process.exit(1)"], { cwd: dir })
+  const outcome = summarizeTurnOutcome([
+    { name: 'edit', status: 'error', input: { path: file, edits: [{ oldText: 'value = 9', newText: 'value = 2' }] }, output: failedEdit },
+    { name: 'read', status: 'ok', input: { path: file } },
+    { name: 'edit', status: 'ok', input: { path: file, edits: [{ oldText: 'value = 1', newText: 'value = 2' }] } },
+  ], { verification: check.status === 0 ? 'passed' : 'failed', verificationConfigured: true, cwd: dir })
+  const delivery = resolveTaskResult({
+    status: 'done',
+    outcome,
+    text: '已修改并通过验收',
+    changes: [{ path: file, added: 1, removed: 1 }],
+  })
+  return result('E80', '复杂多步骤任务最终交付完整性', 'product-mechanism', [
+    { id: 'E80-file-correct', passed: readFileSync(file, 'utf8') === 'export const value = 2\n', detail: readFileSync(file, 'utf8') },
+    { id: 'E80-recovered', passed: outcome.unresolvedFailures === 0 && outcome.verification === 'passed', detail: JSON.stringify(outcome) },
+    { id: 'E80-delivery', passed: delivery.succeeded && delivery.kind === 'completed' && delivery.verified, detail: `${delivery.kind}: ${delivery.reason}` },
+  ])
+}
+
 function modelBehaviorNotRun(): ScenarioResult[] {
   return [
     {
@@ -1887,6 +2606,7 @@ async function main(): Promise<void> {
     e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20, e21,
     e22, e23, e24, e25, e26, e27, e28, e29, e30, e31, e32, e33, e34, e35, e36, e37, e38, e39, e40,
     e41, e42, e43, e44, e45, e46, e47, e48, e49, e50, e51, e52, e53, e54, e55, e56, e57, e58, e59, e60,
+    e61, e62, e63, e64, e65, e66, e67, e68, e69, e70, e71, e72, e73, e74, e75, e76, e77, e78, e79, e80,
   ]
   const scenarios: ScenarioResult[] = []
   for (const run of runners) {
@@ -1940,7 +2660,7 @@ async function main(): Promise<void> {
   }
   writeFileSync(join(outDir, 'execution-reliability.json'), JSON.stringify(report, null, 2))
   const md = [
-    '# 执行可靠性与任务完成真实性专项评测（E1–E60，第十六轮）',
+    '# 执行可靠性与任务完成真实性专项评测（E1–E80，第十七轮）',
     '',
     `- 生成时间：${report.generatedAt}`,
     `- 模式：deterministic-offline（真实工具实现 + 产品机制；未调用真实模型）`,
@@ -1948,7 +2668,7 @@ async function main(): Promise<void> {
     `- 产品机制通过：${report.summary.productMechanismPassed}；真实 SDK 集成通过：${report.summary.productIntegrationPassed}；评测器准确性通过：${report.summary.evaluatorAccuracyPassed}；模型自主行为未运行：${report.summary.modelBehaviorNotRun}`,
     `- 真实模型能力：NOT RUN（未调用付费模型，不用 Mock 结果冒充）`,
     '',
-    '## 核心指标（E22–E40 确定性样本）',
+    '## 核心指标（E22–E40 确定性样本；E61–E80 工具可靠性专项指标见 round17/metrics-definition.md）',
     '',
     '| 指标 | 值 | 分子 / 分母口径 |',
     '| --- | --- | --- |',

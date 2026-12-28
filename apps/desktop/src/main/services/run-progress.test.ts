@@ -168,4 +168,33 @@ describe('运行进度与卡死诊断', () => {
     expect(tracker.diagnose('r1', 10_000)?.stalled).toBe(false)
     expect(tracker.diagnose('r1', 2000 + 121_000)?.stalledReason).toBe('retry-waiting-too-long')
   })
+
+  it('Pi 自动重试事件（run.retry）真实反映 retryCount 与阶段', () => {
+    const tracker = new RunProgressTracker()
+    tracker.observe(started(), 1000)
+    const retry = (
+      phase: 'start' | 'end',
+      attempt: number,
+      extra: Record<string, unknown> = {},
+    ): RuntimeEvent =>
+      ({
+        kind: 'event',
+        type: 'run.retry',
+        runId: 'r1',
+        sessionId: 's1',
+        phase,
+        attempt,
+        ...extra,
+      }) as RuntimeEvent
+    tracker.observe(retry('start', 1, { maxAttempts: 3, delayMs: 2000, errorMessage: '500' }), 2000)
+    expect(tracker.get('r1')).toMatchObject({ retryCount: 1, currentPhase: 'network-retrying' })
+    expect(tracker.diagnose('r1', 10_000)?.stalled).toBe(false)
+    tracker.observe(retry('end', 1, { success: true }), 2500)
+    expect(tracker.get('r1')?.currentPhase).toBe('waiting-first-token')
+    tracker.observe(retry('start', 2, { maxAttempts: 3, delayMs: 4000 }), 3000)
+    expect(tracker.get('r1')).toMatchObject({ retryCount: 2, currentPhase: 'network-retrying' })
+    tracker.observe(delta(), 3500)
+    expect(tracker.get('r1')?.currentPhase).toBe('model-streaming')
+    expect(tracker.get('r1')?.retryCount).toBe(2)
+  })
 })

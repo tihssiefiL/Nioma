@@ -9,7 +9,7 @@
  *
  * 不调用真实模型/不访问真实网络。
  */
-import { createServer, type Server } from 'node:http'
+import { createServer, type Server, type ServerResponse } from 'node:http'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -35,6 +35,10 @@ interface MockOptions {
   /** 按请求序号返回失败状态码；返回 undefined 表示成功。 */
   failStatus?: (index: number) => number | undefined
   delayMs?: number
+  /** 自定义响应（返回 true 表示已接管该请求）。 */
+  respond?: (index: number, res: ServerResponse) => boolean | Promise<boolean>
+  /** 通过自定义工具模拟真实工具执行链路。 */
+  tools?: Array<{ name: string }>
 }
 
 async function createRetrySession(options: MockOptions = {}) {
@@ -44,12 +48,35 @@ async function createRetrySession(options: MockOptions = {}) {
   mkdirSync(project, { recursive: true })
   mkdirSync(agentDir, { recursive: true })
   const requests: number[] = []
+  const toolCalls: string[] = []
+  const Type = await import('typebox')
+  const customTools = (options.tools ?? []).map((spec) =>
+    pi.defineTool({
+      name: spec.name,
+      label: spec.name,
+      description: 'r17 network fixture tool',
+      parameters: Type.Type.Object({ text: Type.Type.String() }),
+      async execute(_id, params) {
+        const input = params as { text?: string }
+        toolCalls.push(input.text ?? '')
+        return { content: [{ type: 'text' as const, text: `echo:${input.text ?? ''}` }], details: {} }
+      },
+    }),
+  )
   const server = createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
     req.on('end', () => {
       const index = requests.length
       requests.push(Date.now())
+      const handled = options.respond?.(index, res)
+      if (handled === true) return
+      if (handled && typeof (handled as Promise<boolean>).then === 'function') {
+        void (handled as Promise<boolean>).then((done) => {
+          if (!done) defaultRespond(index, res)
+        })
+        return
+      }
       const failure = options.failStatus?.(index)
       const send = () => {
         if (failure !== undefined) {
@@ -74,6 +101,30 @@ async function createRetrySession(options: MockOptions = {}) {
       else send()
     })
   })
+  function defaultRespond(index: number, res: ServerResponse): void {
+    const send = () => {
+      const failure = options.failStatus?.(index)
+      if (failure !== undefined) {
+        res.writeHead(failure, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: `mock http ${failure}` } }))
+        return
+      }
+      const chunk = (delta: Record<string, unknown>, finish: string | null) =>
+        'data: ' +
+        JSON.stringify({
+          id: `chatcmpl-r16-${index}`,
+          object: 'chat.completion.chunk',
+          model: MODEL_ID,
+          created: 1,
+          choices: [{ index: 0, delta, finish_reason: finish }],
+        }) +
+        '\n\n'
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.end(chunk({ role: 'assistant', content: 'retry-ok' }, null) + chunk({}, 'stop') + 'data: [DONE]\n\n')
+    }
+    if (options.delayMs) setTimeout(send, options.delayMs)
+    else send()
+  }
   const port = await new Promise<number>((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', () => {
@@ -133,15 +184,15 @@ async function createRetrySession(options: MockOptions = {}) {
     settingsManager,
     resourceLoader,
     cwd: project,
-    tools: [],
-    customTools: [],
+    tools: (options.tools ?? []).map((tool) => tool.name),
+    customTools,
   })
   const events: Array<Record<string, unknown>> = []
   created.session.subscribe((event) => {
     const record = event as unknown as Record<string, unknown>
     if (typeof record.type === 'string' && record.type.startsWith('auto_retry')) events.push(record)
   })
-  return { session: created.session, requests, events, server }
+  return { session: created.session, requests, events, server, toolCalls }
 }
 
 function assistantText(session: pi.AgentSession): string {
@@ -208,4 +259,161 @@ describe('网络异常与重试语义（Pi SDK 唯一重试层）', () => {
     expect(events.some((event) => event.type === 'auto_retry_start')).toBe(true)
     expect(requests.length).toBeLessThan(3)
   }, 20_000)
+
+  it('SSE 连接输出一半断开：请求有界且不伪造成成功', async () => {
+    const { session, requests } = await createRetrySession({
+      respond: (_index, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.write(
+          'data: ' +
+            JSON.stringify({
+              id: 'chatcmpl-half',
+              object: 'chat.completion.chunk',
+              model: MODEL_ID,
+              created: 1,
+              choices: [{ index: 0, delta: { role: 'assistant', content: '半途输出' }, finish_reason: null }],
+            }) +
+            '\n\n',
+        )
+        setTimeout(() => res.destroy(), 5)
+        return true
+      },
+    })
+    await session.prompt('hello').catch(() => undefined)
+    expect(requests.length).toBeGreaterThanOrEqual(1)
+    expect(requests.length).toBeLessThanOrEqual(3)
+    expect(assistantText(session)).not.toBe('retry-ok')
+  }, 20_000)
+
+  it('HTTP 200 但没有有效响应：不崩溃且有界重试', async () => {
+    const { session, requests } = await createRetrySession({
+      respond: (_index, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end('')
+        return true
+      },
+    })
+    await session.prompt('hello').catch(() => undefined)
+    expect(requests.length).toBeGreaterThanOrEqual(1)
+    expect(requests.length).toBeLessThanOrEqual(3)
+    expect(assistantText(session)).toBe('')
+  }, 20_000)
+
+  it('模型返回空内容：不崩溃、不虚构回复，也不额外重试', async () => {
+    const { session, requests, events } = await createRetrySession({
+      respond: (_index, res) => {
+        const chunk = (delta: Record<string, unknown>, finish: string | null) =>
+          'data: ' +
+          JSON.stringify({
+            id: 'chatcmpl-empty',
+            object: 'chat.completion.chunk',
+            model: MODEL_ID,
+            created: 1,
+            choices: [{ index: 0, delta, finish_reason: finish }],
+          }) +
+          '\n\n'
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.end(chunk({ role: 'assistant' }, null) + chunk({}, 'stop') + 'data: [DONE]\n\n')
+        return true
+      },
+    })
+    await session.prompt('hello')
+    expect(requests).toHaveLength(1)
+    expect(assistantText(session)).toBe('')
+    expect(events.some((event) => event.type === 'auto_retry_start')).toBe(false)
+  }, 20_000)
+
+  it('工具调用参数不完整 / 流式 JSON 截断：不执行副作用工具、有界失败', async () => {
+    const { session, requests, toolCalls } = await createRetrySession({
+      tools: [{ name: 'echo_marker' }],
+      respond: (index, res) => {
+        const chunk = (delta: Record<string, unknown>, finish: string | null) =>
+          'data: ' +
+          JSON.stringify({
+            id: `chatcmpl-trunc-${index}`,
+            object: 'chat.completion.chunk',
+            model: MODEL_ID,
+            created: 1,
+            choices: [{ index: 0, delta, finish_reason: finish }],
+          }) +
+          '\n\n'
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        if (index === 0) {
+          res.end(
+            chunk(
+              {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_trunc',
+                    type: 'function',
+                    function: { name: 'echo_marker', arguments: '{"text":' },
+                  },
+                ],
+              },
+              'tool_calls',
+            ) + 'data: [DONE]\n\n',
+          )
+          return true
+        }
+        // 截断的工具调用不能被当成正常参数执行；后续模型收到错误后回到文本回复。
+        res.end(chunk({ role: 'assistant', content: 'invalid-tool-recovered' }, null) + chunk({}, 'stop') + 'data: [DONE]\n\n')
+        return true
+      },
+    })
+    await session.prompt('hello').catch(() => undefined)
+    expect(requests.length).toBeGreaterThanOrEqual(1)
+    expect(requests.length).toBeLessThanOrEqual(3)
+    expect(toolCalls).toHaveLength(0)
+    expect(assistantText(session)).not.toContain('echo:')
+  }, 20_000)
+
+  it('工具已经执行后网络断开：工具副作用只执行一次，不自动重放', async () => {
+    const validToolChunk = (index: number) =>
+      'data: ' +
+      JSON.stringify({
+        id: `chatcmpl-tool-${index}`,
+        object: 'chat.completion.chunk',
+        model: MODEL_ID,
+        created: 1,
+        choices: [
+          {
+            index: 0,
+            delta: {
+              role: 'assistant',
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_ok',
+                  type: 'function',
+                  function: { name: 'echo_marker', arguments: '{"text":"side-effect"}' },
+                },
+              ],
+            },
+            finish_reason: 'tool_calls',
+          },
+        ],
+      }) +
+      '\n\n'
+    const { session, requests, toolCalls } = await createRetrySession({
+      tools: [{ name: 'echo_marker' }],
+      respond: (index, res) => {
+        if (index === 0) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.end(validToolChunk(index) + 'data: [DONE]\n\n')
+          return true
+        }
+        // 工具已执行后，后续模型请求连接被断开。
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.write('data: {"id":"broken"')
+        setTimeout(() => res.destroy(), 5)
+        return true
+      },
+    })
+    await session.prompt('hello').catch(() => undefined)
+    expect(toolCalls).toEqual(['side-effect'])
+    expect(requests.length).toBeGreaterThanOrEqual(2)
+    expect(requests.length).toBeLessThanOrEqual(4)
+  }, 25_000)
 })

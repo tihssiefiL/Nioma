@@ -6,6 +6,7 @@ import type { BashGovernance } from '../main/services/granted-bash'
 import { currentWindowsShell } from '../main/services/windows-agent-shell'
 import { UiPrefsStore } from '../main/services/ui-prefs-store'
 import { randomUUID } from 'node:crypto'
+import { existsSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createEncryptedFileStorage } from '../main/storage/protected-file-storage'
 import {
@@ -59,11 +60,33 @@ import { compactToolInput, extractText, summarizeToolResult } from '../main/serv
 import { deriveToolExecutionFacts } from '../main/services/tool-execution-facts'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
+import { recoveryHintText } from '../main/services/tool-recovery'
 import { summarizeTurnOutcome } from '../main/services/completion-outcome'
 import { collectEvidenceProbePaths, createAuthorizedEvidenceSnapshot } from '../main/services/file-evidence'
 import { createFileCoordination } from '../main/services/file-coordination'
 import { runAutomaticVerification, type VerificationOutcome } from '../main/services/turn-verification'
 import { assertToolCoverage, buildToolAllowlist } from '../main/services/tool-catalog'
+
+/**
+ * 仅隔离测试（非打包 + 隔离 NIOMA_HOME + 显式环境变量）启用的确定性暂停钩子：
+ * 用于真实 Electron 进程故障验收 R3/R7/R11。生产环境恒为 false，不改变工具行为。
+ */
+function crashFixtureHookEnabled(): boolean {
+  return (
+    process.env.NIOMA_E2E_RUNTIME_CRASH_HOOK === '1' &&
+    typeof process.env.NIOMA_HOME === 'string' &&
+    process.env.NIOMA_HOME.length > 0
+  )
+}
+
+function pauseForCrashFixture(markerPath: string): Promise<never> {
+  try {
+    writeFileSync(markerPath, 'paused', 'utf8')
+  } catch {
+    // 标记文件写入失败时仍然保持暂停，由超时/进程终止收尾。
+  }
+  return new Promise<never>(() => undefined)
+}
 import {
   classifyRunOutcome,
   collectFinalText,
@@ -1402,6 +1425,46 @@ async function runAgent(
       generalSession,
       extension => {
         extension.on('context', event => ({ messages: loop.context(event.messages) }))
+        // 稳定工具失败语义（第十七轮 P0）：参数校验失败、工具名不存在等在 Pi 进入
+        // 工具 execute 前就返回的错误绕过 custom tool guard，这里在 tool_result 统一
+        // 追回简洁结构化恢复建议（已有 [恢复建议] 的不重复追加）。
+        extension.on('tool_result', (event) => {
+          if (!event.isError) return undefined
+          try {
+            const text = extractText(event.content ?? [])
+            if (text.includes('[恢复建议]')) return undefined
+            const hint = recoveryHintText(event.toolName, text)
+            return { content: [...(event.content ?? []), { type: 'text' as const, text: hint }] }
+          } catch {
+            return undefined
+          }
+        })
+        // 参数校验失败/工具名不存在等 Pi 在进入工具 execute 前直接返回的错误不经过
+        // afterToolCall，这里在最终 toolResult 消息写入上下文前补充简洁恢复建议，
+        // 保证模型收到可执行错误语义（已有 [恢复建议] 的不重复追加）。
+        extension.on('message_end', (event) => {
+          const message = event.message as unknown as {
+            role?: string
+            isError?: boolean
+            toolName?: string
+            content?: unknown
+          }
+          if (message?.role !== 'toolResult' || message.isError !== true) return undefined
+          try {
+            const content = Array.isArray(message.content) ? message.content : []
+            const text = extractText(content as never)
+            if (text.includes('[恢复建议]')) return undefined
+            const hint = recoveryHintText(message.toolName ?? '', text)
+            return {
+              message: {
+                ...(message as object),
+                content: [...content, { type: 'text' as const, text: hint }],
+              } as never,
+            }
+          } catch {
+            return undefined
+          }
+        })
         if (!timeline) return
         extension.on('before_agent_start', event => {
           try {
@@ -1455,18 +1518,39 @@ async function runAgent(
       turnContextChars: turnParts.context.reduce((sum, part) => sum + part.text.length, 0),
     })
 
-    const customTools = applyToolPipeline(effectiveTools, {
-      spillRoot,
-      ...(spillWriter ? { spillWriter } : {}),
-      planApproval: options.planApproval === true,
-      approvedPlan: () => approvedPlanId,
-      guard: createToolGuard(
-        effectiveTools.some(tool => tool.name === 'task_set_status') &&
-        effectiveTools.some(tool => tool.name === 'task_list')
-          ? options.context?.tasks ?? []
-          : undefined,
-      ),
-    })
+    const customTools = (() => {
+      const piped = applyToolPipeline(effectiveTools, {
+        spillRoot,
+        ...(spillWriter ? { spillWriter } : {}),
+        planApproval: options.planApproval === true,
+        approvedPlan: () => approvedPlanId,
+        guard: createToolGuard(
+          effectiveTools.some(tool => tool.name === 'task_set_status') &&
+          effectiveTools.some(tool => tool.name === 'task_list')
+            ? options.context?.tasks ?? []
+            : undefined,
+        ),
+      })
+      if (!crashFixtureHookEnabled()) return piped
+      // R3：模型已返回 tool_calls、具体工具尚未执行前的确定性暂停点（仅隔离测试）。
+      // 命中测试夹具标记时写入暂停标记并保持挂起，不产生任何工具副作用。
+      const markerRoot = options.grants[0]?.root ?? '.'
+      return piped.map((tool): ToolDefinition => ({
+        ...tool,
+        async execute(toolCallId, args, signal, onUpdate, ctx) {
+          let argsText = ''
+          try {
+            argsText = JSON.stringify(args ?? {})
+          } catch {
+            argsText = ''
+          }
+          if (argsText.includes('R16_TOOL_PREP_PAUSE')) {
+            return pauseForCrashFixture(join(markerRoot, '.nioma-r17-tool-prep-paused'))
+          }
+          return tool.execute(toolCallId, args, signal, onUpdate, ctx)
+        },
+      }))
+    })()
     const created = await createAgentSession({
       model,
       modelRuntime,
@@ -1708,6 +1792,18 @@ async function runAgent(
           },
           Date.now(),
         )
+        // 把 Pi SDK 的自动重试桥接为主进程运行进度事件（不引入第二套重试）。
+        emit({
+          kind: 'event',
+          type: 'run.retry',
+          runId,
+          sessionId,
+          phase: 'start',
+          attempt: event.attempt,
+          maxAttempts: event.maxAttempts,
+          delayMs: event.delayMs,
+          errorMessage: event.errorMessage,
+        })
       }
       if (event.type === 'auto_retry_end') {
         timeline?.retryEnd(
@@ -1718,6 +1814,16 @@ async function runAgent(
           },
           Date.now(),
         )
+        emit({
+          kind: 'event',
+          type: 'run.retry',
+          runId,
+          sessionId,
+          phase: 'end',
+          attempt: event.attempt,
+          success: event.success,
+          ...(event.finalError ? { finalError: event.finalError } : {}),
+        })
       }
 
       if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
@@ -1780,12 +1886,18 @@ async function runAgent(
         const producedFile = readProducedFile(event.result)
         // 第五轮 P1：命令类工具的可信结构化执行事实（退出码 / 超时 / 取消）。
         const execution = deriveToolExecutionFacts(event.toolName, event.result)
+        const rawOutput = summarizeToolResult(event.result)
+        // 稳定失败语义同样进入步骤输出（校验错误绕过 guard 时也带结构化恢复建议）。
+        const annotatedOutput =
+          event.isError && !rawOutput.includes('[恢复建议]')
+            ? `${rawOutput}${recoveryHintText(event.toolName, rawOutput)}`
+            : rawOutput
         const step: ToolStep = {
           id: event.toolCallId,
           name: event.toolName,
           input: previous?.input ?? compactToolInput(event.toolName, undefined),
           status: event.isError ? 'error' : 'ok',
-          output: summarizeToolResult(event.result),
+          output: annotatedOutput,
           durationMs: event.durationMs,
           ...(producedFile ? { file: producedFile } : {}),
           ...(execution ? { execution } : {}),
@@ -1900,7 +2012,9 @@ async function runAgent(
       ((options.interactive === true && changes.length > 0) ||
         (options.interactive !== true && configuredVerification))
     if (active && shouldRunVerification) {
-      const bash = customTools.find(tool => tool.name === 'bash')
+      // 自动验收是宿主发起的真实验收：使用未经模型重复/无进展治理包装的原始
+      // bash 工具，避免模型此前重复过同一命令导致验收被“无进展短路”跳过。
+      const bash = effectiveTools.find(tool => tool.name === 'bash')
       active.verification = new AbortController()
       const pendingSteps = new Map<string, ToolStep>()
       const verification = await runAutomaticVerification({
@@ -1926,6 +2040,26 @@ async function runAgent(
           })
         },
         execute: async (command, signal, id) => {
+          if (crashFixtureHookEnabled() && command.includes('R16_VERIFY_PAUSE')) {
+            // R7：自动验收阶段确定性暂停（受控本地验收夹具；此处不调用真实 Bash
+            // 执行命令，只保持挂起供外部故障注入终止 utilityProcess）。
+            return pauseForCrashFixture(join(options.grants[0]?.root ?? '.', '.nioma-r17-verification-paused'))
+          }
+          if (crashFixtureHookEnabled() && command.startsWith('R17_VERIFY_FIXTURE:')) {
+            // 受控本地验收测试夹具（仅隔离测试模式）：不调用真实 Bash/sandbox，
+            // 按文件内容判断通过/失败，验证验收编排与运行状态一致性。
+            const [, relPath = '', expected = ''] = command.split(':')
+            try {
+              const content = (await import('node:fs')).readFileSync(
+                join(options.grants[0]?.root ?? '.', relPath),
+                'utf8',
+              )
+              const ok = content.includes(expected)
+              return { ok, output: ok ? `FIXTURE PASS (${relPath})` : `FIXTURE FAIL (${relPath})` }
+            } catch (error) {
+              return { ok: false, output: `FIXTURE ERROR: ${error instanceof Error ? error.message : String(error)}` }
+            }
+          }
           if (!bash) throw new Error('当前会话未授权命令工具')
           const result = await bash.execute(id, { command } as never, signal, undefined, undefined as never)
           const output = summarizeToolResult(result)
@@ -2130,6 +2264,10 @@ async function compactSession(payload: {
     const pi = await import('@earendil-works/pi-coding-agent')
     const { createAgentSession } = pi
     const cwd = payload.cwd ?? '.'
+    if (crashFixtureHookEnabled() && existsSync(join(cwd, '.nioma-r17-compact-pause-armed'))) {
+      // R11：上下文压缩窗口确定性暂停（隔离测试夹具，不执行真实压缩/模型调用）。
+      await pauseForCrashFixture(join(cwd, '.nioma-r17-compaction-paused'))
+    }
     // 加密实验模式：从加密记录恢复到内存会话，压缩成功后再增量回写；明文模式沿用文件会话
     compactTranscript = openPiTranscriptForCompact({ pi, sessionId, cwd })
     if (!compactTranscript) {

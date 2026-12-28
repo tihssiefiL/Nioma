@@ -434,6 +434,23 @@ export type RuntimeEvent =
     }
   | {
       kind: 'event'
+      /**
+       * 模型请求的自动重试（由 Pi SDK 的 auto_retry_start / auto_retry_end 桥接）。
+       * 只用于运行进度诊断，不引入第二套重试，也不自动重放已执行的工具。
+       */
+      type: 'run.retry'
+      runId: string
+      sessionId: string
+      phase: 'start' | 'end'
+      attempt: number
+      maxAttempts?: number
+      delayMs?: number
+      success?: boolean
+      errorMessage?: string
+      finalError?: string
+    }
+  | {
+      kind: 'event'
       type: 'context.compacting'
       runId: string
       sessionId: string

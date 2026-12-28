@@ -701,3 +701,118 @@ describe('用户拒绝授权后的同一轮重复请求治理（第十五轮）'
     expect(executions).toBe(2)
   })
 })
+
+describe('第十七轮：无进展循环治理与合理重试区分', () => {
+  it('同一只读调用连续返回相同结果时，有界阻断后续重复执行', async () => {
+    const guard = createToolGuard()
+    let executions = 0
+    const base = fakeTool('read', 'same content')
+    const guarded = guard({
+      ...base,
+      execute: async (...args: Parameters<ToolDefinition['execute']>) => {
+        executions += 1
+        return base.execute(...args)
+      },
+    })
+    for (let i = 0; i < REPEAT_LIMIT; i += 1) {
+      const result = await call(guarded, `r${i}`, { path: 'a.txt' })
+      expect(extractText(result.content)).toContain('same content')
+    }
+    expect(executions).toBe(REPEAT_LIMIT)
+    const blocked = await call(guarded, 'r-next', { path: 'a.txt' })
+    expect(executions).toBe(REPEAT_LIMIT)
+    expect(extractText(blocked.content)).toContain('已跳过重复执行')
+    expect(extractText(blocked.content)).toContain('无状态变化')
+  })
+
+  it('大文件分页读取（参数变化）不会被无进展治理阻断', async () => {
+    const guard = createToolGuard()
+    let executions = 0
+    const guarded = guard({
+      ...fakeTool('read', ''),
+      execute: async (_id, args) => {
+        executions += 1
+        const offset = (args as { offset?: number }).offset ?? 0
+        return {
+          content: [{ type: 'text' as const, text: `chunk-${offset}` }],
+          details: { offset },
+        }
+      },
+    })
+    for (let i = 0; i < 5; i += 1) {
+      const offset = i * 100
+      const result = await call(guarded, `p${offset}`, { path: 'big.txt', offset })
+      expect(extractText(result.content)).toBe(`chunk-${offset}`)
+    }
+    expect(executions).toBe(5)
+  })
+
+  it('合理验收循环（失败→修改→重试成功）不会被误阻断', async () => {
+    const guard = createToolGuard()
+    let testRuns = 0
+    const bash = guard({
+      ...fakeTool('bash', ''),
+      execute: async () => {
+        testRuns += 1
+        const ok = testRuns >= 3
+        return {
+          content: [{ type: 'text' as const, text: ok ? 'PASS' : 'FAIL src/a.test.ts' }],
+          details: { run: testRuns },
+          ...(ok ? {} : { isError: true as const }),
+        }
+      },
+    })
+    const edit = guard({
+      ...fakeTool('edit', 'updated'),
+      execute: async () => ({
+        content: [{ type: 'text' as const, text: 'updated' }],
+        details: {},
+      }),
+    })
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      const result = await call(bash, `test-${cycle}`, { command: 'bun test' })
+      if (cycle < 2) {
+        expect(extractText(result.content)).toContain('FAIL')
+        await call(edit, `edit-${cycle}`, { path: 'a.ts', edits: [{ oldText: `v${cycle}`, newText: `v${cycle + 1}` }] })
+      } else {
+        expect(extractText(result.content)).toBe('PASS')
+      }
+    }
+    expect(testRuns).toBe(3)
+  })
+
+  it('有副作用的写工具相同参数重复成功：第二次即跳过以避免重复副作用', async () => {
+    const guard = createToolGuard()
+    let executions = 0
+    const guarded = guard({
+      ...fakeTool('write', ''),
+      execute: async () => {
+        executions += 1
+        return { content: [{ type: 'text' as const, text: 'written' }], details: {} }
+      },
+    })
+    await call(guarded, 'w1', { path: 'a.txt', content: 'x' })
+    const second = await call(guarded, 'w2', { path: 'a.txt', content: 'x' })
+    expect(executions).toBe(1)
+    expect(extractText(second.content)).toContain('避免重复副作用')
+  })
+
+  it('相同参数不同键顺序被归一为同一调用，重复无进展同样被阻断', async () => {
+    const guard = createToolGuard()
+    let executions = 0
+    const base = fakeTool('read', 'same')
+    const guarded = guard({
+      ...base,
+      execute: async (...args: Parameters<ToolDefinition['execute']>) => {
+        executions += 1
+        return base.execute(...args)
+      },
+    })
+    await call(guarded, 'a', { path: 'a.txt', offset: 1 })
+    await call(guarded, 'b', { offset: 1, path: 'a.txt' })
+    await call(guarded, 'c', { path: 'a.txt', offset: 1 })
+    const fourth = await call(guarded, 'd', { offset: 1, path: 'a.txt' })
+    expect(executions).toBe(REPEAT_LIMIT)
+    expect(extractText(fourth.content)).toContain('已跳过重复执行')
+  })
+})

@@ -223,6 +223,9 @@ describe('F1–F10 终态结算故障注入', () => {
     expect(first.notify).toBe(true)
     expect(first.status).toBe('pending-recovery')
     expect(first.failedCritical).toContain(SETTLEMENT_STEP_IDS.sessionLog)
+    // 历史未持久化前不得释放后续自动派发（turnQueue 被依赖阻塞，不能执行）。
+    expect(h.completed.turnQueue ?? 0).toBe(0)
+    expect(h.attempts.turnQueue ?? 0).toBe(0)
     expect(h.completed.scheduler).toBe(1)
     expect(h.completed.usage).toBe(1)
     expect(h.completed.worker).toBe(1)

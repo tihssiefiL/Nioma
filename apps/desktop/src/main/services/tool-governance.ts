@@ -118,6 +118,15 @@ export function withSpill(
  */
 export const TASK_REMINDER_INTERVAL = 12
 
+/** 递归按键排序的稳定序列化：同样参数的不同键顺序视为同一调用。 */
+function stableArgsKey(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'undefined'
+  if (Array.isArray(value)) return `[${value.map((item) => stableArgsKey(item)).join(',')}]`
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record).sort()
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableArgsKey(record[key])}`).join(',')}}`
+}
+
 export function createToolGuard(
   tasks?: readonly { id: string; status: string }[],
 ): (tool: ToolDefinition) => ToolDefinition {
@@ -143,7 +152,7 @@ export function createToolGuard(
 
   return (tool) => {
     const execute: Execute = async (toolCallId, args, signal, onUpdate, ctx) => {
-      const key = `${tool.name}:${JSON.stringify(args ?? {})}`
+      const key = `${tool.name}:${stableArgsKey(args ?? {})}`
       const mutating = tool.name === 'edit' || tool.name === 'write'
 
       const denied = deniedOutcomes.get(key)
@@ -173,6 +182,22 @@ export function createToolGuard(
         return appendContent(
           lastSucceededResult,
           `\n\n[系统提醒] ${tool.name} 已以相同参数成功执行过一次，已跳过重复执行以避免重复副作用；如需再次修改，请先读取文件最新内容。`,
+        )
+      }
+      // 3) 无进展保护：同一（只读/无变化）调用连续多次返回完全相同结果时，
+      // 后续重复直接短路返回上一份结果并提醒换方法。参数变化（分页 offset、
+      // 批量文件）或中间发生任何其它工具调用都会重置，不会误伤合理分批操作。
+      if (
+        !mutating &&
+        lastCallKey === key &&
+        lastSucceededKey === key &&
+        lastSucceededResult &&
+        repeats >= REPEAT_LIMIT
+      ) {
+        repeats += 1
+        return appendContent(
+          lastSucceededResult,
+          `\n\n[系统提醒] 工具 ${tool.name} 已连续重复调用 ${repeats} 次（参数相同）且返回相同结果、无状态变化，已跳过重复执行；请基于已有结果继续或换一种方法。`,
         )
       }
 
@@ -209,13 +234,8 @@ export function createToolGuard(
       } else {
         consecutiveFailures = 0
         lastFailedOutcome = null
-        if (mutating) {
-          lastSucceededKey = key
-          lastSucceededResult = result
-        } else {
-          lastSucceededKey = null
-          lastSucceededResult = null
-        }
+        lastSucceededKey = key
+        lastSucceededResult = result
       }
       lastCallKey = key
 
