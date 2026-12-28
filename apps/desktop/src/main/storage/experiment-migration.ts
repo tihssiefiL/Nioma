@@ -25,11 +25,12 @@ import {
   statfsSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute as isAbsolutePath, join, relative, resolve, sep } from 'node:path'
 import type { AnalysisState } from '@nioma/protocol'
 import { createEncryptedExperimentStorage } from './encrypted-experiment.ts'
 import {
   createInitialStorageState,
+  detectEncryptedData,
   readStorageState,
 } from './prototype/storage-state.ts'
 import { FileKeyProvider, MockSystemKeyring } from './prototype/key-provider.ts'
@@ -51,6 +52,11 @@ import {
   type OwnershipScope,
   type TransactionOwnershipManifest,
 } from './transaction-owned-cleanup.ts'
+import {
+  installWriteObserver,
+  notifyWriteCommitted,
+  pauseWriteObservation,
+} from './transaction-write-observer.ts'
 
 const MIGRATION_FORMAT = 'nioma-experiment-migration'
 const MIGRATION_VERSION = 1
@@ -182,6 +188,19 @@ export interface ExperimentMigrationOptions {
   }) => void
   /** 测试/运维：跳过备份创建（仅用于已明确提供有效备份且校验通过的恢复流程）。 */
   existingBackupFile?: boolean
+  /**
+   * 仅隔离测试使用的故障/时序注入钩子（不改变正常业务路径）。
+   * - beforeOwnershipPersist：在归属清单持久化前触发（模拟持久化失败/崩溃）；
+   * - afterFileWriteBeforeOwnership：文件已落盘、归属记录尚未提交时触发（崩溃窗口注入）。
+   */
+  testHooks?: MigrationTestHooks
+}
+
+export interface MigrationTestHooks {
+  beforeOwnershipPersist?: (info: { attempt: number }) => void
+  afterFileWriteBeforeOwnership?: (info: { rel: string }) => void
+  /** 目标加密存储完成初始化（copying 阶段开始）后触发；仅隔离测试用于确定性时序注入。 */
+  afterTargetInitialized?: () => void | Promise<void>
 }
 
 export interface MigrationPreflightResult {
@@ -217,6 +236,7 @@ function writeJsonAtomic(path: string, value: unknown): void {
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
   writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
   renameSync(tmp, path)
+  notifyWriteCommitted(path)
 }
 
 function readJsonFile<T>(path: string): T | null {
@@ -507,86 +527,6 @@ function buildOwnershipScopes(): OwnershipScope[] {
   return scopes
 }
 
-/** 目标加密根下的文件归属快照（只记录普通文件/目录；符号链接不入清单）。 */
-function collectTargetOwnershipEntries(
-  targetRoot: string,
-  previous: Map<string, OwnershipEntry>,
-  options: { verified: boolean; at: number },
-): OwnershipEntry[] {
-  const out: OwnershipEntry[] = []
-  if (!existsSync(targetRoot)) return out
-  const walk = (absDir: string, relDir: string): void => {
-    let names: string[]
-    try {
-      names = readdirSync(absDir).sort()
-    } catch {
-      return
-    }
-    for (const name of names) {
-      const abs = join(absDir, name)
-      const rel = relDir ? `${relDir}/${name}` : name
-      let st
-      try {
-        st = lstatSync(abs)
-      } catch {
-        continue
-      }
-      if (st.isSymbolicLink()) continue
-      if (st.isDirectory()) {
-        out.push({
-          root: 'target',
-          rel,
-          kind: 'directory',
-          category: 'control',
-          mutable: true,
-          migrated: true,
-          verified: true,
-          recordedAt: previous.get(rel)?.recordedAt ?? options.at,
-        })
-        walk(abs, rel)
-        continue
-      }
-      if (!st.isFile()) continue
-      if (isTargetControlFile(rel)) {
-        out.push({
-          root: 'target',
-          rel,
-          kind: 'file',
-          category: 'control',
-          mutable: true,
-          migrated: true,
-          bytes: st.size,
-          recordedAt: previous.get(rel)?.recordedAt ?? options.at,
-        })
-        continue
-      }
-      let fp
-      try {
-        fp = fingerprintFile(abs)
-      } catch {
-        fp = null
-      }
-      if (!fp) continue
-      const prev = previous.get(rel)
-      const prevVerified = prev?.kind === 'file' && prev.sha256 === fp.sha256 && prev.verified === true
-      out.push({
-        root: 'target',
-        rel,
-        kind: 'file',
-        category: 'migrated-data',
-        bytes: fp.bytes,
-        sha256: fp.sha256,
-        identity: fp.identity,
-        migrated: true,
-        verified: options.verified || prevVerified,
-        recordedAt: prev?.recordedAt ?? options.at,
-      })
-    }
-  }
-  walk(targetRoot, '')
-  return out
-}
-
 export function migrationReportPath(configDir: string): string {
   return join(configDir, STATE_DIR_NAME, REPORT_FILE)
 }
@@ -633,6 +573,21 @@ function detectTargetState(configDir: string): {
   }
   if (report?.state === 'rolled-back' && !occupied) {
     return { mode: 'plaintext', targetOccupied: false, resumable: false }
+  }
+  // 部分回滚后目标目录可能只残留无法确认归属的无关文件（无任何已知加密数据/
+  // 初始化状态/密钥）：允许在这些文件原样保留的前提下重新发起完整迁移。
+  if (report?.state === 'rollback-partial') {
+    const state = readStorageState(rootDir)
+    const signals = detectEncryptedData(rootDir)
+    if (state.kind === 'absent' && !signals.any) {
+      return { mode: 'plaintext', targetOccupied: occupied, resumable: false }
+    }
+    return {
+      mode: 'blocked',
+      targetOccupied: occupied,
+      resumable: false,
+      reason: '部分回滚后仍存在未确认归属的加密数据残留，需人工处理后再迁移',
+    }
   }
   if (stateInfo.kind === 'ok' && report?.state === 'completed') {
     return { mode: 'encrypted', targetOccupied: true, resumable: false }
@@ -744,7 +699,9 @@ async function yieldLoop(): Promise<void> {
 }
 
 function assertNotCancelled(cancel: MigrationCancelToken | undefined): void {
-  if (cancel?.isCancelled()) {
+  // 取消令牌属于外部回调：其内部产生的写入不属于本事务，暂停写入观察。
+  const cancelled = cancel ? pauseWriteObservation(() => cancel.isCancelled()) : false
+  if (cancelled) {
     throw new ExperimentMigrationError('USER_CANCELLED', '迁移已被用户取消，源数据保持不变')
   }
 }
@@ -828,7 +785,19 @@ export async function runExperimentMigration(
 
   const startedAt = resuming && existingReport ? existingReport.startedAt : now()
   const migrationId = resuming && existingReport ? existingReport.migrationId : randomUUID().slice(0, 12)
-  const provider = createMigrationProvider(options.testRootKeyHex, targetRoot)
+  // 密钥提供器首次初始化会写出 keys/<instance>.json：先捕获这些真实写入，
+  // 待归属清单就绪后按「实际写入」登记（仍不是目录扫描认领）。
+  const preProviderWrites: string[] = []
+  const stopPreObserver = installWriteObserver((abs) => preProviderWrites.push(abs))
+  let provider: FileKeyProvider
+  let providerInstanceId: string
+  try {
+    provider = createMigrationProvider(options.testRootKeyHex, targetRoot)
+    // 触发实例标识延迟初始化（首次会写出 keys/<namespace>-instance.json）。
+    providerInstanceId = provider.instanceId
+  } finally {
+    stopPreObserver()
+  }
   const existingManifestRead = readOwnershipManifest(configDir)
   if (existingManifestRead.kind === 'corrupt' && (resuming || existsSync(targetRoot))) {
     try {
@@ -845,7 +814,7 @@ export async function runExperimentMigration(
     resuming &&
     existingManifestRead.kind === 'ok' &&
     existingManifestRead.manifest.transactionId === migrationId &&
-    existingManifestRead.manifest.installationId === provider.instanceId &&
+    existingManifestRead.manifest.installationId === providerInstanceId &&
     resolve(existingManifestRead.manifest.sourceRoot) === configDir &&
     resolve(existingManifestRead.manifest.targetRoot) === resolve(targetRoot)
       ? existingManifestRead.manifest
@@ -856,8 +825,9 @@ export async function runExperimentMigration(
         format: OWNERSHIP_MANIFEST_FORMAT,
         version: OWNERSHIP_MANIFEST_VERSION,
         transactionId: migrationId,
-        installationId: provider.instanceId,
+        installationId: providerInstanceId,
         storageGeneration: null,
+        provenance: 'write-registered',
         operation: 'plaintext-to-encrypted-migration',
         sourceRoot: configDir,
         targetRoot,
@@ -866,33 +836,171 @@ export async function runExperimentMigration(
         scopes: buildOwnershipScopes(),
         entries: [],
       }
+  // 第二十八轮：目标文件归属只来自可信实际写入（写入观察器），不再做目录扫描认领。
+  const targetRootAbs = resolve(targetRoot)
+  const targetEntries = new Map<string, OwnershipEntry>()
+  for (const entry of ownershipManifest.entries) {
+    if (entry.root === 'target') targetEntries.set(entry.rel, entry)
+  }
+  const combineTargetEntries = (): void => {
+    ownershipManifest.entries = [
+      ...ownershipManifest.entries.filter((entry) => entry.root !== 'target'),
+      ...[...targetEntries.values()].sort((a, b) => a.rel.localeCompare(b.rel)),
+    ]
+  }
+  let ownershipPersistAttempts = 0
   const persistOwnershipManifest = (): void => {
+    ownershipPersistAttempts += 1
+    options.testHooks?.beforeOwnershipPersist?.({ attempt: ownershipPersistAttempts })
     ownershipManifest.updatedAt = now()
     writeOwnershipManifest(configDir, ownershipManifest)
   }
-  /** 刷新目标加密根的文件归属（只记录当前实际存在的普通文件/目录）。 */
-  const refreshTargetOwnership = (options2: { verified: boolean }): void => {
-    const previous = new Map<string, OwnershipEntry>()
-    for (const entry of ownershipManifest.entries) {
-      if (entry.root === 'target') previous.set(entry.rel, entry)
+  const recordOwnedTargetPath = (absPath: string): void => {
+    const abs = resolve(absPath)
+    const rel = relative(targetRootAbs, abs).split(sep).join('/')
+    if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || isAbsolutePath(rel)) return
+    // 根及每一级路径必须是真实目录/普通文件，含符号链接一律不认领。
+    const segments = rel.split('/')
+    let current = targetRootAbs
+    let kind: 'file' | 'directory' = 'file'
+    for (let i = 0; i < segments.length; i += 1) {
+      current = join(current, segments[i]!)
+      let st
+      try {
+        st = lstatSync(current)
+      } catch {
+        return
+      }
+      if (st.isSymbolicLink()) return
+      const isLast = i === segments.length - 1
+      if (isLast) {
+        if (st.isFile()) kind = 'file'
+        else if (st.isDirectory()) kind = 'directory'
+        else return
+      } else if (!st.isDirectory()) {
+        return
+      }
     }
-    const entries = collectTargetOwnershipEntries(targetRoot, previous, {
-      verified: options2.verified,
-      at: now(),
-    })
-    ownershipManifest.entries = [
-      ...ownershipManifest.entries.filter((entry) => entry.root !== 'target'),
-      ...entries,
-    ]
+    if (kind === 'file') {
+      options.testHooks?.afterFileWriteBeforeOwnership?.({ rel })
+      const fp = fingerprintFile(abs)
+      if (!fp) return
+      const control = isTargetControlFile(rel)
+      const prev = targetEntries.get(rel)
+      const recordedAt = prev?.kind === 'file' ? prev.recordedAt : now()
+      targetEntries.set(
+        rel,
+        control
+          ? {
+              root: 'target',
+              rel,
+              kind: 'file',
+              category: 'control',
+              mutable: true,
+              bytes: fp.bytes,
+              identity: fp.identity,
+              migrated: true,
+              verified: true,
+              recordedAt,
+            }
+          : {
+              root: 'target',
+              rel,
+              kind: 'file',
+              category: 'migrated-data',
+              bytes: fp.bytes,
+              sha256: fp.sha256,
+              identity: fp.identity,
+              migrated: true,
+              verified:
+                prev?.kind === 'file' && prev.sha256 === fp.sha256 ? prev.verified === true : false,
+              recordedAt,
+            },
+      )
+    } else {
+      const prev = targetEntries.get(rel)
+      if (prev && prev.kind === 'directory') return
+      targetEntries.set(rel, {
+        root: 'target',
+        rel,
+        kind: 'directory',
+        category: 'control',
+        mutable: true,
+        migrated: true,
+        verified: true,
+        recordedAt: prev?.recordedAt ?? now(),
+      })
+    }
+    // 记录父目录归属（仅当它们确实是真实目录）。
+    if (kind === 'file') {
+      const parts = rel.split('/')
+      let prefix = ''
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        prefix = prefix ? `${prefix}/${parts[i]}` : parts[i]!
+        if (!targetEntries.has(prefix)) {
+          try {
+            const st = lstatSync(join(targetRootAbs, prefix))
+            if (st.isDirectory() && !st.isSymbolicLink()) {
+              targetEntries.set(prefix, {
+                root: 'target',
+                rel: prefix,
+                kind: 'directory',
+                category: 'control',
+                mutable: true,
+                migrated: true,
+                verified: true,
+                recordedAt: now(),
+              })
+            }
+          } catch {
+            /* 目录不存在则忽略（父目录会在文件写入时创建） */
+          }
+        }
+      }
+    }
+    combineTargetEntries()
+    try {
+      persistOwnershipManifest()
+    } catch {
+      /* 观察器不破坏写入路径；后续检查点会重试持久化，最终化仍失败则迁移失败 */
+    }
+  }
+  const uninstallWriteObserver = installWriteObserver(recordOwnedTargetPath)
+  try {
+    for (const abs of preProviderWrites) recordOwnedTargetPath(abs)
+  } catch {
+    /* 预写入归属重放失败不阻断启动；对应文件将在清理时按未确认归属保留 */
+  }
+  preProviderWrites.length = 0
+  /** 检查点刷新：只刷新清单既有归属的状态，不扫描/认领目录中新出现的未知文件。 */
+  const refreshTargetOwnership = (options2: { verified: boolean }): void => {
+    if (options2.verified) {
+      for (const entry of targetEntries.values()) {
+        if (entry.kind !== 'file' || entry.category !== 'migrated-data') continue
+        const abs = join(targetRoot, entry.rel)
+        let fp: ReturnType<typeof fingerprintFile> = null
+        try {
+          fp = fingerprintFile(abs)
+        } catch {
+          fp = null
+        }
+        entry.verified =
+          fp !== null &&
+          entry.sha256 === fp.sha256 &&
+          entry.identity === fp.identity &&
+          entry.migrated === true
+      }
+    }
     const stateInfo = readStorageState(targetRoot)
     if (stateInfo.kind === 'ok') ownershipManifest.storageGeneration = stateInfo.state.generation
+    combineTargetEntries()
     persistOwnershipManifest()
   }
   const safeRefreshTargetOwnership = (verified: boolean): void => {
     try {
       refreshTargetOwnership({ verified })
     } catch {
-      /* 清理/取消路径不因归属快照失败而丢失原始错误 */
+      /* 清理/取消路径不因归属清单刷新失败而丢失原始错误 */
     }
   }
   const report: MigrationReport = {
@@ -926,14 +1034,18 @@ export async function runExperimentMigration(
     Object.assign(step, { status, ...patch, at: now() })
   }
   const emit = (phase: MigrationPhase, extra: Partial<{ step: string }> = {}): void => {
-    progress?.({
-      phase,
-      state: report.state,
-      processedFiles: report.progress.processedFiles,
-      totalFiles: report.progress.totalFiles,
-      processedBytes: report.progress.processedBytes,
-      totalBytes: report.progress.totalBytes,
-      ...extra,
+    if (!progress) return
+    // 外部进度回调（测试/UI）中的写入不是本迁移事务的写入：暂停归属观察。
+    pauseWriteObservation(() => {
+      progress({
+        phase,
+        state: report.state,
+        processedFiles: report.progress.processedFiles,
+        totalFiles: report.progress.totalFiles,
+        processedBytes: report.progress.processedBytes,
+        totalBytes: report.progress.totalBytes,
+        ...extra,
+      })
     })
   }
   const fail = (code: string, message: string): never => {
@@ -948,6 +1060,8 @@ export async function runExperimentMigration(
     throw new ExperimentMigrationError(code, message)
   }
 
+  // 第二十八轮：只有真实参与迁移写入的源文件才进入可清理证据集合。
+  const migratedSourceEvidence = new Set<string>()
   try {
     // 已完成的迁移不重复执行（幂等）。
     if (existingReport?.state === 'completed' && !resuming) {
@@ -1057,6 +1171,9 @@ export async function runExperimentMigration(
       createInitialStorageState({ rootDir: targetRoot, installationId: provider.instanceId, now })
     }
     safeRefreshTargetOwnership(false)
+    if (options.testHooks?.afterTargetInitialized) {
+      await options.testHooks.afterTargetInitialized()
+    }
     const bundle = createEncryptedExperimentStorage({ rootDir: targetRoot, provider, now })
     openBundle = bundle
     const encryptedChangeStore = createEncryptedChangeBackupStore({
@@ -1081,6 +1198,7 @@ export async function runExperimentMigration(
           const content = readFileSync(file.abs)
           const stored = encryptedChangeStore.writeFile(logicalDir, file.rel, content)
           backupPathMap.set(file.abs, stored)
+          migratedSourceEvidence.add(`backups/${runName}/${file.rel}`)
           report.progress.processedFiles += 1
           report.progress.processedBytes += file.size
         }
@@ -1098,6 +1216,7 @@ export async function runExperimentMigration(
           encryptedChangeStore.writeJournal(logicalDir, lines)
           const mappedJournal = join(encryptedChangeStore.directoryFor(logicalDir), 'journal.json')
           backupPathMap.set(journalPath, mappedJournal)
+          migratedSourceEvidence.add(`backups/${runName}/journal.jsonl`)
         }
         await yieldLoop()
       }
@@ -1114,6 +1233,7 @@ export async function runExperimentMigration(
     setStep('meta', 'running')
     if (meta.rawText !== null) {
       bundle.metaPersistence.write(meta.rawText)
+      migratedSourceEvidence.add('projects.json')
       report.progress.processedFiles += 1
       report.progress.processedBytes += Buffer.byteLength(meta.rawText)
     }
@@ -1134,6 +1254,7 @@ export async function runExperimentMigration(
       const eventsPath = join(sessionDir, 'events.jsonl')
       if (existsSync(eventsPath)) {
         const rawLines = readFileSync(eventsPath, 'utf8').split('\n')
+        let wroteEvents = false
         for (const line of rawLines) {
           if (!line.trim()) continue
           let parsed: unknown
@@ -1146,8 +1267,10 @@ export async function runExperimentMigration(
             // 加密日志会在首条写入时自动写入当前格式版本 header；源明文 header 不重复追加。
             if ((parsed as { type?: unknown }).type === 'session/header') continue
             bundle.storage.appendEvent(sessionId, rewriteBackupPaths(parsed, backupPathMap))
+            wroteEvents = true
           }
         }
+        if (wroteEvents) migratedSourceEvidence.add(`sessions/${sessionId}/events.jsonl`)
         report.progress.processedFiles += 1
         report.progress.processedBytes += statSync(eventsPath).size
       }
@@ -1158,6 +1281,7 @@ export async function runExperimentMigration(
           const turnId = name.slice(0, -3)
           const text = readFileSync(join(thinkingDir, name), 'utf8')
           bundle.storage.writeThinking(sessionId, turnId, text)
+          migratedSourceEvidence.add(`sessions/${sessionId}/thinking/${name}`)
           report.progress.processedFiles += 1
           report.progress.processedBytes += Buffer.byteLength(text)
         }
@@ -1218,6 +1342,13 @@ export async function runExperimentMigration(
               })
             if (entries.every((entry) => entry.parentId === null || typeof entry.parentId === 'string')) {
               piStore.writeNewTranscript(sessionId, header, entries)
+              const relInPi = relative(piDir, transcriptFile)
+              if (relInPi && !relInPi.startsWith('..') && !relInPi.includes(sep)) {
+                migratedSourceEvidence.add(`sessions/${sessionId}/pi/${relInPi.split(sep).join('/')}`)
+              }
+              if (existsSync(join(piDir, 'current.json'))) {
+                migratedSourceEvidence.add(`sessions/${sessionId}/pi/current.json`)
+              }
               report.progress.processedFiles += 1
               report.progress.processedBytes += statSync(transcriptFile).size
             }
@@ -1257,6 +1388,7 @@ export async function runExperimentMigration(
           fail('DATA_INVALID', `任务计划格式无效：${sessionId}`)
         }
         bundle.taskPersistence.write(sessionId, parsed as never)
+        migratedSourceEvidence.add(`sessions/${sessionId}/tasks.json`)
         report.progress.processedFiles += 1
         report.progress.processedBytes += statSync(tasksPath).size
       }
@@ -1267,6 +1399,7 @@ export async function runExperimentMigration(
           fail('DATA_INVALID', `需求分析状态格式无效：${sessionId}`)
         }
         bundle.analysisPersistence.write(parsed as AnalysisState)
+        migratedSourceEvidence.add(`sessions/${sessionId}/analysis.json`)
         report.progress.processedFiles += 1
         report.progress.processedBytes += statSync(analysisPath).size
       }
@@ -1277,6 +1410,7 @@ export async function runExperimentMigration(
           fail('DATA_INVALID', `执行记录格式无效：${sessionId}`)
         }
         bundle.shellHistoryPersistence.write(sessionId, parsed as never)
+        migratedSourceEvidence.add(`sessions/${sessionId}/shell.json`)
         report.progress.processedFiles += 1
         report.progress.processedBytes += statSync(shellPath).size
       }
@@ -1284,6 +1418,7 @@ export async function runExperimentMigration(
       if (existsSync(referencesPath)) {
         const parsed = readJsonTextSafe(referencesPath)
         bundle.referenceStorage.writeJson(`${sessionId}.json`, parsed)
+        migratedSourceEvidence.add(`sessions/${sessionId}/references.json`)
         report.progress.processedFiles += 1
         report.progress.processedBytes += statSync(referencesPath).size
       }
@@ -1307,6 +1442,7 @@ export async function runExperimentMigration(
       }
       const items = shape.items as Array<{ id?: unknown; name?: unknown }>
       bundle.attachmentsPersistence.writeMetadata(sessionId, shape as never)
+      migratedSourceEvidence.add(`sessions/${sessionId}/attachments.json`)
       const uploadsDir = join(sessionDir, 'uploads')
       const uploadNames = existsSync(uploadsDir) ? readdirSync(uploadsDir) : []
       for (const item of items) {
@@ -1321,6 +1457,7 @@ export async function runExperimentMigration(
         }
         const data = readFileSync(join(uploadsDir, file))
         bundle.attachmentsPersistence.writeBlob(sessionId, itemId, data)
+        migratedSourceEvidence.add(`sessions/${sessionId}/uploads/${file}`)
         report.progress.processedBytes += data.length
       }
       report.progress.processedFiles += 1
@@ -1339,6 +1476,7 @@ export async function runExperimentMigration(
       const text = readFileSync(memoryPath, 'utf8')
       JSON.parse(text)
       bundle.memoryPersistence.write(text)
+      migratedSourceEvidence.add('memory.json')
       report.progress.processedFiles += 1
       report.progress.processedBytes += Buffer.byteLength(text)
     }
@@ -1347,6 +1485,7 @@ export async function runExperimentMigration(
       const parsed = readJsonTextSafe(todosPath)
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail('DATA_INVALID', '待办数据格式无效')
       bundle.todoPersistence.write(parsed as never)
+      migratedSourceEvidence.add('todos.json')
       report.progress.processedFiles += 1
       report.progress.processedBytes += statSync(todosPath).size
     }
@@ -1355,6 +1494,7 @@ export async function runExperimentMigration(
       const parsed = readJsonTextSafe(schedulesPath)
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail('DATA_INVALID', '定时任务格式无效')
       bundle.schedulePersistence.write(parsed as never)
+      migratedSourceEvidence.add('schedules.json')
       report.progress.processedFiles += 1
       report.progress.processedBytes += statSync(schedulesPath).size
     }
@@ -1368,10 +1508,12 @@ export async function runExperimentMigration(
         const skillFile = join(root, 'SKILL.md')
         if (!existsSync(skillFile)) continue
         bundle.skillStorage.writeText(`users/${entry.name}/SKILL.md`, readFileSync(skillFile, 'utf8'))
+        migratedSourceEvidence.add(`skills/${entry.name}/SKILL.md`)
         report.progress.processedFiles += 1
         for (const resource of listFilesRecursive(root)) {
           if (resource.rel === 'SKILL.md') continue
           bundle.skillStorage.writeBlob(`users/${entry.name}/${resource.rel}`, readFileSync(resource.abs))
+          migratedSourceEvidence.add(`skills/${entry.name}/${resource.rel.split(sep).join('/')}`)
           report.progress.processedFiles += 1
           report.progress.processedBytes += resource.size
         }
@@ -1380,17 +1522,20 @@ export async function runExperimentMigration(
     const skillsIndexPath = join(configDir, 'skills-index.json')
     if (existsSync(skillsIndexPath)) {
       bundle.skillStorage.writeJson('skills-index.json', readJsonTextSafe(skillsIndexPath))
+      migratedSourceEvidence.add('skills-index.json')
       report.progress.processedFiles += 1
     }
     const skillUsagePath = join(configDir, 'skill-usage.jsonl')
     if (existsSync(skillUsagePath)) {
       bundle.skillStorage.writeText('skill-usage.jsonl', readFileSync(skillUsagePath, 'utf8'))
+      migratedSourceEvidence.add('skill-usage.jsonl')
       report.progress.processedFiles += 1
     }
     // 模板与库资源：templates.json + assets/<id>。
     const templatesPath = join(configDir, 'library-templates.json')
     if (existsSync(templatesPath)) {
       bundle.libraryStorage.writeJson('templates.json', readJsonTextSafe(templatesPath))
+      migratedSourceEvidence.add('library-templates.json')
       report.progress.processedFiles += 1
     }
     const assetsDir = join(configDir, 'library-assets')
@@ -1399,6 +1544,7 @@ export async function runExperimentMigration(
         const abs = join(assetsDir, name)
         if (!statSync(abs).isFile()) continue
         bundle.libraryStorage.writeBlob(`assets/${name}`, readFileSync(abs))
+        migratedSourceEvidence.add(`library-assets/${name}`)
         report.progress.processedFiles += 1
         report.progress.processedBytes += statSync(abs).size
       }
@@ -1406,11 +1552,13 @@ export async function runExperimentMigration(
     const uiPath = join(configDir, 'ui.json')
     if (existsSync(uiPath)) {
       bundle.uiPrefsStorage.writeJson('ui.json', readJsonTextSafe(uiPath))
+      migratedSourceEvidence.add('ui.json')
       report.progress.processedFiles += 1
     }
     const gitDraftsPath = join(configDir, 'git-drafts.json')
     if (existsSync(gitDraftsPath)) {
       bundle.gitDraftsStorage.writeJson('git-drafts.json', readJsonTextSafe(gitDraftsPath))
+      migratedSourceEvidence.add('git-drafts.json')
       report.progress.processedFiles += 1
     }
     const auditDir = join(configDir, 'audit')
@@ -1418,6 +1566,7 @@ export async function runExperimentMigration(
       for (const name of readdirSync(auditDir)) {
         if (!name.endsWith('.jsonl')) continue
         bundle.auditLogStorage.writeText(name, readFileSync(join(auditDir, name), 'utf8'))
+        migratedSourceEvidence.add(`audit/${name}`)
         report.progress.processedFiles += 1
       }
     }
@@ -1426,6 +1575,7 @@ export async function runExperimentMigration(
       for (const name of readdirSync(terminalLogDir)) {
         if (!name.endsWith('.jsonl')) continue
         bundle.terminalLogStorage.writeText(name, readFileSync(join(terminalLogDir, name), 'utf8'))
+        migratedSourceEvidence.add(`logs/terminal/${name}`)
         report.progress.processedFiles += 1
       }
     }
@@ -1479,21 +1629,35 @@ export async function runExperimentMigration(
       const start = sourceStartFingerprints.get(rel) ?? null
       const end = fingerprintFile(join(configDir, rel))
       if (!end) continue
-      const unchanged = start !== null && start !== undefined && start.sha256 === end.sha256
+      // 清理资格必须同时具备：本次迁移实际写入证据 + 迁移前后内容与文件身份未变化。
+      const actuallyMigrated = migratedSourceEvidence.has(rel)
+      const unchanged =
+        start !== null &&
+        start !== undefined &&
+        start.sha256 === end.sha256 &&
+        start.identity === end.identity
       sourceEntries.push({
         root: 'source',
         rel,
         kind: 'file',
         category: 'migrated-data',
         bytes: end.bytes,
-        sha256: unchanged && start ? start.sha256 : end.sha256,
+        sha256: start ? start.sha256 : end.sha256,
         identity: start?.identity ?? end.identity,
-        migrated: true,
-        verified: unchanged,
+        migrated: actuallyMigrated,
+        verified: actuallyMigrated && unchanged,
         recordedAt: now(),
       })
     }
     for (const rel of finalCoverage.dirs) {
+      let isRealDir = false
+      try {
+        const st = lstatSync(join(configDir, rel))
+        isRealDir = st.isDirectory() && !st.isSymbolicLink()
+      } catch {
+        isRealDir = false
+      }
+      if (!isRealDir) continue
       sourceEntries.push({
         root: 'source',
         rel,
@@ -1556,6 +1720,7 @@ export async function runExperimentMigration(
     emit('failed')
     throw new ExperimentMigrationError('MIGRATION_FAILED', message)
   } finally {
+    uninstallWriteObserver()
     try {
       openBundle?.storage.close?.()
     } catch {

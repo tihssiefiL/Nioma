@@ -16,6 +16,7 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { acquireOwnershipLock, OwnershipLockError } from './lock-ownership.ts'
+import { notifyWriteCommitted } from '../transaction-write-observer.ts'
 
 /**
  * M9 数据安全第一阶段：隔离的密钥提供器原型（不接入生产默认路径）。
@@ -171,6 +172,7 @@ function writeFileAtomic(path: string, content: string): void {
   writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
   chmodSync(tmp, 0o600)
   renameSync(tmp, path)
+  notifyWriteCommitted(path)
 }
 
 export interface KeyProviderOptions {

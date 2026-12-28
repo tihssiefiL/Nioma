@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { notifyWriteCommitted } from './transaction-write-observer.ts'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { ProjectSessionStore, type ProjectSessionStorePersistence } from '../services/project-session-store'
@@ -319,7 +320,9 @@ export function createEncryptedExperimentStorage(
   const rootDir = resolve(options.rootDir)
   const sessionsDir = join(rootDir, 'sessions')
   mkdirSync(join(rootDir, 'keys'), { recursive: true, mode: 0o700 })
+  notifyWriteCommitted(join(rootDir, 'keys'))
   mkdirSync(sessionsDir, { recursive: true, mode: 0o700 })
+  notifyWriteCommitted(sessionsDir)
   const provider = options.provider
   const now = options.now ?? Date.now
   let projectStoreRef: ProjectSessionStore | null = null

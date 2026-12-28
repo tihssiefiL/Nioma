@@ -14,6 +14,7 @@ import { getConfigDir } from '../config-paths'
 import { EncryptedStore } from './prototype/encrypted-store.ts'
 import { EnvelopeError } from './prototype/envelope.ts'
 import { fsyncDirectory } from './prototype/durable-fs.ts'
+import { notifyWriteCommitted } from './transaction-write-observer.ts'
 import { KeyError, type FileKeyProvider } from './prototype/key-provider.ts'
 import { createEncryptedFileStorage, isProtectedStorageError } from './protected-file-storage.ts'
 import { readStorageState } from './prototype/storage-state.ts'
@@ -206,6 +207,7 @@ export function createPlaintextChangeBackupStore(): ChangeBackupStore {
         mkdirSync(logicalDir, { recursive: true })
         const path = join(logicalDir, name)
         writeFileSync(path, content, typeof content === 'string' ? 'utf8' : undefined)
+        notifyWriteCommitted(path)
         return path
       } catch (error) {
         throw new ChangeBackupError(
@@ -235,6 +237,7 @@ export function createPlaintextChangeBackupStore(): ChangeBackupStore {
           lines.map((line) => `${JSON.stringify(line)}\n`).join(''),
           'utf8',
         )
+        notifyWriteCommitted(path)
         return path
       } catch (error) {
         throw new ChangeBackupError(

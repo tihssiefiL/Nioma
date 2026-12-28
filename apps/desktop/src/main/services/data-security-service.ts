@@ -913,6 +913,26 @@ export class DataSecurityService {
     const cancel = { cancelled: false }
     this.migrationCancel = cancel
     const keyHex = this.env.NIOMA_ENCRYPTION_EXPERIMENT_TEST_KEY ?? ''
+    // 仅 isolated-test：可选的确定性复制阶段闸门（E2E 测试在 copying 期间新增
+    // 无关文件并触发真实取消；正常迁移不设置该环境变量时完全无影响）。
+    const gateDir = this.env.NIOMA_E2E_MIGRATION_GATE_DIR
+    const testHooks =
+      this.isolatedTestMode() && typeof gateDir === 'string' && gateDir
+        ? {
+            afterTargetInitialized: async (): Promise<void> => {
+              mkdirSync(gateDir, { recursive: true })
+              writeFileSync(
+                join(gateDir, 'copying-reached.json'),
+                JSON.stringify({ at: this.now(), configDir: this.configDir }),
+              )
+              const release = join(gateDir, 'release-copying')
+              const deadline = Date.now() + 90_000
+              while (!existsSync(release) && Date.now() < deadline) {
+                await new Promise<void>((resolveTick) => setTimeout(resolveTick, 50))
+              }
+            },
+          }
+        : undefined
     this.migrationLive = { phase: 'preflight' }
     const backupFile = resolve(input.backupFile)
     void (async () => {
@@ -927,6 +947,7 @@ export class DataSecurityService {
               ? { availableDiskBytes: input.testAvailableDiskBytes }
               : {}),
             cancel: { isCancelled: () => cancel.cancelled },
+            ...(testHooks ? { testHooks } : {}),
             progress: (event) => {
               const current =
                 this.migrationLive.report ?? readMigrationReport(this.configDir) ?? undefined

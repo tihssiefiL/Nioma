@@ -19,6 +19,7 @@ import {
   type EnvelopeContext,
 } from './envelope.ts'
 import type { DataKey, FileKeyProvider } from './key-provider.ts'
+import { notifyWriteCommitted } from '../transaction-write-observer.ts'
 
 /**
  * 隔离的加密文件存储原型（M9 第一阶段，不接入生产默认路径）。
@@ -181,6 +182,7 @@ export class EncryptedStore {
     if (!existsSync(target)) {
       writeFileSync(target, `${JSON.stringify(JSONL_HEADER)}\n`, { encoding: 'utf8', mode: 0o600 })
       chmodSync(target, 0o600)
+      notifyWriteCommitted(target)
     }
     const existing = readFileSync(target, 'utf8').split('\n').filter((line) => line.trim() !== '')
     const nextIndex = Math.max(0, existing.length - 1)
@@ -195,6 +197,7 @@ export class EncryptedStore {
         )
         withStorageWriteCoordination(target, () => {
           appendFileSync(target, `${JSON.stringify(envelope)}\n`, { encoding: 'utf8', mode: 0o600 })
+          notifyWriteCommitted(target)
         })
         index += 1
       },

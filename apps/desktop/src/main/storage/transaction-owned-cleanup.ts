@@ -26,7 +26,7 @@ import {
 } from './prototype/durable-fs.ts'
 
 export const OWNERSHIP_MANIFEST_FORMAT = 'nioma-transaction-ownership' as const
-export const OWNERSHIP_MANIFEST_VERSION = 1 as const
+export const OWNERSHIP_MANIFEST_VERSION = 2 as const
 export const OWNERSHIP_MANIFEST_FILE = 'migration-ownership.json'
 
 export type OwnershipRoot = 'source' | 'target'
@@ -69,6 +69,8 @@ export interface TransactionOwnershipManifest {
   transactionId: string
   installationId: string
   storageGeneration: number | null
+  /** 归属来源：v2 起清单只接受「实际写入注册」（write-registered），不接受目录扫描认领。 */
+  provenance: 'write-registered'
   operation: 'plaintext-to-encrypted-migration'
   sourceRoot: string
   targetRoot: string
@@ -103,9 +105,18 @@ function validateEntry(raw: unknown, index: number): OwnershipEntry | string {
   if (entry.category !== 'control' && entry.category !== 'migrated-data') {
     return `entries[${index}] 分类无效`
   }
-  if (entry.kind === 'file' && entry.category === 'migrated-data' && entry.mutable !== true) {
+  if (entry.category === 'migrated-data' && entry.mutable === true) {
+    return `entries[${index}] migrated-data 条目不允许标记为可变`
+  }
+  if (entry.kind === 'file' && entry.category === 'migrated-data') {
     if (typeof entry.sha256 !== 'string' || !SHA256_RE.test(entry.sha256)) {
       return `entries[${index}] 缺少有效内容哈希`
+    }
+  }
+  // 控制文件同样必须带文件身份（dev:ino），不允许 mutable 绕过身份校验。
+  if (entry.kind === 'file') {
+    if (typeof entry.identity !== 'string' || entry.identity.length === 0) {
+      return `entries[${index}] 缺少文件身份`
     }
   }
   if (typeof entry.recordedAt !== 'number' || !Number.isFinite(entry.recordedAt)) {
@@ -124,8 +135,8 @@ function validateEntry(raw: unknown, index: number): OwnershipEntry | string {
   if (typeof entry.sha256 === 'string') out.sha256 = entry.sha256
   if (typeof entry.identity === 'string' && entry.identity.length > 0) out.identity = entry.identity
   if (entry.mutable === true) out.mutable = true
-  if (entry.migrated === true) out.migrated = true
-  if (entry.verified === true) out.verified = true
+  out.migrated = entry.migrated === true
+  out.verified = entry.verified === true
   return out
 }
 
@@ -135,7 +146,15 @@ export function validateOwnershipManifest(
   if (!raw || typeof raw !== 'object') return { ok: false, message: '归属清单不是对象' }
   const value = raw as Partial<TransactionOwnershipManifest>
   if (value.format !== OWNERSHIP_MANIFEST_FORMAT) return { ok: false, message: '归属清单格式标识不匹配' }
-  if (value.version !== OWNERSHIP_MANIFEST_VERSION) return { ok: false, message: '归属清单版本不支持' }
+  if (value.version !== OWNERSHIP_MANIFEST_VERSION) {
+    return {
+      ok: false,
+      message: `归属清单版本不支持（仅接受 v${OWNERSHIP_MANIFEST_VERSION} 写入注册清单，旧版扫描清单拒绝用于删除）`,
+    }
+  }
+  if (value.provenance !== 'write-registered') {
+    return { ok: false, message: '归属清单缺少写入注册来源标记（provenance）' }
+  }
   if (typeof value.transactionId !== 'string' || !value.transactionId) {
     return { ok: false, message: '归属清单缺少事务编号' }
   }
@@ -182,6 +201,7 @@ export function validateOwnershipManifest(
         typeof value.storageGeneration === 'number' && Number.isFinite(value.storageGeneration)
           ? value.storageGeneration
           : null,
+      provenance: 'write-registered',
       operation: 'plaintext-to-encrypted-migration',
       sourceRoot: value.sourceRoot,
       targetRoot: value.targetRoot,
@@ -403,7 +423,21 @@ export function cleanupOwnedEntries(options: OwnedCleanupOptions): OwnedCleanupR
         retain(rel, 'not-eligible', '事务控制文件不在本次清理范围内')
         return
       }
-      // 控制文件：仍要求是普通文件且无符号链接（路径校验已保证）。
+      // 控制文件：允许内容在事务内变化，但仍必须核对文件身份（拒绝同名替换/外部文件）。
+      let currentControl: FileFingerprint | null
+      try {
+        currentControl = fingerprintFile(abs)
+      } catch {
+        currentControl = null
+      }
+      if (!currentControl) {
+        retain(rel, 'type-changed', '当前不是普通文件')
+        return
+      }
+      if (!entry.identity || entry.identity !== currentControl.identity) {
+        retain(rel, 'changed', '控制文件身份已变化（同名替换或被其他进程重建）')
+        return
+      }
     } else {
       if (entry.mutable === true) {
         retain(rel, 'ownership-conflict', 'migrated-data 条目不允许标记为可变')
@@ -457,6 +491,9 @@ export function cleanupOwnedEntries(options: OwnedCleanupOptions): OwnedCleanupR
           retain(rel, 'changed', '文件在清理期间被替换')
           return
         }
+      } else if (!entry.identity || entry.identity !== recheck.identity) {
+        retain(rel, 'changed', '控制文件在清理期间被替换')
+        return
       }
       if (!dryRun) unlink(abs)
       result.removed.push(rel)

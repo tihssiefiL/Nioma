@@ -12,6 +12,7 @@ import {
   writeSync,
 } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
+import { notifyWriteCommitted } from '../transaction-write-observer.ts'
 
 /**
  * 原型层持久化与路径安全工具（M9 第二轮）。
@@ -55,6 +56,8 @@ export function writeFileAtomicDurable(
     fd = null
     renameSync(tmp, path)
     fsyncDirectory(dirname(path))
+    // 第二十八轮：原子替换提交后才通知事务写入观察器（实际写入 → 事务归属）。
+    notifyWriteCommitted(path)
   } catch (error) {
     if (fd !== null) {
       try {

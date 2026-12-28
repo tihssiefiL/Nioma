@@ -17,6 +17,7 @@ import { dirname, resolve } from 'node:path'
 import { decryptRecord, encryptRecord, validateEnvelopeShape, type EnvelopeContext } from './envelope.ts'
 import { KeyError, type DataKey, type FileKeyProvider } from './key-provider.ts'
 import { writeFileAtomicDurable } from './durable-fs.ts'
+import { notifyWriteCommitted } from '../transaction-write-observer.ts'
 import { acquireOwnershipLock, OwnershipLockError, type OwnershipLock } from './lock-ownership.ts'
 import { withStorageWriteCoordination } from './write-coordinator.ts'
 import type { LegacyFileMap } from './synthetic.ts'
@@ -751,6 +752,8 @@ export class EncryptedAppendLog {
     }
     this.mainBytes += frame.length
     this.count += 1
+    notifyWriteCommitted(this.filePathForIdentity)
+    notifyWriteCommitted(this.indexPathForIdentity)
     try {
       this.assertWriteOwnership()
     } catch (error) {
@@ -1167,6 +1170,8 @@ export function restoreEncryptedAppendBackup(options: {
     log = null
     renameSync(temp, target)
     renameSync(`${temp}.idx`, `${target}.idx`)
+    notifyWriteCommitted(target)
+    notifyWriteCommitted(`${target}.idx`)
     const verify = EncryptedAppendLog.open({
       filePath: target,
       sessionId: options.sessionId,

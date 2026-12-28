@@ -13,6 +13,7 @@ import { EncryptedStore } from './prototype/encrypted-store.ts'
 import { EnvelopeError, decryptRecord, validateEnvelopeShape } from './prototype/envelope.ts'
 import { KeyError, type FileKeyProvider } from './prototype/key-provider.ts'
 import { writeFileAtomicDurable } from './prototype/durable-fs.ts'
+import { notifyWriteCommitted } from './transaction-write-observer.ts'
 
 /**
  * 长期记忆的隔离加密持久化（第十九轮，仅实验模式接入）。
@@ -233,6 +234,7 @@ export function createEncryptedMemoryBackup(
   const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
   copyFileSync(source, tmp)
   renameSync(tmp, target)
+  notifyWriteCommitted(target)
   return { path: target, bytes: statSync(target).size }
 }
 

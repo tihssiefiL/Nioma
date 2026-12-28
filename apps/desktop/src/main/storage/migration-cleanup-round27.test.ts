@@ -16,7 +16,6 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -44,6 +43,7 @@ import { AnalysisStore } from '../services/analysis-store'
 import { AttachmentService } from '../services/attachment-service'
 import { addLinkedRoots } from '../services/project-workspace'
 import { createPlaintextChangeBackupStore } from './change-backup'
+import { runChildScript } from './test-child-harness'
 import { acquireOwnershipLock } from './prototype/lock-ownership'
 
 const dirs: string[] = []
@@ -522,15 +522,17 @@ describe('round27 transaction-owned cleanup and rollback (C1–C20)', () => {
     const fx = buildFixture('nioma-r27-c13-')
     await migrate(fx)
     const modulePath = fileURLToPath(new URL('./experiment-migration.ts', import.meta.url))
-    const script = join(tempDir('nioma-r27-child-'), 'crash-cleanup.ts')
-    writeFileSync(
-      script,
-      `import { cleanupLegacyPlaintext } from ${JSON.stringify(modulePath)}\n` +
-        `let n = 0\n` +
-        `cleanupLegacyPlaintext({ configDir: ${JSON.stringify(fx.home)}, confirm: true, testRootKeyHex: ${JSON.stringify(KEY_HEX)}, hooks: { beforeDelete: () => { n += 1; if (n > 2) process.exit(9) } } })\n`,
-    )
-    const child = spawnSync(process.execPath, [script], { encoding: 'utf8' })
-    expect(child.status, `${child.stderr}\n${child.stdout}`).toBe(9)
+    const child = runChildScript({
+      source:
+        `import { cleanupLegacyPlaintext } from ${JSON.stringify(modulePath)}\n` +
+        `export async function run() {\n` +
+        `  let n = 0\n` +
+        `  cleanupLegacyPlaintext({ configDir: ${JSON.stringify(fx.home)}, confirm: true, testRootKeyHex: ${JSON.stringify(KEY_HEX)}, hooks: { beforeDelete: () => { n += 1; if (n > 2) process.exit(9) } } })\n` +
+        `}\n`,
+    })
+    // 必须是子进程真正进入业务阶段后由故障注入点退出（而非模块加载失败）。
+    expect(child.loaded, `${child.runtime}: ${child.stderr}\n${child.stdout}`).toBe(true)
+    expect(child.status, `${child.runtime}: ${child.stderr}\n${child.stdout}`).toBe(9)
     // 前 2 个文件已清理后进程退出，其余保留；加密数据仍可读。
     expect(existsSync(fx.files.projects)).toBe(false)
     expect(existsSync(fx.files.ui)).toBe(true)
@@ -546,15 +548,16 @@ describe('round27 transaction-owned cleanup and rollback (C1–C20)', () => {
     const fx = buildFixture('nioma-r27-c14-')
     await cancelledMigration(fx)
     const modulePath = fileURLToPath(new URL('./experiment-migration.ts', import.meta.url))
-    const script = join(tempDir('nioma-r27-child-'), 'crash-rollback.ts')
-    writeFileSync(
-      script,
-      `import { rollbackExperimentMigration } from ${JSON.stringify(modulePath)}\n` +
-        `let n = 0\n` +
-        `rollbackExperimentMigration({ configDir: ${JSON.stringify(fx.home)}, hooks: { beforeDelete: () => { n += 1; if (n > 1) process.exit(9) } } })\n`,
-    )
-    const child = spawnSync(process.execPath, [script], { encoding: 'utf8' })
-    expect(child.status, `${child.stderr}\n${child.stdout}`).toBe(9)
+    const child = runChildScript({
+      source:
+        `import { rollbackExperimentMigration } from ${JSON.stringify(modulePath)}\n` +
+        `export async function run() {\n` +
+        `  let n = 0\n` +
+        `  rollbackExperimentMigration({ configDir: ${JSON.stringify(fx.home)}, hooks: { beforeDelete: () => { n += 1; if (n > 1) process.exit(9) } } })\n` +
+        `}\n`,
+    })
+    expect(child.loaded, `${child.runtime}: ${child.stderr}\n${child.stdout}`).toBe(true)
+    expect(child.status, `${child.runtime}: ${child.stderr}\n${child.stdout}`).toBe(9)
     expect(readMigrationReport(fx.home)?.state).toBe('interrupted')
 
     const rolled = rollbackExperimentMigration({ configDir: fx.home, now: NOW })

@@ -31,6 +31,7 @@ import {
 } from './prototype/envelope.ts'
 import { KeyError, type DataKey, type FileKeyProvider } from './prototype/key-provider.ts'
 import { writeFileAtomicDurable, fsyncDirectory } from './prototype/durable-fs.ts'
+import { notifyWriteCommitted } from './transaction-write-observer.ts'
 import { withStorageWriteCoordination } from './prototype/write-coordinator.ts'
 import { bumpStorageGeneration, readStorageState } from './prototype/storage-state.ts'
 
@@ -710,6 +711,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
       fd = null
       renameSync(tmp, target)
       fsyncDirectory(dirname(target))
+      notifyWriteCommitted(target)
       this.bump()
     } catch (error) {
       if (fd !== null) {
@@ -800,6 +802,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
       fd = null
       renameSync(tmp, target)
       fsyncDirectory(dirname(target))
+      notifyWriteCommitted(target)
       this.bump()
     } catch (error) {
       if (fd !== null) {
@@ -844,6 +847,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
         } else {
           appendFileSync(target, line, { encoding: 'utf8', mode: 0o600 })
           chmodSync(target, 0o600)
+          notifyWriteCommitted(target)
         }
       })
       this.bump()
@@ -968,6 +972,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
           fd = null
           renameSync(tmp, target)
           fsyncDirectory(dirname(target))
+          notifyWriteCommitted(target)
           finished = true
           this.bump()
         } catch (error) {
@@ -1287,6 +1292,7 @@ class PlaintextFileStorage implements ProtectedFileStorage {
     const target = this.path(rel)
     mkdirSync(dirname(target), { recursive: true })
     appendFileSync(target, text, 'utf8')
+    notifyWriteCommitted(target)
   }
 
   delete(rel: string): void {
@@ -1343,6 +1349,7 @@ class PlaintextFileStorage implements ProtectedFileStorage {
       fd = null
       renameSync(tmp, target)
       fsyncDirectory(dirname(target))
+      notifyWriteCommitted(target)
     } catch (error) {
       if (fd !== null) {
         try {
@@ -1367,6 +1374,7 @@ class PlaintextFileStorage implements ProtectedFileStorage {
     }
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
     writeFileSync(target, Buffer.alloc(0), { flag: 'wx', mode: 0o600 })
+    notifyWriteCommitted(target)
   }
 
   async writeBlobFromAsync(
@@ -1396,6 +1404,7 @@ class PlaintextFileStorage implements ProtectedFileStorage {
       fd = null
       renameSync(tmp, target)
       fsyncDirectory(dirname(target))
+      notifyWriteCommitted(target)
     } catch (error) {
       if (fd !== null) {
         try {
@@ -1478,6 +1487,7 @@ class PlaintextFileStorage implements ProtectedFileStorage {
           fd = null
           renameSync(tmp, target)
           fsyncDirectory(dirname(target))
+          notifyWriteCommitted(target)
           finished = true
         } catch (error) {
           cleanup()
