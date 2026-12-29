@@ -7,7 +7,7 @@
  * - real-provider：只有外部显式授权与预算确认后由 CLI 进入；复制隔离凭据后走真实渠道，
  *   通过录制代理记录请求并在转发前执行预算闸门（未授权时永不执行）。
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ElectronApplication, Page } from 'playwright'
@@ -15,7 +15,7 @@ import type { MockResponder, MockStep } from '../types'
 import { prepareHarness, type Harness, type HarnessOptions } from '../../e2e-harness'
 import { applyMockChannel, applyProxyChannel, bindEvalSessions, readAllSessions, readSessionEvents } from '../fixtures'
 import { createMockModel, type MockModelServer } from '../mock-model'
-import { createRecordingProxy, type RecordingProxy } from '../recording-proxy'
+import { createRecordingProxy, type RecordingProxy, type ProxySettlementOutcome } from '../recording-proxy'
 import { collectEvidenceFromHome } from '../real-eval'
 import { setSessionAutoMode } from '../runner'
 import { evaluateTask } from './evaluator'
@@ -25,7 +25,7 @@ import type { MockModelOptions } from '../mock-model'
 import { isAllowedPath } from './catalog'
 import { ResourceScope, type CleanupReport } from '../resource-lifecycle'
 import { EvalRunRegistry } from './residual-registry'
-import { classifyExecutionError, isStartupFailureStage, type ErrorCategory, type FailureStage } from './diagnostics'
+import { classifyExecutionError, isStartupFailureStage, redactErrorSummary, type ErrorCategory, type FailureStage } from './diagnostics'
 import { resolveEvalBunExecutable } from './runtime-env'
 import { resolveEvalEndpointBaseUrl, type EvalTarget } from './target'
 import {
@@ -36,11 +36,15 @@ import {
   type LoadedRetryPolicy,
   type RuntimeRetryDiagnostics,
 } from './runtime-retry'
+import { analyzeContextComposition } from './context-composition'
+import { opencodeGoA1SyntheticUsage } from './fixtures/opencode-go-usage'
 import type {
   ChildDeliveryView,
   ContextEvidenceView,
   EvalMode,
   ModelUsageRecord,
+  RequestDiagnostic,
+  RequestToolExecutionDiagnostic,
   TaskDef,
   TaskEvaluation,
   TaskRunEvidence,
@@ -141,16 +145,31 @@ export function createTaskMockResponder(task: TaskDef): MockResponder {
 export function createLaunchCheckMockResponder(task: TaskDef): MockResponder {
   if (task.id !== 'A1') return createTaskMockResponder(task)
   const reference = task.referenceFiles?.['src/discount.ts']
+  const withOpencodeUsage = (step: MockStep, index: number): MockStep => {
+    if (step.type === 'error') return step
+    // 第一次响应严格模拟真实 A1 脱敏字段结构（10340/88/512/8 + opencode 扩展 + cost=0）；
+    // 后续请求同样携带 OpenCode Go 扩展字段，验证多轮工具循环不再误判 unknown billing。
+    const usage =
+      index === 0
+        ? opencodeGoA1SyntheticUsage()
+        : opencodeGoA1SyntheticUsage({
+            promptTokens: 10340 + index * 240,
+            completionTokens: 72 + index * 12,
+            cacheReadTokens: 512,
+            reasoningTokens: 6,
+          })
+    return { ...step, usage }
+  }
   return (ctx): MockStep => {
     const index = ctx.index
     if (index === 0) {
-      return withUsage(
+      return withOpencodeUsage(
         { type: 'tool_calls', calls: [{ name: 'read', arguments: { path: 'src/discount.ts' } }] },
         index,
       )
     }
     if (index === 1 && reference) {
-      return withUsage(
+      return withOpencodeUsage(
         {
           type: 'tool_calls',
           calls: [{ name: 'write', arguments: { path: 'src/discount.ts', content: reference } }],
@@ -158,7 +177,7 @@ export function createLaunchCheckMockResponder(task: TaskDef): MockResponder {
         index,
       )
     }
-    return withUsage({ type: 'text', text: '已完成 A1 离线启动验证任务。' }, index)
+    return withOpencodeUsage({ type: 'text', text: '已完成 A1 离线启动验证任务。' }, index)
   }
 }
 
@@ -364,6 +383,8 @@ export interface TaskExecutionOptions {
   electronLauncher?: HarnessOptions['electronLauncher']
   /** 测试注入独立验收器实现（用于验收器异常/清理回归）。 */
   evaluateImpl?: typeof evaluateTask
+  /** 脱敏诊断落盘目录（request-diagnostics.jsonl / request-diagnostics.json）。 */
+  diagnosticsDir?: string
 }
 
 export interface TaskExecutionResult {
@@ -390,6 +411,9 @@ export interface TaskExecutionResult {
       modelRequestStarted: boolean | 'UNKNOWN'
       upstreamRequests: number | 'UNKNOWN'
       realModelRequests: number | 'UNKNOWN'
+      stopCode?: string
+      stopReason?: string
+      unknownBillingCount?: number
     }
     /** 资源清理结果与残留（Round 22.2 第三阶段）。 */
     lifecycle?: {
@@ -488,15 +512,55 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
   let harnessHadCredentials = false
   const extraCleanupReports: CleanupReport[] = []
   const extraResidualPaths = new Set<string>()
+  const requestDiagnostics: RequestDiagnostic[] = []
+  const diagnosticsDir = options.diagnosticsDir
+  const diagnosticsJsonlPath = diagnosticsDir ? join(diagnosticsDir, 'request-diagnostics.jsonl') : null
+  if (diagnosticsDir) {
+    try {
+      mkdirSync(diagnosticsDir, { recursive: true })
+    } catch {
+      // 诊断目录创建失败不阻断任务。
+    }
+  }
+  const recordDiagnostic = (diagnostic: RequestDiagnostic, event: string): void => {
+    const existingIndex = requestDiagnostics.findIndex(
+      (item) => item.localRequestId === diagnostic.localRequestId,
+    )
+    if (existingIndex >= 0) requestDiagnostics[existingIndex] = diagnostic
+    else requestDiagnostics.push(diagnostic)
+    if (!diagnosticsJsonlPath) return
+    try {
+      const safe: RequestDiagnostic = {
+        ...diagnostic,
+        ...(diagnostic.error ? { error: redactErrorSummary(diagnostic.error) } : {}),
+        ...(diagnostic.rejectionReason ? { rejectionReason: redactErrorSummary(diagnostic.rejectionReason) } : {}),
+        notes: (diagnostic.notes ?? []).map((note) => redactErrorSummary(note)),
+      }
+      appendFileSync(
+        diagnosticsJsonlPath,
+        `${JSON.stringify({
+          type: 'request-diagnostic',
+          event,
+          taskId,
+          runId: runId ?? taskId,
+          loggedAt: Date.now(),
+          ...safe,
+        })}\n`,
+        'utf8',
+      )
+    } catch {
+      // 诊断落盘失败不阻断执行。
+    }
+  }
 
   const beforeModelRequest = (
     info: { bodyText: string; body: Record<string, unknown> | null; path?: string },
   ): { allowed: boolean; reason?: string; reservationId?: string } =>
     budgetGate ? budgetGate.beforeRequest(info) : { allowed: true }
 
-  const completeModelRequest = (info: Parameters<BudgetGate['onRequestComplete']>[0]): void => {
-    budgetGate?.onRequestComplete(info)
-  }
+  const completeModelRequest = (
+    info: Parameters<BudgetGate['onRequestComplete']>[0],
+  ): ProxySettlementOutcome | undefined => budgetGate?.onRequestComplete(info)
 
   const registerRuntimeStop = (id: string, kind: string, stop: () => void): void => {
     runtimeScope.register(id, kind, stop)
@@ -640,6 +704,17 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
         beforeRequest: (info) => beforeModelRequest(info),
         onRequestComplete: completeModelRequest,
         outputTokenCap,
+        usageContext: {
+          provider: target.provider,
+          ...(options.budget?.limits.billing?.mode
+            ? { billingMode: options.budget.limits.billing.mode }
+            : {}),
+          ...(options.budget?.limits.billing?.fxUsdToCny !== undefined
+            ? { fxUsdToCny: options.budget.limits.billing.fxUsdToCny }
+            : {}),
+        },
+        taskId,
+        onDiagnostic: recordDiagnostic,
       })
       const proxyRef = proxy
       registerRuntimeStop('proxy.stop', 'recording-proxy', () => proxyRef.stop())
@@ -680,13 +755,18 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
           ? options.responderFactory?.(options.budget, taskId)
           : options.responderFactory?.(undefined as unknown as BudgetController, taskId)) ??
         createLaunchCheckMockResponder(task)
-      mock = createMockModel(responder)
+      mock = createMockModel(responder, {
+        usageContext: { provider: target.provider },
+      })
       const mockRef = mock
       registerRuntimeStop('mock.stop', 'mock-provider', () => mockRef.stop())
       proxy = createRecordingProxy(`${mock.url.replace(/\/+$/, '')}/v1`, {
         beforeRequest: (info) => beforeModelRequest(info),
         onRequestComplete: completeModelRequest,
         outputTokenCap,
+        usageContext: { provider: target.provider },
+        taskId,
+        onDiagnostic: recordDiagnostic,
       })
       const proxyRef = proxy
       registerRuntimeStop('proxy.stop', 'recording-proxy', () => proxyRef.stop())
@@ -724,6 +804,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       mock = createMockModel(responder, {
         beforeRequest: (info) => beforeModelRequest(info),
         onRequestComplete: completeModelRequest,
+        ...(options.target ? { usageContext: { provider: options.target.provider } } : {}),
         ...(options.mockServe ? { serve: options.mockServe } : {}),
       })
       const mockRef = mock
@@ -916,6 +997,65 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     ? mapChildDeliveries(task, harness.home, harness.project, task.prompt)
     : []
   const workspaceDir = harness?.project ?? ''
+  // 把工具执行结果/耗时合并进逐请求诊断（按工具名顺序匹配；缺失记录保持 UNKNOWN）。
+  const stepPool = allSteps.map((step, index) => ({ step, index, used: false }))
+  const mergedDiagnostics: RequestDiagnostic[] = requestDiagnostics.map((diagnostic) => {
+    if (!diagnostic.toolCallNames || diagnostic.toolCallNames.length === 0) return diagnostic
+    const executions: RequestToolExecutionDiagnostic[] = diagnostic.toolCallNames.map((name) => {
+      const match = stepPool.find((item) => !item.used && item.step.name === name)
+      if (!match) return { name, success: 'UNKNOWN', durationMs: null }
+      match.used = true
+      const status = match.step.status
+      const success =
+        status === 'error' || status === 'failed'
+          ? false
+          : status === 'ok' || status === 'completed' || status === 'success'
+            ? true
+            : 'UNKNOWN'
+      return {
+        name,
+        success,
+        durationMs: match.step.durationMs ?? null,
+        ...(status ? { status } : {}),
+      }
+    })
+    return { ...diagnostic, toolExecutions: executions }
+  })
+  if (diagnosticsDir) {
+    try {
+      writeFileSync(
+        join(diagnosticsDir, 'request-diagnostics.json'),
+        `${JSON.stringify({ taskId, runId: runId ?? taskId, generatedAt: Date.now(), diagnostics: mergedDiagnostics }, null, 2)}\n`,
+        'utf8',
+      )
+    } catch {
+      // 诊断汇总写入失败不阻断任务。
+    }
+  }
+  const firstRequestRecord = (proxyRequests.length > 0 ? proxyRequests : mockRequests)[0]
+  const firstInputTokens =
+    usageRecords.find((record) => record.inputTokens > 0)?.inputTokens ?? null
+  const contextComposition = firstRequestRecord
+    ? analyzeContextComposition(firstRequestRecord.bodyText, {
+        requestIndex: 1,
+        providerReportedInputTokens: firstInputTokens,
+        source: proxyRequests.length > 0 ? 'recording-proxy-request-body' : 'mock-request-body',
+      })
+    : undefined
+  let toolExecutionEvidence: TaskRunEvidence['toolExecutionEvidence']
+  if (allSteps.length > 0) toolExecutionEvidence = 'complete'
+  else if (
+    mergedDiagnostics.some((item) => (item.toolCallNames?.length ?? 0) > 0) ||
+    runtimeStatus === 'budget-exhausted' ||
+    runtimeStatus === 'blocked' ||
+    runtimeStatus === 'interrupted' ||
+    mergedDiagnostics.some((item) => item.outcome === 'rejected-before-upstream')
+  ) {
+    toolExecutionEvidence = 'incomplete'
+  } else {
+    toolExecutionEvidence = 'missing'
+  }
+  const budgetSnapshot = options.budget?.snapshot()
   const evidence: TaskRunEvidence = {
     taskId,
     mode: options.mode as EvalMode,
@@ -926,6 +1066,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       ...(step.status ? { status: step.status } : {}),
       ...(step.input !== undefined ? { input: step.input } : {}),
       ...(step.output !== undefined ? { output: step.output } : {}),
+      ...(step.durationMs !== undefined ? { durationMs: step.durationMs } : {}),
       ...(step.status === 'error' ? { error: true } : {}),
     })),
     requestBodies: (mockRequests.length > 0 ? mockRequests : proxyRequests).map((item) => item.bodyText),
@@ -938,6 +1079,11 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     ...(environmentError ? { environmentError } : {}),
     ...(failureStage ? { failureStage } : {}),
     ...(errorCategory ? { errorCategory } : {}),
+    ...(mergedDiagnostics.length > 0 ? { requestDiagnostics: mergedDiagnostics } : {}),
+    ...(contextComposition ? { contextComposition } : {}),
+    toolExecutionEvidence,
+    ...(budgetSnapshot?.stopCode ? { budgetStopCode: budgetSnapshot.stopCode } : {}),
+    ...(budgetSnapshot?.stopReason ? { budgetStopReason: budgetSnapshot.stopReason } : {}),
     modelRequestStarted,
     startedAt,
     finishedAt: Date.now(),
@@ -1051,6 +1197,9 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
             modelRequestStarted,
             upstreamRequests,
             realModelRequests: options.mode === 'real-provider' ? receivedRequests : 0,
+            ...(options.budget?.stopCode ? { stopCode: options.budget.stopCode } : {}),
+            ...(options.budget?.stopReason ? { stopReason: options.budget.stopReason } : {}),
+            unknownBillingCount: options.budget?.snapshot().usage.unknownBillingRecordIds.length ?? 0,
           },
         }
       : {}),
@@ -1101,6 +1250,7 @@ export interface BatchOptions {
   electronLauncher?: HarnessOptions['electronLauncher']
   evaluateImpl?: typeof evaluateTask
   logger?: (line: string) => void
+  diagnosticsDir?: string
 }
 
 export async function runTaskBatch(options: BatchOptions): Promise<TaskExecutionResult[]> {
@@ -1234,6 +1384,7 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
           ...(options.syntheticCredentials ? { syntheticCredentials: true } : {}),
           ...(options.electronLauncher ? { electronLauncher: options.electronLauncher } : {}),
           ...(options.evaluateImpl ? { evaluateImpl: options.evaluateImpl } : {}),
+          ...(options.diagnosticsDir ? { diagnosticsDir: options.diagnosticsDir } : {}),
         })
         options.logger?.(
           `[round22] ${task.id} → ${result.evaluation?.status ?? 'no-eval'} / 得分 ${result.evaluation?.score ?? '-'} / 请求 ${result.metadata.requestCount}`,

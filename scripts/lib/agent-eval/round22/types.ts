@@ -148,6 +148,137 @@ export interface ChildDeliveryView {
 export type UsageSource = 'provider-reported' | 'provider-cost' | 'price-estimate' | 'runtime-usage'
 export type UsageOwnership = 'main' | 'parent' | 'child' | 'retry' | 'unknown'
 
+/** 费用金额的货币/计量单位（订阅额度不直接折算为人民币，除非另有已确认等价成本）。 */
+export type CostCurrency = 'CNY' | 'USD' | 'SUBSCRIPTION_ALLOWANCE' | 'UNKNOWN'
+/** 费用来源类型：严格区分实际报告、标价成本、订阅额度、本地估算、预占与结算。 */
+export type CostSourceType =
+  | 'provider-reported'
+  | 'provider-list-price'
+  | 'subscription-allowance'
+  | 'local-price-estimate'
+  | 'budget-reservation'
+  | 'budget-settlement'
+export type CostConfidence = 'verified' | 'documented' | 'inferred' | 'unverified'
+
+export interface UsageCostReport {
+  /** 原始字段路径（例如 usage.opencode.list_cost / usage.cost_cny）。 */
+  field: string
+  amount: number
+  currency: CostCurrency
+  source: CostSourceType
+  /** 单位说明（例如 USD/request list price、CNY/request 等）。 */
+  unit: string
+  confidence: CostConfidence
+  /** 适用渠道（Provider 扩展字段必须标注适用范围）。 */
+  channelScope?: string
+  note?: string
+}
+
+export interface UsageAllowanceInfo {
+  field: string
+  amount: number | null
+  /** 订阅额度消耗（不直接视作人民币金额）。 */
+  consumed: boolean
+  unit: 'UNKNOWN' | 'USD-equivalent'
+  confidence: CostConfidence
+  channelScope?: string
+  note?: string
+}
+
+export interface UsageCostInfo {
+  reports: UsageCostReport[]
+  allowance?: UsageAllowanceInfo
+  billingModeHint?: 'subscription' | 'payg' | 'unknown'
+  providerReportedZero?: boolean
+  conflicts?: string[]
+}
+
+export type BillingMode = 'subscription' | 'payg' | 'auto' | 'unknown'
+
+export type FailureClassification =
+  | 'model-failure'
+  | 'product-failure'
+  | 'eval-infrastructure-failure'
+  | 'provider-protocol-incompatible'
+  | 'budget-aborted'
+  | 'provider-transport-failure'
+  | 'user-cancelled'
+  | 'none'
+
+export type CostBasis = CostSourceType | 'unknown'
+
+export interface RequestToolExecutionDiagnostic {
+  name: string
+  success: boolean | 'UNKNOWN'
+  durationMs: number | null
+  status?: string
+}
+
+/** 单次模型请求的脱敏诊断记录（不包含请求头、凭据、完整正文或思维链）。 */
+export interface RequestDiagnostic {
+  requestId: string
+  localRequestId: string
+  sequence: number
+  taskId?: string
+  requestKind: string
+  retryKind?: string
+  requestType?: string
+  startedAt: number
+  completedAt?: number
+  firstTokenLatencyMs?: number | null
+  durationMs?: number | null
+  inputTokens?: number | null
+  outputTokens?: number | null
+  reasoningTokens?: number | null
+  cacheReadTokens?: number | null
+  cacheWriteTokens?: number | null
+  costSource?: CostSourceType | 'unknown'
+  costCurrency?: CostCurrency
+  costAmount?: number | null
+  costCny?: number | null
+  localEstimatedCostCny?: number | null
+  providerListCost?: UsageCostReport | null
+  subscriptionAllowance?: UsageAllowanceInfo | null
+  budgetReservationCny?: number | null
+  budgetSettlementCny?: number | null
+  budgetOutcome?: string
+  upstreamStatus?: number | null
+  finishReason?: string | null
+  toolCallNames?: string[]
+  toolExecutions?: RequestToolExecutionDiagnostic[]
+  followupRejected?: boolean
+  rejectionReason?: string
+  rejectionRule?: string
+  outcome?: string
+  error?: string
+  unknownBillingItems?: string[]
+  notes?: string[]
+}
+
+export interface ContextCompositionBreakdown {
+  systemPrompt: number | 'UNKNOWN'
+  toolDefinitions: number | 'UNKNOWN'
+  projectRules: number | 'UNKNOWN'
+  agentsMd: number | 'UNKNOWN'
+  skillInstructions: number | 'UNKNOWN'
+  longTermMemory: number | 'UNKNOWN'
+  historyMessages: number | 'UNKNOWN'
+  userOriginalTask: number | 'UNKNOWN'
+  otherFramework: number | 'UNKNOWN'
+}
+
+export interface ContextCompositionAnalysis {
+  source: string
+  requestIndex: number
+  protocol: string
+  providerReportedInputTokens: number | 'UNKNOWN'
+  localEstimatedInputTokens: number | 'UNKNOWN'
+  localBreakdown: ContextCompositionBreakdown
+  differenceProviderMinusLocal: number | 'UNKNOWN'
+  method: string
+  notes: string[]
+}
+
 export interface ModelUsageRecord {
   id: string
   taskId: string
@@ -184,6 +315,16 @@ export interface ModelUsageRecord {
   unknownBillingItems?: string[]
   /** 结算说明（错误/取消等）。 */
   note?: string
+  /** 结构化费用来源/单位/订阅额度信息（Round 22.2 第五阶段）。 */
+  costInfo?: UsageCostInfo
+  /** 实际用于预算判定的费用基础。 */
+  costBasis?: CostBasis
+  /** 结算模式（订阅 / 按量）标记。 */
+  billingMode?: 'subscription' | 'payg' | 'unknown'
+  /** Provider 报告费用的货币/折算明细。 */
+  providerListCostCny?: number | null
+  subscriptionAllowanceConsumed?: boolean
+  providerReportedZeroCost?: boolean
   timestamp: number
 }
 
@@ -193,6 +334,7 @@ export interface ToolCallView {
   input?: unknown
   output?: string
   error?: boolean
+  durationMs?: number
 }
 
 /** 单次任务运行的原始证据（由 runner 收集；验收器只消费客观证据）。 */
@@ -221,6 +363,15 @@ export interface TaskRunEvidence {
   modelRequestStarted?: boolean | 'UNKNOWN'
   /** 工具结果状态未知（异常中断/结果丢失）次数。 */
   unknownToolResults?: number
+  /** 工具执行证据完整性（Round 22.2 第五阶段）：缺失时不得默认工具成功率 0%。 */
+  toolExecutionEvidence?: 'complete' | 'incomplete' | 'missing'
+  /** 每次模型请求的脱敏诊断。 */
+  requestDiagnostics?: RequestDiagnostic[]
+  /** 首次请求上下文组成分析。 */
+  contextComposition?: ContextCompositionAnalysis
+  /** 预算停止码与原因（用于失败分类）。 */
+  budgetStopCode?: string
+  budgetStopReason?: string
   startedAt?: number
   finishedAt?: number
   notes?: string[]
@@ -268,6 +419,14 @@ export interface TaskEvaluation {
   startupFailure?: boolean
   failureStage?: string
   errorCategory?: string
+  /** 失败分类：区分模型/产品/基础设施/Provider 协议/预算中止。 */
+  failureClassification?: FailureClassification
+  /** 是否属于有效模型能力样本（blocked/预算/协议/基础设施失败为 false）。 */
+  countsAsValidCapabilitySample?: boolean
+  /** 是否被预算闸门中止。 */
+  budgetAborted?: boolean
+  /** 工具执行证据完整性；缺失时工具成功率记 UNKNOWN。 */
+  toolExecutionEvidence?: 'complete' | 'incomplete' | 'missing'
   durationMs: number | null
   notes: string[]
 }

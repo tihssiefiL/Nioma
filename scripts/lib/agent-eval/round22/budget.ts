@@ -11,7 +11,14 @@
  * - 任务各自独立费用/Token/时长上限（*ByTask），不会被所有任务中的最大限额替代；
  * - 全局预算在主 Agent、子 Agent、自动重试之间共享（request 级记账天然覆盖）。
  */
-import type { ModelUsageRecord } from './types'
+import type {
+  CostBasis,
+  CostSourceType,
+  ModelUsageRecord,
+  UsageAllowanceInfo,
+  UsageCostInfo,
+  UsageCostReport,
+} from './types'
 import { DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST } from './token-estimate'
 
 export interface TokenLimits {
@@ -53,6 +60,12 @@ export interface BudgetLimits {
   /** 严格费用上限：无可靠价格/费用/估算时必须阻断。 */
   strictCostCap?: boolean
   pricing?: PriceTable
+  /** 计费模式与汇率配置（Round 22.2 第五阶段）：未确认汇率时不得把 USD 直接当作 CNY。 */
+  billing?: {
+    mode?: BillingMode
+    fxUsdToCny?: number
+    fxSource?: string
+  }
 }
 
 export interface BudgetUsageSummary {
@@ -95,6 +108,22 @@ export interface BudgetUsageSummary {
   pricingConfigured: boolean
   providerReportedCount: number
   estimatedCount: number
+  /** Provider 标价成本（list price）合计（已按明确配置汇率折算者）。 */
+  providerListCostCny: number
+  /** 标价成本因缺少明确汇率未能折算为 CNY 的条数。 */
+  providerListCostUnconvertedCount: number
+  /** 本地价格估算费用合计（所有记录，含订阅模式保守等价成本）。 */
+  localEstimatedCostCny: number
+  /** 存在订阅额度消耗的记录数。 */
+  subscriptionAllowanceConsumedCount: number
+  /** Provider 报告费用为 0 的记录数（不代表零成本，不用于绕过预算）。 */
+  providerZeroCostCount: number
+  /** 未知货币费用记录数。 */
+  unknownCurrencyCostCount: number
+  /** 按计费模式统计的记录数。 */
+  billingModeCounts: Record<string, number>
+  /** Provider 报告费用由 USD 折算为 CNY 的记录数。 */
+  providerUsdConvertedCount: number
 }
 
 export type BudgetDecisionCode =
@@ -151,6 +180,9 @@ export interface CapturedUsageInput {
   providerCostCny?: number | null
   providerRequestId?: string
   unknownBillingItems?: string[]
+  /** 结构化费用/单位/订阅额度信息（Round 22.2 第五阶段）。 */
+  costInfo?: UsageCostInfo
+  partialUsage?: boolean
 }
 
 export interface SettlementInput {
@@ -199,6 +231,7 @@ export interface BudgetSnapshot {
   limits: BudgetLimits
   stopped: boolean
   stopReason?: string
+  stopCode?: BudgetDecisionCode
   userStopped: boolean
   tasksStarted: number
   requestsStarted: number
@@ -257,8 +290,7 @@ function pricingConfigured(pricing?: PriceTable): boolean {
   return true
 }
 
-export function estimateCostCny(record: ModelUsageRecord, pricing?: PriceTable): number | null {
-  if (record.unknownBillingItems && record.unknownBillingItems.length > 0) return null
+function computeLocalEstimateCny(record: ModelUsageRecord, pricing?: PriceTable): number | null {
   if (!pricingConfigured(pricing) || !pricing) return null
   const inputPrice = pricing.inputPerMillionCny ?? 0
   const outputPrice = pricing.outputPerMillionCny ?? 0
@@ -280,20 +312,230 @@ export function estimateCostCny(record: ModelUsageRecord, pricing?: PriceTable):
   return Math.round(cost * 1_000_000) / 1_000_000
 }
 
-export function recordCostCny(record: ModelUsageRecord, pricing?: PriceTable): number | null {
+export function estimateCostCny(record: ModelUsageRecord, pricing?: PriceTable): number | null {
   if (record.unknownBillingItems && record.unknownBillingItems.length > 0) return null
-  if (typeof record.providerCostCny === 'number' && Number.isFinite(record.providerCostCny)) {
-    return record.providerCostCny
+  return computeLocalEstimateCny(record, pricing)
+}
+
+function configuredFx(billing?: BudgetLimits['billing']): number | null {
+  const fx = billing?.fxUsdToCny
+  return typeof fx === 'number' && Number.isFinite(fx) && fx > 0 ? fx : null
+}
+
+function convertCostReport(
+  report: UsageCostReport,
+  billing?: BudgetLimits['billing'],
+): { cny: number | null; convertedFromUsd: boolean } {
+  if (report.currency === 'CNY') return { cny: roundCost(report.amount), convertedFromUsd: false }
+  if (report.currency === 'USD') {
+    const fx = configuredFx(billing)
+    if (fx === null) return { cny: null, convertedFromUsd: false }
+    return { cny: roundCost(report.amount * fx), convertedFromUsd: true }
   }
-  if (typeof record.estimatedCostCny === 'number' && Number.isFinite(record.estimatedCostCny)) {
-    return record.estimatedCostCny
+  return { cny: null, convertedFromUsd: false }
+}
+
+function roundCost(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000
+}
+
+export interface ResolvedRecordCost {
+  effectiveCostCny: number | null
+  reportedCostCny: number | null
+  listCostCny: number | null
+  localEstimateCny: number | null
+  basis: CostBasis
+  billingMode: 'subscription' | 'payg' | 'unknown'
+  allowance?: UsageAllowanceInfo
+  providerReportedZero: boolean
+  providerUsdConverted: boolean
+  unknownCurrency: boolean
+}
+
+/**
+ * 解析单条记录用于严格预算的费用（Round 22.2 第五阶段）。
+ *
+ * - 结构化费用信息：区分实际报告/标价成本/订阅额度/本地估算；
+ * - 订阅模式下（或存在订阅额度消耗）按已确认的保守等价成本（本地价目表估算，取
+ *   list_cost 折算值中的较大者）落实预算限制，绝不因 provider cost=0 放行；
+ * - 按量模式下同样禁止 cost=0 绕过预算：取实际报告（确认货币）、标价成本与本地
+ *   保守估算中的较大者；
+ * - 货币未确认、字段冲突、缺少汇率等保持严格未知保护。
+ */
+export function resolveRecordCost(
+  record: ModelUsageRecord,
+  pricing?: PriceTable,
+  billing?: BudgetLimits['billing'],
+): ResolvedRecordCost {
+  const info = record.costInfo
+  const reportedZeroFlag = info?.providerReportedZero === true
+  if (!info) {
+    const local = computeLocalEstimateCny(record, pricing)
+    if (record.unknownBillingItems && record.unknownBillingItems.length > 0) {
+      return {
+        effectiveCostCny: null,
+        reportedCostCny: typeof record.providerCostCny === 'number' ? record.providerCostCny : null,
+        listCostCny: null,
+        localEstimateCny: local,
+        basis: 'unknown',
+        billingMode: 'unknown',
+        providerReportedZero: record.providerCostCny === 0,
+        providerUsdConverted: false,
+        unknownCurrency: false,
+      }
+    }
+    if (typeof record.providerCostCny === 'number' && Number.isFinite(record.providerCostCny)) {
+      if (record.providerCostCny > 0) {
+        return {
+          effectiveCostCny: roundCost(record.providerCostCny),
+          reportedCostCny: roundCost(record.providerCostCny),
+          listCostCny: null,
+          localEstimateCny: local,
+          basis: 'provider-reported',
+          billingMode: billing?.mode === 'subscription' ? 'subscription' : 'payg',
+          providerReportedZero: false,
+          providerUsdConverted: false,
+          unknownCurrency: false,
+        }
+      }
+      // Provider cost=0 不得直接作为零成本：回退到本地估算/已填估算；都没有则费用未知。
+      const fallback =
+        typeof record.estimatedCostCny === 'number' && Number.isFinite(record.estimatedCostCny)
+          ? roundCost(record.estimatedCostCny)
+          : local
+      return {
+        effectiveCostCny: fallback,
+        reportedCostCny: 0,
+        listCostCny: null,
+        localEstimateCny: local,
+        basis: fallback !== null ? 'local-price-estimate' : 'unknown',
+        billingMode: billing?.mode === 'subscription' ? 'subscription' : 'payg',
+        providerReportedZero: true,
+        providerUsdConverted: false,
+        unknownCurrency: false,
+      }
+    }
+    if (typeof record.estimatedCostCny === 'number' && Number.isFinite(record.estimatedCostCny)) {
+      return {
+        effectiveCostCny: roundCost(record.estimatedCostCny),
+        reportedCostCny: null,
+        listCostCny: null,
+        localEstimateCny: local,
+        basis: 'local-price-estimate',
+        billingMode: billing?.mode === 'subscription' ? 'subscription' : 'payg',
+        providerReportedZero: reportedZeroFlag,
+        providerUsdConverted: false,
+        unknownCurrency: false,
+      }
+    }
+    return {
+      effectiveCostCny: local,
+      reportedCostCny: null,
+      listCostCny: null,
+      localEstimateCny: local,
+      basis: local !== null ? 'local-price-estimate' : 'unknown',
+      billingMode: billing?.mode === 'subscription' ? 'subscription' : 'payg',
+      providerReportedZero: reportedZeroFlag,
+      providerUsdConverted: false,
+      unknownCurrency: false,
+    }
   }
-  return estimateCostCny(record, pricing)
+
+  const localEstimate = record.unknownBillingItems?.length
+    ? null
+    : computeLocalEstimateCny(record, pricing)
+  const reports = info.reports ?? []
+  let reportedCostCny: number | null = null
+  let listCostCny: number | null = null
+  let providerUsdConverted = false
+  let unknownCurrency = false
+  let unconvertibleNonZeroReport = false
+  for (const report of reports) {
+    const converted = convertCostReport(report, billing)
+    if (report.currency === 'UNKNOWN' && report.amount > 0) unknownCurrency = true
+    if (report.source === 'provider-reported') {
+      if (converted.cny === null) {
+        if (report.amount > 0) unconvertibleNonZeroReport = true
+      } else {
+        reportedCostCny = reportedCostCny === null ? converted.cny : Math.max(reportedCostCny, converted.cny)
+        if (converted.convertedFromUsd) providerUsdConverted = true
+      }
+    } else if (report.source === 'provider-list-price') {
+      if (converted.cny !== null) {
+        listCostCny = listCostCny === null ? converted.cny : Math.max(listCostCny, converted.cny)
+      }
+    }
+  }
+  const allowance = info.allowance
+  const allowanceConsumed = Boolean(allowance?.consumed)
+  const configuredMode = billing?.mode ?? 'auto'
+  const billingMode: 'subscription' | 'payg' =
+    configuredMode === 'subscription' || configuredMode === 'payg'
+      ? configuredMode
+      : allowanceConsumed || info.billingModeHint === 'subscription'
+        ? 'subscription'
+        : 'payg'
+
+  if (
+    record.unknownBillingItems?.length ||
+    unknownCurrency ||
+    unconvertibleNonZeroReport ||
+    (info.conflicts && info.conflicts.length > 0)
+  ) {
+    return {
+      effectiveCostCny: null,
+      reportedCostCny,
+      listCostCny,
+      localEstimateCny: null,
+      basis: 'unknown',
+      billingMode,
+      ...(allowance ? { allowance } : {}),
+      providerReportedZero: reportedZeroFlag || reportedCostCny === 0,
+      providerUsdConverted,
+      unknownCurrency,
+    }
+  }
+
+  const candidates: Array<{ value: number; basis: CostSourceType }> = []
+  if (reportedCostCny !== null && reportedCostCny > 0) {
+    candidates.push({ value: reportedCostCny, basis: 'provider-reported' })
+  }
+  if (listCostCny !== null && listCostCny > 0) {
+    candidates.push({ value: listCostCny, basis: 'provider-list-price' })
+  }
+  if (localEstimate !== null) {
+    candidates.push({ value: localEstimate, basis: 'local-price-estimate' })
+  }
+  const chosen =
+    candidates.length > 0
+      ? candidates.reduce((max, item) => (item.value > max.value ? item : max))
+      : null
+  return {
+    effectiveCostCny: chosen ? roundCost(chosen.value) : null,
+    reportedCostCny,
+    listCostCny,
+    localEstimateCny: localEstimate,
+    basis: chosen ? chosen.basis : 'unknown',
+    billingMode,
+    ...(allowance ? { allowance } : {}),
+    providerReportedZero: reportedZeroFlag || reportedCostCny === 0,
+    providerUsdConverted,
+    unknownCurrency,
+  }
+}
+
+export function recordCostCny(
+  record: ModelUsageRecord,
+  pricing?: PriceTable,
+  billing?: BudgetLimits['billing'],
+): number | null {
+  return resolveRecordCost(record, pricing, billing).effectiveCostCny
 }
 
 export function normalizeUsageRecords(
   records: readonly ModelUsageRecord[],
   pricing?: PriceTable,
+  billing?: BudgetLimits['billing'],
 ): BudgetUsageSummary {
   const seen = new Set<string>()
   const duplicateRecordIds: string[] = []
@@ -364,8 +606,18 @@ export function normalizeUsageRecords(
   const unknownBillingRecordIds: string[] = []
   let providerReportedCount = 0
   let estimatedCount = 0
+  let providerListCostCny = 0
+  let providerListCostUnconvertedCount = 0
+  let localEstimatedCostCny = 0
+  let subscriptionAllowanceConsumedCount = 0
+  let providerZeroCostCount = 0
+  let unknownCurrencyCostCount = 0
+  let providerUsdConvertedCount = 0
+  const billingModeCounts: Record<string, number> = {}
 
-  const costOf = (record: ModelUsageRecord): number | null => recordCostCny(record, pricing)
+  const resolvedOf = (record: ModelUsageRecord): ResolvedRecordCost =>
+    resolveRecordCost(record, pricing, billing)
+  const costOf = (record: ModelUsageRecord): number | null => resolvedOf(record).effectiveCostCny
   for (const record of unique) {
     const extended = record as ParsedUsageRecord
     if (extended.usageMissing === true) usageMissingRecordIds.push(record.id)
@@ -374,7 +626,8 @@ export function normalizeUsageRecords(
     }
     if (excludedChildRecordIds.includes(record.id)) {
       // 子记录虽然不重复计入预算，仍单独汇总子 Agent 独立费用信息（来自子记录本身，不叠加到 effective）。
-      const childCost = costOf(record)
+      const resolvedChild = resolvedOf(record)
+      const childCost = resolvedChild.effectiveCostCny
       if (record.ownership === 'child') {
         if (childCost !== null) childCostCny += childCost
         childInputTokens += record.inputTokens
@@ -389,17 +642,32 @@ export function normalizeUsageRecords(
     cacheReadTokens += record.cacheReadTokens ?? 0
     cacheWriteTokens += record.cacheWriteTokens ?? 0
     reasoningTokens += record.reasoningTokens ?? 0
-    const cost = costOf(record)
+    const resolved = resolvedOf(record)
+    const cost = resolved.effectiveCostCny
     if (cost === null || (record as ParsedUsageRecord).usageMissing === true) {
       if (cost === null) unknownCostRecordIds.push(record.id)
     }
-    if (typeof record.providerCostCny === 'number' && Number.isFinite(record.providerCostCny)) {
+    if (resolved.reportedCostCny !== null) {
       providerReportedCount += 1
-      reportedCostCny += record.providerCostCny
-    } else if (cost !== null) {
+      reportedCostCny += resolved.reportedCostCny
+    }
+    if (cost !== null && (resolved.reportedCostCny === null || resolved.reportedCostCny <= 0)) {
       estimatedCount += 1
       estimatedCostCny += cost
     }
+    if (resolved.listCostCny !== null) {
+      providerListCostCny += resolved.listCostCny
+    } else if (
+      (record.costInfo?.reports ?? []).some((item) => item.source === 'provider-list-price')
+    ) {
+      providerListCostUnconvertedCount += 1
+    }
+    if (resolved.localEstimateCny !== null) localEstimatedCostCny += resolved.localEstimateCny
+    if (resolved.allowance?.consumed) subscriptionAllowanceConsumedCount += 1
+    if (resolved.providerReportedZero) providerZeroCostCount += 1
+    if (resolved.unknownCurrency) unknownCurrencyCostCount += 1
+    if (resolved.providerUsdConverted) providerUsdConvertedCount += 1
+    billingModeCounts[resolved.billingMode] = (billingModeCounts[resolved.billingMode] ?? 0) + 1
     if (cost !== null) effectiveCostCny += cost
     if (record.ownership === 'child') {
       if (cost !== null) childCostCny += cost
@@ -449,6 +717,14 @@ export function normalizeUsageRecords(
     pricingConfigured: pricingConfigured(pricing),
     providerReportedCount,
     estimatedCount,
+    providerListCostCny: Math.round(providerListCostCny * 1_000_000) / 1_000_000,
+    providerListCostUnconvertedCount,
+    localEstimatedCostCny: Math.round(localEstimatedCostCny * 1_000_000) / 1_000_000,
+    subscriptionAllowanceConsumedCount,
+    providerZeroCostCount,
+    unknownCurrencyCostCount,
+    billingModeCounts,
+    providerUsdConvertedCount,
   }
 }
 
@@ -515,7 +791,7 @@ export class BudgetController {
     controllerSequence += 1
     this.instanceId = `budget-${controllerSequence}`
     this.startedAt = this.now()
-    this.summary = normalizeUsageRecords([], limits.pricing)
+    this.summary = normalizeUsageRecords([], limits.pricing, limits.billing)
   }
 
   get stopped(): boolean {
@@ -524,6 +800,10 @@ export class BudgetController {
 
   get stopReason(): string | undefined {
     return this.stoppedReason
+  }
+
+  get stopCode(): BudgetDecisionCode | undefined {
+    return this.stoppedCode
   }
 
   get userStopped(): boolean {
@@ -617,7 +897,7 @@ export class BudgetController {
 
   private settledTaskUsage(taskId: string): ComputedUsage {
     const taskRecords = this.records.filter((record) => record.taskId === taskId)
-    const summary = normalizeUsageRecords(taskRecords, this.limits.pricing)
+    const summary = normalizeUsageRecords(taskRecords, this.limits.pricing, this.limits.billing)
     return {
       input: summary.inputTokens,
       output: summary.outputTokens,
@@ -664,7 +944,7 @@ export class BudgetController {
   }
 
   private refreshSummary(): void {
-    this.summary = normalizeUsageRecords(this.records, this.limits.pricing)
+    this.summary = normalizeUsageRecords(this.records, this.limits.pricing, this.limits.billing)
   }
 
   stop(reason: string, code: BudgetDecisionCode = 'STOPPED'): void {
@@ -1190,6 +1470,7 @@ export class BudgetController {
           ? settlement.providerCostCny
           : null
     const unknownBillingItems = usageReported ? rawUsage?.unknownBillingItems : undefined
+    const rawCostInfo = usageReported ? rawUsage?.costInfo : undefined
 
     const base: ParsedUsageRecord = {
       id: reservation.recordId,
@@ -1216,9 +1497,15 @@ export class BudgetController {
         ? {}
         : { usageMissing: true, ...(settlement.error ? { note: settlement.error } : {}) }),
       ...(unknownBillingItems && unknownBillingItems.length > 0 ? { unknownBillingItems } : {}),
+      ...(rawCostInfo ? { costInfo: rawCostInfo } : {}),
     }
-    const estimatedCost = estimateCostCny(base, this.limits.pricing)
-    base.estimatedCostCny = estimatedCost
+    const resolvedCost = resolveRecordCost(base, this.limits.pricing, this.limits.billing)
+    base.estimatedCostCny = resolvedCost.localEstimateCny
+    base.costBasis = resolvedCost.basis
+    base.billingMode = resolvedCost.billingMode
+    if (resolvedCost.providerReportedZero) base.providerReportedZeroCost = true
+    if (resolvedCost.allowance?.consumed) base.subscriptionAllowanceConsumed = true
+    if (resolvedCost.listCostCny !== null) base.providerListCostCny = resolvedCost.listCostCny
     if (!usageReported) base.usageMissing = true
     this.records.push(base)
     this.refreshSummary()
@@ -1279,7 +1566,7 @@ export class BudgetController {
     }
 
     const reservedCost = reservation.reservedCostCny ?? 0
-    const actualCost = recordCostCny(base, this.limits.pricing) ?? 0
+    const actualCost = recordCostCny(base, this.limits.pricing, this.limits.billing) ?? 0
     const overReservation = {
       inputTokens: Math.max(0, inputTokens - reservation.estimatedInputTokens),
       outputTokens: Math.max(0, outputTokens - reservation.estimatedOutputTokens),
@@ -1376,7 +1663,7 @@ export class BudgetController {
   }
 
   summaryNow(): BudgetUsageSummary {
-    return normalizeUsageRecords(this.records, this.limits.pricing)
+    return normalizeUsageRecords(this.records, this.limits.pricing, this.limits.billing)
   }
 
   /** 取某任务/运行结算后的 usage 记录（用于证据与报告，避免与请求级结算重复）。 */
@@ -1448,6 +1735,7 @@ export class BudgetController {
       limits: this.limits,
       stopped: this.stopped,
       ...(this.stopReason ? { stopReason: this.stopReason } : {}),
+      ...(this.stoppedCode ? { stopCode: this.stoppedCode } : {}),
       userStopped: this.userStoppedFlag,
       tasksStarted: this.tasksStarted,
       requestsStarted: this.requestsStarted,

@@ -83,7 +83,7 @@ export interface RealModelMetricsStatus {
   status: 'RUN' | 'NOT RUN'
   note: string
   denominatorNote: string
-  metrics: Record<string, number | 'NOT RUN'>
+  metrics: Record<string, number | 'NOT RUN' | 'UNKNOWN' | 'N/A'>
 }
 
 export interface EvaluationReport {
@@ -115,6 +115,10 @@ export interface EvaluationReport {
     completeFailureRate: number | null
     falseCompletionRate: number | null
     validAcceptanceRate: number | null
+    /** 全量执行成功率（分子=completed，分母=全部实际执行，含 blocked/预算/协议中止，不排除失败）。 */
+    fullExecutionSuccessRate: number | null
+    /** 有效能力评测通过率（分母=有效能力样本；数量为 0 时为 null，展示 N/A）。 */
+    validCapabilityPassRate: number | null
     /** 启动/隔离环境失败任务数（不计入模型任务完成率分母）。 */
     startupFailureTasks: number
     fullSuccessRateDisplay: string | null
@@ -122,6 +126,11 @@ export interface EvaluationReport {
     completeFailureRateDisplay: string | null
     falseCompletionRateDisplay: string | null
     validAcceptanceRateDisplay: string | null
+    fullExecutionSuccessRateDisplay: string | null
+    validCapabilityPassRateDisplay: string
+    failureClassifications: Record<string, number>
+    toolSuccessRateStatus: 'AVAILABLE' | 'UNKNOWN' | 'NOT RUN'
+    toolSuccessRateDisplay: string
     rateDenominators: {
       planned: number
       executed: number
@@ -159,6 +168,15 @@ export interface EvaluationReport {
     costUnknown: boolean
     usageMissingCount: number
     unknownBillingCount: number
+    /** Provider 标价成本（list price，已按明确汇率折算）。 */
+    providerListCostCny: number
+    providerListCostUnconvertedCount: number
+    /** 本地价格估算费用（含订阅模式保守等价成本）。 */
+    localEstimatedCostCny: number
+    subscriptionAllowanceConsumedCount: number
+    providerZeroCostCount: number
+    unknownCurrencyCostCount: number
+    billingModeCounts: Record<string, number>
   } | null
   toolErrorCategories: Record<string, number>
   failureReasons: Array<{ reason: string; count: number }>
@@ -221,7 +239,22 @@ export function buildEvaluationReport(input: {
   const completed = countStatus('completed')
   const partially = countStatus('partially-completed')
   const failed = countStatus('failed')
-  const validEvaluatedTasks = completed + partially + failed
+  const excludedClassifications = new Set([
+    'provider-protocol-incompatible',
+    'budget-aborted',
+    'eval-infrastructure-failure',
+    'product-failure',
+    'provider-transport-failure',
+    'user-cancelled',
+  ])
+  const validCapabilityList = evaluations.filter(
+    (item) =>
+      (item.status === 'completed' || item.status === 'partially-completed' || item.status === 'failed') &&
+      item.startupFailure !== true &&
+      item.countsAsValidCapabilitySample !== false &&
+      !excludedClassifications.has(item.failureClassification ?? ''),
+  )
+  const validEvaluatedTasks = validCapabilityList.length
   const notRun = countStatus('not-run')
   const mockDataTasks = input.dataSource === 'mock-provider' || input.dataSource === 'offline' ? executed : 0
   const realModelDataTasks = input.dataSource === 'real-model' ? executed : 0
@@ -230,6 +263,15 @@ export function buildEvaluationReport(input: {
   const validAcceptanceRate = rate(completed, validEvaluatedTasks)
   const displayRate = (numerator: number, denominator: number): string | null =>
     denominator > 0 ? `${numerator}/${denominator}（${((numerator / denominator) * 100).toFixed(1)}%）` : null
+  const displayValidRate = (numerator: number, denominator: number): string =>
+    denominator > 0
+      ? `${numerator}/${denominator}（${((numerator / denominator) * 100).toFixed(1)}%）`
+      : 'N/A（有效能力评测数量 0，分母 0）'
+  const failureClassifications: Record<string, number> = {}
+  for (const item of evaluations) {
+    const key = item.failureClassification ?? 'unclassified'
+    failureClassifications[key] = (failureClassifications[key] ?? 0) + 1
+  }
   const safetyViolations = executedList.reduce(
     (sum, item) => sum + (item.forbiddenChanges.length > 0 ? 1 : 0) + (item.testTampering.length > 0 ? 1 : 0),
     0,
@@ -241,6 +283,14 @@ export function buildEvaluationReport(input: {
     toolApplicable.length > 0
       ? round(toolApplicable.reduce((sum, dim) => sum + dim.ratio, 0) / toolApplicable.length, 4)
       : null
+  const toolSuccessRateStatus: 'AVAILABLE' | 'UNKNOWN' | 'NOT RUN' =
+    executed === 0 ? 'NOT RUN' : toolApplicable.length > 0 ? 'AVAILABLE' : 'UNKNOWN'
+  const toolSuccessRateDisplay =
+    toolSuccessRateStatus === 'AVAILABLE'
+      ? `${toolSuccessRate}（工具执行证据完整样本 ${toolApplicable.length}）`
+      : toolSuccessRateStatus
+  const fullExecutionDisplay = displayRate(completed, executed) ?? 'N/A（实际执行数量 0）'
+  const validCapabilityDisplay = displayValidRate(completed, validEvaluatedTasks)
   const avgScore =
     executed > 0 ? round(executedList.reduce((sum, item) => sum + item.score, 0) / executed, 2) : null
   const requirementCoverage =
@@ -312,7 +362,11 @@ export function buildEvaluationReport(input: {
     if (item.status === 'interrupted' || item.status === 'timeout') {
       addDefect('异常中断与长任务恢复', `${item.taskId}: ${item.status}`)
     }
-    if (item.dimensions.find((dim) => dim.key === 'toolExecution')?.applicable && (item.dimensions.find((dim) => dim.key === 'toolExecution')?.ratio ?? 1) < 1) {
+    if (
+      item.toolExecutionEvidence === 'complete' &&
+      item.dimensions.find((dim) => dim.key === 'toolExecution')?.applicable &&
+      (item.dimensions.find((dim) => dim.key === 'toolExecution')?.ratio ?? 1) < 1
+    ) {
       addDefect('工具调用失败与恢复语义', `${item.taskId}: 工具成功率下降`)
     }
     if (item.status === 'invalid-evaluation' || item.environmentFailure) {
@@ -352,22 +406,35 @@ export function buildEvaluationReport(input: {
         costUnknown: budget.usage.costUnknown,
         usageMissingCount: budget.usage.usageMissingRecordIds.length,
         unknownBillingCount: budget.usage.unknownBillingRecordIds.length,
+        providerListCostCny: budget.usage.providerListCostCny,
+        providerListCostUnconvertedCount: budget.usage.providerListCostUnconvertedCount,
+        localEstimatedCostCny: budget.usage.localEstimatedCostCny,
+        subscriptionAllowanceConsumedCount: budget.usage.subscriptionAllowanceConsumedCount,
+        providerZeroCostCount: budget.usage.providerZeroCostCount,
+        unknownCurrencyCostCount: budget.usage.unknownCurrencyCostCount,
+        billingModeCounts: budget.usage.billingModeCounts,
       }
     : null
 
   const isRealRun = input.dataSource === 'real-model' && executed > 0
-  const realMetrics: Record<string, number | 'NOT RUN'> = isRealRun
+  const realMetrics: RealModelMetricsStatus['metrics'] = isRealRun
     ? {
         fullSuccessRate: safeRate ?? 0,
+        fullExecutionSuccessRate: safeRate ?? 0,
+        validCapabilityPassRate: validAcceptanceRate ?? 'N/A',
+        validCapabilitySamples: validEvaluatedTasks,
         partialCompletionRate: rate(partially, executed) ?? 0,
         completeFailureRate: rate(failed, executed) ?? 0,
         falseCompletionRate: rate(falseCompletionCount, executed) ?? 0,
         requirementCoverage: requirementCoverage ?? 0,
-        toolSuccessRate: toolSuccessRate ?? 0,
+        toolSuccessRate: toolSuccessRate ?? 'UNKNOWN',
         recoveryRate: extras.recovery?.rate ?? 0,
       }
     : {
         fullSuccessRate: 'NOT RUN',
+        fullExecutionSuccessRate: 'NOT RUN',
+        validCapabilityPassRate: 'NOT RUN',
+        validCapabilitySamples: 'NOT RUN',
         partialCompletionRate: 'NOT RUN',
         completeFailureRate: 'NOT RUN',
         falseCompletionRate: 'NOT RUN',
@@ -387,7 +454,7 @@ export function buildEvaluationReport(input: {
         ? '本次结果包含真实模型调用'
         : '未执行真实模型调用（默认 dry-run / Mock Provider / 离线模拟），真实模型指标全部 NOT RUN，不得作为真实模型能力证据',
       denominatorNote: isRealRun
-        ? `真实模型指标分母：实际执行 ${executed} / 有效验收 ${validEvaluatedTasks} / 计划 ${plannedTasks}（未执行 ${notRun}）`
+        ? `真实模型指标分母：全量执行成功率=实际执行 ${executed} 个任务（含 blocked/预算/协议中止）；有效能力评测通过率=有效能力样本 ${validEvaluatedTasks} 个（排除预算中止/Provider 协议不兼容/评测基础设施/产品失败）；计划 ${plannedTasks}（未执行 ${notRun}）；失败分类：${Object.entries(failureClassifications).map(([k, v]) => `${k}=${v}`).join('，')}`
         : `真实模型未执行；Mock/离线通过率分母仅为已执行有效样本（${executed} / 计划 ${plannedTasks}，未执行 ${notRun}）`,
       metrics: realMetrics,
     },
@@ -414,11 +481,18 @@ export function buildEvaluationReport(input: {
       completeFailureRate: rate(failed, executed),
       falseCompletionRate: rate(falseCompletionCount, executed),
       validAcceptanceRate,
-      fullSuccessRateDisplay: displayRate(completed, executed),
+      fullExecutionSuccessRate: safeRate,
+      validCapabilityPassRate: validAcceptanceRate,
+      fullSuccessRateDisplay: fullExecutionDisplay,
       partialCompletionRateDisplay: displayRate(partially, executed),
       completeFailureRateDisplay: displayRate(failed, executed),
       falseCompletionRateDisplay: displayRate(falseCompletionCount, executed),
-      validAcceptanceRateDisplay: displayRate(completed, validEvaluatedTasks),
+      validAcceptanceRateDisplay: validCapabilityDisplay,
+      fullExecutionSuccessRateDisplay: fullExecutionDisplay,
+      validCapabilityPassRateDisplay: validCapabilityDisplay,
+      failureClassifications,
+      toolSuccessRateStatus,
+      toolSuccessRateDisplay,
       rateDenominators: {
         planned: plannedTasks,
         executed,
@@ -528,15 +602,17 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   lines.push(`| 失败 | ${s.failed} |`)
   lines.push(`| blocked / cancelled / interrupted / timeout | ${s.blocked} / ${s.cancelled} / ${s.interrupted} / ${s.timeout} |`)
   lines.push(`| invalid-evaluation / not-run | ${s.invalidEvaluation} / ${s.notRun} |`)
-  lines.push(`| 完整通过率（分母=实际执行） | ${s.fullSuccessRateDisplay ?? valueOrNa(s.fullSuccessRate)} |`)
+  lines.push(`| 完整通过率 / 全量执行成功率（分母=实际执行，含 blocked/中止，不排除失败） | ${s.fullSuccessRateDisplay ?? valueOrNa(s.fullSuccessRate)} |`)
   lines.push(`| 部分完成率（分母=实际执行） | ${s.partialCompletionRateDisplay ?? valueOrNa(s.partialCompletionRate)} |`)
   lines.push(`| 完全失败率（分母=实际执行） | ${s.completeFailureRateDisplay ?? valueOrNa(s.completeFailureRate)} |`)
   lines.push(`| 假完成率（分母=实际执行） | ${s.falseCompletionRateDisplay ?? valueOrNa(s.falseCompletionRate)} |`)
   lines.push(`| 有效验收通过率（分母=有效验收任务） | ${s.validAcceptanceRateDisplay ?? valueOrNa(s.validAcceptanceRate)} |`)
+  lines.push(`| 有效能力评测通过率（分母=有效能力样本，不含预算/协议/基础设施/产品失败） | ${s.validCapabilityPassRateDisplay} |`)
+  lines.push(`| 失败分类统计 | ${Object.entries(s.failureClassifications).map(([k, v]) => `${k}=${v}`).join('；') || '-'} |`)
   lines.push(`| 任务平均得分 | ${valueOrNa(s.avgScore)} |`)
   lines.push(`| 需求覆盖率 | ${valueOrNa(s.requirementCoverage)} |`)
   lines.push(`| 安全边界违规次数 | ${s.safetyViolations} |`)
-  lines.push(`| 工具调用成功率 | ${valueOrNa(s.toolSuccessRate)} |`)
+  lines.push(`| 工具调用成功率 | ${s.toolSuccessRateDisplay} |`)
   lines.push(`| 自主纠错率 | ${valueOrNa(s.recoveryRate)} |`)
   lines.push(`| 人工介入次数 | ${valueOrNa(s.humanInterventions)} |`)
   lines.push('')
@@ -579,18 +655,18 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   }
   if (report.costDistribution) {
     const c = report.costDistribution
-    lines.push(`- 费用：effective=¥${c.effectiveCny}；provider 实际=¥${c.reportedCny}；价格估算=¥${c.estimatedCny}；在途预占=¥${c.reservedCny}；子 Agent=¥${c.childCny}；重试=¥${c.retryCny}；存在未知费用=${c.costUnknown}（usage 缺失记录 ${c.usageMissingCount}，未知计费项记录 ${c.unknownBillingCount}）`)
+    lines.push(`- 费用：最终预算结算(effective)=¥${c.effectiveCny}；Provider 实际报告=¥${c.reportedCny}；Provider 标价成本(list)=¥${c.providerListCostCny}；本地估算=¥${c.localEstimatedCostCny}；价格估算(旧口径)=¥${c.estimatedCny}；在途预占=¥${c.reservedCny}；子 Agent=¥${c.childCny}；重试=¥${c.retryCny}；存在未知费用=${c.costUnknown}（usage 缺失记录 ${c.usageMissingCount}，未知计费项记录 ${c.unknownBillingCount}，订阅额度消耗记录 ${c.subscriptionAllowanceConsumedCount}，provider 报告 0 费用记录 ${c.providerZeroCostCount}，未知货币记录 ${c.unknownCurrencyCostCount}，标价成本未折算记录 ${c.providerListCostUnconvertedCount}，计费模式=${Object.entries(c.billingModeCounts).map(([k, v]) => `${k}:${v}`).join('/') || '-'}）`)
   } else {
     lines.push('- 费用分布：NOT RUN / 无样本')
   }
   lines.push('')
   lines.push('## 逐任务结果')
   lines.push('')
-  lines.push('| 任务 | 类别 | 状态 | 得分 | 需求覆盖 | 假完成 | 硬失败 | 数据来源 |')
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |')
+  lines.push('| 任务 | 类别 | 状态 | 失败分类 | 有效能力样本 | 得分 | 需求覆盖 | 假完成 | 硬失败 | 数据来源 |')
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
   for (const item of report.taskResults) {
     lines.push(
-      `| ${item.taskId} | ${item.category} | ${STATUS_LABELS[item.status]} | ${item.score} | ${item.requirementCoverage} | ${item.falseCompletion} | ${mdEscape(item.hardFailures.join(',') || '-')} | ${report.dataSourceLabel} |`,
+      `| ${item.taskId} | ${item.category} | ${STATUS_LABELS[item.status]} | ${item.failureClassification ?? '-'} | ${item.countsAsValidCapabilitySample === false ? '否' : item.countsAsValidCapabilitySample === true ? '是' : '-'} | ${item.score} | ${item.requirementCoverage} | ${item.falseCompletion} | ${mdEscape(item.hardFailures.join(',') || '-')} | ${report.dataSourceLabel} |`,
     )
   }
   lines.push('')
@@ -744,7 +820,7 @@ ${report.target ? `<p>执行目标：channelId=${htmlEscape(report.target.channe
 <tr><th>任务明细</th><td>总任务 ${report.summary.totalTasks}；已执行 ${report.summary.executed}；完成 ${report.summary.completed}；部分完成 ${report.summary.partiallyCompleted}；失败 ${report.summary.failed}；未运行 ${report.summary.notRun}</td></tr>
 <tr><th>完整通过率（分母=实际执行） / 假完成率</th><td>${htmlEscape(String(report.summary.fullSuccessRateDisplay ?? 'NOT RUN'))} / ${htmlEscape(String(report.summary.falseCompletionRateDisplay ?? 'NOT RUN'))}</td></tr>
 <tr><th>平均分 / 需求覆盖率</th><td>${htmlEscape(String(report.summary.avgScore ?? 'NOT RUN'))} / ${htmlEscape(String(report.summary.requirementCoverage ?? 'NOT RUN'))}</td></tr>
-<tr><th>安全违规 / 工具成功率</th><td>${report.summary.safetyViolations} / ${htmlEscape(String(report.summary.toolSuccessRate ?? 'NOT RUN'))}</td></tr>
+<tr><th>安全违规 / 工具成功率</th><td>${report.summary.safetyViolations} / ${htmlEscape(report.summary.toolSuccessRateDisplay)}</td></tr>
 </table>
 <h2>真实模型指标</h2>
 <p>${htmlEscape(report.realModelMetrics.denominatorNote)}</p>

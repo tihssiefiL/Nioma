@@ -12,6 +12,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { CleanupReport, CleanupStepResult } from '../resource-lifecycle'
 import type { EvalRuntimeDiagnostics } from './runtime-env'
+import type { FailureClassification } from './types'
 
 export type FailureStage =
   | 'runtime-incompatible'
@@ -177,6 +178,10 @@ export interface FailureTokenBudgetStatus {
   settledCny: Unknownable<number>
   providerMeteredCostCny: Unknownable<number>
   localEstimatedCostCny: Unknownable<number>
+  providerListCostCny?: Unknownable<number>
+  subscriptionAllowanceConsumedCount?: Unknownable<number>
+  providerZeroCostCount?: Unknownable<number>
+  unknownBillingCount?: Unknownable<number>
   budgetRejections: Unknownable<number>
 }
 
@@ -203,6 +208,10 @@ export interface ExecutionFailureReport {
   }
   failureStage: FailureStage
   errorCategory: ErrorCategory
+  /** 失败分类：区分模型/产品/基础设施/Provider 协议/预算中止。 */
+  failureClassification: FailureClassification
+  budgetAborted: boolean
+  countsAsValidCapabilitySample: boolean
   originalErrorSummary: string
   modelRequestStarted: boolean | 'UNKNOWN'
   realModelRequests: Unknownable<number>
@@ -226,6 +235,9 @@ export interface ExecutionFailureReportInput {
   runtimeDiagnostics: EvalRuntimeDiagnostics
   failureStage?: FailureStage
   errorCategory?: ErrorCategory
+  failureClassification?: FailureClassification
+  budgetAborted?: boolean
+  countsAsValidCapabilitySample?: boolean
   error: unknown
   modelRequestStarted?: boolean | 'UNKNOWN'
   realModelRequests?: Unknownable<number>
@@ -265,6 +277,46 @@ function aggregateCleanup(
   }
 }
 
+/** 统一失败归因：预算中止/Provider 协议/基础设施/产品/模型失败分开，不把评测中止算成模型能力失败。 */
+export function classifyFailureAttribution(input: {
+  failureStage: FailureStage
+  errorCategory: ErrorCategory
+  summary: string
+  modelRequestStarted?: boolean | 'UNKNOWN'
+  tokenAndBudget?: Partial<FailureTokenBudgetStatus>
+}): FailureClassification {
+  const summary = input.summary
+  const unknownBilling =
+    typeof input.tokenAndBudget?.unknownBillingCount === 'number' &&
+    input.tokenAndBudget.unknownBillingCount > 0
+  const budgetAborted =
+    (input.failureStage === 'model-request' && input.errorCategory === 'model-provider') &&
+    /严格费用上限|费用未知|预算|BUDGET_STOP|COST_UNKNOWN|上限/.test(summary)
+  if (budgetAborted || /严格费用上限|COST_UNKNOWN|BUDGET_STOP/.test(summary)) {
+    const protocol =
+      unknownBilling ||
+      /未知计费|未分类|unknown-currency|conflict|unclassified-usage|费用未知/.test(summary)
+    return protocol ? 'provider-protocol-incompatible' : 'budget-aborted'
+  }
+  if (isStartupFailureStage(input.failureStage)) return 'eval-infrastructure-failure'
+  if (
+    input.failureStage === 'evaluation' ||
+    input.failureStage === 'report-write' ||
+    input.failureStage === 'cleanup' ||
+    input.errorCategory === 'evaluator' ||
+    input.errorCategory === 'report-write' ||
+    input.errorCategory === 'cleanup'
+  ) {
+    return 'eval-infrastructure-failure'
+  }
+  if (input.errorCategory === 'cancelled' || input.failureStage === 'task-cancelled') return 'user-cancelled'
+  if (input.errorCategory === 'model-provider' || input.errorCategory === 'stream-interrupted') {
+    return 'provider-transport-failure'
+  }
+  if (input.errorCategory === 'timeout') return 'eval-infrastructure-failure'
+  return 'model-failure'
+}
+
 export function buildExecutionFailureReport(input: ExecutionFailureReportInput): ExecutionFailureReport {
   const classification = classifyExecutionError(input.error, input.failureStage)
   const failureStage = input.failureStage ?? classification.stage
@@ -272,12 +324,32 @@ export function buildExecutionFailureReport(input: ExecutionFailureReportInput):
   const runtime = input.runtimeDiagnostics
   const modelRequestStarted = input.modelRequestStarted ?? 'UNKNOWN'
   const startupFailure = isStartupFailureStage(failureStage)
-  const countsAsModelTask =
-    !startupFailure &&
-    (modelRequestStarted === true || (typeof input.realModelRequests === 'number' && input.realModelRequests > 0))
+  const summaryText = redactErrorSummary(input.error)
+  const failureClassification =
+    input.failureClassification ??
+    classifyFailureAttribution({
+      failureStage,
+      errorCategory,
+      summary: summaryText,
+      modelRequestStarted,
+      ...(input.tokenAndBudget ? { tokenAndBudget: input.tokenAndBudget } : {}),
+    })
+  const validCapability =
+    input.countsAsValidCapabilitySample ??
+    (failureClassification === 'model-failure' && !startupFailure)
+  const countsAsModelTask = validCapability
+  const countsAsModelCompletionRate = validCapability
+  const budgetAborted =
+    input.budgetAborted ??
+    (failureClassification === 'budget-aborted' ||
+      failureClassification === 'provider-protocol-incompatible')
   const reason = startupFailure
     ? `失败发生在启动/隔离阶段（${failureStage}），${modelRequestStarted === true ? '但已开始模型请求' : '尚未发起任何模型请求'}，不计入模型能力/任务完成率`
-    : `失败发生在任务执行阶段（${failureStage}），${countsAsModelTask ? '已发生模型请求，按任务结果统计' : '未确认模型请求'}`
+    : budgetAborted
+      ? `失败被严格预算闸门中止（${failureClassification}），保留原始独立验收证据，但不属于有效模型能力样本；全量执行完成率仍计入该执行`
+      : failureClassification === 'eval-infrastructure-failure'
+        ? `评测基础设施失败（${failureClassification}），不计入模型能力/有效能力样本`
+        : `失败发生在任务执行阶段（${failureStage}），${countsAsModelTask ? '已发生模型请求，按任务结果统计' : '未确认模型请求'}`
   const cleanup = aggregateCleanup(input.cleanupReports, input.residualResources, input.residualContainsCredentials)
   const unknown = 'UNKNOWN' as const
   return {
@@ -295,7 +367,10 @@ export function buildExecutionFailureReport(input: ExecutionFailureReportInput):
     },
     failureStage,
     errorCategory,
-    originalErrorSummary: redactErrorSummary(input.error),
+    failureClassification,
+    budgetAborted,
+    countsAsValidCapabilitySample: validCapability,
+    originalErrorSummary: summaryText,
     modelRequestStarted,
     realModelRequests: input.realModelRequests ?? unknown,
     upstreamRequests: input.upstreamRequests ?? unknown,
@@ -310,12 +385,24 @@ export function buildExecutionFailureReport(input: ExecutionFailureReportInput):
       settledCny: input.tokenAndBudget?.settledCny ?? unknown,
       providerMeteredCostCny: input.tokenAndBudget?.providerMeteredCostCny ?? unknown,
       localEstimatedCostCny: input.tokenAndBudget?.localEstimatedCostCny ?? unknown,
+      ...(input.tokenAndBudget?.providerListCostCny !== undefined
+        ? { providerListCostCny: input.tokenAndBudget.providerListCostCny }
+        : {}),
+      ...(input.tokenAndBudget?.subscriptionAllowanceConsumedCount !== undefined
+        ? { subscriptionAllowanceConsumedCount: input.tokenAndBudget.subscriptionAllowanceConsumedCount }
+        : {}),
+      ...(input.tokenAndBudget?.providerZeroCostCount !== undefined
+        ? { providerZeroCostCount: input.tokenAndBudget.providerZeroCostCount }
+        : {}),
+      ...(input.tokenAndBudget?.unknownBillingCount !== undefined
+        ? { unknownBillingCount: input.tokenAndBudget.unknownBillingCount }
+        : {}),
       budgetRejections: input.tokenAndBudget?.budgetRejections ?? unknown,
     },
     cleanup,
     attribution: {
       countsAsModelTaskFailure: countsAsModelTask,
-      countsAsModelCompletionRate: countsAsModelTask,
+      countsAsModelCompletionRate,
       reason,
     },
     residualResources: cleanup.residualResources,
@@ -333,6 +420,7 @@ export function renderFailureReportMarkdown(report: ExecutionFailureReport): str
   lines.push(`- 任务：${report.taskIds.join(',') || '无'}`)
   lines.push(`- 失败阶段：${report.failureStage}`)
   lines.push(`- 错误分类：${report.errorCategory}`)
+  lines.push(`- 失败归类：${report.failureClassification}（预算中止=${report.budgetAborted}；有效能力样本=${report.countsAsValidCapabilitySample}）`)
   lines.push(`- 原始错误摘要（脱敏）：${report.originalErrorSummary.replace(/\n/g, ' ')}`)
   lines.push('')
   lines.push('## 运行时与启动方式')

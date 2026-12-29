@@ -13,15 +13,24 @@ import type { MockRequestRecord } from './types'
 import {
   ResponseUsageCollector,
   type CapturedProviderUsage,
+  type UsageParseContext,
 } from './round22/usage-capture'
 import { applyRequestOutputLimit } from './round22/token-estimate'
-import { extractEvalTraceHeaders, EVAL_TRACE_HEADER_PREFIX } from '../../../apps/desktop/src/main/services/eval-request-trace'
+import { redactErrorSummary } from './round22/diagnostics'
+import type { RequestDiagnostic } from './round22/types'
+import {
+  extractEvalTraceHeaders,
+  parseEvalRequestTrace,
+  EVAL_TRACE_HEADER_PREFIX,
+} from '../../../apps/desktop/src/main/services/eval-request-trace'
 import { serveLocalHttp, type LocalHttpServeOptions, type LocalHttpServerHandle } from './local-http-server'
 
 export interface RecordingProxy {
   /** 替换渠道 baseUrl 用的代理地址（保留上游路径前缀）。 */
   baseUrl: string
   requests: MockRequestRecord[]
+  /** 脱敏的逐请求诊断（请求序/类型/时间/首 Token/Token/费用/状态/工具/拒绝规则）。 */
+  diagnostics: RequestDiagnostic[]
   stop(): void
   /** 等待所有已接受请求的结算回调完成（超时返回 false）。 */
   waitForIdle(timeoutMs?: number): Promise<boolean>
@@ -46,7 +55,10 @@ export function redactRequestBody(value: unknown): unknown {
 export interface RequestGateResult {
   allowed: boolean
   reason?: string
+  code?: string
   reservationId?: string
+  reservedCostCny?: number | null
+  requestKind?: string
 }
 
 export interface ProxyRequestCompletion {
@@ -57,6 +69,26 @@ export interface ProxyRequestCompletion {
   outcome: 'completed' | 'error' | 'cancelled' | 'aborted'
   status?: number
   error?: string
+  firstTokenLatencyMs?: number | null
+  durationMs?: number
+  finishReason?: string | null
+  toolCallNames?: string[]
+  requestKind?: string
+  localRequestId?: string
+  startedAt?: number
+}
+
+export interface ProxySettlementOutcome {
+  settledCostCny?: number | null
+  reservedCostCny?: number | null
+  usageMissing?: boolean
+  stopReason?: string
+  code?: string
+  taskStopped?: string
+  costBasis?: string
+  localEstimatedCostCny?: number | null
+  providerReportedCostCny?: number | null
+  providerListCostCny?: number | null
 }
 
 export type RecordingProxyServer = LocalHttpServerHandle
@@ -74,9 +106,18 @@ export interface RecordingProxyOptions {
     traceHeaders?: Record<string, string>
   }) => RequestGateResult | { allowed: boolean; reason?: string }
   /** 请求结束/失败/取消后的结算回调（同一请求最多调用一次）。 */
-  onRequestComplete?: (info: ProxyRequestCompletion) => void | Promise<void>
+  onRequestComplete?: (info: ProxyRequestCompletion) => void | Promise<ProxySettlementOutcome | void>
   /** 若设置，会把实际发送给上游的请求体输出上限收敛到该值。 */
   outputTokenCap?: number
+  /** Provider 上下文（用于扩展 usage/费用货币推断；不传则按未知严格处理）。 */
+  usageContext?: UsageParseContext
+  /** 任务标识（写入脱敏诊断记录）。 */
+  taskId?: string
+  /** 增量诊断回调：请求开始/被拒绝/完成时触发，便于执行中断后仍可诊断。 */
+  onDiagnostic?: (
+    diagnostic: RequestDiagnostic,
+    event: 'started' | 'completed' | 'rejected',
+  ) => void
   /** 测试可注入监听实现以模拟端口占用等失败；默认使用 Bun.serve（Node 回退 node:http）。 */
   serve?: (options: RecordingProxyServeOptions) => RecordingProxyServer
 }
@@ -84,6 +125,18 @@ export interface RecordingProxyOptions {
 export function createRecordingProxy(upstreamBaseUrl: string, options: RecordingProxyOptions = {}): RecordingProxy {
   const upstream = new URL(upstreamBaseUrl)
   const requests: MockRequestRecord[] = []
+  const diagnostics: RequestDiagnostic[] = []
+  const emitDiagnostic = (
+    diagnostic: RequestDiagnostic,
+    event: 'started' | 'completed' | 'rejected',
+  ): void => {
+    if (!options.onDiagnostic) return
+    try {
+      options.onDiagnostic({ ...diagnostic }, event)
+    } catch {
+      // 诊断写入失败不阻断代理转发。
+    }
+  }
   const prefix = upstream.pathname.replace(/\/+$/, '')
   const serve = options.serve ?? serveLocalHttp
   const pendingCompletions = new Set<Promise<void>>()
@@ -149,7 +202,26 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
         }
 
         const index = requests.length
+        const startedAt = Date.now()
+        const localRequestId = `proxy-req-${index + 1}`
         const traceHeaders = extractEvalTraceHeaders(req.headers)
+        const trace = parseEvalRequestTrace(traceHeaders)
+        const requestKind = trace?.kind ?? 'unknown'
+        const requestType =
+          body && typeof body.stream === 'boolean'
+            ? body.stream
+              ? 'stream'
+              : 'json'
+            : 'unknown'
+        const baseDiagnostic: RequestDiagnostic = {
+          requestId: localRequestId,
+          localRequestId,
+          sequence: index + 1,
+          ...(options.taskId ? { taskId: options.taskId } : {}),
+          requestKind,
+          requestType,
+          startedAt,
+        }
         const gate = options.beforeRequest?.({
           index,
           path: url.pathname,
@@ -158,12 +230,32 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
           ...(Object.keys(traceHeaders).length > 0 ? { traceHeaders } : {}),
         })
         if (gate && !gate.allowed) {
+          const rejected: RequestDiagnostic = {
+            ...baseDiagnostic,
+            completedAt: Date.now(),
+            durationMs: Math.max(0, Date.now() - startedAt),
+            upstreamStatus: 0,
+            outcome: 'rejected-before-upstream',
+            budgetOutcome: 'rejected-before-upstream',
+            followupRejected: requestKind === 'tool-followup',
+            rejectionReason: redactErrorSummary(gate.reason ?? '预算上限'),
+            rejectionRule: gate.code ?? 'BUDGET_GATE_REJECTED',
+          }
+          diagnostics.push(rejected)
+          emitDiagnostic(rejected, 'rejected')
           return new Response(JSON.stringify({ error: { message: `BUDGET_STOP: ${gate.reason ?? '预算上限'}` } }), {
             status: 429,
             headers: { 'Content-Type': 'application/json' },
           })
         }
         const reservationId = gate && 'reservationId' in gate ? gate.reservationId : undefined
+        const reservedCostCny = gate && 'reservedCostCny' in gate ? gate.reservedCostCny : undefined
+        const diagnostic: RequestDiagnostic = {
+          ...baseDiagnostic,
+          ...(reservedCostCny !== undefined ? { budgetReservationCny: reservedCostCny } : {}),
+        }
+        diagnostics.push(diagnostic)
+        emitDiagnostic(diagnostic, 'started')
 
         // 输出上限改写：实际发送与记录的请求体保持一致（仍做敏感字段脱敏记录）。
         let forwardedBody = rawBody
@@ -213,17 +305,95 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
               // ignore
             }
           }
+          const completedAt = Date.now()
           const captured = collector?.finish()
+          const usage = captured?.usage ?? null
+          const firstTokenLatencyMs =
+            captured?.firstTokenAt !== undefined ? Math.max(0, captured.firstTokenAt - startedAt) : null
+          const providerRequestId = captured?.providerRequestId
           const info: ProxyRequestCompletion = {
             index,
             ...(reservationId ? { reservationId } : {}),
-            ...(captured?.usage ? { usage: captured.usage } : { usage: null }),
-            ...(captured?.providerRequestId ? { providerRequestId: captured.providerRequestId } : {}),
+            ...(providerRequestId ? { providerRequestId } : {}),
+            usage,
             outcome,
             ...(status !== undefined ? { status } : {}),
-            ...(error ? { error } : {}),
+            ...(error ? { error: redactErrorSummary(error) } : {}),
+            firstTokenLatencyMs,
+            durationMs: Math.max(0, completedAt - startedAt),
+            finishReason: captured?.finishReason ?? null,
+            toolCallNames: captured?.toolCallNames ?? [],
+            requestKind,
+            localRequestId,
+            startedAt,
           }
-          if (options.onRequestComplete) trackCompletion(() => options.onRequestComplete!(info))
+          if (providerRequestId) diagnostic.requestId = providerRequestId
+          diagnostic.completedAt = completedAt
+          diagnostic.durationMs = info.durationMs ?? null
+          diagnostic.firstTokenLatencyMs = firstTokenLatencyMs
+          diagnostic.upstreamStatus = status ?? null
+          diagnostic.finishReason = captured?.finishReason ?? null
+          diagnostic.toolCallNames = captured?.toolCallNames ?? []
+          diagnostic.toolExecutions = (captured?.toolCallNames ?? []).map((name) => ({
+            name,
+            success: 'UNKNOWN' as const,
+            durationMs: null,
+          }))
+          diagnostic.outcome = outcome
+          if (error) diagnostic.error = redactErrorSummary(error)
+          if (usage) {
+            diagnostic.inputTokens = usage.inputTokens
+            diagnostic.outputTokens = usage.outputTokens
+            diagnostic.reasoningTokens = usage.reasoningTokens
+            diagnostic.cacheReadTokens = usage.cacheReadTokens
+            diagnostic.cacheWriteTokens = usage.cacheWriteTokens
+            const reports = usage.costInfo?.reports ?? []
+            const reported = reports.find((item) => item.source === 'provider-reported')
+            const list = reports.find((item) => item.source === 'provider-list-price')
+            diagnostic.costSource = reported?.source ?? (reports.length > 0 ? reports[0]!.source : 'unknown')
+            diagnostic.costCurrency = reported?.currency ?? 'UNKNOWN'
+            diagnostic.costAmount = reported?.amount ?? null
+            diagnostic.costCny = usage.providerCostCny ?? null
+            diagnostic.localEstimatedCostCny = diagnostic.localEstimatedCostCny ?? null
+            diagnostic.providerListCost = list ?? null
+            diagnostic.subscriptionAllowance = usage.costInfo?.allowance ?? null
+            if (usage.unknownBillingItems && usage.unknownBillingItems.length > 0) {
+              diagnostic.unknownBillingItems = usage.unknownBillingItems
+            }
+          }
+          const complete = async (): Promise<void> => {
+            if (options.onRequestComplete) {
+              const result = await options.onRequestComplete(info)
+              if (result) {
+                if (result.settledCostCny !== undefined) diagnostic.budgetSettlementCny = result.settledCostCny
+                if (result.reservedCostCny !== undefined) diagnostic.budgetReservationCny = result.reservedCostCny
+                if (result.localEstimatedCostCny !== undefined) {
+                  diagnostic.localEstimatedCostCny = result.localEstimatedCostCny
+                }
+                if (result.providerReportedCostCny !== undefined) {
+                  diagnostic.costCny = result.providerReportedCostCny
+                }
+                if (result.costBasis === 'local-price-estimate' && result.settledCostCny !== undefined) {
+                  diagnostic.costSource = 'local-price-estimate'
+                  diagnostic.costCurrency = 'CNY'
+                  diagnostic.costAmount = result.settledCostCny
+                  diagnostic.costCny = result.settledCostCny
+                }
+                diagnostic.budgetOutcome = result.usageMissing
+                  ? 'settled-usage-missing'
+                  : outcome === 'completed'
+                    ? 'settled'
+                    : `settled-${outcome}`
+                if (result.stopReason) diagnostic.notes = [...(diagnostic.notes ?? []), `预算停止：${result.stopReason}`]
+                if (result.code) diagnostic.rejectionRule = diagnostic.rejectionRule ?? result.code
+                if (result.costBasis) diagnostic.costSource = result.costBasis as RequestDiagnostic['costSource']
+              } else {
+                diagnostic.budgetOutcome = outcome === 'completed' ? 'settled' : `settled-${outcome}`
+              }
+            }
+            emitDiagnostic(diagnostic, 'completed')
+          }
+          trackCompletion(complete)
           notifyIdle()
         }
         cancelFinish = () => finish('cancelled', undefined, '代理停止')
@@ -275,13 +445,13 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
           })
         }
 
-        collector = new ResponseUsageCollector()
+        collector = new ResponseUsageCollector({ usageContext: options.usageContext })
         reader = upstreamResponse.body.getReader()
         abortListener = () => {
           if (completed) return
           finish('aborted', upstreamResponse.status, '客户端请求已中止')
           try {
-            void reader?.cancel('request-aborted')
+            void reader?.cancel('request-aborted').catch(() => undefined)
           } catch {
             // ignore
           }
@@ -341,6 +511,7 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
   return {
     baseUrl: proxyBaseUrl,
     requests,
+    diagnostics,
     stop() {
       for (const finish of [...activeFinishers]) {
         try {

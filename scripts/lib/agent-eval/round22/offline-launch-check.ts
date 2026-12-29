@@ -246,7 +246,11 @@ export function tokenBudgetFromSnapshot(budget: BudgetController | null): Partia
     reservedCny: snapshot.inFlight.reservedCostCny,
     settledCny: usage.effectiveCostCny,
     providerMeteredCostCny: usage.reportedCostCny,
-    localEstimatedCostCny: usage.estimatedCostCny,
+    localEstimatedCostCny: usage.localEstimatedCostCny,
+    providerListCostCny: usage.providerListCostCny,
+    subscriptionAllowanceConsumedCount: usage.subscriptionAllowanceConsumedCount,
+    providerZeroCostCount: usage.providerZeroCostCount,
+    unknownBillingCount: usage.unknownBillingRecordIds.length,
     budgetRejections: snapshot.usage.unknownCostRecordIds.length,
   }
 }
@@ -343,6 +347,11 @@ export async function runOfflineLaunchCheckOnce(
         maxRetries: 0,
         strictCostCap: true,
         pricing: parsedOptions.pricing,
+        billing: {
+          mode: 'auto',
+          fxUsdToCny: 7.3,
+          fxSource: '离线演练显式配置的保守汇率假设（1 USD = 7.3 CNY，非官方报价）',
+        },
       },
       Date.now,
     )
@@ -356,6 +365,7 @@ export async function runOfflineLaunchCheckOnce(
       model: target.modelId,
       credentialsSourceHome: synthetic.home,
       syntheticCredentials: true,
+      diagnosticsDir: outDir,
       ...(options.electronLauncher ? { electronLauncher: options.electronLauncher } : {}),
       ...(options.evaluateImpl ? { evaluateImpl: options.evaluateImpl } : {}),
       ...(options.logger ? { logger: options.logger } : {}),
@@ -459,6 +469,32 @@ export async function runOfflineLaunchCheckOnce(
       id: 'zero-retry-runtime-verified',
       passed: result?.metadata.requestStats?.runtimeVerified === true,
       detail: `runtimeVerified=${String(result?.metadata.requestStats?.runtimeVerified)}`,
+    },
+    {
+      id: 'opencode-go-usage-extension-compatible',
+      passed:
+        (result?.evidence.usage ?? []).length > 0 &&
+        (result?.evidence.usage ?? []).every(
+          (record) => (record.unknownBillingItems?.length ?? 0) === 0 && !(record as { usageMissing?: boolean }).usageMissing,
+        ) &&
+        (result?.evidence.usage ?? []).some(
+          (record) =>
+            (record.costInfo?.reports ?? []).some(
+              (report) => report.source === 'provider-list-price' && report.field === 'usage.opencode.list_cost',
+            ) &&
+            record.costInfo?.allowance?.consumed === true &&
+            typeof record.estimatedCostCny === 'number' &&
+            record.estimatedCostCny > 0,
+        ),
+      detail: `usageRecords=${result?.evidence.usage.length ?? 0} unknownBilling=${(result?.evidence.usage ?? []).filter((item) => (item.unknownBillingItems?.length ?? 0) > 0).length} listCostRecords=${(result?.evidence.usage ?? []).filter((item) => (item.costInfo?.reports ?? []).some((report) => report.source === 'provider-list-price')).length}`,
+    },
+    {
+      id: 'request-diagnostics-persisted',
+      passed:
+        (result?.evidence.requestDiagnostics?.length ?? 0) >= 3 &&
+        existsSync(join(outDir, 'request-diagnostics.jsonl')) &&
+        existsSync(join(outDir, 'request-diagnostics.json')),
+      detail: `diagnostics=${result?.evidence.requestDiagnostics?.length ?? 0} jsonl=${existsSync(join(outDir, 'request-diagnostics.jsonl'))}`,
     },
     {
       id: 'tool-read-project',
@@ -574,8 +610,16 @@ export async function runOfflineLaunchCheckOnce(
           channelId: result?.metadata.channelId ?? null,
           modelId: result?.metadata.modelId ?? null,
           usage: result?.evidence.usage ?? [],
+          requestDiagnostics: result?.evidence.requestDiagnostics ?? [],
+          contextComposition: result?.evidence.contextComposition ?? null,
+          toolExecutionEvidence: result?.evidence.toolExecutionEvidence ?? null,
+          failureClassification: evaluationForReport.failureClassification ?? null,
+          countsAsValidCapabilitySample: evaluationForReport.countsAsValidCapabilitySample ?? null,
+          toolCalls: result?.evidence.toolCalls ?? [],
           failureStage: result?.metadata.failure?.stage ?? failureStage ?? null,
           errorCategory: result?.metadata.failure?.category ?? failureCategory ?? null,
+          budgetStopCode: result?.evidence.budgetStopCode ?? null,
+          budgetStopReason: result?.evidence.budgetStopReason ?? null,
         },
       }, false, writer)
       reportWritten = true

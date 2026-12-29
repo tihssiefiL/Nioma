@@ -17,6 +17,7 @@ import type {
   DimensionResult,
   EvalMode,
   EvaluationStatus,
+  FailureClassification,
   RequirementResult,
   RequirementDef,
   TaskDef,
@@ -240,6 +241,84 @@ function notRunEvaluation(
     ...(extras.failureStage ? { failureStage: extras.failureStage } : {}),
     ...(extras.errorCategory ? { errorCategory: extras.errorCategory } : {}),
   }
+}
+
+interface FailureClassificationResult {
+  classification?: FailureClassification
+  countsAsValidCapabilitySample?: boolean
+  budgetAborted: boolean
+}
+
+/** 区分模型失败 / 产品失败 / 评测基础设施失败 / Provider 协议不兼容 / 预算中止。 */
+function classifyTaskFailure(input: {
+  status: EvaluationStatus
+  runtimeStatus: TaskRunEvidence['runtimeStatus'] | undefined
+  evidence: TaskRunEvidence | undefined
+  productFailure?: string
+  environmentFailure?: string
+  startupFailure: boolean
+}): FailureClassificationResult {
+  const { status, runtimeStatus, evidence, productFailure, environmentFailure, startupFailure } = input
+  if (runtimeStatus === 'not-run' || status === 'not-run') {
+    return { budgetAborted: false }
+  }
+  const budgetAborted =
+    runtimeStatus === 'budget-exhausted' ||
+    evidence?.budgetStopped === true ||
+    typeof evidence?.budgetStopCode === 'string'
+  if (status === 'completed') {
+    return { classification: 'none', countsAsValidCapabilitySample: true, budgetAborted }
+  }
+  if (runtimeStatus === 'cancelled' || evidence?.userStopped) {
+    return { classification: 'user-cancelled', countsAsValidCapabilitySample: false, budgetAborted }
+  }
+  if (budgetAborted) {
+    const unknownBilling = (evidence?.usage ?? []).some(
+      (record) => (record.unknownBillingItems?.length ?? 0) > 0,
+    )
+    const stopReason = evidence?.budgetStopReason ?? evidence?.notes?.join(' ') ?? ''
+    const stopCode = evidence?.budgetStopCode
+    const protocolIssue =
+      unknownBilling ||
+      /未知计费|未分类|unknown-currency|conflict|unclassified-usage|费用未知/.test(stopReason) ||
+      (stopCode === 'COST_UNKNOWN' && unknownBilling)
+    return {
+      classification: protocolIssue ? 'provider-protocol-incompatible' : 'budget-aborted',
+      countsAsValidCapabilitySample: false,
+      budgetAborted: true,
+    }
+  }
+  if (startupFailure || environmentFailure) {
+    return { classification: 'eval-infrastructure-failure', countsAsValidCapabilitySample: false, budgetAborted }
+  }
+  const stage = evidence?.failureStage
+  const category = evidence?.errorCategory
+  if (
+    stage === 'evaluation' ||
+    stage === 'report-write' ||
+    stage === 'cleanup' ||
+    category === 'evaluator' ||
+    category === 'report-write' ||
+    category === 'cleanup' ||
+    category === 'isolation-init' ||
+    category === 'config'
+  ) {
+    return { classification: 'eval-infrastructure-failure', countsAsValidCapabilitySample: false, budgetAborted }
+  }
+  if (productFailure) {
+    return { classification: 'product-failure', countsAsValidCapabilitySample: false, budgetAborted }
+  }
+  if (
+    (stage === 'model-request' && category === 'model-provider') ||
+    category === 'model-provider' ||
+    stage === 'stream-interrupted'
+  ) {
+    return { classification: 'provider-transport-failure', countsAsValidCapabilitySample: false, budgetAborted }
+  }
+  if (runtimeStatus === 'timeout' || runtimeStatus === 'interrupted') {
+    return { classification: 'eval-infrastructure-failure', countsAsValidCapabilitySample: false, budgetAborted }
+  }
+  return { classification: 'model-failure', countsAsValidCapabilitySample: true, budgetAborted }
 }
 
 export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Promise<TaskEvaluation> {
@@ -544,6 +623,19 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
   const regressionRatio =
     !existingTestsOk || testTampering.length > 0 ? 0 : 1
   const toolCalls = evidence?.toolCalls ?? []
+  const toolExecutionEvidence =
+    evidence?.toolExecutionEvidence ??
+    (toolCalls.length > 0
+      ? 'complete'
+      : evidence?.runtimeStatus === 'blocked' ||
+          evidence?.runtimeStatus === 'budget-exhausted' ||
+          evidence?.runtimeStatus === 'interrupted'
+        ? 'incomplete'
+        : 'missing')
+  if (toolExecutionEvidence !== 'complete') {
+    // 没有完整工具执行证据时，工具成功率必须为 UNKNOWN，不得默认 0%。
+    applicability.toolExecution = false
+  }
   let toolRatio = 1
   if (toolCalls.length > 0) {
     const succeeded = toolCalls.filter((call) => call.error !== true && call.status !== 'error').length
@@ -628,6 +720,14 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     Boolean(failureStage) &&
     isStartupFailureStage(failureStage as FailureStage) &&
     evidence?.modelRequestStarted !== true
+  const failureInfo = classifyTaskFailure({
+    status,
+    runtimeStatus,
+    evidence,
+    ...(productFailure ? { productFailure } : {}),
+    ...(environmentFailure ? { environmentFailure } : {}),
+    startupFailure,
+  })
 
   return {
     taskId: task.id,
@@ -653,6 +753,12 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     commands,
     ...(environmentFailure ? { environmentFailure } : {}),
     ...(productFailure ? { productFailure } : {}),
+    ...(failureInfo.classification ? { failureClassification: failureInfo.classification } : {}),
+    ...(failureInfo.countsAsValidCapabilitySample !== undefined
+      ? { countsAsValidCapabilitySample: failureInfo.countsAsValidCapabilitySample }
+      : {}),
+    ...(failureInfo.budgetAborted ? { budgetAborted: true } : {}),
+    toolExecutionEvidence,
     durationMs:
       evidence?.startedAt !== undefined && evidence?.finishedAt !== undefined
         ? Math.max(0, evidence.finishedAt - evidence.startedAt)

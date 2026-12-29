@@ -12,6 +12,7 @@ import type { MockRequestRecord, MockResponder, MockStep } from './types'
 import {
   normalizeMockUsage,
   type CapturedProviderUsage,
+  type UsageParseContext,
 } from './round22/usage-capture'
 import { extractEvalTraceHeaders, EVAL_TRACE_HEADER_PREFIX } from '../../../apps/desktop/src/main/services/eval-request-trace'
 import { serveLocalHttp, type LocalHttpServeOptions, type LocalHttpServerHandle } from './local-http-server'
@@ -139,6 +140,8 @@ export interface MockModelOptions {
   onRequestComplete?: (info: MockRequestCompletion) => void | Promise<void>
   /** 测试可注入监听实现以模拟端口占用等失败；默认使用 Bun.serve（Node 回退 node:http）。 */
   serve?: (options: MockModelServeOptions) => MockModelServerOptions
+  /** Provider 上下文（用于扩展 usage/费用单位解析，Round 22.2 第五阶段）。 */
+  usageContext?: UsageParseContext
 }
 
 export function createMockModel(responder: MockResponder, options: MockModelOptions = {}): MockModelServer {
@@ -304,7 +307,7 @@ export function createMockModel(responder: MockResponder, options: MockModelOpti
             headers: { 'Content-Type': 'text/event-stream' },
           })
         }
-        const usage = normalizeMockUsage(step.usage)
+        const usage = normalizeMockUsage(step.usage, options.usageContext)
         let sse: string
         try {
           sse = buildSseBody(step, index)

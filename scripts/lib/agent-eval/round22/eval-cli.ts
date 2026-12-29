@@ -599,7 +599,21 @@ async function main(
       throw new Error('真实模式缺少统一的渠道/模型解析结果，拒绝执行')
     }
     // 总限额直接取自已包含 repeats 的 plan（不重复乘 repeats）；单任务独立限额按任务 id 下发。
-    const budget = new BudgetController(buildRealBudgetLimits(plan, options), () => Date.now())
+    const officialPricing = preflight.pricingProvenance.official
+    const opencodeSubscription = /subscription/i.test(officialPricing?.billingMode ?? '')
+    const billing = {
+      mode: opencodeSubscription ? ('subscription' as const) : ('auto' as const),
+      ...(officialPricing && Number.isFinite(officialPricing.fxUsdToCny) && officialPricing.fxUsdToCny > 0
+        ? {
+            fxUsdToCny: officialPricing.fxUsdToCny,
+            fxSource: `${officialPricing.fxAssumption}（预检已核实价目表显式配置）`,
+          }
+        : {}),
+    }
+    const budget = new BudgetController(
+      { ...buildRealBudgetLimits(plan, options), billing },
+      () => Date.now(),
+    )
     let results: TaskExecutionResult[] = []
     let batchError: unknown
     try {
@@ -612,6 +626,7 @@ async function main(
         target,
         model: target.modelId,
         logger: (line) => console.log(line),
+        diagnosticsDir: outDir,
       })
     } catch (error) {
       batchError = error
@@ -684,6 +699,15 @@ async function main(
         runtimeDiagnostics,
         failureStage: stage,
         ...(first?.metadata.failure?.category ? { errorCategory: first.metadata.failure.category } : {}),
+        ...(first?.evaluation?.failureClassification
+          ? { failureClassification: first.evaluation.failureClassification }
+          : {}),
+        ...(first?.evaluation?.budgetAborted !== undefined
+          ? { budgetAborted: first.evaluation.budgetAborted }
+          : {}),
+        ...(first?.evaluation?.countsAsValidCapabilitySample !== undefined
+          ? { countsAsValidCapabilitySample: first.evaluation.countsAsValidCapabilitySample }
+          : {}),
         error,
         modelRequestStarted: hasStartedModel,
         realModelRequests: aggregate.receivedRequests,
@@ -733,8 +757,17 @@ async function main(
             channelId: result.metadata.channelId ?? null,
             modelId: result.metadata.modelId ?? null,
             usage: result.evidence.usage,
+            requestDiagnostics: result.evidence.requestDiagnostics ?? [],
+            contextComposition: result.evidence.contextComposition ?? null,
+            toolExecutionEvidence: result.evidence.toolExecutionEvidence ?? null,
+            failureClassification: result.evaluation?.failureClassification ?? null,
+            countsAsValidCapabilitySample: result.evaluation?.countsAsValidCapabilitySample ?? null,
+            budgetAborted: result.evaluation?.budgetAborted ?? null,
+            toolCalls: result.evidence.toolCalls,
             failureStage: result.metadata.failure?.stage ?? null,
             errorCategory: result.metadata.failure?.category ?? null,
+            budgetStopCode: result.evidence.budgetStopCode ?? null,
+            budgetStopReason: result.evidence.budgetStopReason ?? null,
           },
         })
       }

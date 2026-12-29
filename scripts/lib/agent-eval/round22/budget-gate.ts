@@ -8,7 +8,7 @@
  * - 缺少可验证来源标记时标记 unknown（严格模式下直接拒绝转发），不伪造零重试结论；
  * - 统计代理收到的请求数、实际转发上游数、预算拒绝数与重试/未知计数。
  */
-import type { BudgetController } from './budget'
+import { recordCostCny, type BudgetController } from './budget'
 import {
   DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST,
   estimateRequestInputTokens,
@@ -39,6 +39,9 @@ export interface BudgetGateUsage {
   providerCostCny?: number
   providerRequestId?: string
   unknownBillingItems?: string[]
+  /** 结构化费用/单位/订阅额度信息（Round 22.2 第五阶段）。 */
+  costInfo?: import('./types').UsageCostInfo
+  partialUsage?: boolean
 }
 
 export interface BudgetGateCompletionInfo {
@@ -47,6 +50,20 @@ export interface BudgetGateCompletionInfo {
   outcome?: 'completed' | 'error' | 'cancelled' | 'aborted' | 'timeout'
   providerRequestId?: string
   error?: string
+}
+
+/** 结算结果摘要（供执行观测诊断记录预占/结算金额与停止规则）。 */
+export interface BudgetGateSettlementOutcome {
+  settledCostCny: number | null
+  reservedCostCny?: number | null
+  usageMissing?: boolean
+  stopReason?: string
+  code?: string
+  taskStopped?: string
+  costBasis?: string
+  localEstimatedCostCny?: number | null
+  providerReportedCostCny?: number | null
+  providerListCostCny?: number | null
 }
 
 export interface BudgetGateStats {
@@ -64,6 +81,7 @@ export interface BudgetGateStats {
   byRequestKind: Record<string, number>
   byRetryKind: Record<string, number>
   lastBlockReason?: string
+  lastBlockCode?: string
   lastSettlementStopReason?: string
   lastTaskStopped?: string
   estimateUnreliableCount: number
@@ -73,9 +91,12 @@ export interface BudgetGate {
   beforeRequest(info: BudgetGateRequestInfo): {
     allowed: boolean
     reason?: string
+    code?: string
     reservationId?: string
+    reservedCostCny?: number | null
+    requestKind?: string
   }
-  onRequestComplete(info: BudgetGateCompletionInfo): void
+  onRequestComplete(info: BudgetGateCompletionInfo): BudgetGateSettlementOutcome | undefined
   stats(): BudgetGateStats
   outputTokenCap: number
 }
@@ -111,6 +132,7 @@ export function createBudgetGate(
   const byRequestKind: Record<string, number> = {}
   const byRetryKind: Record<string, number> = {}
   let lastBlockReason: string | undefined
+  let lastBlockCode: string | undefined
   let lastSettlementStopReason: string | undefined
   let lastTaskStopped: string | undefined
   let estimateUnreliableCount = 0
@@ -119,10 +141,14 @@ export function createBudgetGate(
     outputTokenCap,
     beforeRequest(info) {
       receivedCount += 1
-      const rejectBeforeUpstream = (reason: string): { allowed: boolean; reason: string } => {
+      const rejectBeforeUpstream = (
+        reason: string,
+        code = 'BUDGET_GATE_REJECTED',
+      ): { allowed: boolean; reason: string; code: string } => {
         blockedCount += 1
         lastBlockReason = reason
-        return { allowed: false, reason }
+        lastBlockCode = code
+        return { allowed: false, reason, code }
       }
 
       const trace: EvalRequestTrace | null = parseEvalRequestTrace(info.traceHeaders)
@@ -162,6 +188,7 @@ export function createBudgetGate(
       if (traceMissing) {
         return rejectBeforeUpstream(
           '请求缺少可验证的来源追踪标记（unknown）：严格评测无法确认它不是隐式重试，拒绝转发（上游请求数 0）',
+          'REQUEST_TRACE_MISSING',
         )
       }
 
@@ -175,6 +202,7 @@ export function createBudgetGate(
           modelMismatchCount += 1
           return rejectBeforeUpstream(
             `模型与预检不一致：请求模型=${actualModel ?? '缺失'}，预检模型=${expectedModelId}；严格模式禁止未经预算确认的模型回退，已拒绝转发（上游请求数 0）`,
+            'MODEL_MISMATCH',
           )
         }
       }
@@ -185,6 +213,7 @@ export function createBudgetGate(
           retryBlockedCount += 1
           return rejectBeforeUpstream(
             `重试请求被拒绝：类型=${retryKind}，任务 ${options.taskId} 重试配额已耗尽（maxRetries=${budget.limits.maxRetries ?? 0}）；严格评测禁止隐式自动重试（上游请求数 0）`,
+            'NO_RETRY_BUDGET',
           )
         }
       }
@@ -193,11 +222,12 @@ export function createBudgetGate(
       if (!estimate.reliable) estimateUnreliableCount += 1
       const outputLimit = resolveRequestOutputLimit(info.body, outputTokenCap, info.path)
       if (!outputLimit.valid) {
-        return rejectBeforeUpstream(`无效的输出上限/候选配置：${outputLimit.reason ?? '未知原因'}`)
+        return rejectBeforeUpstream(`无效的输出上限/候选配置：${outputLimit.reason ?? '未知原因'}`, 'INVALID_OUTPUT_LIMIT')
       }
       if (outputLimit.candidates > 1) {
         return rejectBeforeUpstream(
           `不支持多候选输出请求（候选数 ${outputLimit.candidates}）：首批真实评测仅接受单候选输出，拒绝转发以避免输出费用超过预占`,
+          'MULTI_CANDIDATE_OUTPUT',
         )
       }
       const decision = budget.reserveRequest({
@@ -215,13 +245,22 @@ export function createBudgetGate(
       if (!decision.allowed) {
         blockedCount += 1
         lastBlockReason = decision.reason ?? decision.code
-        return { allowed: false, reason: lastBlockReason }
+        lastBlockCode = decision.code ?? 'BUDGET_GATE_REJECTED'
+        return { allowed: false, reason: lastBlockReason, code: lastBlockCode }
       }
       requestCount += 1
-      return decision.reservationId ? { allowed: true, reservationId: decision.reservationId } : { allowed: true }
+      const reservedCostCny = decision.reservation?.reservedCostCny ?? null
+      return decision.reservationId
+        ? {
+            allowed: true,
+            reservationId: decision.reservationId,
+            reservedCostCny,
+            requestKind,
+          }
+        : { allowed: true, reservedCostCny, requestKind }
     },
     onRequestComplete(info) {
-      if (!info.reservationId) return
+      if (!info.reservationId) return undefined
       const usage = info.usage
       const result = budget.settleRequest(info.reservationId, {
         ...(usage
@@ -235,6 +274,8 @@ export function createBudgetGate(
                 ...(usage.providerCostCny !== undefined ? { providerCostCny: usage.providerCostCny } : {}),
                 ...(usage.providerRequestId ? { providerRequestId: usage.providerRequestId } : {}),
                 ...(usage.unknownBillingItems ? { unknownBillingItems: usage.unknownBillingItems } : {}),
+                ...(usage.costInfo ? { costInfo: usage.costInfo } : {}),
+                ...(usage.partialUsage ? { partialUsage: true } : {}),
               },
               usageReported: true,
             }
@@ -245,6 +286,20 @@ export function createBudgetGate(
       })
       if (result.reason) lastSettlementStopReason = result.reason
       if (result.taskStopped) lastTaskStopped = result.taskStopped
+      const record = result.record
+      return {
+        settledCostCny: record
+          ? recordCostCny(record, budget.limits.pricing, budget.limits.billing)
+          : null,
+        ...(record?.costBasis ? { costBasis: record.costBasis } : {}),
+        ...(record ? { localEstimatedCostCny: record.estimatedCostCny ?? null } : {}),
+        ...(record ? { providerReportedCostCny: record.providerCostCny ?? null } : {}),
+        ...(record ? { providerListCostCny: record.providerListCostCny ?? null } : {}),
+        ...(result.reason ? { stopReason: result.reason } : {}),
+        ...(result.stopped ? { code: budget.stopCode ?? 'STOPPED' } : {}),
+        ...(result.taskStopped ? { taskStopped: result.taskStopped } : {}),
+        ...(result.record?.usageMissing ? { usageMissing: true } : {}),
+      }
     },
     stats() {
       return {
@@ -259,6 +314,7 @@ export function createBudgetGate(
         byRequestKind: { ...byRequestKind },
         byRetryKind: { ...byRetryKind },
         ...(lastBlockReason ? { lastBlockReason } : {}),
+        ...(lastBlockCode ? { lastBlockCode } : {}),
         ...(lastSettlementStopReason ? { lastSettlementStopReason } : {}),
         ...(lastTaskStopped ? { lastTaskStopped } : {}),
         estimateUnreliableCount,
