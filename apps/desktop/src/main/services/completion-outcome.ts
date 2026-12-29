@@ -241,7 +241,7 @@ function lastMutationAfter(
  * 判断某个失败步骤是否被后续步骤（或已授权快照的最终内容）真实解决。
  * 返回 false 表示证据不足 / 不构成恢复证据，保守保留未解决。
  */
-function hasRecoveryEvidence(
+export function hasRecoveryEvidence(
   failed: OutcomeStepLike,
   later: readonly OutcomeStepLike[],
   probe: OutcomeProbe | undefined,

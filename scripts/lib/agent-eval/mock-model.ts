@@ -24,11 +24,25 @@ export function buildSseBody(step: MockStep, index: number): string {
       choices: [{ index: 0, delta, finish_reason: finishReason }],
     }) +
     '\n\n'
+  const usageChunk = (usage: Record<string, unknown> | undefined): string =>
+    usage
+      ? 'data: ' +
+        JSON.stringify({
+          id: `chatcmpl-eval-${index}`,
+          object: 'chat.completion.chunk',
+          model: 'nioma-eval-mock',
+          created: 1,
+          choices: [],
+          usage,
+        }) +
+        '\n\n'
+      : ''
 
   if (step.type === 'text') {
     return (
       chunk({ role: 'assistant', content: step.text }, null) +
       chunk({}, 'stop') +
+      usageChunk(step.usage) +
       'data: [DONE]\n\n'
     )
   }
@@ -38,7 +52,7 @@ export function buildSseBody(step: MockStep, index: number): string {
     for (const item of step.deltas) {
       body += chunk(item.delta, item.finishReason ?? null)
     }
-    return body + 'data: [DONE]\n\n'
+    return body + usageChunk(step.usage) + 'data: [DONE]\n\n'
   }
 
   if (step.type === 'tool_calls') {
@@ -54,6 +68,7 @@ export function buildSseBody(step: MockStep, index: number): string {
     return (
       chunk({ role: 'assistant', tool_calls: toolCalls }, null) +
       chunk({}, 'tool_calls') +
+      usageChunk(step.usage) +
       'data: [DONE]\n\n'
     )
   }
@@ -84,7 +99,15 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number, label: str
  * 启动 mock 服务器。responder 按请求序号（从 0 开始）决定怎么回答；
  * 它可以返回 Promise（用例借此持有「闸门」阻塞某次响应）。
  */
-export function createMockModel(responder: MockResponder): MockModelServer {
+export interface MockModelOptions {
+  /** 第二十二轮：请求进入 responder 前检查（预算守卫）；返回不允许时直接 429 且不计入完成请求。 */
+  beforeRequest?: (info: { index: number; bodyText: string; body: Record<string, unknown> | null }) => {
+    allowed: boolean
+    reason?: string
+  }
+}
+
+export function createMockModel(responder: MockResponder, options: MockModelOptions = {}): MockModelServer {
   const requests: MockRequestRecord[] = []
 
   // Bun.serve 在运行时（bun）提供；测试只导入 buildSseBody，不调用本函数。
@@ -109,6 +132,13 @@ export function createMockModel(responder: MockResponder): MockModelServer {
         body = null
       }
       const bodyText = body ? JSON.stringify(body) : raw
+      const gate = options.beforeRequest?.({ index: requests.length, bodyText, body })
+      if (gate && !gate.allowed) {
+        return new Response(JSON.stringify({ error: { message: `BUDGET_STOP: ${gate.reason ?? '预算上限'}` } }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
       requests.push({ index, raw, bodyText, body, receivedAt: Date.now() })
 
       let step: MockStep

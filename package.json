@@ -61,6 +61,8 @@
     "eval:reliability": "bun run scripts/eval-reliability.ts",
     "eval:multi-agent:offline": "bun run scripts/eval-multi-agent.ts --mode offline",
     "eval:multi-agent:real": "bun run scripts/eval-multi-agent.ts --mode real",
+    "eval:round22": "bun run scripts/eval-round22.ts --mode dry-run",
+    "eval:round22:offline": "bun run scripts/eval-round22.ts --mode offline --rehearsal",
     "test:storage-recovery": "vitest run apps/desktop/src/main/storage/prototype/migration-hardening.test.ts apps/desktop/src/main/storage/prototype/migration-recovery.test.ts",
     "test:storage-crash": "vitest run apps/desktop/src/main/storage/prototype/crash-injection.test.ts",
     "test:storage-backup": "vitest run apps/desktop/src/main/storage/prototype/backup-restore.test.ts apps/desktop/src/main/storage/prototype/backup-concurrency.test.ts apps/desktop/src/main/storage/prototype/backup-cross-install.test.ts",

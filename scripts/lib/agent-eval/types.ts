@@ -201,8 +201,8 @@ export interface MockToolCall {
 
 /** mock 模型一次响应的脚本形态。 */
 export type MockStep =
-  | { type: 'text'; text: string }
-  | { type: 'tool_calls'; calls: MockToolCall[] }
+  | { type: 'text'; text: string; usage?: Record<string, unknown> }
+  | { type: 'tool_calls'; calls: MockToolCall[]; usage?: Record<string, unknown> }
   /**
    * 自定义原始 SSE 增量（第二十一轮）：用于模拟 Provider 以 repetition / length /
    * content_filter 等 finish_reason 结束，以及参数被截断的残缺工具调用。
@@ -210,6 +210,8 @@ export type MockStep =
   | {
       type: 'raw'
       deltas: Array<{ delta: Record<string, unknown>; finishReason?: string | null }>
+      /** 第二十二轮：可选 OpenAI 兼容 usage 块（用于离线捕获真实 Token 字段）。 */
+      usage?: Record<string, unknown>
     }
   | { type: 'error'; status?: number; message?: string }
 

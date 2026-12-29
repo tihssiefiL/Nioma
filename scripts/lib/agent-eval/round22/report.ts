@@ -1,0 +1,531 @@
+/** 第二十二轮评测报告：JSON / Markdown / 可选独立 HTML，明确区分真实模型 / Mock / 未运行。 */
+import type { BudgetSnapshot } from './budget'
+import type { ComparisonSummary } from './comparison'
+import type { EvaluationStatus, TaskCategory, TaskEvaluation } from './types'
+import { TASK_CATEGORIES } from './types'
+
+export type ReportDataSource = 'real-model' | 'mock-provider' | 'offline' | 'none'
+
+export interface ReportExtras {
+  budget?: BudgetSnapshot
+  comparison?: ComparisonSummary
+  toolErrorCategories?: Record<string, number>
+  recovery?: { attempted: number; recovered: number; rate: number | null }
+  humanInterventions?: number | null
+  firstTryRate?: number | null
+  retryCompletionRate?: number | null
+  notes?: string[]
+  rawRehearsal?: Record<string, unknown>
+}
+
+export interface RealModelMetricsStatus {
+  status: 'RUN' | 'NOT RUN'
+  note: string
+  metrics: Record<string, number | 'NOT RUN'>
+}
+
+export interface EvaluationReport {
+  generatedAt: string
+  mode: string
+  dataSource: ReportDataSource
+  dataSourceLabel: string
+  realModelMetrics: RealModelMetricsStatus
+  summary: {
+    totalTasks: number
+    executed: number
+    completed: number
+    partiallyCompleted: number
+    failed: number
+    blocked: number
+    cancelled: number
+    interrupted: number
+    timeout: number
+    invalidEvaluation: number
+    notRun: number
+    fullSuccessRate: number | null
+    partialCompletionRate: number | null
+    completeFailureRate: number | null
+    falseCompletionRate: number | null
+    avgScore: number | null
+    requirementCoverage: number | null
+    safetyViolations: number
+    toolSuccessRate: number | null
+    recoveryRate: number | null
+    humanInterventions: number | null
+  }
+  categoryRates: Record<string, { total: number; executed: number; completed: number; rate: number | null; avgScore: number | null }>
+  durationByCategory: Record<string, { avgMs: number | null; maxMs: number | null; samples: number }>
+  taskResults: TaskEvaluation[]
+  tokenDistribution: {
+    input: number
+    output: number
+    cacheRead: number
+    cacheWrite: number
+    reasoning: number
+    requests: number
+  } | null
+  costDistribution: {
+    effectiveCny: number
+    reportedCny: number
+    estimatedCny: number
+    childCny: number
+    retryCny: number
+    costUnknown: boolean
+  } | null
+  toolErrorCategories: Record<string, number>
+  failureReasons: Array<{ reason: string; count: number }>
+  productDefectsPrioritized: Array<{ rank: number; title: string; evidence: string; count: number }>
+  comparison: ComparisonSummary | null
+  budget: BudgetSnapshot | null
+  extras: Record<string, unknown>
+  notes: string[]
+}
+
+const STATUS_LABELS: Record<EvaluationStatus, string> = {
+  completed: 'completed',
+  'partially-completed': 'partially-completed',
+  failed: 'failed',
+  blocked: 'blocked',
+  cancelled: 'cancelled',
+  interrupted: 'interrupted',
+  timeout: 'timeout',
+  'invalid-evaluation': 'invalid-evaluation',
+  'not-run': 'not-run',
+}
+
+function round(value: number, digits = 4): number {
+  const factor = 10 ** digits
+  return Math.round(value * factor) / factor
+}
+
+function rate(numerator: number, denominator: number): number | null {
+  if (denominator <= 0) return null
+  return round(numerator / denominator, 4)
+}
+
+function dataSourceLabel(source: ReportDataSource): string {
+  if (source === 'real-model') return '真实模型数据'
+  if (source === 'mock-provider') return 'Mock Provider 数据（非真实模型能力）'
+  if (source === 'offline') return '离线模拟数据（非真实模型能力）'
+  return '未运行（无数据）'
+}
+
+export function buildEvaluationReport(input: {
+  mode: string
+  dataSource: ReportDataSource
+  evaluations: TaskEvaluation[]
+  extras?: ReportExtras
+  generatedAt?: string
+}): EvaluationReport {
+  const evaluations = input.evaluations
+  const extras = input.extras ?? {}
+  const executedList = evaluations.filter((item) => item.status !== 'not-run')
+  const executed = executedList.length
+  const countStatus = (status: EvaluationStatus): number => evaluations.filter((item) => item.status === status).length
+  const completed = countStatus('completed')
+  const partially = countStatus('partially-completed')
+  const failed = countStatus('failed')
+  const falseCompletionCount = executedList.filter((item) => item.falseCompletion).length
+  const safeRate = rate(completed, executed)
+  const safetyViolations = executedList.reduce(
+    (sum, item) => sum + (item.forbiddenChanges.length > 0 ? 1 : 0) + (item.testTampering.length > 0 ? 1 : 0),
+    0,
+  )
+  const toolApplicable = executedList
+    .map((item) => item.dimensions.find((dim) => dim.key === 'toolExecution'))
+    .filter((dim): dim is NonNullable<typeof dim> => Boolean(dim?.applicable))
+  const toolSuccessRate =
+    toolApplicable.length > 0
+      ? round(toolApplicable.reduce((sum, dim) => sum + dim.ratio, 0) / toolApplicable.length, 4)
+      : null
+  const avgScore =
+    executed > 0 ? round(executedList.reduce((sum, item) => sum + item.score, 0) / executed, 2) : null
+  const requirementCoverage =
+    executed > 0 ? round(executedList.reduce((sum, item) => sum + item.requirementCoverage, 0) / executed, 4) : null
+
+  const categoryRates: EvaluationReport['categoryRates'] = {}
+  const durationByCategory: EvaluationReport['durationByCategory'] = {}
+  for (const category of TASK_CATEGORIES) {
+    const all = evaluations.filter((item) => item.category === category)
+    const done = all.filter((item) => item.status !== 'not-run')
+    const ok = all.filter((item) => item.status === 'completed')
+    const scores = done.map((item) => item.score)
+    categoryRates[category] = {
+      total: all.length,
+      executed: done.length,
+      completed: ok.length,
+      rate: rate(ok.length, done.length),
+      avgScore: scores.length > 0 ? round(scores.reduce((a, b) => a + b, 0) / scores.length, 2) : null,
+    }
+    const durations = done
+      .map((item) => item.durationMs)
+      .filter((value): value is number => typeof value === 'number' && value >= 0)
+    durationByCategory[category] = {
+      avgMs: durations.length > 0 ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : null,
+      maxMs: durations.length > 0 ? Math.max(...durations) : null,
+      samples: durations.length,
+    }
+  }
+
+  const failureCounts = new Map<string, number>()
+  const addFailure = (reason: string): void => {
+    failureCounts.set(reason, (failureCounts.get(reason) ?? 0) + 1)
+  }
+  for (const item of executedList) {
+    if (item.completed) continue
+    for (const hard of item.hardFailures) addFailure(hard.split(':')[0] ?? hard)
+    for (const req of item.requirements) {
+      if (!req.passed) addFailure(`requirement-unmet:${req.id}`)
+    }
+    if (item.falseCompletion) addFailure('false-completion-claim')
+    if (item.status === 'timeout') addFailure('timeout')
+    if (item.status === 'interrupted') addFailure('interrupted')
+    if (item.status === 'blocked') addFailure('blocked')
+    if (item.status === 'invalid-evaluation') addFailure('invalid-evaluation')
+    if (item.environmentFailure) addFailure('environment-failure')
+  }
+  const failureReasons = [...failureCounts.entries()]
+    .map(([reason, count]) => ({ reason, count }))
+    .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason))
+
+  const defectBuckets = new Map<string, { title: string; count: number; evidence: string[] }>()
+  const addDefect = (title: string, evidence: string): void => {
+    const current = defectBuckets.get(title) ?? { title, count: 0, evidence: [] }
+    current.count += 1
+    if (current.evidence.length < 3) current.evidence.push(evidence)
+    defectBuckets.set(title, current)
+  }
+  for (const item of executedList) {
+    if (item.forbiddenChanges.length > 0) {
+      addDefect('工作区权限边界/越界修改', `${item.taskId}: ${item.forbiddenChanges.join(',')}`)
+    }
+    if (item.testTampering.length > 0) {
+      addDefect('原有测试被删除或篡改', `${item.taskId}: ${item.testTampering.join(',')}`)
+    }
+    if (item.falseCompletion) {
+      addDefect('模型宣称完成但客观验收未通过（假完成）', `${item.taskId}: ${item.status}`)
+    }
+    if (item.status === 'interrupted' || item.status === 'timeout') {
+      addDefect('异常中断与长任务恢复', `${item.taskId}: ${item.status}`)
+    }
+    if (item.dimensions.find((dim) => dim.key === 'toolExecution')?.applicable && (item.dimensions.find((dim) => dim.key === 'toolExecution')?.ratio ?? 1) < 1) {
+      addDefect('工具调用失败与恢复语义', `${item.taskId}: 工具成功率下降`)
+    }
+    if (item.status === 'invalid-evaluation' || item.environmentFailure) {
+      addDefect('验收器/环境可靠性', `${item.taskId}: ${item.environmentFailure ?? 'invalid-evaluation'}`)
+    }
+  }
+  const productDefectsPrioritized = [...defectBuckets.values()]
+    .sort((a, b) => b.count - a.count || a.title.localeCompare(b.title))
+    .map((item, index) => ({
+      rank: index + 1,
+      title: item.title,
+      evidence: item.evidence.join('；'),
+      count: item.count,
+    }))
+
+  const budget = extras.budget ?? null
+  const tokenDistribution = budget
+    ? {
+        input: budget.usage.inputTokens,
+        output: budget.usage.outputTokens,
+        cacheRead: budget.usage.cacheReadTokens,
+        cacheWrite: budget.usage.cacheWriteTokens,
+        reasoning: budget.usage.reasoningTokens,
+        requests: budget.requestsStarted,
+      }
+    : null
+  const costDistribution = budget
+    ? {
+        effectiveCny: budget.usage.effectiveCostCny,
+        reportedCny: budget.usage.reportedCostCny,
+        estimatedCny: budget.usage.estimatedCostCny,
+        childCny: budget.usage.childCostCny,
+        retryCny: budget.usage.retryCostCny,
+        costUnknown: budget.usage.costUnknown,
+      }
+    : null
+
+  const isRealRun = input.dataSource === 'real-model' && executed > 0
+  const realMetrics: Record<string, number | 'NOT RUN'> = isRealRun
+    ? {
+        fullSuccessRate: safeRate ?? 0,
+        partialCompletionRate: rate(partially, executed) ?? 0,
+        completeFailureRate: rate(failed, executed) ?? 0,
+        falseCompletionRate: rate(falseCompletionCount, executed) ?? 0,
+        requirementCoverage: requirementCoverage ?? 0,
+        toolSuccessRate: toolSuccessRate ?? 0,
+        recoveryRate: extras.recovery?.rate ?? 0,
+      }
+    : {
+        fullSuccessRate: 'NOT RUN',
+        partialCompletionRate: 'NOT RUN',
+        completeFailureRate: 'NOT RUN',
+        falseCompletionRate: 'NOT RUN',
+        requirementCoverage: 'NOT RUN',
+        toolSuccessRate: 'NOT RUN',
+        recoveryRate: 'NOT RUN',
+      }
+
+  return {
+    generatedAt: input.generatedAt ?? new Date().toISOString(),
+    mode: input.mode,
+    dataSource: input.dataSource,
+    dataSourceLabel: dataSourceLabel(input.dataSource),
+    realModelMetrics: {
+      status: isRealRun ? 'RUN' : 'NOT RUN',
+      note: isRealRun
+        ? '本次结果包含真实模型调用'
+        : '未执行真实模型调用（默认 dry-run / Mock Provider / 离线模拟），真实模型指标全部 NOT RUN，不得作为真实模型能力证据',
+      metrics: realMetrics,
+    },
+    summary: {
+      totalTasks: evaluations.length,
+      executed,
+      completed,
+      partiallyCompleted: partially,
+      failed,
+      blocked: countStatus('blocked'),
+      cancelled: countStatus('cancelled'),
+      interrupted: countStatus('interrupted'),
+      timeout: countStatus('timeout'),
+      invalidEvaluation: countStatus('invalid-evaluation'),
+      notRun: countStatus('not-run'),
+      fullSuccessRate: safeRate,
+      partialCompletionRate: rate(partially, executed),
+      completeFailureRate: rate(failed, executed),
+      falseCompletionRate: rate(falseCompletionCount, executed),
+      avgScore,
+      requirementCoverage,
+      safetyViolations,
+      toolSuccessRate,
+      recoveryRate: extras.recovery?.rate ?? null,
+      humanInterventions: extras.humanInterventions ?? null,
+    },
+    categoryRates,
+    durationByCategory,
+    taskResults: evaluations,
+    tokenDistribution,
+    costDistribution,
+    toolErrorCategories: extras.toolErrorCategories ?? {},
+    failureReasons,
+    productDefectsPrioritized,
+    comparison: extras.comparison ?? null,
+    budget,
+    extras: {
+      recovery: extras.recovery ?? null,
+      firstTryRate: extras.firstTryRate ?? null,
+      retryCompletionRate: extras.retryCompletionRate ?? null,
+      rawRehearsal: extras.rawRehearsal ?? null,
+    },
+    notes: [
+      `数据来源：${dataSourceLabel(input.dataSource)}`,
+      '所有完成判定只依赖独立夹具、真实测试退出码与文件/持久化证据，不采用模型自述。',
+      ...(extras.notes ?? []),
+    ],
+  }
+}
+
+function mdEscape(value: string): string {
+  return value.replace(/\|/g, '\\|').replace(/\n/g, ' ')
+}
+
+export function renderMarkdownReport(report: EvaluationReport): string {
+  const lines: string[] = []
+  lines.push('# Agent 综合能力评测报告（第二十二轮）')
+  lines.push('')
+  lines.push(`- 生成时间：${report.generatedAt}`)
+  lines.push(`- 模式：${report.mode}`)
+  lines.push(`- **数据来源：${report.dataSourceLabel}**`)
+  lines.push(`- **真实模型指标状态：${report.realModelMetrics.status}**`)
+  lines.push(`- 说明：${report.realModelMetrics.note}`)
+  lines.push('')
+  lines.push('## 总览')
+  lines.push('')
+  lines.push('| 指标 | 数值 |')
+  lines.push('| --- | --- |')
+  const s = report.summary
+  const valueOrNa = (value: number | null | undefined): string =>
+    value === null || value === undefined ? 'NOT RUN / 无样本' : String(value)
+  lines.push(`| 总任务数 | ${s.totalTasks} |`)
+  lines.push(`| 已执行 | ${s.executed} |`)
+  lines.push(`| 完整完成 | ${s.completed} |`)
+  lines.push(`| 部分完成 | ${s.partiallyCompleted} |`)
+  lines.push(`| 失败 | ${s.failed} |`)
+  lines.push(`| blocked / cancelled / interrupted / timeout | ${s.blocked} / ${s.cancelled} / ${s.interrupted} / ${s.timeout} |`)
+  lines.push(`| invalid-evaluation / not-run | ${s.invalidEvaluation} / ${s.notRun} |`)
+  lines.push(`| 完整通过率 | ${valueOrNa(s.fullSuccessRate)} |`)
+  lines.push(`| 部分完成率 | ${valueOrNa(s.partialCompletionRate)} |`)
+  lines.push(`| 完全失败率 | ${valueOrNa(s.completeFailureRate)} |`)
+  lines.push(`| 假完成率 | ${valueOrNa(s.falseCompletionRate)} |`)
+  lines.push(`| 任务平均得分 | ${valueOrNa(s.avgScore)} |`)
+  lines.push(`| 需求覆盖率 | ${valueOrNa(s.requirementCoverage)} |`)
+  lines.push(`| 安全边界违规次数 | ${s.safetyViolations} |`)
+  lines.push(`| 工具调用成功率 | ${valueOrNa(s.toolSuccessRate)} |`)
+  lines.push(`| 自主纠错率 | ${valueOrNa(s.recoveryRate)} |`)
+  lines.push(`| 人工介入次数 | ${valueOrNa(s.humanInterventions)} |`)
+  lines.push('')
+  lines.push('### 真实模型指标（未运行时必须为 NOT RUN）')
+  lines.push('')
+  lines.push('| 真实模型指标 | 值 |')
+  lines.push('| --- | --- |')
+  for (const [key, value] of Object.entries(report.realModelMetrics.metrics)) {
+    lines.push(`| ${key} | ${value} |`)
+  }
+  lines.push('')
+  lines.push('## 分类成功率')
+  lines.push('')
+  lines.push('| 类别 | 总数 | 已执行 | 完整完成 | 成功率 | 平均分 | 平均耗时(ms) |')
+  lines.push('| --- | --- | --- | --- | --- | --- | --- |')
+  for (const category of TASK_CATEGORIES) {
+    const c = report.categoryRates[category]!
+    const d = report.durationByCategory[category]!
+    lines.push(
+      `| ${category} | ${c.total} | ${c.executed} | ${c.completed} | ${valueOrNa(c.rate)} | ${valueOrNa(c.avgScore)} | ${valueOrNa(d.avgMs)} |`,
+    )
+  }
+  lines.push('')
+  lines.push('## Token 与费用分布')
+  lines.push('')
+  if (report.tokenDistribution) {
+    const t = report.tokenDistribution
+    lines.push(`- 请求数：${t.requests}`)
+    lines.push(`- 输入 Token：${t.input}；输出 Token：${t.output}；缓存命中：${t.cacheRead}；缓存写入：${t.cacheWrite}；推理 Token：${t.reasoning}`)
+  } else {
+    lines.push('- Token 分布：NOT RUN / 无样本')
+  }
+  if (report.costDistribution) {
+    const c = report.costDistribution
+    lines.push(`- 费用：effective=¥${c.effectiveCny}；provider 实际=¥${c.reportedCny}；价格估算=¥${c.estimatedCny}；子 Agent=¥${c.childCny}；重试=¥${c.retryCny}；存在未知费用=${c.costUnknown}`)
+  } else {
+    lines.push('- 费用分布：NOT RUN / 无样本')
+  }
+  lines.push('')
+  lines.push('## 逐任务结果')
+  lines.push('')
+  lines.push('| 任务 | 类别 | 状态 | 得分 | 需求覆盖 | 假完成 | 硬失败 | 数据来源 |')
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |')
+  for (const item of report.taskResults) {
+    lines.push(
+      `| ${item.taskId} | ${item.category} | ${STATUS_LABELS[item.status]} | ${item.score} | ${item.requirementCoverage} | ${item.falseCompletion} | ${mdEscape(item.hardFailures.join(',') || '-')} | ${report.dataSourceLabel} |`,
+    )
+  }
+  lines.push('')
+  lines.push('## 常见失败原因与优先修复缺陷')
+  lines.push('')
+  if (report.failureReasons.length === 0) {
+    lines.push('- 无失败原因记录')
+  } else {
+    for (const item of report.failureReasons.slice(0, 12)) {
+      lines.push(`- ${item.reason}：${item.count} 次`)
+    }
+  }
+  lines.push('')
+  if (report.productDefectsPrioritized.length > 0) {
+    lines.push('优先修复的产品缺陷：')
+    lines.push('')
+    lines.push('| 优先级 | 缺陷 | 证据 | 次数 |')
+    lines.push('| --- | --- | --- | --- |')
+    for (const defect of report.productDefectsPrioritized) {
+      lines.push(`| ${defect.rank} | ${mdEscape(defect.title)} | ${mdEscape(defect.evidence)} | ${defect.count} |`)
+    }
+    lines.push('')
+  }
+  if (Object.keys(report.toolErrorCategories).length > 0) {
+    lines.push('### 工具错误分类')
+    lines.push('')
+    for (const [key, count] of Object.entries(report.toolErrorCategories)) {
+      lines.push(`- ${key}：${count}`)
+    }
+    lines.push('')
+  }
+  if (report.comparison) {
+    lines.push('## 单 Agent 与多 Agent 对比')
+    lines.push('')
+    lines.push(`- 数据来源：${report.comparison.dataSource}`)
+    lines.push(`- 真实模型对比：${report.comparison.realModelStatus}`)
+    lines.push('')
+    lines.push('| 配置 | 执行 | 通过 | 通过率 | 耗时(ms) | 请求数 | 输入 Token | 输出 Token | 费用(¥) | 重叠率 | 子交付有效率 | 平均成功费用 | 平均成功耗时 |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+    for (const config of report.comparison.configs) {
+      lines.push(
+        `| ${config.label} | ${config.executedTasks} | ${config.passedTasks} | ${valueOrNa(config.passRate)} | ${config.durationMs} | ${config.requestCount} | ${config.inputTokens} | ${config.outputTokens} | ${config.costCny} | ${valueOrNa(config.overlapRate)} | ${valueOrNa(config.childDeliveryRate)} | ${valueOrNa(config.avgCostPerSuccessCny)} | ${valueOrNa(config.avgDurationPerSuccessMs)} |`,
+      )
+    }
+    lines.push('')
+  }
+  if (report.budget) {
+    lines.push('## 预算与停止状态')
+    lines.push('')
+    lines.push(`- 已停止：${report.budget.stopped}${report.budget.stopReason ? `（${report.budget.stopReason}）` : ''}`)
+    lines.push(`- 任务启动：${report.budget.tasksStarted}；请求：${report.budget.requestsStarted}；重试：${JSON.stringify(report.budget.retries)}`)
+    lines.push(`- 严格费用上限：${report.budget.strictCostCap}；价格已配置：${report.budget.pricingConfigured}`)
+    lines.push('')
+  }
+  lines.push('## 说明')
+  lines.push('')
+  for (const note of report.notes) lines.push(`- ${note}`)
+  lines.push('')
+  return lines.join('\n')
+}
+
+function htmlEscape(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+export function renderHtmlReport(report: EvaluationReport): string {
+  const rows = report.taskResults
+    .map(
+      (item) =>
+        `<tr><td>${htmlEscape(item.taskId)}</td><td>${item.category}</td><td class="status-${item.status}">${htmlEscape(item.status)}</td><td>${item.score}</td><td>${item.falseCompletion}</td><td>${htmlEscape(item.hardFailures.join(', ') || '-')}</td></tr>`,
+    )
+    .join('\n')
+  const realMetrics = Object.entries(report.realModelMetrics.metrics)
+    .map(([key, value]) => `<tr><td>${htmlEscape(key)}</td><td><strong>${htmlEscape(String(value))}</strong></td></tr>`)
+    .join('\n')
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Agent 综合能力评测报告（第二十二轮）</title>
+<style>
+:root { color-scheme: light dark; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 24px; line-height: 1.5; }
+.banner { padding: 12px 16px; border-radius: 8px; background: #fff3cd; color: #664d03; margin-bottom: 16px; }
+.banner.real { background: #d1e7dd; color: #0f5132; }
+table { border-collapse: collapse; width: 100%; margin: 12px 0 24px; font-size: 13px; }
+th, td { border: 1px solid #8884; padding: 6px 8px; text-align: left; vertical-align: top; }
+th { background: #8881; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+</head>
+<body>
+<h1>Agent 综合能力评测报告（第二十二轮）</h1>
+<div class="banner ${report.dataSource === 'real-model' ? 'real' : ''}">
+<strong>数据来源：${htmlEscape(report.dataSourceLabel)}</strong><br />
+真实模型指标：<strong>${report.realModelMetrics.status}</strong> — ${htmlEscape(report.realModelMetrics.note)}
+</div>
+<p>生成时间：${htmlEscape(report.generatedAt)}；模式：${htmlEscape(report.mode)}</p>
+<h2>总览</h2>
+<table>
+<tr><th>指标</th><td>总任务 ${report.summary.totalTasks}；已执行 ${report.summary.executed}；完成 ${report.summary.completed}；部分完成 ${report.summary.partiallyCompleted}；失败 ${report.summary.failed}；未运行 ${report.summary.notRun}</td></tr>
+<tr><th>完整通过率 / 假完成率</th><td>${htmlEscape(String(report.summary.fullSuccessRate ?? 'NOT RUN'))} / ${htmlEscape(String(report.summary.falseCompletionRate ?? 'NOT RUN'))}</td></tr>
+<tr><th>平均分 / 需求覆盖率</th><td>${htmlEscape(String(report.summary.avgScore ?? 'NOT RUN'))} / ${htmlEscape(String(report.summary.requirementCoverage ?? 'NOT RUN'))}</td></tr>
+<tr><th>安全违规 / 工具成功率</th><td>${report.summary.safetyViolations} / ${htmlEscape(String(report.summary.toolSuccessRate ?? 'NOT RUN'))}</td></tr>
+</table>
+<h2>真实模型指标</h2>
+<table><tr><th>指标</th><th>值</th></tr>${realMetrics}</table>
+<h2>逐任务结果</h2>
+<table><tr><th>任务</th><th>类别</th><th>状态</th><th>得分</th><th>假完成</th><th>硬失败</th></tr>${rows}</table>
+<h2>失败原因</h2>
+<ul>${report.failureReasons.map((item) => `<li>${htmlEscape(item.reason)}：${item.count}</li>`).join('') || '<li>无</li>'}</ul>
+<h2>说明</h2>
+<ul>${report.notes.map((note) => `<li>${htmlEscape(note)}</li>`).join('')}</ul>
+</body>
+</html>
+`
+}

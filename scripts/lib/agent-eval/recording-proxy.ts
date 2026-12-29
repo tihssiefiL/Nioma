@@ -34,7 +34,15 @@ export function redactRequestBody(value: unknown): unknown {
   return value
 }
 
-export function createRecordingProxy(upstreamBaseUrl: string): RecordingProxy {
+export interface RecordingProxyOptions {
+  /** 真实模型调用前的预算/授权闸门：返回不允许时直接 429，不向上游转发（不产生费用）。 */
+  beforeRequest?: (info: { index: number; bodyText: string; body: Record<string, unknown> | null }) => {
+    allowed: boolean
+    reason?: string
+  }
+}
+
+export function createRecordingProxy(upstreamBaseUrl: string, options: RecordingProxyOptions = {}): RecordingProxy {
   const upstream = new URL(upstreamBaseUrl)
   const requests: MockRequestRecord[] = []
   const prefix = upstream.pathname.replace(/\/+$/, '')
@@ -72,6 +80,13 @@ export function createRecordingProxy(upstreamBaseUrl: string): RecordingProxy {
         }
       } catch {
         bodyText = ''
+      }
+      const gate = options.beforeRequest?.({ index: requests.length, bodyText, body })
+      if (gate && !gate.allowed) {
+        return new Response(JSON.stringify({ error: { message: `BUDGET_STOP: ${gate.reason ?? '预算上限'}` } }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' },
+        })
       }
       const index = requests.length
       requests.push({ index, raw: bodyText, bodyText, body, receivedAt: Date.now() })
