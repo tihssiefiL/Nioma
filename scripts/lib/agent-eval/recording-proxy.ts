@@ -15,6 +15,7 @@ import {
   type CapturedProviderUsage,
 } from './round22/usage-capture'
 import { applyRequestOutputLimit } from './round22/token-estimate'
+import { serveLocalHttp, type LocalHttpServeOptions, type LocalHttpServerHandle } from './local-http-server'
 
 export interface RecordingProxy {
   /** 替换渠道 baseUrl 用的代理地址（保留上游路径前缀）。 */
@@ -57,21 +58,15 @@ export interface ProxyRequestCompletion {
   error?: string
 }
 
-export interface RecordingProxyServer {
-  url: URL
-  stop(closeActiveConnections?: boolean): void
-}
+export type RecordingProxyServer = LocalHttpServerHandle
 
-export interface RecordingProxyServeOptions {
-  hostname: string
-  port: number
-  fetch: (req: Request) => Promise<Response>
-}
+export type RecordingProxyServeOptions = LocalHttpServeOptions
 
 export interface RecordingProxyOptions {
   /** 真实模型调用前的预算/授权闸门：返回不允许时直接 429，不向上游转发（不产生费用）。 */
   beforeRequest?: (info: {
     index: number
+    path?: string
     bodyText: string
     body: Record<string, unknown> | null
   }) => RequestGateResult | { allowed: boolean; reason?: string }
@@ -79,21 +74,15 @@ export interface RecordingProxyOptions {
   onRequestComplete?: (info: ProxyRequestCompletion) => void | Promise<void>
   /** 若设置，会把实际发送给上游的请求体输出上限收敛到该值。 */
   outputTokenCap?: number
-  /** 测试可注入监听实现以模拟端口占用等失败；生产默认使用 Bun.serve。 */
+  /** 测试可注入监听实现以模拟端口占用等失败；默认使用 Bun.serve（Node 回退 node:http）。 */
   serve?: (options: RecordingProxyServeOptions) => RecordingProxyServer
-}
-
-function defaultServe(options: RecordingProxyServeOptions): RecordingProxyServer {
-  const bun = (globalThis as unknown as { Bun?: { serve?: (opts: RecordingProxyServeOptions) => RecordingProxyServer } }).Bun
-  if (!bun?.serve) throw new Error('当前运行时不支持 Bun.serve，无法启动本地录制代理')
-  return bun.serve(options)
 }
 
 export function createRecordingProxy(upstreamBaseUrl: string, options: RecordingProxyOptions = {}): RecordingProxy {
   const upstream = new URL(upstreamBaseUrl)
   const requests: MockRequestRecord[] = []
   const prefix = upstream.pathname.replace(/\/+$/, '')
-  const serve = options.serve ?? defaultServe
+  const serve = options.serve ?? serveLocalHttp
   const pendingCompletions = new Set<Promise<void>>()
   const completionResolvers = new Set<() => void>()
   let activeRequests = 0
@@ -157,7 +146,7 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
         }
 
         const index = requests.length
-        const gate = options.beforeRequest?.({ index, bodyText, body })
+        const gate = options.beforeRequest?.({ index, path: url.pathname, bodyText, body })
         if (gate && !gate.allowed) {
           return new Response(JSON.stringify({ error: { message: `BUDGET_STOP: ${gate.reason ?? '预算上限'}` } }), {
             status: 429,
@@ -171,7 +160,7 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
         let forwardBodyText = bodyText
         let forwardBody = body
         if (options.outputTokenCap !== undefined && rawBody) {
-          const limited = applyRequestOutputLimit(rawBody, options.outputTokenCap)
+          const limited = applyRequestOutputLimit(rawBody, options.outputTokenCap, url.pathname)
           if (limited.applied) {
             forwardedBody = limited.bodyText
             try {

@@ -34,6 +34,51 @@ function nested(record: Record<string, unknown>, key: string): Record<string, un
   return isRecord(value) ? value : null
 }
 
+const KNOWN_USAGE_NUMERIC_KEYS = new Set([
+  'prompt_tokens',
+  'completion_tokens',
+  'total_tokens',
+  'input_tokens',
+  'output_tokens',
+  'promptTokens',
+  'completionTokens',
+  'totalTokens',
+  'inputTokens',
+  'outputTokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+  'cached_tokens',
+  'cache_read_tokens',
+  'cache_write_tokens',
+  'cacheReadTokens',
+  'cacheWriteTokens',
+  'reasoning_tokens',
+  'prompt_cache_hit_tokens',
+  'prompt_cache_miss_tokens',
+  'cost',
+  'total_cost',
+  'provider_cost',
+  'cost_cny',
+])
+
+function scanUnknownUsageBilling(
+  record: Record<string, unknown>,
+  unknown: string[],
+  prefix = '',
+  depth = 0,
+): void {
+  if (depth > 2) return
+  for (const [key, value] of Object.entries(record)) {
+    if (isRecord(value)) {
+      scanUnknownUsageBilling(value, unknown, `${prefix}${key}.`, depth + 1)
+      continue
+    }
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0 && !KNOWN_USAGE_NUMERIC_KEYS.has(key)) {
+      unknown.push(`unclassified-usage:${prefix}${key}`)
+    }
+  }
+}
+
 /** 从任意 Provider JSON 对象中提取 usage；兼容 OpenAI / Anthropic / Responses 结构。 */
 export function extractUsageFromObject(input: unknown, depth = 0): CapturedProviderUsage | null {
   if (!isRecord(input) || depth > 5) return null
@@ -87,8 +132,10 @@ export function extractUsageFromObject(input: unknown, depth = 0): CapturedProvi
     const cost =
       numberAt(candidate, ['cost', 'total_cost', 'provider_cost', 'cost_cny'])
     const unknown: string[] = []
+    scanUnknownUsageBilling(candidate, unknown)
     let inputTokens = prompt
     let outputTokens = completion
+    let effectiveReasoning = reasoning
     if (inputTokens === undefined && total !== undefined) {
       // 只返回 total_tokens 无法区分输入/输出与缓存；按整单输入上界保守计入并标记未知计费项。
       inputTokens = total
@@ -97,14 +144,19 @@ export function extractUsageFromObject(input: unknown, depth = 0): CapturedProvi
     }
     if (inputTokens === undefined || outputTokens === undefined) continue
     if (inputTokens < 0 || outputTokens < 0) continue
+    if (effectiveReasoning > outputTokens) {
+      // 推理 Token 大于 completion/output 总量：无法确认是否已包含在总量内，保守按相加计入并标记未知口径。
+      unknown.push('reasoning-tokens-exceed-output')
+      outputTokens = outputTokens + effectiveReasoning
+    }
     const current: CapturedProviderUsage = {
       inputTokens,
       outputTokens,
       cacheReadTokens: cacheRead,
       cacheWriteTokens: cacheWrite,
-      reasoningTokens: Math.min(reasoning, outputTokens),
+      reasoningTokens: Math.min(effectiveReasoning, outputTokens),
       ...(cost !== undefined ? { providerCostCny: cost } : {}),
-      ...(unknown.length > 0 ? { unknownBillingItems: unknown } : {}),
+      ...(unknown.length > 0 ? { unknownBillingItems: [...new Set(unknown)] } : {}),
     }
     if (!merged) {
       merged = current

@@ -231,14 +231,21 @@ export interface ParsedUsageRecord extends ModelUsageRecord {
   unknownBillingItems?: string[]
 }
 
+function validPriceValue(value: unknown): boolean {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
 function pricingConfigured(pricing?: PriceTable): boolean {
   if (!pricing) return false
-  return (
-    typeof pricing.inputPerMillionCny === 'number' &&
-    pricing.inputPerMillionCny >= 0 &&
-    typeof pricing.outputPerMillionCny === 'number' &&
-    pricing.outputPerMillionCny >= 0
-  )
+  if (!validPriceValue(pricing.inputPerMillionCny) || !validPriceValue(pricing.outputPerMillionCny)) return false
+  for (const optional of [
+    pricing.cacheReadPerMillionCny,
+    pricing.cacheWritePerMillionCny,
+    pricing.reasoningPerMillionCny,
+  ]) {
+    if (optional !== undefined && !validPriceValue(optional)) return false
+  }
+  return true
 }
 
 export function estimateCostCny(record: ModelUsageRecord, pricing?: PriceTable): number | null {

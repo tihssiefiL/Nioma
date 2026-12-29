@@ -12,6 +12,8 @@ import {
 export interface BudgetGateRequestInfo {
   bodyText: string
   body: Record<string, unknown> | null
+  /** 请求路径（用于识别 OpenAI/Anthropic 协议；缺失时按请求体形状推断）。 */
+  path?: string
 }
 
 export interface BudgetGateUsage {
@@ -60,10 +62,14 @@ export function createBudgetGate(
     maxOutputTokensPerRequest?: number
   },
 ): BudgetGate {
-  const outputTokenCap =
+  const configuredOutputCap =
     options.maxOutputTokensPerRequest ??
     budget.limits.maxOutputTokensPerRequest ??
     DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST
+  const outputTokenCap =
+    Number.isFinite(configuredOutputCap) && configuredOutputCap >= 1
+      ? Math.floor(configuredOutputCap)
+      : DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST
   let requestCount = 0
   let blockedCount = 0
   let lastBlockReason: string | undefined
@@ -74,16 +80,29 @@ export function createBudgetGate(
   return {
     outputTokenCap,
     beforeRequest(info) {
-      const estimate = estimateRequestInputTokens(info.body, info.bodyText)
+      const estimate = estimateRequestInputTokens(info.body, info.bodyText, info.path)
       if (!estimate.reliable) estimateUnreliableCount += 1
-      const outputLimit = resolveRequestOutputLimit(info.body, outputTokenCap)
+      const outputLimit = resolveRequestOutputLimit(info.body, outputTokenCap, info.path)
+      const rejectBeforeUpstream = (reason: string): { allowed: boolean; reason: string } => {
+        blockedCount += 1
+        lastBlockReason = reason
+        return { allowed: false, reason }
+      }
+      if (!outputLimit.valid) {
+        return rejectBeforeUpstream(`无效的输出上限/候选配置：${outputLimit.reason ?? '未知原因'}`)
+      }
+      if (outputLimit.candidates > 1) {
+        return rejectBeforeUpstream(
+          `不支持多候选输出请求（候选数 ${outputLimit.candidates}）：首批真实评测仅接受单候选输出，拒绝转发以避免输出费用超过预占`,
+        )
+      }
       const decision = budget.reserveRequest({
         taskId: options.taskId,
         agentId: options.agentId ?? 'main',
         ownership: options.ownership ?? 'main',
         estimatedInputTokens: estimate.tokens,
         estimatedOutputTokens: outputLimit.tokens,
-        reliable: estimate.reliable,
+        reliable: estimate.reliable && outputLimit.valid,
         ...(estimate.reason ? { estimateReason: estimate.reason } : {}),
       })
       if (!decision.allowed) {

@@ -13,6 +13,7 @@ import {
   normalizeMockUsage,
   type CapturedProviderUsage,
 } from './round22/usage-capture'
+import { serveLocalHttp, type LocalHttpServeOptions, type LocalHttpServerHandle } from './local-http-server'
 
 export type { MockRequestRecord }
 
@@ -100,16 +101,9 @@ export interface MockRequestCompletion {
   error?: string
 }
 
-export interface MockModelServerOptions {
-  url: URL
-  stop(closeActiveConnections?: boolean): void
-}
+export type MockModelServerOptions = LocalHttpServerHandle
 
-export interface MockModelServeOptions {
-  hostname: string
-  port: number
-  fetch: (req: Request) => Promise<Response>
-}
+export type MockModelServeOptions = LocalHttpServeOptions
 
 const DEFAULT_WAIT_MS = 30_000
 
@@ -128,23 +122,20 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number, label: str
  */
 export interface MockModelOptions {
   /** 第二十二轮：请求进入 responder 前检查（预算守卫）；返回不允许时直接 429 且不计入完成请求。 */
-  beforeRequest?: (info: { index: number; bodyText: string; body: Record<string, unknown> | null }) => {
+  beforeRequest?: (info: {
+    index: number
+    path?: string
+    bodyText: string
+    body: Record<string, unknown> | null
+  }) => {
     allowed: boolean
     reason?: string
     reservationId?: string
   }
   /** 请求完成（含错误/缺失 usage）后的结算回调；同一请求最多调用一次。 */
   onRequestComplete?: (info: MockRequestCompletion) => void | Promise<void>
-  /** 测试可注入监听实现以模拟端口占用等失败；生产默认使用 Bun.serve。 */
+  /** 测试可注入监听实现以模拟端口占用等失败；默认使用 Bun.serve（Node 回退 node:http）。 */
   serve?: (options: MockModelServeOptions) => MockModelServerOptions
-}
-
-function defaultMockServe(options: MockModelServeOptions): MockModelServerOptions {
-  const bun = (globalThis as unknown as {
-    Bun?: { serve?: (opts: MockModelServeOptions) => MockModelServerOptions }
-  }).Bun
-  if (!bun?.serve) throw new Error('当前运行时不支持 Bun.serve，无法启动本地 Mock Provider')
-  return bun.serve(options)
 }
 
 export function createMockModel(responder: MockResponder, options: MockModelOptions = {}): MockModelServer {
@@ -157,7 +148,7 @@ export function createMockModel(responder: MockResponder, options: MockModelOpti
     if (activeRequests > 0 || pendingCompletions.size > 0) return
     for (const resolve of [...completionResolvers]) resolve()
   }
-  const serve = options.serve ?? defaultMockServe
+  const serve = options.serve ?? serveLocalHttp
 
   const trackCompletion = (callback: () => void | Promise<void>): void => {
     let promise: Promise<void>
@@ -194,7 +185,13 @@ export function createMockModel(responder: MockResponder, options: MockModelOpti
           body = null
         }
         const bodyText = body ? JSON.stringify(body) : raw
-        const gate = options.beforeRequest?.({ index, bodyText, body })
+        let pathname = '/'
+        try {
+          pathname = new URL(req.url).pathname
+        } catch {
+          pathname = '/'
+        }
+        const gate = options.beforeRequest?.({ index, path: pathname, bodyText, body })
         if (gate && !gate.allowed) {
           return new Response(JSON.stringify({ error: { message: `BUDGET_STOP: ${gate.reason ?? '预算上限'}` } }), {
             status: 429,
@@ -207,6 +204,7 @@ export function createMockModel(responder: MockResponder, options: MockModelOpti
 
         let completed = false
         let cancelFinish: (() => void) | undefined
+        let abortListener: (() => void) | undefined
         const finish = (
           outcome: MockRequestCompletion['outcome'],
           usage: CapturedProviderUsage | null,
@@ -217,6 +215,13 @@ export function createMockModel(responder: MockResponder, options: MockModelOpti
           completed = true
           activeRequests = Math.max(0, activeRequests - 1)
           if (cancelFinish) activeFinishers.delete(cancelFinish)
+          if (abortListener) {
+            try {
+              req.signal.removeEventListener('abort', abortListener)
+            } catch {
+              // ignore
+            }
+          }
           const info: MockRequestCompletion = {
             index,
             ...(reservationId ? { reservationId } : {}),
@@ -230,6 +235,13 @@ export function createMockModel(responder: MockResponder, options: MockModelOpti
         }
         cancelFinish = () => finish('cancelled', null, undefined, '服务停止')
         activeFinishers.add(cancelFinish)
+        abortListener = () => finish('cancelled', null, undefined, '客户端中止')
+        try {
+          if (req.signal.aborted) abortListener()
+          else req.signal.addEventListener('abort', abortListener, { once: true })
+        } catch {
+          // ignore
+        }
 
         let step: MockStep
         try {
@@ -242,6 +254,7 @@ export function createMockModel(responder: MockResponder, options: MockModelOpti
           }
         }
 
+        if (completed) return new Response('', { status: 499 })
         if (step.type === 'error') {
           const status = step.status ?? 500
           const message = step.message ?? 'mock model error'
