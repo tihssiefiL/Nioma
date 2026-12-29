@@ -12,9 +12,19 @@
  */
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { ROUND22_TASKS, getTask, firstBatchTasks } from './lib/agent-eval/round22/catalog'
-import { buildPreflight, parseRound22Options, DEFAULT_MAX_TASK_BUDGET_CNY, type FirstBatchPlan } from './lib/agent-eval/round22/preflight'
-import { BudgetController, type TokenLimits } from './lib/agent-eval/round22/budget'
+import { ROUND22_TASKS } from './lib/agent-eval/round22/catalog'
+import {
+  buildPreflight,
+  buildRealBudgetLimits,
+  buildReportTargetExtras,
+  parseRound22Options,
+  type FirstBatchPlan,
+  type PreflightReport,
+} from './lib/agent-eval/round22/preflight'
+import { selectRound22Tasks } from './lib/agent-eval/round22/selection'
+import { resolveEvalEndpointBaseUrl } from './lib/agent-eval/round22/target'
+import type { PricingProvenance } from './lib/agent-eval/round22/pricing'
+import { BudgetController } from './lib/agent-eval/round22/budget'
 import { runTaskBatch } from './lib/agent-eval/round22/runner'
 import {
   runBudgetStopScenario,
@@ -34,8 +44,6 @@ import { buildComparisonSummary } from './lib/agent-eval/round22/comparison'
 import { evaluateTask } from './lib/agent-eval/round22/evaluator'
 import type { TaskDef } from './lib/agent-eval/round22/types'
 
-const REHEARSAL_TASK_IDS = ['A1', 'B1', 'C1', 'E1']
-
 function ensureDir(dir: string): void {
   mkdirSync(dir, { recursive: true })
 }
@@ -48,18 +56,36 @@ function writeText(path: string, value: string): void {
   writeFileSync(path, value.endsWith('\n') ? value : `${value}\n`, 'utf8')
 }
 
-function renderPlanMarkdown(plan: FirstBatchPlan, channel: ReturnType<typeof buildPreflight>['channel']): string {
+function renderPlanMarkdown(
+  plan: FirstBatchPlan,
+  channel: ReturnType<typeof buildPreflight>['channel'],
+  target: PreflightReport['target'],
+  pricing: PricingProvenance,
+): string {
+  const endpoint = target ? resolveEvalEndpointBaseUrl(target) : null
   const lines = [
-    '# 第二十二轮首批 10 项真实模型评测计划（默认 dry-run）',
+    `# 第二十二轮真实模型评测计划（选中任务：${plan.taskIds.join(',') || '无'}）`,
     '',
     `- 生成时间：${plan.generatedAt}`,
     `- 模式：dry-run（未获授权不会发起任何真实模型调用）`,
-    `- 渠道元数据：${channel.selected ? `${channel.selected.label}（${channel.selected.provider}）` : '未找到（不影响计划展示）'}`,
-    `- 模型：${channel.selectedModel ?? '待配置'}`,
-    `- 价格假设（可覆盖）：输入 ${plan.pricing.inputPerMillionCny} 元/百万 Token；输出 ${plan.pricing.outputPerMillionCny} 元/百万 Token；缓存读 ${plan.pricing.cacheReadPerMillionCny}；缓存写 ${plan.pricing.cacheWritePerMillionCny}；推理 ${plan.pricing.reasoningPerMillionCny}`,
-    `- 重复次数：${plan.repeats}`,
+    `- 任务选择：${plan.taskSource}；选中任务 ${plan.taskIds.join(',')}（${plan.tasks.length} 项 × repeats ${plan.repeats} = ${plan.plannedRuns} 次运行）`,
+    `- 渠道元数据：${target ? `${target.channelLabel}（${target.provider}，channelId=${target.channelId}）` : channel.selected ? `${channel.selected.label}（${channel.selected.provider}）` : '未找到/未解析（不影响计划展示）'}`,
+    `- 模型：${target?.modelId ?? channel.selectedModel ?? '待配置'}`,
+    `- 上游端点（代理转发目标）：${endpoint?.endpointBaseUrl ?? '未解析'}（来源 ${endpoint?.source ?? 'unresolved'}）`,
+    `- 计费依据：${pricing.status}（官方价格=${pricing.officialStatus}）`,
+    ...(pricing.official
+      ? [
+          `  - 官方价格（${pricing.official.currency} / 百万 Token，抓取日期 ${pricing.official.sources[0]?.fetchedAt ?? 'UNKNOWN'}）：输入 $${pricing.official.inputPerMillionUsd}、输出 $${pricing.official.outputPerMillionUsd}、缓存读 $${pricing.official.cacheReadPerMillionUsd}、高峰倍率 ${pricing.official.peakMultiplier}×`,
+          `  - 官方来源：${pricing.official.sources.map((item) => item.url).join('；')}`,
+          `  - 本地上界（CNY / 百万 Token）：输入 ${pricing.official.derivedCnyCeiling.input}、输出 ${pricing.official.derivedCnyCeiling.output}、缓存读 ${pricing.official.derivedCnyCeiling.cacheRead}、推理 ${pricing.official.derivedCnyCeiling.reasoning}（汇率 ${pricing.official.fxUsdToCny} 为${pricing.official.fxAssumption}）`,
+        ]
+      : []),
+    ...pricing.notes.map((note) => `  - ${note}`),
+    `- 价格配置（人民币/百万 Token）：输入 ${plan.pricing.inputPerMillionCny}；输出 ${plan.pricing.outputPerMillionCny}；缓存读 ${plan.pricing.cacheReadPerMillionCny}；缓存写 ${plan.pricing.cacheWritePerMillionCny}；推理 ${plan.pricing.reasoningPerMillionCny}`,
+    `- 重复次数：${plan.repeats}（已计入请求/Token/费用/耗时上限，不重复乘算）`,
     `- 预计请求总数：${plan.totalEstimatedRequests}；最大请求上限：${plan.maxTotalRequests}`,
     `- 预计输入 Token：${plan.totalEstimatedInputTokens}；预计输出 Token：${plan.totalEstimatedOutputTokens}`,
+    `- 最大输入/输出 Token 上限：${plan.totalMaxInputTokens} / ${plan.totalMaxOutputTokens}`,
     `- 预计总费用：¥${plan.totalEstimatedCostCny}；最坏情况预算：¥${plan.totalWorstCaseCostCny}；严格费用上限：¥${plan.strictTotalCostCapCny}`,
     `- 最大总执行时间：${Math.round(plan.maxTotalDurationMs / 1000)}s`,
     '',
@@ -77,6 +103,7 @@ function renderPlanMarkdown(plan: FirstBatchPlan, channel: ReturnType<typeof bui
     '## 工具权限与数据范围',
     '',
     '- 所有任务在独立临时项目与独立 home 内运行；文件工具只获得该临时项目的 WorkspaceGrant。',
+    '- 真实模式只复制目标渠道与目标模型到隔离 home，其他渠道/模型不会保留。',
     '- 不读取真实用户会话正文、不读取真实 API Key 明文、不触碰用户真实业务项目。',
     '- 真实调用必须显式授权：`NIOMA_EVAL_REAL_AUTHORIZED=1` + `--authorized` + `--confirm-budget <金额>`。',
     '',
@@ -84,9 +111,12 @@ function renderPlanMarkdown(plan: FirstBatchPlan, channel: ReturnType<typeof bui
   return lines.join('\n')
 }
 
-function realDisabledReason(options: ReturnType<typeof parseRound22Options>, preflightOk: boolean): string | null {
+function realDisabledReason(options: ReturnType<typeof parseRound22Options>, preflight: PreflightReport): string | null {
+  const failedChecks = preflight.checks.filter((item) => !item.passed)
   if (options.mode !== 'real-provider') return '当前不是 real-provider 模式（默认 dry-run）'
-  if (!preflightOk) return `预检未通过：${options.errors.join('；') || '渠道/预算检查失败'}`
+  if (!preflight.ok) {
+    return `预检未通过：${failedChecks.map((item) => `${item.id}: ${item.detail}`).join('；') || options.errors.join('；') || '渠道/预算检查失败'}`
+  }
   if (!options.authorized) return '缺少明确授权（需要 NIOMA_EVAL_REAL_AUTHORIZED=1、--authorized 与 --confirm-budget）'
   return null
 }
@@ -96,22 +126,37 @@ async function main(): Promise<void> {
   const outDir = resolve(options.output)
   ensureDir(outDir)
   const preflight = buildPreflight(options)
-  const selectedTasks: TaskDef[] =
-    options.tasks.length > 0
-      ? options.tasks.map((id) => getTask(id))
-      : options.mode === 'offline' || options.mode === 'mock-provider'
-        ? (options.includeFirstBatch && !options.runRehearsal
-            ? firstBatchTasks()
-            : REHEARSAL_TASK_IDS.map((id) => getTask(id)))
-        : firstBatchTasks()
+  const selection = selectRound22Tasks({
+    mode: options.mode,
+    tasks: options.tasks,
+    firstBatchRequested: options.includeFirstBatch,
+    runRehearsal: options.runRehearsal,
+    tasksRequested: options.tasksRequested,
+  })
+  const selectedTasks: TaskDef[] = selection.tasks
+  const target = preflight.target
+  const plan = preflight.plan
 
-  console.log(`[round22] 模式=${options.mode} 预检=${preflight.ok ? 'OK' : 'CHECK'} 真实调用=${preflight.realCallEnabled ? 'ENABLED' : 'DISABLED'}`)
-  console.log(`[round22] 渠道元数据：${preflight.channel.selected ? `${preflight.channel.selected.provider}/${preflight.channel.selectedModel}` : '未找到'}（未读取凭据内容）`)
-  console.log(`[round22] 首批计划：最坏预算 ¥${preflight.plan.totalWorstCaseCostCny} / 严格上限 ¥${preflight.plan.strictTotalCostCapCny}`)
+  console.log(
+    `[round22] 模式=${options.mode} 预检=${preflight.ok ? 'OK' : 'CHECK'} 真实调用=${preflight.realCallEnabled ? 'ENABLED' : 'DISABLED'}`,
+  )
+  console.log(
+    `[round22] 选中任务（${selection.source}，${selectedTasks.length} 项 × repeats ${options.repeats} = ${plan.plannedRuns} 次）：${selection.taskIds.join(',') || '无'}`,
+  )
+  console.log(
+    `[round22] 渠道/模型：${target ? `${target.provider}/${target.modelId}（channelId=${target.channelId}，label=${target.channelLabel}）` : `未解析（${preflight.channel.targetErrors.join('；') || '未找到渠道'}）`}`,
+  )
+  console.log(`[round22] 计费依据：${preflight.pricingProvenance.status}（官方价格=${preflight.pricingProvenance.officialStatus}）`)
+  console.log(
+    `[round22] 预算计划：选中 ${plan.tasks.length} 项（${plan.taskIds.join(',') || '无'}）最坏预算 ¥${plan.totalWorstCaseCostCny} / 严格上限 ¥${plan.strictTotalCostCapCny}`,
+  )
+  for (const check of preflight.checks.filter((item) => !item.passed)) {
+    console.error(`[round22] 预检失败 ${check.id}：${check.detail}`)
+  }
 
   writeJson(join(outDir, 'preflight.json'), { options, preflight })
-  writeJson(join(outDir, 'first-batch-plan.json'), preflight.plan)
-  writeText(join(outDir, 'first-batch-plan.md'), renderPlanMarkdown(preflight.plan, preflight.channel))
+  writeJson(join(outDir, 'first-batch-plan.json'), plan)
+  writeText(join(outDir, 'first-batch-plan.md'), renderPlanMarkdown(plan, preflight.channel, target, preflight.pricingProvenance))
 
   let exitCode = 0
   if (options.errors.length > 0) exitCode = 2
@@ -127,7 +172,7 @@ async function main(): Promise<void> {
 
   if (options.mode === 'dry-run' || options.mode === 'preflight') {
     const evaluations = await Promise.all(
-      firstBatchTasks().map((task) =>
+      selectedTasks.map((task) =>
         evaluateTask(task, {
           workspaceDir: '',
           initialFiles: task.initialFiles,
@@ -151,11 +196,12 @@ async function main(): Promise<void> {
       dataSource: 'none',
       evaluations,
       extras: {
-        plannedTasks: firstBatchTasks().length,
-        budget: new BudgetController({ pricing: preflight.plan.pricing }, () => Date.now()).snapshot(),
+        plannedTasks: plan.plannedRuns,
+        budget: new BudgetController({ pricing: plan.pricing }, () => Date.now()).snapshot(),
+        ...buildReportTargetExtras(preflight),
         notes: [
           '这是 dry-run / preflight 报告：未启动任何任务、未调用任何模型；真实模型指标全部 NOT RUN。',
-          `首批 10 项计划最坏预算 ¥${preflight.plan.totalWorstCaseCostCny}，严格上限 ¥${preflight.plan.strictTotalCostCapCny}。`,
+          `选中任务（${plan.taskSource}）：${plan.taskIds.join(',') || '无'}；最坏预算 ¥${plan.totalWorstCaseCostCny}，严格上限 ¥${plan.strictTotalCostCapCny}。`,
         ],
       },
     })
@@ -240,6 +286,14 @@ async function main(): Promise<void> {
         evaluations: [...evaluations, ...notRunEvaluations],
         extras: {
           plannedTasks: ROUND22_TASKS.length,
+          target: null,
+          pricingProvenance: null,
+          taskSelection: {
+            taskIds: plan.taskIds,
+            source: plan.taskSource,
+            repeats: options.repeats,
+            plannedTasks: plan.plannedRuns,
+          },
           budget: aggBudget.snapshot(),
           comparison: buildComparisonSummary({
             model: options.model ?? null,
@@ -328,8 +382,16 @@ async function main(): Promise<void> {
       dataSource: 'offline',
       evaluations,
       extras: {
-        plannedTasks: selectedTasks.length * options.repeats,
+        plannedTasks: plan.plannedRuns,
         budget: budget.snapshot(),
+        target: null,
+        pricingProvenance: null,
+        taskSelection: {
+          taskIds: plan.taskIds,
+          source: plan.taskSource,
+          repeats: options.repeats,
+          plannedTasks: plan.plannedRuns,
+        },
         notes: ['offline / mock-provider 模式不调用真实模型；真实模型指标为 NOT RUN。'],
       },
     })
@@ -355,7 +417,7 @@ async function main(): Promise<void> {
   }
 
   if (options.mode === 'real-provider') {
-    const disabled = realDisabledReason(options, preflight.ok)
+    const disabled = realDisabledReason(options, preflight)
     if (disabled) {
       const report = buildEvaluationReport({
         mode: 'real-provider',
@@ -382,7 +444,8 @@ async function main(): Promise<void> {
           ),
         ),
         extras: {
-          plannedTasks: selectedTasks.length * options.repeats,
+          plannedTasks: plan.plannedRuns,
+          ...buildReportTargetExtras(preflight),
           notes: [`真实调用未启用：${disabled}`],
         },
       })
@@ -392,64 +455,67 @@ async function main(): Promise<void> {
       process.exitCode = options.errors.length > 0 ? 2 : 0
       return
     }
-    // 正常 real-provider 路径（仅在明确授权与预算确认后进入；阶段 A 不执行）。
+    // 正常 real-provider 路径（仅在明确授权与预算确认后进入）。
     const tasks = selectedTasks
-    const plan = preflight.plan
-    const totalInput = plan.tasks.reduce((sum, item) => sum + item.maxInputTokens, 0) * options.repeats
-    const totalOutput = plan.tasks.reduce((sum, item) => sum + item.maxOutputTokens, 0) * options.repeats
-    const maxTokensPerTaskByTask: Record<string, TokenLimits> = {}
-    const maxCostPerTaskCnyByTask: Record<string, number> = {}
-    const maxTaskDurationMsByTask: Record<string, number> = {}
-    for (const item of plan.tasks) {
-      maxTokensPerTaskByTask[item.taskId] = {
-        input: item.maxInputTokens,
-        output: item.maxOutputTokens,
-        total: item.maxInputTokens + item.maxOutputTokens,
-      }
-      maxCostPerTaskCnyByTask[item.taskId] = item.strictCostCapCny
-      maxTaskDurationMsByTask[item.taskId] = item.maxDurationMs
+    if (!target) {
+      throw new Error('真实模式缺少统一的渠道/模型解析结果，拒绝执行')
     }
-    const budget = new BudgetController(
-      {
-        maxTasks: tasks.length * options.repeats,
-        maxRequests: options.maxRequests ?? plan.maxTotalRequests,
-        maxTokensPerTask: { input: 120_000, output: 20_000, total: 140_000 },
-        maxTokensPerTaskByTask,
-        maxTotalInputTokens: totalInput,
-        maxTotalOutputTokens: totalOutput,
-        maxDurationMs: plan.maxTotalDurationMs * options.repeats,
-        maxTaskDurationMs: 240_000,
-        maxTaskDurationMsByTask,
-        maxCostPerTaskCny: DEFAULT_MAX_TASK_BUDGET_CNY,
-        maxCostPerTaskCnyByTask,
-        maxTotalCostCny: Math.min(options.confirmBudgetCny, plan.strictTotalCostCapCny),
-        maxRetries: 0,
-        maxConcurrency: options.maxConcurrency,
-        maxOutputTokensPerRequest: 4096,
-        strictCostCap: true,
-        pricing: options.pricing,
-      },
-      () => Date.now(),
-    )
+    // 总限额直接取自已包含 repeats 的 plan（不重复乘 repeats）；单任务独立限额按任务 id 下发。
+    const budget = new BudgetController(buildRealBudgetLimits(plan, options), () => Date.now())
     const results = await runTaskBatch({
       mode: 'real-provider',
       tasks,
       repeats: options.repeats,
       pricing: options.pricing,
       budget,
-      ...(options.model ? { model: options.model } : {}),
+      target,
+      model: target.modelId,
       logger: (line) => console.log(line),
     })
+    for (const result of results) {
+      if (result.metadata.channelId && result.metadata.channelId !== target.channelId) {
+        throw new Error(
+          `执行渠道与预检不一致：执行=${result.metadata.channelId}，预检=${target.channelId}（任务 ${result.metadata.taskId}）`,
+        )
+      }
+      if (result.metadata.modelId && result.metadata.modelId !== target.modelId) {
+        throw new Error(
+          `执行模型与预检不一致：执行=${result.metadata.modelId}，预检=${target.modelId}（任务 ${result.metadata.taskId}）`,
+        )
+      }
+    }
     const evaluations = results.map((item) => item.evaluation!).filter(Boolean)
     const report = buildEvaluationReport({
       mode: 'real-provider',
       dataSource: 'real-model',
       evaluations,
-      extras: { plannedTasks: tasks.length * options.repeats, budget: budget.snapshot() },
+      extras: {
+        plannedTasks: plan.plannedRuns,
+        budget: budget.snapshot(),
+        ...buildReportTargetExtras(preflight),
+        notes: [
+          `真实执行目标：channelId=${target.channelId}；provider=${target.provider}；modelId=${target.modelId}`,
+          `选中任务（${plan.taskSource}）：${plan.taskIds.join(',')}`,
+        ],
+      },
     })
     writeJson(join(outDir, 'evaluation-report.json'), report)
     writeText(join(outDir, 'evaluation-report.md'), renderMarkdownReport(report))
     writeText(join(outDir, 'evaluation-report.html'), renderHtmlReport(report))
+    for (const result of results) {
+      writeJson(join(outDir, `task-${result.metadata.taskId}.json`), {
+        evaluation: result.evaluation,
+        metadata: result.metadata,
+        evidenceSummary: {
+          runtimeStatus: result.evidence.runtimeStatus,
+          requestCount: result.metadata.requestCount,
+          modelCallsBlocked: result.metadata.modelCallsBlocked,
+          channelId: result.metadata.channelId ?? null,
+          modelId: result.metadata.modelId ?? null,
+          usage: result.evidence.usage,
+        },
+      })
+    }
     process.exitCode = report.summary.failed > 0 ? 1 : 0
   }
 }

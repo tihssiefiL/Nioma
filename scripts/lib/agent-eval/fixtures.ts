@@ -362,37 +362,91 @@ export function readChannels(home: string): ChannelLike[] {
   }
 }
 
-/** 把隔离 home 的第一个渠道改成指向本地 mock 的 openai-compatible 渠道。 */
+/** 把隔离 home 的指定渠道（默认首个）改成指向本地 mock 的 openai-compatible 渠道。 */
 export function applyMockChannel(
   home: string,
   mockUrl: string,
   model?: string | null,
-): { model: string; provider: string } {
+  options: { channelId?: string } = {},
+): { channelId: string; model: string; provider: string } {
   const file = join(home, 'channels.json')
   if (!existsSync(file)) throw new Error('隔离 home 缺少 channels.json，无法指向 mock 模型')
   const channels = readChannels(home)
-  const first = channels[0]
-  if (!first) throw new Error('channels.json 为空，缺少占位渠道')
-  const models = Array.isArray(first.models) && first.models.length > 0
-    ? [...first.models]
+  const target = options.channelId ? channels.find((item) => item.id === options.channelId) : channels[0]
+  if (!target) {
+    throw new Error(
+      options.channelId
+        ? `隔离 home 中不存在目标渠道：${options.channelId}`
+        : 'channels.json 为空，缺少占位渠道',
+    )
+  }
+  const models = Array.isArray(target.models) && target.models.length > 0
+    ? [...target.models]
     : ['placeholder-model']
-  if (model) models[0] = model
-  first.provider = 'openai-compatible'
-  first.baseUrl = mockUrl.replace(/\/+$/, '') + '/v1'
-  first.models = models
+  if (model) {
+    const rest = models.filter((item) => item !== model)
+    models.splice(0, models.length, model, ...rest)
+  }
+  target.provider = 'openai-compatible'
+  target.baseUrl = mockUrl.replace(/\/+$/, '') + '/v1'
+  target.models = models
   writeFileSync(file, JSON.stringify(channels))
-  return { model: models[0] ?? 'placeholder-model', provider: 'openai-compatible' }
+  const channelId = typeof target.id === 'string' && target.id ? target.id : 'channel-1'
+  return { channelId, model: models[0] ?? 'placeholder-model', provider: 'openai-compatible' }
 }
 
-/** 把隔离 home 的第一个渠道的 baseUrl 改写到本地录制代理（保留 provider / models）。 */
-export function applyProxyChannel(home: string, proxyBaseUrl: string): void {
+/**
+ * 把隔离 home 的指定渠道指向本地录制代理，并且只保留这个目标渠道与目标模型。
+ *
+ * 真实评测的隔离 home 不允许保留其他渠道/模型：即使应用内部发生隐式回退，
+ * 也只能落到同一个目标渠道与目标模型上，再经过录制代理与模型一致性闸门。
+ */
+export function applyProxyChannel(
+  home: string,
+  proxyBaseUrl: string,
+  target: { channelId: string; modelId: string },
+): { channelId: string; modelId: string; provider: string } {
   const file = join(home, 'channels.json')
   if (!existsSync(file)) throw new Error('隔离 home 缺少 channels.json，无法指向录制代理')
   const channels = readChannels(home)
-  const first = channels[0]
-  if (!first) throw new Error('channels.json 为空，缺少真实渠道')
-  first.baseUrl = proxyBaseUrl.replace(/\/+$/, '')
-  writeFileSync(file, JSON.stringify(channels))
+  const found = channels.find((item) => item.id === target.channelId)
+  if (!found) throw new Error(`隔离 home 中不存在目标渠道：${target.channelId}`)
+  const updated: ChannelLike = {
+    ...found,
+    baseUrl: proxyBaseUrl.replace(/\/+$/, ''),
+    models: [target.modelId],
+  }
+  writeFileSync(file, JSON.stringify([updated]))
+  return {
+    channelId: target.channelId,
+    modelId: target.modelId,
+    provider: typeof found.provider === 'string' ? found.provider : 'unknown',
+  }
+}
+
+/** 把隔离 home 里的会话显式绑定到目标渠道与模型，避免运行时回退到默认渠道/首个模型。 */
+export function bindEvalSessions(
+  home: string,
+  binding: { channelId: string; modelId: string },
+): number {
+  const file = join(home, 'projects.json')
+  if (!existsSync(file)) return 0
+  let parsed: { sessions?: Array<Record<string, unknown>> } & Record<string, unknown>
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8')) as typeof parsed
+  } catch {
+    return 0
+  }
+  if (!Array.isArray(parsed.sessions)) return 0
+  let count = 0
+  for (const session of parsed.sessions) {
+    if (!session || typeof session !== 'object') continue
+    session.channelId = binding.channelId
+    session.modelId = binding.modelId
+    count += 1
+  }
+  writeFileSync(file, JSON.stringify(parsed))
+  return count
 }
 
 export interface AuditRecord {

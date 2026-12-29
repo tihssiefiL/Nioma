@@ -147,6 +147,13 @@ export function buildChannelRunModel(args: {
   // A gateway (OpenCode Go) serves each model on its own endpoint and
   // transport, so its catalog entry wins over the vendor's fallback pair.
   const gateway = vendor?.gateway === true
+  // 网关默认按模型目录里的 per-model 端点路由；但渠道 baseUrl 被显式改成
+  // 非厂商默认值（例如本地录制代理 / 企业镜像）时必须尊重渠道端点，
+  // 否则网关流量会绕过用户配置的代理直接连到上游。
+  const channelBase = channel.baseUrl.trim().replace(/\/+$/, '')
+  const vendorDefaultBase = vendor?.baseUrl.trim().replace(/\/+$/, '') ?? ''
+  const gatewayEndpointOverride =
+    gateway && channelBase.length > 0 && (vendorDefaultBase === '' || channelBase !== vendorDefaultBase)
   let api = providerApi(channel.provider)
   if (gateway && known?.api) {
     // Gateways mix transports; refuse the ones Nioma cannot speak instead of
@@ -158,7 +165,7 @@ export function buildChannelRunModel(args: {
     }
     api = known.api
   }
-  const baseUrl = gateway && known?.baseUrl ? known.baseUrl : channel.baseUrl
+  const baseUrl = gateway && !gatewayEndpointOverride && known?.baseUrl ? known.baseUrl : channel.baseUrl
 
   return {
     id: channel.modelId,

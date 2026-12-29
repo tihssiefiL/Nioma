@@ -1,5 +1,6 @@
 /** 第二十二轮评测报告：JSON / Markdown / 可选独立 HTML，明确区分真实模型 / Mock / 未运行。 */
 import type { BudgetSnapshot } from './budget'
+import type { PricingProvenance } from './pricing'
 import type { ComparisonSummary } from './comparison'
 import type { EvaluationStatus, TaskCategory, TaskEvaluation } from './types'
 import { TASK_CATEGORIES } from './types'
@@ -18,6 +19,29 @@ export interface ReportExtras {
   retryCompletionRate?: number | null
   notes?: string[]
   rawRehearsal?: Record<string, unknown>
+  /** 执行目标（统一的 channelId + provider + modelId），与预检/代理/执行一致。 */
+  target?: ReportTargetSummary | null
+  /** 任务范围（与预检/执行一致）。 */
+  taskSelection?: ReportTaskSelection | null
+  /** 计费依据与费用上界。 */
+  pricingProvenance?: PricingProvenance | null
+}
+
+export interface ReportTargetSummary {
+  channelId: string
+  channelLabel: string
+  provider: string
+  modelId: string
+  selectionReason?: string
+  endpointSource?: string
+  endpointBaseUrl?: string | null
+}
+
+export interface ReportTaskSelection {
+  taskIds: string[]
+  source: string
+  repeats: number
+  plannedTasks: number
 }
 
 export interface RealModelMetricsStatus {
@@ -103,6 +127,9 @@ export interface EvaluationReport {
   failureReasons: Array<{ reason: string; count: number }>
   productDefectsPrioritized: Array<{ rank: number; title: string; evidence: string; count: number }>
   comparison: ComparisonSummary | null
+  target: ReportTargetSummary | null
+  taskSelection: ReportTaskSelection | null
+  pricingProvenance: PricingProvenance | null
   budget: BudgetSnapshot | null
   extras: Record<string, unknown>
   notes: string[]
@@ -373,6 +400,9 @@ export function buildEvaluationReport(input: {
     failureReasons,
     productDefectsPrioritized,
     comparison: extras.comparison ?? null,
+    target: extras.target ?? null,
+    taskSelection: extras.taskSelection ?? null,
+    pricingProvenance: extras.pricingProvenance ?? null,
     budget,
     extras: {
       recovery: extras.recovery ?? null,
@@ -401,6 +431,21 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   lines.push(`- **数据来源：${report.dataSourceLabel}**`)
   lines.push(`- **真实模型指标状态：${report.realModelMetrics.status}**`)
   lines.push(`- 说明：${report.realModelMetrics.note}`)
+  if (report.taskSelection) {
+    lines.push(
+      `- 选中任务（${report.taskSelection.source}，repeats ${report.taskSelection.repeats}，计划 ${report.taskSelection.plannedTasks} 次运行）：${report.taskSelection.taskIds.join(',')}`,
+    )
+  }
+  if (report.target) {
+    lines.push(
+      `- 执行目标：channelId=${report.target.channelId}；provider=${report.target.provider}；${report.target.channelLabel}；modelId=${report.target.modelId}${report.target.endpointSource ? `；上游端点来源=${report.target.endpointSource}` : ''}`,
+    )
+  }
+  if (report.pricingProvenance) {
+    const p = report.pricingProvenance
+    lines.push(`- 计费依据：${p.status}（官方价格=${p.officialStatus}）`)
+    for (const note of p.notes) lines.push(`  - ${note}`)
+  }
   lines.push('')
   lines.push('## 总览')
   lines.push('')
@@ -586,6 +631,8 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 真实模型指标：<strong>${report.realModelMetrics.status}</strong> — ${htmlEscape(report.realModelMetrics.note)}
 </div>
 <p>生成时间：${htmlEscape(report.generatedAt)}；模式：${htmlEscape(report.mode)}</p>
+${report.taskSelection ? `<p>选中任务（${htmlEscape(report.taskSelection.source)}，repeats ${report.taskSelection.repeats}）：${htmlEscape(report.taskSelection.taskIds.join(', '))}</p>` : ''}
+${report.target ? `<p>执行目标：channelId=${htmlEscape(report.target.channelId)}；provider=${htmlEscape(report.target.provider)}；modelId=${htmlEscape(report.target.modelId)}</p>` : ''}
 <h2>总览</h2>
 <table>
 <tr><th>计划 / 实际执行 / 有效验收 / 未执行</th><td>${report.summary.plannedTasks} / ${report.summary.executedTasks} / ${report.summary.validEvaluatedTasks} / ${report.summary.notRunTasks}</td></tr>

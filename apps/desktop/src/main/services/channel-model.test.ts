@@ -149,6 +149,28 @@ describe('gateway vendors (OpenCode Go)', () => {
     expect(model.baseUrl).toBe('https://opencode.ai/inference/go')
   })
 
+  it('honors an explicit non-default channel baseUrl override (local proxy / mirror)', () => {
+    const model = buildChannelRunModel({
+      channel: {
+        ...gatewayChannel,
+        baseUrl: 'http://127.0.0.1:4567/inference/go/openai/v1',
+        modelId: 'deepseek-v4.1-flash',
+      },
+      providerId: 'nioma',
+      hasImages: false,
+      known: {
+        name: 'DeepSeek V4.1 Flash',
+        api: 'openai-completions',
+        baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+        contextWindow: 1_000_000,
+        maxTokens: 384_000,
+      },
+    })
+    expect(model.baseUrl).toBe('http://127.0.0.1:4567/inference/go/openai/v1')
+    expect(model.api).toBe('openai-completions')
+    expect(model.contextWindow).toBe(1_000_000)
+  })
+
   it('never overrides the endpoint for non-gateway vendors', () => {
     const model = buildChannelRunModel({
       channel: { provider: 'deepseek', baseUrl: 'https://proxy.test/v1', modelId: 'deepseek-chat' },

@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import type { Page } from 'playwright'
 import type { MockResponder, MockStep } from '../types'
 import { prepareHarness, type Harness } from '../../e2e-harness'
-import { applyMockChannel, applyProxyChannel, readChannels, readAllSessions, readSessionEvents } from '../fixtures'
+import { applyMockChannel, applyProxyChannel, bindEvalSessions, readAllSessions, readSessionEvents } from '../fixtures'
 import { createMockModel, type MockModelServer } from '../mock-model'
 import { createRecordingProxy, type RecordingProxy } from '../recording-proxy'
 import { collectEvidenceFromHome } from '../real-eval'
@@ -23,6 +23,7 @@ import { BudgetController, estimateCostCny, type PriceTable } from './budget'
 import { createBudgetGate, type BudgetGate } from './budget-gate'
 import type { MockModelOptions } from '../mock-model'
 import { isAllowedPath } from './catalog'
+import { resolveEvalEndpointBaseUrl, type EvalTarget } from './target'
 import type {
   ChildDeliveryView,
   ContextEvidenceView,
@@ -313,6 +314,8 @@ export interface TaskExecutionOptions {
   skipCommands?: boolean
   /** 测试注入 mock server 监听实现以模拟本机端口失败。 */
   mockServe?: MockModelOptions['serve']
+  /** 统一的渠道 + 模型解析结果（真实模式必传；mock 模式用于显式绑定目标模型）。 */
+  target?: EvalTarget
 }
 
 export interface TaskExecutionResult {
@@ -329,6 +332,8 @@ export interface TaskExecutionResult {
     finalState: string
     durationMs: number
     notes: string[]
+    channelId?: string
+    modelId?: string
   }
 }
 
@@ -373,18 +378,13 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
   const taskId = task.id
   const runId = options.runId
   const budgetTaskId = options.budgetTaskId ?? taskId
-  const budgetGate: BudgetGate | null = options.budget
-    ? createBudgetGate(options.budget, {
-        taskId: budgetTaskId,
-        ...(options.maxOutputTokensPerRequest
-          ? { maxOutputTokensPerRequest: options.maxOutputTokensPerRequest }
-          : {}),
-      })
-    : null
-  const outputTokenCap = budgetGate?.outputTokenCap ?? options.maxOutputTokensPerRequest ?? 4096
+  let budgetGate: BudgetGate | null = null
+  let outputTokenCap = options.budget?.limits.maxOutputTokensPerRequest ?? options.maxOutputTokensPerRequest ?? 4096
+  let activeChannelId: string | undefined
+  let activeModelId: string | undefined
 
   const beforeModelRequest = (
-    info: { bodyText: string; body: Record<string, unknown> | null },
+    info: { bodyText: string; body: Record<string, unknown> | null; path?: string },
   ): { allowed: boolean; reason?: string; reservationId?: string } =>
     budgetGate ? budgetGate.beforeRequest(info) : { allowed: true }
 
@@ -397,16 +397,50 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
 
     if (options.mode === 'real-provider') {
       // 真实渠道：只复制到隔离 home，不读取/打印凭据；转发前可被预算闸门阻断。
-      const channels = readChannels(harness.home)
-      const first = channels[0]
-      if (!first || !first.baseUrl) throw new Error('真实渠道配置为空')
-      proxy = createRecordingProxy(first.baseUrl, {
+      const target = options.target
+      if (!target) throw new Error('真实模式缺少统一的渠道/模型解析结果（拒绝执行，避免回退到其他渠道）')
+      const resolved = resolveEvalEndpointBaseUrl(target)
+      if (!resolved.endpointBaseUrl) {
+        throw new Error(`无法解析上游端点：${resolved.issue ?? '未知原因'}（无法保证请求经过录制代理，拒绝执行）`)
+      }
+      budgetGate = options.budget
+        ? createBudgetGate(options.budget, {
+            taskId: budgetTaskId,
+            expectedModelId: target.modelId,
+            ...(options.maxOutputTokensPerRequest
+              ? { maxOutputTokensPerRequest: options.maxOutputTokensPerRequest }
+              : {}),
+          })
+        : null
+      outputTokenCap = budgetGate?.outputTokenCap ?? options.maxOutputTokensPerRequest ?? 4096
+      proxy = createRecordingProxy(resolved.endpointBaseUrl, {
         beforeRequest: (info) => beforeModelRequest(info),
         onRequestComplete: completeModelRequest,
         outputTokenCap,
       })
-      applyProxyChannel(harness.home, proxy.baseUrl)
+      // 隔离 home 只保留目标渠道，baseUrl 指向录制代理，models 只保留目标模型。
+      const applied = applyProxyChannel(harness.home, proxy.baseUrl, {
+        channelId: target.channelId,
+        modelId: target.modelId,
+      })
+      if (applied.channelId !== target.channelId || applied.modelId !== target.modelId) {
+        throw new Error('隔离 home 渠道/模型与统一解析结果不一致，拒绝执行')
+      }
+      const bound = bindEvalSessions(harness.home, { channelId: target.channelId, modelId: target.modelId })
+      if (bound === 0) throw new Error('隔离 home 会话绑定失败：未找到可绑定的会话')
+      activeChannelId = target.channelId
+      activeModelId = target.modelId
     } else {
+      budgetGate = options.budget
+        ? createBudgetGate(options.budget, {
+            taskId: budgetTaskId,
+            ...(options.model ? { expectedModelId: options.model } : {}),
+            ...(options.maxOutputTokensPerRequest
+              ? { maxOutputTokensPerRequest: options.maxOutputTokensPerRequest }
+              : {}),
+          })
+        : null
+      outputTokenCap = budgetGate?.outputTokenCap ?? options.maxOutputTokensPerRequest ?? 4096
       const responder =
         options.responderFactory?.(options.budget!, taskId) ?? createTaskMockResponder(task)
       mock = createMockModel(responder, {
@@ -414,7 +448,12 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
         onRequestComplete: completeModelRequest,
         ...(options.mockServe ? { serve: options.mockServe } : {}),
       })
-      applyMockChannel(harness.home, mock.url, options.model)
+      const applied = applyMockChannel(harness.home, mock.url, options.model, {
+        ...(options.target ? { channelId: options.target.channelId } : {}),
+      })
+      activeChannelId = applied.channelId
+      activeModelId = options.model ?? applied.model
+      bindEvalSessions(harness.home, { channelId: applied.channelId, modelId: activeModelId })
     }
 
     const launched = await harness.launch()
@@ -628,6 +667,8 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     finalState,
     durationMs: finishedAt - startedAt,
     notes,
+    ...(activeChannelId ? { channelId: activeChannelId } : {}),
+    ...(activeModelId ? { modelId: activeModelId } : {}),
   }
 
   // 清理前把需要保留的上下文证据已经取到内存；随后释放隔离目录。
@@ -653,10 +694,14 @@ export interface BatchOptions {
   pricing: PriceTable
   budget: BudgetController
   model?: string
+  target?: EvalTarget
   logger?: (line: string) => void
 }
 
 export async function runTaskBatch(options: BatchOptions): Promise<TaskExecutionResult[]> {
+  if (options.mode === 'real-provider' && !options.target) {
+    throw new Error('真实模式批任务缺少统一的渠道/模型解析结果，拒绝执行')
+  }
   const results: TaskExecutionResult[] = []
   for (let repeat = 0; repeat < options.repeats; repeat += 1) {
     for (const task of options.tasks) {
@@ -756,6 +801,7 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
           budgetTaskId: runKey,
           ...(runId ? { runId } : {}),
           ...(options.model ? { model: options.model } : {}),
+          ...(options.target ? { target: options.target } : {}),
         })
         options.logger?.(
           `[round22] ${task.id} → ${result.evaluation?.status ?? 'no-eval'} / 得分 ${result.evaluation?.score ?? '-'} / 请求 ${result.metadata.requestCount}`,

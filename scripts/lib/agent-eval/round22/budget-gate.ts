@@ -45,6 +45,7 @@ export interface BudgetGate {
   stats(): {
     requestCount: number
     blockedCount: number
+    modelMismatchCount: number
     lastBlockReason?: string
     lastSettlementStopReason?: string
     lastTaskStopped?: string
@@ -60,6 +61,8 @@ export function createBudgetGate(
     agentId?: string
     ownership?: 'main' | 'parent' | 'child' | 'retry'
     maxOutputTokensPerRequest?: number
+    /** 预检确定的模型 ID：实际请求体里的 model 必须与它完全一致，否则拒绝转发。 */
+    expectedModelId?: string
   },
 ): BudgetGate {
   const configuredOutputCap =
@@ -72,6 +75,7 @@ export function createBudgetGate(
       : DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST
   let requestCount = 0
   let blockedCount = 0
+  let modelMismatchCount = 0
   let lastBlockReason: string | undefined
   let lastSettlementStopReason: string | undefined
   let lastTaskStopped: string | undefined
@@ -80,14 +84,27 @@ export function createBudgetGate(
   return {
     outputTokenCap,
     beforeRequest(info) {
-      const estimate = estimateRequestInputTokens(info.body, info.bodyText, info.path)
-      if (!estimate.reliable) estimateUnreliableCount += 1
-      const outputLimit = resolveRequestOutputLimit(info.body, outputTokenCap, info.path)
       const rejectBeforeUpstream = (reason: string): { allowed: boolean; reason: string } => {
         blockedCount += 1
         lastBlockReason = reason
         return { allowed: false, reason }
       }
+      const expectedModelId = options.expectedModelId?.trim()
+      if (expectedModelId) {
+        const actualModel =
+          info.body && typeof info.body === 'object' && typeof info.body.model === 'string'
+            ? info.body.model.trim()
+            : null
+        if (actualModel !== expectedModelId) {
+          modelMismatchCount += 1
+          return rejectBeforeUpstream(
+            `模型与预检不一致：请求模型=${actualModel ?? '缺失'}，预检模型=${expectedModelId}；严格模式禁止未经预算确认的模型回退，已拒绝转发（上游请求数 0）`,
+          )
+        }
+      }
+      const estimate = estimateRequestInputTokens(info.body, info.bodyText, info.path)
+      if (!estimate.reliable) estimateUnreliableCount += 1
+      const outputLimit = resolveRequestOutputLimit(info.body, outputTokenCap, info.path)
       if (!outputLimit.valid) {
         return rejectBeforeUpstream(`无效的输出上限/候选配置：${outputLimit.reason ?? '未知原因'}`)
       }
@@ -143,6 +160,7 @@ export function createBudgetGate(
       return {
         requestCount,
         blockedCount,
+        modelMismatchCount,
         ...(lastBlockReason ? { lastBlockReason } : {}),
         ...(lastSettlementStopReason ? { lastSettlementStopReason } : {}),
         ...(lastTaskStopped ? { lastTaskStopped } : {}),

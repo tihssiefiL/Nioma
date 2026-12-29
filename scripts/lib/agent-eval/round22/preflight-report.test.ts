@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { parseRound22Options, buildPreflight, buildFirstBatchPlan, HARD_MAX_REAL_BUDGET_CNY } from './preflight'
 import { buildComparisonSummary, summarizeComparison, AGENT_CONFIGS } from './comparison'
 import { buildEvaluationReport, renderHtmlReport, renderMarkdownReport } from './report'
@@ -43,15 +46,36 @@ describe('第二十二轮预检、默认 dry-run 与报告', () => {
 
   it('预检展示模型/渠道/任务/请求/Token/时长/费用/工具权限/数据范围', () => {
     const options = parseRound22Options(['--mode', 'dry-run'], okEnv)
-    const preflight = buildPreflight(options)
-    expect(preflight.dryRun).toBe(true)
-    expect(preflight.realCallEnabled).toBe(false)
-    expect(preflight.toolPermissions.touchesRealUserProjects).toBe(false)
-    expect(preflight.toolPermissions.readsApiKeyValues).toBe(false)
-    expect(preflight.dataScope.length).toBeGreaterThan(0)
-    expect(preflight.plan.tasks).toHaveLength(10)
-    expect(preflight.channel.note).toContain('未读取任何凭据内容')
-    expect(preflight.checks.find((item) => item.id === 'plan-structure')?.passed).toBe(true)
+    // 使用隔离夹具 home（不依赖本机真实渠道配置）：以 official 已核实的 opencode-go 模型为准
+    const home = mkdtempSync(join(tmpdir(), 'nioma-r22-preflight-'))
+    try {
+      writeFileSync(
+        join(home, 'channels.json'),
+        JSON.stringify([
+          {
+            id: 'ch-fixture',
+            provider: 'opencode-go',
+            label: 'OpenCode Go',
+            baseUrl: 'https://opencode.ai/inference/go',
+            models: ['deepseek-v4.1-flash'],
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ]),
+      )
+      const preflight = buildPreflight(options, { homes: [home] })
+      expect(preflight.dryRun).toBe(true)
+      expect(preflight.realCallEnabled).toBe(false)
+      expect(preflight.toolPermissions.touchesRealUserProjects).toBe(false)
+      expect(preflight.toolPermissions.readsApiKeyValues).toBe(false)
+      expect(preflight.dataScope.length).toBeGreaterThan(0)
+      expect(preflight.plan.tasks).toHaveLength(10)
+      expect(preflight.channel.note).toContain('未读取任何凭据内容')
+      expect(preflight.checks.find((item) => item.id === 'plan-structure')?.passed).toBe(true)
+      expect(preflight.checks.find((item) => item.id === 'pricing-provenance')?.passed).toBe(true)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 
   it('首批计划逐项包含 Token/时长/费用/最坏预算/严格上限', () => {
