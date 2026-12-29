@@ -125,6 +125,60 @@ describe('第二十二轮预检、默认 dry-run 与报告', () => {
     expect(report.realModelMetrics.metrics.fullSuccessRate).toBe('NOT RUN')
   })
 
+  it('报告区分计划/执行/有效验收/未执行/Mock/真实模型，所有通过率标注分母', async () => {
+    const task = getTask('A1')
+    const baseEvidence = {
+      taskId: 'A1',
+      mode: 'mock-provider' as const,
+      runtimeStatus: 'not-run' as const,
+      finalText: '',
+      toolCalls: [],
+      requestBodies: [],
+      usage: [],
+      childDeliveries: [],
+    }
+    const notRun = await evaluateTask(task, {
+      workspaceDir: '',
+      initialFiles: task.initialFiles,
+      mode: 'mock-provider',
+      skipCommands: true,
+      evidence: baseEvidence,
+    })
+    const completed = { ...notRun, status: 'completed' as const, completed: true, score: 100, requirementCoverage: 1 }
+    const failed = { ...notRun, status: 'failed' as const, completed: false, score: 20, requirementCoverage: 0.2 }
+    const partial = { ...notRun, status: 'partially-completed' as const, completed: false, score: 60, requirementCoverage: 0.5 }
+    const report = buildEvaluationReport({
+      mode: 'offline',
+      dataSource: 'mock-provider',
+      evaluations: [completed, failed, partial, notRun, notRun, notRun],
+      extras: { plannedTasks: 10 },
+    })
+    expect(report.summary.plannedTasks).toBe(10)
+    expect(report.summary.executedTasks).toBe(3)
+    expect(report.summary.validEvaluatedTasks).toBe(3)
+    expect(report.summary.notRunTasks).toBe(3)
+    expect(report.summary.mockDataTasks).toBe(3)
+    expect(report.summary.realModelDataTasks).toBe(0)
+    expect(report.summary.fullSuccessRate).toBeCloseTo(1 / 3, 4)
+    expect(report.summary.fullSuccessRateDisplay).toBe('1/3（33.3%）')
+    expect(report.summary.validAcceptanceRateDisplay).toBe('1/3（33.3%）')
+    expect(report.summary.rateDenominators).toEqual({ planned: 10, executed: 3, validEvaluated: 3, notRun: 3 })
+    expect(report.realModelMetrics.status).toBe('NOT RUN')
+    expect(report.realModelMetrics.denominatorNote).toContain('Mock/离线')
+    const md = renderMarkdownReport(report)
+    expect(md).toContain('计划任务数 | 10')
+    expect(md).toContain('实际执行任务数 | 3')
+    expect(md).toContain('有效验收任务数（completed/partial/failed） | 3')
+    expect(md).toContain('未执行任务数 | 3')
+    expect(md).toContain('Mock / 离线数据任务数 | 3')
+    expect(md).toContain('真实模型数据任务数 | 0')
+    expect(md).toContain('1/3（33.3%）')
+    expect(md).toContain('不代表计划 10 项（或任务目录 30 项）真实模型全部通过')
+    const html = renderHtmlReport(report)
+    expect(html).toContain('计划 / 实际执行 / 有效验收 / 未执行')
+    expect(html).toContain('10 / 3 / 3 / 3')
+  })
+
   it('单 Agent / 多 Agent 对比指标口径与 NOT RUN 标记', () => {
     const summary = buildComparisonSummary({ model: 'mock', dataSource: 'not-run', observationsByConfig: {} })
     expect(summary.realModelStatus).toBe('NOT RUN')

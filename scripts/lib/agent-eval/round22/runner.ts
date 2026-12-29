@@ -20,6 +20,8 @@ import { collectEvidenceFromHome } from '../real-eval'
 import { setSessionAutoMode } from '../runner'
 import { evaluateTask } from './evaluator'
 import { BudgetController, estimateCostCny, type PriceTable } from './budget'
+import { createBudgetGate, type BudgetGate } from './budget-gate'
+import type { MockModelOptions } from '../mock-model'
 import { isAllowedPath } from './catalog'
 import type {
   ChildDeliveryView,
@@ -216,18 +218,21 @@ function parseMemoryItems(homeFiles: Record<string, string>): Array<Record<strin
 }
 
 function buildUsageRecords(
-  turns: Array<{ id: string; usage: { input: number; output: number; cacheRead: number; cacheWrite: number } | null; startedAt: number | null }>,
+  turns: Array<{ id: string; usage: { input: number; output: number; cacheRead: number; cacheWrite: number } | null; startedAt: number | null; sessionId?: string; ownership?: ModelUsageRecord['ownership'] }>,
   taskId: string,
   pricing: PriceTable,
+  runId?: string,
 ): ModelUsageRecord[] {
   const records: ModelUsageRecord[] = []
   for (const [index, turn] of turns.entries()) {
     if (!turn.usage) continue
+    const uniqueTurnId = turn.id || String(index)
     const base: ModelUsageRecord = {
-      id: `${taskId}-turn-${turn.id || index}`,
+      id: `${taskId}-${runId ? `${runId}-` : ''}${turn.sessionId && turn.sessionId !== 'default' ? `${turn.sessionId}-` : ''}turn-${uniqueTurnId}`,
       taskId,
-      agentId: 'main',
-      ownership: 'main',
+      ...(runId ? { runId } : {}),
+      agentId: turn.sessionId && turn.sessionId !== 'default' ? turn.sessionId : 'main',
+      ownership: turn.ownership ?? 'main',
       source: 'runtime-usage',
       inputTokens: turn.usage.input,
       outputTokens: turn.usage.output,
@@ -283,6 +288,12 @@ export interface TaskExecutionOptions {
   pricing: PriceTable
   budget?: BudgetController
   model?: string
+  /** 同一任务的运行标识，用于隔离重复运行的记录 id。 */
+  runId?: string
+  /** 预算账本中的任务键（多次重复运行使用 `taskId#rN`）。 */
+  budgetTaskId?: string
+  /** 单次请求输出上限（缺省取预算 limits 或 4096）。 */
+  maxOutputTokensPerRequest?: number
   /** 仅特殊演练使用：自定义 responder（接收预算闸门回调）。 */
   responderFactory?: (budget: BudgetController, taskId: string) => MockResponder
   terminalTimeoutMs?: number
@@ -298,6 +309,10 @@ export interface TaskExecutionOptions {
   skipPrompts?: boolean
   /** 跳过评估器（特殊场景只收集证据时使用）。 */
   skipEvaluation?: boolean
+  /** 跳过验收命令（端口监听失败等快速失败场景使用）。 */
+  skipCommands?: boolean
+  /** 测试注入 mock server 监听实现以模拟本机端口失败。 */
+  mockServe?: MockModelOptions['serve']
 }
 
 export interface TaskExecutionResult {
@@ -353,7 +368,29 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
   let modelCallsBlocked = 0
   let finalState = 'no-turn'
   let runtimeStatus: TaskRunEvidence['runtimeStatus'] = 'completed'
+  let environmentError: string | undefined
+  let caughtExecutionError = false
   const taskId = task.id
+  const runId = options.runId
+  const budgetTaskId = options.budgetTaskId ?? taskId
+  const budgetGate: BudgetGate | null = options.budget
+    ? createBudgetGate(options.budget, {
+        taskId: budgetTaskId,
+        ...(options.maxOutputTokensPerRequest
+          ? { maxOutputTokensPerRequest: options.maxOutputTokensPerRequest }
+          : {}),
+      })
+    : null
+  const outputTokenCap = budgetGate?.outputTokenCap ?? options.maxOutputTokensPerRequest ?? 4096
+
+  const beforeModelRequest = (
+    info: { bodyText: string; body: Record<string, unknown> | null },
+  ): { allowed: boolean; reason?: string; reservationId?: string } =>
+    budgetGate ? budgetGate.beforeRequest(info) : { allowed: true }
+
+  const completeModelRequest = (info: Parameters<BudgetGate['onRequestComplete']>[0]): void => {
+    budgetGate?.onRequestComplete(info)
+  }
 
   try {
     seedTaskHome(task, harness.home, projectId)
@@ -364,34 +401,18 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       const first = channels[0]
       if (!first || !first.baseUrl) throw new Error('真实渠道配置为空')
       proxy = createRecordingProxy(first.baseUrl, {
-        beforeRequest: () => {
-          if (!options.budget) return { allowed: true }
-          const decision = options.budget.beforeRequest({ taskId, estimatedInputTokens: 1200, estimatedOutputTokens: 300 })
-          if (!decision.allowed) {
-            modelCallsBlocked += 1
-            return { allowed: false, reason: decision.reason ?? decision.code }
-          }
-          options.budget.recordRequestStart(taskId)
-          requestCount += 1
-          return { allowed: true }
-        },
+        beforeRequest: (info) => beforeModelRequest(info),
+        onRequestComplete: completeModelRequest,
+        outputTokenCap,
       })
       applyProxyChannel(harness.home, proxy.baseUrl)
     } else {
       const responder =
         options.responderFactory?.(options.budget!, taskId) ?? createTaskMockResponder(task)
       mock = createMockModel(responder, {
-        beforeRequest: () => {
-          if (!options.budget) return { allowed: true }
-          const decision = options.budget.beforeRequest({ taskId, estimatedInputTokens: 1200, estimatedOutputTokens: 300 })
-          if (!decision.allowed) {
-            modelCallsBlocked += 1
-            return { allowed: false, reason: decision.reason ?? decision.code }
-          }
-          options.budget.recordRequestStart(taskId)
-          requestCount += 1
-          return { allowed: true }
-        },
+        beforeRequest: (info) => beforeModelRequest(info),
+        onRequestComplete: completeModelRequest,
+        ...(options.mockServe ? { serve: options.mockServe } : {}),
       })
       applyMockChannel(harness.home, mock.url, options.model)
     }
@@ -445,9 +466,16 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       }
     }
   } catch (error) {
-    notes.push(`执行异常：${error instanceof Error ? error.message : String(error)}`)
-    if (evidenceRuntimeWasBudgetStop(options.budget, taskId)) {
+    caughtExecutionError = true
+    const message = error instanceof Error ? error.message : String(error)
+    notes.push(`执行异常：${message}`)
+    if (message.includes('端口监听失败') || message.includes('不支持 Bun.serve')) {
+      environmentError = `本机端口监听失败：${message}`
+      runtimeStatus = 'failed'
+    } else if (options.budget?.stopped && !options.budget.userStopped) {
       runtimeStatus = 'budget-exhausted'
+    } else if (message.includes('等待超时') || error instanceof Error && error.name === 'TimeoutError') {
+      runtimeStatus = 'timeout'
     } else if (finalState === 'stopped') {
       runtimeStatus = 'cancelled'
     } else {
@@ -455,24 +483,42 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     }
   }
 
+  // 在关闭应用前等待流式响应结束，确保最后一次结算落在本次任务账本内。
+  try {
+    await proxy?.waitForIdle?.(3000)
+    await mock?.waitForIdle?.(1000)
+  } catch {
+    // 忽略等待失败，后续 stop 仍会触发取消结算。
+  }
+
   try {
     await app?.close()
   } catch {
     // 进程可能已经异常退出。
   }
+  try {
+    await proxy?.waitForIdle?.(2000)
+    await mock?.waitForIdle?.(1000)
+  } catch {
+    // 关闭应用后等待取消结算完成。
+  }
 
   const finishedAt = Date.now()
-  if (runtimeStatus !== 'interrupted' && runtimeStatus !== 'budget-exhausted') {
+  if (budgetGate) {
+    const stats = budgetGate.stats()
+    requestCount = stats.requestCount
+    modelCallsBlocked = stats.blockedCount
+  }
+  if (
+    !caughtExecutionError &&
+    runtimeStatus !== 'interrupted' &&
+    runtimeStatus !== 'budget-exhausted' &&
+    runtimeStatus !== 'timeout'
+  ) {
     if (finalState === 'done') runtimeStatus = 'completed'
     else if (finalState === 'stopped') runtimeStatus = 'cancelled'
     else if (finalState === 'failed') runtimeStatus = 'failed'
     else runtimeStatus = 'interrupted'
-  }
-  if (options.budget?.stopped && finalState !== 'done') {
-    const reason = options.budget.stopReason ?? ''
-    if (reason.includes('请求') || reason.includes('费用') || reason.includes('Token')) {
-      runtimeStatus = 'budget-exhausted'
-    }
   }
 
   const session = readSessionEvents(harness.home, 'default')
@@ -487,27 +533,50 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     else if (lastTurn.status === 'stopped' || lastTurn.status === 'cancelled') finalState = 'stopped'
     else if (lastTurn.status === 'failed') finalState = 'failed'
   }
-  if (!notes.some((note) => note.startsWith('执行异常')) && !options.budget?.stopped) {
+  if (!caughtExecutionError && !options.budget?.stopped) {
     if (finalState === 'done') runtimeStatus = 'completed'
     else if (finalState === 'stopped') runtimeStatus = 'cancelled'
     else if (finalState === 'failed') runtimeStatus = 'failed'
   }
-  if (options.budget?.stopped && finalState !== 'done') {
-    const reason = options.budget.stopReason ?? ''
-    if (reason.includes('请求') || reason.includes('费用') || reason.includes('Token')) {
+  if (options.budget?.stopped && !options.budget.userStopped) {
+    if (
+      runtimeStatus === 'completed' ||
+      runtimeStatus === 'failed' ||
+      runtimeStatus === 'interrupted' ||
+      runtimeStatus === 'cancelled'
+    ) {
       runtimeStatus = 'budget-exhausted'
     }
   }
-  const homeFiles = collectHomeFiles(harness.home)
-  const usageRecords = buildUsageRecords(
-    relevantTurns.map((turn) => ({ id: turn.id, usage: turn.usage, startedAt: turn.startedAt })),
-    taskId,
-    options.pricing,
-  )
-  if (options.budget) {
-    for (const record of usageRecords) options.budget.recordUsage(record)
+  if (options.budget?.userStopped && runtimeStatus === 'completed') {
+    runtimeStatus = 'cancelled'
   }
-  if (options.budget?.stopped && runtimeStatus === 'completed') {
+  const homeFiles = collectHomeFiles(harness.home)
+  let usageRecords: ModelUsageRecord[] = []
+  if (options.budget) {
+    const settledRecords = options.budget.recordsForTask(budgetTaskId)
+    if (settledRecords.length > 0) {
+      usageRecords = settledRecords
+    } else {
+      // 未捕获到请求级结算（例如旧路径/无请求）时，回退到会话轮次 usage，并按唯一 id 入账。
+      usageRecords = buildUsageRecords(
+        relevantTurns.map((turn) => ({ id: turn.id, usage: turn.usage, startedAt: turn.startedAt, sessionId: turn.sessionId })),
+        taskId,
+        options.pricing,
+        runId,
+      )
+      for (const record of usageRecords) options.budget.recordUsage(record)
+    }
+  } else {
+    usageRecords = buildUsageRecords(
+      relevantTurns.map((turn) => ({ id: turn.id, usage: turn.usage, startedAt: turn.startedAt, sessionId: turn.sessionId })),
+      taskId,
+      options.pricing,
+      runId,
+    )
+  }
+  if (options.budget?.stopped && !options.budget.userStopped && runtimeStatus === 'completed') {
+    runtimeStatus = 'budget-exhausted'
     notes.push(`预算在任务结束后触发停止：${options.budget.stopReason ?? ''}`)
   }
   const allSteps = relevantTurns.flatMap((turn) => turn.steps)
@@ -530,8 +599,9 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     childDeliveries,
     memoryItems: parseMemoryItems(homeFiles),
     homeFiles,
-    ...(options.budget?.stopped ? { budgetStopped: true } : {}),
+    ...(runtimeStatus === 'budget-exhausted' || options.budget?.stopped ? { budgetStopped: true } : {}),
     ...(finalState === 'stopped' ? { userStopped: true } : {}),
+    ...(environmentError ? { environmentError } : {}),
     startedAt,
     finishedAt,
     notes,
@@ -543,6 +613,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       workspaceDir: harness.project,
       evidence,
       mode: options.mode,
+      ...(options.skipCommands ? { skipCommands: true } : {}),
     })
   }
 
@@ -575,12 +646,6 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
   return { evaluation, evidence, metadata }
 }
 
-function evidenceRuntimeWasBudgetStop(budget: BudgetController | undefined, taskId: string): boolean {
-  if (!budget) return false
-  const snapshot = budget.snapshot()
-  return snapshot.stopped && Boolean(snapshot.taskUsage[taskId])
-}
-
 export interface BatchOptions {
   mode: LiveMode
   tasks: TaskDef[]
@@ -595,13 +660,15 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
   const results: TaskExecutionResult[] = []
   for (let repeat = 0; repeat < options.repeats; repeat += 1) {
     for (const task of options.tasks) {
-      const slot = options.budget.acquireTaskSlot(task.id)
+      const runKey = options.repeats > 1 ? `${task.id}#r${repeat + 1}` : task.id
+      const runId = options.repeats > 1 ? `r${repeat + 1}` : undefined
+      const slot = options.budget.acquireTaskSlot(runKey)
       if (!slot.allowed) {
         const reason = slot.reason ?? slot.code ?? '预算限制'
         const evidence: TaskRunEvidence = {
           taskId: task.id,
           mode: options.mode as EvalMode,
-          runtimeStatus: slot.code === 'MAX_TASKS' ? 'not-run' : 'budget-exhausted',
+          runtimeStatus: 'not-run',
           finalText: '',
           toolCalls: [],
           requestBodies: [],
@@ -686,6 +753,8 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
           mode: options.mode,
           pricing: options.pricing,
           budget: options.budget,
+          budgetTaskId: runKey,
+          ...(runId ? { runId } : {}),
           ...(options.model ? { model: options.model } : {}),
         })
         options.logger?.(
@@ -693,7 +762,7 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
         )
         results.push(result)
       } finally {
-        options.budget.releaseTaskSlot(task.id)
+        options.budget.releaseTaskSlot(runKey)
       }
     }
   }

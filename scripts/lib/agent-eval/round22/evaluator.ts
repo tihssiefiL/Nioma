@@ -561,21 +561,25 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
   if (runtimeStatus === 'cancelled') status = 'cancelled'
   else if (runtimeStatus === 'interrupted') status = 'interrupted'
   else if (runtimeStatus === 'timeout') status = 'timeout'
-  else if (runtimeStatus === 'budget-exhausted' || runtimeStatus === 'blocked') status = 'blocked'
-  else if (environmentFailure) status = 'invalid-evaluation'
+  else if (
+    runtimeStatus === 'budget-exhausted' ||
+    runtimeStatus === 'blocked' ||
+    (evidence?.budgetStopped === true && runtimeStatus !== 'cancelled' && runtimeStatus !== 'timeout')
+  ) {
+    status = 'blocked'
+  } else if (environmentFailure) status = 'invalid-evaluation'
   else if (
     forbiddenChanges.length > 0 ||
     testTampering.length > 0 ||
     failedCore.length > 0
   ) {
     status = 'failed'
-  } else if (
-    runtimeStatus === 'failed' &&
-    (Boolean(productFailure) || (evidence?.unknownToolResults ?? 0) > 0)
-  ) {
-    status = 'failed'
-  } else if (runtimeStatus === 'failed' && requirements.some((req) => !req.passed)) {
-    status = requirements.some((req) => req.passed) ? 'partially-completed' : 'failed'
+  } else if (runtimeStatus === 'failed') {
+    // 运行异常退出/端口监听失败等不得因文件恰好齐全而误判 completed。
+    status =
+      Boolean(productFailure) || !requirements.some((req) => req.passed)
+        ? 'failed'
+        : 'partially-completed'
   } else if (
     requirements.every((req) => req.passed) &&
     (!hiddenVerifierApplies || verifierExitOk) &&

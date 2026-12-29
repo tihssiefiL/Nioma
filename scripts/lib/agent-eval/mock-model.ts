@@ -9,6 +9,10 @@
  */
 
 import type { MockRequestRecord, MockResponder, MockStep } from './types'
+import {
+  normalizeMockUsage,
+  type CapturedProviderUsage,
+} from './round22/usage-capture'
 
 export type { MockRequestRecord }
 
@@ -82,6 +86,29 @@ export interface MockModelServer {
   stop(): void
   /** 等待已收到的模型请求数达到 count（超时抛错）。 */
   waitForRequests(count: number, timeoutMs?: number): Promise<void>
+  /** 等待已接受请求的预算结算回调完成（超时返回 false）。 */
+  waitForIdle?(timeoutMs?: number): Promise<boolean>
+}
+
+export interface MockRequestCompletion {
+  index: number
+  reservationId?: string
+  providerRequestId?: string
+  usage: CapturedProviderUsage | null
+  outcome: 'completed' | 'error' | 'cancelled' | 'aborted'
+  status?: number
+  error?: string
+}
+
+export interface MockModelServerOptions {
+  url: URL
+  stop(closeActiveConnections?: boolean): void
+}
+
+export interface MockModelServeOptions {
+  hostname: string
+  port: number
+  fetch: (req: Request) => Promise<Response>
 }
 
 const DEFAULT_WAIT_MS = 30_000
@@ -104,75 +131,168 @@ export interface MockModelOptions {
   beforeRequest?: (info: { index: number; bodyText: string; body: Record<string, unknown> | null }) => {
     allowed: boolean
     reason?: string
+    reservationId?: string
   }
+  /** 请求完成（含错误/缺失 usage）后的结算回调；同一请求最多调用一次。 */
+  onRequestComplete?: (info: MockRequestCompletion) => void | Promise<void>
+  /** 测试可注入监听实现以模拟端口占用等失败；生产默认使用 Bun.serve。 */
+  serve?: (options: MockModelServeOptions) => MockModelServerOptions
+}
+
+function defaultMockServe(options: MockModelServeOptions): MockModelServerOptions {
+  const bun = (globalThis as unknown as {
+    Bun?: { serve?: (opts: MockModelServeOptions) => MockModelServerOptions }
+  }).Bun
+  if (!bun?.serve) throw new Error('当前运行时不支持 Bun.serve，无法启动本地 Mock Provider')
+  return bun.serve(options)
 }
 
 export function createMockModel(responder: MockResponder, options: MockModelOptions = {}): MockModelServer {
   const requests: MockRequestRecord[] = []
+  const pendingCompletions = new Set<Promise<void>>()
+  const completionResolvers = new Set<() => void>()
+  let activeRequests = 0
+  const activeFinishers = new Set<() => void>()
+  const notifyIdle = (): void => {
+    if (activeRequests > 0 || pendingCompletions.size > 0) return
+    for (const resolve of [...completionResolvers]) resolve()
+  }
+  const serve = options.serve ?? defaultMockServe
 
-  // Bun.serve 在运行时（bun）提供；测试只导入 buildSseBody，不调用本函数。
-  const server = (globalThis as unknown as {
-    Bun: { serve: (options: { hostname: string; port: number; fetch: (req: Request) => Promise<Response> }) => {
-      url: URL
-      stop: (closeActiveConnections?: boolean) => void
-    } }
-  }).Bun.serve({
-    hostname: '127.0.0.1',
-    port: 0,
-    async fetch(req: Request) {
-      const raw = await req.text()
-      const index = requests.length
-      let body: Record<string, unknown> | null = null
-      try {
-        const parsed: unknown = JSON.parse(raw)
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          body = parsed as Record<string, unknown>
+  const trackCompletion = (callback: () => void | Promise<void>): void => {
+    let promise: Promise<void>
+    try {
+      promise = Promise.resolve(callback())
+    } catch {
+      promise = Promise.resolve()
+    }
+    let wrapped: Promise<void>
+    wrapped = promise
+      .catch(() => undefined)
+      .then(() => {
+        pendingCompletions.delete(wrapped)
+        notifyIdle()
+      })
+    pendingCompletions.add(wrapped)
+  }
+
+  let server: MockModelServerOptions
+  try {
+    server = serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req: Request) {
+        const raw = await req.text()
+        const index = requests.length
+        let body: Record<string, unknown> | null = null
+        try {
+          const parsed: unknown = JSON.parse(raw)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>
+          }
+        } catch {
+          body = null
         }
-      } catch {
-        body = null
-      }
-      const bodyText = body ? JSON.stringify(body) : raw
-      const gate = options.beforeRequest?.({ index: requests.length, bodyText, body })
-      if (gate && !gate.allowed) {
-        return new Response(JSON.stringify({ error: { message: `BUDGET_STOP: ${gate.reason ?? '预算上限'}` } }), {
-          status: 429,
-          headers: { 'Content-Type': 'application/json' },
-        })
-      }
-      requests.push({ index, raw, bodyText, body, receivedAt: Date.now() })
-
-      let step: MockStep
-      try {
-        step = await responder({ index, bodyText, body })
-      } catch (error) {
-        step = {
-          type: 'error',
-          status: 500,
-          message: error instanceof Error ? error.message : String(error),
+        const bodyText = body ? JSON.stringify(body) : raw
+        const gate = options.beforeRequest?.({ index, bodyText, body })
+        if (gate && !gate.allowed) {
+          return new Response(JSON.stringify({ error: { message: `BUDGET_STOP: ${gate.reason ?? '预算上限'}` } }), {
+            status: 429,
+            headers: { 'Content-Type': 'application/json' },
+          })
         }
-      }
+        const reservationId = gate?.reservationId
+        requests.push({ index, raw, bodyText, body, receivedAt: Date.now() })
+        activeRequests += 1
 
-      if (step.type === 'error') {
-        return new Response(JSON.stringify({ error: { message: step.message ?? 'mock model error' } }), {
-          status: step.status ?? 500,
-          headers: { 'Content-Type': 'application/json' },
-        })
-      }
-      try {
-        return new Response(buildSseBody(step, index), {
-          headers: { 'Content-Type': 'text/event-stream' },
-        })
-      } catch {
-        // 客户端已离开（例如应用在闸门期间被关闭）：回一个占位响应即可。
-        return new Response('', { status: 499 })
-      }
-    },
-  })
+        let completed = false
+        let cancelFinish: (() => void) | undefined
+        const finish = (
+          outcome: MockRequestCompletion['outcome'],
+          usage: CapturedProviderUsage | null,
+          status?: number,
+          error?: string,
+        ): void => {
+          if (completed) return
+          completed = true
+          activeRequests = Math.max(0, activeRequests - 1)
+          if (cancelFinish) activeFinishers.delete(cancelFinish)
+          const info: MockRequestCompletion = {
+            index,
+            ...(reservationId ? { reservationId } : {}),
+            usage,
+            outcome,
+            ...(status !== undefined ? { status } : {}),
+            ...(error ? { error } : {}),
+          }
+          if (options.onRequestComplete) trackCompletion(() => options.onRequestComplete!(info))
+          notifyIdle()
+        }
+        cancelFinish = () => finish('cancelled', null, undefined, '服务停止')
+        activeFinishers.add(cancelFinish)
+
+        let step: MockStep
+        try {
+          step = await responder({ index, bodyText, body })
+        } catch (error) {
+          step = {
+            type: 'error',
+            status: 500,
+            message: error instanceof Error ? error.message : String(error),
+          }
+        }
+
+        if (step.type === 'error') {
+          const status = step.status ?? 500
+          const message = step.message ?? 'mock model error'
+          // 上游错误且未返回 usage：不按 0 处理，交给预算按缺失 usage 保守结算。
+          finish('error', null, status, message)
+          return new Response(JSON.stringify({ error: { message } }), {
+            status,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        const usage = normalizeMockUsage(step.usage)
+        let sse: string
+        try {
+          sse = buildSseBody(step, index)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          finish('error', null, 500, message)
+          return new Response(JSON.stringify({ error: { message } }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        // Mock Provider 在响应生成时即可确定 usage；按该请求实际用量结算。
+        finish('completed', usage, 200)
+        try {
+          return new Response(sse, {
+            headers: { 'Content-Type': 'text/event-stream' },
+          })
+        } catch {
+          // 客户端已离开（例如应用在闸门期间被关闭）：回一个占位响应即可。
+          return new Response('', { status: 499 })
+        }
+      },
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(`Mock Provider 本机端口监听失败（127.0.0.1:0）：${message}`, { cause: error })
+  }
 
   return {
     url: server.url.href,
     requests,
     stop() {
+      for (const finish of [...activeFinishers]) {
+        try {
+          finish()
+        } catch {
+          // ignore
+        }
+      }
+      activeFinishers.clear()
       try {
         server.stop(true)
       } catch {
@@ -181,6 +301,24 @@ export function createMockModel(responder: MockResponder, options: MockModelOpti
     },
     waitForRequests(count: number, timeoutMs = DEFAULT_WAIT_MS) {
       return waitUntil(() => requests.length >= count, timeoutMs, `mock 模型请求数 >= ${count}（当前 ${requests.length}）`)
+    },
+    waitForIdle(timeoutMs = 2000) {
+      if (activeRequests === 0 && pendingCompletions.size === 0) return Promise.resolve(true)
+      return new Promise<boolean>((resolve) => {
+        let settled = false
+        const done = (value: boolean): void => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          completionResolvers.delete(check)
+          resolve(value)
+        }
+        const check = (): void => {
+          if (activeRequests === 0 && pendingCompletions.size === 0) done(true)
+        }
+        completionResolvers.add(check)
+        const timer = setTimeout(() => done(activeRequests === 0 && pendingCompletions.size === 0), timeoutMs)
+      })
     },
   }
 }

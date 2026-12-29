@@ -151,6 +151,8 @@ export type UsageOwnership = 'main' | 'parent' | 'child' | 'retry'
 export interface ModelUsageRecord {
   id: string
   taskId: string
+  /** 同一任务的重复运行标识（避免多次运行记录 id 冲突导致错误去重）。 */
+  runId?: string
   agentId: string
   ownership: UsageOwnership
   source: UsageSource
@@ -170,6 +172,12 @@ export interface ModelUsageRecord {
   estimatedCostCny?: number | null
   /** 单次重试归属的原请求 id。 */
   retryOf?: string
+  /** Provider 未返回 usage，tokens/费用按预占上界保守回填。 */
+  usageMissing?: boolean
+  /** Provider 返回了无法归类的计费项（例如只有 total_tokens）。 */
+  unknownBillingItems?: string[]
+  /** 结算说明（错误/取消等）。 */
+  note?: string
   timestamp: number
 }
 

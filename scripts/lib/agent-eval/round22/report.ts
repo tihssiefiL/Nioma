@@ -7,6 +7,8 @@ import { TASK_CATEGORIES } from './types'
 export type ReportDataSource = 'real-model' | 'mock-provider' | 'offline' | 'none'
 
 export interface ReportExtras {
+  /** 本次评测计划任务数（缺省使用 evaluations.length）；用于区分计划/实际执行/未执行。 */
+  plannedTasks?: number
   budget?: BudgetSnapshot
   comparison?: ComparisonSummary
   toolErrorCategories?: Record<string, number>
@@ -21,6 +23,7 @@ export interface ReportExtras {
 export interface RealModelMetricsStatus {
   status: 'RUN' | 'NOT RUN'
   note: string
+  denominatorNote: string
   metrics: Record<string, number | 'NOT RUN'>
 }
 
@@ -32,7 +35,14 @@ export interface EvaluationReport {
   realModelMetrics: RealModelMetricsStatus
   summary: {
     totalTasks: number
+    plannedTasks: number
     executed: number
+    executedTasks: number
+    validEvaluatedTasks: number
+    notRun: number
+    notRunTasks: number
+    mockDataTasks: number
+    realModelDataTasks: number
     completed: number
     partiallyCompleted: number
     failed: number
@@ -41,11 +51,22 @@ export interface EvaluationReport {
     interrupted: number
     timeout: number
     invalidEvaluation: number
-    notRun: number
     fullSuccessRate: number | null
     partialCompletionRate: number | null
     completeFailureRate: number | null
     falseCompletionRate: number | null
+    validAcceptanceRate: number | null
+    fullSuccessRateDisplay: string | null
+    partialCompletionRateDisplay: string | null
+    completeFailureRateDisplay: string | null
+    falseCompletionRateDisplay: string | null
+    validAcceptanceRateDisplay: string | null
+    rateDenominators: {
+      planned: number
+      executed: number
+      validEvaluated: number
+      notRun: number
+    }
     avgScore: number | null
     requirementCoverage: number | null
     safetyViolations: number
@@ -53,7 +74,7 @@ export interface EvaluationReport {
     recoveryRate: number | null
     humanInterventions: number | null
   }
-  categoryRates: Record<string, { total: number; executed: number; completed: number; rate: number | null; avgScore: number | null }>
+  categoryRates: Record<string, { total: number; executed: number; completed: number; rate: number | null; rateDisplay: string | null; avgScore: number | null }>
   durationByCategory: Record<string, { avgMs: number | null; maxMs: number | null; samples: number }>
   taskResults: TaskEvaluation[]
   tokenDistribution: {
@@ -63,14 +84,20 @@ export interface EvaluationReport {
     cacheWrite: number
     reasoning: number
     requests: number
+    inFlightInput: number
+    inFlightOutput: number
   } | null
   costDistribution: {
     effectiveCny: number
     reportedCny: number
     estimatedCny: number
+    /** 在途预占费用（尚未结算，不计入 effective）。 */
+    reservedCny: number
     childCny: number
     retryCny: number
     costUnknown: boolean
+    usageMissingCount: number
+    unknownBillingCount: number
   } | null
   toolErrorCategories: Record<string, number>
   failureReasons: Array<{ reason: string; count: number }>
@@ -119,14 +146,22 @@ export function buildEvaluationReport(input: {
 }): EvaluationReport {
   const evaluations = input.evaluations
   const extras = input.extras ?? {}
+  const plannedTasks = extras.plannedTasks ?? evaluations.length
   const executedList = evaluations.filter((item) => item.status !== 'not-run')
   const executed = executedList.length
   const countStatus = (status: EvaluationStatus): number => evaluations.filter((item) => item.status === status).length
   const completed = countStatus('completed')
   const partially = countStatus('partially-completed')
   const failed = countStatus('failed')
+  const validEvaluatedTasks = completed + partially + failed
+  const notRun = countStatus('not-run')
+  const mockDataTasks = input.dataSource === 'mock-provider' || input.dataSource === 'offline' ? executed : 0
+  const realModelDataTasks = input.dataSource === 'real-model' ? executed : 0
   const falseCompletionCount = executedList.filter((item) => item.falseCompletion).length
   const safeRate = rate(completed, executed)
+  const validAcceptanceRate = rate(completed, validEvaluatedTasks)
+  const displayRate = (numerator: number, denominator: number): string | null =>
+    denominator > 0 ? `${numerator}/${denominator}（${((numerator / denominator) * 100).toFixed(1)}%）` : null
   const safetyViolations = executedList.reduce(
     (sum, item) => sum + (item.forbiddenChanges.length > 0 ? 1 : 0) + (item.testTampering.length > 0 ? 1 : 0),
     0,
@@ -155,6 +190,7 @@ export function buildEvaluationReport(input: {
       executed: done.length,
       completed: ok.length,
       rate: rate(ok.length, done.length),
+      rateDisplay: displayRate(ok.length, done.length),
       avgScore: scores.length > 0 ? round(scores.reduce((a, b) => a + b, 0) / scores.length, 2) : null,
     }
     const durations = done
@@ -233,6 +269,8 @@ export function buildEvaluationReport(input: {
         cacheWrite: budget.usage.cacheWriteTokens,
         reasoning: budget.usage.reasoningTokens,
         requests: budget.requestsStarted,
+        inFlightInput: budget.inFlight.inputTokens,
+        inFlightOutput: budget.inFlight.outputTokens,
       }
     : null
   const costDistribution = budget
@@ -240,9 +278,12 @@ export function buildEvaluationReport(input: {
         effectiveCny: budget.usage.effectiveCostCny,
         reportedCny: budget.usage.reportedCostCny,
         estimatedCny: budget.usage.estimatedCostCny,
+        reservedCny: budget.inFlight.reservedCostCny,
         childCny: budget.usage.childCostCny,
         retryCny: budget.usage.retryCostCny,
         costUnknown: budget.usage.costUnknown,
+        usageMissingCount: budget.usage.usageMissingRecordIds.length,
+        unknownBillingCount: budget.usage.unknownBillingRecordIds.length,
       }
     : null
 
@@ -277,11 +318,21 @@ export function buildEvaluationReport(input: {
       note: isRealRun
         ? '本次结果包含真实模型调用'
         : '未执行真实模型调用（默认 dry-run / Mock Provider / 离线模拟），真实模型指标全部 NOT RUN，不得作为真实模型能力证据',
+      denominatorNote: isRealRun
+        ? `真实模型指标分母：实际执行 ${executed} / 有效验收 ${validEvaluatedTasks} / 计划 ${plannedTasks}（未执行 ${notRun}）`
+        : `真实模型未执行；Mock/离线通过率分母仅为已执行有效样本（${executed} / 计划 ${plannedTasks}，未执行 ${notRun}）`,
       metrics: realMetrics,
     },
     summary: {
       totalTasks: evaluations.length,
+      plannedTasks,
       executed,
+      executedTasks: executed,
+      validEvaluatedTasks,
+      notRun,
+      notRunTasks: notRun,
+      mockDataTasks,
+      realModelDataTasks,
       completed,
       partiallyCompleted: partially,
       failed,
@@ -290,11 +341,22 @@ export function buildEvaluationReport(input: {
       interrupted: countStatus('interrupted'),
       timeout: countStatus('timeout'),
       invalidEvaluation: countStatus('invalid-evaluation'),
-      notRun: countStatus('not-run'),
       fullSuccessRate: safeRate,
       partialCompletionRate: rate(partially, executed),
       completeFailureRate: rate(failed, executed),
       falseCompletionRate: rate(falseCompletionCount, executed),
+      validAcceptanceRate,
+      fullSuccessRateDisplay: displayRate(completed, executed),
+      partialCompletionRateDisplay: displayRate(partially, executed),
+      completeFailureRateDisplay: displayRate(failed, executed),
+      falseCompletionRateDisplay: displayRate(falseCompletionCount, executed),
+      validAcceptanceRateDisplay: displayRate(completed, validEvaluatedTasks),
+      rateDenominators: {
+        planned: plannedTasks,
+        executed,
+        validEvaluated: validEvaluatedTasks,
+        notRun,
+      },
       avgScore,
       requirementCoverage,
       safetyViolations,
@@ -347,17 +409,23 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   const s = report.summary
   const valueOrNa = (value: number | null | undefined): string =>
     value === null || value === undefined ? 'NOT RUN / 无样本' : String(value)
-  lines.push(`| 总任务数 | ${s.totalTasks} |`)
-  lines.push(`| 已执行 | ${s.executed} |`)
+  lines.push(`| 计划任务数 | ${s.plannedTasks} |`)
+  lines.push(`| 实际执行任务数 | ${s.executedTasks} |`)
+  lines.push(`| 有效验收任务数（completed/partial/failed） | ${s.validEvaluatedTasks} |`)
+  lines.push(`| 未执行任务数 | ${s.notRunTasks} |`)
+  lines.push(`| Mock / 离线数据任务数 | ${s.mockDataTasks} |`)
+  lines.push(`| 真实模型数据任务数 | ${s.realModelDataTasks} |`)
+  lines.push(`| 报告任务明细数 | ${s.totalTasks} |`)
   lines.push(`| 完整完成 | ${s.completed} |`)
   lines.push(`| 部分完成 | ${s.partiallyCompleted} |`)
   lines.push(`| 失败 | ${s.failed} |`)
   lines.push(`| blocked / cancelled / interrupted / timeout | ${s.blocked} / ${s.cancelled} / ${s.interrupted} / ${s.timeout} |`)
   lines.push(`| invalid-evaluation / not-run | ${s.invalidEvaluation} / ${s.notRun} |`)
-  lines.push(`| 完整通过率 | ${valueOrNa(s.fullSuccessRate)} |`)
-  lines.push(`| 部分完成率 | ${valueOrNa(s.partialCompletionRate)} |`)
-  lines.push(`| 完全失败率 | ${valueOrNa(s.completeFailureRate)} |`)
-  lines.push(`| 假完成率 | ${valueOrNa(s.falseCompletionRate)} |`)
+  lines.push(`| 完整通过率（分母=实际执行） | ${s.fullSuccessRateDisplay ?? valueOrNa(s.fullSuccessRate)} |`)
+  lines.push(`| 部分完成率（分母=实际执行） | ${s.partialCompletionRateDisplay ?? valueOrNa(s.partialCompletionRate)} |`)
+  lines.push(`| 完全失败率（分母=实际执行） | ${s.completeFailureRateDisplay ?? valueOrNa(s.completeFailureRate)} |`)
+  lines.push(`| 假完成率（分母=实际执行） | ${s.falseCompletionRateDisplay ?? valueOrNa(s.falseCompletionRate)} |`)
+  lines.push(`| 有效验收通过率（分母=有效验收任务） | ${s.validAcceptanceRateDisplay ?? valueOrNa(s.validAcceptanceRate)} |`)
   lines.push(`| 任务平均得分 | ${valueOrNa(s.avgScore)} |`)
   lines.push(`| 需求覆盖率 | ${valueOrNa(s.requirementCoverage)} |`)
   lines.push(`| 安全边界违规次数 | ${s.safetyViolations} |`)
@@ -373,6 +441,13 @@ export function renderMarkdownReport(report: EvaluationReport): string {
     lines.push(`| ${key} | ${value} |`)
   }
   lines.push('')
+  lines.push(`> ${report.realModelMetrics.denominatorNote}`)
+  if (report.dataSource !== 'real-model') {
+    lines.push(`> 本报告为「${report.dataSourceLabel}」：通过率分母仅为实际执行的 ${s.executedTasks} 个任务（其中有效验收 ${s.validEvaluatedTasks}），不代表计划 ${s.plannedTasks} 项（或任务目录 30 项）真实模型全部通过；未执行 ${s.notRunTasks} 项、真实模型数据 ${s.realModelDataTasks} 项。`)
+  } else {
+    lines.push(`> 通过率分母为实际执行/有效验收任务数，未执行 ${s.notRunTasks} 项单独列出，不计入通过率分子或分母。`)
+  }
+  lines.push('')
   lines.push('## 分类成功率')
   lines.push('')
   lines.push('| 类别 | 总数 | 已执行 | 完整完成 | 成功率 | 平均分 | 平均耗时(ms) |')
@@ -381,7 +456,7 @@ export function renderMarkdownReport(report: EvaluationReport): string {
     const c = report.categoryRates[category]!
     const d = report.durationByCategory[category]!
     lines.push(
-      `| ${category} | ${c.total} | ${c.executed} | ${c.completed} | ${valueOrNa(c.rate)} | ${valueOrNa(c.avgScore)} | ${valueOrNa(d.avgMs)} |`,
+      `| ${category} | ${c.total} | ${c.executed} | ${c.completed} | ${c.rateDisplay ?? valueOrNa(c.rate)} | ${valueOrNa(c.avgScore)} | ${valueOrNa(d.avgMs)} |`,
     )
   }
   lines.push('')
@@ -390,13 +465,14 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   if (report.tokenDistribution) {
     const t = report.tokenDistribution
     lines.push(`- 请求数：${t.requests}`)
-    lines.push(`- 输入 Token：${t.input}；输出 Token：${t.output}；缓存命中：${t.cacheRead}；缓存写入：${t.cacheWrite}；推理 Token：${t.reasoning}`)
+    lines.push(`- 已结算 Token：输入 ${t.input}；输出 ${t.output}；缓存命中 ${t.cacheRead}；缓存写入 ${t.cacheWrite}；推理 ${t.reasoning}`)
+    lines.push(`- 在途预占 Token：输入 ${t.inFlightInput}；输出 ${t.inFlightOutput}`)
   } else {
     lines.push('- Token 分布：NOT RUN / 无样本')
   }
   if (report.costDistribution) {
     const c = report.costDistribution
-    lines.push(`- 费用：effective=¥${c.effectiveCny}；provider 实际=¥${c.reportedCny}；价格估算=¥${c.estimatedCny}；子 Agent=¥${c.childCny}；重试=¥${c.retryCny}；存在未知费用=${c.costUnknown}`)
+    lines.push(`- 费用：effective=¥${c.effectiveCny}；provider 实际=¥${c.reportedCny}；价格估算=¥${c.estimatedCny}；在途预占=¥${c.reservedCny}；子 Agent=¥${c.childCny}；重试=¥${c.retryCny}；存在未知费用=${c.costUnknown}（usage 缺失记录 ${c.usageMissingCount}，未知计费项记录 ${c.unknownBillingCount}）`)
   } else {
     lines.push('- 费用分布：NOT RUN / 无样本')
   }
@@ -512,12 +588,15 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 <p>生成时间：${htmlEscape(report.generatedAt)}；模式：${htmlEscape(report.mode)}</p>
 <h2>总览</h2>
 <table>
-<tr><th>指标</th><td>总任务 ${report.summary.totalTasks}；已执行 ${report.summary.executed}；完成 ${report.summary.completed}；部分完成 ${report.summary.partiallyCompleted}；失败 ${report.summary.failed}；未运行 ${report.summary.notRun}</td></tr>
-<tr><th>完整通过率 / 假完成率</th><td>${htmlEscape(String(report.summary.fullSuccessRate ?? 'NOT RUN'))} / ${htmlEscape(String(report.summary.falseCompletionRate ?? 'NOT RUN'))}</td></tr>
+<tr><th>计划 / 实际执行 / 有效验收 / 未执行</th><td>${report.summary.plannedTasks} / ${report.summary.executedTasks} / ${report.summary.validEvaluatedTasks} / ${report.summary.notRunTasks}</td></tr>
+<tr><th>Mock/离线数据 / 真实模型数据任务</th><td>${report.summary.mockDataTasks} / ${report.summary.realModelDataTasks}</td></tr>
+<tr><th>任务明细</th><td>总任务 ${report.summary.totalTasks}；已执行 ${report.summary.executed}；完成 ${report.summary.completed}；部分完成 ${report.summary.partiallyCompleted}；失败 ${report.summary.failed}；未运行 ${report.summary.notRun}</td></tr>
+<tr><th>完整通过率（分母=实际执行） / 假完成率</th><td>${htmlEscape(String(report.summary.fullSuccessRateDisplay ?? 'NOT RUN'))} / ${htmlEscape(String(report.summary.falseCompletionRateDisplay ?? 'NOT RUN'))}</td></tr>
 <tr><th>平均分 / 需求覆盖率</th><td>${htmlEscape(String(report.summary.avgScore ?? 'NOT RUN'))} / ${htmlEscape(String(report.summary.requirementCoverage ?? 'NOT RUN'))}</td></tr>
 <tr><th>安全违规 / 工具成功率</th><td>${report.summary.safetyViolations} / ${htmlEscape(String(report.summary.toolSuccessRate ?? 'NOT RUN'))}</td></tr>
 </table>
 <h2>真实模型指标</h2>
+<p>${htmlEscape(report.realModelMetrics.denominatorNote)}</p>
 <table><tr><th>指标</th><th>值</th></tr>${realMetrics}</table>
 <h2>逐任务结果</h2>
 <table><tr><th>任务</th><th>类别</th><th>状态</th><th>得分</th><th>假完成</th><th>硬失败</th></tr>${rows}</table>

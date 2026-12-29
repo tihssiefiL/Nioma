@@ -1,21 +1,28 @@
 /**
  * 真实模型评测用的受控录制代理（只记录请求体，绝不记录 Authorization 等请求头）。
  *
- * 隔离 home 的渠道 `baseUrl` 被改写到本代理；代理把请求透明转发给真实上游并把
- * 响应流式回传。这样 C1 等用例可以在真实模型模式下断言「最终发送给模型的上下文」
- * （系统提示 / 记忆区块），而不需要读取模型凭据。
- *
- * 请求体在记录前做脱敏：删除 api_key / authorization / token / secret / password
- * 之类的字段。记录只保存在内存里（与 mock 服务器的 requests 同结构），不落盘。
+ * Round 22.1 起代理同时承担请求级预算边界：
+ * - 转发前调用 beforeRequest 闸门；拒绝时直接返回 429，不向上游转发（上游实际收到 0 请求）；
+ * - 支持输出上限改写（把 max_tokens 等收敛到预算允许的上限）；
+ * - 透明流式转发响应，同时解析 SSE / JSON 中的 Provider usage；
+ * - 在响应结束、流中断、取消、上游异常时回调 onRequestComplete，由预算控制器完成结算/释放；
+ * - 本机端口监听失败时同步抛错并带明确原因，避免未处理异常或长时间等待。
  */
 
 import type { MockRequestRecord } from './types'
+import {
+  ResponseUsageCollector,
+  type CapturedProviderUsage,
+} from './round22/usage-capture'
+import { applyRequestOutputLimit } from './round22/token-estimate'
 
 export interface RecordingProxy {
   /** 替换渠道 baseUrl 用的代理地址（保留上游路径前缀）。 */
   baseUrl: string
   requests: MockRequestRecord[]
   stop(): void
+  /** 等待所有已接受请求的结算回调完成（超时返回 false）。 */
+  waitForIdle(timeoutMs?: number): Promise<boolean>
 }
 
 const SENSITIVE_KEY = /^(?:api[_-]?key|authorization|token|access[_-]?token|refresh[_-]?token|secret|password|passwd)$/i
@@ -34,102 +41,336 @@ export function redactRequestBody(value: unknown): unknown {
   return value
 }
 
+export interface RequestGateResult {
+  allowed: boolean
+  reason?: string
+  reservationId?: string
+}
+
+export interface ProxyRequestCompletion {
+  index: number
+  reservationId?: string
+  providerRequestId?: string
+  usage: CapturedProviderUsage | null
+  outcome: 'completed' | 'error' | 'cancelled' | 'aborted'
+  status?: number
+  error?: string
+}
+
+export interface RecordingProxyServer {
+  url: URL
+  stop(closeActiveConnections?: boolean): void
+}
+
+export interface RecordingProxyServeOptions {
+  hostname: string
+  port: number
+  fetch: (req: Request) => Promise<Response>
+}
+
 export interface RecordingProxyOptions {
   /** 真实模型调用前的预算/授权闸门：返回不允许时直接 429，不向上游转发（不产生费用）。 */
-  beforeRequest?: (info: { index: number; bodyText: string; body: Record<string, unknown> | null }) => {
-    allowed: boolean
-    reason?: string
-  }
+  beforeRequest?: (info: {
+    index: number
+    bodyText: string
+    body: Record<string, unknown> | null
+  }) => RequestGateResult | { allowed: boolean; reason?: string }
+  /** 请求结束/失败/取消后的结算回调（同一请求最多调用一次）。 */
+  onRequestComplete?: (info: ProxyRequestCompletion) => void | Promise<void>
+  /** 若设置，会把实际发送给上游的请求体输出上限收敛到该值。 */
+  outputTokenCap?: number
+  /** 测试可注入监听实现以模拟端口占用等失败；生产默认使用 Bun.serve。 */
+  serve?: (options: RecordingProxyServeOptions) => RecordingProxyServer
+}
+
+function defaultServe(options: RecordingProxyServeOptions): RecordingProxyServer {
+  const bun = (globalThis as unknown as { Bun?: { serve?: (opts: RecordingProxyServeOptions) => RecordingProxyServer } }).Bun
+  if (!bun?.serve) throw new Error('当前运行时不支持 Bun.serve，无法启动本地录制代理')
+  return bun.serve(options)
 }
 
 export function createRecordingProxy(upstreamBaseUrl: string, options: RecordingProxyOptions = {}): RecordingProxy {
   const upstream = new URL(upstreamBaseUrl)
   const requests: MockRequestRecord[] = []
   const prefix = upstream.pathname.replace(/\/+$/, '')
+  const serve = options.serve ?? defaultServe
+  const pendingCompletions = new Set<Promise<void>>()
+  const completionResolvers = new Set<() => void>()
+  let activeRequests = 0
+  const activeFinishers = new Set<() => void>()
+  const notifyIdle = (): void => {
+    if (activeRequests > 0 || pendingCompletions.size > 0) return
+    for (const resolve of [...completionResolvers]) resolve()
+  }
 
-  const server = (globalThis as unknown as {
-    Bun: {
-      serve: (options: {
-        hostname: string
-        port: number
-        fetch: (req: Request) => Promise<Response>
-      }) => { url: URL; stop: (closeActiveConnections?: boolean) => void }
+  const trackCompletion = (callback: () => void | Promise<void>): void => {
+    let promise: Promise<void>
+    try {
+      promise = Promise.resolve(callback())
+    } catch {
+      promise = Promise.resolve()
     }
-  }).Bun.serve({
-    hostname: '127.0.0.1',
-    port: 0,
-    async fetch(req: Request) {
-      const url = new URL(req.url)
-      let rawBody = ''
-      let bodyText = ''
-      let body: Record<string, unknown> | null = null
-      try {
-        const raw = req.method === 'GET' || req.method === 'HEAD' ? '' : await req.text()
-        rawBody = raw
-        let parsed: unknown = null
-        try {
-          parsed = JSON.parse(raw)
-        } catch {
-          parsed = null
-        }
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          body = redactRequestBody(parsed) as Record<string, unknown>
-          bodyText = JSON.stringify(body)
-        } else {
-          bodyText = raw
-        }
-      } catch {
-        bodyText = ''
-      }
-      const gate = options.beforeRequest?.({ index: requests.length, bodyText, body })
-      if (gate && !gate.allowed) {
-        return new Response(JSON.stringify({ error: { message: `BUDGET_STOP: ${gate.reason ?? '预算上限'}` } }), {
-          status: 429,
-          headers: { 'Content-Type': 'application/json' },
-        })
-      }
-      const index = requests.length
-      requests.push({ index, raw: bodyText, bodyText, body, receivedAt: Date.now() })
+    let wrapped: Promise<void>
+    wrapped = promise
+      .catch(() => undefined)
+      .then(() => {
+        pendingCompletions.delete(wrapped)
+        notifyIdle()
+      })
+    pendingCompletions.add(wrapped)
+  }
 
-      // 透明转发：路径保持原样（渠道 baseUrl 是 代理地址 + 上游路径前缀）。
-      const target = `${upstream.origin}${url.pathname}${url.search}`
-      const headers = new Headers()
-      req.headers.forEach((value, key) => {
-        if (key.toLowerCase() === 'host' || key.toLowerCase() === 'content-length') return
-        headers.set(key, value)
-      })
-      const init: RequestInit = { method: req.method, headers, signal: req.signal }
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        // 转发原始请求体（不是脱敏后的记录副本），保证上游拿到的请求不被改动。
-        init.body = rawBody
-      }
-      const upstreamResponse = await fetch(target, init)
-      const responseHeaders = new Headers()
-      upstreamResponse.headers.forEach((value, key) => {
-        const lower = key.toLowerCase()
-        if (lower === 'content-encoding' || lower === 'content-length' || lower === 'transfer-encoding') {
-          return
+  let server: RecordingProxyServer
+  try {
+    server = serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req: Request) {
+        const url = new URL(req.url)
+        let rawBody = ''
+        let bodyText = ''
+        let body: Record<string, unknown> | null = null
+        try {
+          const raw = req.method === 'GET' || req.method === 'HEAD' ? '' : await req.text()
+          rawBody = raw
+          let parsed: unknown = null
+          try {
+            parsed = JSON.parse(raw)
+          } catch {
+            parsed = null
+          }
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            body = redactRequestBody(parsed) as Record<string, unknown>
+            bodyText = JSON.stringify(body)
+          } else {
+            bodyText = raw
+          }
+        } catch (error) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message: `PROXY_BODY_READ_ERROR: ${error instanceof Error ? error.message : String(error)}`,
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          )
         }
-        responseHeaders.set(key, value)
-      })
-      return new Response(upstreamResponse.body, {
-        status: upstreamResponse.status,
-        statusText: upstreamResponse.statusText,
-        headers: responseHeaders,
-      })
-    },
-  })
+
+        const index = requests.length
+        const gate = options.beforeRequest?.({ index, bodyText, body })
+        if (gate && !gate.allowed) {
+          return new Response(JSON.stringify({ error: { message: `BUDGET_STOP: ${gate.reason ?? '预算上限'}` } }), {
+            status: 429,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        const reservationId = gate && 'reservationId' in gate ? gate.reservationId : undefined
+
+        // 输出上限改写：实际发送与记录的请求体保持一致（仍做敏感字段脱敏记录）。
+        let forwardedBody = rawBody
+        let forwardBodyText = bodyText
+        let forwardBody = body
+        if (options.outputTokenCap !== undefined && rawBody) {
+          const limited = applyRequestOutputLimit(rawBody, options.outputTokenCap)
+          if (limited.applied) {
+            forwardedBody = limited.bodyText
+            try {
+              const parsed = JSON.parse(limited.bodyText) as unknown
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                forwardBody = redactRequestBody(parsed) as Record<string, unknown>
+                forwardBodyText = JSON.stringify(forwardBody)
+              } else {
+                forwardBody = null
+                forwardBodyText = limited.bodyText
+              }
+            } catch {
+              forwardBody = null
+              forwardBodyText = limited.bodyText
+            }
+          }
+        }
+
+        requests.push({ index, raw: forwardedBody, bodyText: forwardBodyText, body: forwardBody, receivedAt: Date.now() })
+        activeRequests += 1
+
+        let completed = false
+        let collector: ResponseUsageCollector | null = null
+        let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+        let abortListener: (() => void) | null = null
+        let cancelFinish: (() => void) | undefined
+        const finish = (
+          outcome: ProxyRequestCompletion['outcome'],
+          status?: number,
+          error?: string,
+        ): void => {
+          if (completed) return
+          completed = true
+          activeRequests = Math.max(0, activeRequests - 1)
+          if (cancelFinish) activeFinishers.delete(cancelFinish)
+          if (abortListener) {
+            try {
+              req.signal.removeEventListener('abort', abortListener)
+            } catch {
+              // ignore
+            }
+          }
+          const captured = collector?.finish()
+          const info: ProxyRequestCompletion = {
+            index,
+            ...(reservationId ? { reservationId } : {}),
+            ...(captured?.usage ? { usage: captured.usage } : { usage: null }),
+            ...(captured?.providerRequestId ? { providerRequestId: captured.providerRequestId } : {}),
+            outcome,
+            ...(status !== undefined ? { status } : {}),
+            ...(error ? { error } : {}),
+          }
+          if (options.onRequestComplete) trackCompletion(() => options.onRequestComplete!(info))
+          notifyIdle()
+        }
+        cancelFinish = () => finish('cancelled', undefined, '代理停止')
+        activeFinishers.add(cancelFinish)
+
+        // 透明转发：路径保持原样（渠道 baseUrl 是 代理地址 + 上游路径前缀）。
+        const target = `${upstream.origin}${url.pathname}${url.search}`
+        const headers = new Headers()
+        req.headers.forEach((value, key) => {
+          if (key.toLowerCase() === 'host' || key.toLowerCase() === 'content-length') return
+          headers.set(key, value)
+        })
+        const init: RequestInit = { method: req.method, headers, signal: req.signal }
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          // 转发（可能已限制输出上限的）请求体；保证上游拿到完整内容。
+          init.body = forwardedBody
+        }
+        let upstreamResponse: Response
+        try {
+          upstreamResponse = await fetch(target, init)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          const aborted = req.signal.aborted
+          finish(aborted ? 'cancelled' : 'error', undefined, message)
+          return new Response(JSON.stringify({ error: { message: `PROXY_UPSTREAM_ERROR: ${message}` } }), {
+            status: 502,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+
+        const responseHeaders = new Headers()
+        upstreamResponse.headers.forEach((value, key) => {
+          const lower = key.toLowerCase()
+          if (lower === 'content-encoding' || lower === 'content-length' || lower === 'transfer-encoding') {
+            return
+          }
+          responseHeaders.set(key, value)
+        })
+
+        if (!upstreamResponse.body) {
+          finish('completed', upstreamResponse.status)
+          return new Response(null, {
+            status: upstreamResponse.status,
+            statusText: upstreamResponse.statusText,
+            headers: responseHeaders,
+          })
+        }
+
+        collector = new ResponseUsageCollector()
+        reader = upstreamResponse.body.getReader()
+        abortListener = () => {
+          if (completed) return
+          finish('aborted', upstreamResponse.status, '客户端请求已中止')
+          try {
+            void reader?.cancel('request-aborted')
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          req.signal.addEventListener('abort', abortListener, { once: true })
+        } catch {
+          // ignore
+        }
+
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader!.read()
+              if (done) {
+                finish('completed', upstreamResponse.status)
+                controller.close()
+                return
+              }
+              if (value) {
+                collector!.feed(value)
+                controller.enqueue(value)
+              }
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error)
+              finish(req.signal.aborted ? 'cancelled' : 'error', upstreamResponse.status, message)
+              try {
+                controller.error(error)
+              } catch {
+                // ignore
+              }
+            }
+          },
+          async cancel(reason) {
+            finish('cancelled', upstreamResponse.status, typeof reason === 'string' ? reason : '响应流被取消')
+            try {
+              await reader!.cancel(reason)
+            } catch {
+              // ignore
+            }
+          },
+        })
+
+        return new Response(stream, {
+          status: upstreamResponse.status,
+          statusText: upstreamResponse.statusText,
+          headers: responseHeaders,
+        })
+      },
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(`录制代理本机端口监听失败（127.0.0.1:0）：${message}`, { cause: error })
+  }
 
   const proxyBaseUrl = `${server.url.origin}${prefix}`
   return {
     baseUrl: proxyBaseUrl,
     requests,
     stop() {
+      for (const finish of [...activeFinishers]) {
+        try {
+          finish()
+        } catch {
+          // ignore
+        }
+      }
+      activeFinishers.clear()
       try {
         server.stop(true)
       } catch {
         // 已停止。
       }
+    },
+    waitForIdle(timeoutMs = 2000) {
+      if (activeRequests === 0 && pendingCompletions.size === 0) return Promise.resolve(true)
+      return new Promise<boolean>((resolve) => {
+        let settled = false
+        const done = (value: boolean): void => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          completionResolvers.delete(check)
+          resolve(value)
+        }
+        const check = (): void => {
+          if (activeRequests === 0 && pendingCompletions.size === 0) done(true)
+        }
+        completionResolvers.add(check)
+        const timer = setTimeout(() => done(activeRequests === 0 && pendingCompletions.size === 0), timeoutMs)
+      })
     },
   }
 }

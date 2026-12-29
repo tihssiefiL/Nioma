@@ -13,8 +13,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { ROUND22_TASKS, getTask, firstBatchTasks } from './lib/agent-eval/round22/catalog'
-import { buildPreflight, parseRound22Options, type FirstBatchPlan } from './lib/agent-eval/round22/preflight'
-import { BudgetController } from './lib/agent-eval/round22/budget'
+import { buildPreflight, parseRound22Options, DEFAULT_MAX_TASK_BUDGET_CNY, type FirstBatchPlan } from './lib/agent-eval/round22/preflight'
+import { BudgetController, type TokenLimits } from './lib/agent-eval/round22/budget'
 import { runTaskBatch } from './lib/agent-eval/round22/runner'
 import {
   runBudgetStopScenario,
@@ -151,7 +151,8 @@ async function main(): Promise<void> {
       dataSource: 'none',
       evaluations,
       extras: {
-        budget: new BudgetController({ ...preflight.plan.pricing }, () => Date.now()).snapshot(),
+        plannedTasks: firstBatchTasks().length,
+        budget: new BudgetController({ pricing: preflight.plan.pricing }, () => Date.now()).snapshot(),
         notes: [
           '这是 dry-run / preflight 报告：未启动任何任务、未调用任何模型；真实模型指标全部 NOT RUN。',
           `首批 10 项计划最坏预算 ¥${preflight.plan.totalWorstCaseCostCny}，严格上限 ¥${preflight.plan.strictTotalCostCapCny}。`,
@@ -238,6 +239,7 @@ async function main(): Promise<void> {
         dataSource: 'mock-provider',
         evaluations: [...evaluations, ...notRunEvaluations],
         extras: {
+          plannedTasks: ROUND22_TASKS.length,
           budget: aggBudget.snapshot(),
           comparison: buildComparisonSummary({
             model: options.model ?? null,
@@ -326,6 +328,7 @@ async function main(): Promise<void> {
       dataSource: 'offline',
       evaluations,
       extras: {
+        plannedTasks: selectedTasks.length * options.repeats,
         budget: budget.snapshot(),
         notes: ['offline / mock-provider 模式不调用真实模型；真实模型指标为 NOT RUN。'],
       },
@@ -378,7 +381,10 @@ async function main(): Promise<void> {
             }),
           ),
         ),
-        extras: { notes: [`真实调用未启用：${disabled}`] },
+        extras: {
+          plannedTasks: selectedTasks.length * options.repeats,
+          notes: [`真实调用未启用：${disabled}`],
+        },
       })
       writeJson(join(outDir, 'real-model-preflight.json'), { preflight, disabled, options, report })
       writeText(join(outDir, 'real-model-preflight.md'), renderMarkdownReport(report))
@@ -391,19 +397,35 @@ async function main(): Promise<void> {
     const plan = preflight.plan
     const totalInput = plan.tasks.reduce((sum, item) => sum + item.maxInputTokens, 0) * options.repeats
     const totalOutput = plan.tasks.reduce((sum, item) => sum + item.maxOutputTokens, 0) * options.repeats
+    const maxTokensPerTaskByTask: Record<string, TokenLimits> = {}
+    const maxCostPerTaskCnyByTask: Record<string, number> = {}
+    const maxTaskDurationMsByTask: Record<string, number> = {}
+    for (const item of plan.tasks) {
+      maxTokensPerTaskByTask[item.taskId] = {
+        input: item.maxInputTokens,
+        output: item.maxOutputTokens,
+        total: item.maxInputTokens + item.maxOutputTokens,
+      }
+      maxCostPerTaskCnyByTask[item.taskId] = item.strictCostCapCny
+      maxTaskDurationMsByTask[item.taskId] = item.maxDurationMs
+    }
     const budget = new BudgetController(
       {
         maxTasks: tasks.length * options.repeats,
         maxRequests: options.maxRequests ?? plan.maxTotalRequests,
         maxTokensPerTask: { input: 120_000, output: 20_000, total: 140_000 },
+        maxTokensPerTaskByTask,
         maxTotalInputTokens: totalInput,
         maxTotalOutputTokens: totalOutput,
         maxDurationMs: plan.maxTotalDurationMs * options.repeats,
         maxTaskDurationMs: 240_000,
-        maxCostPerTaskCny: plan.tasks.reduce((max, item) => Math.max(max, item.strictCostCapCny), 0),
+        maxTaskDurationMsByTask,
+        maxCostPerTaskCny: DEFAULT_MAX_TASK_BUDGET_CNY,
+        maxCostPerTaskCnyByTask,
         maxTotalCostCny: Math.min(options.confirmBudgetCny, plan.strictTotalCostCapCny),
         maxRetries: 0,
         maxConcurrency: options.maxConcurrency,
+        maxOutputTokensPerRequest: 4096,
         strictCostCap: true,
         pricing: options.pricing,
       },
@@ -423,7 +445,7 @@ async function main(): Promise<void> {
       mode: 'real-provider',
       dataSource: 'real-model',
       evaluations,
-      extras: { budget: budget.snapshot() },
+      extras: { plannedTasks: tasks.length * options.repeats, budget: budget.snapshot() },
     })
     writeJson(join(outDir, 'evaluation-report.json'), report)
     writeText(join(outDir, 'evaluation-report.md'), renderMarkdownReport(report))
