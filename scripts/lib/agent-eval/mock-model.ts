@@ -13,6 +13,7 @@ import {
   normalizeMockUsage,
   type CapturedProviderUsage,
 } from './round22/usage-capture'
+import { extractEvalTraceHeaders, EVAL_TRACE_HEADER_PREFIX } from '../../../apps/desktop/src/main/services/eval-request-trace'
 import { serveLocalHttp, type LocalHttpServeOptions, type LocalHttpServerHandle } from './local-http-server'
 
 export type { MockRequestRecord }
@@ -127,6 +128,8 @@ export interface MockModelOptions {
     path?: string
     bodyText: string
     body: Record<string, unknown> | null
+    /** 评测运行时来源追踪头（仅 x-nioma-eval-*）。 */
+    traceHeaders?: Record<string, string>
   }) => {
     allowed: boolean
     reason?: string
@@ -191,7 +194,14 @@ export function createMockModel(responder: MockResponder, options: MockModelOpti
         } catch {
           pathname = '/'
         }
-        const gate = options.beforeRequest?.({ index, path: pathname, bodyText, body })
+        const traceHeaders = extractEvalTraceHeaders(req.headers)
+        const gate = options.beforeRequest?.({
+          index,
+          path: pathname,
+          bodyText,
+          body,
+          ...(Object.keys(traceHeaders).length > 0 ? { traceHeaders } : {}),
+        })
         if (gate && !gate.allowed) {
           return new Response(JSON.stringify({ error: { message: `BUDGET_STOP: ${gate.reason ?? '预算上限'}` } }), {
             status: 429,

@@ -146,7 +146,7 @@ export interface ChildDeliveryView {
 }
 
 export type UsageSource = 'provider-reported' | 'provider-cost' | 'price-estimate' | 'runtime-usage'
-export type UsageOwnership = 'main' | 'parent' | 'child' | 'retry'
+export type UsageOwnership = 'main' | 'parent' | 'child' | 'retry' | 'unknown'
 
 export interface ModelUsageRecord {
   id: string
@@ -172,6 +172,12 @@ export interface ModelUsageRecord {
   estimatedCostCny?: number | null
   /** 单次重试归属的原请求 id。 */
   retryOf?: string
+  /** 请求来源分类：initial / user-turn / tool-followup / auto-continue / retry 类型 / unknown。 */
+  requestKind?: string
+  /** 重试类型：sdk-auto-retry / provider-retry / network-retry / unknown（仅重试请求）。 */
+  retryKind?: string
+  /** 可追踪的请求意图序号（评测追踪头，用于诊断）。 */
+  requestTraceIntent?: string
   /** Provider 未返回 usage，tokens/费用按预占上界保守回填。 */
   usageMissing?: boolean
   /** Provider 返回了无法归类的计费项（例如只有 total_tokens）。 */

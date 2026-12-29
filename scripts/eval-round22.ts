@@ -25,7 +25,7 @@ import { selectRound22Tasks } from './lib/agent-eval/round22/selection'
 import { resolveEvalEndpointBaseUrl } from './lib/agent-eval/round22/target'
 import type { PricingProvenance } from './lib/agent-eval/round22/pricing'
 import { BudgetController } from './lib/agent-eval/round22/budget'
-import { runTaskBatch } from './lib/agent-eval/round22/runner'
+import { runTaskBatch, type TaskExecutionResult } from './lib/agent-eval/round22/runner'
 import {
   runBudgetStopScenario,
   runCrashRecoveryScenario,
@@ -39,6 +39,7 @@ import {
   renderHtmlReport,
   renderMarkdownReport,
   type ReportDataSource,
+  type ReportRequestStats,
 } from './lib/agent-eval/round22/report'
 import { buildComparisonSummary } from './lib/agent-eval/round22/comparison'
 import { evaluateTask } from './lib/agent-eval/round22/evaluator'
@@ -54,6 +55,96 @@ function writeJson(path: string, value: unknown): void {
 
 function writeText(path: string, value: string): void {
   writeFileSync(path, value.endsWith('\n') ? value : `${value}\n`, 'utf8')
+}
+
+function requestStatsForPreflight(preflight: PreflightReport): ReportRequestStats {
+  const loaded = preflight.runtimeRetryPolicy.loaded
+  return {
+    runtimeRetryPolicy: {
+      enabled: loaded.enabled,
+      maxRetries: loaded.maxRetries,
+      providerMaxRetries: loaded.providerMaxRetries ?? null,
+      verified: preflight.runtimeRetryPolicy.ok,
+    },
+    actualRetries: 0,
+    retryBlocked: 0,
+    receivedRequests: 0,
+    upstreamRequests: 0,
+    budgetRejections: 0,
+    sdkAutoRetryEvents: { start: 0, end: 0 },
+    requestKinds: {},
+    retryKinds: {},
+    unknownRequests: 0,
+    perTask: [],
+  }
+}
+
+function aggregateRequestStats(preflight: PreflightReport, results: TaskExecutionResult[]): ReportRequestStats {
+  const requestKinds: Record<string, number> = {}
+  const retryKinds: Record<string, number> = {}
+  let actualRetries = 0
+  let retryBlocked = 0
+  let receivedRequests = 0
+  let upstreamRequests = 0
+  let budgetRejections = 0
+  let unknownRequests = 0
+  let autoStart = 0
+  let autoEnd = 0
+  const perTask: NonNullable<ReportRequestStats['perTask']> = []
+  for (const result of results) {
+    const stats = result.metadata.requestStats
+    if (!stats) continue
+    actualRetries += stats.actualRetries
+    retryBlocked += stats.retryBlocked
+    receivedRequests += stats.receivedRequests
+    upstreamRequests += stats.upstreamRequests
+    budgetRejections += stats.budgetRejections
+    unknownRequests += stats.unknownRequests
+    autoStart += stats.autoRetryEvents.start
+    autoEnd += stats.autoRetryEvents.end
+    for (const [kind, count] of Object.entries(stats.requestKinds)) {
+      requestKinds[kind] = (requestKinds[kind] ?? 0) + count
+    }
+    for (const [kind, count] of Object.entries(stats.retryKinds)) {
+      retryKinds[kind] = (retryKinds[kind] ?? 0) + count
+    }
+    perTask.push({
+      taskId: result.metadata.taskId,
+      actualRetries: stats.actualRetries,
+      receivedRequests: stats.receivedRequests,
+      upstreamRequests: stats.upstreamRequests,
+      budgetRejections: stats.budgetRejections,
+      unknownRequests: stats.unknownRequests,
+      runtimeVerified: stats.runtimeVerified,
+    })
+  }
+  const first = results.find((item) => item.metadata.requestStats?.runtimeRetryPolicy)?.metadata.requestStats?.runtimeRetryPolicy
+  const loaded = preflight.runtimeRetryPolicy.loaded
+  return {
+    runtimeRetryPolicy: first
+      ? {
+          enabled: first.enabled,
+          maxRetries: first.maxRetries,
+          providerMaxRetries: first.providerMaxRetries,
+          verified: results.length > 0 && results.every((item) => item.metadata.requestStats?.runtimeVerified === true),
+        }
+      : {
+          enabled: loaded.enabled,
+          maxRetries: loaded.maxRetries,
+          providerMaxRetries: loaded.providerMaxRetries ?? null,
+          verified: preflight.runtimeRetryPolicy.ok,
+        },
+    actualRetries,
+    retryBlocked,
+    receivedRequests,
+    upstreamRequests,
+    budgetRejections,
+    sdkAutoRetryEvents: { start: autoStart, end: autoEnd },
+    requestKinds,
+    retryKinds,
+    unknownRequests,
+    perTask,
+  }
 }
 
 function renderPlanMarkdown(
@@ -199,6 +290,7 @@ async function main(): Promise<void> {
         plannedTasks: plan.plannedRuns,
         budget: new BudgetController({ pricing: plan.pricing }, () => Date.now()).snapshot(),
         ...buildReportTargetExtras(preflight),
+        requestStats: requestStatsForPreflight(preflight),
         notes: [
           '这是 dry-run / preflight 报告：未启动任何任务、未调用任何模型；真实模型指标全部 NOT RUN。',
           `选中任务（${plan.taskSource}）：${plan.taskIds.join(',') || '无'}；最坏预算 ¥${plan.totalWorstCaseCostCny}，严格上限 ¥${plan.strictTotalCostCapCny}。`,
@@ -294,6 +386,7 @@ async function main(): Promise<void> {
             repeats: options.repeats,
             plannedTasks: plan.plannedRuns,
           },
+          requestStats: aggregateRequestStats(preflight, taskScenarioResults.map((item) => item.result)),
           budget: aggBudget.snapshot(),
           comparison: buildComparisonSummary({
             model: options.model ?? null,
@@ -392,6 +485,7 @@ async function main(): Promise<void> {
           repeats: options.repeats,
           plannedTasks: plan.plannedRuns,
         },
+        requestStats: aggregateRequestStats(preflight, results),
         notes: ['offline / mock-provider 模式不调用真实模型；真实模型指标为 NOT RUN。'],
       },
     })
@@ -446,6 +540,7 @@ async function main(): Promise<void> {
         extras: {
           plannedTasks: plan.plannedRuns,
           ...buildReportTargetExtras(preflight),
+          requestStats: requestStatsForPreflight(preflight),
           notes: [`真实调用未启用：${disabled}`],
         },
       })
@@ -493,6 +588,7 @@ async function main(): Promise<void> {
         plannedTasks: plan.plannedRuns,
         budget: budget.snapshot(),
         ...buildReportTargetExtras(preflight),
+        requestStats: aggregateRequestStats(preflight, results),
         notes: [
           `真实执行目标：channelId=${target.channelId}；provider=${target.provider}；modelId=${target.modelId}`,
           `选中任务（${plan.taskSource}）：${plan.taskIds.join(',')}`,

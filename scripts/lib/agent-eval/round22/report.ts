@@ -25,6 +25,35 @@ export interface ReportExtras {
   taskSelection?: ReportTaskSelection | null
   /** 计费依据与费用上界。 */
   pricingProvenance?: PricingProvenance | null
+  /** 运行时重试策略、实际重试、代理收到/上游请求数、预算拒绝数（Round 22.2）。 */
+  requestStats?: ReportRequestStats | null
+}
+
+export interface ReportRequestStats {
+  runtimeRetryPolicy: {
+    enabled: boolean
+    maxRetries: number
+    providerMaxRetries: number | null
+    verified: boolean
+  } | null
+  actualRetries: number
+  retryBlocked?: number
+  receivedRequests: number
+  upstreamRequests: number
+  budgetRejections: number
+  sdkAutoRetryEvents?: { start: number; end: number }
+  requestKinds: Record<string, number>
+  retryKinds?: Record<string, number>
+  unknownRequests: number
+  perTask?: Array<{
+    taskId: string
+    actualRetries: number
+    receivedRequests: number
+    upstreamRequests: number
+    budgetRejections: number
+    unknownRequests: number
+    runtimeVerified: boolean
+  }>
 }
 
 export interface ReportTargetSummary {
@@ -130,6 +159,7 @@ export interface EvaluationReport {
   target: ReportTargetSummary | null
   taskSelection: ReportTaskSelection | null
   pricingProvenance: PricingProvenance | null
+  requestStats: ReportRequestStats | null
   budget: BudgetSnapshot | null
   extras: Record<string, unknown>
   notes: string[]
@@ -403,6 +433,7 @@ export function buildEvaluationReport(input: {
     target: extras.target ?? null,
     taskSelection: extras.taskSelection ?? null,
     pricingProvenance: extras.pricingProvenance ?? null,
+    requestStats: extras.requestStats ?? null,
     budget,
     extras: {
       recovery: extras.recovery ?? null,
@@ -572,6 +603,29 @@ export function renderMarkdownReport(report: EvaluationReport): string {
       lines.push(
         `| ${config.label} | ${config.executedTasks} | ${config.passedTasks} | ${valueOrNa(config.passRate)} | ${config.durationMs} | ${config.requestCount} | ${config.inputTokens} | ${config.outputTokens} | ${config.costCny} | ${valueOrNa(config.overlapRate)} | ${valueOrNa(config.childDeliveryRate)} | ${valueOrNa(config.avgCostPerSuccessCny)} | ${valueOrNa(config.avgDurationPerSuccessMs)} |`,
       )
+    }
+    lines.push('')
+  }
+  if (report.requestStats) {
+    const rs = report.requestStats
+    lines.push('## 运行时重试策略与请求诊断')
+    lines.push('')
+    if (rs.runtimeRetryPolicy) {
+      lines.push(
+        `- 运行时重试策略（真实 Pi SettingsManager 加载校验=${rs.runtimeRetryPolicy.verified ? '通过' : '未确认'}）：enabled=${rs.runtimeRetryPolicy.enabled}；maxRetries=${rs.runtimeRetryPolicy.maxRetries}；provider.maxRetries=${String(rs.runtimeRetryPolicy.providerMaxRetries)}`,
+      )
+    } else {
+      lines.push('- 运行时重试策略：UNKNOWN（未执行任务）')
+    }
+    lines.push(`- 实际重试次数：${rs.actualRetries}（被预算拒绝的重试：${rs.retryBlocked ?? 0}；SDK auto_retry 事件：${rs.sdkAutoRetryEvents?.start ?? 0}）`)
+    lines.push(`- 代理收到的请求数：${rs.receivedRequests}；上游实际请求数：${rs.upstreamRequests}；预算拒绝次数：${rs.budgetRejections}`)
+    lines.push(`- 请求来源分类：${JSON.stringify(rs.requestKinds)}；未知来源请求：${rs.unknownRequests}${rs.retryKinds && Object.keys(rs.retryKinds).length > 0 ? `；重试类型：${JSON.stringify(rs.retryKinds)}` : ''}`)
+    if (rs.perTask && rs.perTask.length > 0) {
+      for (const item of rs.perTask) {
+        lines.push(
+          `  - ${item.taskId}：重试 ${item.actualRetries}；代理收到 ${item.receivedRequests}；上游 ${item.upstreamRequests}；预算拒绝 ${item.budgetRejections}；未知来源 ${item.unknownRequests}；运行时零重试校验=${item.runtimeVerified ? '通过' : '未确认'}`,
+        )
+      }
     }
     lines.push('')
   }

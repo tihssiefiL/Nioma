@@ -16,6 +16,10 @@ import { firstBatchTasks } from './catalog'
 import { parseTaskIds, selectRound22Tasks, type TaskSelectionSource } from './selection'
 import { resolveEvalEndpointBaseUrl, resolveEvalTarget, type EvalTarget, type Round22ChannelSummary } from './target'
 import { pricingProvenancePassed, resolvePricingProvenance, type PricingProvenance } from './pricing'
+import {
+  buildRuntimeRetryPreflightEvidence,
+  type LoadedRetryPolicy,
+} from './runtime-retry'
 
 export type { Round22ChannelSummary } from './target'
 
@@ -521,6 +525,14 @@ export interface PreflightReport {
   target: EvalTarget | null
   /** 计费依据与费用上界（官方核实 / 用户确认 / UNKNOWN）。 */
   pricingProvenance: PricingProvenance
+  /** 隔离评测运行时零重试策略：真实 Pi SettingsManager 加载值（非仅文件内容检查）。 */
+  runtimeRetryPolicy: {
+    ok: boolean
+    issues: string[]
+    loaded: LoadedRetryPolicy
+    sdkDefault: { enabled: boolean; maxRetries: number; providerMaxRetries?: number }
+    detail: string
+  }
   toolPermissions: {
     isolatedTempProject: true
     workspaceGrantRoot: '临时项目目录（所有任务独立）'
@@ -593,6 +605,9 @@ export function buildPreflight(
   const pricingPassed = pricingConfigured && (pricingProvenanceOk || !pricingBlocking)
   const requestCapPassed =
     options.maxRequests === undefined || plan.tasks.length === 0 || options.maxRequests >= plan.totalEstimatedRequests
+  const runtimeRetryEvidence = buildRuntimeRetryPreflightEvidence()
+  const budgetRetryLimit = buildRealBudgetLimits(plan, options).maxRetries
+  const runtimeRetryPassed = runtimeRetryEvidence.ok && budgetRetryLimit === 0
   const checks: PreflightReport['checks'] = [
     {
       id: 'plan-structure',
@@ -647,6 +662,15 @@ export function buildPreflight(
         : endpoint?.issue ?? '未解析到上游端点，无法保证请求经过录制代理',
     },
     {
+      id: 'runtime-retry-policy',
+      passed: runtimeRetryPassed,
+      detail: runtimeRetryPassed
+        ? `${runtimeRetryEvidence.detail}；预算控制器 maxRetries=${String(budgetRetryLimit)}（与实际运行时配置一致）`
+        : `${runtimeRetryEvidence.issues.join('；') || '运行时重试策略验证失败'}${
+            budgetRetryLimit !== 0 ? `；预算控制器 maxRetries=${String(budgetRetryLimit)} 不为 0` : ''
+          }`,
+    },
+    {
       id: 'default-dry-run',
       passed:
         options.mode === 'dry-run' ||
@@ -675,6 +699,7 @@ export function buildPreflight(
     channel,
     target,
     pricingProvenance,
+    runtimeRetryPolicy: runtimeRetryEvidence,
     toolPermissions: {
       isolatedTempProject: true,
       workspaceGrantRoot: '临时项目目录（所有任务独立）',

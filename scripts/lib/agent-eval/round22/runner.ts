@@ -24,6 +24,14 @@ import { createBudgetGate, type BudgetGate } from './budget-gate'
 import type { MockModelOptions } from '../mock-model'
 import { isAllowedPath } from './catalog'
 import { resolveEvalEndpointBaseUrl, type EvalTarget } from './target'
+import {
+  STRICT_RETRY_ENV,
+  configureAndVerifyEvalRetryPolicy,
+  describeStrictRetryPolicy,
+  readRuntimeRetryDiagnostics,
+  type LoadedRetryPolicy,
+  type RuntimeRetryDiagnostics,
+} from './runtime-retry'
 import type {
   ChildDeliveryView,
   ContextEvidenceView,
@@ -334,6 +342,26 @@ export interface TaskExecutionResult {
     notes: string[]
     channelId?: string
     modelId?: string
+    /** 运行时零重试策略与实际请求统计（Round 22.2 第二阶段诊断）。 */
+    requestStats?: {
+      runtimeRetryPolicy: {
+        enabled: boolean
+        maxRetries: number
+        providerMaxRetries: number | null
+        verified: boolean
+      } | null
+      runtimeLoaded: RuntimeRetryDiagnostics['loaded'] | null
+      runtimeVerified: boolean
+      autoRetryEvents: { start: number; end: number }
+      actualRetries: number
+      retryBlocked: number
+      receivedRequests: number
+      upstreamRequests: number
+      budgetRejections: number
+      requestKinds: Record<string, number>
+      retryKinds: Record<string, number>
+      unknownRequests: number
+    }
   }
 }
 
@@ -382,6 +410,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
   let outputTokenCap = options.budget?.limits.maxOutputTokensPerRequest ?? options.maxOutputTokensPerRequest ?? 4096
   let activeChannelId: string | undefined
   let activeModelId: string | undefined
+  let runtimeRetryPolicy: LoadedRetryPolicy | undefined
 
   const beforeModelRequest = (
     info: { bodyText: string; body: Record<string, unknown> | null; path?: string },
@@ -395,6 +424,19 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
   try {
     seedTaskHome(task, harness.home, projectId)
 
+    // Round 22.2：在启动 Electron / Pi SettingsManager 创建之前写入隔离 home 的
+    // Pi settings.json，并用真实 SettingsManager 按「全局 + 项目级」合并结果校验。
+    const retrySetup = configureAndVerifyEvalRetryPolicy(harness.home, harness.project)
+    runtimeRetryPolicy = retrySetup.policy
+    if (!retrySetup.verification.ok) {
+      throw new Error(
+        `隔离评测零重试策略校验失败（运行时与预检策略不一致，拒绝启动）：${retrySetup.verification.issues.join('；')}（${describeStrictRetryPolicy(retrySetup.policy)}）`,
+      )
+    }
+    harness.env[STRICT_RETRY_ENV] = '1'
+    // 严格评测隔离环境中不继承宿主的提前结束自动续跑开关，避免隐式额外模型请求。
+    delete harness.env.NIOMA_R18_PREMATURE_CONTINUE
+
     if (options.mode === 'real-provider') {
       // 真实渠道：只复制到隔离 home，不读取/打印凭据；转发前可被预算闸门阻断。
       const target = options.target
@@ -407,6 +449,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
         ? createBudgetGate(options.budget, {
             taskId: budgetTaskId,
             expectedModelId: target.modelId,
+            requireRequestTrace: true,
             ...(options.maxOutputTokensPerRequest
               ? { maxOutputTokensPerRequest: options.maxOutputTokensPerRequest }
               : {}),
@@ -434,6 +477,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       budgetGate = options.budget
         ? createBudgetGate(options.budget, {
             taskId: budgetTaskId,
+            requireRequestTrace: true,
             ...(options.model ? { expectedModelId: options.model } : {}),
             ...(options.maxOutputTokensPerRequest
               ? { maxOutputTokensPerRequest: options.maxOutputTokensPerRequest }
@@ -511,6 +555,12 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     if (message.includes('端口监听失败') || message.includes('不支持 Bun.serve')) {
       environmentError = `本机端口监听失败：${message}`
       runtimeStatus = 'failed'
+    } else if (
+      message.includes('EVAL_RETRY_POLICY_MISMATCH') ||
+      message.includes('隔离评测零重试策略校验失败')
+    ) {
+      environmentError = message
+      runtimeStatus = 'blocked'
     } else if (options.budget?.stopped && !options.budget.userStopped) {
       runtimeStatus = 'budget-exhausted'
     } else if (message.includes('等待超时') || error instanceof Error && error.name === 'TimeoutError') {
@@ -543,10 +593,32 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
   }
 
   const finishedAt = Date.now()
-  if (budgetGate) {
-    const stats = budgetGate.stats()
-    requestCount = stats.requestCount
-    modelCallsBlocked = stats.blockedCount
+  const gateStats = budgetGate?.stats() ?? null
+  if (gateStats) {
+    requestCount = gateStats.requestCount
+    modelCallsBlocked = gateStats.blockedCount
+  }
+  const runtimeDiag = readRuntimeRetryDiagnostics(harness.home)
+  const runtimeVerified =
+    Boolean(runtimeDiag) &&
+    runtimeDiag?.strict === true &&
+    runtimeDiag?.ok === true &&
+    runtimeDiag?.loaded?.enabled === false &&
+    runtimeDiag?.loaded?.maxRetries === 0 &&
+    runtimeDiag?.loaded?.providerMaxRetries === 0 &&
+    runtimeDiag?.cacheWarmingMode === 'off'
+  if (
+    !options.skipPrompts &&
+    !environmentError &&
+    !runtimeVerified &&
+    runtimeRetryPolicy
+  ) {
+    const detail = runtimeDiag
+      ? `运行时实际加载策略与预检不一致：enabled=${String(runtimeDiag.loaded?.enabled)} maxRetries=${String(runtimeDiag.loaded?.maxRetries)} provider.maxRetries=${String(runtimeDiag.loaded?.providerMaxRetries)}${runtimeDiag.refusal ? `（${runtimeDiag.refusal}）` : ''}`
+      : '运行时未写入 Pi SettingsManager 实际加载策略诊断（无法确认零重试已生效）'
+    notes.push(`运行时零重试校验失败：${detail}`)
+    environmentError = `运行时零重试校验失败：${detail}`
+    runtimeStatus = 'blocked'
   }
   if (
     !caughtExecutionError &&
@@ -669,6 +741,30 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     notes,
     ...(activeChannelId ? { channelId: activeChannelId } : {}),
     ...(activeModelId ? { modelId: activeModelId } : {}),
+    requestStats: {
+      runtimeRetryPolicy: runtimeRetryPolicy
+        ? {
+            enabled: runtimeRetryPolicy.enabled,
+            maxRetries: runtimeRetryPolicy.maxRetries,
+            providerMaxRetries: runtimeRetryPolicy.providerMaxRetries ?? null,
+            verified: runtimeVerified,
+          }
+        : null,
+      runtimeLoaded: runtimeDiag?.loaded ?? null,
+      runtimeVerified,
+      autoRetryEvents: {
+        start: runtimeDiag?.autoRetryStartEvents ?? 0,
+        end: runtimeDiag?.autoRetryEndEvents ?? 0,
+      },
+      actualRetries: gateStats?.retryRequestCount ?? 0,
+      retryBlocked: gateStats?.retryBlockedCount ?? 0,
+      receivedRequests: gateStats?.receivedCount ?? 0,
+      upstreamRequests: gateStats?.upstreamRequestCount ?? 0,
+      budgetRejections: gateStats?.blockedCount ?? 0,
+      requestKinds: gateStats?.byRequestKind ?? {},
+      retryKinds: gateStats?.byRetryKind ?? {},
+      unknownRequests: gateStats?.unknownRequestCount ?? 0,
+    },
   }
 
   // 清理前把需要保留的上下文证据已经取到内存；随后释放隔离目录。

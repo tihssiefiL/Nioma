@@ -15,6 +15,7 @@ import {
   type CapturedProviderUsage,
 } from './round22/usage-capture'
 import { applyRequestOutputLimit } from './round22/token-estimate'
+import { extractEvalTraceHeaders, EVAL_TRACE_HEADER_PREFIX } from '../../../apps/desktop/src/main/services/eval-request-trace'
 import { serveLocalHttp, type LocalHttpServeOptions, type LocalHttpServerHandle } from './local-http-server'
 
 export interface RecordingProxy {
@@ -69,6 +70,8 @@ export interface RecordingProxyOptions {
     path?: string
     bodyText: string
     body: Record<string, unknown> | null
+    /** 评测运行时来源追踪头（仅 x-nioma-eval-*）。 */
+    traceHeaders?: Record<string, string>
   }) => RequestGateResult | { allowed: boolean; reason?: string }
   /** 请求结束/失败/取消后的结算回调（同一请求最多调用一次）。 */
   onRequestComplete?: (info: ProxyRequestCompletion) => void | Promise<void>
@@ -146,7 +149,14 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
         }
 
         const index = requests.length
-        const gate = options.beforeRequest?.({ index, path: url.pathname, bodyText, body })
+        const traceHeaders = extractEvalTraceHeaders(req.headers)
+        const gate = options.beforeRequest?.({
+          index,
+          path: url.pathname,
+          bodyText,
+          body,
+          ...(Object.keys(traceHeaders).length > 0 ? { traceHeaders } : {}),
+        })
         if (gate && !gate.allowed) {
           return new Response(JSON.stringify({ error: { message: `BUDGET_STOP: ${gate.reason ?? '预算上限'}` } }), {
             status: 429,
@@ -223,7 +233,10 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
         const target = `${upstream.origin}${url.pathname}${url.search}`
         const headers = new Headers()
         req.headers.forEach((value, key) => {
-          if (key.toLowerCase() === 'host' || key.toLowerCase() === 'content-length') return
+          const lower = key.toLowerCase()
+          if (lower === 'host' || lower === 'content-length') return
+          // 评测来源追踪头只在本地闸门使用，绝不泄漏给真实上游。
+          if (lower.startsWith(EVAL_TRACE_HEADER_PREFIX)) return
           headers.set(key, value)
         })
         const init: RequestInit = { method: req.method, headers, signal: req.signal }

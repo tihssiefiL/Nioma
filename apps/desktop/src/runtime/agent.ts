@@ -1,4 +1,8 @@
 import { generalScriptTools } from '../main/services/general-script'
+import {
+  createEvalTracedStreamFunction,
+  type EvalTraceControl,
+} from '../main/services/eval-request-trace'
 import { ToolLoop } from './tool-loop'
 import { ExecutionTimelineStore, type TimelineRunHandle } from './execution-timeline'
 import { LiveUsage } from './live-usage'
@@ -7,7 +11,7 @@ import type { BashGovernance } from '../main/services/granted-bash'
 import { currentWindowsShell } from '../main/services/windows-agent-shell'
 import { UiPrefsStore } from '../main/services/ui-prefs-store'
 import { randomUUID } from 'node:crypto'
-import { existsSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createEncryptedFileStorage } from '../main/storage/protected-file-storage'
 import {
@@ -168,6 +172,158 @@ import {
  */
 if (!process.env.PI_CODING_AGENT_DIR) {
   process.env.PI_CODING_AGENT_DIR = getPiAgentDir()
+}
+
+/**
+ * Round 22.2：严格评测隔离环境的零自动重试守卫。
+ *
+ * 只在隔离评测显式设置 NIOMA_EVAL_STRICT_RETRY=1 且存在隔离 NIOMA_HOME 时启用；
+ * 普通 Nioma 用户会话不设置该变量，原有重试与恢复能力保持不变。
+ */
+const EVAL_RETRY_DIAGNOSTICS_FILE = 'eval-runtime-retry.json'
+const EVAL_REQUEST_TRACE_FILE = 'eval-request-trace.jsonl'
+
+function evalStrictRetryEnabled(): boolean {
+  return (
+    process.env.NIOMA_EVAL_STRICT_RETRY === '1' &&
+    typeof process.env.NIOMA_HOME === 'string' &&
+    process.env.NIOMA_HOME.length > 0
+  )
+}
+
+interface EvalRuntimeRetryDiagnostics {
+  version: number
+  strict: boolean
+  ok: boolean
+  issues: string[]
+  loaded: {
+    enabled: boolean
+    maxRetries: number
+    providerMaxRetries: number | null
+    baseDelayMs: number
+    maxAgentDelayMs: number
+    providerMaxRetryDelayMs: number
+  }
+  autoRetryStartEvents: number
+  autoRetryEndEvents: number
+  cacheWarmingMode: string
+  sessionsVerified: number
+  agentDir: string
+  cwd: string
+  verifiedAt: number
+  refusal?: string
+}
+
+function evalRetryDiagnosticsPath(): string {
+  return join(getConfigDir(), EVAL_RETRY_DIAGNOSTICS_FILE)
+}
+
+function readEvalRetryDiagnostics(): EvalRuntimeRetryDiagnostics | null {
+  const file = evalRetryDiagnosticsPath()
+  if (!existsSync(file)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as EvalRuntimeRetryDiagnostics
+    }
+  } catch {
+    // 损坏诊断文件按缺失处理，由本次写入覆盖。
+  }
+  return null
+}
+
+function writeEvalRetryDiagnostics(next: EvalRuntimeRetryDiagnostics): void {
+  try {
+    writeFileSync(evalRetryDiagnosticsPath(), `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+  } catch {
+    // 诊断写入失败不改变守卫决策（决策基于已读取的真实设置）。
+  }
+}
+
+function updateEvalRetryDiagnostics(
+  patch: (current: EvalRuntimeRetryDiagnostics | null) => EvalRuntimeRetryDiagnostics | null,
+): void {
+  const next = patch(readEvalRetryDiagnostics())
+  if (next) writeEvalRetryDiagnostics(next)
+}
+
+function appendEvalTraceRecord(record: Record<string, unknown>): void {
+  try {
+    appendFileSync(join(getConfigDir(), EVAL_REQUEST_TRACE_FILE), `${JSON.stringify(record)}\n`, 'utf8')
+  } catch {
+    // 追踪日志失败不影响模型链路。
+  }
+}
+
+/**
+ * 在创建 AgentSession 前，用 Pi SettingsManager 实际加载的值校验严格零重试策略。
+ * 不一致时立即抛出，绝不带着可自动重试的运行时发起任何模型请求。
+ */
+interface PiSettingsRetryView {
+  getRetrySettings(): { enabled: boolean; maxRetries: number; baseDelayMs: number; maxAgentDelayMs: number }
+  getProviderRetrySettings(): { maxRetries?: number; maxRetryDelayMs: number }
+  getCacheWarmingMode(): string
+}
+
+function verifyStrictEvalRetrySettings(
+  settingsManager: PiSettingsRetryView,
+  agentDir: string,
+  cwd: string,
+): void {
+  const retry = settingsManager.getRetrySettings()
+  const provider = settingsManager.getProviderRetrySettings()
+  const issues: string[] = []
+  if (retry.enabled !== false) issues.push(`retry.enabled=${String(retry.enabled)}（要求 false）`)
+  if (retry.maxRetries !== 0) issues.push(`retry.maxRetries=${String(retry.maxRetries)}（要求 0）`)
+  if (provider.maxRetries !== 0) {
+    issues.push(`retry.provider.maxRetries=${String(provider.maxRetries)}（要求 0）`)
+  }
+  const cacheWarmingMode = settingsManager.getCacheWarmingMode()
+  if (cacheWarmingMode !== 'off') {
+    issues.push(`cacheWarming=${cacheWarmingMode}（要求 off）`)
+  }
+  const loaded = {
+    enabled: retry.enabled,
+    maxRetries: retry.maxRetries,
+    providerMaxRetries: provider.maxRetries ?? null,
+    baseDelayMs: retry.baseDelayMs,
+    maxAgentDelayMs: retry.maxAgentDelayMs,
+    providerMaxRetryDelayMs: provider.maxRetryDelayMs,
+    cacheWarmingMode,
+  }
+  if (issues.length > 0) {
+    const refusal = `EVAL_RETRY_POLICY_MISMATCH: 严格评测要求零自动重试，但 Pi SettingsManager 实际加载为 enabled=${retry.enabled} maxRetries=${retry.maxRetries} provider.maxRetries=${String(provider.maxRetries)}（${issues.join('；')}）；已在发起任何模型请求前拒绝执行`
+    updateEvalRetryDiagnostics((current) => ({
+      version: 1,
+      strict: true,
+      ok: false,
+      issues,
+      loaded,
+      autoRetryStartEvents: current?.autoRetryStartEvents ?? 0,
+      autoRetryEndEvents: current?.autoRetryEndEvents ?? 0,
+      cacheWarmingMode,
+      sessionsVerified: current?.sessionsVerified ?? 0,
+      agentDir,
+      cwd,
+      verifiedAt: Date.now(),
+      refusal,
+    }))
+    throw new Error(refusal)
+  }
+  updateEvalRetryDiagnostics((current) => ({
+    version: 1,
+    strict: true,
+    ok: true,
+    issues: [],
+    loaded,
+    autoRetryStartEvents: current?.autoRetryStartEvents ?? 0,
+    autoRetryEndEvents: current?.autoRetryEndEvents ?? 0,
+    cacheWarmingMode,
+    sessionsVerified: (current?.sessionsVerified ?? 0) + 1,
+    agentDir,
+    cwd,
+    verifiedAt: Date.now(),
+  }))
 }
 
 interface BootstrapMessage {
@@ -435,6 +591,10 @@ async function createContextLoader(
 ) {
   const agentDir = pi.getAgentDir()
   const settingsManager = pi.SettingsManager.create(cwd, agentDir)
+  if (evalStrictRetryEnabled()) {
+    // 用 Pi 实际加载（全局 + 项目级合并）的值校验，而不是检查配置文件字面内容。
+    verifyStrictEvalRetrySettings(settingsManager, agentDir, cwd)
+  }
 
   const extensionFactories: ExtensionFactory[] = []
   if (mcp.registrations.length > 0) {
@@ -715,6 +875,7 @@ async function runAgent(
 ): Promise<void> {
   let session: AgentSession | null = null
   let unsubscribe: (() => void) | null = null
+  let evalTraceControl: EvalTraceControl | null = null
   let transcript: PiTranscriptRunHandle | null = null
   let transcriptFailure: PiTranscriptError | null = null
   let seq = 0
@@ -1772,6 +1933,21 @@ async function runAgent(
     // 进入 SDK 的 appendCompaction 之前校验；无效则保持原活动历史不变。
     // 跨 AgentSession 的失败治理：状态按逻辑会话 ID 保存在 governor 中。
     session.agent.streamFunction = compactionGovernor.wrap(sessionId, session.agent.streamFunction, 'auto')
+    if (evalStrictRetryEnabled()) {
+      const isChild = options.promptProfile === 'child'
+      evalTraceControl = {
+        sessionId,
+        agentId: isChild ? sessionId : 'main',
+        ownership: isChild ? 'child' : 'main',
+        runId,
+        strictZeroRetry: true,
+        traceFile: join(getConfigDir(), EVAL_REQUEST_TRACE_FILE),
+      }
+      session.agent.streamFunction = createEvalTracedStreamFunction(
+        session.agent.streamFunction as unknown as Parameters<typeof createEvalTracedStreamFunction>[0],
+        evalTraceControl,
+      ) as unknown as typeof session.agent.streamFunction
+    }
     const active = runs.get(runId)
     if (active) {
       active.session = session
@@ -1818,6 +1994,32 @@ async function runAgent(
     const outcomeArgsById = new Map<string, unknown>()
     const outcomeInputTools = new Set(['edit', 'write', 'read', 'bash', 'shell_run'])
     unsubscribe = session.subscribe((event) => {
+      if (evalTraceControl && event.type === 'auto_retry_start') {
+        evalTraceControl.autoRetryPending = true
+        updateEvalRetryDiagnostics((current) =>
+          current ? { ...current, autoRetryStartEvents: current.autoRetryStartEvents + 1 } : null,
+        )
+        appendEvalTraceRecord({
+          type: 'auto-retry-event',
+          at: Date.now(),
+          phase: 'start',
+          attempt: event.attempt,
+          maxAttempts: event.maxAttempts,
+          delayMs: event.delayMs,
+        })
+      }
+      if (evalTraceControl && event.type === 'auto_retry_end') {
+        updateEvalRetryDiagnostics((current) =>
+          current ? { ...current, autoRetryEndEvents: current.autoRetryEndEvents + 1 } : null,
+        )
+        appendEvalTraceRecord({
+          type: 'auto-retry-event',
+          at: Date.now(),
+          phase: 'end',
+          attempt: event.attempt,
+          success: event.success,
+        })
+      }
       if (event.type === 'message_end') {
         const message = event.message
         if (message.role === 'assistant') meter.finish(message)

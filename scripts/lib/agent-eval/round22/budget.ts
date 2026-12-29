@@ -79,6 +79,12 @@ export interface BudgetUsageSummary {
   retryCostCny: number
   retryInputTokens: number
   retryOutputTokens: number
+  /** 已结算记录中归属为 retry 或带重试标记的数量。 */
+  retryRecordCount: number
+  /** 请求来源未识别（ownership=unknown）的记录数量。 */
+  unknownOwnershipCount: number
+  /** 按请求来源分类统计（含 unknown）。 */
+  requestKinds: Record<string, number>
   /** 存在无法确定费用的记录。 */
   costUnknown: boolean
   unknownCostRecordIds: string[]
@@ -131,6 +137,9 @@ export interface RequestReservation {
   createdAt: number
   state: 'active' | 'settled' | 'released'
   requestId?: string
+  requestKind?: string
+  retryKind?: string
+  requestTraceIntent?: string
 }
 
 export interface CapturedUsageInput {
@@ -347,6 +356,9 @@ export function normalizeUsageRecords(
   let retryCostCny = 0
   let retryInputTokens = 0
   let retryOutputTokens = 0
+  let retryRecordCount = 0
+  let unknownOwnershipCount = 0
+  const requestKinds: Record<string, number> = {}
   const unknownCostRecordIds: string[] = []
   const usageMissingRecordIds: string[] = []
   const unknownBillingRecordIds: string[] = []
@@ -394,7 +406,11 @@ export function normalizeUsageRecords(
       childInputTokens += record.inputTokens
       childOutputTokens += record.outputTokens
     }
-    if (record.ownership === 'retry') {
+    if (record.ownership === 'unknown') unknownOwnershipCount += 1
+    const kind = record.requestKind ?? (record.ownership === 'retry' ? 'retry' : 'unknown')
+    requestKinds[kind] = (requestKinds[kind] ?? 0) + 1
+    if (record.ownership === 'retry' || record.retryKind) {
+      retryRecordCount += 1
       if (cost !== null) retryCostCny += cost
       retryInputTokens += record.inputTokens
       retryOutputTokens += record.outputTokens
@@ -420,6 +436,9 @@ export function normalizeUsageRecords(
     retryCostCny: Math.round(retryCostCny * 1_000_000) / 1_000_000,
     retryInputTokens,
     retryOutputTokens,
+    retryRecordCount,
+    unknownOwnershipCount,
+    requestKinds,
     costUnknown:
       unknownCostRecordIds.length > 0 ||
       usageMissingRecordIds.length > 0 ||
@@ -1018,6 +1037,9 @@ export class BudgetController {
     reliable?: boolean
     estimateReason?: string
     requestId?: string
+    requestKind?: string
+    retryKind?: string
+    requestTraceIntent?: string
   }): ReservationDecision {
     const checked = this.checkRequestInternal(input)
     if (!checked.decision.allowed) return checked.decision
@@ -1037,6 +1059,9 @@ export class BudgetController {
       reliable: input.reliable !== false,
       recordId: `${this.instanceId}-record-${this.reservationSequence}`,
       ...(input.requestId ? { requestId: input.requestId } : {}),
+      ...(input.requestKind ? { requestKind: input.requestKind } : {}),
+      ...(input.retryKind ? { retryKind: input.retryKind } : {}),
+      ...(input.requestTraceIntent ? { requestTraceIntent: input.requestTraceIntent } : {}),
     }
     this.reservations.set(id, reservation)
     this.activeReservationIds.add(id)
@@ -1055,6 +1080,9 @@ export class BudgetController {
       createdAt: reservation.createdAt,
       state: reservation.state,
       ...(reservation.requestId ? { requestId: reservation.requestId } : {}),
+      ...(reservation.requestKind ? { requestKind: reservation.requestKind } : {}),
+      ...(reservation.retryKind ? { retryKind: reservation.retryKind } : {}),
+      ...(reservation.requestTraceIntent ? { requestTraceIntent: reservation.requestTraceIntent } : {}),
     }
     return { allowed: true, reservationId: id, reservation: publicReservation }
   }
@@ -1168,6 +1196,9 @@ export class BudgetController {
       taskId: reservation.taskId,
       agentId: reservation.agentId,
       ownership: reservation.ownership,
+      ...(reservation.requestKind ? { requestKind: reservation.requestKind } : {}),
+      ...(reservation.retryKind ? { retryKind: reservation.retryKind } : {}),
+      ...(reservation.requestTraceIntent ? { requestTraceIntent: reservation.requestTraceIntent } : {}),
       source:
         settlement.source ??
         (providerCost !== null ? 'provider-cost' : usageReported ? 'provider-reported' : 'price-estimate'),
@@ -1365,6 +1396,9 @@ export class BudgetController {
       createdAt: reservation.createdAt,
       state: reservation.state,
       ...(reservation.requestId ? { requestId: reservation.requestId } : {}),
+      ...(reservation.requestKind ? { requestKind: reservation.requestKind } : {}),
+      ...(reservation.retryKind ? { retryKind: reservation.retryKind } : {}),
+      ...(reservation.requestTraceIntent ? { requestTraceIntent: reservation.requestTraceIntent } : {}),
     }))
   }
 
@@ -1438,6 +1472,9 @@ export class BudgetController {
           createdAt: item.createdAt,
           state: item.state,
           ...(item.requestId ? { requestId: item.requestId } : {}),
+          ...(item.requestKind ? { requestKind: item.requestKind } : {}),
+          ...(item.retryKind ? { retryKind: item.retryKind } : {}),
+          ...(item.requestTraceIntent ? { requestTraceIntent: item.requestTraceIntent } : {}),
         })),
       },
       retries: Object.fromEntries(this.retries),

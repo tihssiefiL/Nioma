@@ -1,6 +1,12 @@
 /**
  * 请求级预算闸门：把 Recording Proxy / Mock Provider 的请求前检查与请求后结算
  * 统一接到 BudgetController（同一套估算、预占、结算逻辑，供运行器与离线集成测试复用）。
+ *
+ * Round 22.2 第二阶段：
+ * - 严格评测通过 `x-nioma-eval-*` 追踪头区分主请求 / 工具后正常请求 / 自动继续 / 子 Agent / 重试；
+ * - 重试请求不再默认计入 main：必须通过 BudgetController.consumeRetry() 并被标记为 retry；
+ * - 缺少可验证来源标记时标记 unknown（严格模式下直接拒绝转发），不伪造零重试结论；
+ * - 统计代理收到的请求数、实际转发上游数、预算拒绝数与重试/未知计数。
  */
 import type { BudgetController } from './budget'
 import {
@@ -8,12 +14,20 @@ import {
   estimateRequestInputTokens,
   resolveRequestOutputLimit,
 } from './token-estimate'
+import {
+  isRetryRequestKind,
+  parseEvalRequestTrace,
+  retryKindFromTracedRequest,
+  type EvalRequestTrace,
+} from '../../../../apps/desktop/src/main/services/eval-request-trace'
 
 export interface BudgetGateRequestInfo {
   bodyText: string
   body: Record<string, unknown> | null
   /** 请求路径（用于识别 OpenAI/Anthropic 协议；缺失时按请求体形状推断）。 */
   path?: string
+  /** 评测运行时写入的请求来源追踪头（只包含 x-nioma-eval-*）。 */
+  traceHeaders?: Record<string, string>
 }
 
 export interface BudgetGateUsage {
@@ -35,6 +49,26 @@ export interface BudgetGateCompletionInfo {
   error?: string
 }
 
+export interface BudgetGateStats {
+  /** 通过预算闸门并实际转发到上游（或 Mock 响应）的请求数。 */
+  requestCount: number
+  /** 代理收到的全部请求数（含被拒绝、模型不一致、重试拒绝）。 */
+  receivedCount: number
+  /** 实际转发上游请求数（与 requestCount 一致，单独命名便于报告）。 */
+  upstreamRequestCount: number
+  blockedCount: number
+  retryRequestCount: number
+  retryBlockedCount: number
+  unknownRequestCount: number
+  modelMismatchCount: number
+  byRequestKind: Record<string, number>
+  byRetryKind: Record<string, number>
+  lastBlockReason?: string
+  lastSettlementStopReason?: string
+  lastTaskStopped?: string
+  estimateUnreliableCount: number
+}
+
 export interface BudgetGate {
   beforeRequest(info: BudgetGateRequestInfo): {
     allowed: boolean
@@ -42,15 +76,7 @@ export interface BudgetGate {
     reservationId?: string
   }
   onRequestComplete(info: BudgetGateCompletionInfo): void
-  stats(): {
-    requestCount: number
-    blockedCount: number
-    modelMismatchCount: number
-    lastBlockReason?: string
-    lastSettlementStopReason?: string
-    lastTaskStopped?: string
-    estimateUnreliableCount: number
-  }
+  stats(): BudgetGateStats
   outputTokenCap: number
 }
 
@@ -59,10 +85,12 @@ export function createBudgetGate(
   options: {
     taskId: string
     agentId?: string
-    ownership?: 'main' | 'parent' | 'child' | 'retry'
+    ownership?: 'main' | 'parent' | 'child' | 'retry' | 'unknown'
     maxOutputTokensPerRequest?: number
     /** 预检确定的模型 ID：实际请求体里的 model 必须与它完全一致，否则拒绝转发。 */
     expectedModelId?: string
+    /** 严格评测：要求每个请求都带可验证来源追踪头；缺失时标记 unknown 并拒绝转发。 */
+    requireRequestTrace?: boolean
   },
 ): BudgetGate {
   const configuredOutputCap =
@@ -74,8 +102,14 @@ export function createBudgetGate(
       ? Math.floor(configuredOutputCap)
       : DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST
   let requestCount = 0
+  let receivedCount = 0
   let blockedCount = 0
+  let retryRequestCount = 0
+  let retryBlockedCount = 0
+  let unknownRequestCount = 0
   let modelMismatchCount = 0
+  const byRequestKind: Record<string, number> = {}
+  const byRetryKind: Record<string, number> = {}
   let lastBlockReason: string | undefined
   let lastSettlementStopReason: string | undefined
   let lastTaskStopped: string | undefined
@@ -84,11 +118,53 @@ export function createBudgetGate(
   return {
     outputTokenCap,
     beforeRequest(info) {
+      receivedCount += 1
       const rejectBeforeUpstream = (reason: string): { allowed: boolean; reason: string } => {
         blockedCount += 1
         lastBlockReason = reason
         return { allowed: false, reason }
       }
+
+      const trace: EvalRequestTrace | null = parseEvalRequestTrace(info.traceHeaders)
+      let ownership: 'main' | 'parent' | 'child' | 'retry' | 'unknown' = options.ownership ?? 'main'
+      let agentId = options.agentId ?? 'main'
+      let requestKind = 'unknown'
+      let retryKind: string | undefined
+      let traceMissing = false
+
+      if (trace) {
+        requestKind = trace.kind
+        if (trace.agentId) agentId = trace.agentId
+        const detectedRetry = retryKindFromTracedRequest(trace)
+        if (isRetryRequestKind(trace.kind) || detectedRetry) {
+          retryKind = detectedRetry ?? 'unknown'
+          ownership = 'retry'
+          requestKind = retryKind
+        } else if (trace.ownership === 'child') {
+          ownership = 'child'
+        } else if (options.ownership !== 'parent' && options.ownership !== 'child') {
+          ownership = 'main'
+        }
+      } else if (options.requireRequestTrace) {
+        traceMissing = true
+        ownership = 'unknown'
+        requestKind = 'unknown'
+      }
+
+      byRequestKind[requestKind] = (byRequestKind[requestKind] ?? 0) + 1
+      if (requestKind === 'unknown' || ownership === 'unknown') unknownRequestCount += 1
+      if (retryKind) {
+        retryRequestCount += 1
+        byRetryKind[retryKind] = (byRetryKind[retryKind] ?? 0) + 1
+      }
+      const requestTraceIntent = trace?.intent
+
+      if (traceMissing) {
+        return rejectBeforeUpstream(
+          '请求缺少可验证的来源追踪标记（unknown）：严格评测无法确认它不是隐式重试，拒绝转发（上游请求数 0）',
+        )
+      }
+
       const expectedModelId = options.expectedModelId?.trim()
       if (expectedModelId) {
         const actualModel =
@@ -102,6 +178,17 @@ export function createBudgetGate(
           )
         }
       }
+
+      if (retryKind) {
+        // 重试请求必须真正消耗预算重试配额；maxRetries=0 时拒绝，且不计入普通 main 请求。
+        if (!budget.consumeRetry(options.taskId)) {
+          retryBlockedCount += 1
+          return rejectBeforeUpstream(
+            `重试请求被拒绝：类型=${retryKind}，任务 ${options.taskId} 重试配额已耗尽（maxRetries=${budget.limits.maxRetries ?? 0}）；严格评测禁止隐式自动重试（上游请求数 0）`,
+          )
+        }
+      }
+
       const estimate = estimateRequestInputTokens(info.body, info.bodyText, info.path)
       if (!estimate.reliable) estimateUnreliableCount += 1
       const outputLimit = resolveRequestOutputLimit(info.body, outputTokenCap, info.path)
@@ -115,12 +202,15 @@ export function createBudgetGate(
       }
       const decision = budget.reserveRequest({
         taskId: options.taskId,
-        agentId: options.agentId ?? 'main',
-        ownership: options.ownership ?? 'main',
+        agentId,
+        ownership,
         estimatedInputTokens: estimate.tokens,
         estimatedOutputTokens: outputLimit.tokens,
         reliable: estimate.reliable && outputLimit.valid,
         ...(estimate.reason ? { estimateReason: estimate.reason } : {}),
+        requestKind,
+        ...(retryKind ? { retryKind } : {}),
+        ...(requestTraceIntent ? { requestTraceIntent } : {}),
       })
       if (!decision.allowed) {
         blockedCount += 1
@@ -159,8 +249,15 @@ export function createBudgetGate(
     stats() {
       return {
         requestCount,
+        receivedCount,
+        upstreamRequestCount: requestCount,
         blockedCount,
+        retryRequestCount,
+        retryBlockedCount,
+        unknownRequestCount,
         modelMismatchCount,
+        byRequestKind: { ...byRequestKind },
+        byRetryKind: { ...byRetryKind },
         ...(lastBlockReason ? { lastBlockReason } : {}),
         ...(lastSettlementStopReason ? { lastSettlementStopReason } : {}),
         ...(lastTaskStopped ? { lastTaskStopped } : {}),
