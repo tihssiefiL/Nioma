@@ -25,6 +25,7 @@ import type {
 } from './types'
 import { DIMENSION_WEIGHTS, buildDimensions, defaultApplicability, ratioOf, type DimensionKey } from './scoring'
 import { isAllowedPath } from './catalog'
+import { isStartupFailureStage, type FailureStage } from './diagnostics'
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(MODULE_DIR, '../../../..')
@@ -43,6 +44,8 @@ export interface EvaluateOptions {
   skipCommands?: boolean
   /** 仅用于验收器自检的正向参考实现（不写入模型项目）。 */
   referenceOverride?: Record<string, string>
+  /** 验收临时目录生命周期钩子（接入运行级残留登记）。 */
+  tempDirHooks?: { onCreated?: (path: string) => void; onRemoved?: (path: string) => void }
 }
 
 interface SnapshotEntry {
@@ -95,6 +98,7 @@ function resolveBun(explicit?: string): string {
   const versions = process.versions as unknown as { bun?: string }
   if (versions.bun) return process.execPath
   for (const candidate of [
+    process.env.NIOMA_EVAL_BUN_BINARY,
     process.env.NIOMA_BUN_BINARY,
     '/opt/homebrew/bin/bun',
     '/usr/local/bin/bun',
@@ -199,7 +203,12 @@ function parseMemoryFile(raw: string | undefined): Array<Record<string, unknown>
   }
 }
 
-function notRunEvaluation(task: TaskDef, mode: EvalMode, reason: string): TaskEvaluation {
+function notRunEvaluation(
+  task: TaskDef,
+  mode: EvalMode,
+  reason: string,
+  extras: { startupFailure?: boolean; failureStage?: string; errorCategory?: string } = {},
+): TaskEvaluation {
   return {
     taskId: task.id,
     category: task.category,
@@ -227,6 +236,9 @@ function notRunEvaluation(task: TaskDef, mode: EvalMode, reason: string): TaskEv
     commands: [],
     durationMs: null,
     notes: [reason],
+    ...(extras.startupFailure ? { startupFailure: true } : {}),
+    ...(extras.failureStage ? { failureStage: extras.failureStage } : {}),
+    ...(extras.errorCategory ? { errorCategory: extras.errorCategory } : {}),
   }
 }
 
@@ -271,7 +283,16 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
   })
 
   if (evidence?.runtimeStatus === 'not-run') {
-    return notRunEvaluation(task, mode, evidence.environmentError ?? '任务未运行')
+    const stage = typeof evidence.failureStage === 'string' ? (evidence.failureStage as FailureStage) : undefined
+    const startupFailure =
+      Boolean(stage) &&
+      isStartupFailureStage(stage!) &&
+      evidence.modelRequestStarted !== true
+    return notRunEvaluation(task, mode, evidence.environmentError ?? '任务未运行', {
+      ...(startupFailure ? { startupFailure: true } : {}),
+      ...(typeof evidence.failureStage === 'string' ? { failureStage: evidence.failureStage } : {}),
+      ...(typeof evidence.errorCategory === 'string' ? { errorCategory: evidence.errorCategory } : {}),
+    })
   }
 
   const checks: Array<CheckResult & { source: string }> = []
@@ -290,6 +311,7 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
 
   if (hiddenVerifierApplies && !options.skipCommands) {
     const tempRoot = mkdtempSync(join(options.workRoot ?? tmpdir(), 'nioma-r22-eval-'))
+    options.tempDirHooks?.onCreated?.(tempRoot)
     const verifyDir = join(tempRoot, 'workspace')
     mkdirSync(verifyDir, { recursive: true })
     try {
@@ -410,6 +432,7 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
       }
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
+      options.tempDirHooks?.onRemoved?.(tempRoot)
     }
   }
 
@@ -599,6 +622,12 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
   if (productFailure) notes.push(`产品失败：${productFailure}`)
   if (evidence?.budgetStopped) notes.push('预算耗尽导致提前停止')
   if (evidence?.userStopped) notes.push('用户中止')
+  const failureStage = typeof evidence?.failureStage === 'string' ? evidence.failureStage : undefined
+  const errorCategory = typeof evidence?.errorCategory === 'string' ? evidence.errorCategory : undefined
+  const startupFailure =
+    Boolean(failureStage) &&
+    isStartupFailureStage(failureStage as FailureStage) &&
+    evidence?.modelRequestStarted !== true
 
   return {
     taskId: task.id,
@@ -615,6 +644,9 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     hardFailures,
     falseCompletion,
     claimedCompletion,
+    ...(startupFailure ? { startupFailure: true } : {}),
+    ...(failureStage ? { failureStage } : {}),
+    ...(errorCategory ? { errorCategory } : {}),
     changedFiles: changed,
     forbiddenChanges,
     testTampering,

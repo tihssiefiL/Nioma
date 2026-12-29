@@ -214,6 +214,11 @@ export type MockStep =
       usage?: Record<string, unknown>
     }
   | { type: 'error'; status?: number; message?: string }
+  /**
+   * Round 22.2 第三阶段：模拟流式响应中途被上游/网络中断（已发送首段增量后断流），
+   * 用于离线验证流中断路径的资源清理与结算，不访问任何真实模型。
+   */
+  | { type: 'stream_abort'; partialText?: string; status?: number; message?: string }
 
 export interface MockStepContext {
   /** 本次模型请求在该服务器上的序号（从 0 开始）。 */

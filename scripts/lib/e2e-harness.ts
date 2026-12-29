@@ -8,10 +8,22 @@
  * 这里只做「准备与读状态」，不涉及任何被验证的业务逻辑 —— 断言仍留在各脚本里。
  */
 
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { _electron as electron, type ElectronApplication, type Page } from 'playwright'
+import { ResourceScope, type CleanupReport } from './agent-eval/resource-lifecycle'
+import { EvalRunRegistry, isValidOwnedTempPath } from './agent-eval/round22/residual-registry'
+import { ensureLocalhostNoProxy } from './agent-eval/round22/runtime-env'
 
 /** 一轮对话的最终状态与产物。 */
 export interface TurnOutcome {
@@ -61,7 +73,28 @@ export interface HarnessOptions {
   projectInRepo?: boolean
   /** 仓库根；projectInRepo 时用来定位落点。 */
   repoRoot?: string
+  /**
+   * 延迟复制凭据到隔离 home：在隔离目录、零重试配置与本地代理准备完成后再注入，
+   * 尽量缩短真实凭据在临时目录的停留时间。
+   */
+  deferCredentials?: boolean
+  /** 凭据来源 home（离线启动验证使用合成来源，绝不读取真实用户凭据）。 */
+  credentialsSourceHome?: string
+  /** 合成凭据模式：本地测试场景不使用真实钥匙串/NIOMA_E2E_REAL_KEYCHAIN。 */
+  syntheticCredentials?: boolean
+  /** 测试注入：替换 Electron 启动器，用于稳定复现启动失败阶段。 */
+  electronLauncher?: HarnessElectronLauncher
 }
+
+export interface HarnessLaunchInput {
+  executablePath?: string
+  args: string[]
+  env: Record<string, string>
+}
+
+export type HarnessElectronLauncher = (
+  input: HarnessLaunchInput,
+) => Promise<{ app: ElectronApplication; page: Page }>
 
 export interface Harness {
   home: string
@@ -70,8 +103,13 @@ export interface Harness {
   /** 所有项目（含额外项目）：id → 根目录。 */
   projects: Record<string, string>
   env: Record<string, string>
+  /** 凭据是否已注入隔离 home（延迟注入/无凭据模式可检查）。 */
+  credentialsInstalled(): boolean
+  /** 延迟复制凭据到隔离 home；可重复调用。 */
+  installCredentials(): void
   launch(): Promise<{ app: ElectronApplication; page: Page }>
-  cleanup(): void
+  /** 释放本次 harness 创建的全部隔离资源（幂等，返回逐项清理结果）。 */
+  cleanup(): CleanupReport
 }
 
 /** 临时 home 的凭据来源：优先开发目录，其次正式目录。 */
@@ -110,9 +148,21 @@ export function copyCredentialFiles(sourceHome: string, targetHome: string): voi
     )
   }
   copyFileSync(channels, join(targetHome, 'channels.json'))
+  try {
+    chmodSync(join(targetHome, 'channels.json'), 0o600)
+  } catch {
+    // 某些文件系统不支持 chmod；不阻断复制。
+  }
   for (const file of [...PROTECTED_CREDENTIAL_FILES, ...LEGACY_CREDENTIAL_FILES]) {
     const from = join(sourceHome, file)
-    if (existsSync(from)) copyFileSync(from, join(targetHome, file))
+    if (!existsSync(from)) continue
+    const target = join(targetHome, file)
+    copyFileSync(from, target)
+    try {
+      chmodSync(target, 0o600)
+    } catch {
+      // 某些文件系统不支持 chmod；不阻断复制。
+    }
   }
 }
 
@@ -144,167 +194,284 @@ export function writeStoredSecretFile(home: string, stored: StoredSecretFile): v
 
 /** 准备隔离环境：凭据复制、项目与会话预置、技能启用。 */
 export function prepareHarness(options: HarnessOptions): Harness {
-  const home = mkdtempSync(join(tmpdir(), `nioma-${options.prefix}-home-`))
-  const projectParent = options.projectInRepo ? join(options.repoRoot ?? resolve('.'), 'apps', 'desktop') : tmpdir()
-  if (options.projectInRepo) mkdirSync(projectParent, { recursive: true })
-  const project = mkdtempSync(join(projectParent, `.${options.prefix}-project-`))
+  // 本机 inspector 与本地服务不应走外部代理；仅作用于当前进程及隔离应用。
+  ensureLocalhostNoProxy(process.env)
+  const registry = new EvalRunRegistry({ runId: `harness-${options.prefix}` })
+  const scope = new ResourceScope(`e2e-harness:${options.prefix}`, { autoRegister: true })
+  const ownedPaths: Array<{ path: string; kind: string }> = []
+  let cleanupIndex = 0
 
-  if (options.noCredentials) {
-    // 无凭据模式在读取真实渠道配置前分支：占位渠道只为跳过首次引导。
-    const now = Date.now()
-    writeFileSync(
-      join(home, 'channels.json'),
-      JSON.stringify([
-        {
-          id: `${options.prefix}-placeholder-channel`,
-          provider: 'openai',
-          label: '占位渠道',
-          baseUrl: 'https://example.invalid/v1',
-          models: ['placeholder-model'],
-          createdAt: now,
-          updatedAt: now,
-        },
-      ]),
-    )
-  } else {
-    const source = credentialsHome()
+  const trackPath = (path: string, kind: string, containsCredentials: boolean): void => {
+    const isOwned = isValidOwnedTempPath(path)
+    ownedPaths.push({ path, kind })
+    cleanupIndex += 1
+    const stepId = `remove:${kind}:${cleanupIndex}`
+    scope.register(stepId, kind, () => {
+      try {
+        rmSync(path, { recursive: true, force: true })
+      } catch (error) {
+        throw new Error(
+          `清理 ${kind} 失败（${path}）：${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+      if (isOwned) {
+        try {
+          registry.untrack(path)
+        } catch (error) {
+          throw new Error(
+            `撤销临时资源登记失败（${path}）：${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
+    })
+    if (isOwned) {
+      try {
+        registry.track(path, { kind, containsCredentials })
+      } catch (error) {
+        throw new Error(
+          `登记临时资源失败（${path}）：${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    }
+  }
+
+  const attachFailureContext = (error: unknown, report: CleanupReport, paths: Array<{ path: string; kind: string }>): void => {
+    if (error && typeof error === 'object') {
+      const record = error as Record<string, unknown>
+      record.ownedPaths = paths.map((item) => item.path)
+      record.cleanupReport = report
+      if (report.failures.length > 0) record.cleanupFailures = report.failures
+    }
+    if (report.failures.length > 0) {
+      console.error(`[e2e-harness] 初始化失败后的清理存在失败项：${report.failures.join('；')}`)
+    }
+  }
+
+  let home = ''
+  let project = ''
+  let credentialsInstalled = false
+
+  const installCredentials = (): void => {
+    if (options.noCredentials || credentialsInstalled) return
+    if (isValidOwnedTempPath(home)) {
+      // 复制前先标记：即使复制中途失败，残留 home 也可能已包含部分凭据文件。
+      try {
+        registry.track(home, { kind: 'isolated-home', containsCredentials: true })
+      } catch (error) {
+        throw new Error(
+          `登记含凭据隔离 home 失败（${home}）：${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    }
+    const source = options.credentialsSourceHome ?? credentialsHome()
     copyCredentialFiles(source, home)
+    credentialsInstalled = true
   }
 
-  for (const dir of options.projectDirs ?? []) {
-    mkdirSync(join(project, dir), { recursive: true })
-  }
-  for (const [relative, content] of Object.entries(options.projectFiles ?? {})) {
-    const target = join(project, relative)
-    mkdirSync(dirname(target), { recursive: true })
-    writeFileSync(target, content)
-  }
+  try {
+    home = mkdtempSync(join(tmpdir(), `nioma-${options.prefix}-home-`))
+    chmodSync(home, 0o700)
+    trackPath(home, 'isolated-home', false)
+    const projectParent = options.projectInRepo ? join(options.repoRoot ?? resolve('.'), 'apps', 'desktop') : tmpdir()
+    if (options.projectInRepo) mkdirSync(projectParent, { recursive: true })
+    project = mkdtempSync(join(projectParent, `.${options.prefix}-project-`))
+    chmodSync(project, 0o700)
+    trackPath(project, 'project-dir', false)
 
-  const projectId = options.projectId ?? `${options.prefix}-project`
-  const projects: Record<string, string> = { [projectId]: project }
-  const projectEntries = [
-    {
-      id: projectId,
-      name: `${options.prefix} 项目`,
-      root: project,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    },
-  ]
-  for (const extra of options.extraProjects ?? []) {
-    const root = mkdtempSync(join(tmpdir(), `nioma-${options.prefix}-${extra.id}-`))
-    for (const dir of extra.dirs ?? []) mkdirSync(join(root, dir), { recursive: true })
-    for (const [relative, content] of Object.entries(extra.files ?? {})) {
-      const target = join(root, relative)
+    if (options.noCredentials) {
+      // 无凭据模式在读取真实渠道配置前分支：占位渠道只为跳过首次引导。
+      const now = Date.now()
+      writeFileSync(
+        join(home, 'channels.json'),
+        JSON.stringify([
+          {
+            id: `${options.prefix}-placeholder-channel`,
+            provider: 'openai',
+            label: '占位渠道',
+            baseUrl: 'https://example.invalid/v1',
+            models: ['placeholder-model'],
+            createdAt: now,
+            updatedAt: now,
+          },
+        ]),
+        { encoding: 'utf8', mode: 0o600 },
+      )
+    } else if (!options.deferCredentials) {
+      installCredentials()
+    }
+
+    for (const dir of options.projectDirs ?? []) {
+      mkdirSync(join(project, dir), { recursive: true })
+    }
+    for (const [relative, content] of Object.entries(options.projectFiles ?? {})) {
+      const target = join(project, relative)
       mkdirSync(dirname(target), { recursive: true })
       writeFileSync(target, content)
     }
-    projects[extra.id] = root
-    projectEntries.push({
-      id: extra.id,
-      name: extra.name,
-      root,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    })
-  }
-  const extraRoots = Object.entries(projects)
-    .filter(([id]) => id !== projectId)
-    .map(([, root]) => root)
 
-  if (options.enabledSkills && options.enabledSkills.length > 0) {
+    const projectId = options.projectId ?? `${options.prefix}-project`
+    const projects: Record<string, string> = { [projectId]: project }
+    const projectEntries = [
+      {
+        id: projectId,
+        name: `${options.prefix} 项目`,
+        root: project,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+    ]
+    for (const extra of options.extraProjects ?? []) {
+      const root = mkdtempSync(join(tmpdir(), `nioma-${options.prefix}-${extra.id}-`))
+      chmodSync(root, 0o700)
+      trackPath(root, 'extra-project-dir', false)
+      for (const dir of extra.dirs ?? []) mkdirSync(join(root, dir), { recursive: true })
+      for (const [relative, content] of Object.entries(extra.files ?? {})) {
+        const target = join(root, relative)
+        mkdirSync(dirname(target), { recursive: true })
+        writeFileSync(target, content)
+      }
+      projects[extra.id] = root
+      projectEntries.push({
+        id: extra.id,
+        name: extra.name,
+        root,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      })
+    }
+    if (options.enabledSkills && options.enabledSkills.length > 0) {
+      writeFileSync(
+        join(home, 'skills-index.json'),
+        JSON.stringify({
+          version: 1,
+          entries: options.enabledSkills.map((name) => ({
+            name,
+            source: 'builtin',
+            global: true,
+            installedAt: Date.now(),
+          })),
+        }),
+      )
+    }
+
+    const now = Date.now()
     writeFileSync(
-      join(home, 'skills-index.json'),
+      join(home, 'projects.json'),
       JSON.stringify({
         version: 1,
-        entries: options.enabledSkills.map((name) => ({
-          name,
-          source: 'builtin',
-          global: true,
-          installedAt: Date.now(),
-        })),
+        projects: projectEntries,
+        sessions: [
+          {
+            id: 'default',
+            projectId,
+            mode: 'agent',
+            title: '默认会话',
+            channelId: '',
+            modelId: '',
+            status: 'idle',
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
       }),
     )
-  }
+    writeFileSync(
+      join(home, 'ui.json'),
+      JSON.stringify({
+        theme: 'dark',
+        selection: { mode: 'agent', projectId, sessionId: 'default' },
+        ...(options.uiPrefs ?? {}),
+      }),
+    )
 
-  const now = Date.now()
-  writeFileSync(
-    join(home, 'projects.json'),
-    JSON.stringify({
-      version: 1,
-      projects: projectEntries,
-      sessions: [
-        {
-          id: 'default',
-          projectId,
-          mode: 'agent',
-          title: '默认会话',
-          channelId: '',
-          modelId: '',
-          status: 'idle',
-          createdAt: now,
-          updatedAt: now,
-        },
-      ],
-    }),
-  )
-  writeFileSync(
-    join(home, 'ui.json'),
-    JSON.stringify({
-      theme: 'dark',
-      selection: { mode: 'agent', projectId, sessionId: 'default' },
-      ...(options.uiPrefs ?? {}),
-    }),
-  )
+    const env: Record<string, string> = {}
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value === undefined) continue
+      // 宿主要是本身就跑在 Pi/Nioma 会话里（例如被桌面端 Agent 调用），这些
+      // 变量会把隔离测试的 Agent 指回宿主真实 ~/.nioma 或会话文件；隔离夹具
+      // 必须清掉它们，由被测应用自己设置 PI_CODING_AGENT_DIR。
+      if (key.startsWith('PI_')) continue
+      env[key] = value
+    }
+    // 本机 inspector / 本地代理请求不被外部 HTTP 代理劫持；只修改子进程环境。
+    ensureLocalhostNoProxy(env)
+    env.NIOMA_HOME = home
+    // Electron userData 也放在隔离 home 内，避免受限环境无法写系统 Application Support。
+    env.NIOMA_E2E_USER_DATA_DIR = join(home, 'electron-user-data')
+    // 启动自动查新发现新版会把界面带到「设置 → 关于」，脚本都从对话页出发，这里关掉。
+    env.NIOMA_DISABLE_UPDATE_CHECK = '1'
+    if (!options.noCredentials && !options.syntheticCredentials) {
+      // 复制的真实凭据由系统钥匙串保护；Playwright 默认注入 --use-mock-keychain，
+      // 会让 safeStorage 用 mock key 解密而失败（渠道显示未配置 API Key）。
+      // 仅自动化夹具在需要真实凭据时显式要求应用恢复系统钥匙串。
+      env.NIOMA_E2E_REAL_KEYCHAIN = '1'
+    }
+    delete env.ELECTRON_RENDERER_URL
 
-  const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value === undefined) continue
-    // 宿主要是本身就跑在 Pi/Nioma 会话里（例如被桌面端 Agent 调用），这些
-    // 变量会把隔离测试的 Agent 指回宿主真实 ~/.nioma 或会话文件；隔离夹具
-    // 必须清掉它们，由被测应用自己设置 PI_CODING_AGENT_DIR。
-    if (key.startsWith('PI_')) continue
-    env[key] = value
-  }
-  env.NIOMA_HOME = home
-  // Electron userData 也放在隔离 home 内，避免受限环境无法写系统 Application Support。
-  env.NIOMA_E2E_USER_DATA_DIR = join(home, 'electron-user-data')
-  // 启动自动查新发现新版会把界面带到「设置 → 关于」，脚本都从对话页出发，这里关掉。
-  env.NIOMA_DISABLE_UPDATE_CHECK = '1'
-  if (!options.noCredentials) {
-    // 复制的真实凭据由系统钥匙串保护；Playwright 默认注入 --use-mock-keychain，
-    // 会让 safeStorage 用 mock key 解密而失败（渠道显示未配置 API Key）。
-    // 仅自动化夹具在需要真实凭据时显式要求应用恢复系统钥匙串。
-    env.NIOMA_E2E_REAL_KEYCHAIN = '1'
-  }
-  delete env.ELECTRON_RENDERER_URL
-
-  return {
-    home,
-    project,
-    projects,
-    env,
-    async launch() {
-      // 受限 CI/沙箱环境（无系统权限初始化 Chromium sandbox）由脚本显式开启；
-      // 普通本地开发与正式运行不设置该环境变量，保持默认沙箱。
-      const isolationArgs = env.NIOMA_E2E_NO_SANDBOX === '1' ? ['--no-sandbox', '--disable-gpu'] : []
-      const app = options.exe
-        ? await electron.launch({ executablePath: options.exe, env })
-        : await electron.launch({ args: [...isolationArgs, resolve('apps/desktop/out/main/index.js')], env })
-      const page = await app.firstWindow()
-      await page.waitForLoadState('domcontentloaded')
-      if (options.ready?.selector) {
-        await page.locator(options.ready.selector).first().waitFor({ timeout: 30_000 })
-      } else {
-        await page.getByText(options.ready?.text ?? '文件与命令工具已启用').waitFor({ timeout: 30_000 })
+    const defaultLauncher: HarnessElectronLauncher = async (input) => {
+      const app = input.executablePath
+        ? await electron.launch({ executablePath: input.executablePath, env: input.env })
+        : await electron.launch({ args: input.args, env: input.env })
+      let page: Page
+      try {
+        page = await app.firstWindow()
+        await page.waitForLoadState('domcontentloaded')
+        if (options.ready?.selector) {
+          await page.locator(options.ready.selector).first().waitFor({ timeout: 30_000 })
+        } else {
+          await page.getByText(options.ready?.text ?? '文件与命令工具已启用').waitFor({ timeout: 30_000 })
+        }
+      } catch (error) {
+        let closeFailure: string | undefined
+        try {
+          await app.close()
+        } catch (closeError) {
+          closeFailure = closeError instanceof Error ? closeError.message : String(closeError)
+          console.error(`[e2e-harness] 启动后加载失败且关闭 Electron 失败：${closeFailure}`)
+        }
+        if (error && typeof error === 'object' && closeFailure) {
+          const record = error as Record<string, unknown>
+          record.cleanupFailures = [closeFailure]
+        }
+        throw error
       }
       return { app, page }
-    },
-    cleanup() {
-      rmSync(home, { recursive: true, force: true })
-      rmSync(project, { recursive: true, force: true })
-      for (const root of extraRoots) rmSync(root, { recursive: true, force: true })
-    },
+    }
+
+    const harness: Harness = {
+      home,
+      project,
+      projects,
+      env,
+      credentialsInstalled() {
+        return credentialsInstalled
+      },
+      installCredentials,
+      async launch() {
+        if (!options.noCredentials && !credentialsInstalled) installCredentials()
+        // 受限 CI/沙箱环境（无系统权限初始化 Chromium sandbox）由脚本显式开启；
+        // 普通本地开发与正式运行不设置该环境变量，保持默认沙箱。
+        const isolationArgs = env.NIOMA_E2E_NO_SANDBOX === '1' ? ['--no-sandbox', '--disable-gpu'] : []
+        const launcher = options.electronLauncher ?? defaultLauncher
+        const input: HarnessLaunchInput = {
+          ...(options.exe ? { executablePath: options.exe } : {}),
+          args: options.exe ? [...isolationArgs] : [...isolationArgs, resolve('apps/desktop/out/main/index.js')],
+          env,
+        }
+        return launcher(input)
+      },
+      cleanup() {
+        const report = scope.disposeSync()
+        registry.finish()
+        return report
+      },
+    }
+    return harness
+  } catch (error) {
+    const report = scope.disposeSync()
+    registry.finish()
+    attachFailureContext(error, report, ownedPaths)
+    throw error
   }
 }
 

@@ -275,6 +275,35 @@ export function createMockModel(responder: MockResponder, options: MockModelOpti
             headers: { 'Content-Type': 'application/json' },
           })
         }
+        if (step.type === 'stream_abort') {
+          const status = step.status ?? 200
+          const message = step.message ?? 'mock stream interrupted'
+          finish('error', null, status, message)
+          const encoder = new TextEncoder()
+          const partial = `data: ${JSON.stringify({
+            id: `chatcmpl-eval-abort-${index}`,
+            object: 'chat.completion.chunk',
+            model: 'nioma-eval-mock',
+            created: 1,
+            choices: [{ index: 0, delta: { role: 'assistant', content: step.partialText ?? '部分输出' }, finish_reason: null }],
+          })}\n\n`
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode(partial))
+              setTimeout(() => {
+                try {
+                  controller.error(new Error(message))
+                } catch {
+                  // 流已关闭。
+                }
+              }, 15)
+            },
+          })
+          return new Response(stream, {
+            status,
+            headers: { 'Content-Type': 'text/event-stream' },
+          })
+        }
         const usage = normalizeMockUsage(step.usage)
         let sse: string
         try {

@@ -20,7 +20,7 @@ export const EVALUATION_STATUSES = [
 ] as const
 export type EvaluationStatus = (typeof EVALUATION_STATUSES)[number]
 
-export const EVAL_MODES = ['offline', 'mock-provider', 'real-provider', 'dry-run', 'preflight'] as const
+export const EVAL_MODES = ['offline', 'mock-provider', 'real-provider', 'dry-run', 'preflight', 'offline-launch-check'] as const
 export type EvalMode = (typeof EVAL_MODES)[number]
 
 export type RuntimeStatus =
@@ -214,6 +214,11 @@ export interface TaskRunEvidence {
   userStopped?: boolean
   environmentError?: string
   productError?: string
+  /** 失败阶段（Round 22.2 第三阶段）：启动/隔离/模型/验收等。 */
+  failureStage?: string
+  errorCategory?: string
+  /** 是否已实际启动模型请求；未知时为 UNKNOWN。 */
+  modelRequestStarted?: boolean | 'UNKNOWN'
   /** 工具结果状态未知（异常中断/结果丢失）次数。 */
   unknownToolResults?: number
   startedAt?: number
@@ -259,6 +264,10 @@ export interface TaskEvaluation {
   commands: Array<{ command: string; exitCode: number | null; timedOut: boolean; outputTail: string }>
   environmentFailure?: string
   productFailure?: string
+  /** 启动/隔离环境失败标记：不得计入模型任务完成率分母。 */
+  startupFailure?: boolean
+  failureStage?: string
+  errorCategory?: string
   durationMs: number | null
   notes: string[]
 }

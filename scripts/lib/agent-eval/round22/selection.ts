@@ -14,7 +14,7 @@ import { FIRST_BATCH_TASK_IDS, ROUND22_TASKS, firstBatchTasks, getTask } from '.
 
 export const REHEARSAL_TASK_IDS = ['A1', 'B1', 'C1', 'E1'] as const
 
-export type TaskSelectionSource = 'explicit-tasks' | 'first-batch' | 'rehearsal-tasks'
+export type TaskSelectionSource = 'explicit-tasks' | 'first-batch' | 'rehearsal-tasks' | 'launch-check-tasks'
 
 export interface TaskSelection {
   tasks: TaskDef[]
@@ -96,6 +96,14 @@ export function selectRound22Tasks(input: {
       tasks: REHEARSAL_TASK_IDS.map((id) => getTask(id)),
       taskIds: [...REHEARSAL_TASK_IDS],
       source: 'rehearsal-tasks',
+      errors: [],
+    }
+  }
+  if (input.mode === 'offline-launch-check') {
+    return {
+      tasks: [getTask('A1')],
+      taskIds: ['A1'],
+      source: 'launch-check-tasks',
       errors: [],
     }
   }

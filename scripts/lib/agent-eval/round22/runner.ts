@@ -10,9 +10,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Page } from 'playwright'
+import type { ElectronApplication, Page } from 'playwright'
 import type { MockResponder, MockStep } from '../types'
-import { prepareHarness, type Harness } from '../../e2e-harness'
+import { prepareHarness, type Harness, type HarnessOptions } from '../../e2e-harness'
 import { applyMockChannel, applyProxyChannel, bindEvalSessions, readAllSessions, readSessionEvents } from '../fixtures'
 import { createMockModel, type MockModelServer } from '../mock-model'
 import { createRecordingProxy, type RecordingProxy } from '../recording-proxy'
@@ -23,6 +23,10 @@ import { BudgetController, estimateCostCny, type PriceTable } from './budget'
 import { createBudgetGate, type BudgetGate } from './budget-gate'
 import type { MockModelOptions } from '../mock-model'
 import { isAllowedPath } from './catalog'
+import { ResourceScope, type CleanupReport } from '../resource-lifecycle'
+import { EvalRunRegistry } from './residual-registry'
+import { classifyExecutionError, isStartupFailureStage, type ErrorCategory, type FailureStage } from './diagnostics'
+import { resolveEvalBunExecutable } from './runtime-env'
 import { resolveEvalEndpointBaseUrl, type EvalTarget } from './target'
 import {
   STRICT_RETRY_ENV,
@@ -42,7 +46,7 @@ import type {
   TaskRunEvidence,
 } from './types'
 
-export type LiveMode = 'offline' | 'mock-provider' | 'real-provider'
+export type LiveMode = 'offline' | 'mock-provider' | 'real-provider' | 'offline-launch-check'
 
 const MOCK_USAGE = (index: number): Record<string, unknown> => {
   const prompt = 1200 + index * 300
@@ -127,6 +131,34 @@ export function createTaskMockResponder(task: TaskDef): MockResponder {
       { type: 'text', text: task.followUpPrompts?.length ? '已完成当前需求与追加/变更需求。' : '已完成。' },
       index,
     )
+  }
+}
+
+/**
+ * 离线启动验证的 A1 脚本：先 read 项目文件，再 write 目标文件，最后文本收尾。
+ * 用来证明完整闭环包含「工具读取项目 → 修改目标文件 → 独立验收」。
+ */
+export function createLaunchCheckMockResponder(task: TaskDef): MockResponder {
+  if (task.id !== 'A1') return createTaskMockResponder(task)
+  const reference = task.referenceFiles?.['src/discount.ts']
+  return (ctx): MockStep => {
+    const index = ctx.index
+    if (index === 0) {
+      return withUsage(
+        { type: 'tool_calls', calls: [{ name: 'read', arguments: { path: 'src/discount.ts' } }] },
+        index,
+      )
+    }
+    if (index === 1 && reference) {
+      return withUsage(
+        {
+          type: 'tool_calls',
+          calls: [{ name: 'write', arguments: { path: 'src/discount.ts', content: reference } }],
+        },
+        index,
+      )
+    }
+    return withUsage({ type: 'text', text: '已完成 A1 离线启动验证任务。' }, index)
   }
 }
 
@@ -324,6 +356,14 @@ export interface TaskExecutionOptions {
   mockServe?: MockModelOptions['serve']
   /** 统一的渠道 + 模型解析结果（真实模式必传；mock 模式用于显式绑定目标模型）。 */
   target?: EvalTarget
+  /** 离线启动验证/合成凭据来源 home（绝不指向真实用户 home 的复制）。 */
+  credentialsSourceHome?: string
+  /** 合成凭据模式：本地 Mock 上游，不要求系统真实钥匙串。 */
+  syntheticCredentials?: boolean
+  /** 测试注入 Electron 启动器，用于故障注入。 */
+  electronLauncher?: HarnessOptions['electronLauncher']
+  /** 测试注入独立验收器实现（用于验收器异常/清理回归）。 */
+  evaluateImpl?: typeof evaluateTask
 }
 
 export interface TaskExecutionResult {
@@ -342,6 +382,21 @@ export interface TaskExecutionResult {
     notes: string[]
     channelId?: string
     modelId?: string
+    /** 失败诊断摘要（Round 22.2 第三阶段）。 */
+    failure?: {
+      stage: FailureStage
+      category: ErrorCategory
+      summary: string
+      modelRequestStarted: boolean | 'UNKNOWN'
+      upstreamRequests: number | 'UNKNOWN'
+      realModelRequests: number | 'UNKNOWN'
+    }
+    /** 资源清理结果与残留（Round 22.2 第三阶段）。 */
+    lifecycle?: {
+      cleanup: CleanupReport
+      residualResources: string[]
+      residualContainsCredentials: boolean | 'UNKNOWN'
+    }
     /** 运行时零重试策略与实际请求统计（Round 22.2 第二阶段诊断）。 */
     requestStats?: {
       runtimeRetryPolicy: {
@@ -383,19 +438,36 @@ async function waitUntil(
   throw new Error(`等待超时：${label}（${timeoutMs}ms）`)
 }
 
+function mergeCleanupReports(scopeName: string, reports: CleanupReport[]): CleanupReport {
+  const list = reports.filter((report) => report && report.scope)
+  const steps = list.flatMap((report) => report.steps)
+  const failures = list.flatMap((report) => report.failures)
+  return {
+    scope: scopeName,
+    ok: list.length > 0 && list.every((report) => report.ok),
+    disposed: true,
+    startedAt: list.length > 0 ? Math.min(...list.map((item) => item.startedAt)) : Date.now(),
+    finishedAt: list.length > 0 ? Math.max(...list.map((item) => item.finishedAt)) : Date.now(),
+    steps,
+    failures,
+  }
+}
+
 export async function executeTask(task: TaskDef, options: TaskExecutionOptions): Promise<TaskExecutionResult> {
   const projectId = projectIdFor(task)
-  const harness = prepareHarness({
-    prefix: `r22-${task.id.toLowerCase()}-`,
-    noCredentials: options.mode !== 'real-provider',
-    projectFiles: task.initialFiles,
-    projectId,
-  })
   const startedAt = Date.now()
   const notes: string[] = []
+  const taskId = task.id
+  const runId = options.runId
+  const budgetTaskId = options.budgetTaskId ?? taskId
+  const outerScope = new ResourceScope(`round22-task:${taskId}`)
+  const runtimeScope = new ResourceScope(`round22-task-runtime:${taskId}`)
+  const registry = new EvalRunRegistry({ runId: `task-${taskId}-${Date.now()}` })
+
+  let harness: Harness | null = null
   let mock: MockModelServer | null = null
   let proxy: RecordingProxy | null = null
-  let app: Awaited<ReturnType<Harness['launch']>>['app'] | null = null
+  let app: ElectronApplication | null = null
   let page: Page | null = null
   let requestCount = 0
   let modelCallsBlocked = 0
@@ -403,14 +475,19 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
   let runtimeStatus: TaskRunEvidence['runtimeStatus'] = 'completed'
   let environmentError: string | undefined
   let caughtExecutionError = false
-  const taskId = task.id
-  const runId = options.runId
-  const budgetTaskId = options.budgetTaskId ?? taskId
+  let failureStage: FailureStage | undefined
+  let errorCategory: ErrorCategory | undefined
+  let failureSummary: string | undefined
+  let originalFailure: unknown
+  let currentStage: FailureStage = 'isolation-init'
   let budgetGate: BudgetGate | null = null
   let outputTokenCap = options.budget?.limits.maxOutputTokensPerRequest ?? options.maxOutputTokensPerRequest ?? 4096
   let activeChannelId: string | undefined
   let activeModelId: string | undefined
   let runtimeRetryPolicy: LoadedRetryPolicy | undefined
+  let harnessHadCredentials = false
+  const extraCleanupReports: CleanupReport[] = []
+  const extraResidualPaths = new Set<string>()
 
   const beforeModelRequest = (
     info: { bodyText: string; body: Record<string, unknown> | null; path?: string },
@@ -421,7 +498,110 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     budgetGate?.onRequestComplete(info)
   }
 
+  const registerRuntimeStop = (id: string, kind: string, stop: () => void): void => {
+    runtimeScope.register(id, kind, stop)
+  }
+
+  const closeElectron = async (): Promise<void> => {
+    const current = app
+    if (!current) return
+    app = null
+    try {
+      await proxy?.waitForIdle?.(3000)
+      await mock?.waitForIdle?.(1000)
+    } catch {
+      // 等待结算超时/失败不阻止关闭；后续 stop 仍会触发取消结算。
+    }
+    const proc = current.process()
+    const exited = (): boolean => Boolean(proc && (proc.exitCode !== null || proc.signalCode !== null))
+    if (!exited()) {
+      try {
+        await current.close()
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!exited()) {
+          try {
+            proc?.kill('SIGKILL')
+          } catch {
+            // 进程可能已经退出。
+          }
+          throw new Error(`关闭 Electron 失败：${message}`)
+        }
+      }
+    }
+    try {
+      await proxy?.waitForIdle?.(2000)
+      await mock?.waitForIdle?.(1000)
+    } catch {
+      // 关闭应用后等待取消结算完成。
+    }
+  }
+
+  const classifyAndRecordFailure = (error: unknown, stageHint: FailureStage): void => {
+    caughtExecutionError = true
+    originalFailure = error
+    if (error && typeof error === 'object') {
+      const record = error as { cleanupReport?: CleanupReport; ownedPaths?: unknown }
+      if (record.cleanupReport && !record.cleanupReport.ok) {
+        extraCleanupReports.push(record.cleanupReport)
+        notes.push(`初始化阶段清理失败：${record.cleanupReport.failures.join('；')}`)
+      }
+      if (Array.isArray(record.ownedPaths)) {
+        for (const path of record.ownedPaths) {
+          if (typeof path === 'string' && existsSync(path)) extraResidualPaths.add(path)
+        }
+      }
+    }
+    const classification = classifyExecutionError(error, stageHint)
+    failureStage = classification.stage
+    errorCategory = classification.category
+    failureSummary = classification.summary
+    const message = classification.summary
+    notes.push(`执行异常：${message}`)
+    if (message.includes('端口监听失败') || message.includes('不支持 Bun.serve')) {
+      environmentError = `本机端口监听失败：${message}`
+      runtimeStatus = 'failed'
+    } else if (
+      message.includes('EVAL_RETRY_POLICY_MISMATCH') ||
+      message.includes('隔离评测零重试策略校验失败')
+    ) {
+      environmentError = message
+      runtimeStatus = 'blocked'
+    } else if (options.budget?.stopped && !options.budget.userStopped) {
+      runtimeStatus = 'budget-exhausted'
+    } else if (classification.stage === 'task-timeout') {
+      runtimeStatus = 'timeout'
+    } else if (classification.stage === 'task-cancelled' || finalState === 'stopped') {
+      runtimeStatus = 'cancelled'
+    } else if (isStartupFailureStage(classification.stage)) {
+      environmentError = `启动环境失败（${classification.stage}/${classification.category}）：${message}`
+      runtimeStatus = 'blocked'
+    } else {
+      runtimeStatus = 'interrupted'
+    }
+  }
+
   try {
+    currentStage = 'isolation-init'
+    const needsCredentials = options.mode === 'real-provider' || options.mode === 'offline-launch-check'
+    harness = prepareHarness({
+      prefix: `r22-${task.id.toLowerCase()}-`,
+      noCredentials: !needsCredentials,
+      deferCredentials: needsCredentials,
+      ...(needsCredentials && options.credentialsSourceHome
+        ? { credentialsSourceHome: options.credentialsSourceHome }
+        : {}),
+      ...(options.mode === 'offline-launch-check' || options.syntheticCredentials ? { syntheticCredentials: true } : {}),
+      projectFiles: task.initialFiles,
+      projectId,
+      ...(options.electronLauncher ? { electronLauncher: options.electronLauncher } : {}),
+    })
+    const harnessRef = harness
+    outerScope.register('harness.cleanup', 'isolated-tempdirs', () => {
+      const report = harnessRef.cleanup()
+      if (!report.ok) throw new Error(report.failures.join('；'))
+    })
+
     seedTaskHome(task, harness.home, projectId)
 
     // Round 22.2：在启动 Electron / Pi SettingsManager 创建之前写入隔离 home 的
@@ -461,7 +641,58 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
         onRequestComplete: completeModelRequest,
         outputTokenCap,
       })
+      const proxyRef = proxy
+      registerRuntimeStop('proxy.stop', 'recording-proxy', () => proxyRef.stop())
+      // 尽量延迟真实凭据进入隔离 home：网络资源与策略校验完成后再复制。
+      currentStage = 'credential-copy'
+      harness.installCredentials()
+      currentStage = 'isolation-init'
       // 隔离 home 只保留目标渠道，baseUrl 指向录制代理，models 只保留目标模型。
+      const applied = applyProxyChannel(harness.home, proxy.baseUrl, {
+        channelId: target.channelId,
+        modelId: target.modelId,
+      })
+      if (applied.channelId !== target.channelId || applied.modelId !== target.modelId) {
+        throw new Error('隔离 home 渠道/模型与统一解析结果不一致，拒绝执行')
+      }
+      const bound = bindEvalSessions(harness.home, { channelId: target.channelId, modelId: target.modelId })
+      if (bound === 0) throw new Error('隔离 home 会话绑定失败：未找到可绑定的会话')
+      activeChannelId = target.channelId
+      activeModelId = target.modelId
+    } else if (options.mode === 'offline-launch-check') {
+      // 离线启动验证：与真实链路相同的隔离 home / 渠道解析 / 录制代理 / Pi SDK /
+      // 零重试策略 / Agent 执行 / 独立验收，仅把最终上游替换成本机 Mock Provider。
+      const target = options.target
+      if (!target) throw new Error('离线启动验证缺少统一的渠道/模型解析结果，拒绝执行')
+      budgetGate = options.budget
+        ? createBudgetGate(options.budget, {
+            taskId: budgetTaskId,
+            expectedModelId: target.modelId,
+            requireRequestTrace: true,
+            ...(options.maxOutputTokensPerRequest
+              ? { maxOutputTokensPerRequest: options.maxOutputTokensPerRequest }
+              : {}),
+          })
+        : null
+      outputTokenCap = budgetGate?.outputTokenCap ?? options.maxOutputTokensPerRequest ?? 4096
+      const responder =
+        (options.budget
+          ? options.responderFactory?.(options.budget, taskId)
+          : options.responderFactory?.(undefined as unknown as BudgetController, taskId)) ??
+        createLaunchCheckMockResponder(task)
+      mock = createMockModel(responder)
+      const mockRef = mock
+      registerRuntimeStop('mock.stop', 'mock-provider', () => mockRef.stop())
+      proxy = createRecordingProxy(`${mock.url.replace(/\/+$/, '')}/v1`, {
+        beforeRequest: (info) => beforeModelRequest(info),
+        onRequestComplete: completeModelRequest,
+        outputTokenCap,
+      })
+      const proxyRef = proxy
+      registerRuntimeStop('proxy.stop', 'recording-proxy', () => proxyRef.stop())
+      currentStage = 'credential-copy'
+      harness.installCredentials()
+      currentStage = 'isolation-init'
       const applied = applyProxyChannel(harness.home, proxy.baseUrl, {
         channelId: target.channelId,
         modelId: target.modelId,
@@ -486,12 +717,17 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
         : null
       outputTokenCap = budgetGate?.outputTokenCap ?? options.maxOutputTokensPerRequest ?? 4096
       const responder =
-        options.responderFactory?.(options.budget!, taskId) ?? createTaskMockResponder(task)
+        (options.budget
+          ? options.responderFactory?.(options.budget, taskId)
+          : options.responderFactory?.(undefined as unknown as BudgetController, taskId)) ??
+        createTaskMockResponder(task)
       mock = createMockModel(responder, {
         beforeRequest: (info) => beforeModelRequest(info),
         onRequestComplete: completeModelRequest,
         ...(options.mockServe ? { serve: options.mockServe } : {}),
       })
+      const mockRef = mock
+      registerRuntimeStop('mock.stop', 'mock-provider', () => mockRef.stop())
       const applied = applyMockChannel(harness.home, mock.url, options.model, {
         ...(options.target ? { channelId: options.target.channelId } : {}),
       })
@@ -499,18 +735,24 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       activeModelId = options.model ?? applied.model
       bindEvalSessions(harness.home, { channelId: applied.channelId, modelId: activeModelId })
     }
+    harnessHadCredentials = harness.credentialsInstalled()
 
+    currentStage = 'electron-launch'
     const launched = await harness.launch()
     app = launched.app
     page = launched.page
+    runtimeScope.register('electron.close', 'electron', closeElectron)
+    currentStage = 'page-load'
     page.setDefaultTimeout(20_000)
     await setSessionAutoMode(page, 'default')
 
     if (options.onReady) {
+      currentStage = 'task-setup'
       await options.onReady({ harness, page, app, mock, proxy })
     }
 
     if (!options.skipPrompts) {
+      currentStage = 'model-request'
       const turns = taskTurns(task)
       for (let index = 0; index < turns.length; index += 1) {
         const turn = turns[index]!
@@ -549,56 +791,26 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       }
     }
   } catch (error) {
-    caughtExecutionError = true
-    const message = error instanceof Error ? error.message : String(error)
-    notes.push(`执行异常：${message}`)
-    if (message.includes('端口监听失败') || message.includes('不支持 Bun.serve')) {
-      environmentError = `本机端口监听失败：${message}`
-      runtimeStatus = 'failed'
-    } else if (
-      message.includes('EVAL_RETRY_POLICY_MISMATCH') ||
-      message.includes('隔离评测零重试策略校验失败')
-    ) {
-      environmentError = message
-      runtimeStatus = 'blocked'
-    } else if (options.budget?.stopped && !options.budget.userStopped) {
-      runtimeStatus = 'budget-exhausted'
-    } else if (message.includes('等待超时') || error instanceof Error && error.name === 'TimeoutError') {
-      runtimeStatus = 'timeout'
-    } else if (finalState === 'stopped') {
-      runtimeStatus = 'cancelled'
-    } else {
-      runtimeStatus = 'interrupted'
-    }
+    classifyAndRecordFailure(error, currentStage)
   }
 
-  // 在关闭应用前等待流式响应结束，确保最后一次结算落在本次任务账本内。
-  try {
-    await proxy?.waitForIdle?.(3000)
-    await mock?.waitForIdle?.(1000)
-  } catch {
-    // 忽略等待失败，后续 stop 仍会触发取消结算。
-  }
+  // 先释放 Electron / 本地代理 / Mock 端口，保证取消结算完成；隔离目录保留到独立验收之后。
+  const runtimeCleanup = await runtimeScope.dispose()
+  if (harness) harnessHadCredentials = harness.credentialsInstalled()
 
-  try {
-    await app?.close()
-  } catch {
-    // 进程可能已经异常退出。
-  }
-  try {
-    await proxy?.waitForIdle?.(2000)
-    await mock?.waitForIdle?.(1000)
-  } catch {
-    // 关闭应用后等待取消结算完成。
-  }
-
-  const finishedAt = Date.now()
-  const gateStats = budgetGate?.stats() ?? null
+  let gateStats = budgetGate?.stats() ?? null
   if (gateStats) {
     requestCount = gateStats.requestCount
     modelCallsBlocked = gateStats.blockedCount
   }
-  const runtimeDiag = readRuntimeRetryDiagnostics(harness.home)
+  const mockRequests = mock?.requests ?? []
+  const proxyRequests = proxy?.requests ?? []
+  const receivedRequests = gateStats?.receivedCount ?? (mockRequests.length > 0 ? mockRequests.length : 'UNKNOWN')
+  const upstreamRequests = gateStats?.upstreamRequestCount ?? (mockRequests.length > 0 ? mockRequests.length : 'UNKNOWN')
+  const modelRequestStarted: boolean | 'UNKNOWN' =
+    typeof receivedRequests === 'number' ? receivedRequests > 0 : 'UNKNOWN'
+
+  const runtimeDiag = harness ? readRuntimeRetryDiagnostics(harness.home) : null
   const runtimeVerified =
     Boolean(runtimeDiag) &&
     runtimeDiag?.strict === true &&
@@ -607,18 +819,18 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     runtimeDiag?.loaded?.maxRetries === 0 &&
     runtimeDiag?.loaded?.providerMaxRetries === 0 &&
     runtimeDiag?.cacheWarmingMode === 'off'
-  if (
-    !options.skipPrompts &&
-    !environmentError &&
-    !runtimeVerified &&
-    runtimeRetryPolicy
-  ) {
+  if (!options.skipPrompts && !environmentError && !runtimeVerified && runtimeRetryPolicy) {
     const detail = runtimeDiag
       ? `运行时实际加载策略与预检不一致：enabled=${String(runtimeDiag.loaded?.enabled)} maxRetries=${String(runtimeDiag.loaded?.maxRetries)} provider.maxRetries=${String(runtimeDiag.loaded?.providerMaxRetries)}${runtimeDiag.refusal ? `（${runtimeDiag.refusal}）` : ''}`
       : '运行时未写入 Pi SettingsManager 实际加载策略诊断（无法确认零重试已生效）'
     notes.push(`运行时零重试校验失败：${detail}`)
     environmentError = `运行时零重试校验失败：${detail}`
     runtimeStatus = 'blocked'
+    if (!failureStage) {
+      failureStage = 'isolation-init'
+      errorCategory = 'isolation-init'
+      failureSummary = detail
+    }
   }
   if (
     !caughtExecutionError &&
@@ -632,8 +844,8 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     else runtimeStatus = 'interrupted'
   }
 
-  const session = readSessionEvents(harness.home, 'default')
-  const allSessions = readAllSessions(harness.home)
+  const session = harness ? readSessionEvents(harness.home, 'default') : { turns: [], interactions: [] }
+  const allSessions = harness ? readAllSessions(harness.home) : { turns: [] }
   const turns = session.turns.length > 0 ? session.turns : allSessions.turns
   const primaryTurns = turns.filter((turn) => turn.sessionId === 'default')
   const relevantTurns = primaryTurns.length > 0 ? primaryTurns : turns
@@ -657,19 +869,28 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       runtimeStatus === 'cancelled'
     ) {
       runtimeStatus = 'budget-exhausted'
+      if (!failureStage) {
+        failureStage = 'model-request'
+        errorCategory = 'model-provider'
+        failureSummary = options.budget.stopReason ?? '预算耗尽停止'
+      }
     }
   }
   if (options.budget?.userStopped && runtimeStatus === 'completed') {
     runtimeStatus = 'cancelled'
+    if (!failureStage) {
+      failureStage = 'task-cancelled'
+      errorCategory = 'cancelled'
+      failureSummary = '用户取消任务'
+    }
   }
-  const homeFiles = collectHomeFiles(harness.home)
+  const homeFiles = harness ? collectHomeFiles(harness.home) : {}
   let usageRecords: ModelUsageRecord[] = []
   if (options.budget) {
     const settledRecords = options.budget.recordsForTask(budgetTaskId)
     if (settledRecords.length > 0) {
       usageRecords = settledRecords
     } else {
-      // 未捕获到请求级结算（例如旧路径/无请求）时，回退到会话轮次 usage，并按唯一 id 入账。
       usageRecords = buildUsageRecords(
         relevantTurns.map((turn) => ({ id: turn.id, usage: turn.usage, startedAt: turn.startedAt, sessionId: turn.sessionId })),
         taskId,
@@ -691,8 +912,10 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     notes.push(`预算在任务结束后触发停止：${options.budget.stopReason ?? ''}`)
   }
   const allSteps = relevantTurns.flatMap((turn) => turn.steps)
-  const childDeliveries = mapChildDeliveries(task, harness.home, harness.project, task.prompt)
-
+  const childDeliveries = harness
+    ? mapChildDeliveries(task, harness.home, harness.project, task.prompt)
+    : []
+  const workspaceDir = harness?.project ?? ''
   const evidence: TaskRunEvidence = {
     taskId,
     mode: options.mode as EvalMode,
@@ -705,7 +928,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       ...(step.output !== undefined ? { output: step.output } : {}),
       ...(step.status === 'error' ? { error: true } : {}),
     })),
-    requestBodies: (mock?.requests ?? proxy?.requests ?? []).map((item) => item.bodyText),
+    requestBodies: (mockRequests.length > 0 ? mockRequests : proxyRequests).map((item) => item.bodyText),
     usage: usageRecords,
     childDeliveries,
     memoryItems: parseMemoryItems(homeFiles),
@@ -713,34 +936,129 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     ...(runtimeStatus === 'budget-exhausted' || options.budget?.stopped ? { budgetStopped: true } : {}),
     ...(finalState === 'stopped' ? { userStopped: true } : {}),
     ...(environmentError ? { environmentError } : {}),
+    ...(failureStage ? { failureStage } : {}),
+    ...(errorCategory ? { errorCategory } : {}),
+    modelRequestStarted,
     startedAt,
-    finishedAt,
+    finishedAt: Date.now(),
     notes,
   }
 
   let evaluation: TaskEvaluation | null = null
   if (!options.skipEvaluation) {
-    evaluation = await evaluateTask(task, {
-      workspaceDir: harness.project,
-      evidence,
-      mode: options.mode,
-      ...(options.skipCommands ? { skipCommands: true } : {}),
-    })
+    try {
+      const evaluator = options.evaluateImpl ?? evaluateTask
+      evaluation = await evaluator(task, {
+        workspaceDir,
+        evidence,
+        mode: options.mode,
+        ...(options.skipCommands ? { skipCommands: true } : {}),
+        bunExecutable: resolveEvalBunExecutable(),
+        tempDirHooks: {
+          onCreated: (path) => {
+            try {
+              registry.track(path, { kind: 'evaluation-temp-dir' })
+            } catch (error) {
+              notes.push(`验收临时目录登记失败：${error instanceof Error ? error.message : String(error)}`)
+            }
+          },
+          onRemoved: (path) => {
+            try {
+              registry.untrack(path)
+            } catch {
+              // 残留登记会在运行结束时检查/保留。
+            }
+          },
+        },
+      })
+    } catch (error) {
+      caughtExecutionError = true
+      originalFailure = error
+      const classification = classifyExecutionError(error, 'evaluation')
+      failureStage = 'evaluation'
+      errorCategory = 'evaluator'
+      failureSummary = classification.summary
+      environmentError = `独立验收器异常：${classification.summary}`
+      runtimeStatus = runtimeStatus === 'completed' ? 'blocked' : runtimeStatus
+      notes.push(`验收器异常：${classification.summary}`)
+      try {
+        evaluation = await evaluateTask(task, {
+          workspaceDir: '',
+          initialFiles: task.initialFiles,
+          mode: options.mode,
+          skipCommands: true,
+          evidence: {
+            ...evidence,
+            runtimeStatus: 'not-run',
+            environmentError,
+            failureStage: 'evaluation',
+            errorCategory: 'evaluator',
+            modelRequestStarted,
+          },
+        })
+      } catch {
+        evaluation = null
+      }
+    }
   }
+
+  const harnessOwnedPaths = harness ? [harness.home, harness.project] : []
+  const harnessCleanup = await outerScope.dispose()
+  registry.finish()
+  const cleanupReport = mergeCleanupReports(`round22-task:${taskId}`, [
+    runtimeCleanup,
+    harnessCleanup,
+    ...extraCleanupReports,
+  ])
+  if (!cleanupReport.ok) {
+    for (const failure of cleanupReport.failures) {
+      notes.push(`清理失败：${failure}`)
+      console.error(`[round22] 任务 ${taskId} 清理失败：${failure}`)
+    }
+  }
+  const registryEntries = registry.list()
+  const residualCandidates = [
+    ...new Set([...harnessOwnedPaths, ...extraResidualPaths, ...registryEntries.map((entry) => entry.path)]),
+  ]
+  const residualResources = residualCandidates.filter((path) => existsSync(path))
+  const credentialEntryResidual =
+    (harness && harnessHadCredentials && residualResources.includes(harness.home)) ||
+    registryEntries.some(
+      (entry) => entry.containsCredentials && residualResources.includes(entry.path),
+    )
+  const residualContainsCredentials: boolean | 'UNKNOWN' =
+    residualResources.length === 0 ? false : credentialEntryResidual ? true : 'UNKNOWN'
 
   const metadata = {
     taskId,
     mode: options.mode,
     projectId,
-    home: harness.home,
-    projectDir: harness.project,
+    home: harness?.home ?? '',
+    projectDir: harness?.project ?? '',
     requestCount,
     modelCallsBlocked,
     finalState,
-    durationMs: finishedAt - startedAt,
+    durationMs: Date.now() - startedAt,
     notes,
     ...(activeChannelId ? { channelId: activeChannelId } : {}),
     ...(activeModelId ? { modelId: activeModelId } : {}),
+    ...(failureStage
+      ? {
+          failure: {
+            stage: failureStage,
+            category: errorCategory ?? 'unknown',
+            summary: failureSummary ?? environmentError ?? '未知错误',
+            modelRequestStarted,
+            upstreamRequests,
+            realModelRequests: options.mode === 'real-provider' ? receivedRequests : 0,
+          },
+        }
+      : {}),
+    lifecycle: {
+      cleanup: cleanupReport,
+      residualResources,
+      residualContainsCredentials,
+    },
     requestStats: {
       runtimeRetryPolicy: runtimeRetryPolicy
         ? {
@@ -767,19 +1085,6 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     },
   }
 
-  // 清理前把需要保留的上下文证据已经取到内存；随后释放隔离目录。
-  try {
-    harness.cleanup()
-  } catch {
-    // 忽略清理失败，避免掩盖评测结果。
-  }
-  try {
-    mock?.stop()
-    proxy?.stop()
-  } catch {
-    // ignore
-  }
-
   return { evaluation, evidence, metadata }
 }
 
@@ -791,12 +1096,16 @@ export interface BatchOptions {
   budget: BudgetController
   model?: string
   target?: EvalTarget
+  credentialsSourceHome?: string
+  syntheticCredentials?: boolean
+  electronLauncher?: HarnessOptions['electronLauncher']
+  evaluateImpl?: typeof evaluateTask
   logger?: (line: string) => void
 }
 
 export async function runTaskBatch(options: BatchOptions): Promise<TaskExecutionResult[]> {
-  if (options.mode === 'real-provider' && !options.target) {
-    throw new Error('真实模式批任务缺少统一的渠道/模型解析结果，拒绝执行')
+  if ((options.mode === 'real-provider' || options.mode === 'offline-launch-check') && !options.target) {
+    throw new Error(`${options.mode === 'real-provider' ? '真实模式' : '离线启动验证'}批任务缺少统一的渠道/模型解析结果，拒绝执行`)
   }
   const results: TaskExecutionResult[] = []
   for (let repeat = 0; repeat < options.repeats; repeat += 1) {
@@ -846,30 +1155,53 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
       try {
         // 探针型上下文任务（E4/E5）不启动 Electron，直接在独立临时项目运行产品夹具探针。
         if (task.contextSpec?.probe) {
+          const probeRegistry = new EvalRunRegistry({ runId: `probe-${task.id}-${Date.now()}` })
           const root = mkdtempSync(join(tmpdir(), `nioma-r22-probe-${task.id.toLowerCase()}-`))
-          const workspaceDir = join(root, 'workspace')
-          mkdirSync(workspaceDir, { recursive: true })
-          for (const [rel, content] of Object.entries(task.initialFiles)) {
-            const target = join(workspaceDir, rel)
-            mkdirSync(join(target, '..'), { recursive: true })
-            writeFileSync(target, content, 'utf8')
+          let probeCleanupError: string | undefined
+          let evidence!: TaskRunEvidence
+          let evaluation!: TaskEvaluation
+          try {
+            probeRegistry.track(root, { kind: 'probe-temp-dir' })
+            const workspaceDir = join(root, 'workspace')
+            mkdirSync(workspaceDir, { recursive: true })
+            for (const [rel, content] of Object.entries(task.initialFiles)) {
+              const target = join(workspaceDir, rel)
+              mkdirSync(join(target, '..'), { recursive: true })
+              writeFileSync(target, content, 'utf8')
+            }
+            evidence = {
+              taskId: task.id,
+              mode: options.mode as EvalMode,
+              runtimeStatus: 'completed',
+              finalText: '',
+              toolCalls: [],
+              requestBodies: [],
+              usage: [],
+              childDeliveries: [],
+            }
+            evaluation = await evaluateTask(task, {
+              workspaceDir,
+              evidence,
+              mode: options.mode,
+              bunExecutable: resolveEvalBunExecutable(),
+              tempDirHooks: {
+                onCreated: (path) => probeRegistry.track(path, { kind: 'evaluation-temp-dir' }),
+                onRemoved: (path) => probeRegistry.untrack(path),
+              },
+            })
+          } finally {
+            try {
+              rmSync(root, { recursive: true, force: true })
+              probeRegistry.untrack(root)
+            } catch (error) {
+              probeCleanupError = error instanceof Error ? error.message : String(error)
+              console.error(`[round22] 探针临时目录清理失败：${probeCleanupError}`)
+            }
+            probeRegistry.finish()
           }
-          const evidence: TaskRunEvidence = {
-            taskId: task.id,
-            mode: options.mode as EvalMode,
-            runtimeStatus: 'completed',
-            finalText: '',
-            toolCalls: [],
-            requestBodies: [],
-            usage: [],
-            childDeliveries: [],
+          if (probeCleanupError) {
+            throw new Error(`探针临时目录清理失败：${probeCleanupError}`)
           }
-          const evaluation = await evaluateTask(task, {
-            workspaceDir,
-            evidence,
-            mode: options.mode,
-          })
-          rmSync(root, { recursive: true, force: true })
           options.logger?.(`[round22] ${task.id}（确定性探针）→ ${evaluation.status} / ${evaluation.score}`)
           results.push({
             evaluation,
@@ -898,6 +1230,10 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
           ...(runId ? { runId } : {}),
           ...(options.model ? { model: options.model } : {}),
           ...(options.target ? { target: options.target } : {}),
+          ...(options.credentialsSourceHome ? { credentialsSourceHome: options.credentialsSourceHome } : {}),
+          ...(options.syntheticCredentials ? { syntheticCredentials: true } : {}),
+          ...(options.electronLauncher ? { electronLauncher: options.electronLauncher } : {}),
+          ...(options.evaluateImpl ? { evaluateImpl: options.evaluateImpl } : {}),
         })
         options.logger?.(
           `[round22] ${task.id} → ${result.evaluation?.status ?? 'no-eval'} / 得分 ${result.evaluation?.score ?? '-'} / 请求 ${result.metadata.requestCount}`,

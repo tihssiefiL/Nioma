@@ -235,13 +235,24 @@ export function buildRuntimeRetryPreflightEvidence(): {
         ? `真实 Pi SettingsManager 加载：${describeStrictRetryPolicy(policy)}；SDK 默认 enabled=${defaultRetry.enabled}/maxRetries=${defaultRetry.maxRetries} 已被隔离配置覆盖`
         : `运行时重试策略不是零重试：${verification.issues.join('；')}`,
     }
-    return result
-  } finally {
     try {
       rmSync(root, { recursive: true, force: true })
-    } catch {
-      // ignore
+    } catch (error) {
+      result.ok = false
+      result.issues.push(
+        `预检临时目录清理失败（${root}）：${error instanceof Error ? error.message : String(error)}`,
+      )
     }
+    return result
+  } catch (error) {
+    try {
+      rmSync(root, { recursive: true, force: true })
+    } catch (cleanupError) {
+      console.error(
+        `[runtime-retry] 预检异常后的临时目录清理失败（${root}）：${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+      )
+    }
+    throw error
   }
 }
 

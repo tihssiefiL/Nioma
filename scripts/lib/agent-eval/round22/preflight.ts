@@ -329,8 +329,8 @@ export function parseRound22Options(
   const errors: string[] = []
   const modeRaw = readFlag(argv, '--mode') ?? 'dry-run'
   const mode = modeRaw as EvalMode
-  if (!['offline', 'mock-provider', 'real-provider', 'dry-run', 'preflight'].includes(mode)) {
-    errors.push(`--mode 只支持 offline|mock-provider|real-provider|dry-run|preflight，收到：${modeRaw}`)
+  if (!['offline', 'mock-provider', 'real-provider', 'dry-run', 'preflight', 'offline-launch-check'].includes(mode)) {
+    errors.push(`--mode 只支持 offline|mock-provider|real-provider|dry-run|preflight|offline-launch-check，收到：${modeRaw}`)
   }
   const tasksFlagPresent = argv.includes('--tasks')
   const tasksRaw = readFlag(argv, '--tasks')
@@ -419,7 +419,7 @@ export function parseRound22Options(
     confirmBudgetCny,
     ...(maxRequests !== undefined ? { maxRequests } : {}),
     maxConcurrency,
-    strictCostCap: argv.includes('--strict-cost-cap') || mode === 'real-provider',
+    strictCostCap: argv.includes('--strict-cost-cap') || mode === 'real-provider' || mode === 'offline-launch-check',
     pricing,
     priceOverrides: { input: priceInput !== undefined, output: priceOutput !== undefined },
     confirmPricing: argv.includes('--confirm-pricing'),
@@ -677,6 +677,7 @@ export function buildPreflight(
         options.mode === 'preflight' ||
         options.mode === 'offline' ||
         options.mode === 'mock-provider' ||
+        options.mode === 'offline-launch-check' ||
         options.authorized,
       detail: `mode=${options.mode} authorized=${options.authorized}`,
     },

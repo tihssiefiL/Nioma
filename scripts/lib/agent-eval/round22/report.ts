@@ -4,6 +4,8 @@ import type { PricingProvenance } from './pricing'
 import type { ComparisonSummary } from './comparison'
 import type { EvaluationStatus, TaskCategory, TaskEvaluation } from './types'
 import { TASK_CATEGORIES } from './types'
+import type { EvalRuntimeDiagnostics } from './runtime-env'
+import type { ExecutionFailureReport } from './diagnostics'
 
 export type ReportDataSource = 'real-model' | 'mock-provider' | 'offline' | 'none'
 
@@ -27,6 +29,10 @@ export interface ReportExtras {
   pricingProvenance?: PricingProvenance | null
   /** 运行时重试策略、实际重试、代理收到/上游请求数、预算拒绝数（Round 22.2）。 */
   requestStats?: ReportRequestStats | null
+  /** 评测运行时/Electron/Playwright/代理环境诊断（Round 22.2 第三阶段）。 */
+  runtimeDiagnostics?: EvalRuntimeDiagnostics | null
+  /** 结构化脱敏失败诊断（Round 22.2 第三阶段）。 */
+  failureDiagnosis?: ExecutionFailureReport | null
 }
 
 export interface ReportRequestStats {
@@ -109,6 +115,8 @@ export interface EvaluationReport {
     completeFailureRate: number | null
     falseCompletionRate: number | null
     validAcceptanceRate: number | null
+    /** 启动/隔离环境失败任务数（不计入模型任务完成率分母）。 */
+    startupFailureTasks: number
     fullSuccessRateDisplay: string | null
     partialCompletionRateDisplay: string | null
     completeFailureRateDisplay: string | null
@@ -160,6 +168,8 @@ export interface EvaluationReport {
   taskSelection: ReportTaskSelection | null
   pricingProvenance: PricingProvenance | null
   requestStats: ReportRequestStats | null
+  runtimeDiagnostics: EvalRuntimeDiagnostics | null
+  failureDiagnosis: ExecutionFailureReport | null
   budget: BudgetSnapshot | null
   extras: Record<string, unknown>
   notes: string[]
@@ -204,7 +214,8 @@ export function buildEvaluationReport(input: {
   const evaluations = input.evaluations
   const extras = input.extras ?? {}
   const plannedTasks = extras.plannedTasks ?? evaluations.length
-  const executedList = evaluations.filter((item) => item.status !== 'not-run')
+  const startupFailedList = evaluations.filter((item) => item.startupFailure === true)
+  const executedList = evaluations.filter((item) => item.status !== 'not-run' && item.startupFailure !== true)
   const executed = executedList.length
   const countStatus = (status: EvaluationStatus): number => evaluations.filter((item) => item.status === status).length
   const completed = countStatus('completed')
@@ -239,7 +250,7 @@ export function buildEvaluationReport(input: {
   const durationByCategory: EvaluationReport['durationByCategory'] = {}
   for (const category of TASK_CATEGORIES) {
     const all = evaluations.filter((item) => item.category === category)
-    const done = all.filter((item) => item.status !== 'not-run')
+    const done = all.filter((item) => item.status !== 'not-run' && item.startupFailure !== true)
     const ok = all.filter((item) => item.status === 'completed')
     const scores = done.map((item) => item.score)
     categoryRates[category] = {
@@ -418,6 +429,7 @@ export function buildEvaluationReport(input: {
       requirementCoverage,
       safetyViolations,
       toolSuccessRate,
+      startupFailureTasks: startupFailedList.length,
       recoveryRate: extras.recovery?.rate ?? null,
       humanInterventions: extras.humanInterventions ?? null,
     },
@@ -434,6 +446,8 @@ export function buildEvaluationReport(input: {
     taskSelection: extras.taskSelection ?? null,
     pricingProvenance: extras.pricingProvenance ?? null,
     requestStats: extras.requestStats ?? null,
+    runtimeDiagnostics: extras.runtimeDiagnostics ?? null,
+    failureDiagnosis: extras.failureDiagnosis ?? null,
     budget,
     extras: {
       recovery: extras.recovery ?? null,
@@ -477,6 +491,22 @@ export function renderMarkdownReport(report: EvaluationReport): string {
     lines.push(`- 计费依据：${p.status}（官方价格=${p.officialStatus}）`)
     for (const note of p.notes) lines.push(`  - ${note}`)
   }
+  if (report.runtimeDiagnostics) {
+    const rd = report.runtimeDiagnostics
+    lines.push('')
+    lines.push('## 评测运行时与启动方式')
+    lines.push('')
+    lines.push(`- 运行时：${rd.runtime.name} ${rd.runtime.version || 'UNKNOWN'}（要求 Bun >= ${rd.runtime.requirement.minVersion}；兼容=${rd.runtime.compatible}）`)
+    lines.push(`- 运行时路径：${rd.runtime.execPath}`)
+    if (rd.runtime.reexecutedFrom) {
+      lines.push(`- 自动切换自：${rd.runtime.reexecutedFrom.name} ${rd.runtime.reexecutedFrom.version}（${rd.runtime.reexecutedFrom.execPath}）`)
+    }
+    lines.push(`- Electron：${rd.electron.version ?? 'UNKNOWN'}；Playwright：${rd.playwright.version ?? 'UNKNOWN'}`)
+    lines.push(`- 启动方式：${rd.electron.launchMethod} → ${rd.electron.launchEntry}`)
+    lines.push(
+      `- 代理环境：HTTP_PROXY=${rd.proxyEnv.httpProxySet} HTTPS_PROXY=${rd.proxyEnv.httpsProxySet} ALL_PROXY=${rd.proxyEnv.allProxySet} NO_PROXY=${rd.proxyEnv.noProxySet}；本机旁路=${rd.proxyEnv.localhostBypassConfigured}`,
+    )
+  }
   lines.push('')
   lines.push('## 总览')
   lines.push('')
@@ -489,6 +519,7 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   lines.push(`| 实际执行任务数 | ${s.executedTasks} |`)
   lines.push(`| 有效验收任务数（completed/partial/failed） | ${s.validEvaluatedTasks} |`)
   lines.push(`| 未执行任务数 | ${s.notRunTasks} |`)
+  lines.push(`| 启动/隔离环境失败任务数（不计入模型完成率） | ${s.startupFailureTasks} |`)
   lines.push(`| Mock / 离线数据任务数 | ${s.mockDataTasks} |`)
   lines.push(`| 真实模型数据任务数 | ${s.realModelDataTasks} |`)
   lines.push(`| 报告任务明细数 | ${s.totalTasks} |`)
@@ -635,6 +666,25 @@ export function renderMarkdownReport(report: EvaluationReport): string {
     lines.push(`- 已停止：${report.budget.stopped}${report.budget.stopReason ? `（${report.budget.stopReason}）` : ''}`)
     lines.push(`- 任务启动：${report.budget.tasksStarted}；请求：${report.budget.requestsStarted}；重试：${JSON.stringify(report.budget.retries)}`)
     lines.push(`- 严格费用上限：${report.budget.strictCostCap}；价格已配置：${report.budget.pricingConfigured}`)
+    lines.push('')
+  }
+  if (report.failureDiagnosis) {
+    const f = report.failureDiagnosis
+    lines.push('## 失败诊断（脱敏）')
+    lines.push('')
+    lines.push(`- 失败阶段：${f.failureStage}；错误分类：${f.errorCategory}`)
+    lines.push(`- 原始错误摘要（脱敏）：${f.originalErrorSummary.replace(/\n/g, ' ')}`)
+    lines.push(`- 是否启动模型请求：${String(f.modelRequestStarted)}；真实模型请求：${String(f.realModelRequests)}；上游实际请求：${String(f.upstreamRequests)}`)
+    lines.push(
+      `- Token/预算结算：输入=${String(f.tokenAndBudget.inputTokens)} 输出=${String(f.tokenAndBudget.outputTokens)} 结算状态=${f.tokenAndBudget.settlementStatus} 预占=¥${String(f.tokenAndBudget.reservedCny)} 已结算=¥${String(f.tokenAndBudget.settledCny)} 预算拒绝=${String(f.tokenAndBudget.budgetRejections)}`,
+    )
+    lines.push(
+      `- 资源清理：ok=${String(f.cleanup.ok)}；失败=${f.cleanup.failures.join('；') || '无'}；残留=${f.residualResources.length > 0 ? f.residualResources.join(', ') : '无'}；残留可能含凭据=${String(f.cleanup.residualContainsCredentials)}`,
+    )
+    for (const step of f.cleanup.steps) {
+      lines.push(`  - [${step.ok ? 'OK' : 'FAIL'}] ${step.id} (${step.kind})${step.error ? `：${step.error}` : ''}`)
+    }
+    lines.push(`- 归因：${f.attribution.reason}（计入模型任务失败=${f.attribution.countsAsModelTaskFailure}；计入完成率=${f.attribution.countsAsModelCompletionRate}）`)
     lines.push('')
   }
   lines.push('## 说明')
