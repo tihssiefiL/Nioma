@@ -1,0 +1,32 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "moduleDetection": "force",
+    "types": [
+      "node"
+    ],
+    "baseUrl": "..",
+    "paths": {
+      "@nioma/protocol": [
+        "packages/protocol/src/index.ts"
+      ]
+    }
+  },
+  "include": [
+    "../scripts/eval-types.d.ts",
+    "../scripts/eval-round22.ts",
+    "../scripts/lib/agent-eval/round22/eval-cli.ts",
+    "../scripts/lib/agent-eval/round22/runner.ts",
+    "../scripts/lib/agent-eval/round22/evaluator.ts",
+    "../scripts/lib/agent-eval/round23/round23.9-runtime.ts",
+    "../scripts/lib/agent-eval/round23/round23.9-verification.ts",
+    "../scripts/lib/agent-eval/round23/round23.9-multi-agent.ts",
+    "../scripts/lib/agent-eval/round23/round23.9-requirement-review.ts",
+    "../scripts/lib/agent-eval/round23/round23.9-statistics.ts",
+    "../scripts/lib/agent-eval/round23/round23.9-replay.ts"
+  ],
+  "exclude": [
+    "../scripts/lib/agent-eval/**/*.test.ts"
+  ]
+}

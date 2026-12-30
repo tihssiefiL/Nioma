@@ -563,6 +563,7 @@ async function main(
       repeats: options.repeats,
       pricing: options.pricing,
       budget,
+      evidenceDir: outDir,
       ...(options.model ? { model: options.model } : {}),
       logger: (line) => console.log(line),
     })
@@ -740,6 +741,7 @@ async function main(
         model: target.modelId,
         logger: (line) => console.log(line),
         diagnosticsDir: outDir,
+        evidenceDir: outDir,
       })
     } catch (error) {
       batchError = error

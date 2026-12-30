@@ -145,7 +145,21 @@ const DELEGATION_RULES =
   '- 适合委派：多个独立源码调查、独立模块实现、独立审查验证、独立信息收集、可划分的较大任务。\n' +
   '- 不值得委派：简单问答、单文件小改、一次搜索、共享大量上下文的小任务、强依赖连续步骤、重复工作。\n' +
   '- 独立任务用 delegate_agents 并行；有先后依赖或同文件写入时声明 taskId/dependsOn/readPaths/writePaths；子任务必须自包含；并发、深度、权限与重复由运行时约束。\n' +
+  '- 子 Agent 可以只做独立分析并由父 Agent 汇总写入交付物，也可以直接写入各自文件；最终回答要如实说明哪些结果来自子 Agent、哪些文件由父 Agent 汇总结转，不要把分析协作说成子 Agent 直接落盘。\n' +
   '</delegation-guidance>'
+
+/**
+ * Round 23.9：复杂追加需求与验证范围引导（通用，不针对具体任务硬编码）。
+ * 目标是让模型保留已有约束、区分已实现/已验证/未验证/无法确认，并针对
+ * 对象隔离/边界/副作用风险给出可复核的断言式验证，而不是只看已有测试通过。
+ */
+const REQUIREMENT_COMPLETION_RULES =
+  '<requirement-tracking>\n' +
+  '- 用户中途追加需求时，逐条列出并保留原有全部约束；新增实现不得破坏已有功能，完成后同时回归原有行为。\n' +
+  '- 对新增需求建立轻量核对：每条要求的实现点、实际验证方式、以及状态（已验证 / 仅实现未验证 / 无法确认）；不要把既有测试通过自动当作全部新增需求已完成。\n' +
+  '- 涉及对象/数组/集合返回、缓存或共享状态时，核对边界输入、异常路径、副作用与隔离性（例如修改返回值后原始数据不应被意外改写）；用可失败的断言脚本或测试实际验证，不要只打印结果目测。\n' +
+  '- 最终回答准确说明验证范围：哪些已验证、哪些只做了部分验证或尚未验证；未执行的检查不要写成通过，存在歧义的需求要说明你的理解与未确认点。\n' +
+  '</requirement-tracking>'
 
 /**
  * Plan-approval rules.
@@ -264,6 +278,9 @@ export function buildSystemPreambleSections(
   }
   if (mode === 'agent') {
     sections.push({ category: 'nioma_base', label: '完成真实性规则', text: COMPLETION_RULES })
+  }
+  if (mode === 'agent' && !general && (!child || hasAnyTool(['read', 'write', 'edit', 'bash']))) {
+    sections.push({ category: 'nioma_base', label: '需求追踪与验证范围规则', text: REQUIREMENT_COMPLETION_RULES })
   }
   if (mode === 'agent' && !toolsOff && (!child || hasAnyTool(['write', 'edit', 'read']))) {
     sections.push({ category: 'nioma_base', label: '长任务规则', text: LONG_TASK_RULES })

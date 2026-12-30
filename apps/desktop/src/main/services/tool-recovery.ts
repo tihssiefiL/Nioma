@@ -44,6 +44,7 @@ export type ToolFailureCode =
   | 'COMMAND_NO_MATCH'
   | 'TEST_FAILED'
   | 'DEPENDENCY_MISSING'
+  | 'SANDBOX_WRITE_DENIED'
   | 'NETWORK_ERROR'
   | 'NO_SPACE'
   | 'INSPECT_RESULT'
@@ -69,6 +70,8 @@ export interface ToolFailureRecovery {
   hint: string
 }
 
+const SANDBOX_WRITE_PATTERN =
+  /(?:SANDBOX_WRITE_DENIED|NIOMA_PATH_GUARD|Operation not permitted|sandbox.*(?:denied|deny|拒绝)|(?:写入|创建).*沙箱.*(?:拒绝|禁止))/i
 const PERMISSION_PATTERN =
   /(?:EACCES|EPERM|permission denied|权限不足|无权限|WorkspaceGrant|PATH_OUTSIDE_GRANT|READ_ONLY|GRANT_READ_ONLY|PROJECT_PROTECTED|PATH_GUARD|工作目录越界|授权|不在.*授权)/i
 const APPROVAL_REJECTED_PATTERN = /(?:APPROVAL_REJECTED|审批被拒绝|方案被拒绝|用户拒绝|PLAN_REQUIRED|计划未批准)/i
@@ -181,9 +184,12 @@ export function classifyBashExitSemantics(input: {
   // 组合只读探测里某个可选文件/子命令失败：exit 1，stderr 被显式重定向或输出中
   // 只有正常目录/文件内容，没有错误行；不把它当成项目故障或产品缺陷。
   const suppressesStderr = /2>\s*\/dev\/null/.test(command)
+  const optionalPackageProbe =
+    /(?:cat|test|stat|ls|node\s+-e\s+[^;|&]*readFileSync)[^;|&\n]*package\.json/i.test(command) &&
+    (suppressesStderr || /\|\|\s*(?:true|:)/.test(command))
   if (
     exitCode === 1 &&
-    (suppressesStderr || (compound && lines.length > 0)) &&
+    (suppressesStderr || optionalPackageProbe || (compound && lines.length > 0)) &&
     !hasErrorLikeLine
   ) {
     return 'optional-probe-failed'
@@ -228,6 +234,24 @@ export function describeToolFailureRecovery(
       false,
       '操作已被用户取消。不要重放，确认用户是否仍要继续以及新的目标；若副作用可能已部分发生，先核对实际状态。',
       { retryable: false, sideEffectUncertain: true },
+    )
+  }
+  if (SANDBOX_WRITE_PATTERN.test(text) && !DEPENDENCY_PATTERN.test(text.replace(/.*Module not found.*/gi, ''))) {
+    return recovery(
+      'SANDBOX_WRITE_DENIED',
+      'non-recoverable-permission',
+      false,
+      '写入被安全沙箱拒绝（如共享 /tmp 不在授权工作区）。不要扩大权限或绕过沙箱：请改用已授权的项目工作区目录，或使用任务私有工作区/TMPDIR 内的临时文件；仍无法写入时向用户说明边界。',
+      { retryable: false, requiresAuth: false },
+    )
+  }
+  if (SANDBOX_WRITE_PATTERN.test(text)) {
+    return recovery(
+      'SANDBOX_WRITE_DENIED',
+      'non-recoverable-permission',
+      false,
+      '写入被安全沙箱拒绝（如共享 /tmp 不在授权工作区），后续的 Module not found 只是未创建文件的连带结果，不是依赖缺失。不要安装依赖或绕过沙箱：请改用已授权的项目工作区目录，或使用任务私有工作区/TMPDIR 内的临时文件。',
+      { retryable: false, requiresAuth: false },
     )
   }
   if (PERMISSION_PATTERN.test(text)) {
@@ -426,7 +450,7 @@ export function describeToolFailureRecovery(
         'OPTIONAL_PROBE_FAILED',
         'inspect-result',
         true,
-        '组合探测中有可选文件/子命令以退出码 1 结束（stderr 为空或已重定向），通常不是项目故障；需要的信息请拆成 read/grep/find 在同一次回复中并行获取，组合命令用 ; 而不是 &&，真正需要的命令失败时再按输出修复。',
+        '组合探测中有可选文件/子命令（如不存在时的 package.json 探测）以退出码 1 结束（stderr 为空或已重定向），通常不是项目故障；需要的信息请拆成 read/grep/find 在同一次回复中并行获取，组合命令用 ; 而不是 &&，真正需要的命令失败时再按输出修复。',
         { retryable: true, sideEffectUncertain: false, alternatives: ['read', 'grep', 'find'] },
       )
     }

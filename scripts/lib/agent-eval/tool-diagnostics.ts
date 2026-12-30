@@ -529,6 +529,16 @@ export function classifyToolFailure(
   if (/\bEEXIST\b|file already exists/i.test(text)) {
     return failure('TARGET_EXISTS', 'execution', false, { errorCode: 'EEXIST' })
   }
+  if (
+    /\bSANDBOX_WRITE_DENIED\b/.test(text) ||
+    (/Operation not permitted/i.test(text) &&
+      /\/tmp\b|sandbox|写入|创建|write|cat\s*>|tee\b/i.test(text))
+  ) {
+    return failure('PERMISSION_DENIED', 'permission', false, {
+      errorCode: /\bSANDBOX_WRITE_DENIED\b/.test(text) ? 'SANDBOX_WRITE_DENIED' : 'SANDBOX_WRITE_DENIED_INFERRED',
+      confidence: /\bSANDBOX_WRITE_DENIED\b/.test(text) ? 'high' : 'medium',
+    })
+  }
   if (/\bEACCES\b|\bEPERM\b|permission denied/i.test(text)) {
     return failure('PERMISSION_DENIED', 'permission', false, { errorCode: 'EACCES' })
   }

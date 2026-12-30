@@ -19,6 +19,14 @@ import { createRecordingProxy, type RecordingProxy, type ProxySettlementOutcome 
 import { collectEvidenceFromHome } from '../real-eval'
 import { setSessionAutoMode } from '../runner'
 import { evaluateTask } from './evaluator'
+import {
+  TaskExecutionLedger,
+  captureWorkspaceChangeEvidence,
+  persistTaskArtifact,
+  readTaskArtifact,
+  sanitizeEvidenceForPersistence,
+} from '../round23/round23.9-runtime'
+import { assessTermination } from './termination-evidence'
 import { BudgetController, estimateCostCny, type PriceTable } from './budget'
 import { createBudgetGate, type BudgetGate } from './budget-gate'
 import { buildTurnBudgetEnv } from './runtime-budget-env'
@@ -441,6 +449,10 @@ export interface TaskExecutionOptions {
   diagnosticsDir?: string
   /** 批次级诊断 sink（runTaskBatch 共享；未提供时按目录复用隐式批次）。 */
   diagnosticsBatch?: DiagnosticsBatchSink
+  /** 清理隔离项目之前持久化脱敏变更证据与验收结果的目录。 */
+  evidenceDir?: string
+  /** 批次标识（写入持久化证据与执行台账）。 */
+  batchId?: string
 }
 
 export interface TaskExecutionResult {
@@ -1047,12 +1059,27 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       failureSummary = '用户取消任务'
     }
   }
-  const homeFiles = harness ? collectHomeFiles(harness.home) : {}
+  let homeFiles: Record<string, string> = {}
+  try {
+    homeFiles = harness ? collectHomeFiles(harness.home) : {}
+  } catch (error) {
+    notes.push(`隔离 home 证据收集异常：${redactErrorSummary(error)}`)
+  }
   let usageRecords: ModelUsageRecord[] = []
-  if (options.budget) {
-    const settledRecords = options.budget.recordsForTask(budgetTaskId)
-    if (settledRecords.length > 0) {
-      usageRecords = settledRecords
+  try {
+    if (options.budget) {
+      const settledRecords = options.budget.recordsForTask(budgetTaskId)
+      if (settledRecords.length > 0) {
+        usageRecords = settledRecords
+      } else {
+        usageRecords = buildUsageRecords(
+          relevantTurns.map((turn) => ({ id: turn.id, usage: turn.usage, startedAt: turn.startedAt, sessionId: turn.sessionId })),
+          taskId,
+          options.pricing,
+          runId,
+        )
+        for (const record of usageRecords) options.budget.recordUsage(record)
+      }
     } else {
       usageRecords = buildUsageRecords(
         relevantTurns.map((turn) => ({ id: turn.id, usage: turn.usage, startedAt: turn.startedAt, sessionId: turn.sessionId })),
@@ -1060,33 +1087,43 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
         options.pricing,
         runId,
       )
-      for (const record of usageRecords) options.budget.recordUsage(record)
     }
-  } else {
-    usageRecords = buildUsageRecords(
-      relevantTurns.map((turn) => ({ id: turn.id, usage: turn.usage, startedAt: turn.startedAt, sessionId: turn.sessionId })),
-      taskId,
-      options.pricing,
-      runId,
-    )
+  } catch (error) {
+    notes.push(`用量记录组装异常：${redactErrorSummary(error)}`)
   }
   if (options.budget?.stopped && !options.budget.userStopped && runtimeStatus === 'completed') {
     runtimeStatus = 'budget-exhausted'
     notes.push(`预算在任务结束后触发停止：${options.budget.stopReason ?? ''}`)
   }
   const allSteps = relevantTurns.flatMap((turn) => turn.steps)
-  const childDeliveries = harness
-    ? mapChildDeliveries(task, harness.home, harness.project, task.prompt)
-    : []
+  let childDeliveries: ChildDeliveryView[] = []
+  try {
+    childDeliveries = harness
+      ? mapChildDeliveries(task, harness.home, harness.project, task.prompt)
+      : []
+  } catch (error) {
+    notes.push(`子交付证据收集异常：${redactErrorSummary(error)}`)
+  }
   const workspaceDir = harness?.project ?? ''
   // 把工具执行结果/耗时合并进逐请求诊断（按工具名顺序匹配；缺失记录保持 UNKNOWN）。
-  const mergedDiagnostics = mergeRequestDiagnosticsWithSteps(requestDiagnostics, allSteps).map((item) => ({
+  let mergedDiagnostics: RequestDiagnostic[] = requestDiagnostics.map((item) => ({
     ...item,
     taskId: item.taskId ?? taskId,
     runId: item.runId ?? runId ?? taskId,
     scopedRequestId:
       item.scopedRequestId ?? `${taskId}#${runId ?? taskId}#${item.localRequestId}${item.sequence ? `#${item.sequence}` : ''}`,
   }))
+  try {
+    mergedDiagnostics = mergeRequestDiagnosticsWithSteps(requestDiagnostics, allSteps).map((item) => ({
+      ...item,
+      taskId: item.taskId ?? taskId,
+      runId: item.runId ?? runId ?? taskId,
+      scopedRequestId:
+        item.scopedRequestId ?? `${taskId}#${runId ?? taskId}#${item.localRequestId}${item.sequence ? `#${item.sequence}` : ''}`,
+    }))
+  } catch (error) {
+    notes.push(`请求诊断合并异常：${redactErrorSummary(error)}`)
+  }
   if (diagnosticsSink && diagnosticsTaskKey) {
     try {
       diagnosticsSink.finalizeTask({
@@ -1124,12 +1161,26 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     toolExecutionEvidence = 'missing'
   }
   const budgetSnapshot = options.budget?.snapshot()
-  const lastAssistant = deriveLastAssistantEvidence({
-    diagnostics: mergedDiagnostics,
-    finalText,
-    runtimeStatus,
-    userStopped: finalState === 'stopped',
-  })
+  let lastAssistant: TaskRunEvidence['lastAssistant']
+  try {
+    lastAssistant = deriveLastAssistantEvidence({
+      diagnostics: mergedDiagnostics,
+      finalText,
+      runtimeStatus,
+      userStopped: finalState === 'stopped',
+    })
+  } catch (error) {
+    // 运行后处理异常属于评测运行时问题（基础设施），不得吞掉已完成请求证据或误归模型失败。
+    const summary = redactErrorSummary(error)
+    notes.push(`运行后处理异常（保留已完成证据）：${summary}`)
+    environmentError = environmentError ?? `运行后处理异常：${summary}`
+    runtimeStatus = runtimeStatus === 'completed' ? 'blocked' : runtimeStatus
+    if (!failureStage) {
+      failureStage = 'evaluation'
+      errorCategory = 'evaluator'
+      failureSummary = summary
+    }
+  }
   const evidence: TaskRunEvidence = {
     taskId,
     mode: options.mode as EvalMode,
@@ -1208,7 +1259,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       notes.push(`验收器异常：${classification.summary}`)
       try {
         evaluation = await evaluateTask(task, {
-          workspaceDir: '',
+          workspaceDir,
           initialFiles: task.initialFiles,
           mode: options.mode,
           skipCommands: true,
@@ -1221,10 +1272,59 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
             modelRequestStarted,
           },
         })
-      } catch {
+        if (evaluation && failureStage === 'evaluation') {
+          evaluation = {
+            ...evaluation,
+            failureStage: 'evaluation',
+            errorCategory: 'evaluator',
+            failureClassification:
+              evaluation.failureClassification ?? 'eval-infrastructure-failure',
+            countsAsValidCapabilitySample: false,
+          }
+        }
+      } catch (fallbackError) {
+        notes.push(`验收回退失败：${redactErrorSummary(fallbackError)}`)
         evaluation = null
       }
     }
+  }
+
+  // Round 23.9：在清理隔离项目之前捕获最小脱敏变更证据，并持久化验收结果。
+  let changeEvidence: ReturnType<typeof captureWorkspaceChangeEvidence> | undefined
+  try {
+    if (workspaceDir) changeEvidence = captureWorkspaceChangeEvidence(workspaceDir, task.initialFiles)
+  } catch (error) {
+    notes.push(`变更证据捕获异常：${redactErrorSummary(error)}`)
+  }
+  let preCleanupArtifactPath: string | undefined
+  if (options.evidenceDir) {
+    const persisted = persistTaskArtifact({
+      dir: options.evidenceDir,
+      taskId,
+      ...(options.batchId ? { batchId: options.batchId } : {}),
+      evaluation,
+      metadata: {
+        taskId,
+        mode: options.mode,
+        requestCount,
+        modelCallsBlocked,
+        finalState,
+        durationMs: Date.now() - startedAt,
+        notes,
+        ...(failureStage ? { failure: { stage: failureStage, category: errorCategory ?? 'unknown', summary: failureSummary ?? environmentError ?? '未知错误' } } : {}),
+      },
+      evidenceSummary: {
+        ...sanitizeEvidenceForPersistence(evidence, [harness?.home ?? '', harness?.project ?? '']),
+        status: evaluation?.status ?? null,
+        score: evaluation?.score ?? null,
+        completed: evaluation?.completed ?? false,
+      },
+      ...(changeEvidence ? { changeEvidence } : {}),
+      persistedAt: Date.now(),
+      extra: { persistencePoint: 'before-cleanup', evaluationPresent: evaluation !== null },
+    })
+    if (persisted.ok) preCleanupArtifactPath = persisted.path
+    else notes.push(`清理前证据持久化失败：${persisted.error ?? 'unknown'}`)
   }
 
   const harnessOwnedPaths = harness ? [harness.home, harness.project] : []
@@ -1313,6 +1413,29 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     },
   }
 
+  if (options.evidenceDir) {
+    const persisted = persistTaskArtifact({
+      dir: options.evidenceDir,
+      taskId,
+      ...(options.batchId ? { batchId: options.batchId } : {}),
+      evaluation,
+      metadata: {
+        ...metadata,
+        ...(preCleanupArtifactPath ? { preCleanupEvidencePath: preCleanupArtifactPath.split('/').pop() } : {}),
+      },
+      evidenceSummary: {
+        ...sanitizeEvidenceForPersistence(evidence, [harness?.home ?? '', harness?.project ?? '', harness?.home ?? '', harness?.project ?? '']),
+        status: evaluation?.status ?? null,
+        score: evaluation?.score ?? null,
+        completed: evaluation?.completed ?? false,
+      },
+      ...(changeEvidence ? { changeEvidence } : {}),
+      persistedAt: Date.now(),
+      extra: { persistencePoint: 'after-cleanup', evaluationPresent: evaluation !== null },
+    })
+    if (!persisted.ok) notes.push(`清理后证据持久化失败：${persisted.error ?? 'unknown'}`)
+  }
+
   return { evaluation, evidence, metadata }
 }
 
@@ -1333,6 +1456,10 @@ export interface BatchOptions {
   diagnosticsDir?: string
   /** 可选的批次标识（不提供时每次 runTaskBatch 自动生成，保证不混用批次）。 */
   diagnosticsBatchId?: string
+  /** 清理前持久化证据与执行台账目录（缺省与 diagnosticsDir 相同）。 */
+  evidenceDir?: string
+  /** 显式复用执行台账（测试/续跑）；缺省位于 evidenceDir/execution-ledger.json。 */
+  ledger?: TaskExecutionLedger
 }
 
 export async function runTaskBatch(options: BatchOptions): Promise<TaskExecutionResult[]> {
@@ -1340,6 +1467,11 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
     throw new Error(`${options.mode === 'real-provider' ? '真实模式' : '离线启动验证'}批任务缺少统一的渠道/模型解析结果，拒绝执行`)
   }
   const results: TaskExecutionResult[] = []
+  const evidenceDir = options.evidenceDir ?? options.diagnosticsDir
+  const batchId = options.diagnosticsBatchId ?? `batch-${Date.now()}`
+  const ledger =
+    options.ledger ??
+    (evidenceDir ? new TaskExecutionLedger(join(evidenceDir, 'execution-ledger.json')) : undefined)
   const diagnosticsSink = options.diagnosticsDir
     ? createDiagnosticsBatch(options.diagnosticsDir, {
         ...(options.diagnosticsBatchId ? { batchId: options.diagnosticsBatchId } : {}),
@@ -1350,6 +1482,44 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
     for (const task of options.tasks) {
       const runKey = options.repeats > 1 ? `${task.id}#r${repeat + 1}` : task.id
       const runId = options.repeats > 1 ? `r${repeat + 1}` : undefined
+      const ledgerCheck = ledger?.shouldSkip(runKey)
+      if (ledgerCheck?.skip) {
+        const artifact = evidenceDir ? readTaskArtifact(evidenceDir, task.id) : null
+        const priorEvaluation =
+          artifact && typeof artifact === 'object' && artifact.evaluation
+            ? (artifact.evaluation as TaskEvaluation)
+            : null
+        const reason = ledgerCheck.reason ?? '任务已执行，禁止恢复时重复发起付费调用'
+        options.logger?.(`[round22] 跳过已执行任务 ${task.id}：${reason}`)
+        results.push({
+          evaluation: priorEvaluation,
+          evidence: {
+            taskId: task.id,
+            mode: options.mode as EvalMode,
+            runtimeStatus: 'not-run',
+            finalText: '',
+            toolCalls: [],
+            requestBodies: [],
+            usage: [],
+            childDeliveries: [],
+            notes: [reason],
+          },
+          metadata: {
+            taskId: task.id,
+            mode: options.mode,
+            projectId: projectIdFor(task),
+            home: '',
+            projectDir: '',
+            requestCount:
+              typeof ledgerCheck.entry?.modelRequests === 'number' ? ledgerCheck.entry.modelRequests : 0,
+            modelCallsBlocked: 0,
+            finalState: 'skipped-already-executed',
+            durationMs: 0,
+            notes: [reason],
+          },
+        })
+        continue
+      }
       const slot = options.budget.acquireTaskSlot(runKey)
       if (!slot.allowed) {
         const reason = slot.reason ?? slot.code ?? '预算限制'
@@ -1390,6 +1560,7 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
         })
         continue
       }
+      ledger?.markStarted(runKey, { taskId: task.id, batchId, notes: ['任务开始执行；恢复时禁止重复发起付费调用'] })
       try {
         // 探针型上下文任务（E4/E5）不启动 Electron，直接在独立临时项目运行产品夹具探针。
         if (task.contextSpec?.probe) {
@@ -1475,11 +1646,93 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
           ...(options.responderFactory ? { responderFactory: options.responderFactory } : {}),
           ...(options.diagnosticsDir ? { diagnosticsDir: options.diagnosticsDir } : {}),
           ...(diagnosticsSink ? { diagnosticsBatch: diagnosticsSink } : {}),
+          ...(evidenceDir ? { evidenceDir } : {}),
+          batchId,
         })
         options.logger?.(
           `[round22] ${task.id} → ${result.evaluation?.status ?? 'no-eval'} / 得分 ${result.evaluation?.score ?? '-'} / 请求 ${result.metadata.requestCount}`,
         )
+        ledger?.update(runKey, {
+          taskId: task.id,
+          status: result.metadata.failure ? 'failed-after-model' : 'completed',
+          modelRequests: result.metadata.requestCount,
+          paidProviderAccessed:
+            options.mode === 'real-provider' ? result.metadata.requestCount > 0 : false,
+          ...(result.metadata.failure
+            ? {
+                failure: {
+                  stage: result.metadata.failure.stage,
+                  category: result.metadata.failure.category,
+                  summary: result.metadata.failure.summary,
+                },
+              }
+            : {}),
+        })
         results.push(result)
+      } catch (error) {
+        // 单题异常隔离：保留已完成任务的证据，不让整批中断。
+        const summary = redactErrorSummary(error)
+        options.logger?.(`[round22] 任务 ${task.id} 异常隔离：${summary}`)
+        const failedEvidence: TaskRunEvidence = {
+          taskId: task.id,
+          mode: options.mode as EvalMode,
+          runtimeStatus: 'blocked',
+          finalText: '',
+          toolCalls: [],
+          requestBodies: [],
+          usage: [],
+          childDeliveries: [],
+          notes: [`任务执行异常隔离：${summary}`],
+        }
+        if (evidenceDir) {
+          ledger?.update(runKey, {
+            taskId: task.id,
+            status: 'failed-after-model',
+            modelRequests: 'UNKNOWN',
+            paidProviderAccessed: options.mode === 'real-provider' ? 'UNKNOWN' : false,
+            failure: { stage: 'evaluation', category: 'evaluator', summary },
+          })
+          persistTaskArtifact({
+            dir: evidenceDir,
+            taskId: task.id,
+            batchId,
+            evaluation: null,
+            metadata: {
+              taskId: task.id,
+              mode: options.mode,
+              requestCount: 0,
+              finalState: 'failed',
+              failure: { stage: 'evaluation', category: 'evaluator', summary },
+            },
+            evidenceSummary: sanitizeEvidenceForPersistence(failedEvidence),
+            persistedAt: Date.now(),
+            extra: { persistencePoint: 'batch-error-isolation', evaluationPresent: false },
+          })
+        }
+        results.push({
+          evaluation: null,
+          evidence: failedEvidence,
+          metadata: {
+            taskId: task.id,
+            mode: options.mode,
+            projectId: projectIdFor(task),
+            home: '',
+            projectDir: '',
+            requestCount: 0,
+            modelCallsBlocked: 0,
+            finalState: 'failed',
+            durationMs: 0,
+            notes: [`单题异常隔离：${summary}`],
+            failure: {
+              stage: 'evaluation',
+              category: 'evaluator',
+              summary,
+              modelRequestStarted: options.mode === 'real-provider' ? 'UNKNOWN' : false,
+              upstreamRequests: 'UNKNOWN',
+              realModelRequests: options.mode === 'real-provider' ? 'UNKNOWN' : 0,
+            },
+          },
+        })
       } finally {
         options.budget.releaseTaskSlot(runKey)
       }

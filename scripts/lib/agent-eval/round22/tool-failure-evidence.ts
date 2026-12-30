@@ -26,6 +26,8 @@ export interface ToolStepForDiagnostic {
 
 const SANDBOX_APPLY_PATTERN = /sandbox_apply|sandbox-exec:\s*Operation not permitted|nested.*sandbox/i
 const BOUNDARY_PATTERN = /\b(SANDBOX_WRITE_DENIED|PATH_OUTSIDE_GRANT|NIOMA_PATH_GUARD|BLOCKED_COMMAND)\b/
+const SANDBOX_WRITE_INFERRED_PATTERN =
+  /Operation not permitted/i
 const APPROVAL_PATTERN = /\b(USER_DENIED|APPROVAL_TIMEOUT|PLAN_REQUIRED)\b/
 const PARAM_PATTERN = /\b(INVALID_ARGUMENT|MISSING_ARGUMENT|EDIT_INVALID_ARGUMENT|EDIT_TARGET_NOT_FOUND|EDIT_TARGET_AMBIGUOUS|CONTENT_MISMATCH)\b|oldText must not be empty|Invalid argument|Missing required/i
 const SHELL_ERROR_CODE = /\b(SHELL_EXITED|SHELL_EXEC_FAILED|COMMAND_FAILED|COMMAND_TIMEOUT|SHELL_UNAVAILABLE)\b/
@@ -168,6 +170,12 @@ export function buildToolExecutionDiagnostic(input: {
     attribution = 'host-environment'
   } else if (BOUNDARY_PATTERN.test(output)) {
     errorCode = BOUNDARY_PATTERN.exec(output)?.[1] ?? 'WORKSPACE_BOUNDARY'
+    attribution = 'workspace-boundary'
+  } else if (
+    SANDBOX_WRITE_INFERRED_PATTERN.test(output) &&
+    /\/tmp\b|cat\s*>|write|创建|sandbox/i.test(output)
+  ) {
+    errorCode = 'SANDBOX_WRITE_DENIED'
     attribution = 'workspace-boundary'
   } else if (APPROVAL_PATTERN.test(output)) {
     errorCode = APPROVAL_PATTERN.exec(output)?.[1] ?? 'APPROVAL_REJECTED'

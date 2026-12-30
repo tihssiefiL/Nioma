@@ -12,6 +12,7 @@
  * - 全局预算在主 Agent、子 Agent、自动重试之间共享（request 级记账天然覆盖）。
  */
 import type {
+  BillingMode,
   CostBasis,
   CostSourceType,
   ModelUsageRecord,

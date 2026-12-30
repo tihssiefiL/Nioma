@@ -417,27 +417,51 @@ function classifySegment(text: string): {
   let category: SegmentCategory = 'other'
   const hasToken = (token: string): boolean => lowerWords.includes(token)
   const subcommand = lowerWords[1]
+  const runScript = subcommand === 'run' ? (lowerWords[2] ?? '') : ''
+  const isScriptRunner =
+    executable === 'bun' || executable === 'node' || executable === 'tsx' || executable === 'ts-node' || executable === 'deno'
+  const evalMode =
+    (executable === 'bun' && (hasToken('-e') || hasToken('--eval'))) ||
+    ((executable === 'node' || executable === 'deno') && (hasToken('-e') || hasToken('--eval') || hasToken('-p')))
+  const scriptArg = words.slice(1).find((word) => !word.startsWith('-')) ?? ''
+  const looksLikeVerifyScript =
+    Boolean(scriptArg) &&
+    /\.(?:[cm]?[jt]sx?)$/i.test(scriptArg) &&
+    /(?:^|[\\/._-])(?:test|tests|spec|check|checks|verify|verif|assert|validation|validate)(?:[._-]|$)/i.test(scriptArg)
+  const runScriptLooksLikeVerification = /^(?:test|tests|check|checks|verify|verif|typecheck|lint|build)(?:[:._-]|$)/.test(runScript)
   if (
     executable === 'tsc' ||
     (PACKAGE_MANAGERS.has(executable) &&
-      (hasToken('tsc') || hasToken('typecheck') || (subcommand === 'run' && lowerWords[2] === 'typecheck')))
+      (hasToken('tsc') ||
+        hasToken('typecheck') ||
+        (subcommand === 'run' && /[:_-]?typecheck/.test(runScript)) ||
+        (subcommand === 'run' && (hasToken('--noemit') || words.includes('--noEmit')))))
   ) {
     category = 'typecheck'
   } else if (
     TEST_RUNNERS.has(executable) ||
-    executable === 'bun' && subcommand === 'test' ||
-    PACKAGE_MANAGERS.has(executable) &&
-      (subcommand === 'test' || (subcommand === 'run' && lowerWords[2] === 'test'))
+    (executable === 'bun' && subcommand === 'test') ||
+    (PACKAGE_MANAGERS.has(executable) &&
+      (subcommand === 'test' ||
+        (subcommand === 'run' && (/^test/.test(runScript) || /(?:^|[:._-])(?:test|verify|check)(?:[:._-]|$)/.test(runScript)))))
   ) {
+    category = 'test'
+  } else if (evalMode || (isScriptRunner && looksLikeVerifyScript)) {
+    // Round 23.9：`bun -e` / `node -e` 与项目临时/自定义验证脚本（如 .tmpverify/check.ts）属于验证执行；
+    // 仅按命令/输出证据判断结果，不把任意执行脚本都当成测试通过。
     category = 'test'
   } else if (
     PACKAGE_MANAGERS.has(executable) &&
-    (hasToken('build') || hasToken('lint') || (subcommand === 'run' && (lowerWords[2] === 'build' || lowerWords[2] === 'lint')))
+    (hasToken('build') ||
+      hasToken('lint') ||
+      (subcommand === 'run' && (/^build/.test(runScript) || /^lint/.test(runScript))))
   ) {
-    category = lowerWords.includes('lint') ? 'lint' : 'build'
+    category = lowerWords.includes('lint') || /^lint/.test(runScript) ? 'lint' : 'build'
+  } else if (hasToken('run') && PACKAGE_MANAGERS.has(executable) && runScriptLooksLikeVerification) {
+    category = /typecheck/.test(runScript) ? 'typecheck' : /build/.test(runScript) ? 'build' : /lint/.test(runScript) ? 'lint' : 'test'
   } else if (writeTargets.length > 0) {
     category = 'file-write'
-  } else if (executable === 'tsc' || hasToken('tsc') && PACKAGE_MANAGERS.has(executable)) {
+  } else if (executable === 'tsc' || (hasToken('tsc') && PACKAGE_MANAGERS.has(executable))) {
     category = 'typecheck'
   }
 
@@ -633,6 +657,37 @@ export function deriveToolVerificationEvidence(
 
   const testRunnerSummary = parseTestRunnerSummary(output)
   const testSegmentCount = parsed.filter((segment) => segment.category === 'test').length
+  const outputLines = (output ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  // Round 23.9：`tsc --noEmit && echo TSC_OK` 这类输出标记，只在紧跟验证子命令且输出确实出现标记时，
+  // 作为前一条 && 链验证的通过证据（basis=shell-status-marker），不靠整体退出码猜测。
+  const implicitMarkerOutcomes = new Map<number, { outcome: 'passed'; basis: 'shell-status-marker' }>()
+  for (let i = 1; i < parsed.length; i += 1) {
+    const candidate = parsed[i]!
+    if (candidate.isMarker || candidate.separatorBefore !== '&&') continue
+    if (candidate.executable !== 'echo' && candidate.executable !== 'printf') continue
+    const wordMatch = /^(?:echo|printf)\s+["']?([A-Za-z][A-Za-z0-9_.:-]{2,40})["']?\s*$/.exec(candidate.text)
+    if (!wordMatch) continue
+    const label = wordMatch[1]!
+    if (!outputLines.includes(label)) continue
+    let previousVerification = -1
+    for (let j = i - 1; j >= 0; j -= 1) {
+      const prior = parsed[j]!
+      if (prior.isMarker) continue
+      if (['test', 'typecheck', 'build', 'lint'].includes(prior.category)) previousVerification = j
+      break
+    }
+    if (previousVerification >= 0) {
+      implicitMarkerOutcomes.set(previousVerification, { outcome: 'passed', basis: 'shell-status-marker' })
+    }
+  }
+  const outputIndicatesTestFailure =
+    /(?:^|\n)\s*[1-9]\d*\s+fail\b/i.test(output ?? '') ||
+    /\(fail\)/i.test(output ?? '') ||
+    /\b[1-9]\d*\s+tests?\s+failed\b/i.test(output ?? '') ||
+    /AssertionError|expect\(.+?\)\.(?:toBe|toEqual|toContain|toThrow)/i.test(output ?? '')
   const segments: VerificationSegmentEvidence[] = []
   let lastWriteCursor = -1
   const verificationIndexes: number[] = []
@@ -645,9 +700,13 @@ export function deriveToolVerificationEvidence(
     const marker = markerOutcomeBySegment.get(i)
     let outcome: VerificationSegmentEvidence['outcome'] = 'unknown'
     let basis: VerificationSegmentEvidence['basis'] = 'unknown'
+    const implicit = implicitMarkerOutcomes.get(i)
     if (marker) {
       outcome = marker.outcome
       basis = marker.basis
+    } else if (implicit) {
+      outcome = implicit.outcome
+      basis = implicit.basis
     } else if (segment.category === 'test' && testSegmentCount === 1 && testRunnerSummary !== 'unknown') {
       outcome = testRunnerSummary
       basis = 'test-runner-summary'
@@ -680,6 +739,16 @@ export function deriveToolVerificationEvidence(
         basis = 'tool-exit-code'
       }
     }
+    // 不能仅凭最终退出码 0 认定验证通过：输出中存在明确语法/运行时/断言错误时判失败。
+    if (
+      outcome === 'passed' &&
+      /^(?:\s*error:|[\s\S]*\nerror:)|\b(?:SyntaxError|TypeError|ReferenceError|AssertionError)\b|Expected .* but found|Module not found|Error: Expected|Command exited with code [1-9]/m.test(
+        output ?? '',
+      )
+    ) {
+      outcome = 'failed'
+      basis = 'tool-exit-code'
+    }
     segments.push({
       category: segment.category as SegmentCategory,
       outcome,
@@ -687,6 +756,18 @@ export function deriveToolVerificationEvidence(
     })
   }
 
+  // 复合命令里测试失败后又有其他成功命令时，失败不能被后续成功或最后退出码掩盖。
+  if (outputIndicatesTestFailure && !segments.some((item) => item.category === 'test' && item.outcome === 'failed')) {
+    const candidate =
+      segments.find((item) => item.category === 'test' && item.outcome === 'unknown') ??
+      segments.find((item) => item.category === 'test')
+    if (candidate) {
+      candidate.outcome = 'failed'
+      candidate.basis = 'test-runner-summary'
+    } else if (testSegmentCount > 0) {
+      segments.push({ category: 'test', outcome: 'failed', basis: 'test-runner-summary' })
+    }
+  }
   const outcomeOf = (
     category: 'test' | 'typecheck',
   ): 'passed' | 'failed' | 'unknown' | 'not-run' => {

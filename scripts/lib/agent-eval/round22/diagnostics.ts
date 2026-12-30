@@ -137,6 +137,15 @@ export function classifyExecutionError(error: unknown, stageHint?: FailureStage)
   if (/验收器|独立验收|evaluateTask|评估.*异常/i.test(message)) {
     return { stage: 'evaluation', category: 'evaluator', summary }
   }
+  if (
+    error instanceof ReferenceError ||
+    error instanceof TypeError ||
+    error instanceof SyntaxError ||
+    /\bis not defined\b|\bis not a function\b|Cannot read propert(?:y|ies)/i.test(message)
+  ) {
+    // 评测器/运行器自身的 JavaScript 运行时错误属于评测基础设施异常，不是模型能力失败。
+    return { stage: 'evaluation', category: 'evaluator', summary }
+  }
   if (/报告.*写入|write.*report|写入.*report/i.test(message)) {
     return { stage: 'report-write', category: 'report-write', summary }
   }
