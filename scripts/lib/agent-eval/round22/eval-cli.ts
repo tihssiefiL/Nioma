@@ -49,6 +49,7 @@ import { collectEvalRuntimeDiagnostics, type EvalRuntimeDiagnostics } from './ru
 import {
   buildExecutionFailureReport,
   classifyExecutionError,
+  redactErrorSummary,
   writeFailureReportArtifacts,
   type ExecutionFailureReport,
   type FailureStage,
@@ -198,7 +199,15 @@ function renderPlanMarkdown(
     '',
     `- 生成时间：${plan.generatedAt}`,
     `- 模式：dry-run（未获授权不会发起任何真实模型调用）`,
-    `- 预算方案：${plan.budgetProfile ?? 'default（未指定显式方案）'}`,
+    `- 预算方案：${plan.budgetProfile ?? 'default（未指定显式方案）'}${plan.budgetPlanName ? `（${plan.budgetPlanName}）` : ''}`,
+    ...(plan.budgetPlanDescription ? [`- 方案说明：${plan.budgetPlanDescription}`] : []),
+    ...(plan.budgetPlanNotes ?? []).map((note) => `  - ${note}`),
+    ...(plan.profileCoverage?.omittedTaskIds.length
+      ? [
+          `  - 覆盖任务：${plan.profileCoverage.coveredTaskIds.join(',')}`,
+          `  - 未覆盖任务：${plan.profileCoverage.omittedTaskIds.join(',')}；原因：${plan.profileCoverage.omittedReason ?? 'UNKNOWN'}`,
+        ]
+      : []),
     `- 任务选择：${plan.taskSource}；选中任务 ${plan.taskIds.join(',')}（${plan.tasks.length} 项 × repeats ${plan.repeats} = ${plan.plannedRuns} 次运行）`,
     `- 渠道元数据：${target ? `${target.channelLabel}（${target.provider}，channelId=${target.channelId}）` : channel.selected ? `${channel.selected.label}（${channel.selected.provider}）` : '未找到/未解析（不影响计划展示）'}`,
     `- 模型：${target?.modelId ?? channel.selectedModel ?? '待配置'}`,
@@ -227,6 +236,29 @@ function renderPlanMarkdown(
         `| ${task.taskId} | ${task.category} | ${task.title.replace(/\|/g, '\\|')} | ${task.estimatedInputTokens} | ${task.estimatedOutputTokens} | ${task.estimatedRequests} | ${task.estimatedCostCny} | ${task.maxDurationMs} | ${task.worstCaseCostCny} | ${task.strictCostCapCny} |`,
     ),
     '',
+    ...(plan.tasks.some((task) => typeof task.maxRequests === 'number')
+      ? [
+          '## 逐任务校准明细',
+          '',
+          '| 任务 | 预计/最大请求 | 工具后续预算 | 工具调用预算 | 验证/答复预留 | 最大输入/输出 Token | 预计缓存读/写/推理 | 预计费用拆分（输入+缓存读+缓存写+输出+推理）(¥) | 预计/最大耗时(ms) |',
+          '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+          ...plan.tasks.map((task) => {
+            const b = task.estimatedCostBreakdown
+            return `| ${task.taskId} | ${task.estimatedRequests}/${task.maxRequests ?? '-'} | ${task.toolFollowupRequestBudget ?? '-'} | ${task.toolCallRequestBudget ?? '-'} | ${task.reservedVerificationRequests ?? '-'}/${task.reservedFinalAnswerRequests ?? '-'} | ${task.maxInputTokens}/${task.maxOutputTokens} | ${task.estimatedCacheReadTokens ?? '-'}/${task.estimatedCacheWriteTokens ?? '-'}/${task.estimatedReasoningTokens ?? '-'} | ${b ? `${b.inputCny}+${b.cacheReadCny}+${b.cacheWriteCny}+${b.outputCny}+${b.reasoningCny}=${b.totalCny}` : task.estimatedCostCny} | ${task.expectedDurationMs}/${task.maxDurationMs} |`
+          }),
+          '',
+          ...plan.tasks
+            .filter((task) => task.multiAgentBudget)
+            .flatMap((task) => {
+              const m = task.multiAgentBudget!
+              return [
+                `多 Agent 预算（${task.taskId}，父子共享）：父 ${m.parent.maxRequests} 请求 / ${m.parent.maxInputTokens} 输入 / ${m.parent.maxOutputTokens} 输出 / 上限 ¥${m.parent.strictCostCapCny}；子 ${m.children.count}×（每子 ${m.children.perChild.maxRequests} 请求 / ${m.children.perChild.maxInputTokens} 输入 / ${m.children.perChild.maxOutputTokens} 输出 / 上限 ¥${m.children.perChild.strictCostCapCny}）；合计上限 ¥${m.aggregate.strictCostCapCny}`,
+                ...m.notes.map((note) => `- ${note}`),
+                '',
+              ]
+            }),
+        ]
+      : []),
     '## 失败停止条件',
     '',
     ...plan.stopConditions.map((item) => `- ${item}`),
@@ -857,6 +889,14 @@ async function main(
             errorCategory: result.metadata.failure?.category ?? null,
             budgetStopCode: result.evidence.budgetStopCode ?? null,
             budgetStopReason: result.evidence.budgetStopReason ?? null,
+            hostDeliverableCount: result.evaluation?.deliverablesHostCount ?? null,
+            finalAnswerNormalTermination: result.evaluation?.finalAnswerNormalTermination ?? null,
+            lastAssistant: result.evidence.lastAssistant ?? null,
+            finalAnswerSummary: result.evidence.finalText
+              ? redactErrorSummary(result.evidence.finalText, 600)
+              : null,
+            childDeliveries: result.evidence.childDeliveries,
+            multiAgentSummary: result.evaluation?.multiAgentSummary ?? null,
           },
         })
       }

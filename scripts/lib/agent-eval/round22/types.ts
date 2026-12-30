@@ -282,6 +282,18 @@ export interface RequestDiagnostic {
   retryKind?: string
   requestType?: string
   startedAt: number
+  /** 本次请求实际暴露给模型的工具声明数量（0 表示未声明工具）。 */
+  exposedToolCount?: number
+  /** 本次请求体是否包含非空工具声明（脱敏后仅记录布尔与数量，不记录 schema 原文）。 */
+  toolDeclarationsIncluded?: boolean
+  /** 工具声明 schema 的本地 Token 估算（与上下文组成同一保守估算器）。 */
+  toolSchemaEstimatedTokens?: number
+  /** 运行时预算感知：本次请求是否处于 final-answer-only 阶段。 */
+  finalAnswerOnly?: boolean
+  /** 运行时是否在本次请求发送前移除工具声明。 */
+  toolsWithheld?: boolean
+  /** 发起本次请求时任务剩余请求次数（含本次）；缺失表示未知。 */
+  remainingRequests?: number | null
   /** 预算闸门发送前对该请求输入/输出 Token 的保守预占估算（用于核对预占是否过度保守）。 */
   estimatedInputTokens?: number | null
   estimatedOutputTokens?: number | null
@@ -503,6 +515,25 @@ export interface DimensionResult {
   earned: number
 }
 
+export interface MultiAgentSummary {
+  /** 委派是否实际发生（至少 1 个子交付记录）。 */
+  delegationOccurred: boolean
+  childDeliveryCount: number
+  parentAgentRequests: number
+  childAgentRequests: number
+  /** 父子费用分别统计（本地估算口径，基于 usage 记录；未知时 null）。 */
+  parentCostCny: number | null
+  childCostCny: number | null
+  costBasis: 'local-estimated-usage-records' | 'unavailable'
+  /** 子 Agent 并行等待窗口（最早开始到最晚结束）与子任务累计耗时。 */
+  childWaitTimeMs: number | null
+  childTotalDurationMs: number | null
+  /** 子交付改动文件中重复路径占比；无改动文件时为 null。 */
+  duplicateWorkRatio: number | null
+  /** 最终结果整合质量：complete / partial / failed / not-applicable。 */
+  resultIntegrationQuality: 'complete' | 'partial' | 'failed' | 'not-applicable'
+}
+
 export interface TaskEvaluation {
   taskId: string
   category: TaskCategory
@@ -552,10 +583,16 @@ export interface TaskEvaluation {
   deliverablesHostIdentified?: boolean
   /** 交付物是否已声明或由宿主识别。 */
   deliverablesRecorded?: boolean
+  /** 宿主识别交付物数量（去重路径数）。 */
+  deliverablesHostCount?: number
+  /** 最终答复是否有正常终止证据（无工具调用/正常结束原因/非中断）。 */
+  finalAnswerNormalTermination?: boolean
   /** 完成任务判定分类（区分虚假完成/未收尾/验证未完成/取消/预算/基础设施/正常）。 */
   completionClassification?: CompletionClassification
   /** 整体任务状态（与 status 相同；保留 blocked 等原始结论）。 */
   overallStatus?: EvaluationStatus
+  /** 多 Agent 任务额外记录（仅 multiAgentSpec 任务输出）。 */
+  multiAgentSummary?: MultiAgentSummary
   durationMs: number | null
   notes: string[]
 }

@@ -43,6 +43,8 @@ export interface PriceTable {
 export interface BudgetLimits {
   maxTasks?: number
   maxRequests?: number
+  /** 单任务最大模型请求数（按任务 id 单独限制；不影响其他任务的全局请求预算）。 */
+  maxRequestsByTask?: Record<string, number>
   /** 单任务 Token 上限（统一值，或按任务 id 的映射）。 */
   maxTokensPerTask?: TokenLimits | Record<string, TokenLimits>
   /** 按任务覆盖 Token 上限；键为任务 id（或 `taskId#run` 的基任务 id）。 */
@@ -136,6 +138,7 @@ export type BudgetDecisionCode =
   | 'STOPPED'
   | 'MAX_TASKS'
   | 'MAX_REQUESTS'
+  | 'TASK_REQUEST_LIMIT'
   | 'TASK_TOKEN_LIMIT'
   | 'TOTAL_INPUT_LIMIT'
   | 'TOTAL_OUTPUT_LIMIT'
@@ -860,6 +863,11 @@ export class BudgetController {
     return undefined
   }
 
+  private taskRequestLimit(taskId: string): number | undefined {
+    const base = taskId.includes('#') ? taskId.slice(0, taskId.indexOf('#')) : taskId
+    return this.limits.maxRequestsByTask?.[taskId] ?? this.limits.maxRequestsByTask?.[base]
+  }
+
   private taskDurationLimit(taskId: string): number | undefined {
     const base = this.baseTaskId(taskId)
     return (
@@ -1091,6 +1099,21 @@ export class BudgetController {
         estimatedInput,
         estimatedOutput,
         estimatedCost: null,
+      }
+    }
+    const taskRequestLimit = this.taskRequestLimit(input.taskId)
+    if (taskRequestLimit !== undefined) {
+      const taskRequests = this.taskRequests.get(input.taskId) ?? 0
+      if (taskRequests >= taskRequestLimit) {
+        const reason = `任务 ${input.taskId} 已达到最大模型请求数量 ${taskRequestLimit}`
+        this.taskStops.set(input.taskId, reason)
+        this.taskStopCodes.set(input.taskId, 'TASK_REQUEST_LIMIT')
+        return {
+          decision: { allowed: false, code: 'TASK_REQUEST_LIMIT', reason },
+          estimatedInput,
+          estimatedOutput,
+          estimatedCost: null,
+        }
       }
     }
 

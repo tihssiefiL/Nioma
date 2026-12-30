@@ -18,6 +18,7 @@ import type {
   EvalMode,
   EvaluationStatus,
   FailureClassification,
+  MultiAgentSummary,
   RequirementResult,
   RequirementDef,
   TaskDef,
@@ -331,6 +332,76 @@ function classifyTaskFailure(input: {
     return { classification: 'eval-infrastructure-failure', countsAsValidCapabilitySample: false, budgetAborted }
   }
   return { classification: 'model-failure', countsAsValidCapabilitySample: true, budgetAborted }
+}
+
+function buildMultiAgentSummary(
+  evidence: TaskRunEvidence | undefined,
+  requirements: readonly RequirementResult[],
+): MultiAgentSummary | undefined {
+  if (!evidence) return undefined
+  const deliveries = evidence.childDeliveries ?? []
+  const usage = evidence.usage ?? []
+  let parentRequests = 0
+  let childRequests = 0
+  let parentCost: number | null = null
+  let childCost: number | null = null
+  for (const record of usage) {
+    const isChild = record.ownership === 'child'
+    if (isChild) childRequests += 1
+    else parentRequests += 1
+    const cost =
+      typeof record.estimatedCostCny === 'number' && Number.isFinite(record.estimatedCostCny)
+        ? record.estimatedCostCny
+        : typeof record.providerCostCny === 'number' && Number.isFinite(record.providerCostCny)
+          ? record.providerCostCny
+          : null
+    if (cost !== null) {
+      if (isChild) childCost = Math.round(((childCost ?? 0) + cost) * 1_000_000) / 1_000_000
+      else parentCost = Math.round(((parentCost ?? 0) + cost) * 1_000_000) / 1_000_000
+    }
+  }
+  const intervals = deliveries
+    .filter(
+      (item): item is typeof item & { startedAt: number; finishedAt: number } =>
+        typeof item.startedAt === 'number' && typeof item.finishedAt === 'number',
+    )
+    .map((item) => ({ start: Math.min(item.startedAt, item.finishedAt), end: Math.max(item.startedAt, item.finishedAt) }))
+  const childWaitTimeMs =
+    intervals.length > 0
+      ? Math.max(...intervals.map((item) => item.end)) - Math.min(...intervals.map((item) => item.start))
+      : null
+  const childTotalDurationMs =
+    intervals.length > 0
+      ? intervals.reduce((sum, item) => sum + (item.end - item.start), 0)
+      : null
+  const changedEntries = deliveries.flatMap((item) => item.changedFiles ?? [])
+  const uniqueChanged = new Set(changedEntries)
+  const duplicateWorkRatio =
+    changedEntries.length > 0
+      ? Math.round((1 - uniqueChanged.size / changedEntries.length) * 10_000) / 10_000
+      : null
+  const passedRequirements = requirements.filter((item) => item.passed).length
+  const resultIntegrationQuality: MultiAgentSummary['resultIntegrationQuality'] =
+    requirements.length === 0
+      ? 'not-applicable'
+      : passedRequirements === requirements.length
+        ? 'complete'
+        : passedRequirements > 0
+          ? 'partial'
+          : 'failed'
+  return {
+    delegationOccurred: deliveries.length > 0,
+    childDeliveryCount: deliveries.length,
+    parentAgentRequests: parentRequests,
+    childAgentRequests: childRequests,
+    parentCostCny: parentCost,
+    childCostCny: childCost,
+    costBasis: parentCost !== null || childCost !== null ? 'local-estimated-usage-records' : 'unavailable',
+    childWaitTimeMs,
+    childTotalDurationMs,
+    duplicateWorkRatio,
+    resultIntegrationQuality,
+  }
 }
 
 export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Promise<TaskEvaluation> {
@@ -827,6 +898,9 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     deliverablesRecorded: executionDimensions.deliverablesRecorded,
     completionClassification,
     overallStatus: status,
+    ...(task.multiAgentSpec
+      ? { multiAgentSummary: buildMultiAgentSummary(evidence, requirements) }
+      : {}),
     durationMs:
       evidence?.startedAt !== undefined && evidence?.finishedAt !== undefined
         ? Math.max(0, evidence.finishedAt - evidence.startedAt)

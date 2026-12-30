@@ -156,27 +156,40 @@ function deliverableFlags(
   deliverablesDeclared: boolean
   deliverablesHostIdentified: boolean
   deliverablesRecorded: boolean
+  deliverablesHostCount: number
 } {
   const items = deliverables ?? []
   const declared = items.filter((item) => item.source !== 'host')
   const host = items.filter((item) => item.source === 'host')
   const deliverablesDeclared = declared.length > 0
-  let deliverablesHostIdentified = host.length > 0
+  const declaredPaths = new Set(
+    declared.map((item) => normalizeDeliverablePath(item.path ?? '')).filter(Boolean),
+  )
+  const hostPaths = new Set(host.map((item) => normalizeDeliverablePath(item.path ?? '')).filter(Boolean))
+  let deliverablesHostIdentified = hostPaths.size > 0
   if (deliverables === undefined) {
     // 旧证据没有交付物字段：只在有真实文件改动且模型未声明时，视为宿主可识别。
     deliverablesHostIdentified = changedFiles.length > 0 && !deliverablesDeclared
+    if (deliverablesHostIdentified) {
+      for (const path of changedFiles) {
+        const normalized = normalizeDeliverablePath(path)
+        if (normalized) hostPaths.add(normalized)
+      }
+    }
   } else if (!deliverablesHostIdentified && changedFiles.length > 0) {
-    const declaredPaths = new Set(
-      declared.map((item) => normalizeDeliverablePath(item.path ?? '')).filter(Boolean),
-    )
     deliverablesHostIdentified = changedFiles.some(
       (path) => !declaredPaths.has(normalizeDeliverablePath(path)),
     )
+    for (const path of changedFiles) {
+      const normalized = normalizeDeliverablePath(path)
+      if (normalized && !declaredPaths.has(normalized)) hostPaths.add(normalized)
+    }
   }
   return {
     deliverablesDeclared,
     deliverablesHostIdentified,
     deliverablesRecorded: deliverablesDeclared || deliverablesHostIdentified,
+    deliverablesHostCount: hostPaths.size,
   }
 }
 
@@ -188,6 +201,10 @@ export interface AgentExecutionDimensions {
   deliverablesDeclared: boolean
   deliverablesHostIdentified: boolean
   deliverablesRecorded: boolean
+  /** 宿主根据真实改动/工具证据识别的交付物数量（去重后的路径数）。 */
+  deliverablesHostCount: number
+  /** 最终答复是否存在正常终止证据（无工具调用、正常 finish_reason、非中断/预算停止）。 */
+  finalAnswerNormalTermination: boolean
 }
 
 export function computeAgentExecutionDimensions(input: {
@@ -240,6 +257,7 @@ export function computeAgentExecutionDimensions(input: {
     agentSelfVerified,
     agentFinalAnswerCompleted,
     ...deliverables,
+    finalAnswerNormalTermination: agentFinalAnswerCompleted,
   }
 }
 

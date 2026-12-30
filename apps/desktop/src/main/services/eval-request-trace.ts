@@ -23,6 +23,9 @@ export const EVAL_TRACE_HEADERS = {
   attempt: 'x-nioma-eval-attempt',
   intent: 'x-nioma-eval-intent',
   strict: 'x-nioma-eval-strict',
+  finalAnswerOnly: 'x-nioma-eval-final-answer-only',
+  toolsWithheld: 'x-nioma-eval-tools-withheld',
+  remainingRequests: 'x-nioma-eval-remaining-requests',
 } as const
 
 export type EvalRequestKind =
@@ -47,6 +50,12 @@ export interface EvalRequestTrace {
   attempt: number
   intent?: string
   strict?: boolean
+  /** 本次请求是否处于 final-answer-only 阶段（仅由运行时预算感知写入的布尔观测）。 */
+  finalAnswerOnly?: boolean
+  /** 本次请求是否在发送前移除了工具声明。 */
+  toolsWithheld?: boolean
+  /** 发起本次请求时任务剩余模型请求次数（含本次）；UNKNOWN 时不写入。 */
+  remainingRequests?: number | null
   /** 原始 kind 头部值（未知值时保留用于诊断）。 */
   rawKind?: string
 }
@@ -120,6 +129,11 @@ export function parseEvalRequestTrace(headers: Record<string, string | undefined
   const attemptRaw = pick('attempt')
   const attempt = attemptRaw ? Number.parseInt(attemptRaw, 10) : 1
   const strict = pick('strict') === '1'
+  const finalAnswerOnlyRaw = pick('finalAnswerOnly')
+  const toolsWithheldRaw = pick('toolsWithheld')
+  const remainingRaw = pick('remainingRequests')
+  const remainingParsed =
+    remainingRaw !== undefined && /^\d+$/.test(remainingRaw) ? Number.parseInt(remainingRaw, 10) : undefined
   const ownershipRaw = pick('ownership')
   const ownership: 'main' | 'child' = ownershipRaw === 'child' ? 'child' : 'main'
   const sessionId = pick('session')
@@ -135,6 +149,19 @@ export function parseEvalRequestTrace(headers: Record<string, string | undefined
     ...(agentId ? { agentId } : {}),
     ...(intent ? { intent } : {}),
     ...(strict ? { strict: true } : {}),
+    ...(finalAnswerOnlyRaw === '1'
+      ? { finalAnswerOnly: true }
+      : finalAnswerOnlyRaw === '0'
+        ? { finalAnswerOnly: false }
+        : {}),
+    ...(toolsWithheldRaw === '1'
+      ? { toolsWithheld: true }
+      : toolsWithheldRaw === '0'
+        ? { toolsWithheld: false }
+        : {}),
+    ...(remainingParsed !== undefined && Number.isFinite(remainingParsed)
+      ? { remainingRequests: remainingParsed }
+      : {}),
     rawKind,
   }
 }
@@ -175,6 +202,12 @@ export interface EvalTraceControl {
   /** 追加写入评测追踪日志（可选；仅写本地隔离目录）。 */
   traceFile?: string
   onRecord?: (record: EvalTraceRecord) => void
+  /** 运行时预算感知为下一次请求写入的只读观测提示（不写入请求正文）。 */
+  requestHints?: {
+    finalAnswerOnly?: boolean
+    toolsWithheld?: boolean
+    remainingRequests?: number | null
+  }
 }
 
 type StreamFn = (
@@ -269,6 +302,7 @@ export function createEvalTracedStreamFunction(
         else if (state.lastNetworkError) kind = 'network-retry'
         else kind = 'unknown'
       }
+      const hints = control.requestHints
       const trace: Record<string, string> = {
         [EVAL_TRACE_HEADERS.version]: EVAL_TRACE_VERSION,
         [EVAL_TRACE_HEADERS.session]: control.sessionId,
@@ -279,6 +313,15 @@ export function createEvalTracedStreamFunction(
         [EVAL_TRACE_HEADERS.intent]: intent,
         ...(control.runId ? { [EVAL_TRACE_HEADERS.run]: control.runId } : {}),
         ...(control.strictZeroRetry ? { [EVAL_TRACE_HEADERS.strict]: '1' } : {}),
+        ...(typeof hints?.finalAnswerOnly === 'boolean'
+          ? { [EVAL_TRACE_HEADERS.finalAnswerOnly]: hints.finalAnswerOnly ? '1' : '0' }
+          : {}),
+        ...(typeof hints?.toolsWithheld === 'boolean'
+          ? { [EVAL_TRACE_HEADERS.toolsWithheld]: hints.toolsWithheld ? '1' : '0' }
+          : {}),
+        ...(typeof hints?.remainingRequests === 'number' && Number.isFinite(hints.remainingRequests)
+          ? { [EVAL_TRACE_HEADERS.remainingRequests]: String(Math.max(0, Math.floor(hints.remainingRequests))) }
+          : {}),
       }
       const nextInit: RequestInit = { ...(init ?? {}) }
       const baseHeaders =

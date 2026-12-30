@@ -15,7 +15,7 @@ import {
   type CapturedProviderUsage,
   type UsageParseContext,
 } from './round22/usage-capture'
-import { applyRequestOutputLimit } from './round22/token-estimate'
+import { applyRequestOutputLimit, estimateTextTokens, TOOL_OVERHEAD_TOKENS } from './round22/token-estimate'
 import { redactErrorSummary } from './round22/diagnostics'
 import type { RequestDiagnostic } from './round22/types'
 import {
@@ -215,6 +215,28 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
               ? 'stream'
               : 'json'
             : 'unknown'
+        const rawToolDefs =
+          body && typeof body === 'object'
+            ? (Array.isArray(body.tools)
+                ? body.tools
+                : Array.isArray(body.functions)
+                  ? body.functions
+                  : undefined)
+            : undefined
+        const exposedToolCount = Array.isArray(rawToolDefs) ? rawToolDefs.length : 0
+        const toolDeclarationsIncluded = exposedToolCount > 0
+        let toolSchemaEstimatedTokens = 0
+        if (rawToolDefs !== undefined) {
+          try {
+            const serialized = JSON.stringify(rawToolDefs)
+            toolSchemaEstimatedTokens =
+              exposedToolCount > 0
+                ? estimateTextTokens(serialized) + exposedToolCount * TOOL_OVERHEAD_TOKENS
+                : 0
+          } catch {
+            toolSchemaEstimatedTokens = 0
+          }
+        }
         const baseDiagnostic: RequestDiagnostic = {
           requestId: localRequestId,
           localRequestId,
@@ -223,6 +245,12 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
           requestKind,
           requestType,
           startedAt,
+          exposedToolCount,
+          toolDeclarationsIncluded,
+          toolSchemaEstimatedTokens,
+          ...(typeof trace?.finalAnswerOnly === 'boolean' ? { finalAnswerOnly: trace.finalAnswerOnly } : {}),
+          ...(typeof trace?.toolsWithheld === 'boolean' ? { toolsWithheld: trace.toolsWithheld } : {}),
+          ...(trace?.remainingRequests !== undefined ? { remainingRequests: trace.remainingRequests } : {}),
         }
         const gate = options.beforeRequest?.({
           index,

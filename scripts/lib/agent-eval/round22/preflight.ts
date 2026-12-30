@@ -26,6 +26,18 @@ import {
   buildRuntimeRetryPreflightEvidence,
   type LoadedRetryPolicy,
 } from './runtime-retry'
+import {
+  FIRST_BATCH_BUDGET_PROFILES,
+  FIRST_BATCH_BUDGET_PROFILE_IDS,
+  CALIBRATED_TASK_BUDGET_BY_ID,
+  computeCalibratedTaskBudget,
+  computeMultiAgentSubBudgetCaps,
+  getFirstBatchBudgetProfile,
+  isFirstBatchBudgetProfileId,
+  validateFirstBatchProfileTaskSelection,
+  type FirstBatchBudgetProfileId,
+  type TaskBudgetCalibrationSpec,
+} from '../round23/first-batch-10'
 
 export type { Round22ChannelSummary } from './target'
 
@@ -80,7 +92,8 @@ export const A1_64K_BUDGET_PROFILE = {
 } as const
 
 export type A1BudgetProfileId = typeof A1_64K_BUDGET_PROFILE_ID
-export const SUPPORTED_BUDGET_PROFILES = [A1_64K_BUDGET_PROFILE_ID] as const
+export type BudgetProfileId = A1BudgetProfileId | FirstBatchBudgetProfileId
+export const SUPPORTED_BUDGET_PROFILES = [A1_64K_BUDGET_PROFILE_ID, ...FIRST_BATCH_BUDGET_PROFILE_IDS] as const
 
 export interface ChannelInspection {
   found: boolean
@@ -192,6 +205,14 @@ export function inspectChannelMetadata(options: ChannelInspectOptions = {}): Cha
   }
 }
 
+export interface TaskMultiAgentBudgetPlan {
+  parent: { estimatedRequests: number; maxRequests: number; estimatedInputTokens: number; maxInputTokens: number; estimatedOutputTokens: number; maxOutputTokens: number; expectedDurationMs: number; maxDurationMs: number; strictCostCapCny: number }
+  children: { count: number; perChild: { estimatedRequests: number; maxRequests: number; estimatedInputTokens: number; maxInputTokens: number; estimatedOutputTokens: number; maxOutputTokens: number; expectedDurationMs: number; maxDurationMs: number; strictCostCapCny: number } }
+  aggregate: { maxInputTokens: number; maxOutputTokens: number; strictCostCapCny: number; maxRequests: number }
+  sharedTaskBudget: true
+  notes: string[]
+}
+
 export interface TaskBudgetPlan {
   taskId: string
   category: string
@@ -206,6 +227,26 @@ export interface TaskBudgetPlan {
   maxOutputTokens: number
   worstCaseCostCny: number
   strictCostCapCny: number
+  /** Round 23.5 校准方案补充字段（旧默认计划可缺省）。 */
+  maxRequests?: number
+  userTurnRequests?: number
+  toolFollowupRequestBudget?: number
+  toolCallRequestBudget?: number
+  reservedVerificationRequests?: number
+  reservedFinalAnswerRequests?: number
+  estimatedCacheReadTokens?: number
+  estimatedCacheWriteTokens?: number
+  estimatedReasoningTokens?: number
+  estimatedCostBreakdown?: {
+    inputCny: number
+    cacheReadCny: number
+    cacheWriteCny: number
+    outputCny: number
+    reasoningCny: number
+    totalCny: number
+  }
+  calibrationRationale?: string
+  multiAgentBudget?: TaskMultiAgentBudgetPlan
 }
 
 export interface FirstBatchPlan {
@@ -230,8 +271,13 @@ export interface FirstBatchPlan {
   strictTotalCostCapCny: number
   maxTotalRequests: number
   maxTotalDurationMs: number
-  /** 显式预算方案（未指定为 null）；当前仅支持 a1-64k。 */
-  budgetProfile: A1BudgetProfileId | null
+  /** 显式预算方案（未指定或不适用为 null）。 */
+  budgetProfile: BudgetProfileId | null
+  /** Round 23.5 显式方案元信息（旧计划/默认计划为 undefined）。 */
+  budgetPlanName?: string
+  budgetPlanDescription?: string
+  budgetPlanNotes?: string[]
+  profileCoverage?: { coveredTaskIds: string[]; omittedTaskIds: string[]; omittedReason: string | null }
   pricing: typeof DEFAULT_PRICING
   stopConditions: string[]
   note: string
@@ -288,6 +334,81 @@ function estimateForTask(
   }
 }
 
+function calibratedTaskPlan(
+  task: TaskDef,
+  spec: TaskBudgetCalibrationSpec,
+  pricing: typeof DEFAULT_PRICING,
+  maxCostPerTaskCny?: number,
+): TaskBudgetPlan {
+  const calibrated = computeCalibratedTaskBudget(spec, pricing)
+  const sub = computeMultiAgentSubBudgetCaps(spec, pricing)
+  const cap = Math.min(
+    calibrated.strictCostCapCny,
+    maxCostPerTaskCny ?? calibrated.strictCostCapCny,
+  )
+  const roundedCap = Number.isFinite(cap) ? Math.round(cap * 1_000_000) / 1_000_000 : cap
+  return {
+    taskId: task.id,
+    category: task.category,
+    title: task.title,
+    estimatedInputTokens: calibrated.estimatedInputTokens,
+    estimatedOutputTokens: calibrated.estimatedOutputTokens,
+    estimatedRequests: calibrated.estimatedRequests,
+    estimatedCostCny: calibrated.estimatedCostCny,
+    expectedDurationMs: calibrated.expectedDurationMs,
+    maxDurationMs: calibrated.maxDurationMs,
+    maxInputTokens: calibrated.maxInputTokens,
+    maxOutputTokens: calibrated.maxOutputTokens,
+    worstCaseCostCny: calibrated.worstCaseCostCny,
+    strictCostCapCny: roundedCap,
+    maxRequests: calibrated.maxRequests,
+    userTurnRequests: calibrated.userTurnRequests,
+    toolFollowupRequestBudget: calibrated.toolFollowupRequestBudget,
+    toolCallRequestBudget: calibrated.toolCallRequestBudget,
+    reservedVerificationRequests: calibrated.reservedVerificationRequests,
+    reservedFinalAnswerRequests: calibrated.reservedFinalAnswerRequests,
+    estimatedCacheReadTokens: calibrated.estimatedCacheReadTokens,
+    estimatedCacheWriteTokens: calibrated.estimatedCacheWriteTokens,
+    estimatedReasoningTokens: calibrated.estimatedReasoningTokens,
+    estimatedCostBreakdown: calibrated.estimatedCostBreakdown,
+    calibrationRationale: calibrated.rationale,
+    ...(sub && spec.multiAgent
+      ? {
+          multiAgentBudget: {
+            parent: {
+              estimatedRequests: spec.multiAgent.parent.estimatedRequests,
+              maxRequests: spec.multiAgent.parent.maxRequests,
+              estimatedInputTokens: spec.multiAgent.parent.estimatedInputTokens,
+              maxInputTokens: spec.multiAgent.parent.maxInputTokens,
+              estimatedOutputTokens: spec.multiAgent.parent.estimatedOutputTokens,
+              maxOutputTokens: spec.multiAgent.parent.maxOutputTokens,
+              expectedDurationMs: spec.multiAgent.parent.expectedDurationMs,
+              maxDurationMs: spec.multiAgent.parent.maxDurationMs,
+              strictCostCapCny: sub.parent.strictCostCapCny,
+            },
+            children: {
+              count: spec.multiAgent.children.count,
+              perChild: {
+                estimatedRequests: spec.multiAgent.children.perChild.estimatedRequests,
+                maxRequests: spec.multiAgent.children.perChild.maxRequests,
+                estimatedInputTokens: spec.multiAgent.children.perChild.estimatedInputTokens,
+                maxInputTokens: spec.multiAgent.children.perChild.maxInputTokens,
+                estimatedOutputTokens: spec.multiAgent.children.perChild.estimatedOutputTokens,
+                maxOutputTokens: spec.multiAgent.children.perChild.maxOutputTokens,
+                expectedDurationMs: spec.multiAgent.children.perChild.expectedDurationMs,
+                maxDurationMs: spec.multiAgent.children.perChild.maxDurationMs,
+                strictCostCapCny: sub.children.perChild.strictCostCapCny,
+              },
+            },
+            aggregate: sub.aggregate,
+            sharedTaskBudget: true,
+            notes: spec.multiAgent.notes,
+          },
+        }
+      : {}),
+  }
+}
+
 export function buildFirstBatchPlan(options: {
   repeats?: number
   pricing?: typeof DEFAULT_PRICING
@@ -297,29 +418,48 @@ export function buildFirstBatchPlan(options: {
   taskSource?: TaskSelectionSource
   /** 是否对 A1 应用离线候选预算（默认 true；real-provider 预检显式传 false）。 */
   applyA1OfflineCandidate?: boolean
-  /** 显式预算方案；仅支持 a1-64k，且只对明确选择的 A1 单任务生效，绝不自动扩大范围。 */
-  budgetProfile?: A1BudgetProfileId | null
+  /** 显式预算方案；a1-64k 仅对 A1 单任务生效，r23-* 方案要求匹配的任务集合，绝不自动扩大范围。 */
+  budgetProfile?: BudgetProfileId | null
 } = {}): FirstBatchPlan {
   const repeats = options.repeats ?? 1
   const pricing = options.pricing ?? DEFAULT_PRICING
   const tasks = options.tasks ?? firstBatchTasks()
-  const profileRequested = options.budgetProfile === A1_64K_BUDGET_PROFILE_ID
-  const profileApplies =
-    profileRequested && repeats === 1 && tasks.length === 1 && tasks[0]!.id === A1_64K_BUDGET_PROFILE.taskId
-  const applyCandidate = profileApplies || options.applyA1OfflineCandidate !== false
+  const requestedProfile = options.budgetProfile ?? null
+  const a1ProfileRequested = requestedProfile === A1_64K_BUDGET_PROFILE_ID
+  const a1ProfileApplies =
+    a1ProfileRequested && repeats === 1 && tasks.length === 1 && tasks[0]!.id === A1_64K_BUDGET_PROFILE.taskId
+  const r23ProfileRequested = isFirstBatchBudgetProfileId(requestedProfile) ? requestedProfile : null
+  const r23SelectionValid =
+    r23ProfileRequested !== null &&
+    repeats === 1 &&
+    validateFirstBatchProfileTaskSelection(r23ProfileRequested, tasks.map((item) => item.id)).ok
+  const r23ProfileApplies = r23ProfileRequested !== null && r23SelectionValid
+  const activeProfile: BudgetProfileId | null = a1ProfileApplies
+    ? A1_64K_BUDGET_PROFILE_ID
+    : r23ProfileApplies
+      ? r23ProfileRequested
+      : null
+  const r23Profile = r23ProfileApplies ? getFirstBatchBudgetProfile(r23ProfileRequested) : null
+  const applyCandidate = a1ProfileApplies || options.applyA1OfflineCandidate !== false
   const taskSource: TaskSelectionSource =
     options.taskSource ?? (options.tasks ? 'explicit-tasks' : 'first-batch')
   let strictTotal =
     options.strictTotalCostCapCny ??
     Math.min(HARD_MAX_REAL_BUDGET_CNY, DEFAULT_MAX_TOTAL_BUDGET_CNY * repeats)
-  if (profileApplies) {
+  if (a1ProfileApplies) {
     strictTotal = Math.min(strictTotal, A1_64K_BUDGET_PROFILE.maxTotalCostCny)
+  } else if (r23Profile) {
+    strictTotal = Math.min(strictTotal, r23Profile.totalCostCapCny)
   } else if (applyCandidate && tasks.length === 1 && tasks[0]!.id === A1_OFFLINE_CANDIDATE_BUDGET.taskId) {
     // 候选总费用上限按运行次数（repeats）计；单次运行严格为 ¥1。
     strictTotal = Math.min(strictTotal, A1_OFFLINE_CANDIDATE_BUDGET.maxTotalCostCny * repeats)
   }
   const perTaskCap = options.maxCostPerTaskCny ?? DEFAULT_MAX_TASK_BUDGET_CNY
   const plannedTasks: TaskBudgetPlan[] = tasks.map((task) => {
+    const spec = r23Profile ? CALIBRATED_TASK_BUDGET_BY_ID[task.id] : undefined
+    if (r23Profile && spec) {
+      return calibratedTaskPlan(task, spec, pricing, options.maxCostPerTaskCny)
+    }
     const estimate = estimateForTask(task, pricing, { applyA1OfflineCandidate: applyCandidate })
     const isA1Candidate =
       applyCandidate && task.id === A1_OFFLINE_CANDIDATE_BUDGET.taskId
@@ -339,6 +479,15 @@ export function buildFirstBatchPlan(options: {
   const sum = (pick: (item: TaskBudgetPlan) => number): number =>
     plannedTasks.reduce((total, item) => total + pick(item), 0)
   const withRepeats = (pick: (item: TaskBudgetPlan) => number): number => sum(pick) * repeats
+  const calibratedMaxRequests = plannedTasks.every((item) => typeof item.maxRequests === 'number')
+    ? plannedTasks.reduce((total, item) => total + (item.maxRequests ?? 0), 0)
+    : null
+  const maxTotalRequests = a1ProfileApplies
+    ? A1_64K_BUDGET_PROFILE.maxRequests
+    : r23Profile && calibratedMaxRequests !== null
+      ? calibratedMaxRequests
+      : Math.ceil(withRepeats((item) => item.estimatedRequests) * 1.2)
+  const omittedTaskIds = r23Profile?.omittedTaskIds ?? []
   return {
     generatedAt: new Date().toISOString(),
     mode: 'dry-run',
@@ -355,15 +504,25 @@ export function buildFirstBatchPlan(options: {
     totalMaxInputTokens: withRepeats((item) => item.maxInputTokens),
     totalMaxOutputTokens: withRepeats((item) => item.maxOutputTokens),
     strictTotalCostCapCny: strictTotal,
-    maxTotalRequests: profileApplies
-      ? A1_64K_BUDGET_PROFILE.maxRequests
-      : Math.ceil(withRepeats((item) => item.estimatedRequests) * 1.2),
+    maxTotalRequests,
     maxTotalDurationMs: withRepeats((item) => item.maxDurationMs),
-    budgetProfile: profileApplies ? A1_64K_BUDGET_PROFILE_ID : null,
+    budgetProfile: activeProfile,
+    ...(r23Profile
+      ? {
+          budgetPlanName: r23Profile.name,
+          budgetPlanDescription: r23Profile.description,
+          budgetPlanNotes: r23Profile.notes,
+          profileCoverage: {
+            coveredTaskIds: r23Profile.taskIds,
+            omittedTaskIds: r23Profile.omittedTaskIds ?? [],
+            omittedReason: r23Profile.omittedReason ?? null,
+          },
+        }
+      : {}),
     pricing,
     stopConditions: [
       '全局预算（已结算 usage + 在途预占）达到总费用/总输入输出 Token/总时长/最大请求数上限立即停止后续任务与请求',
-      '单任务预算（已结算 usage + 在途预占）超过该任务独立费用/Token/时长上限仅停止该任务后续请求（全局仍有额度时其他任务继续）',
+      '单任务预算（已结算 usage + 在途预占）超过该任务独立费用/Token/时长/最大请求数上限仅停止该任务后续请求（全局仍有额度时其他任务继续）',
       '每次模型请求发送前必须原子预占；预算不足/无法可靠估算/缺少价格时直接拒绝，不转发上游（上游实收请求数为 0）',
       '请求完成、流式响应中断、异常或取消时按 Provider usage 或预占上界结算；重复结算幂等，取消且未发送释放预占',
       '严格费用上限模式下 Provider 未返回 usage、出现未知计费项或费用未知时立即停止后续调用',
@@ -395,8 +554,8 @@ export interface Round22CliOptions {
   runRehearsal: boolean
   mockScenario: string
   model?: string
-  /** 显式选择的预算方案（仅 a1-64k；未指定为 undefined）。 */
-  budgetProfile?: A1BudgetProfileId
+  /** 显式选择的预算方案（a1-64k 或 Round 23.5 首批方案；未指定为 undefined）。 */
+  budgetProfile?: BudgetProfileId
   /** 命令行是否显式传了 --dry-run（任何情况下都禁止真实模型调用）。 */
   dryRunRequested: boolean
   errors: string[]
@@ -540,14 +699,14 @@ export function parseRound22Options(
   }
   const budgetProfileFlagPresent = argv.includes('--budget-profile')
   const budgetProfileRaw = readFlag(argv, '--budget-profile')
-  let budgetProfile: A1BudgetProfileId | undefined
+  let budgetProfile: BudgetProfileId | undefined
   if (budgetProfileFlagPresent && (budgetProfileRaw === undefined || budgetProfileRaw.trim().length === 0)) {
     errors.push(`--budget-profile 需要预算方案名（当前支持：${SUPPORTED_BUDGET_PROFILES.join('、')}）`)
   } else if (budgetProfileRaw !== undefined && budgetProfileRaw.trim().length > 0) {
     const normalized = budgetProfileRaw.trim()
     if (!(SUPPORTED_BUDGET_PROFILES as readonly string[]).includes(normalized)) {
-      errors.push(`未知预算方案：${normalized}（当前仅支持：${SUPPORTED_BUDGET_PROFILES.join('、')}）`)
-    } else {
+      errors.push(`未知预算方案：${normalized}（当前支持：${SUPPORTED_BUDGET_PROFILES.join('、')}）`)
+    } else if (normalized === A1_64K_BUDGET_PROFILE_ID) {
       budgetProfile = normalized as A1BudgetProfileId
       if (!(tasksFlagPresent && !firstBatchFlag && tasks.length === 1 && tasks[0] === A1_64K_BUDGET_PROFILE.taskId)) {
         errors.push(
@@ -563,6 +722,49 @@ export function parseRound22Options(
       if (maxRequests !== undefined && maxRequests > A1_64K_BUDGET_PROFILE.maxRequests) {
         errors.push(
           `预算方案 ${normalized} 最大请求数为 ${A1_64K_BUDGET_PROFILE.maxRequests}，--max-requests=${maxRequests} 超过该方案上限`,
+        )
+      }
+      if (mode !== 'dry-run' && mode !== 'preflight' && mode !== 'real-provider') {
+        errors.push(`预算方案 ${normalized} 仅支持 dry-run 或 real-provider 模式，收到：${mode}`)
+      }
+    } else if (isFirstBatchBudgetProfileId(normalized)) {
+      const profile = getFirstBatchBudgetProfile(normalized)
+      budgetProfile = normalized
+      const explicitTaskIds = tasks
+      if (firstBatchFlag) {
+        if (profile.selection !== 'exact') {
+          errors.push(
+            `预算方案 ${normalized} 需要显式 --tasks（可覆盖：${profile.taskIds.join(',')}），不能与 --first-batch 同时使用`,
+          )
+        } else {
+          const check = validateFirstBatchProfileTaskSelection(profile.id, profile.taskIds)
+          if (!check.ok) errors.push(...check.issues)
+        }
+      } else if (tasksFlagPresent) {
+        if (explicitTaskIds.length > 0) {
+          const check = validateFirstBatchProfileTaskSelection(profile.id, explicitTaskIds)
+          if (!check.ok) errors.push(...check.issues)
+        }
+      } else if (profile.id === 'r23-standard') {
+        errors.push('预算方案 r23-standard 需要显式传 --first-batch 或 --tasks 选择首批 10 项')
+      } else {
+        errors.push(
+          `预算方案 ${normalized}（${profile.name}）需要显式 --tasks 指定任务（可覆盖：${profile.taskIds.join(',')}）`,
+        )
+      }
+      if (repeats !== 1) {
+        errors.push(`预算方案 ${normalized} 仅支持 --repeats 1，收到：${repeatsRaw}`)
+      }
+      if (maxConcurrency !== 1) {
+        errors.push(`预算方案 ${normalized} 要求 --max-concurrency 1，收到：${concurrencyRaw}`)
+      }
+      const profileMaxRequests = profile.taskIds.reduce(
+        (total, id) => total + (CALIBRATED_TASK_BUDGET_BY_ID[id]?.maxRequests ?? 0),
+        0,
+      )
+      if (maxRequests !== undefined && maxRequests > profileMaxRequests) {
+        errors.push(
+          `预算方案 ${normalized} 最大请求数为 ${profileMaxRequests}，--max-requests=${maxRequests} 超过该方案上限`,
         )
       }
       if (mode !== 'dry-run' && mode !== 'preflight' && mode !== 'real-provider') {
@@ -648,7 +850,7 @@ export interface ReportTargetExtras {
   taskSelection: { taskIds: string[]; source: string; repeats: number; plannedTasks: number }
   pricingProvenance: PricingProvenance | null
   budgetProfile: {
-    id: A1BudgetProfileId
+    id: string
     taskId: string
     maxInputTokens: number
     maxOutputTokens: number
@@ -661,6 +863,13 @@ export interface ReportTargetExtras {
     maxTotalCostCny: number
     maxCostPerTaskCny: number
     worstCaseCostCny: number
+    /** Round 23.5 方案元信息（a1-64k 缺省）。 */
+    planId?: string
+    planName?: string
+    taskIds?: string[]
+    taskCount?: number
+    omittedTaskIds?: string[]
+    omittedReason?: string | null
   } | null
 }
 
@@ -671,6 +880,49 @@ export function buildReportTargetExtras(preflight: PreflightReport): ReportTarge
   const profileTask =
     preflight.plan.budgetProfile === A1_64K_BUDGET_PROFILE_ID
       ? preflight.plan.tasks.find((item) => item.taskId === A1_64K_BUDGET_PROFILE.taskId) ?? null
+      : null
+  const r23Profile =
+    preflight.plan.budgetProfile && isFirstBatchBudgetProfileId(preflight.plan.budgetProfile)
+      ? getFirstBatchBudgetProfile(preflight.plan.budgetProfile)
+      : null
+  const reportBudgetProfile = profileTask
+    ? {
+        id: A1_64K_BUDGET_PROFILE_ID,
+        taskId: profileTask.taskId,
+        maxInputTokens: profileTask.maxInputTokens,
+        maxOutputTokens: profileTask.maxOutputTokens,
+        maxTotalTokens: profileTask.maxInputTokens + profileTask.maxOutputTokens,
+        maxRequests: preflight.plan.maxTotalRequests,
+        maxDurationMs: profileTask.maxDurationMs,
+        maxConcurrency: A1_64K_BUDGET_PROFILE.maxConcurrency,
+        maxRetries: A1_64K_BUDGET_PROFILE.maxRetries,
+        allowModelFallback: A1_64K_BUDGET_PROFILE.allowModelFallback,
+        maxTotalCostCny: preflight.plan.strictTotalCostCapCny,
+        maxCostPerTaskCny: profileTask.strictCostCapCny,
+        worstCaseCostCny: profileTask.worstCaseCostCny,
+      }
+    : r23Profile
+      ? {
+          id: r23Profile.id,
+          taskId: r23Profile.id,
+          maxInputTokens: preflight.plan.totalMaxInputTokens,
+          maxOutputTokens: preflight.plan.totalMaxOutputTokens,
+          maxTotalTokens: preflight.plan.totalMaxInputTokens + preflight.plan.totalMaxOutputTokens,
+          maxRequests: preflight.plan.maxTotalRequests,
+          maxDurationMs: preflight.plan.maxTotalDurationMs,
+          maxConcurrency: r23Profile.concurrency,
+          maxRetries: r23Profile.retries,
+          allowModelFallback: r23Profile.allowModelFallback,
+          maxTotalCostCny: preflight.plan.strictTotalCostCapCny,
+          maxCostPerTaskCny: Math.max(...preflight.plan.tasks.map((item) => item.strictCostCapCny)),
+          worstCaseCostCny: preflight.plan.totalWorstCaseCostCny,
+          planId: r23Profile.id,
+          planName: r23Profile.name,
+          taskIds: [...preflight.plan.taskIds],
+          taskCount: preflight.plan.taskIds.length,
+          omittedTaskIds: [...(r23Profile.omittedTaskIds ?? [])],
+          omittedReason: r23Profile.omittedReason ?? null,
+        }
       : null
   return {
     target: target
@@ -690,24 +942,7 @@ export function buildReportTargetExtras(preflight: PreflightReport): ReportTarge
       plannedTasks: preflight.plan.plannedRuns,
     },
     pricingProvenance: preflight.pricingProvenance,
-    budgetProfile:
-      preflight.plan.budgetProfile === A1_64K_BUDGET_PROFILE_ID && profileTask
-        ? {
-            id: A1_64K_BUDGET_PROFILE_ID,
-            taskId: profileTask.taskId,
-            maxInputTokens: profileTask.maxInputTokens,
-            maxOutputTokens: profileTask.maxOutputTokens,
-            maxTotalTokens: profileTask.maxInputTokens + profileTask.maxOutputTokens,
-            maxRequests: preflight.plan.maxTotalRequests,
-            maxDurationMs: profileTask.maxDurationMs,
-            maxConcurrency: A1_64K_BUDGET_PROFILE.maxConcurrency,
-            maxRetries: A1_64K_BUDGET_PROFILE.maxRetries,
-            allowModelFallback: A1_64K_BUDGET_PROFILE.allowModelFallback,
-            maxTotalCostCny: preflight.plan.strictTotalCostCapCny,
-            maxCostPerTaskCny: profileTask.strictCostCapCny,
-            worstCaseCostCny: profileTask.worstCaseCostCny,
-          }
-        : null,
+    budgetProfile: reportBudgetProfile,
   }
 }
 
@@ -720,9 +955,14 @@ export function buildRealBudgetLimits(
   options: Pick<Round22CliOptions, 'maxConcurrency' | 'maxRequests' | 'confirmBudgetCny'>,
 ): BudgetLimits {
   const profile = plan.budgetProfile === A1_64K_BUDGET_PROFILE_ID ? A1_64K_BUDGET_PROFILE : null
+  const r23Profile =
+    plan.budgetProfile && isFirstBatchBudgetProfileId(plan.budgetProfile)
+      ? getFirstBatchBudgetProfile(plan.budgetProfile)
+      : null
   const maxTokensPerTaskByTask: Record<string, TokenLimits> = {}
   const maxCostPerTaskCnyByTask: Record<string, number> = {}
   const maxTaskDurationMsByTask: Record<string, number> = {}
+  const maxRequestsByTask: Record<string, number> = {}
   for (const item of plan.tasks) {
     maxTokensPerTaskByTask[item.taskId] = {
       input: item.maxInputTokens,
@@ -731,12 +971,19 @@ export function buildRealBudgetLimits(
     }
     maxCostPerTaskCnyByTask[item.taskId] = item.strictCostCapCny
     maxTaskDurationMsByTask[item.taskId] = item.maxDurationMs
+    if (typeof item.maxRequests === 'number' && item.maxRequests > 0) {
+      maxRequestsByTask[item.taskId] = item.maxRequests
+    }
   }
+  const hasPerTaskRequestLimits = Object.keys(maxRequestsByTask).length > 0
   return {
     maxTasks: plan.plannedRuns,
-    maxRequests: profile
-      ? Math.min(options.maxRequests ?? profile.maxRequests, profile.maxRequests)
-      : options.maxRequests ?? plan.maxTotalRequests,
+    maxRequests: r23Profile
+      ? Math.min(options.maxRequests ?? plan.maxTotalRequests, plan.maxTotalRequests)
+      : profile
+        ? Math.min(options.maxRequests ?? profile.maxRequests, profile.maxRequests)
+        : options.maxRequests ?? plan.maxTotalRequests,
+    ...(hasPerTaskRequestLimits ? { maxRequestsByTask } : {}),
     maxTokensPerTask: { input: 120_000, output: 20_000, total: 140_000 },
     maxTokensPerTaskByTask,
     maxTotalInputTokens: plan.totalMaxInputTokens,
@@ -744,11 +991,13 @@ export function buildRealBudgetLimits(
     maxDurationMs: plan.maxTotalDurationMs,
     maxTaskDurationMs: 240_000,
     maxTaskDurationMsByTask,
-    maxCostPerTaskCny: DEFAULT_MAX_TASK_BUDGET_CNY,
+    maxCostPerTaskCny: r23Profile
+      ? Math.max(...plan.tasks.map((item) => item.strictCostCapCny))
+      : DEFAULT_MAX_TASK_BUDGET_CNY,
     maxCostPerTaskCnyByTask,
     maxTotalCostCny: Math.min(options.confirmBudgetCny, plan.strictTotalCostCapCny),
-    maxRetries: profile ? profile.maxRetries : 0,
-    maxConcurrency: profile ? profile.maxConcurrency : options.maxConcurrency,
+    maxRetries: r23Profile ? r23Profile.retries : profile ? profile.maxRetries : 0,
+    maxConcurrency: r23Profile ? r23Profile.concurrency : profile ? profile.maxConcurrency : options.maxConcurrency,
     maxOutputTokensPerRequest: 4096,
     strictCostCap: true,
     pricing: plan.pricing,
@@ -761,7 +1010,7 @@ export interface PreflightReport {
   dryRun: boolean
   realCallEnabled: boolean
   /** 显式预算方案（未指定为 null）。 */
-  budgetProfile: A1BudgetProfileId | null
+  budgetProfile: BudgetProfileId | null
   checks: Array<{ id: string; passed: boolean; detail: string }>
   channel: ChannelInspection
   /** 统一的渠道 + 模型目标（解析失败为 null）。 */
@@ -805,24 +1054,32 @@ export function buildPreflight(
     runRehearsal: options.runRehearsal,
     tasksRequested: options.tasksRequested,
   })
-  const profileRequested = options.budgetProfile === A1_64K_BUDGET_PROFILE_ID
-  const profileApplicable =
-    profileRequested &&
+  const requestedProfile = options.budgetProfile ?? null
+  const a1ProfileRequested = requestedProfile === A1_64K_BUDGET_PROFILE_ID
+  const a1ProfileApplicable =
+    a1ProfileRequested &&
     options.repeats === 1 &&
     selection.source === 'explicit-tasks' &&
     selection.tasks.length === 1 &&
     selection.tasks[0]!.id === A1_64K_BUDGET_PROFILE.taskId
+  const r23ProfileRequested =
+    requestedProfile && isFirstBatchBudgetProfileId(requestedProfile) ? requestedProfile : null
+  const r23ProfileApplicable =
+    r23ProfileRequested !== null &&
+    options.repeats === 1 &&
+    validateFirstBatchProfileTaskSelection(r23ProfileRequested, selection.taskIds).ok
+  const profileApplicable = a1ProfileApplicable || r23ProfileApplicable
   const plan = buildFirstBatchPlan({
     repeats: options.repeats,
     pricing: options.pricing,
     tasks: selection.tasks,
     taskSource: selection.source,
-    applyA1OfflineCandidate: profileApplicable
+    applyA1OfflineCandidate: a1ProfileApplicable
       ? true
-      : profileRequested
+      : requestedProfile
         ? false
         : options.mode !== 'real-provider',
-    budgetProfile: profileRequested ? A1_64K_BUDGET_PROFILE_ID : null,
+    budgetProfile: profileApplicable ? requestedProfile : null,
     ...(options.confirmBudgetCny > 0
       ? { strictTotalCostCapCny: Math.min(options.confirmBudgetCny, HARD_MAX_REAL_BUDGET_CNY) }
       : {}),
@@ -869,6 +1126,70 @@ export function buildPreflight(
     if (!options.budgetProfile) {
       return { passed: true, detail: '未指定预算方案（使用默认任务预算；--budget-profile 未启用）' }
     }
+    if (options.budgetProfile !== A1_64K_BUDGET_PROFILE_ID) {
+      if (!isFirstBatchBudgetProfileId(options.budgetProfile)) {
+        return { passed: false, detail: `未知预算方案 ${options.budgetProfile}` }
+      }
+      const profile = getFirstBatchBudgetProfile(options.budgetProfile)
+      const issues: string[] = []
+      issues.push(...validateFirstBatchProfileTaskSelection(profile.id, plan.taskIds).issues)
+      if (plan.budgetProfile !== profile.id) issues.push(`计划未挂载预算方案 ${profile.id}`)
+      if (plan.repeats !== 1) issues.push(`repeats=${plan.repeats}（必须为 1）`)
+      if (!(plan.strictTotalCostCapCny > 0 && plan.strictTotalCostCapCny <= profile.totalCostCapCny)) {
+        issues.push(`总费用上限=${plan.strictTotalCostCapCny} 不在 (0, ${profile.totalCostCapCny}] 内`)
+      }
+      let expectedMaxRequests = 0
+      let expectedMaxDurationMs = 0
+      for (const task of plan.tasks) {
+        const spec = CALIBRATED_TASK_BUDGET_BY_ID[task.taskId]
+        if (!spec) {
+          issues.push(`任务 ${task.taskId} 缺少 Round 23.5 校准配置`)
+          continue
+        }
+        const expected = computeCalibratedTaskBudget(spec, plan.pricing)
+        expectedMaxRequests += expected.maxRequests
+        expectedMaxDurationMs += expected.maxDurationMs
+        if (task.maxInputTokens !== expected.maxInputTokens) issues.push(`${task.taskId} maxInputTokens=${task.maxInputTokens} ≠ ${expected.maxInputTokens}`)
+        if (task.maxOutputTokens !== expected.maxOutputTokens) issues.push(`${task.taskId} maxOutputTokens=${task.maxOutputTokens} ≠ ${expected.maxOutputTokens}`)
+        if (task.maxDurationMs !== expected.maxDurationMs) issues.push(`${task.taskId} maxDurationMs=${task.maxDurationMs} ≠ ${expected.maxDurationMs}`)
+        if (task.maxRequests !== expected.maxRequests) issues.push(`${task.taskId} maxRequests=${task.maxRequests} ≠ ${expected.maxRequests}`)
+        if (Math.abs(task.strictCostCapCny - expected.strictCostCapCny) > 1e-9) {
+          issues.push(`${task.taskId} 严格费用上限=${task.strictCostCapCny} ≠ ${expected.strictCostCapCny}`)
+        }
+        const tokens = effectiveBudgetLimits.maxTokensPerTaskByTask?.[task.taskId]
+        if (!tokens || tokens.input !== expected.maxInputTokens || tokens.output !== expected.maxOutputTokens) {
+          issues.push(`${task.taskId} 预算控制器 Token 上限与计划不一致`)
+        }
+        if (effectiveBudgetLimits.maxCostPerTaskCnyByTask?.[task.taskId] !== task.strictCostCapCny) {
+          issues.push(`${task.taskId} 预算控制器单任务费用上限与计划不一致`)
+        }
+        if (effectiveBudgetLimits.maxTaskDurationMsByTask?.[task.taskId] !== task.maxDurationMs) {
+          issues.push(`${task.taskId} 预算控制器单任务时长上限与计划不一致`)
+        }
+        if (effectiveBudgetLimits.maxRequestsByTask?.[task.taskId] !== expected.maxRequests) {
+          issues.push(`${task.taskId} 预算控制器单任务请求上限与计划不一致`)
+        }
+      }
+      if (plan.maxTotalRequests !== expectedMaxRequests) {
+        issues.push(`maxRequests=${plan.maxTotalRequests} ≠ ${expectedMaxRequests}`)
+      }
+      if (plan.maxTotalDurationMs !== expectedMaxDurationMs) {
+        issues.push(`maxTotalDurationMs=${plan.maxTotalDurationMs} ≠ ${expectedMaxDurationMs}`)
+      }
+      if (effectiveBudgetLimits.maxConcurrency !== profile.concurrency) {
+        issues.push(`并发=${effectiveBudgetLimits.maxConcurrency} ≠ ${profile.concurrency}`)
+      }
+      if (effectiveBudgetLimits.maxRetries !== profile.retries) {
+        issues.push(`重试=${effectiveBudgetLimits.maxRetries} ≠ ${profile.retries}`)
+      }
+      return {
+        passed: issues.length === 0,
+        detail:
+          issues.length === 0
+            ? `预算方案=${profile.id}（${profile.name}）：任务 ${plan.taskIds.length} 项（${plan.taskIds.join(',')}）；严格总费用上限=¥${plan.strictTotalCostCapCny}，最坏合计 ¥${plan.totalWorstCaseCostCny}；总请求上限=${plan.maxTotalRequests}，总使用时长上限=${plan.maxTotalDurationMs}ms；并发=${profile.concurrency}，重试=${profile.retries}，模型回退=禁止${profile.omittedTaskIds?.length ? `；未覆盖任务=${profile.omittedTaskIds.join(',')}` : ''}`
+            : `预算方案 ${profile.id} 校验失败：${issues.join('；')}`,
+      }
+    }
     const profile = A1_64K_BUDGET_PROFILE
     const task = plan.tasks.find((item) => item.taskId === profile.taskId)
     const taskTokens = effectiveBudgetLimits.maxTokensPerTaskByTask?.[profile.taskId]
@@ -898,10 +1219,11 @@ export function buildPreflight(
       issues.push('预算控制器单任务费用上限与计划不一致')
     }
     if (effectiveBudgetLimits.maxTaskDurationMsByTask?.[profile.taskId] !== profile.maxDurationMs) {
-      issues.push('预算控制器单任务时长上限与方案不一致')
+      issues.push('预算控制器单任务时长上限与计划不一致')
     }
     if (effectiveBudgetLimits.maxConcurrency !== profile.maxConcurrency) issues.push(`并发=${effectiveBudgetLimits.maxConcurrency} ≠ ${profile.maxConcurrency}`)
     if (effectiveBudgetLimits.maxRetries !== profile.maxRetries) issues.push(`重试=${effectiveBudgetLimits.maxRetries} ≠ ${profile.maxRetries}`)
+
     return {
       passed: issues.length === 0,
       detail:

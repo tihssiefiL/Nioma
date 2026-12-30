@@ -1814,7 +1814,15 @@ async function runAgent(
         // 当预算只够最后一次请求时，直接移除工具声明，保证模型产出最终答复而不是
         // 为了 present 或额外验证再发起会被预算闸门拦截的后续请求。
         extension.on('before_provider_request', event => {
+          const snapshot = turnBudget.snapshot()
           const withholdTools = turnBudget.shouldWithholdToolsForNextRequest()
+          if (evalTraceControl) {
+            evalTraceControl.requestHints = {
+              finalAnswerOnly: snapshot.phase === 'final-answer-only',
+              toolsWithheld: withholdTools,
+              remainingRequests: snapshot.remainingRequests,
+            }
+          }
           turnBudget.onRequestStarted()
           if (!withholdTools) return undefined
           return stripToolDeclarationsForFinalAnswer(event.payload)

@@ -21,8 +21,21 @@ export function buildTurnBudgetEnv(input: {
   const limits = snapshot.limits
   const env: Record<string, string> = {}
 
-  if (limits.maxRequests !== undefined) {
-    env[TURN_BUDGET_ENV.maxRequests] = remaining(limits.maxRequests - snapshot.requestsStarted)
+  const baseTaskIdForRequests = input.taskId.includes('#')
+    ? input.taskId.slice(0, input.taskId.indexOf('#'))
+    : input.taskId
+  const taskRequestLimit =
+    limits.maxRequestsByTask?.[input.taskId] ?? limits.maxRequestsByTask?.[baseTaskIdForRequests]
+  const globalRequestRemaining =
+    limits.maxRequests !== undefined ? limits.maxRequests - snapshot.requestsStarted : undefined
+  const taskRequestRemaining =
+    taskRequestLimit !== undefined ? taskRequestLimit - (snapshot.taskUsage[input.taskId]?.requests ?? 0) : undefined
+  if (globalRequestRemaining !== undefined || taskRequestRemaining !== undefined) {
+    const effectiveRemaining =
+      globalRequestRemaining !== undefined && taskRequestRemaining !== undefined
+        ? Math.min(globalRequestRemaining, taskRequestRemaining)
+        : (globalRequestRemaining ?? taskRequestRemaining ?? 0)
+    env[TURN_BUDGET_ENV.maxRequests] = remaining(effectiveRemaining)
   }
 
   const taskLimitsByTask = limits.maxTokensPerTaskByTask?.[input.taskId]

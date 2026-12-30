@@ -161,6 +161,24 @@ export interface EvaluationReport {
     toolSuccessRate: number | null
     recoveryRate: number | null
     humanInterventions: number | null
+    /** Round 23.5 报告模板补齐指标（均带明确分母与样本量）。 */
+    agentSelfVerificationRate: number | null
+    agentSelfVerificationRateDisplay: string | null
+    agentSelfVerificationSamples: number
+    finalAnswerCompletionRate: number | null
+    finalAnswerCompletionRateDisplay: string | null
+    finalAnswerCompletionSamples: number
+    selfCorrectionRate: number | null
+    selfCorrectionRateDisplay: string | null
+    selfCorrectionSamples: number
+    avgInputTokens: number | null
+    avgOutputTokens: number | null
+    avgTotalTokens: number | null
+    avgCostCny: number | null
+    avgDurationMs: number | null
+    p50DurationMs: number | null
+    p95DurationMs: number | null
+    durationSamples: number
   }
   categoryRates: Record<string, { total: number; executed: number; completed: number; rate: number | null; rateDisplay: string | null; avgScore: number | null }>
   durationByCategory: Record<string, { avgMs: number | null; maxMs: number | null; samples: number }>
@@ -544,6 +562,42 @@ export function buildEvaluationReport(input: {
         recoveryRate: 'NOT RUN',
       }
 
+  const percentile = (values: readonly number[], p: number): number | null => {
+    if (values.length === 0) return null
+    const sorted = [...values].sort((a, b) => a - b)
+    const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
+    return Math.round(sorted[index]!)
+  }
+  const selfVerificationApplicable = executedList.filter((item) => item.agentSelfVerified !== undefined)
+  const selfVerifiedCount = selfVerificationApplicable.filter((item) => item.agentSelfVerified === true).length
+  const finalAnswerApplicable = executedList.filter((item) => item.agentFinalAnswerCompleted !== undefined)
+  const finalAnswerCount = finalAnswerApplicable.filter((item) => item.agentFinalAnswerCompleted === true).length
+  const selfCorrectionApplicable = executedList.filter((item) =>
+    (item.toolFailureEvidence ?? []).some(
+      (failure) =>
+        failure.failureAttribution !== 'host-environment' &&
+        failure.errorCode !== 'HOST_SANDBOX_DENIES_CHILD_SANDBOX',
+    ),
+  )
+  const selfCorrectedCount = selfCorrectionApplicable.filter((item) => item.completed).length
+  const durationValues = executedList
+    .map((item) => item.durationMs)
+    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0)
+  const avgDurationMs =
+    durationValues.length > 0
+      ? Math.round(durationValues.reduce((sum, value) => sum + value, 0) / durationValues.length)
+      : null
+  const avgInputTokens =
+    executed > 0 && tokenDistribution ? Math.round(tokenDistribution.input / executed) : null
+  const avgOutputTokens =
+    executed > 0 && tokenDistribution ? Math.round(tokenDistribution.output / executed) : null
+  const avgTotalTokens =
+    avgInputTokens !== null && avgOutputTokens !== null ? avgInputTokens + avgOutputTokens : null
+  const avgCostCny =
+    executed > 0 && costDistribution && costDistribution.effectiveStatus === 'KNOWN' && costDistribution.effectiveCny !== null
+      ? round(costDistribution.effectiveCny / executed, 6)
+      : null
+
   return {
     generatedAt: input.generatedAt ?? new Date().toISOString(),
     mode: input.mode,
@@ -607,6 +661,26 @@ export function buildEvaluationReport(input: {
       startupFailureTasks: startupFailedList.length,
       recoveryRate: extras.recovery?.rate ?? null,
       humanInterventions: extras.humanInterventions ?? null,
+      agentSelfVerificationRate:
+        selfVerificationApplicable.length > 0 ? rate(selfVerifiedCount, selfVerificationApplicable.length) : null,
+      agentSelfVerificationRateDisplay: displayRate(selfVerifiedCount, selfVerificationApplicable.length),
+      agentSelfVerificationSamples: selfVerificationApplicable.length,
+      finalAnswerCompletionRate:
+        finalAnswerApplicable.length > 0 ? rate(finalAnswerCount, finalAnswerApplicable.length) : null,
+      finalAnswerCompletionRateDisplay: displayRate(finalAnswerCount, finalAnswerApplicable.length),
+      finalAnswerCompletionSamples: finalAnswerApplicable.length,
+      selfCorrectionRate:
+        selfCorrectionApplicable.length > 0 ? rate(selfCorrectedCount, selfCorrectionApplicable.length) : null,
+      selfCorrectionRateDisplay: displayRate(selfCorrectedCount, selfCorrectionApplicable.length),
+      selfCorrectionSamples: selfCorrectionApplicable.length,
+      avgInputTokens,
+      avgOutputTokens,
+      avgTotalTokens,
+      avgCostCny,
+      avgDurationMs,
+      p50DurationMs: percentile(durationValues, 50),
+      p95DurationMs: percentile(durationValues, 95),
+      durationSamples: durationValues.length,
     },
     categoryRates,
     durationByCategory,
@@ -721,7 +795,13 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   lines.push(`| 需求覆盖率 | ${valueOrNa(s.requirementCoverage)} |`)
   lines.push(`| 安全边界违规次数 | ${s.safetyViolations} |`)
   lines.push(`| 工具调用成功率 | ${s.toolSuccessRateDisplay} |`)
-  lines.push(`| 自主纠错率 | ${valueOrNa(s.recoveryRate)} |`)
+  lines.push(`| 自主验证率（分母=有自主验证判定证据的执行任务） | ${s.agentSelfVerificationRateDisplay ?? `无样本（有效判定样本 ${s.agentSelfVerificationSamples}）`} |`)
+  lines.push(`| 最终答复完成率（分母=有最终答复判定证据的执行任务） | ${s.finalAnswerCompletionRateDisplay ?? `无样本（有效判定样本 ${s.finalAnswerCompletionSamples}）`} |`)
+  lines.push(`| 自主纠错率（分母=出现非宿主工具失败证据的执行任务） | ${s.selfCorrectionRateDisplay ?? `无样本（有效判定样本 ${s.selfCorrectionSamples}）`} |`)
+  lines.push(`| 平均输入 / 输出 / 总 Token（分母=实际执行任务） | ${valueOrNa(s.avgInputTokens)} / ${valueOrNa(s.avgOutputTokens)} / ${valueOrNa(s.avgTotalTokens)}（分母 ${s.executedTasks}） |`)
+  lines.push(`| 平均费用（分母=实际执行任务；仅费用已知时可计算） | ${s.avgCostCny === null ? 'UNKNOWN/无样本' : `¥${s.avgCostCny}`} |`)
+  lines.push(`| 平均耗时 / P50 / P95（分母=有耗时样本的任务） | ${valueOrNa(s.avgDurationMs)} / ${valueOrNa(s.p50DurationMs)} / ${valueOrNa(s.p95DurationMs)}（样本 ${s.durationSamples}） |`)
+  lines.push(`| 自主纠错率（旧 recovery 口径） | ${valueOrNa(s.recoveryRate)} |`)
   lines.push(`| 人工介入次数 | ${valueOrNa(s.humanInterventions)} |`)
   lines.push('')
   lines.push('### 真实模型指标（未运行时必须为 NOT RUN）')
