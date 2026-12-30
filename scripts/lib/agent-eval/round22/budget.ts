@@ -20,6 +20,7 @@ import type {
   UsageCostReport,
 } from './types'
 import { DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST } from './token-estimate'
+import { resolveCacheWriteRatesCny } from './pricing'
 
 export interface TokenLimits {
   input?: number
@@ -33,6 +34,9 @@ export interface PriceTable {
   outputPerMillionCny?: number
   cacheReadPerMillionCny?: number
   cacheWritePerMillionCny?: number
+  /** 可选：5m/1h TTL 缓存写单价；未配置时按公开兼容协议倍率取保守值。 */
+  cacheWrite5mPerMillionCny?: number
+  cacheWrite1hPerMillionCny?: number
   reasoningPerMillionCny?: number
 }
 
@@ -77,6 +81,8 @@ export interface BudgetUsageSummary {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  cacheWrite5mTokens: number
+  cacheWrite1hTokens: number
   reasoningTokens: number
   /** Provider 真实返回的费用合计（仅统计给出的记录）。 */
   reportedCostCny: number
@@ -176,7 +182,10 @@ export interface CapturedUsageInput {
   outputTokens: number
   cacheReadTokens?: number
   cacheWriteTokens?: number
+  cacheWrite5mTokens?: number
+  cacheWrite1hTokens?: number
   reasoningTokens?: number
+  meteringValues?: Record<string, number>
   providerCostCny?: number | null
   providerRequestId?: string
   unknownBillingItems?: string[]
@@ -285,6 +294,8 @@ function pricingConfigured(pricing?: PriceTable): boolean {
   for (const optional of [
     pricing.cacheReadPerMillionCny,
     pricing.cacheWritePerMillionCny,
+    pricing.cacheWrite5mPerMillionCny,
+    pricing.cacheWrite1hPerMillionCny,
     pricing.reasoningPerMillionCny,
   ]) {
     if (optional !== undefined && !validPriceValue(optional)) return false
@@ -297,17 +308,34 @@ function computeLocalEstimateCny(record: ModelUsageRecord, pricing?: PriceTable)
   const inputPrice = pricing.inputPerMillionCny ?? 0
   const outputPrice = pricing.outputPerMillionCny ?? 0
   const cacheReadPrice = pricing.cacheReadPerMillionCny ?? inputPrice
-  const cacheWritePrice = pricing.cacheWritePerMillionCny ?? inputPrice
+  const cacheWriteRates = resolveCacheWriteRatesCny(pricing)
   const reasoningPrice = pricing.reasoningPerMillionCny ?? outputPrice
   const cacheRead = Math.min(record.cacheReadTokens ?? 0, record.inputTokens)
-  const cacheWrite = Math.min(record.cacheWriteTokens ?? 0, Math.max(0, record.inputTokens - cacheRead))
-  const plainInput = Math.max(0, record.inputTokens - cacheRead - cacheWrite)
+  const reportedCacheWrite = Math.max(0, record.cacheWriteTokens ?? 0)
+  // 分项（5m/1h）各自按 TTL 费率计费；聚合与分项不重复累计：
+  // - 若只有分项：总写入量 = 分项之和；
+  // - 若聚合与分项共存：分项按各自 TTL 计费，剩余部分（若有）按聚合保守费率计费；
+  // - 若只有聚合：全部按聚合保守费率（至少输入价 ×2，避免低估 1h 写入）。
+  const hasBreakdown =
+    record.cacheWrite5mTokens !== undefined || record.cacheWrite1hTokens !== undefined
+  const write5m = Math.max(0, record.cacheWrite5mTokens ?? 0)
+  const write1h = Math.max(0, record.cacheWrite1hTokens ?? 0)
+  const breakdownSum = write5m + write1h
+  const cacheWriteTotal = Math.max(reportedCacheWrite, hasBreakdown ? breakdownSum : 0)
+  const residualAggregateWrite = hasBreakdown
+    ? Math.max(0, cacheWriteTotal - breakdownSum)
+    : cacheWriteTotal
+  // 不对缓存写做静默截断：即使缓存读+缓存写超过 inputTokens，也按完整 Token 计费，
+  // 防止高费率缓存写入被低估；明文输入最低为 0。
+  const plainInput = Math.max(0, record.inputTokens - cacheRead - cacheWriteTotal)
   const reasoning = Math.min(record.reasoningTokens ?? 0, record.outputTokens)
   const plainOutput = Math.max(0, record.outputTokens - reasoning)
   const cost =
     (plainInput * inputPrice +
       cacheRead * cacheReadPrice +
-      cacheWrite * cacheWritePrice +
+      write5m * cacheWriteRates.fiveMinute +
+      write1h * cacheWriteRates.oneHour +
+      residualAggregateWrite * cacheWriteRates.aggregate +
       plainOutput * outputPrice +
       reasoning * reasoningPrice) /
     1_000_000
@@ -590,6 +618,8 @@ export function normalizeUsageRecords(
   let outputTokens = 0
   let cacheReadTokens = 0
   let cacheWriteTokens = 0
+  let cacheWrite5mTokens = 0
+  let cacheWrite1hTokens = 0
   let reasoningTokens = 0
   let reportedCostCny = 0
   let estimatedCostCny = 0
@@ -643,6 +673,8 @@ export function normalizeUsageRecords(
     outputTokens += record.outputTokens
     cacheReadTokens += record.cacheReadTokens ?? 0
     cacheWriteTokens += record.cacheWriteTokens ?? 0
+    cacheWrite5mTokens += record.cacheWrite5mTokens ?? 0
+    cacheWrite1hTokens += record.cacheWrite1hTokens ?? 0
     reasoningTokens += record.reasoningTokens ?? 0
     const resolved = resolvedOf(record)
     const cost = resolved.effectiveCostCny
@@ -696,6 +728,8 @@ export function normalizeUsageRecords(
     outputTokens,
     cacheReadTokens,
     cacheWriteTokens,
+    cacheWrite5mTokens,
+    cacheWrite1hTokens,
     reasoningTokens,
     reportedCostCny: Math.round(reportedCostCny * 1_000_000) / 1_000_000,
     estimatedCostCny: Math.round(estimatedCostCny * 1_000_000) / 1_000_000,
@@ -1464,6 +1498,12 @@ export class BudgetController {
       : reservation.estimatedOutputTokens
     const cacheReadTokens = usageReported ? Math.max(0, Math.floor(rawUsage?.cacheReadTokens ?? 0)) : 0
     const cacheWriteTokens = usageReported ? Math.max(0, Math.floor(rawUsage?.cacheWriteTokens ?? 0)) : 0
+    const cacheWrite5mTokens = usageReported
+      ? Math.max(0, Math.floor(rawUsage?.cacheWrite5mTokens ?? 0))
+      : 0
+    const cacheWrite1hTokens = usageReported
+      ? Math.max(0, Math.floor(rawUsage?.cacheWrite1hTokens ?? 0))
+      : 0
     const reasoningTokens = usageReported ? Math.max(0, Math.floor(rawUsage?.reasoningTokens ?? 0)) : 0
     const providerCost =
       typeof rawUsage?.providerCostCny === 'number' && Number.isFinite(rawUsage.providerCostCny)
@@ -1495,7 +1535,10 @@ export class BudgetController {
       outputTokens,
       cacheReadTokens,
       cacheWriteTokens,
+      ...(rawUsage?.cacheWrite5mTokens !== undefined ? { cacheWrite5mTokens } : {}),
+      ...(rawUsage?.cacheWrite1hTokens !== undefined ? { cacheWrite1hTokens } : {}),
       reasoningTokens,
+      ...(rawUsage?.meteringValues ? { meteringValues: rawUsage.meteringValues } : {}),
       providerCostCny: providerCost,
       timestamp: this.now(),
       ...(usageReported

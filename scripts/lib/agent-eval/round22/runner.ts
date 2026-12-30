@@ -1018,6 +1018,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
         success,
         durationMs: match.step.durationMs ?? null,
         ...(status ? { status } : {}),
+        ...(match.step.input !== undefined ? { input: match.step.input } : {}),
         ...(match.step.output !== undefined ? { output: match.step.output } : {}),
         ...(match.step.execution ? { execution: match.step.execution } : {}),
       })

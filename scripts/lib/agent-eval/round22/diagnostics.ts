@@ -178,6 +178,8 @@ export interface FailureTokenBudgetStatus {
   outputTokens: Unknownable<number>
   cacheReadTokens: Unknownable<number>
   cacheWriteTokens: Unknownable<number>
+  cacheWrite5mTokens?: Unknownable<number>
+  cacheWrite1hTokens?: Unknownable<number>
   reasoningTokens: Unknownable<number>
   /** 预算预占/结算状态；未知时 UNKNOWN。 */
   settlementStatus: string
@@ -189,6 +191,8 @@ export interface FailureTokenBudgetStatus {
   subscriptionAllowanceConsumedCount?: Unknownable<number>
   providerZeroCostCount?: Unknownable<number>
   unknownBillingCount?: Unknownable<number>
+  /** 明确区分是否存在未知费用（YES/NO/UNKNOWN）；费用未知时不得展示为 0 成本。 */
+  unknownCost?: 'YES' | 'NO' | 'UNKNOWN'
   budgetRejections: Unknownable<number>
 }
 
@@ -217,6 +221,14 @@ export interface FailureToolEvidence {
   exitCode?: number | null
   errorSummary?: string
   failureAttribution?: string
+  commandCategory?: string
+  commandExecutable?: string
+  stderrSummary?: string
+  durationMs?: number | null
+  timedOut?: boolean
+  cancelled?: boolean
+  outputTruncated?: boolean
+  evidenceCompleteness?: 'complete' | 'partial' | 'insufficient'
 }
 
 export interface ExecutionFailureReport {
@@ -471,6 +483,12 @@ export function buildExecutionFailureReport(input: ExecutionFailureReportInput):
       outputTokens: input.tokenAndBudget?.outputTokens ?? unknown,
       cacheReadTokens: input.tokenAndBudget?.cacheReadTokens ?? unknown,
       cacheWriteTokens: input.tokenAndBudget?.cacheWriteTokens ?? unknown,
+      ...(input.tokenAndBudget?.cacheWrite5mTokens !== undefined
+        ? { cacheWrite5mTokens: input.tokenAndBudget.cacheWrite5mTokens }
+        : {}),
+      ...(input.tokenAndBudget?.cacheWrite1hTokens !== undefined
+        ? { cacheWrite1hTokens: input.tokenAndBudget.cacheWrite1hTokens }
+        : {}),
       reasoningTokens: input.tokenAndBudget?.reasoningTokens ?? unknown,
       settlementStatus: input.tokenAndBudget?.settlementStatus ?? unknown,
       reservedCny: input.tokenAndBudget?.reservedCny ?? unknown,
@@ -488,6 +506,9 @@ export function buildExecutionFailureReport(input: ExecutionFailureReportInput):
         : {}),
       ...(input.tokenAndBudget?.unknownBillingCount !== undefined
         ? { unknownBillingCount: input.tokenAndBudget.unknownBillingCount }
+        : {}),
+      ...(input.tokenAndBudget?.unknownCost !== undefined
+        ? { unknownCost: input.tokenAndBudget.unknownCost }
         : {}),
       budgetRejections: input.tokenAndBudget?.budgetRejections ?? unknown,
     },
@@ -521,11 +542,11 @@ export function renderFailureReportMarkdown(report: ExecutionFailureReport): str
     lines.push('')
     lines.push('### 工具执行失败证据（脱敏）')
     lines.push('')
-    lines.push('| 任务 | 工具 | 错误码 | 退出码 | 归因 | 脱敏错误摘要 |')
-    lines.push('| --- | --- | --- | --- | --- | --- |')
+    lines.push('| 任务 | 工具 | 命令类别 | 错误码 | 退出码 | 时长ms | 超时 | 归因 | 证据完整度 | stderr摘要 | 脱敏错误摘要 |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
     for (const item of report.toolFailures) {
       lines.push(
-        `| ${item.taskId ?? '-'} | ${item.toolName} | ${item.errorCode ?? 'UNKNOWN'} | ${String(item.exitCode ?? 'UNKNOWN')} | ${item.failureAttribution ?? 'UNKNOWN'} | ${(item.errorSummary ?? '').replace(/\|/g, '\\|')} |`,
+        `| ${item.taskId ?? '-'} | ${item.toolName} | ${item.commandCategory ?? 'UNKNOWN'} | ${item.errorCode ?? 'UNKNOWN'} | ${String(item.exitCode ?? 'UNKNOWN')} | ${String(item.durationMs ?? 'UNKNOWN')} | ${String(item.timedOut ?? 'UNKNOWN')} | ${item.failureAttribution ?? 'UNKNOWN'} | ${item.evidenceCompleteness ?? 'UNKNOWN'} | ${(item.stderrSummary ?? 'UNKNOWN').replace(/\|/g, '\\|')} | ${(item.errorSummary ?? '').replace(/\|/g, '\\|')} |`,
       )
     }
     lines.push('')
@@ -555,7 +576,11 @@ export function renderFailureReportMarkdown(report: ExecutionFailureReport): str
   lines.push(`- 真实模型请求次数：${String(report.realModelRequests)}`)
   lines.push(`- 上游实际请求次数：${String(report.upstreamRequests)}`)
   lines.push(`- Token（输入/输出/缓存读/缓存写/推理）：${String(report.tokenAndBudget.inputTokens)} / ${String(report.tokenAndBudget.outputTokens)} / ${String(report.tokenAndBudget.cacheReadTokens)} / ${String(report.tokenAndBudget.cacheWriteTokens)} / ${String(report.tokenAndBudget.reasoningTokens)}`)
-  lines.push(`- 预算结算：${report.tokenAndBudget.settlementStatus}；预占=¥${String(report.tokenAndBudget.reservedCny)}；已结算=¥${String(report.tokenAndBudget.settledCny)}；Provider 计量=¥${String(report.tokenAndBudget.providerMeteredCostCny)}；本地估算=¥${String(report.tokenAndBudget.localEstimatedCostCny)}；预算拒绝=${String(report.tokenAndBudget.budgetRejections)}`)
+  const formatCny = (value: number | 'UNKNOWN'): string =>
+    typeof value === 'number' ? `¥${value}` : 'UNKNOWN'
+  lines.push(
+    `- 预算结算：${report.tokenAndBudget.settlementStatus}；预占=${formatCny(report.tokenAndBudget.reservedCny)}；已结算=${formatCny(report.tokenAndBudget.settledCny)}；Provider 计量=${formatCny(report.tokenAndBudget.providerMeteredCostCny)}；本地估算=${formatCny(report.tokenAndBudget.localEstimatedCostCny)}；Provider 标价=${formatCny(report.tokenAndBudget.providerListCostCny ?? 'UNKNOWN')}；订阅额度消耗=${String(report.tokenAndBudget.subscriptionAllowanceConsumedCount ?? 'UNKNOWN')}；未知费用=${report.tokenAndBudget.unknownCost ?? (Number(report.tokenAndBudget.unknownBillingCount ?? 0) > 0 ? 'YES' : 'UNKNOWN')}；预算拒绝=${String(report.tokenAndBudget.budgetRejections)}`,
+  )
   lines.push(`- 归因：${report.attribution.reason}`)
   lines.push(`- 是否计入模型任务失败/完成率：${report.attribution.countsAsModelTaskFailure}/${report.attribution.countsAsModelCompletionRate}`)
   lines.push('')

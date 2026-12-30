@@ -152,6 +152,8 @@ export interface EvaluationReport {
     output: number
     cacheRead: number
     cacheWrite: number
+    cacheWrite5m: number
+    cacheWrite1h: number
     reasoning: number
     requests: number
     inFlightInput: number
@@ -165,6 +167,7 @@ export interface EvaluationReport {
     /** 仅当明确无未知费用、provider 明确返回 0、无订阅额度消耗时才为 YES。 */
     trueZeroCost: 'YES' | 'NO' | 'UNKNOWN'
     reportedCny: number
+    reportedDisplay: string
     estimatedCny: number
     /** 在途预占费用（尚未结算，不计入 effective）。 */
     reservedCny: number
@@ -178,6 +181,9 @@ export interface EvaluationReport {
     providerListCostUnconvertedCount: number
     /** 本地价格估算费用（含订阅模式保守等价成本）。 */
     localEstimatedCostCny: number
+    localEstimatedDisplay: string
+    subscriptionAllowanceDisplay: string
+    unknownFeeDisplay: string
     subscriptionAllowanceConsumedCount: number
     providerZeroCostCount: number
     unknownCurrencyCostCount: number
@@ -430,6 +436,8 @@ export function buildEvaluationReport(input: {
         output: budget.usage.outputTokens,
         cacheRead: budget.usage.cacheReadTokens,
         cacheWrite: budget.usage.cacheWriteTokens,
+        cacheWrite5m: budget.usage.cacheWrite5mTokens,
+        cacheWrite1h: budget.usage.cacheWrite1hTokens,
         reasoning: budget.usage.reasoningTokens,
         requests: budget.requestsStarted,
         inFlightInput: budget.inFlight.inputTokens,
@@ -459,6 +467,9 @@ export function buildEvaluationReport(input: {
           : `¥${budget.usage.effectiveCostCny}`,
         trueZeroCost: trueZero,
         reportedCny: budget.usage.reportedCostCny,
+        reportedDisplay: effectiveUnknown
+          ? 'UNKNOWN（存在未知计费项；Provider 报告 0 / 缺省值不视为零成本）'
+          : `¥${budget.usage.reportedCostCny}`,
         estimatedCny: budget.usage.estimatedCostCny,
         reservedCny: budget.inFlight.reservedCostCny,
         childCny: budget.usage.childCostCny,
@@ -469,6 +480,16 @@ export function buildEvaluationReport(input: {
         providerListCostCny: budget.usage.providerListCostCny,
         providerListCostUnconvertedCount: budget.usage.providerListCostUnconvertedCount,
         localEstimatedCostCny: budget.usage.localEstimatedCostCny,
+        localEstimatedDisplay: effectiveUnknown
+          ? `UNKNOWN（存在未知费用；已解析部分 ¥${budget.usage.localEstimatedCostCny} 仅作参考，不是总成本上界）`
+          : `¥${budget.usage.localEstimatedCostCny}`,
+        subscriptionAllowanceDisplay:
+          budget.usage.subscriptionAllowanceConsumedCount > 0
+            ? `${budget.usage.subscriptionAllowanceConsumedCount} 条（单位 UNKNOWN；不等于现金扣费）`
+            : '0 条',
+        unknownFeeDisplay: effectiveUnknown
+          ? `UNKNOWN（未知计费记录 ${budget.usage.unknownBillingRecordIds.length}，usage 缺失记录 ${budget.usage.usageMissingRecordIds.length}）`
+          : '无',
         subscriptionAllowanceConsumedCount: budget.usage.subscriptionAllowanceConsumedCount,
         providerZeroCostCount: budget.usage.providerZeroCostCount,
         unknownCurrencyCostCount: budget.usage.unknownCurrencyCostCount,
@@ -709,7 +730,9 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   if (report.tokenDistribution) {
     const t = report.tokenDistribution
     lines.push(`- 请求数：${t.requests}`)
-    lines.push(`- 已结算 Token：输入 ${t.input}；输出 ${t.output}；缓存命中 ${t.cacheRead}；缓存写入 ${t.cacheWrite}；推理 ${t.reasoning}`)
+    lines.push(
+      `- 已结算 Token：输入 ${t.input}；输出 ${t.output}；缓存命中 ${t.cacheRead}；缓存写入 ${t.cacheWrite}（其中 5m ${t.cacheWrite5m ?? 'UNKNOWN'} / 1h ${t.cacheWrite1h ?? 'UNKNOWN'}）；推理 ${t.reasoning}`,
+    )
     lines.push(`- 在途预占 Token：输入 ${t.inFlightInput}；输出 ${t.inFlightOutput}`)
   } else {
     lines.push('- Token 分布：NOT RUN / 无样本')
@@ -719,14 +742,15 @@ export function renderMarkdownReport(report: EvaluationReport): string {
     lines.push('- 费用口径（严格区分 UNKNOWN / 真实零成本 / 订阅内消耗 / 本地估算 / 预算结算）：')
     lines.push(`  - 预算结算（effective）：${c.effectiveDisplay}`)
     lines.push(
-      `  - Provider 报告实际扣费：¥${c.reportedCny}（provider 报告 ${c.providerZeroCostCount} 条 0 费用记录；0 不等于真实零成本）`,
+      `  - Provider 报告实际扣费：${c.reportedDisplay}（provider 报告 ${c.providerZeroCostCount} 条 0 费用记录；0 不等于真实零成本）`,
     )
     lines.push(
-      `  - 订阅额度消耗：${c.subscriptionAllowanceConsumedCount} 条（单位 UNKNOWN；预算按保守等价成本落实，不等于现金扣费）`,
+      `  - 订阅额度消耗：${c.subscriptionAllowanceDisplay}（预算按保守等价成本落实，不等于现金扣费）`,
     )
     lines.push(`  - 真实零成本判定：${c.trueZeroCost}（YES 仅在无未知费用、provider 明确 0 费用且无订阅消耗时成立）`)
     lines.push(`  - Provider 标价成本（list price，非实际扣费）：¥${c.providerListCostCny}（未折算 ${c.providerListCostUnconvertedCount} 条）`)
-    lines.push(`  - 本地保守估算：¥${c.localEstimatedCostCny}；旧口径价格估算：¥${c.estimatedCny}`)
+    lines.push(`  - 本地保守估算：¥${c.localEstimatedCostCny}（${c.costUnknown ? '仅已解析字段，不是总成本上界' : '按当前配置价格表估算'}）；旧口径价格估算：¥${c.estimatedCny}`)
+    lines.push(`  - 未知费用：${c.unknownFeeDisplay}`)
     lines.push(`  - 在途预占：¥${c.reservedCny}；子 Agent：¥${c.childCny}；重试：¥${c.retryCny}`)
     lines.push(
       `  - 未知费用=${c.costUnknown}（usage 缺失记录 ${c.usageMissingCount}，未知计费项记录 ${c.unknownBillingCount}，未知货币记录 ${c.unknownCurrencyCostCount}，计费模式=${Object.entries(c.billingModeCounts).map(([k, v]) => `${k}:${v}`).join('/') || '-'}）`,
@@ -779,13 +803,13 @@ export function renderMarkdownReport(report: EvaluationReport): string {
     (item.toolFailureEvidence ?? []).map((failure) => ({ ...failure, taskId: item.taskId })),
   )
   if (toolFailures.length > 0) {
-    lines.push('### 工具执行失败证据（工具名 / 错误码 / 退出码 / 脱敏摘要 / 归因）')
+    lines.push('### 工具执行失败证据（命令类别 / 错误码 / 退出码 / 时长 / 超时 / stderr / 脱敏摘要 / 归因）')
     lines.push('')
-    lines.push('| 任务 | 工具 | 错误码 | 退出码 | 归因 | 脱敏错误摘要 |')
-    lines.push('| --- | --- | --- | --- | --- | --- |')
+    lines.push('| 任务 | 工具 | 命令类别 | 错误码 | 退出码 | 时长ms | 超时 | 归因 | 证据完整度 | stderr摘要 | 脱敏错误摘要 |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
     for (const failure of toolFailures) {
       lines.push(
-        `| ${failure.taskId} | ${failure.name} | ${failure.errorCode ?? 'UNKNOWN'} | ${String(failure.exitCode ?? 'UNKNOWN')} | ${failure.failureAttribution ?? 'UNKNOWN'} | ${mdEscape(failure.errorSummary ?? '')} |`,
+        `| ${failure.taskId} | ${failure.name} | ${failure.commandCategory ?? 'UNKNOWN'} | ${failure.errorCode ?? 'UNKNOWN'} | ${String(failure.exitCode ?? 'UNKNOWN')} | ${String(failure.durationMs ?? 'UNKNOWN')} | ${String(failure.timedOut ?? 'UNKNOWN')} | ${failure.failureAttribution ?? 'UNKNOWN'} | ${failure.evidenceCompleteness ?? 'UNKNOWN'} | ${mdEscape(failure.stderrSummary ?? 'UNKNOWN')} | ${mdEscape(failure.errorSummary ?? '')} |`,
       )
     }
     lines.push('')

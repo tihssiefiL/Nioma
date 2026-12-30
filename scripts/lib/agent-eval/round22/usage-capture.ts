@@ -31,12 +31,17 @@ export interface ProviderExtensionFieldMetadata {
   field: string
   role: string
   unit: string
+  includedIn?: string | null
+  affectsCost?: boolean
+  pricingBasis?: string
+  conflictPolicy?: string
   source: string
   confidence: CostConfidence
   channelScope: string
   note?: string
   category?: string
   valueKind?: string
+  dataType?: string
   billingImpact?: string
   introducedIn?: string
 }
@@ -46,6 +51,9 @@ export interface CapturedProviderUsage {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  /** 缓存写 TTL 分项（5m/1h）；与 cacheWriteTokens 不重复计费。 */
+  cacheWrite5mTokens?: number
+  cacheWrite1hTokens?: number
   reasoningTokens: number
   /** 仅在费用货币明确（CNY 或带明确汇率的 USD）时提供；0 不代表零成本，预算按结构化 costInfo 结算。 */
   providerCostCny?: number
@@ -58,8 +66,10 @@ export interface CapturedProviderUsage {
   partialUsage?: boolean
   /** 命中的 Provider 扩展字段元数据（来源/单位/可信度/适用渠道）。 */
   providerExtensionMetadata?: ProviderExtensionFieldMetadata[]
-  /** 未知/异常计费字段脱敏诊断（路径/类型/拦截依据）。 */
+  /** 未知/异常计费字段脱敏诊断（路径/类型/拦截依据/安全数值）。 */
   unknownBillingDiagnostics?: UnknownBillingDiagnostic[]
+  /** 安全数值计量字段的脱敏观测值（路径 → 有限数值），支持离线复现。 */
+  meteringValues?: Record<string, number>
 }
 
 export interface UsageParseContext {
@@ -132,16 +142,8 @@ export const STANDARD_USAGE_NUMERIC_KEYS = KNOWN_USAGE_NUMERIC_KEYS
 export const OPENCODE_GO_USAGE_FIELD_REGISTRY: readonly ProviderExtensionFieldMetadata[] =
   currentProviderUsageFields('opencode-go').map((spec) => fieldSpecToMetadata(spec))
 
-// 说明：以下集合不再作为唯一真相；解析时按 Provider schema 分类函数判定字段是否已知及其分类。
-const OPENCODE_KNOWN_TOP_KEYS = new Set(['list_cost', 'allowance', 'tokens'])
-const OPENCODE_TOKEN_SPEC_CATEGORIES = new Map([
-  ['input', 'standard-token-metering'],
-  ['output', 'standard-token-metering'],
-  ['reasoning', 'reasoning-token'],
-  ['cache_read', 'cache-metering'],
-  ['cache_write', 'cache-metering'],
-] as const)
-const OPENCODE_METADATA_KEYS = new Set(['billing_source'])
+// 解析完全由 provider-usage-schema 的规则表驱动（category / pricingBasis / conflictPolicy），
+// 不再为单个字段维护散落的硬编码集合。
 
 function dedupeDiagnostics(
   diagnostics: readonly UnknownBillingDiagnostic[],
@@ -186,11 +188,16 @@ function recordUnknownProviderFieldTree(
   value: unknown,
   provider: string,
   depth = 0,
+  meteringValues?: Record<string, number>,
 ): void {
-  const marker = `unclassified-usage:${basePath.replace(/^usage\./, '')}`
+  const normalizedPath = basePath.replace(/^usage\./, '')
+  if (meteringValues && typeof value === 'number' && Number.isFinite(value)) {
+    meteringValues[`usage.${normalizedPath}`] = value
+  }
+  const marker = `unclassified-usage:${normalizedPath}`
   pushDiagnostic(unknown, diagnostics, {
     marker,
-    path: `usage.${basePath.replace(/^usage\./, '')}`,
+    path: `usage.${normalizedPath}`,
     value,
     category: 'unknown-potentially-billing',
     basis: `未在 ${provider} usage 协议字段分类注册表登记（未知潜在计费字段），严格预算模式按未知计费拦截`,
@@ -198,7 +205,10 @@ function recordUnknownProviderFieldTree(
   })
   if (depth >= 3 || !isRecord(value)) return
   for (const [key, nested] of Object.entries(value)) {
-    const nestedPath = `${basePath.replace(/^usage\./, '')}.${key}`
+    const nestedPath = `${normalizedPath}.${key}`
+    if (meteringValues && typeof nested === 'number' && Number.isFinite(nested)) {
+      meteringValues[`usage.${nestedPath}`] = nested
+    }
     const nestedMarker = `unclassified-usage:${nestedPath}`
     pushDiagnostic(unknown, diagnostics, {
       marker: nestedMarker,
@@ -209,7 +219,7 @@ function recordUnknownProviderFieldTree(
       provider,
     })
     if (isRecord(nested)) {
-      recordUnknownProviderFieldTree(unknown, diagnostics, nestedPath, nested, provider, depth + 1)
+      recordUnknownProviderFieldTree(unknown, diagnostics, nestedPath, nested, provider, depth + 1, meteringValues)
     }
   }
 }
@@ -414,11 +424,14 @@ function parseProviderCostFields(
 interface OpencodeParseResult {
   cacheRead?: number
   cacheWrite?: number
+  cacheWrite5m?: number
+  cacheWrite1h?: number
   reasoning?: number
   reports: UsageCostReport[]
   allowance?: UsageAllowanceInfo
   billingModeHint?: BillingMode
   metadata: ProviderExtensionFieldMetadata[]
+  meteringValues: Record<string, number>
 }
 
 function parseOpencodeExtension(
@@ -437,7 +450,7 @@ function parseOpencodeExtension(
   conflicts: string[],
   diagnostics: UnknownBillingDiagnostic[],
 ): OpencodeParseResult {
-  const result: OpencodeParseResult = { reports: [], metadata: [] }
+  const result: OpencodeParseResult = { reports: [], metadata: [], meteringValues: {} }
   const providerScope = 'opencode-go'
   if (raw === undefined) return result
   if (!isRecord(raw)) {
@@ -449,9 +462,13 @@ function parseOpencodeExtension(
       basis: 'Provider 扩展 usage 命名空间不是对象结构，无法逐字段分类，严格预算模式拦截',
       provider: providerScope,
     })
+    if (typeof raw === 'number' && Number.isFinite(raw)) result.meteringValues['usage.opencode'] = raw
     return result
   }
   const metaByField = new Map(OPENCODE_GO_USAGE_FIELD_REGISTRY.map((item) => [item.field, item]))
+  const recordObservedNumber = (path: string, value: number): void => {
+    result.meteringValues[`usage.${path}`] = value
+  }
   const recordMalformed = (
     path: string,
     value: unknown,
@@ -494,8 +511,41 @@ function parseOpencodeExtension(
     })
   }
 
+  const describeNumericProblem = (value: unknown): string => {
+    if (typeof value !== 'number') return `实际类型 ${describeUsageValueType(value)}`
+    if (!Number.isFinite(value)) return `非有限数值 ${String(value)}`
+    if (value < 0) return `非法负数 ${value}`
+    return `非法数值 ${value}`
+  }
+
+  /** 通用已知数值计量字段读取：规则驱动校验，未知/异常值严格拦截，不按字段名硬编码。 */
+  const readKnownNumeric = (
+    path: string,
+    key: string,
+    value: unknown,
+  ): { present: boolean; value?: number; spec?: ReturnType<typeof classifyProviderUsageField> } => {
+    const spec = classifyProviderUsageField(providerScope, path)
+    if (!spec) return { present: false }
+    if (value === undefined || value === null) return { present: false, spec }
+    if (spec.dataType !== 'number' || typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      recordMalformed(
+        path,
+        value,
+        spec.category,
+        `已知 ${spec.role} 字段 ${key} 期望非负有限数值（${describeNumericProblem(value)}）；严格预算模式拦截`,
+      )
+      return { present: false, spec }
+    }
+    recordObservedNumber(path, value)
+    const meta = metaByField.get(spec.field)
+    if (meta) result.metadata.push(meta)
+    return { present: true, value, spec }
+  }
+
   let cacheRead = standard.cacheReadTokens
   let cacheWrite = standard.cacheWriteTokens
+  let cacheWrite5m: number | undefined
+  let cacheWrite1h: number | undefined
   let reasoning = standard.reasoningTokens
 
   const tokens = raw.tokens
@@ -508,210 +558,240 @@ function parseOpencodeExtension(
         'opencode.tokens 期望对象结构（含 input/output/reasoning/cache_*），实际类型异常；严格预算模式拦截',
       )
     } else {
-      // 先处理 cache/reasoning，便于对 input/output 的「去缓存/去推理」口径做校验。
-      const knownTokenMeta = (key: string): ProviderExtensionFieldMetadata => {
-        const found = metaByField.get(`usage.opencode.tokens.${key}`)
-        if (found) return found
-        return {
-          field: `usage.opencode.tokens.${key}`,
-          role: 'inferred',
-          unit: 'tokens',
-          source: 'inferred',
-          confidence: 'unverified',
-          channelScope: 'opencode-go',
+      // 按规则表解析全部已知 tokens 字段：未知字段逐路径严格拦截（任何类型）。
+      const numericByBasis = new Map<string, number[]>()
+      const numericByRole = new Map<string, number[]>()
+      for (const [key, value] of Object.entries(tokens)) {
+        const path = `opencode.tokens.${key}`
+        const spec = classifyProviderUsageField(providerScope, path)
+        if (!spec) {
+          if (value === undefined) continue
+          recordUnknownProviderFieldTree(
+            unknown,
+            diagnostics,
+            path,
+            value,
+            providerScope,
+            0,
+            result.meteringValues,
+          )
+          continue
         }
+        const parsed = readKnownNumeric(path, key, value)
+        if (!parsed.present || parsed.value === undefined || !spec) continue
+        const basis = spec.pricingBasis
+        const list = numericByBasis.get(basis) ?? []
+        list.push(parsed.value)
+        numericByBasis.set(basis, list)
+        const roleList = numericByRole.get(spec.role) ?? []
+        roleList.push(parsed.value)
+        numericByRole.set(spec.role, roleList)
       }
-      const cacheReadValue = tokens.cache_read
-      if (typeof cacheReadValue === 'number' && Number.isFinite(cacheReadValue) && cacheReadValue >= 0) {
-        if (standard.cacheReadExplicit && cacheReadValue !== standard.cacheReadTokens) {
-          conflict('opencode.tokens.cache_read', `标准=${standard.cacheReadTokens},扩展=${cacheReadValue}`)
-        } else if (!standard.cacheReadExplicit && cacheReadValue <= standard.inputTokens) {
-          cacheRead = cacheReadValue
-        }
-        result.metadata.push(knownTokenMeta('cache_read'))
-      } else if (cacheReadValue !== undefined && cacheReadValue !== null) {
-        recordMalformed(
-          'opencode.tokens.cache_read',
-          cacheReadValue,
-          'cache-metering',
-          `已知缓存计量字段期望非负有限数值，实际类型 ${describeUsageValueType(cacheReadValue)}；严格预算模式拦截`,
-        )
-      }
-      const cacheWriteValue = tokens.cache_write
-      if (typeof cacheWriteValue === 'number' && Number.isFinite(cacheWriteValue) && cacheWriteValue >= 0) {
-        if (standard.cacheWriteExplicit && cacheWriteValue !== standard.cacheWriteTokens) {
-          conflict('opencode.tokens.cache_write', `标准=${standard.cacheWriteTokens},扩展=${cacheWriteValue}`)
-        } else if (!standard.cacheWriteExplicit && cacheWriteValue <= standard.inputTokens) {
-          cacheWrite = cacheWriteValue
-        }
-        result.metadata.push(knownTokenMeta('cache_write'))
-      } else if (cacheWriteValue !== undefined && cacheWriteValue !== null) {
-        recordMalformed(
-          'opencode.tokens.cache_write',
-          cacheWriteValue,
-          'cache-metering',
-          `已知缓存计量字段期望非负有限数值，实际类型 ${describeUsageValueType(cacheWriteValue)}；严格预算模式拦截`,
-        )
-      }
-      const reasoningValue = tokens.reasoning
-      if (typeof reasoningValue === 'number' && Number.isFinite(reasoningValue) && reasoningValue >= 0) {
-        if (standard.reasoningExplicit && reasoningValue !== standard.reasoningTokens) {
-          conflict('opencode.tokens.reasoning', `标准=${standard.reasoningTokens},扩展=${reasoningValue}`)
-        } else if (!standard.reasoningExplicit && reasoningValue <= standard.outputTokens) {
-          reasoning = reasoningValue
-        } else if (!standard.reasoningExplicit && reasoningValue > standard.outputTokens) {
-          conflict('opencode.tokens.reasoning', `扩展=${reasoningValue} 超过标准输出=${standard.outputTokens}`)
-        }
-        result.metadata.push(knownTokenMeta('reasoning'))
-      } else if (reasoningValue !== undefined && reasoningValue !== null) {
-        recordMalformed(
-          'opencode.tokens.reasoning',
-          reasoningValue,
-          'reasoning-token',
-          `已知推理 Token 字段期望非负有限数值，实际类型 ${describeUsageValueType(reasoningValue)}；严格预算模式拦截`,
-        )
+      const sumBasis = (basis: string): { present: boolean; value: number } => {
+        const list = numericByBasis.get(basis)
+        if (!list || list.length === 0) return { present: false, value: 0 }
+        return { present: true, value: list.reduce((total, item) => total + item, 0) }
       }
 
-      const inputValue = tokens.input
-      if (typeof inputValue === 'number' && Number.isFinite(inputValue) && inputValue >= 0) {
-        const expected = [standard.inputTokens, Math.max(0, standard.inputTokens - cacheRead - cacheWrite)]
-        if (!expected.includes(inputValue)) {
+      // 1) 缓存读 / 推理：与标准字段交叉校验，缺失时采用扩展值。
+      const cacheReadExt = sumBasis('cache-read')
+      if (cacheReadExt.present) {
+        if (standard.cacheReadExplicit && cacheReadExt.value !== standard.cacheReadTokens) {
+          conflict('opencode.tokens.cache_read', `标准=${standard.cacheReadTokens},扩展=${cacheReadExt.value}`)
+        } else if (!standard.cacheReadExplicit) {
+          if (cacheReadExt.value <= standard.inputTokens) cacheRead = cacheReadExt.value
+          else {
+            conflict(
+              'opencode.tokens.cache_read',
+              `扩展=${cacheReadExt.value} 超过标准输入=${standard.inputTokens}`,
+            )
+          }
+        }
+      }
+
+      const reasoningExt = sumBasis('reasoning-token')
+      if (reasoningExt.present) {
+        if (standard.reasoningExplicit && reasoningExt.value !== standard.reasoningTokens) {
+          conflict('opencode.tokens.reasoning', `标准=${standard.reasoningTokens},扩展=${reasoningExt.value}`)
+        } else if (!standard.reasoningExplicit) {
+          if (reasoningExt.value <= standard.outputTokens) reasoning = reasoningExt.value
+          else
+            conflict(
+              'opencode.tokens.reasoning',
+              `扩展=${reasoningExt.value} 超过标准输出=${standard.outputTokens}`,
+            )
+        }
+      }
+
+      // 2) 缓存写：聚合字段与 TTL 分项共存时交叉校验，禁止重复累计。
+      const aggregate = sumBasis('cache-write-aggregate')
+      const write5m = sumBasis('cache-write-5m')
+      const write1h = sumBasis('cache-write-1h')
+      const hasBreakdown = write5m.present || write1h.present
+      const breakdownSum = write5m.value + write1h.value
+      let effectiveExtensionWrite: number | undefined
+      if (aggregate.present && hasBreakdown) {
+        if (aggregate.value !== breakdownSum) {
+          conflict(
+            'opencode.tokens.cache_write',
+            `聚合=${aggregate.value},分项之和=${breakdownSum}（5m=${write5m.value},1h=${write1h.value}）`,
+          )
+        } else {
+          effectiveExtensionWrite = aggregate.value
+          if (write5m.present) cacheWrite5m = write5m.value
+          if (write1h.present) cacheWrite1h = write1h.value
+        }
+      } else if (aggregate.present) {
+        effectiveExtensionWrite = aggregate.value
+      } else if (hasBreakdown) {
+        effectiveExtensionWrite = breakdownSum
+        if (write5m.present) cacheWrite5m = write5m.value
+        if (write1h.present) cacheWrite1h = write1h.value
+      }
+      if (effectiveExtensionWrite !== undefined) {
+        if (standard.cacheWriteExplicit && effectiveExtensionWrite !== standard.cacheWriteTokens) {
+          conflict(
+            'opencode.tokens.cache_write',
+            `标准=${standard.cacheWriteTokens},扩展=${effectiveExtensionWrite}`,
+          )
+        } else if (!standard.cacheWriteExplicit) {
+          cacheWrite = effectiveExtensionWrite
+        }
+      }
+
+      // 3) 输入/输出：与标准字段及去缓存/去推理后的口径交叉校验。
+      const inputExt = sumBasis('input-token')
+      if (inputExt.present) {
+        const expected = [
+          standard.inputTokens,
+          Math.max(0, standard.inputTokens - cacheRead - cacheWrite),
+        ]
+        if (!expected.includes(inputExt.value)) {
           conflict(
             'opencode.tokens.input',
-            `标准=${standard.inputTokens}（去缓存=${expected[1]}）,扩展=${inputValue}`,
+            `标准=${standard.inputTokens}（去缓存=${expected[1]}）,扩展=${inputExt.value}`,
           )
         }
-        result.metadata.push(knownTokenMeta('input'))
-      } else if (inputValue !== undefined && inputValue !== null) {
-        recordMalformed(
-          'opencode.tokens.input',
-          inputValue,
-          'standard-token-metering',
-          `已知输入 Token 字段期望非负有限数值，实际类型 ${describeUsageValueType(inputValue)}；严格预算模式拦截`,
-        )
       }
-      const outputValue = tokens.output
-      if (typeof outputValue === 'number' && Number.isFinite(outputValue) && outputValue >= 0) {
+      const outputExt = sumBasis('output-token')
+      if (outputExt.present) {
         const expected = [standard.outputTokens, Math.max(0, standard.outputTokens - reasoning)]
-        if (!expected.includes(outputValue)) {
+        if (!expected.includes(outputExt.value)) {
           conflict(
             'opencode.tokens.output',
-            `标准=${standard.outputTokens}（去推理=${expected[1]}）,扩展=${outputValue}`,
+            `标准=${standard.outputTokens}（去推理=${expected[1]}）,扩展=${outputExt.value}`,
           )
         }
-        result.metadata.push(knownTokenMeta('output'))
-      } else if (outputValue !== undefined && outputValue !== null) {
-        recordMalformed(
-          'opencode.tokens.output',
-          outputValue,
-          'standard-token-metering',
-          `已知输出 Token 字段期望非负有限数值，实际类型 ${describeUsageValueType(outputValue)}；严格预算模式拦截`,
-        )
-      }
-
-      for (const [key, value] of Object.entries(tokens)) {
-        if (OPENCODE_TOKEN_SPEC_CATEGORIES.has(key)) continue
-        if (value === undefined) continue
-        // 未注册字段无论类型（数字/字符串/对象/数组/布尔/null）均严格拦截，禁止按类型猜测是否计费。
-        recordUnknownProviderFieldTree(
-          unknown,
-          diagnostics,
-          `opencode.tokens.${key}`,
-          value,
-          providerScope,
-        )
       }
     }
   }
 
   for (const [key, value] of Object.entries(raw)) {
     if (key === 'tokens') continue
-    if (key === 'list_cost') {
-      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-        result.reports.push({
-          field: 'usage.opencode.list_cost',
-          amount: value,
-          currency: 'USD',
-          source: 'provider-list-price',
-          unit: 'USD/request（按模型列表价计算的请求标价成本，非实际扣费）',
-          confidence: 'inferred',
-          channelScope: 'opencode-go',
-          note: '标价成本（list price），不是 Provider 实际扣费；实际扣费与订阅额度消耗分别记录。',
-        })
-        const meta = metaByField.get('usage.opencode.list_cost')
-        if (meta) result.metadata.push(meta)
-      } else if (value !== undefined && value !== null) {
+    const path = `opencode.${key}`
+    const spec = classifyProviderUsageField(providerScope, path)
+    if (!spec) {
+      if (value === undefined) continue
+      // 未注册字段：任何类型都严格拦截并保留路径/类型/安全数值，不整体忽略 opencode 命名空间。
+      recordUnknownProviderFieldTree(
+        unknown,
+        diagnostics,
+        path,
+        value,
+        providerScope,
+        0,
+        result.meteringValues,
+      )
+      continue
+    }
+    if (value === undefined) continue
+    if (spec.category === 'cost-amount') {
+      if (value === null) continue
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
         recordMalformed(
-          'opencode.list_cost',
+          path,
           value,
           'cost-amount',
-          `已知标价成本字段期望非负有限数值，实际类型 ${describeUsageValueType(value)}；无法确认费用口径，严格预算模式拦截`,
+          `已知标价成本字段期望非负有限数值（${describeNumericProblem(value)}）；无法确认费用口径，严格预算模式拦截`,
         )
+        continue
       }
+      recordObservedNumber(path, value)
+      result.reports.push({
+        field: spec.field,
+        amount: value,
+        currency: 'USD',
+        source: 'provider-list-price',
+        unit: spec.unit,
+        confidence: spec.confidence,
+        channelScope: spec.channelScope,
+        note: '标价成本（list price），不是 Provider 实际扣费；实际扣费与订阅额度消耗分别记录。',
+      })
+      const meta = metaByField.get(spec.field)
+      if (meta) result.metadata.push(meta)
       continue
     }
-    if (key === 'allowance') {
-      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-        result.allowance = {
-          field: 'usage.opencode.allowance',
-          amount: value,
-          consumed: value > 0,
-          unit: 'UNKNOWN',
-          confidence: 'unverified',
-          channelScope: 'opencode-go',
-          note: 'OpenCode Go 订阅额度扩展字段：公开协议未定义单位，按已确认的保守等价成本落实预算限制。',
-        }
-        result.billingModeHint = 'subscription'
-        const meta = metaByField.get('usage.opencode.allowance')
-        if (meta) result.metadata.push(meta)
-      } else if (value !== undefined && value !== null) {
+    if (spec.category === 'subscription-allowance') {
+      if (value === null) continue
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
         recordMalformed(
-          'opencode.allowance',
+          path,
           value,
           'subscription-allowance',
-          `已知订阅额度字段期望非负有限数值，实际类型 ${describeUsageValueType(value)}；无法确认额度消耗口径，严格预算模式拦截`,
+          `已知订阅额度字段期望非负有限数值（${describeNumericProblem(value)}）；无法确认额度消耗口径，严格预算模式拦截`,
         )
+        continue
       }
+      recordObservedNumber(path, value)
+      result.allowance = {
+        field: spec.field,
+        amount: value,
+        consumed: value > 0,
+        unit: 'UNKNOWN',
+        confidence: spec.confidence,
+        channelScope: spec.channelScope,
+        note: 'OpenCode Go 订阅额度扩展字段：公开协议未定义单位，按已确认的保守等价成本落实预算限制。',
+      }
+      result.billingModeHint = 'subscription'
+      const meta = metaByField.get(spec.field)
+      if (meta) result.metadata.push(meta)
       continue
     }
-    if (key === 'billing_source') {
-      const spec = classifyProviderUsageField(providerScope, `opencode.${key}`)
+    if (spec.category === 'confirmed-non-billing-metadata') {
       const verdict = evaluateMetadataValue({
         provider: providerScope,
-        path: `usage.opencode.${key}`,
+        path: `usage.${path}`,
         key,
         value,
         spec,
       })
       if (verdict.status === 'accepted') {
-        const meta = metaByField.get('usage.opencode.billing_source')
+        const meta = metaByField.get(spec.field)
         if (meta) result.metadata.push(meta)
       } else if (verdict.status === 'malformed') {
         recordMalformed(
-          `opencode.${key}`,
+          path,
           value,
-          spec?.category ?? 'unknown-potentially-billing',
+          spec.category ?? 'unknown-potentially-billing',
           verdict.basis ?? '已确认非计费元数据字段结构异常；严格预算模式保守拦截',
         )
       }
       // null/undefined：字段缺失，不作为计费项也不产生元数据（显式策略）。
       continue
     }
-    if (!OPENCODE_KNOWN_TOP_KEYS.has(key) && !OPENCODE_METADATA_KEYS.has(key)) {
-      if (value === undefined) continue
-      // 未注册字段：任何类型都严格拦截并保留路径/类型/拦截依据，不整体忽略 opencode 命名空间。
-      recordUnknownProviderFieldTree(
-        unknown,
-        diagnostics,
-        `opencode.${key}`,
-        value,
-        providerScope,
-      )
+    // 已注册但不在上述顶层处理分支的字段：按数值计量严格校验，避免静默忽略。
+    const parsedTop = readKnownNumeric(path, key, value)
+    if (parsedTop.present && parsedTop.spec?.pricingBasis === 'input-token') {
+      if (parsedTop.value !== standard.inputTokens) {
+        conflict(path, `标准=${standard.inputTokens},扩展=${parsedTop.value}`)
+      }
     }
   }
 
   if (cacheRead !== standard.cacheReadTokens) result.cacheRead = cacheRead
   if (cacheWrite !== standard.cacheWriteTokens) result.cacheWrite = cacheWrite
+  if (cacheWrite5m !== undefined) result.cacheWrite5m = cacheWrite5m
+  if (cacheWrite1h !== undefined) result.cacheWrite1h = cacheWrite1h
   if (reasoning !== standard.reasoningTokens) result.reasoning = reasoning
   return result
 }
@@ -762,6 +842,25 @@ function extractFromCandidate(
   const unknown: string[] = []
   const conflicts: string[] = []
   const unknownDiagnostics: UnknownBillingDiagnostic[] = []
+  const meteringValues: Record<string, number> = {}
+  for (const key of KNOWN_USAGE_NUMERIC_KEYS) {
+    const value = candidate[key]
+    if (typeof value === 'number' && Number.isFinite(value)) meteringValues[`usage.${key}`] = value
+  }
+  if (promptDetails) {
+    for (const key of ['cached_tokens', 'cache_read_tokens', 'cache_write_tokens']) {
+      const value = promptDetails[key]
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        meteringValues[`usage.prompt_tokens_details.${key}`] = value
+      }
+    }
+  }
+  if (completionDetails) {
+    const value = completionDetails.reasoning_tokens
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      meteringValues['usage.completion_tokens_details.reasoning_tokens'] = value
+    }
+  }
   if (inputTokens === undefined && total !== undefined) {
     // 只返回 total_tokens 无法区分输入/输出与缓存；按整单输入上界保守计入并标记未知计费项。
     inputTokens = total
@@ -792,6 +891,8 @@ function extractFromCandidate(
 
   let effectiveCacheRead = cacheRead
   let effectiveCacheWrite = cacheWrite
+  let effectiveCacheWrite5m: number | undefined
+  let effectiveCacheWrite1h: number | undefined
   let effectiveReasoning = reasoning
   const extensionMetadata: ProviderExtensionFieldMetadata[] = []
   const extensionReports: UsageCostReport[] = []
@@ -817,7 +918,10 @@ function extractFromCandidate(
     )
     if (ext.cacheRead !== undefined) effectiveCacheRead = ext.cacheRead
     if (ext.cacheWrite !== undefined) effectiveCacheWrite = ext.cacheWrite
+    if (ext.cacheWrite5m !== undefined) effectiveCacheWrite5m = ext.cacheWrite5m
+    if (ext.cacheWrite1h !== undefined) effectiveCacheWrite1h = ext.cacheWrite1h
     if (ext.reasoning !== undefined) effectiveReasoning = ext.reasoning
+    Object.assign(meteringValues, ext.meteringValues)
     extensionReports.push(...ext.reports)
     if (ext.allowance) allowance = ext.allowance
     if (ext.billingModeHint) billingModeHint = ext.billingModeHint
@@ -835,8 +939,23 @@ function extractFromCandidate(
     })
     effectiveCacheRead = inputTokens
   }
+  // 缓存写不做静默截断：截断会低估高费率缓存写入；费用估算按完整缓存写 Token 计费。
+  // 若缓存写 + 缓存读已超过标准输入总量，也保留原始计费 Token（可能来自独立计费口径）。
   if (effectiveCacheWrite > Math.max(0, inputTokens - effectiveCacheRead)) {
-    effectiveCacheWrite = Math.max(0, inputTokens - effectiveCacheRead)
+    const diagnosticsEntry: UnknownBillingDiagnostic = {
+      path: 'usage.cache_write_tokens',
+      valueType: 'number',
+      numericValue: effectiveCacheWrite,
+      marker: 'cache-write-exceeds-input-capacity',
+      category: 'cache-metering',
+      basis:
+        '缓存写 Token 大于输入 Token 扣除缓存读后的余额；不静默截断（避免低估高费率缓存写入），按完整缓存写 Token 保留并计入费用估算',
+      schemaScope: 'generic-standard-usage',
+    }
+    // 这是计量口径提示，不直接按未知费用拦截；费用上界仍按完整 Token 计算。
+    if (!unknownDiagnostics.some((item) => item.path === diagnosticsEntry.path && item.marker === diagnosticsEntry.marker)) {
+      unknownDiagnostics.push(diagnosticsEntry)
+    }
   }
   if (effectiveReasoning > outputTokens) {
     // 推理 Token 大于 completion/output 总量：无法确认是否已包含在总量内，保守按相加计入并标记未知口径。
@@ -873,6 +992,9 @@ function extractFromCandidate(
     cacheReadTokens: effectiveCacheRead,
     cacheWriteTokens: effectiveCacheWrite,
     reasoningTokens: Math.min(effectiveReasoning, outputTokens),
+    ...(effectiveCacheWrite5m !== undefined ? { cacheWrite5mTokens: effectiveCacheWrite5m } : {}),
+    ...(effectiveCacheWrite1h !== undefined ? { cacheWrite1hTokens: effectiveCacheWrite1h } : {}),
+    ...(Object.keys(meteringValues).length > 0 ? { meteringValues } : {}),
     ...(costParsed.providerCostCny !== undefined ? { providerCostCny: costParsed.providerCostCny } : {}),
     ...(unknown.length > 0 ? { unknownBillingItems: [...new Set(unknown)] } : {}),
     ...(uniqueDiagnostics.length > 0 ? { unknownBillingDiagnostics: uniqueDiagnostics } : {}),
@@ -1244,12 +1366,30 @@ function mergeUsage(
     a.providerCostCny !== undefined || b.providerCostCny !== undefined
       ? Math.max(a.providerCostCny ?? 0, b.providerCostCny ?? 0)
       : undefined
+  const mergedMeteringValues: Record<string, number> = {}
+  for (const source of [a.meteringValues, b.meteringValues]) {
+    for (const [path, value] of Object.entries(source ?? {})) {
+      if (!Number.isFinite(value)) continue
+      mergedMeteringValues[path] = Math.max(mergedMeteringValues[path] ?? value, value)
+    }
+  }
+  const cacheWrite5m =
+    a.cacheWrite5mTokens !== undefined || b.cacheWrite5mTokens !== undefined
+      ? Math.max(a.cacheWrite5mTokens ?? 0, b.cacheWrite5mTokens ?? 0)
+      : undefined
+  const cacheWrite1h =
+    a.cacheWrite1hTokens !== undefined || b.cacheWrite1hTokens !== undefined
+      ? Math.max(a.cacheWrite1hTokens ?? 0, b.cacheWrite1hTokens ?? 0)
+      : undefined
   return {
     inputTokens: Math.max(a.inputTokens, b.inputTokens),
     outputTokens: Math.max(a.outputTokens, b.outputTokens),
     cacheReadTokens: Math.max(a.cacheReadTokens, b.cacheReadTokens),
     cacheWriteTokens: Math.max(a.cacheWriteTokens, b.cacheWriteTokens),
+    ...(cacheWrite5m !== undefined ? { cacheWrite5mTokens: cacheWrite5m } : {}),
+    ...(cacheWrite1h !== undefined ? { cacheWrite1hTokens: cacheWrite1h } : {}),
     reasoningTokens: Math.max(a.reasoningTokens, b.reasoningTokens),
+    ...(Object.keys(mergedMeteringValues).length > 0 ? { meteringValues: mergedMeteringValues } : {}),
     ...(providerCostCny !== undefined ? { providerCostCny } : {}),
     ...(a.providerRequestId || b.providerRequestId
       ? { providerRequestId: b.providerRequestId ?? a.providerRequestId }

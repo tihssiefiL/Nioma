@@ -238,11 +238,19 @@ export function tokenBudgetFromSnapshot(budget: BudgetController | null): Partia
   if (!budget) return {}
   const snapshot = budget.snapshot()
   const usage = snapshot.usage
+  // 费用未知时不得把账面 0 当成已结算/Provider 计量/本地估算成本展示。
+  const costUnknown =
+    usage.costUnknown ||
+    usage.unknownBillingRecordIds.length > 0 ||
+    usage.usageMissingRecordIds.length > 0 ||
+    snapshot.usage.unknownCostRecordIds.length > 0
   return {
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
     cacheReadTokens: usage.cacheReadTokens,
     cacheWriteTokens: usage.cacheWriteTokens,
+    cacheWrite5mTokens: usage.cacheWrite5mTokens,
+    cacheWrite1hTokens: usage.cacheWrite1hTokens,
     reasoningTokens: usage.reasoningTokens,
     settlementStatus:
       snapshot.activeRequests === 0
@@ -250,16 +258,19 @@ export function tokenBudgetFromSnapshot(budget: BudgetController | null): Partia
           ? 'settled-with-missing-usage'
           : snapshot.requestsStarted === 0
             ? 'not-started'
-            : 'settled'
+            : costUnknown
+              ? 'settled-cost-unknown'
+              : 'settled'
         : 'pending',
     reservedCny: snapshot.inFlight.reservedCostCny,
-    settledCny: usage.effectiveCostCny,
-    providerMeteredCostCny: usage.reportedCostCny,
-    localEstimatedCostCny: usage.localEstimatedCostCny,
+    settledCny: costUnknown ? 'UNKNOWN' : usage.effectiveCostCny,
+    providerMeteredCostCny: costUnknown ? 'UNKNOWN' : usage.reportedCostCny,
+    localEstimatedCostCny: costUnknown ? 'UNKNOWN' : usage.localEstimatedCostCny,
     providerListCostCny: usage.providerListCostCny,
     subscriptionAllowanceConsumedCount: usage.subscriptionAllowanceConsumedCount,
     providerZeroCostCount: usage.providerZeroCostCount,
     unknownBillingCount: usage.unknownBillingRecordIds.length,
+    unknownCost: costUnknown ? 'YES' : 'NO',
     budgetRejections: snapshot.usage.unknownCostRecordIds.length,
   }
 }

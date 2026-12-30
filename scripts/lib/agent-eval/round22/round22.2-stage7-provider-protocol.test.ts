@@ -46,7 +46,12 @@ describe('Round 22.2 第七阶段：Provider 字段分类与版本兼容', () =>
     expect(categorized['cost-amount']).toContain('usage.opencode.list_cost')
     expect(categorized['subscription-allowance']).toContain('usage.opencode.allowance')
     expect(categorized['cache-metering']).toEqual(
-      expect.arrayContaining(['usage.opencode.tokens.cache_read', 'usage.opencode.tokens.cache_write']),
+      expect.arrayContaining([
+        'usage.opencode.tokens.cache_read',
+        'usage.opencode.tokens.cache_write',
+        'usage.opencode.tokens.cache_write_5m',
+        'usage.opencode.tokens.cache_write_1h',
+      ]),
     )
     expect(categorized['reasoning-token']).toContain('usage.opencode.tokens.reasoning')
     expect(categorized['confirmed-non-billing-metadata']).toContain('usage.opencode.billing_source')
@@ -54,13 +59,21 @@ describe('Round 22.2 第七阶段：Provider 字段分类与版本兼容', () =>
     expect(categorized['unknown-potentially-billing']).toEqual([])
 
     // 版本兼容机制：v2 继承 v1 并新增 billing_source；未注册字段不会因版本升级被放行。
-    expect(OPENCODE_GO_USAGE_SCHEMA.currentRevision).toBe(2)
+    expect(OPENCODE_GO_USAGE_SCHEMA.currentRevision).toBe(3)
     expect(OPENCODE_GO_USAGE_SCHEMA.unknownNamespacePolicy).toBe('strict-per-field')
-    expect(OPENCODE_GO_USAGE_SCHEMA.revisions.map((item) => item.revision)).toEqual([1, 2])
+    expect(OPENCODE_GO_USAGE_SCHEMA.revisions.map((item) => item.revision)).toEqual([1, 2, 3])
     const v1Fields = OPENCODE_GO_USAGE_SCHEMA.revisions[0]!.fields.map((item) => item.field)
     expect(v1Fields).not.toContain('usage.opencode.billing_source')
     expect(OPENCODE_GO_USAGE_SCHEMA.revisions[1]!.fields.map((item) => item.field)).toEqual(
       expect.arrayContaining([...v1Fields, 'usage.opencode.billing_source']),
+    )
+    expect(OPENCODE_GO_USAGE_SCHEMA.revisions[2]!.fields.map((item) => item.field)).toEqual(
+      expect.arrayContaining([
+        ...v1Fields,
+        'usage.opencode.billing_source',
+        'usage.opencode.tokens.cache_write_5m',
+        'usage.opencode.tokens.cache_write_1h',
+      ]),
     )
     expect(resolveProviderUsageSchema('opencode-go')?.providerScope).toBe('opencode-go')
     expect(resolveProviderUsageSchema('openai-compatible')).toBeNull()
@@ -108,7 +121,7 @@ describe('Round 22.2 第七阶段：Provider 字段分类与版本兼容', () =>
       expect(diagnostic?.valueType).toBe(expectedType)
       expect(diagnostic?.category).toBe('confirmed-non-billing-metadata')
       expect(diagnostic?.basis).toContain('严格预算模式')
-      expect(diagnostic?.schemaScope).toBe('opencode-go@rev2')
+      expect(diagnostic?.schemaScope).toBe('opencode-go@rev3')
       // 诊断不落原始值
       expect(JSON.stringify(diagnostic)).not.toContain('allowance')
     }

@@ -59,6 +59,8 @@ export interface RequestGateResult {
   reservationId?: string
   reservedCostCny?: number | null
   requestKind?: string
+  estimatedInputTokens?: number
+  estimatedOutputTokens?: number
 }
 
 export interface ProxyRequestCompletion {
@@ -232,6 +234,12 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
         if (gate && !gate.allowed) {
           const rejected: RequestDiagnostic = {
             ...baseDiagnostic,
+            ...(gate.estimatedInputTokens !== undefined
+              ? { estimatedInputTokens: gate.estimatedInputTokens }
+              : {}),
+            ...(gate.estimatedOutputTokens !== undefined
+              ? { estimatedOutputTokens: gate.estimatedOutputTokens }
+              : {}),
             completedAt: Date.now(),
             durationMs: Math.max(0, Date.now() - startedAt),
             upstreamStatus: 0,
@@ -252,6 +260,12 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
         const reservedCostCny = gate && 'reservedCostCny' in gate ? gate.reservedCostCny : undefined
         const diagnostic: RequestDiagnostic = {
           ...baseDiagnostic,
+          ...(gate && 'estimatedInputTokens' in gate && gate.estimatedInputTokens !== undefined
+            ? { estimatedInputTokens: gate.estimatedInputTokens }
+            : {}),
+          ...(gate && 'estimatedOutputTokens' in gate && gate.estimatedOutputTokens !== undefined
+            ? { estimatedOutputTokens: gate.estimatedOutputTokens }
+            : {}),
           ...(reservedCostCny !== undefined ? { budgetReservationCny: reservedCostCny } : {}),
         }
         diagnostics.push(diagnostic)
@@ -347,6 +361,15 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
             diagnostic.reasoningTokens = usage.reasoningTokens
             diagnostic.cacheReadTokens = usage.cacheReadTokens
             diagnostic.cacheWriteTokens = usage.cacheWriteTokens
+            if (usage.cacheWrite5mTokens !== undefined) {
+              diagnostic.cacheWrite5mTokens = usage.cacheWrite5mTokens
+            }
+            if (usage.cacheWrite1hTokens !== undefined) {
+              diagnostic.cacheWrite1hTokens = usage.cacheWrite1hTokens
+            }
+            if (usage.meteringValues && Object.keys(usage.meteringValues).length > 0) {
+              diagnostic.meteringValues = usage.meteringValues
+            }
             const reports = usage.costInfo?.reports ?? []
             const reported = reports.find((item) => item.source === 'provider-reported')
             const list = reports.find((item) => item.source === 'provider-list-price')

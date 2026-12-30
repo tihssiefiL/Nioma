@@ -15,7 +15,56 @@ export interface CnyPriceTable {
   outputPerMillionCny: number
   cacheReadPerMillionCny: number
   cacheWritePerMillionCny: number
+  /** 可选：5 分钟 TTL 缓存写单价（CNY/百万 Token）；未配置时按 max(缓存写单价, 输入单价×1.25) 保守取值。 */
+  cacheWrite5mPerMillionCny?: number
+  /** 可选：1 小时 TTL 缓存写单价（CNY/百万 Token）；未配置时按 max(缓存写单价, 输入单价×2) 保守取值。 */
+  cacheWrite1hPerMillionCny?: number
   reasoningPerMillionCny: number
+}
+
+/** 缓存写 TTL 的公开兼容协议倍率（相对输入单价）：5m=1.25×，1h=2×（保守上界）。 */
+export const CACHE_WRITE_TTL_MULTIPLIERS = { fiveMinute: 1.25, oneHour: 2 } as const
+
+export interface CacheWriteEffectiveRatesCny {
+  /** 聚合缓存写（未区分 TTL）的保守单价：取 max(配置值, 输入价×2)，避免低估 1h 高费率写入。 */
+  aggregate: number
+  /** 5 分钟 TTL 缓存写单价：取 max(配置值/缓存写价, 输入价×1.25)。 */
+  fiveMinute: number
+  /** 1 小时 TTL 缓存写单价：取 max(配置值/缓存写价, 输入价×2)。 */
+  oneHour: number
+}
+
+/** 运行时统一缓存写有效单价（任何路径都不得低于公开兼容协议的 TTL 倍率上界）。 */
+export function resolveCacheWriteRatesCny(
+  table: Pick<
+    CnyPriceTable,
+    'inputPerMillionCny' | 'cacheWritePerMillionCny' | 'cacheWrite5mPerMillionCny' | 'cacheWrite1hPerMillionCny'
+  >,
+): CacheWriteEffectiveRatesCny {
+  const input = finiteNonNegative(table.inputPerMillionCny) ? table.inputPerMillionCny : 0
+  const configured =
+    typeof table.cacheWritePerMillionCny === 'number' &&
+    Number.isFinite(table.cacheWritePerMillionCny) &&
+    table.cacheWritePerMillionCny >= 0
+      ? table.cacheWritePerMillionCny
+      : input
+  const fiveConfigured =
+    typeof table.cacheWrite5mPerMillionCny === 'number' &&
+    Number.isFinite(table.cacheWrite5mPerMillionCny) &&
+    table.cacheWrite5mPerMillionCny >= 0
+      ? table.cacheWrite5mPerMillionCny
+      : configured
+  const oneHourConfigured =
+    typeof table.cacheWrite1hPerMillionCny === 'number' &&
+    Number.isFinite(table.cacheWrite1hPerMillionCny) &&
+    table.cacheWrite1hPerMillionCny >= 0
+      ? table.cacheWrite1hPerMillionCny
+      : configured
+  return {
+    aggregate: Math.max(configured, input * CACHE_WRITE_TTL_MULTIPLIERS.oneHour),
+    fiveMinute: Math.max(fiveConfigured, input * CACHE_WRITE_TTL_MULTIPLIERS.fiveMinute),
+    oneHour: Math.max(oneHourConfigured, input * CACHE_WRITE_TTL_MULTIPLIERS.oneHour),
+  }
 }
 
 export interface OfficialPricingProfile {
@@ -28,6 +77,11 @@ export interface OfficialPricingProfile {
   outputPerMillionUsd: number
   cacheReadPerMillionUsd: number
   cacheWritePerMillionUsd: number | null
+  /** 缓存写 TTL 计价依据说明（官方直接单价 / 兼容协议倍率推导 / 未知）。 */
+  cacheWritePricingBasis?: string
+  /** 5 分钟 / 1 小时 TTL 缓存写相对输入单价的倍率（公开兼容协议口径）。 */
+  cacheWrite5mMultiplier?: number | null
+  cacheWrite1hMultiplier?: number | null
   /** 官方高峰时段倍率（本周目录：周一至周五 UTC 01:00–04:00 与 06:00–10:00 为 2 倍）。 */
   peakMultiplier: number
   peakWindowsUtc: string[]
@@ -48,7 +102,11 @@ export const OFFICIAL_PRICING_PROFILES: Record<string, OfficialPricingProfile> =
     inputPerMillionUsd: 0.15,
     outputPerMillionUsd: 0.6,
     cacheReadPerMillionUsd: 0.003,
-    cacheWritePerMillionUsd: 0, // 官方模型列表未单列缓存写；Pi 内置目录记为 0，本地上界按输入单价保守处理
+    cacheWritePerMillionUsd: null, // 官方模型列表未单列缓存写；不能用 0 作为费用上界
+    cacheWritePricingBasis:
+      '官方模型列表未给出该模型的 cache.write 单价；按 Anthropic 兼容协议 prompt cache TTL 公开倍率（5m=1.25× 输入、1h=2× 输入）推导保守上界',
+    cacheWrite5mMultiplier: 1.25,
+    cacheWrite1hMultiplier: 2,
     peakMultiplier: 2,
     peakWindowsUtc: ['周一至周五 UTC 01:00–04:00', '周一至周五 UTC 06:00–10:00'],
     billingMode: 'subscription-allowance（固定月费订阅 + 额度；可选 Use balance 回退按量余额付费）',
@@ -57,7 +115,8 @@ export const OFFICIAL_PRICING_PROFILES: Record<string, OfficialPricingProfile> =
       '订阅额度按 5 小时（月额度 20%）/ 每周（月额度 50%）/ 每月重置；用尽后默认阻断请求，开启 Use balance 后才按工作区余额回退按量付费。',
       '官方文档说明 token 单价对 Go / Go Plus / Go Teams 相同；模型列表接口给出输入 $0.15/M、输出 $0.6/M、缓存读 $0.003/M，未单列缓存写与推理 Token 单价。',
       '官方模型列表带倍率：周一至周五 UTC 01:00–04:00 与 06:00–10:00 价格 ×2；本地上界已按 ×2 计入。',
-      '汇率 1 USD = 7.3 CNY 是本地保守换算假设（非官方报价）；缓存写与推理 Token 分别按输入/输出单价保守估算。',
+      '汇率 1 USD = 7.3 CNY 是本地保守换算假设（非官方报价）；推理 Token 按输出单价保守估算。',
+      '缓存写：官方模型列表未单列该模型的 cache.write 单价；协议层存在 cache_write_5m / cache_write_1h 等 TTL 分项，按兼容协议公开倍率（5m=1.25× 输入、1h=2× 输入）取保守上界，禁止按 0 或单倍输入价低估。',
     ],
     sources: [
       {
@@ -81,6 +140,8 @@ export interface PricingDerivedCeilingCny {
   output: number
   cacheRead: number
   cacheWrite: number
+  cacheWrite5m: number
+  cacheWrite1h: number
   reasoning: number
 }
 
@@ -151,6 +212,10 @@ export function resolvePricingProvenance(args: {
       finiteNonNegative(table.outputPerMillionCny) &&
       finiteNonNegative(table.cacheReadPerMillionCny) &&
       finiteNonNegative(table.cacheWritePerMillionCny) &&
+      (table.cacheWrite5mPerMillionCny === undefined ||
+        finiteNonNegative(table.cacheWrite5mPerMillionCny)) &&
+      (table.cacheWrite1hPerMillionCny === undefined ||
+        finiteNonNegative(table.cacheWrite1hPerMillionCny)) &&
       finiteNonNegative(table.reasoningPerMillionCny)
     return {
       status: configuredOk ? 'user-confirmed' : 'unverified',
@@ -175,14 +240,24 @@ export function resolvePricingProvenance(args: {
   const inputCeiling = round4(profile.inputPerMillionUsd * peak * fx)
   const outputCeiling = round4(profile.outputPerMillionUsd * peak * fx)
   const cacheReadCeiling = round4(profile.cacheReadPerMillionUsd * peak * fx)
+  const cacheWrite5mCeiling = round4(
+    inputCeiling * (profile.cacheWrite5mMultiplier ?? CACHE_WRITE_TTL_MULTIPLIERS.fiveMinute),
+  )
+  const cacheWrite1hCeiling = round4(
+    inputCeiling * (profile.cacheWrite1hMultiplier ?? CACHE_WRITE_TTL_MULTIPLIERS.oneHour),
+  )
   const cacheWriteCeiling =
-    profile.cacheWritePerMillionUsd === null ? inputCeiling : round4(profile.cacheWritePerMillionUsd * peak * fx)
+    profile.cacheWritePerMillionUsd === null
+      ? Math.max(inputCeiling, cacheWrite1hCeiling)
+      : round4(profile.cacheWritePerMillionUsd * peak * fx)
   const reasoningCeiling = outputCeiling
   const derived: PricingDerivedCeilingCny = {
     input: inputCeiling,
     output: outputCeiling,
     cacheRead: cacheReadCeiling,
     cacheWrite: cacheWriteCeiling,
+    cacheWrite5m: cacheWrite5mCeiling,
+    cacheWrite1h: cacheWrite1hCeiling,
     reasoning: reasoningCeiling,
   }
   const checks: PricingProvenance['checks'] = []
@@ -196,10 +271,22 @@ export function resolvePricingProvenance(args: {
         : `${label} 配置 ${configured} CNY/M 低于官方价格上界 ${ceiling} CNY/M（USD ${profile.currency} 单价 × 高峰 ${peak}× × 汇率 ${fx}），不允许降低费用上界`,
     })
   }
+  const effectiveCacheWrite = resolveCacheWriteRatesCny({
+    inputPerMillionCny: table.inputPerMillionCny,
+    cacheWritePerMillionCny: table.cacheWritePerMillionCny,
+    ...(table.cacheWrite5mPerMillionCny !== undefined
+      ? { cacheWrite5mPerMillionCny: table.cacheWrite5mPerMillionCny }
+      : {}),
+    ...(table.cacheWrite1hPerMillionCny !== undefined
+      ? { cacheWrite1hPerMillionCny: table.cacheWrite1hPerMillionCny }
+      : {}),
+  })
   compare('pricing-input', '输入单价', table.inputPerMillionCny, inputCeiling)
   compare('pricing-output', '输出单价', table.outputPerMillionCny, outputCeiling)
   compare('pricing-cache-read', '缓存读单价', table.cacheReadPerMillionCny, cacheReadCeiling)
-  compare('pricing-cache-write', '缓存写单价', table.cacheWritePerMillionCny, cacheWriteCeiling)
+  compare('pricing-cache-write', '缓存写单价（聚合有效保守值）', effectiveCacheWrite.aggregate, cacheWriteCeiling)
+  compare('pricing-cache-write-5m', '缓存写 5m 有效保守单价', effectiveCacheWrite.fiveMinute, cacheWrite5mCeiling)
+  compare('pricing-cache-write-1h', '缓存写 1h 有效保守单价', effectiveCacheWrite.oneHour, cacheWrite1hCeiling)
   compare('pricing-reasoning', '推理单价', table.reasoningPerMillionCny, reasoningCeiling)
   const allPassed = checks.every((item) => item.passed)
   return {

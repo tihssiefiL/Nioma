@@ -190,6 +190,8 @@ export interface UnknownBillingDiagnostic {
   path: string
   /** 数据类型（number/string/object/array/boolean/null/undefined）。 */
   valueType: string
+  /** 仅当值是有限数值时保留的安全数值（计量数据，不含字符串/正文/凭据），用于离线复现。 */
+  numericValue?: number
   /** 对应的 unknownBillingItems 标记（保持旧口径兼容）。 */
   marker: string
   /** 分类（未知潜在计费 / 已知字段异常结构 / 冲突 / 货币未知 / 计量缺失）。 */
@@ -242,8 +244,24 @@ export interface RequestToolExecutionDiagnostic {
   exitCode?: number | null
   /** 脱敏后的错误码/分类（例如 SANDBOX_UNAVAILABLE、SHELL_EXIT）。 */
   errorCode?: string
-  /** 脱敏后的错误摘要（不含凭据与完整正文）。 */
+  /** 脱敏后的错误摘要（不含凭据与完整正文；过长时保留头尾，尾部优先保留错误信息）。 */
   errorSummary?: string
+  /** 失败命令的脱敏类别（如 directory-listing / test-run / compound），不保存完整命令正文。 */
+  commandCategory?: string
+  /** 失败命令的首个可执行文件名（仅安全字符；无法判定时为 UNKNOWN）。 */
+  commandExecutable?: string
+  /** 命令是否包含管道或逻辑连接（`|`、`;`、`&&`、`||`）。 */
+  compoundCommand?: boolean
+  /** 从合并输出中提取的疑似 stderr/错误摘要（脱敏）。 */
+  stderrSummary?: string
+  /** 工具结果是否在落盘前已被截断。 */
+  outputTruncated?: boolean
+  /** 是否超时 / 被取消 / 终止信号（来自结构化执行事实）。 */
+  timedOut?: boolean
+  cancelled?: boolean
+  terminationSignal?: string | null
+  /** 诊断证据完整度：complete=命令类别/退出码/stderr 均可得；partial=存在截断或缺少命令；insufficient=无法归因。 */
+  evidenceCompleteness?: 'complete' | 'partial' | 'insufficient'
   /** 归因：环境（宿主沙箱等）/工作区边界/模型参数/命令执行结果/产品/未知。 */
   failureAttribution?:
     | 'host-environment'
@@ -264,6 +282,9 @@ export interface RequestDiagnostic {
   retryKind?: string
   requestType?: string
   startedAt: number
+  /** 预算闸门发送前对该请求输入/输出 Token 的保守预占估算（用于核对预占是否过度保守）。 */
+  estimatedInputTokens?: number | null
+  estimatedOutputTokens?: number | null
   completedAt?: number
   firstTokenLatencyMs?: number | null
   durationMs?: number | null
@@ -277,6 +298,10 @@ export interface RequestDiagnostic {
   costAmount?: number | null
   costCny?: number | null
   localEstimatedCostCny?: number | null
+  cacheWrite5mTokens?: number | null
+  cacheWrite1hTokens?: number | null
+  /** 已注册/未知安全数值计量字段的脱敏观测值（字段路径 → 有限数值），用于离线复现。 */
+  meteringValues?: Record<string, number>
   providerListCost?: UsageCostReport | null
   subscriptionAllowance?: UsageAllowanceInfo | null
   budgetReservationCny?: number | null
@@ -337,7 +362,12 @@ export interface ModelUsageRecord {
   outputTokens: number
   cacheReadTokens?: number
   cacheWriteTokens?: number
+  /** 缓存写 TTL 分项（5m/1h）；与 cacheWriteTokens 不重复计费。 */
+  cacheWrite5mTokens?: number
+  cacheWrite1hTokens?: number
   reasoningTokens?: number
+  /** 安全数值计量字段的脱敏观测值（不包含字符串/正文/凭据）。 */
+  meteringValues?: Record<string, number>
   /** Provider 真实返回的总费用（若可用）。 */
   providerCostCny?: number | null
   /** 按当前已配置价格估算的费用。 */

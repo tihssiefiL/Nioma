@@ -35,7 +35,10 @@ export interface BudgetGateUsage {
   outputTokens: number
   cacheReadTokens?: number
   cacheWriteTokens?: number
+  cacheWrite5mTokens?: number
+  cacheWrite1hTokens?: number
   reasoningTokens?: number
+  meteringValues?: Record<string, number>
   providerCostCny?: number
   providerRequestId?: string
   unknownBillingItems?: string[]
@@ -145,11 +148,28 @@ export function createBudgetGate(
       const rejectBeforeUpstream = (
         reason: string,
         code = 'BUDGET_GATE_REJECTED',
-      ): { allowed: boolean; reason: string; code: string } => {
+        estimate?: { estimatedInputTokens?: number; estimatedOutputTokens?: number },
+      ): {
+        allowed: boolean
+        reason: string
+        code: string
+        estimatedInputTokens?: number
+        estimatedOutputTokens?: number
+      } => {
         blockedCount += 1
         lastBlockReason = reason
         lastBlockCode = code
-        return { allowed: false, reason, code }
+        return {
+          allowed: false,
+          reason,
+          code,
+          ...(estimate?.estimatedInputTokens !== undefined
+            ? { estimatedInputTokens: estimate.estimatedInputTokens }
+            : {}),
+          ...(estimate?.estimatedOutputTokens !== undefined
+            ? { estimatedOutputTokens: estimate.estimatedOutputTokens }
+            : {}),
+        }
       }
 
       const trace: EvalRequestTrace | null = parseEvalRequestTrace(info.traceHeaders)
@@ -244,10 +264,11 @@ export function createBudgetGate(
         ...(requestTraceIntent ? { requestTraceIntent } : {}),
       })
       if (!decision.allowed) {
-        blockedCount += 1
-        lastBlockReason = decision.reason ?? decision.code
-        lastBlockCode = decision.code ?? 'BUDGET_GATE_REJECTED'
-        return { allowed: false, reason: lastBlockReason, code: lastBlockCode }
+        return rejectBeforeUpstream(
+          decision.reason ?? decision.code ?? '预算上限',
+          decision.code ?? 'BUDGET_GATE_REJECTED',
+          { estimatedInputTokens: estimate.tokens, estimatedOutputTokens: outputLimit.tokens },
+        )
       }
       requestCount += 1
       const reservedCostCny = decision.reservation?.reservedCostCny ?? null
@@ -257,8 +278,16 @@ export function createBudgetGate(
             reservationId: decision.reservationId,
             reservedCostCny,
             requestKind,
+            estimatedInputTokens: estimate.tokens,
+            estimatedOutputTokens: outputLimit.tokens,
           }
-        : { allowed: true, reservedCostCny, requestKind }
+        : {
+            allowed: true,
+            reservedCostCny,
+            requestKind,
+            estimatedInputTokens: estimate.tokens,
+            estimatedOutputTokens: outputLimit.tokens,
+          }
     },
     onRequestComplete(info) {
       if (!info.reservationId) return undefined
@@ -271,7 +300,14 @@ export function createBudgetGate(
                 outputTokens: usage.outputTokens,
                 cacheReadTokens: usage.cacheReadTokens ?? 0,
                 cacheWriteTokens: usage.cacheWriteTokens ?? 0,
+                ...(usage.cacheWrite5mTokens !== undefined
+                  ? { cacheWrite5mTokens: usage.cacheWrite5mTokens }
+                  : {}),
+                ...(usage.cacheWrite1hTokens !== undefined
+                  ? { cacheWrite1hTokens: usage.cacheWrite1hTokens }
+                  : {}),
                 reasoningTokens: usage.reasoningTokens ?? 0,
+                ...(usage.meteringValues ? { meteringValues: usage.meteringValues } : {}),
                 ...(usage.providerCostCny !== undefined ? { providerCostCny: usage.providerCostCny } : {}),
                 ...(usage.providerRequestId ? { providerRequestId: usage.providerRequestId } : {}),
                 ...(usage.unknownBillingItems ? { unknownBillingItems: usage.unknownBillingItems } : {}),
