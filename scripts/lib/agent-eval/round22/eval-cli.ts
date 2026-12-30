@@ -895,6 +895,13 @@ async function main(
             finalAnswerSummary: result.evidence.finalText
               ? redactErrorSummary(result.evidence.finalText, 600)
               : null,
+            finalMessagePersisted: result.evidence.finalMessagePersisted ?? null,
+            agentSelfVerificationOutcome: result.evaluation?.agentSelfVerificationOutcome ?? null,
+            verificationEvidence: result.evaluation?.verificationEvidence ?? null,
+            terminationClassification: result.evaluation?.terminationClassification ?? null,
+            terminationEvidenceBasis: result.evaluation?.terminationEvidenceBasis ?? [],
+            modelNormalTermination: result.evaluation?.modelNormalTermination ?? null,
+            toolCallCounts: result.evaluation?.toolCallCounts ?? null,
             childDeliveries: result.evidence.childDeliveries,
             multiAgentSummary: result.evaluation?.multiAgentSummary ?? null,
           },

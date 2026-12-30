@@ -276,8 +276,11 @@ export interface RequestToolExecutionDiagnostic {
 export interface RequestDiagnostic {
   requestId: string
   localRequestId: string
+  /** 批次/任务范围内的唯一请求键（避免跨任务 localRequestId 冲突覆盖）。 */
+  scopedRequestId?: string
   sequence: number
   taskId?: string
+  runId?: string
   requestKind: string
   retryKind?: string
   requestType?: string
@@ -327,6 +330,8 @@ export interface RequestDiagnostic {
   rejectionReason?: string
   rejectionRule?: string
   outcome?: string
+  /** Round 23.7：终止阶段/消费/关闭原因的结构化证据（不改变原始 outcome）。 */
+  termination?: RequestTerminationEvidence
   error?: string
   unknownBillingItems?: string[]
   unknownBillingDiagnostics?: UnknownBillingDiagnostic[]
@@ -420,6 +425,13 @@ export interface ToolCallView {
   output?: string
   error?: boolean
   durationMs?: number
+  execution?: {
+    exitCode: number | null
+    terminationSignal: string | null
+    timedOut: boolean
+    cancelled: boolean
+  }
+  verification?: ToolVerificationEvidence
 }
 
 /** 单次任务运行的原始证据（由 runner 收集；验收器只消费客观证据）。 */
@@ -436,12 +448,88 @@ export interface FinalAssistantEvidence {
   isFinalAnswer?: boolean
   /** 最后一条 assistant 的停止原因（若可得）。 */
   stopReason?: string
+  /** Round 23.7：终止分类及证据依据（与 finish_reason 单信号解耦）。 */
+  terminationClassification?: TerminationClassification
+  conflictResolved?: boolean
+  terminationBasis?: string[]
+}
+
+export type SelfVerificationOutcome = 'passed' | 'failed' | 'unknown' | 'not-attempted'
+
+export interface VerificationEvidenceSummary {
+  fileWriteEvidence: boolean
+  bashFileWriteEvidence: boolean
+  testExecutionEvidence: boolean
+  typecheckEvidence: boolean
+  independentAcceptanceEvidence: boolean
+  selfVerificationOutcome: SelfVerificationOutcome
+  testOutcome: 'passed' | 'failed' | 'unknown' | 'not-run'
+  typecheckOutcome: 'passed' | 'failed' | 'unknown' | 'not-run'
 }
 
 export interface DeliverableEvidenceItem {
   path: string
   note?: string
   source?: 'model' | 'host'
+}
+
+export type TerminationClassification =
+  | 'normal-completed'
+  | 'normal-post-consumption-close'
+  | 'user-cancelled'
+  | 'network-interrupted'
+  | 'budget-interrupted'
+  | 'provider-error'
+  | 'host-exit'
+  | 'conflict-unknown'
+  | 'unknown'
+
+export interface RequestTerminationEvidence {
+  /** 终止发生时响应流所处阶段。 */
+  phase: 'before-upstream' | 'before-headers' | 'streaming' | 'after-terminal' | 'after-end' | 'unknown'
+  /** 上游是否已经给出正常终止信号（finish_reason / [DONE] / 完整 JSON）。 */
+  terminalEventSeen: boolean
+  doneMarkerSeen: boolean
+  finishReasonObserved?: string | null
+  toolCallsObserved?: number
+  textObserved?: boolean
+  upstreamFinished: boolean
+  consumerClosed?: boolean
+  closeCause:
+    | 'upstream-end'
+    | 'client-abort'
+    | 'stream-cancel'
+    | 'proxy-stop'
+    | 'upstream-error'
+    | 'provider-http-error'
+    | 'budget-rejected'
+    | 'none'
+    | 'unknown'
+  bytesForwarded?: number
+  usageCaptured?: boolean
+  /** 结构化的原始代理结果（用于冲突核对，不改写代理原始 outcome）。 */
+  proxyOutcome?: string
+}
+
+export interface ToolVerificationSegment {
+  category: 'file-write' | 'test' | 'typecheck' | 'build' | 'lint' | 'other'
+  outcome: 'passed' | 'failed' | 'unknown'
+  basis: 'tool-exit-code' | 'shell-status-marker' | 'and-chain' | 'test-runner-summary' | 'unknown'
+}
+
+export interface ToolVerificationEvidence {
+  source: 'write' | 'edit' | 'bash' | 'shell_run'
+  hasFileWrite: boolean
+  fileWriteTargets: string[]
+  hasTestExecution: boolean
+  hasTypecheck: boolean
+  testOutcome: 'passed' | 'failed' | 'unknown' | 'not-run'
+  typecheckOutcome: 'passed' | 'failed' | 'unknown' | 'not-run'
+  overallOutcome: 'passed' | 'failed' | 'unknown'
+  verificationAfterLastWrite: boolean
+  segments: ToolVerificationSegment[]
+  /** 输入命令摘要曾因兼容旧记录而被截断，不能据此推断被截断部分。 */
+  truncatedSummary?: boolean
 }
 
 export type CompletionClassification =
@@ -460,6 +548,8 @@ export interface TaskRunEvidence {
   mode: EvalMode
   runtimeStatus: RuntimeStatus
   finalText: string
+  /** 最终 assistant 文本是否已经持久化到会话记录（消息持久化证据）。 */
+  finalMessagePersisted?: boolean
   toolCalls: ToolCallView[]
   /** 本轮交付物（来自 turn 记录：模型 present 声明与宿主确定性识别）。 */
   deliverables?: DeliverableEvidenceItem[]
@@ -587,6 +677,22 @@ export interface TaskEvaluation {
   deliverablesHostCount?: number
   /** 最终答复是否有正常终止证据（无工具调用/正常结束原因/非中断）。 */
   finalAnswerNormalTermination?: boolean
+  /** Round 23.7：自主验证三态（与独立功能验收分离）。 */
+  agentSelfVerificationOutcome?: SelfVerificationOutcome
+  /** Round 23.7：结构化验证证据拆分。 */
+  verificationEvidence?: VerificationEvidenceSummary
+  /** Round 23.7：多信号终止分类与依据。 */
+  terminationClassification?: TerminationClassification
+  terminationEvidenceBasis?: string[]
+  /** 模型请求是否正常终止（不含最终答复是否完整的判断）。 */
+  modelNormalTermination?: boolean
+  /** 逐工具调用统计（供“按调用次数”工具成功率分母使用）。 */
+  toolCallCounts?: {
+    total: number
+    succeeded: number
+    failed: number
+    unknown: number
+  }
   /** 完成任务判定分类（区分虚假完成/未收尾/验证未完成/取消/预算/基础设施/正常）。 */
   completionClassification?: CompletionClassification
   /** 整体任务状态（与 status 相同；保留 blocked 等原始结论）。 */

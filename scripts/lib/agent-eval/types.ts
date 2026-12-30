@@ -13,6 +13,7 @@ import type { ElectronApplication, Page } from 'playwright'
 import type { Harness } from '../e2e-harness'
 import type { MockModelServer } from './mock-model'
 import type { ToolDiagnosticsSummary } from './tool-diagnostics'
+import type { ToolVerificationEvidence } from './round22/types'
 
 export const EXECUTION_MODES = ['offline', 'real'] as const
 export type ExecutionMode = (typeof EXECUTION_MODES)[number]
@@ -258,6 +259,8 @@ export interface StepLite {
   durationMs?: number
   /** 命令类工具的可信结构化执行结果事实（退出码 / 超时 / 取消）。 */
   execution?: StepExecutionFacts
+  /** Round 23.7：截断前提取的结构化验证证据（写入/测试/类型检查与结果）。 */
+  verification?: ToolVerificationEvidence
 }
 
 /** 从 `events.jsonl` 解析出的人工交互裁决（审批 / 提问 / 方案）。 */

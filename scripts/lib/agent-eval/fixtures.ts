@@ -120,6 +120,7 @@ function toStepLite(raw: unknown): StepLite | null {
     output?: unknown
     durationMs?: unknown
     execution?: unknown
+    verification?: unknown
   }
   if (typeof step.name !== 'string') return null
   const durationMs =
@@ -127,6 +128,7 @@ function toStepLite(raw: unknown): StepLite | null {
       ? step.durationMs
       : undefined
   const execution = toStepExecution(step.execution)
+  const verification = toStepVerification(step.verification)
   return {
     name: step.name,
     input: step.input,
@@ -134,6 +136,72 @@ function toStepLite(raw: unknown): StepLite | null {
     output: typeof step.output === 'string' ? step.output : undefined,
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(execution ? { execution } : {}),
+    ...(verification ? { verification } : {}),
+  }
+}
+
+function toStepVerification(raw: unknown): StepLite['verification'] {
+  if (!raw || typeof raw !== 'object') return undefined
+  const record = raw as Record<string, unknown>
+  const outcomes = new Set(['passed', 'failed', 'unknown'])
+  const verdicts = new Set(['passed', 'failed', 'unknown', 'not-run'])
+  const categories = new Set(['file-write', 'test', 'typecheck', 'build', 'lint', 'other'])
+  const bases = new Set(['tool-exit-code', 'shell-status-marker', 'and-chain', 'test-runner-summary', 'unknown'])
+  const sources = new Set(['write', 'edit', 'bash', 'shell_run'])
+  if (typeof record.source !== 'string' || !sources.has(record.source)) return undefined
+  const segments = Array.isArray(record.segments)
+    ? record.segments
+        .map((item) => {
+          if (!item || typeof item !== 'object') return null
+          const segment = item as Record<string, unknown>
+          if (
+            typeof segment.category !== 'string' ||
+            !categories.has(segment.category) ||
+            typeof segment.outcome !== 'string' ||
+            !outcomes.has(segment.outcome) ||
+            typeof segment.basis !== 'string' ||
+            !bases.has(segment.basis)
+          ) {
+            return null
+          }
+          return {
+            category: segment.category as NonNullable<StepLite['verification']>['segments'][number]['category'],
+            outcome: segment.outcome as 'passed' | 'failed' | 'unknown',
+            basis: segment.basis as NonNullable<StepLite['verification']>['segments'][number]['basis'],
+          }
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null)
+        .slice(0, 24)
+    : []
+  const targets = Array.isArray(record.fileWriteTargets)
+    ? record.fileWriteTargets
+        .filter((item): item is string => typeof item === 'string' && item.length > 0 && item.length <= 120)
+        .slice(0, 8)
+    : []
+  const testOutcome =
+    typeof record.testOutcome === 'string' && verdicts.has(record.testOutcome)
+      ? (record.testOutcome as NonNullable<StepLite['verification']>['testOutcome'])
+      : 'not-run'
+  const typecheckOutcome =
+    typeof record.typecheckOutcome === 'string' && verdicts.has(record.typecheckOutcome)
+      ? (record.typecheckOutcome as NonNullable<StepLite['verification']>['typecheckOutcome'])
+      : 'not-run'
+  const overallOutcome =
+    typeof record.overallOutcome === 'string' && outcomes.has(record.overallOutcome)
+      ? (record.overallOutcome as 'passed' | 'failed' | 'unknown')
+      : 'unknown'
+  return {
+    source: record.source as NonNullable<StepLite['verification']>['source'],
+    hasFileWrite: record.hasFileWrite === true,
+    fileWriteTargets: targets,
+    hasTestExecution: record.hasTestExecution === true,
+    hasTypecheck: record.hasTypecheck === true,
+    testOutcome,
+    typecheckOutcome,
+    overallOutcome,
+    verificationAfterLastWrite: record.verificationAfterLastWrite === true,
+    segments,
+    ...(record.truncatedSummary === true ? { truncatedSummary: true } : {}),
   }
 }
 

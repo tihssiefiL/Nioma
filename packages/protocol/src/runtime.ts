@@ -78,6 +78,38 @@ export interface ToolExecutionFacts {
   cancelled: boolean
 }
 
+export type VerificationCommandCategory =
+  | 'file-write'
+  | 'test'
+  | 'typecheck'
+  | 'build'
+  | 'lint'
+  | 'other'
+
+export interface VerificationSegmentEvidence {
+  category: VerificationCommandCategory
+  outcome: 'passed' | 'failed' | 'unknown'
+  basis: 'tool-exit-code' | 'shell-status-marker' | 'and-chain' | 'test-runner-summary' | 'unknown'
+}
+
+/**
+ * 工具调用在脱敏/截断前提取的结构化验证证据（不含原始命令、脚本正文、凭据）。
+ * 文件写入 / 测试执行 / 类型检查与结果分别记录，供自主验证判定使用。
+ */
+export interface ToolVerificationEvidence {
+  source: 'write' | 'edit' | 'bash' | 'shell_run'
+  hasFileWrite: boolean
+  fileWriteTargets: string[]
+  hasTestExecution: boolean
+  hasTypecheck: boolean
+  testOutcome: 'passed' | 'failed' | 'unknown' | 'not-run'
+  typecheckOutcome: 'passed' | 'failed' | 'unknown' | 'not-run'
+  overallOutcome: 'passed' | 'failed' | 'unknown'
+  verificationAfterLastWrite: boolean
+  segments: VerificationSegmentEvidence[]
+  truncatedSummary?: boolean
+}
+
 /** A single tool invocation shown in the run's step timeline. */
 export interface ToolStep {
   id: string
@@ -94,6 +126,8 @@ export interface ToolStep {
   file?: string
   /** bash / shell_run 等命令类工具的可信执行结果事实（脱敏）。 */
   execution?: ToolExecutionFacts
+  /** 脱敏前提取的结构化验证证据（写入/测试/类型检查及结果）。 */
+  verification?: ToolVerificationEvidence
 }
 
 export interface ContextUsage {

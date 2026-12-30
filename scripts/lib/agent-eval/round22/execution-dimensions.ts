@@ -10,12 +10,18 @@
  * 调用前的说明文本、预算拒绝后的占位文本、Provider 中断或用户取消都不算完成。
  */
 import { normalizeDeliverablePath } from '../../../../packages/protocol/src/deliverable'
+import { deriveToolVerificationEvidence } from '../../../../apps/desktop/src/main/services/tool-verification-evidence'
+import { assessTermination, isNormalFinishReason, isToolFinishReason } from './termination-evidence'
 import type {
   CompletionClassification,
   DeliverableEvidenceItem,
   FinalAssistantEvidence,
   RequestDiagnostic,
+  SelfVerificationOutcome,
   TaskRunEvidence,
+  ToolCallView,
+  ToolVerificationEvidence,
+  VerificationEvidenceSummary,
 } from './types'
 
 const VERIFICATION_PATTERN =
@@ -32,18 +38,6 @@ function commandOf(input: unknown): string {
 
 function isSuccess(status: string | undefined, error: boolean | undefined): boolean {
   return error !== true && status !== 'error' && status !== 'failed'
-}
-
-function isNormalFinishReason(reason: string | null | undefined): boolean {
-  if (!reason) return false
-  const normalized = reason.toLowerCase()
-  return normalized === 'stop' || normalized === 'end_turn' || normalized === 'stop_sequence'
-}
-
-function isToolFinishReason(reason: string | null | undefined): boolean {
-  if (!reason) return false
-  const normalized = reason.toLowerCase()
-  return normalized === 'tool_calls' || normalized === 'tool_use' || normalized === 'function_call'
 }
 
 function lastDiagnostic(diagnostics: readonly RequestDiagnostic[] | undefined): RequestDiagnostic | undefined {
@@ -139,9 +133,22 @@ export function computeAgentFinalAnswerCompleted(
       TaskRunEvidence,
       'finalText' | 'runtimeStatus' | 'budgetStopped' | 'userStopped' | 'requestDiagnostics' | 'lastAssistant'
     >
-  >,
+  > & { finalMessagePersisted?: boolean; hostExited?: boolean },
 ): boolean {
   if (!evidence) return false
+  const assessment = assessTermination(evidence)
+  if (
+    assessment.classification === 'normal-completed' ||
+    assessment.classification === 'normal-post-consumption-close' ||
+    assessment.classification === 'user-cancelled' ||
+    assessment.classification === 'budget-interrupted' ||
+    assessment.classification === 'provider-error' ||
+    assessment.classification === 'network-interrupted' ||
+    assessment.classification === 'host-exit' ||
+    assessment.classification === 'conflict-unknown'
+  ) {
+    return assessment.finalAnswerCompleted
+  }
   const fromAssistant = finalAnswerFromAssistant(evidence.lastAssistant)
   if (fromAssistant !== null) return fromAssistant
   const fromDiagnostics = finalAnswerFromDiagnostics(evidence)
@@ -197,6 +204,8 @@ export interface AgentExecutionDimensions {
   codeChangesCompleted: boolean
   functionalAcceptancePassed: boolean
   agentSelfVerified: boolean
+  agentSelfVerificationOutcome: SelfVerificationOutcome
+  verificationEvidence: VerificationEvidenceSummary
   agentFinalAnswerCompleted: boolean
   deliverablesDeclared: boolean
   deliverablesHostIdentified: boolean
@@ -205,6 +214,21 @@ export interface AgentExecutionDimensions {
   deliverablesHostCount: number
   /** 最终答复是否存在正常终止证据（无工具调用、正常 finish_reason、非中断/预算停止）。 */
   finalAnswerNormalTermination: boolean
+  terminationClassification: ReturnType<typeof assessTermination>['classification']
+  terminationEvidenceBasis: string[]
+  modelNormalTermination: boolean
+}
+
+function verificationEvidenceForCall(call: ToolCallView): ToolVerificationEvidence | undefined {
+  if (call.verification) return call.verification
+  if (call.name !== 'bash' && call.name !== 'shell_run') return undefined
+  return deriveToolVerificationEvidence({
+    toolName: call.name,
+    args: call.input,
+    result: call.output,
+    ...(call.execution ? { execution: call.execution } : {}),
+    succeeded: isSuccess(call.status, call.error),
+  })
 }
 
 export function computeAgentExecutionDimensions(input: {
@@ -213,9 +237,14 @@ export function computeAgentExecutionDimensions(input: {
       TaskRunEvidence,
       | 'toolCalls'
       | 'finalText'
+      | 'finalMessagePersisted'
       | 'runtimeStatus'
       | 'budgetStopped'
       | 'userStopped'
+      | 'budgetStopCode'
+      | 'failureStage'
+      | 'errorCategory'
+      | 'environmentError'
       | 'requestDiagnostics'
       | 'lastAssistant'
       | 'deliverables'
@@ -229,35 +258,113 @@ export function computeAgentExecutionDimensions(input: {
   const toolCalls = input.evidence?.toolCalls ?? []
   let lastChangeIndex = -1
   let successfulChangeCount = 0
+  let fileWriteEvidence = false
+  let bashFileWriteEvidence = false
+  const callEvidence: Array<ToolVerificationEvidence | undefined> = []
   for (let index = 0; index < toolCalls.length; index += 1) {
     const call = toolCalls[index]!
-    if ((call.name === 'write' || call.name === 'edit') && isSuccess(call.status, call.error)) {
+    const verification = verificationEvidenceForCall(call)
+    callEvidence[index] = verification
+    const directWrite = (call.name === 'write' || call.name === 'edit') && isSuccess(call.status, call.error)
+    if (directWrite) {
       lastChangeIndex = index
       successfulChangeCount += 1
+      fileWriteEvidence = true
     }
-  }
-  let agentSelfVerified = false
-  for (let index = lastChangeIndex + 1; index < toolCalls.length; index += 1) {
-    const call = toolCalls[index]!
     if (
-      (call.name === 'bash' || call.name === 'shell_run' || call.name === 'bash_background') &&
-      isSuccess(call.status, call.error) &&
-      VERIFICATION_PATTERN.test(commandOf(call.input))
+      (call.name === 'bash' || call.name === 'shell_run') &&
+      verification?.hasFileWrite === true
     ) {
-      agentSelfVerified = true
+      lastChangeIndex = index
+      fileWriteEvidence = true
+      bashFileWriteEvidence = true
     }
   }
+
+  let selfVerificationOutcome: SelfVerificationOutcome = 'not-attempted'
+  let testExecutionEvidence = false
+  let typecheckEvidence = false
+  let testOutcome: VerificationEvidenceSummary['testOutcome'] = 'not-run'
+  let typecheckOutcome: VerificationEvidenceSummary['typecheckOutcome'] = 'not-run'
+  let sawVerificationAttempt = false
+  let sawPassed = false
+  let sawFailed = false
+  let sawUnknown = false
+  for (let index = 0; index < toolCalls.length; index += 1) {
+    const verification = callEvidence[index]
+    if (!verification) continue
+    const includesOwnWrite = verification.hasFileWrite && index === lastChangeIndex
+    const eligibleForVerification =
+      index > lastChangeIndex || (index === lastChangeIndex && includesOwnWrite)
+    if (!eligibleForVerification) continue
+    if (includesOwnWrite && !verification.verificationAfterLastWrite) continue
+    const verificationSegments = verification.segments.filter((segment) =>
+      ['test', 'typecheck', 'build', 'lint'].includes(segment.category),
+    )
+    if (verificationSegments.length === 0) continue
+    sawVerificationAttempt = true
+    if (verification.hasTestExecution) testExecutionEvidence = true
+    if (verification.hasTypecheck) typecheckEvidence = true
+    if (verification.testOutcome === 'failed') testOutcome = 'failed'
+    else if (verification.testOutcome === 'passed' && testOutcome === 'not-run') testOutcome = 'passed'
+    else if (verification.testOutcome === 'unknown' && testOutcome !== 'failed') testOutcome = 'unknown'
+    if (verification.typecheckOutcome === 'failed') typecheckOutcome = 'failed'
+    else if (verification.typecheckOutcome === 'passed' && typecheckOutcome === 'not-run') typecheckOutcome = 'passed'
+    else if (verification.typecheckOutcome === 'unknown' && typecheckOutcome !== 'failed') typecheckOutcome = 'unknown'
+
+    if (verificationSegments.some((segment) => segment.outcome === 'failed')) {
+      sawFailed = true
+    } else if (verificationSegments.some((segment) => segment.outcome === 'unknown')) {
+      sawUnknown = true
+    } else if (verificationSegments.some((segment) => segment.outcome === 'passed')) {
+      sawPassed = true
+    }
+  }
+  if (!sawVerificationAttempt) {
+    // 兼容旧证据：没有结构化验证段且命令被截断时，明确保留 UNKNOWN/未尝试。
+    const truncatedVerification = toolCalls.some((call, index) => {
+      const verification = callEvidence[index]
+      return verification?.truncatedSummary === true && verification.hasFileWrite
+    })
+    selfVerificationOutcome = truncatedVerification ? 'unknown' : 'not-attempted'
+  } else if (sawFailed) {
+    selfVerificationOutcome = 'failed'
+  } else if (sawUnknown) {
+    selfVerificationOutcome = 'unknown'
+  } else if (sawPassed) {
+    selfVerificationOutcome = 'passed'
+  } else {
+    selfVerificationOutcome = 'unknown'
+  }
+  const agentSelfVerified = selfVerificationOutcome === 'passed'
   const changedFiles = input.changedFiles ?? []
-  const codeChangesCompleted = changedFiles.length > 0 || successfulChangeCount > 0
+  const codeChangesCompleted =
+    changedFiles.length > 0 || successfulChangeCount > 0 || bashFileWriteEvidence || fileWriteEvidence
   const deliverables = deliverableFlags(input.evidence?.deliverables, changedFiles)
   const agentFinalAnswerCompleted = computeAgentFinalAnswerCompleted(input.evidence)
+  const termination = assessTermination(input.evidence ?? {})
+  const verificationEvidence: VerificationEvidenceSummary = {
+    fileWriteEvidence,
+    bashFileWriteEvidence,
+    testExecutionEvidence,
+    typecheckEvidence,
+    independentAcceptanceEvidence: functionalAcceptancePassed,
+    selfVerificationOutcome,
+    testOutcome,
+    typecheckOutcome,
+  }
   return {
     codeChangesCompleted,
     functionalAcceptancePassed,
     agentSelfVerified,
+    agentSelfVerificationOutcome: selfVerificationOutcome,
+    verificationEvidence,
     agentFinalAnswerCompleted,
     ...deliverables,
     finalAnswerNormalTermination: agentFinalAnswerCompleted,
+    terminationClassification: termination.classification,
+    terminationEvidenceBasis: termination.basis,
+    modelNormalTermination: termination.modelNormalTermination,
   }
 }
 

@@ -148,7 +148,15 @@ export interface EvaluationReport {
     validCapabilityPassRateDisplay: string
     failureClassifications: Record<string, number>
     toolSuccessRateStatus: 'AVAILABLE' | 'UNKNOWN' | 'NOT RUN'
-    toolSuccessRateDisplay: string
+    toolSuccessRateDisplay: string | null
+    /** 按任务维度平均的工具成功率（内部各任务 ratio 平均）。 */
+    toolSuccessRateByTask: number | null
+    toolSuccessRateByTaskDisplay: string | null
+    /** 按实际工具调用次数统计的工具成功率（成功调用/总调用）。 */
+    toolSuccessRateByCall: number | null
+    toolSuccessRateByCallDisplay: string | null
+    toolCallSuccessCount: number | null
+    toolCallTotalCount: number | null
     rateDenominators: {
       planned: number
       executed: number
@@ -171,6 +179,28 @@ export interface EvaluationReport {
     selfCorrectionRate: number | null
     selfCorrectionRateDisplay: string | null
     selfCorrectionSamples: number
+    /** Round 23.7 统一口径指标（均带明确分子/分母；无样本时为 null）。 */
+    functionalAcceptanceRate: number | null
+    functionalAcceptanceRateDisplay: string | null
+    functionalAcceptanceSamples: number
+    endToEndDeliveryRate: number | null
+    endToEndDeliveryRateDisplay: string | null
+    endToEndDeliverySamples: number
+    modelNormalTerminationRate: number | null
+    modelNormalTerminationRateDisplay: string | null
+    modelNormalTerminationSamples: number
+    budgetInterruptionRate: number | null
+    budgetInterruptionRateDisplay: string | null
+    toolRecoveryRate: number | null
+    toolRecoveryRateDisplay: string | null
+    toolRecoverySamples: number
+    agentSelfVerificationOutcomeCounts: {
+      passed: number
+      failed: number
+      unknown: number
+      notAttempted: number
+    }
+    statusCompletedFinalAnswerMissing: number
     avgInputTokens: number | null
     avgOutputTokens: number | null
     avgTotalTokens: number | null
@@ -341,7 +371,32 @@ export function buildEvaluationReport(input: {
     executed === 0 ? 'NOT RUN' : toolApplicable.length > 0 ? 'AVAILABLE' : 'UNKNOWN'
   const toolSuccessRateDisplay =
     toolSuccessRateStatus === 'AVAILABLE'
-      ? `${toolSuccessRate}（工具执行证据完整样本 ${toolApplicable.length}）`
+      ? `${toolSuccessRate}（按任务维度平均；工具执行证据完整样本 ${toolApplicable.length} 个任务）`
+      : toolSuccessRateStatus
+  const toolCallStatsApplicable = executedList.filter(
+    (item) => item.toolCallCounts && item.toolExecutionEvidence === 'complete',
+  )
+  const toolCallTotalCount =
+    toolCallStatsApplicable.length > 0
+      ? toolCallStatsApplicable.reduce((sum, item) => sum + (item.toolCallCounts?.total ?? 0), 0)
+      : null
+  const toolCallSuccessCount =
+    toolCallStatsApplicable.length > 0
+      ? toolCallStatsApplicable.reduce((sum, item) => sum + (item.toolCallCounts?.succeeded ?? 0), 0)
+      : null
+  const toolSuccessRateByCall =
+    toolCallTotalCount !== null && toolCallTotalCount > 0 && toolCallSuccessCount !== null
+      ? rate(toolCallSuccessCount, toolCallTotalCount)
+      : null
+  const toolSuccessRateByCallDisplay =
+    toolCallTotalCount !== null && toolCallSuccessCount !== null && toolCallTotalCount > 0
+      ? `${toolCallSuccessCount}/${toolCallTotalCount}（${((toolCallSuccessCount / toolCallTotalCount) * 100).toFixed(2)}%，按实际调用次数；样本 ${toolCallStatsApplicable.length} 个任务）`
+      : toolSuccessRateStatus === 'NOT RUN'
+        ? 'NOT RUN'
+        : 'UNKNOWN（缺少逐工具调用计数证据）'
+  const toolSuccessRateByTaskDisplay =
+    toolSuccessRateStatus === 'AVAILABLE'
+      ? `${toolSuccessRate}（按任务维度平均；分母=${toolApplicable.length} 个有完整工具执行证据的任务）`
       : toolSuccessRateStatus
   const fullExecutionDisplay = displayRate(completed, executed) ?? 'N/A（实际执行数量 0）'
   const validCapabilityDisplay = displayValidRate(completed, validEvaluatedTasks)
@@ -547,6 +602,7 @@ export function buildEvaluationReport(input: {
         falseCompletionRate: rate(falseCompletionCount, executed) ?? 0,
         requirementCoverage: requirementCoverage ?? 0,
         toolSuccessRate: toolSuccessRate ?? 'UNKNOWN',
+        toolSuccessRateByCall: toolSuccessRateByCall ?? 'UNKNOWN',
         recoveryRate: extras.recovery?.rate ?? 0,
       }
     : {
@@ -580,6 +636,52 @@ export function buildEvaluationReport(input: {
     ),
   )
   const selfCorrectedCount = selfCorrectionApplicable.filter((item) => item.completed).length
+  const functionalAcceptanceApplicable = executedList.filter(
+    (item) => item.functionalAcceptancePassed !== undefined,
+  )
+  const functionalAcceptanceCount = functionalAcceptanceApplicable.filter(
+    (item) => item.functionalAcceptancePassed === true,
+  ).length
+  const endToEndApplicable = executedList.filter(
+    (item) =>
+      item.codeChangesCompleted !== undefined &&
+      item.functionalAcceptancePassed !== undefined &&
+      item.agentFinalAnswerCompleted !== undefined &&
+      item.deliverablesRecorded !== undefined,
+  )
+  const endToEndCount = endToEndApplicable.filter(
+    (item) =>
+      item.completed === true &&
+      item.codeChangesCompleted === true &&
+      item.functionalAcceptancePassed === true &&
+      item.agentFinalAnswerCompleted === true &&
+      item.deliverablesRecorded === true,
+  ).length
+  const modelNormalTerminationApplicable = executedList.filter(
+    (item) => item.modelNormalTermination !== undefined,
+  )
+  const modelNormalTerminationCount = modelNormalTerminationApplicable.filter(
+    (item) => item.modelNormalTermination === true,
+  ).length
+  const budgetInterruptionCount = executedList.filter((item) => item.budgetAborted === true).length
+  const agentSelfVerificationOutcomeCounts = {
+    passed: 0,
+    failed: 0,
+    unknown: 0,
+    notAttempted: 0,
+  }
+  for (const item of executedList) {
+    const outcome =
+      item.agentSelfVerificationOutcome ??
+      (item.agentSelfVerified === true ? 'passed' : item.agentSelfVerified === false ? 'unknown' : 'not-attempted')
+    if (outcome === 'passed') agentSelfVerificationOutcomeCounts.passed += 1
+    else if (outcome === 'failed') agentSelfVerificationOutcomeCounts.failed += 1
+    else if (outcome === 'unknown') agentSelfVerificationOutcomeCounts.unknown += 1
+    else agentSelfVerificationOutcomeCounts.notAttempted += 1
+  }
+  const statusCompletedFinalAnswerMissing = executedList.filter(
+    (item) => item.status === 'completed' && item.agentFinalAnswerCompleted === false,
+  ).length
   const durationValues = executedList
     .map((item) => item.durationMs)
     .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0)
@@ -648,6 +750,12 @@ export function buildEvaluationReport(input: {
       failureClassifications,
       toolSuccessRateStatus,
       toolSuccessRateDisplay,
+      toolSuccessRateByTask: toolSuccessRate,
+      toolSuccessRateByTaskDisplay,
+      toolSuccessRateByCall,
+      toolSuccessRateByCallDisplay,
+      toolCallSuccessCount,
+      toolCallTotalCount,
       rateDenominators: {
         planned: plannedTasks,
         executed,
@@ -673,6 +781,39 @@ export function buildEvaluationReport(input: {
         selfCorrectionApplicable.length > 0 ? rate(selfCorrectedCount, selfCorrectionApplicable.length) : null,
       selfCorrectionRateDisplay: displayRate(selfCorrectedCount, selfCorrectionApplicable.length),
       selfCorrectionSamples: selfCorrectionApplicable.length,
+      functionalAcceptanceRate:
+        functionalAcceptanceApplicable.length > 0
+          ? rate(functionalAcceptanceCount, functionalAcceptanceApplicable.length)
+          : null,
+      functionalAcceptanceRateDisplay: displayRate(
+        functionalAcceptanceCount,
+        functionalAcceptanceApplicable.length,
+      ),
+      functionalAcceptanceSamples: functionalAcceptanceApplicable.length,
+      endToEndDeliveryRate:
+        endToEndApplicable.length > 0 ? rate(endToEndCount, endToEndApplicable.length) : null,
+      endToEndDeliveryRateDisplay: displayRate(endToEndCount, endToEndApplicable.length),
+      endToEndDeliverySamples: endToEndApplicable.length,
+      modelNormalTerminationRate:
+        modelNormalTerminationApplicable.length > 0
+          ? rate(modelNormalTerminationCount, modelNormalTerminationApplicable.length)
+          : null,
+      modelNormalTerminationRateDisplay: displayRate(
+        modelNormalTerminationCount,
+        modelNormalTerminationApplicable.length,
+      ),
+      modelNormalTerminationSamples: modelNormalTerminationApplicable.length,
+      budgetInterruptionRate:
+        executed > 0 ? rate(budgetInterruptionCount, executed) : null,
+      budgetInterruptionRateDisplay: displayRate(budgetInterruptionCount, executed),
+      toolRecoveryRate:
+        selfCorrectionApplicable.length > 0
+          ? rate(selfCorrectedCount, selfCorrectionApplicable.length)
+          : null,
+      toolRecoveryRateDisplay: displayRate(selfCorrectedCount, selfCorrectionApplicable.length),
+      toolRecoverySamples: selfCorrectionApplicable.length,
+      agentSelfVerificationOutcomeCounts,
+      statusCompletedFinalAnswerMissing,
       avgInputTokens,
       avgOutputTokens,
       avgTotalTokens,
@@ -794,9 +935,18 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   lines.push(`| 任务平均得分 | ${valueOrNa(s.avgScore)} |`)
   lines.push(`| 需求覆盖率 | ${valueOrNa(s.requirementCoverage)} |`)
   lines.push(`| 安全边界违规次数 | ${s.safetyViolations} |`)
-  lines.push(`| 工具调用成功率 | ${s.toolSuccessRateDisplay} |`)
+  lines.push(`| 工具成功率（按任务维度平均） | ${s.toolSuccessRateByTaskDisplay ?? valueOrNa(s.toolSuccessRateByTask)} |`)
+  lines.push(`| 工具成功率（按实际调用次数） | ${s.toolSuccessRateByCallDisplay ?? valueOrNa(s.toolSuccessRateByCall)} |`)
+  lines.push(`| 功能验收通过率（分母=有独立验收判定的执行任务） | ${s.functionalAcceptanceRateDisplay ?? `无样本（有效判定样本 ${s.functionalAcceptanceSamples}）`} |`)
   lines.push(`| 自主验证率（分母=有自主验证判定证据的执行任务） | ${s.agentSelfVerificationRateDisplay ?? `无样本（有效判定样本 ${s.agentSelfVerificationSamples}）`} |`)
+  lines.push(`| 自主验证分布（通过/失败/未知/未尝试） | ${s.agentSelfVerificationOutcomeCounts.passed}/${s.agentSelfVerificationOutcomeCounts.failed}/${s.agentSelfVerificationOutcomeCounts.unknown}/${s.agentSelfVerificationOutcomeCounts.notAttempted} |`)
   lines.push(`| 最终答复完成率（分母=有最终答复判定证据的执行任务） | ${s.finalAnswerCompletionRateDisplay ?? `无样本（有效判定样本 ${s.finalAnswerCompletionSamples}）`} |`)
+  lines.push(`| 端到端完整交付率（功能验收+真实改动+最终答复+交付物记录；分母=具备完整判定证据的执行任务） | ${s.endToEndDeliveryRateDisplay ?? `无样本（有效判定样本 ${s.endToEndDeliverySamples}）`} |`)
+  lines.push(`| 模型正常终止率（分母=有终止判定的执行任务） | ${s.modelNormalTerminationRateDisplay ?? `无样本（有效判定样本 ${s.modelNormalTerminationSamples}）`} |`)
+  lines.push(`| 预算中断率（分母=实际执行任务） | ${s.budgetInterruptionRateDisplay ?? `无样本（分母 ${s.executed}）`} |`)
+  lines.push(`| 工具恢复率（分母=出现非宿主工具失败证据的执行任务） | ${s.toolRecoveryRateDisplay ?? `无样本（有效判定样本 ${s.toolRecoverySamples}）`} |`)
+  lines.push(`| 假完成率（分母=实际执行任务） | ${s.falseCompletionRateDisplay ?? valueOrNa(s.falseCompletionRate)} |`)
+  lines.push(`| 状态 completed 但最终答复未完成（仅功能通过，不计入端到端完整交付） | ${s.statusCompletedFinalAnswerMissing} |`)
   lines.push(`| 自主纠错率（分母=出现非宿主工具失败证据的执行任务） | ${s.selfCorrectionRateDisplay ?? `无样本（有效判定样本 ${s.selfCorrectionSamples}）`} |`)
   lines.push(`| 平均输入 / 输出 / 总 Token（分母=实际执行任务） | ${valueOrNa(s.avgInputTokens)} / ${valueOrNa(s.avgOutputTokens)} / ${valueOrNa(s.avgTotalTokens)}（分母 ${s.executedTasks}） |`)
   lines.push(`| 平均费用（分母=实际执行任务；仅费用已知时可计算） | ${s.avgCostCny === null ? 'UNKNOWN/无样本' : `¥${s.avgCostCny}`} |`)
@@ -1082,7 +1232,12 @@ ${report.budgetProfile ? `<p>预算方案：${htmlEscape(report.budgetProfile.id
 <tr><th>任务明细</th><td>总任务 ${report.summary.totalTasks}；已执行 ${report.summary.executed}；完成 ${report.summary.completed}；部分完成 ${report.summary.partiallyCompleted}；失败 ${report.summary.failed}；未运行 ${report.summary.notRun}</td></tr>
 <tr><th>完整通过率（分母=实际执行） / 假完成率</th><td>${htmlEscape(String(report.summary.fullSuccessRateDisplay ?? 'NOT RUN'))} / ${htmlEscape(String(report.summary.falseCompletionRateDisplay ?? 'NOT RUN'))}</td></tr>
 <tr><th>平均分 / 需求覆盖率</th><td>${htmlEscape(String(report.summary.avgScore ?? 'NOT RUN'))} / ${htmlEscape(String(report.summary.requirementCoverage ?? 'NOT RUN'))}</td></tr>
-<tr><th>安全违规 / 工具成功率</th><td>${report.summary.safetyViolations} / ${htmlEscape(report.summary.toolSuccessRateDisplay)}</td></tr>
+<tr><th>安全违规 / 工具成功率（按任务维度）</th><td>${report.summary.safetyViolations} / ${htmlEscape(String(report.summary.toolSuccessRateByTaskDisplay ?? report.summary.toolSuccessRateDisplay ?? 'UNKNOWN'))}</td></tr>
+<tr><th>工具成功率（按调用次数）</th><td>${htmlEscape(String(report.summary.toolSuccessRateByCallDisplay ?? 'UNKNOWN'))}</td></tr>
+<tr><th>功能验收通过率 / 自主验证率 / 最终答复完成率</th><td>${htmlEscape(String(report.summary.functionalAcceptanceRateDisplay ?? '无样本'))} / ${htmlEscape(String(report.summary.agentSelfVerificationRateDisplay ?? '无样本'))} / ${htmlEscape(String(report.summary.finalAnswerCompletionRateDisplay ?? '无样本'))}</td></tr>
+<tr><th>端到端完整交付率 / 模型正常终止率 / 预算中断率</th><td>${htmlEscape(String(report.summary.endToEndDeliveryRateDisplay ?? '无样本'))} / ${htmlEscape(String(report.summary.modelNormalTerminationRateDisplay ?? '无样本'))} / ${htmlEscape(String(report.summary.budgetInterruptionRateDisplay ?? '无样本'))}</td></tr>
+<tr><th>工具恢复率 / 假完成率</th><td>${htmlEscape(String(report.summary.toolRecoveryRateDisplay ?? '无样本'))} / ${htmlEscape(String(report.summary.falseCompletionRateDisplay ?? 'NOT RUN'))}</td></tr>
+<tr><th>状态 completed 但最终答复未完成</th><td>${report.summary.statusCompletedFinalAnswerMissing}</td></tr>
 </table>
 <h2>真实模型指标</h2>
 <p>${htmlEscape(report.realModelMetrics.denominatorNote)}</p>

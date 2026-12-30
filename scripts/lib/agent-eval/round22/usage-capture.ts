@@ -1185,6 +1185,31 @@ function extractToolCallEntries(parsed: unknown): ExtractedToolCallEntry[] {
   }
   return entries
 }
+function hasVisibleTextDelta(parsed: unknown): boolean {
+  if (!isRecord(parsed)) return false
+  const choices = parsed.choices
+  if (Array.isArray(choices)) {
+    for (const choice of choices) {
+      if (!isRecord(choice)) continue
+      const delta = isRecord(choice.delta) ? choice.delta : null
+      if (delta && typeof delta.content === 'string' && delta.content.length > 0) return true
+      if (isRecord(choice.message) && typeof choice.message.content === 'string' && choice.message.content.length > 0) {
+        return true
+      }
+    }
+  }
+  if (typeof parsed.output_text === 'string' && parsed.output_text.length > 0) return true
+  if (Array.isArray(parsed.output)) {
+    for (const item of parsed.output) {
+      if (isRecord(item) && item.type === 'message' && isRecord(item.content)) {
+        const content = item.content
+        if (typeof content.text === 'string' && content.text.length > 0) return true
+      }
+    }
+  }
+  return false
+}
+
 function hasTokenDelta(parsed: unknown): boolean {
   if (!isRecord(parsed)) return false
   const choices = parsed.choices
@@ -1217,6 +1242,10 @@ export class ResponseUsageCollector {
   private partialUsage: CapturedProviderUsage | null = null
   private requestId: string | undefined
   private sawSseData = false
+  private sawDoneMarker = false
+  private sawTerminalPayload = false
+  private sawTextContent = false
+  private sawToolCallContent = false
   private firstTokenAt: number | undefined
   private finishReason: string | undefined
   private readonly toolCallEntries: Array<{ key: string; name: string }> = []
@@ -1259,8 +1288,29 @@ export class ResponseUsageCollector {
 
   private handleParsed(parsed: unknown): void {
     if (!this.firstTokenAt && hasTokenDelta(parsed)) this.firstTokenAt = Date.now()
+    if (hasVisibleTextDelta(parsed)) this.sawTextContent = true
     const finish = extractFinishReason(parsed)
-    if (finish) this.finishReason = finish
+    if (finish) {
+      this.finishReason = finish
+      this.sawTerminalPayload = true
+    }
+    if (isRecord(parsed)) {
+      const choices = parsed.choices
+      if (Array.isArray(choices) && choices.length > 0) this.sawTerminalPayload = this.sawTerminalPayload || !this.sawSseData
+      if (this.sawSseData) {
+        for (const choice of choices ?? []) {
+          if (!isRecord(choice)) continue
+          const delta = isRecord(choice.delta) ? choice.delta : null
+          const message = isRecord(choice.message) ? choice.message : null
+          if (
+            (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) ||
+            (Array.isArray(message?.tool_calls) && message.tool_calls.length > 0)
+          ) {
+            this.sawToolCallContent = true
+          }
+        }
+      }
+    }
     for (const entry of extractToolCallEntries(parsed)) {
       if (!entry.key) {
         if (entry.name) {
@@ -1303,7 +1353,12 @@ export class ResponseUsageCollector {
     } else {
       return
     }
-    if (!payload || payload === '[DONE]') return
+    if (!payload) return
+    if (payload === '[DONE]') {
+      this.sawDoneMarker = true
+      this.sawTerminalPayload = true
+      return
+    }
     try {
       const parsed: unknown = JSON.parse(payload)
       this.handleParsed(parsed)
@@ -1318,6 +1373,11 @@ export class ResponseUsageCollector {
     firstTokenAt?: number
     finishReason?: string
     toolCallNames: string[]
+    sawDoneMarker: boolean
+    sawTerminalEvent: boolean
+    sawTextContent: boolean
+    sawToolCallContent: boolean
+    hasUsage: boolean
   } {
     const trailing = this.decoder.decode()
     if (trailing) {
@@ -1347,6 +1407,11 @@ export class ResponseUsageCollector {
       ...(this.firstTokenAt ? { firstTokenAt: this.firstTokenAt } : {}),
       ...(this.finishReason ? { finishReason: this.finishReason } : {}),
       toolCallNames: this.toolCallEntries.map((item) => item.name).filter((name) => name.length > 0),
+      sawDoneMarker: this.sawDoneMarker,
+      sawTerminalEvent: this.sawTerminalPayload || Boolean(this.finishReason),
+      sawTextContent: this.sawTextContent,
+      sawToolCallContent: this.sawToolCallContent || this.toolCallEntries.length > 0,
+      hasUsage: Boolean(finalUsage),
     }
   }
 }

@@ -842,6 +842,16 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     startupFailure,
     hostEnvironmentToolFailure,
   })
+  const toolCallCounts =
+    toolCalls.length > 0
+      ? {
+          total: toolCalls.length,
+          succeeded: toolCalls.filter((call) => call.error !== true && call.status !== 'error').length,
+          failed: toolCalls.filter((call) => call.error === true || call.status === 'error').length,
+          unknown: toolCalls.filter((call) => call.error !== true && call.status !== 'error' && call.status === undefined)
+            .length,
+        }
+      : undefined
   const completionClassification = classifyCompletion({
     status,
     completed,
@@ -890,6 +900,7 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
       : {}),
     ...(failureInfo.budgetAborted ? { budgetAborted: true } : {}),
     toolExecutionEvidence,
+    ...(toolCallCounts ? { toolCallCounts } : {}),
     ...(toolFailureEvidence.length > 0 ? { toolFailureEvidence } : {}),
     codeChangesCompleted: executionDimensions.codeChangesCompleted,
     ...executionDimensions,

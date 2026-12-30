@@ -44,6 +44,11 @@ import {
   renderRequestDiagnosticsJsonl,
   type DiagnosticJsonlEntry,
 } from './diagnostic-merge'
+import {
+  createDiagnosticsBatch,
+  getSharedDiagnosticsBatch,
+  type DiagnosticsBatchSink,
+} from './diagnostics-store'
 import type {
   ChildDeliveryView,
   ContextEvidenceView,
@@ -335,33 +340,24 @@ function deriveLastAssistantEvidence(input: {
     (item) => item.finishReason !== undefined || item.outcome === 'completed' || item.upstreamStatus === 200,
   )
   const last = diagnostics[diagnostics.length - 1]
-  const lastRejected = last?.outcome === 'rejected-before-upstream'
   const finishReason = upstream?.finishReason ?? last?.finishReason
   const toolCalls = upstream?.toolCallNames?.length ?? 0
   const hasToolCalls = toolCalls > 0 || toolFinish(finishReason)
-  const interrupted =
-    input.userStopped ||
-    input.runtimeStatus === 'cancelled' ||
-    input.runtimeStatus === 'interrupted' ||
-    input.runtimeStatus === 'timeout'
-  const rejectedOrError =
-    lastRejected ||
-    last?.outcome === 'error' ||
-    last?.outcome === 'aborted' ||
-    upstream?.outcome === 'error' ||
-    upstream?.outcome === 'aborted'
-  const isFinalAnswer =
-    !interrupted &&
-    !rejectedOrError &&
-    !hasToolCalls &&
-    normalFinish(finishReason) &&
-    hasText
+  const assessment = assessTermination({
+    requestDiagnostics: diagnostics,
+    finalText: input.finalText,
+    runtimeStatus: input.runtimeStatus,
+    userStopped: input.userStopped,
+  })
   return {
     ...(finishReason ? { finishReason } : {}),
     hasToolCalls,
     hasText,
     outcome: last?.outcome ?? upstream?.outcome ?? 'unknown',
-    isFinalAnswer,
+    isFinalAnswer: assessment.finalAnswerCompleted,
+    terminationClassification: assessment.classification,
+    conflictResolved: assessment.conflictResolved,
+    terminationBasis: assessment.basis,
   }
 }
 
@@ -443,6 +439,8 @@ export interface TaskExecutionOptions {
   evaluateImpl?: typeof evaluateTask
   /** 脱敏诊断落盘目录（request-diagnostics.jsonl / request-diagnostics.json）。 */
   diagnosticsDir?: string
+  /** 批次级诊断 sink（runTaskBatch 共享；未提供时按目录复用隐式批次）。 */
+  diagnosticsBatch?: DiagnosticsBatchSink
 }
 
 export interface TaskExecutionResult {
@@ -573,10 +571,15 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
   const requestDiagnostics: RequestDiagnostic[] = []
   const diagnosticEventLog: DiagnosticJsonlEntry[] = []
   const diagnosticsDir = options.diagnosticsDir
-  const diagnosticsJsonlPath = diagnosticsDir ? join(diagnosticsDir, 'request-diagnostics.jsonl') : null
-  if (diagnosticsDir) {
+  const diagnosticsSink =
+    options.diagnosticsBatch ??
+    (diagnosticsDir ? getSharedDiagnosticsBatch(diagnosticsDir) : undefined)
+  const diagnosticsTaskKey = diagnosticsSink
+    ? diagnosticsSink.registerTask(taskId, runId ?? taskId)
+    : null
+  if (diagnosticsSink) {
     try {
-      mkdirSync(diagnosticsDir, { recursive: true })
+      mkdirSync(diagnosticsSink.dir, { recursive: true })
     } catch {
       // 诊断目录创建失败不阻断任务。
     }
@@ -589,6 +592,8 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     else requestDiagnostics.push(diagnostic)
     const safe: RequestDiagnostic = {
       ...diagnostic,
+      taskId: diagnostic.taskId ?? taskId,
+      runId: diagnostic.runId ?? runId ?? taskId,
       ...(diagnostic.error ? { error: redactErrorSummary(diagnostic.error) } : {}),
       ...(diagnostic.rejectionReason ? { rejectionReason: redactErrorSummary(diagnostic.rejectionReason) } : {}),
       notes: (diagnostic.notes ?? []).map((note) => redactErrorSummary(note)),
@@ -604,20 +609,16 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       loggedAt,
       record: safe,
     })
-    if (!diagnosticsJsonlPath) return
+    if (!diagnosticsSink || !diagnosticsTaskKey) return
     try {
-      appendFileSync(
-        diagnosticsJsonlPath,
-        `${JSON.stringify({
-          type: 'request-diagnostic',
-          event,
-          taskId,
-          runId: runId ?? taskId,
-          loggedAt,
-          ...safe,
-        })}\n`,
-        'utf8',
-      )
+      diagnosticsSink.record({
+        taskKey: diagnosticsTaskKey,
+        taskId,
+        runId: runId ?? taskId,
+        diagnostic: safe,
+        event: normalizedEvent,
+        loggedAt,
+      })
     } catch {
       // 诊断落盘失败不阻断执行。
     }
@@ -784,6 +785,8 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
             : {}),
         },
         taskId,
+        runId: runId ?? taskId,
+        requestIdPrefix: runId ? `${taskId}-${runId}` : taskId,
         onDiagnostic: recordDiagnostic,
       })
       const proxyRef = proxy
@@ -836,6 +839,8 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
         outputTokenCap,
         usageContext: { provider: target.provider },
         taskId,
+        runId: runId ?? taskId,
+        requestIdPrefix: runId ? `${taskId}-${runId}` : taskId,
         onDiagnostic: recordDiagnostic,
       })
       const proxyRef = proxy
@@ -1075,22 +1080,22 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     : []
   const workspaceDir = harness?.project ?? ''
   // 把工具执行结果/耗时合并进逐请求诊断（按工具名顺序匹配；缺失记录保持 UNKNOWN）。
-  const mergedDiagnostics = mergeRequestDiagnosticsWithSteps(requestDiagnostics, allSteps)
-  if (diagnosticsDir) {
+  const mergedDiagnostics = mergeRequestDiagnosticsWithSteps(requestDiagnostics, allSteps).map((item) => ({
+    ...item,
+    taskId: item.taskId ?? taskId,
+    runId: item.runId ?? runId ?? taskId,
+    scopedRequestId:
+      item.scopedRequestId ?? `${taskId}#${runId ?? taskId}#${item.localRequestId}${item.sequence ? `#${item.sequence}` : ''}`,
+  }))
+  if (diagnosticsSink && diagnosticsTaskKey) {
     try {
-      writeFileSync(
-        join(diagnosticsDir, 'request-diagnostics.json'),
-        `${JSON.stringify({ taskId, runId: runId ?? taskId, generatedAt: Date.now(), diagnostics: mergedDiagnostics }, null, 2)}\n`,
-        'utf8',
-      )
-      // 用补齐后的诊断重写 JSONL，确保流式落盘记录与最终 task 证据口径一致。
-      if (diagnosticsJsonlPath && diagnosticEventLog.length > 0) {
-        writeFileSync(
-          diagnosticsJsonlPath,
-          renderRequestDiagnosticsJsonl(diagnosticEventLog, mergedDiagnostics),
-          'utf8',
-        )
-      }
+      diagnosticsSink.finalizeTask({
+        taskKey: diagnosticsTaskKey,
+        taskId,
+        runId: runId ?? taskId,
+        diagnostics: mergedDiagnostics,
+        events: diagnosticEventLog,
+      })
     } catch {
       // 诊断汇总写入失败不阻断任务。
     }
@@ -1130,6 +1135,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     mode: options.mode as EvalMode,
     runtimeStatus,
     finalText,
+    ...(finalText.trim().length > 0 && lastTurn ? { finalMessagePersisted: true } : {}),
     ...(lastTurn?.deliverables ? { deliverables: lastTurn.deliverables } : {}),
     ...(lastAssistant ? { lastAssistant } : {}),
     toolCalls: allSteps.map((step) => ({
@@ -1139,6 +1145,8 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       ...(step.output !== undefined ? { output: step.output } : {}),
       ...(step.durationMs !== undefined ? { durationMs: step.durationMs } : {}),
       ...(step.status === 'error' ? { error: true } : {}),
+      ...(step.execution ? { execution: step.execution } : {}),
+      ...(step.verification ? { verification: step.verification } : {}),
     })),
     requestBodies: (mockRequests.length > 0 ? mockRequests : proxyRequests).map((item) => item.bodyText),
     usage: usageRecords,
@@ -1323,6 +1331,8 @@ export interface BatchOptions {
   responderFactory?: TaskExecutionOptions['responderFactory']
   logger?: (line: string) => void
   diagnosticsDir?: string
+  /** 可选的批次标识（不提供时每次 runTaskBatch 自动生成，保证不混用批次）。 */
+  diagnosticsBatchId?: string
 }
 
 export async function runTaskBatch(options: BatchOptions): Promise<TaskExecutionResult[]> {
@@ -1330,6 +1340,12 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
     throw new Error(`${options.mode === 'real-provider' ? '真实模式' : '离线启动验证'}批任务缺少统一的渠道/模型解析结果，拒绝执行`)
   }
   const results: TaskExecutionResult[] = []
+  const diagnosticsSink = options.diagnosticsDir
+    ? createDiagnosticsBatch(options.diagnosticsDir, {
+        ...(options.diagnosticsBatchId ? { batchId: options.diagnosticsBatchId } : {}),
+      })
+    : undefined
+  try {
   for (let repeat = 0; repeat < options.repeats; repeat += 1) {
     for (const task of options.tasks) {
       const runKey = options.repeats > 1 ? `${task.id}#r${repeat + 1}` : task.id
@@ -1458,6 +1474,7 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
           ...(options.evaluateImpl ? { evaluateImpl: options.evaluateImpl } : {}),
           ...(options.responderFactory ? { responderFactory: options.responderFactory } : {}),
           ...(options.diagnosticsDir ? { diagnosticsDir: options.diagnosticsDir } : {}),
+          ...(diagnosticsSink ? { diagnosticsBatch: diagnosticsSink } : {}),
         })
         options.logger?.(
           `[round22] ${task.id} → ${result.evaluation?.status ?? 'no-eval'} / 得分 ${result.evaluation?.score ?? '-'} / 请求 ${result.metadata.requestCount}`,
@@ -1468,6 +1485,10 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
       }
     }
   }
+  } finally {
+    diagnosticsSink?.finish()
+  }
+  diagnosticsSink?.finish()
   return results
 }
 

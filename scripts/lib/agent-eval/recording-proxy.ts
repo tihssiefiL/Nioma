@@ -17,7 +17,7 @@ import {
 } from './round22/usage-capture'
 import { applyRequestOutputLimit, estimateTextTokens, TOOL_OVERHEAD_TOKENS } from './round22/token-estimate'
 import { redactErrorSummary } from './round22/diagnostics'
-import type { RequestDiagnostic } from './round22/types'
+import type { RequestDiagnostic, RequestTerminationEvidence } from './round22/types'
 import {
   extractEvalTraceHeaders,
   parseEvalRequestTrace,
@@ -115,6 +115,10 @@ export interface RecordingProxyOptions {
   usageContext?: UsageParseContext
   /** 任务标识（写入脱敏诊断记录）。 */
   taskId?: string
+  /** 重复运行标识（写入脱敏诊断记录）。 */
+  runId?: string
+  /** 请求编号前缀（跨任务避免 proxy-req-1 冲突）；缺省 proxy。 */
+  requestIdPrefix?: string
   /** 增量诊断回调：请求开始/被拒绝/完成时触发，便于执行中断后仍可诊断。 */
   onDiagnostic?: (
     diagnostic: RequestDiagnostic,
@@ -205,7 +209,8 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
 
         const index = requests.length
         const startedAt = Date.now()
-        const localRequestId = `proxy-req-${index + 1}`
+        const prefix = (options.requestIdPrefix ?? 'proxy').replace(/[^A-Za-z0-9._-]/g, '_') || 'proxy'
+        const localRequestId = `${prefix}-req-${index + 1}`
         const traceHeaders = extractEvalTraceHeaders(req.headers)
         const trace = parseEvalRequestTrace(traceHeaders)
         const requestKind = trace?.kind ?? 'unknown'
@@ -242,6 +247,7 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
           localRequestId,
           sequence: index + 1,
           ...(options.taskId ? { taskId: options.taskId } : {}),
+          ...(options.runId ? { runId: options.runId } : {}),
           requestKind,
           requestType,
           startedAt,
@@ -276,6 +282,16 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
             followupRejected: requestKind === 'tool-followup',
             rejectionReason: redactErrorSummary(gate.reason ?? '预算上限'),
             rejectionRule: gate.code ?? 'BUDGET_GATE_REJECTED',
+            termination: {
+              phase: 'before-upstream',
+              terminalEventSeen: false,
+              doneMarkerSeen: false,
+              upstreamFinished: false,
+              closeCause: 'budget-rejected',
+              bytesForwarded: 0,
+              usageCaptured: false,
+              proxyOutcome: 'rejected-before-upstream',
+            },
           }
           diagnostics.push(rejected)
           emitDiagnostic(rejected, 'rejected')
@@ -331,10 +347,14 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
         let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
         let abortListener: (() => void) | null = null
         let cancelFinish: (() => void) | undefined
+        let bytesForwarded = 0
+        let upstreamFinished = false
+        let activeCloseCause: RequestTerminationEvidence['closeCause'] = 'none'
         const finish = (
           outcome: ProxyRequestCompletion['outcome'],
           status?: number,
           error?: string,
+          closeCause?: RequestTerminationEvidence['closeCause'],
         ): void => {
           if (completed) return
           completed = true
@@ -353,6 +373,38 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
           const firstTokenLatencyMs =
             captured?.firstTokenAt !== undefined ? Math.max(0, captured.firstTokenAt - startedAt) : null
           const providerRequestId = captured?.providerRequestId
+          const terminalEventSeen = Boolean(
+            captured?.sawTerminalEvent || captured?.finishReason || captured?.sawDoneMarker,
+          )
+          const phase: RequestTerminationEvidence['phase'] =
+            outcome === 'completed' || upstreamFinished
+              ? 'after-end'
+              : terminalEventSeen
+                ? 'after-terminal'
+                : collector !== null
+                  ? 'streaming'
+                  : 'before-headers'
+          const resolvedCloseCause: RequestTerminationEvidence['closeCause'] =
+            closeCause ??
+            (outcome === 'completed'
+              ? 'upstream-end'
+              : outcome === 'rejected-before-upstream'
+                ? 'budget-rejected'
+                : closeCause ?? activeCloseCause)
+          const termination: RequestTerminationEvidence = {
+            phase,
+            terminalEventSeen,
+            doneMarkerSeen: Boolean(captured?.sawDoneMarker),
+            ...(captured?.finishReason ? { finishReasonObserved: captured.finishReason } : {}),
+            toolCallsObserved: captured?.toolCallNames?.length ?? 0,
+            textObserved: Boolean(captured?.sawTextContent),
+            upstreamFinished,
+            consumerClosed: resolvedCloseCause === 'client-abort' || resolvedCloseCause === 'stream-cancel',
+            closeCause: resolvedCloseCause,
+            bytesForwarded,
+            usageCaptured: Boolean(usage),
+            proxyOutcome: outcome,
+          }
           const info: ProxyRequestCompletion = {
             index,
             ...(reservationId ? { reservationId } : {}),
@@ -382,6 +434,7 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
             durationMs: null,
           }))
           diagnostic.outcome = outcome
+          diagnostic.termination = termination
           if (error) diagnostic.error = redactErrorSummary(error)
           if (usage) {
             diagnostic.inputTokens = usage.inputTokens
@@ -452,7 +505,7 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
           trackCompletion(complete)
           notifyIdle()
         }
-        cancelFinish = () => finish('cancelled', undefined, '代理停止')
+        cancelFinish = () => finish('cancelled', undefined, '代理停止', 'proxy-stop')
         activeFinishers.add(cancelFinish)
 
         // 透明转发：路径保持原样（渠道 baseUrl 是 代理地址 + 上游路径前缀）。
@@ -476,7 +529,7 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           const aborted = req.signal.aborted
-          finish(aborted ? 'cancelled' : 'error', undefined, message)
+          finish(aborted ? 'cancelled' : 'error', undefined, message, aborted ? 'client-abort' : 'upstream-error')
           return new Response(JSON.stringify({ error: { message: `PROXY_UPSTREAM_ERROR: ${message}` } }), {
             status: 502,
             headers: { 'Content-Type': 'application/json' },
@@ -505,7 +558,8 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
         reader = upstreamResponse.body.getReader()
         abortListener = () => {
           if (completed) return
-          finish('aborted', upstreamResponse.status, '客户端请求已中止')
+          activeCloseCause = 'client-abort'
+          finish('aborted', upstreamResponse.status, '客户端请求已中止', 'client-abort')
           try {
             void reader?.cancel('request-aborted').catch(() => undefined)
           } catch {
@@ -523,17 +577,21 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
             try {
               const { done, value } = await reader!.read()
               if (done) {
-                finish('completed', upstreamResponse.status)
+                upstreamFinished = true
+                finish('completed', upstreamResponse.status, undefined, 'upstream-end')
                 controller.close()
                 return
               }
               if (value) {
                 collector!.feed(value)
                 controller.enqueue(value)
+                bytesForwarded += value.byteLength
               }
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error)
-              finish(req.signal.aborted ? 'cancelled' : 'error', upstreamResponse.status, message)
+              const cause = req.signal.aborted ? 'client-abort' : 'upstream-error'
+              activeCloseCause = cause
+              finish(req.signal.aborted ? 'cancelled' : 'error', upstreamResponse.status, message, cause)
               try {
                 controller.error(error)
               } catch {
@@ -542,7 +600,13 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
             }
           },
           async cancel(reason) {
-            finish('cancelled', upstreamResponse.status, typeof reason === 'string' ? reason : '响应流被取消')
+            activeCloseCause = 'stream-cancel'
+            finish(
+              'cancelled',
+              upstreamResponse.status,
+              typeof reason === 'string' ? reason : '响应流被取消',
+              'stream-cancel',
+            )
             try {
               await reader!.cancel(reason)
             } catch {

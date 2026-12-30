@@ -58,6 +58,7 @@ export interface DiagnosticJsonlEntry {
   taskId: string
   runId: string
   loggedAt: number
+  batchId?: string
   record: RequestDiagnostic
 }
 
@@ -69,16 +70,40 @@ export function renderRequestDiagnosticsJsonl(
   entries: readonly DiagnosticJsonlEntry[],
   merged: readonly RequestDiagnostic[],
 ): string {
-  const byLocalId = new Map(merged.map((item) => [item.localRequestId, item]))
+  const scopeKey = (taskId: string | undefined, runId: string | undefined, localId: string): string =>
+    `${taskId ?? ''}\u0000${runId ?? ''}\u0000${localId}`
+  const byScopedId = new Map(
+    merged.map((item) => [
+      scopeKey(item.taskId, item.runId, item.localRequestId),
+      item,
+    ]),
+  )
+  const byLocalList = new Map<string, RequestDiagnostic[]>()
+  for (const item of merged) {
+    const list = byLocalList.get(item.localRequestId) ?? []
+    list.push(item)
+    byLocalList.set(item.localRequestId, list)
+  }
+  const byLocalId = new Map(
+    [...byLocalList.entries()]
+      .filter(([, list]) => list.length === 1)
+      .map(([localId, list]) => [localId, list[0]!]),
+  )
   const lines = entries.map((entry) => {
+    const scoped = byScopedId.get(
+      scopeKey(entry.taskId, entry.runId, entry.record.localRequestId),
+    )
     const resolved =
-      entry.event === 'completed' ? byLocalId.get(entry.record.localRequestId) ?? entry.record : entry.record
+      entry.event === 'completed'
+        ? scoped ?? byLocalId.get(entry.record.localRequestId) ?? entry.record
+        : entry.record
     const record =
       entry.event === 'completed' && resolved.toolExecutions
         ? { ...entry.record, toolExecutions: resolved.toolExecutions }
         : entry.record
     return JSON.stringify({
       type: 'request-diagnostic',
+      ...(entry.batchId ? { batchId: entry.batchId } : {}),
       event: entry.event,
       taskId: entry.taskId,
       runId: entry.runId,

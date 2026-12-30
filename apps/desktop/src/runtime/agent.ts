@@ -81,6 +81,7 @@ import { getConfigDir, getPiAgentDir } from '../main/config-paths'
 import { buildMcpRuntimePlan, type McpRuntimePlan } from '../main/services/mcp-plan'
 import { compactToolInput, extractText, summarizeToolResult } from '../main/services/tool-events'
 import { deriveToolExecutionFacts } from '../main/services/tool-execution-facts'
+import { deriveToolVerificationEvidence } from '../main/services/tool-verification-evidence'
 import { DsmlStreamFilter, stripDsmlBlocks, tidyStrippedText } from '../main/services/dsml-guard'
 import { applyToolPipeline, createToolGuard } from '../main/services/tool-governance'
 import { recoveryHintText } from '../main/services/tool-recovery'
@@ -2339,6 +2340,14 @@ async function runAgent(
         const producedFile = readProducedFile(event.result)
         // 第五轮 P1：命令类工具的可信结构化执行事实（退出码 / 超时 / 取消）。
         const execution = deriveToolExecutionFacts(event.toolName, event.result)
+        // Round 23.7：在命令摘要截断/输出截断前提取结构化验证证据（不保存原始命令或脚本正文）。
+        const verification = deriveToolVerificationEvidence({
+          toolName: event.toolName,
+          args: toolArgsById.get(event.toolCallId),
+          result: event.result,
+          ...(execution ? { execution } : {}),
+          succeeded: !event.isError,
+        })
         const rawOutput = summarizeToolResult(event.result)
         // 稳定失败语义同样进入步骤输出（校验错误绕过 guard 时也带结构化恢复建议）。
         const annotatedOutput =
@@ -2370,6 +2379,7 @@ async function runAgent(
           durationMs: event.durationMs,
           ...(producedFile ? { file: producedFile } : {}),
           ...(execution ? { execution } : {}),
+          ...(verification ? { verification } : {}),
         }
         steps.set(step.id, step)
         emit({ kind: 'event', type: 'run.tool', runId, sessionId, step })
