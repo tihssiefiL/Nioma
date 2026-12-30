@@ -25,6 +25,8 @@ export interface ReportExtras {
   target?: ReportTargetSummary | null
   /** 任务范围（与预检/执行一致）。 */
   taskSelection?: ReportTaskSelection | null
+  /** 显式预算方案（如 a1-64k）及其生效限额。 */
+  budgetProfile?: ReportBudgetProfile | null
   /** 计费依据与费用上界。 */
   pricingProvenance?: PricingProvenance | null
   /** 运行时重试策略、实际重试、代理收到/上游请求数、预算拒绝数（Round 22.2）。 */
@@ -77,6 +79,22 @@ export interface ReportTaskSelection {
   source: string
   repeats: number
   plannedTasks: number
+}
+
+export interface ReportBudgetProfile {
+  id: string
+  taskId: string
+  maxInputTokens: number
+  maxOutputTokens: number
+  maxTotalTokens: number
+  maxRequests: number
+  maxDurationMs: number
+  maxConcurrency: number
+  maxRetries: number
+  allowModelFallback: boolean
+  maxTotalCostCny: number
+  maxCostPerTaskCny: number
+  worstCaseCostCny: number
 }
 
 export interface RealModelMetricsStatus {
@@ -201,6 +219,7 @@ export interface EvaluationReport {
   comparison: ComparisonSummary | null
   target: ReportTargetSummary | null
   taskSelection: ReportTaskSelection | null
+  budgetProfile: ReportBudgetProfile | null
   pricingProvenance: PricingProvenance | null
   requestStats: ReportRequestStats | null
   runtimeDiagnostics: EvalRuntimeDiagnostics | null
@@ -600,6 +619,7 @@ export function buildEvaluationReport(input: {
     comparison: extras.comparison ?? null,
     target: extras.target ?? null,
     taskSelection: extras.taskSelection ?? null,
+    budgetProfile: extras.budgetProfile ?? null,
     pricingProvenance: extras.pricingProvenance ?? null,
     requestStats: extras.requestStats ?? null,
     runtimeDiagnostics: extras.runtimeDiagnostics ?? null,
@@ -640,6 +660,12 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   if (report.target) {
     lines.push(
       `- 执行目标：channelId=${report.target.channelId}；provider=${report.target.provider}；${report.target.channelLabel}；modelId=${report.target.modelId}${report.target.endpointSource ? `；上游端点来源=${report.target.endpointSource}` : ''}`,
+    )
+  }
+  if (report.budgetProfile) {
+    const bp = report.budgetProfile
+    lines.push(
+      `- 预算方案：${bp.id}（任务=${bp.taskId}；输入≤${bp.maxInputTokens} 输出≤${bp.maxOutputTokens} 总量≤${bp.maxTotalTokens} Token；请求≤${bp.maxRequests}；时长≤${bp.maxDurationMs}ms；并发=${bp.maxConcurrency}；自动重试=${bp.maxRetries}；模型回退=${bp.allowModelFallback ? '允许' : '禁止'}；总费用上限=¥${bp.maxTotalCostCny}；单任务上限=¥${bp.maxCostPerTaskCny}；统一上界计算=¥${bp.worstCaseCostCny}）`,
     )
   }
   if (report.pricingProvenance) {
@@ -930,6 +956,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 <p>生成时间：${htmlEscape(report.generatedAt)}；模式：${htmlEscape(report.mode)}</p>
 ${report.taskSelection ? `<p>选中任务（${htmlEscape(report.taskSelection.source)}，repeats ${report.taskSelection.repeats}）：${htmlEscape(report.taskSelection.taskIds.join(', '))}</p>` : ''}
 ${report.target ? `<p>执行目标：channelId=${htmlEscape(report.target.channelId)}；provider=${htmlEscape(report.target.provider)}；modelId=${htmlEscape(report.target.modelId)}</p>` : ''}
+${report.budgetProfile ? `<p>预算方案：${htmlEscape(report.budgetProfile.id)}（任务=${htmlEscape(report.budgetProfile.taskId)}；输入≤${report.budgetProfile.maxInputTokens} 输出≤${report.budgetProfile.maxOutputTokens} 总量≤${report.budgetProfile.maxTotalTokens}；请求≤${report.budgetProfile.maxRequests}；总费用上限=¥${report.budgetProfile.maxTotalCostCny}；单任务上限=¥${report.budgetProfile.maxCostPerTaskCny}）</p>` : ''}
 <h2>总览</h2>
 <table>
 <tr><th>计划 / 实际执行 / 有效验收 / 未执行</th><td>${report.summary.plannedTasks} / ${report.summary.executedTasks} / ${report.summary.validEvaluatedTasks} / ${report.summary.notRunTasks}</td></tr>

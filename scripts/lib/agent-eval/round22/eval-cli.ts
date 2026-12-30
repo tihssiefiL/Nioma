@@ -198,6 +198,7 @@ function renderPlanMarkdown(
     '',
     `- 生成时间：${plan.generatedAt}`,
     `- 模式：dry-run（未获授权不会发起任何真实模型调用）`,
+    `- 预算方案：${plan.budgetProfile ?? 'default（未指定显式方案）'}`,
     `- 任务选择：${plan.taskSource}；选中任务 ${plan.taskIds.join(',')}（${plan.tasks.length} 项 × repeats ${plan.repeats} = ${plan.plannedRuns} 次运行）`,
     `- 渠道元数据：${target ? `${target.channelLabel}（${target.provider}，channelId=${target.channelId}）` : channel.selected ? `${channel.selected.label}（${channel.selected.provider}）` : '未找到/未解析（不影响计划展示）'}`,
     `- 模型：${target?.modelId ?? channel.selectedModel ?? '待配置'}`,
@@ -291,7 +292,7 @@ async function main(
   const plan = preflight.plan
 
   console.log(
-    `[round22] 模式=${options.mode} 预检=${preflight.ok ? 'OK' : 'CHECK'} 真实调用=${preflight.realCallEnabled ? 'ENABLED' : 'DISABLED'}`,
+    `[round22] 执行摘要：执行模式=${options.mode} 预算方案=${options.budgetProfile ?? 'default'} 真实调用=${preflight.realCallEnabled ? 'ENABLED' : 'DISABLED'} 授权=${options.authorized ? 'ENABLED' : 'DISABLED'} 预算确认=${options.confirmBudgetCny > 0 ? `¥${options.confirmBudgetCny}` : '未确认'} 预检=${preflight.ok ? 'OK' : 'CHECK'}`,
   )
   console.log(
     `[round22] 选中任务（${selection.source}，${selectedTasks.length} 项 × repeats ${options.repeats} = ${plan.plannedRuns} 次）：${selection.taskIds.join(',') || '无'}`,
@@ -613,7 +614,8 @@ async function main(
       writeJson(join(outDir, 'real-model-preflight.json'), { preflight, disabled, options, report })
       writeText(join(outDir, 'real-model-preflight.md'), renderMarkdownReport(report))
       console.error(`[round22] 真实模型调用已阻止：${disabled}`)
-      process.exitCode = options.errors.length > 0 ? 2 : 0
+      // 预检/参数/授权/预算失败都必须以非零退出码结束，避免调用方误判为成功。
+      process.exitCode = options.errors.length > 0 ? 2 : 1
       return
     }
     // 正常 real-provider 路径（仅在明确授权与预算确认后进入）。

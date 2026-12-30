@@ -56,6 +56,32 @@ export const A1_OFFLINE_CANDIDATE_BUDGET = {
   scope: 'offline-and-dry-run-only',
 } as const
 
+/**
+ * Round 22.2 第十三阶段：显式预算方案 `--budget-profile a1-64k`。
+ *
+ * 与离线候选共享同一组 64K 限额，但仅在用户显式指定、且任务范围恰好为 A1 单任务时生效；
+ * dry-run 与 real-provider 使用同一份配置（预检、预算控制器、Token/费用上限与报告一致）。
+ * 不会自动扩大到首批 10 项或其他任务，也不能绕过真实模型授权。
+ */
+export const A1_64K_BUDGET_PROFILE_ID = 'a1-64k' as const
+export const A1_64K_BUDGET_PROFILE = {
+  id: A1_64K_BUDGET_PROFILE_ID,
+  taskId: 'A1',
+  maxInputTokens: A1_OFFLINE_CANDIDATE_BUDGET.maxInputTokens,
+  maxOutputTokens: A1_OFFLINE_CANDIDATE_BUDGET.maxOutputTokens,
+  maxTotalTokens: A1_OFFLINE_CANDIDATE_BUDGET.maxTotalTokens,
+  maxRequests: A1_OFFLINE_CANDIDATE_BUDGET.maxRequests,
+  maxDurationMs: A1_OFFLINE_CANDIDATE_BUDGET.maxDurationMs,
+  maxConcurrency: 1,
+  maxRetries: 0,
+  allowModelFallback: false,
+  maxTotalCostCny: A1_OFFLINE_CANDIDATE_BUDGET.maxTotalCostCny,
+  scope: 'explicit-a1-single-task',
+} as const
+
+export type A1BudgetProfileId = typeof A1_64K_BUDGET_PROFILE_ID
+export const SUPPORTED_BUDGET_PROFILES = [A1_64K_BUDGET_PROFILE_ID] as const
+
 export interface ChannelInspection {
   found: boolean
   sourceHome: string | null
@@ -204,6 +230,8 @@ export interface FirstBatchPlan {
   strictTotalCostCapCny: number
   maxTotalRequests: number
   maxTotalDurationMs: number
+  /** 显式预算方案（未指定为 null）；当前仅支持 a1-64k。 */
+  budgetProfile: A1BudgetProfileId | null
   pricing: typeof DEFAULT_PRICING
   stopConditions: string[]
   note: string
@@ -269,17 +297,24 @@ export function buildFirstBatchPlan(options: {
   taskSource?: TaskSelectionSource
   /** 是否对 A1 应用离线候选预算（默认 true；real-provider 预检显式传 false）。 */
   applyA1OfflineCandidate?: boolean
+  /** 显式预算方案；仅支持 a1-64k，且只对明确选择的 A1 单任务生效，绝不自动扩大范围。 */
+  budgetProfile?: A1BudgetProfileId | null
 } = {}): FirstBatchPlan {
   const repeats = options.repeats ?? 1
   const pricing = options.pricing ?? DEFAULT_PRICING
   const tasks = options.tasks ?? firstBatchTasks()
-  const applyCandidate = options.applyA1OfflineCandidate !== false
+  const profileRequested = options.budgetProfile === A1_64K_BUDGET_PROFILE_ID
+  const profileApplies =
+    profileRequested && repeats === 1 && tasks.length === 1 && tasks[0]!.id === A1_64K_BUDGET_PROFILE.taskId
+  const applyCandidate = profileApplies || options.applyA1OfflineCandidate !== false
   const taskSource: TaskSelectionSource =
     options.taskSource ?? (options.tasks ? 'explicit-tasks' : 'first-batch')
   let strictTotal =
     options.strictTotalCostCapCny ??
     Math.min(HARD_MAX_REAL_BUDGET_CNY, DEFAULT_MAX_TOTAL_BUDGET_CNY * repeats)
-  if (applyCandidate && tasks.length === 1 && tasks[0]!.id === A1_OFFLINE_CANDIDATE_BUDGET.taskId) {
+  if (profileApplies) {
+    strictTotal = Math.min(strictTotal, A1_64K_BUDGET_PROFILE.maxTotalCostCny)
+  } else if (applyCandidate && tasks.length === 1 && tasks[0]!.id === A1_OFFLINE_CANDIDATE_BUDGET.taskId) {
     // 候选总费用上限按运行次数（repeats）计；单次运行严格为 ¥1。
     strictTotal = Math.min(strictTotal, A1_OFFLINE_CANDIDATE_BUDGET.maxTotalCostCny * repeats)
   }
@@ -320,8 +355,11 @@ export function buildFirstBatchPlan(options: {
     totalMaxInputTokens: withRepeats((item) => item.maxInputTokens),
     totalMaxOutputTokens: withRepeats((item) => item.maxOutputTokens),
     strictTotalCostCapCny: strictTotal,
-    maxTotalRequests: Math.ceil(withRepeats((item) => item.estimatedRequests) * 1.2),
+    maxTotalRequests: profileApplies
+      ? A1_64K_BUDGET_PROFILE.maxRequests
+      : Math.ceil(withRepeats((item) => item.estimatedRequests) * 1.2),
     maxTotalDurationMs: withRepeats((item) => item.maxDurationMs),
+    budgetProfile: profileApplies ? A1_64K_BUDGET_PROFILE_ID : null,
     pricing,
     stopConditions: [
       '全局预算（已结算 usage + 在途预占）达到总费用/总输入输出 Token/总时长/最大请求数上限立即停止后续任务与请求',
@@ -357,12 +395,42 @@ export interface Round22CliOptions {
   runRehearsal: boolean
   mockScenario: string
   model?: string
+  /** 显式选择的预算方案（仅 a1-64k；未指定为 undefined）。 */
+  budgetProfile?: A1BudgetProfileId
+  /** 命令行是否显式传了 --dry-run（任何情况下都禁止真实模型调用）。 */
+  dryRunRequested: boolean
   errors: string[]
   /** 仅与 --tasks 解析相关的错误（供任务范围预检判定）。 */
   taskErrors: string[]
   /** 命令行是否显式出现过 `--tasks`。 */
   tasksRequested: boolean
 }
+
+const VALUE_FLAGS = new Set([
+  '--mode',
+  '--tasks',
+  '--repeats',
+  '--repeat',
+  '--confirm-budget',
+  '--max-requests',
+  '--max-concurrency',
+  '--channel-id',
+  '--model',
+  '--price-input',
+  '--price-output',
+  '--output',
+  '--mock-scenario',
+  '--budget-profile',
+])
+const BOOLEAN_FLAGS = new Set([
+  '--first-batch',
+  '--authorized',
+  '--strict-cost-cap',
+  '--confirm-pricing',
+  '--rehearsal',
+  '--self-test',
+  '--dry-run',
+])
 
 function readFlag(argv: readonly string[], flag: string): string | undefined {
   const index = argv.indexOf(flag)
@@ -372,14 +440,61 @@ function readFlag(argv: readonly string[], flag: string): string | undefined {
 }
 
 export function parseRound22Options(
-  argv: readonly string[],
+  rawArgv: readonly string[],
   env: Record<string, string | undefined>,
 ): Round22CliOptions {
   const errors: string[] = []
+  // 严格参数扫描：未知参数、缺值参数与裸位置参数一律拒绝，绝不静默忽略导致付费执行。
+  const argv: string[] = []
+  for (let index = 0; index < rawArgv.length; index += 1) {
+    const token = rawArgv[index]!
+    if (token.startsWith('--') && token.includes('=')) {
+      const split = token.indexOf('=')
+      const name = token.slice(0, split)
+      const inlineValue = token.slice(split + 1)
+      if (VALUE_FLAGS.has(name)) {
+        if (inlineValue.length === 0) errors.push(`${name} 缺少参数值`)
+        argv.push(name, inlineValue)
+      } else if (BOOLEAN_FLAGS.has(name)) {
+        errors.push(`参数 ${name} 不接受取值`)
+      } else {
+        errors.push(`未知参数：${name}`)
+      }
+      continue
+    }
+    if (token.startsWith('--')) {
+      if (BOOLEAN_FLAGS.has(token)) {
+        argv.push(token)
+        continue
+      }
+      if (!VALUE_FLAGS.has(token)) {
+        errors.push(`未知参数：${token}`)
+        continue
+      }
+      const value = rawArgv[index + 1]
+      if (value === undefined || value.startsWith('--')) {
+        errors.push(`${token} 缺少参数值`)
+        argv.push(token)
+      } else {
+        argv.push(token, value)
+        index += 1
+      }
+      continue
+    }
+    errors.push(`无法识别的参数：${token}`)
+  }
+  const dryRunRequested = argv.includes('--dry-run')
   const modeRaw = readFlag(argv, '--mode') ?? 'dry-run'
-  const mode = modeRaw as EvalMode
-  if (!['offline', 'mock-provider', 'real-provider', 'dry-run', 'preflight', 'offline-launch-check'].includes(mode)) {
+  const modeSupported = ['offline', 'mock-provider', 'real-provider', 'dry-run', 'preflight', 'offline-launch-check'].includes(modeRaw)
+  if (!modeSupported) {
     errors.push(`--mode 只支持 offline|mock-provider|real-provider|dry-run|preflight|offline-launch-check，收到：${modeRaw}`)
+  }
+  let mode = modeRaw as EvalMode
+  if (dryRunRequested && modeRaw !== 'dry-run' && modeRaw !== 'preflight') {
+    errors.push(
+      `--dry-run 与 --mode ${modeRaw} 冲突：dry-run 绝不发起真实模型调用；已强制按 dry-run 处理并拒绝执行，请去掉冲突模式或 --dry-run`,
+    )
+    mode = 'dry-run'
   }
   const tasksFlagPresent = argv.includes('--tasks')
   const tasksRaw = readFlag(argv, '--tasks')
@@ -423,6 +538,38 @@ export function parseRound22Options(
   if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > 4) {
     errors.push(`--max-concurrency 需要 1..4 的整数，收到：${concurrencyRaw}`)
   }
+  const budgetProfileFlagPresent = argv.includes('--budget-profile')
+  const budgetProfileRaw = readFlag(argv, '--budget-profile')
+  let budgetProfile: A1BudgetProfileId | undefined
+  if (budgetProfileFlagPresent && (budgetProfileRaw === undefined || budgetProfileRaw.trim().length === 0)) {
+    errors.push(`--budget-profile 需要预算方案名（当前支持：${SUPPORTED_BUDGET_PROFILES.join('、')}）`)
+  } else if (budgetProfileRaw !== undefined && budgetProfileRaw.trim().length > 0) {
+    const normalized = budgetProfileRaw.trim()
+    if (!(SUPPORTED_BUDGET_PROFILES as readonly string[]).includes(normalized)) {
+      errors.push(`未知预算方案：${normalized}（当前仅支持：${SUPPORTED_BUDGET_PROFILES.join('、')}）`)
+    } else {
+      budgetProfile = normalized as A1BudgetProfileId
+      if (!(tasksFlagPresent && !firstBatchFlag && tasks.length === 1 && tasks[0] === A1_64K_BUDGET_PROFILE.taskId)) {
+        errors.push(
+          `预算方案 ${normalized} 仅适用于明确选择的 A1 单任务（需传 --tasks A1，且不能与 --first-batch 或其他任务同时使用；不会自动扩大范围）`,
+        )
+      }
+      if (repeats !== 1) {
+        errors.push(`预算方案 ${normalized} 仅支持 --repeats 1，收到：${repeatsRaw}`)
+      }
+      if (maxConcurrency !== 1) {
+        errors.push(`预算方案 ${normalized} 要求 --max-concurrency 1，收到：${concurrencyRaw}`)
+      }
+      if (maxRequests !== undefined && maxRequests > A1_64K_BUDGET_PROFILE.maxRequests) {
+        errors.push(
+          `预算方案 ${normalized} 最大请求数为 ${A1_64K_BUDGET_PROFILE.maxRequests}，--max-requests=${maxRequests} 超过该方案上限`,
+        )
+      }
+      if (mode !== 'dry-run' && mode !== 'preflight' && mode !== 'real-provider') {
+        errors.push(`预算方案 ${normalized} 仅支持 dry-run 或 real-provider 模式，收到：${mode}`)
+      }
+    }
+  }
   const channelIdFlagPresent = argv.includes('--channel-id')
   const channelIdRaw = readFlag(argv, '--channel-id')
   if (channelIdFlagPresent && (!channelIdRaw || channelIdRaw.trim().length === 0)) {
@@ -447,7 +594,10 @@ export function parseRound22Options(
     errors.push(`--price-output 需要非负数，收到：${priceOutput}`)
   }
   const authorized =
-    env.NIOMA_EVAL_REAL_AUTHORIZED === '1' && argv.includes('--authorized') && confirmBudgetCny > 0
+    mode === 'real-provider' &&
+    env.NIOMA_EVAL_REAL_AUTHORIZED === '1' &&
+    argv.includes('--authorized') &&
+    confirmBudgetCny > 0
   if (mode === 'real-provider') {
     if (env.NIOMA_EVAL_REAL_AUTHORIZED !== '1') {
       errors.push('真实模型调用需要明确授权：设置 NIOMA_EVAL_REAL_AUTHORIZED=1 并传 --authorized')
@@ -477,6 +627,8 @@ export function parseRound22Options(
     runRehearsal: argv.includes('--rehearsal'),
     mockScenario: readFlag(argv, '--mock-scenario') ?? 'basic',
     ...(modelRaw && modelRaw.trim() ? { model: modelRaw.trim() } : {}),
+    ...(budgetProfile ? { budgetProfile } : {}),
+    dryRunRequested,
     errors,
     taskErrors,
     tasksRequested: tasksFlagPresent,
@@ -495,12 +647,31 @@ export interface ReportTargetExtras {
   } | null
   taskSelection: { taskIds: string[]; source: string; repeats: number; plannedTasks: number }
   pricingProvenance: PricingProvenance | null
+  budgetProfile: {
+    id: A1BudgetProfileId
+    taskId: string
+    maxInputTokens: number
+    maxOutputTokens: number
+    maxTotalTokens: number
+    maxRequests: number
+    maxDurationMs: number
+    maxConcurrency: number
+    maxRetries: number
+    allowModelFallback: boolean
+    maxTotalCostCny: number
+    maxCostPerTaskCny: number
+    worstCaseCostCny: number
+  } | null
 }
 
 /** 从预检结果生成报告用的目标/任务选择/计费依据，保证报告与预检/执行使用同一结果。 */
 export function buildReportTargetExtras(preflight: PreflightReport): ReportTargetExtras {
   const target = preflight.target
   const endpoint = target ? resolveEvalEndpointBaseUrl(target) : null
+  const profileTask =
+    preflight.plan.budgetProfile === A1_64K_BUDGET_PROFILE_ID
+      ? preflight.plan.tasks.find((item) => item.taskId === A1_64K_BUDGET_PROFILE.taskId) ?? null
+      : null
   return {
     target: target
       ? {
@@ -519,6 +690,24 @@ export function buildReportTargetExtras(preflight: PreflightReport): ReportTarge
       plannedTasks: preflight.plan.plannedRuns,
     },
     pricingProvenance: preflight.pricingProvenance,
+    budgetProfile:
+      preflight.plan.budgetProfile === A1_64K_BUDGET_PROFILE_ID && profileTask
+        ? {
+            id: A1_64K_BUDGET_PROFILE_ID,
+            taskId: profileTask.taskId,
+            maxInputTokens: profileTask.maxInputTokens,
+            maxOutputTokens: profileTask.maxOutputTokens,
+            maxTotalTokens: profileTask.maxInputTokens + profileTask.maxOutputTokens,
+            maxRequests: preflight.plan.maxTotalRequests,
+            maxDurationMs: profileTask.maxDurationMs,
+            maxConcurrency: A1_64K_BUDGET_PROFILE.maxConcurrency,
+            maxRetries: A1_64K_BUDGET_PROFILE.maxRetries,
+            allowModelFallback: A1_64K_BUDGET_PROFILE.allowModelFallback,
+            maxTotalCostCny: preflight.plan.strictTotalCostCapCny,
+            maxCostPerTaskCny: profileTask.strictCostCapCny,
+            worstCaseCostCny: profileTask.worstCaseCostCny,
+          }
+        : null,
   }
 }
 
@@ -530,6 +719,7 @@ export function buildRealBudgetLimits(
   plan: FirstBatchPlan,
   options: Pick<Round22CliOptions, 'maxConcurrency' | 'maxRequests' | 'confirmBudgetCny'>,
 ): BudgetLimits {
+  const profile = plan.budgetProfile === A1_64K_BUDGET_PROFILE_ID ? A1_64K_BUDGET_PROFILE : null
   const maxTokensPerTaskByTask: Record<string, TokenLimits> = {}
   const maxCostPerTaskCnyByTask: Record<string, number> = {}
   const maxTaskDurationMsByTask: Record<string, number> = {}
@@ -544,7 +734,9 @@ export function buildRealBudgetLimits(
   }
   return {
     maxTasks: plan.plannedRuns,
-    maxRequests: options.maxRequests ?? plan.maxTotalRequests,
+    maxRequests: profile
+      ? Math.min(options.maxRequests ?? profile.maxRequests, profile.maxRequests)
+      : options.maxRequests ?? plan.maxTotalRequests,
     maxTokensPerTask: { input: 120_000, output: 20_000, total: 140_000 },
     maxTokensPerTaskByTask,
     maxTotalInputTokens: plan.totalMaxInputTokens,
@@ -555,8 +747,8 @@ export function buildRealBudgetLimits(
     maxCostPerTaskCny: DEFAULT_MAX_TASK_BUDGET_CNY,
     maxCostPerTaskCnyByTask,
     maxTotalCostCny: Math.min(options.confirmBudgetCny, plan.strictTotalCostCapCny),
-    maxRetries: 0,
-    maxConcurrency: options.maxConcurrency,
+    maxRetries: profile ? profile.maxRetries : 0,
+    maxConcurrency: profile ? profile.maxConcurrency : options.maxConcurrency,
     maxOutputTokensPerRequest: 4096,
     strictCostCap: true,
     pricing: plan.pricing,
@@ -568,6 +760,8 @@ export interface PreflightReport {
   mode: EvalMode
   dryRun: boolean
   realCallEnabled: boolean
+  /** 显式预算方案（未指定为 null）。 */
+  budgetProfile: A1BudgetProfileId | null
   checks: Array<{ id: string; passed: boolean; detail: string }>
   channel: ChannelInspection
   /** 统一的渠道 + 模型目标（解析失败为 null）。 */
@@ -611,12 +805,24 @@ export function buildPreflight(
     runRehearsal: options.runRehearsal,
     tasksRequested: options.tasksRequested,
   })
+  const profileRequested = options.budgetProfile === A1_64K_BUDGET_PROFILE_ID
+  const profileApplicable =
+    profileRequested &&
+    options.repeats === 1 &&
+    selection.source === 'explicit-tasks' &&
+    selection.tasks.length === 1 &&
+    selection.tasks[0]!.id === A1_64K_BUDGET_PROFILE.taskId
   const plan = buildFirstBatchPlan({
     repeats: options.repeats,
     pricing: options.pricing,
     tasks: selection.tasks,
     taskSource: selection.source,
-    applyA1OfflineCandidate: options.mode !== 'real-provider',
+    applyA1OfflineCandidate: profileApplicable
+      ? true
+      : profileRequested
+        ? false
+        : options.mode !== 'real-provider',
+    budgetProfile: profileRequested ? A1_64K_BUDGET_PROFILE_ID : null,
     ...(options.confirmBudgetCny > 0
       ? { strictTotalCostCapCny: Math.min(options.confirmBudgetCny, HARD_MAX_REAL_BUDGET_CNY) }
       : {}),
@@ -656,8 +862,54 @@ export function buildPreflight(
   const requestCapPassed =
     options.maxRequests === undefined || plan.tasks.length === 0 || options.maxRequests >= plan.totalEstimatedRequests
   const runtimeRetryEvidence = buildRuntimeRetryPreflightEvidence()
-  const budgetRetryLimit = buildRealBudgetLimits(plan, options).maxRetries
+  const effectiveBudgetLimits = buildRealBudgetLimits(plan, options)
+  const budgetRetryLimit = effectiveBudgetLimits.maxRetries
   const runtimeRetryPassed = runtimeRetryEvidence.ok && budgetRetryLimit === 0
+  const profileCheck = (() => {
+    if (!options.budgetProfile) {
+      return { passed: true, detail: '未指定预算方案（使用默认任务预算；--budget-profile 未启用）' }
+    }
+    const profile = A1_64K_BUDGET_PROFILE
+    const task = plan.tasks.find((item) => item.taskId === profile.taskId)
+    const taskTokens = effectiveBudgetLimits.maxTokensPerTaskByTask?.[profile.taskId]
+    const issues: string[] = []
+    if (plan.budgetProfile !== profile.id) issues.push(`计划未挂载预算方案 ${profile.id}`)
+    if (plan.taskSource !== 'explicit-tasks') issues.push(`任务范围来源=${plan.taskSource}（必须为显式 --tasks A1）`)
+    if (plan.tasks.length !== 1 || !task) issues.push('预算方案仅允许 A1 单任务')
+    if (plan.repeats !== 1) issues.push(`repeats=${plan.repeats}（必须为 1）`)
+    if (task) {
+      if (task.maxInputTokens !== profile.maxInputTokens) issues.push(`maxInputTokens=${task.maxInputTokens} ≠ ${profile.maxInputTokens}`)
+      if (task.maxOutputTokens !== profile.maxOutputTokens) issues.push(`maxOutputTokens=${task.maxOutputTokens} ≠ ${profile.maxOutputTokens}`)
+      if (task.maxInputTokens + task.maxOutputTokens !== profile.maxTotalTokens) issues.push(`maxTotalTokens≠${profile.maxTotalTokens}`)
+      if (task.maxDurationMs !== profile.maxDurationMs) issues.push(`maxDurationMs=${task.maxDurationMs} ≠ ${profile.maxDurationMs}`)
+      if (!(task.strictCostCapCny > 0 && task.strictCostCapCny <= profile.maxTotalCostCny)) {
+        issues.push(`单任务费用上限=${task.strictCostCapCny} 不在 (0, ${profile.maxTotalCostCny}] 内`)
+      }
+    }
+    if (plan.maxTotalRequests !== profile.maxRequests) issues.push(`maxRequests=${plan.maxTotalRequests} ≠ ${profile.maxRequests}`)
+    if (plan.maxTotalDurationMs !== profile.maxDurationMs) issues.push(`maxTotalDurationMs=${plan.maxTotalDurationMs} ≠ ${profile.maxDurationMs}`)
+    if (!(plan.strictTotalCostCapCny > 0 && plan.strictTotalCostCapCny <= profile.maxTotalCostCny)) {
+      issues.push(`总费用上限=${plan.strictTotalCostCapCny} 不在 (0, ${profile.maxTotalCostCny}] 内`)
+    }
+    if (!taskTokens || taskTokens.input !== profile.maxInputTokens || taskTokens.output !== profile.maxOutputTokens || taskTokens.total !== profile.maxTotalTokens) {
+      issues.push(`预算控制器 Token 上限=${JSON.stringify(taskTokens ?? null)} 与方案不一致`)
+    }
+    if (effectiveBudgetLimits.maxCostPerTaskCnyByTask?.[profile.taskId] !== task?.strictCostCapCny) {
+      issues.push('预算控制器单任务费用上限与计划不一致')
+    }
+    if (effectiveBudgetLimits.maxTaskDurationMsByTask?.[profile.taskId] !== profile.maxDurationMs) {
+      issues.push('预算控制器单任务时长上限与方案不一致')
+    }
+    if (effectiveBudgetLimits.maxConcurrency !== profile.maxConcurrency) issues.push(`并发=${effectiveBudgetLimits.maxConcurrency} ≠ ${profile.maxConcurrency}`)
+    if (effectiveBudgetLimits.maxRetries !== profile.maxRetries) issues.push(`重试=${effectiveBudgetLimits.maxRetries} ≠ ${profile.maxRetries}`)
+    return {
+      passed: issues.length === 0,
+      detail:
+        issues.length === 0
+          ? `预算方案=${profile.id}（A1 单任务）：input=${profile.maxInputTokens} output=${profile.maxOutputTokens} total=${profile.maxTotalTokens} requests=${profile.maxRequests} duration=${profile.maxDurationMs}ms concurrency=${profile.maxConcurrency} retries=${profile.maxRetries} modelFallback=${profile.allowModelFallback ? '允许' : '禁止'} 严格总费用上限=¥${plan.strictTotalCostCapCny} 单任务严格上限=¥${task?.strictCostCapCny}（统一费用上界计算 ¥${task?.worstCaseCostCny}）`
+          : `预算方案 ${profile.id} 校验失败：${issues.join('；')}`,
+    }
+  })()
   const checks: PreflightReport['checks'] = [
     {
       id: 'plan-structure',
@@ -732,6 +984,11 @@ export function buildPreflight(
       detail: `mode=${options.mode} authorized=${options.authorized}`,
     },
     {
+      id: 'budget-profile',
+      passed: profileCheck.passed,
+      detail: profileCheck.detail,
+    },
+    {
       id: 'cli-options',
       passed: options.errors.length === 0,
       detail: options.errors.join('；') || 'ok',
@@ -746,6 +1003,7 @@ export function buildPreflight(
     mode: options.mode,
     dryRun: options.mode === 'dry-run' || options.mode === 'preflight',
     realCallEnabled,
+    budgetProfile: plan.budgetProfile,
     checks,
     channel,
     target,
