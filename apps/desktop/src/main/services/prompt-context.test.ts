@@ -356,18 +356,18 @@ describe('buildSystemPreamble / buildTurnContext split', () => {
 
   // `#专家` 单轮引用：建议必须写成「仅供参考」，并明确实施仍由主 Agent 负责，
   // 否则模型会代入专家口吻、拒绝动手。
-  it('injects advisor advice without handing the role over', () => {
-    const preamble = buildSystemPreamble(
-      {
-        projectInstructions: '项目规则',
-        advisorAdvice: { expertName: '前端与交互专家', advice: '先确认列表有没有虚拟滚动' },
-      },
-      'agent',
-    )
-    expect(preamble).toContain('advisor-advice')
-    expect(preamble).toContain('前端与交互专家')
-    expect(preamble).toContain('先确认列表有没有虚拟滚动')
-    expect(preamble).toContain('你仍是负责实施的 Agent')
+  it('injects advisor advice without handing the role over（放在本轮上下文以保持系统提示前缀稳定）', () => {
+    const context = {
+      projectInstructions: '项目规则',
+      advisorAdvice: { expertName: '前端与交互专家', advice: '先确认列表有没有虚拟滚动' },
+    }
+    const block = buildContextBlock(context, 'agent')
+    expect(block).toContain('advisor-advice')
+    expect(block).toContain('前端与交互专家')
+    expect(block).toContain('先确认列表有没有虚拟滚动')
+    expect(block).toContain('你仍是负责实施的 Agent')
+    // 每轮都可能变化的顾问建议不进入系统提示，避免破坏缓存前缀。
+    expect(buildSystemPreamble(context, 'agent')).not.toContain('advisor-advice')
   })
 
   it('omits the advisor block when there is no advice', () => {

@@ -125,12 +125,14 @@ export function childSendBlockReason(session: {
 // ---------------------------------------------------------------------------
 
 /**
- * 所有子会话都隐藏的递归委派工具。
+ * 所有子会话都隐藏的递归委派工具与 ask_user。
  *
  * 宿主服务层已经拒绝「子会话再派发」（DELEGATION_DEPTH），这里只是把无法成功
  * 的工具定义从子会话工具集中移除以减少上下文成本；溯源校验不依赖这层隐藏。
+ * 子 Agent 提示明确要求「不要向用户提问」，因此同样隐藏无法按语义使用的
+ * ask_user，避免模型反复调用一个与提示矛盾的入口。
  */
-export const CHILD_DENIED_TOOLS: readonly string[] = ['delegate_agent', 'delegate_agents']
+export const CHILD_DENIED_TOOLS: readonly string[] = ['delegate_agent', 'delegate_agents', 'ask_user']
 
 /** 只读分析型子会话的允许工具：只读代码检索与必要状态读取，不含命令/写入/委派。 */
 const EXPLORE_TOOLS: readonly string[] = [

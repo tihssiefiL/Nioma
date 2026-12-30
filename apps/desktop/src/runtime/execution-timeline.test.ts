@@ -391,3 +391,34 @@ it('并行工具耗时合并并扣除交互等待，模型与工具不重复计�
     { kind: 'interaction', startedAt: 70, endedAt: 90 },
   ])).toEqual({ modelMs: 40, toolMs: 60, interactionMs: 20 })
 })
+
+describe('Round 24 运行时上下文组成观测', () => {
+  it('未开启请求正文记录时也记录脱敏 contextUsage，并在响应后补全 Provider 用量', () => {
+    const now = { value: 1_000 }
+    const { store, handle } = startStore(now)
+    const captured = handle.captureRequest(payload(), '', basis)
+    expect(captured).toBe(1)
+    handle.completeResponse(
+      {
+        text: '完成',
+        thinking: '',
+        toolCalls: [],
+        stopReason: 'stop',
+        usage: { input: 100, output: 10, cacheRead: 50, cacheWrite: 0, totalTokens: 160 },
+      },
+      1_300,
+    )
+    const detail = store.requestDetail({ sessionId: 's1', runId: 'r1', requestId: 1, view: 'meta' })!
+    const usage = detail.meta.contextUsage
+    expect(usage).toBeTruthy()
+    expect(usage!.totals.characters).toBeGreaterThan(0)
+    expect(usage!.entries.some((entry) => entry.source === 'long_term_memory')).toBe(true)
+    expect(usage!.entries.some((entry) => entry.source === 'tool_schema')).toBe(true)
+    expect(usage!.measurements.estimatedTokens).toBe('conservative-estimate')
+    expect(usage!.providerUsage.inputTokens).toBe(100)
+    expect(usage!.providerUsage.cacheReadTokens).toBe(50)
+    expect(usage!.measurements.providerInputTokens).toBe('provider-actual')
+    // 脱敏：诊断元数据不含提示词正文。
+    expect(JSON.stringify(usage)).not.toContain('记得测试')
+  })
+})

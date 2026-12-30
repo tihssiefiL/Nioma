@@ -32,6 +32,8 @@ export interface PromptAssemblyBasis {
   piSystemKnown?: boolean
   /** 来自 extension 的自定义系统段名称→内容。 */
   customSections?: Record<string, string>
+  /** 当前运行是主会话还是子 Agent 会话（用于多 Agent 协作上下文归因）。 */
+  agentRole?: 'main' | 'child'
 }
 
 const SENSITIVE_KEYS = new Set([

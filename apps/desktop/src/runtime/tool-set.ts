@@ -89,6 +89,11 @@ export function shouldRegisterBackgroundJobTools(shape: SessionToolShape): boole
   return !flags.general && !flags.toolsOff
 }
 
+/** 稳定的工具序：按名称排列，避免注册顺序变化破坏请求侧工具 Schema 前缀缓存。 */
+export function orderToolsStably<T extends { name: string }>(tools: readonly T[]): T[] {
+  return [...tools].sort((a, b) => a.name.localeCompare(b.name, 'en'))
+}
+
 function selectTools<T extends { name: string }>(
   tools: T[],
   policy: AgentToolPolicy | undefined,
@@ -141,10 +146,12 @@ export function buildSessionToolset<T extends { name: string }>(
     : raw
   const effective = flags.toolsOff
     ? []
-    : selectTools(
-        filtered,
-        withCommandAllowlistPolicy(policy.toolPolicy, policy.commandAllowlist),
-      ).map((tool) => applyToolModelCopy(tool))
+    : orderToolsStably(
+        selectTools(
+          filtered,
+          withCommandAllowlistPolicy(policy.toolPolicy, policy.commandAllowlist),
+        ).map((tool) => applyToolModelCopy(tool)),
+      )
 
   return { registered: raw, effective }
 }

@@ -42,6 +42,7 @@ import type {
   TurnStatus,
   Usage,
 } from '@nioma/protocol'
+import { computeContextUsage } from '../main/services/context-usage'
 import { PromptInspector } from './prompt-inspector'
 import { capText, prettyJson, redactSensitiveText, serializeRedacted } from './redact'
 import {
@@ -780,6 +781,16 @@ export class ExecutionTimelineStore {
         requestId: id,
         detail: { view: 'request', requestId: id },
       })
+      let contextUsage: ReturnType<typeof computeContextUsage> | undefined
+      try {
+        // Round 24：即使未开启请求正文记录，也计算脱敏的上下文组成（只有尺寸/来源标识）。
+        contextUsage = computeContextUsage(payload, basis, {
+          requestId: id,
+          agentRole: basis.agentRole ?? 'main',
+        })
+      } catch {
+        contextUsage = undefined
+      }
       const meta: TimelineRequestMeta = {
         id,
         provider: run.model.provider,
@@ -790,6 +801,7 @@ export class ExecutionTimelineStore {
         status: 'pending',
         params,
         ...(stored ? { payloadBytes: stored.bytes } : {}),
+        ...(contextUsage ? { contextUsage: contextUsage as TimelineRequestMeta['contextUsage'] } : {}),
         hasPayload,
         ...(hasPayload
           ? {}
@@ -953,6 +965,21 @@ export class ExecutionTimelineStore {
           ? output / (meta.generationMs / 1000)
           : null
       meta.usage = usage
+      if (meta.contextUsage && rawUsage) {
+        const inputTokens = input > 0 ? input : null
+        meta.contextUsage = {
+          ...meta.contextUsage,
+          providerUsage: {
+            inputTokens,
+            cacheReadTokens: cacheRead > 0 ? cacheRead : null,
+            cacheWriteTokens: cacheWrite > 0 ? cacheWrite : null,
+          },
+          measurements: {
+            ...meta.contextUsage.measurements,
+            providerInputTokens: inputTokens !== null ? 'provider-actual' : meta.contextUsage.measurements.providerInputTokens,
+          },
+        }
+      }
       const window = run.model.contextWindow ?? 0
       const contextTokens = totalTokens > 0 ? totalTokens : null
       meta.context = {

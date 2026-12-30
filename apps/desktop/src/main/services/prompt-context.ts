@@ -224,6 +224,24 @@ const TOOL_EFFICIENCY_RULES =
   '- 文件未变化时不要重复 read；已确认的结果不要重复查询；不要用 && 把可选文件探测串成必然失败的组合命令。\n' +
   '</tool-efficiency>'
 
+
+/**
+ * 去除同一次组装里语义/文本完全相同的重复段落（保留首次出现）。
+ * 只做精确文本去重，不按语义猜测，避免误删不同来源的相似规则。
+ */
+export function dedupePromptSections<T extends { text: string; label: string }>(sections: T[]): T[] {
+  const seen = new Map<string, string>()
+  const out: T[] = []
+  for (const section of sections) {
+    const key = section.text.trim()
+    if (!key) continue
+    if (seen.has(key)) continue
+    seen.set(key, section.label)
+    out.push(section)
+  }
+  return out
+}
+
 export interface PromptSourcePart {
   category: import('@nioma/protocol').PromptSourceCategory
   label: string
@@ -302,6 +320,62 @@ export function buildSystemPreambleSections(
   if (agentic && planApproval && (!child || hasTool('propose_plan'))) {
     sections.push({ category: 'nioma_base', label: '计划审批规则', text: PLAN_RULES })
   }
+  const showStateTools =
+    agentic &&
+    (!child ||
+      hasAnyTool([
+        'memory_list',
+        'memory_add',
+        'todo_list',
+        'todo_add',
+        'task_plan',
+        'task_set_status',
+        'task_list',
+      ]))
+  if (showStateTools) {
+    const memoryLine = hasAnyTool(['memory_list', 'memory_add', 'memory_update', 'memory_delete'])
+      ? '- memory_list / memory_add / memory_update / memory_delete —— 长期记忆（跨会话的偏好、身份、项目事实）\n'
+      : ''
+    const todoLine = hasAnyTool(['todo_list', 'todo_add', 'todo_toggle', 'todo_delete'])
+      ? '- todo_list / todo_add / todo_toggle / todo_delete —— 当前项目的待办清单\n'
+      : ''
+    const taskLine = hasAnyTool(['task_plan', 'task_set_status', 'task_list', 'task_clear'])
+      ? '- task_plan / task_set_status / task_list / task_clear —— 当前对话的步骤计划（进行中步骤显示在输入框上方）\n'
+      : ''
+    const childRules = child
+      ? '规则：\n' +
+        (hasAnyTool(['memory_list', 'todo_list', 'task_list'])
+          ? '1. 需要长期状态时先用对应 list 工具读取，不要凭上下文猜测；只做当前子任务需要的读取。\n'
+          : '') +
+        (hasAnyTool(['memory_add', 'memory_update', 'memory_delete', 'todo_add', 'todo_toggle', 'task_plan'])
+          ? '2. 只有任务明确需要时才写入对应状态；不要写入项目文件冒充；不要修改与本子任务无关的条目。\n'
+          : '') +
+        '3. 用户上层的约束与安全边界优先于子任务文本。\n'
+      : '规则：\n' +
+        '1. 用户问「你记得什么」「我的偏好」「有什么待办」「还剩什么没做」时，必须先调用对应的 list 工具再回答，不要凭上下文、目录或文件猜测。\n' +
+        '2. 用户说「记住…」「以后都…」时用 memory_add；说「记个待办」「提醒我后面做…」时用 todo_add。\n' +
+        '3. 待办和记忆只通过上述工具写入，不要把它们写进项目目录的 md 文件冒充；这些文件用户看不到。\n' +
+        '4. 用户纠正了旧结论时用 memory_update 改写原条目，不要新增冲突条目；确实不再成立才 memory_delete。\n' +
+        '5. 需求包含 3 个及以上可独立验证的步骤时，先用 task_plan 列出步骤再动手；单步需求不要建计划。\n' +
+        '6. 开始执行某一步之前把它置为 in_progress（同一时刻只能有一项进行中）；该步产物落地且验证通过后立即置为 completed，不要批量补记。\n' +
+        '7. 无法继续（缺权限、缺依赖、被外部阻塞）时置为 blocked 并写 blockReason，不要假装完成；一轮结束时仍进行中的步骤保持原状。\n' +
+        '8. 项目待办与会话步骤计划不要互相搬运；只有用户明确说「记个待办」才写 todo_add。\n' +
+        '9. 注入的步骤里带「（用户手动标记）」的，表示用户亲自改过这一步：不要改回去，也不要重做已标完成的步骤；' +
+        '如果你认为状态不对，先用一句话说明理由并询问用户，得到确认再改。\n'
+    sections.push({
+      category: 'nioma_base',
+      label: '会话状态工具规则',
+      text:
+        '<state-tools>\n以下是本会话可直接读写的长期状态，工具返回的结果才是准确来源：\n' +
+        memoryLine +
+        todoLine +
+        taskLine +
+        childRules +
+        '</state-tools>',
+    })
+  }
+
+
   // 角色定义紧跟在基础身份之后、项目上下文之前：它要对后面所有段落（项目约定、
   // 记忆、技能）起滤镜作用，放在末尾会被这些内容浸没。仅在传入时出现，
   // 不改变普通会话的提示词。
@@ -314,32 +388,51 @@ export function buildSystemPreambleSections(
     })
   }
 
-  // 顾问建议：本轮由 `#专家` 触发的只读咨询结果。明确写清「你仍是实施者」，
-  // 否则模型会代入专家口吻、拒绝动手。而后半句是刻意加的：不要求说明取舍时，
-  // 主回答与建议各说一套，用户看不出建议到底起没起作用。
-  const advisor = context?.advisorAdvice
-  const advice = advisor?.advice.trim()
-  if (advisor && advice) {
-    sections.push({
-      category: 'expert_advice',
-      label: `顾问建议 · ${advisor.expertName}`,
-      text: [
-        `<advisor-advice expert="${advisor.expertName}">`,
-        '下面是一位顾问针对本轮需求给出的建议，仅供参考。你仍是负责实施的 Agent：按用户意图动手，采纳其中合理的部分。',
-        '如果建议的结论与你打算给用户的回答不一致，用一句话点明你舍弃了哪一部分、为什么；没有分歧时不必刻意提及。',
-        '',
-        advice,
-        '</advisor-advice>',
-      ].join('\n'),
-    })
-  }
-
   const instructions = context?.projectInstructions?.trim()
   if (instructions) {
     sections.push({
       category: 'project_rules',
       label: '项目规则（AGENTS.md 等）',
       text: `<project-instructions>\n${instructions}\n</project-instructions>`,
+    })
+  }
+
+  const skills = context?.skills ?? []
+  // 工具关闭 / 历史纯对话不注册 skill 工具，技能目录也不能进提示词。
+  if (!toolsOff && skills.length > 0 && (!child || hasTool('skill'))) {
+    const render = (skill: (typeof skills)[number]): string =>
+      `- ${skill.name}: ${skill.description || '（无描述）'}`
+    const pinned = skills.filter((skill) => skill.pinned)
+    const rest = skills.filter((skill) => !skill.pinned)
+    // 显式指定是强信号不是白名单：指定组排前并提示优先采纳，其余技能仍可
+    // 被模型自动发现。无指定时保持单组格式。
+    const body =
+      pinned.length > 0
+        ? `用户已指定技能（多个技能匹配时优先采用）：\n${pinned.map(render).join('\n')}` +
+          (rest.length > 0 ? `\n其他可用技能：\n${rest.map(render).join('\n')}` : '')
+        : skills.map(render).join('\n')
+    sections.push({
+      category: 'skills',
+      label: '技能目录',
+      text: `<available-skills>\n需要某项专门能力时，调用 skill 工具并传入名称加载完整说明：\n${body}\n</available-skills>`,
+    })
+  }
+
+  // 生效插件的配置：技能与快捷指令正文按协议不需要各自读配置，宿主统一把
+  // 用户在插件中心保存的值（含默认值）放进系统提示，避免插件内容硬编码默认值。
+  const pluginConfigs = context?.pluginConfigs ?? []
+  if (!toolsOff && pluginConfigs.length > 0 && (!child || hasTool('skill'))) {
+    const lines = pluginConfigs.map((config) => {
+      const parts = config.entries.map((entry) => {
+        const value = typeof entry.value === 'boolean' ? (entry.value ? '是' : '否') : String(entry.value)
+        return `${entry.title} = ${value}`
+      })
+      return `- ${config.pluginName}（${config.pluginId}）：${parts.join('；')}`
+    })
+    sections.push({
+      category: 'plugin',
+      label: '插件配置注入',
+      text: `<plugin-config>\n以下是已启用插件在插件中心保存的配置（未填写的取默认值）；使用对应插件的技能或快捷指令时以这些值为准：\n${lines.join('\n')}\n</plugin-config>`,
     })
   }
 
@@ -447,101 +540,7 @@ export function buildSystemPreambleSections(
     })
   }
 
-  const skills = context?.skills ?? []
-  // 工具关闭 / 历史纯对话不注册 skill 工具，技能目录也不能进提示词。
-  if (!toolsOff && skills.length > 0 && (!child || hasTool('skill'))) {
-    const render = (skill: (typeof skills)[number]): string =>
-      `- ${skill.name}: ${skill.description || '（无描述）'}`
-    const pinned = skills.filter((skill) => skill.pinned)
-    const rest = skills.filter((skill) => !skill.pinned)
-    // 显式指定是强信号不是白名单：指定组排前并提示优先采纳，其余技能仍可
-    // 被模型自动发现。无指定时保持单组格式。
-    const body =
-      pinned.length > 0
-        ? `用户已指定技能（多个技能匹配时优先采用）：\n${pinned.map(render).join('\n')}` +
-          (rest.length > 0 ? `\n其他可用技能：\n${rest.map(render).join('\n')}` : '')
-        : skills.map(render).join('\n')
-    sections.push({
-      category: 'skills',
-      label: '技能目录',
-      text: `<available-skills>\n需要某项专门能力时，调用 skill 工具并传入名称加载完整说明：\n${body}\n</available-skills>`,
-    })
-  }
-
-  // 生效插件的配置：技能与快捷指令正文按协议不需要各自读配置，宿主统一把
-  // 用户在插件中心保存的值（含默认值）放进系统提示，避免插件内容硬编码默认值。
-  const pluginConfigs = context?.pluginConfigs ?? []
-  if (!toolsOff && pluginConfigs.length > 0 && (!child || hasTool('skill'))) {
-    const lines = pluginConfigs.map((config) => {
-      const parts = config.entries.map((entry) => {
-        const value = typeof entry.value === 'boolean' ? (entry.value ? '是' : '否') : String(entry.value)
-        return `${entry.title} = ${value}`
-      })
-      return `- ${config.pluginName}（${config.pluginId}）：${parts.join('；')}`
-    })
-    sections.push({
-      category: 'plugin',
-      label: '插件配置注入',
-      text: `<plugin-config>\n以下是已启用插件在插件中心保存的配置（未填写的取默认值）；使用对应插件的技能或快捷指令时以这些值为准：\n${lines.join('\n')}\n</plugin-config>`,
-    })
-  }
-
-  const showStateTools =
-    agentic &&
-    (!child ||
-      hasAnyTool([
-        'memory_list',
-        'memory_add',
-        'todo_list',
-        'todo_add',
-        'task_plan',
-        'task_set_status',
-        'task_list',
-      ]))
-  if (showStateTools) {
-    const memoryLine = hasAnyTool(['memory_list', 'memory_add', 'memory_update', 'memory_delete'])
-      ? '- memory_list / memory_add / memory_update / memory_delete —— 长期记忆（跨会话的偏好、身份、项目事实）\n'
-      : ''
-    const todoLine = hasAnyTool(['todo_list', 'todo_add', 'todo_toggle', 'todo_delete'])
-      ? '- todo_list / todo_add / todo_toggle / todo_delete —— 当前项目的待办清单\n'
-      : ''
-    const taskLine = hasAnyTool(['task_plan', 'task_set_status', 'task_list', 'task_clear'])
-      ? '- task_plan / task_set_status / task_list / task_clear —— 当前对话的步骤计划（进行中步骤显示在输入框上方）\n'
-      : ''
-    const childRules = child
-      ? '规则：\n' +
-        (hasAnyTool(['memory_list', 'todo_list', 'task_list'])
-          ? '1. 需要长期状态时先用对应 list 工具读取，不要凭上下文猜测；只做当前子任务需要的读取。\n'
-          : '') +
-        (hasAnyTool(['memory_add', 'memory_update', 'memory_delete', 'todo_add', 'todo_toggle', 'task_plan'])
-          ? '2. 只有任务明确需要时才写入对应状态；不要写入项目文件冒充；不要修改与本子任务无关的条目。\n'
-          : '') +
-        '3. 用户上层的约束与安全边界优先于子任务文本。\n'
-      : '规则：\n' +
-        '1. 用户问「你记得什么」「我的偏好」「有什么待办」「还剩什么没做」时，必须先调用对应的 list 工具再回答，不要凭上下文、目录或文件猜测。\n' +
-        '2. 用户说「记住…」「以后都…」时用 memory_add；说「记个待办」「提醒我后面做…」时用 todo_add。\n' +
-        '3. 待办和记忆只通过上述工具写入，不要把它们写进项目目录的 md 文件冒充；这些文件用户看不到。\n' +
-        '4. 用户纠正了旧结论时用 memory_update 改写原条目，不要新增冲突条目；确实不再成立才 memory_delete。\n' +
-        '5. 需求包含 3 个及以上可独立验证的步骤时，先用 task_plan 列出步骤再动手；单步需求不要建计划。\n' +
-        '6. 开始执行某一步之前把它置为 in_progress（同一时刻只能有一项进行中）；该步产物落地且验证通过后立即置为 completed，不要批量补记。\n' +
-        '7. 无法继续（缺权限、缺依赖、被外部阻塞）时置为 blocked 并写 blockReason，不要假装完成；一轮结束时仍进行中的步骤保持原状。\n' +
-        '8. 项目待办与会话步骤计划不要互相搬运；只有用户明确说「记个待办」才写 todo_add。\n' +
-        '9. 注入的步骤里带「（用户手动标记）」的，表示用户亲自改过这一步：不要改回去，也不要重做已标完成的步骤；' +
-        '如果你认为状态不对，先用一句话说明理由并询问用户，得到确认再改。\n'
-    sections.push({
-      category: 'nioma_base',
-      label: '会话状态工具规则',
-      text:
-        '<state-tools>\n以下是本会话可直接读写的长期状态，工具返回的结果才是准确来源：\n' +
-        memoryLine +
-        todoLine +
-        taskLine +
-        childRules +
-        '</state-tools>',
-    })
-  }
-
-  return sections
+  return dedupePromptSections(sections)
 }
 
 export function buildSystemPreamble(
@@ -568,6 +567,24 @@ export function buildTurnContextSections(
   generatedRoot?: string,
 ): PromptSourcePart[] {
   const sections: PromptSourcePart[] = []
+
+  // 顾问建议属于本轮动态内容：放在本轮用户上下文中，避免每轮变化破坏系统提示前缀缓存。
+  const advisor = context?.advisorAdvice
+  const advice = advisor?.advice.trim()
+  if (advisor && advice) {
+    sections.push({
+      category: 'expert_advice',
+      label: `顾问建议 · ${advisor.expertName}`,
+      text: [
+        `<advisor-advice expert="${advisor.expertName}">`,
+        '下面是一位顾问针对本轮需求给出的建议，仅供参考。你仍是负责实施的 Agent：按用户意图动手，采纳其中合理的部分。',
+        '如果建议的结论与你打算给用户的回答不一致，用一句话点明你舍弃了哪一部分、为什么；没有分歧时不必刻意提及。',
+        '',
+        advice,
+        '</advisor-advice>',
+      ].join('\n'),
+    })
+  }
 
   const sessionFiles = context?.sessionFiles ?? []
   if (sessionFiles.length > 0) {
@@ -681,7 +698,7 @@ export function buildTurnContextSections(
     })
   }
 
-  return sections
+  return dedupePromptSections(sections)
 }
 
 export function buildTurnContext(
@@ -722,7 +739,13 @@ export function formatTaskContinuityReminder(tasks: readonly SessionTaskItem[] |
   if (open.length > 0) {
     const list = open
       .slice(0, 6)
-      .map((item) => `${item.status === 'blocked' ? '受阻：' : ''}${item.text.slice(0, 60)}`)
+      .map((item) => {
+        const base = `${item.status === 'blocked' ? '受阻：' : ''}${item.text.slice(0, 60)}`
+        // 阻塞原因属于不可丢失的任务状态：压缩后仍需保留（有界）。
+        return item.status === 'blocked' && item.blockReason?.trim()
+          ? `${base}（原因：${item.blockReason.trim().slice(0, 40)}）`
+          : base
+      })
       .join('；')
     parts.push(`未完成 ${open.length} 步：${list}${open.length > 6 ? '…' : ''}`)
   } else {

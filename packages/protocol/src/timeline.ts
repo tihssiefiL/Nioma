@@ -140,6 +140,56 @@ export interface TimelineRequestResponse {
   usage?: unknown
 }
 
+/** Round 24：脱敏的上下文来源用量（只含尺寸与来源标识，不含正文）。 */
+export interface TimelineContextUsageEntry {
+  source: string
+  sourceId: string
+  label: string
+  characters: number
+  utf8Bytes: number
+  estimatedTokens: number
+  characterMeasurement: 'exact-from-request-body'
+  tokenMeasurement: 'conservative-estimate'
+  stablePrefix: boolean
+  compressible: boolean
+  mustKeep: boolean
+  duplicateInjection: boolean
+  duplicateInjectionCount: number
+  duplicateInjectionCharacters: number
+  duplicateOf?: string
+}
+
+export interface TimelineContextUsage {
+  schemaVersion: 1
+  requestId?: number
+  agentRole: 'main' | 'child'
+  entries: TimelineContextUsageEntry[]
+  totals: { characters: number; utf8Bytes: number; estimatedTokens: number }
+  measurements: {
+    characters: string
+    utf8Bytes: string
+    estimatedTokens: string
+    providerInputTokens: string
+    localTokenizer: string
+    note: string
+  }
+  providerUsage: {
+    inputTokens: number | null
+    cacheReadTokens: number | null
+    cacheWriteTokens: number | null
+  }
+  stablePrefix: { characters: number; estimatedTokens: number; entryIds: string[] }
+  duplicates: {
+    count: number
+    characters: number
+    estimatedTokens: number
+    items: Array<{ sourceId: string; duplicateOf: string; characters: number; estimatedTokens: number }>
+  }
+  unclassifiedCharacters: number
+  notObserved: string[]
+  redaction: { contentStored: false }
+}
+
 export interface TimelineRequestMeta {
   id: number
   provider: string
@@ -165,6 +215,8 @@ export interface TimelineRequestMeta {
   error?: string
   attempts: TimelineRequestAttempt[]
   responseSummary?: string
+  /** Round 24：本次请求的脱敏上下文组成观测（即使未开启请求正文记录也会计算）。 */
+  contextUsage?: TimelineContextUsage
 }
 
 export type TimelineRequestView = 'meta' | 'messages' | 'tools' | 'params' | 'response' | 'raw' | 'sources'

@@ -604,6 +604,8 @@ async function createContextLoader(
   /** 通用助手：不加载 cwd 向上的 AGENTS.md/CLAUDE.md 与 Pi 自带技能发现。 */
   isolate = false,
   inspect?: ExtensionFactory,
+  /** Nioma 已注入的 NIOMA.md 原文：与 AGENTS.md 内容完全相同时不重复注入。 */
+  niomaProjectInstructions = '',
 ) {
   const agentDir = pi.getAgentDir()
   const settingsManager = pi.SettingsManager.create(cwd, agentDir)
@@ -622,6 +624,7 @@ async function createContextLoader(
   }
 
   if (inspect) extensionFactories.push(inspect)
+  const normalizedInstructions = niomaProjectInstructions.trim()
   const resourceLoader = new pi.DefaultResourceLoader({
     cwd,
     agentDir,
@@ -631,6 +634,24 @@ async function createContextLoader(
     // AGENTS.md / CLAUDE.md，也不该让 Pi 自己发现 skills：技能目录由宿主
     // 按 scope 显式给（空的就不给）。
     ...(isolate ? { noContextFiles: true, noSkills: true } : {}),
+    // Round 24：项目规则去重——完全相同的上下文文件只注入一次；内容与 Nioma
+    // 已注入的 NIOMA.md 完全相同时不再由 Pi 重复注入（保留第一条路径说明）。
+    ...(isolate
+      ? {}
+      : {
+          agentsFilesOverride: (base: { agentsFiles: Array<{ path: string; content: string }> }) => {
+            const seen = new Set<string>()
+            const agentsFiles = base.agentsFiles.filter((file) => {
+              const content = file.content.trim()
+              if (!content) return false
+              if (normalizedInstructions && content === normalizedInstructions) return false
+              if (seen.has(content)) return false
+              seen.add(content)
+              return true
+            })
+            return { agentsFiles }
+          },
+        }),
     ...(extensionFactories.length > 0 ? { extensionFactories } : {}),
   })
   await resourceLoader.reload()
@@ -977,6 +998,7 @@ async function runAgent(
     preambleParts: [],
     turnParts,
     piSystemKnown: false,
+    agentRole: options.promptProfile === 'child' ? 'child' : 'main',
   }
 
   // 通用助手（未绑定项目）与「工具关闭」都在这里定型：注册哪些工具、提示词
@@ -1863,6 +1885,7 @@ async function runAgent(
           }
         })
       },
+      options.context?.projectInstructions ?? '',
     )
     timeline?.contextBuilt({
       toolNames: effectiveTools.map(tool => tool.name),
@@ -1945,7 +1968,7 @@ async function runAgent(
               // `mcp__` entries make Pi filter MCP tools by this allowlist, so
               // only the chosen servers' tools are reachable (auto mode adds
               // `tool_search`, which loads deferred tools on demand).
-              mcp.toolEntries,
+              [...mcp.toolEntries].sort((a, b) => a.localeCompare(b, 'en')),
             ),
       customTools,
     })

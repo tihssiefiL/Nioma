@@ -180,28 +180,24 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
     },
   },
   memory_list: {
-    description:
-      '读取当前会话可见的长期记忆（全局、本会话及适用的项目条目）。用户问“你记得什么”“我的偏好”“之前说过的约定”时必须先调用本工具再回答，不要凭猜测作答。',
+    description: '读取当前会话可见的长期记忆（全局、本会话及适用的项目条目）；调用规则见系统 <state-tools>。',
   },
   memory_add: {
     description:
       '记录一条长期记忆（用户偏好、身份或会影响后续协作的项目事实）。只记用户明确表达过或已确认的稳定信息；不记一次性任务细节、临时状态或未经验证的推测。写入范围由当前会话可信绑定与本轮用户明确限定决定：用户说「仅本会话」「仅本轮」时不要写成项目或全局记忆；同一内容已存在会返回「已经存在」，不要重复写入。写入后在记忆面板可见并可被用户修改。',
   },
   memory_update: {
-    description:
-      '修改一条已有记忆的文本。先用 memory_list 取得 id；用户纠正了旧结论时改写原条目，不要新增相互冲突的记忆。',
+    description: '修改一条已有记忆的文本。先用 memory_list 取得 id；规则见系统 <state-tools>。',
   },
   memory_delete: {
     description:
       '删除一条记忆（不可恢复）。只在用户明确要求忘记、或该记忆已被证明错误时使用；删除前先用 memory_list 取到 id。',
   },
   todo_list: {
-    description:
-      '读取当前项目待办清单。用户问「有什么待办」「还剩什么没做」时必须先调用，不要猜测。',
+    description: '读取当前项目待办清单；调用规则见系统 <state-tools>。',
   },
   todo_add: {
-    description:
-      '往当前项目待办加一条。用户说“记个待办”“提醒我后面做 X”“把这几步列一下”时使用；一条待办只描述一件事，完成后同步用 todo_toggle 勾选。',
+    description: '往当前项目待办加一条；一条待办只描述一件事，完成后同步用 todo_toggle 勾选。触发规则见系统 <state-tools>。',
   },
   todo_toggle: {
     description:
@@ -212,8 +208,7 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
       '删除一条待办（不可恢复）。只在用户明确要求删掉或该条目已不再有效时使用；只是完成了请用 todo_toggle 勾选，不要删除。',
   },
   task_plan: {
-    description:
-      '建立当前对话步骤计划（覆盖旧计划）。3 个以上可独立验证步骤用；单步/问答不建。首步自动进行中。',
+    description: '建立当前对话步骤计划（覆盖旧计划）；首步自动进行中。触发规则见系统 <state-tools>。',
   },
   task_set_status: {
     description:
