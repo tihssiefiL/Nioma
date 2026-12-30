@@ -41,7 +41,7 @@ export function createPresentTool(
     label: '声明交付物',
     // System <deliverables> already states when/how to call present; keep the
     // tool description short to avoid duplicating the same rules in every turn.
-    description: '声明本次交付的文件与一句话说明；宿主会与实际改动对账（规则见系统 <deliverables>）。',
+    description: '显式声明本次交付的文件与一句话说明；宿主会自动记录真实改动并对账（规则见系统 <deliverables>）。',
     promptSnippet: 'present(items) — 声明交付物',
     parameters: Type.Object({
       items: Type.Array(
@@ -87,7 +87,7 @@ function normalizeItems(params: unknown): TurnDeliverable[] {
     const path = typeof item.path === 'string' ? item.path.trim().slice(0, MAX_PATH_CHARS) : ''
     if (!path) continue
     const note = typeof item.note === 'string' ? item.note.trim().slice(0, MAX_NOTE_CHARS) : ''
-    byPath.set(path, { path, note })
+    byPath.set(path, { path, note, source: 'model' })
     if (byPath.size >= MAX_DELIVERABLES) break
   }
   return [...byPath.values()]

@@ -214,6 +214,21 @@ export function parseSessionEvents(content: string, sessionId: string): ParsedSe
           return typeof path === 'string' ? path : ''
         })
         .filter((path) => path.length > 0)
+      const rawDeliverables = Array.isArray(event.deliverables) ? event.deliverables : []
+      const deliverables = rawDeliverables
+        .map((item) => {
+          if (!item || typeof item !== 'object') return null
+          const record = item as { path?: unknown; note?: unknown; source?: unknown }
+          if (typeof record.path !== 'string' || !record.path.trim()) return null
+          return {
+            path: record.path.trim(),
+            ...(typeof record.note === 'string' ? { note: record.note } : {}),
+            ...(record.source === 'host' || record.source === 'model'
+              ? { source: record.source }
+              : {}),
+          }
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null)
       const rawUsage = event.usage as
         | { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown }
         | undefined
@@ -235,6 +250,7 @@ export function parseSessionEvents(content: string, sessionId: string): ParsedSe
         status: typeof event.status === 'string' ? event.status : 'unknown',
         steps,
         changedPaths,
+        ...(deliverables.length > 0 ? { deliverables } : {}),
         usage,
         startedAt,
         finishedAt,

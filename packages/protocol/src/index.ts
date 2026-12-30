@@ -262,11 +262,20 @@ export type {
   SessionScope,
   SessionToolMode,
 } from './project'
-export { checkDeliverables, MAX_DELIVERABLES, normalizeDeliverablePath } from './deliverable'
+export {
+  checkDeliverables,
+  deriveHostDeliverables,
+  mergeDeliverables,
+  MAX_DELIVERABLES,
+  normalizeDeliverablePath,
+} from './deliverable'
 export type {
   DeliverableCheck,
   DeliverableReport,
+  DeliverableSource,
   DeliverableStatus,
+  HostDeliverableChange,
+  HostDeliverableOptions,
   TurnDeliverable,
 } from './deliverable'
 export type {

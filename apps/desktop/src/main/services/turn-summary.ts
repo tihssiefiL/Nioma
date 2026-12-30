@@ -64,9 +64,19 @@ export function collectFinalText(
 ): string | undefined {
   for (let i = messages.length - 1; i >= fromIndex; i--) {
     const message = messages[i] as
-      | { role?: string; stopReason?: string; content?: Array<{ type?: string; text?: string }> }
+      | {
+          role?: string
+          stopReason?: string
+          content?: Array<{ type?: string; text?: string }>
+        }
       | undefined
     if (!message || message.role !== 'assistant' || !Array.isArray(message.content)) continue
+    // 工具调用前的说明不是最终答复：stopReason=toolUse 或带 toolCall 块的 assistant
+    // 消息只是中间过程，不能拿来当本轮回复（真实 A1 中 present 前的文本曾因此被误判）。
+    const hasToolCall = message.content.some(
+      (block) => block?.type === 'toolCall' || block?.type === 'tool_use',
+    )
+    if (message.stopReason === 'toolUse' || hasToolCall) continue
     const hasText = message.content.some(
       (block) => block?.type === 'text' && (block.text ?? '').trim() !== '',
     )

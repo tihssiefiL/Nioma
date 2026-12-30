@@ -12,6 +12,8 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { buildRealToolSet } from '../../real-tools'
 import { computeWorstCaseRequestCostCny } from '../round22/pricing'
+import { computeAgentExecutionDimensions } from '../round22/execution-dimensions'
+import type { FinalAssistantEvidence } from '../round22/types'
 
 export interface BaselineTraceInput {
   taskId: string
@@ -38,6 +40,7 @@ export interface BaselineTraceInput {
   failureClassification?: string
   score?: number
   finalText?: string
+  lastAssistant?: FinalAssistantEvidence
 }
 
 export interface ComparisonScenario {
@@ -102,7 +105,11 @@ export function loadRealBaseline(rawDir: string): BaselineTraceInput {
       finalText?: string
       toolCalls?: Array<{ name: string; status?: string; input?: unknown; output?: string }>
       usage?: Array<{ inputTokens: number; outputTokens: number; cacheReadTokens: number; costCny?: number; budgetSettlementCny?: number }>
-      requestDiagnostics?: Array<{ outcome?: string }>
+      requestDiagnostics?: Array<{
+        outcome?: string
+        finishReason?: string
+        toolCallNames?: string[]
+      }>
       budgetStopCode?: string | null
     }
   }
@@ -138,6 +145,29 @@ export function loadRealBaseline(rawDir: string): BaselineTraceInput {
   const rejectedCount = requestDiagnostics.filter(
     (item) => item.outcome === 'rejected-before-upstream',
   ).length
+  const lastDiagnostic = requestDiagnostics[requestDiagnostics.length - 1]
+  const upstreamDiagnostic = [...requestDiagnostics]
+    .reverse()
+    .find((item) => item.finishReason !== undefined || item.outcome === 'completed')
+  const finishReason = upstreamDiagnostic?.finishReason
+  const normalizedFinish = (finishReason ?? '').toLowerCase()
+  const hasToolCalls =
+    (upstreamDiagnostic?.toolCallNames?.length ?? 0) > 0 ||
+    normalizedFinish === 'tool_calls' ||
+    normalizedFinish === 'tool_use'
+  const lastAssistant: FinalAssistantEvidence | undefined =
+    requestDiagnostics.length > 0
+      ? {
+          ...(finishReason ? { finishReason } : {}),
+          hasToolCalls,
+          hasText: Boolean(task.evidenceSummary.finalText?.trim()),
+          outcome:
+            lastDiagnostic?.outcome === 'rejected-before-upstream'
+              ? 'rejected-before-upstream'
+              : (lastDiagnostic?.outcome ?? upstreamDiagnostic?.outcome ?? 'unknown'),
+          isFinalAnswer: false,
+        }
+      : undefined
   return {
     taskId: 'A1',
     plan: {
@@ -162,6 +192,7 @@ export function loadRealBaseline(rawDir: string): BaselineTraceInput {
       : {}),
     ...(task.evaluation.score !== undefined ? { score: task.evaluation.score } : {}),
     ...(task.evidenceSummary.finalText ? { finalText: task.evidenceSummary.finalText } : {}),
+    ...(lastAssistant ? { lastAssistant } : {}),
   }
 }
 
@@ -184,8 +215,19 @@ function projectedLocalCostCny(input: { inputTokens: number; cacheReadTokens: nu
 
 export function buildOfflineComparison(baseline: BaselineTraceInput): OfflineComparisonResult {
   const baselineInvalidPlans = baseline.toolCalls.filter(isInvalidPlanCall).length
-  const baselineFunctionalPassed =
-    baseline.checks.length > 0 && baseline.checks.every((check) => check.passed)
+  const baselineBudgetAborted =
+    baseline.status === 'blocked' || baseline.failureClassification === 'budget-aborted'
+  const baselineDimensions = computeAgentExecutionDimensions({
+    evidence: {
+      toolCalls: baseline.toolCalls,
+      finalText: baseline.finalText ?? '',
+      runtimeStatus: baselineBudgetAborted ? 'budget-exhausted' : 'completed',
+      ...(baselineBudgetAborted ? { budgetStopped: true } : {}),
+      ...(baseline.lastAssistant ? { lastAssistant: baseline.lastAssistant } : {}),
+    },
+    checks: baseline.checks,
+  })
+  const baselineFunctionalPassed = baselineDimensions.functionalAcceptancePassed
   const baselineToolCalls = baseline.toolCalls.length
   const baselineScenario: ComparisonScenario = {
     id: 'original-5req-64k',
@@ -211,8 +253,8 @@ export function buildOfflineComparison(baseline: BaselineTraceInput): OfflineCom
     },
     completion: {
       functionalAcceptancePassed: baselineFunctionalPassed,
-      agentSelfVerified: false,
-      agentFinalAnswerCompleted: (baseline.finalText ?? '').trim().length > 0,
+      agentSelfVerified: baselineDimensions.agentSelfVerified,
+      agentFinalAnswerCompleted: baselineDimensions.agentFinalAnswerCompleted,
       overallStatus: baseline.status,
     },
     cost: {

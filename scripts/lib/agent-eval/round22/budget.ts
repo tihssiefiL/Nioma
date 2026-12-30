@@ -274,6 +274,8 @@ export interface BudgetSnapshot {
       inFlightInputTokens: number
       inFlightOutputTokens: number
       inFlightCostCny: number
+      /** 当前任务已运行的墙钟毫秒（任务启动后累计）。 */
+      elapsedMs: number
       stopped?: string
     }
   >
@@ -1750,6 +1752,7 @@ export class BudgetController {
         taskActiveOutput += reservation.estimatedOutputTokens
         taskActiveCost += reservation.reservedCostCny ?? 0
       }
+      const taskStartedAt = this.taskStartedAt.get(taskId)
       taskUsage[taskId] = {
         requests: this.taskRequests.get(taskId) ?? 0,
         inputTokens: usage.input,
@@ -1759,6 +1762,8 @@ export class BudgetController {
         inFlightInputTokens: taskActiveInput,
         inFlightOutputTokens: taskActiveOutput,
         inFlightCostCny: Math.round(taskActiveCost * 1_000_000) / 1_000_000,
+        elapsedMs:
+          taskStartedAt === undefined ? 0 : Math.max(0, this.now() - taskStartedAt),
         ...(stopReason ? { stopped: stopReason } : {}),
       }
     }

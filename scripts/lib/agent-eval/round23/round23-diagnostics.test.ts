@@ -216,7 +216,7 @@ describe('Round 23 诊断口径一致性', () => {
       },
       checks: [{ id: 'A1-core', passed: true }],
     })
-    expect(a1).toEqual({
+    expect(a1).toMatchObject({
       functionalAcceptancePassed: true,
       agentSelfVerified: false,
       agentFinalAnswerCompleted: false,
@@ -232,7 +232,7 @@ describe('Round 23 诊断口径一致性', () => {
       },
       checks: [{ id: 'A1-core', passed: true }],
     })
-    expect(verified).toEqual({
+    expect(verified).toMatchObject({
       functionalAcceptancePassed: true,
       agentSelfVerified: true,
       agentFinalAnswerCompleted: true,

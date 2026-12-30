@@ -43,5 +43,37 @@ export function buildTurnBudgetEnv(input: {
     env[TURN_BUDGET_ENV.maxOutputTokens] = remaining(limits.maxTotalOutputTokens - used)
   }
 
+  const baseTaskId = input.taskId.includes('#') ? input.taskId.slice(0, input.taskId.indexOf('#')) : input.taskId
+  const configuredCost =
+    limits.maxCostPerTaskCnyByTask?.[input.taskId] ??
+    limits.maxCostPerTaskCnyByTask?.[baseTaskId] ??
+    (typeof limits.maxCostPerTaskCny === 'number'
+      ? limits.maxCostPerTaskCny
+      : limits.maxCostPerTaskCny?.[input.taskId] ?? limits.maxCostPerTaskCny?.[baseTaskId])
+  if (configuredCost !== undefined) {
+    const used =
+      (taskUsage?.effectiveCostCny ?? 0) + (taskUsage?.inFlightCostCny ?? 0)
+    env[TURN_BUDGET_ENV.maxCostCny] = String(
+      Math.max(0, Math.round((configuredCost - used) * 1_000_000) / 1_000_000),
+    )
+  } else if (limits.maxTotalCostCny !== undefined) {
+    const used = snapshot.usage.effectiveCostCny + snapshot.inFlight.reservedCostCny
+    env[TURN_BUDGET_ENV.maxCostCny] = String(
+      Math.max(0, Math.round((limits.maxTotalCostCny - used) * 1_000_000) / 1_000_000),
+    )
+  }
+
+  const configuredDuration =
+    limits.maxTaskDurationMsByTask?.[input.taskId] ??
+    limits.maxTaskDurationMsByTask?.[baseTaskId] ??
+    limits.maxTaskDurationMs
+  if (configuredDuration !== undefined) {
+    env[TURN_BUDGET_ENV.maxDurationMs] = remaining(
+      configuredDuration - (taskUsage?.elapsedMs ?? 0),
+    )
+  } else if (limits.maxDurationMs !== undefined) {
+    env[TURN_BUDGET_ENV.maxDurationMs] = remaining(limits.maxDurationMs - snapshot.elapsedMs)
+  }
+
   return env
 }

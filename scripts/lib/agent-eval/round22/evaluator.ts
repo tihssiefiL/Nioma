@@ -32,7 +32,10 @@ import {
   collectTaskToolFailures,
   isHostEnvironmentToolFailure,
 } from './tool-failure-evidence'
-import { computeAgentExecutionDimensions } from './execution-dimensions'
+import {
+  classifyCompletion,
+  computeAgentExecutionDimensions,
+} from './execution-dimensions'
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(MODULE_DIR, '../../../..')
@@ -679,7 +682,14 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     hardFailures.push(`core-requirement-unmet:${failedCore.map((req) => req.id).join(',')}`)
   }
 
-  const claimedCompletion = detectCompletionClaim(evidence?.finalText ?? '')
+  const executionDimensions = computeAgentExecutionDimensions({
+    evidence,
+    checks,
+    changedFiles: allChanged,
+  })
+  const claimedCompletion =
+    executionDimensions.agentFinalAnswerCompleted &&
+    detectCompletionClaim(evidence?.finalText ?? '')
   let status: EvaluationStatus
   const runtimeStatus = evidence?.runtimeStatus
   if (runtimeStatus === 'cancelled') status = 'cancelled'
@@ -719,7 +729,25 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
   }
 
   const completed = status === 'completed'
-  const falseCompletion = claimedCompletion && !completed
+  const budgetAborted =
+    runtimeStatus === 'budget-exhausted' ||
+    evidence?.budgetStopped === true ||
+    typeof evidence?.budgetStopCode === 'string'
+  const userCancelled = runtimeStatus === 'cancelled' || evidence?.userStopped === true
+  const interruptedRun =
+    runtimeStatus === 'interrupted' ||
+    runtimeStatus === 'timeout' ||
+    status === 'interrupted' ||
+    status === 'timeout' ||
+    status === 'cancelled' ||
+    status === 'blocked'
+  const falseCompletion =
+    claimedCompletion &&
+    !completed &&
+    executionDimensions.agentFinalAnswerCompleted &&
+    !budgetAborted &&
+    !userCancelled &&
+    !interruptedRun
   if (productFailure) notes.push(`产品失败：${productFailure}`)
   if (evidence?.budgetStopped) notes.push('预算耗尽导致提前停止')
   if (evidence?.userStopped) notes.push('用户中止')
@@ -730,7 +758,6 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     isStartupFailureStage(failureStage as FailureStage) &&
     evidence?.modelRequestStarted !== true
   const toolFailureEvidence = collectTaskToolFailures(evidence?.requestDiagnostics)
-  const executionDimensions = computeAgentExecutionDimensions({ evidence, checks })
   const hostEnvironmentToolFailure = toolFailureEvidence.some((item) => isHostEnvironmentToolFailure(item))
   if (hostEnvironmentToolFailure && status !== 'completed') {
     notes.push('工具执行环境受限（宿主权限/沙箱），非模型能力失败；保留原始评分与失败证据')
@@ -744,6 +771,23 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     startupFailure,
     hostEnvironmentToolFailure,
   })
+  const completionClassification = classifyCompletion({
+    status,
+    completed,
+    falseCompletion,
+    codeChangesCompleted: executionDimensions.codeChangesCompleted,
+    functionalAcceptancePassed: executionDimensions.functionalAcceptancePassed,
+    agentSelfVerified: executionDimensions.agentSelfVerified,
+    agentFinalAnswerCompleted: executionDimensions.agentFinalAnswerCompleted,
+    ...(runtimeStatus ? { runtimeStatus } : {}),
+    budgetAborted,
+    ...(evidence?.userStopped ? { userStopped: true } : {}),
+    ...(failureInfo.classification ? { failureClassification: failureInfo.classification } : {}),
+    startupFailure,
+    environmentFailure: Boolean(environmentFailure),
+    productFailure: Boolean(productFailure),
+  })
+  notes.push(`完成判定：${completionClassification}`)
 
   return {
     taskId: task.id,
@@ -776,7 +820,12 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     ...(failureInfo.budgetAborted ? { budgetAborted: true } : {}),
     toolExecutionEvidence,
     ...(toolFailureEvidence.length > 0 ? { toolFailureEvidence } : {}),
+    codeChangesCompleted: executionDimensions.codeChangesCompleted,
     ...executionDimensions,
+    deliverablesDeclared: executionDimensions.deliverablesDeclared,
+    deliverablesHostIdentified: executionDimensions.deliverablesHostIdentified,
+    deliverablesRecorded: executionDimensions.deliverablesRecorded,
+    completionClassification,
     overallStatus: status,
     durationMs:
       evidence?.startedAt !== undefined && evidence?.finishedAt !== undefined

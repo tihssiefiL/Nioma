@@ -77,6 +77,7 @@ function breakable(text: string): React.JSX.Element[] {
 const DELIVERABLE_GROUPS = [
   { status: 'matched', title: '一致' },
   { status: 'declared-only', title: '声明了但没改动' },
+  { status: 'host-identified', title: '宿主识别（模型未声明）' },
   { status: 'changed-only', title: '改了但没声明' },
 ] as const
 
@@ -112,7 +113,7 @@ function DeliverableDetail({ report }: { report: DeliverableReport }): React.JSX
                 <PathText path={item.path} />
                 {item.note ? <span className="tooltip-detail-note">{item.note}</span> : null}
               </div>
-              {item.status === 'declared-only' ? null : (
+              {item.status === 'declared-only' || item.added === undefined ? null : (
                 <span className="tooltip-detail-stat">
                   <span className="change-add">+{item.added ?? 0}</span>
                   <span className="change-del">−{item.removed ?? 0}</span>
@@ -242,7 +243,7 @@ export function TurnInteractions({
  * 交付声明与改动流的对账摘要。
  *
  * 只显示一份紧凑的 chip，明细放进 tooltip：用户先要知道「对得上吗」，再决定
- * 要不要逐条看。没有声明时不渲染——不能把“没声明”显示成“没有交付”。
+ * 要不要逐条看。模型声明与宿主识别分组展示，来源不会混在一起；都没有时不渲染。
  */
 export function TurnDeliverables({
   deliverables,
@@ -257,6 +258,7 @@ export function TurnDeliverables({
   const parts = [`交付 ${deliverables.length}`]
   if (report.matched > 0) parts.push(`一致 ${report.matched}`)
   if (report.declaredOnly > 0) parts.push(`仅声明 ${report.declaredOnly}`)
+  if (report.hostIdentified > 0) parts.push(`宿主识别 ${report.hostIdentified}`)
   if (report.changedOnly > 0) parts.push(`未声明 ${report.changedOnly}`)
 
   return (

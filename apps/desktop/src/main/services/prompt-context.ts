@@ -130,8 +130,9 @@ function renderAttachment(attachment: RuntimeAttachment, mode: SessionMode): str
  */
 const DELIVERY_RULES =
   '<deliverables>\n' +
-  '- 完成有文件产出的任务后，用 present 逐项声明这次交付了什么：每个文件一项，一句话说明它交付了什么。\n' +
+  '- 有文件产出时，宿主会自动根据真实改动记录交付物；你可以用 present 补充每个文件的业务说明（逐项一句话）。\n' +
   '- 只声明真正改过或新建的文件；宿主会把声明与实际改动对照，对不上的会被标成「仅声明」或「未声明」。\n' +
+  '- 预算接近上限或只剩最后一次模型请求时，不要为了 present 单独消耗一次请求：直接给出最终答复；用户明确要求交付说明时，在最终答复中逐项说明。\n' +
   '- 纯问答、只读调查、只跑测试不改文件时，不需要调用 present。\n' +
   '</deliverables>'
 

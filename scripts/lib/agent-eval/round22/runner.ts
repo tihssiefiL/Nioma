@@ -312,6 +312,59 @@ function buildUsageRecords(
   return records
 }
 
+function deriveLastAssistantEvidence(input: {
+  diagnostics: readonly RequestDiagnostic[]
+  finalText: string
+  runtimeStatus: string
+  userStopped: boolean
+}): TaskRunEvidence['lastAssistant'] {
+  const diagnostics = input.diagnostics
+  if (diagnostics.length === 0) return undefined
+  const normalized = (value: string | undefined): string => (value ?? '').toLowerCase()
+  const normalFinish = (reason: string | undefined): boolean => {
+    const value = normalized(reason)
+    return value === 'stop' || value === 'end_turn' || value === 'stop_sequence'
+  }
+  const toolFinish = (reason: string | undefined): boolean => {
+    const value = normalized(reason)
+    return value === 'tool_calls' || value === 'tool_use' || value === 'function_call'
+  }
+  const hasText = input.finalText.trim().length > 0
+  const reversed = [...diagnostics].reverse()
+  const upstream = reversed.find(
+    (item) => item.finishReason !== undefined || item.outcome === 'completed' || item.upstreamStatus === 200,
+  )
+  const last = diagnostics[diagnostics.length - 1]
+  const lastRejected = last?.outcome === 'rejected-before-upstream'
+  const finishReason = upstream?.finishReason ?? last?.finishReason
+  const toolCalls = upstream?.toolCallNames?.length ?? 0
+  const hasToolCalls = toolCalls > 0 || toolFinish(finishReason)
+  const interrupted =
+    input.userStopped ||
+    input.runtimeStatus === 'cancelled' ||
+    input.runtimeStatus === 'interrupted' ||
+    input.runtimeStatus === 'timeout'
+  const rejectedOrError =
+    lastRejected ||
+    last?.outcome === 'error' ||
+    last?.outcome === 'aborted' ||
+    upstream?.outcome === 'error' ||
+    upstream?.outcome === 'aborted'
+  const isFinalAnswer =
+    !interrupted &&
+    !rejectedOrError &&
+    !hasToolCalls &&
+    normalFinish(finishReason) &&
+    hasText
+  return {
+    ...(finishReason ? { finishReason } : {}),
+    hasToolCalls,
+    hasText,
+    outcome: last?.outcome ?? upstream?.outcome ?? 'unknown',
+    isFinalAnswer,
+  }
+}
+
 function mapChildDeliveries(task: TaskDef, home: string, projectDir: string, prompt: string): ChildDeliveryView[] {
   const real = collectEvidenceFromHome(home, projectDir, { prompt })
   return real.delegations.map((item, index) => {
@@ -1066,11 +1119,19 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     toolExecutionEvidence = 'missing'
   }
   const budgetSnapshot = options.budget?.snapshot()
+  const lastAssistant = deriveLastAssistantEvidence({
+    diagnostics: mergedDiagnostics,
+    finalText,
+    runtimeStatus,
+    userStopped: finalState === 'stopped',
+  })
   const evidence: TaskRunEvidence = {
     taskId,
     mode: options.mode as EvalMode,
     runtimeStatus,
     finalText,
+    ...(lastTurn?.deliverables ? { deliverables: lastTurn.deliverables } : {}),
+    ...(lastAssistant ? { lastAssistant } : {}),
     toolCalls: allSteps.map((step) => ({
       name: step.name,
       ...(step.status ? { status: step.status } : {}),

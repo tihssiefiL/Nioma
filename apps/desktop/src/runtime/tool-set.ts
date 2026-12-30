@@ -151,3 +151,34 @@ export function buildSessionToolset<T extends { name: string }>(
 
 /** 供测试与调用方按工具对象直接使用的类型别名。 */
 export type SessionToolDefinition = ToolDefinition
+
+/**
+ * 最后一次模型请求的确定性收尾（第二十三轮第三阶段）。
+ *
+ * 预算不足以支撑工具调用后的下一轮请求时，只靠提示词要求“不要再调用工具”
+ * 并不可靠（真实 A1 第 5 次请求仍调用了 present，导致第 6 次被预算拦截）。
+ * 这里直接移除发给 Provider 的工具声明，让模型只能产出最终回答；只改请求体，
+ * 不改 Pi 会话历史、不修改工具注册表、不绕过任何权限/审批（审批仍在此前生效）。
+ * 未配置预算或非收尾阶段不会调用。
+ */
+const PAYLOAD_TOOL_KEYS = [
+  'tools',
+  'tool_choice',
+  'functions',
+  'function_call',
+  'parallel_tool_calls',
+] as const
+
+export function stripToolDeclarationsForFinalAnswer<T>(payload: T): T {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload
+  const record = payload as Record<string, unknown>
+  let changed = false
+  const next: Record<string, unknown> = { ...record }
+  for (const key of PAYLOAD_TOOL_KEYS) {
+    if (key in next) {
+      delete next[key]
+      changed = true
+    }
+  }
+  return (changed ? next : payload) as T
+}

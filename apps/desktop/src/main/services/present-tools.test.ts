@@ -43,8 +43,8 @@ describe('present', () => {
 
     expect(isError).toBeUndefined()
     expect(stored).toEqual([
-      { path: 'src/app.ts', note: '修好了启动' },
-      { path: 'src/app.test.ts', note: '补了回归测试' },
+      { path: 'src/app.ts', note: '修好了启动', source: 'model' },
+      { path: 'src/app.test.ts', note: '补了回归测试', source: 'model' },
     ])
     expect(text).toContain('已记录 2 项交付物')
     expect(text).toContain('src/app.ts：修好了启动')

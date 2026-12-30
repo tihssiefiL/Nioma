@@ -278,6 +278,7 @@ export interface PersistedTurnLite {
   status: string
   steps: StepLite[]
   changedPaths: string[]
+  deliverables?: Array<{ path: string; note?: string; source?: 'model' | 'host' }>
   usage: {
     input: number
     output: number

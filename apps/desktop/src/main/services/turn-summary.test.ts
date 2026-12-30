@@ -106,6 +106,33 @@ describe('collectFinalText', () => {
     expect(collectFinalText(messages, 1)).toBe('本轮回答')
   })
 
+  it('工具调用前的说明文本不算最终答复（F10）', () => {
+    const preTool = {
+      role: 'assistant',
+      stopReason: 'toolUse',
+      content: [
+        { type: 'text', text: '我先运行测试，马上完成。' },
+        { type: 'toolCall', id: 'c1', name: 'bash' },
+      ],
+    }
+    expect(collectFinalText([{ role: 'user', content: '修一下' }, preTool], 0)).toBeUndefined()
+    // 即使 stopReason 缺失，带 toolCall 块的 assistant 段也不是最终答复。
+    expect(
+      collectFinalText(
+        [
+          {
+            role: 'assistant',
+            content: [
+              { type: 'text', text: '中间说明' },
+              { type: 'toolCall', id: 'c2', name: 'present' },
+            ],
+          },
+        ],
+        0,
+      ),
+    ).toBeUndefined()
+  })
+
   it('本轮多段时取最后一段的文本', () => {
     const messages = [
       oldReply,

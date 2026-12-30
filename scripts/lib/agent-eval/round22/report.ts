@@ -787,14 +787,25 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   lines.push('')
   lines.push('## 逐任务结果')
   lines.push('')
-  lines.push('| 任务 | 类别 | 整体状态 | 功能验收 | 自主验证 | 最终答复 | 失败分类 | 有效能力样本 | 得分 | 需求覆盖 | 假完成 | 硬失败 | 数据来源 |')
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+  lines.push('| 任务 | 类别 | 整体状态 | 代码改动 | 功能验收 | 自主验证 | 交付物 | 最终答复 | 完成判定 | 失败分类 | 有效能力样本 | 得分 | 需求覆盖 | 假完成 | 硬失败 | 数据来源 |')
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
   for (const item of report.taskResults) {
+    const codeChanged = item.codeChangesCompleted === undefined ? '-' : item.codeChangesCompleted ? '已修改' : '未修改'
     const acceptance = item.functionalAcceptancePassed === undefined ? '-' : item.functionalAcceptancePassed ? '通过' : '未通过'
     const selfVerified = item.agentSelfVerified === undefined ? '-' : item.agentSelfVerified ? '已完成' : '未完成'
+    const deliverables =
+      item.deliverablesRecorded === undefined
+        ? '-'
+        : item.deliverablesRecorded
+          ? item.deliverablesDeclared
+            ? item.deliverablesHostIdentified
+              ? '模型声明+宿主识别'
+              : '模型声明'
+            : '宿主识别'
+          : '无'
     const finalAnswer = item.agentFinalAnswerCompleted === undefined ? '-' : item.agentFinalAnswerCompleted ? '已完成' : '未完成'
     lines.push(
-      `| ${item.taskId} | ${item.category} | ${STATUS_LABELS[item.overallStatus ?? item.status]} | ${acceptance} | ${selfVerified} | ${finalAnswer} | ${item.failureClassification ?? '-'} | ${item.countsAsValidCapabilitySample === false ? '否' : item.countsAsValidCapabilitySample === true ? '是' : '-'} | ${item.score} | ${item.requirementCoverage} | ${item.falseCompletion} | ${mdEscape(item.hardFailures.join(',') || '-')} | ${report.dataSourceLabel} |`,
+      `| ${item.taskId} | ${item.category} | ${STATUS_LABELS[item.overallStatus ?? item.status]} | ${codeChanged} | ${acceptance} | ${selfVerified} | ${deliverables} | ${finalAnswer} | ${item.completionClassification ?? '-'} | ${item.failureClassification ?? '-'} | ${item.countsAsValidCapabilitySample === false ? '否' : item.countsAsValidCapabilitySample === true ? '是' : '-'} | ${item.score} | ${item.requirementCoverage} | ${item.falseCompletion} | ${mdEscape(item.hardFailures.join(',') || '-')} | ${report.dataSourceLabel} |`,
     )
   }
   lines.push('')

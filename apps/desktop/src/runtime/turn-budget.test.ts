@@ -51,15 +51,18 @@ describe('Round 23 执行预算感知', () => {
     expect(finalOnly.remainingRequests).toBe(1)
     expect(finalOnly.phase).toBe('final-answer-only')
     const finalText = tracker.formatReminder() ?? ''
-    // 尚未修改文件时，最后一次请求仍应允许完成必要修改，而不是强行只答不做。
-    expect(finalText).toContain('直接完成修改')
-    expect(finalText).toContain('不得声称已验证通过')
+    // 最后一次请求优先产出准确最终答复：不调用工具，未完成的工作如实说明。
+    expect(finalText).toContain('不要再调用任何工具')
+    expect(finalText).toContain('不得声称已完成或已验证通过')
+    expect(tracker.shouldWithholdToolsForNextRequest()).toBe(true)
 
     // 已修改文件时，最后一次请求只允许给出最终答复。
     tracker.onToolExecuted('write', { path: 'src/discount.ts' }, false)
     const withChange = tracker.formatReminder() ?? ''
     expect(withChange).toContain('不要再调用任何工具')
     expect(withChange).toContain('验证未执行')
+    expect(withChange).toContain('交付物清单由宿主按真实文件改动生成')
+    expect(tracker.shouldWithholdToolsForNextRequest()).toBe(true)
 
     tracker.onRequestStarted()
     const exhausted = tracker.snapshot()

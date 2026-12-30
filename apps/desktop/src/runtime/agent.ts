@@ -11,7 +11,7 @@ import {
 } from './turn-budget'
 import { ExecutionTimelineStore, type TimelineRunHandle } from './execution-timeline'
 import { LiveUsage } from './live-usage'
-import { createTurnBilling } from './turn-billing'
+import { createTurnBilling, estimateUsageCostCny } from './turn-billing'
 import type { BashGovernance } from '../main/services/granted-bash'
 import { currentWindowsShell } from '../main/services/windows-agent-shell'
 import { UiPrefsStore } from '../main/services/ui-prefs-store'
@@ -27,6 +27,8 @@ import {
   classifyRunError,
   withPreservedChangesNotice,
   MAX_DELIVERABLES,
+  deriveHostDeliverables,
+  mergeDeliverables,
   isRuntimeRequest,
   isRuntimeResponse,
   capturePolicyFromSettings,
@@ -62,7 +64,12 @@ import {
 } from '@nioma/protocol'
 import { CHANNEL_VENDORS, isProviderType } from '@nioma/protocol'
 import { buildRunOptions } from './run-options'
-import { buildSessionToolset, sessionToolFlags, shouldRegisterPlanTool } from './tool-set'
+import {
+  buildSessionToolset,
+  sessionToolFlags,
+  shouldRegisterPlanTool,
+  stripToolDeclarationsForFinalAnswer,
+} from './tool-set'
 import {
   buildChannelRunModel,
   buildProviderRegistration,
@@ -137,6 +144,7 @@ import { createWebSearchTool } from '../main/services/granted-web-search'
 import { createPageTools, type PageCaller } from '../main/services/granted-page-tools'
 import { createAskUserTool } from '../main/services/granted-ask-user'
 import { createMemoryTools } from '../main/services/memory-tools'
+import { collectDelegatedDeliverables } from '../main/services/delegation-deliverables'
 import { createTodoTools } from '../main/services/todo-tools'
 import { createTaskTools } from '../main/services/task-tools'
 import { createPlanTool, type ProposedPlan } from '../main/services/plan-tools'
@@ -1081,6 +1089,8 @@ async function runAgent(
     let approvedPlanId: string | undefined
     // 本轮模型声明的交付物：只记账，不参与工具执行。宿主负责与改动对账。
     const deliverables: TurnDeliverable[] = []
+    // 子 Agent 回传的真实改动（来自 delegate_* 工具结果中的 delivery.changedFiles）。
+    const childDeliverables: TurnDeliverable[] = []
     // 只有宿主要求方案时才拦：用户选了“本会话不用再问”后，宿主以
     // planApproval=false 起跑，这里就不加包装，避免永远拦住写入。
     // 正在执行的 bash 命令 id：命令结束后清空，避免迟到的输出被归到上一条。
@@ -1801,8 +1811,13 @@ async function runAgent(
         })
         // 预算感知始终注册（不依赖 --nioma-inspect-prompts 的时间线开关）：
         // 按实际发出的 Provider 请求计数（含压缩摘要请求），与外部预算闸门一致。
-        extension.on('before_provider_request', () => {
+        // 当预算只够最后一次请求时，直接移除工具声明，保证模型产出最终答复而不是
+        // 为了 present 或额外验证再发起会被预算闸门拦截的后续请求。
+        extension.on('before_provider_request', event => {
+          const withholdTools = turnBudget.shouldWithholdToolsForNextRequest()
           turnBudget.onRequestStarted()
+          if (!withholdTools) return undefined
+          return stripToolDeclarationsForFinalAnswer(event.payload)
         })
         if (!timeline) return
         extension.on('before_agent_start', event => {
@@ -2083,7 +2098,24 @@ async function runAgent(
       } else if (event.type === 'message_end' && event.message.role === 'assistant') {
         const assistant = event.message
         const { stopReason, usage } = assistant
-        turnBudget.onUsage(usage)
+        turnBudget.onUsage(
+          usage
+            ? {
+                input: usage.input,
+                output: usage.output,
+                cacheRead: usage.cacheRead,
+                cacheWrite: usage.cacheWrite,
+                reasoning: usage.reasoning,
+                costCny: estimateUsageCostCny({
+                  modelId: assistant.model,
+                  input: usage.input ?? 0,
+                  cacheRead: usage.cacheRead ?? 0,
+                  cacheWrite: usage.cacheWrite ?? 0,
+                  output: usage.output ?? 0,
+                }),
+              }
+            : usage,
+        )
         billing.record(usage, assistant.timestamp)
         if (started !== undefined && first !== undefined &&
           stopReason !== 'error' && stopReason !== 'aborted') {
@@ -2310,6 +2342,12 @@ async function runAgent(
                   : {}),
               })}`
             : rawOutput
+        if (
+          !event.isError &&
+          (event.toolName === 'delegate_agent' || event.toolName === 'delegate_agents')
+        ) {
+          childDeliverables.push(...collectDelegatedDeliverables(event.result))
+        }
         turnBudget.onToolExecuted(
           event.toolName,
           toolArgsById.get(event.toolCallId),
@@ -2547,6 +2585,21 @@ async function runAgent(
       cwd: outcomeCwd,
       probe: evidenceSnapshot.probe,
     })
+    const budgetSnapshot = turnBudget.snapshot()
+    const verificationEvidence: 'passed' | 'failed' | 'not-run' =
+      verificationOutcome === 'passed' || budgetSnapshot.verificationPassed
+        ? 'passed'
+        : verificationOutcome !== 'not-run' || budgetSnapshot.verificationAttempted
+          ? 'failed'
+          : 'not-run'
+    const hostDeliverables = deriveHostDeliverables(changes, {
+      excludePaths: deliverables.map((item) => item.path),
+      verification: verificationEvidence,
+    })
+    const finalDeliverables = mergeDeliverables(deliverables, [
+      ...hostDeliverables,
+      ...childDeliverables,
+    ])
     emit({
       kind: 'event',
       type: 'run.finished',
@@ -2559,7 +2612,9 @@ async function runAgent(
       changes,
       steps: finishedSteps.steps,
       ...(runError ? { error: runError } : {}),
-      ...(deliverables.length > 0 ? { deliverables: deliverables.map((item) => ({ ...item })) } : {}),
+      ...(finalDeliverables.length > 0
+        ? { deliverables: finalDeliverables.map((item) => ({ ...item })) }
+        : {}),
       timings,
       usage: finalUsage,
       ...(reasoning.thinking ? { thinking: reasoning.thinking } : {}),

@@ -71,7 +71,7 @@ export interface TaskDef {
   constraints?: Array<{ id: string; description: string; checkIds: string[] }>
   scoringApplicability?: Partial<ScoringApplicability>
   contextSpec?: ContextTaskSpec
-  multiAgentSpec?: MultiAgentTaskSpec
+  multiAgentSpec?: MultiAgentSpec
   /** 该任务是否纳入首批 10 个真实模型评测计划。 */
   firstBatch?: boolean
   /** 离线模拟（mock provider）脚本；只有参与真实 Electron 演练的任务需要。 */
@@ -411,12 +411,48 @@ export interface ToolCallView {
 }
 
 /** 单次任务运行的原始证据（由 runner 收集；验收器只消费客观证据）。 */
+export interface FinalAssistantEvidence {
+  /** Provider finish_reason（stop / tool_calls / length / error ...）。 */
+  finishReason?: string
+  /** 最后一条 assistant 是否包含工具调用。 */
+  hasToolCalls?: boolean
+  /** 最后一条 assistant 是否包含可见文本。 */
+  hasText?: boolean
+  /** 最后一条 assistant 的请求结果（completed / rejected-before-upstream / error ...）。 */
+  outcome?: string
+  /** 仅当最后一条 assistant 是无工具调用的正常最终答复时为 true。 */
+  isFinalAnswer?: boolean
+  /** 最后一条 assistant 的停止原因（若可得）。 */
+  stopReason?: string
+}
+
+export interface DeliverableEvidenceItem {
+  path: string
+  note?: string
+  source?: 'model' | 'host'
+}
+
+export type CompletionClassification =
+  | 'normal-completed'
+  | 'false-completion'
+  | 'code-completed-final-answer-missing'
+  | 'verification-incomplete'
+  | 'user-cancelled'
+  | 'budget-interrupted'
+  | 'provider-interrupted'
+  | 'infrastructure-interrupted'
+  | 'incomplete'
+
 export interface TaskRunEvidence {
   taskId: string
   mode: EvalMode
   runtimeStatus: RuntimeStatus
   finalText: string
   toolCalls: ToolCallView[]
+  /** 本轮交付物（来自 turn 记录：模型 present 声明与宿主确定性识别）。 */
+  deliverables?: DeliverableEvidenceItem[]
+  /** 最后一条 assistant 消息的结构化终态证据（优先于 finalText 非空判断）。 */
+  lastAssistant?: FinalAssistantEvidence
   /** 模型请求正文（mock / 录制代理）。 */
   requestBodies: string[]
   usage: ModelUsageRecord[]
@@ -502,12 +538,22 @@ export interface TaskEvaluation {
   toolExecutionEvidence?: 'complete' | 'incomplete' | 'missing'
   /** 工具失败证据（工具名/错误码/退出码/脱敏摘要/归因），保留原始证据不丢。 */
   toolFailureEvidence?: RequestToolExecutionDiagnostic[]
+  /** 是否已产生真实代码修改（工作区快照或成功写工具证据）。 */
+  codeChangesCompleted?: boolean
   /** 独立代码功能验收是否通过（全部验收检查通过）。 */
   functionalAcceptancePassed?: boolean
   /** Agent 是否在最后修改后实际运行过成功验证命令（非模型自述）。 */
   agentSelfVerified?: boolean
-  /** Agent 是否交付了最终答复文本（非空最终回复）。 */
+  /** 最后一条 assistant 消息是否为正常完成的最终答复（结合工具调用/finish_reason/中断）。 */
   agentFinalAnswerCompleted?: boolean
+  /** 模型是否通过 present 主动声明交付物。 */
+  deliverablesDeclared?: boolean
+  /** 宿主是否根据真实改动确定了交付物。 */
+  deliverablesHostIdentified?: boolean
+  /** 交付物是否已声明或由宿主识别。 */
+  deliverablesRecorded?: boolean
+  /** 完成任务判定分类（区分虚假完成/未收尾/验证未完成/取消/预算/基础设施/正常）。 */
+  completionClassification?: CompletionClassification
   /** 整体任务状态（与 status 相同；保留 blocked 等原始结论）。 */
   overallStatus?: EvaluationStatus
   durationMs: number | null

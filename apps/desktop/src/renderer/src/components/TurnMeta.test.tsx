@@ -96,6 +96,23 @@ describe('TurnDeliverables', () => {
     expect(detail.textContent).toContain('另有 4 项未列出')
   })
 
+  it('模型声明与宿主识别分组展示，来源清晰区分', () => {
+    render(
+      <TurnDeliverables
+        deliverables={[
+          { path: 'src/a.ts', note: '模型说明', source: 'model' },
+          { path: 'src/b.ts', note: '修改文件（+2/-0 行）', source: 'host' },
+        ]}
+        changes={[change('src/a.ts', 2, 0), change('src/b.ts', 2, 0)]}
+      />,
+    )
+    expect(chipText()).toBe('交付 2 · 一致 1 · 宿主识别 1')
+    const detail = hoverChip()
+    expect(detail.textContent).toContain('宿主识别（模型未声明）')
+    expect(detail.textContent).toContain('模型说明')
+    expect(detail.textContent).toContain('修改文件（+2/-0 行）')
+  })
+
   it('没有声明时不渲染 chip', () => {
     const { container } = render(<TurnDeliverables deliverables={[]} changes={[change('src/a.ts')]} />)
     expect(container.querySelector('.interaction-chip')).toBeNull()
