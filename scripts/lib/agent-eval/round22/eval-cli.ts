@@ -63,6 +63,7 @@ import { runOfflineLaunchCheckOnce, tokenBudgetFromSnapshot } from './offline-la
 import {
   renderToolCapabilityPreflightMarkdown,
   runToolCapabilityPreflight,
+  type ToolCapabilityPreflightResult,
 } from './tool-capability-preflight'
 import { collectToolFailuresFromEvaluations } from './tool-failure-evidence'
 
@@ -72,6 +73,23 @@ function ensureDir(dir: string): void {
 
 function writeJson(path: string, value: unknown): void {
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+}
+
+/**
+ * 工具能力预检失败时是否必须阻断付费 Provider（真实模式入口守卫）。
+ *
+ * 返回 false 仅当预检完全通过；任何失败（含宿主环境限制、产品授权边界、
+ * 夹具错误）都必须在发起任何真实模型请求前终止，并保留根因描述。
+ */
+export function toolPreflightBlocksRealProvider(result: ToolCapabilityPreflightResult): {
+  blocked: boolean
+  reason: string | null
+} {
+  if (result.ok) return { blocked: false, reason: null }
+  const reason =
+    result.blocker?.reason ??
+    `工具能力预检失败：${result.failedChecks.join(', ') || '未知原因'}`
+  return { blocked: true, reason }
 }
 
 function writeText(path: string, value: string): void {
@@ -604,9 +622,11 @@ async function main(
     const toolPreflight = await runToolCapabilityPreflight()
     writeJson(join(outDir, 'tool-capability-preflight.json'), toolPreflight)
     writeText(join(outDir, 'tool-capability-preflight.md'), renderToolCapabilityPreflightMarkdown(toolPreflight))
-    if (!toolPreflight.ok) {
+    if (toolPreflightBlocksRealProvider(toolPreflight).blocked) {
       const blocker = toolPreflight.blocker
-      const reason = blocker?.reason ?? `工具能力预检失败：${toolPreflight.failedChecks.join(', ')}`
+      const reason =
+        toolPreflightBlocksRealProvider(toolPreflight).reason ??
+        `工具能力预检失败：${toolPreflight.failedChecks.join(', ')}`
       const failureDiagnosis = buildExecutionFailureReport({
         mode: 'real-provider',
         taskIds: plan.taskIds,

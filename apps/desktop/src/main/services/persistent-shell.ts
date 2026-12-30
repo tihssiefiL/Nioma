@@ -1,9 +1,11 @@
+import { rmSync } from 'node:fs'
 import { psArgs, psFrame, psRoots, psScript, stopShell } from './windows-agent-shell'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { posix } from 'node:path'
 import { describeError } from '@nioma/protocol'
 import { isInsideBase, toReal } from './workspace'
 import { fromShellPath, isSandboxAvailable, shellQuote, toShellPaths, wrapWithSandbox } from './shell-sandbox'
+import { createSandboxTaskTempDir } from './shell-sandbox'
 
 /**
  * 持久 shell：一个会话一条长寿命 shell，`cd`、环境变量与输出续读都能保留。
@@ -87,6 +89,8 @@ export class PersistentShell {
   private currentDir?: string
   private counter = 0
   private dead = false
+  /** 当前 shell 任务的私有临时目录（沙箱内只放开它，退出/重建时删除）。 */
+  private tempRoot: string | null = null
   /** 展示用：已收到但尚未发出的尾部（可能是不完整的一行）。 */
   private displayPending = ''
   private outputListener: ((chunk: string) => void) | undefined
@@ -203,12 +207,21 @@ export class PersistentShell {
    * 而 pi 会依次找 Git for Windows 的 `bash.exe`、`git var GIT_SHELL_PATH`、
    * PATH 上的 bash。
    */
-  private shellCommand(): { file: string; args: string[] } {
+  private shellCommand(): { file: string; args: string[]; tempRoot?: string } {
     const platform = this.options.platform ?? process.platform
     if (platform === 'darwin' && isSandboxAvailable()) {
-      return {
-        file: '/bin/bash',
-        args: ['-c', wrapWithSandbox('/bin/bash -s', this.options.writeRoots)],
+      let tempRoot: string
+      try {
+        tempRoot = createSandboxTaskTempDir()
+        const wrapped = wrapWithSandbox('/bin/bash -s', this.options.writeRoots, undefined, [tempRoot])
+        return { file: '/bin/bash', args: ['-c', wrapped], tempRoot }
+      } catch (error) {
+        throw new Error(
+          describeError(
+            'SANDBOX_INIT_FAILED',
+            error instanceof Error ? error.message : String(error),
+          ),
+        )
       }
     }
 
@@ -249,12 +262,14 @@ export class PersistentShell {
         spawn(file, args, { ...options, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }) as ChildProcessWithoutNullStreams)
 
     // 与前台 bash 同一层写隔离；读与网络保持开放（工具链需要）。
-    const { file, args } = this.shellCommand()
+    const { file, args, tempRoot } = this.shellCommand()
+    this.tempRoot = tempRoot ?? null
 
     const child = spawnShell(file, args, {
       cwd: this.options.root,
       env: {
         ...process.env,
+        ...(tempRoot ? { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot } : {}),
         ...(this.options.powershell ? { NIOMA_PS_ROOTS: psRoots(this.options.allowedRoots) } : {}),
         // 分页器与颜色会让非 TTY 的 shell 输出出现控制字符或直接卡住。
         PAGER: 'cat',
@@ -269,6 +284,7 @@ export class PersistentShell {
       if (this.child !== child) return
       this.dead = true
       this.child = null
+      this.removeTempRoot()
       const pending = this.pending
       this.pending = null
       if (!pending) return
@@ -288,6 +304,7 @@ export class PersistentShell {
       if (this.child !== child) return
       this.dead = true
       this.child = null
+      this.removeTempRoot()
       // shell 自己退出（例如命令里写了 exit）：把已知输出交回去，不当作超时。
       this.settlePending({
         output: `${this.consumeBuffer()}\n[shell 已退出，下一条命令会重新启动。]`,
@@ -423,10 +440,22 @@ export class PersistentShell {
     return toShellPaths(this.options.root, platform)[0] ?? this.options.root
   }
 
+  private removeTempRoot(): void {
+    const dir = this.tempRoot
+    this.tempRoot = null
+    if (!dir) return
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // 清理失败不影响 shell 生命周期
+    }
+  }
+
   private kill(): void {
     const child = this.child
     this.child = null
     this.dead = true
+    this.removeTempRoot()
     // 关键：正在等的命令必须被结算，否则 reset / dispose / 超时会让调用方
     // 一直挂到工具层自己的超时预算（最长 660s）。
     this.settlePending({

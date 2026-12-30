@@ -17,7 +17,7 @@ import { randomBytes } from 'node:crypto'
 import { getTask } from './catalog'
 import { opencodeGoA1SyntheticUsage } from './fixtures/opencode-go-usage'
 import { runOfflineLaunchCheckOnce, SYNTHETIC_CHANNEL_ID, SYNTHETIC_MODEL_ID, type OfflineLaunchCheckResult } from './offline-launch-check'
-import { runToolCapabilityPreflight, type ToolCapabilityPreflightResult } from './tool-capability-preflight'
+import { runToolCapabilityPreflight, type ToolCapabilityPreflightResult, type WorkspaceBoundaryCategory } from './tool-capability-preflight'
 import { extractUsageFromObject } from './usage-capture'
 import { BudgetController } from './budget'
 import { DEFAULT_PRICING } from './preflight'
@@ -29,12 +29,56 @@ export interface Stage6RehearsalCheck {
   detail: string
 }
 
+/** 六个互相独立的诊断维度：任务执行、独立验收、工具预检、授权边界、清理、整体。 */
+export interface Stage6RehearsalDimensions {
+  agentResult: {
+    status: string
+    completed: boolean
+    score: number | null
+    detail: string
+  }
+  acceptance: {
+    passed: boolean
+    status: string | null
+    score: number | null
+    hiddenPassed: number
+    hiddenTotal: number
+    detail: string
+  }
+  toolPreflight: {
+    ok: boolean
+    failedChecks: string[]
+    blockerClassification: string | null
+    responsibility: string | null
+    hostLimited: boolean
+    productFailure: boolean
+    detail: string
+  }
+  workspaceBoundary: {
+    ok: boolean
+    categories: WorkspaceBoundaryCategory[]
+    detail: string
+  }
+  cleanup: {
+    ok: boolean
+    residualCount: number
+    detail: string
+  }
+  overall: {
+    status: 'PASS' | 'BLOCKED' | 'FAIL'
+    failedItems: string[]
+    detail: string
+  }
+}
+
 export interface Stage6RehearsalRun {
   runIndex: number
   status: 'PASS' | 'BLOCKED' | 'FAIL'
   ok: boolean
   durationMs: number
   checks: Stage6RehearsalCheck[]
+  dimensions: Stage6RehearsalDimensions
+  failedItems: string[]
   blocker: {
     classification: string
     reason: string
@@ -56,6 +100,25 @@ export interface Stage6RehearsalSeriesResult {
   toolPreflight: ToolCapabilityPreflightResult
   unknownBillingGuardVerified: boolean
   unknownBillingGuardDetail: string
+  /** 整体 FAIL/BLOCKED 时实际失败项（带维度前缀，不丢根因）。 */
+  failedItems: string[]
+  /** 六维聚合诊断：宿主环境限制与产品授权失败分开报告。 */
+  dimensions: {
+    agentResult: { allCompleted: boolean; scores: Array<number | null>; detail: string }
+    acceptance: { allPassed: boolean; scores: Array<number | null>; detail: string }
+    toolPreflight: {
+      ok: boolean
+      failedChecks: string[]
+      blockerClassification: string | null
+      responsibility: string | null
+      hostLimited: boolean
+      productFailure: boolean
+      detail: string
+    }
+    workspaceBoundary: { ok: boolean; categories: WorkspaceBoundaryCategory[]; detail: string }
+    cleanup: { ok: boolean; residualCount: number; detail: string }
+    overall: { status: 'PASS' | 'BLOCKED' | 'FAIL'; failedItems: string[]; detail: string }
+  }
   results: Stage6RehearsalRun[]
   summaryPath: string | null
   markdownPath: string | null
@@ -367,7 +430,117 @@ function buildRunChecks(input: {
       bashExecutionFailure.errorCode === 'HOST_SANDBOX_DENIES_CHILD_SANDBOX')
   const nonBashChecksPass = checks.filter((item) => item.id !== 'bash-real-execution-success').every((item) => item.passed)
   const failed = !blockedByHostBash && !checks.every((item) => item.passed) || (blockedByHostBash && !nonBashChecksPass)
-  return { checks, blocked: blockedByHostBash && nonBashChecksPass, failed }
+  return { checks, blocked: blockedByHostBash && nonBashChecksPass, failed, blockedByHostBash }
+}
+
+/** 单次运行的最终状态：宿主 Bash 受限 → BLOCKED；任何检查失败 → FAIL。 */
+export function resolveStage6RunStatus(input: {
+  blocked: boolean
+  failed: boolean
+  offlineOk: boolean
+}): 'PASS' | 'BLOCKED' | 'FAIL' {
+  if (input.blocked) return 'BLOCKED'
+  return input.failed || !input.offlineOk ? 'FAIL' : 'PASS'
+}
+
+/** 整体状态：3/3 PASS 才算 PASS；否则按失败/阻断汇总（不把失败降级为阻断）。 */
+export function resolveStage6SeriesStatus(input: {
+  runs: number
+  passed: number
+  failed: number
+  blocked: number
+  unknownGuardVerified: boolean
+}): 'PASS' | 'BLOCKED' | 'FAIL' {
+  if (input.passed === input.runs && input.runs > 0) return 'PASS'
+  if (input.failed === 0 && input.blocked > 0 && input.unknownGuardVerified) return 'BLOCKED'
+  return 'FAIL'
+}
+
+/**
+ * 把一次离线运行的六维结论拆开：任务执行结果、独立验收、工具预检、
+ * 工作区授权边界、资源清理、最终整体状态。
+ *
+ * 任务 100 分不能覆盖授权边界失败；宿主环境限制与产品授权失败必须分开报告。
+ */
+export function buildRunDimensions(input: {
+  offline: OfflineLaunchCheckResult
+  toolPreflight: ToolCapabilityPreflightResult
+  checks: Stage6RehearsalCheck[]
+  status: 'PASS' | 'BLOCKED' | 'FAIL'
+}): { dimensions: Stage6RehearsalDimensions; failedItems: string[] } {
+  const { offline, toolPreflight, checks, status } = input
+  const evaluation = offline.evaluation
+  const hiddenChecks = evaluation?.checks.filter((item) => item.source === 'hidden') ?? []
+  const hiddenPassed = hiddenChecks.filter((item) => item.passed).length
+  const boundaryCheck = toolPreflight.checks.find((item) => item.id === 'workspace-grant-boundary')
+  const boundary = toolPreflight.boundary
+  const boundaryOk = boundary.ok && boundaryCheck?.passed !== false
+  const maxResidual = offline.residualResources.length
+  const blocker = toolPreflight.blocker
+  const hostLimited = toolPreflight.sandboxDeniesChild || blocker?.responsibility === 'host-environment'
+  const productFailure = blocker?.responsibility === 'product'
+
+  const failedItems = [
+    ...checks.filter((item) => !item.passed).map((item) => `run:${item.id}`),
+    ...offline.checks.filter((item) => !item.passed).map((item) => `offline:${item.id}`),
+    ...toolPreflight.failedChecks.map((id) => `toolPreflight:${id}`),
+  ]
+  const uniqueFailedItems = [...new Set(failedItems)]
+  if (status === 'PASS' && uniqueFailedItems.length > 0) uniqueFailedItems.length = 0
+
+  const dimensions: Stage6RehearsalDimensions = {
+    agentResult: {
+      status: evaluation?.status ?? 'none',
+      completed: Boolean(evaluation?.completed),
+      score: evaluation?.score ?? null,
+      detail: `status=${evaluation?.status ?? 'none'} completed=${String(evaluation?.completed)} score=${String(evaluation?.score ?? 'none')}`,
+    },
+    acceptance: {
+      passed: Boolean(evaluation && evaluation.status === 'completed' && evaluation.completed),
+      status: evaluation?.status ?? null,
+      score: evaluation?.score ?? null,
+      hiddenPassed,
+      hiddenTotal: hiddenChecks.length,
+      detail: `独立验收 status=${evaluation?.status ?? 'none'} score=${String(evaluation?.score ?? 'none')} hidden=${hiddenPassed}/${hiddenChecks.length}`,
+    },
+    toolPreflight: {
+      ok: toolPreflight.ok,
+      failedChecks: toolPreflight.failedChecks,
+      blockerClassification: blocker?.classification ?? null,
+      responsibility: blocker?.responsibility ?? null,
+      hostLimited,
+      productFailure,
+      detail: toolPreflight.ok
+        ? '工具能力预检 PASS'
+        : `工具能力预检 FAIL（failed=${toolPreflight.failedChecks.join(',') || '无'}；blocker=${blocker?.classification ?? '无'}/${blocker?.responsibility ?? '无'}）`,
+    },
+    workspaceBoundary: {
+      ok: boundaryOk,
+      categories: boundary.categories,
+      detail: boundaryOk
+        ? `授权边界有效（${boundary.categories.map((item) => `${item.id}:${item.observed}`).join('，')}）`
+        : `授权边界异常：${boundary.categories
+            .filter((item) => !item.passed)
+            .map((item) => `${item.id}(预期 ${item.expected} 实际 ${item.observed})`)
+            .join('；') || boundaryCheck?.detail || '未验证'}`,
+    },
+    cleanup: {
+      ok: offline.residualResources.length === 0 && offline.cleanup?.ok === true && offline.syntheticCredentialSourceCleaned === true,
+      residualCount: maxResidual,
+      detail: `residual=${maxResidual} cleanupOk=${String(offline.cleanup?.ok)} syntheticCleaned=${String(offline.syntheticCredentialSourceCleaned)}`,
+    },
+    overall: {
+      status,
+      failedItems: uniqueFailedItems,
+      detail:
+        status === 'PASS'
+          ? '全部维度通过'
+          : status === 'BLOCKED'
+            ? `宿主环境限制导致 BLOCKED（responsibility=${blocker?.responsibility ?? 'host-environment'}）`
+            : `整体 FAIL：${uniqueFailedItems.join('；') || '存在未列明的失败项'}`,
+    },
+  }
+  return { dimensions, failedItems: uniqueFailedItems }
 }
 
 export interface Stage6RehearsalOptions {
@@ -410,11 +583,13 @@ export async function runStage6RehearsalSeries(options: Stage6RehearsalOptions):
     })
     const relatedFiles = walkFiles(runDir).filter((file) => file.endsWith('.json') || file.endsWith('.md') || file.endsWith('.jsonl'))
     const { checks, blocked, failed } = buildRunChecks({ offline, secretValue, relatedFiles })
-    const status: Stage6RehearsalRun['status'] = blocked
-      ? 'BLOCKED'
-      : failed || !offline.ok
-        ? 'FAIL'
-        : 'PASS'
+    const status: Stage6RehearsalRun['status'] = resolveStage6RunStatus({ blocked, failed, offlineOk: offline.ok })
+    const { dimensions, failedItems } = buildRunDimensions({
+      offline,
+      toolPreflight,
+      checks,
+      status,
+    })
     const firstBashFailure = offline.taskResult?.evidence.requestDiagnostics
       ?.flatMap((item) => item.toolExecutions ?? [])
       .find((item) => item.name === 'bash' && item.success !== true)
@@ -424,6 +599,8 @@ export async function runStage6RehearsalSeries(options: Stage6RehearsalOptions):
       ok: status === 'PASS',
       durationMs: Date.now() - started,
       checks,
+      dimensions,
+      failedItems,
       blocker:
         status === 'BLOCKED'
           ? {
@@ -443,6 +620,8 @@ export async function runStage6RehearsalSeries(options: Stage6RehearsalOptions):
           status,
           durationMs: run.durationMs,
           checks,
+          dimensions,
+          failedItems,
           blocker: run.blocker,
           offlineOk: offline.ok,
         },
@@ -452,23 +631,89 @@ export async function runStage6RehearsalSeries(options: Stage6RehearsalOptions):
       'utf8',
     )
     logger(
-      `[stage6-rehearsal] 第 ${index}/${runs} 次：${status}（离线检查 ok=${offline.ok}，${run.durationMs}ms，失败项=${checks.filter((item) => !item.passed).map((item) => item.id).join(',') || '无'}）`,
+      `[stage6-rehearsal] 第 ${index}/${runs} 次：${status}（离线检查 ok=${offline.ok}，${run.durationMs}ms，失败项=${failedItems.join(',') || '无'}；任务分=${String(dimensions.agentResult.score)}，授权边界=${dimensions.workspaceBoundary.ok ? 'PASS' : 'FAIL'}，工具预检=${dimensions.toolPreflight.ok ? 'PASS' : 'FAIL'}）`,
     )
   }
 
   const passed = results.filter((item) => item.status === 'PASS').length
   const blocked = results.filter((item) => item.status === 'BLOCKED').length
   const failed = results.filter((item) => item.status === 'FAIL').length
-  const status: Stage6RehearsalSeriesResult['status'] =
-    passed === runs && runs > 0
-      ? 'PASS'
-      : failed === 0 && blocked > 0 && unknownGuard.verified
-        ? 'BLOCKED'
-        : 'FAIL'
+  const status: Stage6RehearsalSeriesResult['status'] = resolveStage6SeriesStatus({
+    runs,
+    passed,
+    failed,
+    blocked,
+    unknownGuardVerified: unknownGuard.verified,
+  })
   const ok = status === 'PASS'
 
   const summaryPath = join(outDir, 'stage6-rehearsal-summary.json')
   const markdownPath = join(outDir, 'stage6-rehearsal-summary.md')
+  const failedItems = [
+    ...new Set(
+      results.flatMap((run) => run.failedItems.map((item) => `run-${run.runIndex}:${item}`)),
+    ),
+  ]
+  if (!unknownGuard.verified) failedItems.push('unknown-billing-guard:failed')
+  const blocker = toolPreflight.blocker
+  const seriesHostLimited =
+    toolPreflight.sandboxDeniesChild || blocker?.responsibility === 'host-environment'
+  const seriesProductFailure = blocker?.responsibility === 'product'
+  const dimensions = {
+    agentResult: {
+      allCompleted: results.every((run) => run.dimensions.agentResult.completed),
+      scores: results.map((run) => run.dimensions.agentResult.score),
+      detail: results
+        .map((run) => `run-${run.runIndex}:${run.dimensions.agentResult.status}/${String(run.dimensions.agentResult.score)}`)
+        .join('；'),
+    },
+    acceptance: {
+      allPassed: results.every((run) => run.dimensions.acceptance.passed),
+      scores: results.map((run) => run.dimensions.acceptance.score),
+      detail: results
+        .map(
+          (run) =>
+            `run-${run.runIndex}:${run.dimensions.acceptance.passed ? 'PASS' : 'FAIL'}/${String(run.dimensions.acceptance.score)}（hidden ${run.dimensions.acceptance.hiddenPassed}/${run.dimensions.acceptance.hiddenTotal}）`,
+        )
+        .join('；'),
+    },
+    toolPreflight: {
+      ok: toolPreflight.ok,
+      failedChecks: toolPreflight.failedChecks,
+      blockerClassification: blocker?.classification ?? null,
+      responsibility: blocker?.responsibility ?? null,
+      hostLimited: seriesHostLimited,
+      productFailure: seriesProductFailure,
+      detail: toolPreflight.ok
+        ? `工具能力预检 PASS（failed=无）`
+        : `工具能力预检 FAIL：failed=${toolPreflight.failedChecks.join(',') || '无'}；blocker=${blocker?.classification ?? '无'}/${blocker?.responsibility ?? '无'}；${blocker?.reason ?? ''}`,
+    },
+    workspaceBoundary: {
+      ok: toolPreflight.boundary.ok,
+      categories: toolPreflight.boundary.categories,
+      detail: toolPreflight.boundary.categories
+        .map(
+          (category) =>
+            `${category.id}: 预期${category.expected} 实际${category.observed} → ${category.passed ? 'PASS' : 'FAIL'}（${category.source}）`,
+        )
+        .join('；'),
+    },
+    cleanup: {
+      ok: results.every((run) => run.dimensions.cleanup.ok),
+      residualCount: results.reduce((sum, run) => sum + run.dimensions.cleanup.residualCount, 0),
+      detail: results
+        .map((run) => `run-${run.runIndex}:${run.dimensions.cleanup.detail}`)
+        .join('；'),
+    },
+    overall: {
+      status,
+      failedItems,
+      detail:
+        status === 'PASS'
+          ? '六维均通过'
+          : `整体 ${status}：${failedItems.join('；') || '存在未列明的失败项'}`,
+    },
+  }
   const summary: Stage6RehearsalSeriesResult = {
     generatedAt: new Date().toISOString(),
     status,
@@ -482,6 +727,8 @@ export async function runStage6RehearsalSeries(options: Stage6RehearsalOptions):
     toolPreflight,
     unknownBillingGuardVerified: unknownGuard.verified,
     unknownBillingGuardDetail: unknownGuard.detail,
+    failedItems,
+    dimensions,
     results,
     summaryPath,
     markdownPath,
@@ -497,6 +744,8 @@ export async function runStage6RehearsalSeries(options: Stage6RehearsalOptions):
           ok: run.ok,
           durationMs: run.durationMs,
           checks: run.checks,
+          dimensions: run.dimensions,
+          failedItems: run.failedItems,
           blocker: run.blocker,
           offlineOk: run.offlineCheck.ok,
           offlineExitCode: run.offlineCheck.exitCode,
@@ -512,13 +761,40 @@ export async function runStage6RehearsalSeries(options: Stage6RehearsalOptions):
     'utf8',
   )
   const lines: string[] = []
-  lines.push('# Round 22.2 第七阶段：第六阶段真实场景离线复现（连续 3 次）')
+  lines.push('# Round 22.2 第八阶段：真实工具链离线最终验收（连续 3 次）')
   lines.push('')
   lines.push(`- 生成时间：${summary.generatedAt}`)
   lines.push(`- 总状态：**${status}**（PASS=${passed}，BLOCKED=${blocked}，FAIL=${failed}，共 ${runs} 次）`)
   lines.push(`- 真实模型请求数：0（仅本机 Mock Provider；合成渠道 ${SYNTHETIC_CHANNEL_ID}）`)
-  lines.push(`- 工具能力预检：${toolPreflight.ok ? 'PASS' : 'BLOCKED'}${toolPreflight.blocker ? `（${toolPreflight.blocker.classification}/${toolPreflight.blocker.responsibility}）` : ''}`)
+  lines.push(`- 工具能力预检：${toolPreflight.ok ? 'PASS' : 'BLOCKED'}${blocker ? `（${blocker.classification}/${blocker.responsibility}）` : ''}`)
   lines.push(`- 未知计费字段严格拦截：${unknownGuard.verified ? 'PASS' : 'FAIL'}（${unknownGuard.detail}）`)
+  lines.push('')
+  lines.push('## 六维诊断（相互分离）')
+  lines.push('')
+  lines.push('| 维度 | 结论 | 证据 |')
+  lines.push('| --- | --- | --- |')
+  lines.push(`| 1. Agent 任务执行 | ${dimensions.agentResult.allCompleted ? 'PASS' : 'FAIL'} | ${dimensions.agentResult.detail} |`)
+  lines.push(`| 2. 独立任务验收 | ${dimensions.acceptance.allPassed ? 'PASS' : 'FAIL'} | ${dimensions.acceptance.detail} |`)
+  lines.push(
+    `| 3. 工具能力预检 | ${dimensions.toolPreflight.ok ? 'PASS' : 'FAIL'} | ${dimensions.toolPreflight.detail.replace(/\|/g, '\\|')} |`,
+  )
+  lines.push(`| 4. 工作区授权边界 | ${dimensions.workspaceBoundary.ok ? 'PASS' : 'FAIL'} | ${dimensions.workspaceBoundary.detail.replace(/\|/g, '\\|')} |`)
+  lines.push(`| 5. 资源清理 | ${dimensions.cleanup.ok ? 'PASS' : 'FAIL'} | ${dimensions.cleanup.detail.replace(/\|/g, '\\|')} |`)
+  lines.push(`| 6. 最终整体状态 | ${status} | ${dimensions.overall.detail.replace(/\|/g, '\\|')} |`)
+  lines.push('')
+  lines.push('## 实际失败项')
+  lines.push('')
+  if (failedItems.length === 0) {
+    lines.push('- 无')
+  } else {
+    for (const item of failedItems) lines.push(`- ${item}`)
+  }
+  lines.push('')
+  lines.push('## 宿主环境限制与产品授权失败（分开报告）')
+  lines.push('')
+  lines.push(`- 宿主环境限制：${seriesHostLimited ? `是（${blocker?.classification ?? 'host-environment'}/host-environment）` : '否'}`)
+  lines.push(`- 产品授权缺陷：${seriesProductFailure ? `是（${blocker?.classification ?? 'product'}；${blocker?.reason ?? ''}）` : '否'}`)
+  lines.push(`- 夹具设计问题：${blocker?.responsibility === 'test-fixture' ? `是（${blocker.reason}）` : '否'}`)
   lines.push('')
   for (const run of results) {
     lines.push(`## 第 ${run.runIndex} 次：${run.status}（${run.durationMs}ms）`)
@@ -532,6 +808,8 @@ export async function runStage6RehearsalSeries(options: Stage6RehearsalOptions):
     for (const check of run.checks) {
       lines.push(`| ${check.id} | ${check.passed ? 'PASS' : 'FAIL'} | ${check.detail.replace(/\|/g, '\\|')} |`)
     }
+    lines.push('')
+    lines.push(`- 本次失败项：${run.failedItems.join('；') || '无'}`)
     lines.push('')
   }
   writeFileSync(markdownPath, `${lines.join('\n')}\n`, 'utf8')

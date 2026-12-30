@@ -19,7 +19,7 @@ import {
   writeProbeCandidates,
   writeProbeTarget,
 } from './granted-bash'
-import { buildSandboxProfile, shellQuote, toShellPaths, wrapWithSandbox } from './shell-sandbox'
+import { buildSandboxProfile, createSandboxTaskTempDir, shellQuote, toShellPaths, wrapWithSandbox } from './shell-sandbox'
 import { ProcessRegistry } from './process-registry'
 import type { WorkspaceGrant } from './workspace'
 
@@ -240,12 +240,19 @@ describe('seatbelt write sandbox (real sandbox-exec)', () => {
   })
 
   function sandboxRun(root: string, command: string) {
-    const wrapped = wrapWithSandbox(wrapWithCwdGuard(command, [root]), [root])
-    const result = spawnSync('/bin/bash', ['-c', wrapped], { cwd: root, encoding: 'utf8' })
-    return {
-      status: result.status ?? -1,
-      stdout: result.stdout ?? '',
-      stderr: result.stderr ?? '',
+    // 产品每次执行都会建一个任务私有临时目录（经 TMPDIR 注入），这里用同一路径。
+    const tempRoot = createSandboxTaskTempDir()
+    try {
+      const wrapped = wrapWithSandbox(wrapWithCwdGuard(command, [root]), [root], undefined, [tempRoot])
+      const result = spawnSync('/bin/bash', ['-c', wrapped], { cwd: root, encoding: 'utf8' })
+      return {
+        status: result.status ?? -1,
+        stdout: result.stdout ?? '',
+        stderr: result.stderr ?? '',
+        tempRoot,
+      }
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
     }
   }
 
@@ -271,7 +278,7 @@ describe('seatbelt write sandbox (real sandbox-exec)', () => {
     expect(existsSync(target)).toBe(false)
   })
 
-  it.skipIf(process.platform !== 'darwin')('keeps /dev/null and system temp writable', () => {
+  it.skipIf(process.platform !== 'darwin')('keeps /dev/null and the task-private temp dir writable, not shared tmp', () => {
     tempDir = mkdtempSync(join(tmpdir(), 'nioma-sbx-'))
     const root = realpathSync(tempDir)
 
@@ -279,6 +286,15 @@ describe('seatbelt write sandbox (real sandbox-exec)', () => {
     const mktemp = sandboxRun(root, 'f=$(mktemp) && echo ok > "$f" && cat "$f"')
     expect(mktemp.status).toBe(0)
     expect(mktemp.stdout).toContain('ok')
+
+    // 其任务之间共享的临时根与 /tmp 不再可写（每次执行只放开自己的 TMPDIR）。
+    const shared = join(tmpdir(), `nioma-shared-tmp-${process.pid}-${Date.now()}.txt`)
+    const sharedWrite = sandboxRun(root, `echo leaked > '${shared}'`)
+    expect(sharedWrite.status).not.toBe(0)
+    expect(existsSync(shared)).toBe(false)
+    const tmpWrite = sandboxRun(root, `echo leaked > '/tmp/nioma-shared-tmp-${process.pid}.txt'`)
+    expect(tmpWrite.status).not.toBe(0)
+    expect(existsSync(`/tmp/nioma-shared-tmp-${process.pid}.txt`)).toBe(false)
   })
 
   it.skipIf(process.platform !== 'darwin')('still contains cd escapes inside the sandbox', () => {
@@ -301,17 +317,33 @@ describe('seatbelt write sandbox (real sandbox-exec)', () => {
 })
 
 describe('sandbox profile helpers', () => {
-  it('builds a deny-writes profile with granted roots and temp zones', () => {
+  it('builds a deny-writes profile with granted roots, task temp and caches only', () => {
     const profile = buildSandboxProfile(['/proj/a', '/proj/b'], '/Users/tester')
     expect(profile).toContain('(version 1)')
     expect(profile).toContain('(deny file-write*)')
     expect(profile).toContain('(allow file-write* (subpath "/proj/a"))')
     expect(profile).toContain('(allow file-write* (subpath "/proj/b"))')
-    expect(profile).toContain('(subpath "/private/var/folders")')
-    expect(profile).toContain('(subpath "/Users/tester/.npm"))')
+    // 共享临时树不再全局放开（旧行为曾导致工作区外 “outside” 目录可写）。
+    expect(profile).not.toContain('(subpath "/private/var/folders")')
+    expect(profile).not.toContain('(subpath "/var/folders")')
+    expect(profile).not.toContain('(subpath "/tmp")')
+    expect(profile).not.toContain('(subpath "/private/tmp")')
+    expect(profile).toContain('(subpath "/Users/tester/.npm")')
+    expect(profile).toContain('(subpath "/Users/tester/.bun")')
+    expect(profile).toContain('(subpath "/Users/tester/Library/Caches")')
     expect(profile).toContain('(literal "/dev/null")')
     // deny must come before the re-allows (later rules win in SBPL)
     expect(profile.indexOf('(deny file-write*)')).toBeLessThan(profile.indexOf('(subpath "/proj/a")'))
+  })
+
+  it('only widens writes to the task-private temp root passed for this execution', () => {
+    const profile = buildSandboxProfile(['/proj/a'], '/Users/tester', undefined, ['/private/tmp/nioma-bash-task1'])
+    expect(profile).toContain('(allow file-write* (subpath "/private/tmp/nioma-bash-task1"))')
+    expect(profile).not.toContain('(subpath "/private/tmp"))')
+    expect(profile).not.toContain('(subpath "/private/var/folders")')
+
+    const other = buildSandboxProfile(['/proj/a'], '/Users/tester', undefined, ['/private/tmp/nioma-bash-task2'])
+    expect(other).not.toContain('nioma-bash-task1')
   })
 
   it('grants device sinks as literal-only writes', () => {
@@ -403,8 +435,9 @@ describe('write-scope detection', () => {
   it.skipIf(process.platform !== 'darwin')(
     'flags writes outside the granted root under real seatbelt',
     () => {
-      // Not tmpdir(): the profile always allows /private/var/folders, which
-      // would make every temp path look writable and hide the denial.
+      // Not tmpdir(): 虽然共享 /private/var/folders 已不再放开，这里仍用项目外的
+      // 独立目录验证未授权写入：任何不在强制写根内的目录都必须被拒绝，
+      // 否则临时路径的写权限会掩盖拒绝。
       const granted = mkdtempSync(join(process.cwd(), '.nioma-grant-'))
       const outside = mkdtempSync(join(process.cwd(), '.nioma-outside-'))
       try {

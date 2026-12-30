@@ -8,6 +8,8 @@ export const ERROR_CODES = {
   PATH_OUTSIDE_GRANT: '路径超出授权目录，拒绝访问',
   GRANT_READ_ONLY: '授权目录为只读，拒绝写入',
   SANDBOX_WRITE_DENIED: '写入超出授权目录，需要授权后才能执行',
+  /** 安全沙箱无法初始化（profile/任务临时目录/wrapper 构建失败）：拒绝执行而不是降级裸跑。 */
+  SANDBOX_INIT_FAILED: '安全沙箱初始化失败，已拒绝执行',
   BLOCKED_COMMAND: '危险命令已被拦截',
   APPROVAL_REQUIRED: '该命令需要用户确认后才能执行',
   USER_DENIED: '用户拒绝执行该命令',

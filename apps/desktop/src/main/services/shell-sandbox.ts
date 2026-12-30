@@ -6,8 +6,9 @@
  * agent.ts 里对 granted-bash 的动态导入便无法拆出独立 chunk。这里只放
  * 无状态纯函数与常量，不引入业务模块。
  */
-import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { existsSync, mkdtempSync, realpathSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 /**
  * POSIX spellings a Git Bash / MSYS shell may report for one Windows path.
@@ -80,6 +81,49 @@ export function isSandboxAvailable(): boolean {
   return process.platform === 'darwin' && existsSync(SANDBOX_EXEC)
 }
 
+/** 任务私有沙箱临时目录前缀：每次 Bash 执行一个，互不复用。 */
+export const SANDBOX_TASK_TEMP_PREFIX = 'nioma-bash-'
+
+/**
+ * 工具链真正需要的运行时缓存目录（每用户一份，不是任务临时空间）。
+ *
+ * 这是可写运行时白名单的唯一来源；系统临时目录（`/tmp`、`/private/var/folders`
+ * 整棵树）不再全局放开——每次执行改为注入一个任务私有的 TMPDIR（见
+ * {@link createSandboxTaskTempDir}），避免不同任务之间共享可写临时空间。
+ */
+export function sandboxRuntimeCacheRoots(home = homedir()): string[] {
+  return [
+    join2(home, '.npm'),
+    join2(home, '.bun'),
+    join2(home, '.cache'),
+    join2(home, 'Library/Caches'),
+  ]
+}
+
+type TempDirFactory = () => string
+
+let tempDirFactoryOverride: TempDirFactory | null = null
+
+/** 测试注入：替换任务私有临时目录创建实现（默认 `mkdtemp`）。 */
+export function setSandboxTempDirFactoryForTests(factory: TempDirFactory | null): void {
+  tempDirFactoryOverride = factory
+}
+
+/**
+ * 为一次 Bash 执行创建一个独占临时目录（沙箱内只放开这一个目录的写入，
+ * 通过 TMPDIR 暴露给命令）。返回物理路径（macOS 上 `/var` → `/private/var`），
+ * 保证 SBPL `subpath` 规则与命令看到的路径一致。
+ */
+export function createSandboxTaskTempDir(): string {
+  if (tempDirFactoryOverride) return tempDirFactoryOverride()
+  const dir = mkdtempSync(join(tmpdir(), SANDBOX_TASK_TEMP_PREFIX))
+  try {
+    return realpathSync(dir)
+  } catch {
+    return dir
+  }
+}
+
 /** Escape a path for use inside an SBPL double-quoted string. */
 function escapeSbpl(path: string): string {
   return path.replace(/[\\"]/g, '\\$&')
@@ -92,26 +136,27 @@ export function shellQuote(value: string): string {
 
 /**
  * Seatbelt profile: allow everything, then deny all writes, then re-allow
- * writes under granted roots plus the pragmatic zones a toolchain needs
- * (system temp, package-manager caches) and the device sinks a shell needs.
- * Later rules win in SBPL. Reads and network stay open — this is write
- * isolation, not full confinement.
+ * writes under granted roots, the task-private temp roots handed in for this
+ * execution, the package-manager caches a toolchain needs, and the device
+ * sinks a shell needs.
+ *
+ * There is deliberately no blanket write allowance for `/tmp` or
+ * `/private/var/folders`: those trees are shared by every task on the machine,
+ * so allowing them would let one task overwrite another's temp files. Each
+ * execution gets its own `tempRoots` entry instead (see
+ * {@link createSandboxTaskTempDir}). Later rules win in SBPL. Reads and
+ * network stay open — this is write isolation, not full confinement.
  */
 export function buildSandboxProfile(
   writeRoots: string[],
   home = homedir(),
   literals: readonly string[] = SANDBOX_LITERAL_WRITE_SINKS,
+  tempRoots: readonly string[] = [],
 ): string {
   const subpaths = [
     ...writeRoots,
-    '/private/var/folders',
-    '/var/folders',
-    '/private/tmp',
-    '/tmp',
-    join2(home, '.npm'),
-    join2(home, '.bun'),
-    join2(home, '.cache'),
-    join2(home, 'Library/Caches'),
+    ...tempRoots,
+    ...sandboxRuntimeCacheRoots(home),
   ]
   const lines = [
     '(version 1)',
@@ -127,12 +172,23 @@ function join2(base: string, tail: string): string {
   return `${base}/${tail}`
 }
 
-/** Run an already-guarded command inside the seatbelt write sandbox. */
+/**
+ * Run an already-guarded command inside the seatbelt write sandbox.
+ *
+ * `tempRoots` is the task-private temp scope for this execution; the first one
+ * is exported as TMPDIR/TMP/TEMP so well-behaved toolchains (bun, node, git,
+ * mktemp) write there instead of a shared `/tmp`.
+ */
 export function wrapWithSandbox(
   guardedCommand: string,
   writeRoots: string[],
   literals: readonly string[] = SANDBOX_LITERAL_WRITE_SINKS,
+  tempRoots: readonly string[] = [],
 ): string {
-  const profile = buildSandboxProfile(writeRoots, homedir(), literals)
-  return `${SANDBOX_EXEC} -p ${shellQuote(profile)} /bin/bash -c ${shellQuote(guardedCommand)}`
+  const profile = buildSandboxProfile(writeRoots, homedir(), literals, tempRoots)
+  const primaryTemp = tempRoots[0]
+  const scoped = primaryTemp
+    ? `export TMPDIR=${shellQuote(primaryTemp)} TMP=${shellQuote(primaryTemp)} TEMP=${shellQuote(primaryTemp)}\n${guardedCommand}`
+    : guardedCommand
+  return `${SANDBOX_EXEC} -p ${shellQuote(profile)} /bin/bash -c ${shellQuote(scoped)}`
 }

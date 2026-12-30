@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { powerShellOperations, type WindowsShell } from './windows-agent-shell'
 import { failureCode, terminalIssue } from './terminal-log'
 import { execFileSync } from 'node:child_process'
-import { statSync } from 'node:fs'
+import { rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
@@ -13,6 +13,7 @@ import {
   SANDBOX_EXEC,
   SANDBOX_LITERAL_WRITE_SINKS,
   buildSandboxProfile,
+  createSandboxTaskTempDir,
   isSandboxAvailable,
   toShellPaths,
   wrapWithSandbox,
@@ -71,8 +72,9 @@ export function preserveCheckExit(command: string): string {
  * keep their normal semantics.
  *
  * On macOS this is additionally wrapped in a seatbelt sandbox (see
- * wrapWithSandbox) that denies writes outside granted roots. Reads outside
- * grants remain allowed so toolchains (node, git, compilers) keep working.
+ * wrapWithSandbox) that denies writes outside granted roots and the single
+ * task-private temp directory of this execution. Reads outside grants remain
+ * allowed so toolchains (node, git, compilers) keep working.
  */
 export function wrapWithCwdGuard(
   command: string,
@@ -383,9 +385,44 @@ export function createGrantedBashTool(
 
         const run = (writeRoots: string[], writeLiterals: string[]) => {
           const guarded = wrapWithCwdGuard(preserveCheckExit(command), grantedRoots)
-          const inner = sandboxed
-            ? wrapWithSandbox(guarded, writeRoots, writeLiterals)
-            : guarded
+          // 每次执行一个任务私有临时目录：沙箱只放开这一个目录（经 TMPDIR 暴露），
+          // 不再全局放开 /tmp、/private/var/folders，避免不同任务共享可写临时空间。
+          let tempRoot: string | null = null
+          let inner: string
+          if (sandboxed) {
+            try {
+              tempRoot = createSandboxTaskTempDir()
+              inner = wrapWithSandbox(guarded, writeRoots, writeLiterals, [tempRoot])
+            } catch (error) {
+              if (tempRoot) {
+                try {
+                  rmSync(tempRoot, { recursive: true, force: true })
+                } catch {
+                  // 初始化已经失败，清理失败不再掩盖原因
+                }
+              }
+              throw new Error(
+                describeError(
+                  'SANDBOX_INIT_FAILED',
+                  error instanceof Error ? error.message : String(error),
+                ),
+              )
+            }
+          } else if (process.platform === 'darwin') {
+            // macOS 上 seatbelt 是 Bash 写隔离的唯一强制层：它不可用时首先拒绝，
+            // 不能静默降级成只靠 PWD 守卫执行的裸 shell。
+            throw new Error(describeError('SANDBOX_INIT_FAILED', `未找到 ${SANDBOX_EXEC}`))
+          } else {
+            inner = guarded
+          }
+          const cleanupTemp = (): void => {
+            if (!tempRoot) return
+            try {
+              rmSync(tempRoot, { recursive: true, force: true })
+            } catch {
+              // 临时目录清理失败不影响命令结果
+            }
+          }
           // Register in the OUTER (unsandboxed) shell: seatbelt denies /bin/ps,
           // so an inner prelude could never resolve its pgid. The outer shell is
           // the detached group leader; sandbox-exec and every descendant share
@@ -420,6 +457,7 @@ export function createGrantedBashTool(
             },
           }).then(
             (result) => {
+              cleanupTemp()
               if (result.exitCode !== 0 && !governance?.registry.isServiceStopExit(invocationId, result.exitCode)) {
                 terminalIssue({ ...context, exitCode: result.exitCode,
                   code: result.exitCode === null ? 'SHELL_EXITED' : failureCode(tail) })
@@ -431,6 +469,7 @@ export function createGrantedBashTool(
               return result
             },
             (error: unknown) => {
+              cleanupTemp()
               const message = error instanceof Error ? error.message : ''
               if (message !== 'aborted') terminalIssue({ ...context,
                 code: message.startsWith('timeout:') ? 'TIMEOUT' : 'SHELL_EXEC_FAILED' })
