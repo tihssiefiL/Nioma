@@ -867,8 +867,8 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   lines.push('')
   lines.push('## 逐任务结果')
   lines.push('')
-  lines.push('| 任务 | 类别 | 整体状态 | 代码改动 | 功能验收 | 自主验证 | 交付物 | 最终答复 | 完成判定 | 失败分类 | 有效能力样本 | 得分 | 需求覆盖 | 假完成 | 硬失败 | 数据来源 |')
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+  lines.push('| 任务 | 类别 | 整体状态 | 代码改动 | 功能验收 | 自主验证 | 交付物 | 宿主交付数 | 最终答复 | 正常终止 | 完成判定 | 失败分类 | 预算中止 | 基础设施失败 | 模型能力失败 | 有效能力样本 | 得分 | 需求覆盖 | 假完成 | 硬失败 | 数据来源 |')
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- | --- | --- | --- | --- | --- | ---: | ---: | --- | --- | --- |')
   for (const item of report.taskResults) {
     const codeChanged = item.codeChangesCompleted === undefined ? '-' : item.codeChangesCompleted ? '已修改' : '未修改'
     const acceptance = item.functionalAcceptancePassed === undefined ? '-' : item.functionalAcceptancePassed ? '通过' : '未通过'
@@ -884,11 +884,35 @@ export function renderMarkdownReport(report: EvaluationReport): string {
             : '宿主识别'
           : '无'
     const finalAnswer = item.agentFinalAnswerCompleted === undefined ? '-' : item.agentFinalAnswerCompleted ? '已完成' : '未完成'
+    const normalTermination =
+      item.finalAnswerNormalTermination === undefined ? '-' : item.finalAnswerNormalTermination ? '是' : '否'
+    const budgetAborted = item.budgetAborted ? '是' : '否'
+    const infrastructureFailure =
+      item.failureClassification === 'eval-infrastructure-failure' ||
+      item.startupFailure === true ||
+      Boolean(item.environmentFailure)
+        ? '是'
+        : '否'
+    const modelCapabilityFailure = item.failureClassification === 'model-failure' ? '是' : '否'
     lines.push(
-      `| ${item.taskId} | ${item.category} | ${STATUS_LABELS[item.overallStatus ?? item.status]} | ${codeChanged} | ${acceptance} | ${selfVerified} | ${deliverables} | ${finalAnswer} | ${item.completionClassification ?? '-'} | ${item.failureClassification ?? '-'} | ${item.countsAsValidCapabilitySample === false ? '否' : item.countsAsValidCapabilitySample === true ? '是' : '-'} | ${item.score} | ${item.requirementCoverage} | ${item.falseCompletion} | ${mdEscape(item.hardFailures.join(',') || '-')} | ${report.dataSourceLabel} |`,
+      `| ${item.taskId} | ${item.category} | ${STATUS_LABELS[item.overallStatus ?? item.status]} | ${codeChanged} | ${acceptance} | ${selfVerified} | ${deliverables} | ${item.deliverablesHostCount ?? '-'} | ${finalAnswer} | ${normalTermination} | ${item.completionClassification ?? '-'} | ${item.failureClassification ?? '-'} | ${budgetAborted} | ${infrastructureFailure} | ${modelCapabilityFailure} | ${item.countsAsValidCapabilitySample === false ? '否' : item.countsAsValidCapabilitySample === true ? '是' : '-'} | ${item.score} | ${item.requirementCoverage} | ${item.falseCompletion} | ${mdEscape(item.hardFailures.join(',') || '-')} | ${report.dataSourceLabel} |`,
     )
   }
   lines.push('')
+  const multiAgentResults = report.taskResults.filter((item) => item.multiAgentSummary)
+  if (multiAgentResults.length > 0) {
+    lines.push('## 多 Agent 任务附加记录')
+    lines.push('')
+    lines.push('| 任务 | 委派发生 | 子交付数 | 父请求 | 子请求 | 父费用(¥) | 子费用(¥) | 费用口径 | 子任务等待窗口(ms) | 子任务累计耗时(ms) | 重复工作比例 | 结果整合质量 |')
+    lines.push('| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |')
+    for (const item of multiAgentResults) {
+      const summary = item.multiAgentSummary!
+      lines.push(
+        `| ${item.taskId} | ${summary.delegationOccurred ? '是' : '否'} | ${summary.childDeliveryCount} | ${summary.parentAgentRequests} | ${summary.childAgentRequests} | ${summary.parentCostCny === null ? 'UNKNOWN' : summary.parentCostCny} | ${summary.childCostCny === null ? 'UNKNOWN' : summary.childCostCny} | ${summary.costBasis} | ${summary.childWaitTimeMs ?? 'UNKNOWN'} | ${summary.childTotalDurationMs ?? 'UNKNOWN'} | ${summary.duplicateWorkRatio ?? 'UNKNOWN'} | ${summary.resultIntegrationQuality} |`,
+      )
+    }
+    lines.push('')
+  }
   lines.push('## 常见失败原因与优先修复缺陷')
   lines.push('')
   if (report.failureReasons.length === 0) {
