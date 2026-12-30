@@ -1,0 +1,237 @@
+/**
+ * Round 24.3 真实评测配置（默认 dry-run；真实执行必须显式授权）。
+ * 不在配置中保存 API Key（只从环境变量读取，报告不输出）。
+ */
+import { ROUND_2421_SCENARIOS } from '../round24.2.1/scenarios'
+
+export type RealEvalMode = 'A' | 'B' | 'C' | 'D'
+export type ProviderKind = 'openai-compatible' | 'anthropic-messages'
+
+export interface PriceConfig {
+  inputPerMillionTokens: number
+  outputPerMillionTokens: number
+  currency: string
+  /** 缓存读取/写入价格未知时保持 null，不编造费用。 */
+  cacheReadPerMillionTokens: number | null
+  cacheWritePerMillionTokens: number | null
+}
+
+export interface RealEvalConfig {
+  dryRun: boolean
+  authorized: boolean
+  modes: RealEvalMode[]
+  provider: ProviderKind
+  model: string
+  scenarios: string[]
+  maxRequests: number
+  maxInputTokens: number
+  maxOutputTokens: number
+  maxCost: number | null
+  price: PriceConfig | null
+  timeoutMs: number
+  failStop: boolean
+  resume: boolean
+  checkpointPath: string
+  reportPath: string
+  workspaceRoot: string | null
+  runId: string
+  repeat: number
+}
+
+export interface ParsedConfigResult {
+  config: RealEvalConfig
+  warnings: string[]
+}
+
+export class ConfigError extends Error {}
+
+function parseList(value: string | undefined): string[] {
+  if (!value) return []
+  return value
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+}
+
+function parsePositiveInt(name: string, value: string | undefined, fallback: number): number {
+  if (value === undefined) return fallback
+  const parsed = Number(value)
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new ConfigError(`${name} 必须是正整数，收到：${value}`)
+  }
+  return parsed
+}
+
+function parseNonNegativeNumber(name: string, value: string | undefined): number | null {
+  if (value === undefined) return null
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new ConfigError(`${name} 必须是非负数，收到：${value}`)
+  }
+  return parsed
+}
+
+export const DEFAULT_REAL_EVAL_MODES: RealEvalMode[] = ['A', 'B', 'C', 'D']
+export const DEFAULT_REAL_EVAL_PROVIDER: ProviderKind = 'openai-compatible'
+
+export function parseRealEvalConfig(
+  argv: string[],
+  env: Record<string, string | undefined>,
+  now = new Date(),
+): ParsedConfigResult {
+  const warnings: string[] = []
+  const args = new Map<string, string | boolean>()
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]!
+    if (!token.startsWith('--')) continue
+    const key = token.slice(2)
+    const next = argv[index + 1]
+    if (next !== undefined && !next.startsWith('--')) {
+      args.set(key, next)
+      index += 1
+    } else {
+      args.set(key, true)
+    }
+  }
+  const get = (key: string): string | undefined => {
+    const value = args.get(key)
+    return typeof value === 'string' ? value : undefined
+  }
+  const has = (key: string): boolean => args.has(key)
+
+  const modes = (has('modes') ? parseList(get('modes')) : parseList(get('mode'))) as RealEvalMode[]
+  const selectedModes = modes.length > 0 ? modes : [...DEFAULT_REAL_EVAL_MODES]
+  for (const mode of selectedModes) {
+    if (!['A', 'B', 'C', 'D'].includes(mode)) {
+      throw new ConfigError(`不支持的评测模式：${mode}（允许 A/B/C/D）`)
+    }
+  }
+
+  const provider = (get('provider') ?? DEFAULT_REAL_EVAL_PROVIDER) as ProviderKind
+  if (!['openai-compatible', 'anthropic-messages'].includes(provider)) {
+    throw new ConfigError(`不支持的 Provider：${provider}`)
+  }
+  const model = get('model') ?? env.NIOMA_EVAL_MODEL ?? ''
+  const allScenarioIds = ROUND_2421_SCENARIOS.map((scenario) => scenario.id)
+  const requestedScenarios = parseList(get('scenarios'))
+  const scenarios = requestedScenarios.length > 0 ? requestedScenarios : allScenarioIds
+  for (const id of scenarios) {
+    if (!allScenarioIds.includes(id)) {
+      throw new ConfigError(`未知场景：${id}`)
+    }
+  }
+
+  const maxRequests = parsePositiveInt('max-requests', get('max-requests'), 400)
+  const maxInputTokens = parsePositiveInt('max-input-tokens', get('max-input-tokens'), 2_000_000)
+  const maxOutputTokens = parsePositiveInt('max-output-tokens', get('max-output-tokens'), 200_000)
+  const maxCost = parseNonNegativeNumber('max-cost', get('max-cost'))
+  const inputPrice = parseNonNegativeNumber('price-input-per-mtok', get('price-input-per-mtok'))
+  const outputPrice = parseNonNegativeNumber('price-output-per-mtok', get('price-output-per-mtok'))
+  const cacheReadPrice = parseNonNegativeNumber('price-cache-read-per-mtok', get('price-cache-read-per-mtok'))
+  const cacheWritePrice = parseNonNegativeNumber('price-cache-write-per-mtok', get('price-cache-write-per-mtok'))
+  const currency = get('currency') ?? 'CNY'
+
+  let price: PriceConfig | null = null
+  if (inputPrice !== null || outputPrice !== null) {
+    if (inputPrice === null || outputPrice === null) {
+      throw new ConfigError('价格配置不完整：必须同时提供 --price-input-per-mtok 与 --price-output-per-mtok')
+    }
+    price = {
+      inputPerMillionTokens: inputPrice,
+      outputPerMillionTokens: outputPrice,
+      currency,
+      cacheReadPerMillionTokens: cacheReadPrice,
+      cacheWritePerMillionTokens: cacheWritePrice,
+    }
+  }
+  if (maxCost !== null && price === null) {
+    throw new ConfigError('设置了费用上限但未提供输入/输出单价；未知价格时不编造费用，拒绝执行')
+  }
+
+  const realFlag = has('real') && get('real') !== 'false'
+  const dryRunFlag = has('dry-run')
+  if (realFlag && dryRunFlag) throw new ConfigError('--real 与 --dry-run 不能同时使用')
+  const dryRun = !realFlag
+  const authorizeEnv = env.NIOMA_EVAL_REAL_AUTHORIZED === '1'
+  const authorizeFlag = has('authorize-real-eval')
+  const authorized = !dryRun && authorizeEnv && authorizeFlag
+  if (!dryRun && !authorized) {
+    throw new ConfigError(
+      '真实执行必须显式授权：同时传入 --real --authorize-real-eval 并设置 NIOMA_EVAL_REAL_AUTHORIZED=1',
+    )
+  }
+  if (!dryRun) {
+    if (!model) throw new ConfigError('真实执行必须指定 --model 或 NIOMA_EVAL_MODEL')
+    if (!get('base-url') && !env.NIOMA_EVAL_BASE_URL) {
+      throw new ConfigError('真实执行必须指定 --base-url 或 NIOMA_EVAL_BASE_URL')
+    }
+    if (!env.NIOMA_EVAL_API_KEY) {
+      throw new ConfigError('真实执行缺少 NIOMA_EVAL_API_KEY（仅从环境变量读取，不写入报告）')
+    }
+  }
+
+  const timeoutMs = parsePositiveInt('timeout-ms', get('timeout-ms'), 60_000)
+  const repeat = parsePositiveInt('repeat', get('repeat'), 1)
+  const failStop = !has('no-fail-stop')
+  const resume = !has('no-resume')
+  const runId = get('run-id') ?? `round24.3-${now.toISOString().replace(/[:.]/g, '-')}`
+  const checkpointPath =
+    get('checkpoint') ?? `../Nioma-doc/research/agent-eval/round24.3/checkpoint-${runId}.json`
+  const reportPath =
+    get('report') ?? `../Nioma-doc/research/agent-eval/round24.3/report-${runId}.json`
+  const workspaceRoot = get('workspace-root') ?? null
+  if (workspaceRoot !== null && !env.NIOMA_EVAL_ALLOW_CUSTOM_WORKSPACE_ROOT) {
+    warnings.push('默认拒绝自定义 workspace-root；仅隔离临时目录可用（未设置 NIOMA_EVAL_ALLOW_CUSTOM_WORKSPACE_ROOT）')
+  }
+
+  return {
+    config: {
+      dryRun,
+      authorized,
+      modes: selectedModes,
+      provider,
+      model,
+      scenarios,
+      maxRequests,
+      maxInputTokens,
+      maxOutputTokens,
+      maxCost,
+      price,
+      timeoutMs,
+      failStop,
+      resume,
+      checkpointPath,
+      reportPath,
+      workspaceRoot: env.NIOMA_EVAL_ALLOW_CUSTOM_WORKSPACE_ROOT ? workspaceRoot : null,
+      runId,
+      repeat,
+    },
+    warnings,
+  }
+}
+
+/** 可写进报告/日志的安全配置摘要（不含 Key，baseUrl 已省略查询串与凭据）。 */
+export function safeConfigSummary(config: RealEvalConfig): Record<string, unknown> {
+  return {
+    dryRun: config.dryRun,
+    authorized: config.authorized,
+    modes: config.modes,
+    provider: config.provider,
+    model: config.model || null,
+    scenarioCount: config.scenarios.length,
+    scenarios: config.scenarios,
+    limits: {
+      maxRequests: config.maxRequests,
+      maxInputTokens: config.maxInputTokens,
+      maxOutputTokens: config.maxOutputTokens,
+      maxCost: config.maxCost,
+      costKnown: config.price !== null,
+      currency: config.price?.currency ?? null,
+    },
+    timeoutMs: config.timeoutMs,
+    failStop: config.failStop,
+    resume: config.resume,
+    repeat: config.repeat,
+    runId: config.runId,
+  }
+}
