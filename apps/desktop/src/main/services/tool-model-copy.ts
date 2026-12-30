@@ -22,7 +22,7 @@ interface ToolCopyOverride {
 export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   read: {
     description:
-      'Read a text file or image (jpg/png/gif/webp/bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB; use offset/limit to continue reading large files.',
+      'Read text/image file (jpg/png/gif/webp/bmp); images as attachments. Truncated to 2000 lines/50KB; use offset/limit for large files. 可并行；未变不重读。',
     parameterDescriptions: {
       path: 'File path (relative or absolute)',
       offset: 'Start line (1-indexed)',
@@ -31,7 +31,7 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   grep: {
     description:
-      'Search file contents by regex or literal. Returns file paths, line numbers and matching lines; respects .gitignore; truncated to 100 matches or 50KB, long lines to 500 chars.',
+      'Search contents by regex/literal. Returns paths, line numbers, matches; respects .gitignore; max 100 matches/50KB, lines 500 chars. 无匹配正常；可并行。',
     parameterDescriptions: {
       pattern: 'Pattern (regex or literal string)',
       path: 'Directory or file to search (default: current directory)',
@@ -44,7 +44,7 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   find: {
     description:
-      'Search for files by glob pattern. Returns matching paths relative to the search directory; respects .gitignore; truncated to 1000 results or 50KB.',
+      'Find files by glob pattern; paths relative to search dir; respects .gitignore; max 1000/50KB. 可并行。',
     parameterDescriptions: {
       pattern: "Glob relative to the search directory, e.g. 'src/**/*.ts'; without '/' matches file names at any depth",
       path: 'Directory to search in (default: current directory)',
@@ -73,7 +73,7 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   bash: {
     description:
-      'Run a bash command in the working directory. Returns stdout and stderr, truncated to the last 2000 lines or 50KB; truncated full output is saved to a temp file. Optional timeout in seconds.',
+      'Run a bash command in cwd; returns stdout/stderr (tail 2000 lines/50KB; full saved to temp file); optional timeout seconds. Exit 0=ok; non-zero=error even with 2>/dev/null. Prefer parallel read/grep/find; use ; not && for optional files.',
     parameterDescriptions: {
       command: 'Shell command to execute',
       timeout: 'Timeout in seconds (no default)',

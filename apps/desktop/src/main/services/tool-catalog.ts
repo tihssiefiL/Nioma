@@ -108,9 +108,16 @@ export const REQUIRED_TOOL_NAMES: readonly string[] = [
  * 只检查「缺」不检查「多」：多出来的工具（未来新增的）不需要立刻登记，但缺一个
  * 就意味着模型看不到它，必须当场失败而不是留到用户发现「Agent 不会用某个功能」。
  */
-export function assertToolCoverage(customToolNames: readonly string[]): void {
+export function assertToolCoverage(
+  customToolNames: readonly string[],
+  options: { planApproval?: boolean } = {},
+): void {
   const registered = new Set(customToolNames)
-  const missing = REQUIRED_TOOL_NAMES.filter((name) => !registered.has(name))
+  // propose_plan 只在启用方案审批的会话注册；未启用时缺它是预期行为，其它工具仍必须齐全。
+  const required = REQUIRED_TOOL_NAMES.filter(
+    (name) => name !== 'propose_plan' || options.planApproval === true,
+  )
+  const missing = required.filter((name) => !registered.has(name))
   if (missing.length > 0) {
     throw new Error(`工具未注册，模型将看不到它们：${missing.join('、')}`)
   }

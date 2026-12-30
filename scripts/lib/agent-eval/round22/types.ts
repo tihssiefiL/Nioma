@@ -502,6 +502,14 @@ export interface TaskEvaluation {
   toolExecutionEvidence?: 'complete' | 'incomplete' | 'missing'
   /** 工具失败证据（工具名/错误码/退出码/脱敏摘要/归因），保留原始证据不丢。 */
   toolFailureEvidence?: RequestToolExecutionDiagnostic[]
+  /** 独立代码功能验收是否通过（全部验收检查通过）。 */
+  functionalAcceptancePassed?: boolean
+  /** Agent 是否在最后修改后实际运行过成功验证命令（非模型自述）。 */
+  agentSelfVerified?: boolean
+  /** Agent 是否交付了最终答复文本（非空最终回复）。 */
+  agentFinalAnswerCompleted?: boolean
+  /** 整体任务状态（与 status 相同；保留 blocked 等原始结论）。 */
+  overallStatus?: EvaluationStatus
   durationMs: number | null
   notes: string[]
 }

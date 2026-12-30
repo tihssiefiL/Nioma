@@ -4,6 +4,11 @@ import {
   type EvalTraceControl,
 } from '../main/services/eval-request-trace'
 import { ToolLoop } from './tool-loop'
+import {
+  TurnBudgetTracker,
+  parseTurnBudgetLimits,
+  type TurnBudgetLimits,
+} from './turn-budget'
 import { ExecutionTimelineStore, type TimelineRunHandle } from './execution-timeline'
 import { LiveUsage } from './live-usage'
 import { createTurnBilling } from './turn-billing'
@@ -57,7 +62,7 @@ import {
 } from '@nioma/protocol'
 import { CHANNEL_VENDORS, isProviderType } from '@nioma/protocol'
 import { buildRunOptions } from './run-options'
-import { buildSessionToolset, sessionToolFlags } from './tool-set'
+import { buildSessionToolset, sessionToolFlags, shouldRegisterPlanTool } from './tool-set'
 import {
   buildChannelRunModel,
   buildProviderRegistration,
@@ -384,6 +389,8 @@ export interface AgentRunOptions {
   recovery?: { fromTurnId: string; auto?: boolean }
   /** 面向用户显示的输入（与模型提示词分离时使用）。 */
   visibleInput?: string
+  /** 本轮执行预算感知限制（只用于提示模型收尾，不改变真实预算闸门）。 */
+  turnBudget?: TurnBudgetLimits
 }
 
 const encryptedRuntimeLogRouting =
@@ -1218,6 +1225,11 @@ async function runAgent(
     const unresolvedToolFailures = new ToolFailureTracker(8)
     const prematureContinueBudget = prematureContinueEnabled() ? 1 : 0
     let prematureReminderPending: string | undefined
+    // 第二十三轮：执行预算感知。只读环境变量/显式选项，不修改真实请求预算；
+    // 未配置时不注入任何提示，普通会话行为保持不变。
+    const turnBudget = new TurnBudgetTracker(
+      options.turnBudget ?? parseTurnBudgetLimits(process.env),
+    )
     const baseTools = [
       createGrantedReadTool(readGrants, pi, fileCoordination.tracker, {
         readFile: async (path) => {
@@ -1438,20 +1450,30 @@ async function runAgent(
       }),
       // 方案审批：改文件前先把“要做什么”交给用户点头。批准结果只影响本轮，
       // 用户下一次发消息时重新征询（除非选了“本会话不用再问”）。
-      createPlanTool(pi, typebox, {
-        required: () => options.planApproval === true,
-        request: async (plan: ProposedPlan) => {
-          const answer = (await requestHost(
-            'planApproval',
-            { sessionId, runId, ...plan, timeoutMs: PLAN_TIMEOUT_MS },
-            0,
-          )) as PlanAnswer
-          return answer ?? { decision: 'reject', source: 'cancelled' }
-        },
-        onApproved: (planId) => {
-          approvedPlanId = planId
-        },
-      }),
+      // 未启用方案审批时完全不暴露该工具：避免模型把一轮请求浪费在必然被跳过的方案上。
+      ...(shouldRegisterPlanTool({
+        mode: options.mode,
+        scope: options.scope,
+        tools: options.tools,
+        planApproval: options.planApproval,
+      })
+        ? [
+            createPlanTool(pi, typebox, {
+              required: () => options.planApproval === true,
+              request: async (plan: ProposedPlan) => {
+                const answer = (await requestHost(
+                  'planApproval',
+                  { sessionId, runId, ...plan, timeoutMs: PLAN_TIMEOUT_MS },
+                  0,
+                )) as PlanAnswer
+                return answer ?? { decision: 'reject', source: 'cancelled' }
+              },
+              onApproved: (planId) => {
+                approvedPlanId = planId
+              },
+            }),
+          ]
+        : []),
       // 交付声明：不写文件，只把“这次交付了什么”记进本轮记录。
       createPresentTool(pi, typebox, {
         onPresent: (items) => {
@@ -1698,6 +1720,8 @@ async function runAgent(
           if (continuity) extras.push(continuity)
           const failureReminder = formatFailureContinuityReminder(unresolvedToolFailures.entries())
           if (failureReminder) extras.push(failureReminder)
+          const budgetReminder = turnBudget.formatReminder()
+          if (budgetReminder) extras.push(budgetReminder)
           if (extras.length === 0) return { messages }
           // 附加到最后一条用户消息而不是新增消息：保持「最后一条用户消息」仍是
           // 用户原话（含原始需求标记），不累积消息条数；只在发往模型的上下文生效，
@@ -1743,7 +1767,7 @@ async function runAgent(
             })
             if (!event.isError) return undefined
             if (text.includes('[恢复建议]')) return undefined
-            const hint = recoveryHintText(event.toolName, text)
+            const hint = recoveryHintText(event.toolName, text, { input: event.input })
             return { content: [...(event.content ?? []), { type: 'text' as const, text: hint }] }
           } catch {
             return undefined
@@ -1774,6 +1798,11 @@ async function runAgent(
           } catch {
             return undefined
           }
+        })
+        // 预算感知始终注册（不依赖 --nioma-inspect-prompts 的时间线开关）：
+        // 按实际发出的 Provider 请求计数（含压缩摘要请求），与外部预算闸门一致。
+        extension.on('before_provider_request', () => {
+          turnBudget.onRequestStarted()
         })
         if (!timeline) return
         extension.on('before_agent_start', event => {
@@ -1881,7 +1910,12 @@ async function runAgent(
                 // 覆盖校验看的是**注册**集合，不是过滤后的集合：白名单收窄
                 // 不应该把「某个工具没注册」这个错误掩盖成「本轮不需要」。
                 // 通用助手刻意只注册一个子集，不适用这份完整清单。
-                if (!generalSession) assertToolCoverage(toolset.registered.map((tool) => tool.name))
+                if (!generalSession) {
+                  assertToolCoverage(
+                    toolset.registered.map((tool) => tool.name),
+                    { planApproval: options.planApproval === true },
+                  )
+                }
                 return effectiveTools.map((tool) => tool.name)
               })(),
               // `mcp__` entries make Pi filter MCP tools by this allowlist, so
@@ -2049,6 +2083,7 @@ async function runAgent(
       } else if (event.type === 'message_end' && event.message.role === 'assistant') {
         const assistant = event.message
         const { stopReason, usage } = assistant
+        turnBudget.onUsage(usage)
         billing.record(usage, assistant.timestamp)
         if (started !== undefined && first !== undefined &&
           stopReason !== 'error' && stopReason !== 'aborted') {
@@ -2268,8 +2303,18 @@ async function runAgent(
         // 稳定失败语义同样进入步骤输出（校验错误绕过 guard 时也带结构化恢复建议）。
         const annotatedOutput =
           event.isError && !rawOutput.includes('[恢复建议]')
-            ? `${rawOutput}${recoveryHintText(event.toolName, rawOutput)}`
+            ? `${rawOutput}${recoveryHintText(event.toolName, rawOutput, {
+                input: toolArgsById.get(event.toolCallId),
+                ...(execution?.exitCode !== undefined && execution?.exitCode !== null
+                  ? { exitCode: execution.exitCode }
+                  : {}),
+              })}`
             : rawOutput
+        turnBudget.onToolExecuted(
+          event.toolName,
+          toolArgsById.get(event.toolCallId),
+          event.isError,
+        )
         const step: ToolStep = {
           id: event.toolCallId,
           name: event.toolName,

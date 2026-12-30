@@ -32,6 +32,7 @@ import {
   collectTaskToolFailures,
   isHostEnvironmentToolFailure,
 } from './tool-failure-evidence'
+import { computeAgentExecutionDimensions } from './execution-dimensions'
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(MODULE_DIR, '../../../..')
@@ -729,6 +730,7 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     isStartupFailureStage(failureStage as FailureStage) &&
     evidence?.modelRequestStarted !== true
   const toolFailureEvidence = collectTaskToolFailures(evidence?.requestDiagnostics)
+  const executionDimensions = computeAgentExecutionDimensions({ evidence, checks })
   const hostEnvironmentToolFailure = toolFailureEvidence.some((item) => isHostEnvironmentToolFailure(item))
   if (hostEnvironmentToolFailure && status !== 'completed') {
     notes.push('工具执行环境受限（宿主权限/沙箱），非模型能力失败；保留原始评分与失败证据')
@@ -774,6 +776,8 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     ...(failureInfo.budgetAborted ? { budgetAborted: true } : {}),
     toolExecutionEvidence,
     ...(toolFailureEvidence.length > 0 ? { toolFailureEvidence } : {}),
+    ...executionDimensions,
+    overallStatus: status,
     durationMs:
       evidence?.startedAt !== undefined && evidence?.finishedAt !== undefined
         ? Math.max(0, evidence.finishedAt - evidence.startedAt)

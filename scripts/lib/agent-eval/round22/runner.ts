@@ -21,6 +21,7 @@ import { setSessionAutoMode } from '../runner'
 import { evaluateTask } from './evaluator'
 import { BudgetController, estimateCostCny, type PriceTable } from './budget'
 import { createBudgetGate, type BudgetGate } from './budget-gate'
+import { buildTurnBudgetEnv } from './runtime-budget-env'
 import type { MockModelOptions } from '../mock-model'
 import { isAllowedPath } from './catalog'
 import { ResourceScope, type CleanupReport } from '../resource-lifecycle'
@@ -38,14 +39,17 @@ import {
 } from './runtime-retry'
 import { analyzeContextComposition } from './context-composition'
 import { opencodeGoA1SyntheticUsage } from './fixtures/opencode-go-usage'
-import { buildToolExecutionDiagnostic } from './tool-failure-evidence'
+import {
+  mergeRequestDiagnosticsWithSteps,
+  renderRequestDiagnosticsJsonl,
+  type DiagnosticJsonlEntry,
+} from './diagnostic-merge'
 import type {
   ChildDeliveryView,
   ContextEvidenceView,
   EvalMode,
   ModelUsageRecord,
   RequestDiagnostic,
-  RequestToolExecutionDiagnostic,
   TaskDef,
   TaskEvaluation,
   TaskRunEvidence,
@@ -514,6 +518,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
   const extraCleanupReports: CleanupReport[] = []
   const extraResidualPaths = new Set<string>()
   const requestDiagnostics: RequestDiagnostic[] = []
+  const diagnosticEventLog: DiagnosticJsonlEntry[] = []
   const diagnosticsDir = options.diagnosticsDir
   const diagnosticsJsonlPath = diagnosticsDir ? join(diagnosticsDir, 'request-diagnostics.jsonl') : null
   if (diagnosticsDir) {
@@ -529,14 +534,25 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     )
     if (existingIndex >= 0) requestDiagnostics[existingIndex] = diagnostic
     else requestDiagnostics.push(diagnostic)
+    const safe: RequestDiagnostic = {
+      ...diagnostic,
+      ...(diagnostic.error ? { error: redactErrorSummary(diagnostic.error) } : {}),
+      ...(diagnostic.rejectionReason ? { rejectionReason: redactErrorSummary(diagnostic.rejectionReason) } : {}),
+      notes: (diagnostic.notes ?? []).map((note) => redactErrorSummary(note)),
+    }
+    const loggedAt = Date.now()
+    const normalizedEvent = event === 'started' || event === 'completed' || event === 'rejected'
+      ? event
+      : 'completed'
+    diagnosticEventLog.push({
+      event: normalizedEvent,
+      taskId,
+      runId: runId ?? taskId,
+      loggedAt,
+      record: safe,
+    })
     if (!diagnosticsJsonlPath) return
     try {
-      const safe: RequestDiagnostic = {
-        ...diagnostic,
-        ...(diagnostic.error ? { error: redactErrorSummary(diagnostic.error) } : {}),
-        ...(diagnostic.rejectionReason ? { rejectionReason: redactErrorSummary(diagnostic.rejectionReason) } : {}),
-        notes: (diagnostic.notes ?? []).map((note) => redactErrorSummary(note)),
-      }
       appendFileSync(
         diagnosticsJsonlPath,
         `${JSON.stringify({
@@ -544,7 +560,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
           event,
           taskId,
           runId: runId ?? taskId,
-          loggedAt: Date.now(),
+          loggedAt,
           ...safe,
         })}\n`,
         'utf8',
@@ -818,6 +834,13 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
       bindEvalSessions(harness.home, { channelId: applied.channelId, modelId: activeModelId })
     }
     harnessHadCredentials = harness.credentialsInstalled()
+    // 执行预算感知：把当前任务剩余请求/Token 额度告诉运行时（只读快照，
+    // 不修改真实预算；实际请求仍由代理侧预算闸门硬拦截）。
+    for (const [key, value] of Object.entries(
+      buildTurnBudgetEnv({ budget: options.budget, taskId: budgetTaskId }),
+    )) {
+      harness.env[key] = value
+    }
 
     currentStage = 'electron-launch'
     const launched = await harness.launch()
@@ -999,32 +1022,7 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
     : []
   const workspaceDir = harness?.project ?? ''
   // 把工具执行结果/耗时合并进逐请求诊断（按工具名顺序匹配；缺失记录保持 UNKNOWN）。
-  const stepPool = allSteps.map((step, index) => ({ step, index, used: false }))
-  const mergedDiagnostics: RequestDiagnostic[] = requestDiagnostics.map((diagnostic) => {
-    if (!diagnostic.toolCallNames || diagnostic.toolCallNames.length === 0) return diagnostic
-    const executions: RequestToolExecutionDiagnostic[] = diagnostic.toolCallNames.map((name) => {
-      const match = stepPool.find((item) => !item.used && item.step.name === name)
-      if (!match) return { name, success: 'UNKNOWN', durationMs: null }
-      match.used = true
-      const status = match.step.status
-      const success =
-        status === 'error' || status === 'failed'
-          ? false
-          : status === 'ok' || status === 'completed' || status === 'success'
-            ? true
-            : 'UNKNOWN'
-      return buildToolExecutionDiagnostic({
-        name,
-        success,
-        durationMs: match.step.durationMs ?? null,
-        ...(status ? { status } : {}),
-        ...(match.step.input !== undefined ? { input: match.step.input } : {}),
-        ...(match.step.output !== undefined ? { output: match.step.output } : {}),
-        ...(match.step.execution ? { execution: match.step.execution } : {}),
-      })
-    })
-    return { ...diagnostic, toolExecutions: executions }
-  })
+  const mergedDiagnostics = mergeRequestDiagnosticsWithSteps(requestDiagnostics, allSteps)
   if (diagnosticsDir) {
     try {
       writeFileSync(
@@ -1032,6 +1030,14 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
         `${JSON.stringify({ taskId, runId: runId ?? taskId, generatedAt: Date.now(), diagnostics: mergedDiagnostics }, null, 2)}\n`,
         'utf8',
       )
+      // 用补齐后的诊断重写 JSONL，确保流式落盘记录与最终 task 证据口径一致。
+      if (diagnosticsJsonlPath && diagnosticEventLog.length > 0) {
+        writeFileSync(
+          diagnosticsJsonlPath,
+          renderRequestDiagnosticsJsonl(diagnosticEventLog, mergedDiagnostics),
+          'utf8',
+        )
+      }
     } catch {
       // 诊断汇总写入失败不阻断任务。
     }

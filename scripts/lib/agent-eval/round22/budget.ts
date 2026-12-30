@@ -246,6 +246,8 @@ export interface BudgetSnapshot {
   userStopped: boolean
   tasksStarted: number
   requestsStarted: number
+  /** 预算控制器拒绝的请求次数（未转发上游）；与代理闸门统计的预算拒绝口径一致。 */
+  budgetRejections: number
   activeTasks: number
   activeRequests: number
   settledRequests: number
@@ -771,6 +773,7 @@ export class BudgetController {
   private userStoppedFlag = false
   private tasksStarted = 0
   private requestsStarted = 0
+  private budgetRejections = 0
   private activeTasks = 0
   private settledRequests = 0
   private releasedRequests = 0
@@ -1307,6 +1310,8 @@ export class BudgetController {
         estimatedOutputTokens: checked.estimatedOutput,
         ...(input.estimatedCostCny !== undefined ? { estimatedCostCny: input.estimatedCostCny } : {}),
       })
+    } else {
+      this.budgetRejections += 1
     }
     return checked.decision
   }
@@ -1330,7 +1335,10 @@ export class BudgetController {
     requestTraceIntent?: string
   }): ReservationDecision {
     const checked = this.checkRequestInternal(input)
-    if (!checked.decision.allowed) return checked.decision
+    if (!checked.decision.allowed) {
+      this.budgetRejections += 1
+      return checked.decision
+    }
     this.reservationSequence += 1
     const id = `${this.instanceId}-res-${this.reservationSequence}`
     const reservation: InternalReservation = {
@@ -1762,6 +1770,7 @@ export class BudgetController {
       userStopped: this.userStoppedFlag,
       tasksStarted: this.tasksStarted,
       requestsStarted: this.requestsStarted,
+      budgetRejections: this.budgetRejections,
       activeTasks: this.activeTasks,
       activeRequests: active.length,
       settledRequests: this.settledRequests,

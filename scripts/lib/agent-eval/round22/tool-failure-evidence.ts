@@ -238,14 +238,35 @@ export function collectTaskToolFailures(
   return failures
 }
 
-/** 从任务验收结果中汇总工具失败证据。 */
+/** 从任务验收结果中汇总工具失败证据（统一字段为 FailureToolEvidence.toolName）。 */
 export function collectToolFailuresFromEvaluations(
   evaluations: readonly TaskEvaluation[],
-): Array<RequestToolExecutionDiagnostic & { taskId: string }> {
-  const failures: Array<RequestToolExecutionDiagnostic & { taskId: string }> = []
+): Array<{
+  taskId?: string
+  toolName: string
+  success?: boolean | 'UNKNOWN'
+  status?: string
+  errorCode?: string
+  exitCode?: number | null
+  errorSummary?: string
+  failureAttribution?: string
+  commandCategory?: string
+  commandExecutable?: string
+  stderrSummary?: string
+  durationMs?: number | null
+  timedOut?: boolean
+  cancelled?: boolean
+  outputTruncated?: boolean
+  evidenceCompleteness?: 'complete' | 'partial' | 'insufficient'
+}> {
+  const failures: Array<(RequestToolExecutionDiagnostic & { taskId: string }) | { taskId?: string; toolName: string }> = []
   for (const evaluation of evaluations) {
     for (const item of evaluation.toolFailureEvidence ?? []) {
-      failures.push({ ...item, taskId: evaluation.taskId })
+      failures.push({
+        ...item,
+        taskId: evaluation.taskId,
+        toolName: item.name || 'UNKNOWN',
+      } as RequestToolExecutionDiagnostic & { taskId: string; toolName: string })
     }
   }
   return failures

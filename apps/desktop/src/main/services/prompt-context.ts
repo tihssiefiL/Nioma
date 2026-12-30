@@ -177,6 +177,8 @@ const COMPLETION_RULES =
   '- 按功能阶段验证，关联修改完成后集中检查，修复失败后复验。遵守项目验收要求。验证命令单独执行，避免用 head、tail 管道掩盖退出码。\n' +
   '- 测试失败就报告失败；没运行过的检查不要写成已验证。只完成部分任务时如实说明剩余部分。\n' +
   '- 用户取消、审批被拒绝、权限不足要说明阻塞，不要假称完成。\n' +
+  '- 修改代码后必须实际运行相关验证（环境允许时），再给出最终答复；只写入文件不等于任务完成，未运行或失败的验证不得写成通过。\n' +
+  '- 接近执行预算上限时优先完成必要验证与最终答复，停止非关键探索、重复读取和重复规划。\n' +
   '- 普通问答、解释与只读分析不需要额外执行验证命令。\n' +
   '</completion-truthfulness>'
 
@@ -191,6 +193,21 @@ const LONG_TASK_RULES =
   '- 读取/探查先合并，已有证据足够就直接实施；不要重复读取未变化的文件或重复执行已确认完成的命令。\n' +
   '- 上下文压缩或运行中断后，以任务计划、已完成工具结果与文件改动为准继续，不重复已完成的副作用。\n' +
   '</long-task-guidance>'
+
+/**
+ * 工具调用效率规则（第二十三轮）：只约束调用编排，不降低复杂任务的调查深度。
+ * 读类工具相互独立时同批发出；写与依赖写的验证必须分轮；需要审批的调用不能
+ * 与其他操作打包，避免审批跳过或顺序错乱。
+ */
+const TOOL_EFFICIENCY_RULES =
+  '<tool-efficiency>\n' +
+  '- 同一阶段相互独立的只读调用（多个 read/grep/find，或无依赖的只读探查命令）放在同一次回复中并行发出，不要一个读完再等下一个。\n' +
+  '- 有依赖的操作必须分轮：先读到真实内容，再 edit/write；写入后再运行依赖新内容的验证，不要合并成同一批调用。\n' +
+  '- 需要用户审批或危险操作确认的调用单独处理，不要与依赖它的后续操作合并。\n' +
+  '- 简单单文件修改：读取目标文件和直接相关的测试/配置后就开始修改，不要为单步任务建立额外计划或继续扩大探索。\n' +
+  '- 复杂任务可以先用 task_plan 拆分并在需要时调查，但已有证据足够就停止探索、开始实施。\n' +
+  '- 文件未变化时不要重复 read；已确认的结果不要重复查询；不要用 && 把可选文件探测串成必然失败的组合命令。\n' +
+  '</tool-efficiency>'
 
 export interface PromptSourcePart {
   category: import('@nioma/protocol').PromptSourceCategory
@@ -249,6 +266,14 @@ export function buildSystemPreambleSections(
   }
   if (mode === 'agent' && !toolsOff && (!child || hasAnyTool(['write', 'edit', 'read']))) {
     sections.push({ category: 'nioma_base', label: '长任务规则', text: LONG_TASK_RULES })
+  }
+  if (
+    mode === 'agent' &&
+    !toolsOff &&
+    !general &&
+    (!child || hasAnyTool(['read', 'grep', 'find', 'bash', 'write', 'edit']))
+  ) {
+    sections.push({ category: 'nioma_base', label: '工具调用效率规则', text: TOOL_EFFICIENCY_RULES })
   }
   if (mode === 'agent' && !child && hasAnyTool(['delegate_agent', 'delegate_agents'])) {
     sections.push({ category: 'nioma_base', label: '委派指引', text: DELEGATION_RULES })

@@ -726,7 +726,9 @@ async function main(
         modelRequestStarted: 'UNKNOWN',
         realModelRequests: 'UNKNOWN',
         upstreamRequests: 'UNKNOWN',
-        tokenAndBudget: tokenBudgetFromSnapshot(budget),
+        tokenAndBudget: tokenBudgetFromSnapshot(budget, {
+          budgetRejections: aggregateRequestStats(preflight, results).budgetRejections,
+        }),
         cleanupReports: cleanupReportsForFatal,
         toolFailures: collectToolFailuresFromEvaluations(
           results.map((item) => item.evaluation).filter((item): item is NonNullable<typeof item> => Boolean(item)),
@@ -797,7 +799,9 @@ async function main(
         realModelRequests: aggregate.receivedRequests,
         upstreamRequests:
           firstStats?.upstreamRequests !== undefined ? aggregate.upstreamRequests : results.length > 0 ? aggregate.upstreamRequests : 'UNKNOWN',
-        tokenAndBudget: tokenBudgetFromSnapshot(budget),
+        tokenAndBudget: tokenBudgetFromSnapshot(budget, {
+          budgetRejections: aggregate.budgetRejections,
+        }),
         cleanupReports: results.map((item) => item.metadata.lifecycle?.cleanup ?? null),
         toolFailures: collectToolFailuresFromEvaluations(evaluated),
         residualResources,
@@ -881,7 +885,9 @@ async function main(
             (sum, item) => sum + (item.metadata.requestStats?.upstreamRequests ?? 0),
             0,
           ),
-          tokenAndBudget: tokenBudgetFromSnapshot(budget),
+          tokenAndBudget: tokenBudgetFromSnapshot(budget, {
+            budgetRejections: aggregateRequestStats(preflight, results).budgetRejections,
+          }),
           cleanupReports: results.map((item) => item.metadata.lifecycle?.cleanup ?? null),
           toolFailures: collectToolFailuresFromEvaluations(evaluated),
           residualResources,

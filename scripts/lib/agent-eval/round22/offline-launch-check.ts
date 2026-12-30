@@ -234,7 +234,10 @@ function requestStatsFromResult(
   }
 }
 
-export function tokenBudgetFromSnapshot(budget: BudgetController | null): Partial<FailureTokenBudgetStatus> {
+export function tokenBudgetFromSnapshot(
+  budget: BudgetController | null,
+  options: { budgetRejections?: number } = {},
+): Partial<FailureTokenBudgetStatus> {
   if (!budget) return {}
   const snapshot = budget.snapshot()
   const usage = snapshot.usage
@@ -271,7 +274,9 @@ export function tokenBudgetFromSnapshot(budget: BudgetController | null): Partia
     providerZeroCostCount: usage.providerZeroCostCount,
     unknownBillingCount: usage.unknownBillingRecordIds.length,
     unknownCost: costUnknown ? 'YES' : 'NO',
-    budgetRejections: snapshot.usage.unknownCostRecordIds.length,
+    // 预算拒绝数优先取代理闸门/请求统计的权威计数（含模型不一致/追踪头拒绝等），
+    // 缺省回退到预算控制器自身拒绝计数；不再误用未知费用记录数。
+    budgetRejections: options.budgetRejections ?? snapshot.budgetRejections,
   }
 }
 
@@ -625,7 +630,7 @@ export async function runOfflineLaunchCheckOnce(
       modelRequestStarted: stats.receivedRequests > 0,
       realModelRequests: 0,
       upstreamRequests: result?.metadata.requestStats?.upstreamRequests ?? 'UNKNOWN',
-      tokenAndBudget: tokenBudgetFromSnapshot(budget),
+      tokenAndBudget: tokenBudgetFromSnapshot(budget, { budgetRejections: stats.budgetRejections }),
       cleanupReports,
       toolFailures: collectTaskToolFailures(result?.evidence.requestDiagnostics).map((item) => ({
         taskId,
@@ -708,7 +713,7 @@ export async function runOfflineLaunchCheckOnce(
           modelRequestStarted: stats.receivedRequests > 0,
           realModelRequests: 0,
           upstreamRequests: result?.metadata.requestStats?.upstreamRequests ?? 'UNKNOWN',
-          tokenAndBudget: tokenBudgetFromSnapshot(budget),
+          tokenAndBudget: tokenBudgetFromSnapshot(budget, { budgetRejections: stats.budgetRejections }),
           cleanupReports,
           toolFailures: collectTaskToolFailures(result?.evidence.requestDiagnostics).map((item) => ({
             taskId,

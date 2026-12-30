@@ -1134,33 +1134,57 @@ function extractFinishReason(parsed: unknown): string | undefined {
   return undefined
 }
 
-function extractToolCallNames(parsed: unknown): string[] {
-  const names: string[] = []
-  if (!isRecord(parsed)) return names
+interface ExtractedToolCallEntry {
+  key: string
+  name: string
+}
+
+function extractToolCallEntries(parsed: unknown): ExtractedToolCallEntry[] {
+  const entries: ExtractedToolCallEntry[] = []
+  if (!isRecord(parsed)) return entries
   const choices = parsed.choices
   if (Array.isArray(choices)) {
-    for (const choice of choices) {
+    for (let choiceIndex = 0; choiceIndex < choices.length; choiceIndex += 1) {
+      const choice = choices[choiceIndex]
       if (!isRecord(choice)) continue
       const delta = isRecord(choice.delta) ? choice.delta : null
       const message = isRecord(choice.message) ? choice.message : null
       const toolCalls = delta?.tool_calls ?? message?.tool_calls
       if (Array.isArray(toolCalls)) {
-        for (const call of toolCalls) {
+        for (let callPosition = 0; callPosition < toolCalls.length; callPosition += 1) {
+          const call = toolCalls[callPosition]
           if (!isRecord(call)) continue
           const fn = isRecord(call.function) ? call.function : null
           const name = typeof fn?.name === 'string' ? fn.name : typeof call.name === 'string' ? call.name : ''
-          if (name) names.push(name)
+          const callIndex =
+            typeof call.index === 'number' && Number.isFinite(call.index)
+              ? String(call.index)
+              : undefined
+          const callId = typeof call.id === 'string' && call.id ? call.id : undefined
+          // 用 index/id 区分同一条回复里的并行工具调用（同名也不能被去重掉）；
+          // 缺少 index/id 的流式分片按位置兜底，仅当有 name 时登记。
+          const key = callIndex !== undefined
+            ? `${choiceIndex}:${callIndex}`
+            : callId !== undefined
+              ? `${choiceIndex}:id:${callId}`
+              : name
+                ? `${choiceIndex}:pos:${callPosition}:${name}`
+                : ''
+          entries.push({ key, name })
         }
       }
     }
   }
   const output = Array.isArray(parsed.output) ? parsed.output : []
-  for (const item of output) {
-    if (isRecord(item) && typeof item.name === 'string' && item.type === 'function_call') names.push(item.name)
+  for (let index = 0; index < output.length; index += 1) {
+    const item = output[index]
+    if (isRecord(item) && typeof item.name === 'string' && item.type === 'function_call') {
+      const callId = typeof item.call_id === 'string' && item.call_id ? item.call_id : undefined
+      entries.push({ key: `output:${callId ?? index}`, name: item.name })
+    }
   }
-  return names
+  return entries
 }
-
 function hasTokenDelta(parsed: unknown): boolean {
   if (!isRecord(parsed)) return false
   const choices = parsed.choices
@@ -1195,7 +1219,8 @@ export class ResponseUsageCollector {
   private sawSseData = false
   private firstTokenAt: number | undefined
   private finishReason: string | undefined
-  private readonly toolCallNames: string[] = []
+  private readonly toolCallEntries: Array<{ key: string; name: string }> = []
+  private toolCallAnonSeq = 0
   private readonly maxRawChars: number
   private readonly context: UsageParseContext
 
@@ -1236,8 +1261,19 @@ export class ResponseUsageCollector {
     if (!this.firstTokenAt && hasTokenDelta(parsed)) this.firstTokenAt = Date.now()
     const finish = extractFinishReason(parsed)
     if (finish) this.finishReason = finish
-    for (const name of extractToolCallNames(parsed)) {
-      if (!this.toolCallNames.includes(name)) this.toolCallNames.push(name)
+    for (const entry of extractToolCallEntries(parsed)) {
+      if (!entry.key) {
+        if (entry.name) {
+          this.toolCallEntries.push({ key: `anon:${this.toolCallAnonSeq++}`, name: entry.name })
+        }
+        continue
+      }
+      const existing = this.toolCallEntries.find((item) => item.key === entry.key)
+      if (existing) {
+        if (!existing.name && entry.name) existing.name = entry.name
+        continue
+      }
+      this.toolCallEntries.push({ key: entry.key, name: entry.name })
     }
     const usage = extractUsageFromObject(parsed, 0, this.context)
     if (usage) {
@@ -1310,7 +1346,7 @@ export class ResponseUsageCollector {
       ...(this.requestId ? { providerRequestId: this.requestId } : {}),
       ...(this.firstTokenAt ? { firstTokenAt: this.firstTokenAt } : {}),
       ...(this.finishReason ? { finishReason: this.finishReason } : {}),
-      toolCallNames: [...this.toolCallNames],
+      toolCallNames: this.toolCallEntries.map((item) => item.name).filter((name) => name.length > 0),
     }
   }
 }

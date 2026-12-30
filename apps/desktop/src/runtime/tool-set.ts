@@ -47,6 +47,20 @@ export interface SessionToolShape {
   tools?: SessionToolMode
 }
 
+/**
+ * 本轮是否暴露 propose_plan。
+ *
+ * 计划审批只影响写入门禁；未启用审批时保留该工具会让模型反复提交一个必然被跳过
+ * 的方案（真实 A1 轨迹中因此多消耗一整轮模型请求）。工具的可见性必须跟会话实际
+ * 能力一致：只有明确要求方案审批的项目 Agent 会话才注册它。
+ */
+export function shouldRegisterPlanTool(
+  shape: SessionToolShape & { planApproval?: boolean },
+): boolean {
+  const flags = sessionToolFlags(shape)
+  return !flags.general && !flags.toolsOff && shape.planApproval === true
+}
+
 export interface SessionToolFlags {
   /** 通用助手会话（未绑定项目）。 */
   general: boolean

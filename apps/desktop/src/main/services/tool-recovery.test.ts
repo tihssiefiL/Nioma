@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { describeToolFailureRecovery, recoveryHintText } from './tool-recovery'
+import {
+  classifyBashExitSemantics,
+  describeToolFailureRecovery,
+  recoveryHintText,
+} from './tool-recovery'
 
 describe('describeToolFailureRecovery', () => {
   it.each([
@@ -85,5 +89,66 @@ describe('describeToolFailureRecovery', () => {
     expect(text).toContain('替代=read')
     expect(text.split('\n\n').length).toBe(2)
     expect(text.length).toBeLessThan(320)
+  })
+})
+
+describe('Round 23 Bash 非零退出码语义', () => {
+  it('区分退出码 0 / 正常无匹配 / 可选探测失败 / 真实错误', () => {
+    expect(classifyBashExitSemantics({ exitCode: 0, command: 'bun test', output: '' })).toBe('success')
+    expect(
+      classifyBashExitSemantics({ exitCode: 1, command: 'grep foo src/a.ts', output: '' }),
+    ).toBe('expected-no-match')
+    expect(
+      classifyBashExitSemantics({
+        exitCode: 1,
+        command: 'ls -la && ls tests 2>/dev/null && cat package.json 2>/dev/null',
+        output: 'total 8\nsrc\ntests\n\nCommand exited with code 1',
+      }),
+    ).toBe('optional-probe-failed')
+    expect(
+      classifyBashExitSemantics({
+        exitCode: 1,
+        command: 'bun test tests',
+        output: 'error: expect(received).toBe(expected)\nCommand exited with code 1',
+      }),
+    ).toBe('real-error')
+    expect(
+      classifyBashExitSemantics({
+        exitCode: 2,
+        command: 'ls -la && cat package.json 2>/dev/null',
+        output: 'Command exited with code 2',
+      }),
+    ).toBe('real-error')
+  })
+
+  it('组合探测失败给可选探测提示但仍保留错误语义与真实错误分类', () => {
+    const command = 'ls -la && ls tests 2>/dev/null && cat package.json 2>/dev/null'
+    const output = 'total 8\nsrc\ntests\n\nCommand exited with code 1'
+    const optional = describeToolFailureRecovery('bash', output, { input: { command }, exitCode: 1 })
+    expect(optional.code).toBe('OPTIONAL_PROBE_FAILED')
+    expect(optional.kind).toBe('inspect-result')
+    expect(optional.hint).toContain('拆成 read/grep/find')
+    expect(optional.hint).toContain('用 ; 而不是 &&')
+
+    const noMatch = describeToolFailureRecovery('bash', 'Command exited with code 1', {
+      input: { command: 'grep missing src/a.ts' },
+      exitCode: 1,
+    })
+    expect(noMatch.code).toBe('COMMAND_NO_MATCH')
+    expect(noMatch.hint).toContain('正常无匹配')
+
+    const real = describeToolFailureRecovery('bash', 'Tests 1 failed\nCommand exited with code 1', {
+      input: { command: 'bun test tests' },
+      exitCode: 1,
+    })
+    expect(real.code).toBe('TEST_FAILED')
+    expect(real.kind).toBe('recoverable-retry-after-refresh')
+
+    const realError = describeToolFailureRecovery('bash', 'Command exited with code 1', {
+      input: { command: 'cat missing.txt' },
+      exitCode: 1,
+    })
+    expect(realError.code).toBe('COMMAND_FAILED')
+    expect(realError.kind).toBe('inspect-result')
   })
 })

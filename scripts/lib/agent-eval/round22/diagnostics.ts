@@ -445,7 +445,20 @@ export function buildExecutionFailureReport(input: ExecutionFailureReportInput):
         : modelRequestStarted === false
           ? false
           : 'UNKNOWN'
-  const toolFailures = input.toolFailures ?? []
+  // 兼容旧调用传 `name`（工具诊断字段）与 `toolName`（失败证据字段），避免报告里
+  // 出现 undefined；两种来源统一归一到 FailureToolEvidence.toolName。
+  const toolFailures = (input.toolFailures ?? []).map((item) => {
+    const raw = item as FailureToolEvidence & { name?: unknown; tool?: unknown }
+    const toolName =
+      typeof raw.toolName === 'string' && raw.toolName.trim()
+        ? raw.toolName
+        : typeof raw.name === 'string' && raw.name.trim()
+          ? raw.name
+          : typeof raw.tool === 'string' && raw.tool.trim()
+            ? raw.tool
+            : 'UNKNOWN'
+    return { ...item, toolName }
+  })
   return {
     round: input.round ?? 'Round 22.2 第三阶段',
     generatedAt: new Date().toISOString(),

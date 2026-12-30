@@ -40,6 +40,8 @@ export type ToolFailureCode =
   | 'COMMAND_NOT_FOUND'
   | 'COMMAND_TIMEOUT'
   | 'COMMAND_FAILED'
+  | 'OPTIONAL_PROBE_FAILED'
+  | 'COMMAND_NO_MATCH'
   | 'TEST_FAILED'
   | 'DEPENDENCY_MISSING'
   | 'NETWORK_ERROR'
@@ -118,11 +120,86 @@ function recovery(
   }
 }
 
+export interface BashExitContext {
+  /** 工具调用参数（bash 的 command 等）；只用于语义分类，不落盘保存。 */
+  input?: unknown
+  /** 可信结构化退出码；缺省时从输出文本解析。 */
+  exitCode?: number | null
+}
+
+export type BashExitSemantics =
+  | 'success'
+  | 'expected-no-match'
+  | 'optional-probe-failed'
+  | 'real-error'
+
+function bashCommandOf(input: unknown): string {
+  if (typeof input === 'string') return input
+  if (!input || typeof input !== 'object') return ''
+  const record = input as { command?: unknown; cmd?: unknown }
+  if (typeof record.command === 'string') return record.command
+  if (typeof record.cmd === 'string') return record.cmd
+  return ''
+}
+
+const BASH_ERROR_LINE_PATTERN =
+  /(?:error:|Error:|No such file|not found|ENOENT|EACCES|Permission denied|command not found|Traceback|SyntaxError|TypeScript|TS\d{4}|panic:|Segmentation fault|FAIL|AssertionError|Cannot find)/i
+
+/**
+ * 区分 bash 非零退出码的真实语义：正常无匹配 / 可选文件探测失败 / 真实错误。
+ *
+ * 只用于恢复提示，不吞掉非零退出码、不改写工具 isError 状态：真实错误仍然报错；
+ * 可选探测失败与 grep 无匹配给模型更准确下一步，避免不必要的重复重试。
+ */
+export function classifyBashExitSemantics(input: {
+  exitCode?: number | null
+  command?: string
+  output?: string
+}): BashExitSemantics {
+  const exitCode = input.exitCode
+  if (exitCode === 0) return 'success'
+  if (exitCode === null || exitCode === undefined) return 'real-error'
+  const command = (input.command ?? '').trim()
+  const output = input.output ?? ''
+  const lines = output
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/^Command exited with code -?\d+$/i.test(line) &&
+        !/^\[恢复建议\]/.test(line),
+    )
+  const hasErrorLikeLine = lines.some((line) => BASH_ERROR_LINE_PATTERN.test(line))
+
+  if (!command) return 'real-error'
+  const compound = /&&|\|\||[;|\n]/.test(command)
+  // grep/rg 的退出码 1 表示正常无匹配（不是命令故障），且输出没有错误行。
+  if (exitCode === 1 && !compound && /^(?:rg|grep|ag|ack)\b/.test(command) && !hasErrorLikeLine) {
+    return 'expected-no-match'
+  }
+  // 组合只读探测里某个可选文件/子命令失败：exit 1，stderr 被显式重定向或输出中
+  // 只有正常目录/文件内容，没有错误行；不把它当成项目故障或产品缺陷。
+  const suppressesStderr = /2>\s*\/dev\/null/.test(command)
+  if (
+    exitCode === 1 &&
+    (suppressesStderr || (compound && lines.length > 0)) &&
+    !hasErrorLikeLine
+  ) {
+    return 'optional-probe-failed'
+  }
+  return 'real-error'
+}
+
 /**
  * 根据工具名与失败文本给出恢复分类与建议。纯函数、无副作用，便于测试与评测。
  * 未识别时返回 INSPECT_RESULT（要求模型查看输出后决定，而非盲目重试）。
  */
-export function describeToolFailureRecovery(toolName: string, errorText: string): ToolFailureRecovery {
+export function describeToolFailureRecovery(
+  toolName: string,
+  errorText: string,
+  context?: BashExitContext,
+): ToolFailureRecovery {
   const text = errorText ?? ''
   const tool = toolName.toLowerCase()
 
@@ -318,7 +395,12 @@ export function describeToolFailureRecovery(toolName: string, errorText: string)
   }
   if (tool === 'bash' || tool === 'shell_run' || tool === 'bash_background') {
     const exitMatch = /exited with code (-?\d+)/i.exec(text)
-    const exitCode = exitMatch ? Number(exitMatch[1]) : null
+    const exitCode =
+      typeof context?.exitCode === 'number'
+        ? context.exitCode
+        : exitMatch
+          ? Number(exitMatch[1])
+          : null
     if (TEST_FAILURE_PATTERN.test(text)) {
       return recovery(
         'TEST_FAILED',
@@ -326,6 +408,26 @@ export function describeToolFailureRecovery(toolName: string, errorText: string)
         true,
         '测试/断言失败：先阅读失败输出定位具体用例并修复代码，再重新运行同一测试；失败时不要报告测试通过。',
         { retryable: true, refreshContext: true, alternatives: ['read', 'edit'] },
+      )
+    }
+    const command = bashCommandOf(context?.input)
+    const semantics = classifyBashExitSemantics({ exitCode, command, output: text })
+    if (semantics === 'expected-no-match') {
+      return recovery(
+        'COMMAND_NO_MATCH',
+        'inspect-result',
+        true,
+        'grep/rg 返回退出码 1 通常表示正常无匹配，不是命令执行故障；如果想继续搜索可调整关键字/范围，或改用 grep/find 工具，不要把它当成项目错误。',
+        { retryable: false, alternatives: ['grep', 'find'] },
+      )
+    }
+    if (semantics === 'optional-probe-failed') {
+      return recovery(
+        'OPTIONAL_PROBE_FAILED',
+        'inspect-result',
+        true,
+        '组合探测中有可选文件/子命令以退出码 1 结束（stderr 为空或已重定向），通常不是项目故障；需要的信息请拆成 read/grep/find 在同一次回复中并行获取，组合命令用 ; 而不是 &&，真正需要的命令失败时再按输出修复。',
+        { retryable: true, sideEffectUncertain: false, alternatives: ['read', 'grep', 'find'] },
       )
     }
     if (COMMAND_FAILED_PATTERN.test(text)) {
@@ -359,8 +461,12 @@ export function describeToolFailureRecovery(toolName: string, errorText: string)
 }
 
 /** 生成追加到失败工具结果末尾的简洁结构化建议文本。 */
-export function recoveryHintText(toolName: string, errorText: string): string {
-  const recovery = describeToolFailureRecovery(toolName, errorText)
+export function recoveryHintText(
+  toolName: string,
+  errorText: string,
+  context?: BashExitContext,
+): string {
+  const recovery = describeToolFailureRecovery(toolName, errorText, context)
   const flags: string[] = [
     `码=${recovery.code}`,
     `类=${recovery.kind}`,
