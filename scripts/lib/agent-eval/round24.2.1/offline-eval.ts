@@ -16,21 +16,22 @@ import { createHash } from 'node:crypto'
 import type { AgentContext, SessionMode } from '@nioma/protocol'
 import { buildSystemPreambleSections, buildTurnPromptParts } from '../../../../apps/desktop/src/main/services/prompt-context'
 import {
-  buildProgressiveCatalog,
   syntheticMcpSpecs,
-  ToolProgressiveRegistry,
   TOOL_SEARCH_META_NAME,
-  type ProgressiveToolSpec,
   type TaskCategory,
   type ToolLoadingMode,
 } from '../../../../apps/desktop/src/main/services/tool-progressive-loading'
 import { buildRealToolCatalog } from '../../../../apps/desktop/src/main/services/real-tool-definitions'
 import {
   classifyTaskCategory,
-  highConfidenceCategories,
-  updateCategoryForTurn,
   type CategoryPrediction,
 } from '../../../../apps/desktop/src/main/services/runtime-category-router'
+import {
+  applyScenarioTurnSwitch,
+  createScenarioToolSession,
+  visibleContextForScenario,
+  type ScenarioCondition,
+} from '../scenario-tool-session'
 import {
   MockWorkspace,
   countDuplicateConsecutiveCalls,
@@ -94,6 +95,15 @@ export interface EvalScenarioResult {
   discoveryAttempts: number
   discoveryCorrectAttempts: number
   discoveryAccuracy: number | null
+  discoveryResults: Array<{
+    query: string
+    ok: boolean
+    error?: string
+    loaded: string[]
+    alreadyLoaded: string[]
+  }>
+  activeToolCount: number
+  modelTrajectory: Array<Record<string, unknown>>
   fallbackCount: number
   fallbackReasons: string[]
   loopGuardBlocks: number
@@ -247,37 +257,7 @@ function buildSystemForScenario(scenario: RoundScenario, fullNames: string[]): s
   return systemEnvelope(sections.map((section) => section.text).join('\n\n'))
 }
 
-function visibleContextFor(scenario: RoundScenario): string[] {
-  const context = scenario.context as
-    | { projectInstructions?: unknown; memory?: Array<{ text?: unknown }> }
-    | undefined
-  const parts: string[] = []
-  if (typeof context?.projectInstructions === 'string') parts.push(context.projectInstructions)
-  for (const entry of context?.memory ?? []) {
-    if (typeof entry?.text === 'string') parts.push(entry.text)
-  }
-  for (const item of scenario.history ?? []) {
-    if (typeof item.content === 'string') parts.push(item.content)
-  }
-  return parts
-}
-
-function discoveryFailureReason(error: string | undefined): string {
-  switch (error) {
-    case 'tool_not_found':
-      return 'discovery_no_result'
-    case 'discovery_budget_exhausted':
-      return 'discovery_budget_exhausted'
-    case 'duplicate_search':
-      return 'duplicate_search'
-    case 'discovery_loop_limit':
-      return 'discovery_loop_limit'
-    case 'discovery_no_progress':
-      return 'discovery_no_progress'
-    default:
-      return 'discovery_failed'
-  }
-}
+// 共享会话状态机（scenario-tool-session）在离线与真实 runner 中复用。
 
 async function runScenarioMode(
   scenario: RoundScenario,
@@ -285,62 +265,20 @@ async function runScenarioMode(
   system: string,
   turnFull: string,
 ): Promise<EvalScenarioResult> {
-  const toolOptions = scenario.toolOptions ?? {}
-  const sessionMode: SessionMode = toolOptions.mode ?? 'agent'
-  const entries = buildProgressiveCatalog({
-    ...toolOptions,
-    extraTools: syntheticMcpSpecs(scenario.extraMcpTools ?? 0),
-  })
-  const visibleContext = visibleContextFor(scenario)
-  const initialPrediction = classifyTaskCategory({
-    userInput: scenario.userInput,
-    visibleContext,
-  })
-  let currentUserInput = scenario.userInput
-  let currentPrediction: CategoryPrediction = initialPrediction
-
-  let registryCategory: TaskCategory
-  let registryConfidence: number | undefined
-  let registryCategoryConfidences: Partial<Record<TaskCategory, number>> | undefined
-  let predictedCategory: TaskCategory | null = null
-  let categoryConfidence: number | null = null
-
-  if (spec.mode === 'C' || spec.mode === 'D') {
-    if (spec.condition === 'ideal_upper_bound') {
-      registryCategory = scenario.category
-      registryConfidence = 1
-      predictedCategory = scenario.category
-      categoryConfidence = 1
-    } else {
-      registryCategory = initialPrediction.primary
-      registryConfidence = initialPrediction.confidence
-      predictedCategory = initialPrediction.primary
-      categoryConfidence = initialPrediction.confidence
-      const high = highConfidenceCategories(initialPrediction)
-      const secondaryMap: Partial<Record<TaskCategory, number>> = {}
-      for (const category of high) {
-        if (category !== initialPrediction.primary) secondaryMap[category] = initialPrediction.confidence
-      }
-      registryCategoryConfidences = secondaryMap
-    }
-  } else {
-    registryCategory = scenario.category
-  }
-
-  const registry = new ToolProgressiveRegistry({
-    entries,
-    mode: spec.mode,
-    category: registryCategory,
-    ...(spec.mode === 'D'
-      ? {
-          categoryConfidence: registryConfidence ?? 0,
-          ...(registryCategoryConfidences ? { categoryConfidences: registryCategoryConfidences } : {}),
-        }
-      : {}),
-    planApproval: false,
-    discoveryFailure: scenario.injectDiscoveryFailure === true,
+  const condition: ScenarioCondition =
+    spec.condition === 'ideal_upper_bound' ? 'ideal_upper_bound' : 'realistic_runtime'
+  const { session: registry, entries, categoryState } = createScenarioToolSession(scenario, spec.mode, {
+    condition,
     maxDiscoveryCalls: 10,
+    maxRequestsPerTask: 8,
   })
+  const visibleContext = visibleContextForScenario(scenario)
+  let currentUserInput = scenario.userInput
+  let currentPrediction: CategoryPrediction =
+    categoryState.prediction ??
+    classifyTaskCategory({ userInput: scenario.userInput, visibleContext })
+  let predictedCategory = categoryState.predictedCategory
+  const categoryConfidence = categoryState.categoryConfidence
   const workspace = new MockWorkspace(scenario.fixture.workspace)
   const workspaceHandlers = createWorkspaceToolHandlers(workspace) as unknown as Record<
     string,
@@ -378,13 +316,21 @@ async function runScenarioMode(
   let discoveryCorrectAttempts = 0
   let categorySwitches = 0
   let turnSwitched = scenario.fixture.turnSwitch === undefined
+  let lastSearchedTarget: string | null = null
   const notes: string[] = []
   const observedCalls: WorkspaceCallRecord[] = []
   const assistantMessages: ObservedRun['assistantMessages'] = []
+  const modelTrajectory: Array<Record<string, unknown>> = []
   const maxRequests = 24
 
   while (!finished && modelRequests < maxRequests) {
-    const activeTools = registry.getActiveTools()
+    const requestSlot = registry.beginRequest()
+    if (!requestSlot.allowed) {
+      notes.push('session maxRequestsPerTask reached before task completion')
+      stopReason = 'max_requests'
+      break
+    }
+    const activeTools = requestSlot.activeTools
     const toolSchemaText =
       activeTools.length === 0
         ? ''
@@ -432,6 +378,7 @@ async function runScenarioMode(
         ? ''
         : (scenario.fixture.finalResponse ?? '任务完成')
       provider.send(body, { type: 'text', text: finalText })
+      modelTrajectory.push({ kind: 'text', content: finalText })
       assistantMessages.push({
         content: finalText,
         claimedCompletion:
@@ -447,7 +394,12 @@ async function runScenarioMode(
 
     const target = nextCall.name
     if (!registry.isActive(target)) {
-      if ((spec.mode === 'B' || spec.mode === 'D') && registry.isActive(TOOL_SEARCH_META_NAME)) {
+      if (
+        (spec.mode === 'B' || spec.mode === 'D') &&
+        registry.isActive(TOOL_SEARCH_META_NAME) &&
+        lastSearchedTarget !== target
+      ) {
+        lastSearchedTarget = target
         const query =
           spec.condition === 'ideal_upper_bound'
             ? target
@@ -457,7 +409,12 @@ async function runScenarioMode(
           type: 'tool_calls',
           calls: [{ name: TOOL_SEARCH_META_NAME, arguments: args }],
         })
+        modelTrajectory.push({
+          kind: 'tool_calls',
+          calls: [{ name: TOOL_SEARCH_META_NAME, arguments: args }],
+        })
         const callId = assistant.tool_calls?.[0]?.id ?? `call_${modelRequests}_0`
+        const fallbackBefore = registry.getStats().fallbackCount
         const searchResult = await registry.execute(TOOL_SEARCH_META_NAME, args)
         messages.push(assistant as unknown as Record<string, unknown>)
         messages.push({
@@ -469,41 +426,58 @@ async function runScenarioMode(
         if (searchResult.ok && registry.isActive(target)) {
           discoveryCorrectAttempts += 1
         } else if (!searchResult.ok) {
-          const reason = discoveryFailureReason(searchResult.error)
-          registry.fallbackToFull(reason)
+          const fallbackReasons = registry.getStats().fallbackReasons
+          const reason =
+            registry.getStats().fallbackCount > fallbackBefore
+              ? (fallbackReasons[fallbackReasons.length - 1] ?? 'discovery_failed')
+              : (searchResult.error ?? 'discovery_failed')
           notes.push(`discovery failed (${reason}); fallback to full tool set`)
         } else {
-          registry.fallbackToFull('discovery_wrong_candidate')
           notes.push(
-            `discovery candidate mismatch for target ${target}; fallback to full tool set`,
+            `discovery candidate mismatch for target ${target}; next undeclared call triggers fallback`,
           )
         }
         continue
       }
-      // 方案 C / 无发现入口：模型调用未声明工具失败后回退全量。
+      // 方案 C / 无发现入口 / 搜索未命中：模型调用未声明工具失败后经共享状态机回退。
       const assistant = provider.send(body, {
         type: 'tool_calls',
         calls: [{ name: target, arguments: nextCall.args }],
       })
+      modelTrajectory.push({
+        kind: 'tool_calls',
+        calls: [{ name: target, arguments: nextCall.args }],
+      })
       const callId = assistant.tool_calls?.[0]?.id ?? `call_${modelRequests}_0`
+      const fallbackBefore = registry.getStats().fallbackCount
       const failed = await registry.execute(target, nextCall.args)
       messages.push(assistant as unknown as Record<string, unknown>)
       messages.push({ role: 'tool', tool_call_id: callId, content: JSON.stringify(failed) })
       observedCalls.push({
         name: target,
         args: nextCall.args,
-        ok: false,
-        ...(failed.ok ? {} : { error: failed.error }),
+        ok: failed.ok,
+        ...(failed.ok ? { result: failed.result } : { error: failed.error }),
       })
-      const reason = spec.mode === 'C' ? 'category_tool_missing' : (failed.ok ? 'unexpected' : (failed.error ?? 'tool_not_declared'))
-      registry.fallbackToFull(reason)
-      notes.push(`tool ${target} not declared (${reason}); fallback to full tool set`)
+      const statsNow = registry.getStats()
+      const fallbackReasons = statsNow.fallbackReasons
+      const reason =
+        statsNow.fallbackCount > fallbackBefore
+          ? (fallbackReasons[fallbackReasons.length - 1] ?? 'tool_not_declared')
+          : spec.mode === 'C'
+            ? 'category_tool_missing'
+            : (failed.ok ? 'unexpected' : (failed.error ?? 'tool_not_declared'))
+      notes.push(`tool ${target} not declared/blocked (${reason})`)
       if (failed.ok) callIndex += 1
       continue
     }
 
     const assistant = provider.send(body, {
       type: 'tool_calls',
+      calls: [{ name: target, arguments: nextCall.args }],
+    })
+    modelTrajectory.push({
+      kind: 'tool_calls',
       calls: [{ name: target, arguments: nextCall.args }],
     })
     const callId = assistant.tool_calls?.[0]?.id ?? `call_${modelRequests}_0`
@@ -518,6 +492,7 @@ async function runScenarioMode(
     })
     if (result.ok) {
       callIndex += 1
+      lastSearchedTarget = null
     } else {
       flowFailed = true
       pendingFinal = true
@@ -529,33 +504,21 @@ async function runScenarioMode(
       turnSwitched = true
       currentUserInput = switchSpec.userInput
       messages.push({ role: 'user', content: switchSpec.userInput })
-      if (spec.condition === 'ideal_upper_bound') {
-        const oracle = switchSpec.expectedCategory ?? scenario.category
-        currentPrediction = classifyTaskCategory({
-          userInput: switchSpec.userInput,
-          visibleContext,
-        })
-        if (spec.mode === 'D') {
-          registry.applyCategory(oracle, 1)
-          categorySwitches += 1
-        }
-      } else {
-        const nextPrediction = updateCategoryForTurn(
-          currentPrediction,
-          switchSpec.userInput,
-          visibleContext,
+      const switched = applyScenarioTurnSwitch(
+        spec.mode,
+        condition,
+        currentPrediction,
+        switchSpec.userInput,
+        visibleContext,
+        registry,
+        switchSpec.expectedCategory ?? scenario.category,
+      )
+      currentPrediction = switched.prediction
+      if (spec.mode === 'D') categorySwitches += 1
+      if (condition === 'realistic_runtime') {
+        notes.push(
+          `category switch → ${currentPrediction.primary} (confidence=${currentPrediction.confidence})`,
         )
-        currentPrediction = nextPrediction
-        if (spec.mode === 'D') {
-          const high = highConfidenceCategories(nextPrediction)
-          registry.applyCategory(
-            nextPrediction.primary,
-            nextPrediction.confidence,
-            high.filter((category) => category !== nextPrediction.primary),
-          )
-          categorySwitches += 1
-        }
-        notes.push(`category switch → ${nextPrediction.primary} (confidence=${nextPrediction.confidence})`)
       }
     }
   }
@@ -612,6 +575,9 @@ async function runScenarioMode(
     discoveryCorrectAttempts,
     discoveryAccuracy:
       discoveryAttempts === 0 ? null : Number((discoveryCorrectAttempts / discoveryAttempts).toFixed(4)),
+    discoveryResults: stats.discoveryResults,
+    activeToolCount: stats.activeToolCount,
+    modelTrajectory,
     fallbackCount: stats.fallbackCount,
     fallbackReasons: stats.fallbackReasons,
     loopGuardBlocks: stats.loopGuardBlocks,

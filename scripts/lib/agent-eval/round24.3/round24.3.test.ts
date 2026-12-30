@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ConfigError, parseRealEvalConfig, safeConfigSummary, type RealEvalConfig } from './config'
 import { BudgetExceededError, BudgetGuard } from './budget'
-import { loadCheckpoint, saveCheckpointAtomic } from './checkpoint'
+import { createEmptyCheckpoint, loadCheckpoint, saveCheckpointAtomic, type CheckpointMeta } from './checkpoint'
 import { redactReport, redactText } from './redaction'
 import { createIsolatedTaskWorkspace } from './workspace'
 import { buildDryRunReport, runRealEval } from './runner'
@@ -30,8 +30,12 @@ function baseConfig(overrides: Partial<RealEvalConfig> = {}): RealEvalConfig {
     maxRequests: 10,
     maxInputTokens: 100000,
     maxOutputTokens: 10000,
+    maxTotalTokens: 110000,
     maxCost: null,
     price: null,
+    strictBudget: true,
+    maxRetries: 0,
+    retryBaseDelayMs: 0,
     timeoutMs: 1000,
     failStop: true,
     resume: false,
@@ -96,6 +100,7 @@ describe('Round 24.3 真实评测准备（默认 dry-run 与硬预算）', () =>
       maxRequests: 2,
       maxInputTokens: 100,
       maxOutputTokens: 50,
+      maxTotalTokens: 150,
       maxCost: null,
       price: null,
     })
@@ -127,6 +132,7 @@ describe('Round 24.3 真实评测准备（默认 dry-run 与硬预算）', () =>
       maxRequests: 10,
       maxInputTokens: 100000,
       maxOutputTokens: 100000,
+      maxTotalTokens: 200000,
       maxCost: 0.001,
       price: {
         inputPerMillionTokens: 10,
@@ -152,7 +158,27 @@ describe('Round 24.3 真实评测准备（默认 dry-run 与硬预算）', () =>
 
   it('断点状态原子读写且拒绝不同配置混用；隔离工作区清理且拒绝逃逸', () => {
     const path = join(tempDir(), 'checkpoint.json')
-    const state = loadCheckpoint(path, 'run-1', 'fp-1')
+    const meta: CheckpointMeta = {
+      runId: 'run-1',
+      provider: 'openai-compatible',
+      model: 'mock-model',
+      configFingerprint: 'fp-1',
+      budgetFingerprint: 'bfp-1',
+      budgetLimits: {
+        maxRequests: 10,
+        maxInputTokens: 100000,
+        maxOutputTokens: 10000,
+        maxTotalTokens: 110000,
+        maxCost: null,
+        price: null,
+        strict: true,
+      },
+      price: null,
+      modes: ['A'],
+      scenarios: ['a'],
+      repeat: 1,
+    }
+    const state = createEmptyCheckpoint(meta)
     state.tasks['a:A:0'] = {
       taskKey: 'a:A:0',
       scenarioId: 'a',
@@ -169,9 +195,9 @@ describe('Round 24.3 真实评测准备（默认 dry-run 与硬预算）', () =>
       updatedAt: new Date().toISOString(),
     }
     saveCheckpointAtomic(path, state)
-    expect(loadCheckpoint(path, 'run-1', 'fp-1').tasks['a:A:0']?.status).toBe('completed')
-    expect(() => loadCheckpoint(path, 'run-2', 'fp-1')).toThrow()
-    expect(() => loadCheckpoint(path, 'run-1', 'fp-2')).toThrow()
+    expect(loadCheckpoint(path, meta).tasks['a:A:0']?.status).toBe('completed')
+    expect(() => loadCheckpoint(path, { ...meta, runId: 'run-2' })).toThrow()
+    expect(() => loadCheckpoint(path, { ...meta, configFingerprint: 'fp-2' })).toThrow()
 
     const workspace = createIsolatedTaskWorkspace({ files: { 'src/a.ts': 'value' } })
     expect(workspace.readFixtureFile('src/a.ts')).toBe('value')
@@ -267,15 +293,25 @@ describe('Round 24.3 真实评测准备（默认 dry-run 与硬预算）', () =>
     expect(first.summary?.stoppedByBudget).toBe(true)
     expect((first.summary?.budget as { exceeded: boolean }).exceeded).toBe(true)
 
-    // 同配置断点续跑：跳过已完成任务，剩余任务获得新的预算并完成。
+    // 同配置断点续跑：恢复累计预算，已达到请求上限时不得重置额度或继续请求。
     const second = await runRealEval(config, { providerClient: provider, env })
     expect(second.summary?.tasksSkippedByResume).toBe(1)
-    expect(second.summary?.tasksCompleted).toBe(1)
-    expect(calls).toHaveLength(2)
+    expect(second.summary?.tasksCompleted).toBe(0)
+    expect(second.summary?.stoppedByBudget).toBe(true)
+    expect(second.realModelCalls).toBe(0)
+    expect(calls).toHaveLength(1)
+    const secondBudget = second.summary?.budget as {
+      requests: number
+      thisRun: { requests: number }
+      cumulative: { requests: number }
+    }
+    expect(secondBudget.requests).toBe(1)
+    expect(secondBudget.thisRun.requests).toBe(0)
+    expect(secondBudget.cumulative.requests).toBe(1)
     // checkpoint 不含提示词、回复正文或密钥。
     expect(existsSync(checkpointPath)).toBe(true)
     const cpText = readFileSync(checkpointPath, 'utf8')
-    expect(cpText).toContain('simple_qa:A:0')
+    expect(cpText).toContain('pure_chat:A:0')
     expect(cpText).not.toContain('sk-unit-test-secret-1234567890')
     expect(cpText).not.toContain('这个项目使用 Bun 运行时')
   })

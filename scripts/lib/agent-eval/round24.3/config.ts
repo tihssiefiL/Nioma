@@ -3,6 +3,7 @@
  * 不在配置中保存 API Key（只从环境变量读取，报告不输出）。
  */
 import { ROUND_2421_SCENARIOS } from '../round24.2.1/scenarios'
+import { validateBudgetLimits, validatePriceConfig } from './budget'
 
 export type RealEvalMode = 'A' | 'B' | 'C' | 'D'
 export type ProviderKind = 'openai-compatible' | 'anthropic-messages'
@@ -26,8 +27,13 @@ export interface RealEvalConfig {
   maxRequests: number
   maxInputTokens: number
   maxOutputTokens: number
+  maxTotalTokens: number
   maxCost: number | null
   price: PriceConfig | null
+  /** 严格预算模式（默认 true）：无法建立可靠输入上界/无法安全计费时拒绝请求。 */
+  strictBudget: boolean
+  maxRetries: number
+  retryBaseDelayMs: number
   timeoutMs: number
   failStop: boolean
   resume: boolean
@@ -55,18 +61,36 @@ function parseList(value: string | undefined): string[] {
 
 function parsePositiveInt(name: string, value: string | undefined, fallback: number): number {
   if (value === undefined) return fallback
+  if (value.trim().length === 0) {
+    throw new ConfigError(`${name} 必须是正整数，收到空值`)
+  }
   const parsed = Number(value)
-  if (!Number.isInteger(parsed) || parsed <= 0) {
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     throw new ConfigError(`${name} 必须是正整数，收到：${value}`)
+  }
+  return parsed
+}
+
+function parseNonNegativeInt(name: string, value: string | undefined, fallback: number): number {
+  if (value === undefined) return fallback
+  if (value.trim().length === 0) {
+    throw new ConfigError(`${name} 必须是非负整数，收到空值`)
+  }
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new ConfigError(`${name} 必须是非负整数，收到：${value}`)
   }
   return parsed
 }
 
 function parseNonNegativeNumber(name: string, value: string | undefined): number | null {
   if (value === undefined) return null
+  if (value.trim().length === 0) {
+    throw new ConfigError(`${name} 必须是非负有限数字，收到空值`)
+  }
   const parsed = Number(value)
   if (!Number.isFinite(parsed) || parsed < 0) {
-    throw new ConfigError(`${name} 必须是非负数，收到：${value}`)
+    throw new ConfigError(`${name} 必须是非负有限数字，收到：${value}`)
   }
   return parsed
 }
@@ -124,17 +148,35 @@ export function parseRealEvalConfig(
   const maxRequests = parsePositiveInt('max-requests', get('max-requests'), 400)
   const maxInputTokens = parsePositiveInt('max-input-tokens', get('max-input-tokens'), 2_000_000)
   const maxOutputTokens = parsePositiveInt('max-output-tokens', get('max-output-tokens'), 200_000)
+  const maxTotalTokens = parsePositiveInt(
+    'max-total-tokens',
+    get('max-total-tokens'),
+    maxInputTokens + maxOutputTokens,
+  )
   const maxCost = parseNonNegativeNumber('max-cost', get('max-cost'))
   const inputPrice = parseNonNegativeNumber('price-input-per-mtok', get('price-input-per-mtok'))
   const outputPrice = parseNonNegativeNumber('price-output-per-mtok', get('price-output-per-mtok'))
-  const cacheReadPrice = parseNonNegativeNumber('price-cache-read-per-mtok', get('price-cache-read-per-mtok'))
-  const cacheWritePrice = parseNonNegativeNumber('price-cache-write-per-mtok', get('price-cache-write-per-mtok'))
+  const cacheReadPrice = parseNonNegativeNumber(
+    'price-cache-read-per-mtok',
+    get('price-cache-read-per-mtok'),
+  )
+  const cacheWritePrice = parseNonNegativeNumber(
+    'price-cache-write-per-mtok',
+    get('price-cache-write-per-mtok'),
+  )
   const currency = get('currency') ?? 'CNY'
+  if (currency.trim().length === 0) {
+    throw new ConfigError('currency 不能为空')
+  }
 
   let price: PriceConfig | null = null
-  if (inputPrice !== null || outputPrice !== null) {
+  const anyPriceFlag =
+    inputPrice !== null || outputPrice !== null || cacheReadPrice !== null || cacheWritePrice !== null
+  if (anyPriceFlag) {
     if (inputPrice === null || outputPrice === null) {
-      throw new ConfigError('价格配置不完整：必须同时提供 --price-input-per-mtok 与 --price-output-per-mtok')
+      throw new ConfigError(
+        '价格配置不完整：必须同时提供 --price-input-per-mtok 与 --price-output-per-mtok（缓存单价可选）',
+      )
     }
     price = {
       inputPerMillionTokens: inputPrice,
@@ -143,6 +185,14 @@ export function parseRealEvalConfig(
       cacheReadPerMillionTokens: cacheReadPrice,
       cacheWritePerMillionTokens: cacheWritePrice,
     }
+    try {
+      validatePriceConfig(price)
+    } catch (error) {
+      throw new ConfigError(error instanceof Error ? error.message : String(error))
+    }
+  } else if (has('currency')) {
+    // 单独给 currency 但没有任何价格不视为错误；只是不参与费用计算。
+    warnings.push('提供了 --currency 但未提供输入/输出单价：不计算费用')
   }
   if (maxCost !== null && price === null) {
     throw new ConfigError('设置了费用上限但未提供输入/输出单价；未知价格时不编造费用，拒绝执行')
@@ -172,6 +222,13 @@ export function parseRealEvalConfig(
 
   const timeoutMs = parsePositiveInt('timeout-ms', get('timeout-ms'), 60_000)
   const repeat = parsePositiveInt('repeat', get('repeat'), 1)
+  const maxRetries = parseNonNegativeInt('max-retries', get('max-retries'), 2)
+  const retryBaseDelayMs = parseNonNegativeInt(
+    'retry-base-delay-ms',
+    get('retry-base-delay-ms'),
+    250,
+  )
+  const strictBudget = !has('non-strict-budget')
   const failStop = !has('no-fail-stop')
   const resume = !has('no-resume')
   const runId = get('run-id') ?? `round24.3-${now.toISOString().replace(/[:.]/g, '-')}`
@@ -184,30 +241,45 @@ export function parseRealEvalConfig(
     warnings.push('默认拒绝自定义 workspace-root；仅隔离临时目录可用（未设置 NIOMA_EVAL_ALLOW_CUSTOM_WORKSPACE_ROOT）')
   }
 
-  return {
-    config: {
-      dryRun,
-      authorized,
-      modes: selectedModes,
-      provider,
-      model,
-      scenarios,
-      maxRequests,
-      maxInputTokens,
-      maxOutputTokens,
-      maxCost,
-      price,
-      timeoutMs,
-      failStop,
-      resume,
-      checkpointPath,
-      reportPath,
-      workspaceRoot: env.NIOMA_EVAL_ALLOW_CUSTOM_WORKSPACE_ROOT ? workspaceRoot : null,
-      runId,
-      repeat,
-    },
-    warnings,
+  const config: RealEvalConfig = {
+    dryRun,
+    authorized,
+    modes: selectedModes,
+    provider,
+    model,
+    scenarios,
+    maxRequests,
+    maxInputTokens,
+    maxOutputTokens,
+    maxTotalTokens,
+    maxCost,
+    price,
+    strictBudget,
+    maxRetries,
+    retryBaseDelayMs,
+    timeoutMs,
+    failStop,
+    resume,
+    checkpointPath,
+    reportPath,
+    workspaceRoot: env.NIOMA_EVAL_ALLOW_CUSTOM_WORKSPACE_ROOT ? workspaceRoot : null,
+    runId,
+    repeat,
   }
+  try {
+    validateBudgetLimits({
+      maxRequests: config.maxRequests,
+      maxInputTokens: config.maxInputTokens,
+      maxOutputTokens: config.maxOutputTokens,
+      maxTotalTokens: config.maxTotalTokens,
+      maxCost: config.maxCost,
+      price: config.price,
+      strict: config.strictBudget,
+    })
+  } catch (error) {
+    throw new ConfigError(error instanceof Error ? error.message : String(error))
+  }
+  return { config, warnings }
 }
 
 /** 可写进报告/日志的安全配置摘要（不含 Key，baseUrl 已省略查询串与凭据）。 */
@@ -224,10 +296,14 @@ export function safeConfigSummary(config: RealEvalConfig): Record<string, unknow
       maxRequests: config.maxRequests,
       maxInputTokens: config.maxInputTokens,
       maxOutputTokens: config.maxOutputTokens,
+      maxTotalTokens: config.maxTotalTokens,
       maxCost: config.maxCost,
       costKnown: config.price !== null,
       currency: config.price?.currency ?? null,
+      strictBudget: config.strictBudget,
     },
+    maxRetries: config.maxRetries,
+    retryBaseDelayMs: config.retryBaseDelayMs,
     timeoutMs: config.timeoutMs,
     failStop: config.failStop,
     resume: config.resume,

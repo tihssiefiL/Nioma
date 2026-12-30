@@ -1,0 +1,305 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { BudgetExceededError, BudgetGuard, type BudgetLimits, type PersistedBudgetState } from './budget'
+import {
+  acquireCheckpointLock,
+  createEmptyCheckpoint,
+  loadCheckpoint,
+  releaseCheckpointLock,
+  saveCheckpointAtomic,
+  type CheckpointMeta,
+} from './checkpoint'
+
+const tmpDirs: string[] = []
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'nioma-r243-cp-'))
+  tmpDirs.push(dir)
+  return dir
+}
+afterEach(() => {
+  for (const dir of tmpDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+function makeLimits(overrides: Partial<BudgetLimits> = {}): BudgetLimits {
+  return {
+    maxRequests: 50,
+    maxInputTokens: 1_000_000,
+    maxOutputTokens: 100_000,
+    maxTotalTokens: 1_100_000,
+    maxCost: null,
+    price: null,
+    strict: true,
+    ...overrides,
+  }
+}
+
+function makeMeta(overrides: Partial<CheckpointMeta> = {}): CheckpointMeta {
+  const limits = overrides.budgetLimits ?? makeLimits()
+  return {
+    runId: 'run-1',
+    provider: 'openai-compatible',
+    model: 'mock-model',
+    configFingerprint: 'cfg-1',
+    budgetFingerprint: 'budget-1',
+    budgetLimits: limits,
+    price: limits.price,
+    modes: ['A', 'D'],
+    scenarios: ['simple_qa', 'rare_tool_discovery'],
+    repeat: 1,
+    ...overrides,
+  }
+}
+
+const body = '{"messages":[{"role":"user","content":"hi"}]}'
+
+function settleOne(budget: BudgetGuard, outputTokens = 5) {
+  const r = budget.reserve({ serializedRequest: body, requestedMaxOutputTokens: 20 })
+  budget.settle(r.reservation.id, {
+    usage: {
+      inputTokens: 10,
+      outputTokens,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      latencyMs: 1,
+      providerUsagePresent: true,
+    },
+  })
+}
+
+describe('Round 24.3 断点续跑预算继承与并发保护', () => {
+  it('持久化累计预算/预留/未确认请求/停止原因，恢复后继承且不重置', () => {
+    const path = join(tempDir(), 'checkpoint.json')
+    const meta = makeMeta()
+    const state = createEmptyCheckpoint(meta)
+    const price = {
+      inputPerMillionTokens: 10,
+      outputPerMillionTokens: 20,
+      currency: 'CNY',
+      cacheReadPerMillionTokens: 5,
+      cacheWritePerMillionTokens: 8,
+    }
+    const pricedMeta = makeMeta({ budgetLimits: makeLimits({ price }), price })
+    const pricedState = createEmptyCheckpoint(pricedMeta)
+    const budget = new BudgetGuard(pricedMeta.budgetLimits)
+    settleOne(budget)
+    const pending = budget.reserve({ serializedRequest: body, requestedMaxOutputTokens: 30 })
+    pricedState.budget = budget.exportState()
+    expect(pricedState.budget.pendingReservations).toHaveLength(1)
+    expect(pricedState.budget.pendingReservations[0]?.id).toBe(pending.reservation.id)
+    expect(pricedState.budget.requests).toBe(1)
+    expect(pricedState.budget.costAmount).toBeGreaterThan(0)
+    saveCheckpointAtomic(path, pricedState)
+    const loaded = loadCheckpoint(path, pricedMeta)
+    expect(loaded.budget.requests).toBe(1)
+    expect(loaded.budget.inputTokens).toBe(10)
+    expect(loaded.budget.outputTokens).toBe(5)
+    expect(loaded.budget.pendingReservations).toHaveLength(1)
+    expect(loaded.budget.costAmount).toBeGreaterThan(0)
+
+    const restored = new BudgetGuard(pricedMeta.budgetLimits, loaded.budget)
+    expect(restored.snapshot().requests).toBe(1)
+    expect(restored.snapshot().pendingReservations).toHaveLength(1)
+    const reconciled = restored.reconcilePendingReservations()
+    expect(reconciled.reconciled).toBe(1)
+    expect(restored.snapshot().requests).toBe(2)
+    // 未确认预留按完整上界入账，不按零成本/未消费处理。
+    expect(restored.snapshot().inputTokens).toBe(10 + pending.inputTokenUpperBound)
+    expect(restored.snapshot().outputTokens).toBe(5 + 30)
+    expect(restored.snapshot().cost.amount).toBeGreaterThan(loaded.budget.costAmount ?? 0)
+
+    // 不过度深拷贝：保存原始状态进行对比
+    expect(state.budget.requests).toBe(0)
+  })
+
+  it('50 次预算已用 40 次，恢复后最多剩 10 次', () => {
+    const limits = makeLimits({ maxRequests: 50 })
+    const meta = makeMeta({ budgetLimits: limits })
+    const state = createEmptyCheckpoint(meta)
+    state.budget = {
+      ...state.budget,
+      requests: 40,
+    }
+    const budget = new BudgetGuard(limits, state.budget)
+    for (let i = 0; i < 10; i += 1) settleOne(budget)
+    expect(budget.snapshot().requests).toBe(50)
+    expect(budget.snapshot().exceeded).toBe(true)
+    expect(() => budget.reserve({ serializedRequest: body, requestedMaxOutputTokens: 10 })).toThrow(
+      BudgetExceededError,
+    )
+  })
+
+  it('已达到请求上限后恢复，新增请求为 0；预算耗尽后重复 resume 不重置', () => {
+    const limits = makeLimits({ maxRequests: 3 })
+    const meta = makeMeta({ budgetLimits: limits })
+    const state = createEmptyCheckpoint(meta)
+    state.budget = { ...state.budget, requests: 3, exceededReason: '请求次数已达到上限 3', stoppedReason: 'requests' }
+    const path = join(tempDir(), 'cp.json')
+    saveCheckpointAtomic(path, state)
+    for (let round = 0; round < 2; round += 1) {
+      const loaded = loadCheckpoint(path, meta)
+      const budget = new BudgetGuard(limits, loaded.budget)
+      budget.reconcilePendingReservations()
+      expect(budget.snapshot().requests).toBe(3)
+      expect(budget.hasExceeded()).toBe(true)
+      let thrown = false
+      try {
+        budget.reserve({ serializedRequest: body, requestedMaxOutputTokens: 10 })
+      } catch (error) {
+        thrown = error instanceof BudgetExceededError
+      }
+      expect(thrown).toBe(true)
+      loaded.budget = budget.exportState()
+      saveCheckpointAtomic(path, loaded)
+    }
+  })
+
+  it('预留后崩溃/响应后记账前崩溃：恢复时未确认预留保守入账且不重复获得额度', () => {
+    const limits = makeLimits({ maxRequests: 5, maxOutputTokens: 100 })
+    const meta = makeMeta({ budgetLimits: limits })
+    const path = join(tempDir(), 'cp.json')
+    const state = createEmptyCheckpoint(meta)
+    const budget = new BudgetGuard(limits)
+    settleOne(budget, 10)
+    const pending = budget.reserve({ serializedRequest: body, requestedMaxOutputTokens: 80 })
+    state.budget = budget.exportState()
+    saveCheckpointAtomic(path, state)
+    const before = budget.snapshot()
+
+    const loaded = loadCheckpoint(path, meta)
+    const resumed = new BudgetGuard(limits, loaded.budget)
+    const reconciled = resumed.reconcilePendingReservations()
+    expect(reconciled.reconciled).toBe(1)
+    const after = resumed.snapshot()
+    expect(after.requests).toBe(before.requests + 1)
+    expect(after.inputTokens).toBe(before.inputTokens + pending.inputTokenUpperBound)
+    expect(after.outputTokens).toBe(before.outputTokens + pending.reservation.maxOutputTokens)
+    expect(after.usageUnavailableRequests).toBe(1)
+    expect(after.thisRun.reconciledPendingRequests).toBe(1)
+    // 剩余输出额度被预留上界消耗：100 - 10 - 80 = 10
+    const next = resumed.reserve({ serializedRequest: body, requestedMaxOutputTokens: 50 })
+    expect(next.effectiveMaxOutputTokens).toBe(10)
+  })
+
+  it('usage 缺失后恢复：保守 Token/费用标记保留，不按零成本恢复', () => {
+    const price = {
+      inputPerMillionTokens: 100,
+      outputPerMillionTokens: 200,
+      currency: 'CNY',
+      cacheReadPerMillionTokens: null,
+      cacheWritePerMillionTokens: null,
+    }
+    const limits = makeLimits({ price, maxCost: 100 })
+    const meta = makeMeta({ budgetLimits: limits, price })
+    const state = createEmptyCheckpoint(meta)
+    const budget = new BudgetGuard(limits)
+    const r = budget.reserve({ serializedRequest: body, requestedMaxOutputTokens: 100 })
+    budget.settle(r.reservation.id, {
+      usage: {
+        inputTokens: null,
+        outputTokens: null,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        latencyMs: 0,
+        providerUsagePresent: false,
+      },
+    })
+    state.budget = budget.exportState()
+    const path = join(tempDir(), 'cp.json')
+    saveCheckpointAtomic(path, state)
+    const loaded = loadCheckpoint(path, meta)
+    const resumed = new BudgetGuard(limits, loaded.budget)
+    const snap = resumed.snapshot()
+    expect(snap.requests).toBe(1)
+    expect(snap.inputTokens).toBe(r.inputTokenUpperBound)
+    expect(snap.outputTokens).toBe(100)
+    expect(snap.usageUnavailableRequests).toBe(1)
+    expect(snap.cost.amount).toBeGreaterThan(0)
+    expect(snap.cost.known).toBe(false)
+    expect(snap.cost.upperBound).toBe(true)
+    expect(loaded.budget.costAmount).toBeGreaterThan(0)
+    expect(loaded.budget.costIncomplete).toBe(true)
+  })
+
+  it('同一 runId 排他锁禁止并发启动；释放后可重新获取，死进程遗留锁可回收', () => {
+    const path = join(tempDir(), 'cp.json')
+    const lock = acquireCheckpointLock(path, 'run-1')
+    expect(existsSync(lock.path)).toBe(true)
+    expect(() => acquireCheckpointLock(path, 'run-1')).toThrow(/已有进程持锁|并发/)
+    releaseCheckpointLock(lock)
+    expect(existsSync(lock.path)).toBe(false)
+    const lock2 = acquireCheckpointLock(path, 'run-1')
+    releaseCheckpointLock(lock2)
+
+    // 模拟死进程遗留锁
+    writeFileSync(
+      lock.path,
+      JSON.stringify({ pid: 999999, runId: 'run-1', token: 'dead', acquiredAt: new Date().toISOString() }),
+      'utf8',
+    )
+    const recovered = acquireCheckpointLock(path, 'run-1')
+    expect(recovered.token).not.toBe('dead')
+    releaseCheckpointLock(recovered)
+  })
+
+  it('拒绝旧版/损坏/缺预算 checkpoint，校验 runId/Provider/模型/价格/模式/场景/预算指纹', () => {
+    const dir = tempDir()
+    const path = join(dir, 'cp.json')
+    const meta = makeMeta()
+    const good = createEmptyCheckpoint(meta)
+    saveCheckpointAtomic(path, good)
+
+    // 旧版 v1（缺少预算）
+    writeFileSync(path, JSON.stringify({ version: 1, runId: 'run-1', configFingerprint: 'cfg-1', tasks: {} }))
+    expect(() => loadCheckpoint(path, meta)).toThrow(/旧版|v1|预算/)
+    // 缺少 budget 字段
+    writeFileSync(path, JSON.stringify({ ...good, budget: undefined }))
+    expect(() => loadCheckpoint(path, meta)).toThrow(/预算/)
+    // JSON 损坏
+    writeFileSync(path, '{broken json')
+    expect(() => loadCheckpoint(path, meta)).toThrow(/损坏/)
+    // 负数字段/NaN
+    writeFileSync(
+      path,
+      JSON.stringify({ ...good, budget: { ...good.budget, inputTokens: -1 } }),
+    )
+    expect(() => loadCheckpoint(path, meta)).toThrow(/预算/)
+    writeFileSync(
+      path,
+      JSON.stringify({ ...good, budget: { ...good.budget, inputTokens: Number.NaN } }),
+    )
+    expect(() => loadCheckpoint(path, meta)).toThrow(/预算/)
+
+    saveCheckpointAtomic(path, good)
+    expect(() => loadCheckpoint(path, { ...meta, runId: 'other' })).toThrow(/runId/)
+    expect(() => loadCheckpoint(path, { ...meta, provider: 'anthropic-messages' })).toThrow(/Provider/)
+    expect(() => loadCheckpoint(path, { ...meta, model: 'other-model' })).toThrow(/模型/)
+    expect(() => loadCheckpoint(path, { ...meta, configFingerprint: 'cfg-2' })).toThrow(/配置指纹/)
+    expect(() => loadCheckpoint(path, { ...meta, budgetFingerprint: 'budget-2' })).toThrow(/预算指纹/)
+    expect(() => loadCheckpoint(path, { ...meta, modes: ['A'] })).toThrow(/模式/)
+    expect(() => loadCheckpoint(path, { ...meta, scenarios: ['simple_qa'] })).toThrow(/场景/)
+    expect(() => loadCheckpoint(path, { ...meta, repeat: 2 })).toThrow(/repeat/)
+    const priceMeta = makeMeta({
+      budgetLimits: makeLimits({
+        price: {
+          inputPerMillionTokens: 1,
+          outputPerMillionTokens: 2,
+          currency: 'CNY',
+          cacheReadPerMillionTokens: null,
+          cacheWritePerMillionTokens: null,
+        },
+      }),
+    })
+    priceMeta.price = priceMeta.budgetLimits.price
+    saveCheckpointAtomic(path, createEmptyCheckpoint(priceMeta))
+    expect(() => loadCheckpoint(path, meta)).toThrow(/价格/)
+    const badBudgetState = {
+      ...good,
+      budget: { ...good.budget, pendingReservations: [{ id: 'x' }] } as unknown as PersistedBudgetState,
+    }
+    expect(() => loadCheckpoint(path, meta)).toThrow()
+    expect(badBudgetState.version).toBe(2)
+    expect(readFileSync(path, 'utf8')).toContain('"version": 2')
+  })
+})
