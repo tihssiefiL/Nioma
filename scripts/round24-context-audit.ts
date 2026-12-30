@@ -21,6 +21,8 @@ import {
   TOOL_SHADOW_SCENARIOS,
 } from '../apps/desktop/src/main/services/tool-group-shadow'
 import { formatTaskContinuityReminder } from '../apps/desktop/src/main/services/prompt-context'
+import { compareBaselineAndOptimized } from '../apps/desktop/src/main/services/round24-2-request-assembly'
+import { syntheticMcpAssemblyTools } from '../apps/desktop/src/main/services/round24-2-baseline-scenarios'
 
 const OLD_TOOL_DESCRIPTIONS: Record<string, string> = {
   memory_list:
@@ -236,87 +238,44 @@ function makePayload(
 
 function buildScenario(scenario: ScenarioDef) {
   const startedAt = performance.now()
-  const context = scenario.context as never
-  const toolOptions = scenario.toolOptions ?? {}
-  const toolSet = buildRealToolSet(toolOptions)
-  const tools = scenario.extraMcpTools
-    ? [...toolSet.tools, ...syntheticMcpTools(scenario.extraMcpTools)]
-    : toolSet.tools
-  const preambleParts = buildSystemPreambleSections(context, 'agent', false, undefined, {
-    toolNames: new Set(toolSet.effectiveNames),
-  })
-  const preamble = preambleParts.map((part) => part.text).join('\n\n')
-  const turnParts = buildTurnPromptParts(context, scenario.userInput, 'agent')
   const contextFiles =
     scenario.id === 'single_file_fix' || scenario.id === 'multi_file_change'
       ? [{ path: '/proj/AGENTS.md', content: 'AGENTS.md：遵循仓库约定，运行相关测试。' }]
       : []
-  const payload = makePayload(scenario, preamble, turnParts.full, { tools }, contextFiles)
-  const basis = {
-    preambleParts,
-    turnParts,
-    piSystemKnown: true,
-    agentRole: scenario.agentRole ?? ('main' as const),
-    contextFiles,
-    skillNames: [] as string[],
+  const input = {
+    context: scenario.context as never,
+    mode: 'agent' as const,
+    userInput: scenario.userInput,
+    history: scenario.history,
+    ...(scenario.toolOptions ? { toolOptions: scenario.toolOptions as never } : {}),
+    ...(scenario.extraMcpTools
+      ? { extraTools: syntheticMcpAssemblyTools(scenario.extraMcpTools) }
+      : {}),
+    ...(contextFiles.length > 0 ? { contextFiles } : {}),
   }
-  const usage = computeContextUsage(payload, basis, { requestId: 1 })
+  const compared = compareBaselineAndOptimized(input)
+  const baseline = compared.baseline
+  const optimized = compared.optimized
+  const usage = optimized.usage
   const buildMs = performance.now() - startedAt
   const tokensOf = (source: string) =>
     usage.entries.filter((entry) => entry.source === source).reduce((sum, entry) => sum + entry.estimatedTokens, 0)
-  // 优化前估算：把被精简掉的重复工具描述加回序列化工具 Schema。
-  let removedDescriptionChars = 0
-  for (const tool of tools) {
-    const old = OLD_TOOL_DESCRIPTIONS[tool.name]
-    if (!old) continue
-    const current = TOOL_COPY_OVERRIDES[tool.name]?.description
-    if (current && current !== old) removedDescriptionChars += old.length - current.length
-  }
-  // 稳定前缀（连续）：从第一个“不保证稳定”的段落/条目开始截断。
-  // 优化前顺序：动态段（记忆/待办/步骤计划）之后是技能/插件/状态工具规则；
-  // 优化后顺序：状态工具规则与插件/角色提前到动态段之前。
-  const dynamicLabels = new Set(['长期记忆', '项目待办', '会话步骤计划'])
-  const oldOrderRank = (part: (typeof preambleParts)[number], index: number): number => {
-    if (dynamicLabels.has(part.label)) return 60
-    if (part.label === '技能目录') return 70
-    if (part.label === '插件配置注入') return 71
-    if (part.label === '会话状态工具规则') return 90
-    return index * 0.01
-  }
-  const oldOrdered = preambleParts
-    .map((part, index) => ({ part, rank: oldOrderRank(part, index) }))
-    .sort((a, b) => a.rank - b.rank)
-    .map((item) => item.part)
-  const isStableSection = (part: (typeof preambleParts)[number]) => preambleSourceOf(part).stablePrefix
-  let beforePrefixChars = 0
-  for (const part of oldOrdered) {
-    if (!isStableSection(part)) break
-    beforePrefixChars += part.text.length
-  }
-  let afterPrefixChars = 0
-  for (const part of preambleParts) {
-    if (!isStableSection(part)) break
-    afterPrefixChars += part.text.length
-  }
-  const mcpTokens = Math.ceil(removedDescriptionChars / 4)
-  const baselineTotal = usage.totals.estimatedTokens + mcpTokens
   return {
     id: scenario.id,
     label: scenario.label,
     tools: {
-      count: tools.length,
-      schemaCharacters: tools.reduce((sum, tool) => sum + tool.serializedJson.length, 0),
-      schemaEstimatedTokens: tokensOf('tool_schema') + mcpTokens,
-      names: toolSet.effectiveNames,
+      count: optimized.tools.length,
+      schemaCharacters: optimized.measurements.toolSchema.characters,
+      schemaUtf8Bytes: optimized.measurements.toolSchema.utf8Bytes,
+      schemaEstimatedTokens: optimized.measurements.toolSchema.estimatedTokens,
+      names: optimized.toolNames,
     },
     estimatedTokens: {
       total: usage.totals.estimatedTokens,
       systemFixed: tokensOf('system_prompt'),
       dynamicRules: tokensOf('dynamic_rules'),
       toolSchema: tokensOf('tool_schema'),
-      projectRules:
-        tokensOf('project_rules') +
-        tokensOf('agents_md'),
+      projectRules: tokensOf('project_rules') + tokensOf('agents_md'),
       skillIndex: tokensOf('skill_index'),
       activeSkillBody: tokensOf('active_skill_body'),
       longTermMemory: tokensOf('long_term_memory'),
@@ -329,27 +288,41 @@ function buildScenario(scenario: ScenarioDef) {
       protocolOverhead: tokensOf('protocol_overhead'),
       unknown: tokensOf('unknown'),
     },
-    characters: usage.totals.characters,
+    characters: optimized.measurements.request.characters,
+    requestUtf8Bytes: optimized.measurements.request.utf8Bytes,
     duplicateInjection: usage.duplicates,
     stablePrefix: {
-      afterCharacters: afterPrefixChars,
-      beforeCharacters: beforePrefixChars,
-      afterEstimatedTokens: Math.ceil(afterPrefixChars / 4),
-      beforeEstimatedTokens: Math.ceil(beforePrefixChars / 4),
-      entryIds: usage.stablePrefix.entryIds,
+      afterCharacters: optimized.stablePrefix.characters,
+      beforeCharacters: baseline.stablePrefix.characters,
+      afterEstimatedTokens: optimized.stablePrefix.estimatedTokens,
+      beforeEstimatedTokens: baseline.stablePrefix.estimatedTokens,
+      entryIds: optimized.stablePrefix.sourceIds,
+      cacheHitRate: compared.comparison.stablePrefix.cacheHitRate,
     },
     contextBuildMs: Number(buildMs.toFixed(3)),
     before: {
-      totalEstimatedTokens: baselineTotal,
-      toolSchemaEstimatedTokens: tokensOf('tool_schema') + mcpTokens,
-      stablePrefixCharacters: beforePrefixChars,
+      totalEstimatedTokens: baseline.measurements.request.estimatedTokens,
+      toolSchemaEstimatedTokens: baseline.measurements.toolSchema.estimatedTokens,
+      toolSchemaCharacters: baseline.measurements.toolSchema.characters,
+      toolSchemaUtf8Bytes: baseline.measurements.toolSchema.utf8Bytes,
+      requestUtf8Bytes: baseline.measurements.request.utf8Bytes,
+      stablePrefixCharacters: baseline.stablePrefix.characters,
     },
     after: {
-      totalEstimatedTokens: usage.totals.estimatedTokens,
-      toolSchemaEstimatedTokens: tokensOf('tool_schema'),
-      stablePrefixCharacters: afterPrefixChars,
+      totalEstimatedTokens: optimized.measurements.request.estimatedTokens,
+      toolSchemaEstimatedTokens: optimized.measurements.toolSchema.estimatedTokens,
+      toolSchemaCharacters: optimized.measurements.toolSchema.characters,
+      toolSchemaUtf8Bytes: optimized.measurements.toolSchema.utf8Bytes,
+      requestUtf8Bytes: optimized.measurements.request.utf8Bytes,
+      stablePrefixCharacters: optimized.stablePrefix.characters,
     },
-    note: '所有 Token 均为本地 chars/4 保守估算，不是 Provider 真实 tokenizer 用量；未调用真实模型。',
+    baselineMethodology: compared.methodology,
+    comparison: {
+      request: compared.comparison.request,
+      toolSchema: compared.comparison.toolSchema,
+      changedToolDescriptions: compared.comparison.changedToolDescriptions,
+    },
+    note: 'baseline 与 optimized 独立组装；所有 Token 均为本地 chars/4 保守估算，不是 Provider 真实 tokenizer 用量；未调用真实模型。',
   }
 }
 
