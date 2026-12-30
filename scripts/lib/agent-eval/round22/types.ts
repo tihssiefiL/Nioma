@@ -185,12 +185,38 @@ export interface UsageAllowanceInfo {
   note?: string
 }
 
+export interface UnknownBillingDiagnostic {
+  /** 字段路径（例如 usage.opencode.billing_source）。 */
+  path: string
+  /** 数据类型（number/string/object/array/boolean/null/undefined）。 */
+  valueType: string
+  /** 对应的 unknownBillingItems 标记（保持旧口径兼容）。 */
+  marker: string
+  /** 分类（未知潜在计费 / 已知字段异常结构 / 冲突 / 货币未知 / 计量缺失）。 */
+  category:
+    | 'standard-token-metering'
+    | 'cost-amount'
+    | 'subscription-allowance'
+    | 'cache-metering'
+    | 'reasoning-token'
+    | 'confirmed-non-billing-metadata'
+    | 'unknown-potentially-billing'
+    | 'field-conflict'
+    | 'unknown-currency'
+    | 'metering'
+  /** 拦截依据（为什么判定不能放行）。 */
+  basis: string
+  /** 协议版本/来源范围（例如 opencode-go@rev2）。 */
+  schemaScope?: string
+}
+
 export interface UsageCostInfo {
   reports: UsageCostReport[]
   allowance?: UsageAllowanceInfo
   billingModeHint?: 'subscription' | 'payg' | 'unknown'
   providerReportedZero?: boolean
   conflicts?: string[]
+  unknownBillingDiagnostics?: UnknownBillingDiagnostic[]
 }
 
 export type BillingMode = 'subscription' | 'payg' | 'auto' | 'unknown'
@@ -212,6 +238,20 @@ export interface RequestToolExecutionDiagnostic {
   success: boolean | 'UNKNOWN'
   durationMs: number | null
   status?: string
+  /** 工具执行失败时的退出码（若有）。 */
+  exitCode?: number | null
+  /** 脱敏后的错误码/分类（例如 SANDBOX_UNAVAILABLE、SHELL_EXIT）。 */
+  errorCode?: string
+  /** 脱敏后的错误摘要（不含凭据与完整正文）。 */
+  errorSummary?: string
+  /** 归因：环境（宿主沙箱等）/工作区边界/模型参数/命令执行结果/产品/未知。 */
+  failureAttribution?:
+    | 'host-environment'
+    | 'workspace-boundary'
+    | 'model-tool-argument'
+    | 'execution-result'
+    | 'product'
+    | 'unknown'
 }
 
 /** 单次模型请求的脱敏诊断记录（不包含请求头、凭据、完整正文或思维链）。 */
@@ -252,6 +292,7 @@ export interface RequestDiagnostic {
   outcome?: string
   error?: string
   unknownBillingItems?: string[]
+  unknownBillingDiagnostics?: UnknownBillingDiagnostic[]
   notes?: string[]
 }
 
@@ -313,6 +354,8 @@ export interface ModelUsageRecord {
   usageMissing?: boolean
   /** Provider 返回了无法归类的计费项（例如只有 total_tokens）。 */
   unknownBillingItems?: string[]
+  /** 未知/异常计费字段的脱敏结构化诊断（路径/类型/拦截依据）。 */
+  unknownBillingDiagnostics?: UnknownBillingDiagnostic[]
   /** 结算说明（错误/取消等）。 */
   note?: string
   /** 结构化费用来源/单位/订阅额度信息（Round 22.2 第五阶段）。 */
@@ -427,6 +470,8 @@ export interface TaskEvaluation {
   budgetAborted?: boolean
   /** 工具执行证据完整性；缺失时工具成功率记 UNKNOWN。 */
   toolExecutionEvidence?: 'complete' | 'incomplete' | 'missing'
+  /** 工具失败证据（工具名/错误码/退出码/脱敏摘要/归因），保留原始证据不丢。 */
+  toolFailureEvidence?: RequestToolExecutionDiagnostic[]
   durationMs: number | null
   notes: string[]
 }

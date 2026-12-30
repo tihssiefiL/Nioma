@@ -31,6 +31,8 @@ export function opencodeGoA1SyntheticUsage(options: {
   allowance?: number
   /** 合成 provider 报告费用（默认 0，模拟真实运行中 provider 返回 cost=0）。 */
   providerCost?: number
+  /** 合成 billing_source 元数据（Round 22.2 第六阶段真实 A1 响应出现该字段名；字段值未持久化，传入值为合成）。 */
+  billingSource?: string
   promptTokens?: number
   completionTokens?: number
   cacheReadTokens?: number
@@ -57,6 +59,7 @@ export function opencodeGoA1SyntheticUsage(options: {
         reasoning,
         cache_read: cacheRead,
       },
+      ...(options.billingSource ? { billing_source: options.billingSource } : {}),
     },
   }
 }

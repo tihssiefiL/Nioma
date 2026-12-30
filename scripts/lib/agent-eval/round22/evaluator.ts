@@ -27,6 +27,11 @@ import type {
 import { DIMENSION_WEIGHTS, buildDimensions, defaultApplicability, ratioOf, type DimensionKey } from './scoring'
 import { isAllowedPath } from './catalog'
 import { isStartupFailureStage, type FailureStage } from './diagnostics'
+import { resolveEvalBunExecutable } from './runtime-env'
+import {
+  collectTaskToolFailures,
+  isHostEnvironmentToolFailure,
+} from './tool-failure-evidence'
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(MODULE_DIR, '../../../..')
@@ -96,18 +101,8 @@ function writeFiles(root: string, files: Record<string, string>): void {
 
 function resolveBun(explicit?: string): string {
   if (explicit) return explicit
-  const versions = process.versions as unknown as { bun?: string }
-  if (versions.bun) return process.execPath
-  for (const candidate of [
-    process.env.NIOMA_EVAL_BUN_BINARY,
-    process.env.NIOMA_BUN_BINARY,
-    '/opt/homebrew/bin/bun',
-    '/usr/local/bin/bun',
-    join(process.env.HOME ?? '', '.bun/bin/bun'),
-  ]) {
-    if (candidate && existsSync(candidate)) return candidate
-  }
-  return 'bun'
+  // 统一运行时选择：优先当前兼容 Bun，否则按标准安装位置/显式环境变量解析（不写死个人路径）。
+  return resolveEvalBunExecutable()
 }
 
 interface CommandOutcome {
@@ -257,8 +252,17 @@ function classifyTaskFailure(input: {
   productFailure?: string
   environmentFailure?: string
   startupFailure: boolean
+  hostEnvironmentToolFailure?: boolean
 }): FailureClassificationResult {
-  const { status, runtimeStatus, evidence, productFailure, environmentFailure, startupFailure } = input
+  const {
+    status,
+    runtimeStatus,
+    evidence,
+    productFailure,
+    environmentFailure,
+    startupFailure,
+    hostEnvironmentToolFailure,
+  } = input
   if (runtimeStatus === 'not-run' || status === 'not-run') {
     return { budgetAborted: false }
   }
@@ -316,6 +320,10 @@ function classifyTaskFailure(input: {
     return { classification: 'provider-transport-failure', countsAsValidCapabilitySample: false, budgetAborted }
   }
   if (runtimeStatus === 'timeout' || runtimeStatus === 'interrupted') {
+    return { classification: 'eval-infrastructure-failure', countsAsValidCapabilitySample: false, budgetAborted }
+  }
+  if (hostEnvironmentToolFailure) {
+    // 宿主权限/沙箱导致的工具执行失败不得直接计为模型能力失败。
     return { classification: 'eval-infrastructure-failure', countsAsValidCapabilitySample: false, budgetAborted }
   }
   return { classification: 'model-failure', countsAsValidCapabilitySample: true, budgetAborted }
@@ -720,6 +728,11 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     Boolean(failureStage) &&
     isStartupFailureStage(failureStage as FailureStage) &&
     evidence?.modelRequestStarted !== true
+  const toolFailureEvidence = collectTaskToolFailures(evidence?.requestDiagnostics)
+  const hostEnvironmentToolFailure = toolFailureEvidence.some((item) => isHostEnvironmentToolFailure(item))
+  if (hostEnvironmentToolFailure && status !== 'completed') {
+    notes.push('工具执行环境受限（宿主权限/沙箱），非模型能力失败；保留原始评分与失败证据')
+  }
   const failureInfo = classifyTaskFailure({
     status,
     runtimeStatus,
@@ -727,6 +740,7 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     ...(productFailure ? { productFailure } : {}),
     ...(environmentFailure ? { environmentFailure } : {}),
     startupFailure,
+    hostEnvironmentToolFailure,
   })
 
   return {
@@ -759,6 +773,7 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
       : {}),
     ...(failureInfo.budgetAborted ? { budgetAborted: true } : {}),
     toolExecutionEvidence,
+    ...(toolFailureEvidence.length > 0 ? { toolFailureEvidence } : {}),
     durationMs:
       evidence?.startedAt !== undefined && evidence?.finishedAt !== undefined
         ? Math.max(0, evidence.finishedAt - evidence.startedAt)

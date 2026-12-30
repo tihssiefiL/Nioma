@@ -60,6 +60,11 @@ import {
   type CleanupReport,
 } from '../resource-lifecycle'
 import { runOfflineLaunchCheckOnce, tokenBudgetFromSnapshot } from './offline-launch-check'
+import {
+  renderToolCapabilityPreflightMarkdown,
+  runToolCapabilityPreflight,
+} from './tool-capability-preflight'
+import { collectToolFailuresFromEvaluations } from './tool-failure-evidence'
 
 function ensureDir(dir: string): void {
   mkdirSync(dir, { recursive: true })
@@ -594,6 +599,60 @@ async function main(
       return
     }
     // 正常 real-provider 路径（仅在明确授权与预算确认后进入）。
+    // 真实模型调用前先做隔离项目工具能力预检：不接触真实项目、不访问 Provider、不消耗额度。
+    console.log('[round22] 真实调用前工具能力预检（隔离项目 + 真实 Nioma 工具链，真实模型请求=0）…')
+    const toolPreflight = await runToolCapabilityPreflight()
+    writeJson(join(outDir, 'tool-capability-preflight.json'), toolPreflight)
+    writeText(join(outDir, 'tool-capability-preflight.md'), renderToolCapabilityPreflightMarkdown(toolPreflight))
+    if (!toolPreflight.ok) {
+      const blocker = toolPreflight.blocker
+      const reason = blocker?.reason ?? `工具能力预检失败：${toolPreflight.failedChecks.join(', ')}`
+      const failureDiagnosis = buildExecutionFailureReport({
+        mode: 'real-provider',
+        taskIds: plan.taskIds,
+        runtimeDiagnostics,
+        failureStage: 'tool-preflight',
+        errorCategory: 'tool-capability',
+        error: `工具能力预检阻断：${reason}`,
+        modelRequestStarted: false,
+        realModelRequests: 0,
+        upstreamRequests: 0,
+        tokenAndBudget: {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          settlementStatus: 'not-started',
+          reservedCny: 0,
+          settledCny: 0,
+          providerMeteredCostCny: 'UNKNOWN',
+          localEstimatedCostCny: 0,
+          budgetRejections: 0,
+        },
+        cleanupReports: [],
+        toolFailures: toolPreflight.checks
+          .filter((check) => !check.passed)
+          .map((check) => ({
+            toolName: check.tool,
+            ...(check.errorCode ? { errorCode: check.errorCode } : {}),
+            exitCode: check.exitCode ?? null,
+            errorSummary: check.detail,
+            failureAttribution:
+              check.errorCode === 'HOST_SANDBOX_DENIES_CHILD_SANDBOX' ? 'host-environment' : 'unknown',
+          })),
+        residualResources: toolPreflight.cleanup.residualPaths,
+        residualContainsCredentials: false,
+        notes: [
+          `工具能力预检阻断：${blocker?.classification ?? 'tool-unavailable'}（责任：${blocker?.responsibility ?? 'UNKNOWN'}）；付费 Provider 未被访问，真实模型请求=0`,
+          ...toolPreflight.failedChecks.map((item) => `预检失败项：${item}`),
+        ],
+      })
+      writeFailureReportArtifacts(outDir, failureDiagnosis)
+      console.error(`[round22] 工具能力预检未通过，已在访问付费 Provider 前终止：${reason}`)
+      process.exitCode = 1
+      return
+    }
     const tasks = selectedTasks
     if (!target) {
       throw new Error('真实模式缺少统一的渠道/模型解析结果，拒绝执行')
@@ -647,6 +706,9 @@ async function main(
         upstreamRequests: 'UNKNOWN',
         tokenAndBudget: tokenBudgetFromSnapshot(budget),
         cleanupReports: cleanupReportsForFatal,
+        toolFailures: collectToolFailuresFromEvaluations(
+          results.map((item) => item.evaluation).filter((item): item is NonNullable<typeof item> => Boolean(item)),
+        ),
         residualResources: owned,
         residualContainsCredentials: owned.length > 0 ? 'UNKNOWN' : false,
         notes: ['批任务执行异常；未伪造完成结果。'],
@@ -715,6 +777,7 @@ async function main(
           firstStats?.upstreamRequests !== undefined ? aggregate.upstreamRequests : results.length > 0 ? aggregate.upstreamRequests : 'UNKNOWN',
         tokenAndBudget: tokenBudgetFromSnapshot(budget),
         cleanupReports: results.map((item) => item.metadata.lifecycle?.cleanup ?? null),
+        toolFailures: collectToolFailuresFromEvaluations(evaluated),
         residualResources,
         residualContainsCredentials: residualResources.length > 0 ? 'UNKNOWN' : false,
         notes: [
@@ -798,6 +861,7 @@ async function main(
           ),
           tokenAndBudget: tokenBudgetFromSnapshot(budget),
           cleanupReports: results.map((item) => item.metadata.lifecycle?.cleanup ?? null),
+          toolFailures: collectToolFailuresFromEvaluations(evaluated),
           residualResources,
           residualContainsCredentials: residualResources.length > 0 ? 'UNKNOWN' : false,
         })

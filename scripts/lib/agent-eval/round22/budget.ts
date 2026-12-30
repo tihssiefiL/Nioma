@@ -180,6 +180,8 @@ export interface CapturedUsageInput {
   providerCostCny?: number | null
   providerRequestId?: string
   unknownBillingItems?: string[]
+  /** 未知/异常计费字段的脱敏结构化诊断（路径/类型/拦截依据）。 */
+  unknownBillingDiagnostics?: ModelUsageRecord['unknownBillingDiagnostics']
   /** 结构化费用/单位/订阅额度信息（Round 22.2 第五阶段）。 */
   costInfo?: UsageCostInfo
   partialUsage?: boolean
@@ -1471,6 +1473,9 @@ export class BudgetController {
           : null
     const unknownBillingItems = usageReported ? rawUsage?.unknownBillingItems : undefined
     const rawCostInfo = usageReported ? rawUsage?.costInfo : undefined
+    const unknownBillingDiagnostics =
+      (usageReported ? rawUsage?.unknownBillingDiagnostics : undefined) ??
+      rawCostInfo?.unknownBillingDiagnostics
 
     const base: ParsedUsageRecord = {
       id: reservation.recordId,
@@ -1497,6 +1502,9 @@ export class BudgetController {
         ? {}
         : { usageMissing: true, ...(settlement.error ? { note: settlement.error } : {}) }),
       ...(unknownBillingItems && unknownBillingItems.length > 0 ? { unknownBillingItems } : {}),
+      ...(unknownBillingDiagnostics && unknownBillingDiagnostics.length > 0
+        ? { unknownBillingDiagnostics }
+        : {}),
       ...(rawCostInfo ? { costInfo: rawCostInfo } : {}),
     }
     const resolvedCost = resolveRecordCost(base, this.limits.pricing, this.limits.billing)

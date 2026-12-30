@@ -39,6 +39,7 @@ export interface BudgetGateUsage {
   providerCostCny?: number
   providerRequestId?: string
   unknownBillingItems?: string[]
+  unknownBillingDiagnostics?: import('./types').UnknownBillingDiagnostic[]
   /** 结构化费用/单位/订阅额度信息（Round 22.2 第五阶段）。 */
   costInfo?: import('./types').UsageCostInfo
   partialUsage?: boolean
@@ -274,6 +275,9 @@ export function createBudgetGate(
                 ...(usage.providerCostCny !== undefined ? { providerCostCny: usage.providerCostCny } : {}),
                 ...(usage.providerRequestId ? { providerRequestId: usage.providerRequestId } : {}),
                 ...(usage.unknownBillingItems ? { unknownBillingItems: usage.unknownBillingItems } : {}),
+                ...(usage.unknownBillingDiagnostics
+                  ? { unknownBillingDiagnostics: usage.unknownBillingDiagnostics }
+                  : {}),
                 ...(usage.costInfo ? { costInfo: usage.costInfo } : {}),
                 ...(usage.partialUsage ? { partialUsage: true } : {}),
               },

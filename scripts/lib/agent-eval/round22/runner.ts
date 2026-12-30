@@ -38,6 +38,7 @@ import {
 } from './runtime-retry'
 import { analyzeContextComposition } from './context-composition'
 import { opencodeGoA1SyntheticUsage } from './fixtures/opencode-go-usage'
+import { buildToolExecutionDiagnostic } from './tool-failure-evidence'
 import type {
   ChildDeliveryView,
   ContextEvidenceView,
@@ -1012,12 +1013,14 @@ export async function executeTask(task: TaskDef, options: TaskExecutionOptions):
           : status === 'ok' || status === 'completed' || status === 'success'
             ? true
             : 'UNKNOWN'
-      return {
+      return buildToolExecutionDiagnostic({
         name,
         success,
         durationMs: match.step.durationMs ?? null,
         ...(status ? { status } : {}),
-      }
+        ...(match.step.output !== undefined ? { output: match.step.output } : {}),
+        ...(match.step.execution ? { execution: match.step.execution } : {}),
+      })
     })
     return { ...diagnostic, toolExecutions: executions }
   })
@@ -1249,6 +1252,7 @@ export interface BatchOptions {
   syntheticCredentials?: boolean
   electronLauncher?: HarnessOptions['electronLauncher']
   evaluateImpl?: typeof evaluateTask
+  responderFactory?: TaskExecutionOptions['responderFactory']
   logger?: (line: string) => void
   diagnosticsDir?: string
 }
@@ -1384,6 +1388,7 @@ export async function runTaskBatch(options: BatchOptions): Promise<TaskExecution
           ...(options.syntheticCredentials ? { syntheticCredentials: true } : {}),
           ...(options.electronLauncher ? { electronLauncher: options.electronLauncher } : {}),
           ...(options.evaluateImpl ? { evaluateImpl: options.evaluateImpl } : {}),
+          ...(options.responderFactory ? { responderFactory: options.responderFactory } : {}),
           ...(options.diagnosticsDir ? { diagnosticsDir: options.diagnosticsDir } : {}),
         })
         options.logger?.(

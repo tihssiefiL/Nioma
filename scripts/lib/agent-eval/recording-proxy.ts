@@ -360,6 +360,11 @@ export function createRecordingProxy(upstreamBaseUrl: string, options: Recording
             if (usage.unknownBillingItems && usage.unknownBillingItems.length > 0) {
               diagnostic.unknownBillingItems = usage.unknownBillingItems
             }
+            const unknownDiagnostics =
+              usage.unknownBillingDiagnostics ?? usage.costInfo?.unknownBillingDiagnostics
+            if (unknownDiagnostics && unknownDiagnostics.length > 0) {
+              diagnostic.unknownBillingDiagnostics = unknownDiagnostics
+            }
           }
           const complete = async (): Promise<void> => {
             if (options.onRequestComplete) {

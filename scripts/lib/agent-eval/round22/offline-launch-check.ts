@@ -36,6 +36,9 @@ import {
 } from './report'
 import { evaluateTask } from './evaluator'
 import type { TaskDef, TaskEvaluation } from './types'
+import { collectTaskToolFailures } from './tool-failure-evidence'
+import type { ToolCapabilityPreflightResult } from './tool-capability-preflight'
+import type { MockResponder } from '../types'
 
 export const SYNTHETIC_CHANNEL_ID = 'offline-launch-check-channel'
 export const SYNTHETIC_MODEL_ID = 'offline-launch-check-model'
@@ -146,6 +149,12 @@ export interface OfflineLaunchCheckOptions {
   skipReportWrite?: boolean
   /** 测试注入：替换报告写入实现（用于报告写入失败回归）。 */
   reportWriters?: { writeFile?: (path: string, content: string) => void }
+  /** 自定义 Mock 响应器（用于第六阶段完整场景离线复现等专项演练）。 */
+  responderFactory?: (budget: BudgetController, taskId: string) => MockResponder
+  /** 真实执行前工具能力预检结果；提供时额外强制检查 Bash 真实执行成功。 */
+  toolPreflight?: ToolCapabilityPreflightResult
+  /** 合成凭据临时目录前缀（默认 offline-launch-check；并发测试可用独立前缀避免互相干扰）。 */
+  syntheticCredentialPrefix?: string
 }
 
 export interface OfflineLaunchCheckCheck {
@@ -294,6 +303,7 @@ export async function runOfflineLaunchCheckOnce(
     synthetic = createSyntheticCredentialSource({
       scope: checkScope,
       registry: checkRegistry,
+      ...(options.syntheticCredentialPrefix ? { prefix: options.syntheticCredentialPrefix } : {}),
       ...(options.secretValue ? { secretValue: options.secretValue } : {}),
     })
     const task = getTask(taskId)
@@ -368,6 +378,7 @@ export async function runOfflineLaunchCheckOnce(
       diagnosticsDir: outDir,
       ...(options.electronLauncher ? { electronLauncher: options.electronLauncher } : {}),
       ...(options.evaluateImpl ? { evaluateImpl: options.evaluateImpl } : {}),
+      ...(options.responderFactory ? { responderFactory: options.responderFactory } : {}),
       ...(options.logger ? { logger: options.logger } : {}),
     })
     result = results[0] ?? null
@@ -538,6 +549,40 @@ export async function runOfflineLaunchCheckOnce(
       passed: syntheticCleaned,
       detail: `syntheticHomeExists=${!syntheticCleaned}`,
     },
+    ...(options.toolPreflight
+      ? [
+          {
+            id: 'tool-capability-preflight',
+            passed: options.toolPreflight.ok,
+            detail: `ok=${options.toolPreflight.ok} failed=${options.toolPreflight.failedChecks.join(',') || '无'} blocker=${options.toolPreflight.blocker?.classification ?? '无'}`,
+          },
+          (() => {
+            const bashSteps = (result?.evidence.toolCalls ?? []).filter((step) => step.name === 'bash')
+            const bashStepsOk =
+              bashSteps.length > 0 && bashSteps.every((step) => step.error !== true && step.status !== 'error')
+            const preflightBashOk =
+              options.toolPreflight!.checks
+                .filter((check) => check.tool === 'bash')
+                .every((check) => check.passed)
+            const passed = options.toolPreflight!.ok && bashStepsOk && preflightBashOk
+            const failures = collectTaskToolFailures(result?.evidence.requestDiagnostics).filter(
+              (item) => item.name === 'bash',
+            )
+            return {
+              id: 'bash-real-execution',
+              passed,
+              detail: passed
+                ? `bashSteps=${bashSteps.length} 均真实执行成功`
+                : `bashSteps=${bashSteps.length} stepsOk=${bashStepsOk} preflightBashOk=${preflightBashOk} ${failures
+                    .map(
+                      (item) =>
+                        `${item.name}:${item.errorCode ?? 'UNKNOWN'}:exit=${String(item.exitCode ?? 'UNKNOWN')}:${item.failureAttribution ?? 'UNKNOWN'}`,
+                    )
+                    .join('；')}`,
+            }
+          })(),
+        ]
+      : []),
   ]
 
   let failureDiagnosis: ExecutionFailureReport | null = null
@@ -547,25 +592,38 @@ export async function runOfflineLaunchCheckOnce(
     const effectiveError =
       failureError ??
       new Error(`离线启动验证未通过闭环检查：${failed.map((check) => `${check.id}（${check.detail}）`).join('；')}`)
+    const preflightBlocked = Boolean(options.toolPreflight && !options.toolPreflight.ok)
     const stage: FailureStage =
       failureStage ??
-      (!combinedCleanup?.ok || residualResources.length > 0
-        ? 'cleanup'
-        : checks.some((check) => ['electron-launched', 'app-closed-and-local-ports-released'].includes(check.id) && !check.passed)
-          ? 'electron-launch'
-          : 'evaluation')
+      (preflightBlocked
+        ? 'tool-preflight'
+        : !combinedCleanup?.ok || residualResources.length > 0
+          ? 'cleanup'
+          : checks.some((check) => ['electron-launched', 'app-closed-and-local-ports-released'].includes(check.id) && !check.passed)
+            ? 'electron-launch'
+            : 'evaluation')
     failureDiagnosis = buildExecutionFailureReport({
       mode: 'offline-launch-check',
       taskIds: [taskId],
       runtimeDiagnostics,
       failureStage: stage,
-      ...(failureCategory ? { errorCategory: failureCategory as ExecutionFailureReport['errorCategory'] } : {}),
-      error: effectiveError,
+      ...(failureCategory || preflightBlocked
+        ? { errorCategory: (failureCategory ?? 'tool-capability') as ExecutionFailureReport['errorCategory'] }
+        : {}),
+      error: preflightBlocked && options.toolPreflight?.blocker ? options.toolPreflight.blocker.reason : effectiveError,
       modelRequestStarted: stats.receivedRequests > 0,
       realModelRequests: 0,
       upstreamRequests: result?.metadata.requestStats?.upstreamRequests ?? 'UNKNOWN',
       tokenAndBudget: tokenBudgetFromSnapshot(budget),
       cleanupReports,
+      toolFailures: collectTaskToolFailures(result?.evidence.requestDiagnostics).map((item) => ({
+        taskId,
+        toolName: item.name,
+        ...(item.errorCode ? { errorCode: item.errorCode } : {}),
+        exitCode: item.exitCode ?? null,
+        ...(item.errorSummary ? { errorSummary: item.errorSummary } : {}),
+        ...(item.failureAttribution ? { failureAttribution: item.failureAttribution } : {}),
+      })),
       residualResources,
       residualContainsCredentials,
       notes: [
@@ -641,6 +699,14 @@ export async function runOfflineLaunchCheckOnce(
           upstreamRequests: result?.metadata.requestStats?.upstreamRequests ?? 'UNKNOWN',
           tokenAndBudget: tokenBudgetFromSnapshot(budget),
           cleanupReports,
+          toolFailures: collectTaskToolFailures(result?.evidence.requestDiagnostics).map((item) => ({
+            taskId,
+            toolName: item.name,
+            ...(item.errorCode ? { errorCode: item.errorCode } : {}),
+            exitCode: item.exitCode ?? null,
+            ...(item.errorSummary ? { errorSummary: item.errorSummary } : {}),
+            ...(item.failureAttribution ? { failureAttribution: item.failureAttribution } : {}),
+          })),
           residualResources,
           residualContainsCredentials,
           notes: ['报告写入失败；已尝试写入结构化失败诊断。'],

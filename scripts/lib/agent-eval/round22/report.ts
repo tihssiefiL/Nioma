@@ -158,7 +158,12 @@ export interface EvaluationReport {
     inFlightOutput: number
   } | null
   costDistribution: {
-    effectiveCny: number
+    /** 存在未知费用时为 null（不得把账面 0 展示为实际/结算费用 0 元）。 */
+    effectiveCny: number | null
+    effectiveStatus: 'KNOWN' | 'UNKNOWN'
+    effectiveDisplay: string
+    /** 仅当明确无未知费用、provider 明确返回 0、无订阅额度消耗时才为 YES。 */
+    trueZeroCost: 'YES' | 'NO' | 'UNKNOWN'
     reportedCny: number
     estimatedCny: number
     /** 在途预占费用（尚未结算，不计入 effective）。 */
@@ -180,7 +185,13 @@ export interface EvaluationReport {
   } | null
   toolErrorCategories: Record<string, number>
   failureReasons: Array<{ reason: string; count: number }>
-  productDefectsPrioritized: Array<{ rank: number; title: string; evidence: string; count: number }>
+  productDefectsPrioritized: Array<{
+    rank: number
+    title: string
+    evidence: string
+    count: number
+    responsibility: 'product' | 'host-environment'
+  }>
   comparison: ComparisonSummary | null
   target: ReportTargetSummary | null
   taskSelection: ReportTaskSelection | null
@@ -342,9 +353,16 @@ export function buildEvaluationReport(input: {
     .map(([reason, count]) => ({ reason, count }))
     .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason))
 
-  const defectBuckets = new Map<string, { title: string; count: number; evidence: string[] }>()
-  const addDefect = (title: string, evidence: string): void => {
-    const current = defectBuckets.get(title) ?? { title, count: 0, evidence: [] }
+  const defectBuckets = new Map<
+    string,
+    { title: string; count: number; evidence: string[]; responsibility: 'product' | 'host-environment' }
+  >()
+  const addDefect = (
+    title: string,
+    evidence: string,
+    responsibility: 'product' | 'host-environment' = 'product',
+  ): void => {
+    const current = defectBuckets.get(title) ?? { title, count: 0, evidence: [], responsibility }
     current.count += 1
     if (current.evidence.length < 3) current.evidence.push(evidence)
     defectBuckets.set(title, current)
@@ -362,10 +380,32 @@ export function buildEvaluationReport(input: {
     if (item.status === 'interrupted' || item.status === 'timeout') {
       addDefect('异常中断与长任务恢复', `${item.taskId}: ${item.status}`)
     }
+    const toolFailures = item.toolFailureEvidence ?? []
+    const hostEnvFailures = toolFailures.filter(
+      (failure) =>
+        failure.failureAttribution === 'host-environment' ||
+        failure.errorCode === 'HOST_SANDBOX_DENIES_CHILD_SANDBOX',
+    )
+    const nonHostFailures = toolFailures.filter(
+      (failure) =>
+        failure.failureAttribution !== 'host-environment' &&
+        failure.failureAttribution !== 'workspace-boundary' &&
+        failure.errorCode !== 'HOST_SANDBOX_DENIES_CHILD_SANDBOX',
+    )
+    if (hostEnvFailures.length > 0) {
+      addDefect(
+        '工具执行环境受限（宿主权限/沙箱，非模型能力/非产品缺陷）',
+        `${item.taskId}: ${hostEnvFailures
+          .map((failure) => `${failure.name}:${failure.errorCode ?? 'UNKNOWN'}:exit=${String(failure.exitCode ?? 'null')}`)
+          .join(',')}`,
+        'host-environment',
+      )
+    }
     if (
       item.toolExecutionEvidence === 'complete' &&
       item.dimensions.find((dim) => dim.key === 'toolExecution')?.applicable &&
-      (item.dimensions.find((dim) => dim.key === 'toolExecution')?.ratio ?? 1) < 1
+      (item.dimensions.find((dim) => dim.key === 'toolExecution')?.ratio ?? 1) < 1 &&
+      (nonHostFailures.length > 0 || toolFailures.length === 0)
     ) {
       addDefect('工具调用失败与恢复语义', `${item.taskId}: 工具成功率下降`)
     }
@@ -380,6 +420,7 @@ export function buildEvaluationReport(input: {
       title: item.title,
       evidence: item.evidence.join('；'),
       count: item.count,
+      responsibility: item.responsibility,
     }))
 
   const budget = extras.budget ?? null
@@ -396,8 +437,27 @@ export function buildEvaluationReport(input: {
       }
     : null
   const costDistribution = budget
-    ? {
-        effectiveCny: budget.usage.effectiveCostCny,
+    ? (() => {
+        const effectiveUnknown = budget.usage.costUnknown
+        const trueZero:
+          | 'YES'
+          | 'NO'
+          | 'UNKNOWN' = effectiveUnknown
+          ? 'UNKNOWN'
+          : budget.usage.reportedCostCny === 0 &&
+              budget.usage.providerZeroCostCount > 0 &&
+              budget.usage.subscriptionAllowanceConsumedCount === 0 &&
+              budget.usage.unknownBillingRecordIds.length === 0 &&
+              budget.usage.usageMissingRecordIds.length === 0
+            ? 'YES'
+            : 'NO'
+        return {
+        effectiveCny: effectiveUnknown ? null : budget.usage.effectiveCostCny,
+        effectiveStatus: effectiveUnknown ? ('UNKNOWN' as const) : ('KNOWN' as const),
+        effectiveDisplay: effectiveUnknown
+          ? 'UNKNOWN（存在未知费用；账面 0 不代表真实零成本）'
+          : `¥${budget.usage.effectiveCostCny}`,
+        trueZeroCost: trueZero,
         reportedCny: budget.usage.reportedCostCny,
         estimatedCny: budget.usage.estimatedCostCny,
         reservedCny: budget.inFlight.reservedCostCny,
@@ -413,7 +473,8 @@ export function buildEvaluationReport(input: {
         providerZeroCostCount: budget.usage.providerZeroCostCount,
         unknownCurrencyCostCount: budget.usage.unknownCurrencyCostCount,
         billingModeCounts: budget.usage.billingModeCounts,
-      }
+        }
+      })()
     : null
 
   const isRealRun = input.dataSource === 'real-model' && executed > 0
@@ -655,7 +716,21 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   }
   if (report.costDistribution) {
     const c = report.costDistribution
-    lines.push(`- 费用：最终预算结算(effective)=¥${c.effectiveCny}；Provider 实际报告=¥${c.reportedCny}；Provider 标价成本(list)=¥${c.providerListCostCny}；本地估算=¥${c.localEstimatedCostCny}；价格估算(旧口径)=¥${c.estimatedCny}；在途预占=¥${c.reservedCny}；子 Agent=¥${c.childCny}；重试=¥${c.retryCny}；存在未知费用=${c.costUnknown}（usage 缺失记录 ${c.usageMissingCount}，未知计费项记录 ${c.unknownBillingCount}，订阅额度消耗记录 ${c.subscriptionAllowanceConsumedCount}，provider 报告 0 费用记录 ${c.providerZeroCostCount}，未知货币记录 ${c.unknownCurrencyCostCount}，标价成本未折算记录 ${c.providerListCostUnconvertedCount}，计费模式=${Object.entries(c.billingModeCounts).map(([k, v]) => `${k}:${v}`).join('/') || '-'}）`)
+    lines.push('- 费用口径（严格区分 UNKNOWN / 真实零成本 / 订阅内消耗 / 本地估算 / 预算结算）：')
+    lines.push(`  - 预算结算（effective）：${c.effectiveDisplay}`)
+    lines.push(
+      `  - Provider 报告实际扣费：¥${c.reportedCny}（provider 报告 ${c.providerZeroCostCount} 条 0 费用记录；0 不等于真实零成本）`,
+    )
+    lines.push(
+      `  - 订阅额度消耗：${c.subscriptionAllowanceConsumedCount} 条（单位 UNKNOWN；预算按保守等价成本落实，不等于现金扣费）`,
+    )
+    lines.push(`  - 真实零成本判定：${c.trueZeroCost}（YES 仅在无未知费用、provider 明确 0 费用且无订阅消耗时成立）`)
+    lines.push(`  - Provider 标价成本（list price，非实际扣费）：¥${c.providerListCostCny}（未折算 ${c.providerListCostUnconvertedCount} 条）`)
+    lines.push(`  - 本地保守估算：¥${c.localEstimatedCostCny}；旧口径价格估算：¥${c.estimatedCny}`)
+    lines.push(`  - 在途预占：¥${c.reservedCny}；子 Agent：¥${c.childCny}；重试：¥${c.retryCny}`)
+    lines.push(
+      `  - 未知费用=${c.costUnknown}（usage 缺失记录 ${c.usageMissingCount}，未知计费项记录 ${c.unknownBillingCount}，未知货币记录 ${c.unknownCurrencyCostCount}，计费模式=${Object.entries(c.billingModeCounts).map(([k, v]) => `${k}:${v}`).join('/') || '-'}）`,
+    )
   } else {
     lines.push('- 费用分布：NOT RUN / 无样本')
   }
@@ -681,12 +756,14 @@ export function renderMarkdownReport(report: EvaluationReport): string {
   }
   lines.push('')
   if (report.productDefectsPrioritized.length > 0) {
-    lines.push('优先修复的产品缺陷：')
+    lines.push('缺陷与环境阻断（区分产品/模型责任与宿主环境责任）：')
     lines.push('')
-    lines.push('| 优先级 | 缺陷 | 证据 | 次数 |')
-    lines.push('| --- | --- | --- | --- |')
+    lines.push('| 优先级 | 缺陷/阻断 | 责任归属 | 证据 | 次数 |')
+    lines.push('| --- | --- | --- | --- | --- |')
     for (const defect of report.productDefectsPrioritized) {
-      lines.push(`| ${defect.rank} | ${mdEscape(defect.title)} | ${mdEscape(defect.evidence)} | ${defect.count} |`)
+      lines.push(
+        `| ${defect.rank} | ${mdEscape(defect.title)} | ${defect.responsibility} | ${mdEscape(defect.evidence)} | ${defect.count} |`,
+      )
     }
     lines.push('')
   }
@@ -695,6 +772,21 @@ export function renderMarkdownReport(report: EvaluationReport): string {
     lines.push('')
     for (const [key, count] of Object.entries(report.toolErrorCategories)) {
       lines.push(`- ${key}：${count}`)
+    }
+    lines.push('')
+  }
+  const toolFailures = report.taskResults.flatMap((item) =>
+    (item.toolFailureEvidence ?? []).map((failure) => ({ ...failure, taskId: item.taskId })),
+  )
+  if (toolFailures.length > 0) {
+    lines.push('### 工具执行失败证据（工具名 / 错误码 / 退出码 / 脱敏摘要 / 归因）')
+    lines.push('')
+    lines.push('| 任务 | 工具 | 错误码 | 退出码 | 归因 | 脱敏错误摘要 |')
+    lines.push('| --- | --- | --- | --- | --- | --- |')
+    for (const failure of toolFailures) {
+      lines.push(
+        `| ${failure.taskId} | ${failure.name} | ${failure.errorCode ?? 'UNKNOWN'} | ${String(failure.exitCode ?? 'UNKNOWN')} | ${failure.failureAttribution ?? 'UNKNOWN'} | ${mdEscape(failure.errorSummary ?? '')} |`,
+      )
     }
     lines.push('')
   }
@@ -760,6 +852,7 @@ export function renderMarkdownReport(report: EvaluationReport): string {
     for (const step of f.cleanup.steps) {
       lines.push(`  - [${step.ok ? 'OK' : 'FAIL'}] ${step.id} (${step.kind})${step.error ? `：${step.error}` : ''}`)
     }
+    lines.push(`- 责任归属：${f.responsibility}；当前阻断环节：${f.blocker.stage}/${f.blocker.category}/${f.blocker.classification}（付费 Provider 是否已访问=${String(f.blocker.paidProviderAccessed)}）`)
     lines.push(`- 归因：${f.attribution.reason}（计入模型任务失败=${f.attribution.countsAsModelTaskFailure}；计入完成率=${f.attribution.countsAsModelCompletionRate}）`)
     lines.push('')
   }

@@ -5,8 +5,8 @@
   "private": true,
   "main": "out/main/index.js",
   "scripts": {
-    "dev": "NIOMA_DEV=1 electron-vite dev",
-    "build": "electron-vite build",
+    "dev": "NIOMA_DEV=1 bun run ../../scripts/run-tool.ts electron-vite dev",
+    "build": "bun run ../../scripts/run-tool.ts electron-vite build",
     "dist:mac": "electron-vite build && electron-builder --mac --arm64",
     "dist:mac:ci": "electron-vite build && electron-builder --mac --arm64 --publish never",
     "dist:mac:publish": "electron-vite build && electron-builder --mac --arm64 --publish always",

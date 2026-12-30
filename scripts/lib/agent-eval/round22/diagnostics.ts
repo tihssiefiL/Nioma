@@ -17,6 +17,7 @@ import type { FailureClassification } from './types'
 export type FailureStage =
   | 'runtime-incompatible'
   | 'preflight'
+  | 'tool-preflight'
   | 'isolation-init'
   | 'credential-copy'
   | 'network-listen'
@@ -36,6 +37,7 @@ export type FailureStage =
 export type ErrorCategory =
   | 'runtime-incompatible'
   | 'config'
+  | 'tool-capability'
   | 'config-copy'
   | 'isolation-init'
   | 'local-network'
@@ -54,6 +56,7 @@ export type ErrorCategory =
 export const STARTUP_FAILURE_STAGES: readonly FailureStage[] = [
   'runtime-incompatible',
   'preflight',
+  'tool-preflight',
   'isolation-init',
   'credential-copy',
   'network-listen',
@@ -128,6 +131,9 @@ export function classifyExecutionError(error: unknown, stageHint?: FailureStage)
   if (/等待超时|TimeoutError|timeout/i.test(message) && !/ws|WebSocket/i.test(message)) {
     return { stage: 'task-timeout', category: 'timeout', summary }
   }
+  if (/工具能力预检|tool-preflight/i.test(message)) {
+    return { stage: 'tool-preflight', category: 'tool-capability', summary }
+  }
   if (/验收器|独立验收|evaluateTask|评估.*异常/i.test(message)) {
     return { stage: 'evaluation', category: 'evaluator', summary }
   }
@@ -144,6 +150,7 @@ export function classifyExecutionError(error: unknown, stageHint?: FailureStage)
     const categoryByStage: Partial<Record<FailureStage, ErrorCategory>> = {
       'runtime-incompatible': 'runtime-incompatible',
       preflight: 'config',
+      'tool-preflight': 'tool-capability',
       'isolation-init': 'isolation-init',
       'credential-copy': 'config-copy',
       'network-listen': 'local-network',
@@ -193,6 +200,25 @@ export interface FailureCleanupStatus {
   residualContainsCredentials: boolean | 'UNKNOWN'
 }
 
+export type FailureResponsibility =
+  | 'host-environment'
+  | 'provider'
+  | 'model'
+  | 'product'
+  | 'eval-infrastructure'
+  | 'user'
+  | 'none'
+  | 'unknown'
+
+export interface FailureToolEvidence {
+  taskId?: string
+  toolName: string
+  errorCode?: string
+  exitCode?: number | null
+  errorSummary?: string
+  failureAttribution?: string
+}
+
 export interface ExecutionFailureReport {
   round: string
   generatedAt: string
@@ -208,6 +234,19 @@ export interface ExecutionFailureReport {
   }
   failureStage: FailureStage
   errorCategory: ErrorCategory
+  /** 责任归属：宿主环境 / Provider / 模型 / 产品 / 评测基础设施 / 用户 / 无。 */
+  responsibility: FailureResponsibility
+  /** 当前阻断环节（阶段/分类/归类/责任/是否访问付费 Provider）。 */
+  blocker: {
+    stage: FailureStage
+    category: ErrorCategory
+    classification: FailureClassification
+    responsibility: FailureResponsibility
+    summary: string
+    paidProviderAccessed: boolean | 'UNKNOWN'
+  }
+  /** 工具执行失败证据（工具名/错误码/退出码/脱敏摘要/归因）。 */
+  toolFailures: FailureToolEvidence[]
   /** 失败分类：区分模型/产品/基础设施/Provider 协议/预算中止。 */
   failureClassification: FailureClassification
   budgetAborted: boolean
@@ -243,6 +282,7 @@ export interface ExecutionFailureReportInput {
   realModelRequests?: Unknownable<number>
   upstreamRequests?: Unknownable<number>
   tokenAndBudget?: Partial<FailureTokenBudgetStatus>
+  toolFailures?: FailureToolEvidence[]
   cleanupReports?: Array<CleanupReport | null | undefined>
   residualResources?: string[]
   residualContainsCredentials?: boolean | 'UNKNOWN'
@@ -317,6 +357,33 @@ export function classifyFailureAttribution(input: {
   return 'model-failure'
 }
 
+function classifyResponsibility(input: {
+  failureStage: FailureStage
+  classification: FailureClassification
+  summary: string
+}): FailureResponsibility {
+  if (input.classification === 'none') return 'none'
+  if (input.classification === 'user-cancelled') return 'user'
+  if (input.classification === 'product-failure') return 'product'
+  if (input.classification === 'model-failure') return 'model'
+  if (
+    input.classification === 'provider-protocol-incompatible' ||
+    input.classification === 'provider-transport-failure'
+  ) {
+    return 'provider'
+  }
+  if (
+    /sandbox_apply|sandbox-exec|嵌套.*沙箱|Operation not permitted|宿主.*沙箱/.test(input.summary) ||
+    input.failureStage === 'tool-preflight'
+  ) {
+    return 'host-environment'
+  }
+  if (input.classification === 'eval-infrastructure-failure' || input.classification === 'budget-aborted') {
+    return 'eval-infrastructure'
+  }
+  return 'unknown'
+}
+
 export function buildExecutionFailureReport(input: ExecutionFailureReportInput): ExecutionFailureReport {
   const classification = classifyExecutionError(input.error, input.failureStage)
   const failureStage = input.failureStage ?? classification.stage
@@ -352,6 +419,21 @@ export function buildExecutionFailureReport(input: ExecutionFailureReportInput):
         : `失败发生在任务执行阶段（${failureStage}），${countsAsModelTask ? '已发生模型请求，按任务结果统计' : '未确认模型请求'}`
   const cleanup = aggregateCleanup(input.cleanupReports, input.residualResources, input.residualContainsCredentials)
   const unknown = 'UNKNOWN' as const
+  const responsibility = classifyResponsibility({
+    failureStage,
+    classification: failureClassification,
+    summary: summaryText,
+  })
+  const realRequests = input.realModelRequests ?? unknown
+  const paidProviderAccessed: boolean | 'UNKNOWN' =
+    typeof realRequests === 'number'
+      ? realRequests > 0
+      : modelRequestStarted === true
+        ? true
+        : modelRequestStarted === false
+          ? false
+          : 'UNKNOWN'
+  const toolFailures = input.toolFailures ?? []
   return {
     round: input.round ?? 'Round 22.2 第三阶段',
     generatedAt: new Date().toISOString(),
@@ -367,6 +449,16 @@ export function buildExecutionFailureReport(input: ExecutionFailureReportInput):
     },
     failureStage,
     errorCategory,
+    responsibility,
+    blocker: {
+      stage: failureStage,
+      category: errorCategory,
+      classification: failureClassification,
+      responsibility,
+      summary: summaryText,
+      paidProviderAccessed,
+    },
+    toolFailures,
     failureClassification,
     budgetAborted,
     countsAsValidCapabilitySample: validCapability,
@@ -421,6 +513,23 @@ export function renderFailureReportMarkdown(report: ExecutionFailureReport): str
   lines.push(`- 失败阶段：${report.failureStage}`)
   lines.push(`- 错误分类：${report.errorCategory}`)
   lines.push(`- 失败归类：${report.failureClassification}（预算中止=${report.budgetAborted}；有效能力样本=${report.countsAsValidCapabilitySample}）`)
+  lines.push(`- 责任归属：${report.responsibility}`)
+  lines.push(
+    `- 当前阻断环节：${report.blocker.stage}/${report.blocker.category}/${report.blocker.classification}（责任=${report.blocker.responsibility}；付费 Provider 是否已访问=${String(report.blocker.paidProviderAccessed)}）`,
+  )
+  if (report.toolFailures.length > 0) {
+    lines.push('')
+    lines.push('### 工具执行失败证据（脱敏）')
+    lines.push('')
+    lines.push('| 任务 | 工具 | 错误码 | 退出码 | 归因 | 脱敏错误摘要 |')
+    lines.push('| --- | --- | --- | --- | --- | --- |')
+    for (const item of report.toolFailures) {
+      lines.push(
+        `| ${item.taskId ?? '-'} | ${item.toolName} | ${item.errorCode ?? 'UNKNOWN'} | ${String(item.exitCode ?? 'UNKNOWN')} | ${item.failureAttribution ?? 'UNKNOWN'} | ${(item.errorSummary ?? '').replace(/\|/g, '\\|')} |`,
+      )
+    }
+    lines.push('')
+  }
   lines.push(`- 原始错误摘要（脱敏）：${report.originalErrorSummary.replace(/\n/g, ' ')}`)
   lines.push('')
   lines.push('## 运行时与启动方式')

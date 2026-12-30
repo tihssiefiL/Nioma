@@ -13,6 +13,7 @@ import { getTask } from './catalog'
 import { BudgetController } from './budget'
 import { createTaskMockResponder, executeTask } from './runner'
 import { DEFAULT_PRICING } from './preflight'
+import { resolveEvalBunExecutable } from './runtime-env'
 
 const repoRoot = resolve('.')
 const outMain = join(repoRoot, 'apps', 'desktop', 'out', 'main', 'index.js')
@@ -22,7 +23,12 @@ beforeAll(() => {
   // 受限沙箱/CI 环境需要关闭 Chromium sandbox；仅影响自动化测试夹具。
   process.env.NIOMA_E2E_NO_SANDBOX = '1'
   if (!existsSync(outMain)) {
-    execFileSync('bun', ['run', 'build'], { cwd: repoRoot, stdio: 'ignore', timeout: 180_000 })
+    const bun = resolveEvalBunExecutable({ env: { ...process.env, PATH: `${repoRoot}/node_modules/.bin:${process.env.PATH ?? ''}` } })
+    execFileSync(bun, ['run', 'scripts/run-tool.ts', 'electron-vite', 'build'], {
+      cwd: repoRoot,
+      stdio: 'ignore',
+      timeout: 180_000,
+    })
   }
 })
 
