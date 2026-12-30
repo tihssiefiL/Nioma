@@ -328,3 +328,122 @@ export function computeRound239Statistics(samples: readonly StatisticSample[]): 
     },
   }
 }
+
+/**
+ * 把一次真实评测的 TaskEvaluation 转成统计样本（供新的真实评测直接使用）。
+ *
+ * - 验证维度取自 Round 23.9 接入真实评测执行链路的独立字段；缺失时记 UNKNOWN；
+ * - 非文件任务（deliverableApplicable=false）不因无文件交付物扣分；
+ * - 多 Agent 交付模式 A/B（v2 语义）只做离线重判，真实评测样本的协作维度记
+ *   UNKNOWN，不用 v1 的粗粒度摘要伪造 v2 结论。
+ */
+export function statisticSampleFromEvaluation(evaluation: {
+  taskId: string
+  category?: string
+  status: string
+  completed: boolean
+  falseCompletion: boolean
+  failureClassification?: string
+  budgetAborted?: boolean
+  countsAsValidCapabilitySample?: boolean
+  startupFailure?: boolean
+  environmentFailure?: string
+  failureStage?: string
+  requirements?: Array<{ passed: boolean; core?: boolean }>
+  checks?: Array<{ passed: boolean }>
+  functionalAcceptancePassed?: boolean
+  agentFinalAnswerCompleted?: boolean
+  deliverablesRecorded?: boolean
+  deliverableApplicable?: boolean
+  verificationAttempted?: boolean
+  verificationPassed?: boolean | 'unknown' | 'not-applicable'
+  verificationCoverage?: string
+  modelNormalTermination?: boolean
+  toolCallCounts?: { total: number; succeeded: number; unknown?: number } | null
+  multiAgentSummary?: { delegationOccurred?: boolean } | null
+}): StatisticSample {
+  const requirements = evaluation.requirements ?? []
+  const core = requirements.filter((req) => req.core !== false)
+  const functionalSource = core.length > 0 ? core : requirements
+  const functionalCompleted: TriState =
+    functionalSource.length > 0
+      ? functionalSource.every((req) => req.passed)
+      : typeof evaluation.functionalAcceptancePassed === 'boolean'
+        ? evaluation.functionalAcceptancePassed
+        : 'unknown'
+  const deliverableApplicable = evaluation.deliverableApplicable !== false
+  const finalAnswerCompleted = evaluation.agentFinalAnswerCompleted === true
+  const delivered = deliverableApplicable
+    ? functionalCompleted === true && finalAnswerCompleted && evaluation.deliverablesRecorded === true
+    : functionalCompleted === true && finalAnswerCompleted
+
+  const isInfrastructure =
+    evaluation.startupFailure === true ||
+    evaluation.failureClassification === 'eval-infrastructure-failure' ||
+    evaluation.failureClassification === 'environment-failure' ||
+    typeof evaluation.environmentFailure === 'string'
+  const validAcceptance =
+    evaluation.countsAsValidCapabilitySample !== false &&
+    !isInfrastructure &&
+    evaluation.status !== 'invalid-evaluation' &&
+    evaluation.status !== 'interrupted' &&
+    evaluation.status !== 'cancelled'
+
+  const verificationAttempted: TriState =
+    evaluation.verificationCoverage === 'not-applicable'
+      ? 'not-applicable'
+      : typeof evaluation.verificationAttempted === 'boolean'
+        ? evaluation.verificationAttempted
+        : 'unknown'
+  const verificationPassed: TriState =
+    evaluation.verificationPassed === undefined ? 'unknown' : evaluation.verificationPassed
+
+  const multiAgent = evaluation.multiAgentSummary
+  const isMultiAgent = Boolean(multiAgent)
+  return {
+    taskId: evaluation.taskId,
+    ...(evaluation.category ? { category: evaluation.category } : {}),
+    executed: true,
+    validAcceptance,
+    infrastructureAnomaly: isInfrastructure,
+    functionalCompleted,
+    endToEndDelivered: validAcceptance ? delivered : 'unknown',
+    verificationAttempted,
+    verificationPassed,
+    requirements:
+      requirements.length > 0
+        ? {
+            passed: requirements.filter((req) => req.passed).length,
+            total: requirements.length,
+          }
+        : null,
+    toolCalls: evaluation.toolCallCounts
+      ? {
+          total: evaluation.toolCallCounts.total,
+          succeeded: evaluation.toolCallCounts.succeeded,
+          ...(evaluation.toolCallCounts.unknown !== undefined
+            ? { unknown: evaluation.toolCallCounts.unknown }
+            : {}),
+        }
+      : null,
+    modelNormalTermination:
+      typeof evaluation.modelNormalTermination === 'boolean'
+        ? evaluation.modelNormalTermination
+        : 'unknown',
+    delegationOccurred: isMultiAgent
+      ? typeof multiAgent?.delegationOccurred === 'boolean'
+        ? multiAgent.delegationOccurred
+        : 'unknown'
+      : 'not-applicable',
+    // v2 模式 A/B 协作语义仅离线重判；真实评测汇总不冒充 v2 结论。
+    analysisCollaborationPassed: isMultiAgent ? 'unknown' : 'not-applicable',
+    independentWriteCollaboration: isMultiAgent ? 'unknown' : 'not-applicable',
+    budgetInterrupted:
+      evaluation.budgetAborted === true
+        ? true
+        : evaluation.failureClassification === 'budget-interrupted' || evaluation.status === 'blocked'
+          ? 'unknown'
+          : false,
+    falseCompletion: evaluation.falseCompletion === true,
+  }
+}

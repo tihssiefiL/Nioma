@@ -19,7 +19,7 @@ import { computeAgentExecutionDimensions } from '../round22/execution-dimensions
 import { computeVerificationDimensions } from './round23.9-verification'
 import { analyzeMultiAgentDelivery, evaluateF1DelegationV2 } from './round23.9-multi-agent'
 import { buildRequirementReview, detectSharedReferenceRisk } from './round23.9-requirement-review'
-import { computeRound239Statistics, type StatisticSample } from './round23.9-statistics'
+import { computeRound239Statistics, statisticSampleFromEvaluation, type StatisticSample } from './round23.9-statistics'
 import {
   TaskExecutionLedger,
   persistTaskArtifact,
@@ -661,5 +661,97 @@ describe('Round 23.9 永久回归 Q1–Q18', () => {
     expect(d1.rejudged.verification.verificationCoverage).toBe('partial')
     expect(d1.rejudged.errorReclassification[0]?.newCategory).toBe('PERMISSION_DENIED')
     expect(report.d4ContractProposal.proposedVersion).toBe('v2-proposal')
+  })
+
+  it('Q19 第23.9轮收尾：新版验证维度接入真实评测、非文件任务不适用、真实统计适配且 v2 仅离线', () => {
+    // 1) 非文件任务（context）：交付物不适用，无文件不扣分，验证维度标记 not-applicable。
+    const contextDims = computeAgentExecutionDimensions({
+      evidence: { toolCalls: [], runtimeStatus: 'completed', finalText: '已记录项目记忆', finalMessagePersisted: true },
+      checks: [{ id: 'E1-a', passed: true }],
+      changedFiles: [],
+      taskKind: 'context',
+    })
+    expect(contextDims.deliverableApplicable).toBe(false)
+    expect(contextDims.verificationAttempted).toBe(false)
+    expect(contextDims.verificationCoverage).toBe('not-applicable')
+    expect(contextDims.agentFinalAnswerCompleted).toBe(true)
+
+    // 2) 代码任务：交付物适用，验证维度来自结构化证据（不是单一布尔）。
+    const codeDims = computeAgentExecutionDimensions({
+      evidence: {
+        toolCalls: [
+          { id: 'c1', name: 'edit', status: 'ok', input: { path: 'src/a.ts' } },
+          { id: 'c2', name: 'bash', status: 'ok', input: { command: 'bun test' }, output: '3 pass\n0 fail\n' },
+        ],
+        runtimeStatus: 'completed',
+        finalText: '完成',
+        finalMessagePersisted: true,
+        deliverables: [{ path: 'src/a.ts', source: 'host' }],
+      },
+      checks: [{ id: 'A1-a', passed: true }],
+      changedFiles: ['src/a.ts'],
+      taskKind: 'code',
+    })
+    expect(codeDims.deliverableApplicable).toBe(true)
+    expect(codeDims.verificationAttempted).toBe(true)
+    expect(codeDims.verificationPassed).toBe(true)
+    expect(codeDims.verificationCoverage).toBe('partial')
+    expect(codeDims.verificationEvidenceConfidence).toBe('medium')
+
+    // 3) 真实评测输出可直接转成新统计样本；多 Agent v2 协作维度不冒充。
+    const sampleContext = statisticSampleFromEvaluation({
+      taskId: 'E1',
+      category: 'E',
+      status: 'completed',
+      completed: true,
+      falseCompletion: false,
+      requirements: [{ passed: true, core: true }],
+      functionalAcceptancePassed: true,
+      agentFinalAnswerCompleted: true,
+      deliverablesRecorded: false,
+      deliverableApplicable: false,
+      verificationAttempted: false,
+      verificationPassed: 'not-applicable',
+      verificationCoverage: 'not-applicable',
+      modelNormalTermination: true,
+      toolCallCounts: { total: 2, succeeded: 2, unknown: 0 },
+    })
+    expect(sampleContext.endToEndDelivered).toBe(true)
+    expect(sampleContext.verificationAttempted).toBe('not-applicable')
+    expect(sampleContext.delegationOccurred).toBe('not-applicable')
+
+    const sampleF1 = statisticSampleFromEvaluation({
+      taskId: 'F1',
+      category: 'F',
+      status: 'completed',
+      completed: true,
+      falseCompletion: false,
+      requirements: [{ passed: true, core: true }],
+      functionalAcceptancePassed: true,
+      agentFinalAnswerCompleted: true,
+      deliverablesRecorded: true,
+      deliverableApplicable: true,
+      verificationAttempted: false,
+      verificationPassed: 'not-applicable',
+      verificationCoverage: 'not-applicable',
+      modelNormalTermination: true,
+      multiAgentSummary: { delegationOccurred: true },
+    })
+    expect(sampleF1.delegationOccurred).toBe(true)
+    expect(sampleF1.analysisCollaborationPassed).toBe('unknown')
+    expect(sampleF1.independentWriteCollaboration).toBe('unknown')
+
+    const stats = computeRound239Statistics([sampleContext, sampleF1])
+    expect(stats.metrics.functionalCompletionRate!.value).toBe(1)
+    expect(stats.metrics.verificationAttemptRate!.notApplicableCount).toBe(2)
+
+    // 4) 真实评测链路已传入 task.kind；v2 多 Agent 判定只在离线重判/测试中使用。
+    const evaluatorSource = readFileSync(resolve('scripts/lib/agent-eval/round22/evaluator.ts'), 'utf8')
+    const runnerSource = readFileSync(resolve('scripts/lib/agent-eval/round22/runner.ts'), 'utf8')
+    expect(evaluatorSource).toContain('taskKind: task.kind')
+    expect(evaluatorSource).not.toContain('round23.9-multi-agent')
+    expect(runnerSource).not.toContain('round23.9-multi-agent')
+    const replaySource = readFileSync(resolve('scripts/lib/agent-eval/round23/round23.9-replay.ts'), 'utf8')
+    expect(replaySource).toContain('round23.9-multi-agent')
   })
 })

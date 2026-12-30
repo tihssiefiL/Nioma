@@ -757,6 +757,7 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     evidence,
     checks,
     changedFiles: allChanged,
+    taskKind: task.kind,
   })
   const claimedCompletion =
     executionDimensions.agentFinalAnswerCompleted &&
@@ -902,7 +903,6 @@ export async function evaluateTask(task: TaskDef, options: EvaluateOptions): Pro
     toolExecutionEvidence,
     ...(toolCallCounts ? { toolCallCounts } : {}),
     ...(toolFailureEvidence.length > 0 ? { toolFailureEvidence } : {}),
-    codeChangesCompleted: executionDimensions.codeChangesCompleted,
     ...executionDimensions,
     deliverablesDeclared: executionDimensions.deliverablesDeclared,
     deliverablesHostIdentified: executionDimensions.deliverablesHostIdentified,

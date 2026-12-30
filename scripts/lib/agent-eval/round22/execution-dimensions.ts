@@ -12,6 +12,7 @@
 import { normalizeDeliverablePath } from '../../../../packages/protocol/src/deliverable'
 import { deriveToolVerificationEvidence } from '../../../../apps/desktop/src/main/services/tool-verification-evidence'
 import { assessTermination, isNormalFinishReason, isToolFinishReason } from './termination-evidence'
+import { computeVerificationDimensions, type VerificationDimensions } from '../round23/round23.9-verification'
 import type {
   CompletionClassification,
   DeliverableEvidenceItem,
@@ -206,6 +207,14 @@ export interface AgentExecutionDimensions {
   agentSelfVerified: boolean
   agentSelfVerificationOutcome: SelfVerificationOutcome
   verificationEvidence: VerificationEvidenceSummary
+  /** 非文件任务（context 等）无文件交付物：false 时交付物不适用，不据此扣分。 */
+  deliverableApplicable: boolean
+  verificationAttempted: VerificationDimensions['verificationAttempted']
+  verificationExecuted: VerificationDimensions['verificationExecuted']
+  verificationPassed: VerificationDimensions['verificationPassed']
+  verificationFailed: VerificationDimensions['verificationFailed']
+  verificationCoverage: VerificationDimensions['verificationCoverage']
+  verificationEvidenceConfidence: VerificationDimensions['verificationEvidenceConfidence']
   agentFinalAnswerCompleted: boolean
   deliverablesDeclared: boolean
   deliverablesHostIdentified: boolean
@@ -219,16 +228,33 @@ export interface AgentExecutionDimensions {
   modelNormalTermination: boolean
 }
 
+function verifyScore(evidence: ToolVerificationEvidence): number {
+  const segments = evidence.segments.filter((segment) =>
+    ['test', 'typecheck', 'build', 'lint'].includes(segment.category),
+  )
+  return segments.filter((segment) => segment.outcome !== 'unknown').length * 10 + segments.length
+}
+
 function verificationEvidenceForCall(call: ToolCallView): ToolVerificationEvidence | undefined {
-  if (call.verification) return call.verification
-  if (call.name !== 'bash' && call.name !== 'shell_run') return undefined
-  return deriveToolVerificationEvidence({
-    toolName: call.name,
-    args: call.input,
-    result: call.output,
-    ...(call.execution ? { execution: call.execution } : {}),
-    succeeded: isSuccess(call.status, call.error),
-  })
+  const derived =
+    call.name === 'bash' || call.name === 'shell_run'
+      ? deriveToolVerificationEvidence({
+          toolName: call.name,
+          args: call.input,
+          result: call.output,
+          ...(call.execution ? { execution: call.execution } : {}),
+          succeeded: isSuccess(call.status, call.error),
+        })
+      : undefined
+  if (call.verification) {
+    // 旧记录的 verification 可能来自不认识 bun -e / 自定义脚本的旧分类器；
+    // 若从脱敏输入重新推导出更多/更确定的验证证据，则采用更完整的一份（仍不伪造命令）。
+    if (derived && verifyScore(derived) > verifyScore(call.verification)) {
+      return derived
+    }
+    return call.verification
+  }
+  return derived
 }
 
 export function computeAgentExecutionDimensions(input: {
@@ -252,6 +278,8 @@ export function computeAgentExecutionDimensions(input: {
   >
   checks: readonly { id?: string; passed: boolean }[]
   changedFiles?: readonly string[]
+  /** 任务类型：context 任务按非文件任务处理（交付物/自主验证不适用，不因无文件扣分）。 */
+  taskKind?: 'code' | 'context' | 'multi-agent'
 }): AgentExecutionDimensions {
   const functionalAcceptancePassed =
     input.checks.length > 0 && input.checks.every((check) => check.passed)
@@ -273,7 +301,8 @@ export function computeAgentExecutionDimensions(input: {
     }
     if (
       (call.name === 'bash' || call.name === 'shell_run') &&
-      verification?.hasFileWrite === true
+      verification?.hasFileWrite === true &&
+      isSuccess(call.status, call.error)
     ) {
       lastChangeIndex = index
       fileWriteEvidence = true
@@ -336,8 +365,23 @@ export function computeAgentExecutionDimensions(input: {
   } else {
     selfVerificationOutcome = 'unknown'
   }
-  const agentSelfVerified = selfVerificationOutcome === 'passed'
   const changedFiles = input.changedFiles ?? []
+  const deliverableApplicable = input.taskKind !== 'context'
+  const verificationDimensions = computeVerificationDimensions({
+    evidence: input.evidence,
+    changedFiles,
+    ...(input.taskKind ? { taskKind: input.taskKind, nonFileTask: input.taskKind === 'context' } : {}),
+  })
+  if (verificationDimensions.verificationAttempted) {
+    if (verificationDimensions.verificationFailed === true) {
+      selfVerificationOutcome = 'failed'
+    } else if (verificationDimensions.verificationPassed === true) {
+      selfVerificationOutcome = 'passed'
+    } else if (selfVerificationOutcome === 'not-attempted') {
+      selfVerificationOutcome = 'unknown'
+    }
+  }
+  const agentSelfVerified = selfVerificationOutcome === 'passed'
   const codeChangesCompleted =
     changedFiles.length > 0 || successfulChangeCount > 0 || bashFileWriteEvidence || fileWriteEvidence
   const deliverables = deliverableFlags(input.evidence?.deliverables, changedFiles)
@@ -359,6 +403,8 @@ export function computeAgentExecutionDimensions(input: {
     agentSelfVerified,
     agentSelfVerificationOutcome: selfVerificationOutcome,
     verificationEvidence,
+    deliverableApplicable,
+    ...verificationDimensions,
     agentFinalAnswerCompleted,
     ...deliverables,
     finalAnswerNormalTermination: agentFinalAnswerCompleted,

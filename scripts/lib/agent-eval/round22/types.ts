@@ -681,6 +681,15 @@ export interface TaskEvaluation {
   agentSelfVerificationOutcome?: SelfVerificationOutcome
   /** Round 23.7：结构化验证证据拆分。 */
   verificationEvidence?: VerificationEvidenceSummary
+  /** Round 23.9：自主验证独立维度（真实评测输入，供统计口径直接消费）。 */
+  verificationAttempted?: boolean
+  verificationExecuted?: boolean | 'unknown'
+  verificationPassed?: boolean | 'unknown' | 'not-applicable'
+  verificationFailed?: boolean | 'unknown' | 'not-applicable'
+  verificationCoverage?: 'none' | 'partial' | 'full' | 'unknown' | 'not-applicable'
+  verificationEvidenceConfidence?: 'high' | 'medium' | 'low' | 'unknown'
+  /** 非文件任务（如项目记忆问答）文件交付物不适用：不因无文件交付物扣分。 */
+  deliverableApplicable?: boolean
   /** Round 23.7：多信号终止分类与依据。 */
   terminationClassification?: TerminationClassification
   terminationEvidenceBasis?: string[]
