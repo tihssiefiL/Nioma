@@ -19,7 +19,7 @@ import {
   writeProbeCandidates,
   writeProbeTarget,
 } from './granted-bash'
-import { buildSandboxProfile, createSandboxTaskTempDir, shellQuote, toShellPaths, wrapWithSandbox } from './shell-sandbox'
+import { buildSandboxProfile, createSandboxTaskTempDir, SANDBOX_SHIM_DIR, shellQuote, toShellPaths, wrapWithSandbox } from './shell-sandbox'
 import { ProcessRegistry } from './process-registry'
 import type { WorkspaceGrant } from './workspace'
 
@@ -344,6 +344,30 @@ describe('sandbox profile helpers', () => {
 
     const other = buildSandboxProfile(['/proj/a'], '/Users/tester', undefined, ['/private/tmp/nioma-bash-task2'])
     expect(other).not.toContain('nioma-bash-task1')
+  })
+
+  it('installs a mktemp shim that routes default calls into the task temp dir', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'nioma-shim-')))
+    try {
+      wrapWithSandbox('mktemp', [root], undefined, [root])
+      const shimDir = join(root, SANDBOX_SHIM_DIR)
+      const shim = join(shimDir, 'mktemp')
+      expect(existsSync(shim)).toBe(true)
+
+      const env = { ...process.env, TMPDIR: root, PATH: `${shimDir}:${process.env.PATH ?? ''}` }
+      // macOS BSD mktemp 默认不读 TMPDIR，而是用共享的 Darwin 临时根；shim 把它送回任务私有目录。
+      const bare = spawnSync('/usr/bin/env', ['mktemp'], { env, encoding: 'utf8' })
+      expect(bare.status).toBe(0)
+      expect(bare.stdout.trim().startsWith(`${root}/`)).toBe(true)
+      expect(existsSync(bare.stdout.trim())).toBe(true)
+
+      const prefixed = spawnSync('/usr/bin/env', ['mktemp', '-t', 'nioma-t'], { env, encoding: 'utf8' })
+      expect(prefixed.status).toBe(0)
+      expect(prefixed.stdout.trim().startsWith(`${root}/nioma-t.`)).toBe(true)
+      expect(existsSync(prefixed.stdout.trim())).toBe(true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('grants device sinks as literal-only writes', () => {

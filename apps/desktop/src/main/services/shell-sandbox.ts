@@ -6,7 +6,7 @@
  * agent.ts 里对 granted-bash 的动态导入便无法拆出独立 chunk。这里只放
  * 无状态纯函数与常量，不引入业务模块。
  */
-import { existsSync, mkdtempSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -172,12 +172,61 @@ function join2(base: string, tail: string): string {
   return `${base}/${tail}`
 }
 
+/** 任务私有临时目录内放置 `mktemp` 兼容 shim 的子目录名。 */
+export const SANDBOX_SHIM_DIR = '.nioma-shim'
+
+/**
+ * macOS 自带 BSD `mktemp` 在无模板 / `-t prefix` 时优先使用
+ * `confstr(_CS_DARWIN_USER_TEMP_DIR)`（即共享的 `/var/folders/…/T`），
+ * 即使 TMPDIR 已设置也不会读取它。沙箱不再放开共享临时树，所以这类调用
+ * 必须显式落到本次任务的私有 TMPDIR：在 PATH 前放一个轻量 shim，只对
+ * 未指定模板和 `-p` 的调用补 `-p "$TMPDIR"`，显式模板/`-p` 原样透传。
+ */
+const MKTEMP_SHIM = `#!/bin/sh
+if [ -z "\${TMPDIR:-}" ]; then
+  exec /usr/bin/mktemp "$@"
+fi
+has_tmpdir=0
+has_template=0
+skip=0
+for arg in "$@"; do
+  if [ "$skip" = 1 ]; then
+    skip=0
+    continue
+  fi
+  case "$arg" in
+    -p|--tmpdir) has_tmpdir=1 ;;
+    --tmpdir=*|-p*) has_tmpdir=1 ;;
+    -t) skip=1 ;;
+    -t*) ;;
+    --) ;;
+    -*)
+      case "$arg" in *t) skip=1 ;; esac
+      ;;
+    *) has_template=1 ;;
+  esac
+done
+if [ "$has_tmpdir" = 1 ] || [ "$has_template" = 1 ]; then
+  exec /usr/bin/mktemp "$@"
+fi
+exec /usr/bin/mktemp -p "$TMPDIR" "$@"
+`
+
+function installMktempShim(tempRoot: string): string {
+  const dir = join(tempRoot, SANDBOX_SHIM_DIR)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  writeFileSync(join(dir, 'mktemp'), MKTEMP_SHIM, { mode: 0o700 })
+  return dir
+}
+
 /**
  * Run an already-guarded command inside the seatbelt write sandbox.
  *
  * `tempRoots` is the task-private temp scope for this execution; the first one
  * is exported as TMPDIR/TMP/TEMP so well-behaved toolchains (bun, node, git,
- * mktemp) write there instead of a shared `/tmp`.
+ * mktemp) write there instead of a shared `/tmp`. A PATH shim additionally
+ * redirects BSD `mktemp` (which ignores TMPDIR on macOS) into that same task
+ * directory without reopening shared temp roots.
  */
 export function wrapWithSandbox(
   guardedCommand: string,
@@ -187,8 +236,14 @@ export function wrapWithSandbox(
 ): string {
   const profile = buildSandboxProfile(writeRoots, homedir(), literals, tempRoots)
   const primaryTemp = tempRoots[0]
-  const scoped = primaryTemp
-    ? `export TMPDIR=${shellQuote(primaryTemp)} TMP=${shellQuote(primaryTemp)} TEMP=${shellQuote(primaryTemp)}\n${guardedCommand}`
-    : guardedCommand
+  let scoped = guardedCommand
+  if (primaryTemp) {
+    const shimDir = installMktempShim(primaryTemp)
+    scoped = [
+      `export TMPDIR=${shellQuote(primaryTemp)} TMP=${shellQuote(primaryTemp)} TEMP=${shellQuote(primaryTemp)}`,
+      `export PATH=${shellQuote(shimDir)}:"$PATH"`,
+      guardedCommand,
+    ].join('\n')
+  }
   return `${SANDBOX_EXEC} -p ${shellQuote(profile)} /bin/bash -c ${shellQuote(scoped)}`
 }
