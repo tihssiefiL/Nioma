@@ -27,7 +27,7 @@ export function pickNextQueued(
       .map((task) => task.projectId),
   )
   const candidates = queued
-    .filter((task) => task.status === 'queued')
+    .filter((task) => task.status === 'queued' || task.status === 'resuming')
     .filter((task) => {
       const mode = task.input.mode ?? 'write'
       return mode === 'readonly' || !busyWriteProjects.has(task.projectId)

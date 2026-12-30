@@ -152,7 +152,11 @@ import type {
   WorkerAccessSnapshot,
   WorkerClient,
   WorkerConfigSnapshot,
+  WorkerAuditEntry,
+  WorkerPendingInteraction,
+  WorkerProjectRequest,
   WorkerTask,
+  WorkerTaskEvent,
 } from '@nioma/protocol'
 
 export {}
@@ -501,6 +505,17 @@ declare global {
         getTask(taskId: string): Promise<WorkerTask>
         cancelTask(taskId: string): Promise<WorkerTask>
         retryTask(taskId: string): Promise<WorkerTask>
+        pauseTask(taskId: string): Promise<WorkerTask>
+        resumeTask(taskId: string): Promise<WorkerTask>
+        setClientPermissions(
+          clientId: string,
+          patch: { permissions?: string[]; projectIds?: string[]; allowOrdinarySessions?: boolean },
+        ): Promise<WorkerClient>
+        listAudit(filter?: { clientId?: string; action?: string; result?: string; limit?: number }): Promise<WorkerAuditEntry[]>
+        listEvents(filter?: { taskId?: string; limit?: number }): Promise<WorkerTaskEvent[]>
+        listInteractions(): Promise<WorkerPendingInteraction[]>
+        listProjectRequests(): Promise<WorkerProjectRequest[]>
+        decideProjectRequest(requestId: string, approve: boolean): Promise<WorkerProjectRequest>
         onAccess(listener: (snapshot: WorkerAccessSnapshot) => void): () => void
         onChanged(listener: () => void): () => void
       }

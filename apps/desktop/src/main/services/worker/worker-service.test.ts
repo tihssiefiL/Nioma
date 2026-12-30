@@ -226,17 +226,35 @@ describe('WorkerService', () => {
     expect(ctx.service.getTask(created.id).status).toBe('cancelled')
   })
 
+  it('restores legacy MCP activity without moving newer sessions back', async () => {
+    const ctx = setup()
+    const task = ctx.service.createTask(ctx.baseInput)
+    await flush()
+    const sessionId = ctx.runs[0]!.sessionId
+    const session = ctx.projectStore.getSession(sessionId)!
+    const startedAt = session.updatedAt + 60000
+    ctx.projectStore.restoreWorkerActivity([{ id: task.id, sessionId, startedAt }])
+    ctx.projectStore.restoreWorkerActivity([{ id: task.id, sessionId, startedAt: session.createdAt }])
+    expect(ctx.projectStore.getSession(sessionId)).toMatchObject({ ...session, updatedAt: startedAt })
+  })
+
   it('queues follow-up messages as the next attempt while running, and re-runs finished tasks', async () => {
     const ctx = setup()
     const created = ctx.service.createTask(ctx.baseInput)
     await flush()
+    const sessionId = ctx.runs[0]!.sessionId
+    const before = ctx.projectStore.getSession(sessionId)!.updatedAt
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(before + 60000)
     ctx.service.sendMessage(created.id, '把错误提示改成中文')
     expect(ctx.service.getTask(created.id).messages).toHaveLength(1)
     ctx.service.settleRun(finished(ctx.runs[0]!))
     await flush()
 
     expect(ctx.runs).toHaveLength(2)
+    clock.mockRestore()
+    expect(ctx.projectStore.getSession(sessionId)?.updatedAt).toBe(before + 60000)
     expect(ctx.runs[1]!.input).toContain('把错误提示改成中文')
+    expect(ctx.runs[1]!.payload).toMatchObject({ visibleInput: '把错误提示改成中文', source: 'worker' })
     expect(ctx.service.getTask(created.id).attempt).toBe(2)
     expect(ctx.service.getTask(created.id).sessionId).toBe(ctx.runs[0]!.sessionId)
 

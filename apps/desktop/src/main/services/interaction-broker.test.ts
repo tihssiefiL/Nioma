@@ -93,6 +93,31 @@ describe('approval flow', () => {
     expect(events.some((event) => event.type === 'interaction.resolved')).toBe(true)
   })
 
+  it('records external controller as the interaction source for approval, ask and plan', async () => {
+    const { broker, settled } = setup()
+    const approval = broker.handleHostRequest(createHostRequest('c1', 'approval', approvalPayload()))
+    expect(broker.respond('c1', { decision: 'once' }, 'controller')).toBe(true)
+    expect(await approval).toEqual({ decision: 'once', source: 'controller' })
+
+    const ask = broker.handleHostRequest(createHostRequest('c2', 'askUser', askPayload()))
+    expect(broker.respond('c2', { answers: [['React']] }, 'controller')).toBe(true)
+    expect(await ask).toEqual({ answers: [['React']], source: 'controller' })
+
+    const planPayload: PlanPayload = {
+      sessionId: 'session-1',
+      runId: 'run-1',
+      goal: '目标',
+      steps: ['一'],
+      scope: [],
+      verification: [],
+      timeoutMs: 5000,
+    }
+    const plan = broker.handleHostRequest(createHostRequest('c3', 'planApproval', planPayload))
+    expect(broker.respond('c3', { decision: 'approve' }, 'controller')).toBe(true)
+    expect(await plan).toMatchObject({ decision: 'approve', source: 'controller' })
+    expect(settled.map((record) => record.source)).toEqual(['controller', 'controller', 'controller'])
+  })
+
   it('remembers "this session" grants for the exact same signature', async () => {
     const { broker, events } = setup()
     const first = broker.handleHostRequest(createHostRequest('a1', 'approval', approvalPayload()))

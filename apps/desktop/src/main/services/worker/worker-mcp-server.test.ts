@@ -72,7 +72,7 @@ async function setup() {
   await server.start(0)
   const address = server.status().address
   const { client, token } = service.createClient('codex')
-  return { project, service, server, address, client, token, onAccess }
+  return { project, service, sessionLog, server, address, client, token, onAccess }
 }
 
 async function rpc(
@@ -95,6 +95,31 @@ async function rpc(
 }
 
 describe('WorkerMcpServer', () => {
+  it('continues a timed-out wait without submitting a second task', async () => {
+    const ctx = await setup()
+    try {
+      const invoke = async (params: unknown) =>
+        (await rpc(ctx.address, ctx.token, { jsonrpc: '2.0', id: 9, method: 'tools/call', params }))
+          .json.result.structuredContent
+      const pending = await invoke({
+        name: 'create_task',
+        arguments: { projectId: ctx.project.id, title: '等待', description: '检查', waitSeconds: 1 },
+      })
+      expect(pending.status).toBe('running')
+      const lookup = vi.spyOn(ctx.service, 'resolveExternalTask')
+      const result = invoke(pending.nextCall)
+      await vi.waitFor(() => expect(lookup).toHaveBeenCalledWith(pending.taskId, ''))
+      ctx.service.settleRun({
+        kind: 'event', type: 'run.finished', runId: pending.runId, sessionId: pending.sessionId,
+        status: 'done', text: '已完成检查', changes: [], steps: [],
+      })
+      expect(await result).toMatchObject({ taskId: pending.taskId, status: 'completed', summary: '已完成检查' })
+      expect(ctx.service.listTasks()).toHaveLength(1)
+    } finally {
+      await ctx.server.stop()
+    }
+  })
+
   it('rejects missing or invalid bearer tokens and foreign Host headers', async () => {
     const ctx = await setup()
     try {
@@ -240,6 +265,7 @@ describe('WorkerMcpServer', () => {
           name: 'create_task',
           arguments: {
             projectId: ctx.project.id,
+            waitSeconds: 0,
             title: '实现登录页面',
             description: '根据设计规范实现',
             acceptanceCriteria: ['通过单元测试'],
@@ -247,6 +273,9 @@ describe('WorkerMcpServer', () => {
         },
       })
       const taskId = created.json.result.structuredContent.taskId as string
+      expect(created.json.result.structuredContent.nextCall).toEqual({
+        name: 'wait_task', arguments: { taskId, waitSeconds: 20 },
+      })
       expect(taskId).toMatch(/^wt-/)
 
       const fetched = await rpc(ctx.address, ctx.token, {
@@ -256,6 +285,31 @@ describe('WorkerMcpServer', () => {
         params: { name: 'get_task', arguments: { taskId } },
       })
       expect(fetched.json.result.structuredContent.title).toBe('实现登录页面')
+
+      const { sessionId, runId } = ctx.service.getTask(taskId)
+      if (!sessionId || !runId) throw new Error('任务尚未启动')
+      const text = '答'.repeat(8000) + '结尾'
+      ctx.sessionLog.appendTurnEnd(sessionId, { id: runId, text, status: 'done', changes: [] })
+      ctx.service.settleRun({ kind: 'event', type: 'run.finished', sessionId, runId, text,
+        status: 'done', changes: [], steps: [] })
+      const call = async (name: string, args: Record<string, unknown>) =>
+        (await rpc(ctx.address, ctx.token, { jsonrpc: '2.0', id: 8, method: 'tools/call',
+          params: { name, arguments: { sessionId, ...args } } })).json.result
+      const first = (await call('get_task_result', {})).structuredContent
+      expect(first.reply.nextOffset).toBe(6000)
+      expect((await call('send_message', { taskId: 'wrong', content: '拒绝' })).isError).toBe(true)
+      const followUp = call('send_message', { content: '继续' })
+      await vi.waitFor(() => expect(ctx.service.getTask(taskId).attempt).toBe(2))
+      const second = ctx.service.getTask(taskId).runId!
+      ctx.service.settleRun({ kind: 'event', type: 'run.finished', sessionId, runId: second,
+        text: '追加完成', status: 'done', changes: [], steps: [] })
+      expect((await followUp).structuredContent).toMatchObject({
+        targetAttempt: 2, status: 'completed', summary: '追加完成',
+      })
+      expect((await call('get_task', { includeHistory: true })).structuredContent.runs).toContainEqual({ runId, status: 'done' })
+      const last = (await call('get_task_result', { runId, offset: first.reply.nextOffset })).structuredContent
+      expect(first.reply.text + last.reply.text).toBe(text)
+      expect(ctx.service.getTask(taskId).sessionId).toBe(sessionId)
 
       // 项目未授权时工具返回 isError 而不是协议错误。
       const denied = await rpc(ctx.address, ctx.token, {
@@ -270,6 +324,8 @@ describe('WorkerMcpServer', () => {
       expect(denied.json.result.isError).toBe(true)
       expect(denied.json.result.content[0].text).toContain('项目未授权')
 
+      const retry = await call('retry_task', { taskId, waitSeconds: 0 })
+      expect(retry.structuredContent.nextCall.name).toBe('wait_task')
       const cancelled = await rpc(ctx.address, ctx.token, {
         jsonrpc: '2.0',
         id: 7,

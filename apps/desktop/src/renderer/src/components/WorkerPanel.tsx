@@ -1,10 +1,14 @@
 import { useEffect, useState } from 'react'
 import { useAtomValue } from 'jotai'
 import {
+  WORKER_CAPABILITIES,
+  WORKER_CAPABILITY_LABELS,
   WORKER_CLIENT_KINDS,
   WORKER_CLIENT_KIND_LABELS,
+  WORKER_INTERACTION_POLICIES,
   buildWorkerAgentsSnippet,
   buildWorkerSkillTemplate,
+  workerClientCapabilities,
   type WorkerSnippetTarget,
   type ChannelPublic,
   type WorkerClient,
@@ -16,6 +20,7 @@ import { projectsAtom } from '../atoms/project-atoms'
 import { Button, CheckboxGroup, Input, Modal, Select, Switch, confirm, notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
 import { WorkerAccessPanel } from './WorkerAccessPanel'
+import { WorkerAdminPanel } from './WorkerAdminPanel'
 import { WorkerSetupGuide } from './WorkerSetupGuide'
 import { WorkerTasksPanel } from './WorkerTasksPanel'
 
@@ -23,6 +28,12 @@ const APPROVAL_OPTIONS = [
   { value: 'manual', label: '人工审批（沿用现有审批弹层）' },
   { value: 'restricted_auto', label: '受限自动（推荐：授权内低风险自动，其余人工）' },
   { value: 'full_auto', label: '完全自动（不弹审批，授权边界仍生效）' },
+]
+
+const INTERACTION_OPTIONS = [
+  { value: 'auto_skip', label: '自动跳过提问（兼容旧行为）' },
+  { value: 'local', label: '本地用户处理（弹层等待回答）' },
+  { value: 'controller', label: '交给已授权外部控制端' },
 ]
 
 function formatAt(at: number): string {
@@ -52,6 +63,7 @@ export function WorkerPanel(): React.JSX.Element {
   const [tokenReveal, setTokenReveal] = useState<TokenReveal | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [target, setTarget] = useState<WorkerSnippetTarget>('codex')
+  const [permissionClientId, setPermissionClientId] = useState<string | null>(null)
 
   async function refresh(adoptDraft = false): Promise<void> {
     try {
@@ -115,6 +127,18 @@ export function WorkerPanel(): React.JSX.Element {
 
   function selectClientGuide(kind: WorkerClientKind): void {
     setTarget((current) => (kind === 'codex' && current === 'codex-cli' ? current : kind))
+  }
+
+  async function updatePermissions(
+    clientId: string,
+    patch: { permissions?: string[]; projectIds?: string[]; allowOrdinarySessions?: boolean },
+  ): Promise<void> {
+    try {
+      await window.nioma.worker.setClientPermissions(clientId, patch)
+      await refresh(false)
+    } catch (cause) {
+      notify.error({ title: '权限更新失败', description: formatIpcError(cause) })
+    }
   }
 
   async function revoke(client: WorkerClient): Promise<void> {
@@ -228,6 +252,15 @@ export function WorkerPanel(): React.JSX.Element {
             </span>
           </div>
           <div className="worker-kv-row">
+            <span className="worker-kv-label">协议与能力</span>
+            <span className="worker-kv-value muted">
+              {snapshot.capabilitiesVersion ?? 'worker-v1'}
+              {snapshot.version ? ` · 服务版本 ${snapshot.version}` : ''}
+              {snapshot.toolCount !== undefined ? ` · 工具 ${snapshot.toolCount} 个` : ''}
+              {' · MCP 2025-06-18'}
+            </span>
+          </div>
+          <div className="worker-kv-row">
             <span className="worker-kv-label">队列</span>
             <span className="worker-kv-value muted">
               执行中 {snapshot.queue.running} · 排队 {snapshot.queue.queued} · 并发上限{' '}
@@ -290,6 +323,14 @@ export function WorkerPanel(): React.JSX.Element {
                 <div className="schedule-actions">
                   <Button
                     variant="ghost"
+                    onClick={() =>
+                      setPermissionClientId((current) => (current === client.id ? null : client.id))
+                    }
+                  >
+                    {permissionClientId === client.id ? '收起权限' : '权限配置'}
+                  </Button>
+                  <Button
+                    variant="ghost"
                     disabled={busyId === client.id}
                     onClick={() => void regenerate(client)}
                   >
@@ -299,6 +340,43 @@ export function WorkerPanel(): React.JSX.Element {
                     撤销授权
                   </Button>
                 </div>
+                {permissionClientId === client.id ? (
+                  <div className="worker-client-permissions">
+                    <div className="worker-field">
+                      <span>客户端能力授权</span>
+                      <CheckboxGroup
+                        options={WORKER_CAPABILITIES.map((capability) => ({
+                          value: capability,
+                          label: WORKER_CAPABILITY_LABELS[capability],
+                          description: capability,
+                        }))}
+                        value={workerClientCapabilities(client)}
+                        onChange={(value) => void updatePermissions(client.id, { permissions: value })}
+                      />
+                    </div>
+                    <div className="worker-field">
+                      <span>限定可访问项目（不勾选表示跟随全局授权）</span>
+                      <CheckboxGroup
+                        options={projects.map((project) => ({
+                          value: project.id,
+                          label: project.name,
+                          description: project.id,
+                        }))}
+                        value={client.projectIds ?? []}
+                        onChange={(value) => void updatePermissions(client.id, { projectIds: value })}
+                      />
+                    </div>
+                    <Switch
+                      checked={client.allowOrdinarySessions === true}
+                      onChange={(checked) =>
+                        void updatePermissions(client.id, { allowOrdinarySessions: checked })
+                      }
+                      description="默认仅允许读取外部任务会话；开启后才能读取/接管普通用户会话"
+                    >
+                      允许访问普通用户会话
+                    </Switch>
+                  </div>
+                ) : null}
               </li>
             ))}
           </ul>
@@ -306,6 +384,8 @@ export function WorkerPanel(): React.JSX.Element {
       </section>
 
       <WorkerTasksPanel />
+
+      <WorkerAdminPanel />
 
       <section className="settings-block">
         <header className="settings-block-header">
@@ -399,6 +479,22 @@ export function WorkerPanel(): React.JSX.Element {
               options={APPROVAL_OPTIONS}
             />
           </label>
+          <label>
+            <span>外部交互处理策略（提问 / 方案确认）</span>
+            <Select
+              value={draft.interactionPolicy}
+              onChange={(value) =>
+                patchDraft({
+                  interactionPolicy:
+                    typeof value === 'string' &&
+                    (WORKER_INTERACTION_POLICIES as readonly string[]).includes(value)
+                      ? (value as WorkerConfig['interactionPolicy'])
+                      : 'auto_skip',
+                })
+              }
+              options={INTERACTION_OPTIONS}
+            />
+          </label>
           <div className="worker-switches">
             <Switch
               checked={draft.allowFileWrite}
@@ -420,6 +516,20 @@ export function WorkerPanel(): React.JSX.Element {
               description="允许外部任务调用已启用的 MCP 服务器"
             >
               允许调用外部 MCP
+            </Switch>
+            <Switch
+              checked={draft.allowDirectFileWrite}
+              onChange={(checked) => patchDraft({ allowDirectFileWrite: checked })}
+              description="P1-3 受控文件工具（写/改/移动/删除）；默认关闭"
+            >
+              允许直接文件工具
+            </Switch>
+            <Switch
+              checked={draft.allowDirectCommands}
+              onChange={(checked) => patchDraft({ allowDirectCommands: checked })}
+              description="P1-3 受控命令执行（受风险评估与本地审批约束）；默认关闭"
+            >
+              允许直接命令执行
             </Switch>
           </div>
           <div className="worker-save-row">

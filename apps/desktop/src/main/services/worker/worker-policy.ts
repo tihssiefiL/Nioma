@@ -5,6 +5,7 @@ import type {
   PlanAnswer,
   WorkerApprovalPolicy,
   WorkerConfig,
+  WorkerInteractionPolicy,
 } from '@nioma/protocol'
 import { assessCommand } from '../command-policy'
 
@@ -31,6 +32,7 @@ export function createWorkerInteractionPolicy(
   policy: WorkerApprovalPolicy,
   getWorkspaceRoots: (sessionId: string) => string[],
   isWorkerSession: (sessionId: string) => boolean,
+  interactionPolicy?: WorkerInteractionPolicy,
 ): ((request: HostRequest) => WorkerPolicyDecision | null) | undefined {
   if (policy !== 'restricted_auto') return undefined
 
@@ -44,10 +46,13 @@ export function createWorkerInteractionPolicy(
     }
     if (!isWorkerSession(request.payload.sessionId)) return null
     if (request.method === 'planApproval') {
+      // controller 策略下由已授权外部控制端审批方案。
+      if (interactionPolicy === 'controller') return null
       return { answer: { decision: 'approve', source: 'auto' } satisfies PlanAnswer }
     }
     if (request.method === 'askUser') {
-      // 外部调度下没有人在场回答：与完全自动模式一致，按「用户跳过」处理。
+      // local / controller 交给对应端处理；auto_skip 或旧配置沿用兼容逻辑跳过。
+      if (interactionPolicy === 'local' || interactionPolicy === 'controller') return null
       return { answer: { answers: [], source: 'auto' } satisfies AskUserAnswer }
     }
     if (request.method === 'approval') {

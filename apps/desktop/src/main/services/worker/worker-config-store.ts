@@ -4,11 +4,14 @@ import {
   DEFAULT_WORKER_CONFIG,
   WORKER_CLIENT_KIND_LABELS,
   isWorkerClientKind,
+  sanitizeWorkerCapabilities,
   sanitizeWorkerConfig,
   validateWorkerConfig,
+  type WorkerCapability,
   type WorkerClient,
   type WorkerClientKind,
   type WorkerConfig,
+  type WorkerProjectRequest,
 } from '@nioma/protocol'
 import { getConfigDir } from '../../config-paths'
 
@@ -16,6 +19,7 @@ interface WorkerFile {
   version: 1
   config: WorkerConfig
   clients: WorkerClient[]
+  projectRequests?: WorkerProjectRequest[]
 }
 
 /**
@@ -27,6 +31,7 @@ interface WorkerFile {
 export class WorkerConfigStore {
   private config: WorkerConfig = { ...DEFAULT_WORKER_CONFIG, allowedProjectIds: [] }
   private clients: WorkerClient[] = []
+  private requests: WorkerProjectRequest[] = []
 
   constructor(private readonly file: string = join(getConfigDir(), 'worker-config.json')) {
     this.load()
@@ -72,6 +77,112 @@ export class WorkerConfigStore {
     return true
   }
 
+  /** 更新客户端的能力与作用域（由本地用户在设置页配置）。 */
+  updateClientPermissions(
+    clientId: string,
+    input: {
+      permissions?: unknown
+      projectIds?: unknown
+      allowOrdinarySessions?: unknown
+    },
+  ): WorkerClient | undefined {
+    let updated: WorkerClient | undefined
+    this.clients = this.clients.map((client) => {
+      if (client.id !== clientId) return client
+      updated = {
+        ...client,
+        ...(input.permissions !== undefined
+        ? { permissions: sanitizeWorkerCapabilities(input.permissions) }
+        : {}),
+        ...(Array.isArray(input.projectIds)
+          ? {
+              projectIds: [
+                ...new Set(
+                  input.projectIds.filter(
+                    (id): id is string => typeof id === 'string' && id.trim() !== '',
+                  ),
+                ),
+              ],
+            }
+          : {}),
+        ...(input.allowOrdinarySessions !== undefined
+          ? { allowOrdinarySessions: input.allowOrdinarySessions === true }
+          : {}),
+      }
+      return updated
+    })
+    if (updated) this.save()
+    return updated ? { ...updated } : undefined
+  }
+
+  listProjectRequests(): WorkerProjectRequest[] {
+    return this.requests.map((request) => ({ ...request }))
+  }
+
+  addProjectRequest(input: {
+    clientId: string
+    projectId: string
+    action: 'grant' | 'revoke'
+    reason?: string
+    now?: number
+  }): WorkerProjectRequest {
+    const existing = this.requests.find(
+      (request) =>
+        request.status === 'pending' &&
+        request.clientId === input.clientId &&
+        request.projectId === input.projectId &&
+        request.action === input.action,
+    )
+    if (existing) return { ...existing }
+    const now = input.now ?? Date.now()
+    const request: WorkerProjectRequest = {
+      id: `wpr-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      clientId: input.clientId,
+      projectId: input.projectId,
+      action: input.action,
+      ...(input.reason ? { reason: input.reason.slice(0, 500) } : {}),
+      status: 'pending',
+      createdAt: now,
+    }
+    this.requests = [...this.requests.slice(-99), request]
+    this.save()
+    return { ...request }
+  }
+
+  decideProjectRequest(
+    requestId: string,
+    approve: boolean,
+    now = Date.now(),
+  ): WorkerProjectRequest | undefined {
+    let decided: WorkerProjectRequest | undefined
+    this.requests = this.requests.map((request) => {
+      if (request.id !== requestId || request.status !== 'pending') return request
+      decided = { ...request, status: approve ? 'approved' : 'rejected', decidedAt: now }
+      return decided
+    })
+    if (!decided) return undefined
+    if (approve) {
+      const target = decided
+      if (target.action === 'grant') {
+        const config = this.getConfig()
+        if (!config.allowedProjectIds.includes(target.projectId)) {
+          this.config = {
+            ...config,
+            allowedProjectIds: [...config.allowedProjectIds, target.projectId],
+          }
+        }
+      } else {
+        const config = this.getConfig()
+        this.config = {
+          ...config,
+          allowedProjectIds: config.allowedProjectIds.filter((id) => id !== target.projectId),
+        }
+      }
+    }
+    this.save()
+    return { ...decided }
+  }
+
   touchClient(id: string, now = Date.now()): void {
     let touched = false
     this.clients = this.clients.map((client) => {
@@ -103,18 +214,43 @@ export class WorkerConfigStore {
               name: typeof client.name === 'string' ? client.name : WORKER_CLIENT_KIND_LABELS[client.kind],
               createdAt: typeof client.createdAt === 'number' ? client.createdAt : Date.now(),
               ...(typeof client.lastUsedAt === 'number' ? { lastUsedAt: client.lastUsedAt } : {}),
+              ...(Array.isArray(client.permissions)
+                ? { permissions: sanitizeWorkerCapabilities(client.permissions) }
+                : {}),
+              ...(Array.isArray(client.projectIds)
+                ? {
+                    projectIds: client.projectIds.filter(
+                      (id): id is string => typeof id === 'string' && id.trim() !== '',
+                    ),
+                  }
+                : {}),
+              ...(client.allowOrdinarySessions === true ? { allowOrdinarySessions: true } : {}),
             }))
+        : []
+      this.requests = Array.isArray(parsed.projectRequests)
+        ? parsed.projectRequests.filter(
+            (request): request is WorkerProjectRequest =>
+              typeof request?.id === 'string' &&
+              typeof request.projectId === 'string' &&
+              (request.action === 'grant' || request.action === 'revoke'),
+          )
         : []
     } catch {
       // 损坏文件按空配置处理，不覆盖原文件。
       this.config = { ...DEFAULT_WORKER_CONFIG, allowedProjectIds: [] }
       this.clients = []
+      this.requests = []
     }
   }
 
   private save(): void {
     mkdirSync(dirname(this.file), { recursive: true })
-    const payload: WorkerFile = { version: 1, config: this.config, clients: this.clients }
+    const payload: WorkerFile = {
+      version: 1,
+      config: this.config,
+      clients: this.clients,
+      projectRequests: this.requests,
+    }
     const temp = `${this.file}.tmp`
     writeFileSync(temp, JSON.stringify(payload, null, 2), 'utf8')
     renameSync(temp, this.file)

@@ -4,6 +4,8 @@
  * Codes are part of the protocol contract — do not rename them casually.
  */
 export const ERROR_CODES = {
+  PI_SDK_CLEANUP_FAILED: 'Pi SDK 清理失败',
+  PI_SDK_UPDATE_FAILED: 'Pi SDK 更新失败',
   // workspace & granted tools
   PATH_OUTSIDE_GRANT: '路径超出授权目录，拒绝访问',
   GRANT_READ_ONLY: '授权目录为只读，拒绝写入',
@@ -248,6 +250,11 @@ export const ERROR_CODES = {
   WORKER_TASK_NOT_FOUND: '外部任务不存在',
   WORKER_INVALID_INPUT: '外部任务参数不合法',
   WORKER_BUSY: '并发任务已达上限，请稍后重试或排队',
+  WORKER_PERMISSION_DENIED: '当前客户端未被授予该能力',
+  WORKER_FORBIDDEN: '操作被安全策略拒绝',
+  WORKER_INTERACTION_INVALID: '交互已失效、类型不匹配或参数无效',
+  WORKER_CONFLICT: '目标状态冲突，请刷新后重试',
+  WORKER_TOOL_DISABLED: '受控工具未启用',
   // remote mode（移动远控）
   REMOTE_DISABLED: '远程连接未启用',
   REMOTE_AUTH_FAILED: 'Bridge 凭据无效或已撤销',

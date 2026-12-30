@@ -70,7 +70,14 @@ export interface SessionGrant {
   grantedAt: number
 }
 
-export type InteractionSource = 'user' | 'session-allowlist' | 'timeout' | 'cancelled' | 'auto' | 'remote'
+export type InteractionSource =
+  | 'user'
+  | 'controller'
+  | 'session-allowlist'
+  | 'timeout'
+  | 'cancelled'
+  | 'auto'
+  | 'remote'
 
 /** 远程审批的来源设备（id 与名称；身份由请求签名与桌面设备表校验）。 */
 export interface RemoteApprovalDevice {

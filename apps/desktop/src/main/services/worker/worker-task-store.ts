@@ -16,7 +16,14 @@ interface WorkerTaskFile {
   tasks: WorkerTask[]
 }
 
-const ACTIVE_STATUSES = new Set(['queued', 'running', 'waiting_approval'])
+const ACTIVE_STATUSES = new Set([
+  'queued',
+  'running',
+  'waiting_approval',
+  'waiting_input',
+  'pausing',
+  'resuming',
+])
 
 /**
  * 外部任务存储：与 schedules 同构的单 JSON 文件。
@@ -49,11 +56,14 @@ export class WorkerTaskStore {
   }
 
   findBySession(sessionId: string): WorkerTask | undefined {
-    const found = this.tasks.find((task) => task.sessionId === sessionId)
+    const matches = this.tasks
+      .filter((task) => task.sessionId === sessionId)
+      .sort((a, b) => b.createdAt - a.createdAt)
+    const found = matches[0]
     return found ? cloneTask(found) : undefined
   }
 
-  create(input: WorkerTaskInput, now = Date.now()): WorkerTask {
+  create(input: WorkerTaskInput, now = Date.now(), options: { sessionId?: string; origin?: 'task' | 'session' } = {}): WorkerTask {
     const normalized = normalizeWorkerTaskInput(input)
     const task: WorkerTask = {
       id: `wt-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
@@ -63,6 +73,8 @@ export class WorkerTaskStore {
       attempt: 1,
       createdAt: now,
       messages: [],
+      ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+      ...(options.origin ? { origin: options.origin } : {}),
     }
     this.tasks = [...this.tasks, task]
     this.prune()
@@ -134,10 +146,36 @@ export class WorkerTaskStore {
             ...(task.error ? { error: task.error } : {}),
             ...(task.awaitingApproval ? { awaitingApproval: task.awaitingApproval } : {}),
             ...(task.result ? { result: task.result } : {}),
+            ...(typeof task.pausedAt === 'number' ? { pausedAt: task.pausedAt } : {}),
+            ...(task.origin ? { origin: task.origin } : {}),
+            ...(task.checkpoint ? { checkpoint: task.checkpoint } : {}),
+            ...(task.progress ? { progress: task.progress } : {}),
           }
+          // 已暂停的任务跨重启保留，等待控制端/用户恢复。
+          if (base.status === 'paused') return base
           if (!ACTIVE_STATUSES.has(base.status)) return base
           // 旧审批/交互请求随进程退出失效：不能跨重启继续等待或自动通过。
           const { awaitingApproval: _staleApproval, ...rest } = base
+          // 正在暂停中的任务在重启后直接视为已暂停，可从检查点恢复。
+          if (base.status === 'pausing') {
+            return {
+              ...rest,
+              status: 'paused' as const,
+              pausedAt: base.pausedAt ?? Date.now(),
+              checkpoint:
+                base.checkpoint ??
+                {
+                  taskId: base.id,
+                  ...(base.sessionId ? { sessionId: base.sessionId } : {}),
+                  ...(base.runId ? { runId: base.runId } : {}),
+                  attempt: base.attempt,
+                  savedAt: Date.now(),
+                  changedFiles: [],
+                  completedSteps: 0,
+                  resumePrompt: '任务在暂停过程中应用重启，请从已有进度继续。',
+                },
+            }
+          }
           return {
             ...rest,
             status: 'interrupted' as const,
@@ -169,6 +207,15 @@ function cloneTask(task: WorkerTask): WorkerTask {
     },
     messages: task.messages.map((message) => ({ ...message })),
     ...(task.awaitingApproval ? { awaitingApproval: { ...task.awaitingApproval } } : {}),
+    ...(task.progress ? { progress: { ...task.progress } } : {}),
+    ...(task.checkpoint
+      ? {
+          checkpoint: {
+            ...task.checkpoint,
+            changedFiles: [...task.checkpoint.changedFiles],
+          },
+        }
+      : {}),
     ...(task.result
       ? {
           result: {

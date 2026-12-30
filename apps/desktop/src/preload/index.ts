@@ -134,7 +134,12 @@ import type {
   WorkerAccessSnapshot,
   WorkerClient,
   WorkerConfigSnapshot,
+  WorkerAuditEntry,
+  WorkerClient as WorkerClientRecord,
+  WorkerPendingInteraction,
+  WorkerProjectRequest,
   WorkerTask,
+  WorkerTaskEvent,
   RemoteConfigSnapshot,
   RemotePairingConfirmInput,
   ReferenceTreeEntry,
@@ -556,6 +561,25 @@ const api = {
       ipcRenderer.invoke(WORKER_IPC.CANCEL_TASK, taskId),
     retryTask: (taskId: string): Promise<WorkerTask> =>
       ipcRenderer.invoke(WORKER_IPC.RETRY_TASK, taskId),
+    pauseTask: (taskId: string): Promise<WorkerTask> =>
+      ipcRenderer.invoke(WORKER_IPC.PAUSE_TASK, taskId),
+    resumeTask: (taskId: string): Promise<WorkerTask> =>
+      ipcRenderer.invoke(WORKER_IPC.RESUME_TASK, taskId),
+    setClientPermissions: (
+      clientId: string,
+      patch: { permissions?: string[]; projectIds?: string[]; allowOrdinarySessions?: boolean },
+    ): Promise<WorkerClientRecord> =>
+      ipcRenderer.invoke(WORKER_IPC.SET_CLIENT_PERMISSIONS, clientId, patch),
+    listAudit: (filter?: { clientId?: string; action?: string; result?: string; limit?: number }): Promise<WorkerAuditEntry[]> =>
+      ipcRenderer.invoke(WORKER_IPC.LIST_AUDIT, filter),
+    listEvents: (filter?: { taskId?: string; limit?: number }): Promise<WorkerTaskEvent[]> =>
+      ipcRenderer.invoke(WORKER_IPC.LIST_EVENTS, filter),
+    listInteractions: (): Promise<WorkerPendingInteraction[]> =>
+      ipcRenderer.invoke(WORKER_IPC.LIST_INTERACTIONS),
+    listProjectRequests: (): Promise<WorkerProjectRequest[]> =>
+      ipcRenderer.invoke(WORKER_IPC.LIST_PROJECT_REQUESTS),
+    decideProjectRequest: (requestId: string, approve: boolean): Promise<WorkerProjectRequest> =>
+      ipcRenderer.invoke(WORKER_IPC.DECIDE_PROJECT_REQUEST, requestId, approve),
     onAccess: (listener: (snapshot: WorkerAccessSnapshot) => void): (() => void) => {
       const handler = (_event: IpcRendererEvent, snapshot: WorkerAccessSnapshot): void => listener(snapshot)
       ipcRenderer.on(WORKER_PUSH.ACCESS, handler)

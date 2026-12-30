@@ -433,7 +433,11 @@ export class InteractionBroker {
    * Answer one interaction. Returns false when the id is unknown/expired or
    * the payload is malformed — the renderer can then refresh its pending list.
    */
-  respond(interactionId: string, payload: unknown): boolean {
+  respond(
+    interactionId: string,
+    payload: unknown,
+    source: 'user' | 'controller' = 'user',
+  ): boolean {
     const pending = this.pending.get(interactionId)
     if (!pending) return false
 
@@ -460,7 +464,7 @@ export class InteractionBroker {
 
       const answer: ApprovalAnswer = {
         decision: effectiveDecision,
-        source: 'user',
+        source,
         ...(typeof record.feedback === 'string' && record.feedback.trim()
           ? { feedback: record.feedback.trim().slice(0, 1000) }
           : {}),
@@ -486,7 +490,7 @@ export class InteractionBroker {
         decision,
         ...(decision === 'approve' ? { planId: pending.request.interactionId } : {}),
         // 跳过方案等价于本会话默许，记录来源时与审批的 allowlist 保持一致。
-        source: decision === 'skip-session' ? 'session-allowlist' : 'user',
+        source: decision === 'skip-session' ? 'session-allowlist' : source,
         ...(typeof record.feedback === 'string' && record.feedback.trim()
           ? { feedback: record.feedback.trim().slice(0, 1000) }
           : {}),
@@ -503,7 +507,7 @@ export class InteractionBroker {
 
     const answer: AskUserAnswer = {
       answers: (record.answers as string[][]).map((row) => row.map((item) => item.slice(0, 2000))),
-      source: 'user',
+      source,
     }
     this.finish(pending, answer)
     return true
@@ -558,6 +562,15 @@ export class InteractionBroker {
     }
     this.finish(pending, answer)
     return true
+  }
+
+  /**
+   * 外部工具（受控命令/文件删除等）触发的一次性本地审批。
+   * 与运行中的审批共用队列、弹层、超时与去重逻辑；调用方必须已校验操作范围。
+   */
+  requestExternalApproval(payload: ApprovalPayload): Promise<ApprovalAnswer> {
+    const id = `wi-${this.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    return this.requestApproval(id, { ...payload, noAuto: true, timeoutMs: payload.timeoutMs })
   }
 
   /** Resolve every pending interaction of a run (stop/cancel/finish). */

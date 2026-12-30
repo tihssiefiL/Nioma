@@ -1,5 +1,15 @@
 import { BrowserWindow, ipcMain } from 'electron'
-import { WORKER_IPC, WORKER_PUSH, type WorkerClient, type WorkerConfigSnapshot, type WorkerTask } from '@nioma/protocol'
+import {
+  WORKER_IPC,
+  WORKER_PUSH,
+  type WorkerAuditEntry,
+  type WorkerClient,
+  type WorkerConfigSnapshot,
+  type WorkerPendingInteraction,
+  type WorkerProjectRequest,
+  type WorkerTask,
+  type WorkerTaskEvent,
+} from '@nioma/protocol'
 import type { WorkerService } from '../services/worker/worker-service'
 
 function assertId(value: unknown, label: string): string {
@@ -66,4 +76,47 @@ export function registerWorkerIpc(
   ipcMain.handle(WORKER_IPC.RETRY_TASK, (_event, taskId: unknown): WorkerTask => {
     return service.retryTask(assertId(taskId, '任务 ID'))
   })
+
+  ipcMain.handle(WORKER_IPC.PAUSE_TASK, (_event, taskId: unknown): WorkerTask => {
+    return service.pauseTask(assertId(taskId, '任务 ID'))
+  })
+
+  ipcMain.handle(WORKER_IPC.RESUME_TASK, (_event, taskId: unknown): WorkerTask => {
+    return service.resumeTask(assertId(taskId, '任务 ID'))
+  })
+
+  ipcMain.handle(
+    WORKER_IPC.SET_CLIENT_PERMISSIONS,
+    (_event, clientId: unknown, patch: unknown): WorkerClient => {
+      const updated = service.updateClientPermissions(assertId(clientId, '客户端 ID'), (patch ?? {}) as Record<string, unknown>)
+      if (!updated) throw new Error('客户端不存在')
+      broadcast()
+      return updated
+    },
+  )
+
+  ipcMain.handle(WORKER_IPC.LIST_AUDIT, (_event, filter: unknown): WorkerAuditEntry[] => {
+    return service.listAudit((filter ?? {}) as { clientId?: string; action?: string; result?: string; limit?: number })
+  })
+
+  ipcMain.handle(WORKER_IPC.LIST_EVENTS, (_event, filter: unknown): WorkerTaskEvent[] => {
+    return service.recentEvents((filter ?? {}) as { taskId?: string; limit?: number })
+  })
+
+  ipcMain.handle(WORKER_IPC.LIST_INTERACTIONS, (): WorkerPendingInteraction[] => {
+    return service.listAllPendingInteractions()
+  })
+
+  ipcMain.handle(WORKER_IPC.LIST_PROJECT_REQUESTS, (): WorkerProjectRequest[] => {
+    return service.listProjectRequests()
+  })
+
+  ipcMain.handle(
+    WORKER_IPC.DECIDE_PROJECT_REQUEST,
+    (_event, requestId: unknown, approve: unknown): WorkerProjectRequest => {
+      const decided = service.decideProjectRequest(assertId(requestId, '申请 ID'), approve === true)
+      broadcast()
+      return decided
+    },
+  )
 }

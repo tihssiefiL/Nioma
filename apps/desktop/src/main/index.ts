@@ -93,6 +93,8 @@ import { WorkerTaskStore } from './services/worker/worker-task-store'
 import { WorkerAuth } from './services/worker/worker-auth'
 import { WorkerService } from './services/worker/worker-service'
 import { WorkerMcpServer } from './services/worker/worker-mcp-server'
+import { WorkerEventStore } from './services/worker/worker-events'
+import { WorkerAuditLog } from './services/worker/worker-audit'
 import { createWorkerInteractionPolicy } from './services/worker/worker-policy'
 import { registerDiagnosticsIpc } from './ipc/diagnostics'
 import { registerUpdateIpc } from './ipc/update'
@@ -1140,14 +1142,16 @@ app.whenReady().then(() => {
    * full_auto 走会话级自动模式。
    */
   const workerDecide = (request: HostRequest): { answer: unknown } | null => {
+    const workerConfig = workerConfigStore.getConfig()
     const policy = createWorkerInteractionPolicy(
-      workerConfigStore.getConfig().approvalPolicy,
+      workerConfig.approvalPolicy,
       (sessionId) => {
         const session = projectStore.getSession(sessionId)
         const project = session ? projectStore.getProject(session.projectId) : undefined
         return project ? [project.root] : []
       },
       isWorkerTaskSession,
+      workerConfig.interactionPolicy,
     )
     return policy?.(request) ?? null
   }
@@ -1239,6 +1243,9 @@ app.whenReady().then(() => {
     taskStore,
     runtime,
     interactions,
+    events: new WorkerEventStore(join(getConfigDir(), 'worker-events.json')),
+    audit: new WorkerAuditLog(),
+    git: gitService,
     serverStatus: () =>
       workerMcpServer?.status() ?? { running: false, address: `http://127.0.0.1:${workerConfigStore.getConfig().port}/mcp` },
     onChanged: () => broadcastWorkerChanged(),

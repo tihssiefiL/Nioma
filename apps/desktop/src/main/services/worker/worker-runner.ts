@@ -174,12 +174,23 @@ export async function startWorkerTaskRun(
     ...(pluginPlan.configs.length > 0 ? { pluginConfigs: pluginPlan.configs } : {}),
   }
 
-  const prompt = composeWorkerPrompt(task.input, task.messages, task.attempt)
+  let prompt = composeWorkerPrompt(task.input, task.messages, task.attempt)
+  if (task.resumeRequestedAt && task.checkpoint) {
+    prompt = `${prompt}\n\n${task.checkpoint.resumePrompt || '本任务从暂停检查点恢复，请勿重复已完成的副作用。'}`
+  }
   options.beforeStart?.(session.id)
 
+  const visibleInput = task.messages
+    .filter((message) => message.attempt === task.attempt)
+    .map((message) => message.content.trim())
+    .join('\n\n') || prompt
+  // 侧栏收到 run.started 就会刷新，复用会话时先同步最近活动时间。
+  if (existing) deps.store.updateSession(session.id, {})
   const { runId } = await deps.runtime.startRun({
     sessionId: session.id,
     input: prompt,
+    visibleInput,
+    source: 'worker',
     channel: {
       provider: target.provider,
       baseUrl: target.baseUrl,
@@ -196,7 +207,7 @@ export async function startWorkerTaskRun(
     planApproval: !readonly && options.autoApprove !== true,
   })
 
-  deps.sessionLog.appendTurnStart(session.id, runId, prompt, [], [], {
+  deps.sessionLog.appendTurnStart(session.id, runId, visibleInput, [], [], {
     modelId,
     source: 'worker',
   })

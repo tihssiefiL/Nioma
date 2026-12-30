@@ -1,22 +1,34 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import {
   WORKER_ACCESS_LOG_LIMIT,
-  WORKER_TASK_STATUS_LABELS,
-  isTerminalWorkerStatus,
   isWorkerTaskStatus,
   type WorkerAccessEntry,
   type WorkerAccessEvent,
-  type WorkerTask,
+  type WorkerTaskEvent,
 } from '@nioma/protocol'
 import type { WorkerService } from './worker-service'
+import { WORKER_TOOLS, findWorkerTool, toolAllowedForClient, toolsForClient } from './worker-tools'
 
-/** 单次请求体上限：任务描述、diff 等都在此之内。 */
-const MAX_BODY_BYTES = 1024 * 1024
-
+/** 单次请求体上限：任务描述、diff、文件内容等都在此之内。 */
+const MAX_BODY_BYTES = 4 * 1024 * 1024
 const SERVER_NAME = 'nioma-worker'
+const HEARTBEAT_MS = 15_000
 
 // 错误详情可能带有项目路径、参数或其他客户端输入，接入日志只接受固定错误码。
-function toolFailure(error: unknown) {
+type ToolFailureCode =
+  | 'WORKER_INVALID_INPUT'
+  | 'WORKER_TASK_NOT_FOUND'
+  | 'WORKER_PROJECT_NOT_ALLOWED'
+  | 'WORKER_DISABLED'
+  | 'WORKER_BUSY'
+  | 'WORKER_PERMISSION_DENIED'
+  | 'WORKER_FORBIDDEN'
+  | 'WORKER_INTERACTION_INVALID'
+  | 'WORKER_CONFLICT'
+  | 'WORKER_TOOL_DISABLED'
+  | 'tool_failed'
+
+function toolFailure(error: unknown): ToolFailureCode {
   const code = error instanceof Error ? error.message.split(':', 1)[0] : undefined
   switch (code) {
     case 'WORKER_INVALID_INPUT':
@@ -24,6 +36,11 @@ function toolFailure(error: unknown) {
     case 'WORKER_PROJECT_NOT_ALLOWED':
     case 'WORKER_DISABLED':
     case 'WORKER_BUSY':
+    case 'WORKER_PERMISSION_DENIED':
+    case 'WORKER_FORBIDDEN':
+    case 'WORKER_INTERACTION_INVALID':
+    case 'WORKER_CONFLICT':
+    case 'WORKER_TOOL_DISABLED':
       return code
     default:
       return 'tool_failed'
@@ -37,258 +54,36 @@ interface JsonRpcRequest {
   params?: unknown
 }
 
-interface ToolDefinition {
-  name: string
-  description: string
-  inputSchema: Record<string, unknown>
-}
-
-const TOOL_DEFINITIONS: ToolDefinition[] = [
-  {
-    name: 'list_projects',
-    description: '列出已授权给外部接管、可用于下发任务的 Nioma 项目。',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'list_workers',
-    description: '查看 Nioma Worker 的默认模型、并发上限、队列长度与审批策略。',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'create_task',
-    description:
-      '向 Nioma 下发一个开发任务。立即返回 taskId，任务在后台排队执行；请用 get_task / get_task_result 轮询进度与结果。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectId: { type: 'string', description: 'list_projects 返回的项目 id' },
-        title: { type: 'string', description: '任务标题（≤120 字）' },
-        description: { type: 'string', description: '任务描述：要做什么、上下文与约束' },
-        acceptanceCriteria: {
-          type: 'array',
-          items: { type: 'string' },
-          description: '验收标准列表（可选）',
-        },
-        channelId: { type: 'string', description: '可选：指定模型渠道' },
-        modelId: { type: 'string', description: '可选：指定模型' },
-        priority: { type: 'string', enum: ['low', 'normal', 'high'], description: '调度优先级' },
-        mode: {
-          type: 'string',
-          enum: ['write', 'readonly'],
-          description: 'write（默认）会修改文件且同项目串行；readonly 只分析不改文件，可并行',
-        },
-        timeoutSeconds: { type: 'number', description: '可选：本任务超时秒数' },
-      },
-      required: ['projectId', 'title', 'description'],
-    },
-  },
-  {
-    name: 'list_tasks',
-    description: '列出外部任务及其状态。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        status: { type: 'string', description: '按状态筛选（queued/running/waiting_approval/completed/...）' },
-        projectId: { type: 'string', description: '按项目筛选' },
-        limit: { type: 'number', description: '最多返回条数（默认 50，上限 100）' },
-      },
-    },
-  },
-  {
-    name: 'get_task',
-    description: '查询单个任务的状态、进度、待审批项与失败原因。',
-    inputSchema: {
-      type: 'object',
-      properties: { taskId: { type: 'string' } },
-      required: ['taskId'],
-    },
-  },
-  {
-    name: 'get_task_result',
-    description: '获取任务的结构化执行结果：摘要、变更文件、验证结果与耗时。未完成时返回当前状态。',
-    inputSchema: {
-      type: 'object',
-      properties: { taskId: { type: 'string' } },
-      required: ['taskId'],
-    },
-  },
-  {
-    name: 'send_message',
-    description:
-      '追加要求或要求返工。任务运行中会在当前轮结束后开启新尝试；已结束的任务会立即重新排队。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        taskId: { type: 'string' },
-        content: { type: 'string', description: '补充要求或返工意见' },
-      },
-      required: ['taskId', 'content'],
-    },
-  },
-  {
-    name: 'cancel_task',
-    description: '取消排队中或执行中的任务。',
-    inputSchema: {
-      type: 'object',
-      properties: { taskId: { type: 'string' } },
-      required: ['taskId'],
-    },
-  },
-  {
-    name: 'retry_task',
-    description: '对已结束的任务按原输入重新执行一次尝试（同一会话继续）。',
-    inputSchema: {
-      type: 'object',
-      properties: { taskId: { type: 'string' } },
-      required: ['taskId'],
-    },
-  },
-  {
-    name: 'get_changes',
-    description: '获取任务最近一轮的代码变更详情（文件、增删行数与 diff），供控制端 Review。',
-    inputSchema: {
-      type: 'object',
-      properties: { taskId: { type: 'string' } },
-      required: ['taskId'],
-    },
-  },
-]
-
-function summarizeTask(task: WorkerTask): Record<string, unknown> {
-  return {
-    taskId: task.id,
-    projectId: task.projectId,
-    title: task.input.title,
-    status: task.status,
-    statusLabel: WORKER_TASK_STATUS_LABELS[task.status],
-    attempt: task.attempt,
-    mode: task.input.mode ?? 'write',
-    priority: task.input.priority ?? 'normal',
-    sessionId: task.sessionId ?? null,
-    createdAt: task.createdAt,
-    ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
-    ...(task.finishedAt !== undefined ? { finishedAt: task.finishedAt } : {}),
-    ...(task.error ? { error: task.error } : {}),
-    ...(task.awaitingApproval ? { awaitingApproval: task.awaitingApproval } : {}),
-  }
-}
-
 function asArgs(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
 }
 
-function str(value: unknown): string {
-  return typeof value === 'string' ? value : ''
-}
-
 function toolError(message: string): { content: Array<{ type: 'text'; text: string }>; isError: true } {
   return { content: [{ type: 'text', text: message }], isError: true }
 }
 
-function toolResult(payload: unknown, text: string): Record<string, unknown> {
+function toolResult(payload: unknown): Record<string, unknown> {
+  let text: string
+  try {
+    text = JSON.stringify(payload, null, 2) ?? String(payload)
+  } catch {
+    text = String(payload)
+  }
   return {
     content: [{ type: 'text', text }],
     structuredContent: payload,
   }
 }
 
-function runTool(service: WorkerService, name: string, args: Record<string, unknown>): Record<string, unknown> {
-  switch (name) {
-    case 'list_projects': {
-      const projects = service.listAllowedProjects()
-      return toolResult({ projects }, JSON.stringify({ projects }, null, 2))
-    }
-    case 'list_workers': {
-      const snapshot = service.snapshot()
-      const payload = {
-        running: snapshot.running,
-        defaultChannelId: snapshot.config.channelId ?? null,
-        defaultModelId: snapshot.config.modelId ?? null,
-        approvalPolicy: snapshot.config.approvalPolicy,
-        allowFileWrite: snapshot.config.allowFileWrite,
-        allowCommands: snapshot.config.allowCommands,
-        allowExternalMcp: snapshot.config.allowExternalMcp,
-        queue: snapshot.queue,
-      }
-      return toolResult(payload, JSON.stringify(payload, null, 2))
-    }
-    case 'create_task': {
-      const task = service.createTask(args)
-      const payload = { taskId: task.id, sessionId: task.sessionId ?? null, status: task.status }
-      return toolResult(
-        payload,
-        `任务已创建：${task.id}（状态：${WORKER_TASK_STATUS_LABELS[task.status]}）。请用 get_task 轮询进度。`,
-      )
-    }
-    case 'list_tasks': {
-      const tasks = service
-        .listTasks({
-          ...(typeof args.status === 'string' && args.status ? { status: args.status } : {}),
-          ...(typeof args.projectId === 'string' && args.projectId ? { projectId: args.projectId } : {}),
-          ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
-        })
-        .map(summarizeTask)
-      const payload = { tasks }
-      return toolResult(payload, JSON.stringify(payload, null, 2))
-    }
-    case 'get_task': {
-      const task = service.getTask(str(args.taskId))
-      const payload = {
-        ...summarizeTask(task),
-        description: task.input.description,
-        ...(task.input.acceptanceCriteria ? { acceptanceCriteria: task.input.acceptanceCriteria } : {}),
-        messages: task.messages.length,
-        ...(task.result ? { result: task.result } : {}),
-      }
-      return toolResult(payload, JSON.stringify(payload, null, 2))
-    }
-    case 'get_task_result': {
-      const task = service.getTask(str(args.taskId))
-      if (task.result) {
-        const payload = { taskId: task.id, status: task.status, ...task.result }
-        return toolResult(payload, JSON.stringify(payload, null, 2))
-      }
-      const payload = {
-        taskId: task.id,
-        status: task.status,
-        statusLabel: WORKER_TASK_STATUS_LABELS[task.status],
-        ...(task.error ? { error: task.error } : {}),
-        ...(task.awaitingApproval ? { awaitingApproval: task.awaitingApproval } : {}),
-        ...(isTerminalWorkerStatus(task.status) ? {} : { message: '任务尚未完成，请继续轮询 get_task' }),
-      }
-      return toolResult(payload, JSON.stringify(payload, null, 2))
-    }
-    case 'send_message': {
-      const task = service.sendMessage(str(args.taskId), args.content)
-      const payload = { taskId: task.id, status: task.status, attempt: task.attempt }
-      return toolResult(payload, `已追加要求，任务 ${task.id} 当前状态：${WORKER_TASK_STATUS_LABELS[task.status]}`)
-    }
-    case 'cancel_task': {
-      const task = service.cancelTask(str(args.taskId))
-      const payload = { taskId: task.id, status: task.status }
-      return toolResult(payload, `任务 ${task.id} 已取消`)
-    }
-    case 'retry_task': {
-      const task = service.retryTask(str(args.taskId))
-      const payload = { taskId: task.id, status: task.status, attempt: task.attempt }
-      return toolResult(payload, `任务 ${task.id} 已重新排队（第 ${task.attempt} 次尝试）`)
-    }
-    case 'get_changes': {
-      const payload = service.getChanges(str(args.taskId))
-      return toolResult(payload, JSON.stringify(payload, null, 2))
-    }
-    default:
-      return toolError(`未知工具：${name}`)
-  }
-}
-
 /**
- * MCP Streamable HTTP 服务端（无状态 JSON-RPC 2.0）。
+ * MCP Streamable HTTP 服务端（JSON-RPC 2.0）。
  *
- * 只监听 127.0.0.1，校验 Host 头（防 DNS rebinding）与 Bearer Token；
- * 不实现 SSE 推送：所有工具都是「立即返回 + 轮询」，V1 没有服务端主动通知。
+ * - POST /mcp：无状态请求-响应（工具调用、事件游标长轮询）；
+ * - GET /mcp：SSE 实时事件通道（Last-Event-ID / ?after= 断线补读）；
+ * - 只监听 127.0.0.1，校验 Host 头（防 DNS rebinding）与 Bearer Token；
+ * - 工具按客户端能力过滤，执行时再次校验能力。
  */
 export class WorkerMcpServer {
   private server: Server | null = null
@@ -297,6 +92,7 @@ export class WorkerMcpServer {
   private readonly accessLog: WorkerAccessEntry[] = []
   private accessSeq = 0
   private accessTimer?: ReturnType<typeof setTimeout>
+  private readonly sseConnections = new Set<ServerResponse>()
 
   constructor(
     private readonly service: WorkerService,
@@ -308,12 +104,23 @@ export class WorkerMcpServer {
     return this.server !== null
   }
 
-  status(): { running: boolean; address: string; error?: string; accessLog: WorkerAccessEntry[] } {
+  status(): {
+    running: boolean
+    address: string
+    error?: string
+    accessLog: WorkerAccessEntry[]
+    version: string
+    capabilitiesVersion: string
+    toolCount: number
+  } {
     const port = this.boundPort ?? this.service.getConfig().port
     return {
       running: this.running,
       accessLog: [...this.accessLog],
       address: `http://127.0.0.1:${port}/mcp`,
+      version: this.version,
+      capabilitiesVersion: 'worker-v2',
+      toolCount: WORKER_TOOLS.length,
       ...(this.lastError ? { error: this.lastError } : {}),
     }
   }
@@ -381,11 +188,20 @@ export class WorkerMcpServer {
     const server = this.server
     this.server = null
     this.boundPort = undefined
+    for (const response of this.sseConnections) {
+      try {
+        response.end()
+      } catch {
+        // 连接已断开。
+      }
+    }
+    this.sseConnections.clear()
     if (!server) return
     await new Promise<void>((resolve) => {
       server.close(() => resolve())
       // 已有的 keep-alive 连接可能让 close 一直等待；断开空闲连接避免退出卡住。
       server.closeIdleConnections?.()
+      server.closeAllConnections?.()
     })
     clearTimeout(this.accessTimer)
     this.accessTimer = undefined
@@ -443,6 +259,20 @@ export class WorkerMcpServer {
     })
   }
 
+  private authenticate(req: IncomingMessage, res: ServerResponse): string | null {
+    const authorization = req.headers.authorization ?? ''
+    const match = /^Bearer\s+(.+)$/i.exec(authorization)
+    const token = match?.[1]?.trim() ?? ''
+    const client = token ? this.service.verifyToken(token) : undefined
+    if (!client) {
+      this.record({ kind: 'auth', error: token ? 'invalid_token' : 'missing_token' })
+      res.setHeader('www-authenticate', 'Bearer')
+      this.writeRpcError(res, 401, null, -32001, '接入凭据无效或已撤销')
+      return null
+    }
+    return token
+  }
+
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const port = this.boundPort ?? this.service.getConfig().port
     if (!this.hostAllowed(req, port)) {
@@ -454,8 +284,12 @@ export class WorkerMcpServer {
       this.writeRpcError(res, 404, null, -32600, 'Not found')
       return
     }
+    if (req.method === 'GET') {
+      await this.handleSse(req, res, url)
+      return
+    }
     if (req.method !== 'POST') {
-      res.writeHead(405, { allow: 'POST' })
+      res.writeHead(405, { allow: 'GET, POST' })
       res.end()
       return
     }
@@ -463,13 +297,10 @@ export class WorkerMcpServer {
       this.writeRpcError(res, 503, null, -32000, '外部接管未启用')
       return
     }
-    const authorization = req.headers.authorization ?? ''
-    const match = /^Bearer\s+(.+)$/i.exec(authorization)
-    const token = match?.[1]?.trim() ?? ''
-    const client = token ? this.service.verifyToken(token) : undefined
+    const token = this.authenticate(req, res)
+    if (!token) return
+    const client = this.service.verifyToken(token)
     if (!client) {
-      this.record({ kind: 'auth', error: token ? 'invalid_token' : 'missing_token' })
-      res.setHeader('www-authenticate', 'Bearer')
       this.writeRpcError(res, 401, null, -32001, '接入凭据无效或已撤销')
       return
     }
@@ -520,8 +351,11 @@ export class WorkerMcpServer {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: SERVER_NAME, version: this.version },
           instructions: [
-            'Nioma 外部接管：通过 create_task 下发任务并用 get_task / get_task_result 轮询。',
-            '任务级工具只接收项目与描述，文件读写、命令与验证由 Nioma 在授权范围内执行。',
+            'Nioma 外部接管 V2：创建、追加、重试后若返回 nextCall，必须在当前对话轮次按其参数持续调用 wait_task（或 get_task_result），直到终态、暂停或待交互。',
+            '单次等待超时不是任务执行超时；不要重复创建任务。MCP 不能主动唤醒已结束的对话。',
+            '实时事件可用 GET /mcp（Accept: text/event-stream，支持 Last-Event-ID）或 watch_task/get_task_events 按 cursor 读取。',
+            '文件/命令/Git 等受控工具默认关闭，且按客户端能力授权；未授权工具不会出现，调用也会被拒绝。',
+            '待审批/提问可用 list_pending_interactions 查看，并按授权用 approve_action / reject_action / answer_question / approve_plan / reject_plan 处理。',
           ].join('\n'),
         },
       })
@@ -542,34 +376,71 @@ export class WorkerMcpServer {
     }
 
     if (method === 'tools/list') {
-      this.record({ kind: method, clientId: client.id, count: TOOL_DEFINITIONS.length })
+      const tools = toolsForClient(client)
+      this.record({ kind: method, clientId: client.id, count: tools.length })
       this.writeJson(res, 200, {
         jsonrpc: '2.0',
         id,
-        result: { tools: TOOL_DEFINITIONS },
+        result: { tools },
       })
       return
     }
 
     if (method === 'tools/call') {
-      const name = TOOL_DEFINITIONS.find((tool) => tool.name === params.name)?.name
-      if (!name) {
+      const name = typeof params.name === 'string' ? params.name : ''
+      const tool = findWorkerTool(name)
+      if (!tool) {
         this.record({ kind: method, clientId: client.id, error: 'unknown_tool' })
         this.writeJson(res, 200, { jsonrpc: '2.0', id, result: toolError('未知工具') })
         return
       }
-      const args = asArgs(params.arguments)
-      try {
-        const result = runTool(this.service, name, args)
-        this.writeJson(res, 200, { jsonrpc: '2.0', id, result })
-        this.record({ kind: method, clientId: client.id, tool: name })
-      } catch (error) {
-        this.record({ kind: method, clientId: client.id, tool: name, error: toolFailure(error) })
+      if (!toolAllowedForClient(tool, client)) {
+        this.record({ kind: method, clientId: client.id, tool: name, error: 'WORKER_PERMISSION_DENIED' })
+        this.service.audit.append({
+          clientId: client.id,
+          action: name,
+          result: 'denied',
+          detail: '能力未授权',
+        })
         this.writeJson(res, 200, {
           jsonrpc: '2.0',
           id,
-          result: toolError(error instanceof Error ? error.message : String(error)),
+          result: toolError(`WORKER_PERMISSION_DENIED: 当前客户端未被授予该能力，无法调用 ${name}`),
         })
+        return
+      }
+      const args = asArgs(params.arguments)
+      const controller = new AbortController()
+      const onClose = (): void => controller.abort()
+      res.once('close', onClose)
+      try {
+        const payload = await tool.run(args, {
+          service: this.service,
+          client,
+          connected: () => !!this.server && !res.destroyed,
+          authorized: () => {
+            if (!this.service.getConfig().enabled) return false
+            const current = this.service.verifyToken(token)
+            if (!current || current.id !== client.id) return false
+            // 执行期间权限被收回时，长轮询/等待也应立即停止。
+            return toolAllowedForClient(tool, current)
+          },
+          signal: controller.signal,
+        })
+        if (res.destroyed) return
+        this.writeJson(res, 200, { jsonrpc: '2.0', id, result: toolResult(payload) })
+        this.record({ kind: method, clientId: client.id, tool: name })
+      } catch (error) {
+        this.record({ kind: method, clientId: client.id, tool: name, error: toolFailure(error) })
+        if (!res.destroyed) {
+          this.writeJson(res, 200, {
+            jsonrpc: '2.0',
+            id,
+            result: toolError(error instanceof Error ? error.message : String(error)),
+          })
+        }
+      } finally {
+        res.off('close', onClose)
       }
       return
     }
@@ -577,8 +448,77 @@ export class WorkerMcpServer {
     this.record({ kind: 'request', clientId: client.id, error: 'unknown_method' })
     this.writeRpcError(res, 200, id, -32601, `未知方法：${method}`)
   }
+
+  /** SSE 实时事件通道：支持 Last-Event-ID/?after= 断线补读与资源清理。 */
+  private async handleSse(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (!this.service.getConfig().enabled) {
+      this.writeRpcError(res, 503, null, -32000, '外部接管未启用')
+      return
+    }
+    const token = this.authenticate(req, res)
+    if (!token) return
+    const client = this.service.verifyToken(token)
+    if (!client) {
+      this.writeRpcError(res, 401, null, -32001, '接入凭据无效或已撤销')
+      return
+    }
+    const taskId = url.searchParams.get('taskId') || undefined
+    const accept = req.headers.accept ?? ''
+    if (accept && !accept.includes('text/event-stream') && !accept.includes('*/*')) {
+      this.writeRpcError(res, 406, null, -32600, '需要 Accept: text/event-stream')
+      return
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    })
+    res.write(`retry: 3000\n\n`)
+    this.sseConnections.add(res)
+
+    const write = (event: WorkerTaskEvent): void => {
+      if (res.destroyed || res.writableEnded) return
+      if (taskId && event.taskId !== taskId) return
+      res.write(
+        `id: ${event.sequence}\nevent: message\ndata: ${JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'notifications/worker/event',
+          params: { event },
+        })}\n\n`,
+      )
+    }
+
+    const lastHeader = req.headers['last-event-id']
+    const lastIdRaw = Array.isArray(lastHeader) ? lastHeader[0] : lastHeader
+    const afterRaw = url.searchParams.get('after') ?? lastIdRaw ?? '0'
+    const after = Number.isFinite(Number(afterRaw)) ? Math.max(Number(afterRaw), 0) : 0
+    const replay = this.service.events.page({
+      ...(taskId ? { taskId } : {}),
+      after,
+      limit: 500,
+    })
+    for (const event of replay.events) write(event)
+
+    const unsubscribe = this.service.events.subscribe((event) => write(event))
+    const heartbeat = setInterval(() => {
+      if (res.destroyed || res.writableEnded) return
+      res.write(`: heartbeat ${Date.now()}\n\n`)
+    }, HEARTBEAT_MS)
+    heartbeat.unref?.()
+    const cleanup = (): void => {
+      clearInterval(heartbeat)
+      unsubscribe()
+      this.sseConnections.delete(res)
+    }
+    req.once('close', cleanup)
+    res.once('close', cleanup)
+    res.once('error', cleanup)
+  }
 }
 
 export function isWorkerTaskStatusArgument(value: unknown): boolean {
   return isWorkerTaskStatus(value)
 }
+
+

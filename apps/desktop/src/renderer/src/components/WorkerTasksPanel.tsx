@@ -18,6 +18,10 @@ const STATUS_CLASS: Record<WorkerTaskStatus, string> = {
   queued: 'paused',
   running: '',
   waiting_approval: 'needs-attention',
+  waiting_input: 'needs-attention',
+  pausing: 'paused',
+  paused: 'paused',
+  resuming: 'paused',
   completed: '',
   failed: 'paused',
   cancelled: 'paused',
@@ -26,7 +30,15 @@ const STATUS_CLASS: Record<WorkerTaskStatus, string> = {
 }
 
 function isTerminal(status: WorkerTaskStatus): boolean {
-  return status !== 'queued' && status !== 'running' && status !== 'waiting_approval'
+  return (
+    status !== 'queued' &&
+    status !== 'running' &&
+    status !== 'waiting_approval' &&
+    status !== 'waiting_input' &&
+    status !== 'pausing' &&
+    status !== 'paused' &&
+    status !== 'resuming'
+  )
 }
 
 /**
@@ -99,6 +111,30 @@ export function WorkerTasksPanel(): React.JSX.Element {
     }
   }
 
+  async function pause(task: WorkerTask): Promise<void> {
+    setBusyId(task.id)
+    try {
+      await window.nioma.worker.pauseTask(task.id)
+      await refresh()
+    } catch (cause) {
+      notify.error({ title: '暂停失败', description: formatIpcError(cause) })
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  async function resume(task: WorkerTask): Promise<void> {
+    setBusyId(task.id)
+    try {
+      await window.nioma.worker.resumeTask(task.id)
+      await refresh()
+    } catch (cause) {
+      notify.error({ title: '恢复失败', description: formatIpcError(cause) })
+    } finally {
+      setBusyId(null)
+    }
+  }
+
   return (
     <section className="settings-block">
       <header className="settings-block-header">
@@ -155,6 +191,26 @@ export function WorkerTasksPanel(): React.JSX.Element {
                   {task.sessionId ? (
                     <button type="button" className="ghost" onClick={() => openSession(task)}>
                       查看会话
+                    </button>
+                  ) : null}
+                  {!expired && (task.status === 'running' || task.status === 'waiting_approval' || task.status === 'waiting_input') ? (
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={busyId === task.id}
+                      onClick={() => void pause(task)}
+                    >
+                      暂停
+                    </button>
+                  ) : null}
+                  {task.status === 'paused' ? (
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={busyId === task.id}
+                      onClick={() => void resume(task)}
+                    >
+                      恢复
                     </button>
                   ) : null}
                   {expired ? (

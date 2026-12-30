@@ -25,6 +25,22 @@ export const WORKER_IPC = {
   CANCEL_TASK: 'worker:task:cancel',
   /** (taskId) → WorkerTask */
   RETRY_TASK: 'worker:task:retry',
+  /** (taskId) → WorkerTask：在安全执行边界暂停任务 */
+  PAUSE_TASK: 'worker:task:pause',
+  /** (taskId) → WorkerTask：从检查点恢复暂停任务 */
+  RESUME_TASK: 'worker:task:resume',
+  /** (clientId, patch) → WorkerClient：更新客户端能力与范围 */
+  SET_CLIENT_PERMISSIONS: 'worker:client:permissions',
+  /** (filter?) → WorkerAuditEntry[] */
+  LIST_AUDIT: 'worker:audit:list',
+  /** (filter?) → WorkerTaskEvent[] */
+  LIST_EVENTS: 'worker:events:list',
+  /** → WorkerPendingInteraction[] */
+  LIST_INTERACTIONS: 'worker:interactions:list',
+  /** → WorkerProjectRequest[] */
+  LIST_PROJECT_REQUESTS: 'worker:project-requests:list',
+  /** (requestId, approve) → WorkerProjectRequest */
+  DECIDE_PROJECT_REQUEST: 'worker:project-request:decide',
 } as const
 
 /** main → renderer：配置、客户端或任务发生变化。 */
@@ -52,6 +68,91 @@ export const WORKER_MESSAGE_LIMIT = 4000
 export const WORKER_APPROVAL_POLICIES = ['manual', 'restricted_auto', 'full_auto'] as const
 export type WorkerApprovalPolicy = (typeof WORKER_APPROVAL_POLICIES)[number]
 
+/** Agent 主动提问 / 方案确认等交互由谁处理。 */
+export const WORKER_INTERACTION_POLICIES = ['local', 'controller', 'auto_skip'] as const
+export type WorkerInteractionPolicy = (typeof WORKER_INTERACTION_POLICIES)[number]
+
+/** 客户端能力授权（最小权限，按工具逐一校验）。 */
+export const WORKER_CAPABILITIES = [
+  'task.read',
+  'task.create',
+  'task.control',
+  'task.observe',
+  'session.read',
+  'session.continue',
+  'interaction.answer',
+  'interaction.approve',
+  'model.read',
+  'file.read',
+  'file.write',
+  'file.delete',
+  'command.execute',
+  'git.read',
+  'git.write',
+  'plugin.read',
+  'plugin.manage',
+  'skill.read',
+  'skill.manage',
+  'project.access.request',
+] as const
+export type WorkerCapability = (typeof WORKER_CAPABILITIES)[number]
+
+/** V1 已有客户端（无 permissions 字段）的兼容默认能力：只覆盖 V1 任务工具，新能力默认关闭。 */
+export const WORKER_LEGACY_CAPABILITIES: readonly WorkerCapability[] = [
+  'task.read',
+  'task.create',
+  'task.control',
+  'task.observe',
+]
+
+export const WORKER_CAPABILITY_LABELS: Record<WorkerCapability, string> = {
+  'task.read': '读取任务',
+  'task.create': '创建任务',
+  'task.control': '控制任务（取消/重试/暂停恢复/追加）',
+  'task.observe': '观察事件与日志',
+  'session.read': '读取会话历史',
+  'session.continue': '在原会话继续对话',
+  'interaction.answer': '回答提问',
+  'interaction.approve': '审批操作与方案',
+  'model.read': '查询模型与渠道',
+  'file.read': '读取项目文件',
+  'file.write': '修改项目文件',
+  'file.delete': '删除/移动项目文件',
+  'command.execute': '执行命令',
+  'git.read': '读取 Git 信息',
+  'git.write': '执行 Git 写操作',
+  'plugin.read': '查看插件',
+  'plugin.manage': '启停插件',
+  'skill.read': '查看技能',
+  'skill.manage': '管理技能',
+  'project.access.request': '申请/撤销项目授权',
+}
+
+export function isWorkerCapability(value: unknown): value is WorkerCapability {
+  return typeof value === 'string' && (WORKER_CAPABILITIES as readonly string[]).includes(value)
+}
+
+export function sanitizeWorkerCapabilities(value: unknown): WorkerCapability[] {
+  if (!Array.isArray(value)) return []
+  const seen = new Set<WorkerCapability>()
+  for (const item of value) if (isWorkerCapability(item)) seen.add(item)
+  return WORKER_CAPABILITIES.filter((cap) => seen.has(cap))
+}
+
+/** 兼容旧客户端记录：缺省字段按 V1 能力集合解释。 */
+export function workerClientCapabilities(client: Pick<WorkerClient, 'permissions'>): WorkerCapability[] {
+  return client.permissions
+    ? sanitizeWorkerCapabilities(client.permissions)
+    : [...WORKER_LEGACY_CAPABILITIES]
+}
+
+export function workerClientHasCapability(
+  client: Pick<WorkerClient, 'permissions'>,
+  capability: WorkerCapability,
+): boolean {
+  return workerClientCapabilities(client).includes(capability)
+}
+
 export const WORKER_CLIENT_KINDS = ['codex', 'claude-code', 'cursor', 'generic'] as const
 export type WorkerClientKind = (typeof WORKER_CLIENT_KINDS)[number]
 
@@ -66,6 +167,10 @@ export const WORKER_TASK_STATUSES = [
   'queued',
   'running',
   'waiting_approval',
+  'waiting_input',
+  'pausing',
+  'paused',
+  'resuming',
   'completed',
   'failed',
   'cancelled',
@@ -78,6 +183,10 @@ export const WORKER_TASK_STATUS_LABELS: Record<WorkerTaskStatus, string> = {
   queued: '排队中',
   running: '执行中',
   waiting_approval: '等待审批',
+  waiting_input: '等待回答',
+  pausing: '暂停中',
+  paused: '已暂停',
+  resuming: '恢复中',
   completed: '已完成',
   failed: '失败',
   cancelled: '已取消',
@@ -110,6 +219,12 @@ export interface WorkerConfig {
   allowFileWrite: boolean
   allowCommands: boolean
   allowExternalMcp: boolean
+  /** 外部 Agent 的提问/方案确认由谁处理；默认 local 保持原有行为。 */
+  interactionPolicy: WorkerInteractionPolicy
+  /** 直接文件写/删除工具（P1-3）默认关闭。 */
+  allowDirectFileWrite: boolean
+  /** 直接命令执行工具（P1-3）默认关闭。 */
+  allowDirectCommands: boolean
 }
 
 export const DEFAULT_WORKER_CONFIG: WorkerConfig = {
@@ -122,6 +237,9 @@ export const DEFAULT_WORKER_CONFIG: WorkerConfig = {
   allowFileWrite: true,
   allowCommands: true,
   allowExternalMcp: false,
+  interactionPolicy: 'auto_skip',
+  allowDirectFileWrite: false,
+  allowDirectCommands: false,
 }
 
 /** 一个接入客户端；token 密文存 SecretStore，这里只有元数据与使用痕迹。 */
@@ -132,6 +250,12 @@ export interface WorkerClient {
   createdAt: number
   lastUsedAt?: number
   revokedAt?: number
+  /** 能力授权；缺省按 V1 兼容集合（只读任务工具）解释。 */
+  permissions?: WorkerCapability[]
+  /** 限定可访问项目；缺省跟随全局 allowedProjectIds。 */
+  projectIds?: string[]
+  /** 是否允许接管普通用户会话；默认 false，仅显式授权才可。 */
+  allowOrdinarySessions?: boolean
 }
 
 /** 接入日志仅保留本次监听期间的元数据。认证失败的请求不能归属到具体客户端。 */
@@ -153,6 +277,11 @@ export type WorkerAccessEvent =
         | 'WORKER_PROJECT_NOT_ALLOWED'
         | 'WORKER_DISABLED'
         | 'WORKER_BUSY'
+        | 'WORKER_PERMISSION_DENIED'
+        | 'WORKER_FORBIDDEN'
+        | 'WORKER_INTERACTION_INVALID'
+        | 'WORKER_CONFLICT'
+        | 'WORKER_TOOL_DISABLED'
     }
 
 export type WorkerAccessEntry = WorkerAccessEvent & { id: number; at: number }
@@ -172,6 +301,10 @@ export interface WorkerConfigSnapshot extends WorkerAccessSnapshot {
   address: string
   /** 服务启动失败原因。 */
   error?: string
+  /** MCP 服务版本与协议能力版本（设置页展示/诊断）。 */
+  version?: string
+  capabilitiesVersion?: string
+  toolCount?: number
   queue: {
     running: number
     queued: number
@@ -223,6 +356,21 @@ export interface WorkerAwaitingApproval {
   at: number
 }
 
+export interface WorkerTaskCheckpoint {
+  taskId: string
+  sessionId?: string
+  runId?: string
+  attempt: number
+  savedAt: number
+  /** 暂停前最近一轮的完成摘要（如有）。 */
+  summary?: string
+  changedFiles: string[]
+  /** 已完成的工具步骤数，用于核对恢复进度。 */
+  completedSteps: number
+  /** 恢复时追加给模型的上下文提示。 */
+  resumePrompt: string
+}
+
 export interface WorkerTask {
   id: string
   projectId: string
@@ -235,11 +383,110 @@ export interface WorkerTask {
   createdAt: number
   startedAt?: number
   finishedAt?: number
+  pausedAt?: number
+  /** 恢复请求时间：启动时据此把检查点续跑提示注入提示词。 */
+  resumeRequestedAt?: number
+  /** 任务创建来源：普通任务或会话续聊。 */
+  origin?: 'task' | 'session'
   /** 失败 / 中断 / 取消的可读原因。 */
   error?: string
   messages: WorkerMessage[]
   awaitingApproval?: WorkerAwaitingApproval
   result?: WorkerTaskResult
+  checkpoint?: WorkerTaskCheckpoint
+  /** 最近一次任务进度快照（控制端可上报或系统采集）。 */
+  progress?: Record<string, unknown>
+}
+
+/** 任务事件类型（统一事件总线，脱敏后对外暴露）。 */
+export const WORKER_EVENT_TYPES = [
+  'task.created',
+  'task.queued',
+  'task.started',
+  'task.pausing',
+  'task.paused',
+  'task.resumed',
+  'task.progress',
+  'task.finished',
+  'task.failed',
+  'task.cancelled',
+  'task.timeout',
+  'task.waiting_input',
+  'run.started',
+  'message.delta',
+  'tool.call',
+  'tool.result',
+  'command.output',
+  'command.end',
+  'file.change',
+  'plan.updated',
+  'interaction.requested',
+  'interaction.resolved',
+  'usage',
+  'run.retry',
+  'run.error',
+] as const
+export type WorkerEventType = (typeof WORKER_EVENT_TYPES)[number]
+
+export interface WorkerTaskEvent {
+  eventId: string
+  /** 同一任务内单调递增；客户端据此做增量与去重。 */
+  sequence: number
+  taskId: string | null
+  sessionId: string | null
+  runId: string | null
+  attempt: number | null
+  timestamp: number
+  type: WorkerEventType
+  payload: Record<string, unknown>
+}
+
+export interface WorkerEventPage {
+  taskId: string | null
+  events: WorkerTaskEvent[]
+  /** 下一次调用应传的游标（最后一条事件的 sequence）；无新事件时等于 after。 */
+  nextCursor: number
+  latestSequence: number
+  hasMore: boolean
+}
+
+/** 外部控制端可见的待处理交互（不含隐藏推理/内部提示词）。 */
+export interface WorkerPendingInteraction {
+  interactionId: string
+  taskId: string | null
+  sessionId: string
+  runId: string
+  attempt: number | null
+  kind: 'approval' | 'ask_user' | 'plan'
+  createdAt: number
+  expiresAt?: number
+  remainingMs?: number
+  payload: Record<string, unknown>
+}
+
+/** 控制端主动申请项目授权 / 撤销授权的待处理请求。 */
+export interface WorkerProjectRequest {
+  id: string
+  clientId: string
+  projectId: string
+  action: 'grant' | 'revoke'
+  reason?: string
+  status: 'pending' | 'approved' | 'rejected'
+  createdAt: number
+  decidedAt?: number
+}
+
+/** 敏感操作审计条目：不保存原始 Token / 密钥。 */
+export interface WorkerAuditEntry {
+  id: number
+  at: number
+  clientId: string | null
+  /** 工具名或内部动作名。 */
+  action: string
+  projectId?: string
+  target?: string
+  result: 'ok' | 'denied' | 'error'
+  detail?: string
 }
 
 /** 设置页 / IPC 校验与落库前的收窄。 */
@@ -271,7 +518,19 @@ export function sanitizeWorkerConfig(value: unknown): WorkerConfig {
     allowFileWrite: raw.allowFileWrite !== false,
     allowCommands: raw.allowCommands !== false,
     allowExternalMcp: raw.allowExternalMcp === true,
+    interactionPolicy: isWorkerInteractionPolicy(raw.interactionPolicy)
+      ? raw.interactionPolicy
+      : 'auto_skip',
+    allowDirectFileWrite: raw.allowDirectFileWrite === true,
+    allowDirectCommands: raw.allowDirectCommands === true,
   }
+}
+
+export function isWorkerInteractionPolicy(value: unknown): value is WorkerInteractionPolicy {
+  return (
+    typeof value === 'string' &&
+    (WORKER_INTERACTION_POLICIES as readonly string[]).includes(value)
+  )
 }
 
 export function validateWorkerConfig(config: WorkerConfig): string | null {
@@ -293,6 +552,7 @@ export function validateWorkerConfig(config: WorkerConfig): string | null {
     return '任务超时时间超出允许范围'
   }
   if (!isWorkerApprovalPolicy(config.approvalPolicy)) return '未知的执行审批策略'
+  if (!isWorkerInteractionPolicy(config.interactionPolicy)) return '未知的交互处理策略'
   return null
 }
 
@@ -342,6 +602,12 @@ export function validateWorkerTaskInput(input: unknown): string | null {
     ) {
       return 'timeoutSeconds 超出允许范围'
     }
+  }
+  if (raw.channelId !== undefined && (typeof raw.channelId !== 'string' || !raw.channelId.trim())) {
+    return 'channelId 应为非空字符串'
+  }
+  if (raw.modelId !== undefined && (typeof raw.modelId !== 'string' || !raw.modelId.trim())) {
+    return 'modelId 应为非空字符串'
   }
   return null
 }
@@ -434,11 +700,17 @@ export function buildWorkerSkillTemplate(context: WorkerSkillContext): string {
     '## 可用工具',
     '',
     '- `list_projects`：获取允许接管的项目（含 id / name / root）。',
-    '- `list_workers`：查看默认模型、并发上限、审批策略与队列长度。',
-    '- `create_task`：下发任务（`projectId`、`title`、`description`、可选 `acceptanceCriteria` / `model` / `priority` / `mode` / `timeoutSeconds`）。',
+    '- `list_workers` / `get_worker_capabilities`：查看默认模型、并发上限、审批策略、队列长度与本 Token 的能力边界。',
+    '- `create_task`：下发任务（`projectId`、`title`、`description`，可选 `acceptanceCriteria` / `channelId` / `modelId` / `priority` / `mode` / `timeoutSeconds` / `waitSeconds`）。',
     '- `list_tasks` / `get_task` / `get_task_result` / `get_changes`',
-    '- `send_message`：追加要求或要求返工（只针对任务）。',
-    '- `cancel_task` / `retry_task`',
+    '- `wait_task` / `watch_task` / `get_task_events` / `get_task_logs`：按 cursor 增量获取实时事件、工具调用、命令输出与文件变更。',
+    '- `send_message` / `continue_session`：对已有外部任务或会话追加要求，传 taskId/sessionId 和 content。丢失 ID 时先用 list_tasks / list_sessions 核对。',
+    '- `cancel_task` / `retry_task` / `pause_task` / `resume_task` / `get_task_checkpoint`',
+    '- `list_sessions` / `get_session` / `get_session_history` / `get_turn` / `get_session_messages`',
+    '- `list_pending_interactions` / `get_interaction` / `approve_action` / `reject_action` / `answer_question` / `approve_plan` / `reject_plan`',
+    '- `list_channels` / `list_models` / `get_model_info`',
+    '- 受控工具（需单独授权）：文件 `list_files` / `read_file` / `search_files` / `get_file_info` / `write_file` / `apply_patch` / `create_directory` / `move_file` / `delete_file`；命令 `execute_command` / `get_command_output` / `cancel_command`；Git `git_status` / `git_diff` / `git_log` / `git_show` / `git_list_branches` / `git_create_branch` / `git_switch_branch` / `git_stage` / `git_unstage` / `git_commit` / `git_restore` / `git_revert`。',
+    '- 管理类：`list_project_grants` / `request_project_access` / `request_project_revoke` / `get_project_info`；`list_plugins` / `get_plugin_info` / `enable_plugin` / `disable_plugin` / `list_plugin_permissions`；`list_skills` / `get_skill` / `enable_skill` / `disable_skill` / `set_session_skills`。',
     '',
     '## 标准流程',
     '',
@@ -446,20 +718,40 @@ export function buildWorkerSkillTemplate(context: WorkerSkillContext): string {
     '2. **拆分任务**：每个任务聚焦一个可独立验收的改动。`description` 写背景、目标文件/模块、约束与不要碰的范围；`acceptanceCriteria` 写可核对的验收点。',
     '   - 只读调研/评审用 `mode: "readonly"`（可并行）；会改文件的用默认 `write`。',
     '   - 同一项目的写任务天然串行，按依赖顺序下发；不同项目可并行。',
-    '3. **下发**：`create_task` 立即返回 `taskId`，不要阻塞等待。',
-    '4. **等待**：间隔 15–30 秒轮询 `get_task`。',
-    '   - `queued` / `running`：继续等；',
-    '   - `waiting_approval`：说明 Nioma 侧有高风险操作等待用户确认，提醒用户到 Nioma 处理，不要取消或反复催；',
+    '3. **下发**：`create_task` 默认等待 20 秒，保留 taskId。批量下发可设 waitSeconds=0。',
+    '4. **等待**：创建、追加、重试后，只要返回 nextCall，就在当前对话轮次立即按其参数调用 `wait_task`（或 `get_task_result`），重复至终态、暂停或需要交互。',
+    '   - `queued` / `running` / `resuming`：继续调用，不要只汇报已下发就结束；可同时用 `watch_task` / `get_task_events` 查看实时事件与增量输出；',
+    '   - `waiting_approval` / `waiting_input`：说明有高风险操作或提问等待处理；若本 Token 有 `interaction.approve` / `interaction.answer`，先用 `list_pending_interactions` 查看并按授权范围处理，否则提醒用户在 Nioma 处理；',
+    '   - `paused`：用 `get_task_checkpoint` 查看进度，需要继续时调用 `resume_task`；',
     '   - `completed` / `failed` / `cancelled` / `timeout` / `interrupted`：进入下一步。',
-    '5. **验收**：调用 `get_task_result` 查看 `summary`、`changedFiles`、`verification`；需要细节时调用 `get_changes` 对照 `acceptanceCriteria` 判断。',
+    '   - 单次等待超时不是任务执行超时；服务端等待结束后若任务未结束，返回结构化 nextCall 立即继续调用，不要重复创建任务。',
+    '5. **验收**：调用 `get_task_result` 读取 reply.text，若有 reply.nextOffset 则传 offset 和同一个 runId 继续读取。历史回复先用 get_task(includeHistory=true) 获取 runs，再按 runId 查询。查看 `summary`、`changedFiles`、`verification`；需要细节时调用 `get_changes` 对照 `acceptanceCriteria` 判断。',
     '6. **返工或收尾**：有问题用 `send_message` 给出具体修改要求（运行中排到下一轮，已结束会重新排队）；与任务无关的失败（超时、环境）可 `retry_task` 一次；全部通过后向用户汇报完成内容、改动文件、验证结果与遗留风险。',
+    '',
+    '## 能力边界',
+    '',
+    '- MCP 是请求-响应协议：服务端无法主动唤醒已经结束的对话。若需要持续跟进，必须在当前对话轮次内按 nextCall 循环等待；一旦结束对话，只能由用户再次触发查询。',
+    '- 长任务可在等待间隙输出阶段性进度，然后继续等待。',
+    '- 受控文件/命令/Git 工具默认关闭，且必须显式授予对应能力；未授权时如实说明能力未开放，不要绕过。',
     '',
     '## 注意',
     '',
     '- 任务描述里不要要求跳过权限或修改授权目录之外的路径，这类操作在 Nioma 侧会等待人工审批或被拒绝。',
     '- 不要在描述里粘贴大段代码；Nioma 能看到项目本身，只需要目标与约束。',
-    '- 不要无限等待：轮询数分钟没有进展时，把当前任务状态如实告诉用户。',
+    '- 长任务可报告进度，报告后继续等待，除非用户只要求下发或要求停止。',
     '',
+  ].join('\n')
+}
+
+/** 暂停恢复时的续跑提示：明确已完成进度与不要重复副作用。 */
+export function composeWorkerResumePrompt(checkpoint: WorkerTaskCheckpoint): string {
+  return [
+    '本任务从暂停检查点恢复执行（不是取消后重试）：',
+    checkpoint.summary ? `暂停前进度：${checkpoint.summary}` : '暂停前尚未产生最终摘要。',
+    checkpoint.changedFiles.length
+      ? `保留的已变更文件：${checkpoint.changedFiles.join('、')}。不要重复执行已经成功的写入/命令副作用。`
+      : '不要重复执行已经成功的副作用操作。',
+    '请从当前进度继续完成未完成的工作，并在结束时给出完整交付摘要。',
   ].join('\n')
 }
 
@@ -471,7 +763,9 @@ export function buildWorkerAgentsSnippet(context: WorkerSkillContext): string {
     `- 所有 Nioma 操作只通过 MCP 服务（${context.address}）的工具完成。`,
     '- 禁止用 shell、AppleScript、界面自动化或直接读写 Nioma 配置目录来操作 Nioma 应用。',
     '- “在 Nioma 里新建会话并发送内容”等价于 `create_task`：description 写内容，会话由 Nioma 创建。',
-    '- 下发任务后按 get_task 轮询，完成后用 get_task_result 验收，再决定返工或收尾。',
+    '- 创建、追加、重试后如有 nextCall，在当前轮持续调用 wait_task（或 get_task_result）直到终态、暂停或待审批，再验收或提示用户。',
+    '- 单次等待超时不是任务失败；不要重复下发同一任务。MCP 不能主动唤醒已结束的对话，持续跟进必须在当前轮完成。',
+    '- 只使用工具列表中明确开放的工具；受控文件/命令/Git 能力默认关闭。',
     '',
   ].join('\n')
 }
