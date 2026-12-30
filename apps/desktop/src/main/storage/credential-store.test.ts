@@ -101,8 +101,8 @@ function protectionWithDecrypt(
 ): TestProtection {
   return {
     adapter: {
-      isEncryptionAvailable: () => protection.adapter.isEncryptionAvailable(),
-      encryptString: (plain) => protection.adapter.encryptString(plain),
+      isEncryptionAvailable: () => protection.adapter.isEncryptionAvailable!(),
+      encryptString: (plain) => protection.adapter.encryptString!(plain),
       decryptString: (blob) => decrypt(blob),
       getSelectedStorageBackend: () => protection.adapter.getSelectedStorageBackend?.() ?? 'gnome_libsecret',
     },
@@ -171,7 +171,7 @@ const MIGRATION_FILE = 'secrets.migration.json'
 /** 从注册表取出真实凭据数据密钥（仅测试用于构造可解密的篡改条目）。 */
 function credentialDataKey(dir: string, protection: TestProtection): Buffer {
   const entry = registryKeys(dir).credentials!
-  const raw = protection.adapter.decryptString(Buffer.from(entry.wrappedKey as string, 'base64'))
+  const raw = protection.adapter.decryptString!(Buffer.from(entry.wrappedKey as string, 'base64'))
   return Buffer.from(raw, 'base64')
 }
 
@@ -293,7 +293,7 @@ describe('CredentialStore', () => {
     expect(typeof keyEntry.createdAt).toBe('number')
 
     // 只持久化系统保护后的密钥；原始 32 字节密钥不落盘。
-    const rawDataKeyBase64 = protection.adapter.decryptString(
+    const rawDataKeyBase64 = protection.adapter.decryptString!(
       Buffer.from(keyEntry.wrappedKey as string, 'base64'),
     )
     expect(rawDataKeyBase64).not.toBe(keyEntry.wrappedKey)
@@ -852,7 +852,7 @@ describe('CredentialStore', () => {
 
     const stagedKey = randomBytes(32)
     const stagedKeyId = 'staged-key-id'
-    const wrapped = protection.adapter.encryptString(stagedKey.toString('base64')).toString('base64')
+    const wrapped = protection.adapter.encryptString!(stagedKey.toString('base64')).toString('base64')
     writeFileSync(
       join(dir, CREDENTIAL_KEY_REGISTRY_FILE),
       JSON.stringify({
@@ -1042,7 +1042,7 @@ describe('CredentialStore', () => {
       let decryptFails = true
       const faulty = protectionWithDecrypt(protection, (blob) => {
         if (decryptFails) throw new Error('keychain locked')
-        return protection.adapter.decryptString(blob)
+        return protection.adapter.decryptString!(blob)
       })
       writeLegacy(dir, { 'ch-1': 'sk-legacy-1', 'ch-2': 'sk-legacy-2' })
       const legacyBefore = snapshotFiles(dir, [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE])
@@ -1126,7 +1126,7 @@ describe('CredentialStore', () => {
       let wrongKey = true
       const faulty = protectionWithDecrypt(protection, (blob) => {
         if (wrongKey) return randomBytes(32).toString('base64')
-        return protection.adapter.decryptString(blob)
+        return protection.adapter.decryptString!(blob)
       })
       writeLegacy(dir, { 'ch-1': 'sk-legacy' })
       const legacyBefore = snapshotFiles(dir, [LEGACY_MASTER_KEY_FILE, LEGACY_SECRETS_FILE])
@@ -1353,7 +1353,7 @@ describe('CredentialStore', () => {
       let wrongKey = true
       const faulty = protectionWithDecrypt(protection, (blob) => {
         if (wrongKey) return randomBytes(32).toString('base64')
-        return protection.adapter.decryptString(blob)
+        return protection.adapter.decryptString!(blob)
       })
       const store = storeAt(dir, faulty)
       expectState(store.getStatus(), 'fresh')

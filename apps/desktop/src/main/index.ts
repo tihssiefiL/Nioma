@@ -150,7 +150,10 @@ import { AnalysisBudgetStore } from './services/analysis-budget-store'
 import { resolveWindowPosition } from './services/window-placement'
 import { applyWindowState, readWindowState } from './services/window-state'
 import { CredentialStore } from './storage/credential-store'
-import { electronSafeStorage } from './storage/electron-safe-storage'
+import {
+  electronSafeStorage,
+  initializeElectronSafeStorage,
+} from './storage/electron-safe-storage'
 import { webSearch } from './services/web-search'
 import { PageSessionService } from './services/page-session'
 import { installPageProtocol, registerPageScheme } from './services/page-protocol'
@@ -466,10 +469,13 @@ function createWindow(): BrowserWindow {
   return win
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   // 第二实例（未取得按数据目录隔离的单实例锁）不进入初始化：
   // 不创建 CredentialStore / 数据库 / 后台服务，不执行任何数据写入。
   if (!gotSingleInstanceLock) return
+  // Electron 45 safeStorage：在主进程启动阶段异步初始化并缓存可用性/后端，
+  // 后续同步探测只读取缓存，绝不再调用已弃用的同步 safeStorage API。
+  await initializeElectronSafeStorage()
   // M9 第十八轮：有限加密存储实验接入，默认关闭。只有显式隔离测试环境才启用；
   // 普通用户/正式安装仍使用既有明文项目存储与会话日志，不迁移任何现有数据。
   // 先于界面偏好解析：隔离实验模式下 ui.json（含草稿）也走统一加密存储。
@@ -551,6 +557,8 @@ app.whenReady().then(() => {
   rebuildMenu()
 
   const secretStore = new CredentialStore({ protection: electronSafeStorage })
+  // 异步解包/首次生成凭据密钥并预热缓存；后续同步读写复用已解开的密钥。
+  await secretStore.initialize()
   const channelService = new ChannelService(secretStore)
   const projectStore =
     useEncryptedStorage && encryptionExperiment.projectStoreFactory

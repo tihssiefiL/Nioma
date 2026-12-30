@@ -1,5 +1,10 @@
 import type { SafeStorageAdapter } from '../credential-store'
-import { probeSafeStorageProtection } from '../credential-store'
+import {
+  decryptStringCachedWithProtection,
+  decryptStringWithProtection,
+  encryptStringWithProtection,
+  probeSafeStorageProtection,
+} from '../credential-store'
 import { FileKeyProvider, KeyError, type DataKey, type SystemKeyring } from './key-provider.ts'
 
 /**
@@ -152,45 +157,58 @@ export class SafeStorageSystemKeyring implements SystemKeyring {
     }
   }
 
-  wrap(plain: Buffer, context: string): Buffer {
-    this.assertAvailable('包装')
+  private encodePayload(plain: Buffer, context: string): string {
     this.validateContext(context)
-    const payload = JSON.stringify({
+    return JSON.stringify({
       v: SAFE_STORAGE_WRAP_VERSION,
       context,
       key: plain.toString('base64'),
     })
-    let encrypted: Buffer
-    try {
-      encrypted = this.protection.encryptString(payload)
-    } catch (error) {
-      const text = error instanceof Error ? error.message : String(error)
-      if (/denied|cancel|拒绝|取消/i.test(text)) {
-        throw new KeyError('KEY_DENIED', '系统安全存储授权被拒绝，未写入新密钥')
-      }
-      throw new KeyError('KEY_UNAVAILABLE', '系统安全存储暂时不可用，未写入新密钥')
-    }
+  }
+
+  private wrapEncrypted(encrypted: Buffer): Buffer {
     if (!Buffer.isBuffer(encrypted) || encrypted.length === 0) {
       throw new KeyError('KEY_UNAVAILABLE', '系统安全存储返回了无效的包装结果')
     }
     return Buffer.concat([Buffer.from([SAFE_STORAGE_WRAP_VERSION]), encrypted])
   }
 
-  unwrap(wrapped: Buffer, context: string): Buffer {
-    this.assertAvailable('解开')
-    this.validateContext(context)
-    if (wrapped.length < 2 || wrapped[0] !== SAFE_STORAGE_WRAP_VERSION) {
-      throw new KeyError('KEY_CORRUPT', '系统包装后的密钥格式无效')
+  private wrapError(error: unknown): KeyError {
+    const text = error instanceof Error ? error.message : String(error)
+    if (/denied|cancel|拒绝|取消/i.test(text)) {
+      return new KeyError('KEY_DENIED', '系统安全存储授权被拒绝，未写入新密钥')
     }
-    let payload: string
+    return new KeyError('KEY_UNAVAILABLE', '系统安全存储暂时不可用，未写入新密钥')
+  }
+
+  /** 同步兼容入口：仅支持已预热缓存/同步测试适配器；Electron 生产路径使用 wrapAsync。 */
+  wrap(plain: Buffer, context: string): Buffer {
+    this.assertAvailable('包装')
+    const payload = this.encodePayload(plain, context)
+    if (typeof this.protection.encryptString !== 'function') {
+      throw new KeyError('KEY_UNAVAILABLE', '系统安全存储需使用异步接口包装密钥')
+    }
     try {
-      payload = this.protection.decryptString(wrapped.subarray(1))
-    } catch {
-      throw new KeyError(
-        'KEY_MISMATCH',
-        '系统安全存储无法解开该密钥（系统账户、设备或访问授权不匹配）',
-      )
+      return this.wrapEncrypted(this.protection.encryptString(payload))
+    } catch (error) {
+      if (error instanceof KeyError) throw error
+      throw this.wrapError(error)
     }
+  }
+
+  /** Electron 45 异步加密包装（encryptStringAsync）。 */
+  async wrapAsync(plain: Buffer, context: string): Promise<Buffer> {
+    this.assertAvailable('包装')
+    const payload = this.encodePayload(plain, context)
+    try {
+      return this.wrapEncrypted(await encryptStringWithProtection(this.protection, payload))
+    } catch (error) {
+      if (error instanceof KeyError) throw error
+      throw this.wrapError(error)
+    }
+  }
+
+  private decodePayload(payload: string, context: string): Buffer {
     let parsed: unknown
     try {
       parsed = JSON.parse(payload)
@@ -214,6 +232,56 @@ export class SafeStorageSystemKeyring implements SystemKeyring {
       throw new KeyError('KEY_CORRUPT', '系统包装后的密钥为空')
     }
     return key
+  }
+
+  private assertWrappedHeader(wrapped: Buffer): void {
+    if (wrapped.length < 2 || wrapped[0] !== SAFE_STORAGE_WRAP_VERSION) {
+      throw new KeyError('KEY_CORRUPT', '系统包装后的密钥格式无效')
+    }
+  }
+
+  /** 同步兼容入口：只读取已预热缓存/同步测试适配器；Electron 生产路径使用 unwrapAsync。 */
+  unwrap(wrapped: Buffer, context: string): Buffer {
+    this.assertAvailable('解开')
+    this.validateContext(context)
+    this.assertWrappedHeader(wrapped)
+    if (
+      typeof this.protection.decryptStringCached !== 'function' &&
+      typeof this.protection.decryptString !== 'function'
+    ) {
+      throw new KeyError('KEY_MISMATCH', '系统安全存储尚未完成异步初始化，无法解开密钥')
+    }
+    let payload: string
+    try {
+      payload = decryptStringCachedWithProtection(this.protection, wrapped.subarray(1))
+    } catch {
+      throw new KeyError(
+        'KEY_MISMATCH',
+        '系统安全存储无法解开该密钥（系统账户、设备或访问授权不匹配）',
+      )
+    }
+    return this.decodePayload(payload, context)
+  }
+
+  /** Electron 45 异步解密（decryptStringAsync，处理 result/shouldReEncrypt）。 */
+  async unwrapAsync(wrapped: Buffer, context: string): Promise<Buffer> {
+    this.assertAvailable('解开')
+    this.validateContext(context)
+    this.assertWrappedHeader(wrapped)
+    let payload: string
+    try {
+      const decrypted = await decryptStringWithProtection(
+        this.protection,
+        wrapped.subarray(1),
+      )
+      payload = decrypted.result
+    } catch {
+      throw new KeyError(
+        'KEY_MISMATCH',
+        '系统安全存储无法解开该密钥（系统账户、设备或访问授权不匹配）',
+      )
+    }
+    return this.decodePayload(payload, context)
   }
 }
 

@@ -11,7 +11,7 @@ import type { CredentialStore } from '../storage/credential-store'
  */
 export function registerCredentialIpc(store: CredentialStore): void {
   ipcMain.handle(CREDENTIALS_IPC.STATUS, (): CredentialProtectionStatus => store.getStatus())
-  ipcMain.handle(CREDENTIALS_IPC.RETRY, (): CredentialProtectionStatus => store.retry())
+  ipcMain.handle(CREDENTIALS_IPC.RETRY, (): Promise<CredentialProtectionStatus> => store.retryAsync())
   store.subscribe((status) => {
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) win.webContents.send(CREDENTIALS_IPC.CHANGED, status)

@@ -426,7 +426,7 @@ export class SearchIndexService {
    * 遇到这些情况只会标记 unavailable 并保留原文件。
    */
   async rebuild(): Promise<void> {
-    const availability = this.keyStore.availability()
+    const availability = await this.keyStore.availabilityAsync({ refresh: true })
     if (!availability.available) {
       this.setState({
         state: 'unavailable',
@@ -435,7 +435,7 @@ export class SearchIndexService {
       })
       throw new Error(describeError('INDEX_REBUILD_FAILED', '系统保护不可用'))
     }
-    const rotated = this.keyStore.create()
+    const rotated = await this.keyStore.createAsync()
     if (!rotated.ok) {
       this.setState({
         state: 'unavailable',
@@ -499,7 +499,10 @@ export class SearchIndexService {
   // --------------------------------------------------------- worker logic
 
   private async launchWorker(): Promise<boolean> {
-    const availability = this.keyStore.availability()
+    const asyncProtection = this.keyStore.supportsAsyncProtection()
+    const availability = asyncProtection
+      ? await this.keyStore.availabilityAsync()
+      : this.keyStore.availability()
     if (!availability.available) {
       this.setState({
         state: 'unavailable',
@@ -508,7 +511,9 @@ export class SearchIndexService {
       })
       return false
     }
-    const loaded = this.keyStore.load()
+    const loaded = asyncProtection
+      ? await this.keyStore.loadAsync()
+      : this.keyStore.load()
     let material: SearchIndexKeyMaterial
     if (loaded.status === 'ok') {
       material = { key: loaded.key, keyId: loaded.keyId, keyVersion: loaded.keyVersion }
@@ -522,7 +527,9 @@ export class SearchIndexService {
         })
         return false
       }
-      const created = this.keyStore.create()
+      const created = asyncProtection
+        ? await this.keyStore.createAsync()
+        : this.keyStore.create()
       if (!created.ok) {
         this.setState({
           state: 'unavailable',
@@ -759,7 +766,7 @@ export class SearchIndexService {
 
   private async restartWorker(): Promise<void> {
     if (!this.active) return
-    const availability = this.keyStore.availability()
+    const availability = await this.keyStore.availabilityAsync()
     if (!availability.available) {
       this.setState({
         state: 'unavailable',
@@ -768,7 +775,7 @@ export class SearchIndexService {
       })
       return
     }
-    const loaded = this.keyStore.load()
+    const loaded = await this.keyStore.loadAsync()
     if (loaded.status !== 'ok') {
       this.setState({
         state: 'unavailable',

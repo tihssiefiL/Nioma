@@ -26,7 +26,7 @@ app.setPath('userData', path.join(tmp, 'userData'))
 app.setPath('appData', path.join(tmp, 'appData'))
 app.setName('NiomaKeyringVerifyIsolated')
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   const result = {
     runtime: 'electron',
     electronVersion: process.versions.electron,
@@ -35,7 +35,7 @@ app.whenReady().then(() => {
     generatedAt: new Date().toISOString(),
   }
   try {
-    result.available = safeStorage.isEncryptionAvailable()
+    result.available = await safeStorage.isAsyncEncryptionAvailable()
     result.backend =
       typeof safeStorage.getSelectedStorageBackend === 'function'
         ? safeStorage.getSelectedStorageBackend()
@@ -45,10 +45,13 @@ app.whenReady().then(() => {
       result.error = '系统安全存储不可用'
     } else {
       const synthetic = require('node:crypto').randomBytes(32).toString('base64')
-      const wrapped = safeStorage.encryptString(synthetic)
+      const wrapped = await safeStorage.encryptStringAsync(synthetic)
       result.wrappedBytes = wrapped.length
       result.ciphertextContainsPlaintext = wrapped.toString('utf8').includes(synthetic)
-      const unwrapped = safeStorage.decryptString(wrapped)
+      const decrypted = await safeStorage.decryptStringAsync(wrapped)
+      const unwrapped = typeof decrypted === 'string' ? decrypted : decrypted && decrypted.result
+      result.shouldReEncrypt =
+        typeof decrypted === 'object' && decrypted ? Boolean(decrypted.shouldReEncrypt) : false
       result.roundTrip = unwrapped === synthetic
       result.ok = result.roundTrip && !result.ciphertextContainsPlaintext
     }

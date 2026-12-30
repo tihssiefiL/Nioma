@@ -47,14 +47,35 @@ const SESSION_ONLY_HINT =
   '新填写的凭据仅本次会话有效，不会写入磁盘，恢复后也不会自动保存，也不会覆盖已保存的凭据；如需持久保存请重新填写。'
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 
+/** Electron 45 async safeStorage decrypt 返回值（result / shouldReEncrypt）。 */
+export interface SafeStorageDecryptResult {
+  result: string
+  shouldReEncrypt: boolean
+}
+
 /**
- * Electron safeStorage 的最小适配面。凭据存储不直接 import electron，
+ * Electron 45 safeStorage 适配面。凭据存储不直接 import electron，
  * 便于单测注入可控的系统保护（可用性、锁定、不同系统密钥）。
+ *
+ * 生产实现（electron-safe-storage.ts）只调用 Electron 异步 API：
+ * isAsyncEncryptionAvailable / encryptStringAsync / decryptStringAsync。
+ * 下方的同步成员仅作为「已预热内存缓存 / 测试同步适配器」兼容面，
+ * 绝不允许在 Electron 实现中回退到已弃用的同步 safeStorage API。
  */
 export interface SafeStorageAdapter {
-  isEncryptionAvailable(): boolean
-  encryptString(plainText: string): Buffer
-  decryptString(encrypted: Buffer): string
+  isAsyncEncryptionAvailable?(): Promise<boolean>
+  encryptStringAsync?(plainText: string): Promise<Buffer>
+  decryptStringAsync?(encrypted: Buffer): Promise<SafeStorageDecryptResult | string>
+  /** 可选：强制重新探测系统保护可用性并更新内存缓存。 */
+  refreshAsync?(): Promise<SafeStorageProbe>
+  /** Electron 生产适配器：读取启动时异步预热的内存探测缓存。 */
+  getCachedProbe?(): SafeStorageProbe
+  /** Electron 生产适配器：仅从已预热解密缓存读取，不调用任何同步系统 API。 */
+  decryptStringCached?(encrypted: Buffer): string
+  /** 可选：同步测试适配器实现（仅测试注入；Electron 生产实现不提供）。 */
+  isEncryptionAvailable?(): boolean
+  encryptString?(plainText: string): Buffer
+  decryptString?(encrypted: Buffer): string
   /** Linux 上显式检查 backend；basic_text 视为系统保护不可用。 */
   getSelectedStorageBackend?(): string
 }
@@ -65,49 +86,186 @@ export interface SafeStorageProbe {
   backend: string
 }
 
+function backendForPlatform(
+  protection: SafeStorageAdapter,
+  platform: NodeJS.Platform,
+): string {
+  if (platform === 'darwin') return 'keychain'
+  if (platform === 'win32') return 'dpapi'
+  if (platform === 'linux') {
+    try {
+      return typeof protection.getSelectedStorageBackend === 'function'
+        ? protection.getSelectedStorageBackend()
+        : 'unknown'
+    } catch {
+      return 'unknown'
+    }
+  }
+  return 'safeStorage'
+}
+
+function applyLinuxBackendCheck(
+  available: boolean,
+  backend: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (!available || platform !== 'linux') return available
+  // Linux 只有真实钥匙环才算系统保护；basic_text / unknown 一律视为不可用。
+  return (
+    backend === 'gnome_libsecret' ||
+    backend === 'kwallet' ||
+    backend === 'kwallet5' ||
+    backend === 'kwallet6'
+  )
+}
+
 /**
- * 探测 Electron safeStorage 的系统保护可用性。
+ * 探测 Electron safeStorage 的系统保护可用性（同步缓存 / 测试适配器）。
  *
  * CredentialStore 与搜索索引密钥存储共用同一判定（Linux 上只有真实密钥环
  * 才算可用，basic_text / unknown 一律视为不可用），避免两处口径漂移。
+ * 生产 Electron 适配器必须先通过 initialize()/refreshAsync() 异步预热缓存。
  */
 export function probeSafeStorageProtection(
   protection: SafeStorageAdapter,
   platform: NodeJS.Platform = process.platform,
 ): SafeStorageProbe {
-  let backend = 'unknown'
-  if (platform === 'darwin') {
-    backend = 'keychain'
-  } else if (platform === 'win32') {
-    backend = 'dpapi'
-  } else if (platform === 'linux') {
-    try {
-      backend =
-        typeof protection.getSelectedStorageBackend === 'function'
-          ? protection.getSelectedStorageBackend()
-          : 'unknown'
-    } catch {
-      backend = 'unknown'
-    }
-  } else {
-    backend = 'safeStorage'
-  }
-
+  const backend = backendForPlatform(protection, platform)
   let available = false
   try {
-    available = protection.isEncryptionAvailable()
+    if (typeof protection.getCachedProbe === 'function') {
+      const cached = protection.getCachedProbe()
+      available = cached.available
+    } else if (typeof protection.isEncryptionAvailable === 'function') {
+      available = protection.isEncryptionAvailable()
+    }
   } catch {
     available = false
   }
-  if (available && platform === 'linux') {
-    // Linux 只有真实钥匙环才算系统保护；basic_text / unknown 一律视为不可用。
-    available =
-      backend === 'gnome_libsecret' ||
-      backend === 'kwallet' ||
-      backend === 'kwallet5' ||
-      backend === 'kwallet6'
+  return { available: applyLinuxBackendCheck(available, backend, platform), backend }
+}
+
+/**
+ * 异步探测 Electron 45 safeStorage 可用性（优先走 isAsyncEncryptionAvailable）。
+ * options.refresh=true 时要求适配器重新探测（用于解锁后重试）。
+ */
+export async function probeSafeStorageProtectionAsync(
+  protection: SafeStorageAdapter,
+  platform: NodeJS.Platform = process.platform,
+  options: { refresh?: boolean } = {},
+): Promise<SafeStorageProbe> {
+  if (options.refresh && typeof protection.refreshAsync === 'function') {
+    try {
+      const refreshed = await protection.refreshAsync()
+      const backend = refreshed.backend || backendForPlatform(protection, platform)
+      return {
+        available: applyLinuxBackendCheck(refreshed.available, backend, platform),
+        backend,
+      }
+    } catch {
+      // 刷新失败按不可用处理，保留原数据等待下一次重试。
+    }
   }
-  return { available, backend }
+  const backend = backendForPlatform(protection, platform)
+  let available = false
+  try {
+    if (typeof protection.isAsyncEncryptionAvailable === 'function') {
+      available = await protection.isAsyncEncryptionAvailable()
+    } else if (typeof protection.isEncryptionAvailable === 'function') {
+      available = protection.isEncryptionAvailable()
+    }
+  } catch {
+    available = false
+  }
+  return { available: applyLinuxBackendCheck(available, backend, platform), backend }
+}
+
+/** 使用适配器的异步接口加密；仅在明确注入同步测试适配器时回退同步方法。 */
+export async function encryptStringWithProtection(
+  protection: SafeStorageAdapter,
+  plainText: string,
+): Promise<Buffer> {
+  if (typeof protection.encryptStringAsync === 'function') {
+    const encrypted = await protection.encryptStringAsync(plainText)
+    if (!Buffer.isBuffer(encrypted) || encrypted.length === 0) {
+      throw new Error('系统保护返回了无效的加密结果')
+    }
+    return encrypted
+  }
+  if (typeof protection.encryptString === 'function') {
+    return protection.encryptString(plainText)
+  }
+  throw new Error('系统保护适配器不支持加密')
+}
+
+/**
+ * 使用适配器的异步接口解密，并正确处理 Electron 45 的
+ * `{ result, shouldReEncrypt }` 返回：shouldReEncrypt=true 时再读取一次结果，
+ * 并重新加密得到可回写磁盘的新密文（保持原有磁盘格式）。
+ */
+export async function decryptStringWithProtection(
+  protection: SafeStorageAdapter,
+  encrypted: Buffer,
+): Promise<{ result: string; shouldReEncrypt: boolean; reEncrypted?: Buffer }> {
+  if (typeof protection.decryptStringAsync === 'function') {
+    const raw = await protection.decryptStringAsync(encrypted)
+    if (typeof raw === 'string') {
+      return { result: raw, shouldReEncrypt: false }
+    }
+    if (!raw || typeof raw.result !== 'string') {
+      throw new Error('系统保护返回了无效的解密结果')
+    }
+    let result = raw.result
+    let shouldReEncrypt = raw.shouldReEncrypt === true
+    if (shouldReEncrypt) {
+      // Electron 文档：shouldReEncrypt=true 时再次调用 decryptStringAsync 获取新结果。
+      try {
+        const again = await protection.decryptStringAsync(encrypted)
+        if (typeof again === 'string') {
+          if (again.length > 0) result = again
+          shouldReEncrypt = false
+        } else if (again && typeof again.result === 'string') {
+          if (again.result.length > 0) result = again.result
+          shouldReEncrypt = again.shouldReEncrypt === true
+        }
+      } catch {
+        // 再次读取失败不影响已解出的明文；仍按需要重新加密。
+      }
+      let reEncrypted: Buffer | undefined
+      try {
+        reEncrypted = await encryptStringWithProtection(protection, result)
+      } catch {
+        // 重新加密失败不丢失原密文：由调用方保留旧密文等待下次重试。
+      }
+      return {
+        result,
+        shouldReEncrypt: true,
+        ...(reEncrypted ? { reEncrypted } : {}),
+      }
+    }
+    return { result, shouldReEncrypt }
+  }
+  if (typeof protection.decryptStringCached === 'function') {
+    return { result: protection.decryptStringCached(encrypted), shouldReEncrypt: false }
+  }
+  if (typeof protection.decryptString === 'function') {
+    return { result: protection.decryptString(encrypted), shouldReEncrypt: false }
+  }
+  throw new Error('系统保护适配器不支持解密')
+}
+
+/** 同步读取已预热缓存/测试适配器解密的兼容入口。 */
+export function decryptStringCachedWithProtection(
+  protection: SafeStorageAdapter,
+  encrypted: Buffer,
+): string {
+  if (typeof protection.decryptStringCached === 'function') {
+    return protection.decryptStringCached(encrypted)
+  }
+  if (typeof protection.decryptString === 'function') {
+    return protection.decryptString(encrypted)
+  }
+  throw new Error('系统保护尚未完成异步初始化，无法同步解密')
 }
 
 /** 凭据存储写入的文件；测试钩子与错误提示用同一套名称。 */
@@ -133,6 +291,25 @@ export interface CredentialStoreOptions {
   now?: () => number
   randomId?: () => string
   hooks?: CredentialStoreHooks
+}
+
+const credentialDirLocks = new Map<string, Promise<void>>()
+
+/** 同一配置目录的异步初始化/密钥创建串行化，避免并发实例重复生成凭据密钥。 */
+async function withCredentialDirLock<T>(dir: string, run: () => Promise<T>): Promise<T> {
+  const previous = credentialDirLocks.get(dir) ?? Promise.resolve()
+  let release!: () => void
+  const current = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  credentialDirLocks.set(dir, current)
+  await previous
+  try {
+    return await run()
+  } finally {
+    release()
+    if (credentialDirLocks.get(dir) === current) credentialDirLocks.delete(dir)
+  }
 }
 
 class KeyUnavailableError extends Error {}
@@ -586,6 +763,9 @@ export class CredentialStore implements SecretStore {
   private entries: Record<string, string> = {}
   private migrating = false
   private sessionValues = new Map<string, string>()
+  /** 异步初始化阶段已解开的包装密钥缓存（entry.wrappedKey -> 明文 base64）。 */
+  private readonly decryptedWrapped = new Map<string, string>()
+  private initPromise: Promise<CredentialProtectionStatus> | null = null
   private readonly listeners = new Set<(status: CredentialProtectionStatus) => void>()
 
   constructor(options: CredentialStoreOptions) {
@@ -597,6 +777,128 @@ export class CredentialStore implements SecretStore {
     this.hooks = options.hooks ?? {}
     this.reload()
     this.lastEmitted = JSON.stringify(this.status)
+  }
+
+  /**
+   * 主进程启动时异步初始化：探测系统保护（Electron 异步 API）、异步解开已有
+   * 包装密钥（处理 shouldReEncrypt）或在首次初始化时异步生成密钥，然后复用
+   * 内存中的密钥执行同步读取逻辑。并发调用共享同一个初始化 Promise。
+   */
+  async initialize(): Promise<CredentialProtectionStatus> {
+    if (!this.initPromise) this.initPromise = this.initializeInternal()
+    return this.initPromise
+  }
+
+  private async initializeInternal(): Promise<CredentialProtectionStatus> {
+    const probe = await this.probeProtectionAsync()
+    try {
+      await this.warmOrCreateCredentialKey(probe)
+      this.reload(probe)
+    } catch (error) {
+      this.handleLoadError(error, probe, {
+        activeVersion: this.activeVersionOnDisk(),
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    }
+    this.emitIfChanged()
+    return this.getStatus()
+  }
+
+  /** 异步重试：强制重新探测系统保护、刷新解密缓存并保留/恢复原有数据。 */
+  async retryAsync(): Promise<CredentialProtectionStatus> {
+    const probe = await this.probeProtectionAsync({ refresh: true })
+    try {
+      await this.warmOrCreateCredentialKey(probe)
+      this.reload(probe)
+    } catch (error) {
+      this.handleLoadError(error, probe, {
+        activeVersion: this.activeVersionOnDisk(),
+        legacyBackup: this.hasLegacyFiles(),
+      })
+    }
+    this.emitIfChanged()
+    return this.getStatus()
+  }
+
+  private async warmOrCreateCredentialKey(probe: SafeStorageProbe): Promise<void> {
+    if (!probe.available) return
+    await withCredentialDirLock(this.dir, async () => {
+      const registry = this.readKeyRegistry()
+      const entry = registry ? this.readCredentialEntry(registry) : null
+      if (entry) {
+        let wrapped: Buffer
+        try {
+          wrapped = decodeBase64(entry.wrappedKey, false)
+        } catch {
+          return
+        }
+        try {
+          const decrypted = await decryptStringWithProtection(this.protection, wrapped)
+          this.decryptedWrapped.set(entry.wrappedKey, decrypted.result)
+          if (decrypted.shouldReEncrypt && decrypted.reEncrypted) {
+            const nextWrapped = decrypted.reEncrypted.toString('base64')
+            this.decryptedWrapped.set(nextWrapped, decrypted.result)
+            const nextRegistry: KeyRegistry = {
+              version: 1,
+              keys: {
+                ...(registry?.keys ?? {}),
+                [DATA_KEY_PURPOSE]: { ...entry, wrappedKey: nextWrapped },
+              },
+            }
+            try {
+              this.writeRegistry(nextRegistry)
+            } catch {
+              // 回写新密文失败不阻塞启动：旧密文与缓存明文仍可用于本次会话。
+            }
+          }
+        } catch {
+          // 系统保护暂时锁定/解密失败：保留原密文，reload 会进入不可用状态允许重试。
+        }
+        return
+      }
+
+      // 没有 credentials 条目：只在新库（首次初始化）或合法旧版迁移时创建密钥；
+      // 指针/数据/迁移状态已存在但密钥缺失时绝不自动生成替代密钥。
+      const pointerExists = existsSync(join(this.dir, CREDENTIAL_POINTER_FILE))
+      const dataExists = existsSync(join(this.dir, CREDENTIAL_DATA_FILE))
+      const migration = this.readMigrationState()
+      const legacy = this.hasLegacyFiles()
+      if (pointerExists || dataExists || migration.status !== 'missing') return
+      if (legacy) {
+        try {
+          this.readLegacyPlaintext()
+        } catch {
+          return
+        }
+      }
+      await this.createCredentialKeyAsync(registry)
+    })
+  }
+
+  private async createCredentialKeyAsync(registry: KeyRegistry | null): Promise<void> {
+    const key = randomBytes(KEY_BYTES)
+    let wrapped: Buffer
+    try {
+      wrapped = await encryptStringWithProtection(this.protection, key.toString('base64'))
+    } catch {
+      throw new KeyUnavailableError('系统保护无法包装新密钥（钥匙串可能已锁定）')
+    }
+    const wrappedKey = wrapped.toString('base64')
+    const entry: StoredCredentialKey = {
+      purpose: DATA_KEY_PURPOSE,
+      keyId: this.randomId(),
+      keyVersion: DATA_KEY_VERSION,
+      algorithm: 'aes-256-gcm',
+      protection: 'safeStorage',
+      wrappedKey,
+      createdAt: this.now(),
+    }
+    const nextRegistry: KeyRegistry = {
+      version: 1,
+      keys: { ...(registry?.keys ?? {}), [DATA_KEY_PURPOSE]: entry },
+    }
+    this.writeRegistry(nextRegistry)
+    this.decryptedWrapped.set(wrappedKey, key.toString('base64'))
   }
 
   getStatus(): CredentialProtectionStatus {
@@ -740,6 +1042,10 @@ export class CredentialStore implements SecretStore {
 
   private probeProtection(): { available: boolean; backend: string } {
     return probeSafeStorageProtection(this.protection, this.platform)
+  }
+
+  private probeProtectionAsync(options: { refresh?: boolean } = {}): Promise<SafeStorageProbe> {
+    return probeSafeStorageProtectionAsync(this.protection, this.platform, options)
   }
 
   // ------------------------------------------------------------------ status
@@ -912,13 +1218,12 @@ export class CredentialStore implements SecretStore {
     return { keyId: this.keyId, keyVersion: this.keyVersion }
   }
 
-  private reload(): void {
+  private reload(probe: SafeStorageProbe = this.probeProtection()): void {
     this.key = null
     this.keyId = null
     this.keyVersion = null
     this.entries = {}
 
-    const probe = this.probeProtection()
     const pointerPath = join(this.dir, CREDENTIAL_POINTER_FILE)
     const dataPath = join(this.dir, CREDENTIAL_DATA_FILE)
     const pointerExists = existsSync(pointerPath)
@@ -1181,11 +1486,22 @@ export class CredentialStore implements SecretStore {
       throw new KeyMissingError('包装密钥格式无效')
     }
     let plain: string
-    try {
-      plain = this.protection.decryptString(wrapped)
-    } catch {
-      // 系统保护可能暂时锁定或包装密钥已损坏；保留原数据，允许解锁后重试。
-      throw new KeyUnavailableError('系统保护无法解开包装密钥（钥匙串可能已锁定）')
+    const cached = this.decryptedWrapped.get(entry.wrappedKey)
+    if (cached !== undefined) {
+      plain = cached
+    } else {
+      if (
+        typeof this.protection.decryptStringCached !== 'function' &&
+        typeof this.protection.decryptString !== 'function'
+      ) {
+        throw new KeyUnavailableError('系统保护无法解开包装密钥（钥匙串可能已锁定）')
+      }
+      try {
+        plain = decryptStringCachedWithProtection(this.protection, wrapped)
+      } catch {
+        // 系统保护可能暂时锁定或包装密钥已损坏；保留原数据，允许解锁后重试。
+        throw new KeyUnavailableError('系统保护无法解开包装密钥（钥匙串可能已锁定）')
+      }
     }
     let decoded: Buffer
     try {
@@ -1198,6 +1514,9 @@ export class CredentialStore implements SecretStore {
   }
 
   private wrapCredentialKey(key: Buffer): string {
+    if (typeof this.protection.encryptString !== 'function') {
+      throw new KeyUnavailableError('系统保护异步初始化未完成，无法包装新密钥')
+    }
     try {
       return this.protection.encryptString(key.toString('base64')).toString('base64')
     } catch {

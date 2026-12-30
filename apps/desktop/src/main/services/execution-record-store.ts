@@ -504,7 +504,7 @@ export class ExecutionRecordStore {
             encrypted = parsed.encrypted
             if (encrypted) {
               if (typeof parsed.data !== 'string') throw new Error('密文清单缺少内容')
-              const compressed = this.crypto.decrypt(Buffer.from(parsed.data, 'base64'))
+              const compressed = await this.crypto.decrypt(Buffer.from(parsed.data, 'base64'))
               const json = await brotliDecompressAsync(compressed)
               manifestRaw = JSON.parse(json.toString('utf8'))
             } else {
@@ -631,7 +631,7 @@ export class ExecutionRecordStore {
       const compressed = await brotliCompressAsync(json, {
         params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
       })
-      const encrypted = this.crypto.encrypt(compressed)
+      const encrypted = await this.crypto.encrypt(compressed)
       const envelope: StoredEnvelope = {
         v: EXECUTION_RECORD_SCHEMA_VERSION,
         encrypted: true,
@@ -662,7 +662,7 @@ export class ExecutionRecordStore {
       if (parsed && typeof parsed.v === 'number' && typeof parsed.encrypted === 'boolean') {
         if (parsed.encrypted) {
           if (typeof parsed.data !== 'string') throw new Error('密文清单缺少内容')
-          const compressed = this.crypto.decrypt(Buffer.from(parsed.data, 'base64'))
+          const compressed = await this.crypto.decrypt(Buffer.from(parsed.data, 'base64'))
           manifestRaw = JSON.parse((await brotliDecompressAsync(compressed)).toString('utf8'))
         } else {
           manifestRaw = parsed.data
@@ -770,7 +770,7 @@ export class ExecutionRecordStore {
     const compressed = await brotliCompressAsync(plain, {
       params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
     })
-    const encrypted = this.crypto.encrypt(compressed)
+    const encrypted = await this.crypto.encrypt(compressed)
     await mkdir(join(this.dir, 'blobs'), { recursive: true })
     const tempPath = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
     await writeFile(tempPath, encrypted)
@@ -784,7 +784,7 @@ export class ExecutionRecordStore {
     const path = this.blobPath(hash)
     if (!existsSync(path)) throw new Error('正文内容块不存在')
     const encrypted = await readFile(path)
-    const compressed = this.crypto.decrypt(encrypted)
+    const compressed = await this.crypto.decrypt(encrypted)
     return (await brotliDecompressAsync(compressed)).toString('utf8')
   }
 

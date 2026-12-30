@@ -240,6 +240,7 @@ export class ExecutionRecordService {
   async init(): Promise<void> {
     if (!this.initPromise) {
       this.initPromise = (async () => {
+        await this.crypto.initialize()
         await this.store.init()
         if (this.autoMaintenance) {
           this.maintenanceTimer = setInterval(() => {

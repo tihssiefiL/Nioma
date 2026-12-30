@@ -4,7 +4,11 @@ import { join } from 'node:path'
 import { getConfigDir } from '../config-paths'
 import {
   CREDENTIAL_KEY_REGISTRY_FILE,
+  decryptStringCachedWithProtection,
+  decryptStringWithProtection,
+  encryptStringWithProtection,
   probeSafeStorageProtection,
+  probeSafeStorageProtectionAsync,
   type SafeStorageAdapter,
 } from './credential-store'
 import { writeJsonFileAtomic } from './safe-file'
@@ -134,6 +138,25 @@ function parseStoredEntry(raw: unknown): StoredIndexKey | null {
   }
 }
 
+const registryWriteLocks = new Map<string, Promise<void>>()
+
+/** 同一配置目录的 secret-keys.json 读取/回写与密钥创建串行化，避免并发覆盖。 */
+async function withRegistryWriteLock<T>(dir: string, run: () => Promise<T>): Promise<T> {
+  const previous = registryWriteLocks.get(dir) ?? Promise.resolve()
+  let release!: () => void
+  const current = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  registryWriteLocks.set(dir, current)
+  await previous
+  try {
+    return await run()
+  } finally {
+    release()
+    if (registryWriteLocks.get(dir) === current) registryWriteLocks.delete(dir)
+  }
+}
+
 export class SearchIndexKeyStore {
   private readonly dir: string
   private readonly protection: SafeStorageAdapter
@@ -151,10 +174,25 @@ export class SearchIndexKeyStore {
     this.randomKey = options.randomKey ?? (() => randomBytes(KEY_BYTES))
   }
 
-  /** 系统保护是否可用（与 CredentialStore 同一判定）。 */
+  /** 系统保护是否可用（与 CredentialStore 同一判定；同步读取已预热缓存）。 */
   availability(): { available: boolean; backend: string } {
     return probeSafeStorageProtection(this.protection, this.platform)
   }
+
+  /** 适配器是否提供 Electron 45 异步接口（生产实现为 true）。 */
+  supportsAsyncProtection(): boolean {
+    return (
+      typeof this.protection.isAsyncEncryptionAvailable === 'function' ||
+      typeof this.protection.encryptStringAsync === 'function' ||
+      typeof this.protection.decryptStringAsync === 'function'
+    )
+  }
+
+  /** 异步刷新系统保护可用性（Electron 45 isAsyncEncryptionAvailable）。 */
+  async availabilityAsync(options: { refresh?: boolean } = {}): Promise<{ available: boolean; backend: string }> {
+    return probeSafeStorageProtectionAsync(this.protection, this.platform, options)
+  }
+
 
   /** 读取现有索引密钥；不创建、不修改、不覆盖任何文件。 */
   load(): SearchIndexKeyLoadResult {
@@ -173,8 +211,14 @@ export class SearchIndexKeyStore {
     const wrapped = decodeBase64Strict(entry.wrappedKey)
     if (!wrapped) return { status: 'unreadable', detail: '包装密钥格式无效' }
     let plain: string
+    if (
+      typeof this.protection.decryptStringCached !== 'function' &&
+      typeof this.protection.decryptString !== 'function'
+    ) {
+      return { status: 'unreadable', detail: '系统保护尚未完成异步初始化' }
+    }
     try {
-      plain = this.protection.decryptString(wrapped)
+      plain = decryptStringCachedWithProtection(this.protection, wrapped)
     } catch {
       // 钥匙串可能暂时锁定或系统密钥已变化：保留原条目，允许解锁后重试。
       return { status: 'unreadable', detail: '系统保护无法解开索引密钥' }
@@ -184,6 +228,105 @@ export class SearchIndexKeyStore {
       return { status: 'unreadable', detail: '索引密钥长度不正确' }
     }
     return { status: 'ok', key, keyId: entry.keyId, keyVersion: entry.keyVersion }
+  }
+
+  /**
+   * 异步读取现有索引密钥：通过 Electron 45 异步解密接口解开包装密钥并正确处理
+   * shouldReEncrypt（需要时用异步加密生成新密文并回写同一磁盘格式，其他用途条目
+   * 原样保留）。失败时保留原文件，允许系统保护恢复后重试。
+   */
+  async loadAsync(): Promise<SearchIndexKeyLoadResult> {
+    return withRegistryWriteLock(this.dir, async () => {
+    const probe = await this.availabilityAsync()
+    if (!probe.available) {
+      return { status: 'unavailable', backend: probe.backend }
+    }
+    const registry = readRegistry(this.dir)
+    if (registry.status === 'invalid') return { status: 'unreadable', detail: registry.detail }
+    if (registry.status === 'missing') return { status: 'missing' }
+    const raw = registry.keys[INDEX_KEY_ENTRY]
+    if (raw === undefined) return { status: 'missing' }
+    const entry = parseStoredEntry(raw)
+    if (!entry) return { status: 'unreadable', detail: 'keys.index 条目损坏' }
+
+    const wrapped = decodeBase64Strict(entry.wrappedKey)
+    if (!wrapped) return { status: 'unreadable', detail: '包装密钥格式无效' }
+    let decrypted: { result: string; shouldReEncrypt: boolean; reEncrypted?: Buffer }
+    try {
+      decrypted = await decryptStringWithProtection(this.protection, wrapped)
+    } catch {
+      // 钥匙串可能暂时锁定或系统密钥已变化：保留原条目，允许解锁后重试。
+      return { status: 'unreadable', detail: '系统保护无法解开索引密钥' }
+    }
+    if (decrypted.shouldReEncrypt && decrypted.reEncrypted) {
+      const nextEntry: StoredIndexKey = {
+        ...entry,
+        wrappedKey: decrypted.reEncrypted.toString('base64'),
+      }
+      try {
+        writeJsonFileAtomic(join(this.dir, CREDENTIAL_KEY_REGISTRY_FILE), {
+          version: REGISTRY_VERSION,
+          keys: { ...registry.keys, [INDEX_KEY_ENTRY]: nextEntry },
+        })
+      } catch {
+        // 回写新密文失败保留旧密文，本次仍可使用已解开的明文密钥。
+      }
+    }
+    const key = decodeBase64Strict(decrypted.result)
+    if (!key || key.length !== KEY_BYTES) {
+      return { status: 'unreadable', detail: '索引密钥长度不正确' }
+    }
+    return { status: 'ok', key, keyId: entry.keyId, keyVersion: entry.keyVersion }
+    })
+  }
+
+  /**
+   * 异步生成并保存新的索引密钥（首次初始化 / 显式重建轮换）。
+   * 串行执行，确保并发调用不会重复生成覆盖；只允许覆盖 keys.index。
+   */
+  async createAsync(): Promise<SearchIndexKeyCreateResult> {
+    return withRegistryWriteLock(this.dir, async () => {
+      const probe = await this.availabilityAsync()
+      if (!probe.available) {
+        return { ok: false, reason: 'unavailable', detail: `系统保护不可用（${probe.backend}）` }
+      }
+      const registry = readRegistry(this.dir)
+      if (registry.status === 'invalid') {
+        return { ok: false, reason: 'unreadable', detail: registry.detail }
+      }
+      const existingKeys = registry.status === 'ok' ? registry.keys : {}
+
+      const key = this.randomKey()
+      if (key.length !== KEY_BYTES) {
+        return { ok: false, reason: 'write-failed', detail: '随机密钥长度不正确' }
+      }
+      let wrappedKey: string
+      try {
+        wrappedKey = (
+          await encryptStringWithProtection(this.protection, key.toString('base64'))
+        ).toString('base64')
+      } catch {
+        return { ok: false, reason: 'unavailable', detail: '系统保护无法包装索引密钥' }
+      }
+      const entry: StoredIndexKey = {
+        purpose: INDEX_KEY_PURPOSE,
+        keyId: this.randomId(),
+        keyVersion: STORED_KEY_VERSION,
+        protection: 'safeStorage',
+        wrappedKey,
+        createdAt: this.now(),
+      }
+      const nextKeys: Record<string, unknown> = { ...existingKeys, [INDEX_KEY_ENTRY]: entry }
+      try {
+        writeJsonFileAtomic(join(this.dir, CREDENTIAL_KEY_REGISTRY_FILE), {
+          version: REGISTRY_VERSION,
+          keys: nextKeys,
+        })
+      } catch {
+        return { ok: false, reason: 'write-failed', detail: '写入 secret-keys.json 失败' }
+      }
+      return { ok: true, key, keyId: entry.keyId, keyVersion: entry.keyVersion }
+    })
   }
 
   /**
@@ -208,6 +351,9 @@ export class SearchIndexKeyStore {
       return { ok: false, reason: 'write-failed', detail: '随机密钥长度不正确' }
     }
     let wrappedKey: string
+    if (typeof this.protection.encryptString !== 'function') {
+      return { ok: false, reason: 'unavailable', detail: '系统保护尚未完成异步初始化' }
+    }
     try {
       wrappedKey = this.protection.encryptString(key.toString('base64')).toString('base64')
     } catch {

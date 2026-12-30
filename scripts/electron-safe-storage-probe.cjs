@@ -24,16 +24,16 @@ const result = {
   isolatedHome: tmp,
   mockKeychainSwitch: process.argv.includes('--use-mock-keychain') || app.commandLine.hasSwitch('use-mock-keychain'),
   apiShape: {
-    hasIsEncryptionAvailable: typeof safeStorage.isEncryptionAvailable === 'function',
-    hasEncryptString: typeof safeStorage.encryptString === 'function',
-    hasDecryptString: typeof safeStorage.decryptString === 'function',
+    hasIsAsyncEncryptionAvailable: typeof safeStorage.isAsyncEncryptionAvailable === 'function',
+    hasEncryptStringAsync: typeof safeStorage.encryptStringAsync === 'function',
+    hasDecryptStringAsync: typeof safeStorage.decryptStringAsync === 'function',
     hasGetSelectedStorageBackend: typeof safeStorage.getSelectedStorageBackend === 'function',
   },
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   try {
-    result.available = safeStorage.isEncryptionAvailable()
+    result.available = await safeStorage.isAsyncEncryptionAvailable()
     try {
       result.backend =
         typeof safeStorage.getSelectedStorageBackend === 'function'
@@ -45,15 +45,19 @@ app.whenReady().then(() => {
     }
     if (result.available) {
       const plaintext = 'nioma-safe-storage-probe-synthetic-2026'
-      const encrypted = safeStorage.encryptString(plaintext)
-      const decrypted = safeStorage.decryptString(encrypted)
+      const encrypted = await safeStorage.encryptStringAsync(plaintext)
+      const first = await safeStorage.decryptStringAsync(encrypted)
+      const decrypted = typeof first === 'string' ? first : first && first.result
+      result.shouldReEncrypt = typeof first === 'object' && first ? Boolean(first.shouldReEncrypt) : false
       result.roundTrip = decrypted === plaintext
       result.ciphertextBytes = encrypted.length
       result.ciphertextContainsPlaintext = encrypted.toString('utf8').includes(plaintext)
       // 上下文/业务密钥形状（32 字节 base64 文本）往返验证，不写任何真实凭据。
       const syntheticKey = Buffer.alloc(32, 0x5a).toString('base64')
-      const wrappedKey = safeStorage.encryptString(syntheticKey)
-      result.keyRoundTrip = safeStorage.decryptString(wrappedKey) === syntheticKey
+      const wrappedKey = await safeStorage.encryptStringAsync(syntheticKey)
+      const dec = await safeStorage.decryptStringAsync(wrappedKey)
+      const keyPlain = typeof dec === 'string' ? dec : dec && dec.result
+      result.keyRoundTrip = keyPlain === syntheticKey
       result.keyWrappedBytes = wrappedKey.length
     } else {
       result.roundTrip = false
