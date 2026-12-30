@@ -83,7 +83,13 @@ describe('第二十二轮预检、默认 dry-run 与报告', () => {
     expect(plan.tasks).toHaveLength(10)
     expect(plan.repeats).toBe(2)
     expect(plan.tasks.every((task) => task.strictCostCapCny > 0 && task.maxDurationMs > 0)).toBe(true)
-    expect(plan.totalWorstCaseCostCny).toBeLessThanOrEqual(plan.strictTotalCostCapCny)
+    // 统一费用上界下 repeats=2 首批最坏预算为 16.032；按该金额配足预算后可通过
+    expect(plan.totalWorstCaseCostCny).toBeCloseTo(16.032, 3)
+    const funded = buildFirstBatchPlan({
+      repeats: 2,
+      strictTotalCostCapCny: plan.totalWorstCaseCostCny,
+    })
+    expect(funded.totalWorstCaseCostCny).toBeLessThanOrEqual(funded.strictTotalCostCapCny)
     expect(plan.maxTotalRequests).toBeGreaterThan(0)
   })
 

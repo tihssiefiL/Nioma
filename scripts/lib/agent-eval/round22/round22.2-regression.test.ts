@@ -191,10 +191,16 @@ describe('Round 22.2 C1–C6：任务选择与预算预检', () => {
     expect(preflight.plan.taskIds).toEqual(['A1'])
     expect(preflight.plan.taskSource).toBe('explicit-tasks')
     expect(preflight.plan.tasks).toHaveLength(1)
-    expect(preflight.plan.totalWorstCaseCostCny).toBeCloseTo(0.304, 6)
+    // 第十二阶段：A1 离线候选预算 64000 输入 / 8000 输出 / 72000 总量，统一费用上界最坏 ¥0.64
+    expect(preflight.plan.totalWorstCaseCostCny).toBeCloseTo(0.64, 6)
     expect(preflight.plan.totalEstimatedRequests).toBe(4)
     expect(preflight.plan.totalEstimatedInputTokens).toBe(18000)
     expect(preflight.plan.totalEstimatedOutputTokens).toBe(3000)
+    expect(preflight.plan.totalMaxInputTokens).toBe(64000)
+    expect(preflight.plan.totalMaxOutputTokens).toBe(8000)
+    expect(preflight.plan.tasks[0]?.maxInputTokens).toBe(64000)
+    expect(preflight.plan.tasks[0]?.maxOutputTokens).toBe(8000)
+    expect(preflight.plan.tasks[0]?.strictCostCapCny).toBeCloseTo(0.64, 6)
     expect(preflight.plan.strictTotalCostCapCny).toBe(1)
     expect(preflight.plan.maxTotalRequests).toBe(5)
     expect(preflight.plan.strictTotalCostCapCny).toBeGreaterThanOrEqual(preflight.plan.totalWorstCaseCostCny)
@@ -207,7 +213,7 @@ describe('Round 22.2 C1–C6：任务选择与预算预检', () => {
   it('C2 任意任务子集预算计算（仅计算指定任务）', () => {
     const home = makeFixtureHome([OPENCODE_CHANNEL])
     const { preflight } = runPreflight(
-      ['--mode', 'dry-run', '--tasks', 'A1,B1', '--confirm-budget', '1', '--price-input', '4', '--price-output', '16'],
+      ['--mode', 'dry-run', '--tasks', 'A1,B1', '--confirm-budget', '2', '--price-input', '4', '--price-output', '16'],
       home,
     )
     expect(preflight.plan.taskIds).toEqual(['A1', 'B1'])
@@ -215,7 +221,7 @@ describe('Round 22.2 C1–C6：任务选择与预算预检', () => {
     expect(preflight.plan.totalEstimatedRequests).toBe(9)
     expect(preflight.plan.totalEstimatedInputTokens).toBe(48000)
     expect(preflight.plan.totalEstimatedOutputTokens).toBe(8000)
-    expect(preflight.plan.totalWorstCaseCostCny).toBeCloseTo(0.768, 6)
+    expect(preflight.plan.totalWorstCaseCostCny).toBeCloseTo(1.376, 6)
     expect(preflight.ok).toBe(true)
 
     const subset = runPreflight(
@@ -228,7 +234,7 @@ describe('Round 22.2 C1–C6：任务选择与预算预检', () => {
     expect(subset.preflight.plan.tasks.some((item) => item.taskId === 'A1')).toBe(false)
   })
 
-  it('C3 完整首批 10 项计划保持正确（4.904 最坏 / 68 最大请求 / 5 元上限）', () => {
+  it('C3 完整首批 10 项计划保持正确（8.016 最坏 / 68 最大请求 / 5 元不足、9 元通过）', () => {
     const home = makeFixtureHome([OPENCODE_CHANNEL])
     const { preflight } = runPreflight(
       ['--mode', 'dry-run', '--first-batch', '--confirm-budget', '5', '--price-input', '4', '--price-output', '16'],
@@ -242,10 +248,20 @@ describe('Round 22.2 C1–C6：任务选择与预算预检', () => {
     expect(preflight.plan.totalEstimatedInputTokens).toBe(329000)
     expect(preflight.plan.totalEstimatedOutputTokens).toBe(51000)
     expect(preflight.plan.totalEstimatedCostCny).toBeCloseTo(2.132, 6)
-    expect(preflight.plan.totalWorstCaseCostCny).toBeCloseTo(4.904, 6)
+    expect(preflight.plan.totalWorstCaseCostCny).toBeCloseTo(8.016, 6)
     expect(preflight.plan.strictTotalCostCapCny).toBe(5)
     expect(preflight.plan.maxTotalDurationMs).toBe(2_640_000)
-    expect(preflight.ok).toBe(true)
+    // 统一费用上界（含全缓存写入 1h 保守倍率）下 5 元不足，预检必须拒绝
+    expect(checkOf(preflight, 'budget-cap').passed).toBe(false)
+    expect(preflight.ok).toBe(false)
+
+    const funded = runPreflight(
+      ['--mode', 'dry-run', '--first-batch', '--confirm-budget', '9', '--price-input', '4', '--price-output', '16'],
+      home,
+    )
+    expect(funded.preflight.plan.totalWorstCaseCostCny).toBeCloseTo(8.016, 6)
+    expect(funded.preflight.plan.strictTotalCostCapCny).toBe(9)
+    expect(funded.preflight.ok).toBe(true)
 
     // 默认（未指定任务范围）与 --first-batch 一致
     const defaults = runPreflight(
@@ -253,7 +269,7 @@ describe('Round 22.2 C1–C6：任务选择与预算预检', () => {
       home,
     )
     expect(defaults.preflight.plan.taskIds).toEqual([...FIRST_BATCH_TASK_IDS])
-    expect(defaults.preflight.plan.totalWorstCaseCostCny).toBeCloseTo(4.904, 6)
+    expect(defaults.preflight.plan.totalWorstCaseCostCny).toBeCloseTo(8.016, 6)
   })
 
   it('C4 repeats 计入请求/Token/费用/耗时上限且不重复乘算', () => {
@@ -267,7 +283,7 @@ describe('Round 22.2 C1–C6：任务选择与预算预检', () => {
         '--repeats',
         '2',
         '--confirm-budget',
-        '1',
+        '2',
         '--price-input',
         '4',
         '--price-output',
@@ -283,23 +299,23 @@ describe('Round 22.2 C1–C6：任务选择与预算预检', () => {
     expect(plan.totalEstimatedRequests).toBe(8)
     expect(plan.totalEstimatedInputTokens).toBe(36000)
     expect(plan.totalEstimatedOutputTokens).toBe(6000)
-    expect(plan.totalWorstCaseCostCny).toBeCloseTo(0.608, 6)
+    expect(plan.totalWorstCaseCostCny).toBeCloseTo(1.28, 6)
     expect(plan.maxTotalRequests).toBe(10)
-    expect(plan.totalMaxInputTokens).toBe(88000)
+    expect(plan.totalMaxInputTokens).toBe(128000)
     expect(plan.totalMaxOutputTokens).toBe(16000)
     expect(plan.maxTotalDurationMs).toBe(480000)
     expect(preflight.ok).toBe(true)
 
     const limits = buildRealBudgetLimits(plan, options)
-    // 总量只乘一次 repeats：88000 而不是 176000；耗时 480000 而不是 960000。
-    expect(limits.maxTotalInputTokens).toBe(88000)
+    // 总量只乘一次 repeats：128000 而不是 256000；耗时 480000 而不是 960000。
+    expect(limits.maxTotalInputTokens).toBe(128000)
     expect(limits.maxTotalOutputTokens).toBe(16000)
     expect(limits.maxDurationMs).toBe(480000)
     expect(limits.maxRequests).toBe(plan.maxTotalRequests)
     expect(limits.maxTasks).toBe(2)
-    expect(limits.maxTotalCostCny).toBe(1)
-    expect(limits.maxCostPerTaskCnyByTask?.A1).toBeCloseTo(0.304, 6)
-    expect(limits.maxTokensPerTaskByTask?.A1?.total).toBe(52000)
+    expect(limits.maxTotalCostCny).toBe(2)
+    expect(limits.maxCostPerTaskCnyByTask?.A1).toBeCloseTo(0.64, 6)
+    expect(limits.maxTokensPerTaskByTask?.A1?.total).toBe(72000)
     expect(limits.maxTaskDurationMsByTask?.A1).toBe(240000)
     expect(limits.maxRetries).toBe(0)
     expect(limits.maxConcurrency).toBe(1)
@@ -351,7 +367,7 @@ describe('Round 22.2 C1–C6：任务选择与预算预检', () => {
     const check = checkOf(preflight, 'budget-cap')
     expect(check.passed).toBe(false)
     expect(check.detail).toContain('预算不足')
-    expect(check.detail).toContain('0.304')
+    expect(check.detail).toContain('0.64')
     expect(check.detail).toContain('0.1')
     expect(check.detail).toContain('差额')
     expect(preflight.ok).toBe(false)

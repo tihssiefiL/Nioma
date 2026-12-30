@@ -9,6 +9,7 @@
  * - 统计代理收到的请求数、实际转发上游数、预算拒绝数与重试/未知计数。
  */
 import { recordCostCny, type BudgetController } from './budget'
+import { computeWorstCaseRequestCostCny } from './pricing'
 import {
   DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST,
   estimateRequestInputTokens,
@@ -98,6 +99,8 @@ export interface BudgetGate {
     code?: string
     reservationId?: string
     reservedCostCny?: number | null
+    /** 统一费用上界计算结果（与预算预占使用同一函数）。 */
+    estimatedCostUpperBoundCny?: number | null
     requestKind?: string
   }
   onRequestComplete(info: BudgetGateCompletionInfo): BudgetGateSettlementOutcome | undefined
@@ -251,12 +254,21 @@ export function createBudgetGate(
           'MULTI_CANDIDATE_OUTPUT',
         )
       }
+      // 请求预占费用统一走费用上界函数（覆盖缓存读/写/普通输入/推理），
+      // 与预检最坏费用、任务限额和结算使用同一口径。
+      const estimatedCostUpperBoundCny = computeWorstCaseRequestCostCny(
+        { estimatedInputTokens: estimate.tokens, estimatedOutputTokens: outputLimit.tokens },
+        budget.limits.pricing,
+      )
       const decision = budget.reserveRequest({
         taskId: options.taskId,
         agentId,
         ownership,
         estimatedInputTokens: estimate.tokens,
         estimatedOutputTokens: outputLimit.tokens,
+        ...(estimatedCostUpperBoundCny !== null
+          ? { estimatedCostCny: estimatedCostUpperBoundCny }
+          : {}),
         reliable: estimate.reliable && outputLimit.valid,
         ...(estimate.reason ? { estimateReason: estimate.reason } : {}),
         requestKind,
@@ -277,6 +289,7 @@ export function createBudgetGate(
             allowed: true,
             reservationId: decision.reservationId,
             reservedCostCny,
+            estimatedCostUpperBoundCny,
             requestKind,
             estimatedInputTokens: estimate.tokens,
             estimatedOutputTokens: outputLimit.tokens,
@@ -284,6 +297,7 @@ export function createBudgetGate(
         : {
             allowed: true,
             reservedCostCny,
+            estimatedCostUpperBoundCny,
             requestKind,
             estimatedInputTokens: estimate.tokens,
             estimatedOutputTokens: outputLimit.tokens,

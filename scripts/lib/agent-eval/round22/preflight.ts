@@ -15,7 +15,13 @@ import type { BudgetLimits, TokenLimits } from './budget'
 import { firstBatchTasks } from './catalog'
 import { parseTaskIds, selectRound22Tasks, type TaskSelectionSource } from './selection'
 import { resolveEvalEndpointBaseUrl, resolveEvalTarget, type EvalTarget, type Round22ChannelSummary } from './target'
-import { pricingProvenancePassed, resolvePricingProvenance, type PricingProvenance } from './pricing'
+import {
+  computeMixedUsageCostCny,
+  computeWorstCaseRequestCostCny,
+  pricingProvenancePassed,
+  resolvePricingProvenance,
+  type PricingProvenance,
+} from './pricing'
 import {
   buildRuntimeRetryPreflightEvidence,
   type LoadedRetryPolicy,
@@ -34,6 +40,21 @@ export const DEFAULT_PRICING = {
 export const HARD_MAX_REAL_BUDGET_CNY = 10
 export const DEFAULT_MAX_TOTAL_BUDGET_CNY = 5
 export const DEFAULT_MAX_TASK_BUDGET_CNY = 0.8
+
+/**
+ * Round 22.2 第十二阶段：A1 离线候选预算（仅离线测试 / dry-run 使用；真实执行仍需另行授权，
+ * 不会自动放宽 real-provider 限额）。依据真实 A1 四次工具循环规模与统一费用上界重新计算。
+ */
+export const A1_OFFLINE_CANDIDATE_BUDGET = {
+  taskId: 'A1',
+  maxInputTokens: 64_000,
+  maxOutputTokens: 8_000,
+  maxTotalTokens: 72_000,
+  maxRequests: 5,
+  maxDurationMs: 240_000,
+  maxTotalCostCny: 1,
+  scope: 'offline-and-dry-run-only',
+} as const
 
 export interface ChannelInspection {
   found: boolean
@@ -188,7 +209,11 @@ export interface FirstBatchPlan {
   note: string
 }
 
-function estimateForTask(task: TaskDef, pricing = DEFAULT_PRICING): Omit<TaskBudgetPlan, 'taskId' | 'category' | 'title' | 'strictCostCapCny'> {
+function estimateForTask(
+  task: TaskDef,
+  pricing = DEFAULT_PRICING,
+  options: { applyA1OfflineCandidate?: boolean } = {},
+): Omit<TaskBudgetPlan, 'taskId' | 'category' | 'title' | 'strictCostCapCny'> {
   const baseByCategory: Record<string, { input: number; output: number; requests: number }> = {
     A: { input: 18_000, output: 3_000, requests: 4 },
     B: { input: 30_000, output: 5_000, requests: 5 },
@@ -203,13 +228,24 @@ function estimateForTask(task: TaskDef, pricing = DEFAULT_PRICING): Omit<TaskBud
   const estimatedOutputTokens = base.output + followUps * 2_000
   const estimatedRequests = base.requests + followUps * 2
   const expectedDurationMs = task.category === 'F' ? 180_000 : task.category === 'D' ? 150_000 : 120_000
-  const maxDurationMs = Math.round(expectedDurationMs * 2)
-  const maxInputTokens = Math.round(estimatedInputTokens * 2 + 8_000)
-  const maxOutputTokens = Math.round(estimatedOutputTokens * 2 + 2_000)
+  const candidate =
+    options.applyA1OfflineCandidate === true && task.id === A1_OFFLINE_CANDIDATE_BUDGET.taskId
+      ? A1_OFFLINE_CANDIDATE_BUDGET
+      : null
+  const maxDurationMs = candidate ? candidate.maxDurationMs : Math.round(expectedDurationMs * 2)
+  const maxInputTokens = candidate ? candidate.maxInputTokens : Math.round(estimatedInputTokens * 2 + 8_000)
+  const maxOutputTokens = candidate ? candidate.maxOutputTokens : Math.round(estimatedOutputTokens * 2 + 2_000)
   const estimatedCostCny =
-    (estimatedInputTokens * pricing.inputPerMillionCny + estimatedOutputTokens * pricing.outputPerMillionCny) / 1_000_000
+    computeMixedUsageCostCny(
+      { inputTokens: estimatedInputTokens, outputTokens: estimatedOutputTokens },
+      pricing,
+    ) ?? 0
+  // 统一费用上界：覆盖缓存读、缓存写（5m/1h 保守倍率）、普通输入与推理，禁止旧公式低估。
   const worstCaseCostCny =
-    (maxInputTokens * pricing.inputPerMillionCny + maxOutputTokens * pricing.outputPerMillionCny) / 1_000_000
+    computeWorstCaseRequestCostCny(
+      { estimatedInputTokens: maxInputTokens, estimatedOutputTokens: maxOutputTokens },
+      pricing,
+    ) ?? Number.POSITIVE_INFINITY
   return {
     estimatedInputTokens,
     estimatedOutputTokens,
@@ -219,7 +255,8 @@ function estimateForTask(task: TaskDef, pricing = DEFAULT_PRICING): Omit<TaskBud
     maxDurationMs,
     maxInputTokens,
     maxOutputTokens,
-    worstCaseCostCny: Math.round(worstCaseCostCny * 10_000) / 10_000,
+    worstCaseCostCny:
+      Number.isFinite(worstCaseCostCny) ? Math.ceil(worstCaseCostCny * 10_000) / 10_000 : worstCaseCostCny,
   }
 }
 
@@ -230,19 +267,31 @@ export function buildFirstBatchPlan(options: {
   maxCostPerTaskCny?: number
   tasks?: TaskDef[]
   taskSource?: TaskSelectionSource
+  /** 是否对 A1 应用离线候选预算（默认 true；real-provider 预检显式传 false）。 */
+  applyA1OfflineCandidate?: boolean
 } = {}): FirstBatchPlan {
   const repeats = options.repeats ?? 1
   const pricing = options.pricing ?? DEFAULT_PRICING
   const tasks = options.tasks ?? firstBatchTasks()
+  const applyCandidate = options.applyA1OfflineCandidate !== false
   const taskSource: TaskSelectionSource =
     options.taskSource ?? (options.tasks ? 'explicit-tasks' : 'first-batch')
-  const strictTotal =
+  let strictTotal =
     options.strictTotalCostCapCny ??
     Math.min(HARD_MAX_REAL_BUDGET_CNY, DEFAULT_MAX_TOTAL_BUDGET_CNY * repeats)
+  if (applyCandidate && tasks.length === 1 && tasks[0]!.id === A1_OFFLINE_CANDIDATE_BUDGET.taskId) {
+    // 候选总费用上限按运行次数（repeats）计；单次运行严格为 ¥1。
+    strictTotal = Math.min(strictTotal, A1_OFFLINE_CANDIDATE_BUDGET.maxTotalCostCny * repeats)
+  }
   const perTaskCap = options.maxCostPerTaskCny ?? DEFAULT_MAX_TASK_BUDGET_CNY
   const plannedTasks: TaskBudgetPlan[] = tasks.map((task) => {
-    const estimate = estimateForTask(task, pricing)
-    const strictCostCapCny = Math.min(perTaskCap, Math.max(estimate.worstCaseCostCny, 0.05))
+    const estimate = estimateForTask(task, pricing, { applyA1OfflineCandidate: applyCandidate })
+    const isA1Candidate =
+      applyCandidate && task.id === A1_OFFLINE_CANDIDATE_BUDGET.taskId
+    const taskCostCap = isA1Candidate
+      ? Math.min(perTaskCap, A1_OFFLINE_CANDIDATE_BUDGET.maxTotalCostCny)
+      : perTaskCap
+    const strictCostCapCny = Math.min(taskCostCap, Math.max(estimate.worstCaseCostCny, 0.05))
     return {
       taskId: task.id,
       category: task.category,
@@ -567,6 +616,7 @@ export function buildPreflight(
     pricing: options.pricing,
     tasks: selection.tasks,
     taskSource: selection.source,
+    applyA1OfflineCandidate: options.mode !== 'real-provider',
     ...(options.confirmBudgetCny > 0
       ? { strictTotalCostCapCny: Math.min(options.confirmBudgetCny, HARD_MAX_REAL_BUDGET_CNY) }
       : {}),

@@ -20,7 +20,7 @@ import type {
   UsageCostReport,
 } from './types'
 import { DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST } from './token-estimate'
-import { resolveCacheWriteRatesCny } from './pricing'
+import { computeMixedUsageCostCny, computeWorstCaseRequestCostCny } from './pricing'
 
 export interface TokenLimits {
   input?: number
@@ -305,41 +305,8 @@ function pricingConfigured(pricing?: PriceTable): boolean {
 
 function computeLocalEstimateCny(record: ModelUsageRecord, pricing?: PriceTable): number | null {
   if (!pricingConfigured(pricing) || !pricing) return null
-  const inputPrice = pricing.inputPerMillionCny ?? 0
-  const outputPrice = pricing.outputPerMillionCny ?? 0
-  const cacheReadPrice = pricing.cacheReadPerMillionCny ?? inputPrice
-  const cacheWriteRates = resolveCacheWriteRatesCny(pricing)
-  const reasoningPrice = pricing.reasoningPerMillionCny ?? outputPrice
-  const cacheRead = Math.min(record.cacheReadTokens ?? 0, record.inputTokens)
-  const reportedCacheWrite = Math.max(0, record.cacheWriteTokens ?? 0)
-  // 分项（5m/1h）各自按 TTL 费率计费；聚合与分项不重复累计：
-  // - 若只有分项：总写入量 = 分项之和；
-  // - 若聚合与分项共存：分项按各自 TTL 计费，剩余部分（若有）按聚合保守费率计费；
-  // - 若只有聚合：全部按聚合保守费率（至少输入价 ×2，避免低估 1h 写入）。
-  const hasBreakdown =
-    record.cacheWrite5mTokens !== undefined || record.cacheWrite1hTokens !== undefined
-  const write5m = Math.max(0, record.cacheWrite5mTokens ?? 0)
-  const write1h = Math.max(0, record.cacheWrite1hTokens ?? 0)
-  const breakdownSum = write5m + write1h
-  const cacheWriteTotal = Math.max(reportedCacheWrite, hasBreakdown ? breakdownSum : 0)
-  const residualAggregateWrite = hasBreakdown
-    ? Math.max(0, cacheWriteTotal - breakdownSum)
-    : cacheWriteTotal
-  // 不对缓存写做静默截断：即使缓存读+缓存写超过 inputTokens，也按完整 Token 计费，
-  // 防止高费率缓存写入被低估；明文输入最低为 0。
-  const plainInput = Math.max(0, record.inputTokens - cacheRead - cacheWriteTotal)
-  const reasoning = Math.min(record.reasoningTokens ?? 0, record.outputTokens)
-  const plainOutput = Math.max(0, record.outputTokens - reasoning)
-  const cost =
-    (plainInput * inputPrice +
-      cacheRead * cacheReadPrice +
-      write5m * cacheWriteRates.fiveMinute +
-      write1h * cacheWriteRates.oneHour +
-      residualAggregateWrite * cacheWriteRates.aggregate +
-      plainOutput * outputPrice +
-      reasoning * reasoningPrice) /
-    1_000_000
-  return Math.round(cost * 1_000_000) / 1_000_000
+  // 与预检/预约/任务限额共用同一混合计费实现，避免各路径公式漂移。
+  return computeMixedUsageCostCny(record, pricing)
 }
 
 export function estimateCostCny(record: ModelUsageRecord, pricing?: PriceTable): number | null {
@@ -911,13 +878,18 @@ export class BudgetController {
     if (!pricingConfigured(this.limits.pricing) || !this.limits.pricing) {
       return explicit ?? null
     }
-    const computed =
-      (input.estimatedInputTokens * (this.limits.pricing.inputPerMillionCny ?? 0) +
-        input.estimatedOutputTokens * (this.limits.pricing.outputPerMillionCny ?? 0)) /
-      1_000_000
-    const rounded = Math.round(computed * 1_000_000) / 1_000_000
-    if (explicit === undefined) return rounded
-    return Math.max(explicit, rounded)
+    // 统一费用上界：输入按输入侧最高费率（普通/缓存读/5m/1h 缓存写），
+    // 输出按输出侧最高费率（普通/推理），保证合法混合结算不超过预占。
+    const computed = computeWorstCaseRequestCostCny(
+      {
+        estimatedInputTokens: input.estimatedInputTokens,
+        estimatedOutputTokens: input.estimatedOutputTokens,
+      },
+      this.limits.pricing,
+    )
+    if (computed === null) return explicit ?? null
+    if (explicit === undefined) return computed
+    return Math.max(explicit, computed)
   }
 
   private activeReservationsFor(taskId?: string): InternalReservation[] {

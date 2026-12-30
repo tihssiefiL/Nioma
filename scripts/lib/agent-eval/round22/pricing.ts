@@ -67,6 +67,173 @@ export function resolveCacheWriteRatesCny(
   }
 }
 
+/** 统一费用计算可接受的单价表（字段与 budget.PriceTable 兼容）。 */
+export interface PricingTableInput {
+  inputPerMillionCny?: number
+  outputPerMillionCny?: number
+  cacheReadPerMillionCny?: number
+  cacheWritePerMillionCny?: number
+  cacheWrite5mPerMillionCny?: number
+  cacheWrite1hPerMillionCny?: number
+  reasoningPerMillionCny?: number
+}
+
+/** 统一求解后的每百万 Token 有效费率（人民币）。 */
+export interface UnifiedPriceRatesCny {
+  /** 普通输入 Token 单价。 */
+  input: number
+  /** 普通输出 Token 单价。 */
+  output: number
+  /** 缓存读取单价。 */
+  cacheRead: number
+  /** 未区分 TTL 的聚合缓存写保守单价。 */
+  cacheWriteAggregate: number
+  /** 5 分钟 TTL 缓存写单价。 */
+  cacheWrite5m: number
+  /** 1 小时 TTL 缓存写单价。 */
+  cacheWrite1h: number
+  /** 推理 Token 单价。 */
+  reasoning: number
+  /** 输入侧（普通输入/缓存读/缓存写各 TTL）最高单价：请求预占上界使用。 */
+  maxInputRate: number
+  /** 输出侧（普通输出/推理）最高单价：请求预占上界使用。 */
+  maxOutputRate: number
+}
+
+function validRate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+/**
+ * 统一费率解析：所有路径（预检最坏费用、请求预占、任务限额、结算混合费用）共用。
+ * 任一显式配置单价非法（负数/NaN/Infinity）或缺少必要 input/output 时返回 null，
+ * 由严格费用模式拒绝调用，绝不按 0 放行。
+ */
+export function resolveUnifiedPriceRatesCny(table: PricingTableInput | undefined): UnifiedPriceRatesCny | null {
+  if (!table) return null
+  if (!validRate(table.inputPerMillionCny) || !validRate(table.outputPerMillionCny)) return null
+  for (const optional of [
+    table.cacheReadPerMillionCny,
+    table.cacheWritePerMillionCny,
+    table.cacheWrite5mPerMillionCny,
+    table.cacheWrite1hPerMillionCny,
+    table.reasoningPerMillionCny,
+  ]) {
+    if (optional !== undefined && !validRate(optional)) return null
+  }
+  const input = table.inputPerMillionCny
+  const output = table.outputPerMillionCny
+  const cacheWrite = resolveCacheWriteRatesCny({
+    inputPerMillionCny: input,
+    cacheWritePerMillionCny: table.cacheWritePerMillionCny ?? input,
+    ...(table.cacheWrite5mPerMillionCny !== undefined
+      ? { cacheWrite5mPerMillionCny: table.cacheWrite5mPerMillionCny }
+      : {}),
+    ...(table.cacheWrite1hPerMillionCny !== undefined
+      ? { cacheWrite1hPerMillionCny: table.cacheWrite1hPerMillionCny }
+      : {}),
+  })
+  const cacheRead = table.cacheReadPerMillionCny ?? input
+  const reasoning = table.reasoningPerMillionCny ?? output
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWriteAggregate: cacheWrite.aggregate,
+    cacheWrite5m: cacheWrite.fiveMinute,
+    cacheWrite1h: cacheWrite.oneHour,
+    reasoning,
+    maxInputRate: Math.max(input, cacheRead, cacheWrite.aggregate, cacheWrite.fiveMinute, cacheWrite.oneHour),
+    maxOutputRate: Math.max(output, reasoning),
+  }
+}
+
+export interface MixedTokenUsage {
+  /** 标准计费口径的输入总 Token（含缓存读与缓存写）。 */
+  inputTokens: number
+  /** 标准计费口径的输出总 Token（含推理）。 */
+  outputTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  cacheWrite5mTokens?: number
+  cacheWrite1hTokens?: number
+  reasoningTokens?: number
+}
+
+function roundCost6(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000
+}
+
+function roundCost6Up(value: number): number {
+  return Math.ceil(value * 1_000_000) / 1_000_000
+}
+
+/**
+ * 混合 Token 实际费用（人民币）：按各分类费率精确计费且不重复累计。
+ * - 缓存读不超过输入总量；缓存写 5m/1h 分项优先并各自按 TTL 费率；
+ * - 聚合缓存写只对分项之外的剩余部分计费；
+ * - 推理 Token 从输出总量中拆分，不重复计费；
+ * - 不静默截断缓存写，避免高费率写入被低估。
+ */
+export function computeMixedUsageCostCny(
+  usage: MixedTokenUsage,
+  pricing: PricingTableInput | undefined,
+): number | null {
+  const rates = resolveUnifiedPriceRatesCny(pricing)
+  if (!rates) return null
+  const inputTokens = Math.max(0, usage.inputTokens)
+  const outputTokens = Math.max(0, usage.outputTokens)
+  const cacheRead = Math.min(Math.max(0, usage.cacheReadTokens ?? 0), inputTokens)
+  const reportedCacheWrite = Math.max(0, usage.cacheWriteTokens ?? 0)
+  const hasBreakdown = usage.cacheWrite5mTokens !== undefined || usage.cacheWrite1hTokens !== undefined
+  const write5m = Math.max(0, usage.cacheWrite5mTokens ?? 0)
+  const write1h = Math.max(0, usage.cacheWrite1hTokens ?? 0)
+  const breakdownSum = write5m + write1h
+  const cacheWriteTotal = Math.max(reportedCacheWrite, hasBreakdown ? breakdownSum : 0)
+  const residualAggregateWrite = hasBreakdown ? Math.max(0, cacheWriteTotal - breakdownSum) : cacheWriteTotal
+  const plainInput = Math.max(0, inputTokens - cacheRead - cacheWriteTotal)
+  const reasoning = Math.min(Math.max(0, usage.reasoningTokens ?? 0), outputTokens)
+  const plainOutput = Math.max(0, outputTokens - reasoning)
+  const cost =
+    (plainInput * rates.input +
+      cacheRead * rates.cacheRead +
+      write5m * rates.cacheWrite5m +
+      write1h * rates.cacheWrite1h +
+      residualAggregateWrite * rates.cacheWriteAggregate +
+      plainOutput * rates.output +
+      reasoning * rates.reasoning) /
+    1_000_000
+  return roundCost6(cost)
+}
+
+/**
+ * 统一请求/任务费用上界（人民币）：
+ * - 输入 Token 按输入侧最高费率（普通输入、缓存读、5m/1h 缓存写、聚合缓存写）计；
+ * - 输出 Token 按输出侧最高费率（普通输出、推理）计；
+ * - 不假设任何 Token 一定是便宜分类，因此覆盖全缓存写入/全推理的最坏情况；
+ * - 微元向上取整，保证实际合法结算（分类之和等于总 Token）不超过预占上界。
+ */
+export function computeWorstCaseRequestCostCny(
+  input: { estimatedInputTokens: number; estimatedOutputTokens: number },
+  pricing: PricingTableInput | undefined,
+): number | null {
+  const rates = resolveUnifiedPriceRatesCny(pricing)
+  if (!rates) return null
+  const inputTokens = input.estimatedInputTokens
+  const outputTokens = input.estimatedOutputTokens
+  if (
+    !Number.isFinite(inputTokens) ||
+    !Number.isFinite(outputTokens) ||
+    inputTokens < 0 ||
+    outputTokens < 0
+  ) {
+    return null
+  }
+  const cost =
+    (inputTokens * rates.maxInputRate + outputTokens * rates.maxOutputRate) / 1_000_000
+  return roundCost6Up(cost)
+}
+
 export interface OfficialPricingProfile {
   provider: string
   modelId: string

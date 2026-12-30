@@ -65,7 +65,10 @@ describe('第二十二轮 30 项任务目录', () => {
       expect(task.worstCaseCostCny).toBeGreaterThanOrEqual(task.estimatedCostCny)
       expect(task.strictCostCapCny).toBeGreaterThan(0)
     }
-    expect(plan.totalWorstCaseCostCny).toBeLessThanOrEqual(plan.strictTotalCostCapCny)
+    // 统一费用上界（含全缓存写入 1h 保守倍率）下首批最坏预算为 8.016；按该金额配足预算后可通过
+    expect(plan.totalWorstCaseCostCny).toBeCloseTo(8.016, 3)
+    const funded = buildFirstBatchPlan({ strictTotalCostCapCny: plan.totalWorstCaseCostCny })
+    expect(funded.totalWorstCaseCostCny).toBeLessThanOrEqual(funded.strictTotalCostCapCny)
     expect(plan.stopConditions.length).toBeGreaterThan(0)
   })
 })

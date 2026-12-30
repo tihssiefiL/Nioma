@@ -499,7 +499,7 @@ describe('Round 22.1 预算可靠性永久回归（B1–B17）', () => {
   it('B13 不同任务各自独立费用上限（不被所有任务中的最大限额替代）', () => {
     const budget = new BudgetController(
       {
-        maxCostPerTaskCnyByTask: { A1: 0.5, B1: 2 },
+        maxCostPerTaskCnyByTask: { A1: 0.5, B1: 3 },
         maxCostPerTaskCny: 5,
         maxTotalCostCny: 10,
         pricing,
@@ -511,8 +511,9 @@ describe('Round 22.1 预算可靠性永久回归（B1–B17）', () => {
     expect(denied.code).toBe('TASK_COST_LIMIT')
     const allowed = budget.reserveRequest({ taskId: 'B1', estimatedInputTokens: 1000, estimatedOutputTokens: 100 })
     expect(allowed.allowed).toBe(true)
-    expect(allowed.reservation?.reservedCostCny).toBeGreaterThan(1)
-    expect(allowed.reservation?.reservedCostCny).toBeLessThan(2)
+    // 统一费用上界：input 1000×max(1000, cacheWrite 1h 2000) + output 100×1000 = 2.1
+    expect(allowed.reservation?.reservedCostCny).toBeGreaterThan(2)
+    expect(allowed.reservation?.reservedCostCny).toBeLessThan(3)
   })
 
   it('B14 同一任务多次重复运行/相同 requestId：记录不因错误去重而被吞掉', () => {
