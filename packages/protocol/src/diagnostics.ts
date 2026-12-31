@@ -119,6 +119,9 @@ export const RELEASES_URL = {
   issues: 'https://github.com/tihssiefiL/Nioma/issues',
 } as const
 
+/** 手机端 App（Nioma-Remote）GitHub 仓库地址：在「设置 → 远程连接」展示与打开。 */
+export const MOBILE_APP_URL = 'https://github.com/tihssiefiL/Nioma-Remote'
+
 /** latest release 里与本机平台匹配的安装包。 */
 export interface UpdateInstallerAsset {
   /** 资产文件名，如 `Nioma-0.1.0-arm64.dmg`。 */

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useSetAtom } from 'jotai'
 import { QRCodeSVG } from 'qrcode.react'
+import { MOBILE_APP_URL } from '@nioma/protocol'
 import type {
   RemoteConfigSnapshot,
   RemoteDevice,
@@ -133,6 +134,11 @@ export function RemotePanel(): React.JSX.Element {
     } catch (cause) {
       notify.error({ title: '复制失败', description: formatIpcError(cause) })
     }
+  }
+
+  async function openMobileRepo(): Promise<void> {
+    const ok = await window.nioma.update.open(MOBILE_APP_URL)
+    if (!ok) notify.error({ title: '打开失败', description: '地址校验未通过。' })
   }
 
   async function startPairing(): Promise<void> {
@@ -278,6 +284,21 @@ export function RemotePanel(): React.JSX.Element {
                 : snapshot.peers
                     .map((peer) => `${peer.name}（${peer.id.slice(0, 8)}）${pathLabel(peer.path)}`)
                     .join('；')}
+            </span>
+          </div>
+          <div className="worker-kv-row">
+            <span className="worker-kv-label">手机端 App</span>
+            <span className="worker-kv-value">
+              <code>{MOBILE_APP_URL}</code>
+              <Button
+                variant="ghost"
+                onClick={() => void copy(MOBILE_APP_URL, '手机端 GitHub 地址')}
+              >
+                复制地址
+              </Button>
+              <Button variant="ghost" onClick={() => void openMobileRepo()}>
+                打开 GitHub
+              </Button>
             </span>
           </div>
         </div>

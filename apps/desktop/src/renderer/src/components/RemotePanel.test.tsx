@@ -196,6 +196,24 @@ it('renames the computer through saveConfig', async () => {
   await vi.waitFor(() => expect(saveConfig).toHaveBeenCalledWith({ enabled: true, desktopName: '书房 MacBook' }))
 })
 
+it('shows the mobile app GitHub address with copy and open actions', async () => {
+  installRemote(snapshot(null))
+  const nioma = (window as unknown as { nioma: Record<string, unknown> }).nioma
+  const clipboardWrite = vi.fn(async () => {})
+  const updateOpen = vi.fn(async () => true)
+  nioma.clipboard = { write: clipboardWrite }
+  nioma.update = { open: updateOpen }
+  render(<RemotePanel />)
+
+  const address = 'https://github.com/tihssiefiL/Nioma-Remote'
+  await screen.findByText(address)
+  fireEvent.click(screen.getByText('复制地址'))
+  await vi.waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith(address))
+
+  fireEvent.click(screen.getByText('打开 GitHub'))
+  await vi.waitFor(() => expect(updateOpen).toHaveBeenCalledWith(address))
+})
+
 it('renames a paired phone from the device list', async () => {
   const snap = snapshot(null)
   snap.devices = [{ id: 'rd-1', name: '旧手机', publicKey: 'pk', fingerprint: 'fp-1234567890', createdAt: Date.now() }]

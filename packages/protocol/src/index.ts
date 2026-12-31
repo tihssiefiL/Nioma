@@ -475,7 +475,14 @@ export type {
   WorkerTaskStatus,
   WorkerVerificationCheck,
 } from './worker'
-export { DIAGNOSTICS_IPC, DIAGNOSTICS_RECENT_LIMIT, DIAGNOSTICS_SESSION_LIMIT, UPDATE_IPC, RELEASES_URL } from './diagnostics'
+export {
+  DIAGNOSTICS_IPC,
+  DIAGNOSTICS_RECENT_LIMIT,
+  DIAGNOSTICS_SESSION_LIMIT,
+  UPDATE_IPC,
+  RELEASES_URL,
+  MOBILE_APP_URL,
+} from './diagnostics'
 export type {
   DiagnosticsErrorCode,
   DiagnosticsFailure,
