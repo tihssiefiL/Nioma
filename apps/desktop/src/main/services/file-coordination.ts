@@ -23,7 +23,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFile, rename, stat, unlink, chmod, open } from 'node:fs/promises'
 import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { describeError } from '@nioma/protocol'
 import { assertLiteralWriteGrant, assertWriteGrant, toReal, type WorkspaceGrant } from './workspace'
 
@@ -356,9 +356,9 @@ export function resolveWriteTarget(requestedPath: string, grants: WorkspaceGrant
     // 检查授权根之内的目录软链接（不把系统级 /var -> /private/var 别名算作用户软链接）。
     for (const grant of grants) {
       const root = resolve(grant.root)
-      const relativeStart = requested.startsWith(`${root}/`) ? root : null
+      const relativeStart = requested.startsWith(`${root}${sep}`) ? root : null
       if (!relativeStart) continue
-      const tail = requested.slice(root.length + 1).split('/')
+      const tail = requested.slice(root.length + 1).split(sep)
       let current = root
       for (const segment of tail) {
         current = join(current, segment)

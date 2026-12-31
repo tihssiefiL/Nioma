@@ -6,7 +6,7 @@
  */
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { MemoryItem } from '@nioma/protocol'
 import { MemoryStore } from './memory-store'
@@ -160,7 +160,7 @@ describe('记忆作用域矩阵 M1–M20', () => {
     // 目录重新绑定到另一路径：projectId 不变，记忆仍跟随项目；不按路径串项目。
     const rebound = projects.rebindWorkspace(project.id, { root: rootB, mode: 'write' })
     expect(rebound.id).toBe(project.id)
-    expect(rebound.root.endsWith(rootB.split('/').pop()!)).toBe(true)
+    expect(rebound.root.endsWith(basename(rootB))).toBe(true)
     expect(texts(visibleMemories(mem.store.all(), { sessionId: session.id, projectId: rebound.id }))).toEqual([
       '项目 A 的约定',
     ])

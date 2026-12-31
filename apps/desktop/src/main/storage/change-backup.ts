@@ -9,7 +9,7 @@ import {
   readdirSync,
   writeFileSync,
 } from 'node:fs'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { getConfigDir } from '../config-paths'
 import { EncryptedStore } from './prototype/encrypted-store.ts'
 import { EnvelopeError } from './prototype/envelope.ts'
@@ -209,7 +209,7 @@ function mapEncryptedDir(rootDir: string, configDir: string, logicalDir: string)
   const canonicalConfig = resolve(configDir)
   const canonicalRoot = resolve(rootDir)
   const target = resolve(logicalDir)
-  if (target === canonicalRoot || target.startsWith(`${canonicalRoot}/`)) return target
+  if (target === canonicalRoot || target.startsWith(`${canonicalRoot}${sep}`)) return target
   const rel = relative(canonicalConfig, target)
   if (rel.startsWith('..') || rel === '') {
     // 不在配置目录内的路径不回退到明文目录：仍收拢到加密镜像根。
@@ -363,7 +363,7 @@ export function createEncryptedChangeBackupStore(options: {
   const rebaseStoredPath = (storedPath: string): string => {
     const canonicalRoot = resolve(rootDir)
     const resolvedStored = resolve(storedPath)
-    if (resolvedStored === canonicalRoot || resolvedStored.startsWith(`${canonicalRoot}/`)) {
+    if (resolvedStored === canonicalRoot || resolvedStored.startsWith(`${canonicalRoot}${sep}`)) {
       return storedPath
     }
     const normalized = storedPath.split('\\').join('/')

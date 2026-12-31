@@ -228,7 +228,14 @@ describe('Round 22.2 第八阶段：W13–W16 授权边界与诊断回归', () =
 
     if (sandbox.probe.ok && !sandbox.hostDeniesChildSandbox) {
       // 宿主允许子沙箱时，三类边界必须全部满足且预检整体 PASS。
-      expect(preflight.ok).toBe(true)
+      expect(
+        preflight.ok,
+        JSON.stringify({
+          failed: preflight.failedChecks,
+          checks: preflight.checks.filter((item) => !item.passed),
+          blocker: preflight.blocker,
+        }),
+      ).toBe(true)
       expect(preflight.blocker).toBeNull()
       expect(preflight.boundary.ok).toBe(true)
       expect(boundaryCheck?.passed).toBe(true)

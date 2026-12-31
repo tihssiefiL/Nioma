@@ -304,8 +304,8 @@ describe('L2–L6 Electron 启动与凭据注入清理', () => {
   it('L6 复制合成凭据后启动失败：凭据无残留、无明文泄漏、失败报告完整', async () => {
     const marker = `SYNTHETIC_L6_SECRET_${Math.random().toString(36).slice(2)}`
     const source = createSyntheticCredentialSource({ prefix: uniquePrefix('l6-src'), secretValue: marker })
-    expect(statSync(source.home).mode & 0o777).toBe(0o700)
-    expect(statSync(source.paths.masterKey).mode & 0o777).toBe(0o600)
+    expect(statSync(source.home).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o700)
+    expect(statSync(source.paths.masterKey).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600)
     const harness = prepareHarness({
       prefix: uniquePrefix('l6'),
       noCredentials: false,
@@ -323,8 +323,8 @@ describe('L2–L6 Electron 启动与凭据注入清理', () => {
       await expect(harness.launch()).rejects.toThrow('Process failed to launch!')
       expect(harness.credentialsInstalled()).toBe(true)
       expect(existsSync(join(harness.home, 'channels.json'))).toBe(true)
-      expect(statSync(join(harness.home, 'channels.json')).mode & 0o777).toBe(0o600)
-      expect(statSync(join(harness.home, 'secrets.json')).mode & 0o777).toBe(0o600)
+      expect(statSync(join(harness.home, 'channels.json')).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600)
+      expect(statSync(join(harness.home, 'secrets.json')).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600)
     } finally {
       const report = harness.cleanup()
       expect(report.ok).toBe(true)
@@ -442,7 +442,8 @@ describe('L7–L11 流中断、取消、超时、验收器异常与报告写入�
   it('L9 任务超时：超时终态、挂起请求被释放、目录清理完整', async () => {
     const result = await runA1({
       skipEvaluation: true,
-      terminalTimeoutMs: 1_200,
+      // Windows CI 启动 Electron + utilityProcess 较慢，超时前需留出运行时策略诊断写入时间。
+      terminalTimeoutMs: process.platform === 'win32' ? 8_000 : 1_200,
       maxRequests: 2,
       responderFactory: () => async () => new Promise<MockStep>(() => undefined),
     })
@@ -537,10 +538,10 @@ describe('L12–L16 端口释放、残留、幂等与错误保留', () => {
     const marker = `SYNTHETIC_L14_SECRET_${Math.random().toString(36).slice(2)}`
     const prefix = uniquePrefix('l14-src')
     const source = createSyntheticCredentialSource({ prefix, secretValue: marker })
-    expect(statSync(source.home).mode & 0o777).toBe(0o700)
-    expect(statSync(source.paths.channels).mode & 0o777).toBe(0o600)
-    expect(statSync(source.paths.secrets).mode & 0o777).toBe(0o600)
-    expect(statSync(source.paths.masterKey).mode & 0o777).toBe(0o600)
+    expect(statSync(source.home).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o700)
+    expect(statSync(source.paths.channels).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600)
+    expect(statSync(source.paths.secrets).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600)
+    expect(statSync(source.paths.masterKey).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600)
     source.cleanup()
     expect(existsSync(source.home)).toBe(false)
     const leftovers = readdirSync(tmpdir()).filter((name) => name.startsWith(`nioma-${prefix}`))

@@ -8,7 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { writeFileAtomicDurable } from './durable-fs.ts'
 import { withStorageWriteCoordination } from './write-coordinator.ts'
 import {
@@ -227,7 +227,7 @@ export class EncryptedStore {
         const full = join(dir, entry.name)
         if (entry.isDirectory()) walk(full)
         else if (entry.isFile()) {
-          result.push({ path: relative(this.dir, full), bytes: statSync(full).size })
+          result.push({ path: relative(this.dir, full).split(sep).join('/'), bytes: statSync(full).size })
         }
       }
     }

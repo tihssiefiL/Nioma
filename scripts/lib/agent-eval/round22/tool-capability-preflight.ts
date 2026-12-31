@@ -475,7 +475,8 @@ export async function runToolCapabilityPreflight(): Promise<ToolCapabilityPrefli
   }
 
   // 初始化临时 git 仓库（仅用于 git status 读取检查；不触碰真实项目）。
-  spawnSync('/usr/bin/git', ['init', '-q'], { cwd: workspace, encoding: 'utf8', timeout: 10_000 })
+  // 走 PATH 解析 git，Windows 上是 git.exe，不能写死 /usr/bin/git。
+  spawnSync('git', ['init', '-q'], { cwd: workspace, encoding: 'utf8', timeout: 10_000 })
 
   const runBashCheck = async (
     id: ToolCapabilityCheckId,

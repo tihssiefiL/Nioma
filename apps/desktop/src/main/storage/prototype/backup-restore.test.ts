@@ -1,5 +1,5 @@
+import { setFixtureMode } from '../../test-permissions'
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -34,7 +34,7 @@ function tempDir(prefix = 'nioma-backup-'): string {
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     try {
-      chmodSync(dir, 0o700)
+      setFixtureMode(dir, 0o700)
     } catch {
       /* 忽略 */
     }
@@ -224,7 +224,7 @@ describe('用户主动导出的加密备份与跨设备恢复（隔离合成数�
       sourceInstanceId: 'instance-a',
     })
     const parent = tempDir('nioma-readonly-')
-    chmodSync(parent, 0o500)
+    setFixtureMode(parent, 0o500)
     const targetDir = join(parent, 'install')
     try {
       restoreEncryptedBackup({ backupFile, targetDir, passphrase: PASSPHRASE })
@@ -233,7 +233,7 @@ describe('用户主动导出的加密备份与跨设备恢复（隔离合成数�
       expect(error).toBeInstanceOf(BackupError)
       expect((error as BackupError).code).toBe('TARGET_INVALID')
     } finally {
-      chmodSync(parent, 0o700)
+      setFixtureMode(parent, 0o700)
     }
     expect(existsSync(targetDir)).toBe(false)
   })

@@ -346,7 +346,7 @@ describe('sandbox profile helpers', () => {
     expect(other).not.toContain('nioma-bash-task1')
   })
 
-  it('installs a mktemp shim that routes default calls into the task temp dir', () => {
+  itPosix('installs a mktemp shim that routes default calls into the task temp dir', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'nioma-shim-')))
     try {
       wrapWithSandbox('mktemp', [root], undefined, [root])

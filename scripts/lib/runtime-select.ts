@@ -130,7 +130,7 @@ function standardExecutableDirs(kind: RuntimeKind, env: Record<string, string | 
   const push = (dir: string | undefined): void => {
     if (dir && dir.trim()) dirs.push(resolve(dir))
   }
-  for (const entry of (env.PATH ?? '').split(delimiter)) push(entry)
+  for (const entry of (env.PATH ?? env.Path ?? '').split(delimiter)) push(entry)
   if (process.platform === 'darwin') {
     push('/opt/homebrew/bin')
     push('/usr/local/bin')
@@ -341,7 +341,7 @@ export function collectValidationRuntimeDiagnostics(
     current,
     platform: process.platform,
     arch: process.arch,
-    pathEntries: (env.PATH ?? '').split(delimiter).filter(Boolean),
+    pathEntries: (env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean),
     candidates,
     selected,
     rejected: candidates.filter((item) => !item.compatible),

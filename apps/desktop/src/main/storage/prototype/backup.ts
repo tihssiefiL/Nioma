@@ -985,7 +985,17 @@ export function restoreEncryptedBackup(options: RestoreOptions): RestoreResult {
       if (stagingDev !== targetParentDev) {
         throw new BackupError('TARGET_INVALID', '暂存目录与目标父目录不在同一文件系统，无法原子切换')
       }
-      renameSync(staging, targetDir)
+      // Windows 不允许 rename 覆盖空目录。只移除已复核的空占位目录，
+      // 并发写入会让 rmdir 失败，并发重建会让 Windows rename 失败。
+      if (process.platform === 'win32') rmdirSync(targetDir)
+      try {
+        renameSync(staging, targetDir)
+      } catch (error) {
+        if (process.platform === 'win32' && initial.kind !== 'missing') {
+          try { mkdirSync(targetDir, { mode: 0o700 }) } catch { /* 不覆盖并发创建的目标 */ }
+        }
+        throw error
+      }
     } catch (error) {
       if (error instanceof BackupError) throw error
       const code = (error as NodeJS.ErrnoException).code

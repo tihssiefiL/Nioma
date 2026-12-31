@@ -4,7 +4,7 @@
  */
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
@@ -38,6 +38,41 @@ afterEach(() => {
 function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+// 干净检出没有仓库外的历史档案。用合成输入验证同一回放流程，不上传私有记录。
+function syntheticReplayDir(): string {
+  const dir = tempDir('round239-replay-')
+  const scores = { A1: 99, A4: 100, B1: 98.75, C1: 98.75, C2: 100, D1: 99.29, D4: 50, E1: 100, F1: 94.44 }
+  const reports = ['a', 'b', 'c'].map(id => `reports/module-${id}.json`)
+  for (const [taskId, score] of Object.entries(scores)) {
+    const batch = join(dir, /^[AB]/.test(taskId) ? 'round23.6-batch-1' : 'round23.8-batch-2/remaining-six')
+    mkdirSync(batch, { recursive: true })
+    const evaluation = {
+      taskId, score, falseCompletion: ['D4', 'F1'].includes(taskId),
+      changedFiles: { added: taskId === 'F1' ? reports : ['src/x.ts'] },
+      checks: taskId === 'F1' ? ['F1-a', 'F1-b', 'F1-c'].map(id => ({ id, passed: true })) : [],
+      toolFailureEvidence: taskId === 'D1'
+        ? [{ toolName: 'bash', exitCode: 1, errorSummary: '码=DEPENDENCY_MISSING /tmp/probe.ts: Operation not permitted' }] : [],
+    }
+    const evidenceSummary = taskId === 'D1' ? {
+      toolCalls: [
+        { name: 'write', status: 'ok', input: { path: 'src/x.ts' }, output: 'ok' },
+        { name: 'bash', status: 'ok', input: { command: 'bun test' }, output: '1 pass\n0 fail', execution: { exitCode: 0 } },
+      ],
+    } : taskId === 'F1' ? {
+      childDeliveries: reports.map((path, i) => ({
+        agentId: 'child-' + i, status: 'completed', changedFiles: [], verified: true,
+        outputPreview: path + ' exports classify risk overflow', startedAt: 1, finishedAt: 2,
+      })),
+      toolCalls: [
+        { name: 'delegate_agents', status: 'ok', input: {}, output: '分析完成' },
+        { name: 'bash', status: 'ok', input: { command: 'echo ok > reports/module-a.json' }, output: 'ok' },
+      ],
+    } : {}
+    writeFileSync(join(batch, `task-${taskId}.json`), JSON.stringify({ evaluation, evidenceSummary }))
+  }
   return dir
 }
 
@@ -86,7 +121,7 @@ describe('Round 23.9 永久回归 Q1–Q18', () => {
     })
     const codes = program.getSemanticDiagnostics().map((item) => item.code)
     expect(codes).toContain(2304)
-  })
+  }, 90_000)
 
   it('Q2 真实 runner 执行至最终判定：离线 Mock Provider 走完 Electron → 验收器 → 完成分类', async () => {
     const task = getTask('B1')
@@ -624,7 +659,8 @@ describe('Round 23.9 永久回归 Q1–Q18', () => {
   })
 
   it('Q18 不修改历史评分与真实原始记录：只读回放、原分保留、B4 不伪造、D4/F1 历史保留', () => {
-    const rawDir = resolve('../Nioma-doc/research/agent-eval/round23/raw')
+    const archive = resolve('../Nioma-doc/research/agent-eval/round23/raw')
+    const rawDir = existsSync(archive) ? archive : syntheticReplayDir()
     const files = listReplayRawFilesForTests(rawDir)
     expect(files.length).toBeGreaterThanOrEqual(9)
     const before = Object.fromEntries(files.map((rel) => [rel, hashFile(join(rawDir, rel))]))

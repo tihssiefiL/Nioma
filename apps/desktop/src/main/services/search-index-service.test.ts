@@ -136,6 +136,8 @@ class InProcessWorker implements SearchIndexWorkerPort {
     return Promise.resolve(0)
   }
   crash(): void {
+    // 进程内模拟崩溃时显式释放 SQLite 句柄，模拟进程退出。
+    this.engine?.close()
     for (const listener of [...this.exitListeners]) listener(1)
   }
 }

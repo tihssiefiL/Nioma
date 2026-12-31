@@ -1,6 +1,6 @@
+import { setFixtureMode } from '../../test-permissions'
 import {
   appendFileSync,
-  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -44,7 +44,7 @@ function tempDir(prefix = 'nioma-r17-'): string {
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     try {
-      chmodSync(dir, 0o700)
+      setFixtureMode(dir, 0o700)
     } catch {
       /* ignore */
     }
@@ -398,7 +398,7 @@ describe('R11–R22 状态文件丢失/损坏与初始化判定', () => {
       keyring: new MockSystemKeyring('acct-a'),
     })
     try {
-      chmodSync(sourceDir, 0o000)
+      setFixtureMode(sourceDir, 0o000)
       const result = await new StorageMigrator({
         sourceDir,
         encryptedRoot,
@@ -409,7 +409,7 @@ describe('R11–R22 状态文件丢失/损坏与初始化判定', () => {
       expect(existsSync(encryptedRoot)).toBe(false)
       expect(existsSync(statePathFor(encryptedRoot))).toBe(false)
     } finally {
-      chmodSync(sourceDir, 0o700)
+      setFixtureMode(sourceDir, 0o700)
     }
   })
 

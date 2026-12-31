@@ -147,7 +147,7 @@ function spawnChild(config: {
       ...process.env,
       SNAPSHOT_CHILD_CONFIG: JSON.stringify(config),
     },
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'inherit'],
   })
   const done = new Promise<number>((resolve, reject) => {
     child.once('error', reject)

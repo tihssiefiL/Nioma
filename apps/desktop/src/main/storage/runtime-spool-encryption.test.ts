@@ -1,6 +1,6 @@
+import { setFixtureMode } from '../test-permissions'
 import { randomBytes } from 'node:crypto'
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -269,26 +269,27 @@ describe('运行时事件队列加密 spool（第二十一轮）', () => {
     for (let i = 0; i < 10; i += 1) writer.push(tool('s1', `p${i}`, 'PERM_SECRET'))
     const spilled = writer.statsSnapshot().spilledEvents
     expect(spilled).toBeGreaterThan(0)
-    chmodSync(spoolPath, 0o000)
+    setFixtureMode(spoolPath, 0o000)
     const reader = makeQueue({ limit: 4 })
     const blocked = reader.poll()
     expect(blocked.blocked).toBe(true)
     expect(blocked.events).toEqual([])
     expect(reader.statsSnapshot().spoolReadFailures).toBeGreaterThan(0)
-    chmodSync(spoolPath, 0o600)
+    setFixtureMode(spoolPath, 0o600)
     expect(reader.drain().map(label)).toEqual(Array.from({ length: spilled }, (_, i) => `p${i}`))
   })
 
   it('spool 写入失败退回有界内存并按序号保持顺序，恢复写权限后继续加密落盘', () => {
     const { dir, spoolPath, makeQueue } = setup({ mode: 'sync' })
     const spoolDir = join(dir, 'spool')
-    mkdirSync(spoolDir, { recursive: true, mode: 0o500 })
+    mkdirSync(spoolDir, { recursive: true })
+    setFixtureMode(spoolDir, 0o500)
     const queue = makeQueue({ limit: 4 })
     for (let i = 0; i < 10; i += 1) queue.push(tool('s1', `w${i}`, 'WRITEFAIL_SECRET'))
     expect(queue.statsSnapshot().spoolWriteFailures).toBeGreaterThan(0)
     expect(scanFiles(dir, Buffer.from('WRITEFAIL_SECRET'))).toEqual([])
 
-    chmodSync(spoolDir, 0o700)
+    setFixtureMode(spoolDir, 0o700)
     for (let i = 10; i < 20; i += 1) queue.push(tool('s1', `w${i}`, 'WRITEFAIL_SECRET'))
     expect(existsSync(spoolPath)).toBe(true)
     expect(scanFiles(dir, Buffer.from('WRITEFAIL_SECRET'))).toEqual([])

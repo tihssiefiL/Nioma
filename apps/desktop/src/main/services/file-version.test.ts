@@ -1,4 +1,5 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { setFixtureMode } from '../test-permissions'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { lstat as fsLstat, open as fsOpen, realpath as fsRealpath, stat as fsStat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -280,14 +281,14 @@ describe('授权受限文件版本探针', () => {
     expect(result.bytesRead).toBe(0)
     // 真实权限拒绝路径（非 root 环境）同样不产生可复用快照
     try {
-      chmodSync(file, 0o000)
+      setFixtureMode(file, 0o000)
       const denied = await hashFileVersions({ cwd: root, paths: ['noread.txt'], grants: grant(root) })
       if (process.getuid?.() !== 0) {
         expect(denied.verifiable).toBe(false)
         expect(denied.bytesRead).toBe(0)
       }
     } finally {
-      chmodSync(file, 0o600)
+      setFixtureMode(file, 0o600)
     }
   })
 

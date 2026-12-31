@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { ConfigError, parseRealEvalConfig } from './config'
 
@@ -212,7 +213,7 @@ describe('Round 24.2.3 配置路径绑定与费用保证等级校验', () => {
     expect(() => parseRealEvalConfig(['--state-dir', '   '], {})).toThrow(ConfigError)
     const parsed = parseRealEvalConfig(['--run-id', 'bind-run'], {})
     expect(parsed.config.stateDir.length).toBeGreaterThan(0)
-    expect(parsed.config.checkpointPath).toContain('/runs/bind-run/checkpoint.json')
+    expect(parsed.config.checkpointPath).toContain(join('runs', 'bind-run', 'checkpoint.json'))
     expect(parsed.config.reportPath).toBe(
       parsed.config.checkpointPath.replace(/checkpoint\.json$/, 'report.json'),
     )

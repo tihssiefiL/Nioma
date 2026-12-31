@@ -15,6 +15,7 @@ import {
   buildSandboxProfile,
   createSandboxTaskTempDir,
   isSandboxAvailable,
+  shellQuote,
   toShellPaths,
   wrapWithSandbox,
 } from './shell-sandbox'
@@ -83,6 +84,7 @@ export function wrapWithCwdGuard(
 ): string {
   const patterns = new Set<string>()
   for (const root of roots) {
+    if (platform === 'win32') patterns.add(guardPattern(root.replaceAll('\\', '/')))
     for (const form of platform === 'win32' ? toShellPaths(root, platform) : [root]) {
       patterns.add(guardPattern(form))
     }
@@ -109,6 +111,14 @@ export function wrapWithCwdGuard(
     arms('      '),
     '    esac',
     '  fi',
+    // Git Bash 可能把用户临时目录挂载成 /tmp。用内置 pwd -W 比对原生路径。
+    ...(caseInsensitive ? [
+      '  if [ "$__nioma_in" = 0 ]; then',
+      '    case "$(builtin pwd -W 2>/dev/null)/" in',
+      arms('      '),
+      '    esac',
+      '  fi',
+    ] : []),
     ...(caseInsensitive ? ['  [ "$__nioma_nc" = 1 ] && shopt -u nocasematch'] : []),
     '  [ "$__nioma_in" = 1 ] && return 0',
     "  printf 'NIOMA_PATH_GUARD: 工作目录越界: %s\\n' \"$PWD\" >&2",
@@ -254,6 +264,22 @@ export async function authorizeCommand(
     ownedPgids: governance?.registry.ownedPgids() ?? [],
   })
 
+  // Windows 没有 Seatbelt。对显式指向授权外绝对路径的 Bash 写入要求审批。
+  if (process.platform === 'win32' && !powershell && assessment.verdict === 'allow') {
+    const writable = grants.filter(g => g.mode === 'write').map(g => g.root)
+    const outside = absolutePathTokens(command, workdir).some(({ raw, absolute }) =>
+      commandWritesTo(command, raw) && !isInsideAny(absolute, writable))
+    if (outside) {
+      const hit = {
+        rule: { id: 'external-write', title: '向工作区外写入', reason: '目标超出已授权写入目录，请确认命令和路径。' },
+        verdict: 'ask' as const, segment: command,
+      }
+      assessment.verdict = 'ask'
+      assessment.primary = hit
+      assessment.hits.push(hit)
+      assessment.signature = JSON.stringify(['external-write', workdir, command])
+    }
+  }
   if (powershell && assessment.verdict !== 'deny') {
     // POSIX 风险分类器无法完整识别 PowerShell 别名和脚本块，必须显式审批。
     const hit = {
@@ -412,6 +438,11 @@ export function createGrantedBashTool(
             // macOS 上 seatbelt 是 Bash 写隔离的唯一强制层：它不可用时首先拒绝，
             // 不能静默降级成只靠 PWD 守卫执行的裸 shell。
             throw new Error(describeError('SANDBOX_INIT_FAILED', `未找到 ${SANDBOX_EXEC}`))
+          } else if (!powershell) {
+            // Git Bash 和 POSIX shell 也使用逐次创建、退出后清理的临时目录。
+            tempRoot = createSandboxTaskTempDir()
+            const temp = shellQuote(process.platform === 'win32' ? tempRoot.replaceAll('\\', '/') : tempRoot)
+            inner = `export TMPDIR=${temp} TMP=${temp} TEMP=${temp}\n${guarded}`
           } else {
             inner = guarded
           }
@@ -628,6 +659,7 @@ function absolutePathCandidate(token: string, cwd: string): string | null {
   if (!raw) return null
   if (raw === '~') return homedir()
   if (raw.startsWith('~/')) return resolve(homedir(), raw.slice(2))
+  if (process.platform === 'win32' && /^[A-Za-z]:[\\/]/.test(raw)) return resolve(cwd, raw)
   if (raw.startsWith('/')) return resolve(cwd, raw)
   return null
 }

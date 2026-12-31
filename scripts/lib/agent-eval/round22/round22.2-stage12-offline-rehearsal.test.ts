@@ -65,7 +65,7 @@ describe('Round 22.2 第十二阶段：A1 64K 离线候选预算完整演练（�
           const acceptance = run.checks.find((item) => item.id === 'stage12-file-edit-and-acceptance-100')
           expect(acceptance).toBeDefined()
           if (sandbox.probe.ok && !sandbox.hostDeniesChildSandbox) {
-            expect(summary.status).toBe('PASS')
+            expect(summary.status, JSON.stringify(summary.results?.map(item => item.checks.filter(check => !check.passed)))).toBe('PASS')
             expect(summary.ok).toBe(true)
             expect(summary.passed).toBe(3)
             expect(run.status).toBe('PASS')

@@ -72,7 +72,7 @@ describe('加密信封原型（版本化格式、认证、错误处理）', () =
     expect(rawDoc).not.toContain('合成项目')
     expect(rawDoc).not.toContain('中文消息')
     const mode = statSync(join(dir, 'encrypted', 'projects.enc')).mode & 0o777
-    expect(mode).toBe(0o600)
+    expect(mode).toBe(process.platform === 'win32' ? 0o666 : 0o600)
     const rawJsonl = readFileSync(join(dir, 'encrypted', 'sessions/s1/events.enc'), 'utf8')
     expect(rawJsonl).not.toContain('中文')
     expect(rawJsonl.split('\n')[0]).toContain('nioma-encrypted-jsonl')
@@ -86,8 +86,8 @@ describe('加密信封原型（版本化格式、认证、错误处理）', () =
     expect(registryRaw).not.toContain(key.key.toString('hex'))
     expect(registryRaw).not.toContain(key.key.toString('base64'))
     expect(registryRaw).toContain('system-keyring')
-    expect(statSync(join(dir, 'prototype-keys.json')).mode & 0o777).toBe(0o600)
-    expect(statSync(join(dir, 'prototype-instance.json')).mode & 0o777).toBe(0o600)
+    expect(statSync(join(dir, 'prototype-keys.json')).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600)
+    expect(statSync(join(dir, 'prototype-instance.json')).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600)
     expect(JSON.parse(registryRaw).keys[key.kid].wrappedKey).toBeTruthy()
   })
 

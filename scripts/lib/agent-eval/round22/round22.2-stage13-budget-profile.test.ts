@@ -243,7 +243,7 @@ describe('Round 22.2 第十三阶段：A1 64K 预算方案与真实入口收尾'
           cwd: resolve('.'),
           env: {
             ...process.env,
-            HOME: home,
+            HOME: home, USERPROFILE: home,
             NIOMA_EVAL_REAL_AUTHORIZED: '1',
           },
           encoding: 'utf8',
@@ -308,14 +308,14 @@ describe('Round 22.2 第十三阶段：A1 64K 预算方案与真实入口收尾'
         cwd: resolve('.'),
         env: {
           ...process.env,
-          HOME: home,
+          HOME: home, USERPROFILE: home,
           NIOMA_EVAL_REAL_AUTHORIZED: '1',
         },
         encoding: 'utf8',
         timeout: 60_000,
       },
     )
-    expect(result.status).toBe(0)
+    expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).toContain('执行模式=dry-run')
     expect(result.stdout).toContain(`预算方案=${A1_64K_BUDGET_PROFILE_ID}`)
     expect(result.stdout).toContain('真实调用=DISABLED')

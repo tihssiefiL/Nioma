@@ -1,6 +1,6 @@
+import { setFixtureMode } from '../../test-permissions'
 import { randomBytes } from 'node:crypto'
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -166,8 +166,8 @@ describe('M4–M15 元数据异常：不误判为健康空项目，不覆盖旧�
     const first = w.open()
     first.store.createProject({ name: 'M6_PROJECT', root: w.home })
     const path = metaFile(w)
-    chmodSync(path, 0o000)
-    chmodRestores.push(() => chmodSync(path, 0o600))
+    setFixtureMode(path, 0o000)
+    chmodRestores.push(() => setFixtureMode(path, 0o600))
     const broken = w.open()
     const status = broken.store.getRecoveryStatus()
     expect(status.health).toBe('unavailable')

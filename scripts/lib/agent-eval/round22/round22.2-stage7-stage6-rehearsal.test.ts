@@ -51,7 +51,10 @@ describe('Round 22.2 第七阶段：第六阶段场景离线闭环', () => {
         const bashCheck = run.checks.find((item) => item.id === 'bash-real-execution-success')
         expect(bashCheck).toBeDefined()
         if (sandbox.probe.ok && !sandbox.hostDeniesChildSandbox) {
-          expect(summary.status).toBe('PASS')
+          expect(
+            summary.status,
+            JSON.stringify({ checks: run.checks.filter((item) => !item.passed), failedItems: run.failedItems ?? [] }),
+          ).toBe('PASS')
           expect(bashCheck?.passed).toBe(true)
           expect(summary.toolPreflight.ok).toBe(true)
         } else {

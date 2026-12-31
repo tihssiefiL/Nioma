@@ -24,8 +24,9 @@
     "dist:win": "bun --filter @nioma/desktop dist:win",
     "dist:win:arm64": "bun --filter @nioma/desktop dist:win:arm64",
     "typecheck": "bun run scripts/run-tool.ts tsc --noEmit && bun run scripts/run-tool.ts bun-script scripts/typecheck-eval.ts",
-    "check": "bun run typecheck && bun run test && bun run build",
+    "check": "bun run typecheck && bun run test",
     "check:full": "bun run check && bun run smoke",
+    "pretest": "bun run build",
     "test": "bun run scripts/run-tool.ts vitest run",
     "smoke": "bun run scripts/run-tool.ts bun-script scripts/smoke.ts",
     "benchmark:search-index": "bun run scripts/benchmark-search-index.ts",
@@ -77,6 +78,8 @@
     "typecheck:eval": "bun run scripts/run-tool.ts bun-script scripts/typecheck-eval.ts"
   },
   "devDependencies": {
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^24.10.0",
     "@types/react": "^19.3.0",

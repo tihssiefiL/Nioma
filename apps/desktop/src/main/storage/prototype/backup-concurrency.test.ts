@@ -1,6 +1,6 @@
+import { setFixtureMode } from '../../test-permissions'
 import { createCipheriv, randomBytes, scryptSync } from 'node:crypto'
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -39,13 +39,13 @@ function tempDir(prefix = 'nioma-b-'): string {
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     try {
-      chmodSync(dir, 0o700)
+      setFixtureMode(dir, 0o700)
     } catch {
       /* ignore */
     }
     for (const entry of readdirSync(dir)) {
       try {
-        chmodSync(join(dir, entry), 0o700)
+        setFixtureMode(join(dir, entry), 0o700)
       } catch {
         /* ignore */
       }
@@ -323,14 +323,14 @@ describe('B1–B10 备份恢复目标并发安全', () => {
         passphrase: PASSPHRASE,
         hooks: {
           onCheckpoint: (point) => {
-            if (point === 'staging-verified') chmodSync(targetDir, 0o000)
+            if (point === 'staging-verified') setFixtureMode(targetDir, 0o000)
           },
         },
       })
     } catch (error) {
       code = (error as BackupError).code
     } finally {
-      chmodSync(targetDir, 0o700)
+      setFixtureMode(targetDir, 0o700)
     }
     expect(['RESTORE_CONFLICT', 'TARGET_INVALID']).toContain(code)
     expect(readdirSync(targetDir)).toEqual([])

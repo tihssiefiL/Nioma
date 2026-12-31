@@ -13,7 +13,7 @@
  *   NIOMA_RUNTIME_DIAGNOSTICS=1           总是输出完整运行时诊断 JSON（stderr）
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
   collectValidationRuntimeDiagnostics,
@@ -70,7 +70,14 @@ if (!selected) {
 const binDir = dirname(selected.path)
 const childEnv: Record<string, string> = {}
 for (const [key, value] of Object.entries(process.env)) {
-  if (typeof value === 'string') childEnv[key] = value
+  if (typeof value !== 'string') continue
+  // Windows 可能以 Path 传入，避免子进程同时收到 Path 和仅含 Node 的 PATH。
+  const name = process.platform === 'win32' && key.toUpperCase() === 'PATH' ? 'PATH' : key
+  childEnv[name] = value
+}
+// Windows runner 的 TEMP 经常是 8.3 短路径，统一测试夹具与原生 realpath 的路径。
+if (process.platform === 'win32' && entrypoint.id === 'vitest' && childEnv.TEMP) {
+  childEnv.TMP = childEnv.TEMP = realpathSync.native(childEnv.TEMP)
 }
 const currentPath = childEnv.PATH ?? ''
 childEnv.PATH = currentPath ? `${binDir}${process.platform === 'win32' ? ';' : ':'}${currentPath}` : binDir

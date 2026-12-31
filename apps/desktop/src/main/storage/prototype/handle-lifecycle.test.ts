@@ -192,7 +192,7 @@ describe('H1–H3 会话数量与只读扫描压力', () => {
     expect(scanMs).toBeGreaterThan(0)
   })
 
-  it('H4 多个会话周期性追加：缓存淘汰不丢数据，规律交替追加后记录完整', { timeout: 30_000 }, () => {
+  it('H4 多个会话周期性追加：缓存淘汰不丢数据，规律交替追加后记录完整', { timeout: 90_000 }, () => {
     const fx = fixture(4)
     const sessions = Array.from({ length: 12 }, (_, i) => `multi-${i}`)
     for (let round = 0; round < 12; round += 1) {

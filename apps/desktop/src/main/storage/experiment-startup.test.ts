@@ -1,6 +1,6 @@
+import { setFixtureMode } from '../test-permissions'
 import { randomBytes } from 'node:crypto'
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -161,12 +161,12 @@ describe('启动决策矩阵：明文 / 加密 / 阻塞', () => {
     res.storage?.close()
     writeFileSync(metaFile, original)
 
-    chmodSync(metaFile, 0o000)
-    chmodRestores.push(() => chmodSync(metaFile, 0o600))
+    setFixtureMode(metaFile, 0o000)
+    chmodRestores.push(() => setFixtureMode(metaFile, 0o600))
     res = resolveEncryptedStorageExperiment({ env: envFor(home, key), configDir: home })
     expect(res.startup?.decision).toBe('encrypted-permission-denied')
     res.storage?.close()
-    chmodSync(metaFile, 0o600)
+    setFixtureMode(metaFile, 0o600)
 
     const stateFile = join(root, 'state', 'storage-state.json')
     writeFileSync(stateFile, JSON.stringify({ format: 'nioma-encrypted-storage-state', schemaVersion: 99 }), 'utf8')

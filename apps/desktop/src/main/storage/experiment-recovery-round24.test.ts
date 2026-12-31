@@ -1,7 +1,7 @@
+import { setFixtureMode } from '../test-permissions'
 import { randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -44,7 +44,7 @@ function tempDir(prefix: string): string {
 afterEach(() => {
   for (const dir of dirs.splice(0)) {
     try {
-      chmodSync(dir, 0o700)
+      setFixtureMode(dir, 0o700)
     } catch {
       /* ignore */
     }
@@ -396,7 +396,7 @@ describe('round24 restore transaction safety', () => {
           onStep(step) {
             if (step === 'final-verifying') {
               writeFileSync(join(target.root, 'user-note.txt'), 'keep-r19')
-              chmodSync(join(target.root, 'state'), 0o500)
+              setFixtureMode(join(target.root, 'state'), 0o500)
               // 让状态写入（journal / failure evidence）发生磁盘错误
               throw new Error('injected failure while state dir read-only')
             }
@@ -406,7 +406,7 @@ describe('round24 restore transaction safety', () => {
     } catch {
       threw = true
     } finally {
-      chmodSync(join(target.root, 'state'), 0o700)
+      setFixtureMode(join(target.root, 'state'), 0o700)
     }
     expect(threw).toBe(true)
     // 失败状态写入失败时事务日志保持 final-verifying → 仍被判定为未完成

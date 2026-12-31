@@ -1,6 +1,6 @@
+import { setFixtureMode } from '../test-permissions'
 import {
   appendFileSync,
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -80,16 +80,16 @@ function blockerDir(dir: string): string {
 function blockDir(path: string): void {
   mkdirSync(path, { recursive: true })
   const file = join(path, 'events.jsonl')
-  if (existsSync(file)) chmodSync(file, 0o400)
-  chmodSync(path, 0o500)
+  if (existsSync(file)) setFixtureMode(file, 0o400)
+  setFixtureMode(path, 0o500)
 }
 
 /** 恢复 spool 目录可写。 */
 function unblockDir(path: string): void {
   mkdirSync(path, { recursive: true })
-  chmodSync(path, 0o700)
+  setFixtureMode(path, 0o700)
   const file = join(path, 'events.jsonl')
-  if (existsSync(file)) chmodSync(file, 0o600)
+  if (existsSync(file)) setFixtureMode(file, 0o600)
 }
 
 afterEach(() => {

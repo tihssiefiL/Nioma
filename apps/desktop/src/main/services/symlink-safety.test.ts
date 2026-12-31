@@ -115,7 +115,7 @@ describe('软链接写入安全（F13–F24）', () => {
     const t = tools(root)
     await t.write.execute('w1', { path: link, content: 'new' })
     expect(lstatSync(link).isSymbolicLink()).toBe(true)
-    expect(readlinkSync(link)).toBe('../target.txt')
+    expect(readlinkSync(link)).toBe(join('..', 'target.txt'))
     expect(readFileSync(target, 'utf8')).toBe('new')
   })
 
@@ -304,10 +304,11 @@ describe('软链接写入安全（F13–F24）', () => {
     const file = join(root, 'plain.txt')
     writeFileSync(file, 'old')
     chmodSync(file, 0o640)
+    const originalMode = statSync(file).mode & 0o777
     const t = tools(root)
     await t.write.execute('w1', { path: file, content: 'new' })
     expect(readFileSync(file, 'utf8')).toBe('new')
-    expect(statSync(file).mode & 0o777).toBe(0o640)
+    expect(statSync(file).mode & 0o777).toBe(originalMode)
     expect(tempFiles(root)).toEqual([])
   })
 })

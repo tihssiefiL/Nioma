@@ -15,7 +15,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ConfigError, parseRealEvalConfig } from './config'
 import {
@@ -29,6 +29,8 @@ import {
 const here = dirname(fileURLToPath(import.meta.url))
 const WORKER = join(here, 'lock-worker.ts')
 const HOOK = join(here, 'ts-resolve-hook.mjs')
+// Windows 上 Node 的 --import 只接受 file:// URL，不接受裸盘符路径。
+const HOOK_URL = pathToFileURL(HOOK).href
 const repoRoot = resolve(here, '../../../..')
 
 const tmpDirs: string[] = []
@@ -69,7 +71,7 @@ function runWorker(
   const isBun = typeof (process.versions as Record<string, string | undefined>).bun === 'string'
   const args = isBun
     ? [WORKER, JSON.stringify(payload)]
-    : ['--import', HOOK, WORKER, JSON.stringify(payload)]
+    : ['--import', HOOK_URL, WORKER, JSON.stringify(payload)]
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, args, {
       cwd: options.cwd ?? repoRoot,

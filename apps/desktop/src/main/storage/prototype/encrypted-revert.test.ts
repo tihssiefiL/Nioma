@@ -1,6 +1,6 @@
+import { setFixtureMode } from '../../test-permissions'
 import { randomBytes } from 'node:crypto'
 import {
-  chmodSync,
   existsSync,
   realpathSync,
   lstatSync,
@@ -164,13 +164,14 @@ describe('F1–F6 加密备份下的真实撤销语义', () => {
     const f = fx()
     const target = join(f.project, 'app.ts')
     writeFileSync(target, 'const before = 1\n', 'utf8')
-    chmodSync(target, 0o755)
+    setFixtureMode(target, 0o755)
+    const originalMode = statMode(target)
     const changes = f.write('s1', 't1', 'run-2', target, 'const after = 2\n')
     recordTurn(f.log, 's1', 't1', changes)
     expect(readFileSync(target, 'utf8')).toBe('const after = 2\n')
     f.revert.revert('s1', 't1', target, grants(f.project))
     expect(readFileSync(target, 'utf8')).toBe('const before = 1\n')
-    expect(statMode(target)).toBe(0o755)
+    expect(statMode(target)).toBe(originalMode)
   })
 
   it('F3 连续修改与多次撤销：按轮次回退到中间版本与初始版本', () => {
@@ -240,8 +241,8 @@ describe('F7–F11 备份失败、密钥/文件异常与外部修改保护', () 
     writeFileSync(target, 'original\n', 'utf8')
     const backupRoot = join(f.rootDir, 'change-backups')
     mkdirSync(backupRoot, { recursive: true })
-    chmodSync(backupRoot, 0o500)
-    chmodRestores.push(() => chmodSync(backupRoot, 0o700))
+    setFixtureMode(backupRoot, 0o500)
+    chmodRestores.push(() => setFixtureMode(backupRoot, 0o700))
     const collector = new ChangeCollector(
       join(f.home, 'backups', 'run-fail'),
       { sessionId: 's1', runId: 'run-fail' },
@@ -249,7 +250,7 @@ describe('F7–F11 备份失败、密钥/文件异常与外部修改保护', () 
     )
     expect(() => collector.prepareWrite(target, 'original\n', 'changed\n')).toThrowError(/备份/)
     expect(readFileSync(target, 'utf8')).toBe('original\n')
-    chmodSync(backupRoot, 0o700)
+    setFixtureMode(backupRoot, 0o700)
   })
 
   it('F8 密钥不可用：撤销进入明确不可恢复状态，目标不被覆盖', () => {

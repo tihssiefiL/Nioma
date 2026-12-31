@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url'
 /**
  * `nioma-page://` 协议接线：注册 + 每浏览器会话安装 handler。
  *
@@ -50,7 +51,7 @@ export async function handlePageRequest(request: Request): Promise<Response> {
   if (!target) return forbidden()
 
   // MIME、Range、缓存全部交给 Chromium 原生文件加载器，不自己手写流。
-  return net.fetch(`file://${target.split('/').map(encodeURIComponent).join('/')}`)
+  return net.fetch(pathToFileURL(target).href)
 }
 
 /** 给页面用的浏览器会话安装 handler；同一 Session 只装一次。 */

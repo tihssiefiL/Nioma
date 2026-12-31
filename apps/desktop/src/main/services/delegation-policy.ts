@@ -160,8 +160,10 @@ export function normalizeHintPath(raw: string, projectRoot: string): string {
   const trimmed = raw.trim()
   if (!trimmed) return ''
   const absolute = trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed) ? trimmed : `${projectRoot}/${trimmed}`
+  // Windows 盘符是路径根，不能再补一个前导斜杠，也不能被 .. 弹出。
+  const drive = /^[A-Za-z]:(?=[\\/])/.exec(absolute)?.[0] ?? ''
   const parts: string[] = []
-  for (const piece of absolute.replace(/\\/g, '/').split('/')) {
+  for (const piece of absolute.slice(drive.length).replace(/\\/g, '/').split('/')) {
     if (!piece || piece === '.') continue
     if (piece === '..') {
       parts.pop()
@@ -169,7 +171,7 @@ export function normalizeHintPath(raw: string, projectRoot: string): string {
     }
     parts.push(piece)
   }
-  return `/${parts.join('/')}`
+  return `${drive}/${parts.join('/')}`
 }
 
 function normalizeList(list: unknown, projectRoot: string): string[] {

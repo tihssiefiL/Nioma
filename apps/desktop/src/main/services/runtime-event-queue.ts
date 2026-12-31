@@ -746,7 +746,9 @@ export class RuntimeEventQueue {
     }
     let fd: number | null = null
     try {
-      const size = statSync(this.spoolPath).size
+      const info = statSync(this.spoolPath)
+      if (!info.isFile()) throw new Error('spool 路径不是普通文件')
+      const size = info.size
       if (size <= this.spoolOffset) {
         this.cleanupSpoolFile()
         return empty
@@ -797,6 +799,7 @@ export class RuntimeEventQueue {
     if (!this.spoolPath) return empty
     try {
       const info = await stat(this.spoolPath)
+      if (!info.isFile()) throw new Error('spool 路径不是普通文件')
       if (info.size <= this.spoolOffset) {
         await this.cleanupSpoolFileAsync()
         return empty
@@ -1005,6 +1008,16 @@ export class RuntimeEventQueue {
     if (parsed.blocked) {
       this.restoreSnapshot(snapshot)
       return { events: [], blocked: true }
+    }
+    // 快照建立时仍在写盘的批次可能随后失败并退回活动缓冲。
+    // 读盘已等待前序写入，只归并本次水位内的回退事件，避免后来的事件先交付。
+    if (this.memorySpill.length > 0) {
+      this.memorySpill = this.memorySpill.filter(item => {
+        if (item.order > snapshot.watermark) return true
+        snapshot.memorySpill.push(item)
+        this.memorySpillBytes -= item.bytes
+        return false
+      })
     }
     return { events: this.buildBatch(snapshot, parsed.events), blocked: false }
   }

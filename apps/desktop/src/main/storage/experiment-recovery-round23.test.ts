@@ -1,7 +1,7 @@
+import { setFixtureMode } from '../test-permissions'
 import { createHash, randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -48,7 +48,7 @@ function tempDir(prefix: string): string {
 afterEach(() => {
   for (const dir of dirs.splice(0)) {
     try {
-      chmodSync(dir, 0o700)
+      setFixtureMode(dir, 0o700)
     } catch {
       /* ignore */
     }
@@ -567,7 +567,7 @@ describe('round23 backup/restore integrity', () => {
     const readBack = changeStoreB.readText(restoredBackupPath)
     expect(readBack).toEqual({ state: 'ok', text: markers.changeBackup })
     const restoredJournal = changeStoreB.readJournal(join(restoredBackupPath, '..', 'journal.json'))
-    expect(JSON.stringify(restoredJournal)).toContain(workspaceFile)
+    expect(JSON.stringify(restoredJournal)).toContain(JSON.stringify(workspaceFile).slice(1, -1))
     // 工作区未授权文件不会被自动创建/修改
     expect(readFileSync(workspaceFile, 'utf8')).toBe(markers.changeBackup)
 
@@ -947,7 +947,7 @@ describe('round23 backup/restore integrity', () => {
       keyring: new MockSystemKeyring(`eacces-${nonce}`, randomBytes(32)),
       namespace: 'experiment',
     })
-    chmodSync(deniedHome, 0o500)
+    setFixtureMode(deniedHome, 0o500)
     try {
       expectBackupError(
         () =>
@@ -961,7 +961,7 @@ describe('round23 backup/restore integrity', () => {
         'RESTORE_IO_FAILED',
       )
     } finally {
-      chmodSync(deniedHome, 0o700)
+      setFixtureMode(deniedHome, 0o700)
     }
     expect(existsSync(deniedRoot)).toBe(false)
 

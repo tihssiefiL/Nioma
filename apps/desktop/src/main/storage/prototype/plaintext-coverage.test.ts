@@ -48,7 +48,7 @@ function scanForMarker(root: string, marker: string): string[] {
       if (entry.isDirectory()) walk(full)
       else if (entry.isFile()) {
         const data = readFileSync(full)
-        if (data.includes(Buffer.from(marker, 'utf8'))) hits.push(relative(root, full))
+        if (data.includes(Buffer.from(marker, 'utf8'))) hits.push(relative(root, full).replaceAll('\\', '/'))
       }
     }
   }

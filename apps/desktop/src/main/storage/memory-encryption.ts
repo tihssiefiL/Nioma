@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   markMemoryInitialized,
   bumpStorageGeneration,
@@ -34,7 +34,8 @@ const MEMORY_RELATIVE = 'memory.json.enc'
 function resolveInsideRoot(rootDir: string, target: string): string {
   const base = resolve(rootDir)
   const full = resolve(target)
-  if (full !== base && !full.startsWith(`${base}/`)) {
+  const rel = relative(base, full)
+  if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) {
     throw new Error('路径超出加密记忆目录')
   }
   return full
@@ -258,7 +259,7 @@ export function restoreEncryptedMemoryBackup(
   const rootDir = resolve(options.rootDir)
   const backupDir = memoryBackupDir(rootDir)
   const source = resolve(backupPath)
-  if (!source.startsWith(`${backupDir}/`)) {
+  if (!source.startsWith(`${backupDir}${sep}`)) {
     throw new Error('恢复来源必须是隔离记忆备份目录内的文件')
   }
   if (!existsSync(source)) throw new Error('记忆备份文件不存在')

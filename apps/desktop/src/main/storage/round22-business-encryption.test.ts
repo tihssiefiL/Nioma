@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AttachmentService, AttachmentStorageError } from '../services/attachment-service'
 import { RemoteAttachmentStore } from '../services/remote/remote-attachments'
@@ -133,7 +133,7 @@ describe('round22 attachment encryption', () => {
     expect(list.map((i) => i.name)).toContain('R22_FILE_NAME_note.md')
     const runtimeText = service.resolve('s1', [imported[0]!.id])[0]!
     expect(runtimeText.text).toContain('R22_ATTACH_MD')
-    expect(runtimeText.path.startsWith('/__nioma_encrypted_attachments__/')).toBe(true)
+    expect(runtimeText.path.startsWith(join('/__nioma_encrypted_attachments__', '/'))).toBe(true)
     const runtimeImage = service.resolve('s1', [imported[3]!.id])[0]!
     expect(runtimeImage.data).toBe(pngWithMarker.toString('base64'))
 
@@ -746,7 +746,7 @@ describe('round22 runtime context spill encryption', () => {
     let spilledPath = ''
     const wrapped = withSpill(tool as never, join(rootDir, 'spill', 'run-1'), (path, text) => {
       spilledPath = path
-      storage.writeText(`spill/${path.split('/').pop()}`, text)
+      storage.writeText(`spill/${basename(path)}`, text)
     })
     const result = await (wrapped.execute as any)('call-1', {}, undefined, undefined, {})
     expect(spilledPath).toContain('call-1.txt')

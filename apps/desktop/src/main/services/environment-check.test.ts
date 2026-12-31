@@ -3,8 +3,9 @@ import { delimiter, dirname } from 'node:path'
 import { checkEnvironment } from './environment-check'
 
 it('checks the selected PATH and exposes only listed variables', async () => {
-  const result = await checkEnvironment({ PATH: dirname(process.execPath), JAVA_HOME: '/jdk', API_KEY: 'private' })
-  expect(result.tools.find(tool => tool.command === 'node')?.version).toBe(process.version)
+  const result = await checkEnvironment({ PATH: dirname(process.execPath), ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE } : {}), JAVA_HOME: '/jdk', API_KEY: 'private' })
+  const node = result.tools.find(tool => tool.command === 'node')
+  expect(node?.version, JSON.stringify(node)).toBe(process.version)
   expect(result.variables).toContainEqual({ name: 'JAVA_HOME', value: '/jdk' })
   expect(JSON.stringify(result)).not.toContain('private')
 })

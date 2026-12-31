@@ -1,6 +1,6 @@
+import { setFixtureMode } from './test-permissions'
 import { spawn } from 'node:child_process'
 import {
-  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -26,7 +26,7 @@ afterEach(() => {
   for (const dir of created.splice(0)) {
     // 权限类故障注入后恢复可清理状态。
     try {
-      chmodSync(dir, 0o755)
+      setFixtureMode(dir, 0o755)
     } catch {
       // 目录可能已被清理。
     }
@@ -317,7 +317,8 @@ describe('requestSerializedSingleInstanceLock', () => {
     mkdirSync(lockDir)
     writeFileSync(join(lockDir, 'owner.pid'), '2147483647', 'utf8')
     // 锁目录自身只读：递归删除在移除 owner.pid 时立即失败，锁目录仍然原样存在。
-    chmodSync(lockDir, 0o555)
+    if (process.platform === 'win32') setFixtureMode(join(lockDir, 'owner.pid'), 0o400)
+    setFixtureMode(lockDir, 0o555)
     try {
       const outcome = await runSerializedChild(childEnv(userData, 'basic', 50), 900)
       expect(outcome.timedOut).toBe(false)
@@ -331,7 +332,8 @@ describe('requestSerializedSingleInstanceLock', () => {
       expect(existsSync(lockDir)).toBe(true)
       expect(readFileSync(join(lockDir, 'owner.pid'), 'utf8')).toBe('2147483647')
     } finally {
-      chmodSync(lockDir, 0o755)
+      setFixtureMode(lockDir, 0o755)
+      if (process.platform === 'win32') setFixtureMode(join(lockDir, 'owner.pid'), 0o600)
     }
   })
 

@@ -1,7 +1,7 @@
+import { setFixtureMode } from '../../test-permissions'
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -133,14 +133,14 @@ describe('G1–G4 标记目录/写入/原子替换失败', () => {
     const fx = fixture()
     const { storage } = fx.open()
     mkdirSync(fx.rootDir, { recursive: true })
-    chmodSync(fx.rootDir, 0o500)
-    chmodRestores.push(() => chmodSync(fx.rootDir, 0o700))
+    setFixtureMode(fx.rootDir, 0o500)
+    chmodRestores.push(() => setFixtureMode(fx.rootDir, 0o700))
     expect(errorCodeOf(() => storage.appendEvent('s1', { type: 'message/user', text: 'G1' }))).toBe(
       'SESSION_MARKER_WRITE_FAILED',
     )
     expect(existsSync(logPath(fx))).toBe(false)
     storage.close()
-    chmodSync(fx.rootDir, 0o700)
+    setFixtureMode(fx.rootDir, 0o700)
     const retry = fx.open()
     retry.storage.appendEvent('s1', { type: 'message/user', text: 'G1' })
     expect(retry.storage.readText('s1')).toContain('G1')
@@ -164,8 +164,8 @@ describe('G1–G4 标记目录/写入/原子替换失败', () => {
   it('G3 标记写入失败：append 不成功、没有日志文件；连续重试仍失败直到条件恢复', () => {
     const fx = fixture()
     mkdirSync(markerDir(fx), { recursive: true })
-    chmodSync(markerDir(fx), 0o500)
-    chmodRestores.push(() => chmodSync(markerDir(fx), 0o700))
+    setFixtureMode(markerDir(fx), 0o500)
+    chmodRestores.push(() => setFixtureMode(markerDir(fx), 0o700))
     const { storage } = fx.open()
     for (let i = 0; i < 3; i += 1) {
       expect(errorCodeOf(() => storage.appendEvent('s1', { type: 'message/user', text: 'G3' }))).toBe(
@@ -175,7 +175,7 @@ describe('G1–G4 标记目录/写入/原子替换失败', () => {
       expect(existsSync(logPath(fx))).toBe(false)
     }
     storage.close()
-    chmodSync(markerDir(fx), 0o700)
+    setFixtureMode(markerDir(fx), 0o700)
     const retry = fx.open()
     retry.storage.appendEvent('s1', { type: 'message/user', text: 'G3' })
     expect(retry.storage.readText('s1')).toContain('G3')
@@ -188,8 +188,8 @@ describe('G1–G4 标记目录/写入/原子替换失败', () => {
     // 先创建密钥（注册表写入不受后续目录权限影响）。
     first.provider.getOrCreateKey('session-events', { create: true })
     writePendingMarker(fx)
-    chmodSync(markerDir(fx), 0o500)
-    chmodRestores.push(() => chmodSync(markerDir(fx), 0o700))
+    setFixtureMode(markerDir(fx), 0o500)
+    chmodRestores.push(() => setFixtureMode(markerDir(fx), 0o700))
     first.storage.appendEvent('s1', { type: 'message/user', text: 'G4_COMMITTED' })
     expect(existsSync(logPath(fx))).toBe(true)
     const diagnostics = first.storage.getDiagnostics()
@@ -199,7 +199,7 @@ describe('G1–G4 标记目录/写入/原子替换失败', () => {
     // 记录已提交且可读（不是空会话），标记仍为 pending。
     expect(first.storage.readText('s1')).toContain('G4_COMMITTED')
     first.storage.close()
-    chmodSync(markerDir(fx), 0o700)
+    setFixtureMode(markerDir(fx), 0o700)
     const retry = fx.open()
     retry.storage.appendEvent('s1', { type: 'message/user', text: 'G4_SECOND' })
     const marker = JSON.parse(readFileSync(markerPath(fx), 'utf8'))

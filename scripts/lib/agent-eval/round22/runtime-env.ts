@@ -15,7 +15,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { posix, win32, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const EVAL_RUNTIME_REQUIREMENT = {
@@ -269,6 +269,7 @@ export function collectRuntimeCandidates(deps: RuntimeDiscoveryDeps = {}): Runti
   const exists = deps.exists ?? existsSync
   const isExecutable = deps.isExecutable ?? isExecutableFile
   const probe = deps.probeVersion ?? probeExecutableVersion
+  const { delimiter, join, resolve } = platform === 'win32' ? win32 : posix
   const binName = bunExecutableName(platform)
 
   const raw: Array<{ path: string; source: RuntimeCandidate['source'] }> = []
@@ -426,7 +427,7 @@ export function collectEvalRuntimeDiagnostics(options: RuntimeDiagnosticsOptions
     playwright: { version: playwrightVersion },
     proxyEnv: describeProxyEnv(env),
     path: {
-      entries: (env.PATH ?? '').split(delimiter).filter(Boolean),
+      entries: (env.PATH ?? '').split((options.platform ?? process.platform) === 'win32' ? ';' : ':').filter(Boolean),
       candidates,
     },
   }

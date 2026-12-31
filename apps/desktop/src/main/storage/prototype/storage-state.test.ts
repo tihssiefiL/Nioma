@@ -1,6 +1,6 @@
+import { setFixtureMode } from '../../test-permissions'
 import { randomBytes } from 'node:crypto'
 import {
-  chmodSync,
   mkdirSync,
   copyFileSync,
   existsSync,
@@ -152,8 +152,8 @@ describe('S1–S5 空会话、缺失日志、不可访问与密钥不可用', ()
     seedSession(fx, 's4', 1)
     fx.storage.close()
     const before = statSync(eventsPath(fx, 's4')).size
-    chmodSync(eventsPath(fx, 's4'), 0o000)
-    restores.push(() => chmodSync(eventsPath(fx, 's4'), 0o600))
+    setFixtureMode(eventsPath(fx, 's4'), 0o000)
+    restores.push(() => setFixtureMode(eventsPath(fx, 's4'), 0o600))
     const result = fx.storage.readTextResult('s4')
     expect(result.state).toBe('unavailable')
     expect(result.error?.code).not.toBe('SESSION_LOG_MISSING')
@@ -162,7 +162,7 @@ describe('S1–S5 空会话、缺失日志、不可访问与密钥不可用', ()
       SessionStorageError,
     )
     expect(statSync(eventsPath(fx, 's4')).size).toBe(before)
-    chmodSync(eventsPath(fx, 's4'), 0o600)
+    setFixtureMode(eventsPath(fx, 's4'), 0o600)
     expect(fx.storage.getSessionHealth('s4').state).toBe('available')
   })
 
@@ -364,10 +364,10 @@ describe('S12–S14 搜索索引瞬时失败保留与恢复，项目元数据加
     expect(countDocs()).toBeGreaterThan(0)
     const before = countDocs()
     // 文件暂时不可读（权限变化）后触发重建。
-    chmodSync(eventsPath(fx, 's12'), 0o000)
+    setFixtureMode(eventsPath(fx, 's12'), 0o000)
     restores.push(() => {
       try {
-        chmodSync(eventsPath(fx, 's12'), 0o600)
+        setFixtureMode(eventsPath(fx, 's12'), 0o600)
       } catch {
         /* ignore */
       }
@@ -377,7 +377,7 @@ describe('S12–S14 搜索索引瞬时失败保留与恢复，项目元数据加
     drain(engine)
     expect(countDocs()).toBe(before)
     // 恢复权限后重新索引并恢复正常搜索。
-    chmodSync(eventsPath(fx, 's12'), 0o600)
+    setFixtureMode(eventsPath(fx, 's12'), 0o600)
     engine.touch(['s12'])
     drain(engine)
     const hits = engine.query({ query: 'ALPHA_STATE', sessions: descriptors('s12') })

@@ -108,7 +108,8 @@ describe('resolveElectronUserDataDir', () => {
     mkdirSync(inner, { recursive: true })
     const deepLink = join(root, 'deep-link')
     linkDirectory(inner, deepLink)
-    const createdAfter = join(root, 'other', 'created-after')
+    // Windows 在解析链接之前先折叠 ..。
+    const createdAfter = process.platform === 'win32' ? join(root, 'created-after') : join(root, 'other', 'created-after')
     const viaDotDot = `${deepLink}/../created-after`
     const expected = resolveElectronUserDataDir(appData, createdAfter)
     expect(resolveElectronUserDataDir(appData, viaDotDot)).toBe(expected)

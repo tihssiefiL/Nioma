@@ -126,6 +126,11 @@ function harness(options: { fileVersionIo?: boolean; limits?: Partial<Delegation
   }
 }
 
+// 文件版本检查包含异步 I/O，收到实际派发后再模拟运行结束。
+function waitForStart(h: Harness, count: number) {
+  return vi.waitFor(() => expect(h.runtime.starts).toHaveLength(count), { interval: 10, timeout: 5_000 })
+}
+
 async function settle(ms = 5): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -223,9 +228,6 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
     const file = join(h.projectRoot, 'src.ts')
     writeFileSync(file, 'v1\n')
     const task: DelegationTask = { task: '检查 src.ts', role: 'explore', readPaths: ['src.ts'] }
-    // 文件版本检查涉及异步 I/O，等运行时实际收到派发后再模拟完成。
-    const waitForStart = (count: number) =>
-      vi.waitFor(() => expect(h.runtime.starts).toHaveLength(count), { interval: 10, timeout: 5_000 })
     const run = (runId: string) =>
       h.service.delegateWith({
         sessionId: h.parentId,
@@ -234,15 +236,22 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
         policy: { writeScope: 'readonly' },
       })
     const first = run('r1')
-    await waitForStart(1)
+    await waitForStart(h, 1)
     finish(h, h.runtime.starts.at(-1)!.sessionId, 'done', 'v1')
     await first
-    // 未变化：拒绝重复派发
-    await expect(run('r2')).rejects.toThrow(/DELEGATION_DUPLICATE/)
+    // 未变化：拒绝重复派发（显式 try/catch，避免 rejects 断言在 Windows 上遗留未处理拒绝）
+    let duplicateError: unknown
+    try {
+      await run('r2')
+    } catch (error) {
+      duplicateError = error
+    }
+    expect(duplicateError).toBeInstanceOf(Error)
+    expect((duplicateError as Error).message).toMatch(/DELEGATION_DUPLICATE/)
     // 文件变化：允许
     writeFileSync(file, 'v2\n')
     const third = run('r3')
-    await waitForStart(2)
+    await waitForStart(h, 2)
     finish(h, h.runtime.starts.at(-1)!.sessionId, 'done', 'v2')
     await third
     // 删除：允许
@@ -253,7 +262,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await waitForStart(3)
+    await waitForStart(h, 3)
     finish(h, h.runtime.starts.at(-1)!.sessionId, 'done', 'missing')
     await expect(fourth).resolves.toHaveLength(1)
     // 重新创建：仍允许
@@ -264,7 +273,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await waitForStart(4)
+    await waitForStart(h, 4)
     finish(h, h.runtime.starts.at(-1)!.sessionId, 'done', 'v2')
     await expect(fifth).resolves.toHaveLength(1)
   })
@@ -291,8 +300,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
-    expect(h.runtime.starts).toHaveLength(1)
+    await waitForStart(h, 1)
     finish(h, h.runtime.starts[0]!.sessionId, 'done', '无法读取')
     await first
     // 没有任何版本读取落在项目外真实目标上
@@ -305,8 +313,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
-    expect(h.runtime.starts).toHaveLength(2)
+    await waitForStart(h, 2)
     finish(h, h.runtime.starts[1]!.sessionId, 'done', '再次无法读取')
     await expect(second).resolves.toHaveLength(1)
   })
@@ -322,7 +329,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
+    await waitForStart(h, 1)
     finish(h, h.runtime.starts[0]!.sessionId, 'done', '太大')
     await first
     expect(h.versionReads).toEqual([])
@@ -334,8 +341,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
-    expect(h.runtime.starts).toHaveLength(2)
+    await waitForStart(h, 2)
     finish(h, h.runtime.starts[1]!.sessionId, 'done', '仍然太大')
     await expect(second).resolves.toHaveLength(1)
   })
@@ -349,7 +355,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [{ task: '分析项目', role: 'explore' }],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
+    await waitForStart(h, 1)
     finish(h, h.runtime.starts[0]!.sessionId, 'done')
     await nodecl
     const nodecl2 = h.service.delegateWith({
@@ -358,8 +364,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [{ task: '分析项目', role: 'explore' }],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
-    expect(h.runtime.starts).toHaveLength(2)
+    await waitForStart(h, 2)
     finish(h, h.runtime.starts[1]!.sessionId, 'done')
     await nodecl2
 
@@ -376,7 +381,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [writeTask],
       policy: { writeScope: 'project-write' },
     })
-    await settle()
+    await waitForStart(h, 3)
     finish(h, h.runtime.starts[2]!.sessionId, 'done')
     await w1
     const w2 = h.service.delegateWith({
@@ -385,8 +390,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [writeTask],
       policy: { writeScope: 'project-write' },
     })
-    await settle()
-    expect(h.runtime.starts).toHaveLength(4)
+    await waitForStart(h, 4)
     finish(h, h.runtime.starts[3]!.sessionId, 'done')
     await w2
 
@@ -403,7 +407,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [verifyTask],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
+    await waitForStart(h, 5)
     finish(h, h.runtime.starts[4]!.sessionId, 'done')
     await v1
     const v2 = h.service.delegateWith({
@@ -412,8 +416,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [verifyTask],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
-    expect(h.runtime.starts).toHaveLength(6)
+    await waitForStart(h, 6)
     finish(h, h.runtime.starts[5]!.sessionId, 'done')
     await v2
   })
@@ -441,8 +444,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
         items,
         policy: { writeScope: 'readonly' },
       })
-      await settle(10)
-      expect(h.runtime.starts).toHaveLength((index + 1) * 2)
+      await waitForStart(h, (index + 1) * 2)
       for (const start of h.runtime.starts.slice(index * 2)) finish(h, start.sessionId)
       await expect(pending).resolves.toHaveLength(2)
     }
@@ -457,8 +459,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       ],
       policy: { writeScope: 'readonly' },
     })
-    await settle(10)
-    expect(h.runtime.starts).toHaveLength(7)
+    await waitForStart(h, 7)
     finish(h, h.runtime.starts[6]!.sessionId, 'done', '结论')
     const outcomes = await dup
     expect(outcomes[1]?.deduplicatedFrom).toBe(outcomes[0]?.childSessionId)
@@ -474,7 +475,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
+    await waitForStart(h, 1)
     finish(h, h.runtime.starts[0]!.sessionId, 'done')
     await first
     // 切换到 m-2：指纹变化，不判重复
@@ -485,8 +486,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
-    expect(h.runtime.starts).toHaveLength(2)
+    await waitForStart(h, 2)
     finish(h, h.runtime.starts[1]!.sessionId, 'done')
     await expect(pending).resolves.toHaveLength(1)
   })
@@ -515,8 +515,7 @@ describe('R13-3 同一父运行多批次超时隔离', () => {
       items: [{ task: '批次 B', role: 'explore', readPaths: ['b.ts'] }],
       policy: { writeScope: 'readonly' },
     })
-    await settle(10)
-    expect(h.runtime.starts).toHaveLength(2)
+    await waitForStart(h, 2)
     const [sa, sb] = h.runtime.starts.map((item) => item.sessionId)
     await expect(a).resolves.toMatchObject([{ status: 'timeout' }])
     expect(h.runtime.cancelled).toEqual([`run-${sa}`])
@@ -562,8 +561,7 @@ describe('R13-3 同一父运行多批次超时隔离', () => {
       items: [{ task: '批次 B', role: 'explore', readPaths: ['b.ts'] }],
       policy: { writeScope: 'readonly' },
     })
-    await settle(5)
-    expect(h.runtime.starts).toHaveLength(1)
+    await waitForStart(h, 1)
     const a = h.service.delegateWith({
       sessionId: h.parentId,
       runId: 'same-parent',
@@ -579,8 +577,7 @@ describe('R13-3 同一父运行多批次超时隔离', () => {
     expect(h.runtime.cancelled).toEqual([])
     finish(h, h.runtime.starts[0]!.sessionId, 'done', 'B ok')
     await b
-    await settle(5)
-    expect(h.runtime.starts).toHaveLength(1)
+    await waitForStart(h, 1)
     expect(h.service.activeChildCount()).toBe(0)
     expect(h.service.concurrencyStats().active).toBe(0)
     expect(h.service.concurrencyStats().queued).toBe(0)
@@ -625,8 +622,7 @@ describe('R13-3 同一父运行多批次超时隔离', () => {
       items: [{ task: '批次 B', role: 'explore', readPaths: ['b.ts'] }],
       policy: { writeScope: 'readonly' },
     })
-    await settle(10)
-    expect(h.runtime.starts).toHaveLength(2)
+    await waitForStart(h, 2)
     await h.service.cancelForRun('parent-stop')
     expect(h.runtime.cancelled).toHaveLength(2)
     for (const start of h.runtime.starts) {

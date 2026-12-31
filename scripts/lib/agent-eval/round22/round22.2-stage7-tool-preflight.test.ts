@@ -43,7 +43,7 @@ describe('Round 22.2 第七阶段：工具能力预检', () => {
     expect(result.cleanup.residualPaths).toEqual([])
 
     if (sandbox.probe.ok && !sandbox.hostDeniesChildSandbox) {
-      expect(result.ok).toBe(true)
+      expect(result.ok, JSON.stringify(result.checks.filter(check => !check.passed))).toBe(true)
       expect(result.missingCritical).toEqual([])
       expect(result.blocker).toBeNull()
       expect(result.checks.find((item) => item.id === 'bash-basic-command')?.passed).toBe(true)

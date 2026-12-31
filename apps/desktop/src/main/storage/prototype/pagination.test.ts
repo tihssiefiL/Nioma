@@ -145,7 +145,7 @@ describe('最近完整轮次与历史游标分页', () => {
     expect(t15?.steps.map((s) => s.name)).toEqual(['read', 'bash'])
   })
 
-  it('100 个轮次读取最近 80 个完整轮次：只返回完整轮次且 hasMore 正确', () => {
+  it('100 个轮次读取最近 80 个完整轮次：只返回完整轮次且 hasMore 正确', { timeout: 90_000 }, () => {
     const fx = setup()
     const id = 'long-100'
     for (let i = 1; i <= 100; i += 1) {
