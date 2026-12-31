@@ -5,7 +5,7 @@ import { getDefaultStore } from 'jotai'
 import type { ChannelPublic, ProjectInfo, SessionInfo } from '@nioma/protocol'
 import { activeProjectIdAtom, projectsAtom } from '../atoms/project-atoms'
 import { activePreviewIdAtom } from '../atoms/preview-atoms'
-import { sidePanelTabAtom, draftsAtom, sidePanelCollapsedAtom } from '../atoms/ui-atoms'
+import { sidePanelTabAtom, draftsAtom, inlineFilesAtom, sidePanelCollapsedAtom } from '../atoms/ui-atoms'
 import { folderTargetAtom } from '../lib/folder-reveal'
 import { AttachmentChip } from './AttachmentChip'
 import { FilesTab } from './FilesTab'
@@ -163,6 +163,7 @@ function installBridge(options: { channels: ChannelPublic[] } = { channels: [cha
         ]),
       },
       references: {
+        addPaths: vi.fn(async () => []),
         list: vi.fn(async () => []),
         onChanged: vi.fn(() => () => undefined),
       },
@@ -411,6 +412,44 @@ describe('ChatView composer failure and run states', () => {
     await waitFor(() => expect(stop).toHaveBeenCalled())
   })
 
+  it('steers a queued message without consuming the draft and shows the confirmed user bubble', async () => {
+    installBridge()
+    const steer = vi.fn(async () => undefined)
+    const queueRemove = vi.fn()
+    Object.assign(window.nioma.agent, { steer, queueRemove })
+    const store = getDefaultStore()
+    render(<ChatView />)
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: '长任务' } })
+    fireEvent.click(await screen.findByLabelText('发送'))
+    await screen.findByLabelText('停止')
+    fireEvent.change(input, { target: { value: '保留草稿' } })
+    act(() => {
+      store.set(turnQueuesAtom, () => ({
+        [session.id]: { items: [{ id: 'q1', text: '补充要求' }], paused: true },
+      }))
+    })
+    try {
+      fireEvent.click(await screen.findByRole('button', { name: '直接发送' }))
+      await waitFor(() => expect(queueRemove).toHaveBeenCalledWith({ sessionId: session.id, queueId: 'q1' }))
+      expect(steer).toHaveBeenCalledWith(session.id, 'r1', '补充要求')
+      expect(input.value).toBe('保留草稿')
+      act(() => {
+        const chats = new Map(store.get(sessionChatsAtom))
+        chats.set(session.id, { ...chats.get(session.id)!, toolSteps: [
+          { id: 'step', name: '追加指令', status: 'ok', input: { text: '补充要求' } },
+        ] })
+        store.set(sessionChatsAtom, chats)
+      })
+      expect(await screen.findByText('补充要求', { selector: '.message.user .message-text' })).toBeTruthy()
+    } finally {
+      act(() => {
+        store.set(turnQueuesAtom, () => ({}))
+        store.set(draftsAtom, {})
+      })
+    }
+  })
+
   it('recalls a queued message back into the composer input', async () => {
     installBridge()
     const store = getDefaultStore()
@@ -489,6 +528,8 @@ describe('ChatView 通用会话工具开关', () => {
   function renderGeneral(overrides: Partial<SessionInfo> = {}) {
     const bridge = installBridge()
     const store = getDefaultStore()
+    store.set(draftsAtom, {})
+    store.set(inlineFilesAtom, {})
     const target: SessionInfo = { ...general, ...overrides }
     store.set(sessionsAtom, [target])
     store.set(activeSessionIdAtom, target.id)
@@ -500,6 +541,41 @@ describe('ChatView 通用会话工具开关', () => {
     render(<ChatView />)
     return { store, setTools: bridge.setTools }
   }
+
+  it.each(['auto', 'off'] as const)('handles mixed Chat drops with tools %s', async tools => {
+    renderGeneral({ tools })
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    window.nioma.attachments.createFile = vi.fn(async () => ({
+      id: 'a2', name: 'note.txt', mimeType: 'text/plain', size: 2,
+      kind: 'file' as const, source: 'upload' as const, createdAt: 1,
+    }))
+    const files = [new File([], 'docs'), new File(['hi'], 'note.txt')]
+    const items = files.map((_, i) => ({ kind: 'file', webkitGetAsEntry: () => ({ isDirectory: i === 0 }) }))
+    fireEvent.drop(input, { dataTransfer: { types: ['Files'], files, items } })
+    await waitFor(() => expect(input.value).toContain('@「note.txt」'))
+    if (tools === 'auto') {
+      expect(window.nioma.references.addPaths).toHaveBeenCalledWith('g1', ['/tmp/project/docs'])
+      expect(input.value).toContain('@「docs」')
+      fireEvent.click(screen.getByLabelText('发送'))
+      await waitFor(() => expect(window.nioma.agent.send).toHaveBeenCalledWith(
+        expect.stringContaining('@"/tmp/project/docs"'), 'g1', [], ['a2'],
+      ))
+    } else {
+      expect(window.nioma.references.addPaths).not.toHaveBeenCalled()
+      expect(input.value).not.toContain('docs')
+    }
+  })
+
+  it('accepts a folder from the current Chat session file panel', async () => {
+    renderGeneral()
+    const input = await screen.findByPlaceholderText(/输入任务/) as HTMLTextAreaElement
+    const { panelDrag, PANEL_TYPE } = await import('../lib/composer-files')
+    const drag = panelDrag({ kind: 'reference', sessionId: 'g1', path: '/tmp/docs', isDir: true })
+    drag.onDragStart({ dataTransfer: { setData: vi.fn() } } as unknown as React.DragEvent)
+    fireEvent.drop(input, { dataTransfer: { types: [PANEL_TYPE] } })
+    await waitFor(() => expect(input.value).toContain('@「docs」'))
+    expect(window.nioma.references.addPaths).not.toHaveBeenCalled()
+  })
 
   it('turns tools off, calls setTools and updates the session in the list', async () => {
     const { store, setTools } = renderGeneral()
@@ -1286,6 +1362,21 @@ describe('ChatView 大型粘贴 / IME / 停止反馈（第十五轮）', () => {
     await waitFor(() => expect(getDefaultStore().get(draftsAtom).s1).toBe('你好'))
     expect(input.value).toBe('你好')
     expect(send).not.toHaveBeenCalled()
+  })
+
+  it('连按两次 Esc 仅停止当前会话', async () => {
+    installBridge()
+    const store = getDefaultStore()
+    const chat = createSessionChat()
+    chat.loaded = true
+    chat.status = 'streaming'
+    store.set(sessionChatsAtom, new Map([['s1', chat]]))
+    render(<ChatView />)
+    await screen.findByLabelText('停止')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(window.nioma.agent.stop).not.toHaveBeenCalled()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(window.nioma.agent.stop).toHaveBeenCalledWith('s1')
   })
 
   it('点击停止立即禁用按钮并显示停止中，不等终态事件', async () => {

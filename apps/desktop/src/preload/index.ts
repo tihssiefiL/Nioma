@@ -420,6 +420,9 @@ const api = {
       input: import('@nioma/protocol').AgentContinueInput,
     ): Promise<{ runId: string; fromTurnId: string }> =>
       ipcRenderer.invoke(AGENT_IPC.CONTINUE, input),
+    /** 当前分支各中断轮次的恢复资格（主进程权威，历史分页/分支切换后刷新）。 */
+    recoveryState: (sessionId: string): Promise<import('@nioma/protocol').TurnRecoveryState> =>
+      ipcRenderer.invoke(AGENT_IPC.RECOVERY_STATE, sessionId),
     jobs: (projectId: import('@nioma/protocol').TaskCenterScope): Promise<import('@nioma/protocol').ProjectJob[]> =>
       ipcRenderer.invoke(AGENT_IPC.JOBS, projectId),
     cancelJob: (projectId: import('@nioma/protocol').TaskCenterScope, sessionId: string, id: string): Promise<void> =>

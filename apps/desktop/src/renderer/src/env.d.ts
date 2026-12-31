@@ -155,8 +155,8 @@ import type {
   WorkerAuditEntry,
   WorkerPendingInteraction,
   WorkerProjectRequest,
-  WorkerTask,
   WorkerTaskEvent,
+  WorkerTask,
 } from '@nioma/protocol'
 
 export {}
@@ -255,6 +255,10 @@ declare global {
         continueTurn?(
           input: import('@nioma/protocol').AgentContinueInput,
         ): Promise<{ runId: string; fromTurnId: string }>
+        /** 当前分支各中断轮次的恢复资格（主进程权威）。 */
+        recoveryState?(
+          sessionId: string,
+        ): Promise<import('@nioma/protocol').TurnRecoveryState>
         /** 停止一个会话的运行（连带它的子会话）；不传则停全部。 */
         jobs(projectId: import('@nioma/protocol').TaskCenterScope): Promise<import('@nioma/protocol').ProjectJob[]>
         cancelJob(projectId: import('@nioma/protocol').TaskCenterScope, sessionId: string, id: string): Promise<void>

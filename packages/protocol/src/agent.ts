@@ -159,6 +159,11 @@ export const AGENT_IPC = {
    * 原失败轮次保持不变。不会重发原始用户消息，也不重放残缺工具参数。
    */
   CONTINUE: 'agent:continue',
+  /**
+   * 查询当前分支每个中断轮次的恢复资格（第二十一轮收尾）：Renderer 与主进程
+   * 使用同一份判定结果，历史分页/开关会话/重启/分叉/回退后都以主进程真实分支为准。
+   */
+  RECOVERY_STATE: 'agent:recoveryState',
   STEER: 'agent:steer',
   STOP: 'agent:stop',
   EVENT: 'agent:event',
@@ -220,6 +225,21 @@ export interface AgentContinueInput {
   sessionId: string
   /** 指定要继续的中断轮次；缺省取最后一个失败/中断轮次。 */
   turnId?: string
+}
+
+/**
+ * 当前分支的恢复资格快照（主进程权威结果）。
+ *
+ * `unavailableReasons` 只包含当前分支上已有结构化/兼容错误、但主进程判定不可继续
+ * 的轮次；Renderer 不再自行猜测列表最后一项。`blockedReason` 表示会话级阻塞
+ * （运行中、结算中、待补偿），此时即使本轮本身可恢复也不能启动继续任务。
+ */
+export interface TurnRecoveryState {
+  sessionId: string
+  lastTurnId: string | null
+  eligibleTurnId: string | null
+  unavailableReasons: Record<string, string>
+  blockedReason?: string
 }
 
 /** main → renderer：排队快照变化（任一入口改动后广播；空队列不再列出）。 */

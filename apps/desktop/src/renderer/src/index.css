@@ -1672,6 +1672,17 @@ button.danger:hover {
   contain-intrinsic-block-size: auto var(--message-height);
 }
 
+/* 追加气泡与回复一起测量，历史列表滚动时计入整轮高度。 */
+.message.assistant:has(> .steer-message) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  row-gap: 14px;
+}
+
+.steer-message {
+  grid-column: 1 / -1;
+}
+
 .message.user {
   flex-direction: row-reverse;
 }
@@ -2338,6 +2349,7 @@ button.danger:hover {
 }
 
 .projects {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -2482,7 +2494,7 @@ button.ghost:hover {
   font-size: 12px;
 }
 
-/* 归档操作提示：贴着列表顶部的一条说明 + 撤销。
+/* 归档操作提示：悬浮在面板底部，显隐时不挤动列表。
    归档会把行从最近组挪进归档组（并收起子会话），行会“消失”一下；这条提示
    把去向说清楚，也给一条后悔的路。
 
@@ -2490,12 +2502,14 @@ button.ghost:hover {
    正文提到 --text。归档是用户主动发起的动作，提示应该被看见，而不是像
    “最近列表是空的”那种背景说明一样淡到可以忽略。 */
 .archive-notice {
-  position: relative;
+  position: absolute;
+  inset: auto 10px 8px;
+  z-index: 2;
   overflow: hidden;
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 2px 6px 6px;
+  box-shadow: 0 3px 12px color-mix(in srgb, var(--text) 12%, transparent);
   /* 底部多留 3px 给倒计时条，免得它压在文字上。 */
   padding: 6px 8px 9px;
   border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
@@ -2545,7 +2559,7 @@ button.ghost:hover {
   background: var(--accent);
   transform: scaleX(1);
   transform-origin: left center;
-  animation-name: archive-notice-countdown;
+  animation-name: countdown-shrink;
   animation-timing-function: linear;
   animation-fill-mode: forwards;
   pointer-events: none;
@@ -2554,7 +2568,7 @@ button.ghost:hover {
 @keyframes archive-notice-in {
   from {
     opacity: 0;
-    transform: translateY(-6px);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
@@ -2562,7 +2576,12 @@ button.ghost:hover {
   }
 }
 
-@keyframes archive-notice-countdown {
+.quit-exit-fill.stop-run-countdown {
+  transform-origin: left;
+  animation: countdown-shrink linear forwards;
+}
+
+@keyframes countdown-shrink {
   from {
     transform: scaleX(1);
   }
@@ -4845,7 +4864,6 @@ body.is-resizing .workspace {
   margin: 0;
   padding: 4px 10px;
   list-style: none;
-  /* 展开后跟 chip 同宽；步骤很长时换行，而不是把卡片拉成整屏。 */
   min-width: 0;
 }
 
@@ -4858,11 +4876,25 @@ body.is-resizing .workspace {
   text-decoration: line-through;
 }
 
-.task-progress-text {
-  margin-right: 6px;
+.task-progress-item .ui-checkbox {
+  max-width: 100%;
+}
+
+.task-progress-item .ui-choice-label {
+  display: flex;
+  align-items: center;
+}
+
+.task-progress-text,
+.task-progress-badge {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .task-progress-badge {
+  flex: none;
+  max-width: max(7em, 50%);
   margin-left: 6px;
   padding: 0 6px;
   border: 1px solid var(--border);

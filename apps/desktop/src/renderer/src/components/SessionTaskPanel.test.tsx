@@ -55,6 +55,15 @@ describe('SessionTaskPanel', () => {
     vi.useRealTimers()
   })
 
+  it('单行省略时可悬停查看完整步骤和受阻原因', async () => {
+    const text = '验证迁移取消后的回滚流程'.repeat(8)
+    const blockReason = '等待测试环境恢复'.repeat(8)
+    installBridge([item({ text, status: 'blocked', blockReason })])
+    render(<SessionTaskPanel sessionId="s1" busy />)
+    expect((await screen.findByTitle(text)).textContent).toBe(text)
+    expect(screen.getByTitle(blockReason).textContent).toBe(`受阻：${blockReason}`)
+  })
+
   it('运行结束后不再显示正在做', async () => {
     const view = render(<SessionTaskPanel sessionId="s1" busy />)
     await screen.findByText(/正在做：写 e2e 配置/)

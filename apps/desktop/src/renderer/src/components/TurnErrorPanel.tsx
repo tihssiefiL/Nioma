@@ -1,10 +1,11 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Button, notify } from '../ui'
 import {
   deriveTurnError,
   formatRunErrorDiagnostic,
   interruptedWorkText,
   redactDiagnosticText,
+  type TurnRecoveryState,
 } from '@nioma/protocol'
 import type { ChatMessage } from '../atoms/chat-atoms'
 
@@ -21,15 +22,24 @@ export function TurnErrorPanel({
   runBusy,
   continuing,
   onContinue,
+  recovery,
 }: {
   message: ChatMessage
   sessionId?: string | null
   runBusy?: boolean
   continuing?: boolean
   onContinue?: (turnId: string) => void | Promise<void>
+  /**
+   * 主进程当前分支的恢复资格快照。
+   * - 不传（undefined）：独立组件旧用法，按 error.resumable 做本地兜底；
+   * - null：资格尚未加载，不显示继续按钮；
+   * - 提供对象：只在该轮是主进程认定的最新可恢复轮次时显示按钮。
+   */
+  recovery?: TurnRecoveryState | null
 }) {
   const [open, setOpen] = useState(false)
   const [copied, setCopied] = useState<'ok' | 'fail' | null>(null)
+  const continueLockRef = useRef(false)
   const error = message.error ?? deriveTurnError({ status: message.status, text: message.text })
   if (!error) return null
   if (message.role !== 'assistant') return null
@@ -41,7 +51,29 @@ export function TurnErrorPanel({
     outcome: message.outcome,
   })
   const turnId = message.turnId
-  const canContinue = error.resumable && Boolean(turnId) && Boolean(onContinue)
+  const hasRemoteState = recovery !== undefined
+  const state = hasRemoteState && recovery && (!sessionId || recovery.sessionId === sessionId) ? recovery : null
+  const unavailableReason = state && turnId ? state.unavailableReasons[turnId] : undefined
+  const blockedReason = state?.blockedReason
+  const eligible =
+    !hasRemoteState ||
+    Boolean(state && turnId && state.eligibleTurnId === turnId && !unavailableReason)
+  const canContinue = Boolean(error.resumable && turnId && onContinue && eligible)
+  const historicalNote =
+    error.resumable && turnId && onContinue && hasRemoteState && !eligible
+      ? unavailableReason ?? (recovery === null ? undefined : '当前分支状态已变化，只能继续最近一个中断轮次')
+      : undefined
+
+  async function handleContinue(): Promise<void> {
+    if (!turnId || !onContinue) return
+    if (runBusy || continuing || blockedReason || continueLockRef.current) return
+    continueLockRef.current = true
+    try {
+      await onContinue(turnId)
+    } finally {
+      continueLockRef.current = false
+    }
+  }
 
   async function copyDiagnostic(): Promise<void> {
     const text = formatRunErrorDiagnostic({
@@ -86,13 +118,24 @@ export function TurnErrorPanel({
         </div>
       </div>
       <p className="turn-error-work">{work}</p>
+      {historicalNote ? (
+        <p className="turn-error-work turn-error-recovery-note" role="note" data-recovery-note="unavailable">
+          {historicalNote}
+        </p>
+      ) : null}
+      {canContinue && blockedReason ? (
+        <p className="turn-error-work turn-error-recovery-note" role="note" data-recovery-note="blocked">
+          {blockedReason}
+        </p>
+      ) : null}
       <div className="turn-error-actions">
         {canContinue ? (
           <Button
             variant="primary"
             className="turn-error-continue"
-            disabled={runBusy || continuing}
-            onClick={() => void onContinue?.(turnId!)}
+            disabled={runBusy || continuing || Boolean(blockedReason)}
+            title={blockedReason}
+            onClick={() => void handleContinue()}
           >
             {continuing ? '正在继续…' : '继续任务'}
           </Button>

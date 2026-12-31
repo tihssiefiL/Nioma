@@ -19,7 +19,7 @@ export interface ArchiveNoticeData {
 }
 
 /**
- * 归档 / 取消归档后在列表顶部留下的一条说明。
+ * 归档 / 取消归档后悬浮在面板底部的提示。
  *
  * 归档会把行从最近列表挪进归档组，行会“消失”一下；不告知去向的话，用户很容易
  * 以为对象被删了。带撤销把这一步变成可逆的顺手操作，倒计时条让“它什么时候消失”
@@ -53,7 +53,7 @@ export function ArchiveNotice({
     <div className="archive-notice" role="status" key={notice.at}>
       <span className="archive-notice-text" title={notice.title}>
         {notice.archived
-          ? `已归档「${notice.title}」，可在下方归档列表中找回`
+          ? `已归档「${notice.title}」，可在归档列表中找回`
           : `已取消归档「${notice.title}」，已放回最近列表`}
       </span>
       {notice.archived && onUndo ? (

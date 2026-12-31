@@ -63,6 +63,7 @@ import {
 } from '../services/plugin-run'
 import {
   buildRecoveryPrompt,
+  recoveryAvailability,
   recoveryEligibility,
   recoveryVisibleInput,
 } from '../services/turn-recovery'
@@ -158,6 +159,8 @@ export function registerAgentIpc(
    * 新任务，返回可读阻塞原因；队列追加（QUEUE_APPEND / Remote enqueue）不经过这里。
    */
   sessionSendBlockReason?: (sessionId: string) => string | undefined,
+  /** 会话当前是否有运行中的轮次：继续任务期间禁止重复启动。 */
+  sessionRunning?: (sessionId: string) => boolean,
 ) {
   /**
    * Snapshot the session's MCP choice into the run plan. `off`, chat mode and a
@@ -230,6 +233,8 @@ export function registerAgentIpc(
   })
   const remoteSend = Symbol('remoteSend')
   const continueOrigin = Symbol('continueOrigin')
+  /** 同一会话同时只允许一个继续任务在启动流程中（防双击/多入口并发）。 */
+  const continuingSessions = new Set<string>()
   const send = async (
       origin: unknown,
       input: unknown,
@@ -784,6 +789,33 @@ export function registerAgentIpc(
     })
   })
   /**
+   * 当前分支的恢复资格快照（第二十一轮收尾）：Renderer 据此展示“继续任务”，
+   * 与 continueTurn 共享同一份 recoveryAvailability / recoveryEligibility 判定。
+   */
+  const readRecoveryState = (sessionId: string) => {
+    const session = store.getSession(sessionId)
+    if (!session) throw new Error('会话不存在，请刷新会话列表')
+    const turns = sessionLog.readTurns(sessionId)
+    const availability = recoveryAvailability(turns)
+    const running = sessionRunning?.(sessionId) === true
+    const settlementBlocked = sessionSendBlockReason?.(sessionId)
+    const blockedReason = running
+      ? '当前会话正在运行，请等待完成或先停止后再继续任务'
+      : settlementBlocked
+    return {
+      sessionId,
+      lastTurnId: availability.lastTurnId,
+      eligibleTurnId: availability.eligibleTurnId,
+      unavailableReasons: availability.unavailableReasons,
+      ...(blockedReason ? { blockedReason } : {}),
+    }
+  }
+  ipcMain.handle(AGENT_IPC.RECOVERY_STATE, (_event, sessionId: unknown) => {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
+    return readRecoveryState(sessionId)
+  })
+
+  /**
    * 继续被 Provider 中断的轮次（第二十一轮）：构建有界恢复上下文并在同一会话
    * 开一个新 runId 的新轮次；原失败轮次保持不动，权限沿用会话当前授权，
    * 不扩权、不重发原始用户消息、不重放残缺工具参数。
@@ -796,40 +828,51 @@ export function registerAgentIpc(
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
     const session = store.getSession(sessionId)
     if (!session) throw new Error('会话不存在，请刷新会话列表')
+    if (continuingSessions.has(sessionId)) {
+      throw new Error(describeError('RUN_RECOVERY_BLOCKED', '正在继续任务，请勿重复点击'))
+    }
+    if (sessionRunning?.(sessionId)) {
+      throw new Error(describeError('RUN_RECOVERY_BLOCKED', '当前会话正在运行，请等待完成或先停止后再继续任务'))
+    }
     const blocked = sessionSendBlockReason?.(sessionId)
     if (blocked) throw new Error(describeError('RUN_RECOVERY_BLOCKED', blocked))
-    const turns = sessionLog.readTurns(sessionId)
-    if (turns.length === 0) {
-      throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', '这段对话还没有可继续的轮次'))
+    continuingSessions.add(sessionId)
+    try {
+      const turns = sessionLog.readTurns(sessionId)
+      if (turns.length === 0) {
+        throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', '这段对话还没有可继续的轮次'))
+      }
+      const target = turnId ? turns.find((turn) => turn.id === turnId) : turns[turns.length - 1]
+      if (!target) {
+        throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', '找不到要继续的轮次'))
+      }
+      const planSteps = taskStore?.list(sessionId) ?? []
+      const source = { turn: target, turns, planSteps }
+      const eligibility = recoveryEligibility(source)
+      if (!eligibility.ok) {
+        throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', eligibility.reason))
+      }
+      const prompt = buildRecoveryPrompt(source)
+      const visibleInput = recoveryVisibleInput(source)
+      const result = await send(
+        continueOrigin,
+        visibleInput,
+        sessionId,
+        [],
+        [],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { prompt, fromTurnId: target.id, ...(options.auto ? { auto: true } : {}) },
+      )
+      if (!('runId' in result)) {
+        throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', '会话已停在发送前'))
+      }
+      return { runId: result.runId, fromTurnId: target.id }
+    } finally {
+      continuingSessions.delete(sessionId)
     }
-    const target = turnId ? turns.find((turn) => turn.id === turnId) : turns[turns.length - 1]
-    if (!target) {
-      throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', '找不到要继续的轮次'))
-    }
-    const planSteps = taskStore?.list(sessionId) ?? []
-    const source = { turn: target, turns, planSteps }
-    const eligibility = recoveryEligibility(source)
-    if (!eligibility.ok) {
-      throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', eligibility.reason))
-    }
-    const prompt = buildRecoveryPrompt(source)
-    const visibleInput = recoveryVisibleInput(source)
-    const result = await send(
-      continueOrigin,
-      visibleInput,
-      sessionId,
-      [],
-      [],
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      { prompt, fromTurnId: target.id, ...(options.auto ? { auto: true } : {}) },
-    )
-    if (!('runId' in result)) {
-      throw new Error(describeError('RUN_RECOVERY_UNAVAILABLE', '会话已停在发送前'))
-    }
-    return { runId: result.runId, fromTurnId: target.id }
   }
   ipcMain.handle(AGENT_IPC.CONTINUE, (_event, input: unknown) => {
     if (!input || typeof input !== 'object') throw new Error('继续任务参数无效')

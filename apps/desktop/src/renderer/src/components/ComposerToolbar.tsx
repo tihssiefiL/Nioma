@@ -238,7 +238,7 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
         />
         {props.turnButtons}
         {running ? (
-          <Tooltip label={props.stopping ? '正在停止当前运行…' : '停止当前运行 · Esc'}>
+          <Tooltip label={props.stopping ? '正在停止当前运行…' : '停止当前运行 · 连按两次 Esc'}>
             {/* 停止按钮保持纯图标、与发送按钮同尺寸：运行时长由消息卡片的
                 「执行中 m:ss」承担，输入区不再重复一份计时。 */}
             <button

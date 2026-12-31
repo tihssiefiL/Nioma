@@ -175,6 +175,7 @@ export function appendUserTurn(
   quotes?: SelectionQuote[],
   startedAt = Date.now(),
   recovery?: { fromTurnId: string; auto?: boolean },
+  source?: 'worker',
 ): SessionChatState {
   const next = [...state.messages]
   next.push(
@@ -190,6 +191,7 @@ export function appendUserTurn(
       // 元素跟消息一起存：历史记录要能回答「当时指的是哪个元素」。
       ...(pickedElements && pickedElements.length > 0 ? { pickedElements } : {}),
       ...(quotes && quotes.length > 0 ? { quotes } : {}),
+      ...(source ? { source } : {}),
       ...(recovery ? { recovery } : {}),
     },
     {
@@ -407,6 +409,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
         undefined,
         event.startedAt,
         event.recovery,
+        event.source,
       )
     }
     // A new turn begins: fresh step list, open the steps panel, mark streaming.
@@ -529,6 +532,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
         id: `u-${event.runId}`,
         role: 'user',
         text: event.input,
+        ...(event.source ? { source: event.source } : {}),
         turnId: event.runId,
         // 快照的 startedAt 取自会话日志的 turn/start：刷新后用户气泡仍能标注发送时间。
         startedAt: event.startedAt,

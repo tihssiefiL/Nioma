@@ -178,12 +178,14 @@ export function SessionTaskPanel({ sessionId, busy = false }: SessionTaskPanelPr
                   onChange={() => void toggle(item)}
                   aria-label={`标记步骤：${item.text}`}
                 >
-                  <span className="task-progress-text">{item.text}</span>
+                  <span className="task-progress-text" title={item.text}>
+                    {item.text}
+                  </span>
                   {item.status === 'in_progress' ? (
                     <span className="task-progress-badge">{busy ? '进行中' : '上次进行到'}</span>
                   ) : null}
                   {item.status === 'blocked' ? (
-                    <span className="task-progress-badge blocked">
+                    <span className="task-progress-badge blocked" title={item.blockReason ?? undefined}>
                       {item.blockReason ? `受阻：${item.blockReason}` : '受阻'}
                     </span>
                   ) : null}

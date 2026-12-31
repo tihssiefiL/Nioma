@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { RunErrorInfo } from '@nioma/protocol'
 import type { ChatMessage } from '../atoms/chat-atoms'
 import { TurnErrorPanel } from './TurnErrorPanel'
+import { recoveryStateFromMessages } from '../lib/recovery-state'
 
 afterEach(() => {
   cleanup()
@@ -126,5 +127,246 @@ describe('TurnErrorPanel（结构化运行错误展示）', () => {
       <TurnErrorPanel message={assistant({ status: 'done', error: undefined, text: '全部完成' })} />,
     )
     expect(container.firstChild).toBeNull()
+  })
+})
+
+describe('TurnErrorPanel 与主进程恢复资格一致（第二十一轮收尾）', () => {
+  it('最新可恢复中断轮次显示继续任务', () => {
+    const onContinue = vi.fn()
+    render(
+      <TurnErrorPanel
+        message={assistant()}
+        sessionId="s-1"
+        onContinue={onContinue}
+        recovery={{
+          sessionId: 's-1',
+          lastTurnId: 't-1',
+          eligibleTurnId: 't-1',
+          unavailableReasons: {},
+        }}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '继续任务' }))
+    expect(onContinue).toHaveBeenCalledWith('t-1')
+  })
+
+  it('中断后出现正常对话：历史中断不显示继续按钮，保留详情与诊断复制入口', () => {
+    const onContinue = vi.fn()
+    render(
+      <TurnErrorPanel
+        message={assistant()}
+        sessionId="s-1"
+        onContinue={onContinue}
+        recovery={{
+          sessionId: 's-1',
+          lastTurnId: 't-2',
+          eligibleTurnId: null,
+          unavailableReasons: { 't-1': '只能继续最近一个中断的轮次；后续轮次已经改变了当前状态' },
+        }}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: '继续任务' })).toBeNull()
+    expect(screen.getByRole('note').textContent).toContain('只能继续最近一个中断的轮次')
+    expect(screen.getByRole('button', { name: '查看详情' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '复制脱敏诊断信息' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '查看详情' }))
+    expect(screen.getByRole('alert').textContent).toContain('PROVIDER_REPETITION')
+  })
+
+  it('会话运行中/结算待补偿：继续按钮禁用并显示阻塞原因，点击不会发送', () => {
+    const onContinue = vi.fn()
+    render(
+      <TurnErrorPanel
+        message={assistant()}
+        sessionId="s-1"
+        onContinue={onContinue}
+        recovery={{
+          sessionId: 's-1',
+          lastTurnId: 't-1',
+          eligibleTurnId: 't-1',
+          unavailableReasons: {},
+          blockedReason: '上一轮对话历史尚未完成结算，正在等待补偿',
+        }}
+      />,
+    )
+    const button = screen.getByRole('button', { name: '继续任务' }) as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    expect(screen.getByRole('note').textContent).toContain('尚未完成结算')
+    fireEvent.click(button)
+    expect(onContinue).not.toHaveBeenCalled()
+  })
+
+  it('双击继续任务只触发一次发送', async () => {
+    let resolveContinue: () => void = () => undefined
+    const onContinue = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveContinue = resolve
+        }),
+    )
+    render(
+      <TurnErrorPanel
+        message={assistant()}
+        sessionId="s-1"
+        onContinue={onContinue}
+        recovery={{
+          sessionId: 's-1',
+          lastTurnId: 't-1',
+          eligibleTurnId: 't-1',
+          unavailableReasons: {},
+        }}
+      />,
+    )
+    const button = screen.getByRole('button', { name: '继续任务' })
+    fireEvent.click(button)
+    fireEvent.click(button)
+    fireEvent.click(button)
+    expect(onContinue).toHaveBeenCalledTimes(1)
+    resolveContinue()
+    await waitFor(() => expect(onContinue).toHaveBeenCalledTimes(1))
+  })
+
+  it('资格尚未加载时不显示继续按钮；继续成功后再次查看旧错误不再可操作', () => {
+    const onContinue = vi.fn()
+    const view = render(
+      <TurnErrorPanel message={assistant()} sessionId="s-1" onContinue={onContinue} recovery={null} />,
+    )
+    expect(screen.queryByRole('button', { name: '继续任务' })).toBeNull()
+    view.rerender(
+      <TurnErrorPanel
+        message={assistant()}
+        sessionId="s-1"
+        onContinue={onContinue}
+        recovery={{
+          sessionId: 's-1',
+          lastTurnId: 't-1',
+          eligibleTurnId: 't-1',
+          unavailableReasons: {},
+        }}
+      />,
+    )
+    expect(screen.getByRole('button', { name: '继续任务' })).toBeTruthy()
+    view.rerender(
+      <TurnErrorPanel
+        message={assistant()}
+        sessionId="s-1"
+        onContinue={onContinue}
+        recovery={{
+          sessionId: 's-1',
+          lastTurnId: 't-2',
+          eligibleTurnId: null,
+          unavailableReasons: { 't-1': '已发起继续任务；该中断轮次不再是当前分支最后一个轮次' },
+        }}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: '继续任务' })).toBeNull()
+    expect(screen.getByRole('note').textContent).toContain('已发起继续任务')
+  })
+
+  it('切换会话后再切回：各自按所属会话的主进程资格展示', () => {
+    const onContinue = vi.fn()
+    const view = render(
+      <TurnErrorPanel
+        message={assistant({ turnId: 's1-t1' })}
+        sessionId="s-1"
+        onContinue={onContinue}
+        recovery={{
+          sessionId: 's-1',
+          lastTurnId: 's1-t1',
+          eligibleTurnId: 's1-t1',
+          unavailableReasons: {},
+        }}
+      />,
+    )
+    expect(screen.getByRole('button', { name: '继续任务' })).toBeTruthy()
+
+    view.rerender(
+      <TurnErrorPanel
+        message={assistant({ turnId: 's2-t1' })}
+        sessionId="s-2"
+        onContinue={onContinue}
+        recovery={{
+          sessionId: 's-2',
+          lastTurnId: 's2-t2',
+          eligibleTurnId: null,
+          unavailableReasons: { 's2-t1': '只能继续最近一个中断的轮次；后续轮次已经改变了当前状态' },
+        }}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: '继续任务' })).toBeNull()
+    expect(screen.getByRole('note').textContent).toContain('只能继续最近一个中断的轮次')
+
+    view.rerender(
+      <TurnErrorPanel
+        message={assistant({ turnId: 's1-t1' })}
+        sessionId="s-1"
+        onContinue={onContinue}
+        recovery={{
+          sessionId: 's-1',
+          lastTurnId: 's1-t1',
+          eligibleTurnId: 's1-t1',
+          unavailableReasons: {},
+        }}
+      />,
+    )
+    expect(screen.getByRole('button', { name: '继续任务' })).toBeTruthy()
+  })
+
+  it('旧版 RUN_FAILED repetition 文本在最新轮次仍可继续', () => {
+    const onContinue = vi.fn()
+    render(
+      <TurnErrorPanel
+        message={assistant({
+          error: undefined,
+          text: 'RUN_FAILED: 本轮运行失败（Provider finish_reason: repetition）',
+        })}
+        sessionId="s-1"
+        onContinue={onContinue}
+        recovery={{
+          sessionId: 's-1',
+          lastTurnId: 't-1',
+          eligibleTurnId: 't-1',
+          unavailableReasons: {},
+        }}
+      />,
+    )
+    expect(screen.getByRole('button', { name: '继续任务' })).toBeTruthy()
+  })
+})
+
+describe('Renderer 兜底资格与主进程共享协议语义', () => {
+  it('最新中断可继续，后续正常对话后旧中断不可继续；长历史同样按完整轮次判定', () => {
+    const first = assistant({ id: 'a-1', turnId: 't-1' })
+    const normal = assistant({
+      id: 'a-2',
+      turnId: 't-2',
+      status: 'done',
+      error: undefined,
+      text: '后续正常对话',
+    })
+    expect(recoveryStateFromMessages('s-1', [first])).toMatchObject({
+      lastTurnId: 't-1',
+      eligibleTurnId: 't-1',
+    })
+    const afterNormal = recoveryStateFromMessages('s-1', [first, normal])
+    expect(afterNormal.eligibleTurnId).toBeNull()
+    expect(afterNormal.unavailableReasons['t-1']).toContain('只能继续最近一个中断的轮次')
+
+    const longHistory = [
+      ...Array.from({ length: 80 }, (_, index) =>
+        assistant({
+          id: `n-${index}`,
+          turnId: `n-${index}`,
+          status: 'done',
+          error: undefined,
+          text: '正常回答',
+        }),
+      ),
+      assistant({ id: 'old', turnId: 'old-error' }),
+      assistant({ id: 'latest', turnId: 'latest-error' }),
+    ]
+    const state = recoveryStateFromMessages('s-1', longHistory)
+    expect(state.eligibleTurnId).toBe('latest-error')
+    expect(state.unavailableReasons['old-error']).toBeTruthy()
   })
 })

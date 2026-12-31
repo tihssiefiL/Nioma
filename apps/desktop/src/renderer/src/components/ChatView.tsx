@@ -24,6 +24,7 @@ import type {
   SessionScope,
   SessionToolMode,
   ToolStep,
+  TurnRecoveryState,
 } from '@nioma/protocol'
 import { AUTO_ALL_SIGNATURE, clampSelectionQuoteText, MAX_SELECTION_QUOTES, MAX_SELECTION_QUOTE_CHARS, sessionScopeOf } from '@nioma/protocol'
 import {
@@ -106,6 +107,7 @@ import {
   refreshPluginsAtom,
   setSessionPlugins,
 } from '../atoms/plugin-atoms'
+import { StopRunGuard } from './StopRunGuard'
 import { SessionTaskPanel } from './SessionTaskPanel'
 import { MessageNav } from './MessageNav'
 import { MessageAvatar } from './MessageAvatar'
@@ -134,6 +136,7 @@ import {
 import { messageHeightCache } from '../lib/message-height-cache'
 import type { ScrollAnchorRecord } from '@nioma/protocol'
 import { formatIpcError } from '../lib/ipc-error'
+import { recoveryStateFromMessages } from '../lib/recovery-state'
 import { pushMessage } from '../atoms/message-atoms'
 import { notifyAttachmentsChanged, subscribeAttachmentsChanged } from '../lib/attachments'
 import { flattenTree, mergeMentionTrees, resolveMentions, type FlatEntry } from '../lib/mentions'
@@ -434,6 +437,10 @@ export function ChatView(): React.JSX.Element {
   const sendingRef = useRef(false)
   const [sending, setSending] = useState(false)
   const [continuing, setContinuing] = useState<string | null>(null)
+  const continuingRef = useRef<string | null>(null)
+  const [recoveryState, setRecoveryState] = useState<TurnRecoveryState | null>(null)
+  const recoveryStateRequestRef = useRef(0)
+  const [recoveryRefreshNonce, setRecoveryRefreshNonce] = useState(0)
   const [stopping, setStopping] = useState(false)
   // Composer draft follows the conversation: the text shares its bucket key
   // with the attachment chips below, so switching panes never carries a
@@ -1248,6 +1255,46 @@ export function ChatView(): React.JSX.Element {
   // picture (first open after launch). applyHistory merges persisted turns
   // with whatever live state already accumulated; it never wipes live turns.
   // 刷新恢复：先请求主进程把进行中轮次的快照推进轮询队列，再读历史。
+  // 恢复资格以主进程当前分支为准：历史分页、会话切换、重启、分叉、回退后
+  // 重新拉取；不依赖渲染窗口里的最后一条可见消息。
+  const recoveryRefreshKey = `${activeSessionId ?? ''}:${chat?.loaded ? 1 : 0}:${messages.length}:${messages[messages.length - 1]?.turnId ?? ''}:${messages[messages.length - 1]?.status ?? ''}:${status}:${recoveryRefreshNonce}`
+  useEffect(() => {
+    const sessionId = activeSessionId
+    const seq = recoveryStateRequestRef.current + 1
+    recoveryStateRequestRef.current = seq
+    if (!sessionId) {
+      setRecoveryState(null)
+      return
+    }
+    setRecoveryState((previous) => (previous && previous.sessionId === sessionId ? previous : null))
+    const loader = window.nioma.agent?.recoveryState
+    if (typeof loader !== 'function') {
+      // 旧 preload/测试桥未提供查询入口时的兜底：仍基于完整分支轮次判定。
+      setRecoveryState(recoveryStateFromMessages(sessionId, messages))
+      return
+    }
+    void loader(sessionId)
+      .then((next) => {
+        if (recoveryStateRequestRef.current !== seq) return
+        setRecoveryState(next && next.sessionId === sessionId ? next : null)
+      })
+      .catch(() => {
+        if (recoveryStateRequestRef.current !== seq) return
+        setRecoveryState(null)
+      })
+  }, [recoveryRefreshKey])
+
+  // 结算待补偿在后台可能已自动补偿成功，但没有额外渲染事件；阻塞期间低频重查
+  // 主进程资格，恢复可操作状态，不自动启动任何恢复任务。
+  useEffect(() => {
+    if (!activeSessionId) return
+    if (!recoveryState || recoveryState.sessionId !== activeSessionId) return
+    if (!recoveryState.blockedReason) return
+    if (status === 'running' || status === 'streaming') return
+    const timer = window.setTimeout(() => setRecoveryRefreshNonce((value) => value + 1), 1000)
+    return () => window.clearTimeout(timer)
+  }, [activeSessionId, recoveryState, status])
+
   useEffect(() => {
     if (!activeSessionId) return
     if (getSessionChat(activeSessionId)?.loaded) return
@@ -2337,8 +2384,9 @@ export function ChatView(): React.JSX.Element {
     })
   }
 
-  async function stop(): Promise<void> {
-    if (status !== 'streaming' || stopping) return
+  const canStop = (status === 'streaming' || status === 'running') && !stopping
+  const stop = useCallback(async (): Promise<void> => {
+    if (!canStop) return
     // 立即反馈：停止请求已发出，按钮进入「正在停止」并禁用，不等终态事件到达。
     setStopping(true)
     try {
@@ -2349,7 +2397,7 @@ export function ChatView(): React.JSX.Element {
       // Runtime may already be idle：恢复按钮，终态由事件/状态收敛。
       setStopping(false)
     }
-  }
+  }, [activeSessionId, canStop])
 
   async function revert(
     turnId: string,
@@ -2426,20 +2474,48 @@ export function ChatView(): React.JSX.Element {
   // 捕获旧的模型选择、草稿或会话状态。
   async function continueTask(turnId: string): Promise<void> {
     if (!activeSessionId) return
+    if (continuingRef.current) return
     if (status === 'streaming' || status === 'running') {
       notify.warn({ title: '当前会话正在运行，结束后再继续任务' })
       return
     }
+    const currentState = recoveryState?.sessionId === activeSessionId ? recoveryState : null
+    if (currentState?.blockedReason) {
+      notify.warn({ title: '暂时无法继续任务', description: currentState.blockedReason })
+      return
+    }
+    if (currentState && currentState.eligibleTurnId !== turnId) {
+      notify.warn({ title: '这段中断已不能继续', description: currentState.unavailableReasons[turnId] ?? '只能继续最近一个中断的轮次' })
+      return
+    }
+    const sessionId = activeSessionId
+    continuingRef.current = turnId
     setContinuing(turnId)
     try {
       const result = await window.nioma.agent?.continueTurn?.({
-        sessionId: activeSessionId,
+        sessionId,
         turnId,
       })
       if (!result) throw new Error('当前版本不支持继续任务')
+      // 继续成功后旧中断轮次立即失活，不等下一次事件/历史刷新。
+      setRecoveryState((previous) =>
+        previous && previous.sessionId === sessionId
+          ? {
+              ...previous,
+              eligibleTurnId: previous.eligibleTurnId === turnId ? null : previous.eligibleTurnId,
+              unavailableReasons: {
+                ...previous.unavailableReasons,
+                [turnId]: '已发起继续任务；该中断轮次不再是当前分支最后一个轮次',
+              },
+            }
+          : previous,
+      )
+      setRecoveryRefreshNonce((value) => value + 1)
     } catch (cause) {
       notify.error({ title: '无法继续任务', description: formatIpcError(cause, '继续任务失败') })
+      setRecoveryRefreshNonce((value) => value + 1)
     } finally {
+      continuingRef.current = null
       setContinuing(null)
     }
   }
@@ -2732,6 +2808,9 @@ export function ChatView(): React.JSX.Element {
             <HistoryMessageList
               messages={visibleHistory}
               continuingTurnId={continuing}
+              recoveryState={
+                recoveryState && recoveryState.sessionId === activeSessionId ? recoveryState : null
+              }
               turnNumbers={turnNumbers}
               activeSessionId={activeSessionId}
               project={project}
@@ -2773,7 +2852,7 @@ export function ChatView(): React.JSX.Element {
                 forkingBusy={forking !== null}
                 rewindingBusy={rewinding !== null}
                 reverting={reverting}
-                runBusy={status === 'streaming'}
+                runBusy={status === 'streaming' || status === 'running'}
                 elapsedSeconds={elapsedSeconds}
                 activeSessionId={activeSessionId}
                 project={project}
@@ -2785,6 +2864,9 @@ export function ChatView(): React.JSX.Element {
                 setExecutionDetails={setExecutionDetails}
                 setGallery={setGallery}
                 continuingTurnId={continuing}
+                recoveryState={
+                  recoveryState && recoveryState.sessionId === activeSessionId ? recoveryState : null
+                }
               />
             ) : null}
           </>
@@ -2800,6 +2882,9 @@ export function ChatView(): React.JSX.Element {
 
       {error ? <div className="alert error">{error}</div> : null}
 
+      {activeSessionId && canStop ? (
+        <StopRunGuard key={activeSessionId} onStop={stop} />
+      ) : null}
       <SessionTaskPanel
         sessionId={draftSessionId}
         busy={status === 'running' || status === 'streaming'}
@@ -2807,6 +2892,7 @@ export function ChatView(): React.JSX.Element {
 
       <ChatComposer
         mode={mode}
+        toolsOn={toolsOn}
         draftKey={draftKey}
         draftSessionId={draftSessionId}
         messageCount={messages.length}
@@ -3005,6 +3091,7 @@ interface MessageArticleProps {
   setExecutionDetails: (value: { sessionId: string; runId: string } | null) => void
   setGallery: Dispatch<SetStateAction<GalleryState | null>>
   continuingTurnId?: string | null
+  recoveryState?: TurnRecoveryState | null
 }
 
 /**
@@ -3037,6 +3124,7 @@ const MessageArticle = memo(function MessageArticle({
   setExecutionDetails,
   setGallery,
   continuingTurnId,
+  recoveryState,
 }: MessageArticleProps): React.JSX.Element {
   const actions = actionsRef
   const toolSteps = streaming ? (liveToolSteps ?? EMPTY_STEPS) : (message.steps ?? EMPTY_STEPS)
@@ -3273,6 +3361,7 @@ const MessageArticle = memo(function MessageArticle({
             runBusy={runBusy}
             continuing={continuingTurnId === message.turnId}
             onContinue={(turnId) => actions.current.continueTask(turnId)}
+            recovery={recoveryState}
           />
         ) : null}
         {message.role === 'assistant' && message.outcome ? (
@@ -3364,6 +3453,7 @@ interface HistoryMessageListProps {
   actionsRef: MutableRefObject<ChatActions>
   setExecutionDetails: (value: { sessionId: string; runId: string } | null) => void
   setGallery: Dispatch<SetStateAction<GalleryState | null>>
+  recoveryState?: TurnRecoveryState | null
 }
 
 /**
@@ -3389,7 +3479,7 @@ const HistoryMessageList = memo(function HistoryMessageList(
           forkingBusy={props.forkingBusy}
           rewindingBusy={props.rewindingBusy}
           reverting={props.reverting}
-          runBusy={props.status === 'streaming'}
+          runBusy={props.status === 'streaming' || props.status === 'running'}
           elapsedSeconds={0}
           activeSessionId={props.activeSessionId}
           project={props.project}
@@ -3401,6 +3491,7 @@ const HistoryMessageList = memo(function HistoryMessageList(
           setExecutionDetails={props.setExecutionDetails}
           setGallery={props.setGallery}
           continuingTurnId={props.continuingTurnId}
+          recoveryState={props.recoveryState}
         />
       ))}
     </>

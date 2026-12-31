@@ -333,6 +333,18 @@ export class ProjectSessionStore {
     return this.data.sessions.filter((session) => session.projectId === projectId)
   }
 
+  /** 旧版 MCP 复用会话未记活动时间。启动时按实际开跑时间补齐，随下次保存落盘。 */
+  restoreWorkerActivity(tasks: readonly { id: string; sessionId?: string; startedAt?: number }[]): void {
+    const byTask = new Map(tasks.map(task => [task.id, task]))
+    this.data.sessions = this.data.sessions.map(session => {
+      const task = session.workerTaskId && byTask.get(session.workerTaskId)
+      if (!task || task.sessionId !== session.id || !task.startedAt || task.startedAt <= session.updatedAt) {
+        return session
+      }
+      return { ...session, updatedAt: task.startedAt }
+    })
+  }
+
   /** All sessions across projects, most recently updated first. */
   listAllSessions(): SessionRecord[] {
     // Reverse first so equal timestamps (same-ms creation) keep newest-first.

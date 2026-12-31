@@ -1362,3 +1362,16 @@ it('keeps progress out of history and rejects stale usage after final settlement
   expect(done.messages.at(-1)?.usage).toEqual(usage)
   expect(applyEvent(done, progress)).toBe(done)
 })
+
+it('shows an MCP follow-up once in an open conversation', () => {
+  const event = started('second')
+  if (event.type !== 'run.started') throw new Error('expected start')
+  const followUp = { ...event, source: 'worker' as const, visibleInput: '再用 Python 实现一个' }
+  const previous = appendUserTurn(createSessionChat(), 'Java 快排', 'first')
+  const next = applyEvent(previous, followUp)
+  expect(next.messages.slice(2)).toMatchObject([
+    { role: 'user', source: 'worker', text: followUp.visibleInput },
+    { role: 'assistant', turnId: 'second' },
+  ])
+  expect(applyEvent(next, followUp).messages).toHaveLength(4)
+})

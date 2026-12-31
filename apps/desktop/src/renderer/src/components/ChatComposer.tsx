@@ -84,6 +84,7 @@ export interface ComposerLock {
 
 interface ChatComposerProps {
   mode: SessionMode
+  toolsOn: boolean
   draftKey: string
   draftSessionId: string | null
   messageCount: number
@@ -113,7 +114,7 @@ interface ChatComposerProps {
 
 /** 只有输入区订阅当前草稿。会话历史、标题栏和工具栏不参与逐键更新。 */
 export function ChatComposer({
-  mode, draftKey, draftSessionId, messageCount, lastTurnId, activeProject, activeProjectId, fileTree,
+  mode, toolsOn, draftKey, draftSessionId, messageCount, lastTurnId, activeProject, activeProjectId, fileTree,
   generatedTree, byPath, textareaRef, lock, readonlyHint, hasChips, children, toolbar,
   projectName, checks, saveChecks, ensureSession, setAttachmentBusy, setGallery,
   writeDraft, submit,
@@ -706,10 +707,12 @@ export function ChatComposer({
     if (alreadyUsed) notify.info({ title: '已在当前位置再次引用，未重复添加文件' })
     if (drag.kind === 'attachment') {
       recordAttachments(draftKey, [drag.item])
-    } else if (mode !== 'agent') {
-      notify.warn({ title: '请在 Agent 模式下引用路径' })
+    } else if (!toolsOn) {
+      notify.warn({ title: '请先开启当前会话的工具，再引用路径' })
     } else if (drag.kind === 'reference') {
       recordAttachments(draftKey, [], [drag.path], drag.isDir)
+    } else if (mode !== 'agent') {
+      notify.warn({ title: '请在 Agent 模式下引用路径' })
     } else {
       const path = drag.kind === 'generated' ? 'gen:' + drag.path : drag.path
       insertTokens(draftKey, [formatProjectMention(path)])
@@ -793,8 +796,8 @@ export function ChatComposer({
       if (!sessionId) return
       let reused = 0
       const known = new Set(files.length ? (await window.nioma.attachments.list(sessionId)).map(item => item.id) : [])
-      if (directories.length && mode !== 'agent') {
-        notify.warn({ title: '已跳过文件夹，请在 Agent 模式下引用文件夹' })
+      if (directories.length && !toolsOn) {
+        notify.warn({ title: '已跳过文件夹，请先开启当前会话的工具再引用文件夹' })
       } else if (directories.length) {
         try {
           const paths = directories.map((file) => window.nioma.files.getPathForFile(file))
@@ -877,16 +880,25 @@ export function ChatComposer({
       node.setSelectionRange(end, end)
     })
   }
-  async function steer() {
+  async function steer(item?: TurnQueueItem) {
     const run = lastTurnId
-    if (!draftSessionId || !run || steering || !plain || !input.trim()) return
+    const text = (item?.text ?? input).trim()
+    if (!draftSessionId || !run || steering || (!item && !plain) || !text) return
     setSteering(true)
-    writeDraft(draftKey, '')
+    if (!item) writeDraft(draftKey, '')
     try {
-      await window.nioma.agent.steer(draftSessionId, run, input.trim())
+      await window.nioma.agent.steer(draftSessionId, run, text)
+      if (item) {
+        try {
+          await window.nioma.agent.queueRemove({ sessionId: draftSessionId, queueId: item.id })
+        } catch (error) {
+          notify.error({ title: '已追加，请手动移除排队消息以免重复发送', description: formatIpcError(error) })
+          return
+        }
+      }
       notify.success({ title: '已向本轮追加指令' })
     } catch (error) {
-      mergeDraft({ key: draftKey, value: input })
+      if (!item) mergeDraft({ key: draftKey, value: input })
       notify.error({ title: '追加失败', description: formatIpcError(error) })
     } finally {
       setSteering(false)
@@ -1063,7 +1075,13 @@ export function ChatComposer({
           />
         ) : null}
 
-        {!childLocked && <TurnActions key={draftKey} state={queueState} onRecall={recallQueued} />}
+        {!childLocked && <TurnActions
+          key={draftKey}
+          state={queueState}
+          onRecall={recallQueued}
+          steering={steering || compacting}
+          onSendNow={running && lastTurnId && !lastTurnId.startsWith('pending-') ? steer : undefined}
+        />}
         <div className="composer-input" data-large-input={largeInput ? 'true' : undefined}>
           {composerSpans.length > 0 ? (
             <div className="composer-mirror" ref={mirrorRef} aria-hidden="true">
@@ -1331,7 +1349,7 @@ export function ChatComposer({
         </div>
 
         {controls}
-        {dragging ? <p className="composer-drop-hint">{mode === 'agent' ? '松开以添加文件或引用文件夹' : '松开以添加文件'}</p> : null}
+        {dragging ? <p className="composer-drop-hint">{toolsOn ? '松开以添加文件或引用文件夹' : '松开以添加文件'}</p> : null}
       </div>
       <PromptLibraryMenu
         open={promptMenuOpen}

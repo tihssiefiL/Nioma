@@ -253,6 +253,7 @@ export interface RuntimePayloadMap {
      * `input` 是给模型的有界恢复上下文，界面/日志只显示这句简短指令）。
      */
     visibleInput?: string
+    source?: 'worker'
     /**
      * Where this run continues from, when the conversation is on a rewound
      * branch:
@@ -328,6 +329,7 @@ export type RuntimeEvent =
   | {
       kind: 'event'
       type: 'run.started'
+      source?: 'worker'
       scheduledInput?: string
       /** “继续任务”等由宿主生成的可见输入；与模型实际提示词分离。 */
       visibleInput?: string
@@ -422,6 +424,7 @@ export type RuntimeEvent =
        * 状态机据此重建 live 轮次，而不是追加——重复应用必须幂等。
        */
       type: 'run.snapshot'
+      source?: 'worker'
       usage?: Usage
       runId: string
       sessionId: string

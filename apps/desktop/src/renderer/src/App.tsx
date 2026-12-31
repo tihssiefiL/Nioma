@@ -2,7 +2,7 @@ import { flushSync } from 'react-dom'
 import { settleLibraryRun } from './lib/library-run-tracker'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
-import { resolveTaskResult, sessionScopeOf, type ChannelPublic, type SelectionRestore } from '@nioma/protocol'
+import { resolveTaskResult, type ChannelPublic, type SelectionRestore } from '@nioma/protocol'
 import { activeSessionIdAtom, modeAtom, sessionsAtom } from './atoms/session-atoms'
 import { activeProjectIdAtom, projectsAtom } from './atoms/project-atoms'
 import { selectionMemoryAtom } from './atoms/selection-atoms'
@@ -37,7 +37,6 @@ import {
   setAnalysisAttention,
 } from './atoms/session-status-atoms'
 import { ChatView } from './components/ChatView'
-import { getBlockingOverlayCount } from './ui/hooks'
 import { AnalysisFlow } from './components/AnalysisFlow'
 import { pruneSessionChatsOutsideProject, pushRuntimeEvents, trimSessionChatCache } from './atoms/chat-atoms'
 import { InteractionOverlay } from './components/InteractionOverlay'
@@ -147,8 +146,8 @@ export function App(): React.JSX.Element {
   const sessions = useAtomValue(sessionsAtom)
   // 需求分析会话走专用面板：它的「消息」是提案与计划版本，不是普通对话。
   const activeSession = sessions.find((item) => item.id === activeSessionId) ?? null
-  /** 通用会话（不绑定项目）：标题栏的项目任务中心不展示。 */
-  const generalSessionActive = sessionScopeOf(activeSession ?? { mode: 'chat' }) === 'general'
+  // 模式切换时会话选择稍后才同步，任务中心直接跟随模式和当前项目。
+  const taskProjectId = mode === 'chat' ? null : activeProjectId
   const taskSoundSettings = useAtomValue(taskSoundSettingsAtom)
   const [taskAlertsMuted, setTaskAlertsMuted] = useAtom(taskAlertsMutedAtom)
   // Event subscriptions live outside React's render cycle; refs keep the
@@ -448,24 +447,6 @@ export function App(): React.JSX.Element {
   useAppCommands({ view, setView: (next) => setView(next) })
 
   useEffect(() => {
-    function onKeyDown(event: KeyboardEvent): void {
-      if (event.isComposing) return
-      // 焦点在终端输入区时 Esc 属于终端（vim、取消菜单等），不当作停止对话。
-      if ((event.target as HTMLElement | null)?.closest?.('.terminal-dock')) return
-      if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && view === 'chat') {
-        // 浮层（审批 / 提问 / 授权弹层、模态框）打开时，Esc 属于那个浮层：
-        // 不能顺手把整轮停掉——停止会取消挂起的审批，看起来就像「被默认拒绝了」。
-        if (getBlockingOverlayCount() > 0) return
-        // No-op when idle; the runtime ignores cancel without an active run.
-        void window.nioma.agent.stop().catch(() => undefined)
-      }
-    }
-
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [view])
-
-  useEffect(() => {
     let cancelled = false
 
     window.nioma
@@ -547,12 +528,11 @@ export function App(): React.JSX.Element {
           onChange={setSidebarWidth}
         />
         <div className="titlebar-drag">
-          {mode === 'agent' && activeProjectId && !generalSessionActive && (
+          {(mode === 'chat' || taskProjectId) && (
             <TaskCenter
-              key={activeProjectId}
-              projectId={activeProjectId}
+              projectId={taskProjectId}
               sessions={sessions}
-              name={projects.find(item => item.id === activeProjectId)?.name ?? '当前项目'}
+              name={taskProjectId ? projects.find(item => item.id === taskProjectId)?.name ?? '当前项目' : 'Chat'}
             />
           )}
         </div>

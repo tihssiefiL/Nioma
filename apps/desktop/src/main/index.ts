@@ -652,6 +652,7 @@ app.whenReady().then(async () => {
       : new ScheduleStore()
   const workerConfigStore = new WorkerConfigStore()
   const workerTaskStore = new WorkerTaskStore()
+  projectStore.restoreWorkerActivity(workerTaskStore.list())
   const workerAuth = new WorkerAuth(secretStore)
   let workerService: WorkerService | undefined
   let workerMcpServer: WorkerMcpServer | undefined

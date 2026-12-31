@@ -115,7 +115,11 @@ export function AutoChecks({ project, checks, save }: {
 export function TurnActions({
   state,
   onRecall,
+  onSendNow,
+  steering,
 }: {
+  onSendNow?: (item: TurnQueueItem) => void
+  steering?: boolean
   state: ReturnType<typeof useTurnQueue>
   /** 撤回一条待发送消息：由输入区把文本放回草稿。 */
   onRecall?: (item: TurnQueueItem) => void
@@ -124,7 +128,7 @@ export function TurnActions({
   const [editing, setEditing] = useState<string | null>(null)
   const [value, setValue] = useState('')
   const { queue, pending } = state
-  const locked = pending || editing !== null
+  const locked = pending || steering || editing !== null
   if (!saveFailed && !queue.items.length && editing === null) return null
   return <div className="turn-queue-panel">
     {saveFailed && <span role="alert" className="turn-queue-alert">队列未能保存，重启后可能丢失或恢复旧消息。</span>}
@@ -164,6 +168,9 @@ export function TurnActions({
             <span className="turn-queue-text">{item.text}</span>
           )}
           <div className="turn-queue-row-actions">
+            {onSendNow && (
+              <Button variant="ghost" disabled={locked} onClick={() => onSendNow(item)}>直接发送</Button>
+            )}
             <Button variant="ghost" disabled={locked || !i} onClick={() => state.move(item.id, i - 1)}>上移</Button>
             <Button variant="ghost" disabled={locked} onClick={() => { state.setPaused(true); setEditing(item.id); setValue(item.text) }}>编辑</Button>
             <Button variant="ghost" disabled={locked} onClick={() => {

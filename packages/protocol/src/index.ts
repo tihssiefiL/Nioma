@@ -128,8 +128,18 @@ export type {
   ServiceStopInput,
   ServiceStopResult,
 } from './services'
+export {
+  recoveryAvailabilityForTurns,
+  recoveryEligibilityForTurns,
+  resolveTurnError,
+} from './recovery'
+export type {
+  RecoveryAvailabilitySnapshot,
+  RecoveryEligibility,
+  RecoveryTurnLike,
+} from './recovery'
 export { AGENT_IPC, AGENT_PUSH } from './agent'
-export type { AgentContinueInput } from './agent'
+export type { AgentContinueInput, TurnRecoveryState } from './agent'
 export {
   DELEGATION_DEFAULT_TIMEOUT_MS,
   DELEGATION_DIAGNOSTIC_CHAR_LIMIT,

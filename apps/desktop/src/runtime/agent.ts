@@ -3194,6 +3194,7 @@ function handleRequest(request: RuntimeRequest): void {
         kind: 'event',
         type: 'run.started',
         ...(request.payload.scheduledInput ? { scheduledInput: request.payload.scheduledInput } : {}),
+        ...(request.payload.source ? { source: request.payload.source } : {}),
         ...(request.payload.visibleInput ? { visibleInput: request.payload.visibleInput } : {}),
         ...(request.payload.recovery ? { recovery: request.payload.recovery } : {}),
         runId,
