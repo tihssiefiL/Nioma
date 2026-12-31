@@ -141,19 +141,23 @@ function spawnChild(config: {
   home: string
   controlDir: string
   tag?: string
-}): { pid: number; done: Promise<number> } {
+}): { pid: number; done: Promise<number>; stderr: () => string } {
   const child = spawn(process.execPath, [join(__dirname, '__fixtures__', 'snapshot-tx-child.ts')], {
     env: {
       ...process.env,
       SNAPSHOT_CHILD_CONFIG: JSON.stringify(config),
     },
-    stdio: ['ignore', 'ignore', 'inherit'],
+    stdio: ['ignore', 'ignore', 'pipe'],
+  })
+  let stderr = ''
+  child.stderr?.on('data', (chunk) => {
+    stderr += String(chunk)
   })
   const done = new Promise<number>((resolve, reject) => {
     child.once('error', reject)
     child.once('exit', (code) => resolve(code ?? -1))
   })
-  return { pid: child.pid ?? -1, done }
+  return { pid: child.pid ?? -1, done, stderr: () => stderr }
 }
 
 async function waitForControl(dir: string, name: string, timeoutMs = 5_000): Promise<void> {
@@ -463,7 +467,7 @@ describe('round25 consistent storage snapshot', () => {
       expect(existsSync(handle.snapshotRoot)).toBe(false)
     }
     const code = await child.done
-    expect(code).toBe(0)
+    expect(code, child.stderr()).toBe(0)
     expect(Date.now() - before).toBeLessThan(8_000)
     // 子进程 20 次写入全部完成。
     expect(readMemory(fx)).toContain('bulk-20')
