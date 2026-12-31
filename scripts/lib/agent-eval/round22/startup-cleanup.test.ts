@@ -265,7 +265,11 @@ describe('L2–L6 Electron 启动与凭据注入清理', () => {
     const harness = prepareHarness({
       prefix: uniquePrefix('l4'),
       noCredentials: true,
-      exe: '/nonexistent/nioma-electron-missing-binary',
+      // 直接模拟启动失败：Playwright 实际启动缺失的 Electron 二进制时会在内部
+      // 遗留未处理的 waitForLine 拒绝，Windows 上会被 Vitest 记为 Unhandled error。
+      electronLauncher: async () => {
+        throw new Error('Process failed to launch!')
+      },
     })
     let launchError: unknown
     try {
@@ -320,7 +324,14 @@ describe('L2–L6 Electron 启动与凭据注入清理', () => {
     try {
       expect(harness.credentialsInstalled()).toBe(false)
       expect(existsSync(join(harness.home, 'channels.json'))).toBe(false)
-      await expect(harness.launch()).rejects.toThrow('Process failed to launch!')
+      let launchError: unknown
+      try {
+        await harness.launch()
+      } catch (error) {
+        launchError = error
+      }
+      expect(launchError).toBeInstanceOf(Error)
+      expect((launchError as Error).message).toContain('Process failed to launch!')
       expect(harness.credentialsInstalled()).toBe(true)
       expect(existsSync(join(harness.home, 'channels.json'))).toBe(true)
       expect(statSync(join(harness.home, 'channels.json')).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600)

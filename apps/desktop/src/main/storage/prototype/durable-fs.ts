@@ -33,6 +33,33 @@ export interface DurableWriteOptions {
   writeContext?: TransactionWriteContext | null
 }
 
+function sleepMs(ms: number): void {
+  const sab = new SharedArrayBuffer(4)
+  Atomics.wait(new Int32Array(sab), 0, 0, ms)
+}
+
+/**
+ * Windows 上 rename 覆盖目标时，如果目标正被快照硬链接/复制或其他进程短暂打开，
+ * 会瞬时返回 EPERM/EACCES/EBUSY；做有界重试，不能把瞬时占用当成永久权限错误。
+ */
+function renameAtomicTarget(tmp: string, path: string): void {
+  const maxAttempts = process.platform === 'win32' ? 30 : 1
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(tmp, path)
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
+      if (attempt + 1 < maxAttempts && transient) {
+        sleepMs(10)
+        continue
+      }
+      throw error
+    }
+  }
+}
+
 export function writeFileAtomicDurable(
   path: string,
   data: Buffer | string,
@@ -60,7 +87,7 @@ export function writeFileAtomicDurable(
     fsyncSync(fd)
     closeSync(fd)
     fd = null
-    renameSync(tmp, path)
+    renameAtomicTarget(tmp, path)
     fsyncDirectory(dirname(path))
     // 第二十九轮：原子替换提交后只向调用方显式传入的事务上下文报告归属。
     notifyWriteCommitted(path, options.writeContext)
